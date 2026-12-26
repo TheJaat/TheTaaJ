@@ -676,11 +676,13 @@ impl Shell {
                 }
                 _ => None,
             };
-            let checker_at = checker.map(|channel| {
+            // The power watch before the checker (keyd-lock-1's review,
+            // point 3): a suspend is taken before a password's check.
+            let power_at = power.map(|channel| {
                 waits.push(channel);
                 waits.len() - 1
             });
-            let power_at = power.map(|channel| {
+            let checker_at = checker.map(|channel| {
                 waits.push(channel);
                 waits.len() - 1
             });
@@ -700,7 +702,7 @@ impl Shell {
                     }
                 }
                 Ok(Some(at)) if Some(at) == checker_at => {
-                    if !self.lock_check(checker.unwrap_or(0), check, &mut locked_ring) {
+                    if !self.lock_check(checker.unwrap_or(0), check, &mut locked_ring, &mut power) {
                         if let Some(channel) = checker.take() {
                             let _ = taaj::close(channel);
                         }
@@ -777,7 +779,16 @@ impl Shell {
     /// never leaves the log-in, so keyd's own waits never see the lock's
     /// guesses, and the log-in's per-name waits are the only ones. What
     /// came is wiped. False when the display let go of the channel.
-    fn lock_check(&self, checker: Handle, check: &mut dyn FnMut(&[u8]) -> gui::trusted::Check, ring: &mut LockedRing) -> bool {
+    ///
+    /// A suspend comes first (keyd-lock-1's review, points 3 and 4): the
+    /// power watch is read before the check and after it. While a suspend
+    /// is on its way nothing is checked - Argon2id would keep the log-in
+    /// from locking the ring within the power service's wait - and an
+    /// answer to a check that a suspend came during is not taken: the
+    /// display is told "not checked" (CheckWrong with no wait of the
+    /// log-in's), the ring stays locked, and a new check is needed.
+    fn lock_check(&self, checker: Handle, check: &mut dyn FnMut(&[u8]) -> gui::trusted::Check, ring: &mut LockedRing, power: &mut Option<Handle>) -> bool {
+        use gui::trusted::{Check, RingEvent};
         let mut message = [0u8; abi::MESSAGE_MAX as usize];
         let mut handles = [0u64; abi::MESSAGE_HANDLES_MAX as usize];
         let (n, given) = match taaj::receive(checker, &mut message, &mut handles) {
@@ -787,26 +798,63 @@ impl Shell {
         };
         close_all(handles[..given].iter().copied());
         if gui::protocol::is_check_locked(&message[..n]) {
-            self.ring_event(ring, gui::trusted::RingEvent::ScreenLocked, None);
+            self.ring_event(ring, RingEvent::ScreenLocked, None);
             return true;
         }
-        let answer = gui::protocol::CheckAsk::decode(&message[..n]).map(|ask| check(ask.password));
-        let Some(answer) = answer else {
+        if gui::protocol::CheckAsk::decode(&message[..n]).is_none() {
             Self::wipe(&mut message);
             println!("[login] the display's lock sent something that is no question: dropped");
             return true;
+        }
+        self.power_pending(power, ring);
+        let (answer, began) = if ring.state.may_check() {
+            let began = ring.state.begin_check();
+            let answer = gui::protocol::CheckAsk::decode(&message[..n]).map_or(Check::Wrong { wait_ms: 0 }, |ask| check(ask.password));
+            self.power_pending(power, ring);
+            (Some(answer), began)
+        } else {
+            (None, ring.state.begin_check())
         };
-        println!("[login] the screen lock's password: {}", if answer == gui::trusted::Check::Right { "right" } else { "wrong" });
+        // Taken: checked, and right only if no suspend came meanwhile.
+        let taken = answer.is_some_and(|answer| answer != Check::Right || ring.state.counts(began));
+        let told = match answer {
+            Some(answer) if taken => answer,
+            _ => Check::Wrong { wait_ms: 0 },
+        };
+        match (answer, taken) {
+            (_, false) => println!("[login] the screen lock's password: not checked - the machine is going to sleep, or slept meanwhile: type it again"),
+            (Some(Check::Right), true) => println!("[login] the screen lock's password: right"),
+            _ => println!("[login] the screen lock's password: wrong"),
+        }
         let mut out = [0u8; 5];
-        let length = gui::protocol::check_answer_encode(answer, &mut out);
+        let length = gui::protocol::check_answer_encode(told, &mut out);
         let sent = taaj::send(checker, &out[..length], &[]).is_ok();
         // The display unlocks on the answer; the ring follows - keyd's
-        // Argon2id is not added to what the display waits for.
-        if let Some(ask) = gui::protocol::CheckAsk::decode(&message[..n]) {
-            self.ring_event(ring, gui::trusted::RingEvent::Checked(answer), Some(ask.password));
+        // Argon2id is not added to what the display waits for. RingLock
+        // opens it only for an answer that counts.
+        if let (Some(answer), Some(ask)) = (answer, gui::protocol::CheckAsk::decode(&message[..n])) {
+            self.ring_event(ring, RingEvent::Checked { answer, began }, Some(ask.password));
         }
         Self::wipe(&mut message);
+        // A suspend that came during keyd's unlock: the ring locked again.
+        self.power_pending(power, ring);
         sent
+    }
+
+    /// The power watch's messages already waiting, each taken now
+    /// (`power_event`) - before and after a password's check, so that a
+    /// suspend is never kept waiting behind one. The watch closed: let go.
+    fn power_pending(&self, power: &mut Option<Handle>, ring: &mut LockedRing) {
+        while let Some(watch) = *power {
+            if !matches!(taaj::object_wait_until(&[watch], taaj::ticks()), Ok(Some(0))) {
+                return;
+            }
+            if !self.power_event(watch, ring) {
+                let _ = taaj::close(watch);
+                *power = None;
+                println!("[login] user {}'s session: the power service let go of its watch", ring.user);
+            }
+        }
     }
 
     /// Zeros over a message that held a password, written so that the
@@ -823,7 +871,9 @@ impl Shell {
     /// the log-in's copy of the session's ring channel, or keyd's Session
     /// with `password` - which `RingLock` asks for only after a right
     /// check - whose new channel is let go of at once: the session's own
-    /// channels are the ring's again, unlocked.
+    /// channels are the ring's again, unlocked. An unlock that failed is
+    /// followed by keyd's State: keyd may have unlocked after an answer
+    /// given up on (review bug 1).
     fn ring_event(&self, ring: &mut LockedRing, event: gui::trusted::RingEvent, password: Option<&[u8]>) {
         use gui::trusted::{RingAction, RingEvent};
         let action = ring.state.on(event);
@@ -836,7 +886,11 @@ impl Shell {
                 let why = if event == RingEvent::Suspending { "the machine is about to sleep" } else { "the screen is locked" };
                 match locked {
                     Ok(()) => println!("[login] user {}'s key ring locked: {why}", ring.user),
-                    Err(ref error) => println!("[login] user {}'s key ring was not locked ({why}): {}", ring.user, error.describe()),
+                    // Never holds the suspend back for ever: said, loudly.
+                    Err(ref error) if event == RingEvent::Suspending => {
+                        println!("[login] WARNING: suspending with user {}'s key ring unlocked: {}", ring.user, error.describe())
+                    }
+                    Err(ref error) => println!("[login] WARNING: user {}'s key ring was not locked ({why}): {}", ring.user, error.describe()),
                 }
                 locked.is_ok()
             }
@@ -847,17 +901,35 @@ impl Shell {
                     true
                 }
                 Some(Err(error)) => {
-                    println!("[login] user {}'s key ring stays locked: {}", ring.user, error.describe());
+                    println!("[login] user {}'s key ring was not unlocked: {}", ring.user, error.describe());
                     false
                 }
                 None => {
-                    println!("[login] user {}'s key ring stays locked: no keyd (keyring.admin) here", ring.user);
+                    println!("[login] user {}'s key ring was not unlocked: no keyd (keyring.admin) here", ring.user);
                     false
                 }
             },
             _ => false,
         };
         ring.state.done(action, ok);
+        if action == RingAction::Unlock && !ok {
+            let unlocked = ring.channel.and_then(|channel| {
+                let on = taaj::keyring::Keyring::on(channel);
+                let state = on.unlocked().ok();
+                let _ = on.into_channel();
+                state
+            });
+            ring.state.known(unlocked);
+            println!(
+                "[login] user {}'s key ring, as keyd says after that: {}",
+                ring.user,
+                match unlocked {
+                    Some(true) => "unlocked",
+                    Some(false) => "locked",
+                    None => "no answer - taken as locked",
+                }
+            );
+        }
     }
 
     /// The power service's watch, holding every suspend (keyd-lock-1)
@@ -896,10 +968,19 @@ impl Shell {
         match taaj::receive(watch, &mut message, &mut handles) {
             Ok((n, given)) => {
                 close_all(handles[..given].iter().copied());
-                if protocols::power::Event::decode(&message[..n]).is_some_and(|event| event.kind == abi::power::EVENT_SUSPENDING) {
-                    self.ring_event(ring, gui::trusted::RingEvent::Suspending, None);
-                    let _ = taaj::power_ready(watch);
-                    println!("[login] ready for the machine to sleep");
+                match protocols::power::Event::decode(&message[..n]).map(|event| event.kind) {
+                    // Locked, or said loudly that it could not be: READY
+                    // either way - a suspend is never held for ever.
+                    Some(abi::power::EVENT_SUSPENDING) => {
+                        self.ring_event(ring, gui::trusted::RingEvent::Suspending, None);
+                        let _ = taaj::power_ready(watch);
+                        println!("[login] ready for the machine to sleep");
+                    }
+                    // Back (or it did not sleep): passwords are checked again.
+                    Some(abi::power::EVENT_WOKE) => {
+                        ring.state.on(gui::trusted::RingEvent::Woke);
+                    }
+                    _ => {}
                 }
                 true
             }
@@ -1362,8 +1443,15 @@ impl Shell {
                 Err(users::RemoveError::LastAdmin) => self.write(b"userdel: the last administrator stays\n"),
             },
             ("passwd", [name]) => {
-                if !users.iter().any(|user| user.name == *name) {
+                let Some(number) = users.iter().find(|user| user.name == *name).map(|user| user.number) else {
                     return self.write(b"passwd: no such user\n");
+                };
+                // Before anything changes (keyd-lock-1's review, bug 2): a
+                // ring their screen lock keeps locked cannot follow a new
+                // password, and must not be set aside with their kept keys.
+                if let Some(why) = self.ring_locked_live(number) {
+                    say!(self, "passwd: {name}'s key ring: {why} - nothing changed\n");
+                    return;
                 }
                 let Some(password) = self.new_password() else { return };
                 if !users::set_password(&mut users, name, password.as_bytes(), Self::salt(), users::NEW_PARAMS) {
@@ -1487,16 +1575,34 @@ impl Shell {
     /// ring the new password cannot open would refuse every log-in's
     /// session - and the administrator told.
     fn ring_follows_password(&self, number: u32, name: &str, password: &str) {
-        use taaj::keyring::{LOCKED, NO_SUCH};
+        use taaj::keyring::{LOCKED, NO_SUCH, REFUSED};
         let Some(admin) = self.keyring_admin() else { return };
         match admin.rewrap(number, password.as_bytes()) {
             Ok(()) => say!(self, "passwd: {name}'s key ring now opens with it\n"),
             Err(error) if error.status() == Some(NO_SUCH) => {}
+            // Locked with a live session's screen since the question
+            // before (keyd-lock-1's review, bug 2): never set aside.
+            Err(error) if error.status() == Some(REFUSED) => {
+                say!(self, "passwd: {name}'s key ring: {} - it still opens with the old password; run passwd again once their screen is unlocked\n", error.describe())
+            }
             Err(error) if error.status() == Some(LOCKED) => match admin.retire(number) {
                 Ok(()) => say!(self, "passwd: {name} is not logged in, so their key ring could not be moved to the new password: it was set aside, as /var/keys/users/{number}.retired, and a new one is made at their next log-in\n"),
                 Err(error) => say!(self, "passwd: {name}'s key ring could not be set aside: {}\n", error.describe()),
             },
             Err(error) => say!(self, "passwd: {name}'s key ring: {}\n", error.describe()),
+        }
+    }
+
+    /// Why user `number`'s key ring cannot follow a new password now, if
+    /// it cannot (keyd-lock-1's review, bug 2): keyd holds it locked for
+    /// a live session (their screen lock). Asked with an empty password,
+    /// which keyd's Rewrap never takes (LENGTH while the ring is
+    /// unlocked, LOCKED or NO_SUCH with no session): only REFUSED says so.
+    fn ring_locked_live(&self, number: u32) -> Option<String> {
+        let admin = self.keyring_admin()?;
+        match admin.rewrap(number, b"") {
+            Err(error) if error.status() == Some(taaj::keyring::REFUSED) => Some(String::from(error.describe())),
+            _ => None,
         }
     }
 

@@ -144,7 +144,7 @@ static inline size_t keyring_hibernate_encode(unsigned char *out, size_t room, c
     return at;
 }
 
-/* Since version 4 (k245-keyd-1). On keyring.hibernate only: as Hibernate, but from user `user`'s own ring (users-4) - the key an image of their session is sealed with, so that only their log-in opens it. Answered Answer with its 32 bytes, or LOCKED if their ring is not unlocked (no session of theirs); the answer channel is closed after. Handles: answer. Its length, or 0 if it does not fit. */
+/* Since version 4 (k245-keyd-1). On keyring.hibernate only: as Hibernate, but from user `user`'s own ring (users-4) - the key an image of their session is sealed with, so that only their log-in opens it. Answered Answer with its 32 bytes, or LOCKED if their ring is not unlocked (no session of theirs); the answer channel is closed after. Since keyd-lock-1 (no new layout): while their ring is locked with their screen, the key keyd kept at that lock for a salt of its own - the 16-byte salt, then the 32-byte key - which the image is then written with (its header carries that salt); never the master key, and the resume still needs their password. Handles: answer. Its length, or 0 if it does not fit. */
 static inline size_t keyring_hibernate_user_encode(unsigned char *out, size_t room, const void *salt, size_t salt_length, uint32_t user)
 {
     size_t at = 0;

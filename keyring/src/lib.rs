@@ -1158,5 +1158,79 @@ pub fn bluetooth_key_refuses(message: &[u8]) -> Option<&'static [u8]> {
     }
 }
 
+/// What keyd does with a Rewrap of a user's ring (users-4; keyd-lock-1's
+/// review, bug 2), by whether keyd holds it unlocked and how many session
+/// channels hold it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum RewrapAnswer {
+    /// Unlocked: wrapped again under the new password.
+    Rewrap,
+    /// No session of theirs: LOCKED (or NO_SUCH) - the log-in then sets
+    /// the ring aside, as a reset of a logged-out user's password does.
+    NotLive,
+    /// Locked while a session holds it (its screen lock): REFUSED - the
+    /// log-in tells the administrator to unlock that screen first.
+    LiveLocked,
+}
+
+pub fn rewrap_answer(unlocked: bool, channels: u32) -> RewrapAnswer {
+    match (unlocked, channels) {
+        (true, _) => RewrapAnswer::Rewrap,
+        (false, 0) => RewrapAnswer::NotLive,
+        (false, _) => RewrapAnswer::LiveLocked,
+    }
+}
+
+/// Session unlocked user N's ring, but its channel could not be made
+/// (keyd holds as many as it may): whether keyd locks the ring again.
+pub fn relock_after_refused_session(was_unlocked: bool, channels: u32) -> bool {
+    !was_unlocked || channels == 0
+}
+
+/// A user's hibernation key kept while their ring is locked with their
+/// screen (keyd-lock-1's review, point 5): at the lock keyd picks a salt
+/// of its own and keeps the image key `Ring::hibernate_key` gives for it
+/// - that key alone, never the master key - so that a hibernate while
+/// the screen is locked still writes an image sealed under the user's own
+/// ring, and its resume still needs their password (the ring unlocked
+/// derives the same key from the salt in the image's header). Wiped when
+/// dropped (Secret's drop).
+pub struct HeldHibernate {
+    salt: [u8; HIBERNATE_SALT],
+    key: Secret,
+}
+
+impl HeldHibernate {
+    /// Made from the unlocked `ring`, just before it is locked.
+    pub fn hold<S: Suite>(ring: &Ring, random: &mut dyn Random) -> Result<HeldHibernate, Error> {
+        let mut salt = [0u8; HIBERNATE_SALT];
+        random.fill(&mut salt)?;
+        let key = ring.hibernate_key::<S>(&salt)?;
+        Ok(HeldHibernate { salt, key })
+    }
+
+    /// HibernateUser's answer's data while the ring is locked: the salt,
+    /// then the key - 48 bytes, where an unlocked ring's is the key alone
+    /// for the salt asked.
+    pub fn answer(&self, reply: &mut Vec<u8>) {
+        reply.extend_from_slice(&self.salt);
+        reply.extend_from_slice(self.key.bytes());
+    }
+}
+
+/// HibernateUser's answer's data, read by `hibernate`: the salt the key
+/// is for, and the key. 32 bytes: the key for the salt `asked`; 48 (a
+/// ring locked with its screen, `HeldHibernate`): keyd's salt, then the
+/// key - taken only when an image is being written (`writing`): a resume
+/// must open the image with the salt in its header. None for anything
+/// else.
+pub fn hibernate_answer(data: &[u8], asked: &[u8; HIBERNATE_SALT], writing: bool) -> Option<([u8; HIBERNATE_SALT], [u8; 32])> {
+    match data.len() {
+        32 => Some((*asked, data.try_into().ok()?)),
+        48 if writing => Some((data[..HIBERNATE_SALT].try_into().ok()?, data[HIBERNATE_SALT..].try_into().ok()?)),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests;

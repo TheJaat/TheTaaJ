@@ -100,6 +100,10 @@ const NO_SUCH: u8 = 7;
 const STORAGE: u8 = 10;
 const MADE: u8 = 12;
 
+/// Rewrap's refusal for a ring its session's screen lock locked
+/// (keyd-lock-1's review, bug 2).
+const REWRAP_LIVE_LOCKED: &[u8] = b"the user's ring is locked (their screen is locked): unlock the screen first";
+
 /// The most keys open at once: a program that leaks its channels runs
 /// into this, not keyd into the end of its memory - nor of its handles
 /// (below).
@@ -306,6 +310,10 @@ struct UserRing {
     channels: u32,
     failures: u32,
     not_before: u64,
+    /// While their screen lock keeps the ring locked (keyd-lock-1's
+    /// review, point 5): an image key for a salt of keyd's, and nothing
+    /// else of the ring - what HibernateUser answers then.
+    held: Option<keyring::HeldHibernate>,
 }
 
 /// A user's session channel: "keyring", for that user's ring alone.
@@ -500,7 +508,7 @@ impl Keyd {
             let idle = self.users.iter().position(|user| user.channels == 0 && user.not_before <= now)?;
             self.users.swap_remove(idle);
         }
-        self.users.push(UserRing { number, ring: Ring::of_user(number), channels: 0, failures: 0, not_before: 0 });
+        self.users.push(UserRing { number, ring: Ring::of_user(number), channels: 0, failures: 0, not_before: 0, held: None });
         Some(self.users.len() - 1)
     }
 
@@ -541,6 +549,7 @@ impl Keyd {
         self.users[at].channels = self.users[at].channels.saturating_sub(1);
         if self.users[at].channels == 0 {
             self.users[at].ring.lock();
+            self.users[at].held = None;
             let closed = self.drop_keys_of(Origin::User(session.user));
             println!("[keyd] user {}'s ring locked: their last session let go of it; {closed} channels to its keys closed", session.user);
             self.forget_waiters_of(Scope::User(session.user));
@@ -557,6 +566,13 @@ impl Keyd {
     fn lock_user(&mut self, number: u32) {
         let Some(user) = self.users.iter_mut().find(|user| user.number == number) else { return };
         let was = user.ring.is_unlocked();
+        // A hibernate while locked still seals the image under their own
+        // ring, never the system's (review point 5): its key for a salt of
+        // keyd's kept, made before the master key goes.
+        if was {
+            user.held = keyring::HeldHibernate::hold::<Chosen>(&user.ring, &mut TaajRandom).ok();
+        }
+        let held = user.held.is_some();
         user.ring.lock();
         let closed = self.drop_keys_of(Origin::User(number));
         let scope = Scope::User(number);
@@ -572,7 +588,7 @@ impl Keyd {
             of != scope
         });
         if was {
-            println!("[keyd] user {number}'s ring locked, their session kept: {closed} channels to its keys closed, {answered} waits answered locked");
+            println!("[keyd] user {number}'s ring locked, their session kept: {closed} channels to its keys closed, {answered} waits answered locked{}", if held { "; a hibernation key kept" } else { "" });
         }
     }
 
@@ -613,12 +629,20 @@ impl Keyd {
                     Some((ring, _)) => ring.hibernate_key::<Chosen>(salt),
                     None => Err(Error::Locked),
                 };
-                match key {
-                    Ok(key) => {
+                // Locked with their screen (keyd-lock-1's review, point 5):
+                // the key kept at the lock, with its salt - 48 bytes.
+                let held = self.users.iter().find(|entry| entry.number == user).and_then(|entry| entry.held.as_ref());
+                match (key, held) {
+                    (Ok(key), _) => {
                         reply.push(OK);
                         reply.extend_from_slice(key.bytes());
                     }
-                    Err(error) => reply.push(status(error)),
+                    (Err(Error::Locked), Some(held)) => {
+                        println!("[keyd] user {user}'s ring is locked with their screen: the hibernation key kept at the lock given, with its salt");
+                        reply.push(OK);
+                        held.answer(reply);
+                    }
+                    (Err(error), _) => reply.push(status(error)),
                 }
             }
             Some(protocol::Request::WaitUser(protocol::WaitUser { user })) => {
@@ -1084,20 +1108,29 @@ impl Keyd {
             return false;
         }
         let user = &mut self.users[at];
+        // Whether it was unlocked before (keyd-lock-1's review, bug 1b):
+        // a Session refused after its unlock leaves it as it found it.
+        let was_unlocked = user.ring.is_unlocked();
         match user.ring.unlock::<Chosen>(password, &mut self.disk, &mut TaajRandom) {
             Ok(how) => {
                 user.failures = 0;
                 match self.add_session(channel, number) {
                     Ok(()) => {
+                        // Unlocked again: the key kept for a hibernate
+                        // while locked goes (wiped).
+                        if let Some(user) = self.users.iter_mut().find(|user| user.number == number) {
+                            user.held = None;
+                        }
                         reply.push(if how == Unlocked::Made { MADE } else { OK });
                         println!("[keyd] user {number}'s session: their ring {}", if how == Unlocked::Made { "made" } else { "unlocked" });
                         true
                     }
                     Err(why) => {
                         // add_session closed it. A ring no channel holds
-                        // is not left unlocked.
+                        // is not left unlocked; nor one the screen lock
+                        // locked, whatever channels its session holds.
                         if let Some(user) = self.users.iter_mut().find(|user| user.number == number) {
-                            if user.channels == 0 {
+                            if keyring::relock_after_refused_session(was_unlocked, user.channels) {
                                 user.ring.lock();
                             }
                         }
@@ -1152,8 +1185,20 @@ impl Keyd {
 
     /// Rewrap (users-4): user `number`'s ring wrapped under `password`,
     /// while a session of theirs holds it unlocked.
+    ///
+    /// Locked while a session of theirs holds it (their screen lock,
+    /// keyd-lock-1): REFUSED with why - never LOCKED, on which the log-in
+    /// sets a logged-out user's ring aside (review bug 2). An empty
+    /// password changes nothing (LENGTH while unlocked): the log-in asks
+    /// so before `passwd` changes anything.
     fn rewrap(&mut self, number: u32, password: &[u8], reply: &mut Vec<u8>) {
         let at = self.users.iter().position(|user| user.number == number);
+        let answer = at.map(|at| keyring::rewrap_answer(self.users[at].ring.is_unlocked(), self.users[at].channels));
+        if answer == Some(keyring::RewrapAnswer::LiveLocked) {
+            reply.push(REFUSED);
+            reply.extend_from_slice(REWRAP_LIVE_LOCKED);
+            return;
+        }
         match at.map(|at| &self.users[at].ring) {
             Some(ring) if ring.is_unlocked() => match ring.rewrap::<Chosen>(password, &mut self.disk, &mut TaajRandom) {
                 Ok(()) => {

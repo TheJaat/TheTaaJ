@@ -179,9 +179,16 @@ fn main() -> i64 {
 }
 
 /// The image's key, from keyd: its answer to Hibernate for the header's
-/// salt (keyd-hibernate-1). The answer channel is closed after, and the
-/// answer's bytes wiped; K is said nowhere.
-fn keyring_key(keyring: taaj::Handle, header: &Header) -> Result<Key, &'static str> {
+/// salt (keyd-hibernate-1), and the salt it is for. The answer channel is
+/// closed after, and the answer's bytes wiped; K is said nowhere.
+///
+/// While the user's ring is locked with their screen (keyd-lock-1's
+/// review, point 5) keyd answers a key it kept at the lock for a salt of
+/// its own, with that salt: taken only when an image is being written
+/// (`writing`), which then carries keyd's salt in its header - the
+/// resume, with the ring unlocked by the password, derives the same key
+/// from it.
+fn keyring_key(keyring: taaj::Handle, header: &Header, writing: bool) -> Result<(Key, [u8; 16]), &'static str> {
     use protocols::keyring as protocol;
     let mut request = [0u8; 2 + 16 + 4];
     // The system ring's (version 3) or the user's own (version 4,
@@ -200,11 +207,17 @@ fn keyring_key(keyring: taaj::Handle, header: &Header) -> Result<Key, &'static s
     let got = taaj::receive_until(answer, &mut reply, &mut [], taaj::ticks() + 3000);
     let _ = taaj::close(answer);
     let result = match got {
-        Ok((33, _)) if reply[0] == 0 => {
-            let mut key = Key([0; 32]);
-            key.0.copy_from_slice(&reply[1..33]);
-            Ok(key)
-        }
+        Ok((n, _)) if n > 1 && reply[0] == 0 => match keyring::hibernate_answer(&reply[1..n], &header.salt, writing) {
+            Some((salt, mut bytes)) => {
+                let key = Key(bytes);
+                crypto::ct::wipe(&mut bytes);
+                if salt != header.salt {
+                    println!("hibernate: the user's ring is locked with their screen: the key keyd kept at the lock, for its salt");
+                }
+                Ok((key, salt))
+            }
+            None => Err("keyd's answer is not a key"),
+        },
         Ok((n, _)) if n >= 1 && reply[0] == 9 => Err(match header.source {
             hibernate::Source::User(_) => "the user's ring is locked (they are not logged in)",
             _ => "the keyring is locked",
@@ -216,11 +229,12 @@ fn keyring_key(keyring: taaj::Handle, header: &Header) -> Result<Key, &'static s
     result
 }
 
-/// The key for `header`, from where `secret` says.
-fn key_for(secret: &Secret, header: &Header) -> Result<Key, &'static str> {
+/// The key for `header`, from where `secret` says, and the salt it is
+/// for - another than the header's only from keyd, and only `writing`.
+fn key_for(secret: &Secret, header: &Header, writing: bool) -> Result<(Key, [u8; 16]), &'static str> {
     match *secret {
-        Secret::Passphrase(passphrase) => key(passphrase, header).ok_or("the key could not be made"),
-        Secret::Keyring(keyring) => keyring_key(keyring, header),
+        Secret::Passphrase(passphrase) => key(passphrase, header).map(|key| (key, header.salt)).ok_or("the key could not be made"),
+        Secret::Keyring(keyring) => keyring_key(keyring, header, writing),
     }
 }
 
@@ -327,13 +341,16 @@ fn image(given: &Given, secret: &Secret) -> i64 {
             }
         },
     };
-    let header = Header { salt, memory_kib, passes, count, frames, source };
+    let mut header = Header { salt, memory_kib, passes, count, frames, source };
     let mut resume = [0u64; hibernate::RESUME_WORDS];
     resume.copy_from_slice(&words[6..6 + hibernate::RESUME_WORDS]);
     // K, for this function only: wiped when `key` is dropped at its end
     // (Key's Drop: volatile writes).
-    let key = match key_for(secret, &header) {
-        Ok(key) => key,
+    let key = match key_for(secret, &header, true) {
+        Ok((key, salt)) => {
+            header.salt = salt;
+            key
+        }
         Err(why) => {
             eprintln!("hibernate: no key for the image: {why}");
             return 1;
@@ -410,8 +427,8 @@ fn open(files: &taaj::files::Files, secret: &Secret) -> Result<(Header, Key, all
             return Err(status);
         }
     }
-    let key = match key_for(secret, &header) {
-        Ok(key) => key,
+    let key = match key_for(secret, &header, false) {
+        Ok((key, _)) => key,
         Err(why) => {
             println!("hibernate: no key for /{FILE}: {why}");
             return Err(1);

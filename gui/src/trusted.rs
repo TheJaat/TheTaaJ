@@ -515,17 +515,32 @@ impl Trusted {
 /// machine is about to sleep - the log-in holds every suspend for it, as
 /// the display does for the lock's drawing - and both lock the ring. Only
 /// a right password at the lock, checked by the log-in itself, opens it
-/// again: never a wrong one, never a lock that was not asked about.
+/// again: never a wrong one, never one checked across a sleep.
 ///
 /// Decided here, done by the log-in (keyd's Lock on its copy of the
 /// session's ring channel; Session with the password to unlock), which
-/// tells `done` whether keyd did it.
+/// tells `done` whether keyd did it, and `known` what keyd's State said
+/// after an unlock that failed.
+///
+/// What the log-in believes is only a belief: keyd may have unlocked the
+/// ring after an answer the log-in gave up waiting for (keyd-lock-1's
+/// review, bug 1). So it never holds a lock back - every lock and every
+/// suspend asks keyd, whose Lock of a locked ring is nothing - and when
+/// unsure it believes "locked", so that the next right password asks
+/// keyd to unlock.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct RingLock {
     /// The session has a ring of its own (keyd unlocked it at the log-in).
     ring: bool,
-    /// The log-in locked it, and has not opened it again since.
+    /// What the log-in believes: locked, unless keyd said otherwise.
     locked: bool,
+    /// A suspend was announced and the machine is not known to be back
+    /// (EVENT_SUSPENDING, then EVENT_WOKE): no password is checked, and
+    /// none opens the ring (review point 4).
+    sleeping: bool,
+    /// How many suspends were announced: a check begun before one is not
+    /// taken after it (`begin_check`, `counts`).
+    sleeps: u32,
 }
 
 /// What happened, for `RingLock::on`.
@@ -536,8 +551,11 @@ pub enum RingEvent {
     ScreenLocked,
     /// The machine is about to sleep (EVENT_SUSPENDING).
     Suspending,
-    /// The log-in's answer to a password typed at the lock.
-    Checked(Check),
+    /// It is back, or did not sleep (EVENT_WOKE).
+    Woke,
+    /// The log-in's answer to a password typed at the lock, for a check
+    /// begun when `begin_check` said `began`.
+    Checked { answer: Check, began: u32 },
 }
 
 /// What the log-in does about it.
@@ -555,35 +573,72 @@ pub enum RingAction {
 impl RingLock {
     /// `ring`: whether the session has a ring to lock.
     pub fn new(ring: bool) -> RingLock {
-        RingLock { ring, locked: false }
+        RingLock { ring, locked: false, sleeping: false, sleeps: 0 }
     }
 
-    /// Whether the log-in locked the ring and has not opened it again.
+    /// Whether the log-in believes the ring locked.
     pub fn locked(&self) -> bool {
         self.locked
     }
 
-    pub fn on(&self, event: RingEvent) -> RingAction {
+    /// Whether a password may be checked now: not while a suspend is on
+    /// its way - the log-in's Argon2id would keep it from locking the
+    /// ring in time (review point 3).
+    pub fn may_check(&self) -> bool {
+        !self.sleeping
+    }
+
+    /// Said when a check begins; given back with its answer.
+    pub fn begin_check(&self) -> u32 {
+        self.sleeps
+    }
+
+    /// Whether a right answer to a check begun at `began` counts: no
+    /// suspend announced since, none on its way (review point 4). One
+    /// that does not count is not given to the display as right either.
+    pub fn counts(&self, began: u32) -> bool {
+        !self.sleeping && began == self.sleeps
+    }
+
+    pub fn on(&mut self, event: RingEvent) -> RingAction {
+        match event {
+            RingEvent::Suspending => {
+                self.sleeping = true;
+                self.sleeps = self.sleeps.wrapping_add(1);
+            }
+            RingEvent::Woke => {
+                self.sleeping = false;
+                return RingAction::Nothing;
+            }
+            _ => {}
+        }
         if !self.ring {
             return RingAction::Nothing;
         }
         match event {
-            RingEvent::ScreenLocked | RingEvent::Suspending if !self.locked => RingAction::Lock,
-            RingEvent::Checked(Check::Right) if self.locked => RingAction::Unlock,
+            RingEvent::ScreenLocked | RingEvent::Suspending => RingAction::Lock,
+            RingEvent::Checked { answer: Check::Right, began } if self.locked && self.counts(began) => RingAction::Unlock,
             _ => RingAction::Nothing,
         }
     }
 
-    /// keyd did `action` (`ok`), or could not. A lock keyd refused leaves
-    /// the ring as it was - unlocked - so the next lock asks again; an
-    /// unlock refused leaves it locked, and the next right password tries
-    /// again.
+    /// keyd did `action` (`ok`), or could not. Either way a lock leaves
+    /// the log-in believing "locked": a refused or unanswered Lock may
+    /// still have been done, and believing so only costs an Unlock that
+    /// was not needed. An unlock refused leaves it locked until `known`.
     pub fn done(&mut self, action: RingAction, ok: bool) {
         match action {
-            RingAction::Lock if ok => self.locked = true,
+            RingAction::Lock => self.locked = true,
             RingAction::Unlock if ok => self.locked = false,
             _ => {}
         }
+    }
+
+    /// What keyd's State said after an unlock that failed - it may have
+    /// unlocked after all (an answer given up on). None: no answer, and
+    /// the ring is believed locked.
+    pub fn known(&mut self, unlocked: Option<bool>) {
+        self.locked = unlocked != Some(true);
     }
 }
 
@@ -865,54 +920,118 @@ mod tests {
         assert_eq!(left, &[0; 6]);
     }
 
+    /// keyd-lock-1's review, bug 1: what the log-in believes never stops a
+    /// lock - keyd may have unlocked the ring after an answer the log-in
+    /// gave up on, or after a refusal - so every lock asks keyd again.
+    #[test]
+    fn every_lock_asks_keyd_whatever_the_log_in_believes() {
+        let mut ring = RingLock::new(true);
+        assert_eq!(ring.on(RingEvent::ScreenLocked), RingAction::Lock);
+        ring.done(RingAction::Lock, true);
+        assert_eq!(ring.on(RingEvent::ScreenLocked), RingAction::Lock, "a second lock still goes to keyd");
+        ring.done(RingAction::Lock, true);
+        assert_eq!(ring.on(RingEvent::Suspending), RingAction::Lock, "a suspend after a lock still goes to keyd");
+    }
+
     /// keyd-lock-1: the ring locked at the screen's lock and before a
-    /// sleep, opened only by a right password, each asked once.
+    /// sleep, opened only by a right password.
     #[test]
     fn the_ring_follows_the_lock_and_only_a_right_password_opens_it() {
-        let right = RingEvent::Checked(Check::Right);
-        let wrong = RingEvent::Checked(Check::Wrong { wait_ms: 1000 });
         let mut ring = RingLock::new(true);
-        // Unlocked: a password (none is asked unless locked) opens nothing.
-        assert_eq!(ring.on(right), RingAction::Nothing, "never unlocked when the log-in did not lock it");
-        assert_eq!(ring.on(wrong), RingAction::Nothing);
-        // The screen locks: the ring is locked, once.
+        let right = |ring: &RingLock| RingEvent::Checked { answer: Check::Right, began: ring.begin_check() };
+        let wrong = |ring: &RingLock| RingEvent::Checked { answer: Check::Wrong { wait_ms: 1000 }, began: ring.begin_check() };
+        // Never locked by the log-in: a password opens nothing.
+        assert_eq!(ring.on(right(&ring)), RingAction::Nothing, "never unlocked when the log-in did not lock it");
+        assert_eq!(ring.on(wrong(&ring)), RingAction::Nothing);
+        // The screen locks: the ring is locked.
         assert_eq!(ring.on(RingEvent::ScreenLocked), RingAction::Lock);
         ring.done(RingAction::Lock, true);
         assert!(ring.locked());
-        assert_eq!(ring.on(RingEvent::ScreenLocked), RingAction::Nothing, "locked already");
-        assert_eq!(ring.on(RingEvent::Suspending), RingAction::Nothing, "locked already");
         // A wrong password never opens it, however often.
         for _ in 0..3 {
-            assert_eq!(ring.on(wrong), RingAction::Nothing);
+            assert_eq!(ring.on(wrong(&ring)), RingAction::Nothing);
         }
         assert!(ring.locked());
         // The right one does.
-        assert_eq!(ring.on(right), RingAction::Unlock);
+        assert_eq!(ring.on(right(&ring)), RingAction::Unlock);
         ring.done(RingAction::Unlock, true);
         assert!(!ring.locked());
-        assert_eq!(ring.on(right), RingAction::Nothing, "opened already");
-        // A sleep coming locks it, without the screen saying so first.
-        assert_eq!(ring.on(RingEvent::Suspending), RingAction::Lock);
-        ring.done(RingAction::Lock, true);
-        assert!(ring.locked());
+        assert_eq!(ring.on(right(&ring)), RingAction::Nothing, "opened already");
         // keyd refused the unlock: still locked, the next right one tries again.
-        assert_eq!(ring.on(right), RingAction::Unlock);
+        assert_eq!(ring.on(RingEvent::ScreenLocked), RingAction::Lock);
+        ring.done(RingAction::Lock, true);
+        assert_eq!(ring.on(right(&ring)), RingAction::Unlock);
         ring.done(RingAction::Unlock, false);
         assert!(ring.locked());
-        assert_eq!(ring.on(right), RingAction::Unlock);
+        assert_eq!(ring.on(right(&ring)), RingAction::Unlock);
         ring.done(RingAction::Unlock, true);
-        // keyd refused the lock: not taken as locked, asked again next time.
+        // A lock keyd refused, or did not answer, is believed done: the
+        // next right password asks keyd to unlock rather than skip it.
         assert_eq!(ring.on(RingEvent::ScreenLocked), RingAction::Lock);
         ring.done(RingAction::Lock, false);
-        assert!(!ring.locked());
-        assert_eq!(ring.on(RingEvent::Suspending), RingAction::Lock);
+        assert!(ring.locked());
         // done() with Nothing changes nothing.
         ring.done(RingAction::Nothing, true);
-        assert!(!ring.locked());
+        assert!(ring.locked());
         // No ring (an administrator's session, keyd absent): nothing to do.
-        let none = RingLock::new(false);
-        for event in [RingEvent::ScreenLocked, RingEvent::Suspending, right, wrong] {
+        let mut none = RingLock::new(false);
+        for event in [RingEvent::ScreenLocked, RingEvent::Suspending, RingEvent::Woke, right(&none), wrong(&none)] {
             assert_eq!(none.on(event), RingAction::Nothing);
         }
+    }
+
+    /// Review bug 1: after an unlock that failed, keyd's State decides -
+    /// it may have unlocked after an answer the log-in gave up on.
+    #[test]
+    fn after_a_failed_unlock_keyd_s_state_decides() {
+        let mut ring = RingLock::new(true);
+        ring.on(RingEvent::ScreenLocked);
+        ring.done(RingAction::Lock, true);
+        let right = RingEvent::Checked { answer: Check::Right, began: ring.begin_check() };
+        assert_eq!(ring.on(right), RingAction::Unlock);
+        ring.done(RingAction::Unlock, false);
+        ring.known(Some(true));
+        assert!(!ring.locked(), "keyd unlocked it after all");
+        // And the next lock still goes to keyd.
+        assert_eq!(ring.on(RingEvent::ScreenLocked), RingAction::Lock);
+        ring.done(RingAction::Lock, true);
+        ring.done(RingAction::Unlock, false);
+        ring.known(Some(false));
+        assert!(ring.locked());
+        ring.known(None);
+        assert!(ring.locked(), "no answer: believed locked");
+    }
+
+    /// Review points 3 and 4: a suspend on its way stops checks, locks
+    /// the ring, and a right answer to a check begun before it opens
+    /// nothing - not even once the machine is back.
+    #[test]
+    fn no_check_and_no_unlock_across_a_suspend() {
+        let mut ring = RingLock::new(true);
+        ring.on(RingEvent::ScreenLocked);
+        ring.done(RingAction::Lock, true);
+        assert!(ring.may_check());
+        let began = ring.begin_check();
+        // The suspend comes while the password is being checked.
+        assert_eq!(ring.on(RingEvent::Suspending), RingAction::Lock, "a suspend always locks");
+        ring.done(RingAction::Lock, true);
+        assert!(!ring.may_check(), "no Argon2id while a suspend is on its way");
+        assert!(!ring.counts(began));
+        assert_eq!(ring.on(RingEvent::Checked { answer: Check::Right, began }), RingAction::Nothing, "not while sleeping");
+        // A right answer begun during the sleep counts for nothing either.
+        let during = ring.begin_check();
+        assert_eq!(ring.on(RingEvent::Checked { answer: Check::Right, began: during }), RingAction::Nothing);
+        // Back: checks again - but the answer begun before the sleep stays void.
+        assert_eq!(ring.on(RingEvent::Woke), RingAction::Nothing);
+        assert!(ring.may_check());
+        assert!(!ring.counts(began), "checked across a sleep: a new check is needed");
+        assert_eq!(ring.on(RingEvent::Checked { answer: Check::Right, began }), RingAction::Nothing);
+        let again = ring.begin_check();
+        assert!(ring.counts(again));
+        assert_eq!(ring.on(RingEvent::Checked { answer: Check::Right, began: again }), RingAction::Unlock);
+        // Woke with nothing before it changes nothing.
+        let mut fresh = RingLock::new(true);
+        assert_eq!(fresh.on(RingEvent::Woke), RingAction::Nothing);
+        assert!(fresh.may_check());
     }
 }

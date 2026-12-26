@@ -40,11 +40,11 @@ The ring is wrapped under a key derived from the user's password. Once its maste
 
 A wrong password never leaves the log-in. keyd's own per-user waits never see the lock's guesses, and the log-in's per-name waits (shared with its log-in prompt) are the only ones. The log-in answers the display before keyd's Session, so keyd's Argon2id is not added to what the display waits for (CHECK_PATIENCE_MS). For the few seconds that takes, a program may still be refused LOCKED after the screen is open.
 
-What decides is `gui::trusted::RingLock`, host-tested. Lock on ScreenLocked or Suspending, unless the log-in has already locked the ring. Unlock only on `Check::Right`, and only if the log-in locked it. `done` records whether keyd did it: a refused lock is not taken as locked, and a refused unlock leaves the ring locked for the next right password.
+What decides is `gui::trusted::RingLock`, host-tested. Every ScreenLocked and every Suspending sends keyd a Lock, whatever the log-in believes, because a second Lock does nothing (review bug 3). Unlock happens only on `Check::Right`, only if the log-in locked the ring, and only for a check that began and ended with no suspend in between (review bug 6). `done` records whether keyd did it. A refused lock is still taken as locked: the next lock asks keyd again anyway. After a refused unlock the log-in asks keyd's State, and keyd's answer decides (`known`; no answer counts as locked).
 
 ### Before a suspend: the log-in holds it too
 
-The display holds every suspend until the lock is drawn (k125-lock-1), but its READY could not wait for the log-in's Lock without one more answer kind on the checker. Instead **the log-in is a power watcher with a hold of its own** (`power_hold "login"`, through `power.watch`, the existing API). On EVENT_SUSPENDING it locks the ring, then says READY. The power service waits for every holder, so the machine sleeps only after both the lock is drawn and the ring is locked. The hold is taken only while the display has the log-in's checker. Without it nothing could open the ring again, so a suspend does not lock it. If the checker goes in the session's middle, the hold is let go of too.
+The display holds every suspend until the lock is drawn (k125-lock-1), but its READY could not wait for the log-in's Lock without one more answer kind on the checker. Instead **the log-in is a power watcher with a hold of its own** (`power_hold "login"`, through `power.watch`, the existing API). On EVENT_SUSPENDING it locks the ring, then says READY. The power service waits for every holder, so the machine sleeps only after both the lock is drawn and the ring is locked. The log-in's loop takes the power watch before the checker. It checks the power watch again just before and just after a password's Argon2id, and runs no check while a suspend is pending (the display is told Wrong, wait 0: "type it again"). A Lock that fails still says READY, so the machine is not kept awake, but the log says `[login] WARNING: suspending with user N's key ring unlocked: <why>`. `power.suspend-wait`, the power service's wait for READY, is now a guarded setting (servicefile's GUARDED_PREFIXES). Only settings.admin, which administrators and `setting` hold, may change it. Before, a session program could set it to 0 and the machine would sleep before the log-in's Lock. The hold is taken only while the display has the log-in's checker. Without it nothing could open the ring again, so a suspend does not lock it. If the checker goes in the session's middle, the hold is let go of too.
 
 ### A display started again
 
@@ -52,12 +52,25 @@ The ring lives in keyd, which a display restart does not touch: it stays locked.
 
 ## Hibernation
 
-k125-lock-1's journal says the hibernation snapshot "follows the same EVENT_SUSPENDING". It does not. `power` sends init HIBERNATE directly (the lid, a critical battery, the button), without telling the watchers EVENT_SUSPENDING (`power.rs`: `to_init.push(power::HIBERNATE)`, and `Action::Hibernate` at the button). So neither the screen nor the ring is locked before `hibernate image --keyring`. Locking the ring there would also break the image itself: `hibernate` asks keyd's HibernateUser for the image's key after the snapshot, and a locked ring answers LOCKED, so no image is written. The ring is not readable while the machine is hibernated anyway: the image is sealed with a key from that ring, and `hibernate resume` waits (WaitUser) for a fresh keyd to unlock it with the user's password at their log-in. Left as it is. See Not done for the case of a hibernate *while* the screen is locked.
+k125-lock-1's journal says the hibernation snapshot "follows the same EVENT_SUSPENDING". It does not. `power` sends init HIBERNATE directly (the lid, a critical battery, the button), without telling the watchers EVENT_SUSPENDING (`power.rs`: `to_init.push(power::HIBERNATE)`, and `Action::Hibernate` at the button). So neither the screen nor the ring is locked before `hibernate image --keyring`. Locking the ring there would also break the image itself: `hibernate` asks keyd's HibernateUser for the image's key after the snapshot, and a locked ring answers LOCKED, so no image is written. The ring is not readable while the machine is hibernated anyway: the image is sealed with a key from that ring, and `hibernate resume` waits (WaitUser) for a fresh keyd to unlock it with the user's password at their log-in. Left as it is.
+
+**A hibernate while the screen is locked** (review point 5). Before the review fix, HibernateUser answered LOCKED, so no image was written. Falling back to the system ring would have sealed the user's memory under a key any log-in can open. Now keyd's lock_user, just before it locks the ring, picks a 16-byte salt and keeps the ring's own image key for it (`keyring::HeldHibernate`). It keeps that one derived key, never the master key. While the ring is locked, HibernateUser answers OK with the salt, then the key (48 bytes; an unlocked ring's answer is the 32-byte key for the salt asked). `hibernate image` writes the image with that key and puts keyd's salt in its header (`keyring::hibernate_answer`, taken only while writing). `hibernate resume` asks with the header's salt as before, after WaitUser, so the user's password is still needed: the unlocked ring derives the same key from that salt. No new field or number: HibernateUser's answer is already "status, then the rest", and keyring.idl's comment says so. The kept key is dropped (wiped) at a Session unlock and when the ring is locked with no session.
 
 ## Bugs
 
 1. **users64-test would have failed on the new Lock.** users-4's test runs `keyring lock` in bob's session and wants it refused (`'^keyring: .*(refused|not a request on a session)'`, "bob's session could unlock a ring"). Found by reading users-test.sh before the boots, against keyd's new Lock branch. Cause: a session's Lock is now allowed, on purpose. Fix: the test keeps the check by asking `keyring unlock < note`, still refused, and checks the new behaviour too: `keyring: locked`, keyd's `ring locked, their session kept`, and `keyring list` answering `the keyring is locked`. keyd's refusal text for a session's channel was also wrong now ("unlocked and locked with the session"); it says "unlocked by its user's log-in alone". Proof: users64-test (Tests).
 2. **A checker that went would have left a suspend locking a ring nothing could open.** Found in review: the power hold was kept after the display let go of the checker. Fix: the hold is closed with the checker.
+
+### Bugs found by review (the coordinator's review, 2026-12-26)
+
+Each fix has a test that failed before it. The new commits are on the same branch, with no amend.
+
+3. **The log-in could believe the ring locked while keyd had it unlocked.** (a) A Session that timed out on the log-in's side while keyd unlocked later. (b) keyd's add_session failing after the unlock: keyd locked the ring again only if no channel held it, and a locked screen's session always holds one. Then RingLock skipped every later Lock. Fix: every ScreenLocked and Suspending sends Lock. After a failed unlock the log-in asks keyd's State. keyd puts a ring back as it found it when its Session is refused (`keyring::relock_after_refused_session`). Tests: `every_lock_asks_keyd_whatever_the_log_in_believes` and `after_a_failed_unlock_keyd_s_state_decides` (gui), `a_refused_session_leaves_a_locked_ring_locked` (keyring).
+4. **`passwd` while the user's screen was locked set their ring aside, with every key in it.** Rewrap answered LOCKED, and ring_follows_password treats that as a logged-out user's ring and retires it. Fix: keyd answers a locked ring with a live session REFUSED, "the user's ring is locked (their screen is locked): unlock the screen first" (`keyring::rewrap_answer`). passwd asks first, with an empty password that keyd never takes, and changes nothing if refused. If the screen locks between that question and the Rewrap, a REFUSED is said and the ring is never retired. Test: `a_live_locked_ring_is_not_a_logged_out_one`.
+5. **A suspend could sleep with the ring unlocked.** The power service waits 2 s; the log-in could be in Argon2id then; a session program could set `power.suspend-wait` to 0. Fix: power events are taken first and no check runs while a suspend is pending; a failed Lock is logged loudly; `power.suspend-wait` is guarded. Tests: `no_check_and_no_unlock_across_a_suspend` (gui), `guarded_settings_are_changed_on_settings_admin_only` (servicefile).
+6. **A right password racing a suspend opened the ring after it.** Fix: a check that began before a Suspending (RingLock counts suspends) does not unlock, and from Suspending until Woke nothing is checked. The user types the password again after the resume. Test: `no_check_and_no_unlock_across_a_suspend`.
+7. **A hibernate while the screen was locked wrote no image** (formerly in Not done). Fix: keyd's kept image key, under Hibernation. Test: `a_held_hibernation_key_is_the_ring_s_for_its_own_salt`.
+8. **Message bytes stayed in the kernel's freed heap.** A password crossing the kernel (the lock's, to the log-in and keyd) was left in the freed `Vec<u8>` of `kernel64::channel::Message`. Fix (TheKernel): `channel::Bytes` zeroes its bytes with volatile stores when freed: received, discarded at a close, or refused. Test: `a_message_s_bytes_are_wiped_before_they_are_freed`. Cost: under Tests (ipcbench64).
 
 ## Tests
 
@@ -68,6 +81,11 @@ Host:
 | `cd gui && cargo test --release --lib` | 321 passed: `the_ring_follows_the_lock_and_only_a_right_password_opens_it` (new), and CHECK_LOCKED in `program_doors_checkers_and_their_answers_go_there_and_back` |
 | `cd protocols && cargo test --release` | 51 passed: the written-out CheckLocked is what `gui::protocol` writes |
 | `cd keyring && cargo test --release` | 38 passed (the crate is unchanged) |
+| after the review fixes: `cd gui && cargo test --release --lib` | 324 passed |
+| `cd keyring && cargo test --release` | 41 passed: `a_live_locked_ring_is_not_a_logged_out_one`, `a_refused_session_leaves_a_locked_ring_locked`, `a_held_hibernation_key_is_the_ring_s_for_its_own_salt` |
+| `cd servicefile && cargo test --release` | 55 + 5 passed (power.suspend-wait guarded) |
+| `cd kernel/kernel64 && cargo test --lib --target x86_64-unknown-linux-gnu` | 769 passed, 3 ignored: `channel::tests::a_message_s_bytes_are_wiped_before_they_are_freed` |
+| `make idl`, `make idl-check` after the review fixes | pass: keyring.idl's HibernateUser comment only |
 | `make idl`, `make idl-check` | pass: `idl/abi.lock` gains CheckLocked's layout; keyring's layouts and version unchanged |
 | `cargo check` of display, shell, keyd, keyring; `make iso64` | no warnings |
 
@@ -83,6 +101,21 @@ Hand mutants (`kl-mutants.py`, each applied alone, the tests run, restored and c
 - CHECK_LOCKED with bytes after it;
 - CHECK_LOCKED with the question's kind 1.
 
+Hand mutants for the review fixes (`kl-mutants2.py`): **13 of 13 failed a test**:
+- 1: a Lock held back when the log-in believes the ring locked (the review's bug);
+- 1: a refused lock not taken as locked;
+- 1: no State answer taken as unlocked;
+- 1b: keyd's old rule, re-locking only with no channels;
+- 2: a live, locked ring answered as a logged-out user's;
+- 2: a logged-out user's ring refused instead of set aside;
+- 3: checks while a suspend is pending;
+- 3: never checking again after the wake;
+- 3: power.suspend-wait unguarded;
+- 4: a check across a sleep still counting;
+- 4: suspends not counted;
+- 4: unlocking while going to sleep;
+- 5: a resume taking keyd's salt.
+
 Boots (one at a time in this tree, KVM, through the shared boot slots; 2026-12-25/26):
 
 | Test | Result |
@@ -96,14 +129,31 @@ Boots (one at a time in this tree, KVM, through the shared boot slots; 2026-12-2
 | `make power64-test`, run 1 | **failed** in its boot `pc-reboot`: `CPU EXCEPTION 2: non-maskable interrupt` in the kernel's own scheduler self-test thread "churn" (`Scheduler::offer`), before init. The kernel is k125-lock-1's (1b5f5bff), unchanged here, and the load average was 14-19 then. Not this branch's |
 | `make power64-test`, run 2 | **passed**: all six boots, pc-reboot among them |
 
+Boots after the review fixes (one at a time in this tree, through the boot slots, 2026-12-26), all **passed** on the first run:
+- `make chooser64-test`: bob's keyd line now ends `; a hibernation key kept`, and the rest is as before: wrong, then right, `keyring: wait: unlocked`.
+- `make users64-test`, `make gui64-test`, `make aarch64-gui-test`, `make suspend64-test`, `make power64-test`, `make boot64-test`, `make quickboot64-test`, `make ipcbench64-test`.
+
+The cost of the kernel's wipe (`make ipcbench64-test`, `build/ipcbench64.log.summary`). Run A and run C have the wipe. Run B is the same tree with the wipe's loop compiled out, run between A and C. The load average was 9-10 from other work on the machine.
+
+| PC (kvm), 1 CPU | A (wipe) | B (no wipe) | C (wipe) |
+|---|---|---|---|
+| round trip, two programs, median | 7674 ns | 6674 ns | 5880 ns |
+| round trip, two threads, median | 7608 ns | 7093 ns | 6285 ns |
+| messages, 1 KiB | 149 MB/s | 190 MB/s | 173 MB/s |
+| shared memory (no messages: the noise) | 5027 MB/s | 7100 MB/s | 11413 MB/s |
+| plain calls, 4 clients, 1 thread | 54393/s | 79765/s | 114987/s |
+
+On 2 CPUs and on AArch64 the spread is the same. C beats B in every column, and A loses to it in every column. The shared-memory column passes no message at all, yet varies more than twofold. So these runs cannot show a cost of a few per cent either way, and none shows one beyond the noise. The wipe is one store per 8 bytes, against two copies of the same bytes a message already makes (in and out of the kernel). So it is kept for every message, not only those marked secret: there is no `secret` marker in this base (k218-wifi-2's), and a per-message flag would need an abi change. A quiet machine would give a cleaner number. Not done.
+
 ## Not done
 
 - **CheckAsk's password field is not marked `secret`.** Not done: needs k218-wifi-2 (8ca49e375 brings tools/idl's `secret` marker; this base has none).
 - **The checker's kind 2 (CHECK_LOCKED) needs MaK-WSL's yes as a number.** It is outside the registries named for this work, on MaK-WSL's own checker channel. No keyd request or status is new: keyring.idl's text changed for Lock and Session only, not its version or layouts, so it does not clash with j102-kernel-1's 40-42 and NOT_YET 14.
-- **A hibernate while the screen is locked writes no image.** HibernateUser answers LOCKED for a locked ring, so a critical battery or the lid while the user is away at a locked screen leaves the machine on, where before this branch it wrote an image. Choices for MaK-WSL (K245) and the user: `hibernate` falls back to the system ring when the user's is locked (the image holds a locked screen and a locked ring, so a resume at any log-in shows only the lock), or it stays as it is.
+- **The hibernation key kept while locked is an interim answer.** keyd holds one image key for its own salt for as long as the screen is locked, so a memory read of keyd then gives that image's key (not the ring's). The later design: at the lock keyd keeps only the public half of an X25519 key whose private half is sealed under the ring. A hibernate then seals the image key to that public key (ephemeral X25519, then HKDF), and nothing in memory can open the image until the password unlocks the ring. It needs a new image header version (MaK-WSL's K245) and no new keyd number. A hibernate while locked is not booted: no boot test has a user's session at hibernate (the path is host-tested, and chooser64-test sees keyd keep the key at the lock).
+- **The machine's message bytes are wiped, but not the senders' and receivers' own buffers** beyond what each program already does (the log-in, display and keyd wipe theirs).
 - **Locking before a suspend is not booted.** suspend64-test and power64-test have no user's session. The path is `RingLock` (host-tested, the "lock skipped at suspend" mutant) and the power service's holders (suspend-3's, booted there). A boot that logs a user in, locks and suspends would need suspend-test to make users.
 - **SSH sessions joined to the same ring** (logind's Join) see it locked while the console's screen is locked, and a new Join is refused LOCKED meanwhile. That is the ring's one state; said here, not changed.
-- The user's files key already given to the file service for the session (K184, `user_key_give`) is not taken back at the lock.
+- **The user's files key stays in the file service across the lock and across a suspend.** K184's `user_key_give` handed it over at log-in, and it is not taken back at the lock, so files stay readable to the file service (their session's programs keep working behind the lock). Anyone who can read memory then, by a cold boot or by DMA from a device, gets the files key even while the screen and the ring are locked. Taking it back needs the file service to close the user's open files and to have the key given again at the unlock, which is K184's design. Not done here.
 
 ## Testing note
 
@@ -116,7 +166,7 @@ By hand (`make run64`, with a user, as k125-lock-1's step 5):
 4. `suspend` while logged in: `[login] user 1001's key ring locked: the machine is about to sleep` before the sleep; the machine wakes locked, and bob's password opens both.
 
 Reviewed: the whole diff, read as a reviewer before committing:
-- **Errors:** a refused Lock or Session is said and not taken as done (`RingLock::done`).
+- **Errors:** a refused Lock or Session is said (`RingLock::done`; since the review fixes a refused Lock still counts as locked, and the next Lock asks again).
 - **Handles:** the log-in's ring copy is closed on every path out of the session (a Drop), and so is the power watch. The extra Session channel is dropped at once.
 - **Bounds:** the messages are 1 byte or MESSAGE_MAX buffers.
 - **Wiping:** the password is wiped on all three sides, and is never logged (chooser-test greps the log for both passwords).
@@ -125,3 +175,11 @@ Reviewed: the whole diff, read as a reviewer before committing:
 - **Debug output:** none left.
 
 Found: bug 2 (the hold kept after the checker went), fixed.
+
+Reviewed again after the review fixes, the whole new diff as a reviewer before committing:
+- **Races:** a power event is taken before a check. A suspend between a check's start and its end voids a right answer (RingLock's count). A screen lock between passwd's question and its Rewrap gets REFUSED, never a retire.
+- **Errors:** a failed Lock still says READY and logs a WARNING. A failed unlock asks keyd's State, and no answer counts as locked.
+- **Wiping:** the held hibernation key is a `Secret`, wiped on drop. hibernate wipes its copy of the reply and the key bytes. The kernel's volatile wipe is followed by a compiler fence.
+- **Bounds:** HibernateUser's 48 bytes fit hibernate's 64-byte reply. Only exactly 32 or 48 data bytes are taken.
+- **Authority:** `power.suspend-wait` is now settings.admin's alone. keyd's REFUSED says why and changes nothing.
+- **Numbers:** no new request, status, door kind or window event. CHECK_LOCKED (kind 2) is still waiting on MaK-WSL's yes.

@@ -53,12 +53,17 @@ pub fn log_line(name: &str, value: &str) -> String {
 ///   settings.change, and a program asking for it in its manifest would
 ///   be given it - none of them may loosen a limit kept on programs.
 ///
+/// - `power.suspend-wait` (keyd-lock-1): how long a suspend waits for its
+///   holders - the display drawing the lock, the log-in locking the
+///   user's key ring. Lowered to nothing by a program in a session, the
+///   machine would sleep with the ring unlocked and the windows showing.
+///
 /// A setting that weakens the log-in, keys, updates or the packet filter
 /// must be named under one of these, or this list given its prefix. The
 /// rest - every name in use besides those (terminal.*, desktop.*,
-/// audio.volume, speech.*, power.*, test.*) - says how the machine looks,
+/// audio.volume, speech.*, power.* but suspend-wait, test.*) - says how the machine looks,
 /// sounds or behaves for whoever is at it, and stays on settings.change.
-pub const GUARDED_PREFIXES: &[&str] = &["ssh.", "desktop.window-limit"];
+pub const GUARDED_PREFIXES: &[&str] = &["ssh.", "desktop.window-limit", "power.suspend-wait"];
 
 /// Whether a change to `name` is taken only on "settings.admin"
 /// (GUARDED_PREFIXES).

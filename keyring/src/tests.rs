@@ -1234,3 +1234,60 @@ fn a_key_had_on_keyring_bluetooth_seals_and_unseals_alone() {
     }
     assert!(bluetooth_key_refuses(&[]).is_some());
 }
+
+/// keyd-lock-1's review, bug 2: a ring a live session holds, locked with
+/// its screen, is never answered as a logged-out user's - the log-in
+/// would set it aside, and every key kept in it with it.
+#[test]
+fn a_live_locked_ring_is_not_a_logged_out_one() {
+    assert_eq!(rewrap_answer(true, 1), RewrapAnswer::Rewrap);
+    assert_eq!(rewrap_answer(true, 0), RewrapAnswer::Rewrap);
+    assert_eq!(rewrap_answer(false, 0), RewrapAnswer::NotLive);
+    assert_eq!(rewrap_answer(false, 1), RewrapAnswer::LiveLocked, "its screen is locked: refused, never set aside");
+    assert_eq!(rewrap_answer(false, 64), RewrapAnswer::LiveLocked);
+}
+
+/// keyd-lock-1's review, bug 1b: a Session refused after its unlock (no
+/// room for its channel) leaves the ring as it found it - locked if it
+/// was, whatever channels hold it (the screen lock's).
+#[test]
+fn a_refused_session_leaves_a_locked_ring_locked() {
+    assert!(relock_after_refused_session(false, 0));
+    assert!(relock_after_refused_session(false, 3), "locked by the screen, held by its session: locked again");
+    assert!(!relock_after_refused_session(true, 3), "it was unlocked: the session's channels keep it so");
+    assert!(relock_after_refused_session(true, 0), "nothing holds it: locked, as when the last session goes");
+}
+
+/// keyd-lock-1's review, point 5: the hibernation key kept through a
+/// screen lock is the ring's own for keyd's salt - the unlocked ring
+/// gives the same key for that salt again, so the resume still needs the
+/// password - and it says salt then key.
+#[test]
+fn a_held_hibernation_key_is_the_ring_s_for_its_own_salt() {
+    let mut disk = Disk::default();
+    let mut random = Counter(11);
+    let mut ring = Ring::new();
+    assert!(HeldHibernate::hold::<Ours>(&ring, &mut random).is_err(), "a locked ring holds nothing");
+    ring.unlock::<Ours>(b"correct horse", &mut disk, &mut random).unwrap();
+    let held = HeldHibernate::hold::<Ours>(&ring, &mut random).unwrap();
+    let other = HeldHibernate::hold::<Ours>(&ring, &mut random).unwrap();
+    assert_ne!(held.salt, other.salt, "a salt of its own each time");
+    ring.lock();
+    let mut data = Vec::new();
+    held.answer(&mut data);
+    assert_eq!(data.len(), 48);
+    let asked = [9u8; HIBERNATE_SALT];
+    let (salt, key) = hibernate_answer(&data, &asked, true).unwrap();
+    assert_eq!(salt, held.salt);
+    assert_eq!(hibernate_answer(&data, &asked, false), None, "a resume takes no salt from keyd");
+    // The resume: the ring unlocked by the password derives it again.
+    ring.unlock::<Ours>(b"correct horse", &mut disk, &mut random).unwrap();
+    assert_eq!(&key[..], ring.hibernate_key::<Ours>(&salt).unwrap().bytes());
+    // An unlocked ring's answer: the key for the salt asked.
+    let k = ring.hibernate_key::<Ours>(&asked).unwrap();
+    assert_eq!(hibernate_answer(k.bytes(), &asked, false), Some((asked, <[u8; 32]>::try_from(k.bytes()).unwrap())));
+    assert_eq!(hibernate_answer(k.bytes(), &asked, true).map(|(salt, _)| salt), Some(asked));
+    for wrong in [0usize, 16, 31, 33, 47, 49] {
+        assert_eq!(hibernate_answer(&vec![1u8; wrong], &asked, true), None, "{wrong} bytes");
+    }
+}

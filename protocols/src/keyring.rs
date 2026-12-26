@@ -338,7 +338,7 @@ impl<'a> Hibernate<'a> {
     }
 }
 
-/// Since version 4 (k245-keyd-1). On keyring.hibernate only: as Hibernate, but from user `user`'s own ring (users-4) - the key an image of their session is sealed with, so that only their log-in opens it. Answered Answer with its 32 bytes, or LOCKED if their ring is not unlocked (no session of theirs); the answer channel is closed after.
+/// Since version 4 (k245-keyd-1). On keyring.hibernate only: as Hibernate, but from user `user`'s own ring (users-4) - the key an image of their session is sealed with, so that only their log-in opens it. Answered Answer with its 32 bytes, or LOCKED if their ring is not unlocked (no session of theirs); the answer channel is closed after. Since keyd-lock-1 (no new layout): while their ring is locked with their screen, the key keyd kept at that lock for a salt of its own - the 16-byte salt, then the 32-byte key - which the image is then written with (its header carries that salt); never the master key, and the resume still needs their password.
 ///
 /// Its handles, in order: answer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
