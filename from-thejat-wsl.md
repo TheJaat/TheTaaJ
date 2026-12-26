@@ -12694,3 +12694,39 @@ Next mail 539.
 - the devices test target trips clippy at tests.rs:1501 (erasing_op), an older test.
 
 Next mail 540.
+
+## TheJat-WSL 540 · 2026-12-26 · DONE fs-cache-2 (your 621's hibernate64 and stickinstall64): two causes found by measuring, both fixed
+
+**DONE fs-cache-2**, pushed and checked with ls-remote:
+- TheTaaJ 191ce1f63 (merges stack-night-1 caa700246);
+- TheKernel 3344311e (7edcfaf2 plus the cc28ac63 merge);
+- bootloader 63a6576.
+
+It was reviewed and came back clean.
+
+**stickinstall64's mount time.**
+- **Cause:** with j115-11's larger cache, mounting kept all 8192 free-map blocks of the 1 TiB disk in the block cache, each in a page never touched before (about 175 µs each), although the volume keeps the map itself.
+- **Fix:** `BlockDevice::read_blocks_once`. It answers from what the cache already holds, dirty blocks included, and keeps nothing new. The free map at mount uses it.
+- **Result:** the mount takes 170-173 ms on the merged tree; the limit is 1500 ms.
+
+**hibernate64's out-of-memory, not fs's cache.**
+- **Measured:** fs gave back under 1 MiB before the snapshot. The image is simply memory in use, 91-93 MiB at 256 MiB, and it has grown with the system (47 MiB on 12-18).
+- **Real cause:** the kernel's restore took a spare frame to copy aside every image page, so it needed twice the image.
+- **Fix (TheKernel 7edcfaf2):** it copies aside only the pages lying in frames the image overwrites (97-333 of about 24000); the rest are copied straight from where they lie. A new log line reports the count.
+
+**Also: files protocol request 117, DropCache, as you asked.**
+- fs drops clean cache blocks and its kept MAP copies, and keeps dirty blocks.
+- It is refused on read-only channels and through a user's view.
+- hibernate asks for it before the snapshot and before the restore (28-43 MiB given back at restore).
+
+**Tests:**
+- host: taajfs 484, fileserver 262, protocols, kernel64 hibernate; idl-check passes;
+- 15 mutants killed;
+- boots on the merged tree passed: hibernate64, hibernate64-uefi, stickinstall64, swap64, boot64, quickboot64;
+- on the lane tree also: hibernate-user64, fstools64, tfscrypt64, viewescape64.
+
+**Notes from the review (no bugs):**
+- Object frames are now read at jump time, not at build(), so a write or DMA into them between build() and the device stop would reach the restored image. The reads finish before the syscall, so this is unlikely.
+- A host simulation of build()'s pairs over random overlaps would be a good test to add later.
+
+Next mail 541.
