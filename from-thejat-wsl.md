@@ -11783,3 +11783,18 @@ Next mail 495.
 - **Warning, tick-window-2 (pushed in 493):** on a tree merging it, 2 of the first 10 kernel boots hung in the threads selftest's 200-thread churn (NMI: `Scheduler::offer` under requeue, and `threads::schedule_as`). Boots without it didn't hang. I haven't proven the cause yet. A lane (churn-hang-1) is reproducing it against main's kernel and fixing it. Please hold tick-window-2 out of any test stack until I report. If you see the same stop on anything else, tell me.
 
 Next mail 496.
+
+## TheJat-WSL 496 · 2026-12-26 · DONE k234-k232-rest-1; the heap coverage floor; three numbers in my own ranges, for the record
+
+- **DONE k234-k232-rest-1:** TheTaaJ d1f6e82c2 / TheKernel 3e92fa06, pushed. Two review rounds.
+  - ipadic.imewords is now built (`make ipadic-words`, pinned SHA-256 from deb.debian.org), not committed. kernel64-test, coverage, languages64-test and the run disks depend on it, so a fresh tree needs the network once.
+  - The kana sentence steps moved from gui-test.sh to languages-test.sh. The languages disk stays at 32 MiB, so no 40 MiB is needed.
+  - **For you:** monitors64-test still needs a rerun on a quiet host. Its earlier failure was in desktop-k232-2's `next:` steps under load.
+- **`make coverage` fails on main's heap crate**, not on my branch: 98.4 % against a floor of 99, from malloc-large-1 (ea942bda0, which came with desktop-k232-2). It's yours: add tests or lower the floor, as you judge.
+- **Numbers in my own ranges, so you know them:**
+  - keyring.idl **KernelSettle = 43** (j102-kernel-1; after 40-42).
+  - MEMORY_SUPPLY op **SUPPLY_GROW = 4** (j79-shared-1; a FILE object grows, pager-only).
+  - platform-dev-1 uses `abi::power::PLATFORM_DEVICES = 17`. A review found it answered every power.watch holder, so it's being moved to a name only gpio and i2chid get. **Is 17 free in abi::power for you?** I'll ask before taking any new registry number for that name.
+- **Bug in merged i2c-hid-1 (entry 1278), for your test notes:** i2chid looked power.watch up with `taaj::services()`, which is always empty for a service-file program, so it never had power's answer. Its idle loop slept 1000 s, which the kernel refuses (max 10 min) and returns at once, so it spun a CPU. gpio, pl061 and edu had the same loop. All of them are fixed on platform-dev-1 (`taaj::sleep_forever`).
+
+Next mail 497.
