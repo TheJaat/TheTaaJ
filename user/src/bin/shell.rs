@@ -3072,6 +3072,11 @@ impl Shell {
         // start refused (users64-test's fourth run: every ls and cat).
         let session_names: Vec<(&str, &str)>;
         let has = self.session_has();
+        // build-code asked for only by a shell that holds carried.build-code
+        // - this one, or a session given it (USER_NAMES); a remote
+        // session (logind's REMOTE_NAMES) is not: rustc then starts as any
+        // dynamic program, without build-code, instead of not at all.
+        let carry = carry && has.as_ref().is_none_or(|has| has.iter().any(|name| name == imaged_decide::CARRIED_CODE));
         let names = match &*has {
             Some(has) => {
                 session_names = names.iter().copied().filter(|&(_, old)| has.iter().any(|name| name == old)).collect();
@@ -3223,24 +3228,54 @@ impl Shell {
             },
             false => None,
         };
-        let sent = match carried.or(self.init) {
-            Some(init) => taaj::send(init, &message[..length], handles),
-            None => Err(Error::InvalidArgument),
+        // Busy (abi::init::BUSY, k261-cargo-2's third review): init could
+        // not check one more start for build-code now, and handed the
+        // handles back but the answer's channel - asked again a little
+        // later with them, as libc's posix_spawn does, then not started.
+        let mut handles = handles.to_vec();
+        let mut answer = answer;
+        let mut busy = 0;
+        let mut reply = [0u8; 64];
+        let mut handle = [0u64; abi::MESSAGE_HANDLES_MAX as usize];
+        let answered = loop {
+            let sent = match carried.or(self.init) {
+                Some(init) => taaj::send(init, &message[..length], &handles),
+                None => Err(Error::InvalidArgument),
+            };
+            if sent.is_err() {
+                close_all(handles.iter().copied().chain([answer]).chain(carried)); // not sent: still ours
+                self.tell(b"cannot reach init: cannot run programs\n");
+                return None;
+            }
+            // An init that ends with the request in hand closes its end:
+            // an error here, not a wait for ever.
+            let answered = taaj::receive(answer, &mut reply, &mut handle);
+            let _ = taaj::close(answer);
+            match answered {
+                Ok((n, count)) if carried.is_some() && &reply[..n] == abi::init::BUSY && count + 1 == handles.len() => {
+                    busy += 1;
+                    if busy == CARRY_BUSY_TRIES {
+                        close_all(handle[..count].iter().copied().chain(carried));
+                        tell!(self, "run: {name}: init is checking as many rustc starts for build-code as it can; try again\n");
+                        return None;
+                    }
+                    taaj::sleep(busy);
+                    let Ok((ours, theirs)) = taaj::channel_create() else {
+                        close_all(handle[..count].iter().copied().chain(carried));
+                        self.tell(b"cannot reach init: cannot run programs\n");
+                        return None;
+                    };
+                    answer = ours;
+                    handles.clear();
+                    handles.extend_from_slice(&handle[..count]);
+                    handles.push(theirs);
+                }
+                answered => break answered,
+            }
         };
         if let Some(channel) = carried {
             let _ = taaj::close(channel);
         }
-        if sent.is_err() {
-            close_all(handles.iter().copied().chain([answer])); // not sent: still ours
-            self.tell(b"cannot reach init: cannot run programs\n");
-            return None;
-        }
-        let mut reply = [0u8; 64];
-        let mut handle = [0u64; 1];
-        // An init that ends with the request in hand closes its end: an
-        // error here, not a wait for ever.
-        let answered = taaj::receive(answer, &mut reply, &mut handle);
-        let _ = taaj::close(answer);
         match answered {
             Ok((2, 1)) if &reply[..2] == b"ok" => {
                 // SIGCHLD when it ends (shell-7, `trap CMD CHLD`), as libc
@@ -3249,7 +3284,8 @@ impl Shell {
                 let _ = taaj::process_notify(handle[0], abi::signal::SIGCHLD);
                 Some(handle[0])
             }
-            Ok((n, _)) => {
+            Ok((n, count)) => {
+                close_all(handle[..count].iter().copied());
                 self.tell(&reply[..n]);
                 self.tell(b"\n");
                 None
@@ -3261,6 +3297,11 @@ impl Shell {
         }
     }
 }
+
+/// How often the shell asks again for a start init answered busy
+/// (abi::init::BUSY), a tick more each time, before it gives up
+/// (k261-cargo-2's third review; libc's posix_spawn asks as often).
+const CARRY_BUSY_TRIES: u64 = 8;
 
 impl Shell {
     /// Waits for the foreground programs to end - one, or the several

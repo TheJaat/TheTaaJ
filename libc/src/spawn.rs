@@ -1303,8 +1303,12 @@ fn start(
             // asks init for build-code (abi::init::CARRY_CODE), and init
             // decides - on the very object it starts, so it is handed the
             // sealed file, never an image: init checks it and has imaged
-            // prepare it. Not for an exec, nor in a tree of its own.
-            let carry = root.is_none() && !exec && crate::imaged::asks_code(&file);
+            // prepare it. Not for an exec, nor in a tree of its own; only
+            // by a program holding carried.build-code, and never started
+            // stopped for a scheduling level (init refuses it: the
+            // process handle would come back with DEBUG) - the third
+            // review.
+            let carry = root.is_none() && !exec && level.is_none() && crate::imaged::asks_on_carried(&listed, &file);
             // K216: a program linked against shared libraries is started
             // from the image imaged prepares; a static one asks nothing.
             let image = match carry {
@@ -1320,7 +1324,7 @@ fn start(
                 }
             };
             times.mark(5);
-            let asked = ask_init(&file, &directory, image, name, arguments, standard, environment, root.as_ref(), exec, level.is_some(), &listed, carry);
+            let asked = ask_init(&file, &directory, image, size, name, arguments, standard, environment, root.as_ref(), exec, level.is_some(), &listed, carry);
             // Started stopped (ask_init's `stopped`): its priority, then let go.
             let asked = match (asked, level) {
                 (Ok(process), Some(level)) => give_scheduling(process, level),
@@ -1694,6 +1698,7 @@ fn ask_init(
     file: &str,
     directory: &str,
     image: Handle,
+    file_size: u64,
     name: &str,
     arguments: &[String],
     standard: Standard,
@@ -1843,14 +1848,12 @@ fn ask_init(
     // is its file's own name, cut there if need be. Which file it is goes
     // apart, in `file`.
     let name = process_name(name);
-    // build-code asked for (k261-cargo-2, second review; `carry`): on
-    // carried.build-code's channel if this program holds that name - init
-    // hands build-code only to a request that came there - else on
-    // init's, as any start, where init hands none. The channel is looked
-    // up for this start and let go of after it; not found, the start is
-    // refused (EPERM), as every failure on this path.
-    let flags = if carry { flags | abi::init::CARRY_CODE } else { flags };
-    let carried = match carry && crate::imaged::asks_on_carried(listed, file) {
+    // build-code asked for (k261-cargo-2; `carry`): on carried.build-code's
+    // channel, which this program holds - asked only then (the third
+    // review: on init's own channel init ignores it). The channel is
+    // looked up for this start and let go of after it; not found, the
+    // start is refused (EPERM), as every failure on this path.
+    let mut carried = match carry {
         true => match services.lookup(crate::imaged::CARRIED_CODE) {
             Ok(channel) => Some(channel),
             Err(_) => {
@@ -1861,16 +1864,16 @@ fn ask_init(
         false => None,
     };
     // Until the request is sent: the handles, and that channel too.
-    let give_up = |given: &[Handle]| {
+    let give_up = |given: &[Handle], carried: Option<Handle>| {
         close_given(given);
         if let Some(channel) = carried {
             let _ = taaj::close(channel);
         }
     };
-    let request = abi::init::Run { kind, flags, name, directory, file: &whole, arguments };
+    let encode = |flags: u16, message: &mut [u8]| abi::init::Run { kind, flags, name, directory, file: &whole, arguments }.encode(message);
     let mut message = [0u8; abi::MESSAGE_MAX as usize];
-    let Some(size) = request.encode(&mut message) else {
-        give_up(&given);
+    let Some(mut size) = encode(if carry { flags | abi::init::CARRY_CODE } else { flags }, &mut message) else {
+        give_up(&given, carried);
         return Err(E2BIG);
     };
     // An exec's (J57, abi::init::EXEC): this process's ticket, last
@@ -1880,49 +1883,89 @@ fn ask_init(
         match taaj::exec_ticket() {
             Ok(ticket) => given.push(ticket),
             Err(_) => {
-                give_up(&given);
+                give_up(&given, carried);
                 return Err(ENOMEM);
             }
         }
     }
-    let Ok((mine, theirs)) = taaj::channel_create() else {
-        give_up(&given);
-        return Err(ENOMEM);
-    };
-    given.push(theirs);
-    // One call for the request and its answer (call-reply-1, K212): init
-    // is woken onto this CPU and the answer back, where a send and then
-    // a receive woke each across CPUs (spawn-7). The request goes on the
-    // channel every asker shares; the answer comes at `mine`, whose far
-    // end the request carries. (How much a start gains depends on init
-    // waiting soon after it answers: call-reply-1's journal.)
     let mut answer = [0u8; 128];
-    let mut process = [0u64; 1];
-    let mut sent = taaj::call_reply(carried.unwrap_or(init), &message[..size], &given, mine, &mut answer, &mut process, None);
-    // init's end gone, the request not sent (spawn-10): the handle kept
-    // is an init's that has ended - an init started again has another.
-    // Looked up afresh, and asked once more; the handles are still ours.
-    // (carried.build-code's channel, just looked up, is not kept.)
-    if let (Err(taaj::CallReplyError { error: taaj::Error::PeerClosed, sent: false }), None) = (&sent, carried) {
-        if let Some(again) = taaj::start::kept_again(taaj::start::Kept::Init, init) {
-            sent = taaj::call_reply(again, &message[..size], &given, mine, &mut answer, &mut process, None);
+    // Room for every handle sent: a busy answer brings them all back.
+    let mut process = [0u64; abi::MESSAGE_HANDLES_MAX as usize];
+    let mut busy = 0;
+    let (reply, mine) = loop {
+        let Ok((mine, theirs)) = taaj::channel_create() else {
+            give_up(&given, carried);
+            return Err(ENOMEM);
+        };
+        given.push(theirs);
+        // One call for the request and its answer (call-reply-1, K212):
+        // init is woken onto this CPU and the answer back, where a send
+        // and then a receive woke each across CPUs (spawn-7). The request
+        // goes on the channel every asker shares; the answer comes at
+        // `mine`, whose far end the request carries. (How much a start
+        // gains depends on init waiting soon after it answers:
+        // call-reply-1's journal.)
+        let mut sent = taaj::call_reply(carried.unwrap_or(init), &message[..size], &given, mine, &mut answer, &mut process, None);
+        // init's end gone, the request not sent (spawn-10): the handle
+        // kept is an init's that has ended - an init started again has
+        // another. Looked up afresh, and asked once more; the handles are
+        // still ours. (carried.build-code's channel, just looked up, is
+        // not kept.)
+        if let (Err(taaj::CallReplyError { error: taaj::Error::PeerClosed, sent: false }), None) = (&sent, carried) {
+            if let Some(again) = taaj::start::kept_again(taaj::start::Kept::Init, init) {
+                sent = taaj::call_reply(again, &message[..size], &given, mine, &mut answer, &mut process, None);
+            }
         }
-    }
+        let reply = match sent {
+            Ok(reply) => Ok(reply),
+            Err(failed) if !failed.sent => {
+                give_up(&given, carried); // not sent: still ours
+                let _ = taaj::close(mine);
+                return Err(EIO);
+            }
+            // Sent, the wait broken off (a signal's handler ran): the
+            // answer still comes to `mine` - waited for there, never asked
+            // twice.
+            Err(taaj::CallReplyError { error: taaj::Error::Interrupted, .. }) => taaj::receive(mine, &mut answer, &mut process),
+            Err(failed) => Err(failed.error),
+        };
+        // Busy (abi::init::BUSY, the third review): init could not check
+        // one more start for build-code now, and handed every handle but
+        // the reply's channel back, in order. Asked again a little later,
+        // CARRY_BUSY_TRIES times; then without build-code, on init's own
+        // channel, from the image imaged prepares (as any start).
+        match reply {
+            Ok((n, count)) if carried.is_some() && &answer[..n] == abi::init::BUSY && count + 1 == given.len() => {
+                let _ = taaj::close(mine);
+                given.clear();
+                given.extend_from_slice(&process[..count]);
+                busy += 1;
+                if busy < CARRY_BUSY_TRIES {
+                    taaj::sleep(busy);
+                    continue;
+                }
+                if let Some(channel) = carried.take() {
+                    let _ = taaj::close(channel);
+                }
+                match prepared(file, given[0], file_size) {
+                    Ok(image) => given[0] = image,
+                    Err(code) => {
+                        close_given(&given);
+                        return Err(code);
+                    }
+                }
+                let Some(length) = encode(flags, &mut message) else {
+                    close_given(&given);
+                    return Err(E2BIG);
+                };
+                size = length;
+            }
+            reply => break (reply, mine),
+        }
+    };
     if let Some(channel) = carried {
         let _ = taaj::close(channel);
     }
-    let reply = match sent {
-        Ok(reply) => Ok(reply),
-        Err(failed) if !failed.sent => {
-            close_given(&given); // not sent: still ours
-            let _ = taaj::close(mine);
-            return Err(EIO);
-        }
-        // Sent, the wait broken off (a signal's handler ran): the answer
-        // still comes to `mine` - waited for there, never asked twice.
-        Err(taaj::CallReplyError { error: taaj::Error::Interrupted, .. }) => taaj::receive(mine, &mut answer, &mut process),
-        Err(failed) => Err(failed.error),
-    };
     // No answer taken, the request sent: it may still be at `mine` (one
     // too big for `answer`, no room for its handle; call-reply-1's
     // BufferTooSmall keeps it there). Taken and its handle closed first
@@ -1937,14 +1980,18 @@ fn ask_init(
     match reply {
         Ok((2, 1)) if &answer[..2] == b"ok" => Ok(process[0]),
         Ok((n, count)) => {
-            if count > 0 {
-                let _ = taaj::close(process[0]);
-            }
+            close_given(&process[..count]);
             Err(if answer[..n].ends_with(b"is not a program") { ENOEXEC } else { EIO })
         }
         Err(_) => Err(EIO),
     }
 }
+
+/// How often a start asking for build-code is asked again when init
+/// answers busy (abi::init::BUSY: every thread it checks starts on is
+/// taken), waiting a tick more each time - some 0.3 s in all -
+/// before it is asked without build-code (k261-cargo-2's third review).
+const CARRY_BUSY_TRIES: u64 = 8;
 
 /// The exec family (J57): this process becomes `path`, keeping its pid -
 /// whoever waits for it, its parent, sees the new program end. What the

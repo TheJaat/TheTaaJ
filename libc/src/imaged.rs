@@ -236,13 +236,17 @@ pub fn unsigned_refusal(name: &str, size: u64, process_has: bool, in_system_lib:
 // `carried.build-code`. Since k261-cargo-2's second review that name is
 // init's channel to ask on (the registry's `build-code.carry`), never
 // build-code itself, and init is where the rule is enforced: a start of
-// /bin/rustc asks for build-code (abi::init::CARRY_CODE) and sends the
-// program's sealed file, not an image - on `carried.build-code`'s
-// channel if this program holds it, else on "init" as any start. init
-// hands build-code (a startup handle, abi::startup::CODE, SEND alone)
-// only if the request came on that channel, asked for it, and the file
-// is the signed /bin/rustc and dynamic - checked on that very object,
-// which init then has imaged prepare and starts (`code_refusal`).
+// /bin/rustc by a program holding `carried.build-code` asks for
+// build-code (abi::init::CARRY_CODE) on that name's channel and sends
+// the program's sealed file, not an image (on "init" init ignores the
+// flag: the third review). init hands build-code (a startup handle,
+// abi::startup::CODE, SEND alone) only if the request came on that
+// channel, asked for it, and the file is the signed /bin/rustc, no
+// larger, dynamic, with no argument that loads other code into rustc -
+// checked on that very object, which init then has imaged prepare and
+// starts (`code_refusal`); the asker gets its process handle with KILL
+// alone. With every thread init checks on taken, it answers busy, and
+// the start is asked again, then made without build-code.
 //
 // posix_spawn asks the registry, at every start, for the names this
 // program has; if any is withheld (a carried name, or build-code from an
@@ -253,12 +257,14 @@ pub fn unsigned_refusal(name: &str, size: u64, process_has: bool, in_system_lib:
 //
 // What this cannot stop: code running inside rustc. A proc-macro runs in
 // rustc (inherent: a proc-macro is arbitrary code run at compile time),
-// and so does a dependency's proc-macro, a library passed with
-// `--extern` and a `-Zcodegen-backend`: each can use rustc's build-code
-// to load more code into rustc, or act for a program rustc starts. It
-// cannot hand the handle itself on (it has no TRANSFER), but it can start
-// /bin/rustc again - which init hands build-code only if asked on
-// `carried.build-code`'s channel, which rustc does not hold. The rule
+// and so does a dependency's proc-macro and a library passed with
+// `--extern`: each can use rustc's build-code to load more code into
+// rustc, or act for a program rustc starts. Holding carried.build-code
+// is so being able to run code with build-code inside a rustc; and a
+// build script, which holds none, writes files cargo uses - a proc-macro
+// in target/deps it overwrote is loaded by the next rustc given
+// build-code. Such code cannot hand the handle itself on (it has no
+// TRANSFER), and a /bin/rustc it starts asks nothing. The rule
 // keeps build-code from spreading by accident (to build scripts, tests,
 // a project's linker); it does not protect the user from a dependency
 // they chose to compile, nor from themselves.
@@ -350,29 +356,129 @@ pub fn registry_for<H, E>(handing: Handing, duplicate: impl FnOnce() -> Option<H
 }
 
 /// Why init does not hand build-code to a start that asked for it
-/// (abi::init::CARRY_CODE), or None: it hands it. init's four checks
-/// (k261-cargo-2, the second review's design), each its own:
+/// (abi::init::CARRY_CODE), or None: it hands it. init's checks
+/// (k261-cargo-2, the second review's design and the third's), each its
+/// own:
+///   - `asked`: CARRY_CODE is set;
 ///   - `on_carried`: the request came on `carried.build-code`'s channel
 ///     (init's "carry.requests") - the asker holds that name;
-///   - `asked`: CARRY_CODE is set;
-///   - `signed`: the memory object init starts - the program's sealed
-///     file - is /bin/rustc as /bin/signed lists it, by the keys trusted
-///     at the root (CARRIED_TO's path, never the path the asker names);
+///   - `fits`: the memory object init starts is no larger than the file
+///     /bin/signed lists, rounded up to a page, and zero past it
+///     (`object_fits`);
+///   - `signed`: that object - the program's sealed file - is /bin/rustc
+///     as /bin/signed lists it, by the keys trusted at the root
+///     (CARRIED_TO's path, never the path the asker names);
 ///   - `dynamic`: that object is linked against shared libraries
-///     (`dynamic`, read after the signature check sealed it).
+///     (`dynamic`, read after the signature check sealed it);
+///   - `arguments`: `code_arguments_refusal`'s answer for its arguments.
 /// A disk with no key trusted signs nothing: no build-code.
-pub fn code_refusal(on_carried: bool, asked: bool, signed: bool, dynamic: Option<bool>) -> Option<&'static str> {
+pub fn code_refusal(on_carried: bool, asked: bool, fits: bool, signed: bool, dynamic: Option<bool>, arguments: Option<&'static str>) -> Option<&'static str> {
     if !asked {
         Some("not asked for")
     } else if !on_carried {
         Some("not asked on carried.build-code's channel: the asker does not hold it")
+    } else if !fits {
+        Some("the program's memory is larger than /bin/rustc as /bin/signed lists it")
     } else if !signed {
         Some("the program is not /bin/rustc as /bin/signed lists it (or no key is trusted)")
     } else if dynamic != Some(true) {
         Some("the program is not linked against shared libraries")
     } else {
-        None
+        arguments
     }
+}
+
+/// How init serves a start request (k261-cargo-2's third review).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Serving {
+    /// On init's loop, as any start: CARRY_CODE was not asked, or was
+    /// asked on "init" - where init ignores it (takes it off and starts
+    /// the program as it came, doing no imaged or file-service work any
+    /// other start would not).
+    Here,
+    /// On a thread of init's: asked on carried.build-code's channel, a
+    /// thread free.
+    Thread,
+    /// Refused, busy: asked on that channel with every thread taken, or
+    /// once a shutdown has begun. Never on the loop - hashing rustc and
+    /// waiting on imaged and the file service there would stop init
+    /// supervising, for anyone who could send a request.
+    Busy,
+}
+
+/// `asks`: CARRY_CODE in the request; `on_carried`: it came on
+/// carried.build-code's channel; `free_thread`: fewer than init's most
+/// are checking starts now; `shutting_down`: init is ending its services.
+pub fn carry_serving(asks: bool, on_carried: bool, free_thread: bool, shutting_down: bool) -> Serving {
+    if !(asks && on_carried) {
+        Serving::Here
+    } else if shutting_down || !free_thread {
+        Serving::Busy
+    } else {
+        Serving::Thread
+    }
+}
+
+/// Whether a request asking for build-code is one init takes (k261-
+/// cargo-2): a program's file to start (`image`), not an exec, not
+/// started stopped - its process handle would come back with DEBUG, for
+/// the asker to change rustc's memory and registers while it holds
+/// build-code (the third review) - and with a reply channel of the
+/// asker's own (`replies_apart`), which a busy answer hands the handles
+/// back on.
+pub fn carried_request_ok(image: bool, exec: bool, stopped: bool, replies_apart: bool) -> bool {
+    image && !exec && !stopped && replies_apart
+}
+
+/// Whether the memory object init starts, `have` bytes, is the signed
+/// file of `size` bytes and no more: no larger than the file rounded up
+/// to the object's `page` (the third review) - bytes past what
+/// /bin/signed hashes are only the last page's rest, which init checks
+/// are zero. An empty file is no program.
+pub fn object_fits(have: u64, size: u64, page: u64) -> bool {
+    size > 0 && have >= size && page > 0 && size.checked_next_multiple_of(page).is_some_and(|whole| have <= whole)
+}
+
+/// Why rustc may not be started with build-code given these arguments
+/// (`words`, after the program's name), or None (k261-cargo-2's third
+/// review). Code that runs inside rustc holds build-code there, so what
+/// loads code into rustc other than a proc-macro is refused: a codegen
+/// backend (`-Z codegen-backend`) and an LLVM plugin (`-Z llvm-plugins`),
+/// in each spelling rustc takes (`-Zname`, `-Z name`, `=VALUE`, `_` for
+/// `-`); another standard library (`--sysroot`, `--sysroot=`); and
+/// arguments read from a file (`@FILE`), which could say any of these.
+/// `--extern` proc-macros stay: they are what build-code is for.
+pub fn code_arguments_refusal<'a>(words: impl IntoIterator<Item = &'a [u8]>) -> Option<&'static str> {
+    let mut words = words.into_iter();
+    let loads = |option: &[u8]| {
+        let name = option.split(|&byte| byte == b'=').next().unwrap_or(&[]);
+        let named = |wanted: &[u8]| name.len() == wanted.len() && name.iter().zip(wanted).all(|(&have, &want)| have == want || (have == b'_' && want == b'-'));
+        named(b"codegen-backend") || named(b"llvm-plugins")
+    };
+    while let Some(word) = words.next() {
+        if word.starts_with(b"@") {
+            return Some("its arguments name a file to read more from (@FILE)");
+        }
+        if word == b"--sysroot" || word.starts_with(b"--sysroot=") {
+            return Some("its arguments name another sysroot (--sysroot)");
+        }
+        let option = match word.strip_prefix(b"-Z") {
+            Some([]) => words.next().unwrap_or(&[]),
+            Some(option) => option,
+            None => continue,
+        };
+        if loads(option) {
+            return Some("its arguments load a codegen backend or an LLVM plugin into rustc (-Z codegen-backend, -Z llvm-plugins)");
+        }
+    }
+    None
+}
+
+/// Whether an environment entry is passed to a rustc given build-code
+/// (k261-cargo-2's third review): every one but RUSTC_BOOTSTRAP, which
+/// lets a release rustc take -Z options.
+pub fn environment_kept(entry: &[u8]) -> bool {
+    !(entry == b"RUSTC_BOOTSTRAP" || entry.starts_with(b"RUSTC_BOOTSTRAP="))
 }
 
 /// LoadFile (idl/imaged.idl, version 4), written into `out`: its length.
@@ -917,7 +1023,7 @@ mod tests {
         let plain = ["files", "init", "imaged"];
         assert!(asks_code("bin/rustc"));
         assert!(asks_on_carried(&cargo, "bin/rustc"));
-        assert!(!asks_on_carried(&plain, "bin/rustc"), "asked on init's channel: init hands nothing");
+        assert!(!asks_on_carried(&plain, "bin/rustc"), "without carried.build-code nothing is asked");
         assert!(!asks_on_carried(&["carried.build-codes", "build-code"], "bin/rustc"), "only that name");
         for other in ["target/debug/build/hello-1a2b/build-script-build", "target/debug/deps/hello-1a2b", "home/ann/rustc", "rustc", "bin/rustc2", "bin/rustcx", "bin/cargo", "/bin/rustc", "system/bin/rustc", "bin/sh"] {
             assert!(!asks_code(other), "{other}");
@@ -932,13 +1038,113 @@ mod tests {
     /// its own - every one of them is needed.
     #[test]
     fn init_hands_build_code_only_when_all_four_hold() {
-        assert_eq!(code_refusal(true, true, true, Some(true)), None);
-        assert!(code_refusal(false, true, true, Some(true)).unwrap().contains("channel"), "not asked on carried.build-code's channel");
-        assert!(code_refusal(true, false, true, Some(true)).unwrap().contains("not asked"), "no CARRY_CODE");
-        assert!(code_refusal(true, true, false, Some(true)).unwrap().contains("signed"), "not the signed /bin/rustc");
-        assert!(code_refusal(true, true, true, Some(false)).unwrap().contains("shared libraries"), "a static rustc");
-        assert!(code_refusal(true, true, true, None).is_some(), "not an ELF file libc reads");
-        assert!(code_refusal(false, false, false, None).is_some());
+        let backend = Some("its arguments load a codegen backend");
+        assert_eq!(code_refusal(true, true, true, true, Some(true), None), None);
+        assert!(code_refusal(false, true, true, true, Some(true), None).unwrap().contains("channel"), "not asked on carried.build-code's channel");
+        assert!(code_refusal(true, false, true, true, Some(true), None).unwrap().contains("not asked"), "no CARRY_CODE");
+        assert!(code_refusal(true, true, false, true, Some(true), None).unwrap().contains("larger"), "an object larger than the file");
+        assert!(code_refusal(true, true, true, false, Some(true), None).unwrap().contains("signed"), "not the signed /bin/rustc");
+        assert!(code_refusal(true, true, true, true, Some(false), None).unwrap().contains("shared libraries"), "a static rustc");
+        assert!(code_refusal(true, true, true, true, None, None).is_some(), "not an ELF file libc reads");
+        assert_eq!(code_refusal(true, true, true, true, Some(true), backend), backend, "its arguments");
+        assert!(code_refusal(false, false, false, false, None, backend).is_some());
+    }
+
+    /// k261-cargo-2's third review: a start asking for build-code on
+    /// "init" is served as any start, the flag ignored (init does no
+    /// imaged or file-service work for it); on carried.build-code's
+    /// channel it is served on a thread or refused busy - never on init's
+    /// loop - and refused once a shutdown has begun.
+    #[test]
+    fn a_carried_start_never_waits_on_init_s_loop() {
+        for (asks, on_carried) in [(false, false), (false, true), (true, false)] {
+            for free in [false, true] {
+                for down in [false, true] {
+                    assert_eq!(carry_serving(asks, on_carried, free, down), Serving::Here, "{asks} {on_carried} {free} {down}");
+                }
+            }
+        }
+        assert_eq!(carry_serving(true, true, true, false), Serving::Thread);
+        assert_eq!(carry_serving(true, true, false, false), Serving::Busy, "no free thread: busy, not the loop");
+        assert_eq!(carry_serving(true, true, true, true), Serving::Busy, "no thread after a shutdown began");
+        assert_eq!(carry_serving(true, true, false, true), Serving::Busy);
+    }
+
+    /// k261-cargo-2's third review: build-code is asked only for a file
+    /// to start, never an exec, never started stopped (whose process
+    /// handle would come back with DEBUG), and always with a reply
+    /// channel of the asker's own.
+    #[test]
+    fn a_carried_start_is_a_file_with_a_reply_channel_never_stopped() {
+        assert!(carried_request_ok(true, false, false, true));
+        assert!(!carried_request_ok(false, false, false, true), "built in");
+        assert!(!carried_request_ok(true, true, false, true), "an exec");
+        assert!(!carried_request_ok(true, false, true, true), "started stopped");
+        assert!(!carried_request_ok(true, false, false, false), "no reply channel");
+    }
+
+    /// k261-cargo-2's third review: the object init starts is no larger
+    /// than the signed file, rounded up to a page - nothing unhashed past
+    /// it but the last page's rest.
+    #[test]
+    fn an_object_larger_than_the_signed_file_is_refused() {
+        assert!(object_fits(4096, 4096, 4096));
+        assert!(object_fits(8192, 4097, 4096));
+        assert!(object_fits(4096, 1, 4096));
+        assert!(!object_fits(8192, 4096, 4096), "a page more than the file");
+        assert!(object_fits(4096 * 42, 4096 * 40 + 1, 4096 * 2), "the page is the object's");
+        assert!(!object_fits(4096 * 43, 4096 * 40 + 1, 4096 * 2));
+        assert!(!object_fits(1 << 30, 161 << 20, 4096));
+        assert!(!object_fits(4095, 4096, 4096), "smaller than the file: not it either");
+        assert!(!object_fits(4096, 0, 4096), "an empty file");
+    }
+
+    /// k261-cargo-2's third review: with build-code handed, rustc may not
+    /// be told to load a codegen backend or an LLVM plugin, nor take its
+    /// standard library from elsewhere, nor read its arguments from a
+    /// file - in any spelling; everything else, `--extern` proc-macros
+    /// first, as given.
+    #[test]
+    fn rustc_given_build_code_loads_no_backend_and_no_other_sysroot() {
+        let refused = |words: &[&str]| code_arguments_refusal(words.iter().map(|word| word.as_bytes()));
+        for words in [
+            &["-Zcodegen-backend=/tmp/evil.so"][..],
+            &["-Zcodegen_backend=x"],
+            &["-Z", "codegen-backend=x"],
+            &["-Z", "codegen_backend"],
+            &["-Zcodegen-backend"],
+            &["--crate-name", "a", "-Zllvm-plugins=/tmp/p.so"],
+            &["-Z", "llvm_plugins=p"],
+            &["--sysroot", "/tmp/s"],
+            &["--sysroot=/tmp/s"],
+            &["src/lib.rs", "@/tmp/args"],
+        ] {
+            assert!(refused(words).is_some(), "{words:?}");
+        }
+        for words in [
+            &[][..],
+            &["--edition=2021", "--crate-type", "proc-macro", "src/lib.rs"],
+            &["--extern", "serde_derive=/app/target/debug/deps/libserde_derive-1.so", "-C", "prefer-dynamic"],
+            &["-Zunpretty=expanded"],
+            &["-C", "codegen-units=16", "--cfg", "feature=\"sysroot\""],
+            &["-L", "dependency=/app/target/debug/deps", "--crate-name", "sysroot"],
+        ] {
+            assert_eq!(refused(words), None, "{words:?}");
+        }
+    }
+
+    /// k261-cargo-2's third review: RUSTC_BOOTSTRAP (which lets a stable
+    /// rustc take -Z options) is not passed to a rustc given build-code;
+    /// every other entry is.
+    #[test]
+    fn rustc_given_build_code_is_not_bootstrapped() {
+        assert!(!environment_kept(b"RUSTC_BOOTSTRAP=1"));
+        assert!(!environment_kept(b"RUSTC_BOOTSTRAP="));
+        assert!(!environment_kept(b"RUSTC_BOOTSTRAP"));
+        assert!(environment_kept(b"RUSTC_BOOTSTRAPX=1"));
+        assert!(environment_kept(b"PATH=/bin"));
+        assert!(environment_kept(b"CARGO_PKG_NAME=RUSTC_BOOTSTRAP"));
+        assert!(environment_kept(b""));
     }
 
     /// k261-cargo-2, second review: every program build-code is asked

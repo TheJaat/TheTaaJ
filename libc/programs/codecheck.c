@@ -17,9 +17,9 @@
  *                   /codecheck deny (k261-cargo-2): a program started by
  *                   one holding build-code is not given it; and, as a
  *                   proc-macro could, /bin/rustc deny - itself, signed and
- *                   dynamic, asked of init on init's own channel (this
- *                   program does not hold carried.build-code), so given
- *                   nothing either (k261-cargo-2's second review) -
+ *                   dynamic, for which nothing is asked (this program
+ *                   does not hold carried.build-code), so given nothing
+ *                   either (k261-cargo-2's second and third reviews) -
  *                   "codecheck: a program it starts is given no
  *                   build-code"
  *   codecheck deny  no build-code (codeload started `with programs`).
@@ -106,7 +106,8 @@ static void allowed(void)
     check(started_denied("/codecheck", "codecheck"), "a program started by one holding build-code was given it");
     /* The second review's design: /bin/rustc started by rustc - init
      * hands build-code only to a start asked on carried.build-code's
-     * channel, which this program does not hold. */
+     * channel, which this program does not hold (and libc asks nothing
+     * without it: the third review). */
     check(started_denied("/bin/rustc", "rustc"), "/bin/rustc, started by one holding build-code, was given it");
     if (failures == 0)
         printf("codecheck: a program it starts is given no build-code\n");
