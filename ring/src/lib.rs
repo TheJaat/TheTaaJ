@@ -250,6 +250,13 @@ impl Producer {
         let asleep = self.shared.word(ASLEEP);
         asleep.load(Ordering::Relaxed) != 0 && asleep.swap(0, Ordering::AcqRel) != 0
     }
+
+    /// The consumer's sleep flag (K251, k251-rings-1): the word a waker
+    /// wakes with a shared futex after `wake_needed` said so, where the
+    /// doorbell is a futex rather than a message.
+    pub fn asleep_word(&self) -> &AtomicU32 {
+        self.shared.word(ASLEEP)
+    }
 }
 
 /// The side that reads records.
@@ -336,6 +343,14 @@ impl Consumer {
             return false;
         }
         true
+    }
+
+    /// The word this side sleeps on (K251, k251-rings-1): 1 while
+    /// `sleep` said to wait, set to 0 by the producer that rings - a
+    /// shared futex's wait on it, for 1, ends at that ring and never
+    /// misses it (the producer clears it before it wakes).
+    pub fn asleep_word(&self) -> &AtomicU32 {
+        self.shared.word(ASLEEP)
     }
 
     /// Woken, or done waiting: producers need not ring.

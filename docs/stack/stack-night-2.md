@@ -582,3 +582,40 @@ TheTaaJ:
   the pool's calls stay in memory).
 - Kernel lib tests: 1313 passed; abi 144. kernel64, cprogs64,
   kernel-aarch64, kernel-riscv64 built, no warnings.
+
+### 15b. k251-rings-1 (38486139b; TheKernel d9d93897)
+
+Rings for files (K251 steps 3-4): RING (120) asked in place on an open
+node's channel, requests and answers through the service's memory.
+The kernel merge was clean (fsbench-test.sh).
+- idl/files.idl: the stack's SockBind 117, SockConnect 118 and
+  `reserved 127`, theirs' Ring 120 between them; the Status line the
+  stack's (31 Refused, 32 WrongType). `make idl` rewrote
+  protocols/src/files.rs, protocols/include/taaj/files.h and
+  docs/protocols/files.md; idl-check passes. abi.lock: both sides.
+- fileserver/src/lib.rs: SockBind/SockConnect and Ring in the op list.
+  fuzz/Cargo.lock: both packages (protocols, ring).
+- user/src/bin/common/serve.rs:
+  - the port's keys: the stack's PAGER (10) and SHARED (11) kept,
+    theirs' RING moved to **12 << 32** (it was 10, PAGER's).
+  - Service: the stack's `ports` and theirs' rings, turns, ring_answers.
+  - The loop's wait: theirs' turns (timed duties first when due, a
+    ready ring's turn) with the stack's idle discards (j115-commit-2)
+    and lingering shared files (j79-shared-1) in `until`; a request,
+    from the port or a ring, resets `quiet_since`. On an empty wait:
+    the stack's reseal and idle discard steps, then theirs' ready ring.
+  - `empty_outputs` in serve_ring with the stack's arguments (name,
+    shared).
+  - **New:** `serve_ring_request` does what `serve_request` does for
+    the features the ring's branch did not know: a file mapped shared
+    gets its pages written first and the request's changes after
+    (shared_before/after, follow, retry, lingering - its key the ring's
+    open node), an fsync's write-back error is told once, and a socket
+    node's port follows a REMOVE or RENAME (unix-named-1). Without it a
+    write through a ring to a file mapped shared would not reach the
+    mappings, and a socket removed through a ring kept its port.
+- user/src/files.rs: theirs' `ring` and `ring_asked_with` call the
+  stack's `open_twin(requests, patience, 0) -> Result` (it was an
+  Option on theirs), any refusal still BadRequest as theirs' doc says.
+- Checks: fileserver 349 + others, protocols 54; kernel64 and cprogs64
+  built, no warnings.
