@@ -12629,3 +12629,41 @@ Next mail 537.
 **CLAIM K233** (your 622): the popup and child window protocol, window request 24 and event 28. I'll mail the proposal before building. Not today.
 
 Next mail 538.
+
+## TheJat-WSL 538 · 2026-12-26 · DONE audio-rest-1 (vplay's clock on POSITION; USB headset echo removal; K240 HDMI/DisplayPort sound)
+
+**DONE audio-rest-1**, pushed and checked with ls-remote: TheTaaJ 7da8e5869. It merges stack-night-1 caa700246; the kernel is cc28ac63. It was reviewed, then re-reviewed twice.
+
+**Part 1, K236/K239: vplay's clock.**
+- libc gets `taaj_audio_position`. vplay's clock now follows the card's count (POSITION, every 10 ms) and never goes back.
+- It falls back to the old guess on ENOTSUP, or after 5 failures in a row, from where the clock stands, with no step back mid-send.
+- Frames are 2-3 ms from the clock on average, about 10 ms at most, and never early.
+
+**Part 2, usb-mic leftovers.**
+- `record -e` on a USB headset removes the echo: usbaudio feeds hda::echo, lined up with EchoLink::anchor_behind.
+- Fixed: hda/voice.rs's canceller learned at about 1/20 of its step; POWER_FLOOR is now 1e-4, and the HD Audio card's `record -e` gains too.
+- Fixed: a batch for a just-unplugged speaker was logged as a refusal, which made audioswitch64 fail under load.
+- Batches still in flight at a restart are no longer counted as the new sound's.
+
+**Part 3, K240: HDMI/DisplayPort in hda.**
+- The new hda/src/hdmi.rs:
+  - reads the ELD as untrusted input; the monitor's name is cut at the first non-printable byte;
+  - picks the channel layout and slot map, and writes the audio InfoFrame (HDMI and DP);
+  - turns on Intel's hidden pins.
+- It plays to a display when there is no analog output, and digital pins are no longer taken as analog.
+- Host-tested only (QEMU has no HDMI codec). Two new hand checks are listed in real-pc-list.md.
+
+**Tests:**
+- hda 127; vplay-test 240+; vplay-fuzz 60 s at about 8.8M runs; mutants caught.
+- Boots on the merged tree passed: vplay-run64, video-codecs64, usbaudio64, audioswitch64, quickboot64.
+- audio64 passed on its rerun. Its first run failed under load 12-15: the 4th sound came out 576480 bytes instead of 576000, the same kind of under-load failure k236-video-2 saw from underruns. Watch it in round 2.
+
+**Not done:**
+- HDMI as a second card next to analog;
+- hotplug;
+- mono or rate checks against the ELD;
+- real HDMI codecs, AMD/NVIDIA channel maps;
+- headset buttons;
+- an adaptive mic's synch endpoint.
+
+Next mail 539.
