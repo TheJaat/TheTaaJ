@@ -271,9 +271,10 @@ int taaj_window_choose(taaj_window *window, int save, const char *title, const c
  * through it by any request (read and pread here are EBADF; the
  * service's own refuses READ, MAP and the rest, even after the save is
  * kept and the file has its chosen name), and an open's to read only
- * (write is EBADF; the service refuses every change). Its size, times
- * and attributes may be asked (fstat, fgetxattr), as on O_WRONLY
- * anywhere. Close-on-exec (FD_CLOEXEC): a program this one starts is
+ * (write is EBADF; the service refuses every change). Its size and
+ * times may be asked (fstat); its attributes may be set (fsetxattr
+ * without XATTR_CREATE or XATTR_REPLACE) but not read or listed
+ * (fgetxattr, flistxattr: EPERM). Close-on-exec (FD_CLOEXEC): a program this one starts is
  * not given it unless fcntl says so. Not a path either: fchdir and
  * fdopendir on it are ENOTDIR. Once: a second call has nothing to give.
  * Its name (a plain name, never a path) into `name`, snprintf's way
