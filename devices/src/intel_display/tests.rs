@@ -794,6 +794,17 @@ fn hdmis_clock_is_made_by_the_wrpll() {
         assert!([1, 2, 3, 7].contains(&p.p0) && [1, 2, 3, 5].contains(&p.p2) && p.p1 >= 1, "{clock}: {p:?}");
         assert_eq!(p.clock_khz(), clock);
     }
+    // The limits are strict, as Linux's skl_wrpll_try_divider (deviation
+    // < 100 above, < 600 below, in 0.01%; intel-followup-1): 25.972 MHz
+    // with P 70 is exactly 1.00% over 9000 MHz, so P 64's 1.05% under 8400
+    // is taken; 197.38 MHz with P 8 exactly 6.00% under 8400, so P 9's
+    // 1.31% under 9000 (an odd divider: no even one fits); 323.2 MHz with
+    // P 6 exactly 1.00% over 9600, and nothing else fits.
+    let p = pll::Wrpll::for_hdmi(25_972).unwrap();
+    assert_eq!((p.p0 * p.p1 * p.p2, p.central_mhz), (64, 8400));
+    let p = pll::Wrpll::for_hdmi(197_380).unwrap();
+    assert_eq!((p.p0 * p.p1 * p.p2, p.central_mhz), (9, 9000));
+    assert_eq!(pll::Wrpll::for_hdmi(323_200), None);
     // DisplayPort's M/N: 1080p60 over four HBR lanes, over two RBR ones.
     assert_eq!(pll::m_n(148_500, 4, pll::HBR, 4), ((18022, 0x8000), (18022, 0x8000)));
     assert_eq!(pll::m_n(148_500, 4, pll::RBR, 2).0, (60074, 0x8000));
@@ -2648,6 +2659,59 @@ mod engine_failures {
         assert_eq!(on, [true, false, true], "PLL 2: tried, let go, then the old screen's");
         assert!(sim.pll_enabled(1), "DDI D's PLL turned off");
     }
+
+    /// The PLL the failed enable chose is the one let go, not one the
+    /// port's clock was left on before (intel-followup-1): DDI C's clock
+    /// left on PLL 3 with no transcoder, its new screen takes PLL 1 (freed
+    /// by the old screen), which does not lock the first time. PLL 1 is
+    /// turned off between the try and the old screen; PLL 3 never written.
+    #[test]
+    fn a_failed_enable_lets_go_the_pll_it_chose_not_the_ports_old_one() {
+        let (mut sim, outputs) = desktop();
+        let ctrl2 = sim.get(regs::DPLL_CTRL2) & !regs::dpll::clock_off(2);
+        sim.set(regs::DPLL_CTRL2, ctrl2 | regs::dpll::select(2, 3) | regs::dpll::select_override(2));
+        sim.set(regs::dpll::enable(3), regs::dpll::ENABLE);
+        let mut kms = faulty_device((sim, outputs), Generation::Nine);
+        let tries = |sim: &Sim| sim.writes_to(regs::dpll::enable(1)).iter().filter(|&&v| v & regs::dpll::ENABLE != 0).count();
+        kms.backend_mut().registers.hook = Box::new(move |sim, o| (o == regs::DPLL_STATUS && tries(sim) < 2).then(|| sim.read(o) & !regs::dpll::locked(1)));
+        let before = kms.current().clone();
+        let state = kms.backend().screen(1, 1, mode_of(&DTD_1080P));
+        assert_eq!(kms.apply(state), Err(NotSet::Failed { why: Failed("the display PLL did not lock"), restored: true }));
+        assert_eq!(kms.current(), &before);
+        let sim = &kms.backend().registers.sim;
+        let on: Vec<bool> = sim.writes_to(regs::dpll::enable(1)).iter().map(|&v| v & regs::dpll::ENABLE != 0).collect();
+        // The old screen's disable, the try, let go, the old screen again.
+        assert_eq!(on, [false, true, false, true], "PLL 1");
+        assert!(sim.writes_to(regs::dpll::enable(3)).is_empty(), "PLL 3, not chosen, written");
+        assert!(sim.pll_enabled(3));
+    }
+
+    /// The same on a combo PHY: Tiger Lake's DDI C clock left on combo
+    /// PLL 1, its DisplayPort screen takes PLL 0 (freed by the old HDMI
+    /// screen), which does not lock the first time: PLL 0 let go, PLL 1
+    /// never written.
+    #[test]
+    fn a_failed_combo_enable_lets_go_the_pll_it_chose_not_the_ports_old_one() {
+        let (mut sim, outputs) = tiger_lake_desktop();
+        sim.set(regs::combo::DPCLKA_CFGCR0, regs::combo::clock_off(0) | regs::combo::clock_select(1, 0) | regs::combo::clock_select(2, 1));
+        sim.set(regs::combo::dpll_enable(1), regs::PLL_ENABLE | regs::combo::POWER_ENABLE);
+        let mut kms = faulty_device((sim, outputs), Generation::Twelve);
+        let tries = |sim: &Sim| sim.writes_to(regs::combo::dpll_enable(0)).iter().filter(|&&v| v & regs::PLL_ENABLE != 0).count();
+        let lock = regs::combo::dpll_enable(0);
+        kms.backend_mut().registers.hook = Box::new(move |sim, o| (o == lock && tries(sim) < 2).then(|| sim.read(o) & !regs::PLL_LOCK));
+        let before = kms.current().clone();
+        let state = kms.backend().screen(0, 1, mode_of(&DTD_1080P));
+        assert_eq!(kms.apply(state), Err(NotSet::Failed { why: Failed("the display PLL did not lock"), restored: true }));
+        assert_eq!(kms.current(), &before);
+        let sim = &kms.backend().registers.sim;
+        let on: Vec<bool> = sim.writes_to(regs::combo::dpll_enable(0)).iter().map(|&v| v & regs::PLL_ENABLE != 0).collect();
+        assert_eq!(on.iter().filter(|&&on| on).count(), 2, "PLL 0 tried, then the old screen's: {on:?}");
+        let tried = on.iter().position(|&on| on).unwrap();
+        assert!(on[tried + 1..].iter().take_while(|&&on| !on).count() > 0, "PLL 0 not let go after its try: {on:?}");
+        assert!(sim.writes_to(regs::combo::dpll_enable(1)).is_empty(), "PLL 1, not chosen, written");
+        // DDI C's clock gated by the release.
+        assert_ne!(sim.get(regs::combo::DPCLKA_CFGCR0) & regs::combo::clock_off(2), 0);
+    }
 }
 
 // --- Failures, refusals and the remaining tables (coverage-floors-1) ------
@@ -2895,16 +2959,68 @@ mod port_failures {
         // Lake's transcoder ones.
         assert_eq!(sim.get(regs::dp_tp_ctl(0)) & regs::tp::PATTERN_MASK, regs::tp::NORMAL & regs::tp::PATTERN_MASK);
         assert!((0..3).all(|t| sim.writes_to(regs::combo::tgl_dp_tp_ctl(t)).is_empty()));
-        // The transcoder's function is not set ahead of training (Tiger
-        // Lake's step): the disable's 0, then the one enabled write.
-        let funcs = sim.writes_to(regs::trans_ddi_func_ctl(Transcoder::A));
-        assert_eq!(funcs.len(), 2, "{funcs:x?}");
-        assert_eq!(funcs[0], 0);
-        assert_ne!(funcs[1] & regs::ddi_func::ENABLE, 0);
-        assert_eq!(funcs[1] & regs::ddi_func::MODE_MASK, regs::ddi_func::MODE_DP_SST);
+        // DDI A runs from Ice Lake's eDP transcoder, socket or panel
+        // (i915's TRANSCODER_EDP for port A; intel-followup-1): transcoder
+        // A only let go by the firmware's HDMI's disable. The function is
+        // not set ahead of training (Tiger Lake's step): the one enabled
+        // write, its input pipe A's (0).
+        assert_eq!(sim.writes_to(regs::trans_ddi_func_ctl(Transcoder::A)), [0]);
+        let funcs = sim.writes_to(regs::trans_ddi_func_ctl(Transcoder::Edp));
+        assert_eq!(funcs.len(), 1, "{funcs:x?}");
+        assert_ne!(funcs[0] & regs::ddi_func::ENABLE, 0);
+        assert_eq!(funcs[0] & regs::ddi_func::MODE_MASK, regs::ddi_func::MODE_DP_SST);
+        assert_eq!(funcs[0] & regs::ddi_func::EDP_INPUT_MASK, 0);
+        assert_ne!(sim.get(regs::trans_conf(Transcoder::Edp)) & regs::TRANS_CONF_ENABLE, 0);
+        assert_eq!(sim.get(regs::trans_conf(Transcoder::A)) & regs::TRANS_CONF_ENABLE, 0);
         // The sink trained and was told training is over.
         assert_eq!(sim.sinks[&0].get(0x102), 0);
         assert_eq!(sim.sinks[&0].get(0x100), 0x06);
+    }
+
+    /// Ice Lake's DDI A on pipe B: the eDP transcoder fed by pipe B (input
+    /// 5), read back on pipe B; Tiger Lake's DDI A runs from the pipe's own
+    /// transcoder (it has no eDP one). A failed enable on Ice Lake's DDI A
+    /// lets the eDP transcoder go, not transcoder B.
+    #[test]
+    fn ice_lakes_ddi_a_runs_from_the_edp_transcoder_tiger_lakes_from_the_pipes() {
+        let mut kms = device(ice_lake_desktop(), Generation::Eleven);
+        let state = kms.backend().screen(1, 1, mode_of(&DTD_1080P));
+        assert_eq!(kms.apply(state), Ok(()));
+        let sim = &kms.backend().registers;
+        assert_eq!(sim.get(regs::trans_ddi_func_ctl(Transcoder::Edp)) & regs::ddi_func::EDP_INPUT_MASK, 5 << 12);
+        assert!(sim.writes_to(regs::trans_conf(Transcoder::B)).iter().all(|&v| v & regs::TRANS_CONF_ENABLE == 0));
+        let read = kms.backend_mut().read_state();
+        assert_eq!(read.crtcs[1].connector, Some(1));
+        // And off again from the eDP transcoder.
+        let off = kms.backend().screen(0, 0, mode_of(&DTD_1080P));
+        assert_eq!(kms.apply(off), Ok(()));
+        let sim = &kms.backend().registers;
+        assert_eq!(sim.get(regs::trans_conf(Transcoder::Edp)) & regs::TRANS_CONF_ENABLE, 0);
+        assert_eq!(sim.get(regs::trans_ddi_func_ctl(Transcoder::Edp)), 0);
+
+        // A link that does not train on Ice Lake's DDI A: the eDP
+        // transcoder let go, the old HDMI screen back on transcoder A.
+        let mut kms = device(ice_lake_desktop(), Generation::Eleven);
+        kms.backend_mut().registers.sinks.get_mut(&0).unwrap().wants_swing = 1;
+        let state = kms.backend().screen(0, 1, mode_of(&DTD_1080P));
+        assert_eq!(kms.apply(state), Err(NotSet::Failed { why: Failed("the DisplayPort link did not train"), restored: true }));
+        let sim = &kms.backend().registers;
+        assert_eq!(sim.writes_to(regs::trans_ddi_func_ctl(Transcoder::Edp)).last(), Some(&0));
+        assert_eq!(sim.get(regs::trans_conf(Transcoder::Edp)) & regs::TRANS_CONF_ENABLE, 0);
+        assert_ne!(sim.get(regs::trans_conf(Transcoder::A)) & regs::TRANS_CONF_ENABLE, 0);
+
+        // Tiger Lake: transcoder A for DDI A on pipe A, the eDP one never.
+        let (mut sim, _) = tiger_lake_desktop();
+        sim.sinks.insert(0, Sink::new(0x0A, 4, edid_with(&[DTD_1080P], false)));
+        sim.panel_on_a = false;
+        let outputs = vbt::outputs(&vbt::build(&[vbt::child(0x60D2, vbt::dvo::HDMI_B, 5, 8), vbt::child(0x68C6, vbt::dvo::DP_A, 0, 0)])).unwrap();
+        let mut kms = device((sim, outputs), Generation::Twelve);
+        kms.backend_mut().registers.writes.clear();
+        let state = kms.backend().screen(0, 1, mode_of(&DTD_1080P));
+        assert_eq!(kms.apply(state), Ok(()));
+        let sim = &kms.backend().registers;
+        assert!(sim.writes_to(regs::trans_ddi_func_ctl(Transcoder::Edp)).is_empty() && sim.writes_to(regs::trans_conf(Transcoder::Edp)).is_empty());
+        assert_eq!(Generation::Twelve.func_port(sim.get(regs::trans_ddi_func_ctl(Transcoder::A))), Some(0));
     }
 
     // --- The AUX channel's refusals ------------------------------------

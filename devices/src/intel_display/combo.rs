@@ -36,7 +36,7 @@
 //! (that needs scrambling). Host-tested on the simulated engine; not yet
 //! run on a real Ice Lake or Tiger Lake.
 
-use super::{aux, pll, regs, wait_for, watermark, Generation, IntelDisplay, Registers, BUFFER_US, LOCK_WAIT_US, PIPE_WAIT_US, WELL_WAIT_US};
+use super::{aux, edp_input, pll, regs, wait_for, watermark, Generation, IntelDisplay, Registers, BUFFER_US, LOCK_WAIT_US, PIPE_WAIT_US, WELL_WAIT_US};
 use crate::kms::{ConnectorKind, CrtcState, Failed};
 use regs::{combo, Transcoder};
 
@@ -47,6 +47,19 @@ const READ_ONLY: u32 = regs::PLL_LOCK | combo::POWER_STATE;
 impl<R: Registers> IntelDisplay<R> {
     fn tiger_lake(&self) -> bool {
         self.generation == Generation::Twelve
+    }
+
+    /// The transcoder DDI `port` runs from, fed by `pipe`: Ice Lake's DDI A
+    /// from the eDP transcoder, whatever it carries (i915's
+    /// intel_ddi_compute_config: TRANSCODER_EDP for port A where the part
+    /// has one); Tiger Lake has none, and every other port runs from the
+    /// pipe's own (intel-followup-1).
+    fn combo_transcoder(&self, port: u8, pipe: usize) -> Transcoder {
+        if port == 0 && !self.tiger_lake() {
+            Transcoder::Edp
+        } else {
+            Transcoder::for_pipe(pipe)
+        }
     }
 
     /// DP_TP_CTL for DDI `port` driven by transcoder `t`.
@@ -128,11 +141,13 @@ impl<R: Registers> IntelDisplay<R> {
 
     /// Vol 12's enable sequence for HDMI or DisplayPort on a combo PHY port
     /// (see the module's comment).
-    pub(super) fn combo_enable_steps(&mut self, pipe: usize, crtc: &CrtcState) -> Result<(), Failed> {
+    /// `chosen` is set to the combo PLL it takes as soon as it takes one,
+    /// for `combo_release` if a later step fails.
+    pub(super) fn combo_enable_steps(&mut self, pipe: usize, crtc: &CrtcState, chosen: &mut Option<u8>) -> Result<(), Failed> {
         let (Some(mode), Some(connector), Some(fb)) = (crtc.mode, crtc.connector, crtc.framebuffer) else { return Ok(()) };
         let output = self.outputs[connector].clone();
         let port = output.port;
-        let t = Transcoder::for_pipe(pipe);
+        let t = self.combo_transcoder(port, pipe);
         let hdmi = matches!(output.kind, ConnectorKind::Hdmi | ConnectorKind::Dvi);
         let link = if hdmi { None } else { Some(self.link_for(&output, &mode).ok_or(Failed("more than the DisplayPort link carries"))?) };
         let reference = combo::reference_khz(self.registers.read(combo::DSSM));
@@ -153,6 +168,7 @@ impl<R: Registers> IntelDisplay<R> {
 
         // 2. The PLL: powered, set, on, locked.
         let id = self.free_combo_pll(port).ok_or(Failed("both combo PLLs are in use by other ports"))?;
+        *chosen = Some(id);
         let tgl = self.tiger_lake();
         let r = &mut self.registers;
         let enable = r.read(combo::dpll_enable(id)) & !READ_ONLY;
@@ -231,7 +247,7 @@ impl<R: Registers> IntelDisplay<R> {
         r.write(regs::trans_vsync(t), regs::pair(mode.v_sync_start, mode.v_sync_end));
         r.write(regs::pipe_srcsz(pipe), regs::pair(mode.height, mode.width));
         r.write(regs::pipe_misc(pipe), regs::PIPE_MISC_8BPC);
-        r.write(regs::trans_ddi_func_ctl(t), regs::ddi_func::ENABLE | port_bits | func | regs::ddi_func::BPC_8 | syncs);
+        r.write(regs::trans_ddi_func_ctl(t), regs::ddi_func::ENABLE | port_bits | func | regs::ddi_func::BPC_8 | syncs | edp_input(t, pipe));
 
         // 7. The data buffer's first slice and the watermarks, the plane.
         let end = combo::DDB_BLOCKS - regs::CURSOR_BLOCKS;
@@ -323,9 +339,10 @@ impl<R: Registers> IntelDisplay<R> {
     }
 
     /// Everything `combo_enable_steps` may have turned on for `pipe` and
-    /// DDI `port`, off (as generation 9's `release`).
-    pub(super) fn combo_release(&mut self, pipe: usize, port: u8) {
-        let t = Transcoder::for_pipe(pipe);
+    /// DDI `port`, off (as generation 9's `release`; `chosen`: the PLL it
+    /// took, None if it failed before taking one).
+    pub(super) fn combo_release(&mut self, pipe: usize, port: u8, chosen: Option<u8>) {
+        let t = self.combo_transcoder(port, pipe);
         let r = &mut self.registers;
         r.write(regs::plane_ctl(pipe), 0);
         let surf = r.read(regs::plane_surf(pipe));
@@ -336,16 +353,13 @@ impl<R: Registers> IntelDisplay<R> {
         if let Some(select) = regs::trans_clk_sel(t) { r.write(select, 0) }
         self.combo_port_off(port, t);
         let _ = wait_for(&mut self.registers, regs::ddi_buf_ctl(port), regs::buf::IDLE, regs::buf::IDLE, u64::from(BUFFER_US) * 4);
-        // The PLL this enable chose, whether or not the port's clock got
-        // as far as using it.
-        let pll = self.combo_pll_of(port);
-        self.combo_clock_off(port);
-        if pll.is_none() {
-            if let Some(id) = self.free_combo_pll(port) {
-                if self.registers.read(combo::dpll_enable(id)) & (regs::PLL_ENABLE | combo::POWER_ENABLE) != 0 {
-                    self.combo_pll_off(id);
-                }
-            }
+        // The port's clock gated, and the PLL this enable chose off,
+        // whether or not the port's clock got as far as using it - not one
+        // the port's clock was on before (intel-followup-1).
+        let cfg = self.registers.read(combo::DPCLKA_CFGCR0);
+        self.registers.write(combo::DPCLKA_CFGCR0, cfg | combo::clock_off(port));
+        if let Some(id) = chosen.filter(|&id| !self.combo_pll_shared(id, port)) {
+            self.combo_pll_off(id);
         }
     }
 }

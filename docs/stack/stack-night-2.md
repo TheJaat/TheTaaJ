@@ -817,3 +817,8 @@ Ring 120, reserved 127 unchanged). The kernel merged cleanly.
 - Duplicate scan: call consts 114, no repeats; idl 24 files, no repeats.
   fileserver 350 passed.
 - kernel64 and cprogs64 built, no warnings.
+
+### 25. intel-followup-1 (19961645a)
+
+Intel display follow-ups (combo PHY, PLL). Merged cleanly; devices 333
+passed.
