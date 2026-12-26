@@ -284,9 +284,16 @@ fn job_terminal_rules() -> Result<(), String> {
         if set != Err(taaj::Error::AccessDenied) || signal != Err(taaj::Error::AccessDenied) {
             return Err(format!("a copy without KILL: SET gave {set:?}, SIGNAL {signal:?}, not AccessDenied"));
         }
-        let none = abi::decode(taaj::syscall(abi::call::JOB_TERMINAL, group, SIGNAL, 0));
-        if none != Err(taaj::Error::InvalidArgument) {
-            return Err(format!("SIGNAL of signal 0 gave {none:?}"));
+        // Signal 0 counts the group's programs, sends nothing (k45-tty-1's
+        // review: libc keeps a group while it has any); past the last
+        // signal, refused.
+        let counted = taaj::job_terminal_count(group);
+        if counted != Ok(1) {
+            return Err(format!("SIGNAL of signal 0 gave {counted:?}, not Ok(1): the one program"));
+        }
+        let past = abi::decode(taaj::syscall(abi::call::JOB_TERMINAL, group, SIGNAL, abi::signal::MAX + 1));
+        if past != Err(taaj::Error::InvalidArgument) {
+            return Err(format!("SIGNAL of signal {} gave {past:?}", abi::signal::MAX + 1));
         }
         let check = abi::decode(taaj::syscall(abi::call::JOB_TERMINAL, child, CHECK, OUTPUT));
         if check != Err(taaj::Error::InvalidArgument) {
@@ -296,8 +303,14 @@ fn job_terminal_rules() -> Result<(), String> {
     })();
     send(child, SIGKILL)?;
     expect(child, OPTIONS, Event::Ended(exit_code(SIGKILL)))?;
+    // Its program ended (still held, by `child`): none counted.
+    let counted = taaj::job_terminal_count(group);
     let _ = taaj::close(group);
-    result
+    result?;
+    if counted != Ok(0) {
+        return Err(format!("SIGNAL of signal 0 after its program ended gave {counted:?}, not Ok(0)"));
+    }
+    Ok(())
 }
 
 fn pipeline_stops_whole() -> Result<(), String> {

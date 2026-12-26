@@ -187,6 +187,28 @@ fn read_input(out: &mut [u8]) -> usize {
     }
 }
 
+/// The keyboard asked ahead for its next keys (k45-tty-1's review): a raw
+/// mode timed by VMIN and VTIME was just set. Not while a read is waiting
+/// (it asked already).
+pub(crate) fn input_want_ahead() {
+    if let Some(mut input) = INPUT.try_lock() {
+        if taaj::input_is_keyboard() {
+            input.get_or_insert_with(taaj::input).want_ahead();
+        }
+    }
+}
+
+/// An asking sent ahead taken back (k45-tty-1's review): a mode whose
+/// reads are not timed was set, or an exec is next. Not while a read is
+/// waiting: that one is asking for itself.
+pub(crate) fn input_unwant() {
+    if let Some(mut input) = INPUT.try_lock() {
+        if let Some(input) = input.as_mut() {
+            input.unwant();
+        }
+    }
+}
+
 /// Whether reading standard input would not wait - `(bytes, ended)` -
 /// and the channel to wait on until it would. None while another thread
 /// is reading it (and holds it): then only its channel is known.

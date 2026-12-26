@@ -26,8 +26,17 @@
  *   ctty: erase and kill (# and @) - type two lines
  *                                            a b # c Enter, x @ y Enter
  *   ctty: erase and kill: ac | y
+ *   ctty: poll - type 1 key                  VMIN 0 VTIME 0, read 3 s later
+ *   ctty: poll: 1 byte at the first read     (k45-tty-1's review)
+ *   ctty: erase before eof (# both) - type a line
+ *                                            a b # c Enter
+ *   ctty: erase before eof: ac
+ *   ctty: kill ^H, erase DEL - type a line   a b ctrl-h c Enter
+ *   ctty: kill ^H, erase DEL: c
+ *   ctty: no iexten - type a line            a b spc c d ctrl-w Enter
+ *   ctty: no iexten: ab cd
  *   ctty: eof ^E - type a ctrl-d b ctrl-e, then ctrl-e
- *   ctty: eof ^E: ab, then the end
+ *   ctty: eof ^E: ab, then the end           last: the end is for good
  *   ctty: cc: all passed
  *
  * `ctty group` (k45-tty-1): posix_spawn's POSIX_SPAWN_SETPGROUP - a
@@ -36,6 +45,20 @@
  * Started with programs (`with programs ctty group`):
  *
  *   ctty: group: N checks, all passed
+ *
+ * The review's checks are among them: no child's number is this
+ * program's group, kill(-getpgrp()) and killpg(0) reach this program and
+ * its children in no other group, waitid(P_PGID), waitpid(0), and a group
+ * that lives on in a grandchild after its members were waited for.
+ *
+ * `ctty stop` (k45-tty-1's review): a raw mode with VINTR ^X, stopped by
+ * Ctrl+Z and brought back by `fg` - the mode and the characters still
+ * the program's (TheTaaJ only: on Linux the terminal keeps them anyway):
+ *
+ *   ctty: stop - type ctrl-z, then fg
+ *   ctty: stop: back - raw, key 71
+ *   ctty: stop: SIGINT from ^X
+ *   ctty: stop: all passed
  *
  * Both build on Linux too (cc -o ctty ctty.c), where the same checks
  * hold (k45-tty-1's journal: run there in a pseudo-terminal). */
@@ -61,9 +84,12 @@ static void say_mode(const char *what, const struct termios *t)
            (t->c_lflag & ISIG) ? " signals" : "");
 }
 
-static volatile sig_atomic_t got_int, got_quit;
+static volatile sig_atomic_t got_int, got_quit, got_usr1;
 static void on_int(int signal) { (void)signal; got_int = 1; }
 static void on_quit(int signal) { (void)signal; got_quit = 1; }
+static void on_usr1(int signal) { (void)signal; got_usr1 = 1; }
+/* argv[0], for starting this program again (`ctty nothing`, `ctty spawner`). */
+static char *self_name = "ctty";
 
 static long ms_since(const struct timespec *start)
 {
@@ -182,7 +208,55 @@ static int cc_checks(void)
         second[n] = '\0';
     judge(strcmp(first, "ac\n") == 0 && strcmp(second, "y\n") == 0, "erase and kill: ac | y", "VERASE '#' and VKILL '@' did not edit the lines");
 
-    /* VEOF ^E: Ctrl+D no end of anything; ^E sends the half line, then
+    /* VMIN 0, VTIME 0 (the review): a key typed before the read is there
+     * at its first try - not only from the second on. */
+    t = before;
+    t.c_lflag &= ~(tcflag_t)(ICANON | ECHO);
+    t.c_cc[VMIN] = 0;
+    t.c_cc[VTIME] = 0;
+    tcsetattr(0, TCSANOW, &t);
+    prompt("poll - type 1 key");
+    struct timespec three = {3, 0};
+    nanosleep(&three, NULL);
+    n = read(0, buffer, sizeof buffer);
+    snprintf(said, sizeof said, "VMIN 0 VTIME 0: the first read %zd bytes", n);
+    judge(n == 1 && buffer[0] == 'p', "poll: 1 byte at the first read", said);
+
+    /* The editing keys before VEOF (the review: Linux's order): '#' both
+     * VERASE and VEOF erases. */
+    t = before;
+    t.c_cc[VERASE] = '#';
+    t.c_cc[VEOF] = '#';
+    tcsetattr(0, TCSANOW, &t);
+    prompt("erase before eof (# both) - type a line");
+    memset(first, 0, sizeof first);
+    n = read(0, first, sizeof first - 1);
+    judge(n == 3 && memcmp(first, "ac\n", 3) == 0, "erase before eof: ac", "with '#' VERASE and VEOF, '#' did not erase");
+
+    /* BS and DEL apart (the review): VKILL ^H, VERASE DEL - ^H kills. */
+    t = before;
+    t.c_cc[VERASE] = 0x7f;
+    t.c_cc[VKILL] = 0x08;
+    tcsetattr(0, TCSANOW, &t);
+    prompt("kill ^H, erase DEL - type a line");
+    memset(first, 0, sizeof first);
+    n = read(0, first, sizeof first - 1);
+    judge(n == 2 && memcmp(first, "c\n", 2) == 0, "kill ^H, erase DEL: c", "with VKILL ^H and VERASE DEL, ^H did not kill the line");
+
+    /* No IEXTEN (the review): VWERASE is no key. TheTaaJ's terminal drops
+     * the control key in a canonical line, Linux's keeps it. */
+    t = before;
+    t.c_lflag &= ~(tcflag_t)IEXTEN;
+    tcsetattr(0, TCSANOW, &t);
+    prompt("no iexten - type a line");
+    memset(first, 0, sizeof first);
+    n = read(0, first, sizeof first - 1);
+    int kept = (n == 6 && memcmp(first, "ab cd\n", 6) == 0) || (n == 7 && memcmp(first, "ab cd\x17\n", 7) == 0);
+    judge(kept, "no iexten: ab cd", "without IEXTEN, ^W erased a word");
+
+    /* Last: the end of the input is for good here - TheTaaJ's shell
+     * closes the program's keyboard at it (k45-tty-1's review's run).
+     * VEOF ^E: Ctrl+D no end of anything; ^E sends the half line, then
      * on an empty line ends the input. (Ctrl+D is then a control key in
      * the line, which TheTaaJ's terminal drops, as every control key in
      * the canonical mode - "ab"; Linux's keeps it - "a\x04b". Either way
@@ -214,14 +288,105 @@ static void group_check(int ok, const char *what)
     }
 }
 
+#ifdef __linux__
+static char *waiter[] = {"sleep", "30", NULL};
+#else
+static char *waiter[] = {"forever", "sleep", NULL};
+#endif
+
+/* `ctty spawner`: starts a waiter, in its own group, and ends - the
+ * waiter lives on (the review's check: a group with a grandchild in it). */
+static int spawner(void)
+{
+    pid_t child;
+    return posix_spawnp(&child, waiter[0], NULL, NULL, waiter, environ) == 0 ? 0 : 1;
+}
+
+/* Whether `child` was ended by `signal`, waited for. */
+static int ended_by(pid_t child, int signal)
+{
+    int status = 0;
+    return waitpid(child, &status, 0) == child && WIFSIGNALED(status) && WTERMSIG(status) == signal;
+}
+
+/* The review's checks (k45-tty-1): a group's number never this
+ * program's own, this program's group as POSIX's, waitid by group, and a
+ * group alive while a grandchild is in it. */
+static void group_review_checks(posix_spawnattr_t *attributes)
+{
+    int status = 0;
+    struct sigaction action;
+    memset(&action, 0, sizeof action);
+    sigemptyset(&action.sa_mask);
+    action.sa_handler = on_usr1;
+    sigaction(SIGUSR1, &action, NULL);
+    char *nothing[] = {self_name, "nothing", NULL};
+    /* Children until the next one's number would be this program's own,
+     * if children's numbers count up below it (they did: libc's from 2,
+     * the kernel's pid in the same numbers) - then a group leader. */
+    pid_t last = 0;
+    for (int i = 0; i < 1000; i++) {
+        if (posix_spawnp(&last, nothing[0], NULL, NULL, nothing, environ) != 0 || waitpid(last, &status, 0) != last)
+            break;
+        if (last >= getpid() - 1)
+            break;
+    }
+    pid_t leader = -1, plain = -1, joined = -1;
+    posix_spawnattr_setpgroup(attributes, 0);
+    group_check(posix_spawnp(&leader, waiter[0], NULL, attributes, waiter, environ) == 0, "review: a leader");
+    group_check(leader != getpgrp(), "review: a leader's number is not this program's group");
+    group_check(posix_spawnp(&plain, waiter[0], NULL, NULL, waiter, environ) == 0, "review: a plain child");
+    group_check(getpgid(plain) == getpgrp(), "review: getpgid of a child without SETPGROUP is this program's group");
+    errno = 0;
+    group_check(waitpid(0, &status, WNOHANG) == 0, "review: waitpid(0) sees the plain child");
+    /* kill(-getpgrp()): this program and the plain child, not the group. */
+    got_usr1 = 0;
+    group_check(kill(-getpgrp(), SIGUSR1) == 0, "review: kill(-getpgrp(), SIGUSR1)");
+    group_check(waited_for(&got_usr1), "review: kill(-getpgrp()) reached this program");
+    group_check(ended_by(plain, SIGUSR1), "review: kill(-getpgrp()) reached the plain child");
+    group_check(waitpid(leader, &status, WNOHANG) == 0, "review: kill(-getpgrp()) did not reach the other group");
+    errno = 0;
+    group_check(waitpid(0, &status, WNOHANG) == -1 && errno == ECHILD, "review: waitpid(0) with only another group's child: ECHILD");
+    /* killpg(0): the same. */
+    got_usr1 = 0;
+    group_check(posix_spawnp(&plain, waiter[0], NULL, NULL, waiter, environ) == 0, "review: another plain child");
+    group_check(killpg(0, SIGUSR1) == 0, "review: killpg(0, SIGUSR1)");
+    group_check(waited_for(&got_usr1), "review: killpg(0) reached this program");
+    group_check(ended_by(plain, SIGUSR1), "review: killpg(0) reached the plain child");
+    group_check(waitpid(leader, &status, WNOHANG) == 0, "review: killpg(0) did not reach the other group");
+    /* SETPGROUP getpgrp(): this program's group, not the leader's. */
+    posix_spawnattr_setpgroup(attributes, getpgrp());
+    group_check(posix_spawnp(&joined, waiter[0], NULL, attributes, waiter, environ) == 0, "review: SETPGROUP getpgrp() started");
+    group_check(getpgid(joined) == getpgrp(), "review: SETPGROUP getpgrp() is in this program's group");
+    group_check(killpg(leader, SIGTERM) == 0, "review: killpg(leader)");
+    siginfo_t info;
+    memset(&info, 0, sizeof info);
+    group_check(waitid(P_PGID, (id_t)leader, &info, WEXITED) == 0 && info.si_pid == leader && info.si_code == CLD_KILLED,
+                "review: waitid(P_PGID) waits for the group's child");
+    group_check(waitpid(joined, &status, WNOHANG) == 0, "review: the child in this program's group still runs");
+    group_check(kill(joined, SIGTERM) == 0 && ended_by(joined, SIGTERM), "review: and ends by its own kill");
+    /* A group with a grandchild in it lives on after its member ends. */
+    char *spawning[] = {self_name, "spawner", NULL};
+    pid_t helper = -1;
+    posix_spawnattr_setpgroup(attributes, 0);
+    group_check(posix_spawnp(&helper, spawning[0], NULL, attributes, spawning, environ) == 0, "review: a helper that leaves a grandchild");
+    group_check(waitpid(helper, &status, 0) == helper && WIFEXITED(status) && WEXITSTATUS(status) == 0, "review: the helper ended");
+    group_check(kill(-helper, 0) == 0, "review: its group lives on in the grandchild");
+    group_check(killpg(helper, SIGTERM) == 0, "review: killpg reaches the grandchild's group");
+    int gone = 0;
+    struct timespec tick = {0, 20000000};
+    for (int i = 0; i < 250 && !gone; i++) {
+        errno = 0;
+        gone = kill(-helper, 0) == -1 && errno == ESRCH;
+        if (!gone)
+            nanosleep(&tick, NULL);
+    }
+    group_check(gone, "review: the group is gone once the grandchild ended");
+}
+
 /* posix_spawn's SETPGROUP (k45-tty-1). */
 static int group_checks(void)
 {
-#ifdef __linux__
-    char *waiter[] = {"sleep", "30", NULL};
-#else
-    char *waiter[] = {"forever", "sleep", NULL};
-#endif
     posix_spawnattr_t attributes;
     pid_t leader = -1, member = -1, plain = -1, refused = -1;
     int status = 0;
@@ -260,18 +425,63 @@ static int group_checks(void)
     group_check(waitpid(plain, &status, WNOHANG) == 0, "the child outside the group still runs");
     group_check(waitpid(-getpgrp(), &status, WNOHANG) == 0, "waitpid(-getpgrp(), WNOHANG): it is in this program's group");
     group_check(kill(plain, SIGTERM) == 0 && waitpid(plain, &status, 0) == plain && WIFSIGNALED(status), "and ends by its own kill");
+    group_review_checks(&attributes);
     posix_spawnattr_destroy(&attributes);
+    /* Said either way, last: the boot test types its next line after it. */
     if (group_checks_failed == 0)
         printf("ctty: group: %d checks, all passed\n", group_checks_run);
+    else
+        printf("ctty: group: %d checks, %d failed\n", group_checks_run, group_checks_failed);
     return group_checks_failed != 0;
+}
+
+/* `ctty stop` (the review): the mode and the characters a program set
+ * are its own again after Ctrl+Z and `fg`. */
+static int stop_checks(void)
+{
+    struct termios before, t;
+    unsigned char key = 0;
+    if (tcgetattr(0, &before) != 0) {
+        printf("ctty: tcgetattr: %s\n", strerror(errno));
+        return 1;
+    }
+    struct sigaction action;
+    memset(&action, 0, sizeof action);
+    sigemptyset(&action.sa_mask);
+    action.sa_handler = on_int;
+    sigaction(SIGINT, &action, NULL);
+    t = before;
+    t.c_lflag &= ~(tcflag_t)(ICANON | ECHO);
+    t.c_cc[VMIN] = 1;
+    t.c_cc[VTIME] = 0;
+    t.c_cc[VINTR] = 0x18;
+    tcsetattr(0, TCSANOW, &t);
+    prompt("stop - type ctrl-z, then fg");
+    ssize_t n = read(0, &key, 1);
+    char said[64];
+    snprintf(said, sizeof said, "stop: back - %zd bytes, key %02x", n, key);
+    judge(n == 1 && key == 'q', "stop: back - raw, key 71", said);
+    judge(waited_for(&got_int), "stop: SIGINT from ^X", "after fg, ^X as VINTR sent no SIGINT");
+    tcsetattr(0, TCSANOW, &before);
+    if (cc_failed == 0)
+        printf("ctty: stop: all passed\n");
+    return cc_failed != 0;
 }
 
 int main(int argc, char **argv)
 {
+    if (argc > 0 && argv[0])
+        self_name = argv[0];
     if (argc > 1 && strcmp(argv[1], "cc") == 0)
         return cc_checks();
     if (argc > 1 && strcmp(argv[1], "group") == 0)
         return group_checks();
+    if (argc > 1 && strcmp(argv[1], "stop") == 0)
+        return stop_checks();
+    if (argc > 1 && strcmp(argv[1], "nothing") == 0)
+        return 0;
+    if (argc > 1 && strcmp(argv[1], "spawner") == 0)
+        return spawner();
     printf("ctty: a terminal: in %d out %d err %d\n", isatty(0), isatty(1), isatty(2));
     struct winsize size;
     if (ioctl(1, TIOCGWINSZ, &size) == 0)

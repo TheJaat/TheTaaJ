@@ -1834,19 +1834,36 @@ int kill(pid_t process, int signal)
         errno = EINVAL;
         return -1;
     }
-    /* The process's: taken by any thread that does not block it. */
-    if (process == 0 || process == getpid())
+    /* No group has the number INT_MIN negates to (none would fit). */
+    if (process == INT_MIN) {
+        errno = ESRCH;
+        return -1;
+    }
+    /* This program's own process group (0, or -getpgrp() - k45-tty-1's
+     * review): its children in no other group and what they started,
+     * then the program itself, last, so that a signal that ends it ends
+     * it after the others were sent theirs. */
+    if (process == 0 || (process < -1 && -process == getpgrp())) {
+        int error = __taaj_signal_group(getpgrp(), signal);
+        if (error) {
+            errno = error;
+            return -1;
+        }
+        return signal == 0 ? 0 : __taaj_signal_self(signal);
+    }
+    /* The process's: taken by any thread that does not block it. A
+     * child's number is never it (spawn.rs's CHILD_FIRST). */
+    if (process == getpid())
         return signal == 0 ? 0 : __taaj_signal_self(signal);
     /* A process group of this program's children (k45-tty-1: started by
      * posix_spawn with POSIX_SPAWN_SETPGROUP): every program in it. */
     if (process < -1) {
         int error = __taaj_signal_group(-process, signal);
-        if (error == 0)
-            return 0;
-        if (error != ESRCH) {
+        if (error) {
             errno = error;
             return -1;
         }
+        return 0;
     }
     int error = __taaj_signal_child(process, signal);
     if (error) {
@@ -1857,7 +1874,8 @@ int kill(pid_t process, int signal)
 }
 
 /* killpg(group, signal) (k45-tty-1): kill(-group, signal); 0 is the
- * caller's own group, kill(0, ...). */
+ * caller's own group, kill(0, ...) - itself and its children in no
+ * other group (k45-tty-1's review). */
 int killpg(pid_t group, int signal)
 {
     if (group < 0) {

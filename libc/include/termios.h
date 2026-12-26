@@ -6,10 +6,12 @@
  * is three switches - ICANON, ECHO and ISIG in c_lflag - and since
  * k45-tty-1 the special characters: VINTR, VQUIT and VSUSP (SIGINT,
  * SIGQUIT and SIGTSTP for the foreground job, under ISIG), VERASE,
- * VKILL, VWERASE and VEOF (under ICANON; the Backspace key's two codes,
- * BS and DEL, are one key for VERASE), each turned off by
- * _POSIX_VDISABLE (unistd.h); and VMIN and VTIME, POSIX's four cases,
- * for a read of the keyboard without ICANON. tcsetattr sends them all
+ * VKILL, VWERASE and VEOF (under ICANON, checked in Linux's order;
+ * VWERASE only with IEXTEN; the Backspace key's two codes, BS and DEL,
+ * are one key for VERASE unless the other is a special character too),
+ * each turned off by _POSIX_VDISABLE; and VMIN and VTIME, POSIX's four
+ * cases, for a read of the keyboard without ICANON. After Ctrl+Z and
+ * `fg` the shell sets them again. tcsetattr sends them all
  * to the terminal; the other flags and c_cc's other characters are kept
  * as given, and tcgetattr gives them back - a program that saves the
  * terminal's state and puts it back finds it as it was - but they

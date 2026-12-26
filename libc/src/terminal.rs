@@ -188,12 +188,28 @@ pub unsafe extern "C" fn __taaj_tty_mode_chars(fd: c_int, mode: c_int, chars: *c
     }
     let Some(screen) = terminal() else { return fail(ENOTTY) };
     let bits = (mode.max(0) & c_int::from(abi::display::MODE_DEFAULT)) as u8;
-    match taaj::send(screen, &abi::display::mode_message(bits, &kept), &[]) {
-        Ok(()) => {
-            READ_TIMED.store(timing_word(bits, &kept), Ordering::Relaxed);
-            0
-        }
-        Err(_) => fail(EIO),
+    // The short form first, then the long one (k45-tty-1's review): a
+    // terminal that knows only the short form takes the mode from it and
+    // leaves the other - POSIX's tcsetattr succeeds when it could do any
+    // of what was asked - and one that knows both ends with the long
+    // form's characters (the short form's mode is the same, so nothing
+    // typed is sent twice).
+    if taaj::send(screen, &[abi::display::MODE, bits], &[]).is_err() || taaj::send(screen, &abi::display::mode_message(bits, &kept), &[]).is_err() {
+        return fail(EIO);
+    }
+    retime(timing_word(bits, &kept));
+    0
+}
+
+/// `READ_TIMED` set to `word` (k45-tty-1's review): a timed mode asks the
+/// keyboard ahead for its keys (descriptors.rs's `input_want_ahead`); a
+/// mode no longer timed takes the asking back.
+fn retime(word: u32) {
+    let before = READ_TIMED.swap(word, Ordering::Relaxed);
+    if word != 0 {
+        crate::descriptors::input_want_ahead();
+    } else if before != 0 {
+        crate::descriptors::input_unwant();
     }
 }
 
@@ -220,7 +236,7 @@ pub extern "C" fn __taaj_tty_mode(fd: c_int, mode: c_int) -> c_int {
     match taaj::send(screen, &[abi::display::MODE, bits], &[]) {
         Ok(()) => {
             // The short form: the default characters, VMIN 1, VTIME 0.
-            READ_TIMED.store(0, Ordering::Relaxed);
+            retime(0);
             0
         }
         Err(_) => fail(EIO),

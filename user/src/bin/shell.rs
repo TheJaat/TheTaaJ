@@ -552,6 +552,11 @@ struct Job {
     /// `fg` and `bg` continue all of them through. None if no group
     /// could be made: then only its own programs are reached.
     group: Option<JobGroup>,
+    /// The terminal's mode and characters as a program of it last set
+    /// them (k45-tty-1's review: its terminal tells, stream::MODE_TOLD),
+    /// set again when `fg` brings it back - the shell's own mode was the
+    /// terminal's meanwhile. None if it set none.
+    mode: Option<[u8; abi::display::MODE_LONG]>,
 }
 
 /// A signal key's signal (Ctrl+C's SIGINT, Ctrl+\'s SIGQUIT, Ctrl+Z's
@@ -603,7 +608,7 @@ impl Job {
     fn new(number: usize, text: String, names: Vec<String>, processes: Vec<Handle>, output: Option<Handle>, sink: Option<String>, feed: Option<Feed>, group: Option<JobGroup>) -> Job {
         let codes = alloc::vec![None; processes.len()];
         let stopped = alloc::vec![None; processes.len()];
-        Job { number, text, names, processes, codes, stopped, told_stopped: false, output, sink, feed, failed: None, group }
+        Job { number, text, names, processes, codes, stopped, told_stopped: false, output, sink, feed, failed: None, group, mode: None }
     }
 
     /// Running, stopped or over: a pipeline is stopped only when every
@@ -3572,6 +3577,13 @@ impl Shell {
                                     self.ask_to_read();
                                 }
                             }
+                            // Its asking taken back (k45-tty-1's review:
+                            // libc's asking ahead in a timed raw mode, on
+                            // a change of mode or an exec): what is typed
+                            // from now on is kept here for its next asking.
+                            Ok((1, _)) if message[0] == abi::stream::UNWANT => {
+                                asking.wanted = false;
+                            }
                             Ok(_) => {}
                             // The program has let go of its input.
                             Err(_) => {
@@ -3592,6 +3604,14 @@ impl Shell {
                     Ok((n, _)) if abi::stream::resized(&input[..n]).is_some() => {
                         if let Some(size) = abi::stream::resized(&input[..n]) {
                             self.resized(size, jobs.iter().find(|job| job.number == 0));
+                        }
+                    }
+                    // A program set the terminal's mode (k45-tty-1's
+                    // review): kept with the foreground job, for `fg`.
+                    // Never a key.
+                    Ok((n, _)) if abi::stream::mode_told(&input[..n]).is_some() => {
+                        if let Some(job) = jobs.iter_mut().find(|job| job.number == 0) {
+                            job.mode = abi::stream::mode_told(&input[..n]);
                         }
                     }
                     // The panel's menu (K119), through the terminal: the
@@ -3913,6 +3933,12 @@ impl Shell {
             };
             job.number = 0;
             let stopped = job.is_stopped();
+            // The terminal as the job left it (k45-tty-1's review): its
+            // mode and characters, set before it goes on - as a POSIX
+            // job-control shell's tcsetattr before SIGCONT.
+            if let (Some(mode), Some(screen)) = (job.mode, self.screen) {
+                let _ = taaj::send(screen, &mode, &[]);
+            }
             // In front before it is continued (K45's SIGTTOU): a program
             // stopped in a write asks again once continued, and goes on.
             job.tell_place(self.tostop.get());
@@ -5114,6 +5140,9 @@ impl Shell {
                         self.resized(size, None);
                     }
                 }
+                // A mode a program set (k45-tty-1's review): no job to
+                // keep it for here. Never a key.
+                Ok((n, _)) if abi::stream::mode_told(&input[..n]).is_some() => {}
                 Ok((n, _)) => {
                     // The panel's menu (K119): a command line, as attend
                     // makes it.

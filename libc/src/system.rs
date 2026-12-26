@@ -496,13 +496,17 @@ pub extern "C" fn setsid() -> c_int {
 
 /// `setpgid(process, group)`: a process's group. Each process is its own
 /// group here: making a process (0, or its own number) the leader of its
-/// own (0, or the same number) succeeds; anything else is EPERM.
+/// own (0, or the same number) succeeds, as does a child of posix_spawn
+/// put in the group it is in; anything else is EPERM (the kernel moves
+/// no process between groups).
 #[no_mangle]
 pub extern "C" fn setpgid(process: c_int, group: c_int) -> c_int {
     let me = getpid();
     let process = if process == 0 { me } else { process };
     let group = if group == 0 { process } else { group };
-    if process == me && group == me {
+    // A child of posix_spawn put where it already is (k45-tty-1's review:
+    // a job-control shell's setpgid(child, group) after SETPGROUP).
+    if (process == me && group == me) || crate::spawn::group_of(process) == Some(group) {
         0
     } else {
         crate::descriptors::fail(crate::errno::EPERM)
@@ -549,8 +553,8 @@ pub extern "C" fn getsid(process: c_int) -> c_int {
 }
 
 /// `getpgid(process)`: the process group a process is in - its own, as
-/// for getsid; for a child started by posix_spawn with
-/// POSIX_SPAWN_SETPGROUP, the group it was started in (k45-tty-1).
+/// for getsid; for a child of posix_spawn its group (k45-tty-1): the one
+/// POSIX_SPAWN_SETPGROUP started it in, else this program's (getpgrp).
 #[no_mangle]
 pub extern "C" fn getpgid(process: c_int) -> c_int {
     crate::spawn::group_of(process).unwrap_or_else(|| getsid(process))

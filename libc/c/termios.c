@@ -24,6 +24,8 @@ int __taaj_tty_background(void);
 /* abi::display::CHARS: the special characters MODE's long form carries,
  * in its order (CHAR_INTR, CHAR_QUIT, ...). */
 #define MODE_CHARS 9
+/* VWERASE's place among them (abi::display::CHAR_WERASE). */
+#define MODE_WERASE 6
 
 /* What the program last set (or the terminal as a program finds it, its
  * shell's: canonical, echo, signals), kept whole: what tcgetattr gives
@@ -109,6 +111,11 @@ int tcsetattr(int fd, int when, const struct termios *t)
         t->c_cc[VINTR], t->c_cc[VQUIT], t->c_cc[VERASE], t->c_cc[VKILL], t->c_cc[VEOF],
         t->c_cc[VSUSP], t->c_cc[VWERASE], t->c_cc[VMIN], t->c_cc[VTIME],
     };
+    /* VWERASE is IEXTEN's (POSIX leaves it to the implementation, Linux
+     * honours it only with IEXTEN - k45-tty-1's review): without it, no
+     * key. tcgetattr still gives back what was set. */
+    if (!(t->c_lflag & IEXTEN))
+        chars[MODE_WERASE] = _POSIX_VDISABLE;
     if (__taaj_tty_mode_chars(fd, mode_of(t), chars) < 0)
         return -1;
     kept = *t;

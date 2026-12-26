@@ -459,6 +459,41 @@ impl Input {
     /// `read` asks: an asking left over from a read that timed out
     /// brings the next key in for the next read.
     pub fn read_for(&mut self, out: &mut [u8], min: usize, time: u64) -> usize {
+        let got = self.read_for_once(out, min, time);
+        // One asking kept ahead (k45-tty-1's review): the keys typed
+        // until the next read are on their way by then, so that a read
+        // with VMIN 0 and VTIME 0 finds them at its first look, and one
+        // with a VTIME does not spend it on the asking.
+        self.want_ahead();
+        got
+    }
+
+    /// The keyboard asked for its next keys now, if it is not asked
+    /// already (k45-tty-1's review: libc's raw mode timed by VMIN and
+    /// VTIME keeps one asking ahead of the reads).
+    pub fn want_ahead(&mut self) {
+        let Some(channel) = self.channel else { return };
+        if self.keyboard && !self.asked {
+            if send(channel, &[abi::stream::WANT], &[]).is_err() {
+                self.channel = None;
+                return;
+            }
+            self.asked = true;
+        }
+    }
+
+    /// An asking sent ahead taken back (abi::stream::UNWANT, k45-tty-1's
+    /// review): on a change to a mode whose reads are not timed, and
+    /// before an exec - keys typed from now on are kept by the shell for
+    /// whoever asks next. Whatever was sent before it is read as usual.
+    pub fn unwant(&mut self) {
+        let Some(channel) = self.channel else { return };
+        if self.keyboard && self.asked && send(channel, &[abi::stream::UNWANT], &[]).is_ok() {
+            self.asked = false;
+        }
+    }
+
+    fn read_for_once(&mut self, out: &mut [u8], min: usize, time: u64) -> usize {
         let started = ticks();
         let mut last = started;
         let mut got = 0;
@@ -1705,6 +1740,14 @@ pub fn job_terminal_get(handle: Handle) -> Result<u64, Error> {
 /// stopped by SIGTTOU so.
 pub fn job_terminal_signal(group: Handle, signal: u64) -> Result<(), Error> {
     abi::decode(syscall(call::JOB_TERMINAL, group, abi::job_terminal::SIGNAL, signal)).map(|_| ())
+}
+
+/// How many processes of the group `group` (a handle with KILL) have not
+/// ended (k45-tty-1's review: JOB_TERMINAL's SIGNAL with signal 0). An
+/// error from a kernel before it, which refused signal 0: the caller
+/// cannot tell, and keeps the group.
+pub fn job_terminal_count(group: Handle) -> Result<u64, Error> {
+    abi::decode(syscall(call::JOB_TERMINAL, group, abi::job_terminal::SIGNAL, 0))
 }
 
 /// What `terminal_wait` found (K45's SIGTTOU, k45-2).
