@@ -6878,8 +6878,11 @@ LANGUAGES_A64_LOG   = $(BUILD_DIR)/aarch64/languages.log
 # 16 MiB at first; 20 MiB since night-b3 (with the programs night-b3's
 # branches made bigger, 16 MiB left the fonts no room: "put: no free
 # blocks"); then 32 MiB, 8192 blocks (this comment stayed at 20); 40
-# MiB since k234-k232-rest-1: the kana method's words (6.1 MiB).
-LANGUAGES_DISK_BLOCKS = 10240
+# MiB since k234-k232-rest-1: the kana method's words (6.1 MiB). 48 MiB
+# since stack-night-1: its base disk (139 signed programs) with the fonts
+# and the words took 10363 blocks (tfstool fsck, 2026-12-26) - more than
+# 10240, "put: no free blocks" - so 12288 leaves ~1900 (18%) for growth.
+LANGUAGES_DISK_BLOCKS = 12288
 
 # The kana method's words (k234-k232-rest-1): made from IPAdic, the
 # download pinned by its SHA-256 in tools/ipadic.sh (once into
@@ -10869,7 +10872,14 @@ TEST64_SC_X86 = $(if $(filter yes,$(TEST64_SC)),yes,$(if $(filter auto,$(TEST64_
 TEST64_SC_PARTS = $(if $(TEST64_SC_X86),sc64-test)
 # RISC-V's kernel and disk (rv-tests-1, K169): built here, once, for
 # riscv64-test, riscv64-disk-test, riscv64-pci-test and riscv64-net-test.
-TEST64_SHARED = build-bootloader user64 mkiso iso64 cprogs64 tfstool-rs uefi-loader user-aarch64 cprogs-aarch64 kernel-aarch64 aarch64-esp tcc64 tcc-aarch64 cxx64 cxx-aarch64 llvm64 $(if $(TEST64_A64_LLVM),llvm-aarch64) pdpmake64 pdpmake-aarch64 kernel-riscv64 riscv64-disk $(if $(TEST64_MESA_X86),mesa64) $(if $(TEST64_MESA_A64),mesa-aarch64) $(if $(TEST64_SC_X86),sc64 sc-host)
+# libc.so and its package too: imaged64, dynpaged64, imaged-restart64 and
+# clang64 need them, and so does vplay-run64's run-disk; built by those
+# parts at once, one's llvm-objcopy read the object another was writing
+# (stack-night-1's test64). Once built here, build-libc-so.sh finds
+# libc.so up to date in the parts' sub-makes. Not host-ffmpeg: a
+# download it cannot make would stop every part, not two;
+# tools/host-ffmpeg.sh takes its own lock and looks again under it.
+TEST64_SHARED = build-bootloader user64 mkiso iso64 cprogs64 libc-shared64 libc-package64 tfstool-rs uefi-loader user-aarch64 cprogs-aarch64 kernel-aarch64 aarch64-esp tcc64 tcc-aarch64 cxx64 cxx-aarch64 llvm64 $(if $(TEST64_A64_LLVM),llvm-aarch64) pdpmake64 pdpmake-aarch64 kernel-riscv64 riscv64-disk $(if $(TEST64_MESA_X86),mesa64) $(if $(TEST64_MESA_A64),mesa-aarch64) $(if $(TEST64_SC_X86),sc64 sc-host)
 
 test64-shared: $(TEST64_SHARED)
 
