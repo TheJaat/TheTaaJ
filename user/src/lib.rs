@@ -2601,6 +2601,13 @@ pub fn memory_paged_flags(size: u64, channel: Handle, key: u64, flags: u64) -> R
     abi::decode(syscall5(call::MEMORY_PAGED, size, channel, key, flags, 0))
 }
 
+/// A clean paged object (`abi::pager::CLEAN`, clean-pager-1): `right` is
+/// the kernel's clean-pages handle, which init grants to the file
+/// services alone. AccessDenied without it.
+pub fn memory_paged_clean(size: u64, channel: Handle, key: u64, right: Handle) -> Result<Handle, Error> {
+    abi::decode(syscall5(call::MEMORY_PAGED, size, channel, key, abi::pager::CLEAN, right))
+}
+
 /// The pager's answer (K88): the page at `offset` of a paged object
 /// becomes a copy of `page`, a page's bytes.
 pub fn memory_supply(memory: Handle, offset: u64, page: &[u8]) -> Result<(), Error> {
@@ -2708,6 +2715,15 @@ pub fn memory_map(memory: Handle, writable: bool) -> Result<*mut u8, Error> {
 /// another program. Returns where.
 pub fn memory_map_resident(memory: Handle) -> Result<*const u8, Error> {
     abi::decode(syscall(call::MEMORY_MAP, memory, abi::memory_map::RESIDENT, 0)).map(|a| a as *const u8)
+}
+
+/// Maps a memory object read-only, only if every page of it is in
+/// memory or comes from a clean object's pager - a file service's
+/// (MEMORY_MAP's TRUSTED_PAGER, clean-pager-1): WrongType for any other
+/// paged object and for a mixed one, so a touch never waits on the
+/// program that handed the object over. Returns where.
+pub fn memory_map_trusted(memory: Handle) -> Result<*const u8, Error> {
+    abi::decode(syscall(call::MEMORY_MAP, memory, abi::memory_map::TRUSTED_PAGER, 0)).map(|a| a as *const u8)
 }
 
 /// Maps a memory object copy-on-write (K201): its pages read until

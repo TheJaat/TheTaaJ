@@ -1198,6 +1198,9 @@ fn main() -> i64 {
     // have started yet, and is asked only when it is needed). mnt keeps
     // both as long as it runs: its volumes, sticks' too, hold them.
     let files: Option<&'static Files> = taaj::startup_handle(5).map(|handle| &*Box::leak(Box::new(Files::new(handle))));
+    // The kernel's clean-pages handle (clean-pager-1), the seventh: its
+    // TaajFS disks' big files paged (MAP_PAGED), as fs's are.
+    serve::clean_right(registry.and(taaj::startup_handle(6)));
     let keyring: Option<&'static Keyring> = services.as_ref().and_then(|services| services.lookup("keyring.volumes").ok()).map(|handle| &*Box::leak(Box::new(Keyring::on(handle))));
     // The other disks', at /mnt itself: the first with a volume, looked
     // for once (they are there from the boot, or not at all).

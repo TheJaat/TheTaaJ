@@ -717,8 +717,23 @@ fn prepare(request: &Prepare, file: Handle, to: Handle, counts: &mut [u64; 3], s
         answer(to, plan::NOT_NOW, "a version or flags this imaged does not know", None);
         return;
     }
-    let (Ok(size), Ok(address)) = (taaj::memory_size(file), taaj::memory_map(file, false)) else {
-        answer(to, plan::REFUSED, "the program's file could not be read", None);
+    // Mapped only if no page of it comes from a pager other than a file
+    // service's (TRUSTED_PAGER, clean-pager-1): a big program's file is
+    // the file service's clean object, and a clean object only a file
+    // service can make. Anything else a pager gives - a swap object, say,
+    // the asker its pager - is refused here, before any page is read, so
+    // nothing here waits on the asker.
+    let mapped = taaj::memory_map_trusted(file).map(|at| at as *mut u8);
+    let (Ok(size), Ok(address)) = (taaj::memory_size(file), mapped) else {
+        if let Ok(address) = mapped {
+            let _ = taaj::memory_unmap(address);
+        }
+        counts[2] += 1;
+        let why = match mapped {
+            Err(taaj::Error::WrongType) => "the program's file is paged by a program, not a file service",
+            _ => "the program's file could not be read",
+        };
+        refuse(to, &alloc::format!("/{}", request.path), why);
         return;
     };
     let Ok(length) = usize::try_from(size) else {
@@ -928,7 +943,12 @@ fn unsigned_bytes(library: Handle) -> Result<Vec<u8>, &'static str> {
     if size == 0 || size > plan::UNSIGNED_MAX {
         return Err("an unsigned library empty, or bigger than imaged takes (128 MiB)");
     }
-    let at = taaj::memory_map(library, false).map_err(|_| "a library file that could not be read")?;
+    // As Prepare's program file (clean-pager-1): no pager but a file
+    // service's, so the copy below never waits on the asker.
+    let at = taaj::memory_map_trusted(library).map_err(|error| match error {
+        taaj::Error::WrongType => "a library file paged by a program, not a file service",
+        _ => "a library file that could not be read",
+    })?;
     // SAFETY: a read-only mapping of `size` bytes, unmapped below; its
     // bytes are copied at once, and only the copy is read after.
     let bytes = unsafe { core::slice::from_raw_parts(at, size as usize) }.to_vec();

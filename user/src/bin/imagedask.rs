@@ -11,13 +11,17 @@
 //! library, asked on "imaged" - which every program that starts programs
 //! has - must be refused (k261-macros-2: only on "build-code").
 //!
-//! Then two Loads whose image this program made itself, its own pager
-//! never answering (k261-rest-1), each refused within the second -
-//! imaged neither waits on that pager nor reads the image into its
-//! memory: "imagedask: Load with a mixed image of its own: refused: WHY"
-//! (a sealed page and a page of a clean paged object, composed) and
-//! "...with a paged image of its own: refused: WHY" (the clean paged
-//! object itself).
+//! Then paged objects of its own, its own pager never answering
+//! (k261-rest-1, clean-pager-1): a clean one is refused AccessDenied
+//! (only the file services hold the clean-pages right) - "imagedask: a
+//! clean paged object of its own: refused, AccessDenied" - and no mixed
+//! image can be composed of a swap object ("...a mixed image of its own:
+//! not composed"). A swap object, its every page asked of this program,
+//! is handed to imaged as a Prepare's program file and as a Load's image,
+//! each refused within the second - imaged neither waits on that pager
+//! nor reads the object: "imagedask: Prepare with a paged program file of
+//! its own: refused: WHY (N us)", "imagedask: Load with a paged image of
+//! its own: refused: WHY (N us)".
 
 #![no_std]
 #![no_main]
@@ -147,55 +151,98 @@ fn main() -> i64 {
             failed = true;
         }
     }
-    // Images of its own, paged by itself (k261-rest-1). The pager's end
-    // is kept open and never read: a page asked of it never comes.
+    // Paged objects of its own (k261-rest-1, clean-pager-1). The pager's
+    // end is kept open and never read: a page asked of it never comes.
     let page = taaj::page_size();
-    let made = (|| {
-        let (pager_ours, pager_theirs) = taaj::channel_create().ok()?;
-        let paged = taaj::memory_paged_flags(2 * page, pager_theirs, 1, abi::pager::CLEAN).ok()?;
-        let plain = sealed(&alloc::vec![0x5a; page as usize])?;
-        let mixed = taaj::memory_compose(&[(paged, 0, 1), (plain, 0, 1)]).ok()?;
-        Some((pager_ours, paged, mixed))
-    })();
-    let Some((pager, paged, mixed)) = made else {
-        println!("imagedask: could not make an image of its own");
-        return 1;
-    };
-    for (what, image) in [("a mixed image", mixed), ("a paged image", paged)] {
-        let asked = (|| {
-            let (images_ours, images_theirs) = taaj::channel_create().ok()?;
-            let (ours, theirs) = taaj::channel_create().ok()?;
-            let mut message = [0u8; 8];
-            let length = (Image { index: 0, global: 1 }).encode(&mut message)?;
-            let handle = taaj::duplicate(image, READ | TRANSFER).ok()?;
-            taaj::send(images_ours, &message[..length], &[handle]).ok()?;
-            let mut request = [0u8; 64];
-            // Load's version 2: no thread-local reserve after the images.
-            let length = (Load { version: 2, flags: 0, count: 1, length: 7, name: "libx.so" }).encode(&mut request)?;
-            let started = taaj::monotonic_ns();
-            taaj::send(imaged, &request[..length], &[theirs, images_theirs]).ok()?;
-            let mut answer = alloc::vec![0u8; 512];
-            let mut given = [0 as Handle; 1];
-            let answered = taaj::receive_until(ours, &mut answer, &mut given, taaj::ticks() + 100).ok().map(|(n, _)| n);
-            let _ = taaj::close(ours);
-            let _ = taaj::close(images_ours);
-            answered.map(|n| {
-                answer.truncate(n);
-                (answer, (taaj::monotonic_ns() - started) / 1000)
-            })
-        })();
-        match asked.as_ref().and_then(|(answer, us)| Prepared::decode(answer).map(|p| (p, *us))) {
-            Some((Prepared { status: 2, reason }, us)) => println!("imagedask: Load with {what} of its own: refused: {reason} ({us} us)"),
-            Some((Prepared { status, reason }, _)) => {
-                println!("imagedask: Load with {what} of its own: answered {status} ({reason}), NOT refused");
-                failed = true;
-            }
-            None => {
-                println!("imagedask: Load with {what} of its own: no answer within the second");
-                failed = true;
-            }
+    let Ok((pager, pager_theirs)) = taaj::channel_create() else { return 3 };
+    // A clean object is the file services' alone (clean-pager-1): asked
+    // with no clean-pages handle, and with a handle of another kind
+    // (its own channel) in its place, the kernel refuses both.
+    let without = taaj::memory_paged_clean(2 * page, pager_theirs, 1, 0);
+    let other = taaj::memory_paged_clean(2 * page, pager_theirs, 1, pager);
+    match (without, other) {
+        (Err(taaj::Error::AccessDenied), Err(taaj::Error::AccessDenied)) => println!("imagedask: a clean paged object of its own: refused, AccessDenied"),
+        (without, other) => {
+            println!("imagedask: a clean paged object of its own: NOT refused AccessDenied ({:?}, {:?})", without.err(), other.err());
+            failed = true;
         }
     }
+    // A swap object (no ZERO: every page is asked of its pager), which
+    // anyone may make - its pages counted against itself.
+    let Ok(paged) = taaj::memory_paged_flags(2 * page, pager_theirs, 1, abi::pager::SWAP) else {
+        println!("imagedask: could not make a paged object of its own");
+        return 1;
+    };
+    let _ = taaj::close(pager_theirs);
+    // No mixed image without a clean object: a swap object is no piece.
+    match sealed(&alloc::vec![0x5a; page as usize]).map(|plain| taaj::memory_compose(&[(paged, 0, 1), (plain, 0, 1)])) {
+        Some(Err(_)) => println!("imagedask: a mixed image of its own: not composed"),
+        Some(Ok(_)) => {
+            println!("imagedask: a mixed image of its own: composed of a swap object");
+            failed = true;
+        }
+        None => return 3,
+    }
+    // Asks imaged with `request` and the handles `with` makes of the
+    // answer's channel: the answer and how long it took, in
+    // microseconds - or None after a second.
+    let timed = |request: &[u8], with: &dyn Fn(Handle) -> Vec<Handle>| -> Option<(Vec<u8>, u64)> {
+        let (ours, theirs) = taaj::channel_create().ok()?;
+        let handles = with(theirs);
+        let started = taaj::monotonic_ns();
+        taaj::send(imaged, request, &handles).ok()?;
+        let mut answer = alloc::vec![0u8; 512];
+        let mut given = [0 as Handle; 1];
+        let answered = taaj::receive_until(ours, &mut answer, &mut given, taaj::ticks() + 100).ok().map(|(n, _)| n);
+        let _ = taaj::close(ours);
+        answered.map(|n| {
+            answer.truncate(n);
+            (answer, (taaj::monotonic_ns() - started) / 1000)
+        })
+    };
+    let report = |what: &str, asked: Option<(Vec<u8>, u64)>| -> bool {
+        match asked.as_ref().and_then(|(answer, us)| Prepared::decode(answer).map(|p| (p, *us))) {
+            Some((Prepared { status: 2, reason }, us)) => {
+                println!("imagedask: {what} of its own: refused: {reason} ({us} us)");
+                false
+            }
+            Some((Prepared { status, reason }, _)) => {
+                println!("imagedask: {what} of its own: answered {status} ({reason}), NOT refused");
+                true
+            }
+            None => {
+                println!("imagedask: {what} of its own: no answer within the second");
+                true
+            }
+        }
+    };
+    // Prepare with it as the program's file (clean-pager-1): refused at
+    // once, never a page of it read - imaged would wait on this pager.
+    let asked = (|| {
+        let name = "paged";
+        let mut request = [0u8; 64];
+        let length = (Prepare { version: VERSION, flags: 0, length: name.len() as u16, path: name }).encode(&mut request)?;
+        let file = taaj::duplicate(paged, READ | TRANSFER).ok()?;
+        // Prepare's handles: the file, then the answer's channel (`ask`).
+        timed(&request[..length], &|theirs| alloc::vec![file, theirs])
+    })();
+    failed |= report("Prepare with a paged program file", asked);
+    // Load with it as the program's image (k261-rest-1): refused at once.
+    let asked = (|| {
+        let (images_ours, images_theirs) = taaj::channel_create().ok()?;
+        let mut message = [0u8; 8];
+        let length = (Image { index: 0, global: 1 }).encode(&mut message)?;
+        let handle = taaj::duplicate(paged, READ | TRANSFER).ok()?;
+        taaj::send(images_ours, &message[..length], &[handle]).ok()?;
+        let mut request = [0u8; 64];
+        // Load's version 2: no thread-local reserve after the images.
+        let length = (Load { version: 2, flags: 0, count: 1, length: 7, name: "libx.so" }).encode(&mut request)?;
+        // Load's: the answer's channel, then the images'.
+        let answer = timed(&request[..length], &|theirs| alloc::vec![theirs, images_theirs]);
+        let _ = taaj::close(images_ours);
+        answer
+    })();
+    failed |= report("Load with a paged image", asked);
     let _ = taaj::close(pager);
     let _ = taaj::close(imaged);
     i64::from(failed)

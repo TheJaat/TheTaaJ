@@ -15,6 +15,11 @@ grant hold send receive
 # delegable.
 grant files.unlock.in receive
 grant files.slots.in receive
+# The kernel's clean-pages handle (clean-pager-1): big files are
+# answered as clean paged objects (MAP_PAGED), their pages counted
+# against nobody and waited on by whoever starts a program from them -
+# so only the file services hold it. Startup handle 7, after the lock's.
+grant clean-pages none if clean-pages
 uses disk
 # Power's events (fs-suspend-1): it holds each suspend until what it
 # holds is committed and the disk flushed. Without it - an older system,

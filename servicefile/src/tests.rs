@@ -322,6 +322,29 @@ fn the_files_init_is_built_with_are_right() {
     for handle in ["platform", "platform.gpio.out", "platform.i2c.out", "platform.gpio.in", "platform.i2c.in"] {
         assert!(!granted("shell", handle), "the shell is granted {handle}");
     }
+    // The kernel's clean-pages handle (clean-pager-1): fs's, mnt's and
+    // packages' alone, each at the startup handle its program reads; no
+    // name serves or reaches it.
+    for (name, text) in names.iter().zip(&texts) {
+        let read = service(name, text).unwrap();
+        let at = read.grants.iter().position(|grant| grant.handle == "clean-pages");
+        let wanted = match name.as_str() {
+            "fs" => Some(7),
+            "mnt" => Some(6),
+            "packages" => Some(4),
+            _ => None,
+        };
+        assert_eq!(at, wanted, "{name} is granted clean-pages at {at:?}: only fs (7), mnt (6) and packages (4)");
+        if let Some(at) = at {
+            // Its last grant, after none that may be left out: no other
+            // startup handle moves with it, nor it with them.
+            assert_eq!(read.grants[at].only, Some(Condition { fact: "clean-pages", holds: true }), "{name}'s clean-pages grant is not `if clean-pages`");
+            assert_eq!(at, read.grants.len() - 1, "{name}'s clean-pages is not its last grant");
+            assert!(read.grants[..at].iter().all(|grant| grant.only.is_none()), "{name}: a grant before clean-pages may be left out");
+        }
+        assert!(read.serves.iter().all(|serve| serve.handle != "clean-pages" && serve.name != "clean-pages"), "{name} serves clean-pages");
+        assert!(!read.uses.contains(&"clean-pages"), "{name} uses clean-pages");
+    }
     // keyd serves keyring.bluetooth, its 8th grant (startup handle 7).
     let keyd = names.iter().position(|name| name == "keyd").expect("keyd.service");
     let keyd = service("keyd", &texts[keyd]).unwrap();

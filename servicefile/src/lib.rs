@@ -170,6 +170,9 @@ pub const FACTS: &[&str] = &[
     "linker",
     // The kernel's jit handle (jit-1): code made at run time.
     "jit",
+    // The kernel's clean-pages handle (clean-pager-1), for the file
+    // services: clean paged objects.
+    "clean-pages",
     // The kernel's platform handle, for power (platform-dev-1): the
     // right to ask for a device only the firmware describes.
     "platform",
