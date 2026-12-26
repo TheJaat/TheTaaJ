@@ -59,6 +59,29 @@ impl Hold {
         }
     }
 
+    /// `keep`, saying whether it was: false if init's queue was full or
+    /// a handle could not be copied (nothing is kept then), for a caller
+    /// that tries again later (small-term-1: the terminal's history
+    /// rooms).
+    pub fn keep_checked(&self, name: &str, data: &[u8], handles: &[Handle]) -> bool {
+        let copies: Vec<Handle> = handles.iter().filter_map(|&handle| crate::duplicate(handle, crate::rights_of(handle)).ok()).collect();
+        if copies.len() != handles.len() {
+            crate::println!("[hold] {name} could not be kept: a handle could not be copied");
+            for copy in copies {
+                let _ = crate::close(copy);
+            }
+            return false;
+        }
+        if self.request(KEEP, name, data, &copies).is_err() {
+            crate::println!("[hold] {name} could not be kept: init's queue is full; asked again later");
+            for copy in copies {
+                let _ = crate::close(copy);
+            }
+            return false;
+        }
+        true
+    }
+
     /// Lets go of what is kept under `name`.
     pub fn forget(&self, name: &str) {
         let _ = self.request(FORGET, name, &[], &[]);

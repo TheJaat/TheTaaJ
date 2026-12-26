@@ -1416,12 +1416,46 @@ pub fn write_history(room: &mut [u8], text: impl FnOnce(&mut [u8]) -> usize) -> 
         return false;
     }
     room[..4].fill(0);
+    // The mark cleared before the text is touched, and set after it is
+    // whole: never reordered or merged by the compiler (the reader is
+    // another process, after this one has died).
+    core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
     let rest = room.len() - HISTORY_HEADER;
     let length = text(&mut room[HISTORY_HEADER..]);
     let Some(length) = u32::try_from(length).ok().filter(|&length| length as usize <= rest) else { return false };
     room[4..8].copy_from_slice(&length.to_le_bytes());
+    core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
     room[..4].copy_from_slice(HISTORY_MAGIC);
     true
+}
+
+/// Whether a pane's history room is to be written again at a save
+/// (small-term-1): its pane's text changed since (output, a new size, a
+/// shorter scrollback), or the room was last written for another pane
+/// (`pane`: the pane's own number, never reused) or for none.
+pub fn history_stale(changed: bool, written_for: Option<u64>, pane: u64) -> bool {
+    changed || written_for != Some(pane)
+}
+
+/// Where a pane's slot (its newest text, small) goes on from its history
+/// room (an older copy, longer, written less often: small-term-1): the
+/// length of the room's part to put before the slot. The smallest line
+/// start `p` of the room whose rest is how the slot begins - the longest
+/// overlap; the room's whole length if none overlaps (the room, then the
+/// slot: nothing lost, a gap between them possible). Both are whole
+/// lines of `console::Grid::kept_text`, a line ending in CR LF, and a
+/// line that goes on (wrapped) is one line in both, whatever the widths
+/// they were written at.
+pub fn history_overlap(room: &[u8], slot: &[u8]) -> usize {
+    let first = room.len().saturating_sub(slot.len());
+    (first..room.len()).find(|&p| (p == 0 || room[p - 1] == b'\n') && slot.starts_with(&room[p..])).unwrap_or(room.len())
+}
+
+/// The history rooms of panes no longer there (small-term-1): those past
+/// the `kept` panes written down, of `slots`. Let go of at a save, so a
+/// closed pane's text is not left with init.
+pub fn histories_gone(kept: usize, slots: usize) -> core::ops::Range<usize> {
+    kept.min(slots)..slots
 }
 
 /// A pane's history as `write_history` left it - read untrusted, as
@@ -1443,8 +1477,46 @@ pub fn history_name(pane: usize) -> alloc::string::String {
 
 #[cfg(test)]
 mod history {
-    use super::{history_name, read_history, write_history, HISTORY_HEADER};
+    use super::{histories_gone, history_name, history_overlap, history_stale, read_history, write_history, HISTORY_HEADER};
     use alloc::vec;
+
+    #[test]
+    fn the_newest_text_goes_on_from_the_older_copy_without_a_line_twice() {
+        let join = |room: &str, slot: &str| {
+            let p = history_overlap(room.as_bytes(), slot.as_bytes());
+            alloc::format!("{}{}", &room[..p], slot)
+        };
+        // Written at the same save: the slot is the room's end.
+        assert_eq!(join("a\r\nb\r\nc\r\n", "b\r\nc\r\n"), "a\r\nb\r\nc\r\n");
+        // The room older: the slot goes on past it.
+        assert_eq!(join("a\r\nb\r\nc\r\n", "b\r\nc\r\nd\r\ne"), "a\r\nb\r\nc\r\nd\r\ne");
+        assert_eq!(join("a\r\nb\r\nc", "c and more\r\nd"), "a\r\nb\r\nc and more\r\nd", "a last line that went on");
+        // Repeated lines: the longest overlap, so none is lost or doubled.
+        assert_eq!(join("y\r\ny\r\ny\r\n", "y\r\ny\r\ny\r\nz\r\n"), "y\r\ny\r\ny\r\nz\r\n");
+        assert_eq!(join("x\r\ny\r\ny\r\n", "y\r\ny\r\nz\r\n"), "x\r\ny\r\ny\r\nz\r\n");
+        // Only at a line's start: "b" inside "ab" is not the slot's "b".
+        assert_eq!(join("ab\r\n", "b\r\nc"), "ab\r\nb\r\nc");
+        // No overlap (more came than the slot holds): both, whole.
+        assert_eq!(join("a\r\nb\r\n", "x\r\ny\r\n"), "a\r\nb\r\nx\r\ny\r\n");
+        // Empty either side.
+        assert_eq!(join("", "x\r\n"), "x\r\n");
+        assert_eq!(join("a\r\n", ""), "a\r\n");
+        // A slot longer than the room, the room all in it.
+        assert_eq!(join("b\r\n", "a\r\nb\r\nc\r\n"), "b\r\na\r\nb\r\nc\r\n", "the room is not the slot's start: both");
+        assert_eq!(join("a\r\nb\r\n", "a\r\nb\r\nc\r\n"), "a\r\nb\r\nc\r\n");
+    }
+
+    #[test]
+    fn a_room_is_written_again_only_when_its_text_may_differ() {
+        assert!(!history_stale(false, Some(7), 7), "the same pane, nothing new: left as it is");
+        assert!(history_stale(true, Some(7), 7), "its text changed");
+        assert!(history_stale(false, Some(6), 7), "another pane's");
+        assert!(history_stale(false, None, 7), "written for none (new, or come back from a crash)");
+        assert_eq!(histories_gone(1, 3), 1..3, "one pane kept: the second and third rooms go");
+        assert_eq!(histories_gone(3, 3), 3..3);
+        assert_eq!(histories_gone(0, 3), 0..3);
+        assert_eq!(histories_gone(5, 3), 3..3, "more panes than rooms: none go");
+    }
 
     #[test]
     fn a_history_comes_back_whole() {

@@ -1485,46 +1485,82 @@ const HISTORY_SIZE: usize = 1024 * 1024;
 /// One pane's history room (`Kept::histories`), mapped writable.
 struct History {
     room: &'static mut [u8],
-    /// The shell (its number in the hold) whose pane's text the room
-    /// holds: a room is written again when its pane is another, or its
-    /// pane had output since.
-    for_shell: Option<u32>,
+    /// The memory object, kept open: left with init again at the next
+    /// save if init's queue was full (`kept` false).
+    memory: Handle,
+    /// Whether init holds it.
+    kept: bool,
+    /// The pane (`Pane::kept_id`) whose text the room holds; None for a
+    /// room just made or come back from a crash. A room is written again
+    /// when its pane is another, or its pane's text changed since
+    /// (`gui::terminal::history_stale`).
+    for_pane: Option<u64>,
+    /// Its pane's text changed since it was written: written again when
+    /// HISTORY_EVERY has passed (`written`).
+    dirty: bool,
+    written: u64,
 }
+
+/// How often at most a history room is written again for new output
+/// (small-term-1): writing down 1 MiB of history takes about 60-70 ms
+/// (`console`'s measure `what_writing_a_full_history_down_costs`, host,
+/// release), too much for every half second of a pane's flood. The slot
+/// is still written every KEPT_EVERY; a crash between puts the slot's
+/// newer lines after the room's (`gui::terminal::history_overlap`).
+const HISTORY_EVERY: u64 = 2 * abi::TICKS_PER_SECOND;
 
 impl History {
     /// A room of HISTORY_SIZE bytes, made and left with init under
     /// `pane`'s name.
     fn make(hold: &taaj::hold::Hold, pane: usize) -> Option<History> {
         let memory = taaj::memory_create(HISTORY_SIZE as u64).ok()?;
-        let Some(history) = History::map(memory, None) else {
+        let Some(mut history) = History::map(memory) else {
             let _ = taaj::close(memory);
             return None;
         };
-        hold.keep(&gui::terminal::history_name(pane), &[], &[memory]);
-        let _ = taaj::close(memory);
+        history.kept = hold.keep_checked(&gui::terminal::history_name(pane), &[], &[memory]);
         Some(history)
+    }
+
+    /// Left with init again if it was not (`kept`): tried at each save.
+    fn keep_again(&mut self, hold: &taaj::hold::Hold, pane: usize) {
+        if !self.kept {
+            self.kept = hold.keep_checked(&gui::terminal::history_name(pane), &[], &[self.memory]);
+        }
+    }
+
+    /// Let go of (small-term-1): its pane is gone. init's copy forgotten,
+    /// the room's mark cleared first (so nothing reads it even if the
+    /// forget is lost), unmapped and closed here.
+    fn let_go(self, hold: Option<&taaj::hold::Hold>, pane: usize) {
+        self.room[..4].fill(0);
+        if let Some(hold) = hold {
+            hold.forget(&gui::terminal::history_name(pane));
+        }
+        let _ = taaj::memory_unmap(self.room.as_mut_ptr());
+        let _ = taaj::close(self.memory);
     }
 
     /// The room left with init under `pane`'s name by the terminal before
     /// this one, if any: one memory object, at least HISTORY_SIZE bytes
     /// (its own as made; anything else is let go of, and a new one made
     /// when needed).
-    fn take(hold: &taaj::hold::Hold, pane: usize, for_shell: Option<u32>) -> Option<History> {
+    fn take(hold: &taaj::hold::Hold, pane: usize) -> Option<History> {
         let (_, handles) = hold.take(&gui::terminal::history_name(pane))?;
         let history = match handles[..] {
-            [memory] => History::map(memory, for_shell),
+            [memory] => History::map(memory).map(|history| History { kept: true, ..history }),
             _ => None,
         };
-        for handle in handles {
-            let _ = taaj::close(handle);
-        }
         if history.is_none() {
+            for handle in handles {
+                let _ = taaj::close(handle);
+            }
             hold.forget(&gui::terminal::history_name(pane));
         }
         history
     }
 
-    fn map(memory: Handle, for_shell: Option<u32>) -> Option<History> {
+    fn map(memory: Handle) -> Option<History> {
         if taaj::memory_size(memory).ok()? < HISTORY_SIZE as u64 {
             return None;
         }
@@ -1532,7 +1568,7 @@ impl History {
         // SAFETY: a mapping of at least HISTORY_SIZE bytes (checked
         // above), writable, never unmapped: this room's only reference.
         let room = unsafe { core::slice::from_raw_parts_mut(base, HISTORY_SIZE) };
-        Some(History { room, for_shell })
+        Some(History { room, memory, kept: false, for_pane: None, dirty: false, written: 0 })
     }
 }
 
@@ -1600,7 +1636,7 @@ impl Kept {
     /// before this one (small-term-1), each for the shell its pane had.
     fn histories_back(&mut self, hold: &taaj::hold::Hold) {
         for pane in 1..=KEPT_SLOTS {
-            self.histories[pane - 1] = History::take(hold, pane, self.shell(pane));
+            self.histories[pane - 1] = History::take(hold, pane);
         }
     }
 
@@ -1622,18 +1658,19 @@ impl Kept {
         (u32::from_le_bytes(self.store[start..start + 4].try_into().unwrap_or([0; 4])) as usize).min(self.slot_size() - 4)
     }
 
-    /// Pane `pane`'s kept text (1 to KEPT_SLOTS): its history room's
-    /// (small-term-1) if that reads whole, else its slot's.
-    fn text(&self, pane: usize) -> &[u8] {
+    /// Pane `pane`'s kept text (1 to KEPT_SLOTS), in two parts: its
+    /// history room's older lines (small-term-1; none if the room does not
+    /// read whole), then its slot's, the newest - the room's lines the
+    /// slot has too left out (`gui::terminal::history_overlap`).
+    fn text(&self, pane: usize) -> (&[u8], &[u8]) {
         if pane == 0 || pane > self.count() {
-            return &[];
-        }
-        if let Some(text) = self.history(pane) {
-            return text;
+            return (&[], &[]);
         }
         let start = KEPT_HEADER + KEPT_TYPED + (pane - 1) * self.slot_size();
         let length = u32::from_le_bytes(self.store[start..start + 4].try_into().unwrap_or([0; 4])) as usize;
-        &self.store[start + 4..start + 4 + length.min(self.slot_size() - 4)]
+        let slot = &self.store[start + 4..start + 4 + length.min(self.slot_size() - 4)];
+        let room = self.history(pane).unwrap_or(&[]);
+        (&room[..gui::terminal::history_overlap(room, slot)], slot)
     }
 
     /// Every pane but the first's text, every pane's line discipline
@@ -1642,6 +1679,9 @@ impl Kept {
     /// the header): nothing to trust then.
     fn save(&mut self, panes: &[Pane], tabs: &[Node], current: usize, hold: Option<&taaj::hold::Hold>) -> bool {
         self.store[..4].fill(0);
+        // Cleared before anything else is written, set after all of it:
+        // never reordered or merged by the compiler (small-term-1).
+        core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
         let mut header = Vec::new();
         header.push((panes.len() - 1).min(KEPT_SLOTS) as u8);
         header.push(current as u8);
@@ -1679,11 +1719,30 @@ impl Kept {
             if room.is_none() {
                 *room = hold.and_then(|hold| History::make(hold, k + 1));
             }
-            if let Some(history) = room.as_mut().filter(|history| pane.kept_changed || history.for_shell != pane.held || pane.held.is_none()) {
-                gui::terminal::write_history(history.room, |out| pane.grid.kept_text(out));
-                history.for_shell = pane.held;
+            if let Some(history) = room.as_mut() {
+                if let Some(hold) = hold {
+                    history.keep_again(hold, k + 1);
+                }
+                // Another pane's room (or none's): written at once, so a
+                // room never holds one pane's text under another. New
+                // output: at most every HISTORY_EVERY.
+                history.dirty |= pane.kept_changed;
+                let now = taaj::ticks();
+                let other = history.for_pane != Some(pane.kept_id);
+                if gui::terminal::history_stale(history.dirty, history.for_pane, pane.kept_id) && (other || now >= history.written + HISTORY_EVERY) {
+                    gui::terminal::write_history(history.room, |out| pane.grid.kept_text(out));
+                    (history.for_pane, history.dirty, history.written) = (Some(pane.kept_id), false, now);
+                }
             }
         }
+        // The rooms of panes no longer there (closed, or their count come
+        // down): let go of, so their text is not left with init.
+        for k in gui::terminal::histories_gone(panes.len() - 1, KEPT_SLOTS) {
+            if let Some(history) = self.histories[k].take() {
+                history.let_go(hold, k + 1);
+            }
+        }
+        core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
         self.store[..4].copy_from_slice(KEPT_MAGIC);
         true
     }
@@ -1772,6 +1831,12 @@ fn let_go(pane: &Pane, shells: Option<&Shells>) {
     }
     let _ = taaj::close(pane.shell_keys);
     let _ = taaj::close(pane.text);
+}
+
+/// A new pane's own number (`Pane::kept_id`, small-term-1).
+fn next_pane_id() -> u64 {
+    static NEXT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(1);
+    NEXT.fetch_add(1, core::sync::atomic::Ordering::Relaxed)
 }
 
 /// Memory that is the terminal's own (a pane's grid, what it shows): a
@@ -1866,9 +1931,13 @@ struct Pane {
     /// shown again (`paint` clears it). Set once - output flooding in a
     /// tab not shown asks for one repaint of the bar, not one a message.
     unseen: bool,
-    /// Output came since its text was last written down for a crash
-    /// (small-term-1): its history room is written again.
+    /// Its text changed since it was last written down for a crash
+    /// (small-term-1): output, a new size (wrapped again), a shorter
+    /// scrollback. Its history room is written again.
     kept_changed: bool,
+    /// Its own number, never reused (small-term-1): which pane a history
+    /// room was written for.
+    kept_id: u64,
     /// Its history past what init keeps (k270-more-1): lent to `grid`
     /// (`Grid::attach`, in `attach_deep`), lost with the terminal in a
     /// crash. In a box: its place never moves while the grid holds it.
@@ -2151,6 +2220,7 @@ fn run(link: Option<Handle>, shell_keys: Handle, text: Handle, mut place: Place,
         directory: None,
         unseen: false,
         kept_changed: false,
+        kept_id: next_pane_id(),
         held: None,
         deep: alloc::boxed::Box::new(console::Deep::new(console::DEEP_BUDGET)),
     });
@@ -2425,6 +2495,7 @@ fn run(link: Option<Handle>, shell_keys: Handle, text: Handle, mut place: Place,
             for pane in panes.iter_mut() {
                 let before = pane.grid.history_len();
                 pane.grid.set_scrollback(bytes);
+                pane.kept_changed |= pane.grid.history_len() != before;
                 // Lines gone from under a view: shown from the bottom,
                 // as when new text comes.
                 if pane.grid.history_len() != before {
@@ -3572,12 +3643,13 @@ fn kept_shells_back(wanted: &mut alloc::collections::VecDeque<Want>, panes: &mut
 fn put_back(panes: &mut [Pane], tabs: &mut Vec<Node>, current: &mut usize, kept: Option<&Kept>, at: usize, shell_kept: bool, window: u32) {
     let mut kept_bytes = 0;
     if let Some(kept) = kept {
-        let text = kept.text(at);
-        kept_bytes = text.len();
+        let (older, newest) = kept.text(at);
+        kept_bytes = older.len() + newest.len();
         if kept.history(at).is_some() {
             println!("[term] window {window}: pane {at}'s history came back from init: {kept_bytes} bytes (its slot holds {})", kept.slot_len(at));
         }
-        panes[at].grid.write_all(text, &mut |_| {});
+        panes[at].grid.write_all(older, &mut |_| {});
+        panes[at].grid.write_all(newest, &mut |_| {});
         if !shell_kept {
             panes[at].grid.write_all(b"\r\n[the terminal was restarted: a new shell]\r\n", &mut |_| {});
         }
@@ -3614,6 +3686,7 @@ fn add_pane(panes: &mut Vec<Pane>, tabs: &mut Vec<Node>, want: Want, text: Handl
         directory: None,
         unseen: false,
         kept_changed: false,
+        kept_id: next_pane_id(),
         held: None,
         deep: alloc::boxed::Box::new(console::Deep::new(console::DEEP_BUDGET)),
     });
@@ -3661,6 +3734,8 @@ fn relayout(place: &Place, panes: &mut [Pane], tabs: &[Node]) {
             pane.place = gui::terminal::pane(place, rect.width, rect.height, MAX_COLUMNS, MAX_ROWS);
             if pane.grid.size() != (pane.place.columns, pane.place.rows) {
                 pane.resize_keeping_selection();
+                // Wrapped again: its kept text differs (small-term-1).
+                pane.kept_changed = true;
                 // Its shell told (winch-1): it sends SIGWINCH to what
                 // runs, which asks SIZE and gets the grid's new size.
                 // After the keys typed before it, as LAUNCH goes; held

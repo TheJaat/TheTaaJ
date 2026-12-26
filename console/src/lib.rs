@@ -1330,9 +1330,11 @@ impl Quick {
 /// lowercase one: the Greek final sigma and symbol forms, the micro
 /// sign, the long s,
 /// the Cyrillic old forms (U+1C80-1C88), the iota subscript. A letter
-/// whose lowercase is two characters (U+0130, I with a dot) is itself;
-/// so is "ß" against "ss" (full folding, which changes a match's length)
-/// and Turkish's dotless i (a language's own rule, not Unicode's).
+/// whose lowercase is two characters (U+0130, I with a dot) is itself
+/// here, and Turkish's dotless i is left alone (a language's own rule,
+/// not Unicode's). The search folds fully since small-term-1: "ß" as
+/// "ss", U+0130 as "i" and a dot above - `Folded`, which gives
+/// `FULL_FOLD`'s two or three characters and this one's otherwise.
 pub fn fold(c: char) -> char {
     if c.is_ascii() {
         return c.to_ascii_lowercase();
@@ -3419,9 +3421,10 @@ impl Grid {
     pub fn matches_on(&self, needle: &[char], line: usize, mut found: impl FnMut(usize, usize, bool)) {
         // A match covers at most two cells a character (term-26: wide
         // ones), so no match begun further above than that reaches here.
-        // A needle's character may fold to three that each match a cell
-        // (small-term-1: "ﬃ" finds "ffi"), so six.
-        let most = needle.len().saturating_mul(6);
+        // Each of the needle's characters folds to one to three
+        // (small-term-1: "ﬃ" finds "ffi"), each matching a cell or a wide
+        // character's two (marks take none).
+        let most: usize = Units(needle).map(|(base, _)| Folded::of(base).len().saturating_mul(2)).sum();
         if most == 0 || line >= self.lines() {
             return;
         }
@@ -5656,6 +5659,13 @@ mod tests {
         let mut on = Vec::new();
         g.matches_on(&['\u{FB03}', '\u{FB03}'], 1, |start, end, above| on.push((start, end, above)));
         assert_eq!(on, [(0, 1, true)]);
+        // Wide characters: two cells each, so three of them begun four
+        // cells up are shown on the line below too.
+        let mut g = grid(5, 3);
+        write(&mut g, "x\u{4E2D}\u{4E2D}\u{4E2D}");
+        let mut on = Vec::new();
+        g.matches_on(&['\u{4E2D}'; 3], 1, |start, end, above| on.push((start, end, above)));
+        assert_eq!(on, [(0, 2, true)]);
         // The table: sorted, and each folding stable.
         assert!(FULL_FOLD.windows(2).all(|w| w[0].0 < w[1].0));
         for (from, to) in FULL_FOLD {
@@ -6668,6 +6678,26 @@ mod tests {
         assert_eq!(newest[..], all[all.len() - newest.len()..]);
         // Nothing for an empty grid.
         assert_eq!(grid(12, 4).kept_text(&mut kept), 0);
+    }
+
+    #[test]
+    #[ignore] // a measure, not a check: cargo test -- --ignored --nocapture
+    fn what_writing_a_full_history_down_costs() {
+        // small-term-1 (K270): the terminal writes a pane's history room
+        // (`kept_text` into 1 MiB) at most every half second while that
+        // pane has output. Its cost with a full grid history.
+        let mut g = grid(80, 24);
+        for n in 0..30_000 {
+            write(&mut g, &format!("line {n} of a build's output, plain text as most of it is, {}\r\n", n % 8));
+        }
+        let mut out = vec![0u8; 1 << 20];
+        let started = std::time::Instant::now();
+        let rounds = 20;
+        let mut length = 0;
+        for _ in 0..rounds {
+            length = g.kept_text(&mut out);
+        }
+        std::println!("{} lines of history; {length} bytes written down in {:?} each", g.history_len(), started.elapsed() / rounds);
     }
 
     #[test]

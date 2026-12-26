@@ -19,7 +19,7 @@ Each row, its journals and its branches were read first (`git branch -r`, `merge
 - `gui::terminal::write_history` / `read_history` (host-tested): a room is `"TPH1"`, the text's length (u32 LE), the text. The mark is cleared before the text is written and set last, so a crash in the middle leaves a room that reads as nothing. `read_history` refuses a room without the mark or with a length past the room.
 - term: `Kept` gets a history room per other pane (`History`): 1 MiB of memory made by the terminal (`taaj::memory_create`), mapped, and left with init in the terminal's hold under `history.N` (K146; the hold k271-crash-1 uses for the panes' shells). init keeps a handle, so the memory outlives the terminal.
   - Made only when its pane is first written down (`save`), so a one-pane terminal costs nothing.
-  - `save` writes a pane's room again only when output came to that pane since (`Pane::kept_changed`) or the room holds another pane's text (`History::for_shell`: the shell number in the hold), so an idle pane costs nothing each half second. The slot is still written every time, as before: the fallback when the hold cannot be asked.
+  - `save` writes a pane's room again only when output came to that pane since (`Pane::kept_changed`) or the room holds another pane's text (the first commit matched them by the shell number in the hold; since the review, by `Pane::kept_id`, and new output at most every 2 s: see After the review), so an idle pane costs nothing each half second. The slot is still written every time, as before: the fallback when the hold cannot be asked.
   - Written inside `save`'s cleared `TPN4` header, so the header, the slots and the rooms are trusted together or not at all.
   - A restarted terminal takes the rooms back (`Kept::histories_back`), checks each is one memory object of at least 1 MiB, and `Kept::text` prefers a room that reads whole to the slot. The log says `[term] window W: pane P's history came back from init: N bytes (its slot holds M)`.
 - boot64-test (Makefile): in tab two, 4000 lines of about 58 bytes before the crash; EXPECT_TERMINAL wants the history line with at least 200,000 bytes.
@@ -48,6 +48,23 @@ Already built by m8-small-1 (see above). The row is marked Done.
 **Marks.** A needle's character followed by combining marks (`script::cells` 0, `Units`) is found only in a cell with the same marks in the same order (`Cell::Char`'s marks, `line_cell_marks`); it must start and end on a cell's edge. A needle character typed without marks finds the base whatever marks its cell has, as before. A mark with nothing before it is a character of its own, as the grid gives it its own cell.
 
 **Not done:** canonical equivalence. A precomposed "é" (U+00E9) and "e" with U+0301 are different to the search; the console crate has no normalisation tables, and it is the kernel's console's too (no heap).
+
+## After the review (a second commit)
+
+An independent review found no real bug; its weaker points are fixed:
+
+1. **Ordering.** `write_history` and `Kept::save` put a `compiler_fence` after clearing their mark and before setting it, so the compiler cannot move or merge the stores around the text (the reader is the next terminal, after this one died).
+2. **Text changed without output.** `Pane::kept_changed` is set too when a pane is wrapped again (`relayout`: a new size, a split, zoom) and when `terminal.scrollback` shrinks its history. A scrollback cleared by a program (CSI 3 J) is output, set already.
+3. **Closed panes.** At each save the rooms past the panes written down (`gui::terminal::histories_gone`) are let go of: the mark cleared, init's copy forgotten, unmapped and closed. A closed pane's text is not left with init.
+4. **Retry.** `taaj::hold::Hold::keep_checked` says whether init took it (`keep` is unchanged for its other callers). A room init did not take (its queue full) keeps its memory handle and is left with init again at the next save (`History::keep_again`).
+5. **Which pane a room holds.** Rooms were matched to panes by their shell's number in the hold, and a pane without one was written again at every save. Each pane now has its own number, never reused (`Pane::kept_id`); a room is written again when its pane changed or is another (`gui::terminal::history_stale`).
+6. **Cost, measured, and throttled.** The ignored console test `what_writing_a_full_history_down_costs` (host, release): a full grid history written down into 1 MiB takes **73 ms** with coloured lines (15,855 lines, 1,048,528 bytes) and **62 ms** with plain ones (14,043 lines, 900,222 bytes). At every half second of a flood that was 12-15 % of a CPU. Now a room is written again for new output at most every 2 s (`HISTORY_EVERY`, 3 % at most), and at once only when it would otherwise hold another pane's text. The slot is still written every half second. After a crash the room's older lines come first, then the slot's newest, with the lines both hold left out of the room's part (`gui::terminal::history_overlap`: the longest overlap at a line start; with none, both whole). `kept_text`'s cost itself (each cell read through the history again) is left for its own branch.
+7. **Small fixes.** `matches_on` looks back the needle's characters' folded lengths times two cells, not six cells a character; `console::fold`'s comment no longer says ß is not ss. Not done: a marked character folding across several cells compares only the last cell's marks.
+8. **K271's boot gap.** Not done: boot64-test does not check a link (OSC 8) through the crash, nor a half line in cooked mode (the line typed across the crash is at the shell's prompt, raw mode). A link has no log line to check it by, and a cooked half line would replace the raw-mode check the test has; both are host-tested (`a_grid_kept_as_text_keeps_its_links`, `terminal::typed`).
+
+Tests: gui all pass, with `a_room_is_written_again_only_when_its_text_may_differ` and `the_newest_text_goes_on_from_the_older_copy_without_a_line_twice`; console 111 pass, with a match of wide characters begun four cells up a wrap. **10 hand mutants, all killed**: `history_stale` ignoring a change or another pane, `histories_gone` from one further or none, `history_overlap` not at a line start, the shortest overlap, never overlapping, a window too small; the look back at one cell a folded character, or two a needle character. The decisions in term.rs (when to write, let go, retry) call these helpers; their wiring is checked by the boots.
+
+Boots after it, one at a time: `make boot64-test` passed (`[term] window 2: pane 1's history came back from init: 223116 bytes (its slot holds 93144)`, the same shell after the crash); `make gui64-test` passed; `make quickboot64-test` passed (the shell in 1.506 s).
 
 ## Bugs
 
@@ -83,7 +100,7 @@ Already built by m8-small-1 (see above). The row is marked Done.
 
 ## Testing note
 
-Booted here: boot64-test, gui64-test, languages64-test and quickboot64-test (see Tests). Boot tests that cover the branch:
+Booted here: boot64-test, gui64-test, languages64-test and quickboot64-test (see Tests); boot64, gui64 and quickboot64 again after the review's fixes. Boot tests that cover the branch:
 - `make boot64-test`, `boot64-uefi-test`, `intremap64-test`: TERMINAL_KEYS writes 4000 lines in tab two before the terminal's crash; EXPECT_TERMINAL wants `pane 1's history came back from init:` with at least 200,000 bytes (K270).
 - `make gui64-test`: the terminal's find bar (K274) and zoom.
 - `make languages64-test`: bold and italic text beyond ASCII in the style faces (K272).
