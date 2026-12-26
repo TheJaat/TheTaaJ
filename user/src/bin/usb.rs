@@ -589,6 +589,15 @@ impl Driver {
             }
             (ClassOf::Audio, Message::Iso { seq, slot, dci, at, frames, frame, packets }) => match self.queue_batch(seq, slot, dci, at, frames, frame, packets) {
                 Ok(()) => return, // answered when its last packet has gone
+                // A slot with no device in it now: the speaker unplugged
+                // as the batch came, before usbaudio heard
+                // (audio-rest-1: audioswitch64-test, a loaded host) - its
+                // Detached is on the way. (A slot never filled is empty
+                // too: either way nothing is queued, and the batch fails.)
+                Err(UNPLUGGED) => {
+                    println!("[usb] usbaudio's batch for slot {slot}, unplugged: dropped");
+                    (seq, Err(Failure::Code(0)))
+                }
                 Err(why) => (seq, Err(refused_to("usbaudio", slot, why))),
             },
             // A microphone's recording begun or ended (usb-mic-1):
@@ -679,6 +688,11 @@ impl Driver {
         self.tell(class, Message::Done { seq, result }, &[]);
     }
 }
+
+/// A batch for a slot with no device in it now (`queue_batch`): most
+/// likely the device unplugged before its driver heard; dropped, not
+/// called a refusal.
+const UNPLUGGED: &str = "a device unplugged";
 
 /// A request a class driver had no business asking: said, and answered
 /// as a transfer that failed.
@@ -957,9 +971,8 @@ impl Driver {
     #[allow(clippy::too_many_arguments)]
     fn queue_batch(&mut self, seq: u32, slot: u8, dci: u8, at: u32, frames: u32, frame: u8, packets: u8) -> Result<(), &'static str> {
         let Some(sound) = self.sound.as_ref().map(|b| b.physical) else { return Err("a batch, with no sound buffer") };
-        let Some(in_use) = self.devices.get_mut(usize::from(slot).wrapping_sub(1)).and_then(Option::as_mut) else {
-            return Err("a device that is not its own");
-        };
+        let Some(entry) = self.devices.get_mut(usize::from(slot).wrapping_sub(1)) else { return Err("a device that is not its own") };
+        let Some(in_use) = entry.as_mut() else { return Err(UNPLUGGED) };
         let Some(playing) = in_use.attached.speaker else { return Err("a device that is not its own") };
         let high = matches!(in_use.attached.speed, xhci::Speed::High | xhci::Speed::Super);
         let s = playing.speaker;

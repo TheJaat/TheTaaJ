@@ -177,6 +177,17 @@ fn describe(player: &Player<Registers>, codec: (u32, &str, u8, u32), text: &mut 
             let _ = core::fmt::write(&mut writer, format_args!(" {} (DAC {})", path.pin, path.dac));
         }
     }
+    // A display's sink (K240, audio-rest-1): said only for one.
+    if let Some(d) = &player.display {
+        let kind = match d.eld.as_ref().map(|e| e.connection) {
+            Some(hda::hdmi::Connection::DisplayPort) => "DisplayPort",
+            Some(hda::hdmi::Connection::Hdmi) => "HDMI",
+            None if d.hdmi => "HDMI",
+            None => "DisplayPort",
+        };
+        let name = d.eld.as_ref().map_or("", |e| e.name());
+        let _ = core::fmt::write(&mut writer, format_args!(", to a display ({kind} \"{name}\", {} channels)", player.layout().channels()));
+    }
     // The way in, if there is one (K48).
     if let Some(recorder) = &player.recorder {
         let way = &recorder.path;
@@ -455,7 +466,7 @@ fn main() -> i64 {
                 let samples = if player.channels() > 2 {
                     let ordered = &mut ordered[..samples.len()];
                     ordered.copy_from_slice(samples);
-                    hda::to_stream_order(ordered, usize::from(player.channels()), sample_width, &hda::pins_layout(1 + player.surround.len()).1);
+                    hda::to_stream_order(ordered, usize::from(player.channels()), sample_width, &player.stream_order());
                     &*ordered
                 } else {
                     samples

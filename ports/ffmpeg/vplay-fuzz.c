@@ -140,6 +140,8 @@ static void aclock(struct bytes *b)
     int sends = (int)(take(b, 1) % 64);
     for (int i = 0; i < sends; i++) {
         double frames = (double)(take(b, 2) % 20000);
+        if (c.sending > 0)
+            frames = c.sending; /* the piece announced is the one sent */
         double gap = (double)take(b, 1) / 4;
         double wait = (double)take(b, 1) / 4;
         now += gap;
@@ -147,13 +149,74 @@ static void aclock(struct bytes *b)
         now += wait;
         if (take(b, 1) == 255)
             c.ended = 1;
+        /* The card's count (audio-rest-1): a piece on its way, and a
+         * reading - any number, the service is not trusted to be right. */
+        int what = (int)take(b, 1);
+        if (what & 1 && !c.ended)
+            vplay_aclock_sending(&c, (double)(take(b, 2) % 20000));
+        if (what & 2)
+            vplay_aclock_played(&c, (double)take(b, 2) - 1000, now + (double)take(b, 1) / 4 - 32);
         double at = vplay_aclock_ms(&c, now + (double)take(b, 1));
         if (!(at == at) || at < base - 1e-6)
             abort();
-        if (!c.ended && at > base + c.sent * 1e3 / rate + 1e-6)
+        if (!c.ended && at > base + (c.sent + c.sending) * 1e3 / rate + 1e-6)
             abort(); /* past what was sent */
         if (c.depth < -1 || !(c.depth == c.depth))
             abort();
+    }
+}
+
+/* The card's count with time only going forward, as vplay's main
+ * thread sees it (audio-rest-1's review): every piece announced then
+ * sent, readings of any value at moments between, the guess taking over
+ * at any point; while the count is the clock, successive reads never
+ * go back. */
+static void aclock_forward(struct bytes *b)
+{
+    struct vplay_aclock c;
+    double rate = (double)(take(b, 2) % 192000 + 1);
+    double base = (double)take(b, 2);
+    vplay_aclock_start(&c, rate, base, -1);
+    double now = 1000, last = -1e300, pending = 0;
+    int handed = 0;   /* the guess took over, no send since */
+    int gave_up = 0;  /* ... and no readings ever after, as vplay */
+    int steps = (int)(take(b, 1) % 128);
+    for (int i = 0; i < steps; i++) {
+        int what = (int)take(b, 1);
+        /* A piece announced, its send not yet answered: readings and the
+         * guess may come in between (the re-review). */
+        if (what & 4 && !c.ended && pending == 0) {
+            pending = (double)(take(b, 2) % 20000);
+            vplay_aclock_sending(&c, pending);
+        }
+        if (what & 1 && !c.ended) { /* ended: all sent, no more sends */
+            double frames = pending > 0 ? pending : (double)(take(b, 2) % 20000);
+            double wait = (double)take(b, 1) / 4;
+            if (pending == 0)
+                vplay_aclock_sending(&c, frames);
+            vplay_aclock_sent(&c, frames, now, now + wait);
+            pending = 0;
+            handed = 0;
+            now += wait;
+        }
+        double step = (double)take(b, 1) / 8;
+        if (what & 2 && !gave_up)
+            vplay_aclock_played(&c, (double)take(b, 3) - 1000, now + step * (double)(take(b, 1) % 2));
+        now += step;
+        if (what == 255)
+            c.ended = 1;
+        int was_position = c.by_position;
+        if (what == 254) {
+            handed |= c.by_position;
+            gave_up |= c.by_position;
+            vplay_aclock_guess(&c, now);
+        }
+        double at = vplay_aclock_ms(&c, now);
+        if (!(at == at))
+            abort();
+        if (c.start_ms >= 0 && (was_position || handed) && at < last - 1e-9)
+            abort(); /* the clock went back, on the count or handed over */
+        last = c.by_position || handed ? at : -1e300;
     }
 }
 
@@ -240,13 +303,14 @@ static void overlays(struct bytes *b)
 int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
 {
     struct bytes b = { data, size };
-    switch (take(&b, 1) % 7) {
+    switch (take(&b, 1) % 8) {
     case 0: draw(&b); break;
     case 1: place(&b); break;
     case 2: samples(&b); break;
     case 3: aclock(&b); break;
     case 4: times(&b); break;
     case 5: srt(&b); break;
+    case 7: aclock_forward(&b); break;
     default: overlays(&b); break;
     }
     return 0;

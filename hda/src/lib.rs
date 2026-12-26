@@ -47,6 +47,7 @@ pub mod cards;
 pub mod mix;
 pub mod quirks;
 pub mod echo;
+pub mod hdmi;
 pub mod voice;
 
 #[cfg(test)]
@@ -357,6 +358,12 @@ pub struct InputPath {
     pub between_count: usize,
 }
 
+impl<B: Bus> hdmi::Codec for Controller<B> {
+    fn verb(&mut self, command: u32) -> Result<u32, Failure> {
+        self.command(command)
+    }
+}
+
 /// The controller, reset and with its codecs found.
 pub struct Controller<B: Bus> {
     bus: B,
@@ -563,7 +570,10 @@ impl<B: Bus> Controller<B> {
         let (first, count) = self.children(codec, group)?;
         for pin in first..first.saturating_add(count) {
             let caps = self.parameter(codec, pin, verb::WIDGET_CAPS)?;
-            if widget::kind(caps) != widget::PIN || self.parameter(codec, pin, verb::PIN_CAPS)? & (1 << 4) == 0 {
+            // A digital pin (HDMI, DisplayPort, S/PDIF) is not a way
+            // out of this kind: its sink must be told the sound
+            // (`hdmi`; audio-rest-1).
+            if widget::kind(caps) != widget::PIN || caps & hdmi::WIDGET_DIGITAL != 0 || self.parameter(codec, pin, verb::PIN_CAPS)? & (1 << 4) == 0 {
                 continue;
             }
             // Port connectivity (31:30): 01 is "nothing is connected".
@@ -609,6 +619,40 @@ impl<B: Bus> Controller<B> {
         Ok(false)
     }
 
+    /// A display to play to (K240, audio-rest-1), for a machine whose
+    /// codecs have no analog way out: on each codec's audio function
+    /// group, Intel's hidden pins shown first (`hdmi::intel_enable_all`),
+    /// then the display pins with something on them
+    /// (`hdmi::find_displays`); the first whose sink's ELD says it takes
+    /// linear PCM, else the first with no ELD read (sound sent to it as
+    /// stereo). A sink whose ELD says it takes no PCM is passed over.
+    pub fn find_display(&mut self) -> Result<Option<hdmi::Display>, Failure> {
+        let mut fallback = None;
+        for codec in 0..15u8 {
+            if self.codecs & (1 << codec) == 0 {
+                continue;
+            }
+            let vendor = self.vendor(codec)?;
+            let (first, count) = self.children(codec, 0)?;
+            for group in first..first.saturating_add(count) {
+                if self.parameter(codec, group, verb::GROUP_TYPE)? & 0xFF != 1 {
+                    continue;
+                }
+                if hdmi::intel_hides_pins(vendor) {
+                    hdmi::intel_enable_all(self, codec)?;
+                }
+                for display in hdmi::find_displays(self, codec, group)? {
+                    match &display.eld {
+                        Some(eld) if eld.lpcm().is_some() => return Ok(Some(display)),
+                        Some(_) => {}
+                        None => fallback = fallback.or(Some(display)),
+                    }
+                }
+            }
+        }
+        Ok(fallback)
+    }
+
     /// The surround output's pins (audio-k239-k242-1, K242): `front`'s
     /// fellows - the connected output pins of its group whose default
     /// configuration says the same association (bits 7:4) and the same
@@ -631,7 +675,7 @@ impl<B: Bus> Controller<B> {
         let mut pins: Vec<(u32, u8)> = Vec::new();
         for pin in first..first.saturating_add(count) {
             let caps = self.parameter(codec, pin, verb::WIDGET_CAPS)?;
-            if widget::kind(caps) != widget::PIN || self.parameter(codec, pin, verb::PIN_CAPS)? & (1 << 4) == 0 {
+            if widget::kind(caps) != widget::PIN || caps & hdmi::WIDGET_DIGITAL != 0 || self.parameter(codec, pin, verb::PIN_CAPS)? & (1 << 4) == 0 {
                 continue;
             }
             let c = self.config_default(codec, pin)?;
@@ -1109,6 +1153,10 @@ pub struct Player<B: Bus> {
     /// LFE, side: `Controller::find_surround`; audio-k239-k242-1), each
     /// with its DAC - empty for a stereo card (QEMU's).
     pub surround: Vec<Path>,
+    /// The display played to, when the codecs have no analog way out
+    /// (K240, audio-rest-1: `Controller::find_display`); `path` is then
+    /// its pin and first converter.
+    pub display: Option<hdmi::Display>,
     /// The stream's channels now (from its format).
     channels: u8,
     dma: Dma,
@@ -1300,12 +1348,22 @@ impl<B: Bus> Player<B> {
     /// memory is given: its own BDL and ring, for `record`.
     pub fn with_input(bus: B, mut dma: Dma, input: Option<Dma>) -> Result<Player<B>, Failure> {
         let mut controller = Controller::start(bus)?;
-        let found = controller.find_output()?;
-        // Its fellows, if it is the front of a surround output; the
-        // front one is then the path (audio-k239-k242-1).
-        let mut pins = controller.find_surround(&found)?;
-        let path = pins.remove(0);
-        let surround = pins;
+        // No analog way out: a display's, if one has a sink (K240,
+        // audio-rest-1).
+        let (path, surround, display) = match controller.find_output() {
+            Ok(found) => {
+                // Its fellows, if it is the front of a surround output;
+                // the front one is then the path (audio-k239-k242-1).
+                let mut pins = controller.find_surround(&found)?;
+                let path = pins.remove(0);
+                (path, pins, None)
+            }
+            Err(Failure::NoOutput) => match controller.find_display()? {
+                Some(display) => (display.path(), Vec::new(), Some(display)),
+                None => return Err(Failure::NoOutput),
+            },
+            Err(other) => return Err(other),
+        };
         // No way in is not an error: a card may only play.
         let recorder = match input {
             Some(memory) => match controller.find_input() {
@@ -1324,6 +1382,7 @@ impl<B: Bus> Player<B> {
             controller,
             path,
             surround,
+            display,
             channels: 2,
             dma,
             ring: Ring::new((buffers * PAGE) as u32),
@@ -1379,10 +1438,14 @@ impl<B: Bus> Player<B> {
         }
         self.burst_ns = if self.card_known { self.burst_carried } else { UNKNOWN_BURST_MS * 1_000_000 };
         (self.burst_seen, self.burst_measured) = ([0; 2], false);
-        self.controller.open(&self.path, TAG, format)?;
+        self.channels = (format & 0xF) as u8 + 1;
+        if let Some(display) = &self.display {
+            hdmi::open_display(&mut self.controller, display, self.path.dac, TAG, format)?;
+        } else {
+            self.controller.open(&self.path, TAG, format)?;
+        }
         // A surround stream's other channels, two to each other pin
         // (audio-k239-k242-1); the pins not needed told no stream.
-        self.channels = (format & 0xF) as u8 + 1;
         for (n, path) in self.surround.clone().iter().enumerate() {
             if usize::from(self.channels) > 2 * (n + 1) {
                 self.controller.open_at(path, TAG, 2 * (n as u8 + 1), format)?;
@@ -1504,14 +1567,36 @@ impl<B: Bus> Player<B> {
     /// The layout this card plays at most (`pins_layout`): stereo, or
     /// a surround output's (audio-k239-k242-1).
     pub fn layout(&self) -> mix::Layout {
-        pins_layout(1 + self.surround.len()).0
+        pins_layout(self.pins()).0
+    }
+
+    /// The pins `layout` and `plays` count: a display's channels as
+    /// pairs (its sink's, its pin's and its converter's: K240), else
+    /// the analog output's pins.
+    fn pins(&self) -> usize {
+        match &self.display {
+            Some(d) => usize::from(d.channels_most(d.converter_channels) / 2),
+            None => 1 + self.surround.len(),
+        }
+    }
+
+    /// The stream's channel order for a stream of more than two
+    /// channels (`to_stream_order`): a surround output's pins'
+    /// (`pins_layout`); WAVE's own for a display, whose pin puts each
+    /// channel in its link slot (`hdmi::slot_map`).
+    pub fn stream_order(&self) -> [usize; 8] {
+        if self.display.is_some() {
+            [0, 1, 2, 3, 4, 5, 6, 7]
+        } else {
+            pins_layout(self.pins()).1
+        }
     }
 
     /// Whether `layout` is one this card plays: its own, or one of
     /// fewer pins (a 7.1 card plays 5.1 on three of its four pins), or
     /// mono and stereo.
     pub fn plays(&self, layout: mix::Layout) -> bool {
-        (1..=1 + self.surround.len()).any(|pins| pins_layout(pins).0 == layout) || layout.channels() <= 2
+        (1..=self.pins()).any(|pins| pins_layout(pins).0 == layout) || layout.channels() <= 2
     }
 
     /// The stream's channels, as `start` set them.

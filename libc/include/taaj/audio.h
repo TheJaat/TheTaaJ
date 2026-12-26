@@ -68,6 +68,22 @@ struct taaj_audio_latency {
 };
 int taaj_audio_latency(taaj_audio *audio, struct taaj_audio_latency *out);
 
+/* How much of this stream the card has played since its last
+ * taaj_audio_start (the audio service's POSITION, K239): a player's
+ * clock. `played` counts the stream's own frames as the card's DMA has
+ * read them - silence the card played for it (the program fell behind,
+ * or the card ran dry) is not counted, so the count stands still
+ * through it; the device's own small buffer after the DMA (on QEMU's
+ * codec about 21 ms) is not taken off. -1 with errno ENOTSUP if what
+ * "audio" names does not answer it (a driver itself, or an older
+ * service). */
+struct taaj_audio_position {
+    uint64_t played;        /* frames of the stream played at the card */
+    uint32_t gaps;          /* times its queue ran dry while it played */
+    uint32_t card_underruns; /* the driver fell behind the card */
+};
+int taaj_audio_position(taaj_audio *audio, struct taaj_audio_position *out);
+
 #ifdef __cplusplus
 }
 #endif

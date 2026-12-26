@@ -268,6 +268,12 @@ const MU: f32 = 0.5;
 const GEIGEL: f32 = 0.5;
 /// After double talk, learning waits this many samples more.
 const HANGOVER: u32 = 240;
+/// What the learning's normalization adds, a sample of the filter's
+/// length: a far side at -40 dB (0.01 rms) learns at half its step,
+/// silence not at all (audio-rest-1: it was 1 a sample - a far side at
+/// full scale's power - so a sound at a usual level learned at a
+/// twentieth of its step: noise's echo came down 11 dB in 4 s).
+const POWER_FLOOR: f32 = 1e-4;
 
 /// The far side's echo taken out of the microphone's sound: one
 /// channel, the far side's sound at the microphone's rate.
@@ -328,7 +334,7 @@ impl EchoCanceller {
         // Learning: normalized by the far side's power (and a little
         // more, so silence does not divide by nothing).
         if self.hold == 0 && self.power > 0.0 {
-            let step = MU * error / (self.power + length as f32);
+            let step = MU * error / (self.power + POWER_FLOOR * length as f32);
             for (t, x) in self.taps.iter_mut().zip(recent) {
                 *t += step * x;
             }
@@ -356,6 +362,30 @@ mod tests {
 
     fn db(ratio: f32) -> f32 {
         10.0 * ratio.log10()
+    }
+
+    /// A far side at a usual level (-30 dB, white) learns at nearly its
+    /// full step (audio-rest-1: the normalization's floor was a full-scale
+    /// sample's power each tap, and the echo came down 2 dB in a second).
+    #[test]
+    fn a_quiet_far_side_is_learnt_in_a_second() {
+        let mut canceller = EchoCanceller::new(1600);
+        let mut noise = Lcg(7);
+        let mut far = vec![0.0f32; 16_000];
+        for x in far.iter_mut() {
+            *x = 0.03 * 1.7 * noise.next();
+        }
+        let (mut echo, mut left) = (Vec::new(), Vec::new());
+        for i in 0..16_000 {
+            let mic = if i >= 120 { 0.5 * far[i - 120] } else { 0.0 };
+            let out = canceller.process(mic, far[i]);
+            if i >= 12_000 {
+                echo.push(mic);
+                left.push(out);
+            }
+        }
+        let down = db(power(&echo) / power(&left));
+        assert!(down > 20.0, "the echo down {down} dB");
     }
 
     #[test]

@@ -763,3 +763,11 @@ so the full test does not build Qt (~25 min at -j6, 85 MB).
   picked, file, taken; EBUSY) and theirs' `fd` (taaj_window_fd, EMFILE,
   descriptors), in the imports, the struct and its constructor.
 - cprogs64 built, no warnings.
+
+### 21. audio-rest-1 (7da8e5869)
+
+The rest of audio (hda voices, usbaudio, libc's audio, vplay). One
+conflict: docs/items/era-19.md's rows - theirs' rows with the stack's
+edits put back (tools: a row merge applying ours' changes against the
+base onto theirs). hda 127 passed; kernel64 and cprogs64 built, no
+warnings.
