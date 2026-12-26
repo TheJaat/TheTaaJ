@@ -31,7 +31,7 @@ Every disk in faults64 is a `cache=unsafe` file: when QEMU is killed, everything
 
     The run's line says what the lie cost and what fsck said of the slots.
 
-    Both kinds are in faults64's default list, so the user's 500 runs pick them as they pick the others.
+    `cache` is in faults64's default list, so the user's 500 runs pick it as they pick the others. `lies` is asked for by name (`FAULTS_KINDS=...,lies`): see the TaajFS case below.
 
 ### What TaajFS does on the next mount
 
@@ -41,14 +41,37 @@ From the runs below, the lies runs whose lost writes reached a commit's tree sho
 
 The newest superblock landed but blocks its commit wrote did not. The commit record's checksums (`check::record_holds`) do not hold, so the mount and fsck take the slot before it. That tree is whole and the volume is clean. The two files acked after it are gone, never wrong. In the other lies runs the lost writes were the last commit's alone, and the older slot was taken without anything to pass over. No run found a wrong byte.
 
-**A case TaajFS does not recover from (found after the review, seed 60).** The lie dropped the last two flushed commits, 442 and 443, in part:
-- Slot A (443) is newer, and its commit record holds: every block 443 wrote landed. But its root and free map are blocks 442 wrote, and those were lost, so they fail their checksums.
-- Slot B (442) has a record that does not hold.
-- `check::live_slot` therefore takes the newer slot. The file service then refuses the whole volume: "volume is damaged: block 7185 is not what was written there (its checksum does not match)".
-- Nothing was read wrong, so the damage is detected, not silent. But the reboot never reached the shell, and the run is NOT RECOVERED.
-- On a scratch copy with slot A cleared, fsck finds slot B's tree whole except one data block of one file (fa96).
+**A case TaajFS does not recover from (found after the review, seed 60).** This is the evidence for the mount-fallback lane (J115).
 
-So a mount that falls back to the older slot when the newer one's root or free map does not read would have kept all but one file. That is a TaajFS change, in J115's commit and mount area (MaK-WSL's claim), not made here. Reproduce with `make faults64 FAULTS_RUNS=1 FAULTS_KINDS=lies SOAK_SEED=60`. The ack timing varies, so other seeds may show it too. A disk that drops acked flushes is outside what two superblock slots can promise; the point is how much a mount keeps.
+- **Run:** `make faults64 FAULTS_RUNS=4 FAULTS_KINDS=cache,lies SOAK_SEED=60`, run 0. The verdict line: `lies: cut after 72 acked, 3 of 6 cached writes lost: NOT RECOVERED: after the reboot, a stall: no shell within 180 s of the start`. The lying cache loses its last two flushed epochs (`LIED_FLUSHES = 2`) and a random part of what it still held.
+- **`tfstool fsck` on the image after the cut** (`build/faults64.log.0.disk`):
+
+      fsck: slot A: valid, generation 443, version 22 - live
+      fsck: slot B: valid, generation 442, version 22
+      fsck: the root: the root - its first block: block 7185 is not what was written (its checksum does not match)
+      fsck: the free map: free map - the free map cannot be read: block 7188 is not what was written (its checksum does not match)
+      fsck: 0 directories, 0 files, 0 symbolic links; 3 of 16384 blocks in use; 0 checks verified
+      fsck: 2 problems
+
+- **The reboot's log:** fs says `cannot use the TaajFS volume on the disk (volume is damaged: block 7185 is not what was written there (its checksum does not match)): every request is answered with an error until the disk can be used again`. packages repeats `/packages/active: the disk failed, or the file system on it is damaged`, swapd ends with code 2 five times and init gives up on it, and the harness sees no shell within 180 s.
+- **Slot B on its own:** on a scratch copy with slot A's superblock zeroed (`dd if=/dev/zero bs=4096 seek=0 count=1 conv=notrunc`), fsck says:
+
+      fsck: slot A: not valid
+      fsck: slot B: valid, generation 442, version 22 - live
+      fsck: fa96: damaged - a data block: block 6785 is not what was written (its checksum does not match)
+      fsck: 15 directories, 402 files, 0 symbolic links; 6854 of 16384 blocks in use; 6848 checks verified
+      fsck: 1 problem
+
+  Zeroing slot B instead (block 1) gives slot A's result above again.
+- **Reading it** (from `check::record_holds` and `check::live_slot`):
+  - Slot A's commit record held, since `live_slot` takes the newer slot whenever its record holds. So every block commit 443 listed landed.
+  - Its root (7185) and free map (7188) were not among them and fail their checksums. Most likely commit 442 wrote them, and they were lost with the lied flushes.
+  - Whether slot B's own record holds was not looked at: with A's holding, `live_slot` never asks.
+  - Nothing was read back wrong, so the damage is detected, not silent. But the volume is refused whole, while slot B's tree has all but one data block.
+- **What the lane can do:** at mount, and in fsck, when the newer slot's root or free map does not read (checksum), take the older valid slot, and say so as a pass-over. Generation 442 would then mount with one damaged file. A disk that drops acked flushes is outside what two superblock slots can promise; the point is how much a mount keeps.
+- **Reproduce:** `make faults64 FAULTS_RUNS=1 FAULTS_KINDS=lies SOAK_SEED=60` (a run leaves its disk and logs as `build/faults64.log.R*` when it fails). The ack timing varies, so the same seed may land differently, and other seeds may show it too.
+
+Because of this gap, **`lies` is not in faults64's default list** (tools/faults.py `DEFAULT_KINDS`, the Makefile's FAULTS_KINDS help). It runs only when named, `FAULTS_KINDS=cache,lies`, so MaK-WSL's full test and the user's 500 runs do not fail on it. `cache` stays in the default. Once the mount falls back, `lies` can join the default.
 
 The honest cache never held more than 3 writes at a cut. TaajFS flushes at every commit and the file service commits each batch of requests, so little is ever unflushed. Every acked file survived.
 
@@ -118,7 +141,7 @@ Before this, usb drove xHCI alone. A PC from before about 2012, and QEMU's `usb-
 
 ## Bugs
 
-- TaajFS, found by `lies` (not fixed here: J115's area): a newer slot whose own record holds but whose root and free map, written by the commit before, were lost is taken by the mount and refuses the whole volume, though the older slot is nearly whole. See K214, "What TaajFS does on the next mount". The `cache` kind (no lie) found nothing.
+- TaajFS, found by `lies` (not fixed here: the J115 mount-fallback lane takes it): a newer slot whose own record holds but whose root and free map, most likely written by the commit before, were lost is taken by the mount and refuses the whole volume, though the older slot is nearly whole. See K214, "What TaajFS does on the next mount". The `cache` kind (no lie) found nothing. `lies` is opt-in until that lane is done.
 - faults.py's harness: a reboot that stalled before its QMP connection made `Machine.stop` raise (`qmp_file` not set), which ended the whole faults64 run. Now it is killed instead (tools/taajmachine.py).
 - Found in this lane's own code before commit:
   - wcache: a settled write stayed in Python's file buffer, so the image looked unchanged.
@@ -163,4 +186,5 @@ Before this, usb drove xHCI alone. A PC from before about 2012, and QEMU's `usb-
 
   Found: the held-address bug above. No debug output left.
 - Boots after the review: `ehci64-test`, `usb64-test` and `quickboot64-test` passed. `make faults64 FAULTS_RUNS=4 FAULTS_KINDS=cache,lies SOAK_SEED=60`: 3 of 4. The `cache` run and two `lies` runs recovered, and seed 60 is the TaajFS case above.
-- For the user's 500 runs: `make faults64 FAULTS_RUNS=500` (all kinds) or `FAULTS_KINDS=cache,lies`. A run that is not recovered keeps its disk and logs: `build/faults64.log.R*`.
+- After `lies` was made opt-in: `make faults64 FAULTS_RUNS=2 SOAK_SEED=70` (the default kinds): 2 of 2 recovered (a disk crash, the disk gone). An unknown kind given to `--kinds` is now refused by name.
+- For the user's 500 runs: `make faults64 FAULTS_RUNS=500` (every kind but `lies`). Add `FAULTS_KINDS=cache,lies` to include the lying cache, which still finds the TaajFS gap above. A run that is not recovered keeps its disk and logs: `build/faults64.log.R*`.

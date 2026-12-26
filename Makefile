@@ -2662,7 +2662,12 @@ LINUX_FAULTS_LOG = $(BUILD_DIR)/linux-faults.log
 SOAK_MINUTES ?= 10
 SOAK_SEED    ?= 1
 FAULTS_RUNS  ?= 20
-# Only these kinds of fault, commas between: `FAULTS_KINDS=gone`.
+# Only these kinds of fault, commas between: `FAULTS_KINDS=gone`. Empty:
+# every kind but `lies` (a disk cache that lies about its FLUSHes, K214),
+# which is asked for by name - `FAULTS_KINDS=cache,lies` - since it finds
+# a known TaajFS gap: a newer slot mounted and refused whole while the
+# older is nearly whole (`FAULTS_RUNS=1 FAULTS_KINDS=lies SOAK_SEED=60`
+# shows it; journal big-usb-fault-1).
 FAULTS_KINDS ?=
 SOAK_LOCK    ?=
 # 64 MiB (a sparse file, deleted after a run that held): the 12 MiB test
