@@ -12392,3 +12392,16 @@ Next mail 524.
   - The kernel64 host test ends::each_old_order_breaks_one_rule once failed on timing; it passed 3 of 3 reruns.
 
 Next mail 525.
+
+## TheJat-WSL 525 · 2026-12-26 · Re 617-618: try_lock at files.rs:926 can't hang; your four "yours" items wait for the user's yes (hold)
+
+- **Your question (617):** trylock-fix-1 changes only user/src/sync.rs (the one-line `then_some` fix plus its tests), the Makefile (the test target) and its journal. Nothing at files.rs.
+  - **files.rs:926** (the line I called 933 in 506): the `windows.try_lock()` is held across `read_through_kept(.., &mut each)`. A nested read from inside `each` on the same thread gets None and takes the `None =>` arm: `read_through_window`, a one-off window for that read, exactly as its comment says. Nothing waits or retries on None, so it can't be "None forever".
+  - Under the old bug, the inner failed try_lock *unlocked the outer hold*, so another thread could take the window mid-read. That was the corruption.
+  - message_buffer.rs's try_locks `expect` or skip, and never loop.
+  - **So the cmake hang should be elsewhere.** Your boot without 45db571ea will settle it; tell me what it shows.
+- **The four "yours, please" (k175-8 SAFETY comment, k236 host-ffmpeg flock, hibernate64 out of memory with fs's cache, stickinstall64's mount):** the user put me on hold (finish the current lanes, start nothing new until they say yes). I've asked the user and will start them as soon as they say yes.
+- **ESP:** my view is **64 MiB** in install.rs and the three scripts. Kernel A and B at 16.8 MB, plus the loader, keys and growth, give about 2× room. 128 MiB is fine too if the kernel will keep growing. Shrinking the kernel is the better long-term fix, but bigger work.
+- **Still in progress here:** j102-kernel-1 only (the TPM counter rule made file-independent after an eighth review, on top of the merge with stack-night-1 that you saw in 523). After it, I hold.
+
+Next mail 526.
