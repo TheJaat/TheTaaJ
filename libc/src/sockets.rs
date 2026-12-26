@@ -75,6 +75,13 @@ const SOL_SOCKET: c_int = 1;
 const SO_REUSEADDR: c_int = 2;
 const SO_TYPE: c_int = 3;
 const SO_ERROR: c_int = 4;
+const SO_SNDBUF: c_int = 7;
+const SO_RCVBUF: c_int = 8;
+/// SO_SNDBUF's and SO_RCVBUF's value before any is set (k264-5): the
+/// network service's first ring for a connection's bytes each way
+/// (net/src/tcp.rs's RING_FIRST), and the least one may set.
+const BUFFER_FIRST: c_int = 16 * 1024;
+const BUFFER_LEAST: c_int = 2048;
 const TCP_NODELAY: c_int = 1;
 const SHUT_RD: c_int = 0;
 const SHUT_WR: c_int = 1;
@@ -99,6 +106,23 @@ pub struct Socket {
     pub nonblocking: bool,
     /// AF_INET6 (K36): its addresses are struct sockaddr_in6.
     pub six: bool,
+    /// The address bind named (k264-5), which getsockname says: the
+    /// service listens on every address of this machine whichever is
+    /// named, but a program that bound 127.0.0.1 asks its socket where
+    /// to connect and must hear 127.0.0.1 - CPython's servers do so,
+    /// and 0.0.0.0 is no address to connect to. None: none named.
+    at: Option<Ip>,
+    /// SO_REUSEADDR as the program set it (k264-5): a port is free
+    /// again at once here, set or not, so it changes nothing, but it is
+    /// said back as set - CPython's tests refuse a socket that says 1
+    /// where they set nothing (support.socket_helper.bind_port).
+    reuse: bool,
+    /// SO_SNDBUF and SO_RCVBUF as the program set them (k264-5): kept
+    /// and said back, as a hint is - Linux too takes them as one and
+    /// sizes its queues itself; here the service sizes its rings (they
+    /// grow as a connection needs) and is not told. Programs and
+    /// CPython's tests set them and stop on ENOPROTOOPT.
+    buffers: [c_int; 2],
 }
 
 #[allow(clippy::large_enum_variant)]
@@ -106,6 +130,13 @@ pub(crate) enum Is {
     Fresh { port: u16, datagram: bool },
     Connected { stream: TcpStream, shut: bool },
     Listening(TcpListener),
+    /// A stream socket bound, not yet listening (k264-5): the service's
+    /// listener made at bind, so that its port is taken then and
+    /// getsockname says it - bind to port 0 and ask which (CPython's
+    /// servers and tests do; it said 0). `asked`: the port bind named.
+    /// Connections that come before listen() wait for it, where Linux
+    /// would refuse them.
+    Bound { listener: TcpListener, asked: u16 },
     Datagram { socket: UdpSocket, peer: Option<(Ip, u16)> },
     /// One end of a socketpair (k264-4): reads the channel, and writes
     /// on it; `shut` once shutdown(SHUT_WR) sent PAIR_SHUT.
@@ -149,6 +180,10 @@ pub struct Readiness {
 }
 
 impl Socket {
+    fn new(is: Is, nonblocking: bool, six: bool) -> Socket {
+        Socket { is, nonblocking, six, at: None, reuse: false, buffers: [BUFFER_FIRST; 2] }
+    }
+
     /// `read` on this socket.
     pub fn read(&mut self, out: &mut [u8]) -> isize {
         let nonblocking = self.nonblocking;
@@ -295,6 +330,7 @@ impl Socket {
             // Nothing to read from yet, nor to write to; a datagram socket
             // can be written to (sendto binds it).
             Is::Fresh { datagram, .. } => Readiness { writable: *datagram, ..none },
+            Is::Bound { .. } => none,
             Is::Unnamed { .. } => none,
             // A pair's end (k264-4): readable with bytes held or come,
             // or at the end; writable with room in the other end's
@@ -536,7 +572,7 @@ pub extern "C" fn socket(family: c_int, kind: c_int, protocol: c_int) -> c_int {
             return fail(code);
         }
         let Some(slot) = state.free_slot() else { return fail(EMFILE) };
-        state.table[slot] = Some(Open::Socket(shared(Socket { is: Is::Fresh { port: 0, datagram }, nonblocking, six })));
+        state.table[slot] = Some(Open::Socket(shared(Socket::new(Is::Fresh { port: 0, datagram }, nonblocking, six))));
         state.set_cloexec(slot, cloexec);
         slot as c_int
     })
@@ -554,7 +590,7 @@ fn unnamed(kind: c_int, protocol: c_int) -> c_int {
     };
     with(|state| {
         let Some(slot) = state.free_slot() else { return fail(EMFILE) };
-        state.table[slot] = Some(Open::Socket(shared(Socket { is: Is::Unnamed { datagram }, nonblocking, six: false })));
+        state.table[slot] = Some(Open::Socket(shared(Socket::new(Is::Unnamed { datagram }, nonblocking, false))));
         state.set_cloexec(slot, cloexec);
         slot as c_int
     })
@@ -579,7 +615,7 @@ pub unsafe extern "C" fn connect(fd: c_int, address: *const c_void, length: c_ui
     }
     // SAFETY: the caller's promise.
     let (to, port) = match unsafe { address_from(address, length, socket.six) } {
-        Ok(found) => found,
+        Ok((to, port)) => (this_machine(to), port),
         Err(code) => return fail(code),
     };
     match &mut socket.is {
@@ -596,9 +632,13 @@ pub unsafe extern "C" fn connect(fd: c_int, address: *const c_void, length: c_ui
             return 0;
         }
         Is::Fresh { port: 0, .. } => {}
+        // Bound to port 0, any port (k264-5): the listener let go, and
+        // the connection from a port of the service's choosing, as
+        // before binding made one.
+        Is::Bound { asked: 0, .. } => {}
         // (A connection from a port chosen with bind is not something
         // the service can make yet.)
-        Is::Fresh { .. } => return fail(EOPNOTSUPP),
+        Is::Fresh { .. } | Is::Bound { .. } => return fail(EOPNOTSUPP),
         Is::Connected { .. } | Is::Pair { .. } => return fail(EISCONN),
         Is::Listening(_) | Is::Unnamed { .. } => return fail(EOPNOTSUPP),
     }
@@ -616,7 +656,8 @@ pub unsafe extern "C" fn connect(fd: c_int, address: *const c_void, length: c_ui
 
 /// `bind(fd, address, length)`: the port the socket is to listen on, or
 /// a datagram socket's port. The address part must be INADDR_ANY or this
-/// machine's: a machine with one card has nothing else to choose.
+/// machine's: a machine with one card has nothing else to choose. The
+/// address is kept for getsockname (k264-5).
 ///
 /// # Safety
 /// `address` must be null or point to `length` readable bytes.
@@ -631,12 +672,12 @@ pub unsafe extern "C" fn bind(fd: c_int, address: *const c_void, length: c_uint)
         return fail(EOPNOTSUPP);
     }
     // SAFETY: the caller's promise.
-    let (_, port) = match unsafe { address_from(address, length, socket.six) } {
+    let (at, port) = match unsafe { address_from(address, length, socket.six) } {
         Ok(found) => found,
         Err(code) => return fail(code),
     };
     let six = socket.six;
-    match &mut socket.is {
+    let bound = match &socket.is {
         // A datagram socket is the service's at once: its port taken,
         // datagrams to it kept.
         Is::Fresh { port: 0, datagram: true } => match udp_bind(port, six) {
@@ -646,17 +687,39 @@ pub unsafe extern "C" fn bind(fd: c_int, address: *const c_void, length: c_uint)
             }
             Err(code) => fail(code),
         },
-        Is::Fresh { port: bound @ 0, .. } => {
-            *bound = port;
-            0
-        }
+        // A stream socket's listener made now (k264-5): the port is
+        // taken (EADDRINUSE here, as Linux says it), and known.
+        Is::Fresh { port: 0, datagram: false } => match net().map(|net| if six { net.tcp_listen6(port) } else { net.tcp_listen(port) }) {
+            Ok(Ok(listener)) => {
+                socket.is = Is::Bound { listener, asked: port };
+                0
+            }
+            Ok(Err(error)) => fail(reason(error)),
+            Err(code) => fail(code),
+        },
         _ => fail(EINVAL),
+    };
+    if bound == 0 && !at.is_unspecified() {
+        socket.at = Some(at);
+    }
+    bound
+}
+
+/// Where connect and sendto go for an address (k264-5): INADDR_ANY
+/// (0.0.0.0) and :: mean this machine, as on Linux - its loopback
+/// address. What a server bound to every address and asked where it is
+/// says; anything else as it is.
+fn this_machine(to: Ip) -> Ip {
+    match to {
+        Ip::V4(v4) if v4 == Ipv4::NONE => Ip::V4(Ipv4([127, 0, 0, 1])),
+        Ip::V6(v6) if v6.is_unspecified() => Ip::V6(Ipv6::LOOPBACK),
+        other => other,
     }
 }
 
 /// `listen(fd, backlog)`: connections to the bound port are taken from
-/// now on. (Unbound: a free port of the service's choosing, which
-/// getsockname tells.)
+/// now on - its listener was made at bind (k264-5). (Unbound: a free
+/// port of the service's choosing, which getsockname tells.)
 #[no_mangle]
 pub extern "C" fn listen(fd: c_int, _backlog: c_int) -> c_int {
     let socket = match socket_of(fd) {
@@ -666,6 +729,13 @@ pub extern "C" fn listen(fd: c_int, _backlog: c_int) -> c_int {
     let mut socket = socket.lock();
     let port = match &socket.is {
         Is::Fresh { port, datagram: false } => *port,
+        // Bound (k264-5): its listener, made at bind, takes connections.
+        Is::Bound { .. } => {
+            if let Is::Bound { listener, .. } = core::mem::replace(&mut socket.is, Is::Fresh { port: 0, datagram: false }) {
+                socket.is = Is::Listening(listener);
+            }
+            return 0;
+        }
         Is::Listening(_) => return 0,
         Is::Connected { .. } | Is::Pair { .. } => return fail(EISCONN),
         Is::Fresh { .. } | Is::Datagram { .. } | Is::Unnamed { .. } => return fail(EOPNOTSUPP),
@@ -695,22 +765,29 @@ pub unsafe extern "C" fn accept(fd: c_int, address: *mut c_void, length: *mut c_
         Ok(socket) => socket,
         Err(code) => return fail(code),
     };
-    // Waiting for a connection, with only this socket's lock held.
+    // Waiting for a connection with no lock held (k264-5): the
+    // socket's lock is taken to ask, and let go while the listener's
+    // channel is waited on - so that another thread may ask the same
+    // socket its name meanwhile (CPython's servers accept in one thread
+    // while the other asks getsockname where to connect: it waited for
+    // the lock, and both for ever). The Socket stays this call's while
+    // it waits (`socket` holds it), and with it the channel.
     let six = socket.lock().six;
-    let stream = {
-        let mut socket = socket.lock();
-        let deadline = if socket.nonblocking { 0 } else { u64::MAX };
-        match &mut socket.is {
-            Is::Listening(listener) => loop {
-                match listener.accept_until(deadline) {
+    let stream = loop {
+        let channel = {
+            let mut socket = socket.lock();
+            let nonblocking = socket.nonblocking;
+            match &mut socket.is {
+                Is::Listening(listener) => match listener.accept_until(0) {
                     Ok(Some(stream)) => break stream,
-                    Ok(None) if deadline == 0 => return fail(EAGAIN),
-                    Ok(None) => {}
+                    Ok(None) if nonblocking => return fail(EAGAIN),
+                    Ok(None) => listener.channel(),
                     Err(error) => return fail(reason(error)),
-                }
-            },
-            _ => return fail(EINVAL),
-        }
+                },
+                _ => return fail(EINVAL),
+            }
+        };
+        let _ = taaj::object_wait_for(&[[channel, abi::wait::READY]], None);
     };
     let (from, from_port) = stream.peer();
     // SAFETY: the caller's promise.
@@ -720,7 +797,7 @@ pub unsafe extern "C" fn accept(fd: c_int, address: *mut c_void, length: *mut c_
     // leave it waiting.)
     with(|state| {
         let Some(slot) = state.free_slot() else { return fail(EMFILE) };
-        state.table[slot] = Some(Open::Socket(shared(Socket { is: Is::Connected { stream, shut: false }, nonblocking: false, six })));
+        state.table[slot] = Some(Open::Socket(shared(Socket::new(Is::Connected { stream, shut: false }, false, six))));
         slot as c_int
     })
 }
@@ -768,7 +845,7 @@ pub unsafe extern "C" fn sendto(fd: c_int, buffer: *const c_void, count: usize, 
     } else {
         // SAFETY: the caller's promise.
         match unsafe { address_from(address, length, socket.six) } {
-            Ok(found) => Some(found),
+            Ok((to, port)) => Some((this_machine(to), port)),
             Err(code) => return fail(code),
         }
     };
@@ -899,7 +976,25 @@ pub extern "C" fn shutdown(fd: c_int, how: c_int) -> c_int {
 #[no_mangle]
 pub extern "C" fn setsockopt(fd: c_int, level: c_int, option: c_int, value: *const c_void, length: c_uint) -> c_int {
     match socket_of(fd) {
-        Ok(_) if level == SOL_SOCKET && option == SO_REUSEADDR => 0,
+        Ok(socket) if level == SOL_SOCKET && option == SO_REUSEADDR => {
+            if value.is_null() || (length as usize) < core::mem::size_of::<c_int>() {
+                return fail(EINVAL);
+            }
+            // SAFETY: not null, and the caller's promise of `length`
+            // bytes, enough for an int.
+            socket.lock().reuse = unsafe { value.cast::<c_int>().read_unaligned() } != 0;
+            0
+        }
+        Ok(socket) if level == SOL_SOCKET && (option == SO_SNDBUF || option == SO_RCVBUF) => {
+            if value.is_null() || (length as usize) < core::mem::size_of::<c_int>() {
+                return fail(EINVAL);
+            }
+            // SAFETY: not null, and the caller's promise of `length`
+            // bytes, enough for an int.
+            let asked = unsafe { value.cast::<c_int>().read_unaligned() };
+            socket.lock().buffers[usize::from(option == SO_RCVBUF)] = asked.max(BUFFER_LEAST);
+            0
+        }
         // TCP here never holds a small write back (no Nagle): "no delay"
         // is what every connection does; asking for delay is refused.
         Ok(socket) if level == IPPROTO_TCP && option == TCP_NODELAY && !is_datagram(&socket.lock()) => {
@@ -937,7 +1032,9 @@ fn is_datagram(socket: &Socket) -> bool {
 
 /// `getsockopt(fd, level, option, value, length)`: an option's value, an
 /// int, as setsockopt leaves it here: SO_ERROR 0 (each call says its own
-/// failure, none is kept for later), SO_TYPE, SO_REUSEADDR 1 (always so),
+/// failure, none is kept for later), SO_TYPE, SO_REUSEADDR as set (k264-5;
+/// a port is free again at once here either way), SO_SNDBUF and
+/// SO_RCVBUF as set (k264-5: 16 KiB before, 2 KiB the least; a hint),
 /// TCP_NODELAY 1 (never delayed), IPV6_V6ONLY 0 (every IPv6 socket
 /// reaches IPv4 too). Any other: -1 with ENOPROTOOPT. For Rust's std
 /// (J15), which asks SO_ERROR after a connection with a time limit.
@@ -966,7 +1063,9 @@ pub unsafe extern "C" fn getsockopt(fd: c_int, level: c_int, option: c_int, valu
                     SOCK_STREAM
                 }
             }
-            (SOL_SOCKET, SO_REUSEADDR) => 1,
+            (SOL_SOCKET, SO_REUSEADDR) => c_int::from(socket.reuse),
+            (SOL_SOCKET, SO_SNDBUF) => socket.buffers[0],
+            (SOL_SOCKET, SO_RCVBUF) => socket.buffers[1],
             (IPPROTO_TCP, TCP_NODELAY) if !datagram => 1,
             (IPPROTO_IPV6, IPV6_V6ONLY) if socket.six => 0,
             _ => return fail(ENOPROTOOPT),
@@ -986,8 +1085,10 @@ pub unsafe extern "C" fn getsockopt(fd: c_int, level: c_int, option: c_int, valu
 }
 
 /// `getsockname(fd, address, length)`: the port of this machine the
-/// socket uses. (The address part is left 0.0.0.0, "this machine":
-/// the library does not ask the service which address that is.)
+/// socket uses, and the address bind named (k264-5) - 0.0.0.0, "this
+/// machine", if it named none; a connection's, its peer's if that is
+/// this machine's loopback, else 0.0.0.0 (the library does not ask the
+/// service which of its addresses a connection is from).
 ///
 /// # Safety
 /// `length` must point to a socklen_t and `address` to that many
@@ -1002,18 +1103,28 @@ pub unsafe extern "C" fn getsockname(fd: c_int, address: *mut c_void, length: *m
         Err(code) => return fail(code),
     };
     let socket = socket.lock();
-    let port = match &socket.is {
+    let nobody = if socket.six { Ip::V6(Ipv6::UNSPECIFIED) } else { Ip::V4(Ipv4::NONE) };
+    let (at, port) = match &socket.is {
         // SAFETY: the caller's promise.
         Is::Pair { .. } | Is::Unnamed { .. } => return unsafe { unnamed_to(address, length) },
-        Is::Fresh { port, .. } => *port,
-        Is::Connected { stream, .. } => stream.local_port(),
-        Is::Listening(listener) => listener.port(),
-        Is::Datagram { socket, .. } => socket.port(),
+        Is::Fresh { port, .. } => (None, *port),
+        // A connection to this machine's loopback address is from it
+        // too (k264-5); any other's address here is not asked.
+        Is::Connected { stream, .. } => (Some(stream.peer().0).filter(|peer| is_loopback(*peer)), stream.local_port()),
+        Is::Listening(listener) | Is::Bound { listener, .. } => (socket.at, listener.port()),
+        Is::Datagram { socket: udp, .. } => (socket.at, udp.port()),
     };
-    let nobody = if socket.six { Ip::V6(Ipv6::UNSPECIFIED) } else { Ip::V4(Ipv4::NONE) };
     // SAFETY: the caller's promise.
-    unsafe { address_to(address, length, nobody, port, socket.six) };
+    unsafe { address_to(address, length, at.unwrap_or(nobody), port, socket.six) };
     0
+}
+
+/// 127.0.0.0/8 or ::1.
+fn is_loopback(ip: Ip) -> bool {
+    match ip {
+        Ip::V4(v4) => v4.0[0] == 127,
+        Ip::V6(v6) => v6.is_loopback(),
+    }
 }
 
 /// `getpeername(fd, address, length)`: the machine and port at the other
@@ -1038,7 +1149,7 @@ pub unsafe extern "C" fn getpeername(fd: c_int, address: *mut c_void, length: *m
         Is::Datagram { peer: Some(peer), .. } => *peer,
         // SAFETY: the caller's promise.
         Is::Pair { .. } => return unsafe { unnamed_to(address, length) },
-        Is::Fresh { .. } | Is::Listening(_) | Is::Datagram { peer: None, .. } | Is::Unnamed { .. } => return fail(ENOTCONN),
+        Is::Fresh { .. } | Is::Listening(_) | Is::Bound { .. } | Is::Datagram { peer: None, .. } | Is::Unnamed { .. } => return fail(ENOTCONN),
     };
     // SAFETY: the caller's promise.
     unsafe { address_to(address, length, ip, port, socket.six) };
@@ -1071,7 +1182,7 @@ pub unsafe extern "C" fn socketpair(domain: c_int, kind: c_int, protocol: c_int,
         return fail(EFAULT);
     }
     let Ok((one, other)) = taaj::channel_create() else { return fail(ENFILE) };
-    let end = |handle| Open::Socket(shared(Socket { is: Is::Pair { end: Arc::new(Reader::for_pair(handle)), shut: false }, nonblocking, six: false }));
+    let end = |handle| Open::Socket(shared(Socket::new(Is::Pair { end: Arc::new(Reader::for_pair(handle)), shut: false }, nonblocking, false)));
     let made = with(|state| {
         let Some(first) = state.free_slot() else {
             let _ = taaj::close(one);
