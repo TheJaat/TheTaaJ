@@ -224,6 +224,9 @@ pub struct Three {
     /// The textures' uploads since the last bench report: how many,
     /// bytes copied, their time.
     since_report: (u64, u64, u64),
+    /// The display's Unbinds kept until the batch they came in is shown
+    /// (blend-unbind-1, `unbind_later`).
+    unbinds: compose::Unbinds,
 }
 
 /// How the driver sends one 3D command: `length` bytes at `command`
@@ -239,7 +242,7 @@ impl Three {
     /// device took the feature; then its 3D area is asked for (`device`'s
     /// DMA), and without it every Open is answered NO_3D.
     pub fn new(server: Handle, device: Handle, virgl: bool, capsets: u32) -> Three {
-        let mut three = Three { server, device, virgl: false, area: core::ptr::null_mut(), area_physical: 0, capset: None, capsets, clients: Vec::new(), next_context: 1, next_resource: 0x1000, shares: Shares::new(), proofs: Vec::new(), compositor: None, screen_attached: None, tell: Vec::new(), vertices: None, pipeline_made: false, surface_of: None, surface_made: false, shading_off: false, textures: Vec::new(), textured_made: false, since_report: (0, 0, 0) };
+        let mut three = Three { server, device, virgl: false, area: core::ptr::null_mut(), area_physical: 0, capset: None, capsets, clients: Vec::new(), next_context: 1, next_resource: 0x1000, shares: Shares::new(), proofs: Vec::new(), compositor: None, screen_attached: None, tell: Vec::new(), vertices: None, pipeline_made: false, surface_of: None, surface_made: false, shading_off: false, textures: Vec::new(), textured_made: false, since_report: (0, 0, 0), unbinds: compose::Unbinds::default() };
         if virgl {
             let pages = (AREA as u64).div_ceil(taaj::page_size());
             match taaj::device::dma(device, pages).and_then(|(memory, physical)| taaj::memory_map(memory, true).map(|at| (at, physical))) {
@@ -710,6 +713,14 @@ impl Three {
     /// resource attached too. The window's old share, if another, let
     /// go first. Answered (Bound) either way.
     pub fn bind(&mut self, device: &mut impl Device, window: u32, number: u32, proof: Handle, screen: u32) {
+        // An Unbind waiting for the batch, of this window or of the one
+        // the share is bound to: done first, in the display's order.
+        let holder = self.shares.iter().find(|s| s.number == number).and_then(|s| s.window);
+        for w in core::iter::once(window).chain(holder) {
+            if self.unbinds.take(w) {
+                self.unbind(device, w);
+            }
+        }
         let proven = self.proven(number, proof);
         let _ = taaj::close(proof);
         if !self.virgl {
@@ -738,6 +749,30 @@ impl Three {
         self.tell.push(Tell::Bound { window, status: 0, width: share.width, height: share.height });
     }
 
+    /// The display's Unbind as it comes in a batch (blend-unbind-1): kept
+    /// until the batch is shown (`unbinds_due`), so that the batch's
+    /// blits from before it still find the window's share or texture.
+    /// Done at once, as before, it dropped them under those blits, and
+    /// the frame showed that piece missing. With no room to keep it:
+    /// done now.
+    pub fn unbind_later(&mut self, device: &mut impl Device, window: u32) {
+        if !self.unbinds.defer(window) {
+            self.unbind(device, window);
+        }
+    }
+
+    /// Whether an Unbind is waiting for its batch to be shown.
+    pub fn unbinds_waiting(&self) -> bool {
+        !self.unbinds.is_empty()
+    }
+
+    /// The batch shown: the Unbinds kept for it done, in their order.
+    pub fn unbinds_due(&mut self, device: &mut impl Device) {
+        while let Some(window) = self.unbinds.next() {
+            self.unbind(device, window);
+        }
+    }
+
     /// The display's Unbind: the window's share out of the compositor's
     /// context. Not answered: the display already shows its memory.
     pub fn unbind(&mut self, device: &mut impl Device, window: u32) {
@@ -754,6 +789,8 @@ impl Three {
     /// Every window unbound: a display started again (its Hello) has
     /// other windows by those numbers.
     pub fn unbind_all(&mut self, device: &mut impl Device) {
+        // Those waiting are among all.
+        self.unbinds = compose::Unbinds::default();
         let mut was = Vec::new();
         self.shares.unbind_all(|share| was.push(share));
         if let Some(compositor) = self.compositor {
@@ -774,6 +811,12 @@ impl Three {
     /// window's share or texture before is let go first.
     pub fn adopt(&mut self, device: &mut impl Device, a: virtio::texture::Adopt, memory: Handle, screen: u32) {
         let window = a.window;
+        // This window's Unbind waiting for the batch: done first, in the
+        // display's order (left waiting, it would let go the texture
+        // made here).
+        if self.unbinds.take(window) {
+            self.unbind(device, window);
+        }
         let refuse = |three: &mut Three, status: u32, why: &str| {
             let _ = taaj::close(memory);
             println!("[gpu] 3D: window {window}'s memory not kept as a texture: {why}");
@@ -793,6 +836,12 @@ impl Three {
             return refuse(self, BOUND_NOT_PLAIN, "not plain memory (a pager's or a device's)");
         }
         self.unbind(device, window);
+        // Textures of windows whose Unbinds wait for the batch count
+        // until done: done now rather than refuse this one (their last
+        // frame may miss a piece; only at the most textures).
+        if self.textures.len() >= virtio::texture::TEXTURES_MAX {
+            self.unbinds_due(device);
+        }
         if self.textures.len() >= virtio::texture::TEXTURES_MAX {
             return refuse(self, BOUND_NO_ROOM, "too many textures");
         }

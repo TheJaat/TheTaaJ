@@ -822,3 +822,8 @@ Ring 120, reserved 127 unchanged). The kernel merged cleanly.
 
 Intel display follow-ups (combo PHY, PLL). Merged cleanly; devices 333
 passed.
+
+### 26. blend-unbind-1 (9e85326c7)
+
+On k229-blend-2: a window's texture let go when it is unbound (gpu
+three.rs, virtio compose.rs). Merged cleanly; virtio tests below.
