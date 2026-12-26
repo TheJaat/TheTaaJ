@@ -737,9 +737,9 @@ mod tests {
     /// preferred, and its modes but the interlaced.
     type Size = (u32, u32);
 
-    fn monitor_sizes(e: &edid::Edid) -> (Option<Size>, Vec<Size>) {
+    fn monitor_sizes(e: &edid::Monitor) -> (Option<Size>, Vec<Size>) {
         let sizes = e.modes().filter(|m| !m.interlaced).map(|m| (m.width, m.height)).collect();
-        (e.preferred().filter(|t| !t.interlaced).map(|t| (t.h_active, t.v_active)), sizes)
+        (e.preferred().filter(|t| !t.interlaced).map(|t| (t.width, t.height)), sizes)
     }
 
     #[test]
@@ -762,8 +762,8 @@ mod tests {
         let answer_bytes = edid_answer(&blob);
         let got = edid(&answer_bytes).unwrap();
         assert_eq!(got, &blob[..]);
-        let monitor = edid::Edid::parse(got).unwrap();
-        assert_eq!(monitor.summary().to_string(), "RHT \"QEMU Monitor\" (EDID 1.4), its own mode 1920x1080 at 60 Hz");
+        let monitor = edid::Monitor::parse(got).unwrap();
+        assert_eq!(monitor.edid.summary().to_string(), "RHT \"QEMU Monitor\" (EDID 1.4), its own mode 1920x1080 at 60 Hz");
         let (preferred, sizes) = monitor_sizes(&monitor);
         assert_eq!(preferred, Some((1920, 1080)));
         assert_eq!(sizes, [(1920, 1080), (1152, 864), (1280, 1024), (1600, 1200)]);
@@ -773,7 +773,24 @@ mod tests {
         two[..128].copy_from_slice(&blob);
         let answer_bytes = edid_answer(&two);
         assert_eq!(edid(&answer_bytes).map(<[u8]>::len), Some(256));
-        assert_eq!(edid::Edid::parse(edid(&answer_bytes).unwrap()), Ok(monitor));
+        assert_eq!(edid::Monitor::parse(edid(&answer_bytes).unwrap()), Ok(monitor));
+        // k217-modes-1: counted (byte 126) and a CTA block - QEMU's DTA
+        // block, codes 125, 101, 96, 89, 31 and 97 - its modes come after
+        // the base block's, and choose a size as any monitor mode does.
+        two[126] = 1;
+        two[127] = two[127].wrapping_sub(1);
+        two[128..139].copy_from_slice(&[0x02, 0x03, 0x0B, 0x00, 0x46, 125, 101, 96, 89, 31, 97]);
+        two[255] = 0u8.wrapping_sub(two[128..255].iter().fold(0u8, |s, &x| s.wrapping_add(x)));
+        let answer_bytes = edid_answer(&two);
+        let monitor = edid::Monitor::parse(edid(&answer_bytes).unwrap()).unwrap();
+        assert!(monitor.cta.is_some());
+        let (preferred, sizes) = monitor_sizes(&monitor);
+        assert_eq!(preferred, Some((1920, 1080)));
+        assert_eq!(sizes, [(1920, 1080), (1152, 864), (1280, 1024), (1600, 1200), (5120, 2160), (4096, 2160), (3840, 2160), (2560, 1080), (1920, 1080), (3840, 2160)]);
+        // No own size, 1920x1080 too big for the room: the biggest of the
+        // monitor's that fits, now 2560x1080 from the CTA block.
+        let room = 2560 * 1080 * 4;
+        assert_eq!(mode_for_monitor(None, Some((3840, 2400)), &sizes, &[(800, 600)], room), Some((2560, 1080)));
     }
 
     #[test]
@@ -823,7 +840,7 @@ mod tests {
     #[test]
     fn the_monitor_s_modes_come_before_the_common_sizes() {
         let sizes = [(1920, 1080), (1280, 800), (1280, 720), (1024, 768), (800, 600), (640, 480)];
-        let (preferred, monitor) = monitor_sizes(&edid::Edid::parse(&monitor_edid(1920, 1080)).unwrap());
+        let (preferred, monitor) = monitor_sizes(&edid::Monitor::parse(&monitor_edid(1920, 1080)).unwrap());
         // Its own size fits: that, as before.
         assert_eq!(mode_for_monitor(Some((1920, 1080)), preferred, &monitor, &sizes, 8 << 20), Some((1920, 1080)));
         // 7 MiB: not 1920x1080 (7.9 MiB) nor 1600x1200 (7.3 MiB, and

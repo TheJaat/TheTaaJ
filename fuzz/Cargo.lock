@@ -15,9 +15,18 @@ name = "acpi"
 version = "0.1.0"
 
 [[package]]
+name = "ahci"
+version = "0.1.0"
+
+[[package]]
+name = "aml"
+version = "0.1.0"
+
+[[package]]
 name = "bluetooth"
 version = "0.1.0"
 dependencies = [
+ "crypto",
  "hid",
 ]
 
@@ -37,7 +46,28 @@ name = "crypto"
 version = "0.1.0"
 
 [[package]]
+name = "devices"
+version = "0.1.0"
+dependencies = [
+ "abi",
+ "ahci",
+ "aml",
+ "e1000",
+ "hda",
+ "hid",
+ "nvme",
+ "rtl8168",
+ "sdhci",
+ "usb",
+ "virtio",
+]
+
+[[package]]
 name = "e1000"
+version = "0.1.0"
+
+[[package]]
+name = "edid"
 version = "0.1.0"
 
 [[package]]
@@ -70,8 +100,13 @@ dependencies = [
  "aac",
  "abi",
  "acpi",
+ "aml",
  "bluetooth",
+ "console",
  "crypto",
+ "devices",
+ "edid",
+ "fat",
  "fileserver",
  "flac",
  "hid",
@@ -83,13 +118,20 @@ dependencies = [
  "net",
  "opus",
  "pattern",
+ "pkg",
  "ssh",
  "taajfs",
+ "tls",
+ "ttf",
  "usb",
  "virtio",
  "vorbis",
  "wav",
 ]
+
+[[package]]
+name = "hda"
+version = "0.1.0"
 
 [[package]]
 name = "heap"
@@ -155,6 +197,10 @@ name = "ntfs"
 version = "0.1.0"
 
 [[package]]
+name = "nvme"
+version = "0.1.0"
+
+[[package]]
 name = "opus"
 version = "0.1.0"
 
@@ -166,7 +212,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "pkg"
+version = "0.1.0"
+dependencies = [
+ "crypto",
+]
+
+[[package]]
+name = "rtl8168"
+version = "0.1.0"
+
+[[package]]
 name = "script"
+version = "0.1.0"
+
+[[package]]
+name = "sdhci"
 version = "0.1.0"
 
 [[package]]
@@ -179,6 +240,20 @@ dependencies = [
 [[package]]
 name = "taajfs"
 version = "0.1.0"
+
+[[package]]
+name = "tls"
+version = "0.1.0"
+dependencies = [
+ "crypto",
+]
+
+[[package]]
+name = "ttf"
+version = "0.1.0"
+dependencies = [
+ "script",
+]
 
 [[package]]
 name = "usb"

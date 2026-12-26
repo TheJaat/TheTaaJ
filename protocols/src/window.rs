@@ -642,7 +642,7 @@ impl<'a> Notify<'a> {
     }
 }
 
-/// Log-in to server, on "windows" - the machine's door only (K279, chooser-session-2): kind 3 (SESSION), nothing after it, and exactly three handles: the session's door (a channel's receiving end; its programs' "windows"), its own file chooser's requests (a channel's sending end), its hold (one end of a channel; the log-in keeps the other and closes it when the session ends). On a session's door, or with other handles, all three are closed and nothing is registered. Answered on the hold: SessionRegistered or SessionRefused. A window opened through a session's door has its choices passed to that session's chooser only.
+/// Log-in to server, on "windows.sessions" - the display's session door, which only the log-in is given (K279, chooser-session-2; its own door since k279-door-1): kind 3 (SESSION), nothing after it, and exactly three handles: the session's door (a channel's receiving end; its programs' "windows"), its own file chooser's requests (a channel's sending end), its hold (one end of a channel; the log-in keeps the other and closes it when the session ends). On the machine's "windows" (refused, 5), on a session's door (refused, 1), or with other handles, all three are closed and nothing is registered. Answered on the hold: SessionRegistered or SessionRefused. A window opened through a session's door has its choices passed to that session's chooser only.
 ///
 /// Its handles, in order: channel, channel, channel.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -665,6 +665,32 @@ impl Session {
         let mut at = 0;
         let kind = get_u8(message, &mut at)?;
         (at == message.len()).then_some(Session { kind })
+    }
+}
+
+/// Log-in to server, on a session's hold (K279, k279-restart-1): kind 4 (SESSION_CHOOSER), nothing after it, and exactly one handle: the requests (a channel's sending end) of the session's file chooser, started again after the one before ended. Put in its place: a choice the old one had open is answered Cancelled, and the session's windows choose through the new one. Answered on the hold: SessionRegistered (the session's own number) or SessionRefused (3 the handle is the display's already, 4 the session is not live). Anything else on the hold is dropped, its handles closed.
+///
+/// Its handles, in order: channel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SessionChooser {
+    pub kind: u8,
+}
+
+impl SessionChooser {
+    pub const HANDLES: usize = 1;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u8(out, &mut at, self.kind)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &[u8]) -> Option<Self> {
+        let mut at = 0;
+        let kind = get_u8(message, &mut at)?;
+        (at == message.len()).then_some(SessionChooser { kind })
     }
 }
 
@@ -695,7 +721,7 @@ impl SessionRegistered {
     }
 }
 
-/// Server to log-in, on a session's hold: kind 2, refused - 1 it came through a session's door, 2 SESSIONS_MAX are registered, 3 a handle of it is another session's already.
+/// Server to log-in, on a session's hold: kind 2, refused - 1 it came through a session's door, 2 SESSIONS_MAX are registered, 3 a handle of it is another session's already, 4 (to SessionChooser) its session is not live, 5 it came on the machine's "windows", not the session door.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SessionRefused {
     pub kind: u8,
@@ -1452,6 +1478,10 @@ mod written_tests {
         let n = sent.encode(&mut out).unwrap();
         assert_eq!(Session::decode(&out[..n]), Some(sent));
         assert_eq!(Session::decode(&out[..n + 1]), None);
+        let sent = SessionChooser { kind: 7 };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(SessionChooser::decode(&out[..n]), Some(sent));
+        assert_eq!(SessionChooser::decode(&out[..n + 1]), None);
         let sent = SessionRegistered { kind: 7, id: 0x1234_5678 };
         let n = sent.encode(&mut out).unwrap();
         assert_eq!(SessionRegistered::decode(&out[..n]), Some(sent));

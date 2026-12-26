@@ -1102,3 +1102,135 @@ fn a_full_host_record_drops_the_oldest_and_fails_closed() {
     }
     assert_eq!(signed.dropped, 1);
 }
+
+/// Every keyring request, written as keyd receives it (bt-keyring-1).
+fn every_request() -> alloc::vec::Vec<(&'static str, alloc::vec::Vec<u8>)> {
+    use protocols::keyring::*;
+    let mut out = alloc::vec::Vec::new();
+    let mut put = |what: &'static str, n: Option<usize>, buf: &[u8]| out.push((what, buf[..n.expect("fits")].to_vec()));
+    let mut b = [0u8; 512];
+    macro_rules! one {
+        ($what:expr, $m:expr) => {{
+            let n = $m.encode(&mut b);
+            put($what, n, &b);
+        }};
+    }
+    one!("Version", Version { version: 1 });
+    one!("Ping", Ping);
+    one!("Make", Make { kind: 1, name: "bluetooth.bonds" });
+    one!("Open", Open { name: "bluetooth.bonds" });
+    one!("List", List);
+    one!("Forget", Forget { name: "bluetooth.bonds" });
+    one!("Unlock", Unlock { passphrase: b"a passphrase" });
+    one!("Lock", Lock);
+    one!("State", State);
+    one!("Hibernate", Hibernate { salt: &[0x5A; 16] });
+    one!("Seal", Seal { aad: b"bound", data: b"secret" });
+    one!("Unseal", Unseal { aad: b"bound", sealed: &[1; 41] });
+    one!("Sign", Sign { data: b"a package" });
+    one!("Public", Public);
+    one!("Derive", Derive { kind: 1, context: b"disk 1" });
+    one!("Describe", Describe);
+    one!("SignBlock", SignBlock { context: "TheTaaJ package 1", digest: &[9; 32] });
+    one!("Import", Import { kind: 1, name: "bluetooth.bonds", secret: &[9; 32] });
+    one!("WaitUnlocked", WaitUnlocked { name: "" });
+    one!("Session", Session { user: 1001, password: b"ann's password" });
+    one!("Rewrap", Rewrap { user: 1002, password: b"new" });
+    one!("Retire", Retire { user: 1001 });
+    one!("TpmSeal", TpmSeal);
+    one!("TpmForget", TpmForget);
+    one!("TpmUnlock", TpmUnlock);
+    one!("HibernateUser", HibernateUser { salt: &[7; 16], user: 1001 });
+    one!("WaitUser", WaitUser { user: 1001 });
+    one!("VolumeKey", VolumeKey { user: 1001, volume: b"sixteen byte id!" });
+    one!("WrapVolume", WrapVolume { volume: b"sixteen byte id!", master: &[9; 32] });
+    one!("UnwrapVolume", UnwrapVolume { volume: b"sixteen byte id!", wrapped: &[9; 72] });
+    one!("Join", Join { user: 1001 });
+    one!("Fresh", Fresh { h: &[3; 32] });
+    one!("SignMemory", SignMemory { length: 12 << 20 });
+    out
+}
+
+fn encoded(m: impl FnOnce(&mut [u8]) -> Option<usize>) -> alloc::vec::Vec<u8> {
+    let mut b = [0u8; 512];
+    let n = m(&mut b).expect("fits");
+    b[..n].to_vec()
+}
+
+#[test]
+fn bluetooth_keys_are_seal_keys_named_bluetooth() {
+    assert!(bluetooth_key_allowed("bluetooth.bonds", Kind::Seal));
+    assert!(bluetooth_key_allowed("bluetooth.x", Kind::Seal));
+    // Not a Bluetooth key's name, or not one a key may have.
+    for name in ["bluetooth.", "bluetooth", "bluetoothbonds", "host.bonds", "bluetooth.Bonds", "kernel.bluetooth", "bonds", "", "xbluetooth.bonds"] {
+        assert!(!bluetooth_key_allowed(name, Kind::Seal), "{name}");
+    }
+    // A sealing key alone.
+    for kind in [Kind::Sign, Kind::Derive, Kind::SignHybrid] {
+        assert!(!bluetooth_key_allowed("bluetooth.bonds", kind), "{kind:?}");
+    }
+    assert_eq!(BLUETOOTH_PREFIX, "bluetooth.");
+}
+
+#[test]
+fn keyring_bluetooth_answers_its_few_requests_alone() {
+    use protocols::keyring::*;
+    // What it answers: the ring's state and wait, and the bond key opened
+    // or made by its name.
+    let allowed = [
+        "Version", "Ping", "Make", "Open", "State", "WaitUnlocked",
+    ];
+    for (what, message) in every_request() {
+        let refused = bluetooth_refuses(&message);
+        assert_eq!(refused.is_none(), allowed.contains(&what), "{what}: {:?}", refused.map(|r| core::str::from_utf8(r).unwrap()));
+    }
+    // keyring.admin's calls - and those reaching a user's ring - are
+    // refused as not this channel's, by name.
+    for what in ["List", "Forget", "Unlock", "Lock", "Import", "TpmSeal", "TpmForget", "TpmUnlock", "Fresh", "WrapVolume", "UnwrapVolume", "Session", "Join", "Rewrap", "Retire", "VolumeKey", "Hibernate", "HibernateUser", "WaitUser"] {
+        let (_, message) = every_request().into_iter().find(|(w, _)| *w == what).unwrap();
+        assert_eq!(
+            bluetooth_refuses(&message),
+            Some(&b"not a request on keyring.bluetooth: it opens or makes a Bluetooth key, and waits for the ring, alone"[..]),
+            "{what}"
+        );
+    }
+    let narrow = Some(&b"keyring.bluetooth opens, makes and waits for a Bluetooth key alone: a sealing key named bluetooth.*"[..]);
+    // Another name: opened, made or waited for.
+    for name in ["host.ssh-ed25519", "kernel.sign", "disk", "bluetooth.", "bluetooth", "bluetooth.Bad"] {
+        assert_eq!(bluetooth_refuses(&encoded(|b| Open { name }.encode(b))), narrow, "Open {name}");
+        assert_eq!(bluetooth_refuses(&encoded(|b| Make { kind: 1, name }.encode(b))), narrow, "Make {name}");
+        assert_eq!(bluetooth_refuses(&encoded(|b| WaitUnlocked { name }.encode(b))), narrow, "WaitUnlocked {name}");
+    }
+    // Another kind, by a Bluetooth name; a kind there is none of.
+    for kind in [0u8, 2, 3, 4, 5, 255] {
+        assert_eq!(bluetooth_refuses(&encoded(|b| Make { kind, name: "bluetooth.bonds" }.encode(b))), narrow, "Make kind {kind}");
+    }
+    // A key for the moment: no name.
+    assert_eq!(bluetooth_refuses(&encoded(|b| Make { kind: 1, name: "" }.encode(b))), narrow);
+    // What it takes.
+    assert_eq!(bluetooth_refuses(&encoded(|b| Make { kind: 1, name: "bluetooth.bonds" }.encode(b))), None);
+    assert_eq!(bluetooth_refuses(&encoded(|b| Open { name: "bluetooth.bonds" }.encode(b))), None);
+    assert_eq!(bluetooth_refuses(&encoded(|b| WaitUnlocked { name: "bluetooth.bonds" }.encode(b))), None);
+    assert_eq!(bluetooth_refuses(&encoded(|b| WaitUnlocked { name: "" }.encode(b))), None);
+    // Not a request at all.
+    assert!(bluetooth_refuses(&[]).is_some());
+    assert!(bluetooth_refuses(&[0xEE, 1, 2]).is_some());
+}
+
+#[test]
+fn a_key_had_on_keyring_bluetooth_seals_and_unseals_alone() {
+    let allowed = ["Seal", "Unseal", "Describe"];
+    for (what, message) in every_request() {
+        let refused = bluetooth_key_refuses(&message);
+        assert_eq!(refused.is_none(), allowed.contains(&what), "{what}");
+        if !allowed.contains(&what) {
+            assert_eq!(refused, Some(&b"a key had on keyring.bluetooth seals and unseals alone"[..]), "{what}");
+        }
+    }
+    // Derive and Sign above, by name: refused.
+    for what in ["Derive", "Sign", "SignBlock", "SignMemory", "Public"] {
+        let (_, message) = every_request().into_iter().find(|(w, _)| *w == what).unwrap();
+        assert!(bluetooth_key_refuses(&message).is_some(), "{what}");
+    }
+    assert!(bluetooth_key_refuses(&[]).is_some());
+}

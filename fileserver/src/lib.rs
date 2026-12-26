@@ -360,7 +360,9 @@ pub mod protocol {
     pub const LINK: u8 = LONG + 24;
     /// The file the path names, from `number` (an offset, a multiple of
     /// MAP_ALIGN) for the length the data says (u64 LE, 1 to MAP_MAX), as
-    /// a sealed memory object (J79): the reply's handle, which may be
+    /// a sealed memory object (J79). The data may say a second u64 LE
+    /// after the length: MAP_PROGRAM, or 0 (k212-images-2). The reply's
+    /// handle may be
     /// mapped - read-only, or copy-on-write - and not changed. Bytes past
     /// the file's end are zeros. The service keeps it while it can, and
     /// gives the same object to everyone who asks for the same bytes of
@@ -377,6 +379,13 @@ pub mod protocol {
     /// The most one MAP gives: as READ_INTO_MAX, the most the service
     /// reads before it answers anyone else.
     pub const MAP_MAX: u64 = READ_INTO_MAX as u64;
+    /// MAP's flag (the data's second u64): the bytes are a program's image
+    /// to be started (k212-images-2, K212), not a file mapped - counted in
+    /// a room of the service's that only images may use (serve.rs,
+    /// PROGRAM_BUDGET), so many long-running programs do not leave every
+    /// mmap Busy, nor fill the room mmaps use. A program may take the
+    /// mmaps' room too, as before. Any other bit set is BadRequest.
+    pub const MAP_PROGRAM: u64 = 1;
     /// The attributes of the file the path names (J111): small named,
     /// typed values kept with it. Payload: for each, by name, its name
     /// (u8 length, then the bytes), its type (u32 LE, four letters, as

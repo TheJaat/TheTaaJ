@@ -119,6 +119,9 @@ pub const FACTS: &[&str] = &[
     "card2",
     // Virtio keyboards or pointers.
     "inputs",
+    // An I2C controller a laptop's touchpad may be on: Intel's Serial IO
+    // (i2c-hid-1, K220).
+    "i2c",
     // A PS/2 keyboard (the PC).
     "ps2",
     // A way to switch the machine off.
@@ -141,6 +144,10 @@ pub const FACTS: &[&str] = &[
     // station with its simulated card and access point (wlan.service).
     // A test's word: no card's driver exists yet.
     "wifisim",
+    // The kernel's command line says `btsim` (bt-sim-1): btsim, a
+    // simulated Bluetooth radio with two LE keyboards, is btd's in
+    // usbbt's place. A test's word: QEMU has no Bluetooth device.
+    "btsim",
 ];
 
 /// Rights a copy can be passed on with: whoever holds it may give it

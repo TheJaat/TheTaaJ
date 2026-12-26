@@ -29,7 +29,9 @@ tpm2 = { path = "../tpm2" }
 pkg = { path = "../pkg", features = ["audited"] }
 # Pictures: the image viewer and the file manager (K121, K122).
 image = { path = "../image" }
-console = { path = "../console" }
+# With its "deep" history (k270-more-1): the terminal's scrollback past
+# what init keeps, on its heap.
+console = { path = "../console", features = ["deep"] }
 # The voice: text to speech, for the screen reader (K127).
 speech = { path = "../speech" }
 # The software rasteriser (K230), for gldemo.
@@ -77,7 +79,10 @@ edid = { path = "../edid" }
 ahci = { path = "../ahci" }
 nvme = { path = "../nvme" }
 sdhci = { path = "../sdhci" }
-bluetooth = { path = "../bluetooth" }
+# The simulated radio and keyboards are btsim's (bt-sim-1; started only
+# with the kernel's `btsim` word): no other program calls it, so none
+# links it.
+bluetooth = { path = "../bluetooth", features = ["sim"] }
 # Wi-Fi above the card (K218): the station, and the simulated access
 # point the `wlan` program drives until a card's driver exists
 # (k218-sim-1; started only with the kernel's `wifisim` word).
@@ -86,6 +91,8 @@ e1000 = { path = "../e1000" }
 rtl8168 = { path = "../rtl8168" }
 hda = { path = "../hda" }
 vsound = { path = "../vsound" }
+# swapd's bookkeeping for pages given back on a full disk (K288).
+swapkeep = { path = "../swapkeep" }
 usb = { path = "../usb" }
 # HID report descriptors, for USB devices beyond the boot protocol.
 hid = { path = "../hid" }

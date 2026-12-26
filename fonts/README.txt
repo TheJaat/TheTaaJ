@@ -63,3 +63,31 @@ so that the kernel's image does not carry them. One file a script:
                               applies (checked against HarfBuzz:
                               tools/shaping-reference.py,
                               ttf/tests/shaping.txt).
+
+The proportional families (k235-fonts-2) - fonts/sans/*.ttf and
+fonts/serif/*.ttf, 3.4 MB, put by tools/put-fonts.sh in /fonts/sans and
+/fonts/serif (directories of their own: the terminal and the toolkit
+look only at /fonts' own files). For programs that ask for a family:
+NetSurf's sans-serif and serif (libc's taaj_fonts_load_family). Whole
+and unchanged, not cut by make-fonts.py: copied from Ubuntu's
+fonts-dejavu-core and fonts-dejavu-extra 2.37-8build1
+(/usr/share/fonts/truetype/dejavu), each file's MD5 the one the
+package's own list (dpkg's md5sums) gives. Licence: LICENSE-DejaVu.txt
+(Bitstream Vera, and Arev for DejaVu Sans's glyphs from it), put in each
+directory with them. Their SHA-256:
+
+  sans/DejaVuSans.ttf             759720 bytes, from fonts-dejavu-core
+      b4c632e3cdf9acc7f28758fb5a323c8524d7fc6660d46904d9b6cbe2809c419c
+  sans/DejaVuSans-Bold.ttf        708920 bytes, from fonts-dejavu-core
+      e1d733afbbfce842a1b43dced0c9885a76a4e67290dc7e690c4e9b76ebfc7d23
+  sans/DejaVuSans-Oblique.ttf     637648 bytes, from fonts-dejavu-extra
+      e6bb3d31b3afd8070753da4bac76ac6f97d99743d0bf070d7fe01336a1f1ae42
+  sans/DejaVuSans-BoldOblique.ttf 645600 bytes, from fonts-dejavu-extra
+      db536b2436d5823489aec205adfaee70629633dbe6c5c2d135ac6934e522e905
+  serif/DejaVuSerif.ttf           380660 bytes, from fonts-dejavu-core
+      a52c2a69dfc93d0b511b98c1019a57eb3d6a62d328bdf1387f00851b02e3a315
+  serif/DejaVuSerif-Bold.ttf      356668 bytes, from fonts-dejavu-core
+      3f704f75238454f68a8202e5098cb0687887480dd63d3dc20b34bdbdfa9d9f3f
+
+DejaVu Serif's italic faces are left out (they are fonts-dejavu-extra's
+too, 0.7 MB): its italic is made from the regular and bold faces.

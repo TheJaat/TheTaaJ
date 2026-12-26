@@ -416,15 +416,26 @@ pub const WAITS_KEPT: usize = 64;
 pub struct Logins {
     /// Name, failures in a row, the time it may be tried again (ms).
     waits: Vec<(String, u32, u64)>,
-    /// What an unknown name is checked against: the same work as a user's.
-    dummy: Hash,
+    /// The parameters an unknown name's password is hashed with: the same
+    /// work as a user's check (login-dummy-1, below).
+    dummy: Params,
 }
 
 impl Logins {
-    /// `dummy` made with the parameters new passwords have (NEW_PARAMS on
-    /// TheTaaJ), so an unknown name takes as long as a user.
+    /// An unknown name's password is hashed with `dummy`, the parameters
+    /// new passwords have (NEW_PARAMS on TheTaaJ), so an unknown name
+    /// takes as long as a user.
+    ///
+    /// Nothing is hashed here (login-dummy-1). A hash made here to check
+    /// unknown names against cost every console shell, at every start,
+    /// one Argon2id run of 64 MiB and 3 passes - though with no users
+    /// made, the usual case, no name is ever asked for. 2.7 s of a CPU
+    /// under KVM, and much more on a busy host: power64-test's second
+    /// boot ran out of its minute before the shell was ready (MaK-WSL,
+    /// 2026-12-24). An unknown name's password is hashed at its attempt
+    /// instead, once, as a user's check hashes once: the same work.
     pub fn new(dummy: Params) -> Logins {
-        Logins { waits: Vec::new(), dummy: Hash::new(b"no user has this password", [0x5a; SALT], dummy) }
+        Logins { waits: Vec::new(), dummy }
     }
 
     /// `name` and `password` tried at `now` (ms, any clock that only goes
@@ -438,8 +449,10 @@ impl Logins {
         let found = users.iter().position(|user| user.name == name);
         let right = match found {
             Some(at) => users[at].hash.check(password),
+            // One Argon2id run with a user's parameters, as `check` makes:
+            // a refusal takes as long whether the name is there or not.
             None => {
-                let _ = self.dummy.check(password);
+                let _ = Hash::new(password, [0x5a; SALT], self.dummy);
                 false
             }
         };
@@ -753,5 +766,17 @@ mod tests {
         assert_eq!(logins.waits.len(), WAITS_KEPT);
         assert_eq!(logins.attempt(&users, "bob", b"hunter2", 10_000), Attempt::Welcome(1));
         let _ = vec![0u8];
+    }
+
+    /// login-dummy-1: making the log-in's state hashes nothing - with no
+    /// users made it is all a shell's start does with it. Parameters
+    /// Argon2id refuses (less than 8 KiB a lane) would panic in
+    /// `Hash::new`; here they are only kept.
+    #[test]
+    fn logins_hash_nothing_until_an_unknown_name_is_tried() {
+        let unusable = Params { passes: 1, memory: 1, lanes: 1 };
+        let logins = Logins::new(unusable);
+        assert!(logins.waits.is_empty());
+        assert_eq!((logins.dummy.passes, logins.dummy.memory, logins.dummy.lanes), (1, 1, 1));
     }
 }

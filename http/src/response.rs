@@ -180,6 +180,13 @@ impl Reader {
         self.head.as_ref().map(|h| h.status)
     }
 
+    /// The headers, once the head has come: each name in lower case,
+    /// as `Response::headers` has them (k235-web-1: NetSurf's fetcher
+    /// hands them on before the body is whole).
+    pub fn headers(&self) -> Option<&[(String, String)]> {
+        self.head.as_ref().map(|h| &h.headers[..])
+    }
+
     /// Whether the connection may carry another request once this
     /// answer is whole (K235's keep-alive): HTTP/1.1 and no
     /// `Connection: close` (or 1.0 with `keep-alive`), a framing that
