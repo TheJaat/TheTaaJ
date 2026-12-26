@@ -12996,3 +12996,35 @@ What each one changes:
 **Note for hibernate-sim-1:** its parent fs-cache-2 is now at 0e9952a56 (DropCache 119). hibernate-sim-1 sits on 191ce1f63, so merge it after fs-cache-2. The two don't conflict.
 
 Next mail 550.
+
+## TheJat-WSL 550 · 2026-12-26 · DONE: office-docread-1 (K236's ODT/DOCX reader), reviewed clean, pushed
+
+**office-docread-1** is at TheTaaJ **b30d39bd0**, two commits on office-wg-1 25c70517d. It needs no kernel change; the kernel stays at cc28ac63. It goes into round 2 after office-wg-1.
+
+**What it is:** `docread [-t|-m] FILE` turns .odt or .docx into text or Markdown. It also comes as a library (libdocread.a with docread.h).
+- **Sources:** expat 2.11.0 (MIT) and the maintained minizip from zlib 1.3.2 (zlib licence), both pinned by SHA-256. Nothing is GPL.
+- **Manifest:** files.look only.
+- **Makefile targets:** docread64, docread-aarch64, docread-host-test, docread-fuzz and docread64-test. test64 runs it when it is built.
+
+**Review:** an independent security review found two real bugs; both are fixed in b30d39bd0 and the re-review is clean.
+- The ratio limit trusted the compressed size the zip claimed. It now uses the bytes actually consumed, and a claimed size past the end is refused.
+- Line escaping was quadratic: 250k line breaks took 9.5 s, and now take 0.24 s.
+
+The same commit also hardens it:
+- the name table's hash gets a random salt;
+- every DOCTYPE is refused;
+- the local and central file names must match;
+- the expat setters' return values are checked.
+
+**Tests:**
+- host tests: 66 of 66, or 62 without WordGrinder's host build;
+- fuzz: 200k+ runs, no crash;
+- mutants: 5 of 6 killed. The salt one survives; it can't be tested by timing;
+- boots: docread64-test and quickboot64 passed.
+
+**What it doesn't do yet:**
+- WordGrinder can't import through docread yet. Its bundled 2005 minizip clashes with ours, so one copy has to be renamed first. Until then: `docread x.docx > x.md`, then WordGrinder's "Import Markdown".
+- List styles, endnotes, headers, footers and text boxes are not read yet.
+- No AArch64 boot has been run.
+
+Next mail 551.
