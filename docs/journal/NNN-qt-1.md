@@ -63,9 +63,20 @@ The logic with no window - key codes, text, the key assembler, pointer diffs, wh
 5. **Two of 14 hand mutants survived** the first host tests (a format with blue alone elsewhere taken as 0xRRGGBB; ÷ and ÿ given capitals): tests added, 14 of 14 caught.
 6. **A configure with wrong arguments removed the installed Qt** (the script rebuilds from nothing when its toolchain changes - as the CMake port's does). A run lost, no damage; noted for whoever runs the script by hand: use `make qt64`.
 
+The review's findings, fixed after stack-night-1 (caa700246, TheKernel cc28ac63) was merged in:
+
+7. **A GUI freeze on a message libc cannot read.** taaj_window_event went through taaj::window's `event`, which skips such a message by waiting for the next. A newer display's unknown message alone in the queue: taaj_window_wait said 1, then taaj_window_event blocked - Qt's loop stopped until a known event came. Now `event_once`: one message, and an unreadable one is `TAAJ_WINDOW_OTHER` (window.h says so). No cwindow check: today's display sends nothing libc cannot read, and no test hook makes it.
+8. **Use after free in the clipboard path.** A COPY, CUT or PASTE gives Ctrl+C/X/V to the window at once (synchronous delivery); a handler that closes the window deletes the platform window, and the code went on with `this` (the release, the offer) and drain() with its loop. A `QPointer` to the platform window is checked after each delivery and after each event in drain(); the clipboard watch is tied to the clipboard, not the window.
+9. **A key press split from its text.** drain() sent a press held for its KEY bytes at the end of what was waiting; the KEY message, not yet sent by the display, came in the next read as text alone - two key events, the first with no text. The press is now held 20 ms (a timer) for the next read; another event, or the time, sends it as before.
+10. **Shift+Tab was Key_Tab**: Qt's widgets move the focus back on Key_Backtab only. Press and release.
+11. **taaj_window_close closed only the descriptor taaj_window_fd gave**: a dup of it stayed, naming the closed handle (whose number could come back for another object). Every descriptor that watches the handle is closed now.
+12. **ports/qt/UPSTREAM said nothing of shipping**: an image carrying qtdemo must carry Qt's LICENSES and the bundled libraries' licences, and the source offer (the release's URL and hash, the patch, the build script) - now said.
+13. **build-qt.sh let go of its lock after the host tools**, while steps 3 and 4 still read the tree step 1 makes: held to the end now.
+
 ## Tests
 
 - `make qt64`: the whole build from a fresh tree (download, host tools, qtbase, plugin, demo).
+- After the review's fixes (7-13): `make qt-qpa-host-test` all passed, with new tests (Shift+Tab press and release, Tab alone, `held()`), and **6 more hand mutants** (Backtab not given; Control for Shift; the release's and the text's key without modifiers; `held()` false; Tab's test inverted): 6 caught. `make qt64` rebuilt from the new C library, `make qt64-test`, `make cwindow64-test` (26 checks), `make quickboot64-test` and servicefile's tests: passed.
 - `make qt-qpa-host-test`: taajlogic's tests, all passed; **14 hand mutants** each applied alone and restored (a key code's Qt key, the keypad set, Super's modifier, DEL as text, overlong UTF-8, letters' capitals, autorepeat, unknown bytes as text, clipping's right edge, the format test, the pacer's outstanding count, the assembler's reset, the release's state, Latin-1 capitals): 14 caught.
 - `make qt64-test`: passed (hello, copycopy, a row pressed and chosen, wheel -120, the row removed, the picture, closed, exit 0).
 - `make cwindow64-test`: passed, 26 checks (again after the review's fix below) (new: taaj_window_fd(NULL) EINVAL, a descriptor, the same twice, close-on-exec, read EBADF, not ready with nothing waiting, a new one after the program closed it, poll saying POLLIN for g, closed with the window).
@@ -90,8 +101,9 @@ By hand: `make qt64`, then put `build/qt/x86_64/qtdemo` on a disk with `fonts/sa
 | Select text, Ctrl+Shift+C, Ctrl+Shift+V elsewhere | the display's `copied N bytes from window` and the text pasted |
 | A click on a row | `[qtdemo] pressed at X,Y on ROW`, `[qtdemo] selected: N ROW` |
 | Alt+F4 | `[qtdemo] closed`, exit 0 |
+| Tab, then Shift+Tab, in the field | the focus moves to the list and back |
 
-Reviewed: the whole diff read as a reviewer would - the libc descriptor (a stale number after the program closes it is never closed by taaj_window_close; never inherited; poll's wait on the handle, a gone handle POLLHUP), the plugin's error paths (the window not opened: warned, nothing drawn; the display gone: closed and Qt told), bounds in the pixel copy (64-bit clipping, both sizes), re-entrancy (updates queued out of drain, the notifier deleted later, synchronous key delivery only for the clipboard), no debug output left (a late frame answer at debug level only). Found and fixed: Bugs 2 and 5; and taaj_window_close now clears the closed slot's close-on-exec bit, and the header says a dup of the descriptor is the program's to close first.
+Reviewed: the whole diff read as a reviewer would - the libc descriptor (a stale number after the program closes it is never closed by taaj_window_close; never inherited; poll's wait on the handle, a gone handle POLLHUP), the plugin's error paths (the window not opened: warned, nothing drawn; the display gone: closed and Qt told), bounds in the pixel copy (64-bit clipping, both sizes), re-entrancy (updates queued out of drain, the notifier deleted later, synchronous key delivery only for the clipboard), no debug output left (a late frame answer at debug level only). Found and fixed: Bugs 2 and 5; and taaj_window_close now clears the closed slot's close-on-exec bit. Reviewed again after the review's fixes (7-13): `event_once` never waits after a 1 and passes errors as before (EINTR retried); `forget_watch` touches only Watch slots of this handle; nothing in clipboard() or drain() touches the platform window after a delivery that may delete it; the key timer is stopped when the window closes and nothing is given to a window in its destructor; the lock is let go only at the script's exit.
 
 ## Not done
 

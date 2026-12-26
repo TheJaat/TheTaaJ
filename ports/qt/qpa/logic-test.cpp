@@ -110,6 +110,33 @@ static void assembler()
     CHECK(out.size() == 1 && out[0].press && out[0].key == Qt::Key_Left);
     CHECK(k.flush().empty());
 
+    // Shift+Tab is Backtab, on the press (Tab makes no text) and the
+    // release; Tab alone stays Tab.
+    k.keycode(15, true, SHIFT);
+    out = bytesOf(k, "\t");
+    CHECK(out.size() == 1 && out[0].press && out[0].key == Qt::Key_Backtab && out[0].text.empty());
+    out = k.keycode(15, false, SHIFT);
+    CHECK(out.size() == 1 && !out[0].press && out[0].key == Qt::Key_Backtab);
+    k.keycode(15, true, 0);
+    out = k.flush();
+    CHECK(out.size() == 1 && out[0].key == Qt::Key_Tab);
+    out = k.keycode(15, false, 0);
+    CHECK(out.size() == 1 && out[0].key == Qt::Key_Tab);
+    CHECK(keyFor(15, "", Qt::ShiftModifier) == Qt::Key_Backtab);
+    CHECK(keyFor(30, "A", Qt::ShiftModifier) == Qt::Key_A);
+
+    // held(): a press waiting for its text, and nothing after it goes.
+    CHECK(!k.held());
+    k.keycode(30, true, 0);
+    CHECK(k.held());
+    out = bytesOf(k, "a");
+    CHECK(!k.held() && out.size() == 1 && out[0].text == "a");
+    k.keycode(30, false, 0);
+    k.keycode(30, true, 0);
+    out = k.flush();
+    CHECK(!k.held() && out.size() == 1 && out[0].text.empty());
+    k.keycode(30, false, 0);
+
     // Text with no key: an input method's.
     out = bytesOf(k, "\xe6\x97\xa5");
     CHECK(out.size() == 2 && out[0].press && !out[1].press && out[0].text == "\xe6\x97\xa5"

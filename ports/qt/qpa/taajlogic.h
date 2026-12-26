@@ -47,6 +47,10 @@ std::string text(const uint8_t *bytes, size_t length);
 // what the code names; Key_unknown if neither knows.
 int keyFor(uint16_t code, const std::string &text);
 
+// As keyFor, for a key with `mods` held: Shift+Tab is Key_Backtab, as
+// Qt's widgets want it (the focus moved back).
+int keyFor(uint16_t code, const std::string &text, Qt::KeyboardModifiers mods);
+
 // One key event for Qt.
 struct KeyEvent {
     bool press;
@@ -61,8 +65,9 @@ struct KeyEvent {
 // modifiers after it) and then, if it makes any, KEY (the bytes a
 // terminal sends). Qt wants one press carrying its text. A KEYCODE down
 // is held until the next event: KEY bytes then are its text; anything
-// else (another code, a pointer event, the end of what is waiting) sends
-// it with none. KEY bytes with no press held - an input method's text -
+// else (another code, a pointer event, a short time with nothing more)
+// sends it with none - not the end of what is waiting alone: the KEY
+// may not have been sent yet. KEY bytes with no press held - an input method's text -
 // are a press and a release of Key_unknown with that text, which a text
 // field inserts as it would a typed key.
 class KeyAssembler {
@@ -71,8 +76,11 @@ public:
     std::vector<KeyEvent> keycode(uint16_t code, bool down, uint8_t bits);
     // A KEY event's bytes.
     std::vector<KeyEvent> bytes(const uint8_t *bytes, size_t length);
-    // Any other event, or nothing more waiting: the press held goes.
+    // Any other event, or the KEY bytes not come in time (the window's
+    // short timer, after the end of what is waiting): the press held goes.
     std::vector<KeyEvent> flush();
+    // A press is held for its KEY bytes.
+    bool held() const { return held_; }
     // Focus lost: keys down are let go by the display without telling
     // this window; forget them, so the next down is not a repeat.
     void reset();

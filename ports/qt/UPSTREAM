@@ -56,3 +56,20 @@ user's choice), the LGPL asks that its users can relink the program with
 a changed Qt: the program's objects (or its source) must be offered with
 it. qtdemo's source is here; a shared Qt (K216's shared libraries) is the
 later step that makes this simpler.
+
+Shipping. An image (or any copy given to others) that carries qtdemo, or
+any program linked with this Qt, carries with it:
+
+  - Qt's licences: the release's LICENSES/ directory (LGPL-3.0-only,
+    GPL-2.0-only, GPL-3.0-only and the others its files name) and each
+    bundled library's LICENSE files under src/3rdparty/ (FreeType,
+    HarfBuzz, libpng, PCRE2, zlib), with a line saying the program uses
+    Qt under the LGPL version 3;
+  - the source offer: the release's URL and SHA-256 above, this
+    directory's qtbase-taaj.patch (TheTaaJ's whole change to it) and
+    tools/build-qt.sh (how it is built), or a written offer, good for
+    three years, to give them; and the program's own source (here) or
+    objects, so it can be relinked with a changed Qt.
+
+Today qtdemo is built (make qt64) and booted in make qt64-test only; it
+is in no image given to anyone, and these go in with the first that is.

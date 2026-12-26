@@ -106,6 +106,10 @@ private:
     // An update held for a frame's answer is given anyway after this
     // long: an answer lost must not stop the window drawing.
     QTimer m_answerLate;
+    // A key press held for its KEY bytes is given without text after
+    // this long (taajlogic::KeyAssembler): the display sends the two as
+    // two messages, which may come in two reads.
+    QTimer m_keyLate;
 };
 
 class QTaajBackingStore : public QPlatformBackingStore

@@ -102,6 +102,9 @@ mkdir -p "$ROOT/host-tools" "$OUT"
 OUT=$(cd "$OUT" && pwd)
 TOP=$(dirname "$OUT")
 SRC=$TOP/qtbase-$VERSION
+# One build at a time, from the download to the last step: steps 3 and 4
+# read the tree step 1 makes (and the port's files), which another build
+# of the same tree would unpack again under them. Let go at the exit.
 exec 9> "$TARBALL.lock"
 flock 9
 if [ ! -f "$TARBALL" ]; then
@@ -161,7 +164,6 @@ if [ ! -x "$HOST/libexec/moc" ] || [ "$(cat "$HOST/.taaj-version" 2>/dev/null)" 
     echo "$VERSION" > "$HOST/.taaj-version"
     rm -rf "$TOP/host-build"
 fi
-exec 9>&-
 
 # 3. qtbase for TheTaaJ.
 {

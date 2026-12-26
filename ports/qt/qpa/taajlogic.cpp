@@ -146,6 +146,14 @@ int keyFor(uint16_t code, const std::string &text)
     return key ? key : static_cast<int>(Qt::Key_unknown);
 }
 
+int keyFor(uint16_t code, const std::string &text, Qt::KeyboardModifiers mods)
+{
+    int key = keyFor(code, text);
+    if (key == Qt::Key_Tab && (mods & Qt::ShiftModifier))
+        return Qt::Key_Backtab;
+    return key;
+}
+
 std::vector<KeyEvent> KeyAssembler::keycode(uint16_t code, bool down, uint8_t bits)
 {
     std::vector<KeyEvent> out = flush();
@@ -162,8 +170,8 @@ std::vector<KeyEvent> KeyAssembler::keycode(uint16_t code, bool down, uint8_t bi
         // see pressed.
         if (known)
             down_[code] = false;
-        int key = qtKey(code);
-        out.push_back(KeyEvent{false, key ? key : static_cast<int>(Qt::Key_unknown), modifiers(bits, code), std::string(), false, code});
+        const Qt::KeyboardModifiers mods = modifiers(bits, code);
+        out.push_back(KeyEvent{false, keyFor(code, std::string(), mods), mods, std::string(), false, code});
     }
     return out;
 }
@@ -175,7 +183,7 @@ std::vector<KeyEvent> KeyAssembler::bytes(const uint8_t *bytes, size_t length)
     if (held_) {
         held_ = false;
         pending_.text = t;
-        pending_.key = keyFor(pending_.code, t);
+        pending_.key = keyFor(pending_.code, t, pending_.modifiers);
         out.push_back(pending_);
         return out;
     }
@@ -191,7 +199,7 @@ std::vector<KeyEvent> KeyAssembler::flush()
     std::vector<KeyEvent> out;
     if (held_) {
         held_ = false;
-        pending_.key = keyFor(pending_.code, std::string());
+        pending_.key = keyFor(pending_.code, std::string(), pending_.modifiers);
         out.push_back(pending_);
     }
     return out;

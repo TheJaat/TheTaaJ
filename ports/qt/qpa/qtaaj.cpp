@@ -5,6 +5,7 @@
 #include <QtCore/QDir>
 #include <QtCore/QFile>
 #include <QtCore/QFileInfo>
+#include <QtCore/QPointer>
 #include <QtCore/QSocketNotifier>
 #include <QtCore/qloggingcategory.h>
 #include <QtGui/QClipboard>
@@ -71,6 +72,9 @@ QTaajWindow::QTaajWindow(QWindow *window)
         m_pacer.reset();
         deliverUpdateRequest();
     });
+    m_keyLate.setSingleShot(true);
+    m_keyLate.setInterval(20);
+    QObject::connect(&m_keyLate, &QTimer::timeout, this, [this] { keys(m_keys.flush()); });
 }
 
 QTaajWindow::~QTaajWindow()
@@ -128,6 +132,9 @@ void QTaajWindow::closeWindow()
     m_exposed = false;
     m_answerLate.stop();
     m_pacer.reset();
+    // A press held for its text goes with the window (closeWindow may
+    // run in the destructor: nothing more is given to a window going).
+    m_keyLate.stop();
     m_keys.reset();
     m_buttons = 0;
     m_modifiers = 0;
@@ -213,6 +220,9 @@ void QTaajWindow::show(const QImage &image, const QRegion &region)
 
 void QTaajWindow::drain()
 {
+    // An event handled may close the window and delete this (a copy's
+    // Ctrl+C, given at once, whose handler deletes the window).
+    const QPointer<QTaajWindow> self(this);
     while (m_window) {
         int waiting = taaj_window_wait(m_window, 0);
         if (waiting == 0)
@@ -226,8 +236,15 @@ void QTaajWindow::drain()
             return;
         }
         handle(event);
+        if (!self)
+            return;
     }
-    keys(m_keys.flush());
+    // A press held waits a little for its KEY bytes, which the display
+    // sends as a second message: given by the timer if they do not come.
+    if (m_keys.held())
+        m_keyLate.start();
+    else
+        m_keyLate.stop();
 }
 
 void QTaajWindow::handle(const struct taaj_window_event &event)
@@ -330,11 +347,17 @@ void QTaajWindow::clipboard(int kind, uint32_t length)
     QClipboard *board = QGuiApplication::clipboard();
     if (!board || !m_window)
         return;
-    auto press = [this](int key) {
+    // Given at once: a handler may close and delete the window, and this
+    // with it - nothing of this is touched after unless `self` says it
+    // is still there.
+    const QPointer<QTaajWindow> self(this);
+    QWindow *const target = window();
+    auto press = [&self, target](int key) {
         QWindowSystemInterface::handleKeyEvent<QWindowSystemInterface::SynchronousDelivery>(
-            window(), QEvent::KeyPress, key, Qt::ControlModifier);
-        QWindowSystemInterface::handleKeyEvent<QWindowSystemInterface::SynchronousDelivery>(
-            window(), QEvent::KeyRelease, key, Qt::ControlModifier);
+            target, QEvent::KeyPress, key, Qt::ControlModifier);
+        if (self)
+            QWindowSystemInterface::handleKeyEvent<QWindowSystemInterface::SynchronousDelivery>(
+                target, QEvent::KeyRelease, key, Qt::ControlModifier);
     };
     if (kind == TAAJ_WINDOW_PASTE) {
         QByteArray text(qsizetype(qMin<uint32_t>(length, TAAJ_WINDOW_CLIPBOARD_MAX)), '\0');
@@ -347,12 +370,13 @@ void QTaajWindow::clipboard(int kind, uint32_t length)
         return;
     }
     bool changed = false;
-    QMetaObject::Connection watch = QObject::connect(board, &QClipboard::dataChanged, this, [&changed] { changed = true; });
+    QMetaObject::Connection watch = QObject::connect(board, &QClipboard::dataChanged, board, [&changed] { changed = true; });
     press(kind == TAAJ_WINDOW_CUT ? Qt::Key_X : Qt::Key_C);
     QObject::disconnect(watch);
     // Nothing selected, nothing copied: not answered, as the protocol
-    // says ("or not at all if nothing is selected").
-    if (!changed || !m_window)
+    // says ("or not at all if nothing is selected"); the window gone:
+    // no one to answer.
+    if (!changed || !self || !m_window)
         return;
     const QByteArray text = board->text().toUtf8();
     if (taaj_window_clipboard_offer(m_window, TAAJ_WINDOW_TEXT, text.constData(), size_t(text.size())) < 0)
