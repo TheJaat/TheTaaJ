@@ -4,7 +4,7 @@ crates.io serves its sparse index and crates (K261, k261-tls-1): what
 tools/cargo-https-test.sh's cargo fetches from, on the host or on
 TheTaaJ, without the internet.
 
-    usage: cargo-https-host.py PORTFILE LOG CERT KEY REGISTRY
+    usage: cargo-https-host.py PORTFILE LOG CERT KEY REGISTRY [GITROOT]
 
 REGISTRY is a local registry tools/cargo-mirror.py made (REGISTRY/index/
 and REGISTRY/NAME-VERSION.crate). Listens on 127.0.0.1 (QEMU's user
@@ -29,18 +29,24 @@ connections open as HTTP/1.1 does, as crates.io does. Runs until killed.
     /until-close, /cut-short  a body with no length, ended by closing the
                               connection: with close_notify first, or
                               without it
+    /git/REPO.git/...         with GITROOT (k261-rest-1): the bare
+                              repositories under it, by the host's own
+                              `git http-backend` (smart HTTP, fetching
+                              only) - cargo's git dependencies
 """
 
 import json
 import os
 import re
 import ssl
+import subprocess
 import sys
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 PORTFILE, LOG, CERT, KEY, REGISTRY = sys.argv[1:6]
+GITROOT = sys.argv[6] if len(sys.argv) > 6 else None
 lock = threading.Lock()
 port = 0
 
@@ -64,9 +70,53 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    def git(self):
+        """A request under /git/, answered by `git http-backend` (a CGI
+        program) over GITROOT; pushes are not served (http.receivepack
+        unset)."""
+        path, _, query = self.path[len("/git"):].partition("?")
+        length = int(self.headers.get("Content-Length") or 0)
+        body = self.rfile.read(length) if length else b""
+        env = {
+            "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+            "GIT_PROJECT_ROOT": GITROOT,
+            "GIT_HTTP_EXPORT_ALL": "1",
+            "REQUEST_METHOD": self.command,
+            "PATH_INFO": path,
+            "QUERY_STRING": query,
+            "CONTENT_TYPE": self.headers.get("Content-Type", ""),
+            "CONTENT_LENGTH": str(len(body)),
+            "REMOTE_ADDR": self.client_address[0],
+            "SERVER_PROTOCOL": "HTTP/1.1",
+            "GATEWAY_INTERFACE": "CGI/1.1",
+        }
+        if self.headers.get("Git-Protocol"):
+            env["GIT_PROTOCOL"] = self.headers["Git-Protocol"]
+        done = subprocess.run(["git", "http-backend"], input=body, env=env, capture_output=True)
+        head, sep, out = done.stdout.partition(b"\r\n\r\n")
+        if not sep:
+            head, sep, out = done.stdout.partition(b"\n\n")
+        status = 200
+        headers = []
+        for line in head.decode("latin-1").splitlines():
+            name, _, value = line.partition(":")
+            if name.lower() == "status":
+                status = int(value.split()[0])
+            elif name:
+                headers.append((name, value.strip()))
+        log(f"{self.command} {self.path} {self.headers.get('Host', '-')} {status}")
+        self.send_response(status)
+        for name, value in headers:
+            self.send_header(name, value)
+        self.send_header("Content-Length", str(len(out)))
+        self.end_headers()
+        self.wfile.write(out)
+
     def do_GET(self):
         self.connection.served = True
         path = self.path.split("?", 1)[0]
+        if GITROOT and path.startswith("/git/") and ".." not in path:
+            return self.git()
         try:
             if path == "/config.json":
                 # The downloads from static.NAME for an index at
@@ -118,6 +168,8 @@ class Handler(BaseHTTPRequestHandler):
         # /echo (tools/curl-taaj-tls-test.sh): the body's length and
         # sha256, so that a client's sending is checked too.
         self.connection.served = True
+        if GITROOT and self.path.startswith("/git/") and ".." not in self.path:
+            return self.git()
         import hashlib
         length = int(self.headers.get("Content-Length") or 0)
         if self.path == "/echo-slow":

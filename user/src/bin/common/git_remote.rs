@@ -83,14 +83,22 @@ pub fn main() -> i64 {
         eprintln!("git-remote-http: started without the file service (/etc/hosts, /etc/tls)");
         return 128;
     };
+    let environment = line.environment;
+    let network = match trusted(&files, &environment, &url) {
+        Ok(network) => network,
+        Err(why) => {
+            eprintln!("fatal: {url}: {why}");
+            return 128;
+        }
+    };
     let mut remote = Remote {
-        client: Client::new(Network::new(&files)),
+        client: Client::new(network),
         base: Address { secure: url.scheme == Scheme::Https, host: url.host.clone(), port: url.port, target: String::from(url.target.trim_end_matches('/')) },
         input: Input { stdin: taaj::input(), held: Vec::new() },
         user,
         password,
         login: None,
-        environment: line.environment,
+        environment,
     };
     loop {
         let Some(line) = remote.input.line() else { return 0 };
@@ -194,6 +202,91 @@ struct Login {
     origin: (bool, String, u16),
 }
 
+/// The connector, trusting what git's settings for `url` say
+/// (git_trust.rs): /etc/tls, or the file http.sslCAInfo or
+/// GIT_SSL_CAINFO names - read whole, or the helper stops; and never
+/// with checking turned off.
+fn trusted(files: &taaj::files::Files, environment: &[String], url: &Url) -> Result<Network, String> {
+    let mut network = Network::new(files);
+    // http.* for this address, as git's http.c reads them (exit 1: none).
+    let (code, config) = git(environment, &["config", "--get-urlmatch", "http", &format!("{url}")], "", CONFIG_MAX)?;
+    if code != 0 && code != 1 {
+        return Err(format!("git config --get-urlmatch ended with {code}: {}", config.trim()));
+    }
+    // All of it, or nothing decided on it: a line cut off could be the
+    // http.sslCAInfo that narrows what is trusted.
+    if config.len() >= CONFIG_MAX {
+        return Err(format!("git's http settings for this address are longer than {CONFIG_MAX} bytes"));
+    }
+    let config = if code == 0 { config } else { String::new() };
+    if let Some(file) = crate::git_trust::ca_file(&config, environment)? {
+        let mut bytes = Vec::new();
+        files.read(&file, |piece| bytes.extend_from_slice(piece)).map_err(|e| format!("{file}: cannot read it ({})", e.describe()))?;
+        let certificates = crate::git_trust::certificates(&bytes).map_err(|why| format!("{file}: {why}"))?;
+        network.trust_only(&file, certificates)?;
+    }
+    Ok(network)
+}
+
+/// The most of git's http settings read (`git config --get-urlmatch`).
+const CONFIG_MAX: usize = 64 << 10;
+
+/// `git ARGUMENTS`, started with git's `environment` and given `input`
+/// on its standard input: how it ended, and what it wrote (its errors
+/// with its output, the first `max` bytes).
+fn git(environment: &[String], arguments: &[&str], input: &str, max: usize) -> Result<(i64, String), String> {
+    let (ours_in, theirs_in) = taaj::channel_create().map_err(|_| "no channel")?;
+    let (theirs_out, ours_out) = match taaj::channel_create() {
+        Ok(pair) => pair,
+        Err(_) => {
+            let _ = taaj::close(ours_in);
+            let _ = taaj::close(theirs_in);
+            return Err(String::from("no channel"));
+        }
+    };
+    // Its errors come back with its output: said with ours if it fails.
+    let rights = abi::rights::SEND | abi::rights::DUPLICATE | abi::rights::TRANSFER;
+    let error = taaj::duplicate(theirs_out, rights).ok();
+    let given = taaj::start::Given { input: Some(theirs_in), output: Some(theirs_out), error, no_log: true, services: true, ..Default::default() };
+    // git's, but never a prompt on the terminal: its input here is
+    // this program's channel, not a keyboard. (libc's getpass reads
+    // the terminal since j65-tty-1, so a prompt fails at once rather
+    // than waiting on that channel for ever; and none is wanted.)
+    // The address's login, or a helper's, it is.
+    let mut environment: Vec<&str> = environment.iter().map(String::as_str).filter(|variable| !variable.starts_with("GIT_TERMINAL_PROMPT=")).collect();
+    environment.push("GIT_TERMINAL_PROMPT=0");
+    let process = match taaj::start::start_with_environment("git", arguments, &environment, given) {
+        Ok(process) => process,
+        Err(why) => {
+            let _ = taaj::close(ours_in);
+            let _ = taaj::close(ours_out);
+            return Err(format!("git could not be started: {why}"));
+        }
+    };
+    if !input.is_empty() {
+        let mut message = Vec::with_capacity(1 + input.len());
+        message.push(abi::stream::DATA);
+        message.extend_from_slice(input.as_bytes());
+        // Kept open until it is done: git credential's input ends at the
+        // blank line (git-credential(1)), and a reader that asks for
+        // input first takes an end it cannot ask on as the end of its
+        // input, before what is waiting is read.
+        let _ = taaj::send(ours_in, &message, &[]);
+    }
+    let mut said = Vec::new();
+    let mut piece = alloc::vec![0u8; abi::MESSAGE_MAX as usize];
+    while let Ok((n, _)) = taaj::receive(ours_out, &mut piece, &mut []) {
+        if n >= 1 && piece[0] == abi::stream::DATA && said.len() < max {
+            said.extend_from_slice(&piece[1..n.min(1 + max - said.len())]);
+        }
+    }
+    let _ = taaj::close(ours_out);
+    let _ = taaj::close(ours_in);
+    let code = taaj::wait_any(&[process]).map(|(_, code)| code).unwrap_or(-1);
+    let _ = taaj::close(process);
+    Ok((code, String::from_utf8_lossy(&said).into_owned()))
+}
+
 fn origin(address: &Address) -> (bool, String, u16) {
     (address.secure, address.host.to_ascii_lowercase(), address.port)
 }
@@ -250,59 +343,12 @@ impl Remote {
     /// `git credential OPERATION`, given `input`: what it wrote, if it
     /// ended well.
     fn credential(&self, operation: &str, input: &str) -> Result<String, String> {
-        let (ours_in, theirs_in) = taaj::channel_create().map_err(|_| "no channel")?;
-        let (theirs_out, ours_out) = match taaj::channel_create() {
-            Ok(pair) => pair,
-            Err(_) => {
-                let _ = taaj::close(ours_in);
-                let _ = taaj::close(theirs_in);
-                return Err(String::from("no channel"));
-            }
-        };
-        // Its errors come back with its output: said with ours if it fails.
-        let rights = abi::rights::SEND | abi::rights::DUPLICATE | abi::rights::TRANSFER;
-        let error = taaj::duplicate(theirs_out, rights).ok();
-        let given = taaj::start::Given { input: Some(theirs_in), output: Some(theirs_out), error, no_log: true, services: true, ..Default::default() };
-        // git's, but never a prompt on the terminal: its input here is
-        // this program's channel, not a keyboard. (libc's getpass reads
-        // the terminal since j65-tty-1, so a prompt fails at once rather
-        // than waiting on that channel for ever; and none is wanted.)
-        // The address's login, or a helper's, it is.
-        let mut environment: Vec<&str> = self.environment.iter().map(String::as_str).filter(|variable| !variable.starts_with("GIT_TERMINAL_PROMPT=")).collect();
-        environment.push("GIT_TERMINAL_PROMPT=0");
-        let process = match taaj::start::start_with_environment("git", &["credential", operation], &environment, given) {
-            Ok(process) => process,
-            Err(why) => {
-                let _ = taaj::close(ours_in);
-                let _ = taaj::close(ours_out);
-                return Err(format!("git could not be started: {why}"));
-            }
-        };
-        let mut message = Vec::with_capacity(1 + input.len());
-        message.push(abi::stream::DATA);
-        message.extend_from_slice(input.as_bytes());
-        // Kept open until it is done: its input ends at the blank line
-        // (git-credential(1)), and a reader that asks for input first
-        // takes an end it cannot ask on as the end of its input, before
-        // what is waiting is read.
-        let _ = taaj::send(ours_in, &message, &[]);
-        let mut said = Vec::new();
-        let mut piece = alloc::vec![0u8; abi::MESSAGE_MAX as usize];
-        while let Ok((n, _)) = taaj::receive(ours_out, &mut piece, &mut []) {
-            if n >= 1 && piece[0] == abi::stream::DATA && said.len() < SHOWN_MAX {
-                said.extend_from_slice(&piece[1..n]);
-            }
-        }
-        let _ = taaj::close(ours_out);
-        let _ = taaj::close(ours_in);
-        let code = taaj::wait_any(&[process]).map(|(_, code)| code).unwrap_or(-1);
-        let _ = taaj::close(process);
+        let (code, said) = git(&self.environment, &["credential", operation], input, SHOWN_MAX)?;
         if code != 0 {
-            let text = String::from_utf8_lossy(&said);
-            let last = text.lines().rev().find(|line| !line.trim().is_empty()).unwrap_or("").trim();
+            let last = said.lines().rev().find(|line| !line.trim().is_empty()).unwrap_or("").trim();
             return Err(if last.is_empty() { format!("git credential {operation} ended with {code}") } else { format!("git credential {operation} ended with {code}: {last}") });
         }
-        Ok(String::from_utf8_lossy(&said).into_owned())
+        Ok(said)
     }
 
     /// The server's first message for `service`: its advertisement,

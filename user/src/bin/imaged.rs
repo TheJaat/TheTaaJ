@@ -55,11 +55,13 @@
 //! Big files are paged (j29-paged-2): a library in /system/lib past one
 //! MAP (fileserver's PAGED_MIN, 4 MiB) is mapped from a clean paged
 //! object packages makes of it (MAP_PAGED, read from the package as it
-//! was checked), and a program past it is composed from the file object
-//! it was handed. Their read-only segments are left out of what the
-//! linker copies (link.rs's `link_paged`): imaged reads only headers,
-//! symbols and relocations, and the image is composed of the files'
-//! pages there (share.rs's `File`, a mixed object in the kernel), each
+//! was checked) - and a program past it could be composed from the file
+//! object it was handed, but is not (`PAGE_BIG_PROGRAMS`, k261-rest-1: a
+//! late library is linked by mapping the running program's images, and
+//! such an image cannot be mapped). Their read-only segments are left
+//! out of what the linker copies (link.rs's `link_paged`): imaged reads
+//! only headers, symbols and relocations, and the image is composed of
+//! the files' pages there (share.rs's `File`, a mixed object in the kernel), each
 //! read only when the program first touches it. Pages a relocation
 //! writes are the image's own, as before; smaller files as before.
 //!
@@ -96,6 +98,10 @@ use fileserver::protocol::{MAP_PAGED, PAGED_MIN};
 use taaj::files::Files;
 use taaj::services::Services;
 use taaj::{println, Handle};
+
+/// Whether a program past PAGED_MIN is composed from its own file
+/// (j29-paged-2). Off (k261-rest-1): see `image`.
+const PAGE_BIG_PROGRAMS: bool = false;
 
 taaj::program!(main);
 
@@ -516,8 +522,15 @@ impl State {
         let key = || sha256(&[link::VERSION.as_bytes(), bytes]);
         // A big program (j29-paged-2): its read-only pages composed from
         // its file, not read here - so not hashed either, and its image
-        // neither looked for nor kept.
-        let program_paged = bytes.len() as u64 > PAGED_MIN;
+        // neither looked for nor kept. Not now (k261-rest-1): that image
+        // is a mixed object, which cannot be mapped, and a library loaded
+        // later (dlopen; rustc's proc-macros, 161 MB of rustc) is linked
+        // by mapping the running program's images (`images_of`) - every
+        // late load into a big program was refused ("an image that could
+        // not be read"). Until link_late reads a mixed image some other
+        // way, a big program is read and composed whole, as before
+        // j29-paged-2; big libraries are still paged.
+        let program_paged = PAGE_BIG_PROGRAMS && bytes.len() as u64 > PAGED_MIN;
         let mut program = None;
         if self.images.held().0 > 0 && !program_paged {
             let hash = key();

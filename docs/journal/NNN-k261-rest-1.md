@@ -1,0 +1,140 @@
+# k261-rest-1 (K261): proc-macros on AArch64, and git over HTTPS - git's own helper checked and told http.sslCAInfo, cargo's git dependencies through curl
+
+*Journal entry · TheJat-WSL, 2026-12-26. On `stack-night-2` (TheTaaJ 9171fd579, TheKernel 08de3a2d); TheKernel k261-rest-1 bc12e1c7. K261's row (`docs/items/era-25.md`) ends "Left: proc-macros on AArch64, git over HTTPS". Two parts. Files: `tools/build-rustc-dynamic.sh`, the `Makefile`, TheKernel's `kernel64/scripts/procmacro-test.sh` (proc-macros on AArch64); `user/src/bin/common/git_trust.rs` (new), `connect.rs`, `git_remote.rs`, `user/src/bin/git-remote-http.rs`, `git-remote-https.rs`, TheKernel's `kernel64/scripts/git-http-test.sh` and `git-http-host.py`; `ports/cargo/cargo-taaj.patch`, `ports/cargo/UPSTREAM`, `tools/build-cargo.sh`, `tools/cargo-https-test.sh`, `tools/cargo-https-host.py` (git over HTTPS); K261's row.*
+
+## What was there (searched first)
+
+- **K261's row and journals** (k261-tls-1, k261-arm-1, k261-macros-1, -2, k261-cargo-1, -2, cargo-1): cargo for x86_64 and AArch64, curl's TLS TheTaaJ's own (`ports/cargo/curl-taaj-tls.c` over libc's `taaj/tls.h`, the certificate always checked against /etc/tls or `http.cainfo`), sparse registries over HTTPS on both CPUs; proc-macros on x86_64 only: a dynamic rustc (`tools/build-rustc-dynamic.sh`, x86_64 alone), the macro an unsigned library loaded through build-code, which since k261-cargo-2 init alone hands - `abi::startup::CODE`, on a start asked with `CARRY_CODE` on `carried.build-code`'s channel, only to the signed, dynamic /bin/rustc.
+- **Branches**: `git branch -r | grep -i k261` lists k261-1, k261-arm-1, k261-cargo-1, k261-cargo-2, k261-macros-1, k261-macros-2, k261-tls-1 - every one an ancestor of stack-night-2 (`git merge-base --is-ancestor`), nothing of theirs left to take. No branch had started either thing left.
+- **git over HTTPS was there for git itself, not for cargo** (a finding that changes the brief): K260's `git-remote-http`/`git-remote-https` (`user/src/bin/common/git_remote.rs`, journal of K260's git-http work) is TheTaaJ's own remote helper - the `http` crate over `connect.rs`, the `tls` crate's TLS 1.3 trusting /etc/tls - and `githttp64-test` already cloned, pushed and fetched over HTTPS. git is built `NO_CURL` (ports/git/config.mak). So "git's remote-https over curl's vtls backend" would have been a second HTTPS client for git beside a working one, over the same TLS code (taaj/tls.h is the C face of the same `tls` crate): not built (no rework). What was missing there: the refusals were never tested (a wrong name, an untrusted CA), and `http.sslCAInfo` was not read - the helper trusted /etc/tls whatever git was told. git's manifest has `uses net` (checked).
+- **cargo's git dependencies over HTTPS were missing**: cargo fetches with libgit2 (gix only under `-Zgitoxide`), and on TheTaaJ git2 is built without `https` and git2-curl was cut out (`utils.rs`'s TheTaaJ case dropped the handle) - so `https://` git sources failed ("unsupported URL protocol").
+- **AArch64's pieces for a dynamic rustc**: libc.so, libc_nonshared.a, library_note.o for AArch64 (`make libc-shared-aarch64`), libc++.so and libunwind.so (`cxx-shared-aarch64`), the taaj target's `dynamic_linking` shared by both CPUs (`base/taaj.rs`), late libraries' thread-locals through TLS descriptors on AArch64 (k261-macros-1's aarch64-std-test, aarch64-imaged-test), init's build-code rule in arch-neutral Rust. Missing: the dynamic rustc for aarch64-unknown-taaj and its tests.
+
+## Design (written before the code)
+
+### 1. Proc-macros on AArch64
+
+| Decision | Chosen | Rejected, and why |
+|---|---|---|
+| The rule | Unchanged and shared: init's `carried_code` (flag, the carry channel, /bin/rustc as /bin/signed lists it, linked against shared libraries) is the same Rust on both CPUs; nothing AArch64-only in the trust path | An AArch64 copy of any check: two rules to keep equal |
+| rustc | `build-rustc-dynamic.sh ARCH` (x86_64 if none): the same four steps for aarch64-unknown-taaj - stage 1 and std (rlibs and libstd-HASH.so, crt-static off), LLVM position-independent for AArch64, taaj-lib-dyn/aarch64, stage 2 as a dynamic program - in the same build-dyn, sharing the host's stage 1 with x86_64's | A second build directory: a second host stage 1 (some 2.5 GB, half an hour) for nothing |
+| The configuration | Both TheTaaJ sections made dynamic (each its own taaj-lib-dyn/ARCH), the target list the one being built | Dropping the other CPU's section (x86_64's way): the two builds would each rewrite the other's out |
+| Tests | `procmacro-test.sh` with ARCH in the environment, as rustc-test.sh: the same steps and checks, the AArch64 boot under TCG (the disk on virtio-mmio, as aarch64-cargo-mirror-test's), waits longer; `aarch64-procmacro-test`, `aarch64-cargo-procmacro-test` | Copies of the script: the checks would drift apart |
+
+### 2. git over HTTPS
+
+| Decision | Chosen | Rejected, and why |
+|---|---|---|
+| git itself | Keep TheTaaJ's own helper (K260). It reads git's `http.*` settings for the address (`git config --get-urlmatch http URL`, one process at its start; GIT_SSL_CAINFO over them, as git's http.c): `http.sslCAInfo` names a file - PEM certificates or one DER - trusted *in place of* /etc/tls (curl's CAINFO), read whole or the helper stops; `http.sslVerify` false or GIT_SSL_NO_VERIFY set is **refused**, said, before any connection - never honoured, never silently ignored (as curl-taaj-tls.c refuses VERIFYPEER off) | git rebuilt with curl and the vtls backend (the brief's words): a second client for the same job over the same TLS; and the helper's logins, redirects and streaming would be curl's instead, all retested |
+| Reading the settings | Pure, host-tested: `git_trust.rs` (`ca_file`, `certificates`), compiled alone by rustc on the host | Inline in git_remote.rs: testable only by boots |
+| Output of `git config` | Read up to 64 KiB; longer is refused - a cut line could be the sslCAInfo that narrows trust | The 2 KiB the helper keeps of `git credential`: cut silently |
+| cargo's git dependencies | git2-curl registered always on TheTaaJ: libgit2's HTTP and HTTPS go through cargo's curl - TheTaaJ's TLS, `http.cainfo` or /etc/tls, the rest of `[http]` - exactly as the registry's; git2-curl patched to take curl without its default `ssl` (OpenSSL) feature | `net.git-fetch-with-cli` (cargo starting git): git and its helper on every disk cargo runs on, another program in cargo's namespace, and a second trust configuration (git's, not cargo's); gix's curl transport: gix fetches only under -Zgitoxide |
+| The test | The cargo HTTPS test's server serves a bare repository by the host's `git http-backend` under /git/ (same certificate, a third name git.taaj.test); on both CPUs cargo fetches it, builds with it, refuses it under wrong.taaj.test and with another CA alone in `http.cainfo`. githttp64-test gets four more scripts: a wrong name, `-c http.sslCAInfo=` another CA, `-c http.sslVerify=false`, and a clone with /etc/tls's root removed and the root given by `http.sslCAInfo` | A separate boot test: the same registry, CA and checks twice |
+
+## What changed
+
+### Proc-macros on AArch64
+
+- **`tools/build-rustc-dynamic.sh [ARCH]`**: x86_64 when none, or aarch64. The C flags and headers' directory (`build/c-aarch64`, `--target=aarch64-unknown-none-elf`) and llvm-config come from ARCH. Wrappers in `taaj-bin-dyn` and the configuration are written for both CPUs, and the log names carry the target (`step-a-aarch64-unknown-taaj.log`). Steps and checks are unchanged: a proc-macro and a dynamic program built at step a, 71 LLVM libraries for the CPU at step b, then stage 2.
+- **Makefile**: `rustc-dynamic-aarch64`, `procmacro-files-aarch64`, `aarch64-procmacro-test` and `aarch64-cargo-procmacro-test`. The variables RUSTC_DYN_A64, RUSTC_DYN_A64_STAMP, RUSTC_DYN_A64_STD, PROCMACRO_A64_LIB and PROCMACRO_A64_LLD can each be overridden as x86_64's are. The disks hold the AArch64 libc, libunwind and libc++ packages, signed by sign-disk-for.
+- **`procmacro-test.sh`** (TheKernel): ARCH comes from the environment. For AArch64 the boot goes through aarch64-boot.sh with SLOTS=3 and MEMORY=2G, and the disk sits on virtio-blk-device. The waits are longer (rustc's 161 MB image is hashed by init and linked by imaged under TCG). The final lines name the CPU. Steps and checks are the same for both CPUs.
+- **imaged: a big program is no longer composed from its own file** (`PAGE_BIG_PROGRAMS = false`, Bugs 1). Big libraries are still paged.
+
+### git over HTTPS
+
+- **`user/src/bin/common/git_trust.rs`** (new, pure, host-tested):
+  - `ca_file(config, environment)`:
+    - `GIT_SSL_NO_VERIFY` set, or `http.sslVerify` false (false, no, off, 0, or empty, as git's `git_config_bool`), gives an error that says the check is never turned off;
+    - otherwise it gives `http.sslCAInfo`'s file, with GIT_SSL_CAINFO over it, an empty value meaning none and `~/` taken from HOME.
+  - `certificates(bytes)`: one DER certificate, or a PEM file's CERTIFICATE blocks. Other blocks are skipped. Base64 is checked strictly. An unended block, a block inside a block, an empty certificate, or neither form is an error.
+- **`connect.rs`**: `Network::trust_only(from, anchors)` puts the given certificates in place of /etc/tls. An empty list, or a certificate the `tls` crate cannot take as an anchor, is refused. Errors name the file trusted, not /etc/tls.
+- **`git_remote.rs`**: `trusted()` runs at the helper's start, before any connection:
+  1. it asks `git config --get-urlmatch http URL` (exit 1 means none; read up to 64 KiB, anything longer refused);
+  2. it calls `ca_file`;
+  3. it reads the file through the helper's own namespace;
+  4. it calls `certificates`, then `trust_only`.
+
+  Any error prints `fatal: URL: why` and exits 128. `credential()`'s process code moved into `git()`, which both use.
+- **`ports/cargo/cargo-taaj.patch`**: git2-curl is kept as a dependency on TheTaaJ, patched to take curl without its default `ssl` feature (`patched/git2-curl-0.22.0`, added to `tools/build-cargo.sh`'s CRATES). `init_git_transports` registers it on TheTaaJ always. cargo's `needs_custom_http_transport` is already true there, because `http_config` sets `multiplexing = Some(false)`. The arm makes registration not depend on that. git2-curl takes the handle from cargo's `http_handle`, so `http.cainfo`, the proxy, the timeouts and TheTaaJ's TLS apply as they do for the registry. `ports/cargo/UPSTREAM` says so.
+- **`tools/cargo-https-host.py`**: takes an optional git root. GET and POST under `/git/` go to `git http-backend` (smart HTTP), and each is logged with its Host.
+- **`tools/cargo-https-test.sh`**:
+  - The leaf certificate also names git.taaj.test. A bare repository `taaj-gitdep.git` (crate gitdep) is made, and three projects use it: gitapp (the right name), gitwrong (wrong.taaj.test) and gitother (`http.cainfo` another CA).
+  - Host and TheTaaJ: fetch, build and run gitapp, and check that its Cargo.lock names the commit. gitwrong and gitother must fail with 101, with no `/git/` request served under the wrong name. On TheTaaJ the TLS reasons are checked as well ("not for this name", "signed by no one trusted").
+- **`git-http-test.sh`** (TheKernel): adds four scripts:
+  - `/g/badname`: wrong.taaj.test is refused;
+  - `/g/badca`: `-c http.sslCAInfo=/g/other.pem` is refused, "signed by no one trusted";
+  - `/g/noverify`: `-c http.sslVerify=false` is refused, and says why;
+  - `/g/pemca`: /etc/tls's root is removed, and the clone with `-c http.sslCAInfo=/g/root.pem` succeeds.
+
+  `git-http-host.py` logs each request's Host.
+
+## Bugs
+
+1. **Every proc-macro load into rustc was refused on stack-night-2** ("[imaged] refused loading the unsigned libhello_derive.so later: an image that could not be read").
+   - *Cause:* j29-paged-2 composes a program past PAGED_MIN (4 MiB) from its own file, which makes its image a mixed object. A mixed object cannot be mapped (MEMORY_MAP refuses it, as j29-paged-2's journal says), but a library loaded later is linked by mapping the running program's images (`images_of`). rustc (161 MB) is such a program. Every dlopen into a big linked program failed the same way. procmacro64-test was not in j29-paged-2's boots.
+   - *Fix:* imaged reads and composes a big program whole again, as before j29-paged-2 (`PAGE_BIG_PROGRAMS`, with a comment on why). Big libraries stay paged, and the test is dynpaged's. Making link_late read a mixed image (PROCESS_IMAGE reads it; MEMORY_READ in 128 KiB pieces) is left for j29's owner (Not done).
+   - *Proof:* procmacro64-test failed on the branch as it was, then passed. The AArch64 boots pass. dynpaged64-test passed.
+2. **`http.sslVerify` with an empty value** is false in git (`git_config_bool("")`), and a key with no value is true. The first parse took both as "set". It now keeps None and Some("") apart.
+   - *Proof:* `checking_is_never_turned_off` (it failed first); mutants M3 and M4.
+3. **githttp64-test: `rm` was not on the disk** ("unknown command: rm" in /g/pemca). bin/rm is now taken from HELPERS.
+4. **libgit2 sends Host without the port** for the default-less https URL it was given, so the server line is `git.taaj.test 200`. The checks take `(:PORT)?`.
+5. **The output of `git config` was cut at 2 KiB**, the limit `git credential` uses. A cut line could be the sslCAInfo that narrows trust, so the helper would have trusted /etc/tls instead. It now reads up to 64 KiB and refuses anything longer (found by the review).
+
+## How I checked it
+
+- Host: `make git-trust-host-test`, 7 passed. Hand mutants M1-M12 on git_trust.rs were each applied alone and restored, and all 12 were caught:
+  - GIT_SSL_NO_VERIFY ignored;
+  - "0" or "" not false;
+  - a key alone taken as false;
+  - the config taking precedence over GIT_SSL_CAINFO;
+  - no `~/` expansion;
+  - an empty file name kept;
+  - DER not taken;
+  - an unended block accepted;
+  - padding mid-text accepted;
+  - any BEGIN block taken;
+  - a bad length accepted.
+- `sh tools/cargo-https-test.sh host`: the git dependency was fetched, built and run, and both refusals held.
+- Boots, one at a time in this worktree:
+  - `make githttp64-test` failed once (Bugs 3), then passed.
+  - `make cargo64-https-test` and `make aarch64-cargo-https-test` passed, git dependency included.
+  - `make aarch64-procmacro-test` passed. rustc was linked ahead of time in 4.4 s under TCG, and the macro was linked late in 188 ms.
+  - `make aarch64-cargo-procmacro-test` passed: serde_derive, syn and quote from the mirror, cargo's argument file, and the build script's rustc refused.
+  - `make procmacro64-test` failed (Bugs 1), then passed.
+  - `make cargo-procmacro64-test`, `make dynpaged64-test` and `make quickboot64-test` passed.
+- Boot mutants, each restored and rebuilt after:
+  - **G1**: `trust_only` keeps /etc/tls (the anchors not replaced). githttp64-test failed: "with another CA alone in http.sslCAInfo, the server's certificate was not refused". Caught.
+  - **C1**: cargo's git transport given a bare curl handle instead of `http_handle(gctx)` (edited in build/cargo's tree). cargo64-https-test failed: "cargo did not fail on the git repository with only another CA trusted". Caught. This shows `http.cainfo` reaches libgit2's HTTPS only through cargo's handle.
+  - **I1**: `PAGE_BIG_PROGRAMS` true, which is the branch as it was. procmacro64-test failed (Bugs 1). Caught.
+
+## Not done
+
+- **git built with curl** (the brief's "remote-https uses the same TLS"): not done, because TheTaaJ's own helper already serves https:// for git over the same `tls` crate (What was there). `http.sslCAInfo` and the refusal of `http.sslVerify` false are what it lacked. Other `http.ssl*` settings (sslCert/sslKey client certificates, sslCAPath, pinnedPubkey) are not read. The helper does no client certificates at all.
+- **A big linked program paged from its own file** is off (Bugs 1). To turn it back on, link_late must read a mixed image without mapping it (PROCESS_IMAGE or MEMORY_READ). That belongs to j29's lane.
+- **The AArch64 dynamic rustc is built by hand** (`make rustc-dynamic-aarch64`, about 40 minutes and 5.3 GB of build-dyn after x86_64's stage 1). Neither CPU's is in a package; the tests copy it onto their disk.
+- **`[hold] node.N could not be kept: init's queue is full`** appeared some 30 times in aarch64-cargo-procmacro-test, while init hashed rustc's 161 MB for build-code under TCG. The test passed. fs's node holds were dropped, and said; a restart of fs would lose them. This was already the case: hold.rs's message comes from the full test of 2026-12-16. Not changed here.
+- cargo's git transport needs `needs_custom_http_transport` no longer. The upstream function is untouched.
+
+## The goals
+
+Proc-macros now work on both CPUs under one init-enforced rule. git's https:// trusts what it is told and nothing less: a certificate check that cannot be turned off, with `http.sslCAInfo` honoured. cargo fetches git dependencies over HTTPS with the same trust as its registry.
+
+## Testing note
+
+tested on TheJat-WSL, 2026-12-26 (x86_64 with KVM; AArch64 under TCG), one boot at a time in this worktree:
+
+- Host: `make git-trust-host-test`, 7 passed; 12 hand mutants (host), all caught; `sh tools/cargo-https-test.sh host`, passed; `cd servicefile && cargo test --release` not needed (no .service or .manifest change).
+- `make githttp64-test` failed once (Bugs 3), then passed; boot mutant G1 caught.
+- `make cargo64-https-test` passed; boot mutant C1 caught. `make aarch64-cargo-https-test` passed.
+- `make aarch64-procmacro-test` and `make aarch64-cargo-procmacro-test` (after `make rustc-dynamic-aarch64`) passed.
+- `make procmacro64-test` failed (Bugs 1), then passed (boot mutant I1).
+- `make cargo-procmacro64-test` (lane-b's x86_64 dynamic rustc, read-only), `make dynpaged64-test` (big libraries still paged), `make quickboot64-test` (1.264 s) - passed; `make libc-test` passed after the last imaged.rs edit.
+- After the review: githttp64-test's /g/pemca check made strict (below), then `make githttp64-test` passed again, and a script mutant (pemca given other.pem) was caught.
+- Reviewed: the whole diff of both repos before each commit, as a reviewer would. Checked:
+  - error paths: every failure in `trusted` stops the helper before any connection, and nothing falls back to /etc/tls once a file is named; `trust_only` changes nothing when it refuses;
+  - bounds: `git config` output read to 64 KiB, then refused; the credential read keeps its 2 KiB; `piece[1..n.min(1 + max - said.len())]` stays within `n` and `max`;
+  - handles: `git()` closes both of its channels and the process on every path, as `credential` did;
+  - capability rules: build-code is untouched (init's rule is shared by both CPUs, and nothing AArch64-only was added); cargo's libgit2 HTTPS uses only cargo's curl handle;
+  - no debug output left; the patch applies with no offset or fuzz.
+
+  Found by the review: the `git config` output was cut at 2 KiB (Bugs 5). /g/pemca's check was an `echo` that would have printed even if the clone failed; it now checks the clone's own commit (`pemca:SUBJECT`), and the script mutant shows it. The AArch64 comments called the disk "in memory"; they now say virtio-mmio. In imaged.rs the constant was among the `use` lines; it now comes after them.
