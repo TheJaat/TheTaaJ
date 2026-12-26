@@ -115,7 +115,7 @@ Before this, usb drove xHCI alone. A PC from before about 2012, and QEMU's `usb-
       - BAR 0 is taken as the boot scan recorded it: a memory BAR of at least 0x10 bytes. It is refused if the live register no longer equals the record. A BAR moved since, by a driver or by a device that lies, could name any page, RAM included.
       - The function must decode memory, and must not be asleep: not in the kernel's ASLEEP list, and in D0 by its power management.
       - The page is mapped through the new `mm::try_map_mmio`, which returns None instead of panicking when the MMIO window is full or a page cannot be mapped.
-      - The mapping is kept per function, its vendor and device ids, and its recorded base. A different device or base is a new entry. The lock is held from the lookup to the insert, so two callers never map it twice.
+      - One mapping per function and recorded BAR 0 (`pci::EhciMappings`). Both are fixed by the boot record, so there are never more mappings than EHCI functions recorded at boot. A fourth review found that the third version mapped again when a device's ids changed: a device flipping its device id, plus a loop of window requests, could use up the MMIO window, and later `map_mmio` callers would panic. Now an id change only clears the cached EECP, which is read again through the same mapping. The host test flips the ids 1000 times and gets one mapping. The lock is held from the lookup to the insert, so two callers never map it twice. If `try_map_mmio` fails partway, it takes back the pages it already mapped.
       - An all-ones HCCPARAMS (no answer) is never cached.
 
       Host tests: a BAR that differs from the record (both halves of a 64-bit one), an I/O BAR live and an I/O BAR recorded, too small, no record, memory not decoded, D3hot, not EHCI, and all ones. 8 hand mutants of these checks: the live comparison, the live I/O bit, the recorded BAR's kind, the size, the class, memory decoding, D0, and all ones. All 8 are caught now. Two, the live I/O bit and the recorded BAR's kind, lived until each check got its own case: an I/O BAR live at the recorded base, and a recorded I/O BAR that the live register names.
@@ -150,6 +150,9 @@ Before this, usb drove xHCI alone. A PC from before about 2012, and QEMU's `usb-
 - CONFIGFLAG routes every port to EHCI at the start, so a full- or low-speed device a BIOS was driving through a companion is cut off for a moment. EHCI hands such a device back to the companion once it sees its speed (PORT_OWNER). With UHCI not driven, nothing then drives it, and a BIOS-emulated keyboard on a companion stops. On such a PC, PS/2 or an xHCI port is the keyboard until UHCI is done.
 - Selective suspend, and the IOMMU's lent memory (usbstorage copies).
 - Real hardware: tested in QEMU only (usb-ehci, ICH9 EHCI).
+- Follow-ups from the kernel review (not this branch's change):
+  - (a) The boot scan does not refuse memory BARs that overlap usable RAM in the firmware's memory map. This was the case before this branch, and it affects `bar()` (the BARs handed to drivers) as well as the EECP read.
+  - (b) On host bridges that translate addresses, the recorded BAR is a CPU address and the live register a bus address. They never match, so the EHCI window is refused there (safe: the hand-off then says it could not write).
 
 
 ## Bugs
@@ -202,4 +205,5 @@ Before this, usb drove xHCI alone. A PC from before about 2012, and QEMU's `usb-
 - After `lies` was made opt-in: `make faults64 FAULTS_RUNS=2 SOAK_SEED=70` (the default kinds): 2 of 2 recovered (a disk crash, the disk gone). An unknown kind given to `--kinds` is now refused by name.
 - After the kernel's window rule (TheKernel 0b2bce20): `ehci64-test`, `usb64-test` and `quickboot64-test` passed. The window at 0x68 was made on both QEMU controllers. `cargo test --lib` in kernel64: 1186 pass.
 - After the safe HCCPARAMS read (TheKernel 101c190d): `ehci64-test` (the window at 0x68 on all three machines), `usb64-test` and `quickboot64-test` passed. `cargo test --lib` in kernel64: 1187 pass.
+- After one mapping per function (TheKernel 77e9392c): `ehci64-test` (the window at 0x68 on all three machines) and `quickboot64-test` passed. `cargo test --lib` in kernel64: 1188 pass. Three mutants caught: keying by ids again, keeping the EECP across an id change, keeping all ones.
 - For the user's 500 runs: `make faults64 FAULTS_RUNS=500` (every kind but `lies`). Add `FAULTS_KINDS=cache,lies` to include the lying cache, which still finds the TaajFS gap above. A run that is not recovered keeps its disk and logs: `build/faults64.log.R*`.
