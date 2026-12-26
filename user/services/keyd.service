@@ -41,7 +41,7 @@ grant keyring.kernels.in receive
 grant files.out none
 # Its pings (handle 10; fifth review of j102-kernel-1): on a channel of
 # their own, so that keyd answers them while it moves the TPM's counter
-# - up to 66 increments - and between unseals, answering no request
+# - up to 64 increments, twice in a seal - and between unseals, answering no request
 # meanwhile.
 grant keyd.ping.rx receive
 serves keyring keyring.out send

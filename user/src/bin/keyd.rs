@@ -554,7 +554,7 @@ struct Keyd {
     volume: Option<[u8; 16]>,
     /// init's pings (startup handle 10, fifth review): answered by the
     /// loop, and between the TPM's increments - a seal may owe up to
-    /// MOVES_MAX of them, longer than init's patience for keyd.
+    /// INCREMENTS_MAX of them twice, longer than init's patience for keyd.
     pings: Option<Handle>,
 }
 
@@ -1228,7 +1228,7 @@ impl Keyd {
     /// while the TPM rate-limits NV writes (third review): 50 ms, then
     /// twice as long each time up to a second, nine times at most - 5.55 s
     /// in all (fifth review: was 750 ms, little for a TPM that
-    /// throttles every write and a seal owing up to MOVES_MAX
+    /// throttles every write and a seal owing up to INCREMENTS_MAX
     /// increments, which then failed partway). init's pings are answered
     /// before each try (`pings`): the waits, and the increments a seal
     /// owes, outlast its patience for keyd.
@@ -1251,11 +1251,11 @@ impl Keyd {
     /// The counter incremented until it is at `target` (fourth review: a
     /// seal after a failed one owes more than one increment): its value
     /// then, which is `target` unless something else moved it too. At
-    /// most MOVES_MAX increments (sixth review: an UNKNOWN seal is
-    /// INCREMENTS_MAX + 1 away, the one after a failed one more).
+    /// most INCREMENTS_MAX increments (seventh review: no copy is ever
+    /// sealed for more above the counter; a seal's first move is as far).
     fn move_to(tpm: &mut Tpm<Service>, target: u64, pings: Option<Handle>) -> Result<u64, tpm2::Error> {
         let mut moved = Self::bump(tpm, pings)?;
-        for _ in 1..keyring::MOVES_MAX {
+        for _ in 1..keyring::INCREMENTS_MAX {
             if moved >= target {
                 break;
             }
@@ -1270,7 +1270,7 @@ impl Keyd {
     /// or a file is not whole. Below their epoch, a whole set is rolled
     /// forward only once one of its copies unseals at this start and
     /// unlocks the ring (fifth review: a copy planted with an edited
-    /// epoch, or not this ring's, would cost up to MOVES_MAX
+    /// epoch, or not this ring's, would cost up to INCREMENTS_MAX
     /// increments and end the copies in place) - the ring is then
     /// unlocked by it, whether or not the counter can be moved: a counter
     /// moved part of the way has ended the copies in place, and the staged
@@ -1553,8 +1553,28 @@ impl Keyd {
         // Above every epoch a copy was ever sealed for (fourth review): a
         // seal whose increment failed dropped its staged copies, and a
         // copy of them kept aside must not unseal again after this one.
+        // Where the file cannot bound those (its highest sealed for
+        // unknown, or at or past the reach), the counter is moved first,
+        // before anything is sealed (seventh review, `keyring::seal_plan`):
+        // after this seal completes only its own copies unseal, and a
+        // move cut off part of the way leaves no new copy.
         let sealed_before = self.ring.checked_epochs::<Chosen>(&mut self.disk).map_err(TpmFailed::Ring)?.sealed;
-        let new = keyring::seal_epoch(epoch, sealed_before).ok_or(TpmFailed::Unasked(String::from("the TPM's counter is at its end: nothing sealed")))?;
+        let plan = keyring::seal_plan(epoch, sealed_before).ok_or(TpmFailed::Unasked(String::from("the TPM's counter is at its end: nothing sealed")))?;
+        if let Some(first) = plan.first {
+            match Self::move_to(&mut tpm, first, self.pings) {
+                Ok(moved) if moved == first => {}
+                // Something else moved it too: planned again at the next
+                // seal, from where it is.
+                Ok(moved) => return Err(TpmFailed::Unasked(alloc::format!("the TPM's counter moved to {moved}, not {first}: something else moved it - nothing sealed"))),
+                Err(error) => {
+                    return Err(TpmFailed::Unasked(alloc::format!(
+                        "the TPM's counter could not be moved past the copies sealed before ({}): nothing sealed, and the copies in place may no longer unseal - the passphrase at the next start",
+                        error.describe()
+                    )))
+                }
+            }
+        }
+        let new = plan.epoch;
         let key = keyring::make_for(Kind::Seal, &mut TaajRandom).map_err(TpmFailed::Ring)?;
         // Pings before each seal (sixth review): each a few TPM commands.
         Self::ping(self.pings);

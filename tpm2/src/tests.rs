@@ -472,7 +472,7 @@ fn a_copy_staged_for_an_epoch_whose_increment_failed_never_unseals_after_the_nex
     // the staged file is dropped - but a snapshot kept it. Sealing for
     // E+1 again (the third commit) and incrementing once would let the
     // kept copy unseal again; keyd's next seal is for a value above every
-    // epoch sealed for (keyring::seal_epoch: E+2 here) and the counter is
+    // epoch sealed for (keyring::seal_plan: E+2 here) and the counter is
     // incremented to it - the kept copy is ended.
     let Some(first) = swtpm("epoch-reuse") else { return };
     let mut tpm = first.tpm();

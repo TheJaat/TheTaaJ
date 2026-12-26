@@ -803,41 +803,62 @@ pub fn counter_stands(recorded: u64, counter: Option<u64>) -> bool {
 /// owed; past this many something is wrong, and nothing is sealed.
 pub const INCREMENTS_MAX: u64 = 64;
 
-/// The most increments keyd makes to reach any epoch it sealed for (sixth
-/// review): a seal with the highest sealed for UNKNOWN is for
-/// INCREMENTS_MAX + 1 above the counter (`seal_epoch`), and the seal after
-/// one that failed there is one more.
-pub const MOVES_MAX: u64 = INCREMENTS_MAX + 2;
-
-/// The epoch a seal is for (fourth review), the counter at `counter` and
-/// `sealed` the highest epoch a copy was ever sealed for: above both, so
-/// that a copy sealed and dropped - a failed increment - and kept aside
-/// meanwhile is never sealed for again, and ends once the counter passes
-/// it. Where that is more than INCREMENTS_MAX increments away, the
-/// counter's next value: the TPM is not the one those copies were sealed
-/// by (cleared or replaced - its storage seed changed, so none of them
-/// unseals), as keyd's own seals keep `sealed` within reach of the
-/// counter; refusing there would refuse every seal for good. None where
-/// the counter is at its end.
+/// How a seal goes (seventh review), the counter at `counter` and `sealed`
+/// the highest epoch the ring's file says a copy was sealed for: first the
+/// counter moved to `first` if there is one - before anything is sealed -
+/// then copies sealed for `epoch`, its value recorded as the highest
+/// sealed for (`Ring::record_sealed`) before any copy is written, then the
+/// counter moved to `epoch`.
 ///
-/// `sealed` UNKNOWN (fifth review): INCREMENTS_MAX + 1 above the counter
-/// (sixth review: a copy sealed for exactly N unseals while the counter is
-/// at N - PolicyNV's "at most" - so INCREMENTS_MAX above, where a seal
-/// within reach could have been for, was one short). Every copy sealed
-/// while the file told the highest epoch is at most INCREMENTS_MAX above
-/// the counter then, so it ends when the counter gets there. Not one
-/// staged by a failed seal that was itself past INCREMENTS_MAX - the one
-/// after a failed UNKNOWN seal, reaching MOVES_MAX: that needs the file to
-/// stop telling again, the limit of "as safe as the ring's file".
-pub fn seal_epoch(counter: u64, sealed: u64) -> Option<u64> {
-    let next = counter.checked_add(1)?;
-    if sealed == UNKNOWN {
-        return counter.checked_add(INCREMENTS_MAX + 1);
+/// The invariant, by construction: every copy is sealed for at most
+/// INCREMENTS_MAX above the counter as it was when it was sealed, and at
+/// most the highest the file records while it tells it. So after a seal
+/// completes - the counter at `epoch` - no copy but its own unseals: every
+/// older one was for less than `epoch` (a copy for N unseals only while the
+/// counter is at most N: PolicyNV). A seal cut off part of the way leaves
+/// no copy that outlives the next completed one: where its copies were
+/// written, the file already records their epoch, or does not tell at all.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SealPlan {
+    /// Where the counter goes before anything is sealed: every copy
+    /// sealed before (all for at most this) then ends at the seal's own
+    /// increment.
+    pub first: Option<u64>,
+    /// The epoch the copies are sealed for.
+    pub epoch: u64,
+}
+
+/// `seal_plan_within` with keyd's reach, INCREMENTS_MAX.
+pub fn seal_plan(counter: u64, sealed: u64) -> Option<SealPlan> {
+    seal_plan_within(counter, sealed, INCREMENTS_MAX)
+}
+
+/// The seal's plan (seventh review: any rule "some fixed number above the
+/// counter" repeats when the counter does not move, so the counter is moved
+/// first wherever the file cannot bound the copies sealed before), `reach`
+/// the most a copy is ever sealed above the counter (INCREMENTS_MAX; less
+/// in the model test):
+/// - `sealed` at most the counter: the counter's next value.
+/// - `sealed` above it, and its next within `reach`: one above it - a seal
+///   whose increment failed, whose copies may be kept aside.
+/// - `sealed` exactly `reach` above (seals failing in a row with the
+///   counter stuck): the counter first moved to it, then its next.
+/// - `sealed` UNKNOWN (the file does not tell: its check broken, a version
+///   2 file, the third review's form), or more than `reach` above (not this
+///   TPM's - it was cleared or replaced - as no seal of this TPM's is ever
+///   for more): the counter first moved `reach` on - past every copy this
+///   counter could still let unseal - then its next. It costs `reach` + 1
+///   increments, once: the seal records the epoch.
+/// None where the counter would pass its end.
+pub fn seal_plan_within(counter: u64, sealed: u64, reach: u64) -> Option<SealPlan> {
+    if sealed <= counter {
+        return Some(SealPlan { first: None, epoch: counter.checked_add(1)? });
     }
-    match sealed.checked_add(1) {
-        Some(above) if above > next && above - counter <= MOVES_MAX => Some(above),
-        _ => Some(next),
+    if sealed != UNKNOWN && sealed - counter < reach {
+        return Some(SealPlan { first: None, epoch: sealed + 1 });
     }
+    let first = if sealed != UNKNOWN && sealed - counter == reach { sealed } else { counter.checked_add(reach)? };
+    Some(SealPlan { first: Some(first), epoch: first.checked_add(1)? })
 }
 
 /// What a start does with copies a seal staged (`resolve_staged`).
@@ -862,7 +883,7 @@ pub enum StagedFate {
 pub fn staged_fate(staged: Option<u64>, counter: Option<u64>, whole: bool) -> StagedFate {
     match (staged, counter) {
         (Some(staged), Some(counter)) if whole && staged == counter => StagedFate::Promote,
-        (Some(staged), Some(counter)) if whole && staged > counter && staged - counter <= MOVES_MAX => StagedFate::RollForward(staged - counter),
+        (Some(staged), Some(counter)) if whole && staged > counter && staged - counter <= INCREMENTS_MAX => StagedFate::RollForward(staged - counter),
         _ => StagedFate::Drop,
     }
 }
@@ -1100,11 +1121,14 @@ impl Ring {
     /// `sealed` recorded as the highest epoch a copy was sealed for
     /// (fourth review): written - and on the disk, each commit being
     /// flushed - before keyd stages copies for it, so that no later seal
-    /// is for it again. Never lowered. As `record_epoch` otherwise.
+    /// is for it again. Written as it is (seventh review): the plan's
+    /// epoch (`seal_plan`) is above the highest recorded, or - that one
+    /// unknown or out of reach - above every copy the counter, moved
+    /// first, could still let unseal; kept higher, an out-of-reach value
+    /// would cost the counter's first move at every seal. As
+    /// `record_epoch` otherwise.
     pub fn record_sealed<S: Suite>(&self, sealed: u64, storage: &mut dyn Storage, random: &mut dyn Random) -> Result<(), Error> {
-        // Unknown before: `sealed` is above all it could have been
-        // (`seal_epoch`).
-        self.record::<S>(|now| Epochs { moved: now.moved, sealed: if now.sealed == UNKNOWN { sealed } else { now.sealed.max(sealed) } }, storage, random)
+        self.record::<S>(|now| Epochs { moved: now.moved, sealed }, storage, random)
     }
 
     /// The ring's file with its epochs made `change(as checked)`.

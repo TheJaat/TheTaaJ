@@ -1655,9 +1655,10 @@ fn staged_copies_take_the_old_ones_place_only_when_promoted() {
 }
 
 /// The highest epoch sealed for (fourth review): recorded under the
-/// ring's check beside the counter's, never lowered - not by a lower
-/// value, nor by recording where the counter moved - kept by a new
-/// passphrase, and a changed one makes the TPM's copy FORGED.
+/// ring's check beside the counter's, written as the seal's plan says
+/// (seventh review: above the highest recorded, or replacing one unknown or
+/// out of reach), never lowered by recording where the counter moved -
+/// kept by a new passphrase, and a changed one makes the TPM's copy FORGED.
 #[test]
 fn the_highest_epoch_sealed_for_is_recorded_and_never_lowered() {
     let mut disk = Disk::default();
@@ -1670,8 +1671,11 @@ fn the_highest_epoch_sealed_for_is_recorded_and_never_lowered() {
     assert_eq!(Ring::new().record_sealed::<Ours>(5, &mut disk, &mut random), Err(Error::Locked));
     ring.record_sealed::<Ours>(5, &mut disk, &mut random).unwrap();
     assert_eq!(ring.checked_epochs::<Ours>(&mut disk), Ok(Epochs { moved: 0, sealed: 5 }));
+    // Written as given (seventh review): the plan's epoch is above it, or
+    // replaces one out of reach.
     ring.record_sealed::<Ours>(3, &mut disk, &mut random).unwrap();
-    assert_eq!(ring.checked_epochs::<Ours>(&mut disk).unwrap().sealed, 5, "never lowered");
+    assert_eq!(ring.checked_epochs::<Ours>(&mut disk).unwrap().sealed, 3);
+    ring.record_sealed::<Ours>(5, &mut disk, &mut random).unwrap();
     // The counter moved to 4 (below 5: a seal for 5 failed before): 5 stays.
     ring.record_epoch::<Ours>(4, &mut disk, &mut random).unwrap();
     assert_eq!(ring.checked_epochs::<Ours>(&mut disk), Ok(Epochs { moved: 4, sealed: 5 }));
@@ -1683,7 +1687,7 @@ fn the_highest_epoch_sealed_for_is_recorded_and_never_lowered() {
     assert_eq!(ring.checked_epochs::<Ours>(&mut disk), Ok(Epochs { moved: 7, sealed: 7 }), "a new passphrase keeps both");
     // Lowered in the file: the check does not open, the copy is FORGED,
     // and keyd believes neither (fifth review: UNKNOWN, not 0 - its seal
-    // then goes INCREMENTS_MAX above the counter).
+    // then moves the counter INCREMENTS_MAX on first).
     let mut lowered = disk.files[RING_FILE].clone();
     let at = lowered.len() - 8;
     lowered[at..].copy_from_slice(&1u64.to_be_bytes());
@@ -1748,7 +1752,7 @@ fn a_ring_cut_down_to_version_2_or_in_the_old_form_tells_no_epochs() {
     Ring::new().unlock_by_tpm::<Ours>(&key(0x82), &legacy, &mut disk).unwrap();
     assert_eq!(Ring::new().recorded_epoch(&mut disk), Ok(0));
     assert_eq!(ring.checked_epochs::<Ours>(&mut disk), Ok(Epochs { moved: 0, sealed: UNKNOWN }));
-    assert_eq!(seal_epoch(8, ring.checked_epochs::<Ours>(&mut disk).unwrap().sealed), Some(8 + INCREMENTS_MAX + 1));
+    assert_eq!(seal_plan(8, ring.checked_epochs::<Ours>(&mut disk).unwrap().sealed), Some(SealPlan { first: Some(8 + INCREMENTS_MAX), epoch: 8 + INCREMENTS_MAX + 1 }));
     // The passphrase gives it a check again - over both epochs unknown,
     // not none (sixth review: the counter's too, so a copy with no epoch
     // is tried only with the counter there).
@@ -1783,33 +1787,323 @@ fn a_ring_cut_down_to_version_2_or_in_the_old_form_tells_no_epochs() {
     Ring::new().unlock_by_tpm::<Ours>(&key(0x81), &copy, &mut disk).unwrap();
 }
 
-/// The epoch a seal is for (fourth review): above the counter and every
-/// epoch sealed for; refused at the counter's end and past INCREMENTS_MAX
-/// owed increments.
+/// The seal's plan (fourth and seventh reviews): above the counter and
+/// every epoch sealed for, within reach; the counter moved first where the
+/// file cannot bound the copies sealed before.
 #[test]
 fn a_seal_is_for_an_epoch_above_every_one_sealed_for_before() {
-    assert_eq!(seal_epoch(0, 0), Some(1));
-    assert_eq!(seal_epoch(4, 0), Some(5));
-    assert_eq!(seal_epoch(4, 4), Some(5));
-    assert_eq!(seal_epoch(4, 5), Some(6), "a seal for 5 failed: 5 is never sealed for again");
-    assert_eq!(seal_epoch(7, 5), Some(8));
-    assert_eq!(seal_epoch(4, 4 + INCREMENTS_MAX - 1), Some(4 + INCREMENTS_MAX));
-    // A seal after a failed one with the highest unknown (sixth review):
-    // one above it, MOVES_MAX away.
-    assert_eq!(seal_epoch(4, 4 + INCREMENTS_MAX + 1), Some(4 + MOVES_MAX));
-    // Out of reach: another TPM's (cleared or replaced) - its counter's next.
-    assert_eq!(seal_epoch(4, 4 + MOVES_MAX), Some(5));
-    assert_eq!(seal_epoch(4, u64::MAX - 1), Some(5));
-    assert_eq!(seal_epoch(u64::MAX, 0), None);
-    // Unknown (fifth review): above every epoch a seal within reach could
-    // have been for - INCREMENTS_MAX + 1 (sixth review: a copy for exactly
-    // INCREMENTS_MAX above still unseals with the counter there).
-    assert_eq!(seal_epoch(4, UNKNOWN), Some(4 + INCREMENTS_MAX + 1));
-    assert!(seal_epoch(4, UNKNOWN).unwrap() > seal_epoch(4, 4 + INCREMENTS_MAX - 1).unwrap(), "above the highest a known seal at this counter is for");
-    assert_eq!(seal_epoch(0, UNKNOWN), Some(INCREMENTS_MAX + 1));
-    assert_eq!(seal_epoch(u64::MAX - INCREMENTS_MAX - 1, UNKNOWN), Some(u64::MAX));
-    assert_eq!(seal_epoch(u64::MAX - INCREMENTS_MAX, UNKNOWN), None);
-    assert_eq!(seal_epoch(u64::MAX - 1, UNKNOWN), None);
+    let plain = |epoch| Some(SealPlan { first: None, epoch });
+    let moved = |first: u64| Some(SealPlan { first: Some(first), epoch: first + 1 });
+    assert_eq!(seal_plan(0, 0), plain(1));
+    assert_eq!(seal_plan(4, 0), plain(5));
+    assert_eq!(seal_plan(4, 4), plain(5));
+    assert_eq!(seal_plan(4, 5), plain(6), "a seal for 5 failed: 5 is never sealed for again");
+    assert_eq!(seal_plan(7, 5), plain(8));
+    assert_eq!(seal_plan(4, 4 + INCREMENTS_MAX - 1), plain(4 + INCREMENTS_MAX));
+    // At the reach's end (seals failing in a row, the counter stuck): the
+    // counter moved there first (seventh review: never back to its next).
+    assert_eq!(seal_plan(4, 4 + INCREMENTS_MAX), moved(4 + INCREMENTS_MAX));
+    // Unknown, or out of reach (another TPM's): the counter moved
+    // INCREMENTS_MAX on first, past every copy it could still let unseal.
+    assert_eq!(seal_plan(4, UNKNOWN), moved(4 + INCREMENTS_MAX));
+    assert_eq!(seal_plan(4, 5 + INCREMENTS_MAX), moved(4 + INCREMENTS_MAX));
+    assert_eq!(seal_plan(4, u64::MAX - 1), moved(4 + INCREMENTS_MAX));
+    assert_eq!(seal_plan(0, UNKNOWN), moved(INCREMENTS_MAX));
+    // The counter's end.
+    assert_eq!(seal_plan(u64::MAX, 0), None);
+    assert_eq!(seal_plan(u64::MAX - INCREMENTS_MAX - 1, UNKNOWN), moved(u64::MAX - 1));
+    assert_eq!(seal_plan(u64::MAX - INCREMENTS_MAX, UNKNOWN), None);
+    assert_eq!(seal_plan(u64::MAX - 1, UNKNOWN), None);
+}
+
+/// The model (seventh review): the counter, the ring's file and every copy
+/// ever written, kept by an attacker who may also make the file stop
+/// telling (UNKNOWN: its check broken, the passphrase then writing a new
+/// one over UNKNOWN), put a kept copy back as the staged one, or have
+/// something else increment the counter; a failure injected at every step
+/// of every seal, and of the start's roll forward; every sequence of up to
+/// seven operations, from a fresh counter, one with a seal behind it, and
+/// ones with seals failed before (the file telling, or not). After any
+/// seal completes, no copy but its own unseals; a seal with nothing failing
+/// always completes; and no move needs more increments than keyd makes
+/// (no lockout beyond the passphrase the ended copies then ask for).
+mod model {
+    use super::*;
+    use alloc::collections::BTreeSet;
+    use alloc::format;
+    use alloc::string::String;
+
+    /// The reach in the model: small, so that every failure point is tried.
+    const REACH: u64 = 3;
+    /// Operations in a sequence.
+    const DEPTH: usize = 7;
+
+    #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+    struct World {
+        counter: u64,
+        /// The highest epoch sealed for, as the file tells it.
+        sealed: u64,
+        /// The epoch of the copies staged (written, not yet in place).
+        staged: Option<u64>,
+        /// Every copy ever written to the disk that the counter has not
+        /// passed (those never unseal again), in place or staged: the
+        /// attacker keeps them all. Sorted.
+        copies: Vec<u64>,
+    }
+
+    impl World {
+        fn keep(&mut self, epoch: u64) {
+            if !self.copies.contains(&epoch) {
+                self.copies.push(epoch);
+                self.copies.sort_unstable();
+            }
+        }
+        fn forget_passed(&mut self) {
+            let counter = self.counter;
+            self.copies.retain(|&copy| copy >= counter);
+        }
+    }
+
+    /// Where a seal fails: an increment of the first move or of the move
+    /// to the epoch (the n-th, the increment happening or not), the TPM's
+    /// seal, the record's write, or the staging (its files written, then
+    /// the write reported failed).
+    #[derive(Clone, Copy, Debug)]
+    enum Fail {
+        None,
+        First(u64, bool),
+        Seal,
+        Record,
+        Stage,
+        Move(u64, bool),
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum Op {
+        Seal(Fail),
+        /// The file made to stop telling (its check broken; the passphrase
+        /// then writes UNKNOWN).
+        Unknown,
+        /// A copy the attacker kept put back as the staged one.
+        Restage(usize),
+        /// Something else increments the counter (another system).
+        Bump,
+        /// A start's roll forward of staged copies, cut at this increment
+        /// (happening or not), or not cut.
+        Start(Option<(u64, bool)>),
+    }
+
+    /// The plan function under test: (counter, sealed) -> (first, epoch).
+    type Plan = fn(u64, u64) -> Option<(Option<u64>, u64)>;
+
+    fn ours(counter: u64, sealed: u64) -> Option<(Option<u64>, u64)> {
+        seal_plan_within(counter, sealed, REACH).map(|plan| (plan.first, plan.epoch))
+    }
+
+    /// The sixth commit's rule, scaled to REACH (`seal_epoch`: UNKNOWN for
+    /// REACH + 1 above, the known reach REACH + 2, out of reach the
+    /// counter's next), its never-lowered record, and its moves of up to
+    /// REACH + 2.
+    fn sixth(counter: u64, sealed: u64) -> Option<(Option<u64>, u64)> {
+        let next = counter.checked_add(1)?;
+        if sealed == UNKNOWN {
+            return Some((None, counter + REACH + 1));
+        }
+        match sealed.checked_add(1) {
+            Some(above) if above > next && above - counter <= REACH + 2 => Some((None, above)),
+            _ => Some((None, next)),
+        }
+    }
+
+    struct Rule {
+        plan: Plan,
+        /// `record_sealed` writes as given (ours) or keeps the highest.
+        lower: bool,
+        /// The most increments one move makes (keyd's `move_to`).
+        moves: u64,
+    }
+
+    const OURS: Rule = Rule { plan: ours, lower: true, moves: REACH };
+    const SIXTH: Rule = Rule { plan: sixth, lower: false, moves: REACH + 2 };
+
+    /// Increments toward `target`, at most `cap`, cut at the `fail`-th:
+    /// Ok(true) when there, Ok(false) when cut, Err when the cap would be
+    /// passed (keyd refuses: a lockout).
+    fn increment(world: &mut World, target: u64, cap: u64, fail: Option<(u64, bool)>) -> Result<bool, String> {
+        if target > world.counter && target - world.counter > cap {
+            return Err(format!("a move of {} increments, past keyd's {cap}", target - world.counter));
+        }
+        let mut n = 0;
+        while world.counter < target {
+            if let Some((at, happened)) = fail {
+                if n == at {
+                    if happened {
+                        world.counter += 1;
+                    }
+                    return Ok(false);
+                }
+            }
+            world.counter += 1;
+            n += 1;
+        }
+        Ok(true)
+    }
+
+    /// One seal as keyd's `seal_copies` makes it. Err: a lockout, or a
+    /// completed seal after which an older copy still unseals.
+    fn seal(world: &mut World, rule: &Rule, fail: Fail) -> Result<bool, String> {
+        let before = world.clone();
+        let (first, epoch) = (rule.plan)(world.counter, world.sealed).ok_or_else(|| format!("no plan from {before:?}"))?;
+        if let Some(first) = first {
+            let cut = match fail {
+                Fail::First(at, happened) => Some((at, happened)),
+                _ => None,
+            };
+            if !increment(world, first, rule.moves, cut)? || world.counter != first {
+                return Ok(false);
+            }
+        }
+        if let Fail::Seal | Fail::Record = fail {
+            return Ok(false);
+        }
+        // The record, before any copy is written.
+        world.sealed = if rule.lower || world.sealed == UNKNOWN { epoch } else { world.sealed.max(epoch) };
+        // Staged: written, so kept, even if the write is then said failed.
+        world.keep(epoch);
+        world.staged = Some(epoch);
+        if let Fail::Stage = fail {
+            return Ok(false);
+        }
+        let cut = match fail {
+            Fail::Move(at, happened) => Some((at, happened)),
+            _ => None,
+        };
+        let there = increment(world, epoch, rule.moves, cut)?;
+        // keyd reads the counter: at the epoch the seal completed; past it
+        // (or never reaching it) the staged copies go.
+        if world.counter != epoch {
+            if world.counter > epoch {
+                world.staged = None;
+            }
+            world.forget_passed();
+            return Ok(false);
+        }
+        let _ = there;
+        world.staged = None;
+        // Only its own copy unseals: every older one is for less.
+        if let Some(old) = before.copies.iter().find(|&&copy| copy >= epoch) {
+            return Err(format!("a copy for {old} still unseals after the seal for {epoch}, from {before:?}"));
+        }
+        world.forget_passed();
+        Ok(true)
+    }
+
+    /// The start's roll forward (`staged_fate`): the counter moved to the
+    /// staged epoch, if within reach; dropped if passed.
+    fn start(world: &mut World, rule: &Rule, cut: Option<(u64, bool)>) {
+        let Some(staged) = world.staged else { return };
+        if staged > world.counter && staged - world.counter <= rule.moves {
+            if let Ok(true) = increment(world, staged, rule.moves, cut) {
+                world.staged = None;
+            }
+        } else if staged < world.counter {
+            world.staged = None;
+        }
+        world.forget_passed();
+    }
+
+    fn ops() -> Vec<Op> {
+        let mut ops = vec![Op::Unknown, Op::Bump, Op::Restage(0), Op::Restage(1), Op::Start(None)];
+        let mut fails = vec![Fail::None, Fail::Seal, Fail::Record, Fail::Stage];
+        for at in 0..REACH {
+            for happened in [false, true] {
+                fails.push(Fail::First(at, happened));
+                fails.push(Fail::Move(at, happened));
+                ops.push(Op::Start(Some((at, happened))));
+            }
+        }
+        ops.extend(fails.into_iter().map(Op::Seal));
+        ops
+    }
+
+    /// A violation in some sequence of up to `depth` operations from
+    /// `world`, as (the sequence, what broke). `seen`: (world, depth)
+    /// already searched.
+    fn search(world: &World, rule: &Rule, depth: usize, trail: &mut Vec<Op>, seen: &mut BTreeSet<(World, usize)>) -> Option<(Vec<Op>, String)> {
+        if !seen.insert((world.clone(), depth)) {
+            return None;
+        }
+        // Nothing failing, a seal always completes, and only its own copy
+        // unseals after it.
+        let mut clean = world.clone();
+        match seal(&mut clean, rule, Fail::None) {
+            Ok(true) => {}
+            Ok(false) => return Some((trail.clone(), format!("a seal with nothing failing did not complete, from {world:?}"))),
+            Err(why) => return Some((trail.clone(), why)),
+        }
+        if depth == 0 {
+            return None;
+        }
+        for op in ops() {
+            let mut next = world.clone();
+            match op {
+                Op::Unknown => next.sealed = UNKNOWN,
+                Op::Bump => {
+                    next.counter += 1;
+                    next.forget_passed();
+                }
+                Op::Restage(n) => match next.copies.get(n) {
+                    Some(&copy) => next.staged = Some(copy),
+                    None => continue,
+                },
+                Op::Start(cut) => start(&mut next, rule, cut),
+                Op::Seal(fail) => {
+                    if let Err(why) = seal(&mut next, rule, fail) {
+                        trail.push(op);
+                        return Some((trail.clone(), why));
+                    }
+                }
+            }
+            trail.push(op);
+            if let Some(found) = search(&next, rule, depth - 1, trail, seen) {
+                return Some(found);
+            }
+            trail.pop();
+        }
+        None
+    }
+
+    /// Where the search starts: a fresh counter; a seal behind it, its copy
+    /// in place; seals failed before (the highest sealed for 1 to REACH
+    /// above, those copies kept); and the file not telling.
+    fn worlds() -> Vec<World> {
+        let mut worlds = vec![World { counter: 0, sealed: 0, staged: None, copies: vec![] }, World { counter: 5, sealed: 5, staged: None, copies: vec![5] }];
+        for above in 1..=REACH {
+            worlds.push(World { counter: 5, sealed: 5 + above, staged: Some(5 + above), copies: (5..=5 + above).collect() });
+            worlds.push(World { counter: 5, sealed: UNKNOWN, staged: Some(5 + above), copies: (5..=5 + above).collect() });
+        }
+        worlds
+    }
+
+    fn violation(rule: &Rule) -> Option<(Vec<Op>, String)> {
+        let mut seen = BTreeSet::new();
+        worlds().iter().find_map(|world| search(world, rule, DEPTH, &mut Vec::new(), &mut seen))
+    }
+
+    #[test]
+    fn after_any_completed_seal_only_its_own_copies_unseal() {
+        if let Some((trail, why)) = violation(&OURS) {
+            panic!("{why}\nafter {trail:?}");
+        }
+    }
+
+    /// The model finds what the seventh review found in the sixth commit's
+    /// rule: a copy kept from failed seals survives a completed one.
+    #[test]
+    fn the_sixth_commits_rule_fails_the_model() {
+        let (trail, why) = violation(&SIXTH).expect("the sixth commit's rule passes the model: the model is too weak");
+        assert!(why.contains("still unseals"), "{why} after {trail:?}");
+    }
 }
 
 /// What a start does with staged copies (fourth review): put in place at
@@ -1826,10 +2120,9 @@ fn staged_copies_are_promoted_rolled_forward_or_dropped() {
     assert_eq!(staged_fate(Some(5), None, true), StagedFate::Drop, "the counter gone");
     assert_eq!(staged_fate(None, Some(5), true), StagedFate::Drop);
     assert_eq!(staged_fate(Some(4 + INCREMENTS_MAX), Some(4), true), StagedFate::RollForward(INCREMENTS_MAX));
-    // Up to MOVES_MAX (sixth review): an UNKNOWN seal's copies, and the
-    // seal's after it.
-    assert_eq!(staged_fate(Some(4 + MOVES_MAX), Some(4), true), StagedFate::RollForward(MOVES_MAX));
-    assert_eq!(staged_fate(Some(5 + MOVES_MAX), Some(4), true), StagedFate::Drop);
+    // Past the reach: no seal of this TPM's is for more (seventh review:
+    // the first move keeps every copy within it).
+    assert_eq!(staged_fate(Some(5 + INCREMENTS_MAX), Some(4), true), StagedFate::Drop);
 }
 
 /// Both staged copies read (fourth review): each if there, DAMAGED for one
