@@ -41,6 +41,14 @@ pub struct Latency {
     pub underruns: u32,
 }
 
+/// struct taaj_audio_position.
+#[repr(C)]
+pub struct Position {
+    pub played: u64,
+    pub gaps: u32,
+    pub card_underruns: u32,
+}
+
 fn fail<T>(code: c_int, value: T) -> T {
     errno.store(code, Ordering::Relaxed);
     value
@@ -180,5 +188,35 @@ pub unsafe extern "C" fn taaj_audio_latency(audio: *mut CAudio, out: *mut Latenc
             0
         }
         Err(error) => fail(audio_errno(error), -1),
+    }
+}
+
+/// POSITION's errno: a refusal of the request itself (a driver, or a
+/// service from before it) is ENOTSUP, else as every request.
+pub fn position_errno(error: AudioError) -> c_int {
+    match error {
+        AudioError::Refused(wire::BAD_REQUEST) => ENOTSUP,
+        error => audio_errno(error),
+    }
+}
+
+/// # Safety
+/// `audio` is NULL or from taaj_audio_open, not closed; `out` is NULL or
+/// points at a struct taaj_audio_position.
+#[no_mangle]
+pub unsafe extern "C" fn taaj_audio_position(audio: *mut CAudio, out: *mut Position) -> c_int {
+    // SAFETY: the caller's.
+    let Some(s) = (unsafe { stream(audio) }) else { return fail(EINVAL, -1) };
+    if out.is_null() {
+        return fail(EINVAL, -1);
+    }
+    match s.audio.position() {
+        Ok(p) => {
+            let position = Position { played: p.played, gaps: p.gaps, card_underruns: p.card_underruns };
+            // SAFETY: the caller's: `out` is a struct taaj_audio_position.
+            unsafe { out.write(position) };
+            0
+        }
+        Err(error) => fail(position_errno(error), -1),
     }
 }

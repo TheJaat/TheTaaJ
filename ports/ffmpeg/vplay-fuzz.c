@@ -147,10 +147,17 @@ static void aclock(struct bytes *b)
         now += wait;
         if (take(b, 1) == 255)
             c.ended = 1;
+        /* The card's count (audio-rest-1): a piece on its way, and a
+         * reading - any number, the service is not trusted to be right. */
+        int what = (int)take(b, 1);
+        if (what & 1)
+            vplay_aclock_sending(&c, (double)(take(b, 2) % 20000));
+        if (what & 2)
+            vplay_aclock_played(&c, (double)take(b, 2) - 1000, now + (double)take(b, 1) / 4 - 32);
         double at = vplay_aclock_ms(&c, now + (double)take(b, 1));
         if (!(at == at) || at < base - 1e-6)
             abort();
-        if (!c.ended && at > base + c.sent * 1e3 / rate + 1e-6)
+        if (!c.ended && at > base + (c.sent + c.sending) * 1e3 / rate + 1e-6)
             abort(); /* past what was sent */
         if (c.depth < -1 || !(c.depth == c.depth))
             abort();

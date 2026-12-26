@@ -336,6 +336,24 @@ static inline void vplay_interleave(enum vplay_sample kind, int planar, const ui
 #define VPLAY_DEPTH_AFTER_MS 200.0
 #define VPLAY_SLEW_MS 1.0
 
+/* The card's own count (audio-rest-1): the audio service answers
+ * POSITION (taaj_audio_position) - the frames of this stream the card
+ * has played since its start, from the card's DMA position, standing
+ * still while the card plays silence for it (the stream ran dry, or
+ * the driver fell behind the card). When it does, its readings are the
+ * clock's fixes, each taken whole (the count is within a millisecond
+ * of the card, audio-k239-k242-1's measure), and the guess above is not
+ * used: neither the depth nor the slew. vplay asks it at most every
+ * VPLAY_POSITION_EVERY_MS, when it reads the clock. Between readings
+ * the clock runs on the monotonic one, but only while the count moved
+ * since the reading before (a card not yet started, or playing silence
+ * for the stream, holds the clock where the count stands) and at most
+ * VPLAY_RUN_ON_MS past the last reading. Once the film's sound has all
+ * been sent and the count has reached its end, the clock runs on past
+ * it as before. */
+#define VPLAY_POSITION_EVERY_MS 10.0
+#define VPLAY_RUN_ON_MS 50.0
+
 struct vplay_aclock {
     double rate;     /* frames a second */
     double base_ms;  /* film time of the first frame sent since the start */
@@ -349,6 +367,10 @@ struct vplay_aclock {
     int snap;           /* the queue may have run dry: the next fix taken whole */
     int ended;       /* the film's sound all sent: the clock runs on past it */
     long fixes;
+    /* The card's count (audio-rest-1): */
+    int by_position;    /* the fixes are the card's count, not the guess */
+    int moving;         /* the count moved between the last two readings */
+    double sending;     /* frames of the send under way, not yet in `sent` */
 };
 
 /* Started (again, after a seek or a pause) at film time `base_ms`;
@@ -365,12 +387,51 @@ static inline void vplay_aclock_start(struct vplay_aclock *c, double rate, doubl
 /* The frames heard at monotonic `now` by the clock as it runs. */
 static inline double vplay_aclock_heard(const struct vplay_aclock *c, double now)
 {
-    double heard = c->fix_pos + (now - c->fix_ms) * c->rate / 1e3;
+    double run = now - c->fix_ms;
+    if (c->by_position && (!c->ended || c->fix_pos < c->sent)) {
+        if (!c->moving || run < 0)
+            run = 0;
+        else if (run > VPLAY_RUN_ON_MS)
+            run = VPLAY_RUN_ON_MS;
+    }
+    double heard = c->fix_pos + run * c->rate / 1e3;
     if (heard < 0)
         heard = 0;
-    if (!c->ended && heard > c->sent)
-        heard = c->sent;
+    /* The card's count may pass the frames of a send not yet answered
+     * (the service takes them before it answers a held send). */
+    double most = c->sent + (c->by_position ? c->sending : 0);
+    if (!c->ended && heard > most)
+        heard = most;
     return heard;
+}
+
+/* A piece of `frames` frames on its way to the service (audio-rest-1):
+ * until its send is answered the card's count may already be in it. */
+static inline void vplay_aclock_sending(struct vplay_aclock *c, double frames)
+{
+    c->sending = frames;
+}
+
+/* The card's count (audio-rest-1): `played` frames of the stream since
+ * the card's start, read at monotonic `at` (the middle of the request).
+ * Taken whole as the clock's fix. Not before the first send (the clock
+ * has not started), and not once the sound has all been sent and the
+ * count has reached its end (the clock runs on past it). */
+static inline void vplay_aclock_played(struct vplay_aclock *c, double played, double at)
+{
+    if (c->start_ms < 0 || !(played >= 0) || !(at == at))
+        return;
+    if (c->ended && c->by_position && c->fix_pos >= c->sent)
+        return;
+    double most = c->sent + c->sending;
+    if (played > most)
+        played = most;
+    c->moving = c->by_position ? played > c->fix_pos : played > 0;
+    c->by_position = 1;
+    c->fix_ms = at;
+    c->fix_pos = played;
+    c->snap = 0;
+    c->fixes++;
 }
 
 /* `frames` sent: the send began at `before` and returned at `after`
@@ -394,6 +455,9 @@ static inline int vplay_aclock_sent(struct vplay_aclock *c, double frames, doubl
         c->snap = 1; /* all that was sent heard by the clock: maybe dry since */
     double heard = vplay_aclock_heard(c, after);
     c->sent += frames;
+    c->sending = 0;
+    if (c->by_position)
+        return 0; /* the card's count makes the fixes */
     if (after - before < VPLAY_WAITED_MS)
         return 0;
     int measured = 0;

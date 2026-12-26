@@ -25,6 +25,8 @@
  *   [vplay] NAME: a window of WxH            (playing)
  *   [vplay] NAME: the first frame shown
  *   [vplay] NAME: the sound's clock: D ms ahead of the ear (the card's lead L ms)
+ *                                  (or, the service answering POSITION:
+ *                                  D ms ahead of the ear (the card's count))
  *   [vplay] NAME: to T ms                    (Left, Right: a seek)
  *   [vplay] NAME: the first frame after the seek: K ms
  *   [vplay] NAME: the window resized to WxH: the film drawn at FWxFH
@@ -153,6 +155,10 @@ struct sound {
     double depth;   /* the clock's, kept across seeks; negative: not measured */
     double sent_total;
     double kept_ms; /* put back by the last pause */
+    /* The card's count (audio-rest-1, POSITION): the main thread's. */
+    int no_position;  /* the service does not answer it: the guess */
+    int said_clock;   /* the clock's line printed */
+    double asked_ms;  /* monotonic ms POSITION was last asked */
 
     /* The main thread's: */
     int16_t *convert;
@@ -265,6 +271,7 @@ static void *sound_thread(void *argument)
         s->ring_head = (s->ring_head + n) % s->ring_size;
         s->ring_fill -= n;
         history_add(s, piece, n);
+        vplay_aclock_sending(&s->clock, (double)(n / s->frame_bytes));
         int generation = s->generation;
         s->busy = 1;
         pthread_cond_broadcast(&s->changed);
@@ -293,8 +300,13 @@ static void *sound_thread(void *argument)
                     if (generation == s->generation)
                         s->clock.depth += lead_ms * s->rate / 1e3;
                     s->depth = s->clock.depth;
-                    printf("[vplay] %s: the sound's clock: %.1f ms ahead of the ear (the card's lead %.1f ms)\n", name,
-                           s->depth * 1e3 / s->rate, lead_ms);
+                    /* Said by the card's count instead where the
+                     * service answers it (sound_ask_position). */
+                    if (!s->said_clock && s->no_position)
+                        printf("[vplay] %s: the sound's clock: %.1f ms ahead of the ear (the card's lead %.1f ms)\n",
+                               name, s->depth * 1e3 / s->rate, lead_ms);
+                    if (s->no_position)
+                        s->said_clock = 1;
                 }
             }
         }
@@ -327,9 +339,59 @@ static void sound_flush(struct sound *s)
     avcodec_flush_buffers(s->codec);
 }
 
+/* The card's count asked (audio-rest-1): POSITION, at most every
+ * VPLAY_POSITION_EVERY_MS (or now, if `now_too`), made the clock's fix.
+ * Asked by the main thread only - the one that seeks, pauses and starts
+ * the card again - so a reading is of the card's current start; one
+ * taken across a flush or a pause (the generation moved) is dropped.
+ * If the service does not answer it, the clock keeps its guess. */
+static void sound_ask_position(struct sound *s, int now_too)
+{
+    pthread_mutex_lock(&s->lock);
+    double now = now_ms();
+    int ask = !s->no_position && !s->held && s->clock.start_ms >= 0
+              && (now_too || now - s->asked_ms >= VPLAY_POSITION_EVERY_MS);
+    int generation = s->generation;
+    if (ask)
+        s->asked_ms = now;
+    pthread_mutex_unlock(&s->lock);
+    if (!ask)
+        return;
+    struct taaj_audio_position position;
+    double before = now_ms();
+    int asked = taaj_audio_position(s->card, &position);
+    int error = errno;
+    double after = now_ms();
+    pthread_mutex_lock(&s->lock);
+    if (asked < 0) {
+        if (error != EAGAIN) {
+            s->no_position = 1;
+            printf("[vplay] %s: the card's count is not answered (%s): the clock reckoned from the sends\n", name,
+                   strerror(error));
+            if (!s->said_clock && s->depth >= 0) {
+                /* The guess was measured meanwhile and not said. */
+                s->said_clock = 1;
+                printf("[vplay] %s: the sound's clock: %.1f ms ahead of the ear (reckoned)\n", name,
+                       s->depth * 1e3 / s->rate);
+            }
+        }
+    } else if (generation == s->generation && !s->held) {
+        vplay_aclock_played(&s->clock, (double)position.played, (before + after) / 2);
+        double ahead = s->clock.sent - (double)position.played;
+        if (!s->said_clock && s->clock.by_position && position.played > 0
+            && s->clock.sent * 1e3 / s->rate >= VPLAY_DEPTH_AFTER_MS) {
+            s->said_clock = 1;
+            printf("[vplay] %s: the sound's clock: %.1f ms ahead of the ear (the card's count)\n", name,
+                   (ahead > 0 ? ahead : 0) * 1e3 / s->rate);
+        }
+    }
+    pthread_mutex_unlock(&s->lock);
+}
+
 /* The film time heard now; negative before the first send. */
 static double sound_clock(struct sound *s)
 {
+    sound_ask_position(s, 0);
     pthread_mutex_lock(&s->lock);
     double ms = vplay_aclock_ms(&s->clock, now_ms());
     pthread_mutex_unlock(&s->lock);
@@ -982,6 +1044,7 @@ static void seek_to(struct player *p, double target, int exact)
 static int sound_hold(struct player *p, double *at)
 {
     struct sound *s = &p->sound;
+    sound_ask_position(s, 1); /* the card's count now: what the ear heard */
     pthread_mutex_lock(&s->lock);
     s->held = 1;
     s->generation++; /* the send under way is not counted: its piece is in the history */

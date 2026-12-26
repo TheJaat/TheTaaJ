@@ -600,6 +600,153 @@ static void after_underrun(void)
     CHECK(c.snap == 0);
 }
 
+/* The card's count as the clock (audio-rest-1): the audio service's
+ * POSITION, read every VPLAY_POSITION_EVERY_MS as vplay's main thread
+ * reads it, against the service above - whose `heard` is the count. */
+static double truth_ms(const struct service *v, double base)
+{
+    return base + v->heard * 1e3 / v->rate;
+}
+
+static void position_clock(void)
+{
+    struct service v = { 48000, 19200, 0, 0, 1000 };
+    struct vplay_aclock c;
+    vplay_aclock_start(&c, 48000, 3000, -1);
+    vplay_aclock_played(&c, 0, v.now); /* before the first send: not started */
+    CHECK(!c.by_position && vplay_aclock_ms(&c, v.now) < 0);
+    /* The first send; the card not yet playing (the service joins a
+     * stream once a lead is queued): the count says 0, and the clock
+     * stays at the film's start, not running on. */
+    service_send(&v, &c, 960);
+    vplay_aclock_played(&c, 0, v.now);
+    CHECK(c.by_position && !c.moving);
+    CHECK(vplay_aclock_ms(&c, v.now + 30) == 3000);
+    /* Steady: the sends paced by the service, a reading every 10 ms;
+     * the clock within a tenth of a millisecond of the card at every
+     * moment, never back by more. */
+    double next = v.now;
+    double worst = 0;
+    while (v.now < 4000) {
+        service_send(&v, &c, 960);
+        if (v.now >= next) {
+            vplay_aclock_played(&c, v.heard, v.now);
+            next = v.now + VPLAY_POSITION_EVERY_MS;
+        }
+        double off = vplay_aclock_ms(&c, v.now) - truth_ms(&v, 3000);
+        if (off < 0)
+            off = -off;
+        if (off > worst)
+            worst = off;
+    }
+    CHECK(worst < 0.1);
+    CHECK(c.depth < 0); /* the guess never measured */
+    /* No send fixes the clock now: a send that waited long changes
+     * nothing (it would have slewed or snapped the guess). */
+    double fix_ms = c.fix_ms, fix_pos = c.fix_pos;
+    vplay_aclock_sent(&c, 960, v.now, v.now + 300);
+    CHECK(c.fix_ms == fix_ms && c.fix_pos == fix_pos);
+    c.sent -= 960; /* (the test's send undone: the service never had it) */
+
+    /* The program falls behind: the queue runs out, the card plays
+     * silence for the stream; the count stands still, and so does the
+     * clock - at what was sent. */
+    service_run(&v, 1000, 0.5);
+    CHECK(v.queue == 0);
+    vplay_aclock_played(&c, v.heard, v.now);
+    vplay_aclock_played(&c, v.heard, v.now + 10);
+    CHECK(!c.moving);
+    CHECK(vplay_aclock_ms(&c, v.now + 200) == truth_ms(&v, 3000));
+
+    /* The driver falls behind the card with sound still queued (the
+     * card's underrun): the count stands still while the queue does
+     * not run out - the clock, after the reading that shows it, too. */
+    for (int i = 0; i < 30; i++)
+        service_send(&v, &c, 960);
+    vplay_aclock_played(&c, v.heard, v.now);
+    service_run(&v, 10, 0.5);
+    vplay_aclock_played(&c, v.heard, v.now);
+    CHECK(c.moving);
+    double stuck = v.heard;
+    vplay_aclock_played(&c, stuck, v.now + 10); /* the card silent */
+    CHECK(!c.moving);
+    CHECK(vplay_aclock_ms(&c, v.now + 25) == 3000 + stuck * 1e3 / 48000);
+    vplay_aclock_played(&c, stuck + 480, v.now + 20); /* playing again */
+    CHECK(c.moving && vplay_aclock_ms(&c, v.now + 25) == 3000 + (stuck + 720) * 1e3 / 48000);
+    /* No reading for a long time (the service slow to answer): the
+     * clock runs on at most VPLAY_RUN_ON_MS past the last. */
+    CHECK(vplay_aclock_ms(&c, v.now + 20 + 500) == 3000 + (stuck + 480) * 1e3 / 48000 + VPLAY_RUN_ON_MS);
+    /* A reading back in time is taken: the card is the master. */
+    vplay_aclock_played(&c, stuck, v.now + 30);
+    CHECK(vplay_aclock_ms(&c, v.now + 30) == 3000 + stuck * 1e3 / 48000);
+
+    /* The count may be in a send not yet answered (a held send's
+     * frames are taken first): up to it, not past. */
+    struct vplay_aclock d;
+    vplay_aclock_start(&d, 48000, 0, -1);
+    vplay_aclock_sent(&d, 960, 100, 100.1);
+    vplay_aclock_sending(&d, 960);
+    vplay_aclock_played(&d, 1500, 120);
+    CHECK(d.fix_pos == 1500 && vplay_aclock_ms(&d, 120) == 1500 / 48.0);
+    vplay_aclock_played(&d, 5000, 130); /* past what was sent: held at it */
+    CHECK(d.fix_pos == 1920);
+    CHECK(vplay_aclock_ms(&d, 200) == 40);
+    vplay_aclock_sent(&d, 960, 120, 140);
+    CHECK(d.sending == 0 && d.sent == 1920);
+    vplay_aclock_played(&d, -1, 150); /* nonsense: ignored */
+    vplay_aclock_played(&d, 0.0 / 0.0, 150);
+    CHECK(d.fix_pos == 1920 && d.fix_ms == 130);
+
+    /* The film's sound all sent: the count plays it out, then the clock
+     * runs on past it; readings after the end change nothing. */
+    vplay_aclock_start(&d, 48000, 0, -1);
+    vplay_aclock_sent(&d, 4800, 0, 0.1);
+    vplay_aclock_played(&d, 0, 1);
+    d.ended = 1;
+    vplay_aclock_played(&d, 2400, 51);
+    vplay_aclock_played(&d, 4800, 101);
+    CHECK(vplay_aclock_ms(&d, 101) == 100);
+    CHECK(vplay_aclock_ms(&d, 1101) == 1100); /* past the sound, uncapped */
+    vplay_aclock_played(&d, 4800, 1201);
+    CHECK(d.fix_ms == 101 && vplay_aclock_ms(&d, 1201) == 1200);
+    /* ... but a stall in its tail still holds it. */
+    vplay_aclock_start(&d, 48000, 0, -1);
+    vplay_aclock_sent(&d, 4800, 0, 0.1);
+    d.ended = 1;
+    vplay_aclock_played(&d, 2400, 51);
+    vplay_aclock_played(&d, 2400, 61);
+    CHECK(vplay_aclock_ms(&d, 500) == 50);
+
+    /* Paused after all was heard, by the count: the clock runs on. */
+    vplay_aclock_run_on(&d, 5000, 2000);
+    vplay_aclock_played(&d, 0, 2010);
+    CHECK(vplay_aclock_ms(&d, 2300) == 5300);
+}
+
+/* A pause by the card's count (audio-rest-1): read just before the
+ * pause, the frame sent first again is the card's, to a frame. */
+static void pause_by_position(void)
+{
+    for (int trial = 0; trial < 4; trial++) {
+        struct service v = { 48000, 19200, 0, 0, 1000 };
+        struct vplay_aclock c;
+        vplay_aclock_start(&c, 48000, 2000, -1);
+        double taken = 0, next = 0;
+        while (v.now < 1700 + 900 * trial) {
+            service_send(&v, &c, 960);
+            taken += 960;
+            if (v.now >= next) {
+                vplay_aclock_played(&c, v.heard, v.now);
+                next = v.now + 10;
+            }
+        }
+        vplay_aclock_played(&c, v.heard, v.now); /* sound_hold's reading */
+        double heard = vplay_aclock_heard(&c, v.now);
+        long back = vplay_replay(taken, heard, 48000);
+        CHECK(back > 0 && taken - (double)back > v.heard - 1 && taken - (double)back < v.heard + 1);
+    }
+}
+
 int main(void)
 {
     fit();
@@ -618,6 +765,8 @@ int main(void)
     pause_kept();
     depth_after_stall();
     after_underrun();
+    position_clock();
+    pause_by_position();
     bar();
     srt();
     if (failures) {
