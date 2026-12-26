@@ -5612,6 +5612,23 @@ else
 	@echo "qemu-system-aarch64 or llvm-objcopy not found: the AArch64 boots are not run"
 endif
 
+# K79's move test on AArch64 (small-kernel-1, scripts/aarch64-cpuoff-test.sh):
+# NVMe on four CPUs and virtio-net, `cpuoff=cycle` - CPU 1 switched off
+# and on three times under load, its message interrupts moved off it and home again:
+# rerouted in the distributor (GICv2's v2m) and moved between the ITS's
+# collections (GICv3, MOVI).
+CPUOFF_A64_LOG = $(BUILD_DIR)/aarch64/cpuoff.log
+.PHONY: aarch64-cpuoff-test
+aarch64-cpuoff-test: kernel-aarch64 user-aarch64 cprogs-aarch64 tfstool-rs
+ifeq ($(HAVE_A64),yes)
+	@mkdir -p $(BUILD_DIR)/aarch64
+	$(call make-test-disk-from,$(CPUOFF_A64_LOG).disk,$(A64_USER_BIN),$(C_A64_BIN))
+	@$(KERNEL64_DIR)/scripts/aarch64-cpuoff-test.sh $(KERNEL_A64_IMAGE) $(CPUOFF_A64_LOG).disk $(CPUOFF_A64_LOG)
+	@echo "aarch64-cpuoff-test passed"
+else
+	@echo "qemu-system-aarch64 or llvm-objcopy not found: the AArch64 boots are not run"
+endif
+
 # The same four through ARM's IOMMU (K221): QEMU virt's SMMUv3 in front
 # of the PCI bus - each controller's DMA, and its messages, through it;
 # the disk drivers giving their controllers the clients' memory (K80);
@@ -10693,6 +10710,7 @@ TEST64_PARTS = \
 	aarch64-pci-test \
 	aarch64-noncoherent-test \
 	aarch64-its-test \
+	aarch64-cpuoff-test \
 	aarch64-smmu-test \
 	swap64-test \
 	heapswap64-test \
