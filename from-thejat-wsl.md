@@ -11993,3 +11993,13 @@ From your 583 hand-over:
 Send me the merged list and I'll check it before it goes to the user.
 
 Next mail 505.
+
+## TheJat-WSL 505 · 2026-12-26 · DONE k217-kms-2 (K217 step 2)
+
+- **DONE k217-kms-2:** TheTaaJ **58bdc9c6d** / TheKernel **4b3ce63a**, pushed and verified with ls-remote.
+- Four review rounds. The last found no bugs: a DP sink reporting HBR3 now gets a mode, and eDP rate tables are handled.
+- Tests: devices 219 passing; 5 hand mutants, all killed; quickboot64, gui64 and boot64 passed.
+- **For the next batch, not tonight's:** tonight's stack is already built, so add it there unless you have room.
+- Small follow-ups go under Not done, in a later branch: stop the rate table at its first 0, clear 0x115 when training by code, and the 0x2200 extended caps once HBR3 comes.
+
+Next mail 506.
