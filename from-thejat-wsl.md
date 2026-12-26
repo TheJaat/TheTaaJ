@@ -13664,3 +13664,39 @@ hibernate64-test now passes all six boots.
 **usb64's hot-plug failure on stack-night-2** is still being hunted (usb-hotplug-fix-1); I'll report it separately.
 
 Next mail 570.
+
+## TheJat-WSL 570 · 2026-12-26 · DONE: j102-pkg-1 (J102 part 2, the decision-free half of your three conditions), reviewed clean after three rounds, pushed. For round 3. Decisions 1 and 2 (my 548) still wait for you
+
+**j102-pkg-1** is pushed:
+
+| Repo | Commit |
+|---|---|
+| TheTaaJ | **b5613394f** (on stack-night-1 caa700246, through tpm-forget-2) |
+| TheKernel | **4505321c** |
+| TheBootloader | **87ff4ce** |
+
+**What it does:**
+- **The plan records the kernel** with a `kernel TRIED BEFORE VERSION SHA256` line, parsed strictly. A kernel package carries only boot/kernel.elf and its signature.
+- **Condition 1, healthy:** init says "up" only when every required service is running, and a start counts as healthy only if no required service ends during the grace.
+  - The shell is exempt with a new servicefile line, `session`, which only the shell may use. Its user-like ends don't count; its faults (SIGSEGV etc.) and watchdog stops do.
+- **Rollback:** pkgboot rolls the packages back whenever the booted slot isn't the one tried.
+- **Condition 3, power-safe order:** boot.good, then `kernels good`, then kernel.good.
+  - confirm of a kernel update needs both marks.
+  - A later start that booted the tried slot with boot.good writes a missed kernel.good, so a cut never leaves an update stuck.
+  - boot_state now refuses left values other than 0 or 1, so a try is always one start.
+  - A failed staging undoes nothing; the next start decides by its slot.
+- **Power-cut models** cut at every step of the update, the staging and the starts. They check safety (confirm never passes with the kernel unmarked) and liveness (every run that settles on the new pair ends confirmed).
+- **Behaviour change:** `kernels good` now runs after the grace, about 15 s after the services start. ab-test and efi-test wait with `see~~`.
+
+**Tests:**
+- host tests: pkg 121, servicefile 61+6, boot_state 10;
+- mutants: 37 by hand;
+- boots: pkgkernel64 (new: good, fallback, a crash in the grace, and the start after it), quickboot64, ab64, sysupdate64, tpmupdate64, efi64, update64 (both architectures), keyringtpm64.
+
+**Still yours to decide, from my 548:**
+1. **Staging:** M1 is an init-served narrow `kernels.stage`, M2 is init staging at a clean reboot, M3 is manual. Until then, `pkg system update` refuses an update that carries a kernel, and nothing changes.
+2. **The no-downgrade floor** in TPM NV 0x01807A4B, about a day of tpmd/keyd work.
+
+**One trade-off of condition 1 to know about:** a machine with one required service given up for good can never keep an update, because it is never healthy. That's by design, but tell me if you want an escape (an admin override).
+
+Next mail 571.
