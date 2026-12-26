@@ -372,15 +372,24 @@ pub fn open<S: Suite>(key: &Secret, aad: &[u8], sealed: &[u8]) -> Result<Vec<u8>
 /// a sealing key and a signing key that have nothing in common. A
 /// `SignHybrid` key is 64 bytes of HKDF's output, both its seeds.
 pub fn derive<S: Suite>(key: &Secret, kind: Kind, context: &[u8]) -> Result<Secret, Error> {
+    let mut derived = Secret { bytes: [0; SECRET_MAX], length: kind.secret_length() };
+    derive_into::<S>(key, kind, context, &mut derived)?;
+    Ok(derived)
+}
+
+/// `derive`, into `out` where it lies (its bytes wiped first, its length
+/// the kind's).
+fn derive_into<S: Suite>(key: &Secret, kind: Kind, context: &[u8], out: &mut Secret) -> Result<(), Error> {
     if context.len() > CONTEXT_MAX {
         return Err(Error::Length);
     }
     let mut info = Vec::with_capacity(1 + context.len());
     info.push(kind as u8);
     info.extend_from_slice(context);
-    let mut derived = Secret { bytes: [0; SECRET_MAX], length: kind.secret_length() };
-    S::hkdf_sha256(DERIVE_SALT, key.bytes(), &info, &mut derived.bytes[..derived.length]).expect("64 bytes is in range");
-    Ok(derived)
+    crypto::ct::wipe(&mut out.bytes);
+    out.length = kind.secret_length();
+    S::hkdf_sha256(DERIVE_SALT, key.bytes(), &info, &mut out.bytes[..out.length]).expect("64 bytes is in range");
+    Ok(())
 }
 
 /// An Ed25519 signature of `message` by the seed `key` (a `Sign` key's).
@@ -448,6 +457,39 @@ fn key_path(directory: &str, name: &str) -> String {
 /// A user's ring's directory.
 pub fn user_directory(number: u32) -> String {
     alloc::format!("{USERS_DIRECTORY}/{number}")
+}
+
+/// How many set-aside rings of a user are kept (keyd-lock-1's sixth
+/// review): `NUMBER.retired` (the newest), then `.retired.1` up to
+/// `.retired.3` (the oldest), which the next set-aside drops.
+pub const RETIRED_KEEP: usize = 4;
+
+/// The names user `number`'s set-aside rings go by, newest first.
+pub fn retired_names(number: u32) -> Vec<String> {
+    let directory = user_directory(number);
+    (0..RETIRED_KEEP)
+        .map(|n| if n == 0 { alloc::format!("{directory}.retired") } else { alloc::format!("{directory}.retired.{n}") })
+        .collect()
+}
+
+/// What setting user `number`'s ring aside does to the ones set aside
+/// before (sixth review: a second set-aside used to remove the first):
+/// the oldest dropped only if every name is taken, then each moved one
+/// place older (the moves in order), so that `NUMBER.retired` is free
+/// for the ring. `present` says whether a name is taken now.
+pub struct RetirePlan {
+    pub drop: Option<String>,
+    pub moves: Vec<(String, String)>,
+}
+
+pub fn retire_plan(number: u32, present: &mut dyn FnMut(&str) -> bool) -> RetirePlan {
+    let names = retired_names(number);
+    // The run of taken names from the newest; it ends at the first free.
+    let run = names.iter().take_while(|name| present(name)).count();
+    let drop = (run == RETIRED_KEEP).then(|| names[RETIRED_KEEP - 1].clone());
+    let last = run.min(RETIRED_KEEP - 1);
+    let moves = (0..last).rev().map(|n| (names[n].clone(), names[n + 1].clone())).collect();
+    RetirePlan { drop, moves }
 }
 
 fn wrap_aad(directory: &str) -> Vec<u8> {
@@ -1430,13 +1472,21 @@ impl Ring {
     /// begin with - and then that test's count is changed on purpose,
     /// in review (TheJat-WSL's, mailbox 25).
     pub fn hibernate_key<S: Suite>(&self, salt: &[u8]) -> Result<Secret, Error> {
+        let mut key = Secret { bytes: [0; SECRET_MAX], length: Kind::Seal.secret_length() };
+        self.hibernate_key_into::<S>(salt, &mut key)?;
+        Ok(key)
+    }
+
+    /// The same, made in `out` where it lies (keyd-lock-1's fourth
+    /// review: keyd's kept key, never moved).
+    pub fn hibernate_key_into<S: Suite>(&self, salt: &[u8], out: &mut Secret) -> Result<(), Error> {
         if salt.len() != HIBERNATE_SALT {
             return Err(Error::Length);
         }
         let mut context = [0u8; HIBERNATE_LABEL.len() + HIBERNATE_SALT];
         context[..HIBERNATE_LABEL.len()].copy_from_slice(HIBERNATE_LABEL);
         context[HIBERNATE_LABEL.len()..].copy_from_slice(salt);
-        self.derive_from_master::<S>(Kind::Seal, &context)
+        self.derive_from_master_into::<S>(Kind::Seal, &context, out)
     }
 
     /// The key a user's files on the TaajFS volume `volume_id` are sealed
@@ -1480,7 +1530,15 @@ impl Ring {
     /// `derive` from the master key: private, called three times - by
     /// `hibernate_key`, `volume_key` and `volume_wrap_key` (see there).
     fn derive_from_master<S: Suite>(&self, kind: Kind, context: &[u8]) -> Result<Secret, Error> {
-        derive::<S>(self.master()?, kind, context)
+        let mut derived = Secret { bytes: [0; SECRET_MAX], length: kind.secret_length() };
+        self.derive_from_master_into::<S>(kind, context, &mut derived)?;
+        Ok(derived)
+    }
+
+    /// The same, into `out` where it lies (keyd-lock-1's fourth review).
+    /// The one derivation straight from the master key.
+    fn derive_from_master_into<S: Suite>(&self, kind: Kind, context: &[u8], out: &mut Secret) -> Result<(), Error> {
+        derive_into::<S>(self.master()?, kind, context, out)
     }
 
     /// The master key forgotten (wiped).
@@ -1803,6 +1861,248 @@ pub fn wifi_refuses(message: &[u8]) -> Option<&'static [u8]> {
 /// keyring.wifi, or None: it seals and unseals alone.
 pub fn wifi_key_refuses(message: &[u8]) -> Option<&'static [u8]> {
     seal_key_refuses(message, b"a key had on keyring.wifi seals and unseals alone")
+}
+
+/// What keyd does with a Rewrap of a user's ring (users-4; keyd-lock-1's
+/// review, bug 2), by whether keyd holds it unlocked and how many session
+/// channels hold it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum RewrapAnswer {
+    /// Unlocked: wrapped again under the new password.
+    Rewrap,
+    /// No session of theirs: LOCKED (or NO_SUCH) - the log-in then sets
+    /// the ring aside, as a reset of a logged-out user's password does.
+    NotLive,
+    /// Locked while a session holds it (its screen lock): REFUSED - the
+    /// log-in tells the administrator to unlock that screen first.
+    LiveLocked,
+}
+
+pub fn rewrap_answer(unlocked: bool, channels: u32) -> RewrapAnswer {
+    match (unlocked, channels) {
+        (true, _) => RewrapAnswer::Rewrap,
+        (false, 0) => RewrapAnswer::NotLive,
+        (false, _) => RewrapAnswer::LiveLocked,
+    }
+}
+
+/// What keyd said to `passwd`'s Rewrap with the new password.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum RewrapSaid {
+    /// OK: the ring opens with the new password now.
+    Rewrapped,
+    /// REFUSED: a live session's screen lock keeps it locked.
+    Refused,
+    /// LOCKED: no session of theirs - set aside once the list is written.
+    NotLive,
+    /// NO_SUCH: they have no ring.
+    NoRing,
+    /// keyd answered it with another refusal (its disk, a length):
+    /// nothing changed.
+    Failed,
+    /// Sent, and no answer: the ring may follow the new password.
+    Unknown,
+    /// No keyring.admin here: passwd stops.
+    NoKeyd,
+}
+
+/// How `passwd` ended.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum PasswdDone {
+    /// Nothing written: the ring cannot follow now (`RewrapSaid::Refused`
+    /// or `Failed`), or the list could not be written and the ring was not
+    /// touched.
+    NothingChanged(RewrapSaid),
+    /// The password changed, and the ring: rewrapped, set aside (true:
+    /// done, false: could not be), or there is none.
+    Changed(RingAfter),
+    /// The ring opens with the new password, but the list could not be
+    /// written: the old password is still the log-in's. `passwd` again
+    /// (the ring follows any password it sets) mends it.
+    RingAheadOfList,
+    /// keyd did not answer the Rewrap: the ring may or may not follow
+    /// the new password; nothing else written.
+    Unknown,
+    /// As `RingAheadOfList`, for a ring no session holds (its owner
+    /// logged out): `passwd` again with the same new password mends it
+    /// (fifth review).
+    LoggedOutRingAheadOfList,
+    /// No session held the ring, and the new password could not be tried
+    /// on it (keyd refused the Session for another reason than a wrong
+    /// password: too soon after one, its table full, its disk, no
+    /// answer): nothing written, the ring kept (fourth review).
+    NotTried,
+}
+
+/// What trying the new password on a ring no session holds said
+/// (keyd-lock-1's fourth review): only a real wrong password (FORGED)
+/// lets `passwd` set the ring aside.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum RingTry {
+    /// The Session unlocked it: the new password opens it already.
+    Opens,
+    /// FORGED: the new password does not open it.
+    Forged,
+    /// DAMAGED: no password opens it (undecodable, its parameters bad, a
+    /// check failing) - set aside as for FORGED (fifth review).
+    Damaged,
+    /// Refused for anything else, or no answer: not known.
+    Other,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum RingAfter {
+    Rewrapped,
+    SetAside(bool),
+    /// Damaged - no password opens it - and set aside (true: done).
+    DamagedSetAside(bool),
+    /// No session held it, but the new password opens it already (a
+    /// Rewrap before a cut, passwd run again after the logout): kept.
+    FollowsAlready,
+    None,
+}
+
+/// `passwd NAME`'s order (keyd-lock-1's second review, bug 2): the ring
+/// first, wrapped under the new password while a session holds it
+/// unlocked - then the password list and slot (`write`), and only for a
+/// ring no session holds, setting it aside (`retire`) after the list is
+/// written. A screen lock at any moment before the Rewrap makes it
+/// REFUSED, and then nothing is written: there is no state where the list
+/// has the new password and a live ring opens only with the old.
+pub fn passwd(rewrap: &mut dyn FnMut() -> RewrapSaid, write: &mut dyn FnMut() -> bool, opens: &mut dyn FnMut() -> RingTry, retire: &mut dyn FnMut() -> bool) -> PasswdDone {
+    match rewrap() {
+        RewrapSaid::Rewrapped if write() => PasswdDone::Changed(RingAfter::Rewrapped),
+        RewrapSaid::Rewrapped => PasswdDone::RingAheadOfList,
+        // No session: the new password tried on the ring first, before
+        // anything is written. One it opens already (a Rewrap before a
+        // cut, mended after the logout) is kept (third review, bug 1);
+        // only a real wrong password (FORGED) sets it aside - a Session
+        // refused for anything else (too soon after a wrong password, a
+        // full table, keyd's disk, no answer) says nothing about the
+        // password, and nothing is written (fourth review).
+        RewrapSaid::NotLive => match opens() {
+            RingTry::Opens if write() => PasswdDone::Changed(RingAfter::FollowsAlready),
+            RingTry::Opens => PasswdDone::LoggedOutRingAheadOfList,
+            RingTry::Forged if write() => PasswdDone::Changed(RingAfter::SetAside(retire())),
+            RingTry::Forged => PasswdDone::NothingChanged(RewrapSaid::NotLive),
+            // No password opens a damaged ring: set aside as for a
+            // wrong one, said as damaged (fifth review).
+            RingTry::Damaged if write() => PasswdDone::Changed(RingAfter::DamagedSetAside(retire())),
+            RingTry::Damaged => PasswdDone::NothingChanged(RewrapSaid::NotLive),
+            RingTry::Other => PasswdDone::NotTried,
+        },
+        RewrapSaid::Unknown => PasswdDone::Unknown,
+        RewrapSaid::NoRing if write() => PasswdDone::Changed(RingAfter::None),
+        said => PasswdDone::NothingChanged(said),
+    }
+}
+
+/// Session unlocked user N's ring, but its channel could not be made
+/// (keyd holds as many as it may): whether keyd locks the ring again.
+pub fn relock_after_refused_session(was_unlocked: bool, channels: u32) -> bool {
+    !was_unlocked || channels == 0
+}
+
+/// A user's hibernation key kept while their ring is locked with their
+/// screen (keyd-lock-1's review, point 5): at the lock keyd picks a salt
+/// of its own and keeps the image key `Ring::hibernate_key` gives for it
+/// - that key alone, never the master key - so that a hibernate while
+/// the screen is locked still writes an image sealed under the user's own
+/// ring, and its resume still needs their password (the ring unlocked
+/// derives the same key from the salt in the image's header). Wiped when
+/// dropped (Secret's drop).
+pub struct HeldHibernate {
+    salt: [u8; HIBERNATE_SALT],
+    key: Secret,
+}
+
+impl HeldHibernate {
+    /// Made in `slot` from the unlocked `ring`, just before it is locked:
+    /// the salt and key filled where they are kept, never moved through a
+    /// Result or an Option (keyd-lock-1's fourth review). On an error the
+    /// slot is None.
+    pub fn hold_in<S: Suite>(slot: &mut Option<HeldHibernate>, ring: &Ring, random: &mut dyn Random) -> Result<(), Error> {
+        *slot = None;
+        let HeldHibernate { salt, key } = slot.insert(HeldHibernate { salt: [0; HIBERNATE_SALT], key: Secret { bytes: [0; SECRET_MAX], length: 32 } });
+        let made = random.fill(salt).and_then(|()| ring.hibernate_key_into::<S>(salt, key));
+        if made.is_err() {
+            *slot = None;
+        }
+        made
+    }
+
+    /// Made from the unlocked `ring` (tests: moves the key).
+    #[cfg(test)]
+    pub fn hold<S: Suite>(ring: &Ring, random: &mut dyn Random) -> Result<HeldHibernate, Error> {
+        let mut salt = [0u8; HIBERNATE_SALT];
+        random.fill(&mut salt)?;
+        let key = ring.hibernate_key::<S>(&salt)?;
+        Ok(HeldHibernate { salt, key })
+    }
+
+    /// HibernateUser's answer's data while the ring is locked: the salt,
+    /// then the key - 48 bytes, where an unlocked ring's is the key alone
+    /// for the salt asked.
+    pub fn answer(&self, reply: &mut Vec<u8>) {
+        reply.extend_from_slice(&self.salt);
+        reply.extend_from_slice(self.key.bytes());
+    }
+}
+
+/// HibernateUser's answer while the ring is locked with its screen: the
+/// kept key's salt, then the key, put in `reply`. Given for every image
+/// of that lock (keyd-lock-1's third review): each image has its own
+/// salt2 (`hibernate_image_key`), so a failed snapshot or write does not
+/// use the key up, and a retry is sealed under another image key. Not
+/// moved out: what is kept stays where it lies until `drop_held` wipes
+/// it there. False: nothing kept.
+pub fn give_held(held: &mut Option<HeldHibernate>, reply: &mut Vec<u8>) -> bool {
+    match held.as_ref() {
+        Some(kept) => {
+            kept.answer(reply);
+            true
+        }
+        None => false,
+    }
+}
+
+/// The kept key let go of (an unlock, the last session's end), wiped
+/// where it lies (keyd-lock-1's third review, bug 2): `take` would move
+/// it out first - a copy, leaving the bytes in `held`'s own storage. Set
+/// to None in place, it is dropped there, and Secret's drop wipes them.
+pub fn drop_held(held: &mut Option<HeldHibernate>) {
+    *held = None;
+}
+
+/// An image's key (keyd-lock-1's third review, MaK's salt2, mail 609):
+/// HKDF-SHA256 of `k` (keyd's key, or the passphrase's) with the image's
+/// own `salt2` as HKDF's salt and `info` (the header's,
+/// `devices::hibernate::Header::image_info`). Every image draws a fresh
+/// salt2, so no two images share a key - a retry, or a second image
+/// after a resume, included - and ChaCha20-Poly1305's nonces (the
+/// records' indexes) never repeat under one key.
+pub fn hibernate_image_key<S: Suite>(k: &[u8], salt2: &[u8; HIBERNATE_SALT], info: &[u8], out: &mut [u8; 32]) -> Result<(), Error> {
+    if k.len() != 32 {
+        return Err(Error::Length);
+    }
+    S::hkdf_sha256(salt2, k, info, out).map_err(|_| Error::Length)
+}
+
+/// HibernateUser's answer's data, read by `hibernate`: the salt the key
+/// is for, and the key. 32 bytes: the key for the salt `asked`; 48 (a
+/// ring locked with its screen, `HeldHibernate`): keyd's salt, then the
+/// key - taken only when an image is being written (`writing`): a resume
+/// must open the image with the salt in its header. The key is put in
+/// `key` (its caller's, wiped there - not handed back by value, which
+/// would leave copies); the salt is returned. None for anything else.
+pub fn hibernate_answer(data: &[u8], asked: &[u8; HIBERNATE_SALT], writing: bool, key: &mut [u8; 32]) -> Option<[u8; HIBERNATE_SALT]> {
+    let (salt, bytes) = match data.len() {
+        32 => (*asked, data),
+        48 if writing => (data[..HIBERNATE_SALT].try_into().ok()?, &data[HIBERNATE_SALT..]),
+        _ => return None,
+    };
+    key.copy_from_slice(bytes);
+    Some(salt)
 }
 
 #[cfg(test)]

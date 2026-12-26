@@ -228,3 +228,40 @@ kernel has 391 since. The merge -> TheKernel 1280b1ed.
   `-I headers/boot` and the header as a dependency (TheBootloader
   3548aef). stage2-test: 670 checks, 0 failed.
 - kernel64 built, no warnings (2215 functions).
+
+### 8. keyd-lock-1 (085b8c5f5; TheKernel 2b9911c0) -> TheKernel ec7b43c4
+
+- **kernel64/src/channel.rs - two designs on one type**: keyd-lock-1
+  made a message's bytes a `Bytes` (a Vec wiped with volatile stores
+  when freed, filled only inside its reserved room, so that a password
+  crossing the kernel never stays in freed heap); the stack's
+  pipe-capacity-1 joins small stream messages into the last one
+  (`reserve_exact`, `extend_from_slice`) and takes part of one
+  (`drain`). Merged by itself the kernel did not compile, and a plain
+  Vec's growth or drain would have left copies unwiped. Now:
+  - `Bytes::grow_to(capacity)`: a new block, the bytes copied, the old
+    block dropped as a `Bytes` (wiped). The join grows through it, and
+    if the heap has no room the message keeps its own place (was: a
+    panic in `reserve_exact`).
+  - `Bytes::cut(from, to)`: moves the rest down in place and wipes the
+    bytes it leaves past the new length; `receive_up_to` uses it.
+  - Both test sets kept; a new test
+    `a_stream_s_joins_and_parts_leave_no_copy_unwiped` (grow, cut, the
+    tail zero, and a join plus a partial receive with LEFT 0). Kernel
+    lib tests (channel): 21 passed.
+- ipc.rs (did not compile after the merge): K251's register send
+  (`send_regs`) and `put_back` built a `Vec`; both now make a `Bytes`
+  (`reserved` + `push`). Left as it was: K251's on-stack copy of a
+  register message (`bytes` in `send_regs`) is the kernel stack's, not
+  the heap's - keyd-lock-1 wipes heap copies only.
+- kernel64/scripts/chooser-test.sh: keyd-lock-1's lock steps for bob (a
+  kept key, a background wait answered "locked", unlocked again after
+  the password) replace the stack's plain lock line (the same keys
+  within them), then k275's `fs stall` refusals.
+- idl/abi.lock: both (`window 1 CheckLocked reply kind:u8` appended).
+- keyring/src/lib.rs and tests.rs: both (keyring.wifi's; keyd-lock-1's
+  Rewrap and passwd model). keyring tests 67 passed.
+- servicefile: GUARDED_PREFIXES `["ssh.", "desktop.window-limit",
+  "swap.", "power.suspend-wait"]` (swap-limits-1's and keyd-lock-1's);
+  the doc line and the test name both. servicefile tests pass.
+- `make idl` again; kernel64 built, no warnings.

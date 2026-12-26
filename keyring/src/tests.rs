@@ -613,13 +613,20 @@ fn the_hibernate_and_volume_keys_are_the_only_keys_derived_from_the_master_key()
     // a decision, made in review, with this count changed.
     let source = include_str!("lib.rs");
     let code: String = source.lines().filter(|line| !line.trim_start().starts_with("//")).collect::<Vec<_>>().join("\n");
-    assert_eq!(code.matches("derive::<S>(self.master()").count(), 1, "a derive straight from the master key");
-    assert_eq!(code.matches("derive::<S>(master").count(), 0, "a derive from the master key under another name");
+    // keyd-lock-1's fourth review: the one derive straight from the
+    // master key writes in place (`derive_into`, inside
+    // `derive_from_master_into`); `derive_from_master` and
+    // `hibernate_key` are wrappers over it - the same three derivations.
+    assert_eq!(code.matches("derive_into::<S>(self.master()").count(), 1, "a derive straight from the master key");
+    assert_eq!(code.matches("derive::<S>(self.master()").count(), 0, "a derive straight from the master key");
+    assert_eq!(code.matches("derive::<S>(master").count() + code.matches("derive_into::<S>(master").count(), 0, "a derive from the master key under another name");
+    assert_eq!(code.matches("self.derive_from_master_into::<").count(), 2, "derive_from_master_into called by more than derive_from_master and hibernate_key_into");
+    assert_eq!(code.matches("self.derive_from_master_into::<S>(Kind::Seal").count(), 1, "hibernate_key_into's seal key");
     // k184-rest-2, decided in review: a third, `volume_wrap_key`, kind
     // seal as the hibernate key - kept apart by its label, which begins
     // with another byte and has the same length (checked below).
-    assert_eq!(code.matches("self.derive_from_master::<").count(), 3, "derive_from_master called by more than hibernate_key, volume_key and volume_wrap_key");
-    assert_eq!(code.matches("self.derive_from_master::<S>(Kind::Seal").count(), 2, "only the hibernate and volume wrap keys are derived as seal keys");
+    assert_eq!(code.matches("self.derive_from_master::<").count(), 2, "derive_from_master called by more than volume_key and volume_wrap_key");
+    assert_eq!(code.matches("self.derive_from_master::<S>(Kind::Seal").count(), 1, "only the hibernate and volume wrap keys are derived as seal keys");
     assert_ne!(HIBERNATE_LABEL[0], VOLUME_WRAP_LABEL[0], "the two seal labels must differ in their first byte");
     assert_eq!(HIBERNATE_LABEL.len() + HIBERNATE_SALT, VOLUME_WRAP_LABEL.len() + VOLUME_ID, "same-length infos: neither a prefix of the other");
     assert_eq!(code.matches("self.derive_from_master::<S>(Kind::Derive").count(), 1, "the volume key alone is derived as a derive key");
@@ -2333,4 +2340,316 @@ fn a_key_had_on_keyring_wifi_seals_and_unseals_alone() {
         }
     }
     assert!(wifi_key_refuses(&[]).is_some());
+}
+
+/// keyd-lock-1's review, bug 2: a ring a live session holds, locked with
+/// its screen, is never answered as a logged-out user's - the log-in
+/// would set it aside, and every key kept in it with it.
+#[test]
+fn a_live_locked_ring_is_not_a_logged_out_one() {
+    assert_eq!(rewrap_answer(true, 1), RewrapAnswer::Rewrap);
+    assert_eq!(rewrap_answer(true, 0), RewrapAnswer::Rewrap);
+    assert_eq!(rewrap_answer(false, 0), RewrapAnswer::NotLive);
+    assert_eq!(rewrap_answer(false, 1), RewrapAnswer::LiveLocked, "its screen is locked: refused, never set aside");
+    assert_eq!(rewrap_answer(false, 64), RewrapAnswer::LiveLocked);
+}
+
+/// keyd-lock-1's review, bug 1b: a Session refused after its unlock (no
+/// room for its channel) leaves the ring as it found it - locked if it
+/// was, whatever channels hold it (the screen lock's).
+#[test]
+fn a_refused_session_leaves_a_locked_ring_locked() {
+    assert!(relock_after_refused_session(false, 0));
+    assert!(relock_after_refused_session(false, 3), "locked by the screen, held by its session: locked again");
+    assert!(!relock_after_refused_session(true, 3), "it was unlocked: the session's channels keep it so");
+    assert!(relock_after_refused_session(true, 0), "nothing holds it: locked, as when the last session goes");
+}
+
+/// keyd-lock-1's review, point 5: the hibernation key kept through a
+/// screen lock is the ring's own for keyd's salt - the unlocked ring
+/// gives the same key for that salt again, so the resume still needs the
+/// password - and it says salt then key.
+#[test]
+fn a_held_hibernation_key_is_the_ring_s_for_its_own_salt() {
+    let mut disk = Disk::default();
+    let mut random = Counter(11);
+    let mut ring = Ring::new();
+    assert!(HeldHibernate::hold::<Ours>(&ring, &mut random).is_err(), "a locked ring holds nothing");
+    ring.unlock::<Ours>(b"correct horse", &mut disk, &mut random).unwrap();
+    let held = HeldHibernate::hold::<Ours>(&ring, &mut random).unwrap();
+    let other = HeldHibernate::hold::<Ours>(&ring, &mut random).unwrap();
+    assert_ne!(held.salt, other.salt, "a salt of its own each time");
+    ring.lock();
+    let mut data = Vec::new();
+    held.answer(&mut data);
+    assert_eq!(data.len(), 48);
+    let asked = [9u8; HIBERNATE_SALT];
+    let mut key = [0u8; 32];
+    let salt = hibernate_answer(&data, &asked, true, &mut key).unwrap();
+    assert_eq!(salt, held.salt);
+    assert_eq!(hibernate_answer(&data, &asked, false, &mut [0; 32]), None, "a resume takes no salt from keyd");
+    // The resume: the ring unlocked by the password derives it again.
+    ring.unlock::<Ours>(b"correct horse", &mut disk, &mut random).unwrap();
+    assert_eq!(&key[..], ring.hibernate_key::<Ours>(&salt).unwrap().bytes());
+    // An unlocked ring's answer: the key for the salt asked.
+    let k = ring.hibernate_key::<Ours>(&asked).unwrap();
+    let mut got = [0u8; 32];
+    assert_eq!(hibernate_answer(k.bytes(), &asked, false, &mut got), Some(asked));
+    assert_eq!(&got[..], k.bytes());
+    assert_eq!(hibernate_answer(k.bytes(), &asked, true, &mut got), Some(asked));
+    for wrong in [0usize, 16, 31, 33, 47, 49] {
+        assert_eq!(hibernate_answer(&vec![1u8; wrong], &asked, true, &mut got), None, "{wrong} bytes");
+    }
+}
+
+/// keyd-lock-1's fourth review: the key kept at a lock made in keyd's
+/// own slot (`hold_in`), not moved there through a Result and an Option -
+/// the ring's key for the salt it picked; a locked ring leaves the slot
+/// empty.
+#[test]
+fn a_held_hibernation_key_is_made_where_it_is_kept() {
+    let mut disk = Disk::default();
+    let mut random = Counter(17);
+    let mut ring = Ring::new();
+    let mut slot = None;
+    assert!(HeldHibernate::hold_in::<Ours>(&mut slot, &ring, &mut random).is_err(), "a locked ring holds nothing");
+    assert!(slot.is_none());
+    ring.unlock::<Ours>(b"correct horse", &mut disk, &mut random).unwrap();
+    HeldHibernate::hold_in::<Ours>(&mut slot, &ring, &mut random).unwrap();
+    let mut data = Vec::new();
+    assert!(give_held(&mut slot, &mut data));
+    assert_eq!(data.len(), 48);
+    let salt: [u8; HIBERNATE_SALT] = data[..16].try_into().unwrap();
+    assert_ne!(salt, [0; HIBERNATE_SALT], "a salt drawn");
+    assert_eq!(&data[16..], ring.hibernate_key::<Ours>(&salt).unwrap().bytes());
+}
+
+/// keyd-lock-1's third review: the key kept at a lock is given for every
+/// image of that lock - each image has its own salt2, so a failed
+/// snapshot or write does not use it up - and dropping it wipes it where
+/// it lies, not a moved copy.
+#[test]
+fn a_held_hibernation_key_survives_a_failed_image_and_is_wiped_in_place() {
+    let mut disk = Disk::default();
+    let mut random = Counter(13);
+    let mut ring = Ring::new();
+    ring.unlock::<Ours>(b"correct horse", &mut disk, &mut random).unwrap();
+    let mut held = Some(HeldHibernate::hold::<Ours>(&ring, &mut random).unwrap());
+    ring.lock();
+    let mut first = Vec::new();
+    assert!(give_held(&mut held, &mut first));
+    assert_eq!(first.len(), 48);
+    let key: [u8; 32] = first[16..].try_into().unwrap();
+    let mut again = Vec::new();
+    assert!(give_held(&mut held, &mut again), "a retry after a failed image gets the same key");
+    assert_eq!(again, first);
+    // Dropped where it lies (keyd's `held = None`): the Option's own
+    // bytes no longer hold the key. (Read back through a pointer: a
+    // test of what is left in memory.)
+    drop_held(&mut held);
+    assert!(held.is_none());
+    // SAFETY: the bytes of a live local, read as bytes.
+    let left = unsafe { core::slice::from_raw_parts((&raw const held).cast::<u8>(), core::mem::size_of_val(&held)) };
+    assert!(!left.windows(32).any(|w| w == key), "the key left in the Option's storage");
+    let mut none = Vec::new();
+    assert!(!give_held(&mut held, &mut none), "dropped: nothing to give");
+}
+
+/// keyd-lock-1's third review (MaK's salt2, mail 609): an image's key is
+/// HKDF-SHA256 of K, with the image's own salt2 as HKDF's salt and the
+/// format's info - another salt2, another key, never K itself.
+#[test]
+fn an_image_key_comes_from_k_and_its_own_salt2() {
+    let k = [0x42u8; 32];
+    let mut a = [0u8; 32];
+    let mut b = [0u8; 32];
+    hibernate_image_key::<Ours>(&k, &[1; 16], b"taaj hibernate image v7", &mut a).unwrap();
+    hibernate_image_key::<Ours>(&k, &[2; 16], b"taaj hibernate image v7", &mut b).unwrap();
+    assert_ne!(a, b, "another salt2, another key");
+    assert_ne!(a, k, "never K itself");
+    let mut c = [0u8; 32];
+    hibernate_image_key::<Ours>(&k, &[1; 16], b"taaj hibernate image v6", &mut c).unwrap();
+    assert_ne!(a, c, "another format, another key");
+    let mut expect = [0u8; 32];
+    Ours::hkdf_sha256(&[1; 16], &k, b"taaj hibernate image v7", &mut expect).unwrap();
+    assert_eq!(a, expect);
+}
+
+/// A keyd for `passwd`'s order: the user's ring, `unlocked` and held by
+/// `channels` sessions; `opens_new`: what trying the new password on it
+/// says.
+struct PasswdKeyd {
+    unlocked: bool,
+    channels: u32,
+    opens_new: RingTry,
+    answer: Option<RewrapSaid>,
+    steps: Vec<&'static str>,
+}
+
+fn keyd(unlocked: bool, channels: u32) -> PasswdKeyd {
+    PasswdKeyd { unlocked, channels, opens_new: RingTry::Forged, answer: None, steps: Vec::new() }
+}
+
+fn passwd_with(keyd: &mut PasswdKeyd, write_ok: bool) -> PasswdDone {
+    let keyd = core::cell::RefCell::new(keyd);
+    passwd(
+        &mut || {
+            let mut keyd = keyd.borrow_mut();
+            keyd.steps.push("rewrap");
+            if let Some(answer) = keyd.answer {
+                return answer;
+            }
+            match rewrap_answer(keyd.unlocked, keyd.channels) {
+                RewrapAnswer::Rewrap => RewrapSaid::Rewrapped,
+                RewrapAnswer::LiveLocked => RewrapSaid::Refused,
+                RewrapAnswer::NotLive => RewrapSaid::NotLive,
+            }
+        },
+        &mut || {
+            keyd.borrow_mut().steps.push("write");
+            write_ok
+        },
+        &mut || {
+            let mut keyd = keyd.borrow_mut();
+            keyd.steps.push("try");
+            keyd.opens_new
+        },
+        &mut || {
+            keyd.borrow_mut().steps.push("retire");
+            true
+        },
+    )
+}
+
+/// keyd-lock-1's second review, bug 2: bob's screen locks after the
+/// administrator typed `passwd bob` - while the new password is typed.
+/// Nothing is written: the list never says the new password while his
+/// live ring opens only with the old.
+#[test]
+fn passwd_with_a_lock_in_between_changes_nothing() {
+    let mut k = keyd(false, 1);
+    assert_eq!(passwd_with(&mut k, true), PasswdDone::NothingChanged(RewrapSaid::Refused));
+    assert!(!k.steps.contains(&"write"), "the list written before the ring followed: {:?}", k.steps);
+    assert!(!k.steps.contains(&"retire"));
+    // Unlocked: the ring first, then the list.
+    let mut k = keyd(true, 1);
+    assert_eq!(passwd_with(&mut k, true), PasswdDone::Changed(RingAfter::Rewrapped));
+    assert_eq!(k.steps, ["rewrap", "write"]);
+    // The list cannot be written after the ring followed: said, to mend.
+    let mut k = keyd(true, 1);
+    assert_eq!(passwd_with(&mut k, false), PasswdDone::RingAheadOfList);
+    // Logged out, the new password not opening it: the list first
+    // written, then the ring set aside.
+    let mut k = keyd(false, 0);
+    assert_eq!(passwd_with(&mut k, true), PasswdDone::Changed(RingAfter::SetAside(true)));
+    assert_eq!(k.steps, ["rewrap", "try", "write", "retire"]);
+    let mut k = keyd(false, 0);
+    assert_eq!(passwd_with(&mut k, false), PasswdDone::NothingChanged(RewrapSaid::NotLive));
+    assert!(!k.steps.contains(&"retire"), "a ring set aside for a password never written");
+}
+
+/// keyd-lock-1's third review, bug 1: the mend after a cut (the ring
+/// rewrapped, the list not written) is done after the user logged out:
+/// the ring already opens with the new password, and is kept - never set
+/// aside with its keys.
+#[test]
+fn passwd_keeps_a_logged_out_ring_the_new_password_opens() {
+    let mut k = keyd(false, 0);
+    k.opens_new = RingTry::Opens;
+    assert_eq!(passwd_with(&mut k, true), PasswdDone::Changed(RingAfter::FollowsAlready));
+    assert!(!k.steps.contains(&"retire"), "a ring the new password opens set aside: {:?}", k.steps);
+    // No answer to a Rewrap that was sent: unknown, nothing written.
+    let mut k = keyd(true, 1);
+    k.answer = Some(RewrapSaid::Unknown);
+    assert_eq!(passwd_with(&mut k, true), PasswdDone::Unknown);
+    assert_eq!(k.steps, ["rewrap"]);
+    // No keyring.admin at all: stopped before anything.
+    let mut k = keyd(true, 1);
+    k.answer = Some(RewrapSaid::NoKeyd);
+    assert_eq!(passwd_with(&mut k, true), PasswdDone::NothingChanged(RewrapSaid::NoKeyd));
+    assert!(!k.steps.contains(&"write"));
+    // keyd refused it outright (its disk, a length): nothing changed.
+    let mut k = keyd(true, 1);
+    k.answer = Some(RewrapSaid::Failed);
+    assert_eq!(passwd_with(&mut k, true), PasswdDone::NothingChanged(RewrapSaid::Failed));
+    assert!(!k.steps.contains(&"write"));
+}
+
+/// keyd-lock-1's fifth review: a logged-out ring keyd says is DAMAGED
+/// (undecodable, bad Argon2 parameters, a check failing) opens with no
+/// password: it is set aside after the list is written, said as damaged -
+/// never "try again" for ever, which would leave the administrator no way
+/// to reset a forgotten password but userdel.
+#[test]
+fn passwd_sets_aside_a_damaged_logged_out_ring() {
+    let mut k = keyd(false, 0);
+    k.opens_new = RingTry::Damaged;
+    assert_eq!(passwd_with(&mut k, true), PasswdDone::Changed(RingAfter::DamagedSetAside(true)));
+    assert_eq!(k.steps, ["rewrap", "try", "write", "retire"]);
+    // The list not written: nothing changed, the ring kept.
+    let mut k = keyd(false, 0);
+    k.opens_new = RingTry::Damaged;
+    assert_eq!(passwd_with(&mut k, false), PasswdDone::NothingChanged(RewrapSaid::NotLive));
+    assert!(!k.steps.contains(&"retire"));
+}
+
+/// keyd-lock-1's fourth review: the new password tried on a logged-out
+/// ring is refused for another reason than a wrong password - too soon
+/// after the old one was mistyped (keyd's backoff), its table full, its
+/// disk, no answer. The ring is never set aside for that (its keys would
+/// be lost), and nothing is written: the administrator is told to try
+/// again. Only FORGED sets it aside.
+#[test]
+fn passwd_never_sets_aside_a_ring_it_could_not_try() {
+    let mut k = keyd(false, 0);
+    k.opens_new = RingTry::Other;
+    assert_eq!(passwd_with(&mut k, true), PasswdDone::NotTried);
+    assert!(!k.steps.contains(&"retire"), "a ring set aside on a refusal that was not FORGED: {:?}", k.steps);
+    assert!(!k.steps.contains(&"write"), "the list written for a ring that could not be tried: {:?}", k.steps);
+    // Tried before the list is written: the new password opening it,
+    // then the list.
+    let mut k = keyd(false, 0);
+    k.opens_new = RingTry::Opens;
+    assert_eq!(passwd_with(&mut k, true), PasswdDone::Changed(RingAfter::FollowsAlready));
+    assert_eq!(k.steps, ["rewrap", "try", "write"]);
+    // Opens with it, the list not written: the ring is ahead of the list.
+    let mut k = keyd(false, 0);
+    k.opens_new = RingTry::Opens;
+    assert_eq!(passwd_with(&mut k, false), PasswdDone::LoggedOutRingAheadOfList, "its own message: they are not logged in");
+    assert!(!k.steps.contains(&"retire"));
+}
+
+/// keyd-lock-1's sixth review: a second set-aside kept the first - each
+/// earlier ring moves one place older, and only the oldest of
+/// RETIRED_KEEP is dropped, when every name is taken.
+#[test]
+fn a_set_aside_keeps_the_ones_before_it() {
+    let names = retired_names(7);
+    assert_eq!(names, ["var/keys/users/7.retired", "var/keys/users/7.retired.1", "var/keys/users/7.retired.2", "var/keys/users/7.retired.3"]);
+    let plan = |taken: &[usize]| {
+        let names = retired_names(7);
+        retire_plan(7, &mut |name| taken.iter().any(|&n| names[n] == name))
+    };
+    // None before: nothing moved, nothing dropped.
+    let p = plan(&[]);
+    assert!(p.drop.is_none() && p.moves.is_empty());
+    // One before: it becomes .retired.1.
+    let p = plan(&[0]);
+    assert_eq!(p.drop, None, "the first set-aside ring removed by the second");
+    assert_eq!(p.moves, [(names[0].clone(), names[1].clone())]);
+    // Two before, in a row: the older first, so nothing is overwritten.
+    let p = plan(&[0, 1]);
+    assert_eq!(p.drop, None);
+    assert_eq!(p.moves, [(names[1].clone(), names[2].clone()), (names[0].clone(), names[1].clone())]);
+    // A gap: only the run before it moves.
+    let p = plan(&[0, 2]);
+    assert_eq!(p.drop, None);
+    assert_eq!(p.moves, [(names[0].clone(), names[1].clone())]);
+    // .retired free: nothing moves, whatever is older.
+    let p = plan(&[1, 2, 3]);
+    assert!(p.drop.is_none() && p.moves.is_empty());
+    // Every name taken: the oldest dropped, the rest moved older.
+    let p = plan(&[0, 1, 2, 3]);
+    assert_eq!(p.drop, Some(names[3].clone()));
+    assert_eq!(p.moves, [(names[2].clone(), names[3].clone()), (names[1].clone(), names[2].clone()), (names[0].clone(), names[1].clone())]);
 }

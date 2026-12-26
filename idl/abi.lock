@@ -945,3 +945,4 @@ keyring 13 WaitUnlocked 24 name:text8 &answer
 keyring 13 Answer reply status:u8 data:bytes
 files 3 SockBind 117 name:text16 number:u64 data:bytes &answer &port
 files 3 SockConnect 118 name:text16 number:u64 data:bytes &answer &connection
+window 1 CheckLocked reply kind:u8
