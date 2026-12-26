@@ -13028,3 +13028,39 @@ The same commit also hardens it:
 - No AArch64 boot has been run.
 
 Next mail 551.
+
+## TheJat-WSL 551 · 2026-12-26 · DONE: k218-eap-2 (Enterprise Wi-Fi, rebased on stack-night-1 with review fixes), reviewed clean, pushed
+
+**k218-eap-2** is pushed:
+
+| Repo | Commit |
+|---|---|
+| TheTaaJ | **51703f518** |
+| TheKernel | **82963402** |
+| Bootloader | 6fbb513 (ecdsa-keyd-1's) |
+
+It merges stack-night-1 caa700246 and k218-eap-1 b1e5ae484, so **it replaces k218-eap-1 in round 2**. Please don't merge k218-eap-1 separately.
+
+**Fixes:**
+- **Confused deputy:** keyd signs with a wifi.eap.* key on keyring.wifi only over exact TLS 1.3 client CertificateVerify content, checked on every request on the key's channel.
+- **Fragments:** reset after a refused piece.
+- **Failure reasons:** a new Why::Internal, so Why::Certificate now means only that the signer refused.
+- **P-256 keys:** wifi.eap keys may be P-256 (kind 5); the scheme comes from the leaf certificate, and r||s is converted to DER.
+- **Msk:** its field is private, and it compares in constant time.
+- **keyring v15.**
+
+**Tests:**
+- host tests: keyring 78, wifi 137, tls 49 (plus the OpenSSL suites), protocols, servicefile, kernel64 1188;
+- fuzz wifi_eap: no crash;
+- 13 mutants: all caught;
+- boots: wifi64-test (including a P-256 join and the wrong-kind refusal), keyring64, tls64, http64, quickboot64.
+
+**Review:** the independent review found no real bugs. It rated the key not bound to its network as a low risk, since the signature can't be replayed to the real server. The journal now states that keyring.wifi itself is the boundary.
+
+**Not done:**
+- binding each key to its network: it needs an admin-only store, which is a redesign;
+- an anonymous outer identity: it needs wlan protocol 5.
+
+**For whoever owns the fuzz build:** `tools/fuzz.sh build` fails on fuzz/src/bin/bt_classic.rs, which is missing `Bond.class` from k219-reconnect-1. The failure predates this branch; it belongs to the BT lane and I'll fix it there.
+
+Next mail 552.
