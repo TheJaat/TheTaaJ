@@ -4560,7 +4560,7 @@ fn start_program(launcher: Handle, requests: Handle, message: &[u8], handles: &[
             let what = if ticket.0.is_some() { "prepared an exec of" } else { "started" };
             println!(
                 "[init] {what} {} for {asker}{}{}",
-                run.name,
+                imaged_decide::Escaped(run.name.as_bytes()),
                 if image.is_some() { ", from a file" } else { "" },
                 if run.stopped() { ", stopped at its entry" } else { "" }
             );
@@ -4594,7 +4594,7 @@ fn start_program(launcher: Handle, requests: Handle, message: &[u8], handles: &[
             // - libc's EIO for spawn-stdin-1's stdin opened read-write,
             // with nothing in the log to say what was refused, or why.
             let asker = if run.for_shell() { "the shell" } else { "a program" };
-            println!("[init] did not start {} for {asker}: {error:?}", run.name);
+            println!("[init] did not start {} for {asker}: {error:?}", imaged_decide::Escaped(run.name.as_bytes()));
         }
     }
 }
@@ -4668,14 +4668,6 @@ fn carried_code(run: &abi::init::Run, file: Handle, carry: Carry, on_carried: bo
     let fits = fits && size.is_none_or(|size| bytes.get(size as usize..).is_some_and(|rest| rest.iter().all(|&byte| byte == 0)));
     let linked = dynamic(bytes);
     let refusal = code_refusal(on_carried, asked, named, fits, signed, linked, code_arguments_refusal(abi::arguments::decode(run.parts().0)));
-    // An argument file (cargo's, when the arguments do not fit a
-    // request) is not read (the fifth review): said, its path escaped -
-    // the asker's words make no line of init's log.
-    if refusal.is_none() {
-        for path in abi::arguments::decode(run.parts().0).filter_map(|word| word.strip_prefix(b"@")) {
-            println!("[init] {}: argument file {} not read; the stable channel guards it", Escaped(run.name.as_bytes()), Escaped(path));
-        }
-    }
     // imaged asked on init's own channel to it, for this object.
     struct Imaged {
         file: Handle,
@@ -4741,6 +4733,17 @@ fn carried_code(run: &abi::init::Run, file: Handle, carry: Carry, on_carried: bo
     let code = match refusal {
         None => match taaj::duplicate(carry.code, SEND | TRANSFER) {
             Ok(code) => {
+                // An argument file (cargo's, when the arguments do not
+                // fit a request) is not read (the fifth review): said,
+                // its path escaped, once imaged prepared the object - the
+                // first ARGFILES_SAID, then a count (the sixth review).
+                let unread = imaged_decide::UnreadFiles::of(abi::arguments::decode(run.parts().0));
+                for path in unread.said() {
+                    println!("[init] {}: argument file {} not read; the stable channel guards it", Escaped(run.name.as_bytes()), Escaped(path));
+                }
+                if unread.more() > 0 {
+                    println!("[init] {}: and {} more argument files not read", Escaped(run.name.as_bytes()), unread.more());
+                }
                 println!("[init] build-code handed to {}: asked on carried.build-code's channel, /{program} as /bin/signed lists it, linked against shared libraries", Escaped(run.name.as_bytes()));
                 Some(code)
             }

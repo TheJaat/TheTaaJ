@@ -505,6 +505,41 @@ pub fn code_arguments_refusal<'a>(words: impl IntoIterator<Item = &'a [u8]>) -> 
     None
 }
 
+/// The most argument files init names, one line each, for one start
+/// (k261-cargo-2's sixth review): an asker's thousand `@` words make five
+/// lines of init's log, not a thousand.
+pub const ARGFILES_SAID: usize = 4;
+
+/// The argument files (`@PATH` words) of a start, as init says them
+/// unread: the first ARGFILES_SAID, in order, and how many more.
+pub struct UnreadFiles<'a> {
+    first: [&'a [u8]; ARGFILES_SAID],
+    count: usize,
+}
+
+impl<'a> UnreadFiles<'a> {
+    pub fn of(words: impl IntoIterator<Item = &'a [u8]>) -> Self {
+        let mut files = UnreadFiles { first: [&[]; ARGFILES_SAID], count: 0 };
+        for path in words.into_iter().filter_map(|word| word.strip_prefix(b"@")) {
+            if let Some(slot) = files.first.get_mut(files.count) {
+                *slot = path;
+            }
+            files.count += 1;
+        }
+        files
+    }
+
+    /// The paths said one by one.
+    pub fn said(&self) -> &[&'a [u8]] {
+        &self.first[..self.count.min(ARGFILES_SAID)]
+    }
+
+    /// How many more there are, said as a number.
+    pub fn more(&self) -> usize {
+        self.count.saturating_sub(ARGFILES_SAID)
+    }
+}
+
 /// The longest part of an untrusted string init's log shows.
 pub const ESCAPED_MAX: usize = 200;
 
@@ -1293,6 +1328,50 @@ mod tests {
         assert_eq!(check(&["@/dev/zero", "@", "@@x"]), None, "nothing is read");
         assert_eq!(check(&["--target", "@/tmp/t", "evil.json"]), None, "an argument file is --target's value, not the word after it");
         assert!(check(&["@/tmp/cargo-argfile.1", "-Zcodegen-backend=x"]).is_some(), "the words beside it are checked");
+    }
+
+    /// k261-cargo-2's sixth review: init names at most ARGFILES_SAID
+    /// argument files of a start, the first, then says how many more.
+    #[test]
+    fn at_most_four_argument_files_are_named_then_counted() {
+        let files = |words: &[&'static str]| {
+            let unread = UnreadFiles::of(words.iter().map(|word| word.as_bytes()));
+            (unread.said().iter().map(|path| core::str::from_utf8(path).unwrap()).collect::<Vec<_>>(), unread.more())
+        };
+        assert_eq!(files(&["rustc", "--edition=2021"]), (vec![], 0));
+        assert_eq!(files(&["rustc", "@/tmp/a", "x", "@b"]), (vec!["/tmp/a", "b"], 0));
+        assert_eq!(files(&["@1", "@2", "@3", "@4"]), (vec!["1", "2", "3", "4"], 0), "exactly the most");
+        assert_eq!(files(&["@1", "@2", "@3", "@4", "@5", "x", "@6"]), (vec!["1", "2", "3", "4"], 2), "the first four, then a count");
+        let many: Vec<String> = (0..1000).map(|n| format!("@/tmp/{n}")).collect();
+        let unread = UnreadFiles::of(many.iter().map(|word| word.as_bytes()));
+        assert_eq!((unread.said().len(), unread.more()), (ARGFILES_SAID, 1000 - ARGFILES_SAID));
+    }
+
+    /// k261-cargo-2's sixth review: init's log lines on the start path
+    /// show the asker's strings - the program's name, its file, its
+    /// directory - only through `Escaped`, so no name with a newline makes
+    /// a line such as "[init] build-code handed to rustc". Read from
+    /// init's source: each println! in start_program and carried_code.
+    #[test]
+    fn init_prints_an_askers_strings_only_escaped() {
+        let source = include_str!("../../user/src/bin/init.rs");
+        let from = source.find("\nfn start_program(").expect("start_program in init.rs");
+        let to = from + source[from..].find("\n/// Switches the machine off").expect("the function after carried_code");
+        let mut printing = false;
+        let mut prints = 0;
+        for line in source[from..to].lines() {
+            printing |= line.contains("println!(");
+            if printing {
+                prints += 1;
+                for raw in ["run.name", "run.file", "run.directory"] {
+                    for (at, _) in line.match_indices(raw) {
+                        assert!(line[..at].ends_with("Escaped("), "init.rs prints {raw} unescaped: {}", line.trim());
+                    }
+                }
+                printing = !line.trim_end().ends_with(");");
+            }
+        }
+        assert!(prints >= 8, "the start path's println!s were found ({prints} lines)");
     }
 
     /// k261-cargo-2's fifth review: what init logs of an asker's strings
