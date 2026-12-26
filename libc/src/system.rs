@@ -429,6 +429,7 @@ const SC_GETPW_R_SIZE_MAX: c_int = 70;
 const SC_HOST_NAME_MAX: c_int = 180;
 const SC_TTY_NAME_MAX: c_int = 72;
 const SC_IOV_MAX: c_int = 60;
+const SC_SYMLOOP_MAX: c_int = 173;
 
 /// The longest name gethostname gives, without its zero (utsname's 65
 /// bytes, less it).
@@ -463,6 +464,10 @@ pub extern "C" fn sysconf(name: c_int) -> c_long {
         // `import asyncio` - and so unittest.mock, doctest and pdb -
         // failed (k264-1).
         SC_IOV_MAX => crate::descriptors::IOV_MAX as c_long,
+        // Symbolic links followed in one path, as the file service
+        // follows them (sys/param.h's MAXSYMLINKS, limits.h's
+        // SYMLOOP_MAX): Qt's time zones ask it (qt-1).
+        SC_SYMLOOP_MAX => 40,
         // There is no user entry to need room (pwd.h): no limit, which
         // sysconf says by -1 with errno left as it was.
         SC_GETPW_R_SIZE_MAX => -1,

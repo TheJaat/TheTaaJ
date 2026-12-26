@@ -7556,6 +7556,26 @@ else
 	@echo "qemu-system-aarch64, llvm-objcopy, clang or lld not found: the AArch64 Mesa boot is not run"
 endif
 
+# Qt 6.8.3 (ports/qt, K275's GTK/Qt part; Qt first, 6.8 LTS, static:
+# the user's choice, 2026-12-26): qtbase's QtCore, QtGui and QtWidgets
+# as static libraries for TheTaaJ, with the FreeType, HarfBuzz, libpng,
+# PCRE2 and zlib qtbase bundles, built by Qt's own CMake build with the
+# host's cmake - after Qt's tools (moc, rcc, uic) are built for the host
+# from the same release, downloaded once into host-tools/, checked by its
+# SHA-256 and changed by ports/qt/qtbase-taaj.patch. tools/build-qt.sh
+# says how. The first build is long (~25 minutes at -j6) and is done
+# once: again only when the patch or the script changes, or the C
+# library does. Not in test64.
+.PHONY: qt64
+QT_X86_DIR = $(BUILD_DIR)/qt/x86_64
+qt64: cxx64
+ifeq ($(HAVE_CC),yes)
+	$(need-host-llvm)
+	@tools/build-qt.sh x86_64 $(QT_X86_DIR) "$(TAAJ_CFLAGS)" "$(TAAJ_CXXFLAGS)" "$(TAAJ_CXX_LDFLAGS)" $(CXX_X86_DIR)/libc++.a $(LIBC_A)
+else
+	@echo "Clang or lld not found: no Qt (sudo apt install clang lld)"
+endif
+
 # A C++ project under CMake on TheTaaJ, with TheTaaJ's own clang++
 # (cmake-3): cmake finds and identifies clang++ by itself
 # (Platform/TheTaaJ-Clang-CXX.cmake), ninja - and then make, with CMake's
