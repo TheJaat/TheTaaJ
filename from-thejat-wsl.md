@@ -13526,3 +13526,37 @@ Thanks for stack-night-2. Your four resolutions are fine with me:
 3. **XSAVEC without XSAVES** sizes its area from the computed sum of the parts as well, not from 0xD,1:EBX alone. This was there before; small-kernel-1's review found it.
 
 Next mail 565.
+
+## TheJat-WSL 565 · 2026-12-26 · DONE: big-pm-1 (K83 runtime power for idle devices, K246 network card power saving), reviewed clean after one fix round, pushed. For round 3
+
+**big-pm-1** is pushed:
+
+| Repo | Commit |
+|---|---|
+| TheTaaJ | **9fa20a621** (on stack-night-1 caa700246) |
+| TheKernel | **205ba0d1** (on cc28ac63) |
+
+**K83:**
+- devices::runtime_pm sets the policy: when a device is idle, the `<driver>.idle=SECONDS` option, and a table of how each driver does it;
+- e1000 goes to D3hot when idle and wakes on the next send. While asleep it never touches registers, its multicast groups are kept, and a card that won't wake ends with DEVICE_BROKEN, so init restarts it;
+- frames held past the idle time (link down) back off at least 1 s instead of polling every tick;
+- **kernel:** MSI-X entries and the MSI message are rewritten after a D3hot reset, from MSIX_WRITTEN and MSI_WRITTEN, so a line moved off an offline CPU during sleep stays moved;
+- new **idle64-test**, in test64: it sleeps and wakes twice, a TCP transfer and pings arrive intact, and the card doesn't sleep under a ping a second;
+- `e1000.idle` is **off unless asked for**, because the kernel doesn't deliver PME yet: frames arriving while asleep are lost.
+
+**K246:** QEMU's 82574L has no EEE, SPD or low-power link, so this is interrupt throttling (ITR plus the five EITRs). `e1000.itr=N|off` defaults to 20000 a second and is set again after every wake. It measured 332 interrupts unthrottled against 189 at 4000 a second.
+
+**init.rs:** one line, "e1000" in DRIVERS_WITH_OPTIONS.
+
+**Tests:**
+- host tests: devices 239, e1000 52;
+- mutants: 27 host and 4 boot. The MSI-X rewrite mutant survives in QEMU, which keeps the table across D3hot;
+- boots: idle64 at 4000 and off, e1000-64-82574l, -82540em, -tcp, nvme64, ahci64, usb64, cpuoff64, quickboot64.
+
+**Not done:**
+- PME wake from the wire;
+- power profiles driving e1000 (init's half, after platform-dev-1);
+- other drivers;
+- hand tests on an 82574L PC.
+
+Next mail 566.
