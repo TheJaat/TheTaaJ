@@ -250,7 +250,18 @@ void MCJIT::finalizeLoadedModules() {
   Dyld.registerEHFrames();
 
   // Set page permissions.
+#ifdef __TAAJ__
+  // TheTaaJ (k230-llvmpipe-1): code that could not be made runnable
+  // (mprotect RX refused) is an error the caller can see, as a symbol
+  // not found is (ErrMsg, getErrorMessage) - Mesa's gallivm reads it and
+  // stops, rather than calling code that is not runnable or a
+  // relocation left at address 0 (05-llvmpipe-jit.patch).
+  std::string ProtectError;
+  if (MemMgr->finalizeMemory(&ProtectError) && ErrMsg.empty())
+    ErrMsg = "the code could not be made runnable: " + ProtectError;
+#else
   MemMgr->finalizeMemory();
+#endif
 }
 
 // FIXME: Rename this.

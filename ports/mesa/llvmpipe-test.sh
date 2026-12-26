@@ -19,7 +19,8 @@
 #                LLVM's own protectMappedMemory(RWX) an error, and the
 #                kernel, past libc, refuses the code read-write with
 #                every handle below 256 and every access past
-#                read-execute - "llvmjit: N checks, all passed"
+#                read-execute; a symbol defined nowhere named by MCJIT's
+#                error and ORC's - "llvmjit: N checks, all passed"
 #   osmesa-test  (no manifest: no jit handle) Mesa says so - "gallivm: no
 #                jit handle ..." - and draws with softpipe: the
 #                renderer softpipe, its triangle the host's to the bit
@@ -61,9 +62,11 @@ HASH=a8574d7c2aa91e15
 SOFTPIPE_HASH=9cced2df7a55f9e8
 # llvmpipe's first frame, as OSMesa writes it: TheTaaJ's own (there is no
 # host llvmpipe built from the same Mesa and LLVM to give it: Not done in
-# the journal), the same in every boot - on QEMU's own CPU model, whose
-# SSE makes llvmpipe's vectors 128 bits. Another CPU (TAAJ_CPU=host with
-# AVX: 256 bits) draws with other code, so its hash is only said.
+# the journal), the same in every boot - on QEMU's own CPU model (qemu64:
+# SSE3, no SSE4.1, F16C, FMA or AVX), whose SSE makes llvmpipe's vectors
+# 128 bits. The code llvmpipe makes follows the CPU's features (SSE4.1's
+# rounding, FMA's fused products, AVX's 256 bits), and so may the bits:
+# with another CPU model (TAAJ_CPU set) the hash is only said.
 LLVMPIPE_HASH=6b53735a66239ed1
 VKSPIN_HASH=09b4196535156c61
 LLVMPIPE_BITS=128
@@ -124,6 +127,11 @@ said 'llvmjit: ORC \(LLJIT, RTDyld\): f\(6, 7\) = 49, g\(0\.5\) = 0\.958851' "OR
 said 'llvmjit: W\^X: mprotect RWX, RW and R of the code EACCES' "W^X on LLVM's code was not checked"
 said 'llvmjit: W\^X: the kernel refused the code read-write with every handle below 256 \(0 accepted\), and accesses 4-15 \(0 accepted\)' \
     "the kernel did not refuse LLVM's code made writable"
+said 'llvmjit: MCJIT runtime functions: half floats exact \(to_half\(0\.1\) = 0x2e66, from_half\(0x0001\) = 0x1(\.0*)?p-24\), powi\(1\.5, 3\) = 3\.375, 2\^64 / 3 = 0x5555555555555555' \
+    "MCJIT's code did not call the compiler's runtime functions (half floats, powi, 128-bit division) right"
+said 'llvmjit: ORC: a symbol defined nowhere refused: .*taaj_defined_nowhere' "ORC did not refuse a missing symbol by name"
+said 'llvmjit: MCJIT: a symbol defined nowhere: the engine.s error names it: .*taaj_defined_nowhere' \
+    "MCJIT did not say a symbol defined nowhere by name"
 said 'llvmjit: [0-9]+ checks, all passed' "llvmjit did not pass"
 said '"llvmjit" exited with code 0' "llvmjit did not exit with 0"
 
@@ -148,9 +156,13 @@ grep -a 'gallivm: no jit handle' "$LOG" | grep -aq glspin && fail "glspin was to
 llvm_hash=$(grep -aoE '\[glspin\] window 640x480, [^:]*: first frame hash [0-9a-f]+' "$LOG" | sed -n '2s/.* //p')
 [ -n "$llvm_hash" ] || fail "llvmpipe's first frame said no hash"
 [ "$llvm_hash" != "$SOFTPIPE_HASH" ] || fail "llvmpipe's first frame is softpipe's to the bit (was llvmpipe drawing?)"
-if grep -aq "\[glspin\] renderer: llvmpipe (LLVM 23\.1\.5, $LLVMPIPE_BITS bits)" "$LOG" \
-    && [ "$llvm_hash" != "$LLVMPIPE_HASH" ]; then
-    fail "llvmpipe's first frame hash is $llvm_hash, not $LLVMPIPE_HASH (every $LLVMPIPE_BITS-bit boot's)"
+if [ -n "${TAAJ_CPU:-}" ]; then
+    echo "llvmpipe's first frame hash $llvm_hash not checked: TAAJ_CPU=$TAAJ_CPU (pinned for QEMU's own model)"
+else
+    said "\\[glspin\\] renderer: llvmpipe \\(LLVM 23\\.1\\.5, $LLVMPIPE_BITS bits\\)" \
+        "llvmpipe's vectors are not $LLVMPIPE_BITS bits on QEMU's own CPU model"
+    [ "$llvm_hash" = "$LLVMPIPE_HASH" ] \
+        || fail "llvmpipe's first frame hash is $llvm_hash, not $LLVMPIPE_HASH (QEMU's own CPU model's, every boot)"
 fi
 # The two first frames on the screen: the same cube. llvmpipe's shading
 # differs from softpipe's by its arithmetic (vectors of floats,

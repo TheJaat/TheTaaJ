@@ -129,10 +129,12 @@ pixels, damage, pace to the display.
 
 ### 1. Mesa's llvmpipe: real OpenGL for ported programs
 
-**It runs (k230-llvmpipe-1, 2026-12-25).** On the PC, `make mesa64`
-builds Mesa with llvmpipe beside softpipe, LLVM's JIT for TheTaaJ
-(`make llvm-jit64`: MCJIT, ORC and the X86 code generator, built by
-build-llvm.py's `lib:` mode) linked into each program. A program whose
+**It runs (k230-llvmpipe-1, 2026-12-25).** On the PC, `make mesa64
+MESA_LLVM=yes` (or plain `make mesa64` once LLVM's JIT and glslang are
+built: MESA_LLVM=auto) builds Mesa with llvmpipe beside softpipe,
+LLVM's JIT for TheTaaJ (`make llvm-jit64`: MCJIT, ORC and the X86 code
+generator, built by build-llvm.py's `lib:` mode) linked into each
+program. A program whose
 manifest says `uses jit` (glspin, vkspin, llvmjit) draws with llvmpipe:
 LLVM writes each shader's code into read-write pages and libc's
 `mprotect(PROT_READ|PROT_EXEC)` turns them read-and-run through the

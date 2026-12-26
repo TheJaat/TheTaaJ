@@ -56,15 +56,45 @@ void *DynamicLibrary::HandleSet::DLSym(void *Handle, const char *Symbol) {
 // anything else - is therefore the C library's functions that code a
 // JIT compiles may call by name: the memory functions LLVM emits calls
 // to for its intrinsics, and libm's, which llvm.sin, llvm.pow and the
-// rest become where the CPU has no instruction for them. Any other
-// symbol a JIT's code needs is given by name with AddSymbol
-// (LLVMAddSymbol), as on any system. A library file is still not
-// opened: TheTaaJ's own dlopen loads only what imaged links.
+// rest become where the CPU has no instruction for them, and the
+// compiler's runtime functions (compiler-rt's names, in TheTaaJ's libc
+// from Rust's compiler_builtins) that x86-64's code generator calls
+// where the CPU lacks an instruction: half floats without F16C, powi,
+// 128-bit division. The list is every library call LLVM 23 emitted for
+// the operations gallivm uses, compiled for x86-64, core2, nehalem,
+// sandybridge, haswell and x86-64-v2 (k230-llvmpipe-1's journal). Any
+// other symbol a JIT's code needs is given by name with AddSymbol
+// (LLVMAddSymbol), as on any system; one missing is MCJIT's error,
+// naming it, and gallivm stops on it (05-llvmpipe-jit.patch) rather than
+// call address 0. A library file is still not opened: TheTaaJ's own
+// dlopen loads only what imaged links.
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
 
 static char TaajProgram;
+
+// The compiler's runtime functions and the C library's own extras (no
+// header declares them all, nor with the types code generators use):
+// only their addresses are taken, under their link names.
+#define TAAJ_RUNTIME_DECLARE(NAME)                                             \
+  extern "C" void TaajRuntime_##NAME() __asm__(#NAME);
+TAAJ_RUNTIME_DECLARE(__extendhfsf2)
+TAAJ_RUNTIME_DECLARE(__truncsfhf2)
+TAAJ_RUNTIME_DECLARE(__truncdfhf2)
+TAAJ_RUNTIME_DECLARE(__gnu_h2f_ieee)
+TAAJ_RUNTIME_DECLARE(__gnu_f2h_ieee)
+TAAJ_RUNTIME_DECLARE(__powisf2)
+TAAJ_RUNTIME_DECLARE(__powidf2)
+TAAJ_RUNTIME_DECLARE(__divti3)
+TAAJ_RUNTIME_DECLARE(__modti3)
+TAAJ_RUNTIME_DECLARE(__udivti3)
+TAAJ_RUNTIME_DECLARE(__umodti3)
+TAAJ_RUNTIME_DECLARE(exp10)
+TAAJ_RUNTIME_DECLARE(exp10f)
+TAAJ_RUNTIME_DECLARE(roundeven)
+TAAJ_RUNTIME_DECLARE(roundevenf)
+#undef TAAJ_RUNTIME_DECLARE
 
 DynamicLibrary::HandleSet::~HandleSet() {}
 
@@ -135,6 +165,24 @@ void *DynamicLibrary::HandleSet::DLSym(void *Handle, const char *Symbol) {
       TAAJ_SYMBOL(nearbyint, double (*)(double)),
       TAAJ_SYMBOL(fma, double (*)(double, double, double)),
       TAAJ_SYMBOL(ldexp, double (*)(double, int)),
+#define TAAJ_RUNTIME(NAME)                                                     \
+  { #NAME, reinterpret_cast<void *>(&TaajRuntime_##NAME) }
+      TAAJ_RUNTIME(__extendhfsf2),
+      TAAJ_RUNTIME(__truncsfhf2),
+      TAAJ_RUNTIME(__truncdfhf2),
+      TAAJ_RUNTIME(__gnu_h2f_ieee),
+      TAAJ_RUNTIME(__gnu_f2h_ieee),
+      TAAJ_RUNTIME(__powisf2),
+      TAAJ_RUNTIME(__powidf2),
+      TAAJ_RUNTIME(__divti3),
+      TAAJ_RUNTIME(__modti3),
+      TAAJ_RUNTIME(__udivti3),
+      TAAJ_RUNTIME(__umodti3),
+      TAAJ_RUNTIME(exp10),
+      TAAJ_RUNTIME(exp10f),
+      TAAJ_RUNTIME(roundeven),
+      TAAJ_RUNTIME(roundevenf),
+#undef TAAJ_RUNTIME
   };
 #undef TAAJ_SYMBOL
   for (const Entry &E : Table)

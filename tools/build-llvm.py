@@ -64,6 +64,7 @@ by side, one per CPU of the host.
 """
 
 import concurrent.futures
+import fcntl
 import os
 import re
 import shutil
@@ -893,6 +894,18 @@ def main():
         fail("lldb is built with clang and lld (the same include path for LLVM's libraries): name them too")
     keep_going = os.environ.get("KEEP_GOING") == "1"
     gen = os.path.join(out, "gen")
+
+    # One LLVM build at a time among the trees beside each other
+    # (build/llvm/x86_64 and x86_64-jit, k230-llvmpipe-1): `make -j`
+    # with llvm64 and llvm-jit64 would otherwise run two builds of
+    # LLVM_JOBS compiles each, twice the memory. Held until this one ends.
+    os.makedirs(os.path.dirname(out), exist_ok=True)
+    lock = open(os.path.join(os.path.dirname(out), ".build-llvm.lock"), "w")
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        print(f"  LLVM    waiting for another LLVM build beside {out} to end", flush=True)
+        fcntl.flock(lock, fcntl.LOCK_EX)
 
     # 1. The configured headers.
     values = read_values()

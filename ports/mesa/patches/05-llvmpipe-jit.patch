@@ -33,23 +33,26 @@ index 4ade8b6..6782ebb 100644
  #else
     return false;
 diff --git a/src/gallium/auxiliary/gallivm/lp_bld_init.c b/src/gallium/auxiliary/gallivm/lp_bld_init.c
-index d6171bb..100b844 100644
+index d6171bb..6e16e12 100644
 --- a/src/gallium/auxiliary/gallivm/lp_bld_init.c
 +++ b/src/gallium/auxiliary/gallivm/lp_bld_init.c
-@@ -37,6 +37,12 @@
+@@ -37,6 +37,15 @@
  #include "lp_bld_debug.h"
  #include "lp_bld_misc.h"
  #include "lp_bld_init.h"
 +
 +#ifdef __TAAJ__
 +#include <stdio.h>
++#include <stdlib.h>
 +/* TheTaaJ's libc (jit-1): 1 if this program holds the jit handle. */
 +int __taaj_has_jit(void);
++/* lp_bld_misc.cpp: MCJIT's error after finalizing, or NULL. */
++const char *lp_taaj_engine_error(LLVMExecutionEngineRef engine);
 +#endif
  #include "lp_bld_coro.h"
  #include "lp_bld_printf.h"
  
-@@ -301,6 +307,24 @@ lp_build_init(void)
+@@ -301,6 +310,24 @@ lp_build_init(void)
     if (gallivm_initialized)
        return true;
  
@@ -74,6 +77,51 @@ index d6171bb..100b844 100644
  
     /* LLVMLinkIn* are no-ops at runtime.  They just ensure the respective
      * component is linked at buildtime, which is sufficient for its static
+@@ -484,6 +511,21 @@ gallivm_jit_function(struct gallivm_state *gallivm,
+       time_begin = os_time_get();
+ 
+    code = LLVMGetPointerToGlobal(gallivm->engine, func);
++#ifdef __TAAJ__
++   /* TheTaaJ (k230-llvmpipe-1): code MCJIT could not finish - a library
++    * call LLVM made that "this program" (DynamicLibrary.inc) does not
++    * have, or pages not made runnable - is never run: said, with the
++    * name, and stopped. A shader is compiled at its first draw, long
++    * after the screen was chosen, so there is no going back to softpipe
++    * here. */
++   {
++      const char *error = lp_taaj_engine_error(gallivm->engine);
++      if (error != NULL) {
++         fprintf(stderr, "gallivm: a shader's code could not be made (%s): stopped, not run\n", error);
++         abort();
++      }
++   }
++#endif
+    assert(code);
+    jit_func = pointer_to_func(code);
+ 
+diff --git a/src/gallium/auxiliary/gallivm/lp_bld_misc.cpp b/src/gallium/auxiliary/gallivm/lp_bld_misc.cpp
+index 2b8b463..92877ec 100644
+--- a/src/gallium/auxiliary/gallivm/lp_bld_misc.cpp
++++ b/src/gallium/auxiliary/gallivm/lp_bld_misc.cpp
+@@ -647,6 +647,18 @@ lp_free_memory_manager(LLVMMCJITMemoryManagerRef memorymgr)
+    delete reinterpret_cast<BaseMemoryManager*>(memorymgr);
+ }
+ 
++#ifdef __TAAJ__
++/* TheTaaJ (k230-llvmpipe-1): what MCJIT could not do as it finalized the
++ * code - a symbol found nowhere (the relocation left at address 0), or
++ * code not made runnable - or NULL. Upstream MCJIT only keeps it. */
++extern "C" const char *
++lp_taaj_engine_error(LLVMExecutionEngineRef engine)
++{
++   llvm::ExecutionEngine *ee = llvm::unwrap(engine);
++   return ee->hasError() ? ee->getErrorMessage().c_str() : NULL;
++}
++#endif
++
+ extern "C" void
+ lp_free_objcache(void *objcache_ptr)
+ {
 diff --git a/src/gallium/drivers/llvmpipe/lp_screen.c b/src/gallium/drivers/llvmpipe/lp_screen.c
 index df865f3..b59e639 100644
 --- a/src/gallium/drivers/llvmpipe/lp_screen.c

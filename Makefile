@@ -1312,8 +1312,11 @@ RUN_DISK     = $(BUILD_DIR)/taaj-disk.img
 # with "put: no free blocks" (a disk made earlier is filled again in
 # place, and never showed it). 128 MiB leaves room for files written in
 # the OS; the file is sparse, so the room costs nothing until used. The
-# LLVM disk (llvm-put) has more.
-RUN_DISK_BLOCKS = 32768
+# LLVM disk (llvm-put) has more. 65536 (256 MiB) from k230-llvmpipe-1:
+# glspin with llvmpipe and LLVM in it is 54 MB, and a new 128 MiB disk
+# ran out ("put: no free blocks"); a run disk made smaller before is
+# grown to it in place (tfstool grow), files kept.
+RUN_DISK_BLOCKS = 65536
 # How the disk is attached: a virtio disk (blk drives it), `make run64
 # RUN_DISK_BUS=sata` - a SATA disk on an AHCI controller (ahci drives
 # it) - RUN_DISK_BUS=nvme, an NVMe one (nvme drives it), or
@@ -1381,6 +1384,8 @@ TEST_LIBC_DEV_PACKAGE ?= no
 run-disk: user64 cprogs64 pdpmake64 tcc64 cxx64 zlib64 nasm64 git64 $(if $(filter 1 yes,$(NETSURF)),netsurf64) tfstool-rs roots $(if $(filter yes,$(RUN_DISK_BOOT)),iso64) $(if $(filter yes,$(RUN_LIBC_PACKAGE)),libc-package64 libc-dev-package64)
 	@[ -f $(RUN_DISK) ] || { $(TFSTOOL_RS) mkfs $(RUN_DISK) $(RUN_DISK_BLOCKS) > /dev/null && truncate -s $$(($(RUN_DISK_BLOCKS) * 4096)) $(RUN_DISK) \
 	    && echo "Made a new disk: $(RUN_DISK)"; }
+	@if [ $$(($$(wc -c < $(RUN_DISK)) / 4096)) -lt $(RUN_DISK_BLOCKS) ]; then \
+	    $(TFSTOOL_RS) grow $(RUN_DISK) $(RUN_DISK_BLOCKS) || exit 1; fi
 	@rm -f $(RUN_DISK).tosign
 	@for program in $(DISK_PROGRAMS) $(APP_PROGRAMS); do \
 	    $(call put-signed-program,$(RUN_DISK),$$program,$(USER_BIN)/$$program) || exit 1; \
@@ -1436,7 +1441,8 @@ ifeq ($(HAVE_CC),yes)
 	    TFSTOOL=$(TFSTOOL_RS) tools/put-netsurf.sh $(RUN_DISK) $(NETSURF_X86_DIR)/res || exit 1; \
 	else echo "run-disk: NetSurf not built (make netsurf64): left out"; fi
 	@# glspin (K230, mesa-3): Mesa's OpenGL in a window, a turning cube
-	@# (`glspin` in a terminal). 13 MB, static: only if Mesa is built
+	@# (`glspin` in a terminal). 13 MB, static (54 MB with llvmpipe,
+	@# k230-llvmpipe-1): only if Mesa is built
 	@# already (make mesa64), as NetSurf - its first build is long.
 	@if [ -f $(MESA_X86_DIR)/glspin ]; then \
 	    $(call put-signed-program,$(RUN_DISK),glspin,$(MESA_X86_DIR)/glspin) || exit 1; \
@@ -5566,19 +5572,25 @@ endif
 # tree), or the C library does (configured again, little recompiled).
 # k230-llvmpipe-1: on the PC, llvmpipe beside softpipe and first - Mesa's
 # driver that compiles its shaders to machine code with LLVM as the
-# program runs (llvm-jit64's libraries, built first: half an hour,
-# once), in a program whose manifest says `uses jit`; any other takes
-# softpipe and says why. MESA_LLVM=no builds softpipe alone, as before.
+# program runs (llvm-jit64's libraries), in a program whose manifest
+# says `uses jit`; any other takes softpipe and says why. MESA_LLVM=yes
+# builds LLVM's JIT (half an hour, once) and glslang (downloaded, so the
+# network and cmake) first; =no builds softpipe alone, as before; auto,
+# the default, is yes where both are built already (make llvm-jit64
+# host-glslang), so a machine without them builds and tests as before.
 .PHONY: mesa64 mesa-aarch64 mesa-host mesa64-test aarch64-mesa-test
-MESA_LLVM    ?= yes
+MESA_LLVM    ?= auto
+LLVM_JIT_X86_DIR = $(BUILD_DIR)/llvm/x86_64-jit
+HOST_GLSLANG     = host-tools/glslang-16.7.0/bin/glslangValidator
+MESA_LLVM_ON = $(if $(filter yes,$(MESA_LLVM)),yes,$(if $(filter auto,$(MESA_LLVM)),$(if $(wildcard $(LLVM_JIT_X86_DIR)/lib/LLVMMCJIT.a),$(if $(wildcard $(HOST_GLSLANG)),yes))))
 MESA_X86_DIR  = $(BUILD_DIR)/mesa/x86_64
 MESA_A64_DIR  = $(BUILD_DIR)/mesa/aarch64
 MESA_HOST_DIR = $(BUILD_DIR)/mesa/host
 MESA64_LOG    = $(BUILD_DIR)/mesa64.log
 MESA_A64_LOG  = $(BUILD_DIR)/aarch64/mesa.log
-mesa64: cxx64 $(if $(filter yes,$(MESA_LLVM)),llvm-jit64 host-glslang)
+mesa64: cxx64 $(if $(MESA_LLVM_ON),llvm-jit64 host-glslang)
 ifeq ($(HAVE_CC),yes)
-	@tools/build-mesa.sh x86_64 $(MESA_X86_DIR) "$(TAAJ_CFLAGS)" "$(TAAJ_CXXFLAGS)" "$(TAAJ_LDFLAGS)" "$(TAAJ_CXX_LDFLAGS)" $(CXX_X86_DIR)/libc++.a $(LIBC_A) $(if $(filter yes,$(MESA_LLVM)),$(LLVM_JIT_X86_DIR))
+	@tools/build-mesa.sh x86_64 $(MESA_X86_DIR) "$(TAAJ_CFLAGS)" "$(TAAJ_CXXFLAGS)" "$(TAAJ_LDFLAGS)" "$(TAAJ_CXX_LDFLAGS)" $(CXX_X86_DIR)/libc++.a $(LIBC_A) $(if $(MESA_LLVM_ON),$(LLVM_JIT_X86_DIR))
 else
 	@echo "Clang or lld not found: no Mesa (sudo apt install clang lld)"
 endif
@@ -5647,10 +5659,12 @@ endif
 # on softpipe when asked, both first frames on the screen and close
 # (the same cube, not the same bits), and each timed: the speed-up; and
 # vkspin, the cube through Vulkan on lavapipe (static, linked in), near
-# glspin's frame on llvmpipe and timed.
+# glspin's frame on llvmpipe and timed. Where LLVM's JIT and glslang are
+# not built yet, `make llvmpipe64-test MESA_LLVM=yes` builds them.
 LLVMPIPE64_LOG = $(BUILD_DIR)/llvmpipe64.log
-llvmpipe64-test: iso64 mesa64 llvmjit64 tfstool-rs
+llvmpipe64-test: iso64 $(if $(MESA_LLVM_ON),mesa64 llvmjit64) tfstool-rs
 ifeq ($(HAVE_CC),yes)
+	@$(if $(MESA_LLVM_ON),true,echo "FAIL: llvmpipe64-test needs Mesa with LLVM: make llvmpipe64-test MESA_LLVM=yes (builds LLVM's JIT and glslang)"; exit 1)
 	@TFSTOOL=$(TFSTOOL_RS) ports/mesa/llvmpipe-test.sh $(ISO64_IMG) $(LLVMPIPE64_LOG).disk $(LLVMPIPE64_LOG) \
 	    $(MESA_X86_DIR)/osmesa-test $(MESA_X86_DIR)/glspin $(LLVMJIT_X86) $(MESA_X86_DIR)/vkspin
 	@echo "llvmpipe64-test passed"
@@ -8107,7 +8121,7 @@ endif
 # write, mprotect(RX) - libc passes it to the kernel's jit handle
 # (jit-1) in a program whose manifest says `uses jit`. Some 1800 files,
 # about half an hour at LLVM_JOBS=6.
-LLVM_JIT_X86_DIR = $(BUILD_DIR)/llvm/x86_64-jit
+# (LLVM_JIT_X86_DIR is set with Mesa's names, above: mesa64 needs it.)
 LLVM_JIT_LIBS    = lib:MCJIT lib:OrcJIT lib:X86CodeGen lib:X86AsmParser lib:X86Disassembler lib:MCDisassembler \
                    lib:BitWriter lib:Coroutines lib:Passes lib:ipo lib:InstCombine lib:ScalarOpts lib:TransformUtils
 .PHONY: llvm-jit64
@@ -8595,8 +8609,9 @@ TEST64_A64_TOOL_PARTS = $(if $(TEST64_A64_LLVM),aarch64-clang-test aarch64-llvm-
 TEST64_MESA ?= auto
 TEST64_MESA_X86 = $(if $(filter yes,$(TEST64_MESA)),yes,$(if $(filter auto,$(TEST64_MESA)),$(if $(wildcard $(MESA_X86_DIR)/osmesa-test),yes)))
 TEST64_MESA_A64 = $(if $(filter yes,$(TEST64_MESA)),yes,$(if $(filter auto,$(TEST64_MESA)),$(if $(wildcard $(MESA_A64_DIR)/osmesa-test),yes)))
-# llvmpipe64-test with them where Mesa has LLVM (MESA_LLVM, the default).
-TEST64_MESA_LLVM = $(if $(TEST64_MESA_X86),$(filter yes,$(MESA_LLVM)))
+# llvmpipe64-test with them where Mesa is built with LLVM (MESA_LLVM_ON:
+# auto, where LLVM's JIT and glslang are built already).
+TEST64_MESA_LLVM = $(if $(TEST64_MESA_X86),$(MESA_LLVM_ON))
 TEST64_MESA_PARTS = $(if $(TEST64_MESA_X86),mesa64-test) $(if $(TEST64_MESA_LLVM),llvmpipe64-test) $(if $(TEST64_MESA_A64),aarch64-mesa-test)
 # RISC-V's kernel and disk (rv-tests-1, K169): built here, once, for
 # riscv64-test, riscv64-disk-test, riscv64-pci-test and riscv64-net-test.
