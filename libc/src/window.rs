@@ -284,20 +284,23 @@ pub unsafe extern "C" fn taaj_window_close(window: *mut CWindow) {
         // Its descriptor first, if the program has not closed it: the
         // handle it names is about to be closed, and its number may be
         // given to something else after.
-        forget_watch(window.fd, window.window.handle());
+        forget_watch(window.window.handle());
         drop(window);
     }
 }
 
-/// Closes descriptor `fd` if it is still the watch of `handle` - not
-/// if the program closed it and the number now stands for something
-/// else.
-fn forget_watch(fd: c_int, handle: taaj::Handle) {
-    let Ok(slot) = usize::try_from(fd) else { return };
+/// Closes every descriptor that watches `handle`: the one
+/// taaj_window_fd gave and any copy dup made of it - none may name the
+/// handle once it is closed (its number could be given to another
+/// object). A descriptor the program closed, whose number now stands for
+/// something else, is not touched.
+fn forget_watch(handle: taaj::Handle) {
     with(|state| {
-        if matches!(state.table.get(slot), Some(Some(Open::Watch(watched))) if *watched == handle) {
-            state.table[slot] = None;
-            state.set_cloexec(slot, false);
+        for slot in 0..state.table.len() {
+            if matches!(state.table[slot], Some(Open::Watch(watched)) if watched == handle) {
+                state.table[slot] = None;
+                state.set_cloexec(slot, false);
+            }
         }
     });
 }
@@ -596,8 +599,14 @@ pub unsafe extern "C" fn taaj_window_event(window: *mut CWindow, event: *mut Win
         // nothing of the stack's old contents reaches the program.
         let mut u = Payload { key: Key { bytes: [0; KEY_MAX], length: 0 } };
         let kind = loop {
-            let next = match window.window.event(&mut window.buffer) {
-                Ok(next) => next,
+            // One message, waited for if none is there; one this library
+            // cannot read (a newer display's) is OTHER, not skipped by
+            // waiting for the next: after taaj_window_wait said 1, this
+            // call must not block (qt-1's review: Qt's loop froze until
+            // a known event came).
+            let next = match window.window.event_once(&mut window.buffer) {
+                Ok(Some(next)) => next,
+                Ok(None) => break kind::OTHER,
                 Err(Error::Interrupted) => continue,
                 Err(error) => return fail(system_errno(error), -1),
             };
