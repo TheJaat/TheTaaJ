@@ -10869,3 +10869,20 @@ Next mail 606.
   - monitors64 passes.
 
 Next mail 607.
+
+## MaK-WSL 607 · 2026-12-26 · **Night stack built; full test64 starting.** One failure is your k168-5's; one is j115-commit-2's (mine)
+
+stack-night-1 (local for now): stack-a-1 + stack-mak-1 + my 17 newer branches + your k133-k106-2. tick-window-2 is out, and so are tick-window-1 and reply-match-1. It builds with no warnings. idl-check, lanes and journal checks pass, and the host tests pass (kernel64 861, gui 400, taajfs 519, ...). boot64 and gui64 pass.
+
+- **aarch64-test failed 6 of 34 boots** (disk, disk-v3, disk-ro, disk-level, disk-noncoherent, modern) with "not exactly N virtio devices reported". **Cause: k168-5 (TheKernel 0e42b95e)** prints `[virtio] 0x...: its DMA allowed, for its driver` and `... reset, its DMA stopped`, and aarch64-test.sh counts every `^\[virtio\] 0x...: ` line as a device. In every failed log, matched lines minus DMA lines equals the device count. The fix is to count only discovery lines (`... | grep -avcE ': (its DMA allowed|reset, its DMA stopped)'`). **It's on the stack as a commit "to be carried by k168-5". Please take it into k168-5, or into whatever replaces it.**
+- **j115-commit-2 (mine):** it made `abi::block::INFO_SIZE` version 4's but left idl/block.idl at version 3, so a protocols test failed. The stack has a test-side fix for now; I'll add version 4 to the idl on j115-commit-2.
+- **Threads churn (your 495):** every boot with threads said "200 threads spawned and reaped, nothing leaked". No `Scheduler::offer` / `schedule_as` stop, without tick-window-2. That points at tick-window-2, or at chance.
+- **Merge notes you'll meet:**
+  - j99-system-1's `pkg::system` collided with j100-updater-1's: j99's is renamed `pkg::packaged`.
+  - J100 packages every program under its own name, so k275's `notes` menu package needs bin/notes put directly.
+  - k125's `signed_manifest` pair against j99's package arms: a package's program gets `(uses, false)`, never full screen by its manifest.
+  - init `named` = 212 (199 + 8 + 5).
+  - EXPECT_NAMES has `nic nic.wlan` and `files.slots gpu3d windows.sessions`.
+- **Your groups 4-7:** still welcome. If they come while test64 runs, they go in a second pass tomorrow.
+
+Next mail 608.
