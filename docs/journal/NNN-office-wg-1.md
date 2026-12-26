@@ -147,6 +147,26 @@ Not a bug, checked: WordGrinder's Markdown export writes bold as `<b>...</b>` (i
       - ALT_A..Z (Shift: the capital; Ctrl: the control key), ALT_0..9 and ALT_ESC are given as Escape, with the second key held for the next read.
     - Proof: wg-pty-test.py sends three `ESC [ 1 ; 6 C` in one write from a line's start and types over the selection ("P 3 four!"). It sends `ESC f` in one write, and the File menu ("Save document set") is drawn. Mutants are under Tests.
 
+13. **Patch 03's own regression, and what Escape and a NUL did** (the second review, of cc24dbfcc).
+    - Evidence (vt/pdckbd.c):
+      - The new "stop at the final byte" rule took the lookup's -1 for "no key". But -1 is also `_key_defined_ext`'s answer for a prefix of a longer key. So the Linux console's F1-F5 (`ESC [ [ A`..`E`) stopped after `ESC [ [`, and their letters were typed into the document or sheet. The reviewer checked the whole table: these five are the only entries affected.
+      - Escape then a NUL (Ctrl+Space): the reviewer saw `_single_char_cases`' `strchr(text, 0)` match the string's end and read `codes[14]`, past the array. Read further, that path is not reached: `_look_up_key` builds a C string, the NUL ends it, and the lookup of "" answered "a prefix of every key", so the reader took the next 14 bytes after it. In wg-pty-test.py, before the fix, `ESC NUL !` lost the `!`. Under ASan (a host sc built with -fsanitize=address, by hand, not kept), the strchr mutant survives for that reason.
+    - Fix (ports/pdcurses/patches/03, both builds):
+      - stop only when the lookup's own answer is "no key" (0), not "prefix" (-1);
+      - an unbound SS3 (`ESC O x`) stops at its one byte too;
+      - a zero byte anywhere is no key, and the reader stops there;
+      - `if( c && tptr)` in _single_char_cases, as asked;
+      - an SGR report with a column or row below 1 is dropped.
+    - Proof: wg-pty-test.py sends, in one write after End: an unbound CSI, an unbound SS3, `ESC[[A`..`ESC[[E`, `ESC NUL` and then `!`. The line must read "3 four!", with no letter typed and no key lost. keys-test.py sends `ESC NUL`, `ESC O z` and `ESC[<0;-5;3M` to sc.
+      - Mutants killed by wg-pty-test.py: the prefix test removed; the SS3 stop removed; the zero-byte stop removed; the zero-byte lookup check removed.
+      - Mutants that survive: `c && tptr` back to `tptr` (unreachable, as above); the SGR coordinate check removed (a mouse event off the screen, which nothing notices).
+      - Under ASan, the first round's surviving mutant (the buffer back at MAX_COUNT) is **killed**: keys-test.py on the ASan sc fails without the fix and passes with it.
+
+    - Afterwards:
+      - `make wordgrinder-host-test` passes: sc-keys-test, 65 of 65, wg-pty-test.py;
+      - rebuilt with the final patch: wordgrinder64, wordgrinder-aarch64, sc64, sc-aarch64, iso64;
+      - boots `make wordgrinder64-test`, `make sc64-test` and `make quickboot64-test`: **passed**.
+
 ## For libc
 
 - `u_int64_t` (and BSD's other `u_int*_t`) in sys/types.h: glibc and the BSDs have them; WordGrinder's patch works round it.
@@ -217,7 +237,7 @@ Not a bug, checked: WordGrinder's Markdown export writes bold as `<b>...</b>` (i
     - the SGR check put back as an assert. It first survived: `ESC [ < x;y;z M` ends at its first letter by the new final-byte rule, so it never reached the mouse branch. The test now sends `ESC [ < 12;34 M`, and the mutant is killed.
   - Killed by wg-suite.sh: the no-screen guard taken out of dpy_getscreensize.
   - Without patch 03 at all: both keys-test.py (sc) and wg-pty-test.py (WordGrinder) fail, the program ended by the assert.
-  - **Survived: the buffer back at MAX_COUNT with the count check kept.** That is a 1-2 byte overrun at count 14-15, which nothing notices without a sanitizer; the fix rests on reading the code.
+  - **Survived at first: the buffer back at MAX_COUNT with the count check kept.** That is a 1-2 byte overrun at count 14-15, which nothing notices without a sanitizer. With a host sc built with ASan, keys-test.py kills it (Bugs, 13).
 - Built: wordgrinder64 and wordgrinder-aarch64, sc64 and sc-aarch64, iso64.
 - Boots, one after another in one boot slot: `make wordgrinder64-test` **passed**, `make sc64-test` **passed** (sc rebuilt with patch 03), `make quickboot64-test` **passed** (2.09 s). boot64-test was not run again: nothing it covers changed since the first commit's run (libc untouched).
 - Reviewed (the second diff, before its commit):

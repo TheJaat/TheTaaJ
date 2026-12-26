@@ -26,7 +26,19 @@
               { KEY_NPAGE,  0,        "[6~"     },
               { KEY_HOME,   0,        "[7~"     },    /* rxvt */
               { KEY_END,    0,        "[8~"     },    /* rxvt */
-@@ -381,10 +393,16 @@
+@@ -343,7 +355,10 @@
+                   ALT_SEMICOLON, ALT_BQUOTE, ALT_ESC,
+                   ALT_BSLASH, ALT_EQUAL, ALT_MINUS, ALT_ENTER, ALT_BKSP };
+ 
+-      if( tptr)
++      /* TheTaaJ (ports/pdcurses): strchr finds a zero byte too - its
++         string's end - so Escape then a NUL (Ctrl+Space) read codes[14],
++         past the array. */
++      if( c && tptr)
+           rval = codes[tptr - text];
+       else
+          {
+@@ -381,10 +396,22 @@
  
  static int _look_up_key( const int *c, const int count, int *modifiers)
  {
@@ -42,25 +54,39 @@
 +      unknown sequence and the stack. */
 +   if( count < 1 || count > MAX_COUNT)
 +      return( 0);
++   /* A zero byte (Escape, then Ctrl+Space) would end the string early:
++      it was looked up as "" - a start of every key - and the reader took
++      the next 14 bytes with it. No key has one. */
++   for( i = 0; i < count; i++)
++      if( !c[i])
++         return( 0);
     *definition = 0x1b;
     for( i = 0; i < count; i++)
        definition[i + 1] = (char)c[i];
-@@ -458,6 +476,14 @@
+@@ -458,6 +485,22 @@
              rval = xlate_vt_codes( c, count, &modifiers);
              if( (rval == ALT_LBRACKET || rval == ALT_O) && check_key( NULL))
                 rval = -1;
 +            /* TheTaaJ (ports/pdcurses): a control sequence no key is bound
-+               to ends at its final byte (0x40-0x7e after "ESC ["); it is
-+               dropped there.  Before, the reader went on taking the keys
-+               typed after it, up to MAX_COUNT bytes, as part of it.
-+               "ESC [ M" (the traditional mouse report) has three more. */
-+            if( rval == -1 && c[0] == '[' && count >= 2 && c[1] != 'M'
-+                     && c[count - 1] >= 0x40 && c[count - 1] <= 0x7e)
++               to ends at its final byte (0x40-0x7e after "ESC ["; the one
++               byte after "ESC O"); it is dropped there.  Before, the
++               reader went on taking the keys typed after it, up to
++               MAX_COUNT bytes, as part of it.  Only when nothing in the
++               table starts so: "ESC [ [" is the start of the Linux
++               console's F1-F5 ("ESC [ [ A"), and -1 says that as well
++               as "no key" (the lookup's 0 is "no key").  "ESC [ M" (the
++               traditional mouse report) has three more bytes. */
++            if( rval == -1
++                     && (!c[count - 1]      /* a zero byte: no key has one */
++                         || (count >= 2 && c[0] == '[' && c[1] != 'M'
++                              && c[count - 1] >= 0x40 && c[count - 1] <= 0x7e)
++                         || (count == 2 && c[0] == 'O'))
++                     && !_look_up_key( c, count, NULL))
 +               break;
              }
  #ifdef LINUX_FRAMEBUFFER_PORT
           if( rval == ALT_MINUS)
-@@ -507,18 +533,23 @@
+@@ -507,18 +550,24 @@
              else                 /* SGR mouse encoding */
                 {
                 int n_fields;
@@ -84,12 +110,13 @@
 -               assert( c[count] == 'M' || c[count] == 'm');
 -               assert( n_bytes == count - 2);
 +               if( n_fields != 3 || n_bytes != count - 2
-+                         || (c[count] != 'M' && c[count] != 'm'))
-+                  return( -1);
++                         || (c[count] != 'M' && c[count] != 'm')
++                         || idx < 0 || x < 1 || y < 1)
++                  return( -1);     /* columns and rows count from 1 */
                 button = idx & 3;
                 if( 3 == n_fields)
                    {
-@@ -584,10 +615,10 @@
+@@ -584,10 +633,10 @@
           {
           if( !check_key( &c[0]))    /* we should get at least one */
              {                       /* continuation byte    */
@@ -102,7 +129,7 @@
           c[0] &= 0x3f;
           if( !(rval & 0x20))      /* two-byte : U+0080 to U+07ff */
              rval = c[0] | ((rval & 0x1f) << 6);
-@@ -595,10 +626,10 @@
+@@ -595,10 +644,10 @@
              {
              if( !check_key( &c[1]))   /* in this situation,  we should get */
                 {                     /* at least one more continuation byte */
@@ -115,7 +142,7 @@
              c[1] &= 0x3f;
              if( !(rval & 0x10))   /* three-byte : U+0800 - U+ffff */
                 rval = (c[1] | (c[0] << 6) | ((rval & 0xf) << 12));
-@@ -606,10 +637,10 @@
+@@ -606,10 +655,10 @@
                 {              /* (Supplemental Multilingual Plane) */
                 if( !check_key( &c[2]))
                    {

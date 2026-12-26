@@ -38,7 +38,10 @@ def main():
     pid, fd = pty.fork()
     if pid == 0:
         os.chdir(work)
-        os.execve(exe, [exe, "keys.sc"], {"TERM": "xterm", "PATH": "/usr/bin:/bin"})
+        environment = {"TERM": "xterm", "PATH": "/usr/bin:/bin"}
+        if "ASAN_OPTIONS" in os.environ:   # an ASan build's checking
+            environment["ASAN_OPTIONS"] = os.environ["ASAN_OPTIONS"]
+        os.execve(exe, [exe, "keys.sc"], environment)
     fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
     screen = bytearray()
 
@@ -68,6 +71,10 @@ def main():
         # bytes, "M" last) with two numbers, not three: x and y unset.
         b"\x1b[<12;34M", b"\x1b[<1;22;M", b"\x1b[<1M",
         b"\xc3(", b"\xe2\x82(", b"\xf0\x9f\x98(",  # broken UTF-8
+        b"\x1b\x00",                               # Escape, Ctrl+Space: read
+                                                   # past an array before
+        b"\x1bOz", b"\x1b[<0;-5;3M",               # an unbound SS3; a mouse
+                                                   # report off the screen
         b"\x1b",                                   # Escape alone: sc's cancel
     ]
     for keys in hostile:

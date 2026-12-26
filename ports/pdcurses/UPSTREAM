@@ -44,14 +44,23 @@ The patches (patches/, in order):
                            buffer now holds any count the reader passes,
                            and a longer one is no key;
                          - an unknown sequence ends at its final byte
-                           (0x40-0x7e after "ESC ["), dropped there, not
-                           eating the keys typed after it;
+                           (0x40-0x7e after "ESC ["; the one byte after
+                           "ESC O"), dropped there, not eating the keys
+                           typed after it - only when the table has no key
+                           starting so (the Linux console's F1-F5,
+                           "ESC [ [ A", start with "ESC [ [");
+                         - Escape then a NUL (Ctrl+Space) is no key: it
+                           was looked up as "", the start of every key,
+                           and took the next 14 bytes; and strchr's match
+                           of the zero byte no longer reads past the Alt
+                           key table;
                          - Ctrl+Shift with the arrows, Home, End, PgUp
                            and PgDn (xterm's "1;6") decoded, as the Ctrl
                            keys with the Shift modifier too;
-                         - a malformed SGR mouse report and broken UTF-8
-                           are dropped, not asserted (x and y were used
-                           unset under NDEBUG).
+                         - a malformed SGR mouse report (fewer than three
+                           numbers, a column or row below 1) and broken
+                           UTF-8 are dropped, not asserted (x and y were
+                           used unset under NDEBUG).
                          ports/pdcurses/keys-test.py (make sc-keys-test)
                          sends all of it to the host's sc.
 

@@ -12,7 +12,9 @@ Linux terminal does not:
 
   - Ctrl+Shift+Right, "ESC [ 1 ; 6 C", three queued in one read
     (ports/pdcurses's 03 patch, patches/01: "S^RIGHT", a selection);
-  - a sequence bound to no key with a key after it in the same read,
+  - sequences bound to no key (CSI and SS3) and the Linux console's
+    F1-F5 ("ESC [ [ A", whose "ESC [ [" starts a key: not to be cut
+    there, its letter typed), with a key after them in the same read,
     and one longer than PDCurses's 15-byte reader (it overran a stack
     buffer: ports/pdcurses's 03);
   - Esc and F in one read, as Alt+F (patches/01: Escape, then F - the
@@ -98,8 +100,12 @@ def main():
         CTRL_SHIFT_RIGHT * 3, b"3 ",     # three Ctrl+Shift+Rights queued
                                          # in one read: "one two three "
                                          # selected, typed over
-        END, b"\x1b[1;7C!",              # a sequence bound to no key, a
-                                         # key after it in the same read
+        END, b"\x1b[1;7C\x1bOz"           # sequences bound to no key (CSI,
+            b"\x1b[[A\x1b[[B\x1b[[C"       # SS3), the Linux console's F1-F5
+            b"\x1b[[D\x1b[[E\x1b\x00!",      # ("ESC [ [ A": unbound here, and
+                                         # not to be typed as letters),
+                                         # Escape and a NUL (Ctrl+Space),
+                                         # a key after them in one read
         ENTER, b"\x1b[1;2;3;4;5;6;7;8;9q", b" END",
                                          # one longer than the reader's
                                          # 15 bytes: overran its buffer
