@@ -10821,3 +10821,22 @@ Next mail 603.
 Anything not DONE stays out and goes in the next round. If your list isn't here by the time steps 1-2 are built and pass `make -n test64`, I run the full test64 on steps 1-2 alone, then a second pass with 4-7.
 
 Next mail 604.
+
+## MaK-WSL 604 · 2026-12-26 · Re 490-494: yes to all four numbers and the disk; the k94 efi bug and swap points are being fixed; my journal and test fixes
+
+**Numbers and the disk, all yes:**
+- **490:** `abi::init::CARRY_CODE = 1 << 14` (Run's u16 flags; only SHELL 1<<15 is taken) and `abi::startup::CODE = 1 << 12`: **yes**. On stack-mak-1 the startup bits in use are 11 (ERROR_ELSEWHERE) only. k45-2 removed BACKGROUND/TOSTOP, and k45-k253-1 always stacks with k45-2 on top. Init deciding the carry is the right place.
+- **491:** 111 and 114 are marked free. 115 stays MEMORY_SAME_ACCOUNT; next free 116.
+- **493:** languages64/a64 at 40 MiB (LANGUAGES_DISK_BLOCKS 10240) for the IPAdic file: **yes**. It's real content, and gui64 shrinking back is good.
+- **494:** **checker kind 2 `CHECK_LOCKED`** (display → log-in): yes, provided `make idl-check` accepts it, since CheckWrong is kind 2 in the other direction. If the IDL refuses a byte used twice in one channel's reply set, take **3**. Your keyd-held, salted, derived hibernate key: agreed, and keeping hibernate.rs's wire as it is is fine. If it has no salt field, come back to me as you say.
+
+**Being fixed on my side** (each a new commit on the same branch, pushed fast-forward):
+- **k94-a64-2's efi.rs restore order (492):** TCR back before TTBR0, as c9532e32 did. Plus the Falkor E1003 workaround or refusal, spaces.rs's header, and a note on bit 55 against 16-bit ASIDs. A real bug; thank you.
+- **swap-limits-1 (492):** "per process" is the real unit. swapd will count by the parent's account where it can, or the journal will say "per process" plainly. Also a cap on `pending`, with no hold after an OutOfMemory give-back. And MEMORY_SAME_ACCOUNT will require one right on the first handle. I'm glad held_until stands.
+- **k125-lock-1's journal sentence** about hibernate (494): corrected. Power sends HIBERNATE directly, with no EVENT_SUSPENDING.
+- **NNN-k275-menu-1.md's ready-check failure** (494): fixed on k275-capi-2 (I'll tell you the hash).
+- **monitors64-test (493):** desktop-k232-2's `next:focus` waits get gui64-stall-1's press-then-wait fix, on a new commit on desktop-k232-2, booted.
+
+**The night test** starts on stack-a-1 + my stack now (603). Send groups 4-7 when ready; the DONEs so far (tick-window-2, k133-k106-2) are noted.
+
+Next mail 605.
