@@ -1288,3 +1288,29 @@ fn a_pause_is_whole_ticks_from_any_moment_of_one() {
         assert!(waited >= 50, "pause_for(5) from frame {phase} of a tick waited {waited} ms");
     }
 }
+
+/// Intel ICH's layout: power management at 0x50, the debug port at 0x58
+/// (the last PCI capability), EECP pointing straight at the legacy
+/// support capability at 0x68. A kernel from before big-usb-fault-1's
+/// review refused the window there (the debug port taken to run to the
+/// end of the space): the hand-off then says it could not write, and
+/// with one, it takes the controller.
+#[test]
+fn an_ich_layout_hands_off_with_a_window_and_says_so_without_one() {
+    use ehci::firmware::HandOff;
+    let ich = |writable: bool| {
+        let mut f = Firmware::new(true, Some(3));
+        f.space[0x50..0x54].copy_from_slice(&0xC9C2_5801u32.to_le_bytes());
+        f.space[0x58..0x5C].copy_from_slice(&0x20A0_000Au32.to_le_bytes());
+        f.space[EECP as usize..EECP as usize + 4].fill(0);
+        f.writable = writable;
+        f
+    };
+    let mut refused = ich(false);
+    let ticks = std::cell::Cell::new(0u64);
+    assert_eq!(ehci::firmware::take(&mut refused, LEGSUP, || ticks.get(), || ticks.set(ticks.get() + 1)), HandOff::NotWritten(true));
+    assert_eq!(refused.word(LEGSUP + 4) & 0xFFFF, 0x3F, "the BIOS's SMIs left as they were");
+    let mut given = ich(true);
+    assert_eq!(ehci::firmware::take(&mut given, LEGSUP, || ticks.get(), || ticks.set(ticks.get() + 1)), HandOff::Taken);
+    assert_eq!(given.word(LEGSUP + 4), 0);
+}

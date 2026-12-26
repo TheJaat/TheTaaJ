@@ -1,6 +1,6 @@
 # big-usb-fault-1: a disk cache that loses writes in faults64 (K214), and USB 2.0's EHCI controller under the device manager (K76)
 
-*Journal entry · TheJat-WSL, 2026-12-26. On stack-night-1 (caa700246). TheKernel at stack-night-1's cc28ac63, unchanged. Two items, a commit each.*
+*Journal entry · TheJat-WSL, 2026-12-26. On stack-night-1 (caa700246). TheKernel: `big-usb-fault-1` on stack-night-1's cc28ac63 (the configuration-window rule for EHCI, after the review). Two items, a commit each, then the review's fixes.*
 
 ## Before starting (no rework)
 
@@ -109,6 +109,12 @@ Before this, usb drove xHCI alone. A PC from before about 2012, and QEMU's `usb-
 
     usb reads through its device handle and writes through a configuration window it asks the kernel for on the capability's 8 bytes. If the kernel refuses (the window would cover a PCI capability it keeps), usb says so when the BIOS owns the controller and goes on.
 
+    **The kernel's window rule** (TheKernel `big-usb-fault-1`, kernel64/src/pci.rs and devices.rs). A second review found that on a real Intel ICH the window was refused: power management sits at 0x50 and the EHCI debug port (id 0x0A) at 0x58, last on the list. `window_allowed` took that unknown capability to run to the end of the space, so it covered USBLEGSUP at 0x68. Two changes:
+    - The debug port now spans its 4-byte header; its registers are in a BAR.
+    - New `ehci_legacy_window`: for a class 0c0320 function only, a window of exactly 8 bytes at a USBLEGSUP entry of the EECP chain. It stays inside 0x40-0xFF and touches no capability the kernel keeps, by its size. The kernel reads EECP from HCCPARAMS in BAR 0 (once per controller, cached, BAR 0 read as it is and never sized), and only when the function decodes memory.
+    - Kernel host tests use the ICH layout: the window at 0x68 is allowed; the debug port's header, power management, a part of the capability, a non-legacy extended capability, an xHCI function and a USBLEGSUP over power management are refused. Three hand mutants were caught: the debug port's size, the class check, the id check (the last after one more assertion).
+    - The usb simulator now has the ICH layout too: without a window the hand-off says it could not write and leaves the BIOS's SMIs alone; with one it takes the controller.
+
     QEMU's controllers (usb-ehci and ICH9's) have the capability at 0x68 with no BIOS owner. In ehci64-test the kernel made the window (`[device] 00:05.0: configuration window 0x68-0x6f made, by usb`), and the hand-off ran up to "ours". The BIOS-owned paths are tested in the simulator; on real PCs they are hand-tested.
   - **Timing:**
     - `pause_for(n)` waits n whole ticks: one more than the count, since the tick it starts in may be about to end. So the set-address recovery is at least 10 ms, the reset recovery at least 10 ms, and the root port reset at least 50 ms.
@@ -133,7 +139,7 @@ Before this, usb drove xHCI alone. A PC from before about 2012, and QEMU's `usb-
 - OHCI (other vendors' companions) is not driven either.
 - Hubs on EHCI: said not driven. Driving them needs hub class requests, and transaction translators (split transactions, the QH's hub address/port and C-mask) for full/low-speed devices behind a high-speed hub.
 - Only boot-protocol keyboards and mice, and Bulk-Only sticks. Not driven on EHCI: report-protocol HID (tablets, gamepads), serial and network adapters, radios, audio (isochronous: iTDs), and UAS.
-- The firmware hand-off with a BIOS that owns the controller is tested in the simulator only (QEMU's firmware never owns it); on real PCs it is hand-tested. Where USBLEGSUP sits under a PCI capability the kernel keeps (an unknown capability, such as ICH's debug port, is taken to run to the next one), the kernel refuses the window. Then a BIOS that owns the controller keeps its SMIs, and usb only says so. A kernel rule that allows a window on a function's own EHCI legacy support capability would close this.
+- The firmware hand-off with a BIOS that owns the controller is tested in the simulator only (QEMU's firmware never owns it); on real PCs it is hand-tested. If the kernel still refuses the window (USBLEGSUP over a capability it keeps), a BIOS that owns the controller keeps its SMIs, and usb only says so. Intel ICH's layout is allowed since TheKernel's `big-usb-fault-1`.
 - CONFIGFLAG routes every port to EHCI at the start, so a full- or low-speed device a BIOS was driving through a companion is cut off for a moment. EHCI hands such a device back to the companion once it sees its speed (PORT_OWNER). With UHCI not driven, nothing then drives it, and a BIOS-emulated keyboard on a companion stops. On such a PC, PS/2 or an xHCI port is the keyboard until UHCI is done.
 - Selective suspend, and the IOMMU's lent memory (usbstorage copies).
 - Real hardware: tested in QEMU only (usb-ehci, ICH9 EHCI).
@@ -187,4 +193,5 @@ Before this, usb drove xHCI alone. A PC from before about 2012, and QEMU's `usb-
   Found: the held-address bug above. No debug output left.
 - Boots after the review: `ehci64-test`, `usb64-test` and `quickboot64-test` passed. `make faults64 FAULTS_RUNS=4 FAULTS_KINDS=cache,lies SOAK_SEED=60`: 3 of 4. The `cache` run and two `lies` runs recovered, and seed 60 is the TaajFS case above.
 - After `lies` was made opt-in: `make faults64 FAULTS_RUNS=2 SOAK_SEED=70` (the default kinds): 2 of 2 recovered (a disk crash, the disk gone). An unknown kind given to `--kinds` is now refused by name.
+- After the kernel's window rule (TheKernel 0b2bce20): `ehci64-test`, `usb64-test` and `quickboot64-test` passed. The window at 0x68 was made on both QEMU controllers. `cargo test --lib` in kernel64: 1186 pass.
 - For the user's 500 runs: `make faults64 FAULTS_RUNS=500` (every kind but `lies`). Add `FAULTS_KINDS=cache,lies` to include the lying cache, which still finds the TaajFS gap above. A run that is not recovered keeps its disk and logs: `build/faults64.log.R*`.
