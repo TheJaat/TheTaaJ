@@ -14,8 +14,9 @@
  *   - only anonymous private memory: a file's mapping (mmap with
  *     PROT_EXEC, or mprotect of its mapping) and MAP_SHARED, EACCES.
  *   - data does not run: a jump into a read-write page faults; and a
- *     page made code before anything was written in it is zeros, never
- *     run (a jump there faults too).
+ *     page made code before anything was written in it is zeros (a
+ *     jump there faults too: SIGSEGV, or SIGILL where zeros are an
+ *     undefined instruction).
  * Without it (jitdeny: the same program, with no manifest): every
  * PROT_EXEC is EACCES, and the code never runs - and the kernel, asked
  * directly past libc with every handle number below 256, refuses each
@@ -217,6 +218,13 @@ int main(void)
     sigemptyset(&fault.sa_mask);
     sigaction(SIGSEGV, &fault, NULL);
     sigaction(SIGBUS, &fault, NULL);
+    /* Zeros run are a fault too, of another kind: since ports-64-jit-1
+     * an untouched page made code gets a zeroed frame of its own,
+     * runnable (the shared zero page with NO_EXECUTE faulted for ever),
+     * and a jump there runs zeros - x86's `add [rax], al`, a SIGSEGV on
+     * the code page, but AArch64's `udf`, an undefined instruction:
+     * SIGILL, which killed jitcheck (stack-night-1's aarch64-jit). */
+    sigaction(SIGILL, &fault, NULL);
 
     unsigned char *pages = mmap(NULL, 4 * page, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (pages == MAP_FAILED) {
@@ -307,8 +315,8 @@ int main(void)
     }
     printf(NAME ": write-and-run, shared memory and files refused\n");
 
-    /* A page made code before anything was written in it: zeros, never
-     * run. */
+    /* A page made code before anything was written in it: zeros; a jump
+     * there faults (SIGSEGV or SIGILL, as the CPU takes zeros). */
     check(mprotect(untouched, page, PROT_READ | PROT_EXEC) == 0, "an untouched page made code");
     check(untouched[0] == 0 && untouched[page - 1] == 0, "an untouched page made code reads zeros");
     check(call_faults(untouched, &value), "a jump into an untouched page made code did not fault");
