@@ -105,6 +105,13 @@ pub(crate) enum Open {
     /// and looked at, not read or written. Shared with the descriptors
     /// `dup` made of it.
     Shm(Shared<crate::shm::ShmObject>),
+    /// A window's channel, watched and never read (qt-1,
+    /// taaj_window_fd): poll and select say POLLIN when the display has
+    /// sent the window something; read and write are EBADF. The handle
+    /// is the window's, not this descriptor's: closing the descriptor
+    /// leaves the window open, and taaj_window_close closes the
+    /// descriptor it gave.
+    Watch(taaj::Handle),
 }
 
 /// Something the descriptors that `dup` made share, with a lock of its
@@ -1733,6 +1740,7 @@ pub extern "C" fn __taaj_fcntl(fd: c_int, command: c_int, argument: c_long) -> c
             (F_GETFL, Open::Input) => O_RDONLY,
             (F_GETFL, Open::Output | Open::Error) => O_WRONLY,
             (F_GETFL, Open::Terminal) => 2, // O_RDWR
+            (F_GETFL, Open::Watch(_)) => O_RDONLY,
             (F_GETFL, Open::Socket(socket)) => 2 | if socket.lock().nonblocking { O_NONBLOCK } else { 0 }, // O_RDWR
             // A pipe's ends: one way each, and O_NONBLOCK kept on the
             // end, for every descriptor of it (pipes.rs).

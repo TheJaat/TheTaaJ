@@ -36,11 +36,23 @@ it, unpacks it into the build directory and applies what is here:
                        cross-compile (static only, lib*.a), put on
                        CMAKE_MODULE_PATH by the toolchain file
 
-TheTaaJ's own code - the platform plugin, a demo and its boot test -
-comes next (qt-1's journal).
+And TheTaaJ's own code, not Qt's (the project's licence):
+
+  qpa/                 the platform plugin, "taaj": Qt's windows as the
+                       display's, through libc's taaj/window.h (qtaaj.h
+                       says how); taajlogic.cpp, its logic with no
+                       window, tested on the host (logic-test.cpp, make
+                       qt-qpa-host-test)
+  demo/qtdemo.cpp      a widgets demo: a field, a list, two buttons
+  CMakeLists.txt       the plugin and the demo, built against the
+                       installed Qt (build-qt.sh's step 4)
+  qt-test.sh, qt-check.py
+                       make qt64-test: qtdemo in a boot, typed in,
+                       clicked, copied and pasted, closed; its window's
+                       picture checked
 
 Linking Qt statically into a program, as TheTaaJ does for now (the
 user's choice), the LGPL asks that its users can relink the program with
 a changed Qt: the program's objects (or its source) must be offered with
-it. A shared Qt (K216's shared libraries) is the
+it. qtdemo's source is here; a shared Qt (K216's shared libraries) is the
 later step that makes this simpler.

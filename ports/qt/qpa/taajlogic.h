@@ -1,0 +1,163 @@
+// taajlogic.h - the TheTaaJ platform plugin's logic that needs no window
+// (ports/qt/qpa, qt-1): what the display's events become in Qt's terms,
+// and how pixels go from Qt's image into the window's. Plain C++ and
+// Qt's enums alone (qnamespace.h), so that ports/qt/qpa/logic-test.cpp
+// tests it on the host, with no display and no Qt library.
+#ifndef TAAJLOGIC_H
+#define TAAJLOGIC_H
+
+#include <QtCore/qnamespace.h>
+
+#include <cstddef>
+#include <cstdint>
+#include <string>
+#include <vector>
+
+namespace taajlogic {
+
+// gui::protocol's modifier bits, as taaj/window.h names them
+// (TAAJ_WINDOW_SHIFT, _CONTROL, _ALT) and SUPER (K233), which the
+// display passes on held with other keys.
+constexpr uint8_t SHIFT = 1, CONTROL = 2, ALT = 4, SUPER = 8;
+
+// Linux's key codes the display sends (input-event-codes.h), as far as
+// they are kept here: KEY_CODES and over are taken as unknown.
+constexpr uint16_t KEY_CODES = 256;
+
+// The Qt key a Linux key code names, as on a US keyboard with nothing
+// held (letters as Qt::Key_A..Key_Z, digits as Key_0..Key_9), or 0 for a
+// code with no Qt key (or over KEY_CODES).
+int qtKey(uint16_t code);
+
+// Whether the code is a key of the keypad (Qt::KeypadModifier).
+bool keypad(uint16_t code);
+
+// The Qt modifiers for the display's bits, plus Qt::KeypadModifier for
+// a keypad key's code.
+Qt::KeyboardModifiers modifiers(uint8_t bits, uint16_t code);
+
+// What a KEY event's bytes are as a key's text: UTF-8 that a text
+// field should insert - empty for bytes a terminal sends for keys that
+// are not text (control characters, DEL, ESC's sequences) or that are
+// not valid UTF-8.
+std::string text(const uint8_t *bytes, size_t length);
+
+// The key for a press whose text is `text`: its one character's capital
+// in Latin-1 (Qt's rule: Shift+1 is Key_Exclam, Shift+A Key_A), else
+// what the code names; Key_unknown if neither knows.
+int keyFor(uint16_t code, const std::string &text);
+
+// One key event for Qt.
+struct KeyEvent {
+    bool press;
+    int key;
+    Qt::KeyboardModifiers modifiers;
+    std::string text;
+    bool autorepeat;
+    uint16_t code; // Linux's, as the native scan code; 0 for text alone
+};
+
+// The display tells a key twice: KEYCODE (which key, down or up, the
+// modifiers after it) and then, if it makes any, KEY (the bytes a
+// terminal sends). Qt wants one press carrying its text. A KEYCODE down
+// is held until the next event: KEY bytes then are its text; anything
+// else (another code, a pointer event, the end of what is waiting) sends
+// it with none. KEY bytes with no press held - an input method's text -
+// are a press and a release of Key_unknown with that text, which a text
+// field inserts as it would a typed key.
+class KeyAssembler {
+public:
+    // A KEYCODE event. Returns what Qt gets now.
+    std::vector<KeyEvent> keycode(uint16_t code, bool down, uint8_t bits);
+    // A KEY event's bytes.
+    std::vector<KeyEvent> bytes(const uint8_t *bytes, size_t length);
+    // Any other event, or nothing more waiting: the press held goes.
+    std::vector<KeyEvent> flush();
+    // Focus lost: keys down are let go by the display without telling
+    // this window; forget them, so the next down is not a repeat.
+    void reset();
+
+private:
+    bool held_ = false;
+    KeyEvent pending_{};
+    bool down_[KEY_CODES] = {};
+};
+
+// The display's buttons (1 left, 2 right, 4 middle) as Qt's.
+Qt::MouseButtons buttons(uint8_t bits);
+
+// One mouse event for Qt: a press or release of `button`, or a move
+// (button Qt::NoButton), with `state` the buttons held after it.
+struct MouseEvent {
+    enum Kind { Move, Press, Release } kind;
+    Qt::MouseButton button;
+    Qt::MouseButtons state;
+};
+
+// A POINTER event: the buttons held before and after. A move if none
+// changed; else one press or release for each that did - releases
+// first, then presses, left, right, middle - each with the state after
+// it alone.
+std::vector<MouseEvent> pointer(uint8_t before, uint8_t after);
+
+// A WHEEL event's clicks (positive away from the user) as Qt's angle
+// delta: 120 eighths of a degree a click, positive up.
+int wheelAngle(int clicks);
+
+// A rectangle, Qt's way: x, y and a size; empty if either side is 0
+// or less.
+struct Rect {
+    int x, y, width, height;
+    bool empty() const { return width <= 0 || height <= 0; }
+};
+
+// `r` cut to (0, 0, width, height).
+Rect clip(Rect r, int width, int height);
+
+// The window's pixel format (struct taaj_window_format).
+struct Format {
+    uint8_t red_size, red_shift, green_size, green_shift, blue_size, blue_shift;
+};
+
+// Whether Qt's QImage::Format_RGB32 pixels (0xffRRGGBB) are the
+// window's as they are: 8 bits each at 16, 8 and 0 (what the display
+// gives today); the other bits are not looked at by the display.
+bool sameAsRgb32(const Format &format);
+
+// A pixel 0xAARRGGBB in the window's format.
+uint32_t pack(uint32_t argb, const Format &format);
+
+// Copies `r` of `source` (Format_RGB32, `sourceStride` pixels a row,
+// sourceWidth x sourceHeight) to the same place in `target` (the
+// window's pixels, `targetStride` a row, targetWidth x targetHeight, in
+// `format`), cut to both. Returns the part copied (empty: nothing).
+Rect copy(const uint32_t *source, size_t sourceStride, int sourceWidth, int sourceHeight, uint32_t *target,
+          size_t targetStride, int targetWidth, int targetHeight, const Format &format, Rect r);
+
+// Frames paced by the display's answers (taaj_window_present and its
+// TAAJ_WINDOW_SHOWN): Qt asks for an update (QWindow::requestUpdate:
+// widgets do, for every repaint); with no frame on its way to the
+// screen it is given at once, else when the display says the frame is
+// shown - so a widget repainting fast draws once a composition, never
+// over a frame not yet seen.
+class FramePacer {
+public:
+    // Qt asks. True: deliver the update now.
+    bool requested();
+    // A frame was presented.
+    void presented();
+    // The display answered a frame (shown, throttled or discarded).
+    // True: an update asked for meanwhile is due now.
+    bool answered();
+    // The display went away or started again: nothing is on its way.
+    void reset();
+    int outstanding() const { return outstanding_; }
+
+private:
+    int outstanding_ = 0;
+    bool wanted_ = false;
+};
+
+} // namespace taajlogic
+
+#endif

@@ -289,7 +289,7 @@ pub unsafe extern "C" fn fstat(fd: c_int, out: *mut Stat) -> c_int {
         Some(Open::Socket(_)) => {
             Ok(Ok(Stat { st_dev: 1, st_ino: 1 + fd as u64, st_nlink: 1, st_mode: S_IFSOCK | 0o777, st_blksize: 4096, ..Stat::default() }))
         }
-        Some(Open::Input | Open::Output | Open::Error | Open::Terminal | Open::Shm(_)) => Ok(Ok(Stat {
+        Some(Open::Input | Open::Output | Open::Error | Open::Terminal | Open::Shm(_) | Open::Watch(_)) => Ok(Ok(Stat {
             st_dev: 1,
             st_ino: 1 + fd as u64,
             st_nlink: 1,

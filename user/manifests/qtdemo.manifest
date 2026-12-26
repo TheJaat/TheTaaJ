@@ -1,0 +1,5 @@
+# qtdemo (K275's Qt part, qt-1): Qt Widgets in a window (ports/qt) -
+# the window, and the files only to read, for the fonts Qt draws with
+# (/fonts/sans, /fonts/serif, /fonts: the platform plugin's places).
+uses windows
+uses files from files.look

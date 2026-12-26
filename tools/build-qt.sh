@@ -1,7 +1,7 @@
 #!/bin/sh
 # build-qt.sh - Qt 6.8.3's qtbase (ports/qt, K275, qt-1) for TheTaaJ:
 # QtCore, QtGui and QtWidgets as static libraries, with what qtbase
-# bundles.
+# bundles; then TheTaaJ's platform plugin and the widgets demo on it.
 #
 #   usage: build-qt.sh ARCH OUT CFLAGS CXXFLAGS LDFLAGS LIBCXX_A LIBC_A
 #
@@ -9,7 +9,7 @@
 #   OUT       where this CPU's Qt is built: OUT/build is Qt's build tree
 #             (removed once installed), OUT/qt the installed Qt - its
 #             static libraries, headers, CMake packages and mkspec -
-#             which programs and a platform plugin are built against;
+#             which programs and the platform plugin are built against;
 #             the source and the host's tools are kept beside it, in OUT/..
 #   CFLAGS    the Makefile's TAAJ_CFLAGS
 #   CXXFLAGS  its TAAJ_CXXFLAGS
@@ -42,8 +42,12 @@
 #      only), the *64 large-file names (off_t is 64 bits already).
 #      qtbase's own minimal and offscreen platform plugins are built
 #      (small, unused); "taaj" is Qt's default platform
-#      (QT_QPA_DEFAULT_PLATFORM), the plugin to come in ports/qt/qpa. Installed
+#      (QT_QPA_DEFAULT_PLATFORM), the plugin in ports/qt/qpa. Installed
 #      into OUT/qt (~85 MB), and Qt's build tree (~1 GB) removed.
+#   4. TheTaaJ's own half (ports/qt/CMakeLists.txt), built against the
+#      installed Qt with the same toolchain: the platform plugin
+#      (ports/qt/qpa, a static library) and qtdemo, linked with it -
+#      OUT/qtdemo (~15 MB).
 #
 # A new patch, or a change to this script, unpacks the release again
 # (the host's tools are kept: the patch is TheTaaJ's side only); a
@@ -223,3 +227,33 @@ else
 fi
 echo "  QT      $INSTALL: $(ls "$INSTALL"/lib/libQt6*.a | wc -l) static libraries ($(du -sh "$INSTALL/lib" | cut -f1))"
 
+# 4. TheTaaJ's own half (ports/qt/CMakeLists.txt): the platform plugin
+# (ports/qt/qpa) and the widgets demo, built against the installed Qt
+# with the same toolchain - configured again when the Qt under it is new.
+APPS=$OUT/apps
+# The same toolchain, its root the installed Qt: packages are found
+# there and nowhere else.
+{
+    echo "# TheTaaJ ($ARCH), for programs built with its Qt: tools/build-qt.sh writes this."
+    echo "include($OUT/toolchain.cmake)"
+    echo "set(CMAKE_FIND_ROOT_PATH $INSTALL)"
+    echo "# Qt's packages ask for -lm: the maths are in TheTaaJ's libc.a."
+    echo "set(CMAKE_EXE_LINKER_FLAGS_INIT \"-L$OUT/no-libm\")"
+} > "$OUT/apps-toolchain.cmake"
+# An empty libm.a: what Qt's link interface names as -lm is libc's.
+mkdir -p "$OUT/no-libm"
+[ -f "$OUT/no-libm/libm.a" ] || "$LLVM_AR" rcs "$OUT/no-libm/libm.a"
+if [ ! -f "$APPS/build.ninja" ] || [ "$INSTALL/.taaj-stamp" -nt "$APPS/build.ninja" ]; then
+    echo "  QT      configuring the platform plugin and qtdemo ($ARCH)"
+    rm -rf "$APPS"
+    mkdir -p "$APPS"
+    (cd "$APPS" && "$HOST_CMAKE" -G Ninja -DCMAKE_MAKE_PROGRAM="$HOST_NINJA/ninja" \
+        -DCMAKE_TOOLCHAIN_FILE="$OUT/apps-toolchain.cmake" -DQT_HOST_PATH="$HOST" \
+        -DCMAKE_PREFIX_PATH="$INSTALL" -DCMAKE_BUILD_TYPE=Release \
+        "$PORT" > configure.log 2>&1) \
+        || { grep -A8 'CMake Error' "$APPS/configure.log" | head -30 >&2; echo "build-qt: the plugin's configuration failed ($APPS/configure.log)" >&2; exit 1; }
+fi
+"$HOST_NINJA/ninja" -C "$APPS" -j"$JOBS" > "$APPS/build.log" 2>&1 \
+    || { grep -E 'error|FAILED|undefined' "$APPS/build.log" | head -30 >&2; echo "build-qt: the plugin or qtdemo did not build ($APPS/build.log)" >&2; exit 1; }
+cmp -s "$APPS/qtdemo" "$OUT/qtdemo" || cp "$APPS/qtdemo" "$OUT/qtdemo"
+echo "  QT      $OUT/qtdemo ($(wc -c < "$OUT/qtdemo") bytes)"

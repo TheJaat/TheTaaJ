@@ -103,6 +103,7 @@ const MANIFESTS: &[(&str, &str)] = &[
     ("powerwatch", include_str!("powerwatch.manifest")),
     ("profile", include_str!("profile.manifest")),
     ("python3", include_str!("python3.manifest")),
+    ("qtdemo", include_str!("qtdemo.manifest")),
     ("query", include_str!("query.manifest")),
     ("quota", include_str!("quota.manifest")),
     ("record", include_str!("record.manifest")),

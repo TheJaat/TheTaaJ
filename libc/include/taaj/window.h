@@ -212,6 +212,18 @@ struct taaj_window_event {
  * wait for the next it can (MaK-WSL, mailbox 371). */
 int taaj_window_wait(taaj_window *window, int timeout_ms);
 
+/* A descriptor for poll() and select(), for a program with its own
+ * event loop (Qt's, ports/qt; qt-1): POLLIN when the display has sent
+ * this window something - an event, or its end (the next
+ * taaj_window_event says EPIPE). The same descriptor each call, until
+ * the program closes it; taaj_window_close closes it too (not a copy
+ * dup made of it: close those first, or they name a closed handle). Close-on-exec,
+ * never handed to a child. It is never read or written (EBADF): when it
+ * is ready, take events while taaj_window_wait(window, 0) says 1 - a
+ * long KEY event's later pieces are already here, and the descriptor
+ * does not count them. -1 with EINVAL (NULL) or EMFILE. */
+int taaj_window_fd(taaj_window *window);
+
 /* Takes the next event, waiting for it. 0, or -1 (EPIPE). A KEY event
  * longer than TAAJ_WINDOW_KEY_MAX comes as several, each ending at a
  * character's edge. Every byte of `u` is set, 0 where the kind does not

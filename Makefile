@@ -7576,6 +7576,29 @@ else
 	@echo "Clang or lld not found: no Qt (sudo apt install clang lld)"
 endif
 
+# The plugin's logic on the host (qt-1): what the display's events
+# become for Qt, pixels copied into the window, frames paced -
+# ports/qt/qpa/taajlogic.cpp, with Qt's headers from the host's Qt that
+# qt64 builds (build/qt/host) and no Qt library.
+.PHONY: qt-qpa-host-test qt64-test
+QT_HOST_INCLUDE = $(BUILD_DIR)/qt/host/include
+# The system's compiler, as for the other host tests (tools-check).
+qt-qpa-host-test: PATH := $(SYSTEM_PATH)
+qt-qpa-host-test:
+	@[ -f $(QT_HOST_INCLUDE)/QtCore/qnamespace.h ] || { echo "Qt's headers for the host are not built: make qt64 first"; exit 1; }
+	@mkdir -p $(BUILD_DIR)/qt/logic
+	@c++ -std=c++17 -O1 -Wall -Wextra -Werror -I$(QT_HOST_INCLUDE) -I$(QT_HOST_INCLUDE)/QtCore -Iports/qt/qpa \
+	    ports/qt/qpa/logic-test.cpp ports/qt/qpa/taajlogic.cpp -o $(BUILD_DIR)/qt/logic/logic-test
+	@$(BUILD_DIR)/qt/logic/logic-test
+
+# qtdemo in a boot (ports/qt/qt-test.sh): Qt's window through the
+# display, typed in, clicked, the wheel, copy and paste by the display's
+# keys, closed by Alt+F4; the window's picture checked (qt-check.py).
+QT64_LOG = $(BUILD_DIR)/qt64.log
+qt64-test: iso64 qt64 tfstool-rs
+	@TFSTOOL=$(TFSTOOL_RS) ports/qt/qt-test.sh $(ISO64_IMG) $(QT64_LOG).disk $(QT64_LOG) $(QT_X86_DIR)/qtdemo
+	@echo "qt64-test passed"
+
 # A C++ project under CMake on TheTaaJ, with TheTaaJ's own clang++
 # (cmake-3): cmake finds and identifies clang++ by itself
 # (Platform/TheTaaJ-Clang-CXX.cmake), ninja - and then make, with CMake's

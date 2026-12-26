@@ -16,7 +16,8 @@
 //! `Window::copy` and `Window::pasted` - the display's protocol as the
 //! Rust programs use it (the terminal, counter, edit), nothing new.
 
-use crate::errno::{errno, EACCES, EAGAIN, EINVAL, EIO, ENOENT, ENOMEM, EPIPE};
+use crate::descriptors::{with, Open};
+use crate::errno::{errno, EACCES, EAGAIN, EINVAL, EIO, EMFILE, ENOENT, ENOMEM, EPIPE};
 use alloc::boxed::Box;
 use alloc::vec;
 use core::ffi::{c_char, c_int, CStr};
@@ -183,6 +184,8 @@ pub struct CWindow {
     /// The last TAAJ_WINDOW_PASTE's length, until it is read: its text
     /// is in the memory `window` keeps for `Window::pasted`.
     paste: Option<u32>,
+    /// The descriptor taaj_window_fd gave, or -1: closed with the window.
+    fd: c_int,
 }
 
 /// The display's words for the last EACCES from taaj_window_open, and
@@ -259,7 +262,7 @@ pub unsafe extern "C" fn taaj_window_open(title: *const c_char, width: u32, heig
     match Window::open(title, width, height) {
         Ok(window) => {
             let buffer = vec![0u8; MESSAGE].into_boxed_slice().try_into().expect("MESSAGE bytes");
-            Box::into_raw(Box::new(CWindow { window, buffer, key_at: 0, key_end: 0, resize_asked: false, copy_asked: false, paste: None }))
+            Box::into_raw(Box::new(CWindow { window, buffer, key_at: 0, key_end: 0, resize_asked: false, copy_asked: false, paste: None, fd: -1 }))
         }
         Err(error) => {
             if let WindowError::Refused(words, length) = error {
@@ -277,7 +280,67 @@ pub unsafe extern "C" fn taaj_window_close(window: *mut CWindow) {
     if !window.is_null() {
         // SAFETY: made by Box::into_raw in taaj_window_open; the caller
         // gives it back once.
-        drop(unsafe { Box::from_raw(window) });
+        let window = unsafe { Box::from_raw(window) };
+        // Its descriptor first, if the program has not closed it: the
+        // handle it names is about to be closed, and its number may be
+        // given to something else after.
+        forget_watch(window.fd, window.window.handle());
+        drop(window);
+    }
+}
+
+/// Closes descriptor `fd` if it is still the watch of `handle` - not
+/// if the program closed it and the number now stands for something
+/// else.
+fn forget_watch(fd: c_int, handle: taaj::Handle) {
+    let Ok(slot) = usize::try_from(fd) else { return };
+    with(|state| {
+        if matches!(state.table.get(slot), Some(Some(Open::Watch(watched))) if *watched == handle) {
+            state.table[slot] = None;
+            state.set_cloexec(slot, false);
+        }
+    });
+}
+
+/// A descriptor for poll and select: readable when the display has sent
+/// this window something (qt-1). The same one each time, until the
+/// program closes it (then a new one). Never read it: take the events
+/// with taaj_window_event, after taaj_window_wait(window, 0) says one is
+/// there - a KEY event given in pieces has its next piece here already,
+/// and the descriptor does not say so.
+///
+/// # Safety
+/// `window` is NULL or from taaj_window_open and not yet closed.
+#[no_mangle]
+pub unsafe extern "C" fn taaj_window_fd(window: *mut CWindow) -> c_int {
+    // SAFETY: the caller's.
+    let Some(window) = (unsafe { window.as_mut() }) else {
+        return fail(EINVAL, -1);
+    };
+    let handle = window.window.handle();
+    let fd = window.fd;
+    let made = with(|state| {
+        if let Ok(slot) = usize::try_from(fd) {
+            if matches!(state.table.get(slot), Some(Some(Open::Watch(watched))) if *watched == handle) {
+                return Ok(fd);
+            }
+        }
+        match state.free_slot() {
+            Some(slot) => {
+                state.table[slot] = Some(Open::Watch(handle));
+                // Close-on-exec: a window is this program's alone.
+                state.set_cloexec(slot, true);
+                Ok(slot as c_int)
+            }
+            None => Err(EMFILE),
+        }
+    });
+    match made {
+        Ok(fd) => {
+            window.fd = fd;
+            fd
+        }
+        Err(code) => fail(code, -1),
     }
 }
 
