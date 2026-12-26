@@ -387,6 +387,9 @@ int taaj_ui_choose_done(taaj_ui_widget *window, int kept);
  *   earlier 1.x) answers TAAJ_UI_ERANGE for a role it does not know:
  *   roles below taaj_ui_theme_colors() are always there. Each role added
  *   after 1.3 names here the older role to ask instead (its fallback).
+ * - An unknown role is TAAJ_UI_ERANGE here but TAAJ_UI_EINVAL from
+ *   taaj_ui_canvas_set_theme_color, which answered so since 1.0 and
+ *   keeps it (changing it would change the ABI): test for "< 0".
  * - The theme is the window's: a call takes the window or any widget in
  *   it. A widget in no window yet is TAAJ_UI_EINVAL.
  * - When the theme changes, the window's TAAJ_UI_SIGNAL_THEME handlers

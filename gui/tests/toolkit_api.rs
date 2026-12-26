@@ -126,7 +126,14 @@ fn interface(module: &str, source: &str, part: &Part) -> BTreeSet<String> {
     let mut pending = String::new();
     // `#[non_exhaustive]` just above a top-level item: part of its line
     // in the lock (k275-theme-1), so taking it away is a change.
+    // Only the exact attribute counts: `#[cfg_attr(X, non_exhaustive)]`
+    // is non-exhaustive only sometimes, so the enum is taken as
+    // exhaustive (the safe side: a variant added needs the major). The
+    // mark lasts over doc comments, blank lines and other attributes -
+    // one written over several lines too (`attribute` gathers it) - and
+    // ends at the next item.
     let mut non_exhaustive = false;
+    let mut attribute = String::new();
     let mut finish = |pending: &mut String, owner: &Option<(String, &str)>, field: bool| {
         let mut signature = pending.clone();
         pending.clear();
@@ -184,9 +191,15 @@ fn interface(module: &str, source: &str, part: &Part) -> BTreeSet<String> {
             }
         }
         if was == 0 {
-            if trimmed.starts_with("#[") {
-                non_exhaustive |= trimmed.contains("non_exhaustive");
-            } else if !trimmed.is_empty() {
+            let open = |text: &str| text.matches('[').count() > text.matches(']').count();
+            if !attribute.is_empty() || trimmed.starts_with("#[") {
+                attribute.push_str(trimmed);
+                if !open(&attribute) {
+                    let whole: String = attribute.chars().filter(|c| !c.is_whitespace()).collect();
+                    non_exhaustive |= whole == "#[non_exhaustive]";
+                    attribute.clear();
+                }
+            } else if !trimmed.is_empty() && !trimmed.starts_with("//") && !trimmed.starts_with("/*") && !trimmed.starts_with('*') {
                 non_exhaustive = false;
             }
         }
@@ -386,6 +399,35 @@ fn non_exhaustive_is_read_with_its_enum() {
     let source = "#[non_exhaustive]\npub enum R {\n    A = 0,\n}\npub enum P {\n    X,\n}\n";
     let items = interface("m", source, &Part::All);
     assert!(items.contains("m: pub enum P"), "{items:?}");
+    // The mark kept over a doc comment (here as written, before
+    // code_of; and a block comment's lines) and over a derive written
+    // on several lines, before or after it.
+    for source in [
+        "#[non_exhaustive]\n/// What R is.\n/// More.\npub enum R {\n    A = 0,\n}\n",
+        "#[non_exhaustive]\n/** What R is.\n * More.\n */\npub enum R {\n    A = 0,\n}\n",
+        "#[non_exhaustive]\n#[derive(\n    Clone,\n    Copy,\n)]\npub enum R {\n    A = 0,\n}\n",
+        "#[derive(\n    Clone,\n)]\n#[non_exhaustive]\n\npub enum R {\n    A = 0,\n}\n",
+        "#[ non_exhaustive ]\npub enum R {\n    A = 0,\n}\n",
+    ] {
+        let items = interface("m", source, &Part::All);
+        assert!(items.contains("m: #[non_exhaustive] pub enum R"), "{source:?}: {items:?}");
+    }
+    // Non-exhaustive only under a cfg, or a word inside another
+    // attribute: taken as exhaustive.
+    for source in [
+        "#[cfg_attr(feature = \"x\", non_exhaustive)]\npub enum R {\n    A = 0,\n}\n",
+        "#[cfg_attr(\n    not(test),\n    non_exhaustive\n)]\npub enum R {\n    A = 0,\n}\n",
+        "#[doc = \"non_exhaustive\"]\npub enum R {\n    A = 0,\n}\n",
+    ] {
+        let items = interface("m", source, &Part::All);
+        assert!(items.contains("m: pub enum R"), "{source:?}: {items:?}");
+        let more = |items: &BTreeSet<String>| {
+            let mut more = items.clone();
+            more.insert("m: R.B = 1".into());
+            more
+        };
+        assert!(bump_allowed(&items, &more(&items), (1, 0), (1, 1)).is_err(), "{source:?}: a variant added under a minor");
+    }
 }
 
 #[test]
