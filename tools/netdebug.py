@@ -22,8 +22,9 @@ its kernel log, and its last words when it stops, as UDP datagrams from port
                 must first send the line "taaj-gdb-token:HEX" with the kernel's
                 token (a scripted client can, gdb itself cannot: use
                 --gdb-socket for gdb)
-  --token-file  the file holding the kernel's netdebug=...,token=HEX (its hex
-                digits); or the environment's TAAJ_GDB_TOKEN. Never on this
+  --token-file  the file holding the kernel's netdebug=...,token=HEX (its 32
+                to 64 hex digits; a warning if its group or others may read
+                it); or the environment's TAAJ_GDB_TOKEN. Never on this
                 command line, which every user of the machine can read
   --insecure    the kernel was booted with netdebug=...,insecure: gdb's bytes
                 go as they are, and anyone on the network may speak for gdb.
@@ -32,14 +33,17 @@ its kernel log, and its last words when it stops, as UDP datagrams from port
 gdb's session with a token (k225-rest-2's third review): the token never goes
 on the wire. This end says hello with a random nonce; the kernel answers with
 one of its own; this end proves it has the token with
-HMAC-SHA256(token, kernel's nonce || "taaj-gdb"). Every datagram after, both
+HMAC-SHA256(token, kernel's nonce || this end's || "taaj-gdb"). Every datagram after, both
 ways, is "D", an 8-byte sequence number and the first 16 bytes of
 HMAC-SHA256(key, kernel's nonce || direction || number || payload), where key
 is HMAC-SHA256(token, "taaj-gdb-session" || kernel's nonce || this end's), and
 direction is "h" from here, "k" from the kernel. The kernel drops a datagram
 whose tag is wrong or whose number is not above the last; so does this end.
 An empty datagram goes each minute to keep the session: the kernel ends it
-after five quiet minutes. Each gdb connection begins a new session.
+after five quiet minutes. Each gdb connection begins a new session; one at
+a time - a second, while one is open, is closed. Authenticated, not
+encrypted: what gdb reads of the kernel's memory crosses the network in the
+clear.
 
 The boot's first lines - what the kernel said before its card was up, from its
 first line on - come first, once the kernel has found this host, each begun
@@ -85,13 +89,17 @@ def read_token(path):
     """The token's bytes, from FILE or TAAJ_GDB_TOKEN; None if neither."""
     if path:
         with open(path) as given:
+            # A token others may read is anyone's (k225-rest-2's fourth
+            # review): said, not refused - the user decides.
+            if os.fstat(given.fileno()).st_mode & 0o077:
+                print(f"netdebug: warning: {path} may be read by its group or by others - chmod 600 it", file=sys.stderr)
             text = given.read().strip()
     else:
         text = os.environ.get("TAAJ_GDB_TOKEN", "").strip()
         if not text:
             return None
-    if len(text) % 2 or not 16 <= len(text) <= 64:
-        sys.exit("netdebug: the token is not 16 to 64 hex digits, an even number")
+    if len(text) % 2 or not 32 <= len(text) <= 64:
+        sys.exit("netdebug: the token is not 32 to 64 hex digits, an even number")
     try:
         return bytes.fromhex(text)
     except ValueError:
@@ -129,7 +137,9 @@ class Session:
         self.kernel = message[1 + NONCE:]
         self.key = mac(self.token, b"taaj-gdb-session", self.kernel, self.nonce)
         self.sent = self.received = 0
-        return ANSWER + self.kernel + mac(self.token, self.kernel, b"taaj-gdb")
+        # Both nonces (k225-rest-2's fourth review): a challenge to a hello
+        # whose nonce was changed on the way gets an answer that fails.
+        return ANSWER + self.kernel + mac(self.token, self.kernel, self.nonce, b"taaj-gdb")
 
     def data(self, payload, now):
         self.sent += 1
@@ -264,7 +274,14 @@ def main():
                         log.write(payload)
                         log.flush()
                 elif ready is gdb_server:
-                    drop_client()
+                    # One gdb at a time (k225-rest-2's fourth review): a
+                    # second connection is closed, and the live one kept -
+                    # it may not even have the token.
+                    if state["client"] is not None:
+                        second, _ = gdb_server.accept()
+                        second.close()
+                        print("netdebug: a second gdb connection while one is open: closed", file=sys.stderr)
+                        continue
                     state["client"], _ = gdb_server.accept()
                     if options.gdb is not None:
                         state["unproven"] = b""

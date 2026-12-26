@@ -1,6 +1,6 @@
 # K225's review fixed: the gdb stubs' memory, steps and breakpoints, a failed card given back, RISC-V's dma-noncoherent, no stub under Secure Boot, gdb's authenticated session (k225-rest-2: K225)
 
-*Journal entry #NNN · TheJat-WSL, 2026-12-26. On `k225-rest-1` (64bcb7a32, TheKernel 59a39d35), unmerged. An independent review of k225-rest-1 found twelve faults; this entry fixes each, with a test that fails without the fix wherever one can be written. A second review of this branch found three more and five weaker ones, fixed in its second TheKernel commit ("Bugs found by second review"). A third review found three more, and asked for the rest of the FLR work; they are fixed in a third TheKernel commit and a commit in the bootloader ("Bugs found by third review").*
+*Journal entry #NNN · TheJat-WSL, 2026-12-26. On `k225-rest-1` (64bcb7a32, TheKernel 59a39d35), unmerged. An independent review of k225-rest-1 found twelve faults; this entry fixes each, with a test that fails without the fix wherever one can be written. A second review of this branch found three more and five weaker ones, fixed in its second TheKernel commit ("Bugs found by second review"). A third review found three more, and asked for the rest of the FLR work; they are fixed in a third TheKernel commit and a commit in the bootloader ("Bugs found by third review"). A fourth review confirmed the session's cryptography and found two more real bugs, a hang and netdebug.py dropping a live gdb, and asked for smaller changes; they are in a fourth TheKernel commit ("Bugs found by fourth review").*
 
 ## Searched first
 
@@ -169,7 +169,7 @@ It found three real bugs and five weaker ones. Each is fixed in a commit of its 
    - Fix: fail closed. `stub_allowed(said, uefi)` allows only a BIOS boot, a firmware without the variable, or a read of 0.
      - A PC's boot says what it was (the boot info's method; anything but BIOS counts as UEFI). `efi::UEFI_BOOT` is true until the boot says otherwise.
      - An AArch64 boot is UEFI's if /chosen has any of TheTaaJBoot's UEFI properties or Linux's `linux,uefi-system-table` (`efiruntime::UEFI_CHOSEN`).
-   - Also a token: `netdebug=OURS,HOST[:PORT],token=HEX` (8 to 32 bytes).
+   - Also a token: `netdebug=OURS,HOST[:PORT],token=HEX` (8 to 32 bytes; 16 to 32 since the fourth review).
      - Only a datagram that starts `taaj-gdb-token:HEX` and a newline starts gdb's session, compared in constant time. After it only that sender's MAC is gdb (the host's IP was already required).
      - Without a token, the first gdb datagram's MAC is the session's for good, and the stub waits on the network only in a virtual machine: CPUID's hypervisor bit on a PC, QEMU's `virt` (`linux,dummy-virt`) on AArch64 (`netdebug::gdb_over_network_allowed`).
      - `tools/netdebug.py --token HEX` sends the token line first on each gdb connection.
@@ -235,6 +235,29 @@ Also asked, and done:
 - Proof: `a_function_with_advanced_features_resets_through_them`, `functions_linux_knows_flr_to_hang_are_not_reset`, and the first test's restore checks; P25-P31.
 - **Cards without FLR**: every netcons start's refusals were read to come before its receiver and transmitter are on (`open_kept`'s comment names each). Two gaps found and fixed in `vnet.rs`: a modern start refused after `modern::start` (DRIVER_OK given: a queue too big, a notify register outside its area) or by `modern::start` itself, and a legacy start whose second queue failed after the first's page number was given, now reset the card (status 0), on PCI and virtio-mmio alike. One left, written in the comment: the I219's descriptor flush turns its transmitter on before its MAC reset, and a refused reset leaves it so; bus mastering off and the AF reset stop it.
 - **`STUB = Some`** moved after `gdb_allowed()`'s return on x86 (AArch64's order was already so).
+
+### Bugs found by fourth review
+
+The fourth review confirmed: SHA-256 and HMAC against FIPS 180-4 and RFC 4231, and the Python cross-check; a key for each session, the direction in every tag, no reflection; strict 64-bit numbers, nothing of gdb's taken without a session; the masking everywhere; the FLR offsets. No way in without the token. Two real bugs:
+
+1. **A hello from the LAN could hang a stopped CPU.**
+   - Cause: the challenge's nonce called `random::number`, which takes the generator's spinlock. A CPU the stub stopped while it held that lock (a breakpoint in the generator's code, a panic there) would spin for ever on the next hello, from any host on the network.
+   - Fix: `Link::new` takes 32 bytes drawn from the generator when the card is started (`netcons::made`, not on the stub's way); a nonce is HMAC-SHA256(those bytes, counter || clock), its first 16 bytes. Nothing in the stub's path takes the generator's lock. x86's stub's docs say which locks it does take: its own, the card's, and the allocator's (the known limit below).
+   - Proof: `nonces_come_from_the_links_secret_a_counter_and_the_clock` (Python's value for the first nonce; never the same twice; another secret, another nonce); Q1-Q3. That no lock is taken is by construction: `Link` has no generator to call.
+2. **netdebug.py's TCP mode dropped the live gdb on any new connection**, before the new one had given the token: anyone on the host who could reach the port could cut a session.
+   - Fix: one gdb at a time. A second connection while one is open is closed, and the live one kept (TCP and the socket alike).
+   - Proof: netdebug.py against a kernel of Python's (scratch): a second connection is closed, and the first one's next packet still round-trips.
+
+Asked for, and done:
+
+- **The answer binds both nonces**: HMAC-SHA256(token, the kernel's nonce || the host's || "taaj-gdb"), on both sides. A hello whose nonce was changed on the way gets a challenge the host's answer fails. Proof: `the_answer_binds_the_hosts_nonce`, the new Python value in `the_sessions_hmacs_are_the_hosts`; Q4, Q5. Against the old netdebug.py, the scratch kernel refuses every answer.
+- **A wrong answer uses the challenge up**: one try per hello. Proof: `only_the_tokens_answer_to_this_challenge_starts_a_session` (the right answer after a wrong one does not pass); Q6.
+- **TOKEN_MIN is 16 bytes** (32 hex digits); netdebug.py the same. Proof: `options_read_from_the_command_line` (15 and 8 bytes refused); Q7.
+- **netdebug.py warns** when the token file may be read by its group or others.
+- **gdb's bytes kept from an old session are dropped**: `Link::epoch` counts each session's start and end, and netcons empties its ring when it moves (in `work`, and in `gdb_byte` before a byte is given). `gdb_session(now)` checks the time first. Proof: `a_session_begun_or_ended_moves_the_epoch`; Q8-Q10. The ring's emptying is in the kernel binary, read only.
+- **Secrets wiped**: `sha256::wipe` (volatile writes); a `Sha256`'s state on drop (an HMAC's holds its key's pads), the HMAC's key block and pads, the nonce's whole MAC, an ended session's key, the drawn bytes after `Link::new`.
+- **Device Control 2 put back after an FLR**, in a version 2 Express capability only (version 1's +0x28 is reserved). Proof: in `a_function_given_back_...`; Q11, Q12.
+- **Docs**: gdb's traffic is authenticated, not encrypted (what gdb reads of memory crosses the network in the clear); the menus' editors show the token while editing (masking them would put their echo and backspacing out of step - written, not done); a board booted by U-Boot's `booti` fails closed (`... (NoFirmware, a UEFI boot)`, no wait). The stale doc of `efi::set_uefi_boot` and both stubs' `--gdb PORT` mentions corrected.
 
 ## Tests
 
@@ -355,6 +378,31 @@ Also asked, and done:
   - `make boot64-test` (874 s), `make quickboot64-test` (the shell in 2.669 s).
   - Found by the boots: the menus' listing of the token (bug 1 above), and netdebug.py stopped by the test's `kill` said no last line - SIGTERM is now taken as Ctrl-C.
 
+- **Fourth review, host:** 820 passed, 0 failed, 3 ignored, both without and with `--features gdb-stub` (817, plus 3 new: `the_answer_binds_the_hosts_nonce`, `nonces_come_from_the_links_secret_a_counter_and_the_clock`, `a_session_begun_or_ended_moves_the_epoch`; the answer test, the Python values, the options and the FLR test changed).
+- **Fourth review, hand mutants: 12 of 12 caught.** Q8's run also failed `ends::tests::each_old_order_breaks_one_rule`, another lane's test of threads by timing; it passed three times alone after.
+
+| # | Mutant | Caught by |
+|---|---|---|
+| Q1 | the nonce without the secret | `nonces_come_from_the_links_secret_...` |
+| Q2 | the nonce without the counter | the same, `only_the_tokens_answer_...` |
+| Q3 | the nonce without the clock | `nonces_come_from_the_links_secret_...` |
+| Q4 | the answer without the host's nonce | `the_answer_binds_the_hosts_nonce`, `the_sessions_hmacs_are_the_hosts` |
+| Q5 | the kernel checks the answer over its own nonce twice | every session test |
+| Q6 | a wrong answer leaves the challenge | `only_the_tokens_answer_to_this_challenge_starts_a_session` |
+| Q7 | TOKEN_MIN 8 | `options_read_from_the_command_line` |
+| Q8 | the epoch not moved at a session's start | `a_session_begun_or_ended_moves_the_epoch` |
+| Q9 | ... nor at its end | the same |
+| Q10 | `gdb_session` without the clock | the same |
+| Q11 | Device Control 2 not put back | `a_function_given_back_...` |
+| Q12 | Device Control 2 written in a version 1 capability | the same |
+
+- **Fourth review, netdebug.py** against a kernel of Python's (scratch): the answer over both nonces taken; a second TCP connection closed while the first's next packet still round-trips; the warning for a 0644 token file; `1 session(s), 0 datagram(s) refused`. The committed netdebug.py against the same kernel: every answer refused.
+- **Fourth review, boots** (each passed, at the commits below):
+  - `make netdebug64-test`, five boots, 169 s: gdb through the session, `1 session(s), 0 datagram(s) refused`, the token in no log; Secure Boot refusal; no token, no wait.
+  - `make aarch64-netdebug-test`, seven boots, 100 s: boots 6 (`-kernel`) and 7 (AAVMF and TheTaaJBoot, `[gdb] Secure Boot: the firmware has none`), each one session, none refused.
+  - `make riscv64-netdebug-test`: passed on its second run (40 s). The first's fourth boot had an empty serial log, not even OpenSBI's banner, under the machine's load; nothing of the kernel had run.
+  - `make netdebug-cards64-test` (179 s), `make boot64-test` (952 s), `make quickboot64-test` (the shell in 1.537 s).
+
 ## Not done
 
 - **Two CPUs at once.** No boot drives findings 3 and 4 (a step on one CPU while another takes a breakpoint, a breakpoint removed under a waiting CPU). They are host-tested as decisions (`Stub::trap`) and read; the per-CPU word has no test.
@@ -369,6 +417,8 @@ Also asked, and done:
 - **The gdb session's clock**: `clock::monotonic` is 0 until the clock is started, so a session begun before then never times out; the network wait comes after `start_clock` on every machine, so none is.
 - **The token is still seen**: in the menu's editor (`e`), which shows the line being typed at the console; in QEMU's `-append` argument, on the host's process list, in the `-kernel` tests; and in menu.cfg on the boot partition. A machine's menu.cfg is as secret as the token.
 - **A hello from anyone on the LAN replaces a pending challenge**: a stranger who keeps saying hello can keep a host's handshake from finishing (it says hello again every half second). Denial only: no session without the token's answer, and a running session is not touched.
+- **Not encrypted**: gdb's session is authenticated only. Memory and registers gdb reads cross the network in the clear; whoever is on it can read them, though not ask for them.
+- **The ring's emptying at a session's start or end** (`netcons`, Q8-Q10's other half) and the secrets' wiping are in the kernel binary and read only; the boots run one session each.
 - **LoongArch** was not built (no target installed here); its change is the one masked print.
 - **gdb's own TCP port with a token**: gdb cannot give the token, so it reaches netdebug.py through `--gdb-socket` (`target remote | nc -U PATH`); `--gdb` is for scripted clients.
 - **x86 `#DB` while attached, with K262's watchpoints:** which way a program's hardware watchpoint goes when it fires in the kernel (a copy to or from its memory) while gdb is attached, the stub's step path or the debugger's, was not examined. It is untested and unchanged here.
@@ -382,7 +432,7 @@ Also asked, and done:
   - `make netdebug64-test`: five boots (the fifth, no token, since the second review; no `-cpu` change since the third); boot 3 needs `nc` with `-U` (netcat-openbsd); the fourth under Secure Boot needs `/usr/share/OVMF/OVMF_*_4M.snakeoil.fd`, `/usr/share/ovmf/PkKek-1-snakeoil.{key,pem}` (package `ovmf`) and `sbsign` (`sbsigntool`).
   - `make netdebug-cards64-test`: seven boots, the last two cards whose start fails (the e1000, then the 82574L).
   - `make aarch64-netdebug-test`: seven boots, boot 2 now ending on a virtio-mmio card; the seventh, through AAVMF and the loader, only where `HAVE_A64_UEFI` is yes (`aarch64-esp` and the signing key are then built first).
-- **By hand, the token:** put `netdebug=OURS,HOST[:PORT],token=HEX` (16 to 64 hex digits) first on the line; the token in a file of yours alone, then `tools/netdebug.py --kernel OURS --gdb-socket /tmp/gdb.sock --token-file FILE` and in gdb `target remote | nc -U /tmp/gdb.sock`. The boot log, the menu and init's copy show `token=(hidden)`.
+- **By hand, the token:** put `netdebug=OURS,HOST[:PORT],token=HEX` (32 to 64 hex digits) first on the line; the token in a file of yours alone, then `tools/netdebug.py --kernel OURS --gdb-socket /tmp/gdb.sock --token-file FILE` and in gdb `target remote | nc -U /tmp/gdb.sock`. The boot log, the menu and init's copy show `token=(hidden)`.
   - `make riscv64-netdebug-test`: three boots.
 - **If boot 4 fails** with "did not refuse", look in `build/netdebug64/secure.log.text` for `[gdb] Secure Boot` and the loader's own `Secure Boot: on`/`off` line.
 - **By hand, Secure Boot:** boot a gdb-stub ISO on OVMF's snakeoil firmware with the loader signed (`sbsign --key PkKek-1-snakeoil.key --cert PkKek-1-snakeoil.pem`). The log says `[gdb] Secure Boot is on, ...` and the boot goes on without waiting. On OVMF's usual firmware it says `[gdb] Secure Boot: the firmware has none` and waits.
@@ -420,3 +470,12 @@ Also asked, and done:
     - every message the scripts grep for is the code's text (the boots above pass).
 
     Found: the menus' listing and netdebug.py's SIGTERM (above). doc-check: 621 problems, as before; none in a quote this branch moved.
+  - Fourth round: TheKernel's and TheTaaJ's diffs read again before their commits (the bootloader is unchanged). Checked:
+    - nothing on the stub's way calls `random::number`: `Link` holds its secret and counter, `netcons::made` draws the secret once, before the card is used;
+    - the answer is over both nonces on both sides, the kernel's from the challenge it keeps; the challenge is cleared before a wrong answer returns;
+    - the epoch moves only at a good answer and at expiry, and netcons empties its ring on either before taking a byte;
+    - `wipe` is volatile writes and a compiler fence; `Sha256`'s `Drop` does not change `finish` (the FIPS and RFC tests pass);
+    - Device Control 2 is read and written only in a version 2 capability;
+    - netdebug.py closes a second connection without touching the live one's state.
+
+    Found: a comment naming a function that is not there (fixed), and x86's stub's docs would have said it takes no allocator's lock - it does (the known limit); they say so.
