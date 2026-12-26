@@ -87,7 +87,12 @@ impl<T> Mutex<T> {
 
     /// The value, if the lock is free now; None without waiting if not.
     pub fn try_lock(&self) -> Option<MutexGuard<'_, T>> {
-        self.lock.try_lock().then_some(MutexGuard { mutex: self })
+        // `then`, not `then_some`: then_some's guard is built whether or
+        // not the lock was taken, and a guard not returned is dropped at
+        // once - its Drop unlocks, so every failed try_lock freed a lock
+        // another thread held (TheJat-WSL's mail 506; on main since
+        // 2026-11-26). Tested on the host: fileserver/tests/sync_lock.rs.
+        self.lock.try_lock().then(|| MutexGuard { mutex: self })
     }
 }
 
