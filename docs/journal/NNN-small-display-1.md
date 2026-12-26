@@ -84,6 +84,8 @@ The zoom is the display's, not the window's. A window-level zoom (Ctrl+wheel, as
 
 ## Not done
 
+- **Panning by touch while zoomed** (from the last independent review): the held view now moves only with the mouse, mouse keys, a relayout or a zoom change, so on a touch-only machine at 2x or 3x a tap no longer pans; a pinch out and back in re-centres. A one-finger pan or an edge-scroll while zoomed is the follow-up.
+
 - **K232, the toolkit (`App`) drawing at scale.** `App` would answer `Event::Scale` and draw every widget, its fonts and its layout `s` times bigger. The widgets lay out in pixels and the toolkit's interface is locked (K275), so drawing at scale means every widget's sizes and the glyphs' sizes going through a scale - more than a day, and in the toolkit every application uses. Until then the display enlarges `App` windows on a doubled monitor, as before.
 - **K232, a monitor removed from between two others.** The GPU's driver already keeps each monitor on its own scanout (k217-kms-2's `scanout_numbers`). What is left is the display: `Monitor::output` is a monitor's place among the enabled outputs, not its scanout, so with scanout 1 of 0-2 pulled out, the scale chosen for output 1 and the windows on it pass to scanout 2's monitor. The fix is the scanout's number in the layout and in `rehome`, in the display's GPU and layout code, which k229-blend-2 and k233-popup-1 are changing now: left until they merge, to avoid a three-way conflict in display.rs.
 - **K232, which monitor a touchscreen is on, by hand.** It is output 0 now. A machine whose touchscreen is a second, USB monitor needs a choice (`display touch OUTPUT`, a new display message), or a match of the touchscreen's USB device to its monitor's EDID.
