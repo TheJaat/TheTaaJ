@@ -1467,7 +1467,11 @@ pub struct Volume<D: BlockDevice> {
     /// over slot's record that did not read - a bad sector. Marked used
     /// in the map from the mount on, and in the map each commit writes,
     /// so the commit over that slot does not take it again.
-    pub(crate) kept_out: Vec<u32>,
+    pub(crate) kept_out: BTreeSet<u32>,
+    /// The bits of the free map on the disk - read at mount, or written
+    /// by the last commit - if there is one (taajfs-fallback-1): where a
+    /// map made again from the tree looks for bad sectors it kept out.
+    on_disk: Option<Bitmap>,
 }
 
 /// The most answers `NameCache` keeps before it starts again: each is
@@ -1781,7 +1785,7 @@ impl<D: BlockDevice> Volume<D> {
         let mut chosen = None;
         let mut slots_read = [None, None];
         let mut unread = None;
-        let mut kept_out = Vec::new();
+        let mut kept_out = BTreeSet::new();
         for slot in [SUPER_A, SUPER_B] {
             // A slot that cannot be read is treated like an invalid one.
             if device.read_block(slot, &mut block).is_err() {
@@ -1881,6 +1885,7 @@ impl<D: BlockDevice> Volume<D> {
             next_record: None,
             fallen_back: unread,
             kept_out,
+            on_disk: None,
             #[cfg(test)]
             depths: (INODE8_POINTERS, INODE8_POINTERS * INDEX8_POINTERS),
             #[cfg(test)]
@@ -2739,22 +2744,11 @@ impl<D: BlockDevice> Volume<D> {
     /// that those a later held change replaces are freed by the commit,
     /// as they would have been without the rebuild.
     fn rebuild_free_map(&mut self) -> Result<()> {
-        self.rebuild_free_map_with(true)
-    }
-
-    /// `rebuild_free_map`; `sweep`: whether blocks the map had used that
-    /// nothing reaches now are read, to keep the bad ones out of use
-    /// (taajfs-fallback-1). Not after a commit whose changes could not be
-    /// compared (the snapshots changed): every block the old tree alone
-    /// reached is among them, and would be read. A bad sector freed so is
-    /// found again if a record lists it: the mount passes that commit
-    /// over and keeps it out (one commit lost).
-    fn rebuild_free_map_with(&mut self, sweep: bool) -> Result<()> {
         if let Some(log) = self.scrub_log.as_mut() {
             log.rewalk = true;
         }
         self.names.get_mut().forget(); // the free map replaced: blocks may be free again (`NameCache`)
-        let before = core::mem::replace(&mut self.used, Bitmap::new(self.sb.total_blocks as usize));
+        self.used = Bitmap::new(self.sb.total_blocks as usize);
         self.used_count = 0;
         self.fresh.clear();
         self.mark_used(SUPER_A)?;
@@ -2779,26 +2773,56 @@ impl<D: BlockDevice> Volume<D> {
         self.retained.clear();
         let held: Vec<u32> = self.holds.iter().flat_map(|held| held.blocks.iter().copied()).collect();
         self.keep_held(held)?;
-        // Blocks the map had used that nothing reaches now and that do
-        // not read: bad sectors kept out of use (taajfs-fallback-1) - a
-        // later mount knows them only from the map, so a map made again
-        // from the tree keeps them, as fsck does. (A block used for a
-        // change that failed reads, or reads as damage: free again.)
-        let total = self.sb.total_blocks as usize;
-        let lost: Vec<u32> = if sweep { (0..total).filter(|&n| before.get(n) == Some(true) && self.used.get(n) != Some(true)).map(|n| n as u32).collect() } else { Vec::new() };
-        let mut block = empty_block();
-        for number in lost {
-            if self.kept_out.contains(&number) {
-                continue;
-            }
-            if let Err(error) = self.device.read_block(number, &mut block) {
-                if error.what != crate::seal::SEAL_FAILED && error.what != crate::seal::KEY_ABSENT {
-                    self.kept_out.push(number);
-                }
-            }
+        // Bad sectors the map on the disk keeps out of use, which a later
+        // mount knows from the map alone (taajfs-fallback-1).
+        if let Some(on_disk) = self.on_disk.clone() {
+            let now = self.used.clone();
+            self.sweep_bad(&on_disk, &now, None);
         }
         self.keep_out();
         Ok(())
+    }
+
+    /// How many device errors in a row end a sweep (`sweep_bad`): the
+    /// disk gone, not a few bad sectors.
+    const SWEEP_ERRORS: u32 = 3;
+
+    /// Of the blocks the map on the disk (`on_disk`) marks used, those
+    /// free in `now` and not reached by `besides` - on a map from the
+    /// disk, nothing but what it kept out and its own leaks, a few - read:
+    /// those the device does not give are bad sectors, kept out of use
+    /// (`kept_out`). A seal that does not hold, or a key not loaded, is
+    /// not a bad sector. `SWEEP_ERRORS` errors in a row and the live
+    /// superblock not read from the medium either: the disk is gone, and
+    /// this sweep keeps nothing new. Never a block written since
+    /// the map was (fresh, a held tree's): those are not in it.
+    fn sweep_bad(&mut self, on_disk: &Bitmap, now: &Bitmap, besides: Option<&Bitmap>) {
+        let candidates: Vec<u32> = now
+            .freed_since(on_disk)
+            .into_iter()
+            .filter(|&n| n < self.sb.total_blocks && !self.kept_out.contains(&n) && besides.is_none_or(|b| b.get(n as usize) != Some(true)))
+            .collect();
+        let mut block = empty_block();
+        let mut found = Vec::new();
+        let mut in_a_row = 0;
+        for number in candidates {
+            match self.device.read_block(number, &mut block) {
+                Err(error) if error.what != crate::seal::SEAL_FAILED && error.what != crate::seal::KEY_ABSENT => {
+                    in_a_row += 1;
+                    if in_a_row >= Self::SWEEP_ERRORS {
+                        // Gone, or bad sectors side by side: the live
+                        // superblock, from the medium, says which.
+                        if self.device.read_medium(self.slot, &mut block).is_err() {
+                            return;
+                        }
+                        in_a_row = 0;
+                    }
+                    found.push(number);
+                }
+                _ => in_a_row = 0,
+            }
+        }
+        self.kept_out.extend(found);
     }
 
     /// Of `blocks`, those free now that a held file reaches marked used
@@ -2923,6 +2947,7 @@ impl<D: BlockDevice> Volume<D> {
         }
         self.used_count = used.count();
         self.names.get_mut().forget(); // the free map replaced: blocks may be free again (`NameCache`)
+        self.on_disk = Some(used.clone());
         self.used = used;
         self.fresh.clear();
         self.newest = newest;
@@ -3708,7 +3733,7 @@ impl<D: BlockDevice> Volume<D> {
     /// did. The tests check the result against a rebuild at every
     /// commit.
     fn update_free_map(&mut self, old_root: Ptr, new_root: Ptr) -> Result<()> {
-        let Some((gone, came)) = self.tree_changes(old_root, new_root)? else { return self.rebuild_free_map_with(false) };
+        let Some((gone, came)) = self.tree_changes(old_root, new_root)? else { return self.rebuild_free_map() };
         // A scrub under way is told what is free now: its marks of those
         // blocks are of what they held, not of what they will.
         if let Some(log) = self.scrub_log.as_mut() {
@@ -3938,6 +3963,16 @@ impl<D: BlockDevice> Volume<D> {
 
     #[cfg(test)]
     fn check_against_walk_now(&mut self, what: &str) -> Result<()> {
+        // (Its rebuild's sweep may keep out blocks a production volume
+        // would not have looked at now: put back after, as the map is.)
+        let kept_out = self.kept_out.clone();
+        let result = self.check_against_walk_inner(what);
+        self.kept_out = kept_out;
+        result
+    }
+
+    #[cfg(test)]
+    fn check_against_walk_inner(&mut self, what: &str) -> Result<()> {
         let (used, count, fresh) = (self.used.clone(), self.used_count, self.fresh.clone());
         // (A check, not a commit's rebuild: a scrub under way is not told
         // to walk again for it.)
@@ -5277,6 +5312,7 @@ impl<D: BlockDevice> Volume<D> {
                 log.came.extend(pending.came);
                 log.rewalk |= pending.rewalk;
             }
+            self.on_disk = Some(map.used.clone());
             self.used = map.used;
             // What this commit freed takes its answers with it; the rest
             // are still the bytes they were read from (`NameCache`).
@@ -5308,7 +5344,7 @@ impl<D: BlockDevice> Volume<D> {
         // A tree that cannot be compared is rebuilt from, which also
         // says what is wrong with it.
         if self.update_free_map(old_root, (new_root.0, root_check)).is_err() {
-            return self.rebuild_free_map_with(false);
+            return self.rebuild_free_map();
         }
         Ok(())
     }
@@ -5346,11 +5382,21 @@ impl<D: BlockDevice> Volume<D> {
             Some((gone, came)) => ScrubLog { freed: gone.iter().copied().chain(self.map_blocks()).collect(), came: came.clone(), rewalk: false },
             None => ScrubLog { rewalk: true, ..ScrubLog::default() },
         });
-        let kept_out: Vec<u32> = self.kept_out.iter().copied().filter(|&n| n < self.sb.total_blocks).collect();
         let (gone, came, mut used, mut count, fresh) = match changes {
             Some((gone, came)) => (gone, came, self.used.clone(), self.used_count, self.fresh.clone()),
             None => {
                 let (mut used, mut count) = self.walked(new_root)?;
+                // Bad sectors the map on the disk keeps out (a later
+                // mount knows them from it alone): carried, read again -
+                // not the blocks the old tree reached, which this commit
+                // frees (taajfs-fallback-1). (Repairing: the repair says
+                // them, `check::Report::kept_out`; the old tree may not
+                // read.)
+                if let (false, Some(on_disk)) = (self.repairing, self.on_disk.clone()) {
+                    if let Ok((old, _)) = self.walked(self.committed_root()) {
+                        self.sweep_bad(&on_disk, &used, Some(&old));
+                    }
+                }
                 if !self.repairing {
                     for number in self.map_blocks() {
                         if used.set(number as usize, true) {
@@ -5378,6 +5424,7 @@ impl<D: BlockDevice> Volume<D> {
         }
         // Blocks kept out of use (taajfs-fallback-1): used in this map
         // too, walked or not.
+        let kept_out: Vec<u32> = self.kept_out.iter().copied().filter(|&n| n < self.sb.total_blocks).collect();
         for &number in &kept_out {
             set(&mut used, number, true);
         }
@@ -19264,9 +19311,16 @@ mod tests {
             }
             assert_eq!(contents(&mut v, "second"), b"2");
             // A map made again from the tree (a failed held change does
-            // that) keeps it out too.
+            // that) keeps it out too; so does a commit whose map is walked
+            // (a snapshot taken), the next mount knowing it from the map.
             v.rebuild_free_map().unwrap();
             assert_eq!(v.used.get(bad as usize), Some(true), "{what}: a rebuild freed the bad block");
+            v.snapshot("kept").unwrap();
+            let mut v = Volume::mount(v.into_device()).unwrap();
+            assert_eq!(v.used.get(bad as usize), Some(true), "{what}: a walked commit's map freed the bad block");
+            v.delete_snapshot("kept").unwrap();
+            let mut v = Volume::mount(v.into_device()).unwrap();
+            assert_eq!(v.used.get(bad as usize), Some(true), "{what}: a snapshot deleted freed the bad block");
             let damaged = v.lookup("round-0").unwrap().inode;
             // fsck: clean, the block said kept out; a repair keeps it so.
             let mut device = v.into_device();
@@ -19287,6 +19341,148 @@ mod tests {
             assert_eq!(v.used.get(bad as usize), Some(true));
             v.put("after-repair", b"x").unwrap();
         }
+    }
+
+    /// A change whose commit fails, every block it wrote then not
+    /// read (the disk going): the map made again from the tree reads
+    /// none of them - they are not in the map on the disk - and keeps
+    /// nothing out (taajfs-fallback-1). The disk back: the volume goes on.
+    #[test]
+    fn a_failed_commit_on_a_disk_going_keeps_nothing_out() {
+        use alloc::rc::Rc;
+        use core::cell::Cell;
+        // Blocks written are noted (`.2`); `.1`: going - the superblock
+        // refused; once it was (`.4`, the commit failed), those blocks do
+        // not read.
+        struct Going(MemDevice, Rc<Cell<bool>>, BTreeSet<u32>, Rc<Cell<u32>>, bool, u32);
+        impl BlockDevice for Going {
+            fn read_block(&mut self, number: u32, buffer: &mut Block) -> core::result::Result<(), DeviceError> {
+                if self.4 {
+                    self.5 += 1;
+                }
+                if self.1.get() && self.4 && self.2.contains(&number) {
+                    self.3.set(self.3.get() + 1);
+                    return Err(DeviceError::new("the disk is going"));
+                }
+                self.0.read_block(number, buffer)
+            }
+            fn write_block(&mut self, number: u32, buffer: &Block) -> core::result::Result<(), DeviceError> {
+                if self.1.get() && (number == SUPER_A || number == SUPER_B) {
+                    self.4 = true;
+                    return Err(DeviceError::new("the disk is going"));
+                }
+                self.2.insert(number);
+                self.0.write_block(number, buffer)
+            }
+            fn flush(&mut self) -> core::result::Result<(), DeviceError> {
+                self.0.flush()
+            }
+        }
+        let (going, reads) = (Rc::new(Cell::new(false)), Rc::new(Cell::new(0)));
+        let mut v = Volume::mount(Going(MemDevice { blocks: recording_base(TOTAL), writes_left: None }, going.clone(), BTreeSet::new(), reads.clone(), false, 0)).unwrap();
+        v.put("before", b"b").unwrap();
+        // A big file in the map read at the next mount, then removed:
+        // the map on the disk is the removal's, not the mount's - its
+        // blocks are not read when the map is made again.
+        v.put("big", &pattern(BLOCK_SIZE * 300, 3)).unwrap();
+        let mut v = Volume::mount(v.into_device()).unwrap();
+        v.delete("big").unwrap();
+        // Held changes, then their commit fails: the map made again from
+        // the tree (`commit_held`).
+        v.device_mut().2.clear();
+        v.hold();
+        v.put("lost", &pattern(BLOCK_SIZE * 40, 1)).unwrap();
+        v.put("lost-too", &pattern(BLOCK_SIZE * 20, 2)).unwrap();
+        going.set(true);
+        assert!(v.commit_held().is_err());
+        assert!(v.device().4 && v.device().2.len() >= 40, "the change wrote its blocks, then its commit failed");
+        assert!(v.kept_out.is_empty(), "kept out: {:?}", v.kept_out);
+        assert_eq!(reads.get(), 0, "blocks the failed change wrote were read");
+        assert!(v.device().5 < 100, "{} reads after the failed commit", v.device().5);
+        going.set(false);
+        v.device_mut().4 = false;
+        v.put("after", b"a").unwrap();
+        let mut v = Volume::mount(v.into_device()).unwrap();
+        assert_eq!(contents(&mut v, "after"), b"a");
+        assert!(v.lookup("lost").is_err() && v.lookup("lost-too").is_err());
+    }
+
+    /// A commit whose map is walked (a snapshot deleted) frees what the
+    /// old tree alone reached: the bad sectors it carries are looked for
+    /// among the rest of the map, never among those - a snapshot of a
+    /// big file deleted reads none of its blocks (taajfs-fallback-1).
+    #[test]
+    fn a_snapshot_deleted_reads_none_of_the_blocks_it_frees() {
+        use alloc::rc::Rc;
+        use core::cell::Cell;
+        struct Counting(MemDevice, Rc<Cell<u32>>);
+        impl BlockDevice for Counting {
+            fn read_block(&mut self, number: u32, buffer: &mut Block) -> core::result::Result<(), DeviceError> {
+                self.1.set(self.1.get() + 1);
+                self.0.read_block(number, buffer)
+            }
+            fn write_block(&mut self, number: u32, buffer: &Block) -> core::result::Result<(), DeviceError> {
+                self.0.write_block(number, buffer)
+            }
+            fn flush(&mut self) -> core::result::Result<(), DeviceError> {
+                self.0.flush()
+            }
+        }
+        let reads = Rc::new(Cell::new(0));
+        let mut v = Volume::mount(Counting(MemDevice { blocks: recording_base(TOTAL), writes_left: None }, reads.clone())).unwrap();
+        v.put("big", &pattern(BLOCK_SIZE * 400, 5)).unwrap();
+        v.snapshot("old").unwrap();
+        v.delete("big").unwrap();
+        let mut v = Volume::mount(v.into_device()).unwrap();
+        let free = v.free_blocks();
+        reads.set(0);
+        v.delete_snapshot("old").unwrap();
+        assert!(v.free_blocks() >= free + 400, "the snapshot's blocks not freed");
+        assert!(reads.get() < 200, "{} reads to delete the snapshot", reads.get());
+    }
+
+    /// The sweep on a disk that is gone: `SWEEP_ERRORS` reads that fail,
+    /// the superblock from the medium too, then no more - nothing kept
+    /// out. Bad sectors side by side on a disk that answers: all kept.
+    #[test]
+    fn a_sweep_stops_on_a_disk_gone_and_keeps_bad_sectors_side_by_side() {
+        use alloc::rc::Rc;
+        use core::cell::Cell;
+        struct Gone(MemDevice, Rc<Cell<bool>>, Rc<Cell<u32>>, BTreeSet<u32>);
+        impl BlockDevice for Gone {
+            fn read_block(&mut self, number: u32, buffer: &mut Block) -> core::result::Result<(), DeviceError> {
+                // Gone: nothing answers. Else the bad sectors `.3`.
+                if self.1.get() || self.3.contains(&number) {
+                    self.2.set(self.2.get() + 1);
+                    return Err(DeviceError::new("no answer"));
+                }
+                self.0.read_block(number, buffer)
+            }
+            fn write_block(&mut self, number: u32, buffer: &Block) -> core::result::Result<(), DeviceError> {
+                self.0.write_block(number, buffer)
+            }
+            fn flush(&mut self) -> core::result::Result<(), DeviceError> {
+                self.0.flush()
+            }
+        }
+        let (gone, reads) = (Rc::new(Cell::new(false)), Rc::new(Cell::new(0)));
+        let mut v = Volume::mount(Gone(MemDevice { blocks: recording_base(TOTAL), writes_left: None }, gone.clone(), reads.clone(), BTreeSet::new())).unwrap();
+        let now = v.used.clone();
+        let free: BTreeSet<u32> = (0..TOTAL).filter(|&n| now.get(n as usize) == Some(false)).take(10).collect();
+        let mut on_disk = now.clone();
+        for &n in &free {
+            on_disk.set(n as usize, true);
+        }
+        // Gone: three reads and the superblock's, nothing kept.
+        gone.set(true);
+        v.sweep_bad(&on_disk, &now, None);
+        assert_eq!(reads.get(), Volume::<Gone>::SWEEP_ERRORS + 1);
+        assert!(v.kept_out.is_empty());
+        // Answering, ten bad sectors side by side: all ten kept.
+        gone.set(false);
+        v.device_mut().3 = free;
+        v.sweep_bad(&on_disk, &now, None);
+        assert_eq!(v.kept_out.len(), 10, "{:?}", v.kept_out);
     }
 
     // ---- taajfs-fallback-1: the older slot when the newer's root or map

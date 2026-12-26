@@ -1509,7 +1509,7 @@ pub fn repair<D: BlockDevice>(mut device: D) -> core::result::Result<(D, Vec<Str
                 Ok(volume) => volume,
                 Err((device, error)) => return Err((device, format!("cannot open the volume to repair it: {error}"))),
             };
-            volume.kept_out = report.kept_out.clone();
+            volume.kept_out = report.kept_out.iter().copied().collect();
             let result = volume.finish_repair();
             device = volume.into_device();
             if let Err(error) = result {
@@ -1618,7 +1618,7 @@ pub fn repair<D: BlockDevice>(mut device: D) -> core::result::Result<(D, Vec<Str
             Err((device, error)) => return Err((device, format!("cannot open the volume to repair it: {error}"))),
         };
         // Bad sectors stay kept out in the map this repair writes.
-        volume.kept_out = report.kept_out.clone();
+        volume.kept_out = report.kept_out.iter().copied().collect();
         let mut failed = None;
         for ((_, path), (remove, sizes)) in &fixes {
             let names: Vec<&str> = path.split('/').filter(|n| !n.is_empty()).collect();
