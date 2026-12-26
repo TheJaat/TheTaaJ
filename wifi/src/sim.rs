@@ -1332,10 +1332,15 @@ pub mod eap_test {
     /// must refuse the network.
     pub const OTHER_CA: &[u8] = include_bytes!("../../tls/tests/certs/ec-root.der");
 
+    /// The CA of the P-256 client certificates (k218-eap-2): the test
+    /// ECDSA root, which the server trusts for clients - never for itself.
+    pub const CLIENT_EC_CA: &[u8] = OTHER_CA;
+
     /// The EAP server's settings at `now` (seconds since 1970), a client
-    /// certificate required.
+    /// certificate required: Ed25519 ones under `CA`, or P-256 ones under
+    /// `CLIENT_EC_CA` (k218-eap-2).
     pub fn server(now: i64) -> eap::server::Config {
-        eap::server::Config { chain: alloc::vec![SERVER.to_vec(), INTERMEDIATE.to_vec()], key: tls::ServerKey::Ed25519(*SERVER_SEED), client_ca: alloc::vec![CA.to_vec()], now, required: true }
+        eap::server::Config { chain: alloc::vec![SERVER.to_vec(), INTERMEDIATE.to_vec()], key: tls::ServerKey::Ed25519(*SERVER_SEED), client_ca: alloc::vec![CA.to_vec(), CLIENT_EC_CA.to_vec()], now, required: true }
     }
 }
 

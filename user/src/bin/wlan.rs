@@ -95,7 +95,7 @@ use wifi::Mac;
 use alloc::boxed::Box;
 use alloc::rc::Rc;
 use alloc::vec::Vec;
-use taaj::keyring::{Key, Keyring};
+use taaj::keyring::{self as keyring_api, Key, KeyError, Keyring, Kind};
 use wifi::eap::{Credentials as EapCredentials, Enterprise};
 
 taaj::program!(main);
@@ -152,18 +152,35 @@ struct KeyCredentials {
     ring: Option<Rc<Keyring>>,
 }
 
-/// keyd's key as TLS's signer: Ed25519, its signature made in keyd. The
-/// key is opened only when TLS signs - after the server's certificate
-/// and Finished checked, so a server that is not the one pinned never
-/// has the key used for it - and closed after.
+/// keyd's key as TLS's signer: Ed25519 or, since k218-eap-2, ECDSA
+/// P-256 - whichever the certificate's key is - its signature made in
+/// keyd. The key is opened only when TLS signs - after the server's
+/// certificate and Finished checked, so a server that is not the one
+/// pinned never has the key used for it - and closed after. keyd signs
+/// nothing with it but a TLS 1.3 client CertificateVerify's content
+/// (keyring's `is_client_certificate_verify`).
 struct KeydSigner {
     ring: Option<Rc<Keyring>>,
     key: String,
+    /// `tls::scheme::ED25519` or `ECDSA_P256_SHA256`, by the leaf.
+    scheme: u16,
+}
+
+/// The scheme a client certificate's key signs with, by the leaf
+/// certificate's key: Ed25519 or P-256; None for another (RSA: keyd
+/// keeps no such key) or a leaf that does not read.
+fn leaf_scheme(chain: &[Vec<u8>]) -> Option<u16> {
+    let leaf = tls::x509::Certificate::parse(chain.first()?).ok()?;
+    match leaf.key {
+        tls::PublicKey::Ed25519(_) => Some(tls::scheme::ED25519),
+        tls::PublicKey::P256(_) => Some(tls::scheme::ECDSA_P256_SHA256),
+        _ => None,
+    }
 }
 
 impl tls::Signer for KeydSigner {
     fn scheme(&self) -> u16 {
-        tls::scheme::ED25519
+        self.scheme
     }
 
     fn sign(&mut self, content: &[u8]) -> Option<Vec<u8>> {
@@ -171,8 +188,17 @@ impl tls::Signer for KeydSigner {
             println!("[wlan] no keyring.wifi: the client certificate's key {} cannot be used", self.key);
             return None;
         };
-        let signed = ring.open(&self.key).and_then(|key: Key| key.sign(content));
+        let wanted = if self.scheme == tls::scheme::ECDSA_P256_SHA256 { Kind::SignP256 } else { Kind::Sign };
+        let signed = ring.open(&self.key).and_then(|key: Key| {
+            if key.kind() != wanted {
+                return Err(KeyError::Refused(keyring_api::WRONG_KIND, format!("a {} key, and the certificate's is {}", key.kind().name(), wanted.name())));
+            }
+            key.sign(content)
+        });
         match signed {
+            // keyd's ECDSA signature is r || s; TLS's is DER (RFC 8446,
+            // 4.2.3).
+            Ok(signature) if wanted == Kind::SignP256 => Some(crypto::ecdsa::encode_der(&signature)),
             Ok(signature) => Some(signature.to_vec()),
             Err(error) => {
                 println!("[wlan] the client certificate's key {} could not be used: {}", self.key, error.describe());
@@ -187,7 +213,11 @@ impl EapCredentials for KeyCredentials {
         if self.key.is_empty() {
             return None;
         }
-        let signer = Box::new(KeydSigner { ring: self.ring.clone(), key: self.key.clone() });
+        let Some(scheme) = leaf_scheme(&self.chain) else {
+            println!("[wlan] the client certificate's key is neither Ed25519 nor P-256: none is sent");
+            return None;
+        };
+        let signer = Box::new(KeydSigner { ring: self.ring.clone(), key: self.key.clone(), scheme });
         Some(tls::ClientIdentity { chain: self.chain.clone(), signer })
     }
 

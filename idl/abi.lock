@@ -995,3 +995,42 @@ wlan 4 Kept 7 &answer
 wlan 4 JoinOpen 8 ssid:bytes8 keep:u8 &answer
 wlan 4 Simulate 9 action:text &answer
 wlan 4 JoinEnterprise 10 ssid:bytes8 identity:text8 server_name:text8 key:text8 ca_length:u16 certificates:bytes &answer
+keyring 15 Version 0 version:u16 &answer
+keyring 15 Ping 1 &answer
+keyring 15 Make 2 kind:u8 name:text &answer &key
+keyring 15 Open 3 name:text &answer &key
+keyring 15 List 4 &answer
+keyring 15 Forget 5 name:text &answer
+keyring 15 Unlock 6 passphrase:bytes &answer
+keyring 15 Lock 7 &answer
+keyring 15 State 8 &answer
+keyring 15 Hibernate 9 salt:bytes8 &answer
+keyring 15 HibernateUser 31 salt:bytes8 user:u32 &answer
+keyring 15 WaitUser 32 user:u32 &answer
+keyring 15 Seal 16 aad:bytes8 data:bytes &answer
+keyring 15 Unseal 17 aad:bytes8 sealed:bytes &answer
+keyring 15 Sign 18 data:bytes &answer
+keyring 15 Public 19 &answer
+keyring 15 Derive 20 kind:u8 context:bytes &answer &key
+keyring 15 Describe 21 &answer
+keyring 15 SignBlock 22 context:text8 digest:bytes &answer
+keyring 15 Import 23 kind:u8 name:text8 secret:bytes &answer
+keyring 15 Session 25 user:u32 password:bytes &answer &ring
+keyring 15 Rewrap 26 user:u32 password:bytes &answer
+keyring 15 Retire 27 user:u32 &answer
+keyring 15 TpmSeal 28 &answer
+keyring 15 TpmForget 29 &answer
+keyring 15 TpmUnlock 30 &answer
+keyring 15 VolumeKey 33 user:u32 volume:bytes8 &answer
+keyring 15 WrapVolume 34 volume:bytes8 master:bytes8 &answer
+keyring 15 UnwrapVolume 35 volume:bytes8 wrapped:bytes8 &answer
+keyring 15 Join 36 user:u32 &answer &ring
+keyring 15 Fresh 37 h:bytes &answer
+keyring 15 SignMemory 38 length:u64 &answer &memory
+keyring 15 TpmNext 39 kernel:bytes &answer
+keyring 15 KernelUp 40 slot:u8 kernel:bytes &answer
+keyring 15 KernelBack 41 slot:u8 kernel:bytes &answer
+keyring 15 TpmForgetNext 42 &answer
+keyring 15 KernelSettle 43 slot:u8 kernel:bytes &answer
+keyring 15 WaitUnlocked 24 name:text8 &answer
+keyring 15 Answer reply status:u8 data:bytes
