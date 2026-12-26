@@ -591,10 +591,16 @@ pub mod volume {
         let mut now = now.map(String::from);
         let mut theirs = theirs.map(String::from);
         if let Some(left) = open_user(open) {
-            writes.extend(at_log_out(left, now.as_deref(), machine));
+            // The volume already the machine's: the session crashed before
+            // its user's volume was put on, or after the machine's was put
+            // back - what is on is not theirs, and their own stays as kept.
+            let unchanged = tidy(now.as_deref()) == machine.and_then(|text| tidy(Some(text)));
+            let ending = at_log_out(left, now.as_deref(), machine);
+            let theirs_key = key(left);
+            writes.extend(ending.into_iter().filter(|(name, _)| !(unchanged && *name == theirs_key)));
             // What the volume and their own are once that is done.
             if let Some(kept) = tidy(now.as_deref()) {
-                if left == number {
+                if left == number && !unchanged {
                     theirs = Some(kept);
                 }
             }
@@ -735,6 +741,53 @@ mod volume_tests {
             at_log_in(1000, Some("30"), Some("45"), Some("60"), Some("1001")),
             w(&[("user.1001.volume", "30"), ("audio.volume", "60"), (OPEN, ""), (MACHINE, ""), (MACHINE, "60"), (OPEN, "1000"), ("audio.volume", "45")])
         );
+    }
+
+    /// The writes of `writes` up to `crash` only (a crash after that many).
+    fn first(writes: Vec<(String, String)>, crash: usize) -> Vec<(String, String)> {
+        writes.into_iter().take(crash).collect()
+    }
+
+    #[test]
+    fn a_crash_after_any_write_loses_neither_the_machines_volume_nor_the_users() {
+        // bob's own 20 kept, the machine's 60. A crash after each write of
+        // his log-in, then ann's log-in, then bob's own: the machine's 60
+        // and bob's 20 whatever the crash.
+        let start = |s: &mut Settings| {
+            s.set("audio.volume", "60");
+            s.set("user.1001.volume", "20");
+        };
+        let writes_in = at_log_in(1001, Some("60"), Some("20"), None, None);
+        for crash in 0..=writes_in.len() {
+            let mut s = Settings::default();
+            start(&mut s);
+            s.apply(first(writes_in.clone(), crash));
+            s.log_in(1000);
+            assert_eq!((s.get("audio.volume"), s.get(MACHINE), s.get("user.1001.volume")), (Some("60"), Some("60"), Some("20")), "log-in, crash after {crash}");
+            s.log_out(1000);
+            s.log_in(1001);
+            assert_eq!(s.get("audio.volume"), Some("20"), "log-in, crash after {crash}: bob's own again");
+            s.log_out(1001);
+            assert_eq!(s.get("audio.volume"), Some("60"), "log-in, crash after {crash}");
+        }
+        // His session whole, he sets 30; a crash after each write of his
+        // log-out: his 30 kept, the machine's 60 back.
+        let mut whole = Settings::default();
+        start(&mut whole);
+        whole.log_in(1001);
+        whole.set("audio.volume", "30");
+        let writes_out = at_log_out(1001, whole.get("audio.volume"), whole.get(MACHINE));
+        for crash in 0..=writes_out.len() {
+            for next in [1000, 1001] {
+                let mut s = Settings(whole.0.clone());
+                s.apply(first(writes_out.clone(), crash));
+                s.log_in(next);
+                let on = if next == 1001 { "30" } else { "60" };
+                assert_eq!((s.get("audio.volume"), s.get(MACHINE), s.get("user.1001.volume")), (Some(on), Some("60"), Some("30")), "log-out, crash after {crash}, then {next}");
+                s.log_out(next);
+                assert_eq!((s.get("audio.volume"), s.get("user.1001.volume")), (Some("60"), Some("30")), "log-out, crash after {crash}, then {next}");
+            }
+        }
     }
 
     #[test]
