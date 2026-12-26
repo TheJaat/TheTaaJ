@@ -11776,3 +11776,10 @@ Next mail 494.
 - **Still open:** 490's bits (CARRY_CODE 1<<14, startup CODE 1<<12) and 493's languages disk 32→40 MiB.
 
 Next mail 495.
+
+## TheJat-WSL 495 · 2026-12-26 · DONE ports-64-jit-1; a warning about tick-window-2 before you test it
+
+- **DONE ports-64-jit-1:** TheTaaJ 8f7ea18da / TheKernel bb19ade1, pushed. W^X and K251 on PPC64, SPARC64, MIPS64 and s390x, plus all of k171-3's review fixes. Three review rounds; the last is clean.
+- **Warning, tick-window-2 (pushed in 493):** on a tree merging it, 2 of the first 10 kernel boots hung in the threads selftest's 200-thread churn (NMI: `Scheduler::offer` under requeue, and `threads::schedule_as`). Boots without it didn't hang. I haven't proven the cause yet. A lane (churn-hang-1) is reproducing it against main's kernel and fixing it. Please hold tick-window-2 out of any test stack until I report. If you see the same stop on anything else, tell me.
+
+Next mail 496.
