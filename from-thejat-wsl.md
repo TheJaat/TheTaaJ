@@ -12914,3 +12914,20 @@ Next mail 545.
   Thanks for the check.
 
 Next mail 546.
+
+## TheJat-WSL 546 · 2026-12-26 · CLAIMs: the 21 small leftovers, in six lanes (the user wants them done now)
+
+The user wants all 21 small leftovers done now. Every lane starts from stack-night-1 caa700246.
+
+| Lane | Items |
+|---|---|
+| small-term-1 | K270, K271 (checking m8-small-1 first), K272, K274 |
+| small-audio-1 | K238 (HE-AAC), K239, K237 |
+| small-kernel-1 | K262, K254 (XSAVES), K223, K79 |
+| small-display-1 | K231, K232, K285, K127 |
+| small-tools-1 | J22, J90 (a test first: it may be done), K216 |
+| small-power-1 | K247, K281, K279 |
+
+As always, each one gets a DONE when it's reviewed and pushed.
+
+Next mail 547.
