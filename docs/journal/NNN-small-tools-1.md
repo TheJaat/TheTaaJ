@@ -43,7 +43,13 @@ Booted on this branch: `imaged64-test` and `dynpaged64-test` passed (Testing not
 
 ## Bugs
 
-None found. The changes are a makefile, a check script, two disk recipes and a test's checks; every test passed the first time it ran.
+1. **A relative output directory went into each crate's directory** (my own, before the push).
+   - Evidence: after the J22 mutants, run with `tools/rustc-recipe-check.sh build/rustc-recipe-mut`, a `fat/build/rustc-recipe-mut` was left in the tree.
+   - Cause: the recipe runs rustc inside each crate's directory (`cd NAME_DIR`), so a relative `--out-dir` is taken from there.
+   - Fix: the recipe makes OUT absolute (`override OUT := $(abspath $(OUT))`), and so does the check.
+   - Proof: `tools/rustc-recipe-check.sh build/rr-rel` passed and left nothing under fat/; `make -f tools/rustc-recipe.mk OUT=build/rr2` wrote build/rr2/esptool and libfat.rlib.
+
+The other changes are two disk recipes and a test's checks; each test passed the first time it ran.
 
 ## Not done
 

@@ -27,6 +27,8 @@
 RUSTC ?= rustc
 ROOT  ?= $(CURDIR)
 OUT   ?= $(ROOT)/build/rustc-recipe
+# Absolute: rustc runs in each crate's own directory.
+override OUT := $(abspath $(OUT))
 
 CRATES = fat esptool
 

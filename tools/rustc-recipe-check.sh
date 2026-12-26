@@ -14,6 +14,7 @@
 set -u
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 OUT=${1:-$ROOT/build/rustc-recipe}
+case $OUT in /*) ;; *) OUT=$(pwd)/$OUT ;; esac
 RUSTC=${RUSTC:-$(command -v rustc)}
 fail() { echo "FAIL: rustc-recipe: $*" >&2; exit 1; }
 [ -n "$RUSTC" ] || fail "no rustc"
