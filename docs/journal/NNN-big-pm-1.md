@@ -55,13 +55,53 @@ Across S3 every endpoint goes to D3hot and back (devpower-1), and since m7-power
 - The other drivers, as the table says: virtio's nic/blk (their queues set up again: QEMU's virtio-pci resets out of D3hot), the I219 and RTL8168 (no QEMU model), HDA (the codec's power states first). USB classes (HID with remote wake, storage when not mounted, serial when not open): not bounded here - each needs its class driver to say "idle", and HID's remote wake a real device. `_S0W`, `_PSC`/`_DSW`, D1/D2: not started.
 - **By hand, on a PC with an Intel 82574L (e1000.idle=30 on the command line):** after 30 s quiet the log says D3hot and the NIC's link LEDs go off (the switch shows the port down); `ping` a host - the card wakes (`link up in N ms`, N about 2000-3000 on real hardware), the ping is answered.
 
+## K246: the network card's own power saving; the disks' idle states
+
+### Why
+
+K246's row left "a network card's power save" and the disks that are not the system's. QEMU's 82574L emulates no Energy Efficient Ethernet (the 82579 and later have it, not the 82574), no Smart Power Down (the 82571/82572's), and no PHY low-power link (LPLU is the PHY's, which QEMU models only as far as autonegotiation). What it does emulate is the card's interrupt throttling: ITR, and the 82574's per-vector EITR, with QEMU's own timers. The driver wrote neither, so every frame could raise an interrupt and wake a CPU from its C-state - the card's own power saving that Linux's e1000e uses by default (InterruptThrottleRate, starting at 20000 a second).
+
+### What changed
+
+- **e1000 crate:** `reg::ITR` (0x00C4) and `reg::msix::eitr(n)` (0x00E8 + 4n, the 82574's five); `throttle_interval(rate)` - Linux's `1000000000 / (rate * 256)`, from 1 to the register's 16 bits, 0 for no limit; `THROTTLE_DEFAULT` 20000 (Linux's); `throttle_option` reads `e1000.itr=N|off` (the last word counts; a rate past what the register can say is no limit); `Card::moderate(rate)` writes ITR and, in MSI-X mode, every vector's EITR. Test `interrupts_are_throttled_as_linux_does_and_by_the_option`.
+- **e1000 driver:** `e1000.itr=` read from init's options with `e1000.idle=`; the interrupts throttled whenever they are turned on - at the start and after every wake (the reset clears ITR and EITR) - and said: `[e1000] interrupts throttled: at most 20000 a second (ITR and each vector's EITR 195)`. A polled card (the 82540EM, which has no MSI in QEMU) has none to throttle.
+- **idle64-test:** its menu also gives `e1000.itr=$(IDLE_ITR)` (4000 by default; `make idle64-test IDLE_ITR=off` to compare), and QEMU's trace (`e1000e_irq_itr_set`, `e1000e_irq_eitr_set`, `e1000e_irq_msix_notify_vec`, `e1000e_irq_postponed_by_xitr`) into the boot's `.qemu` log: the test requires the driver's line and QEMU seeing ITR set to the interval three times (the start and both wakes) and the five EITRs fifteen times, and says how many interrupts were sent and held back.
+- **Disks:** nothing new to build for QEMU. NVMe's APST (nvme-apst-1), SATA link power management (ahci-alpm-1), both by power profile (device-idle-1..3, init's half merged), and a spinning disk's standby (m7-power-1) are the disks' idle states - each the device's own, chosen by the device, as `devices::runtime_pm::TABLE` now records (`Runtime::OwnStates`). QEMU emulates neither APST nor link power states, so those stay host-tested, with the hand tests in their journals.
+
+### Measured (QEMU's trace, the same idle64-test run three ways)
+
+| `e1000.itr=` | MSI-X messages sent | held back by the throttling |
+|---|---|---|
+| off | 332 | 345 |
+| 8000 | 347 | 350 |
+| 4000 | 189 | 97 |
+
+QEMU's 82574L has a floor of its own: it never lets an [E]ITR interval below 500 (about 7800 interrupts a second), so `off`, 8000 and Linux's 20000 all behave the same there; 4000, past the floor, sent 43 % fewer interrupts for the same transfer and pings, which still passed whole. The test therefore runs at 4000; the driver's default stays Linux's 20000 for real cards, whose own floor is none.
+
+### K246 tests
+
+- `make idle64-test` (4000: passed, the table's third row) and `make idle64-test IDLE_ITR=off` (passed, the first row); the 8000 row is the test's first run.
+- `make e1000-64-82574l-test` (Linux's 20000, MSI-X), `make e1000-64-tcp-test` (the 82574L, TCP's transfers under the throttling), `make e1000-64-82540em-test` (polled: none): **all passed**.
+- Host: e1000 52.
+- Hand mutants, host (each alone, restored): 10, all killed - no limit for 0 dropped (a division by zero); the clamp's floor 0; its ceiling past 16 bits; 250 for 256; the first `itr=` word counting; `off` read as not said; a rate past the register kept; EITR written without MSI-X and not with it; the last EITR left out; EITR's base 0x00E0.
+- Boot mutant B4 (idle64-test): the wake turning the interrupts on unthrottled - killed (`QEMU did not see ITR set to 976 three times`).
+
+### K246 left, and the hand test
+
+- A power profile choosing the card's words (`e1000.itr=` lower on battery, `e1000.idle=` from `device_idle_seconds` once PME wakes it): init sends a network driver only the command line's words, at its start, and keeps no channel to it after; that is init's half, in the part of init.rs platform-dev-1 changes, so it waits for that merge. The same for a profile change reaching the further disks' drivers (`start_target`'s).
+- Linux's dynamic ITR (the rate chosen by the traffic: bulk, low latency): a fixed rate here.
+- EEE, Smart Power Down, LPLU: the cards that have them (82579/I217/I219 for EEE - the i219 driver's; 82571/82572 for SPD) have no QEMU model.
+- **By hand, on a PC with an 82574L:** `e1000.itr=4000`, a large download (`wget`): the CPUs' idle share in `top` higher than with `e1000.itr=off` (fewer wake-ups), the download as fast; with an NVMe or SATA disk, the hand tests of journals 701, 702 and NNN-m7-power-1.
+
 ## Bugs
 
 None found in what was there. One trap noted for whoever comes next: QEMU keeps an 82574L's MSI-X table across D3hot though its PMCSR does not say No_Soft_Reset, so a missing MSI-X restore cannot be seen in QEMU; the kernel rewrites the entries anyway (`restore_msix_of`), as a real card needs.
 
 ## Testing note
 
-- `make idle64-test` (new, in test64's list after the e1000 parts): the 82574L to D3hot when idle and back on use, twice, the traffic whole.
+- `make idle64-test` (new, in test64's list after the e1000 parts): the 82574L to D3hot when idle and back on use, twice, the traffic whole; its interrupts throttled to 4000 a second, seen in QEMU's trace (K246; it needs a QEMU built with the `log` trace backend, as Debian's and Ubuntu's are).
 - `make e1000-64-82574l-test`, `make e1000-64-82540em-test` (the driver reads init's `options` first; `service restart e1000` still to D3hot and back).
+- `make idle64-test IDLE_ITR=off` (K246's comparison), `make e1000-64-tcp-test` (TCP under the throttling).
+- `make nvme64-test`, `make ahci64-test`, `make usb64-test` (the disks' and USB's drivers, whose idle states are the table's other rows, unchanged), `make quickboot64-test`: **all passed** on the final tree.
 - Host: `cd devices && cargo test runtime_pm`; `cd e1000 && cargo test`.
-- Reviewed: the whole diff read again before each commit - the card's registers never read or written while it is in D3hot (INFO, GROUPS, a shared pin's interrupt, a stop), the wake before every send path (pieces and rings), the wait's deadline never in the past (a tick on at least), the wake's errors ending the service (init restarts it) and a failed sleep setting the card up again with its groups; the kernel's rewrite under PLACING, as the MSI-X retargeting takes it, after the configuration (memory decoding on). Found and fixed: a failed `idle_sleep` left the groups unset (now given again by the service); the journal's first claim that QEMU resets the MSI-X table (B1 showed it does not).
+- Reviewed: the whole diff read again before each commit - the card's registers never read or written while it is in D3hot (INFO, GROUPS, a shared pin's interrupt, a stop), the wake before every send path (pieces and rings), the wait's deadline never in the past (a tick on at least), the wake's errors ending the service (init restarts it) and a failed sleep setting the card up again with its groups; the kernel's rewrite under PLACING, as the MSI-X retargeting takes it, after the configuration (memory decoding on). K246: the throttling given again after every reset (start, wake, a failed sleep), never on a polled card, the option's errors said and ignored. Found and fixed: a failed `idle_sleep` left the groups unset (now given again by the service); the journal's first claim that QEMU resets the MSI-X table (B1 showed it does not).

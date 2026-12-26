@@ -19,7 +19,9 @@
 //! Before its description, init may send an `options` message: the
 //! command line's `e1000.` words (K83, big-pm-1: `e1000.idle=SECONDS`,
 //! runtime power management - the card in D3hot after that long without
-//! a frame in or out, woken by the next frame a client sends).
+//! a frame in or out, woken by the next frame a client sends; K246:
+//! `e1000.itr=N`, at most N interrupts a second, Linux's 20000 if not
+//! said, `off` for no limit).
 //!
 //! On a restart init gives the new driver the same memory and
 //! registers. The crate's `Card::start` resets the card, which forgets
@@ -87,12 +89,15 @@ enum Interrupts {
 }
 
 impl Interrupts {
-    fn enable(self, card: &mut e1000::Card<Registers>) {
+    /// On, and throttled to `rate` a second at most (K246: 0 for no
+    /// limit) - again after every reset, which clears both.
+    fn enable(self, card: &mut e1000::Card<Registers>, rate: u32) {
         match self {
-            Interrupts::Polled => {}
+            Interrupts::Polled => return,
             Interrupts::Msi => card.enable_interrupts(),
             Interrupts::Msix(receive, transmit, other) => card.enable_msix(receive, transmit, other),
         }
+        card.moderate(rate);
     }
 }
 
@@ -101,6 +106,8 @@ struct Runtime {
     /// Ticks without a frame before D3hot (`e1000.idle=`); 0: never.
     idle_after: u64,
     interrupts: Interrupts,
+    /// K246: interrupts a second at most (`e1000.itr=`); 0, no limit.
+    rate: u32,
 }
 
 /// How long a woken card's link is waited for before frames go out:
@@ -190,7 +197,7 @@ impl nic_service::Card for Intel {
             Ok(_) => Ok(alloc::string::String::from("the card quiet, in D3hot")),
             Err(error) => {
                 let again = self.0.wake();
-                self.3.interrupts.enable(&mut self.0);
+                self.3.interrupts.enable(&mut self.0, self.3.rate);
                 Err(alloc::format!("no power state to go to ({error:?}){}", if again.is_err() { "; and it would not start again" } else { "" }))
             }
         }
@@ -203,7 +210,7 @@ impl nic_service::Card for Intel {
         let start = taaj::ticks();
         taaj::device::power(self.2, abi::device::D0).map_err(|error| alloc::format!("D0 refused ({error:?})"))?;
         self.0.wake().map_err(alloc::string::String::from)?;
-        self.3.interrupts.enable(&mut self.0);
+        self.3.interrupts.enable(&mut self.0, self.3.rate);
         self.0.set_groups(groups);
         let deadline = taaj::ticks() + LINK_WAIT;
         let mut up = self.0.link_up();
@@ -251,7 +258,7 @@ fn vectors(lines: usize) -> (u8, u8, u8) {
     }
 }
 
-fn start(info: &PciDeviceInfo, registers: Handle, dma: Handle, lines: &[Handle]) -> Result<(e1000::Card<Registers>, bool, Interrupts), i64> {
+fn start(info: &PciDeviceInfo, registers: Handle, dma: Handle, lines: &[Handle], rate: u32) -> Result<(e1000::Card<Registers>, bool, Interrupts), i64> {
     let interrupt = lines.first().copied();
     let model = e1000::model(info.vendor_id, info.device_id);
     // Where the registers begin in the mapping, and whether they all
@@ -280,7 +287,7 @@ fn start(info: &PciDeviceInfo, registers: Handle, dma: Handle, lines: &[Handle])
         (true, false) => Interrupts::Msi,
         (false, _) => Interrupts::Polled,
     };
-    interrupts.enable(&mut card);
+    interrupts.enable(&mut card, rate);
     let segments = model.is_some_and(|name| name != "82543GC");
     if segments {
         card.allow_segments();
@@ -324,13 +331,20 @@ fn main() -> i64 {
     // description.
     let mut message = [0u8; abi::MESSAGE_MAX as usize];
     let mut idle_seconds = 0;
+    let mut rate = e1000::THROTTLE_DEFAULT;
     let described = loop {
         match taaj::receive(device, &mut message, &mut []) {
             Ok((n, _)) => match devices::options_words(&message[..n]) {
-                Some(words) => match devices::runtime_pm::idle_option(words, "e1000") {
-                    Ok(chosen) => idle_seconds = chosen.unwrap_or(idle_seconds),
-                    Err(word) => println!("[e1000] \"e1000.idle={word}\" is not known (off, or seconds) - ignored"),
-                },
+                Some(words) => {
+                    match devices::runtime_pm::idle_option(words, "e1000") {
+                        Ok(chosen) => idle_seconds = chosen.unwrap_or(idle_seconds),
+                        Err(word) => println!("[e1000] \"e1000.idle={word}\" is not known (off, or seconds) - ignored"),
+                    }
+                    match e1000::throttle_option(words) {
+                        Ok(chosen) => rate = chosen.unwrap_or(rate),
+                        Err(word) => println!("[e1000] \"e1000.itr={word}\" is not known (off, or interrupts a second) - ignored"),
+                    }
+                }
                 None => break &message[..n],
             },
             Err(_) => break &[][..],
@@ -380,10 +394,18 @@ fn main() -> i64 {
             }
         }
     }
-    let mut card = match start(&info, registers, dma, &lines[..count]) {
-        Ok((card, segments, interrupts)) => Intel(card, segments, handle, Runtime { idle_after: 0, interrupts }),
+    let mut card = match start(&info, registers, dma, &lines[..count], rate) {
+        Ok((card, segments, interrupts)) => Intel(card, segments, handle, Runtime { idle_after: 0, interrupts, rate }),
         Err(code) => return code,
     };
+    // K246: the card's own power saving - fewer interrupts, so fewer
+    // wake-ups of the CPUs under traffic (Linux's InterruptThrottleRate).
+    match (card.3.interrupts, rate) {
+        (Interrupts::Polled, _) => {}
+        (_, 0) => println!("[e1000] interrupts not throttled (e1000.itr=off)"),
+        (Interrupts::Msix(..), rate) => println!("[e1000] interrupts throttled: at most {rate} a second (ITR and each vector's EITR {})", e1000::throttle_interval(rate)),
+        (Interrupts::Msi, rate) => println!("[e1000] interrupts throttled: at most {rate} a second (ITR {})", e1000::throttle_interval(rate)),
+    }
     // K83 (big-pm-1): runtime power management, if asked for.
     match (idle_seconds, managed) {
         (0, _) => {}

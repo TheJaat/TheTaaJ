@@ -73,6 +73,9 @@ pub mod reg {
     pub const ICR: usize = 0x00C0;
     pub const IMS: usize = 0x00D0;
     pub const IMC: usize = 0x00D8;
+    /// Interrupt throttling (K246): the shortest time between two
+    /// interrupts, in 256 ns units; 0 for none.
+    pub const ITR: usize = 0x00C4;
     /// Receive control.
     pub const RCTL: usize = 0x0100;
     /// Transmit control, and the gaps between frames.
@@ -178,6 +181,11 @@ pub mod reg {
         pub const OTHER_CAUSES: u32 = 0x0000_0004 | 0x0000_0040 | 0x0000_0200 | 0x0001_0000 | 0x0002_0000 | 0x0004_0000;
         /// The 82574L has five MSI-X entries.
         pub const ENTRIES: u8 = 5;
+        /// Each MSI-X vector's own throttling (K246), as ITR: the
+        /// 82574's EITR registers, one per entry.
+        pub const fn eitr(entry: u8) -> usize {
+            0x00E8 + 4 * entry as usize
+        }
 
         /// IVAR for receive, transmit and other causes on these vectors
         /// (each below ENTRIES).
@@ -352,6 +360,39 @@ impl Dma {
     }
 }
 
+/// ITR's value for at most `per_second` interrupts a second: the
+/// interval in 256 ns units (Linux's `1000000000 / (itr * 256)`), from 1
+/// to the register's 16 bits; 0 for no limit.
+pub fn throttle_interval(per_second: u32) -> u32 {
+    if per_second == 0 {
+        return 0;
+    }
+    (1_000_000_000 / (u64::from(per_second) * 256)).clamp(1, 0xFFFF) as u32
+}
+
+/// Linux's e1000e starting rate (InterruptThrottleRate's dynamic modes
+/// begin at it): 20000 interrupts a second at most.
+pub const THROTTLE_DEFAULT: u32 = 20_000;
+
+/// `e1000.itr=` from an `options` message's words (K246): interrupts a
+/// second at most, `off` or 0 for no limit; None when not said, the last
+/// word counting; Err with a word not understood. More than 1/256 ns
+/// allows is the same as no limit, and taken as 0.
+pub fn throttle_option(words: &str) -> Result<Option<u32>, &str> {
+    let mut chosen = Ok(None);
+    for value in words.split(' ').filter_map(|word| word.strip_prefix("e1000.itr=")) {
+        chosen = match value {
+            "off" => Ok(Some(0)),
+            _ => match value.parse::<u32>() {
+                Ok(rate) if u64::from(rate) * 256 > 1_000_000_000 => Ok(Some(0)),
+                Ok(rate) => Ok(Some(rate)),
+                Err(_) => Err(value),
+            },
+        };
+    }
+    chosen
+}
+
 /// An Ethernet card of the e1000 family, set up and running.
 pub struct Card<B: Bus> {
     bus: B,
@@ -517,6 +558,23 @@ impl<B: Bus> Card<B> {
             self.bus.write(reg::IMS, self.msix_mask);
         }
         why
+    }
+
+    /// Interrupt moderation (K246, big-pm-1): at most `per_second`
+    /// interrupts a second (0: no limit), as Linux's
+    /// InterruptThrottleRate - frames that arrive meanwhile wait for the
+    /// next one, so a busy card wakes the CPUs fewer times. In MSI-X mode
+    /// each vector's EITR as well. Given again after `wake` and after
+    /// `enable_msix`, which a reset clears. The interval written.
+    pub fn moderate(&mut self, per_second: u32) -> u32 {
+        let interval = throttle_interval(per_second);
+        self.bus.write(reg::ITR, interval);
+        if self.msix_mask != 0 {
+            for entry in 0..reg::msix::ENTRIES {
+                self.bus.write(reg::msix::eitr(entry), interval);
+            }
+        }
+        interval
     }
 
     pub fn link_up(&mut self) -> bool {

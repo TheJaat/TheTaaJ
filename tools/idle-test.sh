@@ -6,8 +6,9 @@
 #
 #   usage: idle-test.sh IMAGE DISK LOG SCRIPTS
 #
-# IMAGE is an ISO whose boot menu gives the kernel `e1000.idle=3` (the
-# Makefile's idle-iso64); DISK the test disk; SCRIPTS kernel64/scripts,
+# IMAGE is an ISO whose boot menu gives the kernel `e1000.idle=3` and
+# `e1000.itr=$ITR` (the Makefile's idle-iso64; ITR 4000 if not said, or
+# `off`); DISK the test disk; SCRIPTS kernel64/scripts,
 # for qemu-boot.sh and tcp-host.py (an echo server on this host). On
 # QEMU's own network, typed at the shell:
 #
@@ -23,13 +24,17 @@
 # Checked: the driver's runtime-power line; two sleeps and two wakes, the
 # kernel's D0 -> D3 and D3 -> D0 for each; the link up after each wake;
 # every ping answered, and the second sleep only after the six (traffic
-# is use); the bytes back as sent; no driver restart.
+# is use); the bytes back as sent; no driver restart. K246: the
+# interrupts throttled to ITR a second (the driver's line, and QEMU's
+# trace of the ITR and EITR writes, again after each wake), or not at all
+# for `off`; the trace's count of interrupts sent and held back is said.
 
 set -u
 IMAGE=$1
 DISK=$2
 LOG=$3
 SCRIPTS=$4
+ITR=${ITR:-4000}
 
 fail() {
     echo "FAIL: $1 (log: $LOG)"
@@ -63,7 +68,10 @@ $(keys "tcpsend 10.0.2.2 $ask_port fill 300000") ret ~~ $(keys 'ping 10.0.2.2 6'
 $(keys 'ping 10.0.2.2 1') ret ~ $(keys 'echo idle checked') ret ~"
 
 echo "Booting the PC with an 82574L that sleeps when idle (e1000.idle=3; log: $LOG)..."
-DISK="$DISK" SMP=1 KEYS="$KEYS" QEMU_ARGS="-netdev user,id=n0 -device e1000e,netdev=n0" \
+# QEMU's trace (into $LOG.qemu): what the driver wrote to ITR and EITR,
+# and each MSI-X message sent or held back by the throttling.
+TRACE="-trace e1000e_irq_itr_set -trace e1000e_irq_eitr_set -trace e1000e_irq_msix_notify_vec -trace e1000e_irq_postponed_by_xitr"
+DISK="$DISK" SMP=1 KEYS="$KEYS" QEMU_ARGS="-netdev user,id=n0 -device e1000e,netdev=n0 $TRACE" \
     "$SCRIPTS/qemu-boot.sh" "$IMAGE" "$LOG" 60
 kill -TERM $peer 2>/dev/null
 wait $peer 2>/dev/null
@@ -87,6 +95,17 @@ said "^tcpsend: 300000 bytes back, sum $sent" "the 300000 bytes did not come bac
 [ "$(grep -ac '\[e1000\] .* at .*: address ' "$LOG")" -eq 1 ] || fail "the driver was started again (it should have woken the card, not ended)"
 grep -aq 'the card would not wake' "$LOG" && fail "the card would not wake"
 said '^idle checked' "the shell did not run to the end"
+# K246: the throttling, as the driver says and as QEMU saw it written -
+# at the start and after each of the two wakes (a reset clears it).
+if [ "$ITR" = off ]; then
+    said '\[e1000\] interrupts not throttled \(e1000\.itr=off\)' "the driver did not say its interrupts are not throttled"
+else
+    interval=$((1000000000 / (ITR * 256)))
+    said "\[e1000\] interrupts throttled: at most $ITR a second \(ITR and each vector's EITR $interval\)" "the driver did not throttle its interrupts to $ITR a second"
+    [ "$(grep -ac "e1000e_irq_itr_set.*[^0-9]$interval\$" "$LOG.qemu")" -ge 3 ] || fail "QEMU did not see ITR set to $interval three times (the start and two wakes)"
+    [ "$(grep -ac "e1000e_irq_eitr_set.*[^0-9]$interval\$" "$LOG.qemu")" -ge 15 ] || fail "QEMU did not see the five EITRs set to $interval three times"
+fi
+echo "idle-test: interrupts sent $(grep -ac e1000e_irq_msix_notify_vec "$LOG.qemu"), held back by the throttling $(grep -ac e1000e_irq_postponed_by_xitr "$LOG.qemu") (QEMU's trace, e1000.itr=$ITR)"
 # What the kernel wrote again (QEMU resets the 82574L out of D3hot).
 grep -a 'MSI-X entries written again after D3hot' "$LOG" | head -2
 grep -a '\[e1000\] woken by\|\[e1000\] idle for' "$LOG"

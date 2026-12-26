@@ -843,3 +843,35 @@ fn a_card_that_wakes_as_another_is_refused() {
     sim.0.borrow_mut().eeprom = None;
     assert!(card.wake().is_err(), "no address at all");
 }
+
+#[test]
+fn interrupts_are_throttled_as_linux_does_and_by_the_option() {
+    // K246 (big-pm-1): ITR in 256 ns units, Linux's 1000000000 / (rate * 256).
+    assert_eq!(throttle_interval(0), 0, "no limit");
+    assert_eq!(throttle_interval(THROTTLE_DEFAULT), 195);
+    assert_eq!(throttle_interval(8000), 488);
+    assert_eq!(throttle_interval(1), 0xFFFF, "the register's 16 bits at most");
+    assert_eq!(throttle_interval(3_906_250), 1);
+    assert_eq!(throttle_interval(u32::MAX), 1, "never 0 (which is no limit) for a limit");
+    assert_eq!(throttle_option(""), Ok(None));
+    assert_eq!(throttle_option("e1000.itr=8000"), Ok(Some(8000)));
+    assert_eq!(throttle_option("e1000.itr=8000 e1000.itr=off"), Ok(Some(0)), "the last counts");
+    assert_eq!(throttle_option("e1000.itr=0 e1000.itr=3000"), Ok(Some(3000)));
+    assert_eq!(throttle_option("e1000.itr=4000000"), Ok(Some(0)), "past what the register can say: no limit");
+    assert_eq!(throttle_option("e1000.itr=fast"), Err("fast"));
+    assert_eq!(throttle_option("nvme.itr=5 e1000.idle=3"), Ok(None));
+
+    let sim = sim();
+    let mut card = start(&sim).unwrap();
+    assert_eq!(card.moderate(THROTTLE_DEFAULT), 195);
+    assert_eq!(sim.0.borrow().register(reg::ITR), 195);
+    assert_eq!(sim.0.borrow().register(reg::msix::eitr(0)), 0, "no EITR without MSI-X");
+    card.enable_msix(0, 1, 2);
+    card.moderate(8000);
+    let s = sim.0.borrow();
+    assert_eq!(s.register(reg::ITR), 488);
+    for entry in 0..reg::msix::ENTRIES {
+        assert_eq!(s.register(reg::msix::eitr(entry)), 488, "entry {entry}'s EITR");
+    }
+    assert_eq!(reg::msix::eitr(4), 0x00F8);
+}
