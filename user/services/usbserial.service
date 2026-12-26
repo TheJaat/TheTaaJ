@@ -7,6 +7,7 @@ when usb
 grant usbserial.link send receive
 grant usbserial.ping.rx receive
 grant log.memory read
-# The second controller's bus driver (K76): the fourth handle.
-grant usbserial.link2 send receive
+# The other controllers' bus drivers (K76): from the fourth handle, one
+# per place after the first (K76 step 2).
+each usb 2 grant usbserial.link$n send receive
 watch usbserial.ping.tx ping 200

@@ -101,11 +101,12 @@
 
 #![no_std]
 #![no_main]
+#![deny(unused_must_use)]
 
 extern crate alloc;
 
 use alloc::vec::Vec;
-use abi::{FramebufferInfo, MmioDeviceInfo, PciDeviceInfo, PowerInfo};
+use abi::{DtNodeInfo, FramebufferInfo, MmioDeviceInfo, PciDeviceInfo, PowerInfo};
 use registry::protocol::Admin;
 use taaj::rights::{DUPLICATE, READ, RECEIVE, SEND, TRANSFER, WRITE};
 use core::fmt::Write;
@@ -144,6 +145,25 @@ const RUNNABLE: &[&str] = &["hello", "peek", "term", "shell", "chooser"];
 /// then everything is at the top, as before groups).
 static SERVICES_GROUP: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 static SESSIONS_GROUP: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// The kernel's platform handle (platform-dev-1), 0 if none: for
+/// `seal_for`, wherever a service is given up on or stopped.
+static PLATFORM: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// The platform handles sealed if `service` holds init's platform handle
+/// and will not come back to seal them itself: given up on (it could not
+/// be started or started again, or kept ending), or stopped
+/// (platform-dev-1's fifth review: power seals once its asks are done;
+/// one that never gets there must not leave them open for good).
+fn seal_for(service: &Service) {
+    let platform = PLATFORM.load(core::sync::atomic::Ordering::Relaxed);
+    if platform != 0 && service.grants.iter().any(|&(handle, _)| handle == platform) {
+        match taaj::device::platform_seal(platform) {
+            Ok(()) => println!("[init] the platform handle sealed: {} will not seal it", service.name),
+            Err(error) => println!("[init] the platform handle could not be sealed ({error:?})"),
+        }
+    }
+}
 
 /// The programs init starts as sessions, not services: where a person
 /// types.
@@ -185,6 +205,31 @@ const INPUTS_MAX: usize = devices::Kind::Input.most();
 enum Device {
     Pci(PciDeviceInfo),
     Mmio(MmioDeviceInfo),
+}
+
+/// A USB (xHCI) controller in its place (K76 step 2: one per controller
+/// the device table drives): its description, its handles - registers,
+/// DMA memory - and its sticks' buffer with its physical address (K78),
+/// kept as the controller's memory is, so a restarted usb gets the same.
+#[derive(Clone, Copy)]
+struct UsbController {
+    info: PciDeviceInfo,
+    kept: [Handle; 3],
+    sticks: Option<(Handle, u64)>,
+}
+
+/// How many places `kind` has: the device table's count for it (K76
+/// step 2), for servicefile's files of places. 0 for a word no kind is.
+fn places_of(kind: &str) -> usize {
+    devices::Kind::named(kind).map_or(0, devices::Kind::most)
+}
+
+/// A name of place `number` (from 1): `before`, the place's suffix -
+/// nothing for the first, 2, 3 ... after (servicefile::suffix) - and
+/// `after`: "usb2.hid.link", "usbhid.link3". Made once per boot of init,
+/// for as long as init runs: the handles' and services' names.
+fn place_name(before: &str, number: usize, after: &str) -> &'static str {
+    alloc::format!("{before}{}{after}", servicefile::suffix(number)).leak()
 }
 
 /// A driver held back (K14): its PCI device has neither MSI-X nor MSI,
@@ -401,6 +446,12 @@ const POWER_HANDLES: usize = abi::MESSAGE_HANDLES_MAX as usize;
 /// Ticks in a second: restart windows are in seconds in the files.
 const TICKS_PER_SECOND: u64 = 100;
 
+/// How long power has, from the end of the boot, to seal the platform
+/// handles itself (once its AML has loaded and it has asked for its
+/// controllers) before init seals them (the sixth review of
+/// platform-dev-1: an AML that hangs leaves power holding them, open).
+const PLATFORM_SEAL_DEADLINE_SECONDS: u64 = 30;
+
 // init's ticks are servicefile::quick's (its pauses are in them).
 const _: () = assert!(TICKS_PER_SECOND == servicefile::quick::TICKS_PER_SECOND);
 
@@ -448,14 +499,18 @@ const WATCHED_MAX: usize = abi::WAIT_HANDLES_MAX as usize;
 /// init.power, the GPU's driver (desktop-8), the screens a display
 /// driver makes (K217), usbstorage's names (K78), power.watch (K159),
 /// pkgboot's channel while it runs (J102), /etc/init/enabled's reader
-/// while it reads (sshd-boot-1), power's profile (K246), and the
-/// requests on `carried.build-code`'s channel (k261-cargo-2).
-const WATCHED_OWN: usize = 12;
+/// while it reads (sshd-boot-1), power's profile (K246), the requests
+/// on `carried.build-code`'s channel (k261-cargo-2), and the gpio
+/// driver's and i2chid's platform.gpio and platform.i2c (platform-dev-1).
+const WATCHED_OWN: usize = 14;
 /// Each service's at most: its process, its watchdog's answers, its hold.
 const WATCHED_PER_SERVICE: usize = 3;
 // Every service init can start has a file (SERVICE_FILES): checked when
-// init is built, not found at a boot.
-const _: () = assert!(WATCHED_OWN + WATCHED_PER_SERVICE * SERVICE_FILES.len() <= WATCHED_MAX);
+// init is built, not found at a boot. A file of places is a service per
+// place (K76 step 2): usb.service one per USB controller, card.service
+// one per card, as the device table drives.
+const SERVICES_MAX: usize = SERVICE_FILES.len() + (devices::Kind::Usb.most() - 1) + (devices::Kind::Card.most() - 1);
+const _: () = assert!(WATCHED_OWN + WATCHED_PER_SERVICE * SERVICES_MAX <= WATCHED_MAX);
 
 /// How often a watched service is asked whether it is there, in ticks.
 const PING_EVERY: u64 = 100;
@@ -880,10 +935,18 @@ impl Keeper {
     /// clients are told at once nobody is there (no disk, no card, a
     /// driver given up on) must close - keeper's copy would keep it
     /// open. An init started again finds it closed too.
-    fn close_end(&self, name: &str, (a, b): (Handle, Handle), end: usize) {
+    ///
+    /// The pair comes back with the closed end 0, as `pair` gives it to
+    /// an init started again: the closed number is free, and the next
+    /// handle made may get it - a name still given the old number would
+    /// hand whoever is granted it that other object (review of
+    /// k76-devmgr-2: a missing card's or controller's place).
+    #[must_use = "the closed end's number is free: keep the pair this gives, with 0 for it"]
+    fn close_end(&self, name: &str, (a, b): (Handle, Handle), end: usize) -> (Handle, Handle) {
         let (closed, kept) = if end == 0 { (a, b) } else { (b, a) };
         let _ = taaj::close(closed);
         self.keep(name, &[end as u8 + 1], &[kept]);
+        if end == 0 { (0, b) } else { (a, 0) }
     }
 
     /// The memory kept as `name`, or a new object of `size` bytes, kept.
@@ -1341,6 +1404,63 @@ fn start_test_driver(launcher: Handle, info: &PciDeviceInfo, device: Handle, dma
     }
 }
 
+/// Starts the driver of each device-tree node a `dt` row of the device
+/// table names (platform-dev-1): the node asked of the kernel through
+/// the platform handle (abi::device::PLATFORM) by its number - the
+/// kernel takes the range and the line from its own reading of the tree
+/// and checks them - then the row's program started with the device and
+/// the node's description. A node the kernel keeps for itself (its
+/// clock, its serial port) is said and left; so is one no row names.
+fn start_dt_drivers(launcher: Handle, platform: Handle, nodes: &[(DtNodeInfo, Vec<u8>)], taken: &mut devices::Taken) {
+    for (info, compatible) in nodes {
+        let name = compatible.split(|&b| b == 0).next().and_then(|n| core::str::from_utf8(n).ok()).unwrap_or("?");
+        if info.flags & abi::DT_KERNELS != 0 {
+            println!("[init] device-tree node {} ({name}) at {:#x}: the kernel's own", info.node, info.registers);
+            continue;
+        }
+        let Some(driver) = devices::for_dt(compatible) else {
+            println!("[init] device-tree node {} ({name}) at {:#x}: no driver", info.node, info.registers);
+            continue;
+        };
+        let Some(number) = taken.take(driver.kind) else {
+            println!("[init] device-tree node {} ({name}): {} has its {} already", info.node, driver.kind.name(), driver.kind.most());
+            continue;
+        };
+        if platform == 0 {
+            taken.give_back(driver.kind);
+            println!("[init] device-tree node {} ({name}): no platform handle from the kernel", info.node);
+            continue;
+        }
+        let device = match taaj::device::platform_node(platform, info.node) {
+            Ok(device) => device,
+            Err(error) => {
+                taken.give_back(driver.kind);
+                println!("[init] device-tree node {} ({name}): the kernel refused it ({error:?})", info.node);
+                continue;
+            }
+        };
+        println!(
+            "[init] device-tree node {} ({name}) at {:#x}: {}, {} {} of {} (drivers.table)",
+            info.node,
+            info.registers,
+            driver.name,
+            driver.kind.name(),
+            number + 1,
+            driver.kind.most()
+        );
+        let Ok((info_tx, info_rx)) = taaj::channel_create() else { continue };
+        let mut description = info.to_bytes().to_vec();
+        description.extend_from_slice(compatible);
+        let _ = taaj::send(info_tx, &description, &[]);
+        if start_unwatched(launcher, driver.name, &[(device, 0), (info_rx, RECEIVE)], 0).is_err() {
+            println!("[init] {} would not start", driver.name);
+        }
+        for handle in [info_tx, info_rx, device] {
+            let _ = taaj::close(handle);
+        }
+    }
+}
+
 /// The drivers that read an `options` message (`devices::driver_options`:
 /// the command line's words for them, and the machine's SMBIOS names
 /// since dmi-quirks-1) before their description (nvme-apst-1). Another
@@ -1731,6 +1851,14 @@ fn main() -> i64 {
     let mut framebuffer = None;
     // The TPM's registers (tpmd-1), if the kernel found one.
     let mut tpm_device: Handle = 0;
+    // The kernel's platform handle (platform-dev-1, abi::device::PLATFORM):
+    // the right to ask for the firmware's devices no bus describes. Kept
+    // here for the device table's `dt` rows, and a copy for power alone
+    // (for what the AML describes); 0 if the kernel gave none.
+    let mut platform: Handle = 0;
+    // The device tree's nodes that are not virtio's (platform-dev-1):
+    // each "dtnode" message, its description and compatible bytes.
+    let mut dt_nodes: Vec<(DtNodeInfo, Vec<u8>)> = Vec::new();
     let mut fb_memory = 0;
     // The kernel's copy of the debug log, for logd (K136); 0 if none.
     let mut log_memory = 0;
@@ -1750,18 +1878,14 @@ fn main() -> i64 {
     // (K140); 0 if none.
     let mut trace_symbols = 0;
     let mut disk: Option<(Device, [Handle; 3], usize)> = None;
-    let mut card: Option<(Device, [Handle; 3], usize)> = None;
-    // A second card (K57): a second network for net.
-    let mut card2: Option<(Device, [Handle; 3], usize)> = None;
-    // A USB (xHCI) controller: its description, registers, DMA memory
-    // and interrupt.
-    let mut usb_controller: Option<(PciDeviceInfo, [Handle; 3], usize)> = None;
-    // The second one (K76), and its sticks' buffer.
-    let mut usb2_controller: Option<(PciDeviceInfo, [Handle; 3], usize)> = None;
-    let mut usb2_buffer: Option<(Handle, u64)> = None;
-    // The USB sticks' buffer, and its physical address (K78).
-    let mut usb_buffer: Option<(Handle, u64)> = None;
-    // The speakers' sound buffer (K240), likewise.
+    // The network cards, a place each (K76 step 2; a second network for
+    // net since K57): as many places as the device table drives.
+    let mut cards: Vec<Option<(Device, [Handle; 3], usize)>> = alloc::vec![None; devices::Kind::Card.most()];
+    // The USB (xHCI) controllers, a place each (K76 step 2; two since
+    // K76's usb-two-1): as many as the device table drives.
+    let mut usb_controllers: Vec<Option<UsbController>> = alloc::vec![None; devices::Kind::Usb.most()];
+    // The speakers' sound buffer (K240), the first controller's: its
+    // speakers' alone (usbaudio has one channel, to the first usb).
     let mut usb_sound: Option<(Handle, u64)> = None;
     // A virtio GPU (K123): its driver makes the screen where the
     // firmware made none.
@@ -1822,12 +1946,36 @@ fn main() -> i64 {
     // shorter message leaves them zero, none): lent to usbstorage,
     // which serves the stick bearing them as the system's disk.
     let mut boot_disk = [0u8; abi::BOOT_RECORD_SIZE];
+    // The services as init reads them (K76 step 2): each file's text for
+    // each of its places - a file of places (`instances usb`) once per
+    // place the device table has, as usb, usb2 ... - its `each` lines one
+    // per place (servicefile::places). Made once, for as long as init
+    // runs; a file that needs no change keeps its own text. A file that
+    // cannot be expanded is said so and left out, as one that cannot be
+    // read is below.
+    let service_texts: Vec<(&'static str, &'static str, &'static str)> = SERVICE_FILES
+        .iter()
+        .flat_map(|&(file, text)| match servicefile::places(file, text, places_of) {
+            Ok(all) => all
+                .into_iter()
+                .map(|(name, expanded)| {
+                    let name: &'static str = if name == file { file } else { name.leak() };
+                    let expanded: &'static str = if expanded == text { text } else { expanded.leak() };
+                    (file, name, expanded)
+                })
+                .collect::<Vec<_>>(),
+            Err(error) => {
+                println!("[init] {file}.service, line {}: {}", error.line, error.what);
+                Vec::new()
+            }
+        })
+        .collect();
     // The service files' `config-window` lines (K14, device-config-1),
     // and the windows made as their functions come: every PCI function
     // comes here once, with its device handle, driver or not.
-    let window_lines: alloc::vec::Vec<(&'static str, servicefile::config::Window<'static>)> = SERVICE_FILES
+    let window_lines: alloc::vec::Vec<(&'static str, servicefile::config::Window<'static>)> = service_texts
         .iter()
-        .filter_map(|&(name, text)| servicefile::service(name, text).ok())
+        .filter_map(|&(_, name, text)| servicefile::service(name, text).ok())
         .flat_map(|file| {
             let name = file.name;
             file.config_windows.into_iter().map(move |line| (name, line))
@@ -1908,25 +2056,21 @@ fn main() -> i64 {
                             (devices::Kind::Disk, 0) => disk = Some((Device::Pci(info), kept, 2)),
                             // Another disk: the installer's to choose (K12).
                             (devices::Kind::Disk, n) => target_disks[n - 1] = Some((name, info, kept)),
-                            (devices::Kind::Card, 0) => card = Some((Device::Pci(info), kept, 2)),
-                            (devices::Kind::Card, _) => card2 = Some((Device::Pci(info), kept, 2)),
-                            (devices::Kind::Usb, n) if n > 0 => {
-                                let key = alloc::format!("{dma_key}.sticks");
-                                usb2_buffer = device_dma_pages(&keeper, &key, handles[0], devices::USB_STICK_BUFFER_PAGES)
-                                    .map(|(memory, physical, _)| (memory, physical));
-                                usb2_controller = Some((info, kept, 2));
-                            }
-                            (devices::Kind::Usb, _) => {
+                            // A card in its place (K76 step 2).
+                            (devices::Kind::Card, n) => cards[n] = Some((Device::Pci(info), kept, 2)),
+                            (devices::Kind::Usb, n) => {
                                 // The sticks' buffer (K78): kept, as the
                                 // controller's memory is, so a restarted
-                                // usb is given the same.
+                                // usb is given the same. Each place's own.
                                 let key = alloc::format!("{dma_key}.sticks");
-                                usb_buffer = device_dma_pages(&keeper, &key, handles[0], devices::USB_STICK_BUFFER_PAGES)
+                                let sticks = device_dma_pages(&keeper, &key, handles[0], devices::USB_STICK_BUFFER_PAGES)
                                     .map(|(memory, physical, _)| (memory, physical));
-                                let key = alloc::format!("{dma_key}.sound");
-                                usb_sound = device_dma_pages(&keeper, &key, handles[0], devices::USB_SOUND_BUFFER_PAGES)
-                                    .map(|(memory, physical, _)| (memory, physical));
-                                usb_controller = Some((info, kept, 2));
+                                if n == 0 {
+                                    let key = alloc::format!("{dma_key}.sound");
+                                    usb_sound = device_dma_pages(&keeper, &key, handles[0], devices::USB_SOUND_BUFFER_PAGES)
+                                        .map(|(memory, physical, _)| (memory, physical));
+                                }
+                                usb_controllers[n] = Some(UsbController { info, kept, sticks });
                             }
                             (devices::Kind::Gpu, _) if name == "bochs" || name == "igfx" => {
                                 bochs_device = Some((info, kept, 2));
@@ -1959,6 +2103,13 @@ fn main() -> i64 {
             used = true;
         } else if (message, count) == (&b"jit"[..], 1) {
             jit = handles[0];
+            used = true;
+        } else if (message, count) == (&b"platform"[..], 1) {
+            platform = handles[0];
+            PLATFORM.store(platform, core::sync::atomic::Ordering::Relaxed);
+            used = true;
+        } else if let (Some((info, compatible)), 0) = (message.strip_prefix(b"dtnode").and_then(DtNodeInfo::from_bytes), count) {
+            dt_nodes.push((info, compatible.to_vec()));
             used = true;
         } else if message == b"trace" && (1..=2).contains(&count) {
             trace_memory = handles[0];
@@ -2017,8 +2168,7 @@ fn main() -> i64 {
                         );
                         match (driver.kind, slot) {
                             (devices::Kind::Disk, _) => disk = Some((Device::Mmio(info), kept, 2)),
-                            (devices::Kind::Card, Some(0)) => card = Some((Device::Mmio(info), kept, 2)),
-                            (devices::Kind::Card, _) => card2 = Some((Device::Mmio(info), kept, 2)),
+                            (devices::Kind::Card, Some(n)) => cards[n] = Some((Device::Mmio(info), kept, 2)),
                             (devices::Kind::Input, Some(slot)) => inputs[slot] = Some((info, kept, 2)),
                             (devices::Kind::Audio, _) => audio_device = Some((Device::Mmio(info), kept, 2)),
                             (devices::Kind::Console, _) => console_device = Some((Device::Mmio(info), kept, 2)),
@@ -2046,6 +2196,9 @@ fn main() -> i64 {
         }
     }
     let _ = taaj::close(devices);
+    // The first controller, where the system's disk and the speakers
+    // are looked for (a stick that is the disk is on any: usbstorage's).
+    let usb_controller = usb_controllers[0].map(|controller| (controller.info, controller.kept, 2));
     // The system's disk is the first found - but not a SATA controller
     // with no disk on it, when another controller has one. A PC's own
     // SATA controller is there whether anything is plugged into it or
@@ -2314,11 +2467,13 @@ fn main() -> i64 {
                         keeper.keep(kept, &[1], &[target_out]);
                         println!("[init] \"{}\" offered to ahci, for a further disk on its controller", devices::target_name(number));
                     }
-                    _ => keeper.close_end(kept, (target_in, target_out), 0),
+                    _ => {
+                        let _unused = keeper.close_end(kept, (target_in, target_out), 0);
+                    }
                 }
             }
             None => {
-                keeper.close_end(kept, (target_in, target_out), 0);
+                let _unused = keeper.close_end(kept, (target_in, target_out), 0);
             }
         }
     }
@@ -2355,6 +2510,11 @@ fn main() -> i64 {
     if let (Some((info, [device, dma, _])), false) = (test_device, recovering) {
         start_test_driver(launcher, &info, device, dma);
     }
+    // The device tree's own devices (platform-dev-1): each node a `dt`
+    // row names, as a platform device asked of the kernel by its number.
+    if !recovering {
+        start_dt_drivers(launcher, platform, &dt_nodes, &mut taken);
+    }
     // The built-in card first: the mixer's first choice when none is
     // made (hda::cards).
     match audio_device {
@@ -2373,7 +2533,8 @@ fn main() -> i64 {
                 start_mixer(launcher, audio_cards, audio_in);
             }
             Err(_) => {
-                keeper.close_end("audio.in", (audio_in, audio_out), 0);
+                // The mixer's end, and no mixer starts: granted to nobody.
+                let _unused = keeper.close_end("audio.in", (audio_in, audio_out), 0);
             }
         },
         None if usb_controller.is_some() => {
@@ -2383,7 +2544,7 @@ fn main() -> i64 {
             }
         }
         None => {
-            keeper.close_end("audio.in", (audio_in, audio_out), 0);
+            let _unused = keeper.close_end("audio.in", (audio_in, audio_out), 0);
         }
     }
     // The terminal: a serial port - keyboard and screen in one, driven
@@ -2408,9 +2569,9 @@ fn main() -> i64 {
     // windows on another ("windows"); with no window server, its far end
     // is closed, so they are told at once instead of waiting.
     let Ok((shell_keys_out, shell_keys_in)) = keeper.pair("shell.keys.out") else { return 2 };
-    let Ok((windows_out, windows_in)) = keeper.pair("windows.out") else { return 2 };
+    let Ok((windows_out, mut windows_in)) = keeper.pair("windows.out") else { return 2 };
     if serial_terminal {
-        keeper.close_end("windows.out", (windows_out, windows_in), 1);
+        (_, windows_in) = keeper.close_end("windows.out", (windows_out, windows_in), 1);
     }
     // The display's session door (K279, k279-door-1): where the log-in
     // registers a user's session (SESSION) - a name of its own,
@@ -2418,9 +2579,9 @@ fn main() -> i64 {
     // so that a program holding the machine's "windows" can no longer
     // register sessions and fill the display's SESSIONS_MAX. Closed as
     // "windows" is when there is no window server.
-    let Ok((sessions_out, sessions_in)) = keeper.pair("windows.sessions.out") else { return 2 };
+    let Ok((sessions_out, mut sessions_in)) = keeper.pair("windows.sessions.out") else { return 2 };
     if serial_terminal {
-        keeper.close_end("windows.sessions.out", (sessions_out, sessions_in), 1);
+        (_, sessions_in) = keeper.close_end("windows.sessions.out", (sessions_out, sessions_in), 1);
     }
     // The display and the keyboard driver answer no requests, so each
     // gets a channel only for the watchdog's pings (abi::PING).
@@ -2492,6 +2653,9 @@ fn main() -> i64 {
     // by keyd.service, never in the registry - and "tpm.check", served,
     // with fewer commands (MaK-WSL's 305).
     let Ok((tpm_requests_in, tpm_requests_out)) = keeper.pair("tpm.requests") else { return 2 };
+    // The gpio driver's watch requests (platform-dev-1): i2chid asks to
+    // be told when its touchpad's pin fires.
+    let Ok((gpio_pins_in, gpio_pins_out)) = keeper.pair("gpio.pins") else { return 2 };
     let Ok((tpm_check_in, tpm_check_out)) = keeper.pair("tpm.check.requests") else { return 2 };
     let bochs_handle = bochs_device.as_ref().map_or(0, |(_, [device, _, _], _)| *device);
     // "init.power" (K28): switching off and resetting, asked - and, if
@@ -2503,6 +2667,14 @@ fn main() -> i64 {
     // events from then on. Only WATCH is taken here: switching off stays
     // init.power's, the shell's alone.
     let Ok((watch_in, watch_out)) = keeper.pair("watch.in") else { return 2 };
+    // The platform devices' askers (platform-dev-1): the gpio driver's
+    // "platform.gpio" and i2chid's "platform.i2c", granted by their own
+    // service files alone and never in the registry. Each request is
+    // passed on to power with its asker written here, from the channel -
+    // power tells each its own controllers. power.watch, which any
+    // program may be given, passes none (the review of platform-dev-1).
+    let Ok((platform_gpio_in, platform_gpio_out)) = keeper.pair("platform.gpio.in") else { return 2 };
+    let Ok((platform_i2c_in, platform_i2c_out)) = keeper.pair("platform.i2c.in") else { return 2 };
     // The settings' two channels (K150): to read and watch, and to change
     // too; and the audit log's (K113): records in, and reading them.
     let Ok((settings_in, settings_out)) = keeper.pair("settings.in") else { return 2 };
@@ -2595,43 +2767,55 @@ fn main() -> i64 {
     let Ok((disk_info_tx, disk_info_rx)) = keeper.pair("disk.info.tx") else { return 2 };
     // Two request channels: reads and writes for fs, which owns what is
     // on the disk; reads only for the shell, which may look.
-    let Ok((disk_in, disk_out)) = keeper.pair("disk.in") else { return 2 };
-    let Ok((disk_look_in, disk_look_out)) = keeper.pair("disk.look.in") else { return 2 };
+    let Ok((mut disk_in, disk_out)) = keeper.pair("disk.in") else { return 2 };
+    let Ok((mut disk_look_in, disk_look_out)) = keeper.pair("disk.look.in") else { return 2 };
     // No other disk, and a USB controller: usbstorage serves the disk's
     // channels - from the first stick plugged in, if there is one.
     let usb_disk = disk.is_none() && usb_controller.is_some();
     if disk.is_none() && !usb_disk {
         // No disk: no one will ever answer, so say so at once - a
         // client's send fails with PeerClosed instead of waiting forever.
-        keeper.close_end("disk.in", (disk_in, disk_out), 0);
-        keeper.close_end("disk.look.in", (disk_look_in, disk_look_out), 0);
+        (disk_in, _) = keeper.close_end("disk.in", (disk_in, disk_out), 0);
+        (disk_look_in, _) = keeper.close_end("disk.look.in", (disk_look_in, disk_look_out), 0);
     }
     let [disk_device, disk_dma, _] = disk.map_or([0; 3], |(_, handles, _)| handles);
-    // The network card's, likewise: its description for each new
-    // driver, and one channel of requests - whole frames, for whoever
-    // is given it.
-    let Ok((card_info_tx, card_info_rx)) = keeper.pair("card.info.tx") else { return 2 };
-    let Ok((card_in, card_out)) = keeper.pair("card.in") else { return 2 };
-    if card.is_none() {
-        keeper.close_end("card.in", (card_in, card_out), 0);
+    // The handles of devices' places (K76 step 2), by name as the
+    // service files say them: each place's own - "card.in", "card2.in",
+    // "usb3.hid.link", "usbhid.link3" - made below for as many places as
+    // the device table has, beside the fixed ones (`named`).
+    let mut placed: Vec<(&'static str, Handle)> = Vec::new();
+    // Each network card's, a place each (K57's second; K76 step 2):
+    // its description for each new driver, and one channel of requests -
+    // whole frames, for whoever is given it. With no card in a place its
+    // requests' channel is closed, and a client is told at once.
+    let mut card_info_txs: Vec<Handle> = Vec::new();
+    for (index, card) in cards.iter().enumerate() {
+        let number = index + 1;
+        let Ok((info_tx, info_rx)) = keeper.pair(place_name("card", number, ".info.tx")) else { return 2 };
+        let requests = place_name("card", number, ".in");
+        let Ok((mut card_in, card_out)) = keeper.pair(requests) else { return 2 };
+        if card.is_none() {
+            (card_in, _) = keeper.close_end(requests, (card_in, card_out), 0);
+        }
+        let [device, dma, _] = card.map_or([0; 3], |(_, handles, _)| handles);
+        placed.extend([
+            (place_name("card", number, ".device"), device),
+            (place_name("card", number, ".dma"), dma),
+            (place_name("card", number, ".info.rx"), info_rx),
+            (requests, card_in),
+            (place_name("card", number, ".out"), card_out),
+        ]);
+        card_info_txs.push(info_tx);
     }
-    let [card_device, card_dma, _] = card.map_or([0; 3], |(_, handles, _)| handles);
-    // The second card's (K57), the same way.
-    let Ok((card2_info_tx, card2_info_rx)) = keeper.pair("card2.info.tx") else { return 2 };
-    let Ok((card2_in, card2_out)) = keeper.pair("card2.in") else { return 2 };
-    if card2.is_none() {
-        keeper.close_end("card2.in", (card2_in, card2_out), 0);
-    }
-    let [card2_device, card2_dma, _] = card2.map_or([0; 3], |(_, handles, _)| handles);
     // The virtio console's (K280): its description for each new driver
     // (after a resume too), and the channel logd writes the log on -
     // vconsole says "ready" on it first. With no console, vconsole's end
     // is closed: logd finds the channel's far end gone, and never takes
     // the console from the kernel.
     let Ok((vconsole_info_tx, vconsole_info_rx)) = keeper.pair("vconsole.info.tx") else { return 2 };
-    let Ok((vconsole_writes_tx, vconsole_writes_rx)) = keeper.pair("vconsole.writes") else { return 2 };
+    let Ok((vconsole_writes_tx, mut vconsole_writes_rx)) = keeper.pair("vconsole.writes") else { return 2 };
     if console_device.is_none() {
-        keeper.close_end("vconsole.writes", (vconsole_writes_tx, vconsole_writes_rx), 1);
+        (_, vconsole_writes_rx) = keeper.close_end("vconsole.writes", (vconsole_writes_tx, vconsole_writes_rx), 1);
     }
     let [vconsole_device, vconsole_dma, _] = console_device.as_ref().map_or([0; 3], |(_, handles, _)| *handles);
     // The network service: its requests, and its channel to the
@@ -2648,48 +2832,80 @@ fn main() -> i64 {
     // stays here, and nobody is given a copy - and its description.
     let Ok((power_asked, power_ask)) = keeper.pair("power.asked") else { return 2 };
     let Ok((power_info_tx, power_info_rx)) = keeper.pair("power.info.tx") else { return 2 };
-    // usb's: the controller's description for each new driver, and the
-    // watchdog's pings (it answers no requests).
-    let Ok((usb_info_tx, usb_info_rx)) = keeper.pair("usb.info.tx") else { return 2 };
-    let Ok((usb_ping_tx, usb_ping_rx)) = keeper.pair("usb.ping.tx") else { return 2 };
-    // Between usb, the bus driver, and its class drivers (K78): a
-    // channel each, both ends kept here, so that either side started
-    // again finds the same channel.
-    let Ok((usb_hid_link, usbhid_link)) = keeper.pair("usb.hid.link") else { return 2 };
-    let Ok((usb_storage_link, usbstorage_link)) = keeper.pair("usb.storage.link") else { return 2 };
-    // The second controller's usb, and its channels to the same class
-    // drivers (K76). With no second controller the ends that would be its
-    // are closed, so that a class driver's Hello tells it so at once.
-    let Ok((usb2_info_tx, usb2_info_rx)) = keeper.pair("usb2.info.tx") else { return 2 };
-    let Ok((usb2_ping_tx, usb2_ping_rx)) = keeper.pair("usb2.ping.tx") else { return 2 };
-    let Ok((usb2_hid_link, usbhid_link2)) = keeper.pair("usb2.hid.link") else { return 2 };
-    let Ok((usb2_storage_link, usbstorage_link2)) = keeper.pair("usb2.storage.link") else { return 2 };
-    let Ok((usb2_serial_link, usbserial_link2)) = keeper.pair("usb2.serial.link") else { return 2 };
-    let Ok((usb2_net_link, usbnet_link2)) = keeper.pair("usb2.net.link") else { return 2 };
-    // power's selective suspend policy to the second controller's usb too
-    // (k83-usb-two-1; until then it reached the first only, usb-two-1's
-    // note): power sends on its handle 5, usb2 receives as usb does.
-    let Ok((usb2_power_tx, usb2_power_rx)) = keeper.pair("usb2.power.tx") else { return 2 };
-    if usb2_controller.is_none() {
-        // usb2's end (the pair's second, end 1) closed, power's kept: its
-        // sends fail, and are tried again each minute, as for a bus that
-        // has gone. In `pair`'s order, so that an init started again gets
-        // them back the same way round (`pair` returns (tx, 0)).
-        keeper.close_end("usb2.power.tx", (usb2_power_tx, usb2_power_rx), 1);
-        keeper.close_end("usb2.net.link", (usb2_net_link, usbnet_link2), 0);
-        keeper.close_end("usb2.serial.link", (usb2_serial_link, usbserial_link2), 0);
-        keeper.close_end("usb2.hid.link", (usb2_hid_link, usbhid_link2), 0);
-        keeper.close_end("usb2.storage.link", (usb2_storage_link, usbstorage_link2), 0);
+    // Each USB controller's usb, a place each (K76; K76 step 2 as many as
+    // the device table drives): the controller's description for each
+    // new driver, the watchdog's pings (it answers no requests), and
+    // between it and each class driver (K78) a channel - both ends kept
+    // here, so that either side started again finds the same channel.
+    // usbnet's end of its channel goes in the description message; and
+    // power's selective suspend policy (usb-suspend-1, k83-usb-two-1)
+    // comes on a channel of its own to each. The speakers' channel
+    // (K240) is made for each place - usb.service grants it alike - but
+    // only the first's reaches usbaudio, as only the first has a sound
+    // buffer: the others' far end is closed.
+    //
+    // With no controller in a place after the first, the class drivers'
+    // ends are closed, so that a class driver's Hello tells it so at
+    // once; power's is kept, its sends failing and tried each minute as
+    // for a bus that has gone. In `pair`'s order, so that an init
+    // started again gets them back the same way round.
+    // (Names as the first two had: usb.hid.link, usbhid.link; usb2.hid.link,
+    // usbhid.link2.)
+    let mut usb_infos: Vec<(Handle, Handle)> = Vec::new();
+    for (index, controller) in usb_controllers.iter().enumerate() {
+        let number = index + 1;
+        let Ok((info_tx, info_rx)) = keeper.pair(place_name("usb", number, ".info.tx")) else { return 2 };
+        let Ok((ping_tx, ping_rx)) = keeper.pair(place_name("usb", number, ".ping.tx")) else { return 2 };
+        placed.extend([
+            (place_name("usb", number, ".device"), controller.map_or(0, |c| c.kept[0])),
+            (place_name("usb", number, ".dma"), controller.map_or(0, |c| c.kept[1])),
+            (place_name("usb", number, ".info.rx"), info_rx),
+            (place_name("usb", number, ".ping.rx"), ping_rx),
+            (place_name("usb", number, ".ping.tx"), ping_tx),
+        ]);
+        let gone = controller.is_none() && index > 0;
+        // Each link's name after "usb2.", the class driver's end's name
+        // before the place's suffix, and the end closed where there is no
+        // controller: usb's (the pair's first, 0) for a class driver's,
+        // so that its Hello fails; for power's, usb's too - there the
+        // pair's second (power sends on the first).
+        let mut net = 0;
+        for (link, theirs, closed) in [
+            ("hid.link", "usbhid.link", 0),
+            ("storage.link", "usbstorage.link", 0),
+            ("serial.link", "usbserial.link", 0),
+            ("net.link", "usbnet.link", 0),
+            ("audio.link", "usbaudio.link", 0),
+            ("power.tx", "", 1),
+        ] {
+            let key = place_name("usb", number, &alloc::format!(".{link}"));
+            let Ok((mut first, mut second)) = keeper.pair(key) else { return 2 };
+            if gone {
+                (first, second) = keeper.close_end(key, (first, second), closed);
+            } else if link == "audio.link" && index > 0 {
+                // A speaker's far end past the first place: nobody's.
+                (first, second) = keeper.close_end(key, (first, second), 1);
+            }
+            match link {
+                // power's end is the pair's first, sending; usb's the second.
+                "power.tx" => placed.extend([(key, first), (place_name("usb", number, ".power.rx"), second)]),
+                // usbnet's: usb's end goes in the description message.
+                "net.link" => {
+                    net = first;
+                    placed.push((place_name(theirs, number, ""), second));
+                }
+                _ => placed.extend([(key, first), (place_name(theirs, number, ""), second)]),
+            }
+        }
+        usb_infos.push((info_tx, net));
     }
-    let [usb2_device, usb2_dma, _] = usb2_controller.map_or([0; 3], |(_, handles, _)| handles);
     let Ok((usbhid_ping_tx, usbhid_ping_rx)) = keeper.pair("usbhid.ping.tx") else { return 2 };
     let Ok((usbstorage_ping_tx, usbstorage_ping_rx)) = keeper.pair("usbstorage.ping.tx") else { return 2 };
-    // And usbserial, the serial adapters' driver (usbserial-1).
-    let Ok((usb_serial_link, usbserial_link)) = keeper.pair("usb.serial.link") else { return 2 };
+    // And usbserial, the serial adapters' driver (usbserial-1): its links
+    // to each usb are above, a place's each.
     let Ok((usbserial_ping_tx, usbserial_ping_rx)) = keeper.pair("usbserial.ping.tx") else { return 2 };
-    // And usbnet, the network adapters' driver (usbnet-1): its link to
-    // usb, its pings, and its requests - served as "nic.usb".
-    let Ok((usb_net_link, usbnet_link)) = keeper.pair("usb.net.link") else { return 2 };
+    // And usbnet, the network adapters' driver (usbnet-1): its links to
+    // each usb (above), its pings, and its requests - served as "nic.usb".
     // And to usbbt, the Bluetooth radios' driver (K219): usb's end, like
     // usbnet's, goes in usb's description message.
     let Ok((usb_bt_link, usbbt_link)) = keeper.pair("usb.bt.link") else { return 2 };
@@ -2713,9 +2929,6 @@ fn main() -> i64 {
     let Ok((bluetooth_audio_in, bluetooth_audio_out)) = keeper.pair("bluetooth.audio.in") else { return 2 };
     let Ok((usbnet_ping_tx, usbnet_ping_rx)) = keeper.pair("usbnet.ping.tx") else { return 2 };
     let Ok((usbnet_in, usbnet_out)) = keeper.pair("usbnet.in") else { return 2 };
-    // power's selective suspend policy to usb, the bus (usb-suspend-1):
-    // power sends, usb receives; both ends kept, so either restarts.
-    let Ok((usb_power_tx, usb_power_rx)) = keeper.pair("usb.power.tx") else { return 2 };
     // power's profile to init (device-idle-2's other half): one byte, the
     // profile's number, whenever it changes - turned here into the disk
     // drivers' `options`. power sends; init keeps the receiving end, so
@@ -2725,9 +2938,7 @@ fn main() -> i64 {
     // only init registers names, so the driver asks here, and may name
     // only usb.disk ... usb.disk.7 and their .look.
     let Ok((usbstorage_names_tx, usbstorage_names_rx)) = keeper.pair("usbstorage.names.tx") else { return 2 };
-    let Ok((usb_audio_link, usbaudio_link)) = keeper.pair("usb.audio.link") else { return 2 };
     let Ok((usbaudio_ping_tx, usbaudio_ping_rx)) = keeper.pair("usbaudio.ping.tx") else { return 2 };
-    let [usb_device, usb_dma, _] = usb_controller.map_or([0; 3], |(_, handles, _)| handles);
     // The registry's: one channel for what init tells it, and one per
     // client for what that client asks (each service that `uses` names
     // gets one, below). init keeps both ends of each, as it does of
@@ -2758,7 +2969,7 @@ fn main() -> i64 {
     // Should a copy fail, the narrower handle stands in, never this one.
     let system_look = taaj::duplicate(system, abi::rights::ALL & !abi::rights::DEBUG).unwrap_or(system);
     let system_debug = taaj::duplicate(system, abi::rights::ALL).unwrap_or(system_look);
-    let named: [(&str, Handle); 220] = [
+    let named: [(&str, Handle); 185] = [
         ("interrupt", interrupt),
         ("input.first", input_first),
         ("input.second", input_second),
@@ -2775,6 +2986,8 @@ fn main() -> i64 {
         ("services.out", services_out),
         ("off.out", off_out),
         ("watch.out", watch_out),
+        ("platform.gpio.out", platform_gpio_out),
+        ("platform.i2c.out", platform_i2c_out),
         ("settings.in", settings_in),
         ("settings.out", settings_out),
         ("settings.change.in", settings_change_in),
@@ -2852,16 +3065,6 @@ fn main() -> i64 {
         ("vconsole.info.rx", vconsole_info_rx),
         ("vconsole.writes.rx", vconsole_writes_rx),
         ("vconsole.writes.tx", vconsole_writes_tx),
-        ("card.device", card_device),
-        ("card.dma", card_dma),
-        ("card.info.rx", card_info_rx),
-        ("card.in", card_in),
-        ("card.out", card_out),
-        ("card2.device", card2_device),
-        ("card2.dma", card2_dma),
-        ("card2.info.rx", card2_info_rx),
-        ("card2.in", card2_in),
-        ("card2.out", card2_out),
         ("net.in", net_in),
         ("net.out", net_out),
         ("net.admin.in", net_admin_in),
@@ -2882,31 +3085,6 @@ fn main() -> i64 {
         ("power.asked", power_asked),
         ("power.info.rx", power_info_rx),
         ("power.profile", power_profile_tx),
-        ("usb.device", usb_device),
-        ("usb.dma", usb_dma),
-        ("usb.info.rx", usb_info_rx),
-        ("usb.ping.rx", usb_ping_rx),
-        ("usb.ping.tx", usb_ping_tx),
-        ("usb.hid.link", usb_hid_link),
-        ("usb.storage.link", usb_storage_link),
-        ("usb2.device", usb2_device),
-        ("usb2.dma", usb2_dma),
-        ("usb2.info.rx", usb2_info_rx),
-        ("usb2.ping.rx", usb2_ping_rx),
-        ("usb2.ping.tx", usb2_ping_tx),
-        ("usb2.hid.link", usb2_hid_link),
-        ("usb2.storage.link", usb2_storage_link),
-        ("usb2.serial.link", usb2_serial_link),
-        ("usb2.power.rx", usb2_power_rx),
-        ("usb2.power.tx", usb2_power_tx),
-        ("usbserial.link2", usbserial_link2),
-        ("usbnet.link2", usbnet_link2),
-        ("usbhid.link2", usbhid_link2),
-        ("usbstorage.link2", usbstorage_link2),
-        ("usb.serial.link", usb_serial_link),
-        ("usb.power.rx", usb_power_rx),
-        ("usb.power.tx", usb_power_tx),
-        ("usbnet.link", usbnet_link),
         ("usbnet.ping.rx", usbnet_ping_rx),
         ("usbnet.ping.tx", usbnet_ping_tx),
         ("usbnet.in", usbnet_in),
@@ -2928,21 +3106,16 @@ fn main() -> i64 {
         ("bluetooth.audio.in", bluetooth_audio_in),
         ("bluetooth.audio.out", bluetooth_audio_out),
         ("usbnet.out", usbnet_out),
-        ("usbserial.link", usbserial_link),
         ("usbserial.ping.rx", usbserial_ping_rx),
         ("usbserial.ping.tx", usbserial_ping_tx),
-        ("usbhid.link", usbhid_link),
         ("usbhid.ping.rx", usbhid_ping_rx),
         ("usbhid.ping.tx", usbhid_ping_tx),
-        ("usbstorage.link", usbstorage_link),
         ("usbstorage.ping.rx", usbstorage_ping_rx),
         ("usbstorage.ping.tx", usbstorage_ping_tx),
         ("usbstorage.boot", usbstorage_boot),
         ("usbstorage.names", usbstorage_names_tx),
         // USB speakers (K240): usb's channel to usbaudio, and the
         // mixer's card when usbaudio is it.
-        ("usb.audio.link", usb_audio_link),
-        ("usbaudio.link", usbaudio_link),
         ("usbaudio.ping.rx", usbaudio_ping_rx),
         ("usbaudio.ping.tx", usbaudio_ping_tx),
         ("usbaudio.card", usbaudio_card),
@@ -2968,6 +3141,8 @@ fn main() -> i64 {
         ("tpm.device", tpm_device),
         ("tpm.requests.in", tpm_requests_in),
         ("tpm.requests.out", tpm_requests_out),
+        ("gpio.pins.in", gpio_pins_in),
+        ("gpio.pins.out", gpio_pins_out),
         ("tpm.check.requests.in", tpm_check_in),
         ("tpm.check.requests.out", tpm_check_out),
         // Tracing's rings (K139) and the kernel's symbols (K140).
@@ -2977,6 +3152,9 @@ fn main() -> i64 {
         ("linker", linker),
         // The jit handle (jit-1): served, for `uses jit` only.
         ("jit", jit),
+        // The platform handle (platform-dev-1): power's alone, besides
+        // init's own.
+        ("platform", platform),
         ("proc.in", proc_in),
         ("proc.out", proc_out),
         ("packages.in", packages_in),
@@ -3015,7 +3193,7 @@ fn main() -> i64 {
     let fb_memory_now = core::cell::Cell::new(fb_memory);
     let handle = |name: &str| match name {
         "fb.memory" => Some(fb_memory_now.get()),
-        _ => named.iter().find(|(n, _)| *n == name).map(|&(_, handle)| handle),
+        _ => named.iter().chain(&placed).find(|(n, _)| *n == name).map(|&(_, handle)| handle),
     };
     // A Bluetooth headset's card (K240): btd serves its headsets as
     // "bluetooth.audio" (K219's k219-a2dp-1), on the requests channel
@@ -3045,14 +3223,15 @@ fn main() -> i64 {
     // Which program drives the network card: the virtio one, the Intel
     // one, the I219's (K5: Intel's chipset Ethernet) or the Realtek one
     // (K6). All speak abi::nic, on the same channel.
-    let driver_of = |card: &Option<(Device, [Handle; 3], usize)>| match card {
+    let driver_of = |card: &Option<(Device, [Handle; 3], usize)>| -> &'static str { match card {
         Some((Device::Pci(info), _, _)) if e1000::model(info.vendor_id, info.device_id).is_some() => "e1000",
         Some((Device::Pci(info), _, _)) if e1000::pch::i219(info.vendor_id, info.device_id).is_some() => "i219",
         Some((Device::Pci(info), _, _)) if rtl8168::is_rtl8168(info.vendor_id, info.device_id) => "rtl8168",
         _ => "nic",
-    };
-    let card_driver = driver_of(&card);
-    let card2_driver = driver_of(&card2);
+    } };
+    // Each place's (K76 step 2): `$card` is the first's, `$card2` the
+    // second's ... in card.service, a file of places.
+    let card_drivers: Vec<&'static str> = cards.iter().map(driver_of).collect();
 
     // What holds on this machine: what the files' `when`, `unless`, `if`
     // and `start ... if` lines ask (servicefile::FACTS).
@@ -3073,18 +3252,21 @@ fn main() -> i64 {
         "terminal" => has_terminal,
         "disk" => disk.is_some(),
         "usb-disk" => usb_disk,
+        // The first place of each (K76 step 2), and with them each
+        // other place: `usb2`, `usb3`, `card2` (below).
         "usb" => usb_controller.is_some(),
-        "usb2" => usb2_controller.is_some(),
-        "card" => card.is_some(),
-        "card2" => card2.is_some(),
+        "card" => cards[0].is_some(),
         "inputs" => has_inputs,
         "i2c" => !i2c_controllers.is_empty(),
         "ps2" => PS2_KEYBOARD,
         "power" => power.is_some(),
+        // Its firmware is ACPI's (platform-dev-1): power runs the AML.
+        "acpi" => power.is_some_and(|(info, _, _)| info.kind == abi::power::ACPI),
         "log" => log_memory != 0,
         "vconsole" => console_device.is_some(),
         "linker" => linker != 0,
         "jit" => jit != 0,
+        "platform" => platform != 0,
         "screen-text" => screen_text != 0,
         "recovery" => recovery,
         // The simulated Wi-Fi card and its access point (k218-sim-1):
@@ -3093,7 +3275,12 @@ fn main() -> i64 {
         // A simulated Bluetooth radio in usbbt's place (bt-sim-1): a
         // test's word on the kernel's command line, never a default.
         "btsim" => line.split(' ').any(|word| word == "btsim"),
-        _ => false,
+        // A device in a place after the first (K76 step 2).
+        fact => match servicefile::place_fact(fact) {
+            Some(("usb", number)) => usb_controllers.get(number - 1).is_some_and(Option::is_some),
+            Some(("card", number)) => cards.get(number - 1).is_some_and(Option::is_some),
+            _ => false,
+        },
     };
 
     // The services, from their files, in init.conf's order. A file that
@@ -3120,16 +3307,23 @@ fn main() -> i64 {
             .and_then(|&(_, text)| servicefile::service("net", text).ok())
             .is_some_and(|file| file.runs(holds));
     if !net_runs {
-        keeper.close_end("net.in", (net_in, net_out), 0);
-        keeper.close_end("net.admin.in", (net_admin_in, net_admin_out), 0);
-        keeper.close_end("net.ssh.in", (net_ssh_in, net_ssh_out), 0);
+        // The reading ends are net's alone, and net will not run: no
+        // service is granted the numbers closed here.
+        let _unused = keeper.close_end("net.in", (net_in, net_out), 0);
+        let _unused = keeper.close_end("net.admin.in", (net_admin_in, net_admin_out), 0);
+        let _unused = keeper.close_end("net.ssh.in", (net_ssh_in, net_ssh_out), 0);
     }
     let mut services: alloc::vec::Vec<Service> = alloc::vec::Vec::new();
-    for name in conf.order(holds) {
-        let Some(&(_, text)) = SERVICE_FILES.iter().find(|(file, _)| *file == name) else {
-            println!("[init] init.conf starts {name}, and there is no {name}.service");
-            continue;
-        };
+    // Each file's services, in init.conf's order: a file of places once
+    // per place, in the places' order (K76 step 2).
+    let mut starting: Vec<(&'static str, &'static str)> = Vec::new();
+    for file in conf.order(holds) {
+        if !SERVICE_FILES.iter().any(|(name, _)| *name == file) {
+            println!("[init] init.conf starts {file}, and there is no {file}.service");
+        }
+        starting.extend(service_texts.iter().filter(|(of, _, _)| *of == file).map(|&(_, name, text)| (name, text)));
+    }
+    for (name, text) in starting {
         let file = match servicefile::service(name, text) {
             Ok(file) => file,
             Err(error) => {
@@ -3139,9 +3333,12 @@ fn main() -> i64 {
         };
         let program = match file.program {
             "$disk" => disk_driver,
-            "$card" => card_driver,
-            "$card2" => card2_driver,
-            program => program,
+            "$card" => card_drivers[0],
+            // A card's in a place after the first: `$card2` ...
+            program => match program.strip_prefix('$').and_then(servicefile::place_fact) {
+                Some(("card", number)) => card_drivers.get(number - 1).copied().unwrap_or("nic"),
+                _ => program,
+            },
         };
         let present = file.runs(holds);
         // Its channel to the registry, if it asks for names. Not for
@@ -3558,81 +3755,59 @@ fn main() -> i64 {
         // a copy of the memory, its physical address after the
         // description - and the speakers' sound buffer's after that,
         // for usbaudio (K240), when there are both.
-        if let (Some((info, _, _)), "usb") = (usb_controller, service.name) {
-            let mut message = [0u8; PciDeviceInfo::SIZE + 16];
-            message[..PciDeviceInfo::SIZE].copy_from_slice(&info.to_bytes());
-            let mut copies = [0u64; 4];
-            let mut count = 0;
-            // The buffers first: the sticks', then the sound's (K240) when
-            // there are both - each its physical address after the
-            // description, in that order (night-b17's merge).
-            for (memory, physical) in [usb_buffer, usb_sound.filter(|_| usb_buffer.is_some())].into_iter().flatten() {
-                let at = PciDeviceInfo::SIZE + 8 * count;
-                message[at..at + 8].copy_from_slice(&physical.to_le_bytes());
-                match taaj::duplicate(memory, READ | WRITE | DUPLICATE | TRANSFER) {
-                    Ok(copy) => {
-                        copies[count] = copy;
-                        count += 1;
-                    }
-                    Err(error) => {
-                        for &copy in &copies[..count] {
-                            let _ = taaj::close(copy);
+        if let Some(("usb", number)) = service.file.place {
+            if let (Some(Some(controller)), Some(&(info_tx, net_link))) = (usb_controllers.get(number - 1), usb_infos.get(number - 1)) {
+                let first = number == 1;
+                let mut message = [0u8; PciDeviceInfo::SIZE + 16];
+                message[..PciDeviceInfo::SIZE].copy_from_slice(&controller.info.to_bytes());
+                let mut copies = [0u64; 4];
+                let mut count = 0;
+                // The buffers first: the sticks', then the sound's (K240,
+                // the first controller's alone) when there are both - each
+                // its physical address after the description, in that
+                // order (night-b17's merge).
+                for (memory, physical) in [controller.sticks, usb_sound.filter(|_| first && controller.sticks.is_some())].into_iter().flatten() {
+                    let at = PciDeviceInfo::SIZE + 8 * count;
+                    message[at..at + 8].copy_from_slice(&physical.to_le_bytes());
+                    match taaj::duplicate(memory, READ | WRITE | DUPLICATE | TRANSFER) {
+                        Ok(copy) => {
+                            copies[count] = copy;
+                            count += 1;
                         }
-                        return Err(error);
-                    }
-                }
-            }
-            let length = PciDeviceInfo::SIZE + 8 * count;
-            // And its ends of usbnet's channel (usbnet-1) and usbbt's
-            // (K219), in that order, after the buffers: these come here,
-            // not as startup handles (usb's comment says how they began).
-            for link in [usb_net_link, usb_bt_link] {
-                match taaj::duplicate(link, SEND | RECEIVE | TRANSFER) {
-                    Ok(copy) => {
-                        copies[count] = copy;
-                        count += 1;
-                    }
-                    Err(error) => {
-                        for &copy in &copies[..count] {
-                            let _ = taaj::close(copy);
-                        }
-                        return Err(error);
-                    }
-                }
-            }
-            if let Err(error) = taaj::send(usb_info_tx, &message[..length], &copies[..count]) {
-                for &copy in &copies[..count] {
-                    let _ = taaj::close(copy);
-                }
-                return Err(error);
-            }
-        }
-        // The second controller's usb (K76): its sticks' buffer and its
-        // channel to usbnet - no sound buffer, no radios.
-        if let (Some((info, _, _)), "usb2") = (usb2_controller, service.name) {
-            let mut message = [0u8; PciDeviceInfo::SIZE + 8];
-            message[..PciDeviceInfo::SIZE].copy_from_slice(&info.to_bytes());
-            let (mut copies, mut given, mut length) = ([0; 2], 0, PciDeviceInfo::SIZE);
-            let mut sent = Ok(());
-            let buffer = usb2_buffer.map(|(memory, physical)| (memory, physical, READ | WRITE | DUPLICATE | TRANSFER));
-            for (handle, physical, rights) in buffer.into_iter().chain([(usb2_net_link, 0, SEND | RECEIVE | TRANSFER)]) {
-                match taaj::duplicate(handle, rights) {
-                    Ok(copy) => {
-                        (copies[given], given) = (copy, given + 1);
-                        if physical != 0 {
-                            message[length..length + 8].copy_from_slice(&physical.to_le_bytes());
-                            length += 8;
+                        Err(error) => {
+                            for &copy in &copies[..count] {
+                                let _ = taaj::close(copy);
+                            }
+                            return Err(error);
                         }
                     }
-                    Err(error) => sent = Err(error),
                 }
-            }
-            sent = sent.and_then(|()| taaj::send(usb2_info_tx, &message[..length], &copies[..given]));
-            if let Err(error) = sent {
-                for &copy in &copies[..given] {
-                    let _ = taaj::close(copy);
+                let length = PciDeviceInfo::SIZE + 8 * count;
+                // And its ends of usbnet's channel (usbnet-1) and - the
+                // first's alone - usbbt's (K219), in that order, after the
+                // buffers: these come here, not as startup handles (usb's
+                // comment says how they began).
+                let links = if first { &[net_link, usb_bt_link][..] } else { &[net_link][..] };
+                for &link in links {
+                    match taaj::duplicate(link, SEND | RECEIVE | TRANSFER) {
+                        Ok(copy) => {
+                            copies[count] = copy;
+                            count += 1;
+                        }
+                        Err(error) => {
+                            for &copy in &copies[..count] {
+                                let _ = taaj::close(copy);
+                            }
+                            return Err(error);
+                        }
+                    }
                 }
-                return Err(error);
+                if let Err(error) = taaj::send(info_tx, &message[..length], &copies[..count]) {
+                    for &copy in &copies[..count] {
+                        let _ = taaj::close(copy);
+                    }
+                    return Err(error);
+                }
             }
         }
         // And each new console driver (K280), after a resume too.
@@ -3642,12 +3817,13 @@ fn main() -> i64 {
                 Device::Mmio(info) => taaj::send(vconsole_info_tx, &info.to_bytes(), &[])?,
             }
         }
-        // And each new network card's driver - the second card's too.
-        for (card, is_it, tx, driver) in [(card, service.name == card_driver, card_info_tx, card_driver), (card2, service.name == "card2", card2_info_tx, card2_driver)] {
-            if let (Some((info, _, _)), true) = (card, is_it) {
+        // And each new network card's driver, its place's card (K76 step 2).
+        if let Some(("card", number)) = service.file.place {
+            if let (Some(Some((info, _, _))), Some(&tx)) = (cards.get(number - 1), card_info_txs.get(number - 1)) {
                 // Its options first, at every start (K228 step 4:
-                // `nic.queues=N`); only to a driver that reads them.
-                send_options(tx, driver, command_words, machine, 0);
+                // `nic.queues=N`); only to a driver that reads them - its
+                // place's driver (stack-night-2: K76 step 2's places).
+                send_options(tx, card_drivers.get(number - 1).copied().unwrap_or(""), command_words, machine, 0);
                 match info {
                     Device::Pci(info) => taaj::send(tx, &info.to_bytes(), &[])?,
                     Device::Mmio(info) => taaj::send(tx, &info.to_bytes(), &[])?,
@@ -3678,13 +3854,16 @@ fn main() -> i64 {
     if let (Some((info, device, pin)), false) = (gpu_pin, recovering) {
         routes.held.push_back(Held { driver: HeldDriver::RouteOnly("gpu"), info, device, pin, root: None });
     }
-    for (name, held) in [
-        (disk_driver, pci_of(disk)),
-        (card_driver, pci_of(card)),
-        ("card2", pci_of(card2)),
-        ("usb", usb_controller.map(|(info, [handle, ..], _)| (info, handle))),
-        ("usb2", usb2_controller.map(|(info, [handle, ..], _)| (info, handle))),
-    ] {
+    // Each device's service by its name: a card's in the first place by
+    // its program's (as `$card` is named), the others by their places'.
+    let mut pinned: Vec<(&'static str, Option<(PciDeviceInfo, Handle)>)> = alloc::vec![(disk_driver, pci_of(disk))];
+    for (index, card) in cards.iter().enumerate() {
+        pinned.push((if index == 0 { card_drivers[0] } else { place_name("card", index + 1, "") }, pci_of(*card)));
+    }
+    for (index, controller) in usb_controllers.iter().enumerate() {
+        pinned.push((place_name("usb", index + 1, ""), controller.map(|c| (c.info, c.kept[0]))));
+    }
+    for (name, held) in pinned {
         let Some((info, device)) = held.filter(|_| !recovering) else { continue };
         if let Some(pin) = taaj::device::wired_only_pin(device) {
             routes.held.push_back(Held { driver: HeldDriver::Service(name), info, device, pin, root: None });
@@ -3700,6 +3879,7 @@ fn main() -> i64 {
         Err(error) => {
             println!("[init] could not start {}: {error:?}", service.name);
             service.given_up = true;
+            seal_for(service);
         }
     };
     // A service started again, after its last process ended. With no
@@ -3729,6 +3909,7 @@ fn main() -> i64 {
             Err(error) => {
                 println!("[init] could not restart {}: {error:?}", service.name);
                 service.given_up = true;
+                seal_for(service);
                 let_go_of_hold(&keeper, service.name);
             }
         }
@@ -3828,6 +4009,34 @@ fn main() -> i64 {
     if let (Some(slot), false, false) = (boot_slot, recovery, recovering) {
         start_kernels(launcher, slot, kernels_names_tx);
     }
+    // The platform handles sealed (the third review of platform-dev-1):
+    // the device tree's nodes the `dt` rows name were asked for above,
+    // and no new platform device is given from now on - a driver started
+    // again is given its node's device again. On a PC whose power runs
+    // with the handle, power seals once it has asked for what the AML
+    // describes (it runs on, and its asks may come after this); init asks
+    // for nothing with the handle then, and keeps it only to give a power
+    // started again - sealing it itself if power is given up on. Anywhere
+    // else - a tree's machine, or a PC where no power runs with it (a
+    // recovery start, say) - init seals now (the fourth review).
+    let acpi = power.is_some_and(|(info, _, _)| info.kind == abi::power::ACPI);
+    let power_holds = services.iter().any(|s| !s.absent && !s.given_up && s.grants.iter().any(|&(handle, _)| handle == platform));
+    let mut seal_at = None;
+    if platform != 0 && !(acpi && power_holds) {
+        match taaj::device::platform_seal(platform) {
+            Ok(()) => println!("[init] the platform handle sealed: no new platform device from now on"),
+            Err(error) => println!("[init] the platform handle could not be sealed ({error:?})"),
+        }
+    } else if platform != 0 {
+        // power holds it, and seals it once its asks are done - unless
+        // its AML hangs, and power neither seals nor ends. A deadline
+        // (the sixth review of platform-dev-1): init's loop below seals
+        // it then. A second seal changes nothing and the kernel says
+        // nothing of it; the kernel's "sealed by init" says power was
+        // late. (Not a thread of its own: one that ends 30 s later
+        // changes init's thread count under the boot tests' `ps`.)
+        seal_at = Some(taaj::ticks() + PLATFORM_SEAL_DEADLINE_SECONDS * TICKS_PER_SECOND);
+    }
     // And the packages tried (J102): came up, by the same rule - not in a
     // recovery start, nor when init was started again.
     if !recovery && !recovering {
@@ -3860,6 +4069,13 @@ fn main() -> i64 {
         if taaj::ticks() >= alive_at {
             keeper.alive(ALIVE_LIMIT);
             alive_at = taaj::ticks() + ALIVE_EVERY;
+        }
+        // The platform handles' deadline, if power has not sealed them.
+        if seal_at.is_some_and(|at| taaj::ticks() >= at) {
+            seal_at = None;
+            if let Err(error) = taaj::device::platform_seal(platform) {
+                println!("[init] the platform handle could not be sealed at its deadline ({error:?})");
+            }
         }
         // Held drivers whose answers did not come in time (K14): started
         // without their pins.
@@ -3904,7 +4120,7 @@ fn main() -> i64 {
             println!("[init] looks {away} ticks late at its services: each has its time to answer again");
         }
         let again = services.iter().filter_map(|service| service.again_at).min().unwrap_or(u64::MAX);
-        let mut wake = routes.wake().min(alive_at).min(again);
+        let mut wake = routes.wake().min(alive_at).min(again).min(seal_at.unwrap_or(u64::MAX));
         for (n, service) in services.iter_mut().enumerate() {
             let (process, name) = (service.process, service.name);
             let Some(watch) = service.watch.as_mut().filter(|_| !service.given_up && process != 0) else { continue };
@@ -3970,6 +4186,13 @@ fn main() -> i64 {
         count += 1;
         watched[count] = watch_in;
         let watch_index = count;
+        // And the platform devices' askers (platform-dev-1).
+        count += 1;
+        watched[count] = platform_gpio_in;
+        let platform_gpio_index = count;
+        count += 1;
+        watched[count] = platform_i2c_in;
+        let platform_i2c_index = count;
         // And power's profile (K246).
         count += 1;
         watched[count] = power_profile_rx;
@@ -4053,9 +4276,14 @@ fn main() -> i64 {
         }
         if index == watch_index {
             // WATCH (K159) with its one handle, passed on to power as it
-            // is (and I2C_HID, below); anything else, or power not there, and the handle is
-            // closed - the program sees its channel close.
-            let mut asked = [0u8; 8];
+            // is, and I2C_HID (below); anything else - PLATFORM_DEVICES
+            // among it, which comes only on gpio's and i2chid's own
+            // channels (the review of platform-dev-1) - or power not
+            // there, and the handles are closed: the program sees its
+            // channel close. Received whole, however long (the third
+            // review): a message too long for the buffer would stay
+            // queued, and wake init for good.
+            let mut asked = [0u8; abi::MESSAGE_MAX as usize];
             let mut handles = [0u64; abi::MESSAGE_HANDLES_MAX as usize];
             let Ok((n, count)) = taaj::receive(watch_in, &mut asked, &mut handles) else { continue };
             let running = services.iter().any(|s| s.name == "power" && !s.given_up);
@@ -4063,10 +4291,36 @@ fn main() -> i64 {
             // the firmware describes, answered by power on its channel;
             // and THERMAL (sysinfo-thermal-1): sysinfo asking what the
             // ACPI thermal zones say, answered the same way; and SAVINGS
-            // (m7-power-1, K247): energy asking what each item saves.
-            let passed = n == 1 && matches!(asked[0], abi::power::WATCH | abi::power::I2C_HID | abi::power::THERMAL | abi::power::SAVINGS);
+            // (m7-power-1, K247): energy asking what each item saves; and
+                // PLATFORM_DEVICES (platform-dev-1): gpio and i2chid asking for
+                // the controllers the kernel granted power.
+            let passed = n == 1 && devices::power::passed_from_watch(asked[0]);
             if passed && count == 1 && running && taaj::send(power_ask, &asked[..1], &handles[..1]).is_ok() {
                 continue;
+            }
+            for &handle in &handles[..count] {
+                let _ = taaj::close(handle);
+            }
+            continue;
+        }
+        if index == platform_gpio_index || index == platform_i2c_index {
+            // PLATFORM_DEVICES from the gpio driver or i2chid, on its own
+            // channel: passed on with the asker this channel is; anything
+            // else, or power not there, and the handles are closed.
+            let (channel, asker) = if index == platform_gpio_index {
+                (platform_gpio_in, devices::power::PLATFORM_FOR_GPIO)
+            } else {
+                (platform_i2c_in, devices::power::PLATFORM_FOR_I2C)
+            };
+            // Whole, however long, as on power.watch (above).
+            let mut asked = [0u8; abi::MESSAGE_MAX as usize];
+            let mut handles = [0u64; abi::MESSAGE_HANDLES_MAX as usize];
+            let Ok((n, count)) = taaj::receive(channel, &mut asked, &mut handles) else { continue };
+            let running = services.iter().any(|s| s.name == "power" && !s.given_up);
+            if let (Some(request), true) = (devices::power::platform_request(&asked[..n], count, asker), running) {
+                if taaj::send(power_ask, &request, &handles[..1]).is_ok() {
+                    continue;
+                }
             }
             for &handle in &handles[..count] {
                 let _ = taaj::close(handle);
@@ -4323,6 +4577,9 @@ fn main() -> i64 {
             audit(&alloc::format!("init: gave up on {}, ended {recent} times in {seconds} s", service.name));
             service.given_up = true;
             let_go_of_hold(&keeper, service.name);
+            // The platform handle's holder will not come back to seal it
+            // (power, on a PC, dying before its asks were done).
+            seal_for(service);
             // No disk driver will come: say so to whoever waits on one.
             // The requests' channels lose their reading end, every
             // request in them is dropped with its reply channel, and fs
@@ -4331,8 +4588,10 @@ fn main() -> i64 {
             // controller with no disk on it, say: an AHCI controller
             // whose only drive is the CD.)
             if service.name == disk_driver {
-                keeper.close_end("disk.in", (disk_in, disk_out), 0);
-        keeper.close_end("disk.look.in", (disk_look_in, disk_look_out), 0);
+                // The reading ends were the driver's, given up on here:
+                // it is not started again, so not granted them again.
+                let _unused = keeper.close_end("disk.in", (disk_in, disk_out), 0);
+                let _unused = keeper.close_end("disk.look.in", (disk_look_in, disk_look_out), 0);
             }
             continue;
         }
@@ -5341,11 +5600,13 @@ fn stop_service(service: &mut Service) -> bool {
     if service.again_at.take().is_some() {
         service.paused = false;
         service.given_up = true;
+        seal_for(service);
         return true;
     }
     let ended = end_gently(service.process, service.name, service.file.stop_grace * TICKS_PER_SECOND, None);
     let _ = taaj::close(service.process);
     service.given_up = true;
+    seal_for(service);
     if ended {
         forgive(service);
     }

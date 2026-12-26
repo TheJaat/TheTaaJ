@@ -88,6 +88,22 @@ impl Drop for LockedRing {
     }
 }
 
+/// Where `hibernate` writes its image (devices::hibernate; hibernate.rs's
+/// FILE).
+const HIBERNATE_IMAGE: &str = "var/hibernate";
+
+/// An administrator's key ring's channel, held through their session
+/// (K245, k220-k245-1) and closed when it is dropped.
+struct HeldRing(Option<Handle>);
+
+impl Drop for HeldRing {
+    fn drop(&mut self) {
+        if let Some(ring) = self.0.take() {
+            let _ = taaj::close(ring);
+        }
+    }
+}
+
 /// How long the session's chooser is given to end by itself once its
 /// session has, before it is ended.
 const CHOOSER_END_TICKS: u64 = 2 * abi::TICKS_PER_SECOND;
@@ -400,6 +416,7 @@ impl Shell {
                 Some(typed) => typed,
                 None => {
                     self.set_mode(abi::display::MODE_SIGNALS);
+                    self.hibernated_waits(&users);
                     self.screen_only(b"\nTheTaaJ login: ");
                     println!("[login] ready - asking for a name");
                     let Some(name) = self.read_typed(true) else { continue };
@@ -501,6 +518,25 @@ impl Shell {
         }
     }
 
+    /// A hibernated session waiting for its user's log-in (K245,
+    /// k220-k245-1), said above the prompt: the image in /var/hibernate
+    /// sealed with a user's own ring (k245-user-1) is resumed only when
+    /// that user logs in, and until now only the system log said so.
+    /// Read again at every prompt: once resumed, the image is put aside
+    /// and nothing more is said. A user no longer in the list is not
+    /// named (hibernate removes their image: their ring is retired).
+    fn hibernated_waits(&self, users: &[User]) {
+        let Some(files) = self.files.as_ref() else { return };
+        let mut first = Vec::new();
+        if files.read_from(HIBERNATE_IMAGE, 0, |piece| first.extend_from_slice(piece)).is_err() {
+            return;
+        }
+        let Some(number) = devices::hibernate::waits_for(&first) else { return };
+        let Some(user) = users.iter().find(|user| user.number == number) else { return };
+        println!("[login] a hibernated session waits for user {number}'s log-in");
+        say!(self, "\nA hibernated session is waiting: it is resumed when {} logs in.", user.name);
+    }
+
     /// The user's own key ring (users-4, TheJat-WSL's): keyd's Session,
     /// with their number and the password just checked - their ring
     /// unlocked, or made at their first log-in - and the channel to it,
@@ -546,13 +582,26 @@ impl Shell {
     /// display's screen lock asks it, on a channel given to the display
     /// for the session's life (`lock_checker`).
     fn session(&self, user: &User, ring: Option<Handle>, check: &mut dyn FnMut(&[u8]) -> gui::trusted::Check) {
+        // An administrator's ring (K245, k220-k245-1): kept open by the
+        // log-in for as long as their session lasts, not given to it (it
+        // has keyring.admin among every name already), and closed when
+        // the session ends, whichever way. keyd keeps a ring unlocked
+        // while a channel to it is open, so their ring stays unlocked
+        // through their session as a user's does - and hibernate can seal
+        // an image with it (HibernateUser), resumed only at their own
+        // log-in. Taken here, before anything below may close `ring`.
+        let (ring, _held) = if user.admin { (None, HeldRing(ring)) } else { (ring, HeldRing(None)) };
         // Who is at the keyboard (chooser-session-1), read by hibernate
         // (k245-user-1) and by the machine's file chooser - which a
         // user's windows no longer reach: since chooser-session-2 their
         // session has a chooser of its own, below. Not written, a user's
         // session is still not started, as before.
         if let Err(why) = self.mark_session(Some(user)) {
-            println!("[login] user {}'s session: {why}", user.number);
+            // An administrator's goes on: keyd refuses the system ring's
+            // hibernate key while their ring is open, so no image of it
+            // is sealed with the ring anyone's log-in opens (review of
+            // k220-k245-1).
+            println!("[login] user {}'s session: {why}{}", user.number, if user.admin { " - going on; no hibernation image while it lasts" } else { "" });
             if !user.admin {
                 if let Some(ring) = ring {
                     let _ = taaj::close(ring);
@@ -601,12 +650,17 @@ impl Shell {
         // The log-in's own copy of the session's ring channel (keyd-lock-1):
         // the screen lock locks the ring through it, and its right
         // password opens it again. An administrator's session is given
-        // no ring: theirs is locked once closed below.
+        // no ring: theirs is held by the log-in through the session
+        // (`_held`, k220-k245-1) and not locked by the screen lock
+        // (stack-night-2: the two branches' rules side by side; whether
+        // an administrator's screen lock should lock it too is for
+        // keyd-lock-1's and k220-k245-1's owners).
         let mut locked_ring = LockedRing::new(user.number, None);
         let grant = if user.admin {
             // Their ring was unlocked for their files' key (k184-rest-3),
             // given to the file service before this; their session has
             // keyring.admin among every name, and no room for one more.
+            // (`ring` is None here since k220-k245-1: `_held` keeps it.)
             if let Some(ring) = ring {
                 let _ = taaj::close(ring);
             }

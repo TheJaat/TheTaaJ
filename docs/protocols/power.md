@@ -240,3 +240,24 @@ Savings's answer: lines of text, each ended by a newline - an item each (the idl
 |---|---|---|
 | 0 | lines | bytes |
 
+## PlatformDevices (request 17)
+
+From the gpio driver on its "platform.gpio" or i2chid on its "platform.i2c" (platform-dev-1) - channels init grants those two services alone, never in the registry, never power.watch - passed on by init: the controllers only the ACPI namespace describes that power asked the kernel for and was granted (abi::device::PLATFORM) - AMD's and Intel's GPIO controllers for the gpio driver, AMD's I2C controllers for i2chid. `asker`: 1 the gpio driver, 2 i2chid - written by init from the channel the request came on, whatever the program put there; power tells each asker its own kind of controller only. Answered on `answer` with one PlatformDevice per controller, each carrying a copy of its device handle, then the channel closed. 17: 15 and 16 are m7-power-1's THERMAL and SAVINGS.
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | (what it is) | u8 = 17 |
+| 1 | asker | u8 |
+
+Handles, in order: answer.
+
+## PlatformDevice (a reply)
+
+PlatformDevices' answer, one per controller: devices::acpi_pins::Granted's bytes - its kind (1 AMD GPIO, 2 Intel GPIO, 3 AMD I2C), an I2C controller's clock in kHz, its ranges in the grant's pages (offset, length), a GPIO controller's pins HID-over-I2C devices interrupt on (pin, level, polarity), its _HID and its path - and its device handle (registers and its line, no DMA).
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | controller | bytes |
+
+Handles, in order: device.
+

@@ -12,9 +12,11 @@ grant usbstorage.names send
 # The disk booted from, as written on it (K78): which stick is the
 # system's disk. Always the fourth handle.
 grant usbstorage.boot read
-# The second controller's bus driver (K76): always the fifth, before the
-# disk's. init has closed the other end where there is none.
-grant usbstorage.link2 send receive
+# The other controllers' bus drivers (K76): from the fifth, one per
+# place after the first (K76 step 2), before the disk's - which are then
+# after them, at 4 + usb::class::controllers::MOST - 1. init has closed
+# the other end where there is none.
+each usb 2 grant usbstorage.link$n send receive
 grant disk.in receive if usb-disk
 grant disk.look.in receive if usb-disk
 watch disk.look.out block-info 200 if usb-disk

@@ -39,6 +39,7 @@
 #![cfg_attr(not(test), no_std)]
 
 pub mod designware;
+pub mod gpio;
 pub mod i2c;
 pub mod report;
 pub mod touchpad;

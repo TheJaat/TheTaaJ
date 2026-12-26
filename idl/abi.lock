@@ -953,3 +953,5 @@ imaged 4 Load 2 version:u16 flags:u16 count:u8 length:u16 name:text &answer &ima
 imaged 4 Image 3 index:u8 global:u8 &image
 imaged 4 Reserve 4 low:i64 high:i64
 imaged 4 LoadFile 5 version:u16 flags:u16 count:u8 length:u16 name:text &answer &images &library
+power 2 PlatformDevices 17 asker:u8 &answer
+power 2 PlatformDevice reply controller:bytes &device

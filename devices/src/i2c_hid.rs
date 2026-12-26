@@ -60,9 +60,16 @@ pub struct Touchpad {
 /// each, for the log).
 pub fn find(aml: &mut Interpreter, host: &mut dyn Host) -> (Vec<Touchpad>, Vec<String>) {
     let devices = aml.devices(host);
+    find_in(aml, host, &devices)
+}
+
+/// The same among `devices`, the namespace's as `Interpreter::devices`
+/// gave them - for a caller that looks at them for more (power: the
+/// controllers only ACPI describes, acpi_pins).
+pub fn find_in(aml: &mut Interpreter, host: &mut dyn Host, devices: &[aml::Device]) -> (Vec<Touchpad>, Vec<String>) {
     let mut found = Vec::new();
     let mut problems = Vec::new();
-    for device in &devices {
+    for device in devices {
         if !wanted(device) {
             continue;
         }
@@ -97,7 +104,7 @@ pub fn find(aml: &mut Interpreter, host: &mut dyn Host) -> (Vec<Touchpad>, Vec<S
 
 /// A HID-over-I2C device that is there: one of IDS as its `_HID` or a
 /// `_CID`, and `_STA`'s "present" bit set.
-fn wanted(device: &aml::Device) -> bool {
+pub(crate) fn wanted(device: &aml::Device) -> bool {
     let ids = device.hid.iter().chain(device.cids.iter());
     ids.into_iter().any(|id| IDS.contains(&id.as_str())) && device.status & 1 != 0
 }
@@ -336,7 +343,7 @@ mod tests {
         assert_eq!(pci_of(0x0020_0000), None);
         assert_eq!(pci_of(0x0015_0008), None);
         // The interrupt: the first GpioInt's first pin, never a GpioIo's.
-        let gpio = |interrupt, pins: &[u16]| Resource::Gpio { interrupt, pins: pins.to_vec(), controller: "\\_SB.GPO0".into() };
+        let gpio = |interrupt, pins: &[u16]| Resource::Gpio { interrupt, pins: pins.to_vec(), controller: "\\_SB.GPO0".into(), level: true, polarity: 1 };
         assert_eq!(gpio_pin(&[gpio(false, &[1]), gpio(true, &[7, 8]), gpio(true, &[9])]), Some(7));
         assert_eq!(gpio_pin(&[gpio(false, &[1])]), None);
         // Present is _STA's bit 0, whatever the others say; _CID counts.

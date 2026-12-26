@@ -348,3 +348,128 @@ bit differs (0-12, EXEC 20).
 - user/src/bin/shell/login.rs USER_NAMES: both `jit` and
   `carried.build-code`, both comments.
 - kernel64 and cprogs64 built, no warnings; libc choice test 4 passed.
+
+### 11. platform-dev-1 (baa972a45; TheKernel 0e533e23, TheBootloader 6480d88b)
+
+Platform devices (abi::device PLATFORM 20, PLATFORM_ACPI / SEAL),
+k76-devmgr-1/2 (places: a file of places per kind, `expand`) and
+k220-k245-1 (ACPI-only GPIO/I2C controllers, an administrator's ring
+held through the session). Registries: abi::device 15-18 (k172-3),
+OPREGION 19, PLATFORM 20; abi::power THERMAL 15, SAVINGS 16,
+PLATFORM_DEVICES 17 - all unique.
+
+Kernel:
+- abi/src/lib.rs: the stack's OPREGION and s390x channel calls, then
+  PLATFORM with PlatformAsk; power THERMAL, SAVINGS, PLATFORM_DEVICES.
+- device.rs: `Bus::Fixed { start, size, interrupt }` with the stack's
+  tpm-crb comment, then the stack's Subchannel and Console; OPREGION
+  and PLATFORM both in the device call; INTERRUPT: platform-dev-1's
+  Fixed arm (`platform_devices::interrupt`) beside the s390x/ppc arms.
+- devices.rs: the stack's `msix_entry_to_new_line` (k256-offline-1's
+  PLACING), with platform-dev-1's `try_map_mmio(..)?` in both its
+  versions (x86/AArch64/RISC-V and PAPR's).
+- netcons.rs: the stack's restructured start (k225-rest-1), and
+  platform-dev-1's `try_map_mmio` in its `mapped` (a BAR past the
+  machine's addresses is not used).
+- main.rs: `mod platform_devices` for every arch; both the UEFI-boot
+  note and `map_doubt`; `netcons::places` and `note_tree` both.
+  boot_riscv64.rs: `note_tree` cfg'd to riscv64 (the function is RV32's
+  too, and `note_tree` is AArch64/RISC-V 64 only).
+- ipc.rs Object: Jit and Platform. lib.rs: dtthermal and
+  platform_check.
+- **paging.rs** (10 hunks): the stack has eight more formats (X86Pae,
+  ArmLpae, Sv32, Mips, Sparc, S390x, Radix) and W^X; platform-dev-1
+  makes a leaf refuse an address past the format's or the machine's
+  (`MapError::BeyondAddress`, never masked). Kept both:
+  - `address_mask` written for all thirteen formats (PAE's as x86's,
+    LPAE's 40 bits, Sv32's 22-bit PPN, MIPS/SPARC/Radix's masks, s390x
+    every bit above the page).
+  - `leaf_entry(..) -> Result` = `leaf_address` (the check), then
+    `leaf_bits` - the stack's bit-building function under a new name.
+    `map` takes `leaf_entry(..)?` before W^X's check; `split` checks
+    `holds_physical(first, format.big())` before a frame is taken and
+    uses `leaf_entry(..)?`; `page_entry` (k175-8's temporary slots,
+    always a frame of the kernel's) uses `leaf_bits`.
+  - platform-dev-1's `Format::holds(phys, size)` renamed
+    `holds_physical`: the stack's `holds(virt)` (K175's 4 GiB) kept its
+    name; mm.rs's `try_map_mmio` calls `holds_physical`.
+  - The stack's tests use `leaf_bits` (they check each format's bits);
+    platform-dev-1's two tests kept. Kernel lib tests: paging 93
+    passed.
+- pci.rs: `ROM_BAR` was defined twice (the stack's reset code and
+  platform-dev-1's ROM sizing, both 0x30): one kept. The stack's reset
+  tests failed after the merge (the ROM BAR read back 0): platform-dev-1
+  made the test fake keep only a ROM BAR's writable bits (`rom`, 0 for
+  no ROM); the reset test's function now says it has a 64 KiB ROM.
+  pci tests 35 passed; kernel lib tests 1269 passed.
+- thermal-test.sh: the touchpad's SSDT with `--pins 1`, and the stack's
+  notifying zone.
+
+Bootloader: tests/Makefile both (uefimenu_test.o and memkind_test.o;
+textsize.h, masktoken.h, memkind.h, taajboot.h); harness.c runs
+uefimenu_tests and memkind_tests.
+
+TheTaaJ:
+- aml tests, devices/testdata/README.md, docs/protocols/power.md,
+  idl/power.idl, protocols (power.h, power.rs), idl/abi.lock: both.
+- devices/src/lib.rs: the stack's IntelDisplay match and
+  `Match::Mmio(_) | Match::Dt(_) => false`; CHANNEL_DRIVERS and the dt
+  driver lookup. devices table test: 22 rows (each side added one).
+- devices/src/power.rs `passed_from_watch` (platform-dev-1 moved init's
+  check there): WATCH, I2C_HID, **THERMAL and SAVINGS** - the stack's
+  sysinfo and energy requests, which init passed on before; without
+  them `sysinfo`'s thermal lines and `energy` would have stopped. Its
+  test lists the four; PLATFORM_DEVICES still refused there.
+- devices/src/hibernate.rs: `waits_for` read `Header::peek`, which since
+  keyd-lock-1 needs salt2 (past the first 64 bytes): the log-in reads
+  only the first bytes, so an image waiting for its user would not
+  have been told. Now `peek_source` reads the source from the first
+  HEADER_USED bytes alone; peek uses it too. The test's header has a
+  salt2.
+- docs/tier1-tests.md: the stack's rows, `usbmany64-test` added to the
+  USB row.
+- tools/fake-ssdt.py: every option of both (`--hot`, `--tz-notify`,
+  `--cpc`, `--psd`; `--pins`, `--platform`).
+- servicefile: names "jit" and "platform"; Service has `weight` and
+  `place`; tests both. user_files: the jit and build-code checks read a
+  file of places through `expand` (card.service is one now).
+- user/src/bin/hibernate.rs (keyd-lock-1's per-image key x
+  k220-k245-1's NotResumed): `open` keeps the stack's `key: &mut Key`
+  and returns `(status, NotResumed)`; an old version's image and no
+  image are NoImage (never set aside); key_for and image_key failing
+  ForNow; a wrong key ForNow for a passphrase, ForGood for a ring;
+  `resume_or_why` makes the key in place (`open(.., &mut key)?`). The
+  keyring answer: the stack's salt answer, then k220's refusal (3) for
+  a system image while a user's ring is open.
+- user/src/bin/shell/login.rs: LockedRing and HeldRing both; `session`
+  takes the stack's `check` and k220's admin ring hold. An
+  administrator's ring is held by the log-in (`_held`) and is not
+  locked by the screen lock - the comment says so; **for the owners:**
+  whether an administrator's screen lock should lock it too.
+- user/src/bin/power.rs: acpi_pins with acpi_cppc and savings;
+  THERMAL/SAVINGS and PLATFORM_DEVICES asserts and answers; the K220
+  controllers' block, then the stack's `say_served`.
+- user/src/bin/init.rs: WATCHED_OWN 14 (the stack's 12 with
+  carried.build-code, and platform.gpio/platform.i2c); jit and platform
+  and dtnode messages; the dt drivers, then the built-in sound card;
+  `named` 185 (platform-dev-1 replaced 35 per-card names by places);
+  ("jit", jit) and ("platform", platform); each card's driver by its
+  place (K76 step 2) **with the stack's K228 options** sent first
+  (`card_drivers[number - 1]`, which replaced `card_driver`/`card2_driver`);
+  power.watch's requests through `devices::power::passed_from_watch`.
+  `close_end` is #[must_use] since k76-devmgr-2's review: the stack's
+  gpu3d.out closing now keeps its answer (the number is not used
+  again).
+- `make idl` again.
+- Builds: kernel64 and cprogs64, no warnings; kernel-aarch64,
+  kernel-riscv64 and kernel-loongarch64 built. The other ports' kernels
+  (MIPS64, SPARC64, PowerPC64, s390x, i686, RV32) fail as in round 1
+  (stack-night-1's "cross-branch gaps": FpArea::new, the AArch64
+  watchdog's gic/pnmi, netcons, OPREGION's match) - plus, on i686 only,
+  platform-dev-1's `address_limit` in x86_64/platform.rs importing
+  `core::arch::x86_64` (the same gap as apic.rs:273's). kernel-armv7
+  stops earlier, at cprogs-armv7: ctls's link wants `__aeabi_read_tp`
+  (nothing in this merge touches libc or ctls). None of these is in
+  test64.
+- Host tests: kernel lib 1269 passed; abi 144; devices 256; protocols
+  54; servicefile 61 + 7; aml 32.

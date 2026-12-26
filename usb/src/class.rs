@@ -322,13 +322,20 @@ fn u32_at(b: &[u8], at: usize) -> Option<u32> {
 /// from controller n has its slot and port moved up (`from_controller`),
 /// and a request is moved back for the one it goes to (`for_controller`).
 pub mod controllers {
-    /// Controllers driven. A PC has one in its chipset, and a second in
-    /// its processor (AMD's) or behind Thunderbolt.
-    pub const MOST: usize = 2;
+    /// Controllers driven at most: the class drivers' arrays and slot
+    /// ranges are this big, and the device table's `kind usb` is this
+    /// (devices::table::check). A PC has one in its chipset, a second in
+    /// its processor (AMD's) or behind Thunderbolt, and a third or fourth
+    /// on a card or a dock (K76 step 2; two until then).
+    pub const MOST: usize = 4;
     /// Slots set apart for each: more than `xhci::SLOTS`.
     pub const SLOTS: u8 = 32;
-    /// The second controller's ports are said from 101: "port 103".
-    pub const PORTS: u8 = 100;
+    /// Each controller's ports are said after the one before's 50: the
+    /// second's from 51 ("port 53"), the third's from 101, the fourth's
+    /// from 151. A controller with more than 50 root ports is refused
+    /// (xhci::Controller::start): its 51st would be the next one's
+    /// first. (100 apart while there were two: the second's from 101.)
+    pub const PORTS: u8 = 50;
 
     /// Which controller a device's slot, as a class driver holds it, is
     /// on (from 0).
@@ -339,6 +346,11 @@ pub mod controllers {
 
     const _: () = assert!(crate::xhci::SLOTS <= SLOTS);
     const _: () = assert!(MOST * SLOTS as usize <= u8::MAX as usize);
+    // Every controller's first ports are its own: a QEMU or PC xHCI has
+    // up to 30 root ports, said below the next controller's.
+    const _: () = assert!(MOST * PORTS as usize <= u8::MAX as usize && PORTS >= 32);
+    // xhci::Controller::start's refusal says the number.
+    const _: () = assert!(PORTS == 50);
 }
 
 impl Message {

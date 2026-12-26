@@ -150,7 +150,7 @@ const fn number(word: &str, radix: u64, max: u64) -> Option<u64> {
     }
 }
 
-const fn kind_named(word: &str) -> Option<Kind> {
+pub(crate) const fn kind_named(word: &str) -> Option<Kind> {
     let mut i = 0;
     while i < Kind::ALL.len() {
         if equal(word.as_bytes(), Kind::ALL[i].name().as_bytes()) {
@@ -222,6 +222,17 @@ const fn matches(words: &[&'static str; WORDS_MAX], count: usize, at: usize) -> 
             Some(list) => Ok(Match::PciList(list)),
             None => Err("a pci-list no driver has (intel-card, intel-i219, lpss-i2c, intel-display)"),
         }
+    } else if equal(how, b"dt") {
+        if args != 1 {
+            return Err("dt takes one compatible string");
+        }
+        let name = words[at + 1].as_bytes();
+        // "vendor,device" or a generic name ("generic-xhci"): printable,
+        // no NUL (the tree's separator) - a word of the line is so.
+        if equal(name, b"virtio,mmio") {
+            return Err("dt virtio,mmio: virtio devices are matched by their kind (mmio KIND)");
+        }
+        Ok(Match::Dt(words[at + 1]))
     } else if equal(how, b"mmio") {
         if args != 1 {
             return Err("mmio takes one virtio kind");
@@ -231,7 +242,7 @@ const fn matches(words: &[&'static str; WORDS_MAX], count: usize, at: usize) -> 
             Some(kind) => Ok(Match::Mmio(kind as u32)),
         }
     } else {
-        Err("an unknown match: not pci-ids, pci-class, pci-subclass, pci-list or mmio")
+        Err("an unknown match: not pci-ids, pci-class, pci-subclass, pci-list, mmio or dt")
     }
 }
 
@@ -292,13 +303,19 @@ pub const fn parse(text: &'static str) -> Result<Table, Error> {
                 return Err(Error { line, what: "more rows than the table holds (ROWS_MAX)" });
             }
             let Some(kind) = kind_named(words[2]) else { return Err(Error { line, what: "a driver of a kind init does not know" }) };
-            let dma_pages = match number(words[3], 10, abi::device::DMA_PAGES_MAX) {
-                Some(0) | None => return Err(Error { line, what: "DMA pages that are not a number from 1 to abi::device::DMA_PAGES_MAX" }),
-                Some(pages) => pages,
-            };
             let matches = match matches(&words, count, 4) {
                 Ok(matches) => matches,
                 Err(what) => return Err(Error { line, what }),
+            };
+            // A device-tree node is a platform device (platform-dev-1):
+            // registers and a line, no DMA (abi::device::PLATFORM) - its
+            // row says 0, and only its row may.
+            let dt = matches!(matches, Match::Dt(_));
+            let dma_pages = match (number(words[3], 10, abi::device::DMA_PAGES_MAX), dt) {
+                (Some(0), true) => 0,
+                (_, true) => return Err(Error { line, what: "a dt row's DMA pages are 0: a platform device has no DMA" }),
+                (Some(0) | None, false) => return Err(Error { line, what: "DMA pages that are not a number from 1 to abi::device::DMA_PAGES_MAX" }),
+                (Some(pages), false) => pages,
             };
             table.rows[table.len] = Driver { name: words[1], kind, dma_pages, matches };
             table.len += 1;
@@ -358,6 +375,7 @@ const fn overlap(a: &Match, b: &Match) -> Option<&'static str> {
         }
         (Match::PciList(x), Match::PciList(y)) if *x as u8 == *y as u8 => Some("a pci-list on two rows: the second never matches"),
         (Match::Mmio(x), Match::Mmio(y)) if *x == *y => Some("a virtio kind on two rows: the second never matches"),
+        (Match::Dt(x), Match::Dt(y)) if equal(x.as_bytes(), y.as_bytes()) => Some("a compatible string on two rows: the second never matches"),
         _ => None,
     }
 }
@@ -476,17 +494,19 @@ pub const fn check(table: &Table) -> Result<(), Error> {
         }
         r += 1;
     }
-    // How many of a kind: no more than init has places for (fixed in
-    // init until the manager's next step, K76), and the counts other
-    // crates number devices by exactly.
+    // How many of a kind: no more than init and the programs have room
+    // for. USB controllers and cards have a place each, made from these
+    // counts (K76 step 2: init's channels and services, the service
+    // files' `instances` and `each` lines); the bounds left are the
+    // other crates' own.
     if table.most(Kind::Disk) != 1 + crate::TARGETS {
         return Err(Error { line: 0, what: "kind disk: the system's and devices::TARGETS installer's disks (install.disk, .2, .3)" });
     }
-    if table.most(Kind::Usb) != usb::class::controllers::MOST {
-        return Err(Error { line: 0, what: "kind usb: usb::class::controllers::MOST, which the class drivers' slot numbers are made of" });
+    if table.most(Kind::Usb) > usb::class::controllers::MOST {
+        return Err(Error { line: 0, what: "kind usb: at most usb::class::controllers::MOST, which the class drivers' slot numbers and channels are made of" });
     }
     if table.most(Kind::Card) > 2 {
-        return Err(Error { line: 0, what: "kind card: init has two places for cards (card, card2: net's two networks, K57)" });
+        return Err(Error { line: 0, what: "kind card: net drives two networks (nic, nic.2: K57)" });
     }
     if table.most(Kind::Gpu) > 2 {
         return Err(Error { line: 0, what: "kind gpu: init has two places for screens (a virtio GPU, a standard VGA)" });
@@ -663,9 +683,10 @@ mod tests {
             "vconsole dma 34",
             "vconsole dma 34",
             "edu dma 1",
+            "pl061 dma 0",
             "Disk most 4",
             "Card most 2",
-            "Usb most 2",
+            "Usb most 4",
             "Gpu most 2",
             "Input most 4",
             "Audio most 1",
@@ -676,7 +697,7 @@ mod tests {
     #[test]
     fn the_real_table_reads_and_agrees_with_the_drivers() {
         let table = read(TABLE_TEXT.to_string()).unwrap();
-        assert_eq!(table.rows().len(), 21);
+        assert_eq!(table.rows().len(), 22);
         // It is what init was built with.
         assert_eq!(table.rows().len(), crate::DRIVERS.len());
         assert_eq!(answers(&table), answers(&crate::TABLE));
@@ -706,6 +727,11 @@ mod tests {
             ("driver blk disk 265 pci-list realtek\n", 1, "a pci-list no driver has"),
             ("driver blk disk 265 mmio 0\n", 1, "above 0"),
             ("driver blk disk 265 mmio two\n", 1, "above 0"),
+            ("driver gpio test 1 dt\n", 1, "dt takes one compatible string"),
+            ("driver gpio test 1 dt test,gpio\n", 1, "a dt row's DMA pages are 0"),
+            ("driver gpio test 0 pci-ids 1af4 1001\n", 1, "DMA pages that are not a number"),
+            ("driver gpio test 1 dt arm,pl061 arm,primecell\n", 1, "dt takes one compatible string"),
+            ("driver blk disk 265 dt virtio,mmio\n", 1, "virtio devices are matched by their kind"),
             ("driver blk disk 265 usb-ids 1 2\n", 1, "an unknown match"),
         ];
         for (table, line, what) in bad {
@@ -770,7 +796,8 @@ mod tests {
             ("hid's virtio kind", "driver hid      input 3  mmio 18", "driver hid      input 3  mmio 19", CHANGED),
             ("vsound's virtio kind as blk's", "audio 41 mmio 25", "audio 41 mmio 2", REFUSED),
             ("three disks, not four", "kind disk 4", "kind disk 3", REFUSED),
-            ("three USB controllers", "kind usb 2", "kind usb 3", REFUSED),
+            ("five USB controllers", "kind usb 4", "kind usb 5", REFUSED),
+            ("three USB controllers", "kind usb 4", "kind usb 3", CHANGED),
             ("three cards", "kind card 2", "kind card 3", REFUSED),
             ("one card", "kind card 2", "kind card 1", CHANGED),
             ("five inputs", "kind input 4", "kind input 5", REFUSED),
@@ -787,5 +814,40 @@ mod tests {
                 (Ok(table), false) => assert_ne!(answers(&table), real, "{what}: the mutation changes nothing that is checked"),
             }
         }
+    }
+
+    #[test]
+    fn a_device_tree_node_is_matched_by_its_most_particular_name() {
+        // K76 step 2: rows of `dt` (a test's: no driver of a board's own
+        // device exists yet, and the kernel sends init no such node).
+        let rows = "driver gpio2 test 0 dt test,gpio\ndriver xhcigen test 0 dt generic-xhci\ndriver bcmxhci test 0 dt brcm,bcm2711-xhci\n";
+        let table = read(alloc::format!("{TABLE_TEXT}{rows}")).unwrap();
+        let name = |compatible: &[u8]| crate::dt_in(table.rows(), compatible).map(|driver| driver.name);
+        // The node's first name a row has, whatever the rows' order.
+        assert_eq!(name(b"brcm,bcm2711-xhci\0generic-xhci\0"), Some("bcmxhci"));
+        assert_eq!(name(b"snps,dwc3\0generic-xhci\0"), Some("xhcigen"));
+        assert_eq!(name(b"arm,pl061\0arm,primecell\0"), Some("pl061"), "the real table's row (platform-dev-1)");
+        assert_eq!(name(b"test,gpio\0"), Some("gpio2"));
+        // Whole names only; none, empty, or virtio's (by kind, not here).
+        assert_eq!(name(b"arm,pl06\0arm,pl0611\0"), None);
+        assert_eq!(name(b""), None);
+        assert_eq!(name(b"\0\0"), None);
+        assert_eq!(name(b"virtio,mmio\0"), None);
+        // A last name without its NUL is still a name.
+        assert_eq!(name(b"generic-xhci"), Some("xhcigen"));
+        // The real table's dt rows are QEMU virt's PL061 alone
+        // (platform-dev-1): a board's other node gets nothing.
+        assert!(crate::for_dt(b"generic-xhci\0").is_none());
+        assert_eq!(crate::for_dt(b"arm,pl061\0arm,primecell\0").map(|d| (d.name, d.dma_pages)), Some(("pl061", 0)));
+        assert!(crate::for_dt(b"arm,pl031\0arm,primecell\0").is_none(), "the kernel's clock");
+        // Nor does a dt row match a PCI function or a virtio device.
+        let pl061 = table.rows().iter().find(|row| row.name == "pl061").unwrap();
+        assert!(!pl061.matches.pci(&Pci { vendor: 0, device: 0, class: 0, subclass: 0, interface: 0 }) && !pl061.matches.mmio(0, 2));
+        // A name on two rows: the second never matches.
+        let twice = alloc::format!("{TABLE_TEXT}driver a test 0 dt test,twice\ndriver b test 0 dt test,twice\n");
+        assert_eq!(read(twice).unwrap_err().what, "a compatible string on two rows: the second never matches");
+        // usb drives PCI controllers only: a dt row for it is refused.
+        let usb = alloc::format!("{TABLE_TEXT}driver usb usb 0 dt generic-xhci\n");
+        assert!(read(usb).is_err());
     }
 }

@@ -3,22 +3,34 @@
 # and usbbt (K219; their channels come in the description message), over a
 # channel each - so a class driver that fails is restarted alone, and the
 # bus and the other devices go on.
+#
+# One per controller (K76 step 2): a file of places, started as usb, usb2,
+# usb3 ... for each xHCI controller the device table drives (its `kind
+# usb` line), each with its controller, memory and channels of its own -
+# so a fault on one controller leaves the others' devices alone. `$n` is
+# the place's: nothing for the first, 2, 3 ... after (servicefile::expand).
+# The others' keyboards, mice, sticks, serial and network adapters go to
+# the same class drivers, which tell them apart (usb::class::controllers);
+# radios and speakers only on the first (its description message, and
+# usbaudio's one channel). Until K76 step 2 the second was usb2.service.
+instances usb
+program usb
 # Its heap is never swapped (K292, the M5 review):
 swap no when the disk is a USB stick, swapd's pages reach it through this bus driver: its heap waiting on swap would wait on itself
-when usb
-grant usb.device none
-grant usb.dma read write
-grant usb.info.rx receive
-grant usb.hid.link send receive
-grant usb.storage.link send receive
-grant usb.ping.rx receive
+when usb$n
+grant usb$n.device none
+grant usb$n.dma read write
+grant usb$n.info.rx receive
+grant usb$n.hid.link send receive
+grant usb$n.storage.link send receive
+grant usb$n.ping.rx receive
 # Serial adapters' driver (usbserial-1): the seventh handle.
-grant usb.serial.link send receive
+grant usb$n.serial.link send receive
 # power's selective suspend policy (usb-suspend-1): the eighth handle.
-grant usb.power.rx receive
+grant usb$n.power.rx receive
 # The speakers' class driver (K240): the ninth handle (startup handle 8;
 # 6 at vsound-2, before usbserial-1 and usb-suspend-1 took 6 and 7 -
 # night-b17's merge).
-grant usb.audio.link send receive
-watch usb.ping.tx ping 200
+grant usb$n.audio.link send receive
+watch usb$n.ping.tx ping 200
 priority interactive

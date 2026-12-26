@@ -1,12 +1,21 @@
-# The network card's driver: virtio's (nic) or Intel's (e1000). Not in a
-# recovery start (K133).
-program $card
-when card
+# A network card's driver: virtio's (nic), Intel's (e1000, i219) or
+# Realtek's (rtl8168). Not in a recovery start (K133).
+#
+# One per card (K76 step 2): a file of places, started for each card the
+# device table drives (its `kind card` line) - the first under its
+# driver's name (e1000, nic: `$card`), the second as card2 (K57: a second
+# network for net), each with its card and channels of its own. `$n` is
+# the place's: nothing for the first, 2 ... after; `$.n` the same with a
+# dot, for the names net asks for (nic, nic.2). Until K76 step 2 the
+# second was card2.service.
+instances card
+program $card$n
+when card$n
 unless recovery
-grant card.device none
-grant card.dma read write
-grant card.info.rx receive
-grant card.in receive
-serves nic card.out send
-watch card.out nic-info 200
+grant card$n.device none
+grant card$n.dma read write
+grant card$n.info.rx receive
+grant card$n.in receive
+serves nic$.n card$n.out send
+watch card$n.out nic-info 200
 priority watched

@@ -23,6 +23,7 @@
 #define POWER_OP_I2C_HID 14
 #define POWER_OP_THERMAL 15
 #define POWER_OP_SAVINGS 16
+#define POWER_OP_PLATFORM_DEVICES 17
 
 /* The client's version of the protocol; the service answers with its own (a reply of a byte, 0, and its version as a u16), or closes the answer if it serves none older. Handles: answer. Its length, or 0 if it does not fit. */
 static inline size_t power_version_encode(unsigned char *out, size_t room, uint16_t version)
@@ -307,6 +308,26 @@ static inline size_t power_savings_lines_encode(unsigned char *out, size_t room,
 {
     size_t at = 0;
     if (!taaj_put_bytes(out, room, &at, lines, lines_length))
+        return 0;
+    return at;
+}
+
+/* From the gpio driver on its "platform.gpio" or i2chid on its "platform.i2c" (platform-dev-1) - channels init grants those two services alone, never in the registry, never power.watch - passed on by init: the controllers only the ACPI namespace describes that power asked the kernel for and was granted (abi::device::PLATFORM) - AMD's and Intel's GPIO controllers for the gpio driver, AMD's I2C controllers for i2chid. `asker`: 1 the gpio driver, 2 i2chid - written by init from the channel the request came on, whatever the program put there; power tells each asker its own kind of controller only. Answered on `answer` with one PlatformDevice per controller, each carrying a copy of its device handle, then the channel closed. 17: 15 and 16 are m7-power-1's THERMAL and SAVINGS. Handles: answer. Its length, or 0 if it does not fit. */
+static inline size_t power_platform_devices_encode(unsigned char *out, size_t room, uint8_t asker)
+{
+    size_t at = 0;
+    if (!taaj_put_u8(out, room, &at, 17))
+        return 0;
+    if (!taaj_put_u8(out, room, &at, asker))
+        return 0;
+    return at;
+}
+
+/* PlatformDevices' answer, one per controller: devices::acpi_pins::Granted's bytes - its kind (1 AMD GPIO, 2 Intel GPIO, 3 AMD I2C), an I2C controller's clock in kHz, its ranges in the grant's pages (offset, length), a GPIO controller's pins HID-over-I2C devices interrupt on (pin, level, polarity), its _HID and its path - and its device handle (registers and its line, no DMA). Handles: device. Its length, or 0 if it does not fit. */
+static inline size_t power_platform_device_encode(unsigned char *out, size_t room, const void *controller, size_t controller_length)
+{
+    size_t at = 0;
+    if (!taaj_put_bytes(out, room, &at, controller, controller_length))
         return 0;
     return at;
 }

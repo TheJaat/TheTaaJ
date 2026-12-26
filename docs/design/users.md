@@ -127,7 +127,7 @@ Kept keys' names get owners: a user's session is given a "keyring" channel that 
   - `passwd NAME` rewraps their ring if they're logged in. If not (an administrator's reset, the old password unknown), it sets the ring aside, so their next log-in makes a new one, and the administrator is told.
   - `userdel` sets the ring aside, as it keeps the home.
 - **Not done:**
-  - an administrator's own ring (Grant::Shell takes no handles; an administrator has keyring.admin, the system's ring);
+  - an administrator's own ring as their session's `keyring`: Grant::Shell takes no handles, and an administrator has keyring.admin, the system's ring. Their ring itself is unlocked at their log-in (k184-rest-3) and held open by the log-in through their session (k220-k245-1): their files' key and their hibernation image's seal come from it;
   - a user changing their own password (their view can't write `/etc`, as in users-3);
   - a retired ring opened again: by hand, renaming it back, with the old password.
 

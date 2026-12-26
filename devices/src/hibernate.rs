@@ -271,21 +271,29 @@ impl Header {
         Some(out)
     }
 
+    /// Whose image it is, from the header's first HEADER_USED bytes
+    /// alone (its magic, version and source); None for anything else.
+    fn peek_source(bytes: &[u8]) -> Option<Source> {
+        let b = bytes.get(..HEADER_USED)?;
+        let word = |at: usize| u32::from_le_bytes(b[at..at + 4].try_into().unwrap());
+        if b[..8] != MAGIC {
+            return None;
+        }
+        Some(match (word(8), b[52], b[53]) {
+            (VERSION, _, _) => Source::Passphrase,
+            (VERSION_KEYRING, 2, LABEL_VERSION) => Source::Keyring,
+            (VERSION_USER, 3, LABEL_VERSION) => Source::User(word(54)),
+            _ => return None,
+        })
+    }
+
     /// What the header says, before its tag can be checked (the salt
     /// and cost are needed to make the key): None if it is not one.
     pub fn peek(bytes: &[u8]) -> Option<Header> {
         let b = bytes.get(..HEADER_USED)?;
         let word = |at: usize| u32::from_le_bytes(b[at..at + 4].try_into().unwrap());
         let long = |at: usize| u64::from_le_bytes(b[at..at + 8].try_into().unwrap());
-        let source = match (word(8), b[52], b[53]) {
-            (VERSION, _, _) => Source::Passphrase,
-            (VERSION_KEYRING, 2, LABEL_VERSION) => Source::Keyring,
-            (VERSION_USER, 3, LABEL_VERSION) => Source::User(word(54)),
-            _ => return None,
-        };
-        if b[..8] != MAGIC {
-            return None;
-        }
+        let source = Self::peek_source(b)?;
         let salt2 = bytes.get(SALT2_AT..SALT2_AT + 16)?.try_into().unwrap();
         Some(Header { salt: b[12..28].try_into().unwrap(), memory_kib: word(28), passes: word(32), count: long(36), frames: long(44), source, salt2 })
     }
@@ -301,6 +309,53 @@ impl Header {
     /// The file's whole length.
     pub fn file_bytes(&self) -> u64 {
         HEADER as u64 + self.count * RECORD as u64
+    }
+}
+
+/// Whose log-in an image waits for (K245, k220-k245-1): the user whose
+/// own ring sealed it (version 4), from the file's first bytes - for the
+/// log-in's screen to say so. None for an image that is not a user's (a
+/// passphrase's, the system ring's) and for bytes that are no image.
+/// What the header says is not checked here (no key is at hand): it is
+/// only told, and only the ring it names can open the image.
+pub fn waits_for(first: &[u8]) -> Option<u32> {
+    // The source alone, from the header's first HEADER_USED bytes: never
+    // salt2, further in its page (keyd-lock-1), which a reader of the
+    // first bytes does not have (stack-night-2).
+    match Header::peek_source(first)? {
+        Source::User(user) => Some(user),
+        _ => None,
+    }
+}
+
+/// Where a resume that can never succeed puts the image (review of
+/// k220-k245-1): out of /var/hibernate - where it would hold every other
+/// user's hibernation off ("holds ann's session") and keep the log-in
+/// saying it is resumed at their log-in - but kept, for its owner.
+pub const FAILED: &str = "var/hibernate.failed";
+
+/// Why a resume did not happen, as far as what to do with the image
+/// goes: tried again at the next boot, or put aside for good (FAILED).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NotResumed {
+    /// Nothing to resume: no image, or bytes that are none.
+    NoImage,
+    /// Not this run's to open: a passphrase's image at boot - left alone.
+    NotOurs,
+    /// Could go away: keyd not answering, the user not logged in yet, no
+    /// memory now, a read that failed, the other CPUs not stopping.
+    ForNow,
+    /// Never will: the key is not the image's or its header was changed,
+    /// its length is not its header's, a page fails its seal, its kernel
+    /// words fail their check, it was made with other CPUs, or the
+    /// kernel refused it (another kernel, other memory).
+    ForGood,
+}
+
+impl NotResumed {
+    /// Whether the image must leave /var/hibernate (to FAILED).
+    pub fn set_aside(self) -> bool {
+        self == NotResumed::ForGood
     }
 }
 
@@ -701,6 +756,35 @@ mod tests {
         let mut info = b"taaj hibernate image v".to_vec();
         info.push(b'0' + version as u8);
         info
+    }
+
+    #[test]
+    fn the_log_in_is_told_whose_image_waits() {
+        let header = Header { salt: [3; 16], memory_kib: 0, passes: 0, count: 1, frames: 1000, source: Source::User(1000), salt2: [4; 16] };
+        let bytes = header.encode(&Toy(2));
+        assert_eq!(waits_for(&bytes), Some(1000));
+        assert_eq!(waits_for(&bytes[..HEADER_USED]), Some(1000), "the header's first bytes are enough");
+        assert_eq!(waits_for(&bytes[..HEADER_USED - 1]), None, "cut short");
+        assert_eq!(waits_for(&Header { source: Source::User(1001), ..header }.encode(&Toy(2))), Some(1001));
+        assert_eq!(waits_for(&Header { source: Source::Keyring, ..header }.encode(&Toy(2))), None, "the system ring's");
+        assert_eq!(waits_for(&Header { source: Source::Passphrase, ..header }.encode(&Toy(2))), None, "a passphrase's");
+        let mut other = bytes;
+        other[0] ^= 1;
+        assert_eq!(waits_for(&other), None, "not an image");
+        assert_eq!(waits_for(&[]), None);
+    }
+
+    /// review of k220-k245-1, bug 5: only a resume that can never work
+    /// takes the image out of /var/hibernate, where `waits_for` would
+    /// otherwise keep naming its user to every other one.
+    #[test]
+    fn only_a_resume_that_never_can_puts_the_image_aside() {
+        assert!(NotResumed::ForGood.set_aside());
+        for kept in [NotResumed::NoImage, NotResumed::NotOurs, NotResumed::ForNow] {
+            assert!(!kept.set_aside(), "{kept:?}");
+        }
+        assert_ne!(FAILED, "var/hibernate");
+        assert!(FAILED.starts_with("var/hibernate."), "beside the image, on the same volume: a rename");
     }
 
     #[test]

@@ -5,6 +5,19 @@ use alloc::string::String;
 use alloc::vec;
 use std::fs;
 
+/// How many devices of `kind` the device table drives: its `kind` line in
+/// devices/drivers.table, which init's build reads (devices::TABLE).
+pub(crate) fn table_most(kind: &str) -> usize {
+    let table = fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../devices/drivers.table")).unwrap();
+    table
+        .lines()
+        .find_map(|line| match line.split('#').next().unwrap_or("").split_whitespace().collect::<std::vec::Vec<_>>()[..] {
+            ["kind", name, most] if name == kind => most.parse().ok(),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("drivers.table has no kind {kind}"))
+}
+
 fn fails(text: &str) -> Error {
     service("x", text).expect_err(text)
 }
@@ -178,19 +191,28 @@ fn the_files_init_is_built_with_are_right() {
     let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/../user/services");
     let conf = fs::read_to_string(std::format!("{dir}/init.conf")).unwrap();
     let conf = init(&conf).expect("init.conf");
+    // Each file's services as init reads them: a file of places once
+    // per place (K76 step 2), as many as the device table drives.
+    let mut files = std::vec::Vec::new();
     let mut names = std::vec::Vec::new();
     let mut texts = std::vec::Vec::new();
     for entry in fs::read_dir(dir).unwrap() {
         let path = entry.unwrap().path();
         if path.extension().is_some_and(|e| e == "service") {
-            names.push(String::from(path.file_stem().unwrap().to_str().unwrap()));
-            texts.push(fs::read_to_string(&path).unwrap());
+            let file = String::from(path.file_stem().unwrap().to_str().unwrap());
+            let text = fs::read_to_string(&path).unwrap();
+            for (name, text) in places(&file, &text, table_most).unwrap_or_else(|error| panic!("{file}.service: {error:?}")) {
+                names.push(name);
+                texts.push(text);
+            }
+            files.push(file);
         }
     }
     let mut all_names = std::vec::Vec::new();
     for (name, text) in names.iter().zip(&texts) {
         let read = service(name, text).unwrap_or_else(|error| panic!("{name}.service: {error:?}"));
-        assert!(conf.start.iter().any(|(start, _)| start == name), "{name} is never started");
+        let file = if read.place.is_some() { name.trim_end_matches(|c: char| c.is_ascii_digit()) } else { name.as_str() };
+        assert!(conf.start.iter().any(|(start, _)| *start == file), "{file} is never started");
         for serve in &read.serves {
             all_names.push(serve.name);
         }
@@ -209,7 +231,7 @@ fn the_files_init_is_built_with_are_right() {
         }
     }
     for (start, _) in &conf.start {
-        assert!(names.iter().any(|name| name == start), "init.conf starts {start}, which has no file");
+        assert!(files.iter().any(|file| file == start), "init.conf starts {start}, which has no file");
     }
     // The machine's sshd (sshd-4) faces the network: its names are the
     // network's narrow net.ssh (port 22, never net.admin), logind's, and
@@ -267,6 +289,38 @@ fn the_files_init_is_built_with_are_right() {
             // Its names at handle 2, where wlan looks.
             assert_eq!(read.grants.iter().position(|grant| grant.handle == "names"), Some(2), "wlan looks for its names at handle 2");
         }
+    }
+    // The platform devices (the review of platform-dev-1): the kernel's
+    // platform handle is power's alone; the channels init passes their
+    // requests on are the gpio driver's and i2chid's alone, each its own;
+    // nobody is given their receiving ends, and no name in the registry
+    // reaches them - the shell, which holds power.watch, among nobody.
+    for (name, text) in names.iter().zip(&texts) {
+        let read = service(name, text).unwrap();
+        for grant in &read.grants {
+            let owner = match grant.handle {
+                "platform" => Some("power"),
+                "platform.gpio.out" => Some("gpio"),
+                "platform.i2c.out" => Some("i2chid"),
+                handle if handle.starts_with("platform") => None,
+                _ => continue,
+            };
+            assert_eq!(owner, Some(name.as_str()), "{name} is granted {}: only {owner:?} may be", grant.handle);
+        }
+        for serve in &read.serves {
+            assert!(!serve.name.starts_with("platform") && serve.name != "power.platform", "{name} serves {}", serve.name);
+        }
+        assert!(read.uses.iter().all(|used| !used.starts_with("platform") && *used != "power.platform"), "{name} uses a platform name");
+        // gpio.pins (WATCH of any controller's pin, "*"): i2chid's alone.
+        assert!(*name == "i2chid" || !read.uses.contains(&"gpio.pins"), "{name} uses gpio.pins: only i2chid may");
+    }
+    let granted = |file: &str, handle: &str| {
+        let at = names.iter().position(|name| name == file).unwrap_or_else(|| panic!("{file}.service"));
+        service(file, &texts[at]).unwrap().grants.iter().any(|grant| grant.handle == handle)
+    };
+    assert!(granted("gpio", "platform.gpio.out") && granted("i2chid", "platform.i2c.out") && granted("power", "platform"));
+    for handle in ["platform", "platform.gpio.out", "platform.i2c.out", "platform.gpio.in", "platform.i2c.in"] {
+        assert!(!granted("shell", handle), "the shell is granted {handle}");
     }
     // keyd serves keyring.bluetooth, its 8th grant (startup handle 7).
     let keyd = names.iter().position(|name| name == "keyd").expect("keyd.service");
@@ -501,7 +555,7 @@ fn a_manifest_may_ask_to_cover_the_screen() {
 fn the_services_swapd_works_through_are_never_swapped() {
     let services = concat!(env!("CARGO_MANIFEST_DIR"), "/../user/services");
     for name in ["swapd", "fs", "disk", "registry", "memd", "keyd", "logd", "power"] {
-        let text = fs::read_to_string(std::format!("{services}/{name}.service")).unwrap();
+        let text = expand(&fs::read_to_string(std::format!("{services}/{name}.service")).unwrap(), 1, table_most).unwrap();
         assert!(!service(name, &text).unwrap().swap, "{name}.service: its heap must never be swapped");
     }
     let text = fs::read_to_string(std::format!("{services}/shell.service")).unwrap();
@@ -669,7 +723,7 @@ fn init_conf_keeps_its_order_promises() {
     assert_eq!(at("tmp"), at("fs") + 1, "fs then tmp");
     assert_eq!(at("kbd"), at("shell") + 1, "shell then kbd");
     assert_eq!(at("power"), order.len() - 1, "power last");
-    for network in ["card", "card2", "net"] {
+    for network in ["card", "net"] {
         assert!(at("shell") < at(network), "the shell before {network}");
     }
     for kept in ["registry", "fs", "logd", "swapd", "settingsd"] {
@@ -708,4 +762,127 @@ fn build_code_needs_a_signature_and_a_dynamic_image() {
     assert_eq!(code_checked(cargo.clone(), false, false), vec![("files", "files"), ("init", "init")], "no trusted key: nothing carried");
     let plain = manifest("uses files\nuses tmp\n").unwrap();
     assert_eq!(code_checked(plain.clone(), false, false), plain, "other names as they are");
+}
+
+/// Two USB controllers and one card, as a test's table would say.
+fn most(kind: &str) -> usize {
+    match kind {
+        "usb" => 3,
+        "card" => 2,
+        _ => 0,
+    }
+}
+
+#[test]
+fn a_file_of_places_is_one_service_per_place() {
+    let text = "\
+# A bus driver per controller.
+instances usb
+program usb
+when usb$n
+grant usb$n.device none
+grant usb$n.hid.link send receive  # the class driver's
+serves nic$.n usb$n.out send
+watch usb$n.ping.tx ping 200
+";
+    assert_eq!(instances(text), Some("usb"));
+    let all = places("usb", text, most).unwrap();
+    let names: Vec<&str> = all.iter().map(|(name, _)| name.as_str()).collect();
+    assert_eq!(names, ["usb", "usb2", "usb3"]);
+    let read: Vec<Service> = all.iter().map(|(name, text)| service(name, text).unwrap()).collect();
+    assert_eq!(read[0].place, Some(("usb", 1)));
+    assert_eq!(read[2].place, Some(("usb", 3)));
+    assert_eq!(read[0].program, "usb");
+    assert_eq!(read[1].program, "usb");
+    assert_eq!(read[0].when, [Condition { fact: "usb", holds: true }]);
+    assert_eq!(read[1].when, [Condition { fact: "usb2", holds: true }]);
+    let handles: Vec<&str> = read[2].grants.iter().map(|g| g.handle).collect();
+    assert_eq!(handles, ["usb3.device", "usb3.hid.link"]);
+    assert_eq!(read[0].grants[0].handle, "usb.device");
+    assert_eq!((read[0].serves[0].name, read[1].serves[0].name, read[2].serves[0].name), ("nic", "nic.2", "nic.3"));
+    assert_eq!(read[1].watches[0].handle, "usb2.ping.tx");
+    // Line numbers are kept: an error in the file says its own line.
+    let broken = "instances usb\n\ngrant usb$n.device nothing\n";
+    let (name, text) = &places("usb", broken, most).unwrap()[1];
+    assert_eq!(service(name, text), Err(Error { line: 3, what: "no such right" }));
+    // A kind with no places in the table: no services.
+    assert!(places("card", "instances card\n", |_| 0).unwrap().is_empty());
+}
+
+#[test]
+fn an_each_line_is_one_line_per_place_from_its_first() {
+    let text = "\
+grant usbhid.link send receive
+grant keys.out send
+each usb 2 grant usbhid.link$n send receive
+grant usbhid.last receive
+each card 1 serves nic$.n card$n.out send if card$n
+";
+    let all = places("usbhid", text, most).unwrap();
+    assert_eq!(all.len(), 1);
+    let (name, text) = &all[0];
+    let read = service(name, text).unwrap();
+    assert_eq!(read.place, None);
+    let handles: Vec<&str> = read.grants.iter().map(|g| g.handle).collect();
+    assert_eq!(handles, ["usbhid.link", "keys.out", "usbhid.link2", "usbhid.link3", "usbhid.last"]);
+    assert!(read.grants[2].rights == SEND | RECEIVE);
+    let serves: Vec<(&str, &str)> = read.serves.iter().map(|s| (s.name, s.handle)).collect();
+    assert_eq!(serves, [("nic", "card.out"), ("nic.2", "card2.out")]);
+    assert_eq!(read.serves[1].only, Some(Condition { fact: "card2", holds: true }));
+    // From beyond the last place: nothing.
+    let none = expand("each usb 4 grant usbhid.link$n send receive\ngrant x none\n", 1, most).unwrap();
+    assert_eq!(service("x", &none).unwrap().grants.len(), 1);
+}
+
+#[test]
+fn places_are_read_strictly() {
+    let refused = |text: &str, what: &str| {
+        let error = expand(text, 1, most).err().or_else(|| service("x", &expand(text, 1, most).unwrap()).err());
+        assert_eq!(error.map(|e| e.what), Some(what), "{text:?}");
+    };
+    refused("instances disk\n", "instances of a kind init keeps no places for (KINDS)");
+    refused("instances usb card\n", "instances KIND");
+    refused("instances usb\neach usb 2 grant a none\n", "an each line in a file of places");
+    refused("each disk 2 grant a none\n", "each of a kind init keeps no places for (KINDS)");
+    refused("each usb 0 grant a none\n", "each KIND FROM: FROM a place's number, from 1");
+    refused("each usb x grant a none\n", "each KIND FROM: FROM a place's number, from 1");
+    refused("each usb 2\n", "each KIND FROM LINE...");
+    // $n only where `expand` puts it in.
+    refused("grant usb$n.device none\n", "a place's $n here: a file of places read without servicefile::expand, or $n in a plain file");
+    assert_eq!(service("x", "instances usb\n").unwrap_err().what, "a file of places, read without servicefile::expand");
+    assert_eq!(service("x", "each usb 2 grant a none\n").unwrap_err().what, "an each line, read without servicefile::expand");
+    assert_eq!(service("x", "place usb 0\n").unwrap_err().what, "place KIND NUMBER: a number from 1 to PLACES_MAX");
+    assert_eq!(service("x", "place usb 1\nplace usb 2\n").unwrap_err().what, "place KIND NUMBER, once, of a kind in KINDS");
+    assert_eq!(service("x", "place disk 1\n").unwrap_err().what, "place KIND NUMBER, once, of a kind in KINDS");
+    // review of k76-devmgr-2, bug 3: a plain file cannot claim a place
+    // by writing what `expand` leaves - only `instances KIND` gives one.
+    refused("place usb 2\ngrant a none\n", "place KIND NUMBER is expand's: a file of places says instances KIND");
+    refused("instances usb\nplace usb 2\n", "place KIND NUMBER is expand's: a file of places says instances KIND");
+    // ... and `$n` is a whole token's end, not any `$n` in a word:
+    // `$nic` is not `$n` then `ic` (it was put in as "2ic").
+    refused("instances usb\ngrant usb$nic.device none\n", "a place's $n here: a file of places read without servicefile::expand, or $n in a plain file");
+    refused("each usb 2 grant usbhid.link$name none\n", "a place's $n here: a file of places read without servicefile::expand, or $n in a plain file");
+    refused("instances usb\ngrant usb$.nx none\n", "a place's $n here: a file of places read without servicefile::expand, or $n in a plain file");
+    let put = expand("instances usb\ngrant usb$n.device none\ngrant usbhid.link$n none\nserves nic$.n usb$n.x send\n", 2, most).unwrap();
+    let read = service("x", &put).unwrap();
+    let handles: Vec<&str> = read.grants.iter().map(|g| g.handle).collect();
+    assert_eq!(handles, ["usb2.device", "usbhid.link2"]);
+    assert_eq!((read.serves[0].name, read.serves[0].handle), ("nic.2", "usb2.x"));
+    // A place the table does not have.
+    assert_eq!(expand("instances usb\n", 4, most).unwrap_err().what, "a place the kind does not have");
+    assert_eq!(expand("instances usb\n", 0, most).unwrap_err().what, "a place the kind does not have");
+}
+
+#[test]
+fn a_places_fact_is_its_kind_and_number() {
+    assert_eq!(place_fact("usb2"), Some(("usb", 2)));
+    assert_eq!(place_fact("card9"), Some(("card", 9)));
+    for word in ["usb", "usb1", "usb0", "usb02", "usb10", "usbx", "disk2", "card", "usb-disk"] {
+        assert_eq!(place_fact(word), None, "{word}");
+    }
+    assert!(is_fact("usb") && is_fact("usb4") && is_fact("card2") && is_fact("recovery"));
+    assert!(!is_fact("usb1") && !is_fact("usb10") && !is_fact("disk2"));
+    assert_eq!((suffix(1), suffix(2), suffix(9)), (String::new(), String::from("2"), String::from("9")));
+    assert_eq!(service("x", "when usb3\ngrant a none if card2\n").unwrap().when, [Condition { fact: "usb3", holds: true }]);
+    assert_eq!(fails("when usb1\n").what, "no such fact");
 }

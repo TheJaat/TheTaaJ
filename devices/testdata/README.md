@@ -91,3 +91,10 @@ revision 3 `_CPC` - performance 40/30/12/8, its controls the CPU's MSRs,
 800 and 3000 MHz its lowest and nominal frequencies:
 
     python3 tools/fake-ssdt.py devices/testdata/ssdt-cppc.aml --cpc 1
+
+For `acpi_pins` (k220-k245-1): the touchpad's table and, with it, the
+controllers only ACPI describes - AMD's I2C controller with a touchpad
+on it, AMD's GPIO controller, Intel's Sunrise Point-LP GPIO controller
+(the one the first touchpad's GpioInt names) and one switched off:
+
+    python3 tools/fake-ssdt.py devices/testdata/ssdt-pins.aml --touchpad 1 --pins 1

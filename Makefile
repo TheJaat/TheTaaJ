@@ -3043,9 +3043,11 @@ hibernate64-test: iso64 cprogs64 tfstool-rs
 	@TFSTOOL=$(TFSTOOL_RS) $(KERNEL64_DIR)/scripts/hibernate-test.sh $(ISO64_IMG) $(HIBERNATE64_LOG).disk $(HIBERNATE64_LOG)
 	@echo "hibernate64-test passed"
 
-# K245's resume after log-in (k245-user-1): ann's session hibernated by
-# the power button, sealed with her own ring; at the next boot bob's
-# log-in resumes nothing, ann's resumes it (hibernate-user-test.sh).
+# K245's resume after log-in (k245-user-1): a session hibernated by the
+# power button, sealed with its user's own ring, resumed only at that
+# user's log-in; an administrator's too, the waiting session said on the
+# log-in's screen and never written over by another's (k220-k245-1)
+# (hibernate-user-test.sh).
 HIBERNATE_USER64_LOG = $(BUILD_DIR)/hibernate-user64.log
 .PHONY: hibernate-user64-test
 hibernate-user64-test: iso64 cprogs64 tfstool-rs
@@ -3111,6 +3113,17 @@ thermal64-test: iso64 cprogs64 tfstool-rs
 	$(call make-test-disk,$(THERMAL64_LOG).disk)
 	@$(KERNEL64_DIR)/scripts/thermal-test.sh $(ISO64_IMG) $(THERMAL64_LOG).disk $(THERMAL64_LOG) $(CURDIR)/tools/fake-ssdt.py
 	@echo "thermal64-test passed"
+
+# Platform devices (platform-dev-1, K220): controllers only the AML
+# describes (tools/fake-ssdt.py --platform), on a pc-dimm that is not
+# RAM - power asks the kernel for each through the platform handle; two
+# granted and driven (gpio, i2chid), three refused, each for its reason.
+PLATFORM64_LOG = $(BUILD_DIR)/platform64.log
+.PHONY: platform64-test
+platform64-test: iso64 cprogs64 tfstool-rs
+	$(call make-test-disk,$(PLATFORM64_LOG).disk)
+	@$(KERNEL64_DIR)/scripts/platform-test.sh $(ISO64_IMG) $(PLATFORM64_LOG).disk $(PLATFORM64_LOG) $(CURDIR)/tools/fake-ssdt.py
+	@echo "platform64-test passed"
 
 # Suspend to RAM (K18, suspend-1): ACPI S3 from the shell and from a
 # lid's close, woken by QEMU's monitor; the shell, clock, disk and
@@ -5612,6 +5625,16 @@ usbtwo64-test: iso64 cprogs64 tfstool-rs
 	$(call hybrid64,$(USBTWO64_LOG).stick,--append 3 0x7f $(USBTWO64_LOG).disk)
 	@$(KERNEL64_DIR)/scripts/usb-two-test.sh $(ISO64_IMG) $(USBTWO64_LOG).disk $(USBTWO64_LOG).stick $(USBTWO64_LOG)
 	@echo "usbtwo64-test passed"
+
+# K76 step 2: four xHCI controllers, a place and a usb each - a mouse, a
+# stick and a keyboard past the first two - and an EHCI controller no
+# row drives, left alone.
+USBMANY64_LOG = $(BUILD_DIR)/usbmany-64
+.PHONY: usbmany64-test
+usbmany64-test: iso64 cprogs64 tfstool-rs
+	$(call make-test-disk,$(USBMANY64_LOG).disk)
+	@$(KERNEL64_DIR)/scripts/usb-many-test.sh $(ISO64_IMG) $(USBMANY64_LOG).disk $(USBMANY64_LOG)
+	@echo "usbmany64-test passed"
 
 # K11: the file service finds its volume in a GPT partition, on both
 # CPUs - each one's test disk wrapped in a GUID partition table by
@@ -10755,6 +10778,7 @@ TEST64_PARTS = \
 	sysinfo64-test \
 	aarch64-sysinfo-test \
 	thermal64-test \
+	platform64-test \
 	screenoff64-test \
 	quickboot64-test \
 	volumekept64-test \

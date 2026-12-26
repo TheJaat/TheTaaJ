@@ -45,6 +45,7 @@ pub mod acpi_ec;
 pub mod acpi_gpe;
 pub mod acpi_lid;
 pub mod i2c_hid;
+pub mod acpi_pins;
 pub mod acpi_power;
 pub mod acpi_sleep;
 pub mod acpi_thermal;
@@ -54,6 +55,44 @@ pub mod pin_retry;
 pub mod route_answer;
 /// The table's reader and its rules (K76, k76-devmgr-1).
 pub mod table;
+
+/// A service file's grant lines as init hands them over, for the tests
+/// that pin where a program reads a handle (K76 step 2): a file of places
+/// (`instances KIND`) as its place `place` (from 1) - `$n` that place's
+/// suffix - and an `each KIND FROM LINE` line once per place from FROM to
+/// the table's count, as servicefile::expand does.
+#[cfg(test)]
+pub(crate) fn grant_lines(program: &str, place: usize) -> alloc::vec::Vec<alloc::string::String> {
+    grant_lines_with(program, place, Kind::most)
+}
+
+/// `grant_lines` with each kind's count from `most` - a table with fewer
+/// places than the real one (`kind usb 3`).
+#[cfg(test)]
+pub(crate) fn grant_lines_with(program: &str, place: usize, most: impl Fn(Kind) -> usize) -> alloc::vec::Vec<alloc::string::String> {
+    extern crate std;
+    use alloc::string::{String, ToString};
+    let path = std::format!("{}/../user/services/{program}.service", env!("CARGO_MANIFEST_DIR"));
+    let text = std::fs::read_to_string(&path).unwrap_or_else(|error| panic!("{path}: {error}"));
+    let suffix = |n: usize| if n <= 1 { String::new() } else { n.to_string() };
+    let placed = text.lines().any(|line| line.trim().starts_with("instances "));
+    let mut grants = alloc::vec::Vec::new();
+    for line in text.lines().map(|line| line.split('#').next().unwrap_or("").trim()) {
+        let words: alloc::vec::Vec<&str> = line.split_whitespace().collect();
+        match words[..] {
+            ["each", kind, from, "grant", ..] => {
+                let kind = Kind::named(kind).expect("a kind");
+                for n in from.parse::<usize>().expect("FROM")..=most(kind) {
+                    grants.push(words[3..].join(" ").replace("$n", &suffix(n)));
+                }
+            }
+            ["grant", ..] if placed => grants.push(line.replace("$n", &suffix(place))),
+            ["grant", ..] => grants.push(line.to_string()),
+            _ => {}
+        }
+    }
+    grants
+}
 
 /// What a driver is to the rest of the system: the service it stands
 /// in for. init wires each kind to its clients (fs to the disk, net to
@@ -98,6 +137,11 @@ impl Kind {
     /// which one `hid` drives together.
     pub const fn most(self) -> usize {
         TABLE.most(self)
+    }
+
+    /// The kind of this name (the table's), if there is one.
+    pub const fn named(name: &str) -> Option<Kind> {
+        table::kind_named(name)
     }
 
     /// Its name in the table's `kind` and `driver` lines.
@@ -147,6 +191,10 @@ pub enum Match {
     PciList(table::List),
     /// `mmio`: a virtio device in memory of this kind, version 1 or 2.
     Mmio(u32),
+    /// `dt`: a device-tree node (AArch64's and RISC-V's boards) whose
+    /// `compatible` list names this, as "vendor,device" (K76 step 2).
+    /// Not virtio's own "virtio,mmio": those are matched by their kind.
+    Dt(&'static str),
 }
 
 /// One row: a driver and what it takes.
@@ -277,7 +325,7 @@ impl Match {
             Match::PciList(table::List::IntelI219) => e1000::pch::i219(pci.vendor, pci.device).is_some(),
             Match::PciList(table::List::LpssI2c) => pci.vendor == hid::designware::lpss::VENDOR && hid::designware::lpss::IDS.contains(&pci.device),
             Match::PciList(table::List::IntelDisplay) => pci.class == 3 && intel_display::generation(pci.vendor, pci.device).is_some(),
-            Match::Mmio(_) => false,
+            Match::Mmio(_) | Match::Dt(_) => false,
         }
     }
 
@@ -306,6 +354,24 @@ pub fn for_mmio(kind: u32, version: u32) -> Option<&'static Driver> {
 /// The drivers that set their device up with channel commands too
 /// (virtio::ccw): blk, and nic (k172-4).
 pub const CHANNEL_DRIVERS: &[&str] = &["blk", "nic"];
+
+/// The driver for a device-tree node whose `compatible` property is
+/// `compatible` - its strings each ended by a NUL, the most particular
+/// first, as the tree holds them (K76 step 2). The node's first string a
+/// row names wins, whatever the rows' order: "brcm,bcm2711-xhci" then
+/// "generic-xhci" is the board's own driver if there is a row for it,
+/// else the generic one - Linux's order too. None for a node no row
+/// names, and for virtio's ("virtio,mmio": `for_mmio`, by its kind).
+pub fn for_dt(compatible: &[u8]) -> Option<&'static Driver> {
+    dt_in(DRIVERS, compatible)
+}
+
+/// `for_dt` among `rows` (a test's table too).
+pub fn dt_in<'a>(rows: &'a [Driver], compatible: &[u8]) -> Option<&'a Driver> {
+    compatible
+        .split(|&byte| byte == 0)
+        .find_map(|name| rows.iter().find(|driver| matches!(driver.matches, Match::Dt(row) if row.as_bytes() == name)))
+}
 
 /// The USB sticks' buffer (K78): DMA memory of the xHCI controller's,
 /// given by init to usb, which hands it to usbstorage - a page for a
@@ -646,7 +712,10 @@ mod tests {
     fn dma_is_per_driver_and_the_same_on_every_row() {
         for row in DRIVERS {
             assert_eq!(dma_pages(row.name), Some(row.dma_pages), "{}'s rows disagree", row.name);
-            assert!(row.dma_pages >= 1 && row.dma_pages <= GPU_DMA_PAGES, "{}: {} pages", row.name, row.dma_pages);
+            // A dt row's device is a platform device: no DMA (platform-dev-1).
+            let least = if matches!(row.matches, Match::Dt(_)) { 0 } else { 1 };
+            assert!(row.dma_pages >= least && row.dma_pages <= GPU_DMA_PAGES, "{}: {} pages", row.name, row.dma_pages);
+            assert!(!matches!(row.matches, Match::Dt(_)) || row.dma_pages == 0, "{}: a dt row with DMA", row.name);
         }
         assert_eq!(dma_pages("blk"), Some(BLK_DMA_PAGES));
         assert_eq!(dma_pages("ahci"), Some(257));
@@ -682,8 +751,9 @@ mod tests {
         assert_eq!(taken.take(Kind::Card), None);
         // One of each of the rest.
         assert_eq!((taken.take(Kind::Audio), taken.take(Kind::Audio)), (Some(0), None));
-        // Two USB controllers (K76).
-        assert_eq!((taken.take(Kind::Usb), taken.take(Kind::Usb), taken.take(Kind::Usb)), (Some(0), Some(1), None));
+        // Four USB controllers (K76 step 2; two until then).
+        assert_eq!((taken.take(Kind::Usb), taken.take(Kind::Usb), taken.take(Kind::Usb)), (Some(0), Some(1), Some(2)));
+        assert_eq!((taken.take(Kind::Usb), taken.take(Kind::Usb)), (Some(3), None));
         // Two screens: a virtio GPU and a standard VGA (K217).
         assert_eq!((taken.take(Kind::Gpu), taken.take(Kind::Gpu), taken.take(Kind::Gpu)), (Some(0), Some(1), None));
         for n in 0..4 {
@@ -694,5 +764,47 @@ mod tests {
         assert_eq!(taken.take(Kind::Disk), Some(1), "a disk given back is free again");
         assert_eq!(taken.take(Kind::Card), None, "one card: net takes one");
         assert_eq!(taken.count(Kind::Input), 4);
+    }
+}
+
+/// usbstorage's startup handles (K76 step 2): the other controllers'
+/// links from OTHERS_AT, one per place after the first (usbstorage.service's
+/// `each usb 2`), then the system disk's `disk.in` and `disk.look.in`.
+pub mod usbstorage {
+    /// The second controller's link.
+    pub const OTHERS_AT: u64 = 4;
+
+    /// Where `disk.in` is with `most` USB places: after the `most - 1`
+    /// other controllers' links.
+    pub const fn disk_handle(most: usize) -> u64 {
+        OTHERS_AT + most as u64 - 1
+    }
+
+    /// With the device table's count: what usbstorage reads.
+    pub const DISK_HANDLE: u64 = disk_handle(crate::Kind::Usb.most());
+    /// How many other controllers' links it has: the table's places
+    /// after the first - fewer than controllers::MOST - 1 with `kind usb
+    /// 3`, and those handles past them are the disk's.
+    pub const OTHERS: usize = crate::Kind::Usb.most() - 1;
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        /// review of k76-devmgr-2, bug 1: with fewer places than
+        /// controllers::MOST (`kind usb 3`, which the table accepts),
+        /// `disk.in` and `disk.look.in` move down - usbstorage must read
+        /// them where the file puts them, or it serves the read-only
+        /// channel as the writable disk.
+        #[test]
+        fn usbstorage_reads_the_disk_where_its_file_puts_it_for_every_count() {
+            for most in 1..=usb::class::controllers::MOST {
+                let grants = crate::grant_lines_with("usbstorage", 1, |kind| if kind == crate::Kind::Usb { most } else { kind.most() });
+                let place = |name: &str| grants.iter().position(|line| line.split_whitespace().nth(1) == Some(name)).map(|p| p as u64);
+                assert_eq!(place("disk.in"), Some(disk_handle(most)), "disk.in with {most} USB places");
+                assert_eq!(place("disk.look.in"), Some(disk_handle(most) + 1), "disk.look.in with {most} USB places");
+                assert_eq!(place("usbstorage.link2").unwrap_or(OTHERS_AT), OTHERS_AT);
+            }
+        }
     }
 }

@@ -869,6 +869,20 @@ fn the_input_mode_is_set_with_set_report() {
 }
 
 #[test]
+fn amds_controllers_are_known_by_acpi_id_with_their_clocks() {
+    use designware::{amd, lpss};
+    assert!(amd::is_i2c("AMDI0010") && amd::is_i2c("AMD0010") && amd::is_i2c("AMDI0510"));
+    assert!(!amd::is_i2c("AMDI0019") && amd::SHARED_WITH_PSP.contains(&"AMDI0019"), "the PSP's bus is not driven");
+    assert!(!amd::is_i2c("AMDI0030"), "the GPIO controller");
+    assert_eq!(amd::clock_khz("AMDI0010"), 150_000);
+    assert_eq!(amd::clock_khz("AMD0010"), 133_000);
+    assert_eq!(amd::clock_khz("AMDI0510"), lpss::CLOCK_UNKNOWN_KHZ, "no clock known: the highest");
+    // At 150 MHz, 400 kHz: counts from the clock, a bus no faster than asked.
+    let (high, low) = designware::scl_counts(amd::clock_khz("AMDI0010"), Speed::Fast);
+    assert!(150_000 / (high + 8 + low + 1) <= 400, "{high}/{low}");
+}
+
+#[test]
 fn lpss_controllers_are_known_by_id_and_given_the_firmwares_counts() {
     use designware::lpss;
     assert!(lpss::is_i2c(0x9d60) && lpss::is_i2c(0xa0e8) && !lpss::is_i2c(0x9d27), "0x9d27 is Sunrise Point's UART");

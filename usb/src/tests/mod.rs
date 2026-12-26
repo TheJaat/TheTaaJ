@@ -67,6 +67,19 @@ fn the_controller_is_taken_from_the_firmware_reset_and_started() {
     assert_eq!(sim.0.borrow().commands.len(), 301);
 }
 
+/// review of k76-devmgr-2, bug 2: ports are said 50 apart per
+/// controller (class::controllers::PORTS), so a controller with a 51st
+/// root port would say it as the next controller's first - and a stick
+/// without a serial number (disks::Identity::same_stick, by port) could
+/// be taken for another. Such a controller is refused, plainly.
+#[test]
+fn a_controller_with_more_root_ports_than_are_said_apart_is_refused() {
+    let sim = Sim::new(usize::from(crate::class::controllers::PORTS) + 1, 2);
+    assert_eq!(start(&sim).err(), Some("the controller has more than 50 root ports: they would be said as the next controller's"));
+    let sim = Sim::new(usize::from(crate::class::controllers::PORTS), 2);
+    assert!(start(&sim).is_ok(), "50 are said apart");
+}
+
 #[test]
 fn a_controller_that_will_not_be_had_is_refused() {
     let sim = Sim::new(4, 2);
@@ -1481,13 +1494,46 @@ fn two_controllers_devices_are_told_apart() {
     }
     assert_eq!(Message::Dump.from_controller(controllers::MOST), None);
     // Which controller a slot is on, at each end of each's.
-    for (slot, number) in [(0, 0), (1, 0), (32, 0), (33, 1), (64, 1), (u8::MAX, 1)] {
+    for (slot, number) in [(0, 0), (1, 0), (32, 0), (33, 1), (64, 1), (65, 2), (96, 2), (97, 3), (128, 3), (129, 3), (u8::MAX, 3)] {
         assert_eq!(controllers::of(slot), number, "slot {slot}");
     }
-    // A port past 155 on the second stays a port.
+    // A port past 105 on the fourth stays a port.
     let Message::Attached(mut device) = messages(1).0[0] else { panic!("the first is a device") };
-    device.port = 200;
-    assert!(matches!(Message::Attached(device).from_controller(1), Some(Message::Attached(d)) if d.port == u8::MAX));
+    device.port = 106;
+    assert!(matches!(Message::Attached(device).from_controller(3), Some(Message::Attached(d)) if d.port == u8::MAX));
+}
+
+#[test]
+fn every_controllers_devices_are_told_apart() {
+    // K76 step 2: up to controllers::MOST, each its slots and ports moved
+    // up by its number, and back for its own bus driver.
+    use crate::class::{controllers, Message};
+    assert_eq!(controllers::MOST, 4);
+    for number in 0..controllers::MOST {
+        let (theirs, _) = messages(7);
+        let (ours, _) = messages(7 + number as u8 * controllers::SLOTS);
+        for (message, moved) in theirs.iter().zip(&ours) {
+            let got = message.from_controller(number).expect("a slot that is right");
+            let mut expected = *moved;
+            if let Message::Attached(device) = &mut expected {
+                device.port += number as u8 * controllers::PORTS;
+            }
+            assert_eq!(got, expected, "controller {number}");
+            assert_eq!(controllers::of(7 + number as u8 * controllers::SLOTS), number);
+            if !matches!(message, Message::Attached(_)) {
+                assert_eq!(got.for_controller(), *message, "controller {number}, back");
+            }
+        }
+    }
+    // Ports as said: the fourth's port 3 is 153, never another's.
+    let Message::Attached(device) = messages(1).0[0] else { panic!("the first is a device") };
+    let said: Vec<u8> = (0..controllers::MOST)
+        .map(|n| match Message::Attached(device).from_controller(n) {
+            Some(Message::Attached(d)) => d.port,
+            _ => 0,
+        })
+        .collect();
+    assert_eq!(said, [device.port, device.port + 50, device.port + 100, device.port + 150]);
 }
 
 /// usb-mic-1: what a microphone's events brought, as its class driver

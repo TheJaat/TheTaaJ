@@ -33,7 +33,7 @@
 #![no_main]
 
 use abi::{power, PowerInfo};
-use devices::{i2c_hid, acpi_backlight, acpi_regions, acpi_battery, acpi_cppc, acpi_cstate, acpi_ec, acpi_notify, acpi_pstate, acpi_gpe, acpi_lid, acpi_power, acpi_sleep, acpi_thermal, acpi_wake, savings, suspend_hold};
+use devices::{i2c_hid, acpi_pins, acpi_backlight, acpi_regions, acpi_battery, acpi_cppc, acpi_cstate, acpi_ec, acpi_notify, acpi_pstate, acpi_gpe, acpi_lid, acpi_power, acpi_sleep, acpi_thermal, acpi_wake, savings, suspend_hold};
 use taaj::{println, Handle};
 
 // K14's Route: the number init sends (abi::power::ROUTE) is the one
@@ -50,6 +50,7 @@ const _: () = assert!(power::I2C_HID == protocols::power::OP_I2C_HID);
 const _: () = assert!(power::THERMAL == protocols::power::OP_THERMAL);
 // m7-power-1's Savings (K247), sent on power.watch as Thermal is.
 const _: () = assert!(power::SAVINGS == protocols::power::OP_SAVINGS);
+const _: () = assert!(power::PLATFORM_DEVICES == protocols::power::OP_PLATFORM_DEVICES);
 
 extern crate alloc;
 
@@ -172,6 +173,11 @@ struct SpeedFan {
 struct Firmware {
     /// The HID-over-I2C devices (i2c-hid-1, K220), for I2C_HID.
     touchpads: alloc::vec::Vec<i2c_hid::Touchpad>,
+    /// The controllers only the AML describes that the kernel granted
+    /// (platform-dev-1, abi::device::PLATFORM): what their drivers are
+    /// told, and the device handle a copy of which each is given
+    /// (PLATFORM_DEVICES).
+    granted: alloc::vec::Vec<(acpi_pins::Granted, Handle)>,
     aml: aml::Interpreter,
     zones: alloc::vec::Vec<ZoneWatch>,
     /// The zones' fans, each once however many zones list it, and which
@@ -498,7 +504,7 @@ const CRITICAL_GRACE: u64 = 30 * abi::TICKS_PER_SECOND;
 
 impl Firmware {
     /// The tables (the DSDT first) loaded; None if none loads.
-    fn load(tables: &[&[u8]], ec_ports: Option<(u16, u16)>, blocks: alloc::vec::Vec<acpi_gpe::Block>) -> Option<Firmware> {
+    fn load(tables: &[&[u8]], ec_ports: Option<(u16, u16)>, blocks: alloc::vec::Vec<acpi_gpe::Block>, platform: Platform) -> Option<Firmware> {
         let mut aml = aml::Interpreter::new();
         let mut machine = Machine { ec: None, ports: BytePorts::with_windows() };
         let mut loaded = 0;
@@ -596,7 +602,8 @@ impl Firmware {
         // K220 (i2c-hid-1): the touchpads and touchscreens on I2C, which
         // only the namespace describes - found once, told to their
         // driver when it asks (I2C_HID).
-        let (touchpads, problems) = i2c_hid::find(&mut aml, &mut machine);
+        let devices = aml.devices(&mut machine);
+        let (touchpads, problems) = i2c_hid::find_in(&mut aml, &mut machine, &devices);
         for t in &touchpads {
             let controller = t.pci.map_or(alloc::string::String::from("a controller not on PCI"), |(d, f)| alloc::format!("PCI 00:{d:02x}.{f}"));
             let pin = t.gpio.map_or(alloc::string::String::from("no GPIO interrupt"), |p| alloc::format!("GPIO pin {p:#x}"));
@@ -607,8 +614,54 @@ impl Firmware {
             println!("[power] I2C-HID: {problem}");
         }
         machine.ports.say_served("at the firmware's start");
+        // K220 (k220-k245-1): the controllers only the namespace describes
+        // - the GPIO controller a touchpad's interrupt is on, AMD's I2C
+        // controllers - and each touchpad's interrupt pin, said for a
+        // laptop's log. Each a driver here can drive is asked of the
+        // kernel through the platform handle (platform-dev-1,
+        // abi::device::PLATFORM): whole pages and its line, which the
+        // kernel checks are no memory, no other device's and no line
+        // another holds. What it grants goes to the gpio driver and to
+        // i2chid when they ask (PLATFORM_DEVICES).
+        let controllers = acpi_pins::controllers(&devices);
+        let pins = acpi_pins::pin_interrupts(&devices);
+        let handle = platform.handle();
+        let mut granted = alloc::vec::Vec::new();
+        for c in &controllers {
+            let described = acpi_pins::describe(c);
+            let ask = match acpi_pins::platform_ask_or_why(c, 4096) {
+                Ok(ask) => ask,
+                Err(why) => {
+                    println!("[power] ACPI-only: {described} - {why}");
+                    continue;
+                }
+            };
+            let Some(platform) = handle else {
+                println!("[power] ACPI-only: {described} - no platform handle to ask the kernel with");
+                continue;
+            };
+            match taaj::device::platform_acpi(platform, ask.start, ask.size, ask.route) {
+                Ok(device) => {
+                    println!("[power] ACPI-only: {described} - granted by the kernel ({:#x}, {:#x} bytes), for its driver", ask.start, ask.size);
+                    granted.push((acpi_pins::Granted::of(c, &ask, &pins), device));
+                }
+                Err(error) => println!("[power] ACPI-only: {described} - the kernel refused it ({error:?})"),
+            }
+        }
+        // Every controller asked: the platform handles are sealed - no
+        // new platform device for anyone from now on, a power started
+        // again given only what was granted (the third review of
+        // platform-dev-1) - and this one let go, so that nothing power
+        // runs later, the AML's methods among it, can ask with it. A power
+        // started again is given it again by init.
+        drop(platform);
+        for pin in &pins {
+            println!("[power] I2C-HID: {}", acpi_pins::describe_pin(pin, &controllers));
+        }
+        drop(devices);
         Some(Firmware {
             touchpads,
+            granted,
             aml,
             zones,
             fans: alloc::vec::Vec::new(),
@@ -1870,7 +1923,38 @@ impl Watchers {
     }
 }
 
+/// The kernel's platform handle (platform-dev-1), sealed and let go when
+/// this is dropped - on every path out of `start`, an early error, a
+/// machine whose power is not ACPI's, or AML that does not load among
+/// them, and after the asks where they are made (the fifth review: a
+/// power that never reached its asks left the handles open for good).
+/// Sealing early harms nothing: init asks for a tree's nodes before
+/// power starts, and a power started again finds its grants again.
+struct Platform(Option<Handle>);
+
+impl Platform {
+    fn take() -> Platform {
+        Platform(taaj::startup_handle(::devices::power::PLATFORM_HANDLE))
+    }
+
+    fn handle(&self) -> Option<Handle> {
+        self.0
+    }
+}
+
+impl Drop for Platform {
+    fn drop(&mut self) {
+        if let Some(platform) = self.0.take() {
+            if let Err(error) = taaj::device::platform_seal(platform) {
+                println!("[power] the platform handle could not be sealed ({error:?})");
+            }
+            let _ = taaj::close(platform);
+        }
+    }
+}
+
 fn start(described: Handle) -> Result<(Way, Option<Firmware>, Option<(u8, u8)>), &'static str> {
+    let platform = Platform::take();
     let mut message = [0u8; 64];
     let mut handles = [0u64; abi::MESSAGE_HANDLES_MAX as usize];
     let (n, count) = taaj::receive(described, &mut message, &mut handles).map_err(|_| "no description from init")?;
@@ -1881,12 +1965,12 @@ fn start(described: Handle) -> Result<(Way, Option<Firmware>, Option<(u8, u8)>),
     match info.kind {
         power::PSCI => Ok((Way::Firmware(handles[0], "PSCI"), None, None)),
         power::SBI => Ok((Way::Firmware(handles[0], "SBI"), None, None)),
-        power::ACPI => acpi_start(&info, &handles[..count]),
+        power::ACPI => acpi_start(&info, &handles[..count], platform),
         _ => Err("a kind of power control this program does not know"),
     }
 }
 
-fn acpi_start(info: &PowerInfo, handles: &[Handle]) -> Result<(Way, Option<Firmware>, Option<(u8, u8)>), &'static str> {
+fn acpi_start(info: &PowerInfo, handles: &[Handle], platform: Platform) -> Result<(Way, Option<Firmware>, Option<(u8, u8)>), &'static str> {
     // The ports: every handle after the tables' - but the SCI's line,
     // the last, if it came.
     let (ports, sci) = match info.sci {
@@ -1945,7 +2029,7 @@ fn acpi_start(info: &PowerInfo, handles: &[Handle]) -> Result<(Way, Option<Firmw
     if info.gpe1_block != 0 {
         blocks.push(acpi_gpe::Block { port: info.gpe1_block, length: info.gpe1_length, base: u32::from(info.gpe1_base) });
     }
-    let firmware = Firmware::load(&tables, ec_ports, blocks);
+    let firmware = Firmware::load(&tables, ec_ports, blocks, platform);
     let button = sci.and_then(|line| arm_button(info, &controls).map(|events| (events, line)));
     Ok((Way::Acpi(controls, types, button), firmware, s3))
 }
@@ -2895,10 +2979,22 @@ fn main() -> i64 {
     // minute: a bus started again hears it within a minute, and suspends
     // nothing meanwhile. Step 1: only devices no class driver took, after
     // 2 s.
-    let usb_policy = [(taaj::startup_handle(devices::usb_power::POWER_HANDLES[0]), "the bus"), (taaj::startup_handle(devices::usb_power::POWER_HANDLES[1]), "the second controller's bus")];
+    // One per controller the device table drives (K76 step 2: power.service's
+    // `each usb 1`), from handle 4.
+    let usb_policy: [(Option<taaj::Handle>, &str); usb::class::controllers::MOST] = core::array::from_fn(|number| {
+        let channel = if number < devices::Kind::Usb.most() { taaj::startup_handle(devices::usb_power::power_handle(number)) } else { None };
+        let which = match number {
+            0 => "the bus",
+            1 => "the second controller's bus",
+            2 => "the third controller's bus",
+            3 => "the fourth controller's bus",
+            _ => "a further controller's bus",
+        };
+        (channel, which)
+    });
     let mut next_usb_policy = taaj::ticks();
     // The policy last said for each bus: said again when it changes.
-    let mut usb_policy_said = [None; 2];
+    let mut usb_policy_said = [None; usb::class::controllers::MOST];
     let mut disk_profile = DiskProfile::new(system);
     // device-idle-3: the profile USB's policy came from last - kept
     // while passive cooling hides the chosen one; balanced (step 1, as
@@ -3125,6 +3221,30 @@ fn main() -> i64 {
             if taaj::send(handles[0], &answer, &[]).is_err() {
                 println!("[power] thermal: asked for the zones, and the asker had gone");
             }
+            let _ = taaj::close(handles[0]);
+            continue;
+        }
+        // PLATFORM_DEVICES (platform-dev-1): the gpio driver or i2chid,
+        // on its own channel init passes on with `asker` written by init
+        // (never power.watch: the review of platform-dev-1), asks which
+        // ACPI-only controllers the kernel granted - each of its own kind
+        // told with a copy of its device handle on the asker's channel,
+        // which is then closed.
+        if let (Some(asked), 1) = (protocols::power::PlatformDevices::decode(&message[..n]), count) {
+            let mut told = 0;
+            let theirs = firmware.as_ref().map_or(&[][..], |f| &f.granted[..]).iter().filter(|(granted, _)| ::devices::power::platform_told(asked.asker, granted.kind));
+            for (granted, device) in theirs {
+                let bytes = granted.encode();
+                let mut out = alloc::vec![0u8; bytes.len() + 8];
+                let Some(len) = protocols::power::PlatformDevice { controller: &bytes }.encode(&mut out) else { continue };
+                let Ok(copy) = taaj::duplicate(*device, abi::rights::ALL) else { continue };
+                if taaj::send(handles[0], &out[..len], &[copy]).is_ok() {
+                    told += 1;
+                } else {
+                    let _ = taaj::close(copy);
+                }
+            }
+            println!("[power] platform devices: asked by {} - {told} told", ::devices::power::platform_asker_name(asked.asker));
             let _ = taaj::close(handles[0]);
             continue;
         }
