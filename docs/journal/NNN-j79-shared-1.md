@@ -314,6 +314,15 @@ Found: the survived mutant (the NotThere clear was hidden by the refill clear; t
 
 Found: the survived mutant 24, and that `shared_after` looked up objects by the path after the request, which a rename by that request had changed. It now keeps the ids it found before.
 
+**Boots after the fifth review, each passed** (kernel 12d3b857, TheTaaJ 30997c7f7), one at a time:
+- smp64-test.
+- boot64-test: "library: 763 checks, all passed"; "/clibtwo: its shared object let go: 2 of its 4 pages read".
+- paged64-test and aarch64-paged-test: mmappaged's "16 pages written through one mapping, seen in another and by pread; a pwrite seen; kept after munmap: 0 wrong"; "/mapped.big: ... 256 of its 1544 / 1543 pages read".
+- fsbench64-test, dynpaged64-test, swap64-test.
+- quickboot64-test: 1.600 s to the shell.
+
+No "never settled", "could not be written back", "written after all" or "told to nobody" line in any of them: nothing lingered.
+
 **Boots after the fourth review, each passed** (kernel e726ac9b, TheTaaJ 1890ffead), one at a time:
 - smp64-test: passed on its own, and again inside boot64-test.
   - The first boot64-test run failed in its smp64 step: a watchdog NMI in `threads::reap` in the threads self-test's "churn" thread, with 2 CPUs. That code is untouched here, and other lanes see the same flake. The rerun passed.
