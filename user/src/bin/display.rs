@@ -339,8 +339,18 @@ struct Screen {
     textures_refused: bool,
     /// Rectangles whose blits a refused message took with it
     /// (k229-blend-2): composed again next frame - the CPU left holes
-    /// there for the GPU to fill.
+    /// there for the GPU to fill. In the desktop's pixels, as the damage
+    /// is: `drawn` holds each blit's and show's desktop rectangle as it
+    /// is made (the records themselves are in the screen's pixels - a
+    /// monitor's place and scale, or the magnifier's view).
     redo: Vec<Rect>,
+    drawn: Vec<Rect>,
+    /// Unbinds the driver's channel had no room for (k229-blend-2): sent
+    /// with the next flush, before its blits - a texture or share left
+    /// bound would be kept by the driver for good (16 textures at most).
+    /// A Bind or an Adopt of the same window takes its place: the driver
+    /// lets go whatever the window had first.
+    unbinds: Vec<u32>,
 }
 
 /// Where a part of the desktop is shown on the screen (k229-blend-1): the
@@ -402,11 +412,11 @@ impl Screen {
     /// the driver does the copies, then the blits, then shows it all.
     fn flush(&mut self) -> Option<u32> {
         let gpu = self.gpu?;
-        if self.changed.is_empty() && self.plane_record.is_none() && self.blits.is_empty() && self.shows.is_empty() && self.uploads.is_empty() {
+        if self.changed.is_empty() && self.plane_record.is_none() && self.blits.is_empty() && self.shows.is_empty() && self.uploads.is_empty() && self.unbinds.is_empty() {
             self.shades.clear();
             return None;
         }
-        let records = self.changed.rects().len() + 1 + self.uploads.len() + virtio::compose::BLIT_RECORDS * self.blits.len() + self.shows.len() + 1;
+        let records = self.changed.rects().len() + 1 + self.unbinds.len() + self.uploads.len() + virtio::compose::BLIT_RECORDS * self.blits.len() + self.shows.len() + 1;
         // The shades after them (k229-blend-1), as many as the message
         // and the driver's batch hold: past that a shadow or a grip is
         // missing over a GPU window for this frame - never the window's
@@ -427,6 +437,9 @@ impl Screen {
         }
         if let Some(record) = self.plane_record {
             message.extend_from_slice(&record);
+        }
+        for &window in &self.unbinds {
+            message.extend_from_slice(&virtio::compose::record([virtio::compose::MARK_UNBIND, window, 0, 0]));
         }
         // What windows' programs drew, for their textures (k229-blend-2):
         // the driver copies it up before any blit.
@@ -455,18 +468,17 @@ impl Screen {
         // A driver with no room: these join the next flush - but the
         // blits are of this frame, and a later frame sends its own.
         let sent = message.len() <= abi::MESSAGE_MAX as usize && taaj::send(gpu, &message, &[]).is_ok();
+        let drawn = core::mem::take(&mut self.drawn);
         if !sent {
             // The blits and shows lost: their places drawn again next
             // frame (holes left by the CPU are filled only by them).
-            for p in &self.blits {
-                self.redo.push(Rect::new(p.x as i32, p.y as i32, p.width * p.scale, p.height * p.scale));
-            }
-            self.redo.extend(self.shows.iter().map(|r| Rect::new(r.x as i32, r.y as i32, r.width, r.height)));
+            self.redo.extend(drawn);
         }
         (self.blits, self.shows, self.present) = (Vec::new(), Vec::new(), false);
         if !sent {
             return None;
         }
+        self.unbinds.clear();
         self.changed = virtio::gpu::Batch::default();
         self.plane_record = None;
         // Kept until sent, as the copies are: a texture missing what its
@@ -504,6 +516,7 @@ impl Screen {
             let _ = taaj::close(read);
             return false;
         }
+        self.unbinds.retain(|&w| w != window);
         true
     }
 
@@ -519,13 +532,18 @@ impl Screen {
             let _ = taaj::close(proof);
             return false;
         }
+        self.unbinds.retain(|&w| w != window);
         true
     }
 
-    /// Window `window` shows no share now (gpu.idl's Unbind).
+    /// Window `window` shows no share now (gpu.idl's Unbind) - nor its
+    /// memory's texture. A channel with no room keeps it for the next
+    /// flush (`unbinds`).
     fn unbind(&mut self, window: u32) {
         if let Some(gpu) = self.gpu {
-            let _ = taaj::send(gpu, &virtio::compose::record([virtio::compose::MARK_UNBIND, window, 0, 0]), &[]);
+            if taaj::send(gpu, &virtio::compose::record([virtio::compose::MARK_UNBIND, window, 0, 0]), &[]).is_err() && !self.unbinds.contains(&window) {
+                self.unbinds.push(window);
+            }
         }
     }
 
@@ -562,6 +580,7 @@ impl Screen {
             return;
         }
         self.blits.push(virtio::compose::Place { window, x: to_x as u32, y: to_y as u32, src_x: src_x as u32, src_y: src_y as u32, width: part.width, height: part.height, scale: s, clear: 255 - u32::from(opacity) });
+        self.drawn.push(part);
         self.present = true;
         let screen = Rect::new(0, 0, self.fb.width, self.fb.height);
         for shade in over {
@@ -580,6 +599,7 @@ impl Screen {
     /// The desktop's `area`, drawn by blits alone: shown on each monitor
     /// without a copy of the guest's memory (gpu.idl's Show).
     fn gpu_show(&mut self, area: Rect) {
+        self.drawn.push(area);
         let layout = self.layout;
         for (m, (x, y, width, height)) in layout.parts((area.x, area.y, area.width, area.height)) {
             let s = m.scale;
@@ -694,6 +714,8 @@ impl Screen {
                 // Its textures too (k229-blend-2); the next driver is asked
                 // afresh.
                 self.uploads.clear();
+                self.unbinds.clear();
+                self.drawn.clear();
                 self.textures_refused = false;
                 let shown = self.plane() && self.plane_at.is_some();
                 self.plane = Plane::None;
@@ -7433,7 +7455,7 @@ fn main() -> i64 {
         return 4;
     };
     let mut server = Server {
-        screen: Screen { fb, base, bytes, format, layout, arrow_scale: screen_scale, gpu, changed: virtio::gpu::Batch::default(), plane: Plane::None, plane_shape: None, plane_at: None, plane_record: None, blits: Vec::new(), shows: Vec::new(), present: false, serial: 0, shades: Vec::new(), shades_dropped: 0, answers: Vec::new(), driver_ended: false, arrow_at: None, arrow_touched: Vec::new(), outputs: None, uploads: Vec::new(), textures: true, textures_all: false, textures_refused: false, redo: Vec::new() },
+        screen: Screen { fb, base, bytes, format, layout, arrow_scale: screen_scale, gpu, changed: virtio::gpu::Batch::default(), plane: Plane::None, plane_shape: None, plane_at: None, plane_record: None, blits: Vec::new(), shows: Vec::new(), present: false, serial: 0, shades: Vec::new(), shades_dropped: 0, answers: Vec::new(), driver_ended: false, arrow_at: None, arrow_touched: Vec::new(), outputs: None, uploads: Vec::new(), textures: true, textures_all: false, textures_refused: false, redo: Vec::new(), drawn: Vec::new(), unbinds: Vec::new() },
         back,
         backdrop,
         theme: Theme::new(format),

@@ -46,6 +46,13 @@ The point of part 4 is that the CPU does not compose what the GPU draws. For eac
    - a monitor layout change made the driver drop the waiting uploads: every memory texture is uploaded whole again;
    - Bound named only the window, so an answer to an older Adopt (a window resized while asked) or to a Bind was taken as the newest Adopt's: an Adopt's answer now has bit 8 and the size asked, and only the newest one's counts; a failed first upload is refused (4) instead of answered 0;
    - a message with blits joined a batch that already had blits: the driver draws quads after every BLIT, so an earlier message's window could be drawn over a later one's above it - such a message now starts the next batch (`Extra::joins`).
+6. **A second review (of the fixes) found the rest**, fixed in the third commit:
+   - Bugs 5's redo put the lost blits' places in the screen's pixels (a monitor's place and scale, or the magnifier's view) into the damage, which is in the desktop's: with a second monitor, a scale or the magnifier the wrong place was drawn again and the holes stayed. Each blit's and show's desktop rectangle is now kept as it is made (`Screen::drawn`) and that is what is drawn again.
+   - An Unbind the driver's channel had no room for was lost, and the driver kept the texture for good (after 16, every Adopt refused): it is now kept (`Screen::unbinds`) and sent with the next flush; a Bind or an Adopt of the same window takes its place (the driver lets go whatever the window had first).
+   - An Adopt of a pager's memory (K88) would make the driver's copy wait on the pager, and the screen with it: the driver now takes plain memory only (MEMORY_READ's WrongType, status 8).
+   - An Adopt reaching a driver with no 3D side, or a bad record, had no answer: it is now refused (5), and the window leaves MemoryAsked.
+   - abi's and display.idl's comments said "on" was the default; by default only translucent windows are kept.
+   Not changed: an Unbind can overtake the blits of an earlier message still waiting in the driver's batch (the window's piece missing for that frame; the display draws the window again after an unbind) - the batch would have to be flushed from inside the driver's receive loop.
 4. **Every window's memory as a texture made opaque windows slower** on this host (no IOMMU): measured below. Changed: by default only translucent windows are adopted (the numbers are noisy - see below - but nothing showed opaque windows gaining).
 
 ## Tests (only what was run)

@@ -129,15 +129,18 @@ const _: () = assert!(compose::BLITS_MAX * compose::BLIT_WORDS * 4 <= virgl::SUB
 
 /// Bound's statuses past compose::Refused's (idl/gpu.idl).
 const BOUND_NO_CONTEXT: u32 = 4;
-const BOUND_NO_3D: u32 = 5;
+pub const BOUND_NO_3D: u32 = 5;
 /// Adopt's (k229-blend-2): the sizes do not fit the memory given, or
 /// there is no room (TEXTURES_MAX, or DMA memory for the copy).
 const BOUND_DOES_NOT_FIT: u32 = 6;
 const BOUND_NO_ROOM: u32 = 7;
+/// An Adopt of memory that is not plain (a pager's, K88, or a device's):
+/// a copy would wait on the pager, and with it the screen.
+const BOUND_NOT_PLAIN: u32 = 8;
 /// An Adopt's answer (k229-blend-2) has this bit in its status, and the
 /// size adopted: the display tells it from a Bind's, and a late answer
 /// to an older Adopt (a resized window's) from the newest one's.
-const BOUND_ADOPT: u32 = 0x100;
+pub const BOUND_ADOPT: u32 = 0x100;
 
 /// A window's memory kept as the compositor's texture (k229-blend-2):
 /// the window, the driver's resource, its size and the memory's row
@@ -782,6 +785,12 @@ impl Three {
         let size = taaj::memory_size(memory).unwrap_or(0);
         if !a.fits(size) {
             return refuse(self, BOUND_DOES_NOT_FIT, "its sizes do not fit its memory");
+        }
+        // Plain memory only: MEMORY_READ answers WrongType for a pager's
+        // object or a device's, without touching it (a copy of a pager's
+        // page would wait for its pager - and the screen with it).
+        if taaj::memory_read(memory, 0, &mut [0u8; 4]).is_err() {
+            return refuse(self, BOUND_NOT_PLAIN, "not plain memory (a pager's or a device's)");
         }
         self.unbind(device, window);
         if self.textures.len() >= virtio::texture::TEXTURES_MAX {

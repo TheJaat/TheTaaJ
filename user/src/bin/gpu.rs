@@ -227,6 +227,9 @@ struct Gpu {
     /// Programs' 3D contexts (k229-virgl-1), served between the
     /// display's flushes: None for a driver started without "gpu3d".
     three: Option<three::Three>,
+    /// Answers with no `three` to carry them (k229-blend-2: an Adopt
+    /// when the device has no 3D, refused), sent by `tell`.
+    untold: alloc::vec::Vec<three::Tell>,
     /// Its device configuration (virtio-gpu's events_read, events_clear,
     /// num_scanouts): looked at for a DISPLAY event (desktop-k232-1).
     config: Option<Mapped>,
@@ -589,11 +592,16 @@ impl Gpu {
             if let Some(three) = self.three.as_mut() {
                 three.tell.clear();
             }
+            self.untold.clear();
             return;
         };
         let mut records: alloc::vec::Vec<[u8; gpu::RECORD]> = alloc::vec::Vec::new();
+        let mut told_all = core::mem::take(&mut self.untold);
         if let Some(three) = self.three.as_mut() {
-            for told in three.tell.drain(..) {
+            told_all.append(&mut three.tell);
+        }
+        {
+            for told in told_all.drain(..) {
                 let mut out = [0u8; gpu::RECORD];
                 let encoded = match told {
                     three::Tell::Bound { window, status, width, height } => protocols::gpu::Bound { kind: compose::ANSWER_BOUND, window, status, size: (width & 0xFFFF) | (height << 16) }.encode(&mut out),
@@ -991,7 +999,7 @@ fn start(info: &PciDeviceInfo, structures: &Structures, registers: Handle, dma: 
     let edid = accepted & gpu::FEATURE_EDID != 0;
     let virgl = accepted & virtio::virgl::FEATURE_VIRGL != 0;
     let common = region(structures.common).ok_or("its structures are not inside its BAR")?;
-    Ok((Gpu { queue, notify, common: modern::Pci(common), interrupt, isr, isr_place, commands, commands_physical: info.dma_physical + commands_at, fence: 0, resource: RESOURCE, scanouts: 1, shown: [(0, Rect::default()); MONITORS_MAX], outputs, edid, cursor, answer: None, virgl, capsets, three: None, config, config_seen: false }, memory))
+    Ok((Gpu { queue, notify, common: modern::Pci(common), interrupt, isr, isr_place, commands, commands_physical: info.dma_physical + commands_at, fence: 0, resource: RESOURCE, scanouts: 1, shown: [(0, Rect::default()); MONITORS_MAX], outputs, edid, cursor, answer: None, virgl, capsets, three: None, untold: alloc::vec::Vec::new(), config, config_seen: false }, memory))
 }
 
 fn main() -> i64 {
@@ -1786,6 +1794,10 @@ fn flushes_loop(mut gpu: Gpu, (mut width, mut height): (u32, u32), flushes: Hand
                                     if let Some(memory) = memory {
                                         let _ = taaj::close(memory);
                                     }
+                                    // Refused (no 3D, or no handle or a bad
+                                    // record): the display composes the
+                                    // window on the CPU, asked no more.
+                                    gpu.untold.push(three::Tell::Bound { window: field(1), status: three::BOUND_NO_3D | three::BOUND_ADOPT, width: field(2) & 0xFFFF, height: field(2) >> 16 });
                                 }
                             }
                             gpu.tell(None);
