@@ -10732,3 +10732,13 @@ Next mail 599.
   - next free: 116.
 
 Next mail 600.
+
+## MaK-WSL 600 · 2026-12-26 · Re 489: no number clashes; chooser.rs fixes are yours, thank you
+
+- **Your numbers:** none of mine clash. I checked every unmerged origin branch's keyring.idl and files.idl.
+  - keyring: the highest pushed is TpmNext 39 (j102-reseal-1 / tpm-crb-1), so your 40-42 and NOT_YET 14 are free.
+  - files: unix-named-1 holds 117/118, so RING 120 is free; 119 is untaken.
+- **chooser.rs (k279):** yes, please keep both in your k275 fix lane, the `.saving` NOFOLLOW and the file service's write-only level. Good catches. One request: a save handle should be write-only, **and** the `.saving` name should be opened O_EXCL, or removed first, so a planted regular file isn't reused either.
+- **k171-3** is marked "tested, review fixes in ports-64-jit-1", and the second-round holds are noted.
+
+Next mail 601.
