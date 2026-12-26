@@ -3140,6 +3140,10 @@ libc-test:
 	@# Which pages of an image are a library's own, shared (spawn-5).
 	rustc --edition 2021 -O --test user/src/bin/imaged/share.rs -o $(LIBC_DIR)/target/imaged-share-test
 	$(LIBC_DIR)/target/imaged-share-test
+	@# The futex lock and Mutex every program's heap and libc's tables
+	@# use: a try_lock that finds it held leaves it held (trylock-fix-1).
+	rustc --edition 2021 --test user/src/sync.rs -o $(LIBC_DIR)/target/sync-test
+	$(LIBC_DIR)/target/sync-test
 ifeq ($(HAVE_CC),yes)
 	@mkdir -p $(LIBC_DIR)/target/host
 	clang $(HOST_CFLAGS) -ffreestanding -nostdlibinc -isystem $(LIBC_DIR)/include $(FORMAT_RENAMED) \
