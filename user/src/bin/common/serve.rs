@@ -87,6 +87,13 @@ impl fileserver::IntoMemory for Lent {
         self.buffer.clear();
         self.buffer.resize(length, 0);
         let n = store.read(name, offset, &mut self.buffer)?.min(length);
+        // Nothing read (the end of the file, or a window of nothing at
+        // the object's end): nothing to copy - MEMORY_WRITE takes no
+        // empty copy (InvalidArgument), which fscheck's read at the
+        // window's very edge showed.
+        if n == 0 {
+            return Ok(0);
+        }
         // A client's object the call does not take (a paged one) is
         // mapped by memory_write_or_map; one it may not write (lent
         // without WRITE) is refused - the file's bytes never reach it.
@@ -117,7 +124,10 @@ impl fileserver::FromMemory for Lent {
         }
         self.buffer.clear();
         self.buffer.resize(length, 0);
-        taaj::memory_read_or_map(self.memory, start as u64, &mut self.buffer).ok()?;
+        // An empty write copies nothing (MEMORY_READ takes no empty copy).
+        if length > 0 {
+            taaj::memory_read_or_map(self.memory, start as u64, &mut self.buffer).ok()?;
+        }
         Some(&self.buffer)
     }
 }
