@@ -1931,18 +1931,27 @@ fn ask_init(
         };
         // Busy (abi::init::BUSY, the third review): init could not check
         // one more start for build-code now, and handed every handle but
-        // the reply's channel back, in order. Asked again a little later,
-        // CARRY_BUSY_TRIES times; then without build-code, on init's own
-        // channel, from the image imaged prepares (as any start).
+        // the reply's channel back, in order. Asked again a little later
+        // (`after_busy`: longer each time, drawn, some 2 to 3 s in all);
+        // then without build-code, on init's own channel, from the image
+        // imaged prepares (as any start) - said on standard error, never
+        // silently (the fourth review).
         match reply {
             Ok((n, count)) if carried.is_some() && &answer[..n] == abi::init::BUSY && count + 1 == given.len() => {
                 let _ = taaj::close(mine);
                 given.clear();
                 given.extend_from_slice(&process[..count]);
                 busy += 1;
-                if busy < CARRY_BUSY_TRIES {
-                    taaj::sleep(busy);
-                    continue;
+                match crate::imaged::after_busy(busy, taaj::monotonic_ns() ^ taaj::process_id()) {
+                    crate::imaged::AfterBusy::Again(ticks) => {
+                        taaj::sleep(ticks);
+                        continue;
+                    }
+                    crate::imaged::AfterBusy::Without(said) => {
+                        let line = alloc::format!("posix_spawn: {said}\n");
+                        // SAFETY: the line's bytes, for as long as the call.
+                        let _ = unsafe { crate::descriptors::write(2, line.as_ptr().cast(), line.len()) };
+                    }
                 }
                 if let Some(channel) = carried.take() {
                     let _ = taaj::close(channel);
@@ -1986,12 +1995,6 @@ fn ask_init(
         Err(_) => Err(EIO),
     }
 }
-
-/// How often a start asking for build-code is asked again when init
-/// answers busy (abi::init::BUSY: every thread it checks starts on is
-/// taken), waiting a tick more each time - some 0.3 s in all -
-/// before it is asked without build-code (k261-cargo-2's third review).
-const CARRY_BUSY_TRIES: u64 = 8;
 
 /// The exec family (J57): this process becomes `path`, keeping its pid -
 /// whoever waits for it, its parent, sees the new program end. What the

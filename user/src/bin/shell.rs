@@ -3254,12 +3254,16 @@ impl Shell {
             match answered {
                 Ok((n, count)) if carried.is_some() && &reply[..n] == abi::init::BUSY && count + 1 == handles.len() => {
                     busy += 1;
-                    if busy == CARRY_BUSY_TRIES {
-                        close_all(handle[..count].iter().copied().chain(carried));
-                        tell!(self, "run: {name}: init is checking as many rustc starts for build-code as it can; try again\n");
-                        return None;
+                    // As libc's posix_spawn: again after a drawn wait, some
+                    // 2 to 3 s in all - then nothing started, and said.
+                    match imaged_decide::after_busy(busy, taaj::monotonic_ns() ^ taaj::process_id()) {
+                        imaged_decide::AfterBusy::Again(ticks) => taaj::sleep(ticks),
+                        imaged_decide::AfterBusy::Without(_) => {
+                            close_all(handle[..count].iter().copied().chain(carried));
+                            tell!(self, "run: {name}: init is checking as many rustc starts for build-code as it can; try again\n");
+                            return None;
+                        }
                     }
-                    taaj::sleep(busy);
                     let Ok((ours, theirs)) = taaj::channel_create() else {
                         close_all(handle[..count].iter().copied().chain(carried));
                         self.tell(b"cannot reach init: cannot run programs\n");
@@ -3297,11 +3301,6 @@ impl Shell {
         }
     }
 }
-
-/// How often the shell asks again for a start init answered busy
-/// (abi::init::BUSY), a tick more each time, before it gives up
-/// (k261-cargo-2's third review; libc's posix_spawn asks as often).
-const CARRY_BUSY_TRIES: u64 = 8;
 
 impl Shell {
     /// Waits for the foreground programs to end - one, or the several

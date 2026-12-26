@@ -362,6 +362,10 @@ pub fn registry_for<H, E>(handing: Handing, duplicate: impl FnOnce() -> Option<H
 ///   - `asked`: CARRY_CODE is set;
 ///   - `on_carried`: the request came on `carried.build-code`'s channel
 ///     (init's "carry.requests") - the asker holds that name;
+///   - `named`: the program is started as /bin/rustc, the path init
+///     checks the signature of (the fourth review): rustc finds its
+///     standard library and codegen backends by its own path, so the
+///     signed file started as /tmp/x/bin/rustc would take /tmp/x's;
 ///   - `fits`: the memory object init starts is no larger than the file
 ///     /bin/signed lists, rounded up to a page, and zero past it
 ///     (`object_fits`);
@@ -372,11 +376,13 @@ pub fn registry_for<H, E>(handing: Handing, duplicate: impl FnOnce() -> Option<H
 ///     (`dynamic`, read after the signature check sealed it);
 ///   - `arguments`: `code_arguments_refusal`'s answer for its arguments.
 /// A disk with no key trusted signs nothing: no build-code.
-pub fn code_refusal(on_carried: bool, asked: bool, fits: bool, signed: bool, dynamic: Option<bool>, arguments: Option<&'static str>) -> Option<&'static str> {
+pub fn code_refusal(on_carried: bool, asked: bool, named: bool, fits: bool, signed: bool, dynamic: Option<bool>, arguments: Option<&'static str>) -> Option<&'static str> {
     if !asked {
         Some("not asked for")
     } else if !on_carried {
         Some("not asked on carried.build-code's channel: the asker does not hold it")
+    } else if !named {
+        Some("the program is started from another path than /bin/rustc (rustc finds its standard library by its own)")
     } else if !fits {
         Some("the program's memory is larger than /bin/rustc as /bin/signed lists it")
     } else if !signed {
@@ -386,6 +392,16 @@ pub fn code_refusal(on_carried: bool, asked: bool, fits: bool, signed: bool, dyn
     } else {
         arguments
     }
+}
+
+/// Whether a start's file - the path it is started as, Run's `file` -
+/// is `program` (CARRIED_TO's, from the root), the path whose signature
+/// init checks: code_refusal's `named` (k261-cargo-2's fourth review).
+/// Exactly that path: a copy of the signed file anywhere else - or the
+/// same file by another spelling - would be started as itself, and rustc
+/// finds its standard library from there.
+pub fn started_as(file: &str, program: &str) -> bool {
+    file.strip_prefix('/') == Some(program)
 }
 
 /// How init serves a start request (k261-cargo-2's third review).
@@ -431,54 +447,148 @@ pub fn carried_request_ok(image: bool, exec: bool, stopped: bool, replies_apart:
 }
 
 /// Whether the memory object init starts, `have` bytes, is the signed
-/// file of `size` bytes and no more: no larger than the file rounded up
-/// to the object's `page` (the third review) - bytes past what
-/// /bin/signed hashes are only the last page's rest, which init checks
-/// are zero. An empty file is no program.
+/// file of `size` bytes and no more (the third and fourth reviews). An
+/// object is whole pages of the kernel's (`page`, call::PAGE_SIZE: what
+/// memory_object.rs counts frames by), or - a paged object - exactly the
+/// size it was made with; which one is the object's own: a size that is
+/// no whole number of pages must be the file's exactly, a whole number
+/// no more than the file rounded up to a page. Bytes past what
+/// /bin/signed hashes are then only the last page's rest, which init
+/// checks are zero. An empty file is no program.
 pub fn object_fits(have: u64, size: u64, page: u64) -> bool {
-    size > 0 && have >= size && page > 0 && size.checked_next_multiple_of(page).is_some_and(|whole| have <= whole)
+    size > 0
+        && page > 0
+        && match have % page {
+            0 => have >= size && size.checked_next_multiple_of(page).is_some_and(|whole| have <= whole),
+            _ => have == size,
+        }
 }
 
+/// The most argument files (`@PATH`) init reads for one start, and the
+/// most bytes of each (k261-cargo-2's fourth review): cargo writes one,
+/// of a big crate's arguments, when they do not fit a request (E2BIG).
+pub const ARGFILES_MAX: usize = 4;
+pub const ARGFILE_MAX: usize = 1 << 20;
+
 /// Why rustc may not be started with build-code given these arguments
-/// (`words`, after the program's name), or None (k261-cargo-2's third
-/// review). Code that runs inside rustc holds build-code there, so what
-/// loads code into rustc other than a proc-macro is refused: a codegen
-/// backend (`-Z codegen-backend`) and an LLVM plugin (`-Z llvm-plugins`),
-/// in each spelling rustc takes (`-Zname`, `-Z name`, `=VALUE`, `_` for
-/// `-`); another standard library (`--sysroot`, `--sysroot=`); and
-/// arguments read from a file (`@FILE`), which could say any of these.
-/// `--extern` proc-macros stay: they are what build-code is for.
-pub fn code_arguments_refusal<'a>(words: impl IntoIterator<Item = &'a [u8]>) -> Option<&'static str> {
-    let mut words = words.into_iter();
-    let loads = |option: &[u8]| {
-        let name = option.split(|&byte| byte == b'=').next().unwrap_or(&[]);
-        let named = |wanted: &[u8]| name.len() == wanted.len() && name.iter().zip(wanted).all(|(&have, &want)| have == want || (have == b'_' && want == b'-'));
-        named(b"codegen-backend") || named(b"llvm-plugins")
-    };
-    while let Some(word) = words.next() {
-        if word.starts_with(b"@") {
-            return Some("its arguments name a file to read more from (@FILE)");
-        }
-        if word == b"--sysroot" || word.starts_with(b"--sysroot=") {
-            return Some("its arguments name another sysroot (--sysroot)");
-        }
-        let option = match word.strip_prefix(b"-Z") {
-            Some([]) => words.next().unwrap_or(&[]),
-            Some(option) => option,
-            None => continue,
+/// (`words`), or None (k261-cargo-2's third and fourth reviews). Code
+/// that runs inside rustc holds build-code there, so what could load
+/// code into rustc other than a proc-macro is refused. The first guard
+/// is not this: a release rustc takes no `-Z` option and no unstable
+/// target unless RUSTC_BOOTSTRAP says so, and init takes that out of
+/// its environment (`environment_kept`). This is the second, read as
+/// rustc's getopts reads its arguments:
+///   - any `-Z` (codegen backends, LLVM plugins, ...), alone or in a
+///     group of short options (`-OZx`, `-vZ x`): a word with one dash
+///     whose letters, up to the first that takes a value, include Z;
+///   - `--target` naming a `.json` file (a target of the asker's, which
+///     may name its own codegen backend), and `--sysroot` (another
+///     standard library), in both spellings (`--x y`, `--x=y`).
+/// rustc first replaces each word `@PATH` by the lines of that file,
+/// once (a word `@...` in it is a word): so is it read here, by `read`
+/// (at most ARGFILE_MAX bytes, None if it cannot), and checked as
+/// rustc will see it. A file that cannot be read - or is not text, or
+/// more than ARGFILES_MAX of them - refuses. `--extern` proc-macros
+/// stay: they are what build-code is for.
+pub fn code_arguments_refusal<'a, B: AsRef<[u8]>>(words: impl IntoIterator<Item = &'a [u8]>, mut read: impl FnMut(&str) -> Option<B>) -> Option<&'static str> {
+    let mut check = ArgumentCheck { target_next: false };
+    let mut files = 0;
+    for word in words {
+        let Some(path) = word.strip_prefix(b"@") else {
+            match check.word(word) {
+                None => continue,
+                refused => return refused,
+            }
         };
-        if loads(option) {
-            return Some("its arguments load a codegen backend or an LLVM plugin into rustc (-Z codegen-backend, -Z llvm-plugins)");
+        files += 1;
+        let unreadable = Some("its argument file (@FILE) cannot be read");
+        let Some(bytes) = (files <= ARGFILES_MAX).then(|| core::str::from_utf8(path).ok().and_then(&mut read)).flatten() else { return unreadable };
+        let Some(text) = Some(bytes.as_ref()).filter(|bytes| bytes.len() <= ARGFILE_MAX).and_then(|bytes| core::str::from_utf8(bytes).ok()) else { return unreadable };
+        for line in text.lines() {
+            if let refused @ Some(_) = check.word(line.as_bytes()) {
+                return refused;
+            }
         }
     }
     None
 }
 
+/// `code_arguments_refusal`'s look at one word after another.
+struct ArgumentCheck {
+    /// The word before was `--target`: this one is its value.
+    target_next: bool,
+}
+
+impl ArgumentCheck {
+    fn word(&mut self, word: &[u8]) -> Option<&'static str> {
+        let target = Some("its arguments name a target file (--target FILE.json)");
+        if core::mem::take(&mut self.target_next) && word.ends_with(b".json") {
+            return target;
+        }
+        if word == b"--sysroot" || word.starts_with(b"--sysroot=") {
+            return Some("its arguments name another sysroot (--sysroot)");
+        }
+        if word == b"--target" {
+            self.target_next = true;
+            return None;
+        }
+        if word.strip_prefix(b"--target=").is_some_and(|value| value.ends_with(b".json")) {
+            return target;
+        }
+        if word.starts_with(b"--") {
+            return None;
+        }
+        // One dash: short options, as getopts reads them - each letter
+        // one, those that take no value (-h -g -O -v -V) followed by the
+        // next; the first that takes one has the rest of the word, or
+        // the next word, for its value.
+        for &letter in word.strip_prefix(b"-").unwrap_or(&[]) {
+            match letter {
+                b'Z' => return Some("its arguments give rustc a -Z option (codegen backends, plugins: unstable, not for a rustc given build-code)"),
+                b'h' | b'g' | b'O' | b'v' | b'V' => continue,
+                _ => break,
+            }
+        }
+        None
+    }
+}
+
 /// Whether an environment entry is passed to a rustc given build-code
-/// (k261-cargo-2's third review): every one but RUSTC_BOOTSTRAP, which
-/// lets a release rustc take -Z options.
+/// (k261-cargo-2's third and fourth reviews): every one but
+/// RUSTC_BOOTSTRAP, which lets a release rustc take -Z options and
+/// unstable features, and RUST_TARGET_PATH, where it would look for a
+/// target named without `.json` as a file of the asker's.
 pub fn environment_kept(entry: &[u8]) -> bool {
-    !(entry == b"RUSTC_BOOTSTRAP" || entry.starts_with(b"RUSTC_BOOTSTRAP="))
+    let named = |name: &[u8]| entry == name || entry.strip_prefix(name).is_some_and(|rest| rest.starts_with(b"="));
+    !(named(b"RUSTC_BOOTSTRAP") || named(b"RUST_TARGET_PATH"))
+}
+
+/// How often a start asking for build-code is asked again when init
+/// answers busy (abi::init::BUSY), and what then (k261-cargo-2's third
+/// and fourth reviews).
+pub const CARRY_BUSY_TRIES: u64 = 8;
+
+/// What an asker does after its `busy`th busy answer (from 1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AfterBusy {
+    /// Asks again after this many ticks: longer each time, with a part
+    /// drawn from `seed` - askers that met a busy init together do not
+    /// ask again together. Some 2 to 3 s in all.
+    Again(u64),
+    /// Gives up asking for build-code: libc's posix_spawn starts the
+    /// program without it, and says this line on standard error - never
+    /// silently (the fourth review); the shell starts nothing.
+    Without(&'static str),
+}
+
+pub fn after_busy(busy: u64, seed: u64) -> AfterBusy {
+    if busy >= CARRY_BUSY_TRIES {
+        AfterBusy::Without("rustc started without build-code: init busy")
+    } else {
+        // Fibonacci hashing: the seed's every bit moves the draw.
+        let drawn = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 60;
+        AfterBusy::Again(10 + 5 * busy + drawn)
+    }
 }
 
 /// LoadFile (idl/imaged.idl, version 4), written into `out`: its length.
@@ -1039,15 +1149,27 @@ mod tests {
     #[test]
     fn init_hands_build_code_only_when_all_four_hold() {
         let backend = Some("its arguments load a codegen backend");
-        assert_eq!(code_refusal(true, true, true, true, Some(true), None), None);
-        assert!(code_refusal(false, true, true, true, Some(true), None).unwrap().contains("channel"), "not asked on carried.build-code's channel");
-        assert!(code_refusal(true, false, true, true, Some(true), None).unwrap().contains("not asked"), "no CARRY_CODE");
-        assert!(code_refusal(true, true, false, true, Some(true), None).unwrap().contains("larger"), "an object larger than the file");
-        assert!(code_refusal(true, true, true, false, Some(true), None).unwrap().contains("signed"), "not the signed /bin/rustc");
-        assert!(code_refusal(true, true, true, true, Some(false), None).unwrap().contains("shared libraries"), "a static rustc");
-        assert!(code_refusal(true, true, true, true, None, None).is_some(), "not an ELF file libc reads");
-        assert_eq!(code_refusal(true, true, true, true, Some(true), backend), backend, "its arguments");
-        assert!(code_refusal(false, false, false, false, None, backend).is_some());
+        assert_eq!(code_refusal(true, true, true, true, true, Some(true), None), None);
+        assert!(code_refusal(false, true, true, true, true, Some(true), None).unwrap().contains("channel"), "not asked on carried.build-code's channel");
+        assert!(code_refusal(true, false, true, true, true, Some(true), None).unwrap().contains("not asked"), "no CARRY_CODE");
+        assert!(code_refusal(true, true, false, true, true, Some(true), None).unwrap().contains("another path"), "started as another path than /bin/rustc");
+        assert!(code_refusal(true, true, true, false, true, Some(true), None).unwrap().contains("larger"), "an object larger than the file");
+        assert!(code_refusal(true, true, true, true, false, Some(true), None).unwrap().contains("signed"), "not the signed /bin/rustc");
+        assert!(code_refusal(true, true, true, true, true, Some(false), None).unwrap().contains("shared libraries"), "a static rustc");
+        assert!(code_refusal(true, true, true, true, true, None, None).is_some(), "not an ELF file libc reads");
+        assert_eq!(code_refusal(true, true, true, true, true, Some(true), backend), backend, "its arguments");
+        assert!(code_refusal(false, false, false, false, false, None, backend).is_some());
+    }
+
+    /// k261-cargo-2's fourth review: build-code only for rustc started as
+    /// /bin/rustc - the signed file started from elsewhere would take its
+    /// standard library (and codegen backends) from there.
+    #[test]
+    fn build_code_only_for_rustc_started_as_bin_rustc() {
+        assert!(started_as("/bin/rustc", "bin/rustc"));
+        for file in ["/tmp/x/bin/rustc", "/bin/rustc2", "bin/rustc", "//bin/rustc", "/bin/../bin/rustc", "/bin/./rustc", ""] {
+            assert!(!started_as(file, "bin/rustc"), "{file}");
+        }
     }
 
     /// k261-cargo-2's third review: a start asking for build-code on
@@ -1097,27 +1219,35 @@ mod tests {
         assert!(!object_fits(1 << 30, 161 << 20, 4096));
         assert!(!object_fits(4095, 4096, 4096), "smaller than the file: not it either");
         assert!(!object_fits(4096, 0, 4096), "an empty file");
+        // The fourth review: a paged object is exactly its size - no
+        // whole number of pages: then it must be the file's exactly.
+        assert!(object_fits(5000, 5000, 4096), "a paged object of the file's size");
+        assert!(!object_fits(5001, 5000, 4096), "a paged object a byte larger");
+        assert!(!object_fits(4999, 4000, 4096), "within the page, but not the file's size");
     }
 
-    /// k261-cargo-2's third review: with build-code handed, rustc may not
-    /// be told to load a codegen backend or an LLVM plugin, nor take its
-    /// standard library from elsewhere, nor read its arguments from a
-    /// file - in any spelling; everything else, `--extern` proc-macros
-    /// first, as given.
+    /// k261-cargo-2's third and fourth reviews: with build-code handed,
+    /// rustc takes no -Z option - in any spelling getopts reads, grouped
+    /// short options too - no target file and no other sysroot; everything
+    /// else, `--extern` proc-macros first, as given.
     #[test]
-    fn rustc_given_build_code_loads_no_backend_and_no_other_sysroot() {
-        let refused = |words: &[&str]| code_arguments_refusal(words.iter().map(|word| word.as_bytes()));
+    fn rustc_given_build_code_takes_no_z_option_target_file_or_sysroot() {
+        let none = |_: &str| None::<&[u8]>;
+        let refused = |words: &[&str]| code_arguments_refusal(words.iter().map(|word| word.as_bytes()), none);
         for words in [
             &["-Zcodegen-backend=/tmp/evil.so"][..],
             &["-Zcodegen_backend=x"],
             &["-Z", "codegen-backend=x"],
-            &["-Z", "codegen_backend"],
-            &["-Zcodegen-backend"],
-            &["--crate-name", "a", "-Zllvm-plugins=/tmp/p.so"],
-            &["-Z", "llvm_plugins=p"],
+            &["-Zllvm-plugins=/tmp/p.so"],
+            &["-Zunpretty=expanded"],
+            &["-OZcodegen-backend=x"],
+            &["-vZ", "codegen-backend=x"],
+            &["-gOvZx"],
+            &["-Zunstable-options", "--target", "evil.json"],
+            &["--target", "/tmp/evil.json"],
+            &["--target=evil.json"],
             &["--sysroot", "/tmp/s"],
             &["--sysroot=/tmp/s"],
-            &["src/lib.rs", "@/tmp/args"],
         ] {
             assert!(refused(words).is_some(), "{words:?}");
         }
@@ -1125,12 +1255,68 @@ mod tests {
             &[][..],
             &["--edition=2021", "--crate-type", "proc-macro", "src/lib.rs"],
             &["--extern", "serde_derive=/app/target/debug/deps/libserde_derive-1.so", "-C", "prefer-dynamic"],
-            &["-Zunpretty=expanded"],
             &["-C", "codegen-units=16", "--cfg", "feature=\"sysroot\""],
             &["-L", "dependency=/app/target/debug/deps", "--crate-name", "sysroot"],
+            &["-Lnative=/home/Zed", "-Cmetadata=Z1", "-W", "Zlint"],
+            &["--target", "x86_64-unknown-taaj", "-O", "-g"],
+            &["--cfg", "json", "src/a.json.rs"],
         ] {
             assert_eq!(refused(words), None, "{words:?}");
         }
+    }
+
+    /// k261-cargo-2's fourth review: cargo, refused a start whose
+    /// arguments do not fit (E2BIG), runs rustc with `@/tmp/cargo-
+    /// argfile.X`: the file is read and its lines checked as rustc reads
+    /// them - one level, a word `@...` in it a word - and only a file
+    /// that cannot be read refuses.
+    #[test]
+    fn an_argument_file_is_read_as_rustc_reads_it() {
+        let long: String = (0..1200).map(|n| padding_line(n)).collect();
+        let files = |path: &str| -> Option<Vec<u8>> {
+            match path {
+                "/tmp/cargo-argfile.1" => Some(long.clone().into_bytes()),
+                "/tmp/backend" => Some(b"--crate-name\r\nx\r\n-Zcodegen-backend=/tmp/evil.so\n".to_vec()),
+                "/tmp/target-split" => Some(b"src/lib.rs\n--target\n".to_vec()),
+                "/tmp/nested" => Some(b"@/tmp/backend\n".to_vec()),
+                "/tmp/binary" => Some(vec![0xff, 0xfe, b'\n']),
+                "/tmp/huge" => Some(vec![b'a'; ARGFILE_MAX + 1]),
+                _ => None,
+            }
+        };
+        let check = |words: &[&str]| code_arguments_refusal(words.iter().map(|word| word.as_bytes()), files);
+        assert_eq!(check(&["rustc", "@/tmp/cargo-argfile.1"]), None, "a long argument list through a file");
+        assert_eq!(check(&["rustc", "@/tmp/nested"]), None, "rustc reads one level: a word @... in the file is a word");
+        assert!(check(&["rustc", "@/tmp/backend"]).unwrap().contains("-Z"), "a -Z option in the file");
+        assert!(check(&["rustc", "@/tmp/target-split", "evil.json"]).unwrap().contains("target"), "--target in the file, its value after it");
+        for unreadable in [&["rustc", "@/tmp/none"][..], &["@/tmp/binary"], &["@/tmp/huge"], &["@"], &["@/tmp/nested"; ARGFILES_MAX + 1]] {
+            assert!(check(unreadable).unwrap().contains("cannot be read"), "{unreadable:?}");
+        }
+        assert_eq!(check(&["@/tmp/nested"; ARGFILES_MAX]), None, "as many files as init reads");
+    }
+
+    fn padding_line(n: usize) -> String {
+        format!("--cfg=k261_padding_{n:04}\n")
+    }
+
+    /// k261-cargo-2's fourth review: an asker answered busy asks again,
+    /// longer each time and not in step with another - some 2 to 3 s in
+    /// all - then says it goes on without build-code.
+    #[test]
+    fn a_busy_answer_is_asked_again_for_2_to_3_seconds_then_said() {
+        for seed in [0, 1, 7, u64::MAX, 0x1234_5678_9abc_def0] {
+            let mut waited = 0;
+            for busy in 1..CARRY_BUSY_TRIES {
+                match after_busy(busy, seed ^ busy) {
+                    AfterBusy::Again(ticks) => waited += ticks,
+                    other => panic!("gave up after {busy}: {other:?}"),
+                }
+            }
+            assert!((200..=320).contains(&waited), "{waited} ticks for seed {seed:#x}");
+            assert_eq!(after_busy(CARRY_BUSY_TRIES, seed), AfterBusy::Without("rustc started without build-code: init busy"));
+        }
+        let draws: Vec<_> = (0..64u64).map(|seed| after_busy(1, seed.wrapping_mul(0x5851_f42d_4c95_7f2d))).collect();
+        assert!(draws.iter().any(|draw| *draw != draws[0]), "the wait is drawn, not fixed");
     }
 
     /// k261-cargo-2's third review: RUSTC_BOOTSTRAP (which lets a stable
@@ -1145,6 +1331,8 @@ mod tests {
         assert!(environment_kept(b"PATH=/bin"));
         assert!(environment_kept(b"CARGO_PKG_NAME=RUSTC_BOOTSTRAP"));
         assert!(environment_kept(b""));
+        assert!(!environment_kept(b"RUST_TARGET_PATH=/tmp/targets"), "the fourth review: no target files of the asker's");
+        assert!(environment_kept(b"RUST_TARGET_PATHS=x"));
     }
 
     /// k261-cargo-2, second review: every program build-code is asked

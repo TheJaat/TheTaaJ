@@ -4207,10 +4207,10 @@ fn serve_request(launcher: Handle, requests: Handle, carry: Carry, on_carried: b
                         threads.push(thread);
                     }
                 }
-                Err(_) => refuse_busy(requests, run.as_ref().is_some_and(|run| run.replies_apart()), &handles[..count]),
+                Err(_) => refuse_busy(run.as_ref().is_some_and(|run| run.replies_apart()), &handles[..count]),
             }
         }
-        Serving::Busy => refuse_busy(requests, run.as_ref().is_some_and(|run| run.replies_apart()), &handles[..count]),
+        Serving::Busy => refuse_busy(run.as_ref().is_some_and(|run| run.replies_apart()), &handles[..count]),
     }
 }
 
@@ -4219,8 +4219,8 @@ fn serve_request(launcher: Handle, requests: Handle, carry: Carry, on_carried: b
 /// last handle, `replies_apart`), with every other handle back, in order
 /// - the asker may ask again with them. Without a reply channel the
 /// request is not one init takes (`carried_request_ok`): its handles
-/// closed, refused on `requests`.
-fn refuse_busy(requests: Handle, replies_apart: bool, handles: &[Handle]) {
+/// closed, nothing answered.
+fn refuse_busy(replies_apart: bool, handles: &[Handle]) {
     match handles.split_last() {
         Some((&reply, given)) if replies_apart => {
             if taaj::send(reply, abi::init::BUSY, given).is_err() {
@@ -4230,11 +4230,13 @@ fn refuse_busy(requests: Handle, replies_apart: bool, handles: &[Handle]) {
             }
             let _ = taaj::close(reply);
         }
+        // Nothing written on the carry channel, which every holder of
+        // carried.build-code shares (the fourth review): its handles let
+        // go of, and that is all.
         _ => {
             for &handle in handles {
                 let _ = taaj::close(handle);
             }
-            let _ = taaj::send(requests, b"error: unknown request", &[]);
         }
     }
 }
@@ -4363,7 +4365,10 @@ fn start_program(launcher: Handle, requests: Handle, message: &[u8], handles: &[
     // sealed file, which init checks, has imaged prepare, and starts -
     // with build-code (`code`) if init's four checks hold.
     let (image, code) = match (carries(&run), image) {
-        (true, Some(file)) => match carried_code(&run, file, carry, on_carried) {
+        // The namespace the program gets (abi::startup::SERVICES, after
+        // STDOUT among the handles passed): an argument file is read
+        // through it, as rustc will read it.
+        (true, Some(file)) => match carried_code(&run, file, carry, on_carried, (u64::from(run.flags) & SERVICES != 0).then(|| passed.get(usize::from(u64::from(run.flags) & STDOUT != 0)).copied()).flatten()) {
             Ok((image, code)) => (Some(image), code),
             Err(why) => {
                 close(passed);
@@ -4633,10 +4638,13 @@ const TRUST_PATIENCE: u64 = 5 * TICKS_PER_SECOND;
 /// Ok: the image to start, and build-code's copy (SEND | TRANSFER, init's
 /// to pass on) if handed. Err: the reply, the start refused (imaged
 /// refused the program) - `file` let go of either way it is not started.
-fn carried_code(run: &abi::init::Run, file: Handle, carry: Carry, on_carried: bool) -> Result<(Handle, Option<Handle>), alloc::string::String> {
+fn carried_code(run: &abi::init::Run, file: Handle, carry: Carry, on_carried: bool, services: Option<Handle>) -> Result<(Handle, Option<Handle>), alloc::string::String> {
     use imaged_decide::{code_arguments_refusal, code_refusal, decide, dynamic, object_fits, Answer, Ask, Start, CARRIED_TO, CODE_NAME, PATIENCE_TICKS, REASON_MAX};
     let program = CARRIED_TO.iter().find(|&&(what, _)| what == CODE_NAME).map_or("", |&(_, to)| to);
     let asked = run.carries_code();
+    // Started as the path whose signature is checked (the fourth
+    // review): rustc takes its standard library from beside itself.
+    let named = imaged_decide::started_as(run.file, program);
     let files = taaj::files::Files::with_patience(carry.files, TRUST_PATIENCE);
     // The file's size, as /bin/signed lists it: hashed only when the
     // cheap checks hold (rustc is some 160 MB).
@@ -4660,8 +4668,10 @@ fn carried_code(run: &abi::init::Run, file: Handle, carry: Carry, on_carried: bo
     let bytes = unsafe { core::slice::from_raw_parts(address, length as usize) };
     let fits = fits && size.is_none_or(|size| bytes.get(size as usize..).is_some_and(|rest| rest.iter().all(|&byte| byte == 0)));
     let linked = dynamic(bytes);
-    let arguments = code_arguments_refusal(abi::arguments::decode(run.parts().0));
-    let refusal = code_refusal(on_carried, asked, fits, signed, linked, arguments);
+    // The arguments last, once every other check holds: an argument
+    // file (cargo's, when they do not fit a request) is read for them.
+    let refusal = code_refusal(on_carried, asked, named, fits, signed, linked, None)
+        .or_else(|| code_arguments_refusal(abi::arguments::decode(run.parts().0), |path: &str| argument_file(run, services, path)));
     // imaged asked on init's own channel to it, for this object.
     struct Imaged {
         file: Handle,
@@ -4741,6 +4751,36 @@ fn carried_code(run: &abi::init::Run, file: Handle, carry: Carry, on_carried: bo
         }
     };
     Ok((image, code))
+}
+
+/// An argument file of a rustc asking for build-code (`@PATH`, k261-
+/// cargo-2's fourth review): read as rustc will read it - through the
+/// namespace the program is given (`services`, borrowed), from the
+/// directory it starts in, with every mount a program makes of its names
+/// (`taaj::with_mounts`, as `file_service`) - at most ARGFILE_MAX bytes.
+/// None if it cannot be read. What rustc reads later may differ from
+/// what is checked here, if its writer changes it between: the first
+/// guard is the release rustc itself, which takes no -Z option without
+/// RUSTC_BOOTSTRAP (not passed: `environment_kept`).
+fn argument_file(run: &abi::init::Run, services: Option<Handle>, path: &str) -> Option<alloc::vec::Vec<u8>> {
+    use imaged_decide::ARGFILE_MAX;
+    let services = taaj::services::Services::new(services?);
+    let channel = services.lookup("files").ok()?;
+    let root = taaj::files::Files::with_patience(channel, TRUST_PATIENCE).moved_to(&alloc::format!("/{}", run.directory.trim_start_matches('/')));
+    let files = taaj::with_mounts(root, |name| services.lookup(name).ok(), false);
+    let mut bytes = alloc::vec::Vec::new();
+    let read = files.size(path).ok().filter(|&size| size <= ARGFILE_MAX as u64).and_then(|_| {
+        let mut over = false;
+        let read = files.read(path, |piece| match bytes.len() + piece.len() <= ARGFILE_MAX {
+            true => bytes.extend_from_slice(piece),
+            false => over = true,
+        });
+        read.ok().filter(|_| !over)
+    });
+    drop(files);
+    let _ = taaj::close(channel);
+    println!("[init] {}: its argument file {path} {} for build-code's checks", run.name, if read.is_some() { "read" } else { "not read" });
+    read.map(|_| bytes)
 }
 
 /// Switches the machine off, or resets it (abi::power::OFF, RESET):
