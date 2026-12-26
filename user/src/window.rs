@@ -697,6 +697,19 @@ impl Window {
         }
     }
 
+    /// Cover the whole screen (true), or not any more (K125,
+    /// k125-lock-1): allowed only if the program's manifest says
+    /// `fullscreen` and the window has the focus - the answer comes as
+    /// `Event::Fullscreen` (`FULL_ON`, or `FULL_REFUSED`), and a resize to
+    /// the screen's size with it. The user's Super+F does it for any
+    /// window.
+    pub fn fullscreen(&self, on: bool) {
+        let mut message = [0u8; 4];
+        if let Some(n) = Request::Fullscreen(on).encode(&mut message) {
+            let _ = crate::send(self.channel, &message[..n], &[]);
+        }
+    }
+
     /// One of the user's settings (K121's `settings`): `kind` is the
     /// display's message for it (`abi::display::ACCEL`...), `value` its
     /// value.

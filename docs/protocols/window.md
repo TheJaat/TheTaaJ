@@ -236,6 +236,15 @@ Program to server (k229-compose-1, K229 step 3; request 22, after desktop-k232-1
 
 Handles, in order: proof.
 
+## Fullscreen (request 23)
+
+Program to server: cover the whole screen, panel and all (`on` 1), or not any more (0) - K125, k125-lock-1. Allowed only to a program whose manifest says `fullscreen` (its door's permission, Program below), and only while its window has the focus; else answered Fullscreen with 2 (refused). The user's Super+F does it for any window. Leaving is always allowed; Super+F and Ctrl+Alt+Delete always leave.
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | (what it is) | u8 = 23 |
+| 1 | on | u8 |
+
 ## Open (a reply)
 
 Program to server, on "windows": kind 1 (OPEN), a window of this size (1 to SIZE_MAX each) and title (at most TITLE_MAX bytes). The handles: the window's channel, and its memory of width x height x 4 bytes.
@@ -277,6 +286,53 @@ Log-in to server, on a session's hold (K279, k279-restart-1): kind 4 (SESSION_CH
 | 0 | kind | u8 |
 
 Handles, in order: channel.
+
+## Program (a reply)
+
+Init's shell to server, on "windows.sessions" (K125, k125-lock-1): kind 5 (PROGRAM), a program's own door - `permits` 1 if its windows may cover the screen when it asks (its manifest's `fullscreen`), else 0 - and exactly one handle: the receiving end of a channel whose sending end the shell gives the program as its "windows". Windows opened through it count against one program's limit (the setting desktop.window-limit). Not answered: refused (other bytes, other handles, the display's table of doors full), the handle is closed.
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | kind | u8 |
+| 1 | permits | u8 |
+
+Handles, in order: channel.
+
+## Checker (a reply)
+
+Log-in to server, on "windows.sessions" (K125, k125-lock-1): kind 6 (CHECKER), nothing after it, and exactly one handle: one end of a channel the log-in keeps the other end of for its session's life. The screen lock then opens only with the session's user's password: the display sends CheckAsk on it, the log-in answers CheckRight or CheckWrong. Closed, the session ended.
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | kind | u8 |
+
+Handles, in order: channel.
+
+## CheckAsk (a reply)
+
+Server to log-in, on the checker: kind 1, is this (1 to 64 bytes) the session's user's password? Wiped by both sides once used.
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | kind | u8 |
+| 1 | password | bytes |
+
+## CheckRight (a reply)
+
+Log-in to server, on the checker: kind 1, it is.
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | kind | u8 |
+
+## CheckWrong (a reply)
+
+Log-in to server, on the checker: kind 2, it is not - and the log-in checks again for that name only after `wait_ms`.
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | kind | u8 |
+| 1 | wait_ms | u32 |
 
 ## SessionRegistered (a reply)
 
@@ -478,6 +534,15 @@ Server to program, to the terminal only: kind 19 (SPEAK_AFTER), the focused wind
 |---|---|---|
 | 0 | kind | u8 |
 | 1 | text | bytes |
+
+## FullscreenState (a reply)
+
+Server to program: kind 27 (FULLSCREEN_STATE), K125, k125-lock-1 - `state` 1 the window covers the screen now (a Resize to the screen's size comes too), 0 it no longer does (and a Resize back), 2 its Fullscreen was refused.
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | kind | u8 |
+| 1 | state | u8 |
 
 ## Chosen (a reply)
 

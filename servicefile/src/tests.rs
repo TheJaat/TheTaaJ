@@ -419,6 +419,19 @@ fn a_swap_line_says_why_a_heap_is_never_swapped() {
     assert!(swaps("# swap no, in a comment only\n"));
 }
 
+/// k125-lock-1: a manifest may say its windows may cover the screen -
+/// one word, once; `fullscreen` reads it.
+#[test]
+fn a_manifest_may_ask_to_cover_the_screen() {
+    assert_eq!(manifest("uses windows\nfullscreen\n").unwrap(), vec![("windows", "windows")]);
+    assert!(fullscreen("uses windows\nfullscreen\n"));
+    assert!(!fullscreen("uses windows\n"));
+    assert!(!fullscreen("# fullscreen, in a comment only\n"));
+    assert_eq!(manifest("fullscreen\nfullscreen\n").unwrap_err(), Error { line: 2, what: "a second fullscreen line" });
+    assert_eq!(manifest("fullscreen yes\n").unwrap_err(), Error { line: 1, what: "fullscreen, alone" });
+    assert!(!fullscreen("fullscreen yes\n"));
+}
+
 /// Every service file that says `swap no` says why, and the ones whose
 /// heap swapd's own work goes through say it (swap-default-1).
 #[test]
@@ -489,8 +502,9 @@ fn private_settings_are_logged_without_their_values() {
 fn guarded_settings_are_changed_on_settings_admin_only() {
     use crate::settings::{guarded, may_set, Channel, GUARDED_PREFIXES, GUARDED_REFUSAL};
     // ssh.admins (U2) and anything else of the SSH server's.
-    assert_eq!(GUARDED_PREFIXES, &["ssh."]);
-    for name in ["ssh.admins", "ssh.port", "ssh."] {
+    assert_eq!(GUARDED_PREFIXES, &["ssh.", "desktop.window-limit"]);
+    // And the window limit (k125-lock-1).
+    for name in ["ssh.admins", "ssh.port", "ssh.", "desktop.window-limit"] {
         assert!(guarded(name), "{name}");
         assert_eq!(may_set(Channel::Change, name), Err(GUARDED_REFUSAL), "{name} on settings.change");
         assert_eq!(may_set(Channel::Admin, name), Ok(()), "{name} on settings.admin");

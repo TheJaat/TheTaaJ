@@ -87,6 +87,12 @@ The menu lists the system's entries first, in their order, then the packages', s
 
 An entry's program may be one its own package carries in `bin/`: the shell finds it in `/system/bin` (above), after `/` and `/bin`. `gui64-test` starts one so: the package `pcounter`, with `bin/pcounter` and `apps/pcounter.entry`, from its row in the menu.
 
+## Windows, and covering the screen (K125)
+
+- **How many windows.** Each program started from a shell gets a door of its own to the display (k125-lock-1), and may have at most `desktop.window-limit` windows open through it - 16 unless set, 1 to 64; a user's session's door all of its programs together, four times that (at most 96). The setting is guarded: changed only in an administrator's session (`setting set desktop.window-limit N`). One more is refused: the program gets `Event::Refused` with the words "a program may have at most N windows open (desktop.window-limit)", and should say so rather than try again. A program that opens one window never meets the limit.
+- **Full screen.** `Window::fullscreen(true)` asks to cover the whole screen, the panel too. It is allowed only when the program's manifest has a line `fullscreen` (alone, once) and its window has the focus; otherwise the answer is `Event::Fullscreen(FULL_REFUSED)`. When allowed, `Event::Fullscreen(FULL_ON)` comes with a `Resize` to the screen's size; when it ends, `FULL_OFF` and a `Resize` back. The user can always make any window full screen, and leave it, with Super+F; Ctrl+Alt+Delete, the lock (Super+L), another window taking the focus, or suspending the machine always end it. The display says "TITLE is full screen - Super+F leaves" each time: a program cannot look like the system's own screen without the user being told how to leave.
+- **The screen lock.** While the screen is locked (Super+L, Ctrl+Alt+L, idle time, or before the machine sleeps) no window gets input and none is drawn: a program sees nothing of it but the keys stop coming.
+
 ## Testing it
 
 - **On the host**: the work's functions, in a crate (`cargo test`).

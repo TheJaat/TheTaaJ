@@ -167,6 +167,12 @@ include!("../../manifests/list.rs");
 /// registry's). None if it has none, or one the shell cannot read. With
 /// them "swap", for its heap (swap-default-1), unless the manifest says
 /// `swap no`.
+/// Whether program `name`'s built-in manifest lets its windows cover the
+/// screen when it asks (K125, k125-lock-1: `fullscreen`).
+fn manifest_fullscreen(name: &str) -> bool {
+    MANIFESTS.iter().find(|&&(program, _)| program == name).is_some_and(|&(_, text)| servicefile::fullscreen(text))
+}
+
 fn manifest(name: &str) -> Vec<(&'static str, &'static str)> {
     let Some(&(_, text)) = MANIFESTS.iter().find(|&&(program, _)| program == name) else { return Vec::new() };
     let Ok(mut names) = servicefile::manifest(text) else { return Vec::new() };
@@ -2931,9 +2937,13 @@ impl Shell {
     /// The size is the file's, asked again: had the file changed since it
     /// was read, the size or the hash no longer matches the list, and the
     /// program is not signed - the check fails closed.
-    fn signed_manifest(&self, name: &str, image: Handle) -> Vec<(&'static str, &'static str)> {
+    ///
+    /// And whether its windows may cover the screen (k125-lock-1): only
+    /// as the system's own manifest, signed or with nothing checked,
+    /// says - never a developer's list (K106), which names names only.
+    fn signed_manifest(&self, name: &str, image: Handle) -> (Vec<(&'static str, &'static str)>, bool) {
         let path = self.program_path(name);
-        let Some(files) = self.look.as_ref().or(self.files.as_ref()) else { return Vec::new() };
+        let Some(files) = self.look.as_ref().or(self.files.as_ref()) else { return (Vec::new(), false) };
         // Loaded again whenever anything it reads changed - /bin/signed,
         // the policy, a trusted key added or removed - or when that
         // cannot be told (no fingerprint): never an old answer kept.
@@ -2942,7 +2952,7 @@ impl Shell {
         if print.is_none() || cached.as_ref().is_none_or(|(was, _)| Some(*was) != print) {
             *cached = Some((print.unwrap_or(0), taaj::signed::Trust::load(files, "")));
         }
-        let Some((_, trust)) = cached.as_ref() else { return Vec::new() };
+        let Some((_, trust)) = cached.as_ref() else { return (Vec::new(), false) };
         let size = files.size(&path).unwrap_or(0);
         // A package's program (J99, j99-system-1): in /system, given
         // what its package's manifest grants if its bytes are the ones
@@ -2974,23 +2984,57 @@ impl Shell {
                 // pages count against it (swap-default-1).
                 taaj::signed::Developer::Signed(mut uses) => {
                     with_swap(&mut uses);
-                    return uses;
+                    return (uses, false);
                 }
                 taaj::signed::Developer::Unsigned(why) => {
                     println!("[shell] {name} is not signed ({why}): started with no names from its manifest");
                     tell!(self, "{name}: not signed ({why}): started with no names\n");
-                    return Vec::new();
+                    return (Vec::new(), false);
                 }
             }
         }
         match trust.check(&path, image, size) {
-            taaj::signed::Answer::Signed | taaj::signed::Answer::NotChecked => manifest(name),
+            taaj::signed::Answer::Signed | taaj::signed::Answer::NotChecked => (manifest(name), manifest_fullscreen(name)),
             taaj::signed::Answer::Unsigned(why) => {
                 println!("[shell] {name} is not signed ({why}): started with no names from its manifest");
                 tell!(self, "{name}: not signed ({why}): started with no names\n");
-                Vec::new()
+                (Vec::new(), false)
             }
         }
+    }
+
+    /// Whether this shell makes programs their own doors to the display
+    /// (k125-lock-1): init's, which has the display's session door and
+    /// may GIVE - the log-in's names. Another shell (an administrator's
+    /// session, a terminal's own) has neither: its programs share its
+    /// `windows`.
+    fn program_door_maker(&self) -> bool {
+        self.services.list().is_ok_and(|names| names.iter().any(|name| name == "windows.sessions") && names.iter().any(|name| name == "windows"))
+    }
+
+    /// A program's own door to the display (k125-lock-1): a channel whose
+    /// receiving end goes to the display with PROGRAM (its permission to
+    /// cover the screen, `fullscreen`), on the session door only init's
+    /// shell holds; the sending end, send-only, is the program's
+    /// `windows`. None if the display could not be told.
+    fn program_door(&self, fullscreen: bool) -> Option<Handle> {
+        let sessions = self.services.lookup("windows.sessions").ok()?;
+        let Ok((theirs, ours)) = taaj::channel_create() else {
+            let _ = taaj::close(sessions);
+            return None;
+        };
+        let permits = if fullscreen { gui::protocol::PERMIT_FULLSCREEN } else { 0 };
+        let told = taaj::send(sessions, &[gui::protocol::PROGRAM, permits], &[theirs]);
+        let _ = taaj::close(sessions);
+        if told.is_err() {
+            close_all([theirs, ours]);
+            println!("[shell] the display was not told of a program's door: the shared windows channel");
+            return None;
+        }
+        // Only to send on: the program never reads another's OPEN.
+        let door = taaj::duplicate(ours, taaj::rights::SEND | taaj::rights::DUPLICATE | taaj::rights::TRANSFER).ok();
+        let _ = taaj::close(ours);
+        door
     }
 
     /// The file a program's name means, as a path from the root without
@@ -3312,9 +3356,9 @@ impl Shell {
         // nothing - 89 MB for clang in /bin at every `with files clang`
         // (clang-manifest-1) - and said "started with no names" of a
         // program started with names.
-        let from_manifest = match image {
+        let (from_manifest, may_cover) = match image {
             Some(image) if matches!(grant, Grant::Usual) => self.signed_manifest(name, image),
-            _ => Vec::new(),
+            _ => (Vec::new(), false),
         };
         // An extra terminal's shell gets every name this one has but the
         // keys and the screen: its own come as its standard input and
@@ -3376,6 +3420,34 @@ impl Shell {
             // never refused for its heap's sake: asked again without it.
             // With "swap" alone left out, nothing: no channel, as for a
             // program given no names.
+            // A program that opens windows, started by init's shell - the
+            // one shell that may GIVE - gets a door of its own to the
+            // display (K125, k125-lock-1): its windows counted against
+            // its own limit, and whether it may cover the screen told
+            // with it, from its manifest. Not made (no display, the
+            // display's table full): the shared `windows`, as before.
+            names if names.contains(&("windows", "windows")) && matches!(grant, Grant::Usual) && self.program_door_maker() => {
+                let others: Vec<(&str, &str)> = names.iter().copied().filter(|&given| given != ("windows", "windows")).collect();
+                let given = |names: &[(&str, &str)]| match self.program_door(may_cover) {
+                    Some(door) => self.services.give(&label(name), &[("windows", door)], names),
+                    None => self.services.narrow(&label(name), &[names, &[("windows", "windows")]].concat()),
+                };
+                match given(&others).or_else(|error| {
+                    // Without "swap", as below.
+                    let without: Vec<(&str, &str)> = others.iter().copied().filter(|&given| given != servicefile::SWAP_NAME).collect();
+                    if without.len() == others.len() {
+                        return Err(error);
+                    }
+                    given(&without)
+                }) {
+                    Ok(channel) => Some(channel),
+                    Err(error) => {
+                        close_all([image, stdout, stdin].into_iter().flatten());
+                        tell!(self, "run: {name}: it cannot be given its services: {}\n", error.describe());
+                        return None;
+                    }
+                }
+            }
             names => match self.services.narrow(&label(name), names).map(Some).or_else(|error| {
                 let without: Vec<(&str, &str)> = names.iter().copied().filter(|&given| given != servicefile::SWAP_NAME).collect();
                 match without.len() {

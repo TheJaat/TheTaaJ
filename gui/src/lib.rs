@@ -25,6 +25,10 @@
 //!   lock (K125).
 //! - `ui` (feature `c`): libtaajui, the toolkit for C programs
 //!   (taaj/ui.h, K275): widgets in a tree of checked handles.
+//!   lock (K125) - its passphrase the session's user's, checked by the
+//!   log-in (k125-lock-1).
+//! - `limits`: how many windows a program may open, and whether it may
+//!   cover the screen (K125, k125-lock-1).
 //! - `text`: text being edited - lines, a cursor, the view onto them,
 //!   and the keys that change them - for the editor.
 //!
@@ -50,6 +54,7 @@ pub mod frames;
 pub mod gesture;
 pub mod glyphs;
 pub mod launcher;
+pub mod limits;
 pub mod idle;
 pub mod ime_credit;
 pub mod protocol;

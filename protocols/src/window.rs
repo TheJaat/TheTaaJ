@@ -30,6 +30,7 @@ pub const OP_SCALED: u8 = 19;
 pub const OP_DRAG_FILE: u8 = 20;
 pub const OP_DROPS: u8 = 21;
 pub const OP_BUFFER: u8 = 22;
+pub const OP_FULLSCREEN: u8 = 23;
 
 /// The client's version of the protocol; the service answers with its own (a reply of a byte, 0, and its version as a u16), or closes the answer if it serves none older.
 ///
@@ -737,6 +738,35 @@ impl Buffer {
     }
 }
 
+/// Program to server: cover the whole screen, panel and all (`on` 1), or not any more (0) - K125, k125-lock-1. Allowed only to a program whose manifest says `fullscreen` (its door's permission, Program below), and only while its window has the focus; else answered Fullscreen with 2 (refused). The user's Super+F does it for any window. Leaving is always allowed; Super+F and Ctrl+Alt+Delete always leave.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Fullscreen {
+    pub on: u8,
+}
+
+impl Fullscreen {
+    pub const OP: u8 = 23;
+    pub const HANDLES: usize = 0;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u8(out, &mut at, Self::OP)?;
+        put_u8(out, &mut at, self.on)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &[u8]) -> Option<Self> {
+        let mut at = 0;
+        if get_u8(message, &mut at)? != Self::OP {
+            return None;
+        }
+        let on = get_u8(message, &mut at)?;
+        (at == message.len()).then_some(Fullscreen { on })
+    }
+}
+
 /// Program to server, on "windows": kind 1 (OPEN), a window of this size (1 to SIZE_MAX each) and title (at most TITLE_MAX bytes). The handles: the window's channel, and its memory of width x height x 4 bytes.
 ///
 /// Its handles, in order: channel, memory.
@@ -848,6 +878,139 @@ impl SessionChooser {
         let mut at = 0;
         let kind = get_u8(message, &mut at)?;
         (at == message.len()).then_some(SessionChooser { kind })
+    }
+}
+
+/// Init's shell to server, on "windows.sessions" (K125, k125-lock-1): kind 5 (PROGRAM), a program's own door - `permits` 1 if its windows may cover the screen when it asks (its manifest's `fullscreen`), else 0 - and exactly one handle: the receiving end of a channel whose sending end the shell gives the program as its "windows". Windows opened through it count against one program's limit (the setting desktop.window-limit). Not answered: refused (other bytes, other handles, the display's table of doors full), the handle is closed.
+///
+/// Its handles, in order: channel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Program {
+    pub kind: u8,
+    pub permits: u8,
+}
+
+impl Program {
+    pub const HANDLES: usize = 1;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u8(out, &mut at, self.kind)?;
+        put_u8(out, &mut at, self.permits)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &[u8]) -> Option<Self> {
+        let mut at = 0;
+        let kind = get_u8(message, &mut at)?;
+        let permits = get_u8(message, &mut at)?;
+        (at == message.len()).then_some(Program { kind, permits })
+    }
+}
+
+/// Log-in to server, on "windows.sessions" (K125, k125-lock-1): kind 6 (CHECKER), nothing after it, and exactly one handle: one end of a channel the log-in keeps the other end of for its session's life. The screen lock then opens only with the session's user's password: the display sends CheckAsk on it, the log-in answers CheckRight or CheckWrong. Closed, the session ended.
+///
+/// Its handles, in order: channel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Checker {
+    pub kind: u8,
+}
+
+impl Checker {
+    pub const HANDLES: usize = 1;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u8(out, &mut at, self.kind)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &[u8]) -> Option<Self> {
+        let mut at = 0;
+        let kind = get_u8(message, &mut at)?;
+        (at == message.len()).then_some(Checker { kind })
+    }
+}
+
+/// Server to log-in, on the checker: kind 1, is this (1 to 64 bytes) the session's user's password? Wiped by both sides once used.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CheckAsk<'a> {
+    pub kind: u8,
+    pub password: &'a [u8],
+}
+
+impl<'a> CheckAsk<'a> {
+    pub const HANDLES: usize = 0;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u8(out, &mut at, self.kind)?;
+        put_bytes(out, &mut at, self.password)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &'a [u8]) -> Option<Self> {
+        let mut at = 0;
+        let kind = get_u8(message, &mut at)?;
+        let password = get_bytes(message, &mut at)?;
+        (at == message.len()).then_some(CheckAsk { kind, password })
+    }
+}
+
+/// Log-in to server, on the checker: kind 1, it is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CheckRight {
+    pub kind: u8,
+}
+
+impl CheckRight {
+    pub const HANDLES: usize = 0;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u8(out, &mut at, self.kind)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &[u8]) -> Option<Self> {
+        let mut at = 0;
+        let kind = get_u8(message, &mut at)?;
+        (at == message.len()).then_some(CheckRight { kind })
+    }
+}
+
+/// Log-in to server, on the checker: kind 2, it is not - and the log-in checks again for that name only after `wait_ms`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CheckWrong {
+    pub kind: u8,
+    pub wait_ms: u32,
+}
+
+impl CheckWrong {
+    pub const HANDLES: usize = 0;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u8(out, &mut at, self.kind)?;
+        put_u32(out, &mut at, self.wait_ms)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &[u8]) -> Option<Self> {
+        let mut at = 0;
+        let kind = get_u8(message, &mut at)?;
+        let wait_ms = get_u32(message, &mut at)?;
+        (at == message.len()).then_some(CheckWrong { kind, wait_ms })
     }
 }
 
@@ -1450,6 +1613,33 @@ impl<'a> SpeakAfter<'a> {
     }
 }
 
+/// Server to program: kind 27 (FULLSCREEN_STATE), K125, k125-lock-1 - `state` 1 the window covers the screen now (a Resize to the screen's size comes too), 0 it no longer does (and a Resize back), 2 its Fullscreen was refused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FullscreenState {
+    pub kind: u8,
+    pub state: u8,
+}
+
+impl FullscreenState {
+    pub const HANDLES: usize = 0;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u8(out, &mut at, self.kind)?;
+        put_u8(out, &mut at, self.state)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &[u8]) -> Option<Self> {
+        let mut at = 0;
+        let kind = get_u8(message, &mut at)?;
+        let state = get_u8(message, &mut at)?;
+        (at == message.len()).then_some(FullscreenState { kind, state })
+    }
+}
+
 /// Server to program: kind 21 (CHOSEN), the file chooser's answer to Choose (K279) - `status` 0 picked, 1 cancelled, 2 failed, 3 refused - and, when picked, the plain name the user chose and the one file: open only to read for an open, only to write for a save (an empty file beside the one chosen, put in place on Done). No handle when not picked.
 ///
 /// Its handles, in order: file.
@@ -1630,6 +1820,7 @@ pub enum Request<'a> {
     DragFile(DragFile<'a>),
     Drops(Drops),
     Buffer(Buffer),
+    Fullscreen(Fullscreen),
 }
 
 impl<'a> Request<'a> {
@@ -1659,6 +1850,7 @@ impl<'a> Request<'a> {
             DragFile::OP => DragFile::decode(message).map(Request::DragFile),
             Drops::OP => Drops::decode(message).map(Request::Drops),
             Buffer::OP => Buffer::decode(message).map(Request::Buffer),
+            Fullscreen::OP => Fullscreen::decode(message).map(Request::Fullscreen),
             _ => None,
         }
     }
@@ -1781,6 +1973,11 @@ mod written_tests {
         assert_eq!(Buffer::decode(&out[..n]), Some(sent));
         assert_eq!(Request::decode(&out[..n]), Some(Request::Buffer(sent)));
         assert_eq!(Buffer::decode(&out[..n + 1]), None);
+        let sent = Fullscreen { on: 7 };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(Fullscreen::decode(&out[..n]), Some(sent));
+        assert_eq!(Request::decode(&out[..n]), Some(Request::Fullscreen(sent)));
+        assert_eq!(Fullscreen::decode(&out[..n + 1]), None);
         let sent = Open { kind: 7, width: 0x1234, height: 0x1234, title: b"x" };
         let n = sent.encode(&mut out).unwrap();
         assert_eq!(Open::decode(&out[..n]), Some(sent));
@@ -1795,6 +1992,25 @@ mod written_tests {
         let n = sent.encode(&mut out).unwrap();
         assert_eq!(SessionChooser::decode(&out[..n]), Some(sent));
         assert_eq!(SessionChooser::decode(&out[..n + 1]), None);
+        let sent = Program { kind: 7, permits: 7 };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(Program::decode(&out[..n]), Some(sent));
+        assert_eq!(Program::decode(&out[..n + 1]), None);
+        let sent = Checker { kind: 7 };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(Checker::decode(&out[..n]), Some(sent));
+        assert_eq!(Checker::decode(&out[..n + 1]), None);
+        let sent = CheckAsk { kind: 7, password: b"x" };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(CheckAsk::decode(&out[..n]), Some(sent));
+        let sent = CheckRight { kind: 7 };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(CheckRight::decode(&out[..n]), Some(sent));
+        assert_eq!(CheckRight::decode(&out[..n + 1]), None);
+        let sent = CheckWrong { kind: 7, wait_ms: 0x1234_5678 };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(CheckWrong::decode(&out[..n]), Some(sent));
+        assert_eq!(CheckWrong::decode(&out[..n + 1]), None);
         let sent = SessionRegistered { kind: 7, id: 0x1234_5678 };
         let n = sent.encode(&mut out).unwrap();
         assert_eq!(SessionRegistered::decode(&out[..n]), Some(sent));
@@ -1874,6 +2090,10 @@ mod written_tests {
         let sent = SpeakAfter { kind: 7, text: b"x" };
         let n = sent.encode(&mut out).unwrap();
         assert_eq!(SpeakAfter::decode(&out[..n]), Some(sent));
+        let sent = FullscreenState { kind: 7, state: 7 };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(FullscreenState::decode(&out[..n]), Some(sent));
+        assert_eq!(FullscreenState::decode(&out[..n + 1]), None);
         let sent = Chosen { kind: 7, status: 7, name: "x" };
         let n = sent.encode(&mut out).unwrap();
         assert_eq!(Chosen::decode(&out[..n]), Some(sent));

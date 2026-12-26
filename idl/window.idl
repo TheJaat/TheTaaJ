@@ -104,6 +104,10 @@ request Buffer 22
     share: u32
     handle proof
 
+# Program to server: cover the whole screen, panel and all (`on` 1), or not any more (0) - K125, k125-lock-1. Allowed only to a program whose manifest says `fullscreen` (its door's permission, Program below), and only while its window has the focus; else answered Fullscreen with 2 (refused). The user's Super+F does it for any window. Leaving is always allowed; Super+F and Ctrl+Alt+Delete always leave.
+request Fullscreen 23
+    on: u8
+
 # Program to server, on "windows": kind 1 (OPEN), a window of this size (1 to SIZE_MAX each) and title (at most TITLE_MAX bytes). The handles: the window's channel, and its memory of width x height x 4 bytes.
 reply Open
     kind: u8
@@ -129,6 +133,31 @@ reply Session
 reply SessionChooser
     kind: u8
     handle channel
+
+# Init's shell to server, on "windows.sessions" (K125, k125-lock-1): kind 5 (PROGRAM), a program's own door - `permits` 1 if its windows may cover the screen when it asks (its manifest's `fullscreen`), else 0 - and exactly one handle: the receiving end of a channel whose sending end the shell gives the program as its "windows". Windows opened through it count against one program's limit (the setting desktop.window-limit). Not answered: refused (other bytes, other handles, the display's table of doors full), the handle is closed.
+reply Program
+    kind: u8
+    permits: u8
+    handle channel
+
+# Log-in to server, on "windows.sessions" (K125, k125-lock-1): kind 6 (CHECKER), nothing after it, and exactly one handle: one end of a channel the log-in keeps the other end of for its session's life. The screen lock then opens only with the session's user's password: the display sends CheckAsk on it, the log-in answers CheckRight or CheckWrong. Closed, the session ended.
+reply Checker
+    kind: u8
+    handle channel
+
+# Server to log-in, on the checker: kind 1, is this (1 to 64 bytes) the session's user's password? Wiped by both sides once used.
+reply CheckAsk
+    kind: u8
+    password: bytes
+
+# Log-in to server, on the checker: kind 1, it is.
+reply CheckRight
+    kind: u8
+
+# Log-in to server, on the checker: kind 2, it is not - and the log-in checks again for that name only after `wait_ms`.
+reply CheckWrong
+    kind: u8
+    wait_ms: u32
 
 # Server to log-in, on a session's hold: kind 1, registered as this session.
 reply SessionRegistered
@@ -245,6 +274,11 @@ reply InputMethodOn
 reply SpeakAfter
     kind: u8
     text: bytes
+
+# Server to program: kind 27 (FULLSCREEN_STATE), K125, k125-lock-1 - `state` 1 the window covers the screen now (a Resize to the screen's size comes too), 0 it no longer does (and a Resize back), 2 its Fullscreen was refused.
+reply FullscreenState
+    kind: u8
+    state: u8
 
 # Server to program: kind 21 (CHOSEN), the file chooser's answer to Choose (K279) - `status` 0 picked, 1 cancelled, 2 failed, 3 refused - and, when picked, the plain name the user chose and the one file: open only to read for an open, only to write for a save (an empty file beside the one chosen, put in place on Done). No handle when not picked.
 reply Chosen

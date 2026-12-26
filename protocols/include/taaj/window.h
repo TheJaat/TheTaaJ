@@ -29,6 +29,7 @@
 #define WINDOW_OP_DRAG_FILE 20
 #define WINDOW_OP_DROPS 21
 #define WINDOW_OP_BUFFER 22
+#define WINDOW_OP_FULLSCREEN 23
 
 /* The client's version of the protocol; the service answers with its own (a reply of a byte, 0, and its version as a u16), or closes the answer if it serves none older. Handles: answer. Its length, or 0 if it does not fit. */
 static inline size_t window_version_encode(unsigned char *out, size_t room, uint16_t version)
@@ -301,6 +302,17 @@ static inline size_t window_buffer_encode(unsigned char *out, size_t room, uint3
     return at;
 }
 
+/* Program to server: cover the whole screen, panel and all (`on` 1), or not any more (0) - K125, k125-lock-1. Allowed only to a program whose manifest says `fullscreen` (its door's permission, Program below), and only while its window has the focus; else answered Fullscreen with 2 (refused). The user's Super+F does it for any window. Leaving is always allowed; Super+F and Ctrl+Alt+Delete always leave. Handles: none. Its length, or 0 if it does not fit. */
+static inline size_t window_fullscreen_encode(unsigned char *out, size_t room, uint8_t on)
+{
+    size_t at = 0;
+    if (!taaj_put_u8(out, room, &at, 23))
+        return 0;
+    if (!taaj_put_u8(out, room, &at, on))
+        return 0;
+    return at;
+}
+
 /* Program to server, on "windows": kind 1 (OPEN), a window of this size (1 to SIZE_MAX each) and title (at most TITLE_MAX bytes). The handles: the window's channel, and its memory of width x height x 4 bytes. Handles: channel, memory. Its length, or 0 if it does not fit. */
 static inline size_t window_open_encode(unsigned char *out, size_t room, uint8_t kind, uint16_t width, uint16_t height, const void *title, size_t title_length)
 {
@@ -341,6 +353,57 @@ static inline size_t window_session_chooser_encode(unsigned char *out, size_t ro
 {
     size_t at = 0;
     if (!taaj_put_u8(out, room, &at, kind))
+        return 0;
+    return at;
+}
+
+/* Init's shell to server, on "windows.sessions" (K125, k125-lock-1): kind 5 (PROGRAM), a program's own door - `permits` 1 if its windows may cover the screen when it asks (its manifest's `fullscreen`), else 0 - and exactly one handle: the receiving end of a channel whose sending end the shell gives the program as its "windows". Windows opened through it count against one program's limit (the setting desktop.window-limit). Not answered: refused (other bytes, other handles, the display's table of doors full), the handle is closed. Handles: channel. Its length, or 0 if it does not fit. */
+static inline size_t window_program_encode(unsigned char *out, size_t room, uint8_t kind, uint8_t permits)
+{
+    size_t at = 0;
+    if (!taaj_put_u8(out, room, &at, kind))
+        return 0;
+    if (!taaj_put_u8(out, room, &at, permits))
+        return 0;
+    return at;
+}
+
+/* Log-in to server, on "windows.sessions" (K125, k125-lock-1): kind 6 (CHECKER), nothing after it, and exactly one handle: one end of a channel the log-in keeps the other end of for its session's life. The screen lock then opens only with the session's user's password: the display sends CheckAsk on it, the log-in answers CheckRight or CheckWrong. Closed, the session ended. Handles: channel. Its length, or 0 if it does not fit. */
+static inline size_t window_checker_encode(unsigned char *out, size_t room, uint8_t kind)
+{
+    size_t at = 0;
+    if (!taaj_put_u8(out, room, &at, kind))
+        return 0;
+    return at;
+}
+
+/* Server to log-in, on the checker: kind 1, is this (1 to 64 bytes) the session's user's password? Wiped by both sides once used. Handles: none. Its length, or 0 if it does not fit. */
+static inline size_t window_check_ask_encode(unsigned char *out, size_t room, uint8_t kind, const void *password, size_t password_length)
+{
+    size_t at = 0;
+    if (!taaj_put_u8(out, room, &at, kind))
+        return 0;
+    if (!taaj_put_bytes(out, room, &at, password, password_length))
+        return 0;
+    return at;
+}
+
+/* Log-in to server, on the checker: kind 1, it is. Handles: none. Its length, or 0 if it does not fit. */
+static inline size_t window_check_right_encode(unsigned char *out, size_t room, uint8_t kind)
+{
+    size_t at = 0;
+    if (!taaj_put_u8(out, room, &at, kind))
+        return 0;
+    return at;
+}
+
+/* Log-in to server, on the checker: kind 2, it is not - and the log-in checks again for that name only after `wait_ms`. Handles: none. Its length, or 0 if it does not fit. */
+static inline size_t window_check_wrong_encode(unsigned char *out, size_t room, uint8_t kind, uint32_t wait_ms)
+{
+    size_t at = 0;
+    if (!taaj_put_u8(out, room, &at, kind))
+        return 0;
+    if (!taaj_put_u32(out, room, &at, wait_ms))
         return 0;
     return at;
 }
@@ -592,6 +655,17 @@ static inline size_t window_speak_after_encode(unsigned char *out, size_t room, 
     if (!taaj_put_u8(out, room, &at, kind))
         return 0;
     if (!taaj_put_bytes(out, room, &at, text, text_length))
+        return 0;
+    return at;
+}
+
+/* Server to program: kind 27 (FULLSCREEN_STATE), K125, k125-lock-1 - `state` 1 the window covers the screen now (a Resize to the screen's size comes too), 0 it no longer does (and a Resize back), 2 its Fullscreen was refused. Handles: none. Its length, or 0 if it does not fit. */
+static inline size_t window_fullscreen_state_encode(unsigned char *out, size_t room, uint8_t kind, uint8_t state)
+{
+    size_t at = 0;
+    if (!taaj_put_u8(out, room, &at, kind))
+        return 0;
+    if (!taaj_put_u8(out, room, &at, state))
         return 0;
     return at;
 }
