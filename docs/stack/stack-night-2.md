@@ -619,3 +619,22 @@ The kernel merge was clean (fsbench-test.sh).
   Option on theirs), any refusal still BadRequest as theirs' doc says.
 - Checks: fileserver 349 + others, protocols 54; kernel64 and cprogs64
   built, no warnings.
+
+### 16. k286-2 (85e872d9b; TheKernel 77969e67)
+
+A service's heap finds its names (abi::startup NAMES_AT, bits 32-39 of
+the startup argument): every service not `swap no` may have its heap
+swapped. The kernel merge was clean (abi/src/lib.rs). NAMES_AT's bits
+collide with no startup flag of the stack's (STDOUT..DESCRIPTORS 0-8,
+LOG 9, GROUP 10, ERROR_ELSEWHERE 11, CODE 12, EXEC 20).
+- user/src/bin/init.rs: the stack's start (igfx's `pch=` on an
+  arguments channel, the others weighed by their file's `weight`) with
+  theirs' `service.argument` in both. **New:** start_with_arguments
+  takes the argument and moves NAMES_AT one handle on - its arguments
+  channel comes before the grants, which NAMES_AT counts - so a swapped
+  heap in igfx would find its names, and Hold::find would skip the
+  right handle.
+- user/src/lib.rs: the stack's `build_code` (k261-cargo-2) and theirs'
+  `heap_names`/`names_at`.
+- Checks: abi 145 passed, servicefile 61 + 7; kernel64 and cprogs64
+  built, no warnings.

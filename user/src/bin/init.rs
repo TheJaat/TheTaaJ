@@ -725,6 +725,10 @@ struct Service {
     /// Its startup handles: one of init's own, and the rights the
     /// service's copy carries.
     grants: alloc::vec::Vec<(Handle, u32)>,
+    /// What it is started with as its startup argument: 0, or where its
+    /// channel to the registry is, for its heap's "swap" (NAMES_AT,
+    /// k286-2).
+    argument: u64,
     /// Its channel to the registry, if it uses names: (its end, the
     /// registry's).
     names: Option<(Handle, Handle)>,
@@ -1106,7 +1110,7 @@ fn start_weighed(launcher: Handle, name: &str, grants: &[(Handle, u32)], argumen
 
 /// `start`, with a command line of one word, `word`, on a channel handed
 /// first (abi::startup::ARGUMENTS) - the program's own grants after it.
-fn start_with_arguments(launcher: Handle, name: &str, grants: &[(Handle, u32)], word: &str) -> Result<Handle, Error> {
+fn start_with_arguments(launcher: Handle, name: &str, grants: &[(Handle, u32)], word: &str, argument: u64) -> Result<Handle, Error> {
     let mut line = [0u8; 32];
     let length = abi::arguments::encode(core::iter::once(word), &mut line).ok_or(Error::InvalidArgument)?;
     if grants.len() + 1 > servicefile::GRANTS_MAX {
@@ -1122,7 +1126,10 @@ fn start_with_arguments(launcher: Handle, name: &str, grants: &[(Handle, u32)], 
     let mut all = [(0u64, 0u32); servicefile::GRANTS_MAX];
     all[0] = (arguments_rx, RECEIVE);
     all[1..=grants.len()].copy_from_slice(grants);
-    let started = start(launcher, name, &all[..=grants.len()], abi::startup::ARGUMENTS);
+    // NAMES_AT (k286-2) counts the grants: one further on here, after
+    // the arguments channel (stack-night-2).
+    let names_at = abi::startup::names_handle(argument).map_or(0, |at| abi::startup::names_at(at + 1));
+    let started = start(launcher, name, &all[..=grants.len()], abi::startup::ARGUMENTS | names_at);
     let _ = taaj::close(arguments_rx);
     started
 }
@@ -3342,14 +3349,18 @@ fn main() -> i64 {
             },
         };
         let present = file.runs(holds);
-        // Its channel to the registry, if it asks for names. Not for
-        // "swap" alone (swap-default-1): until k286-1 the registry
-        // waited on every namespace's channel with one object_wait, 32
-        // things at most - a namespace for each of the 40 services left
-        // it too many, registrations dropped and the registry stopped as
-        // unanswering, again and again. It waits on a port now (256
-        // namespaces); the services with no names get "swap" in k286-2.
-        let names = if file.uses.is_empty() { None } else { keeper.pair(&alloc::format!("names.{name}")).ok() };
+        // Its channel to the registry, if it asks for names - or if its
+        // heap may be swapped, for "swap" alone (k286-2). Until k286-1
+        // the registry waited on every namespace's channel with one
+        // object_wait, 32 things at most, and a namespace for each of the
+        // 40 services left it too many (swap-default-1's first boot); it
+        // waits on a port now, and holds 256.
+        let names = if file.uses.is_empty() && !file.swap { None } else { keeper.pair(&alloc::format!("names.{name}")).ok() };
+        // Which of its startup handles that channel is, for its heap
+        // (abi::startup NAMES_AT): where its file grants "names", or -
+        // a file that does not, with a heap that may be swapped - one
+        // more, after the file's own, which it does not count.
+        let mut names_at = None;
         let mut grants = alloc::vec::Vec::new();
         let mut wrong = None;
         let mut hold = None;
@@ -3390,9 +3401,18 @@ fn main() -> i64 {
                 Some(_) if grant.rights & servicefile::DELEGABLE != 0 && !DELEGABLE_HANDLES.contains(&grant.handle) => {
                     wrong = Some((grant.handle, "may not be passed on"));
                 }
-                Some(given) => grants.push((given, grant.rights)),
+                Some(given) => {
+                    if grant.handle == "names" {
+                        names_at = Some(grants.len() as u64);
+                    }
+                    grants.push((given, grant.rights));
+                }
                 None => wrong = Some((grant.handle, "is no handle init has")),
             }
+        }
+        if let (Some((tx, _)), None, true) = (names, names_at, file.swap) {
+            names_at = Some(grants.len() as u64);
+            grants.push((tx, abi::rights::SEND));
         }
         if let Some((what, why)) = wrong {
             println!("[init] {name}.service: {what} {why} - not started");
@@ -3410,6 +3430,7 @@ fn main() -> i64 {
             })
             .collect();
         let when_asked = file.when_asked;
+        let file_swaps = file.swap;
         services.push(Service {
             // The disk's and the card's drivers by their program's name;
             // a second card's by its file's (K57): its driver may be the
@@ -3418,6 +3439,8 @@ fn main() -> i64 {
             program,
             file,
             grants,
+            // Its startup argument: where its names are, for its heap.
+            argument: names_at.filter(|_| file_swaps).map_or(0, abi::startup::names_at),
             names,
             process: 0,
             restarts: [0; servicefile::RESTARTS_MAX],
@@ -3617,8 +3640,10 @@ fn main() -> i64 {
             // At the default weight: igfx.service says none (no service
             // file has a `weight` yet); one that did would need
             // start_with_arguments to take it.
-            ("igfx", Some(id)) => start_with_arguments(launcher, service.program, &service.grants, &alloc::format!("pch={id:04x}"))?,
-            _ => start_weighed(launcher, service.program, &service.grants, 0, service.file.weight)?,
+            ("igfx", Some(id)) => start_with_arguments(launcher, service.program, &service.grants, &alloc::format!("pch={id:04x}"), service.argument)?,
+            // Its startup argument: where its names are, for its heap
+            // (NAMES_AT, k286-2).
+            _ => start_weighed(launcher, service.program, &service.grants, service.argument, service.file.weight)?,
         };
         // Each new display, and each new terminal (K115), needs to be
         // told what it is drawing on, each on its own channel.
@@ -6096,8 +6121,9 @@ fn uses_names_of(user: &Service, server: &Service) -> bool {
     // A heap that may be swapped (swap-default-1) uses swapd's "swap":
     // stopped first, so no service loses its heap's pages as it saves.
     // Only one given "swap" - a service with a namespace, whose file does
-    // not say `swap no` (as the namespaces are made) - not each of the
-    // 28 with no namespace (swapd-safe-1, a review of the M5 stack).
+    // not say `swap no` (as the namespaces are made). Since k286-2 every
+    // such service has one, its names or "swap" alone (swapd-safe-1, a
+    // review of the M5 stack; k286-2).
     let swaps = user.names.is_some() && user.file.swap && server.file.serves.iter().any(|serve| serve.name == "swap");
     // A handle granted that `server` serves its name through - swapd's
     // `grant files.out`: swapd writes the pages it keeps through fs, so fs

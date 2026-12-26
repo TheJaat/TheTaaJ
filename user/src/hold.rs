@@ -27,6 +27,13 @@ impl Hold {
     /// its crash record.
     pub fn find() -> Option<Hold> {
         let page = (0..abi::SPAWN_HANDLES_MAX).find(|&n| crate::startup_handle(n).is_some_and(|handle| crate::memory_size(handle) == Ok(crate::page_size())))?;
+        // Never the channel to the registry (k286-2): a service whose heap
+        // may be swapped is given it after its file's own handles, and
+        // one with a crash record but no hold would find it here - and
+        // send the registry its hold's requests.
+        if crate::names_at() == Some(page + 1) {
+            return None;
+        }
         let channel = crate::startup_handle(page + 1).filter(|&handle| crate::memory_size(handle).is_err())?;
         Some(Hold { channel })
     }
