@@ -375,6 +375,13 @@ Found: the survived mutant (the NotThere clear was hidden by the refill clear; t
 
 Found: the survived mutant 24, and that `shared_after` looked up objects by the path after the request, which a rename by that request had changed. It now keeps the ids it found before.
 
+**Boots after the seventh review, each passed** (kernel 12d3b857, TheTaaJ 44ef1eb30), one at a time:
+- boot64-test: "library: 763 checks, all passed".
+- paged64-test: mmappaged's "16 pages written through one mapping, seen in another and by pread; a pwrite seen; kept after munmap: 0 wrong".
+- quickboot64-test: 3.999 s to the shell. The host's load was 14-15, with five QEMUs of other lanes running; it was 1.611 s on the commit before, and nothing in the boot path changed.
+
+No lingering, read-failure or write-back error line in any of them.
+
 **Boots after the sixth review, each passed** (kernel 12d3b857, TheTaaJ 1f1c9d23a), one at a time:
 - boot64-test: "library: 763 checks, all passed".
 - paged64-test: mmappaged's "16 pages written through one mapping, seen in another and by pread; a pwrite seen; kept after munmap: 0 wrong".
