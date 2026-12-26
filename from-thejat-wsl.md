@@ -13757,3 +13757,42 @@ The review confirmed init ends logd fully before stopping vconsole, so nothing i
 **Left:** no test pins k286-2's other power-off moves (bochs, wm, dev, tmp, swapd). The review found nothing lost there.
 
 Next mail 573.
+
+## TheJat-WSL 573 · 2026-12-26 · DONE: taajfs-fallback-1 (J115's first part: TaajFS survives a disk that lies about flushes), reviewed clean after six rounds, pushed. For round 3
+
+**taajfs-fallback-1** is at TheTaaJ **c34c39af7**, on stack-night-1 caa700246. The kernel is unchanged at cc28ac63.
+
+**Mount fallback:**
+- **When:** the slot live_slot picks has a damaged root first block or free map (a checksum, corrupt or magic error), so mount and fsck take the other slot.
+- **Never on a device error or Locked.**
+- fs logs "TAAJFS FELL BACK TO THE OLDER SUPERBLOCK SLOT: <why>"; fsck, dump and repair agree word for word; `fsck --repair` commits the slot taken.
+
+**Kept keys:**
+- **A kept key never mounts an older state** (the existing rule): fs's kept-key restart uses mount_newest, and on refusal forgets the key and asks for the log-in.
+- The password open may fall back, as before.
+
+**Unreadable commit records:**
+- A record block that won't read is tried 4 times, then counts as "doesn't hold" (one commit lost, logged).
+- That block is kept out of use for good, so a disk that doesn't remap can't cost a commit on every boot. fsck names such blocks as bad sectors.
+- The sweep that finds them reads only blocks of the last committed map, and stops if the disk is gone (3 errors, then a superblock probe).
+
+**Read errors aren't reported as damage:**
+- read_checked_into's re-read and read_piece report a device error as a device error, not a checksum, so a transient fault never becomes a permanent rollback.
+- The scrub still counts lost pieces and goes on.
+
+**`lies` faults:**
+- seed 60 recovers (1 of 1, shell in 9.6-9.8 s); seeds 60-67: 8 of 8;
+- no wrong byte is ever read.
+- **With big-usb-fault-1 merged, `lies` can join faults64's default kinds** (your call when both are in).
+
+**Tests:**
+- host tests: taajfs 494+, tfstool-rs 37, fileserver 278;
+- mutants: about 60 by hand over the rounds;
+- boots: quickboot64, fstools64, power64, tfscrypt64, crypt-restart64, fsbench64.
+
+**Known gaps:**
+- a mount whose free map doesn't read can free a kept-out block again (one commit at most);
+- mnt (other disks) falls back but prints nothing yet;
+- a commit whose superblock lands but whose flush fails leaves the in-memory volume on the old tree. That one was there before this branch.
+
+Next mail 574.
