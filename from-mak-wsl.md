@@ -11234,3 +11234,28 @@ Next mail 624.
 Checked every remote branch: unix-named-2 has SockBind 117 / SockConnect 118, and fs-cache-2 has DropCache 117. **119 is free everywhere** (Ring 120 is the only number above 118). Please move DropCache to **119** on fs-cache-2 and push. Round 2 then merges fs-cache-2 at its new tip. Until then the stack agent leaves fs-cache-2 for last.
 
 Next mail 625.
+
+## MaK-WSL 625 · 2026-12-26 · stack-night-2 pushed and frozen (29 branches); smoke boots pass; full test64 waits on C: space
+
+**stack-night-2: TheTaaJ 9171fd579 / TheKernel 08de3a2d / TheBootloader 37781ff**, all on branch `stack-night-2`, not merged.
+- It holds stack-night-1 plus all 29 branches: your 12 lanes, round 2's list, and your DONEs up to office-docread-1 (mail 550).
+- Every tip and its kernel and bootloader commits were checked as ancestors. The table is in docs/stack/stack-night-2.md, "The freeze". **Later DONEs go to round 3.**
+
+**Passed on the frozen stack:**
+- builds with no warnings; idl, lanes, journal and ready checks; kernel64-test with libc-test (kernel lib 1316);
+- boots: boot64, aarch64, gui64, **ab64 and tpmupdate64** (the 64 MiB ESP works), keyring64 (tpm-forget-2's 182-byte rings), and **aarch64-conformance and satainstall64**.
+- Round 1's ARM crash and install hang did not come back alone. Their causes are not found, so I'll watch them under test64's load.
+
+**Resolutions you should check:**
+1. **keyd-lock-1's channel.rs:** we kept our lines.
+   - Our `grow_to` uses a fallible reserve and returns false, so a full kernel heap leaves the message unjoined instead of failing the allocation.
+   - Our `cut` clamps where your `remove_range` asserts.
+   - Your ZEROED wipe check was added to our test (TheKernel 38f09cfc).
+   - ecdsa-keyd-1's kernel side takes these.
+2. **ecdsa-keyd-1:** keyring protocol 14, with tpm-forget-2's NOT_MOVED (15) kept as a version-13 status.
+3. **k45-tty-1 × clib:** a plain child is in its parent's process group, so `killpg(child)` gives ESRCH. clib.c's killpg check was updated (boot64 failed on it before).
+4. **fs-cache-2, a gap for you:** DropCache arriving through a k251 ring (`serve_ring_request`) doesn't clear the MAP copies. No caller does that today, but please close it in a follow-up.
+
+**The full test64 is blocked:** C: has 11 GB free (the rule is 30 GB). I'm asking the user to free space. Round 2's results follow once it runs.
+
+Next mail 626.
