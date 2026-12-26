@@ -140,6 +140,8 @@ static void aclock(struct bytes *b)
     int sends = (int)(take(b, 1) % 64);
     for (int i = 0; i < sends; i++) {
         double frames = (double)(take(b, 2) % 20000);
+        if (c.sending > 0)
+            frames = c.sending; /* the piece announced is the one sent */
         double gap = (double)take(b, 1) / 4;
         double wait = (double)take(b, 1) / 4;
         now += gap;
@@ -150,7 +152,7 @@ static void aclock(struct bytes *b)
         /* The card's count (audio-rest-1): a piece on its way, and a
          * reading - any number, the service is not trusted to be right. */
         int what = (int)take(b, 1);
-        if (what & 1)
+        if (what & 1 && !c.ended)
             vplay_aclock_sending(&c, (double)(take(b, 2) % 20000));
         if (what & 2)
             vplay_aclock_played(&c, (double)take(b, 2) - 1000, now + (double)take(b, 1) / 4 - 32);
@@ -175,32 +177,46 @@ static void aclock_forward(struct bytes *b)
     double rate = (double)(take(b, 2) % 192000 + 1);
     double base = (double)take(b, 2);
     vplay_aclock_start(&c, rate, base, -1);
-    double now = 1000, last = -1e300;
+    double now = 1000, last = -1e300, pending = 0;
+    int handed = 0;   /* the guess took over, no send since */
+    int gave_up = 0;  /* ... and no readings ever after, as vplay */
     int steps = (int)(take(b, 1) % 128);
     for (int i = 0; i < steps; i++) {
         int what = (int)take(b, 1);
+        /* A piece announced, its send not yet answered: readings and the
+         * guess may come in between (the re-review). */
+        if (what & 4 && !c.ended && pending == 0) {
+            pending = (double)(take(b, 2) % 20000);
+            vplay_aclock_sending(&c, pending);
+        }
         if (what & 1 && !c.ended) { /* ended: all sent, no more sends */
-            double frames = (double)(take(b, 2) % 20000);
+            double frames = pending > 0 ? pending : (double)(take(b, 2) % 20000);
             double wait = (double)take(b, 1) / 4;
-            vplay_aclock_sending(&c, frames);
+            if (pending == 0)
+                vplay_aclock_sending(&c, frames);
             vplay_aclock_sent(&c, frames, now, now + wait);
+            pending = 0;
+            handed = 0;
             now += wait;
         }
         double step = (double)take(b, 1) / 8;
-        if (what & 2)
+        if (what & 2 && !gave_up)
             vplay_aclock_played(&c, (double)take(b, 3) - 1000, now + step * (double)(take(b, 1) % 2));
         now += step;
         if (what == 255)
             c.ended = 1;
         int was_position = c.by_position;
-        if (what == 254)
+        if (what == 254) {
+            handed |= c.by_position;
+            gave_up |= c.by_position;
             vplay_aclock_guess(&c, now);
+        }
         double at = vplay_aclock_ms(&c, now);
         if (!(at == at))
             abort();
-        if (c.start_ms >= 0 && was_position && at < last - 1e-9)
-            abort(); /* the clock went back */
-        last = c.by_position ? at : -1e300;
+        if (c.start_ms >= 0 && (was_position || handed) && at < last - 1e-9)
+            abort(); /* the clock went back, on the count or handed over */
+        last = c.by_position || handed ? at : -1e300;
     }
 }
 

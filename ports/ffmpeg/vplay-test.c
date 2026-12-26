@@ -803,6 +803,21 @@ static void position_given_up(void)
     CHECK(!c.by_position && !c.moving);
     CHECK(vplay_aclock_ms(&c, v.now + 30) == at);
     vplay_aclock_guess(&c, v.now + 35); /* twice: nothing more */
+    {   /* Handed over in the middle of a send (the re-review): the
+         * clock in the frames of the piece on its way stays there. */
+        struct vplay_aclock m;
+        vplay_aclock_start(&m, 48000, 0, -1);
+        vplay_aclock_sent(&m, 4800, 0, 0.1);
+        vplay_aclock_sending(&m, 4800);
+        vplay_aclock_played(&m, 4000, 100);
+        vplay_aclock_played(&m, 6000, 140);
+        double was = vplay_aclock_ms(&m, 150);
+        vplay_aclock_guess(&m, 150);
+        CHECK(vplay_aclock_ms(&m, 150) == was && was == 135);
+        CHECK(vplay_aclock_ms(&m, 160) >= was);
+        vplay_aclock_sent(&m, 4800, 100, 170);
+        CHECK(vplay_aclock_ms(&m, 170) >= was);
+    }
     CHECK(vplay_aclock_ms(&c, v.now + 30) == at);
     /* No more readings: the sends fix it, and it follows the card. */
     while (v.now < 6500)

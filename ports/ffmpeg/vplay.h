@@ -403,6 +403,11 @@ static inline double vplay_aclock_heard(const struct vplay_aclock *c, double now
     /* The card's count may pass the frames of a send not yet answered
      * (the service takes them before it answers a held send). */
     double most = c->sent + (c->by_position ? c->sending : 0);
+    /* Never below the fix itself: when the guess takes over in the
+     * middle of a send, the clock may be in its frames (the count was),
+     * not yet in `sent` (audio-rest-1's re-review). */
+    if (most < c->fix_pos)
+        most = c->fix_pos;
     if (!c->ended && heard > most)
         heard = most;
     return heard;
