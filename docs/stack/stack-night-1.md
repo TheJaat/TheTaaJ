@@ -619,6 +619,155 @@ Each is a fast-forward of what was merged before:
   is started with its file's weight (`start_weighed`, k100-weight-1).
   No service file sets a `weight` yet.
 
+## 6. TheJat-WSL's dry runs g6 and g7, pipe-capacity-1, checkboot-leftovers-1 (phase 3)
+
+At the coordinator's word: merge origin/stack-g6-1, then
+origin/stack-g7-1. Where the stack had resolved the same merge
+differently, keep the union. Where the dry run carries a fix for its
+own branch, take its side. Then pipe-capacity-1 and
+checkboot-leftovers-1. origin/trylock-fix-1 is still not on origin
+(fetched at 05:40Z), so the stack's own try_lock fix (45db571ea) stands
+alone.
+
+### stack-g6-1 (78cf92393) -> 14d0d41ac
+
+It brings k88-restart-1, k256-offline-1 (with k256-numa-1,
+k91-bigpages-1 and fault-cost-1) and k228-mq-1 (with m6-sched-1).
+
+Kernel: TheKernel dd0ace18, the merge of b1bfe4b1. K91 big pages and
+K256 NUMA are joined with K175's high memory, which the stack already
+had:
+
+- frame.rs:
+  - Both sides' fields. add_head/remove_head keep both high_counts and
+    node_counts.
+  - One take_block (the old split_out), counted by `count(first, 1 <<
+    order, false)`.
+  - set_zones' split moves the high counts and hints too.
+  - allocate_block_on takes low memory only.
+  - New test `numa_zones_and_high_memory_keep_their_counts_apart`. It
+    fails without the set_zones part.
+- mm.rs:
+  - refill tries high memory first, then the program's nodes.
+  - The image's big pages: first those in the direct map, then those
+    after it.
+  - map_giant uses the windows' low part and physical offset (K175).
+    It skips mips64 and sparc64.
+- memory/windows.rs: map_direct steps over a big page already in the
+  way (HugePageInTheWay).
+- paging.rs:
+  - MapError gets both sides' variants.
+  - giant_pages is false for the ports' formats.
+  - free frees a big page by level, or frame by frame.
+- devices.rs: the MSI-X line chosen under PLACING.
+- sched, threads, reclaim, selftest, system: both sides.
+- riscv64-test.sh: K91's `big` boot (2 GiB).
+- kernel64 lib: 1166 tests.
+
+TheTaaJ:
+
+- nic.rs: k228-mq-1's multi-queue card (pairs, a control queue,
+  `Plan`). The stack's s390x virtio-ccw card (k172-4) is carried onto
+  it:
+  - `Registers::Channel` beside Modern, with its match arms.
+  - `Plan::receive_room`: pair 0's receive queue stays short of the
+    channel's command scratch and indicators.
+  - `start_on_channel` goes through `modern_queues` and `finish`, with
+    one pair.
+  - The VERSION_CHANNEL dispatch collects its line in `lines` (fixed in
+    the g7 commit: the first try used the old variable).
+  - **Proved only by the s390x boot (`s390x-test`), not run here.**
+- Makefile:
+  - pagedprog stays on the paged tests' disks alone. That is the
+    stack's PAGED_PROGRAMS, and g6's PAGED_DISK_PROGRAMS is the same
+    list.
+  - pagerrestart goes on the disks.
+  - pagerrestart64-test sits beside swaplimit64-test, and
+    aarch64-numa-test beside aarch64-hang-test.
+  - The run disks take the paged programs too.
+  - .PHONY is the union.
+- taajfs exports: HeldVersion beside View, WipeBegun and Reseal.
+- fuzz NUMBERS stays 120: k88's MEMORY_ATTACH (110) is below LAST
+  (115). No call number is repeated.
+
+### stack-g7-1 (19e4988f6) -> 55154d5ac
+
+It brings m7-power-1, m8-small-1, k236-video-1/2/3, k264-6,
+k203-split-1, k203-threads-1, eintr-1 and tpm-crb-1.
+
+Kernel: TheKernel 5fec43fa.
+
+- abi display: SCALE 32 (desktop-k232-1), then m8-small-1's SUBPIXEL
+  33 and MOUSE_KEYS_SPEED 34.
+- abi audio: k240's CARDS..POSITION (14-18) kept. g7 has none.
+- aarch64-test.sh's plain boot expects both K91's lines and
+  m7-power-1's "no thermal zones".
+- kernel64 lib: 1172 tests.
+
+TheTaaJ:
+
+- gui protocol:
+  - SUBPIXEL is 25, after DROPPED 24, as agreed.
+  - Its fuzz inputs sit beside SCALE's and DROPPED's.
+  - counter.rs ignores Subpixel.
+- display.rs: FIXED is 24 (the log-in checker 20, the window limit 22,
+  subpixel text 24).
+- settings ROWS is 9, and search SETTINGS is 49.
+- libc:
+  - wait_used keeps the stack's (status, used) pair, with eintr-1's
+    error code.
+  - audio sits beside gpu3d.
+  - static_assert appears once (mesa-1's).
+- idl/abi.lock: power's Thermal and Savings added.
+- Makefile:
+  - vplay sits beside sc on the run disks.
+  - The three video tests are in TEST64 beside TEST64_SC_PARTS.
+  - LIBC_SO_LIBRARIES has both big and latetlsuse.
+  - .PHONY is the union. The first try put words after a line's
+    trailing backslash ("missing separator"); fixed before the commit.
+- EXPECT_NAMES, shell.service, servicefile's keyd checks and init's
+  `named` (215): the stack's. g7's names were all in them already
+  (checked word by word).
+- docs: the K203 and K236 rows keep both sides' notes.
+- net/src/stack.rs: k203-threads-1's `promised[].fetch_update` warns
+  as deprecated with user64's toolchain. It is now `try_update`, as
+  the rest of the tree has it. net: 185 + 13 tests.
+
+### pipe-capacity-1 (4ca2745dc, TheKernel 65469dbd) -> d6bcad62d
+
+- Kernel TheKernel 6d1bb6af. channel.rs: K251's `put_back` sits beside
+  `peek_up_to`/`receive_up_to`/`splits`.
+- The two paths do not meet. K251's register delivery hands a waiting
+  receiver only a message that fits its buffer (`length <=
+  w.capacity`). A longer stream message is queued, and the queued
+  receive takes it in part.
+- kernel64 lib: 1183 tests. (The first join lost put_back's closing
+  brace; fixed before the commit.)
+
+### checkboot-leftovers-1 (1f843fe1b, TheKernel 42954991) -> 480de6b55
+
+- No conflicts (TheKernel 6891c08d). check-boot.sh keeps the stack's
+  other changes.
+- `kernel64/scripts/ps-leftovers-test.sh`, run once: **passed**. Every
+  known difference passes, alone and together, and a leak beside them
+  is still caught.
+- boot64's log from the first smoke run was not kept: the stopped
+  proof rerun overwrote build/serial64.log, and it holds one `ps` table
+  only. The new rule is checked on this phase's boot64 smoke run
+  (below).
+
+### Ancestors (`git merge-base --is-ancestor origin/B HEAD`), on 480de6b55
+
+All yes: m7-power-1 b2d3ce5d9, m8-small-1 1872716e9, k219-present-1
+802c4be4c, k236-video-1 7f2d0c3cb, k236-video-2 17d275f14, k264-5
+f55c7d3cc, k264-6 43003de46, k203-split-1 48eda4668, k203-threads-1
+2b8c477b6, eintr-1 3c1dd84c7, tpm-crb-1 bfbe55725, stack-g6-1
+78cf92393, stack-g7-1 19e4988f6, pipe-capacity-1 4ca2745dc,
+checkboot-leftovers-1 1f843fe1b, and k236-video-3 bceb60fa3 (in g7).
+
+Of the OUT branches, only j78-cache-1 is an ancestor, through
+j78-cache-2, as allowed.
+
 ## Checks at the end (on bb8798eb3 and before it)
 
 - `make user64 kernel64 user-aarch64 kernel-aarch64`: built, no warning.
