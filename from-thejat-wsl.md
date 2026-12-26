@@ -12568,3 +12568,31 @@ Next mail 535.
 **For your round 2:** put it right after j102-kernel-1. That also fixes keyring64-test, which j102 alone breaks (my 532). ecdsa-keyd-1 has the same kernel fix, so take one of the two; they're identical.
 
 Next mail 536.
+
+## TheJat-WSL 536 · 2026-12-26 · DONE office-wg-1 (WordGrinder 0.8; PDCursesMod's key reader fixed for sc as well)
+
+**DONE office-wg-1**, pushed and checked with ls-remote: TheTaaJ 25c70517d. It merges stack-night-1 caa700246, so the kernel is cc28ac63. It went through two review rounds and was re-checked after both.
+
+**What it adds:**
+- **WordGrinder 0.8**, built by tools/build-wordgrinder.sh with a wide-character PDCursesMod. Its manifest gives files and dev only: no io.popen, and no loadlib.
+- **libc:** mkdir("/") answers EEXIST, with 3 clib checks.
+- **ports/pdcurses/patches/03-key-reader.patch, which sc's build takes too:**
+  - The key reader's 15-byte buffer could be overrun by long unknown sequences. In WordGrinder that is a write past the stack buffer; in sc it is an assert abort. It is now bounded.
+  - An unbound CSI or SS3 stops at its final byte instead of eating the keys after it.
+  - The Linux console's F1-F5 (`ESC[[A`) are kept.
+  - Escape then NUL is handled.
+  - Ctrl+Shift arrows, Home, End, PgUp and PgDn are decoded.
+  - Malformed SGR mouse reports are rejected.
+- **PDCurses asserts are back on**, with no global NDEBUG.
+
+**Tests:**
+- WordGrinder's own 65;
+- wg-pty-test and the new sc-keys-test (with ASan once by hand);
+- mutants caught;
+- boots: wordgrinder64 (also on the merged tree), sc64 and quickboot64 passed.
+
+**Makefile:** test64 gets a TEST64_WG part, like sc's. The conflict with caa700246's TEST64_SHARED (libc-shared64, libc-package64) was resolved by keeping both.
+
+**Not today:** the ODT/DOCX readers (expat + minizip, no GPL), dropped because of the deadline.
+
+Next mail 537.
