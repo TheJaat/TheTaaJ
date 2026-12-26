@@ -238,7 +238,16 @@ fn serve(files: &Files, forward: &Forward, channel: Handle, last: &mut String, n
         browser.set_entries([]);
     }
     let heading = format!("{}: {}", if forward.save { "Save" } else { "Open" }, forward.title);
-    let mut app = match App::open_on(channel, heading.as_bytes(), WIDTH, HEIGHT) {
+    // The window's title is at most the protocol's TITLE_MAX (32 bytes),
+    // the heading up to 6 + chooser::TITLE_MAX (48): cut at a character's
+    // edge, or the display refuses the window and the choice fails - any
+    // title over 26 bytes did (k275-chooser-1's first chooser64-test).
+    // The whole heading is still drawn in the window.
+    let mut title_end = heading.len().min(gui::protocol::TITLE_MAX);
+    while !heading.is_char_boundary(title_end) {
+        title_end -= 1;
+    }
+    let mut app = match App::open_on(channel, heading[..title_end].as_bytes(), WIDTH, HEIGHT) {
         Ok(app) => app,
         Err(error) => {
             log!("choice {number} for window {}: no window ({})", forward.window, error.describe());
@@ -314,9 +323,33 @@ fn serve(files: &Files, forward: &Forward, channel: Handle, last: &mut String, n
                 // save, to write the file beside the one chosen - beside
                 // its target, if it is a symbolic link, so the link stays
                 // (fileserver::save; the same SAVING as gui::chooser's).
+                // Written only: open::WRITE without READ, so the program
+                // cannot read the file through it (k275-chooser-1), even
+                // once it is renamed over the target. And always a new
+                // file: whatever is called TARGET.saving now - a stale one
+                // a crash left, a symbolic link or a second name of
+                // another file planted there, whose bytes an emptying open
+                // would destroy and hand out - is removed first (its name
+                // only; refused if it cannot be, `save::clear_stale`),
+                // then made with CREATE | EXCLUSIVE (Exists if something
+                // came back in between) and NOFOLLOW.
                 let (opened, place) = if forward.save {
-                    match save::place(&mut &*files, &path) {
-                        Ok(place) => (files.open(&place.saving, open::WRITE | open::CREATE | open::TRUNCATE), Some(place)),
+                    let not_there = |error: &taaj::files::FileError| matches!(error, taaj::files::FileError::Refused(taaj::files::Status::NotFound));
+                    // A directory called TARGET.saving is never removed:
+                    // the save refused (IsDirectory).
+                    let cleared = save::place(&mut &*files, &path).and_then(|place| match save::clear_stale(&mut &*files, &place, not_there) {
+                        Ok(()) => Ok(place),
+                        Err(save::NotCleared::Directory) => Err(taaj::files::FileError::Refused(taaj::files::Status::IsDirectory)),
+                        Err(save::NotCleared::Failed(error)) => Err(error),
+                    });
+                    match cleared {
+                        // Kept (to give up on failure below) only if this
+                        // open made the file: one it refused (Exists) is
+                        // someone else's, and is left alone.
+                        Ok(place) => match files.open(&place.saving, open::WRITE | open::CREATE | open::EXCLUSIVE | open::NOFOLLOW) {
+                            Ok(file) => (Ok(file), Some(place)),
+                            Err(error) => (Err(error), None),
+                        },
                         Err(error) => (Err(error), None),
                     }
                 } else {

@@ -1,3 +1,5 @@
 # notes: libtaajui's demo, a C program (K275, k275-capi-1); a window,
-# and nothing else - its notes live in memory.
+# and nothing else - its notes live in memory, and the files it opens
+# and saves are the ones the user picks in the file chooser, which hands
+# it each one open (k275-chooser-1): no "files" here.
 uses windows

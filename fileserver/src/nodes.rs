@@ -25,7 +25,15 @@
 //! What a channel allows is fixed when it is opened: a node opened from
 //! a read-only channel, or without `open::WRITE`, refuses every change
 //! (ReadOnly) - so a program can be handed one file to read, and nothing
-//! else. One exception, POSIX's: a file opened to read from a channel
+//! else. And a file opened with `open::WRITE` but not `open::READ` is
+//! written only (k275-chooser-1): its channel refuses every request that
+//! would give what is in the file (`gives_contents`: READ, READ_INTO,
+//! READ_INTO_AT, MAP, STREAM_IN, ATTRS, ATTR_READ; and LIST, QUERY and
+//! READLINK, which a file never answers anyway) with NotPermitted, and
+//! no channel that reads can be opened from it - so a program can be
+//! handed one file to write, as the file chooser hands a save, and not
+//! read it. Its STAT is still said, as fstat on O_WRONLY. One
+//! exception, POSIX's: a file opened to read from a channel
 //! that may change files may still be marked changed now (TOUCH), as
 //! anyone who may write a file may stamp it (futimens on O_RDONLY).
 //!
@@ -149,6 +157,10 @@ pub struct Node {
     /// read, as POSIX lets anyone who may write a file stamp it
     /// (futimens on a descriptor opened O_RDONLY).
     pub may_touch: bool,
+    /// Whether what is in it may be read through its channel: false only
+    /// for a file opened with open::WRITE and without open::READ - written
+    /// only (`gives_contents`), whatever `access` says of changing it.
+    pub reads: bool,
     /// A file removed while open: it waits in REMOVED.
     removed: bool,
     /// A directory that was removed: there is nothing here any more.
@@ -194,6 +206,14 @@ pub struct Nodes {
     /// The client given the nodes of a record from before clients were
     /// kept, by their view's home (`restore`).
     restored_homes: BTreeMap<String, u64>,
+    /// Whether this service answers the tests' requests (CRASH, STALL)
+    /// at all - on its own root channel, and only when its store can be
+    /// changed. Off unless the service turns it on: the file service
+    /// does (the disk's, and the kernel's selftest's); /tmp, /dev,
+    /// /system, /proc and /mnt do not - every session is given some of
+    /// them, and one program must not stop or hold what all wait on
+    /// (k275-chooser-1, the last check).
+    pub test_requests: bool,
 }
 
 /// What an OPEN changed in the store (`Nodes::last_opened`).
@@ -212,13 +232,14 @@ impl Nodes {
     /// The table, with the root open twice (ROOT, ROOT_READ_ONLY); and
     /// whatever a service that stopped left in REMOVED, removed.
     pub fn new(store: &mut impl Store) -> Nodes {
-        let root = |access, client| Some(Node { path: String::new(), kind: Kind::Directory, access, may_touch: access == Access::ReadWrite, removed: false, gone: false, view: None, client });
+        let root = |access, client| Some(Node { path: String::new(), kind: Kind::Directory, access, may_touch: access == Access::ReadWrite, reads: true, removed: false, gone: false, view: None, client });
         let mut nodes = Nodes {
             slots: alloc::vec![root(Access::ReadWrite, ROOT as u64), root(Access::ReadOnly, ROOT_READ_ONLY as u64)],
             next_removed: 0,
             watching: false,
             changes: Vec::new(),
             last_opened: Opened::Unchanged,
+            test_requests: false,
             next_client: ROOT_READ_ONLY as u64 + 1,
             restored_clients: BTreeMap::new(),
             restored_homes: BTreeMap::new(),
@@ -343,6 +364,15 @@ impl Nodes {
         Ok((path, node.access))
     }
 
+    /// NotPermitted if `op` would give what is in node `id`'s file and
+    /// the file was opened to write only (`Node::reads`).
+    fn may_read(&self, id: NodeId, op: u8) -> Result<(), Status> {
+        match self.get(id) {
+            Some(node) if !node.reads && gives_contents(op) => Err(Status::NotPermitted),
+            _ => Ok(()),
+        }
+    }
+
     /// The view node `id` was opened through, if any (K108).
     pub fn view(&self, id: NodeId) -> Option<Arc<View>> {
         self.get(id).and_then(|node| node.view.clone())
@@ -429,6 +459,7 @@ impl Nodes {
 
     fn answer(&mut self, store: &mut impl Store, id: NodeId, message: &[u8], out: &mut [u8]) -> Result<usize, Status> {
         let request = Request::decode(message).ok_or(Status::BadRequest)?;
+        self.may_read(id, request.op)?;
         let (path, mut access) = self.resolve(id, request.name)?;
         // A file's own channel, opened to read from one that may change
         // files: it may still stamp the file.
@@ -448,6 +479,21 @@ impl Nodes {
         // space, as TRIM's wipe, which only the root channel may ask: not
         // a user's view's to ask.
         if request.op == protocol::REMOVE && request.number == protocol::REMOVE_WIPED && self.get(id).is_some_and(|node| node.view.is_some()) {
+            return Err(Status::NotPermitted);
+        }
+        // Nor by a service that has not turned them on (`test_requests`:
+        // the file service only), nor through any channel but the
+        // service's own root: not a file's - what a program is given to
+        // write a save or read an open (the file chooser) - nor a
+        // directory's opened from it, which every user session has (its
+        // `tmp`, a mount's channel); nor the root's of a store nothing
+        // can change. One program would stop or hold a service every
+        // program waits on, again and again (k275-chooser-1, the third
+        // and final reviews, the last check). The tests send them on the
+        // file service's root channel (survive, poisoned, the shell's
+        // `fs stall`, fscheck); its read-only root's is answered ReadOnly
+        // below, as it was.
+        if matches!(request.op, protocol::CRASH | protocol::STALL) && (!self.test_requests || (id != ROOT && id != ROOT_READ_ONLY) || store.read_only()) {
             return Err(Status::NotPermitted);
         }
         let changes = matches!(request.op, protocol::REMOVE | protocol::RENAME | protocol::LINK);
@@ -585,13 +631,18 @@ impl Nodes {
             return self.open_view(store, id, request.name, flags, out);
         }
         let (path, mut access) = self.resolve(id, request.name)?;
+        let writes = flags & open::WRITE != 0;
+        // From a file written only: never a channel that reads (asked
+        // with READ, or without WRITE - an open to read).
+        if self.get(id).is_some_and(|node| !node.reads) && (flags & open::READ != 0 || !writes) {
+            return Err(Status::NotPermitted);
+        }
         // The home through its view (K108): not changed itself, but open
         // to change what is in it - each name then checked as it comes.
         if let Some(node) = self.get(id).filter(|node| node.view.as_ref().is_some_and(|view| view.home == path)) {
             access = node.access;
         }
         let access = if store.read_only() { Access::ReadOnly } else { access };
-        let writes = flags & open::WRITE != 0;
         if (writes || flags & open::CREATE != 0) && access == Access::ReadOnly {
             return Err(Status::ReadOnly);
         }
@@ -637,9 +688,13 @@ impl Nodes {
         // The new channel allows no more than the one it was asked on.
         let may_touch = access == Access::ReadWrite;
         let access = if writes { access } else { Access::ReadOnly };
+        // A file asked to write and not to read is written only. (A
+        // directory is always read: what it gives is its names, which
+        // every open of it is for.)
+        let reads = !(kind == Kind::File && writes && flags & open::READ == 0);
         let view = self.view(id);
         let client = self.client_from(id);
-        let node = Node { path, kind, access, may_touch, removed: false, gone: false, view, client };
+        let node = Node { path, kind, access, may_touch, reads, removed: false, gone: false, view, client };
         let length = crate::answer_request(store, access, &Request { op: protocol::STAT, name: &node.path, number: 0, data: &[] }, out, None)?;
         if let Some(view) = &node.view {
             hide_size(view, &node.path, out);
@@ -669,7 +724,7 @@ impl Nodes {
         let length = crate::answer_request(store, Access::ReadOnly, &Request { op: protocol::STAT, name: "", number: 0, data: &[] }, out, None)?;
         hide_size(&view, "", out);
         let client = self.new_client();
-        let node = Node { path: String::new(), kind: Kind::Directory, access, may_touch: false, removed: false, gone: false, view: Some(view), client };
+        let node = Node { path: String::new(), kind: Kind::Directory, access, may_touch: false, reads: true, removed: false, gone: false, view: Some(view), client };
         Ok((length, self.insert(node)))
     }
 
@@ -718,7 +773,7 @@ impl Nodes {
         if self.open_count() >= most {
             return Err(Status::Busy);
         }
-        let node = Node { path: node.path.clone(), kind: Kind::Directory, access: node.access, may_touch: node.may_touch, removed: false, gone: false, view: node.view.clone(), client: node.client };
+        let node = Node { path: node.path.clone(), kind: Kind::Directory, access: node.access, may_touch: node.may_touch, reads: true, removed: false, gone: false, view: node.view.clone(), client: node.client };
         // A twin of a root's channel is a program's private root: a
         // client of its own, as any node opened there.
         let node = if id == ROOT || id == ROOT_READ_ONLY { Node { client: self.new_client() | ROOT_POOL, ..node } } else { node };
@@ -792,6 +847,8 @@ impl Nodes {
         if length > if paged { protocol::PAGED_MAX } else { protocol::MAP_MAX } {
             return Err(Status::TooBig);
         }
+        // Mapped to read or to write, the pages hold what is in the file.
+        self.may_read(id, request.op)?;
         let (path, _) = self.resolve(id, request.name)?;
         let size = match store.stat(&path)? {
             (Kind::File, size) => size,
@@ -902,8 +959,10 @@ impl Nodes {
         // The fourth byte: 1 if removed, and VIEWED if it has a view - so a
         // view's record cut before its home is refused, not taken for a
         // node of the root (TheJat-WSL, mail 164) - and CLIENT: its client
-        // (u64 LE) follows (unix-named-2's second review).
-        let flags = u8::from(node.removed) | if node.view.is_some() { VIEWED } else { 0 } | CLIENT;
+        // (u64 LE) follows (unix-named-2's second review). And WRITTEN_ONLY
+        // for a file opened to write only (k275-chooser-1): kept without
+        // it, the node would come back readable.
+        let flags = u8::from(node.removed) | if node.view.is_some() { VIEWED } else { 0 } | CLIENT | if node.reads { 0 } else { WRITTEN_ONLY };
         bytes.extend_from_slice(&[node.kind as u8, u8::from(node.access == Access::ReadOnly), u8::from(node.may_touch), flags]);
         bytes.extend_from_slice(&node.client.to_le_bytes());
         bytes.extend_from_slice(node.path.as_bytes());
@@ -923,7 +982,7 @@ impl Nodes {
     /// kept as described: the file may well be there when the disk is.
     pub fn restore(&mut self, store: &mut impl Store, bytes: &[u8]) -> Option<NodeId> {
         let (&[kind, read_only, may_touch, flags], rest) = (bytes.first_chunk::<4>()?, bytes.get(4..)?);
-        if flags & !(1 | VIEWED | CLIENT) != 0 {
+        if flags & !(1 | VIEWED | CLIENT | WRITTEN_ONLY) != 0 || (flags & WRITTEN_ONLY != 0 && Kind::from_u8(kind) != Kind::File) {
             return None;
         }
         // Its client, as the service before numbered it - none in a
@@ -965,7 +1024,7 @@ impl Nodes {
             },
             (None, None) => self.new_client(),
         };
-        let node = Node { path, kind, access, may_touch: may_touch == 1, removed: removed == 1, gone: false, view, client };
+        let node = Node { path, kind, access, may_touch: may_touch == 1, reads: flags & WRITTEN_ONLY == 0, removed: removed == 1, gone: false, view, client };
         Some(self.insert(node))
     }
 
@@ -985,7 +1044,7 @@ impl Nodes {
     /// A READ_INTO on node `id`'s channel: as `crate::serve_into`.
     pub fn serve_into(&self, store: &mut impl Store, id: NodeId, message: &[u8], into: &mut [u8], reply: &mut [u8; MESSAGE_MAX]) -> Option<usize> {
         let request = Request::decode(message).filter(|request| matches!(request.op, protocol::READ_INTO | protocol::READ_INTO_AT))?;
-        Some(match self.resolve(id, request.name) {
+        Some(match self.may_read(id, request.op).and_then(|()| self.resolve(id, request.name)) {
             Ok((path, _)) => crate::serve_into_request(store, &Request { name: &path, ..request }, into, reply),
             Err(status) => {
                 reply[0] = status as u8;
@@ -1018,6 +1077,7 @@ impl Nodes {
     pub fn open_stream(&mut self, store: &mut impl Store, id: NodeId, message: &[u8], reply: &mut [u8; MESSAGE_MAX]) -> (usize, Option<Stream>) {
         let resolved = Request::decode(message)
             .ok_or(Status::BadRequest)
+            .and_then(|request| self.may_read(id, request.op).map(|()| request))
             .and_then(|request| self.resolve(id, request.name).map(|(path, access)| (request, path, access)));
         match resolved {
             Ok((request, path, access)) => {
@@ -1186,12 +1246,56 @@ fn list_seen(store: &mut impl Store, dir: &str, from: u64, ids: bool, out: &mut 
     Ok(listing.length())
 }
 
+/// Whether request `op` gives what is in a file - its bytes, or its
+/// attributes - and so is refused on a file's channel opened to write
+/// only (`Node::reads`). MAP is here whether it is asked for reading or
+/// writing: the pages hold the file's bytes either way. The attributes
+/// (ATTRS, ATTR_READ) are user data on TaajFS (J111's tags, ratings),
+/// and a kept save's file is given the replaced file's before the
+/// rename (`save::put_in_place`): the channel is the whole permission
+/// here, as Linux's inode MAY_READ check is there. LIST, QUERY and
+/// READLINK no file answers at all (NotDirectory, not a link): here so
+/// that none ever could. (`no_request_on_a_write_only_channel_gives_what_
+/// the_file_holds` sends every request byte there is.)
+///
+/// ATTR_REMOVE too, though a change: its Ok or NoAttribute would tell
+/// whether the file has an attribute of a name, one guess at a time
+/// (the third review). Linux lets O_WRONLY remove one; here fremovexattr
+/// on such a descriptor is EPERM.
+///
+/// Answered still: what says *of* the file - STAT, ACCESS, WATCH, LOCK's
+/// GET - as fstat does on a descriptor opened O_WRONLY. Writing an
+/// attribute (ATTR_WRITE) is a change, allowed; libc's fsetxattr, which
+/// asks an attribute's type first to keep it, writes as given when that
+/// is refused (`xattr.rs`'s `set`). ATTR_WRITE's TooBig still depends on
+/// the attributes the file has (the journal's Not done).
+fn gives_contents(op: u8) -> bool {
+    matches!(
+        op,
+        protocol::READ
+            | protocol::READ_INTO
+            | protocol::READ_INTO_AT
+            | protocol::MAP
+            | protocol::STREAM_IN
+            | protocol::ATTRS
+            | protocol::ATTR_READ
+            | protocol::ATTR_REMOVE
+            | protocol::LIST
+            | protocol::QUERY
+            | protocol::READLINK
+    )
+}
+
 /// A node's record (`describe`) has a view: a bit of its fourth byte.
 const VIEWED: u8 = 2;
 /// A node's record (`describe`) has its client, eight bytes after the
 /// first four (unix-named-2's second review): a bit of its fourth byte.
 /// A record without - from a service before - is still read.
 const CLIENT: u8 = 4;
+/// The same byte's bit for a file opened to write only (`Node::reads`,
+/// k275-chooser-1). 8, not the 4 k275-chooser-1 gave it: unix-named-2's
+/// CLIENT took 4 (stack-night-2 merged both).
+const WRITTEN_ONLY: u8 = 8;
 
 /// STAT's payload in `out`, of `path`, as `view` may see it: a directory
 /// outside the home says no size, for `home`'s would tell how many users
@@ -1329,9 +1433,9 @@ mod tests {
         assert_eq!(open_node(nodes, store, ROOT, "e/b", open::CREATE | open::EXCLUSIVE | open::WRITE), Err(Status::Exists));
         assert_eq!(open_node(nodes, store, ROOT, "nothing", open::READ), Err(Status::NotFound));
         assert_eq!(open_node(nodes, store, ROOT_READ_ONLY, "made", open::CREATE), Err(Status::ReadOnly));
-        let made = open_node(nodes, store, ROOT, "made", open::CREATE | open::WRITE).unwrap();
+        let made = open_node(nodes, store, ROOT, "made", open::READ | open::CREATE | open::WRITE).unwrap();
         assert_eq!(read(nodes, store, made, ""), Ok(vec![]));
-        let emptied = open_node(nodes, store, ROOT, "e/b", open::WRITE | open::TRUNCATE).unwrap();
+        let emptied = open_node(nodes, store, ROOT, "e/b", open::READ | open::WRITE | open::TRUNCATE).unwrap();
         assert_eq!(read(nodes, store, emptied, ""), Ok(vec![]));
         assert_eq!(open_node(nodes, store, ROOT, "a", 1 << 20), Err(Status::BadRequest), "an unknown flag");
 
@@ -2112,7 +2216,7 @@ mod tests {
         DiskStore::mount(device).unwrap()
     }
 
-    const MAKE: u64 = open::WRITE | open::CREATE;
+    const MAKE: u64 = open::READ | open::WRITE | open::CREATE;
 
     #[test]
     fn an_open_says_what_it_changed() {
@@ -2258,6 +2362,212 @@ mod tests {
         assert_eq!((Status::from_u8(reply[0]), n), (Status::Ok, 9));
         assert_eq!(u64::from_le_bytes(reply[1..9].try_into().unwrap()), 6);
         assert_eq!(&into, b"...window...");
+    }
+
+    /// Every request byte there is, on a write-only file's channel (the
+    /// second review's W1): none answers with what the file holds - its
+    /// bytes, an attribute's name or value - and each `gives_contents`
+    /// names is refused NotPermitted. A request added later that gives
+    /// them, and is not named there, fails here. The same requests on a
+    /// channel that reads do give them (the check can see a leak).
+    #[test]
+    fn no_request_on_a_write_only_channel_gives_what_the_file_holds() {
+        const BYTES: &[u8] = b"bytes-of-the-file";
+        const NAME: &str = "name-of-an-attribute";
+        const VALUE: &[u8] = b"value-of-an-attribute";
+        let holds = |payload: &[u8]| [BYTES, NAME.as_bytes(), VALUE].iter().any(|secret| payload.windows(secret.len()).any(|w| w == *secret));
+        let mut leaked_when_read = 0;
+        for op in 0..=255u8 {
+            for writes_only in [true, false] {
+                let mut store = disk();
+                let mut nodes = Nodes::new(&mut store);
+                assert_eq!(write(&mut nodes, &mut store, ROOT, "f", BYTES), Status::Ok);
+                let mut data = [0u8; 64];
+                let length = protocol::attribute_data(&mut data, NAME, VALUE).unwrap();
+                assert_eq!(ask(&mut nodes, &mut store, ROOT, protocol::ATTR_WRITE, "f", u64::from(taajfs::format::attribute_type::RAW), &data[..length]).0, Status::Ok);
+                let flags = if writes_only { open::WRITE } else { open::READ | open::WRITE };
+                let id = open_node(&mut nodes, &mut store, ROOT, "f", flags).unwrap();
+                // The attribute's name as the data: what ATTR_READ asks by.
+                let (status, payload) = ask(&mut nodes, &mut store, id, op, "", 0, NAME.as_bytes());
+                if !writes_only {
+                    leaked_when_read += usize::from(holds(&payload));
+                    continue;
+                }
+                assert!(!holds(&payload), "request {op} gave what the file holds ({status:?})");
+                if gives_contents(op) {
+                    assert_eq!(status, Status::NotPermitted, "request {op}");
+                }
+            }
+        }
+        assert!(leaked_when_read >= 3, "READ, ATTRS and ATTR_READ give them on a channel that reads ({leaked_when_read})");
+    }
+
+    /// k275-chooser-1, the third and final reviews: only the service's
+    /// own root channel stops or holds it (CRASH, STALL). Not a file's -
+    /// a save's, written only; an open's, read only; one opened to both -
+    /// nor a directory's that may change files, as a user session's `tmp`
+    /// is (session.rs), nor one opened from that; the read-only root's
+    /// says ReadOnly, as fscheck expects.
+    #[test]
+    fn only_the_root_s_channel_stops_or_holds_the_service() {
+        let mut store = disk();
+        let mut nodes = Nodes::new(&mut store);
+        nodes.test_requests = true;
+        assert_eq!(write(&mut nodes, &mut store, ROOT, "f", b"x"), Status::Ok);
+        assert_eq!(ask(&mut nodes, &mut store, ROOT, protocol::MKDIR, "tmp", 0, &[]).0, Status::Ok);
+        let mut refused = Vec::new();
+        for flags in [open::WRITE, open::READ, open::READ | open::WRITE, open::WRITE | open::CREATE] {
+            refused.push(open_node(&mut nodes, &mut store, ROOT, "f", flags).unwrap());
+        }
+        // A session's `tmp`: a directory opened to change files.
+        let tmp = open_node(&mut nodes, &mut store, ROOT, "tmp", open::DIRECTORY | open::READ | open::WRITE).unwrap();
+        refused.push(tmp);
+        refused.push(open_node(&mut nodes, &mut store, tmp, "", open::DIRECTORY | open::READ | open::WRITE).unwrap());
+        refused.push(open_node(&mut nodes, &mut store, ROOT, "", open::DIRECTORY | open::READ | open::WRITE).unwrap());
+        for id in refused {
+            for op in [protocol::CRASH, protocol::STALL] {
+                assert_eq!(ask(&mut nodes, &mut store, id, op, "", 1, &[]).0, Status::NotPermitted, "op {op}, node {id}");
+            }
+        }
+        for op in [protocol::CRASH, protocol::STALL] {
+            assert_eq!(ask(&mut nodes, &mut store, ROOT_READ_ONLY, op, "", 1, &[]).0, Status::ReadOnly, "op {op}");
+            assert_eq!(ask(&mut nodes, &mut store, ROOT, op, "", 1, &[]).0, Status::Ok, "op {op}");
+        }
+    }
+
+    /// k275-chooser-1, the last check: a service that has not turned the
+    /// tests' requests on (/dev, /system, /proc, /mnt, /tmp: Nodes::new's
+    /// default) refuses CRASH and STALL on every channel, its root's
+    /// included; one that has, on a store nothing can change (/system's,
+    /// /proc's), refuses them on its root's too.
+    #[test]
+    fn crash_and_stall_only_where_the_service_turned_them_on() {
+        let mut store = disk();
+        let mut nodes = Nodes::new(&mut store);
+        assert_eq!(write(&mut nodes, &mut store, ROOT, "f", b"x"), Status::Ok);
+        let file = open_node(&mut nodes, &mut store, ROOT, "f", open::READ | open::WRITE).unwrap();
+        for op in [protocol::CRASH, protocol::STALL] {
+            for id in [ROOT, ROOT_READ_ONLY, file] {
+                assert_eq!(ask(&mut nodes, &mut store, id, op, "", 1, &[]).0, Status::NotPermitted, "off: op {op}, node {id}");
+            }
+        }
+        // A store nothing can change: the root's refused even when on.
+        struct Nothing;
+        impl crate::packages::Source for Nothing {
+            fn read(&mut self, _: usize, _: u64, _: &mut [u8]) -> Result<usize, Status> {
+                Ok(0)
+            }
+        }
+        let mut packages = crate::packages::PackageStore::new(&[], Nothing, 1).unwrap();
+        assert!(packages.read_only());
+        let mut nodes = Nodes::new(&mut packages);
+        nodes.test_requests = true;
+        for op in [protocol::CRASH, protocol::STALL] {
+            assert_eq!(ask(&mut nodes, &mut packages, ROOT, op, "", 1, &[]).0, Status::NotPermitted, "read-only store: op {op}");
+        }
+    }
+
+    /// k275-chooser-1: a file opened with WRITE and not READ is written
+    /// only - the file chooser hands a save so. Every request that would
+    /// give what it holds is refused, and no channel that reads comes
+    /// from it; a service started again keeps it so.
+    #[test]
+    fn a_file_opened_to_write_only_gives_nothing_of_what_it_holds() {
+        use taajfs::format::attribute_type::INT32;
+        let mut store = disk();
+        let mut nodes = Nodes::new(&mut store);
+        assert_eq!(write(&mut nodes, &mut store, ROOT, "secret", b"what was there"), Status::Ok);
+        let mut data = [0u8; 64];
+        let length = protocol::attribute_data(&mut data, "rating", &3i32.to_le_bytes()).unwrap();
+        assert_eq!(ask(&mut nodes, &mut store, ROOT, protocol::ATTR_WRITE, "secret", u64::from(INT32), &data[..length]).0, Status::Ok);
+        let saving = open_node(&mut nodes, &mut store, ROOT, "secret", open::WRITE).unwrap();
+        let both = open_node(&mut nodes, &mut store, ROOT, "secret", open::READ | open::WRITE).unwrap();
+        let refused = |nodes: &mut Nodes, store: &mut DiskStore<MemDevice>, id| {
+            for (op, data) in [(protocol::READ, &[][..]), (protocol::READLINK, &[][..]), (protocol::LIST, &[][..]), (protocol::QUERY, &b"rating == 3"[..])] {
+                assert_eq!(ask(nodes, store, id, op, "", 0, data).0, Status::NotPermitted, "op {op}");
+            }
+            // Nor its attributes (user data: the replaced file's, after a
+            // kept save).
+            assert_eq!(ask(nodes, store, id, protocol::ATTR_READ, "", 0, b"rating").0, Status::NotPermitted);
+            assert_eq!(ask(nodes, store, id, protocol::ATTRS, "", 0, &[]).0, Status::NotPermitted);
+            assert_eq!(ask(nodes, store, id, protocol::STAT, "", 0, &[]).0, Status::Ok, "as fstat on O_WRONLY");
+            let mut message = [0u8; MESSAGE_MAX];
+            let mut reply = [0u8; MESSAGE_MAX];
+            let mut into = [0u8; 8];
+            let length = Request { op: protocol::READ_INTO, name: "", number: 0, data: &[] }.encode(&mut message).unwrap();
+            assert!(nodes.serve_into(store, id, &message[..length], &mut into, &mut reply).is_some());
+            assert_eq!(Status::from_u8(reply[0]), Status::NotPermitted, "READ_INTO");
+            let place = [0u64.to_le_bytes(), 8u64.to_le_bytes()].concat();
+            let length = Request { op: protocol::READ_INTO_AT, name: "", number: 0, data: &place }.encode(&mut message).unwrap();
+            assert!(nodes.serve_into(store, id, &message[..length], &mut into, &mut reply).is_some());
+            assert_eq!(Status::from_u8(reply[0]), Status::NotPermitted, "READ_INTO_AT");
+            assert_eq!(into, [0; 8], "nothing of it came");
+            assert_eq!(map(nodes, store, id, "", 0, 4096).err(), Some(Status::NotPermitted), "MAP");
+            let length = Request { op: protocol::STREAM_IN, name: "", number: 0, data: &[] }.encode(&mut message).unwrap();
+            let (_, stream) = nodes.open_stream(store, id, &message[..length], &mut reply);
+            assert!(stream.is_none());
+            assert_eq!(Status::from_u8(reply[0]), Status::NotPermitted, "STREAM_IN");
+            // No channel that reads from it: asked to read, or not to write.
+            for flags in [open::READ, 0, open::READ | open::WRITE] {
+                assert_eq!(open_node(nodes, store, id, "", flags), Err(Status::NotPermitted), "flags {flags}");
+            }
+        };
+        refused(&mut nodes, &mut store, saving);
+        // What it is for: written, emptied, stamped, looked at.
+        assert_eq!(write(&mut nodes, &mut store, saving, "", b"new"), Status::Ok);
+        assert_eq!(ask(&mut nodes, &mut store, saving, protocol::TRUNCATE, "", 3, &[]).0, Status::Ok);
+        assert_eq!(ask(&mut nodes, &mut store, saving, protocol::TOUCH, "", 0, &[]).0, Status::Ok);
+        assert_eq!(ask(&mut nodes, &mut store, saving, protocol::ATTR_WRITE, "", u64::from(INT32), &data[..length]).0, Status::Ok);
+        // Not an attribute taken away: Ok or NoAttribute would say whether
+        // the file has one of that name (the third review).
+        for name in ["rating", "none-of-this-name"] {
+            assert_eq!(ask(&mut nodes, &mut store, saving, protocol::ATTR_REMOVE, "", 0, name.as_bytes()).0, Status::NotPermitted, "{name}");
+        }
+        assert_eq!(ask(&mut nodes, &mut store, both, protocol::ATTR_REMOVE, "", 0, b"none-of-this-name").0, Status::NoAttribute, "a channel that reads still may");
+        // A second channel from it is written only too.
+        let again = open_node(&mut nodes, &mut store, saving, "", open::WRITE).unwrap();
+        refused(&mut nodes, &mut store, again);
+        // Opened to read too, it reads; and a directory opened with
+        // WRITE alone is read (its names are what it is opened for).
+        assert_eq!(read(&mut nodes, &mut store, both, ""), Ok(b"new".to_vec()));
+        assert_eq!(ask(&mut nodes, &mut store, ROOT, protocol::MKDIR, "d", 0, &[]).0, Status::Ok);
+        let dir = open_node(&mut nodes, &mut store, ROOT, "d", open::DIRECTORY | open::WRITE).unwrap();
+        assert_eq!(ask(&mut nodes, &mut store, dir, protocol::LIST, "", 0, &[]).0, Status::Ok);
+        // Renamed over another file, as a kept save is - the target's
+        // attributes given to it first (save::put_in_place): still
+        // written only, and the replaced file's attributes not said.
+        assert_eq!(write(&mut nodes, &mut store, ROOT, "d/target", b"the user's"), Status::Ok);
+        let tag = protocol::attribute_data(&mut data, "tag", b"private").unwrap();
+        assert_eq!(ask(&mut nodes, &mut store, ROOT, protocol::ATTR_WRITE, "d/target", u64::from(taajfs::format::attribute_type::RAW), &data[..tag]).0, Status::Ok);
+        assert_eq!(ask(&mut nodes, &mut store, ROOT, protocol::ATTR_WRITE, "secret", u64::from(taajfs::format::attribute_type::RAW), &data[..tag]).0, Status::Ok);
+        assert_eq!(ask(&mut nodes, &mut store, ROOT, protocol::RENAME, "secret", 0, b"d/target").0, Status::Ok);
+        refused(&mut nodes, &mut store, saving);
+        assert_eq!(ask(&mut nodes, &mut store, saving, protocol::ATTR_READ, "", 0, b"tag").0, Status::NotPermitted);
+        assert_eq!(ask(&mut nodes, &mut store, ROOT, protocol::ATTR_READ, "d/target", 0, b"tag").0, Status::Ok, "it is there");
+        // Kept with the hold and restored: written only still. A record
+        // saying a directory is written only is nonsense.
+        let record = nodes.describe(saving).unwrap();
+        let mut restarted = Nodes::new(&mut store);
+        let restored = restarted.restore(&mut store, &record).unwrap();
+        refused(&mut restarted, &mut store, restored);
+        assert_eq!(write(&mut restarted, &mut store, restored, "", b"x"), Status::Ok);
+        let mut dir_record = nodes.describe(dir).unwrap();
+        dir_record[3] |= WRITTEN_ONLY;
+        assert_eq!(restarted.restore(&mut store, &dir_record), None);
+        // The chooser's open of TARGET.saving (user/src/bin/chooser.rs),
+        // after save::clear_stale: anything planted there in between - a
+        // link, a file, a second name of one - is refused, never reused
+        // or emptied; and nothing there, a new file written only.
+        let saving = open::WRITE | open::CREATE | open::EXCLUSIVE | open::NOFOLLOW;
+        assert_eq!(ask(&mut nodes, &mut store, ROOT, protocol::SYMLINK, "d/x.saving", 0, b"d/target").0, Status::Ok);
+        assert_eq!(open_node(&mut nodes, &mut store, ROOT, "d/x.saving", saving), Err(Status::Exists));
+        assert_eq!(ask(&mut nodes, &mut store, ROOT, protocol::REMOVE, "d/x.saving", 0, &[]).0, Status::Ok);
+        assert_eq!(write(&mut nodes, &mut store, ROOT, "d/y.saving", b"planted"), Status::Ok);
+        assert_eq!(open_node(&mut nodes, &mut store, ROOT, "d/y.saving", saving), Err(Status::Exists));
+        assert_eq!(read(&mut nodes, &mut store, ROOT, "d/y.saving"), Ok(b"planted".to_vec()), "not emptied");
+        let made = open_node(&mut nodes, &mut store, ROOT, "d/z.saving", saving).unwrap();
+        assert_eq!(read(&mut nodes, &mut store, made, ""), Err(Status::NotPermitted), "made written only");
+        assert_eq!(read(&mut nodes, &mut store, ROOT, "d/target"), Ok(b"xew".to_vec()), "not emptied: as the restored node wrote it");
     }
 
     // K108, users-1: a user's view. Two homes, a private file, the system.

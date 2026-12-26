@@ -8,9 +8,10 @@
 //! first's answer (`first: cancelled`, the user's Escape).
 //!
 //! `abandon NAME`: asks where to save NAME; given the file, writes
-//! "partial" into it and ends without saying it is done - as a program
-//! that crashed. The chooser must leave NAME as it was and remove
-//! NAME.saving.
+//! "partial" into it, checks that its channel refuses a READ and a MAP
+//! (a save's file is written only, k275-chooser-1), and ends without
+//! saying it is done - as a program that crashed. The chooser must leave
+//! NAME as it was and remove NAME.saving.
 //!
 //! `session` (chooser-session-2): plays the log-in, to test the display's
 //! routing by door (`gui::choosers`) - it registers a session of its own
@@ -285,6 +286,15 @@ fn main() -> i64 {
                 Some((Status::Picked, Some(file))) => {
                     let written = file.write_at(0, b"partial").is_ok();
                     log!("given a file, wrote to it ({written}); ending without done");
+                    // A save's file is written only (k275-chooser-1): asked
+                    // straight on its channel, as no library would let a
+                    // program, it gives nothing of what it holds.
+                    let refused = |result: Result<(), taaj::files::FileError>| matches!(result, Err(taaj::files::FileError::Refused(taaj::files::Status::NotPermitted)));
+                    let read = refused(file.read_at(0, &mut [0u8; 16]).map(|_| ()));
+                    let mapped = refused(file.map(0, 4096).map(|(object, _)| {
+                        let _ = taaj::close(object);
+                    }));
+                    log!("the save's file read through its channel: refused ({read}), mapped: refused ({mapped})");
                     // Ends: the window closes, and the display tells the
                     // chooser the save was given up.
                     3

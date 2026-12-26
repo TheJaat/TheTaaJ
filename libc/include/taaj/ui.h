@@ -4,7 +4,9 @@
  * Link with libtaajui.a before libc.a (the Makefile's TAAJUI_LDLIBS):
  *     clang $(TAAJ_CFLAGS) -c app.c && ld.lld $(TAAJ_LDFLAGS) app.o \
  *         build/c/libtaajui.a build/c/libc.a -o app
- * The program needs "windows" in its manifest (uses windows).
+ * The program needs "windows" in its manifest (uses windows) - and
+ * nothing more to open and save files the user picks (1.2, "Files the
+ * user picks" below).
  *
  * The shape is GTK's - an app, windows, widgets in boxes, signals with a
  * user-data pointer, timers - but the widgets are TheTaaJ's own
@@ -79,7 +81,7 @@ extern "C" {
  * is taken away or changed, MINOR when something is added. The library
  * says its own with taaj_ui_version(). */
 #define TAAJ_UI_VERSION_MAJOR 1
-#define TAAJ_UI_VERSION_MINOR 1 /* 1.1: copy and paste (k275-capi-2) */
+#define TAAJ_UI_VERSION_MINOR 2 /* 1.1: copy and paste (k275-capi-2); 1.2: the file chooser (k275-chooser-1) */
 
 typedef struct taaj_ui_app taaj_ui_app;
 typedef struct taaj_ui_widget taaj_ui_widget;
@@ -92,7 +94,8 @@ typedef struct taaj_ui_canvas taaj_ui_canvas;
 #define TAAJ_UI_EBUSY (-4)     /* in a container already; an app already; a call in progress */
 #define TAAJ_UI_ENOWINDOW (-5) /* the display did not open the window (no "windows") */
 #define TAAJ_UI_ERANGE (-6)    /* an index past the end, or more than a limit */
-#define TAAJ_UI_ENONE (-7)     /* nothing to answer: no copy asked, or no paste being handled (1.1) */
+#define TAAJ_UI_ENONE (-7)     /* nothing to answer: no copy asked, or no paste being handled (1.1);
+                                * no picked save to say done (1.2) */
 
 #define TAAJ_UI_TEXT_MAX 65536 /* bytes of one string given, the 0 not counted */
 #define TAAJ_UI_ITEMS_MAX 4096 /* rows of a list */
@@ -312,6 +315,57 @@ int taaj_ui_clipboard_offer_text(taaj_ui_widget *window, const char *utf8);
  * broken bytes reads longer), a 0 byte left out. TAAJ_UI_ENONE outside a
  * PASTE handler. */
 int taaj_ui_clipboard_paste_text(taaj_ui_widget *window, char *buffer, size_t size);
+
+/* ---- Files the user picks (1.2, k275-chooser-1) ----------------------------
+ *
+ * The program asks; the system's file chooser opens a window of its own,
+ * where the user - and only the user - picks a file; the program is given
+ * that one file, open, as a file descriptor, and nothing else: no path,
+ * no folder, no file service (taaj/window.h's chooser, K279's powerbox).
+ * So a program that only opens and saves what the user picks needs no
+ * "files" in its manifest.
+ *
+ * - One choice at a time per window: asked with taaj_ui_choose_open or
+ *   _save, answered by its callback, called exactly once - with the
+ *   user's pick, or CANCELLED, FAILED or REFUSED; and CANCELLED, from
+ *   taaj_ui_widget_destroy or taaj_ui_app_destroy, if the window goes
+ *   first (the window handle is then stale: use user_data, free it).
+ *   The callback runs as a handler does: it may make any call, ask the
+ *   next choice too.
+ * - A pick brings `fd`, a descriptor of the C library's, which the
+ *   program owns and closes: for an open, read-only, at the file's
+ *   start; for a save, write-only, empty - the file is written aside
+ *   ("NAME.saving") and put in place of the one picked, at once and
+ *   whole, by taaj_ui_choose_done(window, 1) after the writing (close
+ *   or fflush first), or left as it was by taaj_ui_choose_done(window,
+ *   0), or by the window closing first. A save picked is the window's
+ *   choice until then (another is TAAJ_UI_EBUSY). `name` is the file's
+ *   name - a plain name, never a path - valid during the callback.
+ * - Otherwise `fd` is -1 and `name` "". */
+
+#define TAAJ_UI_CHOSEN_PICKED 0    /* fd is the file, name its name */
+#define TAAJ_UI_CHOSEN_CANCELLED 1 /* the user closed the chooser; or the window went first */
+#define TAAJ_UI_CHOSEN_FAILED 2    /* the file could not be opened (or the chooser ended) */
+#define TAAJ_UI_CHOSEN_REFUSED 3   /* the display said no: no chooser, or one open for the window */
+
+typedef void (*taaj_ui_chosen_callback)(taaj_ui_widget *window, int status, int fd, const char *name, void *user_data);
+
+/* Asks the user for a file to open. `title` names the chooser's window
+ * (NULL: none; cut at a character's edge to 48 bytes). 0, or
+ * TAAJ_UI_EBUSY (a choice of the window's is open), TAAJ_UI_EINVAL (a
+ * NULL callback or window), TAAJ_UI_EKIND (not a window),
+ * TAAJ_UI_ESTALE, TAAJ_UI_ENOWINDOW (the display has gone). */
+int taaj_ui_choose_open(taaj_ui_widget *window, const char *title, taaj_ui_chosen_callback callback, void *user_data);
+/* Asks the user where to save, `suggested` offered as the name: a plain
+ * name - 1 to 64 bytes, no '/', no control character, not "." or "..",
+ * not ending in ".saving" (else TAAJ_UI_EINVAL; it is never cut). Where
+ * it goes is the user's choice. Errors as taaj_ui_choose_open's. */
+int taaj_ui_choose_save(taaj_ui_widget *window, const char *title, const char *suggested, taaj_ui_chosen_callback callback, void *user_data);
+/* The picked save is written (`kept` nonzero: put in place of the file
+ * picked) or given up (0). 0, or TAAJ_UI_ENONE (no picked save waits:
+ * an open's, a save not picked, or said already), TAAJ_UI_EKIND,
+ * TAAJ_UI_EINVAL, TAAJ_UI_ESTALE, TAAJ_UI_ENOWINDOW. */
+int taaj_ui_choose_done(taaj_ui_widget *window, int kept);
 
 /* ---- A drawing area and its canvas ---------------------------------------- */
 

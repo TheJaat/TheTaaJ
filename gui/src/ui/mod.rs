@@ -58,7 +58,7 @@ pub const SIDE_MAX: u32 = 2048;
 /// A picture's side given to a canvas.
 pub const IMAGE_SIDE_MAX: u32 = 8192;
 /// The interface's version, (major, minor): TAAJ_UI_VERSION_*.
-pub const VERSION: (u16, u16) = (1, 1);
+pub const VERSION: (u16, u16) = (1, 2);
 /// How long the loop waits on one window at a time when more than one
 /// is open: libc's taaj_window_wait takes one window, so the others are
 /// looked at this often.
@@ -182,6 +182,18 @@ impl CEvent {
 pub type Callback = extern "C" fn(*mut c_void, *const CEvent, *mut c_void);
 /// taaj_ui_timer_callback.
 pub type TimerCallback = extern "C" fn(*mut c_void) -> i32;
+/// taaj_ui_chosen_callback (k275-chooser-1): the window, the status
+/// (TAAJ_UI_CHOSEN_*), the picked file's descriptor (-1 if none), its
+/// name ("" if none), the user data.
+pub type ChosenCallback = extern "C" fn(*mut c_void, i32, i32, *const core::ffi::c_char, *mut c_void);
+
+/// A window's file choice waiting for its answer (k275-chooser-1).
+#[derive(Clone, Copy)]
+pub struct Choosing {
+    pub save: bool,
+    pub callback: ChosenCallback,
+    pub data: *mut c_void,
+}
 
 // ---- handles ------------------------------------------------------------------
 
@@ -389,6 +401,12 @@ pub struct WindowData {
     /// A paste the window's PASTE handlers are being called with, to be
     /// read by taaj_ui_clipboard_paste_text; gone after them.
     paste: Option<String>,
+    /// The file choice asked and not yet answered (k275-chooser-1): its
+    /// callback is called once, with the answer - or CANCELLED when the
+    /// window goes first.
+    choosing: Option<Choosing>,
+    /// A save picked and not yet said done (taaj_ui_choose_done).
+    saving: bool,
 }
 
 pub struct BoxData {
@@ -454,6 +472,8 @@ pub enum Call {
     /// The window's clipboard handlers have all run: its copy ask and
     /// its paste are over (k275-capi-2).
     Over { window: Handle },
+    /// A file choice's answer (k275-chooser-1): `name` ends with a 0.
+    Chosen { callback: ChosenCallback, window: Handle, status: i32, fd: i32, name: Vec<u8>, data: *mut c_void },
 }
 
 struct Timer {
@@ -652,6 +672,8 @@ impl State {
             dirty: true,
             copy_asked: false,
             paste: None,
+            choosing: None,
+            saving: false,
         };
         match self.make(Kind::Window(alloc::boxed::Box::new(data))) {
             Ok(handle) => {
@@ -774,6 +796,12 @@ impl State {
                 Kind::Window(data) => {
                     self.backend.close(data.id);
                     self.windows.retain(|&window| window != gone);
+                    // A choice still waiting is answered now, so its
+                    // callback is called once whatever happens (the
+                    // display gives the choice up with the window).
+                    if let Some(choosing) = data.choosing {
+                        self.calls.push(chosen_call(choosing, gone, backend::CANCELLED, -1, ""));
+                    }
                 }
                 // A canvas of a drawing area destroyed in its own DRAW
                 // handler is stale at once.
@@ -1182,6 +1210,7 @@ impl State {
             }
             RawEvent::Copy | RawEvent::Cut => self.copy(window, matches!(event, RawEvent::Cut)),
             RawEvent::Paste(bytes) => self.paste(window, &bytes),
+            RawEvent::Chosen { status, fd, name } => self.chosen(window, status, fd, &name),
             RawEvent::Other => {}
         }
     }
@@ -1279,6 +1308,54 @@ impl State {
     /// taaj_ui_clipboard_paste_text's text: the paste being handled.
     pub fn clipboard_paste(&mut self, window: Handle) -> Result<String, Error> {
         self.window_mut(window)?.paste.clone().ok_or(Error::Nothing)
+    }
+
+    /// taaj_ui_choose_open and _save (k275-chooser-1): the chooser asked,
+    /// `callback` to be called once with its answer. Busy while one is
+    /// waiting or a picked save is not done (as libc and the display).
+    pub fn choose(&mut self, window: Handle, save: bool, title: &str, name: &str, callback: ChosenCallback, data: *mut c_void) -> Result<(), Error> {
+        let window_data = self.window_mut(window)?;
+        if window_data.choosing.is_some() || window_data.saving {
+            return Err(Error::Busy);
+        }
+        let id = window_data.id;
+        self.backend.choose(id, save, title, name)?;
+        self.window_mut(window)?.choosing = Some(Choosing { save, callback, data });
+        Ok(())
+    }
+
+    /// The chooser's answer: the waiting choice's callback, once. An
+    /// answer nothing waits for (a second for one choice) is dropped, its
+    /// file closed.
+    fn chosen(&mut self, window: Handle, status: u8, fd: i32, name: &str) {
+        let choosing = self.window_mut(window).ok().and_then(|data| data.choosing.take());
+        let Some(choosing) = choosing else {
+            if fd >= 0 {
+                self.backend.close_fd(fd);
+            }
+            return;
+        };
+        if choosing.save && status == backend::PICKED {
+            if let Ok(data) = self.window_mut(window) {
+                data.saving = true;
+            }
+        }
+        self.calls.push(chosen_call(choosing, window, status, fd, name));
+    }
+
+    /// taaj_ui_choose_done: the picked save written (`kept`) or given up.
+    pub fn choose_done(&mut self, window: Handle, kept: bool) -> Result<(), Error> {
+        let data = self.window_mut(window)?;
+        if !data.saving {
+            return Err(Error::Nothing);
+        }
+        data.saving = false;
+        let id = data.id;
+        if self.backend.chosen_done(id, kept) {
+            Ok(())
+        } else {
+            Err(Error::NoWindow)
+        }
     }
 
     /// `Call::Over`: the window's clipboard handlers are done.
@@ -2031,6 +2108,14 @@ pub fn image(surface: &mut Surface, format: &Format, x: i32, y: i32, width: u32,
 
 // ---- the loop ------------------------------------------------------------------------
 
+/// A choice's answer as a call: the name with its 0 (a 0 inside it - not
+/// in a plain name - would end it early for C).
+fn chosen_call(choosing: Choosing, window: Handle, status: u8, fd: i32, name: &str) -> Call {
+    let mut bytes: Vec<u8> = name.bytes().take_while(|&b| b != 0).collect();
+    bytes.push(0);
+    Call::Chosen { callback: choosing.callback, window, status: i32::from(status), fd, name: bytes, data: choosing.data }
+}
+
 /// The C value of a handle (a pointer that is not an address).
 pub fn to_c(handle: Handle) -> *mut c_void {
     handle.0 as usize as *mut c_void
@@ -2049,6 +2134,7 @@ pub fn run_calls(calls: Vec<Call>) {
                     Ok(())
                 });
             }
+            Call::Chosen { callback, window, status, fd, name, data } => callback(to_c(window), status, fd, name.as_ptr().cast(), data),
         }
     }
 }

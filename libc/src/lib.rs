@@ -159,6 +159,9 @@ pub mod gpu3d;
 /// taaj/audio.h: sound for C programs - a stream of the audio
 /// service's (k236-video-2).
 pub mod audio;
+/// A window's file choice, one at a time (k275-chooser-1): host-tested
+/// on its own.
+pub mod choice;
 /// taaj/tls.h's two calls that need the machine: the trust's loading
 /// from a directory, and a client with the clock's time and the
 /// kernel's random bytes (k235-web-1; the rest are the tls crate's).

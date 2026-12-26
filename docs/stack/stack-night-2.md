@@ -94,3 +94,35 @@ SockBind 117 / SockConnect 118, TaajFS version 25).
 - files.idl Open flag 1024 SOCKETS: no other open flag has 1024
   (fileserver/src/lib.rs: VIEW 64, NOFOLLOW 128, HERE 256, TWIN 512,
   SOCKETS 1024).
+
+### 5. k275-chooser-1 (cbbfd703b; TheKernel dd08b987)
+
+- Kernel: chooser-test.sh conflicted (-> e3d62588, rerere recorded):
+  - bob's second boot: the stack's Super+L lock steps (k125-lock-1)
+    first, then k275's three `fs stall 1 packages|dev|tmp` refusals
+    (the unlock leaves the focus on his terminal). Both comment
+    bullets kept, in that order.
+  - The ann part is the stack's (k279-chooser-1: her own session's
+    chooser, the link walk, paint's save).
+  - The closing echo: the stack's, with k275's "cchoose (libc) and
+    notes (libtaajui) saved and opened files through it".
+- Makefile libc-test: both (J122's mask test, then the choice test).
+- libc/src/lib.rs: both modules (gpu3d, audio; choice).
+- libc kinds: BUFFERED 16 (the stack's), CHOSEN 17 (k275, which had
+  already left 16 for BUFFERED). libc/src/window.rs and window.h both;
+  the header keeps window-frames-2's TAAJ_WINDOW_FRAME_* outcome names
+  (k275's copy of the old TAAJ_WINDOW_THROTTLED/ON_SCREEN/DISCARDED is
+  dropped; nothing uses them - glspin.c uses FRAME_THROTTLED), and
+  adds k275's TAAJ_WINDOW_PICKED/CANCELLED/FAILED/REFUSED.
+- fileserver/src/nodes.rs - **two branches took the same record bit**:
+  unix-named-2's `CLIENT = 4` (a node's record carries its client) and
+  k275's `WRITTEN_ONLY = 4` (a file opened to write only). Kept both
+  with WRITTEN_ONLY moved to **8**; `describe` sets both, `restore`
+  accepts `1 | VIEWED | CLIENT | WRITTEN_ONLY` and refuses
+  WRITTEN_ONLY on a non-file, as k275 did. `Node` has both `client`
+  and `reads`; `Nodes` both `next_client`/`restored_*` and
+  `test_requests`; each Node literal sets both. `check` keeps the
+  stack's REMOVE_WIPED refusal for views, then k275's CRASH/STALL
+  refusal (test_requests, root channels only, not read-only stores).
+- `make idl` again. fileserver host tests: all pass (290 + 18);
+  libc's choice test passes; kernel64 built, no warnings.
