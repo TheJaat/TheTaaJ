@@ -263,7 +263,8 @@ mod tests {
         let s = speeds_part(&[], &[]);
         // 00:04.0 in D3hot now, 3.5 s, left D0 twice; 01:00.1 back in
         // D0 after 0.25 s in D1 and 8.75 s in D2; one more not kept.
-        let d = vec![DEVICES_VERSION, 3, 2, 0x20, 3, 2, 0, 0, 3_500_000, 0x101, 0, 1, 250_000, 8_750_000, 0];
+        // 00:06.0 just put in D1: its state said, though no time yet.
+        let d = vec![DEVICES_VERSION, 4, 3, 0x20, 3, 2, 0, 0, 3_500_000, 0x101, 0, 1, 250_000, 8_750_000, 0, 0x30, 1, 1, 0, 0, 0];
         let (_, devices) = parse(&reply(0, &s, &d)).unwrap();
         assert_eq!(
             describe_devices(&devices),
@@ -271,7 +272,8 @@ mod tests {
                 "devices' power states (D-states set by their drivers; time only - a D-state gives no power figure):",
                 "  00:04.0 now D3hot: left D0 2 time(s); D3hot 3.50 s",
                 "  01:00.1 now D0: left D0 1 time(s); D1 0.25 s; D2 8.75 s",
-                "  (1 more not counted: the kernel keeps 2)",
+                "  00:06.0 now D1: left D0 1 time(s); D1 0.00 s",
+                "  (1 more not counted: the kernel keeps 3)",
             ]
         );
     }
