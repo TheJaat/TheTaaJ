@@ -56,19 +56,20 @@ use taaj::{println, Error, Handle};
 
 taaj::program!(main);
 
-#[cfg(not(any(target_arch = "riscv64", target_arch = "mips64", target_arch = "x86", target_arch = "s390x")))]
+#[cfg(not(any(target_arch = "riscv64", target_arch = "mips64", target_arch = "x86", target_arch = "s390x", target_arch = "sparc64")))]
 use pl011::Port;
-#[cfg(any(target_arch = "riscv64", target_arch = "mips64", target_arch = "x86"))]
+#[cfg(any(target_arch = "riscv64", target_arch = "mips64", target_arch = "x86", target_arch = "sparc64"))]
 use ns16550::Port;
 #[cfg(target_arch = "s390x")]
 use sclp::Port;
 
 /// Where the port's registers start in the page given: at its start on
 /// RISC-V's `virt`; on MIPS64's Malta (K173, k173-4) the PC's COM1, ISA
-/// port 0x3f8, in the page of the ISA window the kernel hands over.
-#[cfg(not(target_arch = "mips64"))]
+/// port 0x3f8, in the page of the ISA window the kernel hands over; on
+/// SPARC64's sun4u (k173-5) the EBus's 16550 at 0x3f8 of its 8 KiB page.
+#[cfg(not(any(target_arch = "mips64", target_arch = "sparc64")))]
 const REGISTERS_AT: usize = 0;
-#[cfg(target_arch = "mips64")]
+#[cfg(any(target_arch = "mips64", target_arch = "sparc64"))]
 const REGISTERS_AT: usize = 0x3F8;
 
 /// How soon a key is offered again to a reader that had no room.
@@ -78,7 +79,7 @@ const RETRY_WAIT: u64 = 1;
 const INTERRUPTS_SAID: u32 = 8;
 
 /// An Arm PL011 (AArch64's QEMU machine).
-#[cfg(not(any(target_arch = "riscv64", target_arch = "mips64", target_arch = "x86", target_arch = "s390x")))]
+#[cfg(not(any(target_arch = "riscv64", target_arch = "mips64", target_arch = "x86", target_arch = "s390x", target_arch = "sparc64")))]
 mod pl011 {
     // The PL011's registers, as byte offsets; each 32 bits.
     const DATA: usize = 0x00;
@@ -148,7 +149,7 @@ mod pl011 {
 /// driver (its ISA IRQ 4 is the line init hands on). Malta's (MIPS64,
 /// k173-4) is RISC-V's kind: the PC's COM1, its registers in memory
 /// through the board's ISA window.
-#[cfg(any(target_arch = "riscv64", target_arch = "mips64", target_arch = "x86"))]
+#[cfg(any(target_arch = "riscv64", target_arch = "mips64", target_arch = "x86", target_arch = "sparc64"))]
 mod ns16550 {
     /// Received data (read), the interrupts let in, the modem's
     /// outputs, the line's status.
@@ -166,10 +167,10 @@ mod ns16550 {
     /// Line status: a byte is waiting.
     const DATA_READY: u8 = 1 << 0;
 
-    #[cfg(any(target_arch = "riscv64", target_arch = "mips64"))]
+    #[cfg(any(target_arch = "riscv64", target_arch = "mips64", target_arch = "sparc64"))]
     pub struct Port(*mut u8);
 
-    #[cfg(any(target_arch = "riscv64", target_arch = "mips64"))]
+    #[cfg(any(target_arch = "riscv64", target_arch = "mips64", target_arch = "sparc64"))]
     impl Port {
         pub fn new(registers: *mut u8) -> Port {
             Port(registers)

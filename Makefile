@@ -4192,9 +4192,19 @@ kernel-mips64el: $(CRYPTO_C_DIR)/mips64el/libtaaj_audited.a user-files-check
 	    -Zbuild-std=core,alloc,compiler_builtins -Zbuild-std-features=compiler-builtins-mem
 	@python3 $(KERNEL64_DIR)/scripts/fill-symbols.py $(KERNEL_MIPS64EL_ELF)
 
-mips64el-test: kernel-mips64el
+# The init boot's disk (k173-5): on Malta's PCI bus, behind the
+# GT-64120, a virtio-blk-pci disk - TaajFS, with a line to `source` and
+# a program only it has (bin/diskhello: hello, which exits 42), run from
+# it at the shell.
+MIPS64EL_INIT_DISK = $(BUILD_DIR)/mips64el/init-disk.img
+mips64el-test: kernel-mips64el tfstool-rs
 ifneq ($(QEMU_MIPS64EL),)
-	QEMU=$(QEMU_MIPS64EL) $(KERNEL64_DIR)/scripts/mips64el-test.sh $(KERNEL_MIPS64EL_ELF) $(BUILD_DIR)/mips64el
+	@mkdir -p $(BUILD_DIR)/mips64el
+	@rm -f $(MIPS64EL_INIT_DISK) && $(TFSTOOL_RS) mkfs $(MIPS64EL_INIT_DISK) 2048 > /dev/null && truncate -s $$((2048 * 4096)) $(MIPS64EL_INIT_DISK)
+	@printf 'echo Hello from the disk\n' > $(MIPS64EL_INIT_DISK).welcome && $(TFSTOOL_RS) put $(MIPS64EL_INIT_DISK) welcome $(MIPS64EL_INIT_DISK).welcome > /dev/null && rm -f $(MIPS64EL_INIT_DISK).welcome
+	@$(TFSTOOL_RS) mkdir $(MIPS64EL_INIT_DISK) bin > /dev/null 2>&1; $(TFSTOOL_RS) put $(MIPS64EL_INIT_DISK) bin/diskhello user/target/mips64el-cc/$(USER_MIPS64EL_TARGET)/release/hello > /dev/null
+	QEMU=$(QEMU_MIPS64EL) $(KERNEL64_DIR)/scripts/mips64el-test.sh $(KERNEL_MIPS64EL_ELF) $(BUILD_DIR)/mips64el $(MIPS64EL_INIT_DISK)
+	@rm -f $(MIPS64EL_INIT_DISK)
 else
 	@echo "qemu-system-mips64el not found: the MIPS64 kernel was built, its boots are not run (sudo apt install qemu-system-mips)"
 endif
@@ -4202,7 +4212,8 @@ endif
 # SPARC64 (K173, k173-4): the eighth CPU's kernel, first step - the trap
 # table and the register windows' spill and fill, the TLB miss handler
 # over its own page tables (8 KiB pages), %tick as the timer, threads, on
-# QEMU's sun4u under OpenBIOS; then off. No programs yet (k173-5).
+# QEMU's sun4u under OpenBIOS; since k173-5 programs (the user checks,
+# IPC, files, kill); then off.
 # Asked for by name only (kernel-sparc64, sparc64-test), as MIPS's: its
 # own target JSON (kernel/kernel64/sparc64-unknown-none.json), build-std.
 # QEMU's sun4u `-kernel` takes a raw image, loaded at 0x404000: the ELF
@@ -4213,8 +4224,11 @@ KERNEL_SPARC64_ELF    = $(KERNEL64_DIR)/target/$(KERNEL_SPARC64_TARGET)/release/
 KERNEL_SPARC64_IMAGE  = $(BUILD_DIR)/sparc64/kernel.bin
 QEMU_SPARC64         ?= $(shell command -v qemu-system-sparc64 || ls $(HOME)/opt/qemu-misc/usr/bin/qemu-system-sparc64 2>/dev/null)
 
+# k173-5: programs - the kernel embeds every one user-sparc64 builds
+# (programs.rs), so they are built first, the same list.
 kernel-sparc64: PATH := $(SYSTEM_PATH)
-kernel-sparc64:
+kernel-sparc64: $(CRYPTO_C_DIR)/sparc64/libtaaj_audited.a user-files-check
+	cd user && $(SPARC64_CARGO) build --release --target ../targets/$(USER_SPARC64_TARGET).json $(addprefix --bin ,$(USER_SPARC64_BINS))
 	cd $(KERNEL64_DIR) && RUSTC_BOOTSTRAP=1 cargo build --release --target $(KERNEL_SPARC64_TARGET).json -Zjson-target-spec \
 	    -Zbuild-std=core,alloc,compiler_builtins -Zbuild-std-features=compiler-builtins-mem
 	@python3 $(KERNEL64_DIR)/scripts/fill-symbols.py $(KERNEL_SPARC64_ELF)
