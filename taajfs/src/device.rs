@@ -76,6 +76,11 @@ pub trait BlockDevice {
         Ok(())
     }
 
+    /// `read_blocks_once`, through `&self` (only where `SHARED`).
+    fn read_blocks_once_shared(&self, first: u32, buffer: &mut [u8]) -> Result<(), DeviceError> {
+        self.read_blocks_shared(first, buffer)
+    }
+
     /// `read_checked_blocks`, through `&self` (only where `SHARED`).
     fn read_checked_blocks_shared(&self, first: u32, buffer: &mut [u8], checks: &[u32]) -> Result<Option<usize>, DeviceError> {
         self.read_blocks_shared(first, buffer)?;
@@ -177,6 +182,18 @@ pub trait BlockDevice {
         Ok(())
     }
 
+    /// `read_blocks`, for blocks read once and not asked for again
+    /// (fs-cache-2): a device that keeps blocks (`Cache`) gives those it
+    /// holds, and keeps none of the others. The volume's free map is read
+    /// so at mount - 8192 blocks for a disk of 1 TiB, kept in memory by
+    /// the volume itself; kept by the cache too, each was a page of the
+    /// cache's touched for the first time, and stickinstall64's mount
+    /// went from 550 ms to 1.8 s once the cache was a quarter of fs's
+    /// memory (j115-11). By default, `read_blocks`.
+    fn read_blocks_once(&mut self, first: u32, buffer: &mut [u8]) -> Result<(), DeviceError> {
+        self.read_blocks(first, buffer)
+    }
+
     /// `read_blocks`, each block then checked against its entry in
     /// `checks` (one per block; 0: not checked, as a pointer of a volume
     /// before version 8 says): the first block, by its place in the run,
@@ -276,6 +293,14 @@ pub trait BlockDevice {
     /// of what it must) or lifted (None) - `Cache::set_limit`. How many
     /// blocks it let go; 0 for a device that is not a cache.
     fn cache_limit(&mut self, _blocks: Option<usize>) -> usize {
+        0
+    }
+
+    /// Every block a cache keeps only to be read again let go at once,
+    /// and its page given back - those held to be written stay
+    /// (`Cache::drop_clean`, fs-cache-2). How many; 0 for a device that
+    /// is not a cache.
+    fn cache_drop(&mut self) -> usize {
         0
     }
 
@@ -543,6 +568,9 @@ impl<D: BlockDevice> BlockDevice for Look<D> {
     fn read_blocks_shared(&self, first: u32, buffer: &mut [u8]) -> Result<(), DeviceError> {
         self.0.read_blocks_shared(first, buffer)
     }
+    fn read_blocks_once_shared(&self, first: u32, buffer: &mut [u8]) -> Result<(), DeviceError> {
+        self.0.read_blocks_once_shared(first, buffer)
+    }
     fn read_checked_blocks_shared(&self, first: u32, buffer: &mut [u8], checks: &[u32]) -> Result<Option<usize>, DeviceError> {
         self.0.read_checked_blocks_shared(first, buffer, checks)
     }
@@ -565,6 +593,9 @@ impl<D: BlockDevice> BlockDevice for Look<D> {
     fn read_blocks(&mut self, first: u32, buffer: &mut [u8]) -> Result<(), DeviceError> {
         self.0.read_blocks(first, buffer)
     }
+    fn read_blocks_once(&mut self, first: u32, buffer: &mut [u8]) -> Result<(), DeviceError> {
+        self.0.read_blocks_once(first, buffer)
+    }
     fn read_checked_block(&mut self, number: u32, buffer: &mut Block, check: u32) -> Result<bool, DeviceError> {
         self.0.read_checked_block(number, buffer, check)
     }
@@ -585,6 +616,9 @@ impl<D: BlockDevice> BlockDevice for Look<D> {
     }
     fn cache_limit(&mut self, blocks: Option<usize>) -> usize {
         self.0.cache_limit(blocks)
+    }
+    fn cache_drop(&mut self) -> usize {
+        self.0.cache_drop()
     }
     fn user_key(&self, user: u16) -> Option<bool> {
         self.0.user_key(user)
@@ -756,6 +790,9 @@ impl<D: BlockDevice> BlockDevice for Guard<D> {
     fn read_blocks(&mut self, first: u32, buffer: &mut [u8]) -> Result<(), DeviceError> {
         self.device.read_blocks(first, buffer)
     }
+    fn read_blocks_once(&mut self, first: u32, buffer: &mut [u8]) -> Result<(), DeviceError> {
+        self.device.read_blocks_once(first, buffer)
+    }
     fn read_checked_block(&mut self, number: u32, buffer: &mut Block, check: u32) -> Result<bool, DeviceError> {
         self.device.read_checked_block(number, buffer, check)
     }
@@ -773,6 +810,9 @@ impl<D: BlockDevice> BlockDevice for Guard<D> {
     }
     fn cache_limit(&mut self, blocks: Option<usize>) -> usize {
         self.device.cache_limit(blocks)
+    }
+    fn cache_drop(&mut self) -> usize {
+        self.device.cache_drop()
     }
 }
 

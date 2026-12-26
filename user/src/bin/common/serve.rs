@@ -2507,7 +2507,19 @@ fn serve_request<S: Store>(service: &mut Service<S>, channel: Handle, from: usiz
         let (length, handle) = shm(service.shm.as_mut(), access, root, &message[..n], reply);
         return Served::Answer(Answer { to: handles[0], bytes: reply[..length].to_vec(), handle, here });
     }
-    let length = nodes.serve(store, node, &message[..n], reply);
+    // DROP_CACHE (fs-cache-2): `serve` lets the block cache go; once it
+    // has allowed it, the copies kept for MAP go too - a copy nobody else
+    // holds goes back to the machine - and the answer says what this
+    // service gave back in all, as its own count of memory fell.
+    let dropping = message[0] == protocol::DROP_CACHE;
+    let before = if dropping { taaj::memory_used() } else { 0 };
+    let mut length = nodes.serve(store, node, &message[..n], reply);
+    if dropping && reply[0] == Status::Ok as u8 {
+        let_go(service.maps.cache.clear());
+        let given = before.saturating_sub(taaj::memory_used());
+        reply[1..9].copy_from_slice(&given.to_le_bytes());
+        length = 9;
+    }
     // A rename or a remove may have moved open nodes (K146): what the hold
     // says of each is said again.
     if let (Some(hold), Some(Request { op: protocol::RENAME | protocol::REMOVE, .. })) = (service.hold.as_ref(), Request::decode(&message[..n])) {

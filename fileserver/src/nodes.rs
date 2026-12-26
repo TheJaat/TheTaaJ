@@ -361,7 +361,8 @@ impl Nodes {
         // removed through a path in a home, they would still be the whole
         // volume's - every user's queries broken, every write slowed
         // (escape-files-1, K248's view fuzzer, found them answered Ok).
-        if matches!(request.op, protocol::CRASH | protocol::STALL | protocol::MKINDEX | protocol::RMINDEX) && self.get(id).is_some_and(|node| node.view.is_some()) {
+        // Nor empty the block cache, which serves everyone (DROP_CACHE).
+        if matches!(request.op, protocol::CRASH | protocol::STALL | protocol::DROP_CACHE | protocol::MKINDEX | protocol::RMINDEX) && self.get(id).is_some_and(|node| node.view.is_some()) {
             return Err(Status::NotPermitted);
         }
         // A wiped removal (k184-wipe-1) writes over the whole disk's free
@@ -2228,6 +2229,8 @@ mod tests {
         // The service is not stopped through a view.
         assert_eq!(ask(nodes, store, ann, protocol::CRASH, "home/ann/mine", 0, &[]).0, Status::NotPermitted);
         assert_eq!(ask(nodes, store, ann, protocol::STALL, "home/ann/mine", 0, &[]).0, Status::NotPermitted);
+        // Nor the block cache, which serves everyone, emptied (fs-cache-2).
+        assert_eq!(ask(nodes, store, ann, protocol::DROP_CACHE, "", 0, &[]).0, Status::NotPermitted);
         // Nor the volume's indexes changed through one, even from a path
         // in the home: an index is everyone's (escape-files-1).
         let int32 = u64::from(taajfs::format::attribute_type::INT32);

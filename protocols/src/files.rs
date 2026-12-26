@@ -59,6 +59,7 @@ pub const OP_USER_KEY: u8 = 113;
 pub const OP_SHM_OPEN: u8 = 114;
 pub const OP_SHM_SIZE: u8 = 115;
 pub const OP_SHM_UNLINK: u8 = 116;
+pub const OP_DROP_CACHE: u8 = 117;
 
 /// The client's version of the protocol; the service answers with its own (a reply of a byte, 0, and its version as a u16), or closes the answer if it serves none older.
 ///
@@ -1978,6 +1979,43 @@ impl<'a> ShmUnlink<'a> {
     }
 }
 
+/// The service's block cache emptied of every block it keeps only to be read again (fs-cache-2, an addition to version 3), each one's page given back to the machine; those held to be written stay, and the cache grows again as it is used; the copies kept for Map go too. `name` empty, `number` 0. An Answer of the bytes given back (u64), what the service's memory fell by; 0 for a service with no cache. For `hibernate`: before the kernel's snapshot, whose image holds every page in use, and before a resume, which needs a free frame for each page of the image. ReadOnly on a channel that may not change files; NotPermitted through a user's view. A service from before refuses it BadRequest.
+///
+/// Its handles, in order: answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DropCache<'a> {
+    pub name: &'a str,
+    pub number: u64,
+    pub data: &'a [u8],
+}
+
+impl<'a> DropCache<'a> {
+    pub const OP: u8 = 117;
+    pub const HANDLES: usize = 1;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u8(out, &mut at, Self::OP)?;
+        put_text16(out, &mut at, self.name)?;
+        put_u64(out, &mut at, self.number)?;
+        put_bytes(out, &mut at, self.data)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &'a [u8]) -> Option<Self> {
+        let mut at = 0;
+        if get_u8(message, &mut at)? != Self::OP {
+            return None;
+        }
+        let name = get_text16(message, &mut at)?;
+        let number = get_u64(message, &mut at)?;
+        let data = get_bytes(message, &mut at)?;
+        (at == message.len()).then_some(DropCache { name, number, data })
+    }
+}
+
 /// What most requests are answered: a Status (0 Ok ... 25 NameTooLong, 26 WouldBlock, 27 Deadlock, 28 NoMedium, 29 Locked, 30 IsLink), then what the request says.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Answer<'a> {
@@ -2177,6 +2215,7 @@ pub enum Request<'a> {
     ShmOpen(ShmOpen<'a>),
     ShmSize(ShmSize<'a>),
     ShmUnlink(ShmUnlink<'a>),
+    DropCache(DropCache<'a>),
 }
 
 impl<'a> Request<'a> {
@@ -2235,6 +2274,7 @@ impl<'a> Request<'a> {
             ShmOpen::OP => ShmOpen::decode(message).map(Request::ShmOpen),
             ShmSize::OP => ShmSize::decode(message).map(Request::ShmSize),
             ShmUnlink::OP => ShmUnlink::decode(message).map(Request::ShmUnlink),
+            DropCache::OP => DropCache::decode(message).map(Request::DropCache),
             _ => None,
         }
     }
@@ -2456,6 +2496,10 @@ mod written_tests {
         let n = sent.encode(&mut out).unwrap();
         assert_eq!(ShmUnlink::decode(&out[..n]), Some(sent));
         assert_eq!(Request::decode(&out[..n]), Some(Request::ShmUnlink(sent)));
+        let sent = DropCache { name: "x", number: 0x1234_5678_9abc_def0, data: b"x" };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(DropCache::decode(&out[..n]), Some(sent));
+        assert_eq!(Request::decode(&out[..n]), Some(Request::DropCache(sent)));
         let sent = Answer { status: 7, payload: b"x" };
         let n = sent.encode(&mut out).unwrap();
         assert_eq!(Answer::decode(&out[..n]), Some(sent));

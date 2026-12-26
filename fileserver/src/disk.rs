@@ -818,6 +818,10 @@ impl<D: BlockDevice> Store for DiskStore<D> {
         self.volume.device_mut().cache_limit(blocks) as u64 * size
     }
 
+    fn cache_drop(&mut self) -> u64 {
+        self.volume.device_mut().cache_drop() as u64 * taajfs::format::BLOCK_SIZE as u64
+    }
+
     fn rename(&mut self, from: &str, to: &str) -> Result<(), Status> {
         // TaajFS does it in one commit, replacing what was there if
         // POSIX allows it: see Volume::rename.

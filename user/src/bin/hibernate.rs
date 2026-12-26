@@ -273,6 +273,9 @@ fn image(given: &Given, secret: &Secret) -> i64 {
         eprintln!("hibernate: this program was not given the system's handle with DEBUG (system.debug)");
         return 2;
     };
+    // The file service's caches first (fs-cache-2): every page in use
+    // is in the image, and the resume needs it all in memory again.
+    give_back_cache(files, "before the snapshot");
     let started = taaj::monotonic_ns();
     let snapshot = match taaj::hibernate_snapshot(system) {
         // A later boot restored the image this call made: this program,
@@ -610,6 +613,10 @@ fn resume(given: &Given, secret: &Secret) -> i64 {
         return 1;
     }
     println!("hibernate: {count} pages opened and checked; /{FILE} put aside as /{USED}; restoring");
+    // The kernel needs a free frame for each page of the image beside
+    // the copies here (fs-cache-2): what fs's block cache kept of the
+    // image's reads goes back first.
+    give_back_cache(files, "before the restore");
     let refused = taaj::hibernate_restore(system, memory);
     let _ = files.rename(USED, FILE);
     match refused {
@@ -617,6 +624,19 @@ fn resume(given: &Given, secret: &Secret) -> i64 {
         _ => println!("hibernate: the kernel did not restore the image ({refused:?}) - made by another kernel, on a machine with other memory, or with other CPUs? /{FILE} is back"),
     }
     1
+}
+
+/// The file service asked to give back what it keeps only to save
+/// reads - its block cache's clean blocks, the copies of files it kept
+/// for MAP (DROP_CACHE, fs-cache-2) - said with how much; `when`, the
+/// step it comes before. Not given back (a service from before, or files for
+/// reading only): said, and the image is made or restored anyway, as it
+/// was before.
+fn give_back_cache(files: &taaj::files::Files, when: &str) {
+    match files.drop_cache() {
+        Ok(bytes) => println!("hibernate: the file service gave back {} MiB of its caches {when}", bytes >> 20),
+        Err(error) => println!("hibernate: the file service kept its caches {when} ({error:?})"),
+    }
 }
 
 /// After a resume (power-5): the devices were set up again by the boot

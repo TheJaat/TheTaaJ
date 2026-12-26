@@ -514,6 +514,16 @@ impl Shard {
         count
     }
 
+    /// `Cache::drop_clean` for this shard: every block not held to be
+    /// written let go, their pages told to the hook. How many.
+    fn drop_clean(&mut self) -> usize {
+        let clean: Vec<u32> = self.blocks.iter().filter(|(_, entry)| !entry.dirty).map(|(&number, _)| number).collect();
+        let gone: Vec<u32> = clean.into_iter().filter_map(|number| self.forget(number)).collect();
+        let count = gone.len();
+        self.discard_slots(gone);
+        count
+    }
+
     /// Whether a block may be added without letting another go: under
     /// the limit, and - past the floor `with_room` set - with room on the
     /// machine.
@@ -792,6 +802,17 @@ impl<D: BlockDevice> Cache<D> {
         self.shards.iter_mut().enumerate().map(|(n, shard)| shard.get_mut().set_limit(part(limit, count, n))).sum()
     }
 
+    /// Every block not held to be written let go at once, and the pages
+    /// of their slots told to the hook (`with_discard`), so that the
+    /// frames go back to the machine (fs-cache-2): for hibernation, whose
+    /// image holds every page in use - the cache's, a quarter of the file
+    /// service's memory since j115-11, were half of it - and whose resume
+    /// needs a free frame for each page of it. The limit is left as it
+    /// is: the cache grows again as it is used. How many were let go.
+    pub fn drop_clean(&mut self) -> usize {
+        self.shards.iter_mut().map(|shard| shard.get_mut().drop_clean()).sum()
+    }
+
     /// The most blocks kept now (`set_limit`).
     pub fn limit(&self) -> usize {
         self.limit
@@ -991,10 +1012,11 @@ impl<D: BlockDevice> Cache<D> {
 
     /// Blocks `first`... into `buffer`: those kept from memory, each run
     /// of the others one read of the device, kept in the data share
-    /// (cache-data-1). Then, given `checks`, each block judged as
+    /// (cache-data-1) - unless not to `keep` them (`read_blocks_once`,
+    /// fs-cache-2). Then, given `checks`, each block judged as
     /// `read_checked_block` judges one - outside every lock. The first
     /// block that does not match, by its place in the run.
-    fn fetch_run(&self, first: u32, buffer: &mut [u8], checks: Option<&[u32]>) -> Result<Option<usize>, DeviceError> {
+    fn fetch_run(&self, first: u32, buffer: &mut [u8], checks: Option<&[u32]>, keep: bool) -> Result<Option<usize>, DeviceError> {
         let size = core::mem::size_of::<Block>();
         let count = buffer.len() / size;
         let mut kept: Vec<Kept> = Vec::new();
@@ -1064,6 +1086,9 @@ impl<D: BlockDevice> Cache<D> {
                 }
                 // Kept first, so that a match is kept with it: the bytes
                 // kept are the bytes summed (`keep_data` copies these).
+                if !keep {
+                    continue;
+                }
                 let generation = self.next_generation();
                 if held.keep_data(number, bytes, generation) && checks.is_some() {
                     kept[k] = Some((generation, None));
@@ -1127,7 +1152,15 @@ impl<D: BlockDevice> BlockDevice for Cache<D> {
     /// of the blocks every request needs, the tree, the directories and
     /// the inodes). A run that fails is not kept.
     fn read_blocks_shared(&self, first: u32, buffer: &mut [u8]) -> Result<(), DeviceError> {
-        self.fetch_run(first, buffer, None).map(|_| ())
+        self.fetch_run(first, buffer, None, true).map(|_| ())
+    }
+
+    /// As `read_blocks_shared`, but the blocks read from the device are
+    /// not kept (fs-cache-2): no slot taken for them, so no page of the
+    /// arena touched for the first time, and nothing the cache holds
+    /// let go to make room. Those it holds already are given from memory.
+    fn read_blocks_once_shared(&self, first: u32, buffer: &mut [u8]) -> Result<(), DeviceError> {
+        self.fetch_run(first, buffer, None, false).map(|_| ())
     }
 
     /// `read_blocks`, each block checked as `read_checked_block` checks
@@ -1138,7 +1171,7 @@ impl<D: BlockDevice> BlockDevice for Cache<D> {
     /// Every block is read and kept as `read_blocks` does, whatever the
     /// sums say: the caller throws the whole run away on a mismatch.
     fn read_checked_blocks_shared(&self, first: u32, buffer: &mut [u8], checks: &[u32]) -> Result<Option<usize>, DeviceError> {
-        self.fetch_run(first, buffer, Some(checks))
+        self.fetch_run(first, buffer, Some(checks), true)
     }
 
     /// A block held to be written: what is held (it is what the medium
@@ -1173,6 +1206,10 @@ impl<D: BlockDevice> BlockDevice for Cache<D> {
 
     fn read_blocks(&mut self, first: u32, buffer: &mut [u8]) -> Result<(), DeviceError> {
         self.read_blocks_shared(first, buffer)
+    }
+
+    fn read_blocks_once(&mut self, first: u32, buffer: &mut [u8]) -> Result<(), DeviceError> {
+        self.read_blocks_once_shared(first, buffer)
     }
 
     fn read_checked_blocks(&mut self, first: u32, buffer: &mut [u8], checks: &[u32]) -> Result<Option<usize>, DeviceError> {
@@ -1237,6 +1274,10 @@ impl<D: BlockDevice> BlockDevice for Cache<D> {
 
     fn cache_limit(&mut self, blocks: Option<usize>) -> usize {
         self.set_limit(blocks)
+    }
+
+    fn cache_drop(&mut self) -> usize {
+        self.drop_clean()
     }
 
     fn key_block(&mut self, number: u32, user: u16) {
@@ -3129,6 +3170,137 @@ mod tests {
         for n in (0..12u32).chain(20..30) {
             assert!(cache.d().blocks[n as usize].iter().all(|&b| b == n as u8), "block {n} not on the medium");
         }
+    }
+
+    // ---- fs-cache-2: reads kept by nobody, and the cache given back -------
+
+    /// stickinstall64's case: a run read once (the free map at mount) is
+    /// given whole, and none of it is kept - no slot taken, so no page of
+    /// the arena touched; read again, it comes from the device again.
+    #[test]
+    fn a_run_read_once_is_given_but_not_kept() {
+        let mut cache = Cache::new(numbered(64), 32);
+        let mut run = alloc::vec![0u8; 12 * BLOCK_SIZE];
+        cache.read_blocks_once(10, &mut run).unwrap();
+        for n in 0..12 {
+            assert!(block_of(&run, n) == cache.d().inner.blocks[10 + n], "block {} read once wrong", 10 + n);
+        }
+        assert_eq!((cache.len(), cache.data_held(), cache.s().arena.fresh), (0, 0, 0));
+        assert_eq!(cache.d().runs, 1, "one request for the run");
+        cache.read_blocks_once(10, &mut run).unwrap();
+        assert_eq!(cache.d().runs, 2, "a run read once came from memory the second time");
+        assert_eq!(cache.stats(), (0, 24));
+        consistent(&cache);
+    }
+
+    /// A run read once gives what the cache holds from memory - a block
+    /// held to be written as written, not the device's older bytes - and
+    /// reads only the rest, letting go of nothing to make room: a full
+    /// cache stays as it was.
+    #[test]
+    fn a_run_read_once_gives_what_is_kept_and_lets_nothing_go() {
+        let mut cache = Cache::new(numbered(64), 6);
+        let mut block = empty_block();
+        for number in [12, 13] {
+            cache.read_block(number, &mut block).unwrap();
+        }
+        let written = filled(0xee);
+        cache.write_block(15, &written).unwrap();
+        read_run(&mut cache, 40, 3); // the data share (3 of 6): full
+        let before: Vec<u32> = cache.s().blocks.keys().copied().collect();
+        let runs = cache.d().runs;
+        let mut run = alloc::vec![0u8; 8 * BLOCK_SIZE];
+        cache.read_blocks_once(10, &mut run).unwrap();
+        assert!(block_of(&run, 5) == written, "a held write read once as the device's older bytes");
+        for n in [0, 1, 2, 3, 4, 6, 7] {
+            assert!(block_of(&run, n) == cache.d().inner.blocks[10 + n], "block {} read once wrong", 10 + n);
+        }
+        // 10-11, 14 and 16-17 from the device (three runs); 12, 13 and
+        // 15 from memory.
+        assert_eq!(cache.d().runs - runs, 3);
+        assert_eq!(cache.s().blocks.keys().copied().collect::<Vec<_>>(), before, "a read once let go of a block, or kept one");
+        assert!(cache.s().blocks[&15].dirty);
+        consistent(&cache);
+        cache.flush().unwrap();
+        assert!(cache.d().inner.blocks[15] == written);
+    }
+
+    /// The same through `Look` (mnt's disks looked at): a read once and
+    /// a drop pass through to the cache under it.
+    #[test]
+    fn a_look_passes_a_read_once_and_a_drop_to_its_cache() {
+        let mut look = crate::device::Look(Cache::new(numbered(64), 16));
+        let mut run = alloc::vec![0u8; 4 * BLOCK_SIZE];
+        look.read_blocks_once(20, &mut run).unwrap();
+        assert_eq!(look.0.len(), 0, "a read once through Look was kept");
+        look.read_blocks(20, &mut run).unwrap();
+        assert_eq!(look.0.data_held(), 4);
+        assert_eq!(look.cache_drop(), 4);
+        assert_eq!(look.0.len(), 0);
+    }
+
+    /// DROP_CACHE: every clean block let go at once - metadata and data,
+    /// each slot told to the hook - and a block held to be written kept,
+    /// read back as written and flushed after. The limit is unchanged:
+    /// the cache fills again as it is used.
+    #[test]
+    fn a_drop_lets_go_of_every_clean_block_and_keeps_held_writes() {
+        discarded();
+        let mut cache = Cache::new(numbered(64), 16).with_discard(zeroing_discard);
+        let mut block = empty_block();
+        for number in 0..4 {
+            cache.read_block(number, &mut block).unwrap();
+        }
+        let written = filled(0xee);
+        cache.write_block(5, &written).unwrap();
+        read_run(&mut cache, 10, 4);
+        read_run(&mut cache, 10, 2);
+        assert_eq!((cache.len(), cache.data_held()), (9, 4));
+        assert_eq!(cache.drop_clean(), 8);
+        consistent(&cache);
+        assert_eq!(cache.s().blocks.keys().copied().collect::<Vec<_>>(), [5]);
+        assert!(cache.s().blocks[&5].dirty);
+        assert_eq!(cache.limit(), 16, "a drop changed the limit");
+        let told: usize = discarded().iter().map(|&(_, length)| length / BLOCK_SIZE).sum();
+        assert_eq!(told, 8, "a slot let go was not told to the hook, or one kept was");
+        kept_blocks_are_right(&mut cache, &[(5, written)]);
+        // Nothing clean left: nothing more to let go, nothing told.
+        assert_eq!(cache.drop_clean(), 0);
+        assert!(discarded().is_empty());
+        // Used again, it fills again: each block the device's, read from
+        // the device once more.
+        let runs = cache.d().runs;
+        let again = read_run(&mut cache, 10, 4);
+        assert_eq!(cache.d().runs, runs + 1);
+        for n in 0..4 {
+            assert!(block_of(&again, n) == cache.d().inner.blocks[10 + n]);
+        }
+        for number in 0..16 {
+            cache.read_block(number, &mut block).unwrap();
+        }
+        assert_eq!(cache.len(), 16, "the cache did not fill to its capacity again");
+        consistent(&cache);
+        cache.flush().unwrap();
+        assert!(cache.d().inner.blocks[5] == written);
+        cache.read_block(5, &mut block).unwrap();
+        assert!(block == written);
+    }
+
+    /// A drop in a sharded cache is the whole cache's: every shard gives
+    /// back its clean blocks.
+    #[test]
+    fn a_drop_in_shards_lets_go_of_every_shards_clean_blocks() {
+        let mut cache = Cache::with_shards(numbered(256), 64, 32, 4).with_discard(zeroing_discard);
+        let mut block = empty_block();
+        for number in 0..24 {
+            cache.read_block(number, &mut block).unwrap();
+        }
+        read_run(&mut cache, 100, 16);
+        cache.write_block(7, &filled(0xaa)).unwrap();
+        assert_eq!(cache.len(), 40);
+        assert_eq!(cache.drop_clean(), 39);
+        assert_eq!((cache.len(), cache.held(), cache.data_held()), (1, 1, 0));
+        discarded();
     }
 }
 
