@@ -1261,9 +1261,11 @@ impl History {
 /// characters compared, in order, as far as they lie inside the row. A
 /// match running past the row (across a wrap) is left to `match_at`.
 /// On the stack: the kernel's console has no heap.
-struct Quick<'a> {
-    needle: &'a [char],
+struct Quick {
+    /// The needle's first characters as compared (`Folded`, full case
+    /// folding; its marks left out), and how many.
     folded: [char; QUICK_CHARS],
+    count: usize,
     cells: [Option<char>; MAX_COLUMNS],
     /// The row's cells read (at most the screen's width); None: not a
     /// history line - every column may start a match.
@@ -1273,30 +1275,41 @@ struct Quick<'a> {
 /// How many of the needle's characters the quick look compares.
 const QUICK_CHARS: usize = 8;
 
-impl<'a> Quick<'a> {
-    fn new(needle: &'a [char]) -> Quick<'a> {
-        Quick { needle, folded: core::array::from_fn(|j| needle.get(j).map_or(' ', |&c| fold(c))), cells: [None; MAX_COLUMNS], n: None }
+impl Quick {
+    fn new(needle: &[char]) -> Quick {
+        let mut quick = Quick { folded: [' '; QUICK_CHARS], count: 0, cells: [None; MAX_COLUMNS], n: None };
+        for (base, _) in Units(needle) {
+            for c in Folded::of(base) {
+                if quick.count == QUICK_CHARS {
+                    return quick;
+                }
+                quick.folded[quick.count] = c;
+                quick.count += 1;
+            }
+        }
+        quick
     }
 
-    /// Whether the needle's `j`th character is `c`, as `match_at` asks.
-    fn same(&self, c: char, j: usize) -> bool {
-        c == self.needle[j] || fold(c) == self.folded[j]
-    }
-
-    /// Whether a match may start at `column` of the line read.
+    /// Whether a match may start at `column` of the line read. A cell
+    /// whose character folds to more than one (small-term-1: "ß" as
+    /// "ss") ends the quick look with a yes: `match_at` decides.
     fn may_start(&self, column: usize) -> bool {
         let Some(n) = self.n else { return true };
         if column >= n {
             // A blank past the row's text (a line that ends there).
-            return self.same(' ', 0);
+            return self.count == 0 || self.folded[0] == ' ';
         }
         let mut at = column;
-        for j in 0..self.needle.len().min(QUICK_CHARS) {
+        for j in 0..self.count {
             if at >= n {
                 return true;
             }
             let Some(c) = self.cells[at] else { return false };
-            if !self.same(c, j) {
+            let folded = Folded::of(c);
+            if folded.len() > 1 {
+                return true;
+            }
+            if folded.first() != Some(self.folded[j]) {
                 return false;
             }
             at += 1;
@@ -1352,6 +1365,186 @@ pub fn fold(c: char) -> char {
                 _ => c,
             }
         }
+    }
+}
+
+/// A character as the search compares it (small-term-1, K274): Unicode's
+/// full case folding - the one to three characters it folds to: "ß" and
+/// "ẞ" as "ss", "ﬁ" as "fi", "ŉ" as "ʼn" (`FULL_FOLD`); else `fold`'s
+/// one. A match may so cover fewer or more cells than the needle has
+/// characters ("STRASSE" finds "Straße").
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct Folded {
+    chars: [char; 3],
+    /// How many of `chars` are left (taken from the front by `next`).
+    count: u8,
+    at: u8,
+}
+
+impl Folded {
+    const NONE: Folded = Folded { chars: [' '; 3], count: 0, at: 0 };
+
+    fn of(c: char) -> Folded {
+        // ASCII, most text: no table to look in (the first entry is ß).
+        if c < FULL_FOLD[0].0 {
+            return Folded { chars: [fold(c), ' ', ' '], count: 1, at: 0 };
+        }
+        match FULL_FOLD.binary_search_by_key(&c, |&(from, _)| from) {
+            Ok(k) => {
+                let chars = FULL_FOLD[k].1;
+                Folded { chars, count: if chars[2] == '\0' { 2 } else { 3 }, at: 0 }
+            }
+            Err(_) => Folded { chars: [fold(c), ' ', ' '], count: 1, at: 0 },
+        }
+    }
+
+    fn len(&self) -> usize {
+        usize::from(self.count - self.at)
+    }
+
+    fn first(&self) -> Option<char> {
+        (self.at < self.count).then(|| self.chars[usize::from(self.at)])
+    }
+}
+
+impl Iterator for Folded {
+    type Item = char;
+    fn next(&mut self) -> Option<char> {
+        let c = self.first()?;
+        self.at += 1;
+        Some(c)
+    }
+}
+
+/// CaseFolding.txt's F mappings (Unicode 16.0.0, as Python's str.casefold):
+/// a character and the two or three it folds to, sorted. Written by
+/// tools/full-fold.py.
+const FULL_FOLD: [(char, [char; 3]); 104] = [
+    ('\u{DF}', ['\u{73}', '\u{73}', '\0']),
+    ('\u{130}', ['\u{69}', '\u{307}', '\0']),
+    ('\u{149}', ['\u{2BC}', '\u{6E}', '\0']),
+    ('\u{1F0}', ['\u{6A}', '\u{30C}', '\0']),
+    ('\u{390}', ['\u{3B9}', '\u{308}', '\u{301}']),
+    ('\u{3B0}', ['\u{3C5}', '\u{308}', '\u{301}']),
+    ('\u{587}', ['\u{565}', '\u{582}', '\0']),
+    ('\u{1E96}', ['\u{68}', '\u{331}', '\0']),
+    ('\u{1E97}', ['\u{74}', '\u{308}', '\0']),
+    ('\u{1E98}', ['\u{77}', '\u{30A}', '\0']),
+    ('\u{1E99}', ['\u{79}', '\u{30A}', '\0']),
+    ('\u{1E9A}', ['\u{61}', '\u{2BE}', '\0']),
+    ('\u{1E9E}', ['\u{73}', '\u{73}', '\0']),
+    ('\u{1F50}', ['\u{3C5}', '\u{313}', '\0']),
+    ('\u{1F52}', ['\u{3C5}', '\u{313}', '\u{300}']),
+    ('\u{1F54}', ['\u{3C5}', '\u{313}', '\u{301}']),
+    ('\u{1F56}', ['\u{3C5}', '\u{313}', '\u{342}']),
+    ('\u{1F80}', ['\u{1F00}', '\u{3B9}', '\0']),
+    ('\u{1F81}', ['\u{1F01}', '\u{3B9}', '\0']),
+    ('\u{1F82}', ['\u{1F02}', '\u{3B9}', '\0']),
+    ('\u{1F83}', ['\u{1F03}', '\u{3B9}', '\0']),
+    ('\u{1F84}', ['\u{1F04}', '\u{3B9}', '\0']),
+    ('\u{1F85}', ['\u{1F05}', '\u{3B9}', '\0']),
+    ('\u{1F86}', ['\u{1F06}', '\u{3B9}', '\0']),
+    ('\u{1F87}', ['\u{1F07}', '\u{3B9}', '\0']),
+    ('\u{1F88}', ['\u{1F00}', '\u{3B9}', '\0']),
+    ('\u{1F89}', ['\u{1F01}', '\u{3B9}', '\0']),
+    ('\u{1F8A}', ['\u{1F02}', '\u{3B9}', '\0']),
+    ('\u{1F8B}', ['\u{1F03}', '\u{3B9}', '\0']),
+    ('\u{1F8C}', ['\u{1F04}', '\u{3B9}', '\0']),
+    ('\u{1F8D}', ['\u{1F05}', '\u{3B9}', '\0']),
+    ('\u{1F8E}', ['\u{1F06}', '\u{3B9}', '\0']),
+    ('\u{1F8F}', ['\u{1F07}', '\u{3B9}', '\0']),
+    ('\u{1F90}', ['\u{1F20}', '\u{3B9}', '\0']),
+    ('\u{1F91}', ['\u{1F21}', '\u{3B9}', '\0']),
+    ('\u{1F92}', ['\u{1F22}', '\u{3B9}', '\0']),
+    ('\u{1F93}', ['\u{1F23}', '\u{3B9}', '\0']),
+    ('\u{1F94}', ['\u{1F24}', '\u{3B9}', '\0']),
+    ('\u{1F95}', ['\u{1F25}', '\u{3B9}', '\0']),
+    ('\u{1F96}', ['\u{1F26}', '\u{3B9}', '\0']),
+    ('\u{1F97}', ['\u{1F27}', '\u{3B9}', '\0']),
+    ('\u{1F98}', ['\u{1F20}', '\u{3B9}', '\0']),
+    ('\u{1F99}', ['\u{1F21}', '\u{3B9}', '\0']),
+    ('\u{1F9A}', ['\u{1F22}', '\u{3B9}', '\0']),
+    ('\u{1F9B}', ['\u{1F23}', '\u{3B9}', '\0']),
+    ('\u{1F9C}', ['\u{1F24}', '\u{3B9}', '\0']),
+    ('\u{1F9D}', ['\u{1F25}', '\u{3B9}', '\0']),
+    ('\u{1F9E}', ['\u{1F26}', '\u{3B9}', '\0']),
+    ('\u{1F9F}', ['\u{1F27}', '\u{3B9}', '\0']),
+    ('\u{1FA0}', ['\u{1F60}', '\u{3B9}', '\0']),
+    ('\u{1FA1}', ['\u{1F61}', '\u{3B9}', '\0']),
+    ('\u{1FA2}', ['\u{1F62}', '\u{3B9}', '\0']),
+    ('\u{1FA3}', ['\u{1F63}', '\u{3B9}', '\0']),
+    ('\u{1FA4}', ['\u{1F64}', '\u{3B9}', '\0']),
+    ('\u{1FA5}', ['\u{1F65}', '\u{3B9}', '\0']),
+    ('\u{1FA6}', ['\u{1F66}', '\u{3B9}', '\0']),
+    ('\u{1FA7}', ['\u{1F67}', '\u{3B9}', '\0']),
+    ('\u{1FA8}', ['\u{1F60}', '\u{3B9}', '\0']),
+    ('\u{1FA9}', ['\u{1F61}', '\u{3B9}', '\0']),
+    ('\u{1FAA}', ['\u{1F62}', '\u{3B9}', '\0']),
+    ('\u{1FAB}', ['\u{1F63}', '\u{3B9}', '\0']),
+    ('\u{1FAC}', ['\u{1F64}', '\u{3B9}', '\0']),
+    ('\u{1FAD}', ['\u{1F65}', '\u{3B9}', '\0']),
+    ('\u{1FAE}', ['\u{1F66}', '\u{3B9}', '\0']),
+    ('\u{1FAF}', ['\u{1F67}', '\u{3B9}', '\0']),
+    ('\u{1FB2}', ['\u{1F70}', '\u{3B9}', '\0']),
+    ('\u{1FB3}', ['\u{3B1}', '\u{3B9}', '\0']),
+    ('\u{1FB4}', ['\u{3AC}', '\u{3B9}', '\0']),
+    ('\u{1FB6}', ['\u{3B1}', '\u{342}', '\0']),
+    ('\u{1FB7}', ['\u{3B1}', '\u{342}', '\u{3B9}']),
+    ('\u{1FBC}', ['\u{3B1}', '\u{3B9}', '\0']),
+    ('\u{1FC2}', ['\u{1F74}', '\u{3B9}', '\0']),
+    ('\u{1FC3}', ['\u{3B7}', '\u{3B9}', '\0']),
+    ('\u{1FC4}', ['\u{3AE}', '\u{3B9}', '\0']),
+    ('\u{1FC6}', ['\u{3B7}', '\u{342}', '\0']),
+    ('\u{1FC7}', ['\u{3B7}', '\u{342}', '\u{3B9}']),
+    ('\u{1FCC}', ['\u{3B7}', '\u{3B9}', '\0']),
+    ('\u{1FD2}', ['\u{3B9}', '\u{308}', '\u{300}']),
+    ('\u{1FD3}', ['\u{3B9}', '\u{308}', '\u{301}']),
+    ('\u{1FD6}', ['\u{3B9}', '\u{342}', '\0']),
+    ('\u{1FD7}', ['\u{3B9}', '\u{308}', '\u{342}']),
+    ('\u{1FE2}', ['\u{3C5}', '\u{308}', '\u{300}']),
+    ('\u{1FE3}', ['\u{3C5}', '\u{308}', '\u{301}']),
+    ('\u{1FE4}', ['\u{3C1}', '\u{313}', '\0']),
+    ('\u{1FE6}', ['\u{3C5}', '\u{342}', '\0']),
+    ('\u{1FE7}', ['\u{3C5}', '\u{308}', '\u{342}']),
+    ('\u{1FF2}', ['\u{1F7C}', '\u{3B9}', '\0']),
+    ('\u{1FF3}', ['\u{3C9}', '\u{3B9}', '\0']),
+    ('\u{1FF4}', ['\u{3CE}', '\u{3B9}', '\0']),
+    ('\u{1FF6}', ['\u{3C9}', '\u{342}', '\0']),
+    ('\u{1FF7}', ['\u{3C9}', '\u{342}', '\u{3B9}']),
+    ('\u{1FFC}', ['\u{3C9}', '\u{3B9}', '\0']),
+    ('\u{FB00}', ['\u{66}', '\u{66}', '\0']),
+    ('\u{FB01}', ['\u{66}', '\u{69}', '\0']),
+    ('\u{FB02}', ['\u{66}', '\u{6C}', '\0']),
+    ('\u{FB03}', ['\u{66}', '\u{66}', '\u{69}']),
+    ('\u{FB04}', ['\u{66}', '\u{66}', '\u{6C}']),
+    ('\u{FB05}', ['\u{73}', '\u{74}', '\0']),
+    ('\u{FB06}', ['\u{73}', '\u{74}', '\0']),
+    ('\u{FB13}', ['\u{574}', '\u{576}', '\0']),
+    ('\u{FB14}', ['\u{574}', '\u{565}', '\0']),
+    ('\u{FB15}', ['\u{574}', '\u{56B}', '\0']),
+    ('\u{FB16}', ['\u{57E}', '\u{576}', '\0']),
+    ('\u{FB17}', ['\u{574}', '\u{56D}', '\0']),
+];
+
+/// Whether a needle's marks are a cell's (small-term-1): the same, in the
+/// same order. Marks have no case.
+fn same_marks(wanted: &[char], cell: &[char]) -> bool {
+    wanted == cell
+}
+
+/// A needle's characters as the search reads them (small-term-1, K274):
+/// each with the marks typed after it (`script::cells` 0, what the grid
+/// puts in a character's cell with it). A mark with nothing before it is
+/// a character of its own, as the grid gives it a cell of its own.
+struct Units<'a>(&'a [char]);
+
+impl<'a> Iterator for Units<'a> {
+    type Item = (char, &'a [char]);
+    fn next(&mut self) -> Option<(char, &'a [char])> {
+        let (&base, rest) = self.0.split_first()?;
+        let marks = rest.iter().take_while(|&&c| script::cells(c) == 0).count();
+        self.0 = &rest[marks..];
+        Some((base, &rest[..marks]))
     }
 }
 
@@ -3150,21 +3343,55 @@ impl Grid {
     /// wide one - so "日本" covers four. None where it is not, and where
     /// `column` is a wide character's second cell (no match starts in
     /// the middle of a character).
+    ///
+    /// Letters are compared by Unicode's full case folding (`Folded`,
+    /// small-term-1): "ss" finds "ß", and "ß" finds "ss". A match starts
+    /// and ends on a cell's edge: "s" does not find half of "ß". A
+    /// needle's character typed with marks (small-term-1) is found only
+    /// in a cell of its own with the same marks, in order ("é" as e and
+    /// U+0301 is not "e" alone); one typed without finds the character
+    /// whatever marks its cell has, as before.
     fn match_at(&self, needle: &[char], line: usize, column: usize) -> Option<usize> {
-        let same = |a: char, b: char| a == b || fold(a) == fold(b);
         let mut cells = 0;
-        for &c in needle {
-            let (l, at) = self.walk(line, column + cells)?;
-            if !same(self.line_cell(l, at)?, c) {
+        // What is left of the last cell's folded character, and its marks.
+        let mut pending = Folded::NONE;
+        let mut marks = ([' '; MARKS_EACH], 0usize);
+        for (base, wanted) in Units(needle) {
+            if !wanted.is_empty() && pending.len() > 0 {
                 return None;
             }
-            cells += 1;
-            // A wide character's second cell, if one follows: the match's.
-            if self.walk(line, column + cells).is_some_and(|(l, at)| self.line_cell(l, at).is_none()) {
-                cells += 1;
+            for c in Folded::of(base) {
+                if pending.len() == 0 {
+                    let (l, at) = self.walk(line, column + cells)?;
+                    let (next, its_marks) = self.line_cell_marks(l, at)?;
+                    (pending, marks) = (Folded::of(next), its_marks);
+                    cells += 1;
+                    // A wide character's second cell, if one follows: the match's.
+                    if self.walk(line, column + cells).is_some_and(|(l, at)| self.line_cell(l, at).is_none()) {
+                        cells += 1;
+                    }
+                }
+                if pending.next() != Some(c) {
+                    return None;
+                }
+            }
+            if !wanted.is_empty() && (pending.len() > 0 || !same_marks(wanted, &marks.0[..marks.1])) {
+                return None;
             }
         }
-        Some(cells)
+        (pending.len() == 0 && cells > 0).then_some(cells)
+    }
+
+    /// `line_cell`, with the cell's marks (small-term-1).
+    fn line_cell_marks(&self, line: usize, column: usize) -> Option<(char, ([char; MARKS_EACH], usize))> {
+        let history = self.history_len();
+        if column >= self.columns || line >= history + self.rows {
+            return Some((' ', ([' '; MARKS_EACH], 0)));
+        }
+        match self.shown(history, column, line).0 {
+            Cell::Char { c, marks, count } => Some((c, (marks, count))),
+            Cell::WideTail => None,
+        }
     }
 
     /// The cells a match of `needle` found at `column` of line `line`
@@ -3192,7 +3419,9 @@ impl Grid {
     pub fn matches_on(&self, needle: &[char], line: usize, mut found: impl FnMut(usize, usize, bool)) {
         // A match covers at most two cells a character (term-26: wide
         // ones), so no match begun further above than that reaches here.
-        let most = needle.len().saturating_mul(2);
+        // A needle's character may fold to three that each match a cell
+        // (small-term-1: "ﬃ" finds "ffi"), so six.
+        let most = needle.len().saturating_mul(6);
         if most == 0 || line >= self.lines() {
             return;
         }
@@ -5357,14 +5586,14 @@ mod tests {
         let find = |g: &Grid, text: &str| g.find(&text.chars().collect::<Vec<_>>(), (usize::MAX, 0), true);
         assert_eq!(find(&g, "οδυσσευς"), Some((0, 0)), "Greek, the final sigma too");
         assert_eq!(find(&g, "ПРИВЕТ"), Some((0, 9)), "Cyrillic");
-        assert_eq!(find(&g, "STRASSE"), None, "ß is not ss: that would change a match's length");
+        assert_eq!(find(&g, "STRASSE"), Some((0, 16)), "ß is ss (small-term-1: full case folding)");
         assert_eq!(find(&g, "STRAẞE"), Some((0, 16)), "capital sharp s folds to ß");
         assert_eq!(find(&g, "\u{212A}ELVIN"), Some((1, 0)), "the Kelvin sign is a K");
         assert_eq!(find(&g, "SUN"), Some((1, 7)), "the long s is an s");
         assert_eq!(fold('\u{B5}'), fold('Μ'), "the micro sign is a mu");
         assert_eq!(find(&g, "ǄEMAL"), Some((1, 11)), "a titlecase digraph");
         assert_eq!(find(&g, "ꭰ"), Some((1, 17)), "Cherokee's small letters fold to its capitals");
-        assert_eq!(find(&g, "istanbul"), None, "İ folds to two characters: itself");
+        assert_eq!(find(&g, "istanbul"), None, "İ folds to i and a dot above: not i alone");
         assert_eq!(find(&g, "İSTANBUL"), Some((2, 0)));
         // Every character folds to one that folds to itself: the fold is
         // stable, so either side of a comparison may be folded first.
@@ -5373,6 +5602,68 @@ mod tests {
         }
         // The count (term-find-count-1) agrees with the search.
         assert_eq!(g.count(&"σ".chars().collect::<Vec<_>>(), None, 100).total, 3);
+    }
+
+    #[test]
+    fn a_search_folds_a_letter_to_several_and_compares_marks() {
+        // small-term-1 (K274): full case folding - a match may cover
+        // fewer or more cells than the needle's characters - and a
+        // needle's marks compared with a cell's.
+        let mut g = grid(40, 4);
+        write(&mut g, "Straße STRASSE ﬁle\r\ncafe\u{301} cafe e\u{301}\u{302} ǰ\r\nŉ x");
+        let find = |g: &Grid, text: &str| g.find(&text.chars().collect::<Vec<_>>(), (usize::MAX, 0), true);
+        let every = |g: &Grid, text: &str| {
+            let needle: Vec<char> = text.chars().collect();
+            let mut all = Vec::new();
+            let mut from = (0, usize::MAX);
+            while let Some(found) = g.find(&needle, from, false) {
+                all.push((found, g.match_cells(&needle, found.0, found.1)));
+                from = found;
+            }
+            all
+        };
+        assert_eq!(every(&g, "strasse"), [((0, 0), 6), ((0, 7), 7)], "ß and SS alike, ß one cell");
+        assert_eq!(every(&g, "straß"), [((0, 0), 5), ((0, 7), 6)], "ß finds SS: two cells");
+        assert_eq!(every(&g, "ẞ"), [((0, 4), 1), ((0, 11), 2)], "capital sharp s");
+        assert_eq!(every(&g, "s"), [((0, 0), 1), ((0, 7), 1), ((0, 11), 1), ((0, 12), 1)], "never half of ß");
+        assert_eq!(every(&g, "file"), [((0, 15), 3)], "the fi ligature is f and i");
+        assert_eq!(find(&g, "ﬁ"), Some((0, 15)));
+        assert_eq!(find(&g, "f"), Some((1, 7)), "not half of the ligature: the f of cafe");
+        assert_eq!(find(&g, "\u{2BC}N"), Some((2, 0)), "ŉ is ʼn");
+        assert_eq!(find(&g, "J\u{30C}"), None, "ǰ folds to j and a caron, but a typed caron is a mark: a cell's");
+        // Marks: a needle's character with marks finds only a cell with them.
+        assert_eq!(every(&g, "cafe\u{301}"), [((1, 0), 4)], "the marked e only");
+        assert_eq!(every(&g, "cafe"), [((1, 0), 4), ((1, 5), 4)], "unmarked: the base, as before");
+        assert_eq!(every(&g, "CAFÉ").len(), 0, "a precomposed é is not e and a mark (no normalising)");
+        assert_eq!(every(&g, "e\u{301}"), [((1, 3), 1)], "the cell with one mark, not the one with two");
+        assert_eq!(every(&g, "e\u{301}\u{302}"), [((1, 10), 1)], "both, in order");
+        assert_eq!(every(&g, "e\u{302}\u{301}").len(), 0, "the other order");
+        assert_eq!(every(&g, "\u{301}").len(), 0, "a mark alone is a character: no cell is one");
+        // The count agrees.
+        assert_eq!(g.count(&"ss".chars().collect::<Vec<_>>(), None, 100).total, 2, "ß and SS");
+        // A marked character starts and ends on a cell's edge.
+        let mut g = grid(10, 3);
+        write(&mut g, "\u{DF}\u{301}\r\nffiff\r\n");
+        assert_eq!(every(&g, "\u{DF}\u{301}"), [((0, 0), 1)]);
+        assert_eq!(every(&g, "SS\u{301}").len(), 0, "the marked S would start half way through ß");
+        assert_eq!(every(&g, "ẞ\u{301}").len(), 1, "the capital, marked");
+        assert_eq!(every(&g, "s\u{301}s").len(), 0, "the mark wanted half way through ß");
+        assert_eq!(every(&g, "s\u{301}").len(), 0);
+        // A match begun far up a wrapped line (two ligatures, six cells,
+        // five of them on the line above) is shown on the line below.
+        let mut g = grid(5, 3);
+        write(&mut g, "ffiffi");
+        let mut on = Vec::new();
+        g.matches_on(&['\u{FB03}', '\u{FB03}'], 1, |start, end, above| on.push((start, end, above)));
+        assert_eq!(on, [(0, 1, true)]);
+        // The table: sorted, and each folding stable.
+        assert!(FULL_FOLD.windows(2).all(|w| w[0].0 < w[1].0));
+        for (from, to) in FULL_FOLD {
+            assert_eq!(Folded::of(from).len(), if to[2] == '\0' { 2 } else { 3 });
+            for c in to.into_iter().filter(|&c| c != '\0') {
+                assert_eq!(Folded::of(c).collect::<Vec<_>>(), [c], "{from:?}: {c:?} folds to itself");
+            }
+        }
     }
 
     /// K274: a long line the width wrapped is searched as one - from the
@@ -8240,7 +8531,7 @@ mod tests {
         // A row with control characters in it (only memory after a crash
         // holds one): read as blanks by a search, as on the screen.
         d.g.history.push(4, |k| ([1, u32::from(b'a'), 0x7F, u32::from(b'b')][k], 0));
-        let needles = [" a", " b", "a b", "k", "K", "\u{212A}", "kk", "s", "\u{17F}t", "ST", "\u{DF}", "e", "e ", "\u{301}", "\u{4E2D}", "\u{4E2D}q", "\u{4E2D}\u{4E2D}y", " ", "  ", "nk", "goes on", "es on past", "s, KK", "ЖЖ", "жz", "\u{FFFD}", "qz", "zq", "zz", "1", "x\u{4E2D}"];
+        let needles = [" a", " b", "a b", "k", "K", "\u{212A}", "kk", "s", "\u{17F}t", "ST", "\u{DF}", "ss", "tss", "\u{1E9E}x", "e\u{301}", "e\u{301}e", "\u{416}\u{308}", "e", "e ", "\u{301}", "\u{4E2D}", "\u{4E2D}q", "\u{4E2D}\u{4E2D}y", " ", "  ", "nk", "goes on", "es on past", "s, KK", "ЖЖ", "жz", "\u{FFFD}", "qz", "zq", "zz", "1", "x\u{4E2D}"];
         for needle in needles {
             let needle: Vec<char> = needle.chars().collect();
             let mut every = Vec::new();
