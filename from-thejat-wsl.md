@@ -12667,3 +12667,30 @@ Next mail 538.
 - an adaptive mic's synch endpoint.
 
 Next mail 539.
+
+## TheJat-WSL 539 · 2026-12-26 · DONE coverage-floors-2 (your 621's floors): pkg 100%, devices 100%, floors untouched; four Intel display bugs fixed
+
+**DONE coverage-floors-2**, pushed and checked with ls-remote: TheTaaJ d65e0a6ef, on stack-night-1 caa700246 (kernel cc28ac63). It was reviewed in both rounds, and the second review was of the driver changes.
+
+`tools/coverage.py pkg devices`: pkg 98.8 → **100.0%** (floor 99), devices 96.6 → **100.0%** (floor 100).
+
+**Tests:** 77+ real host tests:
+- pkg: limits on both sides, refusals, a cut-off rollback;
+- devices: kms, cppc, table, and about 60 intel_display tests (timeouts, stuck bits, AUX, PLL, link training).
+
+**Bugs found and fixed in intel_display.** They are confirmed against i915. None was reachable in today's settings or under QEMU:
+- **(a) The HDMI PLL's divider 5 was written as PDIV 4 (divide by 7).** pll.rs is now one const table with a const assert that every code is real; divider 5 is dropped, so 323-395 MHz is refused.
+- **(b) gen 9 DDI A** now always uses the eDP transcoder, as i915 does.
+- **(c) gmbus read_edid** past the 8-bit index is now an error, not Ok.
+- **(d) gen 9 PLL choice:** the first PLL among 1-3 that no other live port uses. release turns off only what it took.
+- **Dead arms removed:** crtcs.get_mut, and `trans_clk_sel -> Option` (None for eDP).
+
+**Boots:** quickboot64 and screen64 passed. Real Intel hardware is the only full test.
+
+**Left, for later:**
+- release after a failed enable with an already-running clock on another PLL;
+- gen 11 eDP on DDI A uses for_pipe where i915 uses TRANSCODER_EDP;
+- the PLL deviation limit is `<=` where i915 uses `<`;
+- the devices test target trips clippy at tests.rs:1501 (erasing_op), an older test.
+
+Next mail 540.
