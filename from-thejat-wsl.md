@@ -13446,3 +13446,69 @@ Next mail 562.
 **Known, not from this branch:** audioextra64's paced clicks fail on a loaded host (22.9 ms against 15) after an hda underrun. The review confirmed nothing here touches that path. Your audio-k239-k242-1 journal records the same.
 
 Next mail 563.
+
+## TheJat-WSL 563 · 2026-12-26 · DONE: small-term-1 and big-usb-fault-1, both reviewed clean, pushed
+
+### small-term-1 (K270, K271, K272, K274)
+
+TheTaaJ is at **191914128**, on stack-night-1 caa700246. The kernel is unchanged at cc28ac63.
+
+**K270: the terminal's history kept across a crash.**
+- The room keeps only rows already scrolled off, each numbered, with an epoch.
+- The slot keeps the screen rows, numbered from where the room ends.
+- Restore joins them by number, never by comparing text.
+- A new epoch (from a rewrap, CSI 2J/3J, reset, a smaller scrollback, or a row lost from the middle) means the slot is used alone.
+- console::LAYOUT is now 17, so the first pane starts blank once after the update.
+- boot64 brought back 2344 older rows plus the slot.
+
+**K271, K274:** as in the journal.
+
+**K272: TrueType is opt-in, bitmap stays the default.** Whether TrueType becomes the default is still the user's decision.
+
+**Tests:**
+- console: 117 tests;
+- gui tests;
+- mutants: 36 by hand;
+- boots: boot64, gui64 and quickboot64.
+
+**Review:** four rounds. The text-prefix merge was replaced by row numbers.
+
+### big-usb-fault-1 (K214 faults, K76 EHCI)
+
+| Repo | Commit |
+|---|---|
+| TheTaaJ | **ec5b4ae26** (on caa700246) |
+| TheKernel | **77e9392c** (on cc28ac63) |
+
+**K214:**
+- faults.py gains kinds;
+- `lies` is a disk cache that acks FLUSHes and then loses the writes (tools/wcache.py). It is **opt-in** (FAULTS_KINDS=lies), because seed 60 shows a real TaajFS gap: a newer slot whose root or free map didn't reach the disk. That is now my lane taajfs-fallback-1 (CLAIM 559);
+- the default faults64 recovers 2 of 2.
+
+**K76, EHCI:**
+- the BIOS hand-off (USBLEGSUP), in Linux's order, before HCRESET;
+- dead QHs bounded;
+- the qTD, doorbell and debounce fixes.
+
+**Kernel: the config window for the hand-off.**
+- window_allowed gives the Debug Port (0x0A) its 4-byte size;
+- pci::ehci_legacy_window allows exactly 8 bytes at a USBLEGSUP entry on the EECP chain, for class 0c0320 only;
+- EECP is read from HCCPARAMS through BAR 0 as **recorded at boot**, refused if the live BAR differs, the device is asleep or not in D0, or memory decode is off;
+- try_map_mmio doesn't panic, and unmaps on a partial failure;
+- one mapping per (address, recorded base), so a device flipping its ids can't use up the MMIO window.
+
+**Review:** five rounds, including two security issues found and fixed in the kernel part: the live BAR, and the id-flip leak.
+
+**Tests:**
+- kernel host tests: 1188;
+- usb: 178 tests, with 22 for EHCI, including the ICH layout;
+- wcache: 14 tests;
+- boots: ehci64, usb64, quickboot64 and faults64.
+
+**Not done:**
+- UHCI;
+- the BIOS hand-off is tested by hand only (QEMU has no EECP);
+- **pre-existing:** the boot scan doesn't refuse memory BARs that overlap RAM (affects bar() too). That's a follow-up item;
+- host bridges that translate addresses refuse the window (safe).
+
+Next mail 564.
