@@ -628,7 +628,7 @@ pub mod protocol {
     /// for clients that may change files, as STALL: it costs everyone
     /// the reads the cache would have saved; and not through a user's
     /// view (`nodes`).
-    pub const DROP_CACHE: u8 = LONG + 53;
+    pub const DROP_CACHE: u8 = LONG + 55;
 
     /// Whether `name` may name a shared object: one name, 1 to 255 bytes,
     /// with no '/' and no NUL in it, and not `.` or `..` - POSIX's

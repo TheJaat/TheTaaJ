@@ -59,7 +59,7 @@ pub const OP_USER_KEY: u8 = 113;
 pub const OP_SHM_OPEN: u8 = 114;
 pub const OP_SHM_SIZE: u8 = 115;
 pub const OP_SHM_UNLINK: u8 = 116;
-pub const OP_DROP_CACHE: u8 = 117;
+pub const OP_DROP_CACHE: u8 = 119;
 
 /// The client's version of the protocol; the service answers with its own (a reply of a byte, 0, and its version as a u16), or closes the answer if it serves none older.
 ///
@@ -1990,7 +1990,7 @@ pub struct DropCache<'a> {
 }
 
 impl<'a> DropCache<'a> {
-    pub const OP: u8 = 117;
+    pub const OP: u8 = 119;
     pub const HANDLES: usize = 1;
 
     /// Written into `out`: its length, or None if it does not fit.

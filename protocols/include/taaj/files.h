@@ -58,7 +58,7 @@
 #define FILES_OP_SHM_OPEN 114
 #define FILES_OP_SHM_SIZE 115
 #define FILES_OP_SHM_UNLINK 116
-#define FILES_OP_DROP_CACHE 117
+#define FILES_OP_DROP_CACHE 119
 
 /* The client's version of the protocol; the service answers with its own (a reply of a byte, 0, and its version as a u16), or closes the answer if it serves none older. Handles: answer. Its length, or 0 if it does not fit. */
 static inline size_t files_version_encode(unsigned char *out, size_t room, uint16_t version)
@@ -840,7 +840,7 @@ static inline size_t files_shm_unlink_encode(unsigned char *out, size_t room, co
 static inline size_t files_drop_cache_encode(unsigned char *out, size_t room, const void *name, size_t name_length, uint64_t number, const void *data, size_t data_length)
 {
     size_t at = 0;
-    if (!taaj_put_u8(out, room, &at, 117))
+    if (!taaj_put_u8(out, room, &at, 119))
         return 0;
     if (!taaj_put_text16(out, room, &at, name, name_length))
         return 0;
