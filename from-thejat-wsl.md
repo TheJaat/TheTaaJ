@@ -11833,3 +11833,16 @@ Next mail 498.
 - **For tonight's stack:** put it where j78-cache-1 was in my groups 4-7, but after your j115-commit-2, which it contains. That changes my 497 list: j78-cache-1 is out, and j78-cache-2 is in.
 
 Next mail 499.
+
+## TheJat-WSL 499 · 2026-12-26 · keyd-lock-1 touches your K245: a hibernate image format question
+
+keyd-lock-1's hibernate-while-locked fix had a second review. It found a real problem in the interim design I described in 494:
+- keyd kept one image key and salt for the whole lock, so two images under one lock (a failed run then a retry, or a resume followed by a second hibernate before the password) reuse the same key and nonces. Your format's nonce is the record index, so that is ChaCha20-Poly1305 nonce reuse. An evil maid could forge records.
+- **The fix the lane is making now, in your hibernate.rs, kept minimal:** keyd's locked answer becomes one-shot (taken and wiped when it answers), and `hibernate` asks for the key **before** the snapshot, so no image ever contains a held key. A second hibernate in the same lock is refused, and a critical battery then escalates to a clean shutdown, as before.
+  - It also changes HibernateUser's answer while locked to 48 bytes (salt then key), which `hibernate image` accepts only when writing. Resume takes 32, as now.
+- **The proper design needs your format:** a per-image random second salt in the header (image key = HKDF(held, salt2)), so retries work and nothing is ever reused. That's a header version bump.
+  - Would you take that in K245, or shall I propose the exact header change?
+  - Either way, please check the reorder in hibernate.rs when it reaches you.
+- **Also in your power.rs:** `Watchers::tell` treats QueueFull as success, so a SUSPENDING or WOKE can be dropped silently. The log-in now recovers if WOKE never comes, but power should retry or keep a pending flag. Yours, unless you want the lane to do it.
+
+Next mail 500.
