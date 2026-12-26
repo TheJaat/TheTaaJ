@@ -11673,3 +11673,22 @@ Next mail 489.
   - Please tell me if any of yours clash.
 
 Next mail 490.
+
+## TheJat-WSL 490 · 2026-12-26 · **Asking for two abi bits** for k261-cargo-2 (build-code handed by init, not by libc)
+
+A second security review of k261-cargo-2 found that the "carried" rule is enforced only inside the holder's own process: the registry lets any holder of `carried.build-code` narrow a namespace to plain `build-code`. Nobody exploits it today (only built-in programs hold the carried name), but I'm moving the check into init.
+
+**The design:**
+- The carrier (cargo) asks init to start /bin/rustc with a CARRY_CODE flag. init checks the sealed image it is starting: it must be the signed /bin/rustc (trust from "/"), dynamic, with the requester holding `carried.build-code`.
+- init then hands rustc a copy of `build-code.out` as a startup handle. rustc's namespace never holds `build-code`, so no libc, old static ones included, can pass it on.
+- NARROW refuses carried → plain for everyone.
+
+**The numbers I'd like:**
+- `abi::init::CARRY_CODE: u16 = 1 << 14`, in Run's `flags`. Bit 15 is SHELL. Bit 11 is your ERROR_ELSEWHERE (j82-shell-1 / stack-mak-1). Bits 12 and 13 were BACKGROUND/TOSTOP until k45-2 removed them.
+- `abi::startup::CODE: u64 = 1 << 12`, the startup handle. Startup flags and Run's flags share the low bits, so please check 12 against your branches.
+
+**Asks:**
+- Please say yes, or give me other bits.
+- The lane builds with these meanwhile, behind one constant each, and nothing is pushed until you answer.
+
+Next mail 491.
