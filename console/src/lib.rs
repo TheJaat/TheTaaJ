@@ -260,8 +260,10 @@ const DIRECT_PROBES: usize = 32;
 /// (k270-more-1): the link to the terminal's own history past this one
 /// (`Deep`), at the grid's end - a blank screen, once. 16
 /// (k270-more-2): a cell's marks kept in the history (bytes 0x82-0x84,
-/// read as U+FFFD before) - a blank screen, once.
-pub const LAYOUT: u32 = 0x5447_0010;
+/// read as U+FFFD before) - a blank screen, once. 17 (small-term-1):
+/// the history's rows numbered (`Grid::history_numbers`: rows pushed
+/// ever, and an epoch), at the grid's end - a blank screen, once.
+pub const LAYOUT: u32 = 0x5447_0011;
 
 /// The cursor's shape a program asked for (DECSCUSR, `CSI Ps SP q`;
 /// term-27): what `Grid::cursor_style` gives, with whether it blinks.
@@ -1552,6 +1554,72 @@ impl<'a> Iterator for Units<'a> {
 
 /// `ESC [ row ; column R`, the answer to CSI 6 n (term-6), into `out`: its
 /// length.
+/// A history room's mark (`Grid::kept_rows`, small-term-1).
+const KEPT_ROWS_MAGIC: &[u8; 4] = b"TPH2";
+/// A history room's header: the mark, the epoch (u32), the first row's
+/// number (u64), the rows (u32); each row then its length (u32, with
+/// KEPT_GOES_ON for a row that goes on in the next) and its bytes.
+pub const KEPT_ROWS_HEADER: usize = 20;
+const KEPT_GOES_ON: u32 = 1 << 31;
+/// A slot's header (`Grid::kept_slot`): the epoch (u32), the number of
+/// its first line (u64).
+pub const KEPT_SLOT_HEADER: usize = 12;
+
+/// A pane's text after a crash (small-term-1): the history room's rows
+/// numbered below the slot's first line, then the slot's text - given
+/// to `put` in pieces, a row's end as `kept_text` ends it ("\r\n", or
+/// nothing for a row that goes on in the next), so the two meet with
+/// exactly one line break or none. The room only if it reads whole and
+/// is of the slot's epoch; a gap between them (rows the slot does not
+/// reach back to, the room written too long before) is a line's end.
+/// Both read untrusted, as memory a crashed terminal wrote: any bytes
+/// give an answer, never a panic, in one pass. Returns the bytes put,
+/// and how many of the room's rows were used.
+pub fn join_kept(room: &[u8], slot: &[u8], mut put: impl FnMut(&[u8])) -> (usize, usize) {
+    let Some(header) = slot.get(..KEPT_SLOT_HEADER) else { return (0, 0) };
+    let epoch = u32::from_le_bytes([header[0], header[1], header[2], header[3]]);
+    let first = u64::from_le_bytes(header[4..12].try_into().unwrap_or([0; 8]));
+    let text = &slot[KEPT_SLOT_HEADER..];
+    let (mut size, mut used) = (0, 0);
+    let mut put = |bytes: &[u8]| {
+        size += bytes.len();
+        put(bytes);
+    };
+    if room.get(..4) == Some(&KEPT_ROWS_MAGIC[..]) && room.len() >= KEPT_ROWS_HEADER && u32::from_le_bytes([room[4], room[5], room[6], room[7]]) == epoch {
+        let oldest = u64::from_le_bytes(room[8..16].try_into().unwrap_or([0; 8]));
+        let count = u32::from_le_bytes([room[16], room[17], room[18], room[19]]);
+        let mut at = KEPT_ROWS_HEADER;
+        // The last row put: whether it goes on, and its number.
+        let mut last: Option<(bool, u64)> = None;
+        for k in 0..u64::from(count) {
+            let number = oldest.wrapping_add(k);
+            if number >= first || number < oldest {
+                break;
+            }
+            let Some(word) = room.get(at..at + 4) else { break };
+            let word = u32::from_le_bytes([word[0], word[1], word[2], word[3]]);
+            let length = (word & !KEPT_GOES_ON) as usize;
+            let Some(row) = room.get(at + 4..(at + 4).saturating_add(length)) else { break };
+            put(row);
+            let goes_on = word & KEPT_GOES_ON != 0;
+            if !goes_on {
+                put(b"\r\n");
+            }
+            last = Some((goes_on, number));
+            used += 1;
+            at += 4 + length;
+        }
+        // A row that went on into one not put: ended here.
+        if let Some((true, number)) = last {
+            if number.wrapping_add(1) != first {
+                put(b"\r\n");
+            }
+        }
+    }
+    put(text);
+    (size, used)
+}
+
 /// `value` in decimal digits, written at the end of `buffer`: the
 /// digits' slice (term-22's colour answers).
 fn decimal(mut value: u64, buffer: &mut [u8; 20]) -> &[u8] {
@@ -1822,6 +1890,17 @@ pub struct Grid {
     /// never followed after a crash - `adopt` and `reset` forget it - so
     /// what outlives the terminal is the kept history alone.
     deep: DeepLink,
+    /// Rows pushed into the history, ever (small-term-1): with the
+    /// history's length, the number of its oldest row - so a copy of the
+    /// history written at one time and one of the newest text written at
+    /// another can be put together without a row twice
+    /// (`kept_rows`, `kept_slot`, `join_kept`). Any value is sound.
+    pushed: u64,
+    /// Bumped whenever the history's rows change other than by new ones
+    /// pushed and the oldest dropped (small-term-1): wrapped again,
+    /// cleared, its newest row ended, a smaller budget, a reset. Rows of
+    /// two epochs are not numbered alike. Any value is sound.
+    epoch: u32,
 }
 
 /// Where a grid's `Deep` is (k270-more-1): an address in the terminal's
@@ -2063,6 +2142,8 @@ impl Grid {
             scrolls: 0,
             stops: [0; STOP_WORDS],
             deep: DeepLink::NONE,
+            pushed: 0,
+            epoch: 0,
         }
     }
 
@@ -2102,6 +2183,7 @@ impl Grid {
         self.main_size = [0; 2];
         (self.wrapped, self.main_wrapped) = ([0; MAX_ROWS], [0; MAX_ROWS]);
         self.history.clear();
+        self.epoch = self.epoch.wrapping_add(1);
         // Whatever the memory held (k270-more-1): a terminal attaches its
         // own history again.
         self.deep = DeepLink::NONE;
@@ -2191,6 +2273,7 @@ impl Grid {
             }
             if !self.history.sound() {
                 self.history.clear();
+                self.epoch = self.epoch.wrapping_add(1);
             }
             for wrapped in self.wrapped.iter_mut() {
                 *wrapped = (*wrapped).min(columns as u32 + 1);
@@ -2228,6 +2311,7 @@ impl Grid {
             self.set_stop(column, DEFAULT_STOPS[column / 64] & 1 << (column % 64) != 0);
         }
         if columns != self.columns && !self.alternate() && self.reflow_fits() {
+            self.epoch = self.epoch.wrapping_add(1);
             self.reflow(columns, rows);
             (self.columns, self.rows) = (columns, rows);
             (self.top, self.bottom) = (0, (rows - 1) as u32);
@@ -2901,8 +2985,12 @@ impl Grid {
     /// smaller one, at once. Nothing without one.
     #[cfg(any(test, feature = "deep"))]
     pub fn set_scrollback(&mut self, bytes: usize) {
+        let before = self.deep_len();
         if let Some(deep) = Grid::deep_mut(self.deep) {
             deep.set_budget(bytes);
+        }
+        if self.deep_len() != before {
+            self.epoch = self.epoch.wrapping_add(1);
         }
     }
 
@@ -3027,6 +3115,7 @@ impl Grid {
     /// could not take it with the screen): the kept history's newest row,
     /// or when it has none the terminal's own newest line.
     pub(crate) fn end_history_line(&mut self) {
+        self.epoch = self.epoch.wrapping_add(1);
         self.history.end_newest();
         #[cfg(any(test, feature = "deep"))]
         if self.history.len() == 0 {
@@ -3038,6 +3127,7 @@ impl Grid {
 
     /// The whole history dropped (`CSI 3 J`): the terminal's own too.
     fn clear_history(&mut self) {
+        self.epoch = self.epoch.wrapping_add(1);
         self.history.clear();
         #[cfg(any(test, feature = "deep"))]
         if let Some(deep) = Grid::deep_mut(self.deep) {
@@ -3185,6 +3275,11 @@ impl Grid {
     /// Before term-28 the terminal kept the text alone, a wide
     /// character's second cell written as a space after it.
     pub fn kept_text(&self, out: &mut [u8]) -> usize {
+        self.kept_text_from(out).0
+    }
+
+    /// `kept_text`, and the first line it wrote (of `lines`).
+    fn kept_text_from(&self, out: &mut [u8]) -> (usize, usize) {
         let mut last = self.lines();
         while last > 0 && self.kept_line(last - 1, &mut |_| {}) == 0 {
             last -= 1;
@@ -3212,7 +3307,86 @@ impl Grid {
                 at += end.len();
             }
         }
+        (at, first)
+    }
+
+    /// The history's rows as numbered (small-term-1): the epoch, and the
+    /// number of its oldest row - rows pushed ever, less those it holds.
+    /// The alternate screen shown or not.
+    pub fn history_numbers(&self) -> (u32, u64) {
+        (self.epoch, self.pushed.wrapping_sub((self.history.len() + self.deep_len()) as u64))
+    }
+
+    /// The history's newest rows that fit, written into `out` for a crash
+    /// (small-term-1: a pane's history room) - each row whole, as
+    /// `kept_text` writes it, after a header saying the epoch and the
+    /// first row's number (`history_numbers`): `join_kept` puts them
+    /// before the newest text (`kept_slot`) written at another time,
+    /// without a row twice. The screen's rows are not in it: they still
+    /// change. Its mark is cleared first and set last, so a crash in
+    /// the middle leaves nothing to read. Bytes written; 0 (and nothing
+    /// in a room too small for the header; 0 with `out` left as it was in
+    /// the alternate screen, whose history is not shown - the caller
+    /// writes it again later (its rows are still numbered alike).
+    pub fn kept_rows(&self, out: &mut [u8]) -> usize {
+        if out.len() < KEPT_ROWS_HEADER {
+            if let Some(mark) = out.get_mut(..4) {
+                mark.fill(0);
+            }
+            return 0;
+        }
+        if self.alternate() {
+            return 0;
+        }
+        out[..4].fill(0);
+        core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+        let history = self.history_len();
+        let room = out.len() - KEPT_ROWS_HEADER;
+        let (mut from, mut size) = (history, 0);
+        while from > 0 {
+            let more = 4 + self.kept_line(from - 1, &mut |_| {});
+            if size + more > room {
+                break;
+            }
+            size += more;
+            from -= 1;
+        }
+        let mut at = KEPT_ROWS_HEADER;
+        for n in from..history {
+            let word = at;
+            at += 4;
+            let length = self.kept_line(n, &mut |bytes| {
+                out[at..at + bytes.len()].copy_from_slice(bytes);
+                at += bytes.len();
+            });
+            let goes_on = if self.goes_on(n).is_some() { KEPT_GOES_ON } else { 0 };
+            out[word..word + 4].copy_from_slice(&(length as u32 | goes_on).to_le_bytes());
+        }
+        let (epoch, oldest) = self.history_numbers();
+        out[4..8].copy_from_slice(&epoch.to_le_bytes());
+        out[8..16].copy_from_slice(&oldest.wrapping_add(from as u64).to_le_bytes());
+        out[16..20].copy_from_slice(&((history - from) as u32).to_le_bytes());
+        core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+        out[..4].copy_from_slice(KEPT_ROWS_MAGIC);
         at
+    }
+
+    /// `kept_text` after a header saying the epoch and the number of its
+    /// first line (small-term-1: a pane's slot): what `join_kept` puts
+    /// after a history room's older rows. In the alternate screen its
+    /// lines are numbered after every row of the history (they are the
+    /// program's screen, not the history's). Bytes written; 0 if `out`
+    /// has no room for the header.
+    pub fn kept_slot(&self, out: &mut [u8]) -> usize {
+        if out.len() < KEPT_SLOT_HEADER {
+            return 0;
+        }
+        let (length, first) = self.kept_text_from(&mut out[KEPT_SLOT_HEADER..]);
+        let (epoch, oldest) = self.history_numbers();
+        let number = if self.alternate() { u64::MAX } else { oldest.wrapping_add(first as u64) };
+        out[..4].copy_from_slice(&epoch.to_le_bytes());
+        out[4..12].copy_from_slice(&number.to_le_bytes());
+        KEPT_SLOT_HEADER + length
     }
 
     /// What follows line `line` in `kept_text`: nothing if it goes on.
@@ -4786,6 +4960,7 @@ impl Grid {
         }
         let resolve = |v: u32| entry_marks(marks, v);
         self.history.push_spilling(n, |k| (cells[k], attrs[k]), Grid::spill_to(self.deep, &self.direct, &self.links, false), &resolve);
+        self.pushed = self.pushed.wrapping_add(1);
         if more {
             self.history.mark_newest();
         }
@@ -6678,6 +6853,245 @@ mod tests {
         assert_eq!(newest[..], all[all.len() - newest.len()..]);
         // Nothing for an empty grid.
         assert_eq!(grid(12, 4).kept_text(&mut kept), 0);
+    }
+
+    /// small-term-1: a room written now (`kept_rows`) and a slot written
+    /// later (`kept_slot`, `slot_max` bytes of text at most), put together.
+    fn joined(room: &[u8], slot: &[u8]) -> (String, usize) {
+        let mut text = Vec::new();
+        let (size, used) = join_kept(room, slot, |b| text.extend_from_slice(b));
+        assert_eq!(size, text.len());
+        (String::from_utf8_lossy(&text).into_owned(), used)
+    }
+
+    /// The number after a room's newest row, and a slot's first line's.
+    fn room_end(room: &[u8]) -> u64 {
+        u64::from_le_bytes(room[8..16].try_into().unwrap()) + u64::from(u32::from_le_bytes(room[16..20].try_into().unwrap()))
+    }
+
+    fn slot_first(slot: &[u8]) -> u64 {
+        u64::from_le_bytes(slot[4..12].try_into().unwrap())
+    }
+
+    fn slot_of(g: &Grid, text_max: usize) -> Vec<u8> {
+        let mut slot = vec![0u8; KEPT_SLOT_HEADER + text_max];
+        let n = g.kept_slot(&mut slot);
+        slot.truncate(n);
+        slot
+    }
+
+    fn room_of(g: &Grid, size: usize) -> Vec<u8> {
+        let mut room = vec![0u8; size];
+        g.kept_rows(&mut room);
+        room
+    }
+
+    /// Everything the grid shows, as `kept_text` writes it.
+    fn all_of(g: &Grid) -> String {
+        let mut out = vec![0u8; 1 << 22];
+        let n = g.kept_text(&mut out);
+        String::from_utf8(out[..n].to_vec()).unwrap()
+    }
+
+    #[test]
+    fn a_room_and_a_later_slot_make_the_whole_text_once() {
+        // A prompt that changes between the two, a coloured line half
+        // written at the cursor, more output: the room holds only rows
+        // gone into the history, so none of that is in it twice.
+        let mut g = grid(20, 4);
+        for n in 0..30 {
+            write(&mut g, &format!("L{n}\r\n"));
+        }
+        write(&mut g, "$ ma\x1b[31mred par");
+        let room = room_of(&g, 1 << 16);
+        write(&mut g, "tial\x1b[m\r\nL30\r\n$ make\r\n");
+        for n in 31..40 {
+            write(&mut g, &format!("L{n}\r\n"));
+        }
+        write(&mut g, "$ ");
+        let slot = slot_of(&g, 160);
+        assert!(slot_first(&slot) <= room_end(&room), "the slot reaches back to the room");
+        let (text, used) = joined(&room, &slot);
+        assert!(used > 10, "{used} rows of the room");
+        assert_eq!(text, all_of(&g));
+        assert_eq!(text.matches("red partial").count(), 1);
+        // The prompt as it was when it scrolled off, and the later one.
+        assert_eq!(text.matches("$ ma").count(), 2, "{text:?}");
+        assert!(text.ends_with("L39\r\n$"), "the prompt now, once");
+        // Written at the same moment: the same, the room's rows the
+        // slot has not left out.
+        let (same, _) = joined(&room_of(&g, 1 << 16), &slot_of(&g, 40));
+        assert_eq!(same, all_of(&g));
+        // The slot alone big enough for everything: the room adds nothing.
+        let (alone, used) = joined(&room, &slot_of(&g, 1 << 16));
+        assert_eq!((alone, used), (all_of(&g), 0));
+        // A slot that does not reach back to the room (it was written too
+        // long before): the rows between are lost, never glued together.
+        let slot = slot_of(&g, 40);
+        assert!(slot_first(&slot) > room_end(&room));
+        let (text, _) = joined(&room, &slot);
+        assert!(text.contains("L26\r\nL33\r\n"), "{text:?}");
+    }
+
+    #[test]
+    fn a_slot_starting_in_a_wrapped_line_goes_on_from_the_room() {
+        let mut g = grid(10, 3);
+        for n in 0..5 {
+            write(&mut g, &format!("L{n}\r\n"));
+        }
+        // 35 characters: four rows, wrapped.
+        write(&mut g, "abcdefghijklmnopqrstuvwxyz012345678\r\n");
+        let room = room_of(&g, 1 << 16);
+        for n in 5..12 {
+            write(&mut g, &format!("L{n}\r\n"));
+        }
+        let all = all_of(&g);
+        // Slots of every size: each starts at another row, some inside
+        // the wrapped line; the whole comes back each time, once - every
+        // slot that reaches back to the room.
+        let mut inside = 0;
+        for max in 8..all.len() + 4 {
+            let slot = slot_of(&g, max);
+            if slot_first(&slot) <= room_end(&room) {
+                assert_eq!(joined(&room, &slot).0, all, "a slot of {max} bytes");
+                let text = &slot[KEPT_SLOT_HEADER..];
+                inside += usize::from(text.starts_with(b"klmnopqrst") || text.starts_with(b"uvwxyz") || text.starts_with(b"45678"));
+            }
+        }
+        assert!(inside >= 3, "slots starting in the wrapped line: {inside}");
+        // The room's last row went on into one the slot does not start
+        // with (a gap): a line's end between them, not glued.
+        let mut g = grid(10, 3);
+        write(&mut g, "L0\r\nabcdefghijklmnopqrstuvwxy");
+        write(&mut g, "z\r\n");
+        let room = room_of(&g, 1 << 16);
+        for n in 1..40 {
+            write(&mut g, &format!("L{n}\r\n"));
+        }
+        let (text, _) = joined(&room, &slot_of(&g, 12));
+        assert!(text.starts_with("L0\r\nabcdefghij\r\nL"), "{text:?}");
+    }
+
+    #[test]
+    fn a_room_of_another_epoch_is_not_used() {
+        let fill = |g: &mut Grid| {
+            for n in 0..20 {
+                write(g, &format!("L{n}\r\n"));
+            }
+        };
+        // Cleared (CSI 3 J): the slot alone - the cleared rows not back.
+        let mut g = grid(20, 4);
+        fill(&mut g);
+        let room = room_of(&g, 1 << 16);
+        write(&mut g, "\x1b[3Jafter\r\n");
+        let slot = slot_of(&g, 1 << 16);
+        assert_eq!(joined(&room, &slot), (all_of(&g), 0));
+        assert!(!joined(&room, &slot).0.contains("L3\r\n"));
+        // The screen cleared (CSI 2 J ends the history's newest row).
+        let mut g = grid(20, 4);
+        fill(&mut g);
+        let room = room_of(&g, 1 << 16);
+        write(&mut g, "\x1b[2Jx");
+        assert_eq!(joined(&room, &slot_of(&g, 8)).1, 0);
+        // Wrapped again at a new width.
+        let mut g = grid(20, 4);
+        fill(&mut g);
+        let room = room_of(&g, 1 << 16);
+        g.resize(12, 4);
+        let slot = slot_of(&g, 10);
+        assert_eq!(joined(&room, &slot).1, 0);
+        // A reset.
+        let mut g = grid(20, 4);
+        fill(&mut g);
+        let room = room_of(&g, 1 << 16);
+        g.reset(20, 4);
+        write(&mut g, "new");
+        assert_eq!(joined(&room, &slot_of(&g, 64)), (String::from("new"), 0));
+        // A smaller scrollback (the terminal's own history cut): another
+        // epoch; the same one again changes nothing.
+        let mut d = deeper(80, 3, DEEP_BUDGET);
+        for i in 0..40_000 {
+            write(&mut d.g, &format!("{i} of them\r\n"));
+        }
+        let room = room_of(&d.g, 1 << 16);
+        d.g.set_scrollback(64 * 1024);
+        assert_eq!(joined(&room, &slot_of(&d.g, 64)).1, 0);
+        let room = room_of(&d.g, 1 << 16);
+        d.g.set_scrollback(64 * 1024);
+        assert!(joined(&room, &slot_of(&d.g, 64)).1 > 0);
+        assert_eq!(joined(&room, &slot_of(&d.g, 64)).0, joined(&room_of(&d.g, 1 << 16), &slot_of(&d.g, 64)).0);
+    }
+
+    #[test]
+    fn empty_or_damaged_rooms_and_slots() {
+        let mut g = grid(20, 4);
+        for n in 0..10 {
+            write(&mut g, &format!("L{n}\r\n"));
+        }
+        let slot = slot_of(&g, 1 << 10);
+        let room = room_of(&g, 1 << 10);
+        // No room: the slot.
+        assert_eq!(joined(&[], &slot).0, all_of(&g));
+        assert_eq!(joined(&[0u8; 64], &slot).0, all_of(&g));
+        // No slot: nothing, not the room (no number to put it before).
+        assert_eq!(joined(&room, &[]), (String::new(), 0));
+        // An empty history: a room of no rows.
+        let empty = grid(20, 4);
+        let none = room_of(&empty, 1 << 10);
+        assert_eq!(joined(&none, &slot_of(&empty, 64)), (String::new(), 0));
+        // A room too small for one row: its header alone, no row.
+        assert_eq!(joined(&room_of(&g, KEPT_ROWS_HEADER + 2), &slot).0, all_of(&g));
+        assert_eq!(g.kept_rows(&mut [0u8; 4]), 0);
+        // Every cut and every flipped byte of a room: an answer, no panic,
+        // and never more than the room's rows and the slot.
+        let small = slot_of(&g, 9);
+        for cut in 0..room.len().min(200) {
+            let _ = joined(&room[..cut], &small);
+        }
+        for k in 0..room.len().min(200) {
+            let mut bad = room.clone();
+            bad[k] ^= 0xA5;
+            let _ = joined(&bad, &small);
+            let mut bad = small.clone();
+            if k < bad.len() {
+                bad[k] ^= 0x5A;
+                let _ = joined(&room, &bad);
+            }
+        }
+        // A crash while the room was written: its mark cleared, unused.
+        let mut half = room.clone();
+        half[..4].fill(0);
+        assert_eq!(joined(&half, &small).1, 0);
+        // The alternate screen: the room is left as it was; the slot's
+        // lines come after all of the room's rows.
+        write(&mut g, "\x1b[?1049hfull screen");
+        let mut kept = room.clone();
+        assert_eq!(g.kept_rows(&mut kept), 0);
+        assert_eq!(kept, room);
+        let (text, used) = joined(&room, &slot_of(&g, 64));
+        assert!(used > 0 && text.ends_with("full screen") && text.contains("L5\r\n"), "{text:?}");
+    }
+
+    #[test]
+    fn the_rows_keep_their_numbers_as_a_full_history_drops_its_oldest() {
+        let mut g = grid(20, 4);
+        let line = |n: usize| format!("L{n}\r\n");
+        let mut n = 0;
+        while g.history_numbers().1 == 0 && n < 100_000 {
+            write(&mut g, &line(n));
+            n += 1;
+        }
+        assert!(g.history_numbers().1 > 0, "the history dropped its oldest");
+        let room = room_of(&g, 1 << 12);
+        for _ in 0..50 {
+            write(&mut g, &line(n));
+            n += 1;
+        }
+        let (text, used) = joined(&room, &slot_of(&g, 1000));
+        assert!(used > 10);
+        let numbers: Vec<usize> = text.split("\r\n").filter_map(|l| l.strip_prefix('L')?.parse().ok()).collect();
+        assert!(numbers.windows(2).all(|w| w[1] == w[0] + 1), "each line once, in order: {numbers:?}");
+        assert_eq!(*numbers.last().unwrap(), n - 1);
     }
 
     #[test]

@@ -1395,40 +1395,6 @@ mod typed {
     }
 }
 
-/// The mark at the start of a pane's history kept with init
-/// (small-term-1, K270): "TPH1", then the text's length (u32
-/// little-endian), then the text - `console::Grid::kept_text`'s lines.
-const HISTORY_MAGIC: &[u8; 4] = b"TPH1";
-/// The history room's header: the mark and the length.
-pub const HISTORY_HEADER: usize = 8;
-
-/// Writes a pane's history into `room` (memory left with init): the mark
-/// cleared first, `text` given the rest to fill (it returns how many
-/// bytes it wrote), then the length and the mark - so a crash in the
-/// middle leaves a room that reads as nothing, never half a history.
-/// False (and nothing to read) if `room` has no room past the header
-/// or `text` says it wrote more than it was given.
-pub fn write_history(room: &mut [u8], text: impl FnOnce(&mut [u8]) -> usize) -> bool {
-    if room.len() <= HISTORY_HEADER {
-        if let Some(mark) = room.get_mut(..4) {
-            mark.fill(0);
-        }
-        return false;
-    }
-    room[..4].fill(0);
-    // The mark cleared before the text is touched, and set after it is
-    // whole: never reordered or merged by the compiler (the reader is
-    // another process, after this one has died).
-    core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
-    let rest = room.len() - HISTORY_HEADER;
-    let length = text(&mut room[HISTORY_HEADER..]);
-    let Some(length) = u32::try_from(length).ok().filter(|&length| length as usize <= rest) else { return false };
-    room[4..8].copy_from_slice(&length.to_le_bytes());
-    core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
-    room[..4].copy_from_slice(HISTORY_MAGIC);
-    true
-}
-
 /// Whether a pane's history room is to be written again at a save
 /// (small-term-1): its pane's text changed since (output, a new size, a
 /// shorter scrollback), or the room was last written for another pane
@@ -1437,36 +1403,11 @@ pub fn history_stale(changed: bool, written_for: Option<u64>, pane: u64) -> bool
     changed || written_for != Some(pane)
 }
 
-/// Where a pane's slot (its newest text, small) goes on from its history
-/// room (an older copy, longer, written less often: small-term-1): the
-/// length of the room's part to put before the slot. The smallest line
-/// start `p` of the room whose rest is how the slot begins - the longest
-/// overlap; the room's whole length if none overlaps (the room, then the
-/// slot: nothing lost, a gap between them possible). Both are whole
-/// lines of `console::Grid::kept_text`, a line ending in CR LF, and a
-/// line that goes on (wrapped) is one line in both, whatever the widths
-/// they were written at.
-pub fn history_overlap(room: &[u8], slot: &[u8]) -> usize {
-    let first = room.len().saturating_sub(slot.len());
-    (first..room.len()).find(|&p| (p == 0 || room[p - 1] == b'\n') && slot.starts_with(&room[p..])).unwrap_or(room.len())
-}
-
 /// The history rooms of panes no longer there (small-term-1): those past
 /// the `kept` panes written down, of `slots`. Let go of at a save, so a
 /// closed pane's text is not left with init.
 pub fn histories_gone(kept: usize, slots: usize) -> core::ops::Range<usize> {
     kept.min(slots)..slots
-}
-
-/// A pane's history as `write_history` left it - read untrusted, as
-/// memory a crashed terminal wrote: None without the mark, or with a
-/// length past the room.
-pub fn read_history(room: &[u8]) -> Option<&[u8]> {
-    if room.get(..4)? != HISTORY_MAGIC {
-        return None;
-    }
-    let length = u32::from_le_bytes(room.get(4..8)?.try_into().ok()?) as usize;
-    room.get(HISTORY_HEADER..HISTORY_HEADER.checked_add(length)?)
 }
 
 /// The name in the terminal's hold of the memory pane `pane`'s history
@@ -1477,34 +1418,7 @@ pub fn history_name(pane: usize) -> alloc::string::String {
 
 #[cfg(test)]
 mod history {
-    use super::{histories_gone, history_name, history_overlap, history_stale, read_history, write_history, HISTORY_HEADER};
-    use alloc::vec;
-
-    #[test]
-    fn the_newest_text_goes_on_from_the_older_copy_without_a_line_twice() {
-        let join = |room: &str, slot: &str| {
-            let p = history_overlap(room.as_bytes(), slot.as_bytes());
-            alloc::format!("{}{}", &room[..p], slot)
-        };
-        // Written at the same save: the slot is the room's end.
-        assert_eq!(join("a\r\nb\r\nc\r\n", "b\r\nc\r\n"), "a\r\nb\r\nc\r\n");
-        // The room older: the slot goes on past it.
-        assert_eq!(join("a\r\nb\r\nc\r\n", "b\r\nc\r\nd\r\ne"), "a\r\nb\r\nc\r\nd\r\ne");
-        assert_eq!(join("a\r\nb\r\nc", "c and more\r\nd"), "a\r\nb\r\nc and more\r\nd", "a last line that went on");
-        // Repeated lines: the longest overlap, so none is lost or doubled.
-        assert_eq!(join("y\r\ny\r\ny\r\n", "y\r\ny\r\ny\r\nz\r\n"), "y\r\ny\r\ny\r\nz\r\n");
-        assert_eq!(join("x\r\ny\r\ny\r\n", "y\r\ny\r\nz\r\n"), "x\r\ny\r\ny\r\nz\r\n");
-        // Only at a line's start: "b" inside "ab" is not the slot's "b".
-        assert_eq!(join("ab\r\n", "b\r\nc"), "ab\r\nb\r\nc");
-        // No overlap (more came than the slot holds): both, whole.
-        assert_eq!(join("a\r\nb\r\n", "x\r\ny\r\n"), "a\r\nb\r\nx\r\ny\r\n");
-        // Empty either side.
-        assert_eq!(join("", "x\r\n"), "x\r\n");
-        assert_eq!(join("a\r\n", ""), "a\r\n");
-        // A slot longer than the room, the room all in it.
-        assert_eq!(join("b\r\n", "a\r\nb\r\nc\r\n"), "b\r\na\r\nb\r\nc\r\n", "the room is not the slot's start: both");
-        assert_eq!(join("a\r\nb\r\n", "a\r\nb\r\nc\r\n"), "a\r\nb\r\nc\r\n");
-    }
+    use super::{histories_gone, history_name, history_stale};
 
     #[test]
     fn a_room_is_written_again_only_when_its_text_may_differ() {
@@ -1519,61 +1433,8 @@ mod history {
     }
 
     #[test]
-    fn a_history_comes_back_whole() {
-        let mut room = vec![0u8; 64];
-        assert_eq!(read_history(&room), None, "zeroed memory: nothing");
-        assert!(write_history(&mut room, |out| {
-            out[..5].copy_from_slice(b"hello");
-            5
-        }));
-        assert_eq!(read_history(&room), Some(&b"hello"[..]));
-        // Filled to the last byte.
-        assert!(write_history(&mut room, |out| {
-            out.fill(b'x');
-            out.len()
-        }));
-        assert_eq!(read_history(&room).map(<[u8]>::len), Some(64 - HISTORY_HEADER));
-        // Empty is a history too (a pane cleared).
-        assert!(write_history(&mut room, |_| 0));
-        assert_eq!(read_history(&room), Some(&b""[..]));
+    fn a_room_is_named_by_its_pane() {
         assert_eq!(history_name(2), "history.2");
-    }
-
-    #[test]
-    fn a_crash_while_writing_leaves_nothing() {
-        let mut room = vec![0u8; 64];
-        assert!(write_history(&mut room, |out| {
-            out[..3].copy_from_slice(b"old");
-            3
-        }));
-        // What a crash in the middle of the next write leaves: the mark
-        // already cleared.
-        let mut seen = None;
-        write_history(&mut room, |out| {
-            seen = Some(out.len());
-            0
-        });
-        assert_eq!(seen, Some(64 - HISTORY_HEADER));
-        let mut cut = room.clone();
-        assert!(!write_history(&mut cut, |_| 1000), "a length past the room is refused");
-        assert_eq!(read_history(&cut), None, "a length past the room is not written");
-        room[..4].fill(0);
-        assert_eq!(read_history(&room), None);
-    }
-
-    #[test]
-    fn what_a_crash_left_is_read_untrusted() {
-        assert_eq!(read_history(&[]), None);
-        assert_eq!(read_history(b"TPH1"), None, "no length");
-        assert_eq!(read_history(b"TPH1\x03\x00\x00\x00ab"), None, "cut short");
-        assert_eq!(read_history(b"TPH1\xff\xff\xff\xffab"), None, "a length past anything");
-        assert_eq!(read_history(b"TPH2\x02\x00\x00\x00ab"), None, "another mark");
-        assert_eq!(read_history(b"TPH1\x02\x00\x00\x00abc"), Some(&b"ab"[..]), "what follows is not read");
-        // Rooms too small to hold anything.
-        let mut small = vec![0xAAu8; HISTORY_HEADER];
-        assert!(!write_history(&mut small, |_| 0));
-        assert_eq!(&small[..4], &[0; 4]);
-        assert!(!write_history(&mut [], |_| 0));
     }
 }
 

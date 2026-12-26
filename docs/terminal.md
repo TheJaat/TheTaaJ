@@ -172,8 +172,18 @@ other panes' text through a crash is what their slots there hold (about
 90 KiB each) - and, since small-term-1 (K270), their history up to 1 MiB
 each: memory of the terminal's own left with init in its hold
 (`history.1` to `history.3`), written again when the pane had output,
-read back untrusted. The log says `window W: pane P's history came back
-from init: N bytes (its slot holds M)`.
+read back untrusted. A room holds only rows already gone into the
+history (`Grid::kept_rows`), which never change; the slot holds the
+newest rows and the screen (`Grid::kept_slot`). Both say the number of
+their first row - rows pushed into the history since the pane began,
+counted as rows (a long line's wrapped rows each count), not as lines -
+and an epoch, bumped when the history's rows change otherwise (wrapped
+again at a new width, cleared, a smaller scrollback, a reset). Put back,
+the room's rows numbered below the slot's first come first, then the
+slot (`console::join_kept`): no text compared, no line twice, one line
+break between them. A room of another epoch is not used: the slot alone.
+The log says `window W: pane P's history came back from init: N bytes
+(its slot holds M; R older rows from its room)`.
 
 ## A new width: the text wrapped again (term-19)
 

@@ -1440,9 +1440,11 @@ const _: () = assert!(abi::display::KEPT_SIZE as usize >= KEPT_GRID + KEPT_HEADE
 /// term-7's bigger grid: before, they began 16 KiB nearer; "3",
 /// k271-crash-1: the header's end holds each pane's name in the hold;
 /// "4", m8-small-1: each pane's line discipline after the header, the
-/// slots after that): cleared while they are written, so a crash in the
-/// middle leaves nothing to trust, not half.
-const KEPT_MAGIC: &[u8; 4] = b"TPN4";
+/// slots after that; "5", small-term-1: each slot's text after
+/// `console::Grid::kept_slot`'s header, its first line's number):
+/// cleared while they are written, so a crash in the middle leaves
+/// nothing to trust, not half.
+const KEPT_MAGIC: &[u8; 4] = b"TPN5";
 /// The header's last bytes (k271-crash-1): for each kept pane, in
 /// order, the number its shell is left with init under (`Shells`), four
 /// bytes little-endian; 0 for none.
@@ -1476,7 +1478,8 @@ struct Kept {
 }
 
 /// How much of a pane's history is kept with init besides its slot:
-/// `console::Grid::kept_text`'s lines, colours and styles as SGR - about
+/// `console::Grid::kept_rows` - the rows gone into the history, never
+/// the screen's, numbered, with their colours and styles as SGR - about
 /// the grid's whole history of plain text (its 960 KiB, a byte a
 /// character) and many of its coloured rows. 3 MiB for the three panes,
 /// made only as each pane is first written down.
@@ -1506,7 +1509,8 @@ struct History {
 /// (`console`'s measure `what_writing_a_full_history_down_costs`, host,
 /// release), too much for every half second of a pane's flood. The slot
 /// is still written every KEPT_EVERY; a crash between puts the slot's
-/// newer lines after the room's (`gui::terminal::history_overlap`).
+/// lines after the room's rows numbered below the slot's first
+/// (`console::join_kept`).
 const HISTORY_EVERY: u64 = 2 * abi::TICKS_PER_SECOND;
 
 impl History {
@@ -1640,28 +1644,10 @@ impl Kept {
         }
     }
 
-    /// Pane `pane`'s history as its room holds it (1 to KEPT_SLOTS), if
-    /// it reads whole (small-term-1).
-    fn history(&self, pane: usize) -> Option<&[u8]> {
-        if pane == 0 || pane > self.count() {
-            return None;
-        }
-        self.histories.get(pane - 1)?.as_ref().and_then(|history| gui::terminal::read_history(history.room))
-    }
-
-    /// The size of pane `pane`'s slot's text, for the log.
-    fn slot_len(&self, pane: usize) -> usize {
-        if pane == 0 || pane > self.count() {
-            return 0;
-        }
-        let start = KEPT_HEADER + KEPT_TYPED + (pane - 1) * self.slot_size();
-        (u32::from_le_bytes(self.store[start..start + 4].try_into().unwrap_or([0; 4])) as usize).min(self.slot_size() - 4)
-    }
-
-    /// Pane `pane`'s kept text (1 to KEPT_SLOTS), in two parts: its
-    /// history room's older lines (small-term-1; none if the room does not
-    /// read whole), then its slot's, the newest - the room's lines the
-    /// slot has too left out (`gui::terminal::history_overlap`).
+    /// Pane `pane`'s kept text (1 to KEPT_SLOTS): its history room
+    /// (small-term-1; empty without one) and its slot - as
+    /// `console::Grid::kept_rows` and `kept_slot` wrote them, read
+    /// untrusted by `console::join_kept`, which puts them together.
     fn text(&self, pane: usize) -> (&[u8], &[u8]) {
         if pane == 0 || pane > self.count() {
             return (&[], &[]);
@@ -1669,8 +1655,8 @@ impl Kept {
         let start = KEPT_HEADER + KEPT_TYPED + (pane - 1) * self.slot_size();
         let length = u32::from_le_bytes(self.store[start..start + 4].try_into().unwrap_or([0; 4])) as usize;
         let slot = &self.store[start + 4..start + 4 + length.min(self.slot_size() - 4)];
-        let room = self.history(pane).unwrap_or(&[]);
-        (&room[..gui::terminal::history_overlap(room, slot)], slot)
+        let room = self.histories.get(pane - 1).and_then(Option::as_ref).map_or(&[][..], |history| &history.room[..]);
+        (room, slot)
     }
 
     /// Every pane but the first's text, every pane's line discipline
@@ -1710,7 +1696,7 @@ impl Kept {
         for (k, pane) in panes.iter().skip(1).take(KEPT_SLOTS).enumerate() {
             let start = KEPT_HEADER + KEPT_TYPED + k * size;
             let slot = &mut self.store[start..start + size];
-            let length = pane.grid.kept_text(&mut slot[4..]);
+            let length = pane.grid.kept_slot(&mut slot[4..]);
             slot[..4].copy_from_slice(&(length as u32).to_le_bytes());
             // Its history past the slot (small-term-1): written again
             // only when its text changed or the room is another pane's
@@ -1729,8 +1715,15 @@ impl Kept {
                 history.dirty |= pane.kept_changed;
                 let now = taaj::ticks();
                 let other = history.for_pane != Some(pane.kept_id);
-                if gui::terminal::history_stale(history.dirty, history.for_pane, pane.kept_id) && (other || now >= history.written + HISTORY_EVERY) {
-                    gui::terminal::write_history(history.room, |out| pane.grid.kept_text(out));
+                // Not in the alternate screen, whose history is not shown
+                // (`kept_rows` leaves the room as it was): the main
+                // screen's rows are numbered alike after it, so the room
+                // still goes before the slot; written when it is left.
+                if other && pane.grid.alternate() {
+                    history.room[..4].fill(0);
+                    (history.for_pane, history.dirty) = (Some(pane.kept_id), true);
+                } else if !pane.grid.alternate() && gui::terminal::history_stale(history.dirty, history.for_pane, pane.kept_id) && (other || now >= history.written + HISTORY_EVERY) {
+                    pane.grid.kept_rows(history.room);
                     (history.for_pane, history.dirty, history.written) = (Some(pane.kept_id), false, now);
                 }
             }
@@ -3643,13 +3636,14 @@ fn kept_shells_back(wanted: &mut alloc::collections::VecDeque<Want>, panes: &mut
 fn put_back(panes: &mut [Pane], tabs: &mut Vec<Node>, current: &mut usize, kept: Option<&Kept>, at: usize, shell_kept: bool, window: u32) {
     let mut kept_bytes = 0;
     if let Some(kept) = kept {
-        let (older, newest) = kept.text(at);
-        kept_bytes = older.len() + newest.len();
-        if kept.history(at).is_some() {
-            println!("[term] window {window}: pane {at}'s history came back from init: {kept_bytes} bytes (its slot holds {})", kept.slot_len(at));
+        let (room, slot) = kept.text(at);
+        let grid = &mut panes[at].grid;
+        let (bytes, rows) = console::join_kept(room, slot, |piece| grid.write_all(piece, &mut |_| {}));
+        kept_bytes = bytes;
+        if rows > 0 {
+            let slot_text = slot.len().saturating_sub(console::KEPT_SLOT_HEADER);
+            println!("[term] window {window}: pane {at}'s history came back from init: {kept_bytes} bytes (its slot holds {slot_text}; {rows} older rows from its room)");
         }
-        panes[at].grid.write_all(older, &mut |_| {});
-        panes[at].grid.write_all(newest, &mut |_| {});
         if !shell_kept {
             panes[at].grid.write_all(b"\r\n[the terminal was restarted: a new shell]\r\n", &mut |_| {});
         }
