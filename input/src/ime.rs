@@ -114,6 +114,8 @@ pub enum Method {
     Telugu,
     Kannada,
     Malayalam,
+    /// Oriya (Odia), by the same spelling (k234-k232-rest-1).
+    Oriya,
 }
 
 impl Method {
@@ -130,6 +132,7 @@ impl Method {
             Method::Telugu => "telugu",
             Method::Kannada => "kannada",
             Method::Malayalam => "malayalam",
+            Method::Oriya => "oriya",
         }
     }
 
@@ -145,6 +148,7 @@ impl Method {
             Method::Telugu => Script::Telugu,
             Method::Kannada => Script::Kannada,
             Method::Malayalam => Script::Malayalam,
+            Method::Oriya => Script::Oriya,
             Method::Pinyin | Method::Hangul | Method::Kana => return None,
         })
     }
@@ -170,6 +174,7 @@ impl Method {
             b"telugu" => Some(Method::Telugu),
             b"kannada" => Some(Method::Kannada),
             b"malayalam" => Some(Method::Malayalam),
+            b"oriya" | b"odia" => Some(Method::Oriya),
             _ => None,
         }
     }
@@ -246,10 +251,34 @@ pub fn is_command(key: Key) -> bool {
 }
 
 /// One candidate: its text, and how many of the letters it stands for.
+/// The text is held, not borrowed (k234-k232-rest-1): a phrase of a
+/// sentence cut into words is several dictionary words and kana put
+/// together, which no table holds whole.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Candidate {
-    pub text: &'static str,
+    bytes: [u8; COMMIT_MAX],
+    length: u8,
     pub letters: usize,
+}
+
+impl Candidate {
+    pub const EMPTY: Candidate = Candidate { bytes: [0; COMMIT_MAX], length: 0, letters: 0 };
+
+    /// `text` (cut at the last whole character that fits COMMIT_MAX),
+    /// standing for the first `letters` letters.
+    pub fn new(text: &str, letters: usize) -> Candidate {
+        let mut length = text.len().min(COMMIT_MAX);
+        while !text.is_char_boundary(length) {
+            length -= 1;
+        }
+        let mut bytes = [0; COMMIT_MAX];
+        bytes[..length].copy_from_slice(&text.as_bytes()[..length]);
+        Candidate { bytes, length: length as u8, letters }
+    }
+
+    pub fn text(&self) -> &str {
+        core::str::from_utf8(&self.bytes[..usize::from(self.length)]).unwrap_or("")
+    }
 }
 
 /// An input method, on.
@@ -270,6 +299,45 @@ pub struct Ime {
     dictionary: Option<&'static imedict::Dictionary<'static>>,
     /// Hangul: F9 asked for the composed syllable's hanja (k234-2).
     hanja: bool,
+    /// The kana method's word dictionary (k234-k232-rest-1), once `ime`
+    /// has read it: the composition cut into phrases, each converted
+    /// with candidates (`Cut`). Without it, a word at a time as before.
+    words: Option<&'static imedict::words::Words<'static>>,
+}
+
+/// The kana composition cut into words and phrases (k234-k232-rest-1):
+/// the hiragana of the letters that make whole kana (`reading`), where
+/// each kana ends - in letters and in the reading's bytes (`stops`) -
+/// and the cheapest row of words over it (`imedict::words`), grouped
+/// into phrases.
+struct Cut {
+    reading: alloc::string::String,
+    stops: alloc::vec::Vec<(usize, usize)>,
+    pieces: alloc::vec::Vec<imedict::words::Piece<'static>>,
+    phrases: alloc::vec::Vec<core::ops::Range<usize>>,
+}
+
+impl Cut {
+    /// How many letters spell the reading up to byte `end` (a stop).
+    fn letters_at(&self, end: usize) -> usize {
+        self.stops.iter().find(|&&(_, byte)| byte == end).map_or(0, |&(letters, _)| letters)
+    }
+
+    /// The pieces `range` written: each word's surface, a kana no word
+    /// covers as typed.
+    fn text(&self, range: core::ops::Range<usize>) -> alloc::string::String {
+        self.pieces[range].iter().map(|p| p.word.map_or(&self.reading[p.start..p.end], |w| w.surface)).collect()
+    }
+
+    /// How many letters the converted reading takes.
+    fn letters(&self) -> usize {
+        self.stops.last().map_or(0, |&(letters, _)| letters)
+    }
+}
+
+/// Hiragana as katakana (a phrase's katakana candidate).
+fn katakana(hiragana: &str) -> alloc::string::String {
+    hiragana.chars().map(|c| if ('\u{3041}'..='\u{3096}').contains(&c) { char::from_u32(c as u32 + 0x60).unwrap_or(c) } else { c }).collect()
 }
 
 /// The key that asks for the hanja of the syllable being composed
@@ -279,7 +347,121 @@ pub const HANJA: Key = Key::Function(9);
 
 impl Ime {
     pub fn new(method: Method) -> Ime {
-        Ime { method, letters: [0; LETTERS_MAX], count: 0, page: 0, committed: [0; COMMIT_MAX], committed_len: 0, preview: [0; COMMIT_MAX], preview_len: 0, dictionary: None, hanja: false }
+        Ime { method, letters: [0; LETTERS_MAX], count: 0, page: 0, committed: [0; COMMIT_MAX], committed_len: 0, preview: [0; COMMIT_MAX], preview_len: 0, dictionary: None, hanja: false, words: None }
+    }
+
+    /// The kana method's word dictionary, read by `ime` from the disk
+    /// when first needed (k234-k232-rest-1).
+    pub fn set_words(&mut self, words: &'static imedict::words::Words<'static>) {
+        self.words = Some(words);
+    }
+
+    /// Whether the word dictionary has been given.
+    pub fn has_words(&self) -> bool {
+        self.words.is_some()
+    }
+
+    /// Kana with the word dictionary: the composition cut into words
+    /// (`Cut`), or None - no dictionary, another method, or not one whole
+    /// kana composed yet.
+    fn cut(&self) -> Option<Cut> {
+        let words = self.words.filter(|_| self.method == Method::Kana)?;
+        let letters = self.composition();
+        let mut whole = [0u8; COMMIT_MAX];
+        let whole_length = crate::kana::kana(letters, true, false, &mut whole);
+        // The stops: where the kana of the first p letters is the whole's
+        // beginning and has no Latin letter left ("kan|a" is not one:
+        // かん is not かな's beginning; "kit|te" leaves a t).
+        let mut stops = alloc::vec![(0usize, 0usize)];
+        for part in 1..=self.count {
+            let mut first = [0u8; COMMIT_MAX];
+            let first_length = crate::kana::kana(&letters[..part], true, false, &mut first);
+            let clean = first_length <= whole_length && whole[..first_length] == first[..first_length] && !first[..first_length].iter().any(u8::is_ascii_alphabetic);
+            let rest_whole = if part == self.count {
+                first_length == whole_length
+            } else {
+                let mut rest = [0u8; COMMIT_MAX];
+                let rest_length = crate::kana::kana(&letters[part..], true, false, &mut rest);
+                first_length + rest_length == whole_length && whole[first_length..whole_length] == rest[..rest_length]
+            };
+            if clean && rest_whole && first_length > stops.last().map_or(0, |s| s.1) {
+                stops.push((part, first_length));
+            }
+        }
+        let end = stops.last()?.1;
+        if end == 0 {
+            return None;
+        }
+        let reading = alloc::string::String::from(core::str::from_utf8(&whole[..end]).ok()?);
+        let bytes: alloc::vec::Vec<usize> = stops.iter().map(|s| s.1).collect();
+        // ime-6's everyday words preferred: にほん is 日本.
+        let everyday = |reading: &str, surface: &str| {
+            let mut found = [""; PAGE];
+            let n = crate::kanji::words(reading, &mut found);
+            found[..n].contains(&surface)
+        };
+        let pieces = words.cut_preferring(&reading, &bytes, &everyday);
+        let phrases = imedict::words::phrases(&pieces);
+        Some(Cut { reading, stops, pieces, phrases })
+    }
+
+    /// Kana with the word dictionary: the whole composition converted,
+    /// its phrases' best words then the kana of letters not yet whole
+    /// kana; and the first phrase's length in bytes (for the window to
+    /// mark it). None without the dictionary or with nothing to convert.
+    pub fn conversion(&self) -> Option<(alloc::string::String, usize)> {
+        let cut = self.cut()?;
+        let first = cut.phrases.first()?.clone();
+        let mut text = cut.text(first.clone());
+        let first_length = text.len();
+        text.push_str(&cut.text(first.end..cut.pieces.len()));
+        let mut rest = [0u8; COMMIT_MAX];
+        let n = crate::kana::kana(&self.composition()[cut.letters()..], true, false, &mut rest);
+        text.push_str(core::str::from_utf8(&rest[..n]).unwrap_or(""));
+        Some((text, first_length))
+    }
+
+    /// The candidates of the first phrase of a cut: its best words, then
+    /// the head word's other spellings (the dictionary's, ime-6's and
+    /// Unihan's single kanji) with the same words after it, then the
+    /// phrase in hiragana and in katakana - each standing for the
+    /// phrase's letters.
+    fn phrase_candidates(&self, cut: &Cut, out: &mut [Candidate; CANDIDATES_MAX]) -> usize {
+        let Some(phrase) = cut.phrases.first().cloned() else { return 0 };
+        let letters = cut.letters_at(cut.pieces[phrase.end - 1].end);
+        let head = cut.pieces[phrase.start];
+        let head_reading = &cut.reading[head.start..head.end];
+        let tail = cut.text(phrase.start + 1..phrase.end);
+        let mut n = 0;
+        let mut push = |text: &str| {
+            let candidate = Candidate::new(text, letters);
+            if n < CANDIDATES_MAX && !out[..n].contains(&candidate) {
+                out[n] = candidate;
+                n += 1;
+            }
+        };
+        let mut with_tail = |head: &str| {
+            let mut text = alloc::string::String::from(head);
+            text.push_str(&tail);
+            push(&text);
+        };
+        with_tail(&cut.text(phrase.start..phrase.start + 1));
+        for word in self.words.into_iter().flat_map(|w| w.get(head_reading)) {
+            with_tail(word.surface);
+        }
+        let mut kanji_words = [""; PAGE];
+        let found = crate::kanji::words(head_reading, &mut kanji_words);
+        for word in &kanji_words[..found] {
+            with_tail(word);
+        }
+        let single = self.dictionary.and_then(|d| d.section(imedict::KANA)).and_then(|s| s.get(head_reading)).unwrap_or("");
+        for (at, c) in single.char_indices() {
+            with_tail(&single[at..at + c.len_utf8()]);
+        }
+        let kana = &cut.reading[head.start..cut.pieces[phrase.end - 1].end];
+        push(kana);
+        push(&katakana(kana));
+        n
     }
 
     /// The big dictionary, read by `ime` from the disk when first
@@ -348,6 +530,16 @@ impl Ime {
             // at a time, left to right, as pinyin's syllables are - the
             // first step of phrase conversion, without a segmenter.
             Method::Kana => {
+                // With the word dictionary (k234-k232-rest-1): the
+                // composition cut into phrases, and the first phrase's
+                // candidates - 1 commits it, the rest stays composed and
+                // is cut again.
+                if let Some(cut) = self.cut() {
+                    let n = self.phrase_candidates(&cut, out);
+                    if n > 0 {
+                        return n;
+                    }
+                }
                 let letters = self.composition();
                 let n = self.kana_words(letters, self.count, out, 0);
                 if n > 0 {
@@ -385,7 +577,8 @@ impl Ime {
             | Method::Tamil
             | Method::Telugu
             | Method::Kannada
-            | Method::Malayalam => return 0,
+            | Method::Malayalam
+            | Method::Oriya => return 0,
         }
         let letters = self.composition();
         let mut n = 0;
@@ -397,12 +590,12 @@ impl Ime {
         };
         for &(spelled, phrase) in PHRASES {
             if spelled == letters {
-                push(Candidate { text: phrase, letters: letters.len() });
+                push(Candidate::new(phrase, letters.len()));
             }
         }
         if let Some(&(syllable, chars)) = SYLLABLES.iter().filter(|(s, _)| letters.starts_with(s)).max_by_key(|(s, _)| s.len()) {
             for (at, c) in chars.char_indices() {
-                push(Candidate { text: &chars[at..at + c.len_utf8()], letters: syllable.len() });
+                push(Candidate::new(&chars[at..at + c.len_utf8()], syllable.len()));
             }
         }
         // The dictionary's characters (k234-2): of the longest syllable
@@ -411,7 +604,7 @@ impl Ime {
         let more = self.dictionary.and_then(|d| d.section(imedict::PINYIN)).and_then(|s| s.longest_prefix(letters));
         if let Some((length, chars)) = more {
             for (at, c) in chars.char_indices() {
-                push(Candidate { text: &chars[at..at + c.len_utf8()], letters: length });
+                push(Candidate::new(&chars[at..at + c.len_utf8()], length));
             }
         }
         n
@@ -429,7 +622,7 @@ impl Ime {
         let found = crate::kanji::words(reading, &mut words);
         let mut n = n;
         for word in &words[..found] {
-            let candidate = Candidate { text: word, letters };
+            let candidate = Candidate::new(word, letters);
             if n < CANDIDATES_MAX && !out[..n].contains(&candidate) {
                 out[n] = candidate;
                 n += 1;
@@ -539,7 +732,8 @@ impl Ime {
             // a full stop.
             // Bengali and Punjabi too end theirs in the danda (U+0964 is
             // every Indic script's); the Dravidian scripts, as Gujarati.
-            Key::Char('.') if matches!(self.method, Method::Devanagari | Method::Bengali | Method::Gurmukhi) => self.commit_indic("\u{0964}"),
+            // Oriya's too end in the danda (k234-k232-rest-1).
+            Key::Char('.') if matches!(self.method, Method::Devanagari | Method::Bengali | Method::Gurmukhi | Method::Oriya) => self.commit_indic("\u{0964}"),
             Key::Char('.') => self.commit_indic("."),
             Key::Enter => {
                 let (letters, count) = (self.letters, self.count);
@@ -658,7 +852,21 @@ impl Ime {
                 // the rest kept, so a long sentence loses no letter (a
                 // Japanese sentence has no spaces to commit at).
                 let mut outcome = Outcome::Shown;
-                if self.count == LETTERS_MAX {
+                // With the word dictionary (k234-k232-rest-1): the first
+                // phrase's best words committed, when there is more than
+                // one phrase - a sentence typed on is converted a phrase
+                // at a time, as it goes.
+                let first_phrase = if self.count == LETTERS_MAX {
+                    self.cut().filter(|cut| cut.phrases.len() > 1).map(|cut| {
+                        let phrase = cut.phrases[0].clone();
+                        (cut.text(phrase.clone()), cut.letters_at(cut.pieces[phrase.end - 1].end))
+                    })
+                } else {
+                    None
+                };
+                if let Some((text, letters)) = first_phrase {
+                    outcome = self.commit(text.as_bytes(), letters);
+                } else if self.count == LETTERS_MAX {
                     let letters = self.letters;
                     let whole = letters[..self.count].iter().rposition(|l| b"aiueoAIUEO-".contains(l)).map_or(self.count, |at| at + 1);
                     let mut text = [0u8; COMMIT_MAX];
@@ -678,9 +886,19 @@ impl Ime {
                 None => Outcome::Pass,
             },
             _ if self.count == 0 => Outcome::Pass,
-            // Space or Enter: the kana (a dictionary would offer kanji
-            // here - a later step).
-            Key::Char(' ') | Key::Enter => self.commit_kana(false, ""),
+            // Space: with the word dictionary (k234-k232-rest-1), the
+            // whole composition converted, phrase by phrase - the best
+            // words, the kana of letters not yet whole; without it, the
+            // kana.
+            Key::Char(' ') => match self.conversion() {
+                Some((text, _)) => {
+                    let count = self.count;
+                    self.commit(text.as_bytes(), count)
+                }
+                None => self.commit_kana(false, ""),
+            },
+            // Enter: the kana as typed.
+            Key::Enter => self.commit_kana(false, ""),
             // Ctrl+K or F7 (Windows' IME key for it): the composition in
             // katakana. Only while composing - with nothing typed both
             // passed above, so Ctrl+K still reaches the shell (kill to the
@@ -763,7 +981,7 @@ impl Ime {
         let mut all = [EMPTY; CANDIDATES_MAX];
         let count = self.candidates(&mut all);
         match all[..count].get(n) {
-            Some(c) => self.commit(c.text.as_bytes(), c.letters),
+            Some(c) => self.commit(c.text().as_bytes(), c.letters),
             None if n == 0 => {
                 let (letters, count) = (self.letters, self.count);
                 self.commit(&letters[..count], count)
@@ -838,7 +1056,7 @@ impl Ime {
 pub const NEXT_METHOD: Key = Key::Function(8);
 
 /// The most methods one `ime` holds: every one there is.
-pub const METHODS_MAX: usize = 11;
+pub const METHODS_MAX: usize = 12;
 
 /// The methods a running `ime` holds, in the order F8 turns through
 /// them, and the one in use (ime-5). `ime hangul kana &`: Korean first,
@@ -891,13 +1109,13 @@ impl Methods {
     }
 }
 
-const EMPTY: Candidate = Candidate { text: "", letters: 0 };
+const EMPTY: Candidate = Candidate::EMPTY;
 
 /// `characters`' characters added to `out` after its first `n`, each
 /// standing for `letters` letters, none twice: how many there are then.
 fn add_characters(out: &mut [Candidate; CANDIDATES_MAX], mut n: usize, characters: &'static str, letters: usize) -> usize {
     for (at, c) in characters.char_indices() {
-        let candidate = Candidate { text: &characters[at..at + c.len_utf8()], letters };
+        let candidate = Candidate::new(&characters[at..at + c.len_utf8()], letters);
         if n < CANDIDATES_MAX && !out[..n].contains(&candidate) {
             out[n] = candidate;
             n += 1;
@@ -928,8 +1146,10 @@ pub fn gujarati(latin: &str, out: &mut [u8]) -> usize {
 /// fixed distance (`offset`) - except where a script has no such letter
 /// or writes the sound otherwise, which `instead` says; and some have
 /// spellings and rules of their own (`own`, `dravidian`, and Tamil's,
-/// Bengali's and Gurmukhi's in `transliterate`). Oriya is left: its v
-/// and w are written two ways today (ବ, ୱ), a choice for its readers.
+/// Bengali's and Gurmukhi's in `transliterate`). Oriya (k234-k232-rest-1)
+/// writes v ବ and w ୱ: Odia reads Sanskrit's va as ba and writes it ବ
+/// (ବିଦ୍ୟା "vidyA"), and keeps ୱ for the w of other languages' words
+/// (ୱେବ "web"); ଵ (U+0B35), Devanagari's va moved, is not used.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Script {
     Devanagari,
@@ -940,6 +1160,7 @@ pub enum Script {
     Telugu,
     Kannada,
     Malayalam,
+    Oriya,
 }
 
 impl Script {
@@ -954,6 +1175,7 @@ impl Script {
             Script::Telugu => 0x0C00 - 0x0900,
             Script::Kannada => 0x0C80 - 0x0900,
             Script::Malayalam => 0x0D00 - 0x0900,
+            Script::Oriya => 0x0B00 - 0x0900,
         }
     }
 
@@ -1018,6 +1240,9 @@ impl Script {
             // Malayalam has no nukta: U+0D3C, where it would land, is the
             // circular virama.
             Script::Malayalam => &[('\u{093C}', "")],
+            // Oriya (k234-k232-rest-1): va is ବ (above). Every other
+            // letter the tables make is Devanagari's moved.
+            Script::Oriya => &[('व', "ବ")],
         }
     }
 
@@ -1035,6 +1260,14 @@ impl Script {
         ];
         match self {
             Script::Devanagari | Script::Gujarati | Script::Bengali | Script::Gurmukhi => &[],
+            // Oriya: w is ୱ (above), not moved (outside Devanagari's
+            // block, `put` writes it as it is); R and Rh the flapped ଡ଼
+            // ଢ଼ (ଓଡ଼ିଆ "oRiA"), ITRANS's spelling of ड़ ढ़, left
+            // decomposed (ଡ + ଼) as U+0B5C and U+0B5D are composition
+            // exclusions.
+            // Y: ଯ where y would be ୟ - after the first letter, as in
+            // ସୂର୍ଯ୍ୟ "sUrYya", କାର୍ଯ୍ୟ "kArYya", ଶଯ୍ୟା "shaYyA".
+            Script::Oriya => &[("w", Sound::Consonant("ୱ")), ("R", Sound::Consonant("ड\u{093C}")), ("Rh", Sound::Consonant("ढ\u{093C}")), ("Y", Sound::Consonant("ଯ"))],
             Script::Telugu | Script::Kannada => DRAVIDIAN,
             // Tamil and Malayalam: zh ऴ (ழ ഴ - "tamizh", "malayALam"'s
             // neighbour "kozhikkODu").
@@ -1118,7 +1351,8 @@ fn sound_at(script: Script, rest: &str) -> Option<(usize, Sound)> {
 ///   (the dental's own nasal: பந்து), ன elsewhere (பொன்னியின், செல்வன்) -
 ///   Tamil's two n's as Tamil typists' phonetic methods tell them.
 /// - **Bengali:** y after a vowel is য় (য়ে, আমায়), after a consonant
-///   or alone য (ব্যাংক, যোগ).
+///   or alone য (ব্যাংক, যোগ). **Oriya** (k234-k232-rest-1): ଯ first in
+///   a word, ୟ after a vowel and in the ya-phala (ବିଜୟ, ବିଦ୍ୟା).
 /// - **Gurmukhi:** consonants stand side by side (ਗੁਰਮੁਖੀ); only ਰ and
 ///   ਹ are joined under the one before (ਪ੍ਰ, the two "pairin" letters
 ///   Punjabi writes today); a doubled consonant is the addak ੱ before
@@ -1198,6 +1432,12 @@ pub fn transliterate(script: Script, latin: &str, out: &mut [u8]) -> usize {
                     (Script::Tamil, "न") if before.is_some() && !matches!(next, Some(Sound::Consonant("त" | "थ" | "द" | "ध"))) => "ऩ",
                     // Bengali's y after a vowel: য় (য and the nukta).
                     (Script::Bengali, "य") if matches!(before, Some(Sound::Vowel(..))) => "य\u{093C}",
+                    // Oriya's: ଯ first in a word only (ଯୋଗ "yoga" - Odia
+                    // reads it ja); ୟ, U+0B5F, a letter of its own with
+                    // no decomposition, after a vowel (ବିଜୟ "bijaya") and
+                    // after a consonant: Odia's ya-phala is virama and
+                    // ୟ (ବିଦ୍ୟା), which the disk's font forms below.
+                    (Script::Oriya, "य") if before.is_some() => "ୟ",
                     _ => letter,
                 };
                 if after_consonant && (script != Script::Gurmukhi || matches!(letter, "र" | "ह")) {
@@ -1492,9 +1732,9 @@ mod tests {
         last
     }
 
-    fn shown(ime: &Ime) -> Vec<&'static str> {
+    fn shown(ime: &Ime) -> Vec<std::string::String> {
         let mut out = [EMPTY; CANDIDATES_MAX];
-        ime.shown(&mut out).iter().map(|c| c.text).collect()
+        ime.shown(&mut out).iter().map(|c| c.text().into()).collect()
     }
 
     #[test]
@@ -2035,6 +2275,50 @@ mod tests {
         assert_eq!(devanagari_of("zh"), "ज़्ह");
     }
 
+    /// Oriya (k234-k232-rest-1): the shaping reference's Odia words
+    /// (`ttf/tests/shaping.txt`), and the script's own: v ବ and w ୱ, the
+    /// flapped R Rh, y two ways, the inherent a kept at the end.
+    #[test]
+    fn oriya_by_itrans_spelling() {
+        let o = |latin: &str| written(Script::Oriya, latin);
+        assert_eq!(o("oRiA"), "ଓଡ଼ିଆ");
+        assert_eq!(o("oRiA"), "\u{0B13}\u{0B21}\u{0B3C}\u{0B3F}\u{0B06}", "the nukta decomposed, as the reference spells it");
+        assert_eq!(o("ki"), "କି");
+        assert_eq!(o("rka"), "ର୍କ");
+        assert_eq!(o("ksha"), "କ୍ଷ");
+        assert_eq!(o("x"), "କ୍ଷ");
+        assert_eq!(o("ko"), "କୋ");
+        assert_eq!(o("bhAShA"), "ଭାଷା");
+        assert_eq!(o("prema"), "ପ୍ରେମ");
+        assert_eq!(o("kta"), "କ୍ତ");
+        assert_eq!(o("shrI"), "ଶ୍ରୀ");
+        // v is ବ as b is; w is ୱ; never ଵ.
+        assert_eq!(o("vidyA"), "ବିଦ୍ୟା");
+        assert_eq!(o("bidyA"), "ବିଦ୍ୟା");
+        assert_eq!(o("weba"), "ୱେବ");
+        // y: ଯ first, ୟ after a vowel and after a consonant (the
+        // ya-phala, virama and ୟ).
+        assert_eq!(o("bijaya"), "ବିଜୟ");
+        assert_eq!(o("yoga"), "ଯୋଗ");
+        // Y: ଯ after the first letter too (review of k234-k232-rest-1).
+        assert_eq!(o("sUrYya"), "ସୂର୍ଯ୍ୟ");
+        assert_eq!(o("kArYya"), "କାର୍ଯ୍ୟ");
+        assert_eq!(o("shaYyA"), "ଶଯ୍ୟା");
+        assert_eq!(o("sUrYya"), "\u{0B38}\u{0B42}\u{0B30}\u{0B4D}\u{0B2F}\u{0B4D}\u{0B5F}");
+        assert_eq!(o("Yoga"), "ଯୋଗ");
+        assert_eq!(o("Rhaka"), "ଢ଼କ");
+        // Not Dravidian: the last consonant keeps its a, no virama.
+        assert_eq!(o("bhArata"), "ଭାରତ");
+        assert_eq!(o("bhArat"), "ଭାରତ");
+        assert!(!Script::Oriya.dravidian());
+        // ITRANS's common letters land in the block: L ଳ, NG ଙ, JN ଞ,
+        // M ଂ, H ଃ, RRi ଋ, f the nukta's ଫ଼.
+        assert_eq!(o("LaNGaJNa"), "ଳଙଞ");
+        assert_eq!(o("aMaH"), "ଅଂଅଃ");
+        assert_eq!(o("RRikRRi"), "ଋକୃ");
+        assert_eq!(o("fa"), "ଫ଼");
+    }
+
     fn devanagari_of(latin: &str) -> std::string::String {
         written(Script::Devanagari, latin)
     }
@@ -2091,12 +2375,25 @@ mod tests {
                 ],
             ),
             (Script::Malayalam, 0xD00, &[0xD0D, 0xD11, 0xD45, 0xD49, 0xD50, 0xD51, 0xD52, 0xD53, 0xD64, 0xD65]),
+            (
+                Script::Oriya,
+                0xB00,
+                &[
+                    0xB00, 0xB04, 0xB0D, 0xB0E, 0xB11, 0xB12, 0xB29, 0xB31, 0xB34, 0xB3A, 0xB3B, 0xB45, 0xB46, 0xB49, 0xB4A, 0xB4E, 0xB4F, 0xB50, 0xB51, 0xB52, 0xB53, 0xB54, 0xB58,
+                    0xB59, 0xB5A, 0xB5B, 0xB5E, 0xB64, 0xB65, 0xB78, 0xB79, 0xB7A, 0xB7B, 0xB7C, 0xB7D, 0xB7E, 0xB7F,
+                ],
+            ),
         ];
         let letters: std::vec::Vec<char> = ('a'..='z').chain('A'..='Z').collect();
         for &(script, start, unassigned) in SCRIPTS {
             // Malayalam's U+0D3C is assigned, but as the circular virama,
-            // not a nukta: no rule may make it.
-            let never: &[u32] = if script == Script::Malayalam { &[0xD3C] } else { &[] };
+            // not a nukta: no rule may make it. Oriya's U+0B35 (va) is
+            // assigned but not written (`Script`'s doc).
+            let never: &[u32] = match script {
+                Script::Malayalam => &[0xD3C],
+                Script::Oriya => &[0xB35],
+                _ => &[],
+            };
             // Every one or two letters, and every spelling of the tables
             // (the three-letter ones: chh, shh, ksh, RRi).
             let mut spellings = std::vec::Vec::new();
@@ -2131,6 +2428,8 @@ mod tests {
             (b"telugu", Method::Telugu, "."),
             (b"kannada", Method::Kannada, "."),
             (b"malayalam", Method::Malayalam, "."),
+            (b"oriya", Method::Oriya, "।"),
+            (b"odia", Method::Oriya, "।"),
         ] {
             assert_eq!(Method::from_name(name), Some(method));
             assert_eq!(Method::from_name(method.name().as_bytes()), Some(method));
@@ -2275,6 +2574,7 @@ mod tests {
             b"telugu",
             b"kannada",
             b"malayalam",
+            b"odia",
         ])
         .unwrap();
         assert_eq!(every.all().len(), METHODS_MAX);
@@ -2291,7 +2591,8 @@ mod tests {
                 Method::Tamil,
                 Method::Telugu,
                 Method::Kannada,
-                Method::Malayalam
+                Method::Malayalam,
+                Method::Oriya
             ]
         );
     }
@@ -2361,7 +2662,7 @@ mod tests {
         let mut ime = Ime::new(Method::Kana);
         let _ = typed(&mut ime, "nihon");
         let mut out = [EMPTY; CANDIDATES_MAX];
-        let shown: Vec<&str> = ime.shown(&mut out).iter().map(|c| c.text).collect();
+        let shown: Vec<&str> = ime.shown(&mut out).iter().map(|c| c.text()).collect();
         assert_eq!(shown, ["日本"], "only the dictionary's word - not pinyin's 你 for its \"ni\"");
         assert_eq!(ime.key(Key::Char('1')), Outcome::Commit { composing: false });
         assert_eq!(ime.committed(), "日本".as_bytes());
@@ -2396,7 +2697,7 @@ mod tests {
         let mut ime = Ime::new(Method::Kana);
         let _ = typed(&mut ime, "watashiha");
         let mut out = [EMPTY; CANDIDATES_MAX];
-        let shown: Vec<(&str, usize)> = ime.shown(&mut out).iter().map(|c| (c.text, c.letters)).collect();
+        let shown: Vec<(&str, usize)> = ime.shown(&mut out).iter().map(|c| (c.text(), c.letters)).collect();
         assert_eq!(shown, [("私", 7)]);
         assert_eq!(ime.key(Key::Char('1')), Outcome::Commit { composing: true });
         assert_eq!(ime.committed(), "私".as_bytes());
@@ -2406,7 +2707,7 @@ mod tests {
         // Two words in a row: 日本 then 人 (the longest first part with
         // a word is "nihon"; "nihonjinno" as a whole is none).
         let _ = typed(&mut ime, "nihonnohito");
-        let shown: Vec<&str> = ime.shown(&mut out).iter().map(|c| c.text).collect();
+        let shown: Vec<&str> = ime.shown(&mut out).iter().map(|c| c.text()).collect();
         assert_eq!(shown, ["日本"]);
         assert_eq!(ime.key(Key::Char('1')), Outcome::Commit { composing: true });
         assert_eq!(ime.composition(), "nohito");
@@ -2418,8 +2719,8 @@ mod tests {
             for c in ime.shown(&mut out) {
                 let mut first = [0u8; COMMIT_MAX];
                 let n = crate::kana::kana(&letters[..c.letters], true, false, &mut first);
-                assert!(!first[..n].is_ascii(), "{letters}: {} for {:?}", c.text, &letters[..c.letters]);
-                assert!(!first[..n].iter().any(u8::is_ascii_alphabetic), "{letters}: {} for {:?}", c.text, &letters[..c.letters]);
+                assert!(!first[..n].is_ascii(), "{letters}: {} for {:?}", c.text(), &letters[..c.letters]);
+                assert!(!first[..n].iter().any(u8::is_ascii_alphabetic), "{letters}: {} for {:?}", c.text(), &letters[..c.letters]);
             }
         }
         let mut ime = Ime::new(Method::Kana);
@@ -2428,7 +2729,7 @@ mod tests {
         assert_eq!(ime.key(Key::Escape), Outcome::Closed);
         // A whole word still offers only itself (ime-6's lists unchanged).
         let _ = typed(&mut ime, "nihon");
-        let shown: Vec<&str> = ime.shown(&mut out).iter().map(|c| c.text).collect();
+        let shown: Vec<&str> = ime.shown(&mut out).iter().map(|c| c.text()).collect();
         assert_eq!(shown, ["日本"]);
     }
 
@@ -2445,7 +2746,7 @@ mod tests {
         let mut ime = Ime::new(Method::Pinyin);
         let _ = typed(&mut ime, "nan");
         let mut out = [EMPTY; CANDIDATES_MAX];
-        assert_eq!(ime.shown(&mut out)[0].text, "南");
+        assert_eq!(ime.shown(&mut out)[0].text(), "南");
     }
 
     /// A small dictionary, as `ime` gives one (k234-2).
@@ -2517,7 +2818,7 @@ mod tests {
         let n = ime.candidates(&mut all);
         assert!(n == 0, "committed: nothing composed");
         let committed = core::str::from_utf8(ime.committed()).unwrap();
-        assert!(!first.contains(&committed), "{committed} was on the first page");
+        assert!(!first.iter().any(|c| c == committed), "{committed} was on the first page");
         typed(&mut ime, "naka");
         ime.key(Key::PageDown);
         ime.key(Key::PageUp);
@@ -2557,5 +2858,164 @@ mod tests {
         ime.set_dictionary(dictionary());
         typed(&mut ime, "gks");
         assert_eq!(ime.key(HANJA), Outcome::CommitAndPass);
+    }
+
+    /// The real word dictionary (k234-k232-rest-1), read once.
+    fn ipadic() -> &'static imedict::words::Words<'static> {
+        static TEXT: std::sync::OnceLock<std::string::String> = std::sync::OnceLock::new();
+        static WORDS: std::sync::OnceLock<imedict::words::Words<'static>> = std::sync::OnceLock::new();
+        let text = TEXT.get_or_init(|| {
+            // Made by `make ipadic-words` (tools/ipadic.sh), not kept in
+            // the repository; IMEWORDS names another copy.
+            let path = std::env::var("IMEWORDS").unwrap_or_else(|_| std::string::String::from(concat!(env!("CARGO_MANIFEST_DIR"), "/../build/ipadic.imewords")));
+            std::fs::read_to_string(&path).unwrap_or_else(|error| panic!("{path}: {error} - run `make ipadic-words` first"))
+        });
+        WORDS.get_or_init(|| imedict::words::Words::parse(text).unwrap())
+    }
+
+    fn kana_with_words() -> Ime {
+        let mut ime = Ime::new(Method::Kana);
+        ime.set_dictionary(dictionary());
+        ime.set_words(ipadic());
+        assert!(ime.has_words());
+        ime
+    }
+
+    #[test]
+    fn kana_converts_a_sentence_phrase_by_phrase() {
+        let mut ime = kana_with_words();
+        typed(&mut ime, "watashihagakkouniikimasu");
+        // The sentence cut into three phrases; the first marked.
+        let (text, first) = ime.conversion().unwrap();
+        assert_eq!((text.as_str(), &text[..first]), ("私は学校に行きます", "私は"));
+        // The first phrase's candidates: its best words, other spellings
+        // of 私 with は, then kana and katakana - each for "watashiha".
+        let mut out = [EMPTY; CANDIDATES_MAX];
+        let n = ime.candidates(&mut out);
+        let all: Vec<(&str, usize)> = out[..n].iter().map(|c| (c.text(), c.letters)).collect();
+        assert_eq!(all[0], ("私は", 9));
+        assert!(all.contains(&("わたしは", 9)) && all.contains(&("ワタシハ", 9)) && all.contains(&("渡しは", 9)), "{all:?}");
+        assert!(all.iter().all(|&(_, letters)| letters == 9));
+        // 1 commits the phrase; the rest is cut again.
+        assert_eq!(ime.key(Key::Char('1')), Outcome::Commit { composing: true });
+        assert_eq!(core::str::from_utf8(ime.committed()).unwrap(), "私は");
+        assert_eq!(ime.composition(), "gakkouniikimasu");
+        assert_eq!(shown(&ime)[0], "学校に");
+        // Space commits all that is left, converted.
+        assert_eq!(ime.key(Key::Char(' ')), Outcome::Commit { composing: false });
+        assert_eq!(core::str::from_utf8(ime.committed()).unwrap(), "学校に行きます");
+        // Enter is the kana as typed.
+        typed(&mut ime, "nihongo");
+        assert_eq!(ime.key(Key::Enter), Outcome::Commit { composing: false });
+        assert_eq!(core::str::from_utf8(ime.committed()).unwrap(), "にほんご");
+    }
+
+    #[test]
+    fn kana_converts_only_whole_kana_and_keeps_the_rest() {
+        let mut ime = kana_with_words();
+        // "k" is not a kana yet: the conversion stops before it, and
+        // space writes it as typed.
+        typed(&mut ime, "mizuwok");
+        assert_eq!(ime.conversion().unwrap().0, "水をk");
+        let mut out = [EMPTY; CANDIDATES_MAX];
+        let n = ime.candidates(&mut out);
+        assert_eq!((out[0].text(), out[0].letters), ("水を", 6));
+        assert!(out[..n].iter().all(|c| c.letters == 6));
+        ime.key(Key::Escape);
+        // A last n is ん once committed, as without the dictionary.
+        typed(&mut ime, "hon");
+        assert_eq!(ime.conversion().unwrap().0, "本");
+        // One letter that is no kana: nothing to convert.
+        ime.key(Key::Escape);
+        typed(&mut ime, "k");
+        assert_eq!(ime.conversion(), None);
+        assert_eq!(ime.candidate_count(), 0);
+    }
+
+    #[test]
+    fn a_long_sentence_commits_its_first_phrase_when_full() {
+        let mut ime = kana_with_words();
+        // 24 letters fill the composition; the 25th commits the first
+        // phrase, converted, and keeps the rest.
+        typed(&mut ime, "watashihagakkouniikimasu");
+        assert_eq!(ime.composition().len(), LETTERS_MAX);
+        assert_eq!(ime.key(Key::Char('y')), Outcome::Commit { composing: true });
+        assert_eq!(core::str::from_utf8(ime.committed()).unwrap(), "私は");
+        assert_eq!(ime.composition(), "gakkouniikimasuy");
+    }
+
+    #[test]
+    fn kana_sentences_convert_as_written() {
+        // Sentences the cut gets right (the journal lists those it does
+        // not: 今日 read as 教, して居ます's 鋳).
+        for (latin, written) in [
+            ("watashihagakkouniikimasu", "私は学校に行きます"),
+            ("ashitatomodachitoeigawomimasu", "明日友達と映画を見ます"),
+            ("konohonhatotemoomoshiroi", "この本はとても面白い"),
+            ("densyagaekinitsuita", "電車が駅に付いた"),
+            ("mizuwonomitai", "水を飲みたい"),
+            ("ko-hi-wokudasai", "コーヒーをください"),
+            ("nihongowobenkyou", "日本語を勉強"),
+        ] {
+            let mut ime = kana_with_words();
+            let mut committed = std::string::String::new();
+            for c in latin.chars() {
+                if let Outcome::Commit { .. } = ime.key(Key::Char(c)) {
+                    committed.push_str(core::str::from_utf8(ime.committed()).unwrap());
+                }
+            }
+            ime.key(Key::Char(' '));
+            committed.push_str(core::str::from_utf8(ime.committed()).unwrap());
+            assert_eq!(committed, written, "{latin}");
+        }
+    }
+
+    #[test]
+    fn without_the_word_dictionary_kana_is_as_before() {
+        let mut ime = Ime::new(Method::Kana);
+        ime.set_dictionary(dictionary());
+        typed(&mut ime, "watashiha");
+        assert_eq!(ime.conversion(), None);
+        assert_eq!(ime.key(Key::Char(' ')), Outcome::Commit { composing: false });
+        assert_eq!(core::str::from_utf8(ime.committed()).unwrap(), "わたしは");
+        // And the other methods never cut: pinyin with the words given.
+        let mut pinyin = Ime::new(Method::Pinyin);
+        pinyin.set_words(ipadic());
+        typed(&mut pinyin, "nihao");
+        assert_eq!(pinyin.conversion(), None);
+        assert_eq!(shown(&pinyin)[0], "你好");
+    }
+
+    fn step(ime: &mut Ime, letters: &str, key: Key) -> std::string::String {
+        typed(ime, letters);
+        assert!(matches!(ime.key(key), Outcome::Commit { .. }), "{letters}");
+        std::string::String::from(core::str::from_utf8(ime.committed()).unwrap())
+    }
+
+    /// gui64-test's kana steps, with the dictionary its disk has (Unihan's,
+    /// not the words): what each key commits.
+    #[test]
+    fn gui64_test_s_kana_steps_commit_what_it_expects() {
+        let mut ime = Ime::new(Method::Kana);
+        ime.set_dictionary(dictionary());
+        assert_eq!(step(&mut ime, "ka", Key::Enter), "か");
+        assert_eq!(step(&mut ime, "nihon", Key::Char('1')), "日本");
+        assert_eq!(step(&mut ime, "watashiha", Key::Char('1')), "私");
+        assert_eq!(step(&mut ime, "", Key::Char(' ')), "は");
+        assert_eq!(step(&mut ime, "chuu", Key::Char('1')), "中");
+    }
+
+    /// languages64-test's kana steps (k234-k232-rest-1), with the words
+    /// its disk has: what each key commits.
+    #[test]
+    fn languages64_test_s_kana_steps_commit_what_it_expects() {
+        let mut ime = kana_with_words();
+        assert_eq!(step(&mut ime, "watashihagakkouniikimasu", Key::Char('1')), "私は");
+        assert_eq!(step(&mut ime, "", Key::Char(' ')), "学校に行きます");
+        // ちゅう alone is 宙 (IPAdic's 中 read so is a suffix); 中 is the
+        // fifth candidate.
+        typed(&mut ime, "chuu");
+        assert_eq!(shown(&ime)[..5], ["宙", "駐", "注", "忠", "中"]);
+        assert_eq!(step(&mut ime, "", Key::Char('5')), "中");
     }
 }

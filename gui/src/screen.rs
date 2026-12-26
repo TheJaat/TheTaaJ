@@ -29,6 +29,21 @@
 //! 2560x1600 laptop is 232 and is doubled. The size rule above is left
 //! for screens nothing says the inches of (the firmware's, the standard
 //! VGA's, an output the driver did not tell).
+//!
+//! The rule when no size is known (k234-k232-rest-1): the standard VGA
+//! (`bochs`, QEMU's 1234:1111) and AArch64's ramfb tell no size, by
+//! design. ramfb has no EDID at all. The standard VGA's EDID is always
+//! an emulator's - QEMU makes its millimetres from the mode at 100 dpi,
+//! whatever the host's monitor (bochs says them in its log) - so a dpi
+//! from it would describe no screen: a 2560x1600 window on a 4K host
+//! monitor would be "100 dpi" and stay at 1. For both the size rule
+//! above stands (`Physical::Unknown`): the pixels are all that is true.
+//! virtio-gpu's EDID is the one QEMU fills from its window's monitor
+//! (GTK, D-Bus), so its size is told (desktop-k232-2). And the
+//! full-screen terminal, which knows only the framebuffer's size (and
+//! sizes its window by the size rule), is fitted by the display to the
+//! first monitor's part of the desktop when that part changes (the
+//! display's `fit_terminal`).
 
 use alloc::vec::Vec;
 

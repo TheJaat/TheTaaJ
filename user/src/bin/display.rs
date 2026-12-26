@@ -1316,6 +1316,11 @@ struct Server {
     /// The terminal reported damage in this batch: what it drew is in
     /// this batch's composition (the key-to-screen timing's cue).
     terminal_drew: bool,
+    /// The terminal was asked for a size by `fit_terminal`: when it has
+    /// it, the window manager is told every window again (`Hello`), as
+    /// a window bigger than a desktop made smaller was refused by its
+    /// copy of the screen (k234-k232-rest-1).
+    terminal_refit: bool,
     /// Keys typed while there was no window at all to take them - the
     /// terminal being started (or started again, after it or this
     /// display ended): kept for the terminal's window, as a display
@@ -3327,6 +3332,56 @@ impl Server {
         let screen = self.desktop.screen();
         self.damage.add(screen);
         self.rescale_all();
+        // Only when the first monitor's part changed: a layout told
+        // again as it was (each GPU driver's Hello) leaves a terminal's
+        // window the size its user made it.
+        let part = |layout: &Monitors| layout.monitors().first().map(|m| (m.desk_x, m.desk_size()));
+        if part(&old) != part(&layout) {
+            self.fit_terminal();
+        }
+    }
+
+    /// The terminal's window fitted to the first monitor's part of the
+    /// desktop (k234-k232-rest-1, K232): put and sized as
+    /// `gui::terminal::place` works out from that part's size - its
+    /// monitor's scale, the dpi's or one chosen by hand. The terminal
+    /// sizes its window by the size rule (`gui::screen::desktop` of the
+    /// framebuffer it is told: it knows nothing of monitors or inches),
+    /// so a 2560x1440 panel of 100 dpi, at 1, had it placed for 1280x720
+    /// (desktop-k232-2's "What is next"). When the first monitor's part
+    /// of the desktop changes, and when its window opens on a desktop
+    /// the size rule does not describe; its program is asked for the size
+    /// (`ask_size`, `Event::Resize`, which it answers as any resize)
+    /// only if it differs.
+    fn fit_terminal(&mut self) {
+        let Some(first) = self.screen.layout.monitors().first().copied() else { return };
+        let (width, height) = first.desk_size();
+        let Some(mut place) = gui::terminal::place(width, height, font::WIDTH, font::HEIGHT, console::MAX_COLUMNS, console::MAX_ROWS) else { return };
+        // No wider or taller than a window may be (SIZE_MAX, 2048): a
+        // 2560x1440 desktop at scale 1 has room for 141 columns of 18
+        // pixels, 2550 - fewer cells, still centred.
+        let most = gui::protocol::SIZE_MAX as usize;
+        if place.content_width as usize > most || place.content_height as usize > most {
+            let columns = place.columns.min((most - 2 * place.pad) / place.cell_width);
+            let rows = place.rows.min((most - 2 * place.pad) / place.cell_height);
+            let Some(fitted) = gui::terminal::place(width, height, font::WIDTH, font::HEIGHT, columns, rows) else { return };
+            place = fitted;
+        }
+        self.terminal_at = (first.desk_x as i32 + place.frame_x, place.frame_y);
+        let Some(id) = self.terminal else { return };
+        let Some((frame, content)) = self.desktop.window(id).map(|window| (window.frame(), window.content)) else { return };
+        if (frame.x, frame.y) != self.terminal_at {
+            let moved = self.desktop.place(id, self.terminal_at.0, self.terminal_at.1);
+            self.apply(moved);
+        }
+        if (content.width, content.height) != (place.content_width, place.content_height) {
+            println!(
+                "[display] the terminal's window fitted to a {width}x{height} desktop: {}x{} at ({}, {}), {}x{} cells",
+                place.content_width, place.content_height, self.terminal_at.0, self.terminal_at.1, place.columns, place.rows
+            );
+            self.ask_size(id, (place.content_width, place.content_height), first.scale);
+            self.terminal_refit = true;
+        }
     }
 
     /// `display scale N OUTPUT` (desktop-k232-1): an output's scale
@@ -4070,6 +4125,26 @@ impl Server {
             println!("[display] window {id} opened on output {}, the pointer's", self.screen.layout.output_at(frame.x));
         }
         self.apply(response);
+        // The terminal's window as the monitor's scale wants it, not as
+        // the terminal's size rule made it (k234-k232-rest-1) - only
+        // where needed: the window not inside the first monitor's part
+        // (a new terminal sized for a framebuffer two monitors wide), or
+        // that monitor at another scale than the size rule gives its own
+        // pixels (a dpi's, or chosen by hand) while the window is the
+        // size the rule made. A terminal started again with a size its
+        // user gave it keeps that size, with one monitor or several.
+        let needed = terminal && self.screen.layout.monitors().first().is_some_and(|m| {
+            let (width, height) = m.desk_size();
+            let Some((frame, content)) = self.desktop.window(id).map(|w| (w.frame(), w.content)) else { return false };
+            let fits = frame.width <= width && frame.height <= height;
+            let (rule_width, rule_height) = gui::screen::desktop(self.screen.fb.width, self.screen.fb.height);
+            let ruled = gui::terminal::place(rule_width, rule_height, font::WIDTH, font::HEIGHT, console::MAX_COLUMNS, console::MAX_ROWS)
+                .is_some_and(|place| (place.content_width, place.content_height) == (content.width, content.height));
+            !fits || ((width, height) != gui::screen::desktop(m.width, m.height) && ruled)
+        });
+        if needed {
+            self.fit_terminal();
+        }
     }
 
     /// A message on a program's window channel; false if the channel is
@@ -4589,6 +4664,13 @@ impl Server {
         let (width, height) = (logical_width, logical_height);
         let response = self.desktop.set_size(id, width, height);
         self.tell_wm(WmReport::Sized { id, width, height });
+        // The terminal fitted to a new layout: the window manager's copy
+        // was told it before, at its old size - refused there if that
+        // was bigger than the new desktop (`Desktop::open`'s TooBig), so
+        // Alt+Tab passed it by. Told everything again, now it fits.
+        if self.terminal == Some(id) && core::mem::take(&mut self.terminal_refit) {
+            self.decided(Decision::Hello);
+        }
         if scale > 1 {
             println!("[display] window {id} resized to {width}x{height}, its pixels {}x{} at scale {scale}", width * scale, height * scale);
         } else {
@@ -6703,6 +6785,7 @@ fn main() -> i64 {
         terminal: None,
         terminal_at,
         terminal_drew: false,
+        terminal_refit: false,
         early_keys: [0; EARLY_KEYS],
         early_length: 0,
         clipboard: None,
