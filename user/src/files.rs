@@ -2002,12 +2002,19 @@ fn read_through_window(channel: Way, patience: u64, name: &str, mut offset: u64,
 /// time, so the service commits each batch once.
 fn write_through_memory(channel: Handle, patience: u64, name: &str, offset: u64, data: &[u8]) -> Result<u64, FileError> {
     let memory = crate::memory_create(data.len() as u64).map_err(FileError::Unreachable)?;
-    let filled = crate::memory_map(memory, true).map(|base| {
-        // SAFETY: the object is at least data.len() bytes, mapped
-        // writable, and ours alone until unmapped.
-        unsafe { core::ptr::copy_nonoverlapping(data.as_ptr(), base, data.len()) };
-        let _ = crate::memory_unmap(base);
-    });
+    // Up to one MEMORY_WRITE's worth copied in with no mapping (K281,
+    // small-power-1: memrw-2's second proposal) - no unmap, so no page
+    // flushed; a larger write mapped, filled and unmapped once, as before.
+    let filled = if data.len() as u64 <= abi::MEMORY_COPY_MAX {
+        crate::memory_write_or_map(memory, 0, data)
+    } else {
+        crate::memory_map(memory, true).map(|base| {
+            // SAFETY: the object is at least data.len() bytes, mapped
+            // writable, and ours alone until unmapped.
+            unsafe { core::ptr::copy_nonoverlapping(data.as_ptr(), base, data.len()) };
+            let _ = crate::memory_unmap(base);
+        })
+    };
     if let Err(error) = filled {
         let _ = crate::close(memory);
         return Err(FileError::Unreachable(error));

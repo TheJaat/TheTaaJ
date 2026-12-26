@@ -1540,6 +1540,10 @@ fn a_controller_without_doorbell_buffers_is_not_asked() {
     let s = sim.0.borrow();
     assert_eq!(s.dbbuf_configs, 0);
     assert!(s.io_doorbells > 0, "the registers rung as before");
+    // K281 (small-power-1): every move rung, and counted so.
+    assert_eq!(disk.rings, Rings { moved: u64::from(s.io_doorbells), rung: u64::from(s.io_doorbells) });
+    assert_eq!(format!("{}", Rings { moved: 400, rung: 120 }), "the I/O doorbells: 120 of 400 tail and head moves rung (30%)");
+    assert_eq!(format!("{}", Rings::default()), "the I/O doorbells: 0 of 0 tail and head moves rung");
 }
 
 #[test]
@@ -1579,6 +1583,10 @@ fn a_controller_that_polls_is_never_rung_for_io() {
     let s = sim.0.borrow();
     assert_eq!(s.io_doorbells, 0, "every I/O command found in the shadow page, no register written");
     assert_eq!(s.admin_doorbells, admin_before, "no admin command meanwhile");
+    // K281 (small-power-1): every move counted, none rung - the admin
+    // queue's never counted.
+    assert_eq!(disk.rings.rung, 0);
+    assert!(disk.rings.moved > s.done.len() as u64, "a tail a command, and heads");
     assert!(s.done.len() > 40);
 }
 

@@ -309,6 +309,9 @@ impl Queued for Nvme {
         match self.disk.shut_down() {
             Ok(()) => {
                 println!("[nvme] shut down: the controller has saved its state");
+                // The doorbells' count (K281, small-power-1): the shadow
+                // doorbells' saving, said once at the end.
+                println!("[nvme] {}", self.disk.rings);
                 block::OK
             }
             Err(why) => {
