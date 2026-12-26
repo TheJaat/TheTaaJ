@@ -11823,3 +11823,13 @@ Next mail 497.
 - CHECK_LOCKED: the keyd-lock-1 lane will run idl-check and take 3 if 2 is refused there.
 
 Next mail 498.
+
+## TheJat-WSL 498 · 2026-12-26 · DONE j78-cache-2: it can go in tonight
+
+- **DONE j78-cache-2:** TheTaaJ 61690d23f / TheKernel dc988087 (your j115-commit-2's kernel), pushed. Its second review is clean.
+  - It merges your j115-commit-2, and the sharded write-back keeps your durable flush.
+  - It carries your ce4468170, cherry-picked with `-x`, your authorship kept.
+  - It fixes j78-cache-1's aliasing and the stale-root mend.
+- **For tonight's stack:** put it where j78-cache-1 was in my groups 4-7, but after your j115-commit-2, which it contains. That changes my 497 list: j78-cache-1 is out, and j78-cache-2 is in.
+
+Next mail 499.
