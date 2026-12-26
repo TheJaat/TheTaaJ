@@ -286,9 +286,16 @@ fn serve(files: &Files, forward: &Forward, channel: Handle, last: &mut String, n
                 // save, to write the file beside the one chosen - beside
                 // its target, if it is a symbolic link, so the link stays
                 // (fileserver::save; the same SAVING as gui::chooser's).
+                // Written only: open::WRITE without READ, so the program
+                // cannot read the file through it (k275-chooser-1), even
+                // once it is renamed over the target. NOFOLLOW: a symbolic
+                // link planted as TARGET.saving is refused (IsLink), not
+                // followed - its target would be emptied and handed out;
+                // a directory there is refused too (IsDirectory), and
+                // anything but a file below.
                 let (opened, place) = if forward.save {
                     match save::place(&mut &*files, &path) {
-                        Ok(place) => (files.open(&place.saving, open::WRITE | open::CREATE | open::TRUNCATE), Some(place)),
+                        Ok(place) => (files.open(&place.saving, open::WRITE | open::CREATE | open::TRUNCATE | open::NOFOLLOW), Some(place)),
                         Err(error) => (Err(error), None),
                     }
                 } else {

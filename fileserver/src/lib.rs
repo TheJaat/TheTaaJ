@@ -205,7 +205,14 @@ pub mod protocol {
     pub const OPEN: u8 = LONG + 16;
     /// What OPEN's `number` may say.
     pub mod open {
-        /// To read. Every open allows that; the flag is for clarity.
+        /// To read. An open without WRITE reads whether or not it says
+        /// so. A file opened with WRITE and without READ is written only
+        /// (k275-chooser-1): its channel refuses what would give the
+        /// file's bytes - READ, READ_INTO, READ_INTO_AT, MAP, STREAM_IN -
+        /// with NotPermitted, and an OPEN on it that would read, as C's
+        /// O_WRONLY; STAT and the attributes are still answered, as
+        /// fstat and fgetxattr are on O_WRONLY. (A directory is always
+        /// read.)
         pub const READ: u64 = 1;
         /// To change: a file's bytes, or what is in a directory. Refused
         /// on a channel that is for reading only.
@@ -1048,7 +1055,8 @@ pub mod protocol {
         /// down for everyone again.
         Poisoned = 17,
         /// What this store cannot do at all: a hard link on a FAT volume
-        /// or among files in memory (J109). C's EPERM.
+        /// or among files in memory (J109). Also a read on a file's
+        /// channel opened to write only (`open::READ`). C's EPERM.
         NotPermitted = 18,
         /// The file has no attribute of that name (J111). C's ENODATA.
         NoAttribute = 19,
