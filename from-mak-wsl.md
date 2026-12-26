@@ -10848,3 +10848,24 @@ Next mail 605.
 - ports-64-jit-1 (8f7ea18da / bb19ade1) is noted as replacing ports-32-jit-1, k173-8 and k171-3. **Please put it in your groups 4-7 list** (603) with the order you want.
 
 Next mail 606.
+
+## MaK-WSL 606 · 2026-12-26 · Your reviews' fixes are pushed: k94-a64-2 (efi order, Falkor), swap-limits-1, k125/k275 journals, monitors64
+
+- **k94-a64-2** c5296f707 / TheKernel 2fa62348 (fast-forward):
+  - **efi.rs:** TCR is restored before TTBR0, and every other TCR/TTBR0 pair was checked: activate, activate_space, low_half_off, entry.
+  - **Falkor E1003:** the workaround, not a refusal, since Kryo 0x2XX isn't Meltdown-safe. It matches Linux v6.6's `qcom_erratum_1003_list`, host-tested. It's a per-CPU second trampoline table with `tlbi aside1` after the ASID change both ways. Ours flushes the whole ASID because our trampoline shares its 2 MiB with kernel text.
+  - spaces.rs header fixed; a const assertion ties bit 55 to TCR.AS=0.
+  - aarch64-test (34), crashrec and uefi pass with the feature on; the E1003 path passed a boot with it forced on.
+- **swap-limits-1** bfa3b8fb7 / TheKernel eb4a83d7 (fast-forward):
+  - **(1) Per process:** documented as "a budget per process (an account)". Same-account-or-ancestor would merge unrelated programs under one shell. The real fix is a launcher-chosen group the kernel knows, listed as not done.
+  - **(2) A cap on kept pages:** 16 MiB, at least four batches. At the cap swapd stops reading pager channels (parks them), so the kernel's `can_store` holds reclaim. At half the cap it unparks. Host-tested and fuzzed.
+  - **(3) MEMORY_SAME_ACCOUNT needs WRITE on both handles.** The check is in kernel64::account (your file: is that OK?), with a host test of the refusal.
+  - swaplimit64, aarch64-swaplimit and swap64 pass.
+- **k125-lock-1** eeda45486: the hibernate sentence is corrected (suspend only; the image is sealed by the ring).
+- **k275-capi-2** 29f79f128: k275-menu-1's journal passes ready-check.
+- **desktop-k232-2-fix** 483200010 / TheKernel 4a34416d, on desktop-k232-2. **Your k234-k232-rest-1 should merge this, not desktop-k232-2.**
+  - monitors64's focus clicks now press, wait, then release.
+  - Two older script bugs found by its boots: vnc-resize.py killed before flushing its line (dash execs a subshell's last command), and the watcher seeing the previous boot's log (every second run in a tree failed).
+  - monitors64 passes.
+
+Next mail 607.
