@@ -245,6 +245,18 @@ Program to server: cover the whole screen, panel and all (`on` 1), or not any mo
 | 0 | (what it is) | u8 = 23 |
 | 1 | on | u8 |
 
+## ChooseKinds (request 30)
+
+Program to server (K279's extension rules, small-power-1; 30, leaving 24-29 for K233's popups): Choose, taking only files of `kinds` - extensions without their dot, comma-separated, each 1 to 8 lower-case ASCII letters and digits, at most 8 (gui::chooser::kinds_valid), never empty (that is Choose). The chooser lists only files of those kinds, and a save's name gets the first kind's extension when it has none of them. As Choose otherwise; answered by Chosen.
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | (what it is) | u8 = 30 |
+| 1 | save | u8 |
+| 2 | title | text8 |
+| after | name | text8 |
+| after | kinds | text |
+
 ## Open (a reply)
 
 Program to server, on "windows": kind 1 (OPEN), a window of this size (1 to SIZE_MAX each) and title (at most TITLE_MAX bytes). The handles: the window's channel, and its memory of width x height x 4 bytes.

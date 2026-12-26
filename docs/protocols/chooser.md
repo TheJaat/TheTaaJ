@@ -48,3 +48,18 @@ Display to chooser, on a choice's channel: the window that asked has closed - a 
 |---|---|---|
 | 0 | (what it is) | u8 = 3 |
 
+## ForwardKinds (request 4)
+
+Display to chooser, on "chooser.in" (K279's extension rules, small-power-1): Forward for a window's ChooseKinds - the same, and the kinds of file it takes (window protocol ChooseKinds; never empty). The handle: the choice's channel, the chooser's end.
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | (what it is) | u8 = 4 |
+| 1 | window | u32 |
+| 5 | save | u8 |
+| 6 | title | text8 |
+| after | name | text8 |
+| after | kinds | text |
+
+Handles, in order: choice.
+

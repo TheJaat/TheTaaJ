@@ -765,6 +765,9 @@ fn scale_valid(scale: u8) -> bool {
     (1..=crate::screen::MAX as u8).contains(&scale)
 }
 const FULLSCREEN: u8 = 23;
+// K279's extension rules (small-power-1): 30, not 24, leaving 24-29
+// for K233's popups (k233-popup-1, not pushed when this was written).
+pub(crate) const CHOOSE_KINDS: u8 = 30;
 
 /// The most text one `Request::Say` carries (K127's screen reader): a
 /// line or two - what is said is the latest, and a long text would only
@@ -854,7 +857,13 @@ pub enum Request<'a> {
     /// a plain name (`chooser::plain_name`), never a path. Where the
     /// chooser starts is its choice, not the application's. Answered by
     /// `Event::Chosen`. One at a time per window. Window request 16.
-    Choose { save: bool, title: &'a str, name: &'a str },
+    /// With `kinds` (K279's extension rules, small-power-1:
+    /// `chooser::kinds_valid`, e.g. `png,jpg`) only files of those kinds
+    /// are shown, and a save's name gets the first kind's extension when
+    /// it has none of them: window request 30 (CHOOSE_KINDS), the name's
+    /// length before the name and the kinds after it. Empty kinds: any
+    /// file, sent as request 16.
+    Choose { save: bool, title: &'a str, name: &'a str, kinds: &'a str },
     /// A save's file is written (true) or given up (false): the chooser
     /// then puts it in place, or removes it. Window request 17.
     Done(bool),
@@ -1001,15 +1010,19 @@ impl<'a> Request<'a> {
                 writer.byte(OPACITY)?;
                 writer.byte(opacity)?;
             }
-            Request::Choose { save, title, name } => {
-                if !choose_valid(save, title, name) {
+            Request::Choose { save, title, name, kinds } => {
+                if !choose_valid(save, title, name) || !crate::chooser::kinds_valid(kinds) {
                     return None;
                 }
-                writer.byte(CHOOSE)?;
+                writer.byte(if kinds.is_empty() { CHOOSE } else { CHOOSE_KINDS })?;
                 writer.byte(u8::from(save))?;
                 writer.byte(title.len() as u8)?;
                 writer.bytes(title.as_bytes())?;
+                if !kinds.is_empty() {
+                    writer.byte(name.len() as u8)?;
+                }
                 writer.bytes(name.as_bytes())?;
+                writer.bytes(kinds.as_bytes())?;
             }
             Request::Fullscreen(on) => {
                 writer.byte(FULLSCREEN)?;
@@ -1089,7 +1102,15 @@ impl<'a> Request<'a> {
                 let (&[save, title_length], rest) = rest.split_first_chunk::<2>()?;
                 let (title, name) = rest.split_at_checked(usize::from(title_length))?;
                 let (title, name) = (core::str::from_utf8(title).ok()?, core::str::from_utf8(name).ok()?);
-                (save <= 1 && choose_valid(save == 1, title, name)).then_some(Request::Choose { save: save == 1, title, name })
+                (save <= 1 && choose_valid(save == 1, title, name)).then_some(Request::Choose { save: save == 1, title, name, kinds: "" })
+            }
+            (CHOOSE_KINDS, 3..) => {
+                let (&[save, title_length], rest) = rest.split_first_chunk::<2>()?;
+                let (title, rest) = rest.split_at_checked(usize::from(title_length))?;
+                let (&name_length, rest) = rest.split_first()?;
+                let (name, kinds) = rest.split_at_checked(usize::from(name_length))?;
+                let (title, name, kinds) = (core::str::from_utf8(title).ok()?, core::str::from_utf8(name).ok()?, core::str::from_utf8(kinds).ok()?);
+                (save <= 1 && !kinds.is_empty() && crate::chooser::kinds_valid(kinds) && choose_valid(save == 1, title, name)).then_some(Request::Choose { save: save == 1, title, name, kinds })
             }
             (DONE, 1) if rest[0] <= 1 => Some(Request::Done(rest[0] == 1)),
             (FRAME, 4) => Some(Request::Frame(u32::from_le_bytes([rest[0], rest[1], rest[2], rest[3]]))),
@@ -1352,7 +1373,7 @@ mod tests {
     #[test]
     fn requests_go_there_and_back_and_out_of_range_ones_do_not() {
         let mut out = [0u8; 64];
-        for request in [Request::Damage(Rect::new(4, 5, 100, 30)), Request::Title(b"counter: 3"), Request::Title(b""), Request::Wrote(0), Request::Wrote(u32::MAX), Request::Copied(12), Request::Resized { width: 480, height: 312 }, Request::Attention, Request::Setting { kind: 15, value: 2 }, Request::InputMethod, Request::Commit("你好".as_bytes()), Request::Caret { x: 40, y: 300, height: 16 }, Request::Motion(true), Request::Motion(false), Request::Wallpaper { width: 1920, height: 1080 }, Request::Wallpaper { width: 0, height: 0 }, Request::Drag(1), Request::Drag(CLIPBOARD_MAX), Request::Opacity(0), Request::Opacity(200), Request::Opacity(255), Request::Choose { save: true, title: "Save the picture", name: "pic.png" }, Request::Choose { save: false, title: "", name: "" }, Request::Done(true), Request::Done(false), Request::Frame(0), Request::Frame(u32::MAX), Request::Buffer(0), Request::Buffer(7), Request::Scaled(1), Request::Scaled(3), Request::DragFile { writable: false, name: "notes.txt" }, Request::DragFile { writable: true, name: "a b" }, Request::Drops(true), Request::Drops(false), Request::Fullscreen(true), Request::Fullscreen(false)] {
+        for request in [Request::Damage(Rect::new(4, 5, 100, 30)), Request::Title(b"counter: 3"), Request::Title(b""), Request::Wrote(0), Request::Wrote(u32::MAX), Request::Copied(12), Request::Resized { width: 480, height: 312 }, Request::Attention, Request::Setting { kind: 15, value: 2 }, Request::InputMethod, Request::Commit("你好".as_bytes()), Request::Caret { x: 40, y: 300, height: 16 }, Request::Motion(true), Request::Motion(false), Request::Wallpaper { width: 1920, height: 1080 }, Request::Wallpaper { width: 0, height: 0 }, Request::Drag(1), Request::Drag(CLIPBOARD_MAX), Request::Opacity(0), Request::Opacity(200), Request::Opacity(255), Request::Choose { save: true, title: "Save the picture", name: "pic.png", kinds: "" }, Request::Choose { save: false, title: "", name: "", kinds: "" }, Request::Choose { save: true, title: "Save", name: "pic", kinds: "png" }, Request::Choose { save: false, title: "Open a picture", name: "", kinds: "png,jpg,jpeg" }, Request::Done(true), Request::Done(false), Request::Frame(0), Request::Frame(u32::MAX), Request::Buffer(0), Request::Buffer(7), Request::Scaled(1), Request::Scaled(3), Request::DragFile { writable: false, name: "notes.txt" }, Request::DragFile { writable: true, name: "a b" }, Request::Drops(true), Request::Drops(false), Request::Fullscreen(true), Request::Fullscreen(false)] {
             let n = request.encode(&mut out).unwrap();
             assert_eq!(Request::decode(&out[..n]), Some(request));
         }
@@ -1361,10 +1382,19 @@ mod tests {
         // A choice (K279): an application's suggestion is a plain name,
         // never a path; an open has none; too long a title is refused.
         let mut out = [0u8; 200];
-        assert_eq!(Request::Choose { save: true, title: "t", name: "../etc/passwd" }.encode(&mut out), None);
-        assert_eq!(Request::Choose { save: true, title: "t", name: "" }.encode(&mut out), None);
-        assert_eq!(Request::Choose { save: false, title: "t", name: "a" }.encode(&mut out), None);
-        assert_eq!(Request::Choose { save: false, title: &"t".repeat(crate::chooser::TITLE_MAX + 1), name: "" }.encode(&mut out), None);
+        assert_eq!(Request::Choose { save: true, title: "t", name: "../etc/passwd", kinds: "" }.encode(&mut out), None);
+        assert_eq!(Request::Choose { save: true, title: "t", name: "", kinds: "" }.encode(&mut out), None);
+        assert_eq!(Request::Choose { save: false, title: "t", name: "a", kinds: "" }.encode(&mut out), None);
+        assert_eq!(Request::Choose { save: false, title: &"t".repeat(crate::chooser::TITLE_MAX + 1), name: "", kinds: "" }.encode(&mut out), None);
+        // K279's kinds (small-power-1): only valid ones, never a path in
+        // the name, no CHOOSE_KINDS without kinds.
+        assert_eq!(Request::Choose { save: false, title: "t", name: "", kinds: "PNG" }.encode(&mut out), None);
+        assert_eq!(Request::Choose { save: true, title: "t", name: "a/b", kinds: "png" }.encode(&mut out), None);
+        assert_eq!(Request::decode(&[CHOOSE_KINDS, 0, 0, 0]), None);
+        assert_eq!(Request::decode(&[CHOOSE_KINDS, 0, 0, 0, b'p', b'n', b'g']), Some(Request::Choose { save: false, title: "", name: "", kinds: "png" }));
+        assert_eq!(Request::decode(&[CHOOSE_KINDS, 0, 0, 0, b'p', b'/', b'g']), None);
+        assert_eq!(Request::decode(&[CHOOSE_KINDS, 1, 0, 3, b'a', b'/', b'b', b'p', b'n', b'g']), None);
+        assert_eq!(Request::decode(&[CHOOSE_KINDS, 0, 0, 9, b'p', b'n', b'g']), None);
         assert_eq!(Request::decode(&[CHOOSE, 1, 0, b'a', b'/', b'b']), None);
         assert_eq!(Request::decode(&[CHOOSE, 2, 0]), None);
         assert_eq!(Request::decode(&[CHOOSE, 0, 5, b'a']), None);

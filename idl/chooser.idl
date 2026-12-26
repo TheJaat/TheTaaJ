@@ -15,3 +15,12 @@ request Done 2
 
 # Display to chooser, on a choice's channel: the window that asked has closed - a save is given up, FILE.saving removed.
 request Abandoned 3
+
+# Display to chooser, on "chooser.in" (K279's extension rules, small-power-1): Forward for a window's ChooseKinds - the same, and the kinds of file it takes (window protocol ChooseKinds; never empty). The handle: the choice's channel, the chooser's end.
+request ForwardKinds 4
+    window: u32
+    save: u8
+    title: text8
+    name: text8
+    kinds: text
+    handle choice

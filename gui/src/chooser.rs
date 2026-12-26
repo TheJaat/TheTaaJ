@@ -59,6 +59,56 @@ pub const DONE: u8 = 2;
 /// On the choice's channel, from the display: the application's window
 /// closed before it was done.
 pub const ABANDONED: u8 = 3;
+/// On the chooser service's channel, from the display: a choice to show
+/// with the kinds of file the application takes (K279, small-power-1).
+pub const FORWARD_KINDS: u8 = 4;
+
+/// The most kinds one choice names, and the longest kind: an extension
+/// without its dot (K279, small-power-1).
+pub const KINDS_MAX: usize = 8;
+pub const KIND_MAX: usize = 8;
+/// The longest kinds' text: KINDS_MAX kinds and the commas between.
+pub const KINDS_TEXT_MAX: usize = KINDS_MAX * (KIND_MAX + 1) - 1;
+
+/// The kinds of file an application takes (K279's extension rules,
+/// small-power-1): `png` or `png,jpg,jpeg` - extensions without their
+/// dot, comma-separated, each 1 to KIND_MAX ASCII letters and digits,
+/// at most KINDS_MAX, lower case (a file's own may be any case). Empty:
+/// any file.
+pub fn kinds_valid(kinds: &str) -> bool {
+    kinds.is_empty()
+        || (kinds.len() <= KINDS_TEXT_MAX
+            && kinds.split(',').count() <= KINDS_MAX
+            && kinds.split(',').all(|kind| (1..=KIND_MAX).contains(&kind.len()) && kind.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())))
+}
+
+/// Whether `name` is of one of `kinds` (valid ones, `kinds_valid`): its
+/// extension - after its last dot, which is not its first character -
+/// one of them, in any case. Any name is, for no kinds.
+pub fn of_kind(name: &str, kinds: &str) -> bool {
+    if kinds.is_empty() {
+        return true;
+    }
+    match name.rfind('.') {
+        Some(at) if at > 0 => kinds.split(',').any(|kind| name[at + 1..].eq_ignore_ascii_case(kind)),
+        _ => false,
+    }
+}
+
+/// The name a save is written as (K279's extension rules): `name` if it
+/// is of one of `kinds` already; else `name` with the first kind added
+/// (`picture` saved as `picture.png`, `notes.txt` as `notes.txt.png` -
+/// the application writes a PNG whatever it is called, and a name that
+/// says otherwise would mislead the next program to open it). None if
+/// that is no plain name (too long).
+pub fn with_kind(name: &str, kinds: &str) -> Option<String> {
+    if of_kind(name, kinds) {
+        return plain_name(name).then(|| String::from(name));
+    }
+    let first = kinds.split(',').next().unwrap_or("");
+    let named = alloc::format!("{name}.{first}");
+    plain_name(&named).then_some(named)
+}
 
 /// How a choice ended, as `Chosen` and `Event::Chosen` carry it.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -113,40 +163,64 @@ pub fn parent(folder: &str) -> &str {
 
 /// The display's request to the chooser service: FORWARD, the window
 /// (u32 LE), save (0 or 1), the title's length, the title, the name. The
-/// choice's channel comes with it.
+/// choice's channel comes with it. With kinds (K279, small-power-1):
+/// FORWARD_KINDS, the same, but the name's length before the name and
+/// the kinds after it (`kinds_valid`, not empty) - a choice without
+/// kinds is still sent as FORWARD.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Forward<'a> {
     pub window: u32,
     pub save: bool,
     pub title: &'a str,
     pub name: &'a str,
+    /// The kinds of file the application takes; empty: any.
+    pub kinds: &'a str,
 }
 
 impl<'a> Forward<'a> {
     pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
-        let (title, name) = (self.title.as_bytes(), self.name.as_bytes());
-        if title.len() > TITLE_MAX || name.len() > NAME_MAX {
+        let (title, name, kinds) = (self.title.as_bytes(), self.name.as_bytes(), self.kinds.as_bytes());
+        if title.len() > TITLE_MAX || name.len() > NAME_MAX || !kinds_valid(self.kinds) {
             return None;
         }
-        let length = 7 + title.len() + name.len();
+        let with_kinds = !kinds.is_empty();
+        let length = 7 + title.len() + name.len() + if with_kinds { 1 + kinds.len() } else { 0 };
         let out = out.get_mut(..length)?;
-        out[0] = FORWARD;
+        out[0] = if with_kinds { FORWARD_KINDS } else { FORWARD };
         out[1..5].copy_from_slice(&self.window.to_le_bytes());
         out[5] = u8::from(self.save);
         out[6] = title.len() as u8;
         out[7..7 + title.len()].copy_from_slice(title);
-        out[7 + title.len()..].copy_from_slice(name);
+        let rest = &mut out[7 + title.len()..];
+        if with_kinds {
+            rest[0] = name.len() as u8;
+            rest[1..1 + name.len()].copy_from_slice(name);
+            rest[1 + name.len()..].copy_from_slice(kinds);
+        } else {
+            rest.copy_from_slice(name);
+        }
         Some(length)
     }
 
     pub fn decode(bytes: &'a [u8]) -> Option<Forward<'a>> {
-        let [FORWARD, a, b, c, d, save, title_length, rest @ ..] = bytes else { return None };
-        let (title, name) = rest.split_at_checked(usize::from(*title_length))?;
+        let [first @ (FORWARD | FORWARD_KINDS), a, b, c, d, save, title_length, rest @ ..] = bytes else { return None };
+        let (title, rest) = rest.split_at_checked(usize::from(*title_length))?;
+        let (name, kinds) = if *first == FORWARD_KINDS {
+            let (length, rest) = rest.split_first()?;
+            let (name, kinds) = rest.split_at_checked(usize::from(*length))?;
+            let kinds = core::str::from_utf8(kinds).ok()?;
+            if kinds.is_empty() {
+                return None; // kinds, or FORWARD
+            }
+            (name, kinds)
+        } else {
+            (rest, "")
+        };
         let (title, name) = (core::str::from_utf8(title).ok()?, core::str::from_utf8(name).ok()?);
-        if *save > 1 || title.len() > TITLE_MAX || (!name.is_empty() && !plain_name(name)) || (*save == 1 && name.is_empty()) {
+        if *save > 1 || title.len() > TITLE_MAX || (!name.is_empty() && !plain_name(name)) || (*save == 1 && name.is_empty()) || !kinds_valid(kinds) {
             return None;
         }
-        Some(Forward { window: u32::from_le_bytes([*a, *b, *c, *d]), save: *save == 1, title, name })
+        Some(Forward { window: u32::from_le_bytes([*a, *b, *c, *d]), save: *save == 1, title, name, kinds })
     }
 }
 
@@ -291,13 +365,29 @@ pub struct Browser {
     /// so one unreadable file in a folder threw the user out of the
     /// chooser and the application had to ask again.
     pub note: Option<String>,
+    /// The kinds of file the application takes (K279's extension rules,
+    /// small-power-1; `kinds_valid`): only files of them are listed, and
+    /// a save's name gets the first kind's extension when it has none of
+    /// them. Empty: any file.
+    pub kinds: String,
 }
 
 impl Browser {
     /// A browser at `folder`; for a save, `name` suggested.
     pub fn new(save: bool, folder: &str, name: &str) -> Browser {
         let name = if save && plain_name(name) { String::from(name) } else { String::new() };
-        Browser { save, folder: String::from(folder), entries: Vec::new(), cut: false, selected: 0, name, asking: None, note: None }
+        Browser { save, folder: String::from(folder), entries: Vec::new(), cut: false, selected: 0, name, asking: None, note: None, kinds: String::new() }
+    }
+
+    /// The same, taking only files of `kinds` (K279, small-power-1) -
+    /// set before the first folder is listed. Kinds that are not valid
+    /// are taken as none (the display and the chooser's decode refuse
+    /// them before this).
+    pub fn of_kinds(mut self, kinds: &str) -> Browser {
+        if kinds_valid(kinds) {
+            self.kinds = String::from(kinds);
+        }
+        self
     }
 
     /// Goes to `folder` through `folders` (k279-chooser-1): listed, its
@@ -338,7 +428,9 @@ impl Browser {
         let mut entries: Vec<Entry> = Vec::new();
         self.cut = false;
         for (name, folder) in listed {
-            if !plain_name(&name) {
+            // A file of no kind the application takes is not shown, nor
+            // counted towards the ENTRIES_MAX listed.
+            if !plain_name(&name) || (!folder && !of_kind(&name, &self.kinds)) {
                 continue;
             }
             if entries.len() == ENTRIES_MAX {
@@ -454,6 +546,17 @@ impl Browser {
             }
         }
         if self.save {
+            if !plain_name(&self.name) {
+                return Outcome::Drawn; // nothing, or a path: no name to save as
+            }
+            // The extension rules (small-power-1): saved under a name of
+            // a kind the application writes - its extension added if it
+            // has none of them, shown in the name field.
+            let Some(named) = with_kind(&self.name, &self.kinds) else {
+                self.note = Some(alloc::format!("{} with its extension is too long a name", self.name));
+                return Outcome::Drawn;
+            };
+            self.name = named;
             let Some(path) = join(&self.folder, &self.name) else { return Outcome::Drawn };
             if self.entries.iter().any(|e| e.folder && e.name == self.name) {
                 return Outcome::Drawn; // a folder's name: not a file to save over
@@ -603,17 +706,96 @@ mod tests {
     }
 
     #[test]
+    fn the_kinds_of_file_an_application_takes() {
+        // K279's extension rules (small-power-1).
+        for good in ["", "png", "png,jpg,jpeg", "mp3", "12345678", "a,b,c,d,e,f,g,h"] {
+            assert!(kinds_valid(good), "{good:?}");
+        }
+        for bad in ["PNG", ".png", "png,", ",png", "png,,jpg", "p g", "123456789", "a,b,c,d,e,f,g,h,i", "pn/g", "ü"] {
+            assert!(!kinds_valid(bad), "{bad:?}");
+        }
+        assert!(of_kind("a.png", "png") && of_kind("A.PNG", "png") && of_kind("x.jpeg", "png,jpg,jpeg"));
+        assert!(!of_kind("a.png.txt", "png") && !of_kind("png", "png") && !of_kind(".png", "png") && !of_kind("a.pn", "png"));
+        assert!(of_kind("anything", "") && of_kind("a.txt", ""));
+        assert_eq!(with_kind("pic", "png").as_deref(), Some("pic.png"));
+        assert_eq!(with_kind("pic.PNG", "png").as_deref(), Some("pic.PNG"));
+        assert_eq!(with_kind("notes.txt", "png,jpg").as_deref(), Some("notes.txt.png"));
+        assert_eq!(with_kind("x", "").as_deref(), Some("x"));
+        // Too long with its extension: none.
+        let long = "x".repeat(NAME_MAX - 3);
+        assert_eq!(with_kind(&long, "png"), None);
+        assert_eq!(with_kind(&"x".repeat(NAME_MAX - 4), "png").map(|n| n.len()), Some(NAME_MAX));
+        // Kinds that are not valid: never sent, never taken.
+        let mut out = [0u8; 200];
+        assert_eq!(Forward { window: 1, save: false, title: "t", name: "", kinds: "PNG" }.encode(&mut out), None);
+        let n = Forward { window: 1, save: false, title: "t", name: "", kinds: "png" }.encode(&mut out).unwrap();
+        assert_eq!(out[0], FORWARD_KINDS);
+        let mut bytes = out[..n].to_vec();
+        bytes.extend_from_slice(b",/x");
+        assert_eq!(Forward::decode(&bytes), None);
+        // FORWARD_KINDS with no kinds, or a name's length past the end.
+        assert_eq!(Forward::decode(&[FORWARD_KINDS, 1, 0, 0, 0, 0, 0, 0]), None);
+        assert_eq!(Forward::decode(&[FORWARD_KINDS, 1, 0, 0, 0, 0, 0, 5, b'a']), None);
+        // A path in a FORWARD_KINDS name.
+        let mut bytes = alloc::vec![FORWARD_KINDS, 1, 0, 0, 0, 1, 0, 3];
+        bytes.extend_from_slice(b"a/bpng");
+        assert_eq!(Forward::decode(&bytes), None);
+        assert_eq!(Browser::new(false, "", "").of_kinds("PNG").kinds, "");
+    }
+
+    #[test]
+    fn a_choice_of_kinds_lists_them_and_names_a_save_so() {
+        let listed = || ["a.png", "b.txt", "C.PNG", "d.jpg"].map(|n| (n.to_string(), false)).into_iter().chain([("pics".to_string(), true)]);
+        // An open: only the kinds' files, and every folder.
+        let mut b = Browser::new(false, "", "").of_kinds("png");
+        b.set_entries(listed());
+        let names: Vec<&str> = b.entries.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(names, ["pics", "C.PNG", "a.png"]);
+        // Files of no kind are not counted towards ENTRIES_MAX.
+        let mut b = Browser::new(false, "", "").of_kinds("png");
+        b.set_entries((0..ENTRIES_MAX + 5).map(|n| (alloc::format!("{n}.txt"), false)).chain([("last.png".to_string(), false)]));
+        assert_eq!((b.entries.len(), b.cut), (1, false));
+        // A save: the extension added to a name with none of the kinds.
+        let mut b = Browser::new(true, "", "picture").of_kinds("png,jpg");
+        b.set_entries(listed());
+        assert_eq!(b.key(Key::Enter), Outcome::Pick("picture.png".to_string()));
+        assert_eq!(b.name, "picture.png");
+        // A name of a kind kept; one that exists asked about first.
+        let mut b = Browser::new(true, "", "d.jpg").of_kinds("png,jpg");
+        b.set_entries(listed());
+        assert_eq!(b.key(Key::Enter), Outcome::Drawn);
+        assert_eq!(b.asking.as_deref(), Some("d.jpg"));
+        // `a` becomes a.png, which is there: asked too.
+        let mut b = Browser::new(true, "", "").of_kinds("png");
+        b.set_entries(listed());
+        b.key(Key::Char('a'));
+        assert_eq!(b.key(Key::Enter), Outcome::Drawn);
+        assert_eq!(b.asking.as_deref(), Some("a.png"));
+        // Too long with the extension: said, nothing picked.
+        let mut b = Browser::new(true, "", &"x".repeat(NAME_MAX)).of_kinds("png");
+        b.set_entries([]);
+        assert_eq!(b.key(Key::Enter), Outcome::Drawn);
+        assert!(b.note.as_deref().unwrap().ends_with("too long a name"));
+        // No kinds: as before.
+        let mut b = Browser::new(true, "", "notes").of_kinds("");
+        b.set_entries(listed());
+        assert_eq!(b.key(Key::Enter), Outcome::Pick("notes".to_string()));
+    }
+
+    #[test]
     fn the_messages_go_there_and_back_and_paths_never_do() {
         let mut out = [0u8; 200];
         for f in [
-            Forward { window: 7, save: true, title: "Save the picture", name: "pic.png" },
-            Forward { window: u32::MAX, save: false, title: "", name: "" },
+            Forward { window: 7, save: true, title: "Save the picture", name: "pic.png", kinds: "" },
+            Forward { window: u32::MAX, save: false, title: "", name: "", kinds: "" },
+            Forward { window: 3, save: true, title: "Save", name: "pic", kinds: "png" },
+            Forward { window: 4, save: false, title: "Open a picture", name: "", kinds: "png,jpg,jpeg" },
         ] {
             let n = f.encode(&mut out).unwrap();
             assert_eq!(Forward::decode(&out[..n]), Some(f));
         }
         // A path in the name: refused both ways.
-        let n = Forward { window: 1, save: true, title: "t", name: "ok" }.encode(&mut out).unwrap();
+        let n = Forward { window: 1, save: true, title: "t", name: "ok", kinds: "" }.encode(&mut out).unwrap();
         let mut bytes = out[..n].to_vec();
         bytes.truncate(n - 2);
         bytes.extend_from_slice(b"../x");

@@ -33,8 +33,8 @@ pub fn forbidden(event: &Event) -> Option<&'static str> {
 /// and dialogs any window may ask for); a fuzzer's random messages leave
 /// them out, so that what a test types after it goes where it should.
 pub fn disruptive(first: u8) -> bool {
-    use crate::protocol::{CHOOSE, SETTING, WALLPAPER};
-    matches!(first, SETTING | WALLPAPER | CHOOSE)
+    use crate::protocol::{CHOOSE, CHOOSE_KINDS, SETTING, WALLPAPER};
+    matches!(first, SETTING | WALLPAPER | CHOOSE | CHOOSE_KINDS)
 }
 
 #[cfg(test)]
@@ -66,7 +66,8 @@ mod tests {
         };
         assert!(disruptive(first(Request::Setting { kind: 1, value: 1 }, &mut out)));
         assert!(disruptive(first(Request::Wallpaper { width: 1, height: 1 }, &mut out)));
-        assert!(disruptive(first(Request::Choose { save: false, title: "t", name: "" }, &mut out)));
+        assert!(disruptive(first(Request::Choose { save: false, title: "t", name: "", kinds: "" }, &mut out)));
+        assert!(disruptive(first(Request::Choose { save: false, title: "t", name: "", kinds: "png" }, &mut out)));
         assert!(!disruptive(first(Request::Commit(b"x"), &mut out)));
         assert!(!disruptive(first(Request::InputMethod, &mut out)));
         assert!(!disruptive(first(Request::Attention, &mut out)));
