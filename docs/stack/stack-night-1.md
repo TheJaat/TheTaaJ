@@ -438,6 +438,90 @@ ports-64-jit-1 goes in after group 5, as the coordinator said.
   ports only. The function is marked `allow(dead_code)` off the ports;
   to be carried by ports-64-jit-1.
 
+### Group 6
+
+Merged in stack-g6-1's order: j29-paged-2, then k85-half-1, then
+j78-cache-2. j29-paged-1, j102-reseal-1 and k133-keys-test-1 were
+already in. stack-g6-1's k88-restart-1, k256-offline-1, k228-mq-1 and
+k251-regs-1 are not on the list (k251-regs-1 came with
+ports-64-jit-1).
+
+- **j29-paged-2** (ccb72cc39, TheTaaJ b8c80dce3): no conflicts but
+  the kernel pointer.
+- **k85-half-1** (TheTaaJ 8b0820433):
+  - TheKernel: memory_object.rs's `MemoryObject::paged`. J29's
+    `clean` (signature and seal) is joined with k85-half-1's lists,
+    which come from above the kept half (`mm::with_heap_share`), as
+    stack-g6-1's TheKernel 5ee4da03 joined them (mail 441's
+    k85-half-1 x j29-paged-1). That version also has K88's restart
+    fields (`pager: IrqLock`, `key: AtomicU64`, `orphaned`), but
+    k88-restart-1 is not in this stack, so they are left out.
+    memory/mod.rs gets `share` beside `user_layout` and `windows`.
+  - bigobj.rs: k85-half-1's `flood` argument first, then K161's
+    page-size walk.
+  - kernel64 lib: 1124 tests.
+- **j78-cache-2** (61690d23f, TheTaaJ c6aff62ba; it holds
+  j115-commit-2 and j78-cache-1, as allowed). The kernel's dc988087 was
+  already in.
+  - taajfs/src/lib.rs exports both: `View`, `WipeBegun`, `Reseal`.
+  - **Not a text conflict, found by taajfs's host tests (fixed in
+    4cf7e36b9):** j78-cache-2 put the cache's device in a
+    `sync::Lock` and the volume's in a `DevCell`. So:
+    - k109-repair-1's three slot-block forwards in cache.rs
+      (`rewrite_own_slots`, `own_slots_pending`, `check_own_slots`)
+      now go through `get_mut()` and `lock()`;
+    - j67-taajfs-1's guarded-volume tests read and write the medium
+      through `Volume::device()` and `device_mut()`.
+  - taajfs: 544 host tests pass. Its src tests went from 458 to 478,
+    so none was lost.
+
+### Group 7
+
+- **k264-4, k264-5** (TheTaaJ eca94fc3d, d0706aab1): no conflicts but
+  the kernel pointer.
+- **k242-voice-1** (TheTaaJ 99f9e8413): hda's tests and audio.rs keep
+  both sides. audio-k239-k242-1's surround order and sample width
+  stand beside K242's play format and echo link. The echo canceller is
+  fed the samples as written to the ring, after the reordering. hda:
+  108 tests.
+- **k219-firmware-1** (TheTaaJ f04521d07): no conflicts.
+- **k219-a2dp-1** (TheTaaJ 072012e45), as stack-g7-1's 9b25cb90e
+  joined them:
+  - sim.rs's `Note` keeps both `Firmware(..)` and `Audio`/`Heard`;
+  - btd.rs runs `load_firmware` before `drive`, and gives `drive`
+    `&mut speakers`;
+  - the servicefile tests keep keyd's keyring.kernels/keyring.wifi
+    beside btd's bluetooth.audio;
+  - shell.service and EXPECT_NAMES get `bluetooth.audio` after
+    `bluetooth.admin` (mail 441's j67-taajfs-1 x k219-a2dp-1);
+  - init.rs `named` is 215 (213 and a2dp's two);
+  - bluetooth: 298 tests; servicefile passes.
+- **k219-reconnect-1** (TheTaaJ 55ef384bb): no conflicts but the
+  kernel pointer. `abi::audio::PRESENT` (13) appears once; audio's
+  requests are 2-18, none repeated.
+
+### Last: k234-k232-rest-1 (TheTaaJ b2b972480)
+
+- Makefile: run-disk and run-aarch64-disk keep the stack's taajui and
+  terminfo packages and add k234's `$(IPADIC_WORDS)`.
+- gui64-test keeps the stack's `taajui64` with k234's note on its disk
+  (the kana words are not on it).
+
+### The coordinator's two (after groups 4-7)
+
+- **heap-coverage-1** (394648fea, TheTaaJ 02afde1dd): the K230 row in
+  docs/items/era-19.md keeps both notes, heap-coverage-1's before
+  mesa-3's. heap: 30 tests.
+- **j115-commit-3** (7fda38ec7, TheTaaJ 4d9fe2a2b; the kernel
+  unchanged at dc988087):
+  - It brings idl/block.idl version 4 (WriteManyFua 13, Described's
+    byte 20) and the regenerated protocols.
+  - It replaces this stack's workaround bb8798eb3 (INFO_SIZE_V3):
+    protocols/src/tests_block.rs is j115-commit-3's.
+  - idl/abi.lock: the stack's lines, then block 4's.
+  - `make idl` changes nothing. `make idl-check` passes. protocols: 52
+    host tests.
+
 ## Checks at the end (on bb8798eb3 and before it)
 
 - `make user64 kernel64 user-aarch64 kernel-aarch64`: built, no warning.
