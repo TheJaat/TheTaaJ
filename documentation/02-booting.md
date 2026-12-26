@@ -1897,7 +1897,7 @@ Where the analogy stops being accurate: here the try is counted *before* you set
 
 **The installed disk** (entry 257, K12 and K134). `install` (in `user/src/bin/install.rs`) writes a GPT with two partitions:
 
-- an EFI system partition of 32 MiB at 1 MiB, FAT, holding `\EFI\BOOT\BOOTX64.EFI`, `\kernel\kernel.elf` and `\kernel\menu.cfg` if `/boot` has one;
+- an EFI system partition of 64 MiB at 1 MiB, FAT, holding `\EFI\BOOT\BOOTX64.EFI`, `\kernel\kernel.elf` and `\kernel\menu.cfg` if `/boot` has one;
 - TaajFS on the rest of the disk, with every file of the running system.
 
 On its own, `install` only says what it would write. `install --erase-target` writes it. It reads the boot files from `/boot` before writing anything; without them the disk is untouched. The target is a second disk (virtio, SATA or NVMe), which init starts a driver for and registers as `install.disk`; only the shell's `install` is given that channel.
@@ -1965,16 +1965,42 @@ The UEFI loader takes the try off first:
 
 **Marking a kernel good** is the running system's job, in `user/src/bin/kernels.rs`:
 
-`user/src/bin/kernels.rs:1-21`
+`user/src/bin/kernels.rs:1-55`
 ```rust
 //! `kernels`: the system disk's two kernels, A and B (K132), on its EFI
 //! system partition (K134).
 //!
 //! ```text
 //!   kernels              which kernels there are, which is good, which is being tried
-//!   kernels try FILE     FILE becomes the other kernel, tried once at the next start
+//!   kernels try [--sealed] FILE
+//!                        FILE becomes the other kernel, tried once at the next start
+//!                        (and the keyring's TPM copy is sealed for it, j102-reseal-1)
+//!   kernels back [--sealed]
+//!                        the kernel before, still in the other slot, tried once
+//!                        again at the next start (j102-kernel-1)
 //!   kernels good a|b     that kernel came up: it is the good one now (init runs this)
 //! ```
+//!
+//! An update's kernel (J102, j102-kernel-1), in this order: the file is
+//! copied to the slot that is not good (on the disk when the efi service
+//! answers); it is read back from the partition and measured - SHA-256 of the bytes the
+//! loader will hash, refused if they are not FILE's; keyd is asked to
+//! seal the keyring's TPM copy for that measurement (keyring.kernels'
+//! TpmNext) and the PCR 9 it sealed to is checked against the one
+//! computed here (`tpm2::sealed_for_kernel`) - a copy sealed for another
+//! value is refused, as `--sealed` refuses a copy that could not be
+//! sealed (an unattended update must not wait for a passphrase); only
+//! then are `\kernel\tried` and boot.state written, the switch. A
+//! refusal leaves boot.state trying nothing, and has keyd let go of a
+//! copy it sealed. `\kernel\tried` names the slot put up until a start
+//! of it comes up, `\kernel\unrun` a slot whose kernel never came up
+//! (taajfs::boot_state). keyd acts on nothing the partition says without
+//! a check (review): `kernels good` has the slot's file checked against
+//! PCR 9 (KernelUp) and, once boot.state is written, the copies settled
+//! (KernelSettle), a copy never sealed for that file; `kernels back`
+//! seals only for the bytes keyd recorded when that slot came up, the
+//! other slot's record being the kernel running (KernelBack). What the
+//! partition decides - which kernel boots - stays its own.
 //!
 //! A is `\kernel\kernel.elf`, B `\kernel\kernel-b.elf`; which boots is
 //! in `\kernel\boot.state` - 32 bytes of text, "good=a try=b left=1",
@@ -1985,12 +2011,20 @@ The UEFI loader takes the try off first:
 //! that does not come up costs one failed start, and nothing more.
 //!
 //! "Came up" is init's to say: once it has started the shell, it starts
-//! this program with `good` and the slot the loader named on the
-//! command line ("slot=b"). Not in a recovery start: that is not the
-//! system working.
+//! this program with `good` and the slot the loader named, the command
+//! line's last word ("slot=b"). Not in a recovery start: that is not
+//! the system working.
+//!
+//! The partition is written through the efi service (j67-taajfs-1), the
+//! one writer of it while the system runs - mnt started as "efi", on the
+//! system disk's EFI system partition. Until then this program mounted
+//! the FAT itself, on the system disk's channel ("boot.disk"); with
+//! /efi served too, that would have been two writers of one FAT. Every
+//! change there is on the disk when the service answers (a FAT change
+//! ends with the disk's FLUSH).
 ```
 
-`kernels try FILE` checks that FILE is an x86_64 ELF64, writes it as `\kernel\new.elf` and then renames it into the slot. A full partition or a failing disk leaves the old kernel and a state that still names the good one. `install` writes `good=a try=- left=0`, so A/B is on from the first boot.
+`kernels try FILE` checks that FILE is an x86_64 ELF64, writes it as `\kernel\new.elf` and then renames it into the slot. A full partition or a failing disk leaves the old kernel and a state that still names the good one. Since j102-kernel-1 (J102) the copy is read back from the partition through the efi service (its one writer, on whose answer each change is on the disk) and hashed before anything else: those are the bytes the loader will measure into PCR 9. keyd seals the keyring's TPM copy for that measurement, and `kernels` checks the PCR 9 keyd sealed to against its own `tpm2::loader_pcr9` before it writes `\kernel\tried` and `boot.state`. `kernels back` puts the kernel before, still in the other slot, up to be tried the same way. `\kernel\tried` exists because a loader that gives up on a try writes `try=-`: at that start `kernels good` would otherwise not know a try failed, and could not have keyd let go of the copy sealed for the kernel that never came up (`taajfs::boot_state`). Nothing on the ESP is authenticated, and the command line's `slot=` is not measured: which kernel boots stays the ESP's to say, but keyd acts on nothing it says without a check. init takes only the line's last word (the loader's own); `kernels good` has keyd check that slot's file against PCR 9 and record it (KernelUp), writes boot.state, and only then has keyd settle the copies (KernelSettle) - a copy is never sealed there for any kernel but the one running; `kernels back` seals only for the bytes keyd recorded when that slot last came up, the record bound to the TPM's epoch and the volume, its other entry the kernel running (KernelBack). Every copy is sealed to PCRs 0, 4, 7 and 9 - PCR 4 is the loader, so with Secure Boot off another loader faking PCR 9 does not unseal - and to the TPM's epoch, an NV counter moved on at every seal: when an update's kernel comes up, or a try falls back, keyd seals the first copy anew and moves the counter, and every copy sealed before, wherever its file was kept, no longer unseals. keyd seals nothing while PCR 9 is zero (a BIOS start) or says the kernel was not measured (j102-kernel-1's second review). Only a start that came up settles the copies: a try that unlocked the ring and then hung before "up" leaves the good kernel's copy as it was, so the fallback start needs no passphrase. A new seal is staged in `ring.tpm.new` and renamed into place only after the counter moved, and the ring's file records the counter's value: if another system undefines the counter, keyd tries no copy and asks for the passphrase (the third review). A seal moves the counter on once, and reads it back, before it seals anything, and seals for one above that (the eighth review): a copy for an epoch is only ever written after the counter was at the one below, so the next seal ends every copy sealed before - one staged by a seal whose last increment failed and kept aside too - whatever the ring's file says, even a file of keyd's put back from long before. Staged copies one above the counter are rolled forward at the next start, once one of them unseals and unlocks the ring (the fourth and fifth reviews); a seal cut off between its first increment and the staging has ended the copies in place and left none, and the next start asks for the passphrase. Copies an older keyd sealed with no epoch are sealed over, never removed before a new one is in place. `install` writes `good=a try=- left=0`, so A/B is on from the first boot.
 
 **Installed disks by BIOS** (entry 316, K132/K134's BIOS half). An installed disk has no ISO 9660, so the CD's stage 1 cannot find stage 2 on it. The layout entry 316 gives:
 
@@ -2042,7 +2076,7 @@ From entries 257, 258 and 316, which have no decision tables; reasons quoted fro
 | Decision | Chosen | Rejected, and why |
 |---|---|---|
 | Where kernels live (K134) | The EFI system partition | A loader that reads TaajFS: UEFI firmware reads FAT anyway, "The loader needs no TaajFS reader, and the kernel is replaced by writing a file in FAT, which TheTaaJ's `fat` crate (J68) can do" (entry 257). |
-| ESP size | 32 MiB | Smaller: room for about nine kernels of 3.4 MiB, enough for A, B and a few old ones (entry 257). |
+| ESP size | 64 MiB (32 until j102-kernel-1) | Smaller: 32 MiB held about nine kernels of 3.4 MiB, enough for A, B and a few old ones (entry 257); at 16.8 MB a kernel it no longer held A and B, and the user chose 64 MiB (2026-12-26, j102-kernel-1). The PC's ISO keeps a 32 MiB EFI image: El Torito counts it in 16 bits of sectors, and it carries one kernel. |
 | Confirmation | The flag `--erase-target`, no second question | "are you sure?": "so that a script and a test can run it. The flag's name says what it does" (entry 257). |
 | When a try is counted | Before the kernel runs | After: "A kernel that hangs or resets the machine is not tried again and again" (entry 258). |
 | What "came up" means | init has started every service, not in a recovery start | A stricter check: entry 258 lists it as a policy for later. |
@@ -2328,7 +2362,7 @@ In `efi_main`, a new kernel being tried (A/B) that fails the check gives way to 
     MeasureKernel(File, FileSize);
 ```
 
-`MeasureKernel` hashes the kernel into PCR 9 through the firmware's TCG2 protocol (`HashLogExtendEvent`, event type `EV_IPL`, "TheTaaJ kernel"), reads PCR 9 back (`TPM2_PCR_Read`, SHA-256 bank) and prints `measured the kernel into the TPM: PCR 9 is <hex>`. With no TPM it prints `no TPM: the kernel is not measured`.
+`MeasureKernel` hashes the kernel into PCR 9 through the firmware's TCG2 protocol (`HashLogExtendEvent`, event type `EV_IPL`, "TheTaaJ kernel"), reads PCR 9 back (`TPM2_PCR_Read`, SHA-256 bank) and prints `measured the kernel into the TPM: PCR 9 is <hex>`. With no TPM it prints `no TPM: the kernel is not measured`. If the TPM is there but the measurement fails, PCR 9 is extended with the text "TheTaaJ kernel not measured" instead (j102-kernel-1), so that such a start is neither a zero PCR 9 nor any kernel's: keyd seals no key to either. `EFI_VOLUME_FULL` is not such a failure: the event log is full, but the PCR was extended, so the kernel counts as measured and no text is extended on top.
 
 **Signing** is `tools/kernel-sign.c`, also with Monocypher:
 
@@ -2501,7 +2535,7 @@ The decoding is tested on the host by `make kernel64-test`, which runs the kerne
 - The image is an ISO 9660 CD with El Torito BIOS and UEFI entries, an MBR in its system area, the ESP appended as partition 2, and on a stick a TaajFS partition 3. TheTaaJ writes it with its own `mkiso` (entry 330), reproducibly.
 - The kernel starts in `_start` (64 KiB stack in `.bss`, then `kernel_main`), linked at `0xFFFFFFFF80100000` and loaded at 1 MiB.
 - The UEFI loaders have a boot menu (`\kernel\menu.cfg`) with editable command lines; on AArch64 the line goes to the device tree's `/chosen` `bootargs`. init reads `recovery` and `slot=`.
-- `install --erase-target` writes a GPT with a 32 MiB ESP and TaajFS. The ESP holds kernels A and B and `boot.state`; a try is counted before the kernel runs, and `kernels good` marks a kernel good once init has started every service. Installed disks boot by UEFI and, since entry 316, by BIOS.
+- `install --erase-target` writes a GPT with a 64 MiB ESP and TaajFS. The ESP holds kernels A and B and `boot.state`; a try is counted before the kernel runs, and `kernels good` marks a kernel good once init has started every service. Installed disks boot by UEFI and, since entry 316, by BIOS.
 - The UEFI loader can put the kernel at another 2 MiB step in the first GiB, at random with `place=random`; the kernel learns the offset from the boot info.
 - With Secure Boot on, the loader boots only a kernel with a good Ed25519 signature, and measures the kernel into TPM PCR 9 either way (entry 349).
 - The first boot outside QEMU, in VMware, found a far-pointer bug in the VESA code and an unreliable PIT measurement, fixed by reading clock frequencies from CPUID leaf `0x40000010`.

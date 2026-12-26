@@ -295,6 +295,7 @@ Its files: new crates (`crypto/`, `pkg/`) and their tools (`tools/pkgtool`). J98
 | J102 | 3 | System updates (after `boot`'s K132) |
 | K185 | 3 | SSH (after `network`'s K37 and K182) |
 | K180 | 3 | Ours takes over: step 1 built (entry 921); step 2 (`k180-2`): BLAKE2s ours, against HACL\*'s. Left: ML-KEM-768 and ML-DSA-65 (the user's decision: proofs), hibernate.rs (MaK-WSL's) |
+| K296 | 3 | AMD fTPM and other ACPI-start TPMs, CRB start methods 2 and 8 (from tpm-crb-1, Era 29; put in this lane at j102-kernel-1's merge with stack-night-1, where lanes-check found it in none) |
 
 ### `arch` - TheJat-VM/arch · Era 28, every architecture
 

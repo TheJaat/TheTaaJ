@@ -22,6 +22,25 @@ pub enum KeyError {
     Unreachable(Error),
 }
 
+/// TpmNext's answer (j102-reseal-1, j102-kernel-1).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NextStart {
+    /// A copy sealed for the next start, to this PCR 9.
+    Sealed([u8; 32]),
+    /// The next start's PCRs are this one's: no copy of its own needed.
+    Same,
+}
+
+/// KernelUp's answer (j102-kernel-1, review).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KernelUp {
+    /// The slot's file is the kernel running (PCR 9): done.
+    Checked,
+    /// PCR 9 is zero, no loader measured this start: nothing checked,
+    /// nothing done.
+    Unmeasured,
+}
+
 /// The statuses of idl/keyring.idl.
 pub const OK: u8 = 0;
 pub const REFUSED: u8 = 1;
@@ -37,6 +56,8 @@ pub const STORAGE: u8 = 10;
 pub const RANDOM: u8 = 11;
 pub const MADE: u8 = 12;
 pub const FULL: u8 = 13;
+/// keyd's start is still trying the TPM's copy: ask again (version 13).
+pub const NOT_YET: u8 = 14;
 /// A `keyd-volume` slot's wrapped master key's length (k184-rest-2).
 pub const WRAPPED: usize = taajfs::seal::WRAPPED_SIZE;
 
@@ -60,6 +81,7 @@ impl KeyError {
                 STORAGE => "the disk refused",
                 RANDOM => "no random bytes",
                 FULL => "as many kept keys as there may be",
+                NOT_YET => "keyd is still trying the TPM's copy",
                 _ => "refused",
             },
             KeyError::Unreachable(Error::PeerClosed) => "keyd stopped before answering",
@@ -117,6 +139,16 @@ fn ask(channel: Handle, message: &[u8], extra: Option<Handle>) -> Result<(u8, Ve
     }
 }
 
+/// TpmNext's and KernelBack's answer read: "same", or "next" and the PCR
+/// 9 the copy for the next start is sealed to.
+fn next_start(data: Vec<u8>) -> Result<NextStart, KeyError> {
+    match &data[..] {
+        b"same" => Ok(NextStart::Same),
+        [b'n', b'e', b'x', b't', pcr9 @ ..] if pcr9.len() == 32 => Ok(NextStart::Sealed(pcr9.try_into().unwrap_or([0; 32]))),
+        _ => Err(KeyError::Refused(DAMAGED, String::from("keyd's answer to TpmNext is not one this program reads"))),
+    }
+}
+
 /// The request channel to keyd: "keyring", or "keyring.admin".
 pub struct Keyring {
     channel: Handle,
@@ -158,7 +190,8 @@ impl Keyring {
     }
 
     /// "keyring.kernels" (j102-reseal-1, J102), if this program was given
-    /// it - `kernels`: TpmNext alone, once an update's kernel is in place.
+    /// it - `kernels`: TpmNext, KernelUp, KernelSettle, KernelBack and TpmForgetNext
+    /// alone, the TPM's copies kept in step with the kernels.
     pub fn kernels() -> Option<Keyring> {
         Keyring::named("keyring.kernels")
     }
@@ -310,13 +343,68 @@ impl Keyring {
     /// keyring.admin's and keyring.kernels's (j102-reseal-1): the TPM's
     /// copy sealed again for this start, and a second one for the next,
     /// whose kernel - put in place to be tried - has SHA-256 `kernel`.
-    /// True if a copy for the next start was sealed; false if the next
-    /// start's PCRs are this one's (PCR 9 not measured). NO_SUCH if no
-    /// TPM copy is kept, LOCKED while the ring is.
-    pub fn tpm_next(&self, kernel: &[u8; 32]) -> Result<bool, KeyError> {
+    /// Sealed with the PCR 9 the copy for the next start is sealed to
+    /// (j102-kernel-1: the caller checks it against the bytes it put in
+    /// place); Same if the next start's PCRs are this one's - PCR 9 not
+    /// measured, or `kernel` the one running - an older copy for the next
+    /// start then let go. NO_SUCH if no TPM copy is kept, LOCKED while
+    /// the ring is (unless the PCRs are the same: letting go needs no key).
+    pub fn tpm_next(&self, kernel: &[u8; 32]) -> Result<NextStart, KeyError> {
         let mut message = [0u8; 48];
         let length = protocol::TpmNext { kernel }.encode(&mut message).ok_or(KeyError::Refused(LENGTH, String::new()))?;
-        ask(self.channel, &message[..length], None).map(|(_, data)| data == b"next")
+        next_start(ask(self.channel, &message[..length], None)?.1)
+    }
+
+    /// keyring.admin's and keyring.kernels's (j102-kernel-1): the start's
+    /// kernel came up - slot `slot`, its file's SHA-256 `kernel`. keyd
+    /// checks it against PCR 9 (FORGED if it is not the kernel running)
+    /// and records it (once unlocked). Nothing is sealed or removed
+    /// (second review): KernelSettle does that, after boot.state.
+    /// NOT_YET: ask again.
+    pub fn kernel_up(&self, slot: u8, kernel: &[u8; 32]) -> Result<KernelUp, KeyError> {
+        let mut message = [0u8; 48];
+        let length = protocol::KernelUp { slot, kernel }.encode(&mut message).ok_or(KeyError::Refused(LENGTH, String::new()))?;
+        match &ask(self.channel, &message[..length], None)?.1[..] {
+            b"up" => Ok(KernelUp::Checked),
+            b"unmeasured" => Ok(KernelUp::Unmeasured),
+            _ => Err(KeyError::Refused(DAMAGED, String::from("keyd's answer to KernelUp is not one this program reads"))),
+        }
+    }
+
+    /// keyring.admin's and keyring.kernels's (j102-kernel-1, second
+    /// review): after KernelUp and boot.state, the copies brought in step
+    /// with slot `slot`'s kernel (`kernel`, checked against PCR 9 again):
+    /// the first copy sealed again for this start and the epoch moved on,
+    /// so every copy sealed before - the kernel before's, a failed try's -
+    /// no longer unseals. LOCKED: done once the ring is unlocked;
+    /// NOT_YET: ask again. Checked, or Unmeasured: PCR 9 zero, nothing done.
+    pub fn kernel_settle(&self, slot: u8, kernel: &[u8; 32]) -> Result<KernelUp, KeyError> {
+        let mut message = [0u8; 48];
+        let length = protocol::KernelSettle { slot, kernel }.encode(&mut message).ok_or(KeyError::Refused(LENGTH, String::new()))?;
+        match &ask(self.channel, &message[..length], None)?.1[..] {
+            b"settled" => Ok(KernelUp::Checked),
+            b"unmeasured" => Ok(KernelUp::Unmeasured),
+            _ => Err(KeyError::Refused(DAMAGED, String::from("keyd's answer to KernelSettle is not one this program reads"))),
+        }
+    }
+
+    /// keyring.admin's and keyring.kernels's (j102-kernel-1): TpmNext for
+    /// the kernel before, slot `slot`, SHA-256 `kernel` - only if keyd
+    /// recorded that file for the slot when it came up (FORGED otherwise).
+    pub fn kernel_back(&self, slot: u8, kernel: &[u8; 32]) -> Result<NextStart, KeyError> {
+        let mut message = [0u8; 48];
+        let length = protocol::KernelBack { slot, kernel }.encode(&mut message).ok_or(KeyError::Refused(LENGTH, String::new()))?;
+        next_start(ask(self.channel, &message[..length], None)?.1)
+    }
+
+    /// keyring.admin's and keyring.kernels's (j102-kernel-1): the copy for
+    /// the next start ended - one sealed by TpmNext or KernelBack and not
+    /// used: the first copy sealed again, the epoch moved on, the file
+    /// removed. LOCKED while the ring is locked.
+    pub fn tpm_forget_next(&self) -> Result<(), KeyError> {
+        let mut message = [0u8; 4];
+        let length = protocol::TpmForgetNext.encode(&mut message).unwrap_or(1);
+        ask(self.channel, &message[..length], None).map(|_| ())
     }
 
     /// keyring.admin's (k182-3): the TPM's copy removed (NO_SUCH if none).

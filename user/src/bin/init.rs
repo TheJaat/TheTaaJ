@@ -1214,8 +1214,9 @@ static CAME_UP: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool:
 
 /// Starts `kernels good a|b` (K132), once: its arguments on a channel of
 /// their own, as the shell gives a program its command line, and its
-/// namespace - the system disk's EFI system partition, "efi", only
-/// (j67-taajfs-1: the efi service writes it, and no one else).
+/// namespace - the system disk's EFI system partition, "efi" (j67-taajfs-1:
+/// the efi service writes it, and no one else), and keyd's narrow
+/// "keyring.kernels" (j102-kernel-1), only.
 fn start_kernels(launcher: Handle, slot: u8, names: Handle) {
     let Ok((arguments_tx, arguments_rx)) = taaj::channel_create() else { return };
     let _ = taaj::send(arguments_tx, &[b'g', b'o', b'o', b'd', 0, slot, 0], &[]);
@@ -1802,7 +1803,8 @@ fn main() -> i64 {
     let mut received = 0u32;
     // The command line the loader gave the kernel (K132, K133): "recovery"
     // starts the system without what it can do without; "slot=a" or
-    // "slot=b" names the kernel running, for `kernels` to mark it good.
+    // "slot=b", its last word, names the kernel running, for `kernels` to
+    // mark it good (keyd checks that against PCR 9).
     let mut command_line = [0u8; abi::COMMAND_LINE_MAX];
     let mut command_line_len = 0;
     // The disk booted from, as written on it (K78, the kernel's
@@ -2178,11 +2180,9 @@ fn main() -> i64 {
         }
     }
     let recovery = line.split(' ').any(|word| word == "recovery");
-    let boot_slot = line.split(' ').find_map(|word| match word {
-        "slot=a" => Some(b'a'),
-        "slot=b" => Some(b'b'),
-        _ => None,
-    });
+    // The loader's own word, the line's last (j102-kernel-1, review): a
+    // `slot=` a menu entry or a hand-edited line carries comes before it.
+    let boot_slot = taajfs::boot_state::loader_slot(line);
     if recovery {
         println!("[init] a recovery start: no network, and the kernel is not marked good");
     }
@@ -2506,6 +2506,11 @@ fn main() -> i64 {
     // unlocked, locked and its kept keys listed and forgotten too.
     let Ok((keyring_in, keyring_out)) = keeper.pair("keyring.in") else { return 2 };
     let Ok((keyring_admin_in, keyring_admin_out)) = keeper.pair("keyring.admin.in") else { return 2 };
+    // keyd's pings (fifth review of j102-kernel-1): answered on a channel
+    // of their own, so keyd answers them while it moves the TPM's counter
+    // (each increment asked again while the TPM throttles it), when it
+    // answers no request.
+    let Ok((keyd_ping_tx, keyd_ping_rx)) = keeper.pair("keyd.ping.tx") else { return 2 };
     // keyring.volumes (k184-rest-1): mounting's narrow channel to keyd,
     // for mnt instead of keyring.admin.
     let Ok((keyring_volumes_in, keyring_volumes_out)) = keeper.pair("keyring.volumes.in") else { return 2 };
@@ -2732,7 +2737,7 @@ fn main() -> i64 {
     // Should a copy fail, the narrower handle stands in, never this one.
     let system_look = taaj::duplicate(system, abi::rights::ALL & !abi::rights::DEBUG).unwrap_or(system);
     let system_debug = taaj::duplicate(system, abi::rights::ALL).unwrap_or(system_look);
-    let named: [(&str, Handle); 215] = [
+    let named: [(&str, Handle); 217] = [
         ("interrupt", interrupt),
         ("input.first", input_first),
         ("input.second", input_second),
@@ -2769,6 +2774,8 @@ fn main() -> i64 {
         ("keyring.out", keyring_out),
         ("keyring.admin.in", keyring_admin_in),
         ("keyring.admin.out", keyring_admin_out),
+        ("keyd.ping.rx", keyd_ping_rx),
+        ("keyd.ping.tx", keyd_ping_tx),
         ("keyring.volumes.in", keyring_volumes_in),
         ("keyring.volumes.out", keyring_volumes_out),
         ("keyring.host.in", keyring_host_in),
@@ -3248,7 +3255,10 @@ fn main() -> i64 {
             namespaces.push((service.file.name, rx, names));
         }
     }
-    namespaces.push(("kernels", kernels_names_rx, alloc::vec!["efi"]));
+    // keyring.kernels too (j102-kernel-1, J102): at a start that fell
+    // back from an update's kernel, `kernels good` has keyd let go of the
+    // TPM copy sealed for the kernel that never came up.
+    namespaces.push(("kernels", kernels_names_rx, alloc::vec!["efi", "keyring.kernels"]));
     namespaces.push(("pkgboot", pkg_boot_names_rx, alloc::vec!["files"]));
     namespaces.push(("init", init_names_rx, alloc::vec::Vec::new()));
     // Sends one message to the registry, with a copy of `handle` that

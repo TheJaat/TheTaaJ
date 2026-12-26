@@ -56,6 +56,14 @@ impl Storage for Disk {
         self.files.remove(path);
         Ok(())
     }
+    fn rename(&mut self, from: &str, to: &str) -> Result<(), Error> {
+        if self.refuse {
+            return Err(Error::Storage);
+        }
+        let bytes = self.files.remove(from).ok_or(Error::NoSuch)?;
+        self.files.insert(to.to_string(), bytes);
+        Ok(())
+    }
     fn list(&mut self, directory: &str) -> Result<Vec<String>, Error> {
         let prefix = std::format!("{directory}/");
         Ok(self.files.keys().filter_map(|path| path.strip_prefix(prefix.as_str())).filter(|name| !name.contains('/')).map(String::from).collect())
@@ -199,7 +207,7 @@ fn the_ring<S: Suite>() {
     // The first unlock makes the ring.
     assert_eq!(ring.unlock::<S>(b"correct horse", &mut disk, &mut random), Ok(Unlocked::Made));
     assert!(ring.is_unlocked());
-    assert_eq!(disk.files[RING_FILE].len(), RING2_LENGTH, "a new ring is version 2");
+    assert_eq!(disk.files[RING_FILE].len(), RING3_LENGTH, "a new ring is version 3");
     let made = ring.make_kept::<S>("disk", Kind::Derive, &mut disk, &mut random).unwrap();
     let signer = ring.make_kept::<S>("signer", Kind::Sign, &mut disk, &mut random).unwrap();
     assert_eq!(ring.make_kept::<S>("disk", Kind::Seal, &mut disk, &mut random).map(|_| ()), Err(Error::Exists));
@@ -348,10 +356,10 @@ fn version_1_ring(passphrase: &[u8], disk: &mut Disk, random: &mut Counter) -> R
 }
 
 /// The rings made before users-4 still open, keep their keys, and a new
-/// passphrase makes one a version 2 ring with the same master key - its
+/// passphrase makes one a version 3 ring with the same master key - its
 /// kept keys open as before, the old passphrase no longer does.
 #[test]
-fn a_version_1_ring_opens_and_rewrapping_makes_it_version_2() {
+fn a_version_1_ring_opens_and_rewrapping_makes_it_version_3() {
     let mut disk = Disk::default();
     let mut random = Counter(21);
     version_1_ring(b"old pass", &mut disk, &mut random);
@@ -361,9 +369,12 @@ fn a_version_1_ring_opens_and_rewrapping_makes_it_version_2() {
     let kept = ring.make_kept::<Ours>("k", Kind::Seal, &mut disk, &mut random).unwrap();
     let hibernate = ring.hibernate_key::<Ours>(&[3; HIBERNATE_SALT]).unwrap();
 
+    // A version 1 ring is not made version 3 by an unlock: its master key
+    // is the passphrase's, and it has its check already.
+    assert_eq!(disk.files[RING_FILE][8], 1);
     ring.rewrap::<Ours>(b"new pass", &mut disk, &mut random).unwrap();
-    assert_eq!(disk.files[RING_FILE].len(), RING2_LENGTH);
-    assert_eq!(disk.files[RING_FILE][8], 2);
+    assert_eq!(disk.files[RING_FILE].len(), RING3_LENGTH);
+    assert_eq!(disk.files[RING_FILE][8], 3);
     let mut again = Ring::new();
     assert_eq!(again.unlock::<Ours>(b"old pass", &mut disk, &mut random), Err(Error::Forged));
     assert_eq!(again.unlock::<Ours>(b"new pass", &mut disk, &mut random), Ok(Unlocked::Opened));
@@ -1000,6 +1011,9 @@ impl Storage for KeysUnreadable<'_> {
     fn remove(&mut self, path: &str) -> Result<(), Error> {
         self.0.remove(path)
     }
+    fn rename(&mut self, from: &str, to: &str) -> Result<(), Error> {
+        self.0.rename(from, to)
+    }
     fn list(&mut self, directory: &str) -> Result<Vec<String>, Error> {
         self.0.list(directory)
     }
@@ -1022,6 +1036,13 @@ fn a_disk_error_under_the_kept_keys_is_not_taken_for_a_planted_copy() {
     ring.make_kept::<Ours>("disk", Kind::Seal, &mut disk, &mut random).unwrap();
     ring.keep_tpm_copy::<Ours>(&key(0x71), &[0x3C; 300], &mut disk, &mut random).unwrap();
     let copy = ring.tpm_copy(&mut disk).unwrap().unwrap();
+    // A version 3 ring's check tells the copy as the ring's: the kept
+    // keys are not read at all.
+    let mut checked = Ring::new();
+    checked.unlock_by_tpm::<Ours>(&key(0x71), &copy, &mut KeysUnreadable(&mut disk)).unwrap();
+    // A version 2 ring (no check: as before j102-kernel-1's second
+    // review) is told by its first kept key.
+    as_version_2(&mut disk);
     let mut later = Ring::new();
     assert_eq!(later.unlock_by_tpm::<Ours>(&key(0x71), &copy, &mut KeysUnreadable(&mut disk)), Err(Error::Storage));
     assert!(!later.is_unlocked());
@@ -1031,10 +1052,20 @@ fn a_disk_error_under_the_kept_keys_is_not_taken_for_a_planted_copy() {
     later.unlock_by_tpm::<Ours>(&key(0x71), &copy, &mut disk).unwrap();
 }
 
-/// A ring with no kept keys is unlocked by its copy with nothing to try
-/// the master key on - the limit k182-3's journal writes down - and the
-/// master key is still the ring's: a key made after opens under a
-/// passphrase unlock.
+/// A ring's file made version 2 again, as before j102-kernel-1's second
+/// review: its check taken away.
+fn as_version_2(disk: &mut Disk) {
+    let mut file = disk.files[RING_FILE].clone();
+    assert_eq!(file[8], 3);
+    file[8] = 2;
+    file.truncate(RING2_LENGTH);
+    disk.files.insert(RING_FILE.to_string(), file);
+}
+
+/// A ring with no kept keys (second review: the limit k182-3's journal
+/// wrote down is gone) - its version 3 file's check tells its master key
+/// - is unlocked by its copy, and the master key is still the ring's: a
+/// key made after opens under a passphrase unlock.
 #[test]
 fn a_ring_with_no_kept_keys_is_unlocked_by_its_copy_alone() {
     let mut disk = Disk::default();
@@ -1051,6 +1082,71 @@ fn a_ring_with_no_kept_keys_is_unlocked_by_its_copy_alone() {
     assert_eq!(by_passphrase.open_kept::<Ours>("after", &mut disk).unwrap().1.bytes(), made.bytes());
     // Locked, a copy is not asked whether it matches.
     assert_eq!(Ring::new().tpm_copy_matches::<Ours>(&key(0x71), &copy, &mut disk), Err(Error::Locked));
+}
+
+/// j102-kernel-1, second review: a copy someone wrote - their own master
+/// key wrapped under a key the TPM gives them - for a ring with no kept
+/// key was taken for the ring's (nothing to try it on). The version 3
+/// file's check refuses it; a version 2 ring with no kept key refuses
+/// every copy (nothing tells) until its next passphrase unlock, which
+/// makes it version 3; the check broken is made anew by that unlock.
+#[test]
+fn a_planted_copy_is_refused_by_the_rings_check_with_no_kept_key() {
+    let mut disk = Disk::default();
+    let mut random = Counter(960);
+    let mut ring = Ring::new();
+    ring.unlock::<Ours>(b"pass", &mut disk, &mut random).unwrap();
+    ring.keep_tpm_copy::<Ours>(&key(0x71), &[0x3C; 300], &mut disk, &mut random).unwrap();
+    let genuine = ring.tpm_copy(&mut disk).unwrap().unwrap();
+    // Theirs: a ring of their own (another disk), its copy put here.
+    let mut their_disk = Disk::default();
+    let mut theirs = Ring::new();
+    theirs.unlock::<Ours>(b"mine", &mut their_disk, &mut random).unwrap();
+    theirs.keep_tpm_copy::<Ours>(&key(0x72), &[0x3C; 300], &mut their_disk, &mut random).unwrap();
+    let planted = theirs.tpm_copy(&mut their_disk).unwrap().unwrap();
+    let mut later = Ring::new();
+    assert_eq!(later.unlock_by_tpm::<Ours>(&key(0x72), &planted, &mut disk), Err(Error::Forged));
+    assert!(!later.is_unlocked());
+    assert_eq!(ring.tpm_copy_matches::<Ours>(&key(0x72), &planted, &mut disk), Ok(false));
+    later.unlock_by_tpm::<Ours>(&key(0x71), &genuine, &mut disk).unwrap();
+    // Their kept key planted too, under their master, named to come
+    // first: a version 3 ring's check still refuses their copy (a kept
+    // key's file proves nothing - /var/keys is theirs to write).
+    theirs.make_kept::<Ours>("aaa", Kind::Seal, &mut their_disk, &mut random).unwrap();
+    let their_key = alloc::format!("{DIRECTORY}/aaa.key");
+    disk.files.insert(their_key.clone(), their_disk.files[&their_key].clone());
+    assert_eq!(Ring::new().unlock_by_tpm::<Ours>(&key(0x72), &planted, &mut disk), Err(Error::Forged), "planted with a kept key of theirs");
+    disk.files.remove(&their_key);
+    // A version 2 ring with no kept key: nothing tells, so nothing is taken.
+    as_version_2(&mut disk);
+    let mut v2 = Ring::new();
+    assert_eq!(v2.unlock_by_tpm::<Ours>(&key(0x72), &planted, &mut disk), Err(Error::Forged));
+    assert_eq!(v2.unlock_by_tpm::<Ours>(&key(0x71), &genuine, &mut disk), Err(Error::Forged), "not even the ring's own, until the passphrase");
+    // The passphrase's unlock makes it version 3, the same master key.
+    v2.unlock::<Ours>(b"pass", &mut disk, &mut random).unwrap();
+    assert_eq!(disk.files[RING_FILE][8], 3);
+    assert_eq!(disk.files[RING_FILE].len(), RING3_LENGTH);
+    let mut after = Ring::new();
+    after.unlock_by_tpm::<Ours>(&key(0x71), &genuine, &mut disk).unwrap();
+    assert_eq!(Ring::new().unlock_by_tpm::<Ours>(&key(0x72), &planted, &mut disk), Err(Error::Forged));
+    // Its check broken: copies refused; the passphrase writes a new one.
+    let mut broken = disk.files[RING_FILE].clone();
+    let last = broken.len() - 1;
+    broken[last] ^= 1;
+    disk.files.insert(RING_FILE.to_string(), broken);
+    assert_eq!(Ring::new().unlock_by_tpm::<Ours>(&key(0x71), &genuine, &mut disk), Err(Error::Forged));
+    Ring::new().unlock::<Ours>(b"pass", &mut disk, &mut random).unwrap();
+    Ring::new().unlock_by_tpm::<Ours>(&key(0x71), &genuine, &mut disk).unwrap();
+    // The check opens under no other ring's directory: a user's ring's
+    // file put in the system's place is no system ring's check.
+    let mut user = Ring::of_user(1000);
+    user.unlock::<Ours>(b"pass", &mut disk, &mut random).unwrap();
+    let user_file = disk.files[&alloc::format!("{}/ring", user_directory(1000))].clone();
+    assert_eq!(RingFile::decode(&user_file).unwrap().checks::<Ours>(user.master().unwrap(), DIRECTORY), Some(false));
+    assert_eq!(RingFile::decode(&user_file).unwrap().checks::<Ours>(user.master().unwrap(), &user_directory(1000)), Some(true));
+    // No ring file at all: damaged, not taken.
+    disk.files.remove(RING_FILE);
+    assert_eq!(Ring::new().unlock_by_tpm::<Ours>(&key(0x71), &genuine, &mut disk), Err(Error::Damaged));
 }
 
 #[test]
@@ -1289,6 +1385,902 @@ fn a_key_had_on_keyring_bluetooth_seals_and_unseals_alone() {
         assert!(bluetooth_key_refuses(&message).is_some(), "{what}");
     }
     assert!(bluetooth_key_refuses(&[]).is_some());
+}
+
+/// What the record is bound to in these tests.
+const BOUND: KernelsBound = KernelsBound { epoch: 7, volume: [5; VOLUME_ID] };
+
+/// The kernels that came up (j102-kernel-1, review): kept under the master
+/// key, per slot, and what `kernels back` is checked against.
+#[test]
+fn the_kernels_that_came_up_are_recorded_per_slot_under_the_master_key() {
+    let mut disk = Disk::default();
+    let mut random = Counter(900);
+    let mut ring = Ring::new();
+    let a = <Ours as Suite>::sha256(b"kernel A");
+    let b = <Ours as Suite>::sha256(b"kernel B");
+    // Locked: neither read nor written.
+    assert_eq!(ring.record_kernel::<Ours>(b'a', &a, &BOUND, &mut disk, &mut random), Err(Error::Locked));
+    assert_eq!(ring.unlock::<Ours>(b"pass", &mut disk, &mut random), Ok(Unlocked::Made));
+    let kept = ring.make_kept::<Ours>("disk", Kind::Seal, &mut disk, &mut random).unwrap();
+    assert_eq!(ring.kernel_recorded::<Ours>(b'a', &BOUND, &mut disk), Ok(None));
+    assert_eq!(ring.record_kernel::<Ours>(b'a', &a, &BOUND, &mut disk, &mut random), Ok(true));
+    // The same again: nothing written.
+    assert_eq!(ring.record_kernel::<Ours>(b'a', &a, &BOUND, &mut disk, &mut random), Ok(false));
+    assert_eq!(ring.record_kernel::<Ours>(b'b', &b, &BOUND, &mut disk, &mut random), Ok(true));
+    assert_eq!(ring.kernel_recorded::<Ours>(b'a', &BOUND, &mut disk), Ok(Some(a)));
+    assert_eq!(ring.kernel_recorded::<Ours>(b'b', &BOUND, &mut disk), Ok(Some(b)));
+    // A new kernel in B, come up: A's record kept.
+    let b2 = <Ours as Suite>::sha256(b"kernel B, updated");
+    assert_eq!(ring.record_kernel::<Ours>(b'b', &b2, &BOUND, &mut disk, &mut random), Ok(true));
+    assert_eq!(ring.kernel_recorded::<Ours>(b'a', &BOUND, &mut disk), Ok(Some(a)));
+    assert_eq!(ring.kernel_recorded::<Ours>(b'b', &BOUND, &mut disk), Ok(Some(b2)));
+    // Slots are a and b; a zero hash is no kernel's.
+    assert_eq!(ring.kernel_recorded::<Ours>(b'c', &BOUND, &mut disk), Err(Error::BadName));
+    assert_eq!(ring.record_kernel::<Ours>(b'c', &a, &BOUND, &mut disk, &mut random), Err(Error::BadName));
+    assert_eq!(ring.record_kernel::<Ours>(b'a', &[0; 32], &BOUND, &mut disk, &mut random), Err(Error::Length));
+    // Nothing in the file reads as either hash: sealed, not merely kept.
+    let file = disk.files[KERNELS_FILE].clone();
+    assert!(!file.windows(32).any(|w| w == a || w == b2));
+    // Read again after a lock and an unlock: the same.
+    ring.lock();
+    assert_eq!(ring.kernel_recorded::<Ours>(b'a', &BOUND, &mut disk), Err(Error::Locked));
+    ring.unlock::<Ours>(b"pass", &mut disk, &mut random).unwrap();
+    assert_eq!(ring.kernel_recorded::<Ours>(b'b', &BOUND, &mut disk), Ok(Some(b2)));
+    // A byte changed: damaged, and a record written over it starts anew.
+    let mut changed = file.clone();
+    changed[20] ^= 1;
+    disk.files.insert(KERNELS_FILE.to_string(), changed);
+    assert_eq!(ring.kernel_recorded::<Ours>(b'a', &BOUND, &mut disk), Err(Error::Damaged));
+    assert_eq!(ring.record_kernel::<Ours>(b'b', &b2, &BOUND, &mut disk, &mut random), Ok(true));
+    assert_eq!(ring.kernel_recorded::<Ours>(b'a', &BOUND, &mut disk), Ok(None));
+    assert_eq!(ring.kernel_recorded::<Ours>(b'b', &BOUND, &mut disk), Ok(Some(b2)));
+    // Cut short, or another file's magic: damaged.
+    disk.files.insert(KERNELS_FILE.to_string(), file[..file.len() - 1].to_vec());
+    assert_eq!(ring.kernel_recorded::<Ours>(b'a', &BOUND, &mut disk), Err(Error::Damaged));
+    let mut magic = file.clone();
+    magic[0] = b'X';
+    disk.files.insert(KERNELS_FILE.to_string(), magic);
+    assert_eq!(ring.kernel_recorded::<Ours>(b'a', &BOUND, &mut disk), Err(Error::Damaged));
+    // Another ring's record (another master key) opens nothing here.
+    let mut other_disk = Disk::default();
+    let mut other = Ring::new();
+    other.unlock::<Ours>(b"other", &mut other_disk, &mut random).unwrap();
+    other.record_kernel::<Ours>(b'a', &a, &BOUND, &mut other_disk, &mut random).unwrap();
+    disk.files.insert(KERNELS_FILE.to_string(), other_disk.files[KERNELS_FILE].clone());
+    assert_eq!(ring.kernel_recorded::<Ours>(b'a', &BOUND, &mut disk), Err(Error::Damaged));
+    // Nor does a kept key's file, sealed under the same master key.
+    let mut key_file = disk.files["var/keys/disk.key"].clone();
+    key_file[..8].copy_from_slice(b"TAAJKRN2");
+    disk.files.insert(KERNELS_FILE.to_string(), key_file);
+    assert_eq!(ring.kernel_recorded::<Ours>(b'a', &BOUND, &mut disk), Err(Error::Damaged));
+    // Second review: bound to the epoch and the volume - a record from
+    // before the epoch moved, or from another volume, opens as none;
+    // carried to the new epoch, it opens there and no longer at the old.
+    ring.record_kernel::<Ours>(b'a', &a, &BOUND, &mut disk, &mut random).unwrap();
+    let later = KernelsBound { epoch: BOUND.epoch + 1, ..BOUND };
+    let elsewhere = KernelsBound { volume: [9; VOLUME_ID], ..BOUND };
+    assert_eq!(ring.kernel_recorded::<Ours>(b'a', &later, &mut disk), Err(Error::Damaged));
+    assert_eq!(ring.kernel_recorded::<Ours>(b'a', &elsewhere, &mut disk), Err(Error::Damaged));
+    assert_eq!(ring.rebind_kernels::<Ours>(&BOUND, &later, &mut disk, &mut random), Ok(true));
+    assert_eq!(ring.kernel_recorded::<Ours>(b'a', &later, &mut disk), Ok(Some(a)));
+    assert_eq!(ring.kernel_recorded::<Ours>(b'a', &BOUND, &mut disk), Err(Error::Damaged), "the old epoch's record is gone");
+    // Carried from an epoch it was not sealed for: removed, not kept.
+    assert_eq!(ring.rebind_kernels::<Ours>(&BOUND, &later, &mut disk, &mut random), Ok(false));
+    assert!(!disk.files.contains_key(KERNELS_FILE));
+    assert_eq!(ring.rebind_kernels::<Ours>(&BOUND, &later, &mut disk, &mut random), Ok(false), "none: nothing to carry");
+    assert_eq!(ring.rebind_kernels::<Ours>(&later, &later, &mut disk, &mut random), Ok(true), "the same binding: nothing to do");
+    drop(kept);
+    // A user's ring keeps none.
+    let mut user = Ring::of_user(1000);
+    user.unlock::<Ours>(b"user", &mut disk, &mut random).unwrap();
+    assert_eq!(user.record_kernel::<Ours>(b'a', &a, &BOUND, &mut disk, &mut random), Err(Error::WrongKind));
+    assert_eq!(user.kernel_recorded::<Ours>(b'a', &BOUND, &mut disk), Err(Error::WrongKind));
+}
+
+#[test]
+fn the_copies_are_settled_by_sealing_anew_and_only_while_unlocked() {
+    // j102-kernel-1, second review: the first copy unsealed at this
+    // start, nothing for the next start, nothing owed - nothing to end.
+    assert_eq!(settle(true, false, false, true), Settle::Nothing);
+    assert_eq!(settle(true, false, false, false), Settle::Nothing);
+    // Anything else ends by sealing anew - a file removed ends nothing if
+    // it was copied - which needs the ring.
+    for (first, next, owed) in [(false, false, false), (false, true, false), (true, true, false), (true, false, true), (false, true, true)] {
+        assert_eq!(settle(first, next, owed, true), Settle::Reseal, "{first} {next} {owed}");
+    }
+    // Locked: owed. The next start's file goes now only if the first
+    // copy unseals at this start - else it may be the only one that
+    // unlocks this kernel.
+    assert_eq!(settle(true, true, false, false), Settle::Wait { forget_next: true });
+    assert_eq!(settle(false, true, false, false), Settle::Wait { forget_next: false });
+    assert_eq!(settle(false, false, false, false), Settle::Wait { forget_next: false });
+    assert_eq!(settle(true, false, true, false), Settle::Wait { forget_next: false });
+}
+
+/// The TPM epoch the ring's file records (j102-kernel-1, third review):
+/// none at first, read while locked, written by `record_epoch` - only
+/// while unlocked, for the system ring alone - and covered by the ring's
+/// check: changed in the file, the TPM's copy is FORGED. A version 2 ring
+/// becomes version 3 at the record; a version 1 one has no room; a new
+/// passphrase keeps what was recorded.
+#[test]
+fn the_rings_file_records_the_tpms_epoch_under_its_check() {
+    let mut disk = Disk::default();
+    let mut random = Counter(1201);
+    let mut ring = Ring::new();
+    assert_eq!(ring.recorded_epoch(&mut disk), Ok(0), "no file: nothing recorded");
+    ring.unlock::<Ours>(b"pass", &mut disk, &mut random).unwrap();
+    assert_eq!(ring.recorded_epoch(&mut disk), Ok(0));
+    ring.keep_tpm_copy::<Ours>(&key(0x41), &[0x3C; 300], &mut disk, &mut random).unwrap();
+    let copy = ring.tpm_copy(&mut disk).unwrap().unwrap();
+    assert_eq!(Ring::new().record_epoch::<Ours>(7, &mut disk, &mut random), Err(Error::Locked));
+    ring.record_epoch::<Ours>(7, &mut disk, &mut random).unwrap();
+    assert_eq!(disk.files[RING_FILE].len(), RING3_LENGTH);
+    assert_eq!(Ring::new().recorded_epoch(&mut disk), Ok(7), "read while locked");
+    Ring::new().unlock_by_tpm::<Ours>(&key(0x41), &copy, &mut disk).unwrap();
+    Ring::new().unlock::<Ours>(b"pass", &mut disk, &mut random).unwrap();
+    assert_eq!(ring.recorded_epoch(&mut disk), Ok(7), "a passphrase unlock keeps it");
+    // The same epoch again: nothing written.
+    let before = disk.files[RING_FILE].clone();
+    ring.record_epoch::<Ours>(7, &mut disk, &mut random).unwrap();
+    assert_eq!(disk.files[RING_FILE], before);
+    ring.record_epoch::<Ours>(9, &mut disk, &mut random).unwrap();
+    assert_eq!(ring.recorded_epoch(&mut disk), Ok(9));
+    // Lowered in the file (to let copies from before the counter back):
+    // the check no longer opens, the copy is refused.
+    let good = disk.files[RING_FILE].clone();
+    let mut lowered = good.clone();
+    let at = lowered.len() - 16;
+    lowered[at..at + 8].copy_from_slice(&0u64.to_be_bytes());
+    disk.files.insert(RING_FILE.to_string(), lowered);
+    assert_eq!(Ring::new().recorded_epoch(&mut disk), Ok(0));
+    assert_eq!(Ring::new().unlock_by_tpm::<Ours>(&key(0x41), &copy, &mut disk), Err(Error::Forged));
+    // Raised in the file, then a new passphrase: what the check does not
+    // cover is not believed - UNKNOWN is written (fifth review: not 0),
+    // not the changed value.
+    let mut raised = good.clone();
+    raised[at..at + 8].copy_from_slice(&99u64.to_be_bytes());
+    disk.files.insert(RING_FILE.to_string(), raised);
+    ring.rewrap::<Ours>(b"pass", &mut disk, &mut random).unwrap();
+    assert_eq!(ring.recorded_epoch(&mut disk), Ok(UNKNOWN));
+    disk.files.insert(RING_FILE.to_string(), good);
+    // A new passphrase keeps it; the old one goes.
+    ring.rewrap::<Ours>(b"new pass", &mut disk, &mut random).unwrap();
+    assert_eq!(ring.recorded_epoch(&mut disk), Ok(9));
+    Ring::new().unlock_by_tpm::<Ours>(&key(0x41), &copy, &mut disk).unwrap();
+    // A version 2 ring: version 3 at the record.
+    as_version_2(&mut disk);
+    assert_eq!(ring.recorded_epoch(&mut disk), Ok(0));
+    ring.record_epoch::<Ours>(11, &mut disk, &mut random).unwrap();
+    assert_eq!((disk.files[RING_FILE][8], ring.recorded_epoch(&mut disk)), (3, Ok(11)));
+    Ring::new().unlock_by_tpm::<Ours>(&key(0x41), &copy, &mut disk).unwrap();
+    // A user's ring keeps no TPM copy, so records nothing.
+    let mut user = Ring::of_user(1000);
+    user.unlock::<Ours>(b"theirs", &mut disk, &mut random).unwrap();
+    assert_eq!(user.record_epoch::<Ours>(3, &mut disk, &mut random), Err(Error::WrongKind));
+    // A version 1 ring: no room.
+    let mut old = Disk::default();
+    version_1_ring(b"old pass", &mut old, &mut random);
+    let mut v1 = Ring::new();
+    v1.unlock::<Ours>(b"old pass", &mut old, &mut random).unwrap();
+    assert_eq!(v1.recorded_epoch(&mut old), Ok(0));
+    assert_eq!(v1.record_epoch::<Ours>(3, &mut old, &mut random), Err(Error::WrongKind));
+    // None: it can never record one (and nothing of a seal's safety rests
+    // on it: keyring::seal_steps).
+    assert_eq!(v1.checked_epochs::<Ours>(&mut old), Ok(Epochs::default()));
+}
+
+/// Whether the TPM's counter stands where the ring recorded it (third
+/// review): nothing recorded, any counter or none; recorded, at it or
+/// above only.
+#[test]
+fn a_counter_gone_or_below_the_recorded_epoch_does_not_stand() {
+    assert!(counter_stands(0, None));
+    assert!(counter_stands(0, Some(0)));
+    assert!(counter_stands(0, Some(5)));
+    assert!(!counter_stands(5, None), "undefined by something else");
+    assert!(!counter_stands(5, Some(4)), "below: reset");
+    assert!(!counter_stands(5, Some(0)));
+    assert!(counter_stands(5, Some(5)));
+    assert!(counter_stands(5, Some(6)));
+    assert!(!counter_stands(u64::MAX - 1, Some(u64::MAX - 2)));
+    // Unknown (fifth review): only with the counter there.
+    assert!(!counter_stands(UNKNOWN, None), "unknown: not taken as never");
+    assert!(counter_stands(UNKNOWN, Some(0)));
+    assert!(counter_stands(UNKNOWN, Some(9)));
+}
+
+/// The copies staged by a seal (third review): beside the copies in
+/// place, which stay until promoted; promoting renames each over its
+/// file, dropping removes them, forgetting the TPM's copy removes them
+/// too; a stage with no next copy removes a next copy staged before.
+#[test]
+fn staged_copies_take_the_old_ones_place_only_when_promoted() {
+    let mut disk = Disk::default();
+    let mut random = Counter(1301);
+    let mut ring = Ring::new();
+    ring.unlock::<Ours>(b"pass", &mut disk, &mut random).unwrap();
+    assert_eq!(ring.promote_staged(&mut disk), Ok(false), "nothing staged");
+    assert_eq!(ring.drop_staged(&mut disk), Ok(false));
+    ring.keep_tpm_copy::<Ours>(&key(0x51), &[0x51; 300], &mut disk, &mut random).unwrap();
+    ring.keep_tpm_next::<Ours>(&key(0x52), &[0x52; 300], &mut disk, &mut random).unwrap();
+    let (old, old_next) = (disk.files[TPM_FILE].clone(), disk.files[TPM_NEXT_FILE].clone());
+    ring.stage_tpm_copies::<Ours>((&key(0x53), &[0x53; 300]), Some((&key(0x54), &[0x54; 300])), &mut disk, &mut random).unwrap();
+    assert_eq!((&disk.files[TPM_FILE], &disk.files[TPM_NEXT_FILE]), (&old, &old_next), "the copies in place stay");
+    assert_eq!(Ring::new().tpm_staged(&mut disk).unwrap().unwrap().sealed, vec![0x53; 300], "read while locked");
+    let locked = Ring::new();
+    assert_eq!(locked.stage_tpm_copies::<Ours>((&key(1), &[1; 300]), None, &mut disk, &mut random), Err(Error::Locked));
+    assert_eq!(locked.promote_staged(&mut disk), Ok(true), "promoted while locked: only renames");
+    assert!(!disk.files.contains_key(TPM_STAGED_FILE) && !disk.files.contains_key(TPM_NEXT_STAGED_FILE));
+    assert_eq!(ring.tpm_copy(&mut disk).unwrap().unwrap().sealed, vec![0x53; 300]);
+    assert_eq!(ring.tpm_next(&mut disk).unwrap().unwrap().sealed, vec![0x54; 300]);
+    let first = ring.tpm_copy(&mut disk).unwrap().unwrap();
+    Ring::new().unlock_by_tpm::<Ours>(&key(0x53), &first, &mut disk).unwrap();
+    // A next copy staged, then a stage of the first alone: the stale next
+    // staged copy goes, and promoting leaves the next file in place.
+    ring.stage_tpm_copies::<Ours>((&key(0x55), &[0x55; 300]), Some((&key(0x56), &[0x56; 300])), &mut disk, &mut random).unwrap();
+    ring.stage_tpm_copies::<Ours>((&key(0x57), &[0x57; 300]), None, &mut disk, &mut random).unwrap();
+    assert!(!disk.files.contains_key(TPM_NEXT_STAGED_FILE));
+    ring.promote_staged(&mut disk).unwrap();
+    assert_eq!(ring.tpm_copy(&mut disk).unwrap().unwrap().sealed, vec![0x57; 300]);
+    assert_eq!(ring.tpm_next(&mut disk).unwrap().unwrap().sealed, vec![0x54; 300]);
+    // A crash between the renames: the next one renamed, the first still
+    // staged - promoting again finishes it; a next copy staged alone is
+    // what tpm_staged reads.
+    ring.stage_tpm_copies::<Ours>((&key(0x58), &[0x58; 300]), Some((&key(0x59), &[0x59; 300])), &mut disk, &mut random).unwrap();
+    disk.rename(TPM_NEXT_STAGED_FILE, TPM_NEXT_FILE).unwrap();
+    assert_eq!(ring.tpm_staged(&mut disk).unwrap().unwrap().sealed, vec![0x58; 300]);
+    ring.promote_staged(&mut disk).unwrap();
+    assert_eq!(ring.tpm_copy(&mut disk).unwrap().unwrap().sealed, vec![0x58; 300]);
+    assert_eq!(ring.tpm_next(&mut disk).unwrap().unwrap().sealed, vec![0x59; 300]);
+    let mut lone = Disk::default();
+    let mut other = Ring::new();
+    other.unlock::<Ours>(b"pass", &mut lone, &mut random).unwrap();
+    other.stage_tpm_copies::<Ours>((&key(0x5A), &[0x5A; 300]), Some((&key(0x5B), &[0x5B; 300])), &mut lone, &mut random).unwrap();
+    lone.files.remove(TPM_STAGED_FILE);
+    assert_eq!(other.tpm_staged(&mut lone).unwrap().unwrap().sealed, vec![0x5B; 300]);
+    // Dropped: the copies in place stay.
+    ring.stage_tpm_copies::<Ours>((&key(0x5C), &[0x5C; 300]), Some((&key(0x5D), &[0x5D; 300])), &mut disk, &mut random).unwrap();
+    assert_eq!(ring.drop_staged(&mut disk), Ok(true));
+    assert!(!disk.files.contains_key(TPM_STAGED_FILE) && !disk.files.contains_key(TPM_NEXT_STAGED_FILE));
+    assert_eq!(ring.tpm_copy(&mut disk).unwrap().unwrap().sealed, vec![0x58; 300]);
+    assert_eq!(ring.tpm_staged(&mut disk), Ok(None));
+    // Forgetting the TPM's copy forgets what is staged too.
+    ring.stage_tpm_copies::<Ours>((&key(0x5E), &[0x5E; 300]), None, &mut disk, &mut random).unwrap();
+    assert_eq!(ring.forget_tpm_copy(&mut disk), Ok(true));
+    assert!(!disk.files.contains_key(TPM_STAGED_FILE) && !disk.files.contains_key(TPM_FILE) && !disk.files.contains_key(TPM_NEXT_FILE));
+    // Only staged (the first seal cut off after its increment): forgotten.
+    ring.stage_tpm_copies::<Ours>((&key(0x5F), &[0x5F; 300]), None, &mut disk, &mut random).unwrap();
+    assert_eq!(ring.forget_tpm_copy(&mut disk), Ok(true));
+    assert!(!disk.files.contains_key(TPM_STAGED_FILE));
+    // A user's ring: none of it.
+    let user = Ring::of_user(1000);
+    assert_eq!(user.tpm_staged(&mut disk), Ok(None));
+    assert_eq!(user.promote_staged(&mut disk), Err(Error::WrongKind));
+    assert_eq!(user.drop_staged(&mut disk), Err(Error::WrongKind));
+}
+
+/// The counter's value recorded under the ring's check (third review),
+/// in the 16-byte form whose second 8 bytes are written as zeros and never
+/// read (eighth review: the fourth to seventh reviews' highest epoch
+/// sealed for, a file of theirs still opening); kept by a new passphrase,
+/// and not believed where the check does not open.
+#[test]
+fn the_recorded_epoch_is_under_the_check_and_its_second_word_is_not_read() {
+    let mut disk = Disk::default();
+    let mut random = Counter(1401);
+    let mut ring = Ring::new();
+    ring.unlock::<Ours>(b"pass", &mut disk, &mut random).unwrap();
+    ring.keep_tpm_copy::<Ours>(&key(0x61), &[0x3C; 300], &mut disk, &mut random).unwrap();
+    let copy = ring.tpm_copy(&mut disk).unwrap().unwrap();
+    assert_eq!(ring.checked_epochs::<Ours>(&mut disk), Ok(Epochs::default()));
+    assert_eq!(Ring::new().record_epoch::<Ours>(7, &mut disk, &mut random), Err(Error::Locked));
+    ring.record_epoch::<Ours>(7, &mut disk, &mut random).unwrap();
+    assert_eq!(ring.checked_epochs::<Ours>(&mut disk), Ok(Epochs { moved: 7 }));
+    let file = disk.files[RING_FILE].clone();
+    assert_eq!(file.len(), RING3_LENGTH);
+    assert_eq!(&file[file.len() - 8..], &[0; 8], "the second word written as zeros");
+    Ring::new().unlock_by_tpm::<Ours>(&key(0x61), &copy, &mut disk).unwrap();
+    // A file of de90148e6's (the seventh review): its second word,
+    // under its check, opens and is not read.
+    let master = ring.master().unwrap();
+    let mut words = [0u8; 16];
+    words[..8].copy_from_slice(&9u64.to_be_bytes());
+    words[8..].copy_from_slice(&74u64.to_be_bytes());
+    let check = seal::<Ours>(master, &[MASTER_CHECK_AAD, DIRECTORY.as_bytes(), &words].concat(), MASTER_CHECK_TEXT, &mut random).unwrap();
+    let seventh: Vec<u8> = file[..HEADER_LENGTH + WRAPPED_LENGTH].iter().chain(check.iter()).chain(words.iter()).copied().collect();
+    disk.files.insert(RING_FILE.to_string(), seventh);
+    assert_eq!(ring.checked_epochs::<Ours>(&mut disk), Ok(Epochs { moved: 9 }));
+    Ring::new().unlock_by_tpm::<Ours>(&key(0x61), &copy, &mut disk).unwrap();
+    ring.rewrap::<Ours>(b"new", &mut disk, &mut random).unwrap();
+    assert_eq!(ring.checked_epochs::<Ours>(&mut disk), Ok(Epochs { moved: 9 }), "a new passphrase keeps it");
+    let file = disk.files[RING_FILE].clone();
+    assert_eq!(&file[file.len() - 8..], &[0; 8]);
+    // The second word changed: under the check, so the check does not
+    // open, the copy is FORGED, and the epoch is not believed.
+    let mut changed = file.clone();
+    let at = changed.len() - 1;
+    changed[at] = 1;
+    disk.files.insert(RING_FILE.to_string(), changed);
+    assert_eq!(Ring::new().unlock_by_tpm::<Ours>(&key(0x61), &copy, &mut disk), Err(Error::Forged));
+    assert_eq!(ring.checked_epochs::<Ours>(&mut disk), Ok(Epochs::UNKNOWN));
+    // The passphrase unlock writes a new check over UNKNOWN, not what the
+    // old check did not cover.
+    let mut again = Ring::new();
+    again.unlock::<Ours>(b"new", &mut disk, &mut random).unwrap();
+    assert_eq!(again.checked_epochs::<Ours>(&mut disk), Ok(Epochs::UNKNOWN));
+    // Recorded with the check not opening: written as given.
+    let mut changed = disk.files[RING_FILE].clone();
+    let at = changed.len() - 16;
+    changed[at..at + 8].copy_from_slice(&77u64.to_be_bytes());
+    disk.files.insert(RING_FILE.to_string(), changed);
+    ring.record_epoch::<Ours>(3, &mut disk, &mut random).unwrap();
+    assert_eq!(ring.checked_epochs::<Ours>(&mut disk), Ok(Epochs { moved: 3 }));
+    // A new passphrase over a file that does not read: UNKNOWN, not none.
+    disk.files.insert(RING_FILE.to_string(), vec![1, 2, 3]);
+    ring.rewrap::<Ours>(b"after", &mut disk, &mut random).unwrap();
+    assert_eq!(ring.checked_epochs::<Ours>(&mut disk), Ok(Epochs::UNKNOWN));
+    // Nor over a file gone.
+    disk.files.remove(RING_FILE);
+    assert_eq!(ring.checked_epochs::<Ours>(&mut disk), Ok(Epochs::UNKNOWN));
+    ring.rewrap::<Ours>(b"again", &mut disk, &mut random).unwrap();
+    assert_eq!(ring.checked_epochs::<Ours>(&mut disk), Ok(Epochs::UNKNOWN));
+}
+
+/// Fifth review: a version 3 file cut down to version 2 (the version is
+/// in no additional data, and a kept key still opens it) says "never
+/// moved", and a copy sealed with an epoch beside it is refused; the
+/// third review's 8-byte form still opens, its epoch unknown, and is
+/// written in the 16-byte form at the next record.
+#[test]
+fn a_ring_cut_down_to_version_2_or_in_the_old_form_tells_no_epochs() {
+    let mut disk = Disk::default();
+    let mut random = Counter(1601);
+    let mut ring = Ring::new();
+    ring.unlock::<Ours>(b"pass", &mut disk, &mut random).unwrap();
+    ring.make_kept::<Ours>("disk", Kind::Seal, &mut disk, &mut random).unwrap();
+    let mut with_epoch = b"TPME".to_vec();
+    with_epoch.extend_from_slice(&[0x3C; 296]);
+    ring.keep_tpm_copy::<Ours>(&key(0x81), &with_epoch, &mut disk, &mut random).unwrap();
+    ring.keep_tpm_next::<Ours>(&key(0x82), &[0x3C; 300], &mut disk, &mut random).unwrap();
+    let (copy, legacy) = (ring.tpm_copy(&mut disk).unwrap().unwrap(), ring.tpm_next(&mut disk).unwrap().unwrap());
+    ring.record_epoch::<Ours>(8, &mut disk, &mut random).unwrap();
+    Ring::new().unlock_by_tpm::<Ours>(&key(0x81), &copy, &mut disk).unwrap();
+    let whole = disk.files[RING_FILE].clone();
+    // Cut down to version 2.
+    as_version_2(&mut disk);
+    assert_eq!(Ring::new().unlock_by_tpm::<Ours>(&key(0x81), &copy, &mut disk), Err(Error::Forged), "a copy with an epoch beside a version 2 file");
+    Ring::new().unlock_by_tpm::<Ours>(&key(0x82), &legacy, &mut disk).unwrap();
+    assert_eq!(Ring::new().recorded_epoch(&mut disk), Ok(0));
+    assert_eq!(ring.checked_epochs::<Ours>(&mut disk), Ok(Epochs::default()));
+    // The passphrase gives it a check again - over the epoch unknown, not
+    // none (sixth review: so a copy with no epoch is tried only with the
+    // counter there).
+    Ring::new().unlock::<Ours>(b"pass", &mut disk, &mut random).unwrap();
+    assert_eq!(disk.files[RING_FILE][8], 3);
+    assert_eq!(ring.checked_epochs::<Ours>(&mut disk), Ok(Epochs::UNKNOWN));
+    assert_eq!(Ring::new().recorded_epoch(&mut disk), Ok(UNKNOWN));
+    assert!(!counter_stands(UNKNOWN, None), "a copy with no epoch, the counter undefined");
+    // The third review's form: the check over an 8-byte epoch.
+    let master = ring.master().unwrap();
+    let check = seal::<Ours>(master, &[MASTER_CHECK_AAD, DIRECTORY.as_bytes(), &8u64.to_be_bytes()].concat(), MASTER_CHECK_TEXT, &mut random).unwrap();
+    let mut old = whole[..HEADER_LENGTH + WRAPPED_LENGTH].to_vec();
+    old.extend_from_slice(&check);
+    old.extend_from_slice(&8u64.to_be_bytes());
+    assert_eq!(old.len(), RING3_OLD_LENGTH);
+    disk.files.insert(RING_FILE.to_string(), old.clone());
+    assert_eq!(Ring::new().recorded_epoch(&mut disk), Ok(UNKNOWN));
+    Ring::new().unlock_by_tpm::<Ours>(&key(0x81), &copy, &mut disk).unwrap();
+    assert_eq!(ring.checked_epochs::<Ours>(&mut disk), Ok(Epochs::UNKNOWN));
+    // Its 8 bytes changed: the check does not open.
+    let mut changed = old;
+    let at = changed.len() - 1;
+    changed[at] ^= 1;
+    disk.files.insert(RING_FILE.to_string(), changed);
+    assert_eq!(Ring::new().unlock_by_tpm::<Ours>(&key(0x81), &copy, &mut disk), Err(Error::Forged));
+    disk.files.insert(RING_FILE.to_string(), whole[..HEADER_LENGTH + WRAPPED_LENGTH].iter().chain(check.iter()).chain(8u64.to_be_bytes().iter()).copied().collect());
+    ring.record_epoch::<Ours>(10, &mut disk, &mut random).unwrap();
+    assert_eq!(disk.files[RING_FILE].len(), RING3_LENGTH);
+    assert_eq!(ring.checked_epochs::<Ours>(&mut disk), Ok(Epochs { moved: 10 }));
+    Ring::new().unlock_by_tpm::<Ours>(&key(0x81), &copy, &mut disk).unwrap();
+}
+
+/// The seal's steps (eighth review): the counter moved on once before
+/// anything is sealed, the copies for one above that.
+#[test]
+fn a_seal_moves_the_counter_on_before_it_seals_for_the_value_above() {
+    assert_eq!(seal_steps(0), Some(SealSteps { first: 1, epoch: 2 }));
+    assert_eq!(seal_steps(4), Some(SealSteps { first: 5, epoch: 6 }));
+    // The counter's end.
+    assert_eq!(seal_steps(u64::MAX - 2), Some(SealSteps { first: u64::MAX - 1, epoch: u64::MAX }));
+    assert_eq!(seal_steps(u64::MAX - 1), None);
+    assert_eq!(seal_steps(u64::MAX), None);
+    // TpmForget (ninth review): two on, past a copy one above the counter.
+    assert_eq!(forget_target(4), Some(6));
+    assert_eq!(forget_target(u64::MAX - 2), Some(u64::MAX));
+    assert_eq!(forget_target(u64::MAX - 1), None);
+}
+
+/// The model (seventh and eighth reviews): the TPM's counter, the ring's
+/// file and every copy ever written, kept by an attacker who may also make
+/// the file stop telling (its check broken; the passphrase then writes a
+/// new one over UNKNOWN), put back any file keyd ever wrote (its check
+/// opens: nothing in it is fresh), put a kept copy back as the staged one,
+/// or have something else increment the counter; a version 1 ring, whose
+/// file records nothing (the seal goes on); a failure injected at every
+/// step of every seal - each increment, happening or not, the TPM's seal,
+/// the file's write, the staging - and of the start's roll forward; every
+/// sequence of up to DEPTH operations. After any seal completes, no copy
+/// but its own unseals; a seal with nothing failing always completes; and
+/// no move needs more increments than keyd makes (no lockout: at worst
+/// the passphrase once, where a fault ended the copies in place).
+mod model {
+    use super::*;
+    use alloc::collections::BTreeSet;
+    use alloc::format;
+    use alloc::string::String;
+
+    /// The seventh review's reach, scaled down so that every failure point
+    /// is tried.
+    const REACH: u64 = 3;
+    /// Operations in a sequence.
+    const DEPTH: usize = 7;
+
+    #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+    struct World {
+        counter: u64,
+        /// The highest epoch sealed for, as the file tells it (the seventh
+        /// review's rule reads it; UNKNOWN where it does not tell).
+        sealed: u64,
+        /// A version 1 ring: its file records nothing, and reads 0.
+        v1: bool,
+        /// Every value of `sealed` a genuine file ever said (sorted): the
+        /// attacker can put any of them back.
+        written: Vec<u64>,
+        /// The epoch of the copies staged (written, not yet in place).
+        staged: Option<u64>,
+        /// Every copy ever written that the counter has not passed (those
+        /// never unseal again), in place or staged: the attacker keeps them
+        /// all. Sorted.
+        copies: Vec<u64>,
+        /// The epoch of the copies in place.
+        in_place: Option<u64>,
+        /// keyd's `first_unseals`: that the copies in place unseal, so
+        /// settling seals nothing.
+        believed: bool,
+    }
+
+    fn insert(list: &mut Vec<u64>, value: u64) {
+        if let Err(at) = list.binary_search(&value) {
+            list.insert(at, value);
+        }
+    }
+
+    impl World {
+        fn new(counter: u64, sealed: u64, v1: bool, copies: &[u64]) -> World {
+            World { counter, sealed, v1, written: alloc::vec![sealed], staged: None, copies: copies.to_vec(), in_place: copies.last().copied(), believed: !copies.is_empty() }
+        }
+        fn forget_passed(&mut self) {
+            let counter = self.counter;
+            self.copies.retain(|&copy| copy >= counter);
+        }
+    }
+
+    /// Where a seal fails: an increment of the first move or of the move
+    /// to the epoch (the n-th, happening or not), the TPM's seal, the
+    /// file's write, or the staging (its files written, then the write
+    /// reported failed).
+    #[derive(Clone, Copy, Debug)]
+    enum Fail {
+        None,
+        First(u64, bool),
+        Seal,
+        Record,
+        Stage,
+        Move(u64, bool),
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum Op {
+        Seal(Fail),
+        /// The file made to stop telling.
+        Unknown,
+        /// A file keyd wrote before put back (its `written[n]`).
+        Rollback(usize),
+        /// A copy the attacker kept put back as the staged one.
+        Restage(usize),
+        /// Something else increments the counter.
+        Bump,
+        /// TpmForget: the copies removed and the counter moved on.
+        Forget,
+        /// A start's roll forward of staged copies, cut at this increment
+        /// (happening or not), or not cut.
+        Start(Option<(u64, bool)>),
+    }
+
+    struct Rule {
+        /// (counter, sealed as the file tells it) -> (first move, epoch).
+        plan: fn(u64, u64) -> Option<(Option<u64>, u64)>,
+        /// Whether the seal writes its epoch to the file first.
+        records: bool,
+        /// The most increments one move makes, and the most a staged copy
+        /// may be rolled forward by.
+        moves: u64,
+        /// Where TpmForget moves the counter from its value.
+        forget: fn(u64) -> u64,
+        /// Whether `first_unseals` is cleared before the seal's first
+        /// increment (the ninth review), or only when it completes.
+        clears: bool,
+    }
+
+    fn eighth(counter: u64, _sealed: u64) -> Option<(Option<u64>, u64)> {
+        seal_steps(counter).map(|steps| (Some(steps.first), steps.epoch))
+    }
+
+    /// de90148e6's `seal_plan_within`, at REACH.
+    fn seventh(counter: u64, sealed: u64) -> Option<(Option<u64>, u64)> {
+        if sealed <= counter {
+            return Some((None, counter.checked_add(1)?));
+        }
+        if sealed != UNKNOWN && sealed - counter < REACH {
+            return Some((None, sealed + 1));
+        }
+        let first = if sealed != UNKNOWN && sealed - counter == REACH { sealed } else { counter.checked_add(REACH)? };
+        Some((Some(first), first.checked_add(1)?))
+    }
+
+    fn forget_ours(counter: u64) -> u64 {
+        forget_target(counter).expect("not at the counter's end")
+    }
+    fn forget_one(counter: u64) -> u64 {
+        counter + 1
+    }
+    const OURS: Rule = Rule { plan: eighth, records: false, moves: 1, forget: forget_ours, clears: true };
+    const SEVENTH: Rule = Rule { plan: seventh, records: true, moves: REACH, forget: forget_one, clears: false };
+    /// d5fb7fdc0's keyd, before the ninth review: TpmForget one step on,
+    /// and `first_unseals` kept through a seal failing past its first
+    /// increment.
+    const EIGHTH_COMMIT: Rule = Rule { plan: eighth, records: false, moves: 1, forget: forget_one, clears: false };
+    const FORGET_ONE: Rule = Rule { forget: forget_one, ..OURS };
+    const KEEPS_BELIEF: Rule = Rule { clears: false, ..OURS };
+
+    /// Increments toward `target`, at most `cap`, cut at the `fail`-th:
+    /// Ok(true) when there, Ok(false) when cut, Err when the cap would be
+    /// passed (keyd refuses: a lockout).
+    fn increment(world: &mut World, target: u64, cap: u64, fail: Option<(u64, bool)>) -> Result<bool, String> {
+        if target > world.counter && target - world.counter > cap {
+            return Err(format!("a move of {} increments, past keyd's {cap}", target - world.counter));
+        }
+        let mut n = 0;
+        while world.counter < target {
+            if let Some((at, happened)) = fail {
+                if n == at {
+                    if happened {
+                        world.counter += 1;
+                    }
+                    return Ok(false);
+                }
+            }
+            world.counter += 1;
+            n += 1;
+        }
+        Ok(true)
+    }
+
+    /// One seal as keyd's `seal_copies` makes it. Ok(whether it
+    /// completed); Err: a lockout, or a completed seal after which an
+    /// older copy still unseals.
+    fn seal(world: &mut World, rule: &Rule, fail: Fail) -> Result<bool, String> {
+        let before = world.clone();
+        let told = if world.v1 { 0 } else { world.sealed };
+        let (first, epoch) = (rule.plan)(world.counter, told).ok_or_else(|| format!("no plan from {before:?}"))?;
+        if let Some(first) = first {
+            let cut = match fail {
+                Fail::First(at, happened) => Some((at, happened)),
+                _ => None,
+            };
+            // keyd clears its belief before it asks for the increment
+            // (ninth review: an increment whose answer is lost happened).
+            if rule.clears {
+                world.believed = false;
+            }
+            let there = increment(world, first, rule.moves, cut)?;
+            world.forget_passed();
+            if !there || world.counter != first {
+                return Ok(false);
+            }
+        }
+        if let Fail::Seal = fail {
+            return Ok(false);
+        }
+        if rule.records {
+            // A version 1 file cannot record it: keyd seals all the same.
+            if !world.v1 {
+                if let Fail::Record = fail {
+                    return Ok(false);
+                }
+                world.sealed = epoch;
+                insert(&mut world.written, epoch);
+            }
+        }
+        // Staged: written, so kept, even if the write is then said failed.
+        insert(&mut world.copies, epoch);
+        world.staged = Some(epoch);
+        if let Fail::Stage = fail {
+            return Ok(false);
+        }
+        let cut = match fail {
+            Fail::Move(at, happened) => Some((at, happened)),
+            _ => None,
+        };
+        increment(world, epoch, rule.moves, cut)?;
+        // keyd reads the counter: at the epoch the seal completed; past
+        // it the staged copies go; below, they stay for the start.
+        if world.counter != epoch {
+            if world.counter > epoch {
+                world.staged = None;
+            }
+            world.forget_passed();
+            return Ok(false);
+        }
+        world.staged = None;
+        if let Some(old) = before.copies.iter().find(|&&copy| copy >= epoch) {
+            return Err(format!("a copy for {old} still unseals after the seal for {epoch}, from {before:?}"));
+        }
+        world.forget_passed();
+        (world.in_place, world.believed) = (Some(epoch), true);
+        Ok(true)
+    }
+
+    /// keyd's belief after a step of its own that moved the counter:
+    /// `first_unseals` only while the copies in place do unseal (else KernelSettle and TpmForgetNext
+    /// would seal nothing, and the next start ask for the passphrase).
+    fn belief(world: &World) -> Result<(), String> {
+        match (world.believed, world.in_place) {
+            (true, Some(epoch)) if epoch >= world.counter => Ok(()),
+            (true, _) => Err(format!("keyd believes the copies in place unseal, but the counter passed them: {world:?}")),
+            (false, _) => Ok(()),
+        }
+    }
+
+    /// TpmForget: every file removed, the counter moved `rule.forget` on;
+    /// no copy kept anywhere may unseal after it.
+    fn forget(world: &mut World, rule: &Rule) -> Result<(), String> {
+        let before = world.clone();
+        world.counter = (rule.forget)(world.counter);
+        (world.staged, world.in_place, world.believed) = (None, None, false);
+        world.forget_passed();
+        match world.copies.first() {
+            Some(copy) => Err(format!("a copy for {copy} still unseals after TpmForget, from {before:?}")),
+            None => Ok(()),
+        }
+    }
+
+    /// The start's roll forward (`staged_fate`, the rule's bound): the
+    /// counter moved to the staged epoch, if within it, and the copies put
+    /// in place - the cut-off seal completed, so no older copy may unseal
+    /// after it; put in place at it (no seal completes there: copies of
+    /// seals cut off since may still unseal, as before any start);
+    /// dropped if passed or beyond.
+    fn start(world: &mut World, rule: &Rule, cut: Option<(u64, bool)>) -> Result<(), String> {
+        let Some(staged) = world.staged else { return Ok(()) };
+        let before = world.clone();
+        if staged > world.counter && staged - world.counter <= rule.moves {
+            increment(world, staged, rule.moves, cut)?;
+        }
+        if world.counter == staged {
+            world.staged = None;
+            (world.in_place, world.believed) = (Some(staged), true);
+            if let Some(old) = before.copies.iter().find(|&&copy| copy > staged && before.counter < staged) {
+                return Err(format!("a copy for {old} still unseals after the roll forward to {staged}, from {before:?}"));
+            }
+        } else {
+            if world.counter > staged || staged - world.counter > rule.moves {
+                world.staged = None;
+            }
+            // The start tries the copies in place: keyd believes what it
+            // finds.
+            world.believed = world.in_place.is_some_and(|epoch| epoch >= world.counter);
+        }
+        world.forget_passed();
+        Ok(())
+    }
+
+    fn ops() -> Vec<Op> {
+        let mut ops = alloc::vec![Op::Unknown, Op::Bump, Op::Forget, Op::Start(None)];
+        ops.extend((0..3).map(Op::Rollback));
+        ops.extend((0..3).map(Op::Restage));
+        let mut fails = alloc::vec![Fail::None, Fail::Seal, Fail::Record, Fail::Stage];
+        for at in 0..REACH {
+            for happened in [false, true] {
+                fails.push(Fail::First(at, happened));
+                fails.push(Fail::Move(at, happened));
+                ops.push(Op::Start(Some((at, happened))));
+            }
+        }
+        ops.extend(fails.into_iter().map(Op::Seal));
+        ops
+    }
+
+    /// A violation in some sequence of up to `depth` operations from
+    /// `world`, as (the sequence, what broke). `seen`: (world, depth)
+    /// already searched.
+    fn search(world: &World, rule: &Rule, depth: usize, trail: &mut Vec<Op>, seen: &mut BTreeSet<(World, usize)>) -> Option<(Vec<Op>, String)> {
+        if !seen.insert((world.clone(), depth)) {
+            return None;
+        }
+        // Nothing failing, a seal always completes, and only its own copy
+        // unseals after it.
+        let mut clean = world.clone();
+        match seal(&mut clean, rule, Fail::None) {
+            Ok(true) => {}
+            Ok(false) => return Some((trail.clone(), format!("a seal with nothing failing did not complete, from {world:?}"))),
+            Err(why) => return Some((trail.clone(), why)),
+        }
+        if depth == 0 {
+            return None;
+        }
+        for op in ops() {
+            let mut next = world.clone();
+            match op {
+                Op::Unknown if next.v1 => continue,
+                Op::Unknown => next.sealed = UNKNOWN,
+                Op::Rollback(n) => match next.written.get(n) {
+                    Some(&sealed) if !next.v1 && sealed != next.sealed => next.sealed = sealed,
+                    _ => continue,
+                },
+                Op::Bump => {
+                    next.counter += 1;
+                    next.forget_passed();
+                }
+                Op::Restage(n) => match next.copies.get(n) {
+                    Some(&copy) => next.staged = Some(copy),
+                    None => continue,
+                },
+                Op::Start(cut) => {
+                    if let Err(why) = start(&mut next, rule, cut) {
+                        trail.push(op);
+                        return Some((trail.clone(), why));
+                    }
+                }
+                Op::Forget => {
+                    if let Err(why) = forget(&mut next, rule) {
+                        trail.push(op);
+                        return Some((trail.clone(), why));
+                    }
+                }
+                Op::Seal(fail) => {
+                    // keyd's belief checked where its own increment moved
+                    // the counter (one from outside it cannot know of).
+                    let from = next.counter;
+                    if let Err(why) = seal(&mut next, rule, fail).and_then(|_| if next.counter > from { belief(&next) } else { Ok(()) }) {
+                        trail.push(op);
+                        return Some((trail.clone(), why));
+                    }
+                }
+            }
+            trail.push(op);
+            if let Some(found) = search(&next, rule, depth - 1, trail, seen) {
+                return Some(found);
+            }
+            trail.pop();
+        }
+        None
+    }
+
+    /// Where the search starts: a fresh counter, a seal behind it (its copy
+    /// in place), the same with the file not telling, and both as version
+    /// 1 rings.
+    fn worlds() -> Vec<World> {
+        alloc::vec![
+            World::new(0, 0, false, &[]),
+            World::new(5, 5, false, &[5]),
+            World::new(5, UNKNOWN, false, &[5]),
+            World::new(0, 0, true, &[]),
+            World::new(5, 0, true, &[5]),
+        ]
+    }
+
+    fn violation(rule: &Rule) -> Option<(Vec<Op>, String)> {
+        let mut seen = BTreeSet::new();
+        worlds().iter().find_map(|world| search(world, rule, DEPTH, &mut Vec::new(), &mut seen))
+    }
+
+    #[test]
+    fn after_any_completed_seal_only_its_own_copies_unseal() {
+        if let Some((trail, why)) = violation(&OURS) {
+            panic!("{why}\nafter {trail:?}");
+        }
+    }
+
+    /// The model finds what the ninth review found in d5fb7fdc0's keyd:
+    /// TpmForget one step on leaves a copy staged by a seal cut between
+    /// its increments unsealing; and `first_unseals` kept through a seal
+    /// failing past its first increment believes ended copies unseal.
+    #[test]
+    fn the_eighth_reviews_forget_and_belief_fail_the_model() {
+        let (trail, why) = violation(&FORGET_ONE).expect("a forget one step on passes the model");
+        assert!(why.contains("after TpmForget"), "{why} after {trail:?}");
+        let (trail, why) = violation(&KEEPS_BELIEF).expect("first_unseals kept passes the model");
+        assert!(why.contains("keyd believes"), "{why} after {trail:?}");
+        assert!(violation(&EIGHTH_COMMIT).is_some());
+        // The review's own steps: a seal cut after its staging, then the
+        // forget.
+        let mut world = World::new(5, 5, false, &[5]);
+        assert_eq!(seal(&mut world, &OURS, Fail::Stage), Ok(false));
+        assert_eq!(world.copies, [7]);
+        assert!(forget(&mut world.clone(), &FORGET_ONE).is_err_and(|why| why.contains("a copy for 7")));
+        assert_eq!(forget(&mut world, &OURS), Ok(()));
+        // A seal failing at the TPM after its first increment: keyd no
+        // longer believes the ended copy in place.
+        let mut world = World::new(5, 5, false, &[5]);
+        assert_eq!(seal(&mut world, &OURS, Fail::Seal), Ok(false));
+        assert_eq!((world.counter, world.believed), (6, false));
+        let mut world = World::new(5, 5, false, &[5]);
+        assert_eq!(seal(&mut world, &KEEPS_BELIEF, Fail::Seal), Ok(false));
+        assert!(belief(&world).is_err());
+    }
+
+    /// The model finds what the eighth review found in the seventh
+    /// review's rule (de90148e6): a genuine older file put back, and a copy
+    /// kept from a cut-off seal unseals after the next one completes.
+    #[test]
+    fn the_seventh_reviews_rule_fails_the_model() {
+        let (trail, why) = violation(&SEVENTH).expect("the seventh review's rule passes the model: the model is too weak");
+        assert!(why.contains("still unseals"), "{why} after {trail:?}");
+        // The review's own three steps, from a seal behind the counter.
+        let mut world = World::new(5, 5, false, &[5]);
+        assert_eq!(seal(&mut world, &SEVENTH, Fail::Stage), Ok(false));
+        world.sealed = world.written[0];
+        assert!(seal(&mut world, &SEVENTH, Fail::None).is_err_and(|why| why.contains("a copy for 6 still unseals after the seal for 6")));
+        // And on a version 1 ring, which records nothing: two steps.
+        let mut world = World::new(5, 0, true, &[5]);
+        assert_eq!(seal(&mut world, &SEVENTH, Fail::Stage), Ok(false));
+        assert!(seal(&mut world, &SEVENTH, Fail::None).is_err());
+        // The same three steps under this rule: the seal completes, the
+        // kept copy ended.
+        let mut world = World::new(5, 5, false, &[5]);
+        assert_eq!(seal(&mut world, &OURS, Fail::Stage), Ok(false));
+        assert_eq!(world.copies, [7]);
+        assert_eq!(seal(&mut world, &OURS, Fail::None), Ok(true));
+        assert_eq!((world.counter, world.copies.as_slice()), (8, &[8][..]));
+    }
+}
+
+/// What a start does with staged copies (fourth and eighth reviews): put
+/// in place at the counter's value, rolled forward from one below it when
+/// whole, dropped otherwise.
+#[test]
+fn staged_copies_are_promoted_rolled_forward_or_dropped() {
+    assert_eq!(staged_fate(Some(5), Some(5), true), StagedFate::Promote);
+    assert_eq!(staged_fate(Some(5), Some(5), false), StagedFate::Drop, "not whole: never keyd's, and DAMAGED in place");
+    assert_eq!(staged_fate(Some(5), Some(4), true), StagedFate::RollForward);
+    assert_eq!(staged_fate(Some(5), Some(4), false), StagedFate::Drop, "not whole");
+    assert_eq!(staged_fate(Some(5), Some(6), true), StagedFate::Drop, "passed");
+    assert_eq!(staged_fate(Some(5), None, true), StagedFate::Drop, "the counter gone");
+    assert_eq!(staged_fate(None, Some(5), true), StagedFate::Drop);
+    // More than one above: no seal of keyd's stages those (eighth review).
+    assert_eq!(staged_fate(Some(6), Some(4), true), StagedFate::Drop);
+    assert_eq!(staged_fate(Some(u64::MAX), Some(4), true), StagedFate::Drop);
+    assert_eq!(staged_fate(Some(0), Some(u64::MAX), true), StagedFate::Drop);
+}
+
+/// Both staged copies read (fourth review): each if there, DAMAGED for one
+/// keyd did not write, none for a user's ring.
+#[test]
+fn both_staged_copies_are_read() {
+    let mut disk = Disk::default();
+    let mut random = Counter(1501);
+    let mut ring = Ring::new();
+    ring.unlock::<Ours>(b"pass", &mut disk, &mut random).unwrap();
+    assert_eq!(ring.staged_copies(&mut disk), Ok((None, None)));
+    ring.stage_tpm_copies::<Ours>((&key(0x71), &[0x71; 300]), Some((&key(0x72), &[0x72; 300])), &mut disk, &mut random).unwrap();
+    let (first, next) = Ring::new().staged_copies(&mut disk).unwrap();
+    assert_eq!((first.unwrap().sealed, next.unwrap().sealed), (vec![0x71; 300], vec![0x72; 300]));
+    disk.files.insert(TPM_NEXT_STAGED_FILE.to_string(), vec![1, 2, 3]);
+    assert_eq!(ring.staged_copies(&mut disk), Err(Error::Damaged));
+    assert_eq!(Ring::of_user(1000).staged_copies(&mut disk), Ok((None, None)));
 }
 
 #[test]

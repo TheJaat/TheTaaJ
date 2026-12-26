@@ -38,6 +38,11 @@ grant keyring.kernels.in receive
 # same for a kept sealing key named wifi.* - for wlan, whose table of
 # networks and passphrases it seals; wlan holds no other key.
 grant keyring.wifi.in receive
+# Its pings (handle 10; fifth review of j102-kernel-1): on a channel of
+# their own, so that keyd answers them while it moves the TPM's counter
+# - each increment asked again for up to 5.55 s while the TPM throttles
+# it - and between seals and unseals, answering no request meanwhile.
+grant keyd.ping.rx receive
 serves keyring keyring.out send
 serves keyring.admin keyring.admin.out send
 serves keyring.volumes keyring.volumes.out send
@@ -48,4 +53,4 @@ serves keyring.wifi keyring.wifi.out send
 # The longer patience: an unlock makes the master key with Argon2id (8
 # MiB, 3 passes), seconds on an emulated CPU, and answers nothing else
 # meanwhile.
-watch keyring.out ping 1000
+watch keyd.ping.tx ping 1000

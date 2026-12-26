@@ -2244,7 +2244,7 @@ How many of a kind are driven is `Kind::most()`: four inputs, one plus three dis
 
 ### See it work
 
-On the host: `cd devices && cargo test` (5 tests: every device the boot tests give QEMU gets its driver; the host bridge, a VGA card, an EHCI controller and an unknown Intel card get none; the counts; target names). `make install64-test` (entry 290) boots with two empty NVMe disks: `install --list` shows `disk 1: 64 MiB` and `disk 2: 48 MiB`, `install` alone refuses with `2 disks to install on - say which ... nothing written`, `install --disk 1 --erase-target` installs, and afterwards every byte of disk 2 is still zero.
+On the host: `cd devices && cargo test` (5 tests: every device the boot tests give QEMU gets its driver; the host bridge, a VGA card, an EHCI controller and an unknown Intel card get none; the counts; target names). `make install64-test` (entry 290) boots with two empty NVMe disks: `install --list` shows `disk 1: 128 MiB` and `disk 2: 48 MiB`, `install` alone refuses with `2 disks to install on - say which ... nothing written`, `install --disk 1 --erase-target` installs, and afterwards every byte of disk 2 is still zero.
 
 ### Read more
 

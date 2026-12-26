@@ -408,8 +408,8 @@ pub fn format<D: Sectors>(device: &mut D, kind: Option<Kind>, serial: u32, label
 /// The smallest and biggest volumes `format_as_mkfs_fat` makes: 16 and
 /// 128 MiB, in sectors - FAT16 with clusters of 4 sectors, where
 /// dosfstools' choices were measured (selfbuild-6) and are the few
-/// below. The EFI partitions of TheTaaJ's images are 16 MiB (the PC's)
-/// and 32 MiB (AArch64's).
+/// below. The EFI partitions of TheTaaJ's images are 32 MiB (the PC's
+/// and AArch64's); the installer's, 64 MiB, is made by `format`.
 pub const MKFS_FAT_SECTORS: (u64, u64) = (32 * 1024, 256 * 1024);
 
 /// Makes a new FAT16 volume on all of `device` as dosfstools' mkfs.fat

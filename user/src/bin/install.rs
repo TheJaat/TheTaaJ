@@ -7,7 +7,7 @@
 //!
 //! ```text
 //!   a GPT (K11), two partitions:
-//!     1  EFI system partition, 32 MiB at 1 MiB, FAT:
+//!     1  EFI system partition, 64 MiB at 1 MiB, FAT:
 //!          \EFI\BOOT\BOOTX64.EFI   the loader (the path firmware starts)
 //!          \kernel\kernel.elf      the kernel, which the loader reads
 //!          \kernel\menu.cfg        the boot menu, if /boot has one
@@ -54,9 +54,11 @@ use taajfs::partition::{bios_boot, gpt_table, Partition, ESP_GUID, GPT_FIRST, TA
 taaj::program!(main);
 
 const SECTOR: u64 = abi::block::SECTOR as u64;
-/// The EFI system partition: 32 MiB. The kernel is 3 MiB today; room
-/// for it and a few more (an old one kept, K134's updates).
-const ESP_SECTORS: u64 = 32 << 20 >> 9;
+/// The EFI system partition: 64 MiB (the user, 2026-12-26, j102-kernel-1:
+/// the kernel was 16.8 MB at stack-night-1, and 32 MiB no longer held
+/// kernels A and B). Room for both (K134's updates: `kernels try`
+/// removes the slot it replaces first), and a third to spare.
+const ESP_SECTORS: u64 = 64 << 20 >> 9;
 /// TaajFS's least: 16 MiB.
 const TAAJFS_SECTORS_MIN: u64 = 16 << 20 >> 9;
 /// The copy of the table at the disk's end: its 32 sectors of entries

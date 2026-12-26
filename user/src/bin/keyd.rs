@@ -68,13 +68,38 @@
 //! **The TPM's copy** (k182-3, K182): where there is a TPM (tpmd's "tpm",
 //! startup handle 4) and keyring.admin asks (TpmSeal), the system ring's
 //! master key is kept a second time, in /var/keys/ring.tpm, wrapped under
-//! a random key the TPM seals to PCRs 0, 7 and 9 - the firmware, Secure
-//! Boot's state, TheTaaJ's kernel. At its start keyd asks tpmd for random
-//! bytes, without waiting; when tpmd answers, it unseals the copy and the
-//! ring is unlocked with no passphrase. If those PCRs changed - a new
-//! kernel - the TPM refuses, the passphrase unlocks the ring, and the copy
-//! is sealed again to the PCRs as they are. Users' rings are never kept
-//! by the TPM.
+//! a random key the TPM seals to PCRs 0, 4, 7 and 9 - the firmware, the
+//! loader, Secure Boot's state, TheTaaJ's kernel. At its start keyd asks
+//! tpmd for random bytes, without waiting; when tpmd answers, it unseals
+//! the copy and the ring is unlocked with no passphrase. If those PCRs
+//! changed - a new kernel - the TPM refuses, the passphrase unlocks the
+//! ring, and the copy is sealed again to the PCRs as they are. Users'
+//! rings are never kept by the TPM.
+//!
+//! j102-kernel-1's second review: PCR 4, because without Secure Boot a
+//! loader of anyone's can extend PCR 9 with the real kernel's hash and
+//! start another kernel - the firmware's measurement of the loader itself
+//! changes. Every copy is also bound to the TPM's epoch, an NV counter of
+//! keyd's own (tpm2::EPOCH_INDEX): sealed for its next value, the counter
+//! then moved on, so a copy kept from before (a snapshot, a disk image)
+//! never unseals again. Nothing is sealed to a PCR 9 no kernel was
+//! measured into: zero (a BIOS start) or the loader's "not measured".
+//!
+//! **keyring.kernels** (j102-reseal-1, j102-kernel-1, J102): `kernels`
+//! keeps the copies in step with the A/B kernels. TpmNext seals a copy
+//! for an update's next start; KernelUp, at every start that came up,
+//! checks the slot `kernels good` names against PCR 9 - the command line
+//! and the EFI system partition are not trusted - and records that
+//! slot's kernel; once `kernels` has written boot.state, KernelSettle
+//! (checked again) seals the first copy to this start and moves the
+//! epoch on, so that the kernel before's copies and a failed try's no
+//! longer unseal - sealing nothing for the kernel named. keyd never
+//! settles by itself (third review: a timer did, and a try that unlocked
+//! by the next start's copy, then hung before "up", had A's copy ended
+//! under it): only a start that came up settles. KernelBack is TpmNext for the
+//! kernel before, only if it is the one recorded, and the record is this
+//! start's. Nothing that acts on the copies is done while the start's
+//! probe is pending (NOT_YET).
 
 #![no_std]
 #![no_main]
@@ -163,17 +188,26 @@ const BLUETOOTH: u64 = u64::MAX - 6;
 const KERNELS: u64 = u64::MAX - 7;
 /// keyring.wifi's (k218-wifi-1), likewise.
 const WIFI: u64 = u64::MAX - 8;
+/// init's pings (fifth review of j102-kernel-1), on keyd.ping.rx: named
+/// before SESSION_BIT is asked for too. After keyring.wifi's (k218-wifi-1).
+const PINGS: u64 = u64::MAX - 9;
 /// How long a host key's signature is remembered for Fresh (keyhost-1,
 /// T4): 2 minutes, twice sshd's LOGIN_GRACE (a minute from the key
 /// exchange to the log-in), so a slow but real log-in is not refused.
 const HOST_KEEP: u64 = 120 * abi::TICKS_PER_SECOND;
 /// The PCRs the TPM's copy is sealed to: the firmware (0), Secure Boot's
 /// state (7), TheTaaJ's kernel as boot-4 measures it (9).
-const TPM_PCRS: [u8; 3] = [0, 7, 9];
+const TPM_PCRS: [u8; 4] = [0, 4, 7, 9];
+/// PCR 9's place among TPM_PCRS's values (ascending).
+const PCR9_AT: usize = 3;
+const _: () = assert!(TPM_PCRS[PCR9_AT] == 9);
 /// How long keyd waits for each TPM command: within init's patience for
 /// keyd (keyd.service's watch, 10 s), as keyd answers nothing meanwhile.
 /// The primary key is an ECC one: fast, even on a real TPM.
 const TPM_WAIT: u64 = 8 * abi::TICKS_PER_SECOND;
+/// How many times an NV_Increment the TPM rate-limits (TPM_RC_NV_RATE)
+/// is asked again (`bump`, fifth review).
+const NV_RATE_TRIES: u32 = 9;
 /// TPM2_GetRandom of 8 bytes, as tpm2 would write it: the start's probe,
 /// sent without waiting for the answer.
 const TPM_PROBE_COMMAND: [u8; 12] = [0x80, 0x01, 0, 0, 0, 12, 0, 0, 0x01, 0x7B, 0, 8];
@@ -242,6 +276,14 @@ impl Storage for Disk {
     fn remove(&mut self, path: &str) -> Result<(), Error> {
         match self.0.remove(path) {
             Ok(()) | Err(FileError::Refused(Status::NotFound)) => Ok(()),
+            Err(_) => Err(Error::Storage),
+        }
+    }
+
+    fn rename(&mut self, from: &str, to: &str) -> Result<(), Error> {
+        match self.0.rename(from, to) {
+            Ok(()) => Ok(()),
+            Err(FileError::Refused(Status::NotFound)) => Err(Error::NoSuch),
             Err(_) => Err(Error::Storage),
         }
     }
@@ -399,6 +441,51 @@ struct Key {
     memory_signer: bool,
 }
 
+/// What TpmNext did (j102-reseal-1, j102-kernel-1).
+enum Next {
+    /// A copy sealed for the next start, to this PCR 9.
+    Sealed([u8; 32]),
+    /// The next start's PCRs are this start's: `resealed` if the first
+    /// copy was sealed again (it was not known to unseal now), `let_go`
+    /// if a copy for another kernel's start was removed.
+    Same { resealed: bool, let_go: bool },
+}
+
+/// What KernelUp did (j102-kernel-1, review).
+enum Up {
+    /// PCR 9 checked, the slot recorded (or to be, at the unlock).
+    Checked,
+    /// PCR 9 is zero: nothing could be checked, nothing done.
+    Unmeasured,
+}
+
+/// A slot's letter as `kernels` says it: 'a' is A.
+fn slot_name(slot: u8) -> char {
+    slot.wrapping_sub(b'a').wrapping_add(b'A') as char
+}
+
+/// Whether the copies may be sealed to a start whose PCR 9 is `pcr9`
+/// (j102-kernel-1, second review): not to one no kernel was measured
+/// into - the copy would unseal for whatever kernel such a start runs.
+fn sealable(pcr9: &[u8; 32]) -> Result<(), TpmFailed> {
+    tpm2::sealable_pcr9(pcr9).map_err(|why| {
+        TpmFailed::Unasked(String::from(match why {
+            tpm2::Unsealable::Zero => {
+                "PCR 9 is zero: no loader measured this start's kernel (a BIOS start - TheTaaJ's BIOS loader measures nothing - or firmware without TCG2), so a copy sealed to it would unseal for any kernel started that way: no copy is sealed or tried at such a start (the TPM's copy needs a UEFI start)"
+            }
+            tpm2::Unsealable::Unmeasured => "PCR 9 says the loader could not measure this start's kernel: no copy is sealed or tried at such a start",
+        }))
+    })
+}
+
+/// How long keyd's start may be still trying the TPM's copy before a
+/// request that depends on it is answered anyway (NOT_YET until then):
+/// with no TPM, tpmd never answers the probe.
+const PROBE_PATIENCE: u64 = 4 * TPM_WAIT;
+/// Status 14 (keyring version 13): keyd's start is still trying the TPM's
+/// copy - ask again.
+const NOT_YET: u8 = 14;
+
 /// Why the TPM's copy did not do what was asked (k182-3).
 enum TpmFailed {
     /// The ring's part: locked, no copy (NO_SUCH), a copy damaged or not
@@ -408,6 +495,16 @@ enum TpmFailed {
     NoTpm,
     /// The TPM refused, or tpmd could not carry a command: why.
     Tpm(String),
+    /// keyd's start is still trying the TPM's copy (j102-kernel-1): to be
+    /// asked again - acting now could remove the copy about to unlock.
+    NotYet,
+    /// Refused, FORGED, with why (j102-kernel-1): a kernel that is not the
+    /// one running, or not the one recorded.
+    Refused(String),
+    /// The TPM could not be asked what was needed (j102-kernel-1: PCR 9
+    /// for KernelUp): REFUSED with why - not FORGED, which there says the
+    /// kernel is not the one running.
+    Unasked(String),
 }
 
 impl TpmFailed {
@@ -428,9 +525,17 @@ impl TpmFailed {
                 reply.push(REFUSED);
                 reply.extend_from_slice(b"no TPM answers");
             }
-            TpmFailed::Tpm(why) => {
+            TpmFailed::Tpm(why) | TpmFailed::Refused(why) => {
                 reply.push(status(Error::Forged));
                 reply.extend_from_slice(why.as_bytes());
+            }
+            TpmFailed::Unasked(why) => {
+                reply.push(REFUSED);
+                reply.extend_from_slice(why.as_bytes());
+            }
+            TpmFailed::NotYet => {
+                reply.push(NOT_YET);
+                reply.extend_from_slice(b"keyd is still trying the TPM's copy: ask again");
             }
         }
     }
@@ -441,6 +546,9 @@ impl TpmFailed {
             TpmFailed::Ring(error) => println!("[keyd] the TPM's copy ({when}): {}", error.describe()),
             TpmFailed::NoTpm => println!("[keyd] the TPM's copy ({when}): no TPM answers"),
             TpmFailed::Tpm(why) => println!("[keyd] the TPM would not unseal the ring's copy ({when}: {why}): the passphrase unlocks it"),
+            TpmFailed::NotYet => {}
+            TpmFailed::Refused(why) => println!("[keyd] refused ({when}): {why}"),
+            TpmFailed::Unasked(why) => println!("[keyd] the TPM could not be asked ({when}): {why}"),
         }
     }
 }
@@ -467,11 +575,67 @@ struct Keyd {
     sessions: Vec<Option<Session>>,
     /// What keyring.host's keys signed lately, for Fresh (keyhost-1).
     host_signed: keyring::HostSigned,
+    /// The TPM's first copy unsealed at this start, or was sealed to its
+    /// PCRs since (j102-kernel-1): only then may the copy for the next
+    /// start go while the ring is locked (keyring::settle).
+    first_unseals: bool,
+    /// Until this tick keyd's start is still trying the TPM's copy (the
+    /// probe not answered): 0 once it has been tried.
+    probing_until: u64,
+    /// A KernelUp checked while the ring was locked: recorded at the
+    /// unlock.
+    pending_record: Option<(u8, [u8; 32])>,
+    /// A settle asked or due while the ring was locked: done at the
+    /// unlock (second review).
+    pending_settle: bool,
+    /// A copy for the next start was sealed at this start (`kernels
+    /// try`): KernelSettle leaves it.
+    next_sealed_here: bool,
+    /// The system volume's id, once asked.
+    volume: Option<[u8; 16]>,
+    /// init's pings (startup handle 10, fifth review): answered by the
+    /// loop, and between the TPM's increments and seals - each increment
+    /// asked again for up to 5.55 s while the TPM rate-limits NV writes,
+    /// longer than init's patience for keyd.
+    pings: Option<Handle>,
+}
+
+/// What TpmForget did to the TPM's counter (`Keyd::end_every_copy`).
+enum Ended {
+    /// Moved two on: no copy keyd sealed unseals.
+    Moved,
+    /// No TPM, or no counter: no copy with an epoch unseals.
+    NoCounter,
+    /// Not moved there: why.
+    Failed(String),
 }
 
 impl Keyd {
     fn bind(&self, channel: Handle, key: u64) {
         let _ = taaj::port_bind(self.port, channel, key, abi::wait::READY);
+    }
+
+    /// init's pings answered in the middle of long TPM work (sixth review:
+    /// unseals, seals and increments, each up to TPM_WAIT): not listened to
+    /// again here - a port key is posted when a message arrives while it
+    /// is bound, and the loop rebinds it after answering (`answer_pings`),
+    /// so a ping drained here leaves at most a key that finds nothing.
+    fn ping(pings: Option<Handle>) {
+        if let Some(pings) = pings {
+            let _ = taaj::answer_pings(pings);
+        }
+    }
+
+    /// init's pings answered (fifth review), and listened to again;
+    /// not again once init has let go of the channel.
+    fn answer_pings(&mut self) {
+        if let Some(pings) = self.pings {
+            if taaj::answer_pings(pings) {
+                self.bind(pings, PINGS);
+            } else {
+                self.pings = None;
+            }
+        }
     }
 
     /// `secret` handed out on `channel`; or `channel` closed, if keyd
@@ -820,10 +984,18 @@ impl Keyd {
         // keyring.kernels (j102-reseal-1): the TPM's copy sealed for an
         // update's kernel, and nothing else - no key, no state of the ring.
         if scope == Scope::Kernels
-            && !matches!(protocol::Request::decode(message), Some(protocol::Request::Ping(_) | protocol::Request::Version(_) | protocol::Request::TpmNext(_)))
+            && !matches!(protocol::Request::decode(message), Some(
+                    protocol::Request::Ping(_)
+                        | protocol::Request::Version(_)
+                        | protocol::Request::TpmNext(_)
+                        | protocol::Request::KernelUp(_)
+                        | protocol::Request::KernelSettle(_)
+                        | protocol::Request::KernelBack(_)
+                        | protocol::Request::TpmForgetNext(_)
+                ))
         {
             reply.push(REFUSED);
-            reply.extend_from_slice(b"not a request on keyring.kernels: it seals the TPM's copy for a kernel put in place, alone");
+            reply.extend_from_slice(b"not a request on keyring.kernels: it keeps the TPM's copies in step with the kernels, alone");
             if let Some(channel) = key_channel {
                 let _ = taaj::close(channel);
             }
@@ -989,6 +1161,8 @@ impl Keyd {
                             println!("[keyd] unlocked{}", if how == Unlocked::Made { ": a new ring made" } else { "" });
                             woken = true;
                             self.tpm_check_copy();
+                            self.drop_legacy();
+                            self.finish_pending();
                         }
                         Err(error) => {
                             if error == Error::Forged {
@@ -1040,7 +1214,7 @@ impl Keyd {
             },
             Some(protocol::Request::TpmSeal(_)) if admin => match self.tpm_seal() {
                 Ok(()) => {
-                    println!("[keyd] the ring's master key sealed to the TPM (PCRs 0, 7, 9)");
+                    println!("[keyd] the ring's master key sealed to the TPM (PCRs 0, 4, 7, 9, and the TPM's counter: every copy sealed before no longer unseals)");
                     reply.push(OK);
                 }
                 Err(failed) => {
@@ -1049,35 +1223,103 @@ impl Keyd {
                 }
             },
             Some(protocol::Request::TpmForget(_)) if admin => match self.ring.forget_tpm_copy(&mut self.disk) {
-                Ok(true) => {
-                    println!("[keyd] the TPM's copy forgotten: the passphrase alone unlocks the ring");
-                    reply.push(OK);
+                Ok(forgot) => {
+                    self.first_unseals = false;
+                    // A copy of the files kept elsewhere ends too (second
+                    // review): the counter moved past every copy it could
+                    // still let unseal (ninth review: two on - a seal cut
+                    // between its increments leaves copies one above it,
+                    // and an attacker may keep and put back their staged
+                    // files) - also with no copy here, as one kept
+                    // elsewhere may still be for it.
+                    let ended = self.end_every_copy();
+                    let said = match &ended {
+                        Ended::Moved => " (the TPM's counter moved on: no copy of it kept elsewhere unseals)",
+                        Ended::NoCounter => "",
+                        Ended::Failed(_) => " - but the TPM's counter could not be moved on: a copy of it kept elsewhere may still unseal",
+                    };
+                    if let Ended::Failed(why) = &ended {
+                        println!("[keyd] the TPM's counter could not be moved on at TpmForget ({why})");
+                    }
+                    if forgot {
+                        println!("[keyd] the TPM's copy forgotten: the passphrase alone unlocks the ring{said}");
+                        reply.push(OK);
+                    } else {
+                        if !matches!(ended, Ended::NoCounter) {
+                            println!("[keyd] no TPM copy to forget{said}");
+                        }
+                        reply.push(NO_SUCH);
+                    }
                 }
-                Ok(false) => reply.push(NO_SUCH),
                 Err(error) => reply.push(status(error)),
             },
             // j102-reseal-1 (J102): an update's kernel is in place.
-            Some(protocol::Request::TpmNext(protocol::TpmNext { kernel })) if admin || scope == Scope::Kernels => match self.tpm_next(kernel) {
-                Ok(Some(pcr9)) => {
-                    println!("[keyd] the TPM's copy sealed again for this start, and for the next: PCR 9 will be {}", hex(&pcr9));
+            Some(protocol::Request::TpmNext(protocol::TpmNext { kernel })) if admin || scope == Scope::Kernels => {
+                let done = self.tpm_next(kernel);
+                Self::next_reply(done, reply);
+            }
+            // j102-kernel-1 (review): `kernels good`, once a start is up -
+            // checked against PCR 9 before anything is done.
+            Some(protocol::Request::KernelUp(protocol::KernelUp { slot, kernel })) if admin || scope == Scope::Kernels => match self.kernel_up(slot, kernel) {
+                Ok(Up::Checked) => {
+                    if self.pending_record.is_some() {
+                        println!("[keyd] kernel {} came up (PCR 9 checked): recorded once the ring is unlocked", slot_name(slot));
+                    } else {
+                        println!("[keyd] kernel {} came up (PCR 9 checked): recorded", slot_name(slot));
+                    }
                     reply.push(OK);
-                    reply.extend_from_slice(b"next");
+                    reply.extend_from_slice(b"up");
                 }
-                Ok(None) => {
-                    println!("[keyd] the TPM's copy sealed again for this start; the next start's PCRs are the same (PCR 9 not measured here)");
+                Ok(Up::Unmeasured) => {
                     reply.push(OK);
-                    reply.extend_from_slice(b"same");
+                    reply.extend_from_slice(b"unmeasured");
                 }
                 Err(failed) => {
-                    failed.log("for the next start");
+                    failed.log("at the kernel's start");
+                    failed.reply(reply);
+                }
+            },
+            // Second review: after KernelUp and boot.state, the copies
+            // brought in step with the kernel that came up.
+            Some(protocol::Request::KernelSettle(protocol::KernelSettle { slot, kernel })) if admin || scope == Scope::Kernels => match self.kernel_settle(slot, kernel) {
+                Ok(Some((resealed, let_go))) => {
+                    Self::settle_log(resealed, let_go, &alloc::format!("kernel {} came up", slot_name(slot)));
+                    reply.push(OK);
+                    reply.extend_from_slice(b"settled");
+                }
+                Ok(None) => {
+                    reply.push(OK);
+                    reply.extend_from_slice(b"unmeasured");
+                }
+                Err(failed) => {
+                    failed.log("settling the copies");
+                    failed.reply(reply);
+                }
+            },
+            // `kernels back`: TpmNext for the kernel before, if it is the
+            // one recorded when it came up.
+            Some(protocol::Request::KernelBack(protocol::KernelBack { slot, kernel })) if admin || scope == Scope::Kernels => {
+                let done = self.kernel_back(slot, kernel);
+                Self::next_reply(done, reply);
+            }
+            // A copy for the next start that `kernels` did not use.
+            Some(protocol::Request::TpmForgetNext(_)) if admin || scope == Scope::Kernels => match self.settle() {
+                Ok((resealed, let_go)) => {
+                    Self::settle_log(resealed, let_go, "the copy for the next start unused");
+                    reply.push(OK);
+                }
+                Err(failed) => {
+                    failed.log("letting go of the next start's copy");
                     failed.reply(reply);
                 }
             },
             Some(protocol::Request::TpmUnlock(_)) if admin => match self.tpm_unlock() {
-                Ok(_) => {
+                Ok(by_next) => {
                     println!("[keyd] unlocked by the TPM");
                     reply.push(OK);
                     woken = true;
+                    self.unlocked_by_tpm(by_next);
+                    self.finish_pending();
                 }
                 Err(failed) => {
                     failed.log("asked");
@@ -1133,31 +1375,226 @@ impl Keyd {
         Ok(Tpm::new(Service { handle, wait: TPM_WAIT }))
     }
 
+    /// The epoch counter incremented (`Tpm::epoch_bump`), asked again
+    /// while the TPM rate-limits NV writes (third review): 50 ms, then
+    /// twice as long each time up to a second, nine times at most - 5.55 s
+    /// in all (fifth review: was 750 ms, little for a TPM that
+    /// throttles every write). init's pings are answered before each try
+    /// (`pings`): the waits outlast its patience for keyd. The counter's
+    /// value after it.
+    fn bump(tpm: &mut Tpm<Service>, pings: Option<Handle>) -> Result<u64, tpm2::Error> {
+        let mut wait = abi::TICKS_PER_SECOND / 20;
+        let mut tries = 0;
+        loop {
+            Self::ping(pings);
+            match tpm.epoch_bump() {
+                Err(tpm2::Error::Tpm(tpm2::RC_NV_RATE)) if tries < NV_RATE_TRIES => {
+                    taaj::sleep(wait.max(1));
+                    wait = (wait * 2).min(abi::TICKS_PER_SECOND);
+                    tries += 1;
+                }
+                answer => return answer,
+            }
+        }
+    }
+
+    /// The TPM's counter moved past every copy keyd could have sealed
+    /// (TpmForget, ninth review): to at least two above its value read -
+    /// a copy is for at most one above the counter (`keyring::seal_steps`)
+    /// - each increment read back.
+    fn end_every_copy(&mut self) -> Ended {
+        // No TPM granted: nothing to end.
+        let Ok(mut tpm) = self.tpm() else { return Ended::NoCounter };
+        let now = match tpm.epoch() {
+            Ok(Some(now)) => now,
+            // No copy with an epoch unseals without the counter.
+            Ok(None) => return Ended::NoCounter,
+            Err(error) if no_tpm(&error) => return Ended::NoCounter,
+            Err(error) => return Ended::Failed(error.describe()),
+        };
+        let Some(target) = keyring::forget_target(now) else { return Ended::Failed(String::from("the counter is at its end")) };
+        let mut moved = now;
+        while moved < target {
+            match Self::bump(&mut tpm, self.pings) {
+                Ok(value) => moved = value,
+                Err(error) => return Ended::Failed(error.describe()),
+            }
+        }
+        Ended::Moved
+    }
+
+    /// Copies staged by a seal cut off (third, fourth and fifth reviews):
+    /// put in place if the TPM's counter is at their epoch - the seal's
+    /// increment happened; removed if the counter passed them or is gone,
+    /// or a file is not whole. Below their epoch, a whole set is rolled
+    /// forward - one increment, the most a seal leaves owed (eighth
+    /// review) - only once one of its copies unseals at this start and
+    /// unlocks the ring (fifth review: a copy planted, not this ring's,
+    /// would end the copies in place for nothing) - the ring is then
+    /// unlocked by it, whether or not the counter can be moved: a counter
+    /// moved part of the way has ended the copies in place, and the staged
+    /// one is the only one that still unseals. Some(owed) when a staged
+    /// copy unlocked the ring - owed (as `tpm_unlock`'s "by the next
+    /// copy": KernelSettle seals anew) unless the first copy unlocked it
+    /// and was put in place; which one unlocked it is said in keyd's line
+    /// (sixth review). None otherwise, the copies in place then tried as
+    /// ever. Neither unsealing (a start of another kernel,
+    /// or not keyd's), they are kept, the counter not moved.
+    fn resolve_staged(&mut self) -> Result<Option<bool>, TpmFailed> {
+        let (staged, whole) = match self.ring.staged_copies(&mut self.disk) {
+            Ok((None, None)) => return Ok(None),
+            Ok((first, next)) => {
+                let epoch = |copy: &Option<keyring::TpmCopy>| copy.as_ref().map(|copy| tpm2::Sealed::from_bytes(&copy.sealed).ok().and_then(|sealed| sealed.epoch));
+                let (first, next) = (epoch(&first), epoch(&next));
+                // The first copy's epoch (the next is staged only with it).
+                let staged = first.flatten();
+                // The first there, and every one there for the same epoch.
+                let whole = first.is_some() && [first, next].iter().all(|epoch| epoch.is_none_or(|epoch| epoch.is_some() && epoch == staged));
+                (staged, whole)
+            }
+            Err(Error::Damaged) => (None, false),
+            Err(error) => return Err(TpmFailed::Ring(error)),
+        };
+        let mut tpm = match staged {
+            Some(_) => Some(self.tpm()?),
+            None => None,
+        };
+        let counter = match tpm.as_mut() {
+            Some(tpm) => tpm.epoch().map_err(TpmFailed::of)?,
+            None => None,
+        };
+        match keyring::staged_fate(staged, counter, whole) {
+            // Put in place, or rolled forward then put in place, only once
+            // one of them unseals and unlocks the ring (ninth review: for
+            // Promote too - a file planted at the counter's value, another
+            // ring's, would otherwise be put over the genuine copy in place).
+            fate @ (keyring::StagedFate::Promote | keyring::StagedFate::RollForward) => {
+                let (Some(target), Some(mut tpm)) = (staged, tpm) else { return Ok(None) };
+                let roll = fate == keyring::StagedFate::RollForward;
+                let (first, next) = self.ring.staged_copies(&mut self.disk).map_err(TpmFailed::Ring)?;
+                let by_first = match &first {
+                    Some(copy) => self.tpm_unlock_by(copy, counter).is_ok(),
+                    None => false,
+                };
+                let by_next = !by_first
+                    && match &next {
+                        Some(copy) => self.tpm_unlock_by(copy, counter).is_ok(),
+                        None => false,
+                    };
+                if !by_first && !by_next {
+                    if roll {
+                        println!("[keyd] the copies a cut-off seal staged for epoch {target} kept: neither unseals to this ring at this start, so the TPM's counter is not moved for them");
+                    } else {
+                        println!("[keyd] the copies a cut-off seal staged for epoch {target} kept: neither unseals to this ring at this start, so they are not put in place");
+                    }
+                    return Ok(None);
+                }
+                let which = if by_first { "the first (this start's)" } else { "the next start's" };
+                let moved = if roll { Self::bump(&mut tpm, self.pings) } else { Ok(target) };
+                let how = if roll { "and the TPM's counter moved to them now" } else { "the TPM's counter at them already" };
+                return Ok(Some(match moved {
+                    // The ring is unlocked from here: a file that cannot be
+                    // moved is said, never an error (the unlock's own
+                    // steps - waking, settling - must still run).
+                    Ok(moved) if moved == target => match self.ring.promote_staged(&mut self.disk) {
+                        Ok(_) => {
+                            if let Err(error) = self.ring.record_epoch::<Chosen>(target, &mut self.disk, &mut TaajRandom) {
+                                println!("[keyd] the TPM's new epoch was not recorded in the ring's file ({})", error.describe());
+                            }
+                            println!("[keyd] the copies a cut-off seal staged put in place: {which} unlocked the ring, {how}");
+                            // The first copy, put in place, is the staged one.
+                            !by_first
+                        }
+                        Err(error) => {
+                            println!("[keyd] the copies a cut-off seal staged: {} unlocked the ring, {how}, but they could not be put in place ({}): the next start puts them there", which, error.describe());
+                            true
+                        }
+                    },
+                    Ok(moved) => {
+                        if let Err(error) = self.ring.drop_staged(&mut self.disk) {
+                            println!("[keyd] the copies a cut-off seal staged could not be removed: {}", error.describe());
+                        }
+                        println!("[keyd] the copies a cut-off seal staged removed: {which} unlocked the ring, but the TPM's counter went to {moved}, past them");
+                        true
+                    }
+                    Err(error) => {
+                        println!("[keyd] the copies a cut-off seal staged kept for the next start: {} unlocked the ring, but the TPM's counter could not be moved to them ({})", which, error.describe());
+                        true
+                    }
+                }));
+            }
+            keyring::StagedFate::Drop => {
+                self.ring.drop_staged(&mut self.disk).map_err(TpmFailed::Ring)?;
+                println!("[keyd] the copies a cut-off seal staged removed: the TPM's counter passed them or is gone, or they are not whole");
+            }
+        }
+        Ok(None)
+    }
+
     /// The system ring unlocked by the TPM's copy (k182-3) - or, if the
     /// TPM will not unseal that one, by the copy sealed for this start
     /// before an update's kernel was put in place (j102-reseal-1). True
     /// if it was the next start's copy. The first copy's failure is the
-    /// one told, when neither unlocks.
+    /// one told, when neither unlocks. Nothing is tried while PCR 9 is
+    /// zero or the loader's "not measured" (second review): a copy sealed
+    /// to such a PCR 9 by an older keyd would unseal for any kernel
+    /// started that way. Copies a cut-off seal staged are settled first
+    /// (third review). And none is tried (third review) where the ring's
+    /// file records an epoch and the TPM's counter is gone or below it:
+    /// something else undefined it, and copies from before it - sealed
+    /// with no epoch - must not come back.
     fn tpm_unlock(&mut self) -> Result<bool, TpmFailed> {
-        let first = match self.ring.tpm_copy(&mut self.disk).map_err(TpmFailed::Ring)? {
-            Some(copy) => self.tpm_unlock_by(&copy),
-            None => Err(TpmFailed::Ring(Error::NoSuch)),
+        let staged = !matches!(self.ring.staged_copies(&mut self.disk), Ok((None, None)));
+        if !staged && self.ring.tpm_copy(&mut self.disk).map_err(TpmFailed::Ring)?.is_none() {
+            return Err(TpmFailed::Ring(Error::NoSuch));
+        }
+        sealable(&self.pcr9()?)?;
+        // The counter not readable: none tried. Its record read while
+        // locked, not checked: a changed one makes the copy FORGED by the
+        // ring's check once unsealed (`master_of_copy`).
+        let counter = self.tpm()?.epoch().map_err(TpmFailed::of)?;
+        let recorded = self.ring.recorded_epoch(&mut self.disk).map_err(TpmFailed::Ring)?;
+        if !keyring::counter_stands(recorded, counter) {
+            return Err(TpmFailed::Tpm(match counter {
+                None if recorded == keyring::UNKNOWN => String::from("the TPM's epoch counter is gone, and the ring's file does not tell where keyd last moved it, so no copy is tried"),
+                None => alloc::format!("the TPM's epoch counter is gone (keyd last moved it to {recorded}): something else undefined it, so no copy is tried"),
+                Some(now) => alloc::format!("the TPM's epoch counter is at {now}, below {recorded} where keyd last moved it: something else reset it, so no copy is tried"),
+            }));
+        }
+        // Staged copies first (third review), with the counter's check
+        // above done (fifth review: one may unlock the ring itself).
+        if let Some(by_next) = self.resolve_staged()? {
+            return Ok(by_next);
+        }
+        let Some(copy) = self.ring.tpm_copy(&mut self.disk).map_err(TpmFailed::Ring)? else {
+            return Err(TpmFailed::Ring(Error::NoSuch));
         };
+        let first = self.tpm_unlock_by(&copy, counter);
         match first {
             Ok(()) => Ok(false),
             // No TPM, or the ring's own failure (a damaged file, a copy
             // not this ring's): the next copy would fare no better.
             Err(TpmFailed::NoTpm) => Err(TpmFailed::NoTpm),
             Err(why) => match self.ring.tpm_next(&mut self.disk) {
-                Ok(Some(next)) => self.tpm_unlock_by(&next).map(|()| true).map_err(|_| why),
+                Ok(Some(next)) => self.tpm_unlock_by(&next, counter).map(|()| true).map_err(|_| why),
                 _ => Err(why),
             },
         }
     }
 
-    fn tpm_unlock_by(&mut self, copy: &keyring::TpmCopy) -> Result<(), TpmFailed> {
+    /// `copy` unsealed, the TPM's counter at `counter`.
+    fn tpm_unlock_by(&mut self, copy: &keyring::TpmCopy, counter: Option<u64>) -> Result<(), TpmFailed> {
         let sealed = tpm2::Sealed::from_bytes(&copy.sealed).map_err(|_| TpmFailed::Ring(Error::Damaged))?;
-        let mut bytes = self.tpm()?.unseal(&sealed).map_err(TpmFailed::of)?;
+        let mut tpm = self.tpm()?;
+        // A start may try up to four copies (sixth review): pings
+        // answered before each.
+        Self::ping(self.pings);
+        // A copy from before the TPM's counter was made, or for an epoch
+        // it passed (second review): not tried - a file kept from then.
+        if sealed.ended_by(counter) {
+            return Err(TpmFailed::Tpm(String::from("the copy was sealed before the TPM's counter last moved: a copy kept from then")));
+        }
+        let mut bytes = tpm.unseal(&sealed).map_err(TpmFailed::of)?;
         let key = if bytes.len() == 32 { Secret::of(&bytes) } else { None };
         crypto::ct::wipe(&mut bytes);
         let key = key.ok_or(TpmFailed::Ring(Error::Damaged))?;
@@ -1168,70 +1605,522 @@ impl Keyd {
     /// SHA-256 `kernel`, to be tried at the next start. The TPM's copy is
     /// sealed again to the PCRs as they are - the kernel running is the
     /// one the update falls back to - and a second copy to the PCRs the
-    /// next start will have (`tpm2::next_kernel_pcr`): PCRs 0 and 7 as
-    /// now, PCR 9 the new kernel's measurement. Its PCR 9 if one was
-    /// sealed; None if those PCRs are this start's (PCR 9 not measured),
-    /// an older next start's copy then removed. Only where a copy is
-    /// kept (NO_SUCH otherwise): sealing to the TPM is the user's choice.
-    fn tpm_next(&mut self, kernel: &[u8]) -> Result<Option<[u8; 32]>, TpmFailed> {
+    /// next start will have (`tpm2::next_kernel_pcr`): PCRs 0, 4 and 7 as
+    /// now, PCR 9 the new kernel's measurement: Sealed, with that PCR 9.
+    /// Both for the epoch's next value, the counter then moved to it
+    /// (`seal_copies`). Same if those PCRs are this start's (`kernel` is
+    /// the kernel running): the copies settled instead (`settle`). Only
+    /// where a copy is kept (NO_SUCH otherwise): sealing to the TPM is the
+    /// user's choice. Nothing for a start whose PCR 9 no kernel was
+    /// measured into. NOT_YET while the start's probe is pending.
+    fn tpm_next(&mut self, kernel: &[u8]) -> Result<Next, TpmFailed> {
         let kernel = <[u8; 32]>::try_from(kernel).map_err(|_| TpmFailed::Ring(Error::Length))?;
+        if self.probing() {
+            return Err(TpmFailed::NotYet);
+        }
         // No copy kept: nothing to say, locked or not (`kernels` then
         // says nothing either).
+        if self.ring.tpm_copy(&mut self.disk).map_err(TpmFailed::Ring)?.is_none() {
+            return Err(TpmFailed::Ring(Error::NoSuch));
+        }
+        let now = self.tpm()?.pcr_read(&TPM_PCRS).map_err(TpmFailed::of)?;
+        sealable(&now[PCR9_AT])?;
+        let mut next = now.clone();
+        next[PCR9_AT] = tpm2::next_kernel_pcr(&now[PCR9_AT], &kernel);
+        if next == now {
+            let (resealed, let_go) = self.settle()?;
+            return Ok(Next::Same { resealed, let_go });
+        }
+        if !self.ring.is_unlocked() {
+            return Err(TpmFailed::Ring(Error::Locked));
+        }
+        self.seal_copies(Some(&next))?;
+        // Put up at this start: never settled by keyd's own clock.
+        self.next_sealed_here = true;
+        Ok(Next::Sealed(next[PCR9_AT]))
+    }
+
+    /// TpmNext's and KernelBack's answer, and keyd's line.
+    fn next_reply(done: Result<Next, TpmFailed>, reply: &mut Vec<u8>) {
+        match done {
+            Ok(Next::Sealed(pcr9)) => {
+                println!("[keyd] the TPM's copy sealed again for this start, and for the next: PCR 9 will be {}", hex(&pcr9));
+                reply.push(OK);
+                // j102-kernel-1: the PCR 9 sealed to, for `kernels` to
+                // check against the bytes it put in place.
+                reply.extend_from_slice(b"next");
+                reply.extend_from_slice(&pcr9);
+            }
+            Ok(Next::Same { resealed, let_go }) => {
+                Self::settle_log(resealed, let_go, "the next start's PCRs are this start's");
+                reply.push(OK);
+                reply.extend_from_slice(b"same");
+            }
+            Err(failed) => {
+                failed.log("for the next start");
+                failed.reply(reply);
+            }
+        }
+    }
+
+    /// Whether keyd's start is still trying the TPM's copy (the probe not
+    /// answered, and not given up on).
+    fn probing(&self) -> bool {
+        self.probing_until != 0 && taaj::ticks() < self.probing_until
+    }
+
+    /// The system volume's id (second review: what the record of kernels
+    /// is bound to, with the epoch): from the file service, zeros for a
+    /// volume without one. Asked once; STORAGE if it cannot be.
+    fn volume(&mut self) -> Result<[u8; 16], Error> {
+        if let Some(volume) = self.volume {
+            return Ok(volume);
+        }
+        let space = self.disk.0.space(keyring::DIRECTORY).map_err(|_| Error::Storage)?;
+        let volume = space.volume_id.unwrap_or([0; 16]);
+        self.volume = Some(volume);
+        Ok(volume)
+    }
+
+    /// The TPM's copies sealed anew (j102-kernel-1, second review): the
+    /// first to TPM_PCRS as they are and, with `next`, a copy for the next
+    /// start to those values - both for the epoch counter's next value -
+    /// then the counter moved to it, so that every copy sealed before no
+    /// longer unseals, wherever its file was kept (a snapshot, a disk
+    /// image: no rollback). The new copies are staged (third review), not
+    /// written over the old: until the increment the files in place are
+    /// the old ones, and the staged ones are removed at the next start; a
+    /// crash after it leaves the staged ones put in place at the next
+    /// start (`resolve_staged`) - no crash leaves new copies in place
+    /// while the old ones still unseal. A copy for the next start not
+    /// sealed again here is ended by the increment. The counter is
+    /// defined at the first seal; an increment the TPM rate-limits is
+    /// asked again. The epoch is recorded in the ring's file, and the
+    /// record of kernels carried to it. Refused, nothing sealed, for a
+    /// PCR 9 no kernel was measured into.
+    fn seal_copies(&mut self, next: Option<&[[u8; 32]]>) -> Result<(), TpmFailed> {
+        if !self.ring.is_unlocked() {
+            return Err(TpmFailed::Ring(Error::Locked));
+        }
+        let mut tpm = self.tpm()?;
+        let now = tpm.pcr_read(&TPM_PCRS).map_err(TpmFailed::of)?;
+        sealable(&now[PCR9_AT])?;
+        if let Some(next) = next {
+            sealable(&next[PCR9_AT])?;
+        }
+        let epoch = tpm.epoch_make().map_err(|error| match error {
+            tpm2::Error::Argument(why) => TpmFailed::Unasked(alloc::format!("{why}: nothing sealed")),
+            error if no_tpm(&error) => TpmFailed::NoTpm,
+            error => TpmFailed::Unasked(alloc::format!(
+                "the TPM's counter for the copies could not be made or read ({}; its owner authorization must be empty): nothing sealed",
+                error.describe()
+            )),
+        })?;
+        // The counter moved on once, and confirmed there, before anything
+        // is sealed (eighth review, `keyring::seal_steps`): a copy for an
+        // epoch is only ever written after the counter was at the one
+        // below it, so every copy sealed before - kept anywhere, whatever
+        // the ring's file says - ends when this seal completes.
+        let steps = keyring::seal_steps(epoch).ok_or(TpmFailed::Unasked(String::from("the TPM's counter is at its end: nothing sealed")))?;
+        // From the first increment on, the copies in place no longer
+        // unseal (ninth review): a seal failing after it leaves
+        // KernelSettle and TpmForgetNext something to seal again. Cleared
+        // before it is asked - an increment whose answer is lost has
+        // happened all the same; at worst one seal more.
+        self.first_unseals = false;
+        match Self::bump(&mut tpm, self.pings) {
+            Ok(moved) if moved == steps.first => {}
+            // Something else moved it too: the next seal starts again from
+            // where it is.
+            Ok(moved) => {
+                return Err(TpmFailed::Unasked(alloc::format!(
+                    "the TPM's counter moved to {moved}, not {}: something else moved it - nothing sealed, and the copies in place no longer unseal",
+                    steps.first
+                )))
+            }
+            Err(error) => {
+                return Err(TpmFailed::Unasked(alloc::format!(
+                    "the TPM's counter could not be moved on before sealing ({}): nothing sealed, and the copies in place may no longer unseal - the passphrase at the next start",
+                    error.describe()
+                )))
+            }
+        }
+        let new = steps.epoch;
+        // Failing from here, the copies in place are ended already (ninth
+        // review: said).
+        let ended = |what: &str, why: &str| {
+            TpmFailed::Unasked(alloc::format!(
+                "{what} ({why}): nothing sealed, and the copies in place no longer unseal (the TPM's counter moved on) - the passphrase at the next start"
+            ))
+        };
+        let key = keyring::make_for(Kind::Seal, &mut TaajRandom).map_err(|error| ended("no key for the copies", error.describe()))?;
+        // Pings before each seal (sixth review): each a few TPM commands.
+        Self::ping(self.pings);
+        let sealed = tpm.seal_to(key.bytes(), &TPM_PCRS, &now, Some(new)).map_err(|error| ended("the TPM did not seal the copy", &error.describe()))?.to_bytes();
+        let staged_next = match next {
+            Some(next) => {
+                let key = keyring::make_for(Kind::Seal, &mut TaajRandom).map_err(|error| ended("no key for the copies", error.describe()))?;
+                Self::ping(self.pings);
+                let sealed = tpm.seal_to(key.bytes(), &TPM_PCRS, next, Some(new)).map_err(|error| ended("the TPM did not seal the next start's copy", &error.describe()))?.to_bytes();
+                Some((key, sealed))
+            }
+            None => None,
+        };
+        self.ring
+            .stage_tpm_copies::<Chosen>((&key, &sealed), staged_next.as_ref().map(|(key, sealed)| (key, sealed.as_slice())), &mut self.disk, &mut TaajRandom)
+            .map_err(|error| ended("the copies could not be staged", error.describe()))?;
+        let moved = match Self::bump(&mut tpm, self.pings) {
+            Ok(moved) => moved,
+            Err(error) => {
+                // Told by the counter itself if it answers (fourth
+                // review): at `new` it moved; below it - not moved, or
+                // part of the way - the staged copies stay, and the start
+                // after rolls them forward (`resolve_staged`), as it does
+                // when the counter cannot be read; gone or past it,
+                // something else has it, and they go. The next seal ends
+                // them in any case (`keyring::seal_steps`).
+                match tpm.epoch() {
+                    Ok(Some(now)) if now == new => now,
+                    Ok(Some(now)) if now < new => return Err(TpmFailed::of(error)),
+                    Ok(_) => {
+                        let _ = self.ring.drop_staged(&mut self.disk);
+                        return Err(TpmFailed::of(error));
+                    }
+                    Err(_) => return Err(TpmFailed::of(error)),
+                }
+            }
+        };
+        if moved != new {
+            let _ = self.ring.drop_staged(&mut self.disk);
+            return Err(TpmFailed::Unasked(alloc::format!(
+                "the TPM's counter moved to {moved}, not {new}: something else moved it - nothing sealed, and the copies in place no longer unseal"
+            )));
+        }
+        // Only now the new copies take the old ones' place: the counter
+        // ended those, wherever kept.
+        if let Err(error) = self.ring.promote_staged(&mut self.disk) {
+            return Err(TpmFailed::Unasked(alloc::format!(
+                "the copies sealed for the TPM's new epoch could not be put in place ({}): the next start puts them there",
+                error.describe()
+            )));
+        }
+        // Sealed to the PCRs as they are, for the epoch the counter is at:
+        // it unseals at this start.
+        self.first_unseals = true;
+        if let Err(error) = self.ring.record_epoch::<Chosen>(new, &mut self.disk, &mut TaajRandom) {
+            println!("[keyd] the TPM's new epoch was not recorded in the ring's file ({}): a counter undefined by something else is not told", error.describe());
+        }
+        match self.volume() {
+            Ok(volume) => {
+                let (from, to) = (keyring::KernelsBound { epoch, volume }, keyring::KernelsBound { epoch: new, volume });
+                if let Err(error) = self.ring.rebind_kernels::<Chosen>(&from, &to, &mut self.disk, &mut TaajRandom) {
+                    println!("[keyd] the record of kernels was not carried to the TPM's new epoch ({}): `kernels back` is refused until a slot comes up again", error.describe());
+                }
+            }
+            Err(error) => println!("[keyd] the record of kernels was not carried to the TPM's new epoch ({}): `kernels back` is refused until a slot comes up again", error.describe()),
+        }
+        Ok(())
+    }
+
+    /// The copies brought in step with the kernel running (j102-kernel-1,
+    /// second review): unless the first copy unsealed at this start (or
+    /// was sealed since) and no copy for the next start is kept or owed,
+    /// the first is sealed again to this start and the epoch moved on -
+    /// the kernel before's copies and a failed try's no longer unseal,
+    /// wherever kept - and the next start's file removed. Whether the
+    /// first was sealed again, and whether a next start's copy went.
+    /// Locked: done at the unlock (`pending_settle`), LOCKED answered; the
+    /// next start's file removed at once if the first copy unseals.
+    /// NO_SUCH where no TPM copy is kept: nothing is sealed then.
+    fn settle(&mut self) -> Result<(bool, bool), TpmFailed> {
+        if self.probing() {
+            return Err(TpmFailed::NotYet);
+        }
+        if self.ring.tpm_copy(&mut self.disk).map_err(TpmFailed::Ring)?.is_none() {
+            return Err(TpmFailed::Ring(Error::NoSuch));
+        }
+        // A damaged next start's file is kept as far as this goes: it goes.
+        let next_kept = !matches!(self.ring.tpm_next(&mut self.disk), Ok(None));
+        match keyring::settle(self.first_unseals, next_kept, self.pending_settle, self.ring.is_unlocked()) {
+            keyring::Settle::Nothing => return Ok((false, false)),
+            keyring::Settle::Wait { forget_next } => {
+                self.pending_settle = true;
+                if forget_next {
+                    let _ = self.ring.forget_tpm_next(&mut self.disk);
+                }
+                return Err(TpmFailed::Ring(Error::Locked));
+            }
+            keyring::Settle::Reseal => {}
+        }
+        self.seal_copies(None)?;
+        let let_go = self.ring.forget_tpm_next(&mut self.disk).map_err(TpmFailed::Ring)?;
+        self.pending_settle = false;
+        Ok((true, let_go))
+    }
+
+    /// `settle`'s lines.
+    fn settle_log(resealed: bool, let_go: bool, why: &str) {
+        if resealed {
+            println!("[keyd] the TPM's copy sealed again for this start ({why}): every copy sealed before - the kernel before's - no longer unseals");
+        }
+        if let_go {
+            println!("[keyd] the copy sealed for another kernel's start let go ({why})");
+        }
+    }
+
+    /// The kernel running checked (j102-kernel-1, review): `kernels`
+    /// says it is slot `slot`, whose file's SHA-256 is `kernel`. Neither
+    /// the slot (the command line) nor the file (the EFI system
+    /// partition) is trusted: PCR 9 must be what the loader measured for
+    /// that file - FORGED with why if not. None if PCR 9 is zero: nothing
+    /// can be told. NO_SUCH where no copy is kept: the TPM is not asked -
+    /// keyd answers nothing else while it waits for one, and on a machine
+    /// without a TPM that is TPM_WAIT at every start.
+    fn running(&mut self, slot: u8, kernel: &[u8]) -> Result<Option<[u8; 32]>, TpmFailed> {
+        let kernel = <[u8; 32]>::try_from(kernel).map_err(|_| TpmFailed::Ring(Error::Length))?;
+        if !matches!(slot, b'a' | b'b') {
+            return Err(TpmFailed::Ring(Error::BadName));
+        }
+        if self.probing() {
+            return Err(TpmFailed::NotYet);
+        }
+        if self.ring.tpm_copy(&mut self.disk).map_err(TpmFailed::Ring)?.is_none() {
+            return Err(TpmFailed::Ring(Error::NoSuch));
+        }
+        let pcr9 = self.pcr9()?;
+        match tpm2::running_kernel(&pcr9, &kernel) {
+            tpm2::Running::Is => Ok(Some(kernel)),
+            tpm2::Running::Unmeasured => Ok(None),
+            tpm2::Running::IsNot => Err(TpmFailed::Refused(alloc::format!(
+                "kernel {}'s file is not the kernel running: PCR 9 is {}, that file would give {}",
+                slot_name(slot),
+                hex(&pcr9),
+                hex(&tpm2::loader_pcr9(&kernel))
+            ))),
+        }
+    }
+
+    /// PCR 9 now. A TPM that would not say is told as one not asked
+    /// (REFUSED): FORGED, from KernelUp, says the kernel is not running.
+    fn pcr9(&self) -> Result<[u8; 32], TpmFailed> {
+        match self.tpm().and_then(|mut tpm| tpm.pcr_read(&[9]).map_err(TpmFailed::of)) {
+            Ok(values) => values.first().copied().ok_or(TpmFailed::Unasked(String::from("PCR 9 not read"))),
+            Err(TpmFailed::Tpm(why)) => Err(TpmFailed::Unasked(why)),
+            Err(failed) => Err(failed),
+        }
+    }
+
+    /// KernelUp (j102-kernel-1, review; second review: it no longer seals
+    /// or removes anything - `kernels` writes boot.state first, then asks
+    /// KernelSettle, so a crash between leaves every copy as it was): the
+    /// slot checked against PCR 9 (`running`), then recorded - what
+    /// KernelBack is checked against; while the ring is locked, at the
+    /// unlock. Unmeasured: nothing checked, nothing recorded.
+    fn kernel_up(&mut self, slot: u8, kernel: &[u8]) -> Result<Up, TpmFailed> {
+        let Some(kernel) = self.running(slot, kernel)? else { return Ok(Up::Unmeasured) };
+        if !self.ring.is_unlocked() {
+            self.pending_record = Some((slot, kernel));
+            return Ok(Up::Checked);
+        }
+        self.pending_record = None;
+        self.record(slot, &kernel);
+        Ok(Up::Checked)
+    }
+
+    /// Slot `slot`'s kernel recorded, bound to the epoch and the volume.
+    /// A record not written is said: `back` is refused then, the safe way.
+    fn record(&mut self, slot: u8, kernel: &[u8; 32]) {
+        let epoch = match self.tpm().and_then(|mut tpm| tpm.epoch().map_err(TpmFailed::of)) {
+            Ok(Some(epoch)) => epoch,
+            Ok(None) => {
+                println!("[keyd] kernel {}'s start not recorded: the TPM has no counter for the copies yet", slot_name(slot));
+                return;
+            }
+            Err(failed) => {
+                failed.log("recording the kernel");
+                return;
+            }
+        };
+        let recorded = self
+            .volume()
+            .and_then(|volume| self.ring.record_kernel::<Chosen>(slot, kernel, &keyring::KernelsBound { epoch, volume }, &mut self.disk, &mut TaajRandom));
+        if let Err(error) = recorded {
+            println!("[keyd] kernel {}'s start not recorded: {}", slot_name(slot), error.describe());
+        }
+    }
+
+    /// KernelSettle (j102-kernel-1, second review): the slot checked as
+    /// KernelUp checks it, then the copies settled. Unmeasured: nothing.
+    fn kernel_settle(&mut self, slot: u8, kernel: &[u8]) -> Result<Option<(bool, bool)>, TpmFailed> {
+        match self.running(slot, kernel)? {
+            // A copy for the next start sealed at this start (`kernels
+            // try`) sealed the first copy to this start too: nothing to
+            // settle, and the update's copy stays (third review).
+            Some(_) if self.next_sealed_here => Ok(Some((false, false))),
+            Some(_) => self.settle().map(Some),
+            None => Ok(None),
+        }
+    }
+
+    /// What waited for the ring to be unlocked: a KernelUp's record, a
+    /// settle owed.
+    fn finish_pending(&mut self) {
+        if !self.ring.is_unlocked() {
+            return;
+        }
+        if let Some((slot, kernel)) = self.pending_record.take() {
+            self.record(slot, &kernel);
+        }
+        if self.pending_settle {
+            match self.settle() {
+                Ok((resealed, let_go)) => Self::settle_log(resealed, let_go, "once unlocked"),
+                Err(failed) => failed.log("settling the copies, once unlocked"),
+            }
+        }
+    }
+
+    /// After the TPM unlocked the ring at this start (second review): a
+    /// first copy sealed before copies were bound to PCR 4 and the epoch
+    /// is sealed anew. Nothing is settled here (third review): a start
+    /// unlocked by the next start's copy may still hang before "up", and
+    /// the start after falls back on the first copy - only KernelSettle,
+    /// from a start that came up, ends it.
+    fn unlocked_by_tpm(&mut self, by_next: bool) {
+        self.first_unseals = !by_next;
+        if !by_next {
+            let old = match self.ring.tpm_copy(&mut self.disk) {
+                Ok(Some(copy)) => tpm2::Sealed::from_bytes(&copy.sealed).map(|sealed| sealed.epoch.is_none() || sealed.pcrs != TPM_PCRS).unwrap_or(false),
+                _ => false,
+            };
+            if old {
+                match self.seal_copies(None) {
+                    Ok(()) => println!("[keyd] the TPM's copy sealed again: it was sealed before copies were bound to PCR 4 and the TPM's counter"),
+                    Err(failed) => failed.log("sealed again"),
+                }
+            }
+        }
+        self.drop_legacy();
+    }
+
+    /// After an unlock, the first copy's new seal tried: a copy for the
+    /// next start sealed with no epoch (an older keyd's) removed from the
+    /// system volume (third review) - such a copy, kept anywhere, unseals
+    /// for whatever gives its PCRs while the TPM has no counter of keyd's,
+    /// and gives the master key, which never changes - but only once the
+    /// first copy carries an epoch. The first copy is never removed here
+    /// (fourth review): one with no epoch goes by being sealed over - at
+    /// this unlock, or, after an unlock by the next copy, at KernelSettle
+    /// (removed, every later request found no TPM copy and every start
+    /// asked for the passphrase); until then both stay, so that a start
+    /// that falls back still unlocks. Copies kept elsewhere stay: see the
+    /// journal's Not done.
+    fn drop_legacy(&mut self) {
+        let legacy = |copy: Result<Option<keyring::TpmCopy>, Error>| match copy {
+            Ok(Some(copy)) => tpm2::Sealed::from_bytes(&copy.sealed).is_ok_and(|sealed| sealed.epoch.is_none()),
+            _ => false,
+        };
+        let first_has_epoch = matches!(self.ring.tpm_copy(&mut self.disk), Ok(Some(copy)) if tpm2::Sealed::from_bytes(&copy.sealed).is_ok_and(|sealed| sealed.epoch.is_some()));
+        if first_has_epoch && legacy(self.ring.tpm_next(&mut self.disk)) {
+            match self.ring.forget_tpm_next(&mut self.disk) {
+                Ok(_) => println!("[keyd] the copy for the next start sealed with no epoch (an older keyd's) removed"),
+                Err(error) => println!("[keyd] the copy for the next start sealed with no epoch could not be removed: {}", error.describe()),
+            }
+        }
+    }
+
+    /// KernelBack (j102-kernel-1, review): `kernels back` - TpmNext for the
+    /// kernel before, slot `slot`, SHA-256 `kernel`, only if that is the
+    /// file recorded for the slot when a start of it last came up: the
+    /// EFI system partition is not authenticated, and its file could be
+    /// any kernel by now. And (second review) only if the record is this
+    /// start's: the other slot's entry is the kernel running (PCR 9) - and
+    /// a record sealed before the epoch moved, or on another volume,
+    /// opens as none.
+    fn kernel_back(&mut self, slot: u8, kernel: &[u8]) -> Result<Next, TpmFailed> {
+        let hash = <[u8; 32]>::try_from(kernel).map_err(|_| TpmFailed::Ring(Error::Length))?;
+        if !matches!(slot, b'a' | b'b') {
+            return Err(TpmFailed::Ring(Error::BadName));
+        }
+        if self.probing() {
+            return Err(TpmFailed::NotYet);
+        }
         if self.ring.tpm_copy(&mut self.disk).map_err(TpmFailed::Ring)?.is_none() {
             return Err(TpmFailed::Ring(Error::NoSuch));
         }
         if !self.ring.is_unlocked() {
             return Err(TpmFailed::Ring(Error::Locked));
         }
-        let now = self.tpm()?.pcr_read(&TPM_PCRS).map_err(TpmFailed::of)?;
-        let mut next = now.clone();
-        next[2] = tpm2::next_kernel_pcr(&now[2], &kernel);
-        self.tpm_seal()?;
-        if next == now {
-            self.ring.forget_tpm_next(&mut self.disk).map_err(TpmFailed::Ring)?;
-            return Ok(None);
+        let name = slot_name(slot);
+        let none = || TpmFailed::Refused(alloc::format!("no start of kernel {name} is recorded as having come up"));
+        let epoch = match self.tpm()?.epoch() {
+            Ok(Some(epoch)) => epoch,
+            Ok(None) => return Err(none()),
+            Err(error) => return Err(TpmFailed::Unasked(error.describe())),
+        };
+        let bound = keyring::KernelsBound { epoch, volume: self.volume().map_err(TpmFailed::Ring)? };
+        let other = if slot == b'a' { b'b' } else { b'a' };
+        let read = |keyd: &mut Keyd, slot: u8| match keyd.ring.kernel_recorded::<Chosen>(slot, &bound, &mut keyd.disk) {
+            Ok(recorded) => Ok(recorded),
+            Err(Error::Damaged) => Ok(None),
+            Err(error) => Err(TpmFailed::Ring(error)),
+        };
+        match read(self, slot)? {
+            Some(recorded) if recorded == hash => {}
+            Some(_) => return Err(TpmFailed::Refused(alloc::format!("kernel {name}'s file is not the one recorded when it last came up: it changed since"))),
+            None => return Err(none()),
         }
-        let key = keyring::make_for(Kind::Seal, &mut TaajRandom).map_err(TpmFailed::Ring)?;
-        let sealed = self.tpm()?.seal_to(key.bytes(), &TPM_PCRS, &next).map_err(TpmFailed::of)?;
-        self.ring.keep_tpm_next::<Chosen>(&key, &sealed.to_bytes(), &mut self.disk, &mut TaajRandom).map_err(TpmFailed::Ring)?;
-        Ok(Some(next[2]))
+        let pcr9 = self.pcr9()?;
+        match read(self, other)? {
+            Some(running) if tpm2::running_kernel(&pcr9, &running) == tpm2::Running::Is => {}
+            _ => {
+                return Err(TpmFailed::Refused(alloc::format!(
+                    "the record does not name the kernel running as kernel {}'s: it is not this start's",
+                    slot_name(other)
+                )))
+            }
+        }
+        self.tpm_next(kernel)
     }
 
-    /// The unlocked system ring's master key kept by the TPM: a new random
-    /// key sealed to TPM_PCRS as they are, the master key wrapped under it.
+    /// The unlocked system ring's master key kept by the TPM: sealed anew,
+    /// the epoch moved on (`seal_copies`).
     fn tpm_seal(&mut self) -> Result<(), TpmFailed> {
-        if !self.ring.is_unlocked() {
-            return Err(TpmFailed::Ring(Error::Locked));
-        }
-        let mut tpm = self.tpm()?;
-        let key = keyring::make_for(Kind::Seal, &mut TaajRandom).map_err(TpmFailed::Ring)?;
-        let sealed = tpm.seal(key.bytes(), &TPM_PCRS).map_err(TpmFailed::of)?;
-        self.ring.keep_tpm_copy::<Chosen>(&key, &sealed.to_bytes(), &mut self.disk, &mut TaajRandom).map_err(TpmFailed::Ring)
+        self.seal_copies(None)
     }
 
     /// After a passphrase unlock of the system ring: if there is a TPM
     /// copy and a TPM, the copy must unseal to this ring's master key -
-    /// if the PCRs changed (a new kernel), or the copy is not this ring's,
-    /// it is sealed again to the PCRs as they are now.
+    /// if the PCRs changed (a new kernel), the copy is not this ring's, or
+    /// it was sealed before copies were bound to PCR 4 and the epoch, it
+    /// is sealed again to the PCRs as they are now.
     fn tpm_check_copy(&mut self) {
         let Ok(Some(copy)) = self.ring.tpm_copy(&mut self.disk) else { return };
         let Ok(mut tpm) = self.tpm() else { return };
-        let why = match tpm2::Sealed::from_bytes(&copy.sealed).map_err(|_| TpmFailed::Ring(Error::Damaged)).and_then(|sealed| tpm.unseal(&sealed).map_err(TpmFailed::of)) {
+        let parsed = tpm2::Sealed::from_bytes(&copy.sealed).map_err(|_| TpmFailed::Ring(Error::Damaged));
+        let old = parsed.as_ref().map(|sealed| sealed.epoch.is_none() || sealed.pcrs != TPM_PCRS).unwrap_or(false);
+        Self::ping(self.pings);
+        let why = match parsed.and_then(|sealed| tpm.unseal(&sealed).map_err(TpmFailed::of)) {
             Ok(mut bytes) => {
                 let key = if bytes.len() == 32 { Secret::of(&bytes) } else { None };
                 crypto::ct::wipe(&mut bytes);
                 match key.map(|key| self.ring.tpm_copy_matches::<Chosen>(&key, &copy, &mut self.disk)) {
-                    Some(Ok(true)) => return,
+                    Some(Ok(true)) if !old => {
+                        self.first_unseals = true;
+                        return;
+                    }
+                    Some(Ok(true)) => "it was sealed before copies were bound to PCR 4 and the TPM's counter",
                     _ => "it is not this ring's",
                 }
             }
             // No TPM answering: the copy is left for when there is.
             Err(TpmFailed::NoTpm) => return,
-            Err(TpmFailed::Tpm(_)) => "the TPM would not unseal it: the PCRs changed",
+            Err(TpmFailed::Tpm(_)) => "the TPM would not unseal it: the PCRs changed, or a newer copy was sealed",
             Err(TpmFailed::Ring(_)) => "it is damaged",
+            // Not made by unsealing.
+            Err(TpmFailed::NotYet | TpmFailed::Refused(_) | TpmFailed::Unasked(_)) => return,
         };
         match self.tpm_seal() {
-            Ok(()) => println!("[keyd] the TPM's copy sealed again ({why}), to PCRs 0, 7, 9 as they are now"),
+            Ok(()) => println!("[keyd] the TPM's copy sealed again ({why}), to PCRs 0, 4, 7, 9 as they are now"),
             Err(failed) => failed.log("sealed again"),
         }
     }
@@ -1738,8 +2627,20 @@ fn main() -> i64 {
         users: Vec::with_capacity(USERS_MAX),
         sessions: Vec::with_capacity(SESSIONS_MAX),
         host_signed: keyring::HostSigned::new(HOST_KEEP),
+        first_unseals: false,
+        probing_until: 0,
+        pending_record: None,
+        pending_settle: false,
+        next_sealed_here: false,
+        volume: None,
+        pings: taaj::startup_handle(10),
     };
     keyd.bind(requests, REQUESTS);
+    // init's pings (fifth review): handle 10, if keyd.service grants it
+    // (9 is keyring.wifi's, k218-wifi-1).
+    if let Some(pings) = keyd.pings {
+        keyd.bind(pings, PINGS);
+    }
     keyd.bind(admin, ADMIN);
     // keyring.hibernate (keyd-hibernate-1): handle 3, if keyd.service
     // grants it.
@@ -1778,10 +2679,16 @@ fn main() -> i64 {
     // waited for - with no TPM nothing ever answers - and the copy
     // unsealed when it comes. Asked if there is a copy, or the disk cannot
     // be read yet to tell.
-    let probe = match (keyd.tpm, keyd.disk.read(keyring::TPM_FILE)) {
-        (Some(tpm), Ok(Some(_)) | Err(_)) => taaj::channel_create().ok().and_then(|(answer, theirs)| {
+    // Copies a cut-off seal staged count too (fourth review): a first seal
+    // cut off after its increment has no TPM_FILE yet.
+    let copies = [keyring::TPM_FILE, keyring::TPM_STAGED_FILE, keyring::TPM_NEXT_STAGED_FILE].iter().try_fold(false, |any, file| keyd.disk.read(file).map(|there| any || there.is_some()));
+    let probe = match (keyd.tpm, copies) {
+        (Some(tpm), Ok(true) | Err(_)) => taaj::channel_create().ok().and_then(|(answer, theirs)| {
             if taaj::send(tpm, &TPM_PROBE_COMMAND, &[theirs]).is_ok() {
                 keyd.bind(answer, TPM_PROBE);
+                // j102-kernel-1: until it is answered, requests that act
+                // on the TPM's copies are answered NOT_YET.
+                keyd.probing_until = taaj::ticks() + PROBE_PATIENCE;
                 Some(answer)
             } else {
                 let _ = taaj::close(theirs);
@@ -1807,7 +2714,11 @@ fn main() -> i64 {
     // A request that could not be received was said (once).
     let mut told = false;
     loop {
-        let Ok(Some(count)) = taaj::port_wait(port, &mut ready, None) else { return 3 };
+        let count = match taaj::port_wait(port, &mut ready, None) {
+            Ok(Some(count)) => count,
+            Ok(None) => continue,
+            Err(_) => return 3,
+        };
         for &which in &ready[..count] {
             if which == TPM_PROBE {
                 // tpmd answered: the TPM's copy unsealed, if the ring is
@@ -1816,19 +2727,28 @@ fn main() -> i64 {
                     let _ = taaj::receive(answer, &mut message, &mut []);
                     let _ = taaj::close(answer);
                 }
+                // Tried: what waited on it may act now.
+                keyd.probing_until = 0;
                 if !keyd.ring.is_unlocked() {
                     match keyd.tpm_unlock() {
                         Ok(false) => {
-                            println!("[keyd] unlocked by the TPM (PCRs 0, 7, 9 as when it was sealed)");
+                            println!("[keyd] unlocked by the TPM (PCRs as when it was sealed)");
                             keyd.wake();
+                            keyd.unlocked_by_tpm(false);
                         }
                         Ok(true) => {
-                            println!("[keyd] unlocked by the TPM (the copy sealed for this start: PCRs 0, 7, 9 as predicted)");
+                            println!("[keyd] unlocked by the TPM (the copy sealed for this start: PCRs as predicted)");
                             keyd.wake();
+                            keyd.unlocked_by_tpm(true);
                         }
                         Err(failed) => failed.log("at the start"),
                     }
                 }
+                keyd.finish_pending();
+                continue;
+            }
+            if which == PINGS {
+                keyd.answer_pings();
                 continue;
             }
             let slot = (which & ((1 << INDEX_BITS) - 1)) as usize;
