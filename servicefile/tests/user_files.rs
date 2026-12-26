@@ -129,7 +129,9 @@ fn what_must_not_swap_says_so() {
 fn who_may_make_code_says_so() {
     let mut jit: Vec<&str> = manifests::FILES.iter().filter(|(_, text)| servicefile::uses_jit(text)).map(|(name, _)| *name).collect();
     jit.sort_unstable();
-    assert_eq!(jit, ["jitcheck"], "the manifests that say `uses jit`");
+    // glspin, llvmjit and vkspin (k230-llvmpipe-1): llvmpipe, LLVM's JIT
+    // and lavapipe.
+    assert_eq!(jit, ["glspin", "jitcheck", "llvmjit", "vkspin"], "the manifests that say `uses jit`");
     for (name, text) in services::FILES {
         // A file of places (K76 step 2) read as its first place's, as
         // what_must_not_swap_says_so reads it (stack-night-2).

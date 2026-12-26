@@ -24,7 +24,8 @@ written into what LLVM makes (the producer of a bitcode module's symbol
 table), and rustc's output on TheTaaJ must be the host's byte for byte.
 LLVM_ENABLE_THREADS=1 builds it with threads (ports/llvm/taaj/llvm-config.txt
 has it without): rustc runs LLVM on threads of its own and refuses an LLVM
-that has none.
+that has none. LLVM_NATIVE_TARGET=1 names the CPU's own target as the
+native one (llvm-jit64: a JIT's InitializeNativeTarget needs it).
 
 Clang (ports/llvm/clang) is built the same way, beside LLVM: its
 libraries are found in its CMakeLists.txt files as LLVM's are, and
@@ -63,6 +64,7 @@ by side, one per CPU of the host.
 """
 
 import concurrent.futures
+import fcntl
 import os
 import re
 import shutil
@@ -897,6 +899,18 @@ def main():
     keep_going = os.environ.get("KEEP_GOING") == "1"
     gen = os.path.join(out, "gen")
 
+    # One LLVM build at a time among the trees beside each other
+    # (build/llvm/x86_64 and x86_64-jit, k230-llvmpipe-1): `make -j`
+    # with llvm64 and llvm-jit64 would otherwise run two builds of
+    # LLVM_JOBS compiles each, twice the memory. Held until this one ends.
+    os.makedirs(os.path.dirname(out), exist_ok=True)
+    lock = open(os.path.join(os.path.dirname(out), ".build-llvm.lock"), "w")
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        print(f"  LLVM    waiting for another LLVM build beside {out} to end", flush=True)
+        fcntl.flock(lock, fcntl.LOCK_EX)
+
     # 1. The configured headers.
     values = read_values()
     if os.environ.get("LLVM_ENABLE_THREADS"):
@@ -908,6 +922,17 @@ def main():
     values["LLVM_HOST_TRIPLE"] = f"{arch}-unknown-taaj"
     values["LLVM_DEFAULT_TARGET_TRIPLE"] = f"{arch}-unknown-taaj"
     values["LLVM_NATIVE_ARCH"] = "X86" if arch == "x86_64" else "AArch64"
+    # LLVM_NATIVE_TARGET=1 (k230-llvmpipe-1): the target LLVM runs on is
+    # the one it compiles for, as CMake says on a native build - so that
+    # InitializeNativeTarget() (LLVMInitializeNativeTarget, which Mesa's
+    # gallivm and every JIT call) knows which target to set up; without
+    # the six names it sets up none ("no targets are registered"). Only
+    # for a tree whose code runs where it is made (make llvm-jit64): the
+    # cross tools and rustc name their targets themselves, and the
+    # header's change would compile all of LLVM again.
+    if os.environ.get("LLVM_NATIVE_TARGET") == "1":
+        for name in ("TARGET", "TARGETINFO", "TARGETMC", "ASMPRINTER", "ASMPARSER", "DISASSEMBLER"):
+            values["LLVM_NATIVE_" + name] = "1"
     config = os.path.join(LLVM, "include", "llvm", "Config")
     for name in ("config.h", "llvm-config.h", "abi-breaking.h", "Targets.h"):
         configure(os.path.join(config, name + ".cmake"), os.path.join(gen, "include/llvm/Config", name), values)

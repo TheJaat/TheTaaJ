@@ -5,6 +5,7 @@ the screen.
     usage: glspin-check.py SCREEN.ppm WIDTHxHEIGHT [HASH]
            glspin-check.py hash PICTURE.ppm
            glspin-check.py compare SOFT.ppm GPU.ppm WIDTHxHEIGHT
+           glspin-check.py near SCREEN.ppm OTHER.ppm WIDTHxHEIGHT LEVELS PIXELS
 
 The window is found by glspin's clear colour (24, 44, 72), which nothing
 else on the desktop is: every pixel of it on the screen must lie in one
@@ -45,6 +46,13 @@ Bugs 5: each piece read rows of the picture too high or too low).
 `covered PICTURE.ppm` (k229-blend-1): the system's own screen (the
 lock's) is up over a GPU window drawing frames: not one pixel of
 glspin's clear colour, nor of magenta, may be on the screen.
+
+`near` (k230-llvmpipe-1) compares two drivers' first frames, each found
+on its screen as above: llvmpipe's and softpipe's are both GL's picture
+of the cube, but their arithmetic differs (llvmpipe's vectors of
+floats, softpipe's own), so not to the bit - at most PIXELS pixels of
+the box (the grip left out) may differ by more than LEVELS in a colour,
+and it says how many differ at all and by how much at most.
 
 `hash PICTURE.ppm` says that hash of a picture: of the host's first
 frame (build/mesa/host/glspin.ppm, written by `make mesa-host`) it is
@@ -272,6 +280,39 @@ def covered(path):
     print(f"the system's screen covers everything: no pixel of glspin's ({width}x{height} looked at)")
 
 
+def near(first, second, want, levels, pixels_allowed):
+    """How far apart the two screens' boxes of the clear colour are."""
+    boxes = []
+    for screen in (first, second):
+        left, top, width, height, _ = clear_box(screen)
+        if (width, height) != want:
+            fail(f"the clear colour spans {width}x{height} at ({left}, {top}), not {want[0]}x{want[1]}")
+        boxes.append((left, top))
+    width, height = want
+    differ = beyond = most = 0
+    for y in range(height):
+        right = width - GRIP if y >= height - GRIP else width
+        rows = []
+        for (left, top), screen in zip(boxes, (first, second)):
+            start = ((top + y) * screen[0] + left) * 3
+            rows.append(screen[2][start:start + right * 3])
+        if rows[0] == rows[1]:
+            continue
+        for x in range(right):
+            a, b = rows[0][x * 3:x * 3 + 3], rows[1][x * 3:x * 3 + 3]
+            if a != b:
+                apart = max(abs(p - q) for p, q in zip(a, b))
+                differ += 1
+                most = max(most, apart)
+                if apart > levels:
+                    beyond += 1
+    found = (f"{differ} of {width * height} pixels differ, by {most} levels at most; "
+             f"{beyond} by more than {levels}")
+    if beyond > pixels_allowed:
+        fail(f"{found} - more than {pixels_allowed}")
+    print(found)
+
+
 def main():
     if len(sys.argv) == 3 and sys.argv[1] in ("shadow", "covered"):
         (shadow if sys.argv[1] == "shadow" else covered)(sys.argv[2])
@@ -281,6 +322,10 @@ def main():
         return
     if len(sys.argv) == 5 and sys.argv[1] == "compare":
         compare(sys.argv[2], sys.argv[3], sys.argv[4])
+        return
+    if len(sys.argv) == 7 and sys.argv[1] == "near":
+        near(read_ppm(sys.argv[2]), read_ppm(sys.argv[3]), tuple(int(n) for n in sys.argv[4].split("x")),
+             int(sys.argv[5]), int(sys.argv[6]))
         return
     if len(sys.argv) == 3 and sys.argv[1] == "hash":
         picture = read_ppm(sys.argv[2])

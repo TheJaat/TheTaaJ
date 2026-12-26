@@ -24,10 +24,15 @@
  * is what runs on both.
  *
  * The shaders are SPIR-V, written by this file (spirv_vertex,
- * spirv_fragment): there is no GLSL compiler for Vulkan on the build
- * machines (glslang is not one of TheTaaJ's host tools), and two small
- * shaders written out instruction by instruction, each with its GLSL
- * beside it, are clearer than a blob of words made elsewhere.
+ * spirv_fragment): two small shaders written out instruction by
+ * instruction, each with its GLSL beside it, are clearer than a blob of
+ * words made by a tool. (glslang is a pinned host tool since
+ * k230-llvmpipe-1, `make host-glslang`, for Mesa's own shaders; these
+ * stay as they are, so the file builds on any machine.)
+ *
+ * On TheTaaJ (k230-llvmpipe-1) it is linked with lavapipe built static
+ * by tools/build-mesa.sh, and its manifest gives it the jit handle:
+ * lavapipe compiles every shader to machine code with LLVM as it runs.
  *
  * The first frame is made to be the same on every machine to the bit,
  * as glspin's: its turn is a fixed matrix (no sinf, cosf), its products

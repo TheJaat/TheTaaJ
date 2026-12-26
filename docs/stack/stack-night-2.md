@@ -527,3 +527,32 @@ the same fix (`ipcbench ways` after the untraced calls) and its journal
 - user/src/bin/ipcbench.rs: ours (`ways` with k251-regs-1's register
   comparison and k251's both ways; theirs' `ways` has the second only).
 - Nothing to build beyond the test script (`sh -n` passes).
+
+### 14. k230-llvmpipe-1 (ff757d3a3)
+
+llvmpipe on TheTaaJ: LLVM's JIT (`make llvm-jit64`), Mesa with
+llvmpipe and lavapipe, glslang a pinned host tool, llvmpipe64-test
+(only where Mesa is built with LLVM: MESA_LLVM=auto). No kernel or
+bootloader change.
+- Makefile, run-disk: theirs' check-and-grow of an existing run disk
+  (fsck clean, grown to RUN_DISK_BLOCKS), then the stack's `.topack`
+  cleanup and its program list with PAGED_DISK_PROGRAMS.
+- Makefile, TEST64_MESA_PARTS: theirs (llvmpipe64-test where
+  TEST64_MESA_LLVM), then the stack's TEST64_SC lines (office-1).
+- Makefile, TEST64_SHARED: the stack's (libc-shared64, libc-package64,
+  sc64/sc-host, the riscv64-netdebug comment) with theirs'
+  `$(if $(TEST64_MESA_LLVM),llvmjit64)` after mesa64.
+- docs/gl.md: the stack's virglcheck item, theirs' llvmpipe item and
+  its "Next" (glmark2 only).
+- docs/items/era-19.md K230: theirs' k230-llvmpipe-1 paragraph added
+  to the stack's row (after k230-vulkan-1's, where theirs put it).
+- user/manifests/glspin.manifest: both comments in one; `uses gpu3d`,
+  files, tmp (k229) and `uses jit`. list.rs: virglcheck and vkspin.
+- ports/mesa/glspin.c: k229's --tick, --mark-memory and --compare and
+  theirs' --driver, in the doc, the variables and the usage line.
+- ports/mesa/glspin-check.py: k229's compare/shadow/covered and theirs'
+  `near`, in the usage, the docs, the functions and main.
+- Checks: glspin-check-test.py and source-archive-test.py pass;
+  servicefile 61 + 7; kernel64 and cprogs64 built, no warnings.
+  llvmpipe64-test is not built here (no LLVM JIT or glslang built in
+  this tree: MESA_LLVM=auto leaves it out of test64).
