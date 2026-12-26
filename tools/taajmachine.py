@@ -151,10 +151,14 @@ class Machine:
     def stop(self):
         """Switched off (QEMU told to quit): for the end of a run."""
         if self.alive():
-            try:
-                self._qmp({"execute": "quit"})
-            except (OSError, Stall, ValueError):
-                pass
+            # A machine that stalled before its shell has no QMP
+            # connection yet (big-usb-fault-1: a reboot after a lying
+            # disk cache): killed below instead.
+            if getattr(self, "qmp_file", None) is not None:
+                try:
+                    self._qmp({"execute": "quit"})
+                except (OSError, Stall, ValueError):
+                    pass
             try:
                 self.qemu.wait(timeout=10)
             except subprocess.TimeoutExpired:

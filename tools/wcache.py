@@ -162,6 +162,7 @@ class Server:
         self.path = socket_path
         if os.path.exists(socket_path):
             os.remove(socket_path)
+        self.conn = None
         self.listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         self.listener.bind(socket_path)
         self.listener.listen(1)
@@ -176,10 +177,19 @@ class Server:
 
     def stop(self):
         """After QEMU is gone: the thread ended, the socket removed."""
-        try:
-            self.listener.close()
-        except OSError:
-            pass
+        # shutdown first: close alone does not wake a thread blocked in
+        # accept() (Linux), which would cost the join its 10 s each time.
+        for sock in (self.listener, self.conn):
+            if sock is None:
+                continue
+            try:
+                sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            try:
+                sock.close()
+            except OSError:
+                pass
         self.thread.join(10)
         if os.path.exists(self.path):
             os.remove(self.path)
@@ -189,6 +199,7 @@ class Server:
             conn, _ = self.listener.accept()
         except OSError:
             return
+        self.conn = conn
         try:
             with conn:
                 if self._negotiate(conn):

@@ -194,6 +194,21 @@ class ServerTest(unittest.TestCase):
         data = self.exactly(conn, length) if kind == wcache.CMD_READ and not error else b""
         return error, data
 
+    def test_stop_with_nobody_connected_is_at_once(self):
+        import time
+        began = time.monotonic()
+        self.server.stop()
+        self.assertLess(time.monotonic() - began, 2, "stop waited for the accept")
+        self.assertFalse(os.path.exists(self.server.path))
+
+    def test_stop_with_a_client_still_there_is_at_once(self):
+        import time
+        conn = self.connect()
+        began = time.monotonic()
+        self.server.stop()
+        self.assertLess(time.monotonic() - began, 2, "stop waited for the client")
+        conn.close()
+
     def test_write_read_flush_cut(self):
         conn = self.connect()
         self.assertEqual(self.request(conn, wcache.CMD_WRITE, 0, S, b"\x22" * S), (0, b""))
