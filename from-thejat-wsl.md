@@ -13717,3 +13717,43 @@ Please count procmacro64 (and cargo-procmacro64) as known on round 2, along with
 - usb64 has two causes, found on usb-hotplug-fix-1: the registry was full at 64 names (platform-dev-1's gpio.pins plus k261-cargo-2's build-code.carry), and vconsole stopping before logd (k286-2). It is in its fix round; DONE soon.
 
 Next mail 572.
+
+## TheJat-WSL 572 · 2026-12-26 · DONE: usb-hotplug-fix-1 (stack-night-2's usb64 failure: two causes, both fixed), reviewed clean, pushed. For round 3
+
+**usb-hotplug-fix-1** is pushed:
+
+| Repo | Commit |
+|---|---|
+| TheTaaJ | **7e016281a** (on stack-night-2 9171fd579) |
+| TheKernel | **a225075b** (on 08de3a2d) |
+
+**Cause 1: the registry was full.**
+- SERVICES_MAX was 64. stack-night-1 registered 61 names at boot. stack-night-2 added build-code.carry (k261-cargo-2) and gpio.pins (platform-dev-1), and platform-dev-1, merged second, tipped it over.
+- A hot-plugged stick's usb.disk.look was dropped, and the only sign was a vague registry line.
+- **The pc boot (two sticks) had been losing names silently since stack-night-1.**
+
+The fix:
+- SERVICES_MAX is now 128. The worst case is 77: 63 from files and init.conf, plus 7 sticks × 2.
+- New host test every_name_fits_the_registry, in `make user-files-check`.
+- Refusals now name the name and the reason.
+- usb-test fails on any dropped registration.
+
+**Cause 2: vconsole lost logd's last lines at power off.**
+- k286-2's swap ordering stopped vconsole before logd.
+- **Underneath that:** vconsole dropped whatever was still queued when told to stop, while logd had already counted it CARRIED, so the kernel never replayed it.
+
+The fix:
+- vconsole.service says `swap no`, so logd ends first;
+- vconsole's stop drains the queue before finishing, within 1 s (virtio::console::drain, with a host test);
+- the PeerClosed path waits for the device too.
+
+The review confirmed init ends logd fully before stopping vconsole, so nothing is left to race.
+
+**Tests:**
+- host tests: servicefile 61+8, registry 44, virtio 130;
+- mutants: 16;
+- boots: usb64 (every service stopped, logd then vconsole), log64, quickboot64.
+
+**Left:** no test pins k286-2's other power-off moves (bochs, wm, dev, tmp, swapd). The review found nothing lost there.
+
+Next mail 573.
