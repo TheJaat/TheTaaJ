@@ -81,6 +81,7 @@ const _: () = assert!(
         && usb::audio::LEAD_STEP_MS == hda::LEAD_STEP_MS
         && usb::audio::LEAD_MOST_MS == hda::LEAD_MOST_MS
         && usb::audio::RELAX_MS == hda::RELAX_MS
+        && usb::audio::START_GRACE_MS == hda::START_GRACE_MS
 );
 /// A batch: this long, or fewer packets if they are long (a page holds
 /// a batch) or more than a batch may have.
@@ -414,9 +415,12 @@ impl Driver {
             }
             let draining = stream.draining.is_some();
             if self.in_flight.is_empty() && stream.flowing && !draining && stream.queue.len() < self.speaker.map_or(1, |s| s.batch().1) {
-                // Nothing left to send: the speaker hears silence.
-                stream.underruns += 1;
-                stream.lead.underrun(stream.played);
+                // Nothing left to send: the speaker hears silence -
+                // unless in the start grace (the device's own buffer
+                // took the first batches at once: `Lead::underrun`).
+                if stream.lead.underrun(stream.played) {
+                    stream.underruns += 1;
+                }
                 stream.flowing = false;
             }
         }

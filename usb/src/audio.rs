@@ -728,6 +728,13 @@ pub const LEAD_MS: u32 = 10;
 pub const LEAD_STEP_MS: u32 = 10;
 pub const LEAD_MOST_MS: u32 = 100;
 pub const RELAX_MS: u32 = 5000;
+/// The first this many ms of a stream played do not count as underruns
+/// (`hda::START_GRACE_MS`'s rule): a device with a buffer of its own -
+/// QEMU's `usb-audio` - takes the first batches at once, faster than it
+/// plays them, and the controller answers them so; nothing is heard
+/// missing. With a 10 ms lead every sound began with such an
+/// "underrun" and its lead grown to 20 ms (small-audio-1's first boot).
+pub const START_GRACE_MS: u32 = 100;
 
 /// A stream's lead (`LEAD_MS`'s rule), counted in the speaker's frames
 /// played - what the bus has answered - since the stream's start.
@@ -760,11 +767,17 @@ impl Lead {
         (u64::from(self.rate) * u64::from(self.ms) / 1000) as usize
     }
 
-    /// The speaker ran dry with `played` frames played: a step longer.
-    pub fn underrun(&mut self, played: u64) {
+    /// The speaker ran dry with `played` frames played: a step longer,
+    /// and true - unless in the start grace (`START_GRACE_MS`): then not
+    /// an underrun, false.
+    pub fn underrun(&mut self, played: u64) -> bool {
+        if played < u64::from(self.rate) * u64::from(START_GRACE_MS) / 1000 {
+            return false;
+        }
         self.ms = (self.ms + LEAD_STEP_MS).min(LEAD_MOST_MS);
         self.most = self.most.max(self.ms);
         self.steady_since = played;
+        true
     }
 
     /// `played` frames played so far: a lead that grew, steady for
@@ -1410,19 +1423,23 @@ pub(crate) mod tests {
         // Steady from the start: never shorter than LEAD_MS.
         l.played(10_000_000);
         assert_eq!(l.ms(), 10);
+        // In the first 100 ms (4800 frames) a dry speaker is the
+        // device filling its own buffer: not an underrun.
+        assert!(!l.underrun(0) && !l.underrun(4799));
+        assert_eq!((l.ms(), l.most()), (10, 10));
         // Two stalls: 30 ms.
-        l.underrun(1000);
-        l.underrun(2000);
+        assert!(l.underrun(4800));
+        assert!(l.underrun(6000));
         assert_eq!((l.ms(), l.most(), l.frames()), (30, 30, 1440));
         // Not back before 5 s from the last underrun.
-        l.played(2000 + 239_999);
+        l.played(6000 + 239_999);
         assert_eq!(l.ms(), 30);
         // One step at 5 s, not two.
-        l.played(2000 + 240_000);
+        l.played(6000 + 240_000);
         assert_eq!((l.ms(), l.most(), l.frames()), (20, 30, 960), "the lead now, not its longest");
-        l.played(2000 + 240_000 + 239_999);
+        l.played(6000 + 240_000 + 239_999);
         assert_eq!(l.ms(), 20, "the step back starts the 5 s again");
-        l.played(2000 + 480_000);
+        l.played(6000 + 480_000);
         assert_eq!((l.ms(), l.most()), (10, 30));
         // An underrun after a step back starts the 5 s again too.
         l.underrun(1_000_000);
