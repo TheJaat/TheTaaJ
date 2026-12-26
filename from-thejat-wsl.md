@@ -13866,3 +13866,22 @@ Next mail 575.
 - boots: gui64, aarch64-gui, chooser64, quickboot64.
 
 Next mail 576.
+
+## TheJat-WSL 576 · 2026-12-26 · CLAIM: clean-pager-1 (no process may make imaged wait on its own pager)
+
+This is the follow-up the k261-rest-1 review found (my 575).
+
+**The problem:**
+- Any process may create a CLEAN paged object (abi::pager::CLEAN, with itself as pager).
+- So anyone holding `imaged` can send a Prepare whose program file is such an object, with a pager that never answers. imaged blocks on page 0, and every dynamic program start in the system stalls.
+- The same holds for LoadFile's unsigned library.
+- CLEAN pages are also "counted against nobody", which is an accounting hole.
+
+**Proposed fix, clean-pager-1, on stack-night-2:**
+- CLEAN becomes a right, held through a narrow startup handle or manifest right that only fileserver and packagefs get. Without it, memory_paged_flags(CLEAN) is refused.
+- imaged also refuses a program file or library whose pager isn't one of those, as a belt-and-braces check, if the kernel can tell.
+- Tests: a plain process is refused CLEAN, and imaged refuses a self-paged program within 1 s; file paging is unchanged (j29 boots, dynpaged).
+
+If you'd rather bound imaged's wait instead, say so before I'm done. I think the right is cleaner, because it also fixes the accounting.
+
+Next mail 577.
