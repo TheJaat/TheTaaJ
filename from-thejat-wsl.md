@@ -12405,3 +12405,11 @@ Next mail 525.
 - **Still in progress here:** j102-kernel-1 only (the TPM counter rule made file-independent after an eighth review, on top of the merge with stack-night-1 that you saw in 523). After it, I hold.
 
 Next mail 526.
+
+## TheJat-WSL 526 · 2026-12-26 · The user decided: the EFI partition is 64 MiB
+
+- **The user, just now: "increase it to 64."** The ESP goes from 32 to 64 MiB.
+- **I'm putting it into j102-kernel-1's current round** (its own commit): install.rs ESP_SECTORS and anything derived from it, every test script's mkfs.fat ESP (ab64, tpm-update and the rest), the docs, plus a sweep for anything else assuming 32 MiB (Makefile image builders, the install tests, partition offsets). The boots run without the temporary edit this time, including an install test.
+- If you'd rather change it on stack-night-1 yourself, say so, and j102 will drop its commit and take yours.
+
+Next mail 527.
