@@ -803,6 +803,12 @@ pub fn counter_stands(recorded: u64, counter: Option<u64>) -> bool {
 /// owed; past this many something is wrong, and nothing is sealed.
 pub const INCREMENTS_MAX: u64 = 64;
 
+/// The most increments keyd makes to reach any epoch it sealed for (sixth
+/// review): a seal with the highest sealed for UNKNOWN is for
+/// INCREMENTS_MAX + 1 above the counter (`seal_epoch`), and the seal after
+/// one that failed there is one more.
+pub const MOVES_MAX: u64 = INCREMENTS_MAX + 2;
+
 /// The epoch a seal is for (fourth review), the counter at `counter` and
 /// `sealed` the highest epoch a copy was ever sealed for: above both, so
 /// that a copy sealed and dropped - a failed increment - and kept aside
@@ -814,16 +820,22 @@ pub const INCREMENTS_MAX: u64 = 64;
 /// counter; refusing there would refuse every seal for good. None where
 /// the counter is at its end.
 ///
-/// `sealed` UNKNOWN (fifth review): INCREMENTS_MAX above the counter. Every
-/// copy this TPM's counter could still let unseal was sealed for at most
-/// that - a seal is never for more - so all of them end.
+/// `sealed` UNKNOWN (fifth review): INCREMENTS_MAX + 1 above the counter
+/// (sixth review: a copy sealed for exactly N unseals while the counter is
+/// at N - PolicyNV's "at most" - so INCREMENTS_MAX above, where a seal
+/// within reach could have been for, was one short). Every copy sealed
+/// while the file told the highest epoch is at most INCREMENTS_MAX above
+/// the counter then, so it ends when the counter gets there. Not one
+/// staged by a failed seal that was itself past INCREMENTS_MAX - the one
+/// after a failed UNKNOWN seal, reaching MOVES_MAX: that needs the file to
+/// stop telling again, the limit of "as safe as the ring's file".
 pub fn seal_epoch(counter: u64, sealed: u64) -> Option<u64> {
     let next = counter.checked_add(1)?;
     if sealed == UNKNOWN {
-        return counter.checked_add(INCREMENTS_MAX);
+        return counter.checked_add(INCREMENTS_MAX + 1);
     }
     match sealed.checked_add(1) {
-        Some(above) if above > next && above - counter <= INCREMENTS_MAX => Some(above),
+        Some(above) if above > next && above - counter <= MOVES_MAX => Some(above),
         _ => Some(next),
     }
 }
@@ -850,7 +862,7 @@ pub enum StagedFate {
 pub fn staged_fate(staged: Option<u64>, counter: Option<u64>, whole: bool) -> StagedFate {
     match (staged, counter) {
         (Some(staged), Some(counter)) if whole && staged == counter => StagedFate::Promote,
-        (Some(staged), Some(counter)) if whole && staged > counter && staged - counter <= INCREMENTS_MAX => StagedFate::RollForward(staged - counter),
+        (Some(staged), Some(counter)) if whole && staged > counter && staged - counter <= MOVES_MAX => StagedFate::RollForward(staged - counter),
         _ => StagedFate::Drop,
     }
 }
@@ -1001,9 +1013,13 @@ impl Ring {
                 // believed (fourth review's review: written under the new
                 // check they would be, raised or lowered): UNKNOWN, as
                 // `checked_epochs` reads them (fifth review: not none);
-                // keyd records them again at its next seal.
+                // keyd records them again at its next seal. A version 2
+                // file's counter epoch too (sixth review: 0, "never moved",
+                // under a check that opens, would keep a copy with no
+                // epoch unsealing with the counter undefined): UNKNOWN, so
+                // a copy is tried only with the counter there.
                 if file.version == 2 || (file.version == 3 && file.checks::<S>(&master, &self.directory) != Some(true)) {
-                    if let Ok(checked) = file.with_check::<S>(&master, &self.directory, file.believed::<S>(&master, &self.directory), random) {
+                    if let Ok(checked) = file.with_check::<S>(&master, &self.directory, Epochs::UNKNOWN, random) {
                         let _ = storage.write(&self.ring_file(), &checked.encode());
                     }
                 }

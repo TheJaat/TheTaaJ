@@ -179,8 +179,9 @@ const BLUETOOTH: u64 = u64::MAX - 6;
 /// keyring.kernels's (j102-reseal-1), likewise.
 const KERNELS: u64 = u64::MAX - 7;
 /// init's pings (fifth review of j102-kernel-1), on keyd.ping.rx: named
-/// before SESSION_BIT is asked for too.
-const PINGS: u64 = u64::MAX - 8;
+/// before SESSION_BIT is asked for too. Not u64::MAX - 8: keyring.wifi's
+/// (k218-wifi-1, sixth review).
+const PINGS: u64 = u64::MAX - 9;
 /// How long a host key's signature is remembered for Fresh (keyhost-1,
 /// T4): 2 minutes, twice sshd's LOGIN_GRACE (a minute from the key
 /// exchange to the log-in), so a slow but real log-in is not refused.
@@ -551,15 +552,26 @@ struct Keyd {
     next_sealed_here: bool,
     /// The system volume's id, once asked.
     volume: Option<[u8; 16]>,
-    /// init's pings (startup handle 9, fifth review): answered by the
+    /// init's pings (startup handle 10, fifth review): answered by the
     /// loop, and between the TPM's increments - a seal may owe up to
-    /// INCREMENTS_MAX of them, longer than init's patience for keyd.
+    /// MOVES_MAX of them, longer than init's patience for keyd.
     pings: Option<Handle>,
 }
 
 impl Keyd {
     fn bind(&self, channel: Handle, key: u64) {
         let _ = taaj::port_bind(self.port, channel, key, abi::wait::READY);
+    }
+
+    /// init's pings answered in the middle of long TPM work (sixth review:
+    /// unseals, seals and increments, each up to TPM_WAIT): not listened to
+    /// again here - a port key is posted when a message arrives while it
+    /// is bound, and the loop rebinds it after answering (`answer_pings`),
+    /// so a ping drained here leaves at most a key that finds nothing.
+    fn ping(pings: Option<Handle>) {
+        if let Some(pings) = pings {
+            let _ = taaj::answer_pings(pings);
+        }
     }
 
     /// init's pings answered (fifth review), and listened to again;
@@ -1216,7 +1228,7 @@ impl Keyd {
     /// while the TPM rate-limits NV writes (third review): 50 ms, then
     /// twice as long each time up to a second, nine times at most - 5.55 s
     /// in all (fifth review: was 750 ms, little for a TPM that
-    /// throttles every write and a seal owing up to INCREMENTS_MAX
+    /// throttles every write and a seal owing up to MOVES_MAX
     /// increments, which then failed partway). init's pings are answered
     /// before each try (`pings`): the waits, and the increments a seal
     /// owes, outlast its patience for keyd.
@@ -1224,9 +1236,7 @@ impl Keyd {
         let mut wait = abi::TICKS_PER_SECOND / 20;
         let mut tries = 0;
         loop {
-            if let Some(pings) = pings {
-                taaj::answer_pings(pings);
-            }
+            Self::ping(pings);
             match tpm.epoch_bump() {
                 Err(tpm2::Error::Tpm(tpm2::RC_NV_RATE)) if tries < NV_RATE_TRIES => {
                     taaj::sleep(wait.max(1));
@@ -1241,10 +1251,11 @@ impl Keyd {
     /// The counter incremented until it is at `target` (fourth review: a
     /// seal after a failed one owes more than one increment): its value
     /// then, which is `target` unless something else moved it too. At
-    /// most INCREMENTS_MAX increments.
+    /// most MOVES_MAX increments (sixth review: an UNKNOWN seal is
+    /// INCREMENTS_MAX + 1 away, the one after a failed one more).
     fn move_to(tpm: &mut Tpm<Service>, target: u64, pings: Option<Handle>) -> Result<u64, tpm2::Error> {
         let mut moved = Self::bump(tpm, pings)?;
-        for _ in 1..keyring::INCREMENTS_MAX {
+        for _ in 1..keyring::MOVES_MAX {
             if moved >= target {
                 break;
             }
@@ -1259,13 +1270,16 @@ impl Keyd {
     /// or a file is not whole. Below their epoch, a whole set is rolled
     /// forward only once one of its copies unseals at this start and
     /// unlocks the ring (fifth review: a copy planted with an edited
-    /// epoch, or not this ring's, would cost up to INCREMENTS_MAX
+    /// epoch, or not this ring's, would cost up to MOVES_MAX
     /// increments and end the copies in place) - the ring is then
     /// unlocked by it, whether or not the counter can be moved: a counter
     /// moved part of the way has ended the copies in place, and the staged
-    /// one is the only one that still unseals. Some(by the next start's
-    /// copy) when it unlocked the ring; None otherwise, the copies in place
-    /// then tried as ever. Neither unsealing (a start of another kernel,
+    /// one is the only one that still unseals. Some(owed) when a staged
+    /// copy unlocked the ring - owed (as `tpm_unlock`'s "by the next
+    /// copy": KernelSettle seals anew) unless the first copy unlocked it
+    /// and was put in place; which one unlocked it is said in keyd's line
+    /// (sixth review). None otherwise, the copies in place then tried as
+    /// ever. Neither unsealing (a start of another kernel,
     /// or not keyd's), they are kept, the counter not moved.
     fn resolve_staged(&mut self) -> Result<Option<bool>, TpmFailed> {
         let (staged, whole) = match self.ring.staged_copies(&mut self.disk) {
@@ -1311,6 +1325,7 @@ impl Keyd {
                     println!("[keyd] the copies a cut-off seal staged for epoch {target} kept: neither unseals to this ring at this start, so the TPM's counter is not moved for them");
                     return Ok(None);
                 }
+                let which = if by_first { "the first (this start's)" } else { "the next start's" };
                 return Ok(Some(match Self::move_to(&mut tpm, target, self.pings) {
                     // The ring is unlocked from here: a file that cannot be
                     // moved is said, never an error (the unlock's own
@@ -1320,12 +1335,12 @@ impl Keyd {
                             if let Err(error) = self.ring.record_epoch::<Chosen>(target, &mut self.disk, &mut TaajRandom) {
                                 println!("[keyd] the TPM's new epoch was not recorded in the ring's file ({})", error.describe());
                             }
-                            println!("[keyd] the copies a cut-off seal staged put in place: one unlocked the ring, and the TPM's counter moved to them now");
+                            println!("[keyd] the copies a cut-off seal staged put in place: {} unlocked the ring, and the TPM's counter moved to them now", which);
                             // The first copy, put in place, is the staged one.
                             !by_first
                         }
                         Err(error) => {
-                            println!("[keyd] the copies a cut-off seal staged unlocked the ring and the TPM's counter moved to them, but they could not be put in place ({}): the next start puts them there", error.describe());
+                            println!("[keyd] the copies a cut-off seal staged: {} unlocked the ring and the TPM's counter moved to them, but they could not be put in place ({}): the next start puts them there", which, error.describe());
                             true
                         }
                     },
@@ -1333,11 +1348,11 @@ impl Keyd {
                         if let Err(error) = self.ring.drop_staged(&mut self.disk) {
                             println!("[keyd] the copies a cut-off seal staged could not be removed: {}", error.describe());
                         }
-                        println!("[keyd] the copies a cut-off seal staged removed: one unlocked the ring, but the TPM's counter went to {moved}, past them");
+                        println!("[keyd] the copies a cut-off seal staged removed: {which} unlocked the ring, but the TPM's counter went to {moved}, past them");
                         true
                     }
                     Err(error) => {
-                        println!("[keyd] the copies a cut-off seal staged kept for the next start: one unlocked the ring, but the TPM's counter could not be moved to them ({})", error.describe());
+                        println!("[keyd] the copies a cut-off seal staged kept for the next start: {} unlocked the ring, but the TPM's counter could not be moved to them ({})", which, error.describe());
                         true
                     }
                 }));
@@ -1405,6 +1420,9 @@ impl Keyd {
     fn tpm_unlock_by(&mut self, copy: &keyring::TpmCopy, counter: Option<u64>) -> Result<(), TpmFailed> {
         let sealed = tpm2::Sealed::from_bytes(&copy.sealed).map_err(|_| TpmFailed::Ring(Error::Damaged))?;
         let mut tpm = self.tpm()?;
+        // A start may try up to four copies (sixth review): pings
+        // answered before each.
+        Self::ping(self.pings);
         // A copy from before the TPM's counter was made, or for an epoch
         // it passed (second review): not tried - a file kept from then.
         if sealed.ended_by(counter) {
@@ -1538,10 +1556,13 @@ impl Keyd {
         let sealed_before = self.ring.checked_epochs::<Chosen>(&mut self.disk).map_err(TpmFailed::Ring)?.sealed;
         let new = keyring::seal_epoch(epoch, sealed_before).ok_or(TpmFailed::Unasked(String::from("the TPM's counter is at its end: nothing sealed")))?;
         let key = keyring::make_for(Kind::Seal, &mut TaajRandom).map_err(TpmFailed::Ring)?;
+        // Pings before each seal (sixth review): each a few TPM commands.
+        Self::ping(self.pings);
         let sealed = tpm.seal_to(key.bytes(), &TPM_PCRS, &now, Some(new)).map_err(TpmFailed::of)?.to_bytes();
         let staged_next = match next {
             Some(next) => {
                 let key = keyring::make_for(Kind::Seal, &mut TaajRandom).map_err(TpmFailed::Ring)?;
+                Self::ping(self.pings);
                 let sealed = tpm.seal_to(key.bytes(), &TPM_PCRS, next, Some(new)).map_err(TpmFailed::of)?.to_bytes();
                 Some((key, sealed))
             }
@@ -1888,6 +1909,7 @@ impl Keyd {
         let Ok(mut tpm) = self.tpm() else { return };
         let parsed = tpm2::Sealed::from_bytes(&copy.sealed).map_err(|_| TpmFailed::Ring(Error::Damaged));
         let old = parsed.as_ref().map(|sealed| sealed.epoch.is_none() || sealed.pcrs != TPM_PCRS).unwrap_or(false);
+        Self::ping(self.pings);
         let why = match parsed.and_then(|sealed| tpm.unseal(&sealed).map_err(TpmFailed::of)) {
             Ok(mut bytes) => {
                 let key = if bytes.len() == 32 { Secret::of(&bytes) } else { None };
@@ -2388,10 +2410,11 @@ fn main() -> i64 {
         pending_settle: false,
         next_sealed_here: false,
         volume: None,
-        pings: taaj::startup_handle(9),
+        pings: taaj::startup_handle(10),
     };
     keyd.bind(requests, REQUESTS);
-    // init's pings (fifth review): handle 9, if keyd.service grants it.
+    // init's pings (fifth review): handle 10, if keyd.service grants it
+    // (9 is keyring.wifi's, k218-wifi-1).
     if let Some(pings) = keyd.pings {
         keyd.bind(pings, PINGS);
     }

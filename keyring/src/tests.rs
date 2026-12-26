@@ -1748,12 +1748,15 @@ fn a_ring_cut_down_to_version_2_or_in_the_old_form_tells_no_epochs() {
     Ring::new().unlock_by_tpm::<Ours>(&key(0x82), &legacy, &mut disk).unwrap();
     assert_eq!(Ring::new().recorded_epoch(&mut disk), Ok(0));
     assert_eq!(ring.checked_epochs::<Ours>(&mut disk), Ok(Epochs { moved: 0, sealed: UNKNOWN }));
-    assert_eq!(seal_epoch(8, ring.checked_epochs::<Ours>(&mut disk).unwrap().sealed), Some(8 + INCREMENTS_MAX));
-    // The passphrase gives it a check again - over the highest sealed for
-    // unknown, not none.
+    assert_eq!(seal_epoch(8, ring.checked_epochs::<Ours>(&mut disk).unwrap().sealed), Some(8 + INCREMENTS_MAX + 1));
+    // The passphrase gives it a check again - over both epochs unknown,
+    // not none (sixth review: the counter's too, so a copy with no epoch
+    // is tried only with the counter there).
     Ring::new().unlock::<Ours>(b"pass", &mut disk, &mut random).unwrap();
     assert_eq!(disk.files[RING_FILE][8], 3);
-    assert_eq!(ring.checked_epochs::<Ours>(&mut disk), Ok(Epochs { moved: 0, sealed: UNKNOWN }));
+    assert_eq!(ring.checked_epochs::<Ours>(&mut disk), Ok(Epochs::UNKNOWN));
+    assert_eq!(Ring::new().recorded_epoch(&mut disk), Ok(UNKNOWN));
+    assert!(!counter_stands(UNKNOWN, None), "a copy with no epoch, the counter undefined");
     // The third review's form: the check over an 8-byte epoch.
     let master = ring.master().unwrap();
     let check = seal::<Ours>(master, &[MASTER_CHECK_AAD, DIRECTORY.as_bytes(), &8u64.to_be_bytes()].concat(), MASTER_CHECK_TEXT, &mut random).unwrap();
@@ -1791,15 +1794,21 @@ fn a_seal_is_for_an_epoch_above_every_one_sealed_for_before() {
     assert_eq!(seal_epoch(4, 5), Some(6), "a seal for 5 failed: 5 is never sealed for again");
     assert_eq!(seal_epoch(7, 5), Some(8));
     assert_eq!(seal_epoch(4, 4 + INCREMENTS_MAX - 1), Some(4 + INCREMENTS_MAX));
+    // A seal after a failed one with the highest unknown (sixth review):
+    // one above it, MOVES_MAX away.
+    assert_eq!(seal_epoch(4, 4 + INCREMENTS_MAX + 1), Some(4 + MOVES_MAX));
     // Out of reach: another TPM's (cleared or replaced) - its counter's next.
-    assert_eq!(seal_epoch(4, 4 + INCREMENTS_MAX), Some(5));
+    assert_eq!(seal_epoch(4, 4 + MOVES_MAX), Some(5));
     assert_eq!(seal_epoch(4, u64::MAX - 1), Some(5));
     assert_eq!(seal_epoch(u64::MAX, 0), None);
-    // Unknown (fifth review): INCREMENTS_MAX above the counter, past any
-    // copy this counter could still let unseal.
-    assert_eq!(seal_epoch(4, UNKNOWN), Some(4 + INCREMENTS_MAX));
-    assert_eq!(seal_epoch(0, UNKNOWN), Some(INCREMENTS_MAX));
-    assert_eq!(seal_epoch(u64::MAX - INCREMENTS_MAX, UNKNOWN), Some(u64::MAX));
+    // Unknown (fifth review): above every epoch a seal within reach could
+    // have been for - INCREMENTS_MAX + 1 (sixth review: a copy for exactly
+    // INCREMENTS_MAX above still unseals with the counter there).
+    assert_eq!(seal_epoch(4, UNKNOWN), Some(4 + INCREMENTS_MAX + 1));
+    assert!(seal_epoch(4, UNKNOWN).unwrap() > seal_epoch(4, 4 + INCREMENTS_MAX - 1).unwrap(), "above the highest a known seal at this counter is for");
+    assert_eq!(seal_epoch(0, UNKNOWN), Some(INCREMENTS_MAX + 1));
+    assert_eq!(seal_epoch(u64::MAX - INCREMENTS_MAX - 1, UNKNOWN), Some(u64::MAX));
+    assert_eq!(seal_epoch(u64::MAX - INCREMENTS_MAX, UNKNOWN), None);
     assert_eq!(seal_epoch(u64::MAX - 1, UNKNOWN), None);
 }
 
@@ -1817,7 +1826,10 @@ fn staged_copies_are_promoted_rolled_forward_or_dropped() {
     assert_eq!(staged_fate(Some(5), None, true), StagedFate::Drop, "the counter gone");
     assert_eq!(staged_fate(None, Some(5), true), StagedFate::Drop);
     assert_eq!(staged_fate(Some(4 + INCREMENTS_MAX), Some(4), true), StagedFate::RollForward(INCREMENTS_MAX));
-    assert_eq!(staged_fate(Some(5 + INCREMENTS_MAX), Some(4), true), StagedFate::Drop);
+    // Up to MOVES_MAX (sixth review): an UNKNOWN seal's copies, and the
+    // seal's after it.
+    assert_eq!(staged_fate(Some(4 + MOVES_MAX), Some(4), true), StagedFate::RollForward(MOVES_MAX));
+    assert_eq!(staged_fate(Some(5 + MOVES_MAX), Some(4), true), StagedFate::Drop);
 }
 
 /// Both staged copies read (fourth review): each if there, DAMAGED for one
