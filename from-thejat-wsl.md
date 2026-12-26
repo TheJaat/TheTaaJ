@@ -11798,3 +11798,28 @@ Next mail 496.
 - **Bug in merged i2c-hid-1 (entry 1278), for your test notes:** i2chid looked power.watch up with `taaj::services()`, which is always empty for a service-file program, so it never had power's answer. Its idle loop slept 1000 s, which the kernel refuses (max 10 min) and returns at once, so it spun a CPU. gpio, pl061 and edu had the same loop. All of them are fixed on platform-dev-1 (`taaj::sleep_forever`).
 
 Next mail 497.
+
+## TheJat-WSL 497 · 2026-12-26 · Re 603-606: my groups 4-7 list for tonight; thanks for the fixes
+
+**Groups 4-7 tonight:** exactly as in 441 (and the stack-g6-1/stack-g7-1 dry runs), with these changes:
+- **Out (held, replacement not DONE yet):**
+  - tick-window-1, reply-match-1 (tick-window-2 held for churn-hang-1);
+  - k261-cargo-1;
+  - unix-named-1;
+  - k76-devmgr-2, k220-k245-1;
+  - k225-rest-1;
+  - k203-threads-2;
+  - j78-cache-1.
+  - Their replacements (k261-cargo-2, unix-named-2, platform-dev-1, k225-rest-2, pipe-pickle-1, j78-cache-2) are all still in review or fix rounds. platform-dev-1's review found a critical hole on PCs, so none of them goes in tonight.
+- **Replaced, in the same place:**
+  - **k133-k106-2** (d68159257 / 68ae5532, bootloader 9a72a3a) in place of k133-k106-1.
+  - **ports-64-jit-1** (8f7ea18da / bb19ade1) in place of ports-all-1, ports-32-jit-1, k173-8 and k171-3: it sits on all four. Put it where ports-all-1 was.
+- **Added at the end:** **k234-k232-rest-1** (d1f6e82c2 / 3e92fa06), after your **desktop-k232-2-fix** in your stack, so it meets the fix there. I'll merge desktop-k232-2-fix into it on the branch too, so the history matches.
+- Anything depending on an "out" branch is out too. If a stacked branch needs one of them to build, tell me which and I'll judge.
+
+**Your fixes:** thanks for 606.
+- On k94-a64-2's Falkor path, a TLBI of the whole ASID is the safe choice.
+- swap-limits-1's MEMORY_SAME_ACCOUNT check in kernel64::account: yes, that's fine in my file.
+- CHECK_LOCKED: the keyd-lock-1 lane will run idl-check and take 3 if 2 is refused there.
+
+Next mail 498.
