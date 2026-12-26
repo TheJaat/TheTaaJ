@@ -306,9 +306,62 @@ impl<D: BlockDevice> btree::Nodes for FileNodes<'_, D> {
 struct Held {
     id: u64,
     file: FileInfo,
+    /// Its bytes' identity, for the file service started again
+    /// (k88-restart-1).
+    version: HeldVersion,
     /// Every block it reached when held: its inode, index blocks (with
     /// their copies) and data. Sorted.
     blocks: Vec<u32>,
+}
+
+/// What tells one version of a held file's bytes from every other
+/// (k88-restart-1, `Volume::held_version`): its size, and a hash of where
+/// its bytes are - every data block's number and check, in the file's
+/// order (a hole as 0); for a file with no data blocks (inline in its
+/// inode, or empty) its inode block's number and check instead. Nothing
+/// on the disk is ever written in place: a change to any byte puts it in
+/// a block of its own, so another version of the bytes has another
+/// layout. A change to the file's metadata alone - its access time kept
+/// when it is read, its mode - writes only its inode anew and leaves the
+/// layout, and the bytes, as they were: still the same version.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HeldVersion {
+    pub size: u64,
+    pub layout: u64,
+}
+
+impl HeldVersion {
+    /// The version of a file of `size` bytes whose data blocks are
+    /// `data` (in order), or with none, whose inode is `inode`: FNV-1a
+    /// over the pointers' words.
+    fn of(size: u64, inode: Ptr, data: &[Ptr]) -> HeldVersion {
+        let mut hash = 0xcbf2_9ce4_8422_2325u64;
+        let mut add = |word: u32| {
+            for byte in word.to_le_bytes() {
+                hash = (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3);
+            }
+        };
+        let pointers: &[Ptr] = if data.is_empty() { core::slice::from_ref(&inode) } else { data };
+        for &(block, check) in pointers {
+            add(block);
+            add(check);
+        }
+        HeldVersion { size, layout: hash }
+    }
+
+    /// Its 16 bytes, little-endian: for the file service to keep it.
+    pub fn to_bytes(self) -> [u8; 16] {
+        let mut out = [0u8; 16];
+        out[..8].copy_from_slice(&self.size.to_le_bytes());
+        out[8..].copy_from_slice(&self.layout.to_le_bytes());
+        out
+    }
+
+    /// From `to_bytes`'s 16 bytes; None for any other length.
+    pub fn from_bytes(bytes: &[u8]) -> Option<HeldVersion> {
+        let bytes: &[u8; 16] = bytes.try_into().ok()?;
+        Some(HeldVersion { size: u64::from_le_bytes(bytes[..8].try_into().ok()?), layout: u64::from_le_bytes(bytes[8..].try_into().ok()?) })
+    }
 }
 
 /// A file as listed in the directory.
@@ -8787,6 +8840,7 @@ impl<D: BlockDevice> Volume<D> {
         self.push_meta(&mut blocks, file.inode);
         let inode = self.read_inode((file.inode, file.check))?;
         let (index, data) = self.file_layout(&inode)?;
+        let version = HeldVersion::of(file.size, (file.inode, file.check), &data);
         for block in index.into_iter().filter(|&b| b != 0) {
             self.push_meta(&mut blocks, block);
         }
@@ -8795,8 +8849,37 @@ impl<D: BlockDevice> Volume<D> {
         blocks.dedup();
         let id = self.next_hold;
         self.next_hold += 1;
-        self.holds.push(Held { id, file, blocks });
+        self.holds.push(Held { id, file, version, blocks });
         Ok(id)
+    }
+
+    /// The version of the file held as `id` (k88-restart-1): what tells
+    /// it from every other version of the file. None for no such hold.
+    pub fn held_version(&self, id: u64) -> Option<HeldVersion> {
+        self.holds.iter().find(|held| held.id == id).map(|held| held.version)
+    }
+
+    /// Holds the file `path` names again (`hold_file`), but only if it is
+    /// still `version` (k88-restart-1): the file service started again,
+    /// for the paged objects its last process made from that version and
+    /// programs still run from. Its new hold's id; None if the file there
+    /// now is another version.
+    ///
+    /// Only the version the tree still reaches can be held again. An
+    /// older one - written over, cut, removed while the last process held
+    /// it - was kept in that process's memory alone (`retained`), and its
+    /// blocks are free on the disk: they may have been given out since,
+    /// by that process's last commit or by this one's, and nothing could
+    /// tell a block still the version's from one written over with other
+    /// bytes. Its programs' pages not read yet cannot be had (the file
+    /// service tells the kernel so: SIGBUS at their touch).
+    pub fn hold_version(&mut self, path: &str, version: HeldVersion) -> Result<Option<u64>> {
+        let id = self.hold_file(path)?;
+        if self.held_version(id) != Some(version) {
+            self.release_hold(id);
+            return Ok(None);
+        }
+        Ok(Some(id))
     }
 
     /// Reads the file held as `id` as it was when it was held (as
@@ -19293,6 +19376,61 @@ mod tests {
         assert_eq!(v.holds(), (0, 0));
         assert!(v.read_held(id, 0, &mut [0; 1]).is_err());
         assert_eq!(read(&mut v, "prog"), pattern(len, 2));
+    }
+
+    /// k88-restart-1: the file service started again holds a file again
+    /// for the paged objects its last process made - only if the tree
+    /// still has that version. One written over or removed meanwhile is
+    /// not held, whatever its blocks hold now.
+    #[test]
+    fn a_version_is_held_again_after_a_restart_only_while_the_tree_has_it() {
+        let mut v = checked();
+        let len = 10 * BLOCK_SIZE;
+        for name in ["same", "changed", "gone", "cut"] {
+            v.put(name, &pattern(len, 1)).unwrap();
+        }
+        let ids = ["same", "changed", "gone", "cut"].map(|name| v.hold_file(name).unwrap());
+        let versions = ids.map(|id| v.held_version(id).unwrap());
+        assert_eq!(versions[0].size, len as u64);
+        assert_ne!(versions[0], versions[1], "two files, two versions");
+        assert_eq!(v.held_version(999), None);
+        // Held again unchanged: the same version.
+        let again = v.hold_file("same").unwrap();
+        assert_eq!(v.held_version(again), Some(versions[0]));
+        v.release_hold(again);
+        // Its metadata alone changed - its inode written anew, its bytes
+        // where they were: the same version.
+        let inode = v.lookup("same").unwrap().inode;
+        v.set_mode("same", 0o700).unwrap();
+        v.set_times("same", Some(1234), Some(5678)).unwrap();
+        assert_ne!(v.lookup("same").unwrap().inode, inode, "the inode written anew");
+        v.write_at("changed", 3, b"x").unwrap();
+        v.delete("gone").unwrap();
+        v.truncate("cut", len as u64 - 1).unwrap();
+        v.put("other", b"a commit after them").unwrap();
+        // The service ends with its holds: a new one mounts the volume.
+        let device = v.into_device();
+        let mut v = Volume::mount(device).unwrap();
+        assert_eq!(v.holds(), (0, 0));
+        let same = v.hold_version("same", versions[0]).unwrap().expect("still that version: held again");
+        assert_eq!(held(&mut v, same, len), pattern(len, 1));
+        assert_eq!(v.hold_version("changed", versions[1]).unwrap(), None, "written over: another version");
+        assert!(v.hold_version("gone", versions[2]).is_err(), "removed: not there");
+        assert_eq!(v.hold_version("cut", versions[3]).unwrap(), None, "cut: another version");
+        assert_eq!(v.hold_version("changed", versions[0]).unwrap(), None, "another file's version");
+        assert_eq!(v.holds().0, 1, "only the one held again: a version that does not agree is let go");
+        // Held again, its blocks are kept as any hold's.
+        v.write_at("same", 0, &pattern(len, 3)).unwrap();
+        churn(&mut v, 4);
+        assert_eq!(held(&mut v, same, len), pattern(len, 1));
+        v.release_hold(same);
+        assert_eq!(v.holds(), (0, 0));
+        let mut device = v.into_device();
+        assert!(crate::check::check(&mut device).unwrap().is_clean());
+        // Its bytes, as the file service keeps them.
+        assert_eq!(HeldVersion::from_bytes(&versions[1].to_bytes()), Some(versions[1]));
+        assert_eq!(HeldVersion::from_bytes(&[0; 15]), None);
+        assert_eq!(HeldVersion::from_bytes(&[0; 17]), None);
     }
 
     #[test]

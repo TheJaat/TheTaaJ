@@ -12,7 +12,7 @@ export PATH := $(PATH):/usr/sbin:/sbin
         uefi-loader run64-uefi boot64-uefi-test uefi-menu64-test bios-menu64-test uefi-place64-test aarch64-esp run-aarch64-uefi aarch64-uefi-test aarch64-menu-test user64 libc64 cprogs64 cput libc-test \
         tcc64 tcc-aarch64 tcc64-test aarch64-tcc-test nasm64 nasm-aarch64 nasm-host nasm64-test aarch64-nasm-test cxx64 cxx-aarch64 cxx64-test aarch64-cxx-test \
         pdpmake64 pdpmake-aarch64 make64-test aarch64-make-test libmake64-test aarch64-libmake-test pipe64-test aarch64-pipe-test imaged64-test aarch64-imaged-test thread64-test wake64-test aarch64-thread-test bigmem64-test aarch64-bigmem-test basics64-test aarch64-basics-test ground64-test aarch64-ground-test vector64-test ground2-64-test aarch64-ground2-test handles64-test aarch64-handles-test times64-test aarch64-times-test pages64-test aarch64-pages-test zlib64 zlib-aarch64 jobs64-test aarch64-jobs-test jobcheck64-test aarch64-jobcheck-test \
-        llvm64 llvm-aarch64 host-llvm clang-tblgen lldb64 lldb-aarch64 host-lldb-tblgen lldb64-native-test aarch64-lldb-native-test llvm64-test clang64-test aarch64-clang-test aarch64-llvm-test llvm-put llvm-put-aarch64 secureboot64-test crashrec64-test crashwords64-test crashstop64-test netdebug64-test netdebug-cards64-test aarch64-netdebug-test aarch64-crashrec-test kernel-key aarch64-secureboot-test aarch64-noncoherent-test aarch64-its-test aarch64-schedbench-test aarch64-sdhci-test aarch64-crypt-root-test aarch64-discard-test aarch64-kill-test aarch64-usbaudio-test aarch64-inithang-test aarch64-smp-test la57-64-test kernel-riscv64 riscv64-test user-riscv64 cprogs-riscv64 cprogs-riscv64-locked riscv64-disk riscv64-disk-test riscv64-pci-test riscv64-noncoherent-test riscv64-net-test run-riscv64 run-riscv64-screen kernel-loongarch64 loongarch64-test user-ppc64le user-s390x user-mips64el user-sparc64 percpu-test libc-percpu-check host-llvm-all kernel-mips64el mips64el-test kernel-sparc64 sparc64-test kernel-s390x s390x-test s390x-disk cprogs-s390x cprogs-mips64el cprogs-sparc64 mips64el-disk sparc64-disk kernel-ppc64le ppc64le-disk ppc64le-test cprogs-ppc64le
+        llvm64 llvm-aarch64 host-llvm clang-tblgen lldb64 lldb-aarch64 host-lldb-tblgen lldb64-native-test aarch64-lldb-native-test llvm64-test clang64-test aarch64-clang-test aarch64-llvm-test llvm-put llvm-put-aarch64 secureboot64-test crashrec64-test crashwords64-test crashstop64-test netdebug64-test netdebug-cards64-test aarch64-netdebug-test aarch64-crashrec-test kernel-key aarch64-secureboot-test aarch64-noncoherent-test aarch64-its-test aarch64-schedbench-test aarch64-sdhci-test aarch64-crypt-root-test aarch64-discard-test aarch64-kill-test aarch64-usbaudio-test aarch64-inithang-test aarch64-smp-test la57-64-test kernel-riscv64 riscv64-test user-riscv64 cprogs-riscv64 cprogs-riscv64-locked riscv64-disk riscv64-disk-test riscv64-pci-test riscv64-noncoherent-test riscv64-net-test run-riscv64 run-riscv64-screen kernel-loongarch64 loongarch64-test user-ppc64le user-s390x user-mips64el user-sparc64 percpu-test libc-percpu-check host-llvm-all kernel-mips64el mips64el-test kernel-sparc64 sparc64-test kernel-s390x s390x-test s390x-disk cprogs-s390x cprogs-mips64el cprogs-sparc64 mips64el-disk sparc64-disk kernel-ppc64le ppc64le-disk ppc64le-test cprogs-ppc64le numa64-test cpuoff64-test aarch64-numa-test
 
 # Default target
 all: $(BUILD_DIR) build-bootloader build-kernel iso disk tfsdisk
@@ -1144,6 +1144,11 @@ DISK_PROGRAMS += pagecheck swapcheck
 # blocks free in the stack of 2026-12-25 (2300 on main), and boot64-
 # test's clib could not write its 1 MiB file to map (stack-mak-1's log).
 PAGED_PROGRAMS = pagedcheck pagedprog
+# g6's name for the same list (stack-g6-1 kept pagedprog off the other
+# disks its own way; stack-night-1 keeps one list).
+PAGED_DISK_PROGRAMS = $(PAGED_PROGRAMS)
+# Paged programs through a restart of the file service (k88-restart-1).
+DISK_PROGRAMS += pagerrestart
 # A heap made of swap (K208).
 DISK_PROGRAMS += heapswap
 # The keyring (K182): the program, and its boot test's.
@@ -1528,7 +1533,7 @@ run-disk: user64 cprogs64 taajui64 pdpmake64 tcc64 cxx64 zlib64 nasm64 git64 $(I
 	@[ -f $(RUN_DISK) ] || { $(TFSTOOL_RS) mkfs $(RUN_DISK) $(RUN_DISK_BLOCKS) > /dev/null && truncate -s $$(($(RUN_DISK_BLOCKS) * 4096)) $(RUN_DISK) \
 	    && echo "Made a new disk: $(RUN_DISK)"; }
 	@rm -f $(RUN_DISK).tosign $(RUN_DISK).topack
-	@for program in $(DISK_PROGRAMS) $(APP_PROGRAMS); do \
+	@for program in $(DISK_PROGRAMS) $(APP_PROGRAMS) $(PAGED_DISK_PROGRAMS); do \
 	    $(call put-signed-program,$(RUN_DISK),$$program,$(USER_BIN)/$$program) || exit 1; \
 	done
 	@for program in $(C_PROGRAMS); do \
@@ -2180,6 +2185,37 @@ quickboot64-test: iso64 cprogs64 tfstool-rs
 	@rm -rf $(QUICKBOOT64_DIR)
 	@echo "quickboot64-test passed"
 
+# A PC CPU switched off and started again under load (K256,
+# k256-offline-1): the tests' kernel given `cpuoff=cycle` by a menu with
+# no wait, on a copy of the ISO as quick-iso64 makes one, booted by UEFI
+# on a q35 with four CPUs, NVMe and virtio-net - CPU 1 switched off
+# (INIT) and on (STARTUP) three times while the shell pings and reads
+# and writes the disk; every interrupt kept (scripts/cpuoff-test.sh).
+# Three times: the interrupts moved in the devices' MSI-X entries, and
+# with QEMU's VT-d or AMD-Vi remapping them (intremap=on) in its entries. Then booted
+# by the BIOS, whose menu (the ISO tree's) says `cpuoff=sleep`: CPU 1
+# switched off, a suspend to RAM, and CPU 1 still off after the wake,
+# then started again.
+CPUOFF64_LOG = $(BUILD_DIR)/cpuoff64.log
+CPUOFF64_DIR = $(BUILD_DIR)/cpuoff64
+.PHONY: cpuoff64-test
+cpuoff64-test: iso64 cprogs64 tfstool-rs
+ifneq ($(HAVE_CLANG),yes)
+	@echo "FAIL: the q35 boot needs the UEFI loader, which needs clang and lld (sudo apt install clang lld)"; exit 1
+endif
+	$(call make-test-disk,$(CPUOFF64_LOG).disk)
+	@rm -rf $(CPUOFF64_DIR) && mkdir -p $(CPUOFF64_DIR)/iso && cp -r $(ISO64_DIR)/. $(CPUOFF64_DIR)/iso/
+	@printf '# cpuoff64-test\ntimeout 0\nentry TheTaaJ | \\kernel\\kernel.elf | cpuoff=cycle\n' > $(CPUOFF64_DIR)/menu.cfg
+	@printf '# cpuoff64-test, the BIOS boot\ntimeout 0\nentry TheTaaJ | \\kernel\\kernel.elf | cpuoff=sleep\n' > $(CPUOFF64_DIR)/iso/kernel/menu.cfg
+	@TZ=UTC0 mcopy -o -i $(CPUOFF64_DIR)/iso/efiboot.img $(CPUOFF64_DIR)/menu.cfg ::/kernel/menu.cfg
+	@$(MKISO) --mbr $(MBR_BIN) -b stage1.bin -e efiboot.img --append 2 0xef $(CPUOFF64_DIR)/iso/efiboot.img -o $(CPUOFF64_DIR)/cpuoff.iso $(CPUOFF64_DIR)/iso > /dev/null
+	@OVMF=$(OVMF) $(KERNEL64_DIR)/scripts/cpuoff-test.sh $(CPUOFF64_DIR)/cpuoff.iso $(CPUOFF64_LOG).disk $(CPUOFF64_LOG)
+	@IOMMU=intel OVMF=$(OVMF) $(KERNEL64_DIR)/scripts/cpuoff-test.sh $(CPUOFF64_DIR)/cpuoff.iso $(CPUOFF64_LOG).disk $(CPUOFF64_LOG).iommu
+	@IOMMU=amd OVMF=$(OVMF) $(KERNEL64_DIR)/scripts/cpuoff-test.sh $(CPUOFF64_DIR)/cpuoff.iso $(CPUOFF64_LOG).disk $(CPUOFF64_LOG).amd
+	@MODE=sleep OVMF=$(OVMF) $(KERNEL64_DIR)/scripts/cpuoff-test.sh $(CPUOFF64_DIR)/cpuoff.iso $(CPUOFF64_LOG).disk $(CPUOFF64_LOG).sleep
+	@rm -rf $(CPUOFF64_DIR)
+	@echo "cpuoff64-test passed"
+
 # What a page's first touch costs (fault-cost-1): `memuser touch`, three
 # times, under KVM where there is one - 4 KiB pages, after a discard,
 # read then written, and 2 MiB big pages (K91). A measurement, not a
@@ -2700,6 +2736,19 @@ swaplimit64-test: iso64 cprogs64 tfstool-rs
 	@$(KERNEL64_DIR)/scripts/swaplimit-test.sh x86_64 $(ISO64_IMG) $(SWAPLIMIT64_LOG).disk $(SWAPLIMIT64_LOG)
 	@echo "swaplimit64-test passed"
 
+# Paged programs through a restart of their pager (k88-restart-1): a
+# pager of the test's own closed - EFAULT after the wait for a new one,
+# at once when told none will come; then three programs paged from the
+# file service and fs killed: two read on through the restart, every
+# word right, and one whose file was written over before the kill ends
+# by SIGBUS (scripts/pagerrestart-test.sh).
+PAGERRESTART64_LOG = $(BUILD_DIR)/pagerrestart64.log
+.PHONY: pagerrestart64-test
+pagerrestart64-test: iso64 cprogs64 tfstool-rs
+	$(call make-test-disk,$(PAGERRESTART64_LOG).disk,$(PAGED_TEST_DISK_BLOCKS),$(PAGED_DISK_PROGRAMS))
+	@$(KERNEL64_DIR)/scripts/pagerrestart-test.sh x86_64 $(ISO64_IMG) $(PAGERRESTART64_LOG).disk $(PAGERRESTART64_LOG)
+	@echo "pagerrestart64-test passed"
+
 # Code made at run time (jit-1, the user's option A): jitcheck writes
 # `return 42` into an anonymous page, makes it read-and-run with
 # mprotect and calls it; code stays code, write-and-run and files are
@@ -3216,6 +3265,26 @@ smp64-test: iso64
 	@! grep -q "left asleep" $(SMP64_LOG)-20.log \
 	    || { echo "FAIL: 20 CPUs: the kernel left some asleep (it uses up to 256 since K74)"; exit 1; }
 	@echo "smp64-test passed"
+
+# NUMA (K256): a machine of four nodes in a ring, one CPU and a quarter
+# of the memory each, and their distances (QEMU's -numa node and -numa
+# dist: the SRAT and the SLIT on the PC, the device tree's numa-node-id
+# and distance map on AArch64). The kernel must say the nodes, the
+# distances, each node's order for frames and its CPUs, and its
+# self-test must find each CPU's frames on its own node and the last
+# CPU's node's memory still reachable with that CPU offline. The PC's
+# boot under KVM where there is one, and emulated (TCG); its whole boot
+# checked as smp64-test checks one.
+NUMA64_LOG = $(BUILD_DIR)/numa64
+.PHONY: numa64-test aarch64-numa-test
+numa64-test: iso64
+	@echo "Booting the 64-bit kernel on four NUMA nodes ($(TAAJ_ACCEL); serial log: $(NUMA64_LOG)-$(TAAJ_ACCEL).log)..."
+	@$(KERNEL64_DIR)/scripts/numa-test.sh x86_64 $(ISO64_IMG) $(NUMA64_LOG)-$(TAAJ_ACCEL).log $(TAAJ_ACCEL)
+ifeq ($(TAAJ_ACCEL),kvm)
+	@echo "Booting it again, emulated (serial log: $(NUMA64_LOG)-tcg.log)..."
+	@$(KERNEL64_DIR)/scripts/numa-test.sh x86_64 $(ISO64_IMG) $(NUMA64_LOG)-tcg.log tcg
+endif
+	@echo "numa64-test passed"
 
 # Five-level paging (K205): the BIOS loader switches LA57 on when the
 # CPU has it, and the kernel makes its tables the same shape. This
@@ -4011,7 +4080,7 @@ run-aarch64-disk: user-aarch64 cprogs-aarch64 taajui-aarch64 pdpmake-aarch64 tcc
 	    && printf 'Hello from the host\n' > $(RUN_A64_DISK).welcome && $(TFSTOOL_RS) put $(RUN_A64_DISK) welcome $(RUN_A64_DISK).welcome > /dev/null \
 	    && echo "Made a new disk: $(RUN_A64_DISK)"; }
 	@rm -f $(RUN_A64_DISK).tosign $(RUN_A64_DISK).topack
-	@for program in $(DISK_PROGRAMS) $(APP_PROGRAMS); do \
+	@for program in $(DISK_PROGRAMS) $(APP_PROGRAMS) $(PAGED_DISK_PROGRAMS); do \
 	    $(call put-signed-program,$(RUN_A64_DISK),$$program,$(A64_USER_BIN)/$$program) || exit 1; \
 	done
 	@for program in $(C_PROGRAMS); do \
@@ -4124,6 +4193,17 @@ ifeq ($(HAVE_A64),yes)
 	@echo "aarch64-hang-test passed"
 else
 	@echo "qemu-system-aarch64 or llvm-objcopy not found: the AArch64 hang boots are not run"
+endif
+
+# The AArch64 half of numa64-test (K256): the same four nodes, from the
+# device tree's numa-node-id and distance map.
+aarch64-numa-test: kernel-aarch64
+ifeq ($(HAVE_A64),yes)
+	@echo "Booting the AArch64 kernel on four NUMA nodes (serial log: $(BUILD_DIR)/aarch64/numa.log)..."
+	@$(KERNEL64_DIR)/scripts/numa-test.sh aarch64 $(KERNEL_A64_IMAGE) $(BUILD_DIR)/aarch64/numa.log
+	@echo "aarch64-numa-test passed"
+else
+	@echo "qemu-system-aarch64 or llvm-objcopy not found: the AArch64 NUMA boot is not run"
 endif
 
 # RISC-V 64 (K169, Era 28): the kernel as far as the port has come -
@@ -6185,12 +6265,25 @@ netbench-parallel64-test: iso64 cprogs64 tfstool-rs
 NETTAP64_LOG = $(BUILD_DIR)/nettap64.log
 NETTAP_MIB  ?= 256
 LINUX_DIR   ?= $(HOME)/src/linux-guest
-.PHONY: netbench-tap64
-netbench-tap64: iso64 cprogs64 tfstool-rs
+# QUEUES=N (N > 1, K228 step 4): the card gets N queue pairs over a
+# multi-queue tap, and TheTaaJ boots a copy of the tests' ISO whose menu
+# gives the kernel `nic.queues=N` - nic takes one pair unless told
+# (init passes `nic.` words on as the driver's options).
+NETTAP64_DIR = $(BUILD_DIR)/nettap64
+NETTAP64_ISO = $(if $(filter-out 0 1,$(QUEUES)),$(NETTAP64_DIR)/queues.iso,$(ISO64_IMG))
+.PHONY: netbench-tap64 nettap-iso64
+nettap-iso64: iso64
+	@rm -rf $(NETTAP64_DIR) && mkdir -p $(NETTAP64_DIR) && cp -r $(ISO64_DIR) $(NETTAP64_DIR)/iso
+	@printf '%s\n' '# netbench-tap64 with QUEUES=$(QUEUES) (K228 step 4): every self-test, and nic.queues' \
+	    'timeout 0' 'entry TheTaaJ | default | nic.queues=$(QUEUES)' > $(NETTAP64_DIR)/iso/kernel/menu.cfg
+	@TZ=UTC0 mcopy -o -i $(NETTAP64_DIR)/iso/efiboot.img $(NETTAP64_DIR)/iso/kernel/menu.cfg ::/kernel/menu.cfg
+	@$(MKISO) --mbr $(MBR_BIN) -b stage1.bin -e efiboot.img --append 2 0xef $(NETTAP64_DIR)/iso/efiboot.img -o $(NETTAP64_DIR)/queues.iso $(NETTAP64_DIR)/iso > /dev/null
+	@rm -rf $(NETTAP64_DIR)/iso
+netbench-tap64: iso64 cprogs64 tfstool-rs $(if $(filter-out 0 1,$(QUEUES)),nettap-iso64)
 	$(call make-test-disk,$(NETTAP64_LOG).disk)
 	@for vhost in off on; do \
 		cp $(NETTAP64_LOG).disk $(NETTAP64_LOG).$$vhost.disk && \
-		VHOST=$$vhost tools/nettap/tap-bench.sh taaj $(NETTAP64_LOG).taaj.$$vhost $(ISO64_IMG) $(NETTAP64_LOG).$$vhost.disk $(NETTAP_MIB) || exit 1; \
+		VHOST=$$vhost tools/nettap/tap-bench.sh taaj $(NETTAP64_LOG).taaj.$$vhost $(NETTAP64_ISO) $(NETTAP64_LOG).$$vhost.disk $(NETTAP_MIB) || exit 1; \
 		if [ -r $(LINUX_DIR)/initramfs ]; then \
 			LINUX_DIR=$(LINUX_DIR) VHOST=$$vhost tools/nettap/tap-bench.sh linux $(NETTAP64_LOG).linux.$$vhost $(NETTAP_MIB) || exit 1; \
 		fi; \
@@ -10198,6 +10291,8 @@ TEST64_PARTS = \
 	netdebug64-test \
 	netdebug-cards64-test \
 	la57-64-test \
+	numa64-test \
+	aarch64-numa-test \
 	uefi-place64-test \
 	ahci64-test \
 	nvme64-test \
@@ -10353,6 +10448,7 @@ TEST64_PARTS = \
 	jit64-test \
 	memmanager64-test \
 	paged64-test \
+	pagerrestart64-test \
 	aarch64-paged-test \
 	dynpaged64-test \
 	aarch64-dynpaged-test \

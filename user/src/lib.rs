@@ -2430,6 +2430,19 @@ pub fn memory_lose(memory: Handle, offset: u64) -> Result<(), Error> {
     abi::decode(syscall(call::MEMORY_SUPPLY, memory, offset, 0)).map(|_| ())
 }
 
+/// A new pager for a paged object whose pager is gone (K88,
+/// k88-restart-1: MEMORY_ATTACH): its pages not there asked through the
+/// channel whose other end is `channel`, with `key`, from now on - and
+/// every toucher waiting asks again. `memory`: a pager's handle to it
+/// (WRITE), kept by the old pager in its hold (K146). With `channel`
+/// None: no pager will come - a touch of a page not there fails at once
+/// (SIGBUS; EFAULT in a system call). AccessDenied while its pager is
+/// there; PeerClosed if the object is gone; UnknownCall from a kernel
+/// older than k88-restart-1.
+pub fn memory_attach(memory: Handle, channel: Option<Handle>, key: u64) -> Result<(), Error> {
+    abi::decode(syscall(call::MEMORY_ATTACH, memory, channel.unwrap_or(0), key)).map(|_| ())
+}
+
 /// Maps a memory object; returns where.
 pub fn memory_map(memory: Handle, writable: bool) -> Result<*mut u8, Error> {
     abi::decode(syscall(call::MEMORY_MAP, memory, u64::from(writable), 0)).map(|a| a as *mut u8)

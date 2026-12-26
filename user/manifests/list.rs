@@ -92,6 +92,7 @@ const MANIFESTS: &[(&str, &str)] = &[
     ("niccheck", include_str!("niccheck.manifest")),
     ("notes", include_str!("notes.manifest")),
     ("notify", include_str!("notify.manifest")),
+    ("pagerrestart", include_str!("pagerrestart.manifest")),
     ("paint", include_str!("paint.manifest")),
     ("ping", include_str!("ping.manifest")),
     ("pkg", include_str!("pkg.manifest")),

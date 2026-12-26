@@ -124,9 +124,9 @@ const WAITING: [u64; 23] = [
 /// (97) itself, and could not see one added after it (TheJat-WSL's
 /// review, mail 250). 112 since sigqueue-1's three (103 to 105); 116
 /// since JOB_TERMINAL (109, k45-k253-1), which is past k100-weight-1's
-/// SCHED_GROUP_WEIGHT (108) too; 120 since swap-limits-1's
-/// MEMORY_SAME_ACCOUNT (115, call::LAST in stack-night-1), which is past
-/// k251-regs-1's two (112 and 113) too.
+/// SCHED_GROUP_WEIGHT (108) and k88-restart-1's MEMORY_ATTACH (110) too;
+/// 120 since swap-limits-1's MEMORY_SAME_ACCOUNT (115, call::LAST in
+/// stack-night-1), which is past k251-regs-1's two (112 and 113) too.
 const NUMBERS: u64 = 120;
 const _: () = assert!(NUMBERS > abi::call::LAST + 4, "fuzz: NUMBERS must stay past the last call (abi::call::LAST)");
 
