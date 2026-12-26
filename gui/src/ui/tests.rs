@@ -1620,3 +1620,16 @@ fn a_chosen_callback_may_call_in() {
     assert_eq!(chosen_answers().len(), 1);
     assert_eq!(taaj_ui_app_iterate(t.app, 0), 0);
 }
+
+/// The version libtaajui says (`VERSION`, taaj_ui_version) is the one
+/// taaj/ui.h promises (k275-chooser-1's review): the shared library's
+/// SONAME is made from the header's major (tools/build-taajui-so.sh), so
+/// the two must never part.
+#[test]
+fn the_header_s_version_is_the_library_s() {
+    let header = include_str!("../../../libc/include/taaj/ui.h");
+    let number = |name: &str| header.lines().find_map(|line| line.strip_prefix(name)).and_then(|rest| rest.split_whitespace().next()).and_then(|n| n.parse::<u16>().ok());
+    assert_eq!(number("#define TAAJ_UI_VERSION_MAJOR "), Some(VERSION.0));
+    assert_eq!(number("#define TAAJ_UI_VERSION_MINOR "), Some(VERSION.1));
+    assert_eq!(taaj_ui_version(), (u32::from(VERSION.0) << 16) | u32::from(VERSION.1));
+}

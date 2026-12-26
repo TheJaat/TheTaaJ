@@ -37,6 +37,12 @@
 # Checked too: it exports taaj_ui_* and nothing else, needs libc.so
 # alone, and defines no program start (__taaj_program_array).
 #
+# Every tool's output is taken whole into a variable before it is
+# looked at (k275-chooser-1's review): with `set -e` a failing
+# llvm-readelf or llvm-nm then stops the script, where in a pipe only
+# the last command's status counts (sh has no pipefail everywhere) and a
+# `grep -q BAD` on nothing would have passed.
+#
 # notes is then linked as build-libc-so.sh links a program: -pie -z now
 # with user.ld, libc_nonshared.a, libtaajui.so.1 and libc.so.
 set -eu
@@ -90,24 +96,28 @@ ld.lld -shared -z now -z defs -Bsymbolic --gc-sections -s $SO_PAGES -soname "$SO
     "$OUT/taajui-pic/taajui.o" "$OUT/pic/library_note.o" "$OUT/libc.so" -o "$OUT/$SONAME.new"
 
 # What it gives: taaj_ui_* alone, and taaj_ui_version among them.
-exported=$("$LLVM_NM" -D --defined-only "$OUT/$SONAME.new" | awk '{print $NF}')
+symbols=$("$LLVM_NM" -D --defined-only "$OUT/$SONAME.new")
+dynamic=$("$LLVM_READELF" -d "$OUT/$SONAME.new")
+relocations=$("$LLVM_READELF" -r "$OUT/$SONAME.new")
+[ -n "$symbols" ] && [ -n "$dynamic" ] || { echo "build-taajui-so: llvm-nm or llvm-readelf said nothing of $SONAME" >&2; exit 1; }
+exported=$(echo "$symbols" | awk '{print $NF}')
 others=$(echo "$exported" | grep -v '^taaj_ui_' || true)
 [ -z "$others" ] || { echo "build-taajui-so: $SONAME exports more than taaj_ui_*: $(echo $others | head -c 200)" >&2; exit 1; }
 echo "$exported" | grep -qx taaj_ui_version || { echo "build-taajui-so: $SONAME does not export taaj_ui_version" >&2; exit 1; }
 # What it needs: libc.so alone. No program start in it.
-needed=$("$LLVM_READELF" -d "$OUT/$SONAME.new" | sed -n 's/.*(NEEDED).*\[\(.*\)\]/\1/p')
+needed=$(echo "$dynamic" | sed -n 's/.*(NEEDED).*\[\(.*\)\]/\1/p')
 [ "$needed" = "libc.so" ] || { echo "build-taajui-so: $SONAME needs \"$needed\", not libc.so alone" >&2; exit 1; }
-"$LLVM_READELF" -d "$OUT/$SONAME.new" | grep -q "(SONAME).*\[$SONAME\]" || { echo "build-taajui-so: $SONAME has no SONAME $SONAME" >&2; exit 1; }
-if "$LLVM_NM" -D --defined-only "$OUT/$SONAME.new" | grep -q __taaj_program_array; then
+echo "$dynamic" | grep -q "(SONAME).*\[$SONAME\]" || { echo "build-taajui-so: $SONAME has no SONAME $SONAME" >&2; exit 1; }
+if echo "$symbols" | grep -q __taaj_program_array; then
     echo "build-taajui-so: $SONAME defines __taaj_program_array (a program's start)" >&2
     exit 1
 fi
 # Only the relocations imaged takes: no text relocations, no copies.
-if "$LLVM_READELF" -r "$OUT/$SONAME.new" | grep -E 'R_(X86_64|AARCH64)_(COPY|IRELATIVE|IRELATIV)'; then
+if echo "$relocations" | grep -E 'R_(X86_64|AARCH64)_(COPY|IRELATIVE|IRELATIV)'; then
     echo "build-taajui-so: $SONAME has relocations imaged refuses" >&2
     exit 1
 fi
-if "$LLVM_READELF" -d "$OUT/$SONAME.new" | grep -q TEXTREL; then
+if echo "$dynamic" | grep -q TEXTREL; then
     echo "build-taajui-so: $SONAME has text relocations" >&2
     exit 1
 fi
@@ -120,6 +130,18 @@ clang $PIE_FLAGS -c taajui/c/notes.c -o "$OUT/dynamic/notes.o"
 # shellcheck disable=SC2086
 ld.lld -pie -z now -nostdlib --gc-sections -s -T user/user.ld $PROGRAM_PAGES \
     "$OUT/dynamic/notes.o" "$OUT/libc_nonshared.a" "$OUT/$SONAME" "$OUT/libc.so" -o "$OUT/dynamic/notes"
-needed=$("$LLVM_READELF" -d "$OUT/dynamic/notes" | sed -n 's/.*(NEEDED).*\[\(.*\)\]/\1/p' | tr '\n' ' ')
+dynamic=$("$LLVM_READELF" -d "$OUT/dynamic/notes")
+relocations=$("$LLVM_READELF" -r "$OUT/dynamic/notes")
+needed=$(echo "$dynamic" | sed -n 's/.*(NEEDED).*\[\(.*\)\]/\1/p' | tr '\n' ' ')
 [ "$needed" = "$SONAME libc.so " ] || { echo "build-taajui-so: notes needs \"$needed\"" >&2; exit 1; }
+# A program's copy relocations (a library's data copied into the
+# program) imaged refuses too; nor text relocations.
+if echo "$relocations" | grep -E 'R_(X86_64|AARCH64)_(COPY|IRELATIVE|IRELATIV)'; then
+    echo "build-taajui-so: notes has relocations imaged refuses" >&2
+    exit 1
+fi
+if echo "$dynamic" | grep -q TEXTREL; then
+    echo "build-taajui-so: notes has text relocations" >&2
+    exit 1
+fi
 echo "  notes: $(wc -c < "$OUT/dynamic/notes") bytes (static: $(wc -c < "$OUT/notes" 2>/dev/null || echo '?'))"
