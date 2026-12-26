@@ -364,13 +364,14 @@ fn nothing_starts_before_the_lead_and_a_short_sound_starts_at_its_drain() {
 }
 
 #[test]
-fn a_device_that_never_plays_holds_at_most_four_periods_and_the_drain_gives_up_in_time() {
+fn a_device_that_never_plays_holds_at_most_eight_periods_and_the_drain_gives_up_in_time() {
     let mut sim = Sim::qemu();
     sim.plays_per_pause = 0;
     let mut sound = Sound::new(sim, 0, 2).expect("found");
     sound.start(48000, 2, 16).unwrap();
-    // Four periods with the device, and a fifth staged: no more taken.
-    assert_eq!(sound.feed(&tone(100_000)), 5 * 960);
+    // Eight periods (40 ms) with the device, and a ninth staged: no more taken.
+    assert_eq!(PERIODS, 8);
+    assert_eq!(sound.feed(&tone(100_000)), 9 * 960);
     assert_eq!(sound.feed(&tone(10)), 0);
     assert_eq!(sound.transport.tx.len(), PERIODS);
     let before = sound.transport.time;
@@ -665,7 +666,8 @@ fn a_slow_device_that_keeps_playing_is_waited_for_and_each_stretch_counts_alone(
     sim.play_every = 150;
     let mut sound = Sound::new(sim, 0, 2).expect("found");
     sound.start(48000, 2, 16).unwrap();
-    let samples = tone(8 * 960);
+    // Twice what the device holds: the feed waits.
+    let samples = tone(2 * PERIODS * 960);
     assert_eq!(sound.feed_all(&samples), Ok(()));
     assert!(!sound.transport.asked.is_empty());
     // Each ask a second after the last progress - the buffer back at a

@@ -327,13 +327,14 @@ pub fn find<T: Transport>(transport: &mut T, jacks: u32, streams: u32) -> Result
 /// The playing side's pieces: a period is PERIOD_MS of sound; at most
 /// PERIODS of them are with the device at once; it starts playing once
 /// LEAD_PERIODS are there (or at a drain). So a sound starts 10 ms after
-/// it comes, as HD Audio's lead (hda::LEAD_MS), and the device has 20 ms
+/// it comes, as HD Audio's lead (hda::LEAD_MS), and the device has 40 ms
 /// in hand at most (K239, small-audio-1: periods of 10 ms until then -
 /// 20 ms to the start, 40 in hand). Not fewer periods in hand: QEMU's
 /// audio back ends take what they play in pieces of their timer's 10 ms,
-/// so a device holding only 10 ms would run dry between two.
+/// and on a loaded host that timer comes late - 40 ms in hand rides out
+/// three of its turns missed; the 10 ms start is LEAD_PERIODS', not this.
 pub const PERIOD_MS: u32 = 5;
-pub const PERIODS: usize = 4;
+pub const PERIODS: usize = 8;
 pub const LEAD_PERIODS: usize = 2;
 /// A recording's period: 10 ms, as before (small-audio-1 shortened only
 /// the playing side's; what is recorded waits for TAKE anyway).
@@ -345,14 +346,14 @@ pub const PERIOD_MAX: usize = 192_000 / 100 * 2 * 4;
 const _: () = assert!(PERIOD_IN_MS >= PERIOD_MS && PERIOD_IN_MS == 10);
 pub const CHANNELS_MAX: u8 = 2;
 pub const RATE_MAX: u32 = 192_000;
-/// How long a drain may wait, in ticks: PERIODS periods are 20 ms; a
+/// How long a drain may wait, in ticks: PERIODS periods are 40 ms; a
 /// device that has not played them in 2 s will not.
 pub const DRAIN_WAIT: u64 = 200;
 /// How long a stop waits for the buffers to come back, in ticks.
 pub const STOP_WAIT: u64 = 100;
 /// How long `feed_all` waits with nothing taken and nothing given back
 /// before it gives up (virtio-reset-2): as a drain, PERIODS periods are
-/// 20 ms, and a device that has played none of them in 2 s will not.
+/// 40 ms, and a device that has played none of them in 2 s will not.
 pub const FEED_WAIT: u64 = 200;
 /// How long `feed_all` waits with nothing taken before it asks the
 /// device whether it has gone wrong (`Transport::gone_wrong`), and how
