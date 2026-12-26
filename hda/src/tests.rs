@@ -93,6 +93,9 @@ struct State {
     /// The output stream's FIFOS: what it may have read ahead of LPIB
     /// (audio-r4-1).
     fifos: u16,
+    /// A display's sink (audio-rest-1): every HDMI pin has it plugged in
+    /// with this ELD, or nothing plugged in if None.
+    eld: Option<Vec<u8>>,
 }
 
 #[derive(Default)]
@@ -160,6 +163,12 @@ impl State {
             verb::SET_GPIO_MASK => n.gpio.0 = Some(payload as u8),
             verb::SET_GPIO_DIRECTION => n.gpio.1 = Some(payload as u8),
             verb::SET_GPIO_DATA => n.gpio.2 = Some(payload as u8),
+            // A display pin's (audio-rest-1): its sink, and the verbs
+            // that set it up (kept in `commands`).
+            crate::hdmi::verbs::GET_PIN_SENSE => return self.eld.as_ref().map_or(0, |_| 3 << 30),
+            crate::hdmi::verbs::GET_DIP_SIZE => return self.eld.as_ref().map_or(0, |e| e.len() as u32),
+            crate::hdmi::verbs::GET_ELD_DATA => return self.eld.as_ref().map_or(0, |e| 1 << 31 | u32::from(e.get(payload as usize).copied().unwrap_or(0))),
+            0x72D | 0x70D | 0x730..=0x734 => {}
             _ => match verb4 {
                 verb::SET_FORMAT => n.format = Some(command as u16),
                 verb::SET_AMP => {
@@ -434,6 +443,7 @@ fn machine(nodes: Vec<Node>, pages: usize) -> Sim {
         heard: 0,
         intctl: 0,
         fifos: QEMU_FIFOS,
+        eld: None,
     })))
 }
 
@@ -1618,4 +1628,81 @@ fn a_burst_seen_once_is_not_the_cards() {
     p.stop().unwrap();
     p.start(format(48_000, 2).unwrap()).unwrap();
     assert_eq!((p.burst_ns(), p.lead()), (0, 1280));
+}
+
+/// A codec with a display pin (audio-rest-1): an HDMI converter (2,
+/// eight channels, digital) and its pin (3), then, if `analog`, QEMU's
+/// DAC (4) and line-out pin (5).
+fn display_codec(analog: bool) -> Vec<Node> {
+    let eight = 3 << 13 | 1;
+    let mut nodes = vec![
+        Node { children: (1, 1), ..Node::default() },
+        Node { children: (2, if analog { 4 } else { 2 }), group_type: 1, ..Node::default() },
+        Node { caps: caps(widget::OUTPUT, eight | crate::hdmi::WIDGET_DIGITAL), pcm: 0x000E_0060, ..Node::default() },
+        Node {
+            caps: caps(widget::PIN, eight | crate::hdmi::WIDGET_DIGITAL | 1 << 8 | 4),
+            pin_caps: 1 << 4 | crate::hdmi::PIN_HDMI | crate::hdmi::PIN_PRESENCE,
+            config: 0x1856_0010,
+            connections: [2, 0, 0, 0],
+            connection_count: 1,
+            ..Node::default()
+        },
+    ];
+    if analog {
+        nodes.push(Node { caps: caps(widget::OUTPUT, 1 | 4), out_amp_caps: 0x4A, ..Node::default() });
+        nodes.push(Node { caps: caps(widget::PIN, 1 << 8), pin_caps: 1 << 4, connections: [4, 0, 0, 0], connection_count: 1, ..Node::default() });
+    }
+    nodes
+}
+
+/// A TV's ELD: 7.1 LPCM at 32-192 kHz, 16/20/24 bits, every speaker.
+fn tv_eld() -> Vec<u8> {
+    // The baseline: 16 bytes, the name (2), one SAD (3): 6 dwords.
+    let mut e = vec![2 << 3, 0, 6, 0, 0x62, 1 << 4, 0, 0x4F, 0, 0, 0, 0, 0, 0, 0, 0, 0x4D, 0xD9, 1, 2, b'T', b'V', 0x0F, 0x7F, 0x07];
+    e.resize(4 + 6 * 4, 0);
+    e
+}
+
+#[test]
+fn a_display_pin_is_not_an_analog_way_out() {
+    let sim = machine(display_codec(true), 32);
+    sim.0.borrow_mut().eld = Some(tv_eld());
+    let p = player(&sim).unwrap();
+    assert_eq!((p.path.dac, p.path.pin, p.display.is_none()), (4, 5, true));
+    assert_eq!(p.layout(), mix::Layout::STEREO);
+}
+
+#[test]
+fn a_machine_with_only_a_display_plays_to_it() {
+    let sim = machine(display_codec(false), 32);
+    sim.0.borrow_mut().eld = Some(tv_eld());
+    let mut p = player(&sim).unwrap();
+    let d = p.display.clone().expect("the display");
+    assert_eq!((p.path.dac, p.path.pin, d.pin), (2, 3, 3));
+    assert_eq!(d.eld.as_ref().map(|e| e.name()), Some("TV"));
+    assert_eq!(p.layout(), mix::Layout::SURROUND_71);
+    assert!(p.plays(mix::Layout::SURROUND_51) && p.plays(mix::Layout::QUAD));
+    assert_eq!(p.stream_order(), [0, 1, 2, 3, 4, 5, 6, 7]);
+    sim.0.borrow_mut().commands.clear();
+    let format = crate::format_channels(48_000, 6, 16).unwrap();
+    p.start(format).unwrap();
+    let s = sim.0.borrow();
+    assert_eq!((s.nodes[2].stream, s.nodes[2].format, s.nodes[3].pin_control), (Some(TAG), Some(format), 0x40));
+    let sent = |node: u32, which: u32| -> Vec<u8> { s.commands.iter().filter(|&&c| (c >> 20) & 0x7F == node && (c >> 8) & 0xFFF == which).map(|&c| c as u8).collect() };
+    assert_eq!(sent(2, crate::hdmi::verbs::SET_DIGITAL_1), vec![1]);
+    assert_eq!(sent(2, crate::hdmi::verbs::SET_CONVERTER_CHANNELS), vec![5]);
+    assert_eq!(sent(3, crate::hdmi::verbs::SET_CHANNEL_SLOT), crate::hdmi::slot_map(0x0B).to_vec());
+    assert_eq!(sent(3, crate::hdmi::verbs::SET_DIP_DATA), crate::hdmi::infoframe(crate::hdmi::Connection::Hdmi, 6, 0x0B));
+    assert_eq!(sent(3, crate::hdmi::verbs::SET_DIP_XMIT), vec![0, 0xC0]);
+}
+
+#[test]
+fn a_display_with_nothing_on_it_is_no_way_out() {
+    let sim = machine(display_codec(false), 32);
+    assert_eq!(player(&sim).err(), Some(Failure::NoOutput));
+    // A sink that says only compressed sound: none either.
+    let mut ac3 = tv_eld();
+    ac3[22] = 0x15;
+    sim.0.borrow_mut().eld = Some(ac3);
+    assert_eq!(player(&sim).err(), Some(Failure::NoOutput));
 }
