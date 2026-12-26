@@ -558,10 +558,11 @@ static struct binary from_long_double(long double value)
         b.kind = 0;
     else
         normalise(&b, u128_of(mantissa), (field ? field : 1) - 16383 - 63);
-#elif defined(__aarch64__) || defined(__riscv) || defined(__s390x__)
-    /* IEEE's 128-bit (AArch64's, RISC-V's and s390x's): 112 bits of
-     * mantissa, 15 of exponent, the sign. The high half is the second
-     * 8 bytes, but on a big-endian CPU (s390x, K172) the first. */
+#elif defined(__aarch64__) || defined(__riscv) || defined(__s390x__) || defined(__mips64) || (defined(__sparc__) && defined(__arch64__))
+    /* IEEE's 128-bit (AArch64's, RISC-V's, s390x's, MIPS64's and
+     * SPARC64's): 112 bits of mantissa, 15 of exponent, the sign. The
+     * high half is the second 8 bytes, but on a big-endian CPU (s390x,
+     * K172; SPARC64, K173) the first. */
     uint64_t low, high;
     int high_first = __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__;
     memcpy(&low, (const char *)&value + (high_first ? 8 : 0), 8);
@@ -577,6 +578,12 @@ static struct binary from_long_double(long double value)
         normalise(&b, mantissa, -16494);
     else
         normalise(&b, u128_or(mantissa, u128_shl(u128_of(1), 112)), field - 16495);
+#elif __LDBL_MANT_DIG__ == 53 && __SIZEOF_LONG_DOUBLE__ == 8
+    /* PowerPC64 (K171, k171-2): long double is double, as musl's and
+     * FreeBSD's powerpc64 have it (-mlong-double-64): not IBM's pair of
+     * doubles, nor IEEE's 128 bits. ARMv7's too (k175-armv7-2): the EABI's
+     * long double is a double. */
+    b = from_double((double)value);
 #else
 #error "format.c: no long double layout for this CPU (docs/port-contract.md)"
 #endif

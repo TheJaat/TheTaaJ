@@ -72,7 +72,9 @@
 //! read by the shell the same way: `uses NAME` for each name the program
 //! is given, or `uses NAME from OTHER` for the registry's OTHER under
 //! the program's NAME (`uses files from files.look`: the files, to read
-//! only). A program without one is given nothing.
+//! only). A program without one is given nothing. `uses jit` (jit-1) lets
+//! the program make code at run time; jit is never given under another
+//! name, nor another name as jit.
 //!
 //! `init.conf` has `start NAME` lines, in order (a name already started
 //! is passed over: `usb` comes early when it drives the disk), and
@@ -139,6 +141,8 @@ pub const FACTS: &[&str] = &[
     "log",
     // The kernel's linker handle, for imaged (shlib-8).
     "linker",
+    // The kernel's jit handle (jit-1): code made at run time.
+    "jit",
     // Memory for the screen's text, kept across a terminal's restart.
     "screen-text",
     // A recovery start (K133): the least that works.
@@ -605,6 +609,12 @@ pub fn manifest(text: &str) -> Result<Vec<(&str, &str)>, Error> {
     for (line, words) in lines(text) {
         match words[..] {
             ["uses", name] => uses.push((name, name)),
+            // The jit handle (jit-1) only under its own name: libc asks
+            // for "jit", and a manifest says plainly that its program
+            // may make code.
+            ["uses", name, "from", other] if (name == JIT_NAME) != (other == JIT_NAME) => {
+                return Err(Error { line, what: "jit is given only as itself: uses jit" })
+            }
             ["uses", name, "from", other] => uses.push((name, other)),
             ["uses", ..] => return Err(Error { line, what: "uses NAME, or uses NAME from OTHER" }),
             ["swap", ..] => no_swap(&words, &mut swap_said).map_err(|what| Error { line, what })?,
@@ -634,6 +644,19 @@ pub fn swaps(text: &str) -> bool {
 /// only the user's Super+F makes its window full screen.
 pub fn fullscreen(text: &str) -> bool {
     lines(text).any(|(_, words)| words[..] == ["fullscreen"])
+}
+
+/// The jit handle's name (jit-1): code made at run time - MEMORY_PROTECT's
+/// read and run, which libc's mprotect and mmap ask with PROT_EXEC. A
+/// program is given it only if its manifest says `uses jit`; whoever
+/// starts it adds nothing (unlike "swap"), and under no other name.
+pub const JIT_NAME: &str = "jit";
+
+/// Whether a program whose manifest is `text` may make code at run time
+/// (jit-1): it says `uses jit`. A manifest that cannot be read gives
+/// nothing.
+pub fn uses_jit(text: &str) -> bool {
+    manifest(text).is_ok_and(|uses| uses.contains(&(JIT_NAME, JIT_NAME)))
 }
 
 /// The name a heap that may be swapped is given (swap-default-1).

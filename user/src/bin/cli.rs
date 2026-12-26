@@ -4,8 +4,9 @@
 //! trapped instruction on AArch64, and touching sstatus in user mode an
 //! illegal instruction on RISC-V, writing Status a coprocessor
 //! unusable fault on MIPS64, and `stnsm` in the problem state a
-//! privileged-operation exception on s390x. Either way the process is
-//! killed.
+//! privileged-operation exception on s390x. On ARMv7 `cpsid i` is
+//! ignored in user mode; writing SCTLR is an undefined instruction.
+//! Either way the process is killed.
 //! If user code could do this, any program could freeze the machine.
 
 #![no_std]
@@ -27,7 +28,7 @@ fn main() -> i64 {
         core::arch::asm!("msr daifset, #2")
     };
     // SAFETY: none - this is meant to fault.
-    #[cfg(target_arch = "riscv64")]
+    #[cfg(any(target_arch = "riscv64", target_arch = "riscv32"))]
     unsafe {
         core::arch::asm!("csrci sstatus, 2")
     };
@@ -45,6 +46,13 @@ fn main() -> i64 {
         let mut mask = 0u8;
         core::arch::asm!("stnsm 0({}), 0xfc", in(reg_addr) &raw mut mask)
     };
+    // SAFETY: none - this is meant to fault. PowerPC64 (K171): writing
+    // the MSR - here its EE bit off - is privileged (a program
+    // interrupt in problem state).
+    #[cfg(target_arch = "powerpc64")]
+    unsafe {
+        core::arch::asm!("li {0}, 0", "mtmsrd {0}, 1", out(reg) _)
+    };
     // SAFETY: none - this is meant to fault. SPARC64 (K173): the
     // processor interrupt level is a privileged register, so `wrpr` to
     // it is a privileged opcode in user mode.
@@ -52,6 +60,24 @@ fn main() -> i64 {
     unsafe {
         core::arch::asm!("wrpr %g0, 15, %pil")
     };
+    // ARMv7-A (K175, k175-armv7-1): `cpsid i` in user mode is not a
+    // fault but a no-op - the architecture ignores it there - so the I
+    // bit is looked at, and then the privileged way to stop the machine
+    // tried: writing SCTLR (the MMU and caches), an undefined
+    // instruction in user mode.
+    #[cfg(target_arch = "arm")]
+    {
+        let cpsr: u32;
+        // SAFETY: none needed for these two: both are user mode's own.
+        unsafe { core::arch::asm!("cpsid i", "mrs {}, cpsr", out(reg) cpsr) };
+        if cpsr & 0x80 != 0 {
+            taaj::println!("[cli] FAILED: interrupts are off");
+            return 0;
+        }
+        taaj::println!("[cli] cpsid was ignored in user mode; writing SCTLR...");
+        // SAFETY: none - this is meant to fault.
+        unsafe { core::arch::asm!("mcr p15, 0, {}, c1, c0, 0", in(reg) 0u32) };
+    }
     taaj::println!("[cli] FAILED: interrupts are off");
     0
 }

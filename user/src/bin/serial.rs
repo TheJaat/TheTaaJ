@@ -56,23 +56,45 @@ use taaj::{println, Error, Handle};
 
 taaj::program!(main);
 
-#[cfg(not(any(target_arch = "riscv64", target_arch = "mips64", target_arch = "x86", target_arch = "s390x", target_arch = "sparc64")))]
+#[cfg(not(any(target_arch = "riscv64", target_arch = "riscv32", target_arch = "mips64", target_arch = "x86", target_arch = "s390x", target_arch = "sparc64", target_arch = "powerpc64")))]
 use pl011::Port;
-#[cfg(any(target_arch = "riscv64", target_arch = "mips64", target_arch = "x86", target_arch = "sparc64"))]
+#[cfg(any(target_arch = "riscv64", target_arch = "riscv32", target_arch = "mips64", target_arch = "x86", target_arch = "sparc64"))]
 use ns16550::Port;
-#[cfg(target_arch = "s390x")]
+#[cfg(any(target_arch = "s390x", target_arch = "powerpc64"))]
 use sclp::Port;
 
 /// Where the port's registers start in the page given: at its start on
 /// RISC-V's `virt`; on MIPS64's Malta (K173, k173-4) the PC's COM1, ISA
 /// port 0x3f8, in the page of the ISA window the kernel hands over; on
 /// SPARC64's sun4u (k173-5) the EBus's 16550 at 0x3f8 of its 8 KiB page.
-// Not on the 32-bit PC (I/O ports) nor s390x (the console's device
-// handle), where no registers are mapped (stack-night-1: unused there).
-#[cfg(not(any(target_arch = "mips64", target_arch = "sparc64", target_arch = "x86", target_arch = "s390x")))]
+/// MIPS64 has two boards (k173-8): `registers_at` chooses.
+/// (None on the 32-bit PC, s390x and PowerPC64: ports, or a handle.)
+#[cfg(not(any(target_arch = "mips64", target_arch = "sparc64", target_arch = "x86", target_arch = "s390x", target_arch = "powerpc64")))]
 const REGISTERS_AT: usize = 0;
 #[cfg(any(target_arch = "mips64", target_arch = "sparc64"))]
 const REGISTERS_AT: usize = 0x3F8;
+
+/// MIPS64 (k173-8): QEMU's loongson3-virt - and a real Loongson-3 - has
+/// its 16550 at 0x1fe001e0, 0x1e0 of its page, where Malta has COM1 at
+/// 0x3f8 of the ISA window's. Told apart by the 16550's scratch
+/// register, written and read back at 0x1e0: Malta answers there from
+/// its unused ISA ports (all ones, writes lost), so 0x1e0 is tried
+/// first; on loongson3-virt nothing is at 0x3f8 of the page.
+#[cfg(target_arch = "mips64")]
+fn registers_at(page: *mut u8) -> usize {
+    const LOONGSON: usize = 0x1E0;
+    const SCRATCH: usize = 7;
+    let mut found = true;
+    for value in [0x5A, 0xA5] {
+        // SAFETY: inside the page mapped - a 16550's scratch register
+        // on loongson3-virt, an unused ISA port on Malta.
+        unsafe {
+            page.add(LOONGSON + SCRATCH).write_volatile(value);
+            found &= page.add(LOONGSON + SCRATCH).read_volatile() == value;
+        }
+    }
+    if found { LOONGSON } else { REGISTERS_AT }
+}
 
 /// How soon a key is offered again to a reader that had no room.
 const RETRY_WAIT: u64 = 1;
@@ -81,7 +103,7 @@ const RETRY_WAIT: u64 = 1;
 const INTERRUPTS_SAID: u32 = 8;
 
 /// An Arm PL011 (AArch64's QEMU machine).
-#[cfg(not(any(target_arch = "riscv64", target_arch = "mips64", target_arch = "x86", target_arch = "s390x", target_arch = "sparc64")))]
+#[cfg(not(any(target_arch = "riscv64", target_arch = "riscv32", target_arch = "mips64", target_arch = "x86", target_arch = "s390x", target_arch = "sparc64", target_arch = "powerpc64")))]
 mod pl011 {
     // The PL011's registers, as byte offsets; each 32 bits.
     const DATA: usize = 0x00;
@@ -151,7 +173,7 @@ mod pl011 {
 /// driver (its ISA IRQ 4 is the line init hands on). Malta's (MIPS64,
 /// k173-4) is RISC-V's kind: the PC's COM1, its registers in memory
 /// through the board's ISA window.
-#[cfg(any(target_arch = "riscv64", target_arch = "mips64", target_arch = "x86", target_arch = "sparc64"))]
+#[cfg(any(target_arch = "riscv64", target_arch = "riscv32", target_arch = "mips64", target_arch = "x86", target_arch = "sparc64"))]
 mod ns16550 {
     /// Received data (read), the interrupts let in, the modem's
     /// outputs, the line's status.
@@ -169,10 +191,10 @@ mod ns16550 {
     /// Line status: a byte is waiting.
     const DATA_READY: u8 = 1 << 0;
 
-    #[cfg(any(target_arch = "riscv64", target_arch = "mips64", target_arch = "sparc64"))]
+    #[cfg(any(target_arch = "riscv64", target_arch = "riscv32", target_arch = "mips64", target_arch = "sparc64"))]
     pub struct Port(*mut u8);
 
-    #[cfg(any(target_arch = "riscv64", target_arch = "mips64", target_arch = "sparc64"))]
+    #[cfg(any(target_arch = "riscv64", target_arch = "riscv32", target_arch = "mips64", target_arch = "sparc64"))]
     impl Port {
         pub fn new(registers: *mut u8) -> Port {
             Port(registers)
@@ -243,7 +265,12 @@ mod ns16550 {
 /// typed, and this driver reads it through the console's device handle
 /// (abi::device::CONSOLE_READ) - the bytes only: what they mean is
 /// still this driver's. Its line fires when bytes come.
-#[cfg(target_arch = "s390x")]
+///
+/// PowerPC64's pseries (K171, k171-2) the same way: its console is the
+/// hypervisor's vty, which only the kernel can reach (H_GET_TERM_CHAR is
+/// an hcall), so the kernel keeps the bytes and this driver reads them
+/// through the console's handle.
+#[cfg(any(target_arch = "s390x", target_arch = "powerpc64"))]
 mod sclp {
     use core::cell::Cell;
     use taaj::Handle;
@@ -329,12 +356,22 @@ fn main() -> i64 {
         }
     };
     // On s390x the console's device handle: nothing to map (k172-3).
-    #[cfg(target_arch = "s390x")]
+    // And on PowerPC64 the vty's (k171-2).
+    #[cfg(any(target_arch = "s390x", target_arch = "powerpc64"))]
     let port = Port::new(registers);
-    #[cfg(not(any(target_arch = "x86", target_arch = "s390x")))]
+    #[cfg(not(any(target_arch = "x86", target_arch = "s390x", target_arch = "powerpc64", target_arch = "mips64")))]
     let port = match taaj::memory_map(registers, true) {
         // SAFETY: REGISTERS_AT is inside the page mapped.
         Ok(page) => Port::new(unsafe { page.cast::<u8>().add(REGISTERS_AT) }),
+        Err(error) => {
+            println!("[serial] cannot map the port's registers: {error:?}");
+            return 2;
+        }
+    };
+    #[cfg(target_arch = "mips64")]
+    let port = match taaj::memory_map(registers, true) {
+        // SAFETY: `registers_at` is inside the page mapped.
+        Ok(page) => Port::new(unsafe { page.cast::<u8>().add(registers_at(page.cast())) }),
         Err(error) => {
             println!("[serial] cannot map the port's registers: {error:?}");
             return 2;

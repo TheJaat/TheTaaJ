@@ -3533,8 +3533,12 @@ static void signal_queues_again(void)
     if (pthread_create(&owner, NULL, held_owner, NULL) == 0) {
         for (int i = 0; i < 300 && held_step < 1; i++)
             usleep(10000);
+        /* The value is C's union sigval as its widest member, as libc
+         * sends it: 77 as a plain word is sival_int 0 on a big-endian
+         * CPU (s390x), where sival_int is the word's high half. */
         struct taaj_info_test forged = {(uint32_t)SIGRTMIN, SI_TKILL, (uint32_t)getpid(), 0,
-                                        (int64_t)(1ULL << 62) | held_target, 77};
+                                        (int64_t)(1ULL << 62) | held_target,
+                                        (uint64_t)(uintptr_t)int_value(77).sival_ptr};
         queued = __taaj_signal_queue_self(&forged) == 0;
         struct timespec none = {0, 0};
         siginfo_t info;
@@ -5893,6 +5897,198 @@ static void shared_memory(void)
 /* What LLDB needs of the library (libc-gaps-1, from K262's trial
  * compile): getpeername, the users one by one, timegm, and mkfifo and the
  * pseudo-terminal calls - which fail here, with POSIX's reasons. */
+/* The vector registers (K172, k172-6): on s390x where the kernel keeps
+ * v0-v31 (AT_HWCAP's VXRS), each thread's own and kept across a signal
+ * handler. Each holder fills all 32 from a pattern of its own, then
+ * spins in assembly - touching no vector - until a ticker thread's count
+ * moves, and stores them: whatever changed them did so while the holder
+ * was off its CPU or in a handler. Pinned to CPU 0 first, ticker and two
+ * holders, so that the count moves only while a holder is switched out
+ * and back; then on every CPU, three holders and the ticker at once.
+ * Last, a handler that loads other values into every vector, sent to a
+ * thread holding its own: libc's signal entry must put them back. The
+ * vector instructions are asked for in the assembly only (.machine), so
+ * this builds for z10 and for z13 (cprogs-s390x S390X_MARCH=z13). */
+#if defined(__s390x__)
+#include <sys/auxv.h>
+
+struct vx_state {
+    uint64_t w[64]; /* v0-v31, 16 bytes each */
+};
+
+static atomic_long vx_ticks;
+static atomic_int vx_stop;
+static atomic_long vx_handled;
+static atomic_int vx_loaded;
+
+#ifdef __VX__
+#define VX_CLOBBERS , "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7", "v8", "v9", "v10", "v11", "v12", "v13", "v14", "v15", \
+                      "v16", "v17", "v18", "v19", "v20", "v21", "v22", "v23", "v24", "v25", "v26", "v27", "v28", "v29", "v30", "v31"
+#else
+#define VX_CLOBBERS , "f0", "f1", "f2", "f3", "f4", "f5", "f6", "f7", "f8", "f9", "f10", "f11", "f12", "f13", "f14", "f15"
+#endif
+
+static void vx_fill(struct vx_state *s, uint64_t seed)
+{
+    for (int i = 0; i < 32; i++) {
+        uint64_t x = (seed << 40) ^ (0x5EED0000u + (uint64_t)i) ^ ((uint64_t)i << 56);
+        s->w[2 * i] = x;
+        s->w[2 * i + 1] = ~x ^ seed;
+    }
+}
+
+/* Loads v0-v31 from in, says so (loaded), spins until *watch moves (or
+ * a long while: then 0), and stores them in out. */
+static int vx_hold(const struct vx_state *in, struct vx_state *out, atomic_long *watch, atomic_int *loaded)
+{
+    long limit = 400000000;
+    __asm__ volatile(".machine push\n\t"
+                     ".machine z13\n\t"
+                     "vlm %%v0, %%v15, 0(%[in])\n\t"
+                     "vlm %%v16, %%v31, 256(%[in])\n\t"
+                     "lg %%r0, 0(%[watch])\n\t"
+                     "mvhi 0(%[loaded]), 1\n\t"
+                     "0: lg %%r1, 0(%[watch])\n\t"
+                     "cgr %%r0, %%r1\n\t"
+                     "jne 1f\n\t"
+                     "brctg %[limit], 0b\n\t"
+                     "1: vstm %%v0, %%v15, 0(%[out])\n\t"
+                     "vstm %%v16, %%v31, 256(%[out])\n\t"
+                     ".machine pop"
+                     : [limit] "+d"(limit)
+                     : [in] "a"(in), [out] "a"(out), [watch] "a"(watch), [loaded] "a"(loaded)
+                     : "r0", "r1", "cc", "memory" VX_CLOBBERS);
+    return limit != 0;
+}
+
+static void vx_pin(int cpu)
+{
+    cpu_set_t set;
+    CPU_ZERO(&set);
+    CPU_SET(cpu, &set);
+    sched_setaffinity(0, sizeof set, &set);
+}
+
+struct vx_holder {
+    int pinned, seed, rounds, moved, bad;
+};
+
+static void *vx_ticker(void *pinned)
+{
+    if (pinned)
+        vx_pin(0);
+    while (!atomic_load(&vx_stop))
+        atomic_fetch_add(&vx_ticks, 1);
+    return NULL;
+}
+
+static void *vx_holder(void *argument)
+{
+    struct vx_holder *h = argument;
+    static atomic_int unused;
+    if (h->pinned)
+        vx_pin(0);
+    for (int r = 0; r < h->rounds; r++) {
+        struct vx_state in, out;
+        vx_fill(&in, (uint64_t)(h->seed * 64 + r + 1));
+        memset(&out, 0, sizeof out);
+        h->moved += vx_hold(&in, &out, &vx_ticks, &unused);
+        h->bad += memcmp(&in, &out, sizeof in) != 0;
+    }
+    return NULL;
+}
+
+/* Runs `holders` holders and the ticker, pinned to CPU 0 or not; the
+ * rounds each saw the count move in, and those whose registers changed. */
+static void vx_round(int pinned, int holders, int rounds, int *moved, int *bad)
+{
+    pthread_t ticker, thread[4];
+    struct vx_holder h[4];
+    atomic_store(&vx_stop, 0);
+    pthread_create(&ticker, NULL, vx_ticker, pinned ? (void *)1 : NULL);
+    for (int i = 0; i < holders; i++) {
+        h[i] = (struct vx_holder){ pinned, i + 1 + 4 * pinned, rounds, 0, 0 };
+        pthread_create(&thread[i], NULL, vx_holder, &h[i]);
+    }
+    *moved = *bad = 0;
+    for (int i = 0; i < holders; i++) {
+        pthread_join(thread[i], NULL);
+        *moved += h[i].moved;
+        *bad += h[i].bad;
+    }
+    atomic_store(&vx_stop, 1);
+    pthread_join(ticker, NULL);
+}
+
+static void vx_clobber(int signal)
+{
+    static struct vx_state junk;
+    (void)signal;
+    vx_fill(&junk, 0xBADBAD);
+    __asm__ volatile(".machine push\n\t"
+                     ".machine z13\n\t"
+                     "vlm %%v0, %%v15, 0(%0)\n\t"
+                     "vlm %%v16, %%v31, 256(%0)\n\t"
+                     ".machine pop"
+                     :
+                     : "a"(&junk)
+                     : "memory" VX_CLOBBERS);
+    atomic_fetch_add(&vx_handled, 1);
+}
+
+static void *vx_sender(void *target)
+{
+    while (!atomic_load(&vx_loaded))
+        sched_yield();
+    pthread_kill(*(pthread_t *)target, SIGUSR1);
+    return NULL;
+}
+
+static void vector_registers(void)
+{
+    if (!(getauxval(AT_HWCAP) & HWCAP_S390_VXRS)) {
+        skip(5, "the vector registers' checks", "the machine has no vector facility, or the kernel does not keep v0-v31");
+        return;
+    }
+    cpu_set_t all;
+    sched_getaffinity(0, sizeof all, &all);
+    int moved, bad;
+    const int rounds = 6;
+    vx_round(1, 2, rounds, &moved, &bad);
+    check(bad == 0, "vectors: two threads on CPU 0 keep their v0-v31 across switches");
+    check(moved == 2 * rounds, "vectors: on CPU 0, each round's holder was switched out and back (the ticker ran)");
+    int switched = moved;
+    vx_round(0, 3, rounds, &moved, &bad);
+    check(bad == 0, "vectors: three threads and a ticker on every CPU at once keep their v0-v31");
+
+    struct sigaction action, old;
+    memset(&action, 0, sizeof action);
+    action.sa_handler = vx_clobber;
+    sigaction(SIGUSR1, &action, &old);
+    pthread_t me = pthread_self(), sender;
+    struct vx_state in, out;
+    vx_fill(&in, 77);
+    memset(&out, 0, sizeof out);
+    atomic_store(&vx_loaded, 0);
+    long before = atomic_load(&vx_handled);
+    pthread_create(&sender, NULL, vx_sender, &me);
+    int ran = vx_hold(&in, &out, &vx_handled, &vx_loaded);
+    pthread_join(sender, NULL);
+    sigaction(SIGUSR1, &old, NULL);
+    check(ran && atomic_load(&vx_handled) == before + 1, "vectors: a handler that changes every vector ran while v0-v31 were held");
+    check(memcmp(&in, &out, sizeof in) == 0, "vectors: v0-v31 are back after the handler (libc's signal entry keeps them)");
+    sched_setaffinity(0, sizeof all, &all);
+    if (bad == 0 && memcmp(&in, &out, sizeof in) == 0)
+        printf("library: vectors: v0-v31 kept across %d switches on CPU 0, %d rounds of three threads on every CPU, and a handler that changed them all\n",
+               switched, 3 * rounds);
+}
+#else
+static void vector_registers(void)
+{
+    skip(5, "the vector registers' checks", "s390x's only (K172)");
+}
+#endif
+
 static void for_lldb(void)
 {
     struct tm t;
@@ -6076,6 +6272,7 @@ int main(int argc, char **argv)
     masked_wait_race();
     shared_memory();
     for_lldb();
+    vector_registers();
     if (failures == 0)
         printf("library: %d checks, all passed\n", checks);
     else

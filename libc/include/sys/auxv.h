@@ -66,6 +66,18 @@ extern "C" {
 #define HWCAP2_RNG      (1UL << 16)
 #endif
 
+#if defined(__s390x__)
+/* AT_HWCAP's bits on s390x, glibc's names (Linux's numbers): the ones
+ * TheTaaJ's kernel sets (kernel64::s390x::hwcap). VXRS where it keeps
+ * v0-v31 for programs (K172, k172-6). */
+#define HWCAP_S390_ZARCH     2
+#define HWCAP_S390_STFLE     4
+#define HWCAP_S390_LDISP     16
+#define HWCAP_S390_EIMM      32
+#define HWCAP_S390_HIGH_GPRS 512
+#define HWCAP_S390_VXRS      2048
+#endif
+
 /* The value for type; 0 with errno ENOENT for one not known. */
 unsigned long getauxval(unsigned long type);
 

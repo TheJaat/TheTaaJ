@@ -12,7 +12,7 @@ export PATH := $(PATH):/usr/sbin:/sbin
         uefi-loader run64-uefi boot64-uefi-test uefi-menu64-test bios-menu64-test uefi-place64-test aarch64-esp run-aarch64-uefi aarch64-uefi-test aarch64-menu-test user64 libc64 cprogs64 cput libc-test \
         tcc64 tcc-aarch64 tcc64-test aarch64-tcc-test nasm64 nasm-aarch64 nasm-host nasm64-test aarch64-nasm-test cxx64 cxx-aarch64 cxx64-test aarch64-cxx-test \
         pdpmake64 pdpmake-aarch64 make64-test aarch64-make-test libmake64-test aarch64-libmake-test pipe64-test aarch64-pipe-test imaged64-test aarch64-imaged-test thread64-test wake64-test aarch64-thread-test bigmem64-test aarch64-bigmem-test basics64-test aarch64-basics-test ground64-test aarch64-ground-test vector64-test ground2-64-test aarch64-ground2-test handles64-test aarch64-handles-test times64-test aarch64-times-test pages64-test aarch64-pages-test zlib64 zlib-aarch64 jobs64-test aarch64-jobs-test jobcheck64-test aarch64-jobcheck-test \
-        llvm64 llvm-aarch64 host-llvm clang-tblgen lldb64 lldb-aarch64 host-lldb-tblgen lldb64-native-test aarch64-lldb-native-test llvm64-test clang64-test aarch64-clang-test aarch64-llvm-test llvm-put llvm-put-aarch64 secureboot64-test crashrec64-test crashwords64-test crashstop64-test netdebug64-test netdebug-cards64-test aarch64-netdebug-test aarch64-crashrec-test kernel-key aarch64-secureboot-test aarch64-noncoherent-test aarch64-its-test aarch64-schedbench-test aarch64-sdhci-test aarch64-crypt-root-test aarch64-discard-test aarch64-kill-test aarch64-usbaudio-test aarch64-inithang-test aarch64-smp-test la57-64-test kernel-riscv64 riscv64-test user-riscv64 cprogs-riscv64 cprogs-riscv64-locked riscv64-disk riscv64-disk-test riscv64-pci-test riscv64-noncoherent-test riscv64-net-test run-riscv64 run-riscv64-screen kernel-loongarch64 loongarch64-test user-ppc64le user-s390x user-mips64el user-sparc64 percpu-test libc-percpu-check host-llvm-all kernel-mips64el mips64el-test kernel-sparc64 sparc64-test kernel-s390x s390x-test s390x-disk cprogs-s390x
+        llvm64 llvm-aarch64 host-llvm clang-tblgen lldb64 lldb-aarch64 host-lldb-tblgen lldb64-native-test aarch64-lldb-native-test llvm64-test clang64-test aarch64-clang-test aarch64-llvm-test llvm-put llvm-put-aarch64 secureboot64-test crashrec64-test crashwords64-test crashstop64-test netdebug64-test netdebug-cards64-test aarch64-netdebug-test aarch64-crashrec-test kernel-key aarch64-secureboot-test aarch64-noncoherent-test aarch64-its-test aarch64-schedbench-test aarch64-sdhci-test aarch64-crypt-root-test aarch64-discard-test aarch64-kill-test aarch64-usbaudio-test aarch64-inithang-test aarch64-smp-test la57-64-test kernel-riscv64 riscv64-test user-riscv64 cprogs-riscv64 cprogs-riscv64-locked riscv64-disk riscv64-disk-test riscv64-pci-test riscv64-noncoherent-test riscv64-net-test run-riscv64 run-riscv64-screen kernel-loongarch64 loongarch64-test user-ppc64le user-s390x user-mips64el user-sparc64 percpu-test libc-percpu-check host-llvm-all kernel-mips64el mips64el-test kernel-sparc64 sparc64-test kernel-s390x s390x-test s390x-disk cprogs-s390x cprogs-mips64el cprogs-sparc64 mips64el-disk sparc64-disk kernel-ppc64le ppc64le-disk ppc64le-test cprogs-ppc64le
 
 # Default target
 all: $(BUILD_DIR) build-bootloader build-kernel iso disk tfsdisk
@@ -153,7 +153,7 @@ disk:
 
 # The Rust rewrite of tfstool. Not part of `all` yet: it needs cargo,
 # and the C tool remains the one the build uses.
-.PHONY: mkiso esptool rustc-remap check-i686 kernel-i686 run-i686 user-i686 ctls-i686 i686-test
+.PHONY: mkiso esptool rustc-remap check-i686 kernel-i686 run-i686 user-i686 ctls-i686 cprogs-i686 i686-disk i686-test user-armv7 cprogs-armv7 kernel-armv7 run-armv7 armv7-test user-riscv32 kernel-riscv32 run-riscv32 riscv32-test cprogs-riscv32 cprogs-riscv32-locked
 mkiso:
 	cd tools/mkiso && cargo build --release -q
 
@@ -533,6 +533,10 @@ C_PROGRAMS  += heapswapc
 # mmap of a big file through the file service's paged objects (J79, J29
 # part 2): mmappaged, for paged64-test.
 C_PROGRAMS  += mmappaged
+# Code made at run time (jit-1): jitcheck, given the jit handle by its
+# manifest, and jitdeny - the same program with no manifest - for
+# jit64-test and aarch64-jit-test.
+C_PROGRAMS  += jitcheck jitdeny
 # termios (J85): ctty finds the terminal as its shell left it, makes it
 # raw, and reads three keys - Ctrl+C among them, a key there and not a
 # signal - once it says it is raw (see:), and puts the mode back.
@@ -839,7 +843,7 @@ EXPECT_PIPE  = ^1 line, 3 words, 14 bytes;^301 lines, 1212 words;^given: argumen
 EXPECT_JOBS  = ^\[1\] cat bin/ls bin/ls . cat > big4;^\[2\] forever sleep > flog;^\[3\] forever yield;^forever: yield until stopped;^\[2\]- running  forever sleep > flog;^\[3\]\+ running  forever yield;^\[3\] killed  forever yield;^\[2\] killed  forever sleep > flog;^kill: no job 9;^\[1\] done  cat bin/ls bin/ls . cat > big4;^\[[0-9]+\] forever sleep\s*$$;^\[[0-9]+\]\+ running  forever sleep\s*$$;\[shell\] fg: job [0-9]+ in the foreground;\[shell\] ctrl\+z: SIGTSTP to 1 program;\[shell\] job [0-9]+ stopped by SIGTSTP;^\[[0-9]+\]\+ stopped  forever sleep\s*$$;\[shell\] bg: job [0-9]+ continued \(SIGCONT\);^\[[0-9]+\]\+ forever sleep &;\[shell\] fg: job [0-9]+ over, no job in the foreground;^fg: no current job;^bg: no current job;^kill: no such job;^no jobs;^ps is one of the shell.s own commands: it cannot run in the background;\[[0-9]+\] write bgfile bgmade;^bgmade\s*$$;^\[[0-9]+\]\+ stopped  cat > ttinf\s*$$;\[shell\] job [0-9]+: asks for the keyboard in the background - stopped \(SIGTTIN, K45\);^\[[0-9]+\]\+ stopped \(wants input\)  cat > ttinf\s*$$;^x & y\s*$$;$(EXPECT_LANGUAGE);$(EXPECT_EDIT)
 # EXPECT_NAMES: the names the shell may ask for, in shell.service's order
 # (gpu3d, after files.slots: k229-virgl-1's, added here by k229-blend-1).
-EXPECT_NAMES = \[registry\] ready;\[registry\] fs may ask for: disk power.watch\s*$$;\[registry\] shell may ask for: keys display init system system.debug files files.look tmp tmp.look mnt mnt.look dev proc disk.look;^keys display init system system.debug files files.look tmp tmp.look mnt mnt.look dev proc disk.look nic nic.wlan net net.admin windows trace trace.symbols install.disk install.disk.2 install.disk.3 boot.disk audio init.services init.power settings settings.change settings.admin audit swap keyring keyring.admin keyring.volumes keyring.host keyring.kernels packages screen.mode tpm.check bluetooth bluetooth.admin wlan power.watch imaged files.unlock files.slots gpu3d windows.sessions efi efi.look\s*$$;^files: there for the shell;^disk: no such service - for the shell;\[registry\] shell asked for .disk.: it is not in its namespace;^nosuch: no such service - for the shell;\[registry\] asked to crash;\[init\] registry ended with code 1 - restarting it;^files.look: there for the shell
+EXPECT_NAMES = \[registry\] ready;\[registry\] fs may ask for: disk power.watch\s*$$;\[registry\] shell may ask for: keys display init system system.debug files files.look tmp tmp.look mnt mnt.look dev proc disk.look;^keys display init system system.debug files files.look tmp tmp.look mnt mnt.look dev proc disk.look nic nic.wlan net net.admin windows trace trace.symbols install.disk install.disk.2 install.disk.3 boot.disk audio init.services init.power settings settings.change settings.admin audit swap keyring keyring.admin keyring.volumes keyring.host keyring.kernels packages screen.mode tpm.check bluetooth bluetooth.admin wlan power.watch imaged jit files.unlock files.slots gpu3d windows.sessions efi efi.look\s*$$;^files: there for the shell;^disk: no such service - for the shell;\[registry\] shell asked for .disk.: it is not in its namespace;^nosuch: no such service - for the shell;\[registry\] asked to crash;\[init\] registry ended with code 1 - restarting it;^files.look: there for the shell
 # The services init supervises (K144): listed, dev stopped and started
 # again, and the registry and a name that is no service refused.
 EXPECT_SERVICE = ^registry running;^fs running, watched;\[init\] stopped dev, when asked;(^|> )dev stopped(\s*$$|\[);\[init\] started dev, when asked;(^|> )dev started(\s*$$|\[);^service: registry cannot be stopped: the system runs on it;^service: no service is called nosuch
@@ -2693,6 +2697,17 @@ swaplimit64-test: iso64 cprogs64 tfstool-rs
 	@$(KERNEL64_DIR)/scripts/swaplimit-test.sh x86_64 $(ISO64_IMG) $(SWAPLIMIT64_LOG).disk $(SWAPLIMIT64_LOG)
 	@echo "swaplimit64-test passed"
 
+# Code made at run time (jit-1, the user's option A): jitcheck writes
+# `return 42` into an anonymous page, makes it read-and-run with
+# mprotect and calls it; code stays code, write-and-run and files are
+# refused; jitdeny, with no jit handle, is refused every PROT_EXEC
+# (scripts/jit-test.sh), on both CPUs.
+JIT64_LOG = $(BUILD_DIR)/jit64.log
+jit64-test: iso64 cprogs64 tfstool-rs
+	$(call make-test-disk,$(JIT64_LOG).disk)
+	@$(KERNEL64_DIR)/scripts/jit-test.sh x86_64 $(ISO64_IMG) $(JIT64_LOG).disk $(JIT64_LOG)
+	@echo "jit64-test passed"
+
 # No memory left (K86, memory-manager-1): memd ends the program that took
 # it, and no service (scripts/memory-manager-test.sh), on both CPUs.
 MEMMANAGER64_LOG = $(BUILD_DIR)/memmanager64.log
@@ -4193,18 +4208,11 @@ kernel-mips64el: $(CRYPTO_C_DIR)/mips64el/libtaaj_audited.a user-files-check
 	@python3 $(KERNEL64_DIR)/scripts/fill-symbols.py $(KERNEL_MIPS64EL_ELF)
 
 # The init boot's disk (k173-5): on Malta's PCI bus, behind the
-# GT-64120, a virtio-blk-pci disk - TaajFS, with a line to `source` and
-# a program only it has (bin/diskhello: hello, which exits 42), run from
-# it at the shell.
-MIPS64EL_INIT_DISK = $(BUILD_DIR)/mips64el/init-disk.img
-mips64el-test: kernel-mips64el tfstool-rs
+# GT-64120, a virtio-blk-pci disk - since k173-7 the test disk,
+# mips64el-disk (below): the shell runs C programs from it.
+mips64el-test: kernel-mips64el mips64el-disk
 ifneq ($(QEMU_MIPS64EL),)
-	@mkdir -p $(BUILD_DIR)/mips64el
-	@rm -f $(MIPS64EL_INIT_DISK) && $(TFSTOOL_RS) mkfs $(MIPS64EL_INIT_DISK) 2048 > /dev/null && truncate -s $$((2048 * 4096)) $(MIPS64EL_INIT_DISK)
-	@printf 'echo Hello from the disk\n' > $(MIPS64EL_INIT_DISK).welcome && $(TFSTOOL_RS) put $(MIPS64EL_INIT_DISK) welcome $(MIPS64EL_INIT_DISK).welcome > /dev/null && rm -f $(MIPS64EL_INIT_DISK).welcome
-	@$(TFSTOOL_RS) mkdir $(MIPS64EL_INIT_DISK) bin > /dev/null 2>&1; $(TFSTOOL_RS) put $(MIPS64EL_INIT_DISK) bin/diskhello user/target/mips64el-cc/$(USER_MIPS64EL_TARGET)/release/hello > /dev/null
-	QEMU=$(QEMU_MIPS64EL) $(KERNEL64_DIR)/scripts/mips64el-test.sh $(KERNEL_MIPS64EL_ELF) $(BUILD_DIR)/mips64el $(MIPS64EL_INIT_DISK)
-	@rm -f $(MIPS64EL_INIT_DISK)
+	QEMU=$(QEMU_MIPS64EL) $(KERNEL64_DIR)/scripts/mips64el-test.sh $(KERNEL_MIPS64EL_ELF) $(BUILD_DIR)/mips64el $(MIPS64EL_DISK)
 else
 	@echo "qemu-system-mips64el not found: the MIPS64 kernel was built, its boots are not run (sudo apt install qemu-system-mips)"
 endif
@@ -4235,9 +4243,12 @@ kernel-sparc64: $(CRYPTO_C_DIR)/sparc64/libtaaj_audited.a user-files-check
 	@mkdir -p $(dir $(KERNEL_SPARC64_IMAGE))
 	$(LLVM_OBJCOPY) -O binary $(KERNEL_SPARC64_ELF) $(KERNEL_SPARC64_IMAGE)
 
-sparc64-test: kernel-sparc64
+# The init boot's disk (k173-6): a virtio-blk-pci disk in the Sabre
+# bridge's bus B - since k173-7 the test disk, sparc64-disk (below), as
+# MIPS64's.
+sparc64-test: kernel-sparc64 sparc64-disk
 ifneq ($(QEMU_SPARC64),)
-	QEMU=$(QEMU_SPARC64) $(KERNEL64_DIR)/scripts/sparc64-test.sh $(KERNEL_SPARC64_IMAGE) $(BUILD_DIR)/sparc64
+	QEMU=$(QEMU_SPARC64) $(KERNEL64_DIR)/scripts/sparc64-test.sh $(KERNEL_SPARC64_IMAGE) $(BUILD_DIR)/sparc64 $(SPARC64_DISK)
 else
 	@echo "qemu-system-sparc64 not found: the SPARC64 kernel was built, its boots are not run (sudo apt install qemu-system-sparc)"
 endif
@@ -4337,24 +4348,63 @@ else
 	@echo "Clang or lld not found: ctls cannot be built for i686 (sudo apt install clang lld)"; exit 1
 endif
 
+# The C programs for i686 (k175-7), for the i686 disk: every one of
+# C_PROGRAMS, compiled by check-i686 already (build/i686-check/c/
+# programs), linked here against its libc.a with user.ld, as ctls is.
+# Into build/c-i686, beside ctls.
+cprogs-i686: check-i686
+ifeq ($(HAVE_CC),yes)
+	@mkdir -p $(C_I686_BIN)
+	@for program in $(C_PROGRAMS); do \
+	    ld.lld $(TAAJ_I686_LDFLAGS) $(I686_CHECK_DIR)/c/programs/$$program.o $(I686_CHECK_DIR)/c/libc.a -o $(C_I686_BIN)/$$program || exit 1; \
+	done
+	@echo "cprogs-i686: $(words $(C_PROGRAMS)) C programs linked for i686 in $(C_I686_BIN)"
+else
+	@echo "Clang or lld not found: the C programs cannot be built for i686 (sudo apt install clang lld)"; exit 1
+endif
+
+# The i686 disk (k175-7): the test disk made for the 32-bit PC, as
+# RISC-V's (make-test-disk-from) - every program a signed package,
+# built for i686, the host's files (welcome, long, docs) - without the
+# apps (no screen driver on i686 yet). Made afresh each time; booted by
+# i686-test's disk boot on a virtio disk (PCI, k175-7). ipcbench is
+# signed into its list too, for i686-test's jit boot to put in /bin
+# (ports-32-jit-1), as ipcbench-test puts it on its own disks.
+I686_USER_BIN = user/target/$(USER_I686_TARGET)/release
+I686_DISK     = $(BUILD_DIR)/i686/taaj-disk.img
+i686-disk: user-i686 cprogs-i686 tfstool-rs
+	@mkdir -p $(BUILD_DIR)/i686
+	$(call make-test-disk-from,$(I686_DISK),$(I686_USER_BIN),$(C_I686_BIN),$(RUN_DISK_BLOCKS))
+	$(call sign-disk-for,$(I686_DISK),ipcbench=$(I686_USER_BIN)/ipcbench)
+	@echo "i686-disk: $(I686_DISK)"
+
 kernel-i686: user-i686 ctls-i686
 	cd $(KERNEL64_DIR) && RUSTC_BOOTSTRAP=1 cargo build --release -Zbuild-std=core,alloc \
 	    -Zbuild-std-features=compiler-builtins-mem -Zjson-target-spec --target $(abspath targets/$(KERNEL_I686_TARGET).json)
 	@python3 $(KERNEL64_DIR)/scripts/fill-symbols.py $(KERNEL_I686_ELF)
 	python3 $(KERNEL64_DIR)/scripts/i686-elf-check.py $(KERNEL_I686_ELF)
 
-run-i686: kernel-i686
-	qemu-system-i386 -m 1G -display none -serial stdio -no-reboot -kernel $(KERNEL_I686_ELF)
+# k175-7: with the i686 disk (on a virtio disk) and a network card.
+run-i686: kernel-i686 i686-disk
+	qemu-system-i386 -m 1G -display none -serial stdio -no-reboot -kernel $(KERNEL_I686_ELF) \
+	    -drive file=$(I686_DISK),if=none,format=raw,id=d0 -device virtio-blk-pci,drive=d0 \
+	    -netdev user,id=n0 -device virtio-net-pci,netdev=n0
 
 # The i686 kernel's boots (k175-5b-2), as riscv64-test's: one CPU with
 # `noinit` - the kernel's checks and the programs' (user mode, ctls,
 # IPC, files, kill), then switched off - and one to init and the shell,
 # COM1 the terminal, a command typed at the prompt and answered.
+# k175-7: a third boot with the i686 disk on a virtio disk and a virtio
+# network card (PCI): ls, cat and a program from the disk, an address
+# from DHCP, and `poweroff`, through the power service's ACPI.
+# k175-8: two memory boots, -m 3G and -m 8G (`noinit hmem`, with KVM
+# where /dev/kvm opens): all the RAM counted, high memory reached through
+# temporary mappings, hmemcheck programs filling more than the direct map.
 # scripts/i686-test.sh says what each must print.
 HAVE_I686 := $(shell command -v qemu-system-i386 >/dev/null && echo yes)
-i686-test: kernel-i686
+i686-test: kernel-i686 i686-disk
 ifeq ($(HAVE_I686),yes)
-	$(KERNEL64_DIR)/scripts/i686-test.sh $(KERNEL_I686_ELF) $(BUILD_DIR)/i686
+	TFSTOOL=$(TFSTOOL_RS) $(KERNEL64_DIR)/scripts/i686-test.sh $(KERNEL_I686_ELF) $(BUILD_DIR)/i686 $(I686_DISK) $(I686_USER_BIN)/ipcbench
 else
 	@echo "qemu-system-i386 not found: the i686 kernel was built, its boots are not run (sudo apt install qemu-system-x86)"
 endif
@@ -4406,6 +4456,240 @@ else
 	@echo "$(QEMU_S390X) not found: the s390x kernel was built, its boots are not run (sudo apt install qemu-system-s390x)"
 endif
 
+# PowerPC64 little-endian (K171, k171-kernel-1): the ninth CPU's
+# kernel, first step - QEMU's pseries (POWER9) under SLOF, the radix
+# MMU, the console and the power-off through the hypervisor (hcalls,
+# RTAS), the decrementer, threads and the user checks' programs, on one
+# CPU. Asked for by name only (kernel-ppc64le, ppc64le-test), as MIPS's:
+# its own target JSON (kernel/kernel64/powerpc64le-unknown-none-softfloat.json),
+# core, alloc and compiler_builtins from rust-src (build-std). QEMU's
+# `-kernel` takes the ELF file itself (hw/ppc/spapr.c loads it at 4 MiB
+# and SLOF starts it). qemu-system-ppc64 is Debian's qemu-system-ppc: on
+# PATH, or unpacked in ~/opt/qemu-ppc; QEMU_PPC64 names another binary.
+KERNEL_PPC64LE_TARGET = powerpc64le-unknown-none-softfloat
+KERNEL_PPC64LE_ELF    = $(KERNEL64_DIR)/target/$(KERNEL_PPC64LE_TARGET)/release/kernel64
+QEMU_PPC64           ?= $(shell command -v qemu-system-ppc64 || ls $(HOME)/opt/qemu-ppc/usr/bin/qemu-system-ppc64 2>/dev/null)
+
+# The kernel embeds every program user-ppc64le builds (programs.rs),
+# as s390x's: built first.
+kernel-ppc64le: PATH := $(SYSTEM_PATH)
+kernel-ppc64le: user-ppc64le
+	cd $(KERNEL64_DIR) && RUSTC_BOOTSTRAP=1 cargo build --release --target $(KERNEL_PPC64LE_TARGET).json -Zjson-target-spec \
+	    -Zbuild-std=core,alloc,compiler_builtins -Zbuild-std-features=compiler-builtins-mem
+	@python3 $(KERNEL64_DIR)/scripts/fill-symbols.py $(KERNEL_PPC64LE_ELF)
+
+# The init boot's disk (k171-2): a virtio-blk-pci disk behind the PCI
+# host bridge - the test disk every CPU's init boot has (its welcome,
+# docs, the programs as signed packages), made from PowerPC64's
+# programs and C programs as s390x-disk's, and hello as bin/diskhello
+# (it exits 42), run from it at the shell with ls, cat, chello and cmem.
+PPC64LE_USER_BIN  = user/target/ppc64le-cc/$(USER_PPC64LE_TARGET)/release
+PPC64LE_INIT_DISK = $(BUILD_DIR)/ppc64le/taaj-disk.img
+ppc64le-disk: DISK_PROGRAMS := $(filter-out debug stepee,$(DISK_PROGRAMS))
+ppc64le-disk: user-ppc64le cprogs-ppc64le tfstool-rs
+	@mkdir -p $(BUILD_DIR)/ppc64le
+	$(call make-test-disk-from,$(PPC64LE_INIT_DISK),$(PPC64LE_USER_BIN),$(C_PPC64LE_BIN))
+	@$(TFSTOOL_RS) put $(PPC64LE_INIT_DISK) bin/diskhello $(PPC64LE_USER_BIN)/hello > /dev/null
+	@echo "ppc64le-disk: $(PPC64LE_INIT_DISK)"
+
+ppc64le-test: kernel-ppc64le ppc64le-disk
+ifneq ($(QEMU_PPC64),)
+	QEMU=$(QEMU_PPC64) $(KERNEL64_DIR)/scripts/ppc64le-test.sh $(KERNEL_PPC64LE_ELF) $(BUILD_DIR)/ppc64le $(PPC64LE_INIT_DISK)
+else
+	@echo "qemu-system-ppc64 not found: the PowerPC64 kernel was built, its boots are not run (sudo apt install qemu-system-ppc)"
+endif
+
+# ARMv7-A (K175, k175-armv7-1): the 32-bit Arm kernel for QEMU's `virt`
+# with a Cortex-A15 - LPAE, the 2/2 split, the GICv2 and the generic
+# timer. Its programs: user/ for Rust's armv7a-none-eabihf (hard float,
+# VFPv3), core and alloc from rust-src; crypto's audited C by the
+# system's clang (LLVM 23 here is built without Arm), as RISC-V's. The
+# kernel: armv7a-none-eabi (soft float), from rust-src too. QEMU loads
+# the ELF file itself (-kernel): no image to make.
+USER_ARMV7_TARGET   = armv7a-none-eabihf
+USER_ARMV7_BINS    := $(filter-out kbd port gs,$(patsubst user/src/bin/%.rs,%,$(wildcard user/src/bin/*.rs)))
+KERNEL_ARMV7_TARGET = armv7a-none-eabi
+KERNEL_ARMV7_ELF    = $(KERNEL64_DIR)/target/$(KERNEL_ARMV7_TARGET)/release/kernel64
+ARMV7_QEMU          = qemu-system-arm -M virt,highmem=off -cpu cortex-a15 -m 1G -nographic -no-reboot
+
+user-armv7 kernel-armv7: PATH := $(SYSTEM_PATH)
+user-armv7: $(CRYPTO_C_DIR)/armv7/libtaaj_audited.a user-files-check
+	cd user && $(USER_CARGO) build --release --target $(USER_ARMV7_TARGET) $(addprefix --bin ,$(USER_ARMV7_BINS))
+
+# ARMv7-A's C library and C programs (k175-armv7-2): libc's Rust half
+# for armv7a-none-eabihf and its C half - LIBC_C_X86's files, since
+# ARM's long double is a double and musl's long double functions say
+# so (LDBL_MANT_DIG 53) - put together as libc64's, in build/c-armv7.
+# Hard float with a VFPv3-D16, A32 code, as the Rust programs' target.
+# Then every C program compiled and linked against it (cprogs-armv7
+# says how many link), and ctls again with its thread-local template 32
+# bytes past a multiple of 64, as RISC-V's and i686's: the kernel embeds
+# it, and the user check runs it - its thread-locals through TPIDRURO,
+# which clang reads with `mrc p15, 0, rN, c13, c0, 3` for ARMv7.
+C_ARMV7_BIN       = $(BUILD_DIR)/c-armv7
+LIBC_ARMV7_RUST   = $(LIBC_DIR)/target/$(USER_ARMV7_TARGET)/release/libc.a
+LIBC_C_ARMV7      = $(LIBC_C_X86)
+TAAJ_ARMV7_CFLAGS = --target=armv7a-none-eabihf -march=armv7-a -mfpu=vfpv3-d16 -mfloat-abi=hard -marm \
+                    -std=c11 -O2 -Wall -Wextra -Werror -ffreestanding -fno-ident \
+                    $(TAAJ_STACK_FLAGS) -fPIE \
+                    -nostdlibinc -isystem $(LIBC_DIR)/include
+TAAJ_ARMV7_LDFLAGS = $(TAAJ_A64_LDFLAGS)
+# clang 23 has no strict floating-point exceptions for 32-bit Arm: it
+# says so for LIBC_PART_FLAGS' -ffp-exception-behavior=strict and for
+# musl's `#pragma STDC FENV_ACCESS ON` (fma.c), and compiles as without
+# them. Said once here, not in every file's errors.
+LIBC_ARMV7_FLAGS  = -Wno-unsupported-floating-point-opt -Wno-ignored-pragmas
+cprogs-armv7: PATH := $(SYSTEM_PATH)
+cprogs-armv7: $(CRYPTO_C_DIR)/armv7/libtaaj_audited.a
+ifeq ($(HAVE_CC),yes)
+	cd $(LIBC_DIR) && $(USER_CARGO) build --release --target $(USER_ARMV7_TARGET)
+	@mkdir -p $(C_ARMV7_BIN)/lib/libm $(C_ARMV7_BIN)/lib/musl
+	@if $(call libc-stale,$(C_ARMV7_BIN)/libc.a,$(LIBC_ARMV7_RUST)); then \
+	    for part in $(LIBC_C_ARMV7); do \
+	        clang $(TAAJ_ARMV7_CFLAGS) $(LIBC_PART_FLAGS) $(LIBC_ARMV7_FLAGS) $$(case $$part in musl/*) echo $(LIBC_MUSL_FLAGS);; esac) -c $(LIBC_DIR)/c/$$part.c -o $(C_ARMV7_BIN)/lib/$$part.o || exit 1; \
+	    done && \
+	    cp $(LIBC_ARMV7_RUST) $(C_ARMV7_BIN)/libc.a.new && \
+	    $(LLVM_OBJCOPY) --strip-debug $(LIBC_RUST_PRIVATE) $(C_ARMV7_BIN)/libc.a.new && \
+	    ar rs $(C_ARMV7_BIN)/libc.a.new $(addprefix $(C_ARMV7_BIN)/lib/,$(addsuffix .o,$(LIBC_C_ARMV7))) && \
+	    python3 -I tools/thin-archive.py $(LLVM_NM) $(LLVM_AR) $(C_ARMV7_BIN)/libc.a.new && \
+	    { $(call replace-if-changed,$(C_ARMV7_BIN)/libc.a); }; \
+	else echo "  libc.a (ARMv7) is up to date"; fi
+	@linked=0; for program in $(C_PROGRAMS); do \
+	    clang $(TAAJ_ARMV7_CFLAGS) -c $(LIBC_DIR)/programs/$$program.c -o $(C_ARMV7_BIN)/$$program.o || exit 1; \
+	    ld.lld $(TAAJ_ARMV7_LDFLAGS) $(C_ARMV7_BIN)/$$program.o $(C_ARMV7_BIN)/libc.a -o $(C_ARMV7_BIN)/$$program || exit 1; \
+	    linked=$$((linked + 1)); \
+	done; echo "cprogs-armv7: libc's C half ($(words $(LIBC_C_ARMV7)) files) and $$linked C programs built for ARMv7 in $(C_ARMV7_BIN)"
+	sed 's/^    \.tdata :/    .tdata ALIGN(64) + 32 :/' user/user.ld > $(C_ARMV7_BIN)/ctls.ld
+	@grep -q 'ALIGN(64) + 32' $(C_ARMV7_BIN)/ctls.ld
+	clang $(TAAJ_ARMV7_CFLAGS) -DCTLS_OFFSET=32 -c $(LIBC_DIR)/programs/ctls.c -o $(C_ARMV7_BIN)/ctls.o
+	@ld.lld $(filter-out -T user/user.ld,$(TAAJ_ARMV7_LDFLAGS)) -T $(C_ARMV7_BIN)/ctls.ld $(C_ARMV7_BIN)/ctls.o $(C_ARMV7_BIN)/libc.a -o $(C_ARMV7_BIN)/ctls 2>&1 \
+	    | grep -v "is not a multiple of alignment" || true
+	@test $(C_ARMV7_BIN)/ctls -nt $(C_ARMV7_BIN)/ctls.o || { echo "ctls: the link with its offset template failed"; exit 1; }
+else
+	@echo "Clang or lld not found: no C programs for ARMv7 (sudo apt install clang lld)"; exit 1
+endif
+
+kernel-armv7: user-armv7 cprogs-armv7
+	cd $(KERNEL64_DIR) && RUSTC_BOOTSTRAP=1 cargo build --release -Zbuild-std=core,alloc \
+	    -Zbuild-std-features=compiler-builtins-mem --target $(KERNEL_ARMV7_TARGET)
+	@python3 $(KERNEL64_DIR)/scripts/fill-symbols.py $(KERNEL_ARMV7_ELF)
+
+run-armv7: kernel-armv7
+	$(ARMV7_QEMU) -kernel $(KERNEL_ARMV7_ELF)
+
+# The ARMv7 kernel's boots, as i686-test's: one with `noinit` - the
+# kernel's checks and the programs' (user mode, IPC, files, kill) - then
+# switched off. scripts/armv7-test.sh says what it must print.
+HAVE_ARM := $(shell command -v qemu-system-arm >/dev/null && echo yes)
+armv7-test: kernel-armv7
+ifeq ($(HAVE_ARM),yes)
+	$(KERNEL64_DIR)/scripts/armv7-test.sh $(KERNEL_ARMV7_ELF) $(BUILD_DIR)/armv7
+else
+	@echo "qemu-system-arm not found: the ARMv7 kernel was built, its boots are not run (sudo apt install qemu-system-arm)"
+endif
+
+# RISC-V 32 (K175, k175-rv32-1): the 32-bit RISC-V kernel for QEMU's
+# `virt` under OpenSBI (QEMU's own, fw_dynamic) - S-mode, Sv32 with the
+# 2/2 split, the PLIC and the SBI's timer. Its programs: user/ for
+# targets/riscv32gc-unknown-none-elf.json (k166-1's, ilp32d), core and
+# alloc from rust-src; crypto's audited C by the system's clang, as
+# RISC-V 64's. The kernel: targets/riscv32imac-unknown-none.json (soft
+# float, as riscv64imac). Both say max-atomic-width 64: the 64-bit
+# atomics are calls to locked ones (abi::atomic64 - the user's "RV32
+# with locks"). QEMU loads the ELF file itself (-kernel), at 4 MiB into
+# the RAM, where OpenSBI jumps.
+USER_RV32_TARGET   = riscv32gc-unknown-none-elf
+USER_RV32_BINS    := $(filter-out kbd port gs,$(patsubst user/src/bin/%.rs,%,$(wildcard user/src/bin/*.rs)))
+KERNEL_RV32_TARGET = riscv32imac-unknown-none
+KERNEL_RV32_ELF    = $(KERNEL64_DIR)/target/$(KERNEL_RV32_TARGET)/release/kernel64
+RV32_QEMU          = qemu-system-riscv32 -M virt -m 1G -nographic -no-reboot
+
+user-riscv32 kernel-riscv32: PATH := $(SYSTEM_PATH)
+user-riscv32: $(CRYPTO_C_DIR)/riscv32/libtaaj_audited.a user-files-check
+	cd user && $(USER_CARGO) build --release -Zjson-target-spec --target ../targets/$(USER_RV32_TARGET).json $(addprefix --bin ,$(USER_RV32_BINS))
+
+kernel-riscv32: user-riscv32
+	$(MAKE) --no-print-directory cprogs-riscv32 C_RV32_PROGRAMS=ctls
+	cd $(KERNEL64_DIR) && RUSTC_BOOTSTRAP=1 cargo build --release -Zbuild-std=core,alloc \
+	    -Zbuild-std-features=compiler-builtins-mem -Zjson-target-spec --target $(abspath targets/$(KERNEL_RV32_TARGET).json)
+	@python3 $(KERNEL64_DIR)/scripts/fill-symbols.py $(KERNEL_RV32_ELF)
+
+run-riscv32: kernel-riscv32
+	$(RV32_QEMU) -kernel $(KERNEL_RV32_ELF)
+
+# The C library for RV32 (k175-rv32-2), as cprogs-riscv64's: libc's Rust
+# half for targets/riscv32gc-unknown-none-elf.json (its own target
+# directory, libc/target/riscv32), the C half - RISC-V 64's list: ilp32d's
+# long double is IEEE quad there too, libm/ld128 - by the system's clang
+# for rv32gc/ilp32d, put together as libc.a; then the C programs linked
+# against it with user.ld, and ctls again with its thread-local template
+# 32 bytes past a multiple of 64 (libc/programs/ctls.c says why). Into
+# build/c-riscv32; the kernel embeds ctls (programs.rs), which
+# kernel-riscv32 makes first. Every one of C_PROGRAMS by default:
+# `make cprogs-riscv32` is the check that they all build for RV32.
+RV32_CARGO        = CARGO_TARGET_DIR=target/riscv32 $(USER_CARGO)
+C_RV32_BIN        = $(BUILD_DIR)/c-riscv32
+LIBC_RV32_RUST    = $(LIBC_DIR)/target/riscv32/$(USER_RV32_TARGET)/release/libc.a
+LIBC_C_RV32       = $(LIBC_C_A64)
+C_RV32_PROGRAMS   = $(C_PROGRAMS) ctls
+# -Wno-atomic-alignment: RV32 has no 8-byte atomic instruction, so C's
+# 64-bit __atomic_* (signal.c's masks) are calls to __atomic_*_8 - the
+# locked ones of the taaj crate libc is built on (user/src/lib.rs,
+# abi::atomic64: the user's "RV32 with locks") - and clang says each
+# is not lock-free.
+TAAJ_RV32_CFLAGS  = --target=riscv32-unknown-elf -march=rv32gc -mabi=ilp32d -mcmodel=medany \
+                    -std=c11 -O2 -Wall -Wextra -Werror -Wno-atomic-alignment -ffreestanding -fno-ident \
+                    $(TAAJ_STACK_FLAGS) -fPIE \
+                    -nostdlibinc -isystem $(LIBC_DIR)/include
+TAAJ_RV32_LDFLAGS = $(TAAJ_A64_LDFLAGS)
+cprogs-riscv32 cprogs-riscv32-locked: PATH := $(SYSTEM_PATH)
+cprogs-riscv32:
+	@mkdir -p $(C_RV32_BIN)
+	@flock $(C_RV32_BIN)/.lock $(MAKE) --no-print-directory cprogs-riscv32-locked C_RV32_PROGRAMS="$(C_RV32_PROGRAMS)"
+
+cprogs-riscv32-locked: $(CRYPTO_C_DIR)/riscv32/libtaaj_audited.a
+ifeq ($(HAVE_CC),yes)
+	cd $(LIBC_DIR) && $(RV32_CARGO) build --release -Zjson-target-spec --target ../targets/$(USER_RV32_TARGET).json
+	@if $(call libc-stale,$(C_RV32_BIN)/libc.a,$(LIBC_RV32_RUST)); then \
+	    mkdir -p $(C_RV32_BIN)/lib/libm/ld128 $(C_RV32_BIN)/lib/musl && \
+	    for part in $(LIBC_C_RV32); do \
+	        clang $(TAAJ_RV32_CFLAGS) $(LIBC_PART_FLAGS) $$(case $$part in musl/*) echo $(LIBC_MUSL_FLAGS);; libm/ld128/*) echo $(LIBC_LD128_FLAGS);; esac) -c $(LIBC_DIR)/c/$$part.c -o $(C_RV32_BIN)/lib/$$part.o || exit 1; \
+	    done && \
+	    cp $(LIBC_RV32_RUST) $(C_RV32_BIN)/libc.a.new && \
+	    $(LLVM_OBJCOPY) --strip-debug $(LIBC_RUST_PRIVATE) $(C_RV32_BIN)/libc.a.new && \
+	    ar rs $(C_RV32_BIN)/libc.a.new $(addprefix $(C_RV32_BIN)/lib/,$(addsuffix .o,$(LIBC_C_RV32))) && \
+	    python3 -I tools/thin-archive.py $(LLVM_NM) $(LLVM_AR) $(C_RV32_BIN)/libc.a.new && \
+	    { $(call replace-if-changed,$(C_RV32_BIN)/libc.a); }; \
+	else echo "  libc.a (RISC-V 32) is up to date"; fi
+	@for program in $(filter-out ctls,$(C_RV32_PROGRAMS)); do \
+	    clang $(TAAJ_RV32_CFLAGS) -c $(LIBC_DIR)/programs/$$program.c -o $(C_RV32_BIN)/$$program.o || exit 1; \
+	    ld.lld $(TAAJ_RV32_LDFLAGS) $(C_RV32_BIN)/$$program.o $(C_RV32_BIN)/libc.a -o $(C_RV32_BIN)/$$program || exit 1; \
+	done
+	@if echo " $(C_RV32_PROGRAMS) " | grep -q " ctls "; then \
+	    sed 's/^    \.tdata :/    .tdata ALIGN(64) + 32 :/' user/user.ld > $(C_RV32_BIN)/ctls.ld && \
+	    grep -q 'ALIGN(64) + 32' $(C_RV32_BIN)/ctls.ld && \
+	    clang $(TAAJ_RV32_CFLAGS) -DCTLS_OFFSET=32 -c $(LIBC_DIR)/programs/ctls.c -o $(C_RV32_BIN)/ctls.o && \
+	    ld.lld $(filter-out -T user/user.ld,$(TAAJ_RV32_LDFLAGS)) -T $(C_RV32_BIN)/ctls.ld $(C_RV32_BIN)/ctls.o $(C_RV32_BIN)/libc.a -o $(C_RV32_BIN)/ctls 2>&1 \
+	        | grep -v "is not a multiple of alignment" || true; \
+	    test $(C_RV32_BIN)/ctls -nt $(C_RV32_BIN)/ctls.o || { echo "ctls: the link with its offset template failed"; exit 1; }; \
+	fi
+	@echo "cprogs-riscv32: libc.a and $(words $(C_RV32_PROGRAMS)) C program(s) for RV32 in $(C_RV32_BIN)"
+else
+	@echo "Clang or lld not found: no C programs for RISC-V 32 (sudo apt install clang lld)"; exit 1
+endif
+
+# The RV32 kernel's boots, as armv7-test's: `noinit` - the kernel's
+# checks and the programs' (user mode, IPC, files, kill) - then the SBI
+# switches the machine off. scripts/riscv32-test.sh says what it must
+# print.
+HAVE_RISCV32 := $(shell command -v qemu-system-riscv32 >/dev/null && echo yes)
+riscv32-test: kernel-riscv32
+ifeq ($(HAVE_RISCV32),yes)
+	$(KERNEL64_DIR)/scripts/riscv32-test.sh $(KERNEL_RV32_ELF) $(BUILD_DIR)/riscv32
+else
+	@echo "qemu-system-riscv32 not found: the RV32 kernel was built, its boots are not run (sudo apt install qemu-system-misc)"
+endif
+
 # PowerPC64 little-endian's programs (K171, k171-1): the user/ crate
 # for a fifth CPU, built and not run - no kernel boots on it yet.
 # Rust has no bare-metal PowerPC64 target ready-built (and none is
@@ -4447,11 +4731,18 @@ user-s390x: $(CRYPTO_C_DIR)/s390x/libtaaj_audited.a user-files-check
 # and RISC-V), put together into build/c-s390x/libc.a, and every C
 # program linked against it as AArch64's are (user.ld, a static PIE,
 # segments 64 KiB apart).
-C_S390X_BIN      = $(BUILD_DIR)/c-s390x
+# k172-6: S390X_MARCH=z13 builds the C half and the C programs for z13,
+# whose code may use the vector registers (the kernel keeps v0-v31 where
+# the machine has them; libc's signal entry too), in a directory of its
+# own; `make s390x-test S390X_MARCH=z13` then runs the init boot, clib
+# and its vector checks included, on that build. z10 by default: every
+# s390x has what it needs.
+S390X_MARCH     ?= z10
+C_S390X_BIN      = $(BUILD_DIR)/c-s390x$(if $(filter-out z10,$(S390X_MARCH)),-$(S390X_MARCH))
 LIBC_S390X_RUST  = $(LIBC_DIR)/target/s390x-cc/$(USER_S390X_TARGET)/release/libc.a
 LIBC_C_S390X     = $(LIBC_C_A64)
 C_S390X_PROGRAMS = $(C_A64_PROGRAMS)
-TAAJ_S390X_CFLAGS = --target=s390x-unknown-none-elf -march=z10 \
+TAAJ_S390X_CFLAGS = --target=s390x-unknown-none-elf -march=$(S390X_MARCH) \
                     -std=c11 -O2 -Wall -Wextra -Werror -ffreestanding -fno-ident \
                     $(TAAJ_STACK_FLAGS) -fPIE \
                     -nostdlibinc -isystem $(LIBC_DIR)/include
@@ -4481,6 +4772,49 @@ else
 	@echo "Clang or lld not found: no C programs for s390x (sudo apt install clang lld)"
 endif
 
+# PowerPC64 little-endian's C library and C programs (K171, k171-2), as
+# s390x's: libc's Rust half built for targets/powerpc64le-unknown-none.json
+# (k166-1 gave it the thread pointer, r13), its C half compiled by the
+# system's clang for ELFv2 with long double as double (-mlong-double-64,
+# musl's and FreeBSD's choice on powerpc64: not IBM's pair of doubles,
+# so musl's long double functions take their double paths and no ld128
+# code is needed), put together into build/c-ppc64le/libc.a, and every
+# C program linked against it as AArch64's are (user.ld, a static PIE,
+# segments 64 KiB apart).
+C_PPC64LE_BIN       = $(BUILD_DIR)/c-ppc64le
+LIBC_PPC64LE_RUST   = $(LIBC_DIR)/target/ppc64le-cc/$(USER_PPC64LE_TARGET)/release/libc.a
+LIBC_C_PPC64LE      = $(LIBC_C) $(addprefix libm/,$(LIBM_LD_X86))
+C_PPC64LE_PROGRAMS  = $(C_A64_PROGRAMS)
+TAAJ_PPC64LE_CFLAGS = --target=powerpc64le-unknown-none-elf -mlong-double-64 \
+                      -std=c11 -O2 -Wall -Wextra -Werror -ffreestanding -fno-ident \
+                      $(TAAJ_STACK_FLAGS) -fPIE \
+                      -nostdlibinc -isystem $(LIBC_DIR)/include
+TAAJ_PPC64LE_LDFLAGS = $(TAAJ_A64_LDFLAGS)
+cprogs-ppc64le: PATH := $(SYSTEM_PATH)
+cprogs-ppc64le: $(CRYPTO_C_DIR)/ppc64le/libtaaj_audited.a
+ifeq ($(HAVE_CC),yes)
+	cd $(LIBC_DIR) && $(PPC64LE_CARGO) build --release --target ../targets/$(USER_PPC64LE_TARGET).json
+	@mkdir -p $(C_PPC64LE_BIN)
+	@if $(call libc-stale,$(C_PPC64LE_BIN)/libc.a,$(LIBC_PPC64LE_RUST)); then \
+	    mkdir -p $(C_PPC64LE_BIN)/lib/libm/ld128 $(C_PPC64LE_BIN)/lib/musl && \
+	    for part in $(LIBC_C_PPC64LE); do \
+	        clang $(TAAJ_PPC64LE_CFLAGS) $(LIBC_PART_FLAGS) $$(case $$part in musl/*) echo $(LIBC_MUSL_FLAGS);; esac) -c $(LIBC_DIR)/c/$$part.c -o $(C_PPC64LE_BIN)/lib/$$part.o || exit 1; \
+	    done && \
+	    cp $(LIBC_PPC64LE_RUST) $(C_PPC64LE_BIN)/libc.a.new && \
+	    $(LLVM_OBJCOPY) --strip-debug $(LIBC_RUST_PRIVATE) $(C_PPC64LE_BIN)/libc.a.new && \
+	    ar rs $(C_PPC64LE_BIN)/libc.a.new $(addprefix $(C_PPC64LE_BIN)/lib/,$(addsuffix .o,$(LIBC_C_PPC64LE))) && \
+	    python3 -I tools/thin-archive.py $(LLVM_NM) $(LLVM_AR) $(C_PPC64LE_BIN)/libc.a.new && \
+	    { $(call replace-if-changed,$(C_PPC64LE_BIN)/libc.a); }; \
+	else echo "  libc.a (ppc64le) is up to date"; fi
+	@for program in $(C_PPC64LE_PROGRAMS); do \
+	    echo "  CC      $$program.c (ppc64le)"; \
+	    clang $(TAAJ_PPC64LE_CFLAGS) -c $(LIBC_DIR)/programs/$$program.c -o $(C_PPC64LE_BIN)/$$program.o || exit 1; \
+	    ld.lld $(TAAJ_PPC64LE_LDFLAGS) $(C_PPC64LE_BIN)/$$program.o $(C_PPC64LE_BIN)/libc.a -o $(C_PPC64LE_BIN)/$$program || exit 1; \
+	done
+else
+	@echo "Clang or lld not found: no C programs for PowerPC64 (sudo apt install clang lld)"
+endif
+
 # MIPS64 little-endian's programs (K173, k173-1): built and not run.
 # The n64 ABI, MIPS64 release 2 (targets/mips64el-unknown-none.json),
 # core and alloc from rust-src, crypto's C by the system's clang. The
@@ -4504,6 +4838,98 @@ SPARC64_CARGO       = CARGO_TARGET_DIR=target/sparc64-cc $(USER_CARGO)
 user-sparc64: PATH := $(SYSTEM_PATH)
 user-sparc64: $(CRYPTO_C_DIR)/sparc64/libtaaj_audited.a user-files-check
 	cd user && $(SPARC64_CARGO) build --release --target ../targets/$(USER_SPARC64_TARGET).json $(addprefix --bin ,$(USER_SPARC64_BINS))
+
+# MIPS64's and SPARC64's C library and C programs (K173, k173-7), as
+# s390x's (k172-4): libc's Rust half built for each CPU's programs'
+# target, its C half by the system's clang with the same flags as
+# crypto's C (tools/crypto-c.sh) - long double IEEE's 128 bits in
+# software on both (LIBM_LD128: little-endian on MIPS64's n64,
+# big-endian on SPARC64) - and every C program linked against it.
+# MIPS64's are static PIEs, as its Rust programs, with user-mips.ld's
+# GOT section before user.ld; SPARC64's are linked at user.ld's 4 MiB
+# (lld makes no SPARC PIE), as its Rust programs. clang has no strict
+# FP exception behaviour for either CPU (LIBC_PART_FLAGS asks for it,
+# and libm's fma.c for FENV_ACCESS): it warns and compiles as it would
+# without, which is allowed once here rather than failing the build -
+# the order of the FP operations and fenv's calls is the optimiser's.
+C_MIPS64EL_BIN      = $(BUILD_DIR)/c-mips64el
+LIBC_MIPS64EL_RUST  = $(LIBC_DIR)/target/mips64el-cc/$(USER_MIPS64EL_TARGET)/release/libc.a
+TAAJ_MIPS64EL_CFLAGS = --target=mips64el-unknown-none-elf -mabi=64 -march=mips64r2 -mxgot \
+                    -std=c11 -O2 -Wall -Wextra -Werror -Wno-unsupported-floating-point-opt -Wno-ignored-pragmas -ffreestanding -fno-ident \
+                    $(TAAJ_STACK_FLAGS) -fPIE \
+                    -nostdlibinc -isystem $(LIBC_DIR)/include
+TAAJ_MIPS64EL_LDFLAGS = -T user/user-mips.ld $(TAAJ_A64_LDFLAGS)
+C_SPARC64_BIN       = $(BUILD_DIR)/c-sparc64
+LIBC_SPARC64_RUST   = $(LIBC_DIR)/target/sparc64-cc/$(USER_SPARC64_TARGET)/release/libc.a
+TAAJ_SPARC64_CFLAGS = --target=sparcv9-unknown-none-elf -mcmodel=medlow \
+                    -std=c11 -O2 -Wall -Wextra -Werror -Wno-unsupported-floating-point-opt -Wno-ignored-pragmas -ffreestanding -fno-ident \
+                    $(TAAJ_STACK_FLAGS) -fno-pie \
+                    -nostdlibinc -isystem $(LIBC_DIR)/include
+TAAJ_SPARC64_LDFLAGS = $(TAAJ_FIXED_LDFLAGS) -z text -z max-page-size=4096 $(TAAJ_A64_SEGMENTS)
+
+# cprogs-for KIND CARGO TARGET BIN RUSTLIB CFLAGS LDFLAGS: the recipe.
+define cprogs-for
+	cd $(LIBC_DIR) && $(2) build --release --target ../targets/$(3).json
+	@mkdir -p $(4)
+	@if $(call libc-stale,$(4)/libc.a,$(5)); then \
+	    mkdir -p $(4)/lib/libm/ld128 $(4)/lib/musl && \
+	    for part in $(LIBC_C_A64); do \
+	        clang $(6) $(LIBC_PART_FLAGS) $$(case $$part in musl/*) echo $(LIBC_MUSL_FLAGS);; libm/ld128/*) echo $(LIBC_LD128_FLAGS);; esac) -c $(LIBC_DIR)/c/$$part.c -o $(4)/lib/$$part.o || exit 1; \
+	    done && \
+	    cp $(5) $(4)/libc.a.new && \
+	    $(LLVM_OBJCOPY) --strip-debug $(LIBC_RUST_PRIVATE) $(4)/libc.a.new && \
+	    ar rs $(4)/libc.a.new $(addprefix $(4)/lib/,$(addsuffix .o,$(LIBC_C_A64))) && \
+	    python3 -I tools/thin-archive.py $(LLVM_NM) $(LLVM_AR) $(4)/libc.a.new && \
+	    { $(call replace-if-changed,$(4)/libc.a); }; \
+	else echo "  libc.a ($(1)) is up to date"; fi
+	@for program in $(C_A64_PROGRAMS); do \
+	    echo "  CC      $$program.c ($(1))"; \
+	    clang $(6) -c $(LIBC_DIR)/programs/$$program.c -o $(4)/$$program.o || exit 1; \
+	    ld.lld $(7) $(4)/$$program.o $(4)/libc.a -o $(4)/$$program || exit 1; \
+	done
+endef
+
+cprogs-mips64el: PATH := $(SYSTEM_PATH)
+cprogs-mips64el: $(CRYPTO_C_DIR)/mips64el/libtaaj_audited.a
+ifeq ($(HAVE_CC),yes)
+	$(call cprogs-for,mips64el,$(MIPS64EL_CARGO),$(USER_MIPS64EL_TARGET),$(C_MIPS64EL_BIN),$(LIBC_MIPS64EL_RUST),$(TAAJ_MIPS64EL_CFLAGS),$(TAAJ_MIPS64EL_LDFLAGS))
+else
+	@echo "Clang or lld not found: no C programs for MIPS64 (sudo apt install clang lld)"
+endif
+
+cprogs-sparc64: PATH := $(SYSTEM_PATH)
+cprogs-sparc64: $(CRYPTO_C_DIR)/sparc64/libtaaj_audited.a
+ifeq ($(HAVE_CC),yes)
+	$(call cprogs-for,sparc64,$(SPARC64_CARGO),$(USER_SPARC64_TARGET),$(C_SPARC64_BIN),$(LIBC_SPARC64_RUST),$(TAAJ_SPARC64_CFLAGS),$(TAAJ_SPARC64_LDFLAGS))
+else
+	@echo "Clang or lld not found: no C programs for SPARC64 (sudo apt install clang lld)"
+endif
+
+# The test disks (k173-7), as s390x's (make-test-disk-from): every
+# program a package, built for the CPU, the C programs with its libc -
+# but the debugger's two, not built for either - and, as k173-5/-6's
+# disks had, bin/diskhello (hello, which exits 42) put unsigned. 64 MiB,
+# twice the PC's: MIPS64's and SPARC64's code is bigger, and the PC's
+# 32 MiB ran out at wifi.
+MIPS64EL_DISK_BLOCKS = 16384
+SPARC64_DISK_BLOCKS  = 16384
+MIPS64EL_USER_BIN = user/target/mips64el-cc/$(USER_MIPS64EL_TARGET)/release
+MIPS64EL_DISK     = $(BUILD_DIR)/mips64el/taaj-disk.img
+mips64el-disk: DISK_PROGRAMS := $(filter-out debug stepee,$(DISK_PROGRAMS))
+mips64el-disk: user-mips64el cprogs-mips64el tfstool-rs
+	@mkdir -p $(BUILD_DIR)/mips64el
+	$(call make-test-disk-from,$(MIPS64EL_DISK),$(MIPS64EL_USER_BIN),$(C_MIPS64EL_BIN),$(MIPS64EL_DISK_BLOCKS))
+	@$(TFSTOOL_RS) put $(MIPS64EL_DISK) bin/diskhello $(MIPS64EL_USER_BIN)/hello > /dev/null
+	@echo "mips64el-disk: $(MIPS64EL_DISK)"
+
+SPARC64_USER_BIN = user/target/sparc64-cc/$(USER_SPARC64_TARGET)/release
+SPARC64_DISK     = $(BUILD_DIR)/sparc64/taaj-disk.img
+sparc64-disk: DISK_PROGRAMS := $(filter-out debug stepee,$(DISK_PROGRAMS))
+sparc64-disk: user-sparc64 cprogs-sparc64 tfstool-rs
+	@mkdir -p $(BUILD_DIR)/sparc64
+	$(call make-test-disk-from,$(SPARC64_DISK),$(SPARC64_USER_BIN),$(C_SPARC64_BIN),$(SPARC64_DISK_BLOCKS))
+	@$(TFSTOOL_RS) put $(SPARC64_DISK) bin/diskhello $(SPARC64_USER_BIN)/hello > /dev/null
+	@echo "sparc64-disk: $(SPARC64_DISK)"
 
 # K166: libc's per-CPU files for every Tier 1-3 CPU. percpu-test builds
 # setjmp.c and fenv.c with tools/percpu-test.c for each CPU and runs it
@@ -5251,6 +5677,17 @@ ifeq ($(HAVE_A64),yes)
 	$(call make-test-disk-from,$(SWAP_A64_LOG).disk,$(A64_USER_BIN),$(C_A64_BIN),$(SWAP_TEST_DISK_BLOCKS))
 	@$(KERNEL64_DIR)/scripts/swap-test.sh aarch64 $(KERNEL_A64_IMAGE) $(SWAP_A64_LOG).disk $(SWAP_A64_LOG)
 	@echo "aarch64-swap-test passed"
+else
+	@echo "qemu-system-aarch64 or llvm-objcopy not found: the AArch64 boots are not run"
+endif
+
+JIT_A64_LOG = $(BUILD_DIR)/aarch64/jit.log
+aarch64-jit-test: kernel-aarch64 user-aarch64 cprogs-aarch64 tfstool-rs
+ifeq ($(HAVE_A64),yes)
+	@mkdir -p $(BUILD_DIR)/aarch64
+	$(call make-test-disk-from,$(JIT_A64_LOG).disk,$(A64_USER_BIN),$(C_A64_BIN))
+	@$(KERNEL64_DIR)/scripts/jit-test.sh aarch64 $(KERNEL_A64_IMAGE) $(JIT_A64_LOG).disk $(JIT_A64_LOG)
+	@echo "aarch64-jit-test passed"
 else
 	@echo "qemu-system-aarch64 or llvm-objcopy not found: the AArch64 boots are not run"
 endif
@@ -9860,6 +10297,7 @@ TEST64_PARTS = \
 	swap64-test \
 	heapswap64-test \
 	swaplimit64-test \
+	jit64-test \
 	memmanager64-test \
 	paged64-test \
 	aarch64-paged-test \
@@ -9886,6 +10324,7 @@ TEST64_PARTS = \
 	aarch64-swap-test \
 	aarch64-heapswap-test \
 	aarch64-swaplimit-test \
+	aarch64-jit-test \
 	aarch64-memmanager-test \
 	aarch64-e1000-test \
 	ip64-test \

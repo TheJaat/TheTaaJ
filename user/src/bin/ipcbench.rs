@@ -2,7 +2,7 @@
 //! from a program, so that the `ipc` lane's work (K61 `channel_call`,
 //! K62 one copy per message) has numbers to be measured against.
 //!
-//!   with programs ipcbench all      every measurement
+//!   with programs ipcbench all      every measurement, then `ways`
 //!   with programs ipcbench calls    channel_calls to the other program,
 //!                                   a few at a time, for `trace -c` to
 //!                                   take apart (K251); and an empty
@@ -85,6 +85,27 @@ const FALLBACKS: u8 = b'F';
 /// threads makes read-only meanwhile. The receive fails, and the handle
 /// must not stay behind in the server's table.
 const NUMBERS_LOST: u8 = b'N';
+/// Register messages (K251, k251-regs-1): a server answering each
+/// request with itself by channel_reply_receive_regs (`serve_regs`).
+/// Its requests that begin with one of the five below ask for something
+/// else (`both_ways_regs`).
+const REGS: u8 = b'K';
+/// Answered with the request's four words as they came, all 32 bytes:
+/// no byte past a message travels.
+const REGS_JUNK: u8 = 0xf1;
+/// Answered with 100 bytes from memory: too long for registers.
+const REGS_BIG: u8 = 0xf2;
+/// Answered with a byte and a handle.
+const REGS_HANDLE: u8 = 0xf3;
+/// Answered by a send, then 20 ms before the next wait: the next request
+/// is queued, and taken from the queue into registers.
+const REGS_LATE: u8 = 0xf4;
+/// Answered "p" by a send; then a receive into a read-only page, waiting
+/// first, so that the next request - in registers - is delivered to it
+/// and cannot be written: BadAddress, and the request still there for
+/// the receive after it (the kernel's put_back). That request answered
+/// with itself if so, "x" if not.
+const REGS_PUT_BACK: u8 = 0xf5;
 
 /// Clients at once, and each one's requests, for the pool.
 const CLIENTS: usize = 4;
@@ -129,6 +150,7 @@ fn serve(requests: Handle, replies: Handle) {
             Some(ANSWERS_AT_ONCE) if count == 1 => serve_answers_at_once(handles[0]),
             Some(FALLBACKS) if count == 1 && length == 2 => serve_fallbacks(handles[0], message[1] == 1),
             Some(NUMBERS_LOST) if count == 1 => serve_numbers_lost(handles[0]),
+            Some(REGS) if count == 1 => serve_regs(handles[0]),
             Some(ANSWERS) if count == 1 => serve_answers(handles[0], false),
             Some(ANSWERS_WAIT_FIRST) if count == 1 => serve_answers(handles[0], true),
             Some(POOL) if (length == 2 || length == 4) && count > 0 => {
@@ -255,7 +277,7 @@ fn pooled(to_it: Handle, from_it: Handle, threads: u8, answering: bool, no_work:
                 let mut reply = [0u8; 16];
                 for n in 0..POOL_CALLS as u64 {
                     request[..8].copy_from_slice(&n.to_le_bytes());
-                    let answered = taaj::call(channel, &request, &[], &mut reply, &mut [], None);
+                    let answered = taaj::call_in_memory(channel, &request, &[], &mut reply, &mut [], None);
                     if answered != Ok((16, 0)) || reply[..8] != request[..8] {
                         // A reply not to this request: the order broken.
                         wrong.store(true, core::sync::atomic::Ordering::Relaxed);
@@ -283,11 +305,90 @@ fn pooled(to_it: Handle, from_it: Handle, threads: u8, answering: bool, no_work:
 /// Answers each request on `channel` with itself, on the same end, until
 /// the channel closes.
 fn serve_calls(channel: Handle) {
-    let mut message = [0u8; 16];
+    // Room for a register message (K251): `both_ways_regs` sends 0 to 32.
+    let mut message = [0u8; abi::regs::MAX as usize];
     while let Ok((length, _)) = taaj::receive(channel, &mut message, &mut []) {
         let _ = send(channel, &message[..length], &[]);
     }
     let _ = taaj::close(channel);
+}
+
+/// REGS' server (K251, register messages): each request answered with
+/// itself, in registers, by channel_reply_receive_regs - through the raw
+/// call, so that the words are seen as the kernel gave them. A request it
+/// cannot take there (BufferTooSmall: longer than 32 bytes, or with
+/// handles) taken by a receive, and answered with its length (2 bytes)
+/// and handle count. A kernel without register messages: `serve_calls`.
+fn serve_regs(channel: Handle) {
+    let mut length = abi::regs::NO_ANSWER;
+    let mut words = [0u64; abi::regs::WORDS];
+    let mut big = alloc::vec![0u8; abi::MESSAGE_MAX as usize];
+    loop {
+        let (made, out) = taaj::syscall6_regs(abi::call::CHANNEL_REPLY_RECEIVE_REGS, [channel, length, words[0], words[1], words[2], words[3]]);
+        length = abi::regs::NO_ANSWER;
+        match abi::decode(made) {
+            Ok(n) => {
+                words = [out[1], out[2], out[3], out[4]];
+                match (n, words[0] as u8) {
+                    (0, _) => length = 0,
+                    (_, REGS_JUNK) => length = abi::regs::MAX,
+                    (_, REGS_BIG) => {
+                        let _ = send(channel, &[REGS_BIG; 100], &[]);
+                    }
+                    (_, REGS_HANDLE) => {
+                        if let Ok((a, b)) = taaj::channel_create() {
+                            let _ = send(channel, b"h", &[b]);
+                            let _ = taaj::close(a);
+                        }
+                    }
+                    (_, REGS_LATE) => {
+                        let mut echo = [0u8; abi::regs::MAX as usize];
+                        let n = abi::regs::unpack(&words, n, &mut echo);
+                        let _ = send(channel, &echo[..n], &[]);
+                        taaj::sleep(2);
+                    }
+                    (_, REGS_PUT_BACK) => {
+                        let _ = send(channel, b"p", &[]);
+                        put_back_check(channel);
+                    }
+                    _ => length = n,
+                }
+            }
+            Err(Error::BufferTooSmall) if out[0] == abi::regs::SENT => {
+                let mut handles = [0u64; abi::MESSAGE_HANDLES_MAX as usize];
+                let Ok((n, count)) = taaj::receive(channel, &mut big, &mut handles) else { break };
+                for &handle in &handles[..count] {
+                    let _ = taaj::close(handle);
+                }
+                let _ = send(channel, &[n as u8, (n >> 8) as u8, count as u8], &[]);
+            }
+            Err(Error::UnknownCall) => return serve_calls(channel),
+            Err(_) => break,
+        }
+    }
+    let _ = taaj::close(channel);
+}
+
+/// REGS_PUT_BACK's receive: into a read-only page, waiting before the
+/// request in registers comes - BadAddress; then the request, taken by a
+/// plain receive, answered with itself; "x" if either went otherwise.
+fn put_back_check(channel: Handle) {
+    let Ok(page) = taaj::memory_reserve(4096, true) else { return };
+    // SAFETY: the first byte of the page just reserved, writable.
+    unsafe { page.write_volatile(0) };
+    let _ = taaj::memory_protect(page, 4096, abi::access::READ);
+    let got = taaj::syscall5(abi::call::CHANNEL_RECEIVE, channel, page as u64, abi::regs::MAX, 0, 0);
+    let mut message = [0u8; abi::regs::MAX as usize];
+    let then = taaj::receive_until(channel, &mut message, &mut [], taaj::ticks() + abi::TICKS_PER_SECOND / 5);
+    match (abi::decode(got), then) {
+        (Err(_), Ok((n, 0))) => {
+            let _ = send(channel, &message[..n], &[]);
+        }
+        _ => {
+            let _ = send(channel, b"x", &[]);
+        }
+    }
+    let _ = taaj::memory_unmap(page);
 }
 
 /// `serve_calls` with each answer and the next wait one system call
@@ -534,10 +635,233 @@ fn calls(channel: Handle) -> Option<Vec<u64>> {
     let mut times = Vec::with_capacity(ROUND_TRIPS);
     for _ in 0..ROUND_TRIPS {
         let start = taaj::monotonic_ns();
-        taaj::call(channel, &request, &[], &mut reply, &mut [], None).ok()?;
+        taaj::call_in_memory(channel, &request, &[], &mut reply, &mut [], None).ok()?;
         times.push(taaj::monotonic_ns() - start);
     }
     Some(times)
+}
+
+/// 1b'' (K251, register messages): three ways' round trips of 16 bytes,
+/// (median, 99%) each - channel_call_regs to `serve_regs`, channel_call
+/// through memory to it, channel_call_regs to `serve_replying`. None: no
+/// register messages here.
+fn regs_round_trips(to_it: Handle) -> Result<Option<[(u64, u64); 3]>, &'static str> {
+    let mut request = [0u8; 16];
+    request[0] = ROUND_TRIP;
+    let mut reply = [0u8; 16];
+    let mut results = [(0, 0); 3];
+    for (n, (kind, in_regs)) in [(REGS, true), (REGS, false), (REPLY_RECEIVE, true)].into_iter().enumerate() {
+        let (mine, theirs) = taaj::channel_create().map_err(|_| "no channels")?;
+        send(to_it, &[kind], &[theirs]).map_err(|_| "the channel could not be sent")?;
+        let mut times = Vec::with_capacity(ROUND_TRIPS);
+        // The channel closed however the calls end: its server goes back
+        // to `serve`, where `all`'s QUIT reaches it.
+        let calls = (|| {
+            for _ in 0..ROUND_TRIPS {
+                let start = taaj::monotonic_ns();
+                let got = if in_regs {
+                    match taaj::call_regs(mine, &request, &mut reply) {
+                        Err(taaj::CallReplyError { error: Error::UnknownCall, .. }) => return Ok(false),
+                        got => got.map_err(|_| "a call in registers failed")?,
+                    }
+                } else {
+                    taaj::call_in_memory(mine, &request, &[], &mut reply, &mut [], None).map_err(|_| "a call failed")?.0
+                };
+                times.push(taaj::monotonic_ns() - start);
+                if got != 16 || reply != request {
+                    return Err("an answer was not its request");
+                }
+            }
+            Ok(true)
+        })();
+        let _ = taaj::close(mine);
+        if !calls? {
+            return Ok(None);
+        }
+        results[n] = spread(&mut times);
+    }
+    Ok(Some(results))
+}
+
+/// Calls in registers to `serve_regs` and through memory to
+/// `serve_replying` - in a second server program - one of each in turn,
+/// so that a busy host slows both alike: (median, 99%) of each.
+fn interleaved_round_trips(to_it: Handle) -> Result<[(u64, u64); 2], &'static str> {
+    let (Ok((to_other, its_requests)), Ok((its_replies, from_other))) = (taaj::channel_create(), taaj::channel_create()) else { return Err("no channels") };
+    let given = taaj::start::Given { input: Some(its_requests), output: Some(its_replies), ..Default::default() };
+    let other = taaj::start::start("ipcbench", &["serve"], given).map_err(|_| "no second server")?;
+    let (regs, theirs) = taaj::channel_create().map_err(|_| "no channels")?;
+    send(to_it, &[REGS], &[theirs]).map_err(|_| "the channel could not be sent")?;
+    let (memory, theirs) = taaj::channel_create().map_err(|_| "no channels")?;
+    send(to_other, &[REPLY_RECEIVE], &[theirs]).map_err(|_| "the channel could not be sent")?;
+    let mut request = [0u8; 16];
+    request[0] = ROUND_TRIP;
+    let mut reply = [0u8; 16];
+    let (mut in_regs, mut in_memory) = (Vec::with_capacity(ROUND_TRIPS), Vec::with_capacity(ROUND_TRIPS));
+    let mut result = Ok(());
+    for _ in 0..ROUND_TRIPS {
+        let start = taaj::monotonic_ns();
+        let a = taaj::call_regs(regs, &request, &mut reply);
+        let middle = taaj::monotonic_ns();
+        let b = taaj::call_in_memory(memory, &request, &[], &mut reply, &mut [], None);
+        in_regs.push(middle - start);
+        in_memory.push(taaj::monotonic_ns() - middle);
+        if a != Ok(16) || b != Ok((16, 0)) || reply != request {
+            result = Err("an interleaved call failed");
+            break;
+        }
+    }
+    for end in [regs, memory] {
+        let _ = taaj::close(end);
+    }
+    let _ = send(to_other, &[QUIT], &[]);
+    let _ = taaj::wait_any(&[other]);
+    for end in [to_other, from_other] {
+        let _ = taaj::close(end);
+    }
+    result.map(|()| [spread(&mut in_regs), spread(&mut in_memory)])
+}
+
+/// K251's register messages, both ways: the same requests, 0 to 32
+/// bytes, in registers and through memory, to a server answering in
+/// registers and to one answering through memory (`serve_calls`), must
+/// get the same answers byte for byte; and the edges - no byte past a
+/// message, a request too long, an answer too long or with handles, a
+/// request with handles or too long for the server in registers, a
+/// queued request taken into registers, a buffer that cannot take one
+/// (put back), refusals of a closed and a send-only handle. Ok(false): no
+/// register messages in this kernel.
+fn both_ways_regs(to_it: Handle) -> Result<bool, &'static str> {
+    // The server's channel closed whatever the outcome: a server left
+    // serving it would never hear `ways`' QUIT.
+    let mut open = None;
+    let result = both_ways_regs_on(to_it, &mut open);
+    if let Some(channel) = open {
+        let _ = taaj::close(channel);
+    }
+    result
+}
+
+fn both_ways_regs_on(to_it: Handle, open: &mut Option<Handle>) -> Result<bool, &'static str> {
+    let request_for = |length: usize| -> Vec<u8> { (0..length).map(|i| ((length * 11 + i * 7) as u8 & 0x7f) | 1).collect() };
+    let mut reply = [0u8; abi::regs::MAX as usize];
+    let lengths = 0..=abi::regs::MAX as usize;
+    // The server in registers.
+    let (regs, theirs) = taaj::channel_create().map_err(|_| "no channels")?;
+    send(to_it, &[REGS], &[theirs]).map_err(|_| "the channel could not be sent")?;
+    *open = Some(regs);
+    match taaj::call_regs(regs, b"", &mut reply) {
+        Err(taaj::CallReplyError { error: Error::UnknownCall, .. }) => return Ok(false),
+        Ok(0) => {}
+        _ => return Err("an empty request in registers"),
+    }
+    for length in lengths.clone() {
+        let request = request_for(length);
+        // Bytes below 0x80: the request never asks for an edge (REGS_*).
+        reply.fill(0);
+        let in_regs = taaj::call_regs(regs, &request, &mut reply).map_err(|_| "a call in registers failed")?;
+        if in_regs != length || reply[..length] != request[..] {
+            return Err("registers to registers: not its request");
+        }
+        reply.fill(0);
+        let in_memory = taaj::call_in_memory(regs, &request, &[], &mut reply, &mut [], None).map_err(|_| "a call through memory failed")?;
+        if in_memory != (length, 0) || reply[..length] != request[..] {
+            return Err("memory to registers: not its request");
+        }
+        // And taaj::call, which picks registers for itself.
+        reply.fill(0);
+        let picked = taaj::call(regs, &request, &[], &mut reply, &mut [], None).map_err(|_| "taaj::call failed")?;
+        if picked != (length, 0) || reply[..length] != request[..] {
+            return Err("taaj::call: not its request");
+        }
+    }
+    // No byte past a message: 3 bytes sent with every other bit set,
+    // answered with all 32 bytes as the server got them.
+    let full = u64::MAX;
+    let (made, out) = taaj::syscall6_regs(abi::call::CHANNEL_CALL_REGS, [regs, 3, (full << 8) | u64::from(REGS_JUNK), full, full, full]);
+    if abi::decode(made) != Ok(abi::regs::MAX) || out[0] != abi::regs::SENT || out[1..] != [0x00ff_ff00 | u64::from(REGS_JUNK), 0, 0, 0] {
+        return Err("bytes past a message in registers travelled");
+    }
+    // Too long a request: refused before anything goes.
+    let (made, out) = taaj::syscall6_regs(abi::call::CHANNEL_CALL_REGS, [regs, abi::regs::MAX + 1, 1, 2, 3, 4]);
+    if abi::decode(made) != Err(Error::InvalidArgument) || out[0] != abi::regs::NOT_SENT {
+        return Err("a request of 33 bytes in registers");
+    }
+    // Too long an answer, and one with a handle: left for a receive.
+    let mut big = [0u8; 128];
+    let mut handle = [0u64; 1];
+    if taaj::call_regs(regs, &[REGS_BIG], &mut reply) != Err(taaj::CallReplyError { error: Error::BufferTooSmall, sent: true })
+        || taaj::receive(regs, &mut big, &mut []) != Ok((100, 0))
+        || big[..100].iter().any(|&b| b != REGS_BIG)
+    {
+        return Err("an answer too long for registers");
+    }
+    if taaj::call_regs(regs, &[REGS_HANDLE], &mut reply) != Err(taaj::CallReplyError { error: Error::BufferTooSmall, sent: true })
+        || taaj::receive(regs, &mut big, &mut handle) != Ok((1, 1))
+        || big[0] != b'h'
+    {
+        return Err("an answer with a handle to a call in registers");
+    }
+    let _ = taaj::close(handle[0]);
+    // A request with a handle, and one too long, to the server in
+    // registers: it takes them by a receive.
+    let (a, b) = taaj::channel_create().map_err(|_| "no channels")?;
+    let _ = taaj::close(a);
+    let with_handle = taaj::call_in_memory(regs, b"q", &[b], &mut reply, &mut [], None).map_err(|_| "a request with a handle failed")?;
+    if with_handle != (3, 0) || reply[..3] != [1, 0, 1] {
+        return Err("a request with a handle to a server in registers");
+    }
+    let long = [7u8; 100];
+    let too_long = taaj::call_in_memory(regs, &long, &[], &mut reply, &mut [], None).map_err(|_| "a long request failed")?;
+    if too_long != (3, 0) || reply[..3] != [100, 0, 0] {
+        return Err("a request too long for a server in registers");
+    }
+    // Queued first, then taken into registers.
+    let late = [REGS_LATE, 1, 3];
+    if taaj::call_regs(regs, &late, &mut reply) != Ok(3) || reply[..3] != late {
+        return Err("a request answered late");
+    }
+    if taaj::call_regs(regs, b"queued", &mut reply) != Ok(6) || &reply[..6] != b"queued" {
+        return Err("a queued request taken into registers");
+    }
+    // A request in registers to a buffer that cannot take it: put back.
+    if taaj::call_regs(regs, &[REGS_PUT_BACK], &mut reply) != Ok(1) || reply[0] != b'p' {
+        return Err("the put-back check");
+    }
+    taaj::sleep(3);
+    if taaj::call_regs(regs, b"after put back", &mut reply) != Ok(14) || &reply[..14] != b"after put back" {
+        return Err("a request in registers lost to a buffer that could not take it");
+    }
+    // Refused alike: a send-only handle, a closed one.
+    let send_only = taaj::duplicate(regs, abi::rights::SEND).map_err(|_| "no duplicate")?;
+    let by_regs = taaj::call_regs(send_only, b"R", &mut reply).err().map(|e| e.error);
+    let by_memory = taaj::call_in_memory(send_only, b"R", &[], &mut reply, &mut [], None).err();
+    let _ = taaj::close(send_only);
+    if by_regs.is_none() || by_regs != by_memory {
+        return Err("a send-only handle");
+    }
+    let closed = taaj::duplicate(regs, abi::rights::SEND | abi::rights::RECEIVE).map_err(|_| "no duplicate")?;
+    let _ = taaj::close(closed);
+    let by_regs = taaj::call_regs(closed, b"R", &mut reply).err().map(|e| e.error);
+    let by_memory = taaj::call_in_memory(closed, b"R", &[], &mut reply, &mut [], None).err();
+    if by_regs.is_none() || by_regs != by_memory {
+        return Err("a closed handle");
+    }
+    let _ = taaj::close(regs);
+    *open = None;
+    // The server through memory, called in registers.
+    let (plain, theirs) = taaj::channel_create().map_err(|_| "no channels")?;
+    *open = Some(plain);
+    send(to_it, &[CALLS], &[theirs]).map_err(|_| "the channel could not be sent")?;
+    for length in lengths {
+        let request = request_for(length);
+        reply.fill(0);
+        let in_regs = taaj::call_regs(plain, &request, &mut reply).map_err(|_| "a call in registers to a server in memory failed")?;
+        if in_regs != length || reply[..length] != request[..] {
+            return Err("registers to memory: not its request");
+        }
+    }
+    Ok(true)
 }
 
 /// Sends, waiting while the queue is full: bulk data outruns its reader.
@@ -653,6 +977,23 @@ fn all() -> i64 {
         None => println!("ipcbench: the round trips on one channel failed"),
     }
     let _ = taaj::close(mine);
+
+    // 1b''. In registers (K251, k251-regs-1): calls in registers to a
+    // server answering in registers, calls through memory to it, and calls
+    // in registers to a server answering with channel_reply_receive.
+    match regs_round_trips(to_it) {
+        Ok(Some([(both, both_p99), (to_regs, to_regs_p99), (from_regs, from_regs_p99)])) => println!(
+            "ipcbench: round trip in registers, two programs, one channel, 16 bytes: channel_call_regs to a server answering with channel_reply_receive_regs median {both} ns, 99% {both_p99} ns; channel_call to it median {to_regs} ns, 99% {to_regs_p99} ns; channel_call_regs to a server answering with channel_reply_receive median {from_regs} ns, 99% {from_regs_p99} ns"
+        ),
+        Ok(None) => println!("ipcbench: round trip in registers: no register messages in this kernel"),
+        Err(why) => println!("ipcbench: the round trips in registers failed: {why}"),
+    }
+    match interleaved_round_trips(to_it) {
+        Ok([(regs, regs_p99), (memory, memory_p99)]) => println!(
+            "ipcbench: round trip, two programs, one channel, 16 bytes, in turn: in registers both ways median {regs} ns, 99% {regs_p99} ns; through memory, the server answering with channel_reply_receive, median {memory} ns, 99% {memory_p99} ns"
+        ),
+        Err(why) => println!("ipcbench: the round trips in registers failed: {why}"),
+    }
 
     // 1c. In init's shape (call-reply-1): a shared request channel, an
     // answer channel of the caller's own each time - a send and a
@@ -798,8 +1139,15 @@ fn all() -> i64 {
 
     let _ = send(to_it, &[QUIT], &[]);
     let _ = taaj::wait_any(&[process]);
+
+    // 6. K251's two ways compared (`ways`): every answer by
+    // channel_reply_receive the same as by a send and a receive. Last,
+    // with a server of its own once the one above has quit, so that
+    // `all` - what ipcbench-test runs - checks them too; `calls`, which
+    // ipcparts-test traces, still never meets them.
+    let ways = ways();
     println!("ipcbench: done in {} ms", (taaj::monotonic_ns() - started) / 1_000_000);
-    0
+    ways
 }
 
 /// Calls paced for tracing: so many each tick, so that the trace's rings
@@ -862,7 +1210,7 @@ fn paced_calls(replying: bool) -> i64 {
             number += 1;
             request[8..].copy_from_slice(&number.to_le_bytes());
             let before = taaj::monotonic_ns();
-            let answered = taaj::call(mine, &request, &[], &mut reply, &mut [], None);
+            let answered = taaj::call_in_memory(mine, &request, &[], &mut reply, &mut [], None);
             times.push(taaj::monotonic_ns() - before);
             match answered {
                 Ok((16, 0)) if reply == request => {}
@@ -996,7 +1344,7 @@ fn both_ways(channel: Handle) -> Result<(), &'static str> {
         }
         // (The echo answers what it is sent; an empty request is one.)
         let (mut by_call, mut by_send) = ([0u8; 16], [0u8; 16]);
-        let called = taaj::call(channel, &request[..length], &[], &mut by_call, &mut [], None).map_err(|_| "a call failed")?;
+        let called = taaj::call_in_memory(channel, &request[..length], &[], &mut by_call, &mut [], None).map_err(|_| "a call failed")?;
         send(channel, &request[..length], &[]).map_err(|_| "a send failed")?;
         let (received, _) = taaj::receive(channel, &mut by_send, &mut []).map_err(|_| "a receive failed")?;
         if called.0 != received || by_call[..called.0] != by_send[..received] || by_call[..called.0] != request[..length] {
@@ -1006,7 +1354,7 @@ fn both_ways(channel: Handle) -> Result<(), &'static str> {
     // Rights still checked: a call needs both, send and receive.
     let send_only = taaj::duplicate(channel, abi::rights::SEND).map_err(|_| "no duplicate")?;
     let mut answer = [0u8; 16];
-    let by_call = taaj::call(send_only, b"R", &[], &mut answer, &mut [], None).err();
+    let by_call = taaj::call_in_memory(send_only, b"R", &[], &mut answer, &mut [], None).err();
     let by_receive = taaj::receive(send_only, &mut answer, &mut []).err();
     if by_call.is_none() || by_call != by_receive {
         return Err("a handle without the right to receive");
@@ -1015,7 +1363,7 @@ fn both_ways(channel: Handle) -> Result<(), &'static str> {
     // Closed: refused alike.
     let closed = taaj::duplicate(channel, abi::rights::SEND | abi::rights::RECEIVE).map_err(|_| "no duplicate")?;
     let _ = taaj::close(closed);
-    let by_call = taaj::call(closed, b"R", &[], &mut answer, &mut [], None).err();
+    let by_call = taaj::call_in_memory(closed, b"R", &[], &mut answer, &mut [], None).err();
     let by_send = taaj::send(closed, b"R", &[]).err();
     if by_call.is_none() || by_call != by_send {
         return Err("a closed handle");
@@ -1039,6 +1387,20 @@ fn ways() -> i64 {
             return 1;
         }
     };
+    let regs = match both_ways_regs(to_it) {
+        Ok(true) => {
+            println!("ipcbench: register messages gave the same answers as messages in memory, 0 to 32 bytes, to a server in registers and to one in memory, and the same refusals; nothing past a message, answers and requests too long or with handles left for a receive, a queued request and one put back taken");
+            0
+        }
+        Ok(false) => {
+            println!("ipcbench: no register messages in this kernel");
+            0
+        }
+        Err(why) => {
+            eprintln!("ipcbench: the two ways differ: register messages: {why}");
+            1
+        }
+    };
     let status = match both_ways_k251(to_it) {
         Ok(true) => {
             println!("ipcbench: a request with a handle to a server waiting in its receive and to one not yet, and an answer by channel_reply_receive and by a send and a receive, gave the same answers, 0 to 16 bytes and 4095 to 16384, and the same refusals, a cycle through another channel and a receiver that cannot take the handles among them");
@@ -1058,7 +1420,7 @@ fn ways() -> i64 {
     for end in [to_it, from_it] {
         let _ = taaj::close(end);
     }
-    status
+    status.max(regs)
 }
 
 /// K251's both ways: (1) the same requests, each carrying the end its
@@ -1203,7 +1565,7 @@ fn both_ways_k251(to_it: Handle) -> Result<bool, &'static str> {
         for length in 0..=16 {
             let request = request_for(length);
             let mut answer = [0u8; 16];
-            let got = taaj::call(mine, &request, &[], &mut answer, &mut [], None).map_err(|_| "a call failed")?;
+            let got = taaj::call_in_memory(mine, &request, &[], &mut answer, &mut [], None).map_err(|_| "a call failed")?;
             answers.push((got.0, answer));
         }
         let _ = taaj::close(mine);

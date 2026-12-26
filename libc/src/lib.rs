@@ -329,6 +329,27 @@ core::arch::global_asm!(
     ".size _start, . - _start",
 );
 
+// RV32 (K175, k175-rv32-1): as RV64's, but the two u64 arguments come
+// in a0:a1 and a2:a3 (ilp32d: a u64 in a pair of registers, low half
+// first), so the stack pointer at entry - the third argument - goes in
+// a4. a0-a3 pass through untouched.
+#[cfg(target_arch = "riscv32")]
+core::arch::global_asm!(
+    ".globl _start",
+    ".type _start, @function",
+    "_start:",
+    ".cfi_startproc",
+    ".cfi_undefined ra",
+    "mv a4, sp",
+    "li s0, 0",
+    "li ra, 0",
+    "andi sp, sp, -16",
+    "call __taaj_c_start",
+    "unimp",
+    ".cfi_endproc",
+    ".size _start, . - _start",
+);
+
 // i686 (K175, k175-6b): the kernel starts the program as if `_start` had
 // been called with two u64 arguments (i386's convention: on the stack) -
 // [esp] a return address of 0, [esp+4] the startup handles, [esp+12] the
@@ -382,19 +403,140 @@ core::arch::global_asm!(
     ".size _start, . - _start",
 );
 
+// MIPS64 (K173, k173-7), n64: the kernel starts the program with t9
+// `_start`'s own address (as a call through a register would), a0 and
+// a1 the startup handles and the argument, the stack pointer 16 bytes
+// below the stack's end. Position-independent code finds its GOT from
+// t9: gp is computed first, as a function's prologue does, and
+// `__taaj_c_start` is called through its GOT entry (-mxgot's high and
+// low halves, as libc's C and the programs are built). fp ($30) and ra
+// zero end the frame chain; the stack is aligned to 16 as n64 wants.
+// The assembler is in its default `reorder` mode, so it fills the
+// delay slot after `jalr` itself. `break` after it is never reached.
+#[cfg(target_arch = "mips64")]
+core::arch::global_asm!(
+    ".globl _start",
+    ".type _start, @function",
+    "_start:",
+    ".cfi_startproc",
+    ".cfi_undefined $ra",
+    "lui $gp, %hi(%neg(%gp_rel(_start)))",
+    "daddu $gp, $gp, $t9",
+    "daddiu $gp, $gp, %lo(%neg(%gp_rel(_start)))",
+    "move $a2, $sp",
+    "move $fp, $zero",
+    "move $ra, $zero",
+    "daddiu $t0, $zero, -16",
+    "and $sp, $sp, $t0",
+    "lui $t9, %call_hi(__taaj_c_start)",
+    "daddu $t9, $t9, $gp",
+    "ld $t9, %call_lo(__taaj_c_start)($t9)",
+    "jalr $t9",
+    "break",
+    ".cfi_endproc",
+    ".size _start, . - _start",
+);
+
+// SPARC64 (K173, k173-7): the kernel starts the program as if `_start`
+// had been called - %o0 and %o1 the startup handles and the argument,
+// %sp (biased by 2047, the V9 ABI's stack bias) a minimal frame of 192
+// bytes below the stack's end (ENTRY_STACK_GAP): the 128 where this
+// window is written if it is spilled, and room for a callee's
+// arguments. Every other register is zero, so %fp (%i6) and %i7 end the
+// frame chain already. `_start` makes no window of its own: it passes
+// the stack pointer, unbiased, as the third argument and calls
+// `__taaj_c_start`, whose `save` takes the next window. The programs
+// are linked at a fixed address, so `call` reaches it directly.
+// `illtrap` after it is never reached.
+#[cfg(target_arch = "sparc64")]
+core::arch::global_asm!(
+    ".globl _start",
+    ".type _start, @function",
+    "_start:",
+    ".cfi_startproc",
+    ".cfi_undefined %o7",
+    "add %sp, 2047, %o2",
+    "call __taaj_c_start",
+    "nop",
+    "illtrap 0",
+    ".cfi_endproc",
+    ".size _start, . - _start",
+);
+
+// PowerPC64 little-endian (K171, k171-2): ELFv2. The kernel enters with
+// r12 the entry's address, as a caller of a function's global entry
+// must give it, so `_start` makes the TOC pointer (r2) from it, as every
+// ELFv2 function's global entry does; r13 is already the thread pointer
+// (THREAD_POINTER) and r3 and r4 the startup handles and the argument,
+// passed through untouched, r5 the stack pointer. The kernel leaves the
+// 32 bytes of a frame header at the stack pointer (ENTRY_STACK_GAP),
+// where `__taaj_c_start` stores its return address, as into a caller's
+// frame; its back-chain word is zeroed (the end of the frame chain) and
+// LR is 0. `trap` after the call: the function never returns.
+#[cfg(target_arch = "powerpc64")]
+core::arch::global_asm!(
+    ".globl _start",
+    ".type _start, @function",
+    "_start:",
+    ".cfi_startproc",
+    ".cfi_undefined lr",
+    "addis 2, 12, .TOC.-_start@ha",
+    "addi 2, 2, .TOC.-_start@l",
+    ".localentry _start, .-_start",
+    "mr 5, 1",
+    "li 0, 0",
+    "std 0, 0(1)",
+    "mtlr 0",
+    "bl __taaj_c_start",
+    "nop",
+    "trap",
+    ".cfi_endproc",
+    ".size _start, . - _start",
+);
+
+// ARMv7-A (K175, k175-armv7-1): the kernel starts the program with the
+// two u64 arguments in r0:r1 and r2:r3 (AAPCS), so the third - the
+// stack pointer at entry - goes on the stack. The frame chain ends with
+// fp (r11) and lr zero; the stack is 8-aligned at the call, as AAPCS
+// asks (the kernel's ENTRY_STACK_GAP leaves it 16-aligned).
+#[cfg(target_arch = "arm")]
+core::arch::global_asm!(
+    ".globl _start",
+    ".type _start, %function",
+    "_start:",
+    ".cfi_startproc",
+    ".cfi_undefined lr",
+    "mov r4, sp",
+    "mov r11, #0",
+    "mov lr, #0",
+    "bic sp, sp, #7",
+    "sub sp, sp, #8",
+    "str r4, [sp]",
+    "bl __taaj_c_start",
+    "udf #0",
+    ".cfi_endproc",
+    ".size _start, . - _start",
+);
+
 /// What the kernel leaves between the stack pointer it starts a program
 /// with and what is above (TheKernel's ENTRY_STACK_GAP): the return
 /// address's room on x86_64, 16 bytes for the 16-byte alignment on the
 /// others but i686, where it is the return address's 4 and the two
 /// arguments' 16 (see i686's `_start`), and s390x, where it is the
-/// register save area's 160.
+/// register save area's 160, SPARC64, where it is a minimal frame's
+/// 192 (the window's save area and the arguments'), and PowerPC64,
+/// where it is ELFv2's frame header's 32.
 #[cfg(target_arch = "x86_64")]
 const ENTRY_GAP: usize = 8;
 #[cfg(target_arch = "x86")]
 const ENTRY_GAP: usize = 20;
 #[cfg(target_arch = "s390x")]
 const ENTRY_GAP: usize = 160;
-#[cfg(not(any(target_arch = "x86_64", target_arch = "x86", target_arch = "s390x")))]
+#[cfg(target_arch = "sparc64")]
+const ENTRY_GAP: usize = 192;
+#[cfg(target_arch = "powerpc64")]
+const ENTRY_GAP: usize = 32;
+#[cfg(not(any(target_arch = "x86_64", target_arch = "x86", target_arch = "s390x", target_arch = "sparc64", target_arch = "powerpc64")))]
 const ENTRY_GAP: usize = 16;
 
 /// What C calls crt0, "C runtime, part zero": the code that runs before

@@ -64,10 +64,10 @@ enum Way {
 
 /// The ports, through the instructions that reach them (`in`, `out`):
 /// the kernel lets this process use exactly the ones it was given.
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
 struct Ports;
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
 impl acpi::Ports for Ports {
     fn read16(&mut self, port: u16) -> u16 {
         // SAFETY: one of the ports enabled at start (an access to any
@@ -347,16 +347,16 @@ impl acpi_ec::Ports for BytePorts {
     fn inb(&mut self, port: u16) -> u8 {
         // SAFETY: the EC's data or status port, enabled at start;
         // reading data takes the byte the protocol is waiting for.
-        #[cfg(target_arch = "x86_64")]
+        #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
         return unsafe { taaj::port::in8(port) };
-        #[cfg(not(target_arch = "x86_64"))]
+        #[cfg(not(any(target_arch = "x86_64", target_arch = "x86")))]
         return { let _ = port; 0xFF };
     }
     fn outb(&mut self, port: u16, value: u8) {
         // SAFETY: as for inb; the protocol's bytes.
-        #[cfg(target_arch = "x86_64")]
+        #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
         unsafe { taaj::port::out8(port, value) };
-        #[cfg(not(target_arch = "x86_64"))]
+        #[cfg(not(any(target_arch = "x86_64", target_arch = "x86")))]
         let _ = (port, value);
     }
     fn pci_read(&mut self, address: u64, bits: u8) -> Option<u64> {
@@ -1918,12 +1918,12 @@ fn suspend(way: &Way, firmware: Option<&mut Firmware>, sleep: Option<(Handle, (u
     }
     // PM1's wake bits cleared (wake-why-1), as ACPI asks before SLP_EN:
     // read again after the wake, they say what woke it this time.
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
     let events = match way {
         Way::Acpi(_, _, Some((events, _))) => Some(*events),
         _ => None,
     };
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
     if let Some(events) = &events {
         acpi::clear_wake_status(&mut Ports, events);
     }
@@ -1951,9 +1951,9 @@ fn suspend(way: &Way, firmware: Option<&mut Firmware>, sleep: Option<(Handle, (u
     // Why (wake-why-1, K18): PM1 status and the GPEs' read now, before
     // anything clears them - arming the button again clears PWRBTN_STS,
     // `rearm` every GPE's status.
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
     let pm1 = events.as_ref().map(|events| acpi::wake_status(&mut Ports, events));
-    #[cfg(not(target_arch = "x86_64"))]
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "x86")))]
     let pm1: Option<u16> = None;
     let why = match firmware.as_deref_mut() {
         Some(f) => {
@@ -1964,7 +1964,7 @@ fn suspend(way: &Way, firmware: Option<&mut Firmware>, sleep: Option<(Handle, (u
         None => acpi_wake::reason(pm1, &[], &[], &[]),
     };
     println!("[power] woke by: {}", why.describe());
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
     if let Way::Acpi(controls, _, button) = way {
         // The chipset was reset: ACPI mode and the button again.
         match acpi::enable_acpi_mode(&mut Ports, controls) {
@@ -1976,7 +1976,7 @@ fn suspend(way: &Way, firmware: Option<&mut Firmware>, sleep: Option<(Handle, (u
             Err(why) => println!("[power] suspend: after the wake, {why}"),
         }
     }
-    #[cfg(not(target_arch = "x86_64"))]
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "x86")))]
     let _ = way;
     if let Some(f) = firmware {
         // "Waking" and \_WAK(3) (s3-steps-1), and what \_WAK says went
@@ -2017,7 +2017,7 @@ fn suspend(way: &Way, firmware: Option<&mut Firmware>, sleep: Option<(Handle, (u
 /// K15: ACPI mode, so that the button raises the SCI and does not go
 /// to the firmware; then the button let through. None if either fails:
 /// there is then no button, and switching off still works.
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
 fn arm_button(info: &PowerInfo, controls: &acpi::Controls) -> Option<acpi::Events> {
     let events = acpi::Events { pm1a: info.pm1a_event, pm1b: info.pm1b_event, length: info.pm1_event_length };
     if let Err(why) = acpi::enable_acpi_mode(&mut Ports, controls) {
@@ -2028,18 +2028,18 @@ fn arm_button(info: &PowerInfo, controls: &acpi::Controls) -> Option<acpi::Event
     Some(events)
 }
 
-#[cfg(not(target_arch = "x86_64"))]
+#[cfg(not(any(target_arch = "x86_64", target_arch = "x86")))]
 fn arm_button(_info: &PowerInfo, _controls: &acpi::Controls) -> Option<acpi::Events> {
     None
 }
 
 /// After an SCI: was it the button? (Its press is cleared if so.)
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
 fn pressed(events: &acpi::Events) -> bool {
     acpi::power_button_pressed(&mut Ports, events)
 }
 
-#[cfg(not(target_arch = "x86_64"))]
+#[cfg(not(any(target_arch = "x86_64", target_arch = "x86")))]
 fn pressed(_events: &acpi::Events) -> bool {
     false
 }
@@ -2052,10 +2052,10 @@ const SAID: u64 = 20;
 
 /// Does what was asked; returns only if it did not work - why.
 fn act(way: &Way, firmware: Option<&mut Firmware>, request: u8) -> &'static str {
-    #[cfg(not(target_arch = "x86_64"))]
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "x86")))]
     let _ = firmware; // AArch64's way is PSCI, through the kernel: no AML
     match (way, request) {
-        #[cfg(target_arch = "x86_64")]
+        #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
         (Way::Acpi(controls, Ok(types), _), power::OFF) => {
             // "Prepare to sleep", S5 (K13): ACPI has the OS run \_PTS
             // before it enters any sleep state, off included - firmware
@@ -2073,7 +2073,7 @@ fn act(way: &Way, firmware: Option<&mut Firmware>, request: u8) -> &'static str 
             acpi::switch_off(&mut Ports, controls, *types)
         }
         (Way::Acpi(_, Err(why), _), power::OFF) => why,
-        #[cfg(target_arch = "x86_64")]
+        #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
         (Way::Acpi(controls, _, _), power::RESET) => {
             println!("[power] resetting: {:#x} into port {:#x}", controls.reset_value, controls.reset_port);
             taaj::sleep(SAID);

@@ -1029,7 +1029,9 @@ impl Shell {
 /// (`ssh.`): settingsd refuses them on this channel, and `settings.admin`
 /// is ADMIN_ONLY. Not over SSH (logind's REMOTE_NAMES): someone away
 /// from the PC does not change how it behaves for whoever is at it (U3).
-const USER_NAMES: &[&str] = &["init", "imaged", "net", "audio", "power.watch", "settings", "settings.change", "mnt.look", "windows", "screen.text", "dev", "packages"];
+// "jit" (jit-1): a user's programs whose manifest says `uses jit` may
+// make code at run time, as the machine's shell's may.
+const USER_NAMES: &[&str] = &["init", "imaged", "net", "audio", "power.watch", "settings", "settings.change", "mnt.look", "windows", "screen.text", "dev", "packages", "jit"];
 // No name only an administrator's session has (settings-guard-1:
 // settings.admin, which changes ssh.admins): checked as it is built.
 const _: () = assert!(taaj::session::none_admin_only(USER_NAMES));

@@ -9,11 +9,23 @@ taaj::program!(main);
 
 /// Where the kernel's code is: the 64-bit kernels' image, or on 32 bits
 /// (K175) the image in the kernel's half of the 2/2 split, at 1 MiB of
-/// physical memory.
-#[cfg(target_pointer_width = "64")]
+/// physical memory - on ARMv7's `virt` 2 MiB into the RAM, which is at
+/// the direct map's start (k175-armv7-2).
+/// PowerPC64 (K171): radix's quadrant 3, where the image is in the
+/// direct map at its physical address (4 MiB) - an address a program can
+/// name, whose pages are the kernel's alone (privileged).
+#[cfg(all(target_pointer_width = "64", not(target_arch = "powerpc64")))]
 const KERNEL_CODE: usize = 0xFFFF_FFFF_8010_0000;
-#[cfg(target_pointer_width = "32")]
+#[cfg(target_arch = "powerpc64")]
+const KERNEL_CODE: usize = 0xC000_0000_0040_0000;
+#[cfg(all(target_pointer_width = "32", not(any(target_arch = "arm", target_arch = "riscv32"))))]
 const KERNEL_CODE: usize = 0x8010_0000;
+/// RV32's `virt` (k175-rv32-1): the image where OpenSBI put it, 4 MiB
+/// into the RAM at 2 GiB - the kernel's half's own addresses.
+#[cfg(target_arch = "riscv32")]
+const KERNEL_CODE: usize = 0x8040_0000;
+#[cfg(target_arch = "arm")]
+const KERNEL_CODE: usize = 0x8020_0000;
 
 fn main() -> i64 {
     taaj::println!("[peek] reading the kernel's code at {KERNEL_CODE:#x}...");
