@@ -12,7 +12,7 @@ export PATH := $(PATH):/usr/sbin:/sbin
         uefi-loader run64-uefi boot64-uefi-test uefi-menu64-test bios-menu64-test uefi-place64-test aarch64-esp run-aarch64-uefi aarch64-uefi-test aarch64-menu-test user64 libc64 cprogs64 cput libc-test \
         tcc64 tcc-aarch64 tcc64-test aarch64-tcc-test nasm64 nasm-aarch64 nasm-host nasm64-test aarch64-nasm-test cxx64 cxx-aarch64 cxx64-test aarch64-cxx-test \
         pdpmake64 pdpmake-aarch64 make64-test aarch64-make-test libmake64-test aarch64-libmake-test pipe64-test aarch64-pipe-test imaged64-test aarch64-imaged-test thread64-test wake64-test aarch64-thread-test bigmem64-test aarch64-bigmem-test basics64-test aarch64-basics-test ground64-test aarch64-ground-test vector64-test ground2-64-test aarch64-ground2-test handles64-test aarch64-handles-test times64-test aarch64-times-test pages64-test aarch64-pages-test zlib64 zlib-aarch64 jobs64-test aarch64-jobs-test jobcheck64-test aarch64-jobcheck-test \
-        llvm64 llvm-aarch64 host-llvm clang-tblgen lldb64 lldb-aarch64 host-lldb-tblgen lldb64-native-test aarch64-lldb-native-test llvm64-test clang64-test aarch64-clang-test aarch64-llvm-test llvm-put llvm-put-aarch64 secureboot64-test crashrec64-test crashwords64-test crashstop64-test netdebug64-test netdebug-cards64-test aarch64-netdebug-test aarch64-crashrec-test kernel-key aarch64-secureboot-test aarch64-noncoherent-test aarch64-its-test aarch64-schedbench-test aarch64-sdhci-test aarch64-crypt-root-test aarch64-discard-test aarch64-kill-test aarch64-usbaudio-test aarch64-inithang-test aarch64-smp-test la57-64-test kernel-riscv64 riscv64-test user-riscv64 cprogs-riscv64 cprogs-riscv64-locked riscv64-disk riscv64-disk-test riscv64-pci-test riscv64-noncoherent-test riscv64-net-test run-riscv64 run-riscv64-screen kernel-loongarch64 loongarch64-test user-ppc64le user-s390x user-mips64el user-sparc64 percpu-test libc-percpu-check host-llvm-all
+        llvm64 llvm-aarch64 host-llvm clang-tblgen lldb64 lldb-aarch64 host-lldb-tblgen lldb64-native-test aarch64-lldb-native-test llvm64-test clang64-test aarch64-clang-test aarch64-llvm-test llvm-put llvm-put-aarch64 secureboot64-test crashrec64-test crashwords64-test crashstop64-test netdebug64-test netdebug-cards64-test aarch64-netdebug-test aarch64-crashrec-test kernel-key aarch64-secureboot-test aarch64-noncoherent-test aarch64-its-test aarch64-schedbench-test aarch64-sdhci-test aarch64-crypt-root-test aarch64-discard-test aarch64-kill-test aarch64-usbaudio-test aarch64-inithang-test aarch64-smp-test la57-64-test kernel-riscv64 riscv64-test user-riscv64 cprogs-riscv64 cprogs-riscv64-locked riscv64-disk riscv64-disk-test riscv64-pci-test riscv64-noncoherent-test riscv64-net-test run-riscv64 run-riscv64-screen kernel-loongarch64 loongarch64-test user-ppc64le user-s390x user-mips64el user-sparc64 percpu-test libc-percpu-check host-llvm-all kernel-mips64el mips64el-test kernel-sparc64 sparc64-test kernel-s390x s390x-test
 
 # Default target
 all: $(BUILD_DIR) build-bootloader build-kernel iso disk tfsdisk
@@ -4165,6 +4165,69 @@ else
 	@echo "qemu-system-loongarch64 not found: the LoongArch kernel was built, its boots are not run (sudo apt install qemu-system-misc)"
 endif
 
+# MIPS64 little-endian (K173, k173-3): the seventh CPU's kernel -
+# exceptions, the XTLB refill over its own page tables, CP0's timer,
+# threads, on QEMU's Malta with a 48-bit core (Loongson-3A1000); since
+# k173-4 the i8259 pair, and init, the services and the shell on the
+# serial line (mips64el-test's init boot types a command at it).
+# Asked for by name only (kernel-mips64el, mips64el-test), as LoongArch's.
+# Rust has no bare-metal MIPS target ready-built, so the kernel's target
+# is its own JSON (kernel/kernel64/mips64el-unknown-none-softfloat.json),
+# with core, alloc and compiler_builtins from the pinned toolchain's
+# rust-src (build-std, RUSTC_BOOTSTRAP=1 as for user/). QEMU's `-kernel`
+# takes the ELF file itself. qemu-system-mips64el is Debian's
+# qemu-system-mips: on PATH, or unpacked in ~/opt/qemu-misc.
+KERNEL_MIPS64EL_TARGET = mips64el-unknown-none-softfloat
+KERNEL_MIPS64EL_ELF    = $(KERNEL64_DIR)/target/$(KERNEL_MIPS64EL_TARGET)/release/kernel64
+QEMU_MIPS64EL         ?= $(shell command -v qemu-system-mips64el || ls $(HOME)/opt/qemu-misc/usr/bin/qemu-system-mips64el 2>/dev/null)
+
+# The kernel embeds every program (programs.rs: init, the services and
+# the shell since k173-4), from user-mips64el's target directory: built
+# first, the same list as user-mips64el's.
+KERNEL_MIPS64EL_BINS = $(USER_MIPS64EL_BINS)
+kernel-mips64el: PATH := $(SYSTEM_PATH)
+kernel-mips64el: $(CRYPTO_C_DIR)/mips64el/libtaaj_audited.a user-files-check
+	cd user && $(MIPS64EL_CARGO) build --release --target ../targets/$(USER_MIPS64EL_TARGET).json $(addprefix --bin ,$(KERNEL_MIPS64EL_BINS))
+	cd $(KERNEL64_DIR) && RUSTC_BOOTSTRAP=1 cargo build --release --target $(KERNEL_MIPS64EL_TARGET).json -Zjson-target-spec \
+	    -Zbuild-std=core,alloc,compiler_builtins -Zbuild-std-features=compiler-builtins-mem
+	@python3 $(KERNEL64_DIR)/scripts/fill-symbols.py $(KERNEL_MIPS64EL_ELF)
+
+mips64el-test: kernel-mips64el
+ifneq ($(QEMU_MIPS64EL),)
+	QEMU=$(QEMU_MIPS64EL) $(KERNEL64_DIR)/scripts/mips64el-test.sh $(KERNEL_MIPS64EL_ELF) $(BUILD_DIR)/mips64el
+else
+	@echo "qemu-system-mips64el not found: the MIPS64 kernel was built, its boots are not run (sudo apt install qemu-system-mips)"
+endif
+
+# SPARC64 (K173, k173-4): the eighth CPU's kernel, first step - the trap
+# table and the register windows' spill and fill, the TLB miss handler
+# over its own page tables (8 KiB pages), %tick as the timer, threads, on
+# QEMU's sun4u under OpenBIOS; then off. No programs yet (k173-5).
+# Asked for by name only (kernel-sparc64, sparc64-test), as MIPS's: its
+# own target JSON (kernel/kernel64/sparc64-unknown-none.json), build-std.
+# QEMU's sun4u `-kernel` takes a raw image, loaded at 0x404000: the ELF
+# file made flat (llvm-objcopy). qemu-system-sparc64 is Debian's
+# qemu-system-sparc: on PATH, or unpacked in ~/opt/qemu-misc.
+KERNEL_SPARC64_TARGET = sparc64-unknown-none
+KERNEL_SPARC64_ELF    = $(KERNEL64_DIR)/target/$(KERNEL_SPARC64_TARGET)/release/kernel64
+KERNEL_SPARC64_IMAGE  = $(BUILD_DIR)/sparc64/kernel.bin
+QEMU_SPARC64         ?= $(shell command -v qemu-system-sparc64 || ls $(HOME)/opt/qemu-misc/usr/bin/qemu-system-sparc64 2>/dev/null)
+
+kernel-sparc64: PATH := $(SYSTEM_PATH)
+kernel-sparc64:
+	cd $(KERNEL64_DIR) && RUSTC_BOOTSTRAP=1 cargo build --release --target $(KERNEL_SPARC64_TARGET).json -Zjson-target-spec \
+	    -Zbuild-std=core,alloc,compiler_builtins -Zbuild-std-features=compiler-builtins-mem
+	@python3 $(KERNEL64_DIR)/scripts/fill-symbols.py $(KERNEL_SPARC64_ELF)
+	@mkdir -p $(dir $(KERNEL_SPARC64_IMAGE))
+	$(LLVM_OBJCOPY) -O binary $(KERNEL_SPARC64_ELF) $(KERNEL_SPARC64_IMAGE)
+
+sparc64-test: kernel-sparc64
+ifneq ($(QEMU_SPARC64),)
+	QEMU=$(QEMU_SPARC64) $(KERNEL64_DIR)/scripts/sparc64-test.sh $(KERNEL_SPARC64_IMAGE) $(BUILD_DIR)/sparc64
+else
+	@echo "qemu-system-sparc64 not found: the SPARC64 kernel was built, its boots are not run (sudo apt install qemu-system-sparc)"
+endif
+
 # K175 (k175-1): the 32-bit build's first step - what can be checked
 # without a 32-bit kernel, by building. abi for i686 (its layouts'
 # assertions run in that build: every repr(C) field at its 64-bit place,
@@ -4280,6 +4343,35 @@ ifeq ($(HAVE_I686),yes)
 	$(KERNEL64_DIR)/scripts/i686-test.sh $(KERNEL_I686_ELF) $(BUILD_DIR)/i686
 else
 	@echo "qemu-system-i386 not found: the i686 kernel was built, its boots are not run (sudo apt install qemu-system-x86)"
+endif
+
+# s390x (K172, k172-2): the sixth CPU's kernel, the first big-endian
+# one - the SCLP's console, interruptions through the lowcore, its own
+# five-level tables, the clock comparator, threads, on one CPU, and the
+# first programs (user-s390x's, built in, as RISC-V's); no devices yet.
+# Asked for by name only (kernel-s390x, s390x-test), as LoongArch's.
+# Rust ships no ready-built library for
+# s390x-unknown-none-softfloat, so core and alloc are built from the
+# pinned toolchain's rust-src (build-std; RUSTC_BOOTSTRAP=1, as user64's
+# hard-float target). QEMU's `-kernel` takes the ELF file itself
+# (hw/s390x/ipl.c). qemu-system-s390x is Ubuntu's qemu-system-s390x
+# package (on PATH, or unpacked in ~/opt/qemu-s390x); QEMU_S390X names
+# another binary.
+KERNEL_S390X_TARGET = s390x-unknown-none-softfloat
+KERNEL_S390X_ELF    = $(KERNEL64_DIR)/target/$(KERNEL_S390X_TARGET)/release/kernel64
+QEMU_S390X         ?= $(shell command -v qemu-system-s390x || ls $(HOME)/opt/qemu-s390x/usr/bin/qemu-system-s390x 2>/dev/null || echo qemu-system-s390x)
+HAVE_S390X         := $(shell command -v $(QEMU_S390X) >/dev/null && echo yes)
+
+kernel-s390x: PATH := $(SYSTEM_PATH)
+kernel-s390x: user-s390x
+	cd $(KERNEL64_DIR) && RUSTC_BOOTSTRAP=1 cargo build --release --target $(KERNEL_S390X_TARGET) \
+	    -Z build-std=core,alloc -Z build-std-features=compiler-builtins-mem
+
+s390x-test: kernel-s390x
+ifeq ($(HAVE_S390X),yes)
+	QEMU_S390X=$(QEMU_S390X) $(KERNEL64_DIR)/scripts/s390x-test.sh $(KERNEL_S390X_ELF) $(BUILD_DIR)/s390x
+else
+	@echo "$(QEMU_S390X) not found: the s390x kernel was built, its boots are not run (sudo apt install qemu-system-s390x)"
 endif
 
 # PowerPC64 little-endian's programs (K171, k171-1): the user/ crate
