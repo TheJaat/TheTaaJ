@@ -61,13 +61,16 @@ pub const MEMORY: usize = (ANSWERS_AT + ring::size(ANSWERS) + 4095) & !4095;
 pub const TAKE_MAX: usize = 16;
 /// Most answers one ring may be owed - taken and not yet in its answer
 /// ring - before the service takes no more from it.
-pub const OWED_MAX: usize = 2 * TAKE_MAX;
-/// Most rings one service keeps at once, for all its clients together:
-/// the service pays for their memory (MEMORY each).
-pub const RINGS_MAX: usize = 16;
-/// Most requests a client keeps in a ring at once: the service would take
-/// no more than OWED_MAX of them anyway.
-pub const IN_FLIGHT_MAX: usize = OWED_MAX;
+pub const OWED_MAX: usize = TAKE_MAX;
+/// Most rings one service keeps at once, for all its clients together,
+/// and one an open node (`admit`): the service pays for their memory
+/// (MEMORY each) and holds up to OWED_MAX answers of each (a message's
+/// length at most) - 8 x (132 KiB + 16 x 16 KiB), about 3.1 MiB at
+/// worst (review of k251-rings-1: 16 rings and 32 owed were 10 MiB).
+pub const RINGS_MAX: usize = 8;
+/// Most requests a client keeps in a ring at once: two turns' worth, so
+/// that the next turn's are there while the service answers a turn.
+pub const IN_FLIGHT_MAX: usize = 2 * TAKE_MAX;
 
 /// Whether request `op` may come through a ring: the path requests a
 /// private root answers in place (files.rs `private_root_takes`) that
@@ -359,6 +362,141 @@ impl Client {
 /// The answer a refused ring request gets.
 pub const REFUSED: [u8; 1] = [Status::BadRequest as u8];
 
+/// Most doorbell bytes taken in one turn of a ring (review of
+/// k251-rings-1): a client that keeps ringing cannot keep the service
+/// draining. What is left is heard again at once - the doorbell is bound
+/// again after the turn, and a channel with a message posts at its bind.
+pub const DRAIN_MAX: usize = 64;
+
+/// One look at a doorbell.
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+pub enum Rang {
+    /// A byte, taken.
+    Byte,
+    /// Nothing there.
+    Empty,
+    /// Closed, or something that is not a doorbell's byte: the ring goes.
+    Gone,
+}
+
+/// The doorbell's bytes taken by `take`, at most DRAIN_MAX: how many, or
+/// Broken if it is gone.
+pub fn drain(mut take: impl FnMut() -> Rang) -> Result<usize, Broken> {
+    for taken in 0..DRAIN_MAX {
+        match take() {
+            Rang::Byte => {}
+            Rang::Empty => return Ok(taken),
+            Rang::Gone => return Err(Broken),
+        }
+    }
+    Ok(DRAIN_MAX)
+}
+
+/// Whether a ring may be made for open node `node`, the service keeping
+/// rings for `nodes`: at most one a node, and RINGS_MAX in all (Busy).
+pub fn admit(nodes: impl IntoIterator<Item = u64>, node: u64) -> Result<(), Status> {
+    let mut count = 0;
+    for kept in nodes {
+        if kept == node {
+            return Err(Status::Busy);
+        }
+        count += 1;
+    }
+    if count >= RINGS_MAX {
+        return Err(Status::Busy);
+    }
+    Ok(())
+}
+
+/// Port events served, while a ring waited, for each turn a ready ring
+/// gets before the port is looked at again (review of k251-rings-1: a
+/// ring served only when the port had nothing could wait for ever while
+/// other clients kept it busy).
+pub const EVENTS_PER_RING: usize = 4;
+
+/// Whose turn it is, between the port and the rings that are ready.
+#[derive(Default)]
+pub struct Turns {
+    /// The ring after the one served last: ready rings are served round.
+    next: usize,
+    /// Port events served since a ring was, while one was ready.
+    events: usize,
+}
+
+impl Turns {
+    pub const fn new() -> Turns {
+        Turns { next: 0, events: 0 }
+    }
+
+    /// A port event served while a ring was ready.
+    pub fn event(&mut self) {
+        self.events += 1;
+    }
+
+    /// Whether to serve a ready ring now, before the port: once
+    /// EVENTS_PER_RING port events went first - unless a timed duty is
+    /// due (the commit of files made, the cache's look), which the
+    /// port's wait, given up at once, runs first.
+    pub fn ring_first(&self, any_ready: bool, timer_due: bool) -> bool {
+        any_ready && !timer_due && self.events >= EVENTS_PER_RING
+    }
+
+    /// The next ready ring of `ready`, round from the one after the last
+    /// served; None if none is.
+    pub fn pick(&mut self, ready: &[bool]) -> Option<usize> {
+        let count = ready.len();
+        let at = (0..count).map(|k| (self.next + k) % count).find(|&i| ready[i])?;
+        self.next = at + 1;
+        self.events = 0;
+        Some(at)
+    }
+}
+
+/// A client's doorbell owed (bug 3 of k251-rings-1): a request that found
+/// the service asleep is rung for when the client is about to wait, or
+/// once BELL_AFTER requests wait - never lost if a ring of it fails.
+#[derive(Default)]
+pub struct Bell {
+    owed: bool,
+    unrung: usize,
+}
+
+/// Requests a sleeping service is left to sleep through before it is
+/// rung anyway: a turn's worth.
+pub const BELL_AFTER: usize = TAKE_MAX;
+
+impl Bell {
+    /// A request submitted (`wake_needed`: the service said it sleeps):
+    /// whether to ring now.
+    pub fn submitted(&mut self, wake_needed: bool) -> bool {
+        self.owed |= wake_needed;
+        if self.owed {
+            self.unrung += 1;
+        }
+        self.owed && self.unrung >= BELL_AFTER
+    }
+
+    /// A ring owed now, whatever the requests: the service waits for
+    /// room an answer read made.
+    pub fn owe(&mut self) {
+        self.owed = true;
+    }
+
+    /// Whether a ring is owed (before a wait, or a flush).
+    pub fn due(&self) -> bool {
+        self.owed
+    }
+
+    /// Rung: `sent` if the doorbell took the byte (or was full of them -
+    /// it rings anyway). Not sent: still owed, rung at the next chance.
+    pub fn rung(&mut self, sent: bool) {
+        if sent {
+            self.owed = false;
+            self.unrung = 0;
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -420,27 +558,29 @@ mod tests {
                 }
             }
             assert_eq!(client.in_flight(), tags.len());
-            let mut taken = Vec::new();
-            while let Some(t) = served.take(&mut buffer).unwrap() {
-                let Taken::Serve { tag, length } = t else { panic!("refused") };
-                let request = Request::decode(&buffer[..length]).unwrap();
-                assert_eq!(request.op, protocol::STAT);
-                taken.push((tag, std::string::String::from(request.name)));
+            // In turns of at most OWED_MAX, until every one is answered.
+            while client.in_flight() > 0 {
+                let mut taken = Vec::new();
+                while let Some(t) = served.take(&mut buffer).unwrap() {
+                    let Taken::Serve { tag, length } = t else { panic!("refused") };
+                    let request = Request::decode(&buffer[..length]).unwrap();
+                    assert_eq!(request.op, protocol::STAT);
+                    taken.push((tag, std::string::String::from(request.name)));
+                }
+                assert_eq!(taken.len(), client.in_flight().min(OWED_MAX));
+                for (tag, name) in &taken {
+                    let mut reply = std::vec![Status::Ok as u8];
+                    reply.extend_from_slice(name.as_bytes());
+                    served.answer(*tag, &reply).unwrap();
+                }
+                while let Some((tag, length, _)) = client.answer(&mut buffer).unwrap() {
+                    assert_eq!(tag, expected, "answers in order");
+                    let name = &tags.iter().find(|(t, _)| *t == tag).unwrap().1;
+                    assert_eq!(&buffer[1..length], name.as_bytes());
+                    expected = expected.wrapping_add(1);
+                    answered += 1;
+                }
             }
-            assert_eq!(taken.len(), tags.len().min(OWED_MAX));
-            for (tag, name) in &taken {
-                let mut reply = std::vec![Status::Ok as u8];
-                reply.extend_from_slice(name.as_bytes());
-                served.answer(*tag, &reply).unwrap();
-            }
-            while let Some((tag, length, _)) = client.answer(&mut buffer).unwrap() {
-                assert_eq!(tag, expected, "answers in order");
-                let name = &tags.iter().find(|(t, _)| *t == tag).unwrap().1;
-                assert_eq!(&buffer[1..length], name.as_bytes());
-                expected = expected.wrapping_add(1);
-                answered += 1;
-            }
-            assert_eq!(client.in_flight(), 0);
         }
         assert!(answered > 40_000);
     }
@@ -503,8 +643,109 @@ mod tests {
             served.answer(tag, &[0]).unwrap();
         }
         while client.answer(&mut buffer).unwrap().is_some() {}
+        // The answers written, the next turn's requests are there: ready.
+        assert!(served.after_turn());
+        let mut tags = Vec::new();
+        while let Some(Taken::Serve { tag, .. }) = served.take(&mut buffer).unwrap() {
+            tags.push(tag);
+        }
+        assert_eq!(tags.len(), IN_FLIGHT_MAX - OWED_MAX);
+        for tag in tags {
+            served.answer(tag, &[0]).unwrap();
+        }
+        while client.answer(&mut buffer).unwrap().is_some() {}
         assert!(!served.after_turn());
         assert_eq!(client.submit(&stat("b")).unwrap().1, true, "a request after answers were written rings");
+    }
+
+    #[test]
+    fn a_busy_port_does_not_starve_a_ready_ring() {
+        // The port always has an event (other clients busy); the ring is
+        // always ready (its client keeps it full).
+        let mut turns = Turns::new();
+        let (mut rings, mut events) = (0, 0);
+        for _ in 0..1000 {
+            if turns.ring_first(true, false) {
+                assert_eq!(turns.pick(&[true]), Some(0));
+                rings += 1;
+            } else {
+                turns.event();
+                events += 1;
+            }
+        }
+        assert!(rings >= 1000 / (EVENTS_PER_RING + 1) - 1, "{rings} ring turns against {events} port events");
+        assert!(events >= 1000 * EVENTS_PER_RING / (EVENTS_PER_RING + 1) - 1, "the port still served");
+        // Nothing ready: the port only.
+        assert!(!Turns { next: 0, events: 100 }.ring_first(false, false));
+    }
+
+    #[test]
+    fn ready_rings_take_turns() {
+        let mut turns = Turns::new();
+        let mut served = [0usize; 3];
+        for _ in 0..30 {
+            served[turns.pick(&[true, true, true]).unwrap()] += 1;
+        }
+        assert_eq!(served, [10, 10, 10]);
+        // Only the ready ones, still in turn; after one goes (a smaller
+        // list), still one of those there.
+        let picks: Vec<_> = (0..4).map(|_| turns.pick(&[false, true, false, true]).unwrap()).collect();
+        assert!(picks.windows(2).all(|w| w[0] != w[1]), "{picks:?}");
+        assert!(turns.pick(&[true]).is_some());
+        assert_eq!(turns.pick(&[false, false]), None);
+    }
+
+    #[test]
+    fn a_timed_duty_comes_before_a_ring() {
+        let turns = Turns { next: 0, events: 1000 };
+        assert!(turns.ring_first(true, false));
+        assert!(!turns.ring_first(true, true), "the commit or the cache's look first");
+    }
+
+    #[test]
+    fn an_endless_doorbell_is_drained_a_bounded_amount() {
+        let mut looked = 0;
+        let drained = drain(|| {
+            looked += 1;
+            assert!(looked <= 10 * DRAIN_MAX, "still draining");
+            Rang::Byte
+        });
+        assert_eq!(drained, Ok(DRAIN_MAX));
+        let mut left = 3;
+        assert_eq!(
+            drain(|| {
+                left -= 1;
+                if left >= 0 { Rang::Byte } else { Rang::Empty }
+            }),
+            Ok(3)
+        );
+        assert_eq!(drain(|| Rang::Gone), Err(Broken));
+    }
+
+    #[test]
+    fn one_ring_a_node_and_rings_max_in_all() {
+        assert_eq!(admit([], 5), Ok(()));
+        assert_eq!(admit([4, 6], 5), Ok(()));
+        assert_eq!(admit([4, 5], 5), Err(Status::Busy), "a second ring on one node");
+        let full: Vec<u64> = (100..100 + RINGS_MAX as u64).collect();
+        assert_eq!(admit(full, 5), Err(Status::Busy));
+    }
+
+    #[test]
+    fn a_bell_that_could_not_be_rung_stays_owed() {
+        let mut bell = Bell::default();
+        assert!(!bell.submitted(false));
+        assert!(!bell.due());
+        assert!(!bell.submitted(true), "owed, not yet rung");
+        assert!(bell.due());
+        bell.rung(false);
+        assert!(bell.due(), "a failed ring is still owed");
+        bell.rung(true);
+        assert!(!bell.due());
+        // Rung once a turn's requests wait.
+        let rings: Vec<bool> = (0..BELL_AFTER).map(|n| bell.submitted(n == 0)).collect();
+        assert_eq!(rings.iter().filter(|&&r| r).count(), 1);
+        assert!(rings[BELL_AFTER - 1]);
     }
 
     #[test]

@@ -2846,8 +2846,9 @@ impl Drop for Watch {
 /// as on it. Dropped: the twin and the doorbell closed, and the service
 /// lets the ring go.
 pub struct FileRing {
-    /// Never asked again: kept open, for the ring goes when it closes.
-    _twin: File,
+    /// Kept open, for the ring goes when it closes (and asked again only
+    /// by `second_ring`).
+    twin: File,
     doorbell: Handle,
     base: *mut u8,
     client: fileserver::rings::Client,
@@ -2859,20 +2860,15 @@ pub struct FileRing {
     /// rung, and waits for an answer.
     rung: u64,
     slept: u64,
-    /// The service said it sleeps and has not been rung yet: rung when
-    /// this side is about to wait for an answer, or once BELL_AFTER
-    /// requests wait for it (or `flush`) - so a batch costs one doorbell,
-    /// not one each while the service, woken by the first, takes them
-    /// as they come (1 CPU: 7999-8126 doorbells for 10000 requests,
-    /// rung at once or at each `answer`).
-    bell_owed: bool,
-    /// Requests submitted since the bell was owed.
-    unrung: usize,
+    /// The doorbell owed to a sleeping service (`fileserver::rings::Bell`):
+    /// rung when this side is about to wait for an answer, or once a
+    /// turn's requests wait for it (or `flush`) - so a batch costs one
+    /// doorbell, not one each while the service, woken by the first,
+    /// takes them as they come (1 CPU: 7999-8126 doorbells for 10000
+    /// requests, rung at once or at each `answer`). A ring that fails
+    /// stays owed.
+    bell: fileserver::rings::Bell,
 }
-
-/// Requests a sleeping service is left to sleep through before it is
-/// rung anyway: a turn's worth (`fileserver::rings::TAKE_MAX`).
-const BELL_AFTER: usize = fileserver::rings::TAKE_MAX;
 
 // SAFETY: the mapping is this value's alone (only unmapped by its drop),
 // and the ring's ends are Send.
@@ -2892,26 +2888,18 @@ impl Files {
     pub fn ring(&self) -> Result<FileRing, FileError> {
         let twin = open_twin(self.requests, self.patience).ok_or(FileError::Refused(Status::BadRequest))?;
         let (doorbell, theirs) = crate::channel_create().map_err(FileError::Unreachable)?;
-        let mut reply = MessageBuffer::zeroed();
-        let mut memory = [0 as Handle; 1];
-        let way = Way { channel: twin.channel, line: Some(&twin.line) };
-        let asked = exchange_for(way, self.patience, Request::new(protocol::RING, "", 0), &[theirs], &mut reply, &mut memory);
         let failed = |error| {
             let _ = crate::close(doorbell);
             Err(error)
         };
-        match asked {
-            Ok((_, 1)) => {}
-            Ok((_, count)) => {
-                close_all(&memory[..count]);
-                return failed(FileError::Refused(Status::BadRequest));
-            }
+        let memory = match ask_ring(&twin, self.patience, theirs) {
+            Ok(memory) => memory,
             Err(error) => return failed(error),
-        }
-        let size = crate::memory_size(memory[0]).unwrap_or(0);
-        let base = (size >= fileserver::rings::MEMORY as u64).then(|| crate::memory_map(memory[0], true).ok()).flatten();
+        };
+        let size = crate::memory_size(memory).unwrap_or(0);
+        let base = (size >= fileserver::rings::MEMORY as u64).then(|| crate::memory_map(memory, true).ok()).flatten();
         // The mapping keeps the object.
-        let _ = crate::close(memory[0]);
+        let _ = crate::close(memory);
         let Some(base) = base else {
             return failed(FileError::Refused(Status::BadRequest));
         };
@@ -2922,7 +2910,34 @@ impl Files {
             let _ = crate::memory_unmap(base);
             return failed(FileError::Refused(Status::BadRequest));
         };
-        Ok(FileRing { _twin: twin, doorbell, base, client, patience: self.patience, late: 0, rung: 0, slept: 0, bell_owed: false, unrung: 0 })
+        Ok(FileRing { twin, doorbell, base, client, patience: self.patience, late: 0, rung: 0, slept: 0, bell: fileserver::rings::Bell::default() })
+    }
+
+    /// RING asked on a private root of this `Files` with `doorbell` - any
+    /// handle - as its doorbell: what the service answers, the memory
+    /// it gives closed. For fsbench's checks of what the service refuses
+    /// (a doorbell that is not a channel); not for programs.
+    #[doc(hidden)]
+    pub fn ring_asked_with(&self, doorbell: Handle) -> Result<(), FileError> {
+        let twin = open_twin(self.requests, self.patience).ok_or(FileError::Refused(Status::BadRequest))?;
+        ask_ring(&twin, self.patience, doorbell).map(|memory| {
+            let _ = crate::close(memory);
+        })
+    }
+}
+
+/// RING asked in place on `twin` with `doorbell` (sent: the service's
+/// from then on): the memory object it answers with.
+fn ask_ring(twin: &File, patience: u64, doorbell: Handle) -> Result<Handle, FileError> {
+    let mut reply = MessageBuffer::zeroed();
+    let mut memory = [0 as Handle; 1];
+    let way = Way { channel: twin.channel, line: Some(&twin.line) };
+    match exchange_for(way, patience, Request::new(protocol::RING, "", 0), &[doorbell], &mut reply, &mut memory)? {
+        (_, 1) => Ok(memory[0]),
+        (_, count) => {
+            close_all(&memory[..count]);
+            Err(FileError::Refused(Status::BadRequest))
+        }
     }
 }
 
@@ -2938,13 +2953,10 @@ impl FileRing {
         match self.client.submit(&message[..length]) {
             Ok((tag, ring)) => {
                 // Rung when this side waits (`answer`, `flush`), or once
-                // a turn's requests wait.
-                self.bell_owed |= ring;
-                if self.bell_owed {
-                    self.unrung += 1;
-                    if self.unrung >= BELL_AFTER {
-                        self.flush();
-                    }
+                // a turn's requests wait. (A ring that fails here stays
+                // owed: `answer` rings again, and says why it cannot.)
+                if self.bell.submitted(ring) {
+                    let _ = self.flush();
                 }
                 Ok(tag)
             }
@@ -2964,7 +2976,10 @@ impl FileRing {
             match self.client.answer(reply) {
                 Ok(Some((tag, length, ring))) => {
                     if ring {
-                        self.ring_bell();
+                        // The service waits for room: rung now (failing,
+                        // still owed, and rung by the next wait).
+                        self.bell.owe();
+                        let _ = self.flush();
                     }
                     return Ok((tag, length));
                 }
@@ -2975,7 +2990,7 @@ impl FileRing {
                 return Err(FileError::Refused(Status::BadRequest));
             }
             // About to wait: what was submitted goes now.
-            self.flush();
+            self.flush()?;
             if !self.client.sleep() {
                 continue;
             }
@@ -3029,18 +3044,33 @@ impl FileRing {
     /// sleeps and has not been. `answer` does this before it waits; a
     /// program that submits and does other work before it asks for
     /// answers calls it.
-    pub fn flush(&mut self) {
-        self.unrung = 0;
-        if core::mem::take(&mut self.bell_owed) {
-            self.ring_bell();
+    /// Unreachable: the doorbell could not be rung (the service gone,
+    /// most likely) - still owed, rung again at the next chance.
+    pub fn flush(&mut self) -> Result<(), FileError> {
+        if !self.bell.due() {
+            return Ok(());
+        }
+        self.rung += 1;
+        // A doorbell full of bytes rings already.
+        let sent = crate::send(self.doorbell, &[1], &[]);
+        self.bell.rung(matches!(sent, Ok(()) | Err(Error::QueueFull)));
+        match sent {
+            Ok(()) | Err(Error::QueueFull) => Ok(()),
+            Err(error) => Err(FileError::Unreachable(error)),
         }
     }
 
-    /// The service told there is something for it: a byte on the
-    /// doorbell. A full doorbell already rings.
-    fn ring_bell(&mut self) {
-        self.rung += 1;
-        let _ = crate::send(self.doorbell, &[1], &[]);
+    /// A second RING asked on this ring's channel: what the service
+    /// answers - Busy, one ring a channel. For fsbench's check; not for
+    /// programs.
+    #[doc(hidden)]
+    pub fn second_ring(&self) -> Result<(), FileError> {
+        let (ours, theirs) = crate::channel_create().map_err(FileError::Unreachable)?;
+        let asked = ask_ring(&self.twin, self.patience, theirs).map(|memory| {
+            let _ = crate::close(memory);
+        });
+        let _ = crate::close(ours);
+        asked
     }
 }
 
@@ -3048,6 +3078,6 @@ impl Drop for FileRing {
     fn drop(&mut self) {
         let _ = crate::close(self.doorbell);
         let _ = crate::memory_unmap(self.base);
-        // (`_twin` closes its channel as it drops, after this.)
+        // (`twin` closes its channel as it drops, after this.)
     }
 }

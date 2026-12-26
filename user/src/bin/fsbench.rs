@@ -300,6 +300,23 @@ fn through_a_ring(files: &Files, name: &impl Fn(usize) -> String) -> Result<(), 
             return Ok(());
         }
     };
+    // One ring a channel, and a doorbell that is not a channel refused,
+    // more times than the service keeps rings (the review of
+    // k251-rings-1).
+    match ring.second_ring() {
+        Err(FileError::Refused(Status::Busy)) => {}
+        Err(error) => return Err(("a second ring on one channel: not refused Busy", error)),
+        Ok(()) => return Err(("a second ring on one channel: given", FileError::Refused(Status::Ok))),
+    }
+    for _ in 0..=fileserver::rings::RINGS_MAX {
+        let not_a_channel = taaj::memory_create(4096).map_err(|e| ("a memory object for a doorbell", FileError::Unreachable(e)))?;
+        match files.ring_asked_with(not_a_channel) {
+            Err(FileError::Refused(Status::BadRequest)) => {}
+            Err(error) => return Err(("a ring with a doorbell that is not a channel: not refused BadRequest", error)),
+            Ok(()) => return Err(("a ring with a doorbell that is not a channel: given", FileError::Refused(Status::Ok))),
+        }
+    }
+    println!("fsbench: a second ring on one channel refused, and {} doorbells that are not channels", fileserver::rings::RINGS_MAX + 1);
     let stat = |n: usize| (protocol::STAT, name(n * 7919 % NAMES), protocol::STAT_FOLLOW, Vec::new());
     let (mut by_calls, mut by_ring) = (Vec::new(), Vec::new());
     for _ in 0..4 {

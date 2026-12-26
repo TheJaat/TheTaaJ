@@ -664,6 +664,8 @@ struct Service<'a, S: Store> {
     unheld: Vec<(u16, u32)>,
     /// The rings its clients asked for (K251 step 3, `Ringed`).
     rings: Vec<Ringed>,
+    /// Whose turn it is, the port's or a ready ring's - which ring.
+    turns: fileserver::rings::Turns,
     /// The answers to requests that came through a ring, kept until
     /// their group's commit as `Answer`s are: the ring's number, the
     /// request's tag, the answer.
@@ -1102,6 +1104,7 @@ pub fn serve_extra<'a, S: Store>(
         next_session: 1,
         unheld: Vec::new(),
         rings: Vec::new(),
+        turns: fileserver::rings::Turns::new(),
         ring_answers: Vec::new(),
     };
     // The record of requests that crashed this service (K148): whether
@@ -1313,15 +1316,32 @@ pub fn serve_extra<'a, S: Store>(
         service.keep.arm();
         // A ring with requests it may take: served next, after a look at
         // whatever else is ready (K251 step 3).
-        let rings_ready = service.rings.iter().any(|ring| ring.ready).then(taaj::ticks);
+        let any_ready = service.rings.iter().any(|ring| ring.ready);
+        let rings_ready = any_ready.then(taaj::ticks);
         let until = wait.into_iter().chain(deferred).chain(power_try.map(|(when, _)| when)).chain(service.keep.look_at).chain(rings_ready).min();
-        let mut from = match taaj::port_wait(port, &mut keys, until) {
-            Ok(Some(_)) => keys[0],
-            // A ring ready, nothing else: its requests are the group's
-            // first - unless files made wait for their commit's time.
-            Ok(None) if rings_ready.is_some() && !deferred.is_some_and(|when| taaj::ticks() >= when) && service.rings.iter().any(|ring| ring.ready) => {
-                service.rings.iter().find(|ring| ring.ready).map_or(RING, |ring| RING | ring.id)
+        // The timed duties due now - files made waiting for their commit,
+        // the block cache's look, power looked for again - run before any
+        // ring's turn: the wait below, given up at once, runs them (the
+        // review of k251-rings-1: a ring always ready starved them).
+        let now = taaj::ticks();
+        let timer_due = deferred.into_iter().chain(service.keep.look_at).chain(power_try.map(|(when, _)| when)).any(|when| now >= when);
+        // A ready ring's turn, once the port has had EVENTS_PER_RING
+        // while it waited (the review: served only when the port had
+        // nothing, a ring starved while other clients kept it busy).
+        let ring_turn = if service.turns.ring_first(any_ready, timer_due) { next_ring(&mut service) } else { None };
+        let mut from = match ring_turn.map(|key| Ok(Some(key))).unwrap_or_else(|| taaj::port_wait(port, &mut keys, until).map(|got| got.map(|_| keys[0]))) {
+            Ok(Some(key)) => {
+                if any_ready && ring_turn.is_none() {
+                    service.turns.event();
+                }
+                key
             }
+            // A ring ready, nothing else: its requests are the group's
+            // first - unless a timed duty is due.
+            Ok(None) if any_ready && !timer_due => match next_ring(&mut service) {
+                Some(key) => key,
+                None => continue,
+            },
             Ok(None) => {
                 // No request in time to carry the files made: committed
                 // now, on their own - when their time came, or when a
@@ -1392,11 +1412,31 @@ pub fn serve_extra<'a, S: Store>(
             if !commits || !service.store.holds_changes() {
                 break;
             }
-            let more = taaj::port_wait(port, &mut keys, Some(taaj::ticks()));
-            service.times.lap(POLL);
-            match more {
-                Ok(Some(_)) => from = keys[0],
-                _ => break,
+            // The next in the group: a ready ring's turn, the port's next
+            // event, or - the port having none - a ready ring (the review
+            // of k251-rings-1: rings and port in turn here too).
+            let any_ready = service.rings.iter().any(|ring| ring.ready);
+            let turn = if service.turns.ring_first(any_ready, false) { next_ring(&mut service) } else { None };
+            let next = match turn {
+                Some(key) => Some(key),
+                None => {
+                    let more = taaj::port_wait(port, &mut keys, Some(taaj::ticks()));
+                    service.times.lap(POLL);
+                    match more {
+                        Ok(Some(_)) => {
+                            if any_ready {
+                                service.turns.event();
+                            }
+                            Some(keys[0])
+                        }
+                        _ if any_ready => next_ring(&mut service),
+                        _ => None,
+                    }
+                }
+            };
+            match next {
+                Some(key) => from = key,
+                None => break,
             }
         }
         // (A group of more than one: the steps after it are counted to
@@ -1493,10 +1533,9 @@ pub fn serve_extra<'a, S: Store>(
 /// (K251 step 3): the memory made, mapped and given - the object to send
 /// with the answer - or why not. The doorbell is the ring's from here on.
 fn make_ring(rings: &mut Vec<Ringed>, node: u64, doorbell: Handle) -> Result<Handle, Status> {
-    use fileserver::rings::{Served as RingServed, MEMORY, RINGS_MAX};
-    if rings.len() >= RINGS_MAX {
-        return Err(Status::Busy);
-    }
+    use fileserver::rings::{admit, Served as RingServed, MEMORY};
+    // One a node, RINGS_MAX in all (the review: one client took them all).
+    admit(rings.iter().map(|ring| ring.node), node)?;
     let memory = taaj::memory_create(MEMORY as u64).map_err(|_| Status::Full)?;
     let Ok(base) = taaj::memory_map(memory, true) else {
         let _ = taaj::close(memory);
@@ -1511,9 +1550,23 @@ fn make_ring(rings: &mut Vec<Ringed>, node: u64, doorbell: Handle) -> Result<Han
         return Err(Status::Full);
     };
     let id = next_id() & 0xFFFF_FFFF;
-    bind(doorbell, RING | id);
+    // A doorbell that is not a channel's receiving end cannot be bound:
+    // refused, holding no ring's place (the review of k251-rings-1).
+    if taaj::port_bind(port(), doorbell, RING | id, abi::wait::READY).is_err() {
+        let _ = taaj::memory_unmap(base);
+        let _ = taaj::close(memory);
+        return Err(Status::BadRequest);
+    }
     rings.push(Ringed { id, node, doorbell, base, served, ready: false });
     Ok(memory)
+}
+
+/// The next ready ring's key, round from the last served
+/// (`fileserver::rings::Turns`); None if none is ready.
+fn next_ring<S: Store>(service: &mut Service<'_, S>) -> Option<u64> {
+    let ready: Vec<bool> = service.rings.iter().map(|ring| ring.ready).collect();
+    let index = service.turns.pick(&ready)?;
+    Some(RING | service.rings[index].id)
 }
 
 /// One ring's turn (K251 step 3): its doorbells taken, the answers that
@@ -1526,17 +1579,21 @@ fn serve_ring<S: Store>(service: &mut Service<S>, id: u64) -> Served {
         return Served::Nothing;
     };
     let doorbell = service.rings[index].doorbell;
-    // Every byte on it taken: the port hears of the next. Anything else -
-    // its client closed it, or sent what a doorbell is not - and the
-    // ring goes.
-    let mut gone = false;
-    while let Ok(Some(_)) = taaj::poll(&[doorbell]) {
-        let mut bytes = [0u8; 8];
-        if taaj::receive(doorbell, &mut bytes, &mut []).is_err() {
-            gone = true;
-            break;
+    // Its bytes taken, at most DRAIN_MAX (the review: a client ringing
+    // without end kept the service here) - what is left posts again at
+    // the bind below. Anything else - its client closed it, or sent what
+    // a doorbell is not - and the ring goes.
+    let gone = fileserver::rings::drain(|| match taaj::poll(&[doorbell]) {
+        Ok(Some(_)) => {
+            let mut bytes = [0u8; 8];
+            match taaj::receive(doorbell, &mut bytes, &mut []) {
+                Ok(_) => fileserver::rings::Rang::Byte,
+                Err(_) => fileserver::rings::Rang::Gone,
+            }
         }
-    }
+        _ => fileserver::rings::Rang::Empty,
+    })
+    .is_err();
     let node = service.opened.iter().find(|&&(_, _, opened)| opened == service.rings[index].node).map(|&(_, node, _)| node);
     let Some(node) = node.filter(|_| !gone) else {
         service.rings.swap_remove(index);
