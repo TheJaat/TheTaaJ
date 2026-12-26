@@ -377,6 +377,11 @@ fn private_root_takes(op: u8, number: u64) -> bool {
         | protocol::ATTR_REMOVE
         | protocol::WRITE_WHOLE
         | protocol::READ_INTO_AT => true,
+        // A named socket's (unix-named-2's second review): the service
+        // counts a bind against the client of the channel it came on, and
+        // the root's is every program's; the private root is this
+        // program's own client (`privately` opens it at once for these).
+        protocol::SOCK_BIND | protocol::SOCK_CONNECT => true,
         _ => false,
     }
 }
@@ -607,6 +612,12 @@ impl Files {
     /// `way`, or the private root in its place: where `route_for` says.
     fn privately<'a>(&'a self, way: Way<'a>, op: u8, number: u64, sent: &str) -> Way<'a> {
         if way.line.is_none() && way.channel == self.requests && !sent.is_empty() && private_root_takes(op, number) {
+            // A bind's port is counted against the client it is asked on
+            // for as long as it is kept: never against the shared root's
+            // for want of three requests first.
+            if matches!(op, protocol::SOCK_BIND | protocol::SOCK_CONNECT) {
+                self.root.asked.fetch_max(PRIVATE_ROOT_AFTER, Ordering::Relaxed);
+            }
             if let Some(root) = self.root.get(self.requests, self.patience) {
                 return root.way();
             }

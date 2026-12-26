@@ -6783,12 +6783,15 @@ static int unix_connect(const char *path, int type)
     return client;
 }
 
-/* What one program may take of the file service's sockets, and what a
- * socket's node may not have (unix-named-2): a client's share of the
- * ports - 32, then ENOBUFS with no node left behind, room again once a
- * listener of its own has closed; one name only (link: EPERM, on the
- * disk, where files may have two); a node whose mode changes is still
- * its listener's. */
+/* What one client may take of a file service's sockets, and what a
+ * socket's node may not have (unix-named-2). A client is the channel a
+ * bind comes on and those opened from it: a session's /tmp and its view
+ * of the disk are its session's, every program of it sharing them; a
+ * program given a service's root binds on its own private root (the
+ * second review). Its share of the ports - 32, then ENOBUFS with no
+ * node left behind, room again once a listener of its own has closed;
+ * one name only (link: EPERM, on the disk, where files may have two); a
+ * node whose mode changes is still its listener's. */
 static void named_sockets_shared(void)
 {
     enum { SHARE = 32 };
@@ -6809,7 +6812,7 @@ static void named_sockets_shared(void)
         else
             refused = errno;
     }
-    check(bound == SHARE, "named socket: one program binds its share, 32");
+    check(bound == SHARE, "named socket: one client binds its share, 32");
     check(refused == ENOBUFS && lstat(name, &status) == -1 && errno == ENOENT, "named socket: past its share ENOBUFS, and no node made");
     /* A listener of its own closed (its node left): its port let go to
      * make room. */
@@ -6848,6 +6851,65 @@ static void named_sockets_shared(void)
         close(accepted);
     close(listener);
     unlink(disk);
+
+    /* This program fills its share on the disk; another program given
+     * the same channel still binds there (the second review: both were
+     * the root's one client, the second refused ENOBUFS) - unless that
+     * channel is a session's, which its programs share. */
+    char self[PATH_MAX];
+    ssize_t named = readlink("/proc/self/exe", self, sizeof self - 1);
+    if (named <= 0) {
+        check(0, "named socket: this program's own path");
+        return;
+    }
+    self[named] = '\0';
+    int own[SHARE];
+    int own_bound = 0;
+    for (int i = 0; i < SHARE; i++) {
+        snprintf(name, sizeof name, "clib-own.%d", i);
+        unlink(name);
+        socklen_t length = unix_address(&at, name);
+        own[i] = socket(AF_UNIX, SOCK_STREAM, 0);
+        if (own[i] >= 0 && bind(own[i], (struct sockaddr *)&at, length) == 0)
+            own_bound++;
+    }
+    const char *theirs = "clib-own.child";
+    unlink(theirs);
+    int ends[2];
+    pid_t child = -1;
+    int error = -1;
+    if (own_bound == SHARE && pipe(ends) == 0) {
+        posix_spawn_file_actions_t actions;
+        posix_spawn_file_actions_init(&actions);
+        posix_spawn_file_actions_adddup2(&actions, ends[1], 1);
+        char *argv[] = {self, "unix-listener", (char *)theirs, NULL};
+        error = posix_spawn(&child, self, &actions, NULL, argv, environ);
+        posix_spawn_file_actions_destroy(&actions);
+        close(ends[1]);
+        char said = 0;
+        check(error == 0 && read(ends[0], &said, 1) == 1 && said == 'r', "named socket: this program's share full, another program binds on the same root");
+        close(ends[0]);
+    } else {
+        check(0, "named socket: this program's share on the disk");
+    }
+    if (error == 0) {
+        /* Its listener takes one connection and ends. */
+        int to_child = unix_connect(theirs, SOCK_STREAM);
+        if (to_child >= 0) {
+            (void)write(to_child, "x", 1);
+            (void)read(to_child, got, sizeof got);
+            close(to_child);
+        }
+        int child_status = -1;
+        check(waitpid(child, &child_status, 0) == child && WIFEXITED(child_status) && WEXITSTATUS(child_status) == 0, "named socket: the other program's listener ends");
+    }
+    for (int i = 0; i < SHARE; i++) {
+        if (own[i] >= 0)
+            close(own[i]);
+        snprintf(name, sizeof name, "clib-own.%d", i);
+        unlink(name);
+    }
+    unlink(theirs);
 }
 
 /* bind, listen, connect and accept on a path: two clients, echo both
