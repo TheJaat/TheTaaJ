@@ -25,11 +25,13 @@
 //! refusal leaves boot.state trying nothing, and has keyd let go of a
 //! copy it sealed. `\kernel\tried` names the slot put up until a start
 //! of it comes up, `\kernel\unrun` a slot whose kernel never came up
-//! (taajfs::boot_state). Nothing on the partition is trusted (review):
-//! `kernels good` has keyd check the slot's file against PCR 9 before
-//! anything is done (KernelUp), and keyd never seals a copy at it;
-//! `kernels back` seals only for the bytes keyd recorded when that slot
-//! came up (KernelBack).
+//! (taajfs::boot_state). keyd acts on nothing the partition says without
+//! a check (review): `kernels good` has the slot's file checked against
+//! PCR 9 (KernelUp) and, once boot.state is written, the copies settled
+//! (KernelSettle), a copy never sealed for that file; `kernels back`
+//! seals only for the bytes keyd recorded when that slot came up, the
+//! other slot's record being the kernel running (KernelBack). What the
+//! partition decides - which kernel boots - stays its own.
 //!
 //! A is `\kernel\kernel.elf`, B `\kernel\kernel-b.elf`; which boots is
 //! in `\kernel\boot.state` - 32 bytes of text, "good=a try=b left=1",
@@ -62,8 +64,8 @@ use taaj::{eprintln, println};
 
 taaj::program!(main);
 
-use taaj::keyring::{KeyError, Keyring, NextStart, FORGED, LOCKED, NOT_YET, NO_SUCH};
-use taajfs::boot_state::{self, slot_path, BackRefused, Said, Start, State, Then, STATE, STATE_SIZE, TRIED, UNRUN};
+use taaj::keyring::{KernelUp, KeyError, Keyring, NextStart, FORGED, LOCKED, NOT_YET, NO_SUCH};
+use taajfs::boot_state::{self, slot_path, BackRefused, Checked, Settled, Start, State, Then, STATE, STATE_SIZE, TRIED, UNRUN};
 
 fn slot_name(slot: u8) -> char {
     (slot - b'a' + b'A') as char
@@ -431,23 +433,37 @@ fn back(sealed_only: bool) -> Result<(), String> {
 
 /// keyd's KernelUp for slot `slot`, its file measured `running` (review):
 /// what keyd said, and why if it failed.
-fn kernel_up(slot: u8, running: &[u8; 32]) -> (Said, String) {
+fn kernel_up(slot: u8, running: &[u8; 32]) -> (Checked, String) {
     match keyd(|keyring| keyring.kernel_up(slot, running)) {
-        None => (Said::Failed, String::from("not allowed keyring.kernels")),
-        Some(Ok(_)) => (Said::Done, String::new()),
-        Some(Err(KeyError::Refused(NO_SUCH, _))) => (Said::NotKept, String::new()),
-        Some(Err(KeyError::Refused(LOCKED, _))) => (Said::Locked, String::new()),
-        Some(Err(error @ KeyError::Refused(FORGED, _))) => (Said::NotRunning, String::from(error.describe())),
-        Some(Err(error)) => (Said::Failed, String::from(error.describe())),
+        None => (Checked::Failed, String::from("not allowed keyring.kernels")),
+        Some(Ok(KernelUp::Checked)) => (Checked::Running, String::new()),
+        Some(Ok(KernelUp::Unmeasured)) => (Checked::Unmeasured, String::new()),
+        Some(Err(KeyError::Refused(NO_SUCH, _))) => (Checked::NotKept, String::new()),
+        Some(Err(error @ KeyError::Refused(FORGED, _))) => (Checked::NotRunning, String::from(error.describe())),
+        Some(Err(error)) => (Checked::Failed, String::from(error.describe())),
+    }
+}
+
+/// keyd's KernelSettle (second review), once boot.state is written.
+fn kernel_settle(slot: u8, running: &[u8; 32]) -> (Settled, String) {
+    match keyd(|keyring| keyring.kernel_settle(slot, running)) {
+        None => (Settled::Failed, String::from("not allowed keyring.kernels")),
+        Some(Ok(KernelUp::Checked)) => (Settled::Done, String::new()),
+        Some(Ok(KernelUp::Unmeasured)) => (Settled::Unmeasured, String::new()),
+        Some(Err(KeyError::Refused(NO_SUCH, _))) => (Settled::NotKept, String::new()),
+        Some(Err(KeyError::Refused(LOCKED, _))) => (Settled::Locked, String::new()),
+        Some(Err(error)) => (Settled::Failed, String::from(error.describe())),
     }
 }
 
 /// `kernels good SLOT`, init's at "up" (K132). keyd checks the slot's file
 /// against PCR 9 first (review: the command line's slot and the EFI
 /// system partition are not trusted), and nothing changes if it is not
-/// the kernel running. A try that came up becomes good; a try the loader
-/// gave up on (j102-kernel-1: `\kernel\tried` naming it) has its copy let
-/// go by keyd, and `tried` goes only once keyd says so; a kernel booted by
+/// the kernel running. A try that came up becomes good; then (second
+/// review: boot.state flushed first, so a crash before keyd acts leaves
+/// every TPM copy as it was) keyd settles the copies - the kernel
+/// before's, and a failed try's (`\kernel\tried` naming it), no longer
+/// unseal - and `tried` goes only once keyd says so. A kernel booted by
 /// name, or a try put up during this start, changes nothing.
 fn mark_good(slot: u8) -> Result<(), String> {
     let mut esp = esp()?;
@@ -469,53 +485,56 @@ fn mark_good(slot: u8) -> Result<(), String> {
         _ => {}
     }
     let running = measure(&mut esp, slot_path(slot)).map_err(|why| format!("kernel {}: {why} - nothing changed", slot_name(slot)))?;
-    let (said, why) = kernel_up(slot, &running);
-    match boot_state::after_keyd(start, slot, unrun, said) {
-        Then::Refuse => Err(format!("the slot on the command line, {}, is not the kernel running - nothing changed ({why})", slot_name(slot))),
-        Then::KeepTried => {
-            let failed = match start {
-                Start::FellBack(failed) => failed,
-                _ => state.other(),
-            };
+    let (checked, why) = kernel_up(slot, &running);
+    let Then::Write { state: next, remove_unrun, settle } = boot_state::after_check(start, slot, unrun, checked) else {
+        return Err(format!("the slot on the command line, {}, is not the kernel running - nothing changed ({why})", slot_name(slot)));
+    };
+    if let Some(next) = next {
+        write_state(&mut esp, next)?;
+    }
+    if remove_unrun {
+        let _ = esp.remove(UNRUN);
+    }
+    finish(esp)?;
+    let (settled, settle_why) = if settle { kernel_settle(slot, &running) } else { (Settled::NotAsked, String::new()) };
+    let tried_gone = boot_state::tried_goes(start, checked, settled);
+    if tried_gone {
+        let mut esp = crate::esp()?;
+        let _ = esp.remove(TRIED);
+        finish(esp)?;
+    }
+    match start {
+        Start::CameUp(_) => println!("[kernels] kernel {} came up: it is the good one now", slot_name(slot)),
+        Start::FellBack(failed) => {
             println!("[kernels] kernel {} was tried and did not come up: kernel {} stays the good one", slot_name(failed), slot_name(slot));
-            if said == Said::Locked {
-                println!("[kernels] the keyring is locked: keyd lets go of the TPM copy for kernel {}'s start once it is unlocked; \\kernel\\tried is kept until it has", slot_name(failed));
-                Ok(())
-            } else {
-                Err(format!(
-                    "the keyring's TPM copy for kernel {}'s start was not let go ({why}): \\kernel\\tried is kept, and the next start asks again",
-                    slot_name(failed)
-                ))
+            if settled == Settled::Done {
+                println!("[kernels] no TPM copy for kernel {}'s start unseals any more: it does not unlock the ring", slot_name(failed));
             }
         }
-        Then::Write { state: next, remove_tried, remove_unrun } => {
-            if let Some(next) = next {
-                write_state(&mut esp, next)?;
-            }
-            if remove_tried {
-                let _ = esp.remove(TRIED);
-            }
-            if remove_unrun {
-                let _ = esp.remove(UNRUN);
-            }
-            finish(esp)?;
-            match start {
-                Start::CameUp(_) => println!("[kernels] kernel {} came up: it is the good one now", slot_name(slot)),
-                Start::FellBack(failed) => {
-                    println!("[kernels] kernel {} was tried and did not come up: kernel {} stays the good one", slot_name(failed), slot_name(slot));
-                    if said == Said::Done {
-                        println!("[kernels] no TPM copy for kernel {}'s start is left: it does not unlock the ring", slot_name(failed));
-                    }
-                }
-                _ => println!("[kernels] kernel {}: good", slot_name(slot)),
-            }
-            match said {
-                Said::Locked => println!("[kernels] the keyring is locked: keyd brings its TPM copies in step with kernel {} once it is unlocked", slot_name(slot)),
-                Said::Failed => println!("[kernels] the keyring's TPM copies were not brought in step with kernel {} ({why})", slot_name(slot)),
-                _ => {}
-            }
+        _ => println!("[kernels] kernel {}: good", slot_name(slot)),
+    }
+    if checked == Checked::Unmeasured {
+        println!("[kernels] this start's PCR 9 is zero (nothing measured its kernel): keyd checked nothing, and changed no TPM copy");
+    }
+    if checked == Checked::Failed {
+        println!("[kernels] keyd could not check kernel {} ({why}): the TPM copies were not brought in step with it", slot_name(slot));
+    }
+    match settled {
+        Settled::Locked => println!("[kernels] the keyring is locked: keyd brings its TPM copies in step with kernel {} once it is unlocked", slot_name(slot)),
+        Settled::Failed => println!("[kernels] the keyring's TPM copies were not brought in step with kernel {} ({settle_why})", slot_name(slot)),
+        _ => {}
+    }
+    match start {
+        Start::FellBack(failed) if !tried_gone && checked != Checked::Unmeasured && settled != Settled::Locked => Err(format!(
+            "the keyring's TPM copy for kernel {}'s start was not let go ({}): \\kernel\\tried is kept, and the next start asks again",
+            slot_name(failed),
+            if settle_why.is_empty() { &why } else { &settle_why }
+        )),
+        Start::FellBack(failed) if !tried_gone => {
+            println!("[kernels] \\kernel\\tried is kept: the TPM copy for kernel {}'s start is not known to have ended", slot_name(failed));
             Ok(())
         }
+        _ => Ok(()),
     }
 }
 

@@ -791,5 +791,6 @@ keyring 11 TpmNext 39 kernel:bytes &answer
 keyring 11 KernelUp 40 slot:u8 kernel:bytes &answer
 keyring 11 KernelBack 41 slot:u8 kernel:bytes &answer
 keyring 11 TpmForgetNext 42 &answer
+keyring 11 KernelSettle 43 slot:u8 kernel:bytes &answer
 keyring 11 WaitUnlocked 24 name:text8 &answer
 keyring 11 Answer reply status:u8 data:bytes

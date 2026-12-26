@@ -103,31 +103,54 @@ fn kernels_good_acts_only_on_what_keyd_checked() {
     let fell_back = state("good=a try=- left=0").at_start(b'a', Some(b'b'));
     let good = state("good=a try=- left=0").at_start(b'a', None);
     let stale = state("good=a try=- left=0").at_start(b'a', Some(b'a'));
+    let b_good = Some(state("good=b try=- left=0"));
     // The slot named is not the kernel running (PCR 9): nothing at all,
     // whatever the files say.
     for start in [came_up, fell_back, good, stale] {
-        assert_eq!(after_keyd(start, b'b', None, Said::NotRunning), Then::Refuse);
+        assert_eq!(after_check(start, b'b', None, Checked::NotRunning), Then::Refuse);
+        assert!(!tried_goes(start, Checked::NotRunning, Settled::NotAsked));
     }
-    // The tried kernel came up: marked good whatever keyd could do - the
-    // A/B fact is the loader's (keyd finishes once unlocked).
-    for said in [Said::Done, Said::NotKept, Said::Locked, Said::Failed] {
-        assert_eq!(after_keyd(came_up, b'b', None, said), Then::Write { state: Some(state("good=b try=- left=0")), remove_tried: true, remove_unrun: false });
+    // The tried kernel came up: marked good whatever keyd could say - the
+    // A/B fact is the loader's; settled only after a check.
+    assert_eq!(after_check(came_up, b'b', None, Checked::Running), Then::Write { state: b_good, remove_unrun: false, settle: true });
+    for checked in [Checked::Unmeasured, Checked::NotKept, Checked::Failed] {
+        assert_eq!(after_check(came_up, b'b', None, checked), Then::Write { state: b_good, remove_unrun: false, settle: false }, "{checked:?}");
     }
-    assert_eq!(after_keyd(came_up, b'b', Some(b'b'), Said::Done), Then::Write { state: Some(state("good=b try=- left=0")), remove_tried: true, remove_unrun: true });
-    // A try that failed: `tried` goes only once keyd let go of the copy,
-    // or keeps none; otherwise it stays for the next start.
-    assert_eq!(after_keyd(fell_back, b'a', None, Said::Done), Then::Write { state: None, remove_tried: true, remove_unrun: false });
-    assert_eq!(after_keyd(fell_back, b'a', None, Said::NotKept), Then::Write { state: None, remove_tried: true, remove_unrun: false });
-    assert_eq!(after_keyd(fell_back, b'a', None, Said::Locked), Then::KeepTried);
-    assert_eq!(after_keyd(fell_back, b'a', None, Said::Failed), Then::KeepTried);
+    assert_eq!(after_check(came_up, b'b', Some(b'b'), Checked::Running), Then::Write { state: b_good, remove_unrun: true, settle: true });
+    assert_eq!(after_check(came_up, b'b', Some(b'b'), Checked::NotKept), Then::Write { state: b_good, remove_unrun: true, settle: false });
+    // Unmeasured (second review): unrun is not cleared on a word nothing
+    // checked, and tried is kept.
+    assert_eq!(after_check(came_up, b'b', Some(b'b'), Checked::Unmeasured), Then::Write { state: b_good, remove_unrun: false, settle: false });
+    assert!(tried_goes(came_up, Checked::Running, Settled::Locked), "tried names the kernel that came up");
+    assert!(tried_goes(came_up, Checked::NotKept, Settled::NotAsked));
+    assert!(!tried_goes(came_up, Checked::Unmeasured, Settled::NotAsked));
+    assert!(!tried_goes(came_up, Checked::Failed, Settled::NotAsked));
+    // A try that failed: `tried` goes only once keyd ended the copy, or
+    // keeps none; otherwise it stays for the next start.
+    assert_eq!(after_check(fell_back, b'a', None, Checked::Running), Then::Write { state: None, remove_unrun: false, settle: true });
+    assert!(tried_goes(fell_back, Checked::Running, Settled::Done));
+    assert!(tried_goes(fell_back, Checked::Running, Settled::NotKept));
+    assert!(tried_goes(fell_back, Checked::NotKept, Settled::NotAsked));
+    for settled in [Settled::Locked, Settled::Failed, Settled::Unmeasured, Settled::NotAsked] {
+        assert!(!tried_goes(fell_back, Checked::Running, settled), "{settled:?}");
+    }
+    for checked in [Checked::Unmeasured, Checked::Failed] {
+        assert!(!tried_goes(fell_back, checked, Settled::Done), "{checked:?}");
+        assert_eq!(after_check(fell_back, b'a', None, checked), Then::Write { state: None, remove_unrun: false, settle: false });
+    }
     // The failed kernel stays unrun.
-    assert_eq!(after_keyd(fell_back, b'a', Some(b'b'), Said::Done), Then::Write { state: None, remove_tried: true, remove_unrun: false });
+    assert_eq!(after_check(fell_back, b'a', Some(b'b'), Checked::Running), Then::Write { state: None, remove_unrun: false, settle: true });
     // A later good start of A after B's try failed: B is still unrun -
     // `unrun` goes only when the slot it names comes up.
-    assert_eq!(after_keyd(good, b'a', Some(b'b'), Said::Done), Then::Write { state: None, remove_tried: false, remove_unrun: false });
-    assert_eq!(after_keyd(good, b'a', Some(b'a'), Said::Done), Then::Write { state: None, remove_tried: false, remove_unrun: true });
-    // A good start: a stale `tried` goes.
-    assert_eq!(after_keyd(good, b'a', None, Said::Done), Then::Write { state: None, remove_tried: false, remove_unrun: false });
-    assert_eq!(after_keyd(stale, b'a', None, Said::Locked), Then::Write { state: None, remove_tried: true, remove_unrun: false });
-    assert_eq!(after_keyd(Start::Pending, b'a', Some(b'b'), Said::Done), Then::Write { state: None, remove_tried: false, remove_unrun: false });
+    assert_eq!(after_check(good, b'a', Some(b'b'), Checked::Running), Then::Write { state: None, remove_unrun: false, settle: true });
+    assert_eq!(after_check(good, b'a', Some(b'a'), Checked::Running), Then::Write { state: None, remove_unrun: true, settle: true });
+    // A good start: a stale `tried` goes, once checked.
+    assert!(!tried_goes(good, Checked::Running, Settled::Done));
+    assert!(tried_goes(stale, Checked::Running, Settled::Locked));
+    assert!(!tried_goes(stale, Checked::Unmeasured, Settled::NotAsked));
+    // Pending and by name: nothing, keyd not asked.
+    assert_eq!(after_check(Start::Pending, b'a', Some(b'a'), Checked::Running), Then::Write { state: None, remove_unrun: false, settle: false });
+    assert_eq!(after_check(Start::Neither, b'b', Some(b'b'), Checked::Running), Then::Write { state: None, remove_unrun: false, settle: false });
+    assert!(!tried_goes(Start::Pending, Checked::Running, Settled::Done));
+    assert!(!tried_goes(Start::Neither, Checked::Running, Settled::Done));
 }

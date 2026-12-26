@@ -115,7 +115,7 @@ fn main() -> i64 {
     // What "tpm.check" must not do.
     let extend9 = tpm.pcr_extend(9, &[0x5A; 32]);
     let clear = tpm.transport.exchange(&CLEAR).map_err(tpm2::Error::Transport);
-    let seal = tpm.seal(b"not for tpm.check", &[16]);
+    let seal = tpm.seal(b"not for tpm.check", &[16], None);
     let mut all = true;
     for (what, refused_here) in [("extending PCR 9", refused(&extend9)), ("TPM2_Clear", refused(&clear)), ("sealing", refused(&seal))] {
         if refused_here {

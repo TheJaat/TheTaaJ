@@ -199,7 +199,7 @@ fn the_ring<S: Suite>() {
     // The first unlock makes the ring.
     assert_eq!(ring.unlock::<S>(b"correct horse", &mut disk, &mut random), Ok(Unlocked::Made));
     assert!(ring.is_unlocked());
-    assert_eq!(disk.files[RING_FILE].len(), RING2_LENGTH, "a new ring is version 2");
+    assert_eq!(disk.files[RING_FILE].len(), RING3_LENGTH, "a new ring is version 3");
     let made = ring.make_kept::<S>("disk", Kind::Derive, &mut disk, &mut random).unwrap();
     let signer = ring.make_kept::<S>("signer", Kind::Sign, &mut disk, &mut random).unwrap();
     assert_eq!(ring.make_kept::<S>("disk", Kind::Seal, &mut disk, &mut random).map(|_| ()), Err(Error::Exists));
@@ -348,10 +348,10 @@ fn version_1_ring(passphrase: &[u8], disk: &mut Disk, random: &mut Counter) -> R
 }
 
 /// The rings made before users-4 still open, keep their keys, and a new
-/// passphrase makes one a version 2 ring with the same master key - its
+/// passphrase makes one a version 3 ring with the same master key - its
 /// kept keys open as before, the old passphrase no longer does.
 #[test]
-fn a_version_1_ring_opens_and_rewrapping_makes_it_version_2() {
+fn a_version_1_ring_opens_and_rewrapping_makes_it_version_3() {
     let mut disk = Disk::default();
     let mut random = Counter(21);
     version_1_ring(b"old pass", &mut disk, &mut random);
@@ -361,9 +361,12 @@ fn a_version_1_ring_opens_and_rewrapping_makes_it_version_2() {
     let kept = ring.make_kept::<Ours>("k", Kind::Seal, &mut disk, &mut random).unwrap();
     let hibernate = ring.hibernate_key::<Ours>(&[3; HIBERNATE_SALT]).unwrap();
 
+    // A version 1 ring is not made version 3 by an unlock: its master key
+    // is the passphrase's, and it has its check already.
+    assert_eq!(disk.files[RING_FILE][8], 1);
     ring.rewrap::<Ours>(b"new pass", &mut disk, &mut random).unwrap();
-    assert_eq!(disk.files[RING_FILE].len(), RING2_LENGTH);
-    assert_eq!(disk.files[RING_FILE][8], 2);
+    assert_eq!(disk.files[RING_FILE].len(), RING3_LENGTH);
+    assert_eq!(disk.files[RING_FILE][8], 3);
     let mut again = Ring::new();
     assert_eq!(again.unlock::<Ours>(b"old pass", &mut disk, &mut random), Err(Error::Forged));
     assert_eq!(again.unlock::<Ours>(b"new pass", &mut disk, &mut random), Ok(Unlocked::Opened));
@@ -1015,6 +1018,13 @@ fn a_disk_error_under_the_kept_keys_is_not_taken_for_a_planted_copy() {
     ring.make_kept::<Ours>("disk", Kind::Seal, &mut disk, &mut random).unwrap();
     ring.keep_tpm_copy::<Ours>(&key(0x71), &[0x3C; 300], &mut disk, &mut random).unwrap();
     let copy = ring.tpm_copy(&mut disk).unwrap().unwrap();
+    // A version 3 ring's check tells the copy as the ring's: the kept
+    // keys are not read at all.
+    let mut checked = Ring::new();
+    checked.unlock_by_tpm::<Ours>(&key(0x71), &copy, &mut KeysUnreadable(&mut disk)).unwrap();
+    // A version 2 ring (no check: as before j102-kernel-1's second
+    // review) is told by its first kept key.
+    as_version_2(&mut disk);
     let mut later = Ring::new();
     assert_eq!(later.unlock_by_tpm::<Ours>(&key(0x71), &copy, &mut KeysUnreadable(&mut disk)), Err(Error::Storage));
     assert!(!later.is_unlocked());
@@ -1024,10 +1034,20 @@ fn a_disk_error_under_the_kept_keys_is_not_taken_for_a_planted_copy() {
     later.unlock_by_tpm::<Ours>(&key(0x71), &copy, &mut disk).unwrap();
 }
 
-/// A ring with no kept keys is unlocked by its copy with nothing to try
-/// the master key on - the limit k182-3's journal writes down - and the
-/// master key is still the ring's: a key made after opens under a
-/// passphrase unlock.
+/// A ring's file made version 2 again, as before j102-kernel-1's second
+/// review: its check taken away.
+fn as_version_2(disk: &mut Disk) {
+    let mut file = disk.files[RING_FILE].clone();
+    assert_eq!(file[8], 3);
+    file[8] = 2;
+    file.truncate(RING2_LENGTH);
+    disk.files.insert(RING_FILE.to_string(), file);
+}
+
+/// A ring with no kept keys (second review: the limit k182-3's journal
+/// wrote down is gone) - its version 3 file's check tells its master key
+/// - is unlocked by its copy, and the master key is still the ring's: a
+/// key made after opens under a passphrase unlock.
 #[test]
 fn a_ring_with_no_kept_keys_is_unlocked_by_its_copy_alone() {
     let mut disk = Disk::default();
@@ -1044,6 +1064,71 @@ fn a_ring_with_no_kept_keys_is_unlocked_by_its_copy_alone() {
     assert_eq!(by_passphrase.open_kept::<Ours>("after", &mut disk).unwrap().1.bytes(), made.bytes());
     // Locked, a copy is not asked whether it matches.
     assert_eq!(Ring::new().tpm_copy_matches::<Ours>(&key(0x71), &copy, &mut disk), Err(Error::Locked));
+}
+
+/// j102-kernel-1, second review: a copy someone wrote - their own master
+/// key wrapped under a key the TPM gives them - for a ring with no kept
+/// key was taken for the ring's (nothing to try it on). The version 3
+/// file's check refuses it; a version 2 ring with no kept key refuses
+/// every copy (nothing tells) until its next passphrase unlock, which
+/// makes it version 3; the check broken is made anew by that unlock.
+#[test]
+fn a_planted_copy_is_refused_by_the_rings_check_with_no_kept_key() {
+    let mut disk = Disk::default();
+    let mut random = Counter(960);
+    let mut ring = Ring::new();
+    ring.unlock::<Ours>(b"pass", &mut disk, &mut random).unwrap();
+    ring.keep_tpm_copy::<Ours>(&key(0x71), &[0x3C; 300], &mut disk, &mut random).unwrap();
+    let genuine = ring.tpm_copy(&mut disk).unwrap().unwrap();
+    // Theirs: a ring of their own (another disk), its copy put here.
+    let mut their_disk = Disk::default();
+    let mut theirs = Ring::new();
+    theirs.unlock::<Ours>(b"mine", &mut their_disk, &mut random).unwrap();
+    theirs.keep_tpm_copy::<Ours>(&key(0x72), &[0x3C; 300], &mut their_disk, &mut random).unwrap();
+    let planted = theirs.tpm_copy(&mut their_disk).unwrap().unwrap();
+    let mut later = Ring::new();
+    assert_eq!(later.unlock_by_tpm::<Ours>(&key(0x72), &planted, &mut disk), Err(Error::Forged));
+    assert!(!later.is_unlocked());
+    assert_eq!(ring.tpm_copy_matches::<Ours>(&key(0x72), &planted, &mut disk), Ok(false));
+    later.unlock_by_tpm::<Ours>(&key(0x71), &genuine, &mut disk).unwrap();
+    // Their kept key planted too, under their master, named to come
+    // first: a version 3 ring's check still refuses their copy (a kept
+    // key's file proves nothing - /var/keys is theirs to write).
+    theirs.make_kept::<Ours>("aaa", Kind::Seal, &mut their_disk, &mut random).unwrap();
+    let their_key = alloc::format!("{DIRECTORY}/aaa.key");
+    disk.files.insert(their_key.clone(), their_disk.files[&their_key].clone());
+    assert_eq!(Ring::new().unlock_by_tpm::<Ours>(&key(0x72), &planted, &mut disk), Err(Error::Forged), "planted with a kept key of theirs");
+    disk.files.remove(&their_key);
+    // A version 2 ring with no kept key: nothing tells, so nothing is taken.
+    as_version_2(&mut disk);
+    let mut v2 = Ring::new();
+    assert_eq!(v2.unlock_by_tpm::<Ours>(&key(0x72), &planted, &mut disk), Err(Error::Forged));
+    assert_eq!(v2.unlock_by_tpm::<Ours>(&key(0x71), &genuine, &mut disk), Err(Error::Forged), "not even the ring's own, until the passphrase");
+    // The passphrase's unlock makes it version 3, the same master key.
+    v2.unlock::<Ours>(b"pass", &mut disk, &mut random).unwrap();
+    assert_eq!(disk.files[RING_FILE][8], 3);
+    assert_eq!(disk.files[RING_FILE].len(), RING3_LENGTH);
+    let mut after = Ring::new();
+    after.unlock_by_tpm::<Ours>(&key(0x71), &genuine, &mut disk).unwrap();
+    assert_eq!(Ring::new().unlock_by_tpm::<Ours>(&key(0x72), &planted, &mut disk), Err(Error::Forged));
+    // Its check broken: copies refused; the passphrase writes a new one.
+    let mut broken = disk.files[RING_FILE].clone();
+    let last = broken.len() - 1;
+    broken[last] ^= 1;
+    disk.files.insert(RING_FILE.to_string(), broken);
+    assert_eq!(Ring::new().unlock_by_tpm::<Ours>(&key(0x71), &genuine, &mut disk), Err(Error::Forged));
+    Ring::new().unlock::<Ours>(b"pass", &mut disk, &mut random).unwrap();
+    Ring::new().unlock_by_tpm::<Ours>(&key(0x71), &genuine, &mut disk).unwrap();
+    // The check opens under no other ring's directory: a user's ring's
+    // file put in the system's place is no system ring's check.
+    let mut user = Ring::of_user(1000);
+    user.unlock::<Ours>(b"pass", &mut disk, &mut random).unwrap();
+    let user_file = disk.files[&alloc::format!("{}/ring", user_directory(1000))].clone();
+    assert_eq!(RingFile::decode(&user_file).unwrap().checks::<Ours>(user.master().unwrap(), DIRECTORY), Some(false));
+    assert_eq!(RingFile::decode(&user_file).unwrap().checks::<Ours>(user.master().unwrap(), &user_directory(1000)), Some(true));
+    // No ring file at all: damaged, not taken.
+    disk.files.remove(RING_FILE);
+    assert_eq!(Ring::new().unlock_by_tpm::<Ours>(&key(0x71), &genuine, &mut disk), Err(Error::Damaged));
 }
 
 #[test]
@@ -1284,6 +1369,9 @@ fn a_key_had_on_keyring_bluetooth_seals_and_unseals_alone() {
     assert!(bluetooth_key_refuses(&[]).is_some());
 }
 
+/// What the record is bound to in these tests.
+const BOUND: KernelsBound = KernelsBound { epoch: 7, volume: [5; VOLUME_ID] };
+
 /// The kernels that came up (j102-kernel-1, review): kept under the master
 /// key, per slot, and what `kernels back` is checked against.
 #[test]
@@ -1294,78 +1382,100 @@ fn the_kernels_that_came_up_are_recorded_per_slot_under_the_master_key() {
     let a = <Ours as Suite>::sha256(b"kernel A");
     let b = <Ours as Suite>::sha256(b"kernel B");
     // Locked: neither read nor written.
-    assert_eq!(ring.record_kernel::<Ours>(b'a', &a, &mut disk, &mut random), Err(Error::Locked));
+    assert_eq!(ring.record_kernel::<Ours>(b'a', &a, &BOUND, &mut disk, &mut random), Err(Error::Locked));
     assert_eq!(ring.unlock::<Ours>(b"pass", &mut disk, &mut random), Ok(Unlocked::Made));
     let kept = ring.make_kept::<Ours>("disk", Kind::Seal, &mut disk, &mut random).unwrap();
-    assert_eq!(ring.kernel_recorded::<Ours>(b'a', &mut disk), Ok(None));
-    assert_eq!(ring.record_kernel::<Ours>(b'a', &a, &mut disk, &mut random), Ok(true));
+    assert_eq!(ring.kernel_recorded::<Ours>(b'a', &BOUND, &mut disk), Ok(None));
+    assert_eq!(ring.record_kernel::<Ours>(b'a', &a, &BOUND, &mut disk, &mut random), Ok(true));
     // The same again: nothing written.
-    assert_eq!(ring.record_kernel::<Ours>(b'a', &a, &mut disk, &mut random), Ok(false));
-    assert_eq!(ring.record_kernel::<Ours>(b'b', &b, &mut disk, &mut random), Ok(true));
-    assert_eq!(ring.kernel_recorded::<Ours>(b'a', &mut disk), Ok(Some(a)));
-    assert_eq!(ring.kernel_recorded::<Ours>(b'b', &mut disk), Ok(Some(b)));
+    assert_eq!(ring.record_kernel::<Ours>(b'a', &a, &BOUND, &mut disk, &mut random), Ok(false));
+    assert_eq!(ring.record_kernel::<Ours>(b'b', &b, &BOUND, &mut disk, &mut random), Ok(true));
+    assert_eq!(ring.kernel_recorded::<Ours>(b'a', &BOUND, &mut disk), Ok(Some(a)));
+    assert_eq!(ring.kernel_recorded::<Ours>(b'b', &BOUND, &mut disk), Ok(Some(b)));
     // A new kernel in B, come up: A's record kept.
     let b2 = <Ours as Suite>::sha256(b"kernel B, updated");
-    assert_eq!(ring.record_kernel::<Ours>(b'b', &b2, &mut disk, &mut random), Ok(true));
-    assert_eq!(ring.kernel_recorded::<Ours>(b'a', &mut disk), Ok(Some(a)));
-    assert_eq!(ring.kernel_recorded::<Ours>(b'b', &mut disk), Ok(Some(b2)));
+    assert_eq!(ring.record_kernel::<Ours>(b'b', &b2, &BOUND, &mut disk, &mut random), Ok(true));
+    assert_eq!(ring.kernel_recorded::<Ours>(b'a', &BOUND, &mut disk), Ok(Some(a)));
+    assert_eq!(ring.kernel_recorded::<Ours>(b'b', &BOUND, &mut disk), Ok(Some(b2)));
     // Slots are a and b; a zero hash is no kernel's.
-    assert_eq!(ring.kernel_recorded::<Ours>(b'c', &mut disk), Err(Error::BadName));
-    assert_eq!(ring.record_kernel::<Ours>(b'c', &a, &mut disk, &mut random), Err(Error::BadName));
-    assert_eq!(ring.record_kernel::<Ours>(b'a', &[0; 32], &mut disk, &mut random), Err(Error::Length));
+    assert_eq!(ring.kernel_recorded::<Ours>(b'c', &BOUND, &mut disk), Err(Error::BadName));
+    assert_eq!(ring.record_kernel::<Ours>(b'c', &a, &BOUND, &mut disk, &mut random), Err(Error::BadName));
+    assert_eq!(ring.record_kernel::<Ours>(b'a', &[0; 32], &BOUND, &mut disk, &mut random), Err(Error::Length));
     // Nothing in the file reads as either hash: sealed, not merely kept.
     let file = disk.files[KERNELS_FILE].clone();
     assert!(!file.windows(32).any(|w| w == a || w == b2));
     // Read again after a lock and an unlock: the same.
     ring.lock();
-    assert_eq!(ring.kernel_recorded::<Ours>(b'a', &mut disk), Err(Error::Locked));
+    assert_eq!(ring.kernel_recorded::<Ours>(b'a', &BOUND, &mut disk), Err(Error::Locked));
     ring.unlock::<Ours>(b"pass", &mut disk, &mut random).unwrap();
-    assert_eq!(ring.kernel_recorded::<Ours>(b'b', &mut disk), Ok(Some(b2)));
+    assert_eq!(ring.kernel_recorded::<Ours>(b'b', &BOUND, &mut disk), Ok(Some(b2)));
     // A byte changed: damaged, and a record written over it starts anew.
     let mut changed = file.clone();
     changed[20] ^= 1;
     disk.files.insert(KERNELS_FILE.to_string(), changed);
-    assert_eq!(ring.kernel_recorded::<Ours>(b'a', &mut disk), Err(Error::Damaged));
-    assert_eq!(ring.record_kernel::<Ours>(b'b', &b2, &mut disk, &mut random), Ok(true));
-    assert_eq!(ring.kernel_recorded::<Ours>(b'a', &mut disk), Ok(None));
-    assert_eq!(ring.kernel_recorded::<Ours>(b'b', &mut disk), Ok(Some(b2)));
+    assert_eq!(ring.kernel_recorded::<Ours>(b'a', &BOUND, &mut disk), Err(Error::Damaged));
+    assert_eq!(ring.record_kernel::<Ours>(b'b', &b2, &BOUND, &mut disk, &mut random), Ok(true));
+    assert_eq!(ring.kernel_recorded::<Ours>(b'a', &BOUND, &mut disk), Ok(None));
+    assert_eq!(ring.kernel_recorded::<Ours>(b'b', &BOUND, &mut disk), Ok(Some(b2)));
     // Cut short, or another file's magic: damaged.
     disk.files.insert(KERNELS_FILE.to_string(), file[..file.len() - 1].to_vec());
-    assert_eq!(ring.kernel_recorded::<Ours>(b'a', &mut disk), Err(Error::Damaged));
+    assert_eq!(ring.kernel_recorded::<Ours>(b'a', &BOUND, &mut disk), Err(Error::Damaged));
     let mut magic = file.clone();
     magic[0] = b'X';
     disk.files.insert(KERNELS_FILE.to_string(), magic);
-    assert_eq!(ring.kernel_recorded::<Ours>(b'a', &mut disk), Err(Error::Damaged));
+    assert_eq!(ring.kernel_recorded::<Ours>(b'a', &BOUND, &mut disk), Err(Error::Damaged));
     // Another ring's record (another master key) opens nothing here.
     let mut other_disk = Disk::default();
     let mut other = Ring::new();
     other.unlock::<Ours>(b"other", &mut other_disk, &mut random).unwrap();
-    other.record_kernel::<Ours>(b'a', &a, &mut other_disk, &mut random).unwrap();
+    other.record_kernel::<Ours>(b'a', &a, &BOUND, &mut other_disk, &mut random).unwrap();
     disk.files.insert(KERNELS_FILE.to_string(), other_disk.files[KERNELS_FILE].clone());
-    assert_eq!(ring.kernel_recorded::<Ours>(b'a', &mut disk), Err(Error::Damaged));
+    assert_eq!(ring.kernel_recorded::<Ours>(b'a', &BOUND, &mut disk), Err(Error::Damaged));
     // Nor does a kept key's file, sealed under the same master key.
     let mut key_file = disk.files["var/keys/disk.key"].clone();
-    key_file[..8].copy_from_slice(b"TAAJKRN1");
+    key_file[..8].copy_from_slice(b"TAAJKRN2");
     disk.files.insert(KERNELS_FILE.to_string(), key_file);
-    assert_eq!(ring.kernel_recorded::<Ours>(b'a', &mut disk), Err(Error::Damaged));
+    assert_eq!(ring.kernel_recorded::<Ours>(b'a', &BOUND, &mut disk), Err(Error::Damaged));
+    // Second review: bound to the epoch and the volume - a record from
+    // before the epoch moved, or from another volume, opens as none;
+    // carried to the new epoch, it opens there and no longer at the old.
+    ring.record_kernel::<Ours>(b'a', &a, &BOUND, &mut disk, &mut random).unwrap();
+    let later = KernelsBound { epoch: BOUND.epoch + 1, ..BOUND };
+    let elsewhere = KernelsBound { volume: [9; VOLUME_ID], ..BOUND };
+    assert_eq!(ring.kernel_recorded::<Ours>(b'a', &later, &mut disk), Err(Error::Damaged));
+    assert_eq!(ring.kernel_recorded::<Ours>(b'a', &elsewhere, &mut disk), Err(Error::Damaged));
+    assert_eq!(ring.rebind_kernels::<Ours>(&BOUND, &later, &mut disk, &mut random), Ok(true));
+    assert_eq!(ring.kernel_recorded::<Ours>(b'a', &later, &mut disk), Ok(Some(a)));
+    assert_eq!(ring.kernel_recorded::<Ours>(b'a', &BOUND, &mut disk), Err(Error::Damaged), "the old epoch's record is gone");
+    // Carried from an epoch it was not sealed for: removed, not kept.
+    assert_eq!(ring.rebind_kernels::<Ours>(&BOUND, &later, &mut disk, &mut random), Ok(false));
+    assert!(!disk.files.contains_key(KERNELS_FILE));
+    assert_eq!(ring.rebind_kernels::<Ours>(&BOUND, &later, &mut disk, &mut random), Ok(false), "none: nothing to carry");
+    assert_eq!(ring.rebind_kernels::<Ours>(&later, &later, &mut disk, &mut random), Ok(true), "the same binding: nothing to do");
     drop(kept);
     // A user's ring keeps none.
     let mut user = Ring::of_user(1000);
     user.unlock::<Ours>(b"user", &mut disk, &mut random).unwrap();
-    assert_eq!(user.record_kernel::<Ours>(b'a', &a, &mut disk, &mut random), Err(Error::WrongKind));
-    assert_eq!(user.kernel_recorded::<Ours>(b'a', &mut disk), Err(Error::WrongKind));
+    assert_eq!(user.record_kernel::<Ours>(b'a', &a, &BOUND, &mut disk, &mut random), Err(Error::WrongKind));
+    assert_eq!(user.kernel_recorded::<Ours>(b'a', &BOUND, &mut disk), Err(Error::WrongKind));
 }
 
 #[test]
-fn the_next_starts_copy_goes_only_once_the_first_copy_unseals() {
-    // j102-kernel-1, review: the first copy unsealed or sealed again at
-    // this start - remove at once, locked or not.
-    assert_eq!(next_forget(true, true), NextForget::Now);
-    assert_eq!(next_forget(true, false), NextForget::Now);
-    // Not known to unseal (the ring was unlocked by the next copy, or the
-    // passphrase with no TPM answering): sealed again first.
-    assert_eq!(next_forget(false, true), NextForget::SealFirst);
-    // Locked, and not known: the next copy may be the only one that
-    // unlocks this kernel. Left until an unlock.
-    assert_eq!(next_forget(false, false), NextForget::Wait);
+fn the_copies_are_settled_by_sealing_anew_and_only_while_unlocked() {
+    // j102-kernel-1, second review: the first copy unsealed at this
+    // start, nothing for the next start, nothing owed - nothing to end.
+    assert_eq!(settle(true, false, false, true), Settle::Nothing);
+    assert_eq!(settle(true, false, false, false), Settle::Nothing);
+    // Anything else ends by sealing anew - a file removed ends nothing if
+    // it was copied - which needs the ring.
+    for (first, next, owed) in [(false, false, false), (false, true, false), (true, true, false), (true, false, true), (false, true, true)] {
+        assert_eq!(settle(first, next, owed, true), Settle::Reseal, "{first} {next} {owed}");
+    }
+    // Locked: owed. The next start's file goes now only if the first
+    // copy unseals at this start - else it may be the only one that
+    // unlocks this kernel.
+    assert_eq!(settle(true, true, false, false), Settle::Wait { forget_next: true });
+    assert_eq!(settle(false, true, false, false), Settle::Wait { forget_next: false });
+    assert_eq!(settle(false, false, false, false), Settle::Wait { forget_next: false });
+    assert_eq!(settle(true, false, true, false), Settle::Wait { forget_next: false });
 }

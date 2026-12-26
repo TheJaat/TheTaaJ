@@ -48,7 +48,7 @@ fn responses_are_checked() {
 
 #[test]
 fn a_sealed_secret_goes_to_bytes_and_back() {
-    let sealed = Sealed { pcrs: vec![0, 7, 9], private: vec![1; 50], public: vec![2; 60] };
+    let sealed = Sealed { pcrs: vec![0, 7, 9], epoch: None, private: vec![1; 50], public: vec![2; 60] };
     let bytes = sealed.to_bytes();
     assert_eq!(Sealed::from_bytes(&bytes).unwrap(), sealed);
     for cut in 0..bytes.len() {
@@ -191,7 +191,7 @@ fn sealed_to_the_pcrs_it_unseals_until_one_changes() {
     let random = tpm.random(32).unwrap();
     assert_eq!(random.len(), 32);
     let secret = b"the key that wraps the keyring's keys, 32 bytes".to_vec();
-    let sealed = tpm.seal(&secret, &PCRS).unwrap();
+    let sealed = tpm.seal(&secret, &PCRS, None).unwrap();
     assert!(!sealed.private.windows(secret.len()).any(|w| w == &secret[..]), "the private part is encrypted");
     assert_eq!(tpm.unseal(&sealed).unwrap(), secret);
     // Kept as bytes and read back: the same.
@@ -202,11 +202,11 @@ fn sealed_to_the_pcrs_it_unseals_until_one_changes() {
     assert_eq!(tpm.unseal(&sealed), Err(Error::Tpm(RC_POLICY_FAIL)));
     assert!(tpm.unseal(&sealed).unwrap_err().describe().contains("PCRs"));
     // A PCR not in the selection changing does not matter: sealed anew.
-    let sealed = tpm.seal(&secret, &PCRS).unwrap();
+    let sealed = tpm.seal(&secret, &PCRS, None).unwrap();
     tpm.pcr_extend(23, &[2; 32]).unwrap();
     assert_eq!(tpm.unseal(&sealed).unwrap(), secret);
     // Too long a secret.
-    assert!(matches!(tpm.seal(&[0; 129], &PCRS), Err(Error::Argument(_))));
+    assert!(matches!(tpm.seal(&[0; 129], &PCRS, None), Err(Error::Argument(_))));
     // Nothing left loaded: every handle flushed (a TPM holds only 3).
     for _ in 0..5 {
         assert_eq!(tpm.unseal(&sealed).unwrap(), secret);
@@ -219,7 +219,7 @@ fn a_sealed_secret_survives_a_restart_and_is_refused_by_another_tpm() {
     let sealed = {
         let mut tpm = first.tpm();
         tpm.startup().unwrap();
-        tpm.seal(b"kept across boots", &[0, 7]).unwrap()
+        tpm.seal(b"kept across boots", &[0, 7], None).unwrap()
     };
     // The same TPM after a restart (its state on disk): the storage key
     // is made again from the same seed, and the PCRs are reset.
@@ -267,8 +267,8 @@ fn sealed_to_the_pcrs_predicted_it_unseals_after_the_measurement() {
     let kernel = crypto::sha2::sha256(b"the next kernel's bytes");
     let mut next = now.clone();
     next[2] = extended(&now[2], &kernel);
-    let current = tpm.seal(&secret, &pcrs).unwrap();
-    let predicted = tpm.seal_to(&secret, &pcrs, &next).unwrap();
+    let current = tpm.seal(&secret, &pcrs, None).unwrap();
+    let predicted = tpm.seal_to(&secret, &pcrs, &next, None).unwrap();
     assert_eq!(predicted.pcrs, [0, 7, 16]);
     assert_eq!(tpm.unseal(&current).unwrap(), secret);
     assert_eq!(tpm.unseal(&predicted), Err(Error::Tpm(RC_POLICY_FAIL)), "not before the measurement");
@@ -278,8 +278,8 @@ fn sealed_to_the_pcrs_predicted_it_unseals_after_the_measurement() {
     // Values given in another order than the PCRs': the selection is
     // sorted, and the values must be given sorted too - a count that
     // does not match is refused.
-    assert!(matches!(tpm.seal_to(&secret, &pcrs, &next[..2]), Err(Error::Argument(_))));
-    assert!(matches!(tpm.seal_to(&[0; 129], &pcrs, &next), Err(Error::Argument(_))));
+    assert!(matches!(tpm.seal_to(&secret, &pcrs, &next[..2], None), Err(Error::Argument(_))));
+    assert!(matches!(tpm.seal_to(&[0; 129], &pcrs, &next, None), Err(Error::Argument(_))));
 }
 
 #[test]
@@ -338,4 +338,167 @@ fn the_kernel_running_is_told_by_pcr_9_alone() {
     let mut one_bit = now;
     one_bit[31] ^= 0x80;
     assert_eq!(running_kernel(&one_bit, &running), Running::IsNot);
+}
+
+#[test]
+fn a_sealed_secret_with_an_epoch_goes_to_bytes_and_back() {
+    // j102-kernel-1, second review: "TPME", the epoch after the PCRs.
+    let sealed = Sealed { pcrs: vec![0, 4, 7, 9], epoch: Some(0x0102_0304_0506_0708), private: vec![1; 50], public: vec![2; 60] };
+    let bytes = sealed.to_bytes();
+    assert_eq!(&bytes[..4], b"TPME");
+    assert_eq!(&bytes[9..17], &[1, 2, 3, 4, 5, 6, 7, 8]);
+    assert_eq!(Sealed::from_bytes(&bytes).unwrap(), sealed);
+    for cut in 0..bytes.len() {
+        assert!(Sealed::from_bytes(&bytes[..cut]).is_err(), "cut at {cut}");
+    }
+    // The epoch taken away by changing the magic: the rest no longer
+    // parses as an old one (its private part's length is read from the
+    // epoch's bytes) - and an old one is never read as having an epoch.
+    let mut old = bytes.clone();
+    old[..4].copy_from_slice(b"TPMS");
+    assert!(Sealed::from_bytes(&old).is_err());
+    let plain = Sealed { epoch: None, ..sealed.clone() }.to_bytes();
+    assert_eq!(&plain[..4], b"TPMS");
+    assert_eq!(Sealed::from_bytes(&plain).unwrap().epoch, None);
+}
+
+/// j102-kernel-1, second review: the epoch counter - defined, read,
+/// incremented - and a copy bound to it: it unseals while the counter is
+/// at most its epoch, and never again once the counter passed it, the
+/// PCRs as they were. The policy computed here is the TPM's.
+#[test]
+fn a_copy_sealed_for_an_epoch_stops_unsealing_once_the_counter_passes_it() {
+    let Some(swtpm) = swtpm("epoch") else { return };
+    let mut tpm = swtpm.tpm();
+    tpm.startup().unwrap();
+    assert_eq!(tpm.epoch().unwrap(), None, "no counter on a new TPM");
+    let first = tpm.epoch_make().unwrap();
+    assert_eq!(tpm.epoch().unwrap(), Some(first));
+    assert_eq!(tpm.epoch_make().unwrap(), first, "made once: the same counter after");
+    // The policy computed here, with PolicyNV, is the TPM's.
+    let values = tpm.pcr_read(&PCRS).unwrap();
+    assert_eq!(tpm.trial_policy_with(&PCRS, Some(first + 1)).unwrap(), policy_digest(&PCRS, &values, Some(first + 1)).unwrap());
+    assert_ne!(policy_digest(&PCRS, &values, Some(first + 1)).unwrap(), policy_digest(&PCRS, &values, Some(first)).unwrap());
+    assert_eq!(policy_digest(&PCRS, &values, None).unwrap(), policy_pcr_digest(&PCRS, &values).unwrap());
+    let secret = b"the keyring's wrapping key".to_vec();
+    // keyd's order: the new copy for epoch+1 first, then the increment.
+    let old = tpm.seal(&secret, &PCRS, Some(first)).unwrap();
+    let new = tpm.seal(&secret, &PCRS, Some(first + 1)).unwrap();
+    let kept = Sealed::from_bytes(&new.to_bytes()).unwrap();
+    assert_eq!(tpm.unseal(&old).unwrap(), secret, "the counter is at the old copy's epoch");
+    assert_eq!(tpm.unseal(&kept).unwrap(), secret, "the new copy unseals before the increment (a crash there loses nothing)");
+    assert_eq!(tpm.epoch_bump().unwrap(), first + 1);
+    assert_eq!(tpm.unseal(&new).unwrap(), secret, "and after it");
+    assert!(matches!(tpm.unseal(&old), Err(Error::Tpm(_))), "the copy sealed before is refused, PCRs unchanged");
+    // A copy without an epoch: PCRs alone, the counter does not matter.
+    let plain = tpm.seal(&secret, &PCRS, None).unwrap();
+    tpm.epoch_bump().unwrap();
+    assert_eq!(tpm.unseal(&plain).unwrap(), secret);
+    assert!(matches!(tpm.unseal(&new), Err(Error::Tpm(_))));
+    // The PCRs still count with an epoch.
+    let bound = tpm.seal(&secret, &PCRS, Some(first + 2)).unwrap();
+    assert_eq!(tpm.unseal(&bound).unwrap(), secret);
+    tpm.pcr_extend(16, &[3; 32]).unwrap();
+    assert!(matches!(tpm.unseal(&bound), Err(Error::Tpm(_))));
+    // Nothing left loaded after the refusals.
+    let bound = tpm.seal(&secret, &PCRS, Some(first + 2)).unwrap();
+    for _ in 0..5 {
+        assert_eq!(tpm.unseal(&bound).unwrap(), secret);
+    }
+}
+
+/// The counter never goes back: undefined (the owner's authorization is
+/// empty on swtpm, as on most PCs) and defined again with the same
+/// public area - the same Name - it starts above every value it held, so
+/// a copy sealed before still never unseals.
+#[test]
+fn the_epoch_counter_defined_again_does_not_go_back() {
+    let Some(swtpm) = swtpm("epoch-again") else { return };
+    let mut tpm = swtpm.tpm();
+    tpm.startup().unwrap();
+    let first = tpm.epoch_make().unwrap();
+    let secret = b"sealed before".to_vec();
+    let old = tpm.seal(&secret, &PCRS, Some(first)).unwrap();
+    for _ in 0..3 {
+        tpm.epoch_bump().unwrap();
+    }
+    let high = tpm.epoch().unwrap().unwrap();
+    // TPM2_NV_UndefineSpace under the owner (tpmd never carries it: the
+    // test plays someone booting another system on the machine).
+    let mut c = Command::new(0x122, true);
+    c.u32(RH_OWNER).u32(EPOCH_INDEX).auth(RS_PW);
+    parse(&tpm.run(c).unwrap(), true, 0).unwrap();
+    assert_eq!(tpm.epoch().unwrap(), None);
+    let again = tpm.epoch_make().unwrap();
+    assert!(again >= high, "defined again at {again}, below {high}");
+    assert!(matches!(tpm.unseal(&old), Err(Error::Tpm(_))));
+    // Someone else's index at keyd's handle (an ordinary one they could
+    // write): keyd's epoch() refuses it, and a copy bound to keyd's Name
+    // does not unseal with it.
+    let new = tpm.seal(&secret, &PCRS, Some(again + 1)).unwrap();
+    let mut c = Command::new(0x122, true);
+    c.u32(RH_OWNER).u32(EPOCH_INDEX).auth(RS_PW);
+    parse(&tpm.run(c).unwrap(), true, 0).unwrap();
+    let mut theirs = epoch_public(false);
+    theirs[6..10].copy_from_slice(&(NV_AUTHWRITE | NV_AUTHREAD | NV_NO_DA).to_be_bytes());
+    let mut c = Command::new(CC_NV_DEFINE_SPACE, true);
+    c.u32(RH_OWNER).auth(RS_PW).u16(0).sized(&theirs);
+    parse(&tpm.run(c).unwrap(), true, 0).unwrap();
+    let mut c = Command::new(0x137, true); // NV_Write: zeros
+    c.u32(EPOCH_INDEX).u32(EPOCH_INDEX).auth(RS_PW).sized(&[0; 8]).u16(0);
+    parse(&tpm.run(c).unwrap(), true, 0).unwrap();
+    assert!(matches!(tpm.epoch(), Err(Error::Argument(_))));
+    assert!(matches!(tpm.epoch_make(), Err(Error::Argument(_))));
+    assert!(matches!(tpm.unseal(&new), Err(Error::Tpm(_))), "another index's Name: refused");
+}
+
+#[test]
+fn a_copy_from_before_the_counter_or_an_epoch_it_passed_is_ended() {
+    let copy = |epoch| Sealed { pcrs: PCRS.to_vec(), epoch, private: vec![1], public: vec![2] };
+    // No counter yet: nothing ended (the TPM decides).
+    assert!(!copy(None).ended_by(None));
+    assert!(!copy(Some(4)).ended_by(None));
+    // A copy with no epoch, once there is a counter: from before it.
+    assert!(copy(None).ended_by(Some(1)));
+    // One for E: good while the counter is at most E.
+    assert!(!copy(Some(4)).ended_by(Some(3)));
+    assert!(!copy(Some(4)).ended_by(Some(4)));
+    assert!(copy(Some(4)).ended_by(Some(5)));
+}
+
+#[test]
+fn a_counter_defined_but_never_incremented_is_made_whole() {
+    // keyd cut off between NV_DefineSpace and its first NV_Increment: the
+    // index is there, unwritten (no value yet). epoch() says none - not
+    // another index - and epoch_make() increments it, defining nothing.
+    let Some(swtpm) = swtpm("epoch-unwritten") else { return };
+    let mut tpm = swtpm.tpm();
+    tpm.startup().unwrap();
+    let mut c = Command::new(CC_NV_DEFINE_SPACE, true);
+    c.u32(RH_OWNER).auth(RS_PW).u16(0).sized(&epoch_public(false));
+    parse(&tpm.run(c).unwrap(), true, 0).unwrap();
+    assert_eq!(tpm.epoch().unwrap(), None);
+    let first = tpm.epoch_make().unwrap();
+    assert_eq!(tpm.epoch().unwrap(), Some(first));
+    assert_eq!(tpm.epoch_make().unwrap(), first, "made once: not moved again");
+}
+
+#[test]
+fn keyd_seals_nothing_to_a_pcr_9_no_kernel_was_measured_into() {
+    // j102-kernel-1, second review: zero (a BIOS start) and the loader's
+    // "not measured" value are refused; a kernel's measurement is not.
+    assert_eq!(sealable_pcr9(&[0; 32]), Err(Unsealable::Zero));
+    assert_eq!(sealable_pcr9(&unmeasured_pcr9()), Err(Unsealable::Unmeasured));
+    let kernel = crypto::sha2::sha256(b"a kernel");
+    assert_eq!(sealable_pcr9(&loader_pcr9(&kernel)), Ok(()));
+    assert_eq!(unmeasured_pcr9(), extended(&[0; 32], &crypto::sha2::sha256(b"TheTaaJ kernel not measured")));
+    // No kernel's file is the "not measured" value's running kernel.
+    assert_eq!(running_kernel(&unmeasured_pcr9(), &kernel), Running::IsNot);
+    // The loader measures the same text (bootloader's verify.h), where
+    // the tree has it.
+    let loader = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../bootloader/src/boot/uefi/verify.h");
+    if let Ok(source) = std::fs::read_to_string(&loader) {
+        let quoted = format!("UnmeasuredText[] = \"{}\";", core::str::from_utf8(UNMEASURED_TEXT).unwrap());
+        assert!(source.contains(&quoted), "the loader's text is not tpm2's: {quoted}");
+    }
 }

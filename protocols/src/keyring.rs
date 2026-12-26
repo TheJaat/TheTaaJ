@@ -1,4 +1,4 @@
-//! The `keyring` protocol, version 11. The keyring (K182), kept by keyd: a program is given a channel to a key, never the key. "keyring" makes keys for the moment; "keyring.admin" also makes, opens, lists and forgets kept keys (names have no owner until K108), and unlocks and locks the ring; since version 2 it also takes a key in from outside (Import, K184, tfs-crypt-4), and answers when the ring is unlocked (WaitUnlocked). A key's own channel - the `key` handle a client gives with Make, Open or Derive, keeping its other end - takes Seal, Unseal, Sign, Public, Derive, Describe and SignBlock. Kinds: 1 seal, 2 sign (Ed25519), 3 derive, and since version 2 (keyring-pq-1) 4 sign-hybrid (Ed25519 and ML-DSA-65, which signs only blocks). Version 2 is one version for keyring-pq-1's SignBlock (22) and tfs-crypt-4's Import (23) and WaitUnlocked (24), neither released alone. Version 3 (users-4, K108) gives each user a ring of their own: Session (25), Rewrap (26) and Retire (27), on keyring.admin. Version 4 (k182-3, K182) keeps the system ring's master key a second time, sealed to the TPM's PCRs, where there is a TPM and keyring.admin asks: TpmSeal (28), TpmForget (29) and TpmUnlock (30), on keyring.admin; users' rings are never sealed to it. Version 4 is one version for k182-3 and k245-keyd-1 (K245's resume after log-in, MaK-WSL's design): HibernateUser (31) and WaitUser (32), on keyring.hibernate only, for the hibernated session's user's own ring. Version 5 (k184-2, K184): VolumeKey (33), on keyring.admin, the key a user's files on a TaajFS volume are sealed with. Version 7 (logind-2, K185): Join (36), on keyring.admin, a second session channel to a user's ring while it is unlocked - for a log-in from another machine, which has no password to unlock it with. Version 8 (keyhost-1, K185 step 7): keyring.host, a third narrow channel beside keyring.volumes, for the machine's sshd - on it Open and Make reach only the system ring's Ed25519 keys named `host.*`, a key so had answers only Sign (of at most 64 bytes, each recorded for 2 minutes) and Public, and WaitUnlocked and State are answered as on keyring.admin; and Fresh (37), on keyring.admin, which says once whether such a key signed given bytes in those 2 minutes - logind's check that an SSH session id was signed by the machine's host key just now. Version 10 (bt-keyring-1, K219): keyring.bluetooth, a fourth narrow channel, for btd's bond table across boots - on it Open and Make reach only the system ring's sealing keys named `bluetooth.*`, a key so had answers only Seal and Unseal (and Describe, its kind alone), and WaitUnlocked and State are answered as on keyring.admin; no request is new. Version 11 (j102-reseal-1 and j102-kernel-1, J102, one version, released together): keyring.kernels, a fifth narrow channel, for `kernels` - on it only TpmNext (39), which seals the TPM's copy again for the kernel being put in place (`kernels try`) as well as for the one running; KernelUp (40), `kernels good`'s, a start's kernel checked against PCR 9 and the copy for the next start let go; KernelBack (41), `kernels back`'s, TpmNext for the kernel before, only if it is the one recorded when it came up; and TpmForgetNext (42), a refused try's copy removed. TpmNext is keyring.admin's too. Status 14 NOT_YET is version 11's. Statuses: 0 OK, 1 REFUSED (not on this channel), 2 FORGED (changed, not this key's, or a wrong passphrase), 3 WRONG_KIND, 4 LENGTH, 5 BAD_NAME, 6 DAMAGED, 7 NO_SUCH, 8 EXISTS, 9 LOCKED, 10 STORAGE, 11 RANDOM, 12 MADE (Unlock: there was no ring, one was made), 13 FULL (as many kept keys as there may be), 14 NOT_YET (since version 11: the TPM's copy is still being tried at keyd's start - ask again).
+//! The `keyring` protocol, version 11. The keyring (K182), kept by keyd: a program is given a channel to a key, never the key. "keyring" makes keys for the moment; "keyring.admin" also makes, opens, lists and forgets kept keys (names have no owner until K108), and unlocks and locks the ring; since version 2 it also takes a key in from outside (Import, K184, tfs-crypt-4), and answers when the ring is unlocked (WaitUnlocked). A key's own channel - the `key` handle a client gives with Make, Open or Derive, keeping its other end - takes Seal, Unseal, Sign, Public, Derive, Describe and SignBlock. Kinds: 1 seal, 2 sign (Ed25519), 3 derive, and since version 2 (keyring-pq-1) 4 sign-hybrid (Ed25519 and ML-DSA-65, which signs only blocks). Version 2 is one version for keyring-pq-1's SignBlock (22) and tfs-crypt-4's Import (23) and WaitUnlocked (24), neither released alone. Version 3 (users-4, K108) gives each user a ring of their own: Session (25), Rewrap (26) and Retire (27), on keyring.admin. Version 4 (k182-3, K182) keeps the system ring's master key a second time, sealed to the TPM's PCRs, where there is a TPM and keyring.admin asks: TpmSeal (28), TpmForget (29) and TpmUnlock (30), on keyring.admin; users' rings are never sealed to it. Version 4 is one version for k182-3 and k245-keyd-1 (K245's resume after log-in, MaK-WSL's design): HibernateUser (31) and WaitUser (32), on keyring.hibernate only, for the hibernated session's user's own ring. Version 5 (k184-2, K184): VolumeKey (33), on keyring.admin, the key a user's files on a TaajFS volume are sealed with. Version 7 (logind-2, K185): Join (36), on keyring.admin, a second session channel to a user's ring while it is unlocked - for a log-in from another machine, which has no password to unlock it with. Version 8 (keyhost-1, K185 step 7): keyring.host, a third narrow channel beside keyring.volumes, for the machine's sshd - on it Open and Make reach only the system ring's Ed25519 keys named `host.*`, a key so had answers only Sign (of at most 64 bytes, each recorded for 2 minutes) and Public, and WaitUnlocked and State are answered as on keyring.admin; and Fresh (37), on keyring.admin, which says once whether such a key signed given bytes in those 2 minutes - logind's check that an SSH session id was signed by the machine's host key just now. Version 10 (bt-keyring-1, K219): keyring.bluetooth, a fourth narrow channel, for btd's bond table across boots - on it Open and Make reach only the system ring's sealing keys named `bluetooth.*`, a key so had answers only Seal and Unseal (and Describe, its kind alone), and WaitUnlocked and State are answered as on keyring.admin; no request is new. Version 11 (j102-reseal-1 and j102-kernel-1, J102, one version, released together): keyring.kernels, a fifth narrow channel, for `kernels` - on it only TpmNext (39), which seals the TPM's copy again for the kernel being put in place (`kernels try`) as well as for the one running; KernelUp (40), `kernels good`'s, a start's kernel checked against PCR 9 and recorded; KernelSettle (43), once `kernels` has written boot.state, the copies brought in step with the kernel that came up; KernelBack (41), `kernels back`'s, TpmNext for the kernel before, only if it is the one recorded when it came up; and TpmForgetNext (42), a refused try's copy removed. TpmNext is keyring.admin's too. Since version 11 every copy is sealed to PCRs 0, 4, 7 and 9 and to the TPM's epoch counter (an NV counter keyd increments after sealing, so that every copy sealed before - kept anywhere - stops unsealing), and none to a PCR 9 no kernel was measured into. Status 14 NOT_YET is version 11's. Statuses: 0 OK, 1 REFUSED (not on this channel), 2 FORGED (changed, not this key's, or a wrong passphrase), 3 WRONG_KIND, 4 LENGTH, 5 BAD_NAME, 6 DAMAGED, 7 NO_SUCH, 8 EXISTS, 9 LOCKED, 10 STORAGE, 11 RANDOM, 12 MADE (Unlock: there was no ring, one was made), 13 FULL (as many kept keys as there may be), 14 NOT_YET (since version 11: the TPM's copy is still being tried at keyd's start - ask again).
 //!
 //! Written by tools/idl from idl/keyring.idl: change that, not this.
 
@@ -43,6 +43,7 @@ pub const OP_TPM_NEXT: u8 = 39;
 pub const OP_KERNEL_UP: u8 = 40;
 pub const OP_KERNEL_BACK: u8 = 41;
 pub const OP_TPM_FORGET_NEXT: u8 = 42;
+pub const OP_KERNEL_SETTLE: u8 = 43;
 pub const OP_WAIT_UNLOCKED: u8 = 24;
 
 /// The client's version of the protocol; the service answers with its own (a reply of a byte, 0, and its version as a u16), or closes the answer if it serves none older.
@@ -764,7 +765,7 @@ impl Retire {
     }
 }
 
-/// Since version 4 (k182-3). keyring.admin's, the system ring unlocked: its master key kept a second time, in /var/keys/ring.tpm - wrapped under a new random key that the TPM seals to PCRs 0, 7 and 9 as they are now (the firmware, Secure Boot's state, TheTaaJ's kernel). From then on keyd unlocks the ring at its start, without the passphrase, while those PCRs are the same; the passphrase still unlocks it, and after a passphrase unlock the TPM's copy is sealed again if it would not unseal. Replaces an older copy. REFUSED with why if there is no TPM, or it would not seal. Answered Answer.
+/// Since version 4 (k182-3). keyring.admin's, the system ring unlocked: its master key kept a second time, in /var/keys/ring.tpm - wrapped under a new random key that the TPM seals to PCRs 0, 4, 7 and 9 as they are now (the firmware, the loader, Secure Boot's state, TheTaaJ's kernel; PCR 4 since version 11) and, since version 11, to the TPM's epoch counter at most its next value - keyd defines the counter the first time (under the owner hierarchy, whose authorization must be empty) and increments it after sealing, so every copy sealed before no longer unseals. From then on keyd unlocks the ring at its start, without the passphrase, while those PCRs are the same and no newer copy was sealed; the passphrase still unlocks it, and after a passphrase unlock the TPM's copy is sealed again if it would not unseal. Replaces an older copy (and a copy for the next start, which the counter's increment ends). REFUSED with why if there is no TPM, it would not seal, the counter cannot be made, or (since version 11) PCR 9 is zero - no loader measured this start's kernel: every BIOS start - or says the loader could not measure it. Answered Answer.
 ///
 /// Its handles, in order: answer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1040,7 +1041,7 @@ impl SignMemory {
     }
 }
 
-/// Since version 11 (j102-reseal-1, J102). keyring.admin's and keyring.kernels's - `kernels try`'s, once an update's kernel is in place to be tried at the next start: `kernel` is the SHA-256 of that kernel's file (32 bytes). keyd seals the TPM's copy again to PCRs 0, 7 and 9 as they are now - so the kernel running, the one an update falls back to, still unlocks the ring - and keeps a second copy, /var/keys/ring.tpm.next, sealed to the PCRs the next start will have: PCR 9 SHA-256(32 zeros, `kernel`), what TheTaaJBoot measures for that kernel, if this start's PCR 9 is not zero (its loader measured its kernel); else PCR 9 as it is, the first copy alone being enough: it is sealed again if it is not known to unseal now, and then an older next start's copy is removed. At its start keyd tries the copy for the next start after the first. NO_SUCH if no TPM copy is kept (`keyring tpm seal` was never asked: nothing to seal again); LOCKED while the ring is locked; NOT_YET while keyd's start is still trying the TPM's copy; LENGTH if `kernel` is not 32 bytes; REFUSED with why if no TPM answers. Answered Answer, its data "next" followed by the 32 bytes of the PCR 9 the copy for the next start is sealed to (j102-kernel-1: `kernels` checks it against SHA-256(32 zeros, SHA-256 of the bytes it put on the EFI system partition), puts the kernel up only if they are the same, and has keyd remove that copy, TpmForgetNext, if it does not put it up), or "same" if the next start's PCRs are this one's.
+/// Since version 11 (j102-reseal-1, J102). keyring.admin's and keyring.kernels's - `kernels try`'s, once an update's kernel is in place to be tried at the next start: `kernel` is the SHA-256 of that kernel's file (32 bytes). keyd seals the TPM's copy again to PCRs 0, 4, 7 and 9 as they are now - so the kernel running, the one an update falls back to, still unlocks the ring - and keeps a second copy, /var/keys/ring.tpm.next, sealed to the PCRs the next start will have: PCR 9 SHA-256(32 zeros, `kernel`), what TheTaaJBoot measures for that kernel; both for the epoch counter's next value, which keyd then moves to. If those PCRs are this start's (`kernel` is the kernel running) the copies are settled as KernelSettle does instead. REFUSED with why, nothing sealed, if this start's PCR 9 is zero or the loader's "not measured" value. At its start keyd tries the copy for the next start after the first. NO_SUCH if no TPM copy is kept (`keyring tpm seal` was never asked: nothing to seal again); LOCKED while the ring is locked; NOT_YET while keyd's start is still trying the TPM's copy; LENGTH if `kernel` is not 32 bytes; REFUSED with why if no TPM answers. Answered Answer, its data "next" followed by the 32 bytes of the PCR 9 the copy for the next start is sealed to (j102-kernel-1: `kernels` checks it against SHA-256(32 zeros, SHA-256 of the bytes it put on the EFI system partition), puts the kernel up only if they are the same, and has keyd remove that copy, TpmForgetNext, if it does not put it up), or "same" if the next start's PCRs are this one's.
 ///
 /// Its handles, in order: answer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1071,7 +1072,7 @@ impl<'a> TpmNext<'a> {
     }
 }
 
-/// Since version 11 (j102-kernel-1, J102). keyring.admin's and keyring.kernels's - `kernels good`'s, which init runs once a start is up: the kernel running is slot `slot` (a or b, "slot=" on the command line), whose file's SHA-256 is `kernel` (32 bytes). Neither is trusted: the command line is not measured and the EFI system partition is not authenticated. keyd checks PCR 9: it must be SHA-256(32 zeros, `kernel`), else FORGED with why, and nothing is done. Then the kernel running came up: it is recorded as slot `slot`'s (/var/keys/kernels, sealed under the master key - what KernelBack is checked against), the TPM's first copy is sealed again to the PCRs as they are if it is not known to unseal now (an update's kernel that unlocked by the copy for the next start: the kernel before it no longer unseals), and the copy for the next start is removed (a try that never came up no longer unlocks the ring). A copy is never sealed for `kernel`. While the ring is locked keyd does it once it is unlocked and answers LOCKED - unless the first copy is known to unseal, when the copy for the next start is removed at once. NO_SUCH if no TPM copy is kept (then the TPM is not asked, and nothing is checked or recorded); NOT_YET while keyd's start is still trying the TPM's copy; REFUSED with why if no TPM answers; LENGTH, BAD_NAME for a `kernel` or `slot` out of range. Answered Answer, its data "up", or "unmeasured" if PCR 9 is zero (no loader measured this start: nothing can be checked, nothing is done).
+/// Since version 11 (j102-kernel-1, J102). keyring.admin's and keyring.kernels's - `kernels good`'s, which init runs once a start is up: the kernel running is slot `slot` (a or b, "slot=" on the command line), whose file's SHA-256 is `kernel` (32 bytes). Neither is trusted: the command line is not measured and the EFI system partition is not authenticated. keyd checks PCR 9: it must be SHA-256(32 zeros, `kernel`), else FORGED with why, and nothing is done. Then the kernel running is recorded as slot `slot`'s (/var/keys/kernels, sealed under the master key, bound to the epoch counter and the system volume's id - what KernelBack is checked against); while the ring is locked, once it is unlocked. Nothing is sealed or removed: `kernels` writes boot.state, then asks KernelSettle (a crash between leaves every copy as it was). NO_SUCH if no TPM copy is kept (then the TPM is not asked, and nothing is checked or recorded); NOT_YET while keyd's start is still trying the TPM's copy; REFUSED with why if no TPM answers; LENGTH, BAD_NAME for a `kernel` or `slot` out of range. Answered Answer, its data "up", or "unmeasured" if PCR 9 is zero (no loader measured this start: nothing can be checked, nothing is recorded).
 ///
 /// Its handles, in order: answer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1105,7 +1106,7 @@ impl<'a> KernelUp<'a> {
     }
 }
 
-/// Since version 11 (j102-kernel-1, J102). keyring.admin's and keyring.kernels's - `kernels back`'s: as TpmNext for `kernel`, the SHA-256 of slot `slot`'s file (the kernel before, to be tried again), but only if that is what /var/keys/kernels recorded for the slot when a start of it last came up (KernelUp); else FORGED with why - the slot's file changed since (the EFI system partition is not authenticated), or no start of it came up. LOCKED while the ring is locked (the record cannot be read). Answered as TpmNext.
+/// Since version 11 (j102-kernel-1, J102). keyring.admin's and keyring.kernels's - `kernels back`'s: as TpmNext for `kernel`, the SHA-256 of slot `slot`'s file (the kernel before, to be tried again), but only if that is what /var/keys/kernels recorded for the slot when a start of it last came up (KernelUp), and the record names the other slot's kernel as the one running now (its measurement is PCR 9); else FORGED with why - the slot's file changed since (the EFI system partition is not authenticated), no start of it came up, or the record is not this start's. A record sealed before the epoch counter last moved, or on another volume, is none. LOCKED while the ring is locked (the record cannot be read). Answered as TpmNext.
 ///
 /// Its handles, in order: answer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1139,7 +1140,7 @@ impl<'a> KernelBack<'a> {
     }
 }
 
-/// Since version 11 (j102-kernel-1, J102). keyring.admin's and keyring.kernels's - `kernels try`'s and `kernels back`'s, when a copy keyd sealed for the next start is not used (the check after TpmNext refused it, or boot.state could not be written): /var/keys/ring.tpm.next removed. Only once the first copy is known to unseal now - sealed again first if the ring is unlocked; LOCKED otherwise. NOT_YET while keyd's start is still trying the TPM's copy. Answered Answer.
+/// Since version 11 (j102-kernel-1, J102). keyring.admin's and keyring.kernels's - `kernels try`'s and `kernels back`'s, when a copy keyd sealed for the next start is not used (the check after TpmNext refused it, or boot.state could not be written): as KernelSettle without its check - the first copy sealed again for this start, the epoch counter moved on (the copy for the next start no longer unseals, wherever a copy of its file was kept) and /var/keys/ring.tpm.next removed. LOCKED while the ring is locked. NOT_YET while keyd's start is still trying the TPM's copy. Answered Answer.
 ///
 /// Its handles, in order: answer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1163,6 +1164,40 @@ impl TpmForgetNext {
             return None;
         }
         (at == message.len()).then_some(TpmForgetNext)
+    }
+}
+
+/// Since version 11 (j102-kernel-1, J102, second review). keyring.admin's and keyring.kernels's - `kernels good`'s, after KernelUp and after it wrote boot.state: slot `slot`, its file's SHA-256 `kernel`, checked against PCR 9 again as KernelUp does (FORGED with why if it is not the kernel running). Then the copies are brought in step with it: unless the first copy unsealed at this start and no copy for the next start is kept, the first copy is sealed again to the PCRs as they are, for the epoch counter's next value, the counter moved on - every copy sealed before, the kernel before's and a failed try's among them, no longer unseals - and /var/keys/ring.tpm.next removed. While the ring is locked keyd does it once it is unlocked and answers LOCKED. keyd does it by itself 2 minutes after a start unlocked while a copy for the next start was kept, if no KernelSettle came (a start booted by its file's name runs no `kernels good`). NO_SUCH if no TPM copy is kept; NOT_YET while keyd's start is still trying the TPM's copy; REFUSED with why if no TPM answers or the copy cannot be sealed (PCR 9 zero, or not measured); LENGTH, BAD_NAME as KernelUp. Answered Answer, its data "settled", or "unmeasured" if PCR 9 is zero (nothing done).
+///
+/// Its handles, in order: answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KernelSettle<'a> {
+    pub slot: u8,
+    pub kernel: &'a [u8],
+}
+
+impl<'a> KernelSettle<'a> {
+    pub const OP: u8 = 43;
+    pub const HANDLES: usize = 1;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u8(out, &mut at, Self::OP)?;
+        put_u8(out, &mut at, self.slot)?;
+        put_bytes(out, &mut at, self.kernel)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &'a [u8]) -> Option<Self> {
+        let mut at = 0;
+        if get_u8(message, &mut at)? != Self::OP {
+            return None;
+        }
+        let slot = get_u8(message, &mut at)?;
+        let kernel = get_bytes(message, &mut at)?;
+        (at == message.len()).then_some(KernelSettle { slot, kernel })
     }
 }
 
@@ -1263,6 +1298,7 @@ pub enum Request<'a> {
     KernelUp(KernelUp<'a>),
     KernelBack(KernelBack<'a>),
     TpmForgetNext(TpmForgetNext),
+    KernelSettle(KernelSettle<'a>),
     WaitUnlocked(WaitUnlocked<'a>),
 }
 
@@ -1306,6 +1342,7 @@ impl<'a> Request<'a> {
             KernelUp::OP => KernelUp::decode(message).map(Request::KernelUp),
             KernelBack::OP => KernelBack::decode(message).map(Request::KernelBack),
             TpmForgetNext::OP => TpmForgetNext::decode(message).map(Request::TpmForgetNext),
+            KernelSettle::OP => KernelSettle::decode(message).map(Request::KernelSettle),
             WaitUnlocked::OP => WaitUnlocked::decode(message).map(Request::WaitUnlocked),
             _ => None,
         }
@@ -1483,6 +1520,10 @@ mod written_tests {
         assert_eq!(TpmForgetNext::decode(&out[..n]), Some(sent));
         assert_eq!(Request::decode(&out[..n]), Some(Request::TpmForgetNext(sent)));
         assert_eq!(TpmForgetNext::decode(&out[..n + 1]), None);
+        let sent = KernelSettle { slot: 7, kernel: b"x" };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(KernelSettle::decode(&out[..n]), Some(sent));
+        assert_eq!(Request::decode(&out[..n]), Some(Request::KernelSettle(sent)));
         let sent = WaitUnlocked { name: "x" };
         let n = sent.encode(&mut out).unwrap();
         assert_eq!(WaitUnlocked::decode(&out[..n]), Some(sent));

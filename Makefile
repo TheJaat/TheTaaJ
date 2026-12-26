@@ -2067,14 +2067,20 @@ tpm64-test: iso64 cprogs64 tfstool-rs
 	@TFSTOOL=$(TFSTOOL_RS) $(KERNEL64_DIR)/scripts/tpm-test.sh $(ISO64_IMG) $(TPM64_LOG).disk $(TPM64_LOG)
 	@echo "tpm64-test passed"
 
-# The keyring's TPM copy (k182-3): the system ring sealed to PCRs 0, 7, 9,
-# unlocked at keyd's start, refused with another firmware (PCR 0) and
-# sealed again after the passphrase; then a boot without a TPM. Four
-# boots, one disk, one swtpm state. Passes with a message where swtpm is
-# not installed. In TEST64_PARTS (MaK-WSL's 305).
+# The keyring's TPM copy (k182-3): the system ring sealed to PCRs 0, 4, 7,
+# 9 and the TPM's counter (j102-kernel-1), unlocked at keyd's start,
+# refused with another firmware (PCR 0) and sealed again after the
+# passphrase - UEFI boots (OVMF), as keyd seals nothing to a PCR 9 no
+# loader measured; then a BIOS start with the TPM (nothing tried, nothing
+# sealed) and a boot without a TPM. Five boots, one disk, one swtpm
+# state. Passes with a message where swtpm is not installed. In
+# TEST64_PARTS (MaK-WSL's 305).
 KEYRINGTPM64_LOG = $(BUILD_DIR)/keyringtpm64.log
 .PHONY: keyringtpm64-test
 keyringtpm64-test: iso64 cprogs64 tfstool-rs
+ifneq ($(HAVE_CLANG),yes)
+	@echo "FAIL: the TPM copy needs a UEFI start, and the UEFI loader needs clang and lld (sudo apt install clang lld)"; exit 1
+endif
 	$(call make-test-disk,$(KEYRINGTPM64_LOG).disk)
 	@TFSTOOL=$(TFSTOOL_RS) $(KERNEL64_DIR)/scripts/keyring-tpm-test.sh $(ISO64_IMG) $(KEYRINGTPM64_LOG).disk $(KEYRINGTPM64_LOG)
 	@echo "keyringtpm64-test passed"

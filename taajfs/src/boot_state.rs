@@ -79,18 +79,16 @@ pub enum BackRefused {
     NeverRan,
 }
 
-/// What keyd answered `kernels good`'s KernelUp (review): it checks the
-/// slot's file against PCR 9 before it acts.
+/// What keyd answered `kernels good`'s KernelUp (review; second review:
+/// it checks the slot's file against PCR 9 and records it, nothing else).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Said {
-    /// Checked (or a start nothing measured): the copy for the next start
-    /// let go, the first sealed to this start, the slot recorded.
-    Done,
-    /// No TPM copy is kept: nothing to let go of.
+pub enum Checked {
+    /// The slot's file is the kernel running (PCR 9).
+    Running,
+    /// PCR 9 is zero, no loader measured this start: nothing checked.
+    Unmeasured,
+    /// No TPM copy is kept: nothing to check for, nothing to settle.
     NotKept,
-    /// The ring is locked: keyd does it once it is unlocked; until then
-    /// the copy for the next start is still there.
-    Locked,
     /// PCR 9 says the slot's file is not the kernel running: the slot on
     /// the command line is not the loader's.
     NotRunning,
@@ -98,17 +96,34 @@ pub enum Said {
     Failed,
 }
 
-/// What `kernels good` does at a start, after keyd's answer.
+/// What keyd answered KernelSettle, asked once boot.state is written
+/// (second review) - or that it was not asked.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Settled {
+    /// The copies are in step with the kernel running: every copy for
+    /// another kernel's start ended.
+    Done,
+    /// No TPM copy is kept.
+    NotKept,
+    /// PCR 9 is zero: nothing done.
+    Unmeasured,
+    /// The ring is locked: keyd does it once it is unlocked.
+    Locked,
+    /// Anything else: nothing is known to have ended.
+    Failed,
+    /// Not asked: KernelUp did not check the kernel running.
+    NotAsked,
+}
+
+/// What `kernels good` does at a start, after KernelUp.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Then {
     /// Nothing changed, and an error: the slot named is not the kernel
     /// running.
     Refuse,
-    /// Nothing changed, and an error: `tried` is left, so the next start
-    /// asks keyd again - the failed kernel's copy may still be there.
-    KeepTried,
-    /// `state` written if any, `tried` and `unrun` removed if so.
-    Write { state: Option<State>, remove_tried: bool, remove_unrun: bool },
+    /// `state` written if any and `unrun` removed if so - flushed before
+    /// anything else - then KernelSettle asked if `settle`.
+    Write { state: Option<State>, remove_unrun: bool, settle: bool },
 }
 
 /// The slot the loader named on the kernel's command line: its LAST word,
@@ -127,23 +142,41 @@ pub fn loader_slot(line: &str) -> Option<u8> {
 }
 
 /// At a start `start` of slot `slot`, with `unrun` as its file says, once
-/// keyd said `said` (review). A slot that is not the kernel running
-/// changes nothing. A failed try's `tried` goes only once keyd let go of
-/// its copy, or keeps none. Booted by name, or a try pending: keyd is not
-/// asked, and nothing changes.
-pub fn after_keyd(start: Start, slot: u8, unrun: Option<u8>, said: Said) -> Then {
-    if said == Said::NotRunning {
+/// KernelUp said `checked` (review; second review: boot.state is written
+/// before keyd settles the copies, so a crash between leaves them all as
+/// they were and the loader's state as it decided). A slot that is not
+/// the kernel running changes nothing. The tried kernel came up: marked
+/// good whatever keyd could say - the A/B fact is the loader's. `unrun`
+/// goes only for its own slot, checked (or with no copy to check for).
+/// KernelSettle only after a check. Booted by name, or a try pending:
+/// keyd is not asked, and nothing changes.
+pub fn after_check(start: Start, slot: u8, unrun: Option<u8>, checked: Checked) -> Then {
+    if checked == Checked::NotRunning {
         return Then::Refuse;
     }
-    let came_up = unrun == Some(slot);
+    let trusted = matches!(checked, Checked::Running | Checked::NotKept);
+    let remove_unrun = trusted && unrun == Some(slot);
+    let settle = checked == Checked::Running;
     match start {
-        Start::CameUp(next) => Then::Write { state: Some(next), remove_tried: true, remove_unrun: came_up },
-        Start::FellBack(_) => match said {
-            Said::Done | Said::NotKept => Then::Write { state: None, remove_tried: true, remove_unrun: false },
-            _ => Then::KeepTried,
-        },
-        Start::Good { stale } => Then::Write { state: None, remove_tried: stale, remove_unrun: came_up },
-        Start::Pending | Start::Neither => Then::Write { state: None, remove_tried: false, remove_unrun: false },
+        Start::CameUp(next) => Then::Write { state: Some(next), remove_unrun, settle },
+        Start::FellBack(_) | Start::Good { .. } => Then::Write { state: None, remove_unrun, settle },
+        Start::Pending | Start::Neither => Then::Write { state: None, remove_unrun: false, settle: false },
+    }
+}
+
+/// Whether `tried` goes, after KernelUp said `checked` and KernelSettle
+/// `settled`. A failed try's goes only once keyd ended the copy sealed
+/// for it, or keeps none (review: else the next start asks again); one
+/// naming the kernel that came up, or a stale one, once the kernel was
+/// checked. Unmeasured (second review): kept - nothing was checked, and
+/// nothing let go.
+pub fn tried_goes(start: Start, checked: Checked, settled: Settled) -> bool {
+    let trusted = matches!(checked, Checked::Running | Checked::NotKept);
+    match start {
+        Start::CameUp(_) => trusted,
+        Start::FellBack(_) => checked == Checked::NotKept || (checked == Checked::Running && matches!(settled, Settled::Done | Settled::NotKept)),
+        Start::Good { stale } => stale && trusted,
+        Start::Pending | Start::Neither => false,
     }
 }
 

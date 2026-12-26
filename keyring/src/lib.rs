@@ -50,8 +50,13 @@
 //!   (`wrapped`), bound to the ring's directory. A new passphrase is one
 //!   write of that small file (`Ring::rewrap`), every kept key left as it
 //!   is - a password changed must not need 200 files written again, cut
-//!   anywhere between. Rewrapping a version 1 ring makes it a version 2
-//!   one with the same master key.
+//!   anywhere between. Rewrapping a version 1 ring makes it a version 3
+//!   one with the same master key;
+//! - version 3 (j102-kernel-1, second review): version 2's, and a check
+//!   sealed under the master key itself (`MASTER_CHECK_TEXT`), so that a
+//!   master key had another way - the TPM's copy - can be told as this
+//!   ring's or not without a kept key to open. A version 2 ring becomes a
+//!   version 3 one at its next unlock by the passphrase.
 //!
 //! **Secrets are wiped**: every `Secret` when it is dropped, every key
 //! made for one message, and the passphrase's buffer by keyd.
@@ -116,6 +121,12 @@ const CHECK_TEXT: &[u8] = b"TheTaaJ keyring 1";
 const CHECK_AAD: &[u8] = b"TheTaaJ keyring check";
 /// What a kept key's seal is bound to, before its kind and name.
 const KEY_AAD: &[u8] = b"TheTaaJ keyring key";
+/// A version 3 ring's check (j102-kernel-1, second review): this text
+/// sealed under the master key, bound to MASTER_CHECK_AAD and the ring's
+/// directory - the master key's one other use beside sealing kept keys,
+/// whose additional data always starts with KEY_AAD.
+const MASTER_CHECK_TEXT: &[u8] = b"TheTaaJ keyring 3";
+const MASTER_CHECK_AAD: &[u8] = b"TheTaaJ keyring master check 3";
 
 /// What a version 2 ring's wrapped master key is bound to, before the
 /// ring's directory; and what Argon2id's key for it is made for.
@@ -448,7 +459,8 @@ fn key_aad(kind: Kind, name: &str) -> Vec<u8> {
 }
 
 /// The ring's file, read: its version, parameters, salt, and what is
-/// sealed in it - version 1's check, or version 2's wrapped master key.
+/// sealed in it - version 1's check, or version 2's wrapped master key,
+/// or version 3's wrapped master key and then its check.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct RingFile {
     version: u8,
@@ -462,13 +474,21 @@ struct RingFile {
 const HEADER_LENGTH: usize = 8 + 1 + 12 + SALT;
 const CHECK_LENGTH: usize = NONCE + CHECK_TEXT.len() + TAG;
 const WRAPPED_LENGTH: usize = NONCE + 32 + TAG;
-/// A version 1 ring's file, and a version 2 one's.
+const MASTER_CHECK_LENGTH: usize = NONCE + MASTER_CHECK_TEXT.len() + TAG;
+/// A version 1 ring's file, a version 2 one's, and a version 3 one's.
 const RING_LENGTH: usize = HEADER_LENGTH + CHECK_LENGTH;
 const RING2_LENGTH: usize = HEADER_LENGTH + WRAPPED_LENGTH;
+const RING3_LENGTH: usize = RING2_LENGTH + MASTER_CHECK_LENGTH;
+
+/// A version 3 ring's check's additional data: MASTER_CHECK_AAD, then the
+/// ring's directory (a user's ring's check opens as no other's).
+fn master_check_aad(directory: &str) -> Vec<u8> {
+    [MASTER_CHECK_AAD, directory.as_bytes()].concat()
+}
 
 impl RingFile {
     fn encode(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(RING2_LENGTH);
+        let mut out = Vec::with_capacity(RING3_LENGTH);
         out.extend_from_slice(RING_MAGIC);
         out.push(self.version);
         out.extend_from_slice(&self.passes.to_le_bytes());
@@ -490,6 +510,7 @@ impl RingFile {
         let length = match version {
             1 => RING_LENGTH,
             2 => RING2_LENGTH,
+            3 => RING3_LENGTH,
             _ => return Err(Error::Damaged),
         };
         if bytes.len() != length {
@@ -509,15 +530,51 @@ impl RingFile {
         Params { passes: self.passes, memory: self.memory, lanes: self.lanes }
     }
 
-    /// A new version 2 file: `master` wrapped under Argon2id's key for
-    /// `passphrase`, with a new salt and NEW_PARAMS, bound to `directory`.
+    /// A new version 3 file: `master` wrapped under Argon2id's key for
+    /// `passphrase`, with a new salt and NEW_PARAMS, bound to `directory`,
+    /// and the master key's check.
     fn wrapping<S: Suite>(master: &Secret, passphrase: &[u8], directory: &str, random: &mut dyn Random) -> Result<RingFile, Error> {
         let mut salt = [0u8; SALT];
         random.fill(&mut salt)?;
-        let mut ring = RingFile { version: 2, passes: NEW_PARAMS.passes, memory: NEW_PARAMS.memory, lanes: NEW_PARAMS.lanes, salt, sealed: Vec::new() };
+        let mut ring = RingFile { version: 3, passes: NEW_PARAMS.passes, memory: NEW_PARAMS.memory, lanes: NEW_PARAMS.lanes, salt, sealed: Vec::new() };
         let key = argon2_key::<S>(passphrase, &ring, WRAP_INFO)?;
         ring.sealed = seal::<S>(&key, &wrap_aad(directory), master.bytes(), random)?;
+        ring.sealed.extend_from_slice(&seal::<S>(master, &master_check_aad(directory), MASTER_CHECK_TEXT, random)?);
         Ok(ring)
+    }
+
+    /// A version 2 file made version 3 (its next unlock by the
+    /// passphrase), or a version 3 one's check made anew: the same
+    /// parameters, salt and wrapped key, and the check of `master` - the
+    /// key it was just opened to - after them.
+    fn with_check<S: Suite>(&self, master: &Secret, directory: &str, random: &mut dyn Random) -> Result<RingFile, Error> {
+        if self.version != 2 && self.version != 3 {
+            return Err(Error::WrongKind);
+        }
+        let mut ring = self.clone();
+        ring.version = 3;
+        ring.sealed.truncate(WRAPPED_LENGTH);
+        ring.sealed.extend_from_slice(&seal::<S>(master, &master_check_aad(directory), MASTER_CHECK_TEXT, random)?);
+        Ok(ring)
+    }
+
+    /// Whether `master` is this ring's master key, by its file's check:
+    /// None for a version 2 file, which has none. Version 1's check is
+    /// sealed under the master key too.
+    fn checks<S: Suite>(&self, master: &Secret, directory: &str) -> Option<bool> {
+        let (aad, sealed, text): (Vec<u8>, &[u8], &[u8]) = match self.version {
+            1 => (CHECK_AAD.to_vec(), &self.sealed, CHECK_TEXT),
+            3 => (master_check_aad(directory), &self.sealed[WRAPPED_LENGTH..], MASTER_CHECK_TEXT),
+            _ => return None,
+        };
+        Some(match open::<S>(master, &aad, sealed) {
+            Ok(mut opened) => {
+                let right = crypto::ct::equal(&opened, text);
+                crypto::ct::wipe(&mut opened);
+                right
+            }
+            Err(_) => false,
+        })
     }
 
     /// The master key this file and `passphrase` give: Forged if the
@@ -538,7 +595,7 @@ impl RingFile {
             }
             _ => {
                 let key = argon2_key::<S>(passphrase, self, WRAP_INFO)?;
-                let mut bytes = open::<S>(&key, &wrap_aad(directory), &self.sealed)?;
+                let mut bytes = open::<S>(&key, &wrap_aad(directory), &self.sealed[..WRAPPED_LENGTH])?;
                 let master = if bytes.len() == 32 { Secret::of(&bytes).ok_or(Error::Damaged) } else { Err(Error::Damaged) };
                 crypto::ct::wipe(&mut bytes);
                 master
@@ -569,39 +626,68 @@ pub const TPM_NEXT_FILE: &str = "var/keys/ring.tpm.next";
 /// keyd checked it against PCR 9. Sealed under the master key - the EFI
 /// system partition the slots live on is not authenticated, so this is
 /// what `kernels back` is checked against before keyd seals a copy for
-/// the kernel before.
+/// the kernel before. Bound (second review) to the TPM's epoch and the
+/// volume's id: a record kept from before the last copies were sealed, or
+/// from another disk, opens as none.
 pub const KERNELS_FILE: &str = "var/keys/kernels";
-const KERNELS_MAGIC: &[u8; 8] = b"TAAJKRN1";
-/// Its sealing's additional data: unlike KEY_AAD's ("...key") from its
-/// 18th byte, so a kept key's file opens nothing here, nor this there.
-const KERNELS_AAD: &[u8] = b"TheTaaJ keyring kernels 1";
+const KERNELS_MAGIC: &[u8; 8] = b"TAAJKRN2";
+/// Its sealing's additional data, before the epoch and the volume id:
+/// unlike KEY_AAD's ("...key") from its 18th byte, so a kept key's file
+/// opens nothing here, nor this there.
+const KERNELS_AAD: &[u8] = b"TheTaaJ keyring kernels 2";
+
+/// What the record of kernels is bound to (second review): the TPM's
+/// epoch counter as the record was written, and the system volume's id
+/// (zeros for a volume without one).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct KernelsBound {
+    pub epoch: u64,
+    pub volume: [u8; VOLUME_ID],
+}
+
+fn kernels_aad(bound: &KernelsBound) -> Vec<u8> {
+    let mut aad = Vec::with_capacity(KERNELS_AAD.len() + 8 + VOLUME_ID);
+    aad.extend_from_slice(KERNELS_AAD);
+    aad.extend_from_slice(&bound.epoch.to_be_bytes());
+    aad.extend_from_slice(&bound.volume);
+    aad
+}
 const TPM_MAGIC: &[u8; 8] = b"TAAJTPM1";
 
-/// What may be done about the TPM's copy for the next start, which only
-/// ever unlocks a start of one kernel (j102-kernel-1, review): removing
-/// it needs no key, but if the first copy is not known to unseal at this
-/// start's PCRs, removing it could leave the running kernel with no copy
-/// at all - the first copy is sealed again first, which needs the ring
+/// What settling the TPM's copies with the kernel running takes
+/// (j102-kernel-1, review and second review: keyd's KernelSettle, its
+/// own clock, a refused try's TpmForgetNext, TpmNext for the kernel
+/// running). The copy for the next start only ever unlocks a start of
+/// another kernel, and the first copy, if it did not unseal at this
+/// start, is the kernel before's: both must end - and a file removed
+/// ends nothing if a copy of it was kept, so ending is sealing the first
+/// copy anew and moving the TPM's epoch on, which needs the ring
 /// unlocked.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum NextForget {
-    /// The first copy unseals now: remove the next start's copy.
-    Now,
-    /// Seal the first copy to the PCRs as they are, then remove it.
-    SealFirst,
-    /// Locked, and the first copy not known to unseal: wait for an unlock.
-    Wait,
+pub enum Settle {
+    /// Nothing to end: the first copy unseals now, no next start's copy
+    /// is kept, and no settle is owed.
+    Nothing,
+    /// Seal the first copy anew, move the epoch on, remove the next
+    /// start's file.
+    Reseal,
+    /// Locked: owed until the unlock - and the next start's file removed
+    /// now if `forget_next` (the first copy unseals at this start, so
+    /// nothing this kernel needs goes with it).
+    Wait { forget_next: bool },
 }
 
 /// `first_unseals`: the first copy unsealed at this start, or was sealed
-/// to its PCRs since. `unlocked`: the system ring is.
-pub fn next_forget(first_unseals: bool, unlocked: bool) -> NextForget {
-    if first_unseals {
-        NextForget::Now
+/// to its PCRs since. `next_kept`: a copy for the next start is (its file
+/// is there). `owed`: a settle asked while locked. `unlocked`: the system
+/// ring is.
+pub fn settle(first_unseals: bool, next_kept: bool, owed: bool, unlocked: bool) -> Settle {
+    if first_unseals && !next_kept && !owed {
+        Settle::Nothing
     } else if unlocked {
-        NextForget::SealFirst
+        Settle::Reseal
     } else {
-        NextForget::Wait
+        Settle::Wait { forget_next: first_unseals && next_kept }
     }
 }
 
@@ -727,7 +813,17 @@ impl Ring {
         }
         match storage.read(&self.ring_file())? {
             Some(bytes) => {
-                let master = RingFile::decode(&bytes)?.master::<S>(passphrase, &self.directory)?;
+                let file = RingFile::decode(&bytes)?;
+                let master = file.master::<S>(passphrase, &self.directory)?;
+                // A version 2 ring gets its check (second review): what
+                // tells the TPM's copy's master key as this ring's - and
+                // a version 3 one whose check does not open, a new one.
+                // Not written, it is tried again at the next unlock.
+                if file.version == 2 || (file.version == 3 && file.checks::<S>(&master, &self.directory) != Some(true)) {
+                    if let Ok(checked) = file.with_check::<S>(&master, &self.directory, random) {
+                        let _ = storage.write(&self.ring_file(), &checked.encode());
+                    }
+                }
                 self.master = Some(master);
                 Ok(Unlocked::Opened)
             }
@@ -755,9 +851,9 @@ impl Ring {
     }
 
     /// The master key wrapped again under `passphrase` (a password
-    /// changed, users-4): the ring's file written once, as version 2,
+    /// changed, users-4): the ring's file written once, as version 3,
     /// with a new salt; every kept key left as it is. Refused while
-    /// locked. A version 1 ring becomes a version 2 one with the same
+    /// locked. A version 1 ring becomes a version 3 one with the same
     /// master key, so its kept keys still open.
     pub fn rewrap<S: Suite>(&self, passphrase: &[u8], storage: &mut dyn Storage, random: &mut dyn Random) -> Result<(), Error> {
         if passphrase.is_empty() || passphrase.len() > PASSPHRASE_MAX {
@@ -851,8 +947,8 @@ impl Ring {
 
     /// The record of kernels that came up (KERNELS_FILE), both slots:
     /// None for a slot never recorded. DAMAGED for a file that is not one
-    /// this ring sealed. The system ring only, unlocked.
-    fn kernels<S: Suite>(&self, storage: &mut dyn Storage) -> Result<[Option<[u8; 32]>; 2], Error> {
+    /// this ring sealed for `bound`. The system ring only, unlocked.
+    fn kernels<S: Suite>(&self, bound: &KernelsBound, storage: &mut dyn Storage) -> Result<[Option<[u8; 32]>; 2], Error> {
         if !self.is_system() {
             return Err(Error::WrongKind);
         }
@@ -861,7 +957,7 @@ impl Ring {
         if file.len() != 8 + 64 + SEALED_EXTRA || &file[..8] != KERNELS_MAGIC {
             return Err(Error::Damaged);
         }
-        let mut bytes = open::<S>(master, KERNELS_AAD, &file[8..]).map_err(|_| Error::Damaged)?;
+        let mut bytes = open::<S>(master, &kernels_aad(bound), &file[8..]).map_err(|_| Error::Damaged)?;
         let mut out = [None, None];
         for (slot, hash) in out.iter_mut().zip(bytes.chunks_exact(32)) {
             if hash != [0; 32] {
@@ -874,9 +970,40 @@ impl Ring {
 
     /// The SHA-256 recorded for slot `slot` ('a' or 'b') when a start of
     /// it last came up: None if none was. DAMAGED as `kernels`.
-    pub fn kernel_recorded<S: Suite>(&self, slot: u8, storage: &mut dyn Storage) -> Result<Option<[u8; 32]>, Error> {
+    pub fn kernel_recorded<S: Suite>(&self, slot: u8, bound: &KernelsBound, storage: &mut dyn Storage) -> Result<Option<[u8; 32]>, Error> {
         let index = kernel_index(slot)?;
-        Ok(self.kernels::<S>(storage)?[index])
+        Ok(self.kernels::<S>(bound, storage)?[index])
+    }
+
+    /// The record sealed again for `to` (the epoch moved on): what it held
+    /// for `from`. False if there was none to carry (none, or not
+    /// opening for `from`: then it is removed - a record nobody can open
+    /// is no record, and `back` is refused until a slot comes up again).
+    pub fn rebind_kernels<S: Suite>(&self, from: &KernelsBound, to: &KernelsBound, storage: &mut dyn Storage, random: &mut dyn Random) -> Result<bool, Error> {
+        if from == to {
+            return Ok(true);
+        }
+        match self.kernels::<S>(from, storage) {
+            Ok([None, None]) => Ok(false),
+            Ok(record) => self.write_kernels::<S>(&record, to, storage, random).map(|()| true),
+            Err(Error::Damaged) => storage.remove(KERNELS_FILE).map(|()| false),
+            Err(error) => Err(error),
+        }
+    }
+
+    fn write_kernels<S: Suite>(&self, record: &[Option<[u8; 32]>; 2], bound: &KernelsBound, storage: &mut dyn Storage, random: &mut dyn Random) -> Result<(), Error> {
+        let mut bytes = [0u8; 64];
+        for (out, hash) in bytes.chunks_exact_mut(32).zip(record.iter()) {
+            if let Some(hash) = hash {
+                out.copy_from_slice(hash);
+            }
+        }
+        let sealed = seal::<S>(self.master()?, &kernels_aad(bound), &bytes, random)?;
+        crypto::ct::wipe(&mut bytes);
+        let mut file = Vec::with_capacity(8 + sealed.len());
+        file.extend_from_slice(KERNELS_MAGIC);
+        file.extend_from_slice(&sealed);
+        storage.write(KERNELS_FILE, &file)
     }
 
     /// `kernel` recorded for slot `slot`: a start of it came up, its PCR 9
@@ -884,12 +1011,12 @@ impl Ring {
     /// damaged record is written anew (what it held is lost, so `back` is
     /// refused until that slot comes up again). False if it was recorded
     /// already: nothing written. The system ring only, unlocked.
-    pub fn record_kernel<S: Suite>(&self, slot: u8, kernel: &[u8; 32], storage: &mut dyn Storage, random: &mut dyn Random) -> Result<bool, Error> {
+    pub fn record_kernel<S: Suite>(&self, slot: u8, kernel: &[u8; 32], bound: &KernelsBound, storage: &mut dyn Storage, random: &mut dyn Random) -> Result<bool, Error> {
         let index = kernel_index(slot)?;
         if *kernel == [0; 32] {
             return Err(Error::Length);
         }
-        let mut record = match self.kernels::<S>(storage) {
+        let mut record = match self.kernels::<S>(bound, storage) {
             Ok(record) => record,
             Err(Error::Damaged) => [None, None],
             Err(error) => return Err(error),
@@ -898,40 +1025,37 @@ impl Ring {
             return Ok(false);
         }
         record[index] = Some(*kernel);
-        let mut bytes = [0u8; 64];
-        for (out, hash) in bytes.chunks_exact_mut(32).zip(record.iter()) {
-            if let Some(hash) = hash {
-                out.copy_from_slice(hash);
-            }
-        }
-        let sealed = seal::<S>(self.master()?, KERNELS_AAD, &bytes, random)?;
-        let mut file = Vec::with_capacity(8 + sealed.len());
-        file.extend_from_slice(KERNELS_MAGIC);
-        file.extend_from_slice(&sealed);
-        storage.write(KERNELS_FILE, &file)?;
+        self.write_kernels::<S>(&record, bound, storage, random)?;
         Ok(true)
     }
 
     /// The master key `copy` holds, under `key` (what the TPM unsealed):
     /// FORGED if `key` is not the one it was wrapped under. And it must be
-    /// this ring's: where kept keys are, it must open the first of them
-    /// (by name) - a copy written by someone who could write /var/keys
-    /// and use the TPM, wrapping a master key of their own, opens no key
-    /// of this ring's (FORGED). See the journal's Limits for a ring with
-    /// no kept keys.
+    /// this ring's - a copy written by someone who could write /var/keys
+    /// and use the TPM, wrapping a master key of their own, is FORGED: by
+    /// the ring file's check (version 1 and 3, j102-kernel-1 second
+    /// review); for a version 2 ring, which has none, it must open the
+    /// first kept key (by name), and with no kept key it is refused -
+    /// FORGED - until the passphrase's next unlock gives the ring its
+    /// check. DAMAGED with no ring file.
     fn master_of_copy<S: Suite>(&self, key: &Secret, copy: &TpmCopy, storage: &mut dyn Storage) -> Result<Secret, Error> {
         let mut bytes = open::<S>(key, &tpm_aad::<S>(&copy.sealed), &copy.wrapped)?;
         let master = if bytes.len() == 32 { Secret::of(&bytes).ok_or(Error::Damaged) } else { Err(Error::Damaged) };
         crypto::ct::wipe(&mut bytes);
         let master = master?;
+        let file = RingFile::decode(&storage.read(&self.ring_file())?.ok_or(Error::Damaged)?)?;
+        match file.checks::<S>(&master, &self.directory) {
+            Some(true) => return Ok(master),
+            Some(false) => return Err(Error::Forged),
+            None => {}
+        }
         let trial = Ring { master: Some(master), directory: self.directory.clone() };
         let first = storage.list(&self.directory)?.into_iter().filter_map(|file| file.strip_suffix(".key").filter(|name| valid_name(name)).map(String::from)).min();
-        if let Some(name) = first {
-            match trial.open_kept::<S>(&name, storage) {
-                Ok(_) => {}
-                Err(Error::Damaged) => return Err(Error::Forged),
-                Err(error) => return Err(error),
-            }
+        let Some(name) = first else { return Err(Error::Forged) };
+        match trial.open_kept::<S>(&name, storage) {
+            Ok(_) => {}
+            Err(Error::Damaged) => return Err(Error::Forged),
+            Err(error) => return Err(error),
         }
         trial.master.ok_or(Error::Locked)
     }
