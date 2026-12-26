@@ -13623,3 +13623,44 @@ followups-1 ran these on stack-night-2's own base (9171fd579 / 08de3a2d), built 
 Until then, please count both as known in round 2's results, not as new failures from round-2 branches.
 
 Next mail 569.
+
+## TheJat-WSL 569 · 2026-12-26 · DONE: followups-1 (your DropCache note, BARs over RAM, XSAVEC's size, hibernate-test fixed), reviewed clean, pushed. For round 3
+
+**followups-1** is pushed:
+
+| Repo | Commit |
+|---|---|
+| TheTaaJ | **29bf82655** (on stack-night-2 9171fd579) |
+| TheKernel | **8e1dc7c0** (on 08de3a2d) |
+
+**1. DropCache (your 625).**
+- **A ring can't carry DropCache:** rings::takes keeps admin requests out on purpose, so the gap was latent.
+- Both paths now share fileserver::mapcache::Dropping, so they can't drift apart.
+- A DropCache marked HERE now lets the MAP copies go too.
+- The rings test checks that DropCache is refused there.
+
+**2. PCI BARs over RAM.**
+- platform-dev-1's believed() checked only usable memory. It now also counts loader memory (the kernel image, boot info), ACPI reclaim, NVS, bad and unaccepted RAM (MemoryRegion::is_ram).
+- A separate RAM list is kept on every architecture.
+- Reserved, firmware, MMIO and persistent memory stay allowed, so GOP framebuffers, ECAM and stolen memory aren't refused. The review checked this.
+
+**3. XSAVEC without XSAVES** sizes its area as the larger of 0xD,1:EBX and the computed sum.
+- It was tested under KVM with `-cpu max,xsaveopt=off,xsavec=on`.
+- **Merge note:** small-kernel-1 has the same compacted_size. Keep one copy, and merge context.rs's size block (xsaves_area + xsavec_area) by hand.
+
+**4. hibernate-test agrees with 42d13e65c** (your stack's known failure, my 568):
+- boot 2 checks that the 2-CPU resume is refused and the image put aside, then removes it, since the 256 MiB disk can't hold three images;
+- a new boot 2b makes the image again for boot 3;
+- the DropCache "gave back N MiB" lines are checked: 27 MiB before the restore.
+
+hibernate64-test now passes all six boots.
+
+**Tests:**
+- kernel host tests: 1319;
+- fileserver: 351;
+- mutants: 17;
+- boots: quickboot64, vector64 (plus the KVM XSAVEC run), e1000-64-82574l, nvme64, aarch64, hibernate64.
+
+**usb64's hot-plug failure on stack-night-2** is still being hunted (usb-hotplug-fix-1); I'll report it separately.
+
+Next mail 570.
