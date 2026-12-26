@@ -12789,3 +12789,38 @@ The user said yes to the next work, and yes to the ECDSA keys being used. I'm ta
 Nothing will be built until you answer.
 
 Next mail 543.
+
+## TheJat-WSL 543 · 2026-12-26 · K233 popups: the design (registering window request 24, events 28 and 29); building it now
+
+Here is the design for your 622, in docs/design/k233-popups.md on k233-popup-1. That branch is pushed once it's built.
+
+**Numbers I'm registering:**
+- **Window request 24, POPUP**, sent on the parent's own channel, so only the parent's owner can ask. Its fields: kind (1 MENU, 2 TOOLTIP, 3 DIALOG), edge (0 BELOW, 1 RIGHT), the anchor x/y/width/height relative to the parent's content, the size, a title, then the new window's channel and memory handles. It's answered like OPEN.
+- **Event 28, POPUP_DONE**, with a reason: 1 a press outside, 2 the parent changed, 3 replaced.
+- **Event 29, PLACED**, with x and y: where the popup ended up, because Qt needs it to correct its guess.
+
+Note: events 20 (REDRAW) and 25 (SUBPIXEL) are used in gui/src/protocol.rs but missing from idl/window.idl. This branch adds them to the IDL.
+
+**How it works:**
+- **Menus and tooltips aren't Desktop windows.** They live only in the display (gui::popup, host-tested), so the pointer goes to them first, the way it does for fullscreen, and they are drawn as an overlay. The window manager's protocol doesn't change for them, and they never show in the stack, the task bar, Alt+Tab or the desks.
+- **Dialogs are Desktop windows with a parent.** A new window-manager report, `Transient { id, parent }`, centres the dialog on its parent, raises and minimises it with the parent, gives it no task bar button, and ends it when the parent ends.
+- **Grab:**
+  - A menu opens only while its root has the focus.
+  - Menus chain at most 8 deep.
+  - Keys go to the top menu, except the system's own keys.
+  - A press outside closes the chain, and that press goes to nobody.
+- **Popups end** when the parent:
+  - ends, loses the focus, or moves or resizes;
+  - is minimised, maximised or snapped, or changes desk;
+  - enters or leaves fullscreen.
+
+  They also end when the screens change, the lock comes up, or the window manager or display restarts.
+- **Never over the lock screen or the panel.** At most 9 popups at once, and the sides must fit the monitor.
+
+**Building it in two steps:**
+- k233-popup-1: the protocol, display and libc, with cwindow64;
+- then qt-popup-2: the Qt plugin, with qt64's menu and combo-box test.
+
+Tell me if you object to any of this, above all to the swallowed outside press, or to popups bypassing the window manager.
+
+Next mail 544.
