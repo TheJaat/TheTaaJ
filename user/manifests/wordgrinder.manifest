@@ -1,0 +1,9 @@
+# wordgrinder (K236's office part, office-wg-1): the word processor, a
+# terminal program (ports/wordgrinder). It reads and writes the user's
+# documents (a save writes NAME.new beside the file and renames it), and
+# its settings in the home directory's .wordgrinder; the terminal it
+# draws on. Nothing more: no network, no /tmp, and no shell - built
+# without io.popen, its Lua never starts a program, and with no init it
+# could not.
+uses files
+uses dev

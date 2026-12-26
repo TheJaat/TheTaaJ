@@ -2211,6 +2211,11 @@ static void for_llvm(void)
     /* A directory made, gone into, a file made and cut, read back,
      * listed, and all of it removed. */
     check(mkdir("clibtmp", 0755) == 0, "mkdir");
+    check(mkdir("clibtmp", 0755) == -1 && errno == EEXIST, "mkdir of one there: EEXIST");
+    /* The root is there too (office-wg-1: it was EINVAL, and WordGrinder,
+     * making its settings' directories from the root on, gave up). */
+    check(mkdir("/", 0755) == -1 && errno == EEXIST, "mkdir of the root: EEXIST");
+    check(mkdir("clibtmp/..", 0755) == -1 && errno == EEXIST, "mkdir of the root by another name: EEXIST");
     char where[64] = "";
     check(chdir("clibtmp") == 0 && getcwd(where, sizeof where) && strcmp(where, "/clibtmp") == 0, "chdir, and getcwd after it");
     FILE *made = fopen("note", "w");

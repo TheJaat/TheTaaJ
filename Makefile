@@ -1610,6 +1610,11 @@ ifeq ($(HAVE_CC),yes)
 	      $(TFSTOOL_RS) rm $(RUN_DISK) share/sc/tutorial.sc > /dev/null 2>&1; \
 	      $(TFSTOOL_RS) put $(RUN_DISK) share/sc/tutorial.sc $(SC_X86_DIR)/tutorial.sc > /dev/null; } || exit 1; \
 	else echo "run-disk: sc not built (make sc64): left out"; fi
+	@# WordGrinder (office-wg-1): the word processor in a terminal. Only
+	@# if built already (make wordgrinder64), as sc.
+	@if [ -f $(WG_X86_DIR)/wordgrinder ]; then \
+	    $(call put-signed-program,$(RUN_DISK),wordgrinder,$(WG_X86_DIR)/wordgrinder) || exit 1; \
+	else echo "run-disk: WordGrinder not built (make wordgrinder64): left out"; fi
 	$(call put-vplay,$(RUN_DISK),$(VPLAY_X86_DIR)/vplay)
 	@# SSH both ways (K185): ssh to another machine, and sshd for one to
 	@# come in (sshd-2; M4's manual test begins with it).
@@ -7105,6 +7110,59 @@ else
 	@echo "FAIL: sc needs clang and lld (sudo apt install clang lld)"; exit 1
 endif
 
+# WordGrinder 0.8 (ports/wordgrinder, K236's office part, office-wg-1):
+# a word processor for the terminal - styled paragraphs and words, its
+# own .wg file, HTML, Markdown, OpenDocument (.odt), LaTeX, troff, RTF
+# and text exported, HTML, Markdown, .odt and text imported. Its Lua 5.1
+# program and libraries are built in; zlib is ports/zlib's; drawn by
+# PDCursesMod built wide and UTF-8 (beside sc's narrow build). Built by
+# tools/build-wordgrinder.sh; wordgrinder-host builds the same for this
+# machine, and wordgrinder-host-test runs WordGrinder's own 65 tests on
+# it. On the run disk only if built (make wordgrinder64), as sc.
+.PHONY: wordgrinder64 wordgrinder-aarch64 wordgrinder-host wordgrinder-host-test wordgrinder64-test
+WG_X86_DIR  = $(BUILD_DIR)/wordgrinder/x86_64
+WG_A64_DIR  = $(BUILD_DIR)/wordgrinder/aarch64
+WG_HOST_DIR = $(BUILD_DIR)/wordgrinder/host
+WG64_LOG    = $(BUILD_DIR)/wordgrinder64.log
+wordgrinder64: libc64 zlib64
+ifeq ($(HAVE_CC),yes)
+	@tools/build-wordgrinder.sh x86_64 $(WG_X86_DIR) "$(TAAJ_CFLAGS)" "$(TAAJ_LDFLAGS)" $(LIBC_A) $(C_BIN)/libz.a
+else
+	@echo "Clang or lld not found: no WordGrinder (sudo apt install clang lld)"
+endif
+
+wordgrinder-aarch64: cprogs-aarch64 zlib-aarch64
+ifeq ($(HAVE_CC),yes)
+	@tools/build-wordgrinder.sh aarch64 $(WG_A64_DIR) "$(TAAJ_A64_CFLAGS)" "$(TAAJ_A64_LDFLAGS)" $(C_A64_BIN)/libc.a $(C_A64_BIN)/libz.a
+else
+	@echo "Clang or lld not found: no WordGrinder for AArch64 (sudo apt install clang lld)"
+endif
+
+wordgrinder-host:
+	@tools/build-wordgrinder.sh host $(WG_HOST_DIR)
+
+# WordGrinder's own test suite (its tests/, build.lua's list), each run
+# as upstream's build runs it: `wordgrinder --lua TEST` in its tree; and
+# its terminal side through a pty with the keys TheTaaJ's terminal
+# sends (ports/wordgrinder/wg-pty-test.py: what patches/01 and 02 fix).
+wordgrinder-host-test: wordgrinder-host
+	@ports/wordgrinder/wg-suite.sh $(CURDIR)/$(WG_HOST_DIR)/wordgrinder $(WG_HOST_DIR)/wg-src $(BUILD_DIR)/wordgrinder-suite
+	@python3 -I ports/wordgrinder/wg-pty-test.py $(CURDIR)/$(WG_HOST_DIR)/wordgrinder ports/wordgrinder/letter.txt $(BUILD_DIR)/wordgrinder-pty
+
+# WordGrinder in a boot (ports/wordgrinder/wg-test.sh): a text file
+# made into a document, the document opened in the terminal, a paragraph
+# with a bold word typed, saved, quit; the saved document exported as
+# HTML, Markdown and .odt from the command line and the .odt imported
+# again; the files read back off the disk and checked on the host, the
+# .wg file by the host's WordGrinder too.
+wordgrinder64-test: iso64 wordgrinder64 wordgrinder-host tfstool-rs
+ifeq ($(HAVE_CC),yes)
+	@TFSTOOL=$(TFSTOOL_RS) ports/wordgrinder/wg-test.sh $(ISO64_IMG) $(WG64_LOG).disk $(WG64_LOG) $(WG_X86_DIR)/wordgrinder $(WG_HOST_DIR)/wordgrinder
+	@echo "wordgrinder64-test passed"
+else
+	@echo "FAIL: WordGrinder needs clang and lld (sudo apt install clang lld)"; exit 1
+endif
+
 # H.264 and VP9 films (K236, k236-video-1): FFmpeg 9.1's own decoders
 # and its MP4 and Matroska/WebM demuxers, LGPL only and nothing else of
 # it (ports/ffmpeg/UPSTREAM), and vplay, the player made of them, which
@@ -10592,6 +10650,7 @@ TEST64_PARTS = \
 	netsurf-window64-test \
 	netsurf-web64-test \
 	$(TEST64_SC_PARTS) \
+	$(TEST64_WG_PARTS) \
 	video-codecs64-test \
 	vplay-run64-test \
 	aarch64-video-codecs-test \
@@ -10800,6 +10859,7 @@ test64:
 	@$(if $(TEST64_A64_LLVM),,echo "test64: aarch64-clang-test and aarch64-llvm-test skipped: LLVM for AArch64 is not built (make llvm-aarch64, or TEST64_A64_TOOLS=yes)")
 	@$(if $(TEST64_A64_RUSTC),,echo "test64: aarch64-rustc-test skipped: rustc for AArch64 is not built (make rustc-aarch64, or TEST64_A64_TOOLS=yes)")
 	@$(if $(TEST64_SC_X86),,echo "test64: sc64-test skipped: sc is not built (make sc64, or TEST64_SC=yes)")
+	@$(if $(TEST64_WG_X86),,echo "test64: wordgrinder64-test skipped: WordGrinder is not built (make wordgrinder64, or TEST64_WG=yes)")
 	@MAKE="$(MAKE)" TEST_JOBS="$(TEST_JOBS)" TEST64_SHARED="$(TEST64_SHARED)" TEST64_PARTS="$(TEST64_PARTS)" sh tools/test64.sh
 
 test64-again:
@@ -10854,9 +10914,15 @@ TEST64_MESA_PARTS = $(if $(TEST64_MESA_X86),mesa64-test) $(if $(TEST64_MESA_A64)
 TEST64_SC ?= auto
 TEST64_SC_X86 = $(if $(filter yes,$(TEST64_SC)),yes,$(if $(filter auto,$(TEST64_SC)),$(if $(wildcard $(SC_X86_DIR)/sc),yes)))
 TEST64_SC_PARTS = $(if $(TEST64_SC_X86),sc64-test)
+# WordGrinder's boot (office-wg-1), as sc's: where it is built already
+# (make wordgrinder64 downloads its release), TEST64_WG=yes to build and
+# run it anyway (seconds), =no to leave it out.
+TEST64_WG ?= auto
+TEST64_WG_X86 = $(if $(filter yes,$(TEST64_WG)),yes,$(if $(filter auto,$(TEST64_WG)),$(if $(wildcard $(WG_X86_DIR)/wordgrinder),yes)))
+TEST64_WG_PARTS = $(if $(TEST64_WG_X86),wordgrinder64-test)
 # RISC-V's kernel and disk (rv-tests-1, K169): built here, once, for
 # riscv64-test, riscv64-disk-test, riscv64-pci-test and riscv64-net-test.
-TEST64_SHARED = build-bootloader user64 mkiso iso64 cprogs64 tfstool-rs uefi-loader user-aarch64 cprogs-aarch64 kernel-aarch64 aarch64-esp tcc64 tcc-aarch64 cxx64 cxx-aarch64 llvm64 $(if $(TEST64_A64_LLVM),llvm-aarch64) pdpmake64 pdpmake-aarch64 kernel-riscv64 riscv64-disk $(if $(TEST64_MESA_X86),mesa64) $(if $(TEST64_MESA_A64),mesa-aarch64) $(if $(TEST64_SC_X86),sc64 sc-host)
+TEST64_SHARED = build-bootloader user64 mkiso iso64 cprogs64 tfstool-rs uefi-loader user-aarch64 cprogs-aarch64 kernel-aarch64 aarch64-esp tcc64 tcc-aarch64 cxx64 cxx-aarch64 llvm64 $(if $(TEST64_A64_LLVM),llvm-aarch64) pdpmake64 pdpmake-aarch64 kernel-riscv64 riscv64-disk $(if $(TEST64_MESA_X86),mesa64) $(if $(TEST64_MESA_A64),mesa-aarch64) $(if $(TEST64_SC_X86),sc64 sc-host) $(if $(TEST64_WG_X86),wordgrinder64 wordgrinder-host)
 
 test64-shared: $(TEST64_SHARED)
 

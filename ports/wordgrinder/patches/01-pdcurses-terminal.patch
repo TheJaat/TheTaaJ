@@ -1,0 +1,118 @@
+--- a/src/c/arch/unix/cursesw/dpy.c
++++ b/src/c/arch/unix/cursesw/dpy.c
+@@ -33,9 +33,23 @@
+ 	intrflush(stdscr, FALSE);
+ 	//notimeout(stdscr, TRUE);
+ 	keypad(stdscr, TRUE);
++	#if defined PDCURSES
++		/* PDCurses's VT port draws A_BOLD as a brighter colour unless
++		 * told the terminal has bold (ESC [ 1 m); with the default
++		 * colours that is no change at all, and bold words looked plain.
++		 * TheTaaJ's terminal draws bold (docs/terminal.md). */
++		PDC_set_bold(TRUE);
++	#endif
+ 
+ 	#if defined A_ITALIC
+-		has_italics = !!tigetstr("sitm");
++		#if defined PDCURSES
++			/* No terminfo: PDCurses's tigetstr answers (char*)-1 for
++			 * everything. Its VT port sends ESC [ 3 m for A_ITALIC, and
++			 * TheTaaJ's terminal draws it (docs/terminal.md). */
++			has_italics = true;
++		#else
++			has_italics = !!tigetstr("sitm");
++		#endif
+ 	#endif
+ }
+ 
+@@ -70,7 +84,10 @@
+ 	attr &= andmask;
+ 	attr |= ormask;
+ 
+-	int cattr = 0;
++	/* attr_t, not int: with PDCurses's 64-bit chtype A_DIM is bit 31,
++	 * an int's sign bit, and attrset was given every bit above it set
++	 * too - the colour pair's and A_STANDOUT's among them. */
++	attr_t cattr = 0;
+ 	if (attr & DPY_ITALIC)
+ 	{
+ 		#if defined A_ITALIC
+@@ -117,7 +134,7 @@
+ {
+ 	struct timeval then;
+ 	gettimeofday(&then, NULL);
+-	u_int64_t thenms = (then.tv_usec/1000) + ((u_int64_t) then.tv_sec*1000);
++	uint64_t thenms = (then.tv_usec/1000) + ((uint64_t) then.tv_sec*1000);
+ 
+ 	for (;;)
+ 	{
+@@ -126,16 +143,19 @@
+ 		{
+ 			struct timeval now;
+ 			gettimeofday(&now, NULL);
+-			u_int64_t nowms = (now.tv_usec/1000) + ((u_int64_t) now.tv_sec*1000);
++			uint64_t nowms = (now.tv_usec/1000) + ((uint64_t) now.tv_sec*1000);
+ 
+-			int delay = ((u_int64_t) (timeout*1000)) + nowms - thenms;
++			int delay = ((uint64_t) (timeout*1000)) + nowms - thenms;
+ 			if (delay <= 0)
+ 				return -KEY_TIMEOUT;
+ 
+-			timeout(delay);
++			/* wtimeout, not timeout: the parameter "timeout" hides
++			 * curses' timeout(), which is a function in PDCurses (a
++			 * macro in ncurses, so it compiled there). */
++			wtimeout(stdscr, delay);
+ 		}
+ 		else
+-			timeout(-1);
++			wtimeout(stdscr, -1);
+ 
+ 		wint_t c;
+ 		int r = get_wch(&c);
+@@ -217,9 +237,45 @@
+ 		case KEY_MOUSE: return "KEY_MOUSE";
+ 		case KEY_RESIZE: return "KEY_RESIZE";
+ 		case 13: return "KEY_RETURN";
++		/* TheTaaJ's terminal sends Enter as "\n" in every mode (no ICRNL
++		 * to turn off); nonl() would make it "\r" elsewhere. ^J is bound
++		 * to nothing else in WordGrinder. */
++		case 10: return "KEY_RETURN";
+ 		case 27: return "KEY_ESCAPE";
+ 	}
+ 
++	#if defined PDCURSES
++		/* PDCurses has keys of its own for the modified ones, and its
++		 * keyname() says "CTL_LEFT" where ncurses's says "kLFT5", which
++		 * the code below reads: so they are named here, as ncurses's
++		 * would come out. */
++		switch (k)
++		{
++			case CTL_LEFT: return "KEY_^LEFT";
++			case CTL_RIGHT: return "KEY_^RIGHT";
++			case CTL_UP: return "KEY_^UP";
++			case CTL_DOWN: return "KEY_^DOWN";
++			case CTL_HOME: return "KEY_^HOME";
++			case CTL_END: return "KEY_^END";
++			case CTL_PGUP: return "KEY_^PGUP";
++			case CTL_PGDN: return "KEY_^PGDN";
++			case CTL_INS: return "KEY_^INSERT";
++			case CTL_DEL: return "KEY_^DELETE";
++			case ALT_LEFT: return "KEY_ALEFT";
++			case ALT_RIGHT: return "KEY_ARIGHT";
++			case ALT_UP: return "KEY_AUP";
++			case ALT_DOWN: return "KEY_ADOWN";
++			case ALT_HOME: return "KEY_AHOME";
++			case ALT_END: return "KEY_AEND";
++			case ALT_PGUP: return "KEY_APGUP";
++			case ALT_PGDN: return "KEY_APGDN";
++			case ALT_INS: return "KEY_AINSERT";
++			case ALT_DEL: return "KEY_ADELETE";
++			case KEY_SPREVIOUS: return "KEY_SPGUP";
++			case KEY_SNEXT: return "KEY_SPGDN";
++		}
++	#endif
++
+ 	static char buffer[32];
+ 	if (k < 32)
+ 	{

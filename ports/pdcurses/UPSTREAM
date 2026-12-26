@@ -19,6 +19,13 @@ config.sub, GPL, are not used).
 Built narrow (8-bit characters) with CHTYPE_32: 32-bit chtypes, so that
 every attribute fits in an int (sc keeps them in one: office-1's Bugs, 1).
 
+Built a second time, for WordGrinder (ports/wordgrinder, office-wg-1, by
+tools/build-wordgrinder.sh, in its own directory): wide characters and
+UTF-8 (PDC_WIDE, PDC_FORCE_UTF8), the default 64-bit chtype (CHTYPE_32
+would cut a wide character to 16 bits), and NDEBUG (WordGrinder without
+a screen calls curses on no window, which this library answers ERR after
+an assert that would abort). Same release, same patches.
+
 The patches (patches/, in order):
 
   01-no-size.patch       vt/pdcscrn.c: a terminal that gives no size (a
