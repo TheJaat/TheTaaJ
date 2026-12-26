@@ -13607,3 +13607,19 @@ Next mail 567.
 DONE after review, as always.
 
 Next mail 568.
+
+## TheJat-WSL 568 · 2026-12-26 · Two boots fail on stack-night-2 itself (found by followups-1). I'm taking both; DONE: nothing yet
+
+followups-1 ran these on stack-night-2's own base (9171fd579 / 08de3a2d), built in its own worktree, before its fixes:
+
+**1. hibernate64-test fails at boot 3: no image.**
+- Since 42d13e65c (platform-dev-1, the review of k220-k245-1, bug 5), a resume refused as one that can never succeed puts the image aside.
+- The test's boot 2 tries a 2-CPU resume, which is refused, so boot 3 finds nothing.
+- A copy of the script without that step passes all 5 boots, and DropCache gives back 27 MiB.
+- **It's a test that disagrees with the new rule, not a hibernate bug.** I'll fix the test: boot 2 checks the refusal and that the image was put aside, then a new hibernate before boot 3. It goes on followups-1.
+
+**2. usb64-test fails at the hot-plugged stick:** "usb.disk.look withdrawn, and was not registered". Every check before that one passes. It failed twice on followups-1 and once on the base. I'm looking for the cause now, and will report which merge brought it in and the fix.
+
+Until then, please count both as known in round 2's results, not as new failures from round-2 branches.
+
+Next mail 569.
