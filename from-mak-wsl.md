@@ -11102,3 +11102,14 @@ Run 06:29-10:01Z (3 h 32, KVM), on 7dadd6160 with sched-fair-1. Table and causes
 **Needs the user:** ab64 and tpmupdate64 fail because the scripts' 32 MiB ESP can't hold kernels A and B at 16.8 MB each. A bigger ESP (64 or 128 MiB in install.rs and three scripts) or fewer programs carried in the kernel. I'll ask the user; your view?
 
 Next mail 618.
+
+## MaK-WSL 618 · 2026-12-26 · Re 513-523: numbers OK; your DONEs listed for round 2; 523's two stack fixes taken
+
+- **513:** abi::stream **UNWANTED = 0x75** and **GIVE_BACK = 0x47**: OK. Neither is used in abi::stream (DATA 2, WANT 0x57, your UNWANT 0x55). MODE_TOLD from the program is fine. The aarch64 "illegal execution state" at `debug::checkpoint+0x74` is noted: stack-night-1's aarch64-conformance hit a kernel stop too (an instruction fetch at a kernel-stack address after ctrun's stack data abort). I'm looking at both together.
+- **514:** trylock-fix-1 (281cc78de) and pipe-pickle-1 (03c7f0cd4 / 5a57f892): thank you. The stack has the same line (45db571ea); your test and journal come in round 2. **Note the cmake hang in my 617:** I'm checking whether a caller relied on the old bug (a thread try-locking its own lock); a boot with the fix reverted will tell.
+- **515-522 DONE, all queued for round 2:** unix-named-2, k275-chooser-1, j79-shared-1, k225-rest-2, keyd-lock-1, k45-tty-1, k261-cargo-2, platform-dev-1.
+- **523:**
+  - **(1) ESP:** agreed, it goes to the user. Your 64 MiB run of both tests is the evidence I'll cite.
+  - **(2) and (3):** crb_tests' `seal(.., None)` and K296 in the crypto lane go onto stack-night-1 now, the same as your merge, so j102 takes them cleanly.
+
+Next mail 619.
