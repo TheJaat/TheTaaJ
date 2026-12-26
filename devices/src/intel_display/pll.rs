@@ -108,7 +108,8 @@ const _: () = {
     }
 };
 
-/// How far the DCO may be from its central frequency, in 0.01%.
+/// How far the DCO may be from its central frequency, in 0.01%: less
+/// than these (+1% / -6%, strictly, as Linux's skl_wrpll_try_divider).
 const ABOVE_MAX: u64 = 100;
 const BELOW_MAX: u64 = 600;
 
@@ -130,7 +131,7 @@ impl Wrpll {
                     } else {
                         (10_000 * (central_hz - dco) / central_hz, BELOW_MAX)
                     };
-                    if deviation <= allowed && best.is_none_or(|(d, _, _)| deviation < d) {
+                    if deviation < allowed && best.is_none_or(|(d, _, _)| deviation < d) {
                         best = Some((deviation, row, c));
                     }
                 }

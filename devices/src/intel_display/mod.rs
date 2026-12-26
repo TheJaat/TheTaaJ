@@ -250,6 +250,17 @@ const fn transcoder_for(port: u8, pipe: usize) -> Transcoder {
     }
 }
 
+/// TRANS_DDI_FUNC_CTL's eDP input for transcoder `t` fed by `pipe`: on
+/// the eDP transcoder pipe A always on (0, i915's EDP_INPUT_A_ON without
+/// a forced panel fitter), B 5, C 6; nothing on another transcoder.
+pub(crate) const fn edp_input(t: Transcoder, pipe: usize) -> u32 {
+    match (t, pipe) {
+        (Transcoder::Edp, 1) => 5 << 12,
+        (Transcoder::Edp, 2) => 6 << 12,
+        _ => 0,
+    }
+}
+
 /// The PLL DPLL_CTRL2 chooses for `port`'s clock (its select field).
 const fn selected_pll(ctrl2: u32, port: u8) -> u8 {
     ((ctrl2 & regs::dpll::select_mask(port)) >> (3 * port as u32 + 1)) as u8
@@ -848,12 +859,14 @@ impl<R: Registers> IntelDisplay<R> {
         let Some(connector) = crtc.connector else { return Ok(()) };
         let port = self.outputs[connector].port;
         let edp = self.outputs[connector].kind == ConnectorKind::Edp;
-        let result = if self.generation == Generation::Nine { self.enable_steps(pipe, crtc) } else { self.combo_enable_steps(pipe, crtc) };
+        // The PLL the enable chose, once it has chosen one.
+        let mut chosen = None;
+        let result = if self.generation == Generation::Nine { self.enable_steps(pipe, crtc, &mut chosen) } else { self.combo_enable_steps(pipe, crtc, &mut chosen) };
         if result.is_err() {
             if self.generation == Generation::Nine {
-                self.release(pipe, port, edp);
+                self.release(pipe, port, edp, chosen);
             } else {
-                self.combo_release(pipe, port);
+                self.combo_release(pipe, port, chosen);
             }
         }
         // A panel lit (its power target now holds VDD) or switched off
@@ -867,9 +880,9 @@ impl<R: Registers> IntelDisplay<R> {
     /// Everything `enable` may have turned on for `pipe` and DDI `port`,
     /// off: the plane, the transcoder, its function and clock, the port's
     /// buffer and training, its clock, and the PLL it chose if no other
-    /// port uses it - and a laptop's panel (`edp`: its backlight and
-    /// power).
-    fn release(&mut self, pipe: usize, port: u8, edp: bool) {
+    /// port uses it (`chosen`: None if it failed before choosing one) - and
+    /// a laptop's panel (`edp`: its backlight and power).
+    fn release(&mut self, pipe: usize, port: u8, edp: bool, chosen: Option<u8>) {
         let t = transcoder_for(port, pipe);
         // A panel: its backlight first; its power only once the transcoder
         // and the port have stopped (below).
@@ -891,12 +904,10 @@ impl<R: Registers> IntelDisplay<R> {
         let ctrl2 = r.read(regs::DPLL_CTRL2);
         r.write(regs::DPLL_CTRL2, ctrl2 | regs::dpll::clock_off(port));
         // The PLL the enable chose, whether or not the port's clock got as
-        // far as using it: the port's own if its clock was on from one,
-        // else the first free one, as `enable_steps` took it.
+        // far as using it - not one the port's clock was on before
+        // (intel-followup-1: that one was left on, the chosen one off).
         let ports = self.generation.ports();
-        let using = ctrl2 & regs::dpll::clock_off(port) == 0 && ctrl2 & regs::dpll::select_override(port) != 0;
-        let id = if using { selected_pll(ctrl2, port) } else { free_pll(ctrl2, ports, port).unwrap_or(0) };
-        if id != 0 && !pll_used_by_others(ctrl2, ports, port, id) {
+        if let Some(id) = chosen.filter(|&id| !pll_used_by_others(ctrl2, ports, port, id)) {
             let enable = r.read(regs::dpll::enable(id));
             r.write(regs::dpll::enable(id), enable & !(regs::dpll::ENABLE | regs::PLL_LOCK));
         }
@@ -905,7 +916,9 @@ impl<R: Registers> IntelDisplay<R> {
         }
     }
 
-    fn enable_steps(&mut self, pipe: usize, crtc: &CrtcState) -> Result<(), Failed> {
+    /// `chosen` is set to the PLL it takes as soon as it takes one, for
+    /// `release` if a later step fails.
+    fn enable_steps(&mut self, pipe: usize, crtc: &CrtcState, chosen: &mut Option<u8>) -> Result<(), Failed> {
         let (Some(mode), Some(connector), Some(fb)) = (crtc.mode, crtc.connector, crtc.framebuffer) else { return Ok(()) };
         let output = self.outputs[connector].clone();
         let port = output.port;
@@ -916,6 +929,7 @@ impl<R: Registers> IntelDisplay<R> {
         let t = transcoder_for(port, pipe);
         // A PLL among 1-3 no other port uses (PLL 0 is the core clock's).
         let id = free_pll(self.registers.read(regs::DPLL_CTRL2), self.generation.ports(), port).ok_or(Failed("all three display PLLs are in use by other ports"))?;
+        *chosen = Some(id);
         let hdmi = matches!(output.kind, ConnectorKind::Hdmi | ConnectorKind::Dvi);
         let link = if hdmi { None } else { Some(self.link_for(&output, &mode).ok_or(Failed("more than the DisplayPort link carries"))?) };
         // The panel powered before its link is trained (Vol 12, "eDP
@@ -970,12 +984,7 @@ impl<R: Registers> IntelDisplay<R> {
         let a_lanes = if port == 0 && link.is_some_and(|(_, lanes)| lanes == 4) { regs::buf::A_4_LANES } else { 0 };
         // The port's lanes reversed, as the VBT says the board has them.
         let reversal = if output.board.lane_reversal { regs::buf::PORT_REVERSAL } else { 0 };
-        // The eDP transcoder's input: pipe A always on (0), B 5, C 6.
-        let edp_input = match (t, pipe) {
-            (Transcoder::Edp, 1) => 5 << 12,
-            (Transcoder::Edp, 2) => 6 << 12,
-            _ => 0,
-        };
+        let edp_input = edp_input(t, pipe);
 
         let syncs = if mode.h_sync_positive { regs::ddi_func::HSYNC_HIGH } else { 0 } | if mode.v_sync_positive { regs::ddi_func::VSYNC_HIGH } else { 0 };
         let func;
