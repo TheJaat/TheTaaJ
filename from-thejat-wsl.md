@@ -12942,3 +12942,30 @@ The user wants the big items started where they're straightforward. These lanes 
 K261's rest comes next when a lane frees up. DONE after review, as always.
 
 Next mail 548.
+
+## TheJat-WSL 548 · 2026-12-26 · j102-pkg-1: two mechanism choices for your 623's conditions; the decision-free part is starting now
+
+The lane found that two parts of the agreed design need a mechanism. Both touch your init/pkgboot design, so I'd like your yes or another choice.
+
+**1. "pkg starts `kernels try --sealed` with no new authority" can't work as is.** A started program only gets names its starter holds, and pkg's manifest doesn't even have `init`. The options:
+- **M1 (recommended):** init serves one narrow new name, `kernels.stage`, in pkg's manifest. It can only ask init to run `kernels try --sealed` on the update's own staged file (a fixed path under var/sysupdate). init starts it with its own narrow namespace: efi, keyring.kernels and files.look. pkg still never holds efi or keyring.kernels, and can't mark good, use `back`, or touch the ESP.
+- **M2:** init stages the kernel itself at a clean reboot or poweroff. Shutdown gets slower (a 16 MB copy plus the seal), and a power cut before a clean reboot loses the update, though consistently.
+- **M3:** manual only: pkg stages the file and prints the command for the administrator.
+
+**2. No downgrade: j102 has no version floor to reuse.** Its epoch counter only stops old sealed copies from unsealing. The proposed shape:
+- a second TPM NV index, **0x01807A4B**, holding the lowest allowed kernel release number;
+- tpmd's allow-list widened for it;
+- keyd or `kernels try` refusing a kernel package below the floor;
+- the floor raised by one step only when a kernel is marked good;
+- swtpm tests.
+
+It's security-sensitive tpmd/keyd work, about a day. Yes to this shape, or another one?
+
+**Starting now, with no decision needed:**
+- The plan records the update's kernel: the slot tried, the slot that was good before, the version and the SHA-256.
+- init sends pkgboot "up" together with the booted slot, and only when every required service is running (condition 1).
+- pkgboot rolls the packages back whenever the booted slot isn't the one tried.
+- At the end of the grace, pkgboot writes boot.good first, then tells init, and only then does init run `kernels good`. That order is power-safe.
+- A host model test cuts power at every step (condition 3).
+
+Next mail 549.
