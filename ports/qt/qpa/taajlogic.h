@@ -203,6 +203,29 @@ struct PopupAsk {
 //   - else BELOW the point - a menu flipped by the display goes above it.
 PopupAsk popupAsk(int x, int y, int width, int height, bool submenu);
 
+// A menu whose transient parent is a window, not a menu, may still be a
+// submenu (qt-popup-2's review): QMenu takes its native parent widget's
+// window as the transient parent, so `new QMenu(title, mainWindow)` added
+// to a menu has the main window. Its parent menu is found by place:
+// Qt put a submenu beside its menu's item - its left at the menu's right
+// edge, or its right at the menu's left edge (flipped), a few pixels
+// either way, its top within the menu's height. `menus`: the open menus,
+// top first; `popup`: where Qt put the new one. The first that fits, or
+// -1: not a submenu (a menu bar's next menu, a combo box's list).
+int submenuOf(const std::vector<Rect> &menus, Rect popup);
+
+// The attempts to open a window, numbered (qt-popup-2's review): a
+// refusal's close, queued for later, is for its own attempt only - not
+// for the same window shown again and opened since.
+class Attempts {
+public:
+    unsigned next() { return ++count_; }
+    bool current(unsigned attempt) const { return attempt == count_; }
+
+private:
+    unsigned count_ = 0;
+};
+
 } // namespace taajlogic
 
 #endif

@@ -369,6 +369,23 @@ Popup popupOf(Qt::WindowFlags flags, bool parented)
     }
 }
 
+int submenuOf(const std::vector<Rect> &menus, Rect popup)
+{
+    // Fusion overlaps a submenu with its menu by a few pixels; a little
+    // more either way still counts as beside it.
+    const int slack = 12;
+    for (size_t i = 0; i < menus.size(); i++) {
+        const Rect &m = menus[i];
+        const int right = m.x + m.width;
+        const bool beside = (popup.x >= right - slack && popup.x <= right + slack)
+                            || (popup.x + popup.width >= m.x - slack && popup.x + popup.width <= m.x + slack);
+        const bool level = popup.y >= m.y - slack && popup.y < m.y + m.height;
+        if (beside && level)
+            return int(i);
+    }
+    return -1;
+}
+
 PopupAsk popupAsk(int x, int y, int width, int height, bool submenu)
 {
     const int cx = x < 0 ? 0 : (x > width ? width : x);

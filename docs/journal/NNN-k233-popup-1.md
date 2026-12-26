@@ -51,7 +51,7 @@ Found by the independent review of the first commit (each fixed in a commit afte
    - Popups now end on `Decision::Hello` (a new window manager, and every screens change, which says Hello), as the design said.
    - The room over a fullscreen root is what that window covers (its monitor), not the whole desktop.
    - With an input method on, the keys' chain is found from the desktop's focus, so a menu takes the keys before the input method's window.
-   - A dialog of a fullscreen window is refused ("its window covers the screen") - simpler than leaving fullscreen.
+   - A dialog of a fullscreen window: its window leaves fullscreen first (changed in qt-popup-2 after its review: refusing it left a modal dialog unseen, its program frozen).
    - A dialog's parent link is not kept across a display restart (K204's `Window::kept` has no field for it, and windows come back under the same numbers only by the hold): after a restart a dialog is an ordinary window. A known gap, as the design note says.
 
 ## Tests
@@ -76,5 +76,5 @@ On the host and in boots, 2026-12-26:
   - `make gui64-test` and `make quickboot64-test` must still pass (no popup is used there).
   - gui, protocols and servicefile host tests, `make idl-check`.
 - **By hand:** nothing uses popups yet but cwindow (`cwindow` in a terminal, then g, Alt+F8 and the keys above). qt-popup-2 brings QMenu and QComboBox.
-- **Known limits:** a dialog's parent is not kept across a display restart (bug 9); a dialog of a fullscreen window is refused; no screen reader announcement of a menu yet; a popup is not animated; touch does not open or end popups beyond its pointer emulation.
+- **Known limits:** a dialog's parent is not kept across a display restart (bug 9); no screen reader announcement of a menu yet; a popup is not animated; touch does not open or end popups beyond its pointer emulation.
 - **Reviewed:** the whole diff re-read before commit - the display's popup paths (request, pointer, keys, close, draw in all four composition paths, frames) and the Desktop family operations against the manager's copy. Found: bugs 1-3 above, and that a popup's hold names (`kept`, `door`, `scale`) were forgotten on close although a popup never had them - now skipped. Then an independent reviewer read the first commit: bugs 5-9, fixed after it.

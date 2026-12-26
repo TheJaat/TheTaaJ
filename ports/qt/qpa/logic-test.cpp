@@ -306,10 +306,35 @@ static void popups()
     CHECK(a.x == 0 && a.y == 0);
 }
 
+static void submenus()
+{
+    // The File menu at (201, 193), 94x69.
+    const std::vector<Rect> one{{201, 193, 94, 69}};
+    CHECK(submenuOf(one, Rect{289, 193, 84, 48}) == 0);  // Fusion's overlap, right
+    CHECK(submenuOf(one, Rect{295, 230, 84, 48}) == 0);  // exactly beside, lower item
+    CHECK(submenuOf(one, Rect{123, 193, 84, 48}) == 0);  // flipped left (right at 207)
+    CHECK(submenuOf(one, Rect{201, 193, 84, 48}) == -1); // over it: a menu bar's next menu at the same place
+    CHECK(submenuOf(one, Rect{260, 193, 94, 69}) == -1); // the menu bar's Edit menu, beside File's item
+    CHECK(submenuOf(one, Rect{289, 262, 84, 48}) == -1); // below the menu's foot
+    CHECK(submenuOf(one, Rect{289, 170, 84, 48}) == -1); // above its top
+    CHECK(submenuOf({}, Rect{289, 193, 84, 48}) == -1);
+    // Two open, top first: the submenu's own submenu goes with the top.
+    const std::vector<Rect> two{{289, 193, 84, 48}, {201, 193, 94, 69}};
+    CHECK(submenuOf(two, Rect{367, 200, 60, 40}) == 0);
+    CHECK(submenuOf(two, Rect{289, 210, 84, 48}) == 1);
+    // Attempts: a queued close of an old one is stale.
+    Attempts attempts;
+    const unsigned first = attempts.next();
+    CHECK(attempts.current(first));
+    const unsigned second = attempts.next();
+    CHECK(!attempts.current(first) && attempts.current(second));
+}
+
 int main()
 {
     keys();
     popups();
+    submenus();
     assembler();
     mouse();
     pixels();

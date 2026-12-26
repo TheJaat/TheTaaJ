@@ -109,10 +109,15 @@ private:
     // the window it is placed against: PLACED is from its top-left.
     taajlogic::Popup m_popup = taajlogic::Popup::None;
     QPointer<QWindow> m_parent;
-    // Where and how big Qt last asked it to be: a menu or tool tip Qt
-    // moves or resizes once open is opened again there (the display has
+    // Where and how big Qt last asked it to be, and what it was opened
+    // for: a menu or tool tip Qt moves or resizes once open is opened
+    // again there, once for a resize and a move together (the display has
     // no move or resize for popups; QToolTip reuses its label).
     QRect m_asked;
+    QRect m_openedFor;
+    bool m_reopenDue = false;
+    // Its attempts to open: a refusal's queued close is for its own.
+    taajlogic::Attempts m_attempts;
     QSize m_size;
     WId m_id;
     bool m_exposed = false;

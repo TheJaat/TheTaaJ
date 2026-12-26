@@ -14,15 +14,16 @@
 // And its popups (qt-popup-2, K233), each a window of the display's:
 //
 //   [qtdemo] menu: ITEM                 an item of the File menu (Alt+F)
-//                                       or its Recent submenu chosen
+//                                       or its Recent or More submenu
+//                                       chosen
 //   [qtdemo] menu closed                the File menu closed
 //   [qtdemo] combo: TEXT                the colour list (F5 opens it)
 //   [qtdemo] tool tip shown             F2: a tool tip below the field
 //   [qtdemo] dialog WxH                 F3: a dialog of the window
 //   [qtdemo] dialog closed              it closed (Escape)
 //   [qtdemo] painted: NAME              a popup drawn, once each time it
-//                                       is shown (file, recent, colours,
-//                                       qtooltip_label): what qt-test.sh
+//                                       is shown (file, recent, more,
+//                                       colours, qtooltip_label): what qt-test.sh
 //                                       waits for before a picture
 //
 // It starts with sixteen rows, "one" to "sixteen", so that the middle of
@@ -149,17 +150,23 @@ int main(int argc, char **argv)
     layout->addWidget(list);
     layout->addLayout(buttons);
 
-    // The popups (qt-popup-2): a menu bar's File menu, with Recent - a
-    // submenu - first, so that Alt+F then Right opens both; a colour
-    // list; a tool tip and a dialog on keys.
+    // The popups (qt-popup-2): a menu bar's File menu - Open first, for
+    // the mouse; Recent, a submenu as addMenu makes it; More, a submenu
+    // made as many programs do, a child of the window (so Qt gives it the
+    // window as its transient parent, not the menu); Save. A colour list;
+    // a tool tip and a dialog on keys.
     auto *bar = new QMenuBar;
     QMenu *file = bar->addMenu(QStringLiteral("&File"));
     file->setObjectName(QStringLiteral("file"));
+    file->addAction(QStringLiteral("&Open"));
     QMenu *recent = file->addMenu(QStringLiteral("&Recent"));
     recent->setObjectName(QStringLiteral("recent"));
     for (const char *name : {"first", "second"})
         recent->addAction(QString::fromLatin1(name));
-    file->addAction(QStringLiteral("&Open"));
+    auto *more = new QMenu(QStringLiteral("&More"), &window);
+    more->setObjectName(QStringLiteral("more"));
+    more->addAction(QStringLiteral("third"));
+    file->addMenu(more);
     file->addAction(QStringLiteral("&Save"));
     layout->setMenuBar(bar);
     // (A submenu's choice is its parent menu's triggered too.)
