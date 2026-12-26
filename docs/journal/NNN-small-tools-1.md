@@ -51,6 +51,8 @@ Booted on this branch: `imaged64-test` and `dynpaged64-test` passed (Testing not
 
 The other changes are two disk recipes and a test's checks; each test passed the first time it ran.
 
+- **The independent review** found no real bugs. From it: `tools/rustc-recipe-check.sh` deleted whatever OUT it was given (`... check.sh .` would have deleted the tree it ran in). It now refuses an existing OUT unless the check made it (a `.rustc-recipe` marker inside); checked by hand: `. ` refused, the tree intact, a fresh path passes, and `make rustc-recipe-check` still passes.
+
 ## Not done
 
 - **clang's driver linking C++ with libc++.so.** `tools::taaj::constructLinkJob` (`ports/llvm/clang/lib/Driver/ToolChains/Gnu.cpp`) adds no C++ library for any link. What is needed:

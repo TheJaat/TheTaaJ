@@ -20,7 +20,13 @@ fail() { echo "FAIL: rustc-recipe: $*" >&2; exit 1; }
 [ -n "$RUSTC" ] || fail "no rustc"
 command -v objcopy > /dev/null || fail "no objcopy (binutils)"
 
+# OUT is deleted first: refuse anything but a fresh directory or one this
+# check made (its marker), so a mistyped argument cannot delete a tree.
+if [ -e "$OUT" ] && [ ! -e "$OUT/.rustc-recipe" ]; then
+    fail "$OUT exists and is not a rustc-recipe directory (no .rustc-recipe in it)"
+fi
 rm -rf "$OUT" && mkdir -p "$OUT/make" "$OUT/cargo" || fail "cannot make $OUT"
+touch "$OUT/.rustc-recipe"
 make -s -f "$ROOT/tools/rustc-recipe.mk" ROOT="$ROOT" OUT="$OUT/make" RUSTC="$RUSTC" > "$OUT/make.log" 2>&1 \
     || { cat "$OUT/make.log" >&2; fail "the makefile's build failed"; }
 make -s -f "$ROOT/tools/rustc-recipe.mk" ROOT="$ROOT" programs > "$OUT/programs" || fail "the makefile's programs"
