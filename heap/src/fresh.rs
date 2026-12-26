@@ -158,6 +158,29 @@ mod tests {
         unsafe { std::alloc::dealloc(memory, layout) };
     }
 
+    /// `Fresh::default()` is `Fresh::new()`: an empty table, so nothing
+    /// is fresh until a region is added (heap-coverage-1: the impl, there
+    /// for clippy's `new_without_default`, was never run). And a region's
+    /// edges: its end is not in it, and one reaching the top of the
+    /// address space ends there rather than wrapping to a small number
+    /// (which would put no block in it), as does a block's end.
+    #[test]
+    fn the_default_follows_nothing_and_regions_end_where_they_say() {
+        let mut fresh = Fresh::default();
+        assert!(!fresh.take(0, 16), "no region yet");
+        assert!(!fresh.take(0x10000, 16), "no region yet");
+        fresh.add(0x10000, 0x1000);
+        assert!(!fresh.take(0x11000, 16), "the region's end is past it");
+        assert!(fresh.take(0x10ff0, 16), "its last unit, past the mark");
+        assert!(!fresh.take(0x10000, 16), "below the mark the last unit raised");
+
+        let top = usize::MAX - 0xfff;
+        fresh.add(top, 0x2000);
+        assert!(fresh.take(top, 0x100), "a region whose end saturates");
+        assert!(fresh.take(top + 0x800, usize::MAX), "a block whose end saturates");
+        assert!(!fresh.take(usize::MAX - 16, 16), "the mark is at the top");
+    }
+
     #[test]
     fn the_mark_rises_and_unknown_regions_are_never_fresh() {
         let mut fresh = Fresh::new();
