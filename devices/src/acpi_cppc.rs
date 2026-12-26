@@ -331,6 +331,39 @@ mod tests {
         assert_eq!(parse_cpc(&Object::Package(zero)), Err("_CPC's highest performance is 0"));
     }
 
+    /// Where each control is written, as power says it: a port, memory,
+    /// a fixed value, not supported, another space by number; and
+    /// autonomous selection off, through a register, or not said.
+    #[test]
+    fn each_place_a_control_is_written_is_said() {
+        let Object::Package(good) = cpc3([40, 30, 12, 8], 0, 0) else { unreachable!() };
+        let with = |changes: &[(usize, Object)]| {
+            let mut items = good.clone();
+            for (n, o) in changes {
+                items[*n] = o.clone();
+            }
+            describe(&parse_cpc(&Object::Package(items)).unwrap())
+        };
+        let said = with(&[(7, reg(SYSTEM_IO, 0xB2)), (8, reg(SYSTEM_MEMORY, 0xFED0_0000)), (9, Object::Integer(40)), (17, Object::Integer(0))]);
+        assert!(said.ends_with("; desired through port 0xb2, minimum memory at 0xfed00000, maximum fixed at 40; autonomous selection off"), "{said}");
+        let said = with(&[(8, reg(SYSTEM_MEMORY, 0)), (9, reg(0x02, 0x40)), (17, reg(0x03, 0x10))]);
+        assert!(said.ends_with("; desired through the CPU's MSRs, minimum not supported, maximum space 0x2; autonomous selection through space 0x3"), "{said}");
+        // No autonomous selection: nothing said of it.
+        let said = with(&[(17, reg(SYSTEM_MEMORY, 0))]);
+        assert!(said.ends_with("; desired, minimum and maximum through the CPU's MSRs"), "{said}");
+    }
+
+    /// A nominal performance of 0 gives no frequency (no division by 0),
+    /// whatever the frequencies say.
+    #[test]
+    fn a_nominal_of_0_has_no_frequency() {
+        let mut c = parse_cpc(&cpc3([40, 30, 12, 8], 800, 3000)).unwrap();
+        c.nominal = Some(0);
+        c.lowest = Some(0);
+        assert_eq!((c.mhz(0), c.mhz(40)), (None, None));
+        assert_eq!(c.levels(), [(40, None), (0, None), (12, None)]);
+    }
+
     #[test]
     fn the_fake_processors_cpc_through_the_interpreter() {
         let mut aml = Interpreter::new();

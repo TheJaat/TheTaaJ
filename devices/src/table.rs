@@ -738,6 +738,65 @@ mod tests {
         assert_eq!(line_of("a\nb b\nc", 3), "c");
     }
 
+    /// More of the form: words a line may not have, numbers too long,
+    /// hexadecimal in either case.
+    #[test]
+    fn a_tables_words_and_numbers_are_checked() {
+        let kinds = || {
+            let mut t = String::new();
+            for kind in Kind::ALL {
+                t += &std::format!("kind {} 1\n", kind.name());
+            }
+            t
+        };
+        let bad: &[(&str, &str)] = &[
+            ("driver usb usb 101 pci-list intel-card intel-i219\n", "pci-list takes one name"),
+            ("driver hid input 3 mmio 18 19\n", "mmio takes one virtio kind"),
+            // One word more than the longest row (pci-ids and IDS_MAX numbers, and one more).
+            ("driver blk disk 265 pci-ids 1af4 1 2 3 4 5 6 7 8 9 10\n", "too many words on a line"),
+            // Nine digits: no number, however small (leading zeros).
+            ("driver blk disk 000000265 mmio 2\n", "DMA pages"),
+            ("driver blk disk 265 pci-ids 1af4 000001001\n", "16-bit"),
+            ("driver blk disk 265 mmio 000000002\n", "above 0"),
+        ];
+        for (row, what) in bad {
+            let error = parse(text(kinds() + row)).unwrap_err();
+            assert_eq!(error.line, Kind::ALL.len() + 1, "{row:?}: {error:?}");
+            assert!(error.what.contains(what), "{row:?}: {error:?}");
+        }
+        // Upper-case hexadecimal is the same number; eight digits are a number.
+        let table = parse(text(kinds() + "driver blk disk 00000265 pci-ids 1AF4 1001 10Aa\n")).unwrap();
+        let Match::PciIds(vendor, ids) = table.rows()[0].matches else { panic!("{:?}", table.rows()[0].matches) };
+        assert_eq!((vendor, ids.as_slice(), table.rows()[0].dma_pages), (0x1af4, &[0x1001, 0x10aa][..], 265));
+        // What a build that stops prints of a row.
+        assert_eq!(std::format!("{:?}", table.rows()[0].matches), "PciIds(6900, [4097, 4266])");
+    }
+
+    /// The match words' own guard, under parse's (which never hands it a
+    /// row without them), and the word cut by bytes: a cut through a
+    /// character is no word, never a panic.
+    #[test]
+    fn a_row_without_match_words_and_a_cut_character_are_refused() {
+        let mut words: [&'static str; WORDS_MAX] = [""; WORDS_MAX];
+        words[..4].copy_from_slice(&["driver", "blk", "disk", "265"]);
+        assert!(matches!(matches(&words, 4, 4), Err("a driver row with nothing to match")));
+        assert_eq!(slice("blk é", 0, 3), "blk");
+        assert_eq!(slice("blk é", 4, 5), "");
+        assert_eq!(number("", 10, 64), None);
+    }
+
+    /// `check`'s counts and classes, beyond the mutations below: a class
+    /// driver matched by ids, and a third screen.
+    #[test]
+    fn check_refuses_a_class_driver_by_ids_and_a_third_screen() {
+        let by_ids = TABLE_TEXT.replacen("pci-class 01 06 01", "pci-ids 8086 2922", 1);
+        assert_ne!(by_ids, TABLE_TEXT);
+        assert_eq!(read(by_ids).unwrap_err().what, "a class-matched driver's row is not its crate's CLASS, SUBCLASS (and INTERFACE)");
+        let three = TABLE_TEXT.replacen("kind gpu 2", "kind gpu 3", 1);
+        assert_ne!(three, TABLE_TEXT);
+        assert_eq!(read(three).unwrap_err().what, "kind gpu: init has two places for screens (a virtio GPU, a standard VGA)");
+    }
+
     /// Hand mutations of the real table, each one a mistake someone
     /// could make while adding a driver: each must be refused (`parse`,
     /// `check` - the build stops), or else change what some device gets,
