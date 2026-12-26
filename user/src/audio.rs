@@ -118,6 +118,14 @@ impl Audio {
         }
     }
 
+    /// A sound card by its own name, a driver's channel itself (no
+    /// stream of the audio service's): the Bluetooth headsets' card,
+    /// "bluetooth.audio" (k219-a2dp-1), for `bt play`.
+    pub fn named(name: &str) -> Result<Audio, AudioError> {
+        let service = crate::services().ok_or(AudioError::NoCard)?.lookup(name).map_err(|_| AudioError::NoCard)?;
+        Ok(Audio { driver: service })
+    }
+
     /// The channel to the audio service, to wait on (volume-kept-2): it
     /// is ready when the service went (a closed peer), since answers
     /// come on channels of their own and nothing else is sent on it.

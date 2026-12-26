@@ -205,6 +205,14 @@ pub enum Note {
     ClassicAsks { device: usize, psm: u16 },
     /// Its ROM, given firmware (k219-firmware-1).
     Firmware(Firmware),
+    // The headset (k219-a2dp-1).
+    /// Its AVDTP acceptor did this (a stream configured, opened, started,
+    /// ...; or a command refused).
+    Audio { device: usize, event: crate::avdtp::Event },
+    /// What it has heard: frames decoded, packets lost (sequence numbers
+    /// skipped), packets or frames not read, and the sound's level (the
+    /// left channel's RMS since the last note).
+    Heard { device: usize, frames: u32, lost: u32, bad: u32, level: u16 },
 }
 
 /// What the radio says.
@@ -1106,7 +1114,7 @@ fn advertise(device: &Device, out: &mut dyn FnMut(Out)) {
 
 #[path = "sim_classic.rs"]
 mod bredr;
-pub use bredr::{hid_record, ClassicDevice, CLASSIC_AGAIN_TYPED, CLASSIC_ALL, CLASSIC_AWAY_MS, CLASSIC_DEVICES, CLASSIC_JUST_WORKS, CLASSIC_JUST_WORKS_TYPED, CLASSIC_KEYBOARD, CLASSIC_OWN_CHANNELS_MS, CLASSIC_PAGES_MAX, CLASSIC_PAGE_MS, CLASSIC_TYPED, CLASS_KEYBOARD, PASSKEY_TYPING_MS, SDP_PIECE};
+pub use bredr::{hid_record, ClassicDevice, CLASSIC_AGAIN_TYPED, CLASSIC_ALL, CLASSIC_AWAY_MS, CLASSIC_DEVICES, CLASSIC_HEADSET, CLASSIC_JUST_WORKS, CLASSIC_JUST_WORKS_TYPED, CLASSIC_KEYBOARD, CLASSIC_OWN_CHANNELS_MS, CLASSIC_PAGES_MAX, CLASSIC_PAGE_MS, CLASSIC_TYPED, CLASS_HEADSET, CLASS_KEYBOARD, HEADSET_TAKES, HEARD_EVERY, PASSKEY_TYPING_MS, SDP_PIECE};
 use bredr::ClassicKeyboard;
 
 #[path = "sim_firmware.rs"]

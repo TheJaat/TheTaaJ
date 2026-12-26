@@ -19,6 +19,11 @@
 //!   bt forget ADDRESS [random] forgets a device's bond
 //!   bt cancel                  gives up a pairing running
 //!
+//! And on "bluetooth.audio" (k219-a2dp-1), the headsets' sound card:
+//!
+//!   bt play [SECONDS]          a 440 Hz tone on the headset (2 s; 1 to
+//!                              30), as any program's sound would go
+//!
 //! While pairing, what the method needs: six digits to type on the device
 //! (then Enter on it), six digits the device shows to type here, or six
 //! digits to compare and answer y or n. The host is not discoverable and
@@ -196,6 +201,33 @@ fn address_words(words: &[&str]) -> Option<(alloc::string::String, u8)> {
     }
 }
 
+/// `bt play`: a 440 Hz tone, 48 kHz stereo, on "bluetooth.audio" - the
+/// headset btd drives (k219-a2dp-1). Returns once it has all been sent.
+fn play(seconds: u32) -> Result<(), &'static str> {
+    use taaj::audio::{Audio, SAMPLES_MAX};
+    let card = Audio::named("bluetooth.audio").map_err(|_| "this program was not given the headsets' sound card")?;
+    let mut text = [0u8; 160];
+    if let Ok(n) = card.info(&mut text) {
+        println!("bt: {}", core::str::from_utf8(&text[..n]).unwrap_or("?"));
+    }
+    card.start(48_000, 2).map_err(|e| e.describe())?;
+    let frames = 48_000 * seconds as usize;
+    let mut chunk = alloc::vec::Vec::with_capacity(SAMPLES_MAX);
+    for n in 0..frames {
+        let v = (hda::mix::sin(2.0 * core::f64::consts::PI * 440.0 * n as f64 / 48_000.0) * 8000.0) as i16;
+        for _ in 0..2 {
+            chunk.extend_from_slice(&v.to_le_bytes());
+        }
+        if chunk.len() + 4 > SAMPLES_MAX || n + 1 == frames {
+            card.samples(&chunk).map_err(|e| e.describe())?;
+            chunk.clear();
+        }
+    }
+    card.drain().map_err(|e| e.describe())?;
+    println!("bt: played a 440 Hz tone for {seconds} s");
+    Ok(())
+}
+
 fn main() -> i64 {
     let arguments = taaj::arguments();
     let words: alloc::vec::Vec<&str> = arguments.iter().map(|w| w.as_str()).collect();
@@ -219,6 +251,14 @@ fn main() -> i64 {
             };
             ask(service, |out| Scan { seconds }.encode(out), u64::from(seconds) * 100 + 500)
         }
+        ["play"] | ["play", _] => match words.get(1).map(|w| w.parse::<u32>()) {
+            None => play(2),
+            Some(Ok(s)) if (1..=30).contains(&s) => play(s),
+            Some(_) => {
+                eprintln!("bt: a tone lasts 1 to 30 seconds");
+                return 2;
+            }
+        },
         ["pair" | "forget" | "bonds" | "cancel", ..] => {
             let Some(admin_service) = taaj::services().and_then(|services| services.lookup("bluetooth.admin").ok()) else {
                 eprintln!("bt: this program was not given Bluetooth's administration");
@@ -236,7 +276,7 @@ fn main() -> i64 {
             }
         }
         _ => {
-            eprintln!("usage: bt radios | scan [SECONDS] | list | pair ADDRESS [random|classic] | bonds | forget ADDRESS [random] | cancel");
+            eprintln!("usage: bt radios | scan [SECONDS] | list | pair ADDRESS [random|classic] | bonds | forget ADDRESS [random] | cancel | play [SECONDS]");
             return 2;
         }
     };
