@@ -562,7 +562,9 @@ impl Window {
     }
 
     /// The file the last `Event::Chosen` brought: open to read for an
-    /// open, to write for a save. Taken once.
+    /// open, to write only for a save (its channel refuses reads, k275-
+    /// chooser-1). Taken once; one not taken is closed by the next
+    /// answer.
     pub fn chosen(&self) -> Option<Handle> {
         self.chosen.take()
     }
@@ -657,8 +659,11 @@ impl Window {
             }
             handles = rest;
         }
-        if let (Some(Event::Chosen { status: gui::chooser::Status::Picked, .. }), [file, rest @ ..]) = (Event::decode(&buffer[..n]), handles) {
-            if let Some(old) = self.chosen.replace(Some(*file)) {
+        // The chooser's answer: the file of a pick not taken before is
+        // closed whatever this one says, and only a Picked answer's
+        // handle is kept (k275-chooser-1, `gui::chooser::chosen_handles`).
+        if let Some((file, rest)) = gui::chooser::chosen_handles(Event::decode(&buffer[..n]).as_ref(), handles) {
+            if let Some(old) = self.chosen.replace(file) {
                 let _ = crate::close(old);
             }
             handles = rest;

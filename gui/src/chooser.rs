@@ -453,10 +453,42 @@ impl MachineStart {
     }
 }
 
+/// What a window does with the handles of a message it received, if
+/// the message is the chooser's answer (`protocol::Event::Chosen`):
+/// Some((file, rest)) - `file` the picked file's handle, to keep in place
+/// of the one kept before (which is closed: a pick never taken is not
+/// kept past the next answer, whatever it says), `rest` the handles left
+/// to close. Only a Picked answer's first handle is a file; any other
+/// answer, and a Picked one with no handle, keeps none - so an old pick
+/// is never handed out as a new one's (k275-chooser-1). None for any
+/// other message.
+pub fn chosen_handles<'a, H: Copy>(event: Option<&crate::protocol::Event>, handles: &'a [H]) -> Option<(Option<H>, &'a [H])> {
+    match (event?, handles) {
+        (crate::protocol::Event::Chosen { status: Status::Picked, .. }, [file, rest @ ..]) => Some((Some(*file), rest)),
+        (crate::protocol::Event::Chosen { .. }, _) => Some((None, handles)),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use alloc::string::ToString;
+
+    #[test]
+    fn a_window_keeps_only_the_last_picks_file() {
+        use crate::protocol::Event;
+        let picked = Event::Chosen { status: Status::Picked, name: "a" };
+        assert_eq!(chosen_handles(Some(&picked), &[7u64, 8]), Some((Some(7), &[8u64][..])), "the first handle is the file");
+        assert_eq!(chosen_handles(Some(&picked), &[] as &[u64]), Some((None, &[][..])), "picked with no file: nothing kept, not the old one");
+        for status in [Status::Cancelled, Status::Failed, Status::Refused] {
+            let answer = Event::Chosen { status, name: "" };
+            assert_eq!(chosen_handles(Some(&answer), &[9u64]), Some((None, &[9u64][..])), "{status:?}: nothing kept, the handle closed");
+            assert_eq!(chosen_handles(Some(&answer), &[] as &[u64]), Some((None, &[][..])), "{status:?}: an old pick let go");
+        }
+        assert_eq!(chosen_handles(Some(&Event::Redraw), &[9u64]), None, "not an answer: the kept file stays");
+        assert_eq!(chosen_handles(None, &[9u64]), None);
+    }
 
     #[test]
     fn only_plain_names_are_names() {
