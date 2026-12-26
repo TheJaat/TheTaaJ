@@ -237,6 +237,207 @@ Kernel: clean merge of 7c08c41e (the aarch64 free-range fix kept)
   - **Left to j115-commit-2:** version 4 in idl/block.idl (Described's
     FUA byte, request WriteManyFua 13).
 
+## 5. TheJat-WSL's groups 4-7 (mails 441, 497, 498), phase 2
+
+The coordinator's change of plan: these go in before the one full test,
+so that it covers everything. Origin tips, in the coordinator's order,
+each with its kernel commit merged into TheKernel's stack-night-1 first.
+No dry run covers groups 4 and 5; origin/stack-g6-1 and stack-g7-1
+(TheJat-WSL's) are the references for 6 and 7.
+
+Pre-check: every listed branch exists on origin. The only one holding
+an OUT branch is j78-cache-2 (j78-cache-1, allowed inside it).
+
+### Group 4: k175-5b-2 (43b1ac99d, TheKernel 7e4c13b5)
+
+It holds every k175-*, k172-loader-1, k172-1, k173-1/2 and m9-1 (m9-1
+already in). TheKernel 4d240187, TheTaaJ 4c0d82a29.
+
+- **The 32-bit layout (k175-4) met k169-sv39-2's RISC-V half.** Both
+  are kept: 64-bit RISC-V keeps the SV39 shape (end 0x40_0000_0000,
+  stack top 0x3F_FFFF_0000), 32 bits use W32.
+  - abi/src/lib.rs:
+    - `USER_END` and `stack::TOP` are per width, and on 64 bits per CPU
+      (`user_space::NATIVE`).
+    - The `user_space` module (k169) and the `layout` module (k175)
+      both stay. `user_space`'s const assert runs on 64-bit builds only.
+    - `layout` gets an `SV39` layout (the kernel's
+      `memory::user_layout::SV39` areas). Its 64-bit `NATIVE` is SV39
+      on RISC-V, else W64. Without it k175's assert
+      `NATIVE.user_end == USER_END` would fail on riscv64.
+    - `sound(&SV39, ...)` is asserted, and a host test checks SV39
+      against the kernel's numbers.
+  - kernel64/src/memory/windows.rs gets `SV39` windows, at
+    `riscv64::half`'s places, using what the PC uses of each region;
+    `NATIVE` picks it on RISC-V. mm.rs then takes k175's
+    `WINDOWS.*` constants.
+    - The 64-bit fixed-places assert is limited to non-RISC-V.
+    - k169's room checks are kept, written against the windows.
+  - process.rs: `MAPPING_AREA`/`PROGRAM_AREA` from abi (k175). On 64
+    bits a const block asserts they equal `user_layout::NATIVE`'s
+    (k169), and that `STACK_SLIDE == abi::stack::SHIFT_MAX`.
+  - selftest.rs: `TEST_PAGE` per width and CPU. selftest/user.rs: the
+    ASLR ranges from abi for every width.
+  - paging.rs `MapError`: both `NotMapped` and `OutOfRange`.
+  - mm.rs: the firmware map kept (`FIRMWARE_MAP`), then K175's
+    low-memory part (`low_part`, the "left out" line).
+  - memory/mod.rs: `user_layout` and `windows` both.
+- **libc/src/system.rs: j122-rest-1's `Rusage::of` x k175-6b's
+  Timevals** (mail 441's known conflict): `of` builds `Timeval`s, and
+  k175's size asserts stay.
+- Makefile `.PHONY`: k175's user-s390x, user-mips64el, user-sparc64.
+- Host tests after it: abi 128, kernel64 lib 916.
+
+### Group 5
+
+- **k166-1** (3bc2ab6cb), TheTaaJ e63eb8a0f. 698 of its 715 files are
+  ports/llvm's new upstream targets (its import). Only `.PHONY`
+  conflicted.
+- **k173-4** (f0e12c138, holds k172-2; TheKernel 3b96f444).
+  - windows.rs: `SV39` beside K173's `WMIPS`/`WSPARC`. `NATIVE` is SV39
+    on RISC-V, WMIPS/WSPARC on theirs, else W64.
+  - mm.rs: the fixed-places assert excludes RISC-V, MIPS64 and SPARC64.
+  - paging.rs: K173's multi-page root (`allocate_block_of`,
+    `table_at`) with the stack's `no_global: false`.
+  - selftest.rs `TEST_PAGE`: RISC-V's `SELFTEST_PAGE`, MIPS64's xkseg
+    page, else the PC's.
+  - Host tests: kernel64 lib 964.
+- **k172-3** (b89c02c24; TheKernel 4b9b810e).
+  - abi: `VirtioDevice::VERSION_CHANNEL` beside k161-pagesize-2's
+    `offset_in_page(page_size)` (k172-3 had the old `% 4096` form).
+  - user/src/bin/serial.rs: the port per CPU. PL011, or the 16550
+    (RISC-V, MIPS64, and the 32-bit PC through I/O ports), or s390x's
+    SCLP console through its device handle.
+- **k172-4** (a265875aa; TheKernel c6d0d929).
+  - It holds k175-5b-2 and k166-1 through its own merges (TheKernel
+    f1bc011a). So 16 kernel files conflicted, nearly all over cfg-list
+    order.
+  - Checked line by line: every line on k172-4's side is in the
+    stack's, or is a shorter cfg list than the stack's, which adds
+    MIPS64 and SPARC64. The exceptions are in paging.rs, so the stack's
+    side was kept everywhere else.
+  - paging.rs: the stack's, plus k172-4's own `root_entries` by the top
+    level's shape (s390x's root is a 2048-entry region-first table, not
+    256) and its two tests (`f.root_entries() == 2048`,
+    `without_edat_the_s390x_direct_map_is_pages`).
+    - Under the recursive merge base, `next_table` showed `level` twice,
+      and the automatic merge dropped both. The stack's
+      `(.., user, level, frames)` signature and calls are kept.
+  - Makefile: the stack's, plus k172-4's `s390x-disk` and
+    `cprogs-s390x` (and in `.PHONY`). s390x-test runs on that disk, and
+    the stack's `QEMU_S390X` lookup (~/opt/qemu-s390x) is kept.
+  - serial.rs: the stack's (a superset, with MIPS64).
+  - Host tests: kernel64 lib 981; both new tests pass.
+- **k173-5** (70d1c40c2; TheKernel efce1162).
+  - serial.rs: k173-5's, a strict superset (SPARC64's EBus 16550).
+  - selftest/user.rs: the stack's abi ranges with k173-5's
+    `code_moves` (SPARC64's programs are fixed).
+  - Host tests: kernel64 lib 987.
+- Build after group 5: `make user64 kernel64` clean, no warnings.
+- **Cross-builds after group 5** (`make -k kernel-riscv64 kernel-i686
+  kernel-mips64el kernel-sparc64 kernel-s390x`; none of these is in
+  TEST64_PARTS - only riscv64's tests are):
+  - kernel-riscv64 built clean, with k169-sv39's half and k175's
+    layouts together.
+  - **Mine, fixed:** mm.rs's MMIO room check, which I had written at
+    k175-5b-2, overflowed on SPARC64, whose image is below 4 GiB
+    (WSPARC). It now skips SPARC64, and PowerPC64 later. TheKernel
+    commit "mm.rs's device-window room check not on SPARC64".
+  - **Fixed:** serial.rs's `REGISTERS_AT` warned unused in user-i686's
+    and user-s390x's builds. It is now defined only where registers are
+    mapped.
+  - The stepee linker note "cannot find entry symbol _start" for i686
+    is expected (k175-5b-2's journal).
+  - **Not fixed: cross-branch gaps.** The new kernels (i686, MIPS64,
+    SPARC64, s390x; and PowerPC64, ARMv7, RV32 from ports-64-jit-1)
+    lack what stack branches added for the PC, AArch64 and RISC-V 64.
+    Their builds fail:
+    - `threads.rs` calls `context::FpArea::new(uses)` (k254-fpu-1). The
+      new ports' context.rs have no `new`. RISC-V's has it.
+    - `arch/aarch64/watchdog.rs`, which these ports include by path,
+      uses `super::gic` and `super::pnmi` (k223-arm-1's pseudo-NMIs).
+      On i686 also x86's `timer` and a u64 register class.
+    - device.rs's `op::OPREGION` match (k217-kms-1) does not cover
+      s390x's `Bus::Subchannel` and `Bus::Console`.
+    - x86/../x86_64/apic.rs:271 and threads.rs:1127 on i686.
+    - Owners: the ports' authors (TheJat-WSL's K171/K172/K173/K175 lines)
+      with k254-fpu-1, k223-arm-1 and k217-kms-1. These are not merge
+      resolutions. None is in the night test.
+
+### ports-64-jit-1 (8f7ea18da, TheKernel bb19ade1), after group 5
+
+ports-all-1 is in neither origin/stack-g6-1 nor origin/stack-g7-1, so
+ports-64-jit-1 goes in after group 5, as the coordinator said.
+- It holds: ports-all-1, ports-32-1, ports-32-jit-1, k171-2/3,
+  k172-5/6, k173-6/7/8, k175-9, k175-rv32-2, k175-armv7-2,
+  k251-regs-1 and jit-1's TheTaaJ half.
+- No OUT branch is in it (checked with `merge-base --is-ancestor`).
+- TheKernel a212008b, TheTaaJ 67c0c3bbf.
+- The ports line lacks k169-sv39-1/2, k161-pagesize, K94's AArch64
+  half, J29 part 2, k262-4, k168-5 and k254-fpu-1. No branch on origin
+  joins the two lines, so 23 kernel files conflicted.
+- **paging.rs**: the ports line's version: typed table accessors
+  (`table_at(..).get/set`), Radix, ArmLpae, Sv32, W^X, and the
+  per-level `root_entries` already. The stack's own parts are carried
+  onto it:
+  - k169-sv39-1's three-level boot shape (`THREE_LEVELS`, `at_boot`,
+    `use_three_levels`, `native()`);
+  - K94's `no_global` field, `set_no_global`, `mirror`,
+    `count_mapped` and `MapError::NotMapped`;
+  - their four tests.
+  - `no_global` is applied before `map` builds its leaf: the ports line
+    makes the entry from the flags first, for its W^X check. Placed
+    after that, as at first, the K94 test failed: bit 11 was not set.
+- **RISC-V, now RV64 and RV32 in one arch directory:**
+  - mmu.rs's `satp_for` takes the probed `MODE` on RV64, so both
+    `satp` writes use Sv39 or Sv48 as the boot found. `MODE`,
+    `take_boot_mode` and `mode()` are RV64-only.
+  - The RV64 test page is in the Sv39 half's heap room.
+  - boot_riscv64.rs: the mode probe and its `[cpu] Sv39/Sv48 on` line
+    are RV64-only; RV32 says Sv32. k169's 128 GiB direct-map limit and
+    the tree copy are shared: harmless on RV32.
+  - traps.rs: J29's `fetch_in` through the frame's `cause()` and
+    `address()`.
+  - context.rs: `FpArea::new` kept beside RV32's `fp_words!`.
+- windows.rs: SV39 gets `ram_base: 0`. `NATIVE` is SV39 on RV64, beside
+  WPPC64, W32_ARM and WRV32.
+- mm.rs:
+  - the firmware map (k217-kms-1) kept, then the ports line's high
+    memory lines;
+  - the fixed-places assert excludes RISC-V, MIPS64, SPARC64 and
+    PowerPC64;
+  - the MMIO room check also skips PowerPC64.
+- process.rs:
+  - `debug_memory` is the ports line's walk closure (it tells the CPUs
+    on every way out), with J29's file pages: the prefetch before the
+    lock, and `file_page_now` inside the walk.
+  - k262-4's `debug_allocate` is kept. It now zeroes its frames through
+    `mm::with_page`, because `program_frame` gives high memory first on
+    32 bits (k175-8).
+- device.rs: k168-5's DMA lines, with RV32 and ARMv7 in the cfg.
+- abi: K251's `CHANNEL_CALL_REGS` 112 and `CHANNEL_REPLY_RECEIVE_REGS`
+  113 beside 108, 109 and 115. `LAST` stays `MEMORY_SAME_ACCOUNT`
+  (115). fuzz.rs `NUMBERS` stays 120.
+- Everything else in the kernel (cfg lists, the new ports' modules,
+  programs.rs, hwcap, elf): the ports line's side, a superset of the
+  stack's. tlb.rs dropped `x86` from the ports' list because the ports
+  line moved it into x86_64's arm.
+- TheTaaJ:
+  - servicefile: both sides.
+  - shell.service and EXPECT_NAMES: `jit` after `imaged`, beside the
+    stack's nic.wlan, keyring.kernels, gpu3d, efi and efi.look.
+  - init.rs `named` 213.
+  - serial.rs: the ports line's (a superset).
+  - Makefile: both sides' programs and tests (mmappaged with
+    jitcheck/jitdeny; paged64/swaplimit64 with jit64, and in
+    TEST64_PARTS), the PowerPC64, ARMv7 and RV32 sections, and
+    `.PHONY`'s union.
+- Host tests after it: abi 140, kernel64 lib 1116.
+- **Fixed after it:** `process::code_cache_steps` warned "never used"
+  in x86_64's build. Its one reader, selftest's `jit()`, is for the
+  ports only. The function is marked `allow(dead_code)` off the ports;
+  to be carried by ports-64-jit-1.
+
 ## Checks at the end (on bb8798eb3 and before it)
 
 - `make user64 kernel64 user-aarch64 kernel-aarch64`: built, no warning.
@@ -318,7 +519,13 @@ with KVM (this machine's TAAJ_ACCEL).
       discovery lines, for example
       `grep -aE '^\[virtio\] 0x[0-9a-f]+: ' "$log" | grep -avcE ': (its DMA allowed|reset, its DMA stopped)'`.
     - No other script counts these lines (grep of kernel64/scripts).
-  - Not run again.
+  - **Fixed afterwards, at the coordinator's word** (phase 2):
+    TheKernel 752a9d1e changes that one line, and TheTaaJ 230e6b8d3
+    points to it; both say it is to be carried by k168-5
+    (TheJat-WSL's). kill-test.sh's lines 278 and 280 match the DMA
+    lines on purpose and stay.
+  - **Rerun once after the fix: aarch64-test: all passed** (2 min 29 s;
+    all 34 boots, the six disk boots among them).
 - **gui64-test: passed** (3 min 25 s).
   - The merged gui-test order ran as reasoned: notes' steps, `[notes]
     closed (ok)`, then k125-lock-1's limits with the focus on the
