@@ -25,6 +25,7 @@ const S_IFDIR: c_uint = 0o040000;
 const S_IFCHR: c_uint = 0o020000;
 const S_IFIFO: c_uint = 0o010000;
 const S_IFLNK: c_uint = 0o120000;
+const S_IFSOCK: c_uint = 0o140000;
 
 /// sys/stat.h's `struct timespec` fields: seconds (a time_t, 64 bits
 /// on every machine) and nanoseconds (a long).
@@ -283,7 +284,12 @@ pub unsafe extern "C" fn fstat(fd: c_int, out: *mut Stat) -> c_int {
         Some(Open::PipeRead(_) | Open::PipeWrite(_)) => {
             Ok(Ok(Stat { st_dev: 1, st_ino: 1 + fd as u64, st_nlink: 1, st_mode: S_IFIFO | 0o600, st_blksize: 4096, ..Stat::default() }))
         }
-        Some(Open::Input | Open::Output | Open::Error | Open::Terminal | Open::Socket(_) | Open::Shm(_)) => Ok(Ok(Stat {
+        // A socket is one (k264-4: it said a character device, and
+        // S_ISSOCK was false for every socket, a socketpair's too).
+        Some(Open::Socket(_)) => {
+            Ok(Ok(Stat { st_dev: 1, st_ino: 1 + fd as u64, st_nlink: 1, st_mode: S_IFSOCK | 0o777, st_blksize: 4096, ..Stat::default() }))
+        }
+        Some(Open::Input | Open::Output | Open::Error | Open::Terminal | Open::Shm(_)) => Ok(Ok(Stat {
             st_dev: 1,
             st_ino: 1 + fd as u64,
             st_nlink: 1,

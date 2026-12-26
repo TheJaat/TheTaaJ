@@ -61,7 +61,17 @@ pub(crate) struct Reader {
     held: Mutex<Held>,
     /// O_NONBLOCK, for every descriptor of this end.
     pub(crate) nonblocking: AtomicBool,
+    /// One end of a socketpair (k264-4, sockets.rs): the channel is
+    /// written on too, and a PAIR_SHUT message from the other end is
+    /// the end of what it sends (its shutdown(SHUT_WR)), as a closed
+    /// peer is. A pipe's reader takes no such message from anyone.
+    pair: bool,
 }
+
+/// From one end of a socketpair to the other (k264-4): nothing more
+/// comes - its shutdown(SHUT_WR). One byte, so never a DATA message
+/// (those are two bytes and more); only a pair's reader looks for it.
+pub(crate) const PAIR_SHUT: u8 = 0x53;
 
 struct Held {
     bytes: Vec<u8>,
@@ -75,6 +85,29 @@ impl Reader {
             channel: Channel(channel),
             held: Mutex::new(Held { bytes: Vec::new(), taken: 0, ended: false }),
             nonblocking: AtomicBool::new(false),
+            pair: false,
+        }
+    }
+
+    /// One end of a socketpair (k264-4): read as a pipe's, and ended by
+    /// the other end's PAIR_SHUT as by its closing.
+    pub(crate) fn for_pair(channel: Handle) -> Reader {
+        Reader { pair: true, ..Reader::new(channel) }
+    }
+
+    /// What one receive on the channel brought, taken in: a DATA
+    /// message's bytes held, the end (the peer gone, or a pair's
+    /// PAIR_SHUT) noted; anything else is not part of the stream.
+    fn take_in(&self, held: &mut Held, received: Result<(usize, usize), Error>, message: &[u8]) {
+        match received {
+            Ok((length, _)) if length > 1 && message[0] == abi::stream::DATA => {
+                held.bytes.clear();
+                held.bytes.extend_from_slice(&message[1..length]);
+                held.taken = 0;
+            }
+            Ok((1, _)) if self.pair && message[0] == PAIR_SHUT => held.ended = true,
+            Ok(_) => {} // empty, or not part of the stream
+            Err(_) => held.ended = true,
         }
     }
 
@@ -128,15 +161,8 @@ impl Reader {
                 return None;
             }
             let mut message = [0u8; abi::MESSAGE_MAX as usize];
-            match taaj::receive(self.channel.0, &mut message, &mut []) {
-                Ok((length, _)) if length > 1 && message[0] == abi::stream::DATA => {
-                    held.bytes.clear();
-                    held.bytes.extend_from_slice(&message[1..length]);
-                    held.taken = 0;
-                }
-                Ok(_) => {}
-                Err(_) => held.ended = true,
-            }
+            let received = taaj::receive(self.channel.0, &mut message, &mut []);
+            self.take_in(&mut held, received, &message);
         }
     }
 
@@ -155,15 +181,8 @@ impl Reader {
                 return 0;
             }
             let mut message = [0u8; abi::MESSAGE_MAX as usize];
-            match taaj::receive(self.channel.0, &mut message, &mut []) {
-                Ok((length, _)) if length > 1 && message[0] == abi::stream::DATA => {
-                    held.bytes.clear();
-                    held.bytes.extend_from_slice(&message[1..length]);
-                    held.taken = 0;
-                }
-                Ok(_) => {} // empty, or not part of the stream
-                Err(_) => held.ended = true,
-            }
+            let received = taaj::receive(self.channel.0, &mut message, &mut []);
+            self.take_in(&mut held, received, &message);
         }
     }
 }
@@ -186,15 +205,8 @@ impl Reader {
                 return Some((false, false));
             }
             let mut message = [0u8; abi::MESSAGE_MAX as usize];
-            match taaj::receive(self.channel.0, &mut message, &mut []) {
-                Ok((length, _)) if length > 1 && message[0] == abi::stream::DATA => {
-                    held.bytes.clear();
-                    held.bytes.extend_from_slice(&message[1..length]);
-                    held.taken = 0;
-                }
-                Ok(_) => {}
-                Err(_) => held.ended = true,
-            }
+            let received = taaj::receive(self.channel.0, &mut message, &mut []);
+            self.take_in(&mut held, received, &message);
         }
     }
 }

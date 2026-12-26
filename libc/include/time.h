@@ -68,8 +68,9 @@ size_t strftime(char *to, size_t size, const char *format, const struct tm *t);
  * (J86; musl's). Returns where reading stopped, or NULL. */
 char *strptime(const char *text, const char *format, struct tm *t);
 
-/* Time zones: there are none - TheTaaJ keeps UTC (J103 is to change
- * that). tzset does nothing, tzname says "UTC", and the rest are 0. */
+/* Time zones (J103): tzset reads TZ - a POSIX TZ string, or a zone
+ * file's name under /share/zoneinfo - and sets tzname, timezone and
+ * daylight; without TZ the zone is UTC. (time.c) */
 void tzset(void);
 extern char *tzname[2];
 extern long timezone;

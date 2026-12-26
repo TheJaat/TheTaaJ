@@ -194,6 +194,37 @@
                  return
  
              orig_executable = executable
+--- a/Lib/multiprocessing/reduction.py
++++ b/Lib/multiprocessing/reduction.py
+@@ -24,7 +24,11 @@
+ HAVE_SEND_HANDLE = (sys.platform == 'win32' or
+                     (hasattr(socket, 'CMSG_LEN') and
+                      hasattr(socket, 'SCM_RIGHTS') and
+-                     hasattr(socket.socket, 'sendmsg')))
++                     hasattr(socket.socket, 'sendmsg') and
++                     # TheTaaJ's sendmsg carries no descriptors (control
++                     # data is EOPNOTSUPP), so there is no forkserver
++                     # (it needs fork too): spawn is the default.
++                     sys.platform != 'thetaaj'))
+ 
+ #
+ # Pickler subclass
+--- a/Lib/multiprocessing/util.py
++++ b/Lib/multiprocessing/util.py
+@@ -516,6 +516,13 @@
+ #
+ 
+ def spawnv_passfds(path, args, passfds):
++    if sys.platform == 'thetaaj':
++        # TheTaaJ has no fork(): posix_spawn() starts the program, and
++        # a dup2 of each descriptor onto itself hands it down whatever
++        # its close-on-exec mark (every other one Python made is
++        # marked, PEP 446, and stays here).
++        actions = [(os.POSIX_SPAWN_DUP2, fd, fd) for fd in sorted(map(int, passfds))]
++        return os.posix_spawn(path, args, os.environ, file_actions=actions)
+     import _posixsubprocess
+     passfds = tuple(sorted(map(int, passfds)))
+     errpipe_read, errpipe_write = os.pipe()
 --- a/Modules/getpath.c
 +++ b/Modules/getpath.c
 @@ -797,6 +797,16 @@

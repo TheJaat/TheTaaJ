@@ -32,7 +32,8 @@
  *              else st_mtim (reads are kept only if the disk is told to)
  *   st_uid, st_gid  as kept; 0 by default
  *
- * Standard input, output and error are character devices (S_IFCHR). */
+ * Standard input, output and error are character devices (S_IFCHR); a
+ * pipe is S_IFIFO, a socket S_IFSOCK (k264-4). */
 
 #ifndef _SYS_STAT_H
 #define _SYS_STAT_H

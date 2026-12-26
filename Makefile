@@ -3569,7 +3569,7 @@ FORMAT_RENAMED = -Dvsnprintf=taaj_vsnprintf -Dsnprintf=taaj_snprintf -Dvsprintf=
                  -Dvasprintf=taaj_vasprintf -Dasprintf=taaj_asprintf
 # What unix.c defines, renamed taaj_NAME for its test on the host (its
 # calls to malloc, fprintf and the rest go to the host's).
-UNIX_NAMES = __errno_location basename dirname getopt getopt_long getopt_long_only getloadavg sendmsg recvmsg socketpair scandir alphasort optarg optind opterr optopt environ getenv setenv unsetenv putenv \
+UNIX_NAMES = __errno_location basename dirname getopt getopt_long getopt_long_only getloadavg sendmsg recvmsg scandir alphasort optarg optind opterr optopt environ getenv setenv unsetenv putenv \
              fnmatch glob globfree popen pclose errno posix_openpt grantpt unlockpt mkfifo
 # wide.c's functions, renamed for the host (wide_test.c).
 WIDE_RENAMED = $(foreach f,swprintf vswprintf fwprintf vfwprintf wprintf vwprintf wcscoll wcsxfrm wcstol wcstoul wcstoll \
@@ -7046,14 +7046,16 @@ PYTHON_SUITE_WAITS ?= 6
 # Test cases left out of every module (regrtest's -i, k264-2): a
 # test that hangs here would take its module's whole time limit.
 PYTHON_SUITE_IGNORE ?=
+# Each module's time limit, seconds (k264-4).
+PYTHON_SUITE_LIMIT ?= 420
 PYTHON_SUITE64_LOG   = $(BUILD_DIR)/python-suite64.log
 PYTHON_SUITE_A64_LOG = $(BUILD_DIR)/aarch64/python-suite.log
 python64-suite: iso64 python64 cprogs64 tfstool-rs
-	@WAITS=$(PYTHON_SUITE_WAITS) IGNORE='$(PYTHON_SUITE_IGNORE)' TFSTOOL=$(TFSTOOL_RS) SH=$(C_BIN)/sh $(KERNEL64_DIR)/scripts/python-suite.sh x86_64 $(ISO64_IMG) $(PYTHON_SUITE64_LOG).disk $(PYTHON_SUITE64_LOG) $(PYTHON_X86_DIR)/root $(PYTHON_SUITE)
+	@WAITS=$(PYTHON_SUITE_WAITS) LIMIT=$(PYTHON_SUITE_LIMIT) IGNORE='$(PYTHON_SUITE_IGNORE)' TFSTOOL=$(TFSTOOL_RS) SH=$(C_BIN)/sh $(KERNEL64_DIR)/scripts/python-suite.sh x86_64 $(ISO64_IMG) $(PYTHON_SUITE64_LOG).disk $(PYTHON_SUITE64_LOG) $(PYTHON_X86_DIR)/root $(PYTHON_SUITE)
 
 aarch64-python-suite: kernel-aarch64 python-aarch64 tfstool-rs
 	@mkdir -p $(BUILD_DIR)/aarch64
-	@WAITS=$(PYTHON_SUITE_WAITS) IGNORE='$(PYTHON_SUITE_IGNORE)' TFSTOOL=$(TFSTOOL_RS) SH=$(C_A64_BIN)/sh $(KERNEL64_DIR)/scripts/python-suite.sh aarch64 $(KERNEL_A64_IMAGE) $(PYTHON_SUITE_A64_LOG).disk $(PYTHON_SUITE_A64_LOG) $(PYTHON_A64_DIR)/root $(PYTHON_SUITE)
+	@WAITS=$(PYTHON_SUITE_WAITS) LIMIT=$(PYTHON_SUITE_LIMIT) IGNORE='$(PYTHON_SUITE_IGNORE)' TFSTOOL=$(TFSTOOL_RS) SH=$(C_A64_BIN)/sh $(KERNEL64_DIR)/scripts/python-suite.sh aarch64 $(KERNEL_A64_IMAGE) $(PYTHON_SUITE_A64_LOG).disk $(PYTHON_SUITE_A64_LOG) $(PYTHON_A64_DIR)/root $(PYTHON_SUITE)
 
 # tcc on TheTaaJ compiles three programs there, which run there; then
 # the C library and every C program, by a script (libc/build.taaj);

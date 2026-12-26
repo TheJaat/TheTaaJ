@@ -157,9 +157,13 @@ struct Names(core::cell::UnsafeCell<named::Table<NAMES_MOST>>);
 // SAFETY: reached only with NAMES_LOCK held (`with_names`).
 unsafe impl Sync for Names {}
 /// How many names one process may have open at once: Linux has no such
-/// limit, but a program with more than this many named semaphores is
-/// rare - EMFILE past it.
-const NAMES_MOST: usize = 32;
+/// limit - EMFILE past it. As many as `/shm` keeps names (256), so a
+/// process may use all of them: 32 was too few for CPython's
+/// multiprocessing, five semaphores to a process pool, whose tests keep
+/// the pools of failed set-ups alive (k264-4: 36 EMFILE in
+/// test_concurrent_futures). The table is 68 KiB of zeroed data
+/// (272 bytes a name).
+const NAMES_MOST: usize = 256;
 static NAMES: Names = Names(core::cell::UnsafeCell::new(named::Table::new()));
 
 struct NamesLock(core::cell::UnsafeCell<crate::threads::PthreadMutex>);

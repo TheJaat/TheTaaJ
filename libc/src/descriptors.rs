@@ -711,7 +711,7 @@ pub unsafe extern "C" fn read(fd: c_int, buffer: *mut c_void, count: usize) -> i
     // The table is let go: what is read now may wait (see STATE).
     match open {
         Open::Input | Open::Terminal => read_input(out) as isize,
-        Open::Socket(socket) => socket.lock().read(out),
+        Open::Socket(socket) => crate::sockets::read(&socket, out),
         Open::PipeRead(end) => end.read_as_asked(out),
         Open::File(file) => {
             let mut file = file.lock();
@@ -780,7 +780,7 @@ unsafe fn write_part(fd: c_int, buffer: *const c_void, count: usize, after_some:
         // The socket's lock let go before a broken pipe is said: a
         // SIGPIPE handler may use the socket (k264-2).
         Open::Socket(socket) => {
-            let sent = socket.lock().write(bytes);
+            let sent = crate::sockets::write(&socket, bytes);
             match sent {
                 Ok(count) => count as isize,
                 Err(EPIPE) => broken_pipe(!after_some),
