@@ -100,9 +100,10 @@
 //! (SUPPLY_EVICT) - clean ones at once, dirty ones once written back. A
 //! touch is never ended because of what others touched: if nothing can
 //! be dropped, the FILL waits (`waiting`) and is answered when room is
-//! made. A detached object's pages are not the room's: they are nobody's
-//! file's, can be neither written back nor dropped, and would otherwise
-//! keep every FILL waiting with nothing to make room.
+//! made. A detached object's pages are the room's too, and are dropped
+//! like any other: it is no file's, so its dirty pages are taken and let
+//! go first. Only the program that let go of its hold can map it then
+//! (a program's handle can be neither duplicated nor given away).
 //!
 //! **Which file, by node.** A request finds the object of its file by
 //! path, or by the store's identity as it is now - a file given a second
@@ -287,9 +288,8 @@ pub struct SharedFile {
     /// The open files that hold it: (number in the port's keys, node).
     pub holds: Vec<(u64, usize)>,
     /// The file is gone, or the object let go: pages are filled with
-    /// zeros, nothing is written back, and its pages are not the room's
-    /// (they are nobody's file now: they can be neither written back nor
-    /// dropped without their bytes going).
+    /// zeros and nothing is written back. Its pages are still the room's,
+    /// and dropped to make room (their bytes go: it is no file's).
     pub detached: bool,
     /// A dirty page that could not be written to the file, kept for the
     /// next fsync or msync to be told.
@@ -406,10 +406,24 @@ impl SharedFile {
         }
     }
 
-    /// The page holds the writes now, or is not there with no message of
-    /// it on its way: no message sent after `sent` can be older than
-    /// them - guards waiting for later ones go.
-    fn written_in_place(&mut self, page: u64, sent: u16) {
+    /// The page holds bytes `start..end` of the file now (a write put in
+    /// place): no message sent after `sent` can bring older ones there -
+    /// those bytes of the guards waiting for later ones go, and only
+    /// those (the fourth review: a guard's other bytes may be a write the
+    /// page never took, which a later write elsewhere does not change).
+    fn written_in_place(&mut self, page: u64, start: usize, end: usize, sent: u16) {
+        for guard in self.guards.iter_mut().filter(|guard| guard.page == page && later(guard.until, sent)) {
+            for i in start..end.min(guard.bytes.len() * 64) {
+                guard.bytes[i / 64] &= !(1 << (i % 64));
+            }
+        }
+        self.guards.retain(|guard| guard.bytes.iter().any(|&word| word != 0));
+    }
+
+    /// The page is not there and no message of it is on its way: guards
+    /// waiting for a later message are left from an eviction given up,
+    /// and go - its next fill reads the file.
+    fn forget_later(&mut self, page: u64, sent: u16) {
         self.guards.retain(|guard| guard.page != page || !later(guard.until, sent));
     }
 
@@ -458,6 +472,24 @@ pub struct Shared {
 /// The most files mapped shared at once: each holds a channel and a port
 /// binding.
 pub const SHARED_MAX: usize = 64;
+
+/// How far past a file's end (rounded up to a page) a shared mapping may
+/// reach (the fourth review): its object's lists cost the service kernel
+/// memory by its length, so a mapping of 4 GiB of a file of a page is
+/// refused (Busy: libc copies) - but a database that maps ahead of its
+/// file, as LMDB and SQLite's -shm do, has room to grow.
+pub const PAST_END_MAX: u64 = 64 << 20;
+
+/// Whether a shared mapping that ends at `end` may be made of a file of
+/// `size` bytes: within `PAST_END_MAX` of its end rounded up to a page
+/// (and never past PAGED_MAX, the most one object holds).
+pub fn mapping_allowed(size: u64, end: u64, page: u64) -> bool {
+    let whole = size.div_ceil(page.max(1)).saturating_mul(page.max(1));
+    end <= whole.saturating_add(PAST_END_MAX) && end <= crate::protocol::PAGED_MAX
+}
+
+/// The most objects at once, detached ones too.
+pub const OBJECTS_MAX: usize = 2 * SHARED_MAX;
 
 /// The pages the shared objects may hold, all together: half of what the
 /// service's limit leaves past `headroom` (the room it keeps for its own
@@ -551,12 +583,24 @@ impl Shared {
         id
     }
 
-    /// The pages the objects of files hold now, as far as the service
-    /// knows: the room's. A detached object's are not counted - they can
-    /// be neither written back nor dropped, and would hold the room for
-    /// every file (the third review).
+    /// The pages all the objects hold now, as far as the service knows:
+    /// the room's - a detached object's too (the fourth review: else one
+    /// program could fill memory through objects nobody else holds).
+    /// Those are dropped like any other to make room: a detached object
+    /// is no file's, and its dirty pages are taken and let go first
+    /// (`write_back`), so none holds the room for good (the third review's
+    /// hang).
     pub fn resident(&self) -> u64 {
-        self.files.iter().filter(|file| !file.detached).map(|file| file.resident).sum()
+        self.files.iter().map(|file| file.resident).sum()
+    }
+
+    /// Whether a new object may be made: fewer than SHARED_MAX objects of
+    /// files, and fewer than OBJECTS_MAX in all. A detached object no
+    /// longer takes a file's place (the fourth review: else objects kept
+    /// only by mappings would take every place), but each still holds a
+    /// channel and a binding until its last mapping goes.
+    pub fn room_for_object(&self) -> bool {
+        self.files.iter().filter(|file| !file.detached).count() < SHARED_MAX && self.files.len() < OBJECTS_MAX
     }
 
     pub fn index_of(&self, id: u64) -> Option<usize> {
@@ -688,14 +732,12 @@ impl Shared {
             return Filled::Done;
         }
         let id = self.files[index].id;
-        // A detached object's pages (zeros) are not the room's.
-        let detached = self.files[index].detached;
-        if !detached && self.resident() >= room {
+        if self.resident() >= room {
             self.make_room(store, kernel, ahead.clamp(1, DROP_BATCH));
         }
         // `make_room` may have found this object gone.
         let Some(index) = self.index_of(id) else { return Filled::Gone };
-        let left = if detached { 1 } else { room.saturating_sub(self.resident()) };
+        let left = room.saturating_sub(self.resident());
         if left == 0 {
             if !self.waiting.contains(&(id, page)) {
                 self.waiting.push((id, page));
@@ -713,9 +755,7 @@ impl Shared {
             match kernel.supply_page(object, at * self.page, bytes) {
                 Supply::Placed => {
                     self.files[index].supplied(at);
-                    if !detached {
-                        self.age.push_back((id, at));
-                    }
+                    self.age.push_back((id, at));
                 }
                 Supply::NotPlaced => {}
                 // No memory now: the rest when asked (the kernel asks
@@ -745,7 +785,7 @@ impl Shared {
         let mut dropped = self.drop_oldest(kernel, want);
         if dropped < want {
             for index in 0..self.files.len() {
-                if !self.files[index].detached && self.files[index].resident > 0 {
+                if self.files[index].resident > 0 {
                     // A page moving is on its way out anyway.
                     let _ = self.write_back(store, kernel, index);
                 }
@@ -764,8 +804,7 @@ impl Shared {
             looks -= 1;
             let Some((id, page)) = self.age.pop_front() else { break };
             let Some(index) = self.index_of(id) else { continue };
-            // A detached object's page is nobody's file's: kept.
-            if self.files[index].detached || !self.files[index].is_present(page) {
+            if !self.files[index].is_present(page) {
                 continue;
             }
             match kernel.drop_clean(self.files[index].object, page * self.page) {
@@ -854,14 +893,12 @@ impl Shared {
     /// out, or a STORE sent and not read yet (the kernel's count ahead of
     /// the service's) - after the pages taken so far are written; asked
     /// again, it goes on from where the kernel's marks are. A write that
-    /// fails is noted on the object, for fsync. A detached object's pages
-    /// are left as they are: nothing is written for it.
+    /// fails is noted on the object, for fsync. A detached object's dirty
+    /// pages are taken and their bytes go nowhere - it is no file's; they
+    /// are clean then, and the room may drop them (`make_room`).
     pub fn write_back(&mut self, store: &mut impl Store, kernel: &mut impl Kernel, index: usize) -> Result<(), Pending> {
         let page_size = self.page;
         let file = &mut self.files[index];
-        if file.detached {
-            return Ok(());
-        }
         let mut bytes = alloc::vec![0u8; page_size as usize];
         let mut from = 0;
         while from < file.pages {
@@ -869,7 +906,9 @@ impl Shared {
             match take {
                 Take::Taken(page) if page >= from && page < file.pages => {
                     // Noted on the object (`write_page`), for fsync.
-                    let _ = write_page(store, file, page, page_size, &bytes, None);
+                    if !file.detached {
+                        let _ = write_page(store, file, page, page_size, &bytes, None);
+                    }
                     from = page + 1;
                     continue;
                 }
@@ -921,13 +960,13 @@ impl Shared {
                 let (within_start, within_end) = ((start - page * page_size) as usize, (stop - page * page_size) as usize);
                 let (found, sent) = kernel.write(file.object, start, part);
                 match found {
-                    Found::Done => file.written_in_place(page, sent),
+                    Found::Done => file.written_in_place(page, within_start, within_end, sent),
                     // Not there: a guard if a STORE of it older than
                     // this write is on its way; else any guard waiting
                     // for a later message is left from an eviction given
                     // up, and goes (the third review).
                     Found::NotThere if sent != file.stores_read(page) => file.guard(page, within_start, within_end, sent),
-                    Found::NotThere => file.written_in_place(page, sent),
+                    Found::NotThere => file.forget_later(page, sent),
                     Found::Moving => {
                         // The STORE being made, if it is sent, is the next.
                         file.guard(page, within_start, within_end, sent.wrapping_add(1));
@@ -1774,33 +1813,95 @@ mod tests {
     }
 
     #[test]
-    fn a_detached_objects_pages_never_hold_the_room() {
-        // The third review's hang: an object detached (its handle given
-        // to another program, its holder gone) with every page dirty. Its
-        // pages are not the room's; a FILL of another file is answered.
+    fn a_detached_objects_pages_are_the_rooms_and_never_hold_it() {
+        // The third review's hang: an object detached with every page
+        // dirty. A FILL of another file is answered: the detached pages
+        // are taken (their bytes go nowhere) and dropped.
         let (mut shared, mut kernel, mut store) = mapped(2, b'.');
         touch(&mut shared, &mut kernel, &mut store, 0, 0);
         touch(&mut shared, &mut kernel, &mut store, 0, 1);
+        let detached = shared.files[0].id;
+        shared.age.push_back((detached, 0));
+        shared.age.push_back((detached, 1));
         kernel.map_write(7, 0, b"a");
         kernel.map_write(7, PAGE, b"b");
         shared.let_go(0);
-        assert_eq!(shared.resident(), 0);
+        assert_eq!(shared.resident(), 2, "the room's still");
         store.write("g", 0, &[b'g'; PAGE as usize]).unwrap();
         let id = shared.next_id();
         shared.files.push(SharedFile::new(id, "g", 9, 1));
         let mut buffer = Vec::new();
         assert_eq!(shared.fill(&mut store, &mut kernel, 1, 0, 2, 1, &mut buffer), Filled::Done);
         assert_eq!(kernel.map_read(9, 0, 1), b"g");
-        // And the room never drops a detached page (its bytes would go),
-        // even a clean one: only g's.
-        kernel.object(7).dirty.clear();
-        let detached = shared.files[0].id;
-        shared.age.push_front((detached, 0));
-        shared.age.push_front((detached, 1));
-        assert_eq!(shared.drop_oldest(&mut kernel, 4), 1);
-        assert_eq!((kernel.map_read(7, 0, 1), kernel.map_read(7, PAGE, 1)), (b"a".to_vec(), b"b".to_vec()));
-        // A FILL of the detached object is answered too, with zeros.
-        assert_eq!(shared.fill(&mut store, &mut kernel, 0, 1, 0, 1, &mut buffer), Filled::Done);
+        assert!(shared.resident() <= 2);
+        assert_eq!(file_of(&mut store, "f")[0], b'.', "nothing written for a detached object");
+    }
+
+    #[test]
+    fn a_detached_object_never_passes_the_room() {
+        // The fourth review's: a detached object touched all over, the
+        // room two pages: never more than two there.
+        let (mut shared, mut kernel, mut store) = mapped_bytes(b"x", 1000);
+        shared.let_go(0);
+        let mut buffer = Vec::new();
+        for page in 0..1000 {
+            assert_eq!(shared.fill(&mut store, &mut kernel, 0, page, 2, 1, &mut buffer), Filled::Done);
+            assert!(shared.resident() <= 2, "page {page}");
+        }
+        assert!(kernel.objects[&7].there.len() <= 2);
+    }
+
+    #[test]
+    fn a_mapping_reaches_at_most_its_margin_past_the_files_end() {
+        assert!(mapping_allowed(1, PAGE, PAGE));
+        assert!(mapping_allowed(1, PAGE + PAST_END_MAX, PAGE));
+        assert!(!mapping_allowed(1, PAGE + PAST_END_MAX + PAGE, PAGE), "4 GiB of a page is refused");
+        assert!(mapping_allowed(0, PAST_END_MAX, PAGE));
+        assert!(!mapping_allowed(crate::protocol::PAGED_MAX, crate::protocol::PAGED_MAX + PAGE, PAGE));
+        assert!(!mapping_allowed(u64::MAX, u64::MAX, PAGE), "never wraps");
+    }
+
+    #[test]
+    fn a_detached_object_takes_no_files_place() {
+        let mut shared = Shared::new(PAGE);
+        for i in 0..SHARED_MAX {
+            let id = shared.next_id();
+            shared.files.push(SharedFile::new(id, "f", i as u64, 1));
+        }
+        assert!(!shared.room_for_object());
+        shared.let_go(0);
+        assert!(shared.room_for_object(), "a detached object frees its file's place at once");
+        while shared.files.len() < OBJECTS_MAX {
+            let id = shared.next_id();
+            shared.files.push(SharedFile::new(id, "g", 0, 1));
+            shared.let_go(shared.files.len() - 1);
+        }
+        assert!(!shared.room_for_object(), "but not past OBJECTS_MAX in all");
+    }
+
+    #[test]
+    fn a_give_up_guard_is_kept_by_a_later_write_elsewhere_in_the_page() {
+        // The fourth review's: a write() whose page never stopped moving
+        // (given up: guarded); a later write() elsewhere in the same page
+        // is put in place. The first write's byte stays guarded: the
+        // page's old byte there is never written back over it.
+        let (mut shared, mut kernel, mut store) = mapped(1, b'.');
+        touch(&mut shared, &mut kernel, &mut store, 0, 0);
+        kernel.object(7).moving.insert(0, 1);
+        store.write("f", 20, b"W").unwrap();
+        assert!(shared.written(&mut store, &mut kernel, 0, 20, 1, 0).is_err());
+        // Given up: the page stayed, without the write's byte.
+        store.write("f", 40, b"X").unwrap();
+        assert_eq!(shared.written(&mut store, &mut kernel, 0, 40, 1, 0), Ok(()));
+        assert_eq!(shared.files[0].guards(), 1, "byte 20 still guarded");
+        kernel.map_write(7, 60, b"m");
+        assert_eq!(shared.write_back(&mut store, &mut kernel, 0), Ok(()));
+        let file = file_of(&mut store, "f");
+        assert_eq!((file[20], file[40], file[60]), (b'W', b'X', b'm'));
+        // A write over byte 20 itself: the page has it now, the guard goes.
+        store.write("f", 20, b"V").unwrap();
+        assert_eq!(shared.written(&mut store, &mut kernel, 0, 20, 1, 0), Ok(()));
+        assert_eq!(shared.files[0].guards(), 0);
     }
 
     #[test]

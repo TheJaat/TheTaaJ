@@ -916,8 +916,8 @@ fn map_shared(
         // file shares it, so each page has one copy. A longer mapping
         // makes it longer first; the mappings made before keep theirs.
         Some(index) => {
-            if end > protocol::PAGED_MAX {
-                return refused(reply, Status::TooBig);
+            if !fileserver::shared::mapping_allowed(target.key.size, end, page) {
+                return refused(reply, Status::Busy);
             }
             if !shared.lengthen(&mut KernelCalls, index, end / page) {
                 return refused(reply, Status::Busy);
@@ -930,11 +930,16 @@ fn map_shared(
             if size > protocol::PAGED_MAX {
                 return refused(reply, Status::TooBig);
             }
+            // Far past the file's end: its lists would cost the kernel
+            // for nothing (the fourth review). The client copies.
+            if !fileserver::shared::mapping_allowed(target.key.size, end, page) {
+                return refused(reply, Status::Busy);
+            }
             // Room counted in pages there, not sizes: a new object costs
             // nothing until touched, and its pages make room for
-            // themselves (`Shared::fill`). Past SHARED_MAX objects the
-            // client copies, as before.
-            if shared.files.len() >= fileserver::shared::SHARED_MAX {
+            // themselves (`Shared::fill`). Past SHARED_MAX objects of files
+            // (or OBJECTS_MAX in all) the client copies, as before.
+            if !shared.room_for_object() {
                 return refused(reply, Status::Busy);
             }
             let id = shared.next_id();
@@ -965,7 +970,11 @@ fn map_shared(
     };
     // A program's handle: to map, never PAGER - it cannot answer, lose,
     // write or take the object's pages as its pager.
-    let rights = taaj::rights::READ | taaj::rights::DUPLICATE | taaj::rights::TRANSFER | if target.write { taaj::rights::WRITE } else { 0 };
+    // Neither DUPLICATE nor TRANSFER (the fourth review): the handle
+    // cannot outlive its program's hold of the file, nor reach another
+    // program, so no mapper is left once the hold is let go - a detached
+    // object (zeros, nothing written) serves nobody who did not let go.
+    let rights = taaj::rights::READ | if target.write { taaj::rights::WRITE } else { 0 };
     match taaj::duplicate(shared.files[index].strong, rights) {
         Ok(copy) => {
             shared.hold(index, key, node);
@@ -1074,20 +1083,27 @@ fn shared_message(name: &str, store: &mut impl Store, nodes: &Nodes, shared: &mu
 /// (`Shared::write_back`), asked again each time a STORE must be read
 /// first: its channel read in between, after a moment for an eviction
 /// under way to end.
-fn shared_write_back(name: &str, store: &mut impl Store, nodes: &Nodes, shared: &mut fileserver::shared::Shared, id: u64) {
+/// False if its pages never settled (a kernel that lost an eviction):
+/// then an error is noted on it, so the next fsync or msync(MS_SYNC) is
+/// refused (EIO) rather than told all was written (the fourth review).
+fn shared_write_back(name: &str, store: &mut impl Store, nodes: &Nodes, shared: &mut fileserver::shared::Shared, id: u64) -> bool {
     for _ in 0..SETTLE_TRIES {
-        let Some(index) = shared.index_of(id) else { return };
+        let Some(index) = shared.index_of(id) else { return true };
         match shared.write_back(store, &mut KernelCalls, index) {
-            Ok(()) => return,
+            Ok(()) => return true,
             Err(_) => {
                 taaj::yield_now();
                 if !shared_message(name, store, nodes, shared, id) {
-                    return;
+                    return true;
                 }
             }
         }
     }
+    if let Some(index) = shared.index_of(id) {
+        shared.files[index].error.get_or_insert(Status::DiskError);
+    }
     println!("[{name}] a shared file's pages never settled: not written back now");
+    false
 }
 
 /// `length` bytes at `offset` of shared file `id`, as the file has them
@@ -1127,12 +1143,40 @@ fn shared_released(name: &str, store: &mut impl Store, nodes: &Nodes, shared: &m
     let free = shared.released(key);
     let ids: Vec<u64> = free.iter().map(|&index| shared.files[index].id).collect();
     for id in ids {
-        shared_write_back(name, store, nodes, shared, id);
+        shared_let_go(name, store, nodes, shared, id);
+    }
+}
+
+/// Shared file `id`, held by nobody now, let go once its dirty pages are
+/// written: never before (the fourth review) - a write-back that never
+/// settled keeps it, still the file's (its error told to the next
+/// fsync), and it is tried again after each request (`shared_lingering`)
+/// until it does.
+fn shared_let_go(name: &str, store: &mut impl Store, nodes: &Nodes, shared: &mut fileserver::shared::Shared, id: u64) {
+    let settled = shared_write_back(name, store, nodes, shared, id);
+    let Some(index) = shared.index_of(id) else { return };
+    if !settled {
+        return;
+    }
+    if let Some(status) = shared.files[index].error {
+        println!("[{name}] /{}: pages of a shared mapping not written at its last close: {status:?}", shared.files[index].path);
+    }
+    if shared.files[index].held && shared.files[index].holds.is_empty() {
+        shared.let_go(index);
+        let _ = taaj::close(shared.files[index].strong);
+    }
+}
+
+/// The shared files nobody holds whose write-back never settled at their
+/// last close (`shared_let_go`), tried again - once each, not
+/// SETTLE_TRIES times: a kernel that lost an eviction must not slow every
+/// request. Let go once one settles.
+fn shared_lingering(name: &str, store: &mut impl Store, shared: &mut fileserver::shared::Shared) {
+    let ids: Vec<u64> = shared.files.iter().filter(|file| file.held && file.holds.is_empty()).map(|file| file.id).collect();
+    for id in ids {
         let Some(index) = shared.index_of(id) else { continue };
-        if let Some(status) = shared.files[index].error {
-            println!("[{name}] /{}: pages of a shared mapping not written at its last close: {status:?}", shared.files[index].path);
-        }
-        if shared.files[index].held && shared.files[index].holds.is_empty() {
+        if shared.write_back(store, &mut KernelCalls, index).is_ok() {
+            println!("[{name}] /{}: a shared mapping's pages written after all; let go", shared.files[index].path);
             shared.let_go(index);
             let _ = taaj::close(shared.files[index].strong);
         }
@@ -2204,6 +2248,7 @@ fn serve_one<S: Store>(service: &mut Service<S>, key: u64) -> Served {
         shared_follow(&service.nodes, &mut service.shared);
     }
     if !service.shared.is_empty() {
+        shared_lingering(service.name, service.store, &mut service.shared);
         shared_retry(service.name, service.store, &service.nodes, &mut service.shared);
     }
     service.times.lap(SERVE);
