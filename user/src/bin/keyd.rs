@@ -550,7 +550,9 @@ struct Keyd {
     /// start go while the ring is locked (keyring::settle).
     first_unseals: bool,
     /// Until this tick keyd's start is still trying the TPM's copy (the
-    /// probe not answered): 0 once it has been tried.
+    /// probe not answered): 0 once it has been tried. Not 0 after that
+    /// tick while the probe is still unanswered: tpmd never answered keyd
+    /// (no TPM), as TpmForget tells it (tpm-forget-2).
     probing_until: u64,
     /// A KernelUp checked while the ring was locked: recorded at the
     /// unlock.
@@ -1293,7 +1295,10 @@ impl Keyd {
             Ok(Some(now)) => now,
             // No copy with an epoch unseals without the counter.
             Ok(None) => return CounterEnd::Uncounted,
-            Err(error) if no_tpm(&error) => return CounterEnd::Uncounted,
+            // tpmd's silence (review): no TPM only if it never answered
+            // the start's probe - with a copy kept, a TPM there answered
+            // it; tpmd slow or started again now is a counter not moved.
+            Err(error) if no_tpm(&error) => return CounterEnd::on_silence(self.probing_until != 0, error.describe()),
             Err(error) => return CounterEnd::NotMoved(error.describe()),
         };
         let Some(target) = keyring::forget_target(now) else { return CounterEnd::NotMoved(String::from("the counter is at its end")) };

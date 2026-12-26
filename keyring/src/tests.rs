@@ -1829,6 +1829,14 @@ fn tpm_forget_answers_whether_the_counter_moved() {
     assert_eq!(Forgot::read(NOT_MOVED, b"removed"), None);
     assert_eq!(Forgot::read(NOT_MOVED, b"none \xff"), None);
     assert_eq!(Forgot::read(NOT_MOVED, b"none "), Some(forgot(false, CounterEnd::NotMoved(String::new()))));
+    // tpmd silent (review): no TPM only if the start's probe was never
+    // answered; tpmd silent or restarting after it answered is a counter
+    // not moved - exit 1, never "uncounted" and exit 0.
+    let why = || String::from("no answer from tpmd");
+    assert_eq!(CounterEnd::on_silence(true, why()), CounterEnd::Uncounted);
+    assert_eq!(CounterEnd::on_silence(false, why()), CounterEnd::NotMoved(why()));
+    assert!(!forgot(true, CounterEnd::on_silence(false, why())).done());
+    assert!(!forgot(false, CounterEnd::on_silence(false, why())).done());
 }
 
 /// The model (seventh and eighth reviews): the TPM's counter, the ring's

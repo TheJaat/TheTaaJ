@@ -848,6 +848,22 @@ pub enum CounterEnd {
     NotMoved(String),
 }
 
+impl CounterEnd {
+    /// The counter's end when tpmd did not answer (tpm-forget-2, review):
+    /// with no TPM nobody reads tpmd's channel, but tpmd silent for a
+    /// while, or being started again, looks the same. Taken for no TPM
+    /// only where tpmd never answered keyd at all - the start's probe was
+    /// sent and is still unanswered (`probe_unanswered`); otherwise the
+    /// counter was not moved, and said so.
+    pub fn on_silence(probe_unanswered: bool, why: String) -> CounterEnd {
+        if probe_unanswered {
+            CounterEnd::Uncounted
+        } else {
+            CounterEnd::NotMoved(why)
+        }
+    }
+}
+
 /// TpmForget's answer (tpm-forget-2): whether a copy was removed from
 /// /var/keys, and what became of the TPM's counter.
 #[derive(Clone, Debug, PartialEq, Eq)]

@@ -54,6 +54,14 @@
    - **Fix:** NO_SUCH's data says `moved`. The program says the counter moved on and exits 0.
    - **Proof:** keyringtpm64-test's new sixth boot (`again 0`, with keyd's `no TPM copy to forget (the TPM's counter moved on ...)`), and the host test.
 
+3. **tpmd's silence was taken for "no TPM"** (the review of the first commit).
+   - **Evidence:** `end_every_copy` mapped every `no_tpm` error - tpmd not answering within TPM_WAIT (8 s), `NO_ANSWER` - to Uncounted. With a real TPM and a counter, tpmd slow or being started again at that moment gave OK "uncounted" and exit 0, while the counter never moved: bug 1 again by another way.
+   - **Cause:** with no TPM nothing reads tpmd's channel (init makes it either way), so silence is how keyd sees no TPM - and how it sees a tpmd that is busy or restarting.
+   - **Fix:** Uncounted only for no `tpm` handle, a counter not defined (`epoch()` Ok(None)), or silence when tpmd never answered keyd at all: the start's probe was sent (there was a copy, or the disk could not be read) and is still unanswered (`probing_until` not 0 - it is cleared only by the probe's answer). Any other silence is NOT_MOVED, "no answer from tpmd" (`CounterEnd::on_silence`). With a copy kept, a TPM there answered the probe, so only a machine with no TPM stays Uncounted. A machine with no TPM and no copy now gets NOT_MOVED for a forget, exit 1 as before ("no TPM copy here, but the TPM's counter could not be moved on (no answer from tpmd)").
+   - **Proof:** the host test's new `on_silence` cases, and 3 hand mutants on it (the condition negated, always true, always false), all caught. keyringtpm64-test's fourth boot (no TPM, a copy kept, so a probe sent and never answered) still says forgotten, exit 0, then none, exit 1.
+
+**The behaviour change, in short:** `keyring tpm forget` with no copy now exits 0 when the TPM's counter moved (before: "no TPM copy", exit 1). It exits 1 whenever the counter could not be moved, including when tpmd does not answer after it once did.
+
 ## Not done
 
 - **NOT_MOVED in a boot.** swtpm cannot be made to refuse an NV increment, and its counter cannot be set near its end. NOT_MOVED is covered by the host test and mutants, not a boot.
@@ -80,6 +88,7 @@
 - `make tpmupdate64-test` (tpm-tis and tpm-crb, the 64 MiB EFI partition): passed, both runs, on the second run. The first run's tpm-tis half passed, but its tpm-crb half failed in the fourth boot (`back`): `[init] efi has not answered for 4 s - stopping it` while `kernels try boot/kernel.elf` copied the 16 MB kernel to the EFI system partition. Each restarted efi service then stalled again. The host's load average was 18 at the time. Nothing this branch changes is on that path (kernels, mnt's FAT, init's watchdog), and the same boot passed in the tpm-tis half and in the rerun. Kept in build/tpmupdate-fail1/ for whoever looks at efi's watchdog under load.
 - `make quickboot64-test`: passed (the shell in 2.030 s).
 - `make keyring64-test`: passed (the ring 182 + 81 bytes). j102-kernel-1 alone fails it: its rings are version 3 (182 bytes), and keyring-test.sh still expected version 2's 109. Another lane found this, and ecdsa-keyd-1's TheKernel 6dc35411 fixes it. It is cherry-picked here as its own commit, since this branch merges right after j102-kernel-1.
+- Second commit (the review's bug 3): `cd keyring && cargo test --release` 57 passed; 3 hand mutants of `on_silence` caught; keyringtpm64-test (the fourth boot: forgotten, `forget 0`; none, `again 1`; the sixth as before), keyring64-test and quickboot64-test (1.620 s): all passed. Built and booted in a fresh worktree of the branch (the first one was taken over by another lane between the commits).
 - Reviewed (before committing: the whole `git diff --cached` of both repositories, read as a reviewer). Checked:
   - every path of the TpmForget arm: a ring error still answers the ring's status before the counter is touched, as before;
   - `first_unseals` is still cleared before the counter is asked;
