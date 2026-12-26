@@ -118,6 +118,10 @@ pub(crate) fn shared<T>(value: T) -> Shared<T> {
 /// A file open, as its descriptors share it.
 pub(crate) type SharedFile = Shared<File>;
 
+/// The start of a picked file's `File::path` (k275-chooser-1): with no
+/// '/' in front, as no path here has, so nothing takes it for one.
+pub(crate) const CHOSEN_PATH: &str = "chooser:";
+
 /// A descriptor for a file newly open.
 fn file(file: File) -> Open {
     Open::File(shared(file))
@@ -129,7 +133,12 @@ pub(crate) struct File {
     pub(crate) file: taaj::files::File,
     /// From the root, with the '/' in front: the name it was opened by,
     /// whatever directory that was said in. Only for the calls that need
-    /// a name - it is not kept up to date if the file is renamed.
+    /// a name - it is not kept up to date if the file is renamed. Or, for
+    /// a file the user picked in the file chooser (window.rs's
+    /// taaj_window_chosen_fd), CHOSEN_PATH and its name: not a path in
+    /// this program's namespace at all - the file is the chooser's - so
+    /// never one that names something here (fstat looks for no mount on
+    /// it, fchdir and fdopendir refuse it, ENOTDIR).
     pub(crate) path: String,
     pub(crate) offset: u64,
     pub(crate) flags: c_int,

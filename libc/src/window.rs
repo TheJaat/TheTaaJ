@@ -221,8 +221,14 @@ pub struct CWindow {
     choice: Choice,
     /// The last TAAJ_WINDOW_CHOSEN's pick, until taaj_window_chosen_fd
     /// takes it: whether it is a save's (to write), and its name. The
-    /// file itself is in `window` (`Window::chosen`).
+    /// file itself is in `window` (`Window::chosen`) - or in `file`.
     picked: Option<(bool, [u8; CHOOSER_NAME_BYTES], usize)>,
+    /// The picked file, taken from `window` and asked its kind, kept
+    /// here by a taaj_window_chosen_fd that then found no descriptor
+    /// free (another thread took the last): for the next call, so that
+    /// EMFILE keeps the file as the header says. Let go (closed) with
+    /// the next answer, and with the window.
+    file: Option<taaj::files::File>,
 }
 
 /// The display's words for the last EACCES from taaj_window_open, and
@@ -299,7 +305,7 @@ pub unsafe extern "C" fn taaj_window_open(title: *const c_char, width: u32, heig
     match Window::open(title, width, height) {
         Ok(window) => {
             let buffer = vec![0u8; MESSAGE].into_boxed_slice().try_into().expect("MESSAGE bytes");
-            Box::into_raw(Box::new(CWindow { window, buffer, key_at: 0, key_end: 0, resize_asked: false, copy_asked: false, paste: None, choice: Choice::Idle, picked: None }))
+            Box::into_raw(Box::new(CWindow { window, buffer, key_at: 0, key_end: 0, resize_asked: false, copy_asked: false, paste: None, choice: Choice::Idle, picked: None, file: None }))
         }
         Err(error) => {
             if let WindowError::Refused(words, length) = error {
@@ -625,6 +631,9 @@ pub unsafe extern "C" fn taaj_window_event(window: *mut CWindow, event: *mut Win
                     let save = window.choice.answered(status as u8);
                     let mut length = 0;
                     window.picked = None;
+                    // A file kept by an EMFILE goes as taaj::window's own
+                    // does: the next answer closes a pick not taken.
+                    window.file = None;
                     if status == gui::chooser::Status::Picked {
                         // A plain name, at most NAME_MAX: the protocol's
                         // decode checked it.
@@ -798,34 +807,56 @@ pub unsafe extern "C" fn taaj_window_chosen_fd(window: *mut CWindow, name: *mut 
     let Some((save, kept, length)) = window.picked else {
         return fail(ENOENT, -1);
     };
-    // A descriptor free first: the file stays the window's if not (the
-    // table is looked at again below - another thread may take the last).
+    // A descriptor free first, so that the file service is not asked
+    // for nothing: the file stays the window's if not.
     if crate::descriptors::with(|state| state.free_slot().is_none()) {
         return fail(EMFILE, -1);
     }
-    window.picked = None;
-    let Some(handle) = window.window.chosen() else {
-        return fail(ENOENT, -1);
-    };
-    // Its kind asked of the file service on its own channel - with no
-    // lock held (descriptors.rs: nothing that waits under the table's).
-    let Ok(file) = taaj::files::File::from_handle(handle) else {
-        return fail(EIO, -1); // from_handle's File closed it
+    let file = match window.file.take() {
+        // Kept by an EMFILE before: asked its kind already.
+        Some(file) => file,
+        None => {
+            let Some(handle) = window.window.chosen() else {
+                window.picked = None;
+                return fail(ENOENT, -1);
+            };
+            // Its kind asked of the file service on its own channel -
+            // with no lock held (descriptors.rs: nothing that waits under
+            // the table's).
+            match taaj::files::File::from_handle(handle) {
+                Ok(file) => file,
+                Err(_) => {
+                    window.picked = None;
+                    return fail(EIO, -1); // from_handle's File closed it
+                }
+            }
+        }
     };
     let picked = &kept[..length];
-    let path = alloc::string::String::from(core::str::from_utf8(picked).unwrap_or(""));
+    // Not a path: the file is in the chooser's namespace, not this
+    // program's. descriptors.rs's `File::path` says what the mark means
+    // (fstat numbers it apart from every path; fchdir, fdopendir refuse).
+    let path = alloc::format!("{}{}", crate::descriptors::CHOSEN_PATH, core::str::from_utf8(picked).unwrap_or(""));
     let flags = if save { O_WRONLY } else { O_RDONLY };
-    let open = crate::descriptors::Open::File(crate::descriptors::shared(crate::descriptors::File::new(file, path, 0, flags)));
+    // The slot found and filled under one lock. The table looked at above
+    // may have changed - another thread may have taken the last
+    // descriptor meanwhile: then the file is kept (`file`), the pick with
+    // it, for a call after a close - EMFILE keeps the file.
+    let mut file = Some(file);
     let fd = crate::descriptors::with(|state| {
         let slot = state.free_slot()?;
-        state.table[slot] = Some(open);
+        let file = file.take()?;
+        state.table[slot] = Some(crate::descriptors::Open::File(crate::descriptors::shared(crate::descriptors::File::new(file, path, 0, flags))));
+        // Close-on-exec (window.h): a program this one starts is not
+        // handed the user's file unless this one says so (fcntl).
+        state.set_cloexec(slot, true);
         Some(slot)
     });
-    // None: the last descriptor taken meanwhile - the file was closed
-    // with `open`, dropped.
     let Some(fd) = fd else {
+        window.file = file;
         return fail(EMFILE, -1);
     };
+    window.picked = None;
     if size > 0 {
         // snprintf's way, at a character's edge (a plain name is UTF-8).
         let n = cut(picked, size - 1);

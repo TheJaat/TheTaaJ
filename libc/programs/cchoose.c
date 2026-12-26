@@ -16,7 +16,11 @@
                                        the disk after).
    And around them every check the header promises: names that are not
    plain refused, one choice at a time, a file taken once, an open's file
-   read-only, a done only for a picked save. Each step says so
+   read-only and a save's write-only, both close-on-exec and no path, a
+   file kept through EMFILE for a second try, a done only for a picked
+   save. (That the file service itself refuses a save's file a read -
+   below libc - choosecheck checks: only Rust's taaj::files asks it
+   straight.) Each step says so
    ("[cchoose] ..."); the last line counts the checks. */
 
 #include <errno.h>
@@ -25,6 +29,7 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <taaj/window.h>
 #include <unistd.h>
 
@@ -112,7 +117,12 @@ int main(void) {
     CHECK(write(fd, TEXT, strlen(TEXT)) == (ssize_t)strlen(TEXT), "TEXT written");
     char back[64];
     REFUSED(read(fd, back, sizeof back), EBADF, "a save's file read");
+    REFUSED(pread(fd, back, sizeof back, 0), EBADF, "a save's file read at an offset");
     CHECK((fcntl(fd, F_GETFL) & O_ACCMODE) == O_WRONLY, "a save's file write-only");
+    CHECK(fcntl(fd, F_GETFD) & FD_CLOEXEC, "a save's file close-on-exec");
+    struct stat status;
+    CHECK(fstat(fd, &status) == 0 && S_ISREG(status.st_mode) && status.st_size == (off_t)strlen(TEXT), "a save's file's size, by fstat");
+    REFUSED(fchdir(fd), ENOTDIR, "a picked file is not a path");
     CHECK(close(fd) == 0, "the save's file closed");
     CHECK(taaj_window_chosen_done(window, 1) == 0, "the save done");
     REFUSED(taaj_window_chosen_done(window, 1), EINVAL, "done twice");
@@ -124,9 +134,22 @@ int main(void) {
     if (answer(window, &event) != 0)
         return 1;
     CHECK(event.u.chosen.status == TAAJ_WINDOW_PICKED, "the open picked");
+    /* No descriptor free: EMFILE, and the file kept for a second try. */
+    static int spare[512];
+    int spares = 0;
+    errno = 0;
+    for (int d; spares < (int)(sizeof spare / sizeof *spare) && (d = dup(1)) >= 0;)
+        spare[spares++] = d;
+    CHECK(spares > 0 && errno == EMFILE, "the descriptors all taken");
     char start[4];
+    REFUSED(taaj_window_chosen_fd(window, start, sizeof start), EMFILE, "a file with no descriptor free");
+    if (spares > 0)
+        close(spare[--spares]);
     fd = taaj_window_chosen_fd(window, start, sizeof start);
-    CHECK(fd >= 0, "the open's descriptor");
+    CHECK(fd >= 0, "the open's descriptor, after one was closed");
+    while (spares > 0)
+        close(spare[--spares]);
+    CHECK(fcntl(fd, F_GETFD) & FD_CLOEXEC, "an open's file close-on-exec");
     CHECK(strcmp(start, "fro") == 0, "the name cut snprintf's way");
     memset(back, 0, sizeof back);
     CHECK(read(fd, back, sizeof back - 1) == (ssize_t)strlen(TEXT) && strcmp(back, TEXT) == 0, "TEXT read back");

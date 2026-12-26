@@ -270,7 +270,9 @@ pub unsafe extern "C" fn fstat(fd: c_int, out: *mut Stat) -> c_int {
             let found = file.file.metadata().map_err(reason)?;
             // The path it was opened at, links followed (open_reached):
             // the st_dev and st_ino stat of the same name says (k264-3).
-            let mount = namespace.as_deref().and_then(|files| files.mount_of(file.path.trim_start_matches('/')));
+            // A file the chooser gave (`File::path`'s CHOSEN_PATH) is
+            // under no mount of this program's: none looked for.
+            let mount = namespace.as_deref().filter(|_| file.path.starts_with('/')).and_then(|files| files.mount_of(file.path.trim_start_matches('/')));
             Ok(describe(&file.path, device(mount), &found))
         }
     });
@@ -625,7 +627,9 @@ pub unsafe extern "C" fn closedir(dir: *mut Dir) -> c_int {
 /// a file's or a directory's.
 fn path_of(fd: c_int) -> Result<String, c_int> {
     match crate::descriptors::open_at(fd) {
-        Some(crate::descriptors::Open::File(file)) => Ok(file.lock().path.clone()),
+        // A path, not a picked file's mark (`File::path`): that is no
+        // name here, and a file's anyway.
+        Some(crate::descriptors::Open::File(file)) => Some(file.lock().path.clone()).filter(|path| path.starts_with('/')).ok_or(ENOTDIR),
         Some(_) => Err(ENOTDIR),
         None => Err(EBADF),
     }

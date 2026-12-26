@@ -265,15 +265,26 @@ int taaj_window_choose(taaj_window *window, int save, const char *title, const c
 /* The file the last TAAJ_WINDOW_CHOSEN picked, as a file descriptor of
  * this program's - open to read (O_RDONLY) for an open, to write
  * (O_WRONLY, at its start, empty) for a save - for read, write, lseek,
- * fstat, fdopen and close, as any other; the caller closes it. Once: a
- * second call has nothing to give. Its name (a plain name, never a path)
- * into `name`, snprintf's way (NULL and 0: not wanted). The descriptor,
- * or -1: ENOENT (no file waiting: nothing picked, or taken already),
- * EMFILE (no descriptor free - the file is kept: close one and ask
- * again), EINVAL (`name` NULL with `size` over 0, a NULL window), EIO
- * (the file service did not answer for it - for a save, the choice is
- * still open: say taaj_window_chosen_done(window, 0)). A file not taken
- * is closed by the next TAAJ_WINDOW_CHOSEN or the window's close. */
+ * fstat, fdopen and close, as any other; the caller closes it. Only for
+ * what it was picked for, and not by this library's say alone: the file
+ * service gives a save's file to write only, so its bytes cannot be read
+ * through it by any request (read and pread here are EBADF; the
+ * service's own refuses READ, MAP and the rest, even after the save is
+ * kept and the file has its chosen name), and an open's to read only
+ * (write is EBADF; the service refuses every change). Its size, times
+ * and attributes may be asked (fstat, fgetxattr), as on O_WRONLY
+ * anywhere. Close-on-exec (FD_CLOEXEC): a program this one starts is
+ * not given it unless fcntl says so. Not a path either: fchdir and
+ * fdopendir on it are ENOTDIR. Once: a second call has nothing to give.
+ * Its name (a plain name, never a path) into `name`, snprintf's way
+ * (NULL and 0: not wanted). The descriptor, or -1: ENOENT (no file
+ * waiting: nothing picked, or taken already), EMFILE (no descriptor
+ * free, now or when it was to be given - the file is kept: close one
+ * and ask again), EINVAL (`name` NULL with `size` over 0, a NULL
+ * window), EIO (the file service did not answer for it - for a save,
+ * the choice is still open: say taaj_window_chosen_done(window, 0)). A
+ * file not taken is closed by the next TAAJ_WINDOW_CHOSEN, whatever it
+ * says, or by the window's close. */
 int taaj_window_chosen_fd(taaj_window *window, char *name, size_t size);
 
 /* A picked save is written (`kept` 1: the chooser puts the file in place
