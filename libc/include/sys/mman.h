@@ -25,8 +25,39 @@
  *                      madvise(MADV_DONTNEED) keeps what was written
  *   a file, MAP_PRIVATE, any other protection (a pipe too)
  *                      read into reserved memory: a copy
- *   a file, MAP_SHARED and PROT_WRITE
- *                      read in the same way, and written back to the
+ *   a file on the system disk, MAP_SHARED, PROT_READ with or without
+ *   PROT_WRITE (j79-shared-1)
+ *                      the file itself: the file service's one memory
+ *                      object of the file, the same for every program
+ *                      mapping it shared, its pages read in only as
+ *                      they are first touched (a 1 GiB mapping costs the
+ *                      pages used). A write through one mapping is seen
+ *                      at once by every other, and by read() and by
+ *                      anything else asked of the file service after
+ *                      it; a write() to the file is seen by every
+ *                      mapping. The pages a mapping wrote (the kernel
+ *                      marks them) go to the file when the service is
+ *                      asked anything about the file, when memory runs
+ *                      low, and at the last munmap; msync(MS_SYNC) and
+ *                      fsync put them on the disk, and fail with EIO if
+ *                      some could not be written since the last asked.
+ *                      The mapping holds the file open without a
+ *                      descriptor: the descriptor may be closed, a
+ *                      child is given none for it. PROT_WRITE needs a descriptor
+ *                      open for writing (EACCES). Past the file's end a
+ *                      mapping reads zeros, and what is written there is
+ *                      never written: a mapping never makes a file
+ *                      longer, and a file cut under a mapping reads
+ *                      zeros past its new end - no SIGBUS. Goes whole,
+ *                      as a private mapping does. Every mapping of a
+ *                      file is one object, grown to the longest
+ *                      mapping: each page of the file is one page of
+ *                      memory, whoever maps it. A file renamed while
+ *                      mapped, or its directory, is followed; one
+ *                      removed or renamed over stays the mapping's file
+ *                      (set aside) while the mapping lives
+ *   any other file, MAP_SHARED and PROT_WRITE
+ *                      read into reserved memory, and written back to the
  *                      file on msync, on munmap and when the program
  *                      exits: as far as the file went when it was
  *                      mapped (a mapping never makes a file longer). In

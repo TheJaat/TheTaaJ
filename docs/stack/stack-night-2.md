@@ -126,3 +126,68 @@ SockBind 117 / SockConnect 118, TaajFS version 25).
   refusal (test_requests, root channels only, not read-only stores).
 - `make idl` again. fileserver host tests: all pass (290 + 18);
   libc's choice test passes; kernel64 built, no warnings.
+
+### 6. j79-shared-1 (9920e0e56; TheKernel 12d3b857)
+
+j79-shared-1's kernel is 7 commits on j29-paged-2 (d8cb4ef3); the stack's
+kernel has 391 since. The merge -> TheKernel 1280b1ed.
+
+- kernel64/src/memory/paged.rs (4 hunks):
+  - k291-2's `Discard` beside j79's `Clean` and `Room`.
+  - `Pages` has both sides' fields: `dirty`, `tracked`, `stores` (j79
+    moved K288's STORE counts into Pages so that a FILE object's lists
+    grow together) and `owed` (K291, ZERO objects). `new_tracked`
+    makes `owed` for a ZERO object, as the stack's `new` did.
+  - `grow_with` refuses a ZERO object (never grown: only FILE objects
+    grow, never ZERO) - its `owed` list has no room in `Room` and would
+    be left short. Comment says why.
+  - k88-restart-1's orphan functions and tests beside j79's `InPlace`
+    and its dirty tests.
+  - Host tests (kernel64 lib, memory::): 120 passed.
+- kernel64/src/memory_object.rs:
+  - imports: Clean, Discard, Fill, Forgets, Page; Pages, Room.
+  - `Paged`: the stack's `IrqLock` pager, atomic key, `orphaned`,
+    `held_until` (swap-limits-1), and j79's `size: AtomicU64`, `file`,
+    `sent`, `lists_account`. The old `stores: Vec<AtomicU16>` is gone
+    (it is in Pages); k291's `begin_discard` reads `pages.stores(n)`
+    under the same lock.
+  - `MemoryObject::paged`: j79's `file` argument and `new_tracked` +
+    `keep_stores`, inside k85-half-1's `mm::with_heap_share` with the
+    bytes of all its lists (Page entries, STORE counts, dirty bits,
+    owed).
+  - j79's `grow`: its `Room` made through `with_heap_share` too (k85).
+  - j79's `store()` DROP: through `self.pager.lock()` and
+    `self.key.load()` (k88-restart-1).
+  - `supply`: the stack's stale-answer check (K291) returns `Ok(false)`
+    in j79's placed/not-placed answer.
+- **abi::pager: two kernel-to-pager ops with one number**: k291-2's
+  `FORGET = 3` and j79's `DROP = 3`. **DROP is now 4** (the newcomer;
+  FORGET was in the stack since round 1). Both are used only by name
+  (swapd, serve.rs, memory_object.rs). abi tests 141 passed.
+- ipc.rs receive: K251's receive into registers first, then j79's
+  `copy_to_user_waiting` for the buffer and handles.
+- syscall.rs: MEMORY_SUPPLY with its fifth word (j79) and MEMORY_ATTACH
+  (k88).
+- process.rs `map_object`: `mapped_at(process, ..)` (the stack's
+  reference) with j79's `Result<(), u64>` (premapped's page numbers).
+- TheTaaJ:
+  - Makefile EXPECT_C: the stack's ("memory: 23 checks") with j79's
+    `clibshared: its shared object let go ...` after `library:`.
+  - libc/c/mmap.c: the mapping's `anonymous` (jit-1) and j79's
+    `shared`, `base`, `hold`; both set in `remember`.
+  - user/src/lib.rs: `memory_attach` (k88) and j79's
+    `memory_supply_placed`, `memory_evict`, `memory_grow`,
+    `memory_supply_write`, `memory_take_dirty`.
+  - fileserver/src/nodes.rs MAP: k275's `may_read` first, then j79's
+    resolve with its access and the ReadOnly refusal of a writable map.
+  - serve.rs: both consts (j115-commit-2's discard idle, j79's
+    LINGER_TICKS); `map` takes both the pagers' hold (k88) and j79's
+    `shared`/`holder`; the port wait's `until` has both `linger` and
+    `idle`.
+  - Not merged in, left as found: j79's shared objects are not put in
+    k88-restart-1's pagers' hold, so a file service restarted does not
+    re-attach a shared file's object (its touchers then get SIGBUS after
+    ORPHAN_WAIT_NS, as for any object with no pager). A feature gap for
+    the two branches' owners, not a merge error.
+- user64 and kernel64 built, no warnings; fileserver tests all pass
+  (332 + 18).

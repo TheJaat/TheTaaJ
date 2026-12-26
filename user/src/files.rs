@@ -60,7 +60,7 @@ use core::cell::UnsafeCell;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering};
 
 pub use fileserver::path;
-pub use fileserver::protocol::{flock, lock, open, Kind, Space, Status, COMPONENT_MAX, MAP_ALIGN, MAP_MAX, MAP_PAGED, NAME_MAX, PAGED_MAX, PATH_ROOM, SPACE_READ_ONLY};
+pub use fileserver::protocol::{flock, lock, open, Kind, Space, Status, COMPONENT_MAX, MAP_ALIGN, MAP_MAX, MAP_PAGED, MAP_SHARE, MAP_SHARE_WRITE, NAME_MAX, PAGED_MAX, PATH_ROOM, SPACE_READ_ONLY};
 /// /shm's flags and names (J59), for `Files::shm_open`.
 pub use fileserver::protocol::{shm_name_ok, SHM_CREATE, SHM_EXCLUSIVE, SHM_SIZE_MAX, SHM_WRITE};
 pub use fileserver::protocol::{SOCK_CONNECTION, SOCK_CONNECTION_BYTES, SOCK_TYPE_SEQPACKET, SOCK_TYPE_STREAM};
@@ -2854,6 +2854,22 @@ impl File {
         let payload = &reply[1..=n];
         let (kind, size) = protocol::stat(payload).ok_or(FileError::Refused(Status::BadRequest))?;
         Ok((kind, size, protocol::stamp(payload), protocol::time(payload)))
+    }
+
+    /// fsync (j79-shared-1): a STAT with `protocol::STAT_SYNC` - the
+    /// service writes a shared mapping's dirty pages to the file first,
+    /// and refuses it (DiskError) if some could not be written since the
+    /// last one was asked. A service from before answers it as a STAT.
+    pub fn sync(&self) -> Result<(), FileError> {
+        let mut reply = MessageBuffer::zeroed();
+        self.call(Request::new(protocol::STAT, "", protocol::STAT_SYNC), &mut reply).map(|_| ())
+    }
+
+    /// `sync` through a copy of a file's channel (`share`'s): libc's hold
+    /// of a shared mapping, which is no descriptor. Asked the old way.
+    pub fn sync_channel(channel: Handle) -> Result<(), FileError> {
+        let mut reply = MessageBuffer::zeroed();
+        exchange(Way::from(channel), crate::ANSWER_WAIT, Request::new(protocol::STAT, "", protocol::STAT_SYNC), &[], &mut reply).map(|_| ())
     }
 
     /// Everything STAT says of it (J76).

@@ -2458,6 +2458,58 @@ pub fn memory_attach(memory: Handle, channel: Option<Handle>, key: u64) -> Resul
     abi::decode(syscall(call::MEMORY_ATTACH, memory, channel.unwrap_or(0), key)).map(|_| ())
 }
 
+/// `memory_supply`, and whether the page was placed (j79-shared-1): false
+/// if it was there already or on its way in or out
+/// (`abi::pager::NOT_PLACED`). A kernel before that says placed.
+pub fn memory_supply_placed(memory: Handle, offset: u64, page: &[u8]) -> Result<bool, Error> {
+    if page.len() as u64 != page_size() {
+        return Err(Error::InvalidArgument);
+    }
+    abi::decode(syscall(call::MEMORY_SUPPLY, memory, offset, page.as_ptr() as u64)).map(|answer| answer != abi::pager::NOT_PLACED)
+}
+
+/// The pager of a file's shared object drops its clean page at `offset`
+/// itself (MEMORY_SUPPLY's SUPPLY_EVICT, j79-shared-1): true if dropped,
+/// false if it was dirty, not there or moving. Needs WRITE and PAGER.
+pub fn memory_evict(memory: Handle, offset: u64) -> Result<bool, Error> {
+    let word = abi::pager::supply_word(abi::pager::SUPPLY_EVICT);
+    abi::decode(syscall5(call::MEMORY_SUPPLY, memory, offset, 0, word, 0)).map(|answer| answer == abi::pager::EVICTED)
+}
+
+/// The pager of a file's shared object makes it `size` bytes long
+/// (MEMORY_SUPPLY's SUPPLY_GROW, j79-shared-1): one object per file, as
+/// long as its longest mapping. Never shorter. Needs WRITE and PAGER.
+pub fn memory_grow(memory: Handle, size: u64) -> Result<(), Error> {
+    let word = abi::pager::supply_word(abi::pager::SUPPLY_GROW);
+    abi::decode(syscall5(call::MEMORY_SUPPLY, memory, size, 0, word, 0)).map(|_| ())
+}
+
+/// The pager of a file's shared object (`abi::pager::FILE`,
+/// j79-shared-1) writes `bytes` at `offset`, in one page, in place if the
+/// page is there, its dirty mark left alone (MEMORY_SUPPLY's
+/// SUPPLY_WRITE): (abi::pager::IN_PLACE_*, the page's count of STOREs and
+/// DROPs sent so far). Needs WRITE and PAGER on `memory`.
+pub fn memory_supply_write(memory: Handle, offset: u64, bytes: &[u8]) -> Result<(u64, u16), Error> {
+    let word = abi::pager::supply_word(abi::pager::SUPPLY_WRITE);
+    let found = abi::decode(syscall5(call::MEMORY_SUPPLY, memory, offset, bytes.as_ptr() as u64, word, bytes.len() as u64))?;
+    Ok((found & 0xFF, (found >> abi::pager::IN_PLACE_STORES_SHIFT) as u16))
+}
+
+/// The pager of a file's shared object takes its first dirty page at or
+/// after `from` (a page's start; MEMORY_SUPPLY's SUPPLY_TAKE_DIRTY): its
+/// bytes into `out` (a page), the page clean and write-protected again.
+/// (abi::pager::TAKEN, NONE or MOVING, the page's number, the object's
+/// count of STOREs and DROPs sent so far). `out` holds the page only for
+/// TAKEN.
+pub fn memory_take_dirty(memory: Handle, from: u64, out: &mut [u8]) -> Result<(u64, u64, u32), Error> {
+    if out.len() as u64 != page_size() {
+        return Err(Error::InvalidArgument);
+    }
+    let word = abi::pager::supply_word(abi::pager::SUPPLY_TAKE_DIRTY);
+    let answer = abi::decode(syscall5(call::MEMORY_SUPPLY, memory, from, out.as_mut_ptr() as u64, word, 0))?;
+    Ok(abi::pager::take_decode(answer))
+}
+
 /// Maps a memory object; returns where.
 pub fn memory_map(memory: Handle, writable: bool) -> Result<*mut u8, Error> {
     abi::decode(syscall(call::MEMORY_MAP, memory, u64::from(writable), 0)).map(|a| a as *mut u8)

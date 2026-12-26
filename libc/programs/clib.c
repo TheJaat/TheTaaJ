@@ -6224,6 +6224,345 @@ static void shared_memory(void)
     shm_identity(name, page);
 }
 
+/* `clib share-child PATH`: maps the file shared, writable, writes "from
+ * the child" at byte 100 and ends - without msync or munmap: what it
+ * wrote must reach the file all the same (j79-shared-1). */
+static int share_child(const char *path)
+{
+    int fd = open(path, O_RDWR);
+    if (fd < 0)
+        return 2;
+    char *shared = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    close(fd);
+    if (shared == MAP_FAILED)
+        return 3;
+    memcpy(shared + 100, "from the child", 14);
+    return 0;
+}
+
+/* `clib share-close PATH` (j79-shared-1, the review's bug 8): maps the
+ * file shared and writable, then closes every descriptor it has - its
+ * own, and a closefrom's worth, dup2 over the number first - writes
+ * "after close" at byte 200 and unmaps. The mapping's hold is no
+ * descriptor: what it wrote must reach the file all the same. */
+static int share_close(const char *path)
+{
+    int fd = open(path, O_RDWR);
+    if (fd < 0)
+        return 2;
+    char *shared = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    if (shared == MAP_FAILED)
+        return 3;
+    int other = open(path, O_RDONLY);
+    if (other < 0 || dup2(other, fd) != fd)
+        return 4;
+    for (int other = 3; other < 256; other++)
+        close(other);
+    memcpy(shared + 200, "after close", 11);
+    return munmap(shared, 4096) == 0 ? 0 : 5;
+}
+
+/* `clib share-fds`: how many descriptors from 3 to 255 it was given, as
+ * its exit status. */
+static int share_fds(void)
+{
+    int count = 0;
+    for (int fd = 3; fd < 256; fd++)
+        count += fcntl(fd, F_GETFD) >= 0;
+    return count;
+}
+
+/* Starts `clib WHAT [ARG]` - its standard output appended to `out` if
+ * that is not NULL - and waits: its exit status, or -1. */
+static int share_run(const char *what, const char *arg, const char *out)
+{
+    char self[PATH_MAX];
+    ssize_t named = readlink("/proc/self/exe", self, sizeof self - 1);
+    int status = -1;
+    if (named <= 0)
+        return -1;
+    self[named] = '\0';
+    char *argv[] = {self, (char *)what, (char *)arg, NULL};
+    posix_spawn_file_actions_t actions;
+    if (posix_spawn_file_actions_init(&actions) != 0)
+        return -1;
+    if (out != NULL && posix_spawn_file_actions_addopen(&actions, 1, out, O_WRONLY | O_APPEND, 0) != 0) {
+        posix_spawn_file_actions_destroy(&actions);
+        return -1;
+    }
+    pid_t child = -1;
+    int started = posix_spawn(&child, self, &actions, NULL, argv, environ) == 0;
+    posix_spawn_file_actions_destroy(&actions);
+    if (!started || waitpid(child, &status, 0) != child)
+        return -1;
+    return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+}
+
+/* Starts `clib share-child path` and waits: its exit status, or -1. */
+static int share_child_run(const char *path)
+{
+    return share_run("share-child", path, NULL);
+}
+
+/* A file of `size` bytes of `byte` at `path`, made anew: its descriptor,
+ * open to read and write, or -1. */
+static int share_file(const char *path, size_t size, int byte)
+{
+    int fd = open(path, O_RDWR | O_CREAT | O_TRUNC, 0644);
+    char *fill = malloc(size);
+    int made = fd >= 0 && fill != NULL;
+    if (made) {
+        memset(fill, byte, size);
+        made = write(fd, fill, size) == (ssize_t)size;
+    }
+    free(fill);
+    if (!made && fd >= 0) {
+        close(fd);
+        fd = -1;
+    }
+    return fd;
+}
+
+/* What the review of j79-shared-1 found, each by the way a program
+ * meets it: a file saved by a rename over it while mapped (the old
+ * file's pages never reach the new one); `cmd >> file` while mapped (the
+ * stream's bytes kept); two mappings of different lengths (one object,
+ * grown: neither undoes what the other wrote); a write() past the end (no
+ * mapping bytes in the hole); the mapping's hold no descriptor (a child
+ * is given none, and closing every descriptor loses no write). */
+static void shared_mappings_reviewed(void)
+{
+    size_t page = (size_t)sysconf(_SC_PAGESIZE);
+    char back[32] = "";
+    struct stat st;
+
+    /* An atomic save: the new contents written to another name and
+     * renamed over the mapped file. */
+    const char *path = "clibsaved";
+    int fd = share_file(path, 100, 'o');
+    char *old = fd >= 0 ? mmap(NULL, page, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0) : MAP_FAILED;
+    check(old != MAP_FAILED, "a file mapped shared, to be saved over");
+    if (old != MAP_FAILED) {
+        old[0] = 'M';
+        int saved = share_file("clibsaved.new", 11, 'n');
+        check(saved >= 0 && pwrite(saved, "replacement", 11, 0) == 11 && close(saved) == 0 && rename("clibsaved.new", path) == 0,
+              "a new file renamed over the mapped one");
+        old[1] = 'L';
+        int now = open(path, O_RDONLY);
+        check(now >= 0 && pread(now, back, 11, 0) == 11 && memcmp(back, "replacement", 11) == 0
+                  && fstat(now, &st) == 0 && st.st_size == 11,
+              "the saved file has its own bytes, none of the old mapping's");
+        char *fresh = now >= 0 ? mmap(NULL, page, PROT_READ, MAP_SHARED, now, 0) : MAP_FAILED;
+        check(fresh != MAP_FAILED && memcmp(fresh, "replacement", 11) == 0 && old[0] == 'M' && old[1] == 'L',
+              "a mapping of the saved file shows it; the old mapping keeps the old file");
+        if (fresh != MAP_FAILED)
+            munmap(fresh, page);
+        munmap(old, page);
+        check(now >= 0 && pread(now, back, 11, 0) == 11 && memcmp(back, "replacement", 11) == 0,
+              "the old mapping gone, the saved file is still as saved");
+        if (now >= 0)
+            close(now);
+    }
+    if (fd >= 0)
+        close(fd);
+    unlink(path);
+
+    /* `>>` into a mapped file: an output stream. */
+    path = "clibappended";
+    fd = share_file(path, 100, 'b');
+    char *m = fd >= 0 ? mmap(NULL, 2 * page, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0) : MAP_FAILED;
+    if (m != MAP_FAILED) {
+        m[5] = 'M';
+        check(share_run("share-append", "appended!", path) == 0, "another program's output appended to the mapped file");
+        check(fstat(fd, &st) == 0 && st.st_size == 109 && memcmp(m + 100, "appended!", 9) == 0,
+              "the stream's bytes are in the file and in the mapping");
+        m[6] = 'N';
+        check(msync(m, 2 * page, MS_SYNC) == 0 && pread(fd, back, 9, 100) == 9 && memcmp(back, "appended!", 9) == 0
+                  && pread(fd, back, 2, 5) == 2 && memcmp(back, "MN", 2) == 0,
+              "written through the mapping after: the appended bytes kept");
+        munmap(m, 2 * page);
+    } else {
+        check(0, "a file mapped shared, to be appended to");
+    }
+    if (fd >= 0)
+        close(fd);
+    unlink(path);
+
+    /* Two mappings of different lengths: the longer one, made second,
+     * grows the file's one object (the third review) - one copy of each
+     * page, so a write through one is in the other at once. */
+    path = "clibtwo";
+    fd = share_file(path, 100, 't');
+    char *shorter = fd >= 0 ? mmap(NULL, page, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0) : MAP_FAILED;
+    char *longer = fd >= 0 ? mmap(NULL, 4 * page, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0) : MAP_FAILED;
+    check(shorter != MAP_FAILED && longer != MAP_FAILED, "two shared mappings of a file, the second longer");
+    if (shorter != MAP_FAILED && longer != MAP_FAILED) {
+        char c = 0;
+        longer[10] = 'B';
+        check(shorter[10] == 'B', "two mappings of different lengths are one page: the write is in the other at once");
+        check(pread(fd, &c, 1, 10) == 1 && c == 'B' && shorter[10] == 'B', "what the longer wrote is in the file and the shorter");
+        longer[10] = 'C';
+        check(fstat(fd, &st) == 0 && pread(fd, &c, 1, 10) == 1 && c == 'C', "the shorter's old page never undoes it");
+        shorter[20] = 'A';
+        longer[30] = 'b';
+        check(msync(shorter, page, MS_SYNC) == 0 && pread(fd, back, 21, 10) == 21 && back[0] == 'C' && back[10] == 'A' && back[20] == 'b'
+                  && shorter[30] == 'b' && longer[20] == 'A',
+              "both write one page: both kept, each sees the other's");
+        /* A write() past the end: the hole is zeros in the file and in
+         * both mappings, whatever a mapping had written there. */
+        longer[200] = 'J';
+        shorter[300] = 'K';
+        check(pwrite(fd, "far", 3, (off_t)(2 * page)) == 3, "a write() past the end of the mapped file");
+        check(pread(fd, back, 1, 200) == 1 && back[0] == 0 && pread(fd, back, 1, 300) == 1 && back[0] == 0
+                  && longer[200] == 0 && shorter[300] == 0 && memcmp(longer + 2 * page, "far", 3) == 0,
+              "no mapping's bytes in the hole a write() past the end made");
+    }
+    if (shorter != MAP_FAILED)
+        munmap(shorter, page);
+    if (longer != MAP_FAILED)
+        munmap(longer, 4 * page);
+    if (fd >= 0)
+        close(fd);
+    unlink(path);
+
+    /* The hold: no descriptor. */
+    path = "clibheld";
+    fd = share_file(path, 300, 'h');
+    int before = share_run("share-fds", NULL, NULL);
+    int here = share_fds();
+    char *held = fd >= 0 ? mmap(NULL, page, PROT_READ, MAP_SHARED, fd, 0) : MAP_FAILED;
+    check(held != MAP_FAILED && share_fds() == here, "a shared mapping takes no descriptor");
+    int during = share_run("share-fds", NULL, NULL);
+    check(held != MAP_FAILED && before >= 0 && during == before, "a child is given no descriptor for a shared mapping's hold");
+    if (held != MAP_FAILED)
+        munmap(held, page);
+    check(share_run("share-close", path, NULL) == 0, "a program maps the file, closes every descriptor, writes and unmaps");
+    check(pread(fd, back, 11, 200) == 11 && memcmp(back, "after close", 11) == 0, "what it wrote after closing them reached the file");
+    if (fd >= 0)
+        close(fd);
+    unlink(path);
+}
+
+/* A file's shared mappings (J79, j79-shared-1): one set of pages for
+ * every mapping, what one writes seen at once by the others, by read()
+ * and by another program, a write() seen by the mappings, msync, a file
+ * cut under a mapping (zeros past its new end, no SIGBUS), a mapping
+ * never making the file longer, and 64 MiB mapped and touched here and
+ * there - each page read in only when touched. */
+static void shared_mappings(void)
+{
+    const char *path = "clibshared";
+    size_t page = (size_t)sysconf(_SC_PAGESIZE);
+    size_t file = 2 * page + 100;
+    int fd = open(path, O_RDWR | O_CREAT | O_TRUNC, 0644);
+    char *fill = malloc(file);
+    int made = fd >= 0 && fill != NULL;
+    if (made) {
+        memset(fill, 'a', file);
+        made = write(fd, fill, file) == (ssize_t)file;
+    }
+    free(fill);
+    check(made, "a file to map shared");
+    if (!made) {
+        if (fd >= 0)
+            close(fd);
+        unlink(path);
+        return;
+    }
+    /* 64 MiB mapped first: the file's one object is that long, and every
+     * shorter mapping after it is inside it. */
+    size_t big = (size_t)64 << 20;
+    char *wide = mmap(NULL, big, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    char *one = mmap(NULL, 3 * page, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    char *two = mmap(NULL, 3 * page, PROT_READ, MAP_SHARED, fd, 0);
+    check(one != MAP_FAILED && two != MAP_FAILED && one != two, "two shared mappings of a file, one writable");
+    if (one == MAP_FAILED || two == MAP_FAILED) {
+        if (wide != MAP_FAILED)
+            munmap(wide, big);
+        close(fd);
+        unlink(path);
+        return;
+    }
+    char c = 0;
+    one[10] = 'X';
+    check(two[10] == 'X', "a write through one shared mapping of a file is seen in another at once");
+    check(pread(fd, &c, 1, 10) == 1 && c == 'X', "and by read(), at once");
+    check(pwrite(fd, "W", 1, (off_t)page + 5) == 1 && one[page + 5] == 'W' && two[page + 5] == 'W',
+          "a write() to the file is seen in its shared mappings");
+    check(one[2 * page + 99] == 'a' && one[2 * page + 100] == 0 && two[3 * page - 1] == 0,
+          "a shared mapping reads zeros past the file's end");
+    one[2 * page + 200] = 'Z';
+    struct stat st;
+    check(msync(one, 3 * page, MS_SYNC) == 0 && fstat(fd, &st) == 0 && st.st_size == (off_t)file,
+          "msync of a shared mapping; written past the end, the file no longer");
+
+    /* Another descriptor of the file, read only: the same pages; not
+     * writable through it. */
+    int reader = open(path, O_RDONLY);
+    char *three = reader >= 0 ? mmap(NULL, page, PROT_READ, MAP_SHARED, reader, 0) : MAP_FAILED;
+    check(three != MAP_FAILED && three[10] == 'X', "a shared mapping through another descriptor: the same bytes");
+    errno = 0;
+    check(reader >= 0 && mmap(NULL, page, PROT_READ | PROT_WRITE, MAP_SHARED, reader, 0) == MAP_FAILED && errno == EACCES,
+          "mmap MAP_SHARED PROT_WRITE of a file open only to read: EACCES");
+    /* At an offset: inside the same object. */
+    char *at = mmap(NULL, page, PROT_READ | PROT_WRITE, MAP_SHARED, fd, (off_t)page);
+    if (at != MAP_FAILED)
+        at[6] = 'Q';
+    check(at != MAP_FAILED && at[5] == 'W' && one[page + 6] == 'Q', "a shared mapping at an offset: the same pages");
+
+    /* Another program maps the file and writes - and ends without
+     * munmap: seen here at once. */
+    check(share_child_run(path) == 0, "another program maps the same file shared and writes");
+    check(memcmp(one + 100, "from the child", 14) == 0, "what the other program wrote is seen in this mapping");
+
+    /* The 64 MiB mapping, touched every MiB: zeros past the file, and the
+     * same pages as the others. Each page is read in only when touched
+     * (the file service says how many it read when the object goes). */
+    int zeros = wide != MAP_FAILED;
+    for (size_t at_mib = 1; zeros && at_mib < 64; at_mib++)
+        zeros = wide[at_mib << 20] == 0;
+    check(wide != MAP_FAILED && wide[10] == 'X' && zeros && wide[big - 1] == 0,
+          "a 64 MiB shared mapping touched every MiB: the file's bytes, then zeros");
+    if (wide != MAP_FAILED) {
+        wide[11] = 'Y';
+        check(one[11] == 'Y', "and it is the same pages as the others");
+        check(munmap(wide, big) == 0, "munmap of the 64 MiB shared mapping");
+    }
+
+    /* Cut under the mappings: zeros past the new end, no SIGBUS; what is
+     * written there never reaches the file. */
+    check(ftruncate(fd, (off_t)page + 8) == 0, "ftruncate under a shared mapping");
+    check(one[page + 7] == 'a' && one[page + 8] == 0 && two[page + 9] == 0 && two[2 * page] == 0,
+          "a file cut under a shared mapping reads zeros past its new end");
+    one[page + 20] = 'P';
+    check(msync(one, 3 * page, MS_SYNC) == 0 && fstat(fd, &st) == 0 && st.st_size == (off_t)page + 8,
+          "written past the new end: the file still as cut");
+
+    if (at != MAP_FAILED)
+        munmap(at, page);
+    if (three != MAP_FAILED)
+        munmap(three, page);
+    if (reader >= 0)
+        close(reader);
+    check(munmap(one, 3 * page) == 0 && munmap(two, 3 * page) == 0, "munmap of shared mappings of a file");
+    close(fd);
+
+    /* Nothing maps it here now: another program maps it, writes and ends;
+     * the file then has what it wrote. */
+    fd = open(path, O_WRONLY);
+    check(fd >= 0 && pwrite(fd, "--------------", 14, 100) == 14 && close(fd) == 0, "the other program's bytes written over");
+    check(share_child_run(path) == 0, "another program maps it alone, writes, ends");
+    fd = open(path, O_RDONLY);
+    char back[16] = "";
+    check(fd >= 0 && pread(fd, back, 14, 100) == 14 && memcmp(back, "from the child", 14) == 0
+              && pread(fd, &c, 1, 11) == 1 && c == 'Y',
+          "the file has what each mapping wrote, after they are gone");
+    if (fd >= 0)
+        close(fd);
+    unlink(path);
+    shared_mappings_reviewed();
+}
+
 /* Where this program's code is (aslr-c-1, K25). Built position-
  * independent, as every C program is since aslr-c-1, the kernel puts it
  * at random in the terabyte from 4 GiB (its ASLR self-test checks that
@@ -7596,6 +7935,14 @@ int main(int argc, char **argv)
         return job_child(argv[2]);
     if (argc > 2 && strcmp(argv[1], "shm-child") == 0)
         return shm_child(argv[2]);
+    if (argc > 2 && strcmp(argv[1], "share-child") == 0)
+        return share_child(argv[2]);
+    if (argc > 2 && strcmp(argv[1], "share-close") == 0)
+        return share_close(argv[2]);
+    if (argc > 1 && strcmp(argv[1], "share-fds") == 0)
+        return share_fds();
+    if (argc > 2 && strcmp(argv[1], "share-append") == 0)
+        return write(1, argv[2], strlen(argv[2])) == (ssize_t)strlen(argv[2]) ? 0 : 2;
     if (argc > 2 && strcmp(argv[1], "sem-child") == 0)
         return sem_child(argv[2]);
     if (argc > 2 && strcmp(argv[1], "unix-listener") == 0)
@@ -7701,6 +8048,7 @@ int main(int argc, char **argv)
     shared_readers();
     big_records();
     shared_memory();
+    shared_mappings();
     for_lldb();
     vector_registers();
     if (failures == 0)
