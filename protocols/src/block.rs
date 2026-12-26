@@ -1,11 +1,11 @@
-//! The `block` protocol, version 3. The disk's driver protocol (abi::block): what fs and init ask blk, ahci, nvme or usb, a sector of 512 bytes at a time or many at once through a memory object. Every request comes with a channel for the answer first. Read, Stall, Crash and CrashAt are a byte and a u64; the answer is a status (0 OK, 1 IO_ERROR, 2 OUT_OF_RANGE, 3 READ_ONLY, 4 BAD_REQUEST, 5 NO_MEDIUM, 6 UNSUPPORTED) and a payload.
+//! The `block` protocol, version 4. The disk's driver protocol (abi::block): what fs and init ask blk, ahci, nvme or usb, a sector of 512 bytes at a time or many at once through a memory object. Every request comes with a channel for the answer first. Read, Stall, Crash and CrashAt are a byte and a u64; the answer is a status (0 OK, 1 IO_ERROR, 2 OUT_OF_RANGE, 3 READ_ONLY, 4 BAD_REQUEST, 5 NO_MEDIUM, 6 UNSUPPORTED) and a payload.
 //!
 //! Written by tools/idl from idl/block.idl: change that, not this.
 
 use crate::wire::*;
 
 pub const NAME: &str = "block";
-pub const VERSION: u16 = 3;
+pub const VERSION: u16 = 4;
 
 pub const OP_VERSION: u8 = 0;
 pub const OP_INFO: u8 = 1;
@@ -19,6 +19,7 @@ pub const OP_CRASH: u8 = 8;
 pub const OP_CRASH_AT: u8 = 9;
 pub const OP_SHUT_DOWN: u8 = 10;
 pub const OP_DISCARD: u8 = 11;
+pub const OP_WRITE_MANY_FUA: u8 = 13;
 
 /// The client's version of the protocol; the service answers with its own (a reply of a byte, 0, and its version as a u16), or closes the answer if it serves none older.
 ///
@@ -392,7 +393,41 @@ impl Discard {
     }
 }
 
-/// What Info is answered; since version 2 (K10), how many requests the driver takes at once - 1 for one that answers each before it reads the next; since version 3 (J117), whether it takes Discard (1) or not (0), the sectors a discard is best aligned to and a multiple of (its granularity, at least 1), and the most sectors one Discard may name. A client reading only the first fields still works.
+/// Since version 4 (j115-commit-2): as WriteMany - the same fields and memory object - but answered only once its sectors are on the medium, not in the disk's cache (the disk's Force Unit Access: what a Flush after the write would give, for this write alone). Says nothing of any other write. Only where Described says the disk takes it - UNSUPPORTED elsewhere; only on the channel that may write. (Request 12, abi::block's FAIL, is a test's, and not described here.)
+///
+/// Its handles, in order: answer, memory.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WriteManyFua {
+    pub first: u64,
+    pub count: u32,
+}
+
+impl WriteManyFua {
+    pub const OP: u8 = 13;
+    pub const HANDLES: usize = 2;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u8(out, &mut at, Self::OP)?;
+        put_u64(out, &mut at, self.first)?;
+        put_u32(out, &mut at, self.count)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &[u8]) -> Option<Self> {
+        let mut at = 0;
+        if get_u8(message, &mut at)? != Self::OP {
+            return None;
+        }
+        let first = get_u64(message, &mut at)?;
+        let count = get_u32(message, &mut at)?;
+        (at == message.len()).then_some(WriteManyFua { first, count })
+    }
+}
+
+/// What Info is answered; since version 2 (K10), how many requests the driver takes at once - 1 for one that answers each before it reads the next; since version 3 (J117), whether it takes Discard (1) or not (0), the sectors a discard is best aligned to and a multiple of (its granularity, at least 1), and the most sectors one Discard may name; since version 4 (j115-commit-2), whether it takes WriteManyFua (1) or not (0). A client reading only the first fields still works: one that wants the later ones checks the answer's length (abi::block::INFO_SIZE_V2, INFO_SIZE_V3, INFO_SIZE), as version 3's servers answer without the last byte.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Described {
     pub status: u8,
@@ -402,6 +437,7 @@ pub struct Described {
     pub discard: u8,
     pub discard_granularity: u32,
     pub discard_max: u32,
+    pub write_many_fua: u8,
 }
 
 impl Described {
@@ -417,6 +453,7 @@ impl Described {
         put_u8(out, &mut at, self.discard)?;
         put_u32(out, &mut at, self.discard_granularity)?;
         put_u32(out, &mut at, self.discard_max)?;
+        put_u8(out, &mut at, self.write_many_fua)?;
         Some(at)
     }
 
@@ -430,7 +467,8 @@ impl Described {
         let discard = get_u8(message, &mut at)?;
         let discard_granularity = get_u32(message, &mut at)?;
         let discard_max = get_u32(message, &mut at)?;
-        (at == message.len()).then_some(Described { status, sectors, read_only, depth, discard, discard_granularity, discard_max })
+        let write_many_fua = get_u8(message, &mut at)?;
+        (at == message.len()).then_some(Described { status, sectors, read_only, depth, discard, discard_granularity, discard_max, write_many_fua })
     }
 }
 
@@ -476,6 +514,7 @@ pub enum Request<'a> {
     CrashAt(CrashAt),
     ShutDown(ShutDown),
     Discard(Discard),
+    WriteManyFua(WriteManyFua),
 }
 
 impl<'a> Request<'a> {
@@ -494,6 +533,7 @@ impl<'a> Request<'a> {
             CrashAt::OP => CrashAt::decode(message).map(Request::CrashAt),
             ShutDown::OP => ShutDown::decode(message).map(Request::ShutDown),
             Discard::OP => Discard::decode(message).map(Request::Discard),
+            WriteManyFua::OP => WriteManyFua::decode(message).map(Request::WriteManyFua),
             _ => None,
         }
     }
@@ -565,7 +605,12 @@ mod written_tests {
         assert_eq!(Discard::decode(&out[..n]), Some(sent));
         assert_eq!(Request::decode(&out[..n]), Some(Request::Discard(sent)));
         assert_eq!(Discard::decode(&out[..n + 1]), None);
-        let sent = Described { status: 7, sectors: 0x1234_5678_9abc_def0, read_only: 7, depth: 7, discard: 7, discard_granularity: 0x1234_5678, discard_max: 0x1234_5678 };
+        let sent = WriteManyFua { first: 0x1234_5678_9abc_def0, count: 0x1234_5678 };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(WriteManyFua::decode(&out[..n]), Some(sent));
+        assert_eq!(Request::decode(&out[..n]), Some(Request::WriteManyFua(sent)));
+        assert_eq!(WriteManyFua::decode(&out[..n + 1]), None);
+        let sent = Described { status: 7, sectors: 0x1234_5678_9abc_def0, read_only: 7, depth: 7, discard: 7, discard_granularity: 0x1234_5678, discard_max: 0x1234_5678, write_many_fua: 7 };
         let n = sent.encode(&mut out).unwrap();
         assert_eq!(Described::decode(&out[..n]), Some(sent));
         assert_eq!(Described::decode(&out[..n + 1]), None);
