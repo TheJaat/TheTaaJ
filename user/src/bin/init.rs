@@ -138,6 +138,25 @@ const RUNNABLE: &[&str] = &["hello", "peek", "term", "shell", "chooser"];
 static SERVICES_GROUP: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 static SESSIONS_GROUP: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
+/// The kernel's platform handle (platform-dev-1), 0 if none: for
+/// `seal_for`, wherever a service is given up on or stopped.
+static PLATFORM: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// The platform handles sealed if `service` holds init's platform handle
+/// and will not come back to seal them itself: given up on (it could not
+/// be started or started again, or kept ending), or stopped
+/// (platform-dev-1's fifth review: power seals once its asks are done;
+/// one that never gets there must not leave them open for good).
+fn seal_for(service: &Service) {
+    let platform = PLATFORM.load(core::sync::atomic::Ordering::Relaxed);
+    if platform != 0 && service.grants.iter().any(|&(handle, _)| handle == platform) {
+        match taaj::device::platform_seal(platform) {
+            Ok(()) => println!("[init] the platform handle sealed: {} will not seal it", service.name),
+            Err(error) => println!("[init] the platform handle could not be sealed ({error:?})"),
+        }
+    }
+}
+
 /// The programs init starts as sessions, not services: where a person
 /// types.
 const SESSIONS: &[&str] = &["shell", "term"];
@@ -1971,6 +1990,7 @@ fn main() -> i64 {
             used = true;
         } else if (message, count) == (&b"platform"[..], 1) {
             platform = handles[0];
+            PLATFORM.store(platform, core::sync::atomic::Ordering::Relaxed);
             used = true;
         } else if let (Some((info, compatible)), 0) = (message.strip_prefix(b"dtnode").and_then(DtNodeInfo::from_bytes), count) {
             dt_nodes.push((info, compatible.to_vec()));
@@ -3629,6 +3649,7 @@ fn main() -> i64 {
         Err(error) => {
             println!("[init] could not start {}: {error:?}", service.name);
             service.given_up = true;
+            seal_for(service);
         }
     };
     // A service started again, after its last process ended. With no
@@ -3658,6 +3679,7 @@ fn main() -> i64 {
             Err(error) => {
                 println!("[init] could not restart {}: {error:?}", service.name);
                 service.given_up = true;
+                seal_for(service);
                 let_go_of_hold(&keeper, service.name);
             }
         }
@@ -4294,15 +4316,8 @@ fn main() -> i64 {
             service.given_up = true;
             let_go_of_hold(&keeper, service.name);
             // The platform handle's holder will not come back to seal it
-            // (power, on a PC, dying before its asks were done): sealed
-            // here, so that nothing asks again later (platform-dev-1's
-            // fourth review).
-            if platform != 0 && service.grants.iter().any(|&(handle, _)| handle == platform) {
-                match taaj::device::platform_seal(platform) {
-                    Ok(()) => println!("[init] the platform handle sealed: {} was given up on", service.name),
-                    Err(error) => println!("[init] the platform handle could not be sealed ({error:?})"),
-                }
-            }
+            // (power, on a PC, dying before its asks were done).
+            seal_for(service);
             // No disk driver will come: say so to whoever waits on one.
             // The requests' channels lose their reading end, every
             // request in them is dropped with its reply channel, and fs
@@ -5002,11 +5017,13 @@ fn stop_service(service: &mut Service) -> bool {
     if service.again_at.take().is_some() {
         service.paused = false;
         service.given_up = true;
+        seal_for(service);
         return true;
     }
     let ended = end_gently(service.process, service.name, service.file.stop_grace * TICKS_PER_SECOND, None);
     let _ = taaj::close(service.process);
     service.given_up = true;
+    seal_for(service);
     if ended {
         forgive(service);
     }
