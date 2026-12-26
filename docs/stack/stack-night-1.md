@@ -1060,3 +1060,279 @@ run's git64/netsurf64 errors: something rewrote it during the run, so
 - cmake64-test without pipe-capacity-1 (its two merges reverted,
   scratch, not committed): failed the same way. pipe-capacity-1 is not
   the cause of the cmake hangs.
+
+
+## Fixes after the full test64 (Part A), each proved by its own part
+
+Each names the branch it belongs to, to be carried there later.
+TheKernel b20dbe44..cc28ac63 (pointer: TheTaaJ 484cde8f6); TheTaaJ
+058fbf0a7..ab8ab3270, and a7c949689 (jitcheck, Part B). Every
+boot one at a time under /tmp/taaj-test64.lock.
+
+### Bugs
+
+- **virtio blend: `then_some` overflow** (k229-blend-1; TheTaaJ
+  058fbf0a7).
+  - Evidence: coverage and kernel64-test failed at virtio:
+    `blend::tests::records_and_cuts` and
+    `a_shade_covers_exactly_its_pixels` panicked "attempt to subtract
+    with overflow" at virtio/src/blend.rs:79. kernel64-test stopped
+    there, so the crates after virtio never ran.
+  - Cause: `cut()` built its Shade with `then_some`, which is eager:
+    `right - s.x` was computed for a shade wholly off the screen too.
+    Debug builds check it; --release wrapped silently.
+  - Fix: `.then(|| Shade { .. })`.
+  - The same shape elsewhere: user/src/bin/kernels.rs:73 (boot-ab's
+    `State::parse`): `left - b'0'` before `left` is known to be a
+    digit - a corrupt boot.state's byte below '0' underflows. Also
+    `.then`. nvme/src/lib.rs:1051 left as it is: `more_at -
+    DOORBELL_BUFFERS` cannot underflow (more_at >= DATA, more than two
+    pages, and line 1040 already subtracts DATA), has no effect and is
+    cheap.
+  - The tree searched again (TheTaaJ's crates and TheKernel, 844
+    `then_some`): the 111 whose argument does arithmetic, indexes,
+    calls or builds a struct were each read. The others index fixed
+    arrays or slices whose bounds the condition does not guard but the
+    code above does (gui's `bytes[5..]` after `len() < 5` returned,
+    vbt's `child[7]` with `child_size >= 20`, block_service's
+    `handles[1]` of a MESSAGE_HANDLES_MAX array), add constants to
+    ticks, or build message structs that share a name with a Drop type
+    of another crate. None other can panic or has an effect.
+  - Proof: `make kernel64-test` passed whole (185 "test result: ok",
+    exit 0; virtio's two tests ok, and every crate after it ran, tpm2
+    included). coverage: virtio 94.9% (floor 92), its tests pass.
+    coverage still fails, on two floors that failed the same way in
+    the night run and are not this fix's: pkg 98.8% < 99 and devices
+    96.6% < 100 (the stack's j100-updater/k106-release-1 and
+    k217-kms/k76-devmgr-1/m7-power-1/usb-mic-1 code). See "Still
+    failing".
+- **speech64: the `[audio] playing:` regex** (audio-r4-1; TheKernel
+  c5a67f12).
+  - Evidence and cause: as above (item 2): the line now goes on after
+    the bits ("16-bit; the card reads up to 256 bytes ...").
+  - Fix: `(?:, (\d+)-bit)?(?:;|$)`, checked against the real line in
+    build/speech64.log first.
+  - Proof: speech64-test passed (recorded 5040 ms, played 5338 ms,
+    said whole 5331 ms).
+- **aarch64-profile: idle samples in `enable_interrupts`** (k223-arm-1;
+  TheKernel b20dbe44).
+  - Cause: `pnmi::on()` made `enable_interrupts` too big to inline; an
+    interrupt that waited for the mask is taken on the instruction
+    after `msr daifclr`, inside it.
+  - Fix: `#[inline(always)]` - sound: the same instructions, run in the
+    caller (pnmi::on and write_pmr are always-inlined already). The
+    test is unchanged.
+  - Proof: aarch64-profile-test passed.
+- **usb64: the polled machine was wired** (k13-pci-1; TheKernel
+  0f827390).
+  - Cause: k13-pci-1 lets `_PRT` evaluate on the PC, so the polled
+    machine's xHCI got its pin - correct behaviour, stale test.
+  - Fix: the polled machine's controller sits under nine nested
+    pci-bridges, past what the kernel follows to a root bus
+    (pci::BRIDGES_MAX, 8, "None for a chain longer"): no route, so
+    the polled path is still run. Also checked: init's "started
+    without INTA#" line. The wired path on a pin stays prt64-test's.
+  - Proof: usb64-test passed; the polled machine said `[init] usb:
+    09:01.0 has no MSI, and the firmware does not say where its pin
+    arrives: started without INTA#` and `[usb] xHCI 1.0 controller at
+    09:01.0: ... polled`.
+- **tpm2's crb_tests and the two-argument `seal`** (tpm-crb-1 x j102):
+  nothing to do in this stack. Here `seal` has two arguments on every
+  branch (j102-reseal-1, tpm-crb-1, main), and crb_tests.rs calls it
+  so. tpm2's host tests: 26 passed, and passed again inside
+  kernel64-test. The three-argument `seal` is on a branch not in this
+  stack.
+- **lanes-check: K296 in no lane** (tpm-crb-1; TheTaaJ 7832b6165).
+  - Fix: K296's row in crypto's table (TheJat-WSL's).
+  - Proof: lanes-check "every open item is in one lane"; ready-check
+    "ready".
+- **unsafe-check at process.rs:5173** (k175-8; TheKernel 7dcec843).
+  - Fix: the SAFETY comment moved into the inner closure, just above
+    `unsafe { core::ptr::copy(...) }`.
+  - Proof: unsafe-check "every unsafe block, impl and public unsafe fn
+    says why".
+- **video-codecs64: host-ffmpeg.sh's race** (k236-video-1; TheTaaJ
+  9e8835bc8).
+  - Fix: the "whole build there" check (ffmpeg and its stamp) runs
+    again right after `flock 9`.
+  - Proof: a simulation in a scratch root with the build replaced by
+    a 3 s sleep and two calls 0.5 s apart: the old script built twice
+    and the first caller's ffmpeg was gone; the new one built once and
+    both had it. Then video-codecs64-test passed (the films decoded,
+    frames the host's). aarch64-video-codecs-test passed in the night
+    run and was not run again.
+- **vplay-run64: libc.so built by several parts at once** (k236-video-3
+  and test64's list; TheTaaJ ab8ab3270).
+  - Fix: libc-shared64 and libc-package64 in TEST64_SHARED. The parts
+    get `-o` for them; a part's nested make (vplay-run64's run-disk,
+    and llvm-put's for llvm64-test) runs build-libc-so.sh, which then says "up
+    to date". host-ffmpeg is not added: a failed download there would
+    stop every part, and its script now locks for itself.
+  - Left: libc-package64's and libc-dev-package64's `pkgtool pack`
+    still run in each nested run-disk (no up-to-date check); two
+    nested run-disks at once (vplay-run64's and llvm-put's) could still
+    write the same .pkg together. Not seen; a file target would close
+    it.
+  - Proof: vplay-run64-test passed; its run-disk said "libc.so
+    (x86_64) is up to date".
+- **languages64: no room for the words** (k234-k232-rest-1 x the
+  stack's programs; TheTaaJ ab8ab3270).
+  - Measured: make-test-disk with 20480 blocks, then put-fonts.sh:
+    10363 blocks in use (tfstool fsck). LANGUAGES_DISK_BLOCKS was
+    10240.
+  - Fix: 12288 (48 MiB; ~1900 blocks, 18%, spare).
+  - Proof: languages64-test passed.
+- **e1000-64-tcp: the time window** (ntp-slew-1/K156's test; TheKernel
+  cc28ac63).
+  - Fix: ntp-host.py's clock starts at the first question, not at the
+    server's start (the simpler of the two: nothing depends on when
+    the boot gets its CPU slot).
+  - Proof: e1000-64-tcp-test passed: "the clock is now 2030-01-02
+    03:04:05 UTC", then 03:04:08 slewed.
+- **test64's FAILED list named 7 of 26** (test64, entry 137; TheTaaJ
+  3599e33cc).
+  - Evidence: build/test64-parts.log holds two make data bases
+    printed at 08:48:14 and 08:48:18, with `MAKEFLAGS = knp -j12
+    -Otarget ... $(-*-eval-flags-*-)` - test64.sh's own parts make,
+    plus -n and -p - and MAKECMDGOALS cprogs-riscv64-locked, ld128-test
+    and libc-test (sub-makes of parts). None of it is in the run's own
+    output: it was a `make -np test64` (or the like) run in this tree
+    from outside, while test64 ran.
+  - Cause: the test64 recipe line names `$(MAKE)`, and make runs such
+    a line even under -n (-q, -t). So the dry run started a second
+    tools/test64.sh: its `: > "$FAILED"` emptied build/test64-failed
+    and its `tee` emptied build/test64-parts.log, while the real run
+    went on writing at its own offset. Its 7 are the failures written
+    after 08:48.
+  - Fix: test64.sh reads MAKEFLAGS' first word (the one-letter flags)
+    and, under n, q or t, says "a dry run" and exits before writing
+    anything.
+  - Proof: a simulation (a two-line Makefile running the old and the
+    new script): `make -np` ran the old one and not the new; a real
+    `make` and `make -k -j4` ran both. Then, in this tree, `make -n
+    test64` and `make -np test64` said "a dry run", and
+    build/test64-parts.log and build/test64-failed kept their times
+    (10:01:13).
+  - Not changed: tools/repeat.py (make repeat) has the same exposure
+    to a dry run; it writes only build/repeat.
+
+### Diagnosed after the run (Part B)
+
+- **cmake64, cmake-cxx64, aarch64-cmake: the hang** - not 45db571ea
+  as a fixed cause; not found.
+  - Three x86 cmake64-test boots here, each on a quiet host, one at a
+    time, cmake relinked each time against the libc built with it
+    (build-cmake.sh configures again when libc.a is newer):
+    - 45db571ea reverted (scratch, `then_some` back in sync.rs):
+      passed.
+    - try_lock as fixed, plus a scratch diagnostic (each failed
+      try_lock sent its caller's file and line on standard error by a
+      raw send): passed.
+    - The tree as it is (fix in, the scratch undone): passed - every
+      step, configure to tar.
+  - So the fix does not make it hang every time: the night's three
+    hangs were under test64's load, and the coordinator's rerun
+    without pipe-capacity-1 hung too. A race, not a rule: cmake's one
+    thread blocked (waiting), its last child exited 0, the CPUs idle.
+  - The try_lock callers were read for re-entrant use (a lock
+    tried by the thread that holds it, or code that needed a failed
+    try_lock to free a lock): pipes.rs `ready`/`read_now`/`has_held`/
+    `take_held`, descriptors' INPUT (`input_ready`,
+    `take_input_held`), poll's socket, files.rs's windows,
+    message_buffer's KEPT. None takes the same lock again with
+    `lock()` after a failed try. One wait can hold a lock across a
+    handler: Reader::read and read_input hold their lock through the
+    receive, where signal.c runs handlers; a handler that polls or
+    reads the same descriptor would wait for ever, before the fix and
+    after (it is `lock()` there). cmake's libuv handler writes its
+    signal pipe and reads its lock pipe, both other descriptors.
+  - Note: cmake's heap is swapped memory (swapd's "heaps' sessions"
+    opens as cmake starts), so the wait may be a page-in, which ties
+    it to the swap slowdown below.
+  - Proposal: reproduce under load (cmake64-test beside a busy host,
+    or several at once), with the kernel's dump saying what a blocked
+    thread waits on (the handle, or a page-in) - the dump says only
+    "blocked (waiting)" now.
+- **aarch64-swap, aarch64-heapswap: 3-4x slower** - not bisected here
+  (each probe is a full AArch64 rebuild and a boot of 15-45 minutes).
+  The candidates stay as listed above (k88-restart-1's pager,
+  swap-limits-1, j115-11's cache size, j29-paged-2, k85-half-1). The
+  first probe to make: the stack at ecb335dad (before stack-g6-1, so
+  without k88-restart-1, k256-offline-1 and k228-mq-1, with
+  swap-limits-1 and group 6's j29-paged-2, k85-half-1, j78-cache-2).
+- **satainstall64, handtest64: install stops in step 3** - not found.
+  - satainstall's dump: ahci's thread 314 "ready" with CPU 1 idle;
+    QEMU's registers a moment later: CPU 0 halted, CPU 1 in a program
+    (CPL 3). install sleeps in a receive_until for its disk's answer.
+    handtest (NVMe): nvme running on CPU 2 in wait_any_until_ns.
+  - Both are the installer's second disk on a driver that also
+    serves the system's ("2 more channels from init": a further
+    channel on the same controller); install64 (virtio) and
+    stickinstall64 (NVMe, the stick its only disk) got through. The
+    stop is while the ESP's 16.8 MB kernel.elf is written.
+  - Candidates: k228-mq-1 (several queues on one driver) and the
+    driver's second channel; a ready thread not run (sched-fair-1,
+    k100-weight-1). Needs a boot with the driver's requests and
+    answers traced.
+- **aarch64-conformance: ctrun's stack, then a kernel stop** - not
+  found.
+  - ctrun (process 72) wrote its own stack at 0x4effe421a0 and the
+    kernel found no level-0 entry: a whole 512 GiB of its space
+    without a table - as if the CPU ran ctrun with another space's
+    TTBR0 (a new one, nearly empty: math_cbrtl's, being started), not
+    a stack overflow (that would be a missing level-3 page beside a
+    mapped stack).
+  - Then thread 515 (math_cbrtl's) took an instruction abort at a
+    kernel-stack address, with a frame of zeros, f64 values in x4, x6
+    and x8 (20.0, 1e9, 61.4) and vector 0x1_0000_0001: a switch frame
+    read from the wrong place.
+  - k254-fpu-1 changes nothing on AArch64 (FpArea stays empty there);
+    k251-regs-1 writes back x1-x5 for calls 112/113 only. Next to
+    look at: what changes TTBR0 or the switch frame on AArch64 in the
+    stack (spawn's address-space switch, the ASID change in
+    entry.rs:404/471, k94-a64-1/2 even when "not needed").
+- **aarch64-jit: zeros run** - found; jitcheck fixed (for
+  ports-64-jit-1; TheTaaJ a7c949689).
+  - Cause: ports-64-jit-1 (TheKernel 4bf0f278, from review) maps a
+    never-touched page of a read-and-run reservation as a zeroed frame
+    of its own, runnable - before it, the shared zero page with
+    NO_EXECUTE made a fetch fault for ever. jitcheck (jit-1) reads
+    the page, then jumps into it: zeros run. On x86 that is `add
+    [rax], al` with rax the code page: SIGSEGV, caught. On AArch64
+    zeros are `udf`: SIGILL (EC 0), which jitcheck did not catch -
+    "killed: unknown reason".
+  - Fix: jitcheck catches SIGILL as it catches SIGSEGV and SIGBUS; its
+    comments say a jump there faults "as the CPU takes zeros". The
+    kernel is right as it is.
+  - Proof: aarch64-jit-test passed ("code written at run time ran
+    behind the jit handle ..."; jitdeny 8 checks), and jit64-test
+    passed on x86 with the same jitcheck.
+
+### Scratch changes, all undone
+
+- user/src/sync.rs, twice, for the cmake hang: `then_some` back (45db571ea
+  reverted), then a diagnostic in `try_lock`. Each was undone with `git
+  checkout user/src/sync.rs`, and the tree rebuilt (iso64, cprogs64,
+  cmake64 relinked) before the last cmake64-test, which passed on the
+  tree as committed.
+
+### Still failing (not fixed here)
+
+- ab64-test, tpmupdate64-test: the 32 MiB ESP - waits for the user's
+  decision (not touched).
+- hibernate64-test, hibernate64-uefi-test: K245 and fs's cache, as in
+  the run above.
+- stickinstall64-test: the mount's time, as above.
+- satainstall64-test, handtest64-test: install stops in step 3 (Part
+  B, not found).
+- aarch64-swap-test, aarch64-heapswap-test: 3-4x slower (Part B, not
+  bisected).
+- aarch64-conformance-test: ctrun's stack, then a kernel stop (Part B,
+  not found).
+- cmake64-test, cmake-cxx64-test, aarch64-cmake-test: hung under
+  test64's load; cmake64-test passed three times alone here (Part B).
+  cmake-cxx64 and aarch64-cmake not rerun.
+- coverage: pkg 98.8% (floor 99) and devices 96.6% (floor 100) - the
+  stack's new code (pkg: j100-updater-1/2, k106-release-1; devices:
+  k217-kms-1/2, k76-devmgr-1, m7-power-1, usb-mic-1) without tests
+  enough. virtio's, the one fixed here, is 94.9% (floor 92).

@@ -76,7 +76,11 @@ pub fn shade_of(f: [u32; 4]) -> Option<Shade> {
 pub fn cut(s: &Shade, size: (u32, u32)) -> Option<Shade> {
     let right = s.x.saturating_add(s.width).min(size.0);
     let bottom = s.y.saturating_add(s.height).min(size.1);
-    (s.x < right && s.y < bottom).then_some(Shade { width: right - s.x, height: bottom - s.y, ..*s })
+    // `then`, not `then_some`: then_some's argument is built even when
+    // the test fails, and a shade wholly off the screen (s.x >= right)
+    // makes `right - s.x` underflow - a panic in debug builds (coverage,
+    // kernel64-test's host tests), a silently wrapped width in release.
+    (s.x < right && s.y < bottom).then(|| Shade { width: right - s.x, height: bottom - s.y, ..*s })
 }
 
 /// The compositor context's objects, by its own handles (each context
