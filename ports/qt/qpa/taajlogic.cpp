@@ -386,6 +386,14 @@ int submenuOf(const std::vector<Rect> &menus, Rect popup)
     return -1;
 }
 
+int submenuAmong(const std::vector<Rect> &open, int self, Rect popup)
+{
+    const size_t end = self < 0 ? open.size() : size_t(self) < open.size() ? size_t(self) : open.size();
+    std::vector<Rect> below(open.rbegin() + std::ptrdiff_t(open.size() - end), open.rend());
+    const int at = submenuOf(below, popup);
+    return at < 0 ? -1 : int(end) - 1 - at;
+}
+
 PopupAsk popupAsk(int x, int y, int width, int height, bool submenu)
 {
     const int cx = x < 0 ? 0 : (x > width ? width : x);

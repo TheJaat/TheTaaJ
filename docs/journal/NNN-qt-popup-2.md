@@ -65,6 +65,14 @@ Found by the second independent review, of the first commit (7b41e16d3), fixed i
 14. **The constructor's initialisers were out of order** (`-Wreorder`). Fixed.
 - Removed from the Known limits: "a popup Qt moves or resizes after it opened stays where the display put it". Bug 4's fix opens it again.
 
+Found by the third independent review, of the second commit (dc3f60f7c), fixed in a commit after it:
+
+15. **A menu opened again could take its own submenu for its parent.** When Qt moves or resizes an open menu, the menu is reopened, and bug 10's scan of Qt's popups looked at all of them. That included the menu's own open submenu, sitting beside it at its first item's height. Against the submenu, the menu's rect passes both the flipped-side test and the level test. The menu was then asked for as a menu of a submenu that its own close had just ended, it was refused, and the File menu vanished. Fixed both ways:
+    - A reopen uses the window the popup was first shown for (`m_shownFor`, kept until Qt hides it).
+    - The scan counts only the popups below the asking window in Qt's list (`taajlogic::submenuAmong`). A popup not listed yet, on its first show, still sees them all.
+    - Proof: logic-test's reopen-with-open-submenu cases (the trap shown matching unguarded, then refused), a submenu opened again under a third menu, and a first show. Three hand mutants each fail the host test: the self index ignored, the index not mapped back, the window itself counted. The `m_shownFor` half is by reading only, since qtdemo does not move a menu once open.
+    - After the fix: `make qt-qpa-host-test`, the qt-test.sh boot (no step timed out) and `make quickboot64-test` all pass.
+
 ## Tests
 
 | What | Result |

@@ -138,20 +138,30 @@ QTaajWindow *QTaajWindow::popupParent() const
     QWindow *parent = window()->transientParent();
     if (!parent && QGuiApplication::focusWindow() != window())
         parent = QGuiApplication::focusWindow();
+    // Opened again (a move or resize): for the window it was shown for.
+    if (m_reopening && m_shownFor) {
+        auto *first = static_cast<QTaajWindow *>(m_shownFor->handle());
+        return first && first->m_window ? first : nullptr;
+    }
     auto *w = parent ? static_cast<QTaajWindow *>(parent->handle()) : nullptr;
     if (!w || !w->m_window)
         return nullptr;
     // A menu whose transient parent is a window may be a submenu all the
     // same (`new QMenu(title, mainWindow)` added to a menu): its menu is
-    // the open one of ours Qt put it beside (taajlogic::submenuOf). Qt's
-    // popups, top last - this one not among them yet (QWidget shows it,
-    // then makes it the active popup).
+    // the open one of ours Qt put it beside (taajlogic::submenuAmong).
+    // Qt's popups, top last - this one not among them on a first show
+    // (QWidget shows it, then makes it the active popup); listed, only
+    // those below it count.
     if (m_popup == taajlogic::Popup::Menu && w->m_popup != taajlogic::Popup::Menu) {
         std::vector<taajlogic::Rect> rects;
         std::vector<QTaajWindow *> menus;
-        const QWindowList &open = QGuiApplicationPrivate::popup_list;
-        for (auto it = open.crbegin(); it != open.crend(); ++it) {
-            auto *m = *it && *it != window() ? static_cast<QTaajWindow *>((*it)->handle()) : nullptr;
+        int self = -1;
+        for (QWindow *each : QGuiApplicationPrivate::popup_list) {
+            if (each == window()) {
+                self = int(rects.size());
+                continue;
+            }
+            auto *m = each ? static_cast<QTaajWindow *>(each->handle()) : nullptr;
             if (m && m->m_window && m->m_popup == taajlogic::Popup::Menu) {
                 const QRect g = m->geometry();
                 rects.push_back(taajlogic::Rect{g.x(), g.y(), g.width(), g.height()});
@@ -159,7 +169,7 @@ QTaajWindow *QTaajWindow::popupParent() const
             }
         }
         const QRect g = geometry();
-        const int at = taajlogic::submenuOf(rects, taajlogic::Rect{g.x(), g.y(), g.width(), g.height()});
+        const int at = taajlogic::submenuAmong(rects, self, taajlogic::Rect{g.x(), g.y(), g.width(), g.height()});
         if (at >= 0)
             return menus[size_t(at)];
     }
@@ -189,6 +199,8 @@ bool QTaajWindow::openPopup(const QByteArray &title)
                                      ask.edge, ask.x, ask.y, uint32_t(ask.width), 0, uint32_t(m_size.width()),
                                      uint32_t(m_size.height()), title.constData());
         m_parent = parent->window();
+        if (!m_reopening)
+            m_shownFor = parent->window();
     }
     if (m_window)
         return true;
@@ -253,6 +265,7 @@ void QTaajWindow::setVisible(bool visible)
         openWindow();
     } else {
         closeWindow();
+        m_shownFor = nullptr;
         QWindowSystemInterface::handleExposeEvent(window(), QRegion());
         if (QGuiApplication::focusWindow() == window())
             QWindowSystemInterface::handleFocusWindowChanged(nullptr, Qt::ActiveWindowFocusReason);
@@ -282,7 +295,9 @@ void QTaajWindow::setGeometry(const QRect &rect)
                 closeWindow();
                 m_size = sides(m_asked.size());
                 QPlatformWindow::setGeometry(QRect(m_asked.topLeft(), m_size));
+                m_reopening = true;
                 openWindow();
+                m_reopening = false;
             },
             Qt::QueuedConnection);
         return;

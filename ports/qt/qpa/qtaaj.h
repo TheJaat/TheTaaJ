@@ -109,6 +109,11 @@ private:
     // the window it is placed against: PLACED is from its top-left.
     taajlogic::Popup m_popup = taajlogic::Popup::None;
     QPointer<QWindow> m_parent;
+    // The window it was first opened for, while shown: a move or resize
+    // opens it again for the same one (qt-popup-2's third review: not
+    // its own submenu, found beside it).
+    QPointer<QWindow> m_shownFor;
+    bool m_reopening = false;
     // Where and how big Qt last asked it to be, and what it was opened
     // for: a menu or tool tip Qt moves or resizes once open is opened
     // again there, once for a resize and a move together (the display has

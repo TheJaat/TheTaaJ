@@ -322,6 +322,24 @@ static void submenus()
     const std::vector<Rect> two{{289, 193, 84, 48}, {201, 193, 94, 69}};
     CHECK(submenuOf(two, Rect{367, 200, 60, 40}) == 0);
     CHECK(submenuOf(two, Rect{289, 210, 84, 48}) == 1);
+    // Over Qt's list, bottom first, without the asking window itself;
+    // `self`: how many of the list were below it. File opened again (a move or resize)
+    // while its Recent is open beside it at the first item's height:
+    // File's own rect, against Recent, passes the flipped side and the
+    // level test - only the popups below File count, and there are none.
+    const Rect file{201, 193, 94, 69}, recentOpen{289, 193, 84, 48};
+    CHECK(submenuOf({recentOpen}, file) == 0); // the trap, unguarded
+    CHECK(submenuAmong({recentOpen}, 0, file) == -1);
+    // Not listed yet (a first show): all count, the top first.
+    CHECK(submenuAmong({file}, -1, recentOpen) == 0);
+    CHECK(submenuAmong({file, recentOpen}, -1, Rect{367, 200, 60, 40}) == 1);
+    CHECK(submenuAmong({file, recentOpen}, -1, Rect{289, 210, 84, 48}) == 0);
+    // Recent opened again, listed above File: File still its menu.
+    CHECK(submenuAmong({file}, 1, Rect{289, 214, 84, 48}) == 0);
+    // A third menu above Recent, Recent opened again: still File.
+    CHECK(submenuAmong({file, Rect{367, 200, 60, 40}}, 1, Rect{289, 193, 84, 48}) == 0);
+    CHECK(submenuAmong({}, -1, recentOpen) == -1);
+    CHECK(submenuAmong({file}, 5, recentOpen) == 0); // past the end: all
     // Attempts: a queued close of an old one is stale.
     Attempts attempts;
     const unsigned first = attempts.next();

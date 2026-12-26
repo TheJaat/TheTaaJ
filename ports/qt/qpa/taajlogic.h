@@ -214,6 +214,14 @@ PopupAsk popupAsk(int x, int y, int width, int height, bool submenu);
 // -1: not a submenu (a menu bar's next menu, a combo box's list).
 int submenuOf(const std::vector<Rect> &menus, Rect popup);
 
+// The same over Qt's popup list, `open` bottom first as Qt keeps it,
+// without the window asking; `self`: how many of `open` were below it in
+// Qt's list (-1: not listed yet, as a popup being shown for the first
+// time): only the popups below it count - never one
+// opened from it, such as its own submenu when it is opened again (a
+// move or resize: qt-popup-2's third review). The index in `open`, or -1.
+int submenuAmong(const std::vector<Rect> &open, int self, Rect popup);
+
 // The attempts to open a window, numbered (qt-popup-2's review): a
 // refusal's close, queued for later, is for its own attempt only - not
 // for the same window shown again and opened since.
