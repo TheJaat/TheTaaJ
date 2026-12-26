@@ -522,6 +522,103 @@ ports-64-jit-1).
   - `make idl` changes nothing. `make idl-check` passes. protocols: 52
     host tests.
 
+### Newer tips (the coordinator's later message)
+
+- **k234-k232-rest-1** at 348a7d3ea, TheKernel 9d1b484d (TheTaaJ
+  9a6f20dc7): a fast-forward of the d1f6e82c2/3e92fa06 merged above,
+  plus desktop-k232-2-fix merged in. desktop-k232-2-fix's commits on
+  both sides were already in (through stack-mak-1), so only the kernel
+  pointer moved.
+- **k168-5**: TheKernel's k168-5 is at 6605e305 (TheKernel 372d6ce6,
+  TheTaaJ 50a63ef74). It now carries the aarch64-test.sh virtio-count
+  fix that stack-night-1 made (752a9d1e): the same code line. One copy
+  is kept, with k168-5's comment. TheTaaJ's k168-5 (731c0321f) had not
+  moved; it was already in.
+
+### Found by boot64-test: the shell's `services` list cut at 512 bytes
+
+- **Evidence:** boot64-test, the first smoke boot of phase 2, FAILED
+  in EXPECT_NAMES: `no output matching "^keys display ... efi.look\s*$"`.
+  The serial log shows `... windows.sessions efi ef[shell] ran
+  "services"`, exactly 512 bytes of the list, and then nothing.
+  The registry's `shell may ask for:` line was whole.
+- **Cause:** the shell's `services` writes its list through `say!`,
+  which formats into a `Buffer::<512>` and drops the rest. The list
+  was 498 bytes in phase 1. jit-1's `jit` and k219-a2dp-1's
+  `bluetooth.audio` made it 518. Each branch alone stays under 512;
+  together they pass it. It fails every time, not a race.
+- **Fix (cef4bfbe9):** the list is joined into a String and written
+  whole (`self.write`, which has no such limit).
+- **Proof:** boot64-test run again after the fix (one rerun: cause
+  found, code changed) - see the smoke boots below. That rerun was
+  started and then stopped (by me, before its end): the coordinator's
+  three newer tips came in, and the boot had to be of the final tree.
+
+### Review-fix tips (the coordinator's next message)
+
+Each is a fast-forward of what was merged before:
+- **k94-a64-2** at c5296f707, TheKernel 2fa62348 (TheTaaJ
+  b560c10cf): the EFI restore-order fix and the Falkor E1003
+  workaround. No conflicts; `secondary_main` stays as resolved before.
+- **swap-limits-1** at bfa3b8fb7, TheKernel eb4a83d7 (TheKernel
+  22f30faf, TheTaaJ a61888109): the pending cap, MEMORY_SAME_ACCOUNT
+  needing WRITE, the per-process docs.
+  - abi's MEMORY_SAME_ACCOUNT doc is swap-limits-1's, with this
+    stack's note of which of 108-114 are in.
+  - who-does-what: its newer row.
+- **k125-lock-1** at eeda45486 (TheTaaJ ffc2fae18): a journal line and
+  a display.rs comment. No conflicts.
+- **Found by the build after them (fixed in 9753b2a97):**
+  swap-limits-1's newer swapd sizes its pending cap with
+  `max_pages(page_size, BATCH)`. The stack's swapd has had
+  `BATCH_BYTES` and `batch(page_size)` since k161-pagesize-2, so
+  `BATCH` no longer exists: E0425 in user64, user-aarch64 and
+  user-riscv64. It is now `batch(page_size)`, still at least four
+  batches. swapkeep: 13 tests.
+
+### The try_lock bug (TheJat-WSL's mail 506), fixed here (45db571ea)
+
+- **The bug** (on main since 2026-11-26): user/src/sync.rs's
+  `Mutex::try_lock` was `self.lock.try_lock().then_some(MutexGuard {
+  mutex: self })`. `then_some` is eager, so on failure a guard was
+  built anyway and dropped at once, and its Drop unlocks. Every failed
+  try_lock freed a lock another thread held.
+- **Who it hit:** libc's poll on sockets; the pipes'
+  ready/held/read_now (the Python pool corruption); message_buffer's
+  KEPT; descriptors' INPUT; files' windows.
+- **Fix:** `then(|| MutexGuard { mutex: self })`. It is to be carried
+  by trylock-fix-1 (TheJat-WSL's), not yet on origin. When it appears,
+  merge it and keep one copy.
+- **The whole tree searched** (TheTaaJ's crates and TheKernel; 822
+  `then_some`):
+  - Every use whose argument builds a type with a Drop impl in its own
+    crate, calls a function, or names a guard or lock was read.
+  - The other matches are message structs that share a name with a
+    Drop type elsewhere, or pure reads: `le32`, `Disk::logical` (a
+    field), `Rsn::pmf`, and crashrecord's `u64_at`, after its header
+    length is checked.
+  - sync.rs's was the only one with a side effect.
+- **Host test,** fileserver/tests/sync_lock.rs (3 tests): it compiles
+  the real user/src/sync.rs, with the futex calls stood in for. A
+  failed try_lock leaves the lock held, whether it was taken by
+  try_lock or by lock.
+  - With the old line, two of the three fail.
+  - fileserver/tests/message_buffer.rs swaps in std's Mutex for
+    sync's, which is why the host tests never saw this.
+- **For test64's failures:** a multithreaded failure with poll (Python,
+  cargo, ssh, the shell's jobs, pipes) could have been this bug before.
+  With the fix in, one that still appears has a new cause.
+
+### k217-kms-2 (58bdc9c6d, TheKernel 4b3ce63a; TheTaaJ ecb335dad)
+
+- TheJat-WSL's, after four review rounds. It builds on k217-kms-1,
+  already in, and holds no OUT branch. The kernel's 4b3ce63a was
+  already in.
+- init.rs: igfx is started with its PCH id (`start_with_arguments`,
+  at the default weight; igfx.service sets none). Every other service
+  is started with its file's weight (`start_weighed`, k100-weight-1).
+  No service file sets a `weight` yet.
+
 ## Checks at the end (on bb8798eb3 and before it)
 
 - `make user64 kernel64 user-aarch64 kernel-aarch64`: built, no warning.
