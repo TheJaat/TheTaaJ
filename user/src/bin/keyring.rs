@@ -1,13 +1,20 @@
 //! keyring: the keyring (K182), from the shell - on "keyring.admin", or,
 //! in a user's session (users-4), on their own ring's "keyring": there
 //! make, list, open, public, sign and forget are about the user's ring,
-//! which the log-in unlocked; unlock and lock are the session's.
+//! which the log-in unlocked; unlock is the session's, and lock locks
+//! their ring until the screen lock's password opens it (keyd-lock-1).
 //!
 //!   keyring state                  locked or unlocked
 //!   keyring unlock < FILE          the passphrase read from standard input
 //!                                  (the first unlock makes the ring)
 //!   keyring unlock shown           the same, typed at the keyboard
-//!   keyring lock                   the master key forgotten
+//!   keyring lock                   the master key forgotten (in a
+//!                                  session, their ring's, until the
+//!                                  screen lock's password: keyd-lock-1)
+//!   keyring wait [NAME]            until the ring is unlocked (and NAME
+//!                                  kept): "unlocked", or why not - a
+//!                                  session's ring locked with the screen
+//!                                  answers "locked" (keyd-lock-1)
 //!   keyring list                   the kept keys
 //!   keyring make seal|sign|sign-hybrid|derive NAME   a new key, kept
 //!   keyring public NAME            a kept signing key's public key, in hex
@@ -166,8 +173,11 @@ fn decode_key(given: &[u8], more: bool, raw: bool, key: &mut [u8; 32]) -> Result
     Ok(())
 }
 
+/// How long `keyring wait` waits for keyd's answer.
+const WAIT_MOST: u64 = 600 * abi::TICKS_PER_SECOND;
+
 fn usage() -> i64 {
-    eprintln!("usage: keyring state | unlock [shown] | lock | tpm seal|forget|unlock | list | make seal|sign|sign-hybrid|derive NAME | public NAME [raw] | sign NAME CONTEXT... < IN > OUT | forget NAME | import seal|sign|derive NAME FILE|-");
+    eprintln!("usage: keyring state | unlock [shown] | lock | wait [NAME] | tpm seal|forget|unlock | list | make seal|sign|sign-hybrid|derive NAME | public NAME [raw] | sign NAME CONTEXT... < IN > OUT | forget NAME | import seal|sign|derive NAME FILE|-");
     2
 }
 
@@ -244,6 +254,27 @@ fn main() -> i64 {
             result.map(|made| println!("keyring: unlocked{}", if made { " (a new ring, made with this passphrase)" } else { "" }))
         }
         ["lock"] => ring.lock().map(|()| println!("keyring: locked")),
+        // keyd-lock-1: WaitUnlocked from the shell - the ring unlocked (and
+        // the kept key NAME there, if one is named), or why not: in a
+        // session whose ring the screen lock locked, LOCKED at once, and a
+        // wait already running when it locks is answered LOCKED too.
+        ["wait"] | ["wait", _] => {
+            let name = words.get(1).copied().unwrap_or("");
+            match ring.wait_unlocked(name).map(|waiting| waiting.answered(taaj::ticks() + WAIT_MOST)) {
+                Ok(Some(Ok(()))) => {
+                    println!("keyring: wait: unlocked");
+                    return 0;
+                }
+                Ok(Some(Err(error))) | Err(error) => {
+                    println!("keyring: wait: {}", error.describe());
+                    return 1;
+                }
+                Ok(None) => {
+                    println!("keyring: wait: not answered in {} s", WAIT_MOST / abi::TICKS_PER_SECOND);
+                    return 1;
+                }
+            }
+        }
         ["tpm", what @ ("seal" | "forget" | "unlock")] => {
             let done = match what {
                 "seal" => ring.tpm_seal().map(|()| println!("keyring: the master key sealed to the TPM (PCRs 0, 7, 9): the ring unlocks at the start without the passphrase")),

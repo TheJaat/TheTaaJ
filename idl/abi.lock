@@ -904,3 +904,4 @@ power 2 Thermal 15 &answer
 power 2 ThermalZones reply zones:bytes
 power 2 Savings 16 &answer
 power 2 SavingsLines reply lines:bytes
+window 1 CheckLocked reply kind:u8

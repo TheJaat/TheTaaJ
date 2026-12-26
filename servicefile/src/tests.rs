@@ -518,10 +518,11 @@ fn private_settings_are_logged_without_their_values() {
 fn guarded_settings_are_changed_on_settings_admin_only() {
     use crate::settings::{guarded, may_set, Channel, GUARDED_PREFIXES, GUARDED_REFUSAL};
     // ssh.admins (U2) and anything else of the SSH server's.
-    assert_eq!(GUARDED_PREFIXES, &["ssh.", "desktop.window-limit", "swap."]);
-    // And the window limit (k125-lock-1), and swapd's budget per program
-    // (K290, swap-limits-1).
-    for name in ["ssh.admins", "ssh.port", "ssh.", "desktop.window-limit", "swap.program-share", "swap.program-max"] {
+    assert_eq!(GUARDED_PREFIXES, &["ssh.", "desktop.window-limit", "swap.", "power.suspend-wait"]);
+    // And the window limit (k125-lock-1), swapd's budget per program
+    // (K290, swap-limits-1), and how long a suspend waits for the lock
+    // and the key ring (keyd-lock-1).
+    for name in ["ssh.admins", "ssh.port", "ssh.", "desktop.window-limit", "swap.program-share", "swap.program-max", "power.suspend-wait"] {
         assert!(guarded(name), "{name}");
         assert_eq!(may_set(Channel::Change, name), Err(GUARDED_REFUSAL), "{name} on settings.change");
         assert_eq!(may_set(Channel::Admin, name), Ok(()), "{name} on settings.admin");
@@ -544,7 +545,6 @@ fn guarded_settings_are_changed_on_settings_admin_only() {
         "power.lid",
         "power.button",
         "power.critical",
-        "power.suspend-wait",
         "time.zone",
         "test.settingsescape.marker",
         "ssh",

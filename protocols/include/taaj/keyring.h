@@ -116,7 +116,7 @@ static inline size_t keyring_unlock_encode(unsigned char *out, size_t room, cons
     return at;
 }
 
-/* keyring.admin's: the master key forgotten, and every channel to a kept key, or one derived from it, closed. Answered Answer. Handles: answer. Its length, or 0 if it does not fit. */
+/* keyring.admin's: the master key forgotten, and every channel to a kept key, or one derived from it, closed. Since keyd-lock-1 (no new layout, version unchanged) also a user's session channel's: their own ring locked so while the session lives - the log-in asks on its copy when the screen locks and before a suspend - its keys' channels closed, its waits answered LOCKED, and WaitUnlocked on its session channels answered LOCKED at once; the session's channels stay, and only Session (their password, which the log-in sends once it has checked it at the screen lock) unlocks it again. Answered Answer. Handles: answer. Its length, or 0 if it does not fit. */
 static inline size_t keyring_lock_encode(unsigned char *out, size_t room)
 {
     size_t at = 0;
@@ -145,7 +145,7 @@ static inline size_t keyring_hibernate_encode(unsigned char *out, size_t room, c
     return at;
 }
 
-/* Since version 4 (k245-keyd-1). On keyring.hibernate only: as Hibernate, but from user `user`'s own ring (users-4) - the key an image of their session is sealed with, so that only their log-in opens it. Answered Answer with its 32 bytes, or LOCKED if their ring is not unlocked (no session of theirs); the answer channel is closed after. Handles: answer. Its length, or 0 if it does not fit. */
+/* Since version 4 (k245-keyd-1). On keyring.hibernate only: as Hibernate, but from user `user`'s own ring (users-4) - the key an image of their session is sealed with, so that only their log-in opens it. Answered Answer with its 32 bytes, or LOCKED if their ring is not unlocked (no session of theirs); the answer channel is closed after. Since keyd-lock-1 (no new layout): while their ring is locked with their screen, the key keyd kept at that lock for a salt of its own - the 16-byte salt, then the 32-byte key - which the image is then written with (its header carries that salt); never the master key, and the resume still needs their password. Handles: answer. Its length, or 0 if it does not fit. */
 static inline size_t keyring_hibernate_user_encode(unsigned char *out, size_t room, const void *salt, size_t salt_length, uint32_t user)
 {
     size_t at = 0;
@@ -265,7 +265,7 @@ static inline size_t keyring_import_encode(unsigned char *out, size_t room, uint
     return at;
 }
 
-/* Since version 3 (users-4). keyring.admin's - the log-in's: user `user`'s own ring (`/var/keys/users/USER`) unlocked with their `password`, or made with it if they have none yet (answered MADE), and `ring` made a channel to it: "keyring" for that user's session alone. On it, Make with a name, Open, List, Forget, Import, State and WaitUnlocked are about that user's ring, and nothing else's; Unlock, Lock and Hibernate are refused. The ring is locked, and every channel to a key from it closed, when the last channel to it is let go of. A wrong password: FORGED, then refused for a while that doubles (per user). Answered Answer. Handles: answer, ring. Its length, or 0 if it does not fit. */
+/* Since version 3 (users-4). keyring.admin's - the log-in's: user `user`'s own ring (`/var/keys/users/USER`) unlocked with their `password`, or made with it if they have none yet (answered MADE), and `ring` made a channel to it: "keyring" for that user's session alone. On it, Make with a name, Open, List, Forget, Import, State and WaitUnlocked are about that user's ring, and nothing else's; Lock locks that ring while the session lives (keyd-lock-1, at Lock); Unlock and Hibernate are refused. The ring is locked, and every channel to a key from it closed, when the last channel to it is let go of. A wrong password: FORGED, then refused for a while that doubles (per user). Answered Answer. Handles: answer, ring. Its length, or 0 if it does not fit. */
 static inline size_t keyring_session_encode(unsigned char *out, size_t room, uint32_t user, const void *password, size_t password_length)
 {
     size_t at = 0;
