@@ -106,7 +106,13 @@ pub fn with_kind(name: &str, kinds: &str) -> Option<String> {
         return plain_name(name).then(|| String::from(name));
     }
     let first = kinds.split(',').next().unwrap_or("");
-    let named = alloc::format!("{name}.{first}");
+    // A name ending in dots gets one, not two: `picture.` is picture.png.
+    // Dots alone are no name.
+    let base = name.trim_end_matches('.');
+    if base.is_empty() {
+        return None;
+    }
+    let named = alloc::format!("{base}.{first}");
     plain_name(&named).then_some(named)
 }
 
@@ -718,6 +724,9 @@ mod tests {
         assert!(!of_kind("a.png.txt", "png") && !of_kind("png", "png") && !of_kind(".png", "png") && !of_kind("a.pn", "png"));
         assert!(of_kind("anything", "") && of_kind("a.txt", ""));
         assert_eq!(with_kind("pic", "png").as_deref(), Some("pic.png"));
+        assert_eq!(with_kind("pic.", "png").as_deref(), Some("pic.png"), "one dot, not two");
+        assert_eq!(with_kind("pic..", "png,jpg").as_deref(), Some("pic.png"));
+        assert_eq!(with_kind("..", "png"), None);
         assert_eq!(with_kind("pic.PNG", "png").as_deref(), Some("pic.PNG"));
         assert_eq!(with_kind("notes.txt", "png,jpg").as_deref(), Some("notes.txt.png"));
         assert_eq!(with_kind("x", "").as_deref(), Some("x"));

@@ -73,7 +73,7 @@ impl fileserver::IntoMemory for Lent {
                 Ok(base) => base,
                 Err(error) => {
                     println!("[fs] a READ_INTO's {} bytes could not be mapped: {error:?}", self.size);
-                    return Err(Status::BadRequest);
+                    return Err(not_written(error));
                 }
             };
             // SAFETY: the mapping is `size` bytes long, writable, and
@@ -99,9 +99,19 @@ impl fileserver::IntoMemory for Lent {
         // without WRITE) is refused - the file's bytes never reach it.
         taaj::memory_write_or_map(self.memory, start as u64, &self.buffer[..n]).map_err(|error| {
             println!("[fs] a READ_INTO's {n} bytes could not be copied: {error:?}");
-            Status::BadRequest
+            not_written(error)
         })?;
         Ok(n)
+    }
+}
+
+/// Why a READ_INTO's bytes could not reach the client's object: one
+/// lent without WRITE (or sealed) is ReadOnly - read-only to the
+/// service - anything else, as before, BadRequest.
+fn not_written(error: Error) -> Status {
+    match error {
+        Error::AccessDenied => Status::ReadOnly,
+        _ => Status::BadRequest,
     }
 }
 
