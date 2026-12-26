@@ -71,3 +71,14 @@ All run on MaK-WSL, capped (`systemd-run --user --scope -p CPUQuota=100% ... nic
 
 - **Boot tests to run before merging:** `make thread64-test` and `make aarch64-thread-test` (`threadcheck share 3 &` against `threadcheck share 1`: the shell's job groups, all at the default weight, must still share 1 to 1 - the default path is the one every boot takes); `make schedbench64-test`; `make jobs64-test` (job groups made and handed over: the spawn's new WRITE strip on the group handle); `make basics64-test` (libc's `posix_spawn` groups, 40 spawns, no handle left behind); `make boot64-test` and `make aarch64-boot-test` (every service started through `start_weighed`, each with a group handle, none with a weight set); `make fuzz64-test` (`NUMBERS` 113: call 108 drawn with random arguments).
 - **By hand, on a booted TheTaaJ:** add `weight 25` to a service's file that can be kept busy, rebuild, boot: init prints nothing about weights (a failure prints `could not give NAME weight 25`). Then two busy services of weights 25 and 100 should get about 1 to 4 of the services' share in `top`.
+
+## Refreshed onto main (2026-12-25, main 831046758)
+
+Merged TheTaaJ's main (831046758, night-r5-1) into this branch, and the kernel's main as TheTaaJ's main points at it (TheKernel e5ffca9) into k100-weight-1's kernel, on MaK-WSL, so the coming stack test meets fewer conflicts.
+
+- **Conflicts.**
+  - TheKernel `abi/src/lib.rs`, `call`: main added THROTTLE_STATES (106, tstates-apply-1) and PORT_REPLY_RECEIVE (107, k251-port-1) where this branch added SCHED_GROUP_WEIGHT (108). All three kept, in number order; SCHED_GROUP_WEIGHT's comment no longer calls 106 and 107 other branches'. `call::LAST`: main's PORT_REPLY_RECEIVE against this branch's SCHED_GROUP_WEIGHT - kept SCHED_GROUP_WEIGHT (108, the highest); abi's `last_is_the_highest_call_number` and `calls_have_numbers_of_their_own_and_weights_their_range` pass. `syscall.rs` and `ipc.rs` merged without conflict (each call dispatched once).
+  - TheTaaJ: only the kernel pointer (to the merged kernel). `user/src/bin/fuzz.rs` merged cleanly with `NUMBERS` 113 (main's 112 + this call); its comment now names 106 and 107.
+- **Host tests after the merge:** abi 104 passed; kernel64 `cargo test --lib --target x86_64-unknown-linux-gnu` 774 passed, 3 ignored, 0 failed; servicefile 55 + 5 passed.
+- **Builds:** `make user64 kernel64`, `iso64 cprogs64 libc64`, `kernel-aarch64 user-aarch64`: no new warnings.
+- **Boots** (each under the test lock, KVM for x86_64): `thread64-test` passed (the share check: 3 busy threads 20160 against 1 thread 19982), `schedbench64-test` passed, `jobs64-test` passed, `basics64-test` passed, `fuzz64-test` passed (call 108 drawn), `boot64-test` passed, `aarch64-thread-test` passed, `aarch64-test` passed. The Testing note's `aarch64-boot-test` is no make target: `aarch64-test` is the AArch64 boot, run in its place.
