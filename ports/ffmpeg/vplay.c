@@ -478,14 +478,15 @@ static void sound_take(struct player *p, const AVFrame *frame)
     case AV_SAMPLE_FMT_DBL: kind = VPLAY_DBL; break;
     default: s->formats_dropped++; return;
     }
+    /* An empty frame first: it neither reformats nor counts as taken. */
+    if (frame->nb_samples <= 0) {
+        s->formats_dropped++;
+        return;
+    }
     if ((frame->sample_rate != s->rate || frame->ch_layout.nb_channels != s->in_channels)
         && (!vplay_sound_adopts(s->took_any, frame->sample_rate, frame->ch_layout.nb_channels)
             || sound_reformat(p, frame->sample_rate, frame->ch_layout.nb_channels) < 0)) {
         s->formats_dropped++; /* the sound changed its format mid-film */
-        return;
-    }
-    if (frame->nb_samples <= 0) {
-        s->formats_dropped++;
         return;
     }
     s->took_any = 1;
@@ -636,21 +637,38 @@ static int sound_begin(struct player *p)
         printf("[vplay] %s: the card would not start (%s): the film plays without sound\n", name, strerror(errno));
         return 0;
     }
+    /* From here a failure stops the card it started (small-audio-1): the
+     * service's stream is not left open with nothing to feed it. */
+    int locked = 0, signalled = 0;
     s->ring_size = (size_t)s->rate * RING_MS / 1000 * s->frame_bytes;
     s->ring = malloc(s->ring_size);
     s->history_size = (size_t)s->rate * HISTORY_MS / 1000 * s->frame_bytes;
     s->history = malloc(s->history_size);
-    if (!s->ring || !s->history || pthread_mutex_init(&s->lock, NULL) || pthread_cond_init(&s->changed, NULL)) {
+    if (s->ring && s->history)
+        locked = !pthread_mutex_init(&s->lock, NULL);
+    if (locked)
+        signalled = !pthread_cond_init(&s->changed, NULL);
+    if (!signalled) {
         printf("[vplay] %s: out of memory: the film plays without sound\n", name);
-        return 0;
+        goto failed;
     }
     clock_restart(s, 0);
     if (pthread_create(&s->thread, NULL, sound_thread, s)) {
         printf("[vplay] %s: no thread for the sound: the film plays without it\n", name);
-        return 0;
+        goto failed;
     }
     s->threaded = 1;
     return 1;
+failed:
+    taaj_audio_stop(s->card);
+    if (signalled)
+        pthread_cond_destroy(&s->changed);
+    if (locked)
+        pthread_mutex_destroy(&s->lock);
+    free(s->ring);
+    free(s->history);
+    s->ring = s->history = NULL;
+    return 0;
 }
 
 /* ---- the picture ---- */
