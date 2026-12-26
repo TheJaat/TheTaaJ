@@ -1291,3 +1291,105 @@ fn a_held_hibernation_key_is_the_ring_s_for_its_own_salt() {
         assert_eq!(hibernate_answer(&vec![1u8; wrong], &asked, true), None, "{wrong} bytes");
     }
 }
+
+/// keyd-lock-1's second review, bug 1: the key kept at a lock seals one
+/// image at most - given once, wiped, then nothing (keyd says LOCKED).
+#[test]
+fn a_held_hibernation_key_is_given_once() {
+    let mut disk = Disk::default();
+    let mut random = Counter(13);
+    let mut ring = Ring::new();
+    ring.unlock::<Ours>(b"correct horse", &mut disk, &mut random).unwrap();
+    let mut held = Some(HeldHibernate::hold::<Ours>(&ring, &mut random).unwrap());
+    ring.lock();
+    let mut first = Vec::new();
+    assert!(give_held(&mut held, &mut first));
+    assert_eq!(first.len(), 48);
+    assert!(held.is_none(), "taken: wiped when dropped");
+    let mut second = Vec::new();
+    assert!(!give_held(&mut held, &mut second), "a second image in the same lock gets no key");
+    assert!(second.is_empty());
+}
+
+/// The guard behind it, in `hibernate`: a salt of keyd's written with
+/// once is refused after, among the last USED_SALTS_MOST.
+#[test]
+fn a_kept_key_s_salt_writes_one_image() {
+    let a = [1u8; HIBERNATE_SALT];
+    let b = [2u8; HIBERNATE_SALT];
+    assert!(!salt_used(&[], &a));
+    let record = salts_with(&[], &a);
+    assert!(salt_used(&record, &a));
+    assert!(!salt_used(&record, &b));
+    let record = salts_with(&record, &b);
+    assert!(salt_used(&record, &a) && salt_used(&record, &b));
+    let mut record = record;
+    for n in 0..USED_SALTS_MOST as u8 {
+        record = salts_with(&record, &[100 + n; HIBERNATE_SALT]);
+    }
+    assert_eq!(record.len(), USED_SALTS_MOST * HIBERNATE_SALT);
+    assert!(!salt_used(&record, &a), "the oldest let go of");
+    assert!(salt_used(&record, &[100 + USED_SALTS_MOST as u8 - 1; HIBERNATE_SALT]));
+    // A damaged record (not whole salts): its whole salts still count.
+    let mut torn = salts_with(&[], &a);
+    torn.extend_from_slice(&[7, 7, 7]);
+    assert!(salt_used(&torn, &a));
+    assert_eq!(salts_with(&torn, &b).len(), 2 * HIBERNATE_SALT);
+}
+
+/// A keyd for `passwd`'s order: bob's ring, held by his session, locked
+/// by his screen lock at the step `lock_at` (0: before the Rewrap).
+struct PasswdKeyd {
+    unlocked: bool,
+    channels: u32,
+    steps: Vec<&'static str>,
+}
+
+fn passwd_with(keyd: &mut PasswdKeyd, write_ok: bool) -> PasswdDone {
+    let keyd = core::cell::RefCell::new(keyd);
+    passwd(
+        &mut || {
+            let mut keyd = keyd.borrow_mut();
+            keyd.steps.push("rewrap");
+            match rewrap_answer(keyd.unlocked, keyd.channels) {
+                RewrapAnswer::Rewrap => RewrapSaid::Rewrapped,
+                RewrapAnswer::LiveLocked => RewrapSaid::Refused,
+                RewrapAnswer::NotLive => RewrapSaid::NotLive,
+            }
+        },
+        &mut || {
+            keyd.borrow_mut().steps.push("write");
+            write_ok
+        },
+        &mut || {
+            keyd.borrow_mut().steps.push("retire");
+            true
+        },
+    )
+}
+
+/// keyd-lock-1's second review, bug 2: bob's screen locks after the
+/// administrator typed `passwd bob` - while the new password is typed.
+/// Nothing is written: the list never says the new password while his
+/// live ring opens only with the old.
+#[test]
+fn passwd_with_a_lock_in_between_changes_nothing() {
+    let mut keyd = PasswdKeyd { unlocked: false, channels: 1, steps: Vec::new() };
+    assert_eq!(passwd_with(&mut keyd, true), PasswdDone::NothingChanged(RewrapSaid::Refused));
+    assert!(!keyd.steps.contains(&"write"), "the list written before the ring followed: {:?}", keyd.steps);
+    assert!(!keyd.steps.contains(&"retire"));
+    // Unlocked: the ring first, then the list.
+    let mut keyd = PasswdKeyd { unlocked: true, channels: 1, steps: Vec::new() };
+    assert_eq!(passwd_with(&mut keyd, true), PasswdDone::Changed(RingAfter::Rewrapped));
+    assert_eq!(keyd.steps, ["rewrap", "write"]);
+    // The list cannot be written after the ring followed: said, to mend.
+    let mut keyd = PasswdKeyd { unlocked: true, channels: 1, steps: Vec::new() };
+    assert_eq!(passwd_with(&mut keyd, false), PasswdDone::RingAheadOfList);
+    // Logged out: the list first written, then the ring set aside.
+    let mut keyd = PasswdKeyd { unlocked: false, channels: 0, steps: Vec::new() };
+    assert_eq!(passwd_with(&mut keyd, true), PasswdDone::Changed(RingAfter::SetAside(true)));
+    assert_eq!(keyd.steps, ["rewrap", "write", "retire"]);
+    let mut keyd = PasswdKeyd { unlocked: false, channels: 0, steps: Vec::new() };
+    assert_eq!(passwd_with(&mut keyd, false), PasswdDone::NothingChanged(RewrapSaid::NotLive));
+    assert!(!keyd.steps.contains(&"retire"), "a ring set aside for a password never written");
+}

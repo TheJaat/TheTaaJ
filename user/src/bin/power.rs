@@ -1531,7 +1531,20 @@ impl Watchers {
             text = &text[..end];
         }
         let Some(n) = (protocols::power::Event { kind, value, text }).encode(&mut out) else { return };
+        // SUSPENDING and WOKE are not dropped on a full channel as the
+        // rest may be (keyd-lock-1's second review): a holder that never
+        // hears WOKE takes the machine as asleep (the log-in then checks
+        // no password). Sent again once there is room, waiting up to
+        // 100 ms; still full, said.
+        let must = kind == abi::power::EVENT_SUSPENDING || kind == abi::power::EVENT_WOKE;
         self.0.retain(|watcher| match taaj::send(watcher.channel, &out[..n], &[]) {
+            Err(taaj::Error::QueueFull) if must => {
+                let room = taaj::object_wait_for(&[[watcher.channel, abi::wait::WRITABLE]], Some(taaj::ticks() + 100));
+                if !matches!(room, Ok(Some(_))) || taaj::send(watcher.channel, &out[..n], &[]).is_err() {
+                    println!("[power] a watcher's channel stayed full: it was not told event {kind}");
+                }
+                true
+            }
             Ok(()) | Err(taaj::Error::QueueFull) => true,
             Err(_) => {
                 let _ = taaj::close(watcher.channel);

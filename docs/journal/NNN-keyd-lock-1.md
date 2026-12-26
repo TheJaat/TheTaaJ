@@ -72,6 +72,30 @@ Each fix has a test that failed before it. The new commits are on the same branc
 7. **A hibernate while the screen was locked wrote no image** (formerly in Not done). Fix: keyd's kept image key, under Hibernation. Test: `a_held_hibernation_key_is_the_ring_s_for_its_own_salt`.
 8. **Message bytes stayed in the kernel's freed heap.** A password crossing the kernel (the lock's, to the log-in and keyd) was left in the freed `Vec<u8>` of `kernel64::channel::Message`. Fix (TheKernel): `channel::Bytes` zeroes its bytes with volatile stores when freed: received, discarded at a close, or refused. Test: `a_message_s_bytes_are_wiped_before_they_are_freed`. Cost: under Tests (ipcbench64).
 
+### Bugs found by second review (the coordinator's, 2026-12-26)
+
+It confirmed several things right: key separation (the kept key gives no other key), only init's own hibernate can fetch it, the 32/48-byte reply handling, Lock always sent, relock_after_refused_session, the suspend-wait guard and the wipe's coverage. Each fix below has a test that failed before it, in new commits, no amend.
+
+9. **Critical: one lock's kept hibernation key and salt sealed more than one image, repeating ChaCha20-Poly1305's nonces** (a record's nonce is its index). Two images in one lock happen two ways. A write fails or is killed, then a retry. Or, worse, the image is resumed: the snapshot was taken before `key_for`, so the image held a keyd still keeping the key, and a second hibernate after the resume, before the password, sealed under the same key and salt. Someone with the disk (an evil maid) gets the keystream from the two images and can forge records: their code runs at the next resume. Three fixes, any one of which stops the reuse:
+   - keyd gives the kept key once: `keyring::give_held` takes it and wipes it, and a second HibernateUser in the same lock is answered LOCKED, so a retry within one lock fails cleanly (a critical battery then goes on to a clean shutdown, as before).
+   - hibernate asks keyd for the key before the snapshot, so the image holds a keyd that no longer has it. This is a minimal reorder in MaK-WSL's hibernate.rs, commented there, and only for `--keyring` runs; a passphrase's key is still made after the snapshot. K is then in hibernate's own memory in the image, which K itself seals.
+   - hibernate remembers the salts of keyd's kept keys it wrote with (`/var/hibernate.salts`, the last 32; `keyring::salt_used`, `salts_with`), recorded before the first record is sealed. A salt seen again: no image.
+   - Tests: `a_held_hibernation_key_is_given_once`, `a_kept_key_s_salt_writes_one_image`.
+10. **`passwd` could still leave the list and a live ring apart.** The first fix asked keyd before the new password was typed, then wrote the slot and the list, then Rewrap. A screen lock in between left a ring only the old password opens, while the log-in took only the new one. Fix: `keyring::passwd` does the Rewrap with the new password first, and on REFUSED writes nothing.
+   - The order: Rewrap. Then the slot and the list, only if the ring followed, or has no session (LOCKED), or there is no ring. Then, only for a ring with no session, set it aside, after the list is written.
+   - A cut, or a failed write, after a successful Rewrap leaves the ring opening with the new password while the log-in still takes the old one. passwd says so ("run passwd NAME again"), and running it again mends it, because the ring follows any password set while it is unlocked. Rewrapping back is not possible: it would need the old password, which the administrator does not have.
+   - The probe with an empty password is gone.
+   - Test: `passwd_with_a_lock_in_between_changes_nothing`.
+11. **Only EVENT_WOKE ended RingLock's sleep.** If the power watch closed mid-suspend (power started again), or a WOKE was dropped (power's `tell` took QueueFull as sent), every password was refused for the rest of the session. Fixes:
+   - Losing the watch clears the sleep (`RingEvent::WatchLost`), and the log-in's loop takes the watch again.
+   - A sleep ends by itself once the log-in has run SLEEP_MOST_MS (30 s) after it first ran following the announcement (`RingLock::now`): if the log-in is running, the machine is awake.
+   - In power.rs (MaK-WSL's file), a minimal change: SUSPENDING and WOKE are sent again once the channel has room (up to 100 ms), and if it is still full that is logged.
+   - Test: `a_lost_wake_does_not_refuse_passwords_for_ever`. The power.rs change has no host test; it is booted only.
+12. **Weaker points, also fixed:**
+   - keyd's Lock on QueueFull is sent again up to LOCK_TRIES (10) times, waiting up to 50 ms for room each time, before the WARNING (`gui::trusted::lock_again`; test `a_full_channel_s_lock_is_tried_again_a_few_times`).
+   - The kernel copies a message straight into `channel::Bytes` (`process::copy_message_from_user`), so a copy that fails half way is wiped too. Bytes never grows past the room reserved for it, because growing would leave the old copy unwiped (test `bytes_filled_in_pieces_never_move`).
+   - A suspend that comes during keyd's Unlock: the log-in reads the power watch right after the Unlock call, so that suspend's Lock goes out at once.
+
 ## Tests
 
 Host:
@@ -145,12 +169,43 @@ The cost of the kernel's wipe (`make ipcbench64-test`, `build/ipcbench64.log.sum
 
 On 2 CPUs and on AArch64 the spread is the same. C beats B in every column, and A loses to it in every column. The shared-memory column passes no message at all, yet varies more than twofold. So these runs cannot show a cost of a few per cent either way, and none shows one beyond the noise. The wipe is one store per 8 bytes, against two copies of the same bytes a message already makes (in and out of the kernel). So it is kept for every message, not only those marked secret: there is no `secret` marker in this base (k218-wifi-2's), and a per-message flag would need an abi change. A quiet machine would give a cleaner number. Not done.
 
+After the second review's fixes (2026-12-26):
+
+| Command | Result |
+|---|---|
+| `cd keyring && cargo test --release` | 44 passed: `a_held_hibernation_key_is_given_once`, `a_kept_key_s_salt_writes_one_image`, `passwd_with_a_lock_in_between_changes_nothing` |
+| `cd gui && cargo test --release --lib` | 326 passed: `a_lost_wake_does_not_refuse_passwords_for_ever`, `a_full_channel_s_lock_is_tried_again_a_few_times` |
+| `cd kernel/kernel64 && cargo test --lib --target x86_64-unknown-linux-gnu` | 770 passed, 3 ignored: `channel::tests::bytes_filled_in_pieces_never_move` |
+| servicefile, protocols; `make idl-check` | 55 + 5, 51 passed; idl-check passes (CHECK_LOCKED stays kind 2) |
+
+Hand mutants for the second review (`kl-mutants3.py`): **14 of 14 failed a test**. On the first run 13 of 14 did: "a second suspend's bound counted from the first's clock" survived, so the test gained a second suspend with no WOKE between, which killed it. The 14:
+- 1: the kept key given again;
+- 1: a used salt not seen;
+- 1: the salt record never trimmed;
+- 2: REFUSED still writing the list;
+- 2: the old order (the list before the Rewrap);
+- 2: set aside without the list written;
+- 2: a ring ahead of the list said as changed;
+- 3: the sleep's bound never ending;
+- 3: the bound counted from an old clock;
+- 3: a lost watch keeping the log-in asleep;
+- 3: the bound off by one;
+- weak: Lock tried once too many;
+- weak: Lock tried again when refused;
+- weak: message bytes grown past their room.
+
+Boots after the second review's fixes, one at a time through the boot slots, all **passed** on the first run: `make chooser64-test`, `make users64-test` (ann's `passwd bob` while he is out: the list written, then his ring set aside, in that order), `make gui64-test`, `make suspend64-test`, `make power64-test`, `make boot64-test`, `make quickboot64-test`, and `make hibernate-user64-test`. The last exists on this base: bob's session is hibernated with his unlocked ring (the 32-byte reply, keyd's key now fetched before the snapshot) and resumed by his log-in, not ann's. A hibernate while the screen is locked is host-tested only: no boot test locks before a hibernate.
+
 ## Not done
 
 - **CheckAsk's password field is not marked `secret`.** Not done: needs k218-wifi-2 (8ca49e375 brings tools/idl's `secret` marker; this base has none).
 - **The checker's kind 2 (CHECK_LOCKED) needs MaK-WSL's yes as a number.** It is outside the registries named for this work, on MaK-WSL's own checker channel. No keyd request or status is new: keyring.idl's text changed for Lock and Session only, not its version or layouts, so it does not clash with j102-kernel-1's 40-42 and NOT_YET 14.
 - **The hibernation key kept while locked is an interim answer.** keyd holds one image key for its own salt for as long as the screen is locked, so a memory read of keyd then gives that image's key (not the ring's). The later design: at the lock keyd keeps only the public half of an X25519 key whose private half is sealed under the ring. A hibernate then seals the image key to that public key (ephemeral X25519, then HKDF), and nothing in memory can open the image until the password unlocks the ring. It needs a new image header version (MaK-WSL's K245) and no new keyd number. A hibernate while locked is not booted: no boot test has a user's session at hibernate (the path is host-tested, and chooser64-test sees keyd keep the key at the lock).
 - **The machine's message bytes are wiped, but not the senders' and receivers' own buffers** beyond what each program already does (the log-in, display and keyd wipe theirs).
+- **Retrying a hibernate within one lock.** keyd gives its kept key once, so a second image in the same lock gets LOCKED. The proper design is a second salt per image in the header (image key = HKDF(kept key, salt2)), which allows retries. That needs a new header version, MaK-WSL's format (K245); the coordinator is asking.
+- **A resume is refused if the user locks the screen in the fresh boot** before `hibernate resume` has the ring: WaitUser waits for an unlocked ring, and the fresh boot's lock locks it.
+- **A suspend during keyd's Argon2id at an unlock.** The log-in is waiting on keyd for that second or two and cannot say READY. The power service's wait may end first, and the machine then sleeps with the ring just unlocked. The Lock goes out at the wake.
+- **power.rs's retry waits up to 100 ms per full watcher**, in the power service's one thread; MaK-WSL may want a pending flag instead.
 - **Locking before a suspend is not booted.** suspend64-test and power64-test have no user's session. The path is `RingLock` (host-tested, the "lock skipped at suspend" mutant) and the power service's holders (suspend-3's, booted there). A boot that logs a user in, locks and suspends would need suspend-test to make users.
 - **SSH sessions joined to the same ring** (logind's Join) see it locked while the console's screen is locked, and a new Join is refused LOCKED meanwhile. That is the ring's one state; said here, not changed.
 - **The user's files key stays in the file service across the lock and across a suspend.** K184's `user_key_give` handed it over at log-in, and it is not taken back at the lock, so files stay readable to the file service (their session's programs keep working behind the lock). Anyone who can read memory then, by a cold boot or by DMA from a device, gets the files key even while the screen and the ring are locked. Taking it back needs the file service to close the user's open files and to have the key given again at the unlock, which is K184's design. Not done here.
@@ -183,3 +238,10 @@ Reviewed again after the review fixes, the whole new diff as a reviewer before c
 - **Bounds:** HibernateUser's 48 bytes fit hibernate's 64-byte reply. Only exactly 32 or 48 data bytes are taken.
 - **Authority:** `power.suspend-wait` is now settings.admin's alone. keyd's REFUSED says why and changes nothing.
 - **Numbers:** no new request, status, door kind or window event. CHECK_LOCKED (kind 2) is still waiting on MaK-WSL's yes.
+
+Reviewed a third time after the second review's fixes, the whole new diff as a reviewer before committing:
+- **Nonce reuse:** one image per kept key. keyd's `give_held` takes it, and the image holds a keyd without it. hibernate's salt record is written before the first record is sealed, and a record it cannot write means no image.
+- **Crash order of passwd:** Rewrap, then slot and list, then set aside. Each cut point is described under bug 10, and none leaves a live ring opening only with the old password while the list has the new one.
+- **Liveness:** the sleep ends at WOKE, a lost watch, or 30 s of the log-in running. The watch is taken again from the loop.
+- **Bounds:** Lock is retried at most 10 times, waiting at most 50 ms each, and power waits at most 100 ms per full watcher. The kernel's Bytes never reallocates.
+- **Others' files:** hibernate.rs and power.rs (MaK-WSL's) changed minimally, with comments; their remaining choices are under Not done.

@@ -630,17 +630,24 @@ impl Keyd {
                     None => Err(Error::Locked),
                 };
                 // Locked with their screen (keyd-lock-1's review, point 5):
-                // the key kept at the lock, with its salt - 48 bytes.
-                let held = self.users.iter().find(|entry| entry.number == user).and_then(|entry| entry.held.as_ref());
+                // the key kept at the lock, with its salt - 48 bytes. Given
+                // once (second review, bug 1): taken and wiped here, so a
+                // second image in the same lock is refused LOCKED and never
+                // repeats the first's nonces under the same key.
+                let held = self.users.iter_mut().find(|entry| entry.number == user).map(|entry| &mut entry.held);
                 match (key, held) {
                     (Ok(key), _) => {
                         reply.push(OK);
                         reply.extend_from_slice(key.bytes());
                     }
-                    (Err(Error::Locked), Some(held)) => {
-                        println!("[keyd] user {user}'s ring is locked with their screen: the hibernation key kept at the lock given, with its salt");
+                    (Err(Error::Locked), Some(held)) if held.is_some() => {
                         reply.push(OK);
-                        held.answer(reply);
+                        keyring::give_held(held, reply);
+                        println!("[keyd] user {user}'s ring is locked with their screen: the hibernation key kept at the lock given, once, with its salt");
+                    }
+                    (Err(Error::Locked), Some(_)) => {
+                        println!("[keyd] user {user}'s ring is locked, with no hibernation key kept (none, or given already): LOCKED");
+                        reply.push(LOCKED);
                     }
                     (Err(error), _) => reply.push(status(error)),
                 }
@@ -1188,9 +1195,8 @@ impl Keyd {
     ///
     /// Locked while a session of theirs holds it (their screen lock,
     /// keyd-lock-1): REFUSED with why - never LOCKED, on which the log-in
-    /// sets a logged-out user's ring aside (review bug 2). An empty
-    /// password changes nothing (LENGTH while unlocked): the log-in asks
-    /// so before `passwd` changes anything.
+    /// sets a logged-out user's ring aside (review bug 2). `passwd` asks
+    /// this before it writes anything (keyring::passwd).
     fn rewrap(&mut self, number: u32, password: &[u8], reply: &mut Vec<u8>) {
         let at = self.users.iter().position(|user| user.number == number);
         let answer = at.map(|at| keyring::rewrap_answer(self.users[at].ring.is_unlocked(), self.users[at].channels));

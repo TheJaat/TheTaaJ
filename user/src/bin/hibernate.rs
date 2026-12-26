@@ -229,6 +229,49 @@ fn keyring_key(keyring: taaj::Handle, header: &Header, writing: bool) -> Result<
     result
 }
 
+/// The new image's key, and its salt put in `header`: None, said, if
+/// there is none. A salt of keyd's (a key it kept at a screen lock) is
+/// never written with twice (keyd-lock-1's second review, bug 1):
+/// recorded before the first record is sealed with it.
+fn image_key(files: &taaj::files::Files, secret: &Secret, header: &mut Header) -> Option<Key> {
+    match key_for(secret, header, true) {
+        Ok((key, salt)) => {
+            if salt != header.salt && !first_use_of_kept_salt(files, &salt) {
+                return None;
+            }
+            header.salt = salt;
+            Some(key)
+        }
+        Err(why) => {
+            eprintln!("hibernate: no key for the image: {why}");
+            None
+        }
+    }
+}
+
+/// Where `hibernate` remembers the salts of keyd's kept keys it wrote an
+/// image with (keyring::salts_with).
+const USED_SALTS: &str = "var/hibernate.salts";
+
+/// Whether `salt` (keyd's, for a key it kept at a screen lock) was never
+/// written with, recorded now if so: the same key and salt never seal two
+/// images, even if keyd gave its key twice (keyd-lock-1's second review,
+/// bug 1). A record that cannot be written: no image.
+fn first_use_of_kept_salt(files: &taaj::files::Files, salt: &[u8; 16]) -> bool {
+    let mut record = alloc::vec::Vec::new();
+    let _ = files.read(USED_SALTS, |piece| record.extend_from_slice(piece));
+    if keyring::salt_used(&record, salt) {
+        eprintln!("hibernate: keyd's kept key was given again for a salt an image was written with already: no image");
+        return false;
+    }
+    let _ = files.make_directory("var");
+    if files.write(USED_SALTS, &keyring::salts_with(&record, salt)).is_err() {
+        eprintln!("hibernate: /{USED_SALTS} cannot be written: no image");
+        return false;
+    }
+    true
+}
+
 /// The key for `header`, from where `secret` says, and the salt it is
 /// for - another than the header's only from keyd, and only `writing`.
 fn key_for(secret: &Secret, header: &Header, writing: bool) -> Result<(Key, [u8; 16]), &'static str> {
@@ -287,6 +330,42 @@ fn image(given: &Given, secret: &Secret) -> i64 {
         eprintln!("hibernate: this program was not given the system's handle with DEBUG (system.debug)");
         return 2;
     };
+    let mut salt = [0u8; 16];
+    if taaj::random(&mut salt).is_err() {
+        eprintln!("hibernate: no random numbers for the salt");
+        return 1;
+    }
+    let (memory_kib, passes, source) = match secret {
+        Secret::Passphrase(_) => (MEMORY_KIB, PASSES, hibernate::Source::Passphrase),
+        Secret::Keyring(_) => match session_user(files) {
+            Ok(Some((name, number))) => {
+                println!("hibernate: {name} is logged in: the image is sealed with their own ring (user {number})");
+                (0, 0, hibernate::Source::User(number))
+            }
+            Ok(None) => (0, 0, hibernate::Source::Keyring),
+            Err(why) => {
+                eprintln!("hibernate: {why}: no image");
+                return 1;
+            }
+        },
+    };
+    // count and frames: the snapshot's, below.
+    let mut header = Header { salt, memory_kib, passes, count: 0, frames: 0, source };
+    // keyd's key BEFORE the snapshot (keyd-lock-1's second review, bug 1):
+    // keyd gives the key it kept at a screen lock once, so the snapshot -
+    // the image - holds a keyd that no longer has it, and the machine
+    // resumed from it cannot seal a second image with it. K is then in
+    // this program's memory in the image, which K itself seals. A
+    // passphrase's key is made after the snapshot, as before.
+    // K, for this function only: wiped when `key` is dropped at its end
+    // (Key's Drop: volatile writes).
+    let early = match secret {
+        Secret::Keyring(_) => match image_key(files, secret, &mut header) {
+            Some(key) => Some(key),
+            None => return 1,
+        },
+        Secret::Passphrase(_) => None,
+    };
     let started = taaj::monotonic_ns();
     let snapshot = match taaj::hibernate_snapshot(system) {
         // A later boot restored the image this call made: this program,
@@ -322,40 +401,17 @@ fn image(given: &Given, secret: &Secret) -> i64 {
         eprintln!("hibernate: the snapshot's header is not one");
         return 1;
     };
-    let mut salt = [0u8; 16];
-    if taaj::random(&mut salt).is_err() {
-        eprintln!("hibernate: no random numbers for the salt");
-        return 1;
-    }
-    let (memory_kib, passes, source) = match secret {
-        Secret::Passphrase(_) => (MEMORY_KIB, PASSES, hibernate::Source::Passphrase),
-        Secret::Keyring(_) => match session_user(files) {
-            Ok(Some((name, number))) => {
-                println!("hibernate: {name} is logged in: the image is sealed with their own ring (user {number})");
-                (0, 0, hibernate::Source::User(number))
-            }
-            Ok(None) => (0, 0, hibernate::Source::Keyring),
-            Err(why) => {
-                eprintln!("hibernate: {why}: no image");
-                return 1;
-            }
+    header.count = count;
+    header.frames = frames;
+    let key = match early {
+        Some(key) => key,
+        None => match image_key(files, secret, &mut header) {
+            Some(key) => key,
+            None => return 1,
         },
     };
-    let mut header = Header { salt, memory_kib, passes, count, frames, source };
     let mut resume = [0u64; hibernate::RESUME_WORDS];
     resume.copy_from_slice(&words[6..6 + hibernate::RESUME_WORDS]);
-    // K, for this function only: wiped when `key` is dropped at its end
-    // (Key's Drop: volatile writes).
-    let key = match key_for(secret, &header, true) {
-        Ok((key, salt)) => {
-            header.salt = salt;
-            key
-        }
-        Err(why) => {
-            eprintln!("hibernate: no key for the image: {why}");
-            return 1;
-        }
-    };
     let _ = files.make_directory("var");
     // The header last (hibernate::Writing): a cut anywhere - power, or
     // init killing a run that took too long - leaves no image, never a

@@ -1181,6 +1181,61 @@ pub fn rewrap_answer(unlocked: bool, channels: u32) -> RewrapAnswer {
     }
 }
 
+/// What keyd said to `passwd`'s Rewrap with the new password.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum RewrapSaid {
+    /// OK: the ring opens with the new password now.
+    Rewrapped,
+    /// REFUSED: a live session's screen lock keeps it locked.
+    Refused,
+    /// LOCKED: no session of theirs - set aside once the list is written.
+    NotLive,
+    /// NO_SUCH: they have no ring.
+    NoRing,
+    /// Anything else, or no answer.
+    Failed,
+}
+
+/// How `passwd` ended.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum PasswdDone {
+    /// Nothing written: the ring cannot follow now (`RewrapSaid::Refused`
+    /// or `Failed`), or the list could not be written and the ring was not
+    /// touched.
+    NothingChanged(RewrapSaid),
+    /// The password changed, and the ring: rewrapped, set aside (true:
+    /// done, false: could not be), or there is none.
+    Changed(RingAfter),
+    /// The ring opens with the new password, but the list could not be
+    /// written: the old password is still the log-in's. `passwd` again
+    /// (the ring follows any password it sets) mends it.
+    RingAheadOfList,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum RingAfter {
+    Rewrapped,
+    SetAside(bool),
+    None,
+}
+
+/// `passwd NAME`'s order (keyd-lock-1's second review, bug 2): the ring
+/// first, wrapped under the new password while a session holds it
+/// unlocked - then the password list and slot (`write`), and only for a
+/// ring no session holds, setting it aside (`retire`) after the list is
+/// written. A screen lock at any moment before the Rewrap makes it
+/// REFUSED, and then nothing is written: there is no state where the list
+/// has the new password and a live ring opens only with the old.
+pub fn passwd(rewrap: &mut dyn FnMut() -> RewrapSaid, write: &mut dyn FnMut() -> bool, retire: &mut dyn FnMut() -> bool) -> PasswdDone {
+    match rewrap() {
+        RewrapSaid::Rewrapped if write() => PasswdDone::Changed(RingAfter::Rewrapped),
+        RewrapSaid::Rewrapped => PasswdDone::RingAheadOfList,
+        RewrapSaid::NotLive if write() => PasswdDone::Changed(RingAfter::SetAside(retire())),
+        RewrapSaid::NoRing if write() => PasswdDone::Changed(RingAfter::None),
+        said => PasswdDone::NothingChanged(said),
+    }
+}
+
 /// Session unlocked user N's ring, but its channel could not be made
 /// (keyd holds as many as it may): whether keyd locks the ring again.
 pub fn relock_after_refused_session(was_unlocked: bool, channels: u32) -> bool {
@@ -1216,6 +1271,49 @@ impl HeldHibernate {
         reply.extend_from_slice(&self.salt);
         reply.extend_from_slice(self.key.bytes());
     }
+}
+
+/// HibernateUser's answer while the ring is locked, given once
+/// (keyd-lock-1's second review, bug 1): the kept key is taken, put in
+/// `reply` (salt, then key) and wiped, so that one lock seals at most one
+/// image with it - ChaCha20-Poly1305's nonces are the records' indexes,
+/// and a second image under the same key and salt would repeat them. A
+/// second HibernateUser in the same lock finds nothing: false, and keyd
+/// answers LOCKED.
+pub fn give_held(held: &mut Option<HeldHibernate>, reply: &mut Vec<u8>) -> bool {
+    match held.take() {
+        // Dropped at the end of this arm: its key wiped (Secret's drop).
+        Some(kept) => {
+            kept.answer(reply);
+            true
+        }
+        None => false,
+    }
+}
+
+/// How many salts of keyd's kept keys `hibernate` remembers having
+/// written an image with (`salt_used`, `salts_with`).
+pub const USED_SALTS_MOST: usize = 32;
+
+/// Whether `salt` is among those in `record` (16 bytes each, as
+/// `salts_with` writes them): a key keyd kept, given again, would write
+/// a second image under the same key and salt - refused (second review,
+/// bug 1, the guard behind `give_held`).
+pub fn salt_used(record: &[u8], salt: &[u8; HIBERNATE_SALT]) -> bool {
+    record.chunks_exact(HIBERNATE_SALT).any(|kept| kept == salt)
+}
+
+/// `record` with `salt` added, the oldest let go of past
+/// `USED_SALTS_MOST`.
+pub fn salts_with(record: &[u8], salt: &[u8; HIBERNATE_SALT]) -> Vec<u8> {
+    let whole: Vec<&[u8]> = record.chunks_exact(HIBERNATE_SALT).collect();
+    let keep = whole.len().min(USED_SALTS_MOST - 1);
+    let mut out = Vec::with_capacity((keep + 1) * HIBERNATE_SALT);
+    for kept in &whole[whole.len() - keep..] {
+        out.extend_from_slice(kept);
+    }
+    out.extend_from_slice(salt);
+    out
 }
 
 /// HibernateUser's answer's data, read by `hibernate`: the salt the key

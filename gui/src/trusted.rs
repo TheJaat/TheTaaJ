@@ -541,6 +541,26 @@ pub struct RingLock {
     /// How many suspends were announced: a check begun before one is not
     /// taken after it (`begin_check`, `counts`).
     sleeps: u32,
+    /// When the log-in first ran after the suspend was announced
+    /// (`now`): past SLEEP_MOST_MS of it, the machine is back, whether or
+    /// not EVENT_WOKE came (second review, bug 3).
+    sleep_seen_ms: Option<u64>,
+}
+
+/// How long the log-in runs after EVENT_SUSPENDING before it takes the
+/// machine as back without EVENT_WOKE (a WOKE lost, the power service
+/// started again): a program running is a machine awake, and the power
+/// service's wait for READY is seconds.
+pub const SLEEP_MOST_MS: u64 = 30_000;
+
+/// How many times the log-in sends keyd's Lock while keyd's channel is
+/// full (QueueFull) before it gives up, said loudly (second review).
+pub const LOCK_TRIES: u32 = 10;
+
+/// Whether to send Lock again after try `tries` (from 1) failed, full or
+/// not.
+pub fn lock_again(tries: u32, queue_full: bool) -> bool {
+    queue_full && tries < LOCK_TRIES
 }
 
 /// What happened, for `RingLock::on`.
@@ -553,6 +573,9 @@ pub enum RingEvent {
     Suspending,
     /// It is back, or did not sleep (EVENT_WOKE).
     Woke,
+    /// The power watch was lost (the power service let go of it, or
+    /// started again): no WOKE will come on it (second review, bug 3).
+    WatchLost,
     /// The log-in's answer to a password typed at the lock, for a check
     /// begun when `begin_check` said `began`.
     Checked { answer: Check, began: u32 },
@@ -573,7 +596,7 @@ pub enum RingAction {
 impl RingLock {
     /// `ring`: whether the session has a ring to lock.
     pub fn new(ring: bool) -> RingLock {
-        RingLock { ring, locked: false, sleeping: false, sleeps: 0 }
+        RingLock { ring, locked: false, sleeping: false, sleeps: 0, sleep_seen_ms: None }
     }
 
     /// Whether the log-in believes the ring locked.
@@ -600,14 +623,32 @@ impl RingLock {
         !self.sleeping && began == self.sleeps
     }
 
+    /// The log-in's clock (ms), told whenever it runs: a suspend
+    /// announced SLEEP_MOST_MS of the log-in's running ago is over.
+    pub fn now(&mut self, now_ms: u64) {
+        if !self.sleeping {
+            return;
+        }
+        match self.sleep_seen_ms {
+            None => self.sleep_seen_ms = Some(now_ms),
+            Some(seen) if now_ms.saturating_sub(seen) >= SLEEP_MOST_MS => {
+                self.sleeping = false;
+                self.sleep_seen_ms = None;
+            }
+            Some(_) => {}
+        }
+    }
+
     pub fn on(&mut self, event: RingEvent) -> RingAction {
         match event {
             RingEvent::Suspending => {
                 self.sleeping = true;
+                self.sleep_seen_ms = None;
                 self.sleeps = self.sleeps.wrapping_add(1);
             }
-            RingEvent::Woke => {
+            RingEvent::Woke | RingEvent::WatchLost => {
                 self.sleeping = false;
+                self.sleep_seen_ms = None;
                 return RingAction::Nothing;
             }
             _ => {}
@@ -1033,5 +1074,65 @@ mod tests {
         let mut fresh = RingLock::new(true);
         assert_eq!(fresh.on(RingEvent::Woke), RingAction::Nothing);
         assert!(fresh.may_check());
+    }
+
+    /// keyd-lock-1's second review, bug 3: a WOKE that never comes - the
+    /// power watch lost mid-suspend, or WOKE dropped - does not refuse
+    /// every password for the rest of the session.
+    #[test]
+    fn a_lost_wake_does_not_refuse_passwords_for_ever() {
+        let mut ring = RingLock::new(true);
+        ring.on(RingEvent::ScreenLocked);
+        ring.done(RingAction::Lock, true);
+        ring.on(RingEvent::Suspending);
+        ring.done(RingAction::Lock, true);
+        ring.now(1_000);
+        assert!(!ring.may_check());
+        ring.now(1_000 + SLEEP_MOST_MS - 1);
+        assert!(!ring.may_check(), "within the bound: still going to sleep");
+        ring.now(1_000 + SLEEP_MOST_MS);
+        assert!(ring.may_check(), "the log-in ran SLEEP_MOST_MS after it: back");
+        let began = ring.begin_check();
+        assert_eq!(ring.on(RingEvent::Checked { answer: Check::Right, began }), RingAction::Unlock);
+        // The bound counts from the log-in first running after the
+        // announcement, not from an older clock.
+        let mut late = RingLock::new(true);
+        late.now(5);
+        late.on(RingEvent::Suspending);
+        late.now(500_000);
+        assert!(!late.may_check(), "the first look after it starts the bound");
+        late.now(500_000 + SLEEP_MOST_MS);
+        assert!(late.may_check());
+        // The watch lost: no WOKE will come - checked again at once.
+        let mut lost = RingLock::new(true);
+        lost.on(RingEvent::Suspending);
+        lost.now(10);
+        assert_eq!(lost.on(RingEvent::WatchLost), RingAction::Nothing);
+        assert!(lost.may_check());
+        // A new suspend starts a new bound.
+        lost.on(RingEvent::Suspending);
+        lost.now(20 + SLEEP_MOST_MS);
+        assert!(!lost.may_check(), "a new suspend's bound, from its own first look");
+        // A second suspend with no WOKE between (a WOKE lost): its own
+        // bound too, not the first one's.
+        let mut twice = RingLock::new(true);
+        twice.on(RingEvent::Suspending);
+        twice.now(10);
+        twice.now(20);
+        twice.on(RingEvent::Suspending);
+        twice.now(10 + SLEEP_MOST_MS);
+        assert!(!twice.may_check(), "the second suspend's bound starts at its own first look");
+        twice.now(10 + 2 * SLEEP_MOST_MS);
+        assert!(twice.may_check());
+    }
+
+    /// keyd's Lock is sent again while keyd's channel is full, a few
+    /// times; anything else, or too many, ends it (said loudly).
+    #[test]
+    fn a_full_channel_s_lock_is_tried_again_a_few_times() {
+        assert!(lock_again(1, true));
+        assert!(lock_again(LOCK_TRIES - 1, true));
+        assert!(!lock_again(LOCK_TRIES, true));
+        assert!(!lock_again(1, false), "refused, or keyd gone: not again");
     }
 }
