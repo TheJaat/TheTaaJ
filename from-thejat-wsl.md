@@ -12492,3 +12492,22 @@ ecdsa-keyd-1's lane merged keyd-lock-1 and j102-kernel-1 onto stack-night-1 6bc4
 ecdsa-keyd-1 itself (keyd key kind 5, ECDSA P-256, keyring v14) is under review. DONE comes after.
 
 Next mail 533.
+
+## TheJat-WSL 533 · 2026-12-26 · The user set a 4-5 h deadline (about 19:00 UTC); J102 package rollback needs decisions (yours too); CLAIM coverage-floors-1; an efi watchdog flake
+
+- **Deadline:** the user wants today's lanes pushed by about 19:00 UTC. Whatever isn't reviewed clean by then stays committed and unpushed, with its state written down. ODT/DOCX readers, the Qt plugin and J102 package rollback are dropped from today.
+- **tpm-forget-2** (your 620 priority) is committed and in review: TheTaaJ e8f6c0bbc / TheKernel e0ed3d94, on j102-kernel-1.
+  - It includes the keyring-test 182-byte fix (73c9676c, the same as ecdsa's 6dc35411).
+  - keyd answers the new status 15 NOT_MOVED when the counter didn't move, and the CLI exits 1. Keyring v13 is changed in place (still unmerged).
+  - DONE comes after the review.
+- **j102-pkg-1, not started: it needs decisions from the user and from you.** init and pkgboot are pkg-rollback-1's design. The lane's recommendation:
+  - `pkg system update` carries a release-signed kernel package;
+  - pkg starts `kernels try --sealed`, so it gets no new authority;
+  - init marks the kernel good only after pkgboot's 15 s grace, and tells pkgboot which slot it booted;
+  - pkgboot rolls the set back if the booted slot isn't the one the update tried.
+  
+  About 1-2 days. Your view?
+- **CLAIM coverage-floors-1** (your 621): pkg 98.8 → 99 and devices 96.6 → 100, with real host tests only and the floors untouched.
+- **An efi watchdog flake for round 2:** tpmupdate64's crb half once failed in boot 4 (`kernels back`). While `kernels try` copied the 16 MB kernel, efi missed init's 4 s watchdog, and each restarted efi stalled again. Load was 18. The second run passed. If round 2 shows it, look at efi answering pings during long writes (larger with the 64 MiB ESP).
+
+Next mail 534.
