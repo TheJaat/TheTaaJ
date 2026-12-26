@@ -793,3 +793,53 @@ fn a_card_quiesced_takes_no_frame_and_raises_nothing() {
     assert_eq!(s.register(reg::RCTL), rctl & !reg::RCTL_EN, "receiving off, the rest kept");
     assert_eq!(s.register(reg::TCTL), tctl & !reg::TCTL_EN, "sending off, the rest kept");
 }
+
+#[test]
+fn a_card_woken_from_d3hot_is_set_up_again_with_the_same_memory() {
+    // K83 (big-pm-1): runtime power management. The driver lets the card
+    // sleep only with nothing left to send; out of D3hot it was reset (the
+    // simulator's reset stands for it), and `wake` sets it up again.
+    let sim = sim();
+    let mut card = start(&sim).unwrap();
+    card.allow_segments();
+    sim.0.borrow_mut().hold_transmit = true;
+    assert!(card.send(&frame([0xFF; 6], 60, 1)));
+    assert!(!card.idle(), "a frame still held by the card: not idle");
+    sim.0.borrow_mut().hold_transmit = false;
+    sim.0.borrow_mut().transmit();
+    assert!(card.idle(), "all sent: idle");
+    for n in 0..3u8 {
+        sim.0.borrow_mut().arrive(&frame(MAC, 60, n));
+    }
+    assert_eq!(received(&mut card).len(), 3);
+    card.enable_interrupts();
+    card.quiesce();
+    sim.0.borrow_mut().reset();
+    sim.0.borrow_mut().reset_until = None;
+    card.wake().unwrap();
+    {
+        let s = sim.0.borrow();
+        assert_eq!(s.resets, 3, "start's reset, D3hot's, and wake's own");
+        assert!(s.register(reg::RCTL) & reg::RCTL_EN != 0 && s.register(reg::TCTL) & reg::TCTL_EN != 0, "receiving and sending again");
+        assert_eq!(s.register(reg::IMS), 0, "interrupts off until the driver gives them");
+        assert_eq!(s.register(reg::RDT), (RX_DESCRIPTORS - 1) as u32, "the receive ring the card's again");
+    }
+    // Frames both ways, from the rings' starts.
+    sim.0.borrow_mut().arrive(&frame(MAC, 60, 42));
+    assert_eq!(received(&mut card), std::vec![Some(frame(MAC, 60, 42))]);
+    assert!(card.send(&frame([0xFF; 6], 60, 43)));
+    assert_eq!(sim.0.borrow().wire.last().unwrap()[14], 43);
+    assert_eq!(sim.0.borrow().register(reg::TDT), 1, "the transmit ring from its start");
+    assert!(card.idle());
+}
+
+#[test]
+fn a_card_that_wakes_as_another_is_refused() {
+    let sim = sim();
+    let mut card = start(&sim).unwrap();
+    card.quiesce();
+    sim.0.borrow_mut().eeprom = Some([0x52, 0x54, 0, 0x12, 0x34, 0x99]);
+    assert_eq!(card.wake(), Err("the card woke with another Ethernet address"));
+    sim.0.borrow_mut().eeprom = None;
+    assert!(card.wake().is_err(), "no address at all");
+}

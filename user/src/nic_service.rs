@@ -116,6 +116,48 @@ pub trait Card {
     fn sleep(&mut self) -> alloc::string::String {
         alloc::string::String::new()
     }
+
+    /// Runtime power management (K83, big-pm-1): ticks without a frame
+    /// in or out before the card is put to sleep while the service runs
+    /// (`idle_sleep`); 0, the default, for never.
+    fn idle_after(&self) -> u64 {
+        0
+    }
+    /// Whether the card holds nothing a client gave it to send - only
+    /// then is it put to sleep.
+    fn idle_now(&mut self) -> bool {
+        true
+    }
+    /// The card quieted and put in a low-power state (D3hot), the
+    /// service still running: what was done, or why it could not be
+    /// (then it is not asked again, and the card stays as it was).
+    fn idle_sleep(&mut self) -> Result<alloc::string::String, alloc::string::String> {
+        Err(alloc::string::String::from("it does not sleep while running"))
+    }
+    /// The card back in D0 and set up again for a use - its interrupts
+    /// as before, the groups `groups` taken (K36) - and its link waited
+    /// for: what was done, or why it could not be (the service then
+    /// ends, DEVICE_BROKEN, and init starts the driver afresh).
+    fn idle_wake(&mut self, groups: &[[u8; nic::ADDRESS]]) -> Result<alloc::string::String, alloc::string::String> {
+        let _ = groups;
+        Err(alloc::string::String::from("it does not sleep while running"))
+    }
+}
+
+/// K83 (big-pm-1): the card back from its runtime sleep, for `why` - or
+/// the code the service ends with, if it would not come back.
+fn idle_wake(card: &mut impl Card, name: &str, idle: &mut devices::runtime_pm::Idle, groups: &[[u8; nic::ADDRESS]], why: &str) -> Result<(), i64> {
+    match card.idle_wake(groups) {
+        Ok(what) => {
+            idle.woke(crate::ticks());
+            println!("[{name}] woken by {why}: {what} (wake {})", idle.wakes);
+            Ok(())
+        }
+        Err(what) => {
+            println!("[{name}] the card would not wake: {what}; ending, to be started afresh");
+            Err(crate::device::DEVICE_BROKEN)
+        }
+    }
 }
 
 /// How long the card must have had no room to send before it is asked
@@ -403,6 +445,12 @@ impl Service {
         asleep
     }
 
+    /// Whether a listener's ring holds a frame to send (K83: one wakes a
+    /// sleeping card).
+    fn rings_pending(&self) -> bool {
+        self.rings.iter().flatten().any(|rings| rings.frames_out.pending())
+    }
+
     fn rings_awake(&self) {
         for rings in self.rings.iter().flatten() {
             rings.frames_out.awake();
@@ -411,12 +459,16 @@ impl Service {
 
     /// Answers one request that came with a reply channel; returns the
     /// reply's length in `reply`.
-    fn answer(&mut self, card: &mut impl Card, request: &[u8], reply: &mut [u8]) -> usize {
+    ///
+    /// `asleep`: the card is in its runtime sleep (K83, big-pm-1), with
+    /// the link it had going there - said for INFO, its registers not
+    /// read (they do not answer in D3hot), and groups kept for its wake.
+    fn answer(&mut self, card: &mut impl Card, request: &[u8], reply: &mut [u8], asleep: Option<bool>) -> usize {
         match request {
             [nic::INFO] => {
                 reply[0] = nic::OK;
                 reply[1..=nic::ADDRESS].copy_from_slice(&card.address());
-                reply[1 + nic::ADDRESS] = u8::from(card.link_up());
+                reply[1 + nic::ADDRESS] = u8::from(asleep.unwrap_or_else(|| card.link_up()));
                 reply[2 + nic::ADDRESS] = card.offloads();
                 1 + nic::INFO_SIZE
             }
@@ -432,7 +484,9 @@ impl Service {
                     return 1;
                 }
                 self.groups = groups.to_vec();
-                card.set_groups(groups);
+                if asleep.is_none() {
+                    card.set_groups(groups);
+                }
                 reply[0] = nic::OK;
                 1
             }
@@ -526,15 +580,54 @@ pub fn serve_lines(card: &mut impl Card, name: &str, requests: Handle, lines: &[
     // K83 (m7-power-1): a card that sleeps at its end hears SIGTERM - its
     // waits below end with Stop then, and the card is put to sleep.
     let sleeps = card.sleeps_at_end() && crate::stop::catch() && crate::stop::serve_here();
+    // K83 (big-pm-1): runtime power management - the card put to sleep
+    // when no frame went in or out for its idle time, woken by the next
+    // frame a client sends. `seen`: frames in and out so far, to tell a
+    // use; `link`: the link it had going to sleep, INFO's answer then.
+    let mut idle = devices::runtime_pm::Idle::new(card.idle_after(), crate::ticks());
+    let mut seen = 0u64;
+    let mut link = false;
     loop {
-        // What the card has done since the last look, first: frames in,
-        // send buffers back. Before waiting again the card must have
-        // been looked at *after* the interrupt was answered.
-        card.receive(&mut |frame, checked| service.arrived(frame, checked, &address));
-        card.take_sent();
-        // And what the clients with rings have to send (K54).
-        if service.send_from_rings(card) {
-            die_mid_send(name);
+        // Asleep, with a frame to send in a client's ring: woken first.
+        if idle.asleep() && service.rings_pending() {
+            if let Err(code) = idle_wake(card, name, &mut idle, &service.groups, "a frame to send (a ring)") {
+                return code;
+            }
+        }
+        // While asleep its registers do not answer: nothing to look at.
+        if !idle.asleep() {
+            // What the card has done since the last look, first: frames
+            // in, send buffers back. Before waiting again the card must
+            // have been looked at *after* the interrupt was answered.
+            card.receive(&mut |frame, checked| service.arrived(frame, checked, &address));
+            card.take_sent();
+            // And what the clients with rings have to send (K54).
+            if service.send_from_rings(card) {
+                die_mid_send(name);
+            }
+            if idle.enabled() {
+                let now = crate::ticks();
+                let count = service.stats.received.wrapping_add(service.stats.sent);
+                if count != seen {
+                    seen = count;
+                    idle.used(now);
+                }
+                if idle.due(now, !card.idle_now()) {
+                    link = card.link_up();
+                    match card.idle_sleep() {
+                        Ok(what) => {
+                            idle.slept();
+                            println!("[{name}] idle for {} s: {what} (sleep {})", card.idle_after() / abi::TICKS_PER_SECOND, idle.sleeps);
+                        }
+                        Err(why) => {
+                            // Set up again by the driver: its groups too.
+                            card.set_groups(&service.groups);
+                            idle.give_up();
+                            println!("[{name}] idle, but the card cannot sleep: {why} - not asked again");
+                        }
+                    }
+                }
+            }
         }
 
         // The card, or a client - or the card alone, while it has no
@@ -543,7 +636,7 @@ pub fn serve_lines(card: &mut impl Card, name: &str, requests: Handle, lines: &[
         // With room, and frames still in a ring (written since the
         // look above): the card and the clients only if they are ready
         // now, and round again.
-        let full = card.transmit_full();
+        let full = !idle.asleep() && card.transmit_full();
         // The clock read only while full: not on every frame's turn.
         if stuck.ask(if full { crate::ticks() } else { 0 }, full) {
             if let Some(why) = card.gone_wrong() {
@@ -552,6 +645,9 @@ pub fn serve_lines(card: &mut impl Card, name: &str, requests: Handle, lines: &[
             }
         }
         let pending = !full && !service.rings_sleep();
+        // Awake with an idle time: woken at its end, to put it to sleep
+        // (a tick on at least: a card still sending is looked at again).
+        let until = idle.deadline().map(|at| at.max(crate::ticks() + 1));
         let ready = match lines {
             [_, ..] if pending => crate::poll(both),
             [] if pending => crate::poll(&[requests, requests]),
@@ -560,8 +656,14 @@ pub fn serve_lines(card: &mut impl Card, name: &str, requests: Handle, lines: &[
             // stopped its queue raises nothing, and this waited for ever.
             [_, ..] if full && sleeps => stopped(crate::stop::wait_until(lines, crate::ticks() + GONE_WRONG_AFTER)),
             [_, ..] if full => crate::object_wait_until(lines, crate::ticks() + GONE_WRONG_AFTER),
-            [_, ..] if sleeps => stopped(crate::stop::wait(both)),
-            [_, ..] => crate::object_wait(both).map(Some),
+            [_, ..] if sleeps => stopped(match until {
+                Some(at) => crate::stop::wait_until(both, at),
+                None => crate::stop::wait(both),
+            }),
+            [_, ..] => match until {
+                Some(at) => crate::object_wait_until(both, at),
+                None => crate::object_wait(both).map(Some),
+            },
             [] if full => {
                 crate::sleep(1);
                 Ok(None)
@@ -571,7 +673,7 @@ pub fn serve_lines(card: &mut impl Card, name: &str, requests: Handle, lines: &[
         };
         service.rings_awake();
         if sleeps && crate::stop::asked() {
-            println!("[{name}] stopping (SIGTERM): {}", card.sleep());
+            println!("[{name}] stopping (SIGTERM): {}", if idle.asleep() { alloc::string::String::from("the card asleep already (idle)") } else { card.sleep() });
             return 0;
         }
         match ready {
@@ -582,7 +684,10 @@ pub fn serve_lines(card: &mut impl Card, name: &str, requests: Handle, lines: &[
                 if crate::interrupt_wait(lines[n]).is_err() {
                     return 6;
                 }
-                card.interrupt_seen();
+                // (Asleep: another device's, on a shared pin.)
+                if !idle.asleep() {
+                    card.interrupt_seen();
+                }
                 continue;
             }
             Ok(Some(_)) => {}
@@ -596,7 +701,7 @@ pub fn serve_lines(card: &mut impl Card, name: &str, requests: Handle, lines: &[
             Err(Error::PeerClosed) => {
                 // No clients left, and none can come.
                 if sleeps {
-                    println!("[{name}] no clients left: {}", card.sleep());
+                    println!("[{name}] no clients left: {}", if idle.asleep() { alloc::string::String::from("the card asleep already (idle)") } else { card.sleep() });
                 }
                 return 0;
             }
@@ -612,6 +717,11 @@ pub fn serve_lines(card: &mut impl Card, name: &str, requests: Handle, lines: &[
             (Some(nic::RING_SEND), 0) if n == 1 => {}
             // A piece of a frame to send: no handle, no answer.
             (_, 0) => {
+                if idle.asleep() {
+                    if let Err(code) = idle_wake(card, name, &mut idle, &service.groups, "a frame to send") {
+                        return code;
+                    }
+                }
                 if service.piece(card, request) {
                     die_mid_send(name);
                 }
@@ -680,7 +790,7 @@ pub fn serve_lines(card: &mut impl Card, name: &str, requests: Handle, lines: &[
                     1
                 } else {
                     stall = 0;
-                    service.answer(card, request, &mut reply)
+                    service.answer(card, request, &mut reply, idle.asleep().then_some(link))
                 };
                 let _ = crate::send(handles[0], &reply[..length], &[]);
                 let _ = crate::close(handles[0]);

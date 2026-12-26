@@ -389,6 +389,37 @@ impl<B: Bus> Card<B> {
             return Err("too little DMA memory, or not page-aligned");
         }
         let mut card = Card { bus, dma, rx_next: 0, rx_discarding: false, tx_tail: 0, tx_clean: 0, segmenting: false, msix_mask: 0, address: [0; 6] };
+        card.address = card.set_up()?;
+        Ok(card)
+    }
+
+    /// Sets the card up again after D3hot (K83, big-pm-1: runtime power
+    /// management), with the same memory: out of D3hot it was reset, so
+    /// everything `start` did is done again - its rings start empty, and
+    /// what it held when it was quieted is gone (the driver lets it sleep
+    /// only with nothing left to send: `idle`). Its interrupts stay off
+    /// and its groups empty until the driver gives them again, as after
+    /// `start`; frames may still be cut up if they could. An address that
+    /// is not the one it had: refused (another card, or a broken one).
+    pub fn wake(&mut self) -> Result<(), &'static str> {
+        (self.rx_next, self.rx_discarding, self.tx_tail, self.tx_clean, self.msix_mask) = (0, false, 0, 0, 0);
+        match self.set_up()? {
+            address if address == self.address => Ok(()),
+            _ => Err("the card woke with another Ethernet address"),
+        }
+    }
+
+    /// Whether the card holds nothing of the driver's to send: what it
+    /// was given has all gone out. (It may then be quieted and put to
+    /// sleep without losing a frame a client sent.)
+    pub fn idle(&mut self) -> bool {
+        self.take_sent();
+        self.tx_clean == self.tx_tail
+    }
+
+    /// `start`'s and `wake`'s work: the reset, the address, the rings.
+    fn set_up(&mut self) -> Result<[u8; 6], &'static str> {
+        let card = self;
         let bus = &mut card.bus;
 
         let control = bus.read(reg::CTRL);
@@ -409,7 +440,7 @@ impl<B: Bus> Card<B> {
         }
         let low = low.to_le_bytes();
         let high = high.to_le_bytes();
-        card.address = [low[0], low[1], low[2], low[3], high[0], high[1]];
+        let address = [low[0], low[1], low[2], low[3], high[0], high[1]];
 
         let control = bus.read(reg::CTRL);
         let clear = reg::CTRL_LRST | reg::CTRL_ILOS | reg::CTRL_VME | reg::CTRL_PHY_RST;
@@ -450,7 +481,7 @@ impl<B: Bus> Card<B> {
         bus.write(reg::TDT, 0);
         bus.write(reg::TIPG, reg::TIPG_COPPER);
         bus.write(reg::TCTL, reg::TCTL_EN | reg::TCTL_PSP | reg::TCTL_CT | reg::TCTL_COLD);
-        Ok(card)
+        Ok(address)
     }
 
     /// Lets the card interrupt, for the causes the driver handles.
