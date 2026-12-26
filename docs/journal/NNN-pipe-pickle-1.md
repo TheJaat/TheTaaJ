@@ -1,6 +1,6 @@
-# K264, pipe-pickle-1: test_manager's corrupt 1 MB pickle traced to the pipe read before pipe-capacity-1; eight review findings in k203-threads-2 fixed
+# K264, pipe-pickle-1: test_manager's corrupt 1 MB pickle - a failed Mutex::try_lock freed its holder's lock (trylock-fix-1, merged in); eight review findings in k203-threads-2 fixed
 
-*Journal entry · TheJat-WSL, 2026-12-25. Branch `pipe-pickle-1` in both repositories, from origin/k203-threads-2 (TheTaaJ 3718ae141, TheKernel 7457a7d9) with origin/unix-named-1 merged in (TheTaaJ c310c2a3e, TheKernel 5376423d; it holds pipe-capacity-1 and k264-6). TheTaaJ: libc/programs (clib.c, cnet.c), libc/src/sockets.rs, net/src/stack.rs, user/src/bin/net.rs, user/src/net.rs. TheKernel: the merge only.*
+*Journal entry · TheJat-WSL, 2026-12-25. Branch `pipe-pickle-1` in both repositories, from origin/k203-threads-2 (TheTaaJ 3718ae141, TheKernel 7457a7d9) with origin/unix-named-1 merged in (TheTaaJ c310c2a3e, TheKernel 5376423d; it holds pipe-capacity-1 and k264-6). TheTaaJ: libc/programs (clib.c, cnet.c), libc/src/sockets.rs, net/src/stack.rs, user/src/bin/net.rs, user/src/net.rs. TheKernel: the merge only. trylock-fix-1 (TheTaaJ 281cc78de, from origin/main) merged in.*
 
 ## Step 0: what was there before
 
@@ -33,11 +33,13 @@ So **the cause is before pipe-capacity-1, and it is `ready`'s whole-message rece
 Traced on the old form with probes in libc (pipes.rs) and the kernel (ipc.rs), all taken out again:
 
 - `take_in` ran on two threads at once for the one reader - the reading thread and the polling one - which `Held`'s lock should make impossible; a `try_lock` succeeded just before the reading thread's receive, though it had taken the lock and not let it go. With SMP=1 as well.
-- The receive buffer changed after its receive had returned, in `read` and in `ready` alike.
+- The receive buffer changed after its receive had returned, in `read` and in `ready` alike (the other thread receiving into the reader's state meanwhile).
 - The kernel's direct copy into a waiting receiver (K62, `Waiting`) was checked for a stale waiter (a copy to a thread no longer waiting) - none seen.
 - Filling `read`'s 16 KiB stack buffer with a pattern did not change the reader's words (no stack and heap page mapped to one frame, as far as that shows).
 
-**Not found**: the mechanism by which the lock reads free. What differs is known exactly (the whole-message receive on the polling thread, two receivers on one channel end at once) and is gone: `ready` now receives into one byte, which takes only a one-byte message (a pair's PAIR_SHUT, an empty DATA) and leaves a message with bytes in the channel. A second receiver on one channel end at once is still possible (a Pool's workers each read the pipe), and the kernel half - one `Waiting` place per end, two threads receiving - is where to look if this comes back: written down for whoever holds ipc.rs, below.
+**The cause** (found by the coordinator's reviewer, after this entry's first form; trylock-fix-1, its own entry): `Mutex::try_lock` in user/src/sync.rs was `self.lock.try_lock().then_some(MutexGuard { mutex: self })`. `then_some`'s argument is made before the call, so a try_lock that found the lock held made a guard anyway and dropped it - and the guard's Drop unlocked the lock the other thread held. Here: the polling thread's `ready`, finding the reader's lock held by the reading thread, set it free; its next look took it, and the two threads were in `take_in` together - each taking messages into the one `Held`, the bytes a read returned overwritten under it. pipe-capacity-1's one-byte look only made the window small (one byte taken in, rarely a message), which is why test_manager passed; it was there since 2b581a892 (2026-11-26), for every caller of try_lock (trylock-fix-1 lists them).
+
+**Proof**, on this branch with trylock-fix-1 merged and the pipes put back as they were before pipe-capacity-1 (a plain channel, `ready` taking a whole message): `clib records` 4 of 4 pass; the same clib built with the old try_lock, on the same image, 3 of 4 runs wrong. The kernel half named here before (one `Waiting` place per end) was not it.
 
 The test stays (clib's full run, boot64-test): it fails at once with the old `ready`.
 
@@ -56,7 +58,7 @@ The coordinator's eight, each its own commit, each with a test.
 3. **A send waited for its connection holding the socket's lock** (283cc311a).
    - **Cause:** `Socket::send` on a connection being made waited for the answer - up to the SYN's 31 s - with the socket locked: no other thread could poll it, ask its name or close it.
    - **Fix:** `send_made` waits with the lock let go, as `connect_wait` does; write, send and sendto go through it (sendto reads `six` and O_NONBLOCK under a short lock first).
-   - **Proof:** cnet self: while a write waits on a connection being made, another thread's getpeername is answered at once (ENOTCONN, under 2 s); once made the write goes. **This check does not catch mutant m3** (the wait made with the lock held): not explained - see Not done.
+   - **Proof:** cnet self: while a write waits on a connection being made, another thread's getpeername is answered at once (ENOTCONN, under 2 s); once made the write goes. Mutant m3 (the wait made with the lock held) survived it twice until trylock-fix-1 was merged in - cnet's poll thread's failed try_lock freed the writer's lock; with it, m3 is caught.
 4. **A connect given up held its place for 31 s** (78ce61d71).
    - **Cause:** net's `watched` left out streams being made, so their program's going was not seen until the SYN's tries were over.
    - **Fix:** their channels are watched; nothing is taken from one until it is made (`stream` looks, then receives into no room), and once its program has gone the connection is cut off (`tcp_abort`) and its place given back at once.
@@ -71,7 +73,7 @@ The coordinator's eight, each its own commit, each with a test.
 
 ## Bugs
 
-1. **test_manager's corrupt 1 MB pickle** (k203-threads-2, before pipe-capacity-1): fixed by pipe-capacity-1's `ready`, merged in; the mechanism inside one process not found (above). Proof: test_manager 80 run, 0 failures; `clib records` fails with the old `ready`, passes now.
+1. **test_manager's corrupt 1 MB pickle** (k203-threads-2): a failed `Mutex::try_lock` unlocked the reading thread's lock (above); fixed in trylock-fix-1, merged in - pipe-capacity-1's one-byte look had only hidden it. Proof: test_manager 80 run, 0 failures; `clib records` with the old look passes with the fix (4 of 4) and fails without it (3 of 4).
 2. **cnet's new checks first broke an old one** (found by the first tcp64-test): the write-and-poll threads, put before the listener's first accept, delayed it ~300 ms - long enough that the interrupted blocking connect's SYN, asked again, reached the room before the older non-blocking connect's (a SYN asked again backs off: 1, 2, 4 s): "the connection being made is made" failed, and the second accept then waited for a connection that had given up. The new checks now run after the first connection is made, when the queue is full again; the 400 connects given up run last.
 3. **The first form of the given-up connects' check proved nothing** (found by mutant m1, which it did not catch - tcp64-test failed only on its "no such connection" count, the pinned connects' SYNs refused once the listener closed): a non-blocking connect says EINPROGRESS before the service has answered, so "all 400 started" holds with every place pinned. The check is now the connect after them: made, or ENOBUFS by SO_ERROR - m1 fails it.
 4. **The write-and-look check waited on a connect that could run out of tries** (found by a later tcp64-test: "the waiting write went once it was made" failed once): the interrupted blocking connect's SYN had been asked for since long before. The check now uses a third socket, connected without waiting and then made blocking, its tries begun as the check starts; the writer says it has begun before the look.
@@ -105,15 +107,13 @@ Hand mutants (each alone, restored after):
 | m1 | net: streams being made not watched again (item 4 undone) | tcp64-test: "and a connect after them is made" (errno 115, EINPROGRESS: never made), and the "no such connection" count |
 
 | m2 | libc: a blocking connect asked again waits again (item 8 undone) | tcp64-test: "asked again: EALREADY" (errno 110) and six after it |
-| m3 | libc: send_made waits with the socket's lock held (item 3 undone) | **survived** - twice, on both forms of the check |
+| m3 | libc: send_made waits with the socket's lock held (item 3 undone) | survived twice before trylock-fix-1; with it merged, **caught** by tcp64-test: "cnet: self: 3 of 86 checks failed" (the look while a write waits, and the two after it) |
 
 Item 2 has no mutant of its own: its check (the poll beside the write) passes either way unless a handle number is reused at that moment.
 
 ## Not done
 
-- **The pipe's mechanism** inside one process (two receivers on one channel end, the lock read free): not found; the trigger is gone. For whoever holds ipc.rs: two threads in CHANNEL_RECEIVE on one end at once, with `waiting[end]` one place.
 - `read` and `read_now` still put a 16 KiB buffer on the stack for each message; not changed.
-- **m3 survived**: with `send_made`'s wait made under the socket's lock, another thread's getpeername was still answered within 2 s while the write waited. Either that wait under the lock does not block (wait_ready on a connect's answer channel returning at once with an error other than Interrupted, which `send_made` would turn into a spin - in the real code as well, without the lock) or the check misses something else. Not found; for the next step on libc sockets: watch the writer's loop count on TheTaaJ.
 - Item 4's `stream`: a stream being made whose program sent a message before it was made (libc never does) would stay ready, and the shard would look at it each turn until it is made.
 
 ## The goals
