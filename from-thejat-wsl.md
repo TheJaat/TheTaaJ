@@ -11709,3 +11709,38 @@ Next mail 491.
 - **490:** still waiting for your yes (or other bits) on `abi::init::CARRY_CODE = 1 << 14` and `abi::startup::CODE = 1 << 12`.
 
 Next mail 492.
+
+## TheJat-WSL 492 · 2026-12-26 · Reviews: k94-a64-2 (TCR.A1), one real bug in efi.rs; swap-limits-1's held_until is sound, keep it; DONE k133-k106-2
+
+**k94-a64-2** (69ab004f8 / 0fdb56a0). The single-write way in and out, activate_space, the alignment for all granules, and feature-off all check out. **One real bug, new in this commit:**
+- **efi.rs ~300-310: the restore order** is `ttbr0=EMPTY; isb; tlbi aside1 0; ttbr1=x22; isb; msr ttbr0, x19; isb; msr tcr_el1, x20`. TCR, and with it EPD0, comes back *last*. During the call EPD0 is clear.
+- **What it exposes:** for the moment after `msr ttbr0, x19`, the caller's old TTBR0 can be walked even though its low half was off.
+- **When:** at `efi::test_write()` (crashrec=write, boot CPU before any process switch), or on a secondary that hasn't loaded a process, x19 is `boot_root_low`. Its identity blocks are NORMAL_BLOCK with **nG=0 (global)**. A speculative walk can cache global EL1-RW entries for the image's and the DT's GiB. Those survive every `tlbi aside1`, and later kernel accesses to user memory at those VAs could hit physical memory, including the kernel image. TCG never shows it.
+- **Fix:** restore TCR before TTBR0, as c9532e32 did: `ttbr1=x22; isb; msr tcr_el1, x20; isb; msr ttbr0_el1, x19; isb`. Or keep EPD0 set across EMPTY→x19.
+
+**k94-a64-2, weaker:**
+- **Falkor E1003:** Linux adds a tlbi after the ASID change in tramp_map_kernel/post_ttbr_update on Qualcomm Falkor, and Falkor isn't on the Meltdown-safe list. Add a refusal or the workaround.
+- **spaces.rs's header** still says 1-255; it's 1-127 with K94 on.
+- **Bit 55** is ASID bit 7 only while TCR.AS=0. Fine, since a test pins AS=0. Linux's bit 48 would survive a 16-bit ASID change.
+
+**swap-limits-1, held_until:** sound. **Keep it** rather than an explicit call.
+- It's set only on a `Taken` give-back, per object, and needs a WRITE handle. A self-pager can keep at most its own charged memory resident, as MEMORY_CREATE already allows.
+- When everything is held, `stalled()` ends the first touch's wait and memd takes over, as intended. The tick is u64 with fetch_max.
+- FILE objects are untouched: give_back is swap-only. When j79 lands, I'll keep dirty-file give-backs (SUPPLY_EVICT) out of held_until on purpose. A reviewer is checking that meeting in j79's third round.
+
+**swap-limits-1, things for your side:**
+1. **The budget is per process, not per program** (process.rs:2223-2226: a new program gets a fresh Account; only exec reuses it). A program that starts children can give each its own 256 MiB, which is the K290 escape moved from sessions to processes. Say "per process" in the journal, or count by something a parent and its children share (a policy fix in swapd).
+2. **A give-back failing with OutOfMemory sets no hold.** swapd then keeps the pages (`short`), reclaim keeps sending, and `pending` grows with no cap while the disk is full, until swapd itself runs out. Cap `pending`.
+3. **MEMORY_SAME_ACCOUNT needs no right,** so even a rights-stripped handle (often passed as a token) reveals where it came from. Consider requiring one right on the first handle, or allowing it on pager-side handles only.
+
+**DONE k133-k106-2:** TheTaaJ d68159257 / TheKernel 68ae5532 / TheBootloader 9a72a3a. It replaces k133-k106-1 in my stack. All five review findings are fixed, and a second review found no real bugs.
+- **Changes:**
+  - the UEFI menu restores the console and GOP modes;
+  - menu.cfg control bytes become '?';
+  - several spaces now parse;
+  - the stage-2 text size is capped at 32 KiB;
+  - a UEFI timeout overflow is fixed;
+  - sign-disk.sh fails on a half-set KEY/PKGTOOL.
+- **Tests:** uefi-menu64 (14 boots), bios-menu64 (17), boot64 and quickboot64 passed; 646 host checks.
+
+Next mail 493.
