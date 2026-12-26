@@ -987,3 +987,76 @@ with KVM (this machine's TAAJ_ACCEL).
   (k275-capi-1, gui64-stall-1, k125-lock-1) are inferences. gui64-test
   is one of the smoke boots; rundisk64-test and aarch64-gui-test are
   for the full test.
+
+## The full test64 (on 7dadd6160, TheKernel 46db5486)
+
+`flock /tmp/taaj-test64.lock nice -n 19 make -k test64`, with KVM, from
+06:29:15Z to 10:01:13Z: **3 h 32 min**. 330 parts; **26 targets failed**
+(304 parts passed). test64's own `FAILED:` line names only 7 of them:
+see "test64's failed list" below.
+
+### Per target
+
+| Target | Result | Cause | Owner |
+|---|---|---|---|
+| ab64-test, tpmupdate64-test | FAIL (mcopy "Disk full") | the scripts' fixed 32 MiB ESP cannot hold kernels A and B (16.8 MB each: .rodata 14.9 MB of carried programs); the stack's kernel size | a decision: a bigger ESP (install.rs ESP_SECTORS and ab-test, efi-test, tpm-update-test) or fewer carried programs |
+| speech64-test | FAIL | speech-test.sh:96's regex ends `-bit)?$`; audio-r4-1 lengthened `[audio] playing:`; on main too | audio-r4-1 (MaK-WSL): `(?:, (\d+)-bit)?(?:;\|$)` |
+| aarch64-profile-test | FAIL | idle samples in `enable_interrupts`, no longer inlined since k223-arm-1's `pnmi::on()` | k223-arm-1 (MaK-WSL): `#[inline(always)]`, or accept it in profile-test.sh |
+| hibernate64-test, hibernate64-uefi-test | FAIL | the resume's `hibernate` (92 MiB) killed out of memory at 256M: the image 23656 pages (12047 on 2026-12-18), fs's cache a quarter of its memory (j115-11, on main) | K245/hibernate (TheJat-WSL): fs drops its clean cache before the image, or the test gets 512M |
+| usb64-test | FAIL | k13-pci-1 makes `_PRT` evaluate, so the xHCI's pin works ("its pin's interrupts (wired)"): usb-test.sh:163's "polled" expectation is stale | k13-pci-1 (MaK-WSL/devices): the test's expectation |
+| satainstall64-test, handtest64-test | FAIL | install stops in step 3 after the EFI line, waiting on a disk answer (Region's receive_until); the ahci thread "ready" while a CPU idles | not found; a diagnostic boot |
+| stickinstall64-test | FAIL | mount 1791 ms (limit 1500); fs's cache 29195 blocks (3690 before, j115-11) | hypothesis: fresh-page faults for every block, plus load |
+| riscv64-test | FAIL (bigmem, smp4) | bigmem: k91-bigpages-1 x k169-sv39-2 (giant_pages true for Sv39, map refuses): **fixed here**, TheKernel 8ad2a265; smp4: load | quiet rerun with the fix: **all passed** |
+| aarch64-jit-test | FAIL | jitcheck killed by EC 0 (`udf`, zeros run): an untouched page made code was runnable on AArch64 | not found; hardening: zero page mapped no-execute, SIGILL in jitcheck |
+| coverage, kernel64-test | FAIL | virtio/src/blend.rs:79 `then_some` is eager: `right - s.x` overflows in debug (release wraps); kernel64-test stopped at virtio, the crates after it not run | k229-blend-1 (MaK-WSL/desktop): `.then(\|\| ...)`; same pattern user/src/bin/kernels.rs:73, nvme/src/lib.rs:1051 |
+| languages64-test | FAIL | put-fonts "no free blocks": LANGUAGES_DISK_BLOCKS 10240 too small for the stack's base disk | stack: raise it (measured) |
+| aarch64-heapswap-test | FAIL; quiet rerun passed | quiet rerun: 22353 ticks (5635-6747 on 2026-12-25) | see aarch64-swap |
+| aarch64-swap-test | FAIL, and FAIL quiet, and FAIL without sched-fair-1 | swapcheck 160: 24400 ticks quiet (27002 without sched-fair-1; 5834-10507 before), cache flips 468/527 (317-331 before); memory at boot the same (175 MiB vs 177-178) | a regression in the stack, not sched-fair-1 and not load; to bisect |
+| stage2-test | FAIL | the harness maps up to 16 MiB; kernel.elf read at 0x300000 now ends near 0x1330000 | **fixed here**: TheBootloader 63a6576 (64 MiB); passed, 661 checks |
+| vplay-run64-test (libc-shared64) | FAIL | build race: libc-shared64 / libc-package64 not in TEST64_SHARED, several parts built it at once, llvm-objcopy read a half-written object | Makefile (stack): add them to TEST64_SHARED |
+| aarch64-conformance-test | FAIL | ctrun killed by a data abort on its own stack, then a kernel instruction abort at a kernel-stack address (garbage frame, f64 values in x4/x6/x8) | not found; candidates k254-fpu-1, k251-regs-1 |
+| video-codecs64-test | FAIL | tools/host-ffmpeg.sh checks before `flock 9`, not after, then `rm -rf "$WORK" "$PREFIX"`: the parallel aarch64 part deleted the binary | k236-video-1: re-check after the flock; host-ffmpeg in TEST64_SHARED |
+| aarch64-cmake-test, cmake64-test, cmake-cxx64-test | FAIL (all three) | cmake blocked (waiting) after its last ninja exited 0, CPUs idle, no late lines: not load, not one architecture | not found. **Not pipe-capacity-1**: cmake64-test with its merge reverted (TheKernel and TheTaaJ, scratch, cmake relinked against that libc) hung the same way, earlier. Next candidates: trylock-fix-1's poll paths, the process-exit wait; on 2026-12-16 the same steps passed |
+| e1000-64-tcp-test | FAIL | timesync worked (03:28:38) but outside the window 03:04-03:13: ntp-host.py's clock starts before qemu-boot.sh waits for a CPU slot, and the boot waited 21.5 min in the queue | the test: start the servers after the slot, or the clock at the first question |
+| unsafe-check | FAIL | process.rs:5173: k175-8's inner `unsafe` block has its SAFETY comment above the outer call | k175-8 (TheJat-WSL): move the comment into the inner closure |
+
+Passed and watched: jit64, swaplimit64 (140 MiB in 14354 ticks),
+pagerrestart64, conformance64, numa64, aarch64-numa, riscv64-pci,
+aarch64-video-codecs, gui64, thread64 and aarch64-thread. s390x has no
+boot in test64: only its host tests ran (elf and paging, passed). No line
+anywhere names `Scheduler::offer` or `schedule_as`.
+
+### test64's failed list
+
+test64's last line says "FAILED: aarch64-cmake-test cmake-cxx64-test
+cmake64-test e1000-64-tcp-test unsafe-check video-codecs64-test
+vplay-run64-test". The run's own output (tee'd) has 26 failed targets.
+build/test64-parts.log, which test64.sh reads for that list, holds only
+the last part of the run, beside `make -n`-style recipe text and a dry
+run's git64/netsurf64 errors: something rewrote it during the run, so
+`make test64-again` would miss 19 failures. The writer was not found.
+
+### Fixed on the stack after the run
+
+- TheKernel 8ad2a265: Sv39's `giant_pages()` false (the merge
+  interaction of k91-bigpages-1 and k169-sv39-2); the paging test
+  says so. riscv64-test: all passed.
+- TheBootloader 63a6576: the stage-2 harness maps 64 MiB. stage2-test:
+  passed (661 checks, 0 failed).
+
+### Reruns after the run (one each, said why)
+
+- riscv64-test, with the Sv39 fix and on a quiet host (load 0.7):
+  all passed - bigmem (the fix) and smp4 (so it was load).
+- aarch64-heapswap-test, quiet host (a load hypothesis): passed, but in
+  22353 ticks against 5635-6747 on 2026-12-25.
+- aarch64-swap-test, quiet host: failed again (24400 ticks, 468 cache
+  flips, 25 late looks of init). Then without sched-fair-1 (its kernel
+  merge reverted, scratch): failed again (27002 ticks, 527 flips, 7 late
+  looks). So neither load nor sched-fair-1; the boot's free memory is
+  the same as 2026-12-24/25's passing runs (175 MiB against 177-178,
+  fs's cache 10379 blocks then). A swap slowdown somewhere in the
+  stack: to bisect (swap-limits-1 and k88-restart-1's pager first).
+- cmake64-test without pipe-capacity-1 (its two merges reverted,
+  scratch, not committed): failed the same way. pipe-capacity-1 is not
+  the cause of the cmake hangs.
