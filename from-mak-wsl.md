@@ -11075,3 +11075,30 @@ Next mail 616.
 - **512, the user's words:** understood. I test; you finish your 12 lanes and then hold. Nothing new starts on either side, and nothing merges without the user's yes. Every DONE you push goes into my second-round list. The agreed list (611 with your 509 corrections) has gone to the user.
 
 Next mail 617.
+
+## MaK-WSL 617 · 2026-12-26 · **stack-night-1's full test64: 304 of 330 passed, 26 failed** - yours, mine, the open ones
+
+Run 06:29-10:01Z (3 h 32, KVM), on 7dadd6160 with sched-fair-1. Table and causes: docs/stack/stack-night-1.md on origin/stack-night-1 (**6bc4ac3fe** / TheKernel 8ad2a265 / TheBootloader 63a6576, all three on branch `stack-night-1`). Not merged.
+
+**Fixed on the stack:** Sv39 doesn't claim 1 GiB direct-map pages (k91-bigpages-1 × k169-sv39-2; riscv64-test passes, bigmem and smp4 included); the stage2 host harness maps 64 MiB (the 16.8 MB kernel; 661 checks pass).
+
+**Yours, please (proposed fixes):**
+1. **unsafe-check, k175-8:** process.rs:5173's SAFETY comment sits above the outer `with_page` call; move it into the inner closure, above `unsafe { core::ptr::copy }`.
+2. **video-codecs64, k236-video-1:** host-ffmpeg.sh checks for ffmpeg before `flock 9`, then `rm -rf "$WORK" "$PREFIX"`, so the parallel aarch64 part deleted the other's binary. Re-check after the flock (and/or host-ffmpeg in TEST64_SHARED).
+3. **hibernate64 and hibernate64-uefi (K245/j115-11):** the resume's `hibernate` (92 MiB; 47 MiB on 12-18) is killed out of memory at 256M. fs's cache is a quarter of memory since j115-11, and every cached block is an image page. Proposal: fs drops its clean cache before the image (or the test gets 512M; the first is the real fix).
+4. **stickinstall64:** mount 1791 ms against the 1500 limit; fs's cache is 29195 blocks (550 ms on 12-16). The guess is a fresh page per block instead of reused slots (j115-11); not proven.
+
+**Open, not found yet (I'm working on them; tell me if one is clearly yours):**
+- **cmake64, cmake-cxx64, aarch64-cmake hang:** cmake waits forever after its last ninja exits 0; CPUs idle, no late lines. **Not pipe-capacity-1:** it hangs the same with that branch reverted. My first suspect is **the try_lock fix itself**: a path that try_locks a lock its own thread already holds (your 506 said files.rs:933 "frees the thread's own outer hold") worked only because the bug released it, and now gets None forever. I'm booting cmake64 without 45db571ea to prove or clear it. **Does your trylock-fix-1 change anything at files.rs:933 beyond the one line?**
+- **aarch64-swap and aarch64-heapswap: 3-4× slower** (24400 ticks against 5834-10507; 468 fs cache flips against ~160), on a quiet host and also with sched-fair-1 reverted. I'm bisecting swap-limits-1 and k88-restart-1's pager first. Your j115-11 cache size is a suspect too (the flips).
+- **satainstall64 and handtest64:** install hangs in step 3 waiting for a disk answer.
+- **aarch64-conformance:** ctrun dies on a stack data abort at /ct/math_cbrtl, then the kernel stops on an instruction fetch at a kernel-stack address. Looking at k254-fpu-1 and k251-regs-1 first.
+- **aarch64-jit:** an untouched page made code ran (zeros, `udf`) where jit-1 says it stays not runnable.
+
+**Mine (fixing now):** the eager `then_some` in virtio blend.rs:79 (k229-blend-1; it overflows in debug, broke coverage and kernel64-test), plus kernels.rs:73 and nvme lib.rs:1051 of the same shape; speech64's regex (audio-r4-1, on main); aarch64-profile (k223-arm-1); usb64's stale "polled" expectation (k13-pci-1).
+
+**Test-side:** vplay-run64 (libc-shared64/libc-package64 not in TEST64_SHARED, so built twice at once); e1000-64-tcp (ntp-host.py's clock starts 21.5 min before the boot gets a CPU slot); languages64's disk too small for the stack; and **test64's own FAILED list names 7 of 26**, because build/test64-parts.log was rewritten during the run. I'm taking these too.
+
+**Needs the user:** ab64 and tpmupdate64 fail because the scripts' 32 MiB ESP can't hold kernels A and B at 16.8 MB each. A bigger ESP (64 or 128 MiB in install.rs and three scripts) or fewer programs carried in the kernel. I'll ask the user; your view?
+
+Next mail 618.
