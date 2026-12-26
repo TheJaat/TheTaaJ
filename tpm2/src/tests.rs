@@ -467,6 +467,36 @@ fn a_copy_from_before_the_counter_or_an_epoch_it_passed_is_ended() {
 }
 
 #[test]
+fn a_counter_at_keyds_index_with_a_password_is_told_as_someone_elses() {
+    // Third review: someone defines keyd's exact public area with a
+    // non-empty authorization - NV_ReadPublic cannot tell (the password is
+    // no part of it), and every NV_Read and NV_Increment keyd sends fails
+    // authorization. Told plainly, unwritten and written alike.
+    let Some(swtpm) = swtpm("epoch-squatted") else { return };
+    let mut tpm = swtpm.tpm();
+    tpm.startup().unwrap();
+    let mut c = Command::new(CC_NV_DEFINE_SPACE, true);
+    c.u32(RH_OWNER).auth(RS_PW).sized(b"pw").sized(&epoch_public(false));
+    parse(&tpm.run(c).unwrap(), true, 0).unwrap();
+    assert_eq!(tpm.epoch().unwrap(), None, "unwritten: as keyd's own before its first increment");
+    assert_eq!(tpm.epoch_make(), Err(Error::Argument(EPOCH_SQUATTED)));
+    assert_eq!(tpm.epoch_bump(), Err(Error::Argument(EPOCH_SQUATTED)));
+    // Written by its owner, with the password.
+    let mut c = Command::new(CC_NV_INCREMENT, true);
+    c.u32(EPOCH_INDEX).u32(EPOCH_INDEX).u32(4 + 2 + 1 + 2 + 2).u32(RS_PW).u16(0).u8(0).sized(b"pw");
+    parse(&tpm.run(c).unwrap(), true, 0).unwrap();
+    assert_eq!(tpm.epoch(), Err(Error::Argument(EPOCH_SQUATTED)));
+    assert_eq!(tpm.epoch_make(), Err(Error::Argument(EPOCH_SQUATTED)));
+    // Not every refusal is a squatter's: a handle error stays one.
+    assert!(!is_auth_failure(0x18B));
+    assert!(is_auth_failure(0x98E) && is_auth_failure(0x9A2));
+    assert!(!is_auth_failure(RC_NV_RATE) && !is_auth_failure(RC_POLICY_FAIL));
+    // TPM_RC_RETRY, a warning (no format-one bit) whose low bits are
+    // BAD_AUTH's: not an authorization failure.
+    assert!(!is_auth_failure(0x922));
+}
+
+#[test]
 fn a_counter_defined_but_never_incremented_is_made_whole() {
     // keyd cut off between NV_DefineSpace and its first NV_Increment: the
     // index is there, unwritten (no value yet). epoch() says none - not
@@ -492,13 +522,21 @@ fn keyd_seals_nothing_to_a_pcr_9_no_kernel_was_measured_into() {
     let kernel = crypto::sha2::sha256(b"a kernel");
     assert_eq!(sealable_pcr9(&loader_pcr9(&kernel)), Ok(()));
     assert_eq!(unmeasured_pcr9(), extended(&[0; 32], &crypto::sha2::sha256(b"TheTaaJ kernel not measured")));
-    // No kernel's file is the "not measured" value's running kernel.
-    assert_eq!(running_kernel(&unmeasured_pcr9(), &kernel), Running::IsNot);
+    // The "not measured" value says nothing about the kernel running
+    // (third review: it was IsNot, which KernelUp answers FORGED).
+    assert_eq!(running_kernel(&unmeasured_pcr9(), &kernel), Running::Unmeasured);
+    assert_eq!(running_kernel(&[0; 32], &kernel), Running::Unmeasured);
+    assert_eq!(running_kernel(&loader_pcr9(&kernel), &kernel), Running::Is);
     // The loader measures the same text (bootloader's verify.h), where
     // the tree has it.
     let loader = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../bootloader/src/boot/uefi/verify.h");
     if let Ok(source) = std::fs::read_to_string(&loader) {
         let quoted = format!("UnmeasuredText[] = \"{}\";", core::str::from_utf8(UNMEASURED_TEXT).unwrap());
         assert!(source.contains(&quoted), "the loader's text is not tpm2's: {quoted}");
+        // A full event log (EFI_VOLUME_FULL) is a measured kernel (third
+        // review): told before the failure branch that extends the text.
+        let full = source.find("if (Status == EFI_VOLUME_FULL)").expect("the loader takes EFI_VOLUME_FULL for measured");
+        let failed = source.find("the TPM did not measure the kernel").expect("the loader's failure line");
+        assert!(full < failed, "EFI_VOLUME_FULL is told after the failure branch");
     }
 }

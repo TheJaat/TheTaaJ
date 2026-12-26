@@ -117,6 +117,13 @@ pub const RC_INITIALIZE: u32 = 0x100;
 /// The policy session's digest is not the object's policy (a format-1
 /// code: TPM_RC_POLICY_FAIL, 0x09D, for the first session).
 pub const RC_POLICY_FAIL: u32 = 0x99D;
+/// TPM_RC_NV_RATE (a warning, RC_WARN + 0x020): the TPM is rate-limiting
+/// NV writes - asked again a little later, it answers (third review).
+pub const RC_NV_RATE: u32 = 0x920;
+/// What `epoch` and `epoch_bump` say when keyd's counter's index answers
+/// only another authorization (third review): someone defined the same
+/// public area with a password - a permanent no-seal, told as such.
+pub const EPOCH_SQUATTED: &str = "the TPM's epoch counter at 0x01807A4A belongs to someone else: clear the TPM to use sealing";
 
 /// The most a sealed secret may be (a keyed-hash object's data, as TPMs
 /// commonly allow: MAX_SYM_DATA).
@@ -268,6 +275,23 @@ fn parse(response: &[u8], sessions: bool, handles: usize) -> Result<(Vec<u32>, R
 /// what NV_ReadPublic answers for an index not defined.
 fn is_handle_error(code: u32) -> bool {
     code & 0x80 != 0 && code & 0x3F == 0x0B
+}
+
+/// Whether a response code is a failed authorization (format one, Part
+/// 2, 6.6): TPM_RC_AUTH_FAIL (0x0E) or TPM_RC_BAD_AUTH (0x22, an index
+/// with no dictionary-attack lockout), for whichever session.
+fn is_auth_failure(code: u32) -> bool {
+    code & 0x80 != 0 && matches!(code & 0x3F, 0x0E | 0x22)
+}
+
+/// A response of the epoch index's own commands, a failed authorization
+/// told as the index squatted (`EPOCH_SQUATTED`).
+fn epoch_answer(response: &[u8]) -> Result<Response<'_>, Error> {
+    match parse(response, true, 0) {
+        Ok((_, r)) => Ok(r),
+        Err(Error::Tpm(code)) if is_auth_failure(code) => Err(Error::Argument(EPOCH_SQUATTED)),
+        Err(e) => Err(e),
+    }
 }
 
 /// PCRs as a TPML_PCR_SELECTION of SHA-256 PCRs (one bank).
@@ -422,9 +446,11 @@ pub enum Running {
     Is,
     /// PCR 9 is another kernel's: the slot named is not the one running.
     IsNot,
-    /// PCR 9 is zero: no loader measured this start (a BIOS boot), so
-    /// nothing can be told, and no copy is ever sealed for another
-    /// kernel's start (`next_kernel_pcr`).
+    /// PCR 9 is zero - no loader measured this start (a BIOS boot) - or
+    /// the loader's "not measured" value (third review: it was told as
+    /// IsNot, so `kernels good` refused a start whose measurement had
+    /// failed instead of saying nothing was checked): nothing can be
+    /// told, and no copy is ever sealed for another kernel's start.
     Unmeasured,
 }
 
@@ -434,7 +460,7 @@ pub enum Running {
 /// the slots live on is not authenticated: only PCR 9 says which bytes
 /// really run.
 pub fn running_kernel(now: &[u8; 32], kernel: &[u8; 32]) -> Running {
-    if *now == [0; 32] {
+    if sealable_pcr9(now).is_err() {
         Running::Unmeasured
     } else if sealed_for_kernel(now, kernel) {
         Running::Is
@@ -653,7 +679,7 @@ impl<T: Transport> Tpm<T> {
         let mut c = Command::new(CC_NV_READ, true);
         c.u32(EPOCH_INDEX).u32(EPOCH_INDEX).auth(RS_PW).u16(8).u16(0);
         let response = self.run(c)?;
-        let (_, mut r) = parse(&response, true, 0)?;
+        let mut r = epoch_answer(&response)?;
         let data = r.sized()?;
         Ok(Some(u64::from_be_bytes(data.try_into().map_err(|_| Error::Malformed)?)))
     }
@@ -686,7 +712,7 @@ impl<T: Transport> Tpm<T> {
     pub fn epoch_bump(&mut self) -> Result<u64, Error> {
         let mut c = Command::new(CC_NV_INCREMENT, true);
         c.u32(EPOCH_INDEX).u32(EPOCH_INDEX).auth(RS_PW);
-        parse(&self.run(c)?, true, 0)?;
+        epoch_answer(&self.run(c)?)?;
         self.epoch()?.ok_or(Error::Malformed)
     }
 

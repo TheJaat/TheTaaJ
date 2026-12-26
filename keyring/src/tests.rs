@@ -56,6 +56,14 @@ impl Storage for Disk {
         self.files.remove(path);
         Ok(())
     }
+    fn rename(&mut self, from: &str, to: &str) -> Result<(), Error> {
+        if self.refuse {
+            return Err(Error::Storage);
+        }
+        let bytes = self.files.remove(from).ok_or(Error::NoSuch)?;
+        self.files.insert(to.to_string(), bytes);
+        Ok(())
+    }
     fn list(&mut self, directory: &str) -> Result<Vec<String>, Error> {
         let prefix = std::format!("{directory}/");
         Ok(self.files.keys().filter_map(|path| path.strip_prefix(prefix.as_str())).filter(|name| !name.contains('/')).map(String::from).collect())
@@ -996,6 +1004,9 @@ impl Storage for KeysUnreadable<'_> {
     fn remove(&mut self, path: &str) -> Result<(), Error> {
         self.0.remove(path)
     }
+    fn rename(&mut self, from: &str, to: &str) -> Result<(), Error> {
+        self.0.rename(from, to)
+    }
     fn list(&mut self, directory: &str) -> Result<Vec<String>, Error> {
         self.0.list(directory)
     }
@@ -1478,4 +1489,159 @@ fn the_copies_are_settled_by_sealing_anew_and_only_while_unlocked() {
     assert_eq!(settle(false, true, false, false), Settle::Wait { forget_next: false });
     assert_eq!(settle(false, false, false, false), Settle::Wait { forget_next: false });
     assert_eq!(settle(true, false, true, false), Settle::Wait { forget_next: false });
+}
+
+/// The TPM epoch the ring's file records (j102-kernel-1, third review):
+/// none at first, read while locked, written by `record_epoch` - only
+/// while unlocked, for the system ring alone - and covered by the ring's
+/// check: changed in the file, the TPM's copy is FORGED. A version 2 ring
+/// becomes version 3 at the record; a version 1 one has no room; a new
+/// passphrase keeps what was recorded.
+#[test]
+fn the_rings_file_records_the_tpms_epoch_under_its_check() {
+    let mut disk = Disk::default();
+    let mut random = Counter(1201);
+    let mut ring = Ring::new();
+    assert_eq!(ring.recorded_epoch(&mut disk), Ok(0), "no file: nothing recorded");
+    ring.unlock::<Ours>(b"pass", &mut disk, &mut random).unwrap();
+    assert_eq!(ring.recorded_epoch(&mut disk), Ok(0));
+    ring.keep_tpm_copy::<Ours>(&key(0x41), &[0x3C; 300], &mut disk, &mut random).unwrap();
+    let copy = ring.tpm_copy(&mut disk).unwrap().unwrap();
+    assert_eq!(Ring::new().record_epoch::<Ours>(7, &mut disk, &mut random), Err(Error::Locked));
+    ring.record_epoch::<Ours>(7, &mut disk, &mut random).unwrap();
+    assert_eq!(disk.files[RING_FILE].len(), RING3_LENGTH);
+    assert_eq!(Ring::new().recorded_epoch(&mut disk), Ok(7), "read while locked");
+    Ring::new().unlock_by_tpm::<Ours>(&key(0x41), &copy, &mut disk).unwrap();
+    Ring::new().unlock::<Ours>(b"pass", &mut disk, &mut random).unwrap();
+    assert_eq!(ring.recorded_epoch(&mut disk), Ok(7), "a passphrase unlock keeps it");
+    // The same epoch again: nothing written.
+    let before = disk.files[RING_FILE].clone();
+    ring.record_epoch::<Ours>(7, &mut disk, &mut random).unwrap();
+    assert_eq!(disk.files[RING_FILE], before);
+    ring.record_epoch::<Ours>(9, &mut disk, &mut random).unwrap();
+    assert_eq!(ring.recorded_epoch(&mut disk), Ok(9));
+    // Lowered in the file (to let copies from before the counter back):
+    // the check no longer opens, the copy is refused.
+    let good = disk.files[RING_FILE].clone();
+    let mut lowered = good.clone();
+    let at = lowered.len() - 8;
+    lowered[at..].copy_from_slice(&0u64.to_be_bytes());
+    disk.files.insert(RING_FILE.to_string(), lowered);
+    assert_eq!(Ring::new().recorded_epoch(&mut disk), Ok(0));
+    assert_eq!(Ring::new().unlock_by_tpm::<Ours>(&key(0x41), &copy, &mut disk), Err(Error::Forged));
+    // Raised in the file, then a new passphrase: what the check does not
+    // cover is not believed - 0 is written, not the changed value.
+    let mut raised = good.clone();
+    raised[at..].copy_from_slice(&99u64.to_be_bytes());
+    disk.files.insert(RING_FILE.to_string(), raised);
+    ring.rewrap::<Ours>(b"pass", &mut disk, &mut random).unwrap();
+    assert_eq!(ring.recorded_epoch(&mut disk), Ok(0));
+    disk.files.insert(RING_FILE.to_string(), good);
+    // A new passphrase keeps it; the old one goes.
+    ring.rewrap::<Ours>(b"new pass", &mut disk, &mut random).unwrap();
+    assert_eq!(ring.recorded_epoch(&mut disk), Ok(9));
+    Ring::new().unlock_by_tpm::<Ours>(&key(0x41), &copy, &mut disk).unwrap();
+    // A version 2 ring: version 3 at the record.
+    as_version_2(&mut disk);
+    assert_eq!(ring.recorded_epoch(&mut disk), Ok(0));
+    ring.record_epoch::<Ours>(11, &mut disk, &mut random).unwrap();
+    assert_eq!((disk.files[RING_FILE][8], ring.recorded_epoch(&mut disk)), (3, Ok(11)));
+    Ring::new().unlock_by_tpm::<Ours>(&key(0x41), &copy, &mut disk).unwrap();
+    // A user's ring keeps no TPM copy, so records nothing.
+    let mut user = Ring::of_user(1000);
+    user.unlock::<Ours>(b"theirs", &mut disk, &mut random).unwrap();
+    assert_eq!(user.record_epoch::<Ours>(3, &mut disk, &mut random), Err(Error::WrongKind));
+    // A version 1 ring: no room.
+    let mut old = Disk::default();
+    version_1_ring(b"old pass", &mut old, &mut random);
+    let mut v1 = Ring::new();
+    v1.unlock::<Ours>(b"old pass", &mut old, &mut random).unwrap();
+    assert_eq!(v1.recorded_epoch(&mut old), Ok(0));
+    assert_eq!(v1.record_epoch::<Ours>(3, &mut old, &mut random), Err(Error::WrongKind));
+}
+
+/// Whether the TPM's counter stands where the ring recorded it (third
+/// review): nothing recorded, any counter or none; recorded, at it or
+/// above only.
+#[test]
+fn a_counter_gone_or_below_the_recorded_epoch_does_not_stand() {
+    assert!(counter_stands(0, None));
+    assert!(counter_stands(0, Some(0)));
+    assert!(counter_stands(0, Some(5)));
+    assert!(!counter_stands(5, None), "undefined by something else");
+    assert!(!counter_stands(5, Some(4)), "below: reset");
+    assert!(!counter_stands(5, Some(0)));
+    assert!(counter_stands(5, Some(5)));
+    assert!(counter_stands(5, Some(6)));
+    assert!(!counter_stands(u64::MAX, Some(u64::MAX - 1)));
+}
+
+/// The copies staged by a seal (third review): beside the copies in
+/// place, which stay until promoted; promoting renames each over its
+/// file, dropping removes them, forgetting the TPM's copy removes them
+/// too; a stage with no next copy removes a next copy staged before.
+#[test]
+fn staged_copies_take_the_old_ones_place_only_when_promoted() {
+    let mut disk = Disk::default();
+    let mut random = Counter(1301);
+    let mut ring = Ring::new();
+    ring.unlock::<Ours>(b"pass", &mut disk, &mut random).unwrap();
+    assert_eq!(ring.promote_staged(&mut disk), Ok(false), "nothing staged");
+    assert_eq!(ring.drop_staged(&mut disk), Ok(false));
+    ring.keep_tpm_copy::<Ours>(&key(0x51), &[0x51; 300], &mut disk, &mut random).unwrap();
+    ring.keep_tpm_next::<Ours>(&key(0x52), &[0x52; 300], &mut disk, &mut random).unwrap();
+    let (old, old_next) = (disk.files[TPM_FILE].clone(), disk.files[TPM_NEXT_FILE].clone());
+    ring.stage_tpm_copies::<Ours>((&key(0x53), &[0x53; 300]), Some((&key(0x54), &[0x54; 300])), &mut disk, &mut random).unwrap();
+    assert_eq!((&disk.files[TPM_FILE], &disk.files[TPM_NEXT_FILE]), (&old, &old_next), "the copies in place stay");
+    assert_eq!(Ring::new().tpm_staged(&mut disk).unwrap().unwrap().sealed, vec![0x53; 300], "read while locked");
+    let locked = Ring::new();
+    assert_eq!(locked.stage_tpm_copies::<Ours>((&key(1), &[1; 300]), None, &mut disk, &mut random), Err(Error::Locked));
+    assert_eq!(locked.promote_staged(&mut disk), Ok(true), "promoted while locked: only renames");
+    assert!(!disk.files.contains_key(TPM_STAGED_FILE) && !disk.files.contains_key(TPM_NEXT_STAGED_FILE));
+    assert_eq!(ring.tpm_copy(&mut disk).unwrap().unwrap().sealed, vec![0x53; 300]);
+    assert_eq!(ring.tpm_next(&mut disk).unwrap().unwrap().sealed, vec![0x54; 300]);
+    let first = ring.tpm_copy(&mut disk).unwrap().unwrap();
+    Ring::new().unlock_by_tpm::<Ours>(&key(0x53), &first, &mut disk).unwrap();
+    // A next copy staged, then a stage of the first alone: the stale next
+    // staged copy goes, and promoting leaves the next file in place.
+    ring.stage_tpm_copies::<Ours>((&key(0x55), &[0x55; 300]), Some((&key(0x56), &[0x56; 300])), &mut disk, &mut random).unwrap();
+    ring.stage_tpm_copies::<Ours>((&key(0x57), &[0x57; 300]), None, &mut disk, &mut random).unwrap();
+    assert!(!disk.files.contains_key(TPM_NEXT_STAGED_FILE));
+    ring.promote_staged(&mut disk).unwrap();
+    assert_eq!(ring.tpm_copy(&mut disk).unwrap().unwrap().sealed, vec![0x57; 300]);
+    assert_eq!(ring.tpm_next(&mut disk).unwrap().unwrap().sealed, vec![0x54; 300]);
+    // A crash between the renames: the next one renamed, the first still
+    // staged - promoting again finishes it; a next copy staged alone is
+    // what tpm_staged reads.
+    ring.stage_tpm_copies::<Ours>((&key(0x58), &[0x58; 300]), Some((&key(0x59), &[0x59; 300])), &mut disk, &mut random).unwrap();
+    disk.rename(TPM_NEXT_STAGED_FILE, TPM_NEXT_FILE).unwrap();
+    assert_eq!(ring.tpm_staged(&mut disk).unwrap().unwrap().sealed, vec![0x58; 300]);
+    ring.promote_staged(&mut disk).unwrap();
+    assert_eq!(ring.tpm_copy(&mut disk).unwrap().unwrap().sealed, vec![0x58; 300]);
+    assert_eq!(ring.tpm_next(&mut disk).unwrap().unwrap().sealed, vec![0x59; 300]);
+    let mut lone = Disk::default();
+    let mut other = Ring::new();
+    other.unlock::<Ours>(b"pass", &mut lone, &mut random).unwrap();
+    other.stage_tpm_copies::<Ours>((&key(0x5A), &[0x5A; 300]), Some((&key(0x5B), &[0x5B; 300])), &mut lone, &mut random).unwrap();
+    lone.files.remove(TPM_STAGED_FILE);
+    assert_eq!(other.tpm_staged(&mut lone).unwrap().unwrap().sealed, vec![0x5B; 300]);
+    // Dropped: the copies in place stay.
+    ring.stage_tpm_copies::<Ours>((&key(0x5C), &[0x5C; 300]), Some((&key(0x5D), &[0x5D; 300])), &mut disk, &mut random).unwrap();
+    assert_eq!(ring.drop_staged(&mut disk), Ok(true));
+    assert!(!disk.files.contains_key(TPM_STAGED_FILE) && !disk.files.contains_key(TPM_NEXT_STAGED_FILE));
+    assert_eq!(ring.tpm_copy(&mut disk).unwrap().unwrap().sealed, vec![0x58; 300]);
+    assert_eq!(ring.tpm_staged(&mut disk), Ok(None));
+    // Forgetting the TPM's copy forgets what is staged too.
+    ring.stage_tpm_copies::<Ours>((&key(0x5E), &[0x5E; 300]), None, &mut disk, &mut random).unwrap();
+    assert_eq!(ring.forget_tpm_copy(&mut disk), Ok(true));
+    assert!(!disk.files.contains_key(TPM_STAGED_FILE) && !disk.files.contains_key(TPM_FILE) && !disk.files.contains_key(TPM_NEXT_FILE));
+    // Only staged (the first seal cut off after its increment): forgotten.
+    ring.stage_tpm_copies::<Ours>((&key(0x5F), &[0x5F; 300]), None, &mut disk, &mut random).unwrap();
+    assert_eq!(ring.forget_tpm_copy(&mut disk), Ok(true));
+    assert!(!disk.files.contains_key(TPM_STAGED_FILE));
+    // A user's ring: none of it.
+    let user = Ring::of_user(1000);
+    assert_eq!(user.tpm_staged(&mut disk), Ok(None));
+    assert_eq!(user.promote_staged(&mut disk), Err(Error::WrongKind));
+    assert_eq!(user.drop_staged(&mut disk), Err(Error::WrongKind));
 }

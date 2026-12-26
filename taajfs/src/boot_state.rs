@@ -149,7 +149,10 @@ pub fn loader_slot(line: &str) -> Option<u8> {
 /// good whatever keyd could say - the A/B fact is the loader's. `unrun`
 /// goes only for its own slot, checked (or with no copy to check for).
 /// KernelSettle only after a check. Booted by name, or a try pending:
-/// keyd is not asked, and nothing changes.
+/// keyd is not asked, and nothing changes - not even settled (third
+/// review, which asked for it): the first copy would be sealed to a
+/// kernel the loader does not boot by default, and the next start, of
+/// the good kernel, would find its copy ended.
 pub fn after_check(start: Start, slot: u8, unrun: Option<u8>, checked: Checked) -> Then {
     if checked == Checked::NotRunning {
         return Then::Refuse;
