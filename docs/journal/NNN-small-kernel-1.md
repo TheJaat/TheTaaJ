@@ -26,7 +26,7 @@ Option 2 is built:
 - Each thread keeps its call frame while it is in a call (`debug::call_begins` and `call_ends` around the dispatch, in x86_64's `syscall.rs` and AArch64's `vectors.rs`). The frame is a pointer and the function that reads a `signal::Context` from it, through the frame type's `UserFrame`.
 - STOP now wakes every thread of the process, on the first stop only (`debug::wake_threads`).
 - A woken waiter asks `debug::park_due()`. The fast path is one atomic load: `ATTACHED`, the number of processes under a debugger, is 0 on a machine nobody debugs. If a stop is due, the waiter records `Stopped { reason: ASKED | IN_CALL, parked: true }`, wakes the debugger (CHANGED), and goes round its wait again (`debug::park_in_call`). The waits that do this are `sleep_until_ns`, `wait_any_until_ns`, and `wake_and_wait`. `wake_and_wait`'s held thread is let go first, as for an ended wait.
-- `kernel64::incall` holds the rules, host-tested. `parks`: the process must stay stopped by j57-4's `stays_stopped`, and the thread must be neither stepping nor already recorded. `after_sleep`: return, park, or sleep again; a sleep that a park interrupted goes on until its own time. `reported_after_park`: the thread reaching the return path while parked replaces its parked record and keeps the "reported" mark, so the debugger is not told twice.
+- `kernel64::incall` holds the rules, host-tested. `parks`: the process must stay stopped by j57-4's `stays_stopped`, and the thread must be neither stepping nor already recorded. `after_sleep`: return, park, or sleep again; a sleep that a park interrupted goes on until its own time. `reported_after_park`: the thread reaching the return path while parked replaces its parked record. At first it kept the "reported" mark, so the debugger was not told twice; after the review it is always told again, because the call's answer is now in the registers ("After the review", 3).
 - The debug operations on a parked record:
   - CONTINUE drops it, and the wait goes on.
   - STEP drops it and arms a step from its pc. The call finishes when its event comes, and the thread stops right after it ("a system call counts as one instruction").
@@ -95,6 +95,20 @@ The test, `aarch64-cpuoff-test.sh` (`make aarch64-cpuoff-test`):
 - **The load:** 40 pings in the background and 8 rounds of disk check, copy and count.
 - **The checks:** three rounds passed; at least three moves of the right kind for the machine (SPIs rerouted with v2m, ITS events moved with the ITS); NVMe's entry 1 raised on CPU 1; every disk check passed and every copy read back whole; every ping answered.
 
+## After the review
+
+An independent review of the branch found nothing certain. It asked for four changes before merge, made in new commits:
+
+1. **AMD's erratum 1386.** On family 17h (Zen 1 and Zen 2), XSAVES may fail to save the XMM state, and Linux clears XSAVES on every family-17h AMD CPU ("x86/cpu/amd: Disable XSAVES on AMD family 0x17", 2023). This is from memory: no Linux source or AMD revision guide was on this machine to check. `xstate::how` now skips XSAVES when `xsaves_erratum` holds: vendor AMD (CPUID 0) and family 0x17 (CPUID 1, with the extended family, as `energy::Cpuid::from_leaf1` reads it). It falls back to XSAVEOPT, then XSAVEC. Those parts have no supervisor state, so nothing is lost. Hygon's family 18h, also Zen 1, is not recognized as AMD here and keeps XSAVES (Not done). Host test: `no_xsaves_on_amd_family_17h` covers Zen 2 (XSAVEOPT), Zen 3 (XSAVES), Zen 2 without XSAVEOPT (XSAVEC), and an Intel CPU of "family 17h".
+2. **The XSAVES block's size is checked, not trusted.** `xstate::compacted_size` adds up the parts of XCR0 | IA32_XSS from their own sub-leaves 2..62: EAX is the size, and ECX bit 1 means the part starts on a 64-byte boundary. `xsaves_area` takes the larger of that and 0xD,1:EBX, rounded to 64. If EBX is 0 or smaller than the sum, it gives None. `enable_fpu` then does not use XSAVES and logs "[cpu] XSAVES not used: CPUID gives its block N bytes, its parts add up to M". Host test: `the_xsaves_size_adds_up` covers AVX (832), AVX-512 (2432), an aligned part after an odd end, the larger taken, and EBX 0 or short refused.
+3. **K262:**
+   - A parked stop replaced at the call's return is now always told again (`reported_after_park` is false). The debugger's copy of the registers is stale: the call's answer is now in them, and they are now writable. The ABI's IN_CALL doc says so.
+   - The ABI's STEP doc said a signal delivered meanwhile makes the step stop at the handler's first instruction. For a thread stopped in a call this was wrong: its step is already trapped, so the checkpoint on the call's way back stops it before any signal is delivered, and the handler runs once it is let go. The doc and the code's comment now say so. The sentence for other threads is the one from before this branch.
+   - GDB and LLDB register writes (`G`/`P` through debugserver) on a thread stopped in a call are refused: SET_REGISTERS returns InvalidArgument until the call returns.
+4. **IA32_XSS on the S3 wake.** A reset clears IA32_XSS. That is harmless while `SUPERVISOR` is 0, but once a supervisor part is on, XRSTORS of a block holding it would #GP. Writing it back is cheap, so it is done now. `suspend.rs` saves IA32_XSS before the sleep when the switch uses XSAVES (`context::uses_xsaves`), and `s3_wake` and `s3_ap_wake` write it back with `wrmsr` right after XCR0's `xsetbv`, before anything is loaded.
+
+Mutants of these changes, each applied alone: 10 in all, 9 caught. The erratum's condition gets three (AMD only, family only, never), and one more for the check left out of `how`. The size computation gets five: no alignment, part 2 skipped, the short-EBX refusal removed, the zero-EBX refusal removed, and no rounding or max. The last one is `reported_after_park` reverted. The survivor is the zero-EBX refusal removed, and it is equivalent: the sum is never below 576, so an EBX of 0 is always refused as short.
+
 ## Bugs
 
 1. **Mine: a detach counted parked threads as let go.** Evidence: the first debug64-test run with K262 failed, "debug ended, and the kernel did not detach the second forever". The test expects exactly two `"forever" detached: 1 stopped threads let go` lines, and the session that stopped `forever wait` inside its call printed a third. Cause: `clear` counted every record, parked ones included, but a parked thread is never held, so there is nothing to let go. Fix: `clear` drops parked records first and counts only real stops. Proof: debug64-test passed after the fix, and so did debugwait64-test, whose second session ends with `quit` on a parked thread.
@@ -108,6 +122,7 @@ The test, `aarch64-cpuoff-test.sh` (`make aarch64-cpuoff-test`):
 - **The switch's other costs (K254):** sched-9, -31, -32 and -34 measured the switch's path and cut what they found. No new cost was named, and nothing was taken on here.
 - **XSAVES measured where it can pay (K254):** a host with AVX-512, or with a supervisor part turned on, and more rounds on a quiet host for the handoff's lean.
 - **A K262 step that is not the whole call:** STEP on a thread parked in a call lets the call finish, however long it waits. Interrupting the call for the debugger (option 1 above) stays refused for the compound calls.
+- **Hygon (family 18h, Zen 1) and erratum 1386:** not recognized as AMD, so it keeps XSAVES. Whether Linux clears XSAVES there too was not checked offline.
 - **K223's other leftovers:** the SBSA watchdog booted, a GIC with two security states, KVM's steal time, and a KVM host with counters. They are hardware and firmware, not code here.
 
 ## The goals
@@ -138,6 +153,17 @@ Tests run (TheJat-WSL, KVM for x86_64, TCG for AArch64):
 - `make aarch64-cpuoff-test` passed on both machines after Bugs 2-4.
 - `make cpuoff64-test` passed (the PC's line unchanged).
 - `make quickboot64-test` passed.
+
+After the review's fixes, rerun:
+
+- `cargo test --lib` (kernel64, host): 1191 passed, 3 ignored.
+- The 10 mutants above.
+- `make vector64-test` passed: `by XSAVES (832 bytes)`; mixed (SSE) with 321 signals, mixed (AVX) with 299, every register kept. The host is not an AMD family 17h, so XSAVES stays on, and CPUID's sizes add up, so no "XSAVES not used" line.
+- `make TAAJ_CPU=host thread64-test` passed, `by XSAVES`.
+- `make debugwait64-test` passed: stopped at 0x583fec4885, the nap whole (892).
+- `make debug64-test` passed.
+- `make quickboot64-test` passed (2.190 s).
+- Not booted: the S3 path's IA32_XSS write-back. suspend tests were not run in this round, and with XSS 0 it writes what the reset left.
 
 To try it by hand:
 
