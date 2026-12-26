@@ -338,7 +338,7 @@ fn main() -> i64 {
     // The second controller's, where there is one: init closed the other
     // end where there is none.
     let second = taaj::startup_handle(4).filter(|&link| taaj::send(link, &out[..n], &[]).is_ok());
-    let mut keys = keys::Out::new("usbhid", keys_out, Some(pointer_out));
+    let mut keys = keys::Out::new("usbhid", abi::display::KEY_FROM_USB, keys_out, Some(pointer_out));
     // What a life before this one left held down is up (K285): its
     // keyboards' ups were lost with it (`Function::let_go` is for a
     // keyboard unplugged while this driver runs).
