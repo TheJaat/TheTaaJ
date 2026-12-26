@@ -2392,7 +2392,8 @@ fn main() -> i64 {
         }
     }
     if !gpu3d_served && gpu3d_in != 0 {
-        keeper.close_end("gpu3d.out", (gpu3d_out, gpu3d_in), 1);
+        // Its number is free now (k76-devmgr-2's review): not used again.
+        let _closed = keeper.close_end("gpu3d.out", (gpu3d_out, gpu3d_in), 1);
     }
     // The other disks' drivers (K12; several since K76), each started
     // once and not watched: only the installer uses them, by the names
