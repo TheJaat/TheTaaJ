@@ -67,7 +67,9 @@ use sclp::Port;
 /// RISC-V's `virt`; on MIPS64's Malta (K173, k173-4) the PC's COM1, ISA
 /// port 0x3f8, in the page of the ISA window the kernel hands over; on
 /// SPARC64's sun4u (k173-5) the EBus's 16550 at 0x3f8 of its 8 KiB page.
-#[cfg(not(any(target_arch = "mips64", target_arch = "sparc64")))]
+// Not on the 32-bit PC (I/O ports) nor s390x (the console's device
+// handle), where no registers are mapped (stack-night-1: unused there).
+#[cfg(not(any(target_arch = "mips64", target_arch = "sparc64", target_arch = "x86", target_arch = "s390x")))]
 const REGISTERS_AT: usize = 0;
 #[cfg(any(target_arch = "mips64", target_arch = "sparc64"))]
 const REGISTERS_AT: usize = 0x3F8;
