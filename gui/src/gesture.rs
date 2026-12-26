@@ -97,17 +97,20 @@ pub fn through_zoom(x: i32, y: i32, part: (i32, i32, u32, u32), view: (i32, i32)
     (view.0.saturating_add(x.saturating_sub(part.0) / zoom), view.1.saturating_add(y.saturating_sub(part.1) / zoom))
 }
 
-/// The zoom's view held still for one touch (the re-review of
+/// The zoom's view held still for touches (the re-reviews of
 /// small-display-1). The display's zoom follows the pointer, and a
 /// touch moves the pointer: mapped through a view that moved after each
 /// report, a tap's hover, press and release landed at three places (at
 /// 2x, 820, 1000 and 1140 for one finger at x 1000) - a click turned
-/// into a small drag. So the view's corner is taken once, when the
-/// touch's first report is mapped, and every report of the touch goes
-/// through it; the display draws the zoom from it too while it is held
-/// (`origin`). A pinch that changes the zoom takes it again for the
-/// new zoom (`map`, its zoom no longer the one held). Let go when the
-/// touch ends (`release`): the zoom then follows the pointer again.
+/// into a small drag. So the view's corner is taken once, when a
+/// touch's first report is mapped with none held, and every report goes
+/// through it; the display draws the zoom from it while it is held
+/// (`origin`). It stays held after the last lift - let go then, the
+/// picture slid to the tapped point - and the next touch maps through
+/// it, what is on the screen. The display lets it go (`release`) when
+/// another device moves the pointer, or the zoom or the monitors
+/// change; a pinch that changes the zoom then holds the new zoom's view,
+/// round the pinch (`hold`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Frozen {
     /// The view's corner and the zoom it was taken at.
@@ -152,7 +155,8 @@ impl Frozen {
         self.held = (zoom > 1).then_some((fresh.0, fresh.1, zoom));
     }
 
-    /// The touch has ended.
+    /// Let go: another device moved the pointer, or the zoom or the
+    /// monitors changed. The zoom follows the pointer again.
     pub fn release(&mut self) {
         self.held = None;
     }
@@ -229,9 +233,7 @@ impl Gestures {
     }
 
     /// Whether a touch is under way: a finger down since the last frame
-    /// with none. The display takes the zoom's view afresh for a touch
-    /// that begins (`Frozen`), so that one whose end never came (its
-    /// driver gone) leaves nothing held for the next.
+    /// with none.
     pub fn touching(&self) -> bool {
         self.state != State::Idle
     }

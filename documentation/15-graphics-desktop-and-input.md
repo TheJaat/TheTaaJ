@@ -2749,7 +2749,7 @@ A conductor's baton: the orchestra does not play the baton's position, but what 
   - a finger moved more than 12 pixels drags, the button down where it touched;
   - a finger held still 600 ms is a right click;
   - two fingers scroll, a wheel click each 40 pixels, the content following the fingers;
-  - two fingers apart or together pinch: a step of the display's zoom (1x to 3x, as `display zoom`) each 80 pixels their distance changes, round the point between them. A touch is a scroll or a pinch, whichever its two fingers do more of by the time either has gone a step (a pinch with a thumb held still is a pinch); a third finger changes nothing. While zoomed, a touch lands on what the magnified monitor shows under the finger, the view held still until the last finger lifts.
+  - two fingers apart or together pinch: a step of the display's zoom (1x to 3x, as `display zoom`) each 80 pixels their distance changes, round the point between them. A touch is a scroll or a pinch, whichever its two fingers do more of by the time either has gone a step (a pinch with a thumb held still is a pinch); a third finger changes nothing. While zoomed, a touch lands on what the magnified monitor shows under the finger, the view held still - after the lift too - until a mouse or mouse keys move the pointer or the zoom changes.
 
   The thresholds are one `Thresholds` value. They are in the desktop's pixels, which the screens' scale has already made (`gesture::on_desktop`), so they are the same under the finger on a 4K screen at scale 2 as on a full-HD one.
 - **No second pointer path:** the gestures make pointer reports, and the display takes them as it takes a mouse's. Drags, the window manager and the wheel work by touch with nothing added.

@@ -1959,6 +1959,9 @@ impl Server {
             };
             let (width, height) = self.screen.desktop();
             mouse.keys(x, y, buttons, width, height);
+            if (mouse.x, mouse.y) != self.pointer_at {
+                self.touch_view_release();
+            }
             if self.blanker.pointer(taaj::ticks()) == IdleInput::Wake {
                 self.pointer_at = (mouse.x, mouse.y);
                 self.wake();
@@ -3463,6 +3466,8 @@ impl Server {
         mouse.x = mouse.x.clamp(0, desk_width as i32 - 1);
         mouse.y = mouse.y.clamp(0, desk_height as i32 - 1);
         self.pointer_at = (mouse.x, mouse.y);
+        // Another desktop: a view held for touches is of the old one.
+        self.touch_view_release();
         for (id, (x, y)) in moves {
             let moved = self.desktop.place(id, x, y);
             self.apply(moved);
@@ -3836,6 +3841,9 @@ impl Server {
 
     fn set_zoom(&mut self, zoom: u32, mouse: &mut Mouse) {
         self.zoom = zoom.clamp(1, 3);
+        // A view held for touches was for the old zoom (a pinch holds the
+        // new one after this).
+        self.touch_view_release();
         self.keep_session();
         self.screen.hide_arrow(&mut mouse.arrow);
         let format = self.format;
@@ -3859,8 +3867,8 @@ impl Server {
         let (desk_width, desk_height) = self.screen.desktop();
         let zoom = self.zoom.max(1) as i32;
         let (width, height) = (m.desk_size().0 as i32 / zoom, m.desk_size().1 as i32 / zoom);
-        // Held still while a touch lasts (`touch_view`), else round the
-        // pointer.
+        // Held still from a touch until another device moves the pointer
+        // or the zoom changes (`touch_view`), else round the pointer.
         let (left, top) = match self.touch_view.origin(zoom) {
             Some(origin) => origin,
             None => {
@@ -7857,17 +7865,21 @@ impl Server {
             let (x, y) = gesture::on_monitor(contact.x, contact.y, part, ABSOLUTE_MAX);
             *finger = (contact.id, x, y);
         }
-        // A touch that begins takes the zoom's view afresh.
-        if !self.gestures.touching() {
-            self.touch_view.release();
-        }
         let mut reports = Reports::default();
         self.gestures.frame(now_ms(), &fingers[..touch.contacts().len()], &mut |p| reports.push(p));
+        // The view stays held after the last lift (the re-review): let
+        // go there, the zoom would slide to the tapped point. It is let
+        // go when another device moves the pointer or the zoom changes
+        // (`touch_view_release`), so the next touch maps through what is
+        // on the screen - also after a touch whose end never came.
         self.gestured(&reports, mouse, batch);
-        // The touch over: the zoom follows the pointer again.
-        if touch.contacts().is_empty() {
-            self.touch_view.release();
-        }
+    }
+
+    /// The zoom's view held for touches let go (`gesture::Frozen`): a
+    /// mouse or mouse keys moved the pointer, the zoom or the monitors
+    /// changed. The zoom follows the pointer again.
+    fn touch_view_release(&mut self) {
+        self.touch_view.release();
     }
 
     /// The touchscreen's monitor's part of the desktop (K232,
@@ -7983,9 +7995,8 @@ impl Server {
             if p.zoom != 0 {
                 let zoom = (self.zoom as i32).saturating_add(i32::from(p.zoom)).clamp(1, 3) as u32;
                 if zoom != self.zoom {
-                    // Let go first: the new zoom's view is taken round the
-                    // pinch, then held for the rest of the touch.
-                    self.touch_view.release();
+                    // set_zoom lets go: the new zoom's view is taken round
+                    // the pinch, then held.
                     self.set_zoom(zoom, mouse);
                     if let Some(view) = self.zoom_view() {
                         self.touch_view.hold((view.desk.x, view.desk.y), self.zoom as i32);
@@ -8007,10 +8018,17 @@ impl Server {
             // kept, so that the next report is told as from there).
             if self.blanker.pointer(taaj::ticks()) == IdleInput::Wake {
                 mouse.take(report, width, height);
+                if (mouse.x, mouse.y) != self.pointer_at {
+                    self.touch_view_release();
+                }
                 self.pointer_at = (mouse.x, mouse.y);
                 return self.wake();
             }
             mouse.take(report, width, height);
+            // A mouse that moved the pointer: the zoom follows it again.
+            if (mouse.x, mouse.y) != self.pointer_at {
+                self.touch_view_release();
+            }
             self.pointed(mouse, batch, report.wheel);
         }
         // A touchscreen's fingers (K232): what they mean is decided in
