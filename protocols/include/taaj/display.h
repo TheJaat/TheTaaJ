@@ -33,6 +33,7 @@
 #define DISPLAY_OP_DIRECTORY 25
 #define DISPLAY_OP_TOUCH 26
 #define DISPLAY_OP_CHOSEN 27
+#define DISPLAY_OP_SCALE 32
 
 /* The client's version of the protocol; the service answers with its own (a reply of a byte, 0, and its version as a u16), or closes the answer if it serves none older. Handles: answer. Its length, or 0 if it does not fit. */
 static inline size_t display_version_encode(unsigned char *out, size_t room, uint16_t version)
@@ -345,6 +346,19 @@ static inline size_t display_chosen_encode(unsigned char *out, size_t room, uint
     if (!taaj_put_u8(out, room, &at, status))
         return 0;
     if (!taaj_put_text(out, room, &at, name, name_length))
+        return 0;
+    return at;
+}
+
+/* A monitor's scale (K232, desktop-k232-1): `output` 0 to 3 (the GPU's scanout order; 0 the one monitor of any other screen), `scale` 1 to 3 chosen by hand or 0 automatic (the one its size calls for). The desktop is laid out again; each window that draws at its monitor's scale is told the new one. Handles: none. Its length, or 0 if it does not fit. */
+static inline size_t display_scale_encode(unsigned char *out, size_t room, uint8_t output, uint8_t scale)
+{
+    size_t at = 0;
+    if (!taaj_put_u8(out, room, &at, 32))
+        return 0;
+    if (!taaj_put_u8(out, room, &at, output))
+        return 0;
+    if (!taaj_put_u8(out, room, &at, scale))
         return 0;
     return at;
 }

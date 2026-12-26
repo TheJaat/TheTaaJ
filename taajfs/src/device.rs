@@ -122,6 +122,20 @@ pub trait BlockDevice {
         Ok(())
     }
 
+    /// `read_blocks`, each block then checked against its entry in
+    /// `checks` (one per block; 0: not checked, as a pointer of a volume
+    /// before version 8 says): the first block, by its place in the run,
+    /// whose bytes do not sum to its check - None if all do. A device
+    /// that keeps blocks (`Cache`) answers a block it saw match that
+    /// check, its bytes unchanged since, without summing it again
+    /// (j115-files-1: a file's data was summed on every read, ~2 us a block
+    /// from memory on TheTaaJ, where `read_checked_block` already spared
+    /// metadata that since j115-5).
+    fn read_checked_blocks(&mut self, first: u32, buffer: &mut [u8], checks: &[u32]) -> Result<Option<usize>, DeviceError> {
+        self.read_blocks(first, buffer)?;
+        Ok(first_mismatch(buffer, checks))
+    }
+
     /// `buffer` - a whole number of blocks - written as blocks `first`,
     /// `first + 1`, ... One block at a time unless a device can do
     /// better: a disk, in one request (J78).
@@ -260,6 +274,12 @@ pub trait BlockDevice {
     fn check_own_slots(&mut self) -> Option<crate::seal::SlotsReport> {
         None
     }
+}
+
+/// Of the blocks in `buffer`, the first whose bytes do not sum to its
+/// entry in `checks` (0: not checked) - `read_checked_blocks`' default.
+pub fn first_mismatch(buffer: &[u8], checks: &[u32]) -> Option<usize> {
+    buffer.chunks_exact(core::mem::size_of::<Block>()).zip(checks).position(|(block, &check)| check != 0 && block_check(block) != check)
 }
 
 /// What MemDevice leaves in a block it is told to discard: bytes no
@@ -458,6 +478,9 @@ impl<D: BlockDevice> BlockDevice for Look<D> {
     }
     fn read_checked_block(&mut self, number: u32, buffer: &mut Block, check: u32) -> Result<bool, DeviceError> {
         self.0.read_checked_block(number, buffer, check)
+    }
+    fn read_checked_blocks(&mut self, first: u32, buffer: &mut [u8], checks: &[u32]) -> Result<Option<usize>, DeviceError> {
+        self.0.read_checked_blocks(first, buffer, checks)
     }
     fn blocks(&mut self) -> Option<u32> {
         self.0.blocks()

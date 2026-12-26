@@ -2,6 +2,8 @@
 //!
 //! - `protocol`: what a program and the window server say to each other,
 //!   as bytes - opening a window, damage, keys, clicks, focus, closing.
+//! - `apps`: the panel menu's entries, from files (K275): the system's
+//!   own and each package's in /system/apps.
 //! - `calc`: the calculator's arithmetic (K121).
 //! - `canvas`: the drawing program's picture - a round brush along the
 //!   pointer's path, and a bounded undo history (paint-1, K236).
@@ -21,6 +23,8 @@
 //!   scroll bar, a form that moves the focus, a dialog.
 //! - `trusted`: the key that always reaches the system, and the screen
 //!   lock (K125).
+//! - `ui` (feature `c`): libtaajui, the toolkit for C programs
+//!   (taaj/ui.h, K275): widgets in a tree of checked handles.
 //! - `text`: text being edited - lines, a cursor, the view onto them,
 //!   and the keys that change them - for the editor.
 //!
@@ -33,13 +37,16 @@
 extern crate alloc;
 
 pub mod animation;
+pub mod apps;
 pub mod calc;
 pub mod canvas;
 pub mod chooser;
+pub mod compose;
 pub mod choosers;
 pub mod desktop;
 pub mod drag;
 pub mod escape;
+pub mod frames;
 pub mod gesture;
 pub mod glyphs;
 pub mod launcher;
@@ -53,6 +60,11 @@ pub mod text;
 pub mod theme;
 pub mod toolkit;
 pub mod trusted;
+// libtaajui's core and C names (K275, k275-capi-1): only with the `c`
+// feature, which only the taajui crate turns on - libc and the Rust
+// programs never carry its #[no_mangle] names.
+#[cfg(feature = "c")]
+pub mod ui;
 pub mod wallpaper;
 pub mod widgets;
 pub mod wm;

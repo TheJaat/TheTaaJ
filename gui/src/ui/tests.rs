@@ -1,0 +1,1394 @@
+//! libtaajui's C names driven from Rust, on windows in memory
+//! (k275-capi-1): every check the header promises - NULL, stale and
+//! wrong-kind handles, strings and buffers, ownership - and the widgets
+//! given keys, clicks and the wheel as the display gives them.
+
+use super::backend::RawEvent;
+use super::c::*;
+use super::*;
+use core::ffi::{c_char, c_int, c_void};
+use core::ptr::null_mut;
+use std::sync::atomic::{AtomicI32, AtomicUsize, Ordering::Relaxed};
+use std::sync::{Mutex, MutexGuard};
+
+/// The state is one per process: the tests take turns.
+static TURN: Mutex<()> = Mutex::new(());
+
+/// A test's app, destroyed at its end however it ends.
+struct Test {
+    app: *mut c_void,
+    _turn: MutexGuard<'static, ()>,
+}
+
+impl Drop for Test {
+    fn drop(&mut self) {
+        // A test that failed half way may leave the loop marked running.
+        let _ = with_global(|state| *state = None);
+    }
+}
+
+fn start() -> Test {
+    let turn = TURN.lock().unwrap_or_else(|e| e.into_inner());
+    let _ = with_global(|state| *state = None);
+    let app = unsafe { taaj_ui_app_new(c"test".as_ptr()) };
+    assert!(!app.is_null());
+    Test { app, _turn: turn }
+}
+
+fn s(text: &str) -> std::ffi::CString {
+    std::ffi::CString::new(text).unwrap()
+}
+
+/// The backend's window of a window handle.
+fn backend_id(window: *mut c_void) -> usize {
+    with(|state| match &state.object(Handle(window as u64))?.kind {
+        Kind::Window(data) => Ok(data.id),
+        _ => Err(Error::Kind),
+    })
+    .unwrap()
+}
+
+fn push(window: *mut c_void, event: RawEvent) {
+    let id = backend_id(window);
+    with(|state| {
+        state.backend.windows[id].events.push_back(event);
+        Ok(())
+    })
+    .unwrap();
+}
+
+fn pixel(window: *mut c_void, x: u32, y: u32) -> u32 {
+    let id = backend_id(window);
+    with(|state| {
+        let w = &state.backend.windows[id];
+        Ok(w.pixels[(y * w.width + x) as usize])
+    })
+    .unwrap()
+}
+
+/// Every event queued handled (and the window drawn).
+fn settle(app: *mut c_void) {
+    for _ in 0..200 {
+        if taaj_ui_app_iterate(app, 0) != 1 {
+            // One more, to draw what the last events changed.
+            taaj_ui_app_iterate(app, 0);
+            return;
+        }
+    }
+    panic!("the loop never settled");
+}
+
+fn click(window: *mut c_void, x: i32, y: i32) {
+    push(window, RawEvent::Pointer { x, y, buttons: 1 });
+    push(window, RawEvent::Pointer { x, y, buttons: 0 });
+}
+
+fn typed(window: *mut c_void, text: &str) {
+    push(window, RawEvent::Key(text.as_bytes().to_vec()));
+}
+
+fn rect(widget: *mut c_void) -> (i32, i32, u32, u32) {
+    let (mut x, mut y, mut w, mut h) = (0, 0, 0, 0);
+    assert_eq!(unsafe { taaj_ui_widget_get_rect(widget, &mut x, &mut y, &mut w, &mut h) }, 0);
+    (x, y, w, h)
+}
+
+fn centre(widget: *mut c_void) -> (i32, i32) {
+    let (x, y, w, h) = rect(widget);
+    (x + w as i32 / 2, y + h as i32 / 2)
+}
+
+/// What the handlers saw: (signal, index, checked, key, x, y, clicks).
+type Seen = Vec<(i32, i32, i32, u32, i32, i32, i32)>;
+
+extern "C" fn record(_widget: *mut c_void, event: *const CEvent, data: *mut c_void) {
+    let event = unsafe { &*event };
+    let seen = unsafe { &mut *(data as *mut Seen) };
+    seen.push((event.signal, event.index, event.checked, event.key, event.x, event.y, event.clicks));
+}
+
+fn window(app: *mut c_void, width: u32, height: u32) -> *mut c_void {
+    let w = unsafe { taaj_ui_window_new(app, c"w".as_ptr(), width, height) };
+    assert!(!w.is_null());
+    w
+}
+
+// ---- the checks ------------------------------------------------------------------
+
+#[test]
+fn the_event_is_laid_out_as_c_says() {
+    assert_eq!(core::mem::offset_of!(CEvent, signal), 0);
+    assert_eq!(core::mem::offset_of!(CEvent, index), 4);
+    assert_eq!(core::mem::offset_of!(CEvent, key), 24);
+    assert_eq!(core::mem::offset_of!(CEvent, width), 36);
+    assert_eq!(core::mem::offset_of!(CEvent, canvas), 48);
+    assert_eq!(core::mem::size_of::<CEvent>(), 56);
+    // 1.1 since k275-capi-2 (the clipboard: an addition).
+    assert_eq!(taaj_ui_version(), 1 << 16 | 1);
+}
+
+#[test]
+fn nulls_are_refused_everywhere() {
+    let t = start();
+    let n = null_mut();
+    let e = Error::Invalid.code();
+    unsafe {
+        assert_eq!(taaj_ui_app_run(n), e);
+        assert_eq!(taaj_ui_app_iterate(n, 0), e);
+        assert_eq!(taaj_ui_app_quit(n), e);
+        assert_eq!(taaj_ui_app_destroy(n), e);
+        assert_eq!(taaj_ui_signal_connect(n, 1, Some(record), n), e);
+        assert_eq!(taaj_ui_signal_disconnect(n, 1), e);
+        assert_eq!(taaj_ui_timer_add(n, 10, Some(stop_timer), n), e);
+        assert_eq!(taaj_ui_timer_remove(n, 1), e);
+        assert_eq!(taaj_ui_widget_destroy(n), e);
+        assert_eq!(taaj_ui_widget_set_size_request(n, 1, 1), e);
+        assert_eq!(taaj_ui_widget_grab_focus(n), e);
+        assert_eq!(taaj_ui_widget_has_focus(n), e);
+        assert_eq!(taaj_ui_widget_get_rect(n, n.cast(), n.cast(), n.cast(), n.cast()), e);
+        assert_eq!(taaj_ui_window_set_title(n, c"t".as_ptr()), e);
+        assert_eq!(taaj_ui_window_set_child(n, n), e);
+        assert_eq!(taaj_ui_box_add(n, n, 0), e);
+        assert_eq!(taaj_ui_scroll_set_child(n, n), e);
+        assert_eq!(taaj_ui_label_set_text(n, c"t".as_ptr()), e);
+        assert_eq!(taaj_ui_button_set_label(n, c"t".as_ptr()), e);
+        assert_eq!(taaj_ui_entry_set_text(n, c"t".as_ptr()), e);
+        assert_eq!(taaj_ui_entry_get_text(n, n.cast(), 0), e);
+        assert_eq!(taaj_ui_check_set(n, 1), e);
+        assert_eq!(taaj_ui_check_get(n), e);
+        assert_eq!(taaj_ui_list_append(n, c"t".as_ptr()), e);
+        assert_eq!(taaj_ui_list_set(n, 0, c"t".as_ptr()), e);
+        assert_eq!(taaj_ui_list_remove(n, 0), e);
+        assert_eq!(taaj_ui_list_clear(n), e);
+        assert_eq!(taaj_ui_list_count(n), e);
+        assert_eq!(taaj_ui_list_selected(n), e);
+        assert_eq!(taaj_ui_list_select(n, 0), e);
+        assert_eq!(taaj_ui_list_get(n, 0, n.cast(), 0), e);
+        assert_eq!(taaj_ui_text_set_text(n, c"t".as_ptr()), e);
+        assert_eq!(taaj_ui_text_get_text(n, n.cast(), 0), e);
+        assert_eq!(taaj_ui_drawing_queue_draw(n), e);
+        assert_eq!(taaj_ui_canvas_set_color(n, 0), e);
+        assert_eq!(taaj_ui_canvas_set_theme_color(n, 0), e);
+        assert_eq!(taaj_ui_canvas_fill_rect(n, 0, 0, 1, 1), e);
+        assert_eq!(taaj_ui_canvas_stroke_rect(n, 0, 0, 1, 1, 1), e);
+        assert_eq!(taaj_ui_canvas_line(n, 0, 0, 1, 1), e);
+        assert_eq!(taaj_ui_canvas_text(n, 0, 0, c"t".as_ptr()), e);
+        assert_eq!(taaj_ui_canvas_image(n, 0, 0, 1, 1, [0u8; 4].as_ptr(), 4), e);
+        // Makers with no app: NULL, and the reason kept.
+        assert!(taaj_ui_label_new(n, c"t".as_ptr()).is_null());
+        assert_eq!(taaj_ui_last_error(), e);
+        assert!(taaj_ui_window_new(n, c"t".as_ptr(), 10, 10).is_null());
+        assert!(taaj_ui_box_new(n, 1, 0, 0).is_null());
+        assert!(taaj_ui_drawing_new(n, 1, 1, 0).is_null());
+        // A NULL string where one is wanted.
+        assert!(taaj_ui_label_new(t.app, null_mut()).is_null());
+        assert_eq!(taaj_ui_last_error(), e);
+        let label = taaj_ui_label_new(t.app, c"x".as_ptr());
+        assert_eq!(taaj_ui_label_set_text(label, null_mut()), e);
+        assert_eq!(taaj_ui_signal_connect(label, Signal::Destroy as c_int, None, n), e);
+        assert_eq!(taaj_ui_timer_add(t.app, 10, None, n), e);
+        assert_eq!(taaj_ui_text_size(null_mut(), null_mut(), null_mut()), e);
+        // A NULL buffer with a size.
+        let entry = taaj_ui_entry_new(t.app, 10);
+        assert_eq!(taaj_ui_entry_get_text(entry, n.cast(), 5), e);
+    }
+}
+
+extern "C" fn stop_timer(_data: *mut c_void) -> c_int {
+    0
+}
+
+#[test]
+fn stale_handles_are_found_out() {
+    let t = start();
+    unsafe {
+        let label = taaj_ui_label_new(t.app, c"x".as_ptr());
+        assert_eq!(taaj_ui_widget_destroy(label), 0);
+        let stale = Error::Stale.code();
+        assert_eq!(taaj_ui_label_set_text(label, c"y".as_ptr()), stale);
+        assert_eq!(taaj_ui_widget_destroy(label), stale);
+        // Its place used again: the old handle still does not reach it.
+        let other = taaj_ui_label_new(t.app, c"z".as_ptr());
+        assert_ne!(other, label);
+        assert_eq!(taaj_ui_label_set_text(label, c"y".as_ptr()), stale);
+        assert_eq!(taaj_ui_label_set_text(other, c"y".as_ptr()), 0);
+        // Handles never made.
+        assert_eq!(taaj_ui_label_set_text(0x1234_0000_0001usize as *mut c_void, c"y".as_ptr()), stale);
+        assert_eq!(taaj_ui_label_set_text(0xFFFF_FFFFusize as *mut c_void, c"y".as_ptr()), stale);
+        // The app's handle is not a widget's, nor the other way.
+        assert_eq!(taaj_ui_label_set_text(t.app, c"y".as_ptr()), stale);
+        assert_eq!(taaj_ui_app_quit(other), stale);
+        // An app destroyed: its handles stay stale in the next app.
+        assert_eq!(taaj_ui_app_destroy(t.app), 0);
+        assert_eq!(taaj_ui_app_destroy(t.app), stale);
+        assert_eq!(taaj_ui_label_set_text(other, c"y".as_ptr()), stale);
+        let app = taaj_ui_app_new(c"again".as_ptr());
+        assert!(!app.is_null());
+        assert_ne!(app, t.app);
+        let fresh = taaj_ui_label_new(app, c"f".as_ptr());
+        assert_eq!(taaj_ui_label_set_text(other, c"y".as_ptr()), stale);
+        assert_eq!(taaj_ui_app_iterate(t.app, 0), stale);
+        assert_eq!(taaj_ui_label_set_text(fresh, c"y".as_ptr()), 0);
+        // A canvas outside its DRAW handler: drawing_areas_draw.
+    }
+}
+
+#[test]
+fn one_app_at_a_time() {
+    let _t = start();
+    unsafe {
+        assert!(taaj_ui_app_new(c"second".as_ptr()).is_null());
+        assert_eq!(taaj_ui_last_error(), Error::Busy.code());
+        assert!(taaj_ui_app_new(null_mut()).is_null());
+        assert_eq!(taaj_ui_last_error(), Error::Invalid.code());
+    }
+}
+
+#[test]
+fn kinds_are_checked() {
+    let t = start();
+    let k = Error::Kind.code();
+    unsafe {
+        let label = taaj_ui_label_new(t.app, c"x".as_ptr());
+        let button = taaj_ui_button_new(t.app, c"b".as_ptr());
+        let w = window(t.app, 100, 100);
+        assert_eq!(taaj_ui_button_set_label(label, c"y".as_ptr()), k);
+        assert_eq!(taaj_ui_label_set_text(button, c"y".as_ptr()), k);
+        assert_eq!(taaj_ui_list_append(button, c"y".as_ptr()), k);
+        assert_eq!(taaj_ui_list_count(label), k);
+        assert_eq!(taaj_ui_check_get(button), k);
+        assert_eq!(taaj_ui_entry_get_text(label, null_mut(), 0), k);
+        assert_eq!(taaj_ui_text_get_text(label, null_mut(), 0), k);
+        assert_eq!(taaj_ui_box_add(label, button, 0), k);
+        assert_eq!(taaj_ui_scroll_set_child(label, button), k);
+        assert_eq!(taaj_ui_window_set_child(label, button), k);
+        assert_eq!(taaj_ui_window_set_title(label, c"t".as_ptr()), k);
+        assert_eq!(taaj_ui_drawing_queue_draw(label), k);
+        assert_eq!(taaj_ui_canvas_fill_rect(label, 0, 0, 1, 1), k);
+        // Signals a kind never sends.
+        assert_eq!(taaj_ui_signal_connect(label, Signal::Clicked as c_int, Some(record), null_mut()), k);
+        assert_eq!(taaj_ui_signal_connect(button, Signal::Toggled as c_int, Some(record), null_mut()), k);
+        assert_eq!(taaj_ui_signal_connect(button, Signal::Close as c_int, Some(record), null_mut()), k);
+        assert_eq!(taaj_ui_signal_connect(button, 0, Some(record), null_mut()), Error::Invalid.code());
+        assert_eq!(taaj_ui_signal_connect(button, 14, Some(record), null_mut()), Error::Invalid.code());
+        // A window is no child; a label takes no focus.
+        let b = taaj_ui_box_new(t.app, 1, 0, 0);
+        assert_eq!(taaj_ui_box_add(b, w, 0), k);
+        assert_eq!(taaj_ui_widget_grab_focus(label), k);
+        assert_eq!(taaj_ui_widget_set_size_request(w, 1, 1), k);
+    }
+}
+
+#[test]
+fn strings_in_and_out() {
+    let t = start();
+    unsafe {
+        // Broken UTF-8 reads as U+FFFD.
+        let entry = taaj_ui_entry_new(t.app, 100);
+        assert_eq!(taaj_ui_entry_set_text(entry, c"a\xffb".as_ptr()), 0);
+        let mut out = [0 as c_char; 16];
+        assert_eq!(taaj_ui_entry_get_text(entry, out.as_mut_ptr(), out.len()), 5);
+        assert_eq!(std::ffi::CStr::from_ptr(out.as_ptr()).to_bytes(), "a\u{fffd}b".as_bytes());
+        // snprintf's way: the length; cut at a character's edge, ended by 0.
+        assert_eq!(taaj_ui_entry_get_text(entry, null_mut(), 0), 5);
+        let mut small = [0x55 as c_char; 4];
+        assert_eq!(taaj_ui_entry_get_text(entry, small.as_mut_ptr(), 4), 5);
+        // "a" and not half of U+FFFD's three bytes.
+        assert_eq!(small[0] as u8, b'a');
+        assert_eq!(small[1], 0);
+        assert_eq!(small[2] as u8, 0x55, "nothing written past the 0");
+        let mut one = [0x55 as c_char; 1];
+        assert_eq!(taaj_ui_entry_get_text(entry, one.as_mut_ptr(), 1), 5);
+        assert_eq!(one[0], 0);
+        // A string with no 0 within TEXT_MAX: refused, nothing read past.
+        let long = vec![b'x'; TEXT_MAX + 1];
+        assert_eq!(taaj_ui_entry_set_text(entry, long.as_ptr().cast()), Error::Range.code());
+        let mut fits = vec![b'x'; TEXT_MAX];
+        fits.push(0);
+        assert_eq!(taaj_ui_label_set_text(taaj_ui_label_new(t.app, c"".as_ptr()), fits.as_ptr().cast()), 0);
+        // An entry keeps at most its max characters.
+        let short = taaj_ui_entry_new(t.app, 3);
+        taaj_ui_entry_set_text(short, c"abcdef".as_ptr());
+        assert_eq!(taaj_ui_entry_get_text(short, null_mut(), 0), 3);
+        assert!(taaj_ui_entry_new(t.app, 0).is_null());
+        assert!(taaj_ui_entry_new(t.app, TEXT_MAX as u32 + 1).is_null());
+        let (mut w, mut h) = (0u32, 0u32);
+        assert_eq!(taaj_ui_text_size(c"abc".as_ptr(), &mut w, &mut h), 0);
+        assert_eq!((w, h), (3 * CELL_WIDTH, text_height()));
+        assert!(std::ffi::CStr::from_ptr(taaj_ui_strerror(-2)).to_str().unwrap().contains("destroyed"));
+        assert!(std::ffi::CStr::from_ptr(taaj_ui_strerror(99)).to_str().unwrap().contains("not an error"));
+    }
+}
+
+#[test]
+fn containers_own_what_is_put_in_them() {
+    let t = start();
+    let mut destroyed: Seen = Vec::new();
+    let data = &mut destroyed as *mut Seen as *mut c_void;
+    unsafe {
+        let outer = taaj_ui_box_new(t.app, 1, 4, 0);
+        let inner = taaj_ui_box_new(t.app, 0, 4, 0);
+        let a = taaj_ui_label_new(t.app, c"a".as_ptr());
+        let b = taaj_ui_button_new(t.app, c"b".as_ptr());
+        for widget in [outer, inner, a, b] {
+            assert!(taaj_ui_signal_connect(widget, Signal::Destroy as c_int, Some(record), data) > 0);
+        }
+        assert_eq!(taaj_ui_box_add(inner, a, 0), 0);
+        assert_eq!(taaj_ui_box_add(inner, b, 1), 0);
+        assert_eq!(taaj_ui_box_add(outer, inner, 1), 0);
+        // In one container only; never in itself or in what it holds.
+        assert_eq!(taaj_ui_box_add(outer, a, 0), Error::Busy.code());
+        assert_eq!(taaj_ui_box_add(outer, outer, 0), Error::Invalid.code());
+        let loose = taaj_ui_box_new(t.app, 1, 0, 0);
+        assert_eq!(taaj_ui_box_add(loose, outer, 0), 0);
+        let top = taaj_ui_box_new(t.app, 1, 0, 0);
+        assert_eq!(taaj_ui_box_add(inner, loose, 0), Error::Invalid.code(), "a cycle");
+        assert_eq!(taaj_ui_box_add(top, top, 0), Error::Invalid.code());
+        // Destroying the outer box destroys everything in it, each
+        // DESTROY handler once, its handle already stale.
+        destroyed.clear();
+        assert_eq!(taaj_ui_widget_destroy(outer), 0);
+        assert_eq!(destroyed.len(), 4);
+        assert!(destroyed.iter().all(|seen| seen.0 == Signal::Destroy as i32));
+        for widget in [outer, inner, a, b] {
+            assert_eq!(taaj_ui_widget_set_size_request(widget, 1, 1), Error::Stale.code());
+        }
+        // Taken out of its container: `loose` is empty again and usable.
+        assert_eq!(taaj_ui_box_add(loose, taaj_ui_label_new(t.app, c"c".as_ptr()), 0), 0);
+        // A window's child replaced: the old one destroyed.
+        let w = window(t.app, 100, 50);
+        let first = taaj_ui_label_new(t.app, c"1".as_ptr());
+        let second = taaj_ui_label_new(t.app, c"2".as_ptr());
+        assert_eq!(taaj_ui_window_set_child(w, first), 0);
+        assert_eq!(taaj_ui_window_set_child(w, first), 0, "the same again is nothing");
+        assert_eq!(taaj_ui_window_set_child(w, second), 0);
+        assert_eq!(taaj_ui_label_set_text(first, c"x".as_ptr()), Error::Stale.code());
+        // The app destroyed: everything left goes, every DESTROY called.
+        let last = taaj_ui_label_new(t.app, c"l".as_ptr());
+        assert!(taaj_ui_signal_connect(last, Signal::Destroy as c_int, Some(record), data) > 0);
+        destroyed.clear();
+        assert_eq!(taaj_ui_app_destroy(t.app), 0);
+        assert_eq!(destroyed.len(), 1);
+        assert!(with(|_| Ok(())).is_err(), "no app left");
+    }
+}
+
+#[test]
+fn a_window_the_display_refuses() {
+    let t = start();
+    with(|state| {
+        state.backend.refuse = true;
+        Ok(())
+    })
+    .unwrap();
+    unsafe {
+        assert!(taaj_ui_window_new(t.app, c"w".as_ptr(), 100, 100).is_null());
+        assert_eq!(taaj_ui_last_error(), Error::NoWindow.code());
+        with(|state| {
+            state.backend.refuse = false;
+            Ok(())
+        })
+        .unwrap();
+        assert!(taaj_ui_window_new(t.app, c"w".as_ptr(), 0, 100).is_null());
+        assert_eq!(taaj_ui_last_error(), Error::Invalid.code());
+        assert!(taaj_ui_window_new(t.app, c"w".as_ptr(), 100, SIDE_MAX + 1).is_null());
+        for _ in 0..WINDOWS_MAX {
+            window(t.app, 10, 10);
+        }
+        assert!(taaj_ui_window_new(t.app, c"w".as_ptr(), 10, 10).is_null());
+        assert_eq!(taaj_ui_last_error(), Error::Range.code());
+    }
+}
+
+#[test]
+fn boxes_share_out_the_room() {
+    let t = start();
+    unsafe {
+        let w = window(t.app, 300, 200);
+        let column = taaj_ui_box_new(t.app, 1, 10, 5);
+        let top = taaj_ui_label_new(t.app, c"top".as_ptr());
+        let middle = taaj_ui_drawing_new(t.app, 50, 20, 0);
+        let bottom = taaj_ui_button_new(t.app, c"ok".as_ptr());
+        taaj_ui_box_add(column, top, 0);
+        taaj_ui_box_add(column, middle, 1);
+        taaj_ui_box_add(column, bottom, 0);
+        taaj_ui_window_set_child(w, column);
+        settle(t.app);
+        let line = text_height();
+        assert_eq!(rect(top), (5, 5, 290, line + 8));
+        assert_eq!(rect(bottom).3, line + 16);
+        // The drawing area takes what the others leave.
+        let (_, my, _, mh) = rect(middle);
+        assert_eq!(my, 5 + (line + 8) as i32 + 10);
+        assert_eq!(my + mh as i32 + 10, rect(bottom).1);
+        assert_eq!(rect(bottom).1 + rect(bottom).3 as i32, 195);
+        // A request makes a widget bigger, never smaller than its text.
+        assert_eq!(taaj_ui_widget_set_size_request(top, 0, 60), 0);
+        settle(t.app);
+        assert_eq!(rect(top).3, 60);
+        // A row: side by side.
+        let row = taaj_ui_box_new(t.app, 0, 0, 0);
+        let left = taaj_ui_button_new(t.app, c"L".as_ptr());
+        let right = taaj_ui_button_new(t.app, c"R".as_ptr());
+        taaj_ui_box_add(row, left, 1);
+        taaj_ui_box_add(row, right, 1);
+        taaj_ui_window_set_child(w, row);
+        settle(t.app);
+        assert_eq!(rect(left).2 + rect(right).2, 300);
+        assert_eq!(rect(right).0, rect(left).2 as i32);
+    }
+}
+
+#[test]
+fn a_button_clicked_calls_its_handler() {
+    let t = start();
+    let mut seen: Seen = Vec::new();
+    let data = &mut seen as *mut Seen as *mut c_void;
+    unsafe {
+        let w = window(t.app, 200, 100);
+        let column = taaj_ui_box_new(t.app, 1, 0, 0);
+        let button = taaj_ui_button_new(t.app, c"Press".as_ptr());
+        let other = taaj_ui_button_new(t.app, c"Other".as_ptr());
+        taaj_ui_box_add(column, button, 0);
+        taaj_ui_box_add(column, other, 0);
+        taaj_ui_window_set_child(w, column);
+        let id = taaj_ui_signal_connect(button, Signal::Clicked as c_int, Some(record), data);
+        assert!(id > 0);
+        settle(t.app);
+        let (x, y) = centre(button);
+        click(w, x, y);
+        settle(t.app);
+        assert_eq!(seen.len(), 1);
+        assert_eq!(seen[0].0, Signal::Clicked as i32);
+        // Pressed on it, let go elsewhere: no click.
+        let (ox, oy) = centre(other);
+        push(w, RawEvent::Pointer { x, y, buttons: 1 });
+        push(w, RawEvent::Pointer { x: ox, y: oy, buttons: 0 });
+        settle(t.app);
+        assert_eq!(seen.len(), 1);
+        // Enter with the focus (a press gave it): a click.
+        assert_eq!(taaj_ui_widget_has_focus(button), 1);
+        typed(w, "\r");
+        settle(t.app);
+        assert_eq!(seen.len(), 2);
+        // Disconnected: nothing.
+        assert_eq!(taaj_ui_signal_disconnect(button, id), 0);
+        assert_eq!(taaj_ui_signal_disconnect(button, id), Error::Invalid.code());
+        click(w, x, y);
+        settle(t.app);
+        assert_eq!(seen.len(), 2);
+    }
+}
+
+#[test]
+fn an_entry_typed_into() {
+    let t = start();
+    let mut seen: Seen = Vec::new();
+    let data = &mut seen as *mut Seen as *mut c_void;
+    unsafe {
+        let w = window(t.app, 200, 100);
+        let entry = taaj_ui_entry_new(t.app, 20);
+        taaj_ui_window_set_child(w, entry);
+        taaj_ui_signal_connect(entry, Signal::Changed as c_int, Some(record), data);
+        taaj_ui_signal_connect(entry, Signal::Activate as c_int, Some(record), data);
+        // The first widget taking the focus has it.
+        assert_eq!(taaj_ui_widget_has_focus(entry), 1);
+        typed(w, "héllo");
+        typed(w, "\x7f\r");
+        settle(t.app);
+        let signals: Vec<i32> = seen.iter().map(|s| s.0).collect();
+        assert_eq!(signals, [3, 3, 3, 3, 3, 3, 4]);
+        let mut out = [0 as c_char; 32];
+        taaj_ui_entry_get_text(entry, out.as_mut_ptr(), out.len());
+        assert_eq!(std::ffi::CStr::from_ptr(out.as_ptr()).to_str().unwrap(), "héll");
+    }
+}
+
+#[test]
+fn tab_moves_the_focus_and_space_toggles() {
+    let t = start();
+    let mut seen: Seen = Vec::new();
+    let data = &mut seen as *mut Seen as *mut c_void;
+    unsafe {
+        let w = window(t.app, 200, 150);
+        let column = taaj_ui_box_new(t.app, 1, 0, 0);
+        let entry = taaj_ui_entry_new(t.app, 20);
+        let label = taaj_ui_label_new(t.app, c"no focus".as_ptr());
+        let check = taaj_ui_check_new(t.app, c"Bold".as_ptr(), 0);
+        let button = taaj_ui_button_new(t.app, c"b".as_ptr());
+        for widget in [entry, label, check, button] {
+            taaj_ui_box_add(column, widget, 0);
+        }
+        taaj_ui_window_set_child(w, column);
+        taaj_ui_signal_connect(check, Signal::Toggled as c_int, Some(record), data);
+        typed(w, "\t");
+        settle(t.app);
+        assert_eq!(taaj_ui_widget_has_focus(check), 1, "the label passed over");
+        typed(w, " ");
+        settle(t.app);
+        assert_eq!(seen.last().map(|s| (s.0, s.2)), Some((2, 1)));
+        assert_eq!(taaj_ui_check_get(check), 1);
+        // Shift+Tab back.
+        push(w, RawEvent::KeyCode { code: 42, down: true, modifiers: crate::protocol::SHIFT });
+        typed(w, "\t");
+        push(w, RawEvent::KeyCode { code: 42, down: false, modifiers: 0 });
+        settle(t.app);
+        assert_eq!(taaj_ui_widget_has_focus(entry), 1);
+        // Round from the last to the first.
+        taaj_ui_widget_grab_focus(button);
+        typed(w, "\t");
+        settle(t.app);
+        assert_eq!(taaj_ui_widget_has_focus(entry), 1);
+        // A click on the check box toggles it; set says nothing.
+        let (x, y) = centre(check);
+        click(w, x, y);
+        settle(t.app);
+        assert_eq!(taaj_ui_check_get(check), 0);
+        assert_eq!(seen.len(), 2);
+        taaj_ui_check_set(check, 1);
+        settle(t.app);
+        assert_eq!(seen.len(), 2);
+        // A widget in no window takes no focus.
+        let loose = taaj_ui_button_new(t.app, c"loose".as_ptr());
+        assert_eq!(taaj_ui_widget_grab_focus(loose), Error::Invalid.code());
+        assert_eq!(taaj_ui_widget_has_focus(loose), 0);
+    }
+}
+
+#[test]
+fn a_list_of_rows() {
+    let t = start();
+    let mut seen: Seen = Vec::new();
+    let data = &mut seen as *mut Seen as *mut c_void;
+    unsafe {
+        let w = window(t.app, 200, 200);
+        let list = taaj_ui_list_new(t.app);
+        taaj_ui_window_set_child(w, list);
+        taaj_ui_signal_connect(list, Signal::Selected as c_int, Some(record), data);
+        taaj_ui_signal_connect(list, Signal::Activate as c_int, Some(record), data);
+        assert_eq!(taaj_ui_list_selected(list), -1);
+        for (n, row) in ["one", "two", "three"].iter().enumerate() {
+            assert_eq!(taaj_ui_list_append(list, s(row).as_ptr()), n as c_int);
+        }
+        assert_eq!(taaj_ui_list_count(list), 3);
+        assert_eq!(taaj_ui_list_select(list, 2), 0);
+        assert_eq!(taaj_ui_list_select(list, 3), Error::Range.code());
+        assert_eq!(taaj_ui_list_select(list, -1), Error::Range.code());
+        // Appending keeps the selection where it was.
+        taaj_ui_list_append(list, c"four".as_ptr());
+        assert_eq!(taaj_ui_list_selected(list), 2);
+        // Removing a row before it moves it with its row.
+        assert_eq!(taaj_ui_list_remove(list, 0), 0);
+        assert_eq!(taaj_ui_list_selected(list), 1);
+        let mut out = [0 as c_char; 16];
+        assert_eq!(taaj_ui_list_get(list, 1, out.as_mut_ptr(), 16), 5);
+        assert_eq!(std::ffi::CStr::from_ptr(out.as_ptr()).to_str().unwrap(), "three");
+        assert_eq!(taaj_ui_list_get(list, 3, out.as_mut_ptr(), 16), Error::Range.code());
+        assert_eq!(taaj_ui_list_set(list, 0, c"TWO".as_ptr()), 0);
+        assert_eq!(taaj_ui_list_set(list, 9, c"x".as_ptr()), Error::Range.code());
+        // Keys: Down selects, Enter activates.
+        assert!(seen.is_empty(), "the program's own changes say nothing");
+        taaj_ui_widget_grab_focus(list);
+        typed(w, "\x1b[B");
+        typed(w, "\r");
+        settle(t.app);
+        assert_eq!(seen.iter().map(|s| (s.0, s.1)).collect::<Vec<_>>(), [(5, 2), (4, 2)]);
+        // A click on a row selects it; on the selected one activates.
+        let (x, y, _, _) = rect(list);
+        click(w, x + 10, y + 5);
+        click(w, x + 10, y + 5);
+        settle(t.app);
+        assert_eq!(seen[2..].iter().map(|s| (s.0, s.1)).collect::<Vec<_>>(), [(5, 0), (4, 0)]);
+        // The last row removed: the selection on the new last.
+        taaj_ui_list_select(list, 2);
+        taaj_ui_list_remove(list, 2);
+        assert_eq!(taaj_ui_list_selected(list), 1);
+        assert_eq!(taaj_ui_list_clear(list), 0);
+        assert_eq!(taaj_ui_list_selected(list), -1);
+        assert_eq!(taaj_ui_list_remove(list, 0), Error::Range.code());
+    }
+}
+
+#[test]
+fn a_list_holds_at_most_items_max() {
+    let t = start();
+    unsafe {
+        let list = taaj_ui_list_new(t.app);
+        for _ in 0..ITEMS_MAX {
+            assert!(taaj_ui_list_append(list, c"r".as_ptr()) >= 0);
+        }
+        assert_eq!(taaj_ui_list_append(list, c"r".as_ptr()), Error::Range.code());
+        assert_eq!(taaj_ui_list_count(list), ITEMS_MAX as c_int);
+    }
+}
+
+#[test]
+fn a_text_view_edited() {
+    let t = start();
+    let mut seen: Seen = Vec::new();
+    let data = &mut seen as *mut Seen as *mut c_void;
+    unsafe {
+        let w = window(t.app, 300, 200);
+        let text = taaj_ui_text_new(t.app);
+        taaj_ui_window_set_child(w, text);
+        taaj_ui_signal_connect(text, Signal::Changed as c_int, Some(record), data);
+        assert_eq!(taaj_ui_text_set_text(text, c"first\r\nsecond".as_ptr()), 0);
+        assert!(seen.is_empty());
+        // At the start: type, a new line, then to the end of the text.
+        typed(w, "A\r");
+        typed(w, "\x1b[B\x1b[F!");
+        settle(t.app);
+        let mut out = [0 as c_char; 64];
+        let length = taaj_ui_text_get_text(text, out.as_mut_ptr(), out.len());
+        assert_eq!(std::ffi::CStr::from_ptr(out.as_ptr()).to_str().unwrap(), "A\nfirst\nsecond!");
+        assert_eq!(length, 15);
+        assert_eq!(seen.len(), 3);
+        // Backspace at a line's start joins it to the one before.
+        typed(w, "\x1b[H\x7f");
+        settle(t.app);
+        taaj_ui_text_get_text(text, out.as_mut_ptr(), out.len());
+        assert_eq!(std::ffi::CStr::from_ptr(out.as_ptr()).to_str().unwrap(), "A\nfirstsecond!");
+        // Keys it does not take go to the window's KEY handlers.
+        taaj_ui_signal_connect(w, Signal::Key as c_int, Some(record), data);
+        typed(w, "\x13"); // Ctrl+S
+        settle(t.app);
+        assert_eq!(seen.last().map(|s| (s.0, s.3)), Some((Signal::Key as i32, 's' as u32)));
+    }
+}
+
+#[test]
+fn text_view_keys() {
+    let mut view = TextView::new();
+    view.set_rect(Rect::new(0, 0, 200, 100));
+    view.set_text("ab\ncd");
+    assert_eq!(view.key(Key::End, false), (true, false));
+    assert_eq!(view.key(Key::Delete, false), (true, true));
+    assert_eq!(view.text(), "abcd");
+    view.key(Key::End, false);
+    assert_eq!(view.key(Key::Delete, false), (true, false), "nothing after the last line's end");
+    view.key(Key::Home, false);
+    view.key(Key::Enter, false);
+    assert_eq!((view.text().as_str(), view.cursor()), ("\nabcd", (1, 0)));
+    view.key(Key::Left, false);
+    assert_eq!(view.cursor(), (0, 0));
+    view.key(Key::Right, false);
+    view.key(Key::Right, false);
+    assert_eq!(view.cursor(), (1, 1));
+    assert_eq!(view.key(Key::Control(b's'), false), (false, false));
+    // Many lines: the view follows the cursor down, and the wheel moves it.
+    let lines: Vec<String> = (0..50).map(|n| n.to_string()).collect();
+    view.set_text(&lines.join("\n"));
+    view.key(Key::PageDown, false);
+    view.key(Key::PageDown, false);
+    assert!(view.top() > 0);
+    view.wheel(100);
+    assert_eq!(view.top(), 0);
+    view.wheel(-100);
+    assert!(view.top() > 40);
+    // At most TEXT_MAX characters.
+    view.set_text(&"x".repeat(TEXT_MAX + 10));
+    assert_eq!(view.text().len(), TEXT_MAX);
+    assert_eq!(view.key(Key::Char('y'), false), (true, false));
+}
+
+/// The DRAW handler's test: fills its area red, a white line, says what
+/// it saw - and keeps the canvas to try after.
+static LAST_CANVAS: AtomicUsize = AtomicUsize::new(0);
+
+extern "C" fn paint(_widget: *mut c_void, event: *const CEvent, data: *mut c_void) {
+    let event = unsafe { &*event };
+    let seen = unsafe { &mut *(data as *mut Seen) };
+    seen.push((event.signal, event.index, 0, 0, event.width as i32, event.height as i32, 0));
+    let canvas = event.canvas;
+    unsafe {
+        LAST_CANVAS.store(canvas as usize, Relaxed);
+        assert_eq!(taaj_ui_canvas_set_color(canvas, 0xFF0000), 0);
+        assert_eq!(taaj_ui_canvas_fill_rect(canvas, 0, 0, event.width, event.height), 0);
+        taaj_ui_canvas_set_color(canvas, 0xFFFFFF);
+        assert_eq!(taaj_ui_canvas_line(canvas, 0, 0, 9, 9), 0);
+        // Far off the area: clipped, never a crash.
+        assert_eq!(taaj_ui_canvas_line(canvas, i32::MIN, i32::MIN, i32::MAX, i32::MAX), 0);
+        assert_eq!(taaj_ui_canvas_fill_rect(canvas, i32::MAX, i32::MIN, u32::MAX, u32::MAX), 0);
+        assert_eq!(taaj_ui_canvas_stroke_rect(canvas, 20, 20, 10, 10, 0), Error::Invalid.code());
+        assert_eq!(taaj_ui_canvas_stroke_rect(canvas, 20, 20, 10, 10, 2), 0);
+        assert_eq!(taaj_ui_canvas_set_theme_color(canvas, 9), Error::Invalid.code());
+        assert_eq!(taaj_ui_canvas_set_theme_color(canvas, 1), 0);
+        assert!(taaj_ui_canvas_text(canvas, 30, 2, c"Hi".as_ptr()) > 0);
+        // A picture: one green pixel, opaque; one transparent.
+        let pixels: [u8; 8] = [0, 255, 0, 255, 0, 0, 255, 0];
+        assert_eq!(taaj_ui_canvas_image(canvas, 40, 40, 2, 1, pixels.as_ptr(), 8), 0);
+        assert_eq!(taaj_ui_canvas_image(canvas, 40, 40, 2, 1, pixels.as_ptr(), 7), Error::Invalid.code(), "stride under width * 4");
+        assert_eq!(taaj_ui_canvas_image(canvas, 40, 40, 2, 1, null_mut(), 8), Error::Invalid.code());
+        assert_eq!(taaj_ui_canvas_image(canvas, -100, -100, 2, 1, pixels.as_ptr(), 8), 0);
+    }
+}
+
+#[test]
+fn drawing_areas_draw() {
+    let t = start();
+    let mut seen: Seen = Vec::new();
+    let data = &mut seen as *mut Seen as *mut c_void;
+    unsafe {
+        let w = window(t.app, 100, 100);
+        let column = taaj_ui_box_new(t.app, 1, 0, 0);
+        let label = taaj_ui_label_new(t.app, c"x".as_ptr());
+        let area = taaj_ui_drawing_new(t.app, 60, 60, 1);
+        taaj_ui_box_add(column, label, 0);
+        taaj_ui_box_add(column, area, 1);
+        taaj_ui_window_set_child(w, column);
+        taaj_ui_signal_connect(area, Signal::Draw as c_int, Some(paint), data);
+        taaj_ui_signal_connect(area, Signal::Pointer as c_int, Some(record), data);
+        settle(t.app);
+        assert_eq!(seen.len(), 1);
+        let (ax, ay, aw, ah) = rect(area);
+        assert_eq!((seen[0].4, seen[0].5), (aw as i32, ah as i32));
+        let red = Format::XRGB8888.pixel(255, 0, 0);
+        let white = Format::XRGB8888.pixel(255, 255, 255);
+        assert_eq!(pixel(w, ax as u32 + 5, ay as u32 + 2), red);
+        assert_eq!(pixel(w, ax as u32 + 5, ay as u32 + 5), white, "the line's middle");
+        assert_eq!(pixel(w, ax as u32 + 40, ay as u32 + 40), Format::XRGB8888.pixel(0, 255, 0));
+        assert_eq!(pixel(w, ax as u32 + 41, ay as u32 + 40), red, "a transparent pixel leaves what was there");
+        assert_eq!(pixel(w, ax as u32 + 20, ay as u32 + 20), white, "the stroke");
+        assert_eq!(pixel(w, ax as u32 + 24, ay as u32 + 26), red, "inside the stroke (off the diagonal)");
+        // The canvas outside its handler: stale.
+        assert_eq!(taaj_ui_canvas_fill_rect(LAST_CANVAS.load(Relaxed) as *mut c_void, 0, 0, 1, 1), Error::Stale.code());
+        // Kept, not drawn again, until asked or resized.
+        settle(t.app);
+        assert_eq!(seen.len(), 1);
+        taaj_ui_drawing_queue_draw(area);
+        settle(t.app);
+        assert_eq!(seen.len(), 2);
+        push(w, RawEvent::Resize { width: 120, height: 130 });
+        settle(t.app);
+        assert_eq!(seen.len(), 3);
+        assert_eq!(rect(area).2, 120);
+        // The pointer, in the area's own place; a press gives it the focus.
+        push(w, RawEvent::Pointer { x: ax + 7, y: ay + 9, buttons: 1 });
+        push(w, RawEvent::Wheel { x: ax + 7, y: ay + 9, clicks: -2 });
+        settle(t.app);
+        let pointer: Vec<_> = seen.iter().filter(|s| s.0 == Signal::Pointer as i32).map(|s| (s.4, s.5, s.6)).collect();
+        assert_eq!(pointer, [(7, 9, 0), (7, 9, -2)]);
+        assert_eq!(taaj_ui_widget_has_focus(area), 1);
+        // A new theme: drawn again in it.
+        push(w, RawEvent::Contrast(true));
+        settle(t.app);
+        assert_eq!(seen.iter().filter(|s| s.0 == Signal::Draw as i32).count(), 4);
+    }
+}
+
+extern "C" fn destroy_own(widget: *mut c_void, _event: *const CEvent, _data: *mut c_void) {
+    assert_eq!(taaj_ui_widget_destroy(widget), 0);
+}
+
+#[test]
+fn a_drawing_area_destroyed_in_its_own_handler() {
+    let t = start();
+    let w = window(t.app, 50, 50);
+    let area = taaj_ui_drawing_new(t.app, 10, 10, 0);
+    taaj_ui_window_set_child(w, area);
+    taaj_ui_signal_connect(area, Signal::Draw as c_int, Some(destroy_own), null_mut());
+    settle(t.app);
+    assert_eq!(taaj_ui_drawing_queue_draw(area), Error::Stale.code());
+    assert_eq!(with(|state| Ok(state.objects.live())).unwrap(), 1, "the window alone: no canvas left behind");
+}
+
+/// A handler that calls back in: what may be called and what not.
+static REENTERED: [AtomicI32; 4] = [AtomicI32::new(0), AtomicI32::new(0), AtomicI32::new(0), AtomicI32::new(0)];
+
+extern "C" fn reenter(widget: *mut c_void, _event: *const CEvent, app: *mut c_void) {
+    unsafe {
+        REENTERED[0].store(taaj_ui_button_set_label(widget, c"Done".as_ptr()), Relaxed);
+        REENTERED[1].store(taaj_ui_app_iterate(app, 0), Relaxed);
+        REENTERED[2].store(taaj_ui_app_destroy(app), Relaxed);
+        REENTERED[3].store(taaj_ui_app_run(app), Relaxed);
+    }
+}
+
+#[test]
+fn handlers_may_call_in_but_not_run_the_loop() {
+    let t = start();
+    unsafe {
+        let w = window(t.app, 100, 50);
+        let button = taaj_ui_button_new(t.app, c"Go".as_ptr());
+        taaj_ui_window_set_child(w, button);
+        taaj_ui_signal_connect(button, Signal::Clicked as c_int, Some(reenter), t.app);
+        typed(w, " ");
+        settle(t.app);
+        assert_eq!(REENTERED.each_ref().map(|r| r.load(Relaxed)), [0, Error::Busy.code(), Error::Busy.code(), Error::Busy.code()]);
+        let label = with(|state| match &state.object(Handle(button as u64))?.kind {
+            Kind::Button(data) => Ok(data.label.clone()),
+            _ => Err(Error::Kind),
+        });
+        assert_eq!(label.unwrap(), "Done");
+    }
+}
+
+#[test]
+fn the_state_is_never_taken_twice() {
+    let t = start();
+    // As another thread would find it, mid-call.
+    let inner = with(|_| Ok(unsafe { taaj_ui_label_new(t.app, c"x".as_ptr()) } as usize));
+    assert_eq!(inner.unwrap(), 0);
+    assert_eq!(taaj_ui_last_error(), Error::Busy.code());
+}
+
+static TICKS: AtomicI32 = AtomicI32::new(0);
+
+extern "C" fn tick(data: *mut c_void) -> c_int {
+    let ticks = TICKS.fetch_add(1, Relaxed) + 1;
+    // Again until the third.
+    c_int::from(ticks < 3 && data.is_null())
+}
+
+#[test]
+fn timers_run_when_due() {
+    let t = start();
+    {
+        TICKS.store(0, Relaxed);
+        let _w = window(t.app, 10, 10);
+        assert_eq!(taaj_ui_timer_add(t.app, 0, Some(tick), null_mut()), Error::Invalid.code());
+        let id = taaj_ui_timer_add(t.app, 100, Some(tick), null_mut());
+        assert!(id > 0);
+        // The fake clock moves by each wait: the loop waits for the timer.
+        assert_eq!(taaj_ui_app_iterate(t.app, 50), 0);
+        assert_eq!(TICKS.load(Relaxed), 0, "never early");
+        assert_eq!(taaj_ui_app_iterate(t.app, -1), 1);
+        assert_eq!(TICKS.load(Relaxed), 1);
+        taaj_ui_app_iterate(t.app, -1);
+        taaj_ui_app_iterate(t.app, -1);
+        assert_eq!(TICKS.load(Relaxed), 3);
+        // It said stop: gone.
+        assert_eq!(taaj_ui_timer_remove(t.app, id), Error::Invalid.code());
+        let id = taaj_ui_timer_add(t.app, 10, Some(tick), core::ptr::dangling_mut());
+        assert_eq!(taaj_ui_timer_remove(t.app, id), 0);
+        taaj_ui_app_iterate(t.app, 50);
+        assert_eq!(TICKS.load(Relaxed), 3);
+        for _ in 0..TIMERS_MAX {
+            assert!(taaj_ui_timer_add(t.app, 1000, Some(tick), null_mut()) > 0);
+        }
+        assert_eq!(taaj_ui_timer_add(t.app, 1000, Some(tick), null_mut()), Error::Range.code());
+    }
+}
+
+extern "C" fn keep_open(_widget: *mut c_void, event: *const CEvent, data: *mut c_void) {
+    unsafe {
+        assert_eq!((*event).signal, Signal::Close as i32);
+        *(data as *mut c_int) += 1;
+    }
+}
+
+#[test]
+fn the_close_box() {
+    let t = start();
+    unsafe {
+        // With a handler: it decides (here, stays open).
+        let mut closes: c_int = 0;
+        let kept = window(t.app, 10, 10);
+        taaj_ui_signal_connect(kept, Signal::Close as c_int, Some(keep_open), &mut closes as *mut c_int as *mut c_void);
+        push(kept, RawEvent::Close);
+        settle(t.app);
+        assert_eq!(closes, 1);
+        assert_eq!(taaj_ui_window_set_title(kept, c"still".as_ptr()), 0);
+        // Without: destroyed, and run returns when none is left.
+        assert_eq!(taaj_ui_widget_destroy(kept), 0);
+        let w = window(t.app, 10, 10);
+        push(w, RawEvent::Close);
+        assert_eq!(taaj_ui_app_run(t.app), 0);
+        assert_eq!(taaj_ui_window_set_title(w, c"gone".as_ptr()), Error::Stale.code());
+        // The display gone: the window too.
+        let w = window(t.app, 10, 10);
+        let id = backend_id(w);
+        with(|state| {
+            state.backend.windows[id].gone = true;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(taaj_ui_app_run(t.app), 0);
+        assert_eq!(taaj_ui_window_set_title(w, c"gone".as_ptr()), Error::Stale.code());
+        // Quit: run returns with the window still there.
+        let w = window(t.app, 10, 10);
+        taaj_ui_app_quit(t.app);
+        assert_eq!(taaj_ui_app_run(t.app), 0);
+        assert_eq!(taaj_ui_window_set_title(w, c"here".as_ptr()), 0);
+    }
+}
+
+#[test]
+fn a_scroll_area_scrolls_its_content() {
+    let t = start();
+    let mut seen: Seen = Vec::new();
+    let data = &mut seen as *mut Seen as *mut c_void;
+    unsafe {
+        let w = window(t.app, 200, 100);
+        let area = taaj_ui_scroll_new(t.app);
+        let column = taaj_ui_box_new(t.app, 1, 0, 0);
+        let mut buttons = Vec::new();
+        for n in 0..10 {
+            let b = taaj_ui_button_new(t.app, s(&format!("b{n}")).as_ptr());
+            taaj_ui_box_add(column, b, 0);
+            buttons.push(b);
+        }
+        assert_eq!(taaj_ui_scroll_set_child(area, column), 0);
+        taaj_ui_window_set_child(w, area);
+        let last = buttons[9];
+        taaj_ui_signal_connect(last, Signal::Clicked as c_int, Some(record), data);
+        settle(t.app);
+        // The last button is below the area; the wheel brings it up.
+        let (_, y, _, h) = rect(last);
+        assert!(y >= 100);
+        push(w, RawEvent::Wheel { x: 50, y: 50, clicks: -20 });
+        settle(t.app);
+        let (x, y, width, h2) = rect(last);
+        assert_eq!(h2, h);
+        assert!(y >= 0 && y + h as i32 <= 100, "in sight: {y}");
+        assert!(width <= 200 - SCROLL_BAR, "room left for the bar");
+        let offset = with(|state| Ok(scroll_offset(state.object(Handle(area as u64))?).unwrap())).unwrap();
+        assert!(offset > 0);
+        // A click where it now is reaches it.
+        click(w, x + 5, y + 5);
+        settle(t.app);
+        assert_eq!(seen.len(), 1);
+        // Scrolled back by a press on the bar's track above the thumb.
+        let before = offset;
+        click(w, 200 - 3, 2);
+        settle(t.app);
+        let after = with(|state| Ok(scroll_offset(state.object(Handle(area as u64))?).unwrap())).unwrap();
+        assert!(after < before);
+        assert_eq!(seen.len(), 1, "the bar is not the button");
+    }
+}
+
+#[test]
+fn objects_are_bounded() {
+    let t = start();
+    unsafe {
+        let mut made = 0;
+        loop {
+            let label = taaj_ui_label_new(t.app, c"".as_ptr());
+            if label.is_null() {
+                break;
+            }
+            made += 1;
+        }
+        assert_eq!(made, OBJECTS_MAX);
+        assert_eq!(taaj_ui_last_error(), Error::Range.code());
+    }
+}
+
+#[test]
+fn clipped_lines_stay_on_the_surface() {
+    let mut pixels = vec![0u32; 20 * 10];
+    {
+        let mut surface = Surface::new(&mut pixels, 20, 10, 20).unwrap();
+        line(&mut surface, 1, -100, 5, 100, 5);
+        line(&mut surface, 1, i32::MAX, i32::MAX, i32::MIN, i32::MIN);
+        line(&mut surface, 1, 50, 50, 60, 60);
+    }
+    assert!((0..20).all(|x| pixels[5 * 20 + x] == 1), "the horizontal line across");
+    assert_eq!(pixels[0], 1, "the diagonal through the corner");
+}
+
+/// The clip itself, before any pixel: a line from far outside is cut to
+/// the surface's edges, so drawing it takes a surface's worth of steps,
+/// not 2^32 (the test above would pass without the clip, only slowly -
+/// mutation 13 in the journal).
+#[test]
+fn lines_are_clipped_before_they_are_drawn() {
+    let bounds = Rect::new(0, 0, 20, 10);
+    let inside = |(x0, y0, x1, y1): (i64, i64, i64, i64)| [x0, x1].iter().all(|x| (0..20).contains(x)) && [y0, y1].iter().all(|y| (0..10).contains(y));
+    let far = clip_line(bounds, i64::from(i32::MAX), i64::from(i32::MAX), i64::from(i32::MIN), i64::from(i32::MIN)).expect("through the surface");
+    assert!(inside(far), "{far:?}");
+    let across = clip_line(bounds, -100, 5, 100, 5).expect("across");
+    assert_eq!(across, (0, 5, 19, 5));
+    assert_eq!(clip_line(bounds, 50, 50, 60, 60), None);
+    assert_eq!(clip_line(bounds, 2, 3, 4, 5), Some((2, 3, 4, 5)));
+}
+
+/// notes.c's window, made as it makes it: where its sketch lands is
+/// where gui-test.sh presses (taajui/c/notes.c says the same at start).
+#[test]
+fn the_notes_window_is_laid_out_where_the_boot_test_presses() {
+    let t = start();
+    unsafe {
+        let a = t.app;
+        let w = window(a, 520, 340);
+        let row = taaj_ui_box_new(a, 0, 8, 8);
+        let left = taaj_ui_box_new(a, 1, 6, 0);
+        let right = taaj_ui_box_new(a, 1, 6, 0);
+        let list = taaj_ui_list_new(a);
+        let title = taaj_ui_entry_new(a, 32);
+        let buttons = taaj_ui_box_new(a, 0, 6, 0);
+        let text = taaj_ui_text_new(a);
+        let under = taaj_ui_box_new(a, 0, 8, 0);
+        let check = taaj_ui_check_new(a, c"Bars".as_ptr(), 1);
+        let status = taaj_ui_label_new(a, c"".as_ptr());
+        let sketch = taaj_ui_drawing_new(a, 0, 80, 0);
+        taaj_ui_box_add(buttons, taaj_ui_button_new(a, c"New".as_ptr()), 1);
+        taaj_ui_box_add(buttons, taaj_ui_button_new(a, c"Delete".as_ptr()), 1);
+        taaj_ui_box_add(left, list, 1);
+        taaj_ui_box_add(left, title, 0);
+        taaj_ui_box_add(left, buttons, 0);
+        taaj_ui_box_add(under, check, 0);
+        taaj_ui_box_add(under, status, 1);
+        taaj_ui_box_add(right, text, 1);
+        taaj_ui_box_add(right, under, 0);
+        taaj_ui_box_add(right, sketch, 0);
+        taaj_ui_box_add(row, left, 0);
+        taaj_ui_box_add(row, right, 1);
+        taaj_ui_window_set_child(w, row);
+        settle(a);
+        assert_eq!(rect(sketch), (216, 252, 296, 80));
+        assert_eq!(taaj_ui_widget_has_focus(list), 1, "the list first: Tab goes to the title next");
+        typed(w, "\t");
+        settle(a);
+        assert_eq!(taaj_ui_widget_has_focus(title), 1);
+    }
+}
+
+// ---- copy and paste (k275-capi-2) ----------------------------------------------------
+
+/// What the backend offered the clipboard, as text.
+fn offers() -> Vec<String> {
+    with(|state| Ok(state.backend.offers.iter().map(|(_, text)| String::from_utf8_lossy(text).into_owned()).collect())).unwrap()
+}
+
+fn entry_text(entry: *mut c_void) -> String {
+    let mut out = vec![0 as c_char; 70000];
+    let length = unsafe { taaj_ui_entry_get_text(entry, out.as_mut_ptr(), out.len()) };
+    assert!(length >= 0);
+    unsafe { std::ffi::CStr::from_ptr(out.as_ptr()) }.to_str().unwrap().to_owned()
+}
+
+fn view_text(view: *mut c_void) -> String {
+    let mut out = vec![0 as c_char; 70000];
+    let length = unsafe { taaj_ui_text_get_text(view, out.as_mut_ptr(), out.len()) };
+    assert!(length >= 0);
+    unsafe { std::ffi::CStr::from_ptr(out.as_ptr()) }.to_str().unwrap().to_owned()
+}
+
+/// Shift held (as the display says it, with each key code).
+fn shift(window: *mut c_void, held: bool) {
+    push(window, RawEvent::KeyCode { code: 42, down: held, modifiers: if held { crate::protocol::SHIFT } else { 0 } });
+}
+
+#[test]
+fn an_entry_copies_cuts_and_pastes() {
+    let t = start();
+    let mut seen: Seen = Vec::new();
+    let data = &mut seen as *mut Seen as *mut c_void;
+    unsafe {
+        let w = window(t.app, 300, 60);
+        let entry = taaj_ui_entry_new(t.app, 20);
+        taaj_ui_window_set_child(w, entry);
+        taaj_ui_signal_connect(entry, Signal::Changed as c_int, Some(record), data);
+        // The window's own handlers are not asked while an entry answers.
+        taaj_ui_signal_connect(w, Signal::Copy as c_int, Some(record), data);
+        taaj_ui_signal_connect(w, Signal::Paste as c_int, Some(record), data);
+        typed(w, "hello world");
+        settle(t.app);
+        seen.clear();
+        // Nothing selected: no answer at all (the protocol's rule).
+        push(w, RawEvent::Copy);
+        settle(t.app);
+        assert!(offers().is_empty());
+        assert!(seen.is_empty(), "the window's COPY is not asked while the entry has the focus: {seen:?}");
+        // Shift+Left five times: "world" selected, copied.
+        shift(w, true);
+        typed(w, "\x1b[D\x1b[D\x1b[D\x1b[D\x1b[D");
+        shift(w, false);
+        push(w, RawEvent::Copy);
+        settle(t.app);
+        assert_eq!(offers(), ["world"]);
+        assert!(seen.is_empty(), "a copy changes nothing");
+        // A cut: offered again, taken out, CHANGED once.
+        push(w, RawEvent::Cut);
+        settle(t.app);
+        assert_eq!(offers(), ["world", "world"]);
+        assert_eq!(entry_text(entry), "hello ");
+        assert_eq!(seen.iter().map(|s| s.0).collect::<Vec<_>>(), [Signal::Changed as i32]);
+        // A paste: one line - a line end and a tab are spaces, other
+        // control characters left out - cut to the entry's 20.
+        seen.clear();
+        push(w, RawEvent::Paste(b"one\ntwo\tthree\x01 and much more".to_vec()));
+        settle(t.app);
+        assert_eq!(entry_text(entry), "hello one two three ");
+        assert_eq!(seen.iter().map(|s| s.0).collect::<Vec<_>>(), [Signal::Changed as i32]);
+        // Over a selection (Ctrl+A: all of it); broken UTF-8 as U+FFFD.
+        typed(w, "\x01");
+        push(w, RawEvent::Paste(b"ok\xFF".to_vec()));
+        settle(t.app);
+        assert_eq!(entry_text(entry), "ok\u{FFFD}");
+        // A full entry and nothing selected: the paste changes nothing.
+        seen.clear();
+        taaj_ui_entry_set_text(entry, c"01234567890123456789".as_ptr());
+        push(w, RawEvent::Paste(b"more".to_vec()));
+        settle(t.app);
+        assert_eq!(entry_text(entry), "01234567890123456789");
+        assert!(seen.is_empty(), "no CHANGED for nothing changed");
+        // The display gone: a cut takes nothing out.
+        typed(w, "\x01");
+        with(|state| {
+            state.backend.refuse_offers = true;
+            Ok(())
+        })
+        .unwrap();
+        push(w, RawEvent::Cut);
+        settle(t.app);
+        assert_eq!(entry_text(entry), "01234567890123456789", "a cut the display did not take keeps the text");
+    }
+}
+
+#[test]
+fn a_text_view_copies_cuts_and_pastes() {
+    let t = start();
+    unsafe {
+        let w = window(t.app, 300, 200);
+        let view = taaj_ui_text_new(t.app);
+        taaj_ui_window_set_child(w, view);
+        taaj_ui_text_set_text(view, c"milk\neggs\nbread".as_ptr());
+        // Ctrl+A, copy: every line.
+        typed(w, "\x01");
+        push(w, RawEvent::Copy);
+        settle(t.app);
+        assert_eq!(offers(), ["milk\neggs\nbread"]);
+        // From "k" of milk to "e" of eggs, by Shift and the arrows: the
+        // cursor to (0, 3), then Shift+Down.
+        typed(w, "\x1b[H\x1b[A\x1b[A\x1b[A\x1b[C\x1b[C\x1b[C");
+        shift(w, true);
+        typed(w, "\x1b[B");
+        shift(w, false);
+        push(w, RawEvent::Cut);
+        settle(t.app);
+        assert_eq!(offers()[1], "k\negg");
+        assert_eq!(view_text(view), "mils\nbread");
+        // A paste of lines in the middle of one.
+        push(w, RawEvent::Paste(b"A\r\nB\nC".to_vec()));
+        settle(t.app);
+        assert_eq!(view_text(view), "milA\nB\nCs\nbread");
+        // Typing over a selection replaces it: Shift+Left twice from
+        // "C|s" selects "\nC" (back over the line end).
+        shift(w, true);
+        typed(w, "\x1b[D\x1b[D");
+        shift(w, false);
+        typed(w, "x");
+        settle(t.app);
+        assert_eq!(view_text(view), "milA\nBxs\nbread");
+    }
+}
+
+#[test]
+fn text_view_selection_counts_its_characters() {
+    let mut view = TextView::new();
+    view.set_rect(Rect::new(0, 0, 200, 100));
+    view.set_text("ab\ncd\nef");
+    assert_eq!(view.selected_text(), None);
+    view.key(Key::Control(b'a'), false);
+    assert_eq!(view.selected_text().as_deref(), Some("ab\ncd\nef"));
+    assert!(view.delete_selection());
+    assert_eq!((view.text().as_str(), view.cursor()), ("", (0, 0)));
+    assert!(!view.delete_selection(), "nothing left to take");
+    // Its line ends counted out too: the whole TEXT_MAX fits again.
+    assert!(view.insert(&"z".repeat(TEXT_MAX + 1)));
+    assert_eq!(view.text().chars().count(), TEXT_MAX);
+    // The count of characters kept right: TEXT_MAX is reached exactly.
+    view.set_text(&"x".repeat(TEXT_MAX - 5));
+    view.key(Key::Home, false);
+    view.key(Key::Right, true);
+    view.key(Key::Right, true);
+    assert!(view.delete_selection());
+    assert!(view.insert("1234567890"));
+    assert_eq!(view.text().chars().count(), TEXT_MAX, "two out, seven in");
+    assert!(view.text().starts_with("1234567x"));
+    assert!(!view.insert("more"), "full: a paste changes nothing");
+    // Backspace takes only the selection.
+    view.set_text("abc");
+    view.key(Key::End, false);
+    view.key(Key::Left, true);
+    assert_eq!(view.key(Key::Backspace, false), (true, true));
+    assert_eq!(view.text(), "ab");
+    // A move without Shift drops the selection.
+    view.key(Key::Left, true);
+    view.key(Key::Right, false);
+    assert_eq!(view.selected_text(), None);
+    // A selection across a line end, backwards: the same text.
+    view.set_text("ab\ncd");
+    view.key(Key::Down, false);
+    view.key(Key::End, false);
+    view.key(Key::Up, true);
+    view.key(Key::Home, true);
+    assert_eq!(view.selected_text().as_deref(), Some("ab\ncd"));
+    // A big paste is linear: 64 KiB of lines into the middle of a line.
+    view.set_text("ab");
+    view.key(Key::Right, false);
+    let big = "y\n".repeat(TEXT_MAX / 2);
+    assert!(view.insert(&big));
+    assert_eq!(view.text().chars().count(), TEXT_MAX);
+}
+
+/// What the clipboard handlers got back from the calls they made.
+static ANSWERS: Mutex<Vec<c_int>> = Mutex::new(Vec::new());
+static PASTED: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+fn answers() -> Vec<c_int> {
+    std::mem::take(&mut *ANSWERS.lock().unwrap())
+}
+
+extern "C" fn offer_twice(window: *mut c_void, event: *const CEvent, _data: *mut c_void) {
+    let event = unsafe { &*event };
+    let mut answers = ANSWERS.lock().unwrap();
+    answers.push(event.signal);
+    answers.push(unsafe { taaj_ui_clipboard_offer_text(window, c"from C é".as_ptr()) });
+    answers.push(unsafe { taaj_ui_clipboard_offer_text(window, c"again".as_ptr()) });
+}
+
+/// The display refuses the first offer; the ask stays open, so a
+/// second try is taken.
+extern "C" fn offer_refused_then_taken(window: *mut c_void, _event: *const CEvent, _data: *mut c_void) {
+    let set = |refuse| {
+        with(|state| {
+            state.backend.refuse_offers = refuse;
+            Ok(())
+        })
+        .unwrap()
+    };
+    set(true);
+    let first = unsafe { taaj_ui_clipboard_offer_text(window, c"lost".as_ptr()) };
+    set(false);
+    let second = unsafe { taaj_ui_clipboard_offer_text(window, c"kept".as_ptr()) };
+    ANSWERS.lock().unwrap().extend([first, second]);
+}
+
+extern "C" fn read_paste(window: *mut c_void, event: *const CEvent, _data: *mut c_void) {
+    let event = unsafe { &*event };
+    let length = unsafe { taaj_ui_clipboard_paste_text(window, null_mut(), 0) };
+    let mut buffer = vec![0 as c_char; 6];
+    let short = unsafe { taaj_ui_clipboard_paste_text(window, buffer.as_mut_ptr(), buffer.len()) };
+    let short_text = unsafe { std::ffi::CStr::from_ptr(buffer.as_ptr()) }.to_str().unwrap().to_owned();
+    let mut whole = vec![0 as c_char; length.max(0) as usize + 1];
+    unsafe { taaj_ui_clipboard_paste_text(window, whole.as_mut_ptr(), whole.len()) };
+    let whole = unsafe { std::ffi::CStr::from_ptr(whole.as_ptr()) }.to_str().unwrap().to_owned();
+    ANSWERS.lock().unwrap().extend([event.signal, length, short]);
+    PASTED.lock().unwrap().extend([short_text, whole]);
+}
+
+extern "C" fn destroy_it(widget: *mut c_void, _event: *const CEvent, _data: *mut c_void) {
+    ANSWERS.lock().unwrap().push(taaj_ui_widget_destroy(widget));
+}
+
+#[test]
+fn the_window_answers_a_copy_when_no_text_has_the_focus() {
+    let t = start();
+    answers();
+    unsafe {
+        let w = window(t.app, 200, 60);
+        let button = taaj_ui_button_new(t.app, c"B".as_ptr());
+        taaj_ui_window_set_child(w, button);
+        // COPY, CUT and PASTE are a window's alone.
+        assert_eq!(taaj_ui_signal_connect(button, Signal::Copy as c_int, Some(offer_twice), null_mut()), Error::Kind.code());
+        assert!(taaj_ui_signal_connect(w, Signal::Copy as c_int, Some(offer_twice), null_mut()) > 0);
+        // Two handlers: the first answers, the second finds the ask taken.
+        assert!(taaj_ui_signal_connect(w, Signal::Copy as c_int, Some(offer_twice), null_mut()) > 0);
+        assert!(taaj_ui_signal_connect(w, Signal::Cut as c_int, Some(offer_refused_then_taken), null_mut()) > 0);
+        // Not asked: no offer.
+        assert_eq!(taaj_ui_clipboard_offer_text(w, c"unasked".as_ptr()), Error::Nothing.code());
+        push(w, RawEvent::Copy);
+        settle(t.app);
+        let nothing = Error::Nothing.code();
+        assert_eq!(answers(), [Signal::Copy as c_int, 9, nothing, Signal::Copy as c_int, nothing, nothing]);
+        assert_eq!(offers(), ["from C é"]);
+        // After the handlers: the ask is over.
+        assert_eq!(taaj_ui_clipboard_offer_text(w, c"late".as_ptr()), nothing);
+        // A refused offer leaves the ask open; the next is taken.
+        push(w, RawEvent::Cut);
+        settle(t.app);
+        assert_eq!(answers(), [Error::NoWindow.code(), 4]);
+        assert_eq!(offers(), ["from C é", "kept"]);
+        // The checks: NULL, a button, a string with no end in 64 KiB.
+        assert_eq!(taaj_ui_clipboard_offer_text(null_mut(), c"x".as_ptr()), Error::Invalid.code());
+        assert_eq!(taaj_ui_clipboard_offer_text(w, std::ptr::null()), Error::Invalid.code());
+        assert_eq!(taaj_ui_clipboard_offer_text(button, c"x".as_ptr()), Error::Kind.code());
+        assert_eq!(taaj_ui_clipboard_paste_text(button, null_mut(), 0), Error::Kind.code());
+        assert_eq!(taaj_ui_clipboard_paste_text(null_mut(), null_mut(), 0), Error::Invalid.code());
+        let long = vec![b'x' as c_char; TEXT_MAX + 2];
+        assert_eq!(taaj_ui_clipboard_offer_text(w, long.as_ptr()), Error::Range.code());
+        // A stale window.
+        taaj_ui_widget_destroy(w);
+        assert_eq!(taaj_ui_clipboard_offer_text(w, c"x".as_ptr()), Error::Stale.code());
+        assert_eq!(taaj_ui_clipboard_paste_text(w, null_mut(), 0), Error::Stale.code());
+    }
+}
+
+#[test]
+fn the_window_reads_a_paste_when_no_text_has_the_focus() {
+    let t = start();
+    answers();
+    PASTED.lock().unwrap().clear();
+    unsafe {
+        let w = window(t.app, 200, 60);
+        // Nothing has the focus (no widget takes it): the window's.
+        assert!(taaj_ui_signal_connect(w, Signal::Paste as c_int, Some(read_paste), null_mut()) > 0);
+        assert!(taaj_ui_signal_connect(w, Signal::Paste as c_int, Some(read_paste), null_mut()) > 0);
+        assert_eq!(taaj_ui_clipboard_paste_text(w, null_mut(), 0), Error::Nothing.code());
+        // "abcdé" and a 0 (left out): 6 bytes; 5 into 6 bytes cuts
+        // before the é's two.
+        push(w, RawEvent::Paste(b"abc\0d\xC3\xA9".to_vec()));
+        settle(t.app);
+        let paste = Signal::Paste as c_int;
+        assert_eq!(answers(), [paste, 6, 6, paste, 6, 6], "both handlers read it whole");
+        assert_eq!(*PASTED.lock().unwrap(), ["abcd", "abcdé", "abcd", "abcdé"]);
+        // After the handlers it is gone.
+        assert_eq!(taaj_ui_clipboard_paste_text(w, null_mut(), 0), Error::Nothing.code());
+        // An empty paste is a paste of 0 bytes.
+        push(w, RawEvent::Paste(Vec::new()));
+        settle(t.app);
+        assert_eq!(answers(), [paste, 0, 0, paste, 0, 0]);
+    }
+}
+
+#[test]
+fn an_unanswered_copy_is_over_after_its_handlers() {
+    let t = start();
+    let mut seen: Seen = Vec::new();
+    let data = &mut seen as *mut Seen as *mut c_void;
+    unsafe {
+        let w = window(t.app, 200, 60);
+        // A handler that does not answer (nothing selected).
+        taaj_ui_signal_connect(w, Signal::Copy as c_int, Some(record), data);
+        push(w, RawEvent::Copy);
+        settle(t.app);
+        assert_eq!(seen.iter().map(|s| s.0).collect::<Vec<_>>(), [Signal::Copy as i32]);
+        // The ask ended with the handlers: a later answer is refused,
+        // never sent for the display to refuse.
+        assert_eq!(taaj_ui_clipboard_offer_text(w, c"late".as_ptr()), Error::Nothing.code());
+        assert!(offers().is_empty());
+    }
+}
+
+#[test]
+fn a_window_destroyed_by_its_own_clipboard_handler() {
+    let t = start();
+    answers();
+    unsafe {
+        let w = window(t.app, 200, 60);
+        taaj_ui_signal_connect(w, Signal::Paste as c_int, Some(destroy_it), null_mut());
+        taaj_ui_signal_connect(w, Signal::Copy as c_int, Some(destroy_it), null_mut());
+        push(w, RawEvent::Copy);
+        push(w, RawEvent::Paste(b"x".to_vec()));
+        settle(t.app);
+        // The copy destroyed it; the paste was never delivered.
+        assert_eq!(answers(), [0]);
+        assert_eq!(taaj_ui_clipboard_offer_text(w, c"x".as_ptr()), Error::Stale.code());
+        assert_eq!(taaj_ui_app_iterate(t.app, 0), 0);
+    }
+}
+
+#[test]
+fn the_clipboard_signals_and_version() {
+    assert_eq!(Signal::from_code(11), Some(Signal::Copy));
+    assert_eq!(Signal::from_code(12), Some(Signal::Cut));
+    assert_eq!(Signal::from_code(13), Some(Signal::Paste));
+    assert_eq!(Signal::from_code(14), None);
+    assert_eq!(taaj_ui_version(), 1 << 16 | 1);
+    let words = unsafe { std::ffi::CStr::from_ptr(taaj_ui_strerror(Error::Nothing.code())) };
+    assert!(words.to_str().unwrap().starts_with("nothing to answer"));
+}

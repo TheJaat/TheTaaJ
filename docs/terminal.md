@@ -139,15 +139,31 @@ goes back to the bottom. The alternate screen has none.
 (k270-more-1, `console::Deep`): the rows that leave the 960 KiB go
 there instead of away - 8 MiB a pane by default, the setting
 `terminal.scrollback` (MiB a pane, 0 for none, 256 at most; read when
-the terminal starts). With it a pane keeps about 135,000 rows of a
-build's output, 87,000 plain rows of 80, 45,000 of 60 Cyrillic letters,
-50,000 of 39 Chinese characters. Scrolling, search, a double click's
+the terminal starts, and taken at once when it changes while the
+terminal runs: k270-more-2, a smaller value drops the oldest lines
+there and then). With it a pane keeps about 149,000 rows of a build's
+output, 93,000 plain rows of 80, 46,000 of 60 Cyrillic letters, 53,000
+of 39 Chinese characters (k270-more-2; 135,000, 87,000, 45,000, 50,000
+before, when its rows' list counted against the budget too). Scrolling, search, a double click's
 word and a resize see one history: the newest 960 KiB, then the rest,
 oldest at the top. Rows there keep their text; a 24-bit colour becomes
 the nearest of the 256 and a link becomes plain text in its colour (the
 colour and link tables are the screen's). When the terminal is short of
 memory (its memory limit, or the heap says no) the oldest lines go
 first; the terminal never fails for it.
+
+**A cell's marks** (combining characters: an accent after its letter, a
+vowel sign) are kept in both histories, up to three a cell as on the
+screen (k270-more-2; before, they were dropped as the row scrolled off,
+and "é" written as e and U+0301 came back as "e"). A marked cell costs
+its marks' two bytes each, and its base's own bytes as before; a row
+without marks costs what it did. A search compares a cell's base, as on
+the screen.
+
+**A search that finds nothing** in a full 8 MiB history takes about a
+third of the time it did (k270-more-2, measured in its journal): each
+history line's characters are read once, and a column is passed over at
+once when the needle's first characters cannot start there.
 
 **Through a crash of the terminal only the newest 960 KiB are kept**,
 with the rest of its text, in the memory init keeps for it; the history
@@ -176,7 +192,8 @@ That holds for the history and for the screen, as in VTE's and kitty's terminals
   - the worst case, a full history of 319-cell lines, takes about 1 ms (release build, host; 960 KiB since k270-budget-1: 5-20 ms);
   - a window drag that sends many sizes is wrapped again once per batch of events, before drawing, not once per size.
 - **When the history does not fit** at the new width, its oldest lines go to the history in the terminal's own memory (k270-more-1; before, they were dropped). A line longer than the scratch space (38,400 cells), or a history whose lines would grow and shrink at once, is not wrapped again: the kept history is moved there whole instead (before, it was emptied).
-- **The history in the terminal's own memory** is not copied at a resize: each of its lines is kept as the rows it scrolled off as, and only where its rows start at the new width is worked out again - counted for a line with no wide character, walked for one with. A line that goes on from it into the kept history is first moved to it whole, so no line is cut where the two meet. A full 8 MiB history takes about 2-30 ms (host, measured in k270-more-1's journal). A narrower width means more rows, which count against its budget (8 bytes a row): the oldest lines go if they no longer fit, and do not come back when the window widens again.
+- **The history in the terminal's own memory** is not copied at a resize: each of its lines is kept as the rows it scrolled off as, and only where its rows start at the new width is worked out again - counted for a line with no wide character, walked for one with. A line that goes on from it into the kept history is first moved to it whole, so no line is cut where the two meet. A full 8 MiB history takes about 2-30 ms (host, measured in k270-more-1's journal). A narrower width means more rows; they do not count against its budget (k270-more-2; before, at 8 bytes a row, a narrower window dropped the oldest lines for good). The list of where its rows start keeps at most a quarter of the budget's worth (262,144 rows of 8 MiB, every plain line of 80 down to 27 columns); past that the oldest rows are hidden, not dropped, and shown again when the window widens.
+- **What the kept history gives up as it wraps** at a narrower width goes to the terminal's own history past its budget, lent - nothing older is dropped for it - and **comes back when the window widens again**: the kept history is filled again from the newest whole lines there (`Grid::refill`, k270-more-2), so a crash after a narrow moment keeps as much as before. A line that goes on into the kept history stays where it is.
 
 ## Fonts and zoom (K272)
 

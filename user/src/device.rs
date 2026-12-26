@@ -102,6 +102,16 @@ pub fn dma_pieces(handle: Handle, pages: u64, runs: &mut [(u64, u64); op::PIECES
     Ok((memory, count))
 }
 
+/// Intel's built-in graphics' IGD OpRegion (k217-kms-1,
+/// abi::device::OPREGION): the firmware's memory holding the VBT, as a
+/// memory object of the whole pages around it - where in the first page
+/// it starts is ASLS's low 12 bits (`config_read(handle, 0xFC, 4)`).
+/// NotFound for another device or none; AccessDenied if the firmware's
+/// map does not keep it.
+pub fn opregion(handle: Handle) -> Result<Handle, Error> {
+    device(handle, op::OPREGION, 0, 0)
+}
+
 /// `pages` pages of contiguous memory for the device to DMA to, and
 /// their physical address.
 pub fn dma(handle: Handle, pages: u64) -> Result<(Handle, u64), Error> {
@@ -353,7 +363,7 @@ pub fn claim_mmio(handle: Handle, info: &MmioDeviceInfo, name: &str) -> Result<(
         "[{name}] {:#x} virtio kind {}: registers in the page at {:#x}, {} KiB DMA at {:#x}, {}",
         info.registers,
         info.device,
-        info.registers & !0xFFF,
+        info.registers & !(crate::page_size() - 1),
         info.dma_size / 1024,
         info.dma_physical,
         if interrupt.is_some() { "an interrupt" } else { "no interrupt (polled)" }

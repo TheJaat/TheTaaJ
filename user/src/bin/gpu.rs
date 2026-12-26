@@ -76,13 +76,33 @@
 //! draws the arrow. The answer's channel is kept while the driver runs,
 //! so the display sees this driver end and draws the arrow again until
 //! the next one answers.
+//!
+//! The screen composed on the host's GPU (k229-compose-1, K229 steps
+//! 3-6): on a device with VIRGL, a program drawing with virgl may share
+//! its picture (gpu3d's Share, `three.rs`) and hand it to the display
+//! with its window; the display passes it on (Bind) and, each frame,
+//! says where the window's pixels go (Blit). The driver then sends the
+//! batch's copies first, then one virgl stream in its own compositor's
+//! context - a BLIT from each window's resource into the screen's -
+//! then the flushes, the last fenced: the host's GL has drawn the frame
+//! when it is answered, and the display is told (Presented) so that the
+//! window's frame request is answered then. The picture never comes
+//! back to the guest. Rectangles drawn by blits alone are shown without
+//! a copy (Show). Every message is in idl/gpu.idl.
 
 #![no_std]
 #![no_main]
 
+extern crate alloc;
+
+// Programs' 3D contexts (K229, k229-virgl-1): the gpu3d protocol.
+#[path = "gpu/three.rs"]
+mod three;
+
 use abi::{FramebufferInfo, PciDeviceInfo};
 use devices::pin_retry::{Failed, PinRetry};
 use taaj::{print, println, Handle};
+use virtio::compose::{self, Extra};
 use virtio::gpu::{self, Batch, Rect};
 use virtio::modern::{self, Given, Mapped, Structures, Wanted};
 use virtio::modern::Registers;
@@ -137,8 +157,9 @@ const SLOT: usize = 64;
 const ANSWER_SLOT: usize = 32;
 const _: () = assert!(2 * gpu::BATCH_MAX * SLOT <= ANSWER_AT && ANSWER_AT + 2 * gpu::BATCH_MAX * ANSWER_SLOT <= COMMAND_AREA as usize);
 // GET_EDID's answer (edid-2), at ANSWER_AT like every single command's:
-// 1056 bytes, over the batch's answer slots - asked only at start,
-// before any batch.
+// 1056 bytes, over the batch's answer slots - asked at start, and
+// (desktop-k232-2, `tell_outputs`) at the display's Hello and when the
+// display changed, between batches: never while one is with the device.
 const _: () = assert!(ANSWER_AT + gpu::EDID_ANSWER_SIZE <= COMMAND_AREA as usize);
 /// The most of a monitor's modes looked at. A base block can name
 /// about a hundred, but in `Edid::modes`' order - detailed, established
@@ -148,6 +169,14 @@ const MONITOR_MODES: usize = 64;
 /// How long a command may wait before the device is asked whether it has
 /// gone wrong, and how often after (virtio-reset-2): a second.
 const GONE_WRONG_AFTER: u64 = abi::TICKS_PER_SECOND;
+
+/// How often the device's configuration is looked at for a DISPLAY
+/// event (desktop-k232-1): a second - a monitor plugged in shows within
+/// one. On MSI-X the configuration has no vector here, and on the pin
+/// its interrupt comes only while a command is waited for, so an idle
+/// driver would never see it otherwise. One read of the device a
+/// second.
+const CONFIG_EVERY: u64 = abi::TICKS_PER_SECOND;
 
 struct Gpu {
     queue: Queue,
@@ -185,7 +214,21 @@ struct Gpu {
     cursor: Option<Plane>,
     /// Where the display's Hello is answered (k229-1): kept while this
     /// driver runs - its closing tells the display the plane is gone.
+    /// Its outputs are told there too (desktop-k232-1, `tell_outputs`).
     answer: Option<Handle>,
+    /// Whether it took VIRGL (k229-virgl-1), and how many capability
+    /// sets it has (its configuration's `num_capsets`).
+    virgl: bool,
+    capsets: u32,
+    /// Programs' 3D contexts (k229-virgl-1), served between the
+    /// display's flushes: None for a driver started without "gpu3d".
+    three: Option<three::Three>,
+    /// Its device configuration (virtio-gpu's events_read, events_clear,
+    /// num_scanouts): looked at for a DISPLAY event (desktop-k232-1).
+    config: Option<Mapped>,
+    /// The configuration's interrupt was seen on its pin while a command
+    /// was waited for: the events looked at after it.
+    config_seen: bool,
 }
 
 /// The cursor plane (k229-1): the cursor queue and what it shows.
@@ -366,10 +409,12 @@ impl Gpu {
                         // the wait, and goes up again only when a device
                         // on it asks. Ours: the look finds the answer.
                         if cause.config {
-                            // The display changed (a new size): said,
-                            // not acted on yet - as on MSI-X, where it
-                            // is not even seen (no config vector).
-                            println!("[gpu] the display's configuration changed (not acted on yet)");
+                            // The display changed (a monitor plugged in,
+                            // taken out or resized): looked at once this
+                            // command is done (desktop-k232-1). On MSI-X
+                            // there is no config vector: the flushes'
+                            // loop looks every CONFIG_EVERY instead.
+                            self.config_seen = true;
                         }
                     }
                 }
@@ -455,6 +500,194 @@ impl Gpu {
 }
 
 impl Gpu {
+    /// A batch with the GPU's part (k229-compose-1): the copies first,
+    /// waited for; then the blits, one stream in the compositor's
+    /// context; then a RESOURCE_FLUSH for every rectangle drawn - copied
+    /// or blitted - the last fenced, so that its answer means the host's
+    /// GL has drawn it all. Without blits or shown rectangles, `flush`.
+    fn flush_composed(&mut self, batch: &Batch, extra: &Extra, stride: u32, size: (u32, u32)) -> bool {
+        if extra.blits().is_empty() && extra.shown().is_empty() {
+            return self.flush(batch, stride);
+        }
+        let resource = self.resource;
+        let rects = batch.rects();
+        // The copies: one TRANSFER_TO_HOST_2D a rectangle, all at once.
+        if usize::from(self.queue.free()) < 2 * rects.len() {
+            return false;
+        }
+        for (n, r) in rects.iter().enumerate() {
+            let Some(t) = gpu::transfer(self.slot(n), resource, *r, stride) else { return false };
+            if self.submit(n, t, gpu::HEADER).is_none() {
+                return false;
+            }
+        }
+        if !rects.is_empty() {
+            self.notify();
+            if !self.wait(rects.len()) || !self.answered_ok(rects.len()) {
+                return false;
+            }
+        }
+        // The blits, after the copies they draw over.
+        if let Some(mut three) = self.three.take() {
+            let drawn = three.compose(self, extra, resource, size, gpu::FORMAT_B8G8R8X8);
+            self.three = Some(three);
+            if drawn.is_none() {
+                println!("[gpu] 3D: the compositor's blits were refused");
+            }
+        }
+        // The flushes, in turns of the command page's slots; only the
+        // very last fenced.
+        let all: alloc::vec::Vec<Rect> = rects.iter().chain(extra.shown()).copied().collect();
+        self.fence += 1;
+        let fence = self.fence;
+        for (turn, chunk) in all.chunks(2 * gpu::BATCH_MAX).enumerate() {
+            let last_turn = (turn + 1) * 2 * gpu::BATCH_MAX >= all.len();
+            if usize::from(self.queue.free()) < 2 * chunk.len() {
+                return false;
+            }
+            for (n, r) in chunk.iter().enumerate() {
+                let fenced = (last_turn && n + 1 == chunk.len()).then_some(fence);
+                let Some(f) = gpu::flush(self.slot(n), resource, *r, fenced) else { return false };
+                if self.submit(n, f, gpu::HEADER).is_none() {
+                    return false;
+                }
+            }
+            self.notify();
+            if !self.wait(chunk.len()) || !self.answered_ok(chunk.len()) {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// The first `count` answer slots all OK_NODATA.
+    fn answered_ok(&self, count: usize) -> bool {
+        (0..count).all(|n| {
+            // SAFETY: answer slot n, written by the device.
+            let answer = unsafe { core::slice::from_raw_parts(self.commands.add(ANSWER_AT + n * ANSWER_SLOT), gpu::HEADER) };
+            gpu::answer(answer) == Some(gpu::OK_NODATA)
+        })
+    }
+
+    /// What the 3D side has to tell the display (Bound, Unbound), and a
+    /// batch's Presented: records on the Hello's channel. A display that
+    /// does not read them loses them, as it would lose the channel.
+    fn tell(&mut self, presented: Option<u32>) {
+        let Some(answer) = self.answer else {
+            if let Some(three) = self.three.as_mut() {
+                three.tell.clear();
+            }
+            return;
+        };
+        let mut records: alloc::vec::Vec<[u8; gpu::RECORD]> = alloc::vec::Vec::new();
+        if let Some(three) = self.three.as_mut() {
+            for told in three.tell.drain(..) {
+                let mut out = [0u8; gpu::RECORD];
+                let encoded = match told {
+                    three::Tell::Bound { window, status, width, height } => protocols::gpu::Bound { kind: compose::ANSWER_BOUND, window, status, size: (width & 0xFFFF) | (height << 16) }.encode(&mut out),
+                    three::Tell::Unbound { window, why, share } => protocols::gpu::Unbound { kind: compose::ANSWER_UNBOUND, window, why, share }.encode(&mut out),
+                };
+                if encoded.is_some() {
+                    records.push(out);
+                }
+            }
+        }
+        if let Some(serial) = presented {
+            let mut out = [0u8; gpu::RECORD];
+            if (protocols::gpu::Presented { kind: compose::ANSWER_PRESENTED, serial, time: taaj::monotonic_ns() }).encode(&mut out).is_some() {
+                records.push(out);
+            }
+        }
+        for record in records {
+            let _ = taaj::send(answer, &record, &[]);
+        }
+    }
+}
+
+/// The 3D side's commands (k229-virgl-1): on the control queue, in
+/// the 3D area's own pages, waited for as every control command - the
+/// driver does one thing at a time, so a program's command never
+/// interleaves with the display's batch.
+impl three::Device for Gpu {
+    fn exchange(&mut self, command: u64, length: usize, answer: u64, answer_size: usize) -> bool {
+        let command = Buffer { physical: command, length: length as u32, device_writes: false };
+        let answer = Buffer { physical: answer, length: answer_size as u32, device_writes: true };
+        if self.queue.submit(&[command, answer]).is_none() {
+            return false;
+        }
+        self.notify();
+        self.wait(1)
+    }
+}
+
+impl Gpu {
+    /// Whether the device says its display changed (desktop-k232-1:
+    /// virtio-gpu's VIRTIO_GPU_EVENT_DISPLAY in events_read - a monitor
+    /// plugged in or taken out, a host window resized); the event
+    /// cleared, so the next change is seen as new.
+    fn display_changed(&mut self) -> bool {
+        self.config_seen = false;
+        let Some(config) = self.config.as_mut() else { return false };
+        let events = config.read32(0);
+        if events & gpu::EVENT_DISPLAY == 0 {
+            return false;
+        }
+        config.write32(4, gpu::EVENT_DISPLAY);
+        true
+    }
+
+    /// Each output's monitor now (GET_DISPLAY_INFO) and, from its EDID
+    /// (GET_EDID again: a monitor plugged in is another monitor), its
+    /// size in mm (desktop-k232-2: the display's default scale is its
+    /// dpi's), said in the log and told the display on the channel its
+    /// Hello gave (desktop-k232-1, idl/gpu.idl's Outputs). `kind`:
+    /// gui::screen::OUTPUTS when the device said its display changed -
+    /// the display lays the desktop out again on those enabled, and
+    /// sends a Layout, which `relayout` shows; OUTPUTS_NOW after the
+    /// answer to Hello - only their sizes in mm are taken.
+    fn tell_outputs(&mut self, kind: u8) {
+        let Some(all) = gpu::get_display_info(self.page()).and_then(|n| {
+            let _ = self.command(n, gpu::DISPLAY_INFO_SIZE)?;
+            // SAFETY: the answer, in the command page.
+            let answer = unsafe { core::slice::from_raw_parts(self.commands.add(ANSWER_AT), gpu::DISPLAY_INFO_SIZE) };
+            gpu::displays(answer)
+        }) else {
+            println!("[gpu] the display's outputs: GET_DISPLAY_INFO did not answer - not told");
+            return;
+        };
+        let mut outputs = [gui::screen::Output::default(); gui::screen::OUTPUTS_MAX];
+        let count = (self.outputs as usize).min(gui::screen::OUTPUTS_MAX);
+        let changed = kind == gui::screen::OUTPUTS;
+        print!("{}", if changed { "[gpu] the display's configuration changed:" } else { "[gpu] the display's outputs now:" });
+        for (n, slot) in outputs.iter_mut().enumerate().take(count) {
+            match all[n] {
+                Some(r) => print!(" output {n} {}x{}", r.width, r.height),
+                None => print!(" output {n} none"),
+            }
+            *slot = all[n].map_or(gui::screen::Output::default(), |r| gui::screen::Output { on: true, width: r.width, height: r.height, mm: (0, 0) });
+        }
+        println!();
+        // Each enabled output's size in mm, from its EDID: 0 x 0 if it
+        // has none, or none that says (a projector) - scale 1.
+        for (n, slot) in outputs.iter_mut().enumerate().take(count).filter(|(_, o)| o.on) {
+            let found = if self.edid { monitor(self, n as u32) } else { None };
+            match found.as_ref().and_then(|m| m.edid.size_mm()) {
+                Some((w, h)) => {
+                    slot.mm = (w.min(u32::from(u16::MAX)) as u16, h.min(u32::from(u16::MAX)) as u16);
+                    println!("[gpu] output {n}'s monitor is {w}x{h} mm");
+                }
+                None => println!("[gpu] output {n}'s monitor says no size"),
+            }
+        }
+        let mut message = [0u8; 2 + gui::screen::OUTPUT_SIZE * gui::screen::OUTPUTS_MAX];
+        let length = gui::screen::outputs_to_bytes(kind, &outputs[..count], &mut message);
+        match self.answer {
+            Some(answer) if taaj::send(answer, &message[..length], &[]).is_ok() => {}
+            Some(_) => println!("[gpu] the display took no word of its outputs"),
+            None => println!("[gpu] no display has said hello: its outputs not told"),
+        }
+    }
+
     /// The display's Hello (k229-1): `answer` kept (an older one let
     /// go - a display started again asks anew), the cursor hidden until
     /// the display says where it is, and 1 answered if there is a
@@ -462,6 +695,12 @@ impl Gpu {
     fn hello(&mut self, answer: Handle) {
         if let Some(old) = self.answer.replace(answer) {
             let _ = taaj::close(old);
+        }
+        // A display started again (k229-compose-1): its windows are not
+        // the last one's, whatever their numbers - every share unbound.
+        if let Some(mut three) = self.three.take() {
+            three.unbind_all(self);
+            self.three = Some(three);
         }
         let ready = self.cursor_ready();
         let shown = &self.shown[..(self.scanouts as usize).min(MONITORS_MAX)];
@@ -475,6 +714,10 @@ impl Gpu {
         } else {
             println!("[gpu] the display asked for the cursor plane: none (no cursor queue) - it draws the arrow");
         }
+        // Then what each output's monitor is (desktop-k232-2): its size
+        // in mm, for the display's default scale - after the plane's
+        // answer, which the display waits for first.
+        self.tell_outputs(gui::screen::OUTPUTS_NOW);
     }
 
     /// Whether the cursor plane is ready: its resource made and given
@@ -565,6 +808,12 @@ struct Costs {
     cursor_nanoseconds: u64,
     cursor_shapes: u64,
     shape_nanoseconds: u64,
+    /// The batches with blits (k229-compose-1) since the last window
+    /// composed on the GPU was let go: copies, blits and the fenced
+    /// flushes, start to the fence's answer.
+    composed: u64,
+    composed_nanoseconds: u64,
+    composed_longest: u64,
 }
 
 impl Costs {
@@ -575,6 +824,20 @@ impl Costs {
         self.joined += batch.rects().iter().fold(Rect::default(), |all, r| if all.is_empty() { *r } else { all.union(r) }).area();
         self.nanoseconds += took;
         self.longest = self.longest.max(took);
+    }
+
+    /// The batches with blits, said and counted afresh (a window
+    /// composed on the GPU let go).
+    fn print_composed(&mut self, window: u32) {
+        if self.composed > 0 {
+            println!(
+                "[gpu] 3D: while window {window} was composed on the GPU: {} batches with blits, {} us each from the copies to the fence's answer, {} us the longest",
+                self.composed,
+                self.composed_nanoseconds / self.composed / 1000,
+                self.composed_longest / 1000
+            );
+        }
+        (self.composed, self.composed_nanoseconds, self.composed_longest) = (0, 0, 0);
     }
 
     fn print(&self, part: u32) {
@@ -614,7 +877,10 @@ fn start(info: &PciDeviceInfo, structures: &Structures, registers: Handle, dma: 
     };
     let common = region(structures.common).ok_or("its structures are not inside its BAR")?;
     // virtio-gpu's configuration: events_read, events_clear, num_scanouts.
-    let outputs = structures.device.and_then(region).map_or(1, |mut config| config.read32(8)).clamp(1, gpu::SCANOUTS_MAX as u32);
+    let mut config = structures.device.and_then(region);
+    let outputs = config.as_mut().map_or(1, |config| config.read32(8)).clamp(1, gpu::SCANOUTS_MAX as u32);
+    // And num_capsets (k229-virgl-1): the 3D capability sets, with VIRGL.
+    let capsets = config.as_mut().map_or(0, |config| config.read32(12));
     // No MSI-X: its ISR, as its own capability says - read on its pin,
     // now or once routed. None: the pin would stay up, so it is let go
     // (or never asked for), and the GPU polls.
@@ -711,8 +977,9 @@ fn start(info: &PciDeviceInfo, structures: &Structures, registers: Handle, dma: 
     // SAFETY: the command page, inside the DMA memory.
     let commands = unsafe { memory.add(commands_at as usize) };
     let edid = accepted & gpu::FEATURE_EDID != 0;
+    let virgl = accepted & virtio::virgl::FEATURE_VIRGL != 0;
     let common = region(structures.common).ok_or("its structures are not inside its BAR")?;
-    Ok((Gpu { queue, notify, common: modern::Pci(common), interrupt, isr, isr_place, commands, commands_physical: info.dma_physical + commands_at, fence: 0, resource: RESOURCE, scanouts: 1, shown: [(0, Rect::default()); MONITORS_MAX], outputs, edid, cursor, answer: None }, memory))
+    Ok((Gpu { queue, notify, common: modern::Pci(common), interrupt, isr, isr_place, commands, commands_physical: info.dma_physical + commands_at, fence: 0, resource: RESOURCE, scanouts: 1, shown: [(0, Rect::default()); MONITORS_MAX], outputs, edid, cursor, answer: None, virgl, capsets, three: None, config, config_seen: false }, memory))
 }
 
 fn main() -> i64 {
@@ -776,6 +1043,12 @@ fn main() -> i64 {
             return 3;
         }
     };
+    // "gpu3d"'s receiving end (k229-virgl-1), startup handle 5: programs'
+    // 3D contexts. Served even without VIRGL - then each Open is
+    // answered NO_3D at once, and Mesa draws on the CPU.
+    if let Some(server) = taaj::startup_handle(5) {
+        gpu.three = Some(three::Three::new(server, device, gpu.virgl, gpu.capsets));
+    }
     // The display's own size, then the biggest size that fits.
     let enabled = gpu::get_display_info(gpu.page()).and_then(|n| {
         let _ = gpu.command(n, gpu::DISPLAY_INFO_SIZE)?;
@@ -1163,21 +1436,75 @@ fn flushes_loop(mut gpu: Gpu, (mut width, mut height): (u32, u32), flushes: Hand
     // Big enough for a cursor's picture (k229-1, Shape), the biggest
     // message the display sends.
     let mut message = [0u8; abi::MESSAGE_MAX as usize];
+    // What the first wait of a batch waits on (k229-virgl-1).
+    let mut waiting: alloc::vec::Vec<Handle> = alloc::vec::Vec::new();
+    // When the display's configuration is next looked at (desktop-k232-1).
+    let mut config_due = taaj::ticks() + CONFIG_EVERY;
     loop {
         let mut batch = Batch::default();
+        // The GPU's part of the batch (k229-compose-1): blits, shown
+        // rectangles, the serial to answer.
+        let mut extra = Extra::default();
         let mut report = None;
         loop {
+            let gathered = !batch.is_empty() || !extra.is_empty();
             // The first waited for; the rest only if already there - and
             // none after a report, which closes what came before it.
-            if report.is_some() || (!batch.is_empty() && !matches!(taaj::poll(&[flushes]), Ok(Some(_)))) {
+            if report.is_some() || (gathered && !matches!(taaj::poll(&[flushes]), Ok(Some(_)))) {
                 break;
             }
+            // The display's configuration (desktop-k232-1): looked at
+            // when its interrupt was seen, and at least every
+            // CONFIG_EVERY - on MSI-X nothing else says it changed.
+            let now = taaj::ticks();
+            if gpu.config_seen || now >= config_due {
+                config_due = now + CONFIG_EVERY;
+                if gpu.display_changed() {
+                    gpu.tell_outputs(gui::screen::OUTPUTS);
+                }
+            }
+            // Programs' 3D requests (k229-virgl-1), between batches: the
+            // first wait is for a flush or one of them; each served here
+            // in turn, then the wait again.
+            if !gathered && gpu.three.is_some() {
+                waiting.clear();
+                waiting.push(flushes);
+                if let Some(three) = gpu.three.as_ref() {
+                    three.handles(&mut waiting);
+                }
+                // It ends at the pin's next ask and at the next look at the
+                // configuration (desktop-k232-1), as the wait below does.
+                let deadline = if retry.waiting() { retry.wake(u64::MAX).min(config_due) } else { config_due };
+                match taaj::object_wait_until(&waiting, deadline) {
+                    Ok(Some(n)) if n > 0 => {
+                        if let Some(mut three) = gpu.three.take() {
+                            three.serve(&mut gpu, n - 1, &mut message);
+                            gpu.three = Some(three);
+                        }
+                        // A share gone with its resource: the display told,
+                        // and what composing that window cost said - the
+                        // usual end (the program exits before the display
+                        // closes its window, so no Unbind comes).
+                        for told in gpu.three.as_ref().map_or(&[][..], |three| &three.tell[..]) {
+                            if let three::Tell::Unbound { window, .. } = *told {
+                                costs.print_composed(window);
+                            }
+                        }
+                        gpu.tell(None);
+                        continue;
+                    }
+                    // A flush, or the pin's time (below).
+                    _ => {}
+                }
+            }
             // While the pin is still to be asked for, the first wait
-            // ends at the next ask.
-            if batch.is_empty() && retry.waiting() {
-                if matches!(taaj::object_wait_until(&[flushes], retry.wake(u64::MAX)), Ok(None)) {
+            // ends at the next ask; and at the next look at the
+            // configuration.
+            if !gathered {
+                let wake = if retry.waiting() { retry.wake(u64::MAX).min(config_due) } else { config_due };
+                if matches!(taaj::object_wait_until(&[flushes], wake), Ok(None)) {
                     let now = taaj::ticks();
-                    if retry.due(now) {
+                    if retry.waiting() && retry.due(now) {
                         if gpu.take_pin(device) {
                             retry.done();
                             on_pin_flushed = false;
@@ -1243,6 +1570,55 @@ fn flushes_loop(mut gpu: Gpu, (mut width, mut height): (u32, u32), flushes: Hand
                             costs.cursor_nanoseconds += taaj::monotonic_ns() - start;
                             continue;
                         }
+                        // The GPU's composition (k229-compose-1).
+                        if field(0) == compose::MARK_BIND {
+                            let proof = handle.take();
+                            match (proof, gpu.three.take()) {
+                                (Some(proof), Some(mut three)) => {
+                                    let screen = gpu.resource;
+                                    three.bind(&mut gpu, field(1), field(2), proof, screen);
+                                    gpu.three = Some(three);
+                                }
+                                (proof, three) => {
+                                    gpu.three = three;
+                                    if let Some(proof) = proof {
+                                        let _ = taaj::close(proof);
+                                    }
+                                }
+                            }
+                            gpu.tell(None);
+                            continue;
+                        }
+                        if field(0) == compose::MARK_UNBIND {
+                            costs.print_composed(field(1));
+                            if let Some(mut three) = gpu.three.take() {
+                                three.unbind(&mut gpu, field(1));
+                                gpu.three = Some(three);
+                            }
+                            continue;
+                        }
+                        if field(0) == compose::MARK_BLIT {
+                            let second = rects.next().and_then(compose::fields);
+                            if let (Some(first), Some(second)) = (compose::fields(one), second) {
+                                if let Some(place) = compose::blit_of(first, second) {
+                                    extra.blit(place);
+                                }
+                            }
+                            continue;
+                        }
+                        if field(0) == compose::MARK_SHOW {
+                            if let Some(r) = compose::fields(one).and_then(compose::show_of) {
+                                // Cut to the screen, as a Flush's.
+                                let (x, y) = (r.x.min(width), r.y.min(height));
+                                let (right, bottom) = (x.saturating_add(r.width).min(width), y.saturating_add(r.height).min(height));
+                                extra.show(Rect { x, y, width: right - x, height: bottom - y });
+                            }
+                            continue;
+                        }
+                        if field(0) == compose::MARK_PRESENT {
+                            extra.ask(field(1));
+                            continue;
+                        }
                         if field(0) == gpu::MARK_SHAPE {
                             // Its picture is the rest of the message.
                             let start = taaj::monotonic_ns();
@@ -1266,9 +1642,15 @@ fn flushes_loop(mut gpu: Gpu, (mut width, mut height): (u32, u32), flushes: Hand
                                 *monitor = Rect { x: f(0), y: f(1), width: f(2), height: f(3) };
                             }
                             batch = Batch::default();
+                            extra = Extra::default();
                             match pieces.and_then(|(runs, room)| relayout(&mut gpu, runs, room, &monitors[..count])) {
                                 Some((w, h)) => {
                                     (width, height, stride) = (w, h, w * 4);
+                                    // The screen's resource made anew: the
+                                    // compositor attaches it again.
+                                    if let Some(three) = gpu.three.as_mut() {
+                                        three.screen_changed();
+                                    }
                                     // The cursor where it was, on the
                                     // new scanouts; the display sends
                                     // its new place after the layout.
@@ -1296,13 +1678,25 @@ fn flushes_loop(mut gpu: Gpu, (mut width, mut height): (u32, u32), flushes: Hand
                 }
             }
         }
-        if !batch.is_empty() {
+        if !batch.is_empty() || !extra.is_empty() {
             let start = taaj::monotonic_ns();
-            let shown = gpu.flush(&batch, stride);
+            let shown = gpu.flush_composed(&batch, &extra, stride, (width, height));
+            // Its frame requests answered now (k229-compose-1): the last
+            // flush's fence came back, the host's GL has drawn it.
+            gpu.tell(extra.present.filter(|_| shown));
+            if extra.dropped > 0 {
+                println!("[gpu] 3D: {} blits of a batch dropped (more than {})", extra.dropped, compose::BLITS_MAX);
+            }
             if !shown {
                 println!("[gpu] a flush failed");
             }
-            costs.add(&batch, taaj::monotonic_ns() - start);
+            let took = taaj::monotonic_ns() - start;
+            costs.add(&batch, took);
+            if !extra.blits().is_empty() {
+                costs.composed += 1;
+                costs.composed_nanoseconds += took;
+                costs.composed_longest = costs.composed_longest.max(took);
+            }
             flushed += 1;
             if flushed == 1 {
                 println!("[gpu] the display's first flush shown");

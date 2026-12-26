@@ -774,7 +774,9 @@ unsafe fn write_part(fd: c_int, buffer: *const c_void, count: usize, after_some:
     // The table is let go: a write may wait for room (see STATE).
     match open {
         Open::Output => output(bytes, after_some),
-        Open::Error | Open::Terminal => taaj::write_error(bytes).map_or_else(|_| fail(EIO), |_| count as isize),
+        // The terminal asked first where it is the screen (K45's SIGTTOU),
+        // its answer judged by libc (`terminal::goes_on`, k45-2).
+        Open::Error | Open::Terminal => written(taaj::write_error_judged(bytes, crate::terminal::goes_on), count),
         // The socket's lock let go before a broken pipe is said: a
         // SIGPIPE handler may use the socket (k264-2).
         Open::Socket(socket) => {
@@ -946,14 +948,19 @@ pub unsafe extern "C" fn __taaj_file_map(fd: c_int, offset: i64, length: u64, ob
     }
     let Some(Open::File(file)) = with(|state| state.entry(fd)) else { return -1 };
     let Ok(offset) = u64::try_from(offset) else { return -1 };
-    if offset % taaj::files::MAP_ALIGN != 0 || length == 0 || length > taaj::files::MAP_MAX {
+    // Past one MAP: a paged object (J29 part 2, MAP_PAGED) - its pages
+    // read by the service as they are touched, the file's bytes as they
+    // were when it was made.
+    let paged = length > taaj::files::MAP_MAX;
+    if offset % taaj::files::MAP_ALIGN != 0 || length == 0 || length > taaj::files::PAGED_MAX {
         return -1;
     }
     let file = file.lock();
     if !file.reads() {
         return -1;
     }
-    match file.file.map(offset, length) {
+    let flags = if paged { taaj::files::MAP_PAGED } else { 0 };
+    match file.file.map_flags(offset, length, flags) {
         Ok((handle, bytes)) => {
             // SAFETY: the caller's promise; neither is null.
             unsafe {
@@ -1305,7 +1312,10 @@ pub extern "C" fn isatty(fd: c_int) -> c_int {
     let no = with(|state| match usize::try_from(fd).ok().and_then(|fd| state.table.get(fd)).and_then(Option::as_ref) {
         Some(Open::Output) if taaj::output_is_screen() => 0,
         Some(Open::Input) if taaj::input_is_keyboard() => 0,
-        Some(Open::Error | Open::Terminal) => 0,
+        // Standard error sent to a file at the keyboard (`2> FILE`,
+        // j82-shell-1) is not a terminal.
+        Some(Open::Error) if taaj::error_is_screen() => 0,
+        Some(Open::Terminal) => 0,
         Some(_) => ENOTTY,
         None => EBADF,
     });
@@ -1387,6 +1397,23 @@ pub extern "C" fn fsync(fd: c_int) -> c_int {
         },
         Ok(None) => 0,
         Err(code) => fail(code),
+    }
+}
+
+/// `sync()`: what was written put on the disk (mesa-1: Mesa's ddebug
+/// driver calls it after writing a dump). What this program wrote is
+/// at the file services already but for what a service holds of a file
+/// still open (smallfiles-3, above), so every file open here is asked
+/// as fsync asks one; other programs' files are theirs to fsync. POSIX
+/// lets sync return before the writing is done, and gives it no
+/// failure to report: a file that cannot say is passed over.
+#[no_mangle]
+pub extern "C" fn sync() {
+    let files: Vec<_> = with(|state| {
+        state.table.iter().filter_map(|open| if let Some(Open::File(file)) = open { Some(file.clone()) } else { None }).collect()
+    });
+    for file in files {
+        let _ = file.lock().file.stat();
     }
 }
 
@@ -1511,7 +1538,18 @@ fn output(bytes: &[u8], after_some: bool) -> isize {
             Ok(()) => count,
             Err((went, error)) => crate::pipes::went_or(went, error, after_some),
         },
-        _ => taaj::write(bytes).map_or_else(|_| fail(EIO), |_| count),
+        _ => written(taaj::write_judged(bytes, crate::terminal::goes_on), count as usize),
+    }
+}
+
+/// What a write to the screen (or the log) returns: `count`, or -1 and
+/// errno - the terminal's refusal as libc says it (`terminal::refused`:
+/// EIO for an orphaned job, k45-2), EIO for a write that failed.
+fn written(result: Result<u64, taaj::Unwritten>, count: usize) -> isize {
+    match result {
+        Ok(_) => count as isize,
+        Err(taaj::Unwritten::Terminal(wait)) => fail(crate::terminal::refused(wait)),
+        Err(taaj::Unwritten::Failed(_)) => fail(EIO),
     }
 }
 

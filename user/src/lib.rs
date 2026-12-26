@@ -51,6 +51,8 @@ pub mod pool;
 pub mod pty;
 pub mod thread;
 pub mod window;
+// A program's own 3D context on the GPU (K229, k229-virgl-1).
+pub mod gpu3d;
 pub mod wav;
 /// What every application with a window does (K121).
 pub mod app;
@@ -61,7 +63,7 @@ pub mod chosen;
 
 use core::arch::asm;
 use core::fmt::{self, Write};
-use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicPtr, AtomicU32, AtomicU64, Ordering};
 
 pub use abi::{call, rights, Error};
 pub use allocator::{heap_free_blocks, heap_from_swap, heap_regions, heap_swap_service, heap_usage};
@@ -206,38 +208,108 @@ pub const LOG_IS_SCREEN: bool = cfg!(not(target_arch = "x86_64"));
 /// only work, and a program that writes for ever (`yes`) would never
 /// stop. (Unix does this with a signal, SIGPIPE.) Few programs check
 /// what a print returned, so it cannot be left to them.
+///
+/// Before a write to the screen, the terminal is asked whether a job in
+/// the background may (K45's SIGTTOU, `terminal_wait`): it may be
+/// stopped there until it is in front, and a job whose shell has ended
+/// is refused (Err(AccessDenied); C's EIO).
 pub fn write(bytes: &[u8]) -> Result<u64, Error> {
+    write_judged(bytes, TerminalWait::goes_on).map_err(Unwritten::error)
+}
+
+/// `write`, with the terminal's answer judged by `goes_on` before a
+/// byte goes (k45-2): libc's write says what a refusal is to C - EIO
+/// for an orphaned job, and (TheJat-WSL's eintr-1) EINTR for a caught
+/// signal. Asked only when the bytes go to the screen. A closure, so
+/// that a judge may hold what it saw before the wait (eintr-1's
+/// `Unless::restartable()`, whose `ran()` tells a handler without
+/// SA_RESTART from one with it).
+pub fn write_judged(bytes: &[u8], goes_on: impl FnOnce(TerminalWait) -> bool) -> Result<u64, Unwritten> {
     match stdout() {
         Some(screen) if output_is_screen() => {
+            ask_terminal(goes_on)?;
             write_to_display(screen, bytes);
             if LOG_IS_SCREEN {
                 return Ok(bytes.len() as u64);
             }
-            debug_write(bytes)
+            debug_write(bytes).map_err(Unwritten::Failed)
         }
         Some(output) => match write_to_stream(output, bytes) {
             Ok(()) => Ok(bytes.len() as u64),
             Err(Error::PeerClosed) => exit(abi::NO_READER),
-            Err(error) => Err(error),
+            Err(error) => Err(Unwritten::Failed(error)),
         },
-        None => debug_write(bytes),
+        None => debug_write(bytes).map_err(Unwritten::Failed),
     }
+}
+
+/// Why a write did not happen (k45-2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Unwritten {
+    /// The terminal's answer, refused by the caller's `goes_on` before a
+    /// byte went (`terminal_wait`).
+    Terminal(TerminalWait),
+    /// The write failed.
+    Failed(Error),
+}
+
+impl Unwritten {
+    /// As an Error, for `write`'s callers: a refusal by the terminal is
+    /// AccessDenied - not allowed to write there now.
+    pub fn error(self) -> Error {
+        match self {
+            Unwritten::Terminal(_) => Error::AccessDenied,
+            Unwritten::Failed(error) => error,
+        }
+    }
+}
+
+/// The terminal asked before a write to the screen (`terminal_wait`),
+/// its answer judged by `goes_on`.
+fn ask_terminal(goes_on: impl FnOnce(TerminalWait) -> bool) -> Result<(), Unwritten> {
+    let wait = terminal_wait(abi::job_terminal::OUTPUT);
+    if goes_on(wait) { Ok(()) } else { Err(Unwritten::Terminal(wait)) }
 }
 
 /// Writes raw bytes to standard error: where a program says what went
 /// wrong, apart from what it was asked to produce. `eprintln!` ends up
-/// here. For now that is always the screen (and the debug log, as for
-/// anything shown there) - so it is written as text for the display
-/// is written, and given up on if the display has stopped. A program started
-/// without one - a service, a test - has only the debug log.
+/// here. Usually that is the screen (and the debug log, as for anything
+/// shown there) - so it is written as text for the display is written,
+/// and given up on if the display has stopped. Sent to a file or another
+/// program (`2> FILE`, `startup::ERROR_ELSEWHERE`, j82-shell-1) it is
+/// written as any such output is: waited for, never dropped, and not
+/// copied to the log - a reader that has gone is said as an error, not
+/// an end of the program (its errors are not its result). A program
+/// started without one - a service, a test - has only the debug log.
 pub fn write_error(bytes: &[u8]) -> Result<u64, Error> {
-    if let Some(screen) = flagged_handle(abi::startup::STDERR) {
-        write_to_display(screen, bytes);
+    write_error_judged(bytes, TerminalWait::goes_on).map_err(Unwritten::error)
+}
+
+/// `write_error`, with the terminal's answer judged by `goes_on`, as
+/// `write_judged`.
+pub fn write_error_judged(bytes: &[u8], goes_on: impl FnOnce(TerminalWait) -> bool) -> Result<u64, Unwritten> {
+    if let Some(channel) = flagged_handle(abi::startup::STDERR) {
+        // Where the bytes go is decided before the terminal is asked: a
+        // write that does not go to the screen never stops (K45, k45-2).
+        // A file or another program (`2> FILE`, j82-shell-1) is written
+        // as any such output is, and the terminal never asked.
+        if !error_is_screen() {
+            return write_to_stream(channel, bytes).map(|()| bytes.len() as u64).map_err(Unwritten::Failed);
+        }
+        ask_terminal(goes_on)?;
+        write_to_display(channel, bytes);
         if LOG_IS_SCREEN {
             return Ok(bytes.len() as u64);
         }
     }
-    debug_write(bytes)
+    debug_write(bytes).map_err(Unwritten::Failed)
+}
+
+/// Whether standard error is the screen, as it is unless its starter
+/// said otherwise (`startup::ERROR_ELSEWHERE`): libc asks, for the
+/// terminal (`isatty(2)`).
+pub fn error_is_screen() -> bool {
+    stderr().is_some() && STARTUP_ARGUMENT.load(Ordering::Relaxed) & abi::startup::ERROR_ELSEWHERE == 0
 }
 
 /// Whether standard output is the screen - someone is looking at it -
@@ -1549,6 +1621,23 @@ pub fn sched_group_create(parent: Option<Handle>) -> Result<Handle, Error> {
     abi::decode(syscall(call::SCHED_GROUP_CREATE, parent.unwrap_or(0), 0, 0))
 }
 
+/// Sets the weight of the group `group` names (K100, k100-weight-1):
+/// abi::sched::WEIGHT_MIN to WEIGHT_MAX, the default 100 - groups in one
+/// parent share it in proportion to their weights. Needs WRITE on the
+/// handle, which only the maker of a group inside a group it holds has.
+/// Returns the weight it had.
+pub fn sched_group_set_weight(group: Handle, weight: u64) -> Result<u64, Error> {
+    if weight == 0 {
+        return Err(Error::InvalidArgument);
+    }
+    abi::decode(syscall(call::SCHED_GROUP_WEIGHT, group, weight, 0))
+}
+
+/// The weight of the group `group` names (K100, k100-weight-1).
+pub fn sched_group_weight(group: Handle) -> Result<u64, Error> {
+    abi::decode(syscall(call::SCHED_GROUP_WEIGHT, group, 0, 0))
+}
+
 /// The calling thread runs on `context` from now on (K97): at its
 /// priority, and within its budget.
 pub fn sched_context_bind(context: Handle) -> Result<(), Error> {
@@ -1588,6 +1677,114 @@ pub fn alarm_every(nanoseconds: u64, interval: u64) -> Result<u64, Error> {
 /// The nanoseconds this process's alarm has left, or 0: nothing changes.
 pub fn alarm_left() -> u64 {
     abi::decode(syscall(call::ALARM, 0, 0, 1)).unwrap_or(0)
+}
+
+/// Sets a job's word at its terminal (K45's SIGTTOU, k45-k253-1, k45-2):
+/// abi::job_terminal's BACKGROUND and TOSTOP, on the job's group of
+/// processes (`group`, sched_group_create's handle, with KILL) - every
+/// program in it, and every program they start, now and later. The
+/// shell's, for each of its jobs; this program becomes the one whose
+/// end orphans the job.
+pub fn job_terminal_set(group: Handle, word: u64) -> Result<(), Error> {
+    abi::decode(syscall(call::JOB_TERMINAL, group, abi::job_terminal::SET, word)).map(|_| ())
+}
+
+/// The word: this program's (`abi::signal::SELF`: its job's, and an
+/// outer job's around it, together), a program's it holds with KILL, or
+/// a group's own.
+pub fn job_terminal_get(handle: Handle) -> Result<u64, Error> {
+    abi::decode(syscall(call::JOB_TERMINAL, handle, abi::job_terminal::GET, 0))
+}
+
+/// Sends `signal` to every program of the job's group `group` (held
+/// with KILL) - its programs and the programs they started, as POSIX's
+/// killpg (k45-2): the shell's `fg` and `bg` continue a grandchild
+/// stopped by SIGTTOU so.
+pub fn job_terminal_signal(group: Handle, signal: u64) -> Result<(), Error> {
+    abi::decode(syscall(call::JOB_TERMINAL, group, abi::job_terminal::SIGNAL, signal)).map(|_| ())
+}
+
+/// What `terminal_wait` found (K45's SIGTTOU, k45-2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TerminalWait {
+    /// Go ahead: in front, or a write with `tostop` off, or SIGTTOU
+    /// ignored or blocked - or a kernel that does not know the call.
+    Go,
+    /// A signal was caught by a handler before the program could go on:
+    /// SIGTTOU itself, or one that came while it was stopped (SIGCONT's
+    /// handler too) - Linux's write would fail with EINTR, unless the
+    /// handler has SA_RESTART. TheJat-WSL's eintr-1 maps it so in libc.
+    Caught,
+    /// The job is behind and its shell has ended: nobody can bring it in
+    /// front, so the write or the change is refused (POSIX's EIO for an
+    /// orphaned process group). Nothing was sent.
+    Orphaned,
+}
+
+impl TerminalWait {
+    /// Whether a program of this library's own goes on: all but an
+    /// orphaned job's. (A Caught it has no handler to be told of: it
+    /// goes on, as before k45-2.)
+    pub fn goes_on(self) -> bool {
+        self != TerminalWait::Orphaned
+    }
+}
+
+/// libc's two answers for `terminal_wait` (k45-2): whether this
+/// program writes to its terminal or changes its settings without
+/// asking - true while it ignores SIGTTOU or the calling thread blocks
+/// it, POSIX's two exceptions (only libc knows its mask: a blocked
+/// signal is one signal.c catches to keep, and the kernel, asked, would
+/// send it) - and how many of its handlers have run (signal.c's count),
+/// to tell a signal caught while stopped. Null: a program of this
+/// library's own - it asks always (the kernel knows what it ignores and
+/// holds), and has no handlers.
+static TERMINAL_UNASKED: AtomicPtr<()> = AtomicPtr::new(core::ptr::null_mut());
+static HANDLERS_RUN: AtomicPtr<()> = AtomicPtr::new(core::ptr::null_mut());
+
+/// Sets `terminal_wait`'s two questions for libc (TERMINAL_UNASKED,
+/// HANDLERS_RUN).
+pub fn set_terminal_hooks(unasked: fn() -> bool, handlers_run: fn() -> u64) {
+    HANDLERS_RUN.store(handlers_run as *mut (), Ordering::Release);
+    TERMINAL_UNASKED.store(unasked as *mut (), Ordering::Release);
+}
+
+/// Before this program writes to its terminal (`what` OUTPUT) or
+/// changes its settings (SETTINGS): the kernel asked whether a job in
+/// the background may (JOB_TERMINAL's CHECK, K45's SIGTTOU). Stopped by
+/// SIGTTOU, it asks again once continued - with `fg` it is in front and
+/// goes on, with `bg` it is stopped again, as POSIX's write is retried -
+/// unless a handler ran meanwhile (a signal caught while it was
+/// stopped, or SIGCONT's): then Caught, as Linux's write ends with
+/// EINTR. SIGTTOU caught by a handler: Caught, the handler run. A job
+/// whose shell has ended: Orphaned. Its caller decides what each means
+/// (`TerminalWait::goes_on`, libc's `terminal::goes_on`). One call per
+/// write to the screen - nothing next to the terminal's work to draw it.
+pub fn terminal_wait(what: u64) -> TerminalWait {
+    let unasked = TERMINAL_UNASKED.load(Ordering::Acquire);
+    if !unasked.is_null() {
+        // SAFETY: set only by `set_terminal_hooks`, from a `fn() -> bool`.
+        let unasked: fn() -> bool = unsafe { core::mem::transmute(unasked) };
+        if unasked() {
+            return TerminalWait::Go;
+        }
+    }
+    let handlers_run = || {
+        let count = HANDLERS_RUN.load(Ordering::Acquire);
+        // SAFETY: set only by `set_terminal_hooks`, from a `fn() -> u64`.
+        (!count.is_null()).then(|| unsafe { core::mem::transmute::<*mut (), fn() -> u64>(count) }())
+    };
+    let before = handlers_run();
+    loop {
+        match abi::decode(syscall(call::JOB_TERMINAL, abi::signal::SELF, abi::job_terminal::CHECK, what)) {
+            Ok(abi::job_terminal::STOPPED) if handlers_run() != before => return TerminalWait::Caught,
+            Ok(abi::job_terminal::STOPPED) => {}
+            Ok(abi::job_terminal::CAUGHT) => return TerminalWait::Caught,
+            Ok(abi::job_terminal::ORPHANED) => return TerminalWait::Orphaned,
+            // GO, or a kernel that does not know the call: on, as before.
+            _ => return TerminalWait::Go,
+        }
+    }
 }
 
 /// Sends `signal` to `process` (a handle with the KILL right, or
@@ -1698,14 +1895,16 @@ pub fn cpu_features(which: u64) -> Result<u64, Error> {
 
 /// The size of a page on this machine, in bytes (K161): what memory
 /// objects, reservations and protections are counted in. Asked of the
-/// kernel once, then remembered.
+/// kernel once, then remembered. The one source every program and libc
+/// (sysconf, getpagesize, AT_PAGESZ) reads; always a power of two from
+/// abi::PAGE_SIZE_MIN to abi::PAGE_SIZE_MAX (`abi::page_size_from`).
 pub fn page_size() -> u64 {
     static KNOWN: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
     let known = KNOWN.load(core::sync::atomic::Ordering::Relaxed);
     if known != 0 {
         return known;
     }
-    let size = abi::decode(syscall(call::PAGE_SIZE, 0, 0, 0)).unwrap_or(abi::PAGE_SIZE_MIN);
+    let size = abi::page_size_from(syscall(call::PAGE_SIZE, 0, 0, 0));
     KNOWN.store(size, core::sync::atomic::Ordering::Relaxed);
     size
 }

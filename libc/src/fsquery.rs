@@ -25,7 +25,7 @@ use alloc::vec::Vec;
 use core::ffi::{c_char, c_int, c_void};
 use core::ptr;
 
-use taaj::files::{valid_attribute_value, FileError, LiveEvent, Status, ATTRIBUTE_VALUE_MAX};
+use taaj::files::{valid_attribute_value, FileError, LiveEvent, Status, ATTRIBUTE_SENT_MAX};
 
 use crate::at::AT_FDCWD;
 use crate::descriptors::{fail, reason, text, with};
@@ -144,7 +144,8 @@ pub unsafe extern "C" fn fs_read_attr(fd: c_int, attribute: *const c_char, _kind
 /// attribute is `type` with `length` bytes at `pos` (what was before
 /// `pos` kept, if it was of that type; zeros if there was less). How
 /// many were written. EINVAL if the value is not one `type` can be (an
-/// int32 is four bytes), E2BIG past ATTRIBUTE_VALUE_MAX.
+/// int32 is four bytes), E2BIG past ATTRIBUTE_SENT_MAX (what a request
+/// carries: XATTR_SIZE_MAX).
 ///
 /// # Safety
 /// `attribute` a string; `buffer` `length` bytes.
@@ -163,7 +164,7 @@ pub unsafe extern "C" fn fs_write_attr(fd: c_int, attribute: *const c_char, kind
         let target = Target::fd(fd)?;
         let from = usize::try_from(pos).map_err(|_| EINVAL)?;
         let end = from.checked_add(length).ok_or(crate::errno::E2BIG)?;
-        if end > ATTRIBUTE_VALUE_MAX {
+        if end > ATTRIBUTE_SENT_MAX {
             return Err(crate::errno::E2BIG);
         }
         let mut value = if from == 0 {
@@ -445,6 +446,12 @@ pub unsafe extern "C" fn fs_open_query(directory: *const c_char, query: *const c
                 Some(LiveEvent::Entered(path)) => found.push(path),
                 Some(LiveEvent::Current) => break,
                 Some(LiveEvent::Left(path)) => found.retain(|p| *p != path),
+                // Never before Current, nor asked for (live_query, not
+                // live_query_moves): kept true all the same.
+                Some(LiveEvent::Moved(from, to)) => {
+                    found.retain(|p| *p != from);
+                    found.push(to);
+                }
                 Some(LiveEvent::Overflowed | LiveEvent::Ended) => return Err(crate::errno::EIO),
                 None => return Err(ETIMEDOUT),
             }
@@ -536,6 +543,12 @@ pub unsafe extern "C" fn fs_read_query_update(query: *mut Dir, update: *mut Quer
         Some(LiveEvent::Overflowed) => (B_QUERY_OVERFLOWED, String::new()),
         Some(LiveEvent::Current) => return 0,
         Some(LiveEvent::Ended) => (B_QUERY_ENDED, String::new()),
+        // Haiku's live query has no move (B_ENTRY_MOVED is the node
+        // monitor's), so fs_open_query asks for none (live_query, not
+        // live_query_moves, live-links-1) and none comes. Were one to,
+        // one update cannot say two paths: the caller is told to ask
+        // the whole query again, as after lost changes.
+        Some(LiveEvent::Moved(..)) => (B_QUERY_OVERFLOWED, String::new()),
     };
     // SAFETY: the caller's promise: an update, 4096 bytes of path.
     let update = unsafe { &mut *update };

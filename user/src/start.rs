@@ -111,6 +111,10 @@ pub struct Given {
     /// (`Given::inherited`): without it, what the program printed
     /// reached the screen and never the log (start-stdout-1).
     pub screen: bool,
+    /// The error channel is not the screen (`startup::ERROR_ELSEWHERE`,
+    /// j82-shell-1): this program's own, sent to a file at the keyboard
+    /// (`Given::inherited`) - so the program writes it as a stream.
+    pub error_elsewhere: bool,
     /// Started stopped (`abi::init::STOPPED`, debug-server-2): its first
     /// thread waits before its first instruction, for the debugger that
     /// holds the returned handle (`op::WAIT` says `reason::ENTRY`).
@@ -118,6 +122,12 @@ pub struct Given {
     /// Not to pass on the right to write the kernel's log (K111), which
     /// the program is otherwise given if this one has it.
     pub no_log: bool,
+    /// The group of processes to start it in (K100's group handle, kept
+    /// by the caller - a copy without KILL is handed over), instead of
+    /// one made for it beside this program. A job's group, with its word
+    /// at the terminal (K45's SIGTTOU, k45-2): the program is behind or
+    /// in front as the group's word says from its first instruction.
+    pub group: Option<Handle>,
     /// This program's names (its channel to the registry,
     /// startup::SERVICES) handed down, so the new one has the services
     /// this one has and no more - as libc's posix_spawn does. Without
@@ -133,7 +143,18 @@ impl Given {
         let rights = abi::rights::SEND | abi::rights::DUPLICATE | abi::rights::TRANSFER;
         let copy = |handle: Option<Handle>| handle.and_then(|handle| crate::duplicate(handle, rights).ok());
         let output = copy(crate::stdout());
-        Given { output, input: None, error: copy(crate::stderr()), screen: output.is_some() && crate::output_is_screen(), stopped: false, no_log: false, services: false }
+        let error = copy(crate::stderr());
+        Given {
+            output,
+            input: None,
+            error,
+            screen: output.is_some() && crate::output_is_screen(),
+            error_elsewhere: error.is_some() && !crate::error_is_screen(),
+            stopped: false,
+            no_log: false,
+            services: false,
+            group: None,
+        }
     }
 }
 
@@ -321,6 +342,9 @@ fn ask_init(init: Handle, name: &str, path: &str, image: Option<Handle>, argumen
     }
     if let Some(error) = given.error {
         flags |= abi::startup::STDERR;
+        if given.error_elsewhere {
+            flags |= abi::startup::ERROR_ELSEWHERE;
+        }
         handles.push(error);
     }
     // Its group of processes (K100, startup::GROUP in the request's
@@ -331,11 +355,16 @@ fn ask_init(init: Handle, name: &str, path: &str, image: Option<Handle>, argumen
     // put it among the sessions.
     // A session's program is not this program's helper: init gives it a
     // group of its own among the sessions, as the console's shell has.
-    if session.is_none() {
-        if let Ok(made) = crate::sched_group_create(None) {
-            handles.push(made);
-            flags |= abi::startup::GROUP;
-        }
+    // Or the one the caller names (`Given::group`, k45-2), a copy
+    // without KILL: the program cannot set its job's word or signal it.
+    let group = match given.group {
+        Some(group) => crate::duplicate(group, abi::rights::DUPLICATE | abi::rights::TRANSFER).ok(),
+        None if session.is_none() => crate::sched_group_create(None).ok(),
+        None => None,
+    };
+    if let Some(group) = group {
+        handles.push(group);
+        flags |= abi::startup::GROUP;
     }
     let request = abi::init::Run {
         // The kernel's log (K111): passed on only if this program may.

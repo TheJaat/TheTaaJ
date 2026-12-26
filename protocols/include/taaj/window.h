@@ -24,6 +24,11 @@
 #define WINDOW_OP_OPACITY 15
 #define WINDOW_OP_CHOOSE 16
 #define WINDOW_OP_DONE 17
+#define WINDOW_OP_FRAME 18
+#define WINDOW_OP_SCALED 19
+#define WINDOW_OP_DRAG_FILE 20
+#define WINDOW_OP_DROPS 21
+#define WINDOW_OP_BUFFER 22
 
 /* The client's version of the protocol; the service answers with its own (a reply of a byte, 0, and its version as a u16), or closes the answer if it serves none older. Handles: answer. Its length, or 0 if it does not fit. */
 static inline size_t window_version_encode(unsigned char *out, size_t room, uint16_t version)
@@ -235,6 +240,63 @@ static inline size_t window_done_encode(unsigned char *out, size_t room, uint8_t
     if (!taaj_put_u8(out, room, &at, 17))
         return 0;
     if (!taaj_put_u8(out, room, &at, kept))
+        return 0;
+    return at;
+}
+
+/* Program to server (window-frames-1): tell me when what this window has damaged so far is on the screen - answered by the event Shown with this `serial`, once: after the frame that composes it is drawn and flushed; with no damage waiting, at the display's next tick; a window minimised, or the screen off, at most one a second (throttled, never not at all). One waits a window: a second before the first is answered answers the first at once, discarded (its pixels were drawn over before they were shown). A display that does not know it ignores it - the program then paces itself. Handles: none. Its length, or 0 if it does not fit. */
+static inline size_t window_frame_encode(unsigned char *out, size_t room, uint32_t serial)
+{
+    size_t at = 0;
+    if (!taaj_put_u8(out, room, &at, 18))
+        return 0;
+    if (!taaj_put_u32(out, room, &at, serial))
+        return 0;
+    return at;
+}
+
+/* Program to server (desktop-k232-1): the window's pixels are drawn at this scale from the next Resized on, 1 to 3 of its pixels to each of the desktop's. The first says the program can draw at any scale it is told (the event Scale); until then the window is drawn at 1 and enlarged by the display, as every window was. Each Scale is answered with this, then the Resized that answers the Resize after it. Everything the program says stays in its own pixels. Handles: none. Its length, or 0 if it does not fit. */
+static inline size_t window_scaled_encode(unsigned char *out, size_t room, uint8_t scale)
+{
+    size_t at = 0;
+    if (!taaj_put_u8(out, room, &at, 19))
+        return 0;
+    if (!taaj_put_u8(out, room, &at, scale))
+        return 0;
+    return at;
+}
+
+/* Program to server, while the user's press in its window is held (desktop-k232-1, K233): a file joins the drag under way from this window, or starts one - its plain name (no '/', not . or .., at most 64 bytes), `writable` 1 if the window it is dropped on may write it. The one handle is the file, opened by this program: read-only unless `writable`. Let go over a window that takes drops (Drops), that window is sent Dropped with the file; over one that does not, the drag's text, if any, is pasted as before and the file given to no one; Escape, nothing. Handles: file. Its length, or 0 if it does not fit. */
+static inline size_t window_drag_file_encode(unsigned char *out, size_t room, uint8_t writable, const void *name, size_t name_length)
+{
+    size_t at = 0;
+    if (!taaj_put_u8(out, room, &at, 20))
+        return 0;
+    if (!taaj_put_u8(out, room, &at, writable))
+        return 0;
+    if (!taaj_put_text(out, room, &at, name, name_length))
+        return 0;
+    return at;
+}
+
+/* Program to server (desktop-k232-1): files may (1) or may not (0) be dropped on this window; every window starts not taking them. Handles: none. Its length, or 0 if it does not fit. */
+static inline size_t window_drops_encode(unsigned char *out, size_t room, uint8_t on)
+{
+    size_t at = 0;
+    if (!taaj_put_u8(out, room, &at, 21))
+        return 0;
+    if (!taaj_put_u8(out, room, &at, on))
+        return 0;
+    return at;
+}
+
+/* Program to server (k229-compose-1, K229 step 3; request 22, after desktop-k232-1's 19-21): this window's pixels are a GPU resource the program draws into with virgl, shared by the GPU's driver (gpu3d.idl's Share) - its number and its proof. The display composes it on the GPU in place of the window's memory, until the window closes, it is resized, or Buffer comes with share 0 (no handle): the memory again. Answered by the event Buffered. Damage, Frame and the rest work as ever; Frame's Shown comes once the host's GPU has drawn the frame. Handles: proof. Its length, or 0 if it does not fit. */
+static inline size_t window_buffer_encode(unsigned char *out, size_t room, uint32_t share)
+{
+    size_t at = 0;
+    if (!taaj_put_u8(out, room, &at, 22))
+        return 0;
+    if (!taaj_put_u32(out, room, &at, share))
         return 0;
     return at;
 }
@@ -543,6 +605,58 @@ static inline size_t window_chosen_encode(unsigned char *out, size_t room, uint8
     if (!taaj_put_u8(out, room, &at, status))
         return 0;
     if (!taaj_put_text(out, room, &at, name, name_length))
+        return 0;
+    return at;
+}
+
+/* Server to program: kind 22 (SHOWN), the answer to Frame (window-frames-1) - its `serial`; `shown` 1 drawn on the screen; 0 not drawn - the window minimised or the screen off, answered throttled; 2 discarded - drawn over by the window's next frame before it was shown; `time` the monotonic clock's nanoseconds (CLOCK_MONOTONIC) when the frame was flushed, or when it was answered if not shown; `refresh` nanoseconds from one of the display's frames to the next (its tick, 10,000,000). Handles: none. Its length, or 0 if it does not fit. */
+static inline size_t window_shown_encode(unsigned char *out, size_t room, uint8_t kind, uint32_t serial, uint8_t shown, uint64_t time, uint32_t refresh)
+{
+    size_t at = 0;
+    if (!taaj_put_u8(out, room, &at, kind))
+        return 0;
+    if (!taaj_put_u32(out, room, &at, serial))
+        return 0;
+    if (!taaj_put_u8(out, room, &at, shown))
+        return 0;
+    if (!taaj_put_u64(out, room, &at, time))
+        return 0;
+    if (!taaj_put_u32(out, room, &at, refresh))
+        return 0;
+    return at;
+}
+
+/* Server to program, to a window that sent Scaled (desktop-k232-1): kind 23 (SCALE), draw at this scale, 1 to 3 - that of the monitor holding most of the window; sent when it first says Scaled and whenever the scale changes, then a Resize to its size at that scale. Handles: none. Its length, or 0 if it does not fit. */
+static inline size_t window_scale_encode(unsigned char *out, size_t room, uint8_t kind, uint8_t scale)
+{
+    size_t at = 0;
+    if (!taaj_put_u8(out, room, &at, kind))
+        return 0;
+    if (!taaj_put_u8(out, room, &at, scale))
+        return 0;
+    return at;
+}
+
+/* Server to program, to a window that takes drops (desktop-k232-1, K233): kind 24 (DROPPED), a file the user dragged from another window and let go over this one's content - its plain name, never a path, and `writable` 1 if the source let it be written. The one handle is that file only, read-only unless `writable`. Handles: file. Its length, or 0 if it does not fit. */
+static inline size_t window_dropped_encode(unsigned char *out, size_t room, uint8_t kind, uint8_t writable, const void *name, size_t name_length)
+{
+    size_t at = 0;
+    if (!taaj_put_u8(out, room, &at, kind))
+        return 0;
+    if (!taaj_put_u8(out, room, &at, writable))
+        return 0;
+    if (!taaj_put_text(out, room, &at, name, name_length))
+        return 0;
+    return at;
+}
+
+/* Server to program: kind 26 (BUFFERED; after 22-24 and TheJat-WSL's 25), the answer to Buffer (k229-compose-1) - and said again when the GPU's pixels stop being shown - `status` 0 the window is composed from the GPU resource; 1 the window's memory is shown: the display composes no GPU resources (no 3D device, or another screen), or Buffer came with share 0; 2 refused - not a share, not its proof, or bound to another window; 3 gone - the resource destroyed, or the GPU's driver started again: the window's memory is shown again. Handles: none. Its length, or 0 if it does not fit. */
+static inline size_t window_buffered_encode(unsigned char *out, size_t room, uint8_t kind, uint8_t status)
+{
+    size_t at = 0;
+    if (!taaj_put_u8(out, room, &at, kind))
+        return 0;
+    if (!taaj_put_u8(out, room, &at, status))
         return 0;
     return at;
 }

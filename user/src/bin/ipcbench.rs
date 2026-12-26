@@ -339,14 +339,16 @@ fn serve_numbers_lost(shared: Handle) {
     let mut carried = [0u64; 1];
     let Ok((_, 1)) = taaj::receive(shared, &mut message, &mut carried) else { return };
     let answer_to = carried[0];
-    let Ok(page) = taaj::memory_reserve(4096, true) else { return };
+    // One page of this machine's (K161): MEMORY_PROTECT takes whole pages.
+    let page_size = taaj::page_size();
+    let Ok(page) = taaj::memory_reserve(page_size, true) else { return };
     // SAFETY: the first byte of the page just reserved, writable.
     unsafe { page.write_volatile(0) };
     // Read-only once this thread waits in its receive, then said so.
     let page_at = page as u64;
     let protector = taaj::thread::spawn(move || {
         taaj::sleep(2);
-        let _ = taaj::memory_protect(page_at as *mut u8, 4096, abi::access::READ);
+        let _ = taaj::memory_protect(page_at as *mut u8, page_size, abi::access::READ);
         let _ = send(answer_to, b"read-only", &[]);
     });
     let Ok(protector) = protector else { return };

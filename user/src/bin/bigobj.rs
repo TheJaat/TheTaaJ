@@ -14,9 +14,11 @@ use taaj::{println, Error};
 taaj::program!(main);
 
 const SIZE: u64 = 1536 << 20;
-const PAGE: u64 = 4096;
 
 fn main() -> i64 {
+    // A word on every page of this machine's (K161): each page touched
+    // once, whatever its size.
+    let page_size = taaj::page_size();
     let started = taaj::monotonic_ns();
     let Ok(memory) = taaj::memory_create(SIZE) else {
         println!("bigobj: FAILED - no object of {} MiB", SIZE >> 20);
@@ -28,16 +30,16 @@ fn main() -> i64 {
         return 1;
     };
     let mapped = taaj::monotonic_ns();
-    for page in 0..SIZE / PAGE {
+    for page in 0..SIZE / page_size {
         // SAFETY: SIZE bytes, mapped writable just above.
-        unsafe { writing.add((page * PAGE) as usize).cast::<u64>().write_volatile(page ^ 0x5a5a) };
+        unsafe { writing.add((page * page_size) as usize).cast::<u64>().write_volatile(page ^ 0x5a5a) };
     }
     let Ok(reading) = taaj::memory_map(memory, false) else {
         println!("bigobj: FAILED - not mapped a second time");
         return 1;
     };
     // SAFETY: the same SIZE bytes, mapped readable.
-    let wrong = (0..SIZE / PAGE).filter(|&page| unsafe { reading.add((page * PAGE) as usize).cast::<u64>().read_volatile() } != page ^ 0x5a5a).count();
+    let wrong = (0..SIZE / page_size).filter(|&page| unsafe { reading.add((page * page_size) as usize).cast::<u64>().read_volatile() } != page ^ 0x5a5a).count();
     let on_boundary = (writing as u64).is_multiple_of(2 << 20) && (reading as u64).is_multiple_of(2 << 20);
     let _ = taaj::memory_unmap(reading);
     let _ = taaj::memory_unmap(writing);

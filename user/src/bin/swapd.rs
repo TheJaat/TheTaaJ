@@ -59,8 +59,16 @@ const OK: u8 = 0;
 const FULL: u8 = 1;
 const REFUSED: u8 = 2;
 
-/// Pages kept at most before they are written: 256 KiB of 4 KiB pages.
-const BATCH: usize = 64;
+/// Bytes of pages kept at most before they are written: 256 KiB (64
+/// pages of 4 KiB, 16 of 16 KiB, 4 of 64 KiB). It was 64 pages, which
+/// with 64 KiB pages held 4 MiB here - memory swapd took while memory
+/// was short (k161-pagesize-2). `batch` says it in pages.
+const BATCH_BYTES: u64 = 256 << 10;
+
+/// BATCH_BYTES in pages of `page_size`, at least one.
+fn batch(page_size: u64) -> usize {
+    (BATCH_BYTES / page_size).max(1) as usize
+}
 
 /// While pages wait because the file service would not take them, how
 /// often swapd tries again (swapd-safe-1): each second, never waiting in
@@ -507,7 +515,7 @@ impl Keeper {
                         }
                         // Not while writes fail: then only `main`'s timer
                         // tries again (swapd-safe-1).
-                        if self.pending.len() >= BATCH && !self.failing {
+                        if self.pending.len() >= batch(page_size) && !self.failing {
                             self.write(objects);
                         }
                     }
@@ -777,8 +785,8 @@ fn main() -> i64 {
         page: vec![0u8; page_size as usize],
         message: vec![0u8; abi::pager::HEADER + page_size as usize],
         // Pages to keep, not written yet, and their bytes.
-        pending: Vec::with_capacity(BATCH),
-        data: Vec::with_capacity(BATCH * page_size as usize),
+        pending: Vec::with_capacity(batch(page_size)),
+        data: Vec::with_capacity(batch(page_size) * page_size as usize),
         failing: false,
         refusing: false,
         said_kept: false,

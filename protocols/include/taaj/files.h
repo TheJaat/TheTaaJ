@@ -445,7 +445,7 @@ static inline size_t files_map_encode(unsigned char *out, size_t room, const voi
     return at;
 }
 
-/* `name`'s attributes (J111), by name: an Answer whose payload is, for each, a text8 name, its type (u32, four letters) and its value's size (u16). None where the store keeps none, and for a directory. Handles: answer. Its length, or 0 if it does not fit. */
+/* `name`'s attributes (J111), by name: an Answer whose payload is, for each, a text8 name, its type (u32, four letters) and its value's size (u16). None where the store keeps none. A directory has them as a file does where the store keeps them (TaajFS version 23, /tmp; taajfs-attrs-2), the root's at the name "". Handles: answer. Its length, or 0 if it does not fit. */
 static inline size_t files_attrs_encode(unsigned char *out, size_t room, const void *name, size_t name_length, uint64_t number, const void *data, size_t data_length)
 {
     size_t at = 0;
@@ -565,7 +565,7 @@ static inline size_t files_rmindex_encode(unsigned char *out, size_t room, const
     return at;
 }
 
-/* A live query (J113): the files under the directory `name` that match the query in `data`, told on `events` - ENTERED (6) and the path from the directory for each, then CURRENT (8) - and after each commit that changes the answer, ENTERED and LEFT (7); ENDED (9) when it cannot be answered any more. Refused as Query is; Busy when the service keeps as many as it may. A Status alone. Handles: answer, events. Its length, or 0 if it does not fit. */
+/* A live query (J113): the files under the directory `name` that match the query in `data`, told on `events` - ENTERED (6) and the path from the directory for each, then CURRENT (8) - and after each commit that changes the answer, ENTERED and LEFT (7); ENDED (9) when it cannot be answered any more. `number` is flags: 1 (LIVE_MOVES, live-links-1, an addition to version 3) asks that a match renamed in the directory that still matches be told as MOVED (10), the old path, a 0 byte and the new - not LEFT and ENTERED; a service of before ignores it and says LEFT and ENTERED, and without it none is sent (a client of before takes an event it does not know for ENDED). Any other bit: BadRequest. Refused as Query is; Busy when the service keeps as many as it may. A Status alone. Handles: answer, events. Its length, or 0 if it does not fit. */
 static inline size_t files_live_encode(unsigned char *out, size_t room, const void *name, size_t name_length, uint64_t number, const void *data, size_t data_length)
 {
     size_t at = 0;

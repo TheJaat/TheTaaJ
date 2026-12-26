@@ -27,9 +27,14 @@
  * straight: before the direction changes, before a move (fseek), and
  * before the program ends, the two are brought back together.
  *
+ * A stream from open_memstream (mesa-1) has no descriptor: what would be
+ * written to one is copied into memory the stream grows as it goes
+ * (struct memory, below), and only `send`, the moves (fseek, ftell),
+ * fflush, fclose and fileno ask which kind a stream is.
+ *
  * This half of the library is C, and asks the other half for only what
  * any C program could: open, close, read, write, lseek, unlink, isatty,
- * malloc and free. That is also what lets it be compiled and tested on
+ * malloc, realloc and free. That is also what lets it be compiled and tested on
  * the host, with those seven calls replaced by ones that count and can
  * be told to fail (libc/c/stdio_test.c).
  *
@@ -75,6 +80,23 @@
 #define ASK_SCREEN 0x080u /* not decided yet: BY_LINE if it is the screen */
 #define ALLOCATED  0x100u /* made by fopen: fclose gives the memory back */
 #define APPENDING  0x200u /* "a": every write goes to the end of the file */
+#define MEMORY     0x400u /* open_memstream's: written into memory, no descriptor */
+
+/* Where an open_memstream stream's bytes go: `data`, `capacity` bytes
+ * of the heap, `length` of them written - always followed by a zero, so
+ * the caller has a string - and the stream at `place`, which a move
+ * may put past the end (the gap reads as zeros once something is
+ * written after it). The caller's two variables are told the buffer
+ * and the size at every fflush and fclose, as POSIX says; the buffer is
+ * the caller's to free after fclose. */
+struct memory {
+    char **pointer;
+    size_t *size;
+    char *data;
+    size_t length;
+    size_t capacity;
+    size_t place;
+};
 
 struct _FILE {
     int descriptor;
@@ -99,6 +121,8 @@ struct _FILE {
     FILE *following;
     /* Held by the thread using the stream (see the top). */
     pthread_mutex_t lock;
+    /* An open_memstream stream's memory (MEMORY), else NULL. */
+    struct memory *memory;
 };
 
 static unsigned char input_buffer[BUFSIZ];
@@ -184,9 +208,58 @@ static void add_opened(FILE *stream)
 
 /* ---- between the buffer and the descriptor ---- */
 
+/* The caller's variables told where an open_memstream stream's bytes
+ * are and how many: up to where the stream is, or its end if it was
+ * moved past it (POSIX: "the smaller of the current buffer length and
+ * the number of bytes for the current file position"). */
+static void memory_tell(const struct memory *memory)
+{
+    *memory->pointer = memory->data;
+    *memory->size = memory->place < memory->length ? memory->place : memory->length;
+}
+
+/* `count` bytes into an open_memstream stream's memory, at its place,
+ * the memory grown (at least doubled, so a byte at a time is not a
+ * realloc at a time) as need be. */
+static int memory_write(FILE *stream, const unsigned char *bytes, size_t count)
+{
+    struct memory *memory = stream->memory;
+    if (count >= SIZE_MAX - memory->place) {
+        errno = EFBIG;
+        stream->flags |= FAILED;
+        return -1;
+    }
+    size_t end = memory->place + count;
+    if (end + 1 > memory->capacity) {
+        size_t capacity = memory->capacity <= SIZE_MAX / 2 ? memory->capacity * 2 : SIZE_MAX;
+        if (capacity < end + 1)
+            capacity = end + 1;
+        char *data = realloc(memory->data, capacity);
+        if (data == NULL) {
+            stream->flags |= FAILED;
+            return -1; /* realloc has said why */
+        }
+        memory->data = data;
+        memory->capacity = capacity;
+    }
+    /* Moved past the end: the gap is zeros. */
+    if (memory->place > memory->length)
+        memset(memory->data + memory->length, 0, memory->place - memory->length);
+    memcpy(memory->data + memory->place, bytes, count);
+    memory->place = end;
+    if (end > memory->length) {
+        memory->length = end;
+        memory->data[end] = '\0';
+    }
+    memory_tell(memory);
+    return 0;
+}
+
 /* Writes all of it, however many writes that takes. */
 static int send(FILE *stream, const unsigned char *bytes, size_t count)
 {
+    if (stream->flags & MEMORY)
+        return memory_write(stream, bytes, count);
     while (count > 0) {
         ssize_t written = write(stream->descriptor, bytes, count);
         if (written <= 0) {
@@ -372,6 +445,11 @@ int fflush_unlocked(FILE *stream)
 {
     if (stream == NULL)
         return flush_all();
+    if (stream->flags & MEMORY) {
+        int result = flush_waiting(stream) < 0 ? EOF : 0;
+        memory_tell(stream->memory);
+        return result;
+    }
     if (stream->flags & WRITING)
         return flush_waiting(stream) < 0 ? EOF : 0;
     /* For a stream being read, "flush" is: let the descriptor be where
@@ -548,6 +626,46 @@ FILE *fdopen(int descriptor, const char *mode)
     return stream;
 }
 
+/* A stream that writes into memory (POSIX 2008): *pointer and *size say
+ * where the bytes are, and how many, after each fflush and at fclose -
+ * a string, a zero after its last byte. The buffer is the caller's to
+ * free after fclose. Write-only, as POSIX's; fseek and ftell work, and
+ * a write after a move past the end leaves zeros between. Mesa's
+ * u_memstream (shader dumps and info logs) is its first user. */
+FILE *open_memstream(char **pointer, size_t *size)
+{
+    if (pointer == NULL || size == NULL) {
+        errno = EINVAL;
+        return NULL;
+    }
+    /* The stream, its memory's record and its buffer in one piece, as
+     * fdopen's; the bytes themselves apart, since they grow and the
+     * caller keeps them. */
+    FILE *stream = malloc(sizeof *stream + sizeof(struct memory) + BUFSIZ);
+    if (stream == NULL)
+        return NULL;
+    char *data = malloc(1);
+    if (data == NULL) {
+        free(stream);
+        return NULL;
+    }
+    data[0] = '\0';
+    memset(stream, 0, sizeof *stream);
+    stream->memory = (struct memory *)(stream + 1);
+    *stream->memory = (struct memory){.pointer = pointer, .size = size, .data = data, .capacity = 1};
+    stream->descriptor = -1;
+    stream->flags = CAN_WRITE | MEMORY | ALLOCATED;
+    stream->own = (unsigned char *)(stream->memory + 1);
+    stream->own_size = BUFSIZ;
+    stream->buffer = stream->own;
+    stream->size = stream->own_size;
+    stream->pushed = EOF;
+    memory_tell(stream->memory);
+    new_lock(stream);
+    add_opened(stream);
+    return stream;
+}
+
 /* What assert says when its condition is false, before it ends the
  * program the way abort does. Here, beside fprintf, to say it with. */
 _Noreturn void __taaj_assert_failed(const char *condition, const char *file, int line, const char *function)
@@ -561,7 +679,9 @@ int fclose(FILE *stream)
 {
     flockfile(stream);
     int result = flush_waiting(stream) < 0 ? EOF : 0;
-    if (close(stream->descriptor) < 0)
+    if (stream->flags & MEMORY)
+        memory_tell(stream->memory); /* its memory is the caller's now */
+    else if (close(stream->descriptor) < 0)
         result = EOF;
     int allocated = (stream->flags & ALLOCATED) != 0;
     if (!allocated) {
@@ -894,6 +1014,20 @@ void perror(const char *doing)
 
 /* ---- where a stream is ---- */
 
+/* An open_memstream stream's move: from its start, its place or its
+ * end; before the start is EINVAL, as lseek's. */
+static int memory_seek(struct memory *memory, long offset, int whence)
+{
+    size_t base = whence == SEEK_SET ? 0 : whence == SEEK_CUR ? memory->place : memory->length;
+    if ((whence != SEEK_SET && whence != SEEK_CUR && whence != SEEK_END)
+        || (offset < 0 && (size_t)-(offset + 1) + 1 > base) || (offset > 0 && (size_t)offset > SIZE_MAX / 2 - base)) {
+        errno = EINVAL;
+        return -1;
+    }
+    memory->place = offset < 0 ? base - ((size_t)-(offset + 1) + 1) : base + (size_t)offset;
+    return 0;
+}
+
 static int fseek_unlocked(FILE *stream, long offset, int whence)
 {
     if (stream->flags & WRITING) {
@@ -904,7 +1038,10 @@ static int fseek_unlocked(FILE *stream, long offset, int whence)
          * is ahead of that by what was read and not handed out. */
         offset -= (long)unread(stream);
     }
-    if (lseek(stream->descriptor, offset, whence) < 0)
+    if (stream->flags & MEMORY) {
+        if (memory_seek(stream->memory, offset, whence) < 0)
+            return -1;
+    } else if (lseek(stream->descriptor, offset, whence) < 0)
         return -1;
     /* Neither reading nor writing now: whichever comes next starts
      * with an empty buffer, at the new place. */
@@ -917,6 +1054,8 @@ static int fseek_unlocked(FILE *stream, long offset, int whence)
 
 static long ftell_unlocked(FILE *stream)
 {
+    if (stream->flags & MEMORY)
+        return (long)stream->memory->place + (long)((stream->flags & WRITING) ? stream->filled : 0);
     /* Appending, with bytes not yet written: they will go to the end,
      * wherever the descriptor is now. */
     off_t place = lseek(stream->descriptor, 0, (stream->flags & (APPENDING | WRITING)) == (APPENDING | WRITING) ? SEEK_END : SEEK_CUR);
@@ -952,6 +1091,11 @@ void clearerr_unlocked(FILE *stream)
 
 int fileno(FILE *stream)
 {
+    /* open_memstream's has none. */
+    if (stream->descriptor < 0) {
+        errno = EBADF;
+        return -1;
+    }
     return stream->descriptor;
 }
 

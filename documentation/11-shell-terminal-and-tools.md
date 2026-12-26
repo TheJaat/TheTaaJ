@@ -547,7 +547,7 @@ Three cases, chosen by `match`: the screen (shown, and copied to the debug log s
 
 The third was chosen. So redirection is the one way the shell changes files itself, on the user's word, and a program that was granted no files still has none. In the shell, the far end of a redirected stream is described by two small enums:
 
-`user/src/bin/shell.rs:588-607`
+`user/src/bin/shell.rs:760-783`
 ```rust
 /// Where the output of what the shell runs goes, when not to the user.
 #[derive(Clone)]
@@ -557,6 +557,10 @@ enum Sink {
     /// Kept in memory (`Redirection::kept`), for the next command of a
     /// pipeline.
     Memory,
+    /// The user's screen, said (j82-shell-1): `>&2` inside a redirection
+    /// that sent the output elsewhere (`{ echo x >&2; } > f`). No sink
+    /// at all means the same, where nothing said otherwise.
+    Screen,
 }
 
 /// Where a program's input comes from, when the shell provides it.
@@ -573,7 +577,7 @@ enum Supply {
 
 The shell's loop (`attend`, section 6) takes each message from a redirected output and appends it to the file, and sends a redirected input to the program a piece at a time, as fast as the channel takes it.
 
-**Standard error** came in entry 37. Until then a complaint went to standard output, so `cat none > err` put `cat: none: no such file or directory` *into the file*, and the screen showed nothing. Now it is a second channel, found by the startup flag `STDERR`, and it always points at the screen:
+**Standard error** came in entry 37. Until then a complaint went to standard output, so `cat none > err` put `cat: none: no such file or directory` *into the file*, and the screen showed nothing. Now it is a second channel, found by the startup flag `STDERR`, and it points at the screen (unless `2>` sent it elsewhere, below):
 
 `user/src/lib.rs:195-203`
 ```rust
@@ -590,7 +594,14 @@ pub fn write_error(bytes: &[u8]) -> Result<u64, Error> {
 
 `eprintln!` ends up here, and so does C's `write(2, ...)`. Every program was then read line by line to move complaints, usage lines and panics to standard error (for example `cp` moved 10 lines, `ls` 3).
 
-At the keyboard, a builtin's own redirections are limited to `< FILE`, `> FILE` and `>> FILE`. Others (`2> FILE`, `N>&M`, here-documents) are refused by name, with nothing run: "2> FILE: not at the keyboard yet". They need the shell to be able to choose a program's standard error, which is always the screen today. A script run by `sh -c` has them all (section 8).
+**Standard error redirected, and here-documents (J82, j82-shell-1).** Until then the keyboard's shell had only `< FILE`, `> FILE` and `>> FILE`, and refused the rest by name. Now it also has `2> FILE`, `2>> FILE`, `2>&1`, `>&2` and here-documents (`<< END`, `<<- END`), with the meaning POSIX gives them and libc's `sh` has, so a line means the same typed or in a script. The language (`libc/src/sh.rs`) parses and expands them as before; what changed is the shell doing them:
+
+- **Order counts.** The redirections of a command are applied left to right by `lineedit::redirect::resolve`, a pure function tested on the host: `ls > f 2>&1` sends both to `f`, `ls 2>&1 > f` sends the errors where the output was going (the screen) and the output to `f`. The answer says, for standard output and standard error, whether each goes where the command's output was going, where its errors were going, or to a named file.
+- **A program's standard error** is a startup handle as before. With no redirection it is the screen. With `2>&1` it is a copy of the program's output channel, so the two stay in order. With `2> FILE` it is a channel of its own, whose other end the shell reads and adds to the file, as it does for `> FILE` (the job's `errors`, read by `attend`). The startup flag `ERROR_ELSEWHERE` tells the program its standard error is not the screen, so the runtime writes it as a stream: it waits for room and never drops it (a screen that stalls is given up on after a second), it does not copy it to the kernel's log, and libc's `isatty(2)` says no.
+- **A builtin's complaints** (`cd nowhere 2> err`, `{ ...; } 2>&1`) go where the line's errors go. The shell's own messages ("unknown command", "cat exited with code 1") are the shell's, not the command's, and stay on the screen.
+- **A here-document** is the program's standard input, sent down its input channel by the shell from memory, as an own command's output is before a `|`. No file is made in `/tmp`, so there is nothing to clean up and nothing another program can read. Its text is expanded unless the word was quoted (`<<'END'`), and `<<-` takes the leading tabs off, as `sh` does.
+
+Still refused by name, with nothing run: descriptors other than 0, 1 and 2 (`3> FILE`, `2>&3`), `N>&-` and `<>`, since a program here is given those three and no others; and errors kept in `$(...)` while the output is sent elsewhere (`x=$(ls 2>&1 > f)`). `<<<` is not in POSIX and not in `sh` either. A script run by `sh -c` has the descriptors (section 8).
 
 ### Why this way
 

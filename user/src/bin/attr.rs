@@ -10,9 +10,12 @@
 //! TYPE is string (the default), int32, int64, double, bool (true or
 //! false), time (seconds since 1970) or raw (the value's bytes as they
 //! are typed). A value is shown as its type says; raw bytes and types
-//! this does not know, in hex. A file's attributes take at most one
-//! block, 4 KiB, all together. Directories have none; nor do files on
-//! a store that keeps none (/dev, /proc), and FAT refuses them.
+//! this does not know, in hex. A value is at most 8 KiB, what a request
+//! to the file service carries (TaajFS keeps up to 64 KiB, version 24),
+//! and the names of a file's attributes 4 KiB together. A directory keeps them as a file does
+//! (TaajFS version 23, taajfs-attrs-2: `attr set docs window 10,10`),
+//! on the disk and in /tmp; a store that keeps none (/dev, /proc) has
+//! none, and FAT refuses them.
 
 #![no_std]
 #![no_main]

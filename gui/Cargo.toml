@@ -11,3 +11,13 @@ ttf = { path = "../ttf" }
 script = { path = "../script" }
 # Find and replace with a pattern (edit-8): linear-time regular expressions.
 pattern = { path = "../pattern" }
+
+[features]
+# libtaajui (K275, k275-capi-1): the toolkit's C names, gui::ui - turned
+# on only by the taajui crate (libtaajui.a), never by libc or user/, so
+# no other program carries them. Its host tests: cargo test --features c.
+c = []
+
+[dev-dependencies]
+# Real monitors' EDIDs read in the dpi rule's tests (desktop-k232-2).
+edid = { path = "../edid" }

@@ -130,6 +130,9 @@ fn status(error: Error) -> Status {
         Error::InUse(_) => Status::Full,
         Error::Quota(_) => Status::Quota,
         Error::NoCopies | Error::Encrypted(_) | Error::InClone(_) => Status::NotSupported,
+        // Made smaller while a program runs from a file held for it (J29
+        // part 2): asked again once it ends.
+        Error::Held => Status::Busy,
         // A block that is not what was written (J74) is the disk's fault
         // too: an error, never wrong data.
         Error::Device(_) | Error::Magic | Error::NoSuper | Error::Corrupt(_) | Error::Checksum(_) => Status::DiskError,
@@ -380,6 +383,24 @@ impl<D: BlockDevice> Store for DiskStore<D> {
         true
     }
 
+    /// TaajFS keeps a held file's blocks (J29 part 2,
+    /// `Volume::hold_file`): in memory only, so nothing of a hold
+    /// outlives the service.
+    fn hold_file(&mut self, path: &str) -> Result<(u64, u64), Status> {
+        // The live tree's files only: a clone's are answered a copy.
+        let Place::Live(path) = place(check(path)?) else { return Err(Status::NotPermitted) };
+        let id = self.volume.hold_file(path).map_err(status)?;
+        Ok((id, self.volume.held_size(id).unwrap_or(0)))
+    }
+
+    fn read_held(&mut self, id: u64, offset: u64, out: &mut [u8]) -> Result<usize, Status> {
+        self.volume.read_held(id, offset, out).map_err(status)
+    }
+
+    fn release_hold(&mut self, id: u64) {
+        self.volume.release_hold(id);
+    }
+
     fn list(
         &mut self,
         directory: &str,
@@ -523,16 +544,17 @@ impl<D: BlockDevice> Store for DiskStore<D> {
         self.on_changed(check_directory(path)?, |v, path| v.set_times(path, accessed, modified))
     }
 
+    // (A directory's too, the root's among them: TaajFS version 23.)
     fn attributes(&mut self, path: &str) -> Result<alloc::vec::Vec<crate::Attribute>, Status> {
-        self.on(check(path)?, |v, path| v.attributes(path))
+        self.on(check_directory(path)?, |v, path| v.attributes(path))
     }
 
     fn set_attribute(&mut self, path: &str, attribute: crate::Attribute) -> Result<(), Status> {
-        self.on_changed(check(path)?, |v, path| v.set_attribute(path, attribute))
+        self.on_changed(check_directory(path)?, |v, path| v.set_attribute(path, attribute))
     }
 
     fn remove_attribute(&mut self, path: &str, name: &str) -> Result<(), Status> {
-        match self.on_changed(check(path)?, |v, path| v.remove_attribute(path, name))? {
+        match self.on_changed(check_directory(path)?, |v, path| v.remove_attribute(path, name))? {
             true => Ok(()),
             false => Err(Status::NoAttribute),
         }
@@ -546,6 +568,30 @@ impl<D: BlockDevice> Store for DiskStore<D> {
             return Err(Status::NotSupported);
         }
         self.on(path, |v, path| v.query(path, text))
+    }
+
+    /// As `query`: in a clone, from the clone's own indexes.
+    fn query_file(&mut self, dir: &str, path: &str, text: &str) -> Result<Option<alloc::vec::Vec<(alloc::string::String, bool)>>, Status> {
+        let dir = check_directory(dir)?;
+        if place(dir) == Place::Clones {
+            return Err(Status::NotSupported);
+        }
+        self.on(dir, |v, dir| v.query_file(dir, path, text))
+    }
+
+    /// The volume's (`Volume::other_names`); in a clone, from the
+    /// clone's own names map, given back under `.clones/NAME/`.
+    fn other_names(&mut self, path: &str) -> Result<alloc::vec::Vec<alloc::string::String>, Status> {
+        // The root too (a directory: none) - a stick's, at its mount
+        // point, is "" here.
+        let path = check_directory(path)?;
+        let prefix = match place(path) {
+            Place::Clones => return Ok(alloc::vec::Vec::new()),
+            Place::Clone { name, .. } => alloc::format!("{CLONES}/{name}/"),
+            Place::Live(_) => alloc::string::String::new(),
+        };
+        let names = self.on(path, |v, path| v.other_names(path))?;
+        Ok(names.into_iter().map(|name| alloc::format!("{prefix}{name}")).collect())
     }
 
     fn indexes(&mut self) -> Result<alloc::vec::Vec<(alloc::string::String, u32)>, Status> {
@@ -2195,5 +2241,32 @@ pub(crate) mod tests {
         // The volume's own is still there, untouched, for tfstool.
         let own = s.volume.lookup(".clones/own").unwrap();
         assert_eq!(s.volume.read_all(&own).unwrap(), b"the volume's own");
+    }
+
+    /// J29 part 2: a file held for a paged object reads as it was, after
+    /// it is written, cut and removed; let go, a read of the hold fails.
+    /// Directories, links, clones and paths not there are not held.
+    #[test]
+    fn a_held_file_is_read_as_it_was() {
+        let mut s = fresh();
+        let old: Vec<u8> = (0..3 * BLOCK_SIZE as u32 + 7).map(|n| n as u8).collect();
+        s.write("p", 0, &old).unwrap();
+        let (id, size) = s.hold_file("p").unwrap();
+        assert_eq!(size, old.len() as u64);
+        s.write("p", 0, &[9; 100]).unwrap();
+        s.truncate("p", 5).unwrap();
+        s.remove("p").unwrap();
+        s.write("q", 0, &[7; 3 * BLOCK_SIZE]).unwrap();
+        let mut out = vec![0; old.len() + 10];
+        assert_eq!(s.read_held(id, 0, &mut out).unwrap(), old.len());
+        assert_eq!(out[..old.len()], old[..]);
+        assert_eq!(s.read_held(id, BLOCK_SIZE as u64 + 3, &mut out[..10]).unwrap(), 10);
+        assert_eq!(out[..10], old[BLOCK_SIZE + 3..BLOCK_SIZE + 13]);
+        s.release_hold(id);
+        assert!(s.read_held(id, 0, &mut out).is_err());
+        s.make_directory("d").unwrap();
+        assert!(s.hold_file("d").is_err());
+        assert!(s.hold_file("nothing").is_err());
+        assert_eq!(s.hold_file(".clones/x/q"), Err(Status::NotPermitted));
     }
 }

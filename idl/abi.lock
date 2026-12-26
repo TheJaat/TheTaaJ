@@ -845,3 +845,35 @@ keyring 12 SignMemory 38 length:u64 &answer &memory
 keyring 12 TpmNext 39 kernel:bytes &answer
 keyring 12 WaitUnlocked 24 name:text8 &answer
 keyring 12 Answer reply status:u8 data:bytes
+window 1 Frame 18 serial:u32
+window 1 Shown reply kind:u8 serial:u32 shown:u8 time:u64 refresh:u32
+gpu3d 1 Version 0 version:u16 &answer
+gpu3d 1 Open 1 pages:u32 &connection
+gpu3d 1 Caps 2
+gpu3d 1 Create 3 target:u32 format:u32 bind:u32 width:u32 height:u32 depth:u32 array_size:u32 last_level:u32 nr_samples:u32 flags:u32 size:u32
+gpu3d 1 Destroy 4 resource:u32
+gpu3d 1 Submit 5 offset:u64 length:u32
+gpu3d 1 Transfer 6 resource:u32 direction:u8 level:u32 x:u32 y:u32 z:u32 width:u32 height:u32 depth:u32 offset:u64 stride:u32 layer_stride:u32
+gpu3d 1 Opened reply status:u8 context:u32 bytes:u64 capset:u32 capset_version:u32 &arena
+gpu3d 1 Capset reply status:u8 data:bytes
+gpu3d 1 Created reply status:u8 resource:u32 offset:u64
+gpu3d 1 Done reply status:u8
+gpu 1 Bind reply mark:u32 window:u32 share:u32 unused:u32 &proof
+gpu 1 Unbind reply mark:u32 window:u32 unused:u32 unused2:u32
+gpu 1 Blit reply mark:u32 window:u32 x:u32 y:u32 src_x:u32 src_y:u32 size:u32 scale:u32
+gpu 1 Show reply mark:u32 x:u32 y:u32 size:u32
+gpu 1 Present reply mark:u32 serial:u32 unused:u32 unused2:u32
+gpu 1 Bound reply kind:u32 window:u32 status:u32 size:u32
+gpu 1 Unbound reply kind:u32 window:u32 why:u32 share:u32
+gpu 1 Presented reply kind:u32 serial:u32 time:u64
+gpu3d 1 Share 7 resource:u32
+gpu3d 1 Shared reply status:u8 share:u32 &proof
+window 1 Buffer 22 share:u32 &proof
+window 1 Buffered reply kind:u8 status:u8
+window 1 Scaled 19 scale:u8
+window 1 DragFile 20 writable:u8 name:text &file
+window 1 Drops 21 on:u8
+window 1 Scale reply kind:u8 scale:u8
+window 1 Dropped reply kind:u8 writable:u8 name:text &file
+display 1 Scale 32 output:u8 scale:u8
+gpu 1 Outputs reply kind:u8 outputs:bytes

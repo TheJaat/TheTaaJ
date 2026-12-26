@@ -35,7 +35,13 @@ The whole program is `user/src/bin/greet.rs`; its comments are numbered as the s
 
 **More than a form (1.1).** A program that shows time passing waits with `app.next_until(tick)`, which gives the next event or None at the tick: draw again then. One that has more than a form can show - a month's days, a large clock - draws it with `app.draw_with(&form, |surface, theme, glyphs, format| ...)`: a `Grid` (`grid.draw(...)`, its `key` and `pointer` given what the form does not take), or `Label { rect }.draw_large(surface, text, scale, theme)`. `app.attention()` marks the window's task bar button; `app.notify(text)` shows a notification. `clock` and `calendar` use them all.
 
-**Files, through the chooser (2.0).** A program need not have the files at all: `app.choose_open(title)` or `app.choose_save(title, suggested)` (a plain name, never a path) asks the file chooser, a service of its own, and the user picks in the chooser's window - nothing else can pick for them. The answer is `AppEvent::Chosen { status, name, file }`: `Picked` with the one file, open only to read (an open) or only to write (a save: an empty file beside the one chosen); `Cancelled`; `Refused` (one request at a time per window); `Failed`. After writing a save, `app.saved(true)` - the chooser then puts it in place of the old file in one step; `app.saved(false)`, or the program ending, leaves the old file as it was. `paint` with no FILE works so.
+**Files, through the chooser (2.0).** A program need not have the files at all: `app.choose_open(title)` or `app.choose_save(title, suggested)` (a plain name, never a path) asks the file chooser, a service of its own, and the user picks in the chooser's window - nothing else can pick for them. The answer is `AppEvent::Chosen { status, name, file }`: `Picked` with the one file, open only to read (an open) or only to write (a save: an empty file beside the one chosen); `Cancelled`; `Refused` (one request at a time per window, or its session ended); `Failed` (the chooser could not serve it: no window, too many saves waiting, the chooser gone). After writing a save, `app.saved(true)` - the chooser then puts it in place of the old file in one step; `app.saved(false)`, or the program ending, leaves the old file as it was. `paint`, `edit`, `view`, `video` and `player` with no FILE work so (a FILE on the command line is still opened, and `edit FILE` saves over that one file). What the chooser reaches is its session's: a user's session has a chooser holding only their view, an administrator's one holding the whole disk (k279-chooser-1), each starting in its user's home; a program never says where it starts. In the chooser's window a link is shown as what it leads to (a folder can be entered), and a folder that cannot be listed or a file that cannot be opened or written is said there - the choice goes on, so a program is not answered `Failed` for it.
+
+**Animation: drawing frame after frame (window-frames-1).** A program that draws continuously - a game, a 3-D view, a film - should draw a frame only when the last one has reached the screen: the display composes at most once a tick (10 ms), and a frame drawn sooner is drawn over before anyone sees it. It asks rather than guesses. Outside the toolkit, on `taaj::window::Window`: draw, then `window.present(rect)` (the damage, and a frame request: "tell me when this is shown"); wait for events with `while window.event_before_frame() { ... window.event(...) ... }` until the next frame is due (the answer, then the moment to start so it is presented just before the display's next composition) - every event read passes it to the window's pacer - then draw the next. `window.frame_stats()` says how many the display showed, threw away (drawn over) or throttled, and the time from present to screen. `gldemo` is the example. From C, `taaj/window.h` has the same: `taaj_window_present`, `taaj_window_until_frame` (milliseconds to wait, 0 to draw), `taaj_window_frame_stats`, and the answers as `TAAJ_WINDOW_SHOWN` events; Mesa's `glwindow` (`ports/mesa`) uses them. A minimised window, or any while the screen is off, is answered once a second, not shown - it goes on, slowly, rather than stop. A display that does not answer (older than the request) is met with the old pacing, one frame a tick. Applications on `App` that draw only on events need none of it.
+
+**Sharp on a high-DPI monitor (desktop-k232-1).** A monitor may be doubled or tripled (a 4K panel, or `display scale 2` in the shell): your window then shows twice as big, each of its pixels a square of four. To be sharp, draw at the monitor's scale. Outside the toolkit, on `taaj::window::Window`: `window.scales()` once, after opening, says you can. The display then sends `Event::Scale(s)` - answer `window.scaled(s)` at once - and a `Resize` to `s` times your size: draw everything `s` times bigger in it (`window.scale()` says the scale). Moved to a monitor of another scale, you are told again; the window's size on the screen does not change. Every position the display gives you (the pointer, the wheel) is in your own pixels, and so is everything you send (damage, the caret). A program that never calls `scales` is drawn at 1 and enlarged, as before. `sharp` (`user/src/bin/sharp.rs`) is the example. Applications on `App` do not ask yet.
+
+**Files dropped on your window (desktop-k232-1, K233).** `window.drops(true)` says your window takes dropped files. A file dragged from the file manager and let go over your window then comes as `Event::Dropped { writable, name }` with the file itself: `window.dropped()` gives its handle, and `taaj::files::File::from_handle` reads it - no `uses files` in your manifest is needed, and you get exactly that file, never a path. `writable` false (what the file manager gives) means it is open only to read: a write is refused. A window that does not call `drops` gets the file's path as text, as a paste, and no file. To drag a file yourself, while the user's press in your window is held: `window.drag(text)` and `window.drag_file(handle, writable, name)` - a handle you opened (open it read-only unless the user's action means writing) and its plain name.
 
 Write to the kernel's log with a `[name]` prefix (`taaj::debug_write`), as greet's `log!` does: it is what the boot tests read, and what you read when something goes wrong.
 
@@ -43,14 +49,98 @@ Write to the kernel's log with a `[name]` prefix (`taaj::debug_write`), as greet
 
 1. **Its manifest**: `user/manifests/greet.manifest` says what the program may ask for, one `uses SERVICE` a line. A windowed application needs `uses windows`; one that reads or writes files `uses files` (and `tmp`, `mnt`, ... for those trees). A program without one gets an empty manifest (`pkgtool programs`): write one.
 2. **The disk's list**: add a line `APP_PROGRAMS += NAME` in the `Makefile` (an application goes on the run disks, and on the test disks of the tests that use it - `make-test-disk`'s third argument - not on every test disk: each app carries the toolkit and the text shaper, ~0.5 MB). The disk builder then signs it into the system's package (`pkgtool programs ... --manifests user/manifests`), with the key in `SIGNING_KEY` (docs/signatures.md).
-3. **Run it**: `make run64`, then `greet &` in the terminal. The panel's menu lists only the programs the display names (`LAUNCHERS` in `user/src/bin/display.rs`) - a list you can ask to have yours added to.
-4. **A package of its own**, for a program that is not part of the system: `tools/pkgtool` packs and signs it, and `pkg add FILE` on TheTaaJ puts it in use (entry 357).
+3. **Run it**: `make run64`, then `greet &` in the terminal.
+4. **A package of its own**, for a program that is not part of the system: `tools/pkgtool` packs and signs it, and `pkg add FILE` on TheTaaJ puts it in use (entry 357). Put the program at `bin/NAME` in the package and give the package its manifest:
+
+   ```sh
+   pkgtool pack greet-1.0.0.pkg --key KEY.seed --name greet --version 1.0.0 \
+       --manifest greet.manifest --dir bin --file bin/greet=greet
+   ```
+
+   It is then `/system/bin/greet`, and `greet` typed in a shell starts it (`j99-system-1`):
+   - **Where a name is looked for:** `/`, then `/bin`, then `/system/bin`. The system's programs come first, so a package cannot replace `ls` or `pkg` by carrying a program of that name: pick a name the system does not have. Tab, `type NAME` and `command -v NAME` look in the same places.
+   - **What it is given:** its package's manifest (`--manifest`), not one of `user/manifests`. One package has one manifest, for every program in it. The shell checks, at every start, that the bytes it read are the ones the package signed (the file's SHA-256 in the package's signed table, which `/system` gives as the attribute `taaj:grants` together with the manifest).
+   - **What it may ask for:** what a user's own program may (`audio`, `dev`, `files`, `files.look`, `init`, `net`, `proc`, `tmp`, `tmp.look`, `windows`) and `packages`, for its own files in `/system`. Nothing that administers. A manifest that asks for anything else gives the program no names at all, and the shell says which name it asked for: `greet: not signed (the manifest of its package asks for "mnt", which no program from a package is given): started with no names`.
+   - **What the log says:** `[shell] greet: /system/bin/greet, signed by its package`.
+   - **Started from a C program** (`j99-system-2`): `posix_spawnp`, `execvp`, `system()`, `popen` and libc's `sh` look in the same places, in the same order (with no `PATH`; TheTaaJ sets none), and check the same signature. A package's program started so gets its package's manifest's names **that the program starting it has** - nothing can be handed on that the giver does not hold - and none of its starter's mounts: `/tmp` only if its manifest asks for `tmp` and the starter has it. If its bytes or its manifest do not check, it starts with no names and libc says why on standard error: `greet: not signed (...): started with no names`. So a program meant to start package programs that read files read-only should have `uses files.look` beside `uses files` (libc's `sh` does).
+
+## Its entry in the panel's menu
+
+The panel's menu (top left, Super or Ctrl+Escape) is read from files (K275, `k275-menu-1`), so an application installed later is in it without the system being built again. An entry is a small text file, one `key value` a line, `#` for a comment:
+
+```text
+# greet: the app guide's example
+name Greeter
+program greet
+```
+
+- `program` (needed): the program started - letters, digits and `-`, at most 32. It is all the menu sends: the terminal's shell starts it as it starts a typed name, with its manifest's grants and its signature checked as for any program. There are no arguments, no paths and no command line in an entry.
+- `name`: what the menu shows and its search matches - printable ASCII, at most 32 characters (a row shows what fits). The program's name if left out.
+- Any other key is passed over, so an entry written for a later display (an `icon`, a `category`) still shows in this one.
+
+Where entries come from:
+
+- **A package**: the file `apps/NAME.entry` in it, which the packages service shows as `/system/apps/NAME.entry`. With `pkgtool`: `--dir apps --file apps/greet.entry=greet.entry`. A path has one owner among the packages in use, so name it after your program. The menu reads `/system/apps` each time it opens: `pkg add` and the next opening shows it, `pkg remove` and it is gone.
+- **The system's own** (terminal, counter, calc, fileman, settings): `gui/apps/*.entry`, built into the display and listed in `gui::apps::BUILTIN` - a CD boot has no /system, and its menu must still start a terminal. A host test fails on a file there that the list does not name.
+
+The menu lists the system's entries first, in their order, then the packages', sorted by name. An entry whose name (case ignored) or program is already listed is left out - a package cannot add a second `terminal` or take the system's place - and so is one that does not parse. Each is said once in the log: `[display] menu: an entry left out - /system/apps/NAME.entry: WHY`. The menu shows nine rows, chosen by digit, and its search reaches the rest (64 entries at most).
+
+An entry's program may be one its own package carries in `bin/`: the shell finds it in `/system/bin` (above), after `/` and `/bin`. `gui64-test` starts one so: the package `pcounter`, with `bin/pcounter` and `apps/pcounter.entry`, from its row in the menu.
 
 ## Testing it
 
 - **On the host**: the work's functions, in a crate (`cargo test`).
 - **Booted**: a step in a boot test script (TheKernel's `kernel64/scripts/*-test.sh`) that types to it and reads its log lines - `edit64-test` does this for greet:
   `greet &`, `Ada`, Ctrl+J, then it looks for `[greet] Hello, Ada!` and `[greet] closed`.
+
+## In C: libtaajui
+
+A program written in C uses the same widgets through **libtaajui** (K275, `k275-capi-1`): the header `taaj/ui.h` (in the C library's include tree; its comments are the reference) and the static library `build/c/libtaajui.a` (`build/c-aarch64/` for AArch64), built by `make taajui64` / `make taajui-aarch64`. The shape is GTK's; the widgets are TheTaaJ's own, so a C program looks and behaves as the Rust ones do (the themes, high contrast, Tab between widgets). The example is `notes` (`taajui/c/notes.c`): a list of notes, a title field, New and Delete buttons, a text editor, a check box and a drawing area; `gui64-test` and `aarch64-gui-test` start it from the panel menu and drive it.
+
+```c
+#include <stdio.h>
+#include <taaj/ui.h>
+
+static void clicked(taaj_ui_widget *button, const struct taaj_ui_event *event, void *label) {
+    (void)button; (void)event;
+    taaj_ui_label_set_text(label, "Hello!");
+}
+
+int main(void) {
+    taaj_ui_app *app = taaj_ui_app_new("hello");
+    taaj_ui_widget *window = taaj_ui_window_new(app, "hello", 240, 100);
+    if (window == NULL) { /* a serial terminal: no display */
+        fprintf(stderr, "hello: %s\n", taaj_ui_strerror(taaj_ui_last_error()));
+        return 1;
+    }
+    taaj_ui_widget *box = taaj_ui_box_new(app, 1, 8, 12);  /* vertical, gaps 8, margin 12 */
+    taaj_ui_widget *label = taaj_ui_label_new(app, "Press it");
+    taaj_ui_widget *button = taaj_ui_button_new(app, "Greet");
+    taaj_ui_box_add(box, label, 1);
+    taaj_ui_box_add(box, button, 0);
+    taaj_ui_window_set_child(window, box);
+    taaj_ui_signal_connect(button, TAAJ_UI_SIGNAL_CLICKED, clicked, label);
+    int result = taaj_ui_app_run(app);  /* until the window is closed */
+    taaj_ui_app_destroy(app);
+    return result == 0 ? 0 : 1;
+}
+```
+
+Build it as any C program, with libtaajui before libc (the Makefile's `TAAJUI_LDLIBS`): `clang $(TAAJ_CFLAGS) -c hello.c` and `ld.lld $(TAAJ_LDFLAGS) hello.o build/c/libtaajui.a build/c/libc.a -o hello`. Its manifest needs `uses windows`; the rest of "Putting it on the disk" and the menu entry above are the same for a C program.
+
+**What there is:** the app and its loop (`taaj_ui_app_run`, or `taaj_ui_app_iterate` one turn at a time, `taaj_ui_app_quit`); windows (up to 8); vertical and horizontal boxes; a scroll area; label, button, one-line entry, check box, list, multi-line text view, and a drawing area with a small 2D canvas (a colour or the theme's, rectangles filled and stroked, lines, text, RGBA images); signals with a user-data pointer (clicked, toggled, changed, activate, selected, draw, pointer, key, close, destroy; copy, cut, paste); timers; the keyboard focus (Tab, `taaj_ui_widget_grab_focus`); copy and paste (1.1, below).
+
+**Copy and paste (1.1, `k275-capi-2`).** The display holds the clipboard, and text moves only on the user's keys, Ctrl+Shift+C, X and V - a program cannot fill or read it when it likes. An entry or a text view with the focus answers by itself: its selection (Shift with the arrows, or Ctrl+A) is copied or cut, and a paste goes in at the cursor, over the selection (an entry takes one line: a line end is a space). With any other focus, the window's `TAAJ_UI_SIGNAL_COPY`, `_CUT` and `_PASTE` handlers are called: answer a copy or cut with `taaj_ui_clipboard_offer_text(window, text)` from inside the handler (once; or not at all when nothing is selected), and read a paste with `taaj_ui_clipboard_paste_text(window, buffer, size)` (`snprintf`'s way) from inside its handler. Outside them both are `TAAJ_UI_ENONE`: there is no "read the clipboard now". `notes` copies, cuts and pastes whole notes so with its list's focus.
+
+**Not yet for C:** the file chooser (it needs `taaj/window.h` to pass the chooser's answer and its one open file on: a C library change, written down in `k275-capi-2`'s journal), and a shared `libtaajui.so` (static only).
+
+**The rules** (the header says each in full):
+
+- Every object is an opaque handle - never dereferenced, never `free`d. A handle used after its object was destroyed is `TAAJ_UI_ESTALE`, never memory read after it was freed: each handle carries a generation.
+- A widget belongs to the container it is added to; destroying the container destroys it. `taaj_ui_app_destroy` destroys everything left.
+- Strings given are copied; strings asked for are copied out `snprintf`'s way (the whole length returned, a NULL buffer asks it).
+- Every call checks what it is given: a NULL, a stale handle, a widget of the wrong kind, an index out of range is an error code (negative `TAAJ_UI_E*`), or NULL with `taaj_ui_last_error()` for a call that makes an object. Nothing unwinds into C: a bug in the library itself ends the program with `[taajui] panic: ...` on standard error (and `libtaajui panic: ...` in the system log).
+- One thread. Handlers run between events with nothing held, and may call anything but run the loop again or destroy the app (`TAAJ_UI_EBUSY`).
 
 ## What is stable
 
@@ -82,9 +172,10 @@ Writing the lock refuses a version that does not fit the change.
 | 1.2 | Added (desktop-9, for K236's `clock` and `calendar`): `widgets::Grid` and `GridOutcome` (cells of text, one selected, one marked; drawn beside a form, not in it); `toolkit::Label::draw_large`; `App::attention`, `App::notify`, `App::draw_with` (a form, then what the program draws over it) and `App::next_until` (an event or a deadline). First written as a second 1.1, with other contents than `toolkit-1`'s - two different interfaces must not share a version, so this is 1.2 (Track B found it, 2026-12-10). |
 | 2.0 | Added (chooser-1, K279: the file chooser): `App::choose_open`, `App::choose_save` and `App::saved` (a file asked of the chooser; a save's file written, or given up), `App::open_on` (a window on a channel given - the chooser's own), and `AppEvent::Chosen { status, name, file }` (the answer: `gui::chooser::Status`, the plain name, the one file). A variant added to `AppEvent` is a change by the table above - a program's `match` with no `_` arm no longer covers it - so the major goes up. A program written for 1.x needs only `AppEvent::Chosen { .. }` in an arm it ignores. |
 | 2.1 | Added (app-wait-1, for the settings window's Sound page): `App::next_or(extra, until)` - an event, one of the program's own handles ready, or a deadline, in one wait - and its answer `taaj::app::Next { Event, Ready, Timeout, Failed }`. `App::next_until` keeps its signature (app-wait-2 builds it on `next_or`). Written late: app-wait-1 added the method without the lock, found by the trial merge of 2026-12-19 (`the_toolkit_is_as_its_lock_says` failed). |
+| 2.2 | Added (k275-capi-2, for libtaajui's clipboard): `widgets::TextField::selected_text`, `delete_selection` and `insert` (a paste: one line, over the selection, within `max`). |
 
 ## Later
 
 - GTK or Qt on the display (K275's last part, after K216 and K230).
-- An application's own entry in the panel's menu from its manifest, rather than the display's list.
-- A C interface to the toolkit, for applications not written in Rust.
+- An entry's icon and category, shown in the menu (the format passes them over today).
+- libtaajui (the C interface, above): a shared libtaajui.so, the file chooser (needs `taaj/window.h` to pass the chooser's answer on). The clipboard came in 1.1 (`k275-capi-2`).

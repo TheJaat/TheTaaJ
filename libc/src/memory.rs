@@ -59,6 +59,13 @@
 //! lock for every malloc and free took twenty times as long as one
 //! thread alone; the journal entry has the numbers.
 //!
+//! Bigger blocks are the heap's list's: first fit, but the list is
+//! short - Mesa's context, 930 of them, walks about 11 free blocks for
+//! each (malloc-large-1 measured it). A big calloc is asked of the heap
+//! zeroed: it writes nothing where its memory was never handed out - it
+//! is zero as the kernel gave it - and has the kernel zero a big block's
+//! pages elsewhere (user/src/allocator.rs, alloc_zeroed; heap::fresh).
+//!
 //! Mistakes are caught where it costs nothing (J41): free reads the
 //! header, and a block it has already freed has a mark there (FREED),
 //! and a pointer malloc never returned has nonsense there. Either ends
@@ -75,7 +82,7 @@
 //! those whose manifest says `swap no`. TAAJ_HEAP=reserved in the
 //! environment turns it off; TAAJ_HEAP=swap, as before, on.
 
-use alloc::alloc::{alloc, dealloc};
+use alloc::alloc::{alloc, alloc_zeroed, dealloc};
 use core::alloc::Layout;
 use core::ffi::{c_char, c_void};
 use core::ptr;
@@ -463,8 +470,9 @@ fn class(whole: usize, alignment: usize) -> Option<usize> {
 
 /// `size` bytes on a multiple of `alignment` (a power of two, 16 or
 /// more), behind a header of `alignment` bytes whose last 16 say the
-/// size and alignment; a guard after, if checking.
-fn allocate(size: usize, alignment: usize) -> *mut c_void {
+/// size and alignment; a guard after, if checking. All zero if
+/// `zeroed` (calloc).
+fn allocate(size: usize, alignment: usize, zeroed: bool) -> *mut c_void {
     let guarded = checking();
     let Some(whole) = size.checked_add(alignment).and_then(|n| n.checked_add(if guarded { GUARD } else { 0 })) else {
         return no_memory();
@@ -477,7 +485,15 @@ fn allocate(size: usize, alignment: usize) -> *mut c_void {
         };
         // SAFETY: the layout is never of size zero: it includes the
         // header.
-        unsafe { alloc(layout) }
+        // A zeroed one is asked of the heap zeroed (malloc-large-1):
+        // the heap knows which of its memory is zero still, as the
+        // kernel gave it, and has the kernel zero a big block's pages
+        // rather than write them (user/src/allocator.rs, alloc_zeroed).
+        // Written here, every page of the block was faulted in, charged
+        // and written, though the program might use a few: 768 callocs
+        // of 256 KiB, a quarter of each touched, took 2-4 times as long
+        // so (the journal entry's numbers).
+        unsafe { if zeroed { alloc_zeroed(layout) } else { alloc(layout) } }
     };
     if block.is_null() {
         return no_memory();
@@ -488,7 +504,14 @@ fn allocate(size: usize, alignment: usize) -> *mut c_void {
     unsafe {
         let start = block.add(alignment);
         write_header(start, size, alignment, guarded);
-        if guarded {
+        if zeroed {
+            // A small block, from its class's pieces, is written here;
+            // a big one came zeroed. The header and guard are outside
+            // the program's bytes, so writing them spoiled nothing.
+            if class(whole, alignment).is_some() {
+                ptr::write_bytes(start, 0, size);
+            }
+        } else if guarded {
             ptr::write_bytes(start, 0xaa, size);
         }
         start.cast()
@@ -533,7 +556,7 @@ fn no_memory() -> *mut c_void {
 /// can be freed.
 #[no_mangle]
 pub extern "C" fn malloc(size: usize) -> *mut c_void {
-    allocate(size, ALIGNMENT)
+    allocate(size, ALIGNMENT, false)
 }
 
 /// `aligned_alloc(alignment, size)`: as malloc, on a multiple of
@@ -545,7 +568,7 @@ pub extern "C" fn aligned_alloc(alignment: usize, size: usize) -> *mut c_void {
         crate::errno::errno.store(crate::errno::EINVAL, Ordering::Relaxed);
         return ptr::null_mut();
     }
-    allocate(size, alignment.max(ALIGNMENT))
+    allocate(size, alignment.max(ALIGNMENT), false)
 }
 
 /// `posix_memalign(out, alignment, size)`: as aligned_alloc, the block
@@ -562,7 +585,7 @@ pub unsafe extern "C" fn posix_memalign(out: *mut *mut c_void, alignment: usize,
         return crate::errno::EINVAL;
     }
     let before = crate::errno::errno.load(Ordering::Relaxed);
-    let block = allocate(size, alignment.max(ALIGNMENT));
+    let block = allocate(size, alignment.max(ALIGNMENT), false);
     crate::errno::errno.store(before, Ordering::Relaxed);
     if block.is_null() {
         return crate::errno::ENOMEM;
@@ -601,12 +624,7 @@ pub extern "C" fn calloc(count: usize, size: usize) -> *mut c_void {
     let Some(total) = count.checked_mul(size) else {
         return no_memory();
     };
-    let block = malloc(total);
-    if !block.is_null() {
-        // SAFETY: malloc returned `total` writable bytes.
-        unsafe { ptr::write_bytes(block.cast::<u8>(), 0, total) };
-    }
-    block
+    allocate(total, ALIGNMENT, true)
 }
 
 /// `realloc(pointer, size)`: the same bytes in a block of a new size.

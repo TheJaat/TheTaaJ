@@ -132,6 +132,19 @@ pub enum Refused {
     NotTaken(Mode),
 }
 
+impl Refused {
+    /// Its reason, in the words `mode` prints (k217-kms-1: here, for the
+    /// driver and `devices::kms::bochs` alike; it was the driver's).
+    pub const fn why(&self) -> &'static str {
+        match self {
+            Refused::NotBochs(_) => "not a DISPI device",
+            Refused::BadSize => "not a size it takes: each side from 8, the width a multiple of 8",
+            Refused::TooBig { .. } => "more than its video memory holds",
+            Refused::NotTaken(_) => "the device did not take it",
+        }
+    }
+}
+
 /// The modes offered when asked for a list: the common ones, as far as
 /// the memory allows.
 pub const COMMON: &[(u32, u32)] = &[(640, 480), (800, 600), (1024, 768), (1280, 720), (1280, 800), (1280, 1024), (1366, 768), (1600, 900), (1920, 1080), (2560, 1440)];

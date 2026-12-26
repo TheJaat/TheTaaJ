@@ -19,7 +19,7 @@ Handles, in order: answer.
 
 ## Flush (a reply)
 
-Display to driver: this rectangle of the screen's resource was drawn - copy it to the host's resource and show it (TRANSFER_TO_HOST_2D and RESOURCE_FLUSH). x below 0xFFFFFFFB; cut to the resource. Up to BATCH_MAX in a message, each kept apart (gpu-2).
+Display to driver: this rectangle of the screen's resource was drawn - copy it to the host's resource and show it (TRANSFER_TO_HOST_2D and RESOURCE_FLUSH). x below 0xFFFFFFF7 (every mark is above); cut to the resource. Up to BATCH_MAX in a message, each kept apart (gpu-2).
 
 | Byte | Field | Type |
 |---|---|---|
@@ -95,4 +95,106 @@ Display to driver (k229-1): the arrow's picture, `width` x `height` (1 to 64 eac
 | 10 | hot_y | u16 |
 | 12 | unused | u32 |
 | 16 | pixels | bytes |
+
+## Bind (a reply)
+
+Display to driver (k229-compose-1, K229 steps 3-5): window `window` (the display's number for it) is to show the program's GPU resource shared as `share` (gpu3d.idl's Share), with the share's proof - the handle the program gave the display with it (window.idl's Buffer). mark is 0xFFFFFFFA. The driver checks the proof is the share's, that the share is bound to no other window, and attaches the resource to its compositor's context, the display's own on the host; it answers Bound on the Hello's channel either way. A window had another share bound: that one is unbound first.
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | mark | u32 |
+| 4 | window | u32 |
+| 8 | share | u32 |
+| 12 | unused | u32 |
+
+Handles, in order: proof.
+
+## Unbind (a reply)
+
+Display to driver (k229-compose-1): window `window` shows no share any more (it closed, or went back to its memory): its resource taken out of the compositor's context. mark is 0xFFFFFFF9.
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | mark | u32 |
+| 4 | window | u32 |
+| 8 | unused | u32 |
+| 12 | unused2 | u32 |
+
+## Blit (a reply)
+
+Display to driver (k229-compose-1), two records: window `window`'s pixels from (src_x, src_y), `size`'s low 16 bits wide and high 16 bits tall, drawn at (x, y) of the screen's resource, each a `scale` x `scale` square (1 to 8) - a virgl BLIT in the compositor's context, after the batch's copies and before its flushes, cut to the shared resource and to the screen. mark is 0xFFFFFFF8. For a window with no share bound, nothing.
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | mark | u32 |
+| 4 | window | u32 |
+| 8 | x | u32 |
+| 12 | y | u32 |
+| 16 | src_x | u32 |
+| 20 | src_y | u32 |
+| 24 | size | u32 |
+| 28 | scale | u32 |
+
+## Show (a reply)
+
+Display to driver (k229-compose-1): this rectangle of the screen's resource is drawn by blits alone - show it (RESOURCE_FLUSH) without copying the guest's memory to the host. `size` as Blit's. mark is 0xFFFFFFF7.
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | mark | u32 |
+| 4 | x | u32 |
+| 8 | y | u32 |
+| 12 | size | u32 |
+
+## Present (a reply)
+
+Display to driver (k229-compose-1, K229 step 6): when this batch is on the screen - its last command's fence answered by the host, its GL done - answer Presented with `serial`. mark is 0xFFFFFFF6.
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | mark | u32 |
+| 4 | serial | u32 |
+| 8 | unused | u32 |
+| 12 | unused2 | u32 |
+
+## Bound (a reply)
+
+Driver to display, on the Hello's channel (k229-compose-1): a record after its one-byte answer. `kind` 1: Bind's answer for `window` - `status` 0 bound (the resource `size`'s low 16 bits wide, high 16 tall), 1 no such share, 2 the handle is not its proof, 3 bound to another window, 4 the compositor's context could not be made or the resource attached, 5 the device has no 3D.
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | kind | u32 |
+| 4 | window | u32 |
+| 8 | status | u32 |
+| 12 | size | u32 |
+
+## Unbound (a reply)
+
+Driver to display (k229-compose-1): `kind` 2, window `window`'s share `share` is gone - `why` 1 its resource destroyed, 2 its program's connection closed: the display shows the window's memory again, unless the window has another share by now (a resized window's program shares its new picture, and the old one is destroyed).
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | kind | u32 |
+| 4 | window | u32 |
+| 8 | why | u32 |
+| 12 | share | u32 |
+
+## Presented (a reply)
+
+Driver to display (k229-compose-1): `kind` 3, the batch that asked Present with `serial` is on the screen: its last command's fence answered (the host's GL done with it) at `time`, the monotonic clock's nanoseconds.
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | kind | u32 |
+| 4 | serial | u32 |
+| 8 | time | u64 |
+
+## Outputs (a reply)
+
+Driver to display, on the channel Hello gave it (desktop-k232-1, hot-plug): which outputs have a monitor now, their sizes and (desktop-k232-2) their monitors' sizes in mm from their EDIDs. `kind` is 2 (gui::screen::OUTPUTS) when the device says its display changed (virtio-gpu's DISPLAY event): the display lays the desktop out again on the enabled ones, in order, with a Layout. `kind` 3 (OUTPUTS_NOW) is sent once after the answer to Hello: only the sizes in mm are taken, each monitor's default scale its dpi's. (The plane's answer is one byte, 0 or 1.) `outputs`: a count, then 13 bytes each - 1 enabled or 0, width and height as u32s, width and height in mm as u16s, 0 x 0 for none (gui::screen::outputs_to_bytes). Told apart from k229-compose-1's records on the same channel (Bound, Unbound, Presented: RECORD, 16 bytes, whose u32 kinds 2 and 3 begin as OUTPUTS and OUTPUTS_NOW do) by its length: 2 + 13 x count is never 16.
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | kind | u8 |
+| 1 | outputs | bytes |
 

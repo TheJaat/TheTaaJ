@@ -23,13 +23,20 @@
 //! in mail 230): a mixer started again would start at 100%. Its stream
 //! is waited on with the setting; a closed peer is the sign.
 //!
+//! The card the sound goes to too (K240, k240-switch-1): settingsd's
+//! `audio.output` - `auto` or a card's name, and ` follow` if a card
+//! plugged in takes over (abi::audio::parse_kept_output) - put on the
+//! mixer (CHOOSE) the same way: at the start, at each change, and again
+//! if the mixer comes back. The mixer itself never waits on settingsd,
+//! for the reason above; written by `sound`.
+//!
 //! Startup handles: 0, its names (the registry).
 
 #![no_std]
 #![no_main]
 
 use alloc::vec::Vec;
-use taaj::audio::{parse_kept_volume, Audio, KEPT_VOLUME};
+use taaj::audio::{parse_kept_output, parse_kept_volume, Audio, KEPT_OUTPUT, KEPT_VOLUME};
 use taaj::services::Services;
 use taaj::settings::{Event, Watched};
 use taaj::{println, Handle};
@@ -57,6 +64,13 @@ fn main() -> i64 {
         }
     };
     let mut watched = Watched::start(settings, KEPT_VOLUME, KEPT_VOLUME);
+    // The output's setting (K240), watched beside it.
+    let mut watched_output = Watched::start(settings, KEPT_OUTPUT, KEPT_OUTPUT);
+    // As `wanted`, `applied` and `refused`, for the output: the card's
+    // name (None: automatic) and `follow`.
+    let mut output_wanted: Option<(Option<alloc::string::String>, bool)> = None;
+    let mut output_applied: Option<(Option<alloc::string::String>, bool)> = None;
+    let mut output_refused: Option<alloc::string::String> = None;
     let mut card: Option<Audio> = None;
     // The last value read, to put on the mixer once it is reached.
     let mut wanted: Option<(u8, bool)> = None;
@@ -67,13 +81,38 @@ fn main() -> i64 {
     let mut refused: Option<alloc::string::String> = None;
     let mut mixer_again: Option<u64> = None;
     loop {
-        if let Some(level) = wanted {
+        if wanted.is_some() || output_wanted.is_some() {
             if card.is_none() && mixer_again.is_none_or(|at| taaj::ticks() >= at) {
                 card = Audio::find_in(&services).ok();
                 if card.is_none() {
                     mixer_again = Some(taaj::ticks() + MIXER_AGAIN);
                 }
             }
+        }
+        if let Some((choice, follow)) = output_wanted.clone() {
+            if let Some(audio) = &card {
+                match audio.choose(choice.as_deref(), follow) {
+                    Ok(()) => {
+                        println!("[volumed] the sound goes to {}{} (kept)", choice.as_deref().unwrap_or("the first card there"), if follow { ", a card plugged in takes over" } else { "" });
+                        output_applied = Some((choice, follow));
+                        output_wanted = None;
+                    }
+                    // A mixer from before CHOOSE, or a name it does not
+                    // take: said, not asked again.
+                    Err(why @ taaj::audio::AudioError::Refused(_)) => {
+                        println!("[volumed] the audio service refused the card chosen ({}): left as it is", why.describe());
+                        output_wanted = None;
+                    }
+                    // The mixer went: found again, and told again.
+                    Err(why) => {
+                        println!("[volumed] the audio service did not take the card chosen ({}): asking again", why.describe());
+                        card = None;
+                        mixer_again = Some(taaj::ticks() + MIXER_AGAIN);
+                    }
+                }
+            }
+        }
+        if let Some(level) = wanted {
             if let Some(audio) = &card {
                 match audio.set_volume(true, level.0, level.1) {
                     Ok(()) => {
@@ -93,11 +132,14 @@ fn main() -> i64 {
         // The setting's channels, then the mixer's stream: ready only
         // when the mixer went.
         let mut waits: Vec<Handle> = watched.waits().collect();
+        let volume_waits = waits.len();
+        waits.extend(watched_output.waits());
         let settings_waits = waits.len();
         if let Some(audio) = &card {
             waits.push(audio.channel());
         }
-        let due = [watched.retry_at(), wanted.and(mixer_again)].into_iter().flatten().min();
+        let pending = wanted.is_some() || output_wanted.is_some();
+        let due = [watched.retry_at(), watched_output.retry_at(), mixer_again.filter(|_| pending)].into_iter().flatten().min();
         let ready = match due {
             Some(at) if waits.is_empty() => {
                 taaj::sleep(at.saturating_sub(taaj::ticks()).max(1));
@@ -121,6 +163,24 @@ fn main() -> i64 {
             mixer_again = None;
             if wanted.is_none() {
                 wanted = applied;
+            }
+            if output_wanted.is_none() {
+                output_wanted = output_applied.clone();
+            }
+        } else if let Some(index) = ready.filter(|&index| index >= volume_waits) {
+            // The output's setting (K240).
+            if let Some(text) = setting_text(watched_output.event(waits[index]), &watched_output) {
+                match parse_kept_output(&text) {
+                    Some((choice, follow)) => {
+                        output_wanted = Some((choice.map(alloc::string::String::from), follow));
+                        output_refused = None;
+                    }
+                    None if output_refused.as_deref() == Some(text.as_str()) => {}
+                    None => {
+                        println!("[volumed] \"{KEPT_OUTPUT}={text}\" is not a card (auto or a name, then follow or nothing): left as it is");
+                        output_refused = Some(text);
+                    }
+                }
             }
         } else if let Some(index) = ready {
             let text = match watched.event(waits[index]) {
@@ -148,5 +208,20 @@ fn main() -> i64 {
             }
         }
         watched.retry(taaj::ticks());
+        watched_output.retry(taaj::ticks());
+    }
+}
+
+/// A watched setting's event as its value's text, if it carries one.
+fn setting_text(event: Event, watched: &Watched) -> Option<alloc::string::String> {
+    match event {
+        Event::Value(Some(text)) => Some(text),
+        // A change: `name=value`.
+        Event::Changed(change) => change.split_once('=').map(|(_, value)| value.into()),
+        Event::Value(None) | Event::Nothing => None,
+        Event::Gone => {
+            println!("[volumed] settingsd went: looking again in {} s", watched.retry_gap() / abi::TICKS_PER_SECOND);
+            None
+        }
     }
 }

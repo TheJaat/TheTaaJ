@@ -1,0 +1,4 @@
+# notes: libtaajui's demo, a C program (K275, k275-capi-1) - the panel
+# menu's entry, carried by the notes package (gui::apps says the format).
+name Notes
+program notes

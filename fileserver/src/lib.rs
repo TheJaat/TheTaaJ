@@ -386,12 +386,36 @@ pub mod protocol {
     /// mmap Busy, nor fill the room mmaps use. A program may take the
     /// mmaps' room too, as before. Any other bit set is BadRequest.
     pub const MAP_PROGRAM: u64 = 1;
+    /// MAP's flag (J29 part 2, J79): a paged object is welcome. For a
+    /// file of more than PAGED_MIN bytes, on a store that can hold a
+    /// file's old bytes (TaajFS), the answer is then a clean paged object
+    /// (`abi::pager::CLEAN`) of the bytes asked for: none read yet - each
+    /// page read from the file, by this service, the first time anyone
+    /// touches it - and the file as it was when the object was made,
+    /// whatever is done to it later, for as long as anyone holds the
+    /// object (the service keeps its old blocks meanwhile: a running
+    /// program keeps its file's bytes, and a new start gets the new
+    /// ones). With it the length may be up to PAGED_MAX, a whole program
+    /// in one MAP; without it, or for a smaller file, as before.
+    pub const MAP_PAGED: u64 = 2;
+    /// The least a file must be, past it, to be answered with a paged
+    /// object (MAP_PAGED): more than one MAP of a copy (MAP_MAX). A
+    /// smaller file is read whole sooner than its pages are asked for
+    /// one by one.
+    pub const PAGED_MIN: u64 = MAP_MAX;
+    /// The most one MAP_PAGED may ask for: as big as a memory object
+    /// may be.
+    pub const PAGED_MAX: u64 = 4 << 30;
     /// The attributes of the file the path names (J111): small named,
     /// typed values kept with it. Payload: for each, by name, its name
     /// (u8 length, then the bytes), its type (u32 LE, four letters, as
     /// taajfs::format::attribute_type) and its value's size (u16 LE) -
-    /// all of them fit (a file's attributes take one 4 KiB block). A
-    /// store that keeps none: none. A directory has none.
+    /// all of them fit (TaajFS keeps a list's names and heads in 4 KiB,
+    /// version 24: only values go past it). A store that keeps none:
+    /// none. A directory has them where the store keeps them (TaajFS
+    /// version 23, /tmp); the root's at the name "".
+    /// TooBig for a value longer than the answer holds: ATTRIBUTE_SENT_MAX
+    /// always fits, longer ones (to 64 KiB, written on the host) may not.
     pub const ATTRS: u8 = LONG + 26;
     /// One attribute: the data is its name. Payload: its type (u32 LE),
     /// then its value. NoAttribute if the file has no such one.
@@ -399,15 +423,25 @@ pub mod protocol {
     /// Gives the file an attribute, in place of one of the same name:
     /// `number` is its type, the data its name (u8 length, then the
     /// bytes) and then its value (`attribute_data`). TooBig if the
-    /// file's attributes would no longer fit; BadRequest for a value its
-    /// type does not allow (an INT32 of 3 bytes); IsDirectory for a
-    /// directory; NotSupported where the store keeps none.
+    /// file's attributes would no longer fit, or the request does not
+    /// fit a message (any value of ATTRIBUTE_SENT_MAX bytes does);
+    /// BadRequest for a value its type does not allow (an INT32 of 3
+    /// bytes); NotSupported where the store keeps none.
     pub const ATTR_WRITE: u8 = LONG + 28;
     /// Takes an attribute from the file: the data is its name.
     /// NoAttribute if it had no such one.
     pub const ATTR_REMOVE: u8 = LONG + 29;
     /// The longest attribute name, as TaajFS's.
     pub const ATTR_NAME_MAX: usize = 255;
+    /// The longest value ATTR_WRITE and ATTR_READ always carry, whatever
+    /// the path and the name (taajfs-attrs-2): 8 KiB, what one message
+    /// holds after the longest of both, rounded down. TaajFS keeps values
+    /// of up to 64 KiB (version 24); one longer than this is written and
+    /// read whole by the volume's own tools (tfstool) until the protocol
+    /// carries a value in pieces. libc's XATTR_SIZE_MAX is this.
+    pub const ATTRIBUTE_SENT_MAX: usize = 8 << 10;
+    const _: () = assert!(HEADER + NAME_MAX + 1 + ATTR_NAME_MAX + ATTRIBUTE_SENT_MAX <= MESSAGE_MAX);
+    const _: () = assert!(4 + ATTRIBUTE_SENT_MAX < MESSAGE_MAX);
     /// The files under the directory the path names that match a query
     /// (J112): the data is its text (`MAIL:from == "alice" && rating >
     /// 3`, as taajfs::query). Payload: from the `number`th match on, the
@@ -437,8 +471,15 @@ pub mod protocol {
     /// changes what it finds, the differences (ENTERED, LEFT); ENDED if
     /// it cannot be answered any more. Refused as QUERY is; Busy when
     /// the service keeps WATCHES_MAX of them. Closing the channel ends
-    /// it. A channel for reading may ask one.
+    /// it. A channel for reading may ask one. Its number is flags:
+    /// LIVE_MOVES; any other bit is BadRequest.
     pub const LIVE: u8 = LONG + 34;
+    /// LIVE's flag (live-links-1, an addition to version 3): a match
+    /// renamed in the directory that still matches is told as one
+    /// event::MOVED, not a LEFT and an ENTERED. Without it, as before:
+    /// a client of before takes an unknown event for ENDED. A service
+    /// of before never read the number, and says LEFT and ENTERED.
+    pub const LIVE_MOVES: u64 = 1;
     /// A scrub (J116, copies-2): answered when every metadata block of
     /// the volume has been read with its copy, and the bad one of each
     /// pair written again. Its answer is `scrub_counts`. (LONG + 35 is
@@ -963,6 +1004,13 @@ pub mod protocol {
         /// A live query's: it cannot be answered any more - its
         /// directory gone, its index dropped - and has ended.
         pub const ENDED: u8 = 9;
+        /// A live query's, asked with LIVE_MOVES (live-links-1): a file
+        /// that matched at one path matches at another, moved there by
+        /// renames in the directory (its own, or a directory's above
+        /// it): the old path, a 0 byte, the new one, both from the
+        /// directory. Neither path is in a LEFT or ENTERED of the same
+        /// commit.
+        pub const MOVED: u8 = 10;
     }
 
     /// The longest STALL: 30 seconds of 100 Hz ticks.
@@ -1512,6 +1560,22 @@ pub trait Store {
     fn shares_maps(&self) -> bool {
         false
     }
+    /// Holds the file at `path` as it is now, for objects paged from it
+    /// (J29 part 2, MAP_PAGED): `read_held` reads it as it was, whatever
+    /// later writes it, cuts it, removes or replaces it, until
+    /// `release_hold`. Its hold's id, and the file's size. NotPermitted
+    /// where the store cannot keep a file's old bytes (every store but
+    /// TaajFS's): MAP then answers a copy, as before.
+    fn hold_file(&mut self, _path: &str) -> Result<(u64, u64), Status> {
+        Err(Status::NotPermitted)
+    }
+    /// Bytes of the file held as `id` (`hold_file`) from `offset` into
+    /// `out`, as it was when held; how many. Past its end: none.
+    fn read_held(&mut self, _id: u64, _offset: u64, _out: &mut [u8]) -> Result<usize, Status> {
+        Err(Status::NotPermitted)
+    }
+    /// Lets the hold `id` go: what only it kept is free.
+    fn release_hold(&mut self, _id: u64) {}
     /// Gives the file at `from` a second name, `to` (J109). A store that
     /// has no hard links: NotPermitted.
     fn link(&mut self, _from: &str, _to: &str) -> Result<(), Status> {
@@ -1628,6 +1692,26 @@ pub trait Store {
     fn query(&mut self, path: &str, _text: &str) -> Result<alloc::vec::Vec<alloc::string::String>, Status> {
         self.stat(path)?;
         Err(Status::NotSupported)
+    }
+    /// What `query(dir, text)` says of one file (J113, a live query's
+    /// difference worked out from the changes): for the file at `path`
+    /// (from `dir`), each of its names under `dir` - all of them, a file
+    /// with hard links being found by each - and whether `query` finds
+    /// it. None if `path` names no file (gone, or a directory). A store
+    /// that cannot say (the default): NotSupported, and a live query is
+    /// asked again whole.
+    #[allow(clippy::type_complexity)]
+    fn query_file(&mut self, _dir: &str, _path: &str, _text: &str) -> Result<Option<alloc::vec::Vec<(alloc::string::String, bool)>>, Status> {
+        Err(Status::NotSupported)
+    }
+    /// The other names of the file at `path`, from the root (J109's hard
+    /// links; J113, live-links-1): a change made through `path` changes
+    /// what a query finds at each of them, and a live query whose
+    /// directory holds only one of those is told through them. Empty
+    /// for a file with one name, and for a store without hard links or
+    /// queries (the default: nothing to tell).
+    fn other_names(&mut self, _path: &str) -> Result<alloc::vec::Vec<alloc::string::String>, Status> {
+        Ok(alloc::vec::Vec::new())
     }
     /// The attributes indexed on the store, and their types.
     fn indexes(&mut self) -> Result<alloc::vec::Vec<(alloc::string::String, u32)>, Status> {
@@ -2746,7 +2830,7 @@ mod tests {
     }
 
     fn give(store: &mut impl Store, access: Access, file: &str, name: &str, kind: u32, value: &[u8]) -> Status {
-        let mut data = [0u8; 4096 + 300];
+        let mut data = [0u8; protocol::MESSAGE_MAX];
         let length = protocol::attribute_data(&mut data, name, value).expect("fits");
         ask_number(store, access, protocol::ATTR_WRITE, file, u64::from(kind), &data[..length]).0
     }
@@ -2758,8 +2842,10 @@ mod tests {
     }
 
     /// The same for both stores that keep attributes (J111): given, read,
-    /// listed, replaced, taken; refused on a read-only channel, on a
-    /// directory, too many, of the wrong size; and kept by a rename.
+    /// listed, replaced, taken; refused on a read-only channel, too many,
+    /// of the wrong size; and kept by a rename. A directory's and the
+    /// root's too (taajfs-attrs-2, TaajFS version 23), kept by a rename
+    /// of the directory.
     fn attributes_work(store: &mut impl Store) {
         use taajfs::format::attribute_type::{INT32, STRING};
         assert_eq!(ask(store, Access::ReadWrite, WRITE, "mail", b"Hello").0, Status::Ok);
@@ -2778,9 +2864,20 @@ mod tests {
         assert_eq!(give(store, Access::ReadOnly, "mail", "x", STRING, b"1"), Status::ReadOnly);
         assert_eq!(ask(store, Access::ReadOnly, protocol::ATTR_REMOVE, "mail", b"rating").0, Status::ReadOnly);
         assert_eq!(give(store, Access::ReadWrite, "mail", "short", INT32, &[1, 2]), Status::BadRequest);
-        assert_eq!(give(store, Access::ReadWrite, "d", "x", STRING, b"1"), Status::IsDirectory);
         assert_eq!(give(store, Access::ReadWrite, "none", "x", STRING, b"1"), Status::NotFound);
-        assert_eq!(give(store, Access::ReadWrite, "mail", "big", STRING, &[b'a'; 4070]), Status::TooBig);
+        assert_eq!(give(store, Access::ReadWrite, "none/deeper", "x", STRING, b"1"), Status::NotFound);
+        // Values as long as a request carries (TaajFS version 24: past
+        // one block), until the list holds no more.
+        let long = |i: usize| (0..protocol::ATTRIBUTE_SENT_MAX).map(|j| (j * 7 + i) as u8).collect::<Vec<u8>>();
+        for i in 0..8 {
+            assert_eq!(give(store, Access::ReadWrite, "mail", &format!("v{i}"), STRING, &long(i)), Status::Ok, "v{i}");
+        }
+        assert_eq!(give(store, Access::ReadWrite, "mail", "v8", STRING, &long(8)), Status::TooBig);
+        for i in 0..8 {
+            let (status, payload) = ask(store, Access::ReadOnly, protocol::ATTR_READ, "mail", format!("v{i}").as_bytes());
+            assert_eq!((status, &payload[4..]), (Status::Ok, &long(i)[..]), "v{i}");
+            assert_eq!(ask(store, Access::ReadWrite, protocol::ATTR_REMOVE, "mail", format!("v{i}").as_bytes()).0, Status::Ok);
+        }
         assert_eq!(ask_number(store, Access::ReadWrite, protocol::ATTR_WRITE, "mail", 0, &[9, b'a']).0, Status::BadRequest, "a name past the data");
         assert_eq!(listed(store, "d"), vec![]);
         // Kept by a rename; taken away.
@@ -2789,6 +2886,19 @@ mod tests {
         assert_eq!(ask(store, Access::ReadWrite, protocol::ATTR_REMOVE, "d/kept", b"rating").0, Status::Ok);
         assert_eq!(ask(store, Access::ReadWrite, protocol::ATTR_REMOVE, "d/kept", b"rating").0, Status::NoAttribute);
         assert_eq!(listed(store, "d/kept"), vec![(String::from("MAIL:from"), STRING, 3)]);
+        // A directory's, and the root's.
+        assert_eq!(listed(store, "d"), vec![]);
+        assert_eq!(give(store, Access::ReadWrite, "d", "window", STRING, b"10,10"), Status::Ok);
+        assert_eq!(give(store, Access::ReadOnly, "d", "window", STRING, b"0,0"), Status::ReadOnly);
+        assert_eq!(give(store, Access::ReadWrite, "", "volume", STRING, b"home"), Status::Ok);
+        assert_eq!(ask(store, Access::ReadOnly, protocol::ATTR_READ, "d", b"window").1[4..], *b"10,10");
+        assert_eq!(ask(store, Access::ReadWrite, protocol::RENAME, "d", b"e").0, Status::Ok);
+        assert_eq!(listed(store, "e"), vec![(String::from("window"), STRING, 5)]);
+        assert_eq!(listed(store, "e/kept"), vec![(String::from("MAIL:from"), STRING, 3)]);
+        assert_eq!(listed(store, ""), vec![(String::from("volume"), STRING, 4)]);
+        assert_eq!(ask(store, Access::ReadWrite, protocol::ATTR_REMOVE, "e", b"window").0, Status::Ok);
+        assert_eq!(listed(store, "e"), vec![]);
+        assert_eq!(ask(store, Access::ReadWrite, protocol::RENAME, "e", b"d").0, Status::Ok);
     }
 
     #[test]

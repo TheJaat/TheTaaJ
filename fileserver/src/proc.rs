@@ -24,8 +24,10 @@
 //!   stat          Processes, Threads, Channels: how many there are
 //!   PID/status    Name, Pid, State (running, or ended with its code),
 //!                 CPU (nanoseconds its threads were on a CPU), Memory
-//!                 (what is charged to it, in kB), Threads and Handles,
-//!                 for each process the kernel lists
+//!                 (what is charged to it, in kB), Threads, Handles and
+//!                 Group (the number of the scheduling group it shares
+//!                 its CPU share in, K100; "none" at the top), for each
+//!                 process the kernel lists
 //!
 //! The text is made at each request, from what the kernel says then, so
 //! a program sees the state as it is. Nothing can be written, made,
@@ -199,6 +201,17 @@ pub fn devices(machine: &str) -> String {
 /// The files in the root, in name order (the order LIST gives).
 const FILES: [&str; 6] = ["cpuinfo", "devices", "meminfo", "stat", "uptime", "version"];
 /// The files in a process's directory.
+/// A process's scheduling group as status shows it (K100): the
+/// kernel's number for it, or "none" for 0 - at the top, among the
+/// sessions, sharing its share with no other process. Processes showing
+/// the same number share one fair share.
+fn group(id: u64) -> String {
+    match id {
+        0 => String::from("none"),
+        id => format!("{id}"),
+    }
+}
+
 const PROCESS_FILES: [&str; 1] = ["status"];
 
 /// What a path names here.
@@ -284,6 +297,9 @@ impl<S: Source> ProcStore<S> {
     }
 
     /// The text of a process's file.
+    ///
+    /// Group (K100) is last, so that a reader of the lines before it
+    /// sees them where they were.
     fn process_text(process: &ProcessEntry, file: &str) -> Result<String, Status> {
         match file {
             "status" => {
@@ -292,14 +308,15 @@ impl<S: Source> ProcStore<S> {
                     Some(code) => format!("ended ({code})"),
                 };
                 Ok(format!(
-                    "Name:\t{}\nPid:\t{}\nState:\t{}\nCPU:\t{} ns\nMemory:\t{} kB\nThreads:\t{}\nHandles:\t{}\n",
+                    "Name:\t{}\nPid:\t{}\nState:\t{}\nCPU:\t{} ns\nMemory:\t{} kB\nThreads:\t{}\nHandles:\t{}\nGroup:\t{}\n",
                     process.name(),
                     process.pid,
                     state,
                     process.cpu_ns,
                     process.memory / 1024,
                     process.threads,
-                    process.handles
+                    process.handles,
+                    group(process.group)
                 ))
             }
             _ => Err(Status::NotFound),
@@ -422,8 +439,8 @@ mod tests {
     /// A machine made up for the tests: two processes, one ended.
     struct Fake;
 
-    fn entry(pid: u64, name: &str, exit_code: Option<i64>, cpu_ns: u64) -> ProcessEntry {
-        let mut entry = ProcessEntry { pid, name: [0; 16], exit_code, cpu_ns, memory: 48 * 1024, threads: 2, handles: 9, wakeups: 0 };
+    fn entry(pid: u64, name: &str, exit_code: Option<i64>, cpu_ns: u64, group: u64) -> ProcessEntry {
+        let mut entry = ProcessEntry { pid, name: [0; 16], exit_code, cpu_ns, memory: 48 * 1024, threads: 2, handles: 9, wakeups: 0, group };
         entry.name[..name.len()].copy_from_slice(name.as_bytes());
         entry
     }
@@ -445,7 +462,8 @@ mod tests {
             })
         }
         fn processes(&mut self) -> Vec<ProcessEntry> {
-            alloc::vec![entry(7, "shell", None, 1_500_000), entry(3, "init", None, 20), entry(12, "ls", Some(0), 999)]
+            // The shell in group 4; ls in none (0).
+            alloc::vec![entry(7, "shell", None, 1_500_000, 4), entry(3, "init", None, 20, 0), entry(12, "ls", Some(0), 999, 0)]
         }
     }
 
@@ -567,7 +585,7 @@ mod tests {
             true
         })
         .unwrap();
-        assert_eq!(inside, [(String::from("status"), Kind::File, 86)]);
+        assert_eq!(inside, [(String::from("status"), Kind::File, 95)]);
         assert_eq!(proc.list("uptime", 0, &mut |_, _, _| true), Err(Status::NotDirectory));
         assert_eq!(proc.list("99", 0, &mut |_, _, _| true), Err(Status::NotFound));
         assert_eq!(proc.stat(""), Ok((Kind::Directory, 0)));
@@ -585,11 +603,11 @@ mod tests {
         // to make up.
         assert_eq!(proc.read("devices", 0, &mut [0; 8]), Err(Status::DiskError));
         assert_eq!(read_all(&mut proc, "stat"), "Processes:\t2\nThreads:\t3\nChannels:\t7\n");
-        assert_eq!(read_all(&mut proc, "7/status"), "Name:\tshell\nPid:\t7\nState:\trunning\nCPU:\t1500000 ns\nMemory:\t48 kB\nThreads:\t2\nHandles:\t9\n");
-        assert_eq!(read_all(&mut proc, "12/status"), "Name:\tls\nPid:\t12\nState:\tended (0)\nCPU:\t999 ns\nMemory:\t48 kB\nThreads:\t2\nHandles:\t9\n");
+        assert_eq!(read_all(&mut proc, "7/status"), "Name:\tshell\nPid:\t7\nState:\trunning\nCPU:\t1500000 ns\nMemory:\t48 kB\nThreads:\t2\nHandles:\t9\nGroup:\t4\n");
+        assert_eq!(read_all(&mut proc, "12/status"), "Name:\tls\nPid:\t12\nState:\tended (0)\nCPU:\t999 ns\nMemory:\t48 kB\nThreads:\t2\nHandles:\t9\nGroup:\tnone\n");
         // stat's size is the text's, and a read past the end gives none.
-        assert_eq!(proc.stat("7/status"), Ok((Kind::File, 86)));
-        assert_eq!(proc.read("7/status", 86, &mut [0; 8]), Ok(0));
+        assert_eq!(proc.stat("7/status"), Ok((Kind::File, 95)));
+        assert_eq!(proc.read("7/status", 95, &mut [0; 8]), Ok(0));
         let mut piece = [0u8; 4];
         assert_eq!(proc.read("7/status", 6, &mut piece), Ok(4));
         assert_eq!(&piece, b"shel");

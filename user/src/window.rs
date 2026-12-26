@@ -25,6 +25,7 @@
 use abi::rights::{DUPLICATE, READ, TRANSFER};
 use core::cell::Cell;
 use gfx::{Format, Rect, Surface};
+use gui::frames::{Pacer, Stats};
 use gui::protocol::{Event, Open, Request};
 
 use crate::{Error, Handle};
@@ -83,6 +84,16 @@ pub struct Window {
     /// The file that came with the last `Event::Chosen` (K279), until
     /// `chosen` takes it.
     chosen: Cell<Option<Handle>>,
+    /// Frame pacing (window-frames-1): `present` asks the server when a
+    /// frame is shown, and `until_frame` waits for the answer - which
+    /// every event read passes to it (`receive`).
+    pacer: Cell<Pacer>,
+    /// The scale its pixels are drawn at (desktop-k232-1): 1 until
+    /// `scales` and the display's `Event::Scale`.
+    scale: Cell<u8>,
+    /// The file that came with the last `Event::Dropped`
+    /// (desktop-k232-1), until `dropped` takes it.
+    dropped: Cell<Option<Handle>>,
 }
 
 /// A notification (K126): `text` shown by the window server for a while,
@@ -136,7 +147,7 @@ impl Window {
         };
         // From here on, a failure must undo the mapping and the memory:
         // `Window`'s Drop does, so build one now with what there is.
-        let mut window = Window { channel: 0, memory, pixels, width: request.width, height: request.height, id: 0, format: Format::XRGB8888, paste: Cell::new(None), resized: Cell::new(None), chosen: Cell::new(None) };
+        let mut window = Window { channel: 0, memory, pixels, width: request.width, height: request.height, id: 0, format: Format::XRGB8888, paste: Cell::new(None), resized: Cell::new(None), chosen: Cell::new(None), pacer: Cell::new(Pacer::new()), scale: Cell::new(1), dropped: Cell::new(None) };
         let (ours, theirs) = crate::channel_create()?;
         window.channel = ours;
         // The server gets a copy it can only read.
@@ -269,6 +280,21 @@ impl Window {
     /// server draws the window, shows it. After `resize`, it hands the
     /// new pixels over first (`Request::Resized`).
     pub fn damage(&self, rect: Rect) {
+        self.damage_sent(rect);
+    }
+
+    /// `damage`, saying whether the damage reached the server's queue
+    /// (window-frames-2); a resize not yet handed over goes first.
+    fn damage_sent(&self, rect: Rect) -> bool {
+        self.hand_over_resize();
+        let rect = rect.clip(&Rect::new(0, 0, self.width, self.height));
+        let mut message = [0u8; 16];
+        Request::Damage(rect).encode(&mut message).is_some_and(|n| crate::send(self.channel, &message[..n], &[]).is_ok())
+    }
+
+    /// After `resize`, the new pixels handed over (`Request::Resized`),
+    /// once: before the next damage, or the next buffer.
+    fn hand_over_resize(&self) {
         if let Some(seen) = self.resized.take() {
             let mut message = [0u8; 16];
             let sent = Request::Resized { width: self.width, height: self.height }
@@ -278,11 +304,103 @@ impl Window {
                 let _ = crate::close(seen);
             }
         }
-        let rect = rect.clip(&Rect::new(0, 0, self.width, self.height));
-        let mut message = [0u8; 16];
-        if let Some(n) = Request::Damage(rect).encode(&mut message) {
-            let _ = crate::send(self.channel, &message[..n], &[]);
+    }
+
+    /// This window's pixels are the GPU resource shared as `share`
+    /// (k229-compose-1, `Request::Buffer`): `proof`, the share's proof
+    /// from the GPU's driver (`gpu3d::Gpu3d::share`), goes with it - it
+    /// leaves this process either way. 0 and None: the window's memory
+    /// again. A resize not yet handed over goes first, so the server
+    /// takes the resource for the new size. Answered by
+    /// `Event::Buffered`: until it says 0, the server shows the memory.
+    pub fn buffer(&self, share: u32, proof: Option<Handle>) -> Result<(), Error> {
+        self.hand_over_resize();
+        let mut message = [0u8; 8];
+        let handles: &[Handle] = match proof.as_ref() {
+            Some(proof) => core::slice::from_ref(proof),
+            None => &[],
+        };
+        let sent = match Request::Buffer(share).encode(&mut message) {
+            Some(n) => crate::send(self.channel, &message[..n], handles),
+            None => Err(Error::InvalidArgument),
+        };
+        if sent.is_err() {
+            if let Some(proof) = proof {
+                let _ = crate::close(proof);
+            }
         }
+        sent
+    }
+
+    /// A frame drawn: `rect` damaged, and the server asked to say when
+    /// it is on the screen (window-frames-1, `Request::Frame`). Then wait
+    /// for events until `until_frame` - the answer - before drawing the
+    /// next: a frame drawn sooner would be drawn over before it is seen.
+    /// A server that does not answer is paced by the tick.
+    ///
+    /// Asked only if the damage reached the server (window-frames-2,
+    /// TheJat-WSL's review, mail 449): with it dropped, the server would
+    /// say "shown" of pixels it never got - the frame is then paced by
+    /// the clock (`gui::frames::Pacer::present`).
+    pub fn present(&self, rect: Rect) {
+        let damaged = self.damage_sent(rect);
+        let mut pacer = self.pacer.get();
+        let channel = self.channel;
+        pacer.present(damaged, crate::monotonic_ns(), |serial| {
+            let mut message = [0u8; 8];
+            Request::Frame(serial).encode(&mut message).is_some_and(|n| crate::send(channel, &message[..n], &[]).is_ok())
+        });
+        self.pacer.set(pacer);
+    }
+
+    /// Nanoseconds until the next frame should be drawn - 0: now. While
+    /// the last frame's answer is awaited, until it comes (at most
+    /// `gui::frames::GIVE_UP_NS`), then until the time to start it so
+    /// that it is presented just before the server's next composition
+    /// (`gui::frames::Pacer`); before the server has answered once, a
+    /// tick after the last frame was due.
+    pub fn until_frame(&self) -> u64 {
+        self.pacer.get().until(crate::monotonic_ns())
+    }
+
+    /// Whether an event comes before the next frame is due
+    /// (`until_frame`): waits until one does, or until then - to the
+    /// nanosecond, not a whole tick (`event_by`'s): the pacer aims a
+    /// frame at a few milliseconds before the server's next composition,
+    /// and a wait rounded up to the tick would start it after that
+    /// composition (window-frames-1's Bugs 3).
+    pub fn event_before_frame(&self) -> bool {
+        let deadline = crate::monotonic_ns().saturating_add(self.until_frame());
+        loop {
+            match crate::object_wait_for_or_signal_ns(&[[self.channel, abi::wait::READY]], Some(deadline)) {
+                Ok(Some(_)) => return true,
+                Err(Error::Interrupted) => continue,
+                _ => return false,
+            }
+        }
+    }
+
+    /// What the server said of the frames presented: shown, throttled,
+    /// discarded, and the time from present to screen.
+    pub fn frame_stats(&self) -> Stats {
+        self.pacer.get().stats
+    }
+
+    /// The counts and times started again from 0: for a program timing
+    /// a stretch of frames, whose longest must be of that stretch only.
+    pub fn frame_stats_reset(&self) {
+        let mut pacer = self.pacer.get();
+        pacer.stats = Stats::default();
+        self.pacer.set(pacer);
+    }
+
+    /// Paced by the tick even when the server answers - the pacing
+    /// before window-frames-1, kept to measure the two against each
+    /// other (glspin --tick).
+    pub fn pace_by_tick(&self, on: bool) {
+        let mut pacer = self.pacer.get();
+        pacer.tick_only = on;
+        self.pacer.set(pacer);
     }
 
     /// Tells the server the next damage shows `count` new characters of
@@ -311,8 +429,12 @@ impl Window {
         let memory = crate::memory_create((length.max(1) as u64).next_multiple_of(crate::page_size()))?;
         let result = (|| {
             // Written, not mapped (memrw-2, K281): at most CLIPBOARD_MAX
-            // bytes, one MEMORY_WRITE into the fresh object.
-            crate::memory_write_or_map(memory, 0, &text[..length])?;
+            // bytes, one MEMORY_WRITE into the fresh object. None for an
+            // empty selection: the kernel refuses a write of 0 bytes, and
+            // the object is fresh (clipboard-libc-1's bug).
+            if length > 0 {
+                crate::memory_write_or_map(memory, 0, &text[..length])?;
+            }
             let given = crate::duplicate(memory, READ | DUPLICATE | TRANSFER)?;
             let mut message = [0u8; 8];
             let n = Request::Copied(length as u32).encode(&mut message).ok_or(Error::InvalidArgument)?;
@@ -352,6 +474,70 @@ impl Window {
         })();
         let _ = crate::close(memory);
         result
+    }
+
+    /// Tells the display this program draws at any scale it is told
+    /// (desktop-k232-1): from now on an `Event::Scale` comes whenever the
+    /// monitor holding most of the window has another, then a `Resize`
+    /// to the window's size at it. Answer each Scale with `scaled`, then
+    /// the Resize as ever (`resize`, drawn, `damage`). Every size, place
+    /// and rectangle stays in the window's own pixels; text drawn `scale`
+    /// times bigger is the same size on the screen, and sharp.
+    pub fn scales(&self) {
+        self.scaled(self.scale.get());
+    }
+
+    /// The answer to `Event::Scale(scale)` (desktop-k232-1): the pixels
+    /// handed over from the next `resize` on are drawn at it. Before
+    /// that `resize`, so the display reads them right.
+    pub fn scaled(&self, scale: u8) {
+        let mut message = [0u8; 4];
+        if let Some(n) = Request::Scaled(scale).encode(&mut message) {
+            if crate::send(self.channel, &message[..n], &[]).is_ok() {
+                self.scale.set(scale);
+            }
+        }
+    }
+
+    /// The scale the window's pixels are drawn at, as last told the
+    /// display (`scaled`): 1 for a program that never said `scales`.
+    pub fn scale(&self) -> u8 {
+        self.scale.get()
+    }
+
+    /// Files may be dropped on this window (desktop-k232-1, K233), or no
+    /// longer: each comes as `Event::Dropped`, its file then `dropped`.
+    pub fn drops(&self, on: bool) {
+        let mut message = [0u8; 4];
+        if let Some(n) = Request::Drops(on).encode(&mut message) {
+            let _ = crate::send(self.channel, &message[..n], &[]);
+        }
+    }
+
+    /// A file dragged (desktop-k232-1, K233), with the drag of its path
+    /// `drag` started, or alone: `file` - a channel to that file only, a
+    /// copy this program made of its own (`files::File::share`) - and its
+    /// plain `name`. Dropped on a window that takes drops, that window
+    /// gets the file, able to write it only if `writable` (and only if
+    /// `file` was opened so: the file service decides that, not this);
+    /// dropped on one that does not, the path is pasted, and the file
+    /// given to no one. `file` is given away, sent or not.
+    pub fn drag_file(&self, file: Handle, writable: bool, name: &str) -> Result<(), Error> {
+        let mut message = [0u8; 4 + gui::chooser::NAME_MAX];
+        let Some(n) = (Request::DragFile { writable, name }).encode(&mut message) else {
+            let _ = crate::close(file);
+            return Err(Error::InvalidArgument);
+        };
+        crate::send(self.channel, &message[..n], &[file]).inspect_err(|_| {
+            let _ = crate::close(file);
+        })
+    }
+
+    /// The file the last `Event::Dropped` brought (desktop-k232-1): that
+    /// file only, open to read (to write too only if the event said
+    /// `writable`). Taken once; `files::File::from_handle` reads it.
+    pub fn dropped(&self) -> Option<Handle> {
+        self.dropped.take()
     }
 
     /// Makes `pixels` (`width` x `height`, in the screen's format, as a
@@ -558,6 +744,22 @@ impl Window {
         let mut handles = [0u64; abi::MESSAGE_HANDLES_MAX as usize];
         let (n, count) = crate::receive(self.channel, buffer, &mut handles)?;
         let mut handles = &handles[..count];
+        // A frame's answer, or a server started again whose answer to a
+        // frame asked of the one before will not come (window-frames-1):
+        // the pacer told, whoever reads the event.
+        match Event::decode(&buffer[..n]) {
+            Some(Event::Shown { serial, outcome, time, .. }) => {
+                let mut pacer = self.pacer.get();
+                pacer.answered(serial, outcome, time);
+                self.pacer.set(pacer);
+            }
+            Some(Event::Redraw) => {
+                let mut pacer = self.pacer.get();
+                pacer.forget();
+                self.pacer.set(pacer);
+            }
+            _ => {}
+        }
         if let (Some(Event::Paste(_)), [memory, rest @ ..]) = (Event::decode(&buffer[..n]), handles) {
             if let Some(old) = self.paste.replace(Some(*memory)) {
                 let _ = crate::close(old);
@@ -566,6 +768,14 @@ impl Window {
         }
         if let (Some(Event::Chosen { status: gui::chooser::Status::Picked, .. }), [file, rest @ ..]) = (Event::decode(&buffer[..n]), handles) {
             if let Some(old) = self.chosen.replace(Some(*file)) {
+                let _ = crate::close(old);
+            }
+            handles = rest;
+        }
+        // A dropped file (desktop-k232-1): kept for `dropped`, an older
+        // one not taken let go.
+        if let (Some(Event::Dropped { .. }), [file, rest @ ..]) = (Event::decode(&buffer[..n]), handles) {
+            if let Some(old) = self.dropped.replace(Some(*file)) {
                 let _ = crate::close(old);
             }
             handles = rest;
@@ -586,6 +796,9 @@ impl Drop for Window {
             let _ = crate::close(memory);
         }
         if let Some(file) = self.chosen.take() {
+            let _ = crate::close(file);
+        }
+        if let Some(file) = self.dropped.take() {
             let _ = crate::close(file);
         }
         if self.channel != 0 {

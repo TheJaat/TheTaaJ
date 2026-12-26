@@ -361,6 +361,42 @@ impl Edid {
         (w != 0 && h != 0).then_some((u32::from(w), u32::from(h)))
     }
 
+    /// The screen's size in mm, as a monitor's dpi is worked out from
+    /// (desktop-k232-2), or None if it gives none that can be trusted.
+    /// Two places say it: the base block in whole cm (bytes 21, 22) and
+    /// the preferred detailed timing in mm. The mm are finer - a 27-inch
+    /// monitor is "60 x 34" cm but 597 x 336 mm - so they are taken when
+    /// the two agree, to 10 mm or a tenth. What real EDIDs get wrong
+    /// (Linux has quirks for each, drm_edid.c):
+    ///
+    /// - no size in the base block (0 x 0): EDID 1.3 says "undefined,
+    ///   e.g. a projector", 1.4 a screen of no fixed size, and 1.4's
+    ///   one-zero form is an aspect ratio - None, whatever the timing
+    ///   says: a projector's picture is as big as the wall it is on;
+    /// - the timing's "mm" written in cm (EDID_QUIRK_DETAILED_IN_CM):
+    ///   60 x 34 in both places - the base block's, in mm;
+    /// - a timing's mm that are not the base block's at all (another
+    ///   picture's, the most it can show, junk: Linux's
+    ///   DETAILED_USE_MAXIMUM_SIZE) - the base block's, the field that
+    ///   is only the screen's size.
+    ///
+    /// Whether the size fits the pixels (its aspect, a dpi no screen
+    /// has) is the dpi rule's to judge (gui::screen::dpi): this block
+    /// does not know which mode is shown.
+    pub fn size_mm(&self) -> Option<(u32, u32)> {
+        let (cm_w, cm_h) = self.size_cm()?;
+        let (base_w, base_h) = (cm_w * 10, cm_h * 10);
+        let Some((w, h)) = self.preferred().map(|t| (t.width_mm, t.height_mm)).filter(|&(w, h)| w != 0 && h != 0) else {
+            return Some((base_w, base_h));
+        };
+        let agrees = |mm: u32, base: u32| mm.abs_diff(base) <= 10.max(base / 10);
+        if agrees(w, base_w) && agrees(h, base_h) {
+            Some((w, h))
+        } else {
+            Some((base_w, base_h))
+        }
+    }
+
     /// How many extension blocks follow this one.
     pub fn extensions(&self) -> u8 {
         self.block[126]

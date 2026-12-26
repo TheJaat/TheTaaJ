@@ -152,6 +152,14 @@ WAV
             cp "$t" "$2/$(basename "$t" .aml)"
         done
         ;;
+    aml_pci)
+        # k13-pci-1: QEMU's q35 DSDT (its links on the LPC bridge's PIRQ
+        # registers) and a PIIX-shaped one, and the fake-ssdt tables.
+        cp "$ROOT/aml/testdata/q35-dsdt.aml" "$2/q35-dsdt"
+        for t in "$ROOT"/devices/testdata/*.aml; do
+            cp "$t" "$2/$(basename "$t" .aml)"
+        done
+        ;;
     acpi_battery)
         # battery-trip-1: fake-ssdt's batteries - one that notifies at
         # its trip (devices/testdata), one discharging, one charging.
@@ -527,6 +535,20 @@ seed("uac2-feedback", total(d), struct.pack("<I", 6 << 16), True)' "$2"
 import struct, sys
 open(sys.argv[1] + "/playing", "wb").write(bytes([1]) + struct.pack("<7I", 10000, 30000, 2, 4000, 11000, 8000, 97))
 open(sys.argv[1] + "/none", "wb").write(bytes([0]) + struct.pack("<7I", 10000, 10000, 0, 0, 0, 0, 0))' "$2"
+        ;;
+    audio_cards)
+        # k240-switch-1: a CARDS answer as the mixer writes it (usbaudio
+        # chosen, follow on; hda there, usbaudio there and playing,
+        # bluetooth.audio not there), one with nothing chosen and no
+        # card, and two audio.output values.
+        python3 -I -c '
+import sys
+def card(flags, name): return bytes([flags, len(name)]) + name
+answer = bytes([1, 8]) + b"usbaudio" + card(1, b"hda") + card(7, b"usbaudio") + card(4, b"bluetooth.audio")
+open(sys.argv[1] + "/three", "wb").write(answer)
+open(sys.argv[1] + "/none", "wb").write(bytes([0, 0]))
+open(sys.argv[1] + "/kept", "wb").write(b"usbaudio follow")
+open(sys.argv[1] + "/auto", "wb").write(b"auto")' "$2"
         ;;
     fat)
         # The first byte picks the volume (FAT12, FAT16, FAT32, exFAT); no

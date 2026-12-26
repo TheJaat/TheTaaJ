@@ -129,6 +129,9 @@ pub mod named;
 /// The file mode mask and the children's time (J122): host-tested on
 /// its own.
 pub mod mask;
+/// Where a command is found, and what a package's program started from
+/// C is given (J99, j99-system-2): host-tested on its own.
+pub mod command;
 pub mod spawn;
 pub mod status;
 pub mod statvfs;
@@ -147,6 +150,8 @@ pub mod fsquery;
 pub mod xattr;
 /// taaj/window.h: windows for C programs (c-window-1).
 pub mod window;
+/// taaj/gpu3d.h: a program's own 3D context on the GPU (K229, k229-virgl-1).
+pub mod gpu3d;
 /// taaj/tls.h's two calls that need the machine: the trust's loading
 /// from a directory, and a client with the clock's time and the
 /// kernel's random bytes (k235-web-1; the rest are the tls crate's).
@@ -366,6 +371,11 @@ pub extern "C" fn __taaj_c_start(startup_handles: u64, argument: u64, entry_stac
     // and the locks need (threads.rs).
     threads::init();
     taaj::set_startup(startup_handles, argument);
+    // A write to the terminal, or a change of its settings, asks first
+    // whether a job in the background may (K45's SIGTTOU) - unless this
+    // program ignores or blocks SIGTTOU, which only libc knows; and a
+    // handler run while it was stopped ends the wait (k45-2).
+    taaj::set_terminal_hooks(terminal::sigttou_unasked, terminal::handlers_run);
     // Then the stack protector's guard (stack.rs, K26), before any of
     // C's functions - the program's or libc's own - is running.
     stack::init();

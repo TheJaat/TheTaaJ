@@ -183,7 +183,9 @@ fn layer(index: &Index, file: &File) -> Result<Layer, String> {
         // Its hash, as signed: /system gives it as SIGNED_HASH (K216).
         files.push(LayerFile { kind, mode: entry.mode, path: entry.path.clone(), offset: entry.offset, size: entry.size, hash: entry.hash });
     }
-    Ok(Layer { name: index.header.name.clone(), files })
+    // Its manifest, signed with it: /system gives it with each file's
+    // hash as GRANTS (J99), what the shell gives a package's program.
+    Ok(Layer { name: index.header.name.clone(), manifest: index.manifest.clone(), files })
 }
 
 /// The packages the list names, each checked - or the one checked

@@ -1,0 +1,354 @@
+/* taaj/ui.h - TheTaaJ's window toolkit for C programs (K275,
+ * k275-capi-1): libtaajui, the gui crate's widgets under C names.
+ *
+ * Link with libtaajui.a before libc.a (the Makefile's TAAJUI_LDLIBS):
+ *     clang $(TAAJ_CFLAGS) -c app.c && ld.lld $(TAAJ_LDFLAGS) app.o \
+ *         build/c/libtaajui.a build/c/libc.a -o app
+ * The program needs "windows" in its manifest (uses windows).
+ *
+ * The shape is GTK's - an app, windows, widgets in boxes, signals with a
+ * user-data pointer, timers - but the widgets are TheTaaJ's own
+ * (gui::widgets, gui::toolkit): they look and behave as the Rust
+ * programs' do, the theme (dark, light, high contrast) included.
+ *
+ * ---- Handles and ownership ------------------------------------------
+ *
+ * - Every object is an opaque handle: taaj_ui_app *, taaj_ui_widget *
+ *   (windows are widgets too), taaj_ui_canvas *. A handle is NOT a
+ *   memory address: never dereference it, never free() it. Each carries
+ *   a generation, so a handle used after its object is destroyed is
+ *   found out (TAAJ_UI_ESTALE) - never memory read after it was freed.
+ * - One app at a time per process; every widget belongs to it, and
+ *   taaj_ui_app_destroy destroys everything left.
+ * - A widget made by taaj_ui_*_new is the caller's until it is added to
+ *   a container (taaj_ui_box_add, taaj_ui_scroll_set_child,
+ *   taaj_ui_window_set_child): the container then owns it, and
+ *   destroying the container destroys it. A widget is in at most one
+ *   container (adding it to a second is TAAJ_UI_EBUSY).
+ * - taaj_ui_widget_destroy destroys a widget and everything inside it,
+ *   taking it out of its container first. A window's close box destroys
+ *   the window unless a TAAJ_UI_SIGNAL_CLOSE handler is connected (the
+ *   handler then decides). taaj_ui_app_run returns when no window is
+ *   left, or after taaj_ui_app_quit.
+ * - Strings given are copied (UTF-8, ended by a 0; a broken byte reads
+ *   as U+FFFD); the library keeps no pointer the caller gave it, except
+ *   user_data, which it only passes back. Strings asked for are copied
+ *   into the caller's buffer, snprintf's way: the whole length is
+ *   returned, at most size - 1 bytes and a 0 are written (cut at a
+ *   character's edge), and a NULL buffer with size 0 asks the length.
+ * - A taaj_ui_canvas * is valid only inside the TAAJ_UI_SIGNAL_DRAW
+ *   handler it was given to (ESTALE after).
+ * - Nothing here is freed by the caller: there are no allocations to
+ *   give back but the objects, each with its destroy.
+ *
+ * ---- Errors -----------------------------------------------------------
+ *
+ * Calls that can fail return an int: 0 (or a count, or a length), or a
+ * negative TAAJ_UI_E* code; calls that make an object return NULL on
+ * failure and leave the reason for taaj_ui_last_error(). No call crashes
+ * on a NULL, a stale handle, a handle of the wrong kind or an index out
+ * of range: each is an error code. A NULL where a string or buffer is
+ * wanted is TAAJ_UI_EINVAL; a pointer that is not NULL but not memory
+ * the caller owns cannot be checked by anyone, and is the caller's bug.
+ * The library is written to have no panics on these paths; if one
+ * happened anyway (a bug in it), the program is ended at once (abort)
+ * with "[taajui] panic: ..." on standard error and "libtaajui panic:
+ * ..." in the system log - it never unwinds into C. Out of memory ends
+ * the program the same way.
+ *
+ * ---- Threads ----------------------------------------------------------
+ *
+ * One thread: the one that made the app makes every call. A call made
+ * while another is in progress (from another thread) returns
+ * TAAJ_UI_EBUSY rather than touching the state twice. Handlers run on
+ * the app's thread, between events, with nothing held: a handler may
+ * make any call - change labels, add widgets, destroy widgets (its own
+ * too), add timers - except run the loop again or destroy the app
+ * (TAAJ_UI_EBUSY). */
+#ifndef _TAAJ_UI_H
+#define _TAAJ_UI_H
+
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* The interface's version: TAAJ_UI_VERSION_MAJOR changes when something
+ * is taken away or changed, MINOR when something is added. The library
+ * says its own with taaj_ui_version(). */
+#define TAAJ_UI_VERSION_MAJOR 1
+#define TAAJ_UI_VERSION_MINOR 1 /* 1.1: copy and paste (k275-capi-2) */
+
+typedef struct taaj_ui_app taaj_ui_app;
+typedef struct taaj_ui_widget taaj_ui_widget;
+typedef struct taaj_ui_canvas taaj_ui_canvas;
+
+#define TAAJ_UI_OK 0
+#define TAAJ_UI_EINVAL (-1)    /* a NULL, or an argument out of its range */
+#define TAAJ_UI_ESTALE (-2)    /* a handle destroyed, or never made */
+#define TAAJ_UI_EKIND (-3)     /* a widget of another kind than the call is for */
+#define TAAJ_UI_EBUSY (-4)     /* in a container already; an app already; a call in progress */
+#define TAAJ_UI_ENOWINDOW (-5) /* the display did not open the window (no "windows") */
+#define TAAJ_UI_ERANGE (-6)    /* an index past the end, or more than a limit */
+#define TAAJ_UI_ENONE (-7)     /* nothing to answer: no copy asked, or no paste being handled (1.1) */
+
+#define TAAJ_UI_TEXT_MAX 65536 /* bytes of one string given, the 0 not counted */
+#define TAAJ_UI_ITEMS_MAX 4096 /* rows of a list */
+#define TAAJ_UI_OBJECTS_MAX 4096 /* widgets and canvases alive at once */
+#define TAAJ_UI_TIMERS_MAX 64
+#define TAAJ_UI_WINDOWS_MAX 8
+
+/* (major << 16) | minor, of the library linked. */
+uint32_t taaj_ui_version(void);
+/* The reason the last call that returned NULL failed (TAAJ_UI_E*). */
+int taaj_ui_last_error(void);
+/* An error's words ("a handle destroyed, or never made"); static. */
+const char *taaj_ui_strerror(int error);
+
+/* ---- The app and its loop --------------------------------------------- */
+
+/* The app: NULL with TAAJ_UI_EBUSY if one is already made. */
+taaj_ui_app *taaj_ui_app_new(const char *name);
+/* Runs the loop - draws what changed, waits, hands out events and timers
+ * - until no window is left or taaj_ui_app_quit. 0, or an error. */
+int taaj_ui_app_run(taaj_ui_app *app);
+/* One turn of the loop, waiting at most timeout_ms for something (-1:
+ * as long as it takes; 0: only looks). 1 when something was handled, 0
+ * when the time ran out, or an error. */
+int taaj_ui_app_iterate(taaj_ui_app *app, int timeout_ms);
+/* taaj_ui_app_run returns after the turn in progress. */
+int taaj_ui_app_quit(taaj_ui_app *app);
+/* Destroys every window, widget and timer, and the app. Not from a
+ * handler (TAAJ_UI_EBUSY). */
+int taaj_ui_app_destroy(taaj_ui_app *app);
+
+/* ---- Signals ------------------------------------------------------------ */
+
+enum taaj_ui_signal {
+    TAAJ_UI_SIGNAL_CLICKED = 1,  /* button: clicked, or Enter/space with the focus */
+    TAAJ_UI_SIGNAL_TOGGLED = 2,  /* check box: event->checked is the new state */
+    TAAJ_UI_SIGNAL_CHANGED = 3,  /* entry, text view: the text changed */
+    TAAJ_UI_SIGNAL_ACTIVATE = 4, /* entry: Enter; list: a row chosen (event->index) */
+    TAAJ_UI_SIGNAL_SELECTED = 5, /* list: the selected row moved (event->index) */
+    TAAJ_UI_SIGNAL_DRAW = 6,     /* drawing area: draw on event->canvas */
+    TAAJ_UI_SIGNAL_POINTER = 7,  /* drawing area: x, y (its own), buttons, clicks (wheel) */
+    TAAJ_UI_SIGNAL_KEY = 8,      /* drawing area with the focus; a window: a key nothing took */
+    TAAJ_UI_SIGNAL_CLOSE = 9,    /* window: the close box - the handler decides */
+    TAAJ_UI_SIGNAL_DESTROY = 10, /* any: destroyed (the handle is already stale) - free user_data */
+    /* Window only, 1.1 - see "Copy and paste" below: */
+    TAAJ_UI_SIGNAL_COPY = 11,    /* Ctrl+Shift+C, no entry or text view focused: answer, or not */
+    TAAJ_UI_SIGNAL_CUT = 12,     /* Ctrl+Shift+X, the same; the program takes the text out itself */
+    TAAJ_UI_SIGNAL_PASTE = 13,   /* Ctrl+Shift+V or a drop, no entry or text view focused: read it */
+};
+
+/* Special keys, in event->key (else a Unicode character). */
+#define TAAJ_UI_KEY_ENTER 0x110001u
+#define TAAJ_UI_KEY_BACKSPACE 0x110002u
+#define TAAJ_UI_KEY_DELETE 0x110003u
+#define TAAJ_UI_KEY_TAB 0x110004u
+#define TAAJ_UI_KEY_UP 0x110005u
+#define TAAJ_UI_KEY_DOWN 0x110006u
+#define TAAJ_UI_KEY_LEFT 0x110007u
+#define TAAJ_UI_KEY_RIGHT 0x110008u
+#define TAAJ_UI_KEY_HOME 0x110009u
+#define TAAJ_UI_KEY_END 0x11000Au
+#define TAAJ_UI_KEY_PAGE_UP 0x11000Bu
+#define TAAJ_UI_KEY_PAGE_DOWN 0x11000Cu
+#define TAAJ_UI_KEY_ESCAPE 0x11000Du
+#define TAAJ_UI_MOD_SHIFT 1u
+#define TAAJ_UI_MOD_CONTROL 2u /* key is then the letter, lower case */
+
+#define TAAJ_UI_BUTTON_LEFT 1u
+#define TAAJ_UI_BUTTON_RIGHT 2u
+#define TAAJ_UI_BUTTON_MIDDLE 4u
+
+/* What happened. Every field is set: 0 (or -1 for index, NULL for
+ * canvas) where the signal does not use it. Valid during the handler. */
+struct taaj_ui_event {
+    int32_t signal;           /* enum taaj_ui_signal */
+    int32_t index;            /* a list's row */
+    int32_t x, y;             /* POINTER: from the drawing area's top-left */
+    uint32_t buttons;         /* POINTER: TAAJ_UI_BUTTON_* held */
+    int32_t clicks;           /* POINTER: the wheel (positive: away from the user) */
+    uint32_t key;             /* KEY: a character or TAAJ_UI_KEY_* */
+    uint32_t modifiers;       /* KEY: TAAJ_UI_MOD_* */
+    int32_t checked;          /* TOGGLED: 1 or 0 */
+    uint32_t width, height;   /* DRAW: the canvas's size */
+    taaj_ui_canvas *canvas;   /* DRAW */
+};
+
+typedef void (*taaj_ui_callback)(taaj_ui_widget *widget, const struct taaj_ui_event *event, void *user_data);
+
+/* Calls `callback` with `user_data` when `signal` happens to `widget`.
+ * A positive id (for taaj_ui_signal_disconnect), or an error
+ * (TAAJ_UI_EKIND: a signal this widget never sends). Handlers of one
+ * signal run in the order connected. */
+int taaj_ui_signal_connect(taaj_ui_widget *widget, int signal, taaj_ui_callback callback, void *user_data);
+int taaj_ui_signal_disconnect(taaj_ui_widget *widget, int id);
+
+/* ---- Timers ------------------------------------------------------------- */
+
+/* Returns nonzero to run again `interval_ms` later, 0 to stop. */
+typedef int (*taaj_ui_timer_callback)(void *user_data);
+/* A positive id, or an error. At least 1 ms; the loop runs it when due
+ * (never early; late by what the loop was doing). */
+int taaj_ui_timer_add(taaj_ui_app *app, uint32_t interval_ms, taaj_ui_timer_callback callback, void *user_data);
+int taaj_ui_timer_remove(taaj_ui_app *app, int id);
+
+/* ---- Every widget ------------------------------------------------------- */
+
+int taaj_ui_widget_destroy(taaj_ui_widget *widget);
+/* Not smaller than this (0: its own size). */
+int taaj_ui_widget_set_size_request(taaj_ui_widget *widget, uint32_t width, uint32_t height);
+/* Keyboard focus to this widget (one that takes keys: entry, button,
+ * check box, list, text view, a focusable drawing area). Tab and
+ * Shift+Tab move it among them, in the order they were added. */
+int taaj_ui_widget_grab_focus(taaj_ui_widget *widget);
+/* 1 if it has the focus in its window, 0 if not. */
+int taaj_ui_widget_has_focus(taaj_ui_widget *widget);
+/* Where it is, in its window (after the window was first drawn). */
+int taaj_ui_widget_get_rect(taaj_ui_widget *widget, int32_t *x, int32_t *y, uint32_t *width, uint32_t *height);
+
+/* ---- Windows -------------------------------------------------------------- */
+
+/* A window `width` x `height` (each 1 to 2048), titled `title`. NULL with
+ * TAAJ_UI_ENOWINDOW when the display does not open it. */
+taaj_ui_widget *taaj_ui_window_new(taaj_ui_app *app, const char *title, uint32_t width, uint32_t height);
+int taaj_ui_window_set_title(taaj_ui_widget *window, const char *title);
+/* The one widget filling the window (a box, usually); the window owns it. */
+int taaj_ui_window_set_child(taaj_ui_widget *window, taaj_ui_widget *child);
+
+/* ---- Layout: boxes and a scroll area -------------------------------------- */
+
+/* Children one under another (vertical, 1) or side by side (0),
+ * `spacing` pixels apart, inside a margin of `margin`. */
+taaj_ui_widget *taaj_ui_box_new(taaj_ui_app *app, int vertical, uint32_t spacing, uint32_t margin);
+/* Added after the others; `expand`: takes a share of the room left over
+ * (else only its own size). The box owns it. */
+int taaj_ui_box_add(taaj_ui_widget *box, taaj_ui_widget *child, int expand);
+
+/* One child, taller than the area if need be, scrolled by the wheel and
+ * the bar at its right. The area owns it. */
+taaj_ui_widget *taaj_ui_scroll_new(taaj_ui_app *app);
+int taaj_ui_scroll_set_child(taaj_ui_widget *scroll, taaj_ui_widget *child);
+
+/* ---- Widgets ---------------------------------------------------------------- */
+
+taaj_ui_widget *taaj_ui_label_new(taaj_ui_app *app, const char *text);
+int taaj_ui_label_set_text(taaj_ui_widget *label, const char *text);
+
+taaj_ui_widget *taaj_ui_button_new(taaj_ui_app *app, const char *label);
+int taaj_ui_button_set_label(taaj_ui_widget *button, const char *label);
+
+/* One line of text, at most `max` characters (1 to TAAJ_UI_TEXT_MAX). */
+taaj_ui_widget *taaj_ui_entry_new(taaj_ui_app *app, uint32_t max);
+int taaj_ui_entry_set_text(taaj_ui_widget *entry, const char *text);
+/* The length in bytes; the text into buffer (snprintf's way). */
+int taaj_ui_entry_get_text(taaj_ui_widget *entry, char *buffer, size_t size);
+
+taaj_ui_widget *taaj_ui_check_new(taaj_ui_app *app, const char *label, int checked);
+int taaj_ui_check_set(taaj_ui_widget *check, int checked);
+/* 1 or 0. */
+int taaj_ui_check_get(taaj_ui_widget *check);
+
+/* Rows of text, one selected; Up, Down, Page Up and Down, Home, End,
+ * Enter; a click selects, a click on the selected row activates it. */
+taaj_ui_widget *taaj_ui_list_new(taaj_ui_app *app);
+/* The new row's index. */
+int taaj_ui_list_append(taaj_ui_widget *list, const char *text);
+int taaj_ui_list_set(taaj_ui_widget *list, int index, const char *text);
+int taaj_ui_list_remove(taaj_ui_widget *list, int index);
+int taaj_ui_list_clear(taaj_ui_widget *list);
+int taaj_ui_list_count(taaj_ui_widget *list);
+/* The selected row, or -1 if none. */
+int taaj_ui_list_selected(taaj_ui_widget *list);
+/* Selects it (no SELECTED signal: the program did it). */
+int taaj_ui_list_select(taaj_ui_widget *list, int index);
+int taaj_ui_list_get(taaj_ui_widget *list, int index, char *buffer, size_t size);
+
+/* Lines of text to edit: the arrows, Home, End, Page Up and Down,
+ * Enter, Backspace, Delete; the wheel scrolls. Tab moves the focus.
+ * Shift with a move selects, Ctrl+A selects everything (1.1); typing
+ * replaces the selection. An entry selects the same way. */
+taaj_ui_widget *taaj_ui_text_new(taaj_ui_app *app);
+int taaj_ui_text_set_text(taaj_ui_widget *text, const char *utf8);
+int taaj_ui_text_get_text(taaj_ui_widget *text, char *buffer, size_t size);
+
+/* ---- Copy and paste (1.1, k275-capi-2) ------------------------------------
+ *
+ * The display holds the clipboard, and text moves only on the user's
+ * keys (taaj/window.h's rule): a program can neither fill it nor read it
+ * when it likes. Ctrl+Shift+C, X and V go to the window with the focus:
+ *
+ * - An entry or a text view with the focus answers by itself: a copy
+ *   hands the display its selection (nothing selected: no answer, and
+ *   the paste after it gives what was copied before); a cut does the
+ *   same and takes the selection out (TAAJ_UI_SIGNAL_CHANGED); a paste
+ *   puts the text in at the cursor, over the selection (an entry takes
+ *   one line: a line end or a tab is a space, other control characters
+ *   are left out; the entry's max and TAAJ_UI_TEXT_MAX are kept).
+ * - Any other focus (a list, a button, a drawing area, none): the
+ *   window's TAAJ_UI_SIGNAL_COPY, _CUT or _PASTE handlers are called -
+ *   connect them to the window. A copy or cut is answered with
+ *   taaj_ui_clipboard_offer_text from inside a COPY or CUT handler,
+ *   once (or not at all: nothing selected); a paste is read with
+ *   taaj_ui_clipboard_paste_text from inside a PASTE handler, by every
+ *   handler of it. After the handlers both are over: an offer or a read
+ *   then is TAAJ_UI_ENONE - there is no "read the clipboard now". */
+
+/* Answers the copy or cut being handled with `utf8` (a string ended by
+ * 0, at most TAAJ_UI_TEXT_MAX bytes; the empty string is an empty
+ * selection). The bytes the display took - all of it, or cut at a
+ * character's edge to 65536 - or TAAJ_UI_ENONE (not in a COPY or CUT
+ * handler, or answered already), TAAJ_UI_ENOWINDOW (the display did not
+ * take it: it has gone - the ask stays open, so it may be tried again),
+ * TAAJ_UI_EKIND (not a window), TAAJ_UI_EINVAL, TAAJ_UI_ESTALE,
+ * TAAJ_UI_ERANGE. The text is copied: free it when the call returns. */
+int taaj_ui_clipboard_offer_text(taaj_ui_widget *window, const char *utf8);
+/* The paste being handled, snprintf's way (NULL and 0 ask its length):
+ * UTF-8 - a broken byte read as U+FFFD (three bytes: so a paste of 65536
+ * broken bytes reads longer), a 0 byte left out. TAAJ_UI_ENONE outside a
+ * PASTE handler. */
+int taaj_ui_clipboard_paste_text(taaj_ui_widget *window, char *buffer, size_t size);
+
+/* ---- A drawing area and its canvas ---------------------------------------- */
+
+/* A rectangle the program draws in (TAAJ_UI_SIGNAL_DRAW), `width` x
+ * `height` at least. `focusable`: takes the focus and keys. What was
+ * drawn is kept, and the handler called again only when the area's size
+ * changed or taaj_ui_drawing_queue_draw asked. */
+taaj_ui_widget *taaj_ui_drawing_new(taaj_ui_app *app, uint32_t width, uint32_t height, int focusable);
+int taaj_ui_drawing_queue_draw(taaj_ui_widget *drawing);
+
+/* Colours are 0xRRGGBB. Coordinates are the area's own, (0, 0) its
+ * top-left; whatever falls outside it is cut off. */
+int taaj_ui_canvas_set_color(taaj_ui_canvas *canvas, uint32_t rgb);
+/* The theme's colours, for a drawing that fits in: TAAJ_UI_COLOR_*. */
+#define TAAJ_UI_COLOR_PANEL 0
+#define TAAJ_UI_COLOR_TEXT 1
+#define TAAJ_UI_COLOR_ACCENT 2
+int taaj_ui_canvas_set_theme_color(taaj_ui_canvas *canvas, int which);
+int taaj_ui_canvas_fill_rect(taaj_ui_canvas *canvas, int32_t x, int32_t y, uint32_t width, uint32_t height);
+/* The rectangle's edge, `line_width` pixels thick (1 to 64). */
+int taaj_ui_canvas_stroke_rect(taaj_ui_canvas *canvas, int32_t x, int32_t y, uint32_t width, uint32_t height, uint32_t line_width);
+/* From (x0, y0) to (x1, y1), both ends drawn, one pixel wide. */
+int taaj_ui_canvas_line(taaj_ui_canvas *canvas, int32_t x0, int32_t y0, int32_t x1, int32_t y1);
+/* One line of text, its top-left at (x, y), in the toolkit's font; the
+ * width drawn in pixels. */
+int taaj_ui_canvas_text(taaj_ui_canvas *canvas, int32_t x, int32_t y, const char *utf8);
+/* A picture: `width` x `height` pixels of 8-bit red, green, blue, alpha
+ * (not premultiplied), `stride` bytes from one row to the next (>=
+ * width * 4), mixed over what is there by its alpha. Each side at most
+ * 8192. */
+int taaj_ui_canvas_image(taaj_ui_canvas *canvas, int32_t x, int32_t y, uint32_t width, uint32_t height, const uint8_t *rgba, size_t stride);
+
+/* The size of text in the toolkit's font, in pixels (one line). */
+int taaj_ui_text_size(const char *utf8, uint32_t *width, uint32_t *height);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif

@@ -12,8 +12,12 @@
 //!   - `bin/NAME`: the signed list `/bin/signed` (pkg::programs), checked
 //!     against the keys in `/packages/trusted` and `/packages/policy`, as
 //!     packages are;
-//!   - `system/...`: signed already - the packages service shows only
-//!     packages whose signatures it checked, read-only;
+//!   - `system/...`, a package's program (J99, j99-system-1): by its
+//!     package - the packages service shows only packages whose
+//!     signatures it checked, read-only, and says of each file the hash
+//!     it was signed with and its package's manifest (`taaj:grants`);
+//!     the sealed image must have that hash - asked apart, by
+//!     [`package`], whose names are never the shell's own manifests';
 //!   - `home/USER/bin/NAME`, a program a user built (K106's rest,
 //!     docs/design/developer-programs.md): the user's own list
 //!     `home/USER/bin/signed`, checked against the one key an
@@ -304,6 +308,78 @@ pub fn developer_names(files: &Files, root: &str, user: &str) -> Result<Vec<&'st
     }
 }
 
+/// What [`package`] says of a program.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Packaged {
+    /// Not a file in /system: for [`developer`] and [`Trust::check`].
+    NotPackage,
+    /// The bytes its package signed: these names, from its package's
+    /// manifest, each one a package's program may have
+    /// (`pkg::packaged::ALLOWED`), with "swap" unless the manifest says
+    /// `swap no` - the caller still cuts them to the session's.
+    Signed(Vec<(&'static str, &'static str)>),
+    /// In /system, and not to be given names: why.
+    Unsigned(String),
+}
+
+/// A program a package carries (J99): `path` from the root (with or
+/// without the '/' in front: the shell's `program_path` gives it
+/// without, libc's `start` too), read into `image`,
+/// `size` bytes - the file's size, asked after the image was read.
+///
+/// Signed when, in this order: /system says the file's GRANTS (its
+/// signed SHA-256 and its package's manifest, in one answer, so the two
+/// are of one set of packages); the image, sealed here so nothing can
+/// change it after, hashes to that SHA-256 over `size` bytes; and the
+/// manifest reads, asking only for names a package's program may have.
+/// Anything else in /system is Unsigned, with why, and gets no names:
+/// never the shell's built-in manifest of a program of the same name -
+/// a package's `greet` is not the system's `greet`.
+///
+/// Asked whether or not a key is trusted: /system shows only packages a
+/// trusted key signed, so with none there is nothing there to start.
+pub fn package(files: &Files, path: &str, image: Handle, size: u64) -> Packaged {
+    let path = path.trim_start_matches('/');
+    if !pkg::packaged::in_system(path) {
+        return Packaged::NotPackage;
+    }
+    // Asked from the root ('/' put back): `files` may be a view moved to
+    // another directory - libc's posix_spawn with addchdir, or a C
+    // program's own current directory (j99-system-2) - where "system/..."
+    // would name some other file. The shell's view is at the root.
+    let value = match files.read_attribute(&alloc::format!("/{path}"), pkg::packaged::GRANTS) {
+        Ok((_, value)) => value,
+        Err(FileError::Refused(Status::NoAttribute)) => {
+            return Packaged::Unsigned(String::from("/system does not say what its package grants it (its manifest may be too long)"))
+        }
+        Err(error) => return Packaged::Unsigned(alloc::format!("/system does not say what its package grants it: {}", error.describe())),
+    };
+    let Some((signed, text)) = pkg::packaged::grants(&value) else {
+        return Packaged::Unsigned(String::from("/system's word on what its package grants it is not readable"));
+    };
+    if crate::memory_seal(image).is_err() {
+        return Packaged::Unsigned(String::from("its image could not be sealed, so it could change after the check"));
+    }
+    match digest(image, size) {
+        Ok(digest) if digest == signed => {}
+        Ok(_) => return Packaged::Unsigned(String::from("its bytes are not the ones its package signed")),
+        Err(why) => return Packaged::Unsigned(String::from(why)),
+    }
+    let names = match servicefile::manifest(text) {
+        Ok(names) => names,
+        Err(error) => return Packaged::Unsigned(alloc::format!("its package's manifest, line {}: {}", error.line, error.what)),
+    };
+    match pkg::packaged::uses(&names) {
+        Ok(mut uses) => {
+            if !uses.is_empty() && servicefile::swaps(text) && !uses.contains(&servicefile::SWAP_NAME) {
+                uses.push(servicefile::SWAP_NAME);
+            }
+            Packaged::Signed(uses)
+        }
+        Err(name) => Packaged::Unsigned(alloc::format!("the manifest of its package asks for \"{name}\", which no program from a package is given")),
+    }
+}
+
 /// A number that changes whenever anything `Trust::load` reads changes:
 /// /bin/signed, the policy file, the revoked list, and each file in the
 /// trusted directory and in the roots' (its name, size and change stamp
@@ -425,6 +501,10 @@ impl Trust {
         if matches!(self, Trust::NoKeys) {
             return Answer::NotChecked;
         }
+        // A package's program is checked by `package`, which the shell
+        // asks first; asked here, it is signed only in that its package
+        // is (the packages service checked it) - its names never come
+        // from here.
         if path.starts_with("system/") {
             return Answer::Signed;
         }

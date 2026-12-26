@@ -35,6 +35,17 @@ typedef struct {
 #define PT_GNU_STACK    0x6474e551
 #define PT_GNU_RELRO    0x6474e552
 
+/* A note (PT_NOTE's contents): its name's and description's sizes,
+ * its type, then the name and the description, each padded to 4 bytes.
+ * Mesa finds its build id by these (util/build_id.c, mesa-1). */
+typedef struct {
+    Elf64_Word n_namesz;
+    Elf64_Word n_descsz;
+    Elf64_Word n_type;
+} Elf64_Nhdr;
+
+#define NT_GNU_BUILD_ID 3
+
 #define PF_X 1
 #define PF_W 2
 #define PF_R 4

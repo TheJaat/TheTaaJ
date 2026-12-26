@@ -25,6 +25,11 @@ pub const OP_DRAG: u8 = 14;
 pub const OP_OPACITY: u8 = 15;
 pub const OP_CHOOSE: u8 = 16;
 pub const OP_DONE: u8 = 17;
+pub const OP_FRAME: u8 = 18;
+pub const OP_SCALED: u8 = 19;
+pub const OP_DRAG_FILE: u8 = 20;
+pub const OP_DROPS: u8 = 21;
+pub const OP_BUFFER: u8 = 22;
 
 /// The client's version of the protocol; the service answers with its own (a reply of a byte, 0, and its version as a u16), or closes the answer if it serves none older.
 ///
@@ -577,6 +582,158 @@ impl Done {
         }
         let kept = get_u8(message, &mut at)?;
         (at == message.len()).then_some(Done { kept })
+    }
+}
+
+/// Program to server (window-frames-1): tell me when what this window has damaged so far is on the screen - answered by the event Shown with this `serial`, once: after the frame that composes it is drawn and flushed; with no damage waiting, at the display's next tick; a window minimised, or the screen off, at most one a second (throttled, never not at all). One waits a window: a second before the first is answered answers the first at once, discarded (its pixels were drawn over before they were shown). A display that does not know it ignores it - the program then paces itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Frame {
+    pub serial: u32,
+}
+
+impl Frame {
+    pub const OP: u8 = 18;
+    pub const HANDLES: usize = 0;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u8(out, &mut at, Self::OP)?;
+        put_u32(out, &mut at, self.serial)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &[u8]) -> Option<Self> {
+        let mut at = 0;
+        if get_u8(message, &mut at)? != Self::OP {
+            return None;
+        }
+        let serial = get_u32(message, &mut at)?;
+        (at == message.len()).then_some(Frame { serial })
+    }
+}
+
+/// Program to server (desktop-k232-1): the window's pixels are drawn at this scale from the next Resized on, 1 to 3 of its pixels to each of the desktop's. The first says the program can draw at any scale it is told (the event Scale); until then the window is drawn at 1 and enlarged by the display, as every window was. Each Scale is answered with this, then the Resized that answers the Resize after it. Everything the program says stays in its own pixels.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Scaled {
+    pub scale: u8,
+}
+
+impl Scaled {
+    pub const OP: u8 = 19;
+    pub const HANDLES: usize = 0;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u8(out, &mut at, Self::OP)?;
+        put_u8(out, &mut at, self.scale)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &[u8]) -> Option<Self> {
+        let mut at = 0;
+        if get_u8(message, &mut at)? != Self::OP {
+            return None;
+        }
+        let scale = get_u8(message, &mut at)?;
+        (at == message.len()).then_some(Scaled { scale })
+    }
+}
+
+/// Program to server, while the user's press in its window is held (desktop-k232-1, K233): a file joins the drag under way from this window, or starts one - its plain name (no '/', not . or .., at most 64 bytes), `writable` 1 if the window it is dropped on may write it. The one handle is the file, opened by this program: read-only unless `writable`. Let go over a window that takes drops (Drops), that window is sent Dropped with the file; over one that does not, the drag's text, if any, is pasted as before and the file given to no one; Escape, nothing.
+///
+/// Its handles, in order: file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DragFile<'a> {
+    pub writable: u8,
+    pub name: &'a str,
+}
+
+impl<'a> DragFile<'a> {
+    pub const OP: u8 = 20;
+    pub const HANDLES: usize = 1;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u8(out, &mut at, Self::OP)?;
+        put_u8(out, &mut at, self.writable)?;
+        put_text(out, &mut at, self.name)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &'a [u8]) -> Option<Self> {
+        let mut at = 0;
+        if get_u8(message, &mut at)? != Self::OP {
+            return None;
+        }
+        let writable = get_u8(message, &mut at)?;
+        let name = get_text(message, &mut at)?;
+        (at == message.len()).then_some(DragFile { writable, name })
+    }
+}
+
+/// Program to server (desktop-k232-1): files may (1) or may not (0) be dropped on this window; every window starts not taking them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Drops {
+    pub on: u8,
+}
+
+impl Drops {
+    pub const OP: u8 = 21;
+    pub const HANDLES: usize = 0;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u8(out, &mut at, Self::OP)?;
+        put_u8(out, &mut at, self.on)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &[u8]) -> Option<Self> {
+        let mut at = 0;
+        if get_u8(message, &mut at)? != Self::OP {
+            return None;
+        }
+        let on = get_u8(message, &mut at)?;
+        (at == message.len()).then_some(Drops { on })
+    }
+}
+
+/// Program to server (k229-compose-1, K229 step 3; request 22, after desktop-k232-1's 19-21): this window's pixels are a GPU resource the program draws into with virgl, shared by the GPU's driver (gpu3d.idl's Share) - its number and its proof. The display composes it on the GPU in place of the window's memory, until the window closes, it is resized, or Buffer comes with share 0 (no handle): the memory again. Answered by the event Buffered. Damage, Frame and the rest work as ever; Frame's Shown comes once the host's GPU has drawn the frame.
+///
+/// Its handles, in order: proof.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Buffer {
+    pub share: u32,
+}
+
+impl Buffer {
+    pub const OP: u8 = 22;
+    pub const HANDLES: usize = 1;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u8(out, &mut at, Self::OP)?;
+        put_u32(out, &mut at, self.share)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &[u8]) -> Option<Self> {
+        let mut at = 0;
+        if get_u8(message, &mut at)? != Self::OP {
+            return None;
+        }
+        let share = get_u32(message, &mut at)?;
+        (at == message.len()).then_some(Buffer { share })
     }
 }
 
@@ -1325,6 +1482,128 @@ impl<'a> Chosen<'a> {
     }
 }
 
+/// Server to program: kind 22 (SHOWN), the answer to Frame (window-frames-1) - its `serial`; `shown` 1 drawn on the screen; 0 not drawn - the window minimised or the screen off, answered throttled; 2 discarded - drawn over by the window's next frame before it was shown; `time` the monotonic clock's nanoseconds (CLOCK_MONOTONIC) when the frame was flushed, or when it was answered if not shown; `refresh` nanoseconds from one of the display's frames to the next (its tick, 10,000,000).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Shown {
+    pub kind: u8,
+    pub serial: u32,
+    pub shown: u8,
+    pub time: u64,
+    pub refresh: u32,
+}
+
+impl Shown {
+    pub const HANDLES: usize = 0;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u8(out, &mut at, self.kind)?;
+        put_u32(out, &mut at, self.serial)?;
+        put_u8(out, &mut at, self.shown)?;
+        put_u64(out, &mut at, self.time)?;
+        put_u32(out, &mut at, self.refresh)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &[u8]) -> Option<Self> {
+        let mut at = 0;
+        let kind = get_u8(message, &mut at)?;
+        let serial = get_u32(message, &mut at)?;
+        let shown = get_u8(message, &mut at)?;
+        let time = get_u64(message, &mut at)?;
+        let refresh = get_u32(message, &mut at)?;
+        (at == message.len()).then_some(Shown { kind, serial, shown, time, refresh })
+    }
+}
+
+/// Server to program, to a window that sent Scaled (desktop-k232-1): kind 23 (SCALE), draw at this scale, 1 to 3 - that of the monitor holding most of the window; sent when it first says Scaled and whenever the scale changes, then a Resize to its size at that scale.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Scale {
+    pub kind: u8,
+    pub scale: u8,
+}
+
+impl Scale {
+    pub const HANDLES: usize = 0;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u8(out, &mut at, self.kind)?;
+        put_u8(out, &mut at, self.scale)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &[u8]) -> Option<Self> {
+        let mut at = 0;
+        let kind = get_u8(message, &mut at)?;
+        let scale = get_u8(message, &mut at)?;
+        (at == message.len()).then_some(Scale { kind, scale })
+    }
+}
+
+/// Server to program, to a window that takes drops (desktop-k232-1, K233): kind 24 (DROPPED), a file the user dragged from another window and let go over this one's content - its plain name, never a path, and `writable` 1 if the source let it be written. The one handle is that file only, read-only unless `writable`.
+///
+/// Its handles, in order: file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Dropped<'a> {
+    pub kind: u8,
+    pub writable: u8,
+    pub name: &'a str,
+}
+
+impl<'a> Dropped<'a> {
+    pub const HANDLES: usize = 1;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u8(out, &mut at, self.kind)?;
+        put_u8(out, &mut at, self.writable)?;
+        put_text(out, &mut at, self.name)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &'a [u8]) -> Option<Self> {
+        let mut at = 0;
+        let kind = get_u8(message, &mut at)?;
+        let writable = get_u8(message, &mut at)?;
+        let name = get_text(message, &mut at)?;
+        (at == message.len()).then_some(Dropped { kind, writable, name })
+    }
+}
+
+/// Server to program: kind 26 (BUFFERED; after 22-24 and TheJat-WSL's 25), the answer to Buffer (k229-compose-1) - and said again when the GPU's pixels stop being shown - `status` 0 the window is composed from the GPU resource; 1 the window's memory is shown: the display composes no GPU resources (no 3D device, or another screen), or Buffer came with share 0; 2 refused - not a share, not its proof, or bound to another window; 3 gone - the resource destroyed, or the GPU's driver started again: the window's memory is shown again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Buffered {
+    pub kind: u8,
+    pub status: u8,
+}
+
+impl Buffered {
+    pub const HANDLES: usize = 0;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u8(out, &mut at, self.kind)?;
+        put_u8(out, &mut at, self.status)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &[u8]) -> Option<Self> {
+        let mut at = 0;
+        let kind = get_u8(message, &mut at)?;
+        let status = get_u8(message, &mut at)?;
+        (at == message.len()).then_some(Buffered { kind, status })
+    }
+}
+
 /// Any request of the protocol.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Request<'a> {
@@ -1346,6 +1625,11 @@ pub enum Request<'a> {
     Opacity(Opacity),
     Choose(Choose<'a>),
     Done(Done),
+    Frame(Frame),
+    Scaled(Scaled),
+    DragFile(DragFile<'a>),
+    Drops(Drops),
+    Buffer(Buffer),
 }
 
 impl<'a> Request<'a> {
@@ -1370,6 +1654,11 @@ impl<'a> Request<'a> {
             Opacity::OP => Opacity::decode(message).map(Request::Opacity),
             Choose::OP => Choose::decode(message).map(Request::Choose),
             Done::OP => Done::decode(message).map(Request::Done),
+            Frame::OP => Frame::decode(message).map(Request::Frame),
+            Scaled::OP => Scaled::decode(message).map(Request::Scaled),
+            DragFile::OP => DragFile::decode(message).map(Request::DragFile),
+            Drops::OP => Drops::decode(message).map(Request::Drops),
+            Buffer::OP => Buffer::decode(message).map(Request::Buffer),
             _ => None,
         }
     }
@@ -1468,6 +1757,30 @@ mod written_tests {
         assert_eq!(Done::decode(&out[..n]), Some(sent));
         assert_eq!(Request::decode(&out[..n]), Some(Request::Done(sent)));
         assert_eq!(Done::decode(&out[..n + 1]), None);
+        let sent = Frame { serial: 0x1234_5678 };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(Frame::decode(&out[..n]), Some(sent));
+        assert_eq!(Request::decode(&out[..n]), Some(Request::Frame(sent)));
+        assert_eq!(Frame::decode(&out[..n + 1]), None);
+        let sent = Scaled { scale: 7 };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(Scaled::decode(&out[..n]), Some(sent));
+        assert_eq!(Request::decode(&out[..n]), Some(Request::Scaled(sent)));
+        assert_eq!(Scaled::decode(&out[..n + 1]), None);
+        let sent = DragFile { writable: 7, name: "x" };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(DragFile::decode(&out[..n]), Some(sent));
+        assert_eq!(Request::decode(&out[..n]), Some(Request::DragFile(sent)));
+        let sent = Drops { on: 7 };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(Drops::decode(&out[..n]), Some(sent));
+        assert_eq!(Request::decode(&out[..n]), Some(Request::Drops(sent)));
+        assert_eq!(Drops::decode(&out[..n + 1]), None);
+        let sent = Buffer { share: 0x1234_5678 };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(Buffer::decode(&out[..n]), Some(sent));
+        assert_eq!(Request::decode(&out[..n]), Some(Request::Buffer(sent)));
+        assert_eq!(Buffer::decode(&out[..n + 1]), None);
         let sent = Open { kind: 7, width: 0x1234, height: 0x1234, title: b"x" };
         let n = sent.encode(&mut out).unwrap();
         assert_eq!(Open::decode(&out[..n]), Some(sent));
@@ -1564,5 +1877,20 @@ mod written_tests {
         let sent = Chosen { kind: 7, status: 7, name: "x" };
         let n = sent.encode(&mut out).unwrap();
         assert_eq!(Chosen::decode(&out[..n]), Some(sent));
+        let sent = Shown { kind: 7, serial: 0x1234_5678, shown: 7, time: 0x1234_5678_9abc_def0, refresh: 0x1234_5678 };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(Shown::decode(&out[..n]), Some(sent));
+        assert_eq!(Shown::decode(&out[..n + 1]), None);
+        let sent = Scale { kind: 7, scale: 7 };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(Scale::decode(&out[..n]), Some(sent));
+        assert_eq!(Scale::decode(&out[..n + 1]), None);
+        let sent = Dropped { kind: 7, writable: 7, name: "x" };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(Dropped::decode(&out[..n]), Some(sent));
+        let sent = Buffered { kind: 7, status: 7 };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(Buffered::decode(&out[..n]), Some(sent));
+        assert_eq!(Buffered::decode(&out[..n + 1]), None);
     }
 }

@@ -38,6 +38,9 @@
 //! regions' reads and writes go through the program's `Host`, which
 //! asks the kernel for exactly the ports and memory the regions name.
 //!
+//! - `pci_config`: PCI_Config regions served through the configuration
+//!   windows power is handed (K13, k13-pci-1), and their `_REG`.
+//!
 //! Not yet: `Load`/`LoadTable` (tables loaded by a method), `Match`,
 //! data table regions, regions in the embedded controller's, SMBus and
 //! generic serial bus spaces (the host refuses them), bank fields'
@@ -50,6 +53,7 @@ extern crate alloc;
 
 pub mod eval;
 pub mod name;
+pub mod pci_config;
 pub mod resource;
 pub mod routing;
 #[cfg(test)]

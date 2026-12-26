@@ -370,6 +370,8 @@ fn device_dma_pages(keeper: &Keeper, key: &str, device: Handle, pages: u64) -> O
             return Some((*memory, word(physical), word(size)));
         }
     }
+    // `pages` are the tables' (devices::dma_pages): of abi::PAGE_SIZE_MIN.
+    let pages = devices::in_pages_of(pages, taaj::page_size());
     let (memory, physical) = taaj::device::dma(device, pages).ok()?;
     let size = pages * taaj::page_size();
     let mut data = [0u8; 16];
@@ -979,6 +981,16 @@ fn stick_names(keeper: &Keeper, tell: &impl Fn(&[u8], Handle, u32) -> Result<(),
 /// made with TRANSFER (needed to hand it over) and then handed over with
 /// only the rights in the grant - so the service cannot pass it on.
 fn start(launcher: Handle, name: &str, grants: &[(Handle, u32)], argument: u64) -> Result<Handle, Error> {
+    start_weighed(launcher, name, grants, argument, abi::sched::WEIGHT_DEFAULT)
+}
+
+/// `start`, its group given the weight `weight` (its file's `weight N`,
+/// K100, k100-weight-1) before the program starts in it. init holds the
+/// services' group, so it may weigh the groups it makes there; the
+/// service itself is handed its group without WRITE (the kernel strips
+/// it too), so it cannot weigh itself up. A weight that cannot be set
+/// leaves the default: the service starts all the same.
+fn start_weighed(launcher: Handle, name: &str, grants: &[(Handle, u32)], argument: u64, weight: u64) -> Result<Handle, Error> {
     let mut copies = [(0u64, 0u32); servicefile::GRANTS_MAX];
     for (n, &(handle, rights)) in grants.iter().enumerate() {
         match taaj::duplicate(handle, rights | TRANSFER) {
@@ -997,6 +1009,11 @@ fn start(launcher: Handle, name: &str, grants: &[(Handle, u32)], argument: u64) 
     let mut argument = argument;
     if length < copies.len() {
         if let Some(group) = group_for(name, false) {
+            if weight != abi::sched::WEIGHT_DEFAULT {
+                if let Err(error) = taaj::sched_group_set_weight(group, weight) {
+                    println!("[init] could not give {name} weight {weight}: {error:?}");
+                }
+            }
             copies[length] = (group, DUPLICATE | TRANSFER);
             length += 1;
             argument |= abi::startup::GROUP;
@@ -1205,10 +1222,23 @@ fn give_audio_priority(name: &str, process: Handle) {
     }
 }
 
-/// Starts the audio service (K47's `mixer`): it sends to the driver on
-/// `card`, and serves programs' `requests`.
-fn start_mixer(launcher: Handle, card: Handle, requests: Handle) {
-    let grants = [(card, SEND), (requests, RECEIVE)];
+/// A sound card offered to the audio service (K240, k240-switch-1): its
+/// kind (abi::audio::CARD_BUILT_IN or CARD_REMOVABLE), its name and its
+/// requests' sending end (given away), on the mixer's cards channel.
+fn offer_card(cards: Handle, kind: u8, name: &str, card: Handle) {
+    let mut message = alloc::vec![kind];
+    message.extend_from_slice(name.as_bytes());
+    if taaj::send(cards, &message, &[card]).is_err() {
+        println!("[init] the sound card {name} could not be offered to the audio service");
+        let _ = taaj::close(card);
+    }
+}
+
+/// Starts the audio service (K47's `mixer`): it takes its cards from
+/// `cards` (K240: init's CARD messages), and serves programs'
+/// `requests`.
+fn start_mixer(launcher: Handle, cards: Handle, requests: Handle) {
+    let grants = [(cards, RECEIVE), (requests, RECEIVE)];
     match start(launcher, "mixer", &grants, 0) {
         Ok(process) => {
             give_audio_priority("mixer", process);
@@ -1217,7 +1247,7 @@ fn start_mixer(launcher: Handle, card: Handle, requests: Handle) {
         }
         Err(_) => println!("[init] the audio service would not start"),
     }
-    for handle in [card, requests] {
+    for handle in [cards, requests] {
         let _ = taaj::close(handle);
     }
 }
@@ -1438,6 +1468,10 @@ struct GpuDriver {
     /// init's copy of the flushes' receiving end: kept open across a
     /// restart, so the display's sending end stays good.
     flushes: Handle,
+    /// And of "gpu3d"'s (k229-virgl-1): programs' 3D contexts. A
+    /// restarted driver serves the same channel; the contexts the old
+    /// one made are gone with it (their connections closed).
+    gpu3d: Handle,
     /// When it was started again lately (ticks).
     restarts: Vec<u64>,
     /// How many times it has been started again, all told.
@@ -1454,7 +1488,7 @@ const GPU_RESTART_WINDOW: u64 = 10 * TICKS_PER_SECOND;
 /// for one started again, the screens it shows (`again`: the pieces
 /// message, the memory, the layout). The process, and the channel it
 /// tells init on.
-fn launch_gpu(launcher: Handle, info: &PciDeviceInfo, device: Handle, dma: Handle, flushes_rx: Handle, again: Option<(&[u8], Handle, &[u8], u32)>) -> Option<(Handle, Handle)> {
+fn launch_gpu(launcher: Handle, info: &PciDeviceInfo, device: Handle, dma: Handle, flushes_rx: Handle, gpu3d_rx: Handle, again: Option<(&[u8], Handle, &[u8], u32)>) -> Option<(Handle, Handle)> {
     let (info_tx, info_rx) = taaj::channel_create().ok()?;
     let Ok((told_tx, told_rx)) = taaj::channel_create() else {
         let _ = (taaj::close(info_tx), taaj::close(info_rx));
@@ -1480,6 +1514,9 @@ fn launch_gpu(launcher: Handle, info: &PciDeviceInfo, device: Handle, dma: Handl
         (info_rx, RECEIVE),
         (told_tx, SEND),
         (flushes_rx, RECEIVE),
+        // Startup handle 5 (k229-virgl-1): "gpu3d", programs' requests
+        // for 3D contexts.
+        (gpu3d_rx, RECEIVE),
     ];
     let started = if ok { start(launcher, "gpu", &grants, 0).ok() } else { None };
     for handle in [info_tx, info_rx, told_tx] {
@@ -1500,13 +1537,13 @@ fn launch_gpu(launcher: Handle, info: &PciDeviceInfo, device: Handle, dma: Handl
 /// in pieces, what init needs to start it again (desktop-8). None if it
 /// made none - then there is no screen, and the terminal is the serial
 /// port.
-fn start_gpu(launcher: Handle, info: &PciDeviceInfo, device: Handle, dma: Handle) -> Option<(FramebufferInfo, Handle, Handle, Vec<u8>, Option<GpuDriver>)> {
+fn start_gpu(launcher: Handle, info: &PciDeviceInfo, device: Handle, dma: Handle, gpu3d: Handle) -> Option<(FramebufferInfo, Handle, Handle, Vec<u8>, Option<GpuDriver>)> {
     let (flushes_tx, flushes_rx) = taaj::channel_create().ok()?;
     // The screens' memory (K232) is asked for by the driver itself, with
     // the device's handle, once it knows how many outputs the device has
     // and their sizes - so that one monitor costs one screen's memory,
     // not two (desktop-7).
-    let Some((process, told_rx)) = launch_gpu(launcher, info, device, dma, flushes_rx, None) else {
+    let Some((process, told_rx)) = launch_gpu(launcher, info, device, dma, flushes_rx, gpu3d, None) else {
         println!("[init] the GPU's driver would not start");
         let _ = (taaj::close(flushes_tx), taaj::close(flushes_rx));
         return None;
@@ -1547,7 +1584,7 @@ fn start_gpu(launcher: Handle, info: &PciDeviceInfo, device: Handle, dma: Handle
     let driver = match (told, screens) {
         (Some(n), Some(screens)) => {
             pieces.truncate(n);
-            Some(GpuDriver { process, info: *info, device, dma, screens, pieces, layout: layout.clone(), told: told_rx, flushes: flushes_rx, restarts: Vec::new(), again: 0 })
+            Some(GpuDriver { process, info: *info, device, dma, screens, pieces, layout: layout.clone(), told: told_rx, flushes: flushes_rx, gpu3d, restarts: Vec::new(), again: 0 })
         }
         (_, screens) => {
             if let Some(screens) = screens {
@@ -1593,7 +1630,7 @@ fn restart_gpu(launcher: Handle, driver: &mut GpuDriver) -> bool {
     driver.restarts.push(now);
     driver.again += 1;
     println!("[init] the GPU's driver ended: starting it again ({}), on the same screen", driver.again);
-    match launch_gpu(launcher, &driver.info, driver.device, driver.dma, driver.flushes, Some((&driver.pieces, driver.screens, &driver.layout, driver.again))) {
+    match launch_gpu(launcher, &driver.info, driver.device, driver.dma, driver.flushes, driver.gpu3d, Some((&driver.pieces, driver.screens, &driver.layout, driver.again))) {
         Some((process, told)) => {
             let _ = taaj::close(driver.told);
             (driver.process, driver.told) = (process, told);
@@ -1692,9 +1729,13 @@ fn main() -> i64 {
     let mut gpu_device: Option<(PciDeviceInfo, [Handle; 3], usize)> = None;
     // A virtio console (K280): vconsole's, where logd writes the log.
     let mut console_device: Option<(Device, [Handle; 3], usize)> = None;
-    // QEMU's standard VGA (K217): its driver changes the screen's mode
-    // when asked, and gives the new screen here.
+    // The screen's mode-setting driver (K217): QEMU's standard VGA's
+    // (bochs), or Intel's built-in graphics' (igfx, k217-kms-1) - its
+    // name in `screen_driver`. It changes the screen's mode when asked,
+    // and gives the new screen here; the two share the channels below,
+    // as a machine has one screen the firmware set up.
     let mut bochs_device: Option<(PciDeviceInfo, [Handle; 3], usize)> = None;
+    let mut screen_driver: &str = "";
     // A second disk (K12): its driver's name, its description and
     // handles. Its driver is started once, for the installer.
     // The disks besides the system's, in the order found (K12, K76).
@@ -1779,8 +1820,9 @@ fn main() -> i64 {
             }
             // Every PCI function comes here (K75), with its device handle:
             // which ones get a driver is the device manager's table (K76,
-            // the `devices` crate), not the kernel's - nor, since K76,
-            // a chain of tests here. The first of each kind wins.
+            // devices/drivers.table, read by the `devices` crate when init
+            // is built), not the kernel's - nor, since K76, a chain of
+            // tests here. The first of each kind wins.
             let pci = devices::Pci {
                 vendor: info.vendor_id,
                 device: info.device_id,
@@ -1797,6 +1839,21 @@ fn main() -> i64 {
                         info.dma_physical = physical;
                         info.dma_size = size;
                         let kept = [handles[0], dma, 0];
+                        // Which row took it, said once per device (K76,
+                        // k76-devmgr-1): with several of a kind, which
+                        // place each got - and a driver started again
+                        // after a crash can be seen to get the same one.
+                        println!(
+                            "[init] device {:02x}:{:02x}.{} ({:04x}:{:04x}): {name}, {} {} of {} (drivers.table)",
+                            info.bus,
+                            info.device,
+                            info.function,
+                            info.vendor_id,
+                            info.device_id,
+                            kind.name(),
+                            number + 1,
+                            kind.most()
+                        );
                         match (kind, number) {
                             (devices::Kind::Disk, 0) => disk = Some((Device::Pci(info), kept, 2)),
                             // Another disk: the installer's to choose (K12).
@@ -1821,7 +1878,10 @@ fn main() -> i64 {
                                     .map(|(memory, physical, _)| (memory, physical));
                                 usb_controller = Some((info, kept, 2));
                             }
-                            (devices::Kind::Gpu, _) if name == "bochs" => bochs_device = Some((info, kept, 2)),
+                            (devices::Kind::Gpu, _) if name == "bochs" || name == "igfx" => {
+                                bochs_device = Some((info, kept, 2));
+                                screen_driver = name;
+                            }
                             (devices::Kind::Gpu, _) => gpu_device = Some((info, kept, 2)),
                             (devices::Kind::Audio, _) => audio_device = Some((Device::Pci(info), kept, 2)),
                             (devices::Kind::Test, _) => test_device = Some((info, kept)),
@@ -1892,6 +1952,16 @@ fn main() -> i64 {
                         info.dma_physical = physical;
                         info.dma_size = size;
                         let kept = [handles[0], dma, 0];
+                        // As for PCI above (K76, k76-devmgr-1).
+                        println!(
+                            "[init] device at {:#x} (virtio kind {}): {}, {} {} of {} (drivers.table)",
+                            info.registers,
+                            info.device,
+                            driver.name,
+                            driver.kind.name(),
+                            slot.map_or(0, |n| n + 1),
+                            driver.kind.most()
+                        );
                         match (driver.kind, slot) {
                             (devices::Kind::Disk, _) => disk = Some((Device::Mmio(info), kept, 2)),
                             (devices::Kind::Card, Some(0)) => card = Some((Device::Mmio(info), kept, 2)),
@@ -2086,6 +2156,13 @@ fn main() -> i64 {
     // (Started once: an init started again takes back the screen it made,
     // K147.)
     let kept_gpu = if recovering { keeper.take("gpu") } else { None };
+    // "gpu3d" (k229-virgl-1, idl/gpu3d.idl): programs' 3D contexts,
+    // served by the GPU's driver. Its receiving end is closed below when
+    // no driver started, so a program's Open fails at once (Mesa then
+    // draws on the CPU) instead of waiting for an answer that never
+    // comes.
+    let Ok((gpu3d_out, gpu3d_in)) = keeper.pair("gpu3d.out") else { return 2 };
+    let mut gpu3d_served = recovering;
     if let (None, Some((data, handles))) = (framebuffer, kept_gpu) {
         let fb = data.get(..FramebufferInfo::SIZE).and_then(FramebufferInfo::from_bytes);
         if let (Some(fb), &[memory, flushes]) = (fb, &handles[..]) {
@@ -2095,7 +2172,8 @@ fn main() -> i64 {
             monitors = data[FramebufferInfo::SIZE..].to_vec();
         }
     } else if let (None, Some((info, [device, dma, _], _)), false) = (framebuffer, gpu_device, recovering) {
-        if let Some((fb, memory, flushes, layout, driver)) = start_gpu(launcher, &info, device, dma) {
+        if let Some((fb, memory, flushes, layout, driver)) = start_gpu(launcher, &info, device, dma, gpu3d_in) {
+            gpu3d_served = true;
             gpu_driver = driver;
             // Its pin, if it has no MSI-X: routed once power answers,
             // with the services held below (K14, gpu-pin-2).
@@ -2108,6 +2186,9 @@ fn main() -> i64 {
             keeper.keep("gpu", &kept, &[memory, flushes]);
             monitors = layout;
         }
+    }
+    if !gpu3d_served && gpu3d_in != 0 {
+        keeper.close_end("gpu3d.out", (gpu3d_out, gpu3d_in), 1);
     }
     // The other disks' drivers (K12; several since K76), each started
     // once and not watched: only the installer uses them, by the names
@@ -2206,12 +2287,16 @@ fn main() -> i64 {
     // Between them, the audio service (K47's `mixer`): programs' "audio"
     // is the mixer's requests, and the driver's are the mixer's alone.
     let Ok((audio_in, audio_out)) = keeper.pair("audio.in") else { return 2 };
-    // A USB speaker's driver (K240), usbaudio, is the mixer's card when
-    // there is no HD Audio card: the mixer sends to `usbaudio.card`,
-    // which usbaudio (a service, `when usb`) is granted. With an HD
-    // Audio card too, that card is the mixer's and a speaker is not
-    // used - choosing between cards is K240's next step.
+    // A USB speaker's driver (K240), usbaudio, is one of the mixer's
+    // cards: the mixer sends to `usbaudio.card`, which usbaudio (a
+    // service, `when usb`) is granted.
     let Ok((usbaudio_card, usbaudio_card_out)) = keeper.pair("usbaudio.card") else { return 2 };
+    // The mixer's cards (K240, k240-switch-1): each offered on this
+    // channel by name (abi::audio's CARD message) - the built-in card,
+    // usbaudio's, and later a Bluetooth headset's (below, once its
+    // channel is made). The mixer chooses among them. Kept, so that an
+    // init started again (K147) still holds the sending end.
+    let Ok((audio_cards, audio_cards_out)) = keeper.pair("audio.cards") else { return 2 };
     // Whether the audio service runs here: the `audio` fact (K237's
     // volumed), taken before the card's handles are handed out below.
     let audio_runs = audio_device.is_some() || usb_controller.is_some();
@@ -2219,12 +2304,22 @@ fn main() -> i64 {
     if let (Some((info, [device, dma, _])), false) = (test_device, recovering) {
         start_test_driver(launcher, &info, device, dma);
     }
+    // The built-in card first: the mixer's first choice when none is
+    // made (hda::cards).
     match audio_device {
         Some(_) if recovering => {}
         Some((info, [device, dma, _], _)) => match taaj::channel_create() {
             Ok((card_in, card_out)) => {
+                let name = match info {
+                    Device::Pci(_) => "hda",
+                    Device::Mmio(_) => "virtio-sound",
+                };
                 start_audio(launcher, &info, device, dma, card_in);
-                start_mixer(launcher, card_out, audio_in);
+                offer_card(audio_cards_out, abi::audio::CARD_BUILT_IN, name, card_out);
+                if usb_controller.is_some() {
+                    offer_card(audio_cards_out, abi::audio::CARD_REMOVABLE, "usbaudio", usbaudio_card_out);
+                }
+                start_mixer(launcher, audio_cards, audio_in);
             }
             Err(_) => {
                 keeper.close_end("audio.in", (audio_in, audio_out), 0);
@@ -2232,7 +2327,8 @@ fn main() -> i64 {
         },
         None if usb_controller.is_some() => {
             if !recovering {
-                start_mixer(launcher, usbaudio_card_out, audio_in);
+                offer_card(audio_cards_out, abi::audio::CARD_REMOVABLE, "usbaudio", usbaudio_card_out);
+                start_mixer(launcher, audio_cards, audio_in);
             }
         }
         None => {
@@ -2591,7 +2687,7 @@ fn main() -> i64 {
     // Should a copy fail, the narrower handle stands in, never this one.
     let system_look = taaj::duplicate(system, abi::rights::ALL & !abi::rights::DEBUG).unwrap_or(system);
     let system_debug = taaj::duplicate(system, abi::rights::ALL).unwrap_or(system_look);
-    let named: [(&str, Handle); 207] = [
+    let named: [(&str, Handle); 212] = [
         ("interrupt", interrupt),
         ("input.first", input_first),
         ("input.second", input_second),
@@ -2822,6 +2918,15 @@ fn main() -> i64 {
         ("bochs.requests.in", bochs_requests_in),
         ("bochs.requests.out", bochs_requests_out),
         ("bochs.told.tx", bochs_told_tx),
+        // Programs' 3D contexts on the GPU (k229-virgl-1): its driver
+        // receives on the other end.
+        ("gpu3d.out", gpu3d_out),
+        // Intel's built-in graphics' driver (k217-kms-1): the same three,
+        // under its own names (only one of the two runs: `screen_driver`).
+        ("igfx.device", bochs_handle),
+        ("igfx.requests.in", bochs_requests_in),
+        ("igfx.requests.out", bochs_requests_out),
+        ("igfx.told.tx", bochs_told_tx),
     ];
     // The screen, as it is now: the firmware's (or a GPU's) at first;
     // another when the display driver changes the mode (K217) - then the
@@ -2832,6 +2937,20 @@ fn main() -> i64 {
         "fb.memory" => Some(fb_memory_now.get()),
         _ => named.iter().find(|(n, _)| *n == name).map(|&(_, handle)| handle),
     };
+    // A Bluetooth headset's card (K240): btd serves its headsets as
+    // "bluetooth.audio" (K219's k219-a2dp-1), on the requests channel
+    // this table names `bluetooth.audio.out` once that branch is in. A
+    // copy is offered to the mixer, a removable card it asks PRESENT -
+    // nothing here names btd's requests, so either branch works without
+    // the other. Not again by an init started again: the mixer has it.
+    if audio_runs && !recovering {
+        if let Some(headset) = handle("bluetooth.audio.out").filter(|&h| h != 0) {
+            match taaj::duplicate(headset, taaj::rights_of(headset)) {
+                Ok(copy) => offer_card(audio_cards_out, abi::audio::CARD_REMOVABLE, "bluetooth.audio", copy),
+                Err(error) => println!("[init] the headsets' card could not be offered to the audio service: {error:?}"),
+            }
+        }
+    }
 
     // Which program drives the disk: the virtio one, the SATA one, the
     // NVMe one or the SD card's (K220). All speak abi::block, on the same channels; nobody
@@ -2860,7 +2979,11 @@ fn main() -> i64 {
     let holds = |fact: &str| match fact {
         "framebuffer" => framebuffer.is_some(),
         // QEMU's standard VGA, as the screen the firmware set up.
-        "bochs" => bochs_device.is_some() && framebuffer.is_some(),
+        "bochs" => bochs_device.is_some() && framebuffer.is_some() && screen_driver == "bochs",
+        // Intel's built-in graphics, generations 9-12, as that screen
+        // (k217-kms-1): without the firmware's framebuffer there is no
+        // screen to fall back to, and its driver is not started.
+        "igfx" => bochs_device.is_some() && framebuffer.is_some() && screen_driver == "igfx",
         // A TPM the kernel handed over (tpmd-1).
         "tpm" => tpm_device != 0,
         // The audio service was started (above): a sound card, or a USB
@@ -3206,7 +3329,7 @@ fn main() -> i64 {
             }
         }
         // (tmp is the fs program, under another name: its file says so.)
-        let process = start(launcher, service.program, &service.grants, 0)?;
+        let process = start_weighed(launcher, service.program, &service.grants, 0, service.file.weight)?;
         // Each new display, and each new terminal (K115), needs to be
         // told what it is drawing on, each on its own channel.
         let told = match service.name {
@@ -4187,7 +4310,8 @@ fn serve_request(launcher: Handle, requests: Handle) {
         let flags = u64::from(run.flags);
         // GROUP: a group of processes to start it in (K100), its handle
         // after the descriptors'.
-        flags & !(STDOUT | SERVICES | STDIN | STDERR | KEYBOARD | SCREEN | abi::startup::GROUP | u64::from(abi::init::SHELL)) == 0
+        // ERROR_ELSEWHERE (j82-shell-1): no handle, passed on as SCREEN is.
+        flags & !(STDOUT | SERVICES | STDIN | STDERR | KEYBOARD | SCREEN | abi::startup::GROUP | abi::startup::ERROR_ELSEWHERE | u64::from(abi::init::SHELL)) == 0
             && count
                 == usize::from(run.what() == IMAGE)
                     + (flags & HANDLES).count_ones() as usize

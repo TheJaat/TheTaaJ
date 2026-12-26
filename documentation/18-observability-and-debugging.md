@@ -14,10 +14,12 @@ Everything below is one of a few kinds of evidence, each with a place where it l
  program fault      the moment a program breaks     the log ring (REPORT record)   logd -> /var/log/crashes
                     a rule
  debug log          all the time                    serial line + log ring         logd -> /var/log/system.log
+                                                    (+ UDP, with netdebug=)        (tools/netdebug.py)
  trace events       while `trace`/`profile` record  one ring per CPU (memory)      trace, profile
  process counters   all the time (kernel counts)    PROCESS_LIST system call       ps, top, /proc
  a stopped program  when `debug` asks               the kernel's debug state       debug
- a stopped kernel   at boot, or a breakpoint        COM2, gdb's protocol           gdb on another machine
+ a stopped kernel   at boot, or a breakpoint        COM2 or the kernel's card,     gdb on another machine
+                                                    gdb's protocol
 ```
 
 Two ideas run through all of it:
@@ -1232,6 +1234,51 @@ The kernel stops itself with its own `int3`. The exception handler hands kernel 
 
 Not yet (entry 184): tested on a real PC with a cable; AArch64 has no stub; Ctrl+C reaches the kernel only when it is stopped (the stub polls).
 
+### Over the network instead of a serial port (K225)
+
+Many machines have no serial port at all, but nearly all have a network card. With `netdebug=OURS,HOST[:PORT]` on the command line (`netdebug=10.0.2.15,10.0.2.2:6666`), the kernel keeps the first Intel gigabit card for itself (`netcons.rs`; entry 837). That card is never handed to init: the network service uses another card, or none. Every piece of the log then goes to HOST as a UDP datagram as well as to the serial port, and so do a stopping kernel's last words. `tools/netdebug.py` on the host receives them. The card is **polled**, never interrupted for, so it works with interrupts off and with every service dead, which is exactly when it is wanted. This is the idea behind Linux's netconsole and Windows' KDNET.
+
+A `gdb-stub` kernel with `netdebug=` waits for gdb on the card instead of COM2 (entry 838). gdb's packets come to UDP port 6667, and `tools/netdebug.py --gdb PORT` gives gdb a TCP port for them.
+
+**On AArch64** (netdebug-aarch64-1) the log goes the same way, from an e1000 on the PCI Express bus the device tree describes. The kernel places the card's BAR as it would for a driver. It takes the card only where the bus sees the CPUs' caches, because the card's rings are ordinary cached memory:
+
+`kernel64/src/netcons.rs`
+```rust
+    // The rings are cached memory (below): a card that does not see the
+    // CPUs' caches would read old descriptors and write under the caches.
+    #[cfg(target_arch = "aarch64")]
+    if !crate::arch::pci::coherent() {
+        kprintln!("[netdebug] {} {model}: the PCI bus does not see the caches (no dma-coherent) - not used", device.address);
+        return None;
+    }
+```
+
+A bridge without `dma-coherent` in the tree is refused with that line, and the card goes to init like any other. AArch64 has no gdb stub yet, over either wire.
+
+**Other cards** (k225-netdebug-1). Besides Intel's 8254x and the 82574L (QEMU's `e1000e`), the kernel keeps a Realtek RTL8139 (`netcons/rtl8139.rs`) or a virtio network card (`netcons/vnet.rs`), either interface: modern, its registers in memory, on any machine, or legacy, I/O ports, on a PC. Each is driven the least way that sends a frame and takes one in, polled. Intel's is preferred, so a machine with a real card and a virtual one keeps the real one. Each card answers to one small trait:
+
+`kernel64/src/netcons.rs`
+```rust
+trait Wire {
+    fn receive(&mut self, pass: &mut dyn FnMut(&[u8]));
+    fn send(&mut self, frame: &[u8]) -> bool;
+    fn transmit_full(&mut self) -> bool;
+}
+```
+
+**The boot's first lines** (k225-netdebug-1). The card starts well into the boot - after the memory manager, the clock and the IOMMU - and what the kernel said before that was only on the serial port, which is just what such a machine lacks. So from its first line the kernel keeps its log in a fixed 64 KiB ring in its zeroed data (no allocator exists yet), `kernel64::netdebug::early`. When the card is up the ring is handed to the link and closed under one lock, so a line said at that moment goes one way or the other, never both. When the host answers, those lines go first, each begun with `[late] `:
+
+```
+[late] Hello from TheTaaJ!
+[late] 64-bit kernel, kernel_main at 0xffffffff8010c4a0
+...
+[netdebug] 00:02.0 82540EM kept by the kernel, 52:54:00:12:34:56 at 10.0.2.15: the log goes to 10.0.2.2:6666 too (UDP)
+```
+
+The ring keeps the first 16 KiB as they came and the last 48 KiB before the card. If a boot says more, the bytes in between are lost and one late line says how many, never silently. The lines on either side of that gap are kept whole or not at all.
+
+`make netdebug64-test` boots a PC three times: the log, a stopping kernel's last words, and gdb over the card. `make netdebug-cards64-test` boots it once on each other card: the 82574L, the RTL8139, a modern and a legacy virtio card. `make aarch64-netdebug-test` boots QEMU virt three times: the log over the e1000, a tree whose bridge is not `dma-coherent`, where the card must be left alone, and the log over a virtio card on the PCI bus. Each checks that every kernel line after the card's own arrived at the host as the serial port has it, and every one before it arrived marked late, in order, once (`scripts/netdebug-early.py`).
+
 ### See it work
 
 On the host, with gdb installed:
@@ -1248,6 +1295,7 @@ By hand (from entry 184): a `gdb-stub` kernel in QEMU with `-serial tcp:127.0.0.
 
 - [184 A gdb stub: gdb debugging the kernel through a serial line](../docs/journal/184-gdb-stub.md)
 - [250 Tests that pass under load](../docs/journal/250-sched-under-load.md) (bug 7: gdb ran before QEMU was there)
+- [837 The kernel's log over the network](../docs/journal/837-netdebug-1.md), [838 gdb over the network](../docs/journal/838-netdebug-2.md), and netdebug-aarch64-1's entry (AArch64)
 
 ---
 
@@ -1352,7 +1400,7 @@ A small service, `proc` (`user/src/bin/proc.rs`), built into the kernel image li
                 info.heap_used / 1024,
 ```
 
-`stat` follows the same pattern; any other name is `NotFound`, and a kernel that does not answer is an error the program sees, never an empty file. `ProcStore` is generic over a `Source` trait (`ProcStore<S: Source>`): the service passes a source that asks the kernel; the host tests pass one with made-up numbers. This is a common Rust pattern for testing code that normally talks to hardware or a kernel. `PID/status` gives `Name`, `Pid`, `State`, `CPU` (ns), `Memory` (kB), `Threads`, `Handles` - the same numbers `top` shows.
+`stat` follows the same pattern; any other name is `NotFound`, and a kernel that does not answer is an error the program sees, never an empty file. `ProcStore` is generic over a `Source` trait (`ProcStore<S: Source>`): the service passes a source that asks the kernel; the host tests pass one with made-up numbers. This is a common Rust pattern for testing code that normally talks to hardware or a kernel. `PID/status` gives `Name`, `Pid`, `State`, `CPU` (ns), `Memory` (kB), `Threads`, `Handles` - the same numbers `top` shows - and `Group` (K100): the number of the scheduling group the process shares its CPU share in. Processes showing the same number share one fair share - one shell job's, or the group libc's `posix_spawn` made for a child; `none` means at the top, among the sessions. The number is for reading only: a group is reached through a handle, never through its number, and a number is never given to two groups while the machine runs.
 
 **What the machine is** (K227) is the kernel's `machine_info` text (section 14), read at each request like the rest. `cpuinfo` gives, for each CPU, Linux's lines. On a PC these are `vendor_id`, `cpu family`, `model`, `model name`, `stepping`, `cpu MHz` (the top speed SMBIOS gives), `cache size`, `siblings` and `cpu cores`. On ARM, `model name` comes from the kernel's name for the part, and `CPU implementer`, `CPU architecture`, `CPU variant`, `CPU part` and `CPU revision` come from `MIDR_EL1`'s fields, as Linux prints them. Both get a `caches` line of their own. A kernel that does not say leaves the CPUs' numbers, never a made-up name. `devices` lists each PCI function the kernel found, one tab-separated line each: address, `vendor:device`, class, the driver with its process id (`-` for none), and what it is in words. Linux's `/proc/devices` lists device numbers instead; TheTaaJ has none, so the name is used for what a reader would look for there. `version` is one line, `TheTaaJ 0.6 (TheTaaJ COMMIT, TheKernel COMMIT, built DAY) MACHINE`: the same commits and day `sysinfo` shows, baked in by the Makefile when the service was built (`taaj::build!`). Anything not known, or not in its form, is `unknown`, so a script can split the line the same way every time.
 

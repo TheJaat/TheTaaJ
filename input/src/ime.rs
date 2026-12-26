@@ -106,6 +106,14 @@ pub enum Method {
     Kana,
     /// Gujarati, transliterated as Devanagari is (k234-scripts-1).
     Gujarati,
+    /// The other Indian scripts, by the same ITRANS spelling with each
+    /// script's own exceptions (k234-ime-2; `Script`).
+    Bengali,
+    Gurmukhi,
+    Tamil,
+    Telugu,
+    Kannada,
+    Malayalam,
 }
 
 impl Method {
@@ -116,13 +124,37 @@ impl Method {
             Method::Hangul => "hangul",
             Method::Kana => "kana",
             Method::Gujarati => "gujarati",
+            Method::Bengali => "bengali",
+            Method::Gurmukhi => "gurmukhi",
+            Method::Tamil => "tamil",
+            Method::Telugu => "telugu",
+            Method::Kannada => "kannada",
+            Method::Malayalam => "malayalam",
         }
     }
 
+    /// The Indic script a method types by ITRANS's rules; None for
+    /// pinyin, Hangul and kana.
+    pub fn script(self) -> Option<Script> {
+        Some(match self {
+            Method::Devanagari => Script::Devanagari,
+            Method::Gujarati => Script::Gujarati,
+            Method::Bengali => Script::Bengali,
+            Method::Gurmukhi => Script::Gurmukhi,
+            Method::Tamil => Script::Tamil,
+            Method::Telugu => Script::Telugu,
+            Method::Kannada => Script::Kannada,
+            Method::Malayalam => Script::Malayalam,
+            Method::Pinyin | Method::Hangul | Method::Kana => return None,
+        })
+    }
+
     /// Typed by ITRANS's rules into an Indic script (Devanagari,
-    /// Gujarati): no candidates, the composition's script shown.
+    /// Gujarati, and since k234-ime-2 Bengali, Gurmukhi, Tamil, Telugu,
+    /// Kannada, Malayalam): no candidates, the composition's script
+    /// shown.
     pub fn is_indic(self) -> bool {
-        matches!(self, Method::Devanagari | Method::Gujarati)
+        self.script().is_some()
     }
 
     pub fn from_name(name: &[u8]) -> Option<Method> {
@@ -132,6 +164,12 @@ impl Method {
             b"hangul" | b"korean" => Some(Method::Hangul),
             b"kana" | b"japanese" | b"hiragana" => Some(Method::Kana),
             b"gujarati" => Some(Method::Gujarati),
+            b"bengali" | b"bangla" => Some(Method::Bengali),
+            b"gurmukhi" | b"punjabi" => Some(Method::Gurmukhi),
+            b"tamil" => Some(Method::Tamil),
+            b"telugu" => Some(Method::Telugu),
+            b"kannada" => Some(Method::Kannada),
+            b"malayalam" => Some(Method::Malayalam),
             _ => None,
         }
     }
@@ -303,24 +341,51 @@ impl Ime {
             // Kana (ime-6): the kanji of a word read as the whole
             // composition, standing for all its letters; then (k234-2)
             // the dictionary's single kanji of that reading.
+            // When the whole reading has none (k234-ime-2), the same for
+            // the longest first part of the composition that has any,
+            // standing for that part's letters only: "watashiha" offers 私, and 1 commits it and
+            // keeps "ha" composed (は). So a phrase is converted a word
+            // at a time, left to right, as pinyin's syllables are - the
+            // first step of phrase conversion, without a segmenter.
             Method::Kana => {
-                let mut reading = [0u8; COMMIT_MAX];
-                let n = crate::kana::kana(self.composition(), true, false, &mut reading);
-                let reading = core::str::from_utf8(&reading[..n]).unwrap_or("");
-                let mut words = [""; PAGE];
-                let found = crate::kanji::words(reading, &mut words);
-                for (at, word) in words[..found].iter().enumerate() {
-                    out[at] = Candidate { text: word, letters: self.count };
+                let letters = self.composition();
+                let n = self.kana_words(letters, self.count, out, 0);
+                if n > 0 {
+                    return n;
                 }
-                let kanji = self.dictionary.and_then(|d| d.section(imedict::KANA)).and_then(|s| s.get(reading)).unwrap_or("");
-                return add_characters(out, found, kanji, self.count);
+                let mut whole = [0u8; COMMIT_MAX];
+                let whole_length = crate::kana::kana(letters, true, false, &mut whole);
+                for part in (1..self.count).rev() {
+                    // Only where a kana ends: "kan|a" is かん and あ, not
+                    // かな's first part; "kit|te" leaves a Latin t.
+                    let (mut first, mut rest) = ([0u8; COMMIT_MAX], [0u8; COMMIT_MAX]);
+                    let first_length = crate::kana::kana(&letters[..part], true, false, &mut first);
+                    let rest_length = crate::kana::kana(&letters[part..], true, false, &mut rest);
+                    let joined = first_length + rest_length == whole_length && whole[..first_length] == first[..first_length] && whole[first_length..whole_length] == rest[..rest_length];
+                    if !joined || first[..first_length].iter().any(u8::is_ascii_alphabetic) {
+                        continue;
+                    }
+                    let more = self.kana_words(&letters[..part], part, out, n);
+                    if more > n {
+                        return more;
+                    }
+                }
+                return n;
             }
             // Hangul (k234-2): after F9, the syllable's hanja.
             Method::Hangul if self.hanja => return add_characters(out, 0, self.hanja_of(), self.count),
             // Devanagari and Hangul have none: what the letters stand
             // for is their preview. (Before ime-6 they were looked up as
             // pinyin, and "nam" in Devanagari showed 1.那 2.拿 3.哪 - bug 1.)
-            Method::Devanagari | Method::Gujarati | Method::Hangul => return 0,
+            Method::Hangul
+            | Method::Devanagari
+            | Method::Gujarati
+            | Method::Bengali
+            | Method::Gurmukhi
+            | Method::Tamil
+            | Method::Telugu
+            | Method::Kannada
+            | Method::Malayalam => return 0,
         }
         let letters = self.composition();
         let mut n = 0;
@@ -350,6 +415,28 @@ impl Ime {
             }
         }
         n
+    }
+
+    /// Kana (ime-6, k234-2): the words, then the dictionary's single
+    /// kanji, read as `romaji` (finished: a last n is ん), each standing
+    /// for `letters` letters, added after `out`'s first `n`; how many
+    /// there are then.
+    fn kana_words(&self, romaji: &str, letters: usize, out: &mut [Candidate; CANDIDATES_MAX], n: usize) -> usize {
+        let mut reading = [0u8; COMMIT_MAX];
+        let length = crate::kana::kana(romaji, true, false, &mut reading);
+        let reading = core::str::from_utf8(&reading[..length]).unwrap_or("");
+        let mut words = [""; PAGE];
+        let found = crate::kanji::words(reading, &mut words);
+        let mut n = n;
+        for word in &words[..found] {
+            let candidate = Candidate { text: word, letters };
+            if n < CANDIDATES_MAX && !out[..n].contains(&candidate) {
+                out[n] = candidate;
+                n += 1;
+            }
+        }
+        let kanji = self.dictionary.and_then(|d| d.section(imedict::KANA)).and_then(|s| s.get(reading)).unwrap_or("");
+        add_characters(out, n, kanji, letters)
     }
 
     /// The candidates of the page shown.
@@ -450,7 +537,9 @@ impl Ime {
             Key::Char(' ') => self.commit_indic(" "),
             // Hindi's sentences end in a danda (।); Gujarati's today in
             // a full stop.
-            Key::Char('.') if self.method == Method::Devanagari => self.commit_indic("\u{0964}"),
+            // Bengali and Punjabi too end theirs in the danda (U+0964 is
+            // every Indic script's); the Dravidian scripts, as Gujarati.
+            Key::Char('.') if matches!(self.method, Method::Devanagari | Method::Bengali | Method::Gurmukhi) => self.commit_indic("\u{0964}"),
             Key::Char('.') => self.commit_indic("."),
             Key::Enter => {
                 let (letters, count) = (self.letters, self.count);
@@ -749,7 +838,7 @@ impl Ime {
 pub const NEXT_METHOD: Key = Key::Function(8);
 
 /// The most methods one `ime` holds: every one there is.
-pub const METHODS_MAX: usize = 5;
+pub const METHODS_MAX: usize = 11;
 
 /// The methods a running `ime` holds, in the order F8 turns through
 /// them, and the one in use (ime-5). `ime hangul kana &`: Korean first,
@@ -821,7 +910,7 @@ fn add_characters(out: &mut [Candidate; CANDIDATES_MAX], mut n: usize, character
 /// (ime-2), written to `out` as UTF-8; how many bytes. The longest
 /// spelling at each place wins ("kh" before "k", "aa" before "a").
 pub fn devanagari(latin: &str, out: &mut [u8]) -> usize {
-    brahmic(latin, 0, out)
+    transliterate(Script::Devanagari, latin, out)
 }
 
 /// The same in Gujarati (k234-scripts-1): Devanagari's rules, each
@@ -830,84 +919,310 @@ pub fn devanagari(latin: &str, out: &mut [u8]) -> usize {
 /// ્ U+0ACD, the nukta U+093C ઼ U+0ABC). A host test checks that every
 /// letter the rules make has a Gujarati one there.
 pub fn gujarati(latin: &str, out: &mut [u8]) -> usize {
-    brahmic(latin, GUJARATI, out)
+    transliterate(Script::Gujarati, latin, out)
 }
 
-/// The Gujarati block's distance from Devanagari's.
-const GUJARATI: u32 = 0x0A80 - 0x0900;
+/// The Indic scripts the ITRANS rules write (k234-ime-2: all but
+/// Devanagari and Gujarati are new). Unicode laid each one's block out
+/// in ISCII's order, Devanagari's, so a letter is Devanagari's moved a
+/// fixed distance (`offset`) - except where a script has no such letter
+/// or writes the sound otherwise, which `instead` says; and some have
+/// spellings and rules of their own (`own`, `dravidian`, and Tamil's,
+/// Bengali's and Gurmukhi's in `transliterate`). Oriya is left: its v
+/// and w are written two ways today (ବ, ୱ), a choice for its readers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Script {
+    Devanagari,
+    Gujarati,
+    Bengali,
+    Gurmukhi,
+    Tamil,
+    Telugu,
+    Kannada,
+    Malayalam,
+}
 
-/// `method`'s script for an Indic method; nothing for the others.
-fn indic(method: Method, latin: &str, out: &mut [u8]) -> usize {
-    match method {
-        Method::Devanagari => devanagari(latin, out),
-        Method::Gujarati => gujarati(latin, out),
-        _ => 0,
+impl Script {
+    /// The block's distance from Devanagari's (U+0900).
+    pub fn offset(self) -> u32 {
+        match self {
+            Script::Devanagari => 0,
+            Script::Bengali => 0x0980 - 0x0900,
+            Script::Gurmukhi => 0x0A00 - 0x0900,
+            Script::Gujarati => 0x0A80 - 0x0900,
+            Script::Tamil => 0x0B80 - 0x0900,
+            Script::Telugu => 0x0C00 - 0x0900,
+            Script::Kannada => 0x0C80 - 0x0900,
+            Script::Malayalam => 0x0D00 - 0x0900,
+        }
+    }
+
+    /// The four Dravidian scripts tell a short e and o from a long one
+    /// (ऎ ए, ऒ ओ in ISCII's order): typed e o and E O, as the Dravidian
+    /// languages' ITRANS-like methods (Baraha, Google's) spell them. And
+    /// their words are written as spelt: a consonant with no vowel typed
+    /// after it takes a virama (வணக்கம் "vaNakkam"), where Hindi's,
+    /// Bengali's and Punjabi's keep the inherent a at the end of a word
+    /// (भारत "bhaarat").
+    pub fn dravidian(self) -> bool {
+        matches!(self, Script::Tamil | Script::Telugu | Script::Kannada | Script::Malayalam)
+    }
+
+    /// The Devanagari letters this script has not, and what it writes
+    /// for them (in its own block, not moved). Each was found by
+    /// Unicode 16's names (the host test `every_script_s_letters_are_its_own`
+    /// checks every letter the rules make against the blocks' unassigned
+    /// places and lets none fall outside its block):
+    fn instead(self) -> &'static [(char, &'static str)] {
+        match self {
+            Script::Devanagari | Script::Gujarati => &[],
+            // Bengali has no va (U+09B5) and no lla: v and w are ব, as
+            // ITRANS's Bengali and every Bengali writer have them; L ল.
+            Script::Bengali => &[('व', "ব"), ('ळ', "ল")],
+            // Gurmukhi has no vocalic r (ਰਿ is how Punjabi writes ऋ,
+            // ਦ੍ਰਿ the shaping reference's word), no ssa (ਸ਼ for both
+            // sh and Sh), and writes sha and lla with a nukta. The nukta
+            // forms are left decomposed (ਸ + ਼): U+0A33 and U+0A36 are
+            // Unicode's composition exclusions, and the reference's
+            // ਸ਼੍ਰੀ is spelt so.
+            Script::Gurmukhi => &[('ऋ', "ਰਿ"), ('ृ', "੍ਰਿ"), ('ष', "ਸ਼"), ('श', "ਸ਼"), ('ळ', "ਲ਼")],
+            // Tamil has one letter for each place of the voiced, voiceless
+            // and aspirated stops (க ச ட த ப), no nukta, no vocalic r
+            // (ரு, as Tamil writes Sanskrit's), and its anusvara is
+            // written ம் (U+0B82 is for Sanskrit in Tamil script only).
+            Script::Tamil => &[
+                ('ख', "க"),
+                ('ग', "க"),
+                ('घ', "க"),
+                ('छ', "ச"),
+                ('झ', "ஜ"),
+                ('ठ', "ட"),
+                ('ड', "ட"),
+                ('ढ', "ட"),
+                ('थ', "த"),
+                ('द', "த"),
+                ('ध', "த"),
+                ('फ', "ப"),
+                ('ब', "ப"),
+                ('भ', "ப"),
+                ('\u{093C}', ""),
+                ('ऋ', "ரு"),
+                ('ृ', "்ரு"),
+                ('ं', "ம்"),
+            ],
+            // Telugu's nukta (U+0C3C, Unicode 14) is newer than the
+            // disk's Noto Sans Telugu, which has no glyph for it; f and
+            // z are ఫ and జ, as Telugu writes them.
+            Script::Telugu => &[('\u{093C}', "")],
+            Script::Kannada => &[],
+            // Malayalam has no nukta: U+0D3C, where it would land, is the
+            // circular virama.
+            Script::Malayalam => &[('\u{093C}', "")],
+        }
+    }
+
+    /// Spellings of the script's own, before the common tables'.
+    fn own(self) -> &'static [(&'static str, Sound)] {
+        // The short and long e and o (`dravidian`), and the letters the
+        // Dravidian scripts have that Devanagari keeps only for them:
+        // R ऱ (Tamil ற, Malayalam റ, Telugu ఱ, Kannada ಱ).
+        const DRAVIDIAN: &[(&str, Sound)] = &[
+            ("e", Sound::Vowel("ऎ", "ॆ")),
+            ("E", Sound::Vowel("ए", "े")),
+            ("o", Sound::Vowel("ऒ", "ॊ")),
+            ("O", Sound::Vowel("ओ", "ो")),
+            ("R", Sound::Consonant("ऱ")),
+        ];
+        match self {
+            Script::Devanagari | Script::Gujarati | Script::Bengali | Script::Gurmukhi => &[],
+            Script::Telugu | Script::Kannada => DRAVIDIAN,
+            // Tamil and Malayalam: zh ऴ (ழ ഴ - "tamizh", "malayALam"'s
+            // neighbour "kozhikkODu").
+            Script::Malayalam => &[
+                ("e", Sound::Vowel("ऎ", "ॆ")),
+                ("E", Sound::Vowel("ए", "े")),
+                ("o", Sound::Vowel("ऒ", "ॊ")),
+                ("O", Sound::Vowel("ओ", "ो")),
+                ("R", Sound::Consonant("ऱ")),
+                ("zh", Sound::Consonant("ऴ")),
+            ],
+            // Tamil as Tamil typists spell it: s is ச (selvan செல்வன்),
+            // S ஸ, sh ஷ; f is ஃப, the aytham before pa (`instead`
+            // makes ः ஃ and फ ப).
+            Script::Tamil => &[
+                ("e", Sound::Vowel("ऎ", "ॆ")),
+                ("E", Sound::Vowel("ए", "े")),
+                ("o", Sound::Vowel("ऒ", "ॊ")),
+                ("O", Sound::Vowel("ओ", "ो")),
+                ("R", Sound::Consonant("ऱ")),
+                ("zh", Sound::Consonant("ऴ")),
+                ("s", Sound::Consonant("च")),
+                ("S", Sound::Consonant("स")),
+                ("sh", Sound::Consonant("ष")),
+                ("f", Sound::Consonant("ःफ")),
+            ],
+        }
+    }
+
+    /// `c`, a letter of the rules (Devanagari), in this script.
+    fn put(self, c: char, mut write: impl FnMut(char)) {
+        if let Some(&(_, text)) = self.instead().iter().find(|(from, _)| *from == c) {
+            text.chars().for_each(write);
+        } else if ('\u{0900}'..='\u{097F}').contains(&c) {
+            write(char::from_u32(u32::from(c) + self.offset()).unwrap_or(c));
+        } else {
+            write(c);
+        }
     }
 }
 
-/// ITRANS's rules, the Devanagari tables' letters moved `offset` code
-/// points on (0 for Devanagari). The tables' letters are all of the
-/// Devanagari block (U+0900-097F): the danda, shared by the scripts,
-/// is not in them.
-fn brahmic(latin: &str, offset: u32, out: &mut [u8]) -> usize {
+/// `method`'s script for an Indic method; nothing for the others.
+fn indic(method: Method, latin: &str, out: &mut [u8]) -> usize {
+    match method.script() {
+        Some(script) => transliterate(script, latin, out),
+        None => 0,
+    }
+}
+
+/// The sound spelt at the start of `rest`, and how many letters spell
+/// it: the longest spelling there, the script's own before the common
+/// tables' of the same length.
+fn sound_at(script: Script, rest: &str) -> Option<(usize, Sound)> {
+    (1..=3).rev().filter(|&len| len <= rest.len() && rest.is_char_boundary(len)).find_map(|len| {
+        let spelled = &rest[..len];
+        if let Some(&(_, sound)) = script.own().iter().find(|(s, _)| *s == spelled) {
+            return Some((len, sound));
+        }
+        if let Some(&(_, own, sign)) = VOWELS.iter().find(|(s, _, _)| *s == spelled) {
+            return Some((len, Sound::Vowel(own, sign)));
+        }
+        if let Some(&(_, letter)) = CONSONANTS.iter().find(|(s, _)| *s == spelled) {
+            return Some((len, Sound::Consonant(letter)));
+        }
+        MARKS.iter().find(|(s, _)| *s == spelled).map(|&(_, mark)| (len, Sound::Mark(mark)))
+    })
+}
+
+/// What a run of Latin letters is in `script`, by ITRANS's rules
+/// (ime-2's, made for Devanagari), written to `out` as UTF-8; how many
+/// bytes. The tables' letters are Devanagari's (U+0900-097F), each put
+/// in the script by `Script::put`.
+///
+/// The rules every script shares: the longest spelling at each place
+/// wins; a vowel after a consonant is its sign, elsewhere its own
+/// letter; a consonant after a consonant is joined by a virama, so the
+/// font's conjuncts form. And each script's own (k234-ime-2):
+/// - **Dravidian** (`Script::dravidian`): a consonant with no vowel
+///   after it takes a virama, at the end of the word too.
+/// - **Tamil:** n is ந at the start of a word and before t, th, d, dh
+///   (the dental's own nasal: பந்து), ன elsewhere (பொன்னியின், செல்வன்) -
+///   Tamil's two n's as Tamil typists' phonetic methods tell them.
+/// - **Bengali:** y after a vowel is য় (য়ে, আমায়), after a consonant
+///   or alone য (ব্যাংক, যোগ).
+/// - **Gurmukhi:** consonants stand side by side (ਗੁਰਮੁਖੀ); only ਰ and
+///   ਹ are joined under the one before (ਪ੍ਰ, the two "pairin" letters
+///   Punjabi writes today); a doubled consonant is the addak ੱ before
+///   it (ਪੱਕਾ "pakkA"); M is the tippi ੰ after a consonant's own a and
+///   after ਿ ੁ ੂ and ਅ ਇ ਉ ਊ, the bindi ਂ elsewhere (ਪੰਜਾਬੀ, ਗਾਂ).
+pub fn transliterate(script: Script, latin: &str, out: &mut [u8]) -> usize {
     const VIRAMA: &str = "\u{094D}";
     let mut n = 0;
-    // A text is written whole or not at all, as before: moved, a letter
-    // is as many bytes as it was (U+0900-097F and U+0A80-0AFF are three
-    // each), so `text.len()` is what it takes. Once one does not fit,
-    // nothing after it is written (k234-scripts-1, bug 2): a virama
-    // after a letter left out would join what was never typed - 24 x's
-    // ended in two viramas.
+    // A piece (a letter, a virama) is written whole or not at all, and
+    // once one does not fit nothing after it is written (k234-scripts-1,
+    // bug 2): a virama after a letter left out would join what was never
+    // typed. `raw` is already the script's (the tippi, the addak).
     let mut full = false;
-    let mut put = |text: &str, n: &mut usize| {
-        if full || *n + text.len() > out.len() {
+    let mut put = |text: &str, raw: bool, n: &mut usize| {
+        let mut length = 0;
+        for c in text.chars() {
+            if raw {
+                length += c.len_utf8();
+            } else {
+                script.put(c, |c| length += c.len_utf8());
+            }
+        }
+        if full || *n + length > out.len() {
             full = true;
             return;
         }
         for c in text.chars() {
-            let c = if ('\u{0900}'..='\u{097F}').contains(&c) { char::from_u32(u32::from(c) + offset).unwrap_or(c) } else { c };
-            *n += c.encode_utf8(&mut out[*n..]).len();
+            let mut write = |c: char| *n += c.encode_utf8(&mut out[*n..]).len();
+            if raw {
+                write(c);
+            } else {
+                script.put(c, write);
+            }
         }
     };
-    let mut after_consonant = false;
+    // The sound before: None at the start of the word.
+    let mut before: Option<Sound> = None;
+    // Gurmukhi: the vowel (letter or sign) last written, for M.
+    let mut vowel_before = "";
     let mut rest = latin;
     while !rest.is_empty() {
-        let found = (1..=3).rev().filter(|&len| len <= rest.len() && rest.is_char_boundary(len)).find_map(|len| {
-            let spelled = &rest[..len];
-            if let Some(&(_, own, sign)) = VOWELS.iter().find(|(s, _, _)| *s == spelled) {
-                return Some((len, Sound::Vowel(own, sign)));
-            }
-            if let Some(&(_, letter)) = CONSONANTS.iter().find(|(s, _)| *s == spelled) {
-                return Some((len, Sound::Consonant(letter)));
-            }
-            MARKS.iter().find(|(s, _)| *s == spelled).map(|&(_, mark)| (len, Sound::Mark(mark)))
-        });
+        let found = sound_at(script, rest);
+        let after_consonant = matches!(before, Some(Sound::Consonant(_)));
+        // A Dravidian consonant with no vowel after it: its virama.
+        if script.dravidian() && after_consonant && !matches!(found, Some((_, Sound::Vowel(..))) | Some((_, Sound::Consonant(_)))) {
+            put(VIRAMA, false, &mut n);
+        }
         let Some((len, sound)) = found else {
             // Not a spelling: kept as it is.
             let c = rest.chars().next().unwrap_or(' ');
             let mut buffer = [0u8; 4];
-            put(c.encode_utf8(&mut buffer), &mut n);
-            after_consonant = false;
+            put(c.encode_utf8(&mut buffer), true, &mut n);
+            before = None;
             rest = &rest[c.len_utf8()..];
             continue;
         };
+        let next = sound_at(script, &rest[len..]).map(|(_, s)| s);
         match sound {
-            Sound::Vowel(own, sign) => put(if after_consonant { sign } else { own }, &mut n),
-            Sound::Consonant(letter) => {
-                if after_consonant {
-                    put(VIRAMA, &mut n);
-                }
-                put(letter, &mut n);
+            Sound::Vowel(own, sign) => {
+                let written = if after_consonant { sign } else { own };
+                put(written, false, &mut n);
+                // The inherent a (no sign) is "अ" here: the tippi's.
+                vowel_before = if written.is_empty() { "अ" } else { written };
             }
-            Sound::Mark(mark) => put(mark, &mut n),
+            Sound::Consonant(letter) => {
+                // Gurmukhi's doubled consonant: the addak, then the
+                // consonant once.
+                if script == Script::Gurmukhi && matches!(next, Some(Sound::Consonant(l)) if l == letter) {
+                    put("\u{0A71}", true, &mut n);
+                    before = None;
+                    rest = &rest[len..];
+                    continue;
+                }
+                let letter = match (script, letter) {
+                    // Tamil's n: ந first in the word and before a dental,
+                    // ன elsewhere.
+                    (Script::Tamil, "न") if before.is_some() && !matches!(next, Some(Sound::Consonant("त" | "थ" | "द" | "ध"))) => "ऩ",
+                    // Bengali's y after a vowel: য় (য and the nukta).
+                    (Script::Bengali, "य") if matches!(before, Some(Sound::Vowel(..))) => "य\u{093C}",
+                    _ => letter,
+                };
+                if after_consonant && (script != Script::Gurmukhi || matches!(letter, "र" | "ह")) {
+                    put(VIRAMA, false, &mut n);
+                }
+                put(letter, false, &mut n);
+                vowel_before = "";
+            }
+            Sound::Mark("ं") if script == Script::Gurmukhi => {
+                let tippi = after_consonant || matches!(vowel_before, "ि" | "ु" | "ू" | "अ" | "इ" | "उ" | "ऊ");
+                put(if tippi { "\u{0A70}" } else { "\u{0A02}" }, true, &mut n);
+            }
+            Sound::Mark(mark) => put(mark, false, &mut n),
         }
-        after_consonant = matches!(sound, Sound::Consonant(_));
+        before = Some(sound);
         rest = &rest[len..];
+    }
+    // The word's last consonant, in a Dravidian script.
+    if script.dravidian() && matches!(before, Some(Sound::Consonant(_))) {
+        put(VIRAMA, false, &mut n);
     }
     n
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Sound {
     /// Its own letter, and its sign after a consonant ("" for the
     /// inherent a).
@@ -979,6 +1294,12 @@ const CONSONANTS: &[(&str, &str)] = &[
     ("x", "क्ष"),
     ("ksh", "क्ष"),
     ("GY", "ज्ञ"),
+    // k234-ime-2: ITRANS's lla (Marathi's ळ; Tamil ள, Malayalam ള...),
+    // and the velar and palatal nasals ङ ञ - ITRANS's ~N and ~n, spelt
+    // in letters, as only letters compose.
+    ("L", "ळ"),
+    ("NG", "ङ"),
+    ("JN", "ञ"),
 ];
 
 /// Anusvara and visarga.
@@ -1550,6 +1871,299 @@ mod tests {
         assert!(ime.committed().ends_with(b" "));
     }
 
+    fn written(script: Script, latin: &str) -> std::string::String {
+        let mut out = [0u8; COMMIT_MAX];
+        let n = transliterate(script, latin, &mut out);
+        std::string::String::from_utf8(out[..n].to_vec()).unwrap()
+    }
+
+    /// The other Indic scripts (k234-ime-2), each on words of ttf's
+    /// shaping reference (tests/shaping.txt, HarfBuzz's) and the rules of
+    /// its own.
+    #[test]
+    fn bengali_by_itrans_spelling() {
+        let b = |latin| written(Script::Bengali, latin);
+        for (latin, word) in [
+            ("bAMlA", "বাংলা"),
+            ("AmAr", "আমার"),
+            ("sonAr", "সোনার"),
+            ("bhAShA", "ভাষা"),
+            ("prem", "প্রেম"),
+            ("karma", "কর্ম"),
+            ("shrI", "শ্রী"),
+            ("rabIndranAth", "রবীন্দ্রনাথ"),
+            ("GYAn", "জ্ঞান"),
+            ("byAMk", "ব্যাংক"),
+            ("ki", "কি"),
+            ("kau", "কৌ"),
+        ] {
+            assert_eq!(b(latin), word, "{latin}");
+        }
+        // No va: v and w are ব, as b; L is ল.
+        assert_eq!(b("vAMlA"), "বাংলা");
+        assert_eq!(b("wa"), "ব");
+        assert_eq!(b("La"), "ল");
+        // y: য after a consonant or first, য় (য and the nukta) after a vowel.
+        assert_eq!(b("yoga"), "যোগ");
+        assert_eq!(b("AmAy"), "আমায়");
+        assert_eq!(b("aye"), "অয়ে");
+        // The inherent a kept at the end, as Devanagari's.
+        assert_eq!(b("bhArat"), "ভারত");
+    }
+
+    #[test]
+    fn gurmukhi_by_itrans_spelling() {
+        let g = |latin| written(Script::Gurmukhi, latin);
+        for (latin, word) in [
+            ("paMjAbI", "ਪੰਜਾਬੀ"),
+            ("gurmukhI", "ਗੁਰਮੁਖੀ"),
+            ("pra", "ਪ੍ਰ"),
+            ("sati", "ਸਤਿ"),
+            ("shrI", "ਸ਼੍ਰੀ"),
+            ("dhaMnvAd", "ਧੰਨਵਾਦ"),
+            ("pakkA", "ਪੱਕਾ"),
+            ("dRRi", "ਦ੍ਰਿ"),
+            ("ki", "ਕਿ"),
+        ] {
+            assert_eq!(g(latin), word, "{latin}");
+        }
+        // The tippi after a consonant's a and ਿ ੁ ੂ, the bindi after ਾ ੀ ...
+        assert_eq!(g("gAM"), "ਗਾਂ");
+        assert_eq!(g("kIM"), "ਕੀਂ");
+        assert_eq!(g("muMDA"), "ਮੁੰਡਾ");
+        assert_eq!(g("aM"), "ਅੰ");
+        // Only ਰ and ਹ are joined under; Sh is ਸ਼; ऋ alone ਰਿ.
+        assert_eq!(g("parhA"), "ਪਰ੍ਹਾ");
+        assert_eq!(g("ShaTa"), "ਸ਼ਟ");
+        assert_eq!(g("RRi"), "ਰਿ");
+        assert_eq!(g("La"), "ਲ਼");
+        // A doubled consonant at the end, and its aspirate kept apart.
+        assert_eq!(g("sachch"), "ਸੱਚ");
+    }
+
+    #[test]
+    fn tamil_by_itrans_spelling() {
+        let t = |latin| written(Script::Tamil, latin);
+        for (latin, word) in [
+            ("tamizh", "தமிழ்"),
+            ("vaNakkam", "வணக்கம்"),
+            ("selvan", "செல்வன்"),
+            ("ponniyin", "பொன்னியின்"),
+            ("ko", "கொ"),
+            ("kO", "கோ"),
+            ("kau", "கௌ"),
+            ("kai", "கை"),
+            ("kSh", "க்ஷ்"),
+            ("kSha", "க்ஷ"),
+            ("SrI", "ஸ்ரீ"),
+            ("te", "தெ"),
+        ] {
+            assert_eq!(t(latin), word, "{latin}");
+        }
+        // Tamil's two n's: ந first and before a dental, ன elsewhere.
+        assert_eq!(t("nAn"), "நான்");
+        assert_eq!(t("pandhu"), "பந்து");
+        // One letter for each place's stops.
+        assert_eq!(t("gaDaba"), t("kaTapa"));
+        assert_eq!(t("bhIdhi"), "பீதி");
+        // f is ஃப, the anusvara ம், the vocalic r ரு; R ற; L ள.
+        assert_eq!(t("fan"), "ஃபன்");
+        assert_eq!(t("kaM"), "கம்");
+        assert_eq!(t("kRRiShNa"), "க்ருஷ்ண");
+        assert_eq!(t("kaRi"), "கறி");
+        assert_eq!(t("vaLLi"), "வள்ளி");
+        // q spells nothing: kept, the consonant before it with its virama.
+        assert_eq!(t("kq"), "க்q");
+    }
+
+    #[test]
+    fn telugu_kannada_and_malayalam_by_itrans_spelling() {
+        for (latin, word) in [
+            ("telugu", "తెలుగు"),
+            ("ki", "కి"),
+            ("kSha", "క్ష"),
+            ("rka", "ర్క"),
+            ("kra", "క్ర"),
+            ("shrI", "శ్రీ"),
+            ("bhASha", "భాష"),
+            ("strI", "స్త్రీ"),
+            ("rki", "ర్కి"),
+            ("kko", "క్కొ"),
+            ("namaskAraM", "నమస్కారం"),
+        ] {
+            assert_eq!(written(Script::Telugu, latin), word, "{latin}");
+        }
+        for (latin, word) in [
+            ("kannaDa", "ಕನ್ನಡ"),
+            ("ki", "ಕಿ"),
+            ("kSha", "ಕ್ಷ"),
+            ("rka", "ರ್ಕ"),
+            ("ko", "ಕೊ"),
+            ("shrI", "ಶ್ರೀ"),
+            ("karnATaka", "ಕರ್ನಾಟಕ"),
+            ("strI", "ಸ್ತ್ರೀ"),
+            ("kai", "ಕೈ"),
+            ("rki", "ರ್ಕಿ"),
+        ] {
+            assert_eq!(written(Script::Kannada, latin), word, "{latin}");
+        }
+        for (latin, word) in [
+            ("malayALaM", "മലയാളം"),
+            ("ki", "കി"),
+            ("kSha", "ക്ഷ"),
+            ("ko", "കൊ"),
+            ("kra", "ക്ര"),
+            ("nRa", "ന്റ"),
+            ("kka", "ക്ക"),
+            ("tra", "ത്ര"),
+            ("strI", "സ്ത്രീ"),
+            ("kai", "കൈ"),
+            ("kau", "കൌ"),
+        ] {
+            assert_eq!(written(Script::Malayalam, latin), word, "{latin}");
+        }
+        // The long e and o, E and O; a last consonant's virama.
+        assert_eq!(written(Script::Telugu, "kEkO"), "కేకో");
+        assert_eq!(written(Script::Kannada, "nIr"), "ನೀರ್");
+        // No nukta in Malayalam (U+0D3C is its circular virama) or
+        // Telugu (U+0C3C is newer than the disk's font); Kannada keeps it.
+        assert_eq!(written(Script::Malayalam, "fa"), "ഫ");
+        assert_eq!(written(Script::Telugu, "za"), "జ");
+        assert_eq!(written(Script::Kannada, "fa"), "ಫ಼");
+        // Malayalam's zh, and Devanagari's own spelling of it unchanged.
+        assert_eq!(written(Script::Malayalam, "kOzhi"), "കോഴി");
+        assert_eq!(devanagari_of("zh"), "ज़्ह");
+    }
+
+    fn devanagari_of(latin: &str) -> std::string::String {
+        written(Script::Devanagari, latin)
+    }
+
+    /// Every letter each script's rules can make is a letter of its
+    /// block: every spelling of one to three letters, first in the word,
+    /// after a consonant and after a vowel (so every vowel sign, every
+    /// contextual form: Tamil's ன, Bengali's য়, Gurmukhi's tippi and
+    /// addak), none landing outside the block or on one of its places
+    /// Unicode 16 leaves unassigned (Python's unicodedata, 16.0.0).
+    #[test]
+    fn every_script_s_letters_are_its_own() {
+        const SCRIPTS: &[(Script, u32, &[u32])] = &[
+            (
+                Script::Bengali,
+                0x980,
+                &[
+                    0x984, 0x98D, 0x98E, 0x991, 0x992, 0x9A9, 0x9B1, 0x9B3, 0x9B4, 0x9B5, 0x9BA, 0x9BB, 0x9C5, 0x9C6, 0x9C9, 0x9CA, 0x9CF, 0x9D0, 0x9D1, 0x9D2, 0x9D3, 0x9D4, 0x9D5,
+                    0x9D6, 0x9D8, 0x9D9, 0x9DA, 0x9DB, 0x9DE, 0x9E4, 0x9E5, 0x9FF,
+                ],
+            ),
+            (
+                Script::Gurmukhi,
+                0xA00,
+                &[
+                    0xA00, 0xA04, 0xA0B, 0xA0C, 0xA0D, 0xA0E, 0xA11, 0xA12, 0xA29, 0xA31, 0xA34, 0xA37, 0xA3A, 0xA3B, 0xA3D, 0xA43, 0xA44, 0xA45, 0xA46, 0xA49, 0xA4A, 0xA4E, 0xA4F,
+                    0xA50, 0xA52, 0xA53, 0xA54, 0xA55, 0xA56, 0xA57, 0xA58, 0xA5D, 0xA5F, 0xA60, 0xA61, 0xA62, 0xA63, 0xA64, 0xA65, 0xA77, 0xA78, 0xA79, 0xA7A, 0xA7B, 0xA7C, 0xA7D,
+                    0xA7E, 0xA7F,
+                ],
+            ),
+            (
+                Script::Tamil,
+                0xB80,
+                &[
+                    0xB80, 0xB81, 0xB84, 0xB8B, 0xB8C, 0xB8D, 0xB91, 0xB96, 0xB97, 0xB98, 0xB9B, 0xB9D, 0xBA0, 0xBA1, 0xBA2, 0xBA5, 0xBA6, 0xBA7, 0xBAB, 0xBAC, 0xBAD, 0xBBA, 0xBBB,
+                    0xBBC, 0xBBD, 0xBC3, 0xBC4, 0xBC5, 0xBC9, 0xBCE, 0xBCF, 0xBD1, 0xBD2, 0xBD3, 0xBD4, 0xBD5, 0xBD6, 0xBD8, 0xBD9, 0xBDA, 0xBDB, 0xBDC, 0xBDD, 0xBDE, 0xBDF, 0xBE0,
+                    0xBE1, 0xBE2, 0xBE3, 0xBE4, 0xBE5, 0xBFB, 0xBFC, 0xBFD, 0xBFE, 0xBFF,
+                ],
+            ),
+            (
+                Script::Telugu,
+                0xC00,
+                &[
+                    0xC0D, 0xC11, 0xC29, 0xC3A, 0xC3B, 0xC45, 0xC49, 0xC4E, 0xC4F, 0xC50, 0xC51, 0xC52, 0xC53, 0xC54, 0xC57, 0xC5B, 0xC5C, 0xC5E, 0xC5F, 0xC64, 0xC65, 0xC70, 0xC71,
+                    0xC72, 0xC73, 0xC74, 0xC75, 0xC76,
+                ],
+            ),
+            (
+                Script::Kannada,
+                0xC80,
+                &[
+                    0xC8D, 0xC91, 0xCA9, 0xCB4, 0xCBA, 0xCBB, 0xCC5, 0xCC9, 0xCCE, 0xCCF, 0xCD0, 0xCD1, 0xCD2, 0xCD3, 0xCD4, 0xCD7, 0xCD8, 0xCD9, 0xCDA, 0xCDB, 0xCDC, 0xCDF, 0xCE4,
+                    0xCE5, 0xCF0, 0xCF4, 0xCF5, 0xCF6, 0xCF7, 0xCF8, 0xCF9, 0xCFA, 0xCFB, 0xCFC, 0xCFD, 0xCFE, 0xCFF,
+                ],
+            ),
+            (Script::Malayalam, 0xD00, &[0xD0D, 0xD11, 0xD45, 0xD49, 0xD50, 0xD51, 0xD52, 0xD53, 0xD64, 0xD65]),
+        ];
+        let letters: std::vec::Vec<char> = ('a'..='z').chain('A'..='Z').collect();
+        for &(script, start, unassigned) in SCRIPTS {
+            // Malayalam's U+0D3C is assigned, but as the circular virama,
+            // not a nukta: no rule may make it.
+            let never: &[u32] = if script == Script::Malayalam { &[0xD3C] } else { &[] };
+            // Every one or two letters, and every spelling of the tables
+            // (the three-letter ones: chh, shh, ksh, RRi).
+            let mut spellings = std::vec::Vec::new();
+            for &a in &letters {
+                spellings.push(std::format!("{a}"));
+                for &b in &letters {
+                    spellings.push(std::format!("{a}{b}"));
+                }
+            }
+            let tables = VOWELS.iter().map(|v| v.0).chain(CONSONANTS.iter().map(|c| c.0)).chain(MARKS.iter().map(|m| m.0)).chain(script.own().iter().map(|o| o.0));
+            spellings.extend(tables.map(std::string::String::from));
+            for spelling in &spellings {
+                for latin in [spelling.clone(), std::format!("k{spelling}"), std::format!("ka{spelling}")] {
+                    for c in written(script, &latin).chars().filter(|c| !c.is_ascii_alphabetic()) {
+                        let c = u32::from(c);
+                        assert!((start..start + 0x80).contains(&c), "{script:?} {latin}: U+{c:04X} is not in its block");
+                        assert!(!unassigned.contains(&c) && !never.contains(&c), "{script:?} {latin}: U+{c:04X} is no letter");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_new_indic_methods_are_named_and_end_a_sentence_as_written() {
+        for (name, method, full_stop) in [
+            (&b"bengali"[..], Method::Bengali, "।"),
+            (b"bangla", Method::Bengali, "।"),
+            (b"punjabi", Method::Gurmukhi, "।"),
+            (b"gurmukhi", Method::Gurmukhi, "।"),
+            (b"tamil", Method::Tamil, "."),
+            (b"telugu", Method::Telugu, "."),
+            (b"kannada", Method::Kannada, "."),
+            (b"malayalam", Method::Malayalam, "."),
+        ] {
+            assert_eq!(Method::from_name(name), Some(method));
+            assert_eq!(Method::from_name(method.name().as_bytes()), Some(method));
+            assert!(method.is_indic());
+            let mut ime = Ime::new(method);
+            for c in "ka".chars() {
+                assert_eq!(ime.key(Key::Char(c)), Outcome::Shown);
+            }
+            assert_eq!(ime.candidate_count(), 0, "{method:?}: no candidates");
+            assert!(!ime.preview().is_empty());
+            assert_eq!(ime.key(Key::Char('.')), Outcome::Commit { composing: false });
+            let committed = core::str::from_utf8(ime.committed()).unwrap();
+            assert!(committed.ends_with(full_stop) && committed.chars().count() == 2, "{method:?}: {committed}");
+        }
+        assert!(!Method::Pinyin.is_indic() && !Method::Hangul.is_indic() && !Method::Kana.is_indic());
+    }
+
+    /// Tamil's longest commit: f is two letters (ஃப) for one typed, and
+    /// a virama after each; what fits is committed whole, the space after.
+    #[test]
+    fn a_tamil_commit_too_long_is_cut_between_letters() {
+        let mut ime = Ime::new(Method::Tamil);
+        for _ in 0..LETTERS_MAX {
+            ime.key(Key::Char('f'));
+        }
+        assert_eq!(ime.key(Key::Char(' ')), Outcome::Commit { composing: false });
+        let committed = core::str::from_utf8(ime.committed()).unwrap();
+        assert!(committed.len() <= COMMIT_MAX && committed.ends_with(' '));
+        let text = committed.strip_suffix(' ').unwrap();
+        assert!(text.starts_with("ஃப்ஃப்") && text.ends_with("ப்"), "{committed}");
+        assert!(!text.contains("்்"), "{committed}");
+    }
+
     fn guj(latin: &str) -> std::string::String {
         let mut out = [0u8; COMMIT_MAX];
         let n = gujarati(latin, &mut out);
@@ -1648,9 +2262,38 @@ mod tests {
         let alone = Methods::from_names(none).unwrap();
         assert_eq!((alone.all(), alone.current(), alone.several()), (&[Method::Pinyin][..], Method::Pinyin, false));
         assert_eq!(Methods::from_names([&b"pinyin"[..], b"klingon", b"kana"]), Err(&b"klingon"[..]));
-        let every = Methods::from_names([&b"pinyin"[..], b"hindi", b"hangul", b"kana", b"devanagari", b"gujarati"]).unwrap();
+        let every = Methods::from_names([
+            &b"pinyin"[..],
+            b"hindi",
+            b"hangul",
+            b"kana",
+            b"devanagari",
+            b"gujarati",
+            b"bangla",
+            b"punjabi",
+            b"tamil",
+            b"telugu",
+            b"kannada",
+            b"malayalam",
+        ])
+        .unwrap();
         assert_eq!(every.all().len(), METHODS_MAX);
-        assert_eq!(every.all(), &[Method::Pinyin, Method::Devanagari, Method::Hangul, Method::Kana, Method::Gujarati]);
+        assert_eq!(
+            every.all(),
+            &[
+                Method::Pinyin,
+                Method::Devanagari,
+                Method::Hangul,
+                Method::Kana,
+                Method::Gujarati,
+                Method::Bengali,
+                Method::Gurmukhi,
+                Method::Tamil,
+                Method::Telugu,
+                Method::Kannada,
+                Method::Malayalam
+            ]
+        );
     }
 
     #[test]
@@ -1742,6 +2385,51 @@ mod tests {
         let _ = typed(&mut ime, "hon");
         assert_eq!(ime.key(Key::Char('1')), Outcome::Commit { composing: false });
         assert_eq!(ime.committed(), "本".as_bytes());
+    }
+
+    /// k234-ime-2: a composition whose whole reading is no word offers
+    /// the words of its longest first part, standing for that part's
+    /// letters; the rest stays composed, so a phrase converts a word at a
+    /// time.
+    #[test]
+    fn kana_converts_a_phrase_a_word_at_a_time() {
+        let mut ime = Ime::new(Method::Kana);
+        let _ = typed(&mut ime, "watashiha");
+        let mut out = [EMPTY; CANDIDATES_MAX];
+        let shown: Vec<(&str, usize)> = ime.shown(&mut out).iter().map(|c| (c.text, c.letters)).collect();
+        assert_eq!(shown, [("私", 7)]);
+        assert_eq!(ime.key(Key::Char('1')), Outcome::Commit { composing: true });
+        assert_eq!(ime.committed(), "私".as_bytes());
+        assert_eq!(ime.composition(), "ha");
+        assert_eq!(ime.key(Key::Char(' ')), Outcome::Commit { composing: false });
+        assert_eq!(ime.committed(), "は".as_bytes());
+        // Two words in a row: 日本 then 人 (the longest first part with
+        // a word is "nihon"; "nihonjinno" as a whole is none).
+        let _ = typed(&mut ime, "nihonnohito");
+        let shown: Vec<&str> = ime.shown(&mut out).iter().map(|c| c.text).collect();
+        assert_eq!(shown, ["日本"]);
+        assert_eq!(ime.key(Key::Char('1')), Outcome::Commit { composing: true });
+        assert_eq!(ime.composition(), "nohito");
+        // Only where a kana ends: "kan|a" is not かな's first part, and
+        // "kit|te" would leave a Latin t: no candidates for either.
+        for letters in ["kanaxa", "kitte"] {
+            let mut ime = Ime::new(Method::Kana);
+            let _ = typed(&mut ime, letters);
+            for c in ime.shown(&mut out) {
+                let mut first = [0u8; COMMIT_MAX];
+                let n = crate::kana::kana(&letters[..c.letters], true, false, &mut first);
+                assert!(!first[..n].is_ascii(), "{letters}: {} for {:?}", c.text, &letters[..c.letters]);
+                assert!(!first[..n].iter().any(u8::is_ascii_alphabetic), "{letters}: {} for {:?}", c.text, &letters[..c.letters]);
+            }
+        }
+        let mut ime = Ime::new(Method::Kana);
+        let _ = typed(&mut ime, "kana");
+        assert!(ime.shown(&mut out).iter().all(|c| c.letters != 3), "かん is no first part of かな");
+        assert_eq!(ime.key(Key::Escape), Outcome::Closed);
+        // A whole word still offers only itself (ime-6's lists unchanged).
+        let _ = typed(&mut ime, "nihon");
+        let shown: Vec<&str> = ime.shown(&mut out).iter().map(|c| c.text).collect();
+        assert_eq!(shown, ["日本"]);
     }
 
     #[test]

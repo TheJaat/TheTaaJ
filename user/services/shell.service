@@ -24,6 +24,11 @@ uses registry.give
 # given it), and useradd, passwd and userdel keep each user's slot on
 # files.slots.
 uses files.unlock files.slots
+# Programs' own 3D contexts on the host's GPU (K229, k229-virgl-1): the
+# GPU driver's "gpu3d", given on to a program whose manifest uses it
+# (virglcheck, glspin). Not in a user's session's names yet (login.rs's
+# USER_NAMES, logind's REMOTE_NAMES): that is the user's to decide.
+uses gpu3d
 # The display's session door (K279, k279-door-1): the log-in registers
 # each user's session there. Never passed on: an administrator's session
 # (Grant::Shell) is given every name but this one.

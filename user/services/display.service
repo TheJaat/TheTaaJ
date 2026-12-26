@@ -30,7 +30,10 @@ grant chooser.out send
 # given (never a user's or an administrator's session, nor a program by
 # default). SESSION on "windows" is refused.
 grant windows.sessions.in receive
-uses settings.change power.watch
+# And /system (K275, k275-menu-1): the panel menu's entries, each
+# package's /system/apps/NAME.entry - read only, as the packages service
+# shows every program; only the entries are read.
+uses settings.change power.watch packages
 serves display screen send delegable
 serves windows windows.out send
 serves windows.sessions windows.sessions.out send

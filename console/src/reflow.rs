@@ -20,13 +20,34 @@
 //! `place` - any other point the terminal holds, such as a selection's
 //! ends.
 
-use crate::{get16, put_row, row_bytes, units_of, Grid, History, BLANK, HISTORY_BYTES, HISTORY_LINES, MARKED, MARK_ENTRIES, MAX_COLUMNS, MAX_ROWS, WIDE};
+use crate::{cell_units, entry_marks, get16, put_row, row_bytes, Grid, History, BLANK, HISTORY_BYTES, HISTORY_LINES, MARKED, MARKS_EACH, MARK_ENTRIES, MAX_COLUMNS, MAX_ROWS, REPLACEMENT, WIDE};
 /// How many cells the scratch space holds: the alternate screen's copy
 /// of the main one, flattened.
 const SCRATCH: usize = MAX_COLUMNS * MAX_ROWS;
 /// In the scratch's cells, while the screen is being wrapped again: a
 /// logical line ends here. Not a character, WIDE or a marked cell.
 const END: u32 = 0x7FFF_FFFE;
+
+/// The words a marked cell of a history line takes at the scratch's end
+/// while the line is wrapped again (k270-more-2): its base, its first two
+/// marks, its third. The cell itself holds MARKED and its place there
+/// (`scratch_mark`), so a line's cells and its marks share the scratch.
+const MARK_WORDS: usize = 3;
+const _: () = assert!(MARKS_EACH == 3);
+
+/// A marked cell of a line in the scratch (`History::copy_line`): its
+/// base and marks, read from the scratch's end. A place past it (never,
+/// for what `copy_line` wrote) is U+FFFD with none.
+pub(crate) fn scratch_mark(scratch: &[u32], v: u32) -> (u32, [u16; MARKS_EACH]) {
+    let k = (v & !MARKED) as usize;
+    match scratch.len().checked_sub(MARK_WORDS * (k + 1)) {
+        Some(at) => {
+            let w = &scratch[at..at + MARK_WORDS];
+            (w[0], [w[1] as u16, (w[1] >> 16) as u16, w[2] as u16])
+        }
+        None => (REPLACEMENT, [0; MARKS_EACH]),
+    }
+}
 
 /// A point in the text that a re-wrap keeps (term-19, `Grid::spot`): its
 /// logical line counted from the cursor's (negative above it), and the
@@ -86,16 +107,94 @@ fn count_rows(cells: impl FnMut(usize) -> u32, len: usize, width: usize) -> usiz
 /// UTF-16 unit since k270-bmp-1, `units_of`). `lead`: the line's
 /// first row keeps a change at its first cell (the line went on from a
 /// row since dropped).
+///
+/// `cells` is the whole scratch: a marked cell's marks are at its end
+/// (`scratch_mark`, k270-more-2) and cost their units.
 fn layout(cells: &[u32], looks: &[u32], len: usize, width: usize, lead: bool) -> (usize, usize) {
+    let resolve = |v: u32| scratch_mark(cells, v);
     let (mut rows, mut bytes) = (0, 0);
     rows_of(|k| cells[k], len, width, |from, to, _| {
         let at_first = if from == 0 { usize::from(lead && to > 0) } else { usize::from(from < to && looks[from] != looks[from - 1]) };
         let changes = at_first + (from + 1..to).filter(|&k| looks[k] != looks[k - 1]).count();
-        let units = (from..to).map(|k| units_of(cells[k])).sum();
+        let units = (from..to).map(|k| cell_units(cells[k], &resolve)).sum();
         rows += 1;
         bytes += row_bytes(to - from, units, changes);
     });
     (rows, bytes)
+}
+
+/// A row being cut from a line of the terminal's own history as the kept
+/// history takes it back (k270-more-2, `Grid::refill`): its cells'
+/// characters (a marked one's base), looks and marks.
+#[cfg(any(test, feature = "deep"))]
+struct RowCut {
+    chars: [u32; MAX_COLUMNS + 1],
+    looks: [u32; MAX_COLUMNS + 1],
+    marks: [[u16; MARKS_EACH]; MAX_COLUMNS + 1],
+    n: usize,
+}
+
+#[cfg(any(test, feature = "deep"))]
+impl RowCut {
+    /// Cell `k`, as `put_row` takes it: MARKED and `k` for a marked one,
+    /// whose base and marks `resolve` reads back.
+    fn cell(&self, k: usize) -> (u32, u32) {
+        (if self.marks[k][0] != 0 { MARKED | k as u32 } else { self.chars[k] }, self.looks[k])
+    }
+
+    fn resolve(&self, v: u32) -> (u32, [u16; MARKS_EACH]) {
+        let k = ((v & !MARKED) as usize).min(MAX_COLUMNS);
+        (self.chars[k], self.marks[k])
+    }
+
+    /// The bytes `put` writes.
+    fn bytes(&self, lead: Option<u32>) -> usize {
+        let resolve = |v| self.resolve(v);
+        let (units, changes) = crate::row_counts(self.n, &|k| self.cell(k), lead, &resolve);
+        row_bytes(self.n, units, changes)
+    }
+
+    fn put(&self, ring: &mut [u8; HISTORY_BYTES], at: usize, lead: Option<u32>, more: bool) -> usize {
+        let resolve = |v| self.resolve(v);
+        put_row(ring, at, self.n, |k| self.cell(k), lead, more, &resolve)
+    }
+}
+
+/// Line `index` of the terminal's own history cut into rows of `width`,
+/// each to `row` with the look it goes on from (the last of the row
+/// before; none for the first) and whether it goes on - as `rows_of`
+/// cuts: a wide character (a head, then WIDE) never parts, a row holds
+/// one cell at least. Its cells are read once, in order, a row at a
+/// time; a head is moved to the next row when its tail comes and the
+/// two would cross the edge.
+#[cfg(any(test, feature = "deep"))]
+fn cut_line(deep: &crate::Deep, index: usize, width: usize, row: &mut dyn FnMut(&RowCut, Option<u32>, bool)) {
+    let mut cut = RowCut { chars: [BLANK; MAX_COLUMNS + 1], looks: [0; MAX_COLUMNS + 1], marks: [[0; MARKS_EACH]; MAX_COLUMNS + 1], n: 0 };
+    let mut lead = None;
+    let width = width.clamp(1, MAX_COLUMNS);
+    let open = deep.newest().is_some_and(|(newest, _, open)| newest == index && open);
+    deep.line_cells(index, |(c, look), marks| {
+        let n = cut.n;
+        if c == WIDE && n > 0 && cut.chars[n - 1] != WIDE {
+            // The head before it, at column n - 1: to the next row with
+            // it if the two cross the edge.
+            if n + 1 > width && n > 1 {
+                cut.n = n - 1;
+                row(&cut, lead, true);
+                lead = Some(cut.looks[n - 2]);
+                (cut.chars[0], cut.looks[0], cut.marks[0]) = (cut.chars[n - 1], cut.looks[n - 1], cut.marks[n - 1]);
+                cut.n = 1;
+            }
+        } else if n + 1 > width && n > 0 {
+            row(&cut, lead, true);
+            lead = Some(cut.looks[n - 1]);
+            cut.n = 0;
+        }
+        let k = cut.n.min(MAX_COLUMNS);
+        (cut.chars[k], cut.looks[k], cut.marks[k]) = (c, look, marks);
+        cut.n = k + 1;
+    });
+    row(&cut, lead, open);
 }
 
 impl History {
@@ -105,7 +204,7 @@ impl History {
         (self.first as usize + i) % HISTORY_LINES
     }
 
-    fn row_start(&self, i: usize) -> usize {
+    pub(crate) fn row_start(&self, i: usize) -> usize {
         self.starts[self.slot(i)] as usize % HISTORY_BYTES
     }
 
@@ -124,7 +223,7 @@ impl History {
 
     /// The bytes the history's rows `first..first + rows` take, as their
     /// headers say.
-    fn bytes_of(&self, first: usize, rows: usize) -> usize {
+    pub(crate) fn bytes_of(&self, first: usize, rows: usize) -> usize {
         (first..first + rows).map(|i| {
             let (n, units, changes, _) = self.shape_at(self.row_start(i));
             row_bytes(n, units, changes)
@@ -152,6 +251,26 @@ impl History {
             }
         }
         (rows, cells)
+    }
+
+    /// Whether every logical line's rows and bytes are what a re-wrap at
+    /// `width` would make of them (k270-more-2's tests: lines written
+    /// back by `Grid::refill` as `write_line` would write them - else
+    /// the next re-wrap finds a line that grows and shrinks, and moves
+    /// the kept history away).
+    #[cfg(test)]
+    pub(crate) fn wrapped_at(&self, width: usize) -> bool {
+        let (mut scratch, mut attrs) = (std::vec![0u32; SCRATCH], std::vec![0u32; SCRATCH]);
+        let mut first = 0;
+        while first < self.len() {
+            let (r, c) = self.line_at(first);
+            let Some(lead) = self.copy_line(first, c, &mut scratch, &mut attrs, true) else { return false };
+            if layout(&scratch, &attrs, c, width, lead) != (r, self.bytes_of(first, r)) {
+                return false;
+            }
+            first += r;
+        }
+        true
     }
 
     /// The newest row marked as going on (into the screen): no longer.
@@ -196,17 +315,32 @@ impl History {
         // Pass 1: each logical line's rows and bytes, old and new.
         let (mut new_bytes, mut new_rows) = (0usize, 0usize);
         let (mut grows, mut shrinks) = (false, false);
+        // A line whose rows are as many, and as long in bytes, but cut
+        // elsewhere (k270-more-2: 47 cells at 33 columns, 33 and 14, are
+        // two rows at 40 too, 40 and 7). Before, a history whose every
+        // line kept its count of rows was left as it was - rows of 33
+        // going on at 40.
+        let mut moves = false;
         let mut first = 0;
         while first < rows {
             let (r, c) = self.line_at(first);
             if c > SCRATCH {
                 return false;
             }
-            let lead = self.copy_line(first, c, scratch, scratch_attrs);
+            // A line whose cells and marks do not fit the scratch
+            // together (k270-more-2): as one too long for it.
+            let Some(lead) = self.copy_line(first, c, scratch, scratch_attrs, true) else { return false };
             let (n, bytes) = layout(scratch, scratch_attrs, c, width, lead);
             let old = self.bytes_of(first, r);
             grows |= n > r || bytes > old;
             shrinks |= n < r || bytes < old;
+            if n == r && r > 1 && !moves {
+                let mut j = 0;
+                rows_of(|k| scratch[k], c, width, |from, to, _| {
+                    moves |= self.row_header(first + j).0 != to - from;
+                    j += 1;
+                });
+            }
             new_bytes += bytes;
             new_rows += n;
             first += r;
@@ -214,7 +348,7 @@ impl History {
         if grows && shrinks {
             return false;
         }
-        if !grows && !shrinks {
+        if !grows && !shrinks && !moves {
             // The same rows: nothing to move. Only the oldest dropped if
             // need be - never needed, as nothing grew.
             return true;
@@ -224,7 +358,8 @@ impl History {
         let (mut kept_first, mut kept_new_bytes, mut kept_new_rows) = (0, new_bytes, new_rows);
         while kept_new_rows > HISTORY_LINES || kept_new_bytes + 1 > HISTORY_BYTES {
             let (r, c) = self.line_at(kept_first);
-            let lead = self.copy_line(kept_first, c, scratch, scratch_attrs);
+            // Copied in pass 1 already: it fits.
+            let lead = self.copy_line(kept_first, c, scratch, scratch_attrs, true).unwrap_or(false);
             let (n, bytes) = layout(scratch, scratch_attrs, c, width, lead);
             kept_new_bytes -= bytes;
             kept_new_rows -= n;
@@ -246,7 +381,7 @@ impl History {
             while first < rows {
                 let (r, c) = self.line_at(first);
                 let goes_on = self.row_header(first + r - 1).1;
-                let lead = self.copy_line(first, c, scratch, scratch_attrs);
+                let lead = self.copy_line(first, c, scratch, scratch_attrs, true).unwrap_or(false);
                 self.write_line(&mut word, &mut row, c, width, goes_on, lead, scratch, scratch_attrs);
                 first += r;
             }
@@ -266,7 +401,7 @@ impl History {
                 }
                 let (r, c) = self.line_at(first);
                 let goes_on = self.row_header(first + r - 1).1;
-                let lead = self.copy_line(first, c, scratch, scratch_attrs);
+                let lead = self.copy_line(first, c, scratch, scratch_attrs, true).unwrap_or(false);
                 let (n, bytes) = layout(scratch, scratch_attrs, c, width, lead);
                 let (mut word, mut row) = (word_end - bytes, row_end - n);
                 (word_end, row_end) = (word, row);
@@ -284,20 +419,40 @@ impl History {
     /// Each row read whole, in order (`row_into`), not a cell at a time:
     /// a re-wrap copies every line twice or more, and a full history is
     /// 20,000 rows since k270-budget-1.
-    fn copy_line(&self, first: usize, c: usize, scratch: &mut [u32], scratch_attrs: &mut [u32]) -> bool {
+    ///
+    /// With `marks` (k270-more-2), a marked cell is MARKED and its place
+    /// at the scratch's end, where its base and marks go (`scratch_mark`):
+    /// None if they would reach the line's cells. Without, its base alone
+    /// (never None).
+    fn copy_line(&self, first: usize, c: usize, scratch: &mut [u32], scratch_attrs: &mut [u32], marks: bool) -> Option<bool> {
         let (mut k, mut row) = (0, first);
+        let mut marked = 0;
+        let mut fits = true;
+        let total = scratch.len();
         while k < c && row < self.len() {
             let start = self.row_start(row);
             let n = self.shape_at(start).0.min(c - k);
-            self.row_into(start, |column, (ch, look)| {
-                if column < n {
-                    (scratch[k + column], scratch_attrs[k + column]) = (ch, look);
+            self.row_into(start, |column, (ch, look), m| {
+                if column >= n {
+                    return;
                 }
+                let mut v = ch;
+                if marks && m[0] != 0 {
+                    match total.checked_sub(MARK_WORDS * (marked + 1)).filter(|&at| at >= c) {
+                        Some(at) => {
+                            scratch[at..at + MARK_WORDS].copy_from_slice(&[ch, u32::from(m[0]) | u32::from(m[1]) << 16, u32::from(m[2])]);
+                            v = MARKED | marked as u32;
+                            marked += 1;
+                        }
+                        None => fits = false,
+                    }
+                }
+                (scratch[k + column], scratch_attrs[k + column]) = (v, look);
             });
             k += n;
             row += 1;
         }
-        self.row_leads(first)
+        fits.then(|| self.row_leads(first))
     }
 
     /// The `c` cells in the scratch written as rows of `width`, from word
@@ -308,6 +463,7 @@ impl History {
     #[allow(clippy::too_many_arguments)]
     fn write_line(&mut self, word: &mut usize, row: &mut usize, c: usize, width: usize, goes_on: bool, lead: bool, scratch: &[u32], scratch_attrs: &[u32]) {
         let (bytes, starts, first) = (&mut self.bytes, &mut self.starts, self.first as usize);
+        let resolve = |v: u32| scratch_mark(scratch, v);
         rows_of(|k| scratch[k], c, width, |from, to, more| {
             let more = more || (to >= c && goes_on);
             let start = *word % HISTORY_BYTES;
@@ -322,7 +478,7 @@ impl History {
             } else {
                 None
             };
-            *word += put_row(bytes, start, to - from, |k| (scratch[from + k], scratch_attrs[from + k]), before, more);
+            *word += put_row(bytes, start, to - from, |k| (scratch[from + k], scratch_attrs[from + k]), before, more, &resolve);
             *row += 1;
         });
     }
@@ -348,7 +504,7 @@ impl Grid {
     /// width (`Deep::set_width`: counted, not copied).
     pub(crate) fn reflow(&mut self, columns: usize, rows: usize) {
         self.hand_over_open_line();
-        let mut spill = Grid::spill_to(self.deep, &self.direct, &self.links);
+        let mut spill = Grid::spill_to(self.deep, &self.direct, &self.links, true);
         let (history, scratch, scratch_attrs) = (&mut self.history, self.main_cells.as_flattened_mut(), self.main_attrs.as_flattened_mut());
         if !history.rewrap(columns, scratch, scratch_attrs, &mut spill) {
             for i in 0..history.len() {
@@ -362,6 +518,67 @@ impl Grid {
             deep.set_width(columns);
         }
         self.reflow_screen(columns, rows);
+        #[cfg(any(test, feature = "deep"))]
+        self.refill(columns);
+    }
+
+    /// The kept history filled again from the terminal's own after a
+    /// re-wrap (k270-more-2): while the newest line there fits whole
+    /// before the kept history's oldest row - in its bytes, with one to
+    /// spare, and its rows - it is cut at `width` and written there, and
+    /// leaves the terminal's history. After a widening the kept history
+    /// has room again (its lines take fewer rows), and what is kept
+    /// through a crash is as much as it can be, not what was left after
+    /// the narrowest width. A line that goes on into the kept history
+    /// (one longer than it) stays where it is.
+    #[cfg(any(test, feature = "deep"))]
+    fn refill(&mut self, width: usize) {
+        let Some(deep) = Grid::deep_mut(self.deep) else { return };
+        let width = width.max(1);
+        let h = &mut self.history;
+        let mut taken = false;
+        while let Some((index, cells, open)) = deep.newest() {
+            if open {
+                break;
+            }
+            let oldest = if h.len() > 0 { h.row_start(0) } else { h.end as usize % HISTORY_BYTES };
+            let used = if h.len() > 0 { (h.end as usize % HISTORY_BYTES + HISTORY_BYTES - oldest) % HISTORY_BYTES } else { 0 };
+            // Its least: a byte a cell and a header a row. A line past
+            // that is not cut to find out.
+            if used + cells + 8 * cells.div_ceil(width).max(1) + 1 > HISTORY_BYTES {
+                break;
+            }
+            let (mut rows, mut bytes) = (0, 0);
+            cut_line(deep, index, width, &mut |row, lead, _| {
+                rows += 1;
+                bytes += row.bytes(lead);
+            });
+            if h.len() + rows > HISTORY_LINES || used + bytes + 1 > HISTORY_BYTES {
+                break;
+            }
+            let first = (h.first as usize % HISTORY_LINES + HISTORY_LINES - rows) % HISTORY_LINES;
+            let mut at = (oldest + HISTORY_BYTES - bytes) % HISTORY_BYTES;
+            let mut i = 0;
+            cut_line(deep, index, width, &mut |row, lead, more| {
+                h.starts[(first + i) % HISTORY_LINES] = at as u32;
+                at = (at + row.put(&mut h.bytes, at, lead, more)) % HISTORY_BYTES;
+                i += 1;
+            });
+            debug_assert_eq!((at, i), (oldest, rows));
+            if h.len() == 0 {
+                h.end = oldest as u32;
+            }
+            h.first = first as u32;
+            h.count = (h.len() + rows) as u32;
+            deep.pop_newest();
+            taken = true;
+        }
+        // Rows its cap hid (`Deep::row_cap`) may fit now that its newest
+        // lines are gone: read again - only then (a second cut of every
+        // line, for CJK about as long as the first).
+        if taken && deep.hides() {
+            deep.recut();
+        }
     }
 
     /// The kept history's oldest rows, while they go on the terminal's
@@ -378,7 +595,7 @@ impl Grid {
             while self.history.len() > 0 {
                 let start = self.history.row_start(0);
                 let more = self.history.shape_at(start).3;
-                deep.take(&self.history.bytes, start, |look| crate::settled(look, direct, links));
+                deep.take(&self.history.bytes, start, |look| crate::settled(look, direct, links), true);
                 self.history.drop_oldest();
                 if !more {
                     break;
@@ -415,10 +632,16 @@ impl Grid {
             let (_, c) = self.history.line_at(first);
             if c + screen_cells <= SCRATCH {
                 let (history, scratch, scratch_attrs) = self.scratch();
-                history.copy_line(first, c, scratch, scratch_attrs);
-                n = c;
+                // Its marks with it (k270-more-2), each given an entry of
+                // the grid's own as it comes onto the screen; if they do
+                // not fit the scratch beside it, its bases alone.
+                if history.copy_line(first, c, scratch, scratch_attrs, true).is_none() {
+                    history.copy_line(first, c, scratch, scratch_attrs, false);
+                }
                 let start = history.row_start(first);
                 (history.count, history.end) = (first as u32, start as u32);
+                self.marks_to_entries(c);
+                n = c;
             } else {
                 self.end_history_line();
             }
@@ -517,6 +740,40 @@ impl Grid {
         self.row = cursor_at.1.saturating_sub(shift).min(rows - 1);
     }
 
+    /// The first `c` cells of the scratch, a history line copied there
+    /// with its marks (`copy_line`): each marked one given an entry of
+    /// `marks` - those no cell on the screen holds freed first, once (the
+    /// screen is still where it was: none of its entries is lost). An
+    /// entry a cell takes here is held by the scratch alone until the
+    /// cell is placed, so nothing frees entries again meanwhile
+    /// (`free_entry` would: `collect` does not see the scratch). With no
+    /// entry free, the cell keeps its base alone, as before k270-more-2.
+    fn marks_to_entries(&mut self, c: usize) {
+        let scratch = self.main_cells.as_flattened();
+        if !scratch[..c].iter().any(|&v| v & MARKED != 0 && v != WIDE) {
+            return;
+        }
+        self.collect();
+        let mut next = self.next_entry as usize % MARK_ENTRIES;
+        for k in 0..c {
+            let v = self.main_cells.as_flattened()[k];
+            if v & MARKED == 0 || v == WIDE {
+                continue;
+            }
+            let (base, marks) = scratch_mark(self.main_cells.as_flattened(), v);
+            let free = (0..MARK_ENTRIES).map(|d| (next + d) % MARK_ENTRIES).find(|&e| self.marks[e][0] == 0);
+            self.main_cells.as_flattened_mut()[k] = match free {
+                Some(entry) => {
+                    self.marks[entry] = [base, u32::from(marks[0]), u32::from(marks[1]), u32::from(marks[2])];
+                    next = (entry + 1) % MARK_ENTRIES;
+                    MARKED | entry as u32
+                }
+                None => base,
+            };
+        }
+        self.next_entry = next as u32;
+    }
+
     /// Row `row` of the re-wrapped text, the scratch's cells `from..to`:
     /// into the history above `shift`, onto the screen below it, dropped
     /// past the screen's bottom.
@@ -525,11 +782,13 @@ impl Grid {
     #[allow(clippy::too_many_arguments)]
     fn place_row(&mut self, row: usize, shift: usize, rows: usize, from: usize, to: usize, more: bool, keep: usize) {
         if row < shift {
+            // Its marks kept (k270-more-2), read through the entries the
+            // screen's cells name; freed below.
             let marks = &self.marks;
-            let base = |v: u32| if v & MARKED != 0 && v != WIDE { marks[((v & !MARKED) as usize) % MARK_ENTRIES][0] } else { v };
+            let resolve = |v: u32| entry_marks(marks, v);
             let (cells, attrs) = (self.main_cells.as_flattened(), self.main_attrs.as_flattened());
-            let spill = Grid::spill_to(self.deep, &self.direct, &self.links);
-            self.history.push_spilling(keep.max(to - from), |k| if from + k < to { (base(cells[from + k]), attrs[from + k]) } else { (BLANK, 0) }, spill);
+            let spill = Grid::spill_to(self.deep, &self.direct, &self.links, true);
+            self.history.push_spilling(keep.max(to - from), |k| if from + k < to { (cells[from + k], attrs[from + k]) } else { (BLANK, 0) }, spill, &resolve);
             if more {
                 self.history.mark_newest();
             }
@@ -1019,9 +1278,15 @@ mod deep_cost {
             std::println!("{name}: read {:?} for {} lines ({sum:x})", started.elapsed(), g.lines());
             // A search that finds nothing: one pass over it all (term's
             // match count, `Grid::count`, as each key of a search is typed).
-            let started = std::time::Instant::now();
-            let count = g.count(&['q', 'z'], None, 999);
-            std::println!("{name}: a search finding nothing {:?} ({} found)", started.elapsed(), count.total);
+            // k270-more-2: also needles whose first character is
+            // everywhere (a byte filter on the first character alone
+            // would not help), and one whose first two are.
+            let first = line.chars().next().unwrap_or('x');
+            for needle in [std::vec!['q', 'z'], std::vec![first, 'q'], std::vec![first, first, 'q']] {
+                let started = std::time::Instant::now();
+                let count = g.count(&needle, None, 999);
+                std::println!("{name}: a search for {:?} finding nothing {:?} ({} found)", needle.iter().collect::<std::string::String>(), started.elapsed(), count.total);
+            }
         }
     }
 }

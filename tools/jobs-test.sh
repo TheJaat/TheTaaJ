@@ -7,7 +7,13 @@
 # (its trap run), jobs ending during their wait (no wake-up lost), a
 # signal between wait's look and its wait (jobs-gap.sh), the
 # EXIT trap, and no process left behind (/proc). And the keyboard's
-# shell's TERM: taaj (term-taaj-1).
+# shell's TERM: taaj (term-taaj-1). Then, at the keyboard's
+# shell, `stty tostop` (K45's SIGTTOU, k45-k253-1): a background `cat` (a
+# program of TheTaaJ's own library) and a background `sh -c 'echo ...'`
+# (C, libc) each stopped by SIGTTOU at their first write, listed
+# `stopped (wants output)`, and their output shown only after `fg`; and
+# (k45-2) `forever for 100 | cat pipef &`, stopped whole, and sh's own
+# child `cat`, stopped with sh, both shown only after their `fg`.
 #
 #   usage: jobs-test.sh ARCH IMAGE DISK LOG
 #
@@ -48,11 +54,40 @@ put forever "$FOREVER"
 "$TFSTOOL" mkdir "$DISK" t > /dev/null || fail "cannot make t on the disk"
 put t/jobs.sh "$HERE/jobs-script.sh"
 put t/gap.sh "$HERE/jobs-gap.sh"
+printf 'ttouword\n' > "$DISK.ttouf"
+put t/ttouf "$DISK.ttouf"
+# k45-2: a pipeline's and a grandchild's output - words not in the lines
+# typed, so that the typing's echo is never taken for them.
+printf 'ttoupiped\n' > "$DISK.pipef"
+put t/pipef "$DISK.pipef"
+printf 'ttougrand\n' > "$DISK.gcf"
+put t/gcf "$DISK.gcf"
 
 steps="$(keys 'cd t') ret ~ $(keys 'with programs sh jobs.sh') ret see~~:jobs:,waiting,for,an,INT ~ ctrl-c"
 steps="$steps see~~:jobs:,done"
 # The shell's own TERM (term-taaj-1): TheTaaJ's terminal's entry, taaj.
 steps="$steps ~ $(keys 'echo the shell TERM is $TERM') ret ~"
+# K45's SIGTTOU (k45-k253-1). The sh job's word is worked out by sh
+# (ttou42), so that what is typed is never what is looked for.
+steps="$steps ~ $(keys 'stty tostop') ret ~"
+steps="$steps $(keys 'cat ttouf &') ret see:\"cat\":,stopped,by,SIGTTOU ~"
+steps="$steps $(keys "with programs sh -c 'echo ttou\$((40+2))' &") ret see:\"sh\":,stopped,by,SIGTTOU ~"
+steps="$steps $(keys 'jobs') ret ~"
+steps="$steps $(keys 'fg %1') ret see:fg:,job,1,over ~"
+steps="$steps $(keys 'fg %2') ret see:fg:,job,2,over ~"
+# k45-2 (TheJat-WSL's review, mail 449): SIGTTOU goes to the whole job -
+# `forever` writes nothing, and is stopped with the `cat` after it; and
+# to a program a job's program started - sh's `cat`, whom the shell holds
+# no handle to, stopped, and continued by `fg` through the job's group.
+steps="$steps $(keys 'forever for 100 | cat pipef &') ret see:\"forever\":,stopped,by,SIGTTOU ~"
+steps="$steps $(keys "with programs sh -c 'cat gcf' &") ret ~ ~ ~"
+steps="$steps $(keys 'jobs') ret ~"
+# Numbered 1 and 2: `fg %1` and `fg %2` above ended those jobs, and a
+# new job takes the lowest number free (k45-2's first jobs64-test typed
+# `fg %3` and was told `fg: no job 3`).
+steps="$steps $(keys 'fg %1') ret see:fg:,job,1,over ~"
+steps="$steps $(keys 'fg %2') ret see:fg:,job,2,over ~"
+steps="$steps $(keys 'stty -tostop') ret ~"
 steps="$steps ~ $(keys 'echo == end ==') ret ~"
 
 echo "Booting $ARCH to run a script's background jobs (log: $LOG)..."
@@ -91,5 +126,32 @@ has 'jobs: gap: done' 'gap.sh did not finish'
 has 'jobs: 0 ended processes left behind .*' 'processes were left behind, ended and not reaped'
 has 'jobs: the exit trap ran' 'the EXIT trap did not run'
 grep -aq '"sh" exited with code 0' "$LOG.text" || fail "sh did not exit with code 0"
+# K45's SIGTTOU (k45-k253-1): both stopped at their first write, said so,
+# and their output only after `fg` brought each in front.
+T="$LOG.text"
+grep -aq '\[shell\] stty: tostop on (K45)' "$T" || fail "stty tostop was not taken"
+grep -aqE '"cat": stopped by SIGTTOU \(K45\)' "$T" || fail "a background cat's write under tostop did not stop it (SIGTTOU)"
+grep -aqE '"sh": stopped by SIGTTOU \(K45\)' "$T" || fail "a background C program's write under tostop did not stop it (SIGTTOU, libc)"
+grep -aqE 'stopped \(wants output\) +cat ttouf' "$T" || fail "jobs did not list the cat as stopped (wants output)"
+grep -aqE 'stopped \(wants output\) +with programs sh' "$T" || fail "jobs did not list the sh as stopped (wants output)"
+after() { # after FIRST SECOND: SECOND's first line comes after FIRST's
+    a=$(grep -anF -- "$1" "$T" | head -1 | cut -d: -f1)
+    b=$(grep -anF -- "$2" "$T" | head -1 | cut -d: -f1)
+    [ -n "$a" ] && [ -n "$b" ] && [ "$b" -gt "$a" ]
+}
+second_after() { # as `after`, from FIRST's second line (a job number used again)
+    a=$(grep -anF -- "$1" "$T" | sed -n 2p | cut -d: -f1)
+    b=$(grep -anF -- "$2" "$T" | head -1 | cut -d: -f1)
+    [ -n "$a" ] && [ -n "$b" ] && [ "$b" -gt "$a" ]
+}
+after '[shell] fg: job 1 in the foreground' 'ttouword' || fail "the cat's output was not shown after fg (or came before it)"
+after '[shell] fg: job 2 in the foreground' 'ttou42' || fail "the sh's output was not shown after fg (or came before it)"
+# k45-2: the pipeline stopped whole, the grandchild stopped and continued.
+grep -aqE '"forever": stopped by SIGTTOU \(K45\)' "$T" || fail "a pipeline's program that never writes was not stopped with the one that did (SIGTTOU to the whole job)"
+[ "$(grep -acE '"cat": stopped by SIGTTOU \(K45\)' "$T")" -ge 3 ] || fail "not three cats stopped by SIGTTOU (the job's, the pipeline's, sh's child's)"
+[ "$(grep -acE '"sh": stopped by SIGTTOU \(K45\)' "$T")" -ge 2 ] || fail "sh was not stopped by its child's SIGTTOU (the whole job)"
+second_after '[shell] fg: job 1 in the foreground' 'ttoupiped' || fail "the pipeline's output was not shown after fg (or came before it)"
+second_after '[shell] fg: job 2 in the foreground' 'ttougrand' || fail "the grandchild's output was not shown after fg (or came before it): not stopped, or not continued"
+grep -aq '\[shell\] stty: tostop off (K45)' "$T" || fail "stty -tostop was not taken"
 grep -aq 'the shell TERM is taaj' "$LOG.text" || fail "the shell's TERM was not taaj (echo \$TERM)"
-echo "jobs-test: a script's jobs started, waited for, listed and killed; none left; the shell's TERM taaj"
+echo "jobs-test: a script's jobs started, waited for, listed and killed; none left; the shell's TERM taaj; SIGTTOU under stty tostop until fg - to a whole pipeline, and to a grandchild"

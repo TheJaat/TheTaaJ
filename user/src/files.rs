@@ -60,7 +60,7 @@ use core::cell::UnsafeCell;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering};
 
 pub use fileserver::path;
-pub use fileserver::protocol::{flock, lock, open, Kind, Space, Status, COMPONENT_MAX, MAP_ALIGN, MAP_MAX, NAME_MAX, PATH_ROOM, SPACE_READ_ONLY};
+pub use fileserver::protocol::{flock, lock, open, Kind, Space, Status, COMPONENT_MAX, MAP_ALIGN, MAP_MAX, MAP_PAGED, NAME_MAX, PAGED_MAX, PATH_ROOM, SPACE_READ_ONLY};
 /// /shm's flags and names (J59), for `Files::shm_open`.
 pub use fileserver::protocol::{shm_name_ok, SHM_CREATE, SHM_EXCLUSIVE, SHM_SIZE_MAX, SHM_WRITE};
 use fileserver::here::Line;
@@ -97,7 +97,10 @@ pub const LINKS_MAX: usize = 8;
 pub const WRITES_IN_FLIGHT: usize = 8;
 
 /// Attribute types, and what a value of each may be (J111): TaajFS's.
+/// (ATTRIBUTE_VALUE_MAX is what TaajFS keeps, 64 KiB less a byte;
+/// ATTRIBUTE_SENT_MAX what a request carries - taajfs-attrs-2.)
 pub use taajfs::format::{attribute_type, valid_attribute_value, ATTRIBUTE_VALUE_MAX};
+pub use fileserver::protocol::ATTRIBUTE_SENT_MAX;
 
 /// One attribute of a file, as ATTRS lists it (J111).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1264,6 +1267,14 @@ impl Files {
     /// `query` is.
     pub fn live_query(&self, dir: &str, query: &str) -> Result<LiveQuery, FileError> {
         self.with_channel_data(protocol::LIVE, dir, 0, query.as_bytes()).map(|(channel, _)| LiveQuery { channel })
+    }
+
+    /// The same, and a match renamed in the directory that still
+    /// matches is told as one Moved, not a Left and an Entered
+    /// (protocol::LIVE_MOVES, live-links-1). A service of before says
+    /// Left and Entered all the same.
+    pub fn live_query_moves(&self, dir: &str, query: &str) -> Result<LiveQuery, FileError> {
+        self.with_channel_data(protocol::LIVE, dir, protocol::LIVE_MOVES, query.as_bytes()).map(|(channel, _)| LiveQuery { channel })
     }
 
     /// A shared memory object in the file service's /shm (J59, POSIX
@@ -2600,9 +2611,20 @@ impl File {
     /// such objects, Busy when it holds all it may: the caller reads the
     /// file itself instead.
     pub fn map(&self, offset: u64, length: u64) -> Result<(Handle, u64), FileError> {
+        self.map_flags(offset, length, 0)
+    }
+
+    /// `map` with MAP's flags (protocol::MAP_PAGED, J29 part 2: a paged
+    /// object welcome, and up to PAGED_MAX bytes). The flags only if
+    /// there are any: a service from before them takes the length alone.
+    pub fn map_flags(&self, offset: u64, length: u64, flags: u64) -> Result<(Handle, u64), FileError> {
         let mut reply = MessageBuffer::zeroed();
         let mut object = [0 as Handle; 1];
-        let request = Request { op: protocol::MAP, name: "", number: offset, data: &length.to_le_bytes() };
+        let mut data = [0u8; 16];
+        data[..8].copy_from_slice(&length.to_le_bytes());
+        data[8..].copy_from_slice(&flags.to_le_bytes());
+        let data = if flags == 0 { &data[..8] } else { &data[..] };
+        let request = Request { op: protocol::MAP, name: "", number: offset, data };
         let (n, count) = exchange_for(self.way(), self.patience, request, &[], &mut reply, &mut object)?;
         if count != 1 || n < 8 {
             close_all(&object[..count]);
@@ -2781,6 +2803,10 @@ pub enum LiveEvent {
     Entered(String),
     /// A file that matched does not, or is gone.
     Left(String),
+    /// A file that matched at the first path matches at the second,
+    /// renamed there in the directory - only for `live_query_moves`.
+    /// The first is in the answer, the second not.
+    Moved(String, String),
     /// Every file that matched when it was asked has been told.
     Current,
     /// Events were lost, the channel being full: ask `query` again for
@@ -2813,6 +2839,10 @@ impl LiveQuery {
         Some(match code {
             protocol::event::ENTERED => LiveEvent::Entered(path),
             protocol::event::LEFT => LiveEvent::Left(path),
+            protocol::event::MOVED => match path.split_once('\0') {
+                Some((from, to)) => LiveEvent::Moved(String::from(from), String::from(to)),
+                None => LiveEvent::Ended,
+            },
             protocol::event::CURRENT => LiveEvent::Current,
             protocol::event::OVERFLOWED => LiveEvent::Overflowed,
             _ => LiveEvent::Ended,

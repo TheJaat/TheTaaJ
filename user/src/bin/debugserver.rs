@@ -223,6 +223,12 @@ impl Debugee for Program {
         (count >= 1).then(|| u64::from_le_bytes(bias))
     }
 
+    /// The debugee runs on this machine, so its pages are this
+    /// program's (K161).
+    fn page_size(&mut self) -> u64 {
+        taaj::page_size()
+    }
+
     fn set_hardware(&mut self, slot: u64, address: u64, kind: Hardware, length: u64) -> bool {
         use abi::debug::hw;
         let kind = match kind {

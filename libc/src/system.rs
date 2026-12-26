@@ -715,8 +715,11 @@ pub unsafe extern "C" fn setrlimit(resource: c_int, limit: *const Rlimit) -> c_i
         if wanted.current > now.current {
             return crate::descriptors::fail(crate::errno::EPERM);
         }
-        // Rounded down to whole pages, at least one.
-        taaj::memory_limit(wanted.current.max(4096));
+        // Rounded down to whole pages by the kernel, at least one: a page
+        // of this machine's (K161) - with 16 KiB pages a floor of 4096
+        // was rounded down to no page at all, and nothing more could be
+        // touched.
+        taaj::memory_limit(wanted.current.max(page_size() as u64));
         return 0;
     }
     if wanted.current == now.current && wanted.maximum == now.maximum {

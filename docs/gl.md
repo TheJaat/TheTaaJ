@@ -60,6 +60,75 @@ slower. No shader parser sits in the process, and nothing is thrown
 away: real GLSL comes with Mesa, next. Not a subset that is neither
 GLSL nor fast.
 
+## Mesa's softpipe behind OSMesa (mesa-1)
+
+The user's decision of 2026-12-24: port Mesa, its software renderer
+first. mesa-1 builds **Mesa 25.0.7** for TheTaaJ (`make mesa64`,
+`ports/mesa`, `tools/build-mesa.sh`): gallium's **softpipe** (Mesa's
+renderer with no JIT), Mesa's desktop-GL front end, the GLSL compiler
+and NIR, behind **OSMesa** - a program draws with real OpenGL into
+memory of its own, no window system needed. All static, by Mesa's own
+Meson build with a cross file for TheTaaJ. Its first program,
+`osmesa-test`, draws a triangle and checks its pixels against the
+picture the same Mesa draws on Linux (`make mesa-host`).
+
+**It runs on TheTaaJ (mesa-2):** `make mesa64-test` and `make
+aarch64-mesa-test` boot osmesa-test, and its picture is the host's to
+the bit on both x86_64 and AArch64 (`make mesa-aarch64`). A 64x64
+frame takes as long as on Linux (37 against ~40 us under KVM); making
+a context takes five times as long (~75 against ~14.5 ms), likely
+TheTaaJ's malloc for blocks over 8 KiB - mesa-2's journal entry has
+the numbers. test64 runs the two boots only where Mesa is built
+(`TEST64_MESA=auto`): its first build is long, the boot is not.
+
+**GL in a window (mesa-3):** `ports/mesa/glwindow.c` (`glwindow.h`,
+`libglwindow.a` beside libOSMesa.a) lets a C program draw with OSMesa
+into a TheTaaJ window (libc's `taaj/window.h`) and present frames:
+`taaj_glwindow_open`, `_present`, `_event`, `_until_frame`. OSMesa
+always draws into softpipe's own texture and copies the finished
+picture into the program's buffer at glFinish; the window's pixels
+*are* that buffer when the screen is 8 bits a channel (XRGB8888, BGRA
+in memory - QEMU's screens), so there is one copy per frame, Mesa's
+own, and never a half-drawn frame in the window. Any other screen
+format gets a buffer of the library's, converted at each present. The
+library answers RESIZE (new pixels, the context put on them,
+glViewport) and REDRAW itself, and paces frames to the display's: each
+present asks the display to say when the frame is on the screen (the
+window protocol's frame request, window-frames-1), and the next frame
+is drawn when it has said - at most once a tick (100 a second), the
+display's rate, and never a frame drawn over unseen. (mesa-3 paced by
+a frame clock of one tick instead; libc keeps it for a display that
+does not answer.) Its demo is
+**`glspin`**, a lit, turning cube through the compatibility profile's
+vertex arrays and fixed-function lighting; `mesa64-test` (and
+`aarch64-mesa-test`) runs it, checks its first frame's every pixel on
+the screen against the same Mesa's on Linux (AArch64's own: one pixel
+differs there, likely fused multiply-adds), resizes it and closes it
+by the window manager's keys. At 640x480 under KVM it draws a frame in
+4-5 ms (about 200-250 a second; Linux: 3.5-5 ms) and shows 100 a second,
+the display's rate (mesa-3's journal entry). `make run64` puts it on
+the run disk where Mesa is built.
+
+Which programs use which:
+
+- **`gl` (ours, Rust):** TheTaaJ's own programs and services - `gldemo`,
+  a compositor's effects - shaders written in Rust and compiled in, no
+  GLSL compiler in the process; small and fast.
+- **Mesa:** ported C and C++ programs written to OpenGL - real GLSL,
+  every GL version softpipe offers (desktop GL 4.x's API in software).
+  Large (osmesa-test is 13 MB), and slower than `gl` per pixel until
+  llvmpipe (below).
+
+Why 25.0.7 and OSMesa: 25.0 is the last Mesa with OSMesa, the shortest
+way to a first picture. The next step moves to a current release and
+an **EGL platform for TheTaaJ** - Mesa's EGL drawing into a window's
+pixels, as its X11 and Wayland software paths do (a "sw winsys"
+presenting into the display service's window buffer) - which is what
+programs written to EGL (or SDL, GLFW over it) need. glwindow (mesa-3)
+is the same idea over OSMesa, for TheTaaJ's own C programs now, and
+what the EGL platform's present will do: draw into the window's
+pixels, damage, and wait for the display's answer (swap interval 1).
+
 ## The paths after it, in order
 
 ### 1. Mesa's llvmpipe: real OpenGL for ported programs
@@ -71,7 +140,8 @@ GLSL, every GL version to 4.5, the C API programs call.
 - It needs: K216 (shared libraries - libGL and LLVM are large; static is
   possible but each program would carry LLVM), threads (there), and a
   way to put LLVM's code into executable memory: the same W^X question
-  as a JavaScript JIT (docs/browser.md). Until that is decided,
+  as a JavaScript JIT (docs/browser.md; the choices are set out in
+  k230-vulkan-1's journal entry, see "3. Vulkan"). Until that is decided,
   **softpipe** (Mesa's interpreter, no JIT) runs the same programs,
   slower.
 - The window system: Mesa's "kms_swrast"/"swrast" draws into memory a
@@ -90,6 +160,31 @@ GLSL, every GL version to 4.5, the C API programs call.
   queue. The driver passes command buffers from a program's process to
   the device - it checks their resources are the program's, never their
   contents (the host checks those).
+- **Built (k229-virgl-1, journal NNN-k229-virgl-1):** the `gpu` driver
+  takes VIRGL when QEMU offers it (`virtio-gpu-gl-pci`) and serves
+  programs their own 3D contexts on "gpu3d" (`idl/gpu3d.idl`;
+  `taaj::gpu3d`, C's `taaj/gpu3d.h`). Mesa's virgl driver is built into
+  TheTaaJ's OSMesa with a winsys of TheTaaJ's own over that channel
+  (`ports/mesa/patches/05-virgl-taaj.patch`): an OSMesa program given
+  "gpu3d" by its manifest (glspin) draws on the host's GPU, any other
+  on softpipe, unchanged; `GALLIUM_DRIVER=softpipe` chooses the CPU
+  anyway. The driver checks every command stream on its own copy -
+  known commands only, only the program's resources - and makes the
+  transfers itself (the journal's Security). On MaK-WSL the host's GL
+  is the Windows GPU through Mesa's d3d12 (`make gpu-host-check`).
+  Run with `make virgl64-test` (skipped where the host has no
+  `virtio-gpu-gl`; `TAAJ_GPU=yes|no` forces it) and `make run64
+  TAAJ_GPU=yes`.
+- **Built (k229-compose-1, journal NNN-k229-compose-1):** a window's
+  frames stay on the GPU. glwindow, drawing with virgl, shares OSMesa's
+  colour texture with the display after its first frame
+  (`OSMesaTaajShareFront`, patch 06; `taaj_gpu3d_share` and
+  `taaj_window_buffer` underneath) and, once the display answers that it
+  composes the window from it, stops copying each frame back
+  (`OSMesaTaajKeepOnGpu`; `taaj_glwindow_on_gpu` says so). The GPU
+  driver blits the texture into the screen on the host. glspin's frame
+  went from about 6 ms (drawn, then copied back) to under 1 ms.
+  `TAAJ_GLWINDOW_READBACK=1` keeps the copy, to compare.
 - **venus** (Vulkan over virtio-gpu): the same, for Vulkan; newer, and
   what QEMU's and crosvm's GPU sharing is moving to.
 - **Real GPUs** (Intel, AMD): a driver per family, each the size of a
@@ -102,6 +197,43 @@ cousin), then venus over virtio-gpu, then a real card's driver. Vulkan
 is the API a modern browser engine (WebRender, docs/browser.md step 2)
 and games use; OpenGL is kept beside it (Mesa's **Zink** runs GL over
 Vulkan).
+
+**What lavapipe needs, measured (k230-vulkan-1, 2026-12-25):**
+
+- **LLVM, and a JIT.** Mesa's build refuses lavapipe without LLVM
+  ("lavapipe requires LLVM"), and lavapipe is built on llvmpipe's JIT
+  structures - there is no softpipe path under it. llvmpipe writes each
+  shader's machine code into memory and then makes it executable
+  (`mprotect(PROT_READ | PROT_EXEC)` from LLVM's SectionMemoryManager).
+  TheTaaJ refuses that by design: libc's mmap and mprotect say EACCES,
+  the kernel's MEMORY_PROTECT has no execute access, and the only way
+  for code into a running program is an image imaged linked from the
+  system's libraries. **Neither llvmpipe nor lavapipe can run until the
+  user decides the JIT door.** The choices and the recommended one
+  (one-way read-execute pages for programs given a JIT handle) are in
+  k230-vulkan-1's journal entry.
+- **glslang on the build machine:** Mesa's Vulkan runtime compiles its
+  own GLSL shaders to SPIR-V as it builds. A host tool to add, pinned,
+  once the JIT is decided.
+- **LLVM for TheTaaJ as a library:** host-tools' LLVM is the host's
+  (and has no ExecutionEngine); ports/llvm built by build-llvm.py's
+  `lib:` mode, as rustc's LLVM is, is the way, with an `llvm-config`
+  for Mesa's Meson.
+
+**No Vulkan loader, at first.** The driver is linked into the program,
+and the program takes every function from the driver's own
+`vk_icdGetInstanceProcAddr` (`VK_NO_PROTOTYPES` and a table of
+pointers): TheTaaJ's programs are static, and with one driver the
+loader has nothing to choose. A small static loader comes with a second
+driver (venus, a real card).
+
+**`vkspin`** (`ports/mesa/vkspin.c`), glspin's cube through Vulkan 1.0:
+drawn offscreen, copied into memory the program reads, then into a
+window's pixels on TheTaaJ; its SPIR-V written by the program itself
+(no GLSL compiler for Vulkan on the build machines). It runs on Linux
+on the host's lavapipe with no loader (about 1.2 ms a 640x480 frame,
+softpipe's glspin 3.5-5 ms); on TheTaaJ it compiles, and waits for
+lavapipe.
 
 ## How it fits the microkernel
 
@@ -128,5 +260,13 @@ Vulkan).
   scene` (gl-2's journal entry: 5.3 ms at 320x240, 70 ns a fragment;
   in TheTaaJ 123 ms while programs were soft float, **6.1 ms** since
   hardfloat-1 built them hard float - the host's speed).
+- `glspin` (mesa-3), Mesa's softpipe in a window: microseconds a
+  frame drawn at 640x480 and frames a second shown (mesa64-test's last
+  line); `glspin --headless --frames 50` the same without a window, on
+  Linux too (`make mesa-host` runs it).
+- `virglcheck` (k229-virgl-1): a 1024x768 clear on the host's GPU and
+  its picture copied back, 200 times (median, least, the submit alone);
+  `glspin --headless --frames 200` under virgl against softpipe, and
+  `--compare`'s count of differing pixels (virgl64-test's last lines).
 - Next, when llvmpipe runs: the same scene in both, and glmark2's
   scores against Linux's llvmpipe on the same machine.
