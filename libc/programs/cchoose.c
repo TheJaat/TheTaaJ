@@ -10,10 +10,10 @@
      choice 2, an open                 "fromc.txt" typed, Enter: TEXT read
                                        back, through read and through stdio;
      choice 3, an open                 Escape: cancelled, no file;
-     choice 4, a save of fromc.txt     Enter, then y (replace it): "lost"
-                                       written, and the save given up -
-                                       fromc.txt stays TEXT (the test reads
-                                       the disk after).
+     choice 4, a save of fromc.txt     Enter, then y (replace it): given up
+                                       before its file is taken, and no file
+                                       after - fromc.txt stays TEXT (the
+                                       test reads the disk after).
    And around them every check the header promises: names that are not
    plain refused, one choice at a time, a file taken once, an open's file
    read-only and a save's write-only, both close-on-exec and no path, a
@@ -30,6 +30,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <sys/xattr.h>
 #include <taaj/window.h>
 #include <unistd.h>
 
@@ -123,6 +124,14 @@ int main(void) {
     struct stat status;
     CHECK(fstat(fd, &status) == 0 && S_ISREG(status.st_mode) && status.st_size == (off_t)strlen(TEXT), "a save's file's size, by fstat");
     REFUSED(fchdir(fd), ENOTDIR, "a picked file is not a path");
+    /* Attributes: given through a write-only descriptor (libc writes the
+       value as given when the service will not say its type), never read
+       through one - the service refuses it, not libc (its attributes are
+       the user's data, a replaced file's after a kept save). */
+    CHECK(fsetxattr(fd, "user.from", "C", 1, 0) == 0, "an attribute given through a save's file");
+    REFUSED(fgetxattr(fd, "user.from", back, sizeof back), EPERM, "an attribute read through a save's file");
+    REFUSED(flistxattr(fd, back, sizeof back), EPERM, "the attributes listed through a save's file");
+    REFUSED(fsetxattr(fd, "user.from", "C", 1, XATTR_REPLACE), EPERM, "XATTR_REPLACE, which a save's file cannot tell");
     CHECK(close(fd) == 0, "the save's file closed");
     CHECK(taaj_window_chosen_done(window, 1) == 0, "the save done");
     REFUSED(taaj_window_chosen_done(window, 1), EINVAL, "done twice");
@@ -182,11 +191,10 @@ int main(void) {
     if (answer(window, &event) != 0)
         return 1;
     CHECK(event.u.chosen.status == TAAJ_WINDOW_PICKED, "the second save picked");
-    fd = taaj_window_chosen_fd(window, NULL, 0);
-    CHECK(fd >= 0, "the second save's descriptor, its name not wanted");
-    CHECK(write(fd, "lost", 4) == 4, "written to the save given up");
-    CHECK(close(fd) == 0, "its file closed");
+    /* Given up before its file is taken: the file goes with it, never
+       handed out after (the second review's W2). */
     CHECK(taaj_window_chosen_done(window, 0) == 0, "the save given up");
+    REFUSED(taaj_window_chosen_fd(window, NULL, 0), ENOENT, "no file after the save is given up");
     printf("[cchoose] gave up the second save\n");
 
     taaj_window_close(window);

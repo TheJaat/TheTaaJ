@@ -881,6 +881,14 @@ pub unsafe extern "C" fn taaj_window_chosen_done(window: *mut CWindow, kept: c_i
     if !window.choice.done() {
         return fail(EINVAL, -1);
     }
+    // The save is over: a file not taken yet is let go with it - never
+    // handed out by a taaj_window_chosen_fd after (the second review's
+    // W2) - wherever it waits (libc's `file`, taaj::window's).
+    window.picked = None;
+    window.file = None;
+    if let Some(handle) = window.window.chosen() {
+        let _ = taaj::close(handle);
+    }
     window.window.done(kept != 0);
     0
 }
