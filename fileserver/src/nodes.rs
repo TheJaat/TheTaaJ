@@ -2133,11 +2133,19 @@ mod tests {
         let mut dir_record = nodes.describe(dir).unwrap();
         dir_record[3] |= WRITTEN_ONLY;
         assert_eq!(restarted.restore(&mut store, &dir_record), None);
-        // The chooser's open of TARGET.saving (user/src/bin/chooser.rs):
-        // a link planted there is refused, its target not emptied.
+        // The chooser's open of TARGET.saving (user/src/bin/chooser.rs),
+        // after save::clear_stale: anything planted there in between - a
+        // link, a file, a second name of one - is refused, never reused
+        // or emptied; and nothing there, a new file written only.
+        let saving = open::WRITE | open::CREATE | open::EXCLUSIVE | open::NOFOLLOW;
         assert_eq!(ask(&mut nodes, &mut store, ROOT, protocol::SYMLINK, "d/x.saving", 0, b"d/target").0, Status::Ok);
-        let saving = open::WRITE | open::CREATE | open::TRUNCATE | open::NOFOLLOW;
-        assert_eq!(open_node(&mut nodes, &mut store, ROOT, "d/x.saving", saving), Err(Status::IsLink));
+        assert_eq!(open_node(&mut nodes, &mut store, ROOT, "d/x.saving", saving), Err(Status::Exists));
+        assert_eq!(ask(&mut nodes, &mut store, ROOT, protocol::REMOVE, "d/x.saving", 0, &[]).0, Status::Ok);
+        assert_eq!(write(&mut nodes, &mut store, ROOT, "d/y.saving", b"planted"), Status::Ok);
+        assert_eq!(open_node(&mut nodes, &mut store, ROOT, "d/y.saving", saving), Err(Status::Exists));
+        assert_eq!(read(&mut nodes, &mut store, ROOT, "d/y.saving"), Ok(b"planted".to_vec()), "not emptied");
+        let made = open_node(&mut nodes, &mut store, ROOT, "d/z.saving", saving).unwrap();
+        assert_eq!(read(&mut nodes, &mut store, made, ""), Err(Status::NotPermitted), "made written only");
         assert_eq!(read(&mut nodes, &mut store, ROOT, "d/target"), Ok(b"xew".to_vec()), "not emptied: as the restored node wrote it");
     }
 

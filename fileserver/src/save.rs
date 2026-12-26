@@ -78,6 +78,22 @@ pub fn put_in_place<S: Beside>(files: &mut S, place: &Place) -> Result<(), S::Er
     done
 }
 
+/// Before a save opens its `.saving` file: whatever has that name now -
+/// a stale one a crash left, or something planted there (a symbolic
+/// link, or a second name of another file, whose bytes an emptying open
+/// would destroy and hand out) - removed, so that the save then makes a
+/// new file (create-new: open::CREATE | open::EXCLUSIVE, k275-chooser-1).
+/// A removal takes the name only, never what a link names or a second
+/// name's other names. Ok if nothing was there (`not_there` says which
+/// error means that); the removal's error otherwise (a directory with
+/// something in it) - the save is then refused.
+pub fn clear_stale<S: Beside>(files: &mut S, place: &Place, not_there: impl Fn(&S::Error) -> bool) -> Result<(), S::Error> {
+    match files.remove(&place.saving) {
+        Err(error) if !not_there(&error) => Err(error),
+        _ => Ok(()),
+    }
+}
+
 /// A save given up: the `.saving` file removed, the target untouched.
 pub fn give_up<S: Beside>(files: &mut S, place: &Place) {
     let _ = files.remove(&place.saving);
@@ -186,6 +202,39 @@ mod tests {
         let default = { v.0.write("plain", 0, b"y").unwrap(); v.0.metadata("plain").unwrap().mode };
         assert_eq!(v.0.metadata("fresh").unwrap().mode, default);
         assert!(v.0.attributes("fresh").unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_stale_or_planted_saving_is_cleared_and_never_reused() {
+        use crate::Store;
+        let mut v = fresh();
+        let gone = |error: &Status| *error == Status::NotFound;
+        v.0.write("f", 0, b"old").unwrap();
+        let p = place(&mut v, "f").unwrap();
+        // Nothing there: nothing to do.
+        assert_eq!(clear_stale(&mut v, &p, gone), Ok(()));
+        // A second name of another file planted as f.saving: the name
+        // goes, the other file stays whole (an emptying open of the name
+        // would have emptied it).
+        v.0.write("victim", 0, b"precious").unwrap();
+        v.0.link("victim", "f.saving").unwrap();
+        assert_eq!(clear_stale(&mut v, &p, gone), Ok(()));
+        assert_eq!(v.0.stat("f.saving"), Err(Status::NotFound));
+        assert_eq!(contents(&mut v, "victim"), b"precious");
+        // A stale one a crash left: gone.
+        v.0.write("f.saving", 0, b"half").unwrap();
+        assert_eq!(clear_stale(&mut v, &p, gone), Ok(()));
+        assert_eq!(v.0.stat("f.saving"), Err(Status::NotFound));
+        // A symbolic link: the link goes, not its target.
+        v.0.symlink("f.saving", b"victim").unwrap();
+        assert_eq!(clear_stale(&mut v, &p, gone), Ok(()));
+        assert_eq!(v.0.stat("f.saving"), Err(Status::NotFound));
+        assert_eq!(contents(&mut v, "victim"), b"precious");
+        // A directory with something in it cannot go: the save refused.
+        v.0.make_directory("f.saving").unwrap();
+        v.0.write("f.saving/x", 0, b"x").unwrap();
+        assert_eq!(clear_stale(&mut v, &p, gone), Err(Status::NotEmpty));
+        assert_eq!(contents(&mut v, "f"), b"old");
     }
 
     #[test]

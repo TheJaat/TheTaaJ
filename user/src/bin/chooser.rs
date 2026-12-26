@@ -288,14 +288,18 @@ fn serve(files: &Files, forward: &Forward, channel: Handle, last: &mut String, n
                 // (fileserver::save; the same SAVING as gui::chooser's).
                 // Written only: open::WRITE without READ, so the program
                 // cannot read the file through it (k275-chooser-1), even
-                // once it is renamed over the target. NOFOLLOW: a symbolic
-                // link planted as TARGET.saving is refused (IsLink), not
-                // followed - its target would be emptied and handed out;
-                // a directory there is refused too (IsDirectory), and
-                // anything but a file below.
+                // once it is renamed over the target. And always a new
+                // file: whatever is called TARGET.saving now - a stale one
+                // a crash left, a symbolic link or a second name of
+                // another file planted there, whose bytes an emptying open
+                // would destroy and hand out - is removed first (its name
+                // only; refused if it cannot be, `save::clear_stale`),
+                // then made with CREATE | EXCLUSIVE (Exists if something
+                // came back in between) and NOFOLLOW.
                 let (opened, place) = if forward.save {
-                    match save::place(&mut &*files, &path) {
-                        Ok(place) => (files.open(&place.saving, open::WRITE | open::CREATE | open::TRUNCATE | open::NOFOLLOW), Some(place)),
+                    let not_there = |error: &taaj::files::FileError| matches!(error, taaj::files::FileError::Refused(taaj::files::Status::NotFound));
+                    match save::place(&mut &*files, &path).and_then(|place| save::clear_stale(&mut &*files, &place, not_there).map(|()| place)) {
+                        Ok(place) => (files.open(&place.saving, open::WRITE | open::CREATE | open::EXCLUSIVE | open::NOFOLLOW), Some(place)),
                         Err(error) => (Err(error), None),
                     }
                 } else {
