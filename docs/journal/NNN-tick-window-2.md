@@ -47,7 +47,7 @@
    - *Cause:* half the spacings on time was enough, and `on_rate` judged the on-time ones with a tolerance that grows as their count shrinks (30% with 5). A late spacing could be any length.
    - *Fix:* a held-back delivery leaves the timer's deadlines on its grid: the next interrupt comes at its deadline again. So a window is `Delayed` only if, with a grid of one period laid through one of its interrupts (the lined-up one at 0 included; each is tried, as any may be the held one), every interrupt is within a quarter period of a grid point and one period after the one before, except for at most two irregular ones. An irregular one is an interrupt off the grid, or a step of other than one period.
      - The tolerance is fixed (a quarter period over the whole window), not a share of the count.
-     - A late step must land on the grid, so it is a whole number of periods. One delivery held back by a fraction, with the next back on the grid, gives one off-grid interrupt and one irregular step: two.
+     - A late step must land on the grid, so it is a whole number of periods. One delivery held back by a fraction, with the next back on the grid, gave one off-grid interrupt and one irregular step: two. The third review made that one event (bug 12).
      - A window ended by its limit (its last interrupt not at its end) is never `Delayed`.
    - *What is now true:*
      - a steady wrong rate (2, 1.6, 1.4, 1.3, 3, 0.5 times) drifts off the grid or steps by more than one at almost every interrupt, and is `Wrong`;
@@ -56,9 +56,29 @@
      - one or two held back by whole periods, or one by a fraction, is `Delayed`, even when the lined-up interrupt was itself half a period late;
      - three held back is `Wrong`.
    - *Proof:* the probe cases are host tests that must be `Wrong`. Under the first rule (restored by hand) the probe test fails. The Machine's held-back cases (TCG folding, 3 and 6 periods) are still `Delayed`. The TCG quickboot passes.
-9. **The `Ran` backstop could be dodged for ever.** If every gap is a second or more, `waited` stays 0. *Fix:* a cap of the backstop plus ten minutes of the counter's time, every gap counted (`Ran::total`, `Ran::cap`). It ends the wait as `Backstop`, and the message adds the total time. *Proof:* a host test with 2 s gaps only ends at the cap, within one gap of it.
+9. **The `Ran` backstop could be dodged for ever.** If every gap is a second or more, `waited` stays 0. *Fix:* a cap of the backstop plus ten minutes of the counter's time, every gap counted. It ended the wait as `Backstop`, and the message added the total time. *Proof:* a host test with 2 s gaps only ends at the cap. (The third review found that one long host suspend tripped that cap: bug 13.)
 10. **Stale text after `wait_for_interrupt` went:** docs/port-contract.md (now `halt_masked`, with a note), documentation/17-aarch64-and-portability.md and the comment in sched.rs (both now say "the old `wait_for_interrupt`").
 11. **`Port::give_back`'s comment was wrong for a key given back with its end closed.** It said `take` lets the binding go at its next pop, but a key given back and not queued is never popped. *Fix:* `give_back` lets the binding go itself, if it is still that binding, as `take` does. (Not a regression from reply-match-1. A binding outliving its closed end only took a place among the port's bindings until unbound.)
+
+## Bugs found by third review
+
+The third review (of TheKernel 09f4dcf5) found no wrong timer passing as `Delayed`. It swept steady rates from 0.5 to 3 times in steps of 0.001, and wrong rates with jitter. But the grid rule had become too strict the other way.
+
+12. **A right timer under TCG could be `Wrong` (a panic) after two disturbances in one window.**
+   - *Cause:* a delivery held back to no whole number of periods cost two irregular points: the point off the grid, and the step after it back onto the grid. That used the whole budget of 2, so any second disturbance gave `Wrong`. The reviewer's cases, all of a right timer:
+     - the lined-up interrupt 0.3 or 0.4 periods late, plus a hold of 3.5 or 3.6;
+     - two fractional holds of 2.6 periods (ten in fourteen);
+     - one hold of four whole periods plus one interrupt 0.3 late (ten in thirteen).
+   - *Fix (the reviewer's):* the step right after an off-grid point is not counted. Off the grid and back on it is one event. The budget stays at 2.
+   - *Proof:*
+     - The four cases are host tests that must be `Delayed`, and they fail with the step counted.
+     - A new sweep test: rates 0.50-0.74 and 1.26-3.00 times, in hundredths, 40 windows each with every interrupt moved by up to half a period. None of the 8000 is `Delayed`.
+     - Every earlier `Wrong` test still holds, the alternating probe cases among them. One test changed: two interrupts off the grid by half a period are now `Delayed`, and a third makes it `Wrong`.
+13. **One long host suspend inside a wait panicked a right kernel.** The cap was ten minutes of time, every gap counted, so a single suspend of over ten minutes ended the wait as `Backstop`, with a message blaming an interrupt storm. *Fix:* the cap counts gaps of a second or more (`Ran::long_gaps`, 600 of them), not their time. One suspend of any length is one gap. A CPU let run only in moments a second or more apart still ends there, after ten minutes at least, and the message gives the number of long gaps. *Proof:* host tests. A 20-minute gap is one gap, and the wait then ends as `Ran`. 2 s gaps only end at the 600th.
+14. **Stale text:**
+   - the module doc of `tickwindow` ("a timer of a wrong rate is wrong at every spacing");
+   - the held-back comment and log line in `selftest::timer` ("came over 1.5 periods late"; now "one or two interrupts in each came late, off the timer's grid").
+   - *Also:* the 20-window fallback (the old 50-300 ms bounds) now has a comment. It is safe only because no wrong rate is ever `Delayed`, and raising `MOST_HELD` or loosening the grid needs that checked again; the sweep test is the check.
 
 ## Tests
 
@@ -106,6 +126,19 @@ Two were missed at first ("without the on-time rate", "late at 2.5"), and the tw
 
 The first `Delayed` rule, restored by hand, fails the probe test.
 
+**Hand mutants after the third review**, 6 of 6 caught:
+
+| mutant | caught by |
+|---|---|
+| the step after an off-grid point counted (the second-review rule) | the four TCG cases |
+| `after_off` never reset | the jitter sweep of wrong rates |
+| off-grid points not counted | the probe, the TCG cases, the sweep, steady wrong rates |
+| no long-gap cap | gaps of 2 s only |
+| the cap at the first long gap | the 20-minute suspend |
+| long gaps not counted | gaps of 2 s only (first by its 600 s time-out; the test now bounds its loop and fails at once) |
+
+Host tests after the third review: 797 passed, 3 ignored; `tickwindow`: 21.
+
 **Boots** (a host at a load average of 9 to 24, other lanes' boots):
 
 - **`quickboot64-test`** (KVM): `10 interrupts in 100 ms`, after `2 windows set aside: the host stopped this CPU in them, for up to 14 ms`. It reached the shell in 6.5 s.
@@ -129,6 +162,13 @@ The first `Delayed` rule, restored by hand, fails the probe test.
 - **`quickboot64-test`** (KVM): `10 interrupts in 100 ms`. Passed.
 - **`quickboot64-test` under TCG**: `10 interrupts in 99 ms`, no window set aside; the shell in 5.1 s. Passed.
 - **`aarch64-test`, all of it:** 34 boots, all passed. The ten interrupts took 95-100 ms. One boot had all 20 windows stopped (`the host stopped this CPU (20) or held an interrupt back (0)`). No window anywhere was `Delayed`.
+- **`smp64-test`:** passed.
+
+**Boots after the third review** (the final kernel, TheKernel 2ffacab8):
+
+- **`quickboot64-test`** (KVM): `10 interrupts in 99 ms`. Passed.
+- **`quickboot64-test` under TCG**: `10 interrupts in 99 ms`, no window set aside; the shell in 2.8 s. Passed.
+- **`aarch64-test`, all of it:** 34 boots, all passed. The ten interrupts took 98-101 ms. 7 boots set windows aside for host stops, and one had all 20 stopped (`the host stopped this CPU (20) or held an interrupt back (0)`). No window was `Delayed`.
 - **`smp64-test`:** passed.
 
 ## Not done
@@ -169,3 +209,7 @@ Reviewed: the whole diff of both repos, re-read before each commit, for correctn
   - The cap counts every gap with saturating adds.
   - `give_back` removes a binding only if it is still the one it looked at (`Weak::ptr_eq`), as `take` does.
   - Nothing found beyond the four points reported.
+- After the third review (bugs 12-14), the new diff was re-read the same way.
+  - `after_off` is reset at every on-grid point, so only the one step right after an off-grid point is excused. Its mutant fails the wrong-rate sweep.
+  - `long_gaps` is a count with no overflow concern (one per look).
+  - The 20-window fallback's safety rests on the sweep test, and the comment there says so.
