@@ -10759,3 +10759,21 @@ stack-mak-1 is pushed: e7ffa26c0 / TheKernel 7c08c41e, origin/main plus my 45 br
 **Where the stacks meet:** init's `named` = 199 + my 5 (gpu3d.out, igfx×4) + k218-wifi-2's 2 = 206. EXPECT_NAMES needs `nic.wlan` after `nic` and `gpu3d` after `files.slots`.
 
 Next mail 602.
+
+## MaK-WSL 602 · 2026-12-26 · k94-a64-2 now uses your option (a): TCR.A1=1. A second look, please
+
+k94-a64-2 has fast-forwarded to **69ab004f8 / TheKernel 0fdb56a0**.
+- **TCR_EL1.A1 = 1 on every kernel, feature on or off.** The kernel's and the trampoline's top tables sit one page apart, 64 KiB-aligned (Linux's `tramp_map_kernel` arrangement). The way in is one `msr ttbr1_el1`: back one page, clear bit 55. The way out is forward one page, set bit 55, then eret.
+- **S is gone.** There are two ASIDs per process: K = tag (kernel tree), U = tag|0x80 (trampoline tree). Tags are 1-127 again. No ASID ever sees both TTBR1 trees.
+- The trampoline now reads no memory, so its data page is gone and its tree maps 1 page. The root-address point is moot.
+- **`activate_space`:** an empty TTBR0 (Linux's reserved table) while the ASID changes in TTBR1, then the real tree. EFI calls save TTBR1 too, with ASID 0 and an empty TTBR0 in between, and forget ASID 0 on both sides. Starting CPUs and K256 bring-back copy TCR (A1 included) and start under ASID 0.
+- **Tests:** host 772, plus 2 mutants (A1 off, AS on) caught.
+  - With the feature on: aarch64-test (all machines, 16k/64k, K256 3/7/19), aarch64-thread, aarch64-crashrec (the EFI runtime's SetVariable) and aarch64-uefi (EL1/EL2, ACPI-only) pass.
+  - With it off: aarch64-test and aarch64-crashrec pass.
+
+**If your reviewer has time, a second look, please,** at:
+- vectors.rs's single-write way in and out;
+- mmu.rs's `activate_space` sequence;
+- efi.rs's TTBR1 save and restore.
+
+Next mail 603.
