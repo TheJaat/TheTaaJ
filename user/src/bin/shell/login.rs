@@ -924,6 +924,8 @@ impl Shell {
                 let _ = on.into_channel();
                 let why = match event {
                     RingEvent::Suspending => "the machine is about to sleep",
+                    // Fifth review: the WOKE backstop's two causes.
+                    RingEvent::Woke if ring.state.lock_missed() => "the machine slept with it unlocked: its Lock before the sleep failed",
                     RingEvent::Woke => "the machine slept, and no word came before it",
                     _ => "the screen is locked",
                 };
@@ -1542,8 +1544,17 @@ impl Shell {
                     &mut || match admin.as_ref().map(|admin| admin.session(number, password.as_bytes())) {
                         Some(Ok(_)) => keyring::RingTry::Opens,
                         Some(Err(error)) if error.status() == Some(taaj::keyring::FORGED) => keyring::RingTry::Forged,
+                        // No password opens it (fifth review): set aside as
+                        // for a wrong one, never "try again" for ever.
+                        Some(Err(error)) if error.status() == Some(taaj::keyring::DAMAGED) => keyring::RingTry::Damaged,
+                        // The reason said as it is (fifth review).
                         Some(Err(error)) => {
-                            *refused.borrow_mut() = String::from(error.describe());
+                            *refused.borrow_mut() = match error.status() {
+                                Some(taaj::keyring::STORAGE) => String::from("keyd's disk refused - check the disk"),
+                                // keyd's own why (its backoff, its table), or
+                                // "keyd did not answer" and the like.
+                                _ => String::from(error.describe()),
+                            };
                             keyring::RingTry::Other
                         }
                         None => {
@@ -1676,7 +1687,9 @@ impl Shell {
                 match ring {
                     RingAfter::Rewrapped => say!(self, "passwd: {name}'s key ring now opens with it\n"),
                     RingAfter::SetAside(true) => say!(self, "passwd: {name} is not logged in, so their key ring could not be moved to the new password: it was set aside, as /var/keys/users/{number}.retired, and a new one is made at their next log-in\n"),
-                    RingAfter::SetAside(false) => say!(self, "passwd: {name}'s key ring could not be set aside: {why}\n"),
+                    RingAfter::SetAside(false) | RingAfter::DamagedSetAside(false) => say!(self, "passwd: {name}'s key ring could not be set aside: {why}\n"),
+                    // Fifth review: no password opens it.
+                    RingAfter::DamagedSetAside(true) => say!(self, "passwd: {name} is not logged in, and their key ring is damaged - no password opens it: it was set aside, as /var/keys/users/{number}.retired, and a new one is made at their next log-in\n"),
                     RingAfter::FollowsAlready => say!(self, "passwd: {name} is not logged in, and their key ring opens with the new password already: kept\n"),
                     RingAfter::None => {}
                 }
@@ -1689,6 +1702,8 @@ impl Shell {
             PasswdDone::Unknown => say!(self, "passwd: {name}'s key ring: keyd did not answer ({why}) - unknown: the ring may follow the new password; the password was not changed. Run passwd {name} again with the same new password\n"),
             // The new password could not be tried on a logged-out ring
             // (fourth review): never set aside for that.
+            // Fifth review: they are not logged in.
+            PasswdDone::LoggedOutRingAheadOfList => say!(self, "passwd: {name}'s key ring opens with the new password, but the password list could not be written: the old password still logs them in - run passwd {name} again with the same new password\n"),
             PasswdDone::NotTried => say!(self, "passwd: {name} is not logged in, and the new password could not be tried on their key ring ({why}) - nothing changed, the ring kept. Run passwd {name} again in a while\n"),
             PasswdDone::NothingChanged(_) => say!(self, "passwd: {name}'s password could not be written - nothing changed\n"),
             // Mended while they are still logged in with any password, or

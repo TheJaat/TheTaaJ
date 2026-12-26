@@ -1243,6 +1243,10 @@ pub enum PasswdDone {
     /// keyd did not answer the Rewrap: the ring may or may not follow
     /// the new password; nothing else written.
     Unknown,
+    /// As `RingAheadOfList`, for a ring no session holds (its owner
+    /// logged out): `passwd` again with the same new password mends it
+    /// (fifth review).
+    LoggedOutRingAheadOfList,
     /// No session held the ring, and the new password could not be tried
     /// on it (keyd refused the Session for another reason than a wrong
     /// password: too soon after one, its table full, its disk, no
@@ -1259,6 +1263,9 @@ pub enum RingTry {
     Opens,
     /// FORGED: the new password does not open it.
     Forged,
+    /// DAMAGED: no password opens it (undecodable, its parameters bad, a
+    /// check failing) - set aside as for FORGED (fifth review).
+    Damaged,
     /// Refused for anything else, or no answer: not known.
     Other,
 }
@@ -1267,6 +1274,8 @@ pub enum RingTry {
 pub enum RingAfter {
     Rewrapped,
     SetAside(bool),
+    /// Damaged - no password opens it - and set aside (true: done).
+    DamagedSetAside(bool),
     /// No session held it, but the new password opens it already (a
     /// Rewrap before a cut, passwd run again after the logout): kept.
     FollowsAlready,
@@ -1293,9 +1302,13 @@ pub fn passwd(rewrap: &mut dyn FnMut() -> RewrapSaid, write: &mut dyn FnMut() ->
         // password, and nothing is written (fourth review).
         RewrapSaid::NotLive => match opens() {
             RingTry::Opens if write() => PasswdDone::Changed(RingAfter::FollowsAlready),
-            RingTry::Opens => PasswdDone::RingAheadOfList,
+            RingTry::Opens => PasswdDone::LoggedOutRingAheadOfList,
             RingTry::Forged if write() => PasswdDone::Changed(RingAfter::SetAside(retire())),
             RingTry::Forged => PasswdDone::NothingChanged(RewrapSaid::NotLive),
+            // No password opens a damaged ring: set aside as for a
+            // wrong one, said as damaged (fifth review).
+            RingTry::Damaged if write() => PasswdDone::Changed(RingAfter::DamagedSetAside(retire())),
+            RingTry::Damaged => PasswdDone::NothingChanged(RewrapSaid::NotLive),
             RingTry::Other => PasswdDone::NotTried,
         },
         RewrapSaid::Unknown => PasswdDone::Unknown,

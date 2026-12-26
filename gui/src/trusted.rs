@@ -550,7 +550,8 @@ pub struct RingLock {
     suspend_seen: bool,
     /// The last Lock sent failed (keyd's channel full every try, keyd
     /// gone): the ring may be unlocked though `locked` says the screen
-    /// needs the password. The next WOKE locks it again (fourth review).
+    /// needs the password. The next WOKE locks it again (fourth review),
+    /// unless a right password unlocked it first (fifth review).
     lock_missed: bool,
 }
 
@@ -604,6 +605,12 @@ impl RingLock {
     /// `ring`: whether the session has a ring to lock.
     pub fn new(ring: bool) -> RingLock {
         RingLock { ring, locked: false, sleeping: false, sleeps: 0, sleep_seen_ms: None, suspend_seen: false, lock_missed: false }
+    }
+
+    /// Whether the last Lock sent failed, and no unlock came since: the
+    /// ring may be unlocked (for the log-in's WOKE line).
+    pub fn lock_missed(&self) -> bool {
+        self.lock_missed
     }
 
     /// Whether the log-in believes the ring locked.
@@ -692,9 +699,12 @@ impl RingLock {
                 self.locked = true;
                 self.lock_missed = !ok;
             }
-            // `lock_missed` stays: every SUSPENDING sends a Lock again,
-            // whose answer sets it.
-            RingAction::Unlock if ok => self.locked = false,
+            // A right password unlocked it: what the failed Lock left is
+            // settled, and a late WOKE locks nothing (fifth review).
+            RingAction::Unlock if ok => {
+                self.locked = false;
+                self.lock_missed = false;
+            }
             _ => {}
         }
     }
@@ -1224,5 +1234,35 @@ mod tests {
         assert_eq!(opened.on(RingEvent::Suspending), RingAction::Lock);
         opened.done(RingAction::Lock, true);
         assert_eq!(opened.on(RingEvent::Woke), RingAction::Nothing);
+    }
+
+    /// keyd-lock-1's fifth review: SUSPENDING's Lock failed, the WOKE
+    /// was lost or late (the sleep's bound ended the wait), and the user
+    /// unlocked with their password. A WOKE coming after that locks
+    /// nothing: the unlock settled what the failed Lock left.
+    #[test]
+    fn a_late_wake_after_the_user_unlocked_locks_nothing() {
+        let mut ring = RingLock::new(true);
+        assert_eq!(ring.on(RingEvent::Suspending), RingAction::Lock);
+        ring.done(RingAction::Lock, false);
+        assert!(ring.lock_missed());
+        ring.now(0);
+        ring.now(SLEEP_MOST_MS);
+        assert!(ring.may_check());
+        let began = ring.begin_check();
+        assert_eq!(ring.on(RingEvent::Checked { answer: Check::Right, began }), RingAction::Unlock);
+        ring.done(RingAction::Unlock, true);
+        assert!(!ring.lock_missed());
+        assert_eq!(ring.on(RingEvent::Woke), RingAction::Nothing, "a late WOKE locked a ring the user had just unlocked");
+        // A failed unlock leaves the missed Lock: the late WOKE locks.
+        let mut failed = RingLock::new(true);
+        failed.on(RingEvent::Suspending);
+        failed.done(RingAction::Lock, false);
+        failed.now(0);
+        failed.now(SLEEP_MOST_MS);
+        let began = failed.begin_check();
+        assert_eq!(failed.on(RingEvent::Checked { answer: Check::Right, began }), RingAction::Unlock);
+        failed.done(RingAction::Unlock, false);
+        assert_eq!(failed.on(RingEvent::Woke), RingAction::Lock);
     }
 }

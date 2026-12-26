@@ -1475,6 +1475,24 @@ fn passwd_keeps_a_logged_out_ring_the_new_password_opens() {
     assert!(!k.steps.contains(&"write"));
 }
 
+/// keyd-lock-1's fifth review: a logged-out ring keyd says is DAMAGED
+/// (undecodable, bad Argon2 parameters, a check failing) opens with no
+/// password: it is set aside after the list is written, said as damaged -
+/// never "try again" for ever, which would leave the administrator no way
+/// to reset a forgotten password but userdel.
+#[test]
+fn passwd_sets_aside_a_damaged_logged_out_ring() {
+    let mut k = keyd(false, 0);
+    k.opens_new = RingTry::Damaged;
+    assert_eq!(passwd_with(&mut k, true), PasswdDone::Changed(RingAfter::DamagedSetAside(true)));
+    assert_eq!(k.steps, ["rewrap", "try", "write", "retire"]);
+    // The list not written: nothing changed, the ring kept.
+    let mut k = keyd(false, 0);
+    k.opens_new = RingTry::Damaged;
+    assert_eq!(passwd_with(&mut k, false), PasswdDone::NothingChanged(RewrapSaid::NotLive));
+    assert!(!k.steps.contains(&"retire"));
+}
+
 /// keyd-lock-1's fourth review: the new password tried on a logged-out
 /// ring is refused for another reason than a wrong password - too soon
 /// after the old one was mistyped (keyd's backoff), its table full, its
@@ -1497,6 +1515,6 @@ fn passwd_never_sets_aside_a_ring_it_could_not_try() {
     // Opens with it, the list not written: the ring is ahead of the list.
     let mut k = keyd(false, 0);
     k.opens_new = RingTry::Opens;
-    assert_eq!(passwd_with(&mut k, false), PasswdDone::RingAheadOfList);
+    assert_eq!(passwd_with(&mut k, false), PasswdDone::LoggedOutRingAheadOfList, "its own message: they are not logged in");
     assert!(!k.steps.contains(&"retire"));
 }
