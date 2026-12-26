@@ -1,6 +1,6 @@
 # K225's review fixed: the gdb stubs' memory, steps and breakpoints, a failed card given back, RISC-V's dma-noncoherent, no stub under Secure Boot, gdb's authenticated session (k225-rest-2: K225)
 
-*Journal entry #NNN · TheJat-WSL, 2026-12-26. On `k225-rest-1` (64bcb7a32, TheKernel 59a39d35), unmerged. An independent review of k225-rest-1 found twelve faults; this entry fixes each, with a test that fails without the fix wherever one can be written. A second review of this branch found three more and five weaker ones, fixed in its second TheKernel commit ("Bugs found by second review"). A third review found three more, and asked for the rest of the FLR work; they are fixed in a third TheKernel commit and a commit in the bootloader ("Bugs found by third review"). A fourth review confirmed the session's cryptography and found two more real bugs, a hang and netdebug.py dropping a live gdb, and asked for smaller changes; they are in a fourth TheKernel commit ("Bugs found by fourth review").*
+*Journal entry #NNN · TheJat-WSL, 2026-12-26. On `k225-rest-1` (64bcb7a32, TheKernel 59a39d35), unmerged. An independent review of k225-rest-1 found twelve faults; this entry fixes each, with a test that fails without the fix wherever one can be written. A second review of this branch found three more and five weaker ones, fixed in its second TheKernel commit ("Bugs found by second review"). A third review found three more, and asked for the rest of the FLR work; they are fixed in a third TheKernel commit and a commit in the bootloader ("Bugs found by third review"). A fourth review confirmed the session's cryptography and found two more real bugs, a hang and netdebug.py dropping a live gdb, and asked for smaller changes; they are in a fourth TheKernel commit ("Bugs found by fourth review"). A fifth review found nothing blocking; its last small round is a fifth TheKernel commit ("Bugs found by fifth review").*
 
 ## Searched first
 
@@ -259,6 +259,18 @@ Asked for, and done:
 - **Device Control 2 put back after an FLR**, in a version 2 Express capability only (version 1's +0x28 is reserved). Proof: in `a_function_given_back_...`; Q11, Q12.
 - **Docs**: gdb's traffic is authenticated, not encrypted (what gdb reads of memory crosses the network in the clear); the menus' editors show the token while editing (masking them would put their echo and backspacing out of step - written, not done); a board booted by U-Boot's `booti` fails closed (`... (NoFirmware, a UEFI boot)`, no wait). The stale doc of `efi::set_uefi_boot` and both stubs' `--gdb PORT` mentions corrected.
 
+### Bugs found by fifth review
+
+The fifth review found nothing blocking: the handshake allocates nothing; the nonce counter is the link's own and never reset, its secret drawn after the generator is seeded on all three machines; the answer's order is the same in Rust and Python; the epoch is read and moved under the card's lock; Device Control 2's version check is right. A last small round, so nothing comes back:
+
+- **netdebug.py's TCP place**: a client that has not given the token could hold the one place for ever. It now has 3 seconds to give the token's line (`PROVE_WITHIN`), and a new connection while the one held has not proved itself takes its place; a proven client keeps it. Proof: the scratch kernel - an idle client closed in time, an unproven one replaced and the newcomer answered, a third refused while the proven one is still answered; mutants R3 (no deadline) and R4 (no replacing) each fail it, and so does the committed netdebug.py.
+- **The same hello again gets the same challenge**: a hello with the pending challenge's host nonce is answered with that challenge again, not a new one, so the host's answer to it - perhaps on its way while the host says hello again each half second to a kernel polled seldom - still passes. Another hello still replaces it. Proof: `the_same_hello_again_gets_the_same_challenge`; R1, R2.
+- **Wipes**: a live session's key is wiped when a good answer replaces it; per datagram the token is no longer copied with the options (`send_to` and `send_log` take the addresses only, `gdb_send` asks `is_some`), and the one copy `authenticated` needs is wiped after; `expire` borrows the session; netcons asks `gdb_options` instead of copying the options. The wipes are best effort: the compiler may keep copies of its own (moves, registers, spills) that no volatile write reaches.
+- **`gdb_session(now)`**: the kernel decides "session live" in `received` and `gdb_send`, which both call `expire` first; `gdb_session` is the tests' window on it, and no kernel code calls it. (The fourth round's line "`gdb_session(now)` checks the time" stands, but is not the kernel's decision.)
+- **The stub's packet reader starts again** when a session begins or ends: netcons counts each time it drops gdb's kept bytes for that (`gdb_epoch`), and both stubs, after each byte, make a new `Receiver` when the count moved - a half-read packet of the old session is not finished with the new one's bytes. In the kernel binary, read only.
+- **The allocator** (asked: make the stop and packet path allocation-free if it is contained): it is not. `Stub::handle` answers with a `Vec`, `breakpoints` is a `Vec` of `Vec`s, the registers are encoded into `Vec`s, `qXfer` and `qSupported` build theirs with `format!`. A fixed-buffer stub is a rewrite of `gdbstub.rs`, not a small change; it is in Not done, and x86's stub's docs already list the allocator's lock as one it takes.
+- **The wrong answer's denial** written down (chapter 18): an answer is checked against the challenge's kernel nonce before it can use the challenge up, so a stale or guessed nonce is dropped and the challenge stays; only someone who saw this challenge - on the path, able to drop the host's datagrams anyway - can burn it with a wrong answer, and the host's next hello gets a new one.
+
 ## Tests
 
 - **Host:** `cargo test --lib --target x86_64-unknown-linux-gnu` in kernel64: **792 passed**, 0 failed, 3 ignored. That is 782 before, plus 10 new: 6 in gdbstub, 2 in `memory::ram`, 1 in pci, 1 in netdebug, and the device tree test extended. `cargo check` was clean, with no warnings, for x86_64 and AArch64 (each with and without `gdb-stub`) and for riscv64imac.
@@ -403,6 +415,9 @@ Asked for, and done:
   - `make riscv64-netdebug-test`: passed on its second run (40 s). The first's fourth boot had an empty serial log, not even OpenSBI's banner, under the machine's load; nothing of the kernel had run.
   - `make netdebug-cards64-test` (179 s), `make boot64-test` (952 s), `make quickboot64-test` (the shell in 1.537 s).
 
+- **Fifth review, host:** 821 passed, 0 failed, 3 ignored, both without and with `--features gdb-stub` (`the_same_hello_again_gets_the_same_challenge` new). Mutants: R1 (the same hello gets a new nonce) caught by it, R2 (any hello gets the pending nonce) by `nonces_come_from_the_links_secret_...`; netdebug.py's R3 (no deadline) and R4 (no replacing an unproven client) each fail the scratch kernel's check, which the committed netdebug.py fails too and this one passes (5 of 5).
+- **Fifth review, boots** (each passed): `make netdebug64-test` (82 s; gdb's session one, none refused), `make aarch64-netdebug-test` (104 s; boots 6 and 7 one session each, none refused), `make riscv64-netdebug-test` (41 s), `make quickboot64-test` (the shell in 2.635 s), `make boot64-test` (716 s) - this last because both stubs' packet loops changed.
+
 ## Not done
 
 - **Two CPUs at once.** No boot drives findings 3 and 4 (a step on one CPU while another takes a breakpoint, a breakpoint removed under a waiting CPU). They are host-tested as decisions (`Stub::trap`) and read; the per-CPU word has no test.
@@ -416,13 +431,14 @@ Asked for, and done:
 - **The I219's flush before a refused MAC reset** leaves its transmitter on; stopped by bus mastering and the AF reset only (`open_kept`'s comment).
 - **The gdb session's clock**: `clock::monotonic` is 0 until the clock is started, so a session begun before then never times out; the network wait comes after `start_clock` on every machine, so none is.
 - **The token is still seen**: in the menu's editor (`e`), which shows the line being typed at the console; in QEMU's `-append` argument, on the host's process list, in the `-kernel` tests; and in menu.cfg on the boot partition. A machine's menu.cfg is as secret as the token.
+- **A breakpoint inside the allocator hangs the stub**: the stub's stop and packet path allocate (`Stub::handle`'s answers, its breakpoints, the registers' encoding), so a stop with the allocator's lock held - a breakpoint in it, a panic there - waits on that lock for ever. Making the path allocation-free means rewriting `gdbstub.rs` around fixed buffers.
 - **A hello from anyone on the LAN replaces a pending challenge**: a stranger who keeps saying hello can keep a host's handshake from finishing (it says hello again every half second). Denial only: no session without the token's answer, and a running session is not touched.
 - **Not encrypted**: gdb's session is authenticated only. Memory and registers gdb reads cross the network in the clear; whoever is on it can read them, though not ask for them.
 - **The ring's emptying at a session's start or end** (`netcons`, Q8-Q10's other half) and the secrets' wiping are in the kernel binary and read only; the boots run one session each.
 - **LoongArch** was not built (no target installed here); its change is the one masked print.
 - **gdb's own TCP port with a token**: gdb cannot give the token, so it reaches netdebug.py through `--gdb-socket` (`target remote | nc -U PATH`); `--gdb` is for scripted clients.
 - **x86 `#DB` while attached, with K262's watchpoints:** which way a program's hardware watchpoint goes when it fires in the kernel (a copy to or from its memory) while gdb is attached, the stub's step path or the debugger's, was not examined. It is untested and unchanged here.
-- **The stub's heap use:** `Stub` and `Receiver` keep `Vec`s and answer with `Vec`s. A stop inside the allocator, with its lock held, could hang the stub. Unchanged.
+- **The stub's heap use:** `Stub` and `Receiver` keep `Vec`s and answer with `Vec`s (the allocator line above).
 - **The device's own reset** for a card without FLR (conventional PCI's e1000, an RTL8139): it is drained (bus mastering off, then Transactions Pending where there is one), not reset by its driver's own register.
 - A card given back keeps its BARs where the kernel placed them and the address space `map_mmio` gave its registers (not unmapped: nothing in the kernel unmaps that range yet).
 
@@ -479,3 +495,4 @@ Asked for, and done:
     - netdebug.py closes a second connection without touching the live one's state.
 
     Found: a comment naming a function that is not there (fixed), and x86's stub's docs would have said it takes no allocator's lock - it does (the known limit); they say so.
+  - Fifth round: TheKernel's and TheTaaJ's diffs read again before their commits. Checked: the pending challenge is reused only for its own host nonce, and a new one is made otherwise; the old session's key is wiped before the new session is written; no per-datagram path copies `Options` (the one `Token` copy is wiped); the stubs read `gdb_epoch` after each byte, so a byte that began a new session goes to a new reader; netdebug.py drops only an unproven client for a newcomer, and only after its deadline otherwise. Found nothing more.

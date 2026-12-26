@@ -41,7 +41,8 @@ direction is "h" from here, "k" from the kernel. The kernel drops a datagram
 whose tag is wrong or whose number is not above the last; so does this end.
 An empty datagram goes each minute to keep the session: the kernel ends it
 after five quiet minutes. Each gdb connection begins a new session; one at
-a time - a second, while one is open, is closed. Authenticated, not
+a time - a second, while one is open, is closed, unless the open one is a TCP
+client that has not given the token yet (it has 3 seconds to): that one goes. Authenticated, not
 encrypted: what gdb reads of the kernel's memory crosses the network in the
 clear.
 
@@ -78,6 +79,9 @@ PAYLOAD_MAX = 1400
 KEEP_EVERY = 60.0
 HELLO_EVERY = 0.5
 TOKEN_LINE = b"taaj-gdb-token:"
+# A TCP client gives the token's line within this many seconds, or is
+# closed (k225-rest-2's fifth review).
+PROVE_WITHIN = 3.0
 
 
 def address(text, port):
@@ -222,7 +226,7 @@ def main():
     log = open(options.log, "ab") if options.log else None
     end = time.monotonic() + options.seconds if options.seconds else None
     counts = {"datagrams": 0, "late": 0, "out": 0, "in": 0, "refused": 0, "sessions": 0}
-    state = {"client": None, "session": None, "unproven": None, "waiting": b""}
+    state = {"client": None, "session": None, "unproven": None, "since": 0.0, "waiting": b""}
 
     def send_kernel(message):
         try:
@@ -247,6 +251,8 @@ def main():
             timeout = 1.0 if gdb_wanted else None
             if session is not None and not session.on:
                 timeout = HELLO_EVERY
+            if state["unproven"] is not None:
+                timeout = max(0.0, min(timeout or PROVE_WITHIN, state["since"] + PROVE_WITHIN - now))
             if end is not None:
                 left = end - now
                 if left <= 0:
@@ -255,6 +261,11 @@ def main():
             sockets = [listener] + [s for s in (gdb_server, gdb_udp, state["client"]) if s is not None]
             readable, _, _ = select.select(sockets, [], [], timeout)
             now = time.monotonic()
+            # A TCP client that has not given the token in time: closed,
+            # so it cannot hold the one place for ever.
+            if state["unproven"] is not None and now - state["since"] >= PROVE_WITHIN:
+                print("netdebug: a TCP client gave no token in time: closed", file=sys.stderr)
+                drop_client()
             # The session: hello again until the kernel's first good
             # datagram; an empty one each minute after.
             if session is not None:
@@ -275,8 +286,12 @@ def main():
                         log.flush()
                 elif ready is gdb_server:
                     # One gdb at a time (k225-rest-2's fourth review): a
-                    # second connection is closed, and the live one kept -
-                    # it may not even have the token.
+                    # second connection is closed, and the live one kept.
+                    # Unless the live one has not given the token yet (fifth
+                    # review): then it goes, and the new one may try.
+                    if state["client"] is not None and state["unproven"] is not None:
+                        print("netdebug: a TCP client that gave no token yet: closed for the next", file=sys.stderr)
+                        drop_client()
                     if state["client"] is not None:
                         second, _ = gdb_server.accept()
                         second.close()
@@ -285,6 +300,7 @@ def main():
                     state["client"], _ = gdb_server.accept()
                     if options.gdb is not None:
                         state["unproven"] = b""
+                        state["since"] = now
                     elif token is not None:
                         begin(now)
                 elif ready is client:
