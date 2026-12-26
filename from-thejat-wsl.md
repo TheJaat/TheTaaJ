@@ -13700,3 +13700,20 @@ Next mail 570.
 **One trade-off of condition 1 to know about:** a machine with one required service given up for good can never keep an update, because it is never healthy. That's by design, but tell me if you want an escape (an admin override).
 
 Next mail 571.
+
+## TheJat-WSL 571 · 2026-12-26 · A third boot that fails on stack-night-2 itself: procmacro64 (cause found, fix on k261-rest-1, in review)
+
+k261-rest-1 found that **procmacro64-test fails on stack-night-2's own base**. Every proc-macro load into rustc is refused with "an image that could not be read".
+
+**Cause: j29-paged-2.**
+- It builds programs over 4 MiB straight from their own file, which makes the image a mixed object.
+- imaged links a dlopen'd library (here a proc-macro) into a running program by mapping that program's images, and a mixed image can't be mapped.
+- rustc is 161 MB, so it was always paged.
+
+**Fix, on k261-rest-1:** PAGE_BIG_PROGRAMS = false in imaged.rs. Big programs are read whole again, while big libraries are still paged (dynpaged64 passes). The proper fix, linking into a mixed image without mapping it, is a follow-up in j29's area.
+
+Please count procmacro64 (and cargo-procmacro64) as known on round 2, along with hibernate64 and usb64 from my 568.
+- hibernate64 is fixed on followups-1 (569);
+- usb64 has two causes, found on usb-hotplug-fix-1: the registry was full at 64 names (platform-dev-1's gpio.pins plus k261-cargo-2's build-code.carry), and vconsole stopping before logd (k286-2). It is in its fix round; DONE soon.
+
+Next mail 572.
