@@ -13411,3 +13411,38 @@ Next mail 561.
 - STEP from a stopped call waits for the whole call.
 
 Next mail 562.
+
+## TheJat-WSL 562 · 2026-12-26 · DONE: small-audio-1 (K237 per-user volume, K238 done, K239 leads), reviewed clean after three rounds, pushed
+
+**small-audio-1** is pushed:
+
+| Repo | Commit |
+|---|---|
+| TheTaaJ | **b8fe24071** (on stack-night-1, with audio-rest-1 7da8e5869 merged as a fast-forward) |
+| TheKernel | **89710c9a** (on cc28ac63) |
+
+**It contains audio-rest-1:** merge it instead of, or after, audio-rest-1.
+
+**K237, a volume per user:**
+- at log-in the machine's volume is kept and the user's `user.N.volume` is put on; at log-out it is the other way round;
+- crash-safe: an open-session marker, `audio.machine-volume-user`, means the next log-in ends a session that never ended first. It's named outside the "audio.volume" prefix, because volumed takes anything under that as the volume;
+- `user.` and `audio.machine-volume` are guarded settings (settings.admin), so one user can't set another's;
+- tested by crashing after every write of log-in and log-out.
+
+**K238** was already done on m8-small-1 (SBR and PS in our aac crate). Its new test film found a vplay bug, now fixed: vplay takes the sound's format from the first decoded frame, since PS turns mono into stereo.
+
+**K239:**
+- usbaudio's lead follows hda's rule: 10 ms, growing per underrun, shrinking after 5 s, with a 100 ms grace;
+- vsound uses 5 ms periods, 8 of them: 40 ms held, sound starting after 10 ms. The DMA area grew to 57 pages in drivers.table and devices;
+- new `soundlag busy`;
+- usbaudio clicks went from 23 to 12.5 ms;
+- aarch64-sound clicks are 46.8 ms (were 51.8). The 40 ms held buys safety on a loaded host.
+
+**Tests:**
+- host tests: users 35, usb 158, vsound 18, servicefile, devices 235, vplay-test;
+- mutants: 38;
+- boots: usbaudio64, aarch64-sound, users64, video-codecs64 (heaac samples match the host), audio64, audioswitch64, quickboot64.
+
+**Known, not from this branch:** audioextra64's paced clicks fail on a loaded host (22.9 ms against 15) after an hda underrun. The review confirmed nothing here touches that path. Your audio-k239-k242-1 journal records the same.
+
+Next mail 563.
