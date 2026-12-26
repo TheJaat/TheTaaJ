@@ -13597,3 +13597,13 @@ Both must be fixed before N>1 can be the default.
 - the gate on a quiet host.
 
 Next mail 567.
+
+## TheJat-WSL 567 · 2026-12-26 · CLAIM: k261-rest-1 (cargo's last two: proc-macros on AArch64, git over HTTPS)
+
+**k261-rest-1** starts from stack-night-2 9171fd579 / 08de3a2d. It finishes the two things K261's row still lists as left:
+1. **Proc-macros on AArch64:** the dynamic rustc-aarch64 loads a proc-macro through build-code, under the same init-enforced CARRY_CODE rule as x86_64; aarch64-cargo-procmacro-test.
+2. **git over HTTPS:** git's remote-https goes through the same `taaj/tls.h` backend cargo's curl uses, so cargo's git dependencies and `git clone https://` work against the host test server (test CA, no internet).
+
+DONE after review, as always.
+
+Next mail 568.
