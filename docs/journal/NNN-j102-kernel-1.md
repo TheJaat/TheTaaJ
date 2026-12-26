@@ -96,6 +96,7 @@ And `kernels good`'s order: KernelUp (check, record) - boot.state and `unrun` wr
 | Which `slot=` init takes | The command line's last word | The first (the first version: a menu entry's own word came before the loader's) |
 | Where boot.state's logic lives | `taajfs::boot_state`, host-tested | In kernels.rs (no host tests for no_std programs); a new crate (the workspace's exclude list, Cargo.lock) |
 | The kernel as a package (`pkg update` calling `kernels try`) | Not here | pkg.rs and pkgboot.rs are being rewritten by `j100-updater-1/2` (unmerged): see Not done |
+| The EFI system partition's size | 64 MiB: `install`'s `ESP_SECTORS`, and the ESPs ab-test, tpm-update-test and efi-test make. The user, 2026-12-26: 64 MiB, so kernels A and B at ~16.8 MB each fit with room | 32 MiB: since stack-night-1 the kernel is 16.8 MB, and two no longer fitted ("Disk full"; `kernels try` would answer "no room left"). Not changed: the PC ISO's 32 MiB EFI image (El Torito counts it in 16 bits of sectors, and it carries one kernel), and AArch64's 32 MiB (an 8.4 MB kernel, two fit) |
 
 ## Bugs
 
@@ -327,6 +328,27 @@ The review proved the eighth review's rule for every seal (`seal_copies` is the 
 - **K296 put in the `crypto` lane** (docs/lanes.md): stack-night-1's tpm-crb-1 opened it in era-29.md and in no lane, so lanes-check, and with it ready-check, refused the merged tree.
 - **tpm-update-test** runs with `TPM_LEGACY` in both of stack-night-1's runs (tpm-tis and tpm-crb); keyring-tpm-test's header has both sides' words.
 
+## The EFI system partition: 64 MiB (the twelfth commit)
+
+The user decided on 2026-12-26 that the partition is 64 MiB. What changed:
+- `install` makes it 64 MiB (`ESP_SECTORS`). TaajFS starts at sector 133120, not 67584.
+- ab-test.sh, tpm-update-test.sh (both of its ESPs) and tools/efi-test.sh make 64 MiB ESPs. They put two kernels on it.
+- install-test.sh's target disk is 128 MiB, not 96, so the installed TaajFS stays at 62 MiB. Its patterns for the layout follow: the ESP's sectors 2048 to 133119, TaajFS from 133120, "EFI system partition 64 MiB".
+- documentation/02-booting.md has the new size (the disk's layout, the decision table, the summary).
+
+Checked and left as they are:
+- The PC ISO's EFI image stays 32 MiB (`ESP64_KIB`): El Torito counts it in 16-bit sectors, and it carries one kernel. `install` makes its partition from /boot, not from that image.
+- AArch64's partition image stays 32 MiB (`A64_ESP_KIB`): its 8.4 MB kernel fits twice. Its comment no longer says "as the installer's".
+- `tfstool gpt` sizes the partition from the image it is given.
+- fs finds TaajFS by its GUID; neither the loaders nor taajfs::partition hold an ESP size.
+- stick-install-test's 64 MiB first disk is never installed to.
+- The `fat` crate's `format_as_mkfs_fat` range (16 to 128 MiB) is for the images only; `install` formats with `fat::format`, which takes any size.
+
+Tests (KVM, 2026-12-26, no temporary edits):
+- **Passed:** ab64-test, tpmupdate64-test (both runs, tpm-tis and tpm-crb, all their boots), stickinstall64-test, install64-test, efi64-test.
+- **First runs of install64-test and efi64-test failed on the tests' own stale numbers, fixed and rerun to pass:** install-test.sh still expected `install: disk 1: 96 MiB` for its now 128 MiB disk, and efi-test.sh copied 32 MiB out of the disk for fsck.fat ("Failed to read sector 131071"); it copies 64 now.
+- **Independent review** before the commit: two findings, both taken - the stale `96 MiB` pattern, and a placeholder left in this entry. Stale comments it found were fixed too: kernels.rs ("an install's partition is that size too"), the `fat` crate's sizes of the images' partitions, and documentation/09-drivers-and-devices.md's `disk 1: 64 MiB`. The comment fixes came after the build the boots ran on; they change no code.
+
 ## Tests
 
 - **Host:**
@@ -493,7 +515,7 @@ The review proved the eighth review's rule for every seal (`seal_copies` is the 
 - **Host:** keyring 55 pass (with stack-night-1's Wi-Fi tests), servicefile 56 + 6, protocols 54 (`VERSION == 13`), tpm2 37, taajfs boot_state 9, `make idl-check` clean, lanes-check clean.
 - **Independent review** of the staged merge: all seven decisions checked. It found one real break. `tpm2/src/crb_tests.rs` (stack-night-1's tpm-crb-1) still called the two-argument `seal`, so tpm2's host tests did not compile; it now passes `None`, as tis_tests does. It also found stale words: documentation/02-booting.md's copy of `kernels.rs`' header (with an older second copy after it, now gone), the kernels manifest's comment, and the placeholder in this journal. All fixed.
 - **Boots** (KVM, 2026-12-26, the merged image): **keyringtpm64-test passed**, **tpm64-test passed**, **wifi64-test passed**, **quickboot64-test passed**, **boot64-test passed** (with smp64-test).
-- **ab64-test and tpmupdate64-test failed on stack-night-1's ESP size, not on this branch.** Both stopped at their first `mcopy`: "Disk full". stack-night-1's kernel is 16.8 MB (its own log: 16,799,960 bytes; 16,848,920 here). Two of them, kernel A and kernel B, do not fit the 32 MiB ESP these tests make, which is the size `install` makes (`ESP_SECTORS`). So on stack-night-1 an installed disk cannot hold kernels A and B either: `kernels try` would answer "no room left". This merge does not change that; it is reported, not decided here (the installer's ESP, or the kernel's size). To check this branch's code anyway, both tests were run with a 64 MiB ESP: a change to their `mkfs.fat` lines made for the run alone, put back after, and not committed. With it: **ab64-test passed**, **tpmupdate64-test passed** (both runs, tpm-tis and tpm-crb, all their boots).
+- **ab64-test and tpmupdate64-test failed on stack-night-1's ESP size, not on this branch.** Both stopped at their first `mcopy`: "Disk full". stack-night-1's kernel is 16.8 MB (its own log: 16,799,960 bytes; 16,848,920 here). Two of them, kernel A and kernel B, do not fit the 32 MiB ESP these tests make, which is the size `install` makes (`ESP_SECTORS`). So on stack-night-1 an installed disk cannot hold kernels A and B either: `kernels try` would answer "no room left". This merge does not change that; it was reported, not decided here (the installer's ESP, or the kernel's size); the user later chose a 64 MiB ESP (the twelfth commit, below). To check this branch's code anyway, both tests were run with a 64 MiB ESP: a change to their `mkfs.fat` lines made for the run alone, put back after, and not committed. With it: **ab64-test passed**, **tpmupdate64-test passed** (both runs, tpm-tis and tpm-crb, all their boots).
 - The manifest comment and the documentation changed after the image was built; boot64-test rebuilt the image with them before it booted.
 
 ### After the eighth review (the tenth commit)
@@ -549,6 +571,7 @@ The review proved the eighth review's rule for every seal (`seal_copies` is the 
 - `make keyringtpm64-test` (UEFI with OVMF_CODE_4M.fd; the other firmware OVMF_CODE_4M.secboot.fd with SMM; a BIOS start with the TPM: nothing tried, nothing sealed).
 - `make ab64-test` (`kernels try` with no TPM copy: no new line), `make tpm64-test`, `make boot64-test`, `make quickboot64-test`.
 - By hand on a PC with a TPM (UEFI): `keyring tpm seal`, `kernels try --sealed boot/kernel.elf` (a new build), reboot: no passphrase; then `kernels back`, reboot: the old kernel, no passphrase. The owner authorization must be empty (keyd says so otherwise). A BIOS start: `keyring tpm seal` refused, with why.
+- Reviewed (the 64 MiB EFI system partition, the twelfth commit, before committing): the whole `git diff --cached` of both repositories read as a reviewer, after an independent review (its points taken). Checked: `ESP_SECTORS` and the layout install-test.sh expects (2048 to 133119, TaajFS from 133120, 62 MiB on 128 MiB); every ESP the tests make is 65536 KiB; efi-test's fsck copy is 64 MiB; the ISO's and AArch64's 32 MiB images left on purpose, and said why; no other 32 MiB assumption (Makefile, tools, scripts, loaders, fs, taajfs::partition, kernels.rs); the docs.
 - Reviewed (the ninth review's fixes, the eleventh commit, before committing): the whole `git diff --cached` read as a reviewer, after an independent review (its point taken). Checked: TpmForget moves the counter two on whenever there is one, NO_SUCH too, each increment read back, and says when it cannot; `first_unseals` cleared before the first increment of every seal; Promote put in place only once a staged copy unseals and unlocks the ring, its messages, and the boot test's patterns; the failures after the first increment say the copies in place are ended; the idl's TpmForget and the generated files; the model's Forget and belief checks against keyd; the temporary 64 MiB partition not committed; no debug output.
 - Reviewed (the eighth review's fix, the tenth commit, before committing): the whole `git diff --cached` read as a reviewer, after an independent review (no correctness bug; its points taken). Checked: `seal_steps` and keyd's order (read, one increment confirmed, seal for one above, stage, one increment, promote); every path that writes a copy goes through it; `staged_fate` rolls forward from exactly one below; the file's second word written as zeros, never read, a de90148e6 file still opening; no `record_sealed`, `seal_plan`, `INCREMENTS_MAX` or `move_to` left; the idl's version 13 wording and the generated files; the temporary 64 MiB partition not committed; no debug output.
 - Reviewed (the merge with stack-night-1, the ninth commit, before committing): the whole staged merge read as a reviewer, after an independent review (its one break, tpm2's crb test, fixed; its stale words fixed). Checked: every conflict's decision (keyring version 13 over 12, abi.lock's 11 and 12 as stack-night-1's; `kernels` on the efi service, its order of writes and keyd calls as before; keyd's handles 9 and 10 and its narrow lists; init's 217 and `["efi", "keyring.kernels"]`; both tpm-update-test runs given TPM_LEGACY; the kernel merge's scripts with both TPM_DEVICE and TPM_LEGACY); that the temporary 64 MiB ESP is not committed; no debug output.

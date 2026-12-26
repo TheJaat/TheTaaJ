@@ -1897,7 +1897,7 @@ Where the analogy stops being accurate: here the try is counted *before* you set
 
 **The installed disk** (entry 257, K12 and K134). `install` (in `user/src/bin/install.rs`) writes a GPT with two partitions:
 
-- an EFI system partition of 32 MiB at 1 MiB, FAT, holding `\EFI\BOOT\BOOTX64.EFI`, `\kernel\kernel.elf` and `\kernel\menu.cfg` if `/boot` has one;
+- an EFI system partition of 64 MiB at 1 MiB, FAT, holding `\EFI\BOOT\BOOTX64.EFI`, `\kernel\kernel.elf` and `\kernel\menu.cfg` if `/boot` has one;
 - TaajFS on the rest of the disk, with every file of the running system.
 
 On its own, `install` only says what it would write. `install --erase-target` writes it. It reads the boot files from `/boot` before writing anything; without them the disk is untouched. The target is a second disk (virtio, SATA or NVMe), which init starts a driver for and registers as `install.disk`; only the shell's `install` is given that channel.
@@ -2076,7 +2076,7 @@ From entries 257, 258 and 316, which have no decision tables; reasons quoted fro
 | Decision | Chosen | Rejected, and why |
 |---|---|---|
 | Where kernels live (K134) | The EFI system partition | A loader that reads TaajFS: UEFI firmware reads FAT anyway, "The loader needs no TaajFS reader, and the kernel is replaced by writing a file in FAT, which TheTaaJ's `fat` crate (J68) can do" (entry 257). |
-| ESP size | 32 MiB | Smaller: room for about nine kernels of 3.4 MiB, enough for A, B and a few old ones (entry 257). |
+| ESP size | 64 MiB (32 until j102-kernel-1) | Smaller: 32 MiB held about nine kernels of 3.4 MiB, enough for A, B and a few old ones (entry 257); at 16.8 MB a kernel it no longer held A and B, and the user chose 64 MiB (2026-12-26, j102-kernel-1). The PC's ISO keeps a 32 MiB EFI image: El Torito counts it in 16 bits of sectors, and it carries one kernel. |
 | Confirmation | The flag `--erase-target`, no second question | "are you sure?": "so that a script and a test can run it. The flag's name says what it does" (entry 257). |
 | When a try is counted | Before the kernel runs | After: "A kernel that hangs or resets the machine is not tried again and again" (entry 258). |
 | What "came up" means | init has started every service, not in a recovery start | A stricter check: entry 258 lists it as a policy for later. |
@@ -2535,7 +2535,7 @@ The decoding is tested on the host by `make kernel64-test`, which runs the kerne
 - The image is an ISO 9660 CD with El Torito BIOS and UEFI entries, an MBR in its system area, the ESP appended as partition 2, and on a stick a TaajFS partition 3. TheTaaJ writes it with its own `mkiso` (entry 330), reproducibly.
 - The kernel starts in `_start` (64 KiB stack in `.bss`, then `kernel_main`), linked at `0xFFFFFFFF80100000` and loaded at 1 MiB.
 - The UEFI loaders have a boot menu (`\kernel\menu.cfg`) with editable command lines; on AArch64 the line goes to the device tree's `/chosen` `bootargs`. init reads `recovery` and `slot=`.
-- `install --erase-target` writes a GPT with a 32 MiB ESP and TaajFS. The ESP holds kernels A and B and `boot.state`; a try is counted before the kernel runs, and `kernels good` marks a kernel good once init has started every service. Installed disks boot by UEFI and, since entry 316, by BIOS.
+- `install --erase-target` writes a GPT with a 64 MiB ESP and TaajFS. The ESP holds kernels A and B and `boot.state`; a try is counted before the kernel runs, and `kernels good` marks a kernel good once init has started every service. Installed disks boot by UEFI and, since entry 316, by BIOS.
 - The UEFI loader can put the kernel at another 2 MiB step in the first GiB, at random with `place=random`; the kernel learns the offset from the boot info.
 - With Secure Boot on, the loader boots only a kernel with a good Ed25519 signature, and measures the kernel into TPM PCR 9 either way (entry 349).
 - The first boot outside QEMU, in VMware, found a far-pointer bug in the VESA code and an unreliable PIT measurement, fixed by reading clock frequencies from CPUID leaf `0x40000010`.

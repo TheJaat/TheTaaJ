@@ -5303,8 +5303,9 @@ ifeq ($(HAVE_A64_UEFI),yes)
 	$(MAKE) -C $(UEFI_DIR) ROOT_DIR=$(abspath bootloader) MONOCYPHER=$(abspath $(MONOCYPHER_DIR)) KEY_HEADER_DIR=$(abspath $(KERNEL_KEY_DIR)) aarch64
 	$(KERNEL_SIGN) sign $(KERNEL_KEY) $(KERNEL_A64_IMAGE)
 	@rm -f $(A64_ESP_IMG)
-	@# 32 MiB, as the installer's: the kernel is 8.4 MB, and crashrec-test
-	@# puts a second one beside it - 16 no longer held two (m1-fixes-1).
+	@# 32 MiB: the kernel is 8.4 MB, and crashrec-test puts a second one
+	@# beside it - 16 no longer held two (m1-fixes-1). (The installer's,
+	@# the PC's, is 64 MiB since j102-kernel-1.)
 	$(MKFS_FAT) -C -n $(ESP_LABEL) $(A64_ESP_IMG) $(A64_ESP_KIB) >/dev/null
 	$(call esp-files,$(A64_ESP_IMG),$(A64_ESP_FILES))
 else

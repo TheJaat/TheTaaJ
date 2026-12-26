@@ -358,8 +358,9 @@ fn try_kernel(file: &str, sealed_only: bool) -> Result<(), String> {
     // The slot being replaced goes first, and the state stops trying it:
     // the partition then needs room for two kernels, not three. With the
     // old one kept until the rename, three kernels of 10.7 MiB did not
-    // fit in the 32 MiB partition (ab64-test: "no room left"), and an
-    // install's partition is that size too. The good kernel is never
+    // fit in the 32 MiB partition (ab64-test: "no room left"), which an
+    // install's partition was too (64 MiB since j102-kernel-1, for two
+    // kernels of 16.8 MB). The good kernel is never
     // touched; a write that fails leaves it, and the state says it.
     if state.trying == other {
         write_state(&mut esp, state.untried())?;
