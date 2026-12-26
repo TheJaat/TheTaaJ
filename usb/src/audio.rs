@@ -716,6 +716,68 @@ impl Pace {
     }
 }
 
+/// What a speaker's driver keeps ahead of it, in ms (K239,
+/// small-audio-1): `hda::Player`'s rule (k239-lead-1), which usbaudio
+/// asserts these equal. It starts at `LEAD_MS`; an underrun makes it
+/// `LEAD_STEP_MS` longer, up to `LEAD_MOST_MS`; after `RELAX_MS` of
+/// sound played with no underrun, a lead that grew is a step shorter
+/// again, down to `LEAD_MS`. Every underrun and every step back starts
+/// the `RELAX_MS` again, so a bus that cannot keep the short lead has an
+/// underrun at most every few seconds, not at each step back.
+pub const LEAD_MS: u32 = 10;
+pub const LEAD_STEP_MS: u32 = 10;
+pub const LEAD_MOST_MS: u32 = 100;
+pub const RELAX_MS: u32 = 5000;
+
+/// A stream's lead (`LEAD_MS`'s rule), counted in the speaker's frames
+/// played - what the bus has answered - since the stream's start.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Lead {
+    rate: u32,
+    ms: u32,
+    most: u32,
+    /// The frames played at the last underrun or step back.
+    steady_since: u64,
+}
+
+impl Lead {
+    pub const fn new(rate: u32) -> Lead {
+        Lead { rate, ms: LEAD_MS, most: LEAD_MS, steady_since: 0 }
+    }
+
+    /// The lead now, in ms.
+    pub const fn ms(&self) -> u32 {
+        self.ms
+    }
+
+    /// The longest it was since `new`, in ms.
+    pub const fn most(&self) -> u32 {
+        self.most
+    }
+
+    /// The lead now, in frames at the speaker's rate.
+    pub fn frames(&self) -> usize {
+        (u64::from(self.rate) * u64::from(self.ms) / 1000) as usize
+    }
+
+    /// The speaker ran dry with `played` frames played: a step longer.
+    pub fn underrun(&mut self, played: u64) {
+        self.ms = (self.ms + LEAD_STEP_MS).min(LEAD_MOST_MS);
+        self.most = self.most.max(self.ms);
+        self.steady_since = played;
+    }
+
+    /// `played` frames played so far: a lead that grew, steady for
+    /// `RELAX_MS` since, a step shorter.
+    pub fn played(&mut self, played: u64) {
+        let relax = u64::from(self.rate) * u64::from(RELAX_MS) / 1000;
+        if self.ms > LEAD_MS && played >= self.steady_since.saturating_add(relax) {
+            self.ms = self.ms.saturating_sub(LEAD_STEP_MS).max(LEAD_MS);
+            self.steady_since = played;
+        }
+    }
+}
+
 /// The sound buffer a speaker's class driver writes its packets into
 /// (K240): DMA memory of its own, init's, handed over as the sticks'
 /// buffer is. Sixteen pages: each batch of packets is in a page of its
@@ -1338,6 +1400,46 @@ pub(crate) mod tests {
         assert_eq!(p.frames(0, 1000, 1000), 0);
         let mut p = Pace::new(RATE_MOST);
         assert_eq!(p.frames(BATCH_PACKETS_MAX, u32::MAX, usize::MAX), RATE_MOST as usize * BATCH_PACKETS_MAX);
+    }
+
+    #[test]
+    fn a_lead_grows_with_underruns_and_steps_back_after_steady_playing() {
+        // 48 kHz: 10 ms is 480 frames, 5 s 240000.
+        let mut l = Lead::new(48_000);
+        assert_eq!((l.ms(), l.most(), l.frames()), (10, 10, 480));
+        // Steady from the start: never shorter than LEAD_MS.
+        l.played(10_000_000);
+        assert_eq!(l.ms(), 10);
+        // Two stalls: 30 ms.
+        l.underrun(1000);
+        l.underrun(2000);
+        assert_eq!((l.ms(), l.most(), l.frames()), (30, 30, 1440));
+        // Not back before 5 s from the last underrun.
+        l.played(2000 + 239_999);
+        assert_eq!(l.ms(), 30);
+        // One step at 5 s, not two.
+        l.played(2000 + 240_000);
+        assert_eq!((l.ms(), l.most(), l.frames()), (20, 30, 960), "the lead now, not its longest");
+        l.played(2000 + 240_000 + 239_999);
+        assert_eq!(l.ms(), 20, "the step back starts the 5 s again");
+        l.played(2000 + 480_000);
+        assert_eq!((l.ms(), l.most()), (10, 30));
+        // An underrun after a step back starts the 5 s again too.
+        l.underrun(1_000_000);
+        l.played(1_000_000 + 239_999);
+        assert_eq!(l.ms(), 20);
+        l.played(1_000_000 + 240_000);
+        assert_eq!(l.ms(), 10);
+        // At most LEAD_MOST_MS, however many underruns.
+        for n in 0..20 {
+            l.underrun(2_000_000 + n);
+        }
+        assert_eq!((l.ms(), l.most(), l.frames()), (100, 100, 4800));
+        // A huge count does not overflow; 44.1 kHz rounds down.
+        l.played(u64::MAX);
+        assert_eq!(l.ms(), 90);
+        assert_eq!(Lead::new(44_100).frames(), 441);
+        assert_eq!(Lead::new(RATE_MOST).frames(), RATE_MOST as usize / 100);
     }
 
     #[test]
