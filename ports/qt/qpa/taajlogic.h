@@ -87,6 +87,8 @@ public:
 
 private:
     bool held_ = false;
+    // Tab's press was Backtab: its release is too, if Shift went first.
+    bool backtab_ = false;
     KeyEvent pending_{};
     bool down_[KEY_CODES] = {};
 };

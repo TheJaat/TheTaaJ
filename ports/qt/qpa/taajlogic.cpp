@@ -171,7 +171,12 @@ std::vector<KeyEvent> KeyAssembler::keycode(uint16_t code, bool down, uint8_t bi
         if (known)
             down_[code] = false;
         const Qt::KeyboardModifiers mods = modifiers(bits, code);
-        out.push_back(KeyEvent{false, keyFor(code, std::string(), mods), mods, std::string(), false, code});
+        int key = keyFor(code, std::string(), mods);
+        if (key == Qt::Key_Tab && backtab_)
+            key = Qt::Key_Backtab;
+        if (key == Qt::Key_Tab || key == Qt::Key_Backtab)
+            backtab_ = false;
+        out.push_back(KeyEvent{false, key, mods, std::string(), false, code});
     }
     return out;
 }
@@ -184,6 +189,8 @@ std::vector<KeyEvent> KeyAssembler::bytes(const uint8_t *bytes, size_t length)
         held_ = false;
         pending_.text = t;
         pending_.key = keyFor(pending_.code, t, pending_.modifiers);
+        if (pending_.key == Qt::Key_Backtab || pending_.key == Qt::Key_Tab)
+            backtab_ = pending_.key == Qt::Key_Backtab;
         out.push_back(pending_);
         return out;
     }
@@ -200,6 +207,8 @@ std::vector<KeyEvent> KeyAssembler::flush()
     if (held_) {
         held_ = false;
         pending_.key = keyFor(pending_.code, std::string(), pending_.modifiers);
+        if (pending_.key == Qt::Key_Backtab || pending_.key == Qt::Key_Tab)
+            backtab_ = pending_.key == Qt::Key_Backtab;
         out.push_back(pending_);
     }
     return out;
@@ -208,6 +217,7 @@ std::vector<KeyEvent> KeyAssembler::flush()
 void KeyAssembler::reset()
 {
     held_ = false;
+    backtab_ = false;
     std::memset(down_, 0, sizeof down_);
 }
 

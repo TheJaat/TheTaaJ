@@ -122,6 +122,21 @@ static void assembler()
     CHECK(out.size() == 1 && out[0].key == Qt::Key_Tab);
     out = k.keycode(15, false, 0);
     CHECK(out.size() == 1 && out[0].key == Qt::Key_Tab);
+    // Shift let go before Tab: the release is still Backtab, once.
+    k.keycode(15, true, SHIFT);
+    k.flush();
+    out = k.keycode(15, false, 0);
+    CHECK(out.size() == 1 && out[0].key == Qt::Key_Backtab);
+    k.keycode(15, true, 0);
+    k.flush();
+    out = k.keycode(15, false, 0);
+    CHECK(out.size() == 1 && out[0].key == Qt::Key_Tab);
+    // Focus lost between them: reset forgets the Backtab.
+    k.keycode(15, true, SHIFT);
+    k.flush();
+    k.reset();
+    out = k.keycode(15, false, 0);
+    CHECK(out.size() == 1 && out[0].key == Qt::Key_Tab);
     CHECK(keyFor(15, "", Qt::ShiftModifier) == Qt::Key_Backtab);
     CHECK(keyFor(30, "A", Qt::ShiftModifier) == Qt::Key_A);
 

@@ -74,7 +74,16 @@ QTaajWindow::QTaajWindow(QWindow *window)
     });
     m_keyLate.setSingleShot(true);
     m_keyLate.setInterval(20);
-    QObject::connect(&m_keyLate, &QTimer::timeout, this, [this] { keys(m_keys.flush()); });
+    // What waits is read first: the KEY bytes may have come after the
+    // notifier last fired; only a press still alone goes without text.
+    QObject::connect(&m_keyLate, &QTimer::timeout, this, [this] {
+        const QPointer<QTaajWindow> self(this);
+        drain();
+        if (self && m_keys.held()) {
+            m_keyLate.stop();
+            keys(m_keys.flush());
+        }
+    });
 }
 
 QTaajWindow::~QTaajWindow()
