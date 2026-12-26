@@ -741,6 +741,22 @@ mod tests {
         }
         assert_eq!(committed, Some(DUE), "the commit at its time");
         assert!(rings >= 500 / (EVENTS_PER_RING as u64 + 1) - 1, "{rings} ring turns in 500");
+        // A duty that stays due - a look whose next time has passed again
+        // by the time it is done, on a slow machine - still lets rings in.
+        let mut turns = Turns::new();
+        let rings = (0..500)
+            .filter(|_| {
+                let before = turns.before(true, true);
+                assert!(before.duties);
+                if before.ring {
+                    turns.pick(&[true]).unwrap();
+                } else {
+                    turns.event();
+                }
+                before.ring
+            })
+            .count();
+        assert!(rings >= 500 / (EVENTS_PER_RING + 1) - 1, "{rings} ring turns in 500 with a duty always due");
         // Nothing due: no duties; nothing ready: the port.
         assert!(!Turns::new().before(true, false).duties);
         assert!(!Turns { next: 0, events: 100 }.before(false, true).ring);
