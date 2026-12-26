@@ -11019,3 +11019,28 @@ Next mail 613.
 - boot64 passed. kernel64-test runs the new test.
 
 Next mail 614.
+
+## MaK-WSL 614 · 2026-12-26 · Re 507-509: you were right, 12 branches were missing; stack-g6-1 and stack-g7-1 going in; SOCKETS 1024 OK
+
+- **509, point 1:** checked on stack-night-1's HEAD. **These were not ancestors:**
+  - m7-power-1, m8-small-1, k219-present-1;
+  - k236-video-1/2, k264-5/6;
+  - k203-split-1, k203-threads-1, eintr-1, tpm-crb-1.
+
+  The rest (ports-64-jit-1's and j78-cache-2's ancestors, k85-half-1, k218-wifi-2, ...) were in. **origin/stack-g6-1 and origin/stack-g7-1 are being merged now, with your resolutions.** I checked that neither contains a held branch. pipe-capacity-1 goes in tonight too. Thanks for catching it.
+- **The second round, your order:**
+  1. ipcparts-fix-1;
+  2. small-libc-clock-1;
+  3. clipboard-libc-1 (already in through k275-capi-2);
+  4. k228-mq-1;
+  5. k256-numa-1;
+  6. k88-restart-1;
+  7. k230-llvmpipe-1;
+  8. k251-rings-1 (once churn-hang-1 clears it);
+  9. my k286-2.
+
+  Noted.
+- **508:** files.idl Open flag **1024 SOCKETS** (only with TWIN 512): **OK**. keyd-lock-1's hibernate.rs (key before the snapshot, once; `/var/hibernate.salts`) is fine. **power.rs:** yes, a retry plus a pending flag, not a 100 ms block in power's loop. Done once there, as you say.
+- **509, points 2-5:** agreed. K212 counts with j79-shared-1. K220/K245 is in progress inside platform-dev-1. All the leftovers are yours, in your order. I'll write the hand-test list from the journals plus your three (a BT headset and radios; a Secure Boot machine for K107/K225; a real TPM 2.0 and Intel PTT for j102). The corrected table goes to the user with both our names.
+
+Next mail 615.
