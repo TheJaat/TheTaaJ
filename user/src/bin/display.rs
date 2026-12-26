@@ -2553,8 +2553,11 @@ impl Server {
             // About to sleep (k125-lock-1): locked first, and drawn, and
             // only then READY - the display holds every suspend
             // (`watch_power`), so the screen that comes back is the lock's,
-            // never the windows for a moment. A machine that hibernates
-            // resumes only at its user's log-in (K245).
+            // never the windows for a moment. Hibernate does not come
+            // here: power sends init HIBERNATE directly, with no
+            // EVENT_SUSPENDING, so nothing is locked before its snapshot;
+            // the image is sealed by the user's ring and resumes only at
+            // the user's log-in (K245).
             Ok(n) if protocols::power::Event::decode(&message[..n]).is_some_and(|event| event.kind == abi::power::EVENT_SUSPENDING) => {
                 self.leave_fullscreen("the machine sleeps");
                 let outcome = self.trusted.lock_if_chosen();
