@@ -219,6 +219,16 @@ Found: the survived mutant (the NotThere clear was hidden by the refill clear; t
 
 Found: the survived mutant 24, and that `shared_after` looked up objects by the path after the request, which a rename by that request had changed. It now keeps the ids it found before.
 
+**Boots after the third review (one object per file), each passed** (kernel 0aed29cd, TheTaaJ 4f8094306), one at a time:
+- smp64-test.
+- boot64-test: "library: 763 checks, all passed". The new check is "two mappings of different lengths are one page". "/clibtwo: its shared object let go: 2 of its 4 pages read" appears once, where the second design printed two objects. "/clibshared: ... 67 of its 16384 pages read" is as before.
+- paged64-test and aarch64-paged-test: mmappaged's "16 pages written through one mapping, seen in another and by pread; a pwrite seen; kept after munmap: 0 wrong"; "/mapped.big: ... 256 of its 1544 / 1543 pages read".
+- fsbench64-test, dynpaged64-test, swap64-test.
+- quickboot64-test: 1.689 s to the shell.
+- aarch64-test: "all passed"; its KERNEL STACK OVERFLOW lines come from its fault boots.
+
+No "never settled" or "could not be written back" line in any of them.
+
 **Boots after the second review's fixes, each passed** (kernel d906aaf6, TheTaaJ 9890b32df), one at a time:
 - smp64-test.
 - boot64-test: "library: 762 checks, all passed", with "/clibshared: ... 67 of its 16384 pages read" as before.
