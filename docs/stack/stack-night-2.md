@@ -669,3 +669,21 @@ LOG 9, GROUP 10, ERROR_ELSEWHERE 11, CODE 12, EXEC 20).
   never read, sync.rs's futex functions in fileserver's sync_lock test),
   all from the branches' own test code (keyd-lock-1, j67-taajfs-1, ...),
   none from a resolution here; the targets above build without any.
+
+## Smoke boots
+
+- aarch64-test passed (216 s), gui64-test passed (215 s), ab64-test
+  passed (54 s; round 1's 32 MiB ESP failure is gone), tpmupdate64-test
+  passed (1304 s).
+- **boot64-test failed** (773 s): `FAIL: no output matching "^library:
+  [0-9]+ checks, all passed"` - clib said "FAILED: killpg of the child's
+  group: the child stops" and "kill -child: the child's group
+  continues". Cause: clib's job-control check is k261-macros-1's (each
+  process a group of its own, numbered as the process), and k45-tty-1
+  (merge 9) made process groups real - a child started without
+  POSIX_SPAWN_SETPGROUP is in its parent's group (ctty.c checks
+  getpgid(plain) == getpgrp()), so killpg(child) is ESRCH. Fix:
+  libc/programs/clib.c checks that killpg(child) and kill(-child) are
+  ESRCH and the child runs on; a group of its own stopped and continued
+  is ctty.c's `group` check (k45). Proof: boot64-test passed on the
+  rerun (735 s).

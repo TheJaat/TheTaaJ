@@ -2920,12 +2920,14 @@ static void job_control(void)
         check(kill(child, SIGCONT) == 0 && poll_change(child, &status, WCONTINUED) == child && WIFCONTINUED(status),
               "kill SIGCONT, then waitpid WNOHANG|WCONTINUED: the continue");
         check(waitpid(child, &status, WNOHANG | WUNTRACED | WCONTINUED) == 0, "asked again, 0: a continue is told once");
-        /* killpg (k261-macros-1): the child is a group of its own. */
-        check(killpg(child, SIGSTOP) == 0 && waitpid(child, &status, WUNTRACED) == child && WIFSTOPPED(status) &&
-                  WSTOPSIG(status) == SIGSTOP,
-              "killpg of the child's group: the child stops");
-        check(kill(-child, SIGCONT) == 0 && waitpid(child, &status, WCONTINUED) == child && WIFCONTINUED(status),
-              "kill -child: the child's group continues");
+        /* killpg of a child's number (k261-macros-1, then k45-tty-1): a
+         * child started without POSIX_SPAWN_SETPGROUP is in this
+         * program's group (POSIX), so no group has its number - ESRCH,
+         * and the child goes on running. (A group of its own, stopped
+         * and continued by killpg and kill(-group): ctty.c's `group`.) */
+        check(killpg(child, SIGSTOP) == -1 && errno == ESRCH && waitpid(child, &status, WNOHANG | WUNTRACED) == 0,
+              "killpg of a child's number: ESRCH, the child is in this program's group");
+        check(kill(-child, SIGCONT) == -1 && errno == ESRCH, "kill -child: ESRCH, no group of that number");
 
         check(kill(child, SIGSTOP) == 0 && waitpid(child, &status, WUNTRACED) == child && WIFSTOPPED(status) &&
                   WSTOPSIG(status) == SIGSTOP && !WIFEXITED(status) && !WIFSIGNALED(status) && !WIFCONTINUED(status),
