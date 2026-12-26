@@ -46,6 +46,12 @@
 //! `CLASSIC_OWN_CHANNELS_MS` later it opens its control channel, then
 //! its interrupt channel, itself, and types `CLASSIC_AGAIN_TYPED`. It
 //! goes away only once.
+//!
+//! **The headset back** (k219-reconnect-1): a bonded headset whose link
+//! the controller's reset took (the host restarted) pages the host
+//! `CLASSIC_PAGE_MS` later, as the keyboard does, its class of device in
+//! its Connection Request. Taken, it authenticates and encrypts with its
+//! key; it opens no channel itself (the host's A2DP source does).
 
 use super::*;
 use crate::classic::{self, io as classic_io};
@@ -293,6 +299,18 @@ impl ClassicKeyboard {
     pub(super) fn new(device: ClassicDevice) -> ClassicKeyboard {
         ClassicKeyboard { device, link: None, bond: None, away_at: None, page_at: None, pages: 0, paging_host: false, back: false }
     }
+
+    /// The controller reset (the host restarted): its link gone. A
+    /// bonded headset that had one pages the host `CLASSIC_PAGE_MS`
+    /// later, as a headset turned on does (k219-reconnect-1).
+    pub(super) fn reset(&mut self, now: u64) {
+        let linked = self.link.take().is_some();
+        self.paging_host = false;
+        if self.device.audio && linked && self.bond.is_some() {
+            self.page_at = Some(now + CLASSIC_PAGE_MS);
+            self.pages = 0;
+        }
+    }
 }
 
 fn address_and(address: &crate::Address, rest: &[u8], out: &mut [u8; 32]) -> usize {
@@ -486,7 +504,7 @@ impl Radio {
                 complete(opcode, 0, p.get(..6).unwrap_or(&[0; 6]), out);
                 let Some(at) = self.classic_by_address(p) else { return true };
                 let k = &mut self.classic[at];
-                let address = k.device.address;
+                let (address, audio) = (k.device.address, k.device.audio);
                 let Some(link) = k.link.as_mut().filter(|l| l.pairing == Pairing::Authenticating) else { return true };
                 let handle = link.handle;
                 let [h0, h1] = handle.to_le_bytes();
@@ -504,7 +522,9 @@ impl Radio {
                         link.authenticated = authenticated;
                         link.pairing = Pairing::None;
                         link.encrypted = true;
-                        link.own_at = Some(now + CLASSIC_OWN_CHANNELS_MS);
+                        // A keyboard opens its own channels; a headset
+                        // waits for the host's source.
+                        link.own_at = (!audio).then_some(now + CLASSIC_OWN_CHANNELS_MS);
                         event(ev::ENCRYPTION_CHANGE, &[0, h0, h1, 2], out);
                         out(Out::Note(Note::ClassicBack { device: at, handle }));
                     }
@@ -678,7 +698,9 @@ impl Radio {
     /// Coming back: away after typing, then paging the host.
     fn classic_come_back(&mut self, at: usize, now: u64, out: &mut dyn FnMut(Out)) {
         let k = &mut self.classic[at];
-        if k.device.again.is_none() || k.bond.is_none() {
+        // A keyboard that comes back, or a bonded headset (it pages the
+        // host after a reset: `reset`).
+        if (k.device.again.is_none() && !k.device.audio) || k.bond.is_none() {
             return;
         }
         if !k.back && k.away_at.is_none() && k.link.as_ref().is_some_and(|l| l.typed) {

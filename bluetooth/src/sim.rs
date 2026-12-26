@@ -538,7 +538,7 @@ impl Radio {
                     k.link = None;
                 }
                 for k in self.classic.iter_mut() {
-                    k.link = None;
+                    k.reset(now);
                 }
                 self.paging = None;
                 self.connecting = None;
