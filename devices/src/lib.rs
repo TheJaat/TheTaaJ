@@ -304,7 +304,8 @@ pub const USB_STICK_BUFFER_PAGES: u64 = usb::storage::BUFFER.div_ceil(4096) as u
 
 /// The USB speakers' sound buffer (K240): DMA memory of the controller's
 /// too, given by init to usb, which hands it to usbaudio - a page for
-/// each batch of isochronous packets (`usb::audio::BUFFER`).
+/// each batch of isochronous packets, and (usb-mic-1) eight more for a
+/// microphone's packets (`usb::audio::BUFFER`).
 pub const USB_SOUND_BUFFER_PAGES: u64 = usb::audio::BUFFER.div_ceil(4096) as u64;
 
 /// `min_pages` pages of abi::PAGE_SIZE_MIN (the tables' unit) in pages
@@ -634,7 +635,7 @@ mod tests {
         // The controller's own; the sticks' buffer is apart since K78.
         assert_eq!(dma_pages("usb"), Some(5 + 16 * 4 + 32));
         assert_eq!(USB_STICK_BUFFER_PAGES, 33);
-        assert_eq!(USB_SOUND_BUFFER_PAGES, 16);
+        assert_eq!(USB_SOUND_BUFFER_PAGES, 24, "16 to play from, 8 to record into (usb-mic-1)");
         assert_eq!(dma_pages("audio"), Some(34));
         assert_eq!(dma_pages("vsound"), Some(41));
         // 16 pages of queues, 128 of receive and 128 of transmit buffers.

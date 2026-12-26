@@ -27,6 +27,20 @@
 //! send in its interval is lost, and said so (a missed interval). When
 //! nothing is queued the speaker plays silence: an underrun, counted.
 //!
+//! **Recording** (usb-mic-1): a microphone - alone, or a headset's - is
+//! handed over too. RECORD asks `usb` to listen (`Message::Listen`: its
+//! streaming setting chosen, its packets asked for, one an interval);
+//! the bus says how long each packet was (`Message::Heard`), and the
+//! packet is read from its place in the sound buffer's record area
+//! (`usb::audio::record_place`), made the rate, channels and sample
+//! size RECORD asked for (`hda::mix::Resampler`, `audio::put_recorded`)
+//! and kept for TAKE (`audio::Kept`: as the HD Audio driver's ring, the
+//! oldest given up if TAKE comes too seldom). A packet not heard (a
+//! missed interval, or a `Heard` that never came: the packets are
+//! numbered) is a packet's time of silence, so the recording keeps its
+//! length; counted, and said at RECORD_STOP. Only host-tested: QEMU's
+//! `usb-audio` has no microphone.
+//!
 //! Startup handles, from init:
 //!   0  the channel to usb (send and receive)
 //!   1  the sound card's requests (abi::audio), from the mixer - one
@@ -44,7 +58,7 @@ use abi::audio;
 use alloc::collections::VecDeque;
 use hda::mix::{self, Format, Frame, Resampler};
 use taaj::{println, Error, Handle};
-use usb::audio::{packets_for, Pace, BATCH_PACKETS_MAX, BATCH_SPAN, BUFFER, QUEUED_MAX};
+use usb::audio::{packets_for, record_place, Kept, Pace, BATCH_PACKETS_MAX, BATCH_SPAN, BUFFER, PLAY, QUEUED_MAX};
 use usb::class::{Message, Place, Sound, What, MESSAGE_MAX};
 
 taaj::program!(main);
@@ -80,6 +94,45 @@ impl Speaker {
         let packets = by_time.min(by_page).min(BATCH_PACKETS_MAX);
         (packets, packets * per_packet)
     }
+}
+
+/// A microphone handed over (usb-mic-1): `sound.packet` is the bytes
+/// asked for in each of its packets, its place's size.
+#[derive(Clone, Copy)]
+struct Microphone {
+    slot: u8,
+    port: u8,
+    route: u32,
+    vendor: u16,
+    product: u16,
+    sound: Sound,
+}
+
+/// A recording (usb-mic-1): RECORD's format, what the microphone's
+/// packets are made into it with, and what waits for TAKE.
+struct Recording {
+    /// RECORD's channels, and bytes a sample (2, or 4 for 24 and 32
+    /// bits); its rate is the resampler's.
+    channels: u8,
+    sample_bytes: usize,
+    resampler: Resampler,
+    frames: VecDeque<Frame>,
+    ring: alloc::vec::Vec<u8>,
+    kept: Kept,
+    /// The Listen sent and its seq, RECORD's answer held until its Done
+    /// (`asked_at`: given up after PATIENCE). Until that Done, `expected`
+    /// is None - whether or not RECORD asked for an answer.
+    listen: u32,
+    held: Option<Handle>,
+    asked_at: u64,
+    /// The next packet's number; None until the bus said the first.
+    expected: Option<u32>,
+    /// Packets not heard (missed, or not told of), each a packet's
+    /// time of silence.
+    missed: u64,
+    /// The microphone was unplugged: TAKE gives what is left, then
+    /// DEVICE.
+    gone: bool,
 }
 
 /// A batch sent and not yet answered.
@@ -138,6 +191,12 @@ struct Driver {
     pace: Pace,
     /// The feedback's first rate has been said (once a speaker).
     feedback_said: bool,
+    /// The microphone handed over, and its recording (usb-mic-1).
+    microphone: Option<Microphone>,
+    recording: Option<Recording>,
+    /// The last recording's bytes and bytes lost, for a RECORD_STOP
+    /// after it ended.
+    recorded_last: (u64, u64),
 }
 
 fn answer(to: Handle, reply: &[u8]) {
@@ -231,7 +290,7 @@ impl Driver {
             let Some(stream) = self.stream.as_mut() else { return };
             let draining = stream.draining.is_some();
             let ready = stream.queue.len() >= batch_frames || (draining && !stream.queue.is_empty());
-            if !ready || in_flight >= lead || self.in_flight.len() >= BUFFER / BATCH_SPAN - 1 || packets_in_flight + packets_max > QUEUED_MAX {
+            if !ready || in_flight >= lead || self.in_flight.len() >= PLAY / BATCH_SPAN - 1 || packets_in_flight + packets_max > QUEUED_MAX {
                 return;
             }
             // The batch's frames: the pace's (its rate times the batch's
@@ -283,7 +342,7 @@ impl Driver {
             }
             self.in_flight.push_back(InFlight { seq: self.seq, frames, packets });
             stream.flowing = true;
-            self.page = (self.page + 1) % (BUFFER / BATCH_SPAN);
+            self.page = (self.page + 1) % (PLAY / BATCH_SPAN);
         }
     }
 
@@ -381,6 +440,19 @@ impl Driver {
                     ),
                     None => alloc::string::String::from("USB audio: no speaker plugged in"),
                 };
+                // A microphone too (usb-mic-1).
+                let text = match &self.microphone {
+                    Some(m) => alloc::format!(
+                        "{text}; USB microphone {:04x}:{:04x} at port {}: {} channel(s), {}-bit, {} Hz",
+                        m.vendor,
+                        m.product,
+                        Place(m.port, m.route),
+                        m.sound.channels,
+                        m.sound.bits,
+                        m.sound.rate
+                    ),
+                    None => text,
+                };
                 if let Some(to) = reply_to {
                     let mut reply = alloc::vec![audio::OK];
                     reply.extend_from_slice(&text.as_bytes()[..text.len().min(159)]);
@@ -453,9 +525,174 @@ impl Driver {
                 self.end(audio::OK);
                 give(audio::OK)
             }
-            Some((&audio::RECORD | &audio::TAKE | &audio::RECORD_STOP, _)) => give(audio::NO_INPUT),
+            // Recording (usb-mic-1). A seventh byte (k242-voice-1's
+            // flags: its echo canceller) is taken and not used here.
+            Some((&audio::RECORD, record)) if (5..=7).contains(&record.len()) => {
+                let rate = u32::from_le_bytes([record[0], record[1], record[2], record[3]]);
+                let (channels, bits) = (record[4], record.get(5).copied().unwrap_or(16));
+                if !(1..=2).contains(&channels) || !matches!(bits, 16 | 24 | 32) || !(8_000..=192_000).contains(&rate) {
+                    return give(audio::UNSUPPORTED);
+                }
+                let Some(mic) = self.microphone else { return give(audio::NO_INPUT) };
+                let Some((_, _)) = self.buffer else { return give(audio::DEVICE) };
+                let mic_bits = 8 * mic.sound.sample_bytes;
+                let Some(resampler) = mix::Format::new(mic.sound.rate, mic.sound.channels, mic_bits).and_then(|f| Resampler::of(f, rate)) else {
+                    return give(audio::UNSUPPORTED);
+                };
+                // What was recorded and not taken is dropped (abi::audio).
+                self.end_recording();
+                let sample_bytes = if bits == 16 { 2 } else { 4 };
+                let per_second = rate as usize * usize::from(channels) * sample_bytes;
+                let ring = alloc::vec![0u8; (per_second.min(1 << 19) / 8 * 8).max(4096)];
+                self.seq = self.seq.wrapping_add(1);
+                let listen = self.seq;
+                if !self.send(Message::Listen { seq: listen, slot: mic.slot, dci: mic.sound.dci, on: true }) {
+                    return give(audio::DEVICE);
+                }
+                println!(
+                    "[usbaudio] recording: {rate} Hz, {channels} channel(s), {bits}-bit, from {} Hz, {} channel(s), {}-bit",
+                    mic.sound.rate, mic.sound.channels, mic.sound.bits
+                );
+                self.recording = Some(Recording {
+                    channels,
+                    sample_bytes,
+                    resampler,
+                    frames: VecDeque::new(),
+                    ring,
+                    kept: Kept::default(),
+                    listen,
+                    held: reply_to,
+                    asked_at: taaj::ticks(),
+                    expected: None,
+                    missed: 0,
+                    gone: false,
+                });
+            }
+            Some((&audio::TAKE, [])) => {
+                let Some(r) = self.recording.as_mut().filter(|r| r.expected.is_some()) else { return give(audio::NO_INPUT) };
+                let mut reply = alloc::vec![0u8; abi::MESSAGE_MAX as usize];
+                let n = r.kept.take(&r.ring, &mut reply[1..]);
+                if n == 0 && r.gone {
+                    return give(audio::DEVICE);
+                }
+                reply[0] = audio::OK;
+                if let Some(to) = reply_to {
+                    answer(to, &reply[..=n]);
+                }
+            }
+            Some((&audio::RECORD_STOP, [])) => {
+                self.end_recording();
+                let (recorded, lost) = self.recorded_last;
+                let mut reply = [0u8; 17];
+                reply[1..9].copy_from_slice(&recorded.to_le_bytes());
+                reply[9..17].copy_from_slice(&lost.to_le_bytes());
+                if let Some(to) = reply_to {
+                    answer(to, &reply);
+                }
+            }
             _ => give(audio::BAD_REQUEST),
         }
+    }
+
+    /// A message to the bus; false if it could not be sent.
+    fn send(&self, message: Message) -> bool {
+        let mut out = [0u8; MESSAGE_MAX];
+        let n = message.encode(&mut out);
+        taaj::send(self.link, &out[..n], &[]).is_ok()
+    }
+
+    /// The recording ended (RECORD_STOP, a new RECORD, or the bus gone):
+    /// the bus told to stop listening, a held RECORD answered DEVICE,
+    /// its counts kept for RECORD_STOP.
+    fn end_recording(&mut self) {
+        let Some(r) = self.recording.take() else { return };
+        if let Some(held) = r.held {
+            answer(held, &[audio::DEVICE]);
+        }
+        if let Some(mic) = self.microphone.filter(|_| !r.gone) {
+            self.seq = self.seq.wrapping_add(1);
+            let _ = self.send(Message::Listen { seq: self.seq, slot: mic.slot, dci: mic.sound.dci, on: false });
+        }
+        if r.expected.is_some() {
+            println!("[usbaudio] recorded {} bytes, {} lost; {} packet(s) not heard", r.kept.written, r.kept.lost, r.missed);
+        }
+        self.recorded_last = (r.kept.written, r.kept.lost);
+    }
+
+    /// The bus answered the Listen that began the recording: the
+    /// number of its first packet, or why not.
+    fn listening(&mut self, result: Result<u32, usb::xhci::Failure>) {
+        let Some(r) = self.recording.as_mut() else { return };
+        let held = r.held.take();
+        match result {
+            Ok(first) => {
+                r.expected = Some(first);
+                if let Some(to) = held {
+                    answer(to, &[audio::OK]);
+                }
+            }
+            Err(_) => {
+                println!("[usbaudio] the microphone would not record");
+                self.recording = None;
+                if let Some(to) = held {
+                    answer(to, &[audio::DEVICE]);
+                }
+            }
+        }
+    }
+
+    /// Packets the microphone sent (usb-mic-1): each read from its
+    /// place, made RECORD's format and kept. One not heard, or never
+    /// told of, is a packet's time of silence. Packets before the
+    /// recording's first (the last recording's, drained) are passed
+    /// over.
+    fn heard(&mut self, packet: u32, lengths: &[u16]) {
+        let (Some(mic), Some((base, _))) = (self.microphone, self.buffer) else { return };
+        let Some(r) = self.recording.as_mut() else { return };
+        let Some(expected) = r.expected else { return };
+        let frame = mic.sound.frame_bytes();
+        let nominal = mic.sound.frames_per_packet().max(1);
+        let silence = alloc::vec![0u8; nominal * frame];
+        let put = |r: &mut Recording, bytes: &[u8]| {
+            r.resampler.push(bytes, &mut r.frames);
+            let size = usize::from(r.channels) * r.sample_bytes;
+            let mut out = [0u8; 8];
+            while let Some(f) = r.frames.pop_front() {
+                usb::audio::put_recorded(f, r.channels, r.sample_bytes, &mut out[..size]);
+                r.kept.put(&mut r.ring, &out[..size]);
+            }
+        };
+        let mut next = expected;
+        for (n, &length) in lengths.iter().enumerate() {
+            let number = packet.wrapping_add(n as u32);
+            let ahead = number.wrapping_sub(next) as i32;
+            if ahead < 0 {
+                continue; // before the recording, or told of twice
+            }
+            // Packets never told of (a Heard the channel would not
+            // take): their time, as silence - at most a second's.
+            for _ in 0..(ahead as u32).min(1_000_000 / mic.sound.interval_us.max(1)) {
+                put(r, &silence);
+                r.missed += 1;
+            }
+            let length = usize::from(length).min(usize::from(mic.sound.packet));
+            match record_place(number, usize::from(mic.sound.packet)) {
+                Some(at) if length > 0 => {
+                    let whole = length - length % frame.max(1);
+                    // SAFETY: the sound buffer is BUFFER bytes, mapped
+                    // (checked when it came); a place and its packet are
+                    // inside its record area (`record_place`).
+                    let bytes = unsafe { core::slice::from_raw_parts(base.add(at), whole) };
+                    put(r, bytes);
+                }
+                _ => {
+                    put(r, &silence);
+                    r.missed += 1;
+                }
+            }
+            next = number.wrapping_add(1);
+        }
+        r.expected = Some(next);
     }
 
     /// A message from the bus.
@@ -463,6 +700,10 @@ impl Driver {
         match message {
             Message::Welcome { .. } => {
                 self.lose_speaker("is forgotten: the bus driver started again");
+                if let Some(r) = self.recording.as_mut() {
+                    r.gone = true;
+                }
+                self.microphone = None;
                 match (self.buffer, handles.first()) {
                     (None, Some(&memory)) => match map_buffer(memory) {
                         Some(base) => self.buffer = Some((base, memory)),
@@ -479,7 +720,7 @@ impl Driver {
                     (_, None) => {}
                 }
             }
-            Message::Attached(device) => {
+            Message::Attached(device) if !matches!(device.what, What::Microphone(_)) => {
                 if let What::Speaker(sound) = device.what {
                     let place = Place(device.port, device.route);
                     if self.speaker.is_some() {
@@ -503,7 +744,42 @@ impl Driver {
                     self.feedback_said = false;
                 }
             }
-            Message::Detached { slot } if self.speaker.is_some_and(|s| s.slot == slot) => self.lose_speaker("was unplugged"),
+            Message::Attached(device) if matches!(device.what, What::Microphone(_)) => {
+                let What::Microphone(sound) = device.what else { return };
+                let place = Place(device.port, device.route);
+                if self.microphone.is_some() {
+                    println!("[usbaudio] port {place}: a second microphone - not used (one at a time)");
+                    return;
+                }
+                // What `usb::audio::microphone` lets through, checked
+                // again (the bus is another program): samples of 2 to 4
+                // bytes the resampler reads, a packet with a place.
+                let fits = usb::audio::record_places(usize::from(sound.packet)).is_some() && usize::from(sound.packet) >= sound.frame_bytes();
+                if !(1..=8).contains(&sound.channels) || !(2..=4).contains(&sound.sample_bytes) || !(1..=192_000).contains(&sound.rate) || sound.interval_us == 0 || !fits {
+                    println!("[usbaudio] port {place}: a microphone of a format not recorded here");
+                    return;
+                }
+                println!(
+                    "[usbaudio] port {place}: microphone {:04x}:{:04x} - {} channel(s), {}-bit, {} Hz, {} us packets",
+                    device.vendor, device.product, sound.channels, sound.bits, sound.rate, sound.interval_us
+                );
+                self.microphone = Some(Microphone { slot: device.slot, port: device.port, route: device.route, vendor: device.vendor, product: device.product, sound });
+            }
+            Message::Heard { slot, packet, count, lengths } if self.microphone.is_some_and(|m| m.slot == slot) => {
+                self.heard(packet, &lengths[..usize::from(count).min(lengths.len())]);
+            }
+            Message::Detached { slot } if self.speaker.is_some_and(|s| s.slot == slot) || self.microphone.is_some_and(|m| m.slot == slot) => {
+                if self.speaker.is_some_and(|s| s.slot == slot) {
+                    self.lose_speaker("was unplugged");
+                }
+                if let Some(mic) = self.microphone.filter(|m| m.slot == slot) {
+                    println!("[usbaudio] port {}: the microphone was unplugged", Place(mic.port, mic.route));
+                    self.microphone = None;
+                    if let Some(r) = self.recording.as_mut() {
+                        r.gone = true;
+                    }
+                }
+            }
             // Its feedback endpoint's rate (k240-feedback-1), checked
             // again here: the bus is another program.
             Message::Feedback { slot, millihertz } if self.speaker.is_some_and(|s| s.slot == slot) => {
@@ -512,6 +788,7 @@ impl Driver {
                     println!("[usbaudio] the speaker's feedback: it wants {}.{:03} Hz", millihertz / 1000, millihertz % 1000);
                 }
             }
+            Message::Done { seq, result } if self.recording.as_ref().is_some_and(|r| r.expected.is_none() && r.listen == seq) => self.listening(result),
             Message::Done { seq, result } => self.done(
                 seq,
                 match result {
@@ -578,7 +855,7 @@ fn main() -> i64 {
         println!("[usbaudio] usb is not there");
         return 2;
     }
-    let mut driver = Driver { link, buffer: None, speaker: None, dither: mix::Dither::new(), stream: None, in_flight: VecDeque::new(), seq: 0, page: 0, heard_at: 0, last: audio::Latency::default(), pace: Pace::new(48_000), feedback_said: false };
+    let mut driver = Driver { link, buffer: None, speaker: None, dither: mix::Dither::new(), stream: None, in_flight: VecDeque::new(), seq: 0, page: 0, heard_at: 0, last: audio::Latency::default(), pace: Pace::new(48_000), feedback_said: false, microphone: None, recording: None, recorded_last: (0, 0) };
     let mut welcomed = false;
     let mut message = alloc::vec![0u8; abi::MESSAGE_MAX as usize];
     let mut handles = [0u64; abi::MESSAGE_HANDLES_MAX as usize];
@@ -594,6 +871,11 @@ fn main() -> i64 {
         // Batches in flight: the bus answers within PATIENCE, or the
         // speaker is taken as gone.
         let deadline = if driver.in_flight.is_empty() { u64::MAX } else { driver.heard_at + PATIENCE };
+        // A RECORD waiting for the bus's answer (usb-mic-1): as long.
+        let deadline = match driver.recording.as_ref().filter(|r| r.expected.is_none()) {
+            Some(r) => deadline.min(r.asked_at + PATIENCE),
+            None => deadline,
+        };
         match taaj::object_wait_until(&waiting[..length], deadline) {
             Ok(Some(0)) => match taaj::receive(link, &mut message, &mut handles) {
                 Ok((n, given)) => {
@@ -632,6 +914,10 @@ fn main() -> i64 {
                 }
             }
             Ok(None) => {
+                if driver.recording.as_ref().is_some_and(|r| r.expected.is_none() && taaj::ticks() >= r.asked_at + PATIENCE) {
+                    println!("[usbaudio] the bus did not answer: not recording");
+                    driver.end_recording();
+                }
                 if !driver.in_flight.is_empty() && taaj::ticks() >= driver.heard_at + PATIENCE {
                     driver.lose_speaker("does not take its packets: given up");
                 }

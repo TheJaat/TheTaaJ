@@ -28,6 +28,13 @@
 //! be, and its isochronous endpoint configured; its class driver,
 //! `usbaudio`, sends the packets.
 //!
+//! A microphone (usb-mic-1: an AudioStreaming setting that records PCM
+//! on an isochronous IN endpoint) is set up beside a speaker, or alone:
+//! configured, its rate chosen (UAC2: asked of its clock, and set if the
+//! clock is its own), its endpoint configured. Its streaming interface
+//! stays in alternate 0 - no bandwidth used - until usbaudio records
+//! (`mic::Listener`, `listen`).
+//!
 //! A device that has none of these keeps its slot and address (it
 //! answers, and can be told about), but nothing more: the caller may
 //! give the slot back.
@@ -108,6 +115,22 @@ pub struct Attached {
     pub speaker: Option<Playing>,
     /// A speaker that is not driven: why.
     pub speaker_problem: Option<&'static str>,
+    /// A microphone (usb-mic-1): set up, its endpoint configured, its
+    /// streaming interface left in alternate 0 until it records.
+    pub microphone: Option<Microphone>,
+    /// A microphone that is not driven: why.
+    pub microphone_problem: Option<&'static str>,
+}
+
+/// A microphone, set up (usb-mic-1): its setting, its endpoint's DCI,
+/// the rate chosen, and the bytes asked for in each packet
+/// (`audio::record_packet`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Microphone {
+    pub setting: Speaker,
+    pub dci: u8,
+    pub rate: u32,
+    pub packet: usize,
 }
 
 /// A Bluetooth radio's interface, its event endpoint (interrupt IN) and
@@ -252,6 +275,7 @@ fn set_up<B: Bus>(controller: &mut Controller<B>, slot: u8, place: Place, speed:
     let config = descriptor::configuration(controller.control_data(n)).ok_or("the configuration descriptor is not one")?;
     // Read from the same bytes, before the next request overwrites them.
     let found_speaker = audio::speaker(controller.control_data(n));
+    let found_microphone = audio::microphone(controller.control_data(n));
     // A high-speed hub that says it has a translator per port (its
     // device protocol 2) and the interface setting that turns them on
     // (usb-tt-1; USB 2.0, 11.23.1).
@@ -292,6 +316,8 @@ fn set_up<B: Bus>(controller: &mut Controller<B>, slot: u8, place: Place, speed:
         radio: None,
         speaker: None,
         speaker_problem: None,
+        microphone: None,
+        microphone_problem: None,
     };
     if device.class == descriptor::CLASS_HUB || attached.class == descriptor::CLASS_HUB {
         let status = config.interfaces.iter().flatten().find(|i| i.class == descriptor::CLASS_HUB).and_then(|i| i.interrupt_in);
@@ -318,7 +344,17 @@ fn set_up<B: Bus>(controller: &mut Controller<B>, slot: u8, place: Place, speed:
         }
         return Ok(attached);
     }
-    let wanted = boot_functions(&config);
+    let mut wanted = boot_functions(&config);
+    // A headset's or a microphone's buttons (usb-mic-1): most USB
+    // headsets have a HID interface beside their audio ones - volume,
+    // mute - in the report protocol. Taken as HID, the device's sound
+    // was not driven at all; its audio comes first, and the buttons are
+    // not driven (one class driver has a device). A boot keyboard or
+    // mouse is still taken as one.
+    let audio = found_speaker.is_some() || found_microphone.is_some();
+    if audio && wanted.iter().flatten().all(|(kind, _)| *kind == Kind::Report) {
+        wanted = [None; 2];
+    }
     if wanted.iter().all(Option::is_none) {
         if let Some(interface) = storage_interface(&config) {
             match set_up_storage(controller, slot, config.value, &interface) {
@@ -332,10 +368,24 @@ fn set_up<B: Bus>(controller: &mut Controller<B>, slot: u8, place: Place, speed:
                 Ok(radio) => attached.radio = Some(radio),
                 Err(why) => attached.storage_problem = Some(why),
             }
-        } else if let Some(speaker) = found_speaker {
-            match set_up_speaker(controller, slot, config.value, speaker, speed) {
-                Ok(playing) => attached.speaker = Some(playing),
-                Err(why) => attached.speaker_problem = Some(why),
+        } else if audio {
+            // Configured once, for both a headset's speaker and its
+            // microphone (usb-mic-1).
+            if controller.control(slot, descriptor::set_configuration(config.value), &[]).is_err() {
+                attached.speaker_problem = Some("the device would not take its configuration");
+                return Ok(attached);
+            }
+            if let Some(speaker) = found_speaker {
+                match set_up_speaker(controller, slot, speaker, speed) {
+                    Ok(playing) => attached.speaker = Some(playing),
+                    Err(why) => attached.speaker_problem = Some(why),
+                }
+            }
+            if let Some(microphone) = found_microphone {
+                match set_up_microphone(controller, slot, microphone, speed, attached.speaker.as_ref()) {
+                    Ok(set_up) => attached.microphone = Some(set_up),
+                    Err(why) => attached.microphone_problem = Some(why),
+                }
             }
         }
         return Ok(attached); // nothing else here this driver uses
@@ -675,14 +725,14 @@ fn set_up_ntb<B: Bus>(controller: &mut Controller<B>, slot: u8, control: u8, cap
 /// configured - RANGE, or for a clock that answers none, CUR - and the
 /// rate is set on the clock (CUR, four bytes) if the clock is
 /// programmable, before the streaming setting is chosen.
-fn set_up_speaker<B: Bus>(controller: &mut Controller<B>, slot: u8, configuration: u8, mut speaker: Speaker, speed: Speed) -> Result<Playing, &'static str> {
+///
+/// The device is configured already (usb-mic-1: once, for a headset's
+/// microphone too).
+fn set_up_speaker<B: Bus>(controller: &mut Controller<B>, slot: u8, mut speaker: Speaker, speed: Speed) -> Result<Playing, &'static str> {
     let high_speed = matches!(speed, Speed::High | Speed::Super);
     if speaker.version == 1 && !speaker.fits(speaker.best_rate(), high_speed) {
         return Err("its largest packet does not hold an interval of its rate");
     }
-    controller
-        .control(slot, descriptor::set_configuration(configuration), &[])
-        .map_err(|_| "the device would not take its configuration")?;
     if speaker.version == 2 {
         let asked = controller.control(slot, audio::get_rate_range(speaker.clock, speaker.control_interface), &[]);
         let found = asked.is_ok_and(|n| audio::ranges(controller.control_data(n), &mut speaker))
@@ -714,6 +764,70 @@ fn set_up_speaker<B: Bus>(controller: &mut Controller<B>, slot: u8, configuratio
             .map_err(|_| "the device would not take its rate")?;
     }
     Ok(Playing { speaker, dci, rate, feedback_dci })
+}
+
+/// A microphone (usb-mic-1), the device configured: its rate chosen -
+/// 48 kHz if it takes it, else 44.1, else its highest
+/// (`Speaker::best_rate`: the mixer's rate, so nothing is resampled
+/// twice) - and its endpoint configured. Its streaming setting is chosen
+/// only when it records (`listen`): alternate 0 until then, no
+/// bandwidth used.
+///
+/// UAC2: its rates are its clock's, asked as a speaker's are. A
+/// headset's microphone often runs from the speaker's clock: then it
+/// records at the speaker's rate (the clock is set once, for both). Its
+/// own clock, if
+/// programmable, is set here.
+fn set_up_microphone<B: Bus>(controller: &mut Controller<B>, slot: u8, mut microphone: Speaker, speed: Speed, speaker: Option<&Playing>) -> Result<Microphone, &'static str> {
+    let high_speed = matches!(speed, Speed::High | Speed::Super);
+    let shared = speaker.filter(|p| microphone.version == 2 && p.speaker.version == 2 && p.speaker.clock == microphone.clock);
+    if microphone.version == 2 && shared.is_none() {
+        let asked = controller.control(slot, audio::get_rate_range(microphone.clock, microphone.control_interface), &[]);
+        let found = asked.is_ok_and(|n| audio::ranges(controller.control_data(n), &mut microphone))
+            || controller
+                .control(slot, audio::get_rate(microphone.clock, microphone.control_interface), &[])
+                .is_ok_and(|n| audio::one_rate(controller.control_data(n), &mut microphone));
+        if !found {
+            return Err("its clock said no rate");
+        }
+    }
+    let rate = match shared {
+        Some(p) => p.rate,
+        None => microphone.best_rate(),
+    };
+    if !microphone.fits(rate, high_speed) {
+        return Err("its largest packet does not hold an interval of its rate");
+    }
+    if microphone.version == 2 && shared.is_none() && microphone.clock_programmable {
+        controller
+            .control(slot, audio::set_clock_rate(microphone.clock, microphone.control_interface), &rate.to_le_bytes())
+            .map_err(|_| "its clock would not take its rate")?;
+    }
+    let packet = audio::record_packet(rate, microphone.interval_us(high_speed), microphone.frame_bytes(), microphone.packet);
+    if audio::record_places(packet).is_none_or(|places| places < 4) {
+        return Err("its packets are too long to be recorded here");
+    }
+    let dci = controller.configure_isoch_in(slot, microphone.endpoint, microphone.packet, microphone.interval)?;
+    Ok(Microphone { setting: microphone, dci, rate, packet })
+}
+
+/// A microphone's streaming setting chosen to record (`on`) - its rate
+/// then set on its endpoint, in UAC1, if the endpoint takes that (after
+/// the setting, as the class has it: the endpoint is there only then)
+/// - or alternate 0, which has no endpoint and uses no bandwidth
+/// (usb-mic-1). A UAC2 microphone's clock was set when it was set up.
+pub fn listen<B: Bus>(controller: &mut Controller<B>, slot: u8, microphone: &Microphone, on: bool) -> Result<(), &'static str> {
+    let s = &microphone.setting;
+    let alternate = if on { s.alternate } else { 0 };
+    controller
+        .control(slot, audio::set_interface(s.interface, alternate), &[])
+        .map_err(|_| "the microphone would not take its streaming setting")?;
+    if on && s.version == 1 && s.rate_control {
+        controller
+            .control(slot, audio::set_rate(s.endpoint), &audio::rate_bytes(microphone.rate))
+            .map_err(|_| "the microphone would not take its rate")?;
+    }
+    Ok(())
 }
 
 /// A hub (K2, journal entry 260): configured, the controller told it is

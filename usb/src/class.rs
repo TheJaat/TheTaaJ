@@ -33,6 +33,15 @@
 //!     checks a stick's: the speaker's endpoint, its frame size, no
 //!     packet past its largest, inside the buffer and inside one page.
 //!     To `usbaudio` the `Welcome` carries the sound buffer.
+//!   - `Listen` (usbaudio -> bus, usb-mic-1): a microphone's recording
+//!     begun (its streaming setting chosen, its rate set, its packets
+//!     asked for) or ended, answered with `Done`. `Heard` (bus ->
+//!     usbaudio): how long each of up to `audio::HEARD_MAX` packets was
+//!     - numbered from the recording's start, each in its place in the
+//!     sound buffer (`audio::record_place`), 0 for one not heard (a
+//!     missed interval). A packet's length varies: 44 or 45 frames a
+//!     millisecond at 44.1 kHz, more or fewer from a microphone of its
+//!     own clock - so each is said.
 //!   - `Bulk`, `ClearStall`, `Reset` (usbstorage -> bus): a stick's
 //!     `storage::Transport`, each answered with `Done`. The bus checks
 //!     each against what it handed out: a slot that is one of the
@@ -137,6 +146,12 @@ pub enum What {
     /// largest packet, the time between packets, its frames (channels,
     /// bytes per sample, bits used) and the rate it was set to.
     Speaker(Sound),
+    /// A microphone (usb-mic-1), set up: its isochronous IN endpoint
+    /// (DCI) and the bytes asked for in each packet (`packet`:
+    /// `audio::record_packet`), the time between packets, its frames
+    /// and its rate. A headset is handed over twice, a speaker and a
+    /// microphone of the same slot.
+    Microphone(Sound),
 }
 
 /// What a speaker's class driver needs to play to it (K240).
@@ -204,6 +219,13 @@ pub enum Message {
     /// frame a second - within an eighth of the rate it plays
     /// (`audio::feedback_rate`; checked again where it is taken).
     Feedback { slot: u8, millihertz: u32 },
+    /// usbaudio's (usb-mic-1): the microphone in `slot` (its endpoint
+    /// `dci`) to record (`on`) or stop.
+    Listen { seq: u32, slot: u8, dci: u8, on: bool },
+    /// To usbaudio (usb-mic-1): packets `packet` to `packet + count - 1`
+    /// of the microphone in `slot` came, `lengths[n]` bytes each (0: not
+    /// heard), each at `audio::record_place`.
+    Heard { slot: u8, packet: u32, count: u8, lengths: [u16; crate::audio::HEARD_MAX] },
     /// usbserial's: `length` bytes out of the adapter in `slot` (one bulk
     /// OUT, from the bus driver's own memory - no buffer is shared).
     SerialOut { seq: u32, slot: u8, length: u8, data: [u8; SERIAL_OUT_MAX] },
@@ -264,6 +286,10 @@ const UNLEND: u8 = 21;
 // k240-feedback-1: no branch on origin numbered a message 22 when this
 // was (2026-12-23).
 const FEEDBACK: u8 = 22;
+// usb-mic-1: no branch on origin numbered a message 23 or 24, or a kind
+// 10, when these were (2026-12-25).
+const LISTEN: u8 = 23;
+const HEARD: u8 = 24;
 
 const KEYBOARD: u8 = 1;
 const MOUSE: u8 = 2;
@@ -276,6 +302,7 @@ const RADIO: u8 = 8;
 // 9: Track E's line 13 numbers its kinds 4 to 8 (SERIAL_FTDI to RADIO);
 // a speaker as 4 would be read as an FTDI adapter (devices.md, J).
 const SPEAKER: u8 = 9;
+const MICROPHONE: u8 = 10;
 
 /// `Done`'s result: the bytes moved, a completion code, or -1 for "no
 /// answer in time".
@@ -329,6 +356,8 @@ impl Message {
             | Message::Unlend { slot, .. }
             | Message::Iso { slot, .. }
             | Message::Feedback { slot, .. }
+            | Message::Listen { slot, .. }
+            | Message::Heard { slot, .. }
             | Message::SerialOut { slot, .. }
             | Message::NetIn { slot, .. }
             | Message::NetOut { slot, .. }
@@ -446,8 +475,8 @@ impl Message {
                         }
                         put.u16(packet);
                     }
-                    What::Speaker(s) => {
-                        put.u8(SPEAKER);
+                    What::Speaker(s) | What::Microphone(s) => {
+                        put.u8(if matches!(d.what, What::Speaker(_)) { SPEAKER } else { MICROPHONE });
                         put.u8(s.dci);
                         put.u16(s.packet);
                         put.u32(s.interval_us);
@@ -544,6 +573,22 @@ impl Message {
                 put.u8(FEEDBACK);
                 put.u8(slot);
                 put.u32(millihertz);
+            }
+            Message::Listen { seq, slot, dci, on } => {
+                put.u8(LISTEN);
+                put.u32(seq);
+                put.u8(slot);
+                put.u8(dci);
+                put.u8(u8::from(on));
+            }
+            Message::Heard { slot, packet, count, lengths } => {
+                put.u8(HEARD);
+                put.u8(slot);
+                put.u32(packet);
+                put.u8(count);
+                for length in lengths {
+                    put.u16(length);
+                }
             }
             Message::ClearStall { seq, slot, dci } => {
                 put.u8(CLEAR_STALL);
@@ -665,15 +710,22 @@ impl Message {
                         flavour: if kind == SERIAL_FTDI { crate::serial::Flavour::Ftdi } else { crate::serial::Flavour::CdcAcm },
                         packet: u16_at(b, 18)?,
                     },
-                    SPEAKER => What::Speaker(Sound {
-                        dci: *b.get(13)?,
-                        packet: u16_at(b, 14)?,
-                        interval_us: u32_at(b, 16)?,
-                        channels: *b.get(20)?,
-                        sample_bytes: *b.get(21)?,
-                        bits: *b.get(22)?,
-                        rate: u32_at(b, 23)?,
-                    }),
+                    kind @ (SPEAKER | MICROPHONE) => {
+                        let sound = Sound {
+                            dci: *b.get(13)?,
+                            packet: u16_at(b, 14)?,
+                            interval_us: u32_at(b, 16)?,
+                            channels: *b.get(20)?,
+                            sample_bytes: *b.get(21)?,
+                            bits: *b.get(22)?,
+                            rate: u32_at(b, 23)?,
+                        };
+                        if kind == SPEAKER {
+                            What::Speaker(sound)
+                        } else {
+                            What::Microphone(sound)
+                        }
+                    }
                     _ => return None,
                 };
                 Message::Attached(Device { slot, port, route, speed, vendor, product, what })
@@ -762,6 +814,27 @@ impl Message {
             },
             CLEAR_STALL => Message::ClearStall { seq: u32_at(b, 1)?, slot: *b.get(5)?, dci: *b.get(6)? },
             FEEDBACK => Message::Feedback { slot: *b.get(1)?, millihertz: u32_at(b, 2)? },
+            LISTEN => Message::Listen {
+                seq: u32_at(b, 1)?,
+                slot: *b.get(5)?,
+                dci: *b.get(6)?,
+                on: match *b.get(7)? {
+                    0 => false,
+                    1 => true,
+                    _ => return None,
+                },
+            },
+            HEARD => {
+                let count = *b.get(6)?;
+                if usize::from(count) > crate::audio::HEARD_MAX {
+                    return None;
+                }
+                let mut lengths = [0u16; crate::audio::HEARD_MAX];
+                for (n, length) in lengths.iter_mut().enumerate() {
+                    *length = u16_at(b, 7 + 2 * n)?;
+                }
+                Message::Heard { slot: *b.get(1)?, packet: u32_at(b, 2)?, count, lengths }
+            }
             RESET => Message::Reset { seq: u32_at(b, 1)?, slot: *b.get(5)? },
             LEND => Message::Lend {
                 seq: u32_at(b, 1)?,
@@ -865,7 +938,8 @@ pub fn lent_bulk_allowed(pipes: &Pipes, lent: &Lent, slot: u8, dci: u8, at: u32,
 /// Whether a speaker's batch asks only for what its class driver was
 /// given (K240): the speaker's endpoint, its frame size, 1 to
 /// `BATCH_PACKETS_MAX` packets none past its largest, inside the sound
-/// buffer and inside one page of it (so no TRB crosses 64 KiB). The bus
+/// buffer's playing part (`audio::PLAY`: not the record area after it,
+/// usb-mic-1) and inside one page of it (so no TRB crosses 64 KiB). The bus
 /// checks every `Iso` with this before it queues a packet; the packets'
 /// lengths are `audio::split`'s.
 pub fn iso_allowed(sound: &Sound, dci: u8, at: u32, frames: u32, frame: u8, packets: u8) -> bool {
@@ -878,7 +952,7 @@ pub fn iso_allowed(sound: &Sound, dci: u8, at: u32, frames: u32, frame: u8, pack
         && (1..=crate::audio::BATCH_PACKETS_MAX).contains(&packets)
         && frames > 0
         && largest <= usize::from(sound.packet)
-        && bytes.and_then(|b| at.checked_add(b)).is_some_and(|end| end <= crate::audio::BUFFER && (end - 1) / crate::audio::BATCH_SPAN == at / crate::audio::BATCH_SPAN)
+        && bytes.and_then(|b| at.checked_add(b)).is_some_and(|end| end <= crate::audio::PLAY && (end - 1) / crate::audio::BATCH_SPAN == at / crate::audio::BATCH_SPAN)
 }
 
 #[cfg(test)]
@@ -916,6 +990,11 @@ mod tests {
             Message::Attached(device(What::Speaker(sound()))),
             Message::Iso { seq: 77, slot: 7, dci: 2, at: 0x3000, frames: 240, frame: 4, packets: 5 },
             Message::Feedback { slot: 7, millihertz: 48_008_056 },
+            Message::Attached(device(What::Microphone(Sound { dci: 5, packet: 196, interval_us: 1000, channels: 1, sample_bytes: 2, bits: 16, rate: 48_000 }))),
+            Message::Listen { seq: 78, slot: 7, dci: 5, on: true },
+            Message::Listen { seq: 79, slot: 7, dci: 5, on: false },
+            Message::Heard { slot: 7, packet: 0xFFFF_FFF0, count: 8, lengths: [96, 98, 0, 96, 94, 96, 1000, 2] },
+            Message::Heard { slot: 7, packet: 3, count: 0, lengths: [0; crate::audio::HEARD_MAX] },
             Message::Detached { slot: 7 },
             Message::NetDropped { slot: 7 },
             Message::Report { slot: 7, dci: 3, length: 8, data },
@@ -1059,6 +1138,11 @@ mod tests {
         assert!(!iso_allowed(&s, 2, 4096 - 959, 240, 4, 5), "across a page");
         assert!(!iso_allowed(&s, 2, 16 * 4096 - 4, 2, 4, 1), "past the buffer");
         assert!(!iso_allowed(&s, 2, u32::MAX, 1, 4, 1), "wrapping round");
+        // usb-mic-1: the record area after the playing pages is the
+        // microphone's, never a speaker's batch.
+        assert!(iso_allowed(&s, 2, (crate::audio::PLAY - 4096) as u32, 240, 4, 5), "the last playing page");
+        assert!(!iso_allowed(&s, 2, crate::audio::RECORD_AT as u32, 240, 4, 5), "the record area");
+        assert!(!iso_allowed(&s, 2, (crate::audio::BUFFER - 960) as u32, 240, 4, 5), "the record area's end");
         assert!(!iso_allowed(&s, 2, 0, u32::MAX, 4, 1), "a length that overflows");
     }
 
@@ -1098,5 +1182,20 @@ mod tests {
         b[10] = 2;
         assert_eq!(Message::decode(&b[..n]), None);
         assert_eq!(Message::decode(&b[..n - 1]), None, "cut short");
+    }
+
+    /// usb-mic-1: a Listen that is neither on nor off, and a Heard of
+    /// more packets than it holds, are not messages.
+    #[test]
+    fn a_listen_or_heard_that_is_not_one_is_not_a_message() {
+        let mut b = [0u8; MESSAGE_MAX];
+        let n = Message::Listen { seq: 1, slot: 7, dci: 5, on: true }.encode(&mut b);
+        assert_eq!(n, 8);
+        b[7] = 2;
+        assert_eq!(Message::decode(&b[..n]), None);
+        let n = Message::Heard { slot: 7, packet: 1, count: 8, lengths: [1; crate::audio::HEARD_MAX] }.encode(&mut b);
+        assert_eq!(n, 7 + 2 * crate::audio::HEARD_MAX);
+        b[6] = crate::audio::HEARD_MAX as u8 + 1;
+        assert_eq!(Message::decode(&b[..n]), None);
     }
 }

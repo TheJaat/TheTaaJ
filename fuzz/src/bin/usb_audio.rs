@@ -10,15 +10,34 @@
 //! clock; its rates read from any answer within RATES_MAX, none 0 or
 //! past RATE_MOST, none twice; a feedback rate within an eighth of the
 //! rate played, and followed (`Pace`) within each batch's room, exactly
-//! the rate over many batches unless the room cut one.
+//! the rate over many batches unless the room cut one. And (usb-mic-1)
+//! a microphone only of what can be recorded, its packets' places
+//! inside the record area.
 #![no_main]
-use usb::audio::{feedback_rate, one_rate, ranges, speaker, Pace, RATES_MAX, RATE_MOST};
+use usb::audio::{feedback_rate, microphone, one_rate, ranges, record_packet, record_place, record_places, speaker, Pace, BUFFER, RATES_MAX, RATE_MOST, RECORD_AT};
 
 fuzz::fuzz_target!(|data: &[u8]| {
     let Some((&first, rest)) = data.split_first() else { return 0 };
     let split = (usize::from(first & 0x7F) * 4).min(rest.len());
     let high_speed = first & 0x80 != 0;
     let (config, answer) = rest.split_at(split);
+    // A microphone (usb-mic-1): only of what can be recorded - 1 to 8
+    // channels of 2 to 4 bytes, an IN endpoint, no feedback - and its
+    // packets, at its best rate, in places inside the record area.
+    if let Some(m) = microphone(config) {
+        assert!((1..=8).contains(&m.channels) && (2..=4).contains(&m.sample_bytes));
+        assert!(m.bits <= 8 * m.sample_bytes);
+        assert!(m.packet > 0 && m.packet <= 0x7FF && m.endpoint & 0x80 != 0 && m.endpoint & 0x0F != 0);
+        assert_eq!(m.feedback, 0);
+        let packet = record_packet(m.best_rate(), m.interval_us(high_speed), m.frame_bytes(), m.packet);
+        assert!(packet <= usize::from(m.packet));
+        if let Some(places) = record_places(packet) {
+            for n in [0, 1, places as u32 - 1, places as u32, u32::MAX] {
+                let at = record_place(n, packet).unwrap();
+                assert!(at >= RECORD_AT && at + packet <= BUFFER && at / 4096 == (at + packet - 1) / 4096);
+            }
+        }
+    }
     let Some(mut s) = speaker(config) else {
         // No speaker: the answers alone, read into nothing in particular.
         if let Some(mut s) = speaker(&usb_audio_seed()) {
