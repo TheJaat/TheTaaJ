@@ -45,3 +45,35 @@ its doc comment and its two in-file tests, run by libc-test). The
 stack's inline comment dropped; its doc comment now names 45db571ea
 and the stack's own test (fileserver/tests/sync_lock.rs), which stays.
 `rustc --test user/src/sync.rs`: 2 passed.
+
+### 3. pipe-pickle-1 (03c7f0cd4; TheKernel 5a57f892)
+
+Carries unix-named-1 (AF_UNIX names: TYPE_SOCKET nodes, files 3
+SockBind 117 / SockConnect 118, TaajFS version 25).
+
+- Kernel: clean merge (abi/src/lib.rs, tcp-test.sh).
+- idl/abi.lock: both, in append order (the stack's lines, then
+  `files 3 SockBind 117`, `SockConnect 118`).
+- docs/items/era-13.md, K203: pipe-pickle-1's longer row (k203-threads-2,
+  K264's network items) with the stack's "**Designed
+  (`design-j78-k203-1` ...)**" sentence appended.
+- taajfs/src/format.rs: both version constants - taajfs-attrs-2's 23
+  VERSION_DIR_ATTRIBUTES and 24 VERSION_BIG_ATTRIBUTES (the stack's)
+  and unix-named-1's 25 VERSION_SOCKETS; VERSION_NEWEST =
+  VERSION_SOCKETS. **Semantic fix**: unix-named-1 left 23 and 24
+  "kept for other branches' raises" and `Superblock::is_valid` refused
+  them; with both branches in, a volume of 23 or 24 is this code's, so
+  that refusal is removed (a volume raised to 24 by a big attribute list
+  would otherwise no longer mount). Its test now checks 23, 24 and 25
+  are valid; the comment says why.
+- taajfs/src/check.rs: the import list of both.
+- user/src/bin/shell.rs `prepare`: the stack's restructured input
+  (j82-shell-1's `Input::File`/`Input::Text`) with pipe-pickle's
+  `Kind::Socket` "is a socket" arm.
+- taajfs/src/volume.rs (merged by itself, did not compile): unix-named-1's
+  socket quota test called `inode.charge()`; taajfs-attrs-2 gave
+  `charge` an `attribute_blocks` argument. A socket has no attribute
+  list: `charge(0)`.
+- `make idl` run again; idl-check passed. taajfs host tests: all pass
+  (490 + 67). The two test-only warnings (volume.rs `watched`,
+  slots.rs `mut c`) were in the stack before this merge.

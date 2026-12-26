@@ -15,8 +15,9 @@
 //! a doorbell, when the other side has said it sleeps. The same
 //! `send` and `Frames` either way.
 
-use alloc::rc::Rc;
-use core::sync::atomic::{AtomicU32, Ordering};
+use alloc::sync::Arc;
+use alloc::vec::Vec;
+use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use abi::nic::{self, Assembler, Fed, Stats};
 use ring::{Consumer, Producer};
@@ -27,10 +28,21 @@ use crate::{Error, Handle};
 const _: () = assert!(nic::RING_HEADER == ring::HEADER);
 const _: () = assert!(nic::RING_OUT + ring::size(nic::RING_CAPACITY) == nic::RING_MEMORY);
 const _: () = assert!(ring::record_max(nic::RING_CAPACITY) >= nic::Hint::SIZE + nic::SEGMENTED_LARGE);
+// The further rings to send through (K203 step 5): each a ring's size,
+// 64-aligned, after the first two.
+const _: () = assert!(nic::RING_SEND_SIZE == ring::size(nic::RING_CAPACITY));
+const _: () = assert!(nic::ring_send_at(0) == nic::RING_MEMORY && nic::RING_MEMORY % 64 == 0 && nic::RING_SEND_SIZE % 64 == 0);
+const _: () = assert!(nic::RING_SENDS_AT % 4 == 0 && nic::RING_SENDS_AT + 4 <= nic::RING_IN && nic::RING_SENDS_AT != nic::RING_TAKEN_AT);
 
 /// The rings' memory, mapped here: unmapped when the last of the two
 /// sides of this program (the `Nic`, the `Frames`) lets go of it.
 struct Mapping(*mut u8);
+
+// SAFETY: the pointer is only ever unmapped, once, on drop; the rings
+// in the memory are reached through their own Producer and Consumer.
+unsafe impl Send for Mapping {}
+// SAFETY: as above: nothing is reached through a shared `Mapping`.
+unsafe impl Sync for Mapping {}
 
 impl Drop for Mapping {
     fn drop(&mut self) {
@@ -72,16 +84,19 @@ pub struct Nic {
     /// must be told to forget it before the next frame begins.
     torn: bool,
     /// The ring frames are sent through, once `listen_ring` set it up.
-    out: Option<(Producer, Rc<Mapping>)>,
+    out: Option<(Producer, Arc<Mapping>)>,
     /// Frames handed to the driver.
     sent: u64,
+    /// Frames handed to it through further rings (`SendRing`, K203 step
+    /// 5), counted by the threads that send through them.
+    sent_more: Arc<AtomicU64>,
 }
 
 const REPLY_MAX: usize = 1 + Stats::SIZE;
 
 impl Nic {
     pub fn new(requests: Handle) -> Nic {
-        Nic { requests, torn: false, out: None, sent: 0 }
+        Nic { requests, torn: false, out: None, sent: 0, sent_more: Arc::new(AtomicU64::new(0)) }
     }
 
     /// One exchange; returns the payload length (after the status).
@@ -220,7 +235,17 @@ impl Nic {
     /// `send` puts frames in the other. A driver that does not take
     /// rings: `listen`'s messages, both ways, as before.
     pub fn listen_ring(&mut self, types: &[u16]) -> Result<Frames, Error> {
-        let memory = crate::memory_create(nic::RING_MEMORY as u64)?;
+        self.listen_ring_with(types, 0).map(|(frames, _)| frames)
+    }
+
+    /// As `listen_ring`, with up to `more` further rings to send through
+    /// (K203 step 5; RING_SENDS_MAX at most), one for each thread that
+    /// sends: as many as the driver took, perhaps none (an older driver,
+    /// or one with messages only). The k-th's frames go out on the
+    /// card's queue pair k.
+    pub fn listen_ring_with(&mut self, types: &[u16], more: usize) -> Result<(Frames, Vec<SendRing>), Error> {
+        let more = more.min(nic::RING_SENDS_MAX);
+        let memory = crate::memory_create(nic::ring_send_at(more) as u64)?;
         let base = match crate::memory_map(memory, true) {
             Ok(base) => base,
             Err(error) => {
@@ -228,7 +253,7 @@ impl Nic {
                 return Err(error);
             }
         };
-        let mapping = Rc::new(Mapping(base));
+        let mapping = Arc::new(Mapping(base));
         let mut request = [0u8; 1 + 2 * nic::LISTEN_TYPES_MAX];
         request[0] = nic::LISTEN_RING;
         let count = types.len().min(nic::LISTEN_TYPES_MAX);
@@ -263,8 +288,11 @@ impl Nic {
             // A driver without rings closed both: messages, then.
             let _ = crate::close(ours);
             self.out = None;
-            return self.listen(types);
+            return self.listen(types).map(|frames| (frames, Vec::new()));
         }
+        // SAFETY: as RING_TAKEN_AT's word: 4-aligned, inside, atomic.
+        let sends_taken = unsafe { &*(base.add(nic::RING_SENDS_AT) as *const AtomicU32) };
+        let took = (sends_taken.load(Ordering::Acquire) as usize).min(more);
         // SAFETY: RING_IN and RING_OUT are 64-aligned, and the rings'
         // bytes inside the mapping (abi::nic's layout, checked against
         // the ring crate's above). This program is the one consumer of
@@ -275,11 +303,21 @@ impl Nic {
             let _ = crate::close(ours);
             return Err(Error::InvalidArgument);
         };
+        // SAFETY: each further ring the driver took lies at
+        // `ring_send_at(k)`, 64-aligned, inside the memory made above for
+        // `more` of them; this program is its one producer (the
+        // `SendRing` is handed to one thread).
+        let sends: Option<Vec<SendRing>> = (0..took)
+            .map(|k| {
+                let producer = unsafe { Producer::new(base.add(nic::ring_send_at(k)), nic::RING_CAPACITY) }?;
+                Some(SendRing { producer, requests: self.requests, sent: Arc::clone(&self.sent_more), _mapping: Arc::clone(&mapping) })
+            })
+            .collect();
         // Frames sent from now on go to the new driver's ring, and a
         // frame half sent in pieces to the old one is forgotten.
-        self.out = Some((frames_out, Rc::clone(&mapping)));
+        self.out = Some((frames_out, Arc::clone(&mapping)));
         self.torn = false;
-        Ok(Frames { channel: ours, way: Way::Ring { frames_in, _mapping: mapping } })
+        Ok((Frames { channel: ours, way: Way::Ring { frames_in, _mapping: mapping } }, sends.unwrap_or_default()))
     }
 
     /// Sends one frame: destination, source, type, payload - 14 to
@@ -315,34 +353,12 @@ impl Nic {
     /// The frames handed to the driver so far (K209: what `netinfo`
     /// shows as an interface's frames out).
     pub fn sent(&self) -> u64 {
-        self.sent
+        self.sent + self.sent_more.load(Ordering::Relaxed)
     }
 
     fn push(&mut self, frame: &[u8], hint: Option<nic::Hint>) -> Result<(), Error> {
         if let Some((ring, _)) = &mut self.out {
-            let hinted = hint.map(|hint| hint.to_message());
-            let pushed = match &hinted {
-                Some(message) => ring.push(nic::RING_HINTED, &[&message[1..], frame]),
-                None => ring.push(0, &[frame]),
-            };
-            return match pushed {
-                Ok(()) => {
-                    if ring.wake_needed() {
-                        // A full channel holds doorbells enough already.
-                        match crate::send(self.requests, &[nic::RING_SEND], &[]) {
-                            Ok(()) | Err(Error::QueueFull) => {}
-                            Err(error) => return Err(error),
-                        }
-                    }
-                    Ok(())
-                }
-                Err(ring::Error::Full) => Err(Error::QueueFull),
-                Err(ring::Error::TooLong) => Err(Error::InvalidArgument),
-                // The driver's position is wrong: the ring is not to be
-                // trusted - frames are lost until the driver is listened
-                // to again.
-                Err(ring::Error::Broken) => Err(Error::PeerClosed),
-            };
+            return push_ring(ring, self.requests, frame, hint);
         }
         // Longer than a driver takes in messages: refused before any
         // piece goes (K228 step 2: only the rings carry SEGMENTED_LARGE).
@@ -382,6 +398,57 @@ impl Nic {
     }
 }
 
+/// One frame into a ring of frames to send (K54), with its hint, and
+/// the driver's doorbell rung if it said it sleeps.
+fn push_ring(ring: &mut Producer, requests: Handle, frame: &[u8], hint: Option<nic::Hint>) -> Result<(), Error> {
+    let hinted = hint.map(|hint| hint.to_message());
+    let pushed = match &hinted {
+        Some(message) => ring.push(nic::RING_HINTED, &[&message[1..], frame]),
+        None => ring.push(0, &[frame]),
+    };
+    match pushed {
+        Ok(()) => {
+            if ring.wake_needed() {
+                // A full channel holds doorbells enough already.
+                match crate::send(requests, &[nic::RING_SEND], &[]) {
+                    Ok(()) | Err(Error::QueueFull) => {}
+                    Err(error) => return Err(error),
+                }
+            }
+            Ok(())
+        }
+        Err(ring::Error::Full) => Err(Error::QueueFull),
+        Err(ring::Error::TooLong) => Err(Error::InvalidArgument),
+        // The driver's position is wrong: the ring is not to be
+        // trusted - frames are lost until the driver is listened to
+        // again.
+        Err(ring::Error::Broken) => Err(Error::PeerClosed),
+    }
+}
+
+/// A further ring of frames to send (K203 step 5): one thread's own, so
+/// that the threads that send never share a ring or a lock. Its frames
+/// go out on the card's queue pair of its number. Kept until the
+/// listener's next `listen_ring_with`, or the driver's end: then frames
+/// pushed are lost (the ring fills, QueueFull), as on any wire.
+pub struct SendRing {
+    producer: Producer,
+    requests: Handle,
+    sent: Arc<AtomicU64>,
+    _mapping: Arc<Mapping>,
+}
+
+impl SendRing {
+    /// As `Nic::send_hinted`, through this ring.
+    pub fn send_hinted(&mut self, frame: &[u8], hint: Option<nic::Hint>) -> Result<(), Error> {
+        let sent = push_ring(&mut self.producer, self.requests, frame, hint);
+        if sent.is_ok() {
+            self.sent.fetch_add(1, Ordering::Relaxed);
+        }
+        sent
+    }
+}
+
 /// The frames the card receives, as they arrive.
 pub struct Frames {
     channel: Handle,
@@ -395,7 +462,7 @@ enum Way {
     /// heap, once (MaK-WSL's bug 13): a receive buffer as big as a
     /// message, never on the stack of every frame's read.
     Messages(Assembler, alloc::vec::Vec<u8>),
-    Ring { frames_in: Consumer, _mapping: Rc<Mapping> },
+    Ring { frames_in: Consumer, _mapping: Arc<Mapping> },
 }
 
 impl Frames {

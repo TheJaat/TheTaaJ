@@ -337,6 +337,10 @@ impl<K: Sticks> Store for Mounts<K> {
         self.on(path, true, |s, rest| s.symlink(rest, target))
     }
 
+    fn make_socket(&mut self, path: &str, mode: u16) -> Result<(), Status> {
+        self.on(path, true, |s, rest| s.make_socket(rest, mode))
+    }
+
     fn read_link(&mut self, path: &str) -> Result<Vec<u8>, Status> {
         self.on(path, false, |s, rest| s.read_link(rest))
     }

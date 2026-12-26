@@ -58,6 +58,8 @@
 #define FILES_OP_SHM_OPEN 114
 #define FILES_OP_SHM_SIZE 115
 #define FILES_OP_SHM_UNLINK 116
+#define FILES_OP_SOCK_BIND 117
+#define FILES_OP_SOCK_CONNECT 118
 
 /* The client's version of the protocol; the service answers with its own (a reply of a byte, 0, and its version as a u16), or closes the answer if it serves none older. Handles: answer. Its length, or 0 if it does not fit. */
 static inline size_t files_version_encode(unsigned char *out, size_t room, uint16_t version)
@@ -835,7 +837,37 @@ static inline size_t files_shm_unlink_encode(unsigned char *out, size_t room, co
     return at;
 }
 
-/* What most requests are answered: a Status (0 Ok ... 25 NameTooLong, 26 WouldBlock, 27 Deadlock, 28 NoMedium, 29 Locked, 30 IsLink), then what the request says. Handles: none. Its length, or 0 if it does not fit. */
+/* A named AF_UNIX socket's name made (unix-named-1, POSIX bind on a path): `name` becomes a socket node - kind 3 in a Described and a listing, holding nothing - where the channel may make a file, as Open with CREATE would (ReadOnly, NotFound; Exists for any name there, socket or not: C's EADDRINUSE). `number` the socket's type, 1 SOCK_STREAM or 5 SOCK_SEQPACKET; `data` its mode (u32 LE) and the binder's pid (u32 LE). After the answer channel, `port`: an end of a channel whose other end the binder keeps - the listener's port, which the service keeps in memory only, for as long as the node is there (a Remove lets go of it; a Rename moves it) and the binder holds its end, and to which it sends nothing but SockConnect's connections. NotSupported where the store has no socket nodes; Full past the service's table of ports. Handles: answer, port. Its length, or 0 if it does not fit. */
+static inline size_t files_sock_bind_encode(unsigned char *out, size_t room, const void *name, size_t name_length, uint64_t number, const void *data, size_t data_length)
+{
+    size_t at = 0;
+    if (!taaj_put_u8(out, room, &at, 117))
+        return 0;
+    if (!taaj_put_text16(out, room, &at, name, name_length))
+        return 0;
+    if (!taaj_put_u64(out, room, &at, number))
+        return 0;
+    if (!taaj_put_bytes(out, room, &at, data, data_length))
+        return 0;
+    return at;
+}
+
+/* A connection to the named socket `name` (unix-named-1, POSIX connect on a path): the channel must reach the node and may write it, as opening it to write would need (NotFound, ReadOnly: C's ENOENT, EACCES). `number` the type, as SockBind's; `data` the connector's pid (u32 LE). After the answer channel, `connection`: the connector's end of a channel it made, which the service sends on to the listener's port - one message, the byte 67 ('C') and the connector's pid (u32 LE), and the end as its one handle - and keeps nothing of. Answered Ok and the listener's pid (u32 LE). Refused (31, ECONNREFUSED) for a node that is no socket, or whose listener is gone or was bound before the service started; WrongType (32, EPROTOTYPE) for a listener of another type; WouldBlock if the port's queue is full. A pid is what the program's library said, never proof. Handles: answer, connection. Its length, or 0 if it does not fit. */
+static inline size_t files_sock_connect_encode(unsigned char *out, size_t room, const void *name, size_t name_length, uint64_t number, const void *data, size_t data_length)
+{
+    size_t at = 0;
+    if (!taaj_put_u8(out, room, &at, 118))
+        return 0;
+    if (!taaj_put_text16(out, room, &at, name, name_length))
+        return 0;
+    if (!taaj_put_u64(out, room, &at, number))
+        return 0;
+    if (!taaj_put_bytes(out, room, &at, data, data_length))
+        return 0;
+    return at;
+}
+
+/* What most requests are answered: a Status (0 Ok ... 25 NameTooLong, 26 WouldBlock, 27 Deadlock, 28 NoMedium, 29 Locked, 30 IsLink, 31 Refused, 32 WrongType), then what the request says. Handles: none. Its length, or 0 if it does not fit. */
 static inline size_t files_answer_encode(unsigned char *out, size_t room, uint8_t status, const void *payload, size_t payload_length)
 {
     size_t at = 0;
@@ -857,7 +889,7 @@ static inline size_t files_written_encode(unsigned char *out, size_t room, uint8
     return at;
 }
 
-/* What Stat, Open and Watch are answered: the kind 0 file, 1 directory, 2 symbolic link; the change stamp and its time (ns); then the owner, group, mode, the times changed and read (ns), and the link count; then (version 3) which file it is on the service's volume - the same for every name of it, 0 where the path it was reached by says it (a file with one name). An older service sends the first 26 bytes, or (version 2) the first 58. Handles: none. Its length, or 0 if it does not fit. */
+/* What Stat, Open and Watch are answered: the kind 0 file, 1 directory, 2 symbolic link, 3 socket (unix-named-1); the change stamp and its time (ns); then the owner, group, mode, the times changed and read (ns), and the link count; then (version 3) which file it is on the service's volume - the same for every name of it, 0 where the path it was reached by says it (a file with one name). An older service sends the first 26 bytes, or (version 2) the first 58. Handles: none. Its length, or 0 if it does not fit. */
 static inline size_t files_described_encode(unsigned char *out, size_t room, uint8_t status, uint64_t size, uint8_t kind, uint64_t stamp, uint64_t modified, uint32_t owner, uint32_t group, uint32_t mode, uint64_t changed, uint64_t accessed, uint32_t links, uint64_t file)
 {
     size_t at = 0;

@@ -582,6 +582,9 @@ struct Slot {
     waiting: bool,
     /// Its program is done with it: forgotten as soon as it is closed.
     released: bool,
+    /// Made from here (`tcp_connect`), not accepted: its port is the one
+    /// a new connection could take again (`Shard::time_wait_apart`).
+    from_here: bool,
 }
 
 /// What every connection reads and few things change (K203's split):
@@ -676,11 +679,48 @@ pub struct Shard {
     deferred: Vec<(usize, usize, usize)>,
     frame: Frame,
     counters: Counters,
+    /// Ports held for a TIME-WAIT whose place was given back (K203,
+    /// `Shard::time_wait_apart`): each counted in use (`Common::ports`)
+    /// until the tick it says, HELD_PORTS_MAX at most.
+    held_ports: Vec<HeldPort>,
 }
+
+/// A port held for a TIME-WAIT given back its place (`held_ports`): the
+/// port held, and the TIME-WAIT's own ends - this machine's port, the
+/// other's, its address - to answer the other end's FIN asked for again
+/// as the TIME-WAIT would have (`answer_held`).
+#[derive(Clone, Copy)]
+struct HeldPort {
+    port: u16,
+    local_port: u16,
+    remote_port: u16,
+    remote: Ip,
+    until: u64,
+}
+
+/// The most ports the machine holds for TIME-WAITs given back their
+/// places (one each), whatever its shards: beyond them a TIME-WAIT keeps
+/// its place, as any other. A quarter of the ports a connection from
+/// here is given (`EPHEMERAL_FIRST..=65535`): it was 4096 a shard, and
+/// four shards could hold all 16384, so that no connect found a free
+/// port (k203-threads-2's review, `free_tcp_port`).
+const HELD_PORTS_MAX: usize = 4096;
+
+/// The first port a connection from here, or a listener that asked for
+/// none, is given (IANA's dynamic ports, 49152 to 65535).
+pub const EPHEMERAL_FIRST: u16 = 49152;
 
 impl Shard {
     fn new(index: usize, places: usize) -> Shard {
-        Shard { index, slots: (0..places).map(|_| None).collect(), ends: alloc::vec![None; places], deferred: Vec::new(), frame: Frame::new(), counters: Counters::default() }
+        Shard {
+            index,
+            slots: (0..places).map(|_| None).collect(),
+            ends: alloc::vec![None; places],
+            deferred: Vec::new(),
+            frame: Frame::new(),
+            counters: Counters::default(),
+            held_ports: Vec::new(),
+        }
     }
 
     fn free_place(&self) -> Option<usize> {
@@ -702,6 +742,95 @@ impl Shard {
         common.loads[self.index].fetch_add(1, Ordering::Relaxed);
         self.ends[place] = Some((slot.local_port, slot.remote_port, slot.remote));
         self.slots[place] = Some(slot);
+    }
+
+    /// A connection between two ends of this machine, in TIME-WAIT and
+    /// let go of by its program (K203; K264's test_manager ran out of
+    /// its 256 places with connections closed in bursts, each end that
+    /// closed first holding its place for TIME_WAIT_MS): its place given
+    /// back at once, and the port of the end that made the connection -
+    /// this one's, or the other's, both this machine's - held in its
+    /// stead until TIME-WAIT would have ended. TIME-WAIT is there to
+    /// answer the other end's FIN again if the last ACK was lost, and
+    /// to keep the four numbers from a new connection while old
+    /// segments may still arrive. Through loopback nothing is late or
+    /// doubled - both ends are on this shard (step 4), its queue taken
+    /// in order - so the second needs only the four numbers kept from
+    /// use: the connecting end's port is not free (`tcp_port_free`)
+    /// until then, and a connection is made only from a free port (the
+    /// other port is the listener's, and listened on again at once, as
+    /// before: a program that listens on it anew must not hear
+    /// EADDRINUSE for 10 s). A FIN asked again (the ACK dropped from a
+    /// full queue) finds no connection, and is answered with an ACK as
+    /// the TIME-WAIT would have answered it (`answer_held`; it was a
+    /// RST, counted as "no such connection" - k203-threads-2's review).
+    /// False: kept in its place (another kind of connection, or
+    /// HELD_PORTS_MAX ports held on the machine).
+    fn time_wait_apart(&mut self, common: &Common, tables: &Tables, place: usize) -> bool {
+        let Some(slot) = self.slots[place].as_ref() else { return false };
+        // Through loopback: the rule `dispatch` loops a frame back by -
+        // its route being this machine itself - and not a test of the
+        // address beside it (k203-threads-2's review), so that the two
+        // cannot come apart if either changes.
+        if slot.connection.state() != State::TimeWait || !slot.released || !matches!(tables.route(slot.remote, None), Route::Local) {
+            return false;
+        }
+        let Some(until) = slot.connection.next_timer() else { return false };
+        // One more held on the machine, if there is room (every shard's
+        // count together, not this one's).
+        if common.held.fetch_add(1, Ordering::AcqRel) >= HELD_PORTS_MAX {
+            common.held.fetch_sub(1, Ordering::AcqRel);
+            return false;
+        }
+        let port = if slot.from_here { slot.local_port } else { slot.remote_port };
+        *common.ports.lock().entry(port).or_insert(0) += 1;
+        self.held_ports.push(HeldPort { port, local_port: slot.local_port, remote_port: slot.remote_port, remote: slot.remote, until });
+        self.empty(common, place);
+        true
+    }
+
+    /// A segment for the ends of a TIME-WAIT given back its place
+    /// (`time_wait_apart`), while its port is still held: answered as
+    /// TIME-WAIT answers anything but a RST - an ACK of all of it, with
+    /// the number the other end expects next (a FIN asked for again, its
+    /// first ACK lost, ends its LAST-ACK as it should). Whether it was.
+    fn answer_held(&mut self, way: &mut Way<'_>, from: Ip, segment: &tcp::Segment<'_>, now: u64, wire: &mut dyn Wire) -> bool {
+        if segment.has(tcp::RST) || segment.has(tcp::SYN) {
+            return false;
+        }
+        let ours = |held: &HeldPort| held.local_port == segment.destination_port && held.remote_port == segment.source_port && held.remote == from;
+        if !self.held_ports.iter().any(ours) {
+            return false;
+        }
+        let answer = tcp::Segment {
+            source_port: segment.destination_port,
+            destination_port: segment.source_port,
+            sequence: segment.acknowledgment,
+            acknowledgment: segment.sequence.wrapping_add(segment.length()),
+            flags: tcp::ACK,
+            window: 0,
+            mss: None,
+            options: tcp::Options::NONE,
+            payload: &[],
+        };
+        let source = way.tables.source_for(from, None);
+        let length = tcp::write(&mut self.frame.out[inner_at(from)..], source, from, &answer, 0);
+        let queue = shard_of(way.secret, way.shards, segment.source_port, source, segment.destination_port);
+        way.dispatch(&mut self.frame, &mut self.counters, queue, from, ipv4::PROTOCOL_TCP, length, now, wire);
+        true
+    }
+
+    /// The ports held for TIME-WAITs given back their places, let go of
+    /// once their time has come.
+    fn let_held_ports_go(&mut self, common: &Common, now: u64) {
+        self.held_ports.retain(|&HeldPort { port, until, .. }| {
+            let keep = now < until;
+            if !keep {
+                release_port(common, port);
+                common.held.fetch_sub(1, Ordering::AcqRel);
+            }
+            keep
+        });
     }
 
     /// Place `place` free again.
@@ -750,65 +879,141 @@ const PASSED_MAX: usize = 1024;
 /// the segments for its connections - and one, the last, for the control
 /// path - everything else this machine sent itself. Each item has a
 /// number, so that one thread taking from several (`take_looped`) takes
-/// them in the order they were put there: with one thread, as when there
-/// was one queue.
+/// them in about the order they were put there. Exactly within a queue:
+/// numbered under its lock. Across queues not exactly: the number is
+/// taken from one counter, but two threads putting on two queues at once
+/// may each push in either order, and a taker that looks between the
+/// pushes takes the later number first (k203-threads-2's review). What
+/// is kept in order is what needs it: a loopback connection's segments
+/// all go on one queue, its shard's (both its ends hash to one shard,
+/// step 4); across queues, an item taken a little early is only what a
+/// network does anyway, and each protocol here copes with it. Each
+/// queue has its own lock (k203-threads-2): a shard's
+/// thread takes from its queue alone, and others only put there - one
+/// lock for them all was taken by every thread for every segment, and
+/// four shard threads carried less through loopback than one.
 struct Loopback {
-    queues: Vec<VecDeque<(u64, Item)>>,
-    next: u64,
+    queues: Vec<Mutex<Queue>>,
+    /// The number the next item put on any queue takes.
+    next: AtomicU64,
     /// Frames sent to itself on all the queues: LOOPED_MAX at most, for
     /// the machine.
-    count: usize,
-    /// Frames from a card on each queue.
-    passed: Vec<usize>,
+    count: AtomicUsize,
 }
+
+/// One queue of `Loopback`'s: its items in the order put, how many are
+/// frames from a card, and buffers its thread is done with.
+struct Queue {
+    items: VecDeque<(u64, Item)>,
+    passed: usize,
+    /// Frames' buffers given back once received (`Loopback::give_back`),
+    /// for the next frames put here (`Loopback::buffer`): a segment
+    /// through loopback is up to 64 KiB, and a block that big taken
+    /// from the heap and given back for every one - the heap's lock,
+    /// its pages handed back to the kernel and touched again - cost
+    /// more than the segment's work (k203-threads-2). SPARE_MAX at most.
+    spare: Vec<Vec<u8>>,
+}
+
+/// The most buffers a queue keeps for frames to come.
+const SPARE_MAX: usize = 8;
 
 impl Loopback {
     fn new(queues: usize) -> Loopback {
-        Loopback { queues: (0..queues).map(|_| VecDeque::new()).collect(), next: 0, count: 0, passed: alloc::vec![0; queues] }
+        Loopback { queues: (0..queues).map(|_| Mutex::new(Queue { items: VecDeque::new(), passed: 0, spare: Vec::new() })).collect(), next: AtomicU64::new(0), count: AtomicUsize::new(0) }
+    }
+
+    /// A buffer for a frame to put on queue `queue`, empty: one its
+    /// thread gave back, or a new one.
+    fn buffer(&self, queue: usize) -> Vec<u8> {
+        let at = queue.min(self.queues.len() - 1);
+        self.queues[at].lock().spare.pop().unwrap_or_default()
+    }
+
+    /// `frame`'s buffer, received from queue `queue`, kept for another
+    /// frame to it - if it has fewer than SPARE_MAX.
+    fn give_back(&self, queue: usize, mut frame: Vec<u8>) {
+        frame.clear();
+        let at = queue.min(self.queues.len() - 1);
+        let mut queue = self.queues[at].lock();
+        if queue.spare.len() < SPARE_MAX {
+            queue.spare.push(frame);
+        }
     }
 
     /// `frame` sent to this machine itself onto queue `queue`, with
-    /// whether its TCP checksum is known good. (Whoever pushes looks at
-    /// `full` first.)
-    fn push(&mut self, queue: usize, frame: Vec<u8>, checked: bool) {
-        self.put(queue, Item::Frame { on: 0, frame, checked, looped: true });
+    /// whether its TCP checksum is known good: false, not put, if
+    /// LOOPED_MAX are waiting.
+    fn push(&self, queue: usize, frame: Vec<u8>, checked: bool) -> bool {
+        self.put(queue, Item::Frame { on: 0, frame, checked, looped: true })
     }
 
     /// `item` onto queue `queue`: false if it is a card's frame and the
-    /// queue has PASSED_MAX of those.
-    fn put(&mut self, queue: usize, item: Item) -> bool {
-        let queue = queue.min(self.queues.len() - 1);
+    /// queue has PASSED_MAX of those, or one this machine sent itself
+    /// and LOOPED_MAX wait.
+    fn put(&self, queue: usize, item: Item) -> bool {
+        let at = queue.min(self.queues.len() - 1);
+        let mut queue = self.queues[at].lock();
         match item {
-            Item::Frame { looped: true, .. } => self.count += 1,
-            Item::Frame { looped: false, .. } if self.passed[queue] >= PASSED_MAX => return false,
-            Item::Frame { looped: false, .. } => self.passed[queue] += 1,
+            // (Counted up first: two threads at the last place do not
+            // both take it.)
+            Item::Frame { looped: true, .. } => {
+                if self.count.fetch_add(1, Ordering::AcqRel) >= LOOPED_MAX {
+                    self.count.fetch_sub(1, Ordering::AcqRel);
+                    return false;
+                }
+            }
+            Item::Frame { looped: false, .. } if queue.passed >= PASSED_MAX => return false,
+            Item::Frame { looped: false, .. } => queue.passed += 1,
             _ => {}
         }
-        self.queues[queue].push_back((self.next, item));
-        self.next += 1;
+        // (Numbered under the queue's lock: a queue's items in order.)
+        let n = self.next.fetch_add(1, Ordering::Relaxed);
+        queue.items.push_back((n, item));
         true
     }
 
-    /// The item put first of those waiting on the queues `mine` says
-    /// are this thread's.
-    fn pop(&mut self, mine: &dyn Fn(usize) -> bool) -> Option<Item> {
-        let queue = (0..self.queues.len()).filter(|&q| mine(q)).filter_map(|q| self.queues[q].front().map(|(n, _)| (*n, q))).min()?.1;
-        let (_, item) = self.queues[queue].pop_front()?;
+    /// The item with the lowest number of those at the fronts of the
+    /// queues `mine` says are this thread's (the first put, but for
+    /// items put on two queues at once: `Loopback`), and the queue it
+    /// was on. Only their thread
+    /// takes from them, so the front found is still there when taken;
+    /// others only add behind.
+    fn pop(&self, mine: &dyn Fn(usize) -> bool) -> Option<(usize, Item)> {
+        let at = (0..self.queues.len()).filter(|&q| mine(q)).filter_map(|q| self.queues[q].lock().items.front().map(|(n, _)| (*n, q))).min()?.1;
+        let mut queue = self.queues[at].lock();
+        let (_, item) = queue.items.pop_front()?;
         match item {
-            Item::Frame { looped: true, .. } => self.count -= 1,
-            Item::Frame { looped: false, .. } => self.passed[queue] -= 1,
+            Item::Frame { looped: true, .. } => {
+                self.count.fetch_sub(1, Ordering::AcqRel);
+            }
+            Item::Frame { looped: false, .. } => queue.passed -= 1,
             _ => {}
         }
-        Some(item)
+        Some((at, item))
     }
 
     /// Whether anything waits on the queues `mine` says are this thread's.
     fn any(&self, mine: &dyn Fn(usize) -> bool) -> bool {
-        (0..self.queues.len()).any(|q| mine(q) && !self.queues[q].is_empty())
+        (0..self.queues.len()).any(|q| mine(q) && !self.queues[q].lock().items.is_empty())
     }
 
-    fn full(&self) -> bool {
-        self.count >= LOOPED_MAX
+    /// The number the next item takes (for tests that serve in step).
+    #[cfg(test)]
+    fn next(&self) -> u64 {
+        self.next.load(Ordering::Relaxed)
+    }
+
+    /// How many items wait on queue `q`.
+    #[cfg(test)]
+    fn len(&self, q: usize) -> usize {
+        self.queues[q].lock().items.len()
+    }
+
+    /// How many items wait on all the queues.
+    #[cfg(test)]
+    fn total(&self) -> usize {
+        (0..self.queues.len()).map(|q| self.len(q)).sum()
     }
 }
 
@@ -817,15 +1022,15 @@ impl Loopback {
 /// shard to another `Stack`, for another thread, and the two share this.
 ///
 /// The locks, and the order they are taken in when one is held while
-/// another is: `listening`, then `neighbours`, then `looped`, then
-/// `ports`, then `tables`. None is held across a send to a `Wire`; a
+/// another is: `listening`, then `neighbours`, then a queue of
+/// `looped`'s, then `ports`, then `tables`. None is held across a send to a `Wire`; a
 /// frame found waiting is taken out under the lock and sent after.
 pub struct Common {
     /// Read on every send; written when an address is asked for or
     /// learnt, or ages.
     neighbours: RwLock<Neighbours>,
-    /// A queue per shard and the control path's.
-    looped: Mutex<Loopback>,
+    /// A queue per shard and the control path's, each with its lock.
+    looped: Loopback,
     /// A number for each IPv4 packet sent (for putting fragments
     /// together, which matters to others even if not here): an atomic
     /// of 32 bits, of which a packet takes the low 16 - every target
@@ -838,6 +1043,9 @@ pub struct Common {
     /// (and those set aside for a connection being made on another
     /// thread, `reserve_port`): what `tcp_port_free` looks at.
     ports: Mutex<BTreeMap<u16, u32>>,
+    /// The ports every shard holds for TIME-WAITs given back their
+    /// places (`Shard::held_ports`), together: HELD_PORTS_MAX at most.
+    held: AtomicUsize,
     /// Each shard's connections, kept by whoever serves it.
     loads: [AtomicUsize; SHARDS_MAX],
     /// Places promised on each shard (k203-threads-1, bug 5): a
@@ -1097,10 +1305,11 @@ impl Stack {
         });
         let common = Common {
             neighbours: RwLock::new(Neighbours { table: [Neighbour::Free; NEIGHBOURS], waits: Vec::new() }),
-            looped: Mutex::new(Loopback::new(shards + 1)),
+            looped: Loopback::new(shards + 1),
             identification: AtomicU32::new(0),
             listening: RwLock::new([0; TCP_LISTENERS]),
             ports: Mutex::new(BTreeMap::new()),
+            held: AtomicUsize::new(0),
             loads: core::array::from_fn(|_| AtomicUsize::new(0)),
             promised: core::array::from_fn(|_| AtomicUsize::new(0)),
             tables: Mutex::new(Arc::clone(&tables)),
@@ -1227,7 +1436,7 @@ impl Stack {
     /// `item` onto queue `queue`, and its thread woken: false if there
     /// was no room.
     fn pass(&self, queue: usize, item: Item, wire: &mut dyn Wire) -> bool {
-        let put = self.common.looped.lock().put(queue, item);
+        let put = self.common.looped.put(queue, item);
         if put {
             wire.wake(queue);
         }
@@ -1256,7 +1465,11 @@ impl Stack {
     /// outside can choose ports that all land on one shard. This
     /// machine's own address is left out: it follows from `remote` by the
     /// routes, and the hash must not change while a connection lasts.
-    /// With one shard, 0 without a hash.
+    /// The two ports are taken in order (step 4), so a loopback
+    /// connection's two ends - the same address as `remote` on both -
+    /// are on one shard; one between two of this machine's addresses
+    /// (127.0.0.2 from 127.0.0.1) may still cross. With one shard, 0
+    /// without a hash.
     pub fn shard_of(&self, local_port: u16, remote: Ip, remote_port: u16) -> usize {
         shard_of(&self.secret, self.shards.len(), local_port, remote, remote_port)
     }
@@ -1271,20 +1484,40 @@ impl Stack {
     /// `tcp_port_free`), the first whose connection would be on the
     /// shard with the fewest - or the first, if none of them is. With
     /// one shard, the first.
-    pub fn port_for(&self, remote: Ip, remote_port: u16, next_free: &mut dyn FnMut() -> u16) -> u16 {
-        let first = next_free();
+    pub fn port_for(&self, remote: Ip, remote_port: u16, next_free: &mut dyn FnMut() -> Option<u16>) -> Option<u16> {
+        let first = next_free()?;
         if self.shards.len() == 1 {
-            return first;
+            return Some(first);
         }
         let wanted = self.least_loaded_shard();
         let mut port = first;
         for _ in 0..PORT_TRIES {
             if self.shard_of(port, remote, remote_port) == wanted {
-                return port;
+                return Some(port);
             }
-            port = next_free();
+            let Some(next) = next_free() else { break };
+            port = next;
         }
-        first
+        Some(first)
+    }
+
+    /// The first free port (`tcp_port_free`) from `*next` on, round
+    /// EPHEMERAL_FIRST..=65535, `*next` moved past it; None if every one
+    /// is taken (k203-threads-2's review: the scan looped for ever, and
+    /// took the ports' lock once a port). Each port looked at once, both
+    /// locks taken once.
+    pub fn free_tcp_port(&self, next: &mut u16) -> Option<u16> {
+        let listening = self.common.listening.read();
+        let ports = self.common.ports.lock();
+        let span = usize::from(u16::MAX - EPHEMERAL_FIRST) + 1;
+        for _ in 0..span {
+            let port = (*next).max(EPHEMERAL_FIRST);
+            *next = port.checked_add(1).unwrap_or(EPHEMERAL_FIRST);
+            if !listening.contains(&port) && !ports.contains_key(&port) {
+                return Some(port);
+            }
+        }
+        None
     }
 
     /// `port` set aside for a connection another thread is to make
@@ -1657,7 +1890,7 @@ impl Stack {
     /// shards; anything else on them is a shard's stack's, `serve`.)
     pub fn take_looped_checked(&mut self) -> Option<(Vec<u8>, bool)> {
         loop {
-            let item = self.common.looped.lock().pop(&|q| self.mine(q))?;
+            let (_, item) = self.common.looped.pop(&|q| self.mine(q))?;
             if let Item::Frame { frame, checked, .. } = item {
                 return Some((frame, checked));
             }
@@ -1667,7 +1900,7 @@ impl Stack {
     /// Whether frames this machine sent itself wait to be received - on
     /// this stack's queues.
     pub fn has_looped(&self) -> bool {
-        self.common.looped.lock().any(&|q| self.mine(q))
+        self.common.looped.any(&|q| self.mine(q))
     }
 
     /// A shard's stack takes what waits on its queue (K203 step 3): the
@@ -1679,13 +1912,14 @@ impl Stack {
         self.refresh();
         let mut any = false;
         for _ in 0..most {
-            let Some(item) = self.common.looped.lock().pop(&|q| self.mine(q)) else { break };
+            let Some((q, item)) = self.common.looped.pop(&|q| self.mine(q)) else { break };
             any = true;
             match item {
                 // (A card's frame was counted in by the control path,
                 // which took it.)
                 Item::Frame { on, frame, checked, looped } => {
                     self.receive_counted(on, &frame, checked, looped, now, wire);
+                    self.common.looped.give_back(q, frame);
                 }
                 Item::GaveUp(hop) => self.unreachable_by_way_of(hop),
                 Item::Unlisten(port) => self.cut_waiting(port, now, wire),
@@ -1749,6 +1983,9 @@ impl Stack {
             None
         };
         let connections = self.here().flat_map(|shard| shard.slots.iter().flatten()).filter_map(|slot| slot.connection.next_timer());
+        // (And the ports held for TIME-WAITs given back their places.)
+        let held = self.here().flat_map(|shard| shard.held_ports.iter().map(|held| held.until));
+        let connections = connections.chain(held);
         let six = if self.control { self.next_timer6() } else { None };
         asking.into_iter().chain(connections).chain(six).min()
     }
@@ -1844,7 +2081,9 @@ impl Stack {
             // queue, whole - it is parsed again there, its sum checked
             // on that thread. Dropped if the queue is full, as a card
             // drops what it has no room for.
-            if !self.pass(s, Item::Frame { on, frame: frame.to_vec(), checked, looped: false }, wire) {
+            let mut copy = self.common.looped.buffer(s);
+            copy.extend_from_slice(frame);
+            if !self.pass(s, Item::Frame { on, frame: copy, checked, looped: false }, wire) {
                 self.counters.undelivered += 1;
             }
             return Received::Handled;
@@ -2176,12 +2415,10 @@ impl Stack {
         frame[IP_AT + 10..IP_AT + 12].copy_from_slice(&sum.to_be_bytes());
         frame[INNER_AT..].copy_from_slice(&whole.data[..length]);
         self.wholes[n] = None;
-        let mut looped = self.common.looped.lock();
-        if looped.full() {
+        if !self.common.looped.push(self.control_queue(), frame, false) {
             return Received::Dropped(Why::Fragment);
         }
         self.counters.reassembled += 1;
-        looped.push(self.control_queue(), frame, false);
         Received::Piece
     }
 
@@ -2564,8 +2801,13 @@ fn shard_of(secret: &[u8; SECRET], shards: usize, local_port: u16, remote: Ip, r
     };
     let at = 5 + bytes.len();
     ends[5..at].copy_from_slice(bytes);
-    ends[at..at + 2].copy_from_slice(&local_port.to_be_bytes());
-    ends[at + 2..at + 4].copy_from_slice(&remote_port.to_be_bytes());
+    // The two ports in order, the lower first (K203 step 4): a loopback
+    // connection's two ends - each with this machine as `remote`, and
+    // the other's port as `remote_port` - hash alike and are on one
+    // shard, so that its segments never cross to another thread.
+    let (low, high) = (local_port.min(remote_port), local_port.max(remote_port));
+    ends[at..at + 2].copy_from_slice(&low.to_be_bytes());
+    ends[at + 2..at + 4].copy_from_slice(&high.to_be_bytes());
     let mut hash = [0u8; 4];
     // (Only fails for a key or an output of a size BLAKE2s has not.)
     let _ = crypto::blake2::blake2s(&mut hash, secret, &ends[..at + 4]);
@@ -2619,6 +2861,9 @@ impl Shard {
 
     /// Each connection's clock, then what it has to send.
     fn tick(&mut self, way: &mut Way<'_>, now: u64, wire: &mut dyn Wire) {
+        if !self.held_ports.is_empty() {
+            self.let_held_ports_go(way.common, now);
+        }
         for place in 0..self.slots.len() {
             if let Some(slot) = self.slots[place].as_mut() {
                 slot.connection.tick(now);
@@ -2637,7 +2882,7 @@ impl Shard {
         if matches!(remote, Ip::V6(_)) {
             connection.set_mss_ours(MSS6);
         }
-        self.fill(way.common, place, Slot { connection, local_port, remote, remote_port, waiting: false, released: false });
+        self.fill(way.common, place, Slot { connection, local_port, remote, remote_port, waiting: false, released: false, from_here: true });
         self.flush(way, place, now, wire);
     }
 
@@ -2727,6 +2972,8 @@ impl Shard {
         }
         if self.slots[place].as_ref().is_some_and(|slot| slot.connection.state() == State::Closed && (slot.released || slot.waiting)) {
             self.empty(way.common, place);
+        } else {
+            self.time_wait_apart(way.common, way.tables, place);
         }
     }
 
@@ -2795,6 +3042,7 @@ impl Shard {
                         remote_port: segment.source_port,
                         waiting: true,
                         released: false,
+                        from_here: false,
                     });
                     self.flush(way, place, now, wire);
                     return;
@@ -2802,6 +3050,11 @@ impl Shard {
                 (None, _) if way.tables.is_mine_ip(from) => {}
                 _ => return,
             }
+        }
+        // The ends of a TIME-WAIT given back its place: answered as it
+        // would have been (an ACK), not refused.
+        if self.answer_held(way, from, segment, now, wire) {
+            return;
         }
         // Everything else is answered "no such connection": a RST made
         // so that the other side believes it - with the number it
@@ -2916,20 +3169,17 @@ impl Way<'_> {
             // To this machine itself (K33): not to the card, but back in.
             Route::Local => {
                 frame.out[..6].copy_from_slice(&mac);
-                let mut copy = frame.out[..length].to_vec();
+                let mut copy = self.common.looped.buffer(queue);
+                copy.extend_from_slice(&frame.out[..length]);
                 if let Some(hint) = hint {
                     hint.finish(&mut copy);
                 }
                 // On the queue of the shard whose connection it is for
                 // (`queue`), or the control path's (K203) - and its thread
                 // woken, if another's (step 3).
-                {
-                    let mut looped = self.common.looped.lock();
-                    if looped.full() {
-                        counters.undelivered += 1;
-                        return Sent::NoRoom;
-                    }
-                    looped.push(queue, copy, unsummed);
+                if !self.common.looped.push(queue, copy, unsummed) {
+                    counters.undelivered += 1;
+                    return Sent::NoRoom;
                 }
                 wire.wake(queue);
                 return Sent::Sent;
@@ -3071,7 +3321,7 @@ impl Stack {
     /// a control stack and a shard's stack in step, as one would be.
     pub(crate) fn take_looped_any(&mut self) -> Option<(Vec<u8>, bool)> {
         loop {
-            let item = self.common.looped.lock().pop(&|_| true)?;
+            let (_, item) = self.common.looped.pop(&|_| true)?;
             if let Item::Frame { frame, checked, .. } = item {
                 return Some((frame, checked));
             }
@@ -3080,7 +3330,7 @@ impl Stack {
 
     /// The number the next item queued will have.
     pub(crate) fn queued_next(&self) -> u64 {
-        self.common.looped.lock().next
+        self.common.looped.next()
     }
 
     /// The items numbered `from` to `until` on this stack's queues, taken
@@ -3089,17 +3339,20 @@ impl Stack {
         self.refresh();
         loop {
             let item = {
-                let mut looped = self.common.looped.lock();
+                let looped = &self.common.looped;
                 let found = (0..looped.queues.len())
                     .filter(|&q| self.mine(q))
-                    .flat_map(|q| looped.queues[q].iter().enumerate().map(move |(at, (n, _))| (*n, q, at)))
+                    .flat_map(|q| looped.queues[q].lock().items.iter().enumerate().map(|(at, (n, _))| (*n, q, at)).collect::<Vec<_>>())
                     .filter(|&(n, _, _)| (from..until).contains(&n))
                     .min();
                 let Some((_, q, at)) = found else { break };
-                let (_, item) = looped.queues[q].remove(at).unwrap();
+                let mut queue = looped.queues[q].lock();
+                let (_, item) = queue.items.remove(at).unwrap();
                 match item {
-                    Item::Frame { looped: true, .. } => looped.count -= 1,
-                    Item::Frame { looped: false, .. } => looped.passed[q] -= 1,
+                    Item::Frame { looped: true, .. } => {
+                        looped.count.fetch_sub(1, Ordering::AcqRel);
+                    }
+                    Item::Frame { looped: false, .. } => queue.passed -= 1,
                     _ => {}
                 }
                 item
@@ -3119,7 +3372,7 @@ impl Stack {
     pub(crate) fn leftovers(&self) -> (usize, usize, usize, usize) {
         let connections = self.here().map(|shard| shard.slots.iter().flatten().count()).sum();
         let ports = self.common.ports.lock().len();
-        let queued = self.common.looped.lock().queues.iter().map(VecDeque::len).sum();
+        let queued = self.common.looped.total();
         let held = self.common.neighbours.read().held();
         (connections, ports, queued, held)
     }
@@ -4977,31 +5230,297 @@ mod tests {
     }
 
     #[test]
-    fn a_connection_across_two_shards_carries_much_whole_and_in_order() {
+    fn loopback_connections_closed_in_bursts_give_their_places_back() {
+        // K264's test_manager: connections to itself opened and closed
+        // faster than TIME-WAIT passes. Three tables' worth, within a
+        // second, on one shard and on four: none refused.
+        for shards in [1, 4] {
+            let mut stack = sharded(shards, 0x21);
+            let mut cards = Cards::default();
+            assert!(stack.tcp_listen(9000));
+            let to = Ip::V4(LOOPBACK);
+            let mut held = Vec::new();
+            for k in 0..3 * TCP_CONNECTIONS as u16 {
+                let now = u64::from(k) / 4;
+                let port = 20000 + k;
+                let client = stack.tcp_connect(port, to, 9000, now, &mut cards).unwrap_or_else(|why| panic!("{shards} shards, connection {k}: {why:?}"));
+                settle(&mut stack, now, &mut cards);
+                let (server, _, _) = stack.tcp_accept(9000).unwrap();
+                assert_eq!(stack.tcp(client).map(Connection::state), Some(State::Established));
+                // The client closes first one time, the server the next:
+                // TIME-WAIT on either end.
+                let (first, second) = if k % 2 == 0 { (client, server) } else { (server, client) };
+                stack.tcp_close(first, now, &mut cards);
+                settle(&mut stack, now, &mut cards);
+                stack.tcp_close(second, now, &mut cards);
+                settle(&mut stack, now, &mut cards);
+                // Both places given back; the ports held.
+                assert_eq!(stack.leftovers().0, 0, "{shards} shards, connection {k}: places");
+                assert!(!stack.tcp_port_free(port), "the client's port is held for TIME-WAIT");
+                held.push(port);
+            }
+            assert!(cards.0.is_empty());
+            let last = (3 * TCP_CONNECTIONS as u64) / 4;
+            // The listener's port is not held: listened on again at once
+            // (netbench's pairs listen on the same ports run after run).
+            stack.tcp_unlisten(9000, last, &mut cards);
+            assert!(stack.tcp_port_free(9000) && stack.tcp_listen(9000), "{shards} shards: the listener's port free again");
+            stack.tcp_unlisten(9000, last, &mut cards);
+            // Held while TIME-WAIT would last, then let go.
+            assert!(stack.next_timer().is_some_and(|at| at <= crate::tcp::TIME_WAIT_MS + last));
+            stack.tick(crate::tcp::TIME_WAIT_MS - 1, &mut cards, &mut |_| {});
+            assert!(!stack.tcp_port_free(*held.last().unwrap()));
+            stack.tick(crate::tcp::TIME_WAIT_MS + last, &mut cards, &mut |_| {});
+            assert!(held.iter().all(|&port| stack.tcp_port_free(port)), "{shards} shards: every port let go");
+            assert_eq!(stack.leftovers(), (0, 0, 0, 0));
+            assert_eq!(stack.next_timer(), None);
+        }
+    }
+
+    #[test]
+    fn a_fin_asked_again_after_the_place_was_given_back_is_acknowledged() {
+        // k203-threads-2's review: the LAST-ACK end's FIN asked again
+        // (its ACK lost) found no connection and was refused with a RST,
+        // counted as "no such connection". Answered as TIME-WAIT would.
+        let mut stack = sharded(1, 0x26);
+        let mut cards = Cards::default();
+        assert!(stack.tcp_listen(9000));
+        let to = Ip::V4(LOOPBACK);
+        let port = 30001;
+        let client = stack.tcp_connect(port, to, 9000, 0, &mut cards).unwrap();
+        settle(&mut stack, 0, &mut cards);
+        let (server, _, _) = stack.tcp_accept(9000).unwrap();
+        stack.tcp_close(client, 0, &mut cards);
+        settle(&mut stack, 0, &mut cards);
+        stack.tcp_close(server, 0, &mut cards);
+        settle(&mut stack, 0, &mut cards);
+        assert_eq!(stack.leftovers().0, 0, "the client's TIME-WAIT given back its place");
+        // The server's FIN again, as a looped frame.
+        let fin = |flags: u8| {
+            let described = tcp::Segment { source_port: 9000, destination_port: port, sequence: 5000, acknowledgment: 7000, flags, window: 8000, mss: None, options: tcp::Options::NONE, payload: &[] };
+            let mut bytes = vec![0u8; 20];
+            tcp::write(&mut bytes, LOOPBACK, LOOPBACK, &described, 0);
+            ip_frame(OUR_MAC, LOOPBACK, LOOPBACK, ipv4::PROTOCOL_TCP, &bytes)
+        };
+        let refused = stack.counters().refused;
+        assert!(stack.common.looped.push(0, fin(tcp::FIN | tcp::ACK), false));
+        let (frame, checked) = stack.take_looped_checked().unwrap();
+        stack.receive_checked(&frame, checked, 1, &mut cards);
+        assert_eq!(stack.counters().refused, refused, "not refused");
+        let (answer, _) = stack.take_looped_checked().expect("an answer");
+        let (header, payload) = ipv4::parse(ethernet::parse(&answer).unwrap().payload).unwrap();
+        let segment = tcp::parse(header.source, header.destination, payload).unwrap();
+        assert_eq!((segment.source_port, segment.destination_port), (port, 9000));
+        assert_eq!(segment.flags, tcp::ACK, "an ACK, not a RST");
+        assert_eq!((segment.sequence, segment.acknowledgment), (7000, 5001), "all of the FIN acknowledged");
+        // Once the port is let go, refused as any other.
+        stack.tick(crate::tcp::TIME_WAIT_MS, &mut cards, &mut |_| {});
+        assert!(stack.common.looped.push(0, fin(tcp::FIN | tcp::ACK), false));
+        let (frame, checked) = stack.take_looped_checked().unwrap();
+        stack.receive_checked(&frame, checked, crate::tcp::TIME_WAIT_MS, &mut cards);
+        assert_eq!(stack.counters().refused, refused + 1, "no TIME-WAIT any more: a RST");
+    }
+
+    #[test]
+    fn past_the_ports_a_shard_holds_a_time_wait_keeps_its_place() {
+        let mut stack = sharded(1, 0x23);
+        let mut cards = Cards::default();
+        assert!(stack.tcp_listen(9000));
+        let to = Ip::V4(LOOPBACK);
+        let apart = HELD_PORTS_MAX;
+        for k in 0..apart as u16 + 5 {
+            let client = stack.tcp_connect(10000 + k, to, 9000, 0, &mut cards).unwrap();
+            settle(&mut stack, 0, &mut cards);
+            let (server, _, _) = stack.tcp_accept(9000).unwrap();
+            stack.tcp_close(client, 0, &mut cards);
+            settle(&mut stack, 0, &mut cards);
+            stack.tcp_close(server, 0, &mut cards);
+            settle(&mut stack, 0, &mut cards);
+        }
+        // HELD_PORTS_MAX ports held, one a TIME-WAIT; the five after
+        // them in their places, as before.
+        assert_eq!(stack.shards[0].as_ref().unwrap().held_ports.len(), HELD_PORTS_MAX);
+        assert_eq!(stack.leftovers().0, 5);
+        assert!((0..5).all(|k| stack.slot(k).is_some_and(|slot| slot.connection.state() == State::TimeWait)));
+        stack.tick(crate::tcp::TIME_WAIT_MS, &mut cards, &mut |_| {});
+        assert_eq!(stack.leftovers(), (0, 0, 0, 0));
+    }
+
+    #[test]
+    fn the_ports_held_for_time_waits_are_counted_for_the_machine_not_a_shard() {
+        // Four shards: HELD_PORTS_MAX for them all (k203-threads-2's
+        // review: 4096 a shard held all 16384 of the dynamic ports).
+        let mut stack = sharded(4, 0x24);
+        let mut cards = Cards::default();
+        assert!(stack.tcp_listen(9000));
+        let to = Ip::V4(LOOPBACK);
+        let mut next = EPHEMERAL_FIRST;
+        // Until the machine's cap is met, and five connections past it
+        // (each closed from both ends at once: two TIME-WAITs).
+        let mut past = 0;
+        for k in 0.. {
+            if stack.common.held.load(Ordering::Relaxed) >= HELD_PORTS_MAX {
+                past += 1;
+                if past > 5 {
+                    break;
+                }
+            }
+            let port = stack.free_tcp_port(&mut next).unwrap();
+            let client = stack.tcp_connect(port, to, 9000, 0, &mut cards).unwrap_or_else(|e| panic!("connect {k}: {e:?}, held {}", stack.common.held.load(Ordering::Relaxed)));
+            settle(&mut stack, 0, &mut cards);
+            let (server, _, _) = stack.tcp_accept(9000).unwrap();
+            stack.tcp_close(client, 0, &mut cards);
+            stack.tcp_close(server, 0, &mut cards);
+            settle(&mut stack, 0, &mut cards);
+        }
+        let held: usize = (0..4).map(|s| stack.shards[s].as_ref().unwrap().held_ports.len()).sum();
+        assert_eq!(held, HELD_PORTS_MAX, "the machine's cap, across its shards");
+        assert_eq!(stack.common.held.load(Ordering::Relaxed), HELD_PORTS_MAX);
+        assert!(stack.free_tcp_port(&mut next).is_some(), "ports left for the next connect");
+        stack.tick(crate::tcp::TIME_WAIT_MS, &mut cards, &mut |_| {});
+        assert_eq!(stack.common.held.load(Ordering::Relaxed), 0, "given back with their ports");
+    }
+
+    #[test]
+    fn the_free_port_scan_ends_when_every_port_is_taken() {
+        let stack = sharded(1, 0x25);
+        {
+            let mut ports = stack.common.ports.lock();
+            for port in EPHEMERAL_FIRST..=u16::MAX {
+                ports.insert(port, 1);
+            }
+        }
+        let mut next = 60000;
+        assert_eq!(stack.free_tcp_port(&mut next), None, "all taken: no port, and no endless loop");
+        stack.unreserve_port(EPHEMERAL_FIRST + 3);
+        assert_eq!(stack.free_tcp_port(&mut next), Some(EPHEMERAL_FIRST + 3), "round past 65535 to the one free");
+        assert_eq!(next, EPHEMERAL_FIRST + 4);
+        // A port listened on is not free either; below the range is
+        // never given.
+        let mut next = 1000;
+        stack.reserve_port(EPHEMERAL_FIRST + 3);
+        stack.unreserve_port(u16::MAX);
+        assert_eq!(stack.free_tcp_port(&mut next), Some(u16::MAX));
+        assert_eq!(next, EPHEMERAL_FIRST, "wrapped");
+    }
+
+    #[test]
+    fn a_time_wait_with_another_machine_keeps_its_place() {
+        let mut stack = sharded(1, 0x22);
+        let mut cards = Cards::default();
+        // A connection to this machine left open by its program keeps
+        // its place in TIME-WAIT, as does one to another machine
+        // (`a_port_that_is_listened_on_takes_connections`' peer).
+        assert!(stack.tcp_listen(9000));
+        let to = Ip::V4(LOOPBACK);
+        let client = stack.tcp_connect(30000, to, 9000, 0, &mut cards).unwrap();
+        settle(&mut stack, 0, &mut cards);
+        let (server, _, _) = stack.tcp_accept(9000).unwrap();
+        stack.tcp_shutdown(client, 0, &mut cards);
+        settle(&mut stack, 0, &mut cards);
+        stack.tcp_close(server, 0, &mut cards);
+        settle(&mut stack, 0, &mut cards);
+        assert_eq!(stack.tcp(client).map(Connection::state), Some(State::TimeWait));
+        assert_eq!(stack.leftovers().0, 1, "the client's program still holds it");
+        // Let go of in TIME-WAIT: its place given back then.
+        stack.tcp_close(client, 1, &mut cards);
+        assert_eq!(stack.leftovers().0, 0);
+        assert!(!stack.tcp_port_free(30000));
+    }
+
+    #[test]
+    fn a_frames_buffer_given_back_is_used_again_empty_and_few_are_kept() {
+        let looped = Loopback::new(2);
+        let mut first = looped.buffer(0);
+        first.extend_from_slice(&[7; 1514]);
+        let at = first.as_ptr();
+        looped.give_back(0, first);
+        let again = looped.buffer(0);
+        assert!(again.is_empty(), "given out empty");
+        assert_eq!((again.as_ptr(), again.capacity() >= 1514), (at, true), "the same buffer");
+        assert_eq!(looped.buffer(1).capacity(), 0, "another queue's is its own");
+        for _ in 0..SPARE_MAX + 3 {
+            looped.give_back(0, alloc::vec![1; 64]);
+        }
+        assert_eq!(looped.queues[0].lock().spare.len(), SPARE_MAX, "no more than SPARE_MAX kept");
+    }
+
+    #[test]
+    fn a_queue_takes_passed_max_card_frames_and_its_own_count() {
+        let looped = Loopback::new(2);
+        let card = || Item::Frame { on: 0, frame: alloc::vec![0; 60], checked: false, looped: false };
+        assert_eq!((0..PASSED_MAX + 5).filter(|_| looped.put(0, card())).count(), PASSED_MAX);
+        assert!(looped.put(1, card()), "the other queue's are its own");
+        assert!(looped.push(0, alloc::vec![0; 60], false), "and frames sent to itself are counted apart");
+        assert!(matches!(looped.pop(&|q| q == 0), Some((0, Item::Frame { looped: false, .. }))));
+        assert!(looped.put(0, card()), "room again once one is taken");
+        assert!(!looped.put(0, card()));
+    }
+
+    #[test]
+    fn a_loopback_connections_two_ends_are_on_one_shard() {
+        let mut stack = sharded(4, 0x3C);
+        let mut cards = Cards::default();
+        assert!(stack.tcp_listen(9000));
+        let mut shards_used = [0usize; 4];
+        // To 127.0.0.1, to this machine's card address and to ::1, from
+        // ports chosen and from ports given: each connection's two ends
+        // on one shard, the SYN on that shard's own queue.
+        for (k, to) in [Ip::V4(LOOPBACK), Ip::V4(OURS), Ip::V6(Ipv6::LOOPBACK)].into_iter().enumerate() {
+            for port in (41000 + 100 * k as u16)..(41020 + 100 * k as u16) {
+                let n = stack.tcp_connect(port, to, 9000, 0, &mut cards).unwrap();
+                let s = stack.locate(n).unwrap().0;
+                assert_eq!(s, stack.shard_of(9000, stack.source_for(to), port), "port {port} to {to:?}");
+                let looped = &stack.common.looped;
+                assert_eq!(looped.total(), looped.len(s), "the SYN on its own shard's queue");
+                settle(&mut stack, 0, &mut cards);
+                let (accepted, _, _) = stack.tcp_accept(9000).unwrap();
+                assert_eq!(stack.locate(accepted).unwrap().0, s, "both ends on shard {s}");
+                assert!(on_its_shard(&stack, accepted) && on_its_shard(&stack, n));
+                shards_used[s] += 1;
+                stack.tcp_abort(n, 0, &mut cards);
+                stack.tcp_abort(accepted, 0, &mut cards);
+                settle(&mut stack, 0, &mut cards);
+            }
+        }
+        // And still spread over every shard.
+        assert!(shards_used.iter().all(|&count| count >= 5), "{shards_used:?}");
+        assert!(cards.0.is_empty(), "nothing through loopback goes to a card");
+        // The hash takes the ports in either order, and only the ports:
+        // for an address the ends differ on, they may not agree.
+        let to = Ip::V4(PEER);
+        assert!((1..2000u16).all(|port| stack.shard_of(port, to, 80) == stack.shard_of(80, to, port)));
+    }
+
+    #[test]
+    fn a_loopback_connection_carries_much_whole_and_in_order_beside_others() {
         let mut stack = sharded(4, 0x5A);
         assert_eq!((stack.shards(), stack.places), (4, TCP_CONNECTIONS / 4));
         let mut cards = Cards::default();
         assert!(stack.tcp_listen(9000));
-        // A port whose connection's two ends are on two shards.
+        // Its two ends on one shard (step 4), and its SYN on that shard's
+        // own queue (K203: a shard's thread takes its own, in order).
+        // (No other loopback address answers as itself: 127.0.0.2 is
+        // answered from 127.0.0.1, which the connection there does not
+        // take for its own - loopback never crosses shards.)
         let to = Ip::V4(Ipv4([127, 0, 0, 1]));
-        let port = (40000..41000).find(|&port| stack.shard_of(port, to, 9000) != stack.shard_of(9000, to, port)).unwrap();
+        let port = 40000;
         let a = stack.tcp_connect(port, to, 9000, 0, &mut cards).unwrap();
-        // Its SYN waits on the queue of the shard of the end it is for,
-        // not on its own shard's (K203: one thread takes them all in
-        // order; a shard's thread will take its own).
         let (ours, theirs) = (stack.locate(a).unwrap().0, stack.shard_of(9000, to, port));
-        let looped = stack.common.looped.lock();
-        assert_eq!((looped.queues[theirs].len(), looped.queues[ours].len()), (1, 0));
-        drop(looped);
+        assert_eq!(ours, theirs);
+        let looped = &stack.common.looped;
+        assert_eq!((looped.len(theirs), looped.total()), (1, 1));
         // And eight more beside it, from ports `port_for` chose, each
         // with a little to carry.
         let mut next = 50000u16;
         let mut others = Vec::new();
         for _ in 0..8 {
-            let from = stack.port_for(to, 9000, &mut || {
-                next += 1;
-                next
-            });
+            let from = stack
+                .port_for(to, 9000, &mut || {
+                    next += 1;
+                    Some(next)
+                })
+                .unwrap();
             others.push(stack.tcp_connect(from, to, 9000, 0, &mut cards).unwrap());
         }
         let data: Vec<u8> = (0..3_000_000u32).map(|n| (n * 31 + n / 1009) as u8).collect();
@@ -5134,10 +5653,12 @@ mod tests {
         let mut next = 30000u16;
         for _ in 0..40 {
             let wanted = stack.least_loaded_shard();
-            let port = stack.port_for(to, 9000, &mut || {
-                next += 1;
-                next
-            });
+            let port = stack
+                .port_for(to, 9000, &mut || {
+                    next += 1;
+                    Some(next)
+                })
+                .unwrap();
             let landed = stack.shard_of(port, to, 9000);
             let n = stack.tcp_connect(port, to, 9000, 0, &mut cards).unwrap();
             assert_eq!(stack.locate(n).unwrap().0, landed);
@@ -5157,9 +5678,9 @@ mod tests {
         assert_eq!(
             one.port_for(to, 9000, &mut || {
                 asked += 1;
-                777
+                Some(777)
             }),
-            777
+            Some(777)
         );
         assert_eq!(asked, 1);
     }
@@ -5301,6 +5822,9 @@ mod tests {
         }
         assert_eq!(taken, LOOPED_MAX);
         assert!(!stack.has_looped());
+        // The refused ones took no place: all LOOPED_MAX are free again.
+        let sent = (0..LOOPED_MAX + 10).filter(|_| stack.send_udp(5000, to, 6000, b"x", 0, &mut cards) == Sent::Sent).count();
+        assert_eq!(sent, LOOPED_MAX);
     }
 
     #[test]

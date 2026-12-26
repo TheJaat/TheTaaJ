@@ -120,11 +120,11 @@ fn find(files: &Files, site: &str, name: &str) -> Result<(String, u64), Status> 
             let index = format!("{full}/index.html");
             match files.stat(&index).map_err(refused)? {
                 (Kind::File, size) => Ok((index, size)),
-                (Kind::Directory | Kind::Symlink, _) => Err(Status::NotFound),
+                (Kind::Directory | Kind::Symlink | Kind::Socket, _) => Err(Status::NotFound),
             }
         }
         // stat follows links: one left is one that leads nowhere.
-        (Kind::Symlink, _) => Err(Status::NotFound),
+        (Kind::Symlink | Kind::Socket, _) => Err(Status::NotFound),
     }
 }
 
@@ -268,7 +268,7 @@ fn main() -> i64 {
     let site = path::display(&files.resolve(arguments.get(1).map_or("/www", |text| text.as_str())));
     match files.stat(&site) {
         Ok((Kind::Directory, _)) => {}
-        Ok((Kind::File | Kind::Symlink, _)) => {
+        Ok((Kind::File | Kind::Symlink | Kind::Socket, _)) => {
             eprintln!("httpd: {site}: not a directory");
             return 1;
         }

@@ -199,8 +199,18 @@ pub const VERSION_DIR_ATTRIBUTES: u32 = 23;
 /// volume by its version. Raised only when a list first needs it: a list
 /// that fits one block is still written as "JAA8".
 pub const VERSION_BIG_ATTRIBUTES: u32 = 24;
+/// Version 25 (unix-named-1): a socket's node (TYPE_SOCKET), which
+/// `bind` of an AF_UNIX socket makes - written only then, so a volume
+/// that never had one stays as it was. Code of 22 would take such an
+/// entry for a file and its node for an empty one; it refuses the volume
+/// by its version. (23 and 24 were kept for other branches' raises:
+/// taajfs-attrs-2's VERSION_DIR_ATTRIBUTES and VERSION_BIG_ATTRIBUTES,
+/// merged beside it in stack-night-2, so code of 25 reads both and
+/// `Superblock::is_valid` no longer refuses them. The number waits on
+/// the format owner's yes.)
+pub const VERSION_SOCKETS: u32 = 25;
 /// The newest version this code reads and writes.
-pub const VERSION_NEWEST: u32 = VERSION_BIG_ATTRIBUTES;
+pub const VERSION_NEWEST: u32 = VERSION_SOCKETS;
 /// A version-17 feature (`Superblock::features`): every metadata block
 /// has its copy, as on every volume of version 16.
 pub const FEATURE_COPIES: u32 = 1;
@@ -297,6 +307,11 @@ pub const TYPE_SYMLINK: u32 = 4;
 /// in hex - points to the inode as any file's entry does. Its `size` is
 /// not kept: the table's entry has it. Never 0.
 pub const TYPE_LINKED: u32 = 5;
+/// A socket's node (version 25, unix-named-1): an inode of this kind with
+/// no bytes and no blocks - its owner, group and mode alone, as a file's.
+/// What it names is a listener the file service keeps in memory: the
+/// node only says the name is taken, and by a socket.
+pub const TYPE_SOCKET: u32 = 6;
 /// The inode table's name in the root (version 9): a directory of the
 /// files that have more than one name, each entry named by its number
 /// in hex. A name nothing else may have (the DEL byte first, which no
@@ -3000,6 +3015,12 @@ mod tests {
         assert!(newest.sealed().is_valid());
         newest.version = VERSION_NEWEST + 1;
         assert!(!newest.sealed().is_valid(), "a version this code does not know");
+        // 23 and 24 (taajfs-attrs-2) are this code's too, beside 25
+        // (unix-named-1): stack-night-2 merged both.
+        for known in [VERSION_DIR_ATTRIBUTES, VERSION_BIG_ATTRIBUTES, VERSION_SOCKETS] {
+            newest.version = known;
+            assert!(newest.sealed().is_valid(), "version {known}: this code's");
+        }
     }
 
     #[test]
