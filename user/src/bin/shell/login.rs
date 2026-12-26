@@ -999,14 +999,16 @@ impl Shell {
     }
 
     /// A volume per user (K237, small-audio-1): `users::volume`'s writes
-    /// at `user`'s session's start (`starting`) or end, on
-    /// settings.change, each waited for (`SETTINGS_PATIENCE` at most, so a
-    /// log-in never waits on the volume for long). Without the settings
-    /// service, nothing; a write not made is said, not fatal - the
-    /// machine's volume is then what the session left.
+    /// at `user`'s session's start (`starting`) or end, on settings.admin
+    /// (the names are guarded: shell.service holds it, a user's session
+    /// does not), each waited for (`SETTINGS_PATIENCE` at most, so a
+    /// log-in never waits on the volume for long). At a start, a session
+    /// still marked open - it never ended: a crash, the power - is ended
+    /// first. Without the settings service, nothing; a write not made is
+    /// said, not fatal - the next log-in ends the session then.
     fn session_volume(&self, user: &User, starting: bool) {
         use abi::settings::{GET, NO_SUCH, OK, SET};
-        let Ok(settings) = self.services.lookup("settings.change") else { return };
+        let Ok(settings) = self.services.lookup("settings.admin") else { return };
         let ask = |op: u8, text: &str| -> Result<Option<String>, ()> {
             let (answer, theirs) = taaj::channel_create().map_err(|_| ())?;
             let mut request = alloc::vec![op];
@@ -1028,7 +1030,9 @@ impl Shell {
         let get = |name: &str| ask(GET, name).ok().flatten();
         let now = get(abi::audio::KEPT_VOLUME);
         let writes = if starting {
-            users::volume::at_log_in(now.as_deref(), get(&users::volume::key(user.number)).as_deref())
+            let theirs = get(&users::volume::key(user.number));
+            let (machine, open) = (get(users::volume::MACHINE), get(users::volume::OPEN));
+            users::volume::at_log_in(user.number, now.as_deref(), theirs.as_deref(), machine.as_deref(), open.as_deref())
         } else {
             users::volume::at_log_out(user.number, now.as_deref(), get(users::volume::MACHINE).as_deref())
         };

@@ -56,13 +56,20 @@ pub fn log_line(name: &str, value: &str) -> String {
 ///   takes more of the display's room; the terminal and the display hold
 ///   settings.change, and a program asking for it in its manifest would
 ///   be given it - none of them may loosen a limit kept on programs.
+/// - `user.`: each user's own settings, kept by the log-in (K237,
+///   small-audio-1: `user.NUMBER.volume`). Written from a session on
+///   settings.change, one user could set another's.
+/// - `audio.machine-volume`: the machine's volume while a session has
+///   its own, and `audio.machine-volume-user`, the session marked open
+///   (K237). Written from a session, it could choose the volume the
+///   log-in screen gets back, or end another user's session's volume.
 ///
 /// A setting that weakens the log-in, keys, updates or the packet filter
 /// must be named under one of these, or this list given its prefix. The
 /// rest - every name in use besides those (terminal.*, desktop.*,
 /// audio.volume, audio.output, speech.*, power.*, test.*) - says how the machine looks,
 /// sounds or behaves for whoever is at it, and stays on settings.change.
-pub const GUARDED_PREFIXES: &[&str] = &["ssh.", "desktop.window-limit", "swap."];
+pub const GUARDED_PREFIXES: &[&str] = &["ssh.", "desktop.window-limit", "swap.", "user.", "audio.machine-volume"];
 
 /// Whether a change to `name` is taken only on "settings.admin"
 /// (GUARDED_PREFIXES).

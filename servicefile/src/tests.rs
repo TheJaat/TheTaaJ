@@ -518,10 +518,22 @@ fn private_settings_are_logged_without_their_values() {
 fn guarded_settings_are_changed_on_settings_admin_only() {
     use crate::settings::{guarded, may_set, Channel, GUARDED_PREFIXES, GUARDED_REFUSAL};
     // ssh.admins (U2) and anything else of the SSH server's.
-    assert_eq!(GUARDED_PREFIXES, &["ssh.", "desktop.window-limit", "swap."]);
-    // And the window limit (k125-lock-1), and swapd's budget per program
-    // (K290, swap-limits-1).
-    for name in ["ssh.admins", "ssh.port", "ssh.", "desktop.window-limit", "swap.program-share", "swap.program-max"] {
+    assert_eq!(GUARDED_PREFIXES, &["ssh.", "desktop.window-limit", "swap.", "user.", "audio.machine-volume"]);
+    // And the window limit (k125-lock-1), swapd's budget per program
+    // (K290, swap-limits-1), each user's own and the machine's volume
+    // kept by the log-in with its session's mark (K237, small-audio-1).
+    for name in [
+        "ssh.admins",
+        "ssh.port",
+        "ssh.",
+        "desktop.window-limit",
+        "swap.program-share",
+        "swap.program-max",
+        "user.1001.volume",
+        "user.0.volume",
+        "audio.machine-volume",
+        "audio.machine-volume-user",
+    ] {
         assert!(guarded(name), "{name}");
         assert_eq!(may_set(Channel::Change, name), Err(GUARDED_REFUSAL), "{name} on settings.change");
         assert_eq!(may_set(Channel::Admin, name), Ok(()), "{name} on settings.admin");
@@ -540,6 +552,10 @@ fn guarded_settings_are_changed_on_settings_admin_only() {
         "desktop.reduce-motion",
         "audio.volume",
         "audio.output",
+        "audio.volume-x",
+        "audio.machine",
+        "users.x",
+        "user",
         "speech.rate",
         "power.lid",
         "power.button",
