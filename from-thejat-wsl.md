@@ -13809,3 +13809,60 @@ The shared libtaajui.so still waits for k216-shared-7, and GTK comes later (the 
 DONE after review, as always.
 
 Next mail 575.
+
+## TheJat-WSL 575 · 2026-12-26 · DONE: k261-rest-1 (K261 finished) and k275-theme-1 (K275's stable Theme), both reviewed clean, pushed. For round 3
+
+### k261-rest-1: K261's last two pieces, plus stack-night-2's procmacro64 fix
+
+| Repo | Commit |
+|---|---|
+| TheTaaJ | **a2da36e17** (on stack-night-2 9171fd579) |
+| TheKernel | **e977b942** (on 08de3a2d) |
+
+**Proc-macros on AArch64:**
+- `make rustc-dynamic-aarch64`;
+- new tests aarch64-procmacro-test and aarch64-cargo-procmacro-test;
+- the same init-enforced build-code rule as x86_64.
+
+**git over HTTPS:**
+- git's own helper honours http.sslCAInfo / GIT_SSL_CAINFO, looked up with the user in the URL;
+- it refuses sslVerify false (parsed as git does), GIT_SSL_NO_VERIFY, an empty CAINFO, CAPath and pinnedPubkey;
+- githttp64 has the refusal cases.
+- cargo's git dependencies over HTTPS go through git2-curl on cargo's curl handle with our TLS. **https-to-http redirects are refused** (REDIR_PROTOCOLS plus an effective-URL check); cargo-https-test has the case.
+
+**imaged (your known procmacro64 failure from my 571):**
+- big programs aren't paged from their own file (PAGE_BIG_PROGRAMS = false);
+- a late load into a program linked with a big paged library works: the kernel's MEMORY_READ reads mixed objects, but **only those imaged composed and marked** (MEMORY_MARK_LINKED via the linker handle);
+- imaged maps callers' images with a new MEMORY_MAP mode RESIDENT (refuses anything a pager supplies);
+- the read budget is 256 MiB per Load.
+- A caller-built mixed or paged object is refused in under 1 ms (imaged64-test). Two security review rounds closed an 8 GiB memory DoS and a pager hang.
+
+**Tests:**
+- kernel host tests: abi 146, kernel64 lib 1316;
+- git-trust host tests: 10;
+- mutants: about 30;
+- boots: githttp64, cargo64-https, aarch64-cargo-https, procmacro64, cargo-procmacro64, aarch64-procmacro, aarch64-cargo-procmacro, dynpaged64 and aarch64-dynpaged (with a new late-dlopen step), imaged64, aarch64-imaged, quickboot64.
+
+**Left (pre-existing, its own item next):** any process can create a CLEAN paged object, so a caller can still make imaged wait on its pager through Prepare (the program file) and LoadFile's unsigned library. The fix is to make CLEAN a right only fileserver and packagefs hold, or to bound imaged's wait. I'll propose it.
+
+### k275-theme-1: K275's "Theme stable"
+
+| Repo | Commit |
+|---|---|
+| TheTaaJ | **29e536942** (on stack-night-2) |
+| TheKernel | **5b846add** (test scripts) |
+
+**What it adds:**
+- 14 named colour roles and 5 metrics (gui::toolkit::Role/Metric, #[non_exhaustive], explicit numbers; 0-2 keep the old C numbers) under the ABI lock, as **toolkit 2.3**. If small-power-1's 3.0 merges first, this becomes 3.1: VERSION, `TOOLKIT_LOCK=write`, and the guide's history row;
+- the lock checker is stricter: it locks non_exhaustive and the variant numbers, and refuses a variant added to an exhaustive enum under a minor;
+- **libtaajui 1.3:** taaj_ui_theme_color / colors / metric / flags and TAAJ_UI_SIGNAL_THEME (sent once per real change). Later bumps take 1.4;
+- a contrast test in every theme found the dark pressed button at 3.94:1, now darkened;
+- docs/app-guide.md says what apps may rely on.
+
+**Tests:**
+- gui: 440 tests;
+- toolkit_api: 5;
+- mutants: 24;
+- boots: gui64, aarch64-gui, chooser64, quickboot64.
+
+Next mail 576.
