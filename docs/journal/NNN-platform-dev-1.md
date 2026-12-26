@@ -35,7 +35,7 @@
 **pl061** (a `test` driver, `dt arm,pl061`): QEMU virt's GPIO controller. It reads the PrimeCell ID, sets pin 3 (QEMU's power key, a gpio-keys node) to interrupt on a rising edge, and says each pin that fires.
 
 **The PC side.**
-- power asks for every ACPI-only controller `devices::acpi_pins` finds (`platform_ask`: the ranges' union, rounded out to whole pages, and the GSI with its trigger and polarity), says what the kernel answered on its `ACPI-only:` line, and tells drivers what it was granted: `abi::power::PLATFORM_DEVICES` (17) on power.watch. Each granted controller comes as one `PlatformDevice` message (power.idl) with its device handle, then the channel is closed.
+- power asks for every ACPI-only controller `devices::acpi_pins` finds (`platform_ask`: the ranges' union, rounded out to whole pages, and the GSI with its trigger and polarity), says what the kernel answered on its `ACPI-only:` line, and tells drivers what it was granted: `abi::power::PLATFORM_DEVICES` (17), asked by gpio on `platform.gpio` and by i2chid on `platform.i2c` and passed on by init with the asker (never power.watch: Bugs found by review, 4). Each granted controller comes as one `PlatformDevice` message (power.idl) with its device handle, then the channel is closed.
 - **gpio** (new, `when acpi`) drives the granted GPIO controllers with hid::gpio. It sets each touchpad's pin as its `GpioInt` says, waits on the controller's line, acknowledges the pins that fired, and tells whoever watches a pin.
   - The watch protocol is gpio.pins: WATCH (`W`, pin, controller path or `*`) with the channel the news goes on; FIRED (`F`) on each firing; SERVED (`S`) from the watcher once a level pin's device has been read. A level pin stays masked until SERVED or `SERVED_PATIENCE` (0.1 s).
   - A line that fires 1000 times in a row with no pin pending is let go of, so a storm cannot take a CPU.
@@ -94,6 +94,47 @@ From the review of k76-devmgr-2 and k220-k245-1 (the coordinator's mail). Each i
 
 Each fix's test was run against the code before it, and failed there, for bugs 1, 2, 3 and 7. Bug 4 is docs. For bug 6, the test is of the new `system_hibernate_key`, and a hand mutant without its check was caught. Bug 5's boots were not run on the code before the fix. They need the line the fix adds (`put aside as /var/hibernate.failed`). The old code refused ann's press with `holds bob's session` (k220-k245-1's boot 3 shows that refusal), and the boot fails on it.
 
+## Bugs found by review (this branch's)
+
+The coordinator's security review of this branch (the device-tree path was found sound: no DMA for Fixed, exclusive lines, the deadlock fix). Each fix's host test was seen failing on the code before it (fixes 1-4), and the x86 ones are in the boot's self-test too (`20 refusals` on platform64). An independent review of the fixes found four more, fixed after it (marked "second review").
+
+1. **A high-bit alias mapped any memory** (critical). check() had no upper bound, and x86's `leaf_entry` wrote `phys | flags` unmasked, so a PLATFORM_ACPI ask at `(1 << 52) | page` passed every rule and mapped the kernel's own page (the CPU ignores bit 52 there). Fixed:
+   - `Facts::address_limit` and Refusal::BeyondAddress. On a PC it is `x86_address_limit`: CPUID 0x8000_0008's MAXPHYADDR (52 at most), less SME/SEV's C-bit and reduction (CPUID 0x8000_001F) and TME-MK's key-id bits (IA32_TME_ACTIVATE, read only where CPUID says TME). A tree's machine uses what its entries hold.
+   - paging.rs's `leaf_address` masks the address with each format's mask, with a debug_assert, in every format's leaf: x86 bits 12-51, AArch64 12-47, RISC-V's 44-bit page number, LoongArch 12-47.
+   - Tests: `an_address_past_the_machines_is_refused_whatever_its_low_bits_name`, `a_pcs_address_limit_is_maxphyaddr_less_encryption_and_key_ids`, `a_leaf_never_holds_a_bit_past_its_address`; the self-test asks for `limit | kernel page` and `limit`.
+   - Other callers that map a physical address for a program were read: a PCI BAR's base is the kernel's own enumeration (CONFIG_WRITE windows start past the BARs), mmio_devices' and the serial port's come from the tree, the framebuffer from the loader. None takes an address from a program.
+2. **The PC's deny list missed the firmware's and the kernel's** (high). It is now an allow-list on the PC: only the map's holes and what it calls reserved (Refusal::FirmwareMemory for the rest: ACPI's, the loader's, bad memory), less:
+   - UEFI's runtime regions (Refusal::FirmwareRuntime);
+   - from ACPI's tables (`note_pc`): MCFG's ECAM windows, the HPET, VT-d's units (64 KiB each), AMD-Vi's (512 KiB), WDAT's memory registers;
+   - the console's framebuffer;
+   - the LAPIC and IOAPICs, as before.
+   - Test: `on_ovmfs_pc_only_reserved_memory_and_the_maps_holes_are_given`, a PC laid out as OVMF's, each refusal and three grants; `the_firmwares_tables_name_their_devices` for the parsers.
+   - Second review: a list cut short fails closed - the BIOS loader keeps 64 E820 entries and the kernel 64 runtime regions; at that count every ask is refused (`note_cut`) and the self-test says why it did not run. The self-test's FirmwareMemory page is one no other fact covers, and the locality-4 case is left out where runtime regions cover it.
+3. **Only the TPM's locality 0 was refused** (medium). `pc_tpm`: the whole TPM place (0xFED40000-0xFED45000) always, and a CRB TPM's control area from TPM2. The host test's world now has what tpm.rs notes (locality 0's page), which had hidden it; `every_tpm_locality_and_a_crb_area_are_refused_with_or_without_tpm2`.
+4. **Anyone holding power.watch got the platform devices** (high: the shell holds it). power answered PLATFORM_DEVICES on power.watch with every device. Fixed:
+   - power.watch passes WATCH and I2C_HID only.
+   - gpio and i2chid ask on their own channels, `platform.gpio` and `platform.i2c`, granted by their service files alone and never in the registry (handles `devices::power::GPIO_PLATFORM_HANDLE` 1, `I2CHID_PLATFORM_HANDLE` 3). No registry number is used.
+   - init writes the asker from the channel (PlatformDevices grew `asker`, idl/power.idl), and power tells each its own kind: GPIO controllers to gpio, AMD's I2C ones to i2chid.
+   - Tests: devices' `init_passes_power_watchs_requests_to_power` (now refusing it), `the_platform_devices_go_to_their_own_drivers_alone`, the handles' places; servicefile: `platform` only power's, `platform.gpio.out` only gpio's, `platform.i2c.out` only i2chid's, the shell none, no name in the registry (seen failing with the shell granted one).
+   - Boot: platform64 types `powerwatch platform` at the shell: `powerwatch: platform devices refused`.
+5. **The weaker ones:**
+   - power closes its platform handle once every controller is asked.
+   - At most 64 grants and 64 MiB in all (Refusal::TooMany).
+   - The PC's SCI (the FADT's, through the MADT's routes) and the RTC's IRQ 8 are always the kernel's, wired or not.
+   - RISC-V lines are bounded by the PLIC's (or APLIC's) sources.
+   - A tree's node whose pages take in another node's registers is refused (Refusal::SharedPage); always, not only for different holders.
+   - gpio: a WATCH only of a pin power named for a driven controller ("*" stays, and only i2chid may use gpio.pins: a servicefile test); 32 watchers, 4 a pin; a watcher with a closed end forgotten when its pin fires (second review: under the list's lock, so no thread closes a reused number); AMD's register span and Intel's ranges checked against BAR 0's size (`registers_fit`). AMD's configure already took power's pins only.
+   - Second review: efi.rs's `regions()` had been put between `init`'s comment and `init`.
+6. **The self-test said FAILED on every PC boot after these fixes** (platform64's first run: `0xfd000000 ... gave Err(PciBar), not KernelDevice`; the other PC tests passed, as they do not read the line). The framebuffer, now the first device the kernel keeps, is the display's BAR too, so its page is refused as a BAR first. The self-test now takes, for each kind, the first of its ranges refused for that reason, or a stand-in where none is (`20 refusals, each for its reason (6 stand-ins ...)`).
+
+**Mutants for these fixes, 36**, applied alone in a separate worktree, each crate's tests run under the 3 GB cap. All are caught but one run of one, by design (below):
+- fix 1: no bound, the bound a page late, SME's reduction, the C-bit, TME's key-id bits, the 52-bit cap, RISC-V's mask widened, the leaf unmasked - run twice: in a debug build the test passes, as the debug_assert (which the mutant leaves) still stops the leaf; in a release build the test catches the missing mask;
+- fix 2: the map check gone, reserved inverted, the runtime rule gone, MCFG's first bus, the HPET in I/O space;
+- fix 3: no TPM place, no CRB area, the place one page long;
+- the weaker kernel ones: both caps by one, IRQ 8, the SCI, SharedPage;
+- fix 4: power.watch passing it, any handle count, an unknown asker, the old one-byte form, the program's asker kept, gpio told an I2C controller, i2chid told a GPIO one, the shell granted platform.i2c.out, another service granted `platform`;
+- gpio: AMD's span, Intel's ranges, any pin watched, both watcher caps.
+
 ## Tests
 
 - **Host:**
@@ -127,7 +168,15 @@ Each fix's test was run against the code before it, and failed there, for bugs 1
   - `devmgr64-test`, `usbmany64-test`, `quickboot64-test`: passed.
   - `boot64-test`: passed. A first run failed in smp64's one-CPU boot on the spinning i2chid (Bugs, 5). The rerun after that fix failed at two CPUs on `CPU 0 had no tick for 1960 ms` (the host stopped the guest; logd's one-second check tripped). The third run passed whole.
 
+**Boots after the security fixes** (the tips as committed, this worktree, one test at a time): `platform64-test` (`20 refusals, each for its reason (6 stand-ins ...)`, `asked by gpio - 1 told`, `asked by i2chid - 1 told`, `powerwatch: platform devices refused`), `aarch64-test` (18 refusals on virt, the pl061 job), `riscv64-test` (17), `hibernate-user64-test`, `thermal64-test`, `devmgr64-test`, `iommu64-test`, `iommu64-amd-test`, `tpm64-test`, `boot64-test`, `quickboot64-test`: all passed, and no log of them has the self-test's FAILED. riscv64-test's first run failed only on its own expected line (the self-test now also says `no firmware map here`); the script was fixed and the rerun passed.
+
 ## Not done
+
+- **Persistent and unaccepted memory are reserved in the loaders' maps** (UEFI's types the loader does not know, E820's 7 and 12), so the PC's allow-list cannot tell them from the firmware's reserved ranges and gives them. A loader change (kinds of their own) is needed: the bootloader is not this lane's.
+- **The P2SB, ROM and SR-IOV BARs, and PCI windows on the PC**: `_CRS` is trusted for where a controller is, and a function the kernel did not enumerate (a hidden P2SB, devices behind a bridge not walked, expansion ROMs, VFs) is not refused. The host bridges' windows would close it.
+- **A CRB TPM's command and response buffers**: only its control area is refused.
+- **A seal**: power closes the platform handle, but the kernel does not refuse PLATFORM_ACPI after a first hand-out.
+- **gpio's dead watchers** are forgotten only when their pin fires; four restarts of i2chid with no firing fill a pin's cap until gpio restarts.
 
 - **Real hardware.** Neither a laptop's GPIO controller nor an AMD I2C controller has been driven. On a laptop, read power's `ACPI-only:` lines (granted, or the kernel's refusal) and gpio's `pin ... set` first.
 - **gpio and i2chid start on every ACPI PC** (`when acpi`) and wait, idle, where power was granted nothing. A fact for "power was granted a controller" would need power to tell init; not made.
@@ -146,7 +195,7 @@ Each fix's test was run against the code before it, and failed there, for bugs 1
     - GPF1 is refused: another platform device's pages.
     - GPK0 is refused: the IOAPIC's frame.
     - GPR0 is refused: the kernel's own pages.
-    - power says `platform devices: asked - 2 told`; gpio sets pin 0x9 and waits on its line; i2chid finds no working controller at I2CF (nothing is there) and says so.
+    - power says `platform devices: asked by gpio - 1 told` and `asked by i2chid - 1 told`; `powerwatch platform` at the shell is refused; gpio sets pin 0x9 and waits on its line; i2chid finds no working controller at I2CF (nothing is there) and says so.
   - `make aarch64-test`, job `pl061`: the lines of the virt boot above, the power button pressed over QMP.
   - `make hibernate-user64-test`, boots 5 and 6 (the review's bug 5): bob's image made on one CPU is put aside on two (`can never be resumed: put aside as /var/hibernate.failed`), and ann's press then seals her own image.
   - `make thermal64-test`, boot 9: power's lines now end in the kernel's answer.
