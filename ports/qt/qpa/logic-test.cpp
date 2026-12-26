@@ -270,9 +270,46 @@ static void pacing()
     CHECK(!p.answered());           // a late answer: nothing
 }
 
+static void popups()
+{
+    // Qt's window types: ToolTip holds Popup's bits, and is not a menu.
+    CHECK(popupOf(Qt::Popup, true) == Popup::Menu);
+    CHECK(popupOf(Qt::Popup, false) == Popup::Menu);
+    CHECK(popupOf(Qt::ToolTip, false) == Popup::Tooltip);
+    CHECK(popupOf(Qt::ToolTip | Qt::BypassGraphicsProxyWidget, true) == Popup::Tooltip);
+    CHECK(popupOf(Qt::Popup | Qt::FramelessWindowHint | Qt::NoDropShadowWindowHint, true) == Popup::Menu);
+    CHECK(popupOf(Qt::Dialog, true) == Popup::Dialog);
+    CHECK(popupOf(Qt::Sheet, true) == Popup::Dialog);
+    CHECK(popupOf(Qt::Dialog, false) == Popup::None);
+    CHECK(popupOf(Qt::Window, true) == Popup::None);
+    CHECK(popupOf(Qt::Tool, true) == Popup::None);
+    CHECK(popupOf(Qt::SplashScreen, false) == Popup::None);
+    // A menu bar's menu below its item, at a point.
+    PopupAsk a = popupAsk(10, 25, 480, 360, false);
+    CHECK(a.edge == 0 && a.x == 10 && a.y == 25 && a.width == 0);
+    // A submenu right of a line across its parent to where Qt put it
+    // (Fusion overlaps the parent by a few pixels): a flip goes left of
+    // the whole parent.
+    a = popupAsk(88, 4, 94, 69, true);
+    CHECK(a.edge == 1 && a.x == 0 && a.y == 4 && a.width == 88);
+    // Qt flipped it left itself (x negative): the parent's width - the
+    // display chooses the side.
+    a = popupAsk(-84, 4, 94, 69, true);
+    CHECK(a.edge == 1 && a.x == 0 && a.width == 94);
+    a = popupAsk(500, 10, 94, 69, true);
+    CHECK(a.edge == 1 && a.width == 94 && a.y == 10);
+    // Past the parent: clipped into it (a tool tip below the pointer at
+    // the window's foot; a menu Qt slid left of the window).
+    a = popupAsk(30, 380, 480, 360, false);
+    CHECK(a.x == 30 && a.y == 360);
+    a = popupAsk(-15, -3, 480, 360, false);
+    CHECK(a.x == 0 && a.y == 0);
+}
+
 int main()
 {
     keys();
+    popups();
     assembler();
     mouse();
     pixels();

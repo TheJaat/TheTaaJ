@@ -168,6 +168,41 @@ private:
     bool wanted_ = false;
 };
 
+// Popups and dialogs (qt-popup-2, K233, docs/design/k233-popups.md):
+// what a Qt window is to the display, and how it is asked for.
+enum class Popup {
+    None = 0,    // an ordinary window
+    Menu = 1,    // Qt::Popup: QMenu, QComboBox's list (TAAJ_POPUP_MENU)
+    Tooltip = 2, // Qt::ToolTip: QToolTip (TAAJ_POPUP_TOOLTIP)
+    Dialog = 3,  // Qt::Dialog or Qt::Sheet with a parent (TAAJ_POPUP_DIALOG)
+};
+
+// What a window of `flags` is; `parented`: it has a transient parent.
+// A dialog with none is an ordinary window; a menu or tool tip is one
+// whatever its parent (one is found for it, or it is not shown).
+Popup popupOf(Qt::WindowFlags flags, bool parented);
+
+// A menu or tool tip asked for: TAAJ_POPUP_BELOW (0) or _RIGHT (1), and
+// the anchor, in the parent's pixels from its top-left: (x, y), `width`
+// wide (0: a point).
+struct PopupAsk {
+    int edge;
+    int x;
+    int y;
+    int width;
+};
+
+// Qt put the popup's top-left at (`x`, `y`) of its parent, which is
+// `width` x `height`; `submenu`: a menu of a menu. Clipped into the parent
+// (the display refuses an anchor outside it; Qt's tool tips go below the
+// pointer, past the window's foot near it):
+//   - a submenu: RIGHT of a line from the parent's left edge to Qt's x -
+//     Qt's place, and flipped by the display it goes left of the whole
+//     parent menu, not over it; Qt's own flip (x at or left of 0) taken
+//     as the parent's width, so the display chooses the side;
+//   - else BELOW the point - a menu flipped by the display goes above it.
+PopupAsk popupAsk(int x, int y, int width, int height, bool submenu);
+
 } // namespace taajlogic
 
 #endif

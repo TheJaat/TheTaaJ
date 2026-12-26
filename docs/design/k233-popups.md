@@ -120,7 +120,8 @@ Popups are drawn over every window (dialogs included), in chain order, with the 
 - **Kept above its parent:** raising the parent raises its dialogs with it, just above it (both copies of `Desktop`, so the manager agrees). Minimising the parent, or sending it to another desk, takes its dialogs too; the dialog has no task bar button of its own.
 - The focus as any new window: it takes it when opened. Modality is the toolkit's (Qt blocks its own input to the parent); the server enforces none.
 - Its parent must be an ordinary window or a dialog, at most 8 deep, **shown on this desk** (not minimised, not on another desk) and **not fullscreen** - else refused, so a dialog is never born apart from its family or hidden under its parent.
-- Restoring or moving a dialog to another desk (Alt+Tab onto it, or the window menu) takes its whole family. It **ends with its parent**: the server closes its channel, as for a popup (no event: the program is ending its parent anyway).
+- Restoring or moving a dialog to another desk (Alt+Tab onto it, or the window menu) takes its whole family.
+- A toolkit may open a refused dialog as an ordinary window instead, so that a modal dialog is not left unseen; Qt's plugin does (qt-popup-2). The server enforces nothing more: any program may open a window. It **ends with its parent**: the server closes its channel, as for a popup (no event: the program is ending its parent anyway).
 - A display started again keeps a dialog as an ordinary window (K204 keeps no parents).
 
 ## Security

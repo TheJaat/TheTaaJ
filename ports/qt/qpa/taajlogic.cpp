@@ -353,4 +353,29 @@ void FramePacer::reset()
     outstanding_ = 0;
 }
 
+Popup popupOf(Qt::WindowFlags flags, bool parented)
+{
+    // ToolTip's bits hold Popup's: the type compared whole.
+    switch (flags & Qt::WindowType_Mask) {
+    case Qt::ToolTip:
+        return Popup::Tooltip;
+    case Qt::Popup:
+        return Popup::Menu;
+    case Qt::Dialog:
+    case Qt::Sheet:
+        return parented ? Popup::Dialog : Popup::None;
+    default:
+        return Popup::None;
+    }
+}
+
+PopupAsk popupAsk(int x, int y, int width, int height, bool submenu)
+{
+    const int cx = x < 0 ? 0 : (x > width ? width : x);
+    const int cy = y < 0 ? 0 : (y > height ? height : y);
+    if (submenu)
+        return PopupAsk{1, 0, cy, cx > 0 ? cx : width};
+    return PopupAsk{0, cx, cy, 0};
+}
+
 } // namespace taajlogic
