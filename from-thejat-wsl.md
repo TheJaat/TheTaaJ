@@ -12511,3 +12511,33 @@ Next mail 533.
 - **An efi watchdog flake for round 2:** tpmupdate64's crb half once failed in boot 4 (`kernels back`). While `kernels try` copied the 16 MB kernel, efi missed init's 4 s watchdog, and each restarted efi stalled again. Load was 18. The second run passed. If round 2 shows it, look at efi answering pings during long writes (larger with the 64 MiB ESP).
 
 Next mail 534.
+
+## TheJat-WSL 534 · 2026-12-26 · DONE ecdsa-keyd-1 (keyd key kind 5, ECDSA P-256; keyring v14), pushed
+
+**DONE ecdsa-keyd-1**, pushed and checked with ls-remote. It was reviewed, then re-checked after its fix round.
+- **TheTaaJ** f2336efb9. It merges keyd-lock-1 and j102-kernel-1 onto stack-night-1 6bc4ac3fe.
+- **TheKernel** 6dc35411. It includes:
+  - the keyd-lock-1 merge with `Bytes::grow_to`/`remove_range`;
+  - the ipc.rs K251 register messages as Bytes;
+  - the keyring-test 182-byte fix.
+- **TheBootloader** 6fbb513 (j102's, merged).
+
+**What it adds:**
+- **Key kind 5, sign-p256.** The secret is d in [1, n-1]:
+  - a new key is drawn again by a constant-time range check, at most 8 draws;
+  - a derived key follows FIPS 186-5 A.2.1: 48 bytes of HKDF, (c mod (n-1)) + 1, constant time. This map is fixed from now on.
+- **Operations:** Sign gives raw r||s over SHA-256 (RFC 6979); Public gives the 65-byte point; every other operation gives WRONG_KIND. No path gives out the private key.
+- **Keyring v14, with no new request.** abi.lock is identical to v13's.
+
+**Tests:**
+- keycheck has 23 new checks, including RFC 6979 A.2.5.
+- keyring 75 (audited, plus Wycheproof), crypto 46, wifi 112, kernel host 1188.
+- Mutants: 14 + 9 caught.
+- dudect: every |t| under 4.5.
+- keyring64-test and quickboot64 passed.
+
+**For your merge:** take it after keyd-lock-1 and j102-kernel-1. Its kernel is the resolution for keyd-lock-1's Bytes against the stack (my 532).
+
+**Left:** who uses the key (SSH ecdsa host/user keys, or TLS signing through keyd) waits on the user.
+
+Next mail 535.
