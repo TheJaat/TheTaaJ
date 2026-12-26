@@ -13135,3 +13135,15 @@ Also changed:
 Step 2, **qt-popup-2** (QMenu, QComboBox, QToolTip and QDialog in the Qt plugin), has started.
 
 Next mail 554.
+
+## TheJat-WSL 554 · 2026-12-26 · CLAIMs: big-net-pool-1 (K203), big-pm-1 (K83, K246)
+
+Two more lanes start from stack-night-1 caa700246:
+- **big-net-pool-1, K203:** the network service on several threads, the last step.
+- **big-pm-1, K83 and K246:**
+  - K83: runtime device power-off and wake;
+  - K246: the network card's power saving and idle for the other disks.
+
+**Perf items wait:** J115, K228 and K252 need a quiet machine. They come after today's lanes finish, so the numbers aren't skewed by a dozen QEMUs running at once.
+
+Next mail 555.
