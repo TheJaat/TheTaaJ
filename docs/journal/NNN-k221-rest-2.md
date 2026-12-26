@@ -165,10 +165,31 @@ A second independent review confirmed the flush-before-release order, the comple
     - Fix (517af999): the entry is cleared, valid bit first (`clear_entry`), and the unit told if its queue will take it. The function is then Blocked. `attach` advances `given[unit]` whether or not the unit confirmed.
     - Proof: by reading; `cargo check` for AArch64 and RISC-V. No QEMU unit refuses a command.
 
+### Found by third review (k221-rest-2)
+
+A third independent review confirmed fixes 12, 14, 15 and 18. It model-checked fix 13 over 3000 seeds and found no early return. It found these; each fix is its own TheKernel commit.
+
+19. **An unconfirmed flush kept the addresses out, but the frames were freed.**
+    - Evidence: after bug 16's fix, `unmap_own` and `unmap` kept the IOVA out of the window when the unit did not confirm, but `DmaGrant`, `ScreensGrant` and `DmaMapping` freed the memory object's frames all the same. The same happened on a refused `map_own` whose take-back was not confirmed. The unit's stale translation then reached whatever reused the frames.
+    - Fix (TheKernel cf2f5aca):
+      - `unmap` and `unmap_own` return whether the unit confirmed. A unit already broken is not asked at all (no more one-second spins with interrupts off) and counts as unconfirmed.
+      - Unconfirmed, the frames are kept for good. The grants answer through a new `memory_object::OnFree::free`; `DmaMapping` calls `MemoryObject::keep_frames` (for a composed object, its parts' frames too).
+      - A refused `map_own` whose take-back was not confirmed returns a new `Own::Stuck`; its grant keeps the frames.
+      - One log line, `broke`'s, now naming the frames.
+    - Proof: `dma_selftest` asks `dma_with` with a map that says `Stuck`, wants an error, wants the frame not freed (`is_free`), then frees that one test page by hand. Boot mutant: with `MemoryObject::drop` ignoring the grant's answer, `iommu64-test` fails on every function with `FAILED: its DMA memory in the IOMMU: memory its unit may still reach was freed`. `unmap`'s and `unmap_own`'s unconfirmed paths rest on reading: no QEMU unit fails a flush.
+20. **The window's fixed cap drained a domain under ordinary DMA_MAP churn.**
+    - Evidence: bug 17's fix capped the free runs at 256. Past that, a run cut in two lost a part for good. The reviewer's churn (1000 live mappings, 400k rounds) lost 96.5% of the window.
+    - Fix (dd222a14): the list keeps its 256 runs reserved from the start and grows past them with `try_reserve` (under the lock, fallible, as `Held`'s). Only when memory runs out does a part stay out: the bigger part is kept, and no address is ever lent twice. There is no fixed bound: the free runs number at most one more than the pieces out of the window (live mappings, held and reserved memory), which memory bounds.
+    - Proof: `a_window_under_dma_map_churn_comes_back_whole` (host): the reviewer's scenario, randomized, everything given back, and the window must be whole again. It failed before the fix. Also `a_window_grows_its_list_as_it_needs`; the no-memory path is still tested through a smaller `runs_max` (`a_window_with_no_room_for_a_run_never_lends_an_address_twice`).
+21. **A late VT-d wait could confirm a later submit** (weaker).
+    - Evidence: every queued wait descriptor wrote 1 to the status word, and `submit` waited for 1. A wait that timed out and completed late could then pass for the next one.
+    - Fix (6219c265): `Remap` keeps an increasing sequence number (never 0). Each wait writes its own number, and `submit` waits for exactly that.
+    - Proof: by reading; the boots' VT-d invalidations all confirm.
+
 ## Tests
 
 - **Host:**
-  - kernel `cargo test --lib --target x86_64-unknown-linux-gnu`: 778 pass, 3 ignored after the second review's fixes (775 after the first's). New from the second review: `a_refused_own_mapping_gives_back_nothing_it_did_not_take`, `held_memory_mapped_again_keeps_its_time`, `a_window_keeps_at_most_its_runs_and_never_grows_its_list`. New: `memory_given_back_twice_is_free_once`, `freed_memory_is_held_until_a_whole_driver_has_run`, and from the k221-rest-2 review `a_refused_program_mapping_is_taken_out_and_flushed`, `a_refused_own_mapping_leaves_held_memory_held`, `held_memory_is_bounded` (each failed before its fix); new assertions in `queued_invalidation_descriptors` and `capabilities_read_as_qemus`.
+  - kernel `cargo test --lib --target x86_64-unknown-linux-gnu`: 780 pass, 3 ignored after the third review's fixes (new: `a_window_under_dma_map_churn_comes_back_whole`, `a_window_grows_its_list_as_it_needs`; `a_window_keeps_at_most_its_runs_and_never_grows_its_list` became `a_window_with_no_room_for_a_run_never_lends_an_address_twice`); 778 pass, 3 ignored after the second review's fixes (775 after the first's). New from the second review: `a_refused_own_mapping_gives_back_nothing_it_did_not_take`, `held_memory_mapped_again_keeps_its_time`, `a_window_keeps_at_most_its_runs_and_never_grows_its_list`. New: `memory_given_back_twice_is_free_once`, `freed_memory_is_held_until_a_whole_driver_has_run`, and from the k221-rest-2 review `a_refused_program_mapping_is_taken_out_and_flushed`, `a_refused_own_mapping_leaves_held_memory_held`, `held_memory_is_bounded` (each failed before its fix); new assertions in `queued_invalidation_descriptors` and `capabilities_read_as_qemus`.
   - `virtio`: 73 pass.
 - **Builds, each TheKernel commit checked on its own** (`cargo check --release`, no warnings); `make iso64 cprogs64` and `make kernel-aarch64 user-aarch64 cprogs-aarch64`, no warnings of Rust's.
 - **Hand mutants, each alone, then restored:**
@@ -179,6 +200,7 @@ A second independent review confirmed the flush-before-release order, the comple
     - `caching_mode` reading bit 8: `capabilities_read_as_qemus` fails;
     - `give_own` without its `remove`: `memory_given_back_twice_is_free_once` fails;
     - `Held::release` one end early, without its `retain`, `take_out` doing nothing, `hold` keeping empty runs: `freed_memory_is_held_until_a_whole_driver_has_run` fails, each.
+    - from the third review, each caught: the window's room capped at 256 again (`a_window_under_dma_map_churn_comes_back_whole`, `a_window_grows_its_list_as_it_needs`), never room, and `runs_max` ignored.
     - from the second review, each caught: `own` removing from the window before mapping, and giving back on refusal as before; `take_out` keeping no time; `freed` ignoring the old time, and taking the new time over the old (survived at first: a case with an earlier new time added, TheKernel efd991f6); `release` keeping passed `used` times; `lost` ignored; the window inserting past its cap on `remove` and on `give`, and keeping the smaller part.
     - from the k221-rest-2 review, each caught: `map_frames` without its flush, without its unmap, and flushing on success too (`a_refused_program_mapping_is_taken_out_and_flushed`); `own_refused` giving held runs to the window, and taking them out of `Held` (`a_refused_own_mapping_leaves_held_memory_held`); `hold` with no cap, not joining, joining with the new run's time only; `take_out`'s split dropping the left part, and splitting past the cap (`held_memory_is_bounded`, and the other two Held tests for the split).
   - boots, each a build and an `iommu64-test` (three VT-d machines):
@@ -186,7 +208,13 @@ A second independent review confirmed the flush-before-release order, the comple
     - the DMA grant not unmapping (`DmaGrant::drop` without `unmap_own`): fails - `a kernel selftest failed` on all three, `FAILED: its DMA memory in the IOMMU: its memory was still mapped for it after it was freed`;
     - refused DMA memory given (bug 1's error path off): fails - `memory was given though its mapping was refused`;
     - freed memory back to the window at once (bug 4's hold off): fails - `memory a driver's device could reach was not held out of the window`.
-- **Boots after the second review's fixes** (the final tree): `iommu64-test`, `iommu64-amd-test`, `aarch64-smmu-test` (the kernel rebuilt for AArch64), `sdhci64-test`, `boot64-test`, `quickboot64-test`: all passed. Every IOMMU machine shows the selftest line, vconsole ready, no FAILED and no `did not confirm`. VT-d medians, map and close: 2.3-2.7 and 11.1-12.7 µs for 1 page, 5.1-5.2 and 14.4-15.3 µs for 256; AMD-Vi 34-37 µs. `cargo check --release` for x86_64, AArch64 and RISC-V: no warnings.
+- **Boots after the third review's fixes** (the final tree): `iommu64-test`, `iommu64-amd-test`, `aarch64-smmu-test` (the kernel rebuilt for AArch64), `sdhci64-test` and `quickboot64-test` passed on the first run. Every IOMMU machine shows the selftest line (now with the stuck-refusal check) and vconsole ready, with no FAILED and no `did not confirm`. VT-d medians for 1 page: 2.0-2.2 µs to map, 10.4-16.8 µs to close; AMD-Vi 28 µs.
+  - `boot64-test` failed twice before it passed, both times in code these commits do not touch, with no IOMMU on the machine:
+    - first run: check-boot's channel count was one higher at the last `ps`, in power and settingsd. The log says `[power] settingsd did not answer the watch of power.* in time ... looking again in 2 s`: the late watch, with the host loaded (load average ~10). check-boot's late-watch exception did not recognise it.
+    - second run: its `smp64-test` prerequisite stalled with 2 CPUs in `selftest::threads` (`Scheduler::pick_next_charging`).
+    - third run: passed. Logged here as other lanes' flakes, not fixed.
+  - `cargo check --release` for x86_64, AArch64 and RISC-V: no warnings.
+- **Boots after the second review's fixes**: `iommu64-test`, `iommu64-amd-test`, `aarch64-smmu-test` (the kernel rebuilt for AArch64), `sdhci64-test`, `boot64-test`, `quickboot64-test`: all passed. Every IOMMU machine shows the selftest line, vconsole ready, no FAILED and no `did not confirm`. VT-d medians, map and close: 2.3-2.7 and 11.1-12.7 µs for 1 page, 5.1-5.2 and 14.4-15.3 µs for 256; AMD-Vi 34-37 µs. `cargo check --release` for x86_64, AArch64 and RISC-V: no warnings.
 - **Boots after the k221-rest-2 review's fixes** (2026-12-26, the final tree, shared slots with many other boots running):
   - `iommu64-test`: passed. VT-d medians, map and close: 2.6-3.9 and 12.5-18.3 µs for 1 page, 5.8-9.1 and 19.0-22.1 µs for 256.
   - `iommu64-amd-test`: passed (36-48 µs a map, against 28 before: the host was loaded with other lanes' boots; AMD-Vi's path is unchanged).
@@ -205,7 +233,8 @@ A second independent review confirmed the flush-before-release order, the comple
 - **The real PCs:** several Intel units, AMD-Vi's remapping, and a VT-d unit *with* caching mode (QEMU's `caching-mode=on`, used with VFIO, was not booted: `Unit::added` then invalidates as before, the path every boot took until this branch).
 - **AMD-Vi's flush** is unchanged: its INVALIDATE_IOMMU_PAGES is already domain-wide, and whether a page added needs it depends on the unit's NpCache bit, not read here. 28 µs a map there.
 - **Freed frames that come back as the same device's new DMA memory** (from the k221-rest-2 review, older than this branch): mapped one to one again, at addresses an old ring of the device's may still use until its next driver resets it. Only that device's own memory is reached, and only before the reset. Avoiding it needs `Device::dma` to keep refused frames while it asks for others, which is more change than the risk asks for here. `map_own` takes such frames out of `Held` (bug 8 keeps that right).
-- **A unit that fails to enable, or stops confirming flushes,** is not booted: QEMU's units do neither. Bugs 14, 16 and 18 rest on reading the code.
+- **A unit that fails to enable, or stops confirming flushes,** is not booted: QEMU's units do neither. Bugs 14, 16, 18 and 19's unmap paths rest on reading the code.
+- **A broken unit stays broken until the next boot:** one unconfirmed invalidation stops all mapping through that unit, and every address and frame it may still reach is kept. That is acceptable for what it means, a hardware fault; no recovery (resetting the unit, re-checking its queues) is tried.
 - **A domain attached late** (hot-plug, a function found after its memory was made) would need to account for live `Untranslated` or `Blocked` memory: it was never mapped, and nothing takes it back. Today every domain is attached at enumeration, before any DMA memory is asked for.
 - **The sdhci machine's occasional slow rounds** are not explained beyond the host's scheduling; the QEMU big-lock reason above is a guess.
 - **i219 and rtl8168:** still no QEMU model.
@@ -235,3 +264,9 @@ A second independent review confirmed the flush-before-release order, the comple
   - a flush not confirmed never gives an address back, on all three paths (`map`'s refusal, `unmap`, `unmap_own`);
   - `Window`: every insert is within the capacity reserved at `new`, so nothing allocates after it;
   - `clear_entry` writes the valid word first; the RISC-V MSI table is recorded only once the attach is confirmed.
+- Reviewed (the third review's fixes, TheKernel dd222a14..6219c265): each commit's staged diff, as a reviewer would. Checked:
+  - every path that takes a mapping away now passes the unit's answer on to whoever frees the frames: `DmaGrant` and `ScreensGrant` through `OnFree::free`, `DmaMapping` through `keep_frames`, a refusal through `Own::Stuck` (matched in DMA_PIECES, `dma_with`, both refusal log lines and netcons);
+  - `MemoryObject::drop` asks the grant before it frees anything, and `keep_frames` reaches a composed object's parts, whose own drops free the frames;
+  - the selftest's stuck page is freed by hand only after the check, and its budget is given back by the grant;
+  - `Window::room` is the only place the list can grow; `try_reserve` never panics;
+  - the VT-d sequence never repeats 0, the word's starting value, and wraps only after 2^32 waits.
