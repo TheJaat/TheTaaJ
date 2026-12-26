@@ -1797,6 +1797,16 @@ impl Files {
         exchange(self.requests, self.patience, Request::new(protocol::STALL, "", ticks), &[], &mut reply).map(|_| ())
     }
 
+    /// Asks the service to let go of what it keeps only to save reads -
+    /// every clean block of its cache, the copies it kept for MAP - and
+    /// give their pages back (DROP_CACHE, fs-cache-2): the bytes given
+    /// back. Refused on a channel for reading only.
+    pub fn drop_cache(&self) -> Result<u64, FileError> {
+        let mut reply = MessageBuffer::zeroed();
+        let n = exchange(self.requests, self.patience, Request::new(protocol::DROP_CACHE, "", 0), &[], &mut reply)?;
+        protocol::number(&reply[1..=n]).ok_or(FileError::Refused(Status::BadRequest))
+    }
+
     /// Gives what `from` names the path `to` instead: a new name, a
     /// new directory, or both. A directory moves with all that is in
     /// it. What `to` already names is replaced, in the same commit, as

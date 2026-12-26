@@ -61,12 +61,13 @@ pub const OP_SHM_SIZE: u8 = 115;
 pub const OP_SHM_UNLINK: u8 = 116;
 pub const OP_SOCK_BIND: u8 = 117;
 pub const OP_SOCK_CONNECT: u8 = 118;
+pub const OP_DROP_CACHE: u8 = 119;
 pub const OP_RING: u8 = 120;
 
 /// No request's first byte. A listener's connection message (SockConnect) begins with 255: HERE with this byte, which no request is given.
 pub const RESERVED: &[u8] = &[127];
 /// Every request's first byte.
-pub const OPS: &[u8] = &[0, 65, 66, 67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95, 96, 97, 98, 99, 100, 101, 102, 103, 104, 105, 106, 107, 108, 109, 110, 111, 113, 114, 115, 116, 117, 118, 120];
+pub const OPS: &[u8] = &[0, 65, 66, 67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95, 96, 97, 98, 99, 100, 101, 102, 103, 104, 105, 106, 107, 108, 109, 110, 111, 113, 114, 115, 116, 117, 118, 119, 120];
 
 /// The client's version of the protocol; the service answers with its own (a reply of a byte, 0, and its version as a u16), or closes the answer if it serves none older.
 ///
@@ -2060,6 +2061,43 @@ impl<'a> SockConnect<'a> {
     }
 }
 
+/// The service's block cache emptied of every block it keeps only to be read again (fs-cache-2, an addition to version 3), each one's page given back to the machine; those held to be written stay, and the cache grows again as it is used; the copies kept for Map go too. `name` empty, `number` 0. An Answer of the bytes given back (u64), what the service's memory fell by; 0 for a service with no cache. For `hibernate`: before the kernel's snapshot, whose image holds every page in use, and before a resume, which needs a free frame for each page of the image. ReadOnly on a channel that may not change files; NotPermitted through a user's view. A service from before refuses it BadRequest.
+///
+/// Its handles, in order: answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DropCache<'a> {
+    pub name: &'a str,
+    pub number: u64,
+    pub data: &'a [u8],
+}
+
+impl<'a> DropCache<'a> {
+    pub const OP: u8 = 119;
+    pub const HANDLES: usize = 1;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u8(out, &mut at, Self::OP)?;
+        put_text16(out, &mut at, self.name)?;
+        put_u64(out, &mut at, self.number)?;
+        put_bytes(out, &mut at, self.data)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &'a [u8]) -> Option<Self> {
+        let mut at = 0;
+        if get_u8(message, &mut at)? != Self::OP {
+            return None;
+        }
+        let name = get_text16(message, &mut at)?;
+        let number = get_u64(message, &mut at)?;
+        let data = get_bytes(message, &mut at)?;
+        (at == message.len()).then_some(DropCache { name, number, data })
+    }
+}
+
 /// A ring for this channel's requests (K251 step 3, k251-rings-1): asked only in place (HERE), on an open file's or directory's own channel, `name` "", with one handle, the service's end of a new channel - the doorbell. Answered Ok with a memory object of 135168 bytes: two rings (the `ring` crate's layout), requests from offset 0 (65536 bytes of data), answers from 65728 (65536). A record's tag is the client's number for a request, and its answer's; a request's bytes are the request as it would be sent without HERE, an answer's the answer as it would come. Only List, Read, Write, Truncate, Remove, Stat, Mkdir, Rename, Touch, Chmod, Chown, Utimes, Symlink, Readlink, Link, Attrs, AttrRead, AttrWrite, AttrRemove and WriteWhole come through it (anything else is answered BadRequest there), each served as on this channel; at most 32 owed answers. The client rings the service - a message of one byte on the doorbell - only when the request ring's sleeping word is set, and after reading answers when its waiting word is; the service wakes a client whose answer ring's sleeping word is set with a shared futex on that word. The ring goes when this channel or the doorbell closes. BadRequest on a root channel or without the doorbell; Busy past 16 rings in the service.
 ///
 /// Its handles, in order: answer, doorbell.
@@ -2298,6 +2336,7 @@ pub enum Request<'a> {
     ShmUnlink(ShmUnlink<'a>),
     SockBind(SockBind<'a>),
     SockConnect(SockConnect<'a>),
+    DropCache(DropCache<'a>),
     Ring(Ring<'a>),
 }
 
@@ -2359,6 +2398,7 @@ impl<'a> Request<'a> {
             ShmUnlink::OP => ShmUnlink::decode(message).map(Request::ShmUnlink),
             SockBind::OP => SockBind::decode(message).map(Request::SockBind),
             SockConnect::OP => SockConnect::decode(message).map(Request::SockConnect),
+            DropCache::OP => DropCache::decode(message).map(Request::DropCache),
             Ring::OP => Ring::decode(message).map(Request::Ring),
             _ => None,
         }
@@ -2589,6 +2629,10 @@ mod written_tests {
         let n = sent.encode(&mut out).unwrap();
         assert_eq!(SockConnect::decode(&out[..n]), Some(sent));
         assert_eq!(Request::decode(&out[..n]), Some(Request::SockConnect(sent)));
+        let sent = DropCache { name: "x", number: 0x1234_5678_9abc_def0, data: b"x" };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(DropCache::decode(&out[..n]), Some(sent));
+        assert_eq!(Request::decode(&out[..n]), Some(Request::DropCache(sent)));
         let sent = Ring { name: "x", number: 0x1234_5678_9abc_def0, data: b"x" };
         let n = sent.encode(&mut out).unwrap();
         assert_eq!(Ring::decode(&out[..n]), Some(sent));

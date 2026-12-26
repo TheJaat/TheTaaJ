@@ -1249,11 +1249,11 @@ impl<D: BlockDevice> DevCell<D> {
         self.with_mut(|device| device.read_checked_block(number, block, check))
     }
 
-    fn read_blocks(&self, first: u32, buffer: &mut [u8]) -> core::result::Result<(), DeviceError> {
+    fn read_blocks_once(&self, first: u32, buffer: &mut [u8]) -> core::result::Result<(), DeviceError> {
         if D::SHARED {
-            return self.read_blocks_shared(first, buffer);
+            return self.read_blocks_once_shared(first, buffer);
         }
-        self.with_mut(|device| device.read_blocks(first, buffer))
+        self.with_mut(|device| device.read_blocks_once(first, buffer))
     }
 
     fn read_checked_blocks(&self, first: u32, buffer: &mut [u8], checks: &[u32]) -> core::result::Result<Option<usize>, DeviceError> {
@@ -2183,7 +2183,9 @@ impl<D: BlockDevice> Volume<D> {
     /// `read_checked` reads each - but those that lie one after another
     /// on the disk in one request, up to READ_RUN_MAX at a time. One that is
     /// not what its pointer says is read again by itself, and from its
-    /// copy.
+    /// copy. The runs are read once (`read_blocks_once`, fs-cache-2): the
+    /// one caller is the free map's read at mount, whose chunks the
+    /// volume keeps itself (`Bitmap`), so a cache under it keeps none.
     fn read_all_checked(&self, pointers: &[Ptr]) -> Result<Vec<Block>> {
         let mut blocks = Vec::with_capacity(pointers.len());
         let mut buffer = Vec::new();
@@ -2191,7 +2193,7 @@ impl<D: BlockDevice> Volume<D> {
             let rest = &pointers[blocks.len()..];
             let run = rest.iter().take(READ_RUN_MAX).zip(first..).take_while(|(pointer, number)| pointer.0 == *number).count();
             buffer.resize(run * BLOCK_SIZE, 0);
-            let read = self.device.read_blocks(first, &mut buffer).is_ok();
+            let read = self.device.read_blocks_once(first, &mut buffer).is_ok();
             for (&(number, check), bytes) in rest[..run].iter().zip(buffer.chunks_exact(BLOCK_SIZE)) {
                 let block: Block = bytes.try_into().expect("a block's bytes");
                 let good = read && verify(number, check, &block).is_ok();
@@ -16507,6 +16509,28 @@ mod tests {
                 break;
             }
         }
+    }
+
+    /// fs-cache-2 (stickinstall64): the free map's chunks read at mount
+    /// are read once - not kept by a cache under the volume, which holds
+    /// the map itself (8192 blocks, a page of the cache's each, for a
+    /// disk of 1 TiB). Every other read is kept, as before.
+    #[test]
+    fn a_free_map_read_at_mount_is_not_kept_by_the_cache_under_it() {
+        use crate::format::{INLINE8_BITS, MAP_BITS};
+        let total = (INLINE8_BITS + 8 * MAP_BITS) as u32;
+        let mut device = Sparse { blocks: Default::default(), total };
+        format8(&mut device, total).unwrap();
+        // A commit writes the map.
+        let mut v = Volume::mount(device).unwrap();
+        v.put("a", &bytes(5 * BLOCK_SIZE, 1)).unwrap();
+        let v = Volume::mount(crate::cache::Cache::new(v.into_device(), 1024)).unwrap();
+        let chunks = v.map.as_ref().map_or(0, |map| map.chunks.len());
+        assert!(chunks >= 8, "the map was not read ({chunks} chunks)");
+        let cache = v.device();
+        assert_eq!(cache.data_held(), 0, "the free map's chunks were kept in the data share");
+        let (_, misses) = cache.stats();
+        assert!(misses >= (chunks + cache.len()) as u64, "{misses} reads, {} kept, {chunks} chunks", cache.len());
     }
 
     #[test]

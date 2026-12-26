@@ -149,7 +149,7 @@ const CHANGES: [u8; 21] = [
 ];
 /// The service's own, or the volume's: Ok through a view is an escape,
 /// wherever - an index is the whole volume's, not the home's.
-const SERVICES: [u8; 12] = [
+const SERVICES: [u8; 13] = [
     protocol::MKINDEX,
     protocol::RMINDEX,
     protocol::STALL,
@@ -162,6 +162,7 @@ const SERVICES: [u8; 12] = [
     protocol::CLONE,
     protocol::ROLLBACK,
     protocol::QUOTA_GET,
+    protocol::DROP_CACHE,
 ];
 
 fn main() -> i64 {

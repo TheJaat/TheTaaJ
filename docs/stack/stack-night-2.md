@@ -788,3 +788,32 @@ stack's lines, then theirs' gpu 1 Adopt/Upload replies. blend.rs's
 `cut()` keeps `.then(||)` (virtio/src/blend.rs, with its comment why
 not then_some). idl-check passes; virtio 128 passed, gui 392 passed;
 kernel64 and cprogs64 built, no warnings.
+
+## The final list (the coordinator, mails 549-550), then the freeze
+
+### 24. fs-cache-2 (0e9952a56; TheKernel 3344311e)
+
+The file service's block cache given back on request (files.idl
+DropCache) and before hibernate's snapshot. Its first tip (191ce1f63)
+numbered DropCache 117, unix-named-2's SockBind; it was not merged
+then, and TheJat-WSL moved it to **119** (SockBind 117, SockConnect 118,
+Ring 120, reserved 127 unchanged). The kernel merged cleanly.
+- idl/files.idl: the stack's requests with DropCache 119 between
+  SockConnect and Ring; the status line the stack's (31 Refused, 32
+  WrongType). `make idl` rewrote files.md, files.rs and files.h;
+  idl-check passes; abi.lock the stack's plus `files 3 DropCache 119`.
+- fileserver/src/lib.rs: both constants (SOCK_BIND LONG+53,
+  SOCK_CONNECT +54, DROP_CACHE +55, RING +56 - distinct) and both in
+  the byte-order test.
+- serve.rs (serve_one): the stack's socket-port moves around
+  `nodes.serve` and theirs' DROP_CACHE (memory before, the MAP copies
+  cleared after, the count answered), both kept. **A gap for
+  TheJat-WSL:** serve_ring_request (k251-rings-1) calls nodes.serve
+  itself and does not clear the MAP copies for a DropCache that comes
+  through a ring; rings are for open files' channels and DropCache is
+  asked of the service, so no caller is known to hit it.
+- hibernate.rs: the stack's another_waits check first (a keyring run
+  refuses when another waits), then theirs' give_back_cache.
+- Duplicate scan: call consts 114, no repeats; idl 24 files, no repeats.
+  fileserver 350 passed.
+- kernel64 and cprogs64 built, no warnings.

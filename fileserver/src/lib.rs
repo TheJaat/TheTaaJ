@@ -709,6 +709,20 @@ pub mod protocol {
     /// SOCK_CONNECTION's length.
     pub const SOCK_CONNECTION_BYTES: usize = 5;
 
+    /// DROP_CACHE (fs-cache-2): every block the service's block cache
+    /// keeps only to be read again let go now, its page given back to the
+    /// machine; those held to be written stay, and the cache grows again
+    /// as it is used. Payload: the bytes given back, u64 LE (0 for a
+    /// store with no cache). The request loop (user/src/bin/common/
+    /// serve.rs) lets go of the copies it kept for MAP too, and answers
+    /// what the service's memory fell by. For `hibernate`, before the kernel's
+    /// snapshot - whose image holds every page in use - and before a
+    /// resume, which needs a free frame for each page of the image. Only
+    /// for clients that may change files, as STALL: it costs everyone
+    /// the reads the cache would have saved; and not through a user's
+    /// view (`nodes`).
+    pub const DROP_CACHE: u8 = LONG + 55;
+
     /// Whether `name` may name a shared object: one name, 1 to 255 bytes,
     /// with no '/' and no NUL in it, and not `.` or `..` - POSIX's
     /// "/name" with its '/' taken off by libc.
@@ -1833,6 +1847,12 @@ pub trait Store {
     fn cache_limit(&mut self, _bytes: Option<u64>) -> u64 {
         0
     }
+    /// The block cache's clean blocks all let go now, their pages given
+    /// back (DROP_CACHE, fs-cache-2); its limit unchanged. The bytes let
+    /// go: 0 for a store without a cache.
+    fn cache_drop(&mut self) -> u64 {
+        0
+    }
     /// The attributes of what `path` names (J111), by name. A store that
     /// keeps none: none, as a directory has.
     fn attributes(&mut self, path: &str) -> Result<alloc::vec::Vec<Attribute>, Status> {
@@ -2517,6 +2537,7 @@ pub(crate) fn answer_request(store: &mut impl Store, access: Access, request: &R
             | protocol::REMOVE
             | protocol::STALL
             | protocol::CRASH
+            | protocol::DROP_CACHE
             | protocol::MKDIR
             | protocol::RENAME
             | protocol::TOUCH
@@ -2698,6 +2719,7 @@ pub(crate) fn answer_request(store: &mut impl Store, access: Access, request: &R
         }
         protocol::STALL if request.number <= protocol::STALL_MAX => Ok(0),
         protocol::CRASH => Ok(0),
+        protocol::DROP_CACHE => Ok(put_number(out, store.cache_drop())),
         protocol::ACCESS => {
             out[0] = u8::from(access == Access::ReadOnly);
             Ok(1)
@@ -2744,6 +2766,7 @@ mod idl_tests {
             ShmOpen = protocol::SHM_OPEN, ShmSize = protocol::SHM_SIZE, ShmUnlink = protocol::SHM_UNLINK,
             SockBind = protocol::SOCK_BIND, SockConnect = protocol::SOCK_CONNECT,
             Ring = protocol::RING,
+            DropCache = protocol::DROP_CACHE,
         );
     }
 
@@ -2839,6 +2862,31 @@ mod tests {
         assert_eq!(stamp(store, ""), 0, "a directory has none");
         let (_, payload) = ask(store, Access::ReadOnly, STAT, "a.o", &[]);
         assert_eq!(protocol::stat(&payload), Some((Kind::File, 6)), "the old fields stay where they were");
+    }
+
+    /// DROP_CACHE (fs-cache-2): on a volume through a block cache, every
+    /// clean block let go, the bytes answered, and the files read back
+    /// the same after; refused on a channel for reading only; 0 from a
+    /// store with no cache.
+    #[test]
+    fn drop_cache_empties_the_block_cache_and_only_where_files_may_change() {
+        let mut device = MemDevice::new(512);
+        format_volume(&mut device, 512).unwrap();
+        let mut store = DiskStore::mount(taajfs::Cache::new(device, 128)).unwrap();
+        assert_eq!(ask(&mut store, Access::ReadWrite, WRITE, "a.txt", &[7u8; 3000]).0, Status::Ok);
+        assert_eq!(ask(&mut store, Access::ReadOnly, protocol::READ, "a.txt", &[]).0, Status::Ok);
+        let held = store.cache_bytes();
+        assert!(held > 0, "nothing kept to give back");
+        assert_eq!(ask(&mut store, Access::ReadOnly, protocol::DROP_CACHE, "", &[]).0, Status::ReadOnly);
+        assert_eq!(store.cache_bytes(), held, "a channel for reading only emptied the cache");
+        let (status, payload) = ask(&mut store, Access::ReadWrite, protocol::DROP_CACHE, "", &[]);
+        assert_eq!((status, protocol::number(&payload)), (Status::Ok, Some(held)));
+        assert_eq!(store.cache_bytes(), 0);
+        let (status, payload) = ask(&mut store, Access::ReadOnly, protocol::READ, "a.txt", &[]);
+        assert_eq!((status, payload), (Status::Ok, alloc::vec![7u8; 3000]));
+        assert!(store.cache_bytes() > 0, "the cache did not fill again");
+        let (status, payload) = ask(&mut RamStore::new(), Access::ReadWrite, protocol::DROP_CACHE, "", &[]);
+        assert_eq!((status, protocol::number(&payload)), (Status::Ok, Some(0)));
     }
 
     #[test]

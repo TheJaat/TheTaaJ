@@ -60,6 +60,7 @@
 #define FILES_OP_SHM_UNLINK 116
 #define FILES_OP_SOCK_BIND 117
 #define FILES_OP_SOCK_CONNECT 118
+#define FILES_OP_DROP_CACHE 119
 #define FILES_OP_RING 120
 
 /* The client's version of the protocol; the service answers with its own (a reply of a byte, 0, and its version as a u16), or closes the answer if it serves none older. Handles: answer. Its length, or 0 if it does not fit. */
@@ -858,6 +859,21 @@ static inline size_t files_sock_connect_encode(unsigned char *out, size_t room, 
 {
     size_t at = 0;
     if (!taaj_put_u8(out, room, &at, 118))
+        return 0;
+    if (!taaj_put_text16(out, room, &at, name, name_length))
+        return 0;
+    if (!taaj_put_u64(out, room, &at, number))
+        return 0;
+    if (!taaj_put_bytes(out, room, &at, data, data_length))
+        return 0;
+    return at;
+}
+
+/* The service's block cache emptied of every block it keeps only to be read again (fs-cache-2, an addition to version 3), each one's page given back to the machine; those held to be written stay, and the cache grows again as it is used; the copies kept for Map go too. `name` empty, `number` 0. An Answer of the bytes given back (u64), what the service's memory fell by; 0 for a service with no cache. For `hibernate`: before the kernel's snapshot, whose image holds every page in use, and before a resume, which needs a free frame for each page of the image. ReadOnly on a channel that may not change files; NotPermitted through a user's view. A service from before refuses it BadRequest. Handles: answer. Its length, or 0 if it does not fit. */
+static inline size_t files_drop_cache_encode(unsigned char *out, size_t room, const void *name, size_t name_length, uint64_t number, const void *data, size_t data_length)
+{
+    size_t at = 0;
+    if (!taaj_put_u8(out, room, &at, 119))
         return 0;
     if (!taaj_put_text16(out, room, &at, name, name_length))
         return 0;
