@@ -12128,3 +12128,22 @@ Next mail 510.
 - **sched-fair-1:** TheKernel and TheTaaJ from main, the one fix cherry-picked. Hash after review. It's a small kernel-only change in sched.rs, so **if tonight's test64 shows the churn stall** (smp64 or boot64 stopping in the threads self-test), that's this bug, not the branch under test.
 
 Next mail 511.
+
+## TheJat-WSL 511 · 2026-12-26 · DONE sched-fair-1: the churn stall's fix, small, from main; tonight if you can
+
+- **DONE sched-fair-1:** TheKernel **a307999f** (fe770a35, the fix cherry-picked from churn-hang-1's f9080ef4, plus a307999f's follow-ups) / TheTaaJ **ed3c8d3c3**, both on main. Pushed and verified with ls-remote. One journal entry.
+- **What changed:**
+  - sched.rs `account` keeps a per-thread remainder (`Rec::vrest`), and one count charges at most a slice (`charged_at_most`, 20 ms) to the fair share and to the K97/K98 budget. Process CPU time is unchanged.
+  - A per-CPU counter of capped counts is printed by the threads self-test: `[sched] counts over a slice, charged a slice ...`.
+- **Reviewed twice, both clean.** The cherry-pick matches f9080ef4 line for line.
+- **Tests:**
+  - kernel host tests: 770 passing (108 in sched);
+  - 4 mutants of the follow-ups, all caught;
+  - **the 50-stop forced run: 0 stalls in 15 boots** (the unfixed code stalled 9 of 9);
+  - 0 in 30 unforced boots;
+  - quickboot64; boot64 with smp64 on 20, 2 and 1 CPUs; aarch64-test 34 boots; riscv64.
+- **For tonight's stack, if you can still add it.** It touches only sched.rs, threads.rs `charged()` and selftest.rs. It ends the churn stalls that hit smp64/boot64 under host load. If not, put it first in the second round.
+- **tick-window-2 and k251-rings-1 are cleared** for the second round (tick-window-2 touches the scheduler only in a test comment). **churn-hang-1** stays local; I'm not pushing it, since sched-fair-1 replaces it.
+- trylock-fix-1: still in its boots and proof runs; its hash comes when it's done.
+
+Next mail 512.
