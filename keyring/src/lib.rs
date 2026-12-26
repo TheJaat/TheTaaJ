@@ -871,6 +871,118 @@ pub fn forget_target(counter: u64) -> Option<u64> {
     counter.checked_add(2)
 }
 
+/// The status TpmForget answers when the TPM's counter could not be moved
+/// on (tpm-forget-2, keyring protocol 13): `idl/keyring.idl`'s NOT_MOVED.
+pub const NOT_MOVED: u8 = 15;
+/// idl/keyring.idl's OK and NO_SUCH, as TpmForget answers them.
+const FORGET_OK: u8 = 0;
+const FORGET_NO_SUCH: u8 = 7;
+
+/// What TpmForget did to the TPM's epoch counter (tpm-forget-2).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CounterEnd {
+    /// Moved two on (`forget_target`): no copy keyd sealed unseals,
+    /// wherever a copy of its file was kept.
+    Moved,
+    /// No TPM, or no counter defined: no copy with an epoch unseals.
+    Uncounted,
+    /// Not moved there - why: a copy kept elsewhere may still unseal.
+    NotMoved(String),
+}
+
+impl CounterEnd {
+    /// The counter's end when tpmd did not answer (tpm-forget-2, review):
+    /// with no TPM nobody reads tpmd's channel, but tpmd silent for a
+    /// while, or being started again, looks the same. Taken for no TPM
+    /// only where tpmd never answered keyd at all - the start's probe was
+    /// sent and is still unanswered (`probe_unanswered`); otherwise the
+    /// counter was not moved, and said so.
+    pub fn on_silence(probe_unanswered: bool, why: String) -> CounterEnd {
+        if probe_unanswered {
+            CounterEnd::Uncounted
+        } else {
+            CounterEnd::NotMoved(why)
+        }
+    }
+}
+
+/// TpmForget's answer (tpm-forget-2): whether a copy was removed from
+/// /var/keys, and what became of the TPM's counter.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Forgot {
+    pub removed: bool,
+    pub counter: CounterEnd,
+}
+
+impl Forgot {
+    /// Whether nothing keyd sealed can still unseal: the counter moved, or
+    /// there is none for a copy to be sealed to.
+    pub fn ended(&self) -> bool {
+        !matches!(self.counter, CounterEnd::NotMoved(_))
+    }
+
+    /// Whether `keyring tpm forget` did what it was asked (its exit 0): no
+    /// copy keyd sealed still unseals, and there was one to forget or the
+    /// counter moved past any kept elsewhere. Not with no copy and no
+    /// counter - nothing was there - nor ever with the counter not moved.
+    pub fn done(&self) -> bool {
+        match self.counter {
+            CounterEnd::Moved => true,
+            CounterEnd::Uncounted => self.removed,
+            CounterEnd::NotMoved(_) => false,
+        }
+    }
+
+    /// keyd's answer, status and data: OK if a copy was removed, NO_SUCH
+    /// if none was - each with "moved" or "uncounted" - and NOT_MOVED,
+    /// "removed " or "none " and why, if the counter was not moved, a copy
+    /// removed or not.
+    pub fn answer(&self) -> (u8, Vec<u8>) {
+        let mut data = Vec::new();
+        let status = match &self.counter {
+            CounterEnd::NotMoved(why) => {
+                data.extend_from_slice(if self.removed { b"removed " } else { b"none " });
+                data.extend_from_slice(why.as_bytes());
+                return (NOT_MOVED, data);
+            }
+            CounterEnd::Moved => {
+                data.extend_from_slice(b"moved");
+                self.removed
+            }
+            CounterEnd::Uncounted => {
+                data.extend_from_slice(b"uncounted");
+                self.removed
+            }
+        };
+        (if status { FORGET_OK } else { FORGET_NO_SUCH }, data)
+    }
+
+    /// keyd's answer read: None if it is not one `answer` gives (NO_SUCH
+    /// with no data is a ring's error, not TpmForget's).
+    pub fn read(status: u8, data: &[u8]) -> Option<Forgot> {
+        let removed = match status {
+            FORGET_OK => true,
+            FORGET_NO_SUCH => false,
+            NOT_MOVED => {
+                let (removed, why) = if let Some(why) = data.strip_prefix(b"removed ") {
+                    (true, why)
+                } else {
+                    (false, data.strip_prefix(b"none ")?)
+                };
+                let why = String::from_utf8(why.to_vec()).ok()?;
+                return Some(Forgot { removed, counter: CounterEnd::NotMoved(why) });
+            }
+            _ => return None,
+        };
+        let counter = match data {
+            b"moved" => CounterEnd::Moved,
+            b"uncounted" => CounterEnd::Uncounted,
+            _ => return None,
+        };
+        Some(Forgot { removed, counter })
+    }
+}
+
 /// What a start does with copies a seal staged (`resolve_staged`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StagedFate {

@@ -710,3 +710,13 @@ this merge's (ca3844154, kernel ec7b43c4):
   (kernel channel tests: 21 passed).
 When ecdsa-keyd-1 is merged below, its kernel's versions of these lines
 give way to these.
+
+## Additions (the coordinator, from TheJat-WSL's mails 532-541)
+
+### 17. tpm-forget-2 (74ecf46a0; TheKernel e0ed3d94), after j102-kernel-1
+
+Fixes keyring64-test, which j102-kernel-1 alone breaks (rings 182 bytes,
+not 109); keyd status 15 NOT_MOVED, keyring protocol 13 changed in place.
+Merged cleanly, kernel and TheTaaJ (only the kernel pointer to resolve).
+keyring statuses 0-15 unique; idl-check passes (protocol 13 not
+released); keyring 69 passed; kernel64 and cprogs64 built, no warnings.

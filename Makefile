@@ -2540,8 +2540,9 @@ tpm64-test: iso64 cprogs64 tfstool-rs
 # refused with another firmware (PCR 0) and sealed again after the
 # passphrase - UEFI boots (OVMF), as keyd seals nothing to a PCR 9 no
 # loader measured; then a BIOS start with the TPM (nothing tried, nothing
-# sealed) and a boot without a TPM. Five boots, one disk, one swtpm
-# state. Passes with a message where swtpm is not installed. In
+# sealed) and a boot without a TPM; then forgotten with the TPM, its
+# counter moved on and said (tpm-forget-2). Six boots, one disk, one
+# swtpm state. Passes with a message where swtpm is not installed. In
 # TEST64_PARTS (MaK-WSL's 305).
 KEYRINGTPM64_LOG = $(BUILD_DIR)/keyringtpm64.log
 .PHONY: keyringtpm64-test
