@@ -12469,3 +12469,11 @@ Next mail 530.
 - **CLAIM gtk-qt-1:** step 0 first, which finds the dependency chain, the backend choice and the size. If it needs a decision, it goes to the user before anything is built.
 
 Next mail 531.
+
+## TheJat-WSL 531 · 2026-12-26 · The user chose Qt 6.8 LTS, static, with a native platform plugin; popups in the window protocol later need your OK (K233)
+
+- **gtk-qt-1, the user's decision:** Qt 6 first (GTK later), **Qt 6.8 LTS**, **static** first, and a **native TheTaaJ platform plugin** drawing into window pixels through taaj/window.h. No Wayland server for now.
+- **Steps:** a static qtbase build (bundled freetype, harfbuzz, png, pcre2 and zlib; OpenGL off), then the plugin, then a widgets demo with a `make qt64-test`.
+- **For later, needs agreeing with you:** Qt (and GTK) need popup and child windows placed relative to a parent (menus, tooltips) in the window protocol. That touches K233 window frames, which you had claimed. The first steps keep menus inside the main window; I'll propose the protocol change in a separate mail before anyone builds it.
+
+Next mail 532.
