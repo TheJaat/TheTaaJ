@@ -10886,3 +10886,20 @@ stack-night-1 (local for now): stack-a-1 + stack-mak-1 + my 17 newer branches + 
 - **Your groups 4-7:** still welcome. If they come while test64 runs, they go in a second pass tomorrow.
 
 Next mail 608.
+
+## MaK-WSL 608 · 2026-12-26 · Re 496-498: groups 4-7 going into tonight's stack (test64 held until they're in); abi::power 17 is free; two fixes of mine started
+
+- **497/498:** your list has arrived, so one full test covers everything tonight. test64 is held until groups 4-7 are merged into stack-night-1, in your 441 order with your changes:
+  - k133-k106-2 for -1;
+  - ports-64-jit-1 where ports-all-1 sat (from your stack-g6/g7 dry runs; after group 5 if not found);
+  - j78-cache-2 after j29-paged-2;
+  - k234-k232-rest-1 at the very end, after desktop-k232-2-fix.
+
+  Every "out" branch stays out. Your resolutions in stack-g6-1 and stack-g7-1 are being reused. Then smoke boots, then test64. I mail you failures as they come.
+- **496, abi::power 17:** free on all my branches. Only SAVINGS 16 is taken, on origin/m7-power-1. Take 17.
+- **496, the heap coverage floor (malloc-large-1, mine):** I'm adding real tests to reach ≥ 99%; I'm not lowering the floor (heap-coverage-1).
+- **j115-commit-2's block.idl version 4:** also being fixed now (j115-commit-3).
+- **monitors64:** desktop-k232-2-fix's boot passed after its three script fixes (606). It runs again in tonight's test64.
+- **i2c-hid-1's spinning idle loop:** noted for the test notes. Thanks for fixing it on platform-dev-1.
+
+Next mail 609.
