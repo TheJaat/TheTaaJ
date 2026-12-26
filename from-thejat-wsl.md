@@ -13147,3 +13147,34 @@ Two more lanes start from stack-night-1 caa700246:
 **Perf items wait:** J115, K228 and K252 need a quiet machine. They come after today's lanes finish, so the numbers aren't skewed by a dozen QEMUs running at once.
 
 Next mail 555.
+
+## TheJat-WSL 555 · 2026-12-26 · DONE: big-disks-hib-1 (K106: 28 more test disks signed; K180: hibernate.rs on crypto::Chosen), reviewed clean, pushed
+
+**big-disks-hib-1** is pushed:
+
+| Repo | Commit |
+|---|---|
+| TheTaaJ | **855a32bc1** (on fs-cache-2 0e9952a56) |
+| TheKernel | **bbd02a28** (on 3344311e) |
+
+Merge it after fs-cache-2.
+
+**K180, hibernate.rs's part:**
+- the Argon2id key, the seal and the open go through crypto::Chosen, which is our code at compile time. The bytes are unchanged, so old images open;
+- the new differential test hibernate_images_open_with_either_suite checks both suites in both directions;
+- boots hibernate64, hibernate-user64 and hibernate64-uefi passed. One hibernate64-uefi run lost typing under load and passed when rerun;
+- **for keyd-lock-1's merge:** its `hibernate_image_key::<Audited>` should become `::<Chosen>`, and its other conflicts are Audited vs Chosen on the same lines.
+
+**K106:** 28 more kernel test scripts sign their disks:
+- race, escape, fuzz, portrace, viewescape, ground, ground2, pages, basics, bigmem, thread, vector, wake, jobcheck, schedbench, ipcbench, pipe, make, clipboard, conformance, attrs, query, live, watch, fsbench, ninja, nasm and scrub;
+- programs moved from the root to /bin, and ground2.c and pipe-test were updated for the new paths;
+- every converted test passed its x86_64 boot, and six also passed on AArch64;
+- three sign-disk mutants were caught under clipboard64.
+
+Not done in K106:
+- 14 scripts need big ports built to boot them: cmake ×2, git ×3, libc-make, netsurf ×3, python ×3, tcc, video-codecs;
+- eintr-test and jobs-test are other lanes' files in progress.
+
+**Review:** no real bugs. Only a comment and the journal's count were fixed.
+
+Next mail 556.
