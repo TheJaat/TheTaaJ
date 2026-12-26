@@ -1078,16 +1078,27 @@ impl Report {
 /// generation, and every block it lists holds what it says. A slot with
 /// no record has nothing to show: true. (A commit of a volume that keeps
 /// copies has none: see `Volume::commit_now`.) A block that cannot be
-/// read counts as not holding here; `record_read` tells the two apart.
+/// read, after `RECORD_TRIES` reads, counts as not holding, as a block
+/// with the wrong bytes does; `record_read` says which.
 pub fn record_holds<D: BlockDevice>(device: &mut D, sb: &Superblock) -> bool {
     record_read(device, sb).unwrap_or(false)
 }
 
-/// `record_holds`, with a block the device did not give (an I/O error, a
-/// user's key not loaded) told apart from one that does not hold: Err,
-/// the block's number and the device's error (taajfs-fallback-1). A seal
-/// that does not hold (`seal::SEAL_FAILED`) is damage: Ok(false), as a
-/// checksum that does not match is.
+/// How many times `record_read` reads a block the device does not give
+/// before it counts as not holding: once and three tries again. TaajFS
+/// has no clock to pause between them; the disk driver's own retries and
+/// timeouts (under every read) are the pause.
+pub const RECORD_TRIES: u32 = 4;
+
+/// `record_holds`, saying why a record does not: Ok(false) for a block
+/// that does not hold (a checksum, a mismatch, a seal that does not
+/// hold); Err (the block and the device's error) for one the device did
+/// not give in `RECORD_TRIES` reads - a medium error that stays. Both
+/// pass the slot over (`live_slot`): a block that never reads is no
+/// better than one with the wrong bytes, and taking the slot before
+/// loses one commit at most, where refusing would leave the volume - the
+/// system's own - unmountable at every boot (taajfs-fallback-1). The Err
+/// is for the words the mount and fsck say.
 pub fn record_read<D: BlockDevice>(device: &mut D, sb: &Superblock) -> core::result::Result<bool, (u32, crate::device::DeviceError)> {
     let Some((number, check)) = sb.record() else {
         return Ok(true);
@@ -1096,10 +1107,21 @@ pub fn record_read<D: BlockDevice>(device: &mut D, sb: &Superblock) -> core::res
         return Ok(false);
     }
     let mut block = empty_block();
-    let read = |device: &mut D, number: u32, block: &mut Block| match device.read_block(number, block) {
-        Ok(()) => Ok(true),
-        Err(error) if error.what == crate::seal::SEAL_FAILED => Ok(false),
-        Err(error) => Err((number, error)),
+    let read = |device: &mut D, number: u32, block: &mut Block| {
+        let mut last = None;
+        for _ in 0..RECORD_TRIES {
+            match device.read_block(number, block) {
+                Ok(()) => return Ok(true),
+                // An encrypted volume writes no record (its commits do
+                // not), so neither of these two is met today; kept for
+                // one that would. A seal that does not hold is the
+                // wrong bytes, not a read error: no use trying again.
+                Err(error) if error.what == crate::seal::SEAL_FAILED => return Ok(false),
+                // A user's key not loaded: not the medium; tried the same.
+                Err(error) => last = Some(error),
+            }
+        }
+        Err((number, last.expect("RECORD_TRIES > 0")))
     };
     if !read(device, number, &mut block)? || block_check(&block) != check {
         return Ok(false);
@@ -1124,18 +1146,18 @@ pub fn record_read<D: BlockDevice>(device: &mut D, sb: &Superblock) -> core::res
 /// Which of two valid slots a mount takes: the newer whose commit landed
 /// whole (`record_holds`); on a tie, slot A. If neither did - damage, not
 /// a commit cut short, which leaves the slot before it whole - the newer.
-/// Err: a block of a record that had to be read could not be (the block,
-/// the device's error): no slot is picked - the older taken for a disk
-/// that did not answer would lose the newer commit for good at the next
-/// commit, with no damage seen (taajfs-fallback-1).
-pub fn live_slot<D: BlockDevice>(device: &mut D, a: &Superblock, b: &Superblock) -> core::result::Result<usize, (u32, crate::device::DeviceError)> {
+/// With it, when the newer was passed over for a block of its record the
+/// device did not give (`record_read`'s Err), that block and why, in
+/// words: the mount and fsck say it as a fallback (taajfs-fallback-1).
+pub fn live_slot<D: BlockDevice>(device: &mut D, a: &Superblock, b: &Superblock) -> (usize, Option<String>) {
     let (newer, older) = if b.generation > a.generation { (1, 0) } else { (0, 1) };
     let sbs = [a, b];
-    if record_read(device, sbs[newer])? || !record_read(device, sbs[older])? {
-        Ok(newer)
-    } else {
-        Ok(older)
+    let newer_read = record_read(device, sbs[newer]);
+    if newer_read == Ok(true) || !record_holds(device, sbs[older]) {
+        return (newer, None);
     }
+    let why = newer_read.err().map(|(number, error)| format!("block {number} of its commit record cannot be read ({error}, {RECORD_TRIES} tries)"));
+    (older, why)
 }
 
 /// Why a slot cannot be mounted (`mount_needs`).
@@ -1241,20 +1263,27 @@ pub fn slots_why<D: BlockDevice>(device: &mut D) -> core::result::Result<([Slot;
         }
     }
     let live = match (slots[0].sb, slots[1].sb) {
-        (Some(a), Some(b)) => live_slot(device, &a, &b).map_err(|(number, error)| format!("which slot is live cannot be told: block {number} of a commit record cannot be read ({error}) - a mount refuses the volume too"))?,
+        (Some(a), Some(b)) => live_slot(device, &a, &b),
         (Some(_), None) => return Ok((slots, 0, None)),
         (None, Some(_)) => return Ok((slots, 1, None)),
         (None, None) => return Err("no valid superblock in either slot".to_string()),
     };
+    // Passed over for a record block that does not read: said as a
+    // fallback, as the mount says it (`Volume::open`).
+    let (live, unread) = live;
+    let unread = unread.map(|why| {
+        let (taken, passed) = (slots[live].sb.expect("valid"), slots[1 - live].sb.expect("valid"));
+        fallback_words(slots[live].letter, taken.generation, slots[1 - live].letter, passed.generation, &why)
+    });
     let other = 1 - live;
     let (taken, passed) = (slots[live].sb.expect("valid"), slots[other].sb.expect("valid"));
     // Damage alone passes a slot over: a block the device did not give
     // (`Need::Unread`) says nothing of what was written.
     let Err(Need::Damaged(why)) = mount_needs(device, &taken) else {
-        return Ok((slots, live, None));
+        return Ok((slots, live, unread));
     };
     if mount_needs(device, &passed).is_err() {
-        return Ok((slots, live, None));
+        return Ok((slots, live, unread));
     }
     let said = fallback_words(slots[other].letter, passed.generation, slots[live].letter, taken.generation, &why);
     Ok((slots, other, Some(said)))
