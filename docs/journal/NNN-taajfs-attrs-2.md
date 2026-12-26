@@ -123,6 +123,13 @@ Part 3: one gap, older than this branch, found by the new random test.
 - **Cause.** A change outside the directory does not concern a live query on it (`concerns`). A hard link (J109) can have a name inside and one outside; a change through the outside name changes the inside one's match. Asking the whole query again had the same gap: it was never asked.
 - **Not fixed here.** Seeing it means asking about every change anywhere on the volume, for every live query; with a file's own fields indexed every regular file is numbered, so no cheap test tells which files have names elsewhere. The random test makes hard links only on the root's query (where every name is inside), and this is under Not done.
 
+Part 4: found when live-links-1 was refreshed onto main (2026-12-26), in its first boot64-test - this branch ran no boot.
+
+- **Evidence.** `boot64-test` failed on `^library: [0-9]+ checks, all passed`: `clib: FAILED: a value past XATTR_SIZE_MAX: E2BIG`, `clib: FAILED: more than a file's attributes hold: ENOSPC`, `clib: FAILED: removexattr, fremovexattr` (library: 3 of 722 checks failed).
+- **Cause.** Part 2 raised `XATTR_SIZE_MAX` from 4079 to 8192 and the room of a file's attributes from one block to 69424 bytes, but clib's `attributes()` still sent 5000 bytes expecting E2BIG and 4070 expecting ENOSPC: both were taken. The third followed: `user.big` was left, so the list was not empty after the removals.
+- **Fix** (`libc/programs/clib.c`, on live-links-1-r). E2BIG for `XATTR_SIZE_MAX + 1` bytes; ENOSPC checked by giving values of `XATTR_SIZE_MAX` until one is refused (the ninth, at 69424; 8 to 11 given accepted, so the check does not hang on the exact count), each then taken away again (a check of its own).
+- **Proof.** `boot64-test` passed with it: `library: 723 checks, all passed`.
+
 ## Tests
 
 ### Part 1

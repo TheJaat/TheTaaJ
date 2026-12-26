@@ -110,3 +110,13 @@ The commands, on the host. A full test was running on this machine, so each was 
 
 - On TheTaaJ: `query -l -d /docs 'rating > 3'` in one shell; in another, `mv /docs/a /docs/sub/a` on a matching file prints `> /docs/a -> /docs/sub/a` (it printed `- ` and `+ ` lines before). `ln /docs/b /other/b` then `attr set -t int32 /other/b rating 5` prints `+ /docs/b`.
 - Automated: `cd fileserver && cargo test live other_names` and `cd taajfs && cargo test other_names` on the host; `make live64-test` runs `livecheck` on TheTaaJ (both CPUs) with the hard-link and moves checks.
+
+## Refreshed onto main (2026-12-26, main 831046758)
+
+Merged TheTaaJ's main (831046758, night-r5-1) into this branch, and the kernel's main as TheTaaJ's main points at it (TheKernel e5ffca9) into live-links-1's kernel, on MaK-WSL, so the coming stack test meets fewer conflicts.
+
+- **Conflicts.** None in the code. TheKernel merged cleanly (this branch's kernel change is `attrs-test.sh` alone); TheTaaJ's only conflict was the kernel pointer, set to the merged kernel. No protocol or TaajFS version collides with main: main's TaajFS ends at version 22 (`VERSION_RECORD`), this branch's 23 and 24 follow; `make idl-check` passed.
+- **A bug found in the first boot after the merge, older than it** (taajfs-attrs-2's part 2, which this branch holds; under that journal's Bugs, part 4): clib's attribute checks still expected the one-block limits (E2BIG at 5000 bytes, ENOSPC at 4070), and `boot64-test` failed with `library: 3 of 722 checks failed`. Fixed in `libc/programs/clib.c`: E2BIG at `XATTR_SIZE_MAX + 1`, ENOSPC when values of `XATTR_SIZE_MAX` fill the 69424 bytes, each then taken away.
+- **Host tests after the merge:** taajfs 435 + 24 + 22 + 8 passed; fileserver 251 + 7 + 3 passed.
+- **Builds:** `make user64 kernel64 iso64 cprogs64 libc64 user-aarch64 kernel-aarch64`: no new warnings.
+- **Boots** (each under the test lock): `live64-test` passed (x86_64 and AArch64, `livecheck: 33 checks passed` on each); `attrs64-test` passed; `query64-test` passed; `boot64-test` failed (the bug above), then passed with the fix (`library: 723 checks, all passed`).

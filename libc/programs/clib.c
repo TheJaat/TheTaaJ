@@ -2317,11 +2317,32 @@ static void attributes(void)
     check(listxattr("clibattr", NULL, 0) == (ssize_t)sizeof listed, "listxattr with size 0: how many bytes");
     check(flistxattr(file, names, sizeof names) == (ssize_t)sizeof listed && memcmp(names, listed, sizeof listed) == 0,
           "flistxattr: every name, each ending in a zero byte");
-    static char big[5000];
+    static char big[XATTR_SIZE_MAX + 1];
     errno = 0;
     check(setxattr("clibattr", "user.big", big, sizeof big, 0) == -1 && errno == E2BIG, "a value past XATTR_SIZE_MAX: E2BIG");
+    /* A file's attributes hold 69424 bytes in all (TaajFS version 24, and
+     * /tmp the same; taajfs-attrs-2): values of XATTR_SIZE_MAX (8192) fill
+     * them at the ninth, which is refused. Before version 24 one block of
+     * 4 KiB held them all, and a value of 4070 was enough; with
+     * XATTR_SIZE_MAX 8192 that one is taken (live-links-1's refresh: this
+     * check and the removal's below failed in boot64-test). Each given is
+     * taken away again. */
+    char bigname[16];
+    int given = 0;
     errno = 0;
-    check(setxattr("clibattr", "user.big", big, 4070, 0) == -1 && errno == ENOSPC, "more than a file's attributes hold: ENOSPC");
+    while (given < 12) {
+        snprintf(bigname, sizeof bigname, "user.big%d", given);
+        if (setxattr("clibattr", bigname, big, XATTR_SIZE_MAX, 0) != 0)
+            break;
+        given++;
+    }
+    check(given >= 8 && given < 12 && errno == ENOSPC, "more than a file's attributes hold: ENOSPC");
+    int taken = 0;
+    for (int i = 0; i < given; i++) {
+        snprintf(bigname, sizeof bigname, "user.big%d", i);
+        taken += removexattr("clibattr", bigname) == 0;
+    }
+    check(taken == given, "the values that filled them taken away again");
     check(symlink("clibattr", "clibattrlink") == 0, "a symbolic link to it");
     check(getxattr("clibattrlink", "user.n", value, sizeof value) == 5, "getxattr through a symbolic link");
     errno = 0;
