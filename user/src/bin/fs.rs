@@ -375,8 +375,9 @@ fn ready<D: BlockDevice>(mut store: DiskStore<D>, sectors: u64, discards: Option
     Ok(store)
 }
 
-/// The encrypted system disk, opened (by a log-in, or by the key kept),
-/// mounted and made ready.
+/// The encrypted system disk, opened by a log-in, mounted and made ready
+/// (the key kept's open mounts with `DiskStore::mount_newest`: no older
+/// state without a password).
 fn mount_unlocked(sealed: Sealed<DiskDevice, TaajCrypto>, sectors: u64, discards: Option<(u32, u32)>) -> Result<DiskStore<Cache<Sealed<DiskDevice, TaajCrypto>>>, NoVolume> {
     match DiskStore::mount(Cache::new(sealed, cache_blocks()).with_discard(discard_pages).with_room(CACHE_LEAST, room)) {
         Ok(store) => ready(store, sectors, discards, true),
@@ -526,11 +527,22 @@ fn main() -> i64 {
                 match reopen_kept(hold, region) {
                     Ok(sealed) => {
                         println!("[fs] the disk opened again with the key kept in fs's hold: no log-in asked (k109key-1)");
-                        match mount_unlocked(sealed, sectors, discards) {
-                            Ok(store) => return serve_disk(store, started, Some(hold), requests, look, &mut Unlocked::new(names.clone(), Some(hold))),
-                            Err(why) => {
+                        // The newest state only (taajfs-fallback-1): a key
+                        // kept never opens an older one - a newest slot
+                        // that does not mount goes to a log-in, whose
+                        // password open may take the older slot.
+                        match DiskStore::mount_newest(Cache::new(sealed, cache_blocks()).with_discard(discard_pages).with_room(CACHE_LEAST, room)) {
+                            Ok(store) => match ready(store, sectors, discards, true) {
+                                Ok(store) => return serve_disk(store, started, Some(hold), requests, look, &mut Unlocked::new(names.clone(), Some(hold))),
+                                Err(why) => {
+                                    hold.forget(lock::KEPT_KEY);
+                                    break 'locked why;
+                                }
+                            },
+                            Err((cache, error)) => {
+                                println!("[fs] the key kept opens a disk whose newest state cannot be used ({error}): a log-in decides (taajfs-fallback-1)");
                                 hold.forget(lock::KEPT_KEY);
-                                break 'locked why;
+                                region = cache.into_device().into_inner();
                             }
                         }
                     }

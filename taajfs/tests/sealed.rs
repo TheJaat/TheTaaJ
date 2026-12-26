@@ -1258,6 +1258,26 @@ fn a_seal_tree_piece_unreadable_in_one_copy_is_read_from_the_other_and_in_both_i
             other => panic!("read with its seal tree unreadable: {other:?}"),
         },
     }
+    // One copy unreadable and the other not opening: still the disk's
+    // error - the unread copy may be whole, so it is not damage, and a
+    // mount must not pass a slot over for it (taajfs-fallback-1).
+    let mut damaged = start.clone_blocks();
+    for piece in &places {
+        damaged.blocks[piece[1] as usize][7] ^= 1;
+    }
+    let failing = Failing { inner: damaged, bad: places.iter().map(|p| p[0]).collect() };
+    match Sealed::open(failing, crypto.clone(), |_, _, w| unwrap(&WRAPPING, w)).map(Volume::mount) {
+        Err(_) => {}
+        Ok(Err(Error::Device(error))) => assert!(error.to_string().contains("unreadable"), "{error}"),
+        Ok(Err(other)) => panic!("not the disk's error: {other}"),
+        Ok(Ok(mut v)) => {
+            assert!(v.fallen_back().is_none(), "fell back for an unread copy: {:?}", v.fallen_back());
+            match tree(&mut v) {
+                Err(Error::Device(error)) => assert!(error.to_string().contains("unreadable"), "{error}"),
+                other => panic!("read with one copy unread, the other damaged: {other:?}"),
+            }
+        }
+    }
 }
 
 #[test]

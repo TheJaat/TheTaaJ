@@ -1108,14 +1108,66 @@ pub fn live_slot<D: BlockDevice>(device: &mut D, a: &Superblock, b: &Superblock)
     }
 }
 
+/// Why a slot cannot be mounted (`mount_needs`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Need {
+    /// Damage: a block that is not what was written (a checksum, a seal
+    /// that does not hold), or that makes no sense - what a commit cut
+    /// short or a disk that lied leaves. A mount takes the other slot.
+    Damaged(String),
+    /// A block the device did not give: an I/O error, a disk gone, a
+    /// user's key not loaded. Nothing is known of what was written, and
+    /// the slot is not passed over for it (the next commit would make
+    /// that for good) - as `Volume::mount` passes over damage alone.
+    Unread(String),
+}
+
+/// A device whose reads are watched for errors that are not damage
+/// (`mount_needs`): the walk and the map's read turn every error into
+/// words, and these must not be taken for damage.
+struct Watched<'a, D: BlockDevice> {
+    inner: &'a mut D,
+    unread: Option<String>,
+}
+
+impl<D: BlockDevice> BlockDevice for Watched<'_, D> {
+    fn read_block(&mut self, number: u32, buffer: &mut Block) -> core::result::Result<(), crate::device::DeviceError> {
+        let result = self.inner.read_block(number, buffer);
+        if let Err(error) = &result {
+            // A seal that does not hold is damage, as a checksum is.
+            if error.what != crate::seal::SEAL_FAILED && self.unread.is_none() {
+                self.unread = Some(format!("block {number} cannot be read: {error}"));
+            }
+        }
+        result
+    }
+    fn write_block(&mut self, _: u32, _: &Block) -> core::result::Result<(), crate::device::DeviceError> {
+        Err(crate::device::DeviceError::new("a check writes nothing"))
+    }
+    fn flush(&mut self) -> core::result::Result<(), crate::device::DeviceError> {
+        Ok(())
+    }
+}
+
 /// What a mount needs of a slot beyond its superblock and its record
 /// (taajfs-fallback-1): its root's first block, read through the check
 /// its superblock carries (on a volume with copies, J116, its copy will
 /// do); and its free map whole - or, as a mount then makes the map again
 /// from the tree, every metadata block of the tree (data blocks are not
-/// read). Err: what does not read, in words. `Volume::mount` does the
+/// read). Err: what does not read, in words, and whether it is damage or
+/// a block the device did not give (`Need`). `Volume::mount` does the
 /// same steps on its own reads; the tests hold the two to one answer.
-pub fn mount_needs<D: BlockDevice>(device: &mut D, sb: &Superblock) -> core::result::Result<(), String> {
+pub fn mount_needs<D: BlockDevice>(device: &mut D, sb: &Superblock) -> core::result::Result<(), Need> {
+    let mut watched = Watched { inner: device, unread: None };
+    let result = mount_needs_on(&mut watched, sb);
+    match (result, watched.unread) {
+        (Ok(()), _) => Ok(()),
+        (Err(_), Some(unread)) => Err(Need::Unread(unread)),
+        (Err(why), None) => Err(Need::Damaged(why)),
+    }
+}
+
+fn mount_needs_on<D: BlockDevice>(device: &mut D, sb: &Superblock) -> core::result::Result<(), String> {
     let root = (sb.root_dir, sb.root_check);
     let mut walker = Walker::new(device, *sb);
     walker.verify_data = false;
@@ -1145,8 +1197,9 @@ pub fn slots<D: BlockDevice>(device: &mut D) -> core::result::Result<([Slot; 2],
 }
 
 /// `slots`, and the slot a mount takes as a mount takes it
-/// (taajfs-fallback-1): `live_slot`'s pick, unless a mount cannot read
-/// it (`mount_needs`) and can read the other valid slot - then the
+/// (taajfs-fallback-1): `live_slot`'s pick, unless it is damaged where a
+/// mount reads (`mount_needs`, `Need::Damaged`: never for a block the
+/// device did not give) and the other valid slot reads - then the
 /// other, and why, in words. Both unreadable: `live_slot`'s pick, no
 /// words (a mount refuses the volume; a check reports what it finds).
 pub fn slots_why<D: BlockDevice>(device: &mut D) -> core::result::Result<([Slot; 2], usize, Option<String>), String> {
@@ -1165,7 +1218,9 @@ pub fn slots_why<D: BlockDevice>(device: &mut D) -> core::result::Result<([Slot;
     };
     let other = 1 - live;
     let (taken, passed) = (slots[live].sb.expect("valid"), slots[other].sb.expect("valid"));
-    let Err(why) = mount_needs(device, &taken) else {
+    // Damage alone passes a slot over: a block the device did not give
+    // (`Need::Unread`) says nothing of what was written.
+    let Err(Need::Damaged(why)) = mount_needs(device, &taken) else {
         return Ok((slots, live, None));
     };
     if mount_needs(device, &passed).is_err() {
@@ -1278,7 +1333,9 @@ pub fn check<D: BlockDevice>(device: &mut D) -> core::result::Result<Report, Str
     // A live tree that cannot be read from its root: is the other one
     // sound?
     let mut fallback = None;
-    if !whole {
+    // (Not for a root the device did not give: that is no damage, and a
+    // repair would make the older tree the volume's for good.)
+    if !whole && !matches!(mount_needs(device, &sb), Err(Need::Unread(_))) {
         let other = 1 - live;
         if let Some(other_sb) = slots[other].sb {
             let mut walker = Walker::new(device, other_sb);
@@ -1333,7 +1390,10 @@ fn ranges(numbers: &[u32]) -> String {
 
 /// Repairs the volume on `device` (see the module's notes), and checks
 /// it again. Returns the device, what was done (one line each), and the
-/// check after. Err: it could not be repaired - nothing committed then.
+/// check after. Err: it could not be repaired. What earlier rounds did
+/// stays done - blocks mended from their copies, a round's commit, the
+/// commit that made a fallen-back slot the volume's - each a whole
+/// commit or a mend in place; the step that failed committed nothing.
 pub fn repair<D: BlockDevice>(mut device: D) -> core::result::Result<(D, Vec<String>, Report), (D, String)> {
     let mut done = Vec::new();
     for _round in 0..3 {

@@ -99,6 +99,20 @@ The same holds for a damaged directory deep in a newer tree whose map reads: the
   - tfstool's `dump_refuses_to_go_round_a_loop` now sees the dump fall back too. The looping slot alone is still caught.
   - tests/sealed.rs's flipped-bit test lets a block in use read without an error only when the mount fell back. The bytes it reads must still be the expected ones.
 
+### Found by the independent review (second commit)
+
+- **(High) fsck fell back on a device error or `Locked`, and `--repair` made it permanent.**
+  - Cause: `check::mount_needs` reads through the walker and `read_map`, which turn every device error into words, and `slots_why` fell back on any Err. A device error on the newer root made fsck pick the older slot, and `tfstool fsck --repair` (which always repairs when `fallen_back` is set) committed it: the newer generation lost for good, where the mount (`damage()`) would have refused and kept it.
+  - Fix: `mount_needs` reads through a watching device (`Watched`) that notes any read error other than `seal::SEAL_FAILED` (a seal that does not hold is damage, as a checksum is; `KEY_ABSENT` is `Locked`, not damage). Its Err is now `Need::Damaged(words)` or `Need::Unread(words)`, and `slots_why` falls back on `Damaged` alone - as `Volume::mount` does. `check::check`'s older `Kind::Root` fallback (which `repair` also acts on) is skipped likewise for a root the device did not give.
+  - Test: `a_device_error_or_a_locked_block_does_not_fall_back` (was `a_device_error_does_not_fall_back`): for an I/O error and for `KEY_ABSENT` on the newer root, the mount refuses (`Device` / `Locked`), `slots_why` keeps the newer slot with no words, `mount_needs` says `Unread`, `check` reports no fallback, and `repair` leaves the newer superblock live - its file reads once the device answers. A `SEAL_FAILED` there falls back in both.
+- **(Medium, security) a kept key could mount an older state.** `Sealed::try_open_user_with_key` promises no older state than the newest; with the fallback, one flipped ciphertext byte in the newest root (`SEAL_FAILED`, so `Checksum`, so damage) made fs's restart (k109key-1) mount the older generation with no password.
+  - Fix: `Volume::mount_newest` (and `DiskStore::mount_newest`): `mount_slot` on `open`'s pick only, and refused also when the other slot's superblock is newer than the pick (a record that does not hold - the older state `live_slot` alone would give). The device is handed back, nothing written. fs mounts with it after `reopen_kept`; refused, it says so, forgets the kept key, and goes to the locked loop, where a log-in's password open (`DiskStore::mount`, which may fall back) decides.
+  - Tests: fileserver `a_kept_key_never_mounts_an_older_state_and_a_password_may` (the root's ciphertext flipped: the kept key's mount refuses with every block unchanged; the password open takes the older slot and says so; a whole disk still mounts with the kept key). taajfs `mount_newest_takes_the_newest_or_nothing` (a bad root: `Checksum`, nothing written, where `mount` falls back; a record that does not hold: refused; whole: taken).
+- **Reviewer's notes, both paths into a permanent fallback:**
+  - `Volume::read_checked_into`: a block with the wrong checksum is read again from the medium; when that re-read failed with a device error, it reported `Checksum`. Now the device's error (`sealed_error`). Test: `a_reread_the_device_refuses_is_its_error_not_a_checksum`.
+  - `seal.rs read_piece`: one copy of a seal-tree piece unreadable and the other not opening gave "not opened" (damage). Now the disk's error: the unread copy may be whole. Test: an added case in tests/sealed.rs's `a_seal_tree_piece_unreadable_in_one_copy_...` (the mount refuses with the disk's error, or mounts without falling back and the read is the disk's error).
+- `check::repair`'s comment said "nothing committed then" for an Err; with mends, rounds and a fallback's commit before a later failure, that was not true. It now says what stays done.
+
 ## Tests
 
 ### Host (taajfs/src/volume.rs, check.rs; tools/tfstool-rs)
@@ -110,7 +124,7 @@ Each test checks that fsck (`check::slots_why`) and the mount name the same slot
 - `a_newer_slot_whose_map_reads_is_kept_for_damage_deeper_in`: an inode, an index block and a data block of the newer file. No fallback; the file reads as an error and the rest of the tree reads.
 - `both_slots_unreadable_is_a_clean_refusal`: both roots. `Checksum(newer root)` as before, fsck reports with no fallback, and nothing is written (`writes_left = 0`).
 - `a_whole_newer_slot_is_taken_with_no_fallback`: no fallback, and the mount writes not one byte.
-- `a_device_error_does_not_fall_back`: an I/O error on the newer root. `Error::Device`, no fallback.
+- `a_device_error_or_a_locked_block_does_not_fall_back` (renamed and widened by the review fixes, under Bugs): an I/O error on the newer root. `Error::Device`, no fallback.
 - `a_newer_root_with_a_good_copy_does_not_fall_back` (J116 copies): read from its copy, no fallback.
 - `an_older_slot_that_does_not_read_falls_forward_to_the_newer`: the newer slot passed over for its record and the older one's root bad. The newer is taken, said so (with no "is lost": nothing newer was passed over), and its one bad block is that file's checksum error. fsck says the older slot was passed over.
 - `a_big_commit_whose_tree_a_lying_cache_lost_falls_back_and_the_next_commit_is_safe`: seed 60 as it happened, then the next commit cut at every write. Each cut: the volume mounts, the older tree reads as it was, the new file is there or NotFound. When it finishes, there is no fallback, the commit went over the abandoned slot, and fsck is clean.
@@ -136,7 +150,20 @@ Each test checks that fsck (`check::slots_why`) and the mount name the same slot
 
 The 14th (the other slot's superblock checked before trying it) lived because the check was redundant: `open` finds no superblock there and the first error is returned. The check was taken out.
 
+### Review fixes: mutants
+
+9 more hand mutants (the same script way), each alone:
+- F1 the watch never noting an unread block; F2 `slots_why` falling back on `Unread`; F3 `check`'s root fallback on an unread root; F4 a seal failure counted as unread: caught by `a_device_error_or_a_locked_block_does_not_fall_back`.
+- F5 the re-read's device error said `Checksum`: caught by `a_reread_the_device_refuses_is_its_error_not_a_checksum`.
+- F6 `read_piece` back to "not opened" with a copy unread: caught by the sealed.rs case.
+- F7 `mount_newest` calling `mount`: lived against the fileserver test alone (the newer-superblock check refuses the fallen-back pick anyway, a second guard); caught by `mount_newest_takes_the_newest_or_nothing` (the error is then not the root's `Checksum`) when run with it.
+- F8 `DiskStore::mount_newest` as `mount`: caught by the fileserver test. F9 the newer-superblock check off: caught by `mount_newest_takes_the_newest_or_nothing`.
+
+Whole suites after the fixes: taajfs (488 + 24 + 26 + 12 + 1), tools/tfstool-rs (4 + 20 + 13), fileserver (262 + 7 + 3 + 6 + 0): all pass.
+
 ### Boots
+
+After the review fixes: `make quickboot64-test` (shell in 2.232 s), `tfscrypt64-test`, `fstools64-test`, `power64-test` and `crypt-restart64-test` (the kept key's path in fs) passed.
 
 On a55752da9 (this branch):
 - `make quickboot64-test`: passed, the shell in 1.206 s.
@@ -170,9 +197,10 @@ Crash safety first: a disk that lies about its flushes, which TaajFS cannot prev
 
 ## Testing note
 
-    cd taajfs && cargo test fall_back falls_back falls_forward refused_at clean_refusal no_fallback device_error good_copy lying deeper_in wrong_bytes
+    cd taajfs && cargo test fall_back falls_back falls_forward refused_at clean_refusal no_fallback locked_block good_copy lying deeper_in wrong_bytes reread mount_newest unreadable_in_one_copy
     cd tools/tfstool-rs && cargo test a_newer_root_that_does_not_read
-    make quickboot64-test fsbench64-test fstools64-test power64-test tfscrypt64-test
+    cd fileserver && cargo test kept_key
+    make quickboot64-test fsbench64-test fstools64-test power64-test tfscrypt64-test crypt-restart64-test
 
 With big-usb-fault-1 merged (its tools):
 
@@ -181,9 +209,15 @@ With big-usb-fault-1 merged (its tools):
 It says `1 of 1 runs recovered`, with fsck's `fell back: slot B (generation N-1) taken, not slot A (generation N): its root's first block: ...` in the verdict. The ack timing varies, so a seed may land differently. `FAULTS_RUNS=8` from seed 60 gave 8 of 8 here.
 
 - Reviewed: the whole diff re-read as a reviewer.
-  - Error paths: the device is always handed back on a failed slot (`mount_slot` returns it). The first error is kept for a refusal. Device errors and `Locked` never fall back.
+  - Error paths: the device is always handed back on a failed slot (`mount_slot` returns it). The first error is kept for a refusal. Device errors and `Locked` never fall back - in the mount, and (after the review) in fsck and its repair.
   - Writes: the mount writes nothing. A whole-slot test compares every block, and the refusal test runs with `writes_left = 0`. One exception: a volume with copies mends a bad metadata block from its copy as it reads it (j116-mend-1), with the same bytes its pointer says, as before.
   - The test-only walk restores the map state it replaced.
   - Encrypted volumes: a seal that does not hold is a checksum (`sealed_error`), so they fall back the same way. The flipped-bit test in tests/sealed.rs exercises it.
   - No debug output left.
   - Found: the redundant validity check (mutant 14), taken out. The words claimed "what slot X's commit changed is lost" also when the slot passed over is the older one; now said only for a newer one.
+- Reviewed (review fixes): the second diff re-read as a reviewer.
+  - `Watched` only forwards reads; its writes are refused, but `mount_needs` never writes (the walker and `read_map` only read).
+  - The first unread error is kept; a later `SEAL_FAILED` read does not hide it, and a `Damaged` result means no read failed except seals.
+  - `mount_newest` hands back the device on every refusal, and loads quotas only after the slot check (no write: `load_quotas` reads).
+  - fs: on a refused kept-key mount the region is recovered from the cache (`into_device().into_inner()`), the key forgotten, and the locked loop entered as for a key that does not open.
+  - `read_piece`'s `unreadable` counter is gone: any unread copy now gives the disk's error when none opens.

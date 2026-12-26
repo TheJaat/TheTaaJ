@@ -1676,6 +1676,33 @@ impl<D: BlockDevice> Volume<D> {
         Ok(volume)
     }
 
+    /// `mount` with no falling back (taajfs-fallback-1): the newest
+    /// valid slot, or nothing. For a volume opened with a key kept from
+    /// an earlier open (k109key-1, `seal::Sealed::try_open_user_with_key`),
+    /// which promises never to open an older state than the newest: a
+    /// newest slot that does not mount - or a pick older than the newest
+    /// valid superblock - is refused, the device handed back, and only a
+    /// password's open (`mount`, which may fall back) decides. Nothing is
+    /// written either way.
+    pub fn mount_newest(device: D) -> core::result::Result<Volume<D>, (D, Error)> {
+        let mut volume = match Self::mount_slot(device, None) {
+            Ok(volume) => volume,
+            Err((device, error, _)) => return Err((device, error)),
+        };
+        let other = if volume.slot == SUPER_A { SUPER_B } else { SUPER_A };
+        let mut block = empty_block();
+        let newer = volume.device.read_block(other, &mut block).is_ok()
+            && Superblock::block_is_valid(&block)
+            && Superblock::parse(&block).generation > volume.sb.generation;
+        if newer {
+            return Err((volume.into_device(), Error::Corrupt(String::from("the newest superblock's commit did not land whole: an older state, not taken without a password"))));
+        }
+        match volume.load_quotas() {
+            Ok(()) => Ok(volume),
+            Err(error) => Err((volume.into_device(), error)),
+        }
+    }
+
     /// Why this mount took the older slot (taajfs-fallback-1), in
     /// words for a console: the slot taken, the one passed over and
     /// what of it does not read. None: the slot a mount takes first.
@@ -2209,7 +2236,11 @@ impl<D: BlockDevice> Volume<D> {
         let primary = match primary {
             Err(Error::Checksum(_)) if check != 0 => match self.device.read_medium(number, block) {
                 Ok(()) if block_check(block) == check => Ok(()),
-                _ => Err(Error::Checksum(number)),
+                Ok(()) => Err(Error::Checksum(number)),
+                // The medium not read again: the device's error, not a
+                // checksum - a mount passes a slot over for damage only
+                // (taajfs-fallback-1).
+                Err(error) => Err(sealed_error(number, error)),
             },
             result => result,
         };
@@ -19207,6 +19238,36 @@ mod tests {
         assert_eq!(report.slots[report.live].number, newer);
     }
 
+    /// `mount_newest` (a key kept, k109key-1): the newest slot or
+    /// nothing - not the older one, whether the newer's root does not
+    /// read or its record does not hold (which `live_slot` alone would
+    /// pass over); the device back, nothing written. The newest whole:
+    /// taken.
+    #[test]
+    fn mount_newest_takes_the_newest_or_nothing() {
+        let (device, newer, sb) = two_slots(false);
+        let mut root_bad = MemDevice { blocks: device.blocks.clone(), writes_left: Some(0) };
+        root_bad.blocks[sb.root_dir as usize][64] ^= 0x20;
+        let Err((back, Error::Checksum(n))) = Volume::mount_newest(root_bad) else { panic!("the root bad: mounted, or another error") };
+        assert_eq!(n, sb.root_dir);
+        assert!(Volume::mount(MemDevice { blocks: back.blocks, writes_left: None }).unwrap().fallen_back().is_some(), "mount falls back where mount_newest refuses");
+        // A record that does not hold.
+        let base = recording_base(TOTAL);
+        let mut v = Volume::mount(MemDevice { blocks: base, writes_left: None }).unwrap();
+        v.put("second", b"2").unwrap();
+        v.put("third", b"3").unwrap();
+        let record = v.superblock().record().unwrap().0;
+        let mut cut = v.into_device();
+        let (victim, _) = CommitRecord::parse(&cut.blocks[record as usize]).unwrap().blocks[0];
+        cut.blocks[victim as usize][100] ^= 1;
+        cut.writes_left = Some(0);
+        let Err((_, error)) = Volume::mount_newest(cut) else { panic!("an older state taken without a password") };
+        assert!(error.to_string().contains("an older state"), "{error}");
+        // Whole: the newest.
+        let v = Volume::mount_newest(device).ok().expect("the newest whole");
+        assert_eq!((v.slot, v.fallen_back()), (newer, None));
+    }
+
     /// Both slots' roots not what was written: a clean refusal - the
     /// newer slot's error, as before - and nothing written.
     #[test]
@@ -19246,14 +19307,80 @@ mod tests {
 
     /// A device error reading the newer root is not a checksum: no
     /// fallback (a disk gone for a moment must not roll the volume back,
-    /// as the next commit would make for good).
+    /// as the next commit would make for good) - from the mount, fsck or
+    /// its repair. Nor a user's key not loaded (`Locked`). A seal that
+    /// does not hold is damage, as a checksum is: the older slot.
     #[test]
-    fn a_device_error_does_not_fall_back() {
-        struct Failing(MemDevice, u32);
+    fn a_device_error_or_a_locked_block_does_not_fall_back() {
+        struct Failing(MemDevice, u32, &'static str);
         impl BlockDevice for Failing {
             fn read_block(&mut self, number: u32, buffer: &mut Block) -> core::result::Result<(), DeviceError> {
                 if number == self.1 {
-                    return Err(DeviceError::new("the disk did not answer"));
+                    return Err(DeviceError::new(self.2));
+                }
+                self.0.read_block(number, buffer)
+            }
+            fn write_block(&mut self, number: u32, buffer: &Block) -> core::result::Result<(), DeviceError> {
+                self.0.write_block(number, buffer)
+            }
+            fn flush(&mut self) -> core::result::Result<(), DeviceError> {
+                self.0.flush()
+            }
+        }
+        let (device, newer, sb) = two_slots(false);
+        for (what, words) in [("a device error", "the disk did not answer"), ("a key not loaded", crate::seal::KEY_ABSENT)] {
+            let failing = || Failing(MemDevice { blocks: device.blocks.clone(), writes_left: None }, sb.root_dir, words);
+            match Volume::mount(failing()) {
+                Err(Error::Device(_)) if what == "a device error" => {}
+                Err(Error::Locked) if what == "a key not loaded" => {}
+                Err(other) => panic!("{what}: another error: {other}"),
+                Ok(v) => panic!("{what}: mounted slot {} ({:?})", v.slot, v.fallen_back()),
+            }
+            // fsck agrees: the newer slot is live, no fallback said.
+            let mut f = failing();
+            let (slots, live, said) = crate::check::slots_why(&mut f).unwrap();
+            assert_eq!((slots[live].number, said), (newer, None), "{what}");
+            assert!(matches!(crate::check::mount_needs(&mut f, &sb), Err(crate::check::Need::Unread(_))), "{what}");
+            let report = crate::check::check(&mut f).unwrap();
+            assert!(report.fallen_back.is_none() && report.fallback.is_none(), "{what}");
+            // Its repair takes nothing from the older slot: the newer
+            // superblock is still there, the device back, the newer file
+            // read once the device answers again.
+            let back = match crate::check::repair(failing()) {
+                Ok((back, done, _)) => {
+                    assert!(done.iter().all(|line| !line.contains("is the volume's now")), "{what}: {done:?}");
+                    back
+                }
+                Err((back, _)) => back,
+            };
+            let mut v = Volume::mount(back.0).unwrap();
+            assert_eq!((v.slot, v.sb.generation), (newer, sb.generation), "{what}: the repair took the older slot");
+            assert_eq!(contents(&mut v, "third"), third());
+        }
+        // A seal that does not hold: damage - the older slot, both ways.
+        let failing = || Failing(MemDevice { blocks: device.blocks.clone(), writes_left: None }, sb.root_dir, crate::seal::SEAL_FAILED);
+        let v = Volume::mount(failing()).unwrap();
+        assert!(v.slot != newer && v.fallen_back().is_some());
+        let (slots, live, said) = crate::check::slots_why(&mut failing()).unwrap();
+        assert!(slots[live].number != newer && said.is_some());
+    }
+
+    /// The newer root read with wrong bytes, then not read at all when
+    /// read again from the medium (a cache's copy bad, the disk gone): the
+    /// device's error, not a checksum - no fallback for it.
+    #[test]
+    fn a_reread_the_device_refuses_is_its_error_not_a_checksum() {
+        struct Flaky(MemDevice, u32, u32);
+        impl BlockDevice for Flaky {
+            fn read_block(&mut self, number: u32, buffer: &mut Block) -> core::result::Result<(), DeviceError> {
+                if number == self.1 {
+                    self.2 += 1;
+                    if self.2 > 1 {
+                        return Err(DeviceError::new("the disk went away"));
+                    }
+                    self.0.read_block(number, buffer)?;
+                    buffer[64] ^= 0x20;
+                    return Ok(());
                 }
                 self.0.read_block(number, buffer)
             }
@@ -19265,8 +19392,8 @@ mod tests {
             }
         }
         let (device, _, sb) = two_slots(false);
-        match Volume::mount(Failing(device, sb.root_dir)) {
-            Err(Error::Device(_)) => {}
+        match Volume::mount(Flaky(device, sb.root_dir, 0)) {
+            Err(Error::Device(error)) => assert!(error.to_string().contains("went away"), "{error}"),
             Err(other) => panic!("another error: {other}"),
             Ok(v) => panic!("mounted slot {} ({:?})", v.slot, v.fallen_back()),
         }
