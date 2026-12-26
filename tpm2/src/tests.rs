@@ -467,6 +467,40 @@ fn a_copy_from_before_the_counter_or_an_epoch_it_passed_is_ended() {
 }
 
 #[test]
+fn a_copy_staged_for_an_epoch_whose_increment_failed_never_unseals_after_the_next_seal() {
+    // Fourth review: a seal stages a copy for E+1, its increment fails,
+    // the staged file is dropped - but a snapshot kept it. Sealing for
+    // E+1 again (the third commit) and incrementing once would let the
+    // kept copy unseal again; keyd's next seal is for a value above every
+    // epoch sealed for (keyring::seal_epoch: E+2 here) and the counter is
+    // incremented to it - the kept copy is ended.
+    let Some(first) = swtpm("epoch-reuse") else { return };
+    let mut tpm = first.tpm();
+    tpm.startup().unwrap();
+    let secret = b"the master's wrapping key".to_vec();
+    let e = tpm.epoch_make().unwrap();
+    let kept = tpm.seal(&secret, &PCRS, Some(e + 1)).unwrap();
+    // The increment failed: nothing moved; the copy for E+1 was dropped
+    // but kept aside. The next seal, for E+2, then two increments.
+    let next = tpm.seal(&secret, &PCRS, Some(e + 2)).unwrap();
+    tpm.epoch_bump().unwrap();
+    assert_eq!(tpm.epoch_bump().unwrap(), e + 2);
+    assert_eq!(tpm.unseal(&next).unwrap(), secret);
+    assert!(matches!(tpm.unseal(&kept), Err(Error::Tpm(_))), "the copy kept aside, for E+1, no longer unseals");
+    assert!(kept.ended_by(Some(e + 2)));
+    // The third commit's way, for contrast: sealed for E+1 again and one
+    // increment - the copy kept aside unseals.
+    let Some(other) = swtpm("epoch-reuse-before") else { return };
+    let mut tpm = other.tpm();
+    tpm.startup().unwrap();
+    let e = tpm.epoch_make().unwrap();
+    let kept = tpm.seal(&secret, &PCRS, Some(e + 1)).unwrap();
+    let _again = tpm.seal(&secret, &PCRS, Some(e + 1)).unwrap();
+    tpm.epoch_bump().unwrap();
+    assert_eq!(tpm.unseal(&kept).unwrap(), secret, "reusing the epoch lets the kept copy unseal");
+}
+
+#[test]
 fn a_counter_at_keyds_index_with_a_password_is_told_as_someone_elses() {
     // Third review: someone defines keyd's exact public area with a
     // non-empty authorization - NV_ReadPublic cannot tell (the password is

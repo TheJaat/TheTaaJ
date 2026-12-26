@@ -1208,28 +1208,73 @@ impl Keyd {
         }
     }
 
-    /// Copies staged by a seal cut off (third review): put in place if the
-    /// TPM's counter is at their epoch - the seal's increment happened -
-    /// and removed otherwise (it did not: the copies in place still
-    /// unseal; or it passed them). A staged file that does not parse goes
-    /// too. Locked too: only files are moved.
+    /// The counter incremented until it is at `target` (fourth review: a
+    /// seal after a failed one owes more than one increment): its value
+    /// then, which is `target` unless something else moved it too. At
+    /// most INCREMENTS_MAX increments.
+    fn move_to(tpm: &mut Tpm<Service>, target: u64) -> Result<u64, tpm2::Error> {
+        let mut moved = Self::bump(tpm)?;
+        for _ in 1..keyring::INCREMENTS_MAX {
+            if moved >= target {
+                break;
+            }
+            moved = Self::bump(tpm)?;
+        }
+        Ok(moved)
+    }
+
+    /// Copies staged by a seal cut off (third and fourth reviews): put in
+    /// place if the TPM's counter is at their epoch - the seal's increment
+    /// happened; rolled forward - the counter incremented to their epoch,
+    /// then put in place - if it is below it and every staged file is
+    /// whole, as the seal meant; removed otherwise (the counter passed
+    /// them or is gone, or a file is not whole). An increment that fails
+    /// here leaves them staged for the next start: the copies in place
+    /// still unseal meanwhile. Locked too: only files and the counter are
+    /// moved.
     fn resolve_staged(&mut self) -> Result<(), TpmFailed> {
-        let staged = match self.ring.tpm_staged(&mut self.disk) {
-            Ok(None) => return Ok(()),
-            Ok(Some(staged)) => tpm2::Sealed::from_bytes(&staged.sealed).ok().and_then(|sealed| sealed.epoch),
-            Err(Error::Damaged) => None,
+        let (staged, whole) = match self.ring.staged_copies(&mut self.disk) {
+            Ok((None, None)) => return Ok(()),
+            Ok((first, next)) => {
+                let epoch = |copy: &Option<keyring::TpmCopy>| copy.as_ref().map(|copy| tpm2::Sealed::from_bytes(&copy.sealed).ok().and_then(|sealed| sealed.epoch));
+                let (first, next) = (epoch(&first), epoch(&next));
+                // The first copy's epoch (the next is staged only with it).
+                let staged = first.flatten();
+                // The first there, and every one there for the same epoch.
+                let whole = first.is_some() && [first, next].iter().all(|epoch| epoch.is_none_or(|epoch| epoch.is_some() && epoch == staged));
+                (staged, whole)
+            }
+            Err(Error::Damaged) => (None, false),
             Err(error) => return Err(TpmFailed::Ring(error)),
         };
-        let counter = match staged {
-            Some(_) => self.tpm()?.epoch().map_err(TpmFailed::of)?,
+        let mut tpm = match staged {
+            Some(_) => Some(self.tpm()?),
             None => None,
         };
-        if staged.is_some() && staged == counter {
-            self.ring.promote_staged(&mut self.disk).map_err(TpmFailed::Ring)?;
-            println!("[keyd] the copies a cut-off seal staged put in place: the TPM's counter had moved to them");
-        } else {
-            self.ring.drop_staged(&mut self.disk).map_err(TpmFailed::Ring)?;
-            println!("[keyd] the copies a cut-off seal staged removed: the TPM's counter never moved to them");
+        let counter = match tpm.as_mut() {
+            Some(tpm) => tpm.epoch().map_err(TpmFailed::of)?,
+            None => None,
+        };
+        match keyring::staged_fate(staged, counter, whole) {
+            keyring::StagedFate::Promote => {
+                self.ring.promote_staged(&mut self.disk).map_err(TpmFailed::Ring)?;
+                println!("[keyd] the copies a cut-off seal staged put in place: the TPM's counter had moved to them");
+            }
+            keyring::StagedFate::RollForward(_) => match tpm.as_mut().map(|tpm| Self::move_to(tpm, staged.unwrap_or(0))).unwrap_or(Err(tpm2::Error::Argument("no TPM"))) {
+                Ok(moved) if Some(moved) == staged => {
+                    self.ring.promote_staged(&mut self.disk).map_err(TpmFailed::Ring)?;
+                    println!("[keyd] the copies a cut-off seal staged put in place: the TPM's counter moved to them now");
+                }
+                Ok(moved) => {
+                    self.ring.drop_staged(&mut self.disk).map_err(TpmFailed::Ring)?;
+                    println!("[keyd] the copies a cut-off seal staged removed: the TPM's counter went to {moved}, past them");
+                }
+                Err(error) => println!("[keyd] the copies a cut-off seal staged kept for the next start: the TPM's counter could not be moved to them ({})", error.describe()),
+            },
+            keyring::StagedFate::Drop => {
+                self.ring.drop_staged(&mut self.disk).map_err(TpmFailed::Ring)?;
+                println!("[keyd] the copies a cut-off seal staged removed: the TPM's counter passed them or is gone, or they are not whole");
+            }
         }
         Ok(())
     }
@@ -1405,7 +1450,11 @@ impl Keyd {
                 error.describe()
             )),
         })?;
-        let new = epoch.checked_add(1).ok_or(TpmFailed::Unasked(String::from("the TPM's counter is at its end: nothing sealed")))?;
+        // Above every epoch a copy was ever sealed for (fourth review): a
+        // seal whose increment failed dropped its staged copies, and a
+        // copy of them kept aside must not unseal again after this one.
+        let sealed_before = self.ring.checked_epochs::<Chosen>(&mut self.disk).map_err(TpmFailed::Ring)?.sealed;
+        let new = keyring::seal_epoch(epoch, sealed_before).ok_or(TpmFailed::Unasked(String::from("the TPM's counter is at its end: nothing sealed")))?;
         let key = keyring::make_for(Kind::Seal, &mut TaajRandom).map_err(TpmFailed::Ring)?;
         let sealed = tpm.seal_to(key.bytes(), &TPM_PCRS, &now, Some(new)).map_err(TpmFailed::of)?.to_bytes();
         let staged_next = match next {
@@ -1416,16 +1465,31 @@ impl Keyd {
             }
             None => None,
         };
+        // Recorded before the copies are written anywhere (a copy only
+        // sealed, never written, cannot be kept aside) - on the disk, each
+        // of the file service's commits being flushed before it answers.
+        match self.ring.record_sealed::<Chosen>(new, &mut self.disk, &mut TaajRandom) {
+            Ok(()) => {}
+            // A version 1 ring has no room: sealed as before it.
+            Err(Error::WrongKind) => println!("[keyd] the ring's file (version 1) cannot record the epoch sealed for: a new passphrase makes it version 3"),
+            Err(error) => return Err(TpmFailed::Ring(error)),
+        }
         self.ring
             .stage_tpm_copies::<Chosen>((&key, &sealed), staged_next.as_ref().map(|(key, sealed)| (key, sealed.as_slice())), &mut self.disk, &mut TaajRandom)
             .map_err(TpmFailed::Ring)?;
-        let moved = match Self::bump(&mut tpm) {
+        let moved = match Self::move_to(&mut tpm, new) {
             Ok(moved) => moved,
             Err(error) => {
-                // Not moved, or not known: told by the counter itself if
-                // it answers; else the start after decides (`resolve_staged`).
+                // Told by the counter itself if it answers (fourth
+                // review): at `new` it moved; below it - not moved, or
+                // part of the way - the staged copies stay, and the start
+                // after rolls them forward (`resolve_staged`), as it does
+                // when the counter cannot be read; gone or past it,
+                // something else has it, and they go. The next seal is
+                // for a value above them in any case (`record_sealed`).
                 match tpm.epoch() {
                     Ok(Some(now)) if now == new => now,
+                    Ok(Some(now)) if now < new => return Err(TpmFailed::of(error)),
                     Ok(_) => {
                         let _ = self.ring.drop_staged(&mut self.disk);
                         return Err(TpmFailed::of(error));
@@ -1646,27 +1710,28 @@ impl Keyd {
         self.drop_legacy();
     }
 
-    /// After an unlock, the first copy's new seal tried: copies sealed with
-    /// no epoch (an older keyd's) removed from the system volume (third
-    /// review) - such a copy, kept anywhere, unseals for whatever gives
-    /// its PCRs while the TPM has no counter of keyd's, and gives the
-    /// master key, which never changes. Copies kept elsewhere stay so: see
-    /// the journal's Not done.
+    /// After an unlock, the first copy's new seal tried: a copy for the
+    /// next start sealed with no epoch (an older keyd's) removed from the
+    /// system volume (third review) - such a copy, kept anywhere, unseals
+    /// for whatever gives its PCRs while the TPM has no counter of keyd's,
+    /// and gives the master key, which never changes - but only once the
+    /// first copy carries an epoch. The first copy is never removed here
+    /// (fourth review): one with no epoch goes by being sealed over - at
+    /// this unlock, or, after an unlock by the next copy, at KernelSettle
+    /// (removed, every later request found no TPM copy and every start
+    /// asked for the passphrase); until then both stay, so that a start
+    /// that falls back still unlocks. Copies kept elsewhere stay: see the
+    /// journal's Not done.
     fn drop_legacy(&mut self) {
         let legacy = |copy: Result<Option<keyring::TpmCopy>, Error>| match copy {
             Ok(Some(copy)) => tpm2::Sealed::from_bytes(&copy.sealed).is_ok_and(|sealed| sealed.epoch.is_none()),
             _ => false,
         };
-        if legacy(self.ring.tpm_next(&mut self.disk)) {
+        let first_has_epoch = matches!(self.ring.tpm_copy(&mut self.disk), Ok(Some(copy)) if tpm2::Sealed::from_bytes(&copy.sealed).is_ok_and(|sealed| sealed.epoch.is_some()));
+        if first_has_epoch && legacy(self.ring.tpm_next(&mut self.disk)) {
             match self.ring.forget_tpm_next(&mut self.disk) {
                 Ok(_) => println!("[keyd] the copy for the next start sealed with no epoch (an older keyd's) removed"),
                 Err(error) => println!("[keyd] the copy for the next start sealed with no epoch could not be removed: {}", error.describe()),
-            }
-        }
-        if legacy(self.ring.tpm_copy(&mut self.disk)) {
-            match self.ring.forget_tpm_copy(&mut self.disk) {
-                Ok(_) => println!("[keyd] the TPM's copy sealed with no epoch (an older keyd's) could not be sealed again: removed - `keyring tpm seal` seals a new one"),
-                Err(error) => println!("[keyd] the TPM's copy sealed with no epoch could not be removed: {}", error.describe()),
             }
         }
     }
@@ -2275,8 +2340,11 @@ fn main() -> i64 {
     // waited for - with no TPM nothing ever answers - and the copy
     // unsealed when it comes. Asked if there is a copy, or the disk cannot
     // be read yet to tell.
-    let probe = match (keyd.tpm, keyd.disk.read(keyring::TPM_FILE)) {
-        (Some(tpm), Ok(Some(_)) | Err(_)) => taaj::channel_create().ok().and_then(|(answer, theirs)| {
+    // Copies a cut-off seal staged count too (fourth review): a first seal
+    // cut off after its increment has no TPM_FILE yet.
+    let copies = [keyring::TPM_FILE, keyring::TPM_STAGED_FILE, keyring::TPM_NEXT_STAGED_FILE].iter().try_fold(false, |any, file| keyd.disk.read(file).map(|there| any || there.is_some()));
+    let probe = match (keyd.tpm, copies) {
+        (Some(tpm), Ok(true) | Err(_)) => taaj::channel_create().ok().and_then(|(answer, theirs)| {
             if taaj::send(tpm, &TPM_PROBE_COMMAND, &[theirs]).is_ok() {
                 keyd.bind(answer, TPM_PROBE);
                 // j102-kernel-1: until it is answered, requests that act

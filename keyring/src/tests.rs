@@ -1524,15 +1524,15 @@ fn the_rings_file_records_the_tpms_epoch_under_its_check() {
     // the check no longer opens, the copy is refused.
     let good = disk.files[RING_FILE].clone();
     let mut lowered = good.clone();
-    let at = lowered.len() - 8;
-    lowered[at..].copy_from_slice(&0u64.to_be_bytes());
+    let at = lowered.len() - 16;
+    lowered[at..at + 8].copy_from_slice(&0u64.to_be_bytes());
     disk.files.insert(RING_FILE.to_string(), lowered);
     assert_eq!(Ring::new().recorded_epoch(&mut disk), Ok(0));
     assert_eq!(Ring::new().unlock_by_tpm::<Ours>(&key(0x41), &copy, &mut disk), Err(Error::Forged));
     // Raised in the file, then a new passphrase: what the check does not
     // cover is not believed - 0 is written, not the changed value.
     let mut raised = good.clone();
-    raised[at..].copy_from_slice(&99u64.to_be_bytes());
+    raised[at..at + 8].copy_from_slice(&99u64.to_be_bytes());
     disk.files.insert(RING_FILE.to_string(), raised);
     ring.rewrap::<Ours>(b"pass", &mut disk, &mut random).unwrap();
     assert_eq!(ring.recorded_epoch(&mut disk), Ok(0));
@@ -1644,4 +1644,113 @@ fn staged_copies_take_the_old_ones_place_only_when_promoted() {
     assert_eq!(user.tpm_staged(&mut disk), Ok(None));
     assert_eq!(user.promote_staged(&mut disk), Err(Error::WrongKind));
     assert_eq!(user.drop_staged(&mut disk), Err(Error::WrongKind));
+}
+
+/// The highest epoch sealed for (fourth review): recorded under the
+/// ring's check beside the counter's, never lowered - not by a lower
+/// value, nor by recording where the counter moved - kept by a new
+/// passphrase, and a changed one makes the TPM's copy FORGED.
+#[test]
+fn the_highest_epoch_sealed_for_is_recorded_and_never_lowered() {
+    let mut disk = Disk::default();
+    let mut random = Counter(1401);
+    let mut ring = Ring::new();
+    ring.unlock::<Ours>(b"pass", &mut disk, &mut random).unwrap();
+    ring.keep_tpm_copy::<Ours>(&key(0x61), &[0x3C; 300], &mut disk, &mut random).unwrap();
+    let copy = ring.tpm_copy(&mut disk).unwrap().unwrap();
+    assert_eq!(ring.checked_epochs::<Ours>(&mut disk), Ok(Epochs::default()));
+    assert_eq!(Ring::new().record_sealed::<Ours>(5, &mut disk, &mut random), Err(Error::Locked));
+    ring.record_sealed::<Ours>(5, &mut disk, &mut random).unwrap();
+    assert_eq!(ring.checked_epochs::<Ours>(&mut disk), Ok(Epochs { moved: 0, sealed: 5 }));
+    ring.record_sealed::<Ours>(3, &mut disk, &mut random).unwrap();
+    assert_eq!(ring.checked_epochs::<Ours>(&mut disk).unwrap().sealed, 5, "never lowered");
+    // The counter moved to 4 (below 5: a seal for 5 failed before): 5 stays.
+    ring.record_epoch::<Ours>(4, &mut disk, &mut random).unwrap();
+    assert_eq!(ring.checked_epochs::<Ours>(&mut disk), Ok(Epochs { moved: 4, sealed: 5 }));
+    // Moved past it: the highest is at least where the counter is.
+    ring.record_epoch::<Ours>(7, &mut disk, &mut random).unwrap();
+    assert_eq!(ring.checked_epochs::<Ours>(&mut disk), Ok(Epochs { moved: 7, sealed: 7 }));
+    Ring::new().unlock_by_tpm::<Ours>(&key(0x61), &copy, &mut disk).unwrap();
+    ring.rewrap::<Ours>(b"new", &mut disk, &mut random).unwrap();
+    assert_eq!(ring.checked_epochs::<Ours>(&mut disk), Ok(Epochs { moved: 7, sealed: 7 }), "a new passphrase keeps both");
+    // Lowered in the file: the check does not open, the copy is FORGED,
+    // and keyd believes none (0: its seal then goes by the counter alone,
+    // which is at least as high).
+    let mut lowered = disk.files[RING_FILE].clone();
+    let at = lowered.len() - 8;
+    lowered[at..].copy_from_slice(&1u64.to_be_bytes());
+    disk.files.insert(RING_FILE.to_string(), lowered);
+    assert_eq!(Ring::new().unlock_by_tpm::<Ours>(&key(0x61), &copy, &mut disk), Err(Error::Forged));
+    assert_eq!(ring.checked_epochs::<Ours>(&mut disk), Ok(Epochs::default()));
+    // The passphrase unlock writes a new check: over no epochs, not the
+    // ones the old check did not cover (raised or lowered alike).
+    let mut again = Ring::new();
+    again.unlock::<Ours>(b"new", &mut disk, &mut random).unwrap();
+    assert_eq!(again.checked_epochs::<Ours>(&mut disk), Ok(Epochs::default()));
+    let mut raised = disk.files[RING_FILE].clone();
+    let at = raised.len() - 8;
+    raised[at..].copy_from_slice(&1000u64.to_be_bytes());
+    disk.files.insert(RING_FILE.to_string(), raised);
+    Ring::new().unlock::<Ours>(b"new", &mut disk, &mut random).unwrap();
+    assert_eq!(again.checked_epochs::<Ours>(&mut disk), Ok(Epochs::default()), "a raised one is not believed either");
+    // Recorded with the check not opening: what the unchecked file says
+    // is not carried over.
+    let mut changed = disk.files[RING_FILE].clone();
+    let at = changed.len() - 16;
+    changed[at..at + 8].copy_from_slice(&77u64.to_be_bytes());
+    disk.files.insert(RING_FILE.to_string(), changed);
+    ring.record_sealed::<Ours>(3, &mut disk, &mut random).unwrap();
+    assert_eq!(ring.checked_epochs::<Ours>(&mut disk), Ok(Epochs { moved: 0, sealed: 3 }));
+}
+
+/// The epoch a seal is for (fourth review): above the counter and every
+/// epoch sealed for; refused at the counter's end and past INCREMENTS_MAX
+/// owed increments.
+#[test]
+fn a_seal_is_for_an_epoch_above_every_one_sealed_for_before() {
+    assert_eq!(seal_epoch(0, 0), Some(1));
+    assert_eq!(seal_epoch(4, 0), Some(5));
+    assert_eq!(seal_epoch(4, 4), Some(5));
+    assert_eq!(seal_epoch(4, 5), Some(6), "a seal for 5 failed: 5 is never sealed for again");
+    assert_eq!(seal_epoch(7, 5), Some(8));
+    assert_eq!(seal_epoch(4, 4 + INCREMENTS_MAX - 1), Some(4 + INCREMENTS_MAX));
+    // Out of reach: another TPM's (cleared or replaced) - its counter's next.
+    assert_eq!(seal_epoch(4, 4 + INCREMENTS_MAX), Some(5));
+    assert_eq!(seal_epoch(4, u64::MAX), Some(5));
+    assert_eq!(seal_epoch(u64::MAX, 0), None);
+    assert_eq!(seal_epoch(u64::MAX - 1, u64::MAX), Some(u64::MAX));
+}
+
+/// What a start does with staged copies (fourth review): put in place at
+/// the counter's value, rolled forward below it when whole, dropped
+/// otherwise.
+#[test]
+fn staged_copies_are_promoted_rolled_forward_or_dropped() {
+    assert_eq!(staged_fate(Some(5), Some(5), true), StagedFate::Promote);
+    assert_eq!(staged_fate(Some(5), Some(5), false), StagedFate::Drop, "not whole: never keyd's, and DAMAGED in place");
+    assert_eq!(staged_fate(Some(5), Some(4), true), StagedFate::RollForward(1));
+    assert_eq!(staged_fate(Some(6), Some(4), true), StagedFate::RollForward(2));
+    assert_eq!(staged_fate(Some(5), Some(4), false), StagedFate::Drop, "not whole");
+    assert_eq!(staged_fate(Some(5), Some(6), true), StagedFate::Drop, "passed");
+    assert_eq!(staged_fate(Some(5), None, true), StagedFate::Drop, "the counter gone");
+    assert_eq!(staged_fate(None, Some(5), true), StagedFate::Drop);
+    assert_eq!(staged_fate(Some(4 + INCREMENTS_MAX), Some(4), true), StagedFate::RollForward(INCREMENTS_MAX));
+    assert_eq!(staged_fate(Some(5 + INCREMENTS_MAX), Some(4), true), StagedFate::Drop);
+}
+
+/// Both staged copies read (fourth review): each if there, DAMAGED for one
+/// keyd did not write, none for a user's ring.
+#[test]
+fn both_staged_copies_are_read() {
+    let mut disk = Disk::default();
+    let mut random = Counter(1501);
+    let mut ring = Ring::new();
+    ring.unlock::<Ours>(b"pass", &mut disk, &mut random).unwrap();
+    assert_eq!(ring.staged_copies(&mut disk), Ok((None, None)));
+    ring.stage_tpm_copies::<Ours>((&key(0x71), &[0x71; 300]), Some((&key(0x72), &[0x72; 300])), &mut disk, &mut random).unwrap();
+    let (first, next) = Ring::new().staged_copies(&mut disk).unwrap();
+    assert_eq!((first.unwrap().sealed, next.unwrap().sealed), (vec![0x71; 300], vec![0x72; 300]));
+    disk.files.insert(TPM_NEXT_STAGED_FILE.to_string(), vec![1, 2, 3]);
+    assert_eq!(ring.staged_copies(&mut disk), Err(Error::Damaged));
+    assert_eq!(Ring::of_user(1000).staged_copies(&mut disk), Ok((None, None)));
 }

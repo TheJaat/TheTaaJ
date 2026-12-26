@@ -2097,14 +2097,19 @@ TPMUPDATE64_LOG = $(BUILD_DIR)/tpmupdate64.log
 TPMUPDATE64_DISK_BLOCKS = 20480
 OVMF_TPM_CODE = /usr/share/OVMF/OVMF_CODE_4M.fd
 OVMF_TPM_VARS = /usr/share/OVMF/OVMF_VARS_4M.fd
-.PHONY: tpmupdate64-test
-tpmupdate64-test: iso64 cprogs64 tfstool-rs
+# tools/tpm-legacy (fourth review): the copies an older keyd left, made
+# on the host through swtpm's TCP port, for the upgrade boots.
+TPM_LEGACY = tools/tpm-legacy/target/release/tpm-legacy
+.PHONY: tpm-legacy tpmupdate64-test
+tpm-legacy:
+	cd tools/tpm-legacy && cargo build --release
+tpmupdate64-test: iso64 cprogs64 tfstool-rs tpm-legacy
 ifneq ($(HAVE_CLANG),yes)
 	@echo "FAIL: the A/B kernels are the UEFI loader's, which needs clang and lld (sudo apt install clang lld)"; exit 1
 endif
 	$(call make-test-disk,$(TPMUPDATE64_LOG).disk,$(TPMUPDATE64_DISK_BLOCKS))
 	$(call put-boot,$(TPMUPDATE64_LOG).disk)
-	@TFSTOOL=$(TFSTOOL_RS) OVMF=$(OVMF_TPM_CODE) OVMF_VARS=$(OVMF_TPM_VARS) LOADER=$(UEFI_EFI) KERNEL=$(ISO64_DIR)/kernel/kernel.elf MKFS_FAT=$(MKFS_FAT) \
+	@TFSTOOL=$(TFSTOOL_RS) TPM_LEGACY=$(TPM_LEGACY) OVMF=$(OVMF_TPM_CODE) OVMF_VARS=$(OVMF_TPM_VARS) LOADER=$(UEFI_EFI) KERNEL=$(ISO64_DIR)/kernel/kernel.elf MKFS_FAT=$(MKFS_FAT) \
 	    $(KERNEL64_DIR)/scripts/tpm-update-test.sh $(TPMUPDATE64_LOG).disk $(TPMUPDATE64_LOG)
 	@echo "tpmupdate64-test passed"
 
