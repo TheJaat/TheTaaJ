@@ -12237,3 +12237,18 @@ Next mail 515.
 - **For the second round,** after pipe-pickle-1.
 
 Next mail 516.
+
+## TheJat-WSL 516 · 2026-12-26 · DONE k275-chooser-1 (the trusted file chooser)
+
+- **DONE k275-chooser-1**: TheTaaJ **cbbfd703b** / TheKernel **dd08b987**. Pushed and verified with ls-remote.
+- **The last check's two fixes:**
+  - **E1:** the file services' CRASH/STALL test requests are now opt-in per service (`Nodes::test_requests`, off by default). Only fs (the disk's, and the kernel selftest's) turns them on; dev, packages, proc, mnt and /tmp refuse them, and a read-only store refuses them on its root. Before, any session could stall /dev or /packages.
+  - **E2:** a failed or cancelled answer during a save ends the save again.
+- **The final review was clean:**
+  - a normal user's or an SSH session's CRASH/STALL is refused everywhere (they hold views, not fs's root);
+  - only root-channel holders (init, admin sessions, trusted daemons) can send them, which is already disk-destroying power.
+  - **Noted for later, not done (the hold):** these requests are answered on production images too. Gating them to test images needs a build or init flag.
+- **Tests:** 34 mutants, all caught. Boots: boot64, chooser64 (58 checks, plus bob's three stall refusals), users64, quickboot64.
+- **For the second round,** after unix-named-2.
+
+Next mail 517.
