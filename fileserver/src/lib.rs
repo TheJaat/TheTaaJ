@@ -256,6 +256,13 @@ pub mod protocol {
         /// that answers in place takes it, anything else refuses it
         /// (BadRequest) and the client goes on asking here.
         pub const TWIN: u64 = 512;
+        /// With TWIN (unix-named-2's fourth review): the twin is for a
+        /// program's named sockets' requests (SOCK_BIND, SOCK_CONNECT),
+        /// which have no other channel to go on - the root's own would
+        /// count them against every root holder. Not a saving of time,
+        /// so not held to TWIN's three quarters of the open-files table:
+        /// refused Busy only where an open is, at OPEN_MAX. Not in ALL.
+        pub const SOCKETS: u64 = 1024;
     }
 
     /// A request's first byte with this bit set (j115-13): answer it on
@@ -648,7 +655,12 @@ pub mod protocol {
     pub const SOCK_TYPE_SEQPACKET: u64 = 5;
     /// The first byte of what a listener's port brings: a connection -
     /// then the connector's pid (u32 LE), and its end as the one handle.
-    pub const SOCK_CONNECTION: u8 = b'C';
+    /// No request of this protocol begins so (unix-named-2; 'C' was
+    /// WRITE's byte): 0xFF is HERE with LONG + 63, a number kept for
+    /// this and never to be a request's, and not a version 1 request
+    /// (`old_form`). A port that is really a channel to a file service
+    /// - a binder's trick - is sent no request it would serve.
+    pub const SOCK_CONNECTION: u8 = 0xFF;
     /// SOCK_CONNECTION's length.
     pub const SOCK_CONNECTION_BYTES: usize = 5;
 
@@ -1675,6 +1687,23 @@ pub trait Store {
     fn make_socket(&mut self, _path: &str, _mode: u16) -> Result<(), Status> {
         Err(Status::NotSupported)
     }
+    /// Which socket node `path` is (unix-named-2): a number that stays
+    /// the same for as long as that node is there - through renames,
+    /// and changes of its owner, mode and times - and that a node made
+    /// at that path later, or one a roll back, a clone or another
+    /// volume mounted there brings, does not have (each store says how
+    /// far that holds: DiskStore's own doc; RamStore's stamps are a
+    /// counter of the store's, never given twice while it is there). A listener's port is
+    /// kept with it, and a connect that finds another is refused. By
+    /// default the node's change stamp (`stamp`), which nothing changes
+    /// on a node that holds no bytes; a store that has no socket nodes:
+    /// NotSupported.
+    fn socket_identity(&mut self, path: &str) -> Result<u64, Status> {
+        match self.stat(path)? {
+            (Kind::Socket, _) => self.stamp(path),
+            _ => Err(Status::NotSupported),
+        }
+    }
     /// What the symbolic link at `path` points to. BadRequest if it is
     /// not one (EINVAL, as readlink says of a file).
     fn read_link(&mut self, _path: &str) -> Result<alloc::vec::Vec<u8>, Status> {
@@ -2270,6 +2299,19 @@ pub fn open_stream(store: &mut impl Store, access: Access, message: &[u8], reply
 
 /// `open_stream`, for a request already read, its name a path from the
 /// root.
+/// LINK, as both ways of serving it do (`answer_request`, and
+/// `Nodes::dispatch` for a channel's requests): a second name for
+/// `name`. A socket's node has one name (unix-named-2): its listener's
+/// port is kept by that name, and a second would reach the node without
+/// it - NotPermitted (EPERM, as link says where it may not), before any
+/// store is asked.
+pub(crate) fn link_node(store: &mut impl Store, name: &str, to: &str) -> Result<(), Status> {
+    if matches!(store.stat(name), Ok((Kind::Socket, _))) {
+        return Err(Status::NotPermitted);
+    }
+    store.link(name, to)
+}
+
 pub(crate) fn open_stream_request(store: &mut impl Store, access: Access, request: &Request, reply: &mut [u8; MESSAGE_MAX]) -> (usize, Option<Stream>) {
     let opened = (|| {
         let path = alloc::string::String::from(request.name);
@@ -2514,7 +2556,7 @@ pub(crate) fn answer_request(store: &mut impl Store, access: Access, request: &R
         }
         protocol::LINK => {
             let to = core::str::from_utf8(request.data).map_err(|_| Status::BadRequest)?;
-            store.link(name, to).map(|()| 0)
+            link_node(store, name, to).map(|()| 0)
         }
         // Attributes (J111) are of what a symbolic link points to: the
         // client follows it (J77), as for a READ.
@@ -2656,6 +2698,25 @@ mod idl_tests {
             ShmOpen = protocol::SHM_OPEN, ShmSize = protocol::SHM_SIZE, ShmUnlink = protocol::SHM_UNLINK,
             SockBind = protocol::SOCK_BIND, SockConnect = protocol::SOCK_CONNECT,
         );
+    }
+
+    #[test]
+    fn a_sockets_connection_is_no_request() {
+        // Every request's byte as the IDL writes them out (protocols'
+        // OPS: a request added later is in it), and FLOCK and LOCK,
+        // which it does not list; the tag is HERE with a byte the IDL
+        // reserves (RESERVED), which no request may be given.
+        let ops = protocols::files::OPS.iter().copied().chain([protocol::FLOCK, protocol::LOCK]);
+        let tag = protocol::SOCK_CONNECTION;
+        assert_eq!(tag & protocol::HERE, protocol::HERE);
+        assert!(protocols::files::RESERVED.contains(&(tag & !protocol::HERE)));
+        for op in ops {
+            assert_ne!(op, tag & !protocol::HERE, "op {op}");
+            assert_ne!(op, tag, "op {op}");
+        }
+        assert!(protocols::files::OPS.contains(&protocol::SOCK_CONNECT), "OPS is every request's");
+        assert!(!protocol::old_form(&[tag]) && !protocol::old_form(&[tag & !protocol::HERE]));
+        assert_ne!(tag, b'C', "WRITE's byte, as unix-named-1 had it");
     }
 
     #[test]

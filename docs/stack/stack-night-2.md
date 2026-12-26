@@ -85,3 +85,12 @@ SockBind 117 / SockConnect 118, TaajFS version 25).
     stack): a socket's name is not listed (`Kind::Socket => return`).
   - `cargo build --keep-going` of user: no other. kernel64 built, no
     warnings.
+
+### 4. unix-named-2 (301606db0; kernel and bootloader already in)
+
+- tools/idl/src/lib.rs (doc) and tests.rs: both - k218-wifi-2's
+  `secret` marker and unix-named-2's `reserved BYTE`, the stack's first.
+  idl's tests pass; `make idl` again; idl-check passed.
+- files.idl Open flag 1024 SOCKETS: no other open flag has 1024
+  (fileserver/src/lib.rs: VIEW 64, NOFOLLOW 128, HERE 256, TWIN 512,
+  SOCKETS 1024).

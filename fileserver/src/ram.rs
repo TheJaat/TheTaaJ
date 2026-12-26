@@ -208,8 +208,10 @@ impl Store for RamStore {
 
     fn stamp(&mut self, path: &str) -> Result<u64, Status> {
         match self.stat(path)? {
-            (Kind::Directory | Kind::Symlink | Kind::Socket, _) => Ok(0),
-            (Kind::File, _) => Ok(self.stamps.get(&key(path)).copied().unwrap_or(0)),
+            (Kind::Directory | Kind::Symlink, _) => Ok(0),
+            // A socket's is the one it was made with (unix-named-2): its
+            // identity (`Store::socket_identity`), never given twice.
+            (Kind::File | Kind::Socket, _) => Ok(self.stamps.get(&key(path)).copied().unwrap_or(0)),
         }
     }
 
@@ -219,8 +221,9 @@ impl Store for RamStore {
         Ok(())
     }
 
-    /// A socket's name (unix-named-1): counted as a file is. No mode is
-    /// kept here (none is for any node in memory): it says 0o755.
+    /// A socket's name (unix-named-1): counted as a file is, with a stamp
+    /// of its own (unix-named-2). No mode is kept here (none is for any
+    /// node in memory): it says 0o755.
     fn make_socket(&mut self, path: &str, _mode: u16) -> Result<(), Status> {
         let key = self.place(path)?;
         if names(path).next().is_none() || self.nodes.contains_key(&key) {
@@ -229,7 +232,8 @@ impl Store for RamStore {
         if self.nodes.len() == FILES_MAX {
             return Err(Status::Full);
         }
-        self.nodes.insert(key, Node::Socket);
+        self.nodes.insert(key.clone(), Node::Socket);
+        self.changed(key);
         Ok(())
     }
 

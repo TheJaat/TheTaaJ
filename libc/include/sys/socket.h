@@ -105,9 +105,13 @@ struct sockaddr_storage {
 #define SO_SNDTIMEO 21
 
 /* An AF_UNIX socket's peer (unix-named-1): getsockopt fills a struct
- * ucred. The pid is what the peer's library said - the kernel does not
- * say who sent a message, so it is a claim, never proof; uid and gid
- * are 0, as getuid says of every program. */
+ * ucred. SO_PEERCRED is never authority on TheTaaJ (unix-named-2): the
+ * pid is what the peer's library said - the kernel does not say who
+ * sent a message, so it is a claim, never proof - and uid and gid are
+ * 65534, nobody's, so that no program written for Linux takes a peer
+ * for root (uid 0) and trusts it. Decide nothing on them; a capability
+ * - the socket's path, which only a channel that may write it reaches -
+ * is what lets a peer in. */
 #define SO_PEERCRED 17
 struct ucred {
     pid_t pid;

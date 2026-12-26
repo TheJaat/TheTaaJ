@@ -3874,6 +3874,22 @@ impl<D: BlockDevice> Volume<D> {
         Ok((root, Some(quotas)))
     }
 
+    /// Whether `owner` may use `blocks` and `files` more (unix-named-2):
+    /// what `count_quotas` would say of a change that adds just that,
+    /// asked before the change, where a raise of the version must not
+    /// come first. Error::Quota if not.
+    fn quota_allows(&self, owner: u32, blocks: u64, files: u64) -> Result<()> {
+        if self.repairing || self.over_quota_allowed {
+            return Ok(());
+        }
+        let Some(quota) = self.quotas.as_ref().and_then(|quotas| quotas.get(&owner)) else { return Ok(()) };
+        let after = Quota { blocks: quota.blocks.saturating_add(blocks), files: quota.files.saturating_add(files), ..*quota };
+        if after.over() {
+            return Err(Error::Quota(owner));
+        }
+        Ok(())
+    }
+
     /// The tree at `root` with the quotas' file saying `quotas`.
     fn store_quotas(&mut self, root: Ptr, quotas: &BTreeMap<u32, Quota>) -> Result<Ptr> {
         let entry = self.write_whole(QUOTAS_FILE, &quotas_to_bytes(quotas))?;
@@ -6456,6 +6472,11 @@ impl<D: BlockDevice> Volume<D> {
         if entry.kind == TYPE_DIR {
             return Err(Error::IsDirectory);
         }
+        // A socket's node keeps its one name (unix-named-2): the file
+        // service keeps its listener by that name.
+        if entry.kind == TYPE_SOCKET {
+            return Err(Error::IsSocket);
+        }
         if self.find_name(&to_dirs, to_name)?.is_some() {
             return Err(Error::Exists);
         }
@@ -8484,14 +8505,35 @@ impl<D: BlockDevice> Volume<D> {
     /// under an entry of that kind, in one commit. The first one raises
     /// the volume to 25 (in commits of its own first, `raise_version`'s
     /// way); a volume that never has one stays as it was. A name taken -
-    /// by a socket too - is Exists: `bind` gives EADDRINUSE.
+    /// by a socket too - is Exists: `bind` gives EADDRINUSE. A node its
+    /// owner's quota has no room for is refused before the raise
+    /// (unix-named-2): a bind refused leaves the version as it was - for
+    /// a name taken, a missing directory, a quota. What can still fail
+    /// after the raise is the change itself - no room for its inode or
+    /// its directory's blocks (NoSpace), the device failing, the held
+    /// changes before it not committing - which leaves the volume at 25
+    /// with no socket, as every raise of TaajFS leaves its version when
+    /// the change it was for fails (`raise_version`'s way: its commits
+    /// first). This implementation reads such a volume as before; only
+    /// one that does not know 25 refuses it. Its stamp is one no other
+    /// socket's node of the volume has: held changes are committed
+    /// before it.
     pub fn make_socket(&mut self, path: &str, mode: u16) -> Result<()> {
         let (dirs, name) = split_leaf(path)?;
         if self.find(&dirs, name)?.is_some() {
             return Err(Error::Exists);
         }
+        // What its inode charges (`Inode::charge`): one block, one file,
+        // its owner Meta::new's.
+        self.quota_allows(Meta::new(mode).owner, 1, 1)?;
         self.allow_sockets()?;
         self.allow_name(name)?;
+        // Its stamp is its identity to the file service (unix-named-2):
+        // the changes held so far committed first, so it is in a commit
+        // no other socket's node was made in - its stamp (`next_stamp`)
+        // one no other socket of this volume has. (Generations only go
+        // up, roll backs too being commits; a u32's worth of commits.)
+        self.commit_held_first()?;
         self.change(|v| {
             let time = v.time_now();
             let meta = Meta { changed: time, ..Meta::new(mode & 0o7777) };
@@ -13023,26 +13065,33 @@ mod tests {
         assert!(matches!(v.truncate("run/s", 0), Err(Error::IsSocket)));
         assert!(matches!(v.touch("run/s"), Err(Error::IsSocket)));
         assert!(matches!(v.lookup("run/s/under"), Err(Error::NotDirectory)));
-        // Metadata, a rename, a second name and removal work on the node.
+        // Metadata, a rename and removal work on the node, and keep its
+        // stamp - the file service's identity for it (unix-named-2); a
+        // second name is refused: its listener is kept by its one name.
+        let made = v.lookup("run/s").unwrap();
+        let stamp = v.stamp(&made).unwrap();
         v.set_mode("run/s", 0o700).unwrap();
         v.set_owner("run/s", 5, 6).unwrap();
+        v.set_times("run/s", Some(11), Some(12)).unwrap();
         v.rename("run/s", "moved").unwrap();
-        v.link("moved", "run/again").unwrap();
+        assert!(matches!(v.link("moved", "run/again"), Err(Error::IsSocket)));
         let mut v = clean(v);
         let meta = v.metadata("moved").unwrap();
-        assert_eq!((meta.kind, meta.mode, meta.owner, meta.group, meta.links), (TYPE_SOCKET, 0o700, 5, 6, 2));
-        assert_eq!(v.lookup("run/again").unwrap().kind, TYPE_SOCKET);
+        assert_eq!((meta.kind, meta.mode, meta.owner, meta.group, meta.links), (TYPE_SOCKET, 0o700, 5, 6, 1));
+        let moved = v.lookup("moved").unwrap();
+        assert_eq!(v.stamp(&moved).unwrap(), stamp, "the stamp it was made with, still");
+        assert!(matches!(v.lookup("run/again"), Err(Error::NotFound)));
         v.put("over", b"a file").unwrap();
         v.rename("over", "t").unwrap();
         assert_eq!(read(&mut v, "t"), b"a file", "a file renamed onto a socket replaces it, as on Linux");
-        for path in ["moved", "run/again", "t"] {
+        for path in ["moved", "t"] {
             v.delete(path).unwrap();
         }
         let mut v = clean(v);
         assert_eq!(v.superblock().version, VERSION_SOCKETS, "raised for good");
         assert_eq!(read(&mut v, "run/file"), b"bytes");
-        // The raise wrote the free map again, the second name the inode
-        // table: what is left is those, never a socket's block.
+        // The raise wrote the free map again: what is left is that, never
+        // a socket's block.
         let report = crate::check::check(&mut v.into_device()).unwrap();
         assert!(report.problems.is_empty() && report.in_use > 0, "{:?}", report.problems);
     }
@@ -13075,6 +13124,60 @@ mod tests {
         let entry = v.lookup("s").unwrap();
         let inode = v.read_inode((entry.inode, entry.check)).unwrap();
         assert_eq!(inode.charge(0), (0, 1), "its inode alone");
+    }
+
+    #[test]
+    fn a_socket_its_owners_quota_refuses_leaves_the_version_as_it_was() {
+        let mut v = mapped();
+        v.put("f", b"x").unwrap();
+        // Owner 0 at its limit of files: the one it has.
+        v.set_quota(0, 0, 1).unwrap();
+        let before = v.superblock().version;
+        assert!(before < VERSION_SOCKETS);
+        assert!(matches!(v.make_socket("s", 0o700), Err(Error::Quota(0))));
+        assert_eq!(v.superblock().version, before, "refused before the raise");
+        // A name taken, a directory not there: refused before it too.
+        assert!(matches!(v.make_socket("f", 0o700), Err(Error::Exists)));
+        assert!(v.make_socket("none/s", 0o700).is_err());
+        assert_eq!(v.superblock().version, before, "a name taken, a directory missing");
+        let mut v = remount(v);
+        assert_eq!(v.superblock().version, before, "and on the disk");
+        assert!(matches!(v.lookup("s"), Err(Error::NotFound)));
+        // Room again: made, and raised.
+        v.set_quota(0, 0, 2).unwrap();
+        v.make_socket("s", 0o700).unwrap();
+        assert_eq!(v.superblock().version, VERSION_SOCKETS);
+    }
+
+    /// Sockets' nodes made in one held group (the file service's J71
+    /// groups, up to its GROUP_MAX requests) each have a stamp of their
+    /// own (unix-named-2's second review): the stamp is a node's identity
+    /// to the service, and two the same let a port bound for one be
+    /// taken for the other once a roll back or a rename put it at the
+    /// path. The held changes before a socket are committed first.
+    #[test]
+    fn sockets_made_in_one_held_group_each_have_a_stamp_of_their_own() {
+        let mut v = mapped();
+        v.make_socket("first", 0o700).unwrap();
+        v.hold();
+        v.make_socket("a", 0o700).unwrap();
+        v.put("f", b"between").unwrap();
+        v.make_socket("b", 0o700).unwrap();
+        v.make_socket("c", 0o700).unwrap();
+        v.commit_held().unwrap();
+        let mut stamps: Vec<u64> = ["first", "a", "b", "c"].iter().map(|name| {
+            let file = v.lookup(name).unwrap();
+            v.stamp(&file).unwrap()
+        }).collect();
+        let kept = stamps.clone();
+        stamps.sort_unstable();
+        stamps.dedup();
+        assert_eq!(stamps.len(), 4, "{kept:?}");
+        // What the group held is all there, after a remount too.
+        let mut v = remount(v);
+        for name in ["first", "a", "b", "c", "f"] {
+            v.lookup(name).unwrap();
+        }
     }
 
     #[test]

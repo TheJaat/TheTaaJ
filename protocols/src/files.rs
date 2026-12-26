@@ -62,6 +62,11 @@ pub const OP_SHM_UNLINK: u8 = 116;
 pub const OP_SOCK_BIND: u8 = 117;
 pub const OP_SOCK_CONNECT: u8 = 118;
 
+/// No request's first byte. A listener's connection message (SockConnect) begins with 255: HERE with this byte, which no request is given.
+pub const RESERVED: &[u8] = &[127];
+/// Every request's first byte.
+pub const OPS: &[u8] = &[0, 65, 66, 67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95, 96, 97, 98, 99, 100, 101, 102, 103, 104, 105, 106, 107, 108, 109, 110, 111, 113, 114, 115, 116, 117, 118];
+
 /// The client's version of the protocol; the service answers with its own (a reply of a byte, 0, and its version as a u16), or closes the answer if it serves none older.
 ///
 /// Its handles, in order: answer.
@@ -648,7 +653,7 @@ impl<'a> WriteFrom<'a> {
     }
 }
 
-/// What `name` names, as a channel of its own (`node`): `number` is open's flags. A Described of it. Flag 128 (NOFOLLOW, version 3): a symbolic link as the last name is refused IsLink (30), in this request, not followed; links on the way are. Flag 256 (HERE, j115-13): the client will ask requests on `node` answered in place; a service that cannot refuses the Open BadRequest, having done nothing, as one from before does - asked again without it. Flag 512 (TWIN, j115-13), with the name "" and only HERE besides: a second channel to the directory the request came on, the same in path, rights and view - a client's private root for its path requests in place; refused BadRequest where not served so, Busy past three quarters of the open-files table.
+/// What `name` names, as a channel of its own (`node`): `number` is open's flags. A Described of it. Flag 128 (NOFOLLOW, version 3): a symbolic link as the last name is refused IsLink (30), in this request, not followed; links on the way are. Flag 256 (HERE, j115-13): the client will ask requests on `node` answered in place; a service that cannot refuses the Open BadRequest, having done nothing, as one from before does - asked again without it. Flag 512 (TWIN, j115-13), with the name "" and only HERE besides: a second channel to the directory the request came on, the same in path, rights and view - a client's private root for its path requests in place; refused BadRequest where not served so, Busy past three quarters of the open-files table. Flag 1024 (SOCKETS, unix-named-2), with TWIN: a twin for the client's named sockets' requests, which go on no other channel: Busy only with the open-files table full.
 ///
 /// Its handles, in order: answer, node.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1980,7 +1985,7 @@ impl<'a> ShmUnlink<'a> {
     }
 }
 
-/// A named AF_UNIX socket's name made (unix-named-1, POSIX bind on a path): `name` becomes a socket node - kind 3 in a Described and a listing, holding nothing - where the channel may make a file, as Open with CREATE would (ReadOnly, NotFound; Exists for any name there, socket or not: C's EADDRINUSE). `number` the socket's type, 1 SOCK_STREAM or 5 SOCK_SEQPACKET; `data` its mode (u32 LE) and the binder's pid (u32 LE). After the answer channel, `port`: an end of a channel whose other end the binder keeps - the listener's port, which the service keeps in memory only, for as long as the node is there (a Remove lets go of it; a Rename moves it) and the binder holds its end, and to which it sends nothing but SockConnect's connections. NotSupported where the store has no socket nodes; Full past the service's table of ports.
+/// A named AF_UNIX socket's name made (unix-named-1, POSIX bind on a path): `name` becomes a socket node - kind 3 in a Described and a listing, holding nothing - where the channel may make a file, as Open with CREATE would (ReadOnly, NotFound; Exists for any name there, socket or not: C's EADDRINUSE). `number` the socket's type, 1 SOCK_STREAM or 5 SOCK_SEQPACKET; `data` its mode (u32 LE) and the binder's pid (u32 LE). After the answer channel, `port`: an end of a channel whose other end the binder keeps - the listener's port, which the service keeps in memory only, for as long as the node is there (a Remove lets go of it; a Rename moves it) and the binder holds its end, and to which it sends nothing but SockConnect's connections. NotSupported where the store has no socket nodes; Full past the service's table of ports, or past 32 ports of one client - the channel the bind came on and every channel opened from it: a session's view and /tmp, shared by all its programs; a program's private root (a program given a root sends its binds there, each its own client); the root's own, shared by every program that sends one there - asked before the node is made, so a refused bind makes nothing; BadRequest for a port that is not a channel's end with SEND and RECEIVE. A socket's node has one name: Link of it is NotPermitted.
 ///
 /// Its handles, in order: answer, port.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2017,7 +2022,7 @@ impl<'a> SockBind<'a> {
     }
 }
 
-/// A connection to the named socket `name` (unix-named-1, POSIX connect on a path): the channel must reach the node and may write it, as opening it to write would need (NotFound, ReadOnly: C's ENOENT, EACCES). `number` the type, as SockBind's; `data` the connector's pid (u32 LE). After the answer channel, `connection`: the connector's end of a channel it made, which the service sends on to the listener's port - one message, the byte 67 ('C') and the connector's pid (u32 LE), and the end as its one handle - and keeps nothing of. Answered Ok and the listener's pid (u32 LE). Refused (31, ECONNREFUSED) for a node that is no socket, or whose listener is gone or was bound before the service started; WrongType (32, EPROTOTYPE) for a listener of another type; WouldBlock if the port's queue is full. A pid is what the program's library said, never proof.
+/// A connection to the named socket `name` (unix-named-1, POSIX connect on a path): the channel must reach the node and may write it, as opening it to write would need (NotFound, ReadOnly: C's ENOENT, EACCES). `number` the type, as SockBind's; `data` the connector's pid (u32 LE). After the answer channel, `connection`: the connector's end of a channel it made, which the service sends on to the listener's port - one message, the byte 255 (no request's: HERE with 127, reserved below) and the connector's pid (u32 LE), and the end as its one handle - and keeps nothing of. Answered Ok and the listener's pid (u32 LE). Refused (31, ECONNREFUSED) for a node that is no socket, or whose listener is gone, or whose port was bound for another node than the one at the name now (a roll back, a clone or a mount brought it), or for an end the kernel would not move; WrongType (32, EPROTOTYPE) for a listener of another type; WouldBlock if the port's queue is full or the kernel has no room for now; BadRequest for a connection that is not a channel's end. A pid is what the program's library said, never proof.
 ///
 /// Its handles, in order: answer, connection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -51,6 +51,7 @@
 use alloc::format;
 use alloc::string::String;
 use alloc::sync::Arc;
+use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 
 use crate::protocol::{self, open, Kind, Request, Status, MESSAGE_MAX};
@@ -127,6 +128,14 @@ pub const ROOT: NodeId = 0;
 /// Its channel for reading only: the root, open to read.
 pub const ROOT_READ_ONLY: NodeId = 1;
 
+/// A bit of a client's number (`Node::client`): a twin of a root's -
+/// a program's own channel made from a root it holds (unix-named-2's
+/// third review). With the roots' own clients they are counted together
+/// as well as each alone (`sockets::from_root`, `ROOT_POOL_MAX`): a root
+/// holder may make as many of them as it likes, the service being unable
+/// to tell its holders apart. Kept through a restart with the number.
+pub const ROOT_POOL: u64 = 1 << 63;
+
 /// One open file or directory.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Node {
@@ -149,6 +158,15 @@ pub struct Node {
     /// Kept by every node opened from it - a channel's rights only
     /// narrow.
     pub view: Option<Arc<View>>,
+    /// Whose channel this is, as far as the service can tell
+    /// (unix-named-2): a node opened on one of the root's two channels
+    /// starts a client of its own - a session's view, its directory in
+    /// /tmp, a program's private root - and every node opened from it,
+    /// and its twins, are that client's too. The roots are clients 0 and
+    /// 1, shared by every program given them. What the service limits
+    /// per client (a named socket's ports, `sockets::CLIENT_PORTS_MAX`)
+    /// is counted by it.
+    pub client: u64,
 }
 
 /// Every node the service has open.
@@ -166,6 +184,16 @@ pub struct Nodes {
     /// service may answer an OPEN that only made an empty file before
     /// that is committed - not one that emptied a file.
     pub last_opened: Opened,
+    /// The client the next node opened on a root's channel starts
+    /// (`Node::client`): never given twice while the service runs.
+    next_client: u64,
+    /// The clients a service before this one numbered, by their old
+    /// numbers, as this one numbers them (`restored_client`): its nodes
+    /// and ports come back from its hold as their clients' still.
+    restored_clients: BTreeMap<u64, u64>,
+    /// The client given the nodes of a record from before clients were
+    /// kept, by their view's home (`restore`).
+    restored_homes: BTreeMap<String, u64>,
 }
 
 /// What an OPEN changed in the store (`Nodes::last_opened`).
@@ -184,8 +212,17 @@ impl Nodes {
     /// The table, with the root open twice (ROOT, ROOT_READ_ONLY); and
     /// whatever a service that stopped left in REMOVED, removed.
     pub fn new(store: &mut impl Store) -> Nodes {
-        let root = |access| Some(Node { path: String::new(), kind: Kind::Directory, access, may_touch: access == Access::ReadWrite, removed: false, gone: false, view: None });
-        let mut nodes = Nodes { slots: alloc::vec![root(Access::ReadWrite), root(Access::ReadOnly)], next_removed: 0, watching: false, changes: Vec::new(), last_opened: Opened::Unchanged };
+        let root = |access, client| Some(Node { path: String::new(), kind: Kind::Directory, access, may_touch: access == Access::ReadWrite, removed: false, gone: false, view: None, client });
+        let mut nodes = Nodes {
+            slots: alloc::vec![root(Access::ReadWrite, ROOT as u64), root(Access::ReadOnly, ROOT_READ_ONLY as u64)],
+            next_removed: 0,
+            watching: false,
+            changes: Vec::new(),
+            last_opened: Opened::Unchanged,
+            next_client: ROOT_READ_ONLY as u64 + 1,
+            restored_clients: BTreeMap::new(),
+            restored_homes: BTreeMap::new(),
+        };
         // The live tree's REMOVED, and each writable clone's (j114-rest-1).
         let mut clones: Vec<String> = Vec::new();
         let _ = store.list(CLONES, 0, &mut |name, kind, _| {
@@ -309,6 +346,43 @@ impl Nodes {
     /// The view node `id` was opened through, if any (K108).
     pub fn view(&self, id: NodeId) -> Option<Arc<View>> {
         self.get(id).and_then(|node| node.view.clone())
+    }
+
+    /// The client node `id`'s channel is (`Node::client`), if it is open.
+    pub fn client(&self, id: NodeId) -> Option<u64> {
+        self.get(id).map(|node| node.client)
+    }
+
+    /// The client a node opened on node `id`'s channel is: a new one if
+    /// `id` is a root's, else `id`'s own.
+    fn client_from(&mut self, id: NodeId) -> u64 {
+        match self.get(id) {
+            Some(node) if id != ROOT && id != ROOT_READ_ONLY => node.client,
+            _ => self.new_client(),
+        }
+    }
+
+    fn new_client(&mut self) -> u64 {
+        let client = self.next_client;
+        self.next_client += 1;
+        client
+    }
+
+    /// The client that the service before this one numbered `old` is
+    /// here (unix-named-2's second review): its nodes and ports, taken
+    /// back from the hold, are one client's still - counted together
+    /// against its share - and never taken for a client this service
+    /// numbered itself. The roots' clients are the roots' here too.
+    pub fn restored_client(&mut self, old: u64) -> u64 {
+        if old == ROOT as u64 || old == ROOT_READ_ONLY as u64 {
+            return old;
+        }
+        if let Some(&client) = self.restored_clients.get(&old) {
+            return client;
+        }
+        let client = self.new_client() | (old & ROOT_POOL);
+        self.restored_clients.insert(old, client);
+        client
     }
 
     /// Answers one request that came on node `id`'s channel with only a
@@ -449,7 +523,7 @@ impl Nodes {
             protocol::REMOVE if request.number == protocol::REMOVE_WIPED => self.remove_wiped(store, &path, out),
             protocol::REMOVE => self.remove(store, &path).map(|()| 0),
             protocol::RENAME => self.rename(store, &path, renamed_to.ok_or(Status::BadRequest)?).map(|()| 0),
-            protocol::LINK => store.link(&path, renamed_to.ok_or(Status::BadRequest)?).map(|()| 0),
+            protocol::LINK => crate::link_node(store, &path, renamed_to.ok_or(Status::BadRequest)?).map(|()| 0),
             // A file's removal or replacement is the service's business
             // alone: the bytes of REMOVED itself are not for listing.
             protocol::LIST | protocol::QUERY if holds_removed(&path) => {
@@ -564,7 +638,8 @@ impl Nodes {
         let may_touch = access == Access::ReadWrite;
         let access = if writes { access } else { Access::ReadOnly };
         let view = self.view(id);
-        let node = Node { path, kind, access, may_touch, removed: false, gone: false, view };
+        let client = self.client_from(id);
+        let node = Node { path, kind, access, may_touch, removed: false, gone: false, view, client };
         let length = crate::answer_request(store, access, &Request { op: protocol::STAT, name: &node.path, number: 0, data: &[] }, out, None)?;
         if let Some(view) = &node.view {
             hide_size(view, &node.path, out);
@@ -593,7 +668,8 @@ impl Nodes {
         let access = if flags & open::WRITE != 0 && !store.read_only() { Access::ReadWrite } else { Access::ReadOnly };
         let length = crate::answer_request(store, Access::ReadOnly, &Request { op: protocol::STAT, name: "", number: 0, data: &[] }, out, None)?;
         hide_size(&view, "", out);
-        let node = Node { path: String::new(), kind: Kind::Directory, access, may_touch: false, removed: false, gone: false, view: Some(view) };
+        let client = self.new_client();
+        let node = Node { path: String::new(), kind: Kind::Directory, access, may_touch: false, removed: false, gone: false, view: Some(view), client };
         Ok((length, self.insert(node)))
     }
 
@@ -603,7 +679,8 @@ impl Nodes {
     /// channel means what it means on this one, and is allowed or
     /// refused the same. As `open` replies. Counted as any open node, and
     /// refused Busy past three quarters of OPEN_MAX: the client then goes
-    /// on with `id`'s channel.
+    /// on with `id`'s channel. A twin for sockets (open::SOCKETS) is
+    /// refused only at OPEN_MAX.
     pub fn twin(&mut self, store: &mut impl Store, id: NodeId, message: &[u8], reply: &mut [u8; MESSAGE_MAX]) -> (usize, Option<NodeId>) {
         self.last_opened = Opened::Unchanged;
         match self.twinned(store, id, message, &mut reply[1..]) {
@@ -620,9 +697,10 @@ impl Nodes {
 
     fn twinned(&mut self, store: &mut impl Store, id: NodeId, message: &[u8], out: &mut [u8]) -> Result<(usize, NodeId), Status> {
         let request = Request::decode(message).filter(|request| request.op == protocol::OPEN).ok_or(Status::BadRequest)?;
-        if request.number != open::TWIN || !request.name.is_empty() {
+        if request.number & !open::SOCKETS != open::TWIN || !request.name.is_empty() {
             return Err(Status::BadRequest);
         }
+        let for_sockets = request.number & open::SOCKETS != 0;
         let node = self.get(id).ok_or(Status::BadRequest)?;
         if node.gone {
             return Err(Status::NotFound);
@@ -630,13 +708,20 @@ impl Nodes {
         if node.kind != Kind::Directory {
             return Err(Status::NotDirectory);
         }
-        // A twin only saves time: refused while a quarter of the table is
-        // all that is left, so that clients' twins never take the room
-        // their real opens need. The client goes on without (Busy).
-        if self.open_count() >= protocol::OPEN_MAX / 4 * 3 {
+        // A private root only saves time: refused while a quarter of the
+        // table is all that is left, so that clients' twins never take
+        // the room their real opens need - the client goes on without
+        // (Busy). A twin for sockets (open::SOCKETS) is needed - its
+        // requests go nowhere else - so it may take that last quarter, as
+        // an open may.
+        let most = if for_sockets { protocol::OPEN_MAX } else { protocol::OPEN_MAX / 4 * 3 };
+        if self.open_count() >= most {
             return Err(Status::Busy);
         }
-        let node = Node { path: node.path.clone(), kind: Kind::Directory, access: node.access, may_touch: node.may_touch, removed: false, gone: false, view: node.view.clone() };
+        let node = Node { path: node.path.clone(), kind: Kind::Directory, access: node.access, may_touch: node.may_touch, removed: false, gone: false, view: node.view.clone(), client: node.client };
+        // A twin of a root's channel is a program's private root: a
+        // client of its own, as any node opened there.
+        let node = if id == ROOT || id == ROOT_READ_ONLY { Node { client: self.new_client() | ROOT_POOL, ..node } } else { node };
         let length = crate::answer_request(store, Access::ReadOnly, &Request { op: protocol::STAT, name: &node.path, number: 0, data: &[] }, out, None)?;
         if let Some(view) = &node.view {
             hide_size(view, &node.path, out);
@@ -813,12 +898,14 @@ impl Nodes {
             return None;
         }
         let node = self.slots.get(id)?.as_ref()?;
-        let mut bytes = Vec::with_capacity(4 + node.path.len());
+        let mut bytes = Vec::with_capacity(12 + node.path.len());
         // The fourth byte: 1 if removed, and VIEWED if it has a view - so a
         // view's record cut before its home is refused, not taken for a
-        // node of the root (TheJat-WSL, mail 164).
-        let flags = u8::from(node.removed) | if node.view.is_some() { VIEWED } else { 0 };
+        // node of the root (TheJat-WSL, mail 164) - and CLIENT: its client
+        // (u64 LE) follows (unix-named-2's second review).
+        let flags = u8::from(node.removed) | if node.view.is_some() { VIEWED } else { 0 } | CLIENT;
         bytes.extend_from_slice(&[node.kind as u8, u8::from(node.access == Access::ReadOnly), u8::from(node.may_touch), flags]);
+        bytes.extend_from_slice(&node.client.to_le_bytes());
         bytes.extend_from_slice(node.path.as_bytes());
         // A view's home after a 0 byte, which no path holds (K108): a
         // node kept without it would come back seeing everything.
@@ -836,9 +923,15 @@ impl Nodes {
     /// kept as described: the file may well be there when the disk is.
     pub fn restore(&mut self, store: &mut impl Store, bytes: &[u8]) -> Option<NodeId> {
         let (&[kind, read_only, may_touch, flags], rest) = (bytes.first_chunk::<4>()?, bytes.get(4..)?);
-        if flags & !(1 | VIEWED) != 0 {
+        if flags & !(1 | VIEWED | CLIENT) != 0 {
             return None;
         }
+        // Its client, as the service before numbered it - none in a
+        // record from before they were kept.
+        let (old_client, rest) = match flags & CLIENT {
+            0 => (None, rest),
+            _ => (Some(u64::from_le_bytes(*rest.first_chunk::<8>()?)), rest.get(8..)?),
+        };
         let removed = flags & 1;
         let (path, home) = match (rest.iter().position(|&b| b == 0), flags & VIEWED != 0) {
             (Some(at), true) => (&rest[..at], Some(core::str::from_utf8(&rest[at + 1..]).ok()?)),
@@ -857,7 +950,22 @@ impl Nodes {
             Some(home) => Some(View::restore(store, home)?),
             None => None,
         };
-        let node = Node { path, kind, access, may_touch: may_touch == 1, removed: removed == 1, gone: false, view };
+        // Its client's still (`restored_client`). From a record that
+        // kept none: a view's nodes, by their home, one client - a
+        // session's - and any other a client of its own.
+        let client = match (old_client, &view) {
+            (Some(old), _) => self.restored_client(old),
+            (None, Some(view)) => match self.restored_homes.get(view.describe()) {
+                Some(&client) => client,
+                None => {
+                    let client = self.new_client();
+                    self.restored_homes.insert(String::from(view.describe()), client);
+                    client
+                }
+            },
+            (None, None) => self.new_client(),
+        };
+        let node = Node { path, kind, access, may_touch: may_touch == 1, removed: removed == 1, gone: false, view, client };
         Some(self.insert(node))
     }
 
@@ -1080,6 +1188,10 @@ fn list_seen(store: &mut impl Store, dir: &str, from: u64, ids: bool, out: &mut 
 
 /// A node's record (`describe`) has a view: a bit of its fourth byte.
 const VIEWED: u8 = 2;
+/// A node's record (`describe`) has its client, eight bytes after the
+/// first four (unix-named-2's second review): a bit of its fourth byte.
+/// A record without - from a service before - is still read.
+const CLIENT: u8 = 4;
 
 /// STAT's payload in `out`, of `path`, as `view` may see it: a directory
 /// outside the home says no size, for `home`'s would tell how many users
@@ -1371,6 +1483,10 @@ mod tests {
         assert_eq!(ask(&mut nodes, &mut store, ROOT, protocol::LINK, "d", 0, b"e").0, Status::IsDirectory);
         assert_eq!(ask(&mut nodes, &mut store, ROOT, protocol::LINK, "a", 0, b"d/b").0, Status::Exists);
         assert_eq!(ask(&mut nodes, &mut store, ROOT, protocol::LINK, "a", 0, &[0xFF]).0, Status::BadRequest);
+        // A socket's node keeps its one name (unix-named-2): EPERM.
+        store.make_socket("sock", 0o700).unwrap();
+        assert_eq!(ask(&mut nodes, &mut store, ROOT, protocol::LINK, "sock", 0, b"sock2").0, Status::NotPermitted);
+        assert_eq!(store.stat("sock2"), Err(Status::NotFound));
         // Removed by one name, the others still have it.
         assert_eq!(ask(&mut nodes, &mut store, ROOT, protocol::REMOVE, "a", 0, &[]).0, Status::Ok);
         assert_eq!(read(&mut nodes, &mut store, ROOT, "d/c"), Ok(b"ONE file".to_vec()));
@@ -1424,8 +1540,13 @@ mod tests {
 
     /// A twin (open::TWIN) of node `id`.
     fn twin_of(nodes: &mut Nodes, store: &mut impl Store, id: NodeId) -> Result<NodeId, Status> {
+        twin_with(nodes, store, id, open::TWIN)
+    }
+
+    /// A twin of node `id` asked with `flags`.
+    fn twin_with(nodes: &mut Nodes, store: &mut impl Store, id: NodeId, flags: u64) -> Result<NodeId, Status> {
         let mut message = [0u8; MESSAGE_MAX];
-        let length = Request::new(protocol::OPEN, "", open::TWIN).encode(&mut message).unwrap();
+        let length = Request::new(protocol::OPEN, "", flags).encode(&mut message).unwrap();
         let mut reply = [0u8; MESSAGE_MAX];
         match nodes.twin(store, id, &message[..length], &mut reply) {
             (n, Some(node)) => {
@@ -1434,6 +1555,42 @@ mod tests {
             }
             (_, None) => Err(Status::from_u8(reply[0])),
         }
+    }
+
+    #[test]
+    fn a_node_opened_on_a_root_starts_a_client_and_those_opened_from_it_are_its() {
+        let mut store = RamStore::new();
+        store.make_directory("d").unwrap();
+        store.make_directory("d/e").unwrap();
+        let mut nodes = Nodes::new(&mut store);
+        assert_eq!((nodes.client(ROOT), nodes.client(ROOT_READ_ONLY)), (Some(0), Some(1)));
+        let session = open_node(&mut nodes, &mut store, ROOT, "d", open::DIRECTORY | open::READ | open::WRITE).unwrap();
+        let other = open_node(&mut nodes, &mut store, ROOT, "d", open::DIRECTORY | open::READ).unwrap();
+        let looks = open_node(&mut nodes, &mut store, ROOT_READ_ONLY, "d", open::DIRECTORY | open::READ).unwrap();
+        let mine = nodes.client(session).unwrap();
+        assert!(mine > 1 && nodes.client(other) != Some(mine) && nodes.client(looks) != Some(mine), "each open on a root a client of its own");
+        assert_ne!(nodes.client(other), nodes.client(looks));
+        // What it opens, and its twins, are its own: no more clients for
+        // a program that opens more directories.
+        let deeper = open_node(&mut nodes, &mut store, session, "e", open::DIRECTORY | open::READ | open::WRITE).unwrap();
+        let twin = twin_of(&mut nodes, &mut store, session).unwrap();
+        let twin_of_deeper = twin_of(&mut nodes, &mut store, deeper).unwrap();
+        assert_eq!([nodes.client(deeper), nodes.client(twin), nodes.client(twin_of_deeper)], [Some(mine); 3]);
+        // A twin of a root is a program's private root: a client of its own.
+        let private = twin_of(&mut nodes, &mut store, ROOT).unwrap();
+        let private_client = nodes.client(private).unwrap();
+        assert!(private_client > 1 && private_client != mine);
+        // Counted with the roots' (the third review): its number marked.
+        assert_eq!(private_client & ROOT_POOL, ROOT_POOL);
+        assert_eq!([mine & ROOT_POOL, nodes.client(other).unwrap() & ROOT_POOL], [0, 0], "opened, not twinned: no mark");
+        let from_private = open_node(&mut nodes, &mut store, private, "d", open::DIRECTORY | open::READ).unwrap();
+        assert_eq!(nodes.client(from_private), Some(private_client));
+        // A number is never given again, even when a slot is.
+        nodes.close(&mut store, session);
+        let after = open_node(&mut nodes, &mut store, ROOT, "d", open::DIRECTORY | open::READ).unwrap();
+        assert_eq!(after, session, "the slot used again");
+        assert!(nodes.client(after).unwrap() > private_client & !ROOT_POOL);
+        assert_eq!(nodes.client(999), None);
     }
 
     #[test]
@@ -2137,6 +2294,33 @@ mod tests {
         assert!(open_node(&mut nodes, &mut store, ROOT, "f", open::READ).is_ok(), "a real open still has room");
     }
 
+    /// A twin for sockets (unix-named-2's fourth review) is what a
+    /// program's binds and connects go on, nowhere else: at three
+    /// quarters of the table, where a private root is refused, it is
+    /// made - up to the table's end, where an open is refused too. A
+    /// root's, it is in the root holders' pool.
+    #[test]
+    fn a_twin_for_sockets_has_the_last_quarter_of_the_table_too() {
+        let mut store = RamStore::new();
+        let mut nodes = Nodes::new(&mut store);
+        assert_eq!(write(&mut nodes, &mut store, ROOT, "f", b"x"), Status::Ok);
+        while nodes.open_count() < protocol::OPEN_MAX / 4 * 3 {
+            open_node(&mut nodes, &mut store, ROOT, "f", open::READ).unwrap();
+        }
+        assert_eq!(twin_of(&mut nodes, &mut store, ROOT), Err(Status::Busy), "a private root: refused");
+        let sockets = twin_with(&mut nodes, &mut store, ROOT, open::TWIN | open::SOCKETS).unwrap();
+        assert_eq!(nodes.client(sockets).unwrap() & ROOT_POOL, ROOT_POOL);
+        while nodes.open_count() < protocol::OPEN_MAX - 1 {
+            open_node(&mut nodes, &mut store, ROOT, "f", open::READ).unwrap();
+        }
+        assert!(twin_with(&mut nodes, &mut store, ROOT, open::TWIN | open::SOCKETS).is_ok(), "the table's last slot");
+        assert_eq!(twin_with(&mut nodes, &mut store, ROOT, open::TWIN | open::SOCKETS), Err(Status::Busy), "the table full");
+        // SOCKETS is a TWIN's alone: not with a name, not on a plain open.
+        nodes.close(&mut store, sockets);
+        assert_eq!(twin_with(&mut nodes, &mut store, ROOT, open::SOCKETS), Err(Status::BadRequest));
+        assert_eq!(open_node(&mut nodes, &mut store, ROOT, "", open::SOCKETS | open::DIRECTORY | open::READ), Err(Status::BadRequest));
+    }
+
     #[test]
     fn a_twin_of_a_view_sees_and_changes_what_the_view_does() {
         // j115-13: a session's private root is a twin of its view - the
@@ -2146,6 +2330,10 @@ mod tests {
         for writes in [true, false] {
             let ann = view_of(nodes, store, "home/ann", writes);
             let twin = twin_of(nodes, store, ann).unwrap();
+            // A session's view is a client of its own (unix-named-2), and
+            // its twin is that client too.
+            assert!(nodes.client(ann).is_some_and(|client| client > 1));
+            assert_eq!(nodes.client(twin), nodes.client(ann));
             for (op, name, data) in [
                 (protocol::READ, "home/ann/mine", &b""[..]),
                 (protocol::READ, "home/bob/notes", b""),
@@ -2386,6 +2574,58 @@ mod tests {
         assert_eq!(read(&mut again, store, ann2, "home/bob/notes"), Err(Status::NotFound), "and still sees no other");
         assert_eq!(write(&mut again, store, ann2, "home/ann/mine", b"x"), Status::Ok);
         assert_eq!(nodes.describe(ROOT), None);
+    }
+
+    /// A service started again takes its nodes back as their clients'
+    /// (unix-named-2's second review): restored each as a client of its
+    /// own, a session with N directories open had N shares of the ports.
+    #[test]
+    fn a_restored_node_is_still_its_clients() {
+        let (mut store, mut nodes) = homes();
+        let (store, nodes) = (&mut store, &mut nodes);
+        let ann = view_of(nodes, store, "home/ann", true);
+        let file = open_node(nodes, store, ann, "home/ann/mine", open::READ | open::WRITE).unwrap();
+        let dir = open_node(nodes, store, ann, "etc", open::READ | open::DIRECTORY).unwrap();
+        let bob = view_of(nodes, store, "home/bob", true);
+        let private = twin_of(nodes, store, ROOT).unwrap();
+        let from_private = open_node(nodes, store, private, "etc", open::READ | open::DIRECTORY).unwrap();
+        // The new service opens one of its own first: a client the old
+        // numbers must not be taken for.
+        let mut again = Nodes::new(store);
+        let first = open_node(&mut again, store, ROOT, "etc", open::READ | open::DIRECTORY).unwrap();
+        let mut back = Vec::new();
+        for id in [ann, file, dir, bob, private, from_private] {
+            let restored = again.restore(store, &nodes.describe(id).unwrap()).unwrap();
+            back.push(again.client(restored).unwrap());
+        }
+        let first = again.client(first).unwrap();
+        assert_eq!((back[0], back[1], back[2]), (back[0], back[0], back[0]), "ann's session, one client: {back:?}");
+        assert_eq!(back[4], back[5], "the private root and what it opened");
+        assert_eq!((back[0] & ROOT_POOL, back[4] & ROOT_POOL), (0, ROOT_POOL), "a twin of a root's mark kept, a session's view has none");
+        let mut distinct = alloc::vec![back[0], back[3], back[4], first];
+        distinct.sort_unstable();
+        distinct.dedup();
+        assert_eq!(distinct.len(), 4, "{back:?} {first}");
+        assert!(back.iter().all(|&client| client > 1));
+        // The roots' clients are the roots' (a port bound on one).
+        assert_eq!((again.restored_client(ROOT as u64), again.restored_client(ROOT_READ_ONLY as u64)), (0, 1));
+        // A record from before clients were kept: a view's nodes by their
+        // home, one client; any other, a client of its own.
+        let old = |bytes: Vec<u8>| -> Vec<u8> {
+            assert_ne!(bytes[3] & CLIENT, 0);
+            let mut old = bytes[..4].to_vec();
+            old[3] &= !CLIENT;
+            old.extend_from_slice(&bytes[12..]);
+            old
+        };
+        let mut third = Nodes::new(store);
+        let mut back = Vec::new();
+        for id in [ann, file, dir, bob, private, from_private] {
+            let restored = third.restore(store, &old(nodes.describe(id).unwrap())).unwrap();
+            back.push(third.client(restored).unwrap());
+        }
+        assert_eq!((back[1], back[2]), (back[0], back[0]), "{back:?}");
+        assert!(back[3] != back[0] && back[4] != back[0] && back[4] != back[5], "{back:?}");
     }
 
     #[test]

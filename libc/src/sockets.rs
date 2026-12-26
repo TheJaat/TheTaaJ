@@ -76,7 +76,8 @@
 //! write one message (16383 bytes at most, EMSGSIZE past them) and each
 //! read one, what does not fit dropped. SO_PEERCRED: the peer's pid as
 //! its library said it (the kernel does not say who sent a message: a
-//! claim, never proof), uid and gid 0 as getuid says. Not here: SOCK_DGRAM
+//! claim, never proof), uid and gid nobody's (65534, unix-named-2): never
+//! authority, never root's. Not here: SOCK_DGRAM
 //! names, abstract names (a leading NUL), autobind (listen or connect
 //! of an unbound socket naming none) - EOPNOTSUPP, EINVAL.
 //!
@@ -107,6 +108,9 @@ const SOCK_DGRAM: c_int = 2;
 const SOCK_SEQPACKET: c_int = 5;
 /// getsockopt's peer credentials (Linux's number): a struct ucred.
 const SO_PEERCRED: c_int = 17;
+/// The uid and gid SO_PEERCRED says (unix-named-2): Linux's overflow
+/// id, "nobody" - no peer is vouched for, so none is said to be root.
+const PEER_NOBODY: u32 = 65534;
 /// A struct sockaddr_un: the family, then sun_path's 108 bytes.
 const SOCKADDR_UN: usize = 110;
 const SUN_PATH: usize = 108;
@@ -1243,10 +1247,13 @@ fn unix_files() -> Result<Arc<taaj::files::Files>, c_int> {
 /// The file service's refusal of a bind or connect as errno: the
 /// channel's permission is EACCES, as Linux's for a directory one may
 /// not write; a name in use EADDRINUSE; a store without socket nodes
-/// EOPNOTSUPP; the service's table of ports full ENOBUFS.
+/// EOPNOTSUPP; the service's table of ports full ENOBUFS, and so its
+/// table of open files, where no channel of this program's own could be
+/// had for the request (Busy, `Files::sock_bind`).
 fn unix_reason(error: taaj::files::FileError) -> c_int {
     use taaj::files::{FileError, Status};
     match error {
+        FileError::Refused(Status::Busy) => ENOBUFS,
         FileError::Refused(Status::ReadOnly) => EACCES,
         FileError::Refused(Status::Exists) => EADDRINUSE,
         FileError::Refused(Status::NotSupported) => EOPNOTSUPP,
@@ -1290,6 +1297,8 @@ const CONNECT_AGAIN_NS: u64 = 2_000_000;
 /// kept and its port let go (nobody can connect to it after). A full
 /// queue: EAGAIN non-blocking, else asked again until there is room or
 /// a handler without SA_RESTART ends the wait (EINTR).
+/// No channel of this program's own for it (the file service's open
+/// files full): EAGAIN, at once.
 ///
 /// # Safety
 /// As `connect`'s.
@@ -1313,6 +1322,14 @@ unsafe fn unix_connect(socket: &mut Socket, address: *const c_void, length: c_ui
                     return Err(EINTR);
                 }
             }
+            // No channel of this program's own for the request (the
+            // service's open files full): EAGAIN, as Linux's connect says
+            // for no room - not asked again every 2 ms.
+            Err(taaj::files::FileError::Refused(taaj::files::Status::Busy)) => return Err(EAGAIN),
+            // The file service ended with the request taken (it may have
+            // handed the connection over): never asked again by the
+            // library - ECONNRESET, as a connection lost.
+            Err(taaj::files::FileError::Unreachable(Error::PeerClosed)) => return Err(ECONNRESET),
             Err(error) => return Err(unix_reason(error)),
         }
     };
@@ -1709,11 +1726,13 @@ pub unsafe extern "C" fn getsockopt(fd: c_int, level: c_int, option: c_int, valu
 }
 
 /// SO_PEERCRED (unix-named-1): a struct ucred - the peer's pid, uid and
-/// gid. The pid is what the peer's library said when it connected or
-/// accepted (the kernel does not say who sent a message: a claim, never
-/// proof); a socketpair's peer is this program. uid and gid are 0, as getuid says of every program here.
-/// A socket never connected says this program's pid, as Linux gives a
-/// socket's own creator's.
+/// gid. Never authority on TheTaaJ (unix-named-2): the pid is what the
+/// peer's library said when it connected or accepted (the kernel does
+/// not say who sent a message: a claim, never proof); a socketpair's
+/// peer is this program. uid and gid are NOBODY's, 65534 - a user no
+/// check grants anything - and never 0, which code written for Linux
+/// takes for root and trusts. A socket never connected says this
+/// program's pid, as Linux gives a socket's own creator's.
 ///
 /// # Safety
 /// As `getsockopt`'s.
@@ -1721,6 +1740,8 @@ unsafe fn peer_credentials(socket: &Socket, value: *mut c_void, length: *mut c_u
     let pid = socket.unix.peer_pid.unwrap_or(taaj::process_id() as u32);
     let mut credentials = [0u8; 12];
     credentials[..4].copy_from_slice(&pid.to_ne_bytes());
+    credentials[4..8].copy_from_slice(&PEER_NOBODY.to_ne_bytes());
+    credentials[8..].copy_from_slice(&PEER_NOBODY.to_ne_bytes());
     // SAFETY: the caller's promise.
     let room = unsafe { length.read() } as usize;
     if room < credentials.len() {
