@@ -278,6 +278,8 @@ impl<S: Source> PackageStore<S> {
             Kind::File => Ok((node.layer, node.offset, node.size)),
             Kind::Directory => Err(Status::IsDirectory),
             Kind::Symlink => Err(Status::Link),
+            // As `read` refuses one (unix-named-1); a package holds none.
+            Kind::Socket => Err(Status::NotSupported),
         }
     }
 

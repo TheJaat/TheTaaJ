@@ -77,3 +77,11 @@ SockBind 117 / SockConnect 118, TaajFS version 25).
 - `make idl` run again; idl-check passed. taajfs host tests: all pass
   (490 + 67). The two test-only warnings (volume.rs `watched`,
   slots.rs `mut c`) were in the stack before this merge.
+- Found by the build after the merge (user64), two exhaustive matches on
+  files' `Kind` that came from stack branches pipe-pickle-1 never saw:
+  - fileserver/src/packages.rs `place` (j29-paged-2): `Kind::Socket =>
+    Err(Status::NotSupported)`, as unix-named-1's `read` does.
+  - user/src/bin/chooser.rs's folder walk (k275-chooser's base in the
+    stack): a socket's name is not listed (`Kind::Socket => return`).
+  - `cargo build --keep-going` of user: no other. kernel64 built, no
+    warnings.

@@ -146,6 +146,9 @@ impl chooser::Folders for Walk<'_> {
                         Kind::Directory => chooser::Listed::Folder,
                         Kind::Symlink => chooser::Listed::Link,
                         Kind::File => chooser::Listed::File,
+                        // A socket's name (unix-named-1) is nothing to
+                        // open or save over: not shown.
+                        Kind::Socket => return,
                     };
                     entries.push((String::from(entry), listed));
                 }
