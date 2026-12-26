@@ -38,6 +38,7 @@ A disk a script makes with `tfstool mkfs` had no /packages/trusted, so `Trust::l
 ## Not done
 
 - **K106, 13 scripts not converted:** cmake, cmake-cxx, git, git-http, git-ssh, libc-make, netsurf, netsurf-web, netsurf-window, python, python-suite, python-tools, tcc. Each needs a big port built here (LLVM/clang, CMake, Python, git, NetSurf, a full tcc tree) to boot it, so none was changed unproven. Each is one `sign-disk.sh` line after its puts, plus moving any program that sits in the root (tcc is in /bin already, via put-tcc.sh).
+- **`kernel64/scripts/video-codecs-test.sh`** makes its own disk and was missed in the count (found by the independent review): not converted. It needs the video port (ffmpeg's decoders in vplay) built to boot, so it joins the 13 above.
 - **Also left:** `tools/eintr-test.sh` (eintr-1's lane) and `tools/jobs-test.sh` (k45-tty-1's lane, the job control tests) - other lanes' files in progress; `tools/fsconc-test.sh` (no make target; run by hand, where make's key is not exported, so sign-disk.sh would do nothing).
 - **AArch64:** the same scripts serve the aarch64-* targets; booted here on AArch64 only through the scripts that boot both CPUs (attrs, query, live, watch, ipcbench, fsbench).
 - **K180:** ML-KEM-768 and ML-DSA-65 stay the user's decision.
