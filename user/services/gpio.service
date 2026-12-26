@@ -1,15 +1,17 @@
 # A laptop's GPIO pin controllers (platform-dev-1, K220): the interrupt
 # pins of the touchpads on I2C, on the controllers only the AML describes
 # (AMD's FCH, Intel's PCH) - the platform devices power asked the kernel
-# for (abi::device::PLATFORM), which gpio asks power for through
-# power.watch (abi::power::PLATFORM_DEVICES). i2chid asks it, on
+# for (abi::device::PLATFORM), which gpio asks power for on
+# platform.gpio (abi::power::PLATFORM_DEVICES) - a channel to init only
+# this file grants, never in the registry: power.watch, which any
+# program may be given, does not pass it on. i2chid asks it, on
 # gpio.pins, to be told when its touchpad's pin fires. On a PC without
 # such a controller (QEMU's) it says so once and waits.
 when acpi
 unless serial-terminal
 grant gpio.pins.in receive
-# Its names (1): power.watch.
-grant names send
-uses power.watch
+# Its own devices (1, devices::power::GPIO_PLATFORM_HANDLE): the GPIO
+# controllers, asked of power through init.
+grant platform.gpio.out send
 serves gpio.pins gpio.pins.out send
 priority interactive

@@ -516,6 +516,13 @@ impl Firmware {
                 Err(error) => println!("[power] ACPI-only: {described} - the kernel refused it ({error:?})"),
             }
         }
+        // Every controller asked: the platform handle is let go, so that
+        // nothing power runs later - the AML's methods among it - can ask
+        // with it (the review of platform-dev-1). A power started again
+        // is given it again by init.
+        if let Some(platform) = platform {
+            let _ = taaj::close(platform);
+        }
         for pin in &pins {
             println!("[power] I2C-HID: {}", acpi_pins::describe_pin(pin, &controllers));
         }
@@ -2849,13 +2856,16 @@ fn main() -> i64 {
             let _ = taaj::close(handles[0]);
             continue;
         }
-        // PLATFORM_DEVICES (platform-dev-1): the gpio driver or i2chid
-        // asks which ACPI-only controllers the kernel granted - each told
-        // with a copy of its device handle on the asker's channel, which
-        // is then closed.
-        if n == 1 && message[0] == power::PLATFORM_DEVICES && count == 1 {
+        // PLATFORM_DEVICES (platform-dev-1): the gpio driver or i2chid,
+        // on its own channel init passes on with `asker` written by init
+        // (never power.watch: the review of platform-dev-1), asks which
+        // ACPI-only controllers the kernel granted - each of its own kind
+        // told with a copy of its device handle on the asker's channel,
+        // which is then closed.
+        if let (Some(asked), 1) = (protocols::power::PlatformDevices::decode(&message[..n]), count) {
             let mut told = 0;
-            for (granted, device) in firmware.as_ref().map_or(&[][..], |f| &f.granted[..]) {
+            let theirs = firmware.as_ref().map_or(&[][..], |f| &f.granted[..]).iter().filter(|(granted, _)| ::devices::power::platform_told(asked.asker, granted.kind));
+            for (granted, device) in theirs {
                 let bytes = granted.encode();
                 let mut out = alloc::vec![0u8; bytes.len() + 8];
                 let Some(len) = protocols::power::PlatformDevice { controller: &bytes }.encode(&mut out) else { continue };
@@ -2866,7 +2876,7 @@ fn main() -> i64 {
                     let _ = taaj::close(copy);
                 }
             }
-            println!("[power] platform devices: asked - {told} told");
+            println!("[power] platform devices: asked by {} - {told} told", ::devices::power::platform_asker_name(asked.asker));
             let _ = taaj::close(handles[0]);
             continue;
         }

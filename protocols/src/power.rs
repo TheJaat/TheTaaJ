@@ -627,11 +627,13 @@ impl<'a> I2cDevices<'a> {
     }
 }
 
-/// From a program on "power.watch" (platform-dev-1): the controllers only the ACPI namespace describes that power asked the kernel for and was granted (abi::device::PLATFORM) - AMD's and Intel's GPIO controllers for the gpio driver, AMD's I2C controllers for i2chid. Answered on `answer` with one PlatformDevice per controller, each carrying a copy of its device handle, then the channel closed. 17: 15 and 16 are m7-power-1's THERMAL and SAVINGS.
+/// From the gpio driver on its "platform.gpio" or i2chid on its "platform.i2c" (platform-dev-1) - channels init grants those two services alone, never in the registry, never power.watch - passed on by init: the controllers only the ACPI namespace describes that power asked the kernel for and was granted (abi::device::PLATFORM) - AMD's and Intel's GPIO controllers for the gpio driver, AMD's I2C controllers for i2chid. `asker`: 1 the gpio driver, 2 i2chid - written by init from the channel the request came on, whatever the program put there; power tells each asker its own kind of controller only. Answered on `answer` with one PlatformDevice per controller, each carrying a copy of its device handle, then the channel closed. 17: 15 and 16 are m7-power-1's THERMAL and SAVINGS.
 ///
 /// Its handles, in order: answer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct PlatformDevices;
+pub struct PlatformDevices {
+    pub asker: u8,
+}
 
 impl PlatformDevices {
     pub const OP: u8 = 17;
@@ -641,6 +643,7 @@ impl PlatformDevices {
     pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
         let mut at = 0;
         put_u8(out, &mut at, Self::OP)?;
+        put_u8(out, &mut at, self.asker)?;
         Some(at)
     }
 
@@ -650,7 +653,8 @@ impl PlatformDevices {
         if get_u8(message, &mut at)? != Self::OP {
             return None;
         }
-        (at == message.len()).then_some(PlatformDevices)
+        let asker = get_u8(message, &mut at)?;
+        (at == message.len()).then_some(PlatformDevices { asker })
     }
 }
 
@@ -820,7 +824,7 @@ mod written_tests {
         let sent = I2cDevices { devices: b"x" };
         let n = sent.encode(&mut out).unwrap();
         assert_eq!(I2cDevices::decode(&out[..n]), Some(sent));
-        let sent = PlatformDevices;
+        let sent = PlatformDevices { asker: 7 };
         let n = sent.encode(&mut out).unwrap();
         assert_eq!(PlatformDevices::decode(&out[..n]), Some(sent));
         assert_eq!(Request::decode(&out[..n]), Some(Request::PlatformDevices(sent)));

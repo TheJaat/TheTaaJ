@@ -15,6 +15,12 @@
 //! and answers READY MS milliseconds (0 if not said) after it is told
 //! one is coming - `powerwatch: ready after MS ms`. With MS over power's
 //! limit (2000), it shows a stuck program: the machine suspends anyway.
+//!
+//! `platform` (the review of platform-dev-1): asks on power.watch for
+//! the platform devices (abi::power::PLATFORM_DEVICES), as the gpio
+//! driver once did - which init must refuse a program: the channel
+//! closes with nothing told. `powerwatch: platform devices refused` (0)
+//! or `powerwatch: platform devices GIVEN: N` (1).
 
 #![no_std]
 #![no_main]
@@ -38,8 +44,52 @@ fn word(kind: u8) -> &'static str {
     }
 }
 
+/// `powerwatch platform`: what a program holding power.watch gets when
+/// it asks for the platform devices - nothing, said.
+fn ask_platform() -> i64 {
+    let Some(watch) = taaj::services().and_then(|s| s.lookup("power.watch").ok()) else {
+        eprintln!("powerwatch: no power.watch");
+        return 2;
+    };
+    let Ok((ours, theirs)) = taaj::channel_create() else {
+        let _ = taaj::close(watch);
+        return 2;
+    };
+    let mut ask = [0u8; 2];
+    let n = protocols::power::PlatformDevices { asker: devices::power::PLATFORM_FOR_GPIO }.encode(&mut ask).unwrap_or(0);
+    let sent = taaj::send(watch, &ask[..n], &[theirs]);
+    let _ = taaj::close(watch);
+    if sent.is_err() {
+        let _ = taaj::close(ours);
+        let _ = taaj::close(theirs);
+        eprintln!("powerwatch: power.watch did not take the question");
+        return 2;
+    }
+    let deadline = taaj::ticks() + 10 * abi::TICKS_PER_SECOND;
+    let mut message = [0u8; 512];
+    let mut handles = [0u64; 1];
+    let mut given = 0;
+    while let Ok((_, count)) = taaj::receive_until(ours, &mut message, &mut handles, deadline) {
+        if count == 1 {
+            given += 1;
+            let _ = taaj::close(handles[0]);
+        }
+    }
+    let _ = taaj::close(ours);
+    if given == 0 {
+        println!("powerwatch: platform devices refused");
+        0
+    } else {
+        println!("powerwatch: platform devices GIVEN: {given}");
+        1
+    }
+}
+
 fn main() -> i64 {
     let arguments = taaj::arguments();
+    if arguments.len() == 1 && arguments[0] == "platform" {
+        return ask_platform();
+    }
     let mut words: &[alloc::string::String] = &arguments[..];
     let mut most = None;
     if let Some(first) = words.first().filter(|w| w.as_str() != "hold") {

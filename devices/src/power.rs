@@ -137,11 +137,57 @@ pub const PROFILE_HANDLE: u64 = crate::usb_power::power_handle(crate::Kind::Usb.
 pub const PLATFORM_HANDLE: u64 = PROFILE_HANDLE + 1;
 
 /// Whether init passes request `op`, asked on "power.watch" with one
-/// handle, on to power: WATCH (K159), I2C_HID (i2c-hid-1) and
-/// PLATFORM_DEVICES (platform-dev-1). Anything else has its handle
-/// closed, and the asker sees its channel close.
+/// handle, on to power: WATCH (K159) and I2C_HID (i2c-hid-1). Anything
+/// else has its handle closed, and the asker sees its channel close -
+/// PLATFORM_DEVICES among them: any program may be given power.watch
+/// (the shell holds it), and the platform devices are their drivers'
+/// alone (the review of platform-dev-1; `platform_request`).
 pub fn passed_from_watch(op: u8) -> bool {
-    matches!(op, abi::power::WATCH | abi::power::I2C_HID | abi::power::PLATFORM_DEVICES)
+    matches!(op, abi::power::WATCH | abi::power::I2C_HID)
+}
+
+/// PLATFORM_DEVICES' askers (platform-dev-1), as init writes them from
+/// the channel a request came on: "platform.gpio", granted by
+/// gpio.service alone, and "platform.i2c", by i2chid.service alone -
+/// neither in the registry.
+pub const PLATFORM_FOR_GPIO: u8 = 1;
+pub const PLATFORM_FOR_I2C: u8 = 2;
+
+/// The gpio driver's handle for "platform.gpio", and i2chid's for
+/// "platform.i2c": where their service files grant them.
+pub const GPIO_PLATFORM_HANDLE: u64 = 1;
+pub const I2CHID_PLATFORM_HANDLE: u64 = 3;
+
+/// What init sends power for a program's message `asked` with `handles`
+/// handles on asker's channel: PlatformDevices with init's `asker`, if
+/// the message is PlatformDevices (whatever asker it says) with its one
+/// handle; None for anything else, whose handles init closes.
+pub fn platform_request(asked: &[u8], handles: usize, asker: u8) -> Option<[u8; 2]> {
+    let mine = matches!(asker, PLATFORM_FOR_GPIO | PLATFORM_FOR_I2C);
+    // protocols::power::PlatformDevices: its op and the asker's byte.
+    let request = asked.len() == 2 && asked[0] == abi::power::PLATFORM_DEVICES;
+    (mine && handles == 1 && request).then_some([abi::power::PLATFORM_DEVICES, asker])
+}
+
+/// Whether power tells `asker` of a controller granted with
+/// acpi_pins::Granted's `kind`: the GPIO controllers to the gpio driver,
+/// AMD's I2C controllers to i2chid - each driver its own devices only.
+pub fn platform_told(asker: u8, kind: u8) -> bool {
+    use crate::acpi_pins::{KIND_AMD_GPIO, KIND_AMD_I2C, KIND_INTEL_GPIO};
+    match asker {
+        PLATFORM_FOR_GPIO => kind == KIND_AMD_GPIO || kind == KIND_INTEL_GPIO,
+        PLATFORM_FOR_I2C => kind == KIND_AMD_I2C,
+        _ => false,
+    }
+}
+
+/// An asker's name, for power's log.
+pub fn platform_asker_name(asker: u8) -> &'static str {
+    match asker {
+        PLATFORM_FOR_GPIO => "gpio",
+        PLATFORM_FOR_I2C => "i2chid",
+        _ => "nobody known",
+    }
 }
 
 /// The profile the devices (the disks, device-idle-2; USB's suspend,
@@ -361,12 +407,41 @@ mod tests {
 
     #[test]
     fn init_passes_power_watchs_requests_to_power() {
-        // Each one a program sends on power.watch: gpio's and i2chid's
-        // PLATFORM_DEVICES was closed unread at first (platform-dev-1).
-        for op in [abi::power::WATCH, abi::power::I2C_HID, abi::power::PLATFORM_DEVICES] {
+        for op in [abi::power::WATCH, abi::power::I2C_HID] {
             assert!(passed_from_watch(op), "op {op}");
         }
         assert!(!passed_from_watch(0) && !passed_from_watch(abi::power::PLATFORM_DEVICES + 1));
+        // The review of platform-dev-1: anyone holding power.watch - the
+        // shell, any program given it - got every platform device.
+        assert!(!passed_from_watch(abi::power::PLATFORM_DEVICES), "PLATFORM_DEVICES on power.watch");
+    }
+
+    #[test]
+    fn the_platform_devices_go_to_their_own_drivers_alone() {
+        // protocols::power::PlatformDevices { asker: PLATFORM_FOR_I2C }.
+        let (ask, n) = ([abi::power::PLATFORM_DEVICES, PLATFORM_FOR_I2C], 2);
+        // init writes the asker from the channel, whatever the program said.
+        assert_eq!(platform_request(&ask[..n], 1, PLATFORM_FOR_GPIO), Some([abi::power::PLATFORM_DEVICES, PLATFORM_FOR_GPIO]));
+        assert_eq!(platform_request(&ask[..n], 1, PLATFORM_FOR_I2C), Some([abi::power::PLATFORM_DEVICES, PLATFORM_FOR_I2C]));
+        assert_eq!(platform_request(&ask[..n], 0, PLATFORM_FOR_GPIO), None, "no answer channel");
+        assert_eq!(platform_request(&ask[..n], 2, PLATFORM_FOR_GPIO), None);
+        assert_eq!(platform_request(&ask[..n], 1, 0), None, "an asker init does not know");
+        assert_eq!(platform_request(&[abi::power::PLATFORM_DEVICES], 1, PLATFORM_FOR_GPIO), None, "the old form");
+        assert_eq!(platform_request(&[abi::power::WATCH], 1, PLATFORM_FOR_GPIO), None);
+        use crate::acpi_pins::{KIND_AMD_GPIO, KIND_AMD_I2C, KIND_INTEL_GPIO};
+        assert!(platform_told(PLATFORM_FOR_GPIO, KIND_AMD_GPIO) && platform_told(PLATFORM_FOR_GPIO, KIND_INTEL_GPIO));
+        assert!(!platform_told(PLATFORM_FOR_GPIO, KIND_AMD_I2C));
+        assert!(platform_told(PLATFORM_FOR_I2C, KIND_AMD_I2C));
+        assert!(!platform_told(PLATFORM_FOR_I2C, KIND_AMD_GPIO) && !platform_told(PLATFORM_FOR_I2C, KIND_INTEL_GPIO));
+        for kind in 0..8 {
+            assert!(!platform_told(0, kind) && !platform_told(3, kind));
+        }
+    }
+
+    #[test]
+    fn the_drivers_read_their_platform_channels_where_the_service_files_put_them() {
+        assert_eq!(grant_place("gpio", "platform.gpio.out"), Some(GPIO_PLATFORM_HANDLE));
+        assert_eq!(grant_place("i2chid", "platform.i2c.out"), Some(I2CHID_PLATFORM_HANDLE));
     }
 
     #[test]

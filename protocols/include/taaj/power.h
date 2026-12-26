@@ -274,11 +274,13 @@ static inline size_t power_i2c_devices_encode(unsigned char *out, size_t room, c
     return at;
 }
 
-/* From a program on "power.watch" (platform-dev-1): the controllers only the ACPI namespace describes that power asked the kernel for and was granted (abi::device::PLATFORM) - AMD's and Intel's GPIO controllers for the gpio driver, AMD's I2C controllers for i2chid. Answered on `answer` with one PlatformDevice per controller, each carrying a copy of its device handle, then the channel closed. 17: 15 and 16 are m7-power-1's THERMAL and SAVINGS. Handles: answer. Its length, or 0 if it does not fit. */
-static inline size_t power_platform_devices_encode(unsigned char *out, size_t room)
+/* From the gpio driver on its "platform.gpio" or i2chid on its "platform.i2c" (platform-dev-1) - channels init grants those two services alone, never in the registry, never power.watch - passed on by init: the controllers only the ACPI namespace describes that power asked the kernel for and was granted (abi::device::PLATFORM) - AMD's and Intel's GPIO controllers for the gpio driver, AMD's I2C controllers for i2chid. `asker`: 1 the gpio driver, 2 i2chid - written by init from the channel the request came on, whatever the program put there; power tells each asker its own kind of controller only. Answered on `answer` with one PlatformDevice per controller, each carrying a copy of its device handle, then the channel closed. 17: 15 and 16 are m7-power-1's THERMAL and SAVINGS. Handles: answer. Its length, or 0 if it does not fit. */
+static inline size_t power_platform_devices_encode(unsigned char *out, size_t room, uint8_t asker)
 {
     size_t at = 0;
     if (!taaj_put_u8(out, room, &at, 17))
+        return 0;
+    if (!taaj_put_u8(out, room, &at, asker))
         return 0;
     return at;
 }

@@ -755,5 +755,5 @@ keyring 10 Answer reply status:u8 data:bytes
 power 2 I2cHid 14 &answer
 power 2 I2cDevices reply devices:bytes
 window 1 SessionChooser reply kind:u8 &channel
-power 2 PlatformDevices 17 &answer
+power 2 PlatformDevices 17 asker:u8 &answer
 power 2 PlatformDevice reply controller:bytes &device

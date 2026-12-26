@@ -370,10 +370,83 @@ pub fn watch_of(b: &[u8]) -> Option<(u16, &str)> {
     }
 }
 
+/// The bytes of AMD's GPIO registers a driver reaches: the pins' (4
+/// bytes each, up to 0x2DC) and the summary's (0x2F8-0x2FF):
+/// hid::gpio::amd's SUMMARY_HIGH + 4.
+pub const AMD_GPIO_SPAN: u64 = 0x300;
+
+/// Whether a controller's registers, as `granted` says where they are in
+/// its grant's pages, all lie in the `bar_size` bytes its device handle
+/// maps (the review of platform-dev-1: AMD's offset was not checked).
+/// AMD's from its first range's offset, AMD_GPIO_SPAN long; Intel's
+/// each community's range.
+pub fn registers_fit(granted: &Granted, bar_size: u64) -> bool {
+    let fits = |offset: u32, length: u64| u64::from(offset).checked_add(length).is_some_and(|end| end <= bar_size);
+    match granted.kind {
+        KIND_AMD_GPIO => granted.ranges.first().is_some_and(|&(offset, _)| fits(offset, AMD_GPIO_SPAN)),
+        _ => !granted.ranges.is_empty() && granted.ranges.iter().all(|&(offset, length)| fits(offset, u64::from(length))),
+    }
+}
+
+/// The most watchers gpio keeps, and the most on one pin.
+pub const WATCHERS_MAX: usize = 32;
+pub const WATCHERS_PER_PIN: usize = 4;
+
+/// Whether gpio takes a WATCH of `pin` on controller `path` ("*": any
+/// controller's), with `watched` (path, pin) already: only a pin the
+/// firmware says a HID-over-I2C device interrupts on - one power named
+/// for a controller gpio drives (`served`: each one's path and pins) -
+/// and within the caps.
+pub fn may_watch(served: &[(&str, &[u16])], watched: &[(&str, u16)], path: &str, pin: u16) -> Result<(), &'static str> {
+    if !served.iter().any(|(p, pins)| (path == "*" || *p == path) && pins.contains(&pin)) {
+        return Err("not a pin the firmware gives a device's interrupt on");
+    }
+    if watched.len() >= WATCHERS_MAX {
+        return Err("too many watchers");
+    }
+    if watched.iter().filter(|(p, n)| *p == path && *n == pin).count() >= WATCHERS_PER_PIN {
+        return Err("too many watchers of that pin");
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::i2c_hid;
+
+    #[test]
+    fn a_controllers_registers_must_lie_in_its_grant() {
+        let amd = |offset: u32| Granted { kind: KIND_AMD_GPIO, clock_khz: 0, hid: "AMDI0030".into(), path: "\\_SB_.GPIO".into(), ranges: alloc::vec![(offset, 0x400)], pins: alloc::vec![] };
+        assert!(registers_fit(&amd(0x500), 0x1000));
+        assert!(registers_fit(&amd(0xD00), 0x1000), "0xD00 + 0x300 is the page's end");
+        // The review of platform-dev-1: an offset past the page mapped.
+        assert!(!registers_fit(&amd(0xE00), 0x1000));
+        assert!(!registers_fit(&amd(u32::MAX), 0x1000));
+        let mut none = amd(0);
+        none.ranges.clear();
+        assert!(!registers_fit(&none, 0x1000));
+        let intel = |ranges: alloc::vec::Vec<(u32, u32)>| Granted { kind: KIND_INTEL_GPIO, clock_khz: 0, hid: "INT344B".into(), path: "\\_SB_.GPI0".into(), ranges, pins: alloc::vec![] };
+        assert!(registers_fit(&intel(alloc::vec![(0, 0x1000), (0x1000, 0x1000)]), 0x2000));
+        assert!(!registers_fit(&intel(alloc::vec![(0, 0x1000), (0x1800, 0x1000)]), 0x2000));
+    }
+
+    #[test]
+    fn gpio_watches_only_the_firmwares_pins_and_not_too_many() {
+        let pins: &[u16] = &[9, 0x2A];
+        let served = [("\\_SB_.GPIO", pins)];
+        assert_eq!(may_watch(&served, &[], "\\_SB_.GPIO", 9), Ok(()));
+        assert_eq!(may_watch(&served, &[], "*", 0x2A), Ok(()));
+        assert!(may_watch(&served, &[], "\\_SB_.GPIO", 10).is_err(), "a pin the firmware does not name");
+        assert!(may_watch(&served, &[], "*", 10).is_err(), "nor any controller's");
+        assert!(may_watch(&served, &[], "\\_SB_.GPI1", 9).is_err(), "a controller not driven");
+        let four = [("*", 9u16); WATCHERS_PER_PIN];
+        assert!(may_watch(&served, &four, "*", 9).is_err());
+        assert_eq!(may_watch(&served, &four, "*", 0x2A), Ok(()));
+        let many: alloc::vec::Vec<(&str, u16)> = (0..WATCHERS_MAX as u16).map(|n| ("x", n)).collect();
+        assert!(may_watch(&served, &many, "*", 0x2A).is_err());
+        assert_eq!(may_watch(&served, &many[1..], "*", 0x2A), Ok(()));
+    }
     use aml::{Error, Host, Interpreter};
 
     struct Nothing;

@@ -452,8 +452,9 @@ const WATCHED_MAX: usize = abi::WAIT_HANDLES_MAX as usize;
 /// init.power, the GPU's driver (desktop-8), the screens a display
 /// driver makes (K217), usbstorage's names (K78), power.watch (K159),
 /// pkgboot's channel while it runs (J102), /etc/init/enabled's reader
-/// while it reads (sshd-boot-1), and power's profile (K246).
-const WATCHED_OWN: usize = 11;
+/// while it reads (sshd-boot-1), power's profile (K246), and the gpio
+/// driver's and i2chid's platform.gpio and platform.i2c (platform-dev-1).
+const WATCHED_OWN: usize = 13;
 /// Each service's at most: its process, its watchdog's answers, its hold.
 const WATCHED_PER_SERVICE: usize = 3;
 // Every service init can start has a file (SERVICE_FILES): checked when
@@ -2500,6 +2501,14 @@ fn main() -> i64 {
     // events from then on. Only WATCH is taken here: switching off stays
     // init.power's, the shell's alone.
     let Ok((watch_in, watch_out)) = keeper.pair("watch.in") else { return 2 };
+    // The platform devices' askers (platform-dev-1): the gpio driver's
+    // "platform.gpio" and i2chid's "platform.i2c", granted by their own
+    // service files alone and never in the registry. Each request is
+    // passed on to power with its asker written here, from the channel -
+    // power tells each its own controllers. power.watch, which any
+    // program may be given, passes none (the review of platform-dev-1).
+    let Ok((platform_gpio_in, platform_gpio_out)) = keeper.pair("platform.gpio.in") else { return 2 };
+    let Ok((platform_i2c_in, platform_i2c_out)) = keeper.pair("platform.i2c.in") else { return 2 };
     // The settings' two channels (K150): to read and watch, and to change
     // too; and the audit log's (K113): records in, and reading them.
     let Ok((settings_in, settings_out)) = keeper.pair("settings.in") else { return 2 };
@@ -2770,7 +2779,7 @@ fn main() -> i64 {
     // Should a copy fail, the narrower handle stands in, never this one.
     let system_look = taaj::duplicate(system, abi::rights::ALL & !abi::rights::DEBUG).unwrap_or(system);
     let system_debug = taaj::duplicate(system, abi::rights::ALL).unwrap_or(system_look);
-    let named: [(&str, Handle); 162] = [
+    let named: [(&str, Handle); 164] = [
         ("interrupt", interrupt),
         ("input.first", input_first),
         ("input.second", input_second),
@@ -2786,6 +2795,8 @@ fn main() -> i64 {
         ("services.out", services_out),
         ("off.out", off_out),
         ("watch.out", watch_out),
+        ("platform.gpio.out", platform_gpio_out),
+        ("platform.i2c.out", platform_i2c_out),
         ("settings.in", settings_in),
         ("settings.out", settings_out),
         ("settings.change.in", settings_change_in),
@@ -3880,6 +3891,13 @@ fn main() -> i64 {
         count += 1;
         watched[count] = watch_in;
         let watch_index = count;
+        // And the platform devices' askers (platform-dev-1).
+        count += 1;
+        watched[count] = platform_gpio_in;
+        let platform_gpio_index = count;
+        count += 1;
+        watched[count] = platform_i2c_in;
+        let platform_i2c_index = count;
         // And power's profile (K246).
         count += 1;
         watched[count] = power_profile_rx;
@@ -3973,6 +3991,29 @@ fn main() -> i64 {
             let passed = n == 1 && devices::power::passed_from_watch(asked[0]);
             if passed && count == 1 && running && taaj::send(power_ask, &asked[..1], &handles[..1]).is_ok() {
                 continue;
+            }
+            for &handle in &handles[..count] {
+                let _ = taaj::close(handle);
+            }
+            continue;
+        }
+        if index == platform_gpio_index || index == platform_i2c_index {
+            // PLATFORM_DEVICES from the gpio driver or i2chid, on its own
+            // channel: passed on with the asker this channel is; anything
+            // else, or power not there, and the handles are closed.
+            let (channel, asker) = if index == platform_gpio_index {
+                (platform_gpio_in, devices::power::PLATFORM_FOR_GPIO)
+            } else {
+                (platform_i2c_in, devices::power::PLATFORM_FOR_I2C)
+            };
+            let mut asked = [0u8; 8];
+            let mut handles = [0u64; abi::MESSAGE_HANDLES_MAX as usize];
+            let Ok((n, count)) = taaj::receive(channel, &mut asked, &mut handles) else { continue };
+            let running = services.iter().any(|s| s.name == "power" && !s.given_up);
+            if let (Some(request), true) = (devices::power::platform_request(&asked[..n], count, asker), running) {
+                if taaj::send(power_ask, &request, &handles[..1]).is_ok() {
+                    continue;
+                }
             }
             for &handle in &handles[..count] {
                 let _ = taaj::close(handle);

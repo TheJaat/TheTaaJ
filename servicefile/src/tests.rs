@@ -270,6 +270,38 @@ fn the_files_init_is_built_with_are_right() {
             assert!(read.grants.iter().all(|grant| !grant.handle.starts_with("keyring")), "btd is granted a keyring handle");
         }
     }
+    // The platform devices (the review of platform-dev-1): the kernel's
+    // platform handle is power's alone; the channels init passes their
+    // requests on are the gpio driver's and i2chid's alone, each its own;
+    // nobody is given their receiving ends, and no name in the registry
+    // reaches them - the shell, which holds power.watch, among nobody.
+    for (name, text) in names.iter().zip(&texts) {
+        let read = service(name, text).unwrap();
+        for grant in &read.grants {
+            let owner = match grant.handle {
+                "platform" => Some("power"),
+                "platform.gpio.out" => Some("gpio"),
+                "platform.i2c.out" => Some("i2chid"),
+                handle if handle.starts_with("platform") => None,
+                _ => continue,
+            };
+            assert_eq!(owner, Some(name.as_str()), "{name} is granted {}: only {owner:?} may be", grant.handle);
+        }
+        for serve in &read.serves {
+            assert!(!serve.name.starts_with("platform") && serve.name != "power.platform", "{name} serves {}", serve.name);
+        }
+        assert!(read.uses.iter().all(|used| !used.starts_with("platform") && *used != "power.platform"), "{name} uses a platform name");
+        // gpio.pins (WATCH of any controller's pin, "*"): i2chid's alone.
+        assert!(*name == "i2chid" || !read.uses.contains(&"gpio.pins"), "{name} uses gpio.pins: only i2chid may");
+    }
+    let granted = |file: &str, handle: &str| {
+        let at = names.iter().position(|name| name == file).unwrap_or_else(|| panic!("{file}.service"));
+        service(file, &texts[at]).unwrap().grants.iter().any(|grant| grant.handle == handle)
+    };
+    assert!(granted("gpio", "platform.gpio.out") && granted("i2chid", "platform.i2c.out") && granted("power", "platform"));
+    for handle in ["platform", "platform.gpio.out", "platform.i2c.out", "platform.gpio.in", "platform.i2c.in"] {
+        assert!(!granted("shell", handle), "the shell is granted {handle}");
+    }
     // keyd serves keyring.bluetooth, its 8th grant (startup handle 7).
     let keyd = names.iter().position(|name| name == "keyd").expect("keyd.service");
     let keyd = service("keyd", &texts[keyd]).unwrap();

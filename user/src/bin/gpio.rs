@@ -6,7 +6,8 @@
 //!   0  gpio.pins: requests from i2chid - "tell me when pin P of
 //!      controller C fires" (devices::acpi_pins::WATCH), each with the
 //!      channel the news goes on
-//!   1  its names: power.watch
+//!   1  platform.gpio: its devices, asked of power through init
+//!      (devices::power::GPIO_PLATFORM_HANDLE)
 //!
 //! It asks power (abi::power::PLATFORM_DEVICES) which ACPI-only
 //! controllers the kernel granted. For each GPIO controller - AMD's FCH
@@ -41,13 +42,14 @@ taaj::program!(main);
 /// How long power has to answer: it answers once its AML is loaded.
 const ASK_PATIENCE: u64 = 15 * abi::TICKS_PER_SECOND;
 
-/// Where gpio.service's `grant names` puts its names (not
-/// `taaj::services()`: that is a shell's start's).
-const NAMES: u64 = 1;
+/// Where gpio.service puts platform.gpio, its channel to ask power for
+/// its devices on (through init).
+const PLATFORM: u64 = devices::power::GPIO_PLATFORM_HANDLE;
 /// Firings in a row with no pin pending before the line is let go of.
 const IDLE_FIRINGS_MAX: u32 = 1000;
 /// How long a level pin waits for its watcher's SERVED.
 const SERVED_PATIENCE: u64 = abi::TICKS_PER_SECOND / 10;
+const _: () = assert!(acpi_pins::AMD_GPIO_SPAN == gpio::amd::SUMMARY_HIGH as u64 + 4);
 
 /// A range of a controller's registers, mapped.
 #[derive(Clone, Copy)]
@@ -99,16 +101,17 @@ type Watchers = Arc<Mutex<Vec<(String, u16, Handle)>>>;
 
 fn ask_power() -> Vec<(Granted, Handle)> {
     let mut found = Vec::new();
-    let watch = taaj::startup_handle(NAMES).and_then(|names| taaj::services::Services::new(names).lookup("power.watch").ok());
-    let Some(watch) = watch else {
-        println!("[gpio] no power.watch to ask");
+    let Some(watch) = taaj::startup_handle(PLATFORM) else {
+        println!("[gpio] no platform.gpio to ask power on");
         return found;
     };
     let Ok((answer, theirs)) = taaj::channel_create() else {
         let _ = taaj::close(watch);
         return found;
     };
-    let sent = taaj::send(watch, &[abi::power::PLATFORM_DEVICES], &[theirs]);
+    let mut ask = [0u8; 2];
+    let n = protocols::power::PlatformDevices { asker: devices::power::PLATFORM_FOR_GPIO }.encode(&mut ask).unwrap_or(0);
+    let sent = taaj::send(watch, &ask[..n], &[theirs]);
     let _ = taaj::close(watch);
     if sent.is_err() {
         let _ = taaj::close(answer);
@@ -136,7 +139,11 @@ fn ask_power() -> Vec<(Granted, Handle)> {
 /// A GPIO controller started: its pins set, its line waited on by a
 /// thread of its own.
 fn start(granted: &Granted, device: Handle, watchers: &Watchers) -> Result<(), String> {
-    let (registers, _bar) = taaj::device::bar(device, 0).map_err(|e| alloc::format!("no registers ({e:?})"))?;
+    let (registers, bar) = taaj::device::bar(device, 0).map_err(|e| alloc::format!("no registers ({e:?})"))?;
+    if !acpi_pins::registers_fit(granted, bar.size) {
+        let _ = taaj::close(registers);
+        return Err(alloc::format!("its registers as power says are not all in its {:#x} bytes", bar.size));
+    }
     let base = taaj::memory_map(registers, true).map_err(|e| alloc::format!("its registers would not map ({e:?})"))?;
     let at = |offset: u32| Mapped(base.wrapping_add(offset as usize));
     let mut pins = match granted.kind {
@@ -184,10 +191,24 @@ fn serve(mut pins: Pins, line: Handle, path: String, levels: Vec<u16>, watchers:
             return;
         }
         for &pin in &fired {
-            let theirs: Vec<Handle> = watchers.lock().iter().filter(|(p, n, _)| (*p == path || p == "*") && *n == pin).map(|&(_, _, h)| h).collect();
-            for channel in &theirs {
-                let _ = taaj::send(*channel, &[acpi_pins::FIRED], &[]);
-            }
+            // Told under the list's lock (a send does not wait): a watcher
+            // whose end is closed is taken out and its handle let go there
+            // and then, so that no other controller's thread can close the
+            // same number once it is a new watcher's.
+            let theirs: Vec<Handle> = {
+                let mut list = watchers.lock();
+                let mut gone = Vec::new();
+                for &(ref p, n, channel) in list.iter() {
+                    if (*p == path || p == "*") && n == pin && taaj::send(channel, &[acpi_pins::FIRED], &[]) == Err(taaj::Error::PeerClosed) {
+                        gone.push(channel);
+                    }
+                }
+                list.retain(|&(_, _, h)| !gone.contains(&h));
+                for channel in gone {
+                    let _ = taaj::close(channel);
+                }
+                list.iter().filter(|(p, n, _)| (*p == path || p == "*") && *n == pin).map(|&(_, _, h)| h).collect()
+            };
             if levels.contains(&pin) {
                 // Masked until served (hid::gpio): the watcher's word, or
                 // the patience - never for good.
@@ -211,13 +232,19 @@ fn main() -> i64 {
     let watchers: Watchers = Arc::new(Mutex::new(Vec::new()));
     let controllers = ask_power();
     let mut started = 0;
+    // The controllers driven and the firmware's pins on each: the only
+    // pins watched.
+    let mut served: Vec<(String, Vec<u16>)> = Vec::new();
     for (granted, device) in &controllers {
         if !matches!(granted.kind, acpi_pins::KIND_AMD_GPIO | acpi_pins::KIND_INTEL_GPIO) {
             let _ = taaj::close(*device);
             continue;
         }
         match start(granted, *device, &watchers) {
-            Ok(()) => started += 1,
+            Ok(()) => {
+                started += 1;
+                served.push((granted.path.clone(), granted.pins.iter().map(|&(pin, _)| pin).collect()));
+            }
             Err(why) => println!("[gpio] {} ({}): not started - {why}", granted.path, granted.hid),
         }
     }
@@ -233,8 +260,19 @@ fn main() -> i64 {
         };
         match (acpi_pins::watch_of(&message[..n]), count) {
             (Some((pin, path)), 1) => {
-                println!("[gpio] pin {pin:#x} of {path} watched");
-                watchers.lock().push((String::from(path), pin, handles[0]));
+                let mut watchers = watchers.lock();
+                let served: Vec<(&str, &[u16])> = served.iter().map(|(p, pins)| (p.as_str(), &pins[..])).collect();
+                let watched: Vec<(&str, u16)> = watchers.iter().map(|(p, n, _)| (p.as_str(), *n)).collect();
+                match acpi_pins::may_watch(&served, &watched, path, pin) {
+                    Ok(()) => {
+                        println!("[gpio] pin {pin:#x} of {path} watched");
+                        watchers.push((String::from(path), pin, handles[0]));
+                    }
+                    Err(why) => {
+                        println!("[gpio] pin {pin:#x} of {path} not watched - {why}");
+                        let _ = taaj::close(handles[0]);
+                    }
+                }
             }
             (_, count) => {
                 for &handle in &handles[..count] {

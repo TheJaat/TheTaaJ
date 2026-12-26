@@ -9,6 +9,8 @@
 //!      `taaj::services()`, which is a shell's start's (startup::SERVICES
 //!      flag): a service file's program has its names at its grant's
 //!      place (platform-dev-1; until then i2chid never reached power)
+//!   3  platform.i2c: its devices, asked of power through init
+//!      (devices::power::I2CHID_PLATFORM_HANDLE) - never on power.watch
 //!
 //! What is on a controller only the firmware says: power, which runs
 //! the AML interpreter, is asked through "power.watch"
@@ -209,15 +211,17 @@ fn idle() -> i64 {
 
 /// The controllers power was granted that are AMD's I2C ones
 /// (abi::power::PLATFORM_DEVICES, platform-dev-1): each told, with its
-/// device handle. None where power has none, or no power.watch.
+/// device handle. None where power has none, or no platform.i2c.
 fn acpi_controllers() -> Vec<(Granted, Handle)> {
     let mut found = Vec::new();
-    let Some(watch) = lookup("power.watch") else { return found };
+    let Some(watch) = taaj::startup_handle(devices::power::I2CHID_PLATFORM_HANDLE) else { return found };
     let Ok((answer, theirs)) = taaj::channel_create() else {
         let _ = taaj::close(watch);
         return found;
     };
-    let sent = taaj::send(watch, &[abi::power::PLATFORM_DEVICES], &[theirs]);
+    let mut ask = [0u8; 2];
+    let n = protocols::power::PlatformDevices { asker: devices::power::PLATFORM_FOR_I2C }.encode(&mut ask).unwrap_or(0);
+    let sent = taaj::send(watch, &ask[..n], &[theirs]);
     let _ = taaj::close(watch);
     if sent.is_err() {
         let _ = taaj::close(answer);
