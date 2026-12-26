@@ -859,7 +859,23 @@ static void abandoned_connects(const struct sockaddr_in *named)
     }
     if (refused)
         printf("cnet: abandoned connects: %d of %d not started (errno %d)\n", refused, ABANDONED, errno);
-    check(started == ABANDONED, "connects given up before made, more than there are places: each one's place given back");
+    check(started == ABANDONED, "connects given up before made, more than there are places: each started");
+    /* A non-blocking connect is answered later (SO_ERROR): whether the
+     * places were given back is what the next connect finds - made, not
+     * ENOBUFS. */
+    int l = socket(AF_INET, SOCK_STREAM, 0), c = socket(AF_INET, SOCK_STREAM, 0);
+    struct sockaddr_in here = loopback(0), other;
+    socklen_t length = sizeof other;
+    int made = 0;
+    if (bind(l, ADDRESS(here), sizeof here) == 0 && listen(l, 4) == 0 && getsockname(l, ADDRESS(other), &length) == 0) {
+        fcntl(c, F_SETFL, O_NONBLOCK);
+        errno = 0;
+        int r = connect(c, ADDRESS(other), sizeof other);
+        made = r == 0 || (errno == EINPROGRESS && writable_within(c, 10000) && socket_error(c) == 0);
+    }
+    check(made, "and a connect after them is made: their places were given back");
+    close(c);
+    close(l);
 }
 
 static void unfinished_connects(const struct sockaddr_in *refused)
