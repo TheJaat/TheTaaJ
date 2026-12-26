@@ -48,7 +48,11 @@
 //! file (each object's changes kept, the later one's where both changed
 //! a byte); the result goes to the file and into every object's page
 //! there - only the bytes that differ from what that page held, so a
-//! mapping's write made meanwhile elsewhere in the page stays.
+//! mapping's write made meanwhile elsewhere in the page stays. An
+//! object whose page is on its way out when those bytes come (its STORE
+//! being made) gets a guard, as for a write() (below), and the bytes are
+//! put into it again once its STORE is read (`redo`): its STORE, made
+//! before them, never undoes them.
 //!
 //! **A STORE older than a write.** The kernel may be making a STORE of a
 //! dirty page while a write() is served: the STORE then brings the
@@ -59,6 +63,15 @@
 //! or the page moving, notes a guard: the bytes it wrote, and the count
 //! up to which messages are older than it. Such a STORE is written to the
 //! file except where the guard is.
+//!
+//! **A STORE is a merge.** A page's bytes and the file's agree when the
+//! page is filled, and every change the file gets after - a write(),
+//! another object's write-back, a stream - is put into the page in place,
+//! or, if the page is on its way out, guarded. So a STORE's base, the
+//! file as the page last agreed with it, is the file now except where a
+//! guard is: a byte that differs from the file outside the guards is the
+//! mapping's own change, and is written; a guarded byte is the file's
+//! newer one, and is kept.
 //!
 //! **Which file.** An object follows the open files that hold it (their
 //! nodes, `follow`): the node table moves a node with a rename of its
@@ -79,7 +92,22 @@
 //! **Errors.** A dirty page that could not be written is noted on its
 //! object and told to the next fsync or msync(MS_SYNC) of the file
 //! (STAT with `protocol::STAT_SYNC`), as Linux tells a write-back error.
+//!
+//! **Room.** The service counts the pages it has placed (the kernel says
+//! whether a page was placed) less those sent back or dropped. All the
+//! objects together keep within a room of pages (`room_pages`). A FILL
+//! that finds the room full makes room first: the oldest pages placed,
+//! across every object, are dropped by the service itself
+//! (SUPPLY_EVICT) - clean ones at once, dirty ones once written back. A
+//! touch is never ended because of what others touched: if nothing can
+//! be dropped, the FILL waits (`waiting`) and is answered when room is
+//! made.
+//!
+//! **Which file, by node.** A request finds the objects of its file by
+//! path, or by the store's identity as it is now - a file given a second
+//! name after it was mapped is found through either.
 
+use alloc::collections::VecDeque;
 use alloc::string::String;
 use alloc::vec::Vec;
 
@@ -133,9 +161,34 @@ impl Take {
     }
 }
 
+/// What a supply of a page did (MEMORY_SUPPLY's answer).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Supply {
+    /// The page is placed: counted.
+    Placed,
+    /// There already, or on its way in or out: nothing placed.
+    NotPlaced,
+    /// Refused (no memory now): the kernel asks again, or tells its
+    /// toucher; nothing placed.
+    Refused,
+    /// The object is gone.
+    Gone,
+}
+
+/// What the service's drop of a page did (SUPPLY_EVICT).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Evict {
+    /// Dropped: no message comes for it.
+    Evicted,
+    /// Dirty, not there or moving: left as it was.
+    Kept,
+    /// The object is gone.
+    Gone,
+}
+
 /// The kernel's side of an object, as the service sees it: taaj's
-/// memory_supply_write and memory_take_dirty in the service, a model in
-/// the tests.
+/// memory_supply_write, memory_take_dirty, memory_supply_placed,
+/// memory_lose and memory_evict in the service, a model in the tests.
 pub trait Kernel {
     /// SUPPLY_WRITE: what it found, and the page's count of STOREs and
     /// DROPs sent.
@@ -144,6 +197,13 @@ pub trait Kernel {
     /// bytes in `out` if taken), and the object's count of STOREs and
     /// DROPs sent.
     fn take_dirty(&mut self, object: u64, from: u64, out: &mut [u8]) -> (Take, u32);
+    /// The answer to a FILL: a page's bytes at `offset`.
+    fn supply_page(&mut self, object: u64, offset: u64, bytes: &[u8]) -> Supply;
+    /// The page at `offset` cannot be had (its file unreadable, K294):
+    /// its toucher is told. False if the object is gone.
+    fn lose_page(&mut self, object: u64, offset: u64) -> bool;
+    /// SUPPLY_EVICT: the clean page at `offset` dropped by the service.
+    fn drop_clean(&mut self, object: u64, offset: u64) -> Evict;
 }
 
 /// A STORE must be read before going on: of page `page` of file `index`
@@ -178,12 +238,10 @@ pub enum Located {
 pub struct SharedFile {
     /// The pager's number: the key in every FILL, STORE and DROP.
     pub id: u64,
-    /// The file's path, followed through its holders' nodes.
+    /// The file's path, followed through its holders' nodes. Which file
+    /// it is is asked of the store when needed (`same_file`), never kept:
+    /// a file may get a second name, or lose one, while it is mapped.
     pub path: String,
-    /// The file's identity (Store::identity) when the object was made, if
-    /// the store has one (a file with more than one name): requests
-    /// through another name of the same file find it too.
-    pub identity: Option<u64>,
     /// The service's handle for its pager's work (WRITE and PAGER, no
     /// READ: it does not keep the object alive).
     pub object: u64,
@@ -199,8 +257,11 @@ pub struct SharedFile {
     pub pages: u64,
     /// Pages given at least once, a bit each: what was read of the file.
     given: Vec<u64>,
-    /// Pages there now, as far as the service knows: given, less those
-    /// sent back (STORE or DROP). What the room counts.
+    /// Pages there now, a bit each, as far as the service knows: placed
+    /// (the kernel said so), less those sent back (STORE or DROP) or
+    /// dropped by the service.
+    present: Vec<u64>,
+    /// How many bits of `present` are set: what the room counts.
     pub resident: u64,
     /// STOREs and DROPs read so far of each page that had one, wrapping.
     stores: Vec<(u64, u16)>,
@@ -219,17 +280,17 @@ pub struct SharedFile {
 }
 
 impl SharedFile {
-    pub fn new(id: u64, path: &str, identity: Option<u64>, object: u64, pages: u64) -> SharedFile {
+    pub fn new(id: u64, path: &str, object: u64, pages: u64) -> SharedFile {
         SharedFile {
             id,
             path: String::from(path),
-            identity,
             object,
             strong: 0,
             channel: 0,
             held: true,
             pages,
             given: alloc::vec![0; pages.div_ceil(64) as usize],
+            present: alloc::vec![0; pages.div_ceil(64) as usize],
             resident: 0,
             stores: Vec::new(),
             sent_read: 0,
@@ -244,11 +305,28 @@ impl SharedFile {
         page < self.pages && self.given[(page / 64) as usize] & (1 << (page % 64)) != 0
     }
 
-    /// Page `page` given to the kernel (a FILL answered): there now.
+    /// Whether page `page` is there, as far as the service knows.
+    pub fn is_present(&self, page: u64) -> bool {
+        page < self.pages && self.present[(page / 64) as usize] & (1 << (page % 64)) != 0
+    }
+
+    /// Page `page` placed by the kernel (a FILL answered, and the kernel
+    /// said it placed it): there now. Counted once, however often said.
     pub fn supplied(&mut self, page: u64) {
         if page < self.pages {
             self.given[(page / 64) as usize] |= 1 << (page % 64);
-            self.resident += 1;
+            if !self.is_present(page) {
+                self.present[(page / 64) as usize] |= 1 << (page % 64);
+                self.resident += 1;
+            }
+        }
+    }
+
+    /// Page `page` not there any more: sent back, or dropped.
+    fn gone(&mut self, page: u64) {
+        if self.is_present(page) {
+            self.present[(page / 64) as usize] &= !(1 << (page % 64));
+            self.resident -= 1;
         }
     }
 
@@ -264,7 +342,7 @@ impl SharedFile {
 
     fn count_store(&mut self, page: u64) -> u16 {
         self.sent_read = self.sent_read.wrapping_add(1);
-        self.resident = self.resident.saturating_sub(1);
+        self.gone(page);
         match self.stores.iter_mut().find(|(p, _)| *p == page) {
             Some((_, count)) => {
                 *count = count.wrapping_add(1);
@@ -309,6 +387,17 @@ pub struct Shared {
     /// The page size.
     pub page: u64,
     next: u64,
+    /// Pages placed, oldest first: (id, page). An entry whose page is not
+    /// there any more is passed over (and dropped now and then).
+    age: VecDeque<(u64, u64)>,
+    /// FILLs that found no room and nothing to drop: (id, page), answered
+    /// when room is made (`retry_waiting`).
+    waiting: Vec<(u64, u64)>,
+    /// Bytes of the file to put into an object's pages again: (id,
+    /// offset, length) - another object's write-back, or a write(), that
+    /// found the page moving. Done first at the next write-back of that
+    /// object, so no dirty page of it is taken with old bytes there.
+    redo: Vec<(u64, u64, u64)>,
 }
 
 /// The most files mapped shared at once: each holds a channel and a port
@@ -317,39 +406,42 @@ pub const SHARED_MAX: usize = 64;
 
 /// The pages the shared objects may hold, all together: half of what the
 /// service's limit leaves past `headroom` (the room it keeps for its own
-/// work: MAP's MAP_HEADROOM). Counted in pages there (`resident`), not
-/// in the objects' sizes: a big file mapped and touched here and there
-/// costs what it touched.
+/// work: MAP's MAP_HEADROOM), and never less than ROOM_MIN. Counted in
+/// pages there (`resident`), not in the objects' sizes: a big file
+/// mapped and touched here and there costs what it touched.
 pub fn room_pages(limit: u64, headroom: u64, page: u64) -> u64 {
-    limit.saturating_sub(headroom) / 2 / page.max(1)
+    (limit.saturating_sub(headroom) / 2 / page.max(1)).max(ROOM_MIN)
 }
 
-/// How a FILL is answered (`fill_budget`).
+/// The fewest pages the room has: enough for a few touchers at once.
+pub const ROOM_MIN: u64 = 64;
+
+/// The most pages one making of room drops (`make_room`): a FILL's
+/// read-ahead, so that the next FILLs find room without each dropping.
+pub const DROP_BATCH: u64 = 16;
+
+/// What became of a FILL (`Shared::fill`).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Budget {
-    /// Up to this many pages (the one asked for and those after it).
-    Run(u64),
-    /// The page asked for alone would take the service past its own
-    /// headroom: it is lost - its toucher ended and told, "a page lost"
-    /// - rather than the service left without memory for everyone.
-    Lose,
+pub enum Filled {
+    /// Answered (or told it cannot be had: its own file unreadable).
+    Done,
+    /// No room, and nothing could be dropped: it waits, and is answered
+    /// when room is made (`retry_waiting`). Its toucher waits too - it is
+    /// never ended for what others touched.
+    Waiting,
+    /// The object is gone.
+    Gone,
 }
 
-/// A FILL's budget: the page asked for and up to `ahead - 1` more, as
-/// long as the objects' pages there (`resident`) stay within `room`
-/// pages; past the room, the page asked for alone, while the service's
-/// memory (`used` of `limit`) keeps `headroom` free after it; past that,
-/// Lose.
-pub fn fill_budget(resident: u64, room: u64, ahead: u64, used: u64, limit: u64, headroom: u64, page: u64) -> Budget {
-    let left = room.saturating_sub(resident);
-    if left > 0 {
-        return Budget::Run(ahead.clamp(1, left));
-    }
-    if used.saturating_add(page).saturating_add(headroom) <= limit {
-        Budget::Run(1)
-    } else {
-        Budget::Lose
-    }
+/// A message on an object's channel (`Shared::message`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Message<'a> {
+    /// FILL of this page.
+    Fill(u64),
+    /// STORE of this page, its bytes.
+    Store(u64, &'a [u8]),
+    /// DROP of this page.
+    Drop(u64),
 }
 
 /// The bytes a request changes in its file, by its op (`written`'s
@@ -390,7 +482,7 @@ pub fn write_length(op: u8, data: &[u8]) -> u64 {
 
 impl Shared {
     pub fn new(page: u64) -> Shared {
-        Shared { files: Vec::new(), page, next: 1 }
+        Shared { files: Vec::new(), page, next: 1, age: VecDeque::new(), waiting: Vec::new(), redo: Vec::new() }
     }
 
     pub fn is_empty(&self) -> bool {
@@ -435,13 +527,20 @@ impl Shared {
 
     /// The file's object for a mapping that ends at `end`: the newest one
     /// of this file long enough, if any.
-    pub fn find(&self, path: &str, identity: Option<u64>, end: u64) -> Option<usize> {
-        self.files.iter().rposition(|file| file.held && !file.detached && same_file(file, path, identity) && file.pages * self.page >= end)
+    pub fn find(&self, store: &mut impl Store, path: &str, end: u64) -> Option<usize> {
+        let identity = store.identity(path);
+        (0..self.files.len()).rev().find(|&i| {
+            let file = &self.files[i];
+            file.held && !file.detached && file.pages * self.page >= end && same_file(store, file, path, identity)
+        })
     }
 
-    /// The objects of the file at `path` (whose identity is `identity`).
-    pub fn of_file(&self, path: &str, identity: Option<u64>) -> Vec<usize> {
-        (0..self.files.len()).filter(|&i| !self.files[i].detached && same_file(&self.files[i], path, identity)).collect()
+    /// The objects of the file at `path` - by its path, or by the store's
+    /// identity of it as it is now (a second name given since it was
+    /// mapped, or the name it was mapped by gone).
+    pub fn of_file(&self, store: &mut impl Store, path: &str) -> Vec<usize> {
+        let identity = store.identity(path);
+        (0..self.files.len()).filter(|&i| !self.files[i].detached && same_file(store, &self.files[i], path, identity)).collect()
     }
 
     /// The open file numbered `key` in the port's keys, node `node`,
@@ -486,6 +585,176 @@ impl Shared {
             }
         }
         first
+    }
+
+    /// A message on the channel of the object `id`, handled: its paths
+    /// followed first (`follow`, through `locate`) - a rename or a removal
+    /// served since, whatever it named, moved them - then a FILL answered
+    /// (`fill`), a STORE written (`stored`), a DROP counted. Gone if the
+    /// object is (Filled::Gone); a STORE that could not be written is
+    /// noted on it for the next sync.
+    #[allow(clippy::too_many_arguments)]
+    pub fn message(&mut self, store: &mut impl Store, kernel: &mut impl Kernel, locate: impl FnMut(usize) -> Located, id: u64, message: Message, room: u64, ahead: u64, buffer: &mut Vec<u8>) -> Filled {
+        self.follow(locate);
+        let Some(index) = self.index_of(id) else { return Filled::Gone };
+        match message {
+            Message::Fill(page) => self.fill(store, kernel, index, page, room, ahead, buffer),
+            Message::Store(page, bytes) => {
+                let _ = self.stored(store, index, page, Some(bytes));
+                Filled::Done
+            }
+            Message::Drop(page) => {
+                let _ = self.stored(store, index, page, None);
+                Filled::Done
+            }
+        }
+    }
+
+    /// A FILL of page `page` of file `index`: the page and up to
+    /// `ahead - 1` after it read and supplied, within `room` pages for all
+    /// the objects together. The room full, room is made first
+    /// (`make_room`); if none can be, the FILL waits. Only pages the
+    /// kernel placed are counted. A page whose file cannot be read is lost
+    /// (its toucher told: its own file's fault, K294).
+    #[allow(clippy::too_many_arguments)]
+    pub fn fill(&mut self, store: &mut impl Store, kernel: &mut impl Kernel, index: usize, page: u64, room: u64, ahead: u64, buffer: &mut Vec<u8>) -> Filled {
+        if page >= self.files[index].pages {
+            return Filled::Done;
+        }
+        let id = self.files[index].id;
+        if self.resident() >= room {
+            self.make_room(store, kernel, ahead.clamp(1, DROP_BATCH));
+        }
+        // `make_room` may have found this object gone.
+        let Some(index) = self.index_of(id) else { return Filled::Gone };
+        let left = room.saturating_sub(self.resident());
+        if left == 0 {
+            if !self.waiting.contains(&(id, page)) {
+                self.waiting.push((id, page));
+            }
+            return Filled::Waiting;
+        }
+        let object = self.files[index].object;
+        let count = match self.fill_run(store, index, page, ahead.clamp(1, left), buffer) {
+            Ok(count) => count,
+            Err(_) => return if kernel.lose_page(object, page * self.page) { Filled::Done } else { Filled::Gone },
+        };
+        for k in 0..count {
+            let at = page + k;
+            let bytes = &buffer[(k * self.page) as usize..((k + 1) * self.page) as usize];
+            match kernel.supply_page(object, at * self.page, bytes) {
+                Supply::Placed => {
+                    self.files[index].supplied(at);
+                    self.age.push_back((id, at));
+                }
+                Supply::NotPlaced => {}
+                // No memory now: the rest when asked (the kernel asks
+                // again for the one asked, or tells its toucher).
+                Supply::Refused => break,
+                Supply::Gone => return Filled::Gone,
+            }
+        }
+        // Entries of pages gone since, let go now and then.
+        if self.age.len() as u64 > 2 * self.resident() + 64 {
+            let files = &self.files;
+            let mut seen = alloc::collections::BTreeSet::new();
+            self.age.retain(|&(id, page)| files.iter().any(|file| file.id == id && file.is_present(page)) && seen.insert((id, page)));
+        }
+        Filled::Done
+    }
+
+    /// Room made for up to `want` pages: the oldest pages placed, across
+    /// every object, dropped by the service (SUPPLY_EVICT). A dirty one
+    /// cannot be: if too few clean ones were, every object's dirty pages
+    /// are written back (they are clean then) and the oldest tried once
+    /// more. Returns how many were dropped.
+    pub fn make_room(&mut self, store: &mut impl Store, kernel: &mut impl Kernel, want: u64) -> u64 {
+        let mut dropped = self.drop_oldest(kernel, want);
+        if dropped < want {
+            // Each file's objects together, as `write_back` wants them.
+            let mut groups: Vec<Vec<usize>> = Vec::new();
+            for index in 0..self.files.len() {
+                if self.files[index].detached || self.files[index].resident == 0 || groups.iter().any(|group| group.contains(&index)) {
+                    continue;
+                }
+                let path = self.files[index].path.clone();
+                groups.push(self.of_file(store, &path));
+            }
+            for group in groups {
+                // A page moving is on its way out anyway.
+                let _ = self.write_back(store, kernel, &group);
+            }
+            dropped += self.drop_oldest(kernel, want - dropped);
+        }
+        dropped
+    }
+
+    /// `make_room`'s look along the oldest pages: each there is asked to
+    /// go; one kept (dirty, or moving) goes to the back.
+    fn drop_oldest(&mut self, kernel: &mut impl Kernel, want: u64) -> u64 {
+        let mut dropped = 0;
+        let mut looks = self.age.len();
+        while dropped < want && looks > 0 {
+            looks -= 1;
+            let Some((id, page)) = self.age.pop_front() else { break };
+            let Some(index) = self.index_of(id) else { continue };
+            if !self.files[index].is_present(page) {
+                continue;
+            }
+            match kernel.drop_clean(self.files[index].object, page * self.page) {
+                Evict::Evicted => {
+                    self.files[index].gone(page);
+                    dropped += 1;
+                }
+                Evict::Kept => self.age.push_back((id, page)),
+                Evict::Gone => {}
+            }
+        }
+        dropped
+    }
+
+    /// The FILLs that waited for room, tried again (each `fill`): the ids
+    /// of objects found gone meanwhile.
+    pub fn retry_waiting(&mut self, store: &mut impl Store, kernel: &mut impl Kernel, room: u64, ahead: u64, buffer: &mut Vec<u8>) -> Vec<u64> {
+        let mut gone = Vec::new();
+        for (id, page) in core::mem::take(&mut self.waiting) {
+            let Some(index) = self.index_of(id) else { continue };
+            if self.fill(store, kernel, index, page, room, ahead, buffer) == Filled::Gone {
+                gone.push(id);
+            }
+        }
+        gone
+    }
+
+    /// FILLs waiting for room (for the service's log and the tests).
+    pub fn waiting(&self) -> usize {
+        self.waiting.len()
+    }
+
+    /// `length` bytes at `offset` of the file of object `id` to put into
+    /// its pages again before its next write-back takes any (`redo`): a
+    /// `written` that gave up on a page that stayed moving.
+    pub fn defer(&mut self, id: u64, offset: u64, length: u64) {
+        self.redo.push((id, offset, length));
+    }
+
+    /// The `redo` of the objects `group`, done (`written` each): Pending
+    /// if a page is moving still - what is left stays for the next time.
+    fn redo_for(&mut self, store: &mut impl Store, kernel: &mut impl Kernel, group: &[usize]) -> Result<(), Pending> {
+        let ids: Vec<u64> = group.iter().map(|&index| self.files[index].id).collect();
+        let mut at = 0;
+        while at < self.redo.len() {
+            let (id, offset, length) = self.redo[at];
+            if !ids.contains(&id) {
+                at += 1;
+                continue;
+            }
+            if let Some(index) = self.index_of(id) {
+                self.written(store, kernel, index, offset, length, 0)?;
+            }
+            self.redo.remove(at);
+        }
+        Ok(())
     }
 
     /// The pages a FILL of page `first` of file `index` answers, read into
@@ -568,6 +837,9 @@ impl Shared {
     /// are. A write that fails is noted on the object, for fsync.
     pub fn write_back(&mut self, store: &mut impl Store, kernel: &mut impl Kernel, group: &[usize]) -> Result<(), Pending> {
         let page_size = self.page;
+        // Bytes still to put into a page first: until they are, a take of
+        // that page would bring old bytes to the merge.
+        self.redo_for(store, kernel, group)?;
         let mut taken: Vec<(usize, u64, Vec<u8>)> = Vec::new();
         let mut pending = None;
         'objects: for &index in group {
@@ -659,9 +931,30 @@ impl Shared {
                         continue;
                     }
                     let run = i + (i..within).take_while(|&j| was[j] != merged[j]).count();
-                    // Not there, or moving: its next fill, or the STORE
-                    // on its way, is read with the file's bytes after it.
-                    let _ = kernel.write(object, page * page_size + i as u64, &merged[i..run]);
+                    let offset = page * page_size + i as u64;
+                    let (found, sent) = kernel.write(object, offset, &merged[i..run]);
+                    let file = &mut self.files[index];
+                    match found {
+                        Found::Done => file.written_in_place(page, sent),
+                        // Not there: its next fill reads the file - but a
+                        // STORE of it made before these bytes may still
+                        // be on its way, and must not undo them.
+                        Found::NotThere => {
+                            if sent != file.stores_read(page) {
+                                file.guard(page, i, run, sent);
+                            }
+                        }
+                        // On its way out (the second review): its STORE,
+                        // made before these bytes, is guarded - and if
+                        // the page stays after all, the bytes are put in
+                        // again before its next take (`redo`).
+                        Found::Moving => {
+                            file.guard(page, i, run, sent.wrapping_add(1));
+                            let id = file.id;
+                            self.redo.push((id, offset, (run - i) as u64));
+                        }
+                        Found::Gone => {}
+                    }
                     i = run;
                 }
             }
@@ -716,11 +1009,12 @@ impl Shared {
     }
 }
 
-fn same_file(file: &SharedFile, path: &str, identity: Option<u64>) -> bool {
-    match (file.identity, identity) {
-        (Some(a), Some(b)) => a == b,
-        _ => file.path == path,
-    }
+/// Whether `file` is the file at `path`, whose identity now is
+/// `identity`: the same path, or the same identity asked of the store
+/// now for the object's own path (never one kept from when it was made:
+/// `ln A B` after A was mapped makes B the same file).
+fn same_file(store: &mut impl Store, file: &SharedFile, path: &str, identity: Option<u64>) -> bool {
+    file.path == path || identity.is_some_and(|identity| store.identity(&file.path) == Some(identity))
 }
 
 /// `out.len()` bytes of `path` at `offset`, zeros past its end.
@@ -772,12 +1066,16 @@ mod tests {
         sent: HashMap<u64, u16>,
         sent_all: u32,
         queue: Vec<(u64, Option<Vec<u8>>)>,
+        /// Pages told lost (K294).
+        lost: Vec<u64>,
     }
 
     /// Every object, by the pager's handle to it.
     #[derive(Default)]
     struct Kernel {
         objects: HashMap<u64, Object>,
+        /// Objects gone (their mappings all unmapped).
+        gone: HashSet<u64>,
     }
 
     impl Kernel {
@@ -848,6 +1146,30 @@ mod tests {
             object.dirty.remove(&page);
             (Take::Taken(page), sent)
         }
+        fn supply_page(&mut self, handle: u64, offset: u64, bytes: &[u8]) -> Supply {
+            if self.gone.contains(&handle) {
+                return Supply::Gone;
+            }
+            let object = self.object(handle);
+            let page = offset / PAGE;
+            if object.there.contains_key(&page) {
+                return Supply::NotPlaced;
+            }
+            object.there.insert(page, bytes.to_vec());
+            Supply::Placed
+        }
+        fn lose_page(&mut self, handle: u64, offset: u64) -> bool {
+            self.object(handle).lost.push(offset / PAGE);
+            !self.gone.contains(&handle)
+        }
+        fn drop_clean(&mut self, handle: u64, offset: u64) -> Evict {
+            let object = self.object(handle);
+            let page = offset / PAGE;
+            if object.dirty.contains(&page) || object.moving.get(&page).is_some_and(|&left| left > 0) || object.there.remove(&page).is_none() {
+                return Evict::Kept;
+            }
+            Evict::Evicted
+        }
     }
 
     fn file_of(store: &mut RamStore, path: &str) -> Vec<u8> {
@@ -864,7 +1186,7 @@ mod tests {
         store.write("f", 0, bytes).unwrap();
         let mut shared = Shared::new(PAGE);
         let id = shared.next_id();
-        shared.files.push(SharedFile::new(id, "f", store.identity("f"), 7, pages));
+        shared.files.push(SharedFile::new(id, "f", 7, pages));
         (shared, Kernel::default(), store)
     }
 
@@ -875,7 +1197,7 @@ mod tests {
     /// A second object of the same file, of `pages` pages (handle 8).
     fn second_object(shared: &mut Shared, pages: u64) -> usize {
         let id = shared.next_id();
-        shared.files.push(SharedFile::new(id, "f", None, 8, pages));
+        shared.files.push(SharedFile::new(id, "f", 8, pages));
         shared.files.len() - 1
     }
 
@@ -899,7 +1221,7 @@ mod tests {
     /// dirty pages written back (STOREs read when asked), then `change` -
     /// the request - then the bytes its op changed put into the pages.
     fn request(shared: &mut Shared, kernel: &mut Kernel, store: &mut RamStore, op: u8, number: u64, data: &[u8]) {
-        let group = shared.of_file("f", None);
+        let group = shared.of_file(store, "f");
         for _ in 0..8 {
             match shared.write_back(store, kernel, &group) {
                 Ok(()) => break,
@@ -1002,7 +1324,7 @@ mod tests {
         // the write's bytes go in, the mapping's byte stays.
         let (mut shared, mut kernel, mut store) = mapped(1, b'.');
         touch(&mut shared, &mut kernel, &mut store, 0, 0);
-        let group = shared.of_file("f", None);
+        let group = shared.of_file(&mut store, "f");
         assert_eq!(shared.write_back(&mut store, &mut kernel, &group), Ok(()));
         kernel.map_write(7, 10, b"M");
         store.write("f", 40, b"W").unwrap();
@@ -1067,10 +1389,10 @@ mod tests {
         let mut node_at = |node: usize| if node == 5 { Located::At(String::from("REMOVED/0")) } else { Located::Gone };
         shared.follow(&mut node_at);
         assert_eq!(shared.files[0].path, "REMOVED/0");
-        assert!(shared.of_file("f", None).is_empty(), "the new file has no object yet");
-        assert_eq!(shared.find("f", None, PAGE), None, "a mapping of it gets a new one");
+        assert!(shared.of_file(&mut store, "f").is_empty(), "the new file has no object yet");
+        assert_eq!(shared.find(&mut store, "f", PAGE), None, "a mapping of it gets a new one");
         // The old object's pages go to the old file, never to the new.
-        let group = shared.of_file("REMOVED/0", None);
+        let group = shared.of_file(&mut store, "REMOVED/0");
         assert_eq!(shared.write_back(&mut store, &mut kernel, &group), Ok(()));
         assert_eq!(file_of(&mut store, "f"), b"replacement");
         assert_eq!(&file_of(&mut store, "REMOVED/0")[..5], b"old's");
@@ -1081,12 +1403,6 @@ mod tests {
         kernel.evict(7, 0);
         drain(&mut shared, &mut kernel, &mut store, 0);
         assert_eq!(&file_of(&mut store, "REMOVED/0")[..5], b"old's", "nothing written once detached");
-        // Found by identity through another name (a hard link's).
-        let mut other = Shared::new(PAGE);
-        other.files.push(SharedFile::new(1, "a", Some(42), 7, 1));
-        assert_eq!(other.of_file("b", Some(42)), vec![0]);
-        assert!(other.of_file("a", Some(43)).is_empty());
-        assert_eq!(other.of_file("a", None), vec![0], "no number now: by its path");
     }
 
     /// A store whose writes fail when told to.
@@ -1297,11 +1613,10 @@ mod tests {
 
     #[test]
     fn holders_finding_letting_go_and_the_room() {
-        let (mut shared, _kernel, store) = mapped(2, b'.');
-        let identity = { store }.identity("f");
-        assert_eq!(shared.find("f", identity, 2 * PAGE), Some(0));
-        assert_eq!(shared.find("f", identity, 2 * PAGE + 1), None, "longer: another object");
-        assert_eq!(shared.find("g", None, PAGE), None);
+        let (mut shared, _kernel, mut store) = mapped(2, b'.');
+        assert_eq!(shared.find(&mut store, "f", 2 * PAGE), Some(0));
+        assert_eq!(shared.find(&mut store, "f", 2 * PAGE + 1), None, "longer: another object");
+        assert_eq!(shared.find(&mut store, "g", PAGE), None);
         shared.hold(0, 5, 50);
         shared.hold(0, 5, 50);
         shared.hold(0, 6, 60);
@@ -1309,22 +1624,305 @@ mod tests {
         assert!(shared.released(5).is_empty());
         assert_eq!(shared.released(6), vec![0]);
         shared.let_go(0);
-        assert_eq!(shared.find("f", None, PAGE), None, "a new mapping gets a new object");
-        assert!(shared.of_file("f", None).is_empty(), "and nothing more is written through this one");
+        assert_eq!(shared.find(&mut store, "f", PAGE), None, "a new mapping gets a new object");
+        assert!(shared.of_file(&mut store, "f").is_empty(), "and nothing more is written through this one");
         // The room: pages there, not sizes.
         assert_eq!(room_pages(1 << 30, 16 << 20, PAGE), ((1 << 30) - (16 << 20)) / 2 / PAGE);
-        assert_eq!(room_pages(0, 16 << 20, PAGE), 0);
-        assert_eq!(fill_budget(0, 100, 16, 0, 1000 * PAGE, 0, PAGE), Budget::Run(16));
-        assert_eq!(fill_budget(95, 100, 16, 0, 1000 * PAGE, 0, PAGE), Budget::Run(5), "read ahead within the room");
-        assert_eq!(fill_budget(95, 100, 0, 0, 1000 * PAGE, 0, PAGE), Budget::Run(1));
-        assert_eq!(fill_budget(100, 100, 16, 10 * PAGE, 20 * PAGE, 9 * PAGE, PAGE), Budget::Run(1), "past the room: the page alone");
-        assert_eq!(fill_budget(100, 100, 16, 11 * PAGE, 20 * PAGE, 9 * PAGE, PAGE), Budget::Lose, "never into the service's headroom");
-        let mut file = SharedFile::new(1, "f", None, 7, 4);
+        assert_eq!(room_pages(0, 16 << 20, PAGE), ROOM_MIN, "never none");
+        let mut file = SharedFile::new(1, "f", 7, 4);
         file.supplied(0);
         file.supplied(1);
-        assert_eq!(file.resident, 2);
+        file.supplied(1);
+        assert_eq!(file.resident, 2, "a page counted once");
         file.count_store(0);
         assert_eq!((file.resident, file.given_count()), (1, 2));
+        file.count_store(0);
+        assert_eq!(file.resident, 1, "a message for a page not there counts nothing");
+    }
+
+    /// A store with hard links: `link(name, to)` gives the file `to` the
+    /// name `name` too (every op on it goes to `to`); identity is Some for
+    /// a file with more than one name, as DiskStore's.
+    struct Linked {
+        inner: RamStore,
+        links: Vec<(String, String)>,
+    }
+
+    impl Linked {
+        fn link(&mut self, name: &str, to: &str) {
+            self.links.push((String::from(name), String::from(to)));
+        }
+        fn real(&self, path: &str) -> String {
+            self.links.iter().find(|(name, _)| name == path).map_or_else(|| String::from(path), |(_, to)| to.clone())
+        }
+    }
+
+    impl Store for Linked {
+        fn list(&mut self, directory: &str, from: usize, each: &mut dyn FnMut(&str, crate::Kind, u64) -> bool) -> Result<(), Status> {
+            self.inner.list(directory, from, each)
+        }
+        fn stat(&mut self, path: &str) -> Result<(crate::Kind, u64), Status> {
+            let real = self.real(path);
+            self.inner.stat(&real)
+        }
+        fn stamp(&mut self, path: &str) -> Result<u64, Status> {
+            let real = self.real(path);
+            self.inner.stamp(&real)
+        }
+        fn make_directory(&mut self, path: &str) -> Result<(), Status> {
+            self.inner.make_directory(path)
+        }
+        fn touch(&mut self, path: &str) -> Result<(), Status> {
+            let real = self.real(path);
+            self.inner.touch(&real)
+        }
+        fn read(&mut self, name: &str, offset: u64, out: &mut [u8]) -> Result<usize, Status> {
+            let real = self.real(name);
+            self.inner.read(&real, offset, out)
+        }
+        fn write(&mut self, name: &str, offset: u64, data: &[u8]) -> Result<u64, Status> {
+            let real = self.real(name);
+            self.inner.write(&real, offset, data)
+        }
+        fn truncate(&mut self, name: &str, length: u64) -> Result<(), Status> {
+            let real = self.real(name);
+            self.inner.truncate(&real, length)
+        }
+        fn remove(&mut self, name: &str) -> Result<(), Status> {
+            self.inner.remove(name)
+        }
+        /// A rename of a file that has another name moves only its own
+        /// name: the bytes stay the file's (a link's target renamed takes
+        /// its links with it).
+        fn rename(&mut self, from: &str, to: &str) -> Result<(), Status> {
+            if let Some(link) = self.links.iter_mut().find(|(name, _)| name == from) {
+                link.0 = String::from(to);
+                return Ok(());
+            }
+            self.inner.rename(from, to)?;
+            for link in &mut self.links {
+                if link.1 == from {
+                    link.1 = String::from(to);
+                }
+            }
+            Ok(())
+        }
+        fn identity(&mut self, path: &str) -> Option<u64> {
+            let real = self.real(path);
+            let names = self.links.iter().filter(|(_, to)| *to == real).count();
+            (names > 0).then(|| 1 + real.bytes().map(u64::from).sum::<u64>())
+        }
+    }
+
+    #[test]
+    fn review_cross_object_store_in_flight_undoes_other_objects_write() {
+        // The second review's case: O1 and O2 map one file; O1's page 0
+        // dirty at byte 20, O2's dirty at byte 30 and on its way out (its
+        // STORE being made). O1's byte must stay in the file.
+        let (mut shared, mut kernel, mut store) = mapped(1, b'.');
+        let b = second_object(&mut shared, 2);
+        touch(&mut shared, &mut kernel, &mut store, 0, 0);
+        touch(&mut shared, &mut kernel, &mut store, b, 0);
+        kernel.map_write(7, 20, b"A");
+        kernel.map_write(8, 30, b"b");
+        // Its take and the write of O1's byte into it both find it moving.
+        kernel.object(8).moving.insert(0, 2);
+        let group = shared.of_file(&mut store, "f");
+        assert_eq!(shared.write_back(&mut store, &mut kernel, &group), Err(Pending { index: b, page: 0 }));
+        assert_eq!(file_of(&mut store, "f")[20], b'A');
+        // Its STORE, made before O1's byte, comes.
+        kernel.evict(8, 0);
+        drain(&mut shared, &mut kernel, &mut store, b);
+        let file = file_of(&mut store, "f");
+        assert_eq!((file[20], file[30]), (b'A', b'b'), "O2's change written, O1's not undone");
+        assert_eq!(shared.write_back(&mut store, &mut kernel, &group), Ok(()));
+        touch(&mut shared, &mut kernel, &mut store, b, 0);
+        assert_eq!(kernel.map_read(8, 20, 11), file[20..31].to_vec(), "O2 filled again: both");
+        assert_eq!(file_of(&mut store, "f")[20], b'A');
+    }
+
+    #[test]
+    fn another_objects_store_already_sent_never_undoes_a_write_back() {
+        // O2's page left already (its STORE sent, not read yet) when O1's
+        // write-back puts O1's byte in the file: the STORE, older than
+        // that byte, is guarded there.
+        let (mut shared, mut kernel, mut store) = mapped(1, b'.');
+        let b = second_object(&mut shared, 2);
+        touch(&mut shared, &mut kernel, &mut store, 0, 0);
+        touch(&mut shared, &mut kernel, &mut store, b, 0);
+        kernel.map_write(7, 20, b"A");
+        kernel.map_write(8, 30, b"b");
+        kernel.evict(8, 0);
+        let group = shared.of_file(&mut store, "f");
+        assert_eq!(shared.write_back(&mut store, &mut kernel, &group), Err(Pending { index: b, page: 0 }), "its STORE read first");
+        drain(&mut shared, &mut kernel, &mut store, b);
+        let file = file_of(&mut store, "f");
+        assert_eq!((file[20], file[30]), (b'A', b'b'));
+        assert_eq!(shared.write_back(&mut store, &mut kernel, &group), Ok(()));
+    }
+
+    #[test]
+    fn a_page_moving_that_stays_gets_the_other_objects_bytes_before_its_take() {
+        // As above, but O2's eviction is given up (its channel full): the
+        // page stays, dirty, without O1's byte. It is put in before O2's
+        // page is taken, so its old byte never goes back to the file.
+        let (mut shared, mut kernel, mut store) = mapped(1, b'.');
+        let b = second_object(&mut shared, 2);
+        touch(&mut shared, &mut kernel, &mut store, 0, 0);
+        touch(&mut shared, &mut kernel, &mut store, b, 0);
+        kernel.map_write(7, 20, b"A");
+        kernel.map_write(8, 30, b"b");
+        kernel.object(8).moving.insert(0, 2);
+        let group = shared.of_file(&mut store, "f");
+        assert_eq!(shared.write_back(&mut store, &mut kernel, &group), Err(Pending { index: b, page: 0 }));
+        // No STORE came: it stayed.
+        assert_eq!(shared.write_back(&mut store, &mut kernel, &group), Ok(()));
+        let file = file_of(&mut store, "f");
+        assert_eq!((file[20], file[30]), (b'A', b'b'));
+        assert_eq!(kernel.map_read(8, 20, 1), b"A");
+        assert_eq!(shared.files[b].guards(), 0, "its guard gone once the byte is in");
+    }
+
+    #[test]
+    fn a_message_follows_a_rename_that_named_another_file() {
+        // (A): `mv new dst` while dst is mapped: the node table sets the
+        // open dst aside. A FILL then reads the old file, a STORE writes to
+        // it - never to the new dst.
+        let (mut shared, mut kernel, mut store) = mapped_bytes(b"old file", 2);
+        shared.files[0].path = String::from("dst");
+        store.rename("f", "dst").unwrap();
+        shared.hold(0, 1, 5);
+        let mut buffer = Vec::new();
+        let at = |path: &'static str| move |node: usize| if node == 5 { Located::At(String::from(path)) } else { Located::Gone };
+        assert_eq!(shared.message(&mut store, &mut kernel, at("dst"), 1, Message::Fill(0), 64, 1, &mut buffer), Filled::Done);
+        kernel.map_write(7, 0, b"OLD");
+        store.write("new", 0, b"new file").unwrap();
+        store.make_directory("REMOVED").unwrap();
+        store.rename("dst", "REMOVED/0").unwrap();
+        store.rename("new", "dst").unwrap();
+        // Page 1's FILL, and page 0's STORE, after the rename.
+        assert_eq!(shared.message(&mut store, &mut kernel, at("REMOVED/0"), 1, Message::Fill(1), 64, 1, &mut buffer), Filled::Done);
+        assert_eq!(shared.files[0].path, "REMOVED/0");
+        kernel.evict(7, 0);
+        let (page, bytes) = kernel.object(7).queue.pop().unwrap();
+        let bytes = bytes.unwrap();
+        assert_eq!(shared.message(&mut store, &mut kernel, at("REMOVED/0"), 1, Message::Store(page, &bytes), 64, 1, &mut buffer), Filled::Done);
+        assert_eq!(file_of(&mut store, "dst"), b"new file", "the new file untouched");
+        assert_eq!(file_of(&mut store, "REMOVED/0"), b"OLD file");
+        // (B): `mv dir dir2` above a mapped file: its FILL reads it there.
+        let (mut shared, mut kernel, mut store) = mapped_bytes(b"in a directory", 1);
+        store.make_directory("dir2").unwrap();
+        store.rename("f", "dir2/f").unwrap();
+        shared.files[0].path = String::from("dir/f");
+        shared.hold(0, 1, 5);
+        assert_eq!(shared.message(&mut store, &mut kernel, at("dir2/f"), 1, Message::Fill(0), 64, 1, &mut buffer), Filled::Done);
+        assert!(kernel.object(7).lost.is_empty(), "not lost");
+        assert_eq!(kernel.map_read(7, 0, 14), b"in a directory");
+    }
+
+    #[test]
+    fn a_mapper_touching_everything_never_ends_anyone_else() {
+        // The second review: a big file mapped and every page touched; the
+        // room is full of it. Another object's FILL drops its oldest pages
+        // - clean ones at once, dirty ones written back first - and nobody
+        // is lost.
+        let (mut shared, mut kernel, mut store) = mapped(200, b'h');
+        store.write("g", 0, &[b'g'; PAGE as usize]).unwrap();
+        let id = shared.next_id();
+        shared.files.push(SharedFile::new(id, "g", 9, 1));
+        let room = 64;
+        let mut buffer = Vec::new();
+        for page in 0..200 {
+            assert_eq!(shared.fill(&mut store, &mut kernel, 0, page, room, 1, &mut buffer), Filled::Done);
+            assert!(shared.resident() <= room);
+            if page % 2 == 0 {
+                kernel.map_write(7, page * PAGE, b"H");
+            }
+        }
+        assert!(kernel.object(7).lost.is_empty());
+        assert_eq!(shared.fill(&mut store, &mut kernel, 1, 0, room, 1, &mut buffer), Filled::Done);
+        assert_eq!(kernel.map_read(9, 0, 1), b"g");
+        assert!(shared.resident() <= room);
+        assert!(kernel.object(9).lost.is_empty(), "the other program's touch answered");
+        // The dirty pages dropped were written back first.
+        let file = file_of(&mut store, "f");
+        for page in (0..200).step_by(2) {
+            let there = kernel.object(7).there.contains_key(&page);
+            assert!(there || file[(page * PAGE) as usize] == b'H', "page {page}'s write kept");
+        }
+    }
+
+    #[test]
+    fn a_fill_with_nothing_to_drop_waits_and_is_answered_once_room_is_made() {
+        let (mut shared, mut kernel, mut store) = mapped(4, b'w');
+        let room = 2;
+        let mut buffer = Vec::new();
+        for page in 0..2 {
+            assert_eq!(shared.fill(&mut store, &mut kernel, 0, page, room, 1, &mut buffer), Filled::Done);
+            kernel.object(7).moving.insert(page, 100);
+        }
+        // Every page there is on its way out: nothing can be dropped.
+        assert_eq!(shared.fill(&mut store, &mut kernel, 0, 2, room, 1, &mut buffer), Filled::Waiting);
+        assert_eq!(shared.waiting(), 1);
+        assert!(kernel.object(7).lost.is_empty(), "never lost");
+        // Their evictions end: DROPs come, and the FILL is answered.
+        kernel.object(7).moving.clear();
+        kernel.evict(7, 0);
+        drain(&mut shared, &mut kernel, &mut store, 0);
+        assert!(shared.retry_waiting(&mut store, &mut kernel, room, 1, &mut buffer).is_empty());
+        assert_eq!(shared.waiting(), 0);
+        assert_eq!(kernel.map_read(7, 2 * PAGE, 1), b"w");
+    }
+
+    #[test]
+    fn only_pages_the_kernel_placed_are_counted() {
+        // A FILL queued while read-ahead placed its page: the kernel says
+        // it placed nothing, and nothing is counted.
+        let (mut shared, mut kernel, mut store) = mapped(4, b'c');
+        let mut buffer = Vec::new();
+        assert_eq!(shared.fill(&mut store, &mut kernel, 0, 0, 64, 2, &mut buffer), Filled::Done);
+        assert_eq!(shared.resident(), 2);
+        // fill_run reads page 1 again only if it was never given: a FILL of
+        // it now is answered alone, and the kernel has it already.
+        assert_eq!(shared.fill(&mut store, &mut kernel, 0, 1, 64, 1, &mut buffer), Filled::Done);
+        assert_eq!(shared.resident(), 2, "not counted twice");
+        kernel.evict(7, 0);
+        kernel.evict(7, 1);
+        drain(&mut shared, &mut kernel, &mut store, 0);
+        assert_eq!(shared.resident(), 0, "no drift");
+        // Filled again after its DROP: counted again.
+        assert_eq!(shared.fill(&mut store, &mut kernel, 0, 1, 64, 1, &mut buffer), Filled::Done);
+        assert_eq!(shared.resident(), 1);
+    }
+
+    #[test]
+    fn a_second_name_given_after_mapping_finds_the_object() {
+        // `ln a b` after a was mapped (one name then: no identity): a
+        // write() through b is a write of the mapped file.
+        let mut store = Linked { inner: RamStore::new(), links: Vec::new() };
+        store.write("a", 0, &[b'.'; PAGE as usize]).unwrap();
+        let mut shared = Shared::new(PAGE);
+        let mut kernel = Kernel::default();
+        let id = shared.next_id();
+        shared.files.push(SharedFile::new(id, "a", 7, 1));
+        let mut buffer = Vec::new();
+        assert_eq!(shared.fill(&mut store, &mut kernel, 0, 0, 64, 1, &mut buffer), Filled::Done);
+        kernel.map_write(7, 0, b"mapped");
+        store.link("b", "a");
+        let group = shared.of_file(&mut store, "b");
+        assert_eq!(group, vec![0], "found through b");
+        assert_eq!(shared.write_back(&mut store, &mut kernel, &group), Ok(()));
+        store.write("b", 10, b"W").unwrap();
+        assert_eq!(shared.written(&mut store, &mut kernel, 0, 10, 1, 0), Ok(()));
+        assert_eq!(kernel.map_read(7, 0, 11), b"mapped....W");
+        // The name it was mapped by removed (set aside by the node table):
+        // still found through b.
+        shared.hold(0, 1, 5);
+        store.make_directory("REMOVED").unwrap();
+        store.rename("a", "REMOVED/0").unwrap();
+        shared.follow(|_| Located::At(String::from("REMOVED/0")));
+        assert_eq!(shared.of_file(&mut store, "b"), vec![0]);
+        assert!(shared.of_file(&mut store, "c").is_empty());
     }
 
     #[test]

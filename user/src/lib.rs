@@ -1729,6 +1729,24 @@ pub fn memory_lose(memory: Handle, offset: u64) -> Result<(), Error> {
     abi::decode(syscall(call::MEMORY_SUPPLY, memory, offset, 0)).map(|_| ())
 }
 
+/// `memory_supply`, and whether the page was placed (j79-shared-1): false
+/// if it was there already or on its way in or out
+/// (`abi::pager::NOT_PLACED`). A kernel before that says placed.
+pub fn memory_supply_placed(memory: Handle, offset: u64, page: &[u8]) -> Result<bool, Error> {
+    if page.len() as u64 != page_size() {
+        return Err(Error::InvalidArgument);
+    }
+    abi::decode(syscall(call::MEMORY_SUPPLY, memory, offset, page.as_ptr() as u64)).map(|answer| answer != abi::pager::NOT_PLACED)
+}
+
+/// The pager of a file's shared object drops its clean page at `offset`
+/// itself (MEMORY_SUPPLY's SUPPLY_EVICT, j79-shared-1): true if dropped,
+/// false if it was dirty, not there or moving. Needs WRITE and PAGER.
+pub fn memory_evict(memory: Handle, offset: u64) -> Result<bool, Error> {
+    let word = abi::pager::supply_word(abi::pager::SUPPLY_EVICT);
+    abi::decode(syscall5(call::MEMORY_SUPPLY, memory, offset, 0, word, 0)).map(|answer| answer == abi::pager::EVICTED)
+}
+
 /// The pager of a file's shared object (`abi::pager::FILE`,
 /// j79-shared-1) writes `bytes` at `offset`, in one page, in place if the
 /// page is there, its dirty mark left alone (MEMORY_SUPPLY's
