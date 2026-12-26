@@ -39,6 +39,10 @@
 
 use core::sync::atomic::{fence, Ordering};
 
+extern crate alloc;
+
+use alloc::vec::Vec;
+
 pub mod cards;
 pub mod mix;
 pub mod quirks;
@@ -254,6 +258,55 @@ pub fn format_bits(rate: u32, channels: u8, bits: u8) -> Option<u16> {
     // Bits per sample (6:4): 001 is 16, 011 24, 100 32. Channels - 1
     // (3:0).
     Some(rate_bits | size << 4 | u16::from(channels - 1))
+}
+
+/// As `format_bits`, for an output of up to eight channels
+/// (audio-k239-k242-1: a surround card's stream, its channels spread
+/// over several DACs - `Player::start`). The stream's format word says
+/// them all; each DAC is given the same word, and plays the two its
+/// channel number (SET_STREAM's low bits) says.
+pub fn format_channels(rate: u32, channels: u8, bits: u8) -> Option<u16> {
+    if !(1..=mix::CHANNELS_MAX).contains(&channels) {
+        return None;
+    }
+    let two = format_bits(rate, 2, bits)?;
+    Some(two & !0xF | u16::from(channels - 1))
+}
+
+/// The layout an output of `pins` line-out pins plays (audio-k239-k242-1):
+/// one pin is stereo, two quad, three 5.1, four 7.1 - and the stream's
+/// channel order for it: each pin (in its sequence's order - front,
+/// back, centre and LFE, side: the order the HD Audio pin configuration
+/// guidelines give, and ALSA's) takes two channels of the stream, in
+/// turn. `order[j]` is the channel of the layout's WAVE order that goes
+/// in the stream's slot j.
+pub fn pins_layout(pins: usize) -> (mix::Layout, [usize; 8]) {
+    match pins {
+        0 | 1 => (mix::Layout::STEREO, [0, 1, 2, 3, 4, 5, 6, 7]),
+        2 => (mix::Layout::QUAD, [0, 1, 2, 3, 4, 5, 6, 7]),
+        // WAVE's 5.1 is FL FR FC LFE BL BR; the pins' FL FR BL BR FC LFE.
+        3 => (mix::Layout::SURROUND_51, [0, 1, 4, 5, 2, 3, 6, 7]),
+        // 7.1: FL FR FC LFE BL BR SL SR; the pins' FL FR BL BR FC LFE SL SR.
+        _ => (mix::Layout::SURROUND_71, [0, 1, 4, 5, 2, 3, 6, 7]),
+    }
+}
+
+/// Frames of `channels` samples of `width` bytes, in WAVE's order, put
+/// in the stream's order `order` (`pins_layout`), in place. A piece
+/// that is not whole frames has its last part left as it is (the mixer
+/// sends whole frames).
+pub fn to_stream_order(bytes: &mut [u8], channels: usize, width: usize, order: &[usize; 8]) {
+    let size = channels * width;
+    if channels <= 2 || size == 0 || order[..channels].iter().enumerate().all(|(j, &c)| j == c) {
+        return;
+    }
+    let mut frame = [0u8; 4 * mix::CHANNELS_MAX as usize];
+    for chunk in bytes.chunks_exact_mut(size) {
+        frame[..size].copy_from_slice(chunk);
+        for (slot, &from) in order[..channels].iter().enumerate() {
+            chunk[slot * width..(slot + 1) * width].copy_from_slice(&frame[from * width..(from + 1) * width]);
+        }
+    }
 }
 
 /// Why something failed.
@@ -526,6 +579,12 @@ impl<B: Bus> Controller<B> {
 
     /// Depth-first from `node` towards a DAC, noting each step in `path`.
     fn find_dac(&mut self, codec: u8, node: u8, depth: usize, path: &mut Path) -> Result<bool, Failure> {
+        self.find_dac_but(codec, node, depth, path, &[])
+    }
+
+    /// `find_dac`, to a DAC not in `used` (audio-k239-k242-1: each pin of
+    /// a surround output has its own).
+    fn find_dac_but(&mut self, codec: u8, node: u8, depth: usize, path: &mut Path, used: &[u8]) -> Result<bool, Failure> {
         if depth == 4 {
             return Ok(false);
         }
@@ -535,14 +594,74 @@ impl<B: Bus> Controller<B> {
             path.between[depth] = (node, index as u8);
             path.between_count = depth + 1;
             if kind == widget::OUTPUT {
+                if used.contains(&next) {
+                    continue;
+                }
                 path.dac = next;
                 return Ok(true);
             }
-            if (kind == widget::MIXER || kind == widget::SELECTOR) && self.find_dac(codec, next, depth + 1, path)? {
+            if (kind == widget::MIXER || kind == widget::SELECTOR) && self.find_dac_but(codec, next, depth + 1, path, used)? {
                 return Ok(true);
             }
         }
         Ok(false)
+    }
+
+    /// The surround output's pins (audio-k239-k242-1, K242): `front`'s
+    /// fellows - the connected output pins of its group whose default
+    /// configuration says the same association (bits 7:4) and the same
+    /// default device (23:20: line out, speaker...) - in their sequence's
+    /// order (3:0), each with a DAC of its own. Returned with the front
+    /// one first: the one of lowest sequence, which may not be `front`
+    /// (find_output's first). At most four (7.1). A pin whose
+    /// association is 0 or 15 (none, or "a pin alone": the standard's)
+    /// is stereo alone: `[front]`. A fellow with no DAC left for it is
+    /// left out, and so is every pin after it in sequence - a 5.1 with
+    /// its rear pair missing is not one.
+    pub fn find_surround(&mut self, front: &Path) -> Result<Vec<Path>, Failure> {
+        let (codec, group) = (front.codec, front.group);
+        let config = self.config_default(codec, front.pin)?;
+        let (association, device) = ((config >> 4) & 0xF, (config >> 20) & 0xF);
+        if association == 0 || association == 0xF {
+            return Ok(alloc::vec![front.clone()]);
+        }
+        let (first, count) = self.children(codec, group)?;
+        let mut pins: Vec<(u32, u8)> = Vec::new();
+        for pin in first..first.saturating_add(count) {
+            let caps = self.parameter(codec, pin, verb::WIDGET_CAPS)?;
+            if widget::kind(caps) != widget::PIN || self.parameter(codec, pin, verb::PIN_CAPS)? & (1 << 4) == 0 {
+                continue;
+            }
+            let c = self.config_default(codec, pin)?;
+            if c >> 30 == 1 || (c >> 4) & 0xF != association || (c >> 20) & 0xF != device {
+                continue;
+            }
+            pins.push((c & 0xF, pin));
+        }
+        pins.sort_unstable();
+        pins.dedup_by_key(|p| p.0);
+        let mut paths: Vec<Path> = Vec::new();
+        // DACs taken in the pins' sequence order: the first pins get one
+        // first (find_output's pin keeps its own if it is still free).
+        let mut used: Vec<u8> = Vec::new();
+        for &(_, pin) in pins.iter().take(4) {
+            let path = if pin == front.pin && !used.contains(&front.dac) {
+                used.push(front.dac);
+                front.clone()
+            } else {
+                let mut path = Path { codec, group, dac: 0, pin, between: [(0, 0); 4], between_count: 0 };
+                if !self.find_dac_but(codec, pin, 0, &mut path, &used)? {
+                    break;
+                }
+                used.push(path.dac);
+                path
+            };
+            paths.push(path);
+        }
+        if paths.is_empty() {
+            paths.push(front.clone());
+        }
+        Ok(paths)
     }
 
     /// Finds a way in (K48): on any codec's audio function group, an ADC
@@ -630,10 +749,17 @@ impl<B: Bus> Controller<B> {
     /// amplifier unmuted at 0 dB, the pin's output and its external
     /// amplifier (EAPD) on.
     pub fn open(&mut self, path: &Path, tag: u8, format: u16) -> Result<(), Failure> {
+        self.open_at(path, tag, 0, format)
+    }
+
+    /// `open`, the DAC taking the stream's channels `channel` and the
+    /// next (audio-k239-k242-1: a surround output's second, third and
+    /// fourth pins take 2, 4 and 6).
+    pub fn open_at(&mut self, path: &Path, tag: u8, channel: u8, format: u16) -> Result<(), Failure> {
         let c = path.codec;
         self.command(verb::command(c, path.group, verb::SET_POWER, 0))?;
         self.command(verb::command(c, path.dac, verb::SET_POWER, 0))?;
-        self.command(verb::command(c, path.dac, verb::SET_STREAM, tag << 4))?;
+        self.command(verb::command(c, path.dac, verb::SET_STREAM, tag << 4 | (channel & 0xF)))?;
         self.command(verb::command16(c, path.dac, verb::SET_FORMAT, format))?;
         self.unmute(c, path.dac, 0)?;
         for &(node, index) in &path.between[..path.between_count] {
@@ -646,6 +772,13 @@ impl<B: Bus> Controller<B> {
         self.command(verb::command(c, path.pin, verb::SET_PIN_CONTROL, verb::PIN_OUT as u8))?;
         self.command(verb::command(c, path.pin, verb::SET_EAPD, verb::EAPD))?;
         self.amplifiers(path)
+    }
+
+    /// A DAC told no stream (tag 0): it plays nothing (a surround pin's,
+    /// while the stream is stereo).
+    pub fn close_dac(&mut self, path: &Path) -> Result<(), Failure> {
+        self.command(verb::command(path.codec, path.dac, verb::SET_STREAM, 0))?;
+        Ok(())
     }
 
     /// The codec's entry's amplifiers on (K241, k241-codecs-1): EAPD on
@@ -873,12 +1006,38 @@ pub struct Dma {
 /// The layout: the BDL in the first page, the ring after it.
 pub const PAGE: usize = 4096;
 pub const RING: usize = PAGE;
-/// The output ring's BDL entries: a quarter of a page, each one an
-/// interrupt when it has been read - 5.8 ms at 44.1 kHz stereo, so that
+/// The output ring's BDL entries before the first `start`: a quarter of
+/// a page. Each entry is an interrupt when it has been read, so that
 /// the driver hears of room in the ring that often, not every 23 ms (a
-/// page) or at the next 10 ms tick (K239). At most 32 pages of ring,
-/// 128 entries: under the BDL's 256.
+/// page) or at the next 10 ms tick (K239). Since audio-k239-k242-1 each
+/// `start` makes them `segment_for` its format: about `SEGMENT_US`.
 pub const SEGMENT: usize = PAGE / 4;
+
+/// How long a segment is meant to be, in microseconds (K239,
+/// audio-k239-k242-1): the controller interrupts this often, and the
+/// lead is two of them and the FIFO (`Player::shortest_lead`). A
+/// quarter page was 5.3 ms at 48 kHz stereo 16-bit, and the lead 10 ms;
+/// 2.5 ms segments make it 6.7 ms. Shorter would be more interrupts
+/// (400 a second here) for little: the mixer's block is as long.
+pub const SEGMENT_US: u32 = 2_500;
+
+/// The segment for a stream of `per_second` bytes in a ring of `ring`
+/// bytes: the smallest power of two of at least `SEGMENT_US` of it -
+/// whole entries of 128 bytes or more (the standard's buffers are
+/// 128-byte aligned), dividing a page - and no more than 256 of them in
+/// the ring (the BDL's LVI is a byte). 512 bytes at 48 kHz stereo 16-bit
+/// (2.67 ms), 1024 at 32-bit; a page at most.
+pub fn segment_for(per_second: u32, ring: u32) -> u32 {
+    let wanted = u64::from(per_second) * u64::from(SEGMENT_US) / 1_000_000;
+    let mut segment = 128u32;
+    while u64::from(segment) < wanted && segment < PAGE as u32 {
+        segment *= 2;
+    }
+    while ring / segment > 256 && segment < PAGE as u32 {
+        segment *= 2;
+    }
+    segment
+}
 
 impl Dma {
     /// # Safety
@@ -927,6 +1086,15 @@ impl Dma {
     }
 }
 
+/// The output ring's BDL: entries of `segment` bytes over `ring` bytes
+/// after the BDL's page, each interrupting when read.
+fn write_bdl(dma: &mut Dma, ring: usize, segment: u32) {
+    for n in 0..ring / segment as usize {
+        let entry = bdl_entry(dma.physical + (RING + n * segment as usize) as u64, segment, true);
+        dma.write_words(16 * n, &entry);
+    }
+}
+
 /// Sound out of the first output stream: the controller, its path, the
 /// DMA memory and the ring. `feed` writes samples as far as there is
 /// room; `poll` keeps the ring ahead of the controller - with silence
@@ -935,6 +1103,12 @@ impl Dma {
 pub struct Player<B: Bus> {
     pub controller: Controller<B>,
     pub path: Path,
+    /// The surround output's other pins, in sequence (back, centre and
+    /// LFE, side: `Controller::find_surround`; audio-k239-k242-1), each
+    /// with its DAC - empty for a stereo card (QEMU's).
+    pub surround: Vec<Path>,
+    /// The stream's channels now (from its format).
+    channels: u8,
     dma: Dma,
     ring: Ring,
     /// Where the last byte fed ends, in the ring's count: what is
@@ -962,26 +1136,93 @@ pub struct Player<B: Bus> {
     steady_since: u64,
     /// How far ahead of `ring.played` the controller may already have
     /// read (audio-r4-1): its FIFO size (`Controller::fifo_size`), at
-    /// most `AHEAD_OF_CONTROLLER`. What is fed closer to it than this
-    /// may land behind what it fetched, so `feed` takes the feeding to
-    /// have fallen behind.
+    /// most a segment. What is fed closer to it than this may land
+    /// behind what it fetched, so `feed` takes the feeding to have
+    /// fallen behind.
     read_ahead: u32,
+    /// The ring's BDL entries, in bytes (`segment_for` the format, at
+    /// `start`; audio-k239-k242-1): the controller interrupts after each.
+    segment: u32,
     /// Bytes played and made silent again behind the controller.
     cleared: u64,
     /// Asked to start whatever is fed so far (`begin`).
     begun: bool,
     /// The way in, if the card has one (K48).
     pub recorder: Option<Recorder>,
+    /// The time now, as the driver last said (`at`, monotonic ns), or
+    /// its clock (`set_clock`): what `poll` measures the controller's
+    /// bursts against. Neither: not measured (the lead is then the
+    /// wake's and the FIFO's).
+    now: Option<u64>,
+    clock: Option<fn() -> u64>,
+    /// The last look at the controller (audio-k239-k242-1): when (ns)
+    /// and where it was.
+    last_look: Option<(u64, u64)>,
+    /// The card's read burst, in ns: how far the controller's position
+    /// was seen to run ahead of a steady clock - the most it reads at
+    /// once. A real card's DMA reads its FIFO at a time (a fraction of
+    /// a millisecond); QEMU's codec reads what its audio backend took
+    /// on its own timer (`timer-period`, 10 ms by default) all at once,
+    /// so a lead shorter than that is read past at every burst - the
+    /// first boot of this branch: 6.7 ms, two or three underruns a
+    /// sound, the lead grown to 26 ms. A burst counts once it is seen
+    /// twice (the second longest): a card that reads in bursts does so
+    /// over and over, while the host holding QEMU up once, its codec
+    /// then catching up at a go, is not the card's way (the third boot:
+    /// one "burst" of 99.7 ms, and a 102 ms lead for the rest of that
+    /// sound). The stream's lead is at least the longer of this stream's
+    /// and the last's (it is the card's: its format may change, so it is
+    /// time, not bytes) - not every one seen since boot (the second
+    /// boot: 2.0, 6.1, then 11.7 ms over four sounds).
+    burst_ns: u64,
+    /// The last stream's burst (its second longest), if it was measured.
+    burst_carried: u64,
+    /// This stream's two longest bursts, longest first, and whether it
+    /// was measured at all (played past the start's fill).
+    burst_seen: [u64; 2],
+    burst_measured: bool,
+    /// A stream on this card has been measured since boot (bug 9 of
+    /// audio-k239-k242-1): until then its bursts are not known, and a
+    /// stream starts as if it read `UNKNOWN_BURST_MS` at once. Without
+    /// it the first sound after boot had the wake's 6.7 ms until two
+    /// bursts were seen, and on QEMU's default timer was read past at
+    /// its start (audioswitch64-test: hda's first tone broken into
+    /// 40 ms pieces).
+    card_known: bool,
+    /// In the stream's start grace (`START_GRACE_MS`; bug 12 of
+    /// audio-k239-k242-1): the lead is the one for a card read
+    /// `UNKNOWN_BURST_MS` at once, and steps to the stream's own when
+    /// the grace ends with no underrun.
+    starting: bool,
+    /// The card is known to read nothing ahead at a stream's start: the
+    /// start lead is its own. Only the tests' simulated cards are (their
+    /// figures are a steady card's; the start lead has its own test).
+    plain_start: bool,
 }
 
-/// How far ahead of the controller sound is kept at first, in
-/// milliseconds: the delay from a sample's arrival to its being read
-/// (K239). It was 100 ms (ten ticks), the mixer's own lead on top;
-/// sound-3 made it 20, k239-lead-1 10 - two of the output's segments
-/// (5.3 ms each at 48 kHz stereo), each one's interrupt waking the
-/// mixer. The stream starts on its own once this much is fed; a drain
-/// starts it sooner (`begin`).
+
+
+/// The lead k239-lead-1 kept, in milliseconds: the delay from a
+/// sample's arrival to its being read (K239). It was 100 ms (ten
+/// ticks), the mixer's own lead on top; sound-3 made it 20, k239-lead-1
+/// 10 - two of the output's segments (5.3 ms each at 48 kHz stereo).
+/// audio-k239-k242-1 made it what the card needs, no more: two segments
+/// of `SEGMENT_US` and the FIFO (`Player::shortest_lead`: 6.7 ms at 48
+/// kHz stereo 16-bit on QEMU) - under this at the mixer's rate (a test
+/// says so); a controller that is polled needs a tick more. The stream
+/// starts on its own once the lead is fed; a drain starts it sooner
+/// (`begin`).
 pub const LEAD_MS: u32 = 10;
+
+/// The read burst a card is taken to have until a stream on it has been
+/// measured (audio-k239-k242-1, bug 9), in milliseconds: QEMU's default
+/// audio timer's, the longest seen on a card that bursts. The first
+/// sound after boot gets that lead (12.7 ms at 48 kHz stereo); the next
+/// ones the card's own.
+pub const UNKNOWN_BURST_MS: u64 = 10;
+/// A tick, in milliseconds: how often a controller without an interrupt
+/// is looked at (the driver polls it once a tick).
+pub const POLL_MS: u32 = 10;
 /// An underrun - the feeding fell behind the controller - makes the
 /// lead this much longer, up to `LEAD_MOST_MS` (the old 100 ms): a
 /// machine that cannot keep up with 20 ms gets the lead it can keep,
@@ -1002,7 +1243,9 @@ pub const RELAX_MS: u32 = 5000;
 pub const START_GRACE_MS: u32 = 100;
 /// When the feeding has fallen behind, what comes next is written this
 /// far ahead of the controller, in bytes: past what it may already have
-/// read (a segment). The gap of silence an underrun costs.
+/// read (a segment). The gap of silence an underrun costs. (The
+/// quarter page before the first `start`; since audio-k239-k242-1 the
+/// format's own segment - `Player::segment`.)
 ///
 /// It is not the test of whether the feeding has fallen behind: that is
 /// the controller's FIFO (`Player::read_ahead`, a few hundred bytes).
@@ -1055,7 +1298,12 @@ impl<B: Bus> Player<B> {
     /// memory is given: its own BDL and ring, for `record`.
     pub fn with_input(bus: B, mut dma: Dma, input: Option<Dma>) -> Result<Player<B>, Failure> {
         let mut controller = Controller::start(bus)?;
-        let path = controller.find_output()?;
+        let found = controller.find_output()?;
+        // Its fellows, if it is the front of a surround output; the
+        // front one is then the path (audio-k239-k242-1).
+        let mut pins = controller.find_surround(&found)?;
+        let path = pins.remove(0);
+        let surround = pins;
         // No way in is not an error: a card may only play.
         let recorder = match input {
             Some(memory) => match controller.find_input() {
@@ -1069,13 +1317,12 @@ impl<B: Bus> Player<B> {
         if buffers < 2 {
             return Err(Failure::NoStream);
         }
-        for n in 0..buffers * (PAGE / SEGMENT) {
-            let entry = bdl_entry(dma.physical + (RING + n * SEGMENT) as u64, SEGMENT as u32, true);
-            dma.write_words(16 * n, &entry);
-        }
+        write_bdl(&mut dma, buffers * PAGE, SEGMENT as u32);
         Ok(Player {
             controller,
             path,
+            surround,
+            channels: 2,
             dma,
             ring: Ring::new((buffers * PAGE) as u32),
             fed: 0,
@@ -1086,9 +1333,20 @@ impl<B: Bus> Player<B> {
             lead_most: bytes_for(LEAD_MS, 176_400),
             steady_since: 0,
             read_ahead: AHEAD_OF_CONTROLLER,
+            segment: SEGMENT as u32,
             cleared: 0,
             begun: false,
             recorder,
+            now: None,
+            clock: None,
+            last_look: None,
+            burst_ns: 0,
+            burst_carried: 0,
+            burst_seen: [0; 2],
+            burst_measured: false,
+            card_known: false,
+            starting: false,
+            plain_start: false,
         })
     }
 
@@ -1103,19 +1361,165 @@ impl<B: Bus> Player<B> {
         self.fed = 0;
         self.begun = false;
         self.per_second = bytes_per_second(format).unwrap_or(176_400);
-        self.lead = bytes_for(LEAD_MS, self.per_second).min(size / 2);
+        // The format's segments (audio-k239-k242-1): the BDL written
+        // again, the stream stopped.
+        self.segment = segment_for(self.per_second, size);
+        write_bdl(&mut self.dma, size as usize, self.segment);
         self.underruns = 0;
-        self.lead_most = self.lead;
         self.steady_since = 0;
         self.cleared = 0;
+        self.last_look = None;
+        // The last stream's burst, if it measured one; this stream's
+        // own from here (audio-k239-k242-1).
+        if self.burst_measured {
+            self.burst_carried = self.burst_seen[1];
+            self.card_known = true;
+        }
+        self.burst_ns = if self.card_known { self.burst_carried } else { UNKNOWN_BURST_MS * 1_000_000 };
+        (self.burst_seen, self.burst_measured) = ([0; 2], false);
         self.controller.open(&self.path, TAG, format)?;
-        let entries = (size as usize / SEGMENT) as u16;
+        // A surround stream's other channels, two to each other pin
+        // (audio-k239-k242-1); the pins not needed told no stream.
+        self.channels = (format & 0xF) as u8 + 1;
+        for (n, path) in self.surround.clone().iter().enumerate() {
+            if usize::from(self.channels) > 2 * (n + 1) {
+                self.controller.open_at(path, TAG, 2 * (n as u8 + 1), format)?;
+            } else {
+                self.controller.close_dac(path)?;
+            }
+        }
+        let entries = (size / self.segment) as u16;
         self.controller.stream_setup(TAG, self.dma.physical, entries, size, format)?;
         // The FIFO is the format's (read after it is set); a controller
         // that says more than a segment (or all ones: gone) is taken
         // at a segment, the most this player ever assumed.
-        self.read_ahead = u32::from(self.controller.fifo_size()?).min(AHEAD_OF_CONTROLLER);
+        self.read_ahead = u32::from(self.controller.fifo_size()?).min(self.segment);
+        // Through the start grace, the lead of a card whose bursts are
+        // not known (bug 12): what the device does at a stream's start
+        // (QEMU's codec fills a buffer of its own) is not measured -
+        // `measure` leaves it out, an underrun in it is not counted -
+        // so a lead from the bursts measured after it does not hold
+        // there. audioswitch64-test: the tone moved back to the HD
+        // Audio card started with the 6.7 ms measured before, and had
+        // 2 and 3 ms of silence in its first 40 ms, no underrun said.
+        let unknown = if self.plain_start { 0 } else { self.lead_for(UNKNOWN_BURST_MS * 1_000_000) };
+        self.lead = self.shortest_lead().max(unknown);
+        self.lead_most = self.lead;
+        self.starting = true;
         Ok(())
+    }
+
+    /// The shortest lead this stream may keep, in bytes (K239,
+    /// audio-k239-k242-1): from one wake of the driver to the next the
+    /// controller reads a segment (it interrupts after each), so what
+    /// is ahead of it at a wake must last that long and still be past
+    /// what it may have fetched (its FIFO) - two segments and the FIFO
+    /// leave a whole segment for the wake to be late by. A controller
+    /// without an interrupt is polled once a tick (`POLL_MS`): a tick,
+    /// a segment and the FIFO. Never more than half the ring. (At 48
+    /// kHz stereo this is under `LEAD_MS`; a slow stream's segments are
+    /// longer - the BDL's 256 entries - and so is its lead.)
+    ///
+    /// And at least the card's read burst (`burst_ns`, measured by
+    /// `poll`) and twice the FIFO: the controller jumps that far at
+    /// once, and what is left ahead of it after must still be past what
+    /// it may have fetched - the refill after a burst is in time for
+    /// the next, the wake landing in the quiet between them. (QEMU's
+    /// 10 ms bursts at 48 kHz stereo 16-bit: 1920 + 2 x 256 bytes, 12.7
+    /// ms; a real card's DMA reads its FIFO at a time, and its lead is
+    /// the wake's.)
+    pub fn shortest_lead(&self) -> u32 {
+        self.lead_for(self.burst_ns)
+    }
+
+    /// The shortest lead for a card that reads `burst_ns` at once.
+    fn lead_for(&self, burst_ns: u64) -> u32 {
+        let wake = if self.controller.interrupting {
+            2 * self.segment
+        } else {
+            bytes_for(POLL_MS, self.per_second) + self.segment
+        };
+        let burst = (u128::from(burst_ns) * u128::from(self.per_second) / 1_000_000_000) as u32;
+        ((wake.max(burst + self.read_ahead) + self.read_ahead) / 4 * 4).clamp(4, self.ring.size / 2)
+    }
+
+    /// The time now (monotonic ns), for `poll` to measure the card's
+    /// bursts against: the driver says it before it feeds or polls.
+    pub fn at(&mut self, now_ns: u64) {
+        self.now = Some(now_ns);
+    }
+
+    /// The clock `poll` reads (monotonic ns) to measure the card's
+    /// bursts: the driver's, once.
+    pub fn set_clock(&mut self, clock: fn() -> u64) {
+        self.clock = Some(clock);
+    }
+
+    /// The card's read burst measured so far (ns; `burst_ns`).
+    pub fn burst_ns(&self) -> u64 {
+        self.burst_ns
+    }
+
+    /// The controller's position, `played`, against the clock
+    /// (audio-k239-k242-1): a jump since the last look that came in
+    /// less than half the time it plays for is a burst - the card read
+    /// it at once - and the second longest is kept (`burst_ns`). A card read
+    /// steadily moves as the clock does; a guest that stood still sees
+    /// both move together: neither is a burst. Not in the stream's
+    /// first half `START_GRACE_MS` - the device first fills a buffer of
+    /// its own (QEMU's takes 8 KiB at once), a jump that is not its
+    /// steady reading - nor without a time.
+    fn measure(&mut self) {
+        let Some(now) = self.clock.map(|clock| clock()).or(self.now) else { return };
+        let played = self.ring.played;
+        if played < u64::from(bytes_for(START_GRACE_MS / 2, self.per_second)) || self.per_second == 0 {
+            return;
+        }
+        let Some((then, before)) = self.last_look.replace((now, played)) else { return };
+        self.burst_measured = true;
+        let (jump, took) = (played.saturating_sub(before), now.saturating_sub(then));
+        let jump_ns = jump * 1_000_000_000 / u64::from(self.per_second);
+        // At most the longest lead: past it is a stall of the device,
+        // not its way of reading.
+        if 2 * took >= jump_ns || jump_ns > u64::from(LEAD_MOST_MS) * 1_000_000 {
+            return;
+        }
+        let seen = &mut self.burst_seen;
+        if jump_ns > seen[0] {
+            *seen = [jump_ns, seen[0]];
+        } else if jump_ns > seen[1] {
+            seen[1] = jump_ns;
+        }
+        // Seen twice: the card's.
+        if seen[1] > self.burst_ns {
+            self.burst_ns = seen[1];
+            // The lead at least what the card was now seen to need.
+            self.lead = self.lead.max(self.shortest_lead());
+            self.lead_most = self.lead_most.max(self.lead);
+        }
+    }
+
+    /// The layout this card plays at most (`pins_layout`): stereo, or
+    /// a surround output's (audio-k239-k242-1).
+    pub fn layout(&self) -> mix::Layout {
+        pins_layout(1 + self.surround.len()).0
+    }
+
+    /// Whether `layout` is one this card plays: its own, or one of
+    /// fewer pins (a 7.1 card plays 5.1 on three of its four pins), or
+    /// mono and stereo.
+    pub fn plays(&self, layout: mix::Layout) -> bool {
+        (1..=1 + self.surround.len()).any(|pins| pins_layout(pins).0 == layout) || layout.channels() <= 2
+    }
+
+    /// The stream's channels, as `start` set them.
+    pub fn channels(&self) -> u8 {
+        self.channels
+    }
+
+    /// The ring's BDL entries now, in bytes (`segment_for`).
+    pub fn segment(&self) -> u32 {
+        self.segment
     }
 
     /// How far ahead of where it says it is the controller may have
@@ -1146,10 +1550,18 @@ impl<B: Bus> Player<B> {
                 self.lead_most = self.lead_most.max(self.lead);
                 self.steady_since = self.ring.played;
             }
-            self.ring.written = self.ring.played + u64::from(AHEAD_OF_CONTROLLER);
+            self.ring.written = self.ring.played + u64::from(self.segment);
+        }
+        // The start grace over with no underrun: the stream's own lead
+        // (bug 12). After one, the lead stays and steps back as below.
+        if self.starting && self.ring.played > u64::from(bytes_for(START_GRACE_MS, self.per_second)) {
+            self.starting = false;
+            if self.underruns == 0 {
+                self.lead = self.shortest_lead();
+            }
         }
         // A lead that grew, steady for RELAX_MS since: a step back.
-        let shortest = bytes_for(LEAD_MS, self.per_second).min(self.ring.size / 2);
+        let shortest = self.shortest_lead();
         if self.lead > shortest && self.ring.played >= self.steady_since + u64::from(bytes_for(RELAX_MS, self.per_second)) {
             self.lead = self.lead.saturating_sub(bytes_for(LEAD_STEP_MS, self.per_second)).max(shortest);
             self.steady_since = self.ring.played;
@@ -1190,6 +1602,7 @@ impl<B: Bus> Player<B> {
         }
         let position = self.controller.position()?;
         self.ring.advance(position);
+        self.measure();
         // Silence behind it - at most a ring's worth, the rest already is.
         let behind = self.ring.played.saturating_sub(self.cleared).min(u64::from(self.ring.size));
         let mut at = ((self.ring.played - behind) % u64::from(self.ring.size)) as usize;

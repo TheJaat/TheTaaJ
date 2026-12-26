@@ -1,9 +1,11 @@
-//! `play FILE`: a WAV, FLAC, Ogg Opus, Ogg Vorbis, MP3, AAC or MIDI file
+//! `play [-b BANK.sf2] FILE`: a WAV, FLAC, Ogg Opus, Ogg Vorbis, MP3, AAC or MIDI file
 //! on the sound card (TheTaaJ K48's first half; FLAC, Opus, Vorbis, MP3
 //! and AAC K238; MIDI K242). MIDI (midi-1): a Standard MIDI File, known
 //! by its "MThd", played by the `midi` crate's synthesizer at 48 kHz
 //! stereo - the file gathered whole first, as it is small, then rendered
-//! and sent. AAC (the `aac` crate, aac-2): AAC-LC in ADTS frames
+//! and sent - from a SoundFont 2 bank's samples if `-b` names one
+//! (audio-k239-k242-1: `midi::sf2`; a note the bank has no preset for
+//! plays the synthesizer's own sound). AAC (the `aac` crate, aac-2): AAC-LC in ADTS frames
 //! (`.aac`), known by the ADTS sync (layer 0, where MP3's is 1-3) or an
 //! ID3v2 tag before it; one to six channels and 7.1, 8-96 kHz; a
 //! damaged frame plays as silence and the next sync is found. AAC in
@@ -164,13 +166,13 @@ const MIDI_SECONDS_MOST: u64 = 3600;
 /// mixer's rate, so it needs no resampling) and sent - what it gave
 /// (frames, tracks, voices at most, ended at a long silence), or why it
 /// could not.
-fn play_midi(card: &Audio, bytes: Vec<u8>) -> Result<(u64, u16, usize, bool), State> {
+fn play_midi(card: &Audio, bytes: Vec<u8>, bank: Option<midi::sf2::Bank>) -> Result<(u64, u16, usize, bool), State> {
     let song = midi::smf::read(&bytes).map_err(|why| State::Failed(why.describe()))?;
     // The events are all that is needed now (midi-2): the file freed.
     drop(bytes);
     let tracks = song.tracks;
     card.start(48000, 2).map_err(State::CardFailed)?;
-    let mut player = midi::Player::new(song, 48000, MIDI_SECONDS_MOST * 48000);
+    let mut player = midi::Player::with_bank(song, 48000, MIDI_SECONDS_MOST * 48000, bank);
     let mut samples = alloc::vec![0i16; SAMPLES_MAX / 2];
     let mut out = Vec::with_capacity(SAMPLES_MAX);
     loop {
@@ -891,15 +893,53 @@ enum State {
     CardFailed(AudioError),
 }
 
+/// The largest SoundFont `-b` reads (audio-k239-k242-1): held whole
+/// while the song plays - its samples are what is played.
+const BANK_MOST: u64 = 32 << 20;
+
+/// A SoundFont read whole and parsed (`play -b`), or why not.
+fn read_bank(files: &taaj::files::Files, name: &str) -> Result<midi::sf2::Bank, alloc::string::String> {
+    let size = files.size(name).map_err(|why| alloc::format!("{name}: {}", why.describe()))?;
+    if size > BANK_MOST {
+        return Err(alloc::format!("{name}: a SoundFont of more than {} MiB", BANK_MOST >> 20));
+    }
+    let mut bytes = Vec::new();
+    bytes.reserve_exact(size as usize);
+    files
+        .read(name, |piece| {
+            let room = (BANK_MOST as usize).saturating_sub(bytes.len());
+            bytes.extend_from_slice(&piece[..piece.len().min(room)]);
+        })
+        .map_err(|why| alloc::format!("{name}: {}", why.describe()))?;
+    midi::sf2::read(&bytes).map_err(|why| alloc::format!("{name}: {}", why.describe()))
+}
+
 fn main() -> i64 {
     let arguments = taaj::arguments();
-    let [name] = &arguments[..] else {
-        eprintln!("usage: play FILE");
-        return 2;
+    let (bank_name, name) = match &arguments[..] {
+        [name] => (None, name),
+        [flag, bank, name] if flag == "-b" => (Some(bank), name),
+        _ => {
+            eprintln!("usage: play [-b BANK.sf2] FILE");
+            return 2;
+        }
     };
     let Some(files) = taaj::file_service() else {
         eprintln!("play: started without the file service");
         return 2;
+    };
+    // The SoundFont, read before the card is asked for (a bad one is said
+    // at once, nothing played).
+    let mut bank = match bank_name.map(|b| read_bank(&files, b)) {
+        None => None,
+        Some(Ok(bank)) => {
+            println!("play: SoundFont {}: \"{}\", {} preset(s), {} region(s), {} sample(s)", bank_name.map_or("", |b| b.as_str()), bank.name, bank.presets.len(), bank.regions.len(), bank.samples.len());
+            Some(bank)
+        }
+        Some(Err(why)) => {
+            eprintln!("play: {why}");
+            return 1;
+        }
     };
     let card = match Audio::find() {
         Ok(card) => card,
@@ -1124,7 +1164,10 @@ fn main() -> i64 {
                     Ok(Some((found, start))) => {
                         // 8-bit, float, A-law and mu-law are sent as the
                         // PCM `sent_bits` says, converted below.
-                        if let Err(why) = card.start_bits(found.rate, found.channels, found.sent_bits()) {
+                        // Its speakers too (audio-k239-k242-1): an
+                        // extensible file's channel mask, folded by the
+                        // mixer to the card's.
+                        if let Err(why) = card.start_layout(found.rate, found.channels, found.sent_bits(), found.mask) {
                             state = State::CardFailed(why);
                             return;
                         }
@@ -1174,7 +1217,7 @@ fn main() -> i64 {
     let mut midi_played = None;
     if matches!(state, State::Midi(_)) {
         let State::Midi(bytes) = core::mem::replace(&mut state, State::Done) else { unreachable!() };
-        match play_midi(&card, bytes) {
+        match play_midi(&card, bytes, bank.take()) {
             Ok(played) => {
                 midi_played = Some(played);
                 state = State::Done;

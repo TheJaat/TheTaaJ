@@ -461,6 +461,11 @@ events = bytes([0, 0xC0, 72, 0, 0xB0, 101, 0, 0, 100, 0, 0, 6, 12, 0, 91, 100, 0
 song = b"MThd" + (6).to_bytes(4, "big") + bytes([0, 0, 0, 1, 0, 96]) + b"MTrk" + len(events).to_bytes(4, "big") + events
 open(sys.argv[1] + "/controls.mid", "wb").write(song)' "$2"
         ;;
+    sf2)
+        # audio-k239-k242-1: the midi crate's generated test bank (its
+        # tests keep midi/testdata/test.sf2 equal to it).
+        cp "$ROOT/midi/testdata/test.sf2" "$2/test.sf2"
+        ;;
     net_tcp)
         # net-tcp-fuzz-1: whole conversations, in the target's own steps
         # (fuzz/src/bin/net_tcp.rs): accepted, data both ways, a segment

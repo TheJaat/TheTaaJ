@@ -193,3 +193,22 @@ fn floats_in_integers_are_what_float_arithmetic_gives() {
         assert_eq!(of_f32(y), by_float(f64::from(y)), "f32 bits {b:#x}");
     }
 }
+
+/// audio-k239-k242-1: an extensible chunk's channel mask is kept when it
+/// is one for the channels (one bit each, known positions), else 0.
+#[test]
+fn an_extensible_files_speakers_are_read() {
+    let with = |channels: u16, mask: u32| {
+        let mut bytes = file(1, true, channels, 48_000, 16, &[0u8; 24]);
+        // The mask is 20 bytes into "fmt "'s body: 12 + 8 + 20.
+        bytes[40..44].copy_from_slice(&mask.to_le_bytes());
+        header(&bytes).unwrap().unwrap().0.mask
+    };
+    assert_eq!(with(2, 3), 3);
+    assert_eq!(with(2, 0x600), 0x600, "the side pair");
+    assert_eq!(with(6, 0x3F), 0x3F);
+    assert_eq!(with(6, 0x60F), 0x60F, "5.1 with side surrounds");
+    assert_eq!(with(1, 3), 0, "two speakers for one channel: the default");
+    assert_eq!(with(2, 0x801), 0, "a top speaker: not known");
+    assert_eq!(header(&file(1, false, 2, 48_000, 16, &[0u8; 8])).unwrap().unwrap().0.mask, 0, "not extensible");
+}

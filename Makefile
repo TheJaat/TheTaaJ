@@ -2444,6 +2444,20 @@ audio64-test: iso64 cprogs64 tfstool-rs
 	@TFSTOOL=$(TFSTOOL_RS) $(KERNEL64_DIR)/scripts/audio-test.sh $(ISO64_IMG) $(AUDIO64_LOG).disk $(AUDIO64_LOG)
 	@echo "audio64-test passed"
 
+# K239's delay and K242's surround and SoundFonts (audio-k239-k242-1):
+# the same card, recorded; `soundlag click` sends clicks, each with how
+# far ahead of the card it was, and the recording says when each was
+# heard; a 5.1 WAV is folded to the codec's two channels by ITU's
+# weights; a MIDI note is played from midi/testdata/test.sf2 (the midi
+# crate's generated test bank, checked equal by its tests) -
+# scripts/audio-extra-test.sh.
+AUDIOEXTRA64_LOG = $(BUILD_DIR)/audioextra64.log
+.PHONY: audioextra64-test
+audioextra64-test: iso64 cprogs64 tfstool-rs
+	$(call make-test-disk,$(AUDIOEXTRA64_LOG).disk)
+	@TFSTOOL=$(TFSTOOL_RS) $(KERNEL64_DIR)/scripts/audio-extra-test.sh $(ISO64_IMG) $(AUDIOEXTRA64_LOG).disk $(AUDIOEXTRA64_LOG)
+	@echo "audioextra64-test passed"
+
 # The voice and the screen reader (K127): the same card, recorded; `say`
 # speaks, `display reader on` turns the screen reader on, and the
 # recording is measured on the host for a voice - its pitch, by
@@ -9305,6 +9319,7 @@ TEST64_PARTS = \
 	install64-test \
 	ab64-test \
 	audio64-test \
+	audioextra64-test \
 	usbaudio64-test \
 	audioswitch64-test \
 	speech64-test \

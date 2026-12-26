@@ -506,7 +506,10 @@ fn main() -> i64 {
                 end = fed == Err(Failure::Broken);
                 let pending = u32::try_from(sound.pending()).unwrap_or(u32::MAX);
                 reply[1..5].copy_from_slice(&pending.to_le_bytes());
-                reply_length += 4;
+                // And the underruns since START: the audio service's
+                // POSITION (audio-k239-k242-1).
+                reply[5..9].copy_from_slice(&sound.underruns.to_le_bytes());
+                reply_length += 8;
                 match fed {
                     Ok(()) => audio::OK,
                     Err(failure) => code(failure),

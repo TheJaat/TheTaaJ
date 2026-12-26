@@ -40,7 +40,9 @@ set -u
 # guest's ring by host time - on a host busy with the other parts the
 # recording came out broken up and off pitch (413 Hz for 440), while the
 # guest had played every byte right (the night test of 2026-12-04).
-LAST="audio64-test"
+# audioextra64-test (audio-k239-k242-1) too: it measures when clicks
+# were heard against when they were sent, to a few milliseconds.
+LAST="audio64-test audioextra64-test"
 mkdir -p build
 FAILED=build/test64-failed
 LOG=build/test64-parts.log
