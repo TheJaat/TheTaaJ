@@ -38,24 +38,40 @@ fn the_block_requests_are_laid_out_as_abi_block_says() {
         (block::INFO, block::READ, block::WRITE, block::READ_MANY, block::WRITE_MANY, block::STALL, block::FLUSH, block::CRASH, block::CRASH_AT, block::SHUT_DOWN)
     );
     // INFO's answer, as block_service writes it: with K10's depth
-    // (version 2) and J117's discard fields (version 3). idl/block.idl
-    // describes version 3 (`protocol block 3`): the answer's version 3
-    // length. (j115-commit-2 made abi::block::INFO_SIZE version 4's, a
-    // byte longer for WRITE_MANY_FUA, and this test, written with
-    // INFO_SIZE, no longer decoded - found in stack-night-1. Version 4 in
-    // idl/block.idl, Described's byte and WriteManyFua 13, is left to
-    // j115-commit-2.)
-    let mut answer = [0u8; 1 + block::INFO_SIZE_V3];
+    // (version 2), J117's discard fields (version 3) and whether the
+    // disk takes WRITE_MANY_FUA (version 4, j115-commit-2: byte 20).
+    let mut answer = [0u8; 1 + block::INFO_SIZE];
     answer[1..9].copy_from_slice(&24576u64.to_le_bytes());
     answer[9] = 1;
     answer[10] = 8;
     answer[11] = 1;
     answer[12..16].copy_from_slice(&8u32.to_le_bytes());
     answer[16..20].copy_from_slice(&65536u32.to_le_bytes());
-    assert_eq!(
-        idl::Described::decode(&answer),
-        Some(idl::Described { status: block::OK, sectors: 24576, read_only: 1, depth: 8, discard: 1, discard_granularity: 8, discard_max: 65536 })
-    );
+    answer[20] = 1;
+    let described =
+        idl::Described { status: block::OK, sectors: 24576, read_only: 1, depth: 8, discard: 1, discard_granularity: 8, discard_max: 65536, write_many_fua: 1 };
+    assert_eq!(idl::Described::decode(&answer), Some(described));
+    // And written by the idl's encoder: the same bytes, INFO_SIZE long.
+    let mut written = [0u8; 1 + block::INFO_SIZE + 1];
+    assert_eq!(described.encode(&mut written), Some(1 + block::INFO_SIZE));
+    assert_eq!(&written[..1 + block::INFO_SIZE], &answer);
+    // Version 4's answer is version 3's and one byte: the fields before
+    // it where they were (a version 3 client, which reads INFO_SIZE_V3,
+    // still reads them), and a version 3 server's shorter answer is not
+    // version 4's - user/src/disk.rs reads byte 20 only from an answer
+    // of INFO_SIZE, and takes a shorter one as "no FUA".
+    assert_eq!(block::INFO_SIZE, block::INFO_SIZE_V3 + 1);
+    assert_eq!(idl::Described::decode(&answer[..1 + block::INFO_SIZE_V3]), None);
+    // WRITE_MANY_FUA (version 4): laid out as WRITE_MANY, with its own
+    // first byte, and the memory object as its second handle.
+    let n = idl::WriteManyFua { first: 1, count: 2 }.encode(&mut out).unwrap();
+    assert_eq!(n, block::MANY_REQUEST_SIZE);
+    assert_eq!(&out[..n], &[block::WRITE_MANY_FUA, 1, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0]);
+    let mut many = [0u8; block::MANY_REQUEST_SIZE];
+    idl::WriteMany { first: 1, count: 2 }.encode(&mut many).unwrap();
+    assert_eq!(&out[1..n], &many[1..], "the same fields as WRITE_MANY");
+    assert_eq!(idl::OP_WRITE_MANY_FUA, block::WRITE_MANY_FUA);
+    assert_eq!(idl::WriteManyFua::HANDLES, idl::WriteMany::HANDLES);
     // DISCARD (J117): the request as abi::block builds it.
     let n = idl::Discard { first: 4096, count: 2048 }.encode(&mut out).unwrap();
     assert_eq!(&out[..n], &block::discard_request(4096, 2048));

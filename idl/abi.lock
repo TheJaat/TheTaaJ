@@ -885,3 +885,18 @@ window 1 CheckAsk reply kind:u8 password:bytes
 window 1 CheckRight reply kind:u8
 window 1 CheckWrong reply kind:u8 wait_ms:u32
 window 1 FullscreenState reply kind:u8 state:u8
+block 4 Version 0 version:u16 &answer
+block 4 Info 1 &answer
+block 4 Read 2 sector:u64 &answer
+block 4 Write 3 sector:u64 data:bytes &answer
+block 4 ReadMany 4 first:u64 count:u32 &answer &memory
+block 4 WriteMany 5 first:u64 count:u32 &answer &memory
+block 4 Stall 6 ticks:u64 &answer
+block 4 Flush 7 &answer
+block 4 Crash 8 writes:u64 &answer
+block 4 CrashAt 9 sector:u64 &answer
+block 4 ShutDown 10 &answer
+block 4 Discard 11 first:u64 count:u32 &answer
+block 4 WriteManyFua 13 first:u64 count:u32 &answer &memory
+block 4 Described reply status:u8 sectors:u64 read_only:u8 depth:u8 discard:u8 discard_granularity:u32 discard_max:u32 write_many_fua:u8
+block 4 Answer reply status:u8 payload:bytes
