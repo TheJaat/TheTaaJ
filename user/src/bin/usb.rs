@@ -80,6 +80,10 @@ use usb::xhci::{self, layout, Bus, Controller, Dma, Event, Failure};
 
 taaj::program!(main);
 
+/// EHCI (K76): the older controllers' loop.
+#[path = "usb/legacy.rs"]
+mod legacy;
+
 /// The controller's registers, mapped here, and its interrupt.
 struct Registers {
     base: *mut u8,
@@ -1562,6 +1566,10 @@ fn main() -> i64 {
             return 2;
         }
     };
+    // An EHCI controller (K76): the same class drivers, its own loop.
+    if legacy::drives(&info) {
+        return legacy::run(&info, registers, dma, interrupt, (hid, storage_link), pings, buffer);
+    }
     let controller = match start(&info, registers, dma, interrupt) {
         Ok(controller) => controller,
         Err(code) => return code,

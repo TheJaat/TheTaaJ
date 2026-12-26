@@ -449,30 +449,35 @@ pub const fn check(table: &Table) -> Result<(), Error> {
     // The classes are the drivers' crates' own: what each driver checks
     // again when it starts, so a row naming another class would start a
     // driver that refuses its device.
-    let classes: [(&str, u8, u8, u8); 5] = [
+    // A driver may have several (usb: xHCI and EHCI, K76): a row is
+    // refused only if it is none of its driver's.
+    let classes: [(&str, u8, u8, u8); 6] = [
         ("ahci", ahci::CLASS, ahci::SUBCLASS, ahci::INTERFACE),
         ("nvme", nvme::CLASS, nvme::SUBCLASS, nvme::INTERFACE),
         ("usb", usb::xhci::CLASS, usb::xhci::SUBCLASS, usb::xhci::INTERFACE),
+        ("usb", usb::ehci::CLASS, usb::ehci::SUBCLASS, usb::ehci::INTERFACE),
         ("sdhci", sdhci::CLASS, sdhci::SUBCLASS, 0),
         ("audio", hda::CLASS, hda::SUBCLASS, 0),
     ];
     let mut r = 0;
     while r < table.len {
         let row = &table.rows[r];
+        let (mut named, mut same) = (false, false);
         let mut c = 0;
         while c < classes.len() {
             let (name, class, subclass, interface) = classes[c];
             if equal(row.name.as_bytes(), name.as_bytes()) {
-                let same = match row.matches {
+                named = true;
+                same |= match row.matches {
                     Match::PciClass(a, b, i) => a == class && b == subclass && i == interface,
                     Match::PciSubclass(a, b) => a == class && b == subclass,
                     _ => false,
                 };
-                if !same {
-                    return Err(Error { line: 0, what: "a class-matched driver's row is not its crate's CLASS, SUBCLASS (and INTERFACE)" });
-                }
             }
             c += 1;
+        }
+        if named && !same {
+            return Err(Error { line: 0, what: "a class-matched driver's row is not its crate's CLASS, SUBCLASS (and INTERFACE)" });
         }
         r += 1;
     }
@@ -559,6 +564,8 @@ mod tests {
             (0x1b36, 0x000d, (0x0c, 3, 0x30)),
             (0x1033, 0x0194, (0x0c, 3, 0x30)),
             (0x8086, 0x24cd, (0x0c, 3, 0x20)),
+            // UHCI (PIIX3's): not driven yet (K76).
+            (0x8086, 0x7020, (0x0c, 3, 0x00)),
             (0x8086, 0x100e, (2, 0, 0)),
             (0x8086, 0x10d3, (2, 0, 0)),
             (0x8086, 0x156f, (2, 0, 0)),
@@ -619,7 +626,8 @@ mod tests {
             "pci 1180:e822 08.05.00 -> Some((\"sdhci\", Disk))",
             "pci 1b36:000d 0c.03.30 -> Some((\"usb\", Usb))",
             "pci 1033:0194 0c.03.30 -> Some((\"usb\", Usb))",
-            "pci 8086:24cd 0c.03.20 -> None",
+            "pci 8086:24cd 0c.03.20 -> Some((\"usb\", Usb))",
+            "pci 8086:7020 0c.03.00 -> None",
             "pci 8086:100e 02.00.00 -> Some((\"e1000\", Card))",
             "pci 8086:10d3 02.00.00 -> Some((\"e1000\", Card))",
             "pci 8086:156f 02.00.00 -> Some((\"i219\", Card))",
@@ -653,6 +661,7 @@ mod tests {
             "i219 dma 26",
             "rtl8168 dma 26",
             "usb dma 101",
+            "usb dma 101",
             "gpu dma 512",
             "bochs dma 1",
             "igfx dma 1",
@@ -676,7 +685,7 @@ mod tests {
     #[test]
     fn the_real_table_reads_and_agrees_with_the_drivers() {
         let table = read(TABLE_TEXT.to_string()).unwrap();
-        assert_eq!(table.rows().len(), 21);
+        assert_eq!(table.rows().len(), 22);
         // It is what init was built with.
         assert_eq!(table.rows().len(), crate::DRIVERS.len());
         assert_eq!(answers(&table), answers(&crate::TABLE));
@@ -754,12 +763,18 @@ mod tests {
             ("blk's DMA on its second row only", "driver blk      disk 265 mmio 2", "driver blk      disk 264 mmio 2", REFUSED),
             ("nvme's DMA", "nvme     disk 286", "nvme     disk 285", REFUSED),
             ("nic's DMA", "nic      card 272 pci-ids", "nic      card 271 pci-ids", REFUSED),
-            ("usb's DMA", "usb      usb  101", "usb      usb  100", REFUSED),
+            ("usb's DMA", "usb      usb  101 pci-class 0c 03 30", "usb      usb  100 pci-class 0c 03 30", REFUSED),
+            ("usb's DMA on its EHCI row only", "usb      usb  101 pci-class 0c 03 20", "usb      usb  100 pci-class 0c 03 20", REFUSED),
             ("i219's DMA apart from e1000's", "i219     card 26", "i219     card 27", REFUSED),
             ("rtl8168's ids not its crate's", "pci-ids 10ec 8168 8161", "pci-ids 10ec 8168 8169", REFUSED),
             ("ahci's class", "pci-class 01 06 01", "pci-class 01 06 00", REFUSED),
             ("nvme's class", "pci-class 01 08 02", "pci-class 01 08 03", REFUSED),
+            // EHCI is usb's too (K76): the xHCI row as EHCI is the EHCI
+            // row twice; as OHCI, none of usb's classes.
             ("xHCI as EHCI", "pci-class 0c 03 30", "pci-class 0c 03 20", REFUSED),
+            ("xHCI as OHCI", "pci-class 0c 03 30", "pci-class 0c 03 10", REFUSED),
+            ("EHCI as UHCI", "pci-class 0c 03 20", "pci-class 0c 03 00", REFUSED),
+            ("the EHCI row gone", "driver usb      usb  101 pci-class 0c 03 20\n", "", CHANGED),
             ("a modern virtio disk forgotten", "pci-ids 1af4 1001 1042", "pci-ids 1af4 1001", CHANGED),
             ("the virtio card as a disk", "driver nic      card 272 pci-ids", "driver nic      disk 272 pci-ids", REFUSED),
             ("blk's id given to nic too", "pci-ids 1af4 1000 1041", "pci-ids 1af4 1000 1041 1001", REFUSED),

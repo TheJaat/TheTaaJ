@@ -5382,6 +5382,16 @@ usb64-test: iso64 cprogs64 tfstool-rs
 	@OVMF=$(OVMF) $(KERNEL64_DIR)/scripts/usb-test.sh $(ISO64_IMG) $(USB64_LOG).disk $(USB64_LOG)
 	@echo "usb64-test passed"
 
+# USB 2.0 (K76): QEMU's usb-ehci with a keyboard and a stick - typed on,
+# the stick served, then the system's disk itself - and ICH9's EHCI
+# handing a full-speed keyboard to its UHCI companion (tools/ehci-test.sh).
+EHCI64_LOG = $(BUILD_DIR)/ehci64.log
+.PHONY: ehci64-test
+ehci64-test: iso64 cprogs64 tfstool-rs
+	$(call make-test-disk,$(EHCI64_LOG).disk)
+	@TFSTOOL=$(TFSTOOL_RS) tools/ehci-test.sh $(ISO64_IMG) $(EHCI64_LOG).disk $(EHCI64_LOG)
+	@echo "ehci64-test passed"
+
 # The network through a USB adapter that comes and goes (net-usb-1):
 # QEMU's usb-net as the only card - net started for the USB bus alone -
 # DHCP and a TCP connection through it, then pulled out and another
@@ -10652,6 +10662,7 @@ TEST64_PARTS = \
 	virtio-modern64-test \
 	$(E1000_64_PARTS) \
 	usb64-test \
+	ehci64-test \
 	net-usb64-test \
 	bt-sim64-test \
 	manydev64-test \

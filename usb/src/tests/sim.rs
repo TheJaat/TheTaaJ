@@ -1676,7 +1676,7 @@ impl Disk {
 
     /// Bytes for an IN TRB of `room` bytes: data, or the CSW. None: nothing
     /// to send yet; Err: the endpoint stalls.
-    fn send(&mut self, room: usize) -> Option<Result<Vec<u8>, ()>> {
+    pub(super) fn send(&mut self, room: usize) -> Option<Result<Vec<u8>, ()>> {
         match &mut self.phase {
             Phase::Command | Phase::DataOut { .. } | Phase::Hung => None,
             Phase::Stalled { .. } => Some(Err(())),
@@ -1705,7 +1705,7 @@ impl Disk {
     }
 
     /// Bytes from an OUT TRB: a CBW, or a write's data.
-    fn receive(&mut self, bytes: &[u8]) {
+    pub(super) fn receive(&mut self, bytes: &[u8]) {
         match &mut self.phase {
             Phase::Command => self.command(bytes),
             Phase::DataOut { bytes: got, asked, tag, write } => {
@@ -1730,14 +1730,14 @@ impl Disk {
     }
 
     /// The host cleared the stalled endpoint: the CSW comes next.
-    fn halt_cleared(&mut self) {
+    pub(super) fn halt_cleared(&mut self) {
         self.clear_halts += 1;
         if let Phase::Stalled { tag, asked } = self.phase {
             self.phase = Phase::Status(Disk::csw(tag, asked, 1));
         }
     }
 
-    fn reset(&mut self) {
+    pub(super) fn reset(&mut self) {
         self.bulk_resets += 1;
         self.phase = Phase::Command;
     }

@@ -633,12 +633,15 @@ mod tests {
     #[test]
     fn what_has_no_driver_gets_none() {
         // The host bridge, an unknown interface version, an xHCI's class
-        // with another interface (an EHCI controller), an Intel card the
-        // driver does not know. (A virtio console was here until K280.)
+        // with another interface (an OHCI controller; EHCI is driven
+        // since K76, UHCI not yet), an Intel card the driver does not
+        // know. (A virtio console was here until K280.)
         assert_eq!(name(for_pci(&pci(0x8086, 0x1237, (6, 0, 0)))), None);
         assert_eq!(name(for_mmio(virtio::mmio::DEVICE_BLOCK, 3)), None);
         assert_eq!(name(for_mmio(virtio::mmio::DEVICE_CONSOLE, 3)), None);
-        assert_eq!(name(for_pci(&pci(0x8086, 0x24cd, (0x0c, 3, 0x20)))), None);
+        assert_eq!(name(for_pci(&pci(0x106b, 0x003f, (0x0c, 3, 0x10)))), None);
+        assert_eq!(name(for_pci(&pci(0x8086, 0x7020, (0x0c, 3, 0x00)))), None);
+        assert_eq!(name(for_pci(&pci(0x8086, 0x24cd, (0x0c, 3, 0x20)))), Some("usb"));
         assert_eq!(name(for_pci(&pci(0x8086, 0xffff, (2, 0, 0)))), None);
     }
 

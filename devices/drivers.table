@@ -91,6 +91,10 @@ driver rtl8168  card 26  pci-ids 10ec 8168 8161
 # up to 32 scratchpad pages (usb::xhci::layout). The sticks' and speakers'
 # buffers are memory apart (K78, K240), not counted here.
 driver usb      usb  101 pci-class 0c 03 30
+# And EHCI, USB 2.0 (K76): the same program, its own loop (usb::ehci,
+# user/src/bin/usb/legacy.rs) - fewer than its 101 pages are used
+# (ehci::layout::NEEDED), the same count on every row of a driver.
+driver usb      usb  101 pci-class 0c 03 20
 
 # Screens. gpu: the screen's pixels, the control queue and a command page
 # - all a device may have (abi::device::DMA_PAGES_MAX). bochs, QEMU's
