@@ -200,7 +200,7 @@ fn who_may_load_unsigned_code_says_so() {
 /// places (K76 step 2), and init.conf's - whatever facts hold, so each
 /// name counted once however many lines may serve it - and the two names
 /// of each stick usbstorage may name (K78). One over, and the registry
-/// drops the last registered with "no room, or a bad name": on
+/// drops the last registered ("a registration was dropped"): on
 /// stack-night-2 the 63 names at boot left a hot-plugged stick its
 /// `usb.disk` and no `usb.disk.look`, withdrawn later "and was not
 /// registered".

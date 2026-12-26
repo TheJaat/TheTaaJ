@@ -97,9 +97,14 @@ fn admin(table: &mut Table<Handle>, message: &[u8], handles: &[Handle]) {
         return close_all(handles);
     };
     let kept = match request {
-        Admin::Register { name, rights } => table.register(name, handle, rights),
+        Admin::Register { name, rights } => table.register(name, handle, rights).inspect_err(|_| {
+            println!("[registry] a registration was dropped: the service {name:?} - {}", table.register_refused(name));
+        }),
         Admin::Namespace { label, names } => {
             let kept = table.add_namespace(label, &names, handle);
+            if kept.is_err() {
+                println!("[registry] a registration was dropped: the namespace {label:?} - {}", table.namespace_refused(label, &names));
+            }
             if kept.is_ok() {
                 let mut line = Buffer::<1024>::new();
                 for name in &names {
@@ -114,10 +119,8 @@ fn admin(table: &mut Table<Handle>, message: &[u8], handles: &[Handle]) {
     match kept {
         Ok(None) => {}
         Ok(Some(replaced)) => close_all(&[replaced]),
-        Err(refused) => {
-            println!("[registry] no room, or a bad name: a registration was dropped");
-            close_all(&[refused]);
-        }
+        // Said above, with the name and why (usb-hotplug-fix-1).
+        Err(refused) => close_all(&[refused]),
     }
 }
 

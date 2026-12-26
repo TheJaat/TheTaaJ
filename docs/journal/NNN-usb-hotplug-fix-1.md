@@ -1,6 +1,6 @@
 # usb-hotplug-fix-1: usb64-test on stack-night-2 - the registry's table full (a hot-plugged stick lost its `usb.disk.look`), and vconsole stopped before logd at power off (the last log lines lost)
 
-*Journal entry · TheJat-WSL, 2026-12-26. On stack-night-2 (TheTaaJ 9171fd579, TheKernel 08de3a2d). TheTaaJ: the registry crate (`SERVICES_MAX` 64 to 128), the registry program's LIST comment, vconsole.service (`swap no`), servicefile's tests/user_files.rs (the new `every_name_fits_the_registry`, and vconsole in `what_must_not_swap_says_so`) and its dev-dependencies (registry, usb). TheKernel: kernel64/scripts/usb-test.sh (no "no room" line in the pc and hotstick logs; logd and vconsole in the power-off order). No kernel code change.*
+*Journal entry · TheJat-WSL, 2026-12-26. On stack-night-2 (TheTaaJ 9171fd579, TheKernel 08de3a2d). TheTaaJ: the registry crate (`SERVICES_MAX` 64 to 128; `register_refused`, `namespace_refused`), the registry program (its LIST comment, and its line for a dropped registration), vconsole.service (`swap no`), vconsole (its stop writes what is waiting: `virtio::console::drain`, host-tested), servicefile's tests/user_files.rs (the new `every_name_fits_the_registry`, and vconsole in `what_must_not_swap_says_so`) and its dev-dependencies (registry, usb). TheKernel: kernel64/scripts/usb-test.sh (no "no room" line in the pc and hotstick logs; logd and vconsole in the power-off order). No kernel code change.*
 
 ## Step 0: what was there (no rework)
 
@@ -51,6 +51,28 @@ Fix:
 - vconsole joins the `what_must_not_swap_says_so` list.
 - usb-test.sh's order check now includes logd and vconsole: `shell usbhid kbd logd vconsole fs usbstorage usb`.
 
+## The review's two (bugs 3 and 4)
+
+The coordinator's review of the first commit found that `swap no` only narrows bug 2.
+
+Bug 3 is in vconsole itself:
+
+- `taaj::stop::wait` returns Stop before it looks at the channel's readiness.
+- `finish` only waits for buffers already given to the device.
+- logd says a batch carried as soon as its `send` returns Ok.
+
+So whatever logd had sent and vconsole had not yet received when SIGTERM came was dropped, and the kernel never wrote it on COM1. With logd stopped first this needs a SIGTERM to vconsole while logd is still sending: a resume's restart, or any other order. The PeerClosed path (logd gone) returned without `finish`'s wait at all.
+
+Fix:
+
+- On Stop, vconsole now writes every message already in the channel before `finish`. ASK is answered, not written. The whole stop is bounded by STOP_TICKS (1 s), shared by the writing and `finish`'s wait, and `put`'s patience for a free buffer is what is left of it.
+- The loop is `virtio::console::drain`, a pure function with its host test (`a_console_told_to_stop_writes_what_is_waiting`).
+- The PeerClosed path now waits as `finish` does.
+
+What remains: a send logd makes after vconsole's last look and before its exit is still taken by the channel and lost. Closing that would need logd to count a batch carried only when vconsole answers, a protocol change not made here.
+
+Bug 4: the registry's "no room, or a bad name: a registration was dropped" named neither the name nor which of the two it was. Now it says, for example, `[registry] a registration was dropped: the service "usb.disk.look" - no room: the table holds SERVICES_MAX services`. The reason comes from `Table::register_refused` and `Table::namespace_refused`, which are host-tested (`a_refusal_says_why`). "a registration was dropped" is kept, so keyring-test.sh's and tfscrypt-test.sh's checks still match, and usb-test.sh's check now greps for it.
+
 ## Bugs
 
 1. **A hot-plugged stick's `usb.disk.look` never registered** (stack-night-2).
@@ -64,10 +86,18 @@ Fix:
    - Fix: vconsole `swap no`, its host check, and the boot check of the order.
    - Proof: removing the `swap no` line fails `what_must_not_swap_says_so`. usb64-test passes (below).
 
+3. **vconsole dropped logd's waiting batches at a stop** (the review).
+   - Evidence: vconsole.rs. The Stop arm returned `finish()`, which only reclaims buffers the device holds. logd.rs marks a batch carried when `send` returns Ok.
+   - Fix: `stop()` writes the channel's waiting messages through `virtio::console::drain` within STOP_TICKS, then `finish(deadline)`. The PeerClosed path does `finish` too.
+   - Proof: the host test, and 6 of 6 hand mutants of `drain` killed: an ASK written; one message only; no deadline; a put's error ignored; `cut` not said; the count wrong. usb64 and log64 pass (below).
+4. **The registry's dropped-registration line said neither what nor why** (the review).
+   - Fix: the name and the reason.
+   - Proof: `a_refusal_says_why`, and 5 of 5 hand mutants killed: a carried name not called bad; a replacement called "no room"; the namespace full check with `||`; NAMES_MAX off by one; a bad name among a namespace's names not said.
+
 ## Testing note
 
 - Reproduced on stack-night-2 as built: usb64-test failed with `the registry was not told usb.disk.look went`. The pc log had 3 "no room" lines and the hotstick log 2. With bug 1 fixed, it failed twice at the power-off order (bug 2).
-- Host tests: servicefile `cargo test --release` (61 + 8 pass, the new test among them); registry `cargo test --release` (43 pass).
+- Host tests: servicefile `cargo test --release` (61 + 8 pass, the new test among them); registry `cargo test --release` (44 pass); virtio `cargo test --release` (130 pass).
 - Mutants of `every_name_fits_the_registry`, each applied alone and then restored. They were run with `SERVICES_MAX` at 76, one under the 77 counted, where the real test fails, so a mutant that passes is killed. 5 of 5 killed:
   - the stick names left out;
   - init.conf's names left out;
@@ -77,6 +107,7 @@ Fix:
 - The bound itself: 64 fails, 76 fails, 77 passes, 128 passes.
 - vconsole's `swap no` line removed: `what_must_not_swap_says_so` fails.
 - Boots, after both fixes: usb64-test passed (every service stopped at the power off, logd then vconsole); quickboot64-test passed; log64-test passed (logd and vconsole).
+- Boots after the review's fixes (bugs 3 and 4): usb64-test, log64-test and quickboot64-test passed.
 - The new usb-test.sh checks against the stack-night-2 logs: the pc log's 3 "no room" lines fail the first, and both failing runs' orders fail the second.
 - Not done: stack-night-2's other stop-order moves (bochs, wm, dev, tmp before swapd) lose nothing now that vconsole outlives logd, but no test pins them.
 - Reviewed: `git diff --cached` in both repos. Checked:
@@ -86,4 +117,11 @@ Fix:
   - that names served twice under opposite facts (`keys`) count once;
   - that vconsole without a namespace is as it was before k286-2 (it uses no names, and its heap is no longer swapped).
 
-  Found nothing more to fix.
+  Found nothing more to fix then. The review's round (bugs 3 and 4), `git diff --cached` again:
+  - vconsole's stop is bounded: the drain and `finish` share one deadline, and `put`'s patience is what is left of it, so a device that holds every buffer cannot keep it past STOP_TICKS;
+  - handles that come with a drained message are closed, as in the loop;
+  - an ASK while stopping is answered, not written;
+  - the PeerClosed path's comment was corrected (the channel is empty by then);
+  - the registry's line prints names with `{:?}`, so a name with a newline cannot forge a line.
+
+  The residual race (a send after vconsole's last look) is written down above.

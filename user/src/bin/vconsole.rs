@@ -58,7 +58,7 @@ extern crate alloc;
 
 use abi::{MmioDeviceInfo, PciDeviceInfo};
 use taaj::{println, Handle};
-use virtio::console::{Slots, QUEUE_TRANSMIT, SLOTS, SLOT_SIZE};
+use virtio::console::{Slots, Taken, QUEUE_TRANSMIT, SLOTS, SLOT_SIZE};
 use virtio::modern::{self, Given, Mapped, Registers, Wanted};
 use virtio::{legacy, mmio, Buffer, Layout, Queue};
 
@@ -166,8 +166,9 @@ impl Console {
 
     /// `bytes` (at most SLOT_SIZE) into a free buffer and the queue; the
     /// device is told later (`notify`), once for the batch. False if no
-    /// buffer came free in three seconds: the bytes are dropped.
-    fn put(&mut self, bytes: &[u8]) -> Result<bool, Gone> {
+    /// buffer came free in `patience` ticks (three seconds, or what is
+    /// left of a stop's time): the bytes are dropped.
+    fn put(&mut self, bytes: &[u8], patience: u64) -> Result<bool, Gone> {
         let bytes = &bytes[..bytes.len().min(SLOT_SIZE)];
         if bytes.is_empty() {
             return Ok(true);
@@ -183,7 +184,7 @@ impl Console {
             // until it is set up again.
             self.notify();
             self.again_if_reset()?;
-            if taaj::ticks() - started > 300 {
+            if taaj::ticks() - started > patience {
                 self.dropped += 1;
                 return Ok(false);
             }
@@ -229,16 +230,17 @@ impl Console {
     /// device's handle and the kernel turns bus mastering off, so a
     /// buffer the host had not read yet (a notify is taken in its own
     /// time under KVM) would be lost. What logd sent and this driver
-    /// never received stays in the channel for the next one.
-    fn finish(&mut self) -> i64 {
+    /// never received stays in the channel for the next one - but what
+    /// was already waiting when it was told is written first (`stop`).
+    /// Waited for until `deadline`.
+    fn finish(&mut self, deadline: u64) -> i64 {
         self.notify();
-        let started = taaj::ticks();
         loop {
             self.reclaim();
             if self.slots.held() == 0 {
                 return 0;
             }
-            if self.again_if_reset().is_err() || taaj::ticks() - started > 100 {
+            if self.again_if_reset().is_err() || taaj::ticks() > deadline {
                 println!("[vconsole] stopping: {} buffers not taken by the device", self.slots.held());
                 return 0;
             }
@@ -284,6 +286,60 @@ impl Console {
         self.notify();
         println!("[vconsole] the device was reset under it (a wake from sleep): set up again, {} buffers it had not taken given again", held.len());
         Ok(())
+    }
+}
+
+/// How long a stop may take, in ticks: what is waiting written, then
+/// what the device was given waited for. A second: init gives a service
+/// three (servicefile::STOP_GRACE_DEFAULT) before SIGKILL.
+const STOP_TICKS: u64 = 100;
+
+/// Patience for a free buffer outside a stop: three seconds.
+const PUT_PATIENCE: u64 = 300;
+
+/// Told to stop, or its writer gone (usb-hotplug-fix-1): every message
+/// already in the channel written (`virtio::console::drain`) - logd said
+/// each carried once its send was taken, and at a power off there is no
+/// next vconsole to take it, so it was lost and the kernel did not write
+/// it on COM1 either - then the device given time to take them
+/// (`finish`), all within STOP_TICKS. Its exit status.
+fn stop(console: &mut Console, writes: Handle, message: &mut [u8], given_up: impl Fn(Gone) -> i64) -> i64 {
+    let deadline = taaj::ticks() + STOP_TICKS;
+    if let Err(why) = console.again_if_reset() {
+        return given_up(why);
+    }
+    let mut handles = [0u64; abi::MESSAGE_HANDLES_MAX as usize];
+    let drained = virtio::console::drain(
+        message,
+        |into| {
+            if !matches!(taaj::poll(&[writes]), Ok(Some(_))) {
+                return Taken::Empty;
+            }
+            match taaj::receive(writes, into, &mut handles) {
+                Ok((n, count)) => {
+                    for &handle in &handles[..count] {
+                        let _ = taaj::close(handle);
+                    }
+                    Taken::Message(n)
+                }
+                Err(taaj::Error::PeerClosed) => Taken::Closed,
+                Err(_) => Taken::Empty,
+            }
+        },
+        |bytes| console.put(bytes, deadline.saturating_sub(taaj::ticks())).map(|_| ()),
+        || {
+            let _ = taaj::send(writes, virtio::console::READY, &[]);
+        },
+        || taaj::ticks() > deadline,
+    );
+    match drained {
+        Err(why) => given_up(why),
+        Ok(drained) => {
+            if drained.cut {
+                println!("[vconsole] stopping: {} messages written, the rest left - out of time", drained.written);
+            }
+            console.finish(deadline)
+        }
     }
 }
 
@@ -445,14 +501,16 @@ fn main() -> i64 {
             // received and not yet written (suspend-lines-1: boot 2 of a
             // run, killed while setting its reset device up again).
             if wait && matches!(taaj::stop::wait(&[writes]), Ok(taaj::stop::Waited::Stop)) {
-                return console.finish();
+                return stop(&mut console, writes, &mut message, given_up);
             }
             let (n, count) = match taaj::receive(writes, &mut message, &mut handles) {
                 Ok(got) => got,
-                // Its writer gone: nothing more will come.
+                // Its writer gone: nothing more will come, and all it sent
+                // was received (PeerClosed comes once the channel is
+                // empty). What the device was given is waited for, as at
+                // a stop.
                 Err(taaj::Error::PeerClosed) => {
-                    console.notify();
-                    return 0;
+                    return console.finish(taaj::ticks() + STOP_TICKS);
                 }
                 Err(_) => break,
             };
@@ -471,7 +529,7 @@ fn main() -> i64 {
                     return given_up(why);
                 }
             }
-            if let Err(why) = console.put(&message[..n]) {
+            if let Err(why) = console.put(&message[..n], PUT_PATIENCE) {
                 return given_up(why);
             }
             wait = false;
