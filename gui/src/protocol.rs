@@ -300,6 +300,19 @@ impl<'a> CheckAsk<'a> {
     }
 }
 
+/// On the checker, from the display (keyd-lock-1): kind 2, the screen is
+/// locked - nothing after the byte, not answered. The log-in locks the
+/// session's user's key ring (keyd) and opens it again with the password
+/// that next opens the lock (`trusted::RingLock`). Sent at each lock, and
+/// by a display started again locked; the log-in takes a second one for
+/// a ring it locked already as nothing.
+pub const CHECK_LOCKED: u8 = 2;
+
+/// True for CHECK_LOCKED: the one byte.
+pub fn is_check_locked(bytes: &[u8]) -> bool {
+    bytes == [CHECK_LOCKED]
+}
+
 /// On the checker, from the log-in: `[1]` right, `[2, wait u32 LE]` not
 /// it - and how long, in ms, before it checks again for that name.
 pub fn check_answer_encode(answer: crate::trusted::Check, out: &mut [u8; 5]) -> usize {
@@ -985,6 +998,10 @@ mod tests {
         let mut too_long = vec![1u8];
         too_long.extend_from_slice(&long);
         assert_eq!(CheckAsk::decode(&too_long), None);
+        // The screen locked (keyd-lock-1): the one byte, never a question.
+        assert!(is_check_locked(&[CHECK_LOCKED]));
+        assert!(!is_check_locked(&[CHECK_LOCKED, 0]) && !is_check_locked(&[]) && !is_check_locked(&[1]));
+        assert_eq!(CheckAsk::decode(&[CHECK_LOCKED]), None);
         // Its answers.
         let mut answer = [0u8; 5];
         for check in [crate::trusted::Check::Right, crate::trusted::Check::Wrong { wait_ms: 0 }, crate::trusted::Check::Wrong { wait_ms: 60_000 }] {

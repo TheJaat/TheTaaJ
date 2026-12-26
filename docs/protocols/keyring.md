@@ -84,7 +84,7 @@ Handles, in order: answer.
 
 ## Lock (request 7)
 
-keyring.admin's: the master key forgotten, and every channel to a kept key, or one derived from it, closed. Answered Answer.
+keyring.admin's: the master key forgotten, and every channel to a kept key, or one derived from it, closed. Since keyd-lock-1 (no new layout, version unchanged) also a user's session channel's: their own ring locked so while the session lives - the log-in asks on its copy when the screen locks and before a suspend - its keys' channels closed, its waits answered LOCKED, and WaitUnlocked on its session channels answered LOCKED at once; the session's channels stay, and only Session (their password, which the log-in sends once it has checked it at the screen lock) unlocks it again. Answered Answer.
 
 | Byte | Field | Type |
 |---|---|---|
@@ -230,7 +230,7 @@ Handles, in order: answer.
 
 ## Session (request 25)
 
-Since version 3 (users-4). keyring.admin's - the log-in's: user `user`'s own ring (`/var/keys/users/USER`) unlocked with their `password`, or made with it if they have none yet (answered MADE), and `ring` made a channel to it: "keyring" for that user's session alone. On it, Make with a name, Open, List, Forget, Import, State and WaitUnlocked are about that user's ring, and nothing else's; Unlock, Lock and Hibernate are refused. The ring is locked, and every channel to a key from it closed, when the last channel to it is let go of. A wrong password: FORGED, then refused for a while that doubles (per user). Answered Answer.
+Since version 3 (users-4). keyring.admin's - the log-in's: user `user`'s own ring (`/var/keys/users/USER`) unlocked with their `password`, or made with it if they have none yet (answered MADE), and `ring` made a channel to it: "keyring" for that user's session alone. On it, Make with a name, Open, List, Forget, Import, State and WaitUnlocked are about that user's ring, and nothing else's; Lock locks that ring while the session lives (keyd-lock-1, at Lock); Unlock and Hibernate are refused. The ring is locked, and every channel to a key from it closed, when the last channel to it is let go of. A wrong password: FORGED, then refused for a while that doubles (per user). Answered Answer.
 
 | Byte | Field | Type |
 |---|---|---|

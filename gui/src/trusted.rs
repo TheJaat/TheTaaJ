@@ -509,6 +509,84 @@ impl Trusted {
     }
 }
 
+/// What the log-in knows of the session's user's key ring (keyd-lock-1):
+/// keyd's ring follows the screen lock. The display says when the screen
+/// locks (CHECK_LOCKED on the checker), the power service when the
+/// machine is about to sleep - the log-in holds every suspend for it, as
+/// the display does for the lock's drawing - and both lock the ring. Only
+/// a right password at the lock, checked by the log-in itself, opens it
+/// again: never a wrong one, never a lock that was not asked about.
+///
+/// Decided here, done by the log-in (keyd's Lock on its copy of the
+/// session's ring channel; Session with the password to unlock), which
+/// tells `done` whether keyd did it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct RingLock {
+    /// The session has a ring of its own (keyd unlocked it at the log-in).
+    ring: bool,
+    /// The log-in locked it, and has not opened it again since.
+    locked: bool,
+}
+
+/// What happened, for `RingLock::on`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum RingEvent {
+    /// The display's screen locked (Super+L, Ctrl+Alt+L, idle, the lock
+    /// before a sleep, a display started again locked).
+    ScreenLocked,
+    /// The machine is about to sleep (EVENT_SUSPENDING).
+    Suspending,
+    /// The log-in's answer to a password typed at the lock.
+    Checked(Check),
+}
+
+/// What the log-in does about it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum RingAction {
+    Nothing,
+    /// keyd's Lock: the ring's master key forgotten, its keys' channels
+    /// closed.
+    Lock,
+    /// keyd's Session with the password just found right: the ring's
+    /// master key unwrapped again.
+    Unlock,
+}
+
+impl RingLock {
+    /// `ring`: whether the session has a ring to lock.
+    pub fn new(ring: bool) -> RingLock {
+        RingLock { ring, locked: false }
+    }
+
+    /// Whether the log-in locked the ring and has not opened it again.
+    pub fn locked(&self) -> bool {
+        self.locked
+    }
+
+    pub fn on(&self, event: RingEvent) -> RingAction {
+        if !self.ring {
+            return RingAction::Nothing;
+        }
+        match event {
+            RingEvent::ScreenLocked | RingEvent::Suspending if !self.locked => RingAction::Lock,
+            RingEvent::Checked(Check::Right) if self.locked => RingAction::Unlock,
+            _ => RingAction::Nothing,
+        }
+    }
+
+    /// keyd did `action` (`ok`), or could not. A lock keyd refused leaves
+    /// the ring as it was - unlocked - so the next lock asks again; an
+    /// unlock refused leaves it locked, and the next right password tries
+    /// again.
+    pub fn done(&mut self, action: RingAction, ok: bool) {
+        match action {
+            RingAction::Lock if ok => self.locked = true,
+            RingAction::Unlock if ok => self.locked = false,
+            _ => {}
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -785,5 +863,56 @@ mod tests {
         // SAFETY: the vector's room is still its own, 8 bytes.
         let left = unsafe { core::slice::from_raw_parts(at, 6) };
         assert_eq!(left, &[0; 6]);
+    }
+
+    /// keyd-lock-1: the ring locked at the screen's lock and before a
+    /// sleep, opened only by a right password, each asked once.
+    #[test]
+    fn the_ring_follows_the_lock_and_only_a_right_password_opens_it() {
+        let right = RingEvent::Checked(Check::Right);
+        let wrong = RingEvent::Checked(Check::Wrong { wait_ms: 1000 });
+        let mut ring = RingLock::new(true);
+        // Unlocked: a password (none is asked unless locked) opens nothing.
+        assert_eq!(ring.on(right), RingAction::Nothing, "never unlocked when the log-in did not lock it");
+        assert_eq!(ring.on(wrong), RingAction::Nothing);
+        // The screen locks: the ring is locked, once.
+        assert_eq!(ring.on(RingEvent::ScreenLocked), RingAction::Lock);
+        ring.done(RingAction::Lock, true);
+        assert!(ring.locked());
+        assert_eq!(ring.on(RingEvent::ScreenLocked), RingAction::Nothing, "locked already");
+        assert_eq!(ring.on(RingEvent::Suspending), RingAction::Nothing, "locked already");
+        // A wrong password never opens it, however often.
+        for _ in 0..3 {
+            assert_eq!(ring.on(wrong), RingAction::Nothing);
+        }
+        assert!(ring.locked());
+        // The right one does.
+        assert_eq!(ring.on(right), RingAction::Unlock);
+        ring.done(RingAction::Unlock, true);
+        assert!(!ring.locked());
+        assert_eq!(ring.on(right), RingAction::Nothing, "opened already");
+        // A sleep coming locks it, without the screen saying so first.
+        assert_eq!(ring.on(RingEvent::Suspending), RingAction::Lock);
+        ring.done(RingAction::Lock, true);
+        assert!(ring.locked());
+        // keyd refused the unlock: still locked, the next right one tries again.
+        assert_eq!(ring.on(right), RingAction::Unlock);
+        ring.done(RingAction::Unlock, false);
+        assert!(ring.locked());
+        assert_eq!(ring.on(right), RingAction::Unlock);
+        ring.done(RingAction::Unlock, true);
+        // keyd refused the lock: not taken as locked, asked again next time.
+        assert_eq!(ring.on(RingEvent::ScreenLocked), RingAction::Lock);
+        ring.done(RingAction::Lock, false);
+        assert!(!ring.locked());
+        assert_eq!(ring.on(RingEvent::Suspending), RingAction::Lock);
+        // done() with Nothing changes nothing.
+        ring.done(RingAction::Nothing, true);
+        assert!(!ring.locked());
+        // No ring (an administrator's session, keyd absent): nothing to do.
+        let none = RingLock::new(false);
+        for event in [RingEvent::ScreenLocked, RingEvent::Suspending, right, wrong] {
+            assert_eq!(none.on(event), RingAction::Nothing);
+        }
     }
 }

@@ -762,3 +762,4 @@ window 1 CheckAsk reply kind:u8 password:bytes
 window 1 CheckRight reply kind:u8
 window 1 CheckWrong reply kind:u8 wait_ms:u32
 window 1 FullscreenState reply kind:u8 state:u8
+window 1 CheckLocked reply kind:u8

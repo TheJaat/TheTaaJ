@@ -267,6 +267,14 @@ Server to log-in, on the checker: kind 1, is this (1 to 64 bytes) the session's 
 | 0 | kind | u8 |
 | 1 | password | bytes |
 
+## CheckLocked (a reply)
+
+Server to log-in, on the checker (keyd-lock-1): kind 2, the screen is locked - nothing after it, not answered. The log-in locks the session's user's key ring (keyd's Lock on its copy of the session's ring channel) and opens it again (keyd's Session) with the password that next opens the lock, once it found it right. Sent at each lock, and again by a display started again locked; one for a ring locked already changes nothing.
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | kind | u8 |
+
 ## CheckRight (a reply)
 
 Log-in to server, on the checker: kind 1, it is.

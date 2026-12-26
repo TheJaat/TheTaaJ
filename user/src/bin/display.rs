@@ -1988,6 +1988,12 @@ impl Server {
                 return self.trusted_said(outcome);
             }
         }
+        // Locked (keyd-lock-1): the log-in told, to lock the session's
+        // user's key ring - before the lock is kept and drawn, so a
+        // display that stops after keeping it has said so already.
+        if matches!(outcome, Trusted_::Locked | Trusted_::Set) {
+            self.tell_locked();
+        }
         if let Trusted_::Wait(ms) = outcome {
             println!("[display] the system's screen: {said} - {} s left", ms.div_ceil(1000));
         } else if !said.is_empty() {
@@ -5130,6 +5136,18 @@ impl Server {
         }
     }
 
+    /// The screen is locked (keyd-lock-1): CHECK_LOCKED to the log-in, if
+    /// it checks the lock's password, so that it locks the session's
+    /// user's key ring too. Not answered. Could not be sent: said - the
+    /// checker's end, if that is why, is found where it is read.
+    fn tell_locked(&mut self) {
+        let Some(checker) = self.checker.filter(|_| self.trusted.checks()) else { return };
+        match taaj::send(checker, &[gui::protocol::CHECK_LOCKED], &[]) {
+            Ok(()) => println!("[display] the log-in told the screen is locked: it locks the session's key ring"),
+            Err(error) => println!("[display] the log-in could not be told the screen is locked ({error:?}): the key ring may stay unlocked"),
+        }
+    }
+
     /// Something on the checker: the log-in's answer, or its end.
     fn checker_message(&mut self) {
         let Some(channel) = self.checker else { return };
@@ -5241,6 +5259,9 @@ impl Server {
             }
             if self.trusted.restore(&data, checker.is_some()) {
                 println!("[display] the screen was locked: it still is");
+                // keyd-lock-1: said again - the ring stays locked even if
+                // the display before stopped between locking and telling.
+                self.tell_locked();
             }
         } else if checker.is_some() {
             self.trusted.set_checker(true);

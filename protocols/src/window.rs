@@ -806,6 +806,30 @@ impl<'a> CheckAsk<'a> {
     }
 }
 
+/// Server to log-in, on the checker (keyd-lock-1): kind 2, the screen is locked - nothing after it, not answered. The log-in locks the session's user's key ring (keyd's Lock on its copy of the session's ring channel) and opens it again (keyd's Session) with the password that next opens the lock, once it found it right. Sent at each lock, and again by a display started again locked; one for a ring locked already changes nothing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CheckLocked {
+    pub kind: u8,
+}
+
+impl CheckLocked {
+    pub const HANDLES: usize = 0;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u8(out, &mut at, self.kind)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &[u8]) -> Option<Self> {
+        let mut at = 0;
+        let kind = get_u8(message, &mut at)?;
+        (at == message.len()).then_some(CheckLocked { kind })
+    }
+}
+
 /// Log-in to server, on the checker: kind 1, it is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CheckRight {
@@ -1690,6 +1714,10 @@ mod written_tests {
         let sent = CheckAsk { kind: 7, password: b"x" };
         let n = sent.encode(&mut out).unwrap();
         assert_eq!(CheckAsk::decode(&out[..n]), Some(sent));
+        let sent = CheckLocked { kind: 7 };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(CheckLocked::decode(&out[..n]), Some(sent));
+        assert_eq!(CheckLocked::decode(&out[..n + 1]), None);
         let sent = CheckRight { kind: 7 };
         let n = sent.encode(&mut out).unwrap();
         assert_eq!(CheckRight::decode(&out[..n]), Some(sent));

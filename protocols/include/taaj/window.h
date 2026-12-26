@@ -326,6 +326,15 @@ static inline size_t window_check_ask_encode(unsigned char *out, size_t room, ui
     return at;
 }
 
+/* Server to log-in, on the checker (keyd-lock-1): kind 2, the screen is locked - nothing after it, not answered. The log-in locks the session's user's key ring (keyd's Lock on its copy of the session's ring channel) and opens it again (keyd's Session) with the password that next opens the lock, once it found it right. Sent at each lock, and again by a display started again locked; one for a ring locked already changes nothing. Handles: none. Its length, or 0 if it does not fit. */
+static inline size_t window_check_locked_encode(unsigned char *out, size_t room, uint8_t kind)
+{
+    size_t at = 0;
+    if (!taaj_put_u8(out, room, &at, kind))
+        return 0;
+    return at;
+}
+
 /* Log-in to server, on the checker: kind 1, it is. Handles: none. Its length, or 0 if it does not fit. */
 static inline size_t window_check_right_encode(unsigned char *out, size_t room, uint8_t kind)
 {

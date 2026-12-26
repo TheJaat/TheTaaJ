@@ -48,6 +48,31 @@ struct SessionDoor {
     chooser: Handle,
 }
 
+/// The session's user's key ring as the screen lock moves it
+/// (keyd-lock-1, `gui::trusted::RingLock`): the log-in's own copy of the
+/// session's ring channel, send only - keyd's Lock is asked on it - and
+/// what was done. Closed when dropped: the ring is then held by the
+/// session's programs alone, and keyd locks it once they let go too.
+struct LockedRing {
+    user: u32,
+    channel: Option<Handle>,
+    state: gui::trusted::RingLock,
+}
+
+impl LockedRing {
+    fn new(user: u32, channel: Option<Handle>) -> LockedRing {
+        LockedRing { user, channel, state: gui::trusted::RingLock::new(channel.is_some()) }
+    }
+}
+
+impl Drop for LockedRing {
+    fn drop(&mut self) {
+        if let Some(channel) = self.channel.take() {
+            let _ = taaj::close(channel);
+        }
+    }
+}
+
 /// How long the session's chooser is given to end by itself once its
 /// session has, before it is ended.
 const CHOOSER_END_TICKS: u64 = 2 * abi::TICKS_PER_SECOND;
@@ -548,6 +573,11 @@ impl Shell {
                 Self::end_session_door(door);
             }
         };
+        // The log-in's own copy of the session's ring channel (keyd-lock-1):
+        // the screen lock locks the ring through it, and its right
+        // password opens it again. An administrator's session is given
+        // no ring: theirs is locked once closed below.
+        let mut locked_ring = LockedRing::new(user.number, None);
         let grant = if user.admin {
             // Their ring was unlocked for their files' key (k184-rest-3),
             // given to the file service before this; their session has
@@ -557,6 +587,11 @@ impl Shell {
             }
             Grant::Shell
         } else {
+            let own = ring.and_then(|ring| taaj::duplicate(ring, taaj::rights::SEND).ok());
+            if ring.is_some() && own.is_none() {
+                println!("[login] user {}'s key ring: no copy for the log-in - the screen lock will not lock it", user.number);
+            }
+            locked_ring = LockedRing::new(user.number, own);
             match self.user_names(user, ring, door.as_ref().map(|d| d.door)) {
                 Ok(names) => {
                     self.given.set(Some(names));
@@ -620,6 +655,14 @@ impl Shell {
         // session's too: closed at the session's end, which tells the
         // display the lock is no longer this user's.
         let mut checker = self.lock_checker(user);
+        // Every suspend held until the ring is locked (keyd-lock-1), as
+        // the display holds it until the lock is drawn: only while the
+        // display has the check, so that what locks the ring can also
+        // open it again.
+        let mut power = match (&checker, locked_ring.channel) {
+            (Some(_), Some(_)) => self.power_hold(user),
+            _ => None,
+        };
         loop {
             if signals::ending() {
                 self.end_children();
@@ -637,6 +680,10 @@ impl Shell {
                 waits.push(channel);
                 waits.len() - 1
             });
+            let power_at = power.map(|channel| {
+                waits.push(channel);
+                waits.len() - 1
+            });
             match taaj::object_wait_until(&waits, taaj::ticks() + abi::TICKS_PER_SECOND) {
                 Ok(Some(0)) | Err(_) => break,
                 Ok(Some(at)) if Some(at) == chooser_at => {
@@ -644,9 +691,22 @@ impl Shell {
                         watch_chooser = self.chooser_again(user, door, &mut restarts);
                     }
                 }
+                Ok(Some(at)) if Some(at) == power_at => {
+                    if !self.power_event(power.unwrap_or(0), &mut locked_ring) {
+                        if let Some(channel) = power.take() {
+                            let _ = taaj::close(channel);
+                        }
+                        println!("[login] user {}'s session: the power service let go of its watch", user.number);
+                    }
+                }
                 Ok(Some(at)) if Some(at) == checker_at => {
-                    if !self.lock_check(checker.unwrap_or(0), check) {
+                    if !self.lock_check(checker.unwrap_or(0), check, &mut locked_ring) {
                         if let Some(channel) = checker.take() {
+                            let _ = taaj::close(channel);
+                        }
+                        // Nothing could open the ring again (keyd-lock-1):
+                        // a suspend no longer locks it.
+                        if let Some(channel) = power.take() {
                             let _ = taaj::close(channel);
                         }
                         println!("[login] user {}'s session: the display's lock let go of its check", user.number);
@@ -665,6 +725,9 @@ impl Shell {
         }
         let _ = taaj::close(keys_ours);
         if let Some(channel) = checker {
+            let _ = taaj::close(channel);
+        }
+        if let Some(channel) = power {
             let _ = taaj::close(channel);
         }
         self.let_go_of_ended_terminals();
@@ -706,10 +769,15 @@ impl Shell {
         Some(ours)
     }
 
-    /// One question from the display's lock (k125-lock-1): is this the
-    /// password? Answered by `check`; what came is wiped. False when the
-    /// display let go of the channel.
-    fn lock_check(&self, checker: Handle, check: &mut dyn FnMut(&[u8]) -> gui::trusted::Check) -> bool {
+    /// One message from the display's lock on the checker: a question -
+    /// is this the password? (k125-lock-1), answered by `check` - or
+    /// CHECK_LOCKED (keyd-lock-1): the screen locked, the key ring locked
+    /// with it. A right password opens the ring again: it goes to keyd
+    /// (Session) only then, after the log-in found it right - a wrong one
+    /// never leaves the log-in, so keyd's own waits never see the lock's
+    /// guesses, and the log-in's per-name waits are the only ones. What
+    /// came is wiped. False when the display let go of the channel.
+    fn lock_check(&self, checker: Handle, check: &mut dyn FnMut(&[u8]) -> gui::trusted::Check, ring: &mut LockedRing) -> bool {
         let mut message = [0u8; abi::MESSAGE_MAX as usize];
         let mut handles = [0u64; abi::MESSAGE_HANDLES_MAX as usize];
         let (n, given) = match taaj::receive(checker, &mut message, &mut handles) {
@@ -718,19 +786,126 @@ impl Shell {
             Err(_) => return true,
         };
         close_all(handles[..given].iter().copied());
-        let answer = gui::protocol::CheckAsk::decode(&message[..n]).map(|ask| check(ask.password));
-        for byte in message.iter_mut() {
-            // SAFETY: bytes of ours; volatile so the wipe is not left out.
-            unsafe { core::ptr::write_volatile(byte, 0) };
+        if gui::protocol::is_check_locked(&message[..n]) {
+            self.ring_event(ring, gui::trusted::RingEvent::ScreenLocked, None);
+            return true;
         }
+        let answer = gui::protocol::CheckAsk::decode(&message[..n]).map(|ask| check(ask.password));
         let Some(answer) = answer else {
+            Self::wipe(&mut message);
             println!("[login] the display's lock sent something that is no question: dropped");
             return true;
         };
         println!("[login] the screen lock's password: {}", if answer == gui::trusted::Check::Right { "right" } else { "wrong" });
         let mut out = [0u8; 5];
         let length = gui::protocol::check_answer_encode(answer, &mut out);
-        taaj::send(checker, &out[..length], &[]).is_ok()
+        let sent = taaj::send(checker, &out[..length], &[]).is_ok();
+        // The display unlocks on the answer; the ring follows - keyd's
+        // Argon2id is not added to what the display waits for.
+        if let Some(ask) = gui::protocol::CheckAsk::decode(&message[..n]) {
+            self.ring_event(ring, gui::trusted::RingEvent::Checked(answer), Some(ask.password));
+        }
+        Self::wipe(&mut message);
+        sent
+    }
+
+    /// Zeros over a message that held a password, written so that the
+    /// compiler keeps them.
+    fn wipe(message: &mut [u8]) {
+        for byte in message.iter_mut() {
+            // SAFETY: bytes of ours; volatile so the wipe is not left out.
+            unsafe { core::ptr::write_volatile(byte, 0) };
+        }
+    }
+
+    /// What the screen lock did, done to the session's user's key ring
+    /// (keyd-lock-1) as `gui::trusted::RingLock` decides: keyd's Lock on
+    /// the log-in's copy of the session's ring channel, or keyd's Session
+    /// with `password` - which `RingLock` asks for only after a right
+    /// check - whose new channel is let go of at once: the session's own
+    /// channels are the ring's again, unlocked.
+    fn ring_event(&self, ring: &mut LockedRing, event: gui::trusted::RingEvent, password: Option<&[u8]>) {
+        use gui::trusted::{RingAction, RingEvent};
+        let action = ring.state.on(event);
+        let ok = match (action, ring.channel, password) {
+            (RingAction::Nothing, _, _) => return,
+            (RingAction::Lock, Some(channel), _) => {
+                let on = taaj::keyring::Keyring::on(channel);
+                let locked = on.lock();
+                let _ = on.into_channel();
+                let why = if event == RingEvent::Suspending { "the machine is about to sleep" } else { "the screen is locked" };
+                match locked {
+                    Ok(()) => println!("[login] user {}'s key ring locked: {why}", ring.user),
+                    Err(ref error) => println!("[login] user {}'s key ring was not locked ({why}): {}", ring.user, error.describe()),
+                }
+                locked.is_ok()
+            }
+            (RingAction::Unlock, Some(_), Some(password)) => match self.keyring_admin().map(|admin| admin.session(ring.user, password)) {
+                // The extra session channel is dropped here: closed.
+                Some(Ok(_)) => {
+                    println!("[login] user {}'s key ring unlocked again: the screen lock opened with their password", ring.user);
+                    true
+                }
+                Some(Err(error)) => {
+                    println!("[login] user {}'s key ring stays locked: {}", ring.user, error.describe());
+                    false
+                }
+                None => {
+                    println!("[login] user {}'s key ring stays locked: no keyd (keyring.admin) here", ring.user);
+                    false
+                }
+            },
+            _ => false,
+        };
+        ring.state.done(action, ok);
+    }
+
+    /// The power service's watch, holding every suspend (keyd-lock-1)
+    /// until the session's key ring is locked (`power_event`). None with
+    /// no power service.
+    fn power_hold(&self, user: &User) -> Option<Handle> {
+        let have = self.services.list().unwrap_or_default();
+        if !have.iter().any(|name| name == "power.watch") {
+            return None;
+        }
+        let watch = self.services.lookup("power.watch").ok()?;
+        let Ok((ours, theirs)) = taaj::channel_create() else {
+            let _ = taaj::close(watch);
+            return None;
+        };
+        let sent = taaj::send(watch, &[abi::power::WATCH], &[theirs]);
+        let _ = taaj::close(watch);
+        if sent.is_err() {
+            close_all([ours, theirs]);
+            return None;
+        }
+        if taaj::power_hold(ours, "login").is_err() {
+            println!("[login] user {}'s session: the power service did not take the hold - the machine may sleep before the key ring is locked", user.number);
+        } else {
+            println!("[login] user {}'s session: every suspend waits for their key ring to be locked", user.number);
+        }
+        Some(ours)
+    }
+
+    /// A message on the power watch: before a suspend (EVENT_SUSPENDING),
+    /// the key ring locked, then READY. Everything else is not the
+    /// log-in's. False when the power service let go of the watch.
+    fn power_event(&self, watch: Handle, ring: &mut LockedRing) -> bool {
+        let mut message = [0u8; abi::MESSAGE_MAX as usize];
+        let mut handles = [0u64; abi::MESSAGE_HANDLES_MAX as usize];
+        match taaj::receive(watch, &mut message, &mut handles) {
+            Ok((n, given)) => {
+                close_all(handles[..given].iter().copied());
+                if protocols::power::Event::decode(&message[..n]).is_some_and(|event| event.kind == abi::power::EVENT_SUSPENDING) {
+                    self.ring_event(ring, gui::trusted::RingEvent::Suspending, None);
+                    let _ = taaj::power_ready(watch);
+                    println!("[login] ready for the machine to sleep");
+                }
+                true
+            }
+            Err(Error::PeerClosed) => false,
+            Err(_) => true,
+        }
     }
 
     /// A user's session's own door and file chooser (K279,

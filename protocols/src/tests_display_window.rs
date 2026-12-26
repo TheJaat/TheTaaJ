@@ -282,6 +282,7 @@ fn lock_and_program_doors_are_gui_s() {
     assert_eq!(window::Checker::HANDLES, 1);
     let real = generated(|o| gp::CheckAsk { password: b"sesame" }.encode(o));
     assert_eq!(generated(|o| window::CheckAsk { kind: 1, password: b"sesame" }.encode(o)), real);
+    assert!(gp::is_check_locked(&generated(|o| window::CheckLocked { kind: gp::CHECK_LOCKED }.encode(o))));
     let mut out = [0u8; 5];
     let n = gp::check_answer_encode(gui::trusted::Check::Right, &mut out);
     assert_eq!(generated(|o| window::CheckRight { kind: 1 }.encode(o)), out[..n]);

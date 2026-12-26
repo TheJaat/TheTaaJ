@@ -547,6 +547,35 @@ impl Keyd {
         }
     }
 
+    /// keyd-lock-1: user `number`'s ring locked while their session's
+    /// channels stay - asked on one of them (the log-in's, when the screen
+    /// locks or the machine is about to sleep). Their kept keys' channels
+    /// closed (each secret wiped), their waits answered LOCKED rather than
+    /// left to hang. A WaitUser of `hibernate resume` is among them only
+    /// if it came after this ring was unlocked - it was answered then -
+    /// so none is.
+    fn lock_user(&mut self, number: u32) {
+        let Some(user) = self.users.iter_mut().find(|user| user.number == number) else { return };
+        let was = user.ring.is_unlocked();
+        user.ring.lock();
+        let closed = self.drop_keys_of(Origin::User(number));
+        let scope = Scope::User(number);
+        let mut answered = 0;
+        self.waiters.retain(|&(answer, _, of)| {
+            if of == scope {
+                let mut said = alloc::vec![LOCKED];
+                said.extend_from_slice(b"the keyring is locked: the screen is locked");
+                let _ = taaj::send(answer, &said, &[]);
+                let _ = taaj::close(answer);
+                answered += 1;
+            }
+            of != scope
+        });
+        if was {
+            println!("[keyd] user {number}'s ring locked, their session kept: {closed} channels to its keys closed, {answered} waits answered locked");
+        }
+    }
+
     /// The waits on a user's ring (users-4) let go of: it is locked.
     fn forget_waiters_of(&mut self, scope: Scope) {
         self.waiters.retain(|&(answer, _, of)| {
@@ -769,6 +798,12 @@ impl Keyd {
                     reply.extend_from_slice(b"waiting for a kept key by name is keyring.admin's");
                 } else if self.waited_for(name, scope) {
                     reply.push(OK);
+                } else if matches!(scope, Scope::User(_)) && !self.parts(scope).is_some_and(|(ring, _)| ring.is_unlocked()) {
+                    // keyd-lock-1: a session's ring locked with the screen
+                    // is opened by its user's password alone, not by
+                    // waiting - LOCKED at once, never a wait that hangs.
+                    reply.push(LOCKED);
+                    reply.extend_from_slice(b"the keyring is locked: the screen is locked");
                 } else {
                     // Room made by forgetting those whose client let go.
                     self.waiters.retain(|&(answer, _, _)| {
@@ -865,6 +900,19 @@ impl Keyd {
                 println!("[keyd] locked: {closed} channels to kept keys closed");
                 reply.push(OK);
             }
+            // keyd-lock-1: on a session's channel, the user's own ring
+            // locked while the session lives - the screen locked, or the
+            // machine about to sleep (the log-in asks, on its copy). Its
+            // master key forgotten, every channel to a key from it closed,
+            // its waits answered LOCKED; the session's channels kept, so
+            // the session goes on, and only Session - the password -
+            // unlocks it again.
+            Some(protocol::Request::Lock(_)) if matches!(scope, Scope::User(_)) => {
+                if let Scope::User(number) = scope {
+                    self.lock_user(number);
+                }
+                reply.push(OK);
+            }
             Some(protocol::Request::Session(protocol::Session { user, password })) if admin => {
                 match key_channel {
                     Some(channel) => {
@@ -933,7 +981,7 @@ impl Keyd {
                 reply.extend_from_slice(match scope {
                     Scope::Admin => b"not a request on keyring.admin",
                     Scope::Plain => b"not a request on keyring: kept keys, and the ring, are keyring.admin's",
-                    Scope::User(_) => b"not a request on a session's keyring: its ring is unlocked and locked with the session",
+                    Scope::User(_) => b"not a request on a session's keyring: its ring is unlocked by its user's log-in alone",
                     // Refused above already.
                     Scope::Volumes => b"not a request on keyring.volumes",
                     Scope::Host => b"not a request on keyring.host",
