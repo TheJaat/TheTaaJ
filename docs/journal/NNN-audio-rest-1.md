@@ -133,7 +133,14 @@ QEMU's intel-hda has no HDMI codec, so no boot covers a display. The boots show 
 | `make vplay-test` | all pass, 240 checks: new `position_never_back`, `position_given_up`, `position_clock` changed (bug 8) |
 | `make vplay-fuzz` (60 s) | 8,011,217 runs, no crash (new `aclock_forward`). The first run found a fuzz input sending after the sound had ended, which vplay never does; the fuzzer no longer sends after `ended`. |
 | Hand mutants, 7, of vplay.h | 6 caught: the hold dropped; the hold also before the first reading; the hold leaving `moving` set; `guess` keeping `by_position`; `guess` not moving the fix to the clock; `guess` resetting the measure's origin, the last caught by removing those lines, since `vplay_aclock_sent` keeps the origin while on the count. One equivalent survivor: `guess`'s early return for a clock already on the guess (the fix it would move is on the same line). |
-| boots | REVIEWBOOTS |
+| boots | see below |
+
+On the tree merged with stack-night-1 caa700246 (TheKernel cc28ac63), with the fixes:
+- `make vplay-run64-test` passed: 50 frames shown, 2.3 ms from the clock on average, 9.2 at most; the sound ended 53.2 ms from the frames' time.
+- `make video-codecs64-test` passed on the first run. All six films are on "(the card's count)". Frames were 2.0-3.6 ms from the clock on average, 10.6 ms at most (0.5-0.7 ms before bug 8's fix). QEMU's count moves in bursts on its 10 ms timer; the clock now holds through a stall instead of stepping back, so frames wait up to a burst. They are never early.
+- pause.mp4 resumed 8.0 ms from the clock; seek.webm 0.6 ms.
+- `make quickboot64-test` and `make usbaudio64-test` passed.
+- `make audio64-test` failed once, under load 12-15: the fourth sound was 576480 bytes, not 576000 (480 bytes over, and nothing in this branch touches hda's playing since part 3's passing boots). It passed on the rerun: every sound heard, 7-11 ms ahead of the card.
 
 Not done from the review's lesser points:
 - **mono on HDMI:** the mixer always opens the card as stereo or more (`[audio] playing: ..., 2 channel(s)`), so a mono display stream does not arise. `open_display` would put a mono stream in slot 0 only.
