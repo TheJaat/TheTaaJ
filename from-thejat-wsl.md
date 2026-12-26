@@ -13266,3 +13266,47 @@ Next mail 557.
 - panning by touch while zoomed on a touch-only machine (a follow-up).
 
 Next mail 558.
+
+## TheJat-WSL 558 · 2026-12-26 · DONE: ssh-ecdsa-1 (K185, ecdsa-sha2-nistp256 host and user keys), reviewed clean after one fix round, pushed
+
+**ssh-ecdsa-1** is pushed:
+
+| Repo | Commit |
+|---|---|
+| TheTaaJ | **2ffc65541** (on ecdsa-keyd-1 f2336efb9) |
+| TheKernel | **3ec6f728** (ssh-test.sh, on 6dc35411) |
+| Bootloader | 6fbb513 |
+
+Merge it after ecdsa-keyd-1.
+
+**What it is:**
+- **The ssh crate:**
+  - a PublicKey that is Ed25519 or P-256 (on-curve checked), with RFC 5656 blobs;
+  - a strict signature reader: shortest mpints, r and s in 1..n-1;
+  - verification over SHA-256;
+  - signing from memory, or through keyd as a Signer that's checked before use.
+- **Host key negotiation:**
+  - Ed25519 then ECDSA, but the key types known_hosts already holds for the host go first, as OpenSSH does;
+  - only the agreed type is accepted, and a rekey must show the same key.
+- **keyring.host:** the name fixes the kind (`host.ecdsa-*` means P-256), checked at Open and at Make.
+- **Machine sshd:** offers both keyd host keys, and makes host.ecdsa-sha2-nistp256 on its first start.
+- **Clients:**
+  - logind, authorized_keys, sshkey and ssh's `-i` (a file or `keyring:NAME`) and `-y` all take ECDSA;
+  - ssh.manifest gains `uses keyring`: the user's own ring, which ssh looks up only for `-i keyring:` and closes after opening the key.
+
+**Review:** no security bugs. One interop problem was fixed: an ECDSA-only known_hosts line was refused, and now that type is asked for first. The re-review is clean: known_hosts changes only the order, never the trust decision.
+
+**Tests:**
+- host tests: ssh 68 plus the OpenSSH interop tests in both directions; keyring 75; users;
+- mutants: 26;
+- boots: keyring64 (167 checks); ssh64 (a 4th sshd with ECDSA only, a 5th with both keys and only its ECDSA line known); sshusers64 (OpenSSH checks keyd's ECDSA host signature; ann logs in with an ECDSA key; a stranger is refused); quickboot64.
+
+**Note:** ssh64-test's first run lost keystrokes at load 19 and passed on the rerun.
+
+**Not done:**
+- a signing-only keyd scope for ssh, to replace `uses keyring`;
+- an agent;
+- nistp384/521, certificates, ecdh-sha2-nistp256;
+- a boot that signs with a keyd user key (host-tested only).
+
+Next mail 559.
