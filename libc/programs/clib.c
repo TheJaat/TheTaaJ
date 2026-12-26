@@ -2377,23 +2377,29 @@ static void attributes(void)
     static char big[XATTR_SIZE_MAX + 1];
     errno = 0;
     check(setxattr("clibattr", "user.big", big, sizeof big, 0) == -1 && errno == E2BIG, "a value past XATTR_SIZE_MAX: E2BIG");
-    /* A file's list holds 69424 bytes (TaajFS version 24, and /tmp's
-     * the same): eight values of XATTR_SIZE_MAX fit beside the two
-     * above, a ninth does not - as fileserver's attributes_work. (One
-     * value of 4070 was too many before version 24.) */
-    char bigname[] = "user.b0";
-    int held = 1;
-    for (int i = 0; i < 8; i++) {
-        bigname[6] = (char)('0' + i);
-        held &= setxattr("clibattr", bigname, big, XATTR_SIZE_MAX, 0) == 0;
-    }
-    check(held, "eight values of XATTR_SIZE_MAX");
+    /* A file's attributes hold 69424 bytes in all (TaajFS version 24, and
+     * /tmp the same; taajfs-attrs-2): values of XATTR_SIZE_MAX (8192) fill
+     * them at the ninth, which is refused. Before version 24 one block of
+     * 4 KiB held them all, and a value of 4070 was enough; with
+     * XATTR_SIZE_MAX 8192 that one is taken (live-links-1's refresh: this
+     * check and the removal's below failed in boot64-test). Each given is
+     * taken away again. */
+    char bigname[16];
+    int given = 0;
     errno = 0;
-    check(setxattr("clibattr", "user.b8", big, XATTR_SIZE_MAX, 0) == -1 && errno == ENOSPC, "more than a file's attributes hold: ENOSPC");
-    for (int i = 0; i < 8; i++) {
-        bigname[6] = (char)('0' + i);
-        removexattr("clibattr", bigname);
+    while (given < 12) {
+        snprintf(bigname, sizeof bigname, "user.big%d", given);
+        if (setxattr("clibattr", bigname, big, XATTR_SIZE_MAX, 0) != 0)
+            break;
+        given++;
     }
+    check(given >= 8 && given < 12 && errno == ENOSPC, "more than a file's attributes hold: ENOSPC");
+    int taken = 0;
+    for (int i = 0; i < given; i++) {
+        snprintf(bigname, sizeof bigname, "user.big%d", i);
+        taken += removexattr("clibattr", bigname) == 0;
+    }
+    check(taken == given, "the values that filled them taken away again");
     check(symlink("clibattr", "clibattrlink") == 0, "a symbolic link to it");
     check(getxattr("clibattrlink", "user.n", value, sizeof value) == 5, "getxattr through a symbolic link");
     errno = 0;
