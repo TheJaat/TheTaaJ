@@ -1,0 +1,7 @@
+# docread (K236's office part, office-docread-1): an .odt or .docx made
+# into Markdown or text on standard output (ports/docread). It only
+# reads the one file it is given: the user's files through the channel
+# that cannot change anything, as cat's and less's. It writes nothing but
+# standard output (a redirection is the shell's, with the shell's
+# rights): no tmp, no dev, no net, no init.
+uses files from files.look

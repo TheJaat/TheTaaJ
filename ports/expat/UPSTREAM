@@ -1,0 +1,31 @@
+expat 2.11.0 - the stream-oriented XML parser in C (libexpat), by James
+Clark, then Clark Cooper, Fred L. Drake, Sebastian Pipping and the
+Expat maintainers. Licence: MIT (its COPYING, taken out with the sources
+into the build directory: "Copyright (c) 1998-2000 Thai Open Source
+Software Center Ltd and Clark Cooper, Copyright (c) 2001-2025 Expat
+maintainers"). No GPL anywhere in what is built.
+
+  from     https://github.com/libexpat/libexpat/releases/download/R_2_11_0/expat-2.11.0.tar.gz
+           sha256 b3e3fcbb629e4d357a9cc0af5b146b85959bcf1cefe87e529d2c0a9234be737f
+           (release R_2_11_0, 2026-11-23: the latest release on
+           2026-12-26)
+
+Here: expat_config.h, written in place of its configure script's (both
+of TheTaaJ's machines are little-endian; arc4random_buf for the hash
+salt, which TheTaaJ's libc and glibc 2.36+ have; XML_DTD and XML_GE on,
+so that expat's billion-laughs protection applies to an internal
+subset's entities; namespaces on). tools/build-docread.sh downloads the
+release into host-tools/, checks it, and builds lib/'s xmlparse.c,
+xmltok.c, xmlrole.c, xcs.c and random_arc4random_buf.c (its Makefile.am's
+list for that entropy source) into libdocread.a. No patches.
+
+How docread uses it (ports/docread/docread.c, parse_xml): every external
+entity refused (an ExternalEntityRefHandler that fails, so the parse
+stops), no parameter entities parsed (XML_PARAM_ENTITY_PARSING_NEVER),
+the billion-laughs protection kept on and tightened (from 64 KiB of
+output, at most 20 times the input; expat's default is from 8 MiB, 100
+times), its allocation tracker likewise (from 16 MiB, 50 times); depth,
+attribute count and attribute size bounded by docread's own handlers.
+
+Not built: xmlwf (the checker), the tests, the examples, the other
+entropy sources (getrandom, /dev/urandom, getentropy, rand_s).

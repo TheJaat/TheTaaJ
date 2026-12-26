@@ -594,6 +594,7 @@ Each machine has its own table and changes only its own, so two machines never e
 | Step | Branch |
 |---|---|
 | TheJat-WSL, 2026-12-26: `office-wg-1` on `stack-night-1` (office-1 in it), K236's office part, the word processor (the user's choice: WordGrinder first, the readers after) - WordGrinder 0.8 (ports/wordgrinder, MIT, pinned and checksummed) over PDCursesMod built wide and UTF-8; `make wordgrinder64`, `wordgrinder-aarch64`, `wordgrinder-host`, `wordgrinder-host-test`, `wordgrinder64-test` (in test64 where built); libc's mkdir of the root EEXIST; journal `NNN-office-wg-1` | `office-wg-1` |
+| TheJat-WSL, 2026-12-26: `office-docread-1` on `office-wg-1`, K236's office part, the readers (the user's choice: our own ODT/DOCX readers on expat and minizip, no GPL) - `docread` and libdocread.a (ports/docread) on expat 2.11.0 (ports/expat) and zlib 1.3.2's minizip (ports/minizip), pinned and checksummed; every size bounded and tested; `make docread64`, `docread-aarch64`, `docread-host`, `docread-host-test`, `docread-fuzz`, `docread64-test` (in test64 where built); journal `NNN-office-docread-1` | `office-docread-1` |
 | TheJat-WSL/ci: its own items done but J95 (the race hunt, by night: 20 of 50 rounds); K84 for `memory` and K60 for `ipc`, with the user's OK | `k84-smep-smap`, `k60-ipc-benchmark` |
 
 ## Where the items are

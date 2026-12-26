@@ -1,0 +1,41 @@
+minizip 1.1 (the "MiniZip64" of zlib's contrib/), as released with zlib
+1.3.2 - the same zlib as ports/zlib - by Gilles Vollant, with Even
+Rouault's and Mathias Svensson's Zip64 work. Licence: zlib's (the
+notice in unzip.h: "Condition of use and distribution are the same than
+zlib"); the parts that came from Info-ZIP's UnZip (the traditional PKWARE
+decryption in crypt.h, left out here: NOUNCRYPT) are under the Info-ZIP
+licence (LICENSE.Info-Zip, BSD-style), which unzip.c names. Both files
+are taken out with the sources into the build directory. No GPL.
+
+  from     https://github.com/madler/zlib/releases/download/v1.3.2/zlib-1.3.2.tar.gz
+           sha256 bb329a0a2cd0274d05519d61c667c062e06990d72e125ee2dfa8de64f0119d16
+           (zlib's release v1.3.2; only contrib/minizip's unzip.c,
+           unzip.h, ioapi.c, ioapi.h, ints.h, MiniZip64_info.txt and
+           LICENSE.Info-Zip are taken out of it)
+
+Why not WordGrinder's copy (ports/wordgrinder, office-wg-1): WordGrinder
+0.8 bundles minizip "Version 1.01e, February 12th, 2005" - twenty years
+old, no Zip64, none of the fixes since (zlib's ChangeLog lists for
+contrib/minizip among others "Reject overflows of zip header fields",
+"Fix reading disk number start on zip64 files", "Replace strcpy() with
+memcpy()"). It would have separated
+cleanly (three files), but a reader of untrusted archives should start
+from the maintained one; its source is the zlib release TheTaaJ already
+uses (ports/zlib is 1.3.2).
+
+Here: nothing but this file. tools/build-docread.sh downloads zlib's
+release into host-tools/, checks it, and compiles unzip.c and ioapi.c
+into libdocread.a with NOUNCRYPT (an encrypted entry is refused, never
+decrypted) and IOAPI_NO_64 (plain fopen: never called, since docread
+hands minizip its own functions over the file read into memory). No
+zip.c: docread never writes an archive. No patches.
+
+How docread uses it (ports/docread/docread.c, archive_open and
+archive_read): every name in the directory checked (no absolute path,
+drive, "." or ".." part, empty part or NUL; at most 1023 bytes); the
+entry count bounded; only the entries a format needs (content.xml,
+styles.xml; word/document.xml, word/styles.xml, word/numbering.xml,
+word/footnotes.xml) ever inflated, each at most once (a second entry of
+the same name refuses the archive); only stored and deflated entries;
+the uncompressed bytes counted as they come against the per-entry,
+total and ratio limits; the CRC and the size checked at the end.

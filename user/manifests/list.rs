@@ -41,6 +41,7 @@ const MANIFESTS: &[(&str, &str)] = &[
     ("df", include_str!("df.manifest")),
     ("discardcheck", include_str!("discardcheck.manifest")),
     ("displayescape", include_str!("displayescape.manifest")),
+    ("docread", include_str!("docread.manifest")),
     ("edit", include_str!("edit.manifest")),
     ("energy", include_str!("energy.manifest")),
     ("fileman", include_str!("fileman.manifest")),

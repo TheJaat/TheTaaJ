@@ -1615,6 +1615,11 @@ ifeq ($(HAVE_CC),yes)
 	@if [ -f $(WG_X86_DIR)/wordgrinder ]; then \
 	    $(call put-signed-program,$(RUN_DISK),wordgrinder,$(WG_X86_DIR)/wordgrinder) || exit 1; \
 	else echo "run-disk: WordGrinder not built (make wordgrinder64): left out"; fi
+	@# docread (office-docread-1): .odt/.docx as Markdown or text. Only
+	@# if built already (make docread64), as WordGrinder.
+	@if [ -f $(DOCREAD_X86_DIR)/docread ]; then \
+	    $(call put-signed-program,$(RUN_DISK),docread,$(DOCREAD_X86_DIR)/docread) || exit 1; \
+	else echo "run-disk: docread not built (make docread64): left out"; fi
 	$(call put-vplay,$(RUN_DISK),$(VPLAY_X86_DIR)/vplay)
 	@# SSH both ways (K185): ssh to another machine, and sshd for one to
 	@# come in (sshd-2; M4's manual test begins with it).
@@ -7174,6 +7179,71 @@ else
 	@echo "FAIL: WordGrinder needs clang and lld (sudo apt install clang lld)"; exit 1
 endif
 
+# docread (ports/docread, K236's office part, office-docread-1): .odt and
+# .docx documents as Markdown or plain text, a library (libdocread.a)
+# and a program over it, on expat 2.11.0 (ports/expat) and zlib 1.3.2's
+# minizip (ports/minizip), both downloaded and checked by
+# tools/build-docread.sh. Every size it reads is bounded (docread.h).
+# docread-host is the same build for this machine with AddressSanitizer
+# and UndefinedBehaviorSanitizer, which docread-host-test runs: the
+# sample (ports/docread/docs.py) both ways, every limit crossed, hostile
+# archives and XML refused; with WordGrinder's host build, an .odt it
+# wrote is read too. On the run disk only if built (make docread64).
+.PHONY: docread64 docread-aarch64 docread-host docread-host-test docread64-test docread-fuzz
+DOCREAD_X86_DIR  = $(BUILD_DIR)/docread/x86_64
+DOCREAD_A64_DIR  = $(BUILD_DIR)/docread/aarch64
+DOCREAD_HOST_DIR = $(BUILD_DIR)/docread/host
+DOCREAD64_LOG    = $(BUILD_DIR)/docread64.log
+docread64: libc64 zlib64
+ifeq ($(HAVE_CC),yes)
+	@tools/build-docread.sh x86_64 $(DOCREAD_X86_DIR) "$(TAAJ_CFLAGS)" "$(TAAJ_LDFLAGS)" $(LIBC_A) $(C_BIN)/libz.a
+else
+	@echo "Clang or lld not found: no docread (sudo apt install clang lld)"
+endif
+
+docread-aarch64: cprogs-aarch64 zlib-aarch64
+ifeq ($(HAVE_CC),yes)
+	@tools/build-docread.sh aarch64 $(DOCREAD_A64_DIR) "$(TAAJ_A64_CFLAGS)" "$(TAAJ_A64_LDFLAGS)" $(C_A64_BIN)/libc.a $(C_A64_BIN)/libz.a
+else
+	@echo "Clang or lld not found: no docread for AArch64 (sudo apt install clang lld)"
+endif
+
+docread-host:
+	@tools/build-docread.sh host $(DOCREAD_HOST_DIR)
+
+docread-host-test: docread-host
+	@python3 -I ports/docread/test-docread.py $(CURDIR)/$(DOCREAD_HOST_DIR)/docread $(BUILD_DIR)/docread-test \
+	    $(if $(wildcard $(WG_HOST_DIR)/wordgrinder),$(CURDIR)/$(WG_HOST_DIR)/wordgrinder)
+
+# docread in a boot (ports/docread/docread-test.sh): the sample as .odt
+# and .docx converted on TheTaaJ, each to Markdown and to text, the
+# output written by the shell's redirection and compared on the host
+# with what docs.py says, byte for byte; a hostile archive refused.
+docread64-test: iso64 docread64 tfstool-rs
+ifeq ($(HAVE_CC),yes)
+	@TFSTOOL=$(TFSTOOL_RS) ports/docread/docread-test.sh $(ISO64_IMG) $(DOCREAD64_LOG).disk $(DOCREAD64_LOG) $(DOCREAD_X86_DIR)/docread
+	@echo "docread64-test passed"
+else
+	@echo "FAIL: docread needs clang and lld (sudo apt install clang lld)"; exit 1
+endif
+
+# docread fuzzed on the host: ports/docread/docread-fuzz.c with the
+# host's clang, libFuzzer, AddressSanitizer and UBSan, for
+# DOCREAD_FUZZ_SECONDS, from docs.py's sample documents and their XML
+# parts (the target's first byte chooses a part, put in a zip it makes,
+# so mutations reach the XML handlers); what it found
+# interesting is kept in build/fuzz/corpus/docread, a crash written to
+# build/fuzz/crashes/docread/ (as vplay-fuzz).
+DOCREAD_FUZZ_SECONDS ?= 60
+docread-fuzz:
+	@tools/build-docread.sh fuzz $(BUILD_DIR)/docread/fuzz
+	@mkdir -p $(BUILD_DIR)/fuzz/corpus/docread $(BUILD_DIR)/fuzz/crashes/docread
+	@python3 -I ports/docread/docs.py --seeds $(BUILD_DIR)/fuzz/corpus/docread
+	@$(BUILD_DIR)/docread/fuzz/docread-fuzz -max_total_time=$(DOCREAD_FUZZ_SECONDS) -rss_limit_mb=2048 -timeout=20 -print_final_stats=1 \
+	    -artifact_prefix=$(BUILD_DIR)/fuzz/crashes/docread/ $(BUILD_DIR)/fuzz/corpus/docread 2>&1 | grep -E 'Done|stat::number_of_executed_units|ERROR|SUMMARY|crash-|timeout-|leak-' ; \
+	    if ls $(BUILD_DIR)/fuzz/crashes/docread/ | grep -q .; then echo "docread-fuzz: a crash (build/fuzz/crashes/docread/)"; exit 1; fi
+	@echo "docread-fuzz: no crash in $(DOCREAD_FUZZ_SECONDS) s"
+
 # H.264 and VP9 films (K236, k236-video-1): FFmpeg 9.1's own decoders
 # and its MP4 and Matroska/WebM demuxers, LGPL only and nothing else of
 # it (ports/ffmpeg/UPSTREAM), and vplay, the player made of them, which
@@ -10662,6 +10732,7 @@ TEST64_PARTS = \
 	netsurf-web64-test \
 	$(TEST64_SC_PARTS) \
 	$(TEST64_WG_PARTS) \
+	$(TEST64_DOCREAD_PARTS) \
 	video-codecs64-test \
 	vplay-run64-test \
 	aarch64-video-codecs-test \
@@ -10871,6 +10942,7 @@ test64:
 	@$(if $(TEST64_A64_RUSTC),,echo "test64: aarch64-rustc-test skipped: rustc for AArch64 is not built (make rustc-aarch64, or TEST64_A64_TOOLS=yes)")
 	@$(if $(TEST64_SC_X86),,echo "test64: sc64-test skipped: sc is not built (make sc64, or TEST64_SC=yes)")
 	@$(if $(TEST64_WG_X86),,echo "test64: wordgrinder64-test skipped: WordGrinder is not built (make wordgrinder64, or TEST64_WG=yes)")
+	@$(if $(TEST64_DOCREAD_X86),,echo "test64: docread64-test skipped: docread is not built (make docread64, or TEST64_DOCREAD=yes)")
 	@MAKE="$(MAKE)" TEST_JOBS="$(TEST_JOBS)" TEST64_SHARED="$(TEST64_SHARED)" TEST64_PARTS="$(TEST64_PARTS)" sh tools/test64.sh
 
 test64-again:
@@ -10931,6 +11003,12 @@ TEST64_SC_PARTS = $(if $(TEST64_SC_X86),sc64-test)
 TEST64_WG ?= auto
 TEST64_WG_X86 = $(if $(filter yes,$(TEST64_WG)),yes,$(if $(filter auto,$(TEST64_WG)),$(if $(wildcard $(WG_X86_DIR)/wordgrinder),yes)))
 TEST64_WG_PARTS = $(if $(TEST64_WG_X86),wordgrinder64-test)
+# docread's boot (office-docread-1), as WordGrinder's: where built already
+# (make docread64 downloads expat and zlib's release), TEST64_DOCREAD=yes
+# to build and run it anyway (seconds), =no to leave it out.
+TEST64_DOCREAD ?= auto
+TEST64_DOCREAD_X86 = $(if $(filter yes,$(TEST64_DOCREAD)),yes,$(if $(filter auto,$(TEST64_DOCREAD)),$(if $(wildcard $(DOCREAD_X86_DIR)/docread),yes)))
+TEST64_DOCREAD_PARTS = $(if $(TEST64_DOCREAD_X86),docread64-test)
 # RISC-V's kernel and disk (rv-tests-1, K169): built here, once, for
 # riscv64-test, riscv64-disk-test, riscv64-pci-test and riscv64-net-test.
 # libc.so and its package too: imaged64, dynpaged64, imaged-restart64 and
@@ -10940,7 +11018,7 @@ TEST64_WG_PARTS = $(if $(TEST64_WG_X86),wordgrinder64-test)
 # libc.so up to date in the parts' sub-makes. Not host-ffmpeg: a
 # download it cannot make would stop every part, not two;
 # tools/host-ffmpeg.sh takes its own lock and looks again under it.
-TEST64_SHARED = build-bootloader user64 mkiso iso64 cprogs64 libc-shared64 libc-package64 tfstool-rs uefi-loader user-aarch64 cprogs-aarch64 kernel-aarch64 aarch64-esp tcc64 tcc-aarch64 cxx64 cxx-aarch64 llvm64 $(if $(TEST64_A64_LLVM),llvm-aarch64) pdpmake64 pdpmake-aarch64 kernel-riscv64 riscv64-disk $(if $(TEST64_MESA_X86),mesa64) $(if $(TEST64_MESA_A64),mesa-aarch64) $(if $(TEST64_SC_X86),sc64 sc-host) $(if $(TEST64_WG_X86),wordgrinder64 wordgrinder-host)
+TEST64_SHARED = build-bootloader user64 mkiso iso64 cprogs64 libc-shared64 libc-package64 tfstool-rs uefi-loader user-aarch64 cprogs-aarch64 kernel-aarch64 aarch64-esp tcc64 tcc-aarch64 cxx64 cxx-aarch64 llvm64 $(if $(TEST64_A64_LLVM),llvm-aarch64) pdpmake64 pdpmake-aarch64 kernel-riscv64 riscv64-disk $(if $(TEST64_MESA_X86),mesa64) $(if $(TEST64_MESA_A64),mesa-aarch64) $(if $(TEST64_SC_X86),sc64 sc-host) $(if $(TEST64_WG_X86),wordgrinder64 wordgrinder-host) $(if $(TEST64_DOCREAD_X86),docread64)
 
 test64-shared: $(TEST64_SHARED)
 
