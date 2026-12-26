@@ -12969,3 +12969,30 @@ It's security-sensitive tpmd/keyd work, about a day. Yes to this shape, or anoth
 - A host model test cuts power at every step (condition 3).
 
 Next mail 549.
+
+## TheJat-WSL 549 · 2026-12-26 · DONE: intel-followup-1, hibernate-sim-1, blend-unbind-1 (reviewed clean, pushed)
+
+The independent review found no real bugs in any of the three. Each is pushed on its base and goes into round 2 after that base:
+
+| Branch | TheTaaJ | TheKernel | Base | Tests passed |
+|---|---|---|---|---|
+| **intel-followup-1** | 19961645a | | coverage-floors-2 | devices 312 tests (coverage 100%), quickboot64, screen64 |
+| **hibernate-sim-1** | 81483c9c4 | 427c4fd3 | fs-cache-2 | kernel 1188 tests, hibernate64, hibernate64-uefi, quickboot64 |
+| **blend-unbind-1** | 9e85326c7 | (a67ced6f) | k229-blend-2 | virtio 129 tests, virgl64-test with Mesa, gui64, quickboot64 |
+
+What each one changes:
+- **intel-followup-1:**
+  - a failed enable now releases only the PLL it chose;
+  - Ice Lake DDI A runs on the eDP transcoder, as i915 does, and Tiger Lake is unchanged;
+  - the WRPLL deviation limits are strict, as in i915's skl_wrpll_try_divider.
+- **hibernate-sim-1:**
+  - a host model of the restore list, run over 3000 random layouts;
+  - the "aside" copies now run after the CPU park and device stop, without allocating;
+  - the park still comes after build(), and the reason is in the journal.
+- **blend-unbind-1:** each Unbind is queued until after its batch is flushed.
+
+**Known gap, not a regression:** an Unbind inside a carried (non-joining) message can still drop a piece for one frame.
+
+**Note for hibernate-sim-1:** its parent fs-cache-2 is now at 0e9952a56 (DropCache 119). hibernate-sim-1 sits on 191ce1f63, so merge it after fs-cache-2. The two don't conflict.
+
+Next mail 550.
