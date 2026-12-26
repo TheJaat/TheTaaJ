@@ -11,12 +11,21 @@
 //! its own once it has readers), so a holder that waits for the disk is
 //! not spun against for a whole time slice.
 //!
+//! **The rule (j78-cache-2): a program sets the hook before any thread
+//! but one can reach a lock** - before its first `View` (which asserts
+//! it, `Volume::view`) and before it shares a `Cache` or a `Volume` with
+//! another thread. Without it a waiter spins out its whole time slice on
+//! a holder that may be descheduled, on one CPU the holder's whole slice
+//! too. With one thread nothing ever waits, so a program that never
+//! makes a view needs none (fs today, tfstool).
+//!
 //! Held only for short work - a map's look, a block's copy - and never
 //! across a wait where it can be helped. The block cache's order is in
 //! cache.rs; the volume's name cache is a leaf (nothing is taken while
 //! it is held).
 
 use core::cell::UnsafeCell;
+use core::marker::PhantomData;
 use core::ops::{Deref, DerefMut};
 use core::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
 
@@ -28,9 +37,27 @@ const SPINS: u32 = 64;
 static YIELD: AtomicPtr<()> = AtomicPtr::new(core::ptr::null_mut());
 
 /// The hook a thread that waits for a lock calls between its spins: the
-/// system's "let another thread run".
+/// system's "let another thread run". Set it before a second thread can
+/// reach a lock (see the module).
 pub fn set_yield(hook: fn()) {
     YIELD.store(hook as *mut (), Ordering::Release);
+}
+
+/// Whether a waiter has somewhere to yield: a hook set, or the host's
+/// tests' own (`std::thread::yield_now`).
+pub fn yield_set() -> bool {
+    #[cfg(test)]
+    if NO_HOOK.with(|none| none.get()) {
+        return false;
+    }
+    cfg!(test) || !YIELD.load(Ordering::Acquire).is_null()
+}
+
+#[cfg(test)]
+std::thread_local! {
+    /// A test's thread asking `yield_set` to answer as a program that set
+    /// no hook would (the hook is the whole process's).
+    pub(crate) static NO_HOOK: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
 }
 
 fn yield_now() {
@@ -72,7 +99,7 @@ impl<T> Lock<T> {
         let mut spins = 0;
         loop {
             if self.taken.compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed).is_ok() {
-                return Guard { lock: self };
+                return Guard { lock: self, _sync_as_t: PhantomData };
             }
             while self.taken.load(Ordering::Relaxed) {
                 spins += 1;
@@ -87,7 +114,7 @@ impl<T> Lock<T> {
 
     /// The value, if nobody holds it now.
     pub fn try_lock(&self) -> Option<Guard<'_, T>> {
-        self.taken.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed).ok().map(|_| Guard { lock: self })
+        self.taken.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed).ok().map(|_| Guard { lock: self, _sync_as_t: PhantomData })
     }
 
     /// The value, with no lock taken: `&mut self` says nobody else can
@@ -145,6 +172,11 @@ impl<T: Copy + core::fmt::Debug> core::fmt::Debug for SyncCell<T> {
 
 pub struct Guard<'a, T> {
     lock: &'a Lock<T>,
+    /// Sync only where `T` is (j78-cache-2), as std's `MutexGuard`: a
+    /// guard shared between threads hands each one `&T` at once. The
+    /// reference alone is Sync whenever `T` is Send (`Lock`'s rule), which
+    /// would let two threads into a `Cell` through one guard.
+    _sync_as_t: PhantomData<&'a mut T>,
 }
 
 impl<T> Deref for Guard<'_, T> {
@@ -195,6 +227,29 @@ mod tests {
             thread.join().unwrap();
         }
         assert_eq!(*lock.lock(), (80_000, 80_000));
+    }
+
+    /// Whether `T` is Sync, asked at run time (an inherent constant wins
+    /// over the trait's only where its bound holds).
+    struct SyncOf<T>(PhantomData<T>);
+    trait NotSync {
+        const SYNC: bool = false;
+    }
+    impl<T> NotSync for SyncOf<T> {}
+    impl<T: Sync> SyncOf<T> {
+        const SYNC: bool = true;
+    }
+
+    /// j78-cache-2: a guard is Sync only where its value is, as std's
+    /// `MutexGuard` (a `Cell` behind one shared between threads would be
+    /// set from two at once); a lock of one is Sync (the lock is the
+    /// point), and a guard of a Sync value too.
+    #[test]
+    fn a_guard_is_sync_only_where_its_value_is() {
+        assert!(!SyncOf::<Guard<'static, core::cell::Cell<u32>>>::SYNC, "a guard of a Cell is Sync");
+        assert!(SyncOf::<Lock<core::cell::Cell<u32>>>::SYNC);
+        assert!(SyncOf::<Guard<'static, u32>>::SYNC);
+        assert!(!SyncOf::<core::cell::Cell<u32>>::SYNC);
     }
 
     #[test]

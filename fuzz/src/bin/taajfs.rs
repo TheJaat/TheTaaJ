@@ -61,6 +61,8 @@ fuzz::fuzz_target!(|data: &[u8]| {
     }
     let copy = MemDevice { blocks: device.blocks.clone(), writes_left: None };
     if let Ok(cached) = Volume::mount(Cache::new(copy, 16)) {
+        // A view wants the locks' yield hook (taajfs's sync.rs).
+        taajfs::sync::set_yield(std::thread::yield_now);
         walk_view(&cached.view(), "", 0);
     }
     let Ok(mut volume) = Volume::mount(device) else { return 0 };

@@ -992,14 +992,44 @@ const RUN_TRIES: usize = 1024;
 /// block bad mends it from its copy as the volume's reads do (`mend`),
 /// held in the cache as a write; and keeps no access time (`read_at`'s
 /// `keep_access_times` is a change, the writer's).
+///
+/// What outside code cannot do (j78-cache-2), each beside what it can.
+/// Read a volume through `&self` on a device without reads of its own
+/// through `&self` - the read takes it as `&mut`, which a `&D` from
+/// `Volume::device` beside it would alias:
+///
+/// ```compile_fail,E0596
+/// fn read(v: &taajfs::Volume<taajfs::MemDevice>) {
+///     let _ = v.read_held(1, 0, &mut [0u8; 1]);
+/// }
+/// ```
+/// ```
+/// fn read(v: &mut taajfs::Volume<taajfs::MemDevice>) {
+///     let _ = v.read_held(1, 0, &mut [0u8; 1]);
+/// }
+/// ```
+///
+/// Name an older tree's root (`Volume::view_at`): its blocks may be the
+/// live tree's now, and a view's mend would write over them.
+///
+/// ```compile_fail,E0624
+/// fn old(v: &taajfs::Volume<taajfs::Cache<taajfs::MemDevice>>, root: (u32, u32)) {
+///     let _ = v.view_at(root);
+/// }
+/// ```
+/// ```
+/// fn now(v: &taajfs::Volume<taajfs::Cache<taajfs::MemDevice>>) {
+///     let _ = v.view().root();
+/// }
+/// ```
 pub struct View<'a, D: BlockDevice> {
     volume: &'a Volume<D>,
     root: Ptr,
 }
 
 impl<D: BlockDevice> View<'_, D> {
-    /// The root directory's block and check: `Volume::view_at` gives a
-    /// view of the same tree again.
+    /// The root directory's block and check: `Volume::view_at` (crate
+    /// only) gives a view of the same tree again.
     pub fn root(&self) -> (u32, u32) {
         self.root
     }
@@ -1036,7 +1066,7 @@ impl<D: BlockDevice> View<'_, D> {
 
     /// As `Volume::read_held`: a held file, as it was when it was held.
     pub fn read_held(&self, id: u64, offset: u64, buffer: &mut [u8]) -> Result<usize> {
-        self.volume.read_held(id, offset, buffer)
+        self.volume.held_read(id, offset, buffer)
     }
 }
 
@@ -1045,15 +1075,18 @@ impl<D: BlockDevice> View<'_, D> {
 /// A volume's reads take `&self`, so that several threads can read one
 /// volume at once (`View`), while a change takes `&mut`. A device with
 /// reads of its own through `&self` (`BlockDevice::SHARED`: the block
-/// cache, a disk in memory) is read through them. Any other is read
+/// cache, and `Look` over one) is read through them. Any other is read
 /// through `&mut`, taken here for the one read: only ever from a call
 /// that began with `&mut Volume`, since a volume on such a device gives
 /// no `View` (`Volume::view` refuses it when built). A second taking at
 /// once - a read inside a read - is a bug, and panics.
 ///
-/// The rule this rests on, for the code of this file: no `&D` (`Deref`)
-/// is kept across a read. Each is a temporary for one call to the
-/// device's own `&self` methods (`user_key`, `cache_counts`...).
+/// The rules this rests on, for the code of this file: no `&D` (`Deref`)
+/// is kept across a read - each is a temporary for one call to the
+/// device's own `&self` methods (`user_key`, `cache_counts`...); and no
+/// `pub` method of `Volume` that reads takes `&self` (j78-cache-2): a
+/// caller's `&D` from `Volume::device` would alias the `&mut D` a read
+/// takes. Reads through `&self` from outside are `View`'s alone.
 struct DevCell<D> {
     device: core::cell::UnsafeCell<D>,
     taken: core::sync::atomic::AtomicBool,
@@ -1078,11 +1111,18 @@ impl<D: BlockDevice> DevCell<D> {
     fn with_mut<T>(&self, read: impl FnOnce(&mut D) -> T) -> T {
         use core::sync::atomic::Ordering::{Acquire, Release};
         assert!(!self.taken.swap(true, Acquire), "a device without shared reads read twice at once");
+        // Given back however the read ends - a panic too (j78-cache-2):
+        // else a test that catches it finds the device taken for good.
+        struct GiveBack<'a>(&'a core::sync::atomic::AtomicBool);
+        impl Drop for GiveBack<'_> {
+            fn drop(&mut self) {
+                self.0.store(false, Release);
+            }
+        }
+        let _give_back = GiveBack(&self.taken);
         // SAFETY: see the type: only one taking at a time, and no `&D`
         // kept across it.
-        let done = read(unsafe { &mut *self.device.get() });
-        self.taken.store(false, Release);
-        done
+        read(unsafe { &mut *self.device.get() })
     }
 
     fn read_block(&self, number: u32, block: &mut Block) -> core::result::Result<(), DeviceError> {
@@ -7547,7 +7587,8 @@ impl<D: BlockDevice> Volume<D> {
     /// A reader's look at the tree the volume reads as now (J78): see
     /// `View`. Only on a device with reads through `&self`
     /// (`BlockDevice::SHARED`: a volume on a `Cache`); on any other it
-    /// does not build.
+    /// does not build. Panics if the program has not set the locks' yield
+    /// hook (`taajfs::sync::set_yield`, j78-cache-2): readers need it.
     pub fn view(&self) -> View<'_, D> {
         self.view_at(self.root())
     }
@@ -7556,8 +7597,18 @@ impl<D: BlockDevice> Volume<D> {
     /// one the volume read as earlier, say (`View::root`). Its blocks
     /// must not have been given out again since: a tree still committed
     /// or held, or a file held (`hold_file`).
-    pub fn view_at(&self, root: (u32, u32)) -> View<'_, D> {
+    ///
+    /// Crate-private (j78-cache-2): a view's read mends a bad metadata
+    /// block from its copy, a write. Given a root whose tree was since
+    /// replaced and its blocks given out again, that mend would put the
+    /// old tree's block over a block the live tree uses now. Until
+    /// epochs (J78 step 3) say which old roots are still whole, only the
+    /// volume's own code - which knows - names one.
+    pub(crate) fn view_at(&self, root: (u32, u32)) -> View<'_, D> {
         const { assert!(D::SHARED, "a View needs a device with reads through &self (a Cache)") };
+        // Views are how readers come: the yield hook first (sync.rs's
+        // rule), or their waits spin out whole time slices.
+        assert!(crate::sync::yield_set(), "a View before taajfs::sync::set_yield");
         View { volume: self, root }
     }
 
@@ -8100,7 +8151,18 @@ impl<D: BlockDevice> Volume<D> {
 
     /// Reads the file held as `id` as it was when it was held (as
     /// `read_at`, but no access time is kept). NotFound for no such hold.
-    pub fn read_held(&self, id: u64, offset: u64, buffer: &mut [u8]) -> Result<usize> {
+    ///
+    /// `&mut self` (j78-cache-2): on a device without reads through
+    /// `&self` the read takes the device as `&mut D`, which a `&D` from
+    /// `device()` beside it would alias. Readers through `&self` use
+    /// `View::read_held`, which only a device with shared reads gives.
+    pub fn read_held(&mut self, id: u64, offset: u64, buffer: &mut [u8]) -> Result<usize> {
+        self.held_read(id, offset, buffer)
+    }
+
+    /// `read_held` through `&self`: for this file's code and `View` only
+    /// (see `DevCell`'s rule).
+    fn held_read(&self, id: u64, offset: u64, buffer: &mut [u8]) -> Result<usize> {
         let file = self.holds.iter().find(|held| held.id == id).map(|held| held.file.clone()).ok_or(Error::NotFound)?;
         self.read_file(&file, offset, buffer)
     }
@@ -17883,6 +17945,33 @@ mod tests {
         v.flush().unwrap();
         let device = v.into_device().into_device();
         assert_eq!(device.blocks[inode as usize], device.blocks[copy_of(total, inode) as usize], "mended on the disk");
+    }
+
+    /// j78-cache-2: a view - how readers come - before the locks' yield
+    /// hook is set is refused (sync.rs's rule): readers waiting without
+    /// it spin out whole time slices.
+    #[test]
+    #[should_panic(expected = "a View before taajfs::sync::set_yield")]
+    fn a_view_before_the_yield_hook_is_refused() {
+        let v = cached(fresh(), 1);
+        crate::sync::NO_HOOK.with(|none| none.set(true));
+        let _ = v.view();
+    }
+
+    /// j78-cache-2: a device without shared reads, taken as `&mut` for
+    /// one read, is given back however the read ends - a panic too: else
+    /// every read after one caught would find it taken and panic.
+    #[test]
+    fn a_device_taken_for_a_read_that_panics_is_given_back() {
+        let cell = DevCell::new(MemDevice::new(4));
+        let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| cell.with_mut(|_| panic!("the read failed"))));
+        assert!(caught.is_err());
+        let mut block = empty_block();
+        cell.read_block(1, &mut block).expect("the device given back");
+        // Still one taking at a time.
+        let inside = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| cell.with_mut(|_| cell.with_mut(|_| ()))));
+        assert!(inside.is_err(), "a read inside a read let in");
+        cell.read_block(2, &mut block).expect("given back after that panic too");
     }
 
     /// Readers on four threads, each through its own views, beside a

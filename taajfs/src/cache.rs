@@ -359,6 +359,13 @@ struct Shard {
     room_left: u32,
     room_said: bool,
     clock: u64,
+    /// Blocks put here to be written, counted (j78-cache-2): a miss
+    /// notes it before it lets the shard go to read the device, and keeps
+    /// what it read only if it is unchanged when it comes back. Else a
+    /// reader's mend of the block, then a `write_back` that wrote it and
+    /// let it go, both in between, would leave the device's older bytes
+    /// kept as the block (the mended ones gone).
+    writes: u64,
 }
 
 impl Shard {
@@ -379,6 +386,7 @@ impl Shard {
             room_left: 0,
             room_said: true,
             clock: 0,
+            writes: 0,
         }
     }
 
@@ -550,6 +558,9 @@ impl Shard {
     /// that is written already if the shard is full - after writing this
     /// shard's held blocks to `device`, if none is.
     fn remember<D: BlockDevice>(&mut self, number: u32, data: &Block, dirty: bool, generation: u64, device: &Lock<D>) -> Result<(), DeviceError> {
+        if dirty {
+            self.writes += 1;
+        }
         self.clock += 1;
         let clock = self.clock;
         if let Some(entry) = self.blocks.get_mut(&number) {
@@ -659,6 +670,10 @@ fn write_held<D: BlockDevice>(device: &mut D, held: &[(u32, &Block)], durable: b
         device.write_runs(&views)
     }
 }
+
+/// How many times a miss reads the device again when a block was put in
+/// its shard to be written while it read (`Cache::fetch`, j78-cache-2).
+const FETCH_TRIES: u32 = 4;
 
 /// What a read found of a block it gives (J78): the generation of the
 /// entry that holds exactly those bytes, and the check kept on it - or
@@ -909,33 +924,52 @@ impl<D: BlockDevice> Cache<D> {
     /// then kept. What was found (`Kept`).
     fn fetch(&self, number: u32, buffer: &mut Block) -> Result<Kept, DeviceError> {
         let shard = self.shard(number);
-        {
+        let mut tries = 0;
+        loop {
+            tries += 1;
+            let writes = {
+                let mut held = shard.lock();
+                if let Some(slot) = held.touch(number) {
+                    *buffer = *held.arena.get(slot);
+                    self.hits.fetch_add(1, Relaxed);
+                    let entry = &held.blocks[&number];
+                    return Ok(Some((entry.generation, entry.checked)));
+                }
+                held.writes
+            };
+            // The shard let go while the device reads: other readers of it
+            // go on.
+            self.device.lock().read_block(number, buffer)?;
+            self.misses.fetch_add(1, Relaxed);
+            #[cfg(test)]
+            if let Some(missed) = &self.missed {
+                missed(self, number);
+            }
             let mut held = shard.lock();
-            if let Some(slot) = held.touch(number) {
-                *buffer = *held.arena.get(slot);
-                self.hits.fetch_add(1, Relaxed);
-                let entry = &held.blocks[&number];
+            if let Some(entry) = held.blocks.get(&number) {
+                // Kept by another reader meanwhile: its copy, the one the
+                // cache gives from now on.
+                *buffer = *held.arena.get(entry.slot);
                 return Ok(Some((entry.generation, entry.checked)));
             }
+            if held.writes != writes {
+                // A block put here to be written meanwhile, and let go
+                // (`Shard::writes`): what was read may be older than the
+                // device now has. Read again - a few times: the count is
+                // the whole shard's, so readers' mends of other blocks
+                // could keep this one waiting. Then the bytes are given
+                // as read but not kept, so nothing older stays: only a
+                // mend (metadata, found bad) comes between, and a reader
+                // given the bytes from before it finds them bad again.
+                if tries < FETCH_TRIES {
+                    continue;
+                }
+                return Ok(None);
+            }
+            let generation = self.next_generation();
+            held.remember(number, buffer, false, generation, &self.device)?;
+            return Ok(Some((generation, None)));
         }
-        // The shard let go while the device reads: other readers of it
-        // go on.
-        self.device.lock().read_block(number, buffer)?;
-        self.misses.fetch_add(1, Relaxed);
-        #[cfg(test)]
-        if let Some(missed) = &self.missed {
-            missed(self, number);
-        }
-        let mut held = shard.lock();
-        if let Some(entry) = held.blocks.get(&number) {
-            // Kept by another reader meanwhile: its copy, the one the
-            // cache gives from now on.
-            *buffer = *held.arena.get(entry.slot);
-            return Ok(Some((entry.generation, entry.checked)));
-        }
-        let generation = self.next_generation();
-        held.remember(number, buffer, false, generation, &self.device)?;
-        Ok(Some((generation, None)))
     }
 
     /// A match of `check`, summed outside the lock on a copy of block
@@ -967,6 +1001,7 @@ impl<D: BlockDevice> Cache<D> {
         if checks.is_some() {
             kept.resize(count, None);
         }
+        let mut writes: Vec<u64> = Vec::new();
         let mut n = 0;
         while n < count {
             {
@@ -981,18 +1016,56 @@ impl<D: BlockDevice> Cache<D> {
                     n += 1;
                     continue;
                 }
+                // Each missed block's shard's writes, noted under its lock
+                // before the device is read (`Shard::writes`).
+                writes.clear();
+                writes.push(held.writes);
             }
             let mut end = n + 1;
-            while end < count && !self.shard(first + end as u32).lock().blocks.contains_key(&(first + end as u32)) {
+            while end < count {
+                let held = self.shard(first + end as u32).lock();
+                if held.blocks.contains_key(&(first + end as u32)) {
+                    break;
+                }
+                writes.push(held.writes);
                 end += 1;
             }
             self.device.lock().read_blocks(first + n as u32, &mut buffer[n * size..end * size])?;
             self.misses.fetch_add((end - n) as u64, Relaxed);
+            #[cfg(test)]
+            if let Some(missed) = &self.missed {
+                missed(self, first + n as u32);
+            }
             for k in n..end {
+                let number = first + k as u32;
+                let bytes = &mut buffer[k * size..(k + 1) * size];
+                let mut held = self.shard(number).lock();
+                if let Some(entry) = held.blocks.get(&number) {
+                    // Kept meanwhile (a reader, or a mend): its copy, as
+                    // `fetch` gives.
+                    bytes.copy_from_slice(&held.arena.get(entry.slot)[..]);
+                    if checks.is_some() {
+                        kept[k] = Some((entry.generation, entry.checked));
+                    }
+                    continue;
+                }
+                if held.writes != writes[k - n] {
+                    // Put here to be written and let go meanwhile: what
+                    // was read may be older than the device has. This
+                    // block again, alone (`fetch` reads until it holds).
+                    drop(held);
+                    let mut block: Block = [0; core::mem::size_of::<Block>()];
+                    let found = self.fetch(number, &mut block)?;
+                    bytes.copy_from_slice(&block[..]);
+                    if checks.is_some() {
+                        kept[k] = found;
+                    }
+                    continue;
+                }
                 // Kept first, so that a match is kept with it: the bytes
                 // kept are the bytes summed (`keep_data` copies these).
                 let generation = self.next_generation();
-                if self.shard(first + k as u32).lock().keep_data(first + k as u32, &buffer[k * size..(k + 1) * size], generation) && checks.is_some() {
+                if held.keep_data(number, bytes, generation) && checks.is_some() {
                     kept[k] = Some((generation, None));
                 }
             }
@@ -2687,6 +2760,111 @@ mod tests {
         assert_eq!((cache.held(), cache.len()), (1, 1));
         cache.flush().unwrap();
         assert_eq!(cache.d().inner.blocks[3], filled(0x99));
+    }
+
+    /// What a reader's mend can do while a miss reads the device
+    /// (j78-cache-2): block 3 mended (held), the shard filled with mends
+    /// until it writes them back and lets 3 go, and a scrub's look at 5
+    /// letting that go too (room again, so a run's block would be kept).
+    /// Once only: the miss read again must not do it again.
+    fn mend_and_let_go() -> Between<Counting> {
+        let done = core::sync::atomic::AtomicBool::new(false);
+        Box::new(move |cache: &Cache<Counting>, number| {
+            if number == 3 && !done.swap(true, Relaxed) {
+                cache.mend_shared(3, &filled(0x99)).unwrap();
+                cache.mend_shared(5, &filled(0x55)).unwrap();
+                cache.mend_shared(6, &filled(0x66)).unwrap();
+                assert!(!cache.s().blocks.contains_key(&3), "3 was not let go");
+                assert_eq!(cache.d().inner.blocks[3], filled(0x99), "3 was not written back");
+                let mut block = empty_block();
+                cache.read_medium_shared(5, &mut block).unwrap();
+            }
+        })
+    }
+
+    /// j78-cache-2: a miss that comes back to its shard with the block
+    /// not there keeps what it read only if no block was put there to be
+    /// written meanwhile (`Shard::writes`). Else a mend, written back and
+    /// let go while the device read, left the device's older bytes kept
+    /// as the block - given to every read after, over the mended ones on
+    /// the disk.
+    #[test]
+    fn a_miss_keeps_no_older_bytes_after_a_mend_written_back_and_let_go() {
+        let mut cache = Cache::with_shards(numbered(8), 2, 0, 1);
+        cache.missed = Some(mend_and_let_go());
+        let mut block = empty_block();
+        cache.read_block(3, &mut block).unwrap();
+        assert_eq!(block, filled(0x99), "the read gave the bytes from before the mend");
+        cache.missed = None;
+        cache.read_block(3, &mut block).unwrap();
+        assert_eq!(block, filled(0x99), "the cache kept the bytes from before the mend");
+        assert_eq!(cache.d().inner.blocks[3], filled(0x99));
+        consistent(&cache);
+    }
+
+    /// The same for a run (`fetch_run`): its blocks are kept in the data
+    /// share only if their shard saw no write while the device read.
+    #[test]
+    fn a_run_keeps_no_older_bytes_after_a_mend_written_back_and_let_go() {
+        for checked in [false, true] {
+            let mut cache = Cache::with_shards(numbered(8), 2, 1, 1);
+            cache.missed = Some(mend_and_let_go());
+            let mut run = alloc::vec![0u8; 2 * BLOCK_SIZE];
+            if checked {
+                let checks = [block_check(&filled(0x99)), block_check(&filled(5))];
+                assert_eq!(cache.read_checked_blocks(3, &mut run, &checks).unwrap(), None, "the run read as damaged");
+            } else {
+                cache.read_blocks(3, &mut run).unwrap();
+            }
+            assert_eq!(block_of(&run, 0), &filled(0x99)[..], "the run gave block 3 from before the mend");
+            assert_eq!(block_of(&run, 1), &filled(5)[..]);
+            cache.missed = None;
+            let mut block = empty_block();
+            cache.read_block(3, &mut block).unwrap();
+            assert_eq!(block, filled(0x99), "the cache kept block 3 from before the mend (checked: {checked})");
+            consistent(&cache);
+        }
+    }
+
+    /// A run's miss that finds one of its blocks kept meanwhile (a mend)
+    /// gives the kept copy, as a single block's miss does (j78-cache-2:
+    /// before, the run gave the device's older bytes for it).
+    #[test]
+    fn a_run_that_finds_a_block_kept_meanwhile_gives_the_kept_copy() {
+        let mut cache = Cache::with_shards(numbered(8), 8, 4, 1);
+        cache.missed = Some(Box::new(|cache: &Cache<Counting>, number| {
+            if number == 3 {
+                cache.mend_shared(4, &filled(0x44)).unwrap();
+            }
+        }));
+        let run = read_run(&mut cache, 3, 2);
+        assert_eq!(block_of(&run, 0), &filled(4)[..]);
+        assert_eq!(block_of(&run, 1), &filled(0x44)[..], "the device's older bytes given over the kept copy");
+        cache.missed = None;
+        consistent(&cache);
+    }
+
+    /// The count `fetch` checks is the shard's, not the block's: mends of
+    /// other blocks on every read again would keep a miss reading for
+    /// ever. After `FETCH_TRIES` it gives what it read, keeping nothing.
+    #[test]
+    fn a_miss_beside_endless_mends_ends_and_keeps_nothing() {
+        let mut cache = Cache::with_shards(numbered(8), 8, 0, 1);
+        cache.missed = Some(Box::new(|cache: &Cache<Counting>, number| {
+            if number == 3 {
+                cache.mend_shared(4, &filled(0x44)).unwrap();
+            }
+        }));
+        let mut block = empty_block();
+        cache.read_block(3, &mut block).unwrap();
+        assert_eq!(block, filled(4));
+        assert_eq!(cache.stats().1, FETCH_TRIES as u64);
+        assert!(!cache.s().blocks.contains_key(&3), "kept bytes read while the shard was written");
+        cache.missed = None;
+        cache.read_block(3, &mut block).unwrap();
+        assert_eq!(block, filled(4));
+        assert!(cache.s().blocks.contains_key(&3));
+        consistent(&cache);
     }
 
     /// A cache in shards (J78) behaves as one: every read against a model
