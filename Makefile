@@ -7828,6 +7828,15 @@ user-build-test: iso64 user64 cprogs64 tfstool-rs cargo64 llvm64
 	    $(LLVM_X86_DIR)/bin $(CARGO_DIR)/lib
 	@echo "user-build-test passed"
 
+# R5's shape on the host (J22, small-tools-1): tools/rustc-recipe.mk
+# drives rustc crate by crate with no cargo (tools/esptool and the FAT
+# crate); the check builds them with cargo too and compares the programs,
+# byte for byte but the symbols' names (cargo's -C metadata hashes) and
+# the build id over them. A few seconds; host only.
+.PHONY: rustc-recipe-check
+rustc-recipe-check:
+	@sh tools/rustc-recipe-check.sh
+
 # The same on AArch64 (selfbuild-a64-1; tools/user-build-test.sh with
 # ARCH=aarch64, tools/selfbuild-arch.sh): user-aarch64's programs
 # (USER_A64_BINS, by name: a few are the PC's alone) by cargo-aarch64
