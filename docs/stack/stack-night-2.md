@@ -778,3 +778,13 @@ Tests that bring pkg and devices to 100%. Merged cleanly. devices 330
 passed (the stack's platform-dev-1 table rows included), pkg 121 passed.
 Whether devices stays at 100% with the stack's other new devices code is
 the full test's coverage part.
+
+### 23. k229-blend-2 (ee388eb93; TheKernel a67ced6f)
+
+Window textures on the GPU (virtio/src/texture.rs, display bench
+textures off/on). The kernel merged cleanly (abi's BENCH_TEXTURES_OFF 2
+and _ON 3, after BENCH_COMPOSE 1). One conflict: idl/abi.lock - the
+stack's lines, then theirs' gpu 1 Adopt/Upload replies. blend.rs's
+`cut()` keeps `.then(||)` (virtio/src/blend.rs, with its comment why
+not then_some). idl-check passes; virtio 128 passed, gui 392 passed;
+kernel64 and cprogs64 built, no warnings.

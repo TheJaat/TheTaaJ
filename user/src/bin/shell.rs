@@ -1978,6 +1978,15 @@ impl Shell {
                     }
                     None => self.write(b"no display\n"),
                 },
+                // Windows' memory as the GPU's textures (k229-blend-2),
+                // off and on again: the CPU's picture against the GPU's.
+                _ if rest.trim() == "bench textures off" || rest.trim() == "bench textures on" => match self.screen {
+                    Some(screen) => {
+                        let what = if rest.trim().ends_with("off") { abi::display::BENCH_TEXTURES_OFF } else { abi::display::BENCH_TEXTURES_ON };
+                        let _ = taaj::send(screen, &[abi::display::BENCH, what], &[]);
+                    }
+                    None => self.write(b"no display\n"),
+                },
                 // ... and key to screen: the next N keys, from their
                 // arrival at the display to their echo on the screen.
                 _ if rest.starts_with("keys ") => {
@@ -2209,7 +2218,7 @@ impl Shell {
                     }
                     None => self.write(b"no display\n"),
                 },
-                _ => self.write(b"usage: display stall SECONDS (1 to 30), display bench, display bench compose, display keys COUNT, display layout NAME, display theme light|dark, display text grey|rgb|bgr, display crash, display crash terminal, display crash wm\n"),
+                _ => self.write(b"usage: display stall SECONDS (1 to 30), display bench, display bench compose, display bench textures off|on, display keys COUNT, display layout NAME, display theme light|dark, display text grey|rgb|bgr, display crash, display crash terminal, display crash wm\n"),
             },
             "disk" => self.disk(rest),
             "poweroff" | "reboot" => self.power(command == "poweroff"),

@@ -168,7 +168,9 @@ impl Shares {
 /// A Blit record (gpu.idl), as the driver reads it: window `window`'s
 /// pixels at (src_x, src_y), `width` x `height` of them, drawn at (x, y)
 /// of the screen's resource each a `scale` x `scale` square (a monitor
-/// of another scale, K124).
+/// of another scale, K124) - and (k229-blend-2, K231's translucency)
+/// laid over what is there at 255 - `clear` of 255: 0, the default, is
+/// opaque (a BLIT); more is a blended draw (`blend::textured`).
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub struct Place {
     pub window: u32,
@@ -179,6 +181,14 @@ pub struct Place {
     pub width: u32,
     pub height: u32,
     pub scale: u32,
+    pub clear: u32,
+}
+
+impl Place {
+    /// How opaque it is drawn, of 255.
+    pub fn opacity(&self) -> u32 {
+        255 - self.clear.min(255)
+    }
 }
 
 /// A BLIT's two boxes: x, y, width, height each, signed - a negative
@@ -327,6 +337,9 @@ pub struct Extra {
     shade_count: usize,
     /// Shades dropped for want of room.
     pub shades_dropped: u32,
+    /// The rectangles of windows' textures to copy to the host before
+    /// the blits (k229-blend-2): what their programs drew.
+    pub uploads: crate::texture::Uploads,
 }
 
 impl Default for Extra {
@@ -341,6 +354,7 @@ impl Default for Extra {
             shades: [Shade::default(); SHADES_MAX],
             shade_count: 0,
             shades_dropped: 0,
+            uploads: crate::texture::Uploads::default(),
         }
     }
 }
@@ -371,9 +385,19 @@ impl Extra {
     /// - its blits under the earlier shades: a shadow drawn twice over
     ///   the same place (two frames of a window under it in one batch).
     ///
+    /// - (k229-blend-2) its blits with the earlier ones: the driver
+    ///   BLITs opaque shares first and draws translucent windows and
+    ///   windows' memory after, so an earlier message's window would be
+    ///   drawn over a later one's above it (pieces of one message never
+    ///   overlap; of two, they may).
+    ///
     /// So such a message does not join; it starts the next batch.
+    ///
+    /// Uploads (k229-blend-2) join any batch: they are done before its
+    /// blits, so an earlier message's blit may show a window's newer
+    /// pixels - which the later message, in the same batch, blits too.
     pub fn joins(&self, copies: usize, blits: usize) -> bool {
-        (copies == 0 || (self.blit_count == 0 && self.shade_count == 0)) && (blits == 0 || self.shade_count == 0)
+        (copies == 0 || (self.blit_count == 0 && self.shade_count == 0)) && (blits == 0 || (self.shade_count == 0 && self.blit_count == 0))
     }
 
     /// `other`, a later message's, joined to this batch (after `joins`
@@ -393,6 +417,7 @@ impl Extra {
         }
         self.dropped += other.dropped;
         self.shades_dropped += other.shades_dropped;
+        self.uploads.absorb(&other.uploads);
     }
 
 
@@ -444,7 +469,7 @@ impl Extra {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.blit_count == 0 && self.shown_count == 0 && self.shade_count == 0 && self.present.is_none()
+        self.blit_count == 0 && self.shown_count == 0 && self.shade_count == 0 && self.present.is_none() && self.uploads.is_empty()
     }
 }
 
@@ -470,21 +495,23 @@ pub fn record(fields: [u32; 4]) -> [u8; RECORD] {
     out
 }
 
-/// A Blit's two records, from its Place.
+/// A Blit's two records, from its Place: the last word the scale in its
+/// low byte and (k229-blend-2) `clear` in the next - 0 there is opaque,
+/// as every Blit before translucency was.
 pub fn blit_records(p: &Place) -> [u8; BLIT_RECORDS * RECORD] {
     let mut out = [0u8; BLIT_RECORDS * RECORD];
     out[..RECORD].copy_from_slice(&record([MARK_BLIT, p.window, p.x, p.y]));
-    out[RECORD..].copy_from_slice(&record([p.src_x, p.src_y, (p.width & 0xFFFF) | (p.height << 16), p.scale]));
+    out[RECORD..].copy_from_slice(&record([p.src_x, p.src_y, (p.width & 0xFFFF) | (p.height << 16), (p.scale & 0xFF) | ((p.clear & 0xFF) << 8)]));
     out
 }
 
 /// A Blit's Place from its two records' fields; None if the first is not
-/// a Blit's, or a size does not fit its 16 bits.
+/// a Blit's, or its last word has bits past the scale's and `clear`'s.
 pub fn blit_of(first: [u32; 4], second: [u32; 4]) -> Option<Place> {
-    if first[0] != MARK_BLIT {
+    if first[0] != MARK_BLIT || second[3] >> 16 != 0 {
         return None;
     }
-    Some(Place { window: first[1], x: first[2], y: first[3], src_x: second[0], src_y: second[1], width: second[2] & 0xFFFF, height: second[2] >> 16, scale: second[3] })
+    Some(Place { window: first[1], x: first[2], y: first[3], src_x: second[0], src_y: second[1], width: second[2] & 0xFFFF, height: second[2] >> 16, scale: second[3] & 0xFF, clear: second[3] >> 8 })
 }
 
 /// A Show record: the rectangle's x and y, then its width and height as
@@ -598,11 +625,11 @@ mod tests {
         // screen: the source box ends at its row 480, and the
         // destination's y is counted from the screen's bottom
         // (768 - 50 - 480).
-        let p = Place { window: 1, x: 100, y: 50, src_x: 0, src_y: 0, width: 640, height: 480, scale: 1 };
+        let p = Place { window: 1, x: 100, y: 50, src_x: 0, src_y: 0, width: 640, height: 480, scale: 1, clear: 0 };
         assert_eq!(place(&p, (640, 480), (1024, 768)), Some(Boxes { dst: [100, 768 - 50 - 480, 640, 480], src: [0, 480, 640, -480] }));
         // A piece: rows 10-19 of the window, columns 20-49 - the box
         // ends at row 20 (Bugs 5 of k229-blend-1: not 480 - 10).
-        let p = Place { window: 1, x: 120, y: 60, src_x: 20, src_y: 10, width: 30, height: 10, scale: 1 };
+        let p = Place { window: 1, x: 120, y: 60, src_x: 20, src_y: 10, width: 30, height: 10, scale: 1, clear: 0 };
         assert_eq!(place(&p, (640, 480), (1024, 768)), Some(Boxes { dst: [120, 768 - 60 - 10, 30, 10], src: [20, 20, 30, -10] }));
         // Two pieces of one window, one under the other: the rows each
         // reads are its own, as many as it has, and meet.
@@ -611,10 +638,10 @@ mod tests {
         let lower = place(&Place { src_y: 254, height: 20, ..p }, (640, 480), (1024, 768)).unwrap();
         assert_eq!((rows(upper), rows(lower)), ((214, 254), (254, 274)));
         // Past the resource (a window larger than its picture): cut.
-        let p = Place { window: 1, x: 0, y: 0, src_x: 600, src_y: 400, width: 100, height: 100, scale: 1 };
+        let p = Place { window: 1, x: 0, y: 0, src_x: 600, src_y: 400, width: 100, height: 100, scale: 1, clear: 0 };
         assert_eq!(place(&p, (640, 480), (1024, 768)), Some(Boxes { dst: [0, 768 - 80, 40, 80], src: [600, 480, 40, -80] }));
         // Past the screen: cut, in whole source pixels at a scale.
-        let p = Place { window: 1, x: 1000, y: 760, src_x: 0, src_y: 0, width: 100, height: 100, scale: 2 };
+        let p = Place { window: 1, x: 1000, y: 760, src_x: 0, src_y: 0, width: 100, height: 100, scale: 2, clear: 0 };
         assert_eq!(place(&p, (640, 480), (1024, 768)), Some(Boxes { dst: [1000, 0, 24, 8], src: [0, 4, 12, -4] }));
         // Nothing left, or out of range.
         assert_eq!(place(&Place { src_x: 640, ..p }, (640, 480), (1024, 768)), None);
@@ -641,7 +668,7 @@ mod tests {
                     for &sy in &values {
                         for &(w, h) in &[(1, 1), (5, 7), (37, 23), (200, 200)] {
                             for scale in 1..=3 {
-                                let p = Place { window: 1, x, y, src_x: sx, src_y: sy, width: w, height: h, scale };
+                                let p = Place { window: 1, x, y, src_x: sx, src_y: sy, width: w, height: h, scale, clear: 0 };
                                 let Some(b) = place(&p, (rw, rh), (sw, sh)) else { continue };
                                 let [dx, dy, dw, dh] = b.dst;
                                 assert!(dx >= 0 && dy >= 0 && dw > 0 && dh > 0 && dx + dw <= sw as i32 && dy + dh <= sh as i32, "{p:?} -> {b:?}");
@@ -683,17 +710,34 @@ mod tests {
 
     #[test]
     fn records_go_there_and_back() {
-        let p = Place { window: 9, x: 1, y: 2, src_x: 3, src_y: 4, width: 640, height: 480, scale: 2 };
+        let p = Place { window: 9, x: 1, y: 2, src_x: 3, src_y: 4, width: 640, height: 480, scale: 2, clear: 0 };
         let bytes = blit_records(&p);
         let (a, b) = (fields(&bytes[..RECORD]).unwrap(), fields(&bytes[RECORD..]).unwrap());
         assert_eq!(blit_of(a, b), Some(p));
         assert_eq!(blit_of(b, a), None, "the second record is not a Blit's first");
+        // Translucent (k229-blend-2): `clear` beside the scale, both kept;
+        // bits past them refused; the old records read opaque.
+        let t = Place { clear: 56, scale: 9, ..p };
+        let bytes = blit_records(&t);
+        let (ta, tb) = (fields(&bytes[..RECORD]).unwrap(), fields(&bytes[RECORD..]).unwrap());
+        assert_eq!(tb[3], 9 | (56 << 8));
+        assert_eq!(blit_of(ta, tb), Some(t));
+        assert_eq!(t.opacity(), 199);
+        assert_eq!(p.opacity(), 255);
+        assert_eq!(Place { clear: 300, ..p }.opacity(), 0);
+        // Every clear there and back - a window at 0 (clear 255) too.
+        for clear in [1, 127, 128, 200, 255] {
+            let c = Place { clear, ..p };
+            let bytes = blit_records(&c);
+            assert_eq!(blit_of(fields(&bytes[..RECORD]).unwrap(), fields(&bytes[RECORD..]).unwrap()), Some(c), "clear {clear}");
+        }
+        assert_eq!(blit_of(ta, [tb[0], tb[1], tb[2], tb[3] | 1 << 16]), None);
         let r = Rect { x: 5, y: 6, width: 1920, height: 1080 };
         assert_eq!(show_of(fields(&show_record(r).unwrap()).unwrap()), Some(r));
         assert_eq!(show_record(Rect { x: 0, y: 0, width: 0x10000, height: 1 }), None);
         // Every mark is above any rectangle's x the display sends, and
         // apart from k229-1's.
-        let marks = [crate::gpu::MARK_REPORT, crate::gpu::MARK_LAYOUT, crate::gpu::MARK_CURSOR, crate::gpu::MARK_HELLO, crate::gpu::MARK_SHAPE, MARK_BIND, MARK_UNBIND, MARK_BLIT, MARK_SHOW, MARK_PRESENT];
+        let marks = [crate::gpu::MARK_REPORT, crate::gpu::MARK_LAYOUT, crate::gpu::MARK_CURSOR, crate::gpu::MARK_HELLO, crate::gpu::MARK_SHAPE, MARK_BIND, MARK_UNBIND, MARK_BLIT, MARK_SHOW, MARK_PRESENT, crate::blend::MARK_SHADE, crate::texture::MARK_ADOPT, crate::texture::MARK_UPLOAD];
         for (n, a) in marks.iter().enumerate() {
             assert!(*a > 1 << 31);
             assert!(marks[n + 1..].iter().all(|b| b != a));
@@ -743,7 +787,8 @@ mod tests {
         let mut blitted = Extra::default();
         blitted.blit(Place::default());
         assert!(!blitted.joins(1, 0), "a later copy would go under the blit");
-        assert!(blitted.joins(0, 5), "later blits after earlier ones: in order");
+        assert!(!blitted.joins(0, 5), "later blits do not join earlier ones: draws come after blits (k229-blend-2)");
+        assert!(blitted.joins(0, 0), "a later message of shown rectangles joins");
         let shade = Shade { x: 1, y: 2, width: 3, height: 4, colour: 0x60000000 };
         let mut only = Extra::default();
         only.shade(shade);

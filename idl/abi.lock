@@ -995,3 +995,5 @@ keyring 14 TpmForgetNext 42 &answer
 keyring 14 KernelSettle 43 slot:u8 kernel:bytes &answer
 keyring 14 WaitUnlocked 24 name:text8 &answer
 keyring 14 Answer reply status:u8 data:bytes
+gpu 1 Adopt reply mark:u32 window:u32 size:u32 stride:u32
+gpu 1 Upload reply mark:u32 window:u32 place:u32 size:u32

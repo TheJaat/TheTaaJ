@@ -106,6 +106,7 @@ use devices::pin_retry::{Failed, PinRetry};
 use taaj::{print, println, Handle};
 use virtio::blend;
 use virtio::compose::{self, Extra};
+use virtio::texture;
 use virtio::gpu::{self, Batch, Rect};
 use virtio::modern::{self, Given, Mapped, Structures, Wanted};
 use virtio::modern::Registers;
@@ -226,6 +227,9 @@ struct Gpu {
     /// Programs' 3D contexts (k229-virgl-1), served between the
     /// display's flushes: None for a driver started without "gpu3d".
     three: Option<three::Three>,
+    /// Answers with no `three` to carry them (k229-blend-2: an Adopt
+    /// when the device has no 3D, refused), sent by `tell`.
+    untold: alloc::vec::Vec<three::Tell>,
     /// Its device configuration (virtio-gpu's events_read, events_clear,
     /// num_scanouts): looked at for a DISPLAY event (desktop-k232-1).
     config: Option<Mapped>,
@@ -509,6 +513,14 @@ impl Gpu {
     /// or blitted - the last fenced, so that its answer means the host's
     /// GL has drawn it all. Without blits or shown rectangles, `flush`.
     fn flush_composed(&mut self, batch: &Batch, extra: &Extra, stride: u32, size: (u32, u32)) -> bool {
+        // Windows' textures brought up to date first (k229-blend-2):
+        // what their programs drew, before any blit reads them.
+        if !extra.uploads.is_empty() {
+            if let Some(mut three) = self.three.take() {
+                three.upload(self, &extra.uploads);
+                self.three = Some(three);
+            }
+        }
         if extra.blits().is_empty() && extra.shown().is_empty() {
             return self.flush(batch, stride);
         }
@@ -580,11 +592,16 @@ impl Gpu {
             if let Some(three) = self.three.as_mut() {
                 three.tell.clear();
             }
+            self.untold.clear();
             return;
         };
         let mut records: alloc::vec::Vec<[u8; gpu::RECORD]> = alloc::vec::Vec::new();
+        let mut told_all = core::mem::take(&mut self.untold);
         if let Some(three) = self.three.as_mut() {
-            for told in three.tell.drain(..) {
+            told_all.append(&mut three.tell);
+        }
+        {
+            for told in told_all.drain(..) {
                 let mut out = [0u8; gpu::RECORD];
                 let encoded = match told {
                     three::Tell::Bound { window, status, width, height } => protocols::gpu::Bound { kind: compose::ANSWER_BOUND, window, status, size: (width & 0xFFFF) | (height << 16) }.encode(&mut out),
@@ -982,7 +999,7 @@ fn start(info: &PciDeviceInfo, structures: &Structures, registers: Handle, dma: 
     let edid = accepted & gpu::FEATURE_EDID != 0;
     let virgl = accepted & virtio::virgl::FEATURE_VIRGL != 0;
     let common = region(structures.common).ok_or("its structures are not inside its BAR")?;
-    Ok((Gpu { queue, notify, common: modern::Pci(common), interrupt, isr, isr_place, commands, commands_physical: info.dma_physical + commands_at, fence: 0, resource: RESOURCE, scanouts: 1, shown: [(0, Rect::default()); MONITORS_MAX], outputs, edid, cursor, answer: None, virgl, capsets, three: None, config, config_seen: false }, memory))
+    Ok((Gpu { queue, notify, common: modern::Pci(common), interrupt, isr, isr_place, commands, commands_physical: info.dma_physical + commands_at, fence: 0, resource: RESOURCE, scanouts: 1, shown: [(0, Rect::default()); MONITORS_MAX], outputs, edid, cursor, answer: None, virgl, capsets, three: None, untold: alloc::vec::Vec::new(), config, config_seen: false }, memory))
 }
 
 fn main() -> i64 {
@@ -1718,7 +1735,7 @@ fn flushes_loop(mut gpu: Gpu, (mut width, mut height): (u32, u32), flushes: Hand
                     // joined, carried to the next (k229-blend-1).
                     let mut incoming = Batch::default();
                     let mut more = alloc::boxed::Box::<Extra>::default();
-                    // Only a Hello brings a handle (k229-1).
+                    // Only a Hello, a Bind or an Adopt brings a handle.
                     let mut handle = (got == 1).then_some(handles[0]);
                     let mut rects = message[..n - n % FLUSH_SIZE].chunks_exact(FLUSH_SIZE);
                     while let Some(one) = rects.next() {
@@ -1760,6 +1777,40 @@ fn flushes_loop(mut gpu: Gpu, (mut width, mut height): (u32, u32), flushes: Hand
                                 }
                             }
                             gpu.tell(None);
+                            continue;
+                        }
+                        // A window's memory kept as a texture (k229-blend-2),
+                        // with its READ handle; and what its program drew.
+                        if field(0) == texture::MARK_ADOPT {
+                            let memory = handle.take();
+                            match (memory, compose::fields(one).and_then(texture::adopt_of), gpu.three.take()) {
+                                (Some(memory), Some(adopt), Some(mut three)) => {
+                                    let screen = gpu.resource;
+                                    three.adopt(&mut gpu, adopt, memory, screen);
+                                    gpu.three = Some(three);
+                                }
+                                (memory, _, three) => {
+                                    let no_3d = three.is_none();
+                                    gpu.three = three;
+                                    if let Some(memory) = memory {
+                                        let _ = taaj::close(memory);
+                                    }
+                                    // Refused: the display composes the
+                                    // window on the CPU, asked no more. No
+                                    // 3D (5) turns textures off for the
+                                    // whole display; no handle or a bad
+                                    // record (6) only for this window.
+                                    let status = if no_3d { three::BOUND_NO_3D } else { three::BOUND_DOES_NOT_FIT };
+                                    gpu.untold.push(three::Tell::Bound { window: field(1), status: status | three::BOUND_ADOPT, width: field(2) & 0xFFFF, height: field(2) >> 16 });
+                                }
+                            }
+                            gpu.tell(None);
+                            continue;
+                        }
+                        if field(0) == texture::MARK_UPLOAD {
+                            if let Some(upload) = compose::fields(one).and_then(texture::upload_of) {
+                                more.uploads.add(upload);
+                            }
                             continue;
                         }
                         if field(0) == compose::MARK_UNBIND {
@@ -1878,6 +1929,9 @@ fn flushes_loop(mut gpu: Gpu, (mut width, mut height): (u32, u32), flushes: Hand
             if extra.dropped > 0 {
                 println!("[gpu] 3D: {} blits of a batch dropped (more than {})", extra.dropped, compose::BLITS_MAX);
             }
+            if extra.uploads.dropped > 0 {
+                println!("[gpu] 3D: {} uploads of a batch dropped (more than {})", extra.uploads.dropped, texture::UPLOADS_MAX);
+            }
             if extra.shades_dropped > 0 {
                 println!("[gpu] 3D: {} shades of a batch dropped (more than {})", extra.shades_dropped, blend::SHADES_MAX);
             }
@@ -1903,6 +1957,9 @@ fn flushes_loop(mut gpu: Gpu, (mut width, mut height): (u32, u32), flushes: Hand
         if let Some(part) = report {
             costs.print(part);
             costs = Costs::default();
+            if let Some(three) = gpu.three.as_mut() {
+                three.report(part);
+            }
         }
     }
 }

@@ -10,6 +10,17 @@
 # and display's arguments (TAAJ_GPU_DEVICE, TAAJ_GPU_HEADLESS) and the GL
 # driver's environment (TAAJ_GPU_ENV). At the shell:
 #
+#   (k229-blend-2, windows' memory as the GPU's textures; GLSPIN=yes)
+#   display bench textures off, then source /tex.taaj
+#                  windows composed on the CPU: glspin drawn by softpipe
+#                  in a window, the search window (247 of 255 opaque)
+#                  over it - the screen taken; then, from the script,
+#                  `display bench textures on`: every window's memory
+#                  kept as a texture of the GPU driver's, drawn by the
+#                  GPU (the search window laid over glspin's with
+#                  blending) - the screen taken again: the two the same
+#                  (texture-check.py: every opaque pixel exactly, the
+#                  translucent window's to 2 a channel)
 #   virglcheck     a context of its own: a clear and a copy done by the
 #                  host and read back to the pixel, then every refusal
 #                  (another's resources, the screen's, bad sizes,
@@ -77,7 +88,17 @@ keys() {
 
 echo "Booting x86_64 with a virtio GPU with VIRGL ($TAAJ_GPU_DEVICE $TAAJ_GPU_HEADLESS${TAAJ_GPU_ENV:+, $TAAJ_GPU_ENV}) (log: $LOG)..."
 # shellcheck disable=SC2086 # TAAJ_GPU_ENV is words: NAME=VALUE ...
-steps="$(keys 'virglcheck') ret ~~"
+steps=
+if [ "${GLSPIN:-}" = yes ]; then
+    # k229-blend-2: first, while the terminal has only a line or two -
+    # its top lines are compared too. The script holds the shell while
+    # the pictures are taken (6 s each, `forever for 600`), then both
+    # windows are closed, the search's first (it has the focus).
+    steps="$(keys 'display bench textures off') ret next~~:no,longer,kept,as"
+    steps="$steps $(keys 'source /tex.taaj') ret next~~:memory,kept,as,the next~~:forever:,spin,for,600"
+    steps="$steps !sendkey,audiostop,7000 alt-f4 next~~:[search],closed alt-f4 next~~:[glspin],closed"
+fi
+steps="$steps $(keys 'virglcheck') ret ~~"
 if [ "${GLSPIN:-}" = yes ]; then
     steps="$steps $(keys 'GALLIUM_DRIVER=softpipe glspin --headless --frames 200 /tmp/soft.ppm') ret ~~"
     steps="$steps $(keys 'glspin --headless --frames 200 --compare /tmp/soft.ppm') ret ~~"
@@ -120,10 +141,10 @@ fi
 # GL scanout back into the console's 2D surface, which VNC serves.
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 VNC=$LOG.vnc
-rm -f "$LOG" "$VNC" "$LOG".soft*.ppm "$LOG".gpu*.ppm "$LOG".cursor*.ppm "$LOG".shadow*.ppm "$LOG".lock*.ppm
-grab() { # once a line matches PATTERN, AFTER seconds on (1.5): the screen into OUT.ppm and OUTb.ppm
+rm -f "$LOG" "$VNC" "$LOG".soft*.ppm "$LOG".gpu*.ppm "$LOG".cursor*.ppm "$LOG".shadow*.ppm "$LOG".lock*.ppm "$LOG".tex*.ppm
+grab() { # once COUNT lines (1) match PATTERN, AFTER seconds on (1.5): the screen into OUT.ppm and OUTb.ppm
     tries=0
-    while ! grep -aq "$1" "$LOG" 2>/dev/null; do
+    while [ "$(grep -ac "$1" "$LOG" 2>/dev/null || :)" -lt "${4:-1}" ] 2>/dev/null || [ ! -s "$LOG" ]; do
         tries=$((tries + 1))
         [ $tries -lt 9000 ] || return
         sleep 0.1
@@ -138,7 +159,10 @@ if [ "${GLSPIN:-}" = yes ]; then
     # The pointer's (k229-blend-1): the first Shift is held 5 s from
     # the line, the moves, then the second 4 s - the two grabs above
     # end about 2 s after the line, so 4 s more is in the second hold.
-    ( grab '\[glspin\] still: g goes on' "$LOG.soft"; grab '\[glspin\] its memory marked' "$LOG.gpu"
+    # (softpipe's window is glspin's second "still" - the first is
+    # k229-blend-2's, under the search window.)
+    ( grab '"search" opened' "$LOG.texoff" 2; grab "windows' memory kept as the GPU's textures" "$LOG.texon" 2.5
+      grab '\[glspin\] still: g goes on' "$LOG.soft" 1.5 2; grab '\[glspin\] its memory marked' "$LOG.gpu"
       grab '\[glspin\] its memory marked' "$LOG.cursor" 4
       grab '\[glspin\] window 240x160' "$LOG.shadow"
       grab "the system's screen: choose a passphrase" "$LOG.lock" ) &
@@ -158,14 +182,34 @@ grep -aEq '\[gpu\] 3D: capability set [12] \(VIRGL2?\), version [0-9]+, [0-9]+ b
 grep -aE '\[virglcheck\] (FAILED|no 3D)' "$LOG" && fail "virglcheck failed" "$LOG"
 grep -aEq '\[virglcheck\] [0-9]+ checks passed' "$LOG" \
     || fail "virglcheck gave no verdict" "$LOG"
-for context in 1 2; do
+# virglcheck's two contexts: the first two made for a program (the
+# compositor's context may be made before them, for the terminal's
+# memory as a texture - k229-blend-2 - so they need not be 1 and 2).
+for context in $(grep -aoE '\[gpu\] 3D: context [0-9]+ made for a program' "$LOG" | head -2 | grep -oE '[0-9]+'); do
     grep -aEq "\\[gpu\\] 3D: context $context closed, [0-9]+ resources freed\$" "$LOG" \
         || fail "context $context was not closed and freed cleanly when virglcheck ended" "$LOG"
 done
+[ "$(grep -acE '\[gpu\] 3D: context [0-9]+ made for a program' "$LOG")" -ge 2 ] || fail "virglcheck made no two contexts" "$LOG"
 if [ "${GLSPIN:-}" = yes ]; then
     grep -aE '\[glspin\] (error: )?FAIL' "$LOG" && fail "glspin failed" "$LOG"
     grep -aE '"glspin" (ended by signal|exited with code [1-9])' "$LOG" && fail "glspin did not end well" "$LOG"
-    [ "$(grep -ac '"glspin" exited with code 0' "$LOG")" = 11 ] || fail "glspin did not run eleven times to the end" "$LOG"
+    [ "$(grep -ac '"glspin" exited with code 0' "$LOG")" = 12 ] || fail "glspin did not run twelve times to the end" "$LOG"
+    # k229-blend-2: windows' memory as textures - each window kept, drawn
+    # by the GPU as the CPU draws it (glspin's and the search window's
+    # places from their lines; the terminal's top two lines too).
+    grep -aEq "\[gpu\] 3D: window [0-9]+'s memory kept as a texture \([0-9]+x[0-9]+, resource 0x[0-9a-f]+\)" "$LOG" \
+        || fail "no window's memory was kept as a texture" "$LOG"
+    grep -aEq '\[display\] window [0-9]+: its memory kept as the GPU.s texture' "$LOG" || fail "the display composed no window from its memory's texture" "$LOG"
+    grep -aq "not kept as the GPU's texture" "$LOG" && fail "a window's memory was refused as a texture" "$LOG"
+    grep -aq 'uploads of a batch dropped' "$LOG" && fail "uploads were dropped" "$LOG"
+    place() { # the frame's corner of the first window named $1, "X Y"
+        grep -aoE "\\[display\\] window [0-9]+ \"$1\" opened, [0-9]+x[0-9]+ at \\([0-9]+, [0-9]+\\)" "$LOG" | head -1 | sed -E 's/.*at \(([0-9]+), ([0-9]+)\)/\1 \2/'
+    }
+    set -- $(place glspin) $(place search)
+    [ $# = 4 ] || fail "glspin's and the search window's places are not in the log" "$LOG"
+    area="$1,$2,650,512"; see_through="$3,$(($4 + 20)),562,384"
+    python3 -I "$ROOT/tools/texture-check.py" "$LOG.texoff.ppm" "$LOG.texon.ppm" "$area" "$see_through" "22,104,1236,36" > "$LOG.check-tex" 2>&1 \
+        || fail "windows' memory drawn by the GPU: $(cat "$LOG.check-tex")" "$LOG"
     grep -aq '\[glspin\] headless renderer: softpipe' "$LOG" \
         || fail "GALLIUM_DRIVER=softpipe did not give softpipe" "$LOG"
     grep -aq '\[glspin\] headless renderer: virgl' "$LOG" \
@@ -254,6 +298,9 @@ grep -aoE '\[virglcheck\] .*' "$LOG" | sed 's/^/    /'
 if [ "${GLSPIN:-}" = yes ]; then
     echo "  Mesa: softpipe and virgl, glspin's frame (640x480):"
     grep -aoE '\[glspin\] (headless|compared).*' "$LOG" | sed 's/^/    /'
+    echo "  Windows' memory as the GPU's textures (k229-blend-2):"
+    sed 's/^/    /' "$LOG.check-tex"
+    grep -aoE "\[gpu\] 3D: window [0-9]+'s (memory kept as a texture|texture let go).*" "$LOG" | sort -u | head -6 | sed 's/^/    /'
     echo "  The screen composed on the GPU (k229-compose-1):"
     sed 's/^/    /' "$LOG.check"
     echo "  Over the GPU window, on the GPU (k229-blend-1):"

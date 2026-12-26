@@ -43,6 +43,9 @@ pub mod compose;
 // What is drawn over a window composed on the GPU, on the GPU: shadows
 // and the grip as blended rectangles (K229, k229-blend-1).
 pub mod blend;
+// A program's shared-memory window kept as the compositor's texture on
+// the host (K229 part 4, k229-blend-2).
+pub mod texture;
 
 /// Vendor id of every virtio PCI device; and the transitional device
 /// ids, 0x1000 + the device type.

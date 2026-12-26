@@ -19,7 +19,7 @@ Handles, in order: answer.
 
 ## Flush (a reply)
 
-Display to driver: this rectangle of the screen's resource was drawn - copy it to the host's resource and show it (TRANSFER_TO_HOST_2D and RESOURCE_FLUSH). x below 0xFFFFFFF7 (every mark is above); cut to the resource. Up to BATCH_MAX in a message, each kept apart (gpu-2).
+Display to driver: this rectangle of the screen's resource was drawn - copy it to the host's resource and show it (TRANSFER_TO_HOST_2D and RESOURCE_FLUSH). x below 0xFFFFFFF3 (every mark is above); cut to the resource. Up to BATCH_MAX in a message, each kept apart (gpu-2).
 
 | Byte | Field | Type |
 |---|---|---|
@@ -122,7 +122,7 @@ Display to driver (k229-compose-1): window `window` shows no share any more (it 
 
 ## Blit (a reply)
 
-Display to driver (k229-compose-1), two records: window `window`'s pixels from (src_x, src_y), `size`'s low 16 bits wide and high 16 bits tall, drawn at (x, y) of the screen's resource, each a `scale` x `scale` square (1 to 9: a monitor's scale times the magnifier's, k229-blend-1) - a virgl BLIT in the compositor's context, after the batch's copies and before its flushes, cut to the shared resource and to the screen. mark is 0xFFFFFFF8. For a window with no share bound, nothing.
+Display to driver (k229-compose-1), two records: window `window`'s pixels from (src_x, src_y), `size`'s low 16 bits wide and high 16 bits tall, drawn at (x, y) of the screen's resource, each a `scale` x `scale` square (`scale`'s low 8 bits, 1 to 9: a monitor's scale times the magnifier's, k229-blend-1), and (k229-blend-2) its bits 8-15 `clear`, 255 less the window's opacity: 0 an opaque window, its pixels BLITted as they are; more, laid over what is below with blending (a textured quad, each texel times the opacity, premultiplied; the display composed what is below on the CPU or the GPU blits it) - bits from 16 refused. Opaque: a virgl BLIT in the compositor's context, after the batch's copies and before its flushes, cut to the shared resource and to the screen. mark is 0xFFFFFFF8. For a window with no share bound - and (k229-blend-2) no memory adopted - nothing.
 
 | Byte | Field | Type |
 |---|---|---|
@@ -168,9 +168,31 @@ Display to driver (k229-blend-1): lay one premultiplied colour `colour` (0xAARRG
 | 8 | size | u32 |
 | 12 | colour | u32 |
 
+## Adopt (a reply)
+
+Display to driver (k229-blend-2, K229 part 4): window `window`'s own memory - the handle sent with the record, READ (and TRANSFER) only - is to be its texture: `size`'s low 16 bits wide, high 16 tall (1 to 8192 each), rows `stride` bytes apart (a multiple of 4, at least the width's), 0x00RRGGBB pixels. mark is 0xFFFFFFF4. The driver makes a texture of the screen's format; with an IOMMU the device reads the memory itself (mapped read-only, nothing copied), without one the driver copies the rows each Upload names into its own memory (the screen's budget). It answers Bound for the window on the Hello's channel, its status with bit 8 (0x100) set - an Adopt's answer, not a Bind's - and `size` the size asked (so an answer to an older Adopt of the same window is told apart): 0, or 4, 5 (also when the driver has no 3D side at all), 6 the memory too small for the size, 7 no room (16 textures at most), 8 not plain memory (a pager's or a device's: a copy would wait on its pager). Blit and Show then draw the window from it; Unbind lets it go (a resize, or the program's share bound instead).
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | mark | u32 |
+| 4 | window | u32 |
+| 8 | size | u32 |
+| 12 | stride | u32 |
+
+## Upload (a reply)
+
+Display to driver (k229-blend-2): window `window`'s program drew the rectangle at (`place`'s low 16 bits, high 16 bits) of its memory, `size` as Blit's - copied (without an IOMMU) and sent to its texture (TRANSFER_TO_HOST_3D) before the batch's blits; cut to the window. mark is 0xFFFFFFF3. A batch keeps one rectangle a window, the union of its uploads; past 32 windows they are dropped (and said once).
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | mark | u32 |
+| 4 | window | u32 |
+| 8 | place | u32 |
+| 12 | size | u32 |
+
 ## Bound (a reply)
 
-Driver to display, on the Hello's channel (k229-compose-1): a record after its one-byte answer. `kind` 1: Bind's answer for `window` - `status` 0 bound (the resource `size`'s low 16 bits wide, high 16 tall), 1 no such share, 2 the handle is not its proof, 3 bound to another window, 4 the compositor's context could not be made or the resource attached, 5 the device has no 3D.
+Driver to display, on the Hello's channel (k229-compose-1): a record after its one-byte answer. `kind` 1: Bind's answer for `window` - `status` 0 bound (the resource `size`'s low 16 bits wide, high 16 tall), 1 no such share, 2 the handle is not its proof, 3 bound to another window, 4 the compositor's context could not be made or the resource attached, 5 the device has no 3D; to an Adopt (k229-blend-2) also 6 the memory does not hold the size, 7 no room for another texture.
 
 | Byte | Field | Type |
 |---|---|---|

@@ -6919,11 +6919,20 @@ VIRGL64_GLSPIN = $(wildcard $(MESA_X86_DIR)/glspin)
 VIRGL64_BLEND = printf '%s\n' 'glspin --still --mark-memory &' 'GALLIUM_DRIVER=softpipe glspin --headless --frames 300 /tmp/wait.ppm' \
 	    'GALLIUM_DRIVER=softpipe glspin --still --size 240x160 &' > $(VIRGL64_LOG).blend \
 	&& $(TFSTOOL_RS) put $(VIRGL64_LOG).disk blend.taaj $(VIRGL64_LOG).blend > /dev/null
+# k229-blend-2: /tex.taaj - glspin drawn by softpipe in a window and the
+# search window over it, then (after 6 s - `forever for 600` spins 600
+# ticks - while the test takes the screen with windows composed on the
+# CPU) windows' memory kept as the GPU's textures again, and 6 s more
+# for the second picture.
+VIRGL64_TEX = printf '%s\n' 'GALLIUM_DRIVER=softpipe glspin --still &' 'search &' 'forever for 600' \
+	    'display bench textures on' 'forever for 600' > $(VIRGL64_LOG).tex \
+	&& $(TFSTOOL_RS) put $(VIRGL64_LOG).disk tex.taaj $(VIRGL64_LOG).tex > /dev/null
 virgl64-run: iso64 cprogs64 tfstool-rs
-	$(call make-test-disk,$(VIRGL64_LOG).disk,$(if $(VIRGL64_GLSPIN),12288))
+	$(call make-test-disk,$(VIRGL64_LOG).disk,$(if $(VIRGL64_GLSPIN),12288),$(if $(VIRGL64_GLSPIN),search))
 	$(if $(VIRGL64_GLSPIN),@$(call put-program,$(VIRGL64_LOG).disk,glspin,$(VIRGL64_GLSPIN)),@echo "virgl64-test: Mesa not built (make mesa64): glspin's frame on the GPU left out")
 	$(if $(VIRGL64_GLSPIN),$(call sign-disk-for,$(VIRGL64_LOG).disk,glspin=$(VIRGL64_GLSPIN)))
 	$(if $(VIRGL64_GLSPIN),@$(VIRGL64_BLEND))
+	$(if $(VIRGL64_GLSPIN),@$(VIRGL64_TEX))
 	@TAAJ_GPU_DEVICE="$(TAAJ_GPU_DEVICE)" TAAJ_GPU_HEADLESS="$(TAAJ_GPU_HEADLESS)" TAAJ_GPU_ENV="$(TAAJ_GPU_ENV)" \
 	    GLSPIN=$(if $(VIRGL64_GLSPIN),yes) \
 	    tools/virgl-test.sh $(ISO64_IMG) $(VIRGL64_LOG).disk $(VIRGL64_LOG)
