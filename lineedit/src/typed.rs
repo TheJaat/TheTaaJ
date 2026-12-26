@@ -120,6 +120,16 @@ impl GiveBack {
         self.giving_bad = false;
     }
 
+    /// A signal key (Ctrl+C, Ctrl+Z, Ctrl+\): what was given back goes,
+    /// as what was typed ahead does - and with it what was sent and a
+    /// give-back half come (k45-tty-1's fifth review), so that one
+    /// arriving after the key is refused, as POSIX's flush would lose it.
+    pub fn forget(&mut self) {
+        self.given_back.clear();
+        self.sent.clear();
+        self.boundary();
+    }
+
     /// A GIVE_BACK message's `body` taken in: None while bytes come, at
     /// the end (no body) what became of the give-back (`given_back`).
     pub fn take(&mut self, body: &[u8], max: usize, delivered: impl Fn(&[u8]) -> &[u8], mark: impl Fn(&[u8]) -> Vec<u8>) -> Option<GaveBack> {
@@ -268,6 +278,20 @@ mod tests {
         assert_eq!(record.take(&[b'q'; 5000], 4096, delivered, mark), None);
         record.boundary();
         assert_eq!(give(&mut record, b""), Some(GaveBack::Kept(0)), "too long no more");
+    }
+
+    /// k45-tty-1's fifth review: after a signal key nothing sent before
+    /// it comes back, and a give-back half come is gone too.
+    #[test]
+    fn a_signal_key_forgets_everything() {
+        let mut record = GiveBack::default();
+        record.sent(b"abc\n".to_vec(), 4096);
+        assert_eq!(give(&mut record, b"c\n"), Some(GaveBack::Kept(2)));
+        record.sent(b"de\n".to_vec(), 4096);
+        assert_eq!(record.take(b"e", 4096, delivered, mark), None);
+        record.forget();
+        assert!(record.given_back.is_empty());
+        assert_eq!(give(&mut record, b"\n"), Some(GaveBack::NotSent(1)), "sent before the key");
     }
 
     #[test]

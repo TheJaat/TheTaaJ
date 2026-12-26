@@ -120,6 +120,74 @@ impl Asking {
     }
 }
 
+/// The shell's UNWANTED answers for one input that its queue has not
+/// taken yet (k45-tty-1's third review), in order. Repeats of a kind
+/// are kept as one entry with a count (the fifth review): a program
+/// that sends UNWANT again and again and never reads costs the shell no
+/// more memory - and every answer still goes, in its order (merging them
+/// into one answer would leave a reader that gave up waiting, `reset`,
+/// waiting again: the model found it).
+#[derive(Default, Debug)]
+pub struct Answers {
+    runs: alloc::collections::VecDeque<(u8, u32)>,
+}
+
+impl Answers {
+    /// One more answer of kind `which`, after the others.
+    pub fn push(&mut self, which: u8) {
+        match self.runs.back_mut() {
+            Some((kind, count)) if *kind == which => *count = count.saturating_add(1),
+            _ => self.runs.push_back((which, 1)),
+        }
+    }
+
+    /// The next answer to send, if any.
+    pub fn front(&self) -> Option<u8> {
+        self.runs.front().map(|&(which, _)| which)
+    }
+
+    /// The next answer went.
+    pub fn pop(&mut self) {
+        if let Some(run) = self.runs.front_mut() {
+            run.1 -= 1;
+            if run.1 == 0 {
+                self.runs.pop_front();
+            }
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.runs.is_empty()
+    }
+
+    pub fn clear(&mut self) {
+        self.runs.clear();
+    }
+
+    /// How many entries are kept (for the tests).
+    pub fn entries(&self) -> usize {
+        self.runs.len()
+    }
+}
+
+/// The messages of a give-back before an exec (abi::stream::GIVE_BACK):
+/// `rest`, what is held and not read, in pieces of
+/// discipline::PIECE_MAX, then GIVE_BACK alone to end it. More than
+/// GIVE_BACK_MAX bytes the shell would refuse: none go. The end always
+/// goes, with nothing before it too (k45-tty-1's fifth review): it is
+/// what clears the shell's record of what was sent this input.
+pub fn give_back_messages(rest: &[u8]) -> alloc::vec::Vec<alloc::vec::Vec<u8>> {
+    let mut messages = alloc::vec::Vec::new();
+    let rest = if rest.len() > abi::stream::GIVE_BACK_MAX { &[][..] } else { rest };
+    for piece in rest.chunks(crate::discipline::PIECE_MAX) {
+        let mut message = alloc::vec![abi::stream::GIVE_BACK];
+        message.extend_from_slice(piece);
+        messages.push(message);
+    }
+    messages.push(alloc::vec![abi::stream::GIVE_BACK]);
+    messages
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -329,6 +397,45 @@ mod tests {
         reader.asked_now();
         reader.on_unwanted(true); // the late answer
         assert!(reader.asked() && !reader.should_ask() && reader.owed() == 0);
+    }
+
+    /// k45-tty-1's fifth review: answers that never go cost one entry
+    /// per change of kind, and all go, in order.
+    #[test]
+    fn repeated_answers_are_one_entry_and_all_go() {
+        let mut answers = Answers::default();
+        for _ in 0..1000 {
+            answers.push(abi::stream::UNWANTED_ANSWER);
+        }
+        answers.push(abi::stream::UNWANTED_BG);
+        answers.push(abi::stream::UNWANTED_ANSWER);
+        assert_eq!(answers.entries(), 3);
+        let mut sent = alloc::vec::Vec::new();
+        while let Some(which) = answers.front() {
+            sent.push(which);
+            answers.pop();
+        }
+        assert_eq!(sent.len(), 1002);
+        assert!(sent[..1000].iter().all(|&w| w == abi::stream::UNWANTED_ANSWER));
+        assert_eq!(&sent[1000..], &[abi::stream::UNWANTED_BG, abi::stream::UNWANTED_ANSWER]);
+        assert!(answers.is_empty());
+    }
+
+    /// k45-tty-1's fifth review: an exec always ends a give-back, with
+    /// nothing held or too much too - the end is what clears the shell's
+    /// record of what was sent, so that the next image cannot confirm a
+    /// guess at what this one read.
+    #[test]
+    fn an_exec_always_ends_a_give_back() {
+        let end = alloc::vec![abi::stream::GIVE_BACK];
+        assert_eq!(give_back_messages(b""), alloc::vec![end.clone()], "nothing held");
+        let big = alloc::vec![b'a'; abi::stream::GIVE_BACK_MAX + 1];
+        assert_eq!(give_back_messages(&big), alloc::vec![end.clone()], "too much");
+        let some = give_back_messages(&alloc::vec![b'b'; crate::discipline::PIECE_MAX + 1]);
+        assert_eq!(some.len(), 3);
+        assert_eq!(some[0].len(), 1 + crate::discipline::PIECE_MAX);
+        assert_eq!(some[1], alloc::vec![abi::stream::GIVE_BACK, b'b']);
+        assert_eq!(some[2], end);
     }
 
     /// `bg`'s UNWANTED while the reader's own UNWANT is on its way: no

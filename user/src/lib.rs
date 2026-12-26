@@ -562,20 +562,14 @@ impl Input {
                 }
             }
         }
-        if self.taken >= self.held.len() || self.held.len() - self.taken > abi::stream::GIVE_BACK_MAX {
-            return;
-        }
-        let rest = self.take_held();
-        let mut message = alloc::vec::Vec::with_capacity(input::discipline::PIECE_MAX + 1);
-        for piece in rest.chunks(input::discipline::PIECE_MAX) {
-            message.clear();
-            message.push(abi::stream::GIVE_BACK);
-            message.extend_from_slice(piece);
+        // Its end goes always, nothing held or too much too (the fifth
+        // review): it clears the shell's record of what was sent here.
+        let rest = if self.held.len() - self.taken > abi::stream::GIVE_BACK_MAX { alloc::vec::Vec::new() } else { self.take_held() };
+        for message in input::asking::give_back_messages(&rest) {
             if send_patiently(channel, &message).is_err() {
                 return;
             }
         }
-        let _ = send_patiently(channel, &[abi::stream::GIVE_BACK]);
     }
 
     /// An exec failed after `give_back` (k45-tty-1's third review): the

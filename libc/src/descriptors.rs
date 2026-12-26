@@ -219,6 +219,19 @@ pub(crate) fn input_give_back() {
         if let Some(input) = input.as_mut() {
             input.unwant();
             input.give_back(taaj::ticks() + 100);
+            return;
+        }
+    }
+    // Standard input never read here, or another thread reading it (it
+    // holds the input, and what it holds is lost): the give-back's end
+    // alone, straight on the channel (k45-tty-1's fifth review) - it
+    // clears the shell's record of what was sent this input, so that
+    // the next image cannot confirm a guess at what this one read. Only
+    // while descriptor 0 is the keyboard's channel still: a closed one's
+    // handle number may be another's by now.
+    if taaj::input_is_keyboard() && with(|state| matches!(state.table.first(), Some(Some(Open::Input)))) {
+        if let Some(channel) = taaj::stdin() {
+            let _ = taaj::send_patiently(channel, &[abi::stream::GIVE_BACK]);
         }
     }
 }

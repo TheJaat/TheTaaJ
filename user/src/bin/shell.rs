@@ -810,19 +810,21 @@ struct Redirection {
     text: String,
 }
 
-/// An input being sent to a program as its standard input, a piece at
-/// a time: where the next piece starts, and the piece that was made
-/// ready but has not fitted into the channel yet.
 /// A signal key (Ctrl+C, Ctrl+Z, Ctrl+\): what the foreground job gave
-/// back goes, as what was typed ahead does (k45-tty-1's fourth review).
+/// back goes, as what was typed ahead does (k45-tty-1's fourth review) -
+/// and what was sent it and a give-back half come (the fifth): one
+/// arriving after the key is refused, as POSIX's flush would lose it.
 fn forget_given_back(jobs: &mut [Job]) {
     for job in jobs.iter_mut().filter(|job| job.number == 0) {
         if let Some(feed) = job.feed.as_mut() {
-            feed.returns.given_back.clear();
+            feed.returns.forget();
         }
     }
 }
 
+/// An input being sent to a program as its standard input, a piece at
+/// a time: where the next piece starts, and the piece that was made
+/// ready but has not fitted into the channel yet.
 struct Feed {
     to: Handle,
     from: Supply,
@@ -841,7 +843,7 @@ struct Feed {
     /// it, from the loop, without waiting there; when to try again, and
     /// the wait before the try after (the fourth review: 1, 2, 4 ...
     /// ticks, at most ANSWER_WAIT_MAX).
-    answers: VecDeque<u8>,
+    answers: input::asking::Answers,
     answers_at: u64,
     answers_wait: u64,
     /// Its give-backs (lineedit::typed::GiveBack): what was sent it, and
@@ -863,7 +865,7 @@ impl Feed {
             self.answers_wait = 1;
             self.answers_at = 0;
         }
-        self.answers.push_back(which);
+        self.answers.push(which);
         self.send_answers(taaj::ticks());
     }
 
@@ -878,10 +880,10 @@ impl Feed {
         if now < self.answers_at {
             return false;
         }
-        while let Some(&which) = self.answers.front() {
+        while let Some(which) = self.answers.front() {
             match taaj::send(self.to, &[abi::stream::UNWANTED, which], &[]) {
                 Ok(()) => {
-                    self.answers.pop_front();
+                    self.answers.pop();
                 }
                 Err(Error::QueueFull) => {
                     self.answers_at = now + self.answers_wait;
@@ -2924,7 +2926,7 @@ impl Shell {
                 length: 0,
                 last: false,
                 wanted: false,
-                answers: VecDeque::new(),
+                answers: input::asking::Answers::default(),
                 answers_at: 0,
                 answers_wait: 1,
                 returns: lineedit::typed::GiveBack::default(),
@@ -3908,12 +3910,20 @@ impl Shell {
         // What this program gave back before its exec goes first, to it
         // alone (k45-tty-1's third review); then what was typed ahead.
         let from = if feed.returns.given_back.is_empty() { &mut *typed } else { &mut feed.returns.given_back };
-        // A piece never holds more than a message does (PIECE_MAX); one
-        // that did is split, the rest next (the fourth review: not the
-        // keyboard closed).
+        // A piece never holds more than a message does: the terminal's
+        // are PIECE_MAX at most, and a give-back's are pieces sent before
+        // (lineedit::typed::GiveBack) - so this is not reached (the fifth
+        // review). Kept as a fallback that cannot panic or close the
+        // keyboard (the fourth): split, the rest next - never leaving a
+        // Ctrl+D alone as the rest (it would end the input); a LITERAL
+        // piece is a few bytes, never split.
         if let Some(front) = from.front_mut() {
             if front.len() >= message.len() {
-                let rest = front.split_off(message.len() - 1);
+                let mut at = message.len() - 1;
+                if front.len() - at == 1 && front[at] == CTRL_D[0] {
+                    at -= 1;
+                }
+                let rest = front.split_off(at);
                 from.insert(1, rest);
             }
         }

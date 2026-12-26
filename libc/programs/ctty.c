@@ -81,6 +81,14 @@
  *   ctty: failexec - type another            d Enter
  *   ctty: failexec: bc, then d
  *
+ * `ctty guess` (the fifth review, with programs): a line read whole,
+ * then an exec; the program after it gives back the line's last byte
+ * and its Enter, a guess at what the one before read - which the shell
+ * refuses, as the exec ended the record of what was sent:
+ *
+ *   ctty: guess - type a line                a b c Enter
+ *   ctty: guess: sent
+ *
  * `ctty stop` (k45-tty-1's review): a raw mode with VINTR ^X, stopped by
  * Ctrl+Z and brought back by `fg` - the mode and the characters still
  * the program's (TheTaaJ only: on Linux the terminal keeps them anyway):
@@ -599,15 +607,47 @@ static int inject(int late)
     char line[32];
     snprintf(line, sizeof line, "echo %s%s\r", "INJ", "ECTED");
     int sent = __taaj_test_give_back(big, sizeof big) == 0 && __taaj_test_give_back(line, strlen(line)) == 0;
-    if (late) {
-        /* Still running while the shell reads it: a job's input is
-         * closed, unread, once the job ends. */
-        struct timespec two = {2, 0};
-        nanosleep(&two, NULL);
-    }
+    /* Still running while the shell reads both: a job's input is
+     * closed, unread, once the job ends (the fifth round's
+     * aarch64-keys-test lost the second this way in the foreground). */
+    struct timespec two = {2, 0};
+    nanosleep(&two, NULL);
     printf(!sent ? "ctty: inject: FAILED: not sent\n" : late ? "ctty: inject: sent late\n" : "ctty: inject: sent\n");
     return !sent;
 #endif
+}
+
+static int guess(void)
+{
+    char line[16];
+    prompt("guess - type a line");
+    ssize_t n = read(0, line, sizeof line);
+    if (n != 4 || memcmp(line, "abc\n", 4) != 0) {
+        printf("ctty: guess: FAILED: read %zd bytes\n", n);
+        return 1;
+    }
+    char *next[] = {self_name, "guessed", NULL};
+#ifdef __linux__
+    execvp(next[0], next);
+#else
+    execv("/bin/ctty", next);
+#endif
+    printf("ctty: guess: FAILED: exec: %s\n", strerror(errno));
+    return 1;
+}
+
+static int guessed(void)
+{
+#ifndef __linux__
+    if (__taaj_test_give_back("c\n", 2) != 0) {
+        printf("ctty: guess: FAILED: not sent\n");
+        return 1;
+    }
+    struct timespec two = {2, 0}; /* read before the job ends, as inject */
+    nanosleep(&two, NULL);
+#endif
+    printf("ctty: guess: sent\n");
+    return 0;
 }
 
 static int failexec(void)
@@ -662,6 +702,10 @@ int main(int argc, char **argv)
         return inject(argc > 2 && strcmp(argv[2], "late") == 0);
     if (argc > 1 && strcmp(argv[1], "failexec") == 0)
         return failexec();
+    if (argc > 1 && strcmp(argv[1], "guess") == 0)
+        return guess();
+    if (argc > 1 && strcmp(argv[1], "guessed") == 0)
+        return guessed();
     if (argc > 1 && strcmp(argv[1], "spawner") == 0)
         return spawner();
     printf("ctty: a terminal: in %d out %d err %d\n", isatty(0), isatty(1), isatty(2));
