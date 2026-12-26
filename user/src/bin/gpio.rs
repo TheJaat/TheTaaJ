@@ -251,9 +251,10 @@ fn main() -> i64 {
     if started == 0 {
         println!("[gpio] power was granted no GPIO controller: nothing to drive");
     }
-    // Watch requests, for as long as init keeps the channel.
-    let mut message = [0u8; 300];
-    let mut handles = [0u64; 1];
+    // Watch requests, for as long as init keeps the channel - each
+    // received whole, however long, so that none stays queued.
+    let mut message = alloc::vec![0u8; abi::MESSAGE_MAX as usize];
+    let mut handles = [0u64; abi::MESSAGE_HANDLES_MAX as usize];
     loop {
         let Ok((n, count)) = taaj::receive(requests, &mut message, &mut handles) else {
             taaj::sleep_forever()
@@ -262,8 +263,14 @@ fn main() -> i64 {
             (Some((pin, path)), 1) => {
                 let mut watchers = watchers.lock();
                 let served: Vec<(&str, &[u16])> = served.iter().map(|(p, pins)| (p.as_str(), &pins[..])).collect();
-                let watched: Vec<(&str, u16)> = watchers.iter().map(|(p, n, _)| (p.as_str(), *n)).collect();
-                match acpi_pins::may_watch(&served, &watched, path, pin) {
+                // Watchers whose end is closed out first (an empty message,
+                // which a watcher ignores, finds them), under the lock as
+                // in `serve`, so that their numbers are let go once.
+                let (taken, dead) = acpi_pins::watch_pruned(&served, &mut watchers, |channel| taaj::send(channel, &[], &[]) == Err(taaj::Error::PeerClosed), path, pin);
+                for channel in dead {
+                    let _ = taaj::close(channel);
+                }
+                match taken {
                     Ok(()) => {
                         println!("[gpio] pin {pin:#x} of {path} watched");
                         watchers.push((String::from(path), pin, handles[0]));

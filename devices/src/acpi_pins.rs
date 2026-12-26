@@ -232,7 +232,11 @@ pub const ASK_SIZE_MAX: u64 = abi::device::PLATFORM_SIZE_MAX;
 /// What to ask for `c`, if a driver here can drive it: AMD's GPIO and
 /// I2C controllers, Intel's GPIO of a known layout - not the PSP's I2C,
 /// nor a layout not known, nor a controller with no memory range or one
-/// spread over more than ASK_SIZE_MAX.
+/// spread over more than ASK_SIZE_MAX. The pages asked are its `_CRS`
+/// ranges' and nothing between them (the third review of
+/// platform-dev-1): a controller whose ranges, rounded out to whole
+/// pages, leave a page between them is not asked for, since one grant
+/// of their hull would give that page too.
 pub fn platform_ask(c: &Controller, page: u64) -> Option<Ask> {
     match c.kind {
         Kind::AmdGpio | Kind::IntelGpio(_) | Kind::AmdI2c { .. } => {}
@@ -244,6 +248,16 @@ pub fn platform_ask(c: &Controller, page: u64) -> Option<Ask> {
     let end = end.checked_add(page - 1)? & !(page - 1);
     if end - start > ASK_SIZE_MAX {
         return None;
+    }
+    // Every page of the hull in some range's pages.
+    let mut pages: Vec<(u64, u64)> = c.memory.iter().map(|&(base, length)| (base & !(page - 1), (base + length + page - 1) & !(page - 1))).collect();
+    pages.sort_unstable();
+    let mut covered = start;
+    for (from, to) in pages {
+        if from > covered {
+            return None;
+        }
+        covered = covered.max(to);
     }
     let ranges = c.memory.iter().map(|&(base, length)| ((base - start) as u32, length as u32)).collect();
     let route = c.interrupt.map_or(abi::device::NO_ROUTE, |l| abi::device::route(l.gsi, l.level, l.active_low));
@@ -349,7 +363,9 @@ impl Granted {
 /// controller's path - with the channel the news goes on. The gpio
 /// driver sends FIRED on it each time the pin fires; for a level pin
 /// the watcher answers SERVED once it has read its device, and the pin
-/// is let through again.
+/// is let through again. Anything else on the channel - an empty
+/// message, gpio's way of asking whether the watcher is still there -
+/// the watcher ignores.
 pub const WATCH: u8 = b'W';
 pub const FIRED: u8 = b'F';
 pub const SERVED: u8 = b'S';
@@ -410,6 +426,31 @@ pub fn may_watch(served: &[(&str, &[u16])], watched: &[(&str, u16)], path: &str,
     Ok(())
 }
 
+/// A WATCH taken or refused as `may_watch` says, on the watchers left
+/// once those whose end is closed (`gone`) are taken out - before the
+/// caps are counted, so that watchers that went away do not use them up
+/// for good (the third review of platform-dev-1). The watchers taken out
+/// come back, for their channels to be closed; the caller holds the
+/// list locked throughout.
+pub fn watch_pruned<H: Copy>(
+    served: &[(&str, &[u16])],
+    watchers: &mut Vec<(String, u16, H)>,
+    mut gone: impl FnMut(H) -> bool,
+    path: &str,
+    pin: u16,
+) -> (Result<(), &'static str>, Vec<H>) {
+    let mut dead = Vec::new();
+    watchers.retain(|&(_, _, channel)| {
+        let alive = !gone(channel);
+        if !alive {
+            dead.push(channel);
+        }
+        alive
+    });
+    let watched: Vec<(&str, u16)> = watchers.iter().map(|(p, n, _)| (p.as_str(), *n)).collect();
+    (may_watch(served, &watched, path, pin), dead)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -446,6 +487,32 @@ mod tests {
         let many: alloc::vec::Vec<(&str, u16)> = (0..WATCHERS_MAX as u16).map(|n| ("x", n)).collect();
         assert!(may_watch(&served, &many, "*", 0x2A).is_err());
         assert_eq!(may_watch(&served, &many[1..], "*", 0x2A), Ok(()));
+    }
+
+    /// The third review: watchers whose end closed are taken out before
+    /// the caps count - every one of the pin's four gone, a fifth taken;
+    /// the list full of dead ones, a new one taken.
+    #[test]
+    fn watchers_that_went_away_do_not_use_up_the_caps() {
+        let pins: &[u16] = &[9, 0x2A];
+        let served = [("\\_SB_.GPIO", pins)];
+        let mut watchers: alloc::vec::Vec<(String, u16, u32)> = (0..WATCHERS_PER_PIN as u32).map(|h| (String::from("*"), 9, h)).collect();
+        let (got, dead) = watch_pruned(&served, &mut watchers, |_| true, "*", 9);
+        assert_eq!(got, Ok(()));
+        assert_eq!(dead, [0, 1, 2, 3]);
+        assert!(watchers.is_empty());
+        // Alive: still refused, nothing taken out.
+        let mut watchers: alloc::vec::Vec<(String, u16, u32)> = (0..WATCHERS_PER_PIN as u32).map(|h| (String::from("*"), 9, h)).collect();
+        let (got, dead) = watch_pruned(&served, &mut watchers, |_| false, "*", 9);
+        assert!(got.is_err());
+        assert!(dead.is_empty());
+        assert_eq!(watchers.len(), WATCHERS_PER_PIN);
+        // The whole list: all but one gone.
+        let mut watchers: alloc::vec::Vec<(String, u16, u32)> = (0..WATCHERS_MAX as u32).map(|h| (alloc::format!("c{h}"), h as u16, h)).collect();
+        let (got, dead) = watch_pruned(&served, &mut watchers, |h| h != 5, "*", 0x2A);
+        assert_eq!(got, Ok(()));
+        assert_eq!(dead.len(), WATCHERS_MAX - 1);
+        assert_eq!(watchers, [(String::from("c5"), 5, 5)]);
     }
     use aml::{Error, Host, Interpreter};
 
@@ -531,11 +598,12 @@ mod tests {
         assert_eq!(
             asks,
             [
-                ("\\_SB_.GPF0", Some((0x1_0000_0000, 0x1000, abi::device::route(5, false, false)))),
-                ("\\_SB_.GPF1", Some((0x1_0000_0000, 0x1000, abi::device::NO_ROUTE))),
+                ("\\_SB_.GPF0", Some((0xFEF0_0000, 0x1000, abi::device::route(5, false, false)))),
+                ("\\_SB_.GPF1", Some((0xFEF0_0000, 0x1000, abi::device::NO_ROUTE))),
+                ("\\_SB_.GPH0", Some((0x9000_0000, 0x1000, abi::device::NO_ROUTE))),
                 ("\\_SB_.GPK0", Some((0xFEC0_0000, 0x1000, abi::device::NO_ROUTE))),
                 ("\\_SB_.GPR0", Some((0x10_0000, 0x1000, abi::device::NO_ROUTE))),
-                ("\\_SB_.I2CF", Some((0x1_0000_2000, 0x1000, abi::device::route(3, false, false)))),
+                ("\\_SB_.I2CF", Some((0xFEF0_2000, 0x1000, abi::device::route(3, false, false)))),
             ],
             "in the namespace's order: GPF0 asked for before GPF1, in its page"
         );
@@ -588,10 +656,20 @@ mod tests {
         // AMD's GPIO: 0x400 bytes at 0xfed81500 - its page, offset 0x500.
         let amd = platform_ask(&found[1], 0x1000).unwrap();
         assert_eq!(amd, Ask { start: 0xFED8_1000, size: 0x1000, route: abi::device::route(7, true, true), ranges: alloc::vec![(0x500, 0x400)] });
-        // Intel's three communities: the hull, each community's offset.
-        let intel = platform_ask(&found[0], 0x1000).unwrap();
+        // Intel's three communities, 0xFDAD0000's 64 KiB between them not
+        // one: not asked (the third review); side by side, their hull,
+        // each community's offset.
+        assert_eq!(platform_ask(&found[0], 0x1000), None);
+        let side_by_side = Controller { memory: alloc::vec![(0xFDAF_0000, 0x10000), (0xFDAE_0000, 0x10000), (0xFDAD_0000, 0x10000), (0xFDAC_0000, 0x10000)], ..found[0].clone() };
+        let intel = platform_ask(&side_by_side, 0x1000).unwrap();
         assert_eq!((intel.start, intel.size), (0xFDAC_0000, 0x4_0000));
-        assert_eq!(intel.ranges, [(0x3_0000, 0x10000), (0x2_0000, 0x10000), (0, 0x10000)]);
+        assert_eq!(intel.ranges, [(0x3_0000, 0x10000), (0x2_0000, 0x10000), (0x1_0000, 0x10000), (0, 0x10000)]);
+        // Two ranges in one page, or in pages side by side: asked; a page
+        // apart: not.
+        let odd = |kind, memory: Vec<(u64, u64)>| Controller { path: "\\X".into(), hid: "H".into(), kind, memory, interrupt: None };
+        assert_eq!(platform_ask(&odd(Kind::AmdGpio, alloc::vec![(0x1500, 0x100), (0x1800, 0x100)]), 0x1000).map(|a| (a.start, a.size)), Some((0x1000, 0x1000)));
+        assert_eq!(platform_ask(&odd(Kind::AmdGpio, alloc::vec![(0x2F00, 0x100), (0x1000, 0x1100)]), 0x1000).map(|a| (a.start, a.size)), Some((0x1000, 0x2000)));
+        assert_eq!(platform_ask(&odd(Kind::AmdGpio, alloc::vec![(0x1000, 0x100), (0x3000, 0x100)]), 0x1000), None);
         // AMD's I2C: a page already.
         let i2c = platform_ask(&found[2], 0x1000).unwrap();
         assert_eq!((i2c.start, i2c.size, i2c.route), (0xFEDC_2000, 0x1000, abi::device::route(10, true, false)));

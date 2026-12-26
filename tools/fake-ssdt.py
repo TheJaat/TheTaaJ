@@ -65,17 +65,19 @@ chooses them by making the table:
               (_STA 0). Nothing is at those addresses: power only reads the
               namespace.
   \\_SB.GPF0  with --platform BASE (platform-dev-1, K220): controllers
-              only ACPI describes, on memory the test gives QEMU that is
-              not RAM (a pc-dimm at BASE, above 4 GiB - in no E820 range),
-              for the kernel to grant (abi::device::PLATFORM): GPF0, AMD's
+              only ACPI describes, at BASE - in the PC's place for such
+              devices (0xFEC00000 to 4 GiB), where nothing else is and no
+              E820 range covers - for the kernel to grant
+              (abi::device::PLATFORM): GPF0, AMD's
               GPIO controller (AMDI0030), QWordMemory BASE+0x500, 1 KiB,
               Interrupt (Edge, ActiveHigh) { 5 }; I2CF, AMD's I2C
               controller (AMDI0010), QWordMemory BASE+0x2000, 4 KiB,
               Interrupt (Edge, ActiveHigh) { 3 }, with TPF0 on it, a
               touchpad (PNP0C50) at 0x2C whose GpioInt (Edge, ActiveBoth)
-              is pin 0x9 of GPF0. And three the kernel must refuse: GPF1 in
+              is pin 0x9 of GPF0. And four the kernel must refuse: GPF1 in
               GPF0's page (BASE+0x800: granted already), GPR0 in RAM
-              (0x100500) and GPK0 on the IO APIC's page (0xFEC00500).
+              (0x100500), GPK0 on the IO APIC's page (0xFEC00500) - and
+              GPH0 in the PCI hole (0x90000500), no device's place.
   \\_PTS      with --pts 1 (K13): "prepare to sleep", one argument,
               stored in \\PTSA (0xFF until it runs) - QEMU's DSDT has
               none, so the power test gives it one to see power run it
@@ -390,7 +392,8 @@ def platform_devices(base):
     gpf1 = amd("GPF1", qword_memory(base + 0x800, 0x400))
     gpr0 = amd("GPR0", memory32_fixed(0x100500, 0x400))
     gpk0 = amd("GPK0", memory32_fixed(0xFEC00500, 0x400))
-    return scope("\\_SB", gpf0 + i2cf + gpf1 + gpr0 + gpk0)
+    gph0 = amd("GPH0", memory32_fixed(0x90000500, 0x400))
+    return scope("\\_SB", gpf0 + i2cf + gpf1 + gpr0 + gpk0 + gph0)
 
 
 def touchpads():
