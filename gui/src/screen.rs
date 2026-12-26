@@ -42,8 +42,8 @@
 //! (GTK, D-Bus), so its size is told (desktop-k232-2). And the
 //! full-screen terminal, which knows only the framebuffer's size (and
 //! sizes its window by the size rule), is fitted by the display to the
-//! first monitor's part of the desktop whenever the layout changes
-//! (the display's `fit_terminal`).
+//! first monitor's part of the desktop when that part changes (the
+//! display's `fit_terminal`).
 
 use alloc::vec::Vec;
 
