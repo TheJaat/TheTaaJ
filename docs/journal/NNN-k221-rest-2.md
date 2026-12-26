@@ -289,6 +289,39 @@ It found these:
       - Test: `pci_configuration_ports_are_never_allowed`. Host mutants, each caught: the check off; an overlap from below missed; 0xCF9 refused again.
     - VT-d's remapping is given up as AMD-Vi's (`intel::abandon_remapping`: entries cleared, tables forgotten). It is called on every failure path, including a failed `prepare_remapping` and a failed `start_remapping`.
 
+### Found by eighth review (k221-rest-2)
+
+An eighth independent review of 4208a064 confirmed:
+- 0xCF9: only a byte access reaches it alone (a 16- or 32-bit access also covers 0xCF8 or 0xCFA, whose bits are not set, and faults);
+- `abandon_remapping` on every failure path;
+- AMD-Vi and RISC-V counted as translating only once confirmed;
+- the matching of a `Dead` unit's scope;
+- the PCI configuration S3 saves is the kernel's own, not a way round the firmware.
+
+It found these:
+
+38. **An S3 wake left the IOMMU off, with bus mastering back on** (older than this branch's IOMMU work).
+    - Evidence: the firmware resets VT-d and AMD-Vi on the wake. `suspend.rs`'s `restore_pci` then wrote every saved command register back, bus mastering included, so drivers' devices could DMA to all of memory.
+    - Choice: S3 is refused while any unit translates. The full restore was not done: putting VT-d back means its root table, queued invalidation, the interrupt table (IRTA), TE and IRE again, in order, each confirmed; AMD-Vi its device table, command ring, event log and enable; RISC-V its DDT and queues; and on any failure, bus mastering left off for that unit's functions. That is a second start path for three drivers, on resume, which QEMU's S3 cannot exercise for AMD-Vi or RISC-V. Refusing is safe, small and says why; the restore is under Not done.
+    - Fix (TheKernel 7eb23071): `arch::suspend::sleep` returns `an IOMMU unit translates, and its state is not put back after a wake yet - not suspended` when `iommu::translating_any()`. power already passes the refusal on (`suspend: the kernel did not (InvalidArgument)`) and puts its devices back. A hibernate snapshot (`park_for_snapshot`) is refused the same way: the image would wake on units the restoring kernel set up with its own tables.
+    - Proof: `iommu64-test`'s NVMe machine now has S3 on (`ICH9-LPC.disable_s3=0`) and types `suspend`. Its log: `[power] suspend: to S3 (sleep type 1/1)`, then `[acpi] suspend: an IOMMU unit translates, ... - not suspended`, and the steps after it (edu, the network card's DHCP) still run with translation on. The script checks that line. Boot mutant (the refusal off): the machine went to S3 with VT-d on (`[acpi] suspend: to S3 ...`, then nothing); nothing woke it, and the test failed: `the steps did not all run`. `suspend64-test` (no IOMMU) still sleeps and wakes.
+39. **`power`'s restore after D3hot raced a driver's bus-mastering handle.**
+    - Evidence: `devices.rs`'s `power` read `mastering()` with the device's master lock let go before `restore_config` wrote the command register. A driver's last `BusMaster` closing in between switched bus mastering off, and the restore then switched it on again with no handle alive.
+    - Fix (7eb23071): `Device::with_mastering` runs the decision and the write under the master lock, the one `bus_master` and `BusMaster::drop` hold. The lock order stays the device's master lock, then the IOMMU's state lock (`may_master`), as in `BusMaster::drop`.
+    - Proof: by reading. QEMU's devices with a driver have no power management (bug 35), so no boot takes this path, and the race is not one a mutant can show in a boot.
+40. **Offer switched off the firmware's bus mastering behind a translating unit too.**
+    - Evidence: behind a working unit with no context entry for it, a function's DMA already reaches nothing, so switching it off only cost compatibility. And where it must be switched off, the display controller scanning out the boot framebuffer would go dark until its driver asked.
+    - Fix (7eb23071): offer switches it off only where `iommu::will_confine` says no working unit will confine the function: no units, none claims it, or its unit is broken or never started. This is checked after `attach`, which marks a unit that refused the function broken. A display controller (class 03) keeps it, logged as `a display controller - the bus mastering the firmware left on is kept, for its boot framebuffer, though nothing confines its DMA`. `enable`'s pass for refused functions goes through the same `master_off_unconfined`.
+    - Proof:
+      - `iommu64-amd-test` (both machines) and `iommu64-test`: no `left on by the firmware` line now; the round before, eight on each IOMMU machine.
+      - `boot64-test` and `gui64-test` (no IOMMU): `00:04.0: bus mastering left on by the firmware - off until its driver asks (no IOMMU unit confines it)`, as before.
+      - Boot mutants: `will_confine` always true, on `boot64-test`: no `left on by the firmware` line (00:04.0 kept mastering); always false, on `iommu64-amd-test`: 7 and 6 functions switched off behind the translating unit (blk, ahci), against none with the fix.
+      - No QEMU display controller is left mastering by its firmware, so the class 03 exemption is not booted.
+41. **Smaller:**
+    - On a tie, the claiming unit is now the first of the strongest claims (`iommu::claimer`). `max_by_key` took the last: a `Dead` unit, appended after the started ones, over a started one naming the same function. `amdvi::unit_for`, `Dmar::unit_for` and AMD-Vi's interrupt side take the first. VT-d's interrupt side (`vtd::remap::unit_of_device`) took the last too and now takes the first (2fc9dd37). Test: `several_units_each_get_their_own_sources` (a function two units name, two units taking all the rest). Host mutant (`>=`, the last): caught.
+    - `enable` names each unit that never started (`remapping unit N never started: its functions get no DMA memory and may not master the bus`). It still says `translation on` when every started unit turned it on: a `Dead` unit no longer keeps that line away.
+    - The comment at `attach`'s unclaimed branch no longer says a unit that could not be started lands there (it is a `Dead` unit since bug 36).
+
 ## Tests
 
 - **Host:**
@@ -315,6 +348,9 @@ It found these:
     - the DMA grant not unmapping (`DmaGrant::drop` without `unmap_own`): fails - `a kernel selftest failed` on all three, `FAILED: its DMA memory in the IOMMU: its memory was still mapped for it after it was freed`;
     - refused DMA memory given (bug 1's error path off): fails - `memory was given though its mapping was refused`;
     - freed memory back to the window at once (bug 4's hold off): fails - `memory a driver's device could reach was not held out of the window`.
+- **Boots after the eighth review's fixes** (TheKernel 7eb23071; 2fc9dd37 changes only VT-d's interrupt-side tie and its host test): `iommu64-test`, `iommu64-amd-test`, `aarch64-smmu-test` (the kernel rebuilt for AArch64), `suspend64-test`, `boot64-test`, `quickboot64-test` and `gui64-test` all passed on the first run.
+  - Host tests: 783 pass, 3 ignored. `cargo check --release` for x86_64, AArch64 and RISC-V: no warnings.
+  - Mutants: bug 38's refusal off (iommu64-test): failed, the machine went to S3 with VT-d on (`[acpi] suspend: to S3 ...`, then nothing); nothing woke it, and the test failed: `the steps did not all run`; bug 40's check: `will_confine` always true, on `boot64-test`: no `left on by the firmware` line (00:04.0 kept mastering); always false, on `iommu64-amd-test`: 7 and 6 functions switched off behind the translating unit (blk, ahci), against none with the fix; bug 41's tie (host, `>=`): caught. Bug 39's race and the class 03 exemption are not boot-testable on QEMU (no D3hot path; no display left mastering).
 - **Boots after the seventh review's fixes** (the final tree, after 4208a064): `boot64-test`, `iommu64-test`, `iommu64-amd-test`, `aarch64-smmu-test`, `quickboot64-test` and `audio64-test` all passed.
   - The firmware's bus mastering was switched off on the functions it had left on: 00:04.0 on `boot64-test`'s machine, eight on each IOMMU machine. The drivers turned it back on through `BusMaster` (`bus mastering on, for its driver`): on `boot64-test`'s machine the disk (00:04.0), the NIC (e1000, 00:03.0) and 00:05.0. Each test's disk, network, USB, sound and display checks passed.
   - power started (`ACPI: DSDT loaded`, no `would not enable the ports`). No machine says `mastering refused`, `will be refused`, `did not do what it was given`, `did not turn translation on`, `did not confirm` or `never freed`.
@@ -356,10 +392,13 @@ It found these:
 - **A domain attached late** (hot-plug, a function found after its memory was made) would need to account for live `Untranslated` or `Blocked` memory: it was never mapped, and nothing takes it back. Today every domain is attached at enumeration, before any DMA memory is asked for.
 - **The sdhci machine's occasional slow rounds** are not explained beyond the host's scheduling; the QEMU big-lock reason above is a guess.
 - **i219 and rtl8168:** still no QEMU model.
+- **The IOMMU after an S3 wake** (bug 38): S3 and hibernate snapshots are refused while any unit translates. Putting the units back on resume is not done: VT-d's root table, queued invalidation, IRTA, TE and IRE; AMD-Vi's device table, command ring and enable; RISC-V's DDT and queues; each confirmed, and with bus mastering left off for a unit's functions if it cannot be. A PC with an IOMMU cannot suspend until then.
+- **USB controllers' legacy handoff:** where offer switches a firmware-mastering xHCI or EHCI off (no unit confines it), the firmware's SMM code may still own the controller (USB legacy support, the BIOS-owned semaphore). Its handoff is the driver's, later; between the two, the firmware's emulation may see its DMA stopped. Not seen on QEMU.
+- **No `iommu=off`:** there is no way to turn the IOMMU off at boot. A machine whose only unit fails to start or to enable gives its devices no DMA memory and no bus mastering, so disks and network behind it do not work.
 
 ## Testing note
 
-- `make iommu64-test`: each of `build/iommu64.log`, `.sdhci`, `.usb` shows `[pci] ... 1af4:1043`, `[vconsole] ready: 8 buffers of 16 KiB`, `[logd] the console is the virtio console's from here`, `[selftest] DMA memory of N function(s) mapped in each one's IOMMU domain, taken out when freed, none given when refused, kept when not confirmed (0 page(s) kept now)`, and `[edu] measured (median of 64): DMA_MAP ...` - on VT-d a few µs for the map, ~10-16 µs for the close. No `[selftest] ... FAILED`, one `[iommu] refused` (edu's).
+- `make iommu64-test`: each of `build/iommu64.log`, `.sdhci`, `.usb` shows `[pci] ... 1af4:1043`, `[vconsole] ready: 8 buffers of 16 KiB`, `[logd] the console is the virtio console's from here`, `[selftest] DMA memory of N function(s) mapped in each one's IOMMU domain, taken out when freed, none given when refused, kept when not confirmed (0 page(s) kept now)`, and `[edu] measured (median of 64): DMA_MAP ...` - on VT-d a few µs for the map, ~10-16 µs for the close. No `[selftest] ... FAILED`, one `[iommu] refused` (edu's). On `build/iommu64.log` (the NVMe machine), `suspend` is refused: `[acpi] suspend: an IOMMU unit translates, and its state is not put back after a wake yet - not suspended`.
 - `make iommu64-amd-test`: the same lines on `build/iommu64-amd.log.blk` and `.ahci`.
 - `make aarch64-smmu-test`: `build/aarch64/pci-smmu.log.nvme` shows `[vconsole] ready` and logd's handover; every machine the selftest line.
 - Reviewed: each TheKernel commit's diff and the whole branch's against k221-rest-1, as a reviewer would. Checked:
@@ -412,3 +451,9 @@ It found these:
   - `Dead` units are appended after the started ones, so `REMAP`, `REGISTERS` and `RINGS` slots still match the started units' indices; a `Dead` unit's functions are attached nowhere and refused by `may_master` through `translating`;
   - `power` reads `mastering` with no lock held of its own; `restore_config`'s `master` masks only bit 2;
   - VT-d's `abandon_remapping` leaves IRE off and the queue on; `interrupt_entry` then answers None (its table is 0).
+- Reviewed (the eighth review's fixes, TheKernel 7eb23071, 2fc9dd37): each commit's staged diff, as a reviewer would. Checked:
+  - `sleep`'s refusal comes before anything is saved, parked or written to the FACS, so a refusal changes nothing; power's error path puts its devices and registers back as for any other refusal (`power.rs`'s `not asleep after all` path: the firmware's leaving steps, the devices back to D0, the GPEs armed again);
+  - `with_mastering` holds the device's master lock across `may_master` (the IOMMU's state lock) and the configuration write: the same order as `BusMaster::drop`, and nothing takes them the other way (`enable` takes the gate's lock and configuration space under the state lock, never a master lock);
+  - `will_confine` before `enable` answers for a started, unbroken unit, and `enable` itself switches off a function whose unit then fails, through `master_off_unconfined`; between offer and `enable` the gate refuses every driver's bus mastering, so no driver's bit is switched off by mistake;
+  - `master_off_unconfined` reads the class from configuration space (offset 08, bits 24-31) and only reads the command register for a display controller;
+  - `claimer` and `unit_of_device` skip `Claim::No` and replace only on a strictly stronger claim.
