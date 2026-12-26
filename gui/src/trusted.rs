@@ -714,6 +714,11 @@ impl RingLock {
     /// the ring is believed locked.
     pub fn known(&mut self, unlocked: Option<bool>) {
         self.locked = unlocked != Some(true);
+        // Unlocked after all: settled, as a successful unlock (sixth
+        // review).
+        if unlocked == Some(true) {
+            self.lock_missed = false;
+        }
     }
 }
 
@@ -1264,5 +1269,18 @@ mod tests {
         assert_eq!(failed.on(RingEvent::Checked { answer: Check::Right, began }), RingAction::Unlock);
         failed.done(RingAction::Unlock, false);
         assert_eq!(failed.on(RingEvent::Woke), RingAction::Lock);
+        // Sixth review: a failed unlock that keyd's State says did unlock
+        // after all settles the missed Lock as a successful one does.
+        let mut said = RingLock::new(true);
+        said.on(RingEvent::Suspending);
+        said.done(RingAction::Lock, false);
+        said.now(0);
+        said.now(SLEEP_MOST_MS);
+        let began = said.begin_check();
+        assert_eq!(said.on(RingEvent::Checked { answer: Check::Right, began }), RingAction::Unlock);
+        said.done(RingAction::Unlock, false);
+        said.known(Some(true));
+        assert!(!said.lock_missed());
+        assert_eq!(said.on(RingEvent::Woke), RingAction::Nothing);
     }
 }

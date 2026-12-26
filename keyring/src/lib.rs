@@ -441,6 +441,39 @@ pub fn user_directory(number: u32) -> String {
     alloc::format!("{USERS_DIRECTORY}/{number}")
 }
 
+/// How many set-aside rings of a user are kept (keyd-lock-1's sixth
+/// review): `NUMBER.retired` (the newest), then `.retired.1` up to
+/// `.retired.3` (the oldest), which the next set-aside drops.
+pub const RETIRED_KEEP: usize = 4;
+
+/// The names user `number`'s set-aside rings go by, newest first.
+pub fn retired_names(number: u32) -> Vec<String> {
+    let directory = user_directory(number);
+    (0..RETIRED_KEEP)
+        .map(|n| if n == 0 { alloc::format!("{directory}.retired") } else { alloc::format!("{directory}.retired.{n}") })
+        .collect()
+}
+
+/// What setting user `number`'s ring aside does to the ones set aside
+/// before (sixth review: a second set-aside used to remove the first):
+/// the oldest dropped only if every name is taken, then each moved one
+/// place older (the moves in order), so that `NUMBER.retired` is free
+/// for the ring. `present` says whether a name is taken now.
+pub struct RetirePlan {
+    pub drop: Option<String>,
+    pub moves: Vec<(String, String)>,
+}
+
+pub fn retire_plan(number: u32, present: &mut dyn FnMut(&str) -> bool) -> RetirePlan {
+    let names = retired_names(number);
+    // The run of taken names from the newest; it ends at the first free.
+    let run = names.iter().take_while(|name| present(name)).count();
+    let drop = (run == RETIRED_KEEP).then(|| names[RETIRED_KEEP - 1].clone());
+    let last = run.min(RETIRED_KEEP - 1);
+    let moves = (0..last).rev().map(|n| (names[n].clone(), names[n + 1].clone())).collect();
+    RetirePlan { drop, moves }
+}
+
 fn wrap_aad(directory: &str) -> Vec<u8> {
     let mut aad = Vec::with_capacity(WRAP_AAD.len() + directory.len());
     aad.extend_from_slice(WRAP_AAD);

@@ -1687,7 +1687,10 @@ impl Shell {
                 match ring {
                     RingAfter::Rewrapped => say!(self, "passwd: {name}'s key ring now opens with it\n"),
                     RingAfter::SetAside(true) => say!(self, "passwd: {name} is not logged in, so their key ring could not be moved to the new password: it was set aside, as /var/keys/users/{number}.retired, and a new one is made at their next log-in\n"),
-                    RingAfter::SetAside(false) | RingAfter::DamagedSetAside(false) => say!(self, "passwd: {name}'s key ring could not be set aside: {why}\n"),
+                    RingAfter::SetAside(false) => say!(self, "passwd: {name}'s key ring could not be set aside: {why}\n"),
+                    // Sixth review: the damaged ring is still there, and
+                    // the next log-in's Session would be refused by it.
+                    RingAfter::DamagedSetAside(false) => say!(self, "passwd: {name}'s key ring is damaged and could not be set aside: {why} - run passwd {name} again\n"),
                     // Fifth review: no password opens it.
                     RingAfter::DamagedSetAside(true) => say!(self, "passwd: {name} is not logged in, and their key ring is damaged - no password opens it: it was set aside, as /var/keys/users/{number}.retired, and a new one is made at their next log-in\n"),
                     RingAfter::FollowsAlready => say!(self, "passwd: {name} is not logged in, and their key ring opens with the new password already: kept\n"),

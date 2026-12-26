@@ -1518,3 +1518,38 @@ fn passwd_never_sets_aside_a_ring_it_could_not_try() {
     assert_eq!(passwd_with(&mut k, false), PasswdDone::LoggedOutRingAheadOfList, "its own message: they are not logged in");
     assert!(!k.steps.contains(&"retire"));
 }
+
+/// keyd-lock-1's sixth review: a second set-aside kept the first - each
+/// earlier ring moves one place older, and only the oldest of
+/// RETIRED_KEEP is dropped, when every name is taken.
+#[test]
+fn a_set_aside_keeps_the_ones_before_it() {
+    let names = retired_names(7);
+    assert_eq!(names, ["var/keys/users/7.retired", "var/keys/users/7.retired.1", "var/keys/users/7.retired.2", "var/keys/users/7.retired.3"]);
+    let plan = |taken: &[usize]| {
+        let names = retired_names(7);
+        retire_plan(7, &mut |name| taken.iter().any(|&n| names[n] == name))
+    };
+    // None before: nothing moved, nothing dropped.
+    let p = plan(&[]);
+    assert!(p.drop.is_none() && p.moves.is_empty());
+    // One before: it becomes .retired.1.
+    let p = plan(&[0]);
+    assert_eq!(p.drop, None, "the first set-aside ring removed by the second");
+    assert_eq!(p.moves, [(names[0].clone(), names[1].clone())]);
+    // Two before, in a row: the older first, so nothing is overwritten.
+    let p = plan(&[0, 1]);
+    assert_eq!(p.drop, None);
+    assert_eq!(p.moves, [(names[1].clone(), names[2].clone()), (names[0].clone(), names[1].clone())]);
+    // A gap: only the run before it moves.
+    let p = plan(&[0, 2]);
+    assert_eq!(p.drop, None);
+    assert_eq!(p.moves, [(names[0].clone(), names[1].clone())]);
+    // .retired free: nothing moves, whatever is older.
+    let p = plan(&[1, 2, 3]);
+    assert!(p.drop.is_none() && p.moves.is_empty());
+    // Every name taken: the oldest dropped, the rest moved older.
+    let p = plan(&[0, 1, 2, 3]);
+    assert_eq!(p.drop, Some(names[3].clone()));
+    assert_eq!(p.moves, [(names[2].clone(), names[3].clone()), (names[1].clone(), names[2].clone()), (names[0].clone(), names[1].clone())]);
+}

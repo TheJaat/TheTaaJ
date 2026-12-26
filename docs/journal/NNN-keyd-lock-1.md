@@ -159,6 +159,16 @@ It walked every ring × list × outcome combination: no path destroys a ring a k
 24. **The resume's late stir could spin for ever** on a lock held by a CPU that never came back. `random::resumed` now waits on the lock (`Resume::Wait`) only when every parked CPU came back. Otherwise it makes a bounded number of tries (`LATE_STIR_TRIES`, a few milliseconds), then stirs into the pool, logged as a WARNING. Both late paths should be unreachable: CPUs are parked by an ordinary interrupt vector, and the generator's IrqLock is held only with interrupts off. Booted only.
 25. **A late WOKE after the user unlocked locked the ring again.** If SUSPENDING's Lock failed and the WOKE was late (the sleep's bound ended the wait), the user's unlock was followed by a backstop Lock. A successful unlock now clears `lock_missed`; a failed one keeps it. The log-in's WOKE line now names the cause: "the machine slept with it unlocked: its Lock before the sleep failed", or "the machine slept, and no word came before it". Test that failed first: `a_late_wake_after_the_user_unlocked_locks_nothing`. (The fourth round's equivalent mutant, clearing at unlock, now matters and is killed.)
 
+### Bugs found by sixth review (the coordinator's, 2026-12-26)
+
+It found no real bug. DAMAGED cannot come from a wrong password or a flaky disk (that is STORAGE), only FORGED and DAMAGED set a ring aside and only after the list is written, the stir's modes are bounded, and `lock_missed` is right. A last small round, so that MaK-WSL's test does not flake and nothing comes back:
+
+26. **suspend-test typed into the terminal's restart.** After the wake init starts the display and the terminal again for the screen, and keys typed before the terminal's new window is up are lost (`ptime`). k125-lock-1's display start, with its round trips to the log-in, may widen that window. Boots 2-4 now wait for init's `the display and the terminal start again on it`, then `[term] console`, then one second (a new `pause` key in qemu-boot.sh). The checks for the shell's `suspend: slept N s, and back` no longer need the end of the line: init's line can land right after it.
+27. **A second set-aside removed the first.** `Disk::retire` deleted an existing `NUMBER.retired` before the rename, so a ring set aside earlier was lost at the next. The earlier ones are now kept: each moves one place older (`.retired.1` to `.retired.3`), and only when all four names are taken is the oldest removed, logged (`[keyd] user N's oldest set-aside ring removed ...`). The plan is `keyring::retire_plan` (`RETIRED_KEEP` = 4), and the moves go oldest first, so none renames over another. Test that failed first: `a_set_aside_keeps_the_ones_before_it`.
+28. **A damaged ring that could not be set aside** now tells the administrator to run `passwd NAME` again.
+29. **keyd's State saying "unlocked" after a failed unlock** (`RingLock::known(Some(true))`) now clears `lock_missed`, as a successful unlock does. Test: in `a_late_wake_after_the_user_unlocked_locks_nothing`.
+30. **The late stir's comment and log.** `LATE_STIR_TRIES` is "tens of milliseconds on hardware, longer under emulation". The pool's WARNING says only what happened: the lock stayed taken, a CPU did not come back, and the new samples went to the pool, stirred in at the next request.
+
 ## Tests
 
 Host:
@@ -351,6 +361,27 @@ Boots, one at a time through the boot slots:
 - hibernate-user64-test's resume logs `random numbers stirred again (0 from the CPU)`: the lock was free while the CPUs were parked. In users64-test, `passwd bob` with bob logged out sets his ring aside as before (FORGED).
 - Not booted: a damaged ring at `passwd`, the late WOKE after an unlock, and both late-stir paths. All are host-tested or should be unreachable.
 
+After the sixth review's fixes (2026-12-26):
+
+| Command | Result |
+|---|---|
+| `cd keyring && cargo test --release` | 49 passed: `a_set_aside_keeps_the_ones_before_it` |
+| `cd gui && cargo test --release --lib` | 329 passed: `a_late_wake_after_the_user_unlocked_locks_nothing` now covers `known(Some(true))` |
+
+Hand mutants (`kl-mutants7.py`): **5 of 5 failed a test**:
+- the oldest dropped before every name is taken;
+- nothing moved, so the earlier ring is renamed over;
+- the moves newest first, so one overwrites the next;
+- the oldest moved past the bound;
+- `known(Some(true))` keeping a missed Lock.
+
+Boots, one at a time through the boot slots, all **passed**:
+- `make suspend64-test` three times in a row. No step reported "never saw": boots 2-4 waited for the terminal's restart each time.
+- `make users64-test`: one set-aside, its line as before.
+- `make quickboot64-test`.
+
+Not booted: a second set-aside (no boot test retires a user's ring twice), and the damaged ring's messages.
+
 ## Not done
 
 - **CheckAsk's password field is not marked `secret`.** Not done: needs k218-wifi-2 (8ca49e375 brings tools/idl's `secret` marker; this base has none).
@@ -406,6 +437,10 @@ Reviewed a fourth time after the third review's fixes and salt2, the whole new d
 - **power:** no send waits. Kept events go out in order, and a gone peer is dropped. `wait_for_holders` no longer ends its round early on a short deadline (`Ok(None)` continues).
 - **Kernel:** the reseed takes the generator's lock only with `try_lock` (a parked CPU may have held it at the snapshot), otherwise it goes through the lock-free pool. (The fourth review replaced the pool path: bug 18.)
 - **Others' files:** devices/src/hibernate.rs and suspend_hold.rs, hibernate.rs and power.rs are MaK-WSL's K245 and suspend files. The salt2 format is MaK-WSL's design (mail 609), and the reorder from the second round is reverted.
+
+Reviewed a seventh time after the sixth review's fixes, the whole new diff as a reviewer before committing:
+- **Retire:** a name keyd cannot check is taken as there, and the retire fails (STORAGE) before anything moves. The moves go oldest first. A cut between moves leaves a gap, never a loss, and the next plan stops at the gap. Only the fourth is ever removed.
+- **Tests:** the new waits come after `!system_wakeup`, so `next~~` looks only at what the wake printed. `pause` is a new token, so no other test changes.
 
 Reviewed a sixth time after the fifth review's fixes, the whole new diff as a reviewer before committing:
 - **passwd:** only FORGED and DAMAGED retire a logged-out ring, and only after the list is written. REFUSED, STORAGE, any other status and no answer are NotTried, each said with its reason.

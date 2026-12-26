@@ -249,26 +249,48 @@ impl Storage for Disk {
 }
 
 impl Disk {
-    /// A user's ring's directory set aside as `NUMBER.retired` (users-4):
-    /// an older one removed first (its files, then it). Ok(false) if the
-    /// user has no ring.
+    /// Whether the directory `path` is there.
+    fn there(&mut self, path: &str) -> Result<bool, Error> {
+        match self.0.list(path, |_, _, _| ()) {
+            Ok(_) => Ok(true),
+            Err(FileError::Refused(Status::NotFound)) => Ok(false),
+            Err(_) => Err(Error::Storage),
+        }
+    }
+
+    /// A user's ring's directory set aside as `NUMBER.retired` (users-4).
+    /// The ones set aside before are kept (keyd-lock-1's sixth review),
+    /// each moved one place older (`.retired.1` to `.retired.3`); only
+    /// the oldest of `keyring::RETIRED_KEEP` is removed (its files, then
+    /// it), and said. Ok(false) if the user has no ring.
     fn retire(&mut self, number: u32) -> Result<bool, Error> {
         let directory = keyring::user_directory(number);
-        let retired = alloc::format!("{directory}.retired");
-        let mut there = false;
-        match self.0.list(&directory, |_, _, _| ()) {
-            Ok(_) => there = true,
-            Err(FileError::Refused(Status::NotFound)) => {}
-            Err(_) => return Err(Error::Storage),
-        }
-        if !there {
+        if !self.there(&directory)? {
             return Ok(false);
         }
-        let old = Storage::list(self, &retired)?;
-        for name in old {
-            Storage::remove(self, &alloc::format!("{retired}/{name}"))?;
+        let mut failed = false;
+        let plan = keyring::retire_plan(number, &mut |name| match self.there(name) {
+            Ok(there) => there,
+            // Taken as there: never renamed over.
+            Err(_) => {
+                failed = true;
+                true
+            }
+        });
+        if failed {
+            return Err(Error::Storage);
         }
-        Storage::remove(self, &retired)?;
+        if let Some(oldest) = plan.drop {
+            for name in Storage::list(self, &oldest)? {
+                Storage::remove(self, &alloc::format!("{oldest}/{name}"))?;
+            }
+            Storage::remove(self, &oldest)?;
+            println!("[keyd] user {number}'s oldest set-aside ring removed (/{oldest}): {} are kept", keyring::RETIRED_KEEP);
+        }
+        for (from, to) in plan.moves {
+            self.0.rename(&from, &to).map_err(|_| Error::Storage)?;
+        }
+        let retired = keyring::retired_names(number).swap_remove(0);
         self.0.rename(&directory, &retired).map_err(|_| Error::Storage)?;
         Ok(true)
     }
