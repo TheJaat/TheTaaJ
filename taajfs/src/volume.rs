@@ -11814,12 +11814,12 @@ mod tests {
         let medium = |g: &Volume<Guard<MemDevice>>| {
             let mut now = [[0u8; WATCHED_BYTES]; 2];
             for (slot, first) in now.iter_mut().enumerate() {
-                first.copy_from_slice(&g.device.device.blocks[slot][..WATCHED_BYTES]);
+                first.copy_from_slice(&g.device().device.blocks[slot][..WATCHED_BYTES]);
             }
             now
         };
         assert!(watched.still(&medium(&g)), "its own commits were taken for someone else's");
-        let mut again = Volume::mount(MemDevice { blocks: g.device.device.blocks.clone(), writes_left: None }).unwrap();
+        let mut again = Volume::mount(MemDevice { blocks: g.device().device.blocks.clone(), writes_left: None }).unwrap();
         assert_eq!(read(&mut again, "old"), b"kept too");
         assert_eq!(read(&mut again, "f7"), pattern(3 * BLOCK_SIZE + 7, 7));
         assert!(again.lookup("f3").is_err());
@@ -11841,11 +11841,11 @@ mod tests {
         let mut other = fresh();
         other.put("theirs", b"installed").unwrap();
         let theirs = other.device.blocks.clone();
-        g.device.device.blocks[..theirs.len()].copy_from_slice(&theirs);
-        let installed = g.device.device.blocks.clone();
+        g.device_mut().device.blocks[..theirs.len()].copy_from_slice(&theirs);
+        let installed = g.device().device.blocks.clone();
         assert!(g.put("after", b"lost").is_err(), "a commit landed on the volume put there since");
         assert!(g.write_at("mine", 0, b"x").is_err());
-        assert!(g.device.device.blocks == installed, "the other volume was written");
+        assert!(g.device().device.blocks == installed, "the other volume was written");
 
         // Only the superblocks another's (its first commit, say): this
         // side's blocks still read, so its commit gets to the disk - and
@@ -11854,15 +11854,15 @@ mod tests {
         let (guard, watched) = Guard::new(device).unwrap();
         let mut g = Volume::mount(guard).unwrap();
         g.put("mine", b"before").unwrap();
-        g.device.device.blocks[0] = theirs[0];
-        g.device.device.blocks[1] = theirs[1];
-        let then = g.device.device.blocks.clone();
+        g.device_mut().device.blocks[0] = theirs[0];
+        g.device_mut().device.blocks[1] = theirs[1];
+        let then = g.device().device.blocks.clone();
         assert!(g.put("after", b"lost").is_err());
         assert!(watched.replaced());
         // Refused at the commit's first write: not a block of it landed.
-        assert!(g.device.device.blocks == then, "the commit wrote blocks before it was refused");
+        assert!(g.device().device.blocks == then, "the commit wrote blocks before it was refused");
         assert!(g.put("again", b"lost").is_err());
-        assert!(g.device.device.blocks == then);
+        assert!(g.device().device.blocks == then);
     }
 
     /// Mounted, then a commit begun, then the disk taken by another
