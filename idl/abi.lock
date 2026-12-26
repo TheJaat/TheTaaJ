@@ -877,3 +877,4 @@ window 1 Scale reply kind:u8 scale:u8
 window 1 Dropped reply kind:u8 writable:u8 name:text &file
 display 1 Scale 32 output:u8 scale:u8
 gpu 1 Outputs reply kind:u8 outputs:bytes
+gpu 1 Shade reply mark:u32 place:u32 size:u32 colour:u32

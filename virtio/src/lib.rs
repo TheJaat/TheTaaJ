@@ -36,6 +36,9 @@ pub mod virgl;
 // The screen composed on the host's GPU (K229, k229-compose-1): a program's
 // shared resource drawn into the screen's in the driver's own context.
 pub mod compose;
+// What is drawn over a window composed on the GPU, on the GPU: shadows
+// and the grip as blended rectangles (K229, k229-blend-1).
+pub mod blend;
 
 /// Vendor id of every virtio PCI device; and the transitional device
 /// ids, 0x1000 + the device type.

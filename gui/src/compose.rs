@@ -17,6 +17,14 @@
 //! (its lines lie over the content; left out, the corner would show the
 //! window's stale memory). Drawing those on the GPU, with translucency,
 //! is k229-blend-1's.
+//!
+//! k229-blend-1 draws them: `shades` cuts what lies over a piece the GPU
+//! draws - the window's own grip, then the shadows of the windows above
+//! it, in the order the CPU draws them - into rectangles of one
+//! premultiplied colour each, which the GPU's driver lays over the
+//! blitted picture with blending (virtio::blend). `shadow_alpha` is the
+//! one place a shadow's shape is worked out, for the CPU's `draw_shadow`
+//! (display.rs) and the GPU's shades alike.
 
 use alloc::vec::Vec;
 use gfx::Rect;
@@ -107,6 +115,130 @@ pub fn release(held: &Held, presented: Option<u32>, now: u64) -> bool {
     presented.is_some_and(|p| p == held.serial || p.wrapping_sub(held.serial) < 1 << 31) || now >= held.since.saturating_add(HELD_TICKS)
 }
 
+/// How dark a shadow is where it is darkest, of 255 (K231): a hint of
+/// depth on dark and light themes alike, never hiding what is under it.
+pub const SHADOW_DARKEST: u32 = 96;
+/// How far the shadow's core sits right of and below the frame; it then
+/// fades over the rest of `desktop::SHADOW` - light from above left, as
+/// the title bar's highlight and the buttons' edges already assume.
+pub const SHADOW_OFFSET: i32 = 3;
+
+/// The two bands a frame's shadow lies in, no pixel in both: right of
+/// the frame (the corner too), and under it.
+pub fn shadow_bands(frame: Rect) -> [Rect; 2] {
+    let s = crate::desktop::SHADOW;
+    let (right, bottom) = (frame.x + frame.width as i32, frame.y + frame.height as i32);
+    [Rect::new(right, frame.y, s, frame.height + s), Rect::new(frame.x, bottom, frame.width, s)]
+}
+
+/// How dark `frame`'s shadow is at (x, y), of 255 (K231; moved here from
+/// display.rs by k229-blend-1): the frame's shape moved right and down
+/// by `SHADOW_OFFSET`, its edge fading to nothing at `SHADOW` from the
+/// frame - only in its bands, outside the frame. A mix towards black by
+/// the square of the distance from the core (no square root: the fade
+/// is a little faster than a blur's, and as smooth to the eye). 0
+/// outside the bands.
+pub fn shadow_alpha(frame: Rect, x: i32, y: i32) -> u8 {
+    if !shadow_bands(frame).iter().any(|band| band.contains(x, y)) {
+        return 0;
+    }
+    let fade = crate::desktop::SHADOW as i32 - SHADOW_OFFSET;
+    let (right, bottom) = (frame.x + frame.width as i32, frame.y + frame.height as i32);
+    let (core_x, core_y) = (frame.x + SHADOW_OFFSET, frame.y + SHADOW_OFFSET);
+    let away = |at: i32, start: i32, end: i32| if at < start { start - at } else if at >= end { at - end + 1 } else { 0 };
+    let (ax, ay) = (away(x, core_x, right + SHADOW_OFFSET), away(y, core_y, bottom + SHADOW_OFFSET));
+    let d2 = ax * ax + ay * ay;
+    if d2 >= fade * fade {
+        return 0;
+    }
+    (SHADOW_DARKEST * (fade * fade - d2) as u32 / (fade * fade) as u32) as u8
+}
+
+/// A rectangle of one colour laid over a piece the GPU draws
+/// (k229-blend-1): `colour` premultiplied, 0xAARRGGBB - a shadow black
+/// with its alpha (`alpha << 24`), a grip's line opaque.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Shade {
+    pub rect: Rect,
+    pub colour: u32,
+}
+
+/// What lies over a window's content, drawn after it (k229-blend-1): its
+/// own grip - the 12x12 square and each pixel's colour (`grip`, None
+/// where it draws nothing; an XRGB pixel, made opaque) - and the frames
+/// of the windows
+/// above it whose shadows fall on it, bottom to top.
+pub struct Over<'a> {
+    pub grip: Option<(Rect, &'a dyn Fn(i32, i32) -> Option<u32>)>,
+    pub shadows: &'a [Rect],
+}
+
+/// The pixels of `area` for which `colour` is not 0, as rectangles of
+/// one colour each: equal runs along a row, each run joined to the one
+/// right above it if that has the same columns and colour. Disjoint;
+/// together exactly those pixels.
+fn runs(area: Rect, colour: impl Fn(i32, i32) -> u32, out: &mut Vec<Shade>) {
+    // The shades the last row ended, still open to grow downwards: their
+    // places in `out` (each ends at the row before this one, so a run
+    // that matches one's columns and colour lies right under it).
+    let mut open: Vec<usize> = Vec::new();
+    let mut now: Vec<usize> = Vec::new();
+    for y in area.y..area.y + area.height as i32 {
+        now.clear();
+        let mut x = area.x;
+        let right = area.x + area.width as i32;
+        while x < right {
+            let c = colour(x, y);
+            let start = x;
+            x += 1;
+            while x < right && colour(x, y) == c {
+                x += 1;
+            }
+            if c == 0 {
+                continue;
+            }
+            let run = Rect::new(start, y, (x - start) as u32, 1);
+            let above = open.iter().copied().find(|&n| {
+                let had = out[n].rect;
+                had.x == run.x && had.width == run.width && out[n].colour == c
+            });
+            match above {
+                Some(n) => {
+                    out[n].rect.height += 1;
+                    now.push(n);
+                }
+                None => {
+                    now.push(out.len());
+                    out.push(Shade { rect: run, colour: c });
+                }
+            }
+        }
+        core::mem::swap(&mut open, &mut now);
+    }
+}
+
+/// What to lay over `piece` - part of a window's content the GPU draws -
+/// so that it looks as the CPU composes it: the window's grip, then each
+/// shadow over it, in that order (the CPU draws the grip with the
+/// window, the shadows of the windows above after it), each cut to the
+/// piece. Appended to `out`.
+pub fn shades(piece: Rect, over: &Over, out: &mut Vec<Shade>) {
+    if let Some((grip, colour)) = over.grip {
+        let part = grip.clip(&piece);
+        if !part.is_empty() {
+            runs(part, |x, y| colour(x - grip.x, y - grip.y).map_or(0, |c| 0xFF00_0000 | (c & 0x00FF_FFFF)), out);
+        }
+    }
+    for &frame in over.shadows {
+        for band in shadow_bands(frame) {
+            let part = band.clip(&piece);
+            if !part.is_empty() {
+                runs(part, |x, y| u32::from(shadow_alpha(frame, x, y)) << 24, out);
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -172,5 +304,119 @@ mod tests {
         let wrap = Held { serial: u32::MAX, ..held };
         assert!(release(&wrap, Some(0), 100) && !release(&wrap, Some(u32::MAX - 1), 100));
         const _: () = assert!(HELD_TICKS * 1_000_000_000 / crate::frames::TICKS_PER_SECOND < crate::frames::GIVE_UP_NS);
+    }
+
+    /// The CPU's picture: `under` with the grip drawn on it, then each
+    /// shadow mixed in (display.rs's order) - against the same with the
+    /// shades laid over by the GPU's blend, colour + under * (1 - alpha).
+    fn both_ways(piece: Rect, over: &Over) -> (Vec<u32>, Vec<u32>, usize) {
+        let under = |x: i32, y: i32| (((x * 7 + y * 13) & 0xFF) as u32) << 16 | (((x * 3) & 0xFF) as u32) << 8 | ((y * 5) & 0xFF) as u32;
+        let format = gfx::Format::XRGB8888;
+        let mut cpu = Vec::new();
+        for y in piece.y..piece.y + piece.height as i32 {
+            for x in piece.x..piece.x + piece.width as i32 {
+                let mut p = under(x, y);
+                if let Some((grip, colour)) = over.grip {
+                    if grip.contains(x, y) {
+                        if let Some(c) = colour(x - grip.x, y - grip.y) {
+                            p = c;
+                        }
+                    }
+                }
+                for &frame in over.shadows {
+                    p = format.mix(p, 0, shadow_alpha(frame, x, y));
+                }
+                cpu.push(p);
+            }
+        }
+        let mut list = Vec::new();
+        shades(piece, over, &mut list);
+        let mut gpu = Vec::new();
+        for y in piece.y..piece.y + piece.height as i32 {
+            for x in piece.x..piece.x + piece.width as i32 {
+                let mut p = under(x, y);
+                for s in list.iter().filter(|s| s.rect.contains(x, y)) {
+                    let a = s.colour >> 24;
+                    let channel = |shift: u32| {
+                        let (c, u) = ((s.colour >> shift) & 0xFF, (p >> shift) & 0xFF);
+                        (c + (u * (255 - a) + 127) / 255).min(255) << shift
+                    };
+                    p = channel(16) | channel(8) | channel(0);
+                }
+                gpu.push(p);
+            }
+        }
+        // Every shade inside the piece; within one layer, none overlap.
+        assert!(list.iter().all(|s| s.rect.clip(&piece) == s.rect), "a shade outside its piece");
+        (cpu, gpu, list.len())
+    }
+
+    /// The grip's lines (toolkit's draw_grip), one of them black - a
+    /// colour of 0 is still a line.
+    fn grip_colour(x: i32, y: i32) -> Option<u32> {
+        match x + y - 12 {
+            9 | 5 | 1 => Some(0x00808080),
+            8 | 4 | 0 => Some(0),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn shades_look_as_the_cpu_draws() {
+        let grip = Rect::new(628, 468, 12, 12);
+        let colour: &dyn Fn(i32, i32) -> Option<u32> = &grip_colour;
+        // A window's content 640x480 at (0, 0); windows above it whose
+        // shadows fall on it - one ending inside it (right and bottom
+        // edges), one whose corner does, one over the grip, two that
+        // overlap (darker together, as the CPU mixes twice).
+        let shadows = [Rect::new(-50, -40, 300, 200), Rect::new(500, 300, 100, 100), Rect::new(600, 440, 30, 30), Rect::new(100, 100, 60, 60), Rect::new(105, 104, 60, 60)];
+        let over = Over { grip: Some((grip, colour)), shadows: &shadows };
+        for piece in [Rect::new(0, 0, 640, 480), Rect::new(240, 150, 30, 30), Rect::new(630, 470, 10, 10), Rect::new(0, 0, 1, 1), Rect::new(0, 240, 640, 1)] {
+            let (cpu, gpu, count) = both_ways(piece, &over);
+            assert_eq!(cpu, gpu, "{piece:?}");
+            assert!(count <= 512, "{piece:?}: {count} shades");
+        }
+        // How many for the whole: a few dozen a shadow, the grip's lines.
+        let (_, _, count) = both_ways(Rect::new(0, 0, 640, 480), &over);
+        assert!(count < 300, "{count}");
+        // Nothing over it: nothing.
+        let mut list = Vec::new();
+        shades(Rect::new(0, 0, 640, 480), &Over { grip: None, shadows: &[] }, &mut list);
+        assert!(list.is_empty());
+        // A shadow wholly elsewhere: nothing.
+        shades(Rect::new(0, 0, 640, 480), &Over { grip: None, shadows: &[Rect::new(700, 0, 50, 50)] }, &mut list);
+        assert!(list.is_empty());
+    }
+
+    #[test]
+    fn one_shadow_is_few_shades() {
+        // The usual case: one window's right edge over a GPU window. Its
+        // band down the content is one shade a column of equal alpha.
+        let mut list = Vec::new();
+        let frame = Rect::new(0, 100, 640, 200);
+        shades(Rect::new(0, 0, 1280, 800), &Over { grip: None, shadows: &[frame] }, &mut list);
+        assert!(list.len() < 64, "{}", list.len());
+        // Exactly the shadow's pixels, each once.
+        for y in 90..320 {
+            for x in 620..660 {
+                let alpha = shadow_alpha(frame, x, y);
+                let hits: Vec<_> = list.iter().filter(|s| s.rect.contains(x, y)).collect();
+                assert_eq!(hits.len(), usize::from(alpha != 0), "({x}, {y})");
+                if let Some(s) = hits.first() {
+                    assert_eq!(s.colour, u32::from(alpha) << 24);
+                }
+            }
+        }
+        // The shape, pinned (virgl64-test's glspin-check.py shadow looks
+        // for exactly these on the screen): along a row beside the
+        // frame, three at the darkest, then the fade.
+        let row: Vec<u8> = (640..648).map(|x| shadow_alpha(frame, x, 200)).collect();
+        assert_eq!(row, [96, 96, 96, 92, 80, 61, 34, 0]);
+        // The shape: darkest at the core, nothing at the frame's own
+        // pixels, fading out by SHADOW.
+        assert_eq!(shadow_alpha(frame, 640, 200), SHADOW_DARKEST as u8);
+        assert_eq!(shadow_alpha(frame, 639, 200), 0, "under the frame: none");
+        assert_eq!(shadow_alpha(frame, 640 + crate::desktop::SHADOW as i32 - 1, 200), 0);
+        assert!(shadow_alpha(frame, 644, 200) < shadow_alpha(frame, 643, 200));
     }
 }

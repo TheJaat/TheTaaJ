@@ -33,6 +33,21 @@
 #                  again: the screen's picture taken, and compared with
 #                  softpipe's (glspin-check.py compare: the edge rule of
 #                  virgl-1's bug 7, and no magenta)
+#   (k229-blend-1, what lies over a GPU window drawn on the GPU)
+#   the same window, the pointer moved over it: the screen taken -
+#                  the cursor plane draws the arrow, the window stays
+#                  the GPU's (compared again, no magenta)
+#   source /blend.taaj
+#                  the same window again (in the background), a
+#                  headless softpipe run of about a second, and a small
+#                  softpipe glspin (240x160) opened over the first: its shadow falls on the GPU
+#                  window, and must be on the screen as the CPU draws
+#                  one (glspin-check.py shadow); no magenta
+#   glspin --frames 100000, then Ctrl+Alt+L
+#                  a GPU window drawing frames, and the system's own
+#                  screen (the lock's) put up over it: not one pixel of
+#                  glspin may be on the screen (glspin-check.py
+#                  covered), twice; Escape twice, the window closed
 #   GALLIUM_DRIVER=softpipe glspin --frames 200, then
 #   TAAJ_GLWINDOW_READBACK=1 glspin --frames 200, then
 #   glspin --frames 200
@@ -72,13 +87,31 @@ if [ "${GLSPIN:-}" = yes ]; then
     # monitor's screendump: QEMU has no surface for screendump once the
     # scanout is a GL texture (vnc-grab.py says why). `grabber` below
     # takes each once its line is in the log, twice (the frame may
-    # follow its line by a tick), during the pause that a held Shift
-    # gives (harmless to glspin and the display).
+    # follow its line by a tick), during the pause that a held key
+    # gives. The key is Stop (a media key: the keyboard's decoder drops
+    # it, `input::Decoder::feed`), not Shift (k229-blend-1, Bugs 4):
+    # QEMU's sendkey queues the key's up AND a wait as long as the hold
+    # after it, so a second hold sent within twice the first's time is
+    # pressed late, while the next line is typed - a held Shift typed
+    # "source /BLEND>TAAJ". A late Stop types nothing.
     corner="!mouse_move,-120,-120 !mouse_move,-120,-120 !mouse_move,-120,-120 !mouse_move,-120,-120 !mouse_move,-120,-120"
     steps="$steps $(keys 'GALLIUM_DRIVER=softpipe glspin --still') ret next~~:[glspin],still:,g,goes,on $corner"
-    steps="$steps !sendkey,shift,5000 alt-f4 next~~:[glspin],closed"
+    steps="$steps !sendkey,audiostop,5000 alt-f4 next~~:[glspin],closed"
     steps="$steps $(keys 'glspin --still --mark-memory') ret next~~:[glspin],its,memory,marked"
-    steps="$steps !sendkey,shift,5000 alt-f4 next~~:[glspin],closed"
+    # k229-blend-1: then the pointer over the window (from the corner,
+    # into the window's middle), held still while the grabber takes the
+    # screen again (`grabber` times it from the line above), and back.
+    over="!mouse_move,100,100 !mouse_move,100,100 !mouse_move,100,100"
+    steps="$steps !sendkey,audiostop,5000 $over !sendkey,audiostop,4000 $corner alt-f4 next~~:[glspin],closed"
+    # A smaller window over a GPU one, both started by a script (the
+    # shell runs its lines with no window taking the keys between): its
+    # shadow over the GPU's picture. Then both closed, the top first.
+    steps="$steps $(keys 'source /blend.taaj') ret next~~:[glspin],window,240x160"
+    steps="$steps !sendkey,audiostop,5000 alt-f4 next~~:[glspin],closed alt-f4 next~~:[glspin],closed"
+    # The system's screen (Ctrl+Alt+L: no passphrase chosen, so it asks
+    # for one - the lock's screen) over a GPU window drawing frames.
+    steps="$steps $(keys 'glspin --frames 100000') ret next~~:[glspin],kept,on,the,GPU ctrl-alt-l next~~:choose,a,passphrase"
+    steps="$steps !sendkey,audiostop,5000 esc esc next~~:back,to,the,windows alt-f4 next~~:[glspin],closed"
     for how in 'GALLIUM_DRIVER=softpipe glspin --frames 200' 'TAAJ_GLWINDOW_READBACK=1 glspin --frames 200' 'glspin --frames 200'; do
         steps="$steps $(keys "$how") ret next~~:[glspin],200,frames alt-f4 next~~:[glspin],closed"
     done
@@ -87,22 +120,28 @@ fi
 # GL scanout back into the console's 2D surface, which VNC serves.
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 VNC=$LOG.vnc
-rm -f "$LOG" "$VNC" "$LOG".soft*.ppm "$LOG".gpu*.ppm
-grab() { # once a line matches PATTERN: the screen into OUT.ppm and OUTb.ppm
+rm -f "$LOG" "$VNC" "$LOG".soft*.ppm "$LOG".gpu*.ppm "$LOG".cursor*.ppm "$LOG".shadow*.ppm "$LOG".lock*.ppm
+grab() { # once a line matches PATTERN, AFTER seconds on (1.5): the screen into OUT.ppm and OUTb.ppm
     tries=0
     while ! grep -aq "$1" "$LOG" 2>/dev/null; do
         tries=$((tries + 1))
         [ $tries -lt 9000 ] || return
         sleep 0.1
     done
-    sleep 1.5
+    sleep "${3:-1.5}"
     python3 -I "$ROOT/tools/vnc-grab.py" "$VNC" "$2.ppm" > /dev/null
     sleep 0.5
     python3 -I "$ROOT/tools/vnc-grab.py" "$VNC" "$2b.ppm" > /dev/null
 }
 grabber=
 if [ "${GLSPIN:-}" = yes ]; then
-    ( grab '\[glspin\] still: g goes on' "$LOG.soft"; grab '\[glspin\] its memory marked' "$LOG.gpu" ) &
+    # The pointer's (k229-blend-1): the first Shift is held 5 s from
+    # the line, the moves, then the second 4 s - the two grabs above
+    # end about 2 s after the line, so 4 s more is in the second hold.
+    ( grab '\[glspin\] still: g goes on' "$LOG.soft"; grab '\[glspin\] its memory marked' "$LOG.gpu"
+      grab '\[glspin\] its memory marked' "$LOG.cursor" 4
+      grab '\[glspin\] window 240x160' "$LOG.shadow"
+      grab "the system's screen: choose a passphrase" "$LOG.lock" ) &
     grabber=$!
 fi
 env ${TAAJ_GPU_ENV:-} DISK="$DISK" SMP=2 KEYS="$steps" \
@@ -126,7 +165,7 @@ done
 if [ "${GLSPIN:-}" = yes ]; then
     grep -aE '\[glspin\] (error: )?FAIL' "$LOG" && fail "glspin failed" "$LOG"
     grep -aE '"glspin" (ended by signal|exited with code [1-9])' "$LOG" && fail "glspin did not end well" "$LOG"
-    [ "$(grep -ac '"glspin" exited with code 0' "$LOG")" = 7 ] || fail "glspin did not run seven times to the end" "$LOG"
+    [ "$(grep -ac '"glspin" exited with code 0' "$LOG")" = 11 ] || fail "glspin did not run eleven times to the end" "$LOG"
     grep -aq '\[glspin\] headless renderer: softpipe' "$LOG" \
         || fail "GALLIUM_DRIVER=softpipe did not give softpipe" "$LOG"
     grep -aq '\[glspin\] headless renderer: virgl' "$LOG" \
@@ -171,6 +210,35 @@ if [ "${GLSPIN:-}" = yes ]; then
         done
     done
     [ -n "$picked" ] || fail "the GPU-composed window against softpipe's: $(cat "$LOG.check")" "$LOG"
+    # k229-blend-1: the pointer over it changed nothing (the cursor
+    # plane: no arrow drawn into the screen, no memory shown).
+    grep -aq 'the arrow drawn into the screen' "$LOG" && fail "the display drew the arrow into the screen (no cursor plane)" "$LOG"
+    picked=
+    for soft in "$LOG.soft.ppm" "$LOG.softb.ppm"; do
+        for cursor in "$LOG.cursor.ppm" "$LOG.cursorb.ppm"; do
+            if [ -z "$picked" ] && python3 -I "$ROOT/ports/mesa/glspin-check.py" compare "$soft" "$cursor" 640x480 > "$LOG.check-cursor" 2>&1; then
+                picked=yes
+            fi
+        done
+    done
+    [ -n "$picked" ] || fail "the GPU window with the pointer over it: $(cat "$LOG.check-cursor")" "$LOG"
+    # A smaller window's shadow over it, drawn by the GPU as the CPU
+    # draws one; the GPU's pipeline for that made.
+    grep -aq "\[gpu\] 3D: the compositor's vertex buffer made" "$LOG" || fail "the driver made no vertex buffer for the shades" "$LOG"
+    grep -aE 'shades of a batch dropped|shades over GPU windows in one frame' "$LOG" && fail "shades were left out" "$LOG"
+    picked=
+    for shadow in "$LOG.shadow.ppm" "$LOG.shadowb.ppm"; do
+        if [ -z "$picked" ] && python3 -I "$ROOT/ports/mesa/glspin-check.py" shadow "$LOG.soft.ppm" "$shadow" > "$LOG.check-shadow" 2>&1; then
+            picked=yes
+        fi
+    done
+    [ -n "$picked" ] || fail "the shadow over the GPU window: $(cat "$LOG.check-shadow")" "$LOG"
+    # The system's screen over a GPU window drawing frames: both
+    # pictures, every pixel.
+    for lock in "$LOG.lock.ppm" "$LOG.lockb.ppm"; do
+        python3 -I "$ROOT/ports/mesa/glspin-check.py" covered "$lock" > "$LOG.check-lock" 2>&1 \
+            || fail "the system's screen over a GPU window: $(cat "$LOG.check-lock")" "$LOG"
+    done
     # Three runs of 200 frames in a window: softpipe, virgl copied back,
     # virgl kept on the GPU - each said so.
     for how in 'drawn on the CPU \(softpipe\)' 'virgl, copied back' 'virgl, kept on the GPU'; do
@@ -188,6 +256,9 @@ if [ "${GLSPIN:-}" = yes ]; then
     grep -aoE '\[glspin\] (headless|compared).*' "$LOG" | sed 's/^/    /'
     echo "  The screen composed on the GPU (k229-compose-1):"
     sed 's/^/    /' "$LOG.check"
+    echo "  Over the GPU window, on the GPU (k229-blend-1):"
+    sed 's/^/    the pointer over it: /' "$LOG.check-cursor"
+    sed 's/^/    /' "$LOG.check-shadow" "$LOG.check-lock"
     grep -aoE '\[glspin\] 200 frames.*' "$LOG" | sed 's/^/    /'
     grep -aoE '\[gpu\] 3D: while window .*' "$LOG" | sed 's/^/    /'
 fi

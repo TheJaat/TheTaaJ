@@ -341,7 +341,7 @@ impl Unbind {
     }
 }
 
-/// Display to driver (k229-compose-1), two records: window `window`'s pixels from (src_x, src_y), `size`'s low 16 bits wide and high 16 bits tall, drawn at (x, y) of the screen's resource, each a `scale` x `scale` square (1 to 8) - a virgl BLIT in the compositor's context, after the batch's copies and before its flushes, cut to the shared resource and to the screen. mark is 0xFFFFFFF8. For a window with no share bound, nothing.
+/// Display to driver (k229-compose-1), two records: window `window`'s pixels from (src_x, src_y), `size`'s low 16 bits wide and high 16 bits tall, drawn at (x, y) of the screen's resource, each a `scale` x `scale` square (1 to 9: a monitor's scale times the magnifier's, k229-blend-1) - a virgl BLIT in the compositor's context, after the batch's copies and before its flushes, cut to the shared resource and to the screen. mark is 0xFFFFFFF8. For a window with no share bound, nothing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Blit {
     pub mark: u32,
@@ -449,6 +449,39 @@ impl Present {
         let unused = get_u32(message, &mut at)?;
         let unused2 = get_u32(message, &mut at)?;
         (at == message.len()).then_some(Present { mark, serial, unused, unused2 })
+    }
+}
+
+/// Display to driver (k229-blend-1): lay one premultiplied colour `colour` (0xAARRGGBB: its red, green and blue already times its alpha - a shadow black with its alpha, a grip's line opaque) over the rectangle at (`place`'s low 16 bits, high 16 bits) of the screen's resource, `size` as Blit's: the screen's pixel becomes colour + pixel * (1 - alpha). Drawn in the compositor's context after every Blit of the batch - the shadows of windows above a GPU window and its grip, over its blitted picture - cut to the screen. At most 512 a batch. mark is 0xFFFFFFF5.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Shade {
+    pub mark: u32,
+    pub place: u32,
+    pub size: u32,
+    pub colour: u32,
+}
+
+impl Shade {
+    pub const HANDLES: usize = 0;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u32(out, &mut at, self.mark)?;
+        put_u32(out, &mut at, self.place)?;
+        put_u32(out, &mut at, self.size)?;
+        put_u32(out, &mut at, self.colour)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &[u8]) -> Option<Self> {
+        let mut at = 0;
+        let mark = get_u32(message, &mut at)?;
+        let place = get_u32(message, &mut at)?;
+        let size = get_u32(message, &mut at)?;
+        let colour = get_u32(message, &mut at)?;
+        (at == message.len()).then_some(Shade { mark, place, size, colour })
     }
 }
 
@@ -650,6 +683,10 @@ mod written_tests {
         let n = sent.encode(&mut out).unwrap();
         assert_eq!(Present::decode(&out[..n]), Some(sent));
         assert_eq!(Present::decode(&out[..n + 1]), None);
+        let sent = Shade { mark: 0x1234_5678, place: 0x1234_5678, size: 0x1234_5678, colour: 0x1234_5678 };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(Shade::decode(&out[..n]), Some(sent));
+        assert_eq!(Shade::decode(&out[..n + 1]), None);
         let sent = Bound { kind: 0x1234_5678, window: 0x1234_5678, status: 0x1234_5678, size: 0x1234_5678 };
         let n = sent.encode(&mut out).unwrap();
         assert_eq!(Bound::decode(&out[..n]), Some(sent));

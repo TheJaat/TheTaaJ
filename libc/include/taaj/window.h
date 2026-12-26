@@ -156,9 +156,9 @@ enum taaj_window_kind {
     TAAJ_WINDOW_CUT,      /* Ctrl+Shift+X: as COPY, and the program takes what it offered out of its text */
     TAAJ_WINDOW_PASTE,    /* u.paste.length: Ctrl+Shift+V (or text dropped on the window) - read it
                            * with taaj_window_clipboard_read */
-    /* After the clipboard's three (13-15, clipboard-libc-1, whose numbers
-     * gui's libc backend writes out): k229-compose-1's, 16. */
-    TAAJ_WINDOW_BUFFERED, /* u.on: taaj_window_buffer's answer, or the GPU's pixels gone (TAAJ_WINDOW_ON_GPU...) */
+    /* 13-15 are the clipboard's (clipboard-libc-1: COPY, CUT, PASTE); k229-blend-1
+     * moved BUFFERED from 13, where it clashed with them. */
+    TAAJ_WINDOW_BUFFERED = 16, /* u.on: taaj_window_buffer's answer, or the GPU's pixels gone (TAAJ_WINDOW_ON_GPU...) */
 };
 
 /* u.on of TAAJ_WINDOW_BUFFERED (k229-compose-1). */
