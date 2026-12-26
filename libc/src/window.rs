@@ -632,26 +632,46 @@ pub unsafe extern "C" fn taaj_window_event(window: *mut CWindow, event: *mut Win
                 // The file, when picked, is the window's (taaj::window's
                 // receive), until taaj_window_chosen_fd or the next
                 // answer; the name is kept here with it.
-                Event::Chosen { status, name } => {
-                    let save = window.choice.answered(status as u8);
-                    let mut length = 0;
-                    window.picked = None;
-                    // A file kept by an EMFILE goes as taaj::window's own
-                    // does: the next answer closes a pick not taken.
-                    window.file = None;
-                    window.taken = false;
-                    if status == gui::chooser::Status::Picked {
-                        // A plain name, at most NAME_MAX: the protocol's
-                        // decode checked it.
-                        let bytes = name.as_bytes();
-                        length = bytes.len().min(CHOOSER_NAME_BYTES);
-                        let mut kept = [0u8; CHOOSER_NAME_BYTES];
-                        kept[..length].copy_from_slice(&bytes[..length]);
-                        window.picked = Some((save, kept, length));
+                Event::Chosen { status, name } => match window.choice.answered(status as u8) {
+                    // While a picked save is written, an answer is none of
+                    // its (a display started again, a second answer): the
+                    // save's pick, its kept file and whether it was taken
+                    // stay, so a done(kept) after still keeps what was
+                    // written (the final review). The answer's own file,
+                    // if any, is closed: never handed out. taaj::window's
+                    // receive has already closed a save's file not taken
+                    // yet (any answer replaces the one waiting): then the
+                    // save has no file to give - its pick goes, and a
+                    // done(kept) is refused (nothing was written to it).
+                    None => {
+                        if window.picked.is_some() && window.file.is_none() {
+                            window.picked = None;
+                        }
+                        if let Some(handle) = window.window.chosen() {
+                            let _ = taaj::close(handle);
+                        }
+                        kind::OTHER
                     }
-                    u.chosen = Chosen { status: status as u32, length: length as u32 };
-                    kind::CHOSEN
-                }
+                    Some(save) => {
+                        let mut length = 0;
+                        window.picked = None;
+                        // A file kept by an EMFILE goes as taaj::window's
+                        // own does: the next answer closes a pick not taken.
+                        window.file = None;
+                        window.taken = false;
+                        if status == gui::chooser::Status::Picked {
+                            // A plain name, at most NAME_MAX: the protocol's
+                            // decode checked it.
+                            let bytes = name.as_bytes();
+                            length = bytes.len().min(CHOOSER_NAME_BYTES);
+                            let mut kept = [0u8; CHOOSER_NAME_BYTES];
+                            kept[..length].copy_from_slice(&bytes[..length]);
+                            window.picked = Some((save, kept, length));
+                        }
+                        u.chosen = Chosen { status: status as u32, length: length as u32 };
+                        kind::CHOSEN
+                    }
+                },
                 _ => kind::OTHER,
             };
         };

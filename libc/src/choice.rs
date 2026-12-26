@@ -33,18 +33,23 @@ impl Choice {
         true
     }
 
-    /// A TAAJ_WINDOW_CHOSEN with `status`: whether its file (if picked)
-    /// is a save's - written - or an open's - read. An answer nothing
-    /// asked for (a display started again, say) is taken as an open's,
-    /// and leaves the choice as it was.
-    pub fn answered(&mut self, status: u8) -> bool {
+    /// A TAAJ_WINDOW_CHOSEN with `status`: Some(whether its file, if
+    /// picked, is a save's - written - or an open's - read), or None for
+    /// an answer that comes while a picked save is written (a display
+    /// started again, a second answer): not this save's, so it must
+    /// change nothing of it - the caller drops it, and a done(kept) after
+    /// still keeps what was written (the final review). One nothing
+    /// asked for when none is open is taken as an open's, as before.
+    /// Either way the choice is left as it was.
+    pub fn answered(&mut self, status: u8) -> Option<bool> {
         match *self {
             Choice::Asked { save } => {
                 *self = if save && status == PICKED { Choice::Saving } else { Choice::Idle };
-                save
+                Some(save)
             }
             // Not asked: never a save, so never a file to write.
-            Choice::Idle | Choice::Saving => false,
+            Choice::Idle => Some(false),
+            Choice::Saving => None,
         }
     }
 
@@ -74,7 +79,7 @@ mod tests {
         assert!(!choice.ask(false), "a second while the first is open");
         assert!(!choice.ask(true));
         assert!(!choice.done(), "nothing to be done before the answer");
-        assert!(!choice.answered(PICKED), "an open's file is read");
+        assert_eq!(choice.answered(PICKED), Some(false), "an open's file is read");
         assert_eq!(choice, Choice::Idle);
         assert!(!choice.done(), "an open has no done");
         assert!(choice.ask(false), "the next may be asked");
@@ -84,7 +89,7 @@ mod tests {
     fn a_picked_save_is_open_until_done() {
         let mut choice = Choice::Idle;
         assert!(choice.ask(true));
-        assert!(choice.answered(PICKED), "a save's file is written");
+        assert_eq!(choice.answered(PICKED), Some(true), "a save's file is written");
         assert_eq!(choice, Choice::Saving);
         assert!(!choice.ask(false), "busy until done, as the display is");
         assert!(!choice.ask(true));
@@ -99,7 +104,7 @@ mod tests {
         for status in [CANCELLED, FAILED, REFUSED] {
             let mut choice = Choice::Idle;
             assert!(choice.ask(true));
-            assert!(choice.answered(status), "still a save's answer ({status})");
+            assert_eq!(choice.answered(status), Some(true), "still a save's answer ({status})");
             assert_eq!(choice, Choice::Idle, "no done for a save not picked ({status})");
             assert!(!choice.done());
             assert!(choice.ask(false));
@@ -109,11 +114,16 @@ mod tests {
     #[test]
     fn an_answer_nothing_asked_for_changes_nothing() {
         let mut choice = Choice::Idle;
-        assert!(!choice.answered(PICKED), "not a save: never a file to write");
+        assert_eq!(choice.answered(PICKED), Some(false), "not a save: never a file to write");
         assert_eq!(choice, Choice::Idle);
-        let mut choice = Choice::Saving;
-        assert!(!choice.answered(PICKED), "a second answer: an open's at most");
-        assert_eq!(choice, Choice::Saving, "the save still waits for its done");
-        assert!(choice.done());
+        // While a picked save is written, an answer is none of its: None,
+        // whatever it says, so that the caller keeps the save's pick, its
+        // file and whether it was taken - a done(kept) after still keeps.
+        for status in [PICKED, CANCELLED, FAILED, REFUSED] {
+            let mut choice = Choice::Saving;
+            assert_eq!(choice.answered(status), None, "a second answer, while a save is written ({status})");
+            assert_eq!(choice, Choice::Saving, "the save still waits for its done");
+            assert!(choice.done());
+        }
     }
 }

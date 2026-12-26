@@ -383,12 +383,16 @@ impl Nodes {
         if matches!(request.op, protocol::CRASH | protocol::STALL | protocol::MKINDEX | protocol::RMINDEX) && self.get(id).is_some_and(|node| node.view.is_some()) {
             return Err(Status::NotPermitted);
         }
-        // Nor a channel that stands for one file: what a program is given
-        // to write a save or read an open (the file chooser), or a file
-        // opened anywhere, is not a way to stop or hold the service that
-        // every program waits on (k275-chooser-1, the third review). The
-        // tests send them on a directory's channel - the root's.
-        if matches!(request.op, protocol::CRASH | protocol::STALL) && self.get(id).is_some_and(|node| node.kind == Kind::File) {
+        // Nor any channel but the service's own root: not a file's - what
+        // a program is given to write a save or read an open (the file
+        // chooser) - nor a directory's opened from it, which every user
+        // session has (its `tmp` on the shared tmp service, a mount's
+        // channel): one program would stop or hold the service every
+        // program waits on, again and again (k275-chooser-1, the third and
+        // final reviews). The tests send them on the root's channel
+        // (survive, poisoned, the shell's `fs stall`, fscheck); the
+        // read-only root's is answered ReadOnly below, as it was.
+        if matches!(request.op, protocol::CRASH | protocol::STALL) && id != ROOT && id != ROOT_READ_ONLY {
             return Err(Status::NotPermitted);
         }
         let changes = matches!(request.op, protocol::REMOVE | protocol::RENAME | protocol::LINK);
@@ -2131,27 +2135,35 @@ mod tests {
         assert!(leaked_when_read >= 3, "READ, ATTRS and ATTR_READ give them on a channel that reads ({leaked_when_read})");
     }
 
-    /// k275-chooser-1, the third review: a channel that stands for one
-    /// file - a save's, written only; an open's, read only; one opened to
-    /// both - neither stops nor holds the service (CRASH, STALL). A
-    /// directory's channel that may change files still does: the tests'.
+    /// k275-chooser-1, the third and final reviews: only the service's
+    /// own root channel stops or holds it (CRASH, STALL). Not a file's -
+    /// a save's, written only; an open's, read only; one opened to both -
+    /// nor a directory's that may change files, as a user session's `tmp`
+    /// is (session.rs), nor one opened from that; the read-only root's
+    /// says ReadOnly, as fscheck expects.
     #[test]
-    fn no_file_s_channel_stops_or_holds_the_service() {
+    fn only_the_root_s_channel_stops_or_holds_the_service() {
         let mut store = disk();
         let mut nodes = Nodes::new(&mut store);
         assert_eq!(write(&mut nodes, &mut store, ROOT, "f", b"x"), Status::Ok);
-        assert_eq!(ask(&mut nodes, &mut store, ROOT, protocol::MKDIR, "d", 0, &[]).0, Status::Ok);
+        assert_eq!(ask(&mut nodes, &mut store, ROOT, protocol::MKDIR, "tmp", 0, &[]).0, Status::Ok);
+        let mut refused = Vec::new();
         for flags in [open::WRITE, open::READ, open::READ | open::WRITE, open::WRITE | open::CREATE] {
-            let id = open_node(&mut nodes, &mut store, ROOT, "f", flags).unwrap();
+            refused.push(open_node(&mut nodes, &mut store, ROOT, "f", flags).unwrap());
+        }
+        // A session's `tmp`: a directory opened to change files.
+        let tmp = open_node(&mut nodes, &mut store, ROOT, "tmp", open::DIRECTORY | open::READ | open::WRITE).unwrap();
+        refused.push(tmp);
+        refused.push(open_node(&mut nodes, &mut store, tmp, "", open::DIRECTORY | open::READ | open::WRITE).unwrap());
+        refused.push(open_node(&mut nodes, &mut store, ROOT, "", open::DIRECTORY | open::READ | open::WRITE).unwrap());
+        for id in refused {
             for op in [protocol::CRASH, protocol::STALL] {
-                assert_eq!(ask(&mut nodes, &mut store, id, op, "", 1, &[]).0, Status::NotPermitted, "op {op}, flags {flags}");
+                assert_eq!(ask(&mut nodes, &mut store, id, op, "", 1, &[]).0, Status::NotPermitted, "op {op}, node {id}");
             }
         }
-        let dir = open_node(&mut nodes, &mut store, ROOT, "d", open::DIRECTORY | open::READ | open::WRITE).unwrap();
-        for id in [ROOT, dir] {
-            for op in [protocol::CRASH, protocol::STALL] {
-                assert_eq!(ask(&mut nodes, &mut store, id, op, "", 1, &[]).0, Status::Ok, "op {op}, node {id}");
-            }
+        for op in [protocol::CRASH, protocol::STALL] {
+            assert_eq!(ask(&mut nodes, &mut store, ROOT_READ_ONLY, op, "", 1, &[]).0, Status::ReadOnly, "op {op}");
+            assert_eq!(ask(&mut nodes, &mut store, ROOT, op, "", 1, &[]).0, Status::Ok, "op {op}");
         }
     }
 
