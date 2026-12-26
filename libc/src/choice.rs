@@ -35,12 +35,14 @@ impl Choice {
 
     /// A TAAJ_WINDOW_CHOSEN with `status`: Some(whether its file, if
     /// picked, is a save's - written - or an open's - read), or None for
-    /// an answer that comes while a picked save is written (a display
+    /// a pick that comes while a picked save is written (a display
     /// started again, a second answer): not this save's, so it must
     /// change nothing of it - the caller drops it, and a done(kept) after
-    /// still keeps what was written (the final review). One nothing
-    /// asked for when none is open is taken as an open's, as before.
-    /// Either way the choice is left as it was.
+    /// still keeps what was written (the final review). Any other answer
+    /// then (failed, cancelled, refused) ends the save, as it always did
+    /// - the program is told, and a done after is refused (the last
+    /// check). One nothing asked for when none is open is taken as an
+    /// open's, the choice left as it was.
     pub fn answered(&mut self, status: u8) -> Option<bool> {
         match *self {
             Choice::Asked { save } => {
@@ -49,7 +51,11 @@ impl Choice {
             }
             // Not asked: never a save, so never a file to write.
             Choice::Idle => Some(false),
-            Choice::Saving => None,
+            Choice::Saving if status == PICKED => None,
+            Choice::Saving => {
+                *self = Choice::Idle;
+                Some(true)
+            }
         }
     }
 
@@ -116,14 +122,20 @@ mod tests {
         let mut choice = Choice::Idle;
         assert_eq!(choice.answered(PICKED), Some(false), "not a save: never a file to write");
         assert_eq!(choice, Choice::Idle);
-        // While a picked save is written, an answer is none of its: None,
-        // whatever it says, so that the caller keeps the save's pick, its
-        // file and whether it was taken - a done(kept) after still keeps.
-        for status in [PICKED, CANCELLED, FAILED, REFUSED] {
+        // While a picked save is written, a pick is none of its: None, so
+        // that the caller keeps the save's pick, its file and whether it
+        // was taken - a done(kept) after still keeps.
+        let mut choice = Choice::Saving;
+        assert_eq!(choice.answered(PICKED), None, "a second pick, while a save is written");
+        assert_eq!(choice, Choice::Saving, "the save still waits for its done");
+        assert!(choice.done());
+        // Any other answer then ends the save, as it did: the program is
+        // told (a save's answer), and its done is refused.
+        for status in [CANCELLED, FAILED, REFUSED] {
             let mut choice = Choice::Saving;
-            assert_eq!(choice.answered(status), None, "a second answer, while a save is written ({status})");
-            assert_eq!(choice, Choice::Saving, "the save still waits for its done");
-            assert!(choice.done());
+            assert_eq!(choice.answered(status), Some(true), "an end while a save is written ({status})");
+            assert_eq!(choice, Choice::Idle, "the save over ({status})");
+            assert!(!choice.done(), "no done after it ({status})");
         }
     }
 }

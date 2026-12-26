@@ -996,7 +996,7 @@ fn bind(channel: Handle, key: u64) {
 // this file in uses one or the other.)
 #[allow(dead_code)]
 pub fn serve<S: Store>(name: &str, store: &mut S, requests: Handle, look: Option<Handle>) -> i64 {
-    serve_extra(name, store, requests, look, None, None)
+    serve_extra(name, store, requests, look, None, None, false)
 }
 
 /// `serve`, holding suspends (fs-suspend-1): before each, what is held
@@ -1009,6 +1009,10 @@ pub fn serve<S: Store>(name: &str, store: &mut S, requests: Handle, look: Option
 ///
 /// And `extra`'s channels served on the same loop (K109: the system
 /// disk's lock, `files.unlock` and `files.slots`).
+///
+/// `test_requests`: whether the tests' CRASH and STALL are answered, on
+/// the root's channel only (`Nodes::test_requests`) - the file service's
+/// choice; `serve`'s services (/dev, /system, /proc, /mnt) never.
 pub fn serve_extra<'a, S: Store>(
     name: &'a str,
     store: &'a mut S,
@@ -1016,8 +1020,10 @@ pub fn serve_extra<'a, S: Store>(
     look: Option<Handle>,
     find_power: Option<fn() -> Option<Handle>>,
     extra: Option<&'a mut dyn Extra<S>>,
+    test_requests: bool,
 ) -> i64 {
-    let nodes = Nodes::new(store);
+    let mut nodes = Nodes::new(store);
+    nodes.test_requests = test_requests;
     let times = Times::new(store.stat(TIMES_FILE).is_ok());
     let defer = store.stat(NO_DEFER_FILE).is_err();
     if !defer {

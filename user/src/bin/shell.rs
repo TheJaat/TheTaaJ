@@ -318,7 +318,7 @@ const HELP: &[(&str, &str)] = &[
     ("mkdir rm", "mkdir DIR...   make directories\nrm NAME...   remove files, empty directories\n  (a name is a path from here, ../plan - or /from/the/root)\n"),
     ("given", "given   say what it was given\n"),
     ("with", "with files COMMAND   run COMMAND with the files too (readonly: to read)\nwith programs COMMAND   the files, and it may start programs (clang x.c -o x)\n"),
-    ("fs", "fs stall SECONDS   a test: the file service goes silent\n"),
+    ("fs", "fs stall SECONDS [SERVICE]   a test: the file service (or SERVICE) goes silent\n"),
     ("disk", "disk, disk read N, disk write N TEXT   size; show sector N; set it\ndisk check   test the disk driver\ndisk stall SECONDS   a test: the disk driver goes silent\ndisk fail SECONDS [writes] [at N]   a test: every read and write of the disk, or every write, fails (from the Nth write)\ndisk crash N   a test: the disk driver dies in the middle of its Nth write\ndisk crash at S   a test: ... in the middle of the next write to sector S\n"),
     ("display", "display layout NAME   the keyboard's layout: us, dvorak, colemak,\n  de, fr, uk, es, it, se, fi, pt, ch, ru, gr, ua\n  (Alt+Shift, pressed and let go alone, switches it to us and back)\ndisplay accel LEVEL   the mouse's acceleration: 0 (off) to 3\ndisplay contrast on|off, display zoom N   high contrast; a magnifier\ndisplay reader on|off   the screen reader (Ctrl+Alt+S): said aloud\ndisplay sticky on|off   sticky keys (Shift five times): a modifier held for the next key\ndisplay slowkeys on|off|MS   slow keys (right Shift 8 s): a key counts once held MS ms (300)\ndisplay bouncekeys on|off|MS   bounce keys: a key pressed again within MS ms (300) ignored\ndisplay mousekeys on|off   mouse keys (Shift+Alt+NumLock): the keypad moves the pointer,\n  5 clicks, + twice, / * - left, middle, right, 0 holds, . lets go\ndisplay stall SECONDS   a test: the display goes silent\ndisplay crash   a test: the display crashes, the windows come back\ndisplay crash terminal   a test: the terminal crashes, the screen stays\ndisplay crash wm   a test: the window manager crashes, the windows stay\n(F11 hangs the keyboard driver, F12 crashes it)\n"),
     ("services", "services [NAME]   the services the shell can ask for; ask for one\n"),
@@ -2306,17 +2306,38 @@ impl Shell {
         }
     }
 
-    /// `fs stall SECONDS`: makes the file service answer nothing for a
-    /// while - to see what its clients do then, this shell among them.
+    /// `fs stall SECONDS [SERVICE]`: makes the file service answer
+    /// nothing for a while - to see what its clients do then, this shell
+    /// among them. SERVICE, a name in this shell's registry served as
+    /// files are ("tmp", "dev", "packages"), asks that one instead: only
+    /// the file service's root channel answers it (k275-chooser-1, the
+    /// last check - chooser64-test asks a user's session's).
     fn fs(&self, arguments: &str) {
-        let seconds = arguments.strip_prefix("stall ").and_then(|n| n.trim().parse::<u64>().ok());
-        match (seconds, &self.files) {
+        let mut words = arguments.strip_prefix("stall ").unwrap_or("").split_whitespace();
+        let seconds = words.next().and_then(|n| n.parse::<u64>().ok());
+        let service = words.next();
+        if words.next().is_some() {
+            return self.write(b"usage: fs stall SECONDS [SERVICE] (1 to 30)\n");
+        }
+        // The named service's handle is this command's: closed after
+        // (`Files` does not close the channel it is given).
+        let named = match service.map(|name| self.services.lookup(name)) {
+            Some(Ok(handle)) => Some(handle),
+            Some(Err(_)) => return say!(self, "fs: no service {}\n", service.unwrap_or("")),
+            None => None,
+        };
+        let owned = named.map(Files::new);
+        let what = service.unwrap_or("the file service");
+        match (seconds, owned.as_ref().or(self.files.as_ref())) {
             (Some(seconds @ 1..=30), Some(files)) => match files.stall(seconds * 100) {
-                Ok(()) => say!(self, "fs: the file service will answer nothing for {seconds} s\n"),
-                Err(error) => say!(self, "fs: {}\n", error.describe()),
+                Ok(()) => say!(self, "fs: {what} will answer nothing for {seconds} s\n"),
+                Err(error) => say!(self, "fs: {what}: {}\n", error.describe()),
             },
             (Some(1..=30), None) => self.write(b"no file service\n"),
-            _ => self.write(b"usage: fs stall SECONDS (1 to 30)\n"),
+            _ => self.write(b"usage: fs stall SECONDS [SERVICE] (1 to 30)\n"),
+        }
+        if let Some(handle) = named {
+            let _ = taaj::close(handle);
         }
     }
 

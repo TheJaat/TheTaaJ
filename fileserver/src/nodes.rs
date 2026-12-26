@@ -175,6 +175,14 @@ pub struct Nodes {
     /// service may answer an OPEN that only made an empty file before
     /// that is committed - not one that emptied a file.
     pub last_opened: Opened,
+    /// Whether this service answers the tests' requests (CRASH, STALL)
+    /// at all - on its own root channel, and only when its store can be
+    /// changed. Off unless the service turns it on: the file service
+    /// does (the disk's, and the kernel's selftest's); /tmp, /dev,
+    /// /system, /proc and /mnt do not - every session is given some of
+    /// them, and one program must not stop or hold what all wait on
+    /// (k275-chooser-1, the last check).
+    pub test_requests: bool,
 }
 
 /// What an OPEN changed in the store (`Nodes::last_opened`).
@@ -194,7 +202,7 @@ impl Nodes {
     /// whatever a service that stopped left in REMOVED, removed.
     pub fn new(store: &mut impl Store) -> Nodes {
         let root = |access| Some(Node { path: String::new(), kind: Kind::Directory, access, may_touch: access == Access::ReadWrite, reads: true, removed: false, gone: false, view: None });
-        let mut nodes = Nodes { slots: alloc::vec![root(Access::ReadWrite), root(Access::ReadOnly)], next_removed: 0, watching: false, changes: Vec::new(), last_opened: Opened::Unchanged };
+        let mut nodes = Nodes { slots: alloc::vec![root(Access::ReadWrite), root(Access::ReadOnly)], next_removed: 0, watching: false, changes: Vec::new(), last_opened: Opened::Unchanged, test_requests: false };
         // The live tree's REMOVED, and each writable clone's (j114-rest-1).
         let mut clones: Vec<String> = Vec::new();
         let _ = store.list(CLONES, 0, &mut |name, kind, _| {
@@ -383,16 +391,19 @@ impl Nodes {
         if matches!(request.op, protocol::CRASH | protocol::STALL | protocol::MKINDEX | protocol::RMINDEX) && self.get(id).is_some_and(|node| node.view.is_some()) {
             return Err(Status::NotPermitted);
         }
-        // Nor any channel but the service's own root: not a file's - what
-        // a program is given to write a save or read an open (the file
-        // chooser) - nor a directory's opened from it, which every user
-        // session has (its `tmp` on the shared tmp service, a mount's
-        // channel): one program would stop or hold the service every
-        // program waits on, again and again (k275-chooser-1, the third and
-        // final reviews). The tests send them on the root's channel
-        // (survive, poisoned, the shell's `fs stall`, fscheck); the
-        // read-only root's is answered ReadOnly below, as it was.
-        if matches!(request.op, protocol::CRASH | protocol::STALL) && id != ROOT && id != ROOT_READ_ONLY {
+        // Nor by a service that has not turned them on (`test_requests`:
+        // the file service only), nor through any channel but the
+        // service's own root: not a file's - what a program is given to
+        // write a save or read an open (the file chooser) - nor a
+        // directory's opened from it, which every user session has (its
+        // `tmp`, a mount's channel); nor the root's of a store nothing
+        // can change. One program would stop or hold a service every
+        // program waits on, again and again (k275-chooser-1, the third
+        // and final reviews, the last check). The tests send them on the
+        // file service's root channel (survive, poisoned, the shell's
+        // `fs stall`, fscheck); its read-only root's is answered ReadOnly
+        // below, as it was.
+        if matches!(request.op, protocol::CRASH | protocol::STALL) && (!self.test_requests || (id != ROOT && id != ROOT_READ_ONLY) || store.read_only()) {
             return Err(Status::NotPermitted);
         }
         let changes = matches!(request.op, protocol::REMOVE | protocol::RENAME | protocol::LINK);
@@ -2145,6 +2156,7 @@ mod tests {
     fn only_the_root_s_channel_stops_or_holds_the_service() {
         let mut store = disk();
         let mut nodes = Nodes::new(&mut store);
+        nodes.test_requests = true;
         assert_eq!(write(&mut nodes, &mut store, ROOT, "f", b"x"), Status::Ok);
         assert_eq!(ask(&mut nodes, &mut store, ROOT, protocol::MKDIR, "tmp", 0, &[]).0, Status::Ok);
         let mut refused = Vec::new();
@@ -2164,6 +2176,38 @@ mod tests {
         for op in [protocol::CRASH, protocol::STALL] {
             assert_eq!(ask(&mut nodes, &mut store, ROOT_READ_ONLY, op, "", 1, &[]).0, Status::ReadOnly, "op {op}");
             assert_eq!(ask(&mut nodes, &mut store, ROOT, op, "", 1, &[]).0, Status::Ok, "op {op}");
+        }
+    }
+
+    /// k275-chooser-1, the last check: a service that has not turned the
+    /// tests' requests on (/dev, /system, /proc, /mnt, /tmp: Nodes::new's
+    /// default) refuses CRASH and STALL on every channel, its root's
+    /// included; one that has, on a store nothing can change (/system's,
+    /// /proc's), refuses them on its root's too.
+    #[test]
+    fn crash_and_stall_only_where_the_service_turned_them_on() {
+        let mut store = disk();
+        let mut nodes = Nodes::new(&mut store);
+        assert_eq!(write(&mut nodes, &mut store, ROOT, "f", b"x"), Status::Ok);
+        let file = open_node(&mut nodes, &mut store, ROOT, "f", open::READ | open::WRITE).unwrap();
+        for op in [protocol::CRASH, protocol::STALL] {
+            for id in [ROOT, ROOT_READ_ONLY, file] {
+                assert_eq!(ask(&mut nodes, &mut store, id, op, "", 1, &[]).0, Status::NotPermitted, "off: op {op}, node {id}");
+            }
+        }
+        // A store nothing can change: the root's refused even when on.
+        struct Nothing;
+        impl crate::packages::Source for Nothing {
+            fn read(&mut self, _: usize, _: u64, _: &mut [u8]) -> Result<usize, Status> {
+                Ok(0)
+            }
+        }
+        let mut packages = crate::packages::PackageStore::new(&[], Nothing, 1).unwrap();
+        assert!(packages.read_only());
+        let mut nodes = Nodes::new(&mut packages);
+        nodes.test_requests = true;
+        for op in [protocol::CRASH, protocol::STALL] {
+            assert_eq!(ask(&mut nodes, &mut packages, ROOT, op, "", 1, &[]).0, Status::NotPermitted, "read-only store: op {op}");
         }
     }
 

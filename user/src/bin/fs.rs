@@ -104,6 +104,19 @@ const SECTORS_PER_BLOCK: u64 = (BLOCK_SIZE / SECTOR) as u64;
 /// the one `taaj::services` looks for), for `hold_suspends`.
 static REGISTRY: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
+/// Whether this one answers the tests' CRASH and STALL on its root's
+/// channel (`serve::serve_extra`'s `test_requests`): the disk's file
+/// service (started with a registry) and the kernel's selftest's (started
+/// with nothing past its two channels), which the tests send them to -
+/// never /tmp's, the same program started with no registry and its crash
+/// record as handle 2, whose channels every session has a way to
+/// (k275-chooser-1, the last check).
+static TEST_REQUESTS: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+fn test_requests() -> bool {
+    TEST_REQUESTS.load(core::sync::atomic::Ordering::Relaxed)
+}
+
 /// A power.watch channel that holds suspends (fs-suspend-1), if power
 /// is there to watch: as `taaj::power_watch` makes one (WATCH, with a
 /// channel of its own), through fs's own registry channel; then
@@ -491,6 +504,7 @@ fn main() -> i64 {
     if let Some(registry) = registry {
         REGISTRY.store(registry, core::sync::atomic::Ordering::Relaxed);
     }
+    TEST_REQUESTS.store(registry.is_some() || taaj::startup_handle(2).is_none(), core::sync::atomic::Ordering::Relaxed);
     // The system disk's lock (K109): files.unlock and files.slots, after
     // the hold among fs's grants. Only fs's own: /tmp's (the same program)
     // is started with no registry, and has none of them.
@@ -533,7 +547,7 @@ fn main() -> i64 {
             // Locked: every request refused, the watchdog's ping answered,
             // and files.unlock heard on the same loop. (No suspends held:
             // nothing is written.)
-            let code = serve::serve_extra("fs", &mut LostStore::locked(|| false), requests, look, None, Some(&mut unlocking));
+            let code = serve::serve_extra("fs", &mut LostStore::locked(|| false), requests, look, None, Some(&mut unlocking), test_requests());
             if code != serve::EXTRA_END {
                 return code;
             }
@@ -579,7 +593,7 @@ fn main() -> i64 {
                 fileserver::ram::FILE_MAX / 1024,
                 fileserver::ram::BYTES_MAX >> 20
             );
-            serve::serve_extra("fs", &mut RamStore::new(), requests, look, None, Some(&mut plain))
+            serve::serve_extra("fs", &mut RamStore::new(), requests, look, None, Some(&mut plain), test_requests())
         }
         // Not knowing is not the same as there being no disk: to go on
         // with files in memory would hide every file there is, and say
@@ -596,7 +610,7 @@ fn main() -> i64 {
                 found
             };
             // (With power: a suspend is not kept waiting for an answer.)
-            serve::serve_extra("fs", &mut LostStore::new(back), requests, look, Some(hold_suspends), Some(&mut plain))
+            serve::serve_extra("fs", &mut LostStore::new(back), requests, look, Some(hold_suspends), Some(&mut plain), test_requests())
         }
     }
 }
@@ -631,7 +645,7 @@ fn serve_disk<D: BlockDevice>(
         store.rest_while(resting);
         println!("[fs] the disk refused a write: files are only read for {} s, then a write is tried again", (until - taaj::ticks()).div_ceil(100));
     }
-    let code = serve::serve_extra("fs", &mut store, requests, look, Some(hold_suspends), Some(extra));
+    let code = serve::serve_extra("fs", &mut store, requests, look, Some(hold_suspends), Some(extra), test_requests());
     if code == serve::CANNOT_WRITE && taaj::disk::driver_stopped() {
         // The driver died under the write (killed, crashed): init starts
         // another, and the next service writes as soon as it answers. A

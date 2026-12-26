@@ -633,11 +633,13 @@ pub unsafe extern "C" fn taaj_window_event(window: *mut CWindow, event: *mut Win
                 // receive), until taaj_window_chosen_fd or the next
                 // answer; the name is kept here with it.
                 Event::Chosen { status, name } => match window.choice.answered(status as u8) {
-                    // While a picked save is written, an answer is none of
-                    // its (a display started again, a second answer): the
+                    // While a picked save is written, a pick is none of its
+                    // (a display started again, a second answer): the
                     // save's pick, its kept file and whether it was taken
                     // stay, so a done(kept) after still keeps what was
-                    // written (the final review). The answer's own file,
+                    // written (the final review); a failed, cancelled or
+                    // refused answer then ends the save as before (Some,
+                    // below: the program told, its done refused). The pick's own file,
                     // if any, is closed: never handed out. taaj::window's
                     // receive has already closed a save's file not taken
                     // yet (any answer replaces the one waiting): then the
