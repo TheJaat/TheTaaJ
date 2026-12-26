@@ -651,6 +651,18 @@ impl<D: BlockDevice> Store for DiskStore<D> {
     /// of another volume mounted at the path, made in a commit of the
     /// same number, is not taken for it. A roll back brings nodes of
     /// older commits; a node made later has a later stamp.
+    ///
+    /// Never the same for two socket nodes of one volume: TaajFS makes
+    /// each in a commit no other was made in (`Volume::make_socket`
+    /// commits what is held first - the second review found two made in
+    /// one request group sharing one), and generations only go up, a
+    /// roll back's too - for 2^32 commits, a generation's u32. Across
+    /// volumes, the bound is their ids: two volumes with none (made
+    /// before volid-1 and never changed by a service with random bytes
+    /// - one that has them gives an id at the first change, a socket's
+    /// node included) mix the same zeros, and a node of one may be taken
+    /// for the other's made in a commit of the same number; and a 64-bit
+    /// FNV-1a of two different inputs may meet, about one in 2^64.
     fn socket_identity(&mut self, path: &str) -> Result<u64, Status> {
         if self.stat(path)?.0 != Kind::Socket {
             return Err(Status::NotSupported);

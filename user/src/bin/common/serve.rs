@@ -1424,6 +1424,10 @@ pub fn serve_extra<'a, S: Store>(
                 &[channel] => fileserver::sockets::Port::from_bytes(id, &bytes, channel),
                 _ => None,
             };
+            // Still its client's: the nodes' numbers for the old ones
+            // (`Nodes::restored_client`), so a restart gives no client
+            // its share of the ports anew.
+            let port = port.map(|port| fileserver::sockets::Port { client: service.nodes.restored_client(port.client), ..port });
             let back = port.filter(|port| service.store.socket_identity(&port.path) == Ok(port.node)).and_then(|port| service.ports.restore(port));
             if back.is_some() {
                 ports_back += 1;
@@ -2576,7 +2580,7 @@ fn ids_past(names: &[String]) {
 /// here if it is not given on. The service holds nothing of a
 /// connection after this.
 fn socket_request<S: Store>(store: &mut S, nodes: &mut Nodes, ports: &mut fileserver::sockets::Ports, node: NodeId, message: &[u8], brought: Handle, reply: &mut [u8; MESSAGE_MAX]) -> usize {
-    use fileserver::sockets::{bind_node, connect_node, Bound, Sent};
+    use fileserver::sockets::{bind_node, bound_note, connect_node, forget_stale, sent, Bound, SendError};
     // Still this service's to close: until the ports keep it (a bind)
     // or the kernel moves it into a port (a connect).
     let mut ours = Some(brought);
@@ -2601,6 +2605,7 @@ fn socket_request<S: Store>(store: &mut S, nodes: &mut Nodes, ports: &mut filese
                 match kept {
                     Ok(()) => {
                         ours = None;
+                        bound_note(nodes, &path);
                         Ok(0)
                     }
                     Err(status) => {
@@ -2612,33 +2617,48 @@ fn socket_request<S: Store>(store: &mut S, nodes: &mut Nodes, ports: &mut filese
                 }
             })
         }
-        Some(request) => connection_end(brought).and_then(|()| connect_node(nodes, store, node, &request)).and_then(|Bound { path, kind, pid, node: identity }| {
-            let mut connection = [0u8; protocol::SOCK_CONNECTION_BYTES];
-            connection[0] = protocol::SOCK_CONNECTION;
-            connection[1..].copy_from_slice(&pid.to_le_bytes());
-            // A refused send moves nothing: the end stays ours. Only an
-            // end gone says the listener is (unix-named-2): no room in
-            // the kernel is a refusal for now, and what the kernel
-            // refused to move is the connector's doing, never the
-            // listener's - neither costs the listener its port.
-            let send = |port: Handle| match taaj::send(port, &connection, &[brought]) {
-                Ok(()) => Sent::Delivered,
-                Err(Error::QueueFull | Error::OutOfMemory) => Sent::Full,
-                Err(Error::PeerClosed) => Sent::Closed,
-                Err(_) => Sent::Refused,
-            };
-            match ports.connect(&path, kind, identity, send) {
-                Ok(listener) => {
-                    ours = None;
-                    reply[1..5].copy_from_slice(&listener.to_le_bytes());
-                    Ok(4)
-                }
-                Err((status, closing)) => {
-                    close_all(closing.as_slice());
-                    Err(status)
+        Some(request) => {
+            let found = connection_end(brought).and_then(|()| connect_node(nodes, store, node, &request));
+            // Refused before a port: one kept at that path for a node no
+            // longer there is let go now (the second review).
+            if found.is_err() {
+                if let Some(channel) = forget_stale(nodes, store, ports, node, request.name) {
+                    close_all(&[channel]);
                 }
             }
-        }),
+            found.and_then(|Bound { path, kind, pid, node: identity }| {
+                let mut connection = [0u8; protocol::SOCK_CONNECTION_BYTES];
+                connection[0] = protocol::SOCK_CONNECTION;
+                connection[1..].copy_from_slice(&pid.to_le_bytes());
+                // A refused send moves nothing: the end stays ours. Only an
+                // end gone says the listener is (unix-named-2): no room in
+                // the kernel is a refusal for now, and what the kernel
+                // refused to move is the connector's doing, never the
+                // listener's - neither costs the listener its port. Any
+                // other refusal is the port's own only if it is no usable
+                // channel any more (`sent`, the second review).
+                let send = |port: Handle| {
+                    let outcome = taaj::send(port, &connection, &[brought]).map_err(|error| match error {
+                        Error::QueueFull => SendError::QueueFull,
+                        Error::OutOfMemory => SendError::OutOfMemory,
+                        Error::PeerClosed => SendError::PeerClosed,
+                        _ => SendError::Other,
+                    });
+                    sent(outcome, || port_end(port).is_ok())
+                };
+                match ports.connect(&path, kind, identity, send) {
+                    Ok(listener) => {
+                        ours = None;
+                        reply[1..5].copy_from_slice(&listener.to_le_bytes());
+                        Ok(4)
+                    }
+                    Err((status, closing)) => {
+                        close_all(closing.as_slice());
+                        Err(status)
+                    }
+                }
+            })
+        }
     };
     if let Some(handle) = ours {
         let _ = taaj::close(handle);

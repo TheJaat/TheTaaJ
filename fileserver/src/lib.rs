@@ -1601,7 +1601,9 @@ pub trait Store {
     /// the same for as long as that node is there - through renames,
     /// and changes of its owner, mode and times - and that a node made
     /// at that path later, or one a roll back, a clone or another
-    /// volume mounted there brings, does not have. A listener's port is
+    /// volume mounted there brings, does not have (each store says how
+    /// far that holds: DiskStore's own doc; RamStore's stamps are a
+    /// counter of the store's, never given twice while it is there). A listener's port is
     /// kept with it, and a connect that finds another is refused. By
     /// default the node's change stamp (`stamp`), which nothing changes
     /// on a node that holds no bytes; a store that has no socket nodes:
@@ -2543,22 +2545,19 @@ mod idl_tests {
 
     #[test]
     fn a_sockets_connection_is_no_request() {
-        // Every request's byte, as the IDL lists them (and FLOCK and
-        // LOCK, which it does not), with HERE or without.
-        let ops = [
-            protocol::VERSION_OP, protocol::LIST, protocol::READ, protocol::WRITE, protocol::TRUNCATE, protocol::REMOVE, protocol::STAT, protocol::STALL,
-            protocol::ACCESS, protocol::MKDIR, protocol::RENAME, protocol::READ_INTO, protocol::TOUCH, protocol::STREAM_OUT, protocol::STREAM_IN,
-            protocol::WRITE_FROM, protocol::OPEN, protocol::WATCH, protocol::CHMOD, protocol::CHOWN, protocol::UTIMES, protocol::SYMLINK,
-            protocol::READLINK, protocol::CRASH, protocol::LINK, protocol::MAP, protocol::ATTRS, protocol::ATTR_READ, protocol::ATTR_WRITE,
-            protocol::ATTR_REMOVE, protocol::QUERY, protocol::INDEXES, protocol::MKINDEX, protocol::RMINDEX, protocol::LIVE, protocol::SPACE,
-            protocol::SCRUB, protocol::TRIM, protocol::QUOTA_GET, protocol::QUOTA_SET, protocol::RESIZE, protocol::WRITE_WHOLE,
-            protocol::READ_INTO_AT, protocol::SNAPSHOT, protocol::CLONE, protocol::ROLLBACK, protocol::USER_KEY, protocol::SHM_OPEN,
-            protocol::SHM_SIZE, protocol::SHM_UNLINK, protocol::SOCK_BIND, protocol::SOCK_CONNECT, protocol::FLOCK, protocol::LOCK,
-        ];
+        // Every request's byte as the IDL writes them out (protocols'
+        // OPS: a request added later is in it), and FLOCK and LOCK,
+        // which it does not list; the tag is HERE with a byte the IDL
+        // reserves (RESERVED), which no request may be given.
+        let ops = protocols::files::OPS.iter().copied().chain([protocol::FLOCK, protocol::LOCK]);
         let tag = protocol::SOCK_CONNECTION;
+        assert_eq!(tag & protocol::HERE, protocol::HERE);
+        assert!(protocols::files::RESERVED.contains(&(tag & !protocol::HERE)));
         for op in ops {
             assert_ne!(op, tag & !protocol::HERE, "op {op}");
+            assert_ne!(op, tag, "op {op}");
         }
+        assert!(protocols::files::OPS.contains(&protocol::SOCK_CONNECT), "OPS is every request's");
         assert!(!protocol::old_form(&[tag]) && !protocol::old_form(&[tag & !protocol::HERE]));
         assert_ne!(tag, b'C', "WRITE's byte, as unix-named-1 had it");
     }

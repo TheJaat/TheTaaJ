@@ -31,18 +31,18 @@ use crate::{Access, Store};
 /// of every port whose listener is gone, then is refused Full.
 pub const PORTS_MAX: usize = 256;
 
-/// Most ports at once of one client (unix-named-2, `Node::client`: a
-/// session, a program's private root, or every program that shares a
-/// root's channel): past them, a bind first lets go of that client's
-/// ports whose listeners are gone, then is refused Full - so that one
-/// program with a directory it may write cannot take the whole table
-/// and refuse every other program's bind.
+/// Most ports at once of one client (unix-named-2, `Node::client`: the
+/// channel a bind comes on and those opened from it - a session's view
+/// or /tmp, shared by its programs; a program's private root, where a
+/// program given a root sends its binds; the root's own channel, for
+/// what is still sent there): past them, a bind first lets go of that
+/// client's ports whose listeners are gone, then is refused Full - so
+/// that one client with a directory it may write cannot take the whole
+/// table and refuse every other's bind. Not a bound on a program that
+/// holds a root: it may open as many clients as it likes there (the
+/// service cannot tell who sends; the journal's Not done) - PORTS_MAX
+/// is.
 pub const CLIENT_PORTS_MAX: usize = 32;
-
-/// The client of a port a service started again took back from its
-/// hold (`Ports::restore`): whose it was is not kept, so it is counted
-/// against nobody's CLIENT_PORTS_MAX - only against PORTS_MAX.
-pub const RESTORED: u64 = u64::MAX;
 
 /// One listener's port.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -56,7 +56,9 @@ pub struct Port {
     pub kind: u64,
     /// The binder's pid, as its library said it (a claim, not proof).
     pub pid: u32,
-    /// The client that bound it (`Node::client`), or RESTORED.
+    /// The client that bound it (`Node::client`) - kept in the hold, and
+    /// a service started again's number for it once taken back
+    /// (`Nodes::restored_client`).
     pub client: u64,
     /// Which node it was bound for (`Store::socket_identity`,
     /// unix-named-2): a connect reaching another node at the path - one
@@ -69,24 +71,28 @@ pub struct Port {
 
 impl Port {
     /// What the hold keeps of it beside its channel: the type, the pid,
-    /// the node and the path.
+    /// the node, the client and the path.
     pub fn to_bytes(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(20 + self.path.len());
+        let mut out = Vec::with_capacity(28 + self.path.len());
         out.extend_from_slice(&self.kind.to_le_bytes());
         out.extend_from_slice(&self.pid.to_le_bytes());
         out.extend_from_slice(&self.node.to_le_bytes());
+        out.extend_from_slice(&self.client.to_le_bytes());
         out.extend_from_slice(self.path.as_bytes());
         out
     }
 
-    /// `to_bytes`, read back: the client RESTORED.
+    /// `to_bytes`, read back: the client as the service that kept it
+    /// numbered it, for the caller to make its own
+    /// (`Nodes::restored_client`).
     pub fn from_bytes(id: u64, bytes: &[u8], channel: u64) -> Option<Port> {
         let kind = u64::from_le_bytes(bytes.get(..8)?.try_into().ok()?);
         let pid = u32::from_le_bytes(bytes.get(8..12)?.try_into().ok()?);
         let node = u64::from_le_bytes(bytes.get(12..20)?.try_into().ok()?);
-        let path = String::from(core::str::from_utf8(bytes.get(20..)?).ok()?);
+        let client = u64::from_le_bytes(bytes.get(20..28)?.try_into().ok()?);
+        let path = String::from(core::str::from_utf8(bytes.get(28..)?).ok()?);
         kind_of(kind).ok()?;
-        Some(Port { id, path, kind, pid, client: RESTORED, node, channel })
+        Some(Port { id, path, kind, pid, client, node, channel })
     }
 }
 
@@ -117,6 +123,37 @@ pub enum Sent {
     Refused,
     /// The listener let go of its end (PeerClosed): it is gone.
     Closed,
+}
+
+/// Why the kernel refused a send into a port (the caller's
+/// `taaj::send`'s error, in the words `sent` needs).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SendError {
+    /// The port's queue is full.
+    QueueFull,
+    /// The kernel had no room for the message.
+    OutOfMemory,
+    /// The listener let go of its end.
+    PeerClosed,
+    /// Anything else: about what was sent, or about the port itself.
+    Other,
+}
+
+/// What a send into a port did, from what the kernel said and - only
+/// asked for a refusal that could be either's - whether the port is
+/// still a channel's end the service may send on and look at
+/// (`port_usable`; the service asks the kernel without waiting): a port
+/// that is not was the listener's doing, and it is let go, as one whose
+/// listener left (unix-named-2's second review). A refusal of what the
+/// connector sent never costs the listener its port.
+pub fn sent(outcome: Result<(), SendError>, port_usable: impl FnOnce() -> bool) -> Sent {
+    match outcome {
+        Ok(()) => Sent::Delivered,
+        Err(SendError::QueueFull | SendError::OutOfMemory) => Sent::Full,
+        Err(SendError::PeerClosed) => Sent::Closed,
+        Err(SendError::Other) if port_usable() => Sent::Refused,
+        Err(SendError::Other) => Sent::Closed,
+    }
 }
 
 /// The listeners' ports, by their nodes' paths.
@@ -160,14 +197,14 @@ impl Ports {
 
     /// A port the hold kept, taken back by a service started again (its
     /// id given anew, the old name the caller's to forget; its client
-    /// RESTORED); none if another is kept at its path, or the table is
-    /// full.
+    /// the caller's number for the one that bound it, counted against
+    /// that client's share as before); none if another is kept at its
+    /// path, or the table is full.
     pub fn restore(&mut self, mut port: Port) -> Option<u64> {
         if self.ports.iter().any(|kept| kept.path == port.path) || self.ports.len() >= PORTS_MAX {
             return None;
         }
         port.id = self.next_id();
-        port.client = RESTORED;
         self.held.push(Held::Keep(port.id));
         let id = port.id;
         self.ports.push(port);
@@ -273,6 +310,21 @@ impl Ports {
         }
     }
 
+    /// A connect found `identity` at `path` (`Store::socket_identity`):
+    /// a port kept there for another node, or where there is no socket
+    /// now (NotFound, NotSupported), is stale - its listener never to be
+    /// reached by that path again - and let go: its channel, to close
+    /// (unix-named-2's second review). Any other refusal (a disk not
+    /// there now) says nothing of the node: the port kept.
+    pub fn stale(&mut self, path: &str, identity: Result<u64, Status>) -> Option<u64> {
+        let at = self.ports.iter().position(|port| port.path == path)?;
+        let stale = match identity {
+            Ok(node) => node != self.ports[at].node,
+            Err(status) => matches!(status, Status::NotFound | Status::NotSupported),
+        };
+        stale.then(|| self.take_out(at))
+    }
+
     /// The node at `path` was removed: its port, if one is kept, to close.
     pub fn removed(&mut self, path: &str) -> Option<u64> {
         let at = self.ports.iter().position(|port| port.path == path)?;
@@ -361,10 +413,27 @@ pub fn bind_node(nodes: &mut Nodes, store: &mut impl Store, id: crate::nodes::No
             return Err(status);
         }
     };
-    if nodes.watching {
-        nodes.note(crate::watch::Change::new(crate::watch::What::Made, &path));
-    }
     Ok(Bound { path, kind, pid, node })
+}
+
+/// A bind's node made, and its port kept: noted for the watches, if any
+/// (`Nodes::note` asks; the second review: not before the port is kept -
+/// a bind refused after `bind_node` removes the node again, and a watch
+/// would have been told of a node never there).
+pub fn bound_note(nodes: &mut Nodes, path: &str) {
+    nodes.note(crate::watch::Change::new(crate::watch::What::Made, path));
+}
+
+/// A SOCK_CONNECT on channel `id` to `name` was refused before it
+/// reached a port (`connect_node`): a port kept at the path it names,
+/// stale now (`Ports::stale`), let go - its channel, to close.
+pub fn forget_stale(nodes: &Nodes, store: &mut impl Store, ports: &mut Ports, id: crate::nodes::NodeId, name: &str) -> Option<u64> {
+    let (path, _) = nodes.resolve(id, name).ok()?;
+    if ports.ports.iter().all(|port| port.path != path) {
+        return None;
+    }
+    let identity = store.socket_identity(&path);
+    ports.stale(&path, identity)
 }
 
 /// What a SOCK_CONNECT asks, checked: the node `request.name` names on
@@ -426,6 +495,14 @@ mod tests {
     }
 
     /// A port kept for `path`: client 1, node 0, nobody gone.
+    /// The directory `name`, opened on the root to write.
+    fn open_dir(nodes: &mut Nodes, store: &mut impl Store, name: &str) -> crate::nodes::NodeId {
+        let mut message = [0u8; protocol::MESSAGE_MAX];
+        let length = Request::new(protocol::OPEN, name, protocol::open::DIRECTORY | protocol::open::READ | protocol::open::WRITE).encode(&mut message).unwrap();
+        let mut reply = [0u8; protocol::MESSAGE_MAX];
+        nodes.open(store, ROOT, &message[..length], &mut reply).1.expect("opened")
+    }
+
     fn kept(ports: &mut Ports, path: &str, kind: u64, pid: u32, channel: u64) -> Vec<u64> {
         let (closing, room) = ports.bind(path, kind, pid, 1, 0, channel, |_| false);
         room.unwrap();
@@ -696,18 +773,93 @@ mod tests {
         assert_eq!(ports.connect("e/b", 5, 0x66, |_| Sent::Closed), Err((Status::Refused, Some(11))));
         assert_eq!(ports.take_held(), alloc::vec![Held::Forget(1), Held::Forget(2)]);
         // A service started again: the port as the hold kept it, its
-        // node with it; whose it was not kept.
+        // node and its client with it (the second review: a restart
+        // must not give a client its share again).
         let mut again = Ports::new();
         let port = Port::from_bytes(2, &kept_bytes, 21).unwrap();
-        assert_eq!((port.path.as_str(), port.kind, port.pid, port.node, port.client, port.channel), ("e/b", 5, 4, 0x66, RESTORED, 21));
+        assert_eq!((port.path.as_str(), port.kind, port.pid, port.node, port.client, port.channel), ("e/b", 5, 4, 0x66, 4, 21));
         assert_eq!(again.restore(port.clone()), Some(1));
         assert_eq!(again.take_held(), alloc::vec![Held::Keep(1)]);
         assert_eq!(again.restore(port), None);
         assert_eq!(again.connect("e/b", 5, 0x66, |port| if port == 21 { Sent::Delivered } else { Sent::Full }), Ok(4));
-        assert_eq!(Port::from_bytes(1, &kept_bytes[..19], 1), None);
+        assert_eq!(Port::from_bytes(1, &kept_bytes[..27], 1), None);
         let mut bad_type = kept_bytes.clone();
         bad_type[0] = 2;
         assert_eq!(Port::from_bytes(1, &bad_type, 1), None);
+    }
+
+    /// What a send into a port says of it (the second review): only a
+    /// listener gone - its end closed, or the port no channel to be
+    /// sent on any more - costs the port; no room, or a refusal of what
+    /// was sent, does not.
+    #[test]
+    fn a_send_refused_for_the_port_itself_says_it_is_gone() {
+        let usable = || true;
+        let unusable = || false;
+        assert_eq!(sent(Ok(()), unusable), Sent::Delivered);
+        assert_eq!(sent(Err(SendError::QueueFull), unusable), Sent::Full);
+        assert_eq!(sent(Err(SendError::OutOfMemory), unusable), Sent::Full);
+        assert_eq!(sent(Err(SendError::PeerClosed), usable), Sent::Closed);
+        assert_eq!(sent(Err(SendError::Other), usable), Sent::Refused, "the connector's end refused");
+        assert_eq!(sent(Err(SendError::Other), unusable), Sent::Closed, "the port no channel any more");
+    }
+
+    /// A connect that finds no socket at a port's path - nothing, a
+    /// file, a directory, a link, another socket - lets the port go (the
+    /// second review): it never would reach that listener again.
+    #[test]
+    fn a_connect_that_finds_no_socket_lets_a_stale_port_go() {
+        let mut store = crate::disk::tests::fresh();
+        let mut nodes = Nodes::new(&mut store);
+        let mut ports = Ports::new();
+        let keep = |ports: &mut Ports, store: &mut crate::disk::DiskStore<taajfs::device::MemDevice>, nodes: &mut Nodes, name: &str, channel: u64| {
+            let bound = bind_with(nodes, store, ROOT, name, protocol::SOCK_TYPE_STREAM, |_| Ok(())).unwrap();
+            ports.bind(&bound.path, bound.kind, bound.pid, 2, bound.node, channel, |_| false).1.unwrap();
+        };
+        store.make_directory("d").unwrap();
+        for (name, channel) in [("gone", 1), ("file", 2), ("dir", 3), ("link", 4), ("other", 5), ("kept", 6), ("d/s", 7)] {
+            keep(&mut ports, &mut store, &mut nodes, name, channel);
+        }
+        // Behind the service's back (a roll back's way): the nodes gone
+        // or something else put there.
+        for name in ["gone", "file", "dir", "link", "other"] {
+            store.remove(name).unwrap();
+        }
+        store.write("file", 0, b"x").unwrap();
+        store.make_directory("dir").unwrap();
+        store.symlink("link", b"kept").unwrap();
+        store.make_socket("other", 0o700).unwrap();
+        let ask = |ports: &mut Ports, store: &mut crate::disk::DiskStore<taajfs::device::MemDevice>, nodes: &Nodes, id, name: &str| forget_stale(nodes, store, ports, id, name);
+        for (name, channel) in [("gone", 1), ("file", 2), ("dir", 3), ("link", 4), ("other", 5)] {
+            assert_eq!(ask(&mut ports, &mut store, &nodes, ROOT, name), Some(channel), "{name}");
+            assert!(reaches(&mut ports, name).is_none(), "{name}");
+        }
+        // Its own node there: kept, asked from anywhere.
+        assert_eq!(ask(&mut ports, &mut store, &nodes, ROOT, "kept"), None);
+        let d = open_dir(&mut nodes, &mut store, "d");
+        assert_eq!(ask(&mut ports, &mut store, &nodes, d, "s"), None);
+        assert_eq!(ask(&mut ports, &mut store, &nodes, ROOT, "nothing-kept-here"), None);
+        assert_eq!(ports.len(), 2);
+        // Asked through a directory: the path from there.
+        store.remove("d/s").unwrap();
+        assert_eq!(ask(&mut ports, &mut store, &nodes, d, "s"), Some(7));
+        assert_eq!(ports.len(), 1);
+    }
+
+    /// A bind's watch note is made only once its port is kept (the
+    /// second review): `bind_node` notes nothing - `bound` does, after.
+    #[test]
+    fn a_binds_watch_note_waits_for_its_port() {
+        let mut store = RamStore::new();
+        let mut nodes = Nodes::new(&mut store);
+        nodes.watching = true;
+        let bound = bind_with(&mut nodes, &mut store, ROOT, "s", protocol::SOCK_TYPE_STREAM, |_| Ok(())).unwrap();
+        assert!(nodes.changes().is_empty(), "nothing noted before the port is kept");
+        bound_note(&mut nodes, &bound.path);
+        assert_eq!(nodes.take_changes().len(), 1);
+        nodes.watching = false;
+        bound_note(&mut nodes, "t");
+        assert!(nodes.changes().is_empty(), "nobody watching: nothing noted");
     }
 
     #[test]
@@ -752,13 +904,16 @@ mod tests {
         // replaces it.
         assert_eq!(ports.bind("a0", 1, 0, 7, 0, 501, |_| false), (alloc::vec![0], Ok(())));
         assert_eq!(ports.len(), CLIENT_PORTS_MAX + 1);
-        // Ports taken back from the hold are nobody's: not counted.
+        // Ports taken back from the hold are still their client's (the
+        // second review): a service started again gives no client its
+        // share anew.
         let mut again = Ports::new();
-        for at in 0..CLIENT_PORTS_MAX as u64 + 4 {
+        for at in 0..CLIENT_PORTS_MAX as u64 {
             let port = Port { id: 0, path: alloc::format!("r{at}"), kind: 1, pid: 0, client: 7, node: 0, channel: at };
             assert!(again.restore(port).is_some());
         }
-        assert_eq!(again.bind("mine", 1, 0, 7, 0, 99, |_| false), (alloc::vec![], Ok(())));
-        assert!(again.get(1).is_some_and(|port| port.client == RESTORED));
+        assert!(again.get(1).is_some_and(|port| port.client == 7));
+        assert_eq!(again.bind("mine", 1, 0, 7, 0, 99, |_| false), (alloc::vec![], Err(Status::Full)));
+        assert_eq!(again.bind("theirs", 1, 0, 8, 0, 98, |_| false), (alloc::vec![], Ok(())));
     }
 }

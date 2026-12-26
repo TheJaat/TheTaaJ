@@ -51,6 +51,7 @@
 use alloc::format;
 use alloc::string::String;
 use alloc::sync::Arc;
+use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 
 use crate::protocol::{self, open, Kind, Request, Status, MESSAGE_MAX};
@@ -178,6 +179,13 @@ pub struct Nodes {
     /// The client the next node opened on a root's channel starts
     /// (`Node::client`): never given twice while the service runs.
     next_client: u64,
+    /// The clients a service before this one numbered, by their old
+    /// numbers, as this one numbers them (`restored_client`): its nodes
+    /// and ports come back from its hold as their clients' still.
+    restored_clients: BTreeMap<u64, u64>,
+    /// The client given the nodes of a record from before clients were
+    /// kept, by their view's home (`restore`).
+    restored_homes: BTreeMap<String, u64>,
 }
 
 /// What an OPEN changed in the store (`Nodes::last_opened`).
@@ -204,6 +212,8 @@ impl Nodes {
             changes: Vec::new(),
             last_opened: Opened::Unchanged,
             next_client: ROOT_READ_ONLY as u64 + 1,
+            restored_clients: BTreeMap::new(),
+            restored_homes: BTreeMap::new(),
         };
         // The live tree's REMOVED, and each writable clone's (j114-rest-1).
         let mut clones: Vec<String> = Vec::new();
@@ -347,6 +357,23 @@ impl Nodes {
     fn new_client(&mut self) -> u64 {
         let client = self.next_client;
         self.next_client += 1;
+        client
+    }
+
+    /// The client that the service before this one numbered `old` is
+    /// here (unix-named-2's second review): its nodes and ports, taken
+    /// back from the hold, are one client's still - counted together
+    /// against its share - and never taken for a client this service
+    /// numbered itself. The roots' clients are the roots' here too.
+    pub fn restored_client(&mut self, old: u64) -> u64 {
+        if old == ROOT as u64 || old == ROOT_READ_ONLY as u64 {
+            return old;
+        }
+        if let Some(&client) = self.restored_clients.get(&old) {
+            return client;
+        }
+        let client = self.new_client();
+        self.restored_clients.insert(old, client);
         client
     }
 
@@ -844,12 +871,14 @@ impl Nodes {
             return None;
         }
         let node = self.slots.get(id)?.as_ref()?;
-        let mut bytes = Vec::with_capacity(4 + node.path.len());
+        let mut bytes = Vec::with_capacity(12 + node.path.len());
         // The fourth byte: 1 if removed, and VIEWED if it has a view - so a
         // view's record cut before its home is refused, not taken for a
-        // node of the root (TheJat-WSL, mail 164).
-        let flags = u8::from(node.removed) | if node.view.is_some() { VIEWED } else { 0 };
+        // node of the root (TheJat-WSL, mail 164) - and CLIENT: its client
+        // (u64 LE) follows (unix-named-2's second review).
+        let flags = u8::from(node.removed) | if node.view.is_some() { VIEWED } else { 0 } | CLIENT;
         bytes.extend_from_slice(&[node.kind as u8, u8::from(node.access == Access::ReadOnly), u8::from(node.may_touch), flags]);
+        bytes.extend_from_slice(&node.client.to_le_bytes());
         bytes.extend_from_slice(node.path.as_bytes());
         // A view's home after a 0 byte, which no path holds (K108): a
         // node kept without it would come back seeing everything.
@@ -867,9 +896,15 @@ impl Nodes {
     /// kept as described: the file may well be there when the disk is.
     pub fn restore(&mut self, store: &mut impl Store, bytes: &[u8]) -> Option<NodeId> {
         let (&[kind, read_only, may_touch, flags], rest) = (bytes.first_chunk::<4>()?, bytes.get(4..)?);
-        if flags & !(1 | VIEWED) != 0 {
+        if flags & !(1 | VIEWED | CLIENT) != 0 {
             return None;
         }
+        // Its client, as the service before numbered it - none in a
+        // record from before they were kept.
+        let (old_client, rest) = match flags & CLIENT {
+            0 => (None, rest),
+            _ => (Some(u64::from_le_bytes(*rest.first_chunk::<8>()?)), rest.get(8..)?),
+        };
         let removed = flags & 1;
         let (path, home) = match (rest.iter().position(|&b| b == 0), flags & VIEWED != 0) {
             (Some(at), true) => (&rest[..at], Some(core::str::from_utf8(&rest[at + 1..]).ok()?)),
@@ -888,9 +923,21 @@ impl Nodes {
             Some(home) => Some(View::restore(store, home)?),
             None => None,
         };
-        // Which client it was is not kept (the hold's bytes are as they
-        // were): each node taken back is a client of its own.
-        let client = self.new_client();
+        // Its client's still (`restored_client`). From a record that
+        // kept none: a view's nodes, by their home, one client - a
+        // session's - and any other a client of its own.
+        let client = match (old_client, &view) {
+            (Some(old), _) => self.restored_client(old),
+            (None, Some(view)) => match self.restored_homes.get(view.describe()) {
+                Some(&client) => client,
+                None => {
+                    let client = self.new_client();
+                    self.restored_homes.insert(String::from(view.describe()), client);
+                    client
+                }
+            },
+            (None, None) => self.new_client(),
+        };
         let node = Node { path, kind, access, may_touch: may_touch == 1, removed: removed == 1, gone: false, view, client };
         Some(self.insert(node))
     }
@@ -1101,6 +1148,10 @@ fn list_seen(store: &mut impl Store, dir: &str, from: u64, ids: bool, out: &mut 
 
 /// A node's record (`describe`) has a view: a bit of its fourth byte.
 const VIEWED: u8 = 2;
+/// A node's record (`describe`) has its client, eight bytes after the
+/// first four (unix-named-2's second review): a bit of its fourth byte.
+/// A record without - from a service before - is still read.
+const CLIENT: u8 = 4;
 
 /// STAT's payload in `out`, of `path`, as `view` may see it: a directory
 /// outside the home says no size, for `home`'s would tell how many users
@@ -2395,6 +2446,57 @@ mod tests {
         assert_eq!(read(&mut again, store, ann2, "home/bob/notes"), Err(Status::NotFound), "and still sees no other");
         assert_eq!(write(&mut again, store, ann2, "home/ann/mine", b"x"), Status::Ok);
         assert_eq!(nodes.describe(ROOT), None);
+    }
+
+    /// A service started again takes its nodes back as their clients'
+    /// (unix-named-2's second review): restored each as a client of its
+    /// own, a session with N directories open had N shares of the ports.
+    #[test]
+    fn a_restored_node_is_still_its_clients() {
+        let (mut store, mut nodes) = homes();
+        let (store, nodes) = (&mut store, &mut nodes);
+        let ann = view_of(nodes, store, "home/ann", true);
+        let file = open_node(nodes, store, ann, "home/ann/mine", open::READ | open::WRITE).unwrap();
+        let dir = open_node(nodes, store, ann, "etc", open::READ | open::DIRECTORY).unwrap();
+        let bob = view_of(nodes, store, "home/bob", true);
+        let private = twin_of(nodes, store, ROOT).unwrap();
+        let from_private = open_node(nodes, store, private, "etc", open::READ | open::DIRECTORY).unwrap();
+        // The new service opens one of its own first: a client the old
+        // numbers must not be taken for.
+        let mut again = Nodes::new(store);
+        let first = open_node(&mut again, store, ROOT, "etc", open::READ | open::DIRECTORY).unwrap();
+        let mut back = Vec::new();
+        for id in [ann, file, dir, bob, private, from_private] {
+            let restored = again.restore(store, &nodes.describe(id).unwrap()).unwrap();
+            back.push(again.client(restored).unwrap());
+        }
+        let first = again.client(first).unwrap();
+        assert_eq!((back[0], back[1], back[2]), (back[0], back[0], back[0]), "ann's session, one client: {back:?}");
+        assert_eq!(back[4], back[5], "the private root and what it opened");
+        let mut distinct = alloc::vec![back[0], back[3], back[4], first];
+        distinct.sort_unstable();
+        distinct.dedup();
+        assert_eq!(distinct.len(), 4, "{back:?} {first}");
+        assert!(back.iter().all(|&client| client > 1));
+        // The roots' clients are the roots' (a port bound on one).
+        assert_eq!((again.restored_client(ROOT as u64), again.restored_client(ROOT_READ_ONLY as u64)), (0, 1));
+        // A record from before clients were kept: a view's nodes by their
+        // home, one client; any other, a client of its own.
+        let old = |bytes: Vec<u8>| -> Vec<u8> {
+            assert_ne!(bytes[3] & CLIENT, 0);
+            let mut old = bytes[..4].to_vec();
+            old[3] &= !CLIENT;
+            old.extend_from_slice(&bytes[12..]);
+            old
+        };
+        let mut third = Nodes::new(store);
+        let mut back = Vec::new();
+        for id in [ann, file, dir, bob, private, from_private] {
+            let restored = third.restore(store, &old(nodes.describe(id).unwrap())).unwrap();
+            back.push(third.client(restored).unwrap());
+        }
+        assert_eq!((back[1], back[2]), (back[0], back[0]), "{back:?}");
+        assert!(back[3] != back[0] && back[4] != back[0] && back[4] != back[5], "{back:?}");
     }
 
     #[test]
