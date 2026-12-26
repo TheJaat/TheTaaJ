@@ -64,6 +64,13 @@ pub fn platform_node(platform: Handle, node: u32) -> Result<Handle, Error> {
     device(platform, op::PLATFORM, u64::from(node), 0)
 }
 
+/// Seals the platform handles (abi::device::PLATFORM_SEAL): no new
+/// platform device from now on, for any holder; one asked again exactly
+/// as granted is still given. Once the boot's asks are made.
+pub fn platform_seal(platform: Handle) -> Result<(), Error> {
+    device(platform, op::PLATFORM, op::PLATFORM_SEAL, 0).map(|_| ())
+}
+
 /// A platform device the AML describes (PC only; power's): `start` and
 /// `size` whole pages, `route` its line (`op::route(...)` or
 /// `op::NO_ROUTE`). The kernel refuses memory, the kernel's pages, other

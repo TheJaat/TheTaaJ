@@ -516,11 +516,16 @@ impl Firmware {
                 Err(error) => println!("[power] ACPI-only: {described} - the kernel refused it ({error:?})"),
             }
         }
-        // Every controller asked: the platform handle is let go, so that
-        // nothing power runs later - the AML's methods among it - can ask
-        // with it (the review of platform-dev-1). A power started again
-        // is given it again by init.
+        // Every controller asked: the platform handles are sealed - no
+        // new platform device for anyone from now on, a power started
+        // again given only what was granted (the third review of
+        // platform-dev-1) - and this one let go, so that nothing power
+        // runs later, the AML's methods among it, can ask with it. A power
+        // started again is given it again by init.
         if let Some(platform) = platform {
+            if let Err(error) = taaj::device::platform_seal(platform) {
+                println!("[power] the platform handle could not be sealed ({error:?})");
+            }
             let _ = taaj::close(platform);
         }
         for pin in &pins {

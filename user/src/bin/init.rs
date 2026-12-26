@@ -3757,6 +3757,19 @@ fn main() -> i64 {
     if let (Some(slot), false, false) = (boot_slot, recovery, recovering) {
         start_kernels(launcher, slot, kernels_names_tx);
     }
+    // The platform handles sealed (the third review of platform-dev-1):
+    // the device tree's nodes the `dt` rows name were asked for above,
+    // and no new platform device is given from now on - a driver started
+    // again is given its node's device again. On a PC power seals once
+    // it has asked for what the AML describes (it runs on, and its asks
+    // may come after this); init asks for nothing with the handle there,
+    // and keeps it only to give a power started again.
+    if platform != 0 && !power.is_some_and(|(info, _, _)| info.kind == abi::power::ACPI) {
+        match taaj::device::platform_seal(platform) {
+            Ok(()) => println!("[init] the platform handle sealed: no new platform device from now on"),
+            Err(error) => println!("[init] the platform handle could not be sealed ({error:?})"),
+        }
+    }
     // And the packages tried (J102): came up, by the same rule - not in a
     // recovery start, nor when init was started again.
     if !recovery && !recovering {
@@ -3977,10 +3990,14 @@ fn main() -> i64 {
         }
         if index == watch_index {
             // WATCH (K159) with its one handle, passed on to power as it
-            // is (and I2C_HID and PLATFORM_DEVICES, below); anything else,
-            // or power not there, and the handle is
-            // closed - the program sees its channel close.
-            let mut asked = [0u8; 8];
+            // is, and I2C_HID (below); anything else - PLATFORM_DEVICES
+            // among it, which comes only on gpio's and i2chid's own
+            // channels (the review of platform-dev-1) - or power not
+            // there, and the handles are closed: the program sees its
+            // channel close. Received whole, however long (the third
+            // review): a message too long for the buffer would stay
+            // queued, and wake init for good.
+            let mut asked = [0u8; abi::MESSAGE_MAX as usize];
             let mut handles = [0u64; abi::MESSAGE_HANDLES_MAX as usize];
             let Ok((n, count)) = taaj::receive(watch_in, &mut asked, &mut handles) else { continue };
             let running = services.iter().any(|s| s.name == "power" && !s.given_up);
@@ -4006,7 +4023,8 @@ fn main() -> i64 {
             } else {
                 (platform_i2c_in, devices::power::PLATFORM_FOR_I2C)
             };
-            let mut asked = [0u8; 8];
+            // Whole, however long, as on power.watch (above).
+            let mut asked = [0u8; abi::MESSAGE_MAX as usize];
             let mut handles = [0u64; abi::MESSAGE_HANDLES_MAX as usize];
             let Ok((n, count)) = taaj::receive(channel, &mut asked, &mut handles) else { continue };
             let running = services.iter().any(|s| s.name == "power" && !s.given_up);

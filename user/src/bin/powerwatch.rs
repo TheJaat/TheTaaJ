@@ -19,8 +19,13 @@
 //! `platform` (the review of platform-dev-1): asks on power.watch for
 //! the platform devices (abi::power::PLATFORM_DEVICES), as the gpio
 //! driver once did - which init must refuse a program: the channel
-//! closes with nothing told. `powerwatch: platform devices refused` (0)
-//! or `powerwatch: platform devices GIVEN: N` (1).
+//! closes with nothing told. Before it, a message longer than any
+//! power.watch takes, with a channel too: init must drop it and close
+//! that channel, not leave it queued in front of the ask (the third
+//! review). `powerwatch: platform devices refused, both closed` (0);
+//! `powerwatch: platform devices refused, ... not closed` (1) if init
+//! closed one channel or the other within 10 seconds; or
+//! `powerwatch: platform devices GIVEN: N` (1).
 
 #![no_std]
 #![no_main]
@@ -51,37 +56,61 @@ fn ask_platform() -> i64 {
         eprintln!("powerwatch: no power.watch");
         return 2;
     };
-    let Ok((ours, theirs)) = taaj::channel_create() else {
+    let (Ok((big_ours, big_theirs)), Ok((ours, theirs))) = (taaj::channel_create(), taaj::channel_create()) else {
         let _ = taaj::close(watch);
         return 2;
     };
+    // First the oversized message, then the ask, in that order.
+    let big = [0x5Au8; 64];
     let mut ask = [0u8; 2];
     let n = protocols::power::PlatformDevices { asker: devices::power::PLATFORM_FOR_GPIO }.encode(&mut ask).unwrap_or(0);
-    let sent = taaj::send(watch, &ask[..n], &[theirs]);
+    let sent = taaj::send(watch, &big, &[big_theirs]).and_then(|()| taaj::send(watch, &ask[..n], &[theirs]));
     let _ = taaj::close(watch);
     if sent.is_err() {
-        let _ = taaj::close(ours);
-        let _ = taaj::close(theirs);
+        for handle in [big_ours, big_theirs, ours, theirs] {
+            let _ = taaj::close(handle);
+        }
         eprintln!("powerwatch: power.watch did not take the question");
         return 2;
     }
+    // Each channel: closed by init (true), or still open at the deadline;
+    // and how many devices came on it.
     let deadline = taaj::ticks() + 10 * abi::TICKS_PER_SECOND;
-    let mut message = [0u8; 512];
-    let mut handles = [0u64; 1];
-    let mut given = 0;
-    while let Ok((_, count)) = taaj::receive_until(ours, &mut message, &mut handles, deadline) {
-        if count == 1 {
-            given += 1;
-            let _ = taaj::close(handles[0]);
+    let wait = |channel: u64| {
+        let mut message = [0u8; 512];
+        let mut handles = [0u64; 1];
+        let mut given = 0;
+        let closed = loop {
+            match taaj::receive_until(channel, &mut message, &mut handles, deadline) {
+                Ok((_, count)) => {
+                    if count == 1 {
+                        given += 1;
+                        let _ = taaj::close(handles[0]);
+                    }
+                }
+                Err(abi::Error::TimedOut) => break false,
+                Err(_) => break true,
+            }
+        };
+        let _ = taaj::close(channel);
+        (closed, given)
+    };
+    let (big_closed, big_given) = wait(big_ours);
+    let (closed, given) = wait(ours);
+    match (given + big_given, big_closed, closed) {
+        (0, true, true) => {
+            println!("powerwatch: platform devices refused, both closed");
+            0
         }
-    }
-    let _ = taaj::close(ours);
-    if given == 0 {
-        println!("powerwatch: platform devices refused");
-        0
-    } else {
-        println!("powerwatch: platform devices GIVEN: {given}");
-        1
+        (0, big_closed, closed) => {
+            let said = |c: bool| if c { "closed" } else { "not closed" };
+            println!("powerwatch: platform devices refused, the oversized message {}, the ask {}", said(big_closed), said(closed));
+            1
+        }
+        (given, _, _) => {
+            println!("powerwatch: platform devices GIVEN: {given}");
+            1
+        }
     }
 }
 
