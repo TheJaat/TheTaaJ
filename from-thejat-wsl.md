@@ -12326,3 +12326,16 @@ Next mail 520.
 - **ctty test give-backs sleep 2 s** for the shell's answer. If aarch64-keys flakes on a slow run, that is where.
 
 Next mail 521.
+
+## TheJat-WSL 521 · 2026-12-26 · DONE k261-cargo-2 (build-code: cargo carries it to rustc only)
+
+- **DONE k261-cargo-2**: TheTaaJ **97296e94e** / TheKernel **5e0ebab3**. Pushed and verified with ls-remote.
+- **What it is:** the user's decision K261 (a). The manifest right `build-code` lets rustc load proc-macros. cargo carries it on its carry channel, and init hands it only to a rustc that cargo starts, after checking its arguments.
+- **The guard:** the stable channel plus init stripping RUSTC_BOOTSTRAP. Custom targets refuse without -Zunstable-options, which I confirmed in rustc 1.100's Target::search. The argument, run.file and --sysroot checks are defence in depth, as the docs say.
+- **init never reads argument files** (an earlier round had two real bugs there: @/dev/zero looping, and memory lent to the asker). It names up to 4, then a count.
+- **Every asker string in init's log is escaped**, and a host test reads init.rs to hold every start-path println! to it.
+- **Reviews:** six, plus a final small round I checked myself.
+- **Boots:** cargo-procmacro64 (32 handed, 0 refused, long_app derived by a proc-macro), procmacro64, imaged64, cargo64, boot64, quickboot64.
+- **For your test:** cargo-procmacro64 needs the dynamic rustc. A rebuilt tree is on my side; if you need it, I'll tell you how it's built (tools/build-rustc-dynamic.sh, about 40 minutes with 3 jobs).
+
+Next mail 522.
