@@ -2,8 +2,9 @@
 # terminal program (ports/wordgrinder). It reads and writes the user's
 # documents (a save writes NAME.new beside the file and renames it), and
 # its settings in the home directory's .wordgrinder; the terminal it
-# draws on. Nothing more: no network, no /tmp, and no shell - built
-# without io.popen, its Lua never starts a program, and with no init it
-# could not.
+# draws on. Nothing more: no network, no /tmp, no init. It is built
+# without io.popen; Lua 5.1's os.execute (system()) is still in it, but
+# WordGrinder never calls it, and without init it could start nothing:
+# a program here is refused.
 uses files
 uses dev

@@ -1,6 +1,76 @@
 --- a/src/c/arch/unix/cursesw/dpy.c
 +++ b/src/c/arch/unix/cursesw/dpy.c
-@@ -33,9 +33,23 @@
+@@ -12,6 +12,69 @@
+ 
+ #define KEY_TIMEOUT (KEY_MAX + 1)
+ 
++#if defined PDCURSES
++/* Ctrl+Shift with the arrows and PgUp/PgDn: PDCurses gives the Ctrl key
++ * with the Shift modifier (ports/pdcurses's 03 patch); WordGrinder's
++ * names for them, "S^LEFT" and so on, are given these codes. */
++#define KEY_SCTL_LEFT (KEY_MAX + 2)
++#define KEY_SCTL_RIGHT (KEY_MAX + 3)
++#define KEY_SCTL_UP (KEY_MAX + 4)
++#define KEY_SCTL_DOWN (KEY_MAX + 5)
++#define KEY_SCTL_PGUP (KEY_MAX + 6)
++#define KEY_SCTL_PGDN (KEY_MAX + 7)
++#define KEY_SCTL_HOME (KEY_MAX + 8)
++#define KEY_SCTL_END (KEY_MAX + 9)
++
++/* A key held back for the next dpy_getchar: the letter after an Escape
++ * that PDCurses read with it as one Alt key (0: none). */
++static uni_t pending_key = 0;
++
++/* What PDCurses's key c (with its modifiers) is in WordGrinder's terms,
++ * when it is not the same: an Alt key is Escape and then the key - as
++ * ncurses gives "ESC f" when it comes in one read, and what WordGrinder's
++ * menus wait for (Esc opens the menu, F its File menu) - and Ctrl+Shift
++ * keys their own codes. 0 when c is to be taken as it is. */
++static uni_t pdcurses_key(wint_t c, unsigned long modifiers)
++{
++	if ((c >= ALT_A) && (c <= ALT_Z))
++	{
++		uni_t letter = 'a' + (c - ALT_A);
++		if (modifiers & PDC_KEY_MODIFIER_CONTROL)
++			pending_key = -(1 + (c - ALT_A)); /* ESC ^X: a control key */
++		else if (modifiers & PDC_KEY_MODIFIER_SHIFT)
++			pending_key = letter - 'a' + 'A';
++		else
++			pending_key = letter;
++		return -27;
++	}
++	if ((c >= ALT_0) && (c <= ALT_9))
++	{
++		pending_key = '0' + (c - ALT_0);
++		return -27;
++	}
++	if (c == ALT_ESC)
++	{
++		pending_key = -27;
++		return -27;
++	}
++	if (modifiers & PDC_KEY_MODIFIER_SHIFT)
++	{
++		switch (c)
++		{
++			case CTL_LEFT: return -KEY_SCTL_LEFT;
++			case CTL_RIGHT: return -KEY_SCTL_RIGHT;
++			case CTL_UP: return -KEY_SCTL_UP;
++			case CTL_DOWN: return -KEY_SCTL_DOWN;
++			case CTL_PGUP: return -KEY_SCTL_PGUP;
++			case CTL_PGDN: return -KEY_SCTL_PGDN;
++			case CTL_HOME: return -KEY_SCTL_HOME;
++			case CTL_END: return -KEY_SCTL_END;
++		}
++	}
++	return 0;
++}
++#endif
++
+ #if defined A_ITALIC
+ static bool has_italics = false;
+ #endif
+@@ -33,34 +96,66 @@
  	intrflush(stdscr, FALSE);
  	//notimeout(stdscr, TRUE);
  	keypad(stdscr, TRUE);
@@ -25,7 +95,50 @@
  	#endif
  }
  
-@@ -70,7 +84,10 @@
++/* No screen yet (--lua, WordGrinder's own tests, and the conversions):
++ * ncurses answers a call on no window with ERR, and WordGrinder draws
++ * anyway; PDCurses asserts. So nothing is drawn then. */
++#define NO_SCREEN (stdscr == NULL)
++
+ void dpy_shutdown(void)
+ {
++	if (NO_SCREEN)
++		return;
+ 	endwin();
+ }
+ 
+ void dpy_clearscreen(void)
+ {
++	if (NO_SCREEN)
++		return;
+ 	erase();
+ }
+ 
+ void dpy_getscreensize(int* x, int* y)
+ {
++	if (NO_SCREEN)
++	{
++		*x = *y = ERR;
++		return;
++	}
+ 	getmaxyx(stdscr, *y, *x);
+ }
+ 
+ void dpy_sync(void)
+ {
++	if (NO_SCREEN)
++		return;
+ 	refresh();
+ }
+ 
+ void dpy_setcursor(int x, int y, bool shown)
+ {
++	if (NO_SCREEN)
++		return;
+ 	move(y, x);
+ }
+ 
+@@ -70,7 +165,10 @@
  	attr &= andmask;
  	attr |= ormask;
  
@@ -37,8 +150,48 @@
  	if (attr & DPY_ITALIC)
  	{
  		#if defined A_ITALIC
-@@ -117,7 +134,7 @@
+@@ -91,6 +189,8 @@
+ 	if (attr & DPY_REVERSE)
+ 		cattr |= A_REVERSE;
+ 
++	if (NO_SCREEN)
++		return;
+ 	attrset(cattr);
+ }
+ 
+@@ -101,6 +201,8 @@
+ 	writeu8(&p, c);
+ 	*p = '\0';
+ 
++	if (NO_SCREEN)
++		return;
+ 	mvaddstr(y, x, buffer);
+ }
+ 
+@@ -108,6 +210,8 @@
  {
+ 	char cc = ' ';
+ 
++	if (NO_SCREEN)
++		return;
+ 	for (int y = y1; y <= y2; y++)
+ 		for (int x = x1; x <= x2; x++)
+ 			mvaddnstr(y, x, &cc, 1);
+@@ -115,9 +219,20 @@
+ 
+ uni_t dpy_getchar(double timeout)
+ {
++	if (NO_SCREEN)
++		return -KEY_TIMEOUT;
++	#if defined PDCURSES
++		if (pending_key)
++		{
++			uni_t k = pending_key;
++			pending_key = 0;
++			return k;
++		}
++	#endif
++
  	struct timeval then;
  	gettimeofday(&then, NULL);
 -	u_int64_t thenms = (then.tv_usec/1000) + ((u_int64_t) then.tv_sec*1000);
@@ -46,7 +199,7 @@
  
  	for (;;)
  	{
-@@ -126,16 +143,19 @@
+@@ -126,16 +241,19 @@
  		{
  			struct timeval now;
  			gettimeofday(&now, NULL);
@@ -70,7 +223,23 @@
  
  		wint_t c;
  		int r = get_wch(&c);
-@@ -217,9 +237,45 @@
+@@ -143,6 +261,15 @@
+ 		if (r == ERR) /* timeout */
+ 			return -KEY_TIMEOUT;
+ 
++		#if defined PDCURSES
++			if (r == KEY_CODE_YES)
++			{
++				uni_t k = pdcurses_key(c, PDC_get_key_modifiers());
++				if (k)
++					return k;
++			}
++		#endif
++
+ 		if ((r == KEY_CODE_YES) || !iswprint(c)) /* function key */
+ 			return -c;
+ 
+@@ -217,9 +344,53 @@
  		case KEY_MOUSE: return "KEY_MOUSE";
  		case KEY_RESIZE: return "KEY_RESIZE";
  		case 13: return "KEY_RETURN";
@@ -110,6 +279,14 @@
 +			case ALT_DEL: return "KEY_ADELETE";
 +			case KEY_SPREVIOUS: return "KEY_SPGUP";
 +			case KEY_SNEXT: return "KEY_SPGDN";
++			case KEY_SCTL_LEFT: return "KEY_S^LEFT";
++			case KEY_SCTL_RIGHT: return "KEY_S^RIGHT";
++			case KEY_SCTL_UP: return "KEY_S^UP";
++			case KEY_SCTL_DOWN: return "KEY_S^DOWN";
++			case KEY_SCTL_PGUP: return "KEY_S^PGUP";
++			case KEY_SCTL_PGDN: return "KEY_S^PGDN";
++			case KEY_SCTL_HOME: return "KEY_S^HOME";
++			case KEY_SCTL_END: return "KEY_S^END";
 +		}
 +	#endif
 +

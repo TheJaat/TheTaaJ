@@ -177,12 +177,10 @@ fi
 # (patches/01). sc's build of the same library (build-sc.sh) is narrow
 # and separate: libpdcurses.a there, libpdcursesw.a here.
 PDC_DEFS="-DPDC_WIDE -DPDC_FORCE_UTF8"
-# NDEBUG for the library alone: WordGrinder without a screen (--lua, its
-# own tests; office-wg-1's Bugs) draws on no window, which ncurses
-# answers with ERR. PDCursesMod does too, after an assert(win) that
-# aborts first: its 92 assert(win)s and assert(stdscr)s are each followed
-# by that check (or need none: is_idlok's), read in 4.5.4.
-PDC_ONLY="-DNDEBUG"
+# PDCursesMod's asserts stay on, as its own build has them (and sc's):
+# WordGrinder without a screen (--lua, its own tests) no longer calls
+# curses (patches/01), and what the terminal sends is checked, not
+# asserted (ports/pdcurses's 03 patch).
 # build.lua's flags for the static curses build: the version and file
 # format (the Makefile's), no encryption in minizip, its own wcwidth
 # (EMULATED_WCWIDTH: TheTaaJ's libc has a wcwidth, but WordGrinder's
@@ -207,7 +205,7 @@ compile() { # SOURCE OBJECT FLAGS...
 # PDCursesMod: the core and the VT port (build-sc.sh's list and its
 # _POSIX_C_SOURCE, for clock_gettime).
 for source in "$PDC"/pdcurses/*.c "$PDC"/vt/*.c; do
-    compile "$source" "$OBJ/pdc-$(basename "$source" .c).o" $PDC_DEFS $PDC_ONLY -D_POSIX_C_SOURCE=200809L -I "$PDC" -w
+    compile "$source" "$OBJ/pdc-$(basename "$source" .c).o" $PDC_DEFS -D_POSIX_C_SOURCE=200809L -I "$PDC" -w
 done
 if [ ! -f "$OUT/libpdcursesw.a" ] || [ -n "$(find "$OBJ" -name 'pdc-*.o' -newer "$OUT/libpdcursesw.a")" ]; then
     rm -f "$OUT/libpdcursesw.a.new"
@@ -263,5 +261,4 @@ if [ ! -f "$program" ] || [ -n "$(find $objects "$OUT/libpdcursesw.a" "$LIBZ_A" 
     fi
     mv "$program.new" "$program"
 fi
-cp "$WG/README.wg" "$OUT/README.wg"
 echo "build-wordgrinder: $program ($(wc -c < "$program") bytes)"

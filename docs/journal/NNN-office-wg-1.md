@@ -72,8 +72,9 @@ Measured on 2026-12-26 from both trees:
 1. **Nothing ran without a screen: every one of WordGrinder's own tests aborted** (host, before any TheTaaJ build).
    - Evidence: 65 of 65 tests failed, each with `wordgrinder: pdcurses/pdcurses/getyx.c:129: int getmaxy(const WINDOW *): Assertion 'win' failed.`. With that one guarded, 16 still failed in `move.c:44: Assertion 'stdscr' failed`.
    - Cause: `--lua` (the tests, and any script) runs with no curses screen, and WordGrinder still asks its size and draws. ncurses answers a call on no window with ERR. PDCursesMod does too, but first runs `assert(win)`, which aborts. Its own Makefile does not define NDEBUG.
-   - Fix: libpdcursesw.a compiled with `-DNDEBUG` (tools/build-wordgrinder.sh, PDC_ONLY, with why). Read in 4.5.4: its 92 `assert(win)` and `assert(stdscr)` calls are each followed by the same check returning ERR, or need none (is_idlok). A first fix guarding dpy_getscreensize alone was dropped.
-   - Proof: 65 of 65 pass. Mutant: without NDEBUG, 0 of 65 pass.
+   - Fix, first commit: libpdcursesw.a compiled with `-DNDEBUG`. **Replaced after the review** (Bugs, 11): NDEBUG also removed the one guard in the key reader. Now PDCursesMod's asserts stay on, as in its own build and in sc's. patches/01 makes the curses frontend draw nothing while there is no screen (`NO_SCREEN`: dpy_shutdown, clearscreen, getscreensize (ERR, as ncurses), sync, setcursor, setattr, writechar, cleararea; getchar times out).
+   - The first commit's claim, that PDCursesMod's 92 window asserts are each followed by the same check, holds for those asserts only. It was never true of the library's asserts as a whole: the key reader's guarded memory (Bugs, 11).
+   - Proof: 65 of 65 pass. Mutant: without the guard in dpy_getscreensize, the tests abort in getmaxy's assert again.
 2. **Bold words were drawn plain** (host pty, then the fix checked in the boot build).
    - Evidence: the escape sequences WordGrinder's screen sent while a bold word was typed were 35 × `ESC[0m`, `ESC[39m` and `ESC[49m`, and 8 × `ESC[7m`, with no `ESC[1m` at all.
    - Cause: PDCursesMod's VT port sends `ESC [ 1 m` only if `SP->termattrs` has A_BOLD (vt/pdcdisp.c:304), which only `PDC_set_bold(TRUE)` sets. Otherwise bold is a brighter colour, and of the default colour that is no change.
@@ -119,6 +120,33 @@ Measured on 2026-12-26 from both trees:
 
 Not a bug, checked: WordGrinder's Markdown export writes bold as `<b>...</b>` (inline HTML, which Markdown allows); that is upstream's choice (src/lua/export/markdown.lua), and the host's export is the same.
 
+11. **A stack overrun in PDCursesMod's key reader** (found by the review of the first commit; in sc's build too).
+    - Evidence (vt/pdckbd.c, 4.5.4):
+      - `_look_up_key` copies an Escape, the `count` bytes read and a zero into `char definition[MAX_COUNT]` (15 bytes). PDC_get_key's Escape loop passes up to 15, so a 14- or 15-byte sequence writes 1 or 2 bytes past it.
+      - The one guard, `assert(count < sizeof(definition) - 2)`, aborts sc (asserts on), and was gone under the first commit's NDEBUG.
+      - A sequence no key is bound to (`ESC [ 1 ; 7 C`, a burst of Ctrl+Shift+arrows, which PDCursesMod did not know) made the loop take the keys after it as part of it, up to the limit.
+      - The SGR mouse branch used x and y unset when the report had fewer than three numbers (an assert again). Broken UTF-8 hit asserts as well.
+    - Reproduced: ports/pdcurses/keys-test.py, without the fix, sc ended while reading the keys (SIGABRT from the assert); wg-pty-test.py likewise for WordGrinder.
+    - Fix: ports/pdcurses/patches/03-key-reader.patch, applied to both builds (build-sc.sh and build-wordgrinder.sh apply every patch there):
+      - the buffer is MAX_COUNT + 2, and a count outside 1..MAX_COUNT is no key;
+      - an unknown sequence ends at its final byte (0x40-0x7e after `ESC [`, not `ESC [ M`, the old mouse report) and is dropped alone;
+      - `ESC [ 1 ; 6 A-D, F, H` and `ESC [ 5/6 ; 6 ~` are decoded as the Ctrl keys with Shift too;
+      - a malformed SGR report and broken UTF-8 return no key instead of asserting.
+    - Proof: keys-test.py (`make sc-keys-test`, now part of wordgrinder-host-test) passes. It sends:
+      - a 15-byte sequence that never ends;
+      - 40 digits after `ESC [`;
+      - eight `ESC [ 1 ; 6 C` in one write;
+      - SGR reports with two numbers;
+      - three kinds of broken UTF-8.
+
+      sc keeps going and saves the cell typed afterwards. The mutants are under Tests.
+12. **Ctrl+Shift selections and Alt keys** (the review).
+    - Cause: PDCurses gives Ctrl+Shift+Right as CTL_RIGHT with the Shift modifier (after patch 03), which WordGrinder named "^RIGHT". Esc and a letter in one read (Alt+F, or Esc-F typed quickly) came as PDCurses's ALT_F, which no WordGrinder key matches. ncurses gives Escape, then F, which opens the menu and then its File menu.
+    - Fix (patches/01):
+      - the Ctrl keys with Shift get codes of their own, named "S^LEFT", "S^RIGHT", "S^UP", "S^DOWN", "S^PGUP", "S^PGDN", "S^HOME" and "S^END";
+      - ALT_A..Z (Shift: the capital; Ctrl: the control key), ALT_0..9 and ALT_ESC are given as Escape, with the second key held for the next read.
+    - Proof: wg-pty-test.py sends three `ESC [ 1 ; 6 C` in one write from a line's start and types over the selection ("P 3 four!"). It sends `ESC f` in one write, and the File menu ("Save document set") is drawn. Mutants are under Tests.
+
 ## For libc
 
 - `u_int64_t` (and BSD's other `u_int*_t`) in sys/types.h: glibc and the BSDs have them; WordGrinder's patch works round it.
@@ -140,7 +168,7 @@ Not a bug, checked: WordGrinder's Markdown export writes bold as `<b>...</b>` (i
     - CTL_PGDN named `^PGUP`;
     - no `PDC_set_bold`;
     - no HOME fallback (patches/02).
-  - Killed by wg-suite.sh: no `-DNDEBUG` for PDCurses (0 of 65).
+  - Killed by wg-suite.sh: no `-DNDEBUG` for PDCurses (0 of 65). That was the first commit; NDEBUG is gone since (Bugs, 1 and 11).
   - Killed by the boot: libc's root check absent. That was the first wordgrinder64-test, before the fix: wordgrinder exited 1.
   - **Survived: attributes in an int.** A_DIM, the only attribute it breaks, is drawn only in a margin view mode, which neither test opens; the fix rests on reading curses.h (Bugs, 9).
 - `cd servicefile && cargo test --release`: 56 + 6 passed, the manifests' list (user_files) among them.
@@ -173,6 +201,33 @@ Not a bug, checked: WordGrinder's Markdown export writes bold as `<b>...</b>` (i
   Found and fixed during it:
   - the first comments said every attribute was lost in an int (wrong: only A_DIM, bit 31);
   - "every assert is followed by a check" was wrong for PDCursesMod as a whole, and is now said of its window asserts only, which were read.
+
+### After the review (second commit)
+
+- `make wordgrinder-host-test`: sc-keys-test passed; WordGrinder's own tests, 65 of 65; wg-pty-test.py passed, with the new steps (the Ctrl+Shift burst, unknown and overlong sequences, Esc-F).
+- **Mutants** (each applied alone to the built trees, both builds where the file is PDCursesMod's, rebuilt, every host test run, restored):
+  - Killed by wg-pty-test.py:
+    - the final-byte stop removed;
+    - `[1;6C` taken out of the table;
+    - Ctrl+Shift not mapped in dpy.c;
+    - the Alt letter not split;
+    - the held key never given.
+  - Killed by keys-test.py:
+    - the UTF-8 check put back as an assert;
+    - the SGR check put back as an assert. It first survived: `ESC [ < x;y;z M` ends at its first letter by the new final-byte rule, so it never reached the mouse branch. The test now sends `ESC [ < 12;34 M`, and the mutant is killed.
+  - Killed by wg-suite.sh: the no-screen guard taken out of dpy_getscreensize.
+  - Without patch 03 at all: both keys-test.py (sc) and wg-pty-test.py (WordGrinder) fail, the program ended by the assert.
+  - **Survived: the buffer back at MAX_COUNT with the count check kept.** That is a 1-2 byte overrun at count 14-15, which nothing notices without a sanitizer; the fix rests on reading the code.
+- Built: wordgrinder64 and wordgrinder-aarch64, sc64 and sc-aarch64, iso64.
+- Boots, one after another in one boot slot: `make wordgrinder64-test` **passed**, `make sc64-test` **passed** (sc rebuilt with patch 03), `make quickboot64-test` **passed** (2.09 s). boot64-test was not run again: nothing it covers changed since the first commit's run (libc untouched).
+- Reviewed (the second diff, before its commit):
+  - patch 03's bounds: c[] and tbuff[] indices at every count;
+  - the final-byte rule against the traditional `ESC [ M` report (excluded) and the SGR report (parameter bytes only until its `M`/`m`);
+  - the held key: one at a time, given before anything is read;
+  - the new key codes sit past KEY_TIMEOUT and collide with nothing PDCurses returns;
+  - the NO_SCREEN guards cover every curses call in the frontend but initscr's own;
+  - no host paths in the committed files.
+- The manifest's comment now says that os.execute is still in Lua, and that without init it is refused. README.wg is no longer copied into the build output, since nothing installed it.
 
 ## What is left (the office part of K236)
 

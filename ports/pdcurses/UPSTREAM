@@ -22,9 +22,9 @@ every attribute fits in an int (sc keeps them in one: office-1's Bugs, 1).
 Built a second time, for WordGrinder (ports/wordgrinder, office-wg-1, by
 tools/build-wordgrinder.sh, in its own directory): wide characters and
 UTF-8 (PDC_WIDE, PDC_FORCE_UTF8), the default 64-bit chtype (CHTYPE_32
-would cut a wide character to 16 bits), and NDEBUG (WordGrinder without
-a screen calls curses on no window, which this library answers ERR after
-an assert that would abort). Same release, same patches.
+would cut a wide character to 16 bits). Its asserts stay on, as in
+sc's build: WordGrinder calls no curses without a screen (its own
+patches/01). Same release, same patches.
 
 The patches (patches/, in order):
 
@@ -35,6 +35,25 @@ The patches (patches/, in order):
   02-posix-vdisable.patch  vt/pdcscrn.c: _POSIX_VDISABLE (0, Linux's)
                          when unistd.h has none - TheTaaJ's libc has none
                          yet (written down for libc's owner)
+  03-key-reader.patch    vt/pdckbd.c, the key reader (office-wg-1, after
+                         its review):
+                         - an unknown control sequence of 14 or 15 bytes
+                           wrote past the 15-byte buffer of _look_up_key
+                           on the stack - only an assert stood in the way
+                           (sc aborted; under NDEBUG, an overrun); the
+                           buffer now holds any count the reader passes,
+                           and a longer one is no key;
+                         - an unknown sequence ends at its final byte
+                           (0x40-0x7e after "ESC ["), dropped there, not
+                           eating the keys typed after it;
+                         - Ctrl+Shift with the arrows, Home, End, PgUp
+                           and PgDn (xterm's "1;6") decoded, as the Ctrl
+                           keys with the Shift modifier too;
+                         - a malformed SGR mouse report and broken UTF-8
+                           are dropped, not asserted (x and y were used
+                           unset under NDEBUG).
+                         ports/pdcurses/keys-test.py (make sc-keys-test)
+                         sends all of it to the host's sc.
 
 Not changed, but to know: TheTaaJ's terminal sends Enter as "\n" in every
 mode (no ICRNL to turn off: libc/include/termios.h), where a Unix one in

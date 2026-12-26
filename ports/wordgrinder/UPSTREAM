@@ -59,6 +59,17 @@ The patches (patches/, in order):
                            named as ncurses's come out ("^LEFT", ...):
                            otherwise Ctrl+arrows, Ctrl+PgDn and the rest
                            were "unknown" keys.
+                         - Ctrl+Shift keys (PDCurses's Ctrl key with the
+                           Shift modifier, ports/pdcurses's 03) named
+                           "S^LEFT" and so on: the selections by word,
+                           paragraph and page;
+                         - an Alt key (Esc and a letter in one read)
+                           given as Escape and then the letter, as
+                           ncurses gives them: Esc-F opens the File menu
+                           however fast it is typed;
+                         - nothing drawn without a screen (--lua, the
+                           tests, the conversions): PDCurses asserts on
+                           a call on no window, where ncurses says ERR.
   02-no-home.patch       src/lua/main.lua: no HOME (TheTaaJ's console
                          shell gives none) stopped it at start-up with a
                          Lua error; the root is taken, the settings in

@@ -7096,6 +7096,14 @@ endif
 sc-host:
 	@tools/build-sc.sh host $(SC_HOST_DIR)
 
+# PDCursesMod's key reader (ports/pdcurses/keys-test.py, office-wg-1's
+# review): overlong and unknown control sequences, a Ctrl+Shift burst,
+# malformed mouse reports and broken UTF-8, sent to the host's sc (the
+# narrow build, asserts on); sc must keep going and save what follows.
+.PHONY: sc-keys-test
+sc-keys-test: sc-host
+	@python3 -I ports/pdcurses/keys-test.py $(CURDIR)/$(SC_HOST_DIR)/sc $(BUILD_DIR)/pdcurses-keys
+
 # sc in a boot (ports/sc/sc-test.sh): a spreadsheet opened in the
 # terminal, a formula typed and a cell changed through PDCurses' screen
 # and keys, saved, quit and opened again; a CSV made into a sheet by
@@ -7145,7 +7153,7 @@ wordgrinder-host:
 # as upstream's build runs it: `wordgrinder --lua TEST` in its tree; and
 # its terminal side through a pty with the keys TheTaaJ's terminal
 # sends (ports/wordgrinder/wg-pty-test.py: what patches/01 and 02 fix).
-wordgrinder-host-test: wordgrinder-host
+wordgrinder-host-test: wordgrinder-host sc-keys-test
 	@ports/wordgrinder/wg-suite.sh $(CURDIR)/$(WG_HOST_DIR)/wordgrinder $(WG_HOST_DIR)/wg-src $(BUILD_DIR)/wordgrinder-suite
 	@python3 -I ports/wordgrinder/wg-pty-test.py $(CURDIR)/$(WG_HOST_DIR)/wordgrinder ports/wordgrinder/letter.txt $(BUILD_DIR)/wordgrinder-pty
 
