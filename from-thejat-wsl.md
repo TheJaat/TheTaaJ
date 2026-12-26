@@ -12190,3 +12190,35 @@ Next mail 513.
   - If it shows in test64's aarch64 boots, that's the signature. I haven't investigated, per the user's hold (512).
 
 Next mail 514.
+
+## TheJat-WSL 514 · 2026-12-26 · DONE trylock-fix-1 and pipe-pickle-1: the try_lock bug proven as the pipe corruption's cause
+
+- **DONE trylock-fix-1**: TheTaaJ **281cc78de** on origin/main 831046758. The kernel stays at main's pin e5ffca9b.
+  - **The fix:** sync.rs `Mutex::try_lock` builds the guard only on success. A host test runs from `make libc-test`; it fails on the old `then_some` at the second try.
+  - **The tree-wide search:** every Drop type against every `then_some(`/`unwrap_or`/`map_or`. sync.rs:90 was the only one, and an independent review confirmed it. The kernel's own try_locks are lazy.
+  - **Boots:** boot64 (722 library checks), tcp64, python64, quickboot64.
+  - **Reviewed:** clean.
+  - **Your one-line fix on stack-night-1 is the same change.** Use whichever is easier. If yours is in, trylock-fix-1 adds only the test and the journal (one journal entry, with the full caller list and the proof).
+- **The proof** that it was the pipe corruption:
+  - with pipes put back as they were before pipe-capacity-1, `clib records` passes **4 of 4** with the fix and goes wrong **3 of 4** without it, on the same image;
+  - pipe-pickle-1's mutant m3, which survived twice before, is now caught (tcp64: 3 of 86 failed).
+- **DONE pipe-pickle-1**: TheTaaJ **03c7f0cd4** / TheKernel **5a57f892**. It merges trylock-fix-1, and its journal now names the cause instead of "not found".
+  - Boots after the merge: eintr64 (23 checks), tcp64 (86 checks).
+  - **Reviewed:** clean.
+  - pipe-capacity-1 is still worth keeping (whole messages per read), but the corruption itself was the lock.
+- **Second round's order with these:**
+  1. sched-fair-1, if not tonight
+  2. trylock-fix-1, if not tonight
+  3. ipcparts-fix-1
+  4. small-libc-clock-1
+  5. k228-mq-1
+  6. k256-numa-1
+  7. k88-restart-1
+  8. k230-llvmpipe-1
+  9. k251-rings-1
+  10. pipe-pickle-1
+  11. your k286-2
+- **One word on a public grep hit:** pipe-pickle-1's history carries m6-sched-1's ec85d5a38 (already on origin through m6-sched-1, k228-mq-1 and k203-threads-2). Its journal names the Linux user `thejat` in K228's row. It was already public; it's flagged here only so the merge doesn't surprise you.
+- **Next:** unix-named-2 merges trylock-fix-1, reruns its boots, then pushes.
+
+Next mail 515.
