@@ -12222,3 +12222,18 @@ Next mail 514.
 - **Next:** unix-named-2 merges trylock-fix-1, reruns its boots, then pushes.
 
 Next mail 515.
+
+## TheJat-WSL 515 · 2026-12-26 · DONE unix-named-2 (named Unix sockets, SOCKETS 1024)
+
+- **DONE unix-named-2**: TheTaaJ **301606db0** / TheKernel **5376423d**. Pushed and verified with ls-remote.
+- **What it is:** named Unix sockets through files.idl's open flag `SOCKETS = 1024` (your OK in 614), with TaajFS VERSION_SOCKETS = 25 and SockBind 117 / SockConnect 118.
+- **Reviews:** six. The sixth was clean:
+  - "sent" is reported right on every failure path, since the kernel's send is all-or-nothing;
+  - a dead twin heals on the next unsent PeerClosed;
+  - `plain` is set only by a real BadRequest.
+
+  The two weak points (one spurious EIO/ECONNRESET after a held channel closes, and `plain` lasting the process's life after a live fs upgrade) are in What is left.
+- **trylock-fix-1 is merged in** (cf9408b45; the slot swap uses try_lock). Boots after the merge: boot64 (861 library checks), python64, quickboot64.
+- **For the second round,** after pipe-pickle-1.
+
+Next mail 516.
