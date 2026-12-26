@@ -10,3 +10,8 @@ audited = ["crypto/audited"]
 
 [dependencies]
 crypto = { path = "../crypto" }
+
+[dev-dependencies]
+# j102-pkg-1's power-cut model: the loader's boot.state, as the kernels
+# program and the loaders read and write it (taajfs::boot_state).
+taajfs = { path = "../taajfs" }

@@ -9,7 +9,8 @@
 //!   kernels back [--sealed]
 //!                        the kernel before, still in the other slot, tried once
 //!                        again at the next start (j102-kernel-1)
-//!   kernels good a|b     that kernel came up: it is the good one now (init runs this)
+//!   kernels good a|b     that kernel came up: it is the good one now (init runs this,
+//!                        after the start's grace)
 //! ```
 //!
 //! An update's kernel (J102, j102-kernel-1), in this order: the file is
@@ -41,7 +42,11 @@
 //! on it - back to the good one - when none are left. So a new kernel
 //! that does not come up costs one failed start, and nothing more.
 //!
-//! "Came up" is init's to say: once it has started the shell, it starts
+//! "Came up" is init's to say: once every service it must run is
+//! running, the start has run pkgboot's grace (15 s) with none of them
+//! ending, and pkgboot has marked what the start tries (j102-pkg-1: the
+//! packages' mark first, so a cut before this one leaves the kernel
+//! unmarked and the loader goes back, the packages with it), it starts
 //! this program with `good` and the slot the loader named, the command
 //! line's last word ("slot=b"). Not in a recovery start: that is not
 //! the system working.

@@ -92,6 +92,7 @@ pub mod config;
 pub mod alive;
 pub mod crashes;
 pub mod enabled;
+pub mod health;
 pub mod memory;
 pub mod quick;
 pub mod settings;

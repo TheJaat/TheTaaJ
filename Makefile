@@ -2430,6 +2430,27 @@ endif
 	    sh tools/efi-test.sh $(EFI64_LOG).disk $(EFI64_LOG) $(KERNEL64_DIR)/scripts
 	@echo "efi64-test passed"
 
+# A system update carrying a kernel (J102, j102-pkg-1, tools/pkgkernel-test.sh):
+# an installed disk by UEFI whose TaajFS holds an update kept - kernel
+# 0.1.0 -> 0.2.0 tried in slot B, pkgk 0.1.0 -> 0.2.0 - as pkg system
+# update and its staging step leave it (that step is not decided yet,
+# so the host writes its result). Four boots: B tried and marked good
+# with the packages, the packages' mark first; the loader's fallback
+# after the packages' mark putting the versions before back; a crash
+# within the grace marking nothing, and the start after going back with
+# both.
+PKGKERNEL64_LOG = $(BUILD_DIR)/pkgkernel64.log
+.PHONY: pkgkernel64-test
+pkgkernel64-test: iso64 cprogs64 tfstool-rs
+ifneq ($(HAVE_CLANG),yes)
+	@echo "FAIL: the installed disk boots with the UEFI loader, which needs clang and lld (sudo apt install clang lld)"; exit 1
+endif
+	$(call make-test-disk,$(PKGKERNEL64_LOG).disk,$(BOOT_PUT_DISK_BLOCKS))
+	$(call put-boot,$(PKGKERNEL64_LOG).disk)
+	@TFSTOOL=$(TFSTOOL_RS) OVMF=$(OVMF) LOADER=$(UEFI_EFI) KERNEL=$(ISO64_DIR)/kernel/kernel.elf MKFS_FAT=$(MKFS_FAT) \
+	    sh tools/pkgkernel-test.sh $(PKGKERNEL64_LOG).disk $(PKGKERNEL64_LOG) $(KERNEL64_DIR)/scripts
+	@echo "pkgkernel64-test passed"
+
 # The sound card (K47): a PC with QEMU's Intel HD Audio controller and
 # output codec, recording to a WAV file; `beep` plays two tones through
 # the audio service (`mixer`) and the `audio` driver, two at once too,
