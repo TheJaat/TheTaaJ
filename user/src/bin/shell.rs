@@ -2962,12 +2962,16 @@ impl Shell {
             taaj::signed::Packaged::NotPackage => {}
             taaj::signed::Packaged::Signed(uses) => {
                 println!("[shell] {name}: /{path}, signed by its package");
-                return uses;
+                // Never full screen by its manifest (k125-lock-1 met
+                // j99-system-1 in stack-night-1): a package is not the
+                // system, as a developer's list is not - the user's
+                // Super+F still makes its window cover the screen.
+                return (uses, false);
             }
             taaj::signed::Packaged::Unsigned(why) => {
                 println!("[shell] {name} is not signed ({why}): started with no names from its manifest");
                 tell!(self, "{name}: not signed ({why}): started with no names\n");
-                return Vec::new();
+                return (Vec::new(), false);
             }
         }
         // A program a user built (K106's rest, k106-dev-1): in a home's
