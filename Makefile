@@ -3531,6 +3531,10 @@ endif
 
 kernel64-test: $(CRYPTO_C_DIR)/host/libtaaj_audited.a $(IPADIC_WORDS)
 	cd $(KERNEL64_DIR) && cargo test --lib --target $(HOST_TRIPLE)
+	@# check-boot.sh's comparison of the first and the last `ps`, on
+	@# made-up tables: each known difference alone and together, and a
+	@# leak beside them still caught (checkboot-leftovers-1).
+	sh $(KERNEL64_DIR)/scripts/ps-leftovers-test.sh
 	cd kernel/abi && cargo test
 	cd input && cargo test
 	cd lineedit && cargo test
