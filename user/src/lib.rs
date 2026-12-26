@@ -2118,6 +2118,13 @@ pub fn memory_size(memory: Handle) -> Result<u64, Error> {
     abi::decode(syscall(call::MEMORY_SIZE, memory, 0, 0))
 }
 
+/// Whether the pages of both memory objects are counted against one
+/// program's account (K290, MEMORY_SAME_ACCOUNT): swapd's budget per
+/// program. UnknownCall from a kernel older than swap-limits-1.
+pub fn memory_same_account(a: Handle, b: Handle) -> Result<bool, Error> {
+    abi::decode(syscall(call::MEMORY_SAME_ACCOUNT, a, b, 0)).map(|same| same == 1)
+}
+
 /// `buffer.len()` bytes of the memory object from `offset`, copied into
 /// `buffer` with no mapping made (memrw-1, MEMORY_READ): needs READ, at
 /// most `abi::MEMORY_COPY_MAX` bytes. WrongType for an object that is

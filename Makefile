@@ -2660,6 +2660,20 @@ paged64-test: iso64 cprogs64 tfstool-rs
 	@$(KERNEL64_DIR)/scripts/paged-test.sh x86_64 $(ISO64_IMG) $(PAGED64_LOG).disk $(PAGED64_LOG)
 	@echo "paged64-test passed"
 
+# Swap's budget per program and swap on a full disk (K290, K288,
+# swap-limits-1): one program refused past its budget in a second
+# session of its own while another swaps; then the disk filled, swapd's
+# pages given back, nothing hanging, and swap taken again after a
+# delete (scripts/swaplimit-test.sh), on both CPUs. The swap tests'
+# disk: 512 MiB, so each program's budget is 256 MiB.
+SWAPLIMIT64_LOG = $(BUILD_DIR)/swaplimit64.log
+SWAPLIMIT_A64_LOG = $(BUILD_DIR)/aarch64/swaplimit.log
+.PHONY: swaplimit64-test aarch64-swaplimit-test
+swaplimit64-test: iso64 cprogs64 tfstool-rs
+	$(call make-test-disk,$(SWAPLIMIT64_LOG).disk,$(SWAP_TEST_DISK_BLOCKS))
+	@$(KERNEL64_DIR)/scripts/swaplimit-test.sh x86_64 $(ISO64_IMG) $(SWAPLIMIT64_LOG).disk $(SWAPLIMIT64_LOG)
+	@echo "swaplimit64-test passed"
+
 # No memory left (K86, memory-manager-1): memd ends the program that took
 # it, and no service (scripts/memory-manager-test.sh), on both CPUs.
 MEMMANAGER64_LOG = $(BUILD_DIR)/memmanager64.log
@@ -4888,6 +4902,16 @@ ifeq ($(HAVE_A64),yes)
 	$(call make-test-disk-from,$(PAGED_A64_LOG).disk,$(A64_USER_BIN),$(C_A64_BIN),$(PAGED_TEST_DISK_BLOCKS),$(PAGED_PROGRAMS))
 	@$(KERNEL64_DIR)/scripts/paged-test.sh aarch64 $(KERNEL_A64_IMAGE) $(PAGED_A64_LOG).disk $(PAGED_A64_LOG)
 	@echo "aarch64-paged-test passed"
+else
+	@echo "qemu-system-aarch64 or llvm-objcopy not found: the AArch64 boots are not run"
+endif
+
+aarch64-swaplimit-test: kernel-aarch64 user-aarch64 cprogs-aarch64 tfstool-rs
+ifeq ($(HAVE_A64),yes)
+	@mkdir -p $(BUILD_DIR)/aarch64
+	$(call make-test-disk-from,$(SWAPLIMIT_A64_LOG).disk,$(A64_USER_BIN),$(C_A64_BIN),$(SWAP_TEST_DISK_BLOCKS))
+	@$(KERNEL64_DIR)/scripts/swaplimit-test.sh aarch64 $(KERNEL_A64_IMAGE) $(SWAPLIMIT_A64_LOG).disk $(SWAPLIMIT_A64_LOG)
+	@echo "aarch64-swaplimit-test passed"
 else
 	@echo "qemu-system-aarch64 or llvm-objcopy not found: the AArch64 boots are not run"
 endif
@@ -9460,6 +9484,7 @@ TEST64_PARTS = \
 	aarch64-smmu-test \
 	swap64-test \
 	heapswap64-test \
+	swaplimit64-test \
 	memmanager64-test \
 	paged64-test \
 	aarch64-paged-test \
@@ -9485,6 +9510,7 @@ TEST64_PARTS = \
 	aarch64-route-test \
 	aarch64-swap-test \
 	aarch64-heapswap-test \
+	aarch64-swaplimit-test \
 	aarch64-memmanager-test \
 	aarch64-e1000-test \
 	ip64-test \

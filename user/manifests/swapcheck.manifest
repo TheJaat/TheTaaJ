@@ -1,2 +1,5 @@
 # swapcheck: swap memory written and read back (E5).
 uses swap
+# `swapcheck fill FILE` (K288, swap-limits-1): a disk filled while swap
+# writes to it.
+uses files

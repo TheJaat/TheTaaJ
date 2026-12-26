@@ -46,6 +46,10 @@ pub fn log_line(name: &str, value: &str) -> String {
 /// - `ssh.`: the SSH server's policy. `ssh.admins` (U2, K185) lets
 ///   administrators log in over SSH when `yes` (logind reads it); any
 ///   later setting of the SSH server's goes under `ssh.` too.
+/// - `swap.`: swapd's budget per program (K290, swap-limits-1:
+///   `swap.program-share`, `swap.program-max`). Raised by a terminal or
+///   a display broken into, one program could keep all of swap and push
+///   every other program's heap to reserved memory again.
 ///
 /// - `desktop.window-limit` (K125, k125-lock-1): how many windows one
 ///   program may have open. Raised, a program opening windows in a loop
@@ -58,7 +62,7 @@ pub fn log_line(name: &str, value: &str) -> String {
 /// rest - every name in use besides those (terminal.*, desktop.*,
 /// audio.volume, audio.output, speech.*, power.*, test.*) - says how the machine looks,
 /// sounds or behaves for whoever is at it, and stays on settings.change.
-pub const GUARDED_PREFIXES: &[&str] = &["ssh.", "desktop.window-limit"];
+pub const GUARDED_PREFIXES: &[&str] = &["ssh.", "desktop.window-limit", "swap."];
 
 /// Whether a change to `name` is taken only on "settings.admin"
 /// (GUARDED_PREFIXES).
