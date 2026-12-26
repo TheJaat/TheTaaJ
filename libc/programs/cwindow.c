@@ -268,6 +268,11 @@ static void popups(void) {
     errno = 0;
     CHECK(taaj_window_popup(window, TAAJ_POPUP_MENU, 0, 10, 10, 1, 1, 2000, 10, "x") == NULL && errno == EACCES, "a popup bigger than the screen is refused");
 
+    errno = 0;
+    CHECK(taaj_window_popup(window, TAAJ_POPUP_TOOLTIP, 0, 10, 10, 1, 1, 481, 24, "x") == NULL && errno == EACCES, "a tool tip wider than 480 is refused");
+    errno = 0;
+    CHECK(taaj_window_popup(window, TAAJ_POPUP_MENU, 0, 10, 10, 1, 1, 600, 100, "x") == NULL && errno == EACCES, "a menu wider than half the screen is refused");
+
     open_windows[MAIN] = window;
     open_popup(TIP, MAIN, TAAJ_POPUP_TOOLTIP, TAAJ_POPUP_BELOW, 300, 10, 20, 20, 80, 24, 255, 255, 0);
     open_popup(MENU, MAIN, TAAJ_POPUP_MENU, TAAJ_POPUP_BELOW, 20, 10, 100, 20, 120, 80, 0, 255, 255);

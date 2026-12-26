@@ -41,18 +41,32 @@ A toolkit's menus, combo box lists, tool tips and dialogs need windows that are 
 3. **The manager and the display disagreed on the stack after a dialog** (found by the wm test). The display raised only the dialog; the manager sends Raise for what ends on top, so the parent was raised on one copy and not the other. Fix: `raise` raises the whole family on both copies; `set_parent` itself raises nothing, and the manager raises on `Transient` only if the dialog was already on top (a new manager's replay moves nothing). Proof: `a_dialog_told_the_manager_comes_forward_with_its_parent` compares both copies, mutants 14 and 19.
 4. **cwindow's Enter was a newline** (found by the first boot). The terminal-style key bytes for Enter are `\n` in this window protocol; cwindow waited for `\r`. A test fix only.
 
+Found by the independent review of the first commit (each fixed in a commit after it):
+
+5. **Tool-tip clickjacking.** A tool tip never swallows a press (MaK 623), so a focused program could open a desk-sized tool tip drawing a fake button, and the click went through to the window under it. Fix: a tool tip is at most 480x160 desktop pixels (`popup::TIP_MAX`, its parent's 480x160 at scale 1), and a menu at most half the room's width, so neither can pass for a screen (`popup::size_allowed`, "a tool tip bigger than 480x160", "a menu wider than half the screen"). Proof: `a_tool_tip_or_menu_cannot_pass_for_a_screen`.
+6. **A fullscreen root's button stuck down.** A menu opened under a held press told the window manager the release, but a fullscreen window hears the pointer directly. Fix: `Popups::open` says who is told (`Release::Manager` or `Release::Fullscreen(root)`), and the display sends a fullscreen root its release through `fullscreen_pointer`; `last_buttons` stays the press's, the rest of which is the chain's. Proof: the fullscreen case of `a_press_held_into_a_menu_is_the_chains_and_its_release_picks`.
+7. **Restoring or moving a dialog split its family.** `restore` and `send_to_desk` asked of a dialog (Alt+Tab onto a minimised one) acted on the dialog alone. Fix: both map to `top_of(id)` as `minimise` does; restore raises the family with the dialog on top and gives it the focus. Proof: `a_dialog_restored_or_sent_away_takes_its_family`.
+8. **A dialog could be born orphaned** to a minimised window or one on another desk. Fix: refused (`Desktop::may_take_dialog`, "its window is put away or on another desk"). Proof: `only_a_shown_window_takes_a_new_dialog`.
+9. **Weaker points of the same review:**
+   - Popups now end on `Decision::Hello` (a new window manager, and every screens change, which says Hello), as the design said.
+   - The room over a fullscreen root is what that window covers (its monitor), not the whole desktop.
+   - With an input method on, the keys' chain is found from the desktop's focus, so a menu takes the keys before the input method's window.
+   - A dialog of a fullscreen window is refused ("its window covers the screen") - simpler than leaving fullscreen.
+   - A dialog's parent link is not kept across a display restart (K204's `Window::kept` has no field for it, and windows come back under the same numbers only by the hold): after a restart a dialog is an ordinary window. A known gap, as the design note says.
+
 ## Tests
 
 On the host and in boots, 2026-12-26:
 
 | What | Result |
 |---|---|
-| `cargo test --release` in gui/ | 404 lib tests and the integration tests pass; 19 in gui::popup (new), 2 new in desktop, 2 in wm, 1 in protocol |
+| `cargo test --release` in gui/ | 407 lib tests and the integration tests pass; 20 in gui::popup (new), 4 new in desktop, 2 in wm, 1 in protocol |
 | `cargo test --release` in protocols/ | pass (Popup's three cases, PopupDone, Placed, Redraw and Subpixel against the IDL's) |
 | `make idl-check` | pass |
 | `cd servicefile && cargo test --release` | pass (56, 6, 0, 54) |
 | 21 hand mutants, each alone (gui::popup placement, flip, clamp, chain depth, swallow, focus, check; desktop family raise, task list, minimise, depth; wm Transient) | all killed, after tests were added for the three that first survived (a flip that exactly fits above, a lower dialog brought forward over its sister, the manager told Transient again) |
-| `make cwindow64-test` | pass, `45 checks, 0 failed`; the popups' screen checked |
+| 6 more hand mutants after the review's fixes (the tool tip's height cap, the menu's width cap, the fullscreen release, restore's and send_to_desk's `top_of`, `may_take_dialog` ignoring another desk) | all killed |
+| `make cwindow64-test` | pass, `47 checks, 0 failed` (with the review's two size refusals); the popups' screen checked |
 | `make gui64-test`, `make quickboot64-test` | see the Testing note |
 
 ## Testing note
@@ -62,5 +76,5 @@ On the host and in boots, 2026-12-26:
   - `make gui64-test` and `make quickboot64-test` must still pass (no popup is used there).
   - gui, protocols and servicefile host tests, `make idl-check`.
 - **By hand:** nothing uses popups yet but cwindow (`cwindow` in a terminal, then g, Alt+F8 and the keys above). qt-popup-2 brings QMenu and QComboBox.
-- **Known limits:** no screen reader announcement of a menu yet; a popup is not animated; touch does not open or end popups beyond its pointer emulation.
-- **Reviewed:** the whole diff re-read before commit - the display's popup paths (request, pointer, keys, close, draw in all four composition paths, frames) and the Desktop family operations against the manager's copy. Found: bugs 1-3 above, and that a popup's hold names (`kept`, `door`, `scale`) were forgotten on close although a popup never had them - now skipped.
+- **Known limits:** a dialog's parent is not kept across a display restart (bug 9); a dialog of a fullscreen window is refused; no screen reader announcement of a menu yet; a popup is not animated; touch does not open or end popups beyond its pointer emulation.
+- **Reviewed:** the whole diff re-read before commit - the display's popup paths (request, pointer, keys, close, draw in all four composition paths, frames) and the Desktop family operations against the manager's copy. Found: bugs 1-3 above, and that a popup's hold names (`kept`, `door`, `scale`) were forgotten on close although a popup never had them - now skipped. Then an independent reviewer read the first commit: bugs 5-9, fixed after it.

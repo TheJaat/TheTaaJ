@@ -1351,7 +1351,11 @@ impl Desktop {
     /// Brings a minimised window back (K40): on top, with the focus.
     pub fn restore(&mut self, id: Id) -> Response {
         let mut response = Response::default();
-        let Some(index) = self.index(id) else { return response };
+        // A dialog's family comes back whole (k233-popup-1's review): the
+        // window it belongs to and all its dialogs, this one on top with
+        // the focus.
+        let top = self.top_of(id);
+        let Some(index) = self.index(top) else { return response };
         let window = self.windows[index].as_mut().expect("inside the count");
         if !window.minimised {
             return response;
@@ -1359,8 +1363,8 @@ impl Desktop {
         window.minimised = false;
         response.damage.add(window.outer());
         response.damage.add(self.task_bar());
-        response.restored = Some(id);
-        for dialog in self.dialogs_of(id) {
+        response.restored = Some(top);
+        for dialog in self.dialogs_of(top) {
             if let Some(window) = self.index(dialog).and_then(|at| self.windows[at].as_mut()) {
                 window.minimised = false;
                 response.damage.add(window.outer());
@@ -1726,6 +1730,8 @@ impl Desktop {
     pub fn send_to_desk(&mut self, id: Id, to: u8) -> Response {
         let mut response = Response::default();
         let current = self.desk;
+        // A dialog goes with its whole family (k233-popup-1's review).
+        let id = self.top_of(id);
         let Some(index) = self.index(id) else { return response };
         // The list behind "+N" closes (many-windows-2): this desktop's
         // windows change.
@@ -1839,6 +1845,13 @@ impl Desktop {
             window.parent = Some(parent);
         }
         true
+    }
+
+    /// Whether window `id` may take a new dialog (k233-popup-1's review):
+    /// shown on this desk - not minimised, not away - so the dialog is
+    /// never born apart from its family.
+    pub fn may_take_dialog(&self, id: Id) -> bool {
+        self.window(id).is_some_and(|window| !window.hidden())
     }
 
     /// Puts one window on top.
@@ -1963,6 +1976,43 @@ mod tests {
         // other (the display ends it).
         d.close(counter);
         assert!(d.window(dialog).is_some());
+    }
+
+    /// k233-popup-1's review: asked of a dialog, restore and the move to
+    /// another desk take its whole family (Alt+Tab lands on the dialog).
+    #[test]
+    fn a_dialog_restored_or_sent_away_takes_its_family() {
+        let (mut d, terminal, counter) = terminal_and_counter();
+        let (dialog, _) = d.open(b"dialog", 100, 50, true, Some((300, 300))).unwrap();
+        assert!(d.set_parent(dialog, counter));
+        let order = |d: &Desktop| d.stack().map(|w| w.id).collect::<alloc::vec::Vec<_>>();
+        d.minimise(counter);
+        let back = d.restore(dialog);
+        assert_eq!(back.restored, Some(counter));
+        assert!(!d.window(counter).unwrap().minimised && !d.window(dialog).unwrap().minimised);
+        assert_eq!(order(&d), [terminal, counter, dialog]);
+        assert_eq!(d.focus(), Some(dialog));
+        d.send_to_desk(dialog, 1);
+        for id in [counter, dialog] {
+            let window = d.window(id).unwrap();
+            assert_eq!((window.desk, window.away), (1, true), "window {id}");
+        }
+        assert_eq!(d.focus(), Some(terminal));
+    }
+
+    /// k233-popup-1's review: a dialog is never born to a window put
+    /// away or on another desk.
+    #[test]
+    fn only_a_shown_window_takes_a_new_dialog() {
+        let (mut d, terminal, counter) = terminal_and_counter();
+        assert!(d.may_take_dialog(counter) && d.may_take_dialog(terminal));
+        assert!(!d.may_take_dialog(99));
+        d.minimise(counter);
+        assert!(!d.may_take_dialog(counter));
+        d.restore(counter);
+        assert!(d.may_take_dialog(counter));
+        d.send_to_desk(counter, 2);
+        assert!(!d.may_take_dialog(counter));
     }
 
     #[test]

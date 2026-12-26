@@ -29,6 +29,36 @@ pub const PARENT: u8 = 2;
 /// a new tool tip.
 pub const REPLACED: u8 = 3;
 
+/// The biggest tool tip, in desktop pixels - 480x160 of its parent's
+/// own at scale 1, scaled with it (k233-popup-1's review). A tool tip
+/// takes no press (MaK 623): any bigger and a program could lay a fake
+/// button over another window and have the click go through to it.
+pub const TIP_MAX: (u32, u32) = (480, 160);
+
+/// Whether a `kind` popup `width` x `height` (desktop pixels) may open
+/// in `room` (k233-popup-1's review): a tool tip at most TIP_MAX, a
+/// menu at most half the room's width and its height - neither able to
+/// pass for a screen; both inside the room.
+pub fn size_allowed(kind: Kind, width: u32, height: u32, room: Rect) -> Result<(), Refusal> {
+    if width == 0 || height == 0 || width > room.width || height > room.height {
+        return Err(Refusal::TooBig);
+    }
+    match kind {
+        Kind::Tooltip if width > TIP_MAX.0 || height > TIP_MAX.1 => Err(Refusal::TipTooBig),
+        Kind::Menu if width > room.width / 2 => Err(Refusal::MenuTooWide),
+        _ => Ok(()),
+    }
+}
+
+/// Who is told the buttons let go when a menu opens under a held press:
+/// the window manager, or the window covering the screen, which hears
+/// the pointer directly (k233-popup-1's review: else its button sticks).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Release {
+    Manager,
+    Fullscreen(Id),
+}
+
 /// What a window asks to open (window request 24's `kind`).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Kind {
@@ -172,6 +202,10 @@ pub enum Refusal {
     Outside,
     /// Bigger than the room on its monitor.
     TooBig,
+    /// A tool tip bigger than TIP_MAX.
+    TipTooBig,
+    /// A menu wider than half the room.
+    MenuTooWide,
 }
 
 impl Refusal {
@@ -182,6 +216,8 @@ impl Refusal {
             Refusal::TooDeep => "too many menus open inside each other",
             Refusal::Outside => "its anchor is outside its window",
             Refusal::TooBig => "bigger than the screen",
+            Refusal::TipTooBig => "a tool tip bigger than 480x160",
+            Refusal::MenuTooWide => "a menu wider than half the screen",
         }
     }
 }
@@ -261,7 +297,7 @@ impl Popups {
     /// root, end; true in the second place if the window manager is to
     /// be told the buttons let go (a menu opened while a press is held:
     /// the rest of the press is the chain's).
-    pub fn open(&mut self, popup: Popup, root: Id, content: Rect, fullscreen: bool) -> Result<(Ended, bool), Refusal> {
+    pub fn open(&mut self, popup: Popup, root: Id, content: Rect, fullscreen: bool) -> Result<(Ended, Option<Release>), Refusal> {
         let mut ended = Ended::new();
         let same_root = self.root().is_some_and(|r| r == root);
         // Where in the chain it goes: on the root, or on a menu of it.
@@ -298,7 +334,7 @@ impl Popups {
             }
         }
         self.root = Some((root, content, fullscreen));
-        let release = popup.kind == Kind::Menu && was_empty && self.buttons != 0;
+        let release = (popup.kind == Kind::Menu && was_empty && self.buttons != 0).then_some(if fullscreen { Release::Fullscreen(root) } else { Release::Manager });
         Ok((ended, release))
     }
 
@@ -616,13 +652,33 @@ mod tests {
         // Pressed on the parent (heard by the manager, before any popup).
         assert!(!popups.pointer(230, 190, 1).taken);
         let (_, release) = popups.open(menu(10, 2, Rect::new(221, 203, 120, 80)), 2, CONTENT, false).unwrap();
-        assert!(release, "the manager is told the buttons let go");
+        assert_eq!(release, Some(Release::Manager), "the manager is told the buttons let go");
         // Dragged into the menu and let go over an item.
         assert_eq!(popups.pointer(241, 223, 1).to, Some((10, 20, 20)));
         assert_eq!(popups.pointer(241, 223, 0), Pointed { ended: vec![], to: Some((10, 20, 20)), taken: true });
         // A second menu with nothing held: nothing to tell.
         let (_, release) = popups.open(menu(11, 10, Rect::new(0, 100, 10, 10)), 2, CONTENT, false).unwrap();
-        assert!(!release);
+        assert!(release.is_none());
+        // Over a window covering the screen, which hears the pointer
+        // itself: it is told, not the manager.
+        let mut popups = Popups::new();
+        assert!(!popups.pointer(230, 190, 1).taken);
+        let (_, release) = popups.open(menu(20, 2, Rect::new(221, 203, 120, 80)), 2, CONTENT, true).unwrap();
+        assert_eq!(release, Some(Release::Fullscreen(2)));
+    }
+
+    #[test]
+    fn a_tool_tip_or_menu_cannot_pass_for_a_screen() {
+        let room = Rect::new(0, 30, 1024, 738);
+        assert_eq!(size_allowed(Kind::Tooltip, 480, 160, room), Ok(()));
+        assert_eq!(size_allowed(Kind::Tooltip, 481, 160, room), Err(Refusal::TipTooBig));
+        assert_eq!(size_allowed(Kind::Tooltip, 480, 161, room), Err(Refusal::TipTooBig));
+        assert_eq!(size_allowed(Kind::Menu, 512, 738, room), Ok(()));
+        assert_eq!(size_allowed(Kind::Menu, 513, 100, room), Err(Refusal::MenuTooWide));
+        assert_eq!(size_allowed(Kind::Menu, 100, 739, room), Err(Refusal::TooBig));
+        assert_eq!(size_allowed(Kind::Menu, 0, 10, room), Err(Refusal::TooBig));
+        // A small room: the tool tip still inside it.
+        assert_eq!(size_allowed(Kind::Tooltip, 300, 100, Rect::new(0, 0, 200, 600)), Err(Refusal::TooBig));
     }
 
     #[test]
@@ -645,7 +701,7 @@ mod tests {
         assert_eq!(popups.pointer(241, 223, 1).to, Some((10, 20, 20)));
         let (ended, release) = popups.open(menu(11, 2, Rect::new(400, 203, 120, 80)), 2, CONTENT, false).unwrap();
         assert_eq!(ended, vec![(10, REPLACED)]);
-        assert!(!release, "the manager never heard this press");
+        assert!(release.is_none(), "the manager never heard this press");
         // The press dragged onto the new menu is its.
         assert_eq!(popups.pointer(410, 223, 1).to, Some((11, 10, 20)));
         assert_eq!(popups.pointer(410, 223, 0).to, Some((11, 10, 20)));

@@ -2139,7 +2139,10 @@ impl Server {
         }
         // A chain of menus open on it (k233-popup-1): what the window
         // would hear goes to its top menu.
-        let focus = self.popups.keys_to(focus).or(focus);
+        // The chain's root is the window with the desktop's focus, even
+        // with an input method on (k233-popup-1's review): a menu takes
+        // the keys before the input method's window would.
+        let focus = self.popups.keys_to(self.desktop.focus()).or(focus);
         let index = usize::from(code);
         let to = if index >= KEY_CODES {
             0
@@ -5864,6 +5867,10 @@ impl Server {
             // A new manager: told the screen as it is - its size, every
             // window bottom first, where it is, and the focus.
             Decision::Hello => {
+                // A new manager, or the screens changed (use_layout says
+                // Hello): the popups end, as the design says.
+                let ended = self.popups.end_all(gui::popup::PARENT);
+                self.end_popups(ended);
                 let screen = self.desktop.screen();
                 self.tell_wm(WmReport::Reset { width: screen.width, height: screen.height, cascaded: self.desktop.cascaded(), menu: self.menu_rows(), desk: self.desktop.desk() });
                 let mut windows = [None; WINDOWS_MAX];
@@ -6922,11 +6929,12 @@ impl Server {
 impl Server {
     /// Where a popup may go for an anchor at the desktop's column `x`:
     /// the desk part of its monitor, below the panel's band - or, over a
-    /// window covering the screen, the whole screen.
-    fn popup_room(&self, x: i32, fullscreen: bool) -> Rect {
+    /// window covering the screen, what that window covers (its own
+    /// monitor's screen, k233-popup-1's review).
+    fn popup_room(&self, x: i32, fullscreen: Option<Id>) -> Rect {
         let screen = self.desktop.screen();
-        if fullscreen {
-            return screen;
+        if let Some(root) = fullscreen {
+            return self.popup_content(root).unwrap_or(screen);
         }
         let top = self.desktop.panel_foot();
         let (left, width, height) = if self.screen.layout.monitors().len() < 2 {
@@ -7032,8 +7040,18 @@ impl Server {
             let Some(frame) = self.desktop.window(parent).filter(|_| self.popups.get(parent).is_none()).map(|window| window.frame()) else {
                 return refuse(gui::popup::Refusal::BadParent.describe());
             };
+            // Never born apart from its family: its parent shown on this
+            // desk (k233-popup-1's review).
+            if !self.desktop.may_take_dialog(parent) {
+                return refuse("its window is put away or on another desk");
+            }
+            // Nor under a window covering the screen, which the dialog
+            // could not be seen over: refused, the simpler rule.
+            if self.fullscreen.is_some_and(|(on, _, _)| on == parent) {
+                return refuse("its window covers the screen");
+            }
             let (width, height) = (ask.width + 2 * BORDER, ask.height + TITLE_HEIGHT + 2 * BORDER);
-            let room = self.popup_room(frame.x + frame.width as i32 / 2, false);
+            let room = self.popup_room(frame.x + frame.width as i32 / 2, None);
             let at = gui::popup::centred(frame, width, height, room);
             let mut message = [0u8; 64];
             let Some(n) = (Open { width: ask.width, height: ask.height, title: ask.title }).encode(&mut message) else {
@@ -7062,8 +7080,13 @@ impl Server {
             return refuse(gui::popup::Refusal::Outside.describe());
         };
         let fullscreen = self.fullscreen.is_some_and(|(on, _, _)| on == root);
-        let room = self.popup_room(anchor.x + anchor.width as i32 / 2, fullscreen);
+        let room = self.popup_room(anchor.x + anchor.width as i32 / 2, fullscreen.then_some(root));
         let (width, height) = gui::screen::logical_of((ask.width, ask.height), scale);
+        // Never able to pass for a screen, nor - a tool tip, which a press
+        // goes through - to lay a fake button over another window.
+        if let Err(refusal) = gui::popup::size_allowed(ask.kind, width, height, room) {
+            return refuse(refusal.describe());
+        }
         let Some(rect) = gui::popup::place(anchor, ask.edge, width, height, room) else {
             return refuse(gui::popup::Refusal::TooBig.describe());
         };
@@ -7114,9 +7137,15 @@ impl Server {
         // A press held when the first menu opened: the manager hears it
         // let go (its copy and the parent see the release); the rest of
         // it is the chain's.
-        if release {
-            let (x, y) = self.pointer_at;
-            self.tell_wm(WmReport::Pointer { x, y, buttons: 0 });
+        // A window covering the screen hears the pointer itself, not
+        // through the manager: it is told (k233-popup-1's review: its
+        // button stuck down). The rest of the press is the chain's, so
+        // last_buttons stays as it is - the chain sees the release.
+        let (x, y) = self.pointer_at;
+        match release {
+            Some(gui::popup::Release::Manager) => self.tell_wm(WmReport::Pointer { x, y, buttons: 0 }),
+            Some(gui::popup::Release::Fullscreen(id)) => self.fullscreen_pointer(id, x, y, 0, true),
+            None => {}
         }
     }
 

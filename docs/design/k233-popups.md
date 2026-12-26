@@ -86,19 +86,20 @@ taaj_window *taaj_window_popup(taaj_window *parent, int kind, int edge,
 
 ### Placement (MENU, TOOLTIP)
 
-In desktop pixels, after the parent's scale is taken off. The anchor is first **clipped to the parent's content**; an anchor wholly outside it is refused - so a popup is always beside its own window, never anywhere on the screen. The room is the desk part (below the panel's band) of the monitor holding the anchor's centre.
+In desktop pixels, after the parent's scale is taken off. The anchor is first **clipped to the parent's content**; an anchor wholly outside it is refused - so a popup is always beside its own window, never anywhere on the screen. The room is the desk part (below the panel's band) of the monitor holding the anchor's centre; over a fullscreen root, what that window covers (its monitor's screen).
 
 - BELOW: the popup's top at the anchor's bottom, its left at the anchor's left. If it does not fit below and does fit above, it flips: its bottom at the anchor's top. Then it slides: moved the least that puts it inside the room on both axes.
 - RIGHT (submenus): its left at the anchor's right, its top at the anchor's top; flips to the anchor's left; then slides.
 - Bigger than the room on either side: refused ("bigger than the screen") - the server never shows part of a popup.
+- **Size caps** (k233-popup-1's review), so that no popup can pass for a screen or another window: a MENU at most **half the room's width** (and the room's height); a TOOLTIP at most **480x160** desktop pixels (480x160 of the parent's own pixels at scale 1, scaled with it). Beyond them: refused.
 
 ### The chain and the grab (MENU)
 
 - A MENU may be opened only while its **root** (the ordinary window or dialog at the bottom of its parents) **has the focus**; else refused. It never takes the focus: the root keeps it, and is not told otherwise.
 - The open MENUs form one chain (only one window has the focus, so only one chain exists). Its parent must be the root or a MENU of the chain; MENUs above that parent are ended first (why 3), so opening a sibling submenu replaces the old one. At most **8** deep.
-- **Keys:** while a chain is open, the keys meant for the root (Key, KeyCode) go to the chain's top MENU instead. The system's keys stay the system's (Ctrl+Alt+Delete, Super+..., Alt+Tab, the lock); any that moves the focus ends the chain. A key's up goes where its down went (K116), as now.
+- **Keys:** while a chain is open, the keys meant for the root (Key, KeyCode) go to the chain's top MENU instead - before an input method's window would take them. The system's keys stay the system's (Ctrl+Alt+Delete, Super+..., Alt+Tab, the lock); any that moves the focus ends the chain. A key's up goes where its down went (K116), as now.
 - **Pointer:** moves, presses, releases and the wheel over a MENU of the chain go to that MENU, in its pixels - every move, without `Motion`. A **press outside every MENU of the chain ends the whole chain** (why 1, top first), and that press and its release go to nobody: the click that closes a menu does nothing else. Moves and releases outside go to nobody.
-- A press held in the parent when a MENU opens (press, drag, release on an item): the window manager is told the buttons let go at once (its copy and the parent see a release, as when a window closes under a held button), and the rest of that press is the chain's - letting go over an item goes to that MENU.
+- A press held in the parent when a MENU opens (press, drag, release on an item): the window manager - or, for a fullscreen root, which hears the pointer directly, that window - is told the buttons let go at once (its copy and the parent see a release, as when a window closes under a held button), and the rest of that press is the chain's - letting go over an item goes to that MENU.
 
 ### TOOLTIP
 
@@ -118,7 +119,8 @@ Popups are drawn over every window (dialogs included), in chain order, with the 
 - An ordinary framed, closable window with its title, opened through the window manager **centred on its parent's frame** (moved inside the parent's monitor's desk if it would leave it).
 - **Kept above its parent:** raising the parent raises its dialogs with it, just above it (both copies of `Desktop`, so the manager agrees). Minimising the parent, or sending it to another desk, takes its dialogs too; the dialog has no task bar button of its own.
 - The focus as any new window: it takes it when opened. Modality is the toolkit's (Qt blocks its own input to the parent); the server enforces none.
-- Its parent must be an ordinary window or a dialog, at most 8 deep. It **ends with its parent**: the server closes its channel, as for a popup (no event: the program is ending its parent anyway).
+- Its parent must be an ordinary window or a dialog, at most 8 deep, **shown on this desk** (not minimised, not on another desk) and **not fullscreen** - else refused, so a dialog is never born apart from its family or hidden under its parent.
+- Restoring or moving a dialog to another desk (Alt+Tab onto it, or the window menu) takes its whole family. It **ends with its parent**: the server closes its channel, as for a popup (no event: the program is ending its parent anyway).
 - A display started again keeps a dialog as an ordinary window (K204 keeps no parents).
 
 ## Security
@@ -126,7 +128,7 @@ Popups are drawn over every window (dialogs included), in chain order, with the 
 - **Ownership:** asked on the parent's own channel; no other program can parent a window to someone else's. Counted against the program's and the session's window limits.
 - **No focus theft:** MENU and TOOLTIP only for a root that has the focus; a popup never takes the focus nor changes it; keys reach a MENU only while its root has the focus, and the focus leaving ends the chain. A dialog takes the focus as any new window does today - no more than an OPEN can.
 - **Not over the system:** never drawn over the lock or Ctrl+Alt+Delete; refused while a system screen is up and ended when one comes; never over the panel's band (the room is below it).
-- **No spoofing far from its window:** the anchor is clipped to the parent's content, so a popup always touches its own window's side; a tool tip takes no clicks.
+- **No spoofing far from its window:** the anchor is clipped to the parent's content, so a popup always touches its own window's side; a tool tip takes no clicks, and is too small (480x160) to lay a fake button over another window.
 - **Caps:** each side within the monitor's desk and SIZE_MAX; one chain of at most 8 MENUs and one tool tip per root - at most 9 popups on the screen at once.
 
 ## What changes where (step 2, after the go)
