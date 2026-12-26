@@ -135,6 +135,70 @@ The coordinator's security review of this branch (the device-tree path was found
 - fix 4: power.watch passing it, any handle count, an unknown asker, the old one-byte form, the program's asker kept, gpio told an I2C controller, i2chid told a GPIO one, the shell granted platform.i2c.out, another service granted `platform`;
 - gpio: AMD's span, Intel's ranges, any pin watched, both watcher caps.
 
+## Bugs found by review (the third review)
+
+The coordinator's third review of 8a9934e4..dc1e2e59 and cd5ec292c, ac48a11c8 found the asker byte, the per-asker filtering, the address limit, the caps, the fail-closed lists and no TOCTOU sound. It also corrected this journal: BARs the kernel enumerates are refused, and the bus scan covers every bus (Not done had said otherwise). What it asked for, each with its test (the mutants below show each test catches its rule):
+
+1. **A seal.** PLATFORM with `PLATFORM_SEAL` (`u64::MAX - 1`, no new op number) seals every platform handle: a key not granted before is refused (`refused - sealed`), and one granted before still gives the same device, so a power started again gets what it had. power seals after its asks, then lets its copy go; init seals on a machine whose firmware is not ACPI's, once everything has started. `once_sealed_only_what_was_granted_is_found_again`; platform64: `sealed by power (N): 2 platform device(s) granted`.
+2. **Refused, never masked.** `leaf_entry` and `map` return `MapError::BeyondAddress` for an address with a bit past the format's, or past the machine's limit (set at boot from MAXPHYADDR, less encryption's bits), in debug and release builds. `map` checks before making a table, and `split` before taking a frame. `try_map_mmio` refuses; WDAT, VT-d, AMD-Vi, netdebug, the last-words framebuffer and virtio-mmio go on without the device; `map_mmio` stops for the kernel's own devices. At enumeration, a BAR in usable memory or past the limit is not believed, and is said (`pci::bar_lie`). Tests: `a_leaf_never_holds_a_bit_past_its_address`, `a_page_past_the_machines_addresses_is_refused`, `a_bar_in_usable_memory_or_past_the_machine_is_not_believed`.
+3. **A CRB TPM's buffers.** The control area's command (0x18, 0x1C) and response (0x24, 0x28) buffers are the TPM's. `a_crb_tpms_buffers_and_a_whole_mcfg_are_read`; platform_check's PC world has one.
+4. **gpio's dead watchers.** On WATCH, watchers whose end is closed are taken out and closed before the caps are counted. `watchers_that_went_away_do_not_use_up_the_caps`.
+5. **init's busy loop.** power.watch and `platform.gpio`/`platform.i2c` were received into 8 bytes; a longer message stayed queued and woke init for good. Now MESSAGE_MAX bytes. platform64's `powerwatch platform` sends 64 bytes first and checks that init closed both (`refused, both closed`).
+6. **The PC's place.** Only 0xFEC00000 to 4 GiB is given (Refusal::Placement, checked after the other range rules so they are said first). That takes in everything below TOLUD or TOM and above 4 GiB, so those registers are not read. Also refused: every ACPI table's pages, from the RSDP and the root to the DSDT and the FACS (Refusal::AcpiTable); the SRAT's memory; bridges' windows; expansion ROMs. power asks no wider than its `_CRS` pages. The fake controllers moved to 0xFEF00000, and GPH0 in the PCI hole is refused. Tests: `every_tables_place_is_known_and_an_unreadable_one_is_said`, `an_expansion_rom_is_found_where_the_firmware_placed_it`, `a_bridges_open_windows_are_its_memory_and_prefetchable_ones`, acpi_pins' gap tests.
+7. **The loaders' kinds** (bootloader). Persistent memory (E820 7, 12, EfiPersistentMemory), unaccepted memory, soft-reserved memory (E820 0xEFFFFFFF, EFI_MEMORY_SP) and the firmware's own (EfiReservedMemoryType) each get a kind (7-10). The kernel never uses them as RAM and refuses them to platform asks. `MemoryMapFlags` at 240 says whether the kinds are given, the map was cut, or the runtime regions were. A kernel booted by a loader without the flags refuses every platform ask on a PC, as it does for a cut map. Tests: bootloader `memkind_test.c` and `longmode_test.c`; kernel `a_pcs_map_is_trusted_only_whole_and_with_its_kinds`.
+8. **Fail closed on tables.** If an MCFG, HPET, DMAR, IVRS, WDAT, TPM2, SRAT or FADT is present but cannot be read or parsed, every ask is refused, and the self-test says why. The same holds for a CRB control area that cannot be read, or a table whose length cannot be.
+
+The self-test now tests 22 refusals on a PC.
+
+**An independent review of these fixes** (read only) found nothing that would stop a QEMU boot. It found these, each fixed with its test:
+
+9. **The CRB control area was read through the cached direct map.** That map covers all of 0-4 GiB on a PC, so every MMIO control area was read cached and a byte at a time. It is now always mapped uncached and read 32 bits at a time, as Linux's tpm_crb does. One in usable memory is not read, and every ask is refused.
+10. **AMD's encryption took address bits wherever CPUID said it could be on.** An SME-capable CPU with SME off kept 43 of its 48 bits, and that limit now guards every page-table leaf and every BAR. Now the bits are taken only if SYSCFG's bit 23 (SME on; read only on a machine of its own) or SEV_STATUS's bit 0 (a SEV guest) is set. Test: `amds_encryption_takes_bits_only_where_it_is_on`.
+11. **A WDAT the watchdog cannot use refused every ask**: one switched off, with odd times, or with actions missing (common on Intel boards with a BIOS watchdog option). The registers' pages now come from the entries alone (`Wdat::memory_pages`). Only a table whose entries cannot be read whole fails closed. Test: `every_memory_register_is_found_even_in_a_table_not_used`.
+12. **Tables that failed open**:
+    - A SRAT with an entry cut short silently lost the memory after it. It is now `Srat::cut`, and every ask is refused.
+    - An HPET too short to say anything was skipped. Now every ask is refused. One in I/O space still has no range.
+    - A listed table whose signature cannot be read was already covered: `table_ranges` reads every listed table's header and fails closed.
+13. **The seal on a PC depended on power reaching it.** init now seals at the end of the boot unless the firmware is ACPI's and a service holding the handle is running. It also seals when that service is given up on.
+
+The review's nits, left as they are:
+- ROM sizing turns a bridge's decoding off for a moment, as Linux does.
+- A BAR is checked against usable memory only, not the loader's or ACPI's memory, which a map cut short would also miss (every platform ask is refused then).
+- The paging test sets the global limit to 1 TiB while other tests run (no test maps that high).
+
+**Mutants for items 1-8 and the review's fixes**: 50 distinct hand mutants, each applied alone in a separate worktree, with its crate's tests run under the 3 GB cap (the bootloader's under `make -C tests`). All 50 are caught. Five survived their first run, and tests were added for each:
+- split taking a frame first;
+- `holds` ignoring the limit;
+- a bridge's ROM BAR read at 0x30;
+- the placement rule by overlap;
+- a SRAT shorter than its header, cut where an entry ends.
+
+They cover:
+- **the seal**: ignored; refusing the granted.
+- **refuse, not mask**:
+  - the format's bits, in debug and release builds;
+  - the limit: none, a page early, ignoring size;
+  - map making tables first; split; `holds`;
+  - BARs past the limit or in memory believed;
+  - the ROM: the bridge's offset, not put back, decoding left on;
+  - bridge windows: the upper half, a closed window kept.
+- **CRB**: no response buffer; the size taken from the command buffer's; no high half; FIFO given a control area.
+- **gpio**: dead watchers kept.
+- **placement**:
+  - none; by overlap; from 0xFE000000;
+  - no ACPI-table rule; no root; no FACS;
+  - power's hull over a gap.
+- **the loaders' kinds**:
+  - each `map_doubt` case;
+  - E820 12; soft-reserved; the cut flag;
+  - UEFI's SP, persistent and firmware kinds.
+- **fail closed**: a partial MCFG; an unreadable table skipped.
+- **the review's fixes**:
+  - SME, SEV;
+  - WDAT's non-memory registers, its 8-byte default, a short WDAT;
+  - the SRAT's cut, both ways;
+  - a short HPET.
+
 ## Tests
 
 - **Host:**
@@ -170,13 +234,37 @@ The coordinator's security review of this branch (the device-tree path was found
 
 **Boots after the security fixes** (the tips as committed, this worktree, one test at a time): `platform64-test` (`20 refusals, each for its reason (6 stand-ins ...)`, `asked by gpio - 1 told`, `asked by i2chid - 1 told`, `powerwatch: platform devices refused`), `aarch64-test` (18 refusals on virt, the pl061 job), `riscv64-test` (17), `hibernate-user64-test`, `thermal64-test`, `devmgr64-test`, `iommu64-test`, `iommu64-amd-test`, `tpm64-test`, `boot64-test`, `quickboot64-test`: all passed, and no log of them has the self-test's FAILED. riscv64-test's first run failed only on its own expected line (the self-test now also says `no firmware map here`); the script was fixed and the rerun passed.
 
+**Boots after the third review's fixes and their review** (the tips as committed, this worktree, one test at a time). All passed, and no log has the self-test's FAILED or `not run`:
+- `platform64-test`:
+  - `22 refusals, each for its reason (6 stand-ins ...)` on the BIOS loader;
+  - GPF0 and I2CF granted at 0xfef00000 and 0xfef02000;
+  - GPF1, GPR0 and GPK0 refused, and GPH0 refused as `outside where this machine's platform devices are`;
+  - `sealed by power (79): 2 platform device(s) granted`;
+  - `powerwatch: platform devices refused, both closed`.
+- The loader's two paths:
+  - `boot64-uefi-test` (`TheTaaJBoot (UEFI)`, 22 refusals, 5 stand-ins);
+  - `boot64-test` and `tpm64-test` (`TheTaaJBoot (BIOS)`);
+  - `quickboot64-test` and `iommu64-test` (UEFI).
+  - On both paths the map's kinds come through, so the self-test runs and nothing is cut.
+- `iommu64-test` and `iommu64-amd-test`: DMAR and IVRS read, the self-test run.
+- `devmgr64-test`, `hibernate-user64-test`.
+- `aarch64-test`: 19 refusals; `sealed by init (48): 1 platform device(s) granted`; the pl061 job.
+- `riscv64-test`: 18 refusals; sealed by init.
+- `thermal64-test`: its first run failed on boot 9's own expected line. Intel's GPO0 is no longer asked for (its communities leave 0xfdad0000 between them), and power said `not one a driver here drives`. power now gives the reason (`its memory ranges leave pages between them, which one grant would give too - not asked`), the script expects it, and the rerun passed with GPO1 and I2CA granted.
+- A one-off boot with a CRB TPM (`-device tpm-crb` over swtpm; there is no make target for it): the control area is read, and the self-test runs with its 22 refusals (`[tpm] TPM2 table: a TPM with the CRB interface (not driven yet)`).
+- `make unsafe-check`'s lint on the kernel (`cargo clippy` with `undocumented_unsafe_blocks`): clean.
+
 ## Not done
 
-- **Persistent and unaccepted memory are reserved in the loaders' maps** (UEFI's types the loader does not know, E820's 7 and 12), so the PC's allow-list cannot tell them from the firmware's reserved ranges and gives them. A loader change (kinds of their own) is needed: the bootloader is not this lane's.
-- **The P2SB, ROM and SR-IOV BARs, and PCI windows on the PC**: `_CRS` is trusted for where a controller is, and a function the kernel did not enumerate (a hidden P2SB, devices behind a bridge not walked, expansion ROMs, VFs) is not refused. The host bridges' windows would close it.
-- **A CRB TPM's command and response buffers**: only its control area is refused.
-- **A seal**: power closes the platform handle, but the kernel does not refuse PLATFORM_ACPI after a first hand-out.
-- **gpio's dead watchers** are forgotten only when their pin fires; four restarts of i2chid with no firing fill a pin's cap until gpio restarts.
+- **Intel's GPIO communities on a PC are not given.** They sit at P2SB's SBREG (0xFD000000 on many boards), below the PC's place. SBREG is P2SB's BAR 0, and P2SB is usually hidden: reading it means unhiding the device, which cannot be tried on QEMU. A visible P2SB's BAR is refused as a PCI BAR anyway. Giving the GPIO communities' port ids alone needs SBREG known and the community table per chipset; until then an Intel laptop's GPIO and its touchpad's pin wait (i2chid polls).
+- **One grant per `_CRS` range.** A controller whose ranges leave a page between them is not asked for at all: one grant of their hull would give that page too, and a device handle has one range. Intel's three communities are such a controller.
+- **SR-IOV's VF BARs** are not refused by name: the kernel reads no configuration space past byte 255, where the SR-IOV capability is. They lie in a bridge's window or a host's, which are refused; outside those they would be below 4 GiB only inside the place, where no PC puts them.
+- **Windows of PCI segments other than 0**: MCFG's ECAM of every segment is refused; their memory windows are known only from `_CRS` of their host bridges, which the kernel does not read. On a PC they are outside the place.
+- **A SharedPage rule on AMD's FCH** (item 9 of the third review): GPIO bank 0 is at 0xFED81500 and AOAC at 0xFED81E00, in one page, with IOMUX in the page before (coreboot's `acpimmio_map.h`, from memory: not confirmed against AMD's documents or a dump of a real board). Refusing that page would refuse every AMD GPIO controller, the one thing this lane gives on AMD; giving it gives AOAC's power gates too. Left until a real board's map is read: the AML names GPIO's range only, and power's driver touches only its own registers.
+- **init keeps its platform handle on a PC.** The third review asked for init to drop its copy. init asks for nothing with it on a PC. It keeps it to hand to a power that is started again, which the seal limits to what was granted before, and to seal it itself if power is given up on. Dropping it would leave a restarted power with no GPIO controller at all.
+- **Item 5's busy loop has no host test**: it is init's receive buffer. platform64's `powerwatch platform` checks it: with the old init, the 64-byte message stayed queued and neither channel was closed.
+- **The firmware's own memory (EfiReservedMemoryType) is now refused**, as the third review asked. Some firmware marks chipset MMIO with that type (AMD FCH ranges around 0xFED80000 and 0xFEDC0000 on some boards). Where it does, that machine's AMD GPIO and I2C controllers are refused on a UEFI boot (`memory the firmware's map covers`, in power's line), while a BIOS boot (E820 type 2) would grant them. This fails closed, but it may leave the feature unused on some UEFI AMD laptops. Whether to give the firmware's kind inside the place is a decision for the user and MaK-WSL.
+- **For MaK-WSL's k217 (OPREGION):** read ASLS once at boot and keep it. A second read is what a lying or changed device would use to move the region onto memory.
 
 - **Real hardware.** Neither a laptop's GPIO controller nor an AMD I2C controller has been driven. On a laptop, read power's `ACPI-only:` lines (granted, or the kernel's refusal) and gpio's `pin ... set` first.
 - **gpio and i2chid start on every ACPI PC** (`when acpi`) and wait, idle, where power was granted nothing. A fact for "power was granted a controller" would need power to tell init; not made.
@@ -188,16 +276,19 @@ The coordinator's security review of this branch (the device-tree path was found
 ## Testing note
 
 - **Reviewed:** each commit's staged diff, before committing. The bases were read again for the seven review findings above, the kernel half against MaK-WSL's rules (mail 589) one by one. The boots' logs were read line by line for the new paths, not only for the tests' greps.
-- **Host:** `cd kernel/kernel64 && cargo test --lib --target x86_64-unknown-linux-gnu`; `cargo test --release` in devices, hid, servicefile, keyring and usb.
+- **Host:** `cd kernel/kernel64 && cargo test --lib --target x86_64-unknown-linux-gnu` (794 pass, 3 ignored, after the third review's fixes); `cargo test --release` in devices (192), hid, servicefile (58 + 5), keyring and usb; the bootloader's `make -C tests` (544 checks).
 - **Boots:**
-  - `make platform64-test`: QEMU with a fake SSDT whose controllers are at 4 GiB, on a pc-dimm that is not in the E820 map.
+  - `make platform64-test`: QEMU with a fake SSDT whose controllers are at 0xFEF00000, in the PC's place, where no E820 range is (they were on a pc-dimm at 4 GiB until the third review).
     - GPF0 (AMD GPIO, GSI 5 edge) and I2CF (AMD I2C, GSI 3) are granted.
     - GPF1 is refused: another platform device's pages.
     - GPK0 is refused: the IOAPIC's frame.
     - GPR0 is refused: the kernel's own pages.
+    - GPH0 is refused: outside the PC's place (the PCI hole).
+    - power seals the handles after its asks; `powerwatch platform` sends a 64-byte message, then its ask, and init closes both.
     - power says `platform devices: asked by gpio - 1 told` and `asked by i2chid - 1 told`; `powerwatch platform` at the shell is refused; gpio sets pin 0x9 and waits on its line; i2chid finds no working controller at I2CF (nothing is there) and says so.
   - `make aarch64-test`, job `pl061`: the lines of the virt boot above, the power button pressed over QMP.
   - `make hibernate-user64-test`, boots 5 and 6 (the review's bug 5): bob's image made on one CPU is put aside on two (`can never be resumed: put aside as /var/hibernate.failed`), and ann's press then seals her own image.
-  - `make thermal64-test`, boot 9: power's lines now end in the kernel's answer.
+  - `make thermal64-test`, boot 9: power's lines end in the kernel's answer, and Intel's GPO0 is not asked for, with power saying why.
+  - The one-off CRB boot: `-device tpm-crb` over swtpm on `build/image64.iso`; read `[tpm]` and the self-test's line.
   - `make devmgr64-test`, `make usbmany64-test`, `make boot64-test`, `make quickboot64-test`, `make riscv64-test`: as before, with the platform self-test line.
 - **By hand:** on QEMU virt (`make run-aarch64`), `system_powerdown` in the monitor: `[pl061] pin 3 fired (QEMU virt's power button)`.
