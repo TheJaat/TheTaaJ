@@ -89,6 +89,16 @@ pub mod handle {
     pub const FRAGMENT_SHADER: u32 = 5;
     pub const ELEMENTS: u32 = 6;
     pub const SURFACE: u32 = 7;
+    /// Translucent windows' (k229-blend-2): the sampler, the textured
+    /// vertex shader, the fragment shaders for 2D and rectangle
+    /// textures, the textured vertices' layout, and the first of the
+    /// sampler views a batch makes (one a quad, destroyed after it).
+    pub const SAMPLER: u32 = 8;
+    pub const TEXTURED_VERTEX_SHADER: u32 = 9;
+    pub const TEXTURED_2D: u32 = 10;
+    pub const TEXTURED_RECT: u32 = 11;
+    pub const TEXTURED_ELEMENTS: u32 = 12;
+    pub const VIEW_FIRST: u32 = 16;
 }
 
 /// A vertex: its place (x, y, as the GL's clip coordinates) and its
@@ -96,8 +106,18 @@ pub mod handle {
 pub const VERTEX_BYTES: u32 = 24;
 /// Two triangles a shade.
 pub const VERTICES_A_SHADE: u32 = 6;
-/// The vertex buffer's size: a batch's most shades.
+/// The shades' part of the vertex buffer: a batch's most shades.
 pub const VERTICES_SIZE: u32 = SHADES_MAX as u32 * VERTICES_A_SHADE * VERTEX_BYTES;
+/// A translucent window's vertex (k229-blend-2): its place (x, y, clip
+/// coordinates), where in the texture (s, t) and its opacity four times
+/// (the colour the texture is multiplied by) - eight f32s.
+pub const TEXTURED_VERTEX_BYTES: u32 = 32;
+/// The most translucent quads a batch draws: one a Blit.
+pub const TEXTURED_MAX: usize = crate::compose::BLITS_MAX;
+/// The textured part of the vertex buffer, after the shades' part.
+pub const TEXTURED_SIZE: u32 = TEXTURED_MAX as u32 * VERTICES_A_SHADE * TEXTURED_VERTEX_BYTES;
+/// The whole vertex buffer.
+pub const BUFFER_SIZE: u32 = VERTICES_SIZE + TEXTURED_SIZE;
 
 /// virgl's formats used (virgl_hw.h): the screen's, a buffer's bytes,
 /// two and four f32s.
@@ -115,6 +135,29 @@ pub const BIND_VERTEX_BUFFER: u32 = 1 << 4;
 /// through; the colour written.
 pub const VERTEX_SHADER: &str = "VERT\nDCL IN[0]\nDCL IN[1]\nDCL OUT[0], POSITION\nDCL OUT[1], GENERIC[0]\n  0: MOV OUT[0], IN[0]\n  1: MOV OUT[1], IN[1]\n  2: END\n";
 pub const FRAGMENT_SHADER: &str = "FRAG\nDCL IN[0], GENERIC[0], PERSPECTIVE\nDCL OUT[0], COLOR\n  0: MOV OUT[0], IN[0]\n  1: END\n";
+/// A translucent window's shaders (k229-blend-2): the place, the
+/// texture's coordinates and the opacity passed through; the texture's
+/// pixel times the opacity written - premultiplied, so the same "over"
+/// blend as the shades' lays it over the screen: pixel * a + screen *
+/// (1 - a), the display's `Format::mix(screen, pixel, a)`. Its alpha is
+/// the opacity (the sampler view reads the texture's alpha as 1: a
+/// window's top byte is not alpha). One fragment shader for 2D textures
+/// (normalised coordinates: a window's texture, `texture::resource`),
+/// one for rectangle ones (in texels: OSMesa's colour buffer).
+pub const TEXTURED_VERTEX_SHADER: &str = "VERT\nDCL IN[0]\nDCL IN[1]\nDCL IN[2]\nDCL OUT[0], POSITION\nDCL OUT[1], GENERIC[0]\nDCL OUT[2], GENERIC[1]\n  0: MOV OUT[0], IN[0]\n  1: MOV OUT[1], IN[1]\n  2: MOV OUT[2], IN[2]\n  3: END\n";
+pub const TEXTURED_2D: &str = "FRAG\nDCL IN[0], GENERIC[0], PERSPECTIVE\nDCL IN[1], GENERIC[1], PERSPECTIVE\nDCL OUT[0], COLOR\nDCL SAMP[0]\nDCL SVIEW[0], 2D, FLOAT\nDCL TEMP[0]\n  0: TEX TEMP[0], IN[0], SAMP[0], 2D\n  1: MUL OUT[0], TEMP[0], IN[1]\n  2: END\n";
+pub const TEXTURED_RECT: &str = "FRAG\nDCL IN[0], GENERIC[0], PERSPECTIVE\nDCL IN[1], GENERIC[1], PERSPECTIVE\nDCL OUT[0], COLOR\nDCL SAMP[0]\nDCL SVIEW[0], RECT, FLOAT\nDCL TEMP[0]\n  0: TEX TEMP[0], IN[0], SAMP[0], RECT\n  1: MUL OUT[0], TEMP[0], IN[1]\n  2: END\n";
+/// gallium's PIPE_TEXTURE_RECT: a rectangle texture's target.
+pub const TARGET_RECT: u32 = 5;
+/// The sampler: clamped to the edge, nearest, no mipmaps - each texel a
+/// whole square at a scale, as the BLIT draws it (gallium's
+/// PIPE_TEX_WRAP_CLAMP_TO_EDGE 2 on s, t and r; PIPE_TEX_FILTER_NEAREST
+/// 0 both ways; PIPE_TEX_MIPFILTER_NONE 2).
+const SAMPLER_S0: u32 = 2 | (2 << 3) | (2 << 6) | (2 << 11);
+/// The view's swizzle: red, green and blue as they are, alpha 1
+/// (PIPE_SWIZZLE_X, _Y, _Z, _1).
+const SWIZZLE_RGB1: u32 = (1 << 3) | (2 << 6) | (5 << 9);
+
 /// The tokens virglrenderer is told to make room for (it allocates them
 /// before it parses): more than either shader has.
 const SHADER_TOKENS: u32 = 128;
@@ -183,6 +226,113 @@ pub fn pipeline(out: &mut [u32]) -> Option<usize> {
     // The vertices: two f32s of place at 0, four of colour at 8, from
     // buffer 0.
     w.put(&[header(ccmd::CREATE_OBJECT, object::VERTEX_ELEMENTS, 9), handle::ELEMENTS, 0, 0, 0, FORMAT_R32G32_FLOAT, 8, 0, 0, FORMAT_R32G32B32A32_FLOAT])?;
+    Some(w.at)
+}
+
+/// The translucent windows' objects (k229-blend-2), made once beside
+/// `pipeline`'s: the sampler, the textured vertex shader, both
+/// fragment shaders, the textured vertices' layout. The words, how many.
+pub fn textured_pipeline(out: &mut [u32]) -> Option<usize> {
+    let mut w = Words { out, at: 0 };
+    w.put(&[header(ccmd::CREATE_OBJECT, object::SAMPLER_STATE, 9), handle::SAMPLER, SAMPLER_S0, 0, 0, 0, 0, 0, 0, 0])?;
+    w.shader(handle::TEXTURED_VERTEX_SHADER, STAGE_VERTEX, TEXTURED_VERTEX_SHADER)?;
+    w.shader(handle::TEXTURED_2D, STAGE_FRAGMENT, TEXTURED_2D)?;
+    w.shader(handle::TEXTURED_RECT, STAGE_FRAGMENT, TEXTURED_RECT)?;
+    // Place (two f32s) at 0, the texture's coordinates (two) at 8, the
+    // opacity (four) at 16, from buffer 0.
+    w.put(&[header(ccmd::CREATE_OBJECT, object::VERTEX_ELEMENTS, 13), handle::TEXTURED_ELEMENTS, 0, 0, 0, FORMAT_R32G32_FLOAT, 8, 0, 0, FORMAT_R32G32_FLOAT, 16, 0, 0, FORMAT_R32G32B32A32_FLOAT])?;
+    Some(w.at)
+}
+
+/// A translucent window's piece drawn with blending (k229-blend-2): the
+/// texture (`resource`, made `format`, its whole size `size`, a
+/// rectangle texture if `rect`), where it reads and draws (`boxes`, as
+/// `compose::place` cut them for a BLIT) and how opaque, of 255.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Quad {
+    pub resource: u32,
+    pub format: u32,
+    pub rect: bool,
+    pub size: (u32, u32),
+    pub boxes: crate::compose::Boxes,
+    pub opacity: u32,
+}
+
+/// A quad's six vertices on a screen of `size`: the corners where its
+/// BLIT would draw (the destination box is in the GL's rows from the
+/// screen's bottom, its height positive; turned back here into the
+/// screen's rows, `vertices`' rule), each with the texel there - the
+/// source box (its y the row the piece ends at, its height negative:
+/// the texture's rows are the picture's from the top, row 0 its top, as
+/// the BLIT reads them - a window's memory goes in so too,
+/// `texture::resource`) - and the opacity.
+pub fn quad_vertices(q: &Quad, size: (u32, u32)) -> [[f32; 8]; VERTICES_A_SHADE as usize] {
+    let [dx, dy, dw, dh] = q.boxes.dst;
+    let top = size.1 as i32 - dy - dh;
+    let corners = vertices(&Shade { x: dx.max(0) as u32, y: top.max(0) as u32, width: dw.max(0) as u32, height: dh.max(0) as u32, colour: 0 }, size);
+    let [sx, sy, sw, sh] = q.boxes.src;
+    let (left, right, upper, lower) = (sx as f32, (sx + sw) as f32, (sy + sh) as f32, sy as f32);
+    let (left, right, upper, lower) = if q.rect {
+        (left, right, upper, lower)
+    } else {
+        let (w, h) = (q.size.0.max(1) as f32, q.size.1.max(1) as f32);
+        (left / w, right / w, upper / h, lower / h)
+    };
+    let a = q.opacity.min(255) as f32 / 255.0;
+    // `vertices`' corners: top-left, top-right, bottom-left, top-right,
+    // bottom-right, bottom-left.
+    let texel = [(left, upper), (right, upper), (left, lower), (right, upper), (right, lower), (left, lower)];
+    core::array::from_fn(|n| {
+        let (x, y) = (corners[n][0], corners[n][1]);
+        let (s, t) = texel[n];
+        [x, y, s, t, a, a, a, a]
+    })
+}
+
+/// The words that draw `quads` over the screen (`size` big, its surface
+/// made by `surface`), after `textured_pipeline` and `pipeline`: their
+/// vertices into the textured part of `vertex_buffer` (inline), the
+/// state bound, then for each its sampler view made, bound and drawn;
+/// the views unbound and destroyed at the end. How many words; None if
+/// they do not fit, or there are none or too many.
+pub fn textured(out: &mut [u32], vertex_buffer: u32, size: (u32, u32), quads: &[Quad]) -> Option<usize> {
+    if quads.is_empty() || quads.len() > TEXTURED_MAX || size.0 == 0 || size.1 == 0 {
+        return None;
+    }
+    let mut w = Words { out, at: 0 };
+    let floats = quads.len() * VERTICES_A_SHADE as usize * 8;
+    let bytes = (floats * 4) as u32;
+    w.put(&[header(ccmd::RESOURCE_INLINE_WRITE, 0, 11 + floats as u32), vertex_buffer, 0, 0, 0, 0, VERTICES_SIZE, 0, 0, bytes, 1, 1])?;
+    for q in quads {
+        for vertex in quad_vertices(q, size) {
+            for value in vertex {
+                w.put(&[value.to_bits()])?;
+            }
+        }
+    }
+    w.put(&[header(ccmd::BIND_OBJECT, object::BLEND, 1), handle::BLEND])?;
+    w.put(&[header(ccmd::BIND_OBJECT, object::RASTERIZER, 1), handle::RASTERIZER])?;
+    w.put(&[header(ccmd::BIND_OBJECT, object::DSA, 1), handle::DSA])?;
+    w.put(&[header(ccmd::BIND_OBJECT, object::VERTEX_ELEMENTS, 1), handle::TEXTURED_ELEMENTS])?;
+    w.put(&[header(ccmd::BIND_SHADER, 0, 2), handle::TEXTURED_VERTEX_SHADER, STAGE_VERTEX])?;
+    w.put(&[header(ccmd::SET_FRAMEBUFFER_STATE, 0, 3), 1, 0, handle::SURFACE])?;
+    let (half_w, half_h) = ((size.0 as f32 / 2.0).to_bits(), (size.1 as f32 / 2.0).to_bits());
+    let half = 0.5f32.to_bits();
+    w.put(&[header(ccmd::SET_VIEWPORT_STATE, 0, 7), 0, half_w, half_h, half, half_w, half_h, half])?;
+    w.put(&[header(ccmd::SET_VERTEX_BUFFERS, 0, 3), TEXTURED_VERTEX_BYTES, VERTICES_SIZE, vertex_buffer])?;
+    w.put(&[header(ccmd::BIND_SAMPLER_STATES, 0, 3), STAGE_FRAGMENT, 0, handle::SAMPLER])?;
+    for (n, q) in quads.iter().enumerate() {
+        let view = handle::VIEW_FIRST + n as u32;
+        w.put(&[header(ccmd::CREATE_OBJECT, object::SAMPLER_VIEW, 6), view, q.resource, q.format, 0, 0, SWIZZLE_RGB1])?;
+        w.put(&[header(ccmd::SET_SAMPLER_VIEWS, 0, 3), STAGE_FRAGMENT, 0, view])?;
+        let fragment = if q.rect { handle::TEXTURED_RECT } else { handle::TEXTURED_2D };
+        w.put(&[header(ccmd::BIND_SHADER, 0, 2), fragment, STAGE_FRAGMENT])?;
+        w.put(&[header(ccmd::DRAW_VBO, 0, 12), n as u32 * VERTICES_A_SHADE, VERTICES_A_SHADE, TRIANGLES, 0, 1, 0, 0, 0, 0, 0, u32::MAX, 0])?;
+    }
+    w.put(&[header(ccmd::SET_SAMPLER_VIEWS, 0, 3), STAGE_FRAGMENT, 0, 0])?;
+    for n in 0..quads.len() as u32 {
+        w.put(&[header(ccmd::DESTROY_OBJECT, object::SAMPLER_VIEW, 1), handle::VIEW_FIRST + n])?;
+    }
     Some(w.at)
 }
 
@@ -375,5 +525,147 @@ mod tests {
         let n = draw(&mut big, buffer, (1280, 800), &[shades[0]; SHADES_MAX]).unwrap();
         assert!((n + crate::compose::BLITS_MAX * crate::compose::BLIT_WORDS + 256) * 4 <= virgl::SUBMIT_MAX);
         assert_eq!(VERTICES_SIZE as usize, SHADES_MAX * 6 * 24);
+    }
+
+    /// A translucent piece's quad (k229-blend-2): where its BLIT would
+    /// have drawn, reading the same texels.
+    fn quad_of(p: &crate::compose::Place, resource: (u32, u32), screen: (u32, u32), rect: bool) -> Quad {
+        let boxes = crate::compose::place(p, resource, screen).unwrap();
+        Quad { resource: 0x30, format: FORMAT_B8G8R8X8, rect, size: resource, boxes, opacity: p.opacity() }
+    }
+
+    #[test]
+    fn a_translucent_quad_covers_its_blits_pixels_and_reads_its_texels() {
+        use crate::compose::Place;
+        let screen = (1024u32, 768u32);
+        // A piece of a 640x480 window, 30x10 of it from (20, 10), drawn
+        // at (120, 60) - and the same at scale 2, and cut at the screen's
+        // corner.
+        for (p, want) in [
+            (Place { window: 1, x: 120, y: 60, src_x: 20, src_y: 10, width: 30, height: 10, scale: 1, clear: 56 }, (120, 60, 30, 10, 20, 10, 30, 10)),
+            (Place { window: 1, x: 120, y: 60, src_x: 20, src_y: 10, width: 30, height: 10, scale: 2, clear: 56 }, (120, 60, 60, 20, 20, 10, 30, 10)),
+            (Place { window: 1, x: 1000, y: 760, src_x: 0, src_y: 0, width: 100, height: 100, scale: 1, clear: 0 }, (1000, 760, 24, 8, 0, 0, 24, 8)),
+        ] {
+            for rect in [false, true] {
+                let q = quad_of(&p, (640, 480), screen, rect);
+                let v = quad_vertices(&q, screen);
+                // Its corners: as a shade of the destination covers.
+                let (x, y, w, h, sx, sy, sw, sh) = want;
+                let corners = vertices(&Shade { x, y, width: w, height: h, colour: 0 }, screen);
+                for n in 0..6 {
+                    assert_eq!((v[n][0], v[n][1]), (corners[n][0], corners[n][1]), "{p:?} corner {n}");
+                }
+                // Top-left reads the piece's first texel's corner, the
+                // bottom-right its last's: in texels for a rectangle
+                // texture, else normalised.
+                let (scale_s, scale_t) = if rect { (1.0, 1.0) } else { (640.0, 480.0) };
+                assert_eq!((v[0][2] * scale_s, v[0][3] * scale_t), (sx as f32, sy as f32), "{p:?} rect {rect}");
+                assert_eq!((v[4][2] * scale_s, v[4][3] * scale_t), ((sx + sw) as f32, (sy + sh) as f32), "{p:?} rect {rect}");
+                assert_eq!(&v[0][4..], &[q.opacity as f32 / 255.0; 4]);
+            }
+        }
+    }
+
+    #[test]
+    fn nearest_texels_land_as_the_blits_squares() {
+        // At scale 3 each destination pixel's centre, carried back
+        // through the quad's coordinates, falls in the texel the BLIT
+        // copies there: (x - left) / 3 from the piece's first.
+        use crate::compose::Place;
+        let screen = (1280u32, 800u32);
+        let p = Place { window: 1, x: 99, y: 33, src_x: 7, src_y: 5, width: 11, height: 6, scale: 3, clear: 100 };
+        let q = quad_of(&p, (640, 480), screen, false);
+        let v = quad_vertices(&q, screen);
+        let (s0, s1, t0, t1) = (v[0][2], v[4][2], v[0][3], v[4][3]);
+        for dx in 0..33u32 {
+            let s = s0 + (s1 - s0) * (dx as f32 + 0.5) / 33.0;
+            assert_eq!((s * 640.0).floor() as u32, 7 + dx / 3, "column {dx}");
+        }
+        for dy in 0..18u32 {
+            let t = t0 + (t1 - t0) * (dy as f32 + 0.5) / 18.0;
+            assert_eq!((t * 480.0).floor() as u32, 5 + dy / 3, "row {dy}");
+        }
+    }
+
+    #[test]
+    fn translucency_blends_as_the_displays_mix() {
+        // The texel times a, plus the screen times 1 - a: the display's
+        // mix(under, over, a) = (under * (255 - a) + over * a + 127) / 255
+        // for every opacity, at the ends of each channel's range and
+        // between.
+        for opacity in 0..=255u32 {
+            let q = Quad { resource: 1, format: 2, rect: false, size: (1, 1), boxes: crate::compose::Boxes { dst: [0, 0, 1, 1], src: [0, 1, 1, -1] }, opacity };
+            let a = quad_vertices(&q, (1, 1))[0][4];
+            for over in [0u32, 1, 77, 128, 254, 255] {
+                for under in [0u32, 3, 128, 200, 255] {
+                    let gpu = (over as f32 * a + under as f32 * (1.0 - a)).round() as u32;
+                    let cpu = (under * (255 - opacity) + over * opacity + 127) / 255;
+                    assert_eq!(gpu, cpu, "opacity {opacity}, over {over}, under {under}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_blend_is_premultiplied_over() {
+        // virgl's blend word: enabled, then rgb func, src, dst and alpha
+        // func, src, dst at bits 1, 4, 9, 14, 17, 22; the mask at 27. The
+        // colour (premultiplied) plus the screen times 1 - alpha, in
+        // colour and in alpha.
+        assert_eq!(BLEND_OVER & 1, 1);
+        assert_eq!((BLEND_OVER >> 1) & 7, 0, "add");
+        assert_eq!((BLEND_OVER >> 4) & 0x1F, FACTOR_ONE);
+        assert_eq!((BLEND_OVER >> 9) & 0x1F, FACTOR_INV_SRC_ALPHA);
+        assert_eq!((BLEND_OVER >> 14) & 7, 0, "add");
+        assert_eq!((BLEND_OVER >> 17) & 0x1F, FACTOR_ONE);
+        assert_eq!((BLEND_OVER >> 22) & 0x1F, FACTOR_INV_SRC_ALPHA);
+        assert_eq!(BLEND_OVER >> 27, 0xF);
+    }
+
+    #[test]
+    fn the_textured_words_are_virgls_and_pass_the_drivers_own_check() {
+        use crate::compose::Place;
+        let (screen, buffer, texture, other) = (7, 0x20, 0x30, 0x31);
+        let owned = |r: u32| r == screen || r == buffer || r == texture || r == other;
+        let mut out = [0u32; 512];
+        let n = textured_pipeline(&mut out).unwrap();
+        virgl::check(&out[..n], owned).unwrap();
+        let text: Vec<u8> = out[..n].iter().flat_map(|w| w.to_le_bytes()).collect();
+        let found = |needle: &[u8]| text.windows(needle.len()).any(|w| w == needle);
+        assert!(found(b"TEX TEMP[0], IN[0], SAMP[0], 2D") && found(b"TEX TEMP[0], IN[0], SAMP[0], RECT") && found(b"DCL SVIEW[0], RECT, FLOAT"));
+        let p = Place { window: 1, x: 10, y: 20, src_x: 0, src_y: 0, width: 64, height: 48, scale: 1, clear: 56 };
+        let mut a = quad_of(&p, (640, 480), (1280, 800), false);
+        a.resource = texture;
+        let mut b = quad_of(&p, (640, 480), (1280, 800), true);
+        b.resource = other;
+        let mut big = vec![0u32; 64 * 1024];
+        let n = textured(&mut big, buffer, (1280, 800), &[a, b]).unwrap();
+        virgl::check(&big[..n], owned).unwrap();
+        // Each texture named, by its view: without either, refused.
+        assert!(virgl::check(&big[..n], |r| r != other).is_err());
+        assert!(virgl::check(&big[..n], |r| r != texture).is_err());
+        // The vertices go into the buffer's textured part, read from
+        // there; each quad its own six, its own view and shader.
+        assert_eq!((big[1], big[6], big[9]), (buffer, VERTICES_SIZE, 2 * 6 * TEXTURED_VERTEX_BYTES));
+        let at = (0..n).find(|&i| big[i] == header(ccmd::SET_VERTEX_BUFFERS, 0, 3)).unwrap();
+        assert_eq!(&big[at + 1..at + 4], &[TEXTURED_VERTEX_BYTES, VERTICES_SIZE, buffer]);
+        let draws: Vec<usize> = (0..n).filter(|&i| big[i] == header(ccmd::DRAW_VBO, 0, 12)).collect();
+        assert_eq!(draws.len(), 2);
+        assert_eq!((big[draws[0] + 1], big[draws[0] + 2], big[draws[1] + 1]), (0, 6, 6));
+        let shaders: Vec<u32> = (0..n).filter(|&i| big[i] == header(ccmd::BIND_SHADER, 0, 2) && big[i + 2] == STAGE_FRAGMENT).map(|i| big[i + 1]).collect();
+        assert_eq!(shaders, [handle::TEXTURED_2D, handle::TEXTURED_RECT]);
+        let views: Vec<(u32, u32)> = (0..n).filter(|&i| big[i] == header(ccmd::CREATE_OBJECT, object::SAMPLER_VIEW, 6)).map(|i| (big[i + 1], big[i + 2])).collect();
+        assert_eq!(views, [(handle::VIEW_FIRST, texture), (handle::VIEW_FIRST + 1, other)]);
+        let destroyed = (0..n).filter(|&i| big[i] == header(ccmd::DESTROY_OBJECT, object::SAMPLER_VIEW, 1)).count();
+        assert_eq!(destroyed, 2, "every view made is destroyed");
+        // None for none, too many, or no room; the most fit a stream
+        // beside the most blits and shades.
+        assert!(textured(&mut big, buffer, (1280, 800), &[]).is_none());
+        assert!(textured(&mut big, buffer, (1280, 800), &[a; TEXTURED_MAX + 1]).is_none());
+        assert!(textured(&mut big[..50], buffer, (1280, 800), &[a]).is_none());
+        let most = textured(&mut big, buffer, (1280, 800), &[a; TEXTURED_MAX]).unwrap();
+        let shades = draw(&mut big, buffer, (1280, 800), &[Shade::default(); SHADES_MAX]).unwrap();
+        assert!((most + shades + crate::compose::BLITS_MAX * crate::compose::BLIT_WORDS + 512) * 4 <= virgl::SUBMIT_MAX);
+        assert_eq!(BUFFER_SIZE, VERTICES_SIZE + 32 * 6 * 32);
     }
 }

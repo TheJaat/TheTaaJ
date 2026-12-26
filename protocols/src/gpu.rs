@@ -40,7 +40,7 @@ impl Version {
     }
 }
 
-/// Display to driver: this rectangle of the screen's resource was drawn - copy it to the host's resource and show it (TRANSFER_TO_HOST_2D and RESOURCE_FLUSH). x below 0xFFFFFFF7 (every mark is above); cut to the resource. Up to BATCH_MAX in a message, each kept apart (gpu-2).
+/// Display to driver: this rectangle of the screen's resource was drawn - copy it to the host's resource and show it (TRANSFER_TO_HOST_2D and RESOURCE_FLUSH). x below 0xFFFFFFF3 (every mark is above); cut to the resource. Up to BATCH_MAX in a message, each kept apart (gpu-2).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Flush {
     pub x: u32,
@@ -341,7 +341,7 @@ impl Unbind {
     }
 }
 
-/// Display to driver (k229-compose-1), two records: window `window`'s pixels from (src_x, src_y), `size`'s low 16 bits wide and high 16 bits tall, drawn at (x, y) of the screen's resource, each a `scale` x `scale` square (1 to 9: a monitor's scale times the magnifier's, k229-blend-1) - a virgl BLIT in the compositor's context, after the batch's copies and before its flushes, cut to the shared resource and to the screen. mark is 0xFFFFFFF8. For a window with no share bound, nothing.
+/// Display to driver (k229-compose-1), two records: window `window`'s pixels from (src_x, src_y), `size`'s low 16 bits wide and high 16 bits tall, drawn at (x, y) of the screen's resource, each a `scale` x `scale` square (`scale`'s low 8 bits, 1 to 9: a monitor's scale times the magnifier's, k229-blend-1), and (k229-blend-2) its bits 8-15 `clear`, 255 less the window's opacity: 0 an opaque window, its pixels BLITted as they are; more, laid over what is below with blending (a textured quad, each texel times the opacity, premultiplied; the display composed what is below on the CPU or the GPU blits it) - bits from 16 refused. Opaque: a virgl BLIT in the compositor's context, after the batch's copies and before its flushes, cut to the shared resource and to the screen. mark is 0xFFFFFFF8. For a window with no share bound - and (k229-blend-2) no memory adopted - nothing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Blit {
     pub mark: u32,
@@ -485,7 +485,73 @@ impl Shade {
     }
 }
 
-/// Driver to display, on the Hello's channel (k229-compose-1): a record after its one-byte answer. `kind` 1: Bind's answer for `window` - `status` 0 bound (the resource `size`'s low 16 bits wide, high 16 tall), 1 no such share, 2 the handle is not its proof, 3 bound to another window, 4 the compositor's context could not be made or the resource attached, 5 the device has no 3D.
+/// Display to driver (k229-blend-2, K229 part 4): window `window`'s own memory - the handle sent with the record, READ (and TRANSFER) only - is to be its texture: `size`'s low 16 bits wide, high 16 tall (1 to 8192 each), rows `stride` bytes apart (a multiple of 4, at least the width's), 0x00RRGGBB pixels. mark is 0xFFFFFFF4. The driver makes a texture of the screen's format; with an IOMMU the device reads the memory itself (mapped read-only, nothing copied), without one the driver copies the rows each Upload names into its own memory (the screen's budget). It answers Bound for the window (status 0, or 4, 5, and 6 the memory too small for the size, 7 no room: 16 textures at most) on the Hello's channel. Blit and Show then draw the window from it; Unbind lets it go (a resize, or the program's share bound instead).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Adopt {
+    pub mark: u32,
+    pub window: u32,
+    pub size: u32,
+    pub stride: u32,
+}
+
+impl Adopt {
+    pub const HANDLES: usize = 0;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u32(out, &mut at, self.mark)?;
+        put_u32(out, &mut at, self.window)?;
+        put_u32(out, &mut at, self.size)?;
+        put_u32(out, &mut at, self.stride)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &[u8]) -> Option<Self> {
+        let mut at = 0;
+        let mark = get_u32(message, &mut at)?;
+        let window = get_u32(message, &mut at)?;
+        let size = get_u32(message, &mut at)?;
+        let stride = get_u32(message, &mut at)?;
+        (at == message.len()).then_some(Adopt { mark, window, size, stride })
+    }
+}
+
+/// Display to driver (k229-blend-2): window `window`'s program drew the rectangle at (`place`'s low 16 bits, high 16 bits) of its memory, `size` as Blit's - copied (without an IOMMU) and sent to its texture (TRANSFER_TO_HOST_3D) before the batch's blits; cut to the window. mark is 0xFFFFFFF3. A batch keeps one rectangle a window, the union of its uploads; past 32 windows they are dropped (and said once).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Upload {
+    pub mark: u32,
+    pub window: u32,
+    pub place: u32,
+    pub size: u32,
+}
+
+impl Upload {
+    pub const HANDLES: usize = 0;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u32(out, &mut at, self.mark)?;
+        put_u32(out, &mut at, self.window)?;
+        put_u32(out, &mut at, self.place)?;
+        put_u32(out, &mut at, self.size)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &[u8]) -> Option<Self> {
+        let mut at = 0;
+        let mark = get_u32(message, &mut at)?;
+        let window = get_u32(message, &mut at)?;
+        let place = get_u32(message, &mut at)?;
+        let size = get_u32(message, &mut at)?;
+        (at == message.len()).then_some(Upload { mark, window, place, size })
+    }
+}
+
+/// Driver to display, on the Hello's channel (k229-compose-1): a record after its one-byte answer. `kind` 1: Bind's answer for `window` - `status` 0 bound (the resource `size`'s low 16 bits wide, high 16 tall), 1 no such share, 2 the handle is not its proof, 3 bound to another window, 4 the compositor's context could not be made or the resource attached, 5 the device has no 3D; to an Adopt (k229-blend-2) also 6 the memory does not hold the size, 7 no room for another texture.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Bound {
     pub kind: u32,
@@ -687,6 +753,14 @@ mod written_tests {
         let n = sent.encode(&mut out).unwrap();
         assert_eq!(Shade::decode(&out[..n]), Some(sent));
         assert_eq!(Shade::decode(&out[..n + 1]), None);
+        let sent = Adopt { mark: 0x1234_5678, window: 0x1234_5678, size: 0x1234_5678, stride: 0x1234_5678 };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(Adopt::decode(&out[..n]), Some(sent));
+        assert_eq!(Adopt::decode(&out[..n + 1]), None);
+        let sent = Upload { mark: 0x1234_5678, window: 0x1234_5678, place: 0x1234_5678, size: 0x1234_5678 };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(Upload::decode(&out[..n]), Some(sent));
+        assert_eq!(Upload::decode(&out[..n + 1]), None);
         let sent = Bound { kind: 0x1234_5678, window: 0x1234_5678, status: 0x1234_5678, size: 0x1234_5678 };
         let n = sent.encode(&mut out).unwrap();
         assert_eq!(Bound::decode(&out[..n]), Some(sent));

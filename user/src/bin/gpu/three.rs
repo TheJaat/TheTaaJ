@@ -41,6 +41,14 @@
 //!   from it); no program's stream ever names it or the screen.
 //!   Destroying the resource, or closing the connection, takes it out
 //!   of the compositor's context first.
+//! - **A window's memory is only read** (k229-blend-2, K229's part 4):
+//!   the display may hand the driver a READ-only handle of a window's
+//!   memory (gpu.idl's Adopt); the driver keeps a texture of its own
+//!   (made by it, attached to the compositor's context alone) with the
+//!   window's pixels, backed through the IOMMU by that memory, mapped
+//!   for the device to read only, or - with no IOMMU - by DMA memory of
+//!   the driver's into which it copies what the program drew (Upload).
+//!   No program's context can name the texture.
 //! What it does not do: limit how much GPU time or host memory a
 //!   program's commands take (a host GL driver has no such limit either),
 //!   or check what the commands mean - shaders are TGSI text the host
@@ -122,6 +130,44 @@ const _: () = assert!(compose::BLITS_MAX * compose::BLIT_WORDS * 4 <= virgl::SUB
 /// Bound's statuses past compose::Refused's (idl/gpu.idl).
 const BOUND_NO_CONTEXT: u32 = 4;
 const BOUND_NO_3D: u32 = 5;
+/// Adopt's (k229-blend-2): the sizes do not fit the memory given, or
+/// there is no room (TEXTURES_MAX, or DMA memory for the copy).
+const BOUND_DOES_NOT_FIT: u32 = 6;
+const BOUND_NO_ROOM: u32 = 7;
+
+/// A window's memory kept as the compositor's texture (k229-blend-2):
+/// the window, the driver's resource, its size and the memory's row
+/// stride, the READ handle the display gave; and its backing - the
+/// memory itself mapped for the device through the IOMMU (`mapping`),
+/// or the driver's DMA memory (`copy`: the handle and where it is
+/// mapped here, with the window's memory mapped read-only at `source`).
+/// Where a Blit reads (`Three::source`): a program's share or a
+/// window's memory (k229-blend-2).
+struct Source {
+    resource: u32,
+    size: (u32, u32),
+    format: u32,
+    /// A TEXTURE_RECT (texels counted in pixels, not 0 to 1).
+    rect: bool,
+    /// A window's memory, not a program's share: always drawn.
+    memory: bool,
+}
+
+struct Texture {
+    window: u32,
+    resource: u32,
+    width: u32,
+    height: u32,
+    stride: u32,
+    memory: Handle,
+    bytes: u64,
+    mapping: Option<Handle>,
+    copy: Option<(Handle, *mut u8, *const u8)>,
+    /// What keeping it cost: uploads, bytes copied, their time.
+    uploads: u64,
+    copied: u64,
+    nanoseconds: u64,
+}
 /// Unbound's whys.
 const GONE_DESTROYED: u32 = 1;
 const GONE_CLOSED: u32 = 2;
@@ -164,6 +210,13 @@ pub struct Three {
     surface_of: Option<u32>,
     surface_made: bool,
     shading_off: bool,
+    /// Windows' memory kept as textures (k229-blend-2), and whether the
+    /// translucent windows' objects are made (`blend::textured_pipeline`).
+    textures: Vec<Texture>,
+    textured_made: bool,
+    /// The textures' uploads since the last bench report: how many,
+    /// bytes copied, their time.
+    since_report: (u64, u64, u64),
 }
 
 /// How the driver sends one 3D command: `length` bytes at `command`
@@ -179,7 +232,7 @@ impl Three {
     /// device took the feature; then its 3D area is asked for (`device`'s
     /// DMA), and without it every Open is answered NO_3D.
     pub fn new(server: Handle, device: Handle, virgl: bool, capsets: u32) -> Three {
-        let mut three = Three { server, device, virgl: false, area: core::ptr::null_mut(), area_physical: 0, capset: None, capsets, clients: Vec::new(), next_context: 1, next_resource: 0x1000, shares: Shares::new(), proofs: Vec::new(), compositor: None, screen_attached: None, tell: Vec::new(), vertices: None, pipeline_made: false, surface_of: None, surface_made: false, shading_off: false };
+        let mut three = Three { server, device, virgl: false, area: core::ptr::null_mut(), area_physical: 0, capset: None, capsets, clients: Vec::new(), next_context: 1, next_resource: 0x1000, shares: Shares::new(), proofs: Vec::new(), compositor: None, screen_attached: None, tell: Vec::new(), vertices: None, pipeline_made: false, surface_of: None, surface_made: false, shading_off: false, textures: Vec::new(), textured_made: false, since_report: (0, 0, 0) };
         if virgl {
             let pages = (AREA as u64).div_ceil(taaj::page_size());
             match taaj::device::dma(device, pages).and_then(|(memory, physical)| taaj::memory_map(memory, true).map(|at| (at, physical))) {
@@ -684,6 +737,11 @@ impl Three {
         if let (Some(share), Some(compositor)) = (self.shares.unbind(window), self.compositor) {
             let _ = self.ok(device, |out| virgl::ctx_resource(out, false, compositor, share.resource));
         }
+        // Its texture (k229-blend-2), if its memory was kept as one.
+        if let Some(at) = self.textures.iter().position(|t| t.window == window) {
+            let texture = self.textures.swap_remove(at);
+            self.drop_texture(device, texture);
+        }
     }
 
     /// Every window unbound: a display started again (its Hello) has
@@ -696,6 +754,200 @@ impl Three {
                 let _ = self.ok(device, |out| virgl::ctx_resource(out, false, compositor, share.resource));
             }
         }
+        for texture in core::mem::take(&mut self.textures) {
+            self.drop_texture(device, texture);
+        }
+    }
+
+    /// The display's Adopt (k229-blend-2): window `a.window`'s memory
+    /// (`memory`, READ) kept as a texture of the compositor's, `a.width`
+    /// x `a.height`. Through the IOMMU if the device can read the memory
+    /// itself (read only); else copied into DMA memory of the driver's.
+    /// The whole picture uploaded once; answered (Bound) either way. A
+    /// window's share or texture before is let go first.
+    pub fn adopt(&mut self, device: &mut impl Device, a: virtio::texture::Adopt, memory: Handle, screen: u32) {
+        let window = a.window;
+        let refuse = |three: &mut Three, status: u32, why: &str| {
+            let _ = taaj::close(memory);
+            println!("[gpu] 3D: window {window}'s memory not kept as a texture: {why}");
+            three.tell.push(Tell::Bound { window, status, width: 0, height: 0 });
+        };
+        if !self.virgl {
+            return refuse(self, BOUND_NO_3D, "the device has no 3D");
+        }
+        let size = taaj::memory_size(memory).unwrap_or(0);
+        if !a.fits(size) {
+            return refuse(self, BOUND_DOES_NOT_FIT, "its sizes do not fit its memory");
+        }
+        self.unbind(device, window);
+        if self.textures.len() >= virtio::texture::TEXTURES_MAX {
+            return refuse(self, BOUND_NO_ROOM, "too many textures");
+        }
+        let Some(compositor) = self.compositor(device, screen) else {
+            return refuse(self, BOUND_NO_CONTEXT, "no compositor's context");
+        };
+        // A window's memory is drawn, never blitted (`compose`): no
+        // vertex buffer, no texture.
+        if self.vertex_buffer(device, compositor).is_none() {
+            return refuse(self, BOUND_NO_CONTEXT, "no vertex buffer to draw it with");
+        }
+        let bytes = a.bytes().min(size);
+        let id = self.next_resource;
+        if !self.ok(device, |out| virgl::create_3d(out, id, &virtio::texture::resource(a.width, a.height))) {
+            return refuse(self, BOUND_NO_CONTEXT, "the device refused its resource");
+        }
+        self.next_resource += 1;
+        let mut texture = Texture { window, resource: id, width: a.width, height: a.height, stride: a.stride, memory, bytes, mapping: None, copy: None, uploads: 0, copied: 0, nanoseconds: 0 };
+        // Through the IOMMU: the window's memory itself, the device
+        // reading it only. (A handle that let the device write is not
+        // used: the display gives READ alone.)
+        let backed = match taaj::device::dma_map_for(self.device, memory, 0) {
+            Ok((mapping, at, false)) => {
+                texture.mapping = Some(mapping);
+                self.ok(device, |out| virtio::gpu::attach_backing_pieces(out, id, &[(at, bytes)], bytes))
+            }
+            Ok((mapping, _, true)) => {
+                let _ = taaj::close(mapping);
+                false
+            }
+            Err(_) => false,
+        } || self.copy_backing(device, &mut texture);
+        if !backed || !self.ok(device, |out| virgl::ctx_resource(out, true, compositor, id)) {
+            let _ = self.ok(device, |out| virtio::gpu::unref(out, id));
+            let through = texture.mapping.is_some();
+            texture.resource = 0;
+            self.drop_texture(device, texture);
+            self.tell.push(Tell::Bound { window, status: BOUND_NO_ROOM, width: 0, height: 0 });
+            println!("[gpu] 3D: window {window}'s memory not kept as a texture: no backing for it{}", if through { "" } else { " (no DMA memory for a copy)" });
+            return;
+        }
+        let how = if texture.mapping.is_some() { "read by the device through the IOMMU, nothing copied" } else { "copied into the driver's memory as it changes" };
+        println!("[gpu] 3D: window {window}'s memory kept as a texture ({}x{}, resource {id:#x}): {how}", a.width, a.height);
+        let whole = virtio::gpu::Rect { x: 0, y: 0, width: a.width, height: a.height };
+        let (width, height) = (a.width, a.height);
+        self.textures.push(texture);
+        let at = self.textures.len() - 1;
+        if !self.upload_texture(device, at, whole) {
+            println!("[gpu] 3D: window {window}'s first upload failed");
+        }
+        self.tell.push(Tell::Bound { window, status: 0, width, height });
+    }
+
+    /// The copy path's backing: DMA memory as big as the window's rows,
+    /// in runs (the GPU's screens' budget), mapped here; the window's
+    /// memory mapped read-only to copy from. False if either fails.
+    fn copy_backing(&mut self, device: &mut impl Device, t: &mut Texture) -> bool {
+        let pages = t.bytes.div_ceil(taaj::page_size());
+        let mut runs = [(0u64, 0u64); abi::device::PIECES_MAX];
+        let Ok((dma, count)) = taaj::device::dma_pieces(self.device, pages, &mut runs) else { return false };
+        let Ok(to) = taaj::memory_map(dma, true) else {
+            let _ = taaj::close(dma);
+            return false;
+        };
+        let Ok(from) = taaj::memory_map(t.memory, false) else {
+            let _ = taaj::memory_unmap(to);
+            let _ = taaj::close(dma);
+            return false;
+        };
+        t.copy = Some((dma, to, from.cast_const()));
+        let (resource, bytes) = (t.resource, t.bytes);
+        self.ok(device, |out| virtio::gpu::attach_backing_pieces(out, resource, &runs[..count], bytes))
+    }
+
+    /// Texture `at`'s rectangle `r` (the window's own pixels) brought up
+    /// to date on the host: its rows copied first if there is no IOMMU,
+    /// then one TRANSFER_TO_HOST_3D of that box.
+    fn upload_texture(&mut self, device: &mut impl Device, at: usize, r: virtio::gpu::Rect) -> bool {
+        let Some(compositor) = self.compositor else { return false };
+        let t = &self.textures[at];
+        let Some(r) = virtio::texture::cut(r, t.width, t.height) else { return true };
+        let start = taaj::monotonic_ns();
+        let (resource, stride, bytes) = (t.resource, t.stride, t.bytes as usize);
+        if let Some((_, to, from)) = t.copy {
+            // SAFETY: `from` maps the window's memory (READ, at least
+            // `bytes` long: `Adopt::fits` against its size) and `to` the
+            // DMA memory made for it (`bytes`, rounded up to pages); both
+            // stay mapped while the texture is kept. The program may
+            // write its memory meanwhile: a torn frame, drawn right at
+            // its next damage, as the CPU's composition reads it.
+            let (from, to) = unsafe { (core::slice::from_raw_parts(from, bytes), core::slice::from_raw_parts_mut(to, bytes)) };
+            if !virtio::texture::copy_rows(from, to, stride, r) {
+                return false;
+            }
+            self.textures[at].copied += u64::from(r.width) * u64::from(r.height) * 4;
+        }
+        let transfer = virtio::texture::transfer(r, stride);
+        let sent = self.ok(device, |out| virgl::transfer_3d(out, true, compositor, resource, &transfer, None));
+        let took = taaj::monotonic_ns() - start;
+        let t = &mut self.textures[at];
+        t.uploads += 1;
+        t.nanoseconds += took;
+        let copied = if t.copy.is_some() { u64::from(r.width) * u64::from(r.height) * 4 } else { 0 };
+        self.since_report = (self.since_report.0 + 1, self.since_report.1 + copied, self.since_report.2 + took);
+        sent
+    }
+
+    /// `display bench`'s report (k229-blend-2): the textures' uploads
+    /// since the last - each a copy (no IOMMU) and a TRANSFER_TO_HOST_3D,
+    /// waited for.
+    pub fn report(&mut self, part: u32) {
+        let (uploads, copied, took) = core::mem::take(&mut self.since_report);
+        if uploads > 0 {
+            println!("[gpu] bench part {part}: {uploads} uploads to windows' textures, {} KiB copied, {} us each", copied / 1024, took / uploads / 1000);
+        }
+    }
+
+    /// A batch's uploads (k229-blend-2), before its blits: each window's
+    /// texture brought up to date where its program drew. An upload for
+    /// a window without a texture does nothing.
+    pub fn upload(&mut self, device: &mut impl Device, uploads: &virtio::texture::Uploads) {
+        for u in uploads.iter() {
+            if let Some(at) = self.textures.iter().position(|t| t.window == u.window) {
+                if !self.upload_texture(device, at, u.rect) {
+                    println!("[gpu] 3D: window {}'s upload failed", u.window);
+                }
+            }
+        }
+    }
+
+    /// A texture let go: out of the compositor's context and freed, its
+    /// backing and the window's memory let go - and what keeping it
+    /// cost, said.
+    fn drop_texture(&mut self, device: &mut impl Device, t: Texture) {
+        if t.resource != 0 {
+            if let Some(compositor) = self.compositor {
+                let _ = self.ok(device, |out| virgl::ctx_resource(out, false, compositor, t.resource));
+            }
+            // UNREF detaches the backing: the memory is free once answered.
+            let _ = self.ok(device, |out| virtio::gpu::unref(out, t.resource));
+            println!(
+                "[gpu] 3D: window {}'s texture let go: {} uploads, {} KiB copied, {} us an upload",
+                t.window,
+                t.uploads,
+                t.copied / 1024,
+                t.nanoseconds / t.uploads.max(1) / 1000
+            );
+        }
+        if let Some((dma, to, from)) = t.copy {
+            let _ = taaj::memory_unmap(to);
+            let _ = taaj::memory_unmap(from.cast_mut());
+            let _ = taaj::close(dma);
+        }
+        if let Some(mapping) = t.mapping {
+            let _ = taaj::close(mapping);
+        }
+        let _ = taaj::close(t.memory);
+    }
+
+    /// What window `window` is drawn from (a share or, k229-blend-2, its
+    /// memory's texture): the resource, its size and format, and whether
+    /// it is a rectangle texture.
+    fn source(&self, window: u32) -> Option<Source> {
+        if let Some(share) = self.shares.of_window(window) {
+            let rect = self.clients.iter().find(|c| c.context == share.context).and_then(|c| c.made.iter().find(|(id, _)| *id == share.resource)).is_some_and(|(_, r)| r.target == TEXTURE_RECT);
+            return Some(Source { resource: share.resource, size: (share.width, share.height), format: share.format, rect, memory: false });
+        }
+        self.textures.iter().find(|t| t.window == window).map(|t| Source { resource: t.resource, size: (t.width, t.height), format: virtio::blend::FORMAT_B8G8R8X8, rect: false, memory: true })
     }
 
     /// A share gone with its resource or its program: out of the
@@ -756,16 +1008,22 @@ impl Three {
 
     /// Whether any window is composed on the GPU now.
     pub fn composing(&self) -> bool {
-        self.shares.iter().any(|share| share.window.is_some())
+        self.shares.iter().any(|share| share.window.is_some()) || !self.textures.is_empty()
     }
 
     /// The batch's blits (`extra`) into the screen's resource `screen`,
     /// `size` big in `format`: one stream in the compositor's context,
-    /// each BLIT from a bound window's resource. A Blit for a window with
-    /// no share bound draws nothing. Then, in the same stream - so after
-    /// the blits, in the GL's order - the shades over them
-    /// (k229-blend-1: shadows and grips, `shade_words`). The number of
-    /// blits sent; None if the device refused the stream.
+    /// each opaque one a BLIT from a bound window's resource (a share, or
+    /// k229-blend-2's texture of a window's memory). A Blit for a window
+    /// with nothing bound draws nothing. Then, in the same stream - so in
+    /// the GL's order - the translucent ones (k229-blend-2: the texture
+    /// laid over the screen at its opacity, `blend::textured`) and the
+    /// shades over them all (k229-blend-1: shadows and grips). The pieces
+    /// of different windows never overlap (each is cut by the frames of
+    /// the windows above it), so the blits and the translucent draws
+    /// need no order among them; the shades of a piece come after its
+    /// own picture. The number of blits sent; None if the device refused
+    /// the stream.
     pub fn compose(&mut self, device: &mut impl Device, extra: &Extra, screen: u32, size: (u32, u32), format: u32) -> Option<usize> {
         if extra.blits().is_empty() || !self.composing() {
             return Some(0);
@@ -773,21 +1031,50 @@ impl Three {
         let compositor = self.compositor(device, screen)?;
         let mut words = 0;
         let mut count = 0;
+        let mut quads: Vec<virtio::blend::Quad> = Vec::new();
         for place in extra.blits() {
-            let Some(share) = self.shares.of_window(place.window).copied() else { continue };
-            let Some(boxes) = compose::place(place, (share.width, share.height), size) else { continue };
+            let Some(source) = self.source(place.window) else { continue };
+            let Some(boxes) = compose::place(place, source.size, size) else { continue };
+            // A window's memory is always drawn, opaque or not: a BLIT
+            // from a texture of the screen's own format is a straight
+            // copy on the host (glCopyImageSubData: neither box turned
+            // to the GL's rows - the window landed upside down, its
+            // place counted from the screen's top; k229-blend-2's Bugs).
+            // Without the draws (`shading_off`) no memory is adopted.
+            if (source.memory || place.opacity() < 255) && !self.shading_off {
+                quads.push(virtio::blend::Quad { resource: source.resource, format: source.format, rect: source.rect, size: source.size, boxes, opacity: place.opacity() });
+                count += 1;
+                continue;
+            }
+            if source.memory {
+                continue;
+            }
+            let (resource, source_format) = (source.resource, source.format);
             let at = virgl::SUBMIT_HEADER + words * 4;
             // SAFETY: inside the stream's part of the 3D area (BLITS_MAX
             // blits are far less than SUBMIT_MAX), 4-aligned as `submit`'s.
             let out = unsafe { core::slice::from_raw_parts_mut(self.area.add(at).cast::<u32>(), compose::BLIT_WORDS) };
-            words += compose::blit(out, screen, format, share.resource, share.format, &boxes)?;
+            words += compose::blit(out, screen, format, resource, source_format, &boxes)?;
             count += 1;
         }
         if count == 0 {
             return Some(0);
         }
-        if !extra.shades().is_empty() {
-            words += self.shade_words(device, compositor, words, screen, size, extra.shades()).unwrap_or(0);
+        if !quads.is_empty() || !extra.shades().is_empty() {
+            match self.drawing(device, compositor, words, screen, size, &quads, extra.shades()) {
+                Some(drawn) => words += drawn,
+                // No pipeline: the translucent pieces blitted opaque
+                // rather than not at all (the window's memory, stale for
+                // a program's GPU window, is all that would show).
+                None => {
+                    for q in quads.iter().filter(|q| self.shares.iter().any(|s| s.resource == q.resource)) {
+                        let at = virgl::SUBMIT_HEADER + words * 4;
+                        // SAFETY: as the blits' above.
+                        let out = unsafe { core::slice::from_raw_parts_mut(self.area.add(at).cast::<u32>(), compose::BLIT_WORDS) };
+                        words += compose::blit(out, screen, format, q.resource, q.format, &q.boxes)?;
+                    }
+                }
+            }
         }
         virgl::submit_3d(self.area(0, virgl::SUBMIT_HEADER), compositor, (words * 4) as u32, None)?;
         match self.send(device, 0, virgl::SUBMIT_HEADER + words * 4, virtio::gpu::HEADER) {
@@ -796,41 +1083,57 @@ impl Three {
         }
     }
 
-    /// The shades' words (k229-blend-1), written into the stream after
-    /// its first `from` words: the pipeline's objects the first time,
-    /// the screen's surface when the screen is new, then the draw
-    /// (`virtio::blend`). The vertex buffer is made the first time - a
-    /// 3D buffer of the driver's own, no guest memory behind it (the
-    /// vertices go in inline), attached to the compositor's context
-    /// alone. None (nothing written) if it cannot be: the shades are then
-    /// left out for good, said once - the windows are still blitted.
-    fn shade_words(&mut self, device: &mut impl Device, compositor: u32, from: usize, screen: u32, size: (u32, u32), shades: &[virtio::blend::Shade]) -> Option<usize> {
+    /// The compositor's vertex buffer (k229-blend-1), made the first
+    /// time: a 3D buffer of the driver's own, no guest memory behind it
+    /// (the vertices go in inline), attached to the compositor's context
+    /// alone. None, said once and for good (`shading_off`), if it cannot
+    /// be.
+    fn vertex_buffer(&mut self, device: &mut impl Device, compositor: u32) -> Option<u32> {
         use virtio::blend;
         if self.shading_off {
             return None;
         }
-        let vertices = match self.vertices {
-            Some(made) => made,
+        match self.vertices {
+            Some(made) => Some(made),
             None => {
                 let id = self.next_resource;
-                let r = Resource3d { target: blend::TARGET_BUFFER, format: blend::FORMAT_R8, bind: blend::BIND_VERTEX_BUFFER, width: blend::VERTICES_SIZE, height: 1, depth: 1, array_size: 1, last_level: 0, nr_samples: 0, flags: 0 };
+                let r = Resource3d { target: blend::TARGET_BUFFER, format: blend::FORMAT_R8, bind: blend::BIND_VERTEX_BUFFER, width: blend::BUFFER_SIZE, height: 1, depth: 1, array_size: 1, last_level: 0, nr_samples: 0, flags: 0 };
                 if !self.ok(device, |out| virgl::create_3d(out, id, &r)) {
-                    println!("[gpu] 3D: the compositor's vertex buffer was refused: no shadows or grips over GPU windows");
+                    println!("[gpu] 3D: the compositor's vertex buffer was refused: no shadows, grips or translucency over GPU windows");
                     self.shading_off = true;
                     return None;
                 }
                 self.next_resource += 1;
                 if !self.ok(device, |out| virgl::ctx_resource(out, true, compositor, id)) {
                     let _ = self.ok(device, |out| virtio::gpu::unref(out, id));
-                    println!("[gpu] 3D: the compositor's vertex buffer could not be attached: no shadows or grips over GPU windows");
+                    println!("[gpu] 3D: the compositor's vertex buffer could not be attached: no shadows, grips or translucency over GPU windows");
                     self.shading_off = true;
                     return None;
                 }
                 self.vertices = Some(id);
-                println!("[gpu] 3D: the compositor's vertex buffer made ({} bytes, resource {id:#x}): shadows and grips drawn over GPU windows", blend::VERTICES_SIZE);
-                id
+                println!("[gpu] 3D: the compositor's vertex buffer made ({} bytes, resource {id:#x}): shadows, grips and translucent windows drawn on the GPU", blend::BUFFER_SIZE);
+                Some(id)
             }
-        };
+        }
+    }
+
+    /// The draws' words, written into the stream after its first `from`
+    /// words: the pipelines' objects the first time (the shades',
+    /// k229-blend-1, and the translucent windows', k229-blend-2), the
+    /// screen's surface when the screen is new, then the translucent
+    /// quads and the shades (`virtio::blend`). The vertex buffer is made
+    /// the first time - a 3D buffer of the driver's own, no guest memory
+    /// behind it (the vertices go in inline), attached to the
+    /// compositor's context alone. None (nothing written) if it cannot
+    /// be: draws are then left out for good, said once - the windows are
+    /// still blitted.
+    #[allow(clippy::too_many_arguments)]
+    fn drawing(&mut self, device: &mut impl Device, compositor: u32, from: usize, screen: u32, size: (u32, u32), quads: &[virtio::blend::Quad], shades: &[virtio::blend::Shade]) -> Option<usize> {
+        use virtio::blend;
+        if self.shading_off {
+            return None;
+        }
+        let vertices = self.vertex_buffer(device, compositor)?;
         let at = virgl::SUBMIT_HEADER + from * 4;
         let room = (virgl::SUBMIT_MAX / 4).saturating_sub(from);
         // SAFETY: the stream's part of the 3D area, past the blits'
@@ -840,13 +1143,22 @@ impl Three {
         if !self.pipeline_made {
             words += blend::pipeline(&mut out[words..])?;
         }
+        if !self.textured_made && !quads.is_empty() {
+            words += blend::textured_pipeline(&mut out[words..])?;
+        }
         if self.surface_of != Some(screen) {
             words += blend::surface(&mut out[words..], screen, self.surface_made)?;
         }
-        words += blend::draw(&mut out[words..], vertices, size, shades)?;
+        if !quads.is_empty() {
+            words += blend::textured(&mut out[words..], vertices, size, quads)?;
+        }
+        if !shades.is_empty() {
+            words += blend::draw(&mut out[words..], vertices, size, shades)?;
+        }
         // Made once the stream goes (a refused stream leaves the context
         // in error, and nothing more would draw anyway).
         self.pipeline_made = true;
+        self.textured_made |= !quads.is_empty();
         self.surface_of = Some(screen);
         self.surface_made = true;
         Some(words)

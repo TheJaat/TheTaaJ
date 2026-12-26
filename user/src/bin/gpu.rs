@@ -106,6 +106,7 @@ use devices::pin_retry::{Failed, PinRetry};
 use taaj::{print, println, Handle};
 use virtio::blend;
 use virtio::compose::{self, Extra};
+use virtio::texture;
 use virtio::gpu::{self, Batch, Rect};
 use virtio::modern::{self, Given, Mapped, Structures, Wanted};
 use virtio::modern::Registers;
@@ -509,6 +510,14 @@ impl Gpu {
     /// or blitted - the last fenced, so that its answer means the host's
     /// GL has drawn it all. Without blits or shown rectangles, `flush`.
     fn flush_composed(&mut self, batch: &Batch, extra: &Extra, stride: u32, size: (u32, u32)) -> bool {
+        // Windows' textures brought up to date first (k229-blend-2):
+        // what their programs drew, before any blit reads them.
+        if !extra.uploads.is_empty() {
+            if let Some(mut three) = self.three.take() {
+                three.upload(self, &extra.uploads);
+                self.three = Some(three);
+            }
+        }
         if extra.blits().is_empty() && extra.shown().is_empty() {
             return self.flush(batch, stride);
         }
@@ -1718,7 +1727,7 @@ fn flushes_loop(mut gpu: Gpu, (mut width, mut height): (u32, u32), flushes: Hand
                     // joined, carried to the next (k229-blend-1).
                     let mut incoming = Batch::default();
                     let mut more = alloc::boxed::Box::<Extra>::default();
-                    // Only a Hello brings a handle (k229-1).
+                    // Only a Hello, a Bind or an Adopt brings a handle.
                     let mut handle = (got == 1).then_some(handles[0]);
                     let mut rects = message[..n - n % FLUSH_SIZE].chunks_exact(FLUSH_SIZE);
                     while let Some(one) = rects.next() {
@@ -1760,6 +1769,32 @@ fn flushes_loop(mut gpu: Gpu, (mut width, mut height): (u32, u32), flushes: Hand
                                 }
                             }
                             gpu.tell(None);
+                            continue;
+                        }
+                        // A window's memory kept as a texture (k229-blend-2),
+                        // with its READ handle; and what its program drew.
+                        if field(0) == texture::MARK_ADOPT {
+                            let memory = handle.take();
+                            match (memory, compose::fields(one).and_then(texture::adopt_of), gpu.three.take()) {
+                                (Some(memory), Some(adopt), Some(mut three)) => {
+                                    let screen = gpu.resource;
+                                    three.adopt(&mut gpu, adopt, memory, screen);
+                                    gpu.three = Some(three);
+                                }
+                                (memory, _, three) => {
+                                    gpu.three = three;
+                                    if let Some(memory) = memory {
+                                        let _ = taaj::close(memory);
+                                    }
+                                }
+                            }
+                            gpu.tell(None);
+                            continue;
+                        }
+                        if field(0) == texture::MARK_UPLOAD {
+                            if let Some(upload) = compose::fields(one).and_then(texture::upload_of) {
+                                more.uploads.add(upload);
+                            }
                             continue;
                         }
                         if field(0) == compose::MARK_UNBIND {
@@ -1878,6 +1913,9 @@ fn flushes_loop(mut gpu: Gpu, (mut width, mut height): (u32, u32), flushes: Hand
             if extra.dropped > 0 {
                 println!("[gpu] 3D: {} blits of a batch dropped (more than {})", extra.dropped, compose::BLITS_MAX);
             }
+            if extra.uploads.dropped > 0 {
+                println!("[gpu] 3D: {} uploads of a batch dropped (more than {})", extra.uploads.dropped, texture::UPLOADS_MAX);
+            }
             if extra.shades_dropped > 0 {
                 println!("[gpu] 3D: {} shades of a batch dropped (more than {})", extra.shades_dropped, blend::SHADES_MAX);
             }
@@ -1903,6 +1941,9 @@ fn flushes_loop(mut gpu: Gpu, (mut width, mut height): (u32, u32), flushes: Hand
         if let Some(part) = report {
             costs.print(part);
             costs = Costs::default();
+            if let Some(three) = gpu.three.as_mut() {
+                three.report(part);
+            }
         }
     }
 }

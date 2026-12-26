@@ -904,3 +904,5 @@ power 2 Thermal 15 &answer
 power 2 ThermalZones reply zones:bytes
 power 2 Savings 16 &answer
 power 2 SavingsLines reply lines:bytes
+gpu 1 Adopt reply mark:u32 window:u32 size:u32 stride:u32
+gpu 1 Upload reply mark:u32 window:u32 place:u32 size:u32

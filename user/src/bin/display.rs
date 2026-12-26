@@ -320,6 +320,23 @@ struct Screen {
     /// (desktop-k232-2, gui::screen::OUTPUTS_NOW) to know their sizes
     /// in mm by. The message's kind and the outputs.
     outputs: Option<(u8, Vec<gui::screen::Output>)>,
+    /// Windows' memory kept as the GPU's textures (k229-blend-2): the
+    /// rectangles their programs drew, to copy to the host before the
+    /// next batch's blits (Upload); whether windows are to be kept so
+    /// (`display bench textures off|on`), and all of them or only the
+    /// translucent ones (`textures_all`, below); and whether this driver
+    /// said it cannot (no 3D: asked no more until the next driver).
+    uploads: Vec<virtio::texture::Upload>,
+    textures: bool,
+    /// Every window's memory a texture (`display bench textures on`),
+    /// not only translucent windows' (the default). Without an IOMMU
+    /// the driver copies what a program draws and the batch waits for
+    /// the GPU's draws: an opaque window copied by the CPU is shown
+    /// faster (k229-blend-2's numbers: softpipe's glspin 102 frames a
+    /// second composed on the CPU, 37 as a texture), while a translucent
+    /// one is mixed on the CPU, pixel by pixel, 2 to 5 ms a frame.
+    textures_all: bool,
+    textures_refused: bool,
 }
 
 /// Where a part of the desktop is shown on the screen (k229-blend-1): the
@@ -381,11 +398,11 @@ impl Screen {
     /// the driver does the copies, then the blits, then shows it all.
     fn flush(&mut self) -> Option<u32> {
         let gpu = self.gpu?;
-        if self.changed.is_empty() && self.plane_record.is_none() && self.blits.is_empty() && self.shows.is_empty() {
+        if self.changed.is_empty() && self.plane_record.is_none() && self.blits.is_empty() && self.shows.is_empty() && self.uploads.is_empty() {
             self.shades.clear();
             return None;
         }
-        let records = self.changed.rects().len() + 1 + virtio::compose::BLIT_RECORDS * self.blits.len() + self.shows.len() + 1;
+        let records = self.changed.rects().len() + 1 + self.uploads.len() + virtio::compose::BLIT_RECORDS * self.blits.len() + self.shows.len() + 1;
         // The shades after them (k229-blend-1), as many as the message
         // and the driver's batch hold: past that a shadow or a grip is
         // missing over a GPU window for this frame - never the window's
@@ -406,6 +423,13 @@ impl Screen {
         }
         if let Some(record) = self.plane_record {
             message.extend_from_slice(&record);
+        }
+        // What windows' programs drew, for their textures (k229-blend-2):
+        // the driver copies it up before any blit.
+        for upload in &self.uploads {
+            if let Some(record) = virtio::texture::upload_record(upload) {
+                message.extend_from_slice(&record);
+            }
         }
         for place in &self.blits {
             message.extend_from_slice(&virtio::compose::blit_records(place));
@@ -433,6 +457,9 @@ impl Screen {
         }
         self.changed = virtio::gpu::Batch::default();
         self.plane_record = None;
+        // Kept until sent, as the copies are: a texture missing what its
+        // program drew would show it stale.
+        self.uploads.clear();
         if let Some(serial) = present {
             self.serial = serial;
         }
@@ -443,6 +470,29 @@ impl Screen {
     /// virtio GPU's screen whose driver is there to answer.
     fn gpu_composes(&self) -> bool {
         self.gpu.is_some() && matches!(self.plane, Plane::On(_) | Plane::Without(_))
+    }
+
+    /// Whether windows' memory is to be kept as the GPU's textures
+    /// (k229-blend-2): a GPU that composes, the textures wanted, and the
+    /// driver not having said it cannot.
+    fn textures_wanted(&self) -> bool {
+        self.gpu_composes() && self.textures && !self.textures_refused
+    }
+
+    /// Window `window`'s memory (`memory`, `width` x `height` pixels,
+    /// rows `width` apart) handed to the driver to keep as a texture
+    /// (gpu.idl's Adopt) - READ only: the driver, and through it the
+    /// device, can never write a program's pixels. Its answer (Bound)
+    /// comes on the Hello's channel.
+    fn adopt(&mut self, window: u32, width: u32, height: u32, memory: Handle) -> bool {
+        let Some(gpu) = self.gpu.filter(|_| self.textures_wanted()) else { return false };
+        let Some(record) = virtio::texture::adopt_record(&virtio::texture::Adopt { window, width, height, stride: width * 4 }) else { return false };
+        let Ok(read) = taaj::duplicate(memory, abi::rights::READ | abi::rights::TRANSFER) else { return false };
+        if taaj::send(gpu, &record, &[read]).is_err() {
+            let _ = taaj::close(read);
+            return false;
+        }
+        true
     }
 
     /// Window `window`'s share `share` and its proof passed to the
@@ -473,20 +523,21 @@ impl Screen {
     /// `present` copies) - and over it `over`, the shades of what lies
     /// on that piece (k229-blend-1: its grip, the shadows of the windows
     /// above it), in the desktop's pixels, cut to the piece.
-    fn gpu_blit(&mut self, window: u32, content_x: i32, content_y: i32, piece: Rect, over: &[gui::compose::Shade]) {
+    fn gpu_blit(&mut self, window: u32, content_x: i32, content_y: i32, opacity: u8, piece: Rect, over: &[gui::compose::Shade]) {
         let layout = self.layout;
         for m in layout.monitors() {
             let (w, h) = m.desk_size();
             let view = View { desk: Rect::new(m.desk_x as i32, 0, w, h), screen: (m.x as i32, m.y as i32), scale: m.scale };
-            self.gpu_place(window, (content_x, content_y), piece, over, &view);
+            self.gpu_place(window, (content_x, content_y), opacity, piece, over, &view);
         }
     }
 
     /// `piece` of a window's content (its corner at `content`) and the
     /// shades over it, drawn by the GPU where `view` shows that part of
     /// the desktop: a monitor (`gpu_blit`), or the magnifier's view
-    /// (k229-blend-1).
-    fn gpu_place(&mut self, window: u32, content: (i32, i32), piece: Rect, over: &[gui::compose::Shade], view: &View) {
+    /// (k229-blend-1) - laid over what is there at `opacity` of 255
+    /// (k229-blend-2: translucency, K231).
+    fn gpu_place(&mut self, window: u32, content: (i32, i32), opacity: u8, piece: Rect, over: &[gui::compose::Shade], view: &View) {
         let part = piece.clip(&view.desk);
         if part.is_empty() {
             return;
@@ -498,7 +549,7 @@ impl Screen {
         if to_x < 0 || to_y < 0 || src_x < 0 || src_y < 0 || part.width > 0xFFFF || part.height > 0xFFFF {
             return;
         }
-        self.blits.push(virtio::compose::Place { window, x: to_x as u32, y: to_y as u32, src_x: src_x as u32, src_y: src_y as u32, width: part.width, height: part.height, scale: s });
+        self.blits.push(virtio::compose::Place { window, x: to_x as u32, y: to_y as u32, src_x: src_x as u32, src_y: src_y as u32, width: part.width, height: part.height, scale: s, clear: 255 - u32::from(opacity) });
         self.present = true;
         let screen = Rect::new(0, 0, self.fb.width, self.fb.height);
         for shade in over {
@@ -628,6 +679,10 @@ impl Screen {
                 self.driver_ended = true;
                 (self.blits, self.shows, self.present) = (Vec::new(), Vec::new(), false);
                 self.shades.clear();
+                // Its textures too (k229-blend-2); the next driver is asked
+                // afresh.
+                self.uploads.clear();
+                self.textures_refused = false;
                 let shown = self.plane() && self.plane_at.is_some();
                 self.plane = Plane::None;
                 (self.plane_shape, self.plane_at, self.plane_record) = (None, None, None);
@@ -962,6 +1017,45 @@ struct Client {
     shrunk: Option<Pixels>,
     /// Files may be dropped on it (desktop-k232-1, `Request::Drops`).
     drops: bool,
+    /// Its memory as the GPU's texture (k229-blend-2): the rectangle of
+    /// its pixels its program drew since its texture was last brought up
+    /// to date, and whether the driver refused to keep it (not asked
+    /// again for this memory).
+    upload: Option<Rect>,
+    texture_refused: bool,
+}
+
+/// A window the GPU draws in an area (k229-compose-1): its content's
+/// place, how opaque it is drawn (k229-blend-2), and its pieces there,
+/// each with the shades laid over it (k229-blend-1).
+struct GpuWindow {
+    id: Id,
+    content: Rect,
+    opacity: u8,
+    pieces: Vec<(Rect, Vec<gui::compose::Shade>)>,
+}
+
+/// What the GPU draws of a damaged area, and what the CPU leaves out for
+/// it (k229-blend-2, `Server::gpu_plan`): the GPU's windows, bottom to
+/// top; for each of them, where the CPU still draws its content and grip
+/// (the area less its pieces); and for each window whose shadow falls on
+/// the GPU's pieces below it, where the CPU still draws that shadow (the
+/// area less those pieces). A window in neither list is drawn whole.
+#[derive(Default)]
+struct Plan {
+    windows: Vec<GpuWindow>,
+    content: Vec<(Id, Vec<Rect>)>,
+    shadow: Vec<(Id, Vec<Rect>)>,
+}
+
+impl Plan {
+    fn content_of(&self, id: Id) -> Option<&[Rect]> {
+        self.content.iter().find(|(w, _)| *w == id).map(|(_, keep)| &keep[..])
+    }
+
+    fn shadow_of(&self, id: Id) -> Option<&[Rect]> {
+        self.shadow.iter().find(|(w, _)| *w == id).map(|(_, keep)| &keep[..])
+    }
 }
 
 /// Whether a window's pixels are a GPU resource the display composes on
@@ -974,14 +1068,26 @@ enum OnGpu {
     Asked(u32),
     /// Composed from this share's resource, of this size.
     Yes { share: u32, width: u32, height: u32 },
+    /// Its memory handed to the driver to keep as a texture
+    /// (k229-blend-2, Adopt): composed on the CPU until Bound.
+    MemoryAsked,
+    /// Its memory kept as a texture of this size, brought up to date
+    /// where its program draws (Upload); composed from it on the GPU.
+    /// Its program knows nothing of it: nothing is sent to it.
+    Memory { width: u32, height: u32 },
 }
 
 impl OnGpu {
     fn share(self) -> Option<u32> {
         match self {
-            OnGpu::No => None,
+            OnGpu::No | OnGpu::MemoryAsked | OnGpu::Memory { .. } => None,
             OnGpu::Asked(share) | OnGpu::Yes { share, .. } => Some(share),
         }
+    }
+
+    /// Its memory is, or is to be, a texture (k229-blend-2).
+    fn memory(self) -> bool {
+        matches!(self, OnGpu::MemoryAsked | OnGpu::Memory { .. })
     }
 }
 
@@ -4187,7 +4293,7 @@ impl Server {
                 return refuse(refusal.describe());
             }
         };
-        let client = Client { id, channel, memory, pixels, width: request.width, height: request.height, held: RefCell::new(Held::new()), resize_asked: false, attention: false, caret: None, chooser: false, frame: None, gpu: OnGpu::No, frame_held: None, scales: false, scale: 1, scale_next: 1, scale_told: 1, shrunk: None, drops: false };
+        let client = Client { id, channel, memory, pixels, width: request.width, height: request.height, held: RefCell::new(Held::new()), resize_asked: false, attention: false, caret: None, chooser: false, frame: None, gpu: OnGpu::No, frame_held: None, scales: false, scale: 1, scale_next: 1, scale_told: 1, shrunk: None, drops: false, upload: None, texture_refused: false };
         client.send(Event::Opened { id, format: self.screen.format });
         // High contrast already on: the new window's program draws in it
         // from the start (K127).
@@ -4341,6 +4447,14 @@ impl Server {
         let content = window.content;
         match Request::decode(&message[..n]) {
             Some(Request::Damage(rect)) => {
+                // Its memory a texture (k229-blend-2): what it drew, in its
+                // own pixels, to bring up to date before the next blits.
+                if let Some(client) = self.clients[slot].as_mut().filter(|c| c.gpu.memory()) {
+                    let drawn = rect.clip(&Rect::new(0, 0, client.width, client.height));
+                    if !drawn.is_empty() {
+                        client.upload = Some(client.upload.map_or(drawn, |had| had.union(&drawn)));
+                    }
+                }
                 // In its own pixels: at a scale above 1, shrunk into what
                 // the composition draws, and the desktop's part of it
                 // damaged (desktop-k232-1).
@@ -4584,6 +4698,31 @@ impl Server {
             match kind {
                 virtio::compose::ANSWER_BOUND => {
                     let Some(client) = self.clients.iter_mut().flatten().find(|c| c.id == window) else { continue };
+                    // Its memory's texture (k229-blend-2): its program is
+                    // told nothing. Kept, the whole of it brought up to
+                    // date again (what it drew since the driver's first
+                    // copy) and drawn from it; refused, it is composed on
+                    // the CPU and not asked again - nor any window, if
+                    // the device has no 3D.
+                    if client.gpu == OnGpu::MemoryAsked {
+                        let (width, height) = (size & 0xFFFF, size >> 16);
+                        if status == 0 {
+                            client.gpu = OnGpu::Memory { width, height };
+                            client.upload = Some(Rect::new(0, 0, width, height));
+                            println!("[display] window {window}: its memory kept as the GPU's texture ({width}x{height})");
+                        } else {
+                            client.gpu = OnGpu::No;
+                            client.texture_refused = true;
+                            if status == 5 {
+                                self.screen.textures_refused = true;
+                            }
+                            println!("[display] window {window}: its memory not kept as the GPU's texture ({status}): composed on the CPU");
+                        }
+                        if let Some(w) = self.desktop.window(window) {
+                            self.damage.add(w.content);
+                        }
+                        continue;
+                    }
                     let OnGpu::Asked(share) = client.gpu else { continue };
                     let (width, height) = (size & 0xFFFF, size >> 16);
                     if status == 0 {
@@ -4624,8 +4763,16 @@ impl Server {
         if ended {
             for client in self.clients.iter_mut().flatten() {
                 if client.gpu != OnGpu::No {
+                    let memory = client.gpu.memory();
                     client.gpu = OnGpu::No;
-                    client.send(Event::Buffered(3));
+                    client.upload = None;
+                    // Its memory's texture went too (k229-blend-2): kept
+                    // again by the next driver, if it can. Its program
+                    // never knew.
+                    client.texture_refused = false;
+                    if !memory {
+                        client.send(Event::Buffered(3));
+                    }
                     if let Some(w) = self.desktop.window(client.id) {
                         self.damage.add(w.content);
                     }
@@ -4674,7 +4821,7 @@ impl Server {
             return None;
         }
         let client = self.clients.iter().flatten().find(|c| c.id == id)?;
-        let OnGpu::Yes { width, height, .. } = client.gpu else { return None };
+        let (OnGpu::Yes { width, height, .. } | OnGpu::Memory { width, height }) = client.gpu else { return None };
         let window = self.desktop.window(id).filter(|w| !w.hidden())?;
         // The resource's picture where the content is; past it, the CPU's.
         let content = Rect::new(window.content.x, window.content.y, window.content.width.min(width), window.content.height.min(height));
@@ -4726,21 +4873,149 @@ impl Server {
 
     /// The windows composed on the GPU in `area`, bottom to top, and the
     /// parts of each the GPU draws, with their shades.
-    fn gpu_windows(&self, area: Rect) -> Vec<(Id, Rect, Vec<(Rect, Vec<gui::compose::Shade>)>)> {
+    fn gpu_windows(&self, area: Rect) -> Vec<GpuWindow> {
         self.gpu_windows_in(area, false)
     }
 
-    fn gpu_windows_in(&self, area: Rect, magnified: bool) -> Vec<(Id, Rect, Vec<(Rect, Vec<gui::compose::Shade>)>)> {
+    fn gpu_windows_in(&self, area: Rect, magnified: bool) -> Vec<GpuWindow> {
         let mut out = Vec::new();
-        if !self.screen.gpu_composes() || !self.clients.iter().flatten().any(|c| matches!(c.gpu, OnGpu::Yes { .. })) {
+        if !self.screen.gpu_composes() || !self.clients.iter().flatten().any(|c| matches!(c.gpu, OnGpu::Yes { .. } | OnGpu::Memory { .. })) {
             return out;
         }
         for window in self.desktop.stack() {
             if let Some(pieces) = self.gpu_pieces(window.id, area, magnified).filter(|p| !p.is_empty()) {
-                out.push((window.id, window.content, pieces));
+                out.push(GpuWindow { id: window.id, content: window.content, opacity: self.gpu_opacity(window), pieces });
             }
         }
         out
+    }
+
+    /// How opaque window `window`'s content is drawn now, of 255, as
+    /// `compose` draws it (K231): its opacity, a share of it while it
+    /// fades in, and solid in high contrast.
+    fn gpu_opacity(&self, window: &gui::desktop::Window) -> u8 {
+        if self.contrast {
+            return 255;
+        }
+        match self.animations.frame(window.id, self.animated_at).and_then(|frame| frame.fade) {
+            Some(share) => (u32::from(window.opacity) * share / animation::ONE) as u8,
+            None => window.opacity,
+        }
+    }
+
+    /// What the GPU draws of the damaged `area`, and where the CPU then
+    /// leaves the window's pixels out (k229-blend-2, `Plan`). The CPU
+    /// leaves out, in each piece the GPU draws, the window's content and
+    /// grip and the shadows of the windows above it - all of which the
+    /// GPU draws there, the window itself (opaque, or laid at its
+    /// opacity over what lies below) then its shades. So a piece costs
+    /// the CPU nothing, and a translucent window is laid over what is
+    /// really below it, not over its own picture.
+    ///
+    /// Only with the arrow on the cursor plane: an arrow drawn into the
+    /// screen is put back from the CPU's picture, which would have a
+    /// hole where a window is. Nor where a cut would take more than
+    /// `gui::compose::PIECES_MAX` pieces. Without holes the CPU draws
+    /// every window whole, as before this step, and the GPU only its
+    /// opaque ones over that: a translucent one is left to the CPU (laid
+    /// again over its own picture it would be too dark).
+    fn gpu_plan(&self, area: Rect) -> Plan {
+        let mut plan = Plan { windows: self.gpu_windows(area), ..Plan::default() };
+        if plan.windows.is_empty() {
+            return plan;
+        }
+        if !self.screen.plane() || !self.leave_out(area, &mut plan) {
+            plan.content.clear();
+            plan.shadow.clear();
+            plan.windows.retain(|w| w.opacity == 255);
+        }
+        plan
+    }
+
+    /// `plan`'s holes worked out for `area`: bottom to top, each window's
+    /// shadow left out of the pieces of the GPU's windows below it, and
+    /// each GPU window's content and grip out of its own pieces. False
+    /// if a cut takes too many pieces.
+    fn leave_out(&self, area: Rect, plan: &mut Plan) -> bool {
+        let mut below: Vec<Rect> = Vec::new();
+        for window in self.desktop.stack() {
+            if window.hidden() || window.outer().clip(&area).is_empty() {
+                continue;
+            }
+            if !below.is_empty() {
+                let Some(keep) = gui::compose::visible(area, &below) else { return false };
+                plan.shadow.push((window.id, keep));
+            }
+            if let Some(w) = plan.windows.iter().find(|w| w.id == window.id) {
+                let holes: Vec<Rect> = w.pieces.iter().map(|(piece, _)| *piece).collect();
+                let Some(keep) = gui::compose::visible(area, &holes) else { return false };
+                plan.content.push((window.id, keep));
+                below.extend(holes);
+            }
+        }
+        true
+    }
+
+    /// Windows' memory handed to the GPU's driver to keep as textures
+    /// (k229-blend-2): each window shown from its memory (not a GPU
+    /// resource of its program's), drawn at scale 1 (its pixels the
+    /// desktop's), and not refused before - translucent ones only,
+    /// unless `textures_all`.
+    fn adopt_windows(&mut self) {
+        if !self.screen.textures_wanted() {
+            return;
+        }
+        let Server { clients, screen, desktop, .. } = self;
+        for client in clients.iter_mut().flatten() {
+            if !screen.textures_all && desktop.window(client.id).is_none_or(|w| w.opacity == 255) {
+                continue;
+            }
+            if client.gpu != OnGpu::No || client.texture_refused || client.scale != 1 || client.shrunk.is_some() || client.width == 0 || client.height == 0 || client.width > 0xFFFF || client.height > 0xFFFF {
+                continue;
+            }
+            if screen.adopt(client.id, client.width, client.height, client.memory) {
+                client.gpu = OnGpu::MemoryAsked;
+                client.upload = None;
+            } else {
+                client.texture_refused = true;
+            }
+        }
+    }
+
+    /// What the programs whose memory is a texture drew since the last
+    /// batch, to the driver with this one (Upload, k229-blend-2).
+    fn take_uploads(&mut self) {
+        let Server { clients, screen, .. } = self;
+        for client in clients.iter_mut().flatten() {
+            if let (OnGpu::Memory { .. }, Some(r)) = (client.gpu, client.upload) {
+                client.upload = None;
+                let rect = virtio::gpu::Rect { x: r.x.max(0) as u32, y: r.y.max(0) as u32, width: r.width, height: r.height };
+                screen.uploads.push(virtio::texture::Upload { window: client.id, rect });
+            }
+        }
+    }
+
+    /// `display bench textures off|on` (k229-blend-2): every window's
+    /// memory texture let go and the textures not wanted - the CPU
+    /// composes them all again - or wanted again (and none refused
+    /// before asked again). The whole screen drawn again either way.
+    fn set_textures(&mut self, on: bool) {
+        self.screen.textures = on;
+        self.screen.textures_all = on;
+        for client in self.clients.iter_mut().flatten() {
+            if !on && client.gpu.memory() {
+                client.gpu = OnGpu::No;
+                client.upload = None;
+                self.screen.unbind(client.id);
+            }
+            client.texture_refused = false;
+        }
+        if on {
+            self.screen.textures_refused = false;
+        }
+        println!("[display] windows' memory {} the GPU's textures", if on { "kept as" } else { "no longer kept as" });
+        let screen = self.desktop.screen();
+        self.damage.add(screen);
     }
 
     /// The magnifier's view (K127) with the windows composed on the GPU
@@ -4753,11 +5028,19 @@ impl Server {
     fn gpu_magnified(&mut self) -> Vec<Id> {
         let mut drawn = Vec::new();
         let Some(view) = self.zoom_view() else { return drawn };
-        for (id, content, pieces) in self.gpu_windows_in(view.desk, true) {
-            for (piece, shades) in pieces {
-                self.screen.gpu_place(id, (content.x, content.y), piece, &shades, &view);
+        for w in self.gpu_windows_in(view.desk, true) {
+            // A window whose memory is its texture (k229-blend-2) is in
+            // the CPU's picture as it is (the magnifier composes without
+            // holes): copied from there, not drawn again - a translucent
+            // one would be laid over itself. A program's GPU window is
+            // blitted opaque, as before translucency.
+            if self.clients.iter().flatten().any(|c| c.id == w.id && c.gpu.memory()) {
+                continue;
             }
-            drawn.push(id);
+            for (piece, shades) in w.pieces {
+                self.screen.gpu_place(w.id, (w.content.x, w.content.y), 255, piece, &shades, &view);
+            }
+            drawn.push(w.id);
         }
         drawn
     }
@@ -4798,6 +5081,14 @@ impl Server {
         let _ = taaj::close(client.memory);
         client.pixels = pixels.cast::<u32>().cast_const();
         client.memory = memory;
+        // Its old memory's texture let go (k229-blend-2): the new memory
+        // is kept anew, at its new size, by `adopt_windows`.
+        if client.gpu.memory() {
+            client.gpu = OnGpu::No;
+            client.upload = None;
+            client.texture_refused = false;
+            self.screen.unbind(id);
+        }
         (client.width, client.height) = (width, height);
         client.resize_asked = false;
         client.scale = scale;
@@ -5284,7 +5575,7 @@ impl Server {
             self.desktop.set_motion(id, motion);
             self.desktop.set_opacity(id, opacity);
             let s = scale.unwrap_or(1);
-            let mut client = Client { id, channel, memory, pixels, width: pixels_width, height: pixels_height, held: RefCell::new(Held::new()), resize_asked: false, attention: false, caret: None, chooser: false, frame: None, gpu: OnGpu::No, frame_held: None, scales: scale.is_some(), scale: s, scale_next: s, scale_told: s, shrunk, drops: false };
+            let mut client = Client { id, channel, memory, pixels, width: pixels_width, height: pixels_height, held: RefCell::new(Held::new()), resize_asked: false, attention: false, caret: None, chooser: false, frame: None, gpu: OnGpu::No, frame_held: None, scales: scale.is_some(), scale: s, scale_next: s, scale_told: s, shrunk, drops: false, upload: None, texture_refused: false };
             client.shrink(Rect::new(0, 0, pixels_width, pixels_height));
             // Told the display's state, as a new window is after
             // `Opened` - every one, on or off: the program may have had
@@ -5930,6 +6221,56 @@ impl Server {
         }
     }
 
+    /// The damage drawn as a frame draws it (k229-blend-2): what the
+    /// windows' programs drew uploaded, each rectangle left to the GPU
+    /// where its windows are (`gpu_plan`) and composed on the CPU
+    /// elsewhere - the bench's way to time that path (the main loop does
+    /// the same, with the arrow and the magnifier between).
+    fn flush_on_gpu(&mut self) {
+        self.take_uploads();
+        let damage = core::mem::take(&mut self.damage);
+        for rect in damage.rects() {
+            self.draw_area(*rect);
+        }
+    }
+
+    /// `rect` drawn as a frame draws it: only blitted if an opaque
+    /// window's piece is all of it, else composed leaving out the GPU's
+    /// pieces, and the GPU's windows drawn over it. The windows drawn.
+    fn draw_area(&mut self, rect: Rect) -> Vec<Id> {
+        let area = rect.clip(&self.desktop.screen());
+        let plan = self.gpu_plan(area);
+        let whole = plan.windows.iter().any(|w| w.opacity == 255 && w.pieces.len() == 1 && w.pieces[0].0 == area);
+        if whole {
+            self.screen.gpu_show(area);
+        } else {
+            self.compose_with(rect, &plan);
+        }
+        self.blit_plan(plan)
+    }
+
+    /// The GPU's windows of `plan` drawn (Blit records, and their
+    /// shades): the windows drawn.
+    fn blit_plan(&mut self, plan: Plan) -> Vec<Id> {
+        let mut drawn = Vec::new();
+        for w in plan.windows {
+            for (piece, over) in w.pieces {
+                self.screen.gpu_blit(w.id, w.content.x, w.content.y, w.opacity, piece, &over);
+            }
+            drawn.push(w.id);
+        }
+        drawn
+    }
+
+    /// Window `id`'s program drew `rect` of it (in its own pixels), as a
+    /// Damage says (k229-blend-2's bench: what a program's damage does
+    /// to its texture, without the program).
+    fn drawn_by(&mut self, id: Id, rect: Rect) {
+        if let Some(client) = self.clients.iter_mut().flatten().find(|c| c.id == id && c.gpu.memory()) {
+            client.upload = Some(client.upload.map_or(rect, |had| had.union(&rect)));
+        }
+    }
+
     /// The desktop benchmark (K114, `display bench`): one composition of
     /// the whole screen - the most a frame can cost - and the terminal
     /// dragged by its title bar a pixel at a time, 100 to the right and
@@ -6179,12 +6520,76 @@ impl Server {
         for &(id, opacity) in &shown {
             self.desktop.set_opacity(id, opacity);
         }
+        self.compose_bench_gpu(pings, part);
         self.compose(screen);
         if drawn {
             self.screen.show_arrow(&mut mouse.arrow, mouse.x, mouse.y);
         }
         self.screen.flush();
         println!("[display] compose-bench: done");
+    }
+
+    /// The bench's parts on the GPU (k229-blend-2), when the terminal's
+    /// memory is the GPU's texture: a line of the terminal and its whole
+    /// content as its program's damage makes them (uploaded by the
+    /// driver, blitted, nothing composed on the CPU), the terminal's
+    /// content translucent (199: composed below it, laid over by the
+    /// GPU), and the terminal dragged - each frame through the path the
+    /// main loop takes (`draw_area`), timed on the display's side; the
+    /// driver reports after each what it cost there (its uploads too).
+    /// The same parts above, on the CPU, are the numbers to compare.
+    fn compose_bench_gpu(&mut self, pings: Option<Handle>, mut part: u32) {
+        let Some(id) = self.terminal else { return };
+        if !self.clients.iter().flatten().any(|c| c.id == id && matches!(c.gpu, OnGpu::Memory { .. })) {
+            println!("[display] compose-bench: the terminal's memory is not the GPU's texture: no parts on the GPU");
+            return;
+        }
+        let Some((frame, inside)) = self.desktop.window(id).map(|window| (window.frame(), window.content)) else { return };
+        let opacity = self.desktop.window(id).map_or(255, |w| w.opacity);
+        let line = Rect::new(inside.x, inside.y + inside.height as i32 - 18, inside.width, 18);
+        // The line and the content in the terminal's own pixels.
+        let own = |r: Rect| r.offset(-inside.x, -inside.y);
+        for (look, see_through) in [("solid", false), ("translucent", true)] {
+            if see_through {
+                self.desktop.set_opacity(id, 199);
+            }
+            let mut took = self.frames(FRAMES, pings, |server| {
+                server.drawn_by(id, own(line));
+                server.damage.add(line);
+                server.flush_on_gpu();
+            });
+            println!("[display] compose-bench: on the GPU, {look}, a line of the terminal ({}x18): {}", inside.width, summary(&mut took));
+            self.screen.report(part);
+            part += 1;
+            let mut took = self.frames(FRAMES, pings, |server| {
+                server.drawn_by(id, own(inside));
+                server.damage.add(inside);
+                server.flush_on_gpu();
+            });
+            println!("[display] compose-bench: on the GPU, {look}, the terminal's content ({}x{}): {}", inside.width, inside.height, summary(&mut took));
+            self.screen.report(part);
+            part += 1;
+        }
+        self.desktop.set_opacity(id, opacity);
+        const STEPS: i32 = 100;
+        let (x, y) = (frame.x + 60, frame.y + (BORDER + TITLE_HEIGHT / 2) as i32);
+        let step = |server: &mut Server, x: i32, buttons: u8| {
+            let response = server.desktop.pointer(x, y, buttons);
+            server.apply(response);
+            server.flush_on_gpu();
+        };
+        step(self, x, LEFT);
+        self.screen.flush();
+        let mut moves = (1..=STEPS).chain((0..STEPS).rev());
+        let mut took = self.frames(2 * STEPS as usize, pings, |server| {
+            if let Some(dx) = moves.next() {
+                step(server, x + dx, LEFT);
+            }
+        });
+        step(self, x, 0);
+        self.screen.flush();
+        println!("[display] compose-bench: on the GPU, solid, the terminal dragged a pixel a frame: {}", summary(&mut took));
+        self.screen.report(part);
     }
 
     /// `frame` done `times` times, each timed (nanoseconds); what it drew
@@ -6207,6 +6612,13 @@ impl Server {
     /// Composes `rect` of the screen into the back buffer - desktop,
     /// then every window bottom to top - and copies it to the screen.
     fn compose(&mut self, rect: Rect) {
+        self.compose_with(rect, &Plan::default());
+    }
+
+    /// `compose`, leaving out what `plan` says the GPU draws
+    /// (k229-blend-2): in each of its pieces a window's content and grip
+    /// and the shadows of the windows above it.
+    fn compose_with(&mut self, rect: Rect, plan: &Plan) {
         let area = rect.clip(&self.desktop.screen());
         if area.is_empty() {
             return;
@@ -6253,7 +6665,15 @@ impl Server {
                 // when what is behind it shows through, K231.)
                 Some(window) if window.content.clip(&area) == area && window.grip().is_none_or(|grip| grip.clip(&area).is_empty()) && (window.opacity == 255 || *contrast) && animations.frame(window.id, now).is_none_or(|frame| frame.fade.is_none()) => {
                     if let Some(image) = content_of(window.id) {
-                        region.copy(&image, image.bounds(), window.content.x - area.x, window.content.y - area.y);
+                        match plan.content_of(window.id) {
+                            Some(keep) => {
+                                for k in keep {
+                                    let (mut part, at) = region.region(k.offset(-area.x, -area.y));
+                                    part.copy(&image, image.bounds(), window.content.x - area.x - at.x, window.content.y - area.y - at.y);
+                                }
+                            }
+                            None => region.copy(&image, image.bounds(), window.content.x - area.x, window.content.y - area.y),
+                        }
                     }
                 }
                 _ => {
@@ -6282,8 +6702,18 @@ impl Server {
                         }
                         // Its shadow first, over the windows below (K231);
                         // none in high contrast, where nothing is shaded.
+                        // Not over the GPU's pieces of the windows below
+                        // (k229-blend-2): the GPU lays it there, as a shade.
                         if !*contrast {
-                            draw_shadow(&mut region, window.frame(), format, -area.x, -area.y);
+                            match plan.shadow_of(window.id) {
+                                Some(keep) => {
+                                    for k in keep {
+                                        let (mut part, at) = region.region(k.offset(-area.x, -area.y));
+                                        draw_shadow(&mut part, window.frame(), format, -area.x - at.x, -area.y - at.y);
+                                    }
+                                }
+                                None => draw_shadow(&mut region, window.frame(), format, -area.x, -area.y),
+                            }
                         }
                         draw_frame(&mut region, window, focus == Some(window.id), theme, -area.x, -area.y);
                         // Translucent (K231): mixed over what is drawn
@@ -6296,9 +6726,28 @@ impl Server {
                                 Some(share) => (u32::from(opacity) * share / animation::ONE) as u8,
                                 None => opacity,
                             };
-                            region.blend(&image, image.bounds(), window.content.x - area.x, window.content.y - area.y, opacity, format);
+                            // Where the GPU draws it (k229-blend-2), left
+                            // out: what is below shows there, for the GPU
+                            // to lay it over.
+                            match plan.content_of(window.id) {
+                                Some(keep) => {
+                                    for k in keep {
+                                        let (mut part, at) = region.region(k.offset(-area.x, -area.y));
+                                        part.blend(&image, image.bounds(), window.content.x - area.x - at.x, window.content.y - area.y - at.y, opacity, format);
+                                    }
+                                }
+                                None => region.blend(&image, image.bounds(), window.content.x - area.x, window.content.y - area.y, opacity, format),
+                            }
                         }
-                        draw_grip(&mut region, window, theme, -area.x, -area.y);
+                        match plan.content_of(window.id) {
+                            Some(keep) => {
+                                for k in keep {
+                                    let (mut part, at) = region.region(k.offset(-area.x, -area.y));
+                                    draw_grip(&mut part, window, theme, -area.x - at.x, -area.y - at.y);
+                                }
+                            }
+                            None => draw_grip(&mut region, window, theme, -area.x, -area.y),
+                        }
                     }
                     // The animations' outlines (K231): over the windows,
                     // under the menu and the notices.
@@ -6940,7 +7389,7 @@ fn main() -> i64 {
         return 4;
     };
     let mut server = Server {
-        screen: Screen { fb, base, bytes, format, layout, arrow_scale: screen_scale, gpu, changed: virtio::gpu::Batch::default(), plane: Plane::None, plane_shape: None, plane_at: None, plane_record: None, blits: Vec::new(), shows: Vec::new(), present: false, serial: 0, shades: Vec::new(), shades_dropped: 0, answers: Vec::new(), driver_ended: false, arrow_at: None, arrow_touched: Vec::new(), outputs: None },
+        screen: Screen { fb, base, bytes, format, layout, arrow_scale: screen_scale, gpu, changed: virtio::gpu::Batch::default(), plane: Plane::None, plane_shape: None, plane_at: None, plane_record: None, blits: Vec::new(), shows: Vec::new(), present: false, serial: 0, shades: Vec::new(), shades_dropped: 0, answers: Vec::new(), driver_ended: false, arrow_at: None, arrow_touched: Vec::new(), outputs: None, uploads: Vec::new(), textures: true, textures_all: false, textures_refused: false },
         back,
         backdrop,
         theme: Theme::new(format),
@@ -7561,6 +8010,9 @@ fn main() -> i64 {
         // `deaf`: the tests read what is on the screen then).
         // Nothing waits for the display to draw (damage is sent and not
         // answered), so holding it holds nobody up.
+        // Windows' memory handed to the GPU's driver as textures
+        // (k229-blend-2): new windows, resized ones, a new driver's.
+        server.adopt_windows();
         let now = taaj::ticks();
         let hold = !server.damage.is_empty()
             && now == server.drawn_tick
@@ -7596,22 +8048,25 @@ fn main() -> i64 {
             // composed on the CPU at all, nor copied to the host: only
             // blitted and shown. Every other is composed as ever, and
             // the GPU then draws its windows' visible parts over it.
-            let mut composed = Vec::new();
+            // (k229-blend-2) The windows whose memory is a texture are
+            // among them now, and what their programs drew is uploaded
+            // first; each rectangle is composed leaving out what the GPU
+            // draws there (`gpu_plan`), and an opaque window's piece that
+            // is the whole rectangle is only blitted - a line printed in
+            // the terminal is copied once, by the driver, not composed,
+            // presented and copied again.
+            server.take_uploads();
+            let mut composed: Vec<Plan> = Vec::new();
             for rect in damage.rects() {
                 let area = rect.clip(&server.desktop.screen());
-                let on_gpu = server.gpu_windows(area);
-                if on_gpu.iter().any(|(_, _, pieces)| pieces.len() == 1 && pieces[0].0 == area) {
-                    for (id, content, pieces) in on_gpu {
-                        for (piece, over) in pieces {
-                            server.screen.gpu_blit(id, content.x, content.y, piece, &over);
-                        }
-                        blitted.push(id);
-                    }
+                let plan = server.gpu_plan(area);
+                if plan.windows.iter().any(|w| w.opacity == 255 && w.pieces.len() == 1 && w.pieces[0].0 == area) {
+                    blitted.extend(server.blit_plan(plan));
                     server.screen.gpu_show(area);
                     continue;
                 }
-                server.compose(*rect);
-                composed.push(area);
+                server.compose_with(*rect, &plan);
+                composed.push(plan);
             }
             if server.zoom > 1 && !server.trusted.active() {
                 // The magnifier (K127): the whole view again, as the
@@ -7624,16 +8079,14 @@ fn main() -> i64 {
                 server.screen.show_arrow(&mut mouse.arrow, mouse.x, mouse.y);
             }
             // The GPU's windows over what the CPU drew and copied: the
-            // composed rectangles, and where the arrow drawn into the
-            // screen came and went.
-            composed.extend(core::mem::take(&mut server.screen.arrow_touched));
-            for area in composed {
-                for (id, content, pieces) in server.gpu_windows(area) {
-                    for (piece, over) in pieces {
-                        server.screen.gpu_blit(id, content.x, content.y, piece, &over);
-                    }
-                    blitted.push(id);
-                }
+            // composed rectangles, by their plans, and where the arrow
+            // drawn into the screen came and went (no holes there: no
+            // cursor plane).
+            for area in core::mem::take(&mut server.screen.arrow_touched) {
+                composed.push(server.gpu_plan(area));
+            }
+            for plan in composed {
+                blitted.extend(server.blit_plan(plan));
             }
         }
         server.screen.arrow_touched.clear();
@@ -7951,6 +8404,8 @@ impl Server {
             [abi::display::LAYOUT, ref name @ ..] if !name.is_empty() => self.layout(name),
             [abi::display::BENCH] => batch.bench = true,
             [abi::display::BENCH, abi::display::BENCH_COMPOSE] => batch.compose_bench = true,
+            [abi::display::BENCH, abi::display::BENCH_TEXTURES_OFF] => self.set_textures(false),
+            [abi::display::BENCH, abi::display::BENCH_TEXTURES_ON] => self.set_textures(true),
             [abi::display::CONTRAST, on] if on <= 1 => self.set_contrast(on == 1),
             [abi::display::THEME, look] if look <= 1 => self.set_light(look == 1, true),
             [abi::display::REDUCE_MOTION, on] if on <= 1 => self.set_reduce_motion(on == 1, true),
