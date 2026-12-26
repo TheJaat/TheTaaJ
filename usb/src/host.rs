@@ -101,11 +101,18 @@ pub trait Host {
     /// After CLEAR_FEATURE(ENDPOINT_HALT): the endpoint's next packet is
     /// DATA0 again, and a halted queue goes on.
     fn reset_toggle(&mut self, pipe: Pipe);
-    /// Waits about `ticks` ticks.
+    /// Waits at least `ticks` whole ticks (10 ms each): a tick that is
+    /// about to end does not count.
     fn pause_for(&mut self, ticks: u64);
     /// Whether the controller said something (an interrupt, a port
     /// change): taken, so the next can come.
     fn interrupt_seen(&mut self) -> bool;
+    /// Queue heads given up for good: the controller never said it was
+    /// done with them, so they are never written again (EHCI's
+    /// async-advance doorbell unanswered). For the log.
+    fn leaked(&self) -> u32 {
+        0
+    }
 }
 
 /// A keyboard or mouse found: its interface and interrupt IN endpoint

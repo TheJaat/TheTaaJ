@@ -1568,7 +1568,7 @@ fn main() -> i64 {
     };
     // An EHCI controller (K76): the same class drivers, its own loop.
     if legacy::drives(&info) {
-        return legacy::run(&info, registers, dma, interrupt, (hid, storage_link), pings, buffer);
+        return legacy::run(&info, handle, registers, dma, interrupt, (hid, storage_link), pings, buffer);
     }
     let controller = match start(&info, registers, dma, interrupt) {
         Ok(controller) => controller,

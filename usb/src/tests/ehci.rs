@@ -6,13 +6,16 @@
 //!   - HCRESET only while halted; the schedules' addresses aligned and
 //!     set before they run;
 //!   - every port the companions' until CONFIGFLAG is set; a port reset
-//!     of at least 50 ms; a high-speed device never handed to a
+//!     of at least 50 ms, and not before the connect's 100 ms debounce;
+//!     a high-speed device never handed to a
 //!     companion, a full- or low-speed one never enabled here;
 //!   - the async schedule a ring back to its head, with one head (H);
 //!     the periodic chain only QHs with an S-mask;
 //!   - a QH's endpoint words never changed while the controller may hold
 //!     a copy - from the first time it is seen in the ring until it is
-//!     out of it and the async-advance doorbell has been rung;
+//!     out of it and the async-advance doorbell has been rung (and the
+//!     doorbell's ADVANCED not taken from before it was rung); a
+//!     periodic QH's not within two whole frames of its last walk;
 //!   - a qTD within its five pages, its pages but the first aligned;
 //!     SETUP eight bytes on DATA0, control data and status on DATA1;
 //!   - the data toggle in step with the device's on every bulk and
@@ -46,6 +49,8 @@ struct Port {
     change: bool,
     power: bool,
     resetting: Option<u64>,
+    /// The tick its device was connected (or routed here).
+    connected_at: u64,
 }
 
 /// A device's side of the bus: its address, its control request in
@@ -85,10 +90,16 @@ pub struct State {
     periodic: u32,
     asynclist: u32,
     configflag: u32,
+    /// Time in frames (1 ms): one a `pause`. The driver's ticks are ten
+    /// frames, so a tick may be about to end when a wait begins.
     ticks: u64,
     /// QHs the controller may hold a copy of: their endpoint words.
     cached: HashMap<u32, (u32, u32)>,
     pub doorbells: u32,
+    /// The doorbell rung and never answered (a broken controller).
+    pub deaf: bool,
+    /// Periodic QHs walked: their endpoint words, and the frame.
+    walked: HashMap<u32, (u32, u32, u32)>,
     /// Ports handed to the companion, in order.
     pub handed: Vec<u8>,
 }
@@ -114,6 +125,8 @@ impl Sim {
             ticks: 0,
             cached: HashMap::new(),
             doorbells: 0,
+            deaf: false,
+            walked: HashMap::new(),
             handed: Vec::new(),
         };
         Sim(Rc::new(RefCell::new(state)))
@@ -123,7 +136,9 @@ impl Sim {
         let mut s = self.0.borrow_mut();
         s.devices.push(Dev { d: device, ..Dev::default() });
         let n = s.devices.len() - 1;
+        let ticks = s.ticks;
         let p = &mut s.ports[usize::from(port) - 1];
+        p.connected_at = ticks;
         p.device = Some(n);
         p.change = true;
         p.enabled = false;
@@ -221,11 +236,12 @@ impl State {
         match (v & port::RESET != 0, p.resetting) {
             (true, None) => {
                 assert!(speed != Some(2), "a low-speed device reset on EHCI: it is the companion's");
+                assert!(ticks - p.connected_at >= 100, "a port reset before the connect's 100 ms debounce");
                 p.resetting = Some(ticks);
                 p.enabled = false;
             }
             (false, Some(began)) => {
-                assert!(ticks - began >= 5, "a port reset shorter than 50 ms");
+                assert!(ticks - began >= 50, "a port reset shorter than 50 ms");
                 p.resetting = None;
                 p.enabled = speed == Some(3);
             }
@@ -264,7 +280,9 @@ impl State {
                     self.usbsts |= op::HALTED;
                     self.usbsts &= !op::ASYNC_ON;
                 }
-                if value & op::DOORBELL != 0 {
+                if value & op::DOORBELL != 0 && self.deaf {
+                    self.doorbells += 1;
+                } else if value & op::DOORBELL != 0 {
                     self.doorbells += 1;
                     // Done with every QH no longer in the ring.
                     let linked = self.async_ring();
@@ -287,8 +305,10 @@ impl State {
             }
             op::CONFIGFLAG => {
                 if value & 1 != 0 && self.configflag == 0 {
+                    let ticks = self.ticks;
                     for p in &mut self.ports {
                         p.companion = false;
+                        p.connected_at = ticks;
                         if p.device.is_some() {
                             p.change = true;
                         }
@@ -363,6 +383,13 @@ impl State {
                 }
                 assert_eq!(link & 0x7, qh::TYPE_QH, "a periodic link that is not to a QH");
                 let at = link & !0x1F;
+                let words = (self.word(at + qh::CHARACTERISTICS as u32), self.word(at + qh::CAPABILITIES as u32));
+                let frame = self.frindex >> 3;
+                if let Some(&(a, b, last)) = self.walked.get(&at) {
+                    let since = frame.wrapping_sub(last) & 0x7FF;
+                    assert!((a, b) == words || since >= 3, "a periodic QH rewritten {since} frames after its last walk: the controller may still be in it");
+                }
+                self.walked.insert(at, (words.0, words.1, frame));
                 self.queue_head(at, true);
                 link = self.word(at + qh::LINK as u32);
             }
@@ -373,10 +400,13 @@ impl State {
     fn queue_head(&mut self, at: u32, periodic: bool) {
         let characteristics = self.word(at + qh::CHARACTERISTICS as u32);
         let capabilities = self.word(at + qh::CAPABILITIES as u32);
-        if let Some(&held) = self.cached.get(&at) {
-            assert_eq!(held, (characteristics, capabilities), "a QH's endpoint words changed while the controller may hold a copy");
+        // (A periodic QH's rule is in `step`: two frames after its walk.)
+        if !periodic {
+            if let Some(&held) = self.cached.get(&at) {
+                assert_eq!(held, (characteristics, capabilities), "a QH's endpoint words changed while the controller may hold a copy");
+            }
+            self.cached.insert(at, (characteristics, capabilities));
         }
-        self.cached.insert(at, (characteristics, capabilities));
         if periodic {
             assert_ne!(capabilities & 0xFF, 0, "a QH in the periodic schedule with no S-mask");
         }
@@ -602,8 +632,7 @@ impl Dev {
         assert_eq!(room, 0, "a status stage with data");
         if let Some(address) = self.pending_address.take() {
             self.address = address;
-            // A frame after the status stage at the earliest: a driver
-            // that asks at once (in the next frame) finds nobody there.
+            // Two frames after the status stage (USB 2.0, 9.2.6.3: 2 ms).
             self.address_from = ticks + 2;
         }
         self.setup = None;
@@ -684,7 +713,7 @@ impl Bus for Sim {
     }
 
     fn ticks(&mut self) -> u64 {
-        self.0.borrow().ticks
+        self.0.borrow().ticks / 10
     }
 
     fn size(&self) -> usize {
@@ -1055,4 +1084,207 @@ fn a_transfer_from_inside_a_page_crosses_into_the_next() {
     assert_eq!(c.bulk(inward, PHYSICAL + (BUFFER_AT + 0x1F00) as u64, 512), Ok(512));
     assert_eq!(c.bulk(inward, PHYSICAL + (BUFFER_AT + 0x100) as u64, 13), Ok(13));
     assert_eq!(&got(&sim, 0x100, 4), b"USBS");
+}
+
+#[test]
+fn a_request_with_no_data_after_a_stalled_data_stage_works() {
+    let sim = Sim::new(1, 0);
+    sim.plug(1, make::keyboard(3));
+    let mut c = start(&sim).expect("it starts");
+    let found = enumerated(&mut c, 1, 5);
+    let control = found.control();
+    // Refused in its data stage: qTD 1 left halted.
+    let refused = Setup { request_type: 0x80, request: 6, value: 0x0F00, index: 0, length: 5 };
+    assert_eq!(c.control(control, refused, &[]), Err(Failure::Code(code::STALL)));
+    // SET_CONFIGURATION has no data stage: the old qTD 1 is not its.
+    assert_eq!(c.control(control, descriptor::set_configuration(1), &[]), Ok(0));
+    assert_eq!(sim.0.borrow().devices[0].d.configured, Some(1));
+}
+
+#[test]
+fn an_unanswered_doorbell_gives_the_queue_head_up() {
+    let sim = Sim::new(2, 0);
+    sim.plug(1, make::stick(64));
+    let mut c = start(&sim).expect("it starts");
+    let (pipes, out, inward, control) = stick_on(&sim, &mut c);
+    // An ADVANCED left from before, and a doorbell never answered: the
+    // stale bit must not be taken for this one.
+    {
+        let mut s = sim.0.borrow_mut();
+        s.usbsts |= op::ADVANCED;
+        s.deaf = true;
+    }
+    c.close_device(pipes.slot);
+    assert_eq!(c.leaked(), 2, "both bulk QHs given up");
+    // Never reused: the next pipes are other QHs.
+    sim.0.borrow_mut().deaf = false;
+    let again = c.open(control_target(&control, 0x81), None).expect("opened");
+    assert!(again != out && again != inward, "a QH given up was used again");
+    // A control transfer whose unlink is not answered: the next one
+    // goes through another QH.
+    sim.0.borrow_mut().deaf = true;
+    assert_eq!(c.control(control, descriptor::get_descriptor(descriptor::DEVICE, 18), &[]), Err(Failure::TimedOut));
+    assert_eq!(c.leaked(), 3);
+    sim.0.borrow_mut().deaf = false;
+    // Other endpoint words (packet 8): the simulator panics if they are
+    // written into the QH the controller may still hold.
+    let small = Target { packet: 8, ..control };
+    assert_eq!(c.control(small, descriptor::get_descriptor(descriptor::DEVICE, 18), &[]), Ok(18));
+    let more = c.open(control_target(&control, 0x02), None).expect("opened");
+    assert!(more != out && more != inward && more != again);
+}
+
+fn control_target(control: &Target, endpoint: u8) -> Target {
+    Target { address: control.address, endpoint, speed: Speed::High, packet: 512 }
+}
+
+#[test]
+fn a_keyboard_let_go_waits_out_the_frames_before_its_queue_head_is_used_again() {
+    let sim = Sim::new(2, 0);
+    sim.plug(1, make::keyboard(3));
+    sim.plug(2, make::mouse(3, 64));
+    let mut c = start(&sim).expect("it starts");
+    let found = enumerated(&mut c, 1, 1);
+    let mouse = enumerated(&mut c, 2, 2);
+    let pipe = c.open(found.target(0x81, 8), Some(10)).expect("opened");
+    c.queue_in(pipe, 8).unwrap();
+    c.pause_for(2);
+    c.close_device(1);
+    // At once the same QH, other endpoint words: the simulator panics
+    // if it is walked again within two frames of the keyboard's last.
+    let again = c.open(mouse.target(0x81, 4), Some(10)).expect("opened");
+    assert_eq!(again, pipe, "the keyboard's QH, free again");
+    c.queue_in(again, 4).unwrap();
+    c.pause_for(2);
+}
+
+/// A function's configuration space with the legacy support capability
+/// (and a debug port's before it), and a BIOS that lets go after
+/// `lets_go` reads once asked (None: never).
+struct Firmware {
+    space: [u8; 256],
+    writable: bool,
+    lets_go: Option<u32>,
+    asked: u32,
+}
+
+const EECP: u8 = 0x60;
+const LEGSUP: u8 = 0x68;
+
+impl Firmware {
+    fn new(bios_owned: bool, lets_go: Option<u32>) -> Firmware {
+        let mut space = [0u8; 256];
+        // A debug port capability (id 0x0A) first, then USBLEGSUP.
+        space[EECP as usize] = 0x0A;
+        space[EECP as usize + 1] = LEGSUP;
+        space[LEGSUP as usize] = ehci::firmware::LEGACY_SUPPORT;
+        space[LEGSUP as usize + 2] = u8::from(bios_owned);
+        // The BIOS's SMIs on, one of them said.
+        space[LEGSUP as usize + 4] = 0x3F;
+        space[LEGSUP as usize + 7] = 0x20;
+        Firmware { space, writable: true, lets_go, asked: 0 }
+    }
+
+    fn word(&self, at: u8) -> u32 {
+        u32::from_le_bytes(self.space[at as usize..at as usize + 4].try_into().unwrap())
+    }
+}
+
+impl ehci::firmware::Config for Firmware {
+    fn read32(&mut self, offset: u8) -> u32 {
+        assert_eq!(offset % 4, 0);
+        if self.space[LEGSUP as usize + 3] & 1 != 0 && self.space[LEGSUP as usize + 2] & 1 != 0 {
+            self.asked += 1;
+            if self.lets_go.is_some_and(|n| self.asked >= n) {
+                self.space[LEGSUP as usize + 2] = 0;
+            }
+        }
+        self.word(offset)
+    }
+
+    fn write8(&mut self, offset: u8, value: u8) -> bool {
+        assert!(self.writable || offset >= 0x40);
+        if !self.writable {
+            return false;
+        }
+        assert!((LEGSUP..LEGSUP + 8).contains(&offset), "a write outside the capability");
+        self.space[offset as usize] = value;
+        true
+    }
+
+    fn write32(&mut self, offset: u8, value: u32) -> bool {
+        if !self.writable {
+            return false;
+        }
+        assert_eq!(offset, LEGSUP + ehci::firmware::CONTROL, "a word written outside USBLEGCTLSTS");
+        // Status bits written 1 to clear; enables as written.
+        let old = self.word(offset);
+        let new = (value & 0xFFFF) | (old & !value & ehci::firmware::SMI_STATUS);
+        self.space[offset as usize..offset as usize + 4].copy_from_slice(&new.to_le_bytes());
+        true
+    }
+}
+
+fn hand_off(f: &mut Firmware) -> (ehci::firmware::HandOff, u64) {
+    let ticks = std::cell::Cell::new(0u64);
+    let how = ehci::firmware::take(f, EECP, || ticks.get(), || ticks.set(ticks.get() + 1));
+    (how, ticks.get())
+}
+
+#[test]
+fn the_bios_lets_go_of_the_controller_when_asked() {
+    use ehci::firmware::{HandOff, BIOS_OWNED, OS_OWNED};
+    let mut f = Firmware::new(true, Some(5));
+    let (how, waited) = hand_off(&mut f);
+    assert_eq!(how, HandOff::Taken);
+    assert!(waited >= 3 && waited < 100, "waited {waited} ticks");
+    let legsup = f.word(LEGSUP);
+    assert_eq!(legsup & (BIOS_OWNED | OS_OWNED), OS_OWNED);
+    assert_eq!(f.word(LEGSUP + 4), 0, "its SMIs off and their status cleared");
+}
+
+#[test]
+fn a_bios_that_never_lets_go_is_cleared_by_force_after_a_second() {
+    use ehci::firmware::{HandOff, BIOS_OWNED, OS_OWNED};
+    let mut f = Firmware::new(true, None);
+    let (how, waited) = hand_off(&mut f);
+    assert_eq!(how, HandOff::Forced);
+    assert!(waited >= 100, "gave up after {waited} ticks: a second is 100");
+    assert_eq!(f.word(LEGSUP) & (BIOS_OWNED | OS_OWNED), OS_OWNED);
+    assert_eq!(f.word(LEGSUP + 4) & 0xFFFF, 0);
+}
+
+#[test]
+fn without_a_bios_or_a_window_the_hand_off_says_so() {
+    use ehci::firmware::HandOff;
+    let mut f = Firmware::new(false, None);
+    assert_eq!(hand_off(&mut f).0, HandOff::Ours);
+    assert_eq!(f.word(LEGSUP + 4), 0);
+    let mut f = Firmware::new(true, None);
+    f.writable = false;
+    assert_eq!(hand_off(&mut f).0, HandOff::NotWritten(true));
+    let mut f = Firmware::new(true, None);
+    f.space[LEGSUP as usize] = 0x0B;
+    assert_eq!(hand_off(&mut f).0, HandOff::None, "no legacy support capability in the list");
+    // A list that loops ends.
+    let mut f = Firmware::new(true, None);
+    f.space[LEGSUP as usize] = 0x0B;
+    f.space[LEGSUP as usize + 1] = EECP;
+    assert_eq!(hand_off(&mut f).0, HandOff::None);
+}
+
+#[test]
+fn a_pause_is_whole_ticks_from_any_moment_of_one() {
+    let sim = Sim::new(1, 0);
+    let mut c = start(&sim).expect("it starts");
+    for phase in 0..10 {
+        let began = {
+            let mut s = sim.0.borrow_mut();
+            s.ticks = (s.ticks / 10 + 1) * 10 + phase;
+            s.ticks
+        };
+        c.pause_for(5);
+        let waited = sim.0.borrow().ticks - began;
+        assert!(waited >= 50, "pause_for(5) from frame {phase} of a tick waited {waited} ms");
+    }
 }

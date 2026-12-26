@@ -18,7 +18,8 @@ use abi::PciDeviceInfo;
 use taaj::{println, Error, Handle};
 use usb::class::{self, Message, What, MESSAGE_MAX};
 use usb::device::Kind;
-use usb::ehci;
+use usb::ehci::{self, firmware};
+use usb::xhci::Bus;
 use usb::host::{self, Found, Host, Pipe, Reset};
 use usb::storage::Pipes;
 use usb::xhci::Dma;
@@ -339,11 +340,69 @@ impl<H: Host> Driver<H> {
     }
 }
 
+/// The controller's configuration space for the firmware hand-off: read
+/// through its device handle, written through a window this program
+/// asks the kernel for on the legacy support capability's 8 bytes - made
+/// at the first write, refused if the capability lies under one the
+/// kernel keeps.
+struct Space {
+    device: Handle,
+    window: Option<Handle>,
+    asked: bool,
+}
+
+impl Space {
+    fn window(&mut self, offset: u8) -> Option<Handle> {
+        if !self.asked {
+            self.asked = true;
+            self.window = taaj::device::config_window(self.device, u16::from(offset & !3), 8).ok();
+        }
+        self.window
+    }
+}
+
+impl firmware::Config for Space {
+    fn read32(&mut self, offset: u8) -> u32 {
+        // Unreadable: no capability there.
+        taaj::device::config_read(self.device, u64::from(offset), 4).map_or(0, |word| word as u32)
+    }
+
+    fn write8(&mut self, offset: u8, value: u8) -> bool {
+        self.window(offset).is_some_and(|window| taaj::device::config_write(window, u16::from(offset), 1, u32::from(value)).is_ok())
+    }
+
+    fn write32(&mut self, offset: u8, value: u32) -> bool {
+        self.window(offset).is_some_and(|window| taaj::device::config_write(window, u16::from(offset), 4, value).is_ok())
+    }
+}
+
+/// The controller taken from the firmware before it is reset (EHCI 1.0,
+/// 5.1), and what came of it said.
+fn take_from_firmware(name: &str, device: Handle, registers: &mut Registers) {
+    let eecp = (registers.read(ehci::cap::HCCPARAMS) >> ehci::cap::EECP_SHIFT) as u8;
+    if eecp < 0x40 {
+        return;
+    }
+    let mut space = Space { device, window: None, asked: false };
+    let how = firmware::take(&mut space, eecp, taaj::ticks, || taaj::sleep(1));
+    match how {
+        firmware::HandOff::Taken => println!("[{name}] the firmware let go of the controller (USB legacy support)"),
+        firmware::HandOff::Forced => println!("[{name}] the firmware did not let go of the controller in a second: taken from it by force, its SMIs off"),
+        firmware::HandOff::NotWritten(true) => {
+            println!("[{name}] the firmware holds the controller (USB legacy support) and its capability could not be written: its SMIs may fight this driver")
+        }
+        _ => {}
+    }
+    if let Some(window) = space.window {
+        let _ = taaj::close(window);
+    }
+}
+
 /// An EHCI controller's usb: its registers in BAR 0, then the same loop
 /// as xHCI's - the class drivers, init's pings, power's policy (read
 /// and not followed: no selective suspend here yet).
 #[allow(clippy::too_many_arguments)]
-pub fn run(info: &PciDeviceInfo, registers: Handle, dma: Handle, interrupt: Option<Handle>, links: (Handle, Handle), pings: Option<Handle>, buffer: Option<Buffer>) -> i64 {
+pub fn run(info: &PciDeviceInfo, device: Handle, registers: Handle, dma: Handle, interrupt: Option<Handle>, links: (Handle, Handle), pings: Option<Handle>, buffer: Option<Buffer>) -> i64 {
     let name = "usb";
     let offset = (info.registers % taaj::page_size()) as usize;
     let size = info.registers_size as usize;
@@ -365,7 +424,9 @@ pub fn run(info: &PciDeviceInfo, registers: Handle, dma: Handle, interrupt: Opti
     // SAFETY: the DMA memory, all of it, mapped here and used for
     // nothing else; `dma_physical` is where the kernel says it is.
     let dma = unsafe { Dma::new(memory, info.dma_physical, info.dma_size as usize) };
-    let controller = match ehci::Controller::start(Registers { base, size, interrupt }, dma, interrupt.is_some()) {
+    let mut registers = Registers { base, size, interrupt };
+    take_from_firmware(name, device, &mut registers);
+    let controller = match ehci::Controller::start(registers, dma, interrupt.is_some()) {
         Ok(controller) => controller,
         Err(why) => {
             println!("[{name}] the controller would not start: {why}");
@@ -400,8 +461,13 @@ fn serve<H: Host>(mut driver: Driver<H>, mut pings: Option<Handle>) -> i64 {
     let mut policy = taaj::startup_handle(devices::usb_power::BUS_HANDLE);
     let mut message = [0u8; abi::MESSAGE_MAX as usize];
     let mut handles = [0u64; abi::MESSAGE_HANDLES_MAX as usize];
+    let mut leaked = 0;
     loop {
         driver.host.interrupt_seen();
+        if driver.host.leaked() != leaked {
+            leaked = driver.host.leaked();
+            println!("[{}] {leaked} queue heads given up: the controller never said it was done with them (async advance)", driver.name);
+        }
         driver.ports();
         driver.reports();
         let mut waiting = [hid, storage, 0, 0, 0];

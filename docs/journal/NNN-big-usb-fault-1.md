@@ -41,6 +41,15 @@ From the runs below, the lies runs whose lost writes reached a commit's tree sho
 
 The newest superblock landed but blocks its commit wrote did not. The commit record's checksums (`check::record_holds`) do not hold, so the mount and fsck take the slot before it. That tree is whole and the volume is clean. The two files acked after it are gone, never wrong. In the other lies runs the lost writes were the last commit's alone, and the older slot was taken without anything to pass over. No run found a wrong byte.
 
+**A case TaajFS does not recover from (found after the review, seed 60).** The lie dropped the last two flushed commits, 442 and 443, in part:
+- Slot A (443) is newer, and its commit record holds: every block 443 wrote landed. But its root and free map are blocks 442 wrote, and those were lost, so they fail their checksums.
+- Slot B (442) has a record that does not hold.
+- `check::live_slot` therefore takes the newer slot. The file service then refuses the whole volume: "volume is damaged: block 7185 is not what was written there (its checksum does not match)".
+- Nothing was read wrong, so the damage is detected, not silent. But the reboot never reached the shell, and the run is NOT RECOVERED.
+- On a scratch copy with slot A cleared, fsck finds slot B's tree whole except one data block of one file (fa96).
+
+So a mount that falls back to the older slot when the newer one's root or free map does not read would have kept all but one file. That is a TaajFS change, in J115's commit and mount area (MaK-WSL's claim), not made here. Reproduce with `make faults64 FAULTS_RUNS=1 FAULTS_KINDS=lies SOAK_SEED=60`. The ack timing varies, so other seeds may show it too. A disk that drops acked flushes is outside what two superblock slots can promise; the point is how much a mount keeps.
+
 The honest cache never held more than 3 writes at a cut. TaajFS flushes at every commit and the file service commits each batch of requests, so little is ever unflushed. Every acked file survived.
 
 ## K76: EHCI, the USB 2.0 controller
@@ -66,7 +75,24 @@ Before this, usb drove xHCI alone. A PC from before about 2012, and QEMU's `usb-
   - Each QH has four qTD slots, and a 64-byte IN buffer for its reports. Control transfers use the toggle from each qTD (DTC=1); bulk and interrupt keep theirs in the overlay (DTC=0).
   - A bulk transfer is one qTD at a time, at most five pages. One that never ends (BULK_WAIT) is taken back: unlinked, its qTD deactivated, its overlay emptied with its toggle kept, and linked again. usbstorage then sees TimedOut and resets the stick, as on xHCI.
   - Port routing: CONFIGFLAG=1, ports powered. A reset port that came up enabled is high speed. A low-speed device (K state before the reset) or a full-speed one (not enabled after it) is handed to the companion by setting PORT_OWNER. Without companions (QEMU's `usb-ehci`) the port is said not driven.
-  - CTRLDSSEGMENT is set for 64-bit controllers, so the DMA region may sit above 4 GiB inside one 4 GiB segment.
+  - All DMA below 4 GiB: the controller refuses to start otherwise, and `bulk` refuses a buffer above it. The qTDs' upper buffer pointers are not written, so CTRLDSSEGMENT is 0.
+- **After the review** (second commit):
+  - **A no-data control request after a stalled data stage.** A request with no data stage (SET_ADDRESS, SET_CONFIGURATION, CLEAR_FEATURE, the Bulk-Only reset) still read qTD 1. A halted token left in it by an earlier stall made the request fail at once, while the controller ran it and the QH was unlinked under it. Now only the qTDs the transfer wrote are checked, and an unused one's token is zeroed.
+  - **Taking the controller from the firmware** (EHCI 1.0, 5.1), before HCRESET (`ehci::firmware`, called from usb's EHCI loop). The steps:
+    1. find USBLEGSUP among the extended capabilities from HCCPARAMS' EECP;
+    2. set the OS-owned semaphore;
+    3. wait up to a second for the BIOS-owned bit to clear, then clear it by force, as Linux does;
+    4. turn the SMI enables in USBLEGCTLSTS off and clear their status.
+
+    usb reads through its device handle and writes through a configuration window it asks the kernel for on the capability's 8 bytes. If the kernel refuses (the window would cover a PCI capability it keeps), usb says so when the BIOS owns the controller and goes on.
+
+    QEMU's controllers (usb-ehci and ICH9's) have the capability at 0x68 with no BIOS owner. In ehci64-test the kernel made the window (`[device] 00:05.0: configuration window 0x68-0x6f made, by usb`), and the hand-off ran up to "ours". The BIOS-owned paths are tested in the simulator; on real PCs they are hand-tested.
+  - **Timing:**
+    - `pause_for(n)` waits n whole ticks: one more than the count, since the tick it starts in may be about to end. So the set-address recovery is at least 10 ms, the reset recovery at least 10 ms, and the root port reset at least 50 ms.
+    - The connect is debounced for 100 ms before the first reset.
+    - An interrupt QH taken out of the frame list is reused only after two FRINDEX frame changes.
+  - **The doorbell:** ADVANCED is cleared before the doorbell is rung, so an old one does not answer for it. A QH whose doorbell goes unanswered is given up for good (`dead`), never written or reused. The control transfers move to another free QH, and usb logs how many were given up.
+  - **Bulk pieces:** a piece with more after it is whole packets (a multiple of the endpoint's packet size), so the device's short last packet cannot end the transfer early.
 - **usb's EHCI loop** (user/src/bin/usb/legacy.rs; usb.rs comes here for an EHCI controller's description). The class drivers are untouched: usbhid and usbstorage get the same `Attached` / `Report` / `Bulk` / `ClearStall` / `Reset` messages as from xHCI. A device's "slot" is its address, and its endpoint numbers are xHCI's (`host::dci`).
   - usbstorage's `Lend` is answered "never here", so it copies through usb's buffer, as on xHCI without an IOMMU.
   - Keyboards and mice are polled at least every tick, on the controller's interrupt or its timeout.
@@ -84,14 +110,16 @@ Before this, usb drove xHCI alone. A PC from before about 2012, and QEMU's `usb-
 - OHCI (other vendors' companions) is not driven either.
 - Hubs on EHCI: said not driven. Driving them needs hub class requests, and transaction translators (split transactions, the QH's hub address/port and C-mask) for full/low-speed devices behind a high-speed hub.
 - Only boot-protocol keyboards and mice, and Bulk-Only sticks. Not driven on EHCI: report-protocol HID (tablets, gamepads), serial and network adapters, radios, audio (isochronous: iTDs), and UAS.
-- The BIOS hand-off through EECP's legacy-support capability (USBLEGSUP): QEMU has no SMM owner. A real PC with BIOS USB legacy support needs it before HCRESET.
+- The firmware hand-off with a BIOS that owns the controller is tested in the simulator only (QEMU's firmware never owns it); on real PCs it is hand-tested. Where USBLEGSUP sits under a PCI capability the kernel keeps (an unknown capability, such as ICH's debug port, is taken to run to the next one), the kernel refuses the window. Then a BIOS that owns the controller keeps its SMIs, and usb only says so. A kernel rule that allows a window on a function's own EHCI legacy support capability would close this.
+- CONFIGFLAG routes every port to EHCI at the start, so a full- or low-speed device a BIOS was driving through a companion is cut off for a moment. EHCI hands such a device back to the companion once it sees its speed (PORT_OWNER). With UHCI not driven, nothing then drives it, and a BIOS-emulated keyboard on a companion stops. On such a PC, PS/2 or an xHCI port is the keyboard until UHCI is done.
 - Selective suspend, and the IOMMU's lent memory (usbstorage copies).
 - Real hardware: tested in QEMU only (usb-ehci, ICH9 EHCI).
 
 
 ## Bugs
 
-- None found in TaajFS by the new fault kinds (11 runs, below).
+- TaajFS, found by `lies` (not fixed here: J115's area): a newer slot whose own record holds but whose root and free map, written by the commit before, were lost is taken by the mount and refuses the whole volume, though the older slot is nearly whole. See K214, "What TaajFS does on the next mount". The `cache` kind (no lie) found nothing.
+- faults.py's harness: a reboot that stalled before its QMP connection made `Machine.stop` raise (`qmp_file` not set), which ended the whole faults64 run. Now it is killed instead (tools/taajmachine.py).
 - Found in this lane's own code before commit:
   - wcache: a settled write stayed in Python's file buffer, so the image looked unchanged.
   - EHCI: a high-speed device's endpoint 0 of 8 bytes was refused (USB 2.0 says 64, but QEMU and xHCI's path accept 8-64).
@@ -115,6 +143,17 @@ Before this, usb drove xHCI alone. A PC from before about 2012, and QEMU's `usb-
   The tests cover: the start; keyboard and mouse sharing the frame list; full and low speed handed to the companion, or said not driven without one; a stall and a transaction error; a stick started, written and read back (96 KiB); a stalled data step cleared, with the toggle at DATA1; a bulk transfer that never ends taken back; a short data step; buffers across pages; a hub and a tablet found and not driven. `cd devices && cargo test` (235 tests): the table's EHCI row and the class-rule mutations. `make ehci64-test` (in test64).
 - K76, run here: `make ehci64-test` passed (all three machines). `make usb64-test` passed, so xHCI is unchanged. `make quickboot64-test` passed (the shell in 1.68 s).
 - K76 mutants: 16 hand mutants of ehci.rs and host.rs, each applied alone with the EHCI tests run, then restored. 10 of 16 were caught at first. The 6 that lived each got a test or a stricter simulator rule (page alignment, the short IN, the toggle after a halt, IOC on interrupt qTDs, the halted queue_in, the recovery interval). 16 of 16 are caught now: no doorbell, page pointers unaligned, five pages from any start, a 20 ms port reset, enabled taken as full speed, a short IN not ended, the toggle kept after a cleared halt, the frame list not written, no IOC on an interrupt qTD, control data on DATA0, no CONFIGFLAG, a timed-out qTD left active, a periodic unlink of the first QH only, a halted interrupt queue not restarted, no boot protocol, no recovery interval.
+- After an independent review (the second commit): its seven points fixed, as listed under K76's What was built. Tests added for them:
+  - a no-data request after a stalled data stage;
+  - an unanswered doorbell, with an old ADVANCED set: both bulk QHs and then the control QH given up and never reused;
+  - an interrupt QH reused at once after its keyboard is let go: the simulator panics if it is walked within two frames of the last walk;
+  - pauses from every frame of a tick: the simulator's time is now frames, ten to a tick;
+  - the firmware hand-off: the BIOS lets go; it never does and is cleared by force after a second; no BIOS; no window; no capability; a capability list that loops;
+  - wcache's stop with nobody connected and with a client still there: `stop()` shuts the sockets down before closing them, because close alone does not wake `accept()`.
+
+  Not done from the review's optional point: comparing files that were on the disk before the run in `lies`.
+
+  The simulator also refuses a reset before the 100 ms debounce. 12 hand mutants of the fixes were caught, 12 of 12, after one test was added for the pause phase, and so was wcache's stop without `shutdown`. `cargo test` in usb: 178 tests; `wcache_test.py`: 14.
 - Reviewed (K76): the whole diff re-read. Checked:
   - DMA offsets against the layout's bounds (64 QHs × 128 bytes, 4 qTDs each, buffers inside the region);
   - unlink always through the doorbell before a QH is reused;
@@ -123,4 +162,5 @@ Before this, usb drove xHCI alone. A PC from before about 2012, and QEMU's `usb-
   - port bits written with the RWC bits masked, PED written 0 with PR.
 
   Found: the held-address bug above. No debug output left.
+- Boots after the review: `ehci64-test`, `usb64-test` and `quickboot64-test` passed. `make faults64 FAULTS_RUNS=4 FAULTS_KINDS=cache,lies SOAK_SEED=60`: 3 of 4. The `cache` run and two `lies` runs recovered, and seed 60 is the TaajFS case above.
 - For the user's 500 runs: `make faults64 FAULTS_RUNS=500` (all kinds) or `FAULTS_KINDS=cache,lies`. A run that is not recovered keeps its disk and logs: `build/faults64.log.R*`.

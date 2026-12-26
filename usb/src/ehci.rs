@@ -53,6 +53,98 @@ pub mod cap {
     pub const N_CC_SHIFT: u32 = 12;
     /// HCCPARAMS: 64-bit addresses (and 64-byte structures' high words).
     pub const ADDRESSES_64: u32 = 1 << 0;
+    /// HCCPARAMS bits 15:8: EECP, where in the PCI configuration space
+    /// the extended capabilities begin (0: none).
+    pub const EECP_SHIFT: u32 = 8;
+}
+
+/// The firmware's hold on the controller (EHCI 1.0, 5.1 and 2.1.7-8):
+/// the USB legacy support extended capability, in PCI configuration
+/// space at HCCPARAMS' EECP. A BIOS that offers USB keyboards to DOS
+/// owns the controller through SMIs; an operating system asks for it
+/// (the OS-owned semaphore) and waits for the BIOS to let go.
+pub mod firmware {
+    /// USBLEGSUP's capability id, and its words.
+    pub const LEGACY_SUPPORT: u8 = 1;
+    pub const BIOS_OWNED: u32 = 1 << 16;
+    pub const OS_OWNED: u32 = 1 << 24;
+    /// USBLEGCTLSTS, 4 bytes after USBLEGSUP: SMI enables in the low
+    /// half, their status (written 1 to clear) in bits 29-31.
+    pub const CONTROL: u8 = 4;
+    pub const SMI_STATUS: u32 = 0b111 << 29;
+    /// How long the BIOS has to let go (as Linux gives it): a second.
+    pub const WAIT_TICKS: u64 = 100;
+    /// Extended capabilities followed before giving up on a list that
+    /// loops.
+    pub const MOST: usize = 32;
+
+    /// A function's configuration space: read whole, written where the
+    /// driver was given a window (false: not allowed).
+    pub trait Config {
+        fn read32(&mut self, offset: u8) -> u32;
+        fn write8(&mut self, offset: u8, value: u8) -> bool;
+        fn write32(&mut self, offset: u8, value: u32) -> bool;
+    }
+
+    /// What the hand-off came to.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum HandOff {
+        /// No legacy support capability.
+        None,
+        /// The BIOS did not own it (QEMU's): the OS's semaphore set, SMIs
+        /// off.
+        Ours,
+        /// The BIOS owned it and let go within the second.
+        Taken,
+        /// The BIOS did not let go: its semaphore cleared by force, its
+        /// SMIs off (as Linux does), which works on most boards.
+        Forced,
+        /// Not written: no window on the capability. `true` if the BIOS
+        /// owns the controller (its SMIs may then fight the driver).
+        NotWritten(bool),
+    }
+
+    /// The legacy support capability's offset, if the controller has one:
+    /// the extended capabilities from `eecp`, each id in byte 0 and the
+    /// next one's offset in byte 1.
+    pub fn find(config: &mut impl Config, eecp: u8) -> Option<u8> {
+        let mut at = eecp;
+        for _ in 0..MOST {
+            if at < 0x40 {
+                return None;
+            }
+            let word = config.read32(at & !3);
+            if word as u8 == LEGACY_SUPPORT {
+                return Some(at & !3);
+            }
+            at = (word >> 8) as u8;
+        }
+        None
+    }
+
+    /// The controller taken from the firmware: before HCRESET (EHCI 1.0,
+    /// 5.1). `ticks` reads the time and `pause` waits a little.
+    pub fn take(config: &mut impl Config, eecp: u8, mut ticks: impl FnMut() -> u64, mut pause: impl FnMut()) -> HandOff {
+        let Some(at) = find(config, eecp) else { return HandOff::None };
+        let held = config.read32(at) & BIOS_OWNED != 0;
+        if !config.write8(at + 3, 1) {
+            return HandOff::NotWritten(held);
+        }
+        let deadline = ticks() + WAIT_TICKS;
+        let mut how = if held { HandOff::Taken } else { HandOff::Ours };
+        while config.read32(at) & BIOS_OWNED != 0 {
+            if ticks() >= deadline {
+                // Cleared for it, as Linux's ehci_bios_handoff does.
+                config.write8(at + 2, 0);
+                how = HandOff::Forced;
+                break;
+            }
+            pause();
+        }
+        // Its SMIs off, and any it said cleared.
+        config.write32(at + CONTROL, SMI_STATUS);
+        how
+    }
 }
 
 /// Operational registers (offsets from CAPLENGTH).
@@ -196,8 +288,8 @@ pub mod layout {
     pub const IN_BUFFERS: usize = CONTROL_DATA + PAGE;
     pub const IN_BUFFER: usize = 64;
     pub const NEEDED: usize = IN_BUFFERS + QH_COUNT * IN_BUFFER;
-    /// QH 0 is the async schedule's head, QH 1 the control transfers';
-    /// pipes are the rest.
+    /// QH 0 is the async schedule's head, QH 1 the control transfers'
+    /// (until it is given up: then another free one); pipes are the rest.
     pub const HEAD_QH: usize = 0;
     pub const CONTROL_QH: usize = 1;
     pub const FIRST_PIPE: usize = 2;
@@ -210,8 +302,6 @@ pub mod layout {
     pub const fn in_buffer(n: usize) -> usize {
         IN_BUFFERS + n * IN_BUFFER
     }
-    /// The control transfer's SETUP bytes: in its QH's IN buffer.
-    pub const SETUP: usize = in_buffer(CONTROL_QH);
     const _: () = assert!(NEEDED <= 101 * PAGE);
     const _: () = assert!(QHS % 32 == 0 && QTDS % 32 == 0 && CONTROL_DATA % PAGE == 0);
 }
@@ -238,6 +328,12 @@ pub struct Controller<B: Bus> {
     pipes: [Option<PipeState>; layout::QH_COUNT],
     /// The periodic chain's first QH's link (END: none).
     periodic_first: u32,
+    /// The QH control transfers use.
+    control_qh: usize,
+    /// QHs given up (a bit each): the doorbell went unanswered after
+    /// they were unlinked, so the controller may still hold them.
+    dead: u64,
+    pub leaked: u32,
 }
 
 /// Why a halted qTD stopped, as xHCI's completion codes (what the class
@@ -269,13 +365,25 @@ impl<B: Bus> Controller<B> {
         if dma.size() < layout::NEEDED {
             return Err("too little DMA memory");
         }
-        // Every structure is addressed by its low 32 bits, the high ones
-        // CTRLDSSEGMENT's: all the memory in one 4 GiB segment.
-        let segment = dma.physical(0) >> 32;
-        if dma.physical(layout::NEEDED - 1) >> 32 != segment || (segment != 0 && parameters & cap::ADDRESSES_64 == 0) {
-            return Err("its DMA memory is where it cannot reach");
+        // Every structure is addressed by its low 32 bits, and the qTDs'
+        // upper buffer pointers are not written: the memory, and what
+        // the transfers move, below 4 GiB (CTRLDSSEGMENT 0).
+        if dma.physical(layout::NEEDED - 1) >> 32 != 0 {
+            return Err("its DMA memory is above 4 GiB");
         }
-        let mut c = Controller { bus, dma, operational: length, version, ports, companions, pipes: [None; layout::QH_COUNT], periodic_first: qh::END };
+        let mut c = Controller {
+            bus,
+            dma,
+            operational: length,
+            version,
+            ports,
+            companions,
+            pipes: [None; layout::QH_COUNT],
+            periodic_first: qh::END,
+            control_qh: layout::CONTROL_QH,
+            dead: 0,
+            leaked: 0,
+        };
         // Stopped, then reset (EHCI 1.0, 2.3.1: HCRESET only when halted).
         let command = c.read(op::USBCMD);
         c.write(op::USBCMD, command & !op::RUN);
@@ -300,7 +408,7 @@ impl<B: Bus> Controller<B> {
         c.dma.write32(head + qh::OVERLAY + qh::ALTERNATE, qh::END);
         c.dma.write32(head + qh::OVERLAY + qh::TOKEN, qh::HALTED);
         if parameters & cap::ADDRESSES_64 != 0 {
-            c.write(op::CTRLDSSEGMENT, segment as u32);
+            c.write(op::CTRLDSSEGMENT, 0);
         }
         let (frames, async_head) = (c.dma.physical(layout::FRAME_LIST) as u32, c.dma.physical(head) as u32);
         c.write(op::PERIODICLISTBASE, frames);
@@ -407,8 +515,9 @@ impl<B: Bus> Controller<B> {
 
     /// Out of the async ring, and the controller told to drop any copy
     /// it holds (the doorbell; EHCI 1.0, 4.8.2) before the QH is used
-    /// again.
-    fn unlink_async(&mut self, n: usize) {
+    /// again. False if it never said so: the QH is then given up
+    /// (`dead`), never written again.
+    fn unlink_async(&mut self, n: usize) -> bool {
         let link = self.link_of(n);
         let mut at = layout::HEAD_QH;
         for _ in 0..layout::QH_COUNT {
@@ -418,18 +527,48 @@ impl<B: Bus> Controller<B> {
                 self.dma.write32(layout::qh(at) + qh::LINK, after);
                 break;
             }
-            let Some(index) = self.index_of(next) else { return };
+            let Some(index) = self.index_of(next) else { return true };
             if index == layout::HEAD_QH {
-                return; // not in the ring
+                return true; // not in the ring
             }
             at = index;
         }
         if self.read(op::USBSTS) & op::ASYNC_ON != 0 {
+            // A stale ADVANCED from before would answer for this ring.
+            self.write(op::USBSTS, op::ADVANCED);
             let command = self.read(op::USBCMD);
             self.write(op::USBCMD, command | op::DOORBELL);
-            self.wait(|c| c.read(op::USBSTS) & op::ADVANCED != 0);
+            let answered = self.wait(|c| c.read(op::USBSTS) & op::ADVANCED != 0);
             self.write(op::USBSTS, op::ADVANCED);
+            if !answered {
+                self.dead |= 1 << n;
+                self.leaked += 1;
+                return false;
+            }
         }
+        true
+    }
+
+    fn is_dead(&self, n: usize) -> bool {
+        self.dead & (1 << n) != 0
+    }
+
+    /// The control transfers' QH: the one in use, or - given up - another
+    /// free one from then on.
+    fn control_queue(&mut self) -> Option<usize> {
+        if self.is_dead(self.control_qh) {
+            let free = (layout::FIRST_PIPE..layout::QH_COUNT).find(|&n| self.pipes[n].is_none() && !self.is_dead(n))?;
+            self.control_qh = free;
+        }
+        Some(self.control_qh)
+    }
+
+    /// Waits until the controller has moved on two frames (FRINDEX bits
+    /// 13:3): whatever it read from the periodic schedule before is no
+    /// longer in use. At most WAIT, for a controller that stopped.
+    fn two_frames(&mut self) {
+        let first = self.read(op::FRINDEX) >> 3;
+        self.wait(|c| ((c.read(op::FRINDEX) >> 3).wrapping_sub(first) & 0x7FF) >= 2);
     }
 
     /// The QH a link names, if it is one of ours.
@@ -454,8 +593,8 @@ impl<B: Bus> Controller<B> {
         self.set_frames(link);
     }
 
-    /// Out of the periodic chain; then a frame waited for, after which
-    /// the controller is done with it.
+    /// Out of the periodic chain; then a whole frame waited for (two
+    /// frame changes), after which the controller is done with it.
     fn unlink_periodic(&mut self, n: usize) {
         let link = self.link_of(n);
         let after = self.dma.read32(layout::qh(n) + qh::LINK);
@@ -472,7 +611,7 @@ impl<B: Bus> Controller<B> {
                 at = next;
             }
         }
-        self.pause_for(1);
+        self.two_frames();
     }
 
     fn pipe(&self, pipe: Pipe) -> Option<PipeState> {
@@ -488,11 +627,10 @@ impl<B: Bus> Controller<B> {
         self.dma.read32(layout::qtd(n, k) + qh::TOKEN)
     }
 
-    /// The physical addresses a transfer may use: the DMA memory's 4 GiB
-    /// segment (CTRLDSSEGMENT), the whole transfer.
+    /// The physical addresses a transfer may use: below 4 GiB, the
+    /// whole transfer (no upper buffer pointers are written).
     fn reachable(&self, start: u64, length: usize) -> bool {
-        let segment = self.dma.physical(0) >> 32;
-        start >> 32 == segment && (start + length.max(1) as u64 - 1) >> 32 == segment
+        start.checked_add(length.max(1) as u64 - 1).is_some_and(|end| end >> 32 == 0)
     }
 }
 
@@ -522,6 +660,13 @@ impl<B: Bus> Host for Controller<B> {
         let status = self.portsc(port);
         if status & port::CONNECTED == 0 {
             return Err("nothing on the port");
+        }
+        // The connect debounced (USB 2.0, 7.1.7.3: 100 ms), then looked
+        // at again.
+        self.pause_for(10);
+        let status = self.portsc(port);
+        if status & port::CONNECTED == 0 {
+            return Err("the device went before its reset");
         }
         let release = |c: &mut Self, speed: Speed| {
             if c.companions == 0 {
@@ -557,16 +702,17 @@ impl<B: Bus> Host for Controller<B> {
         if target.speed != Speed::High {
             return Err(Failure::Code(0));
         }
-        let n = layout::CONTROL_QH;
+        let Some(n) = self.control_queue() else { return Err(Failure::Code(0)) };
         let length = usize::from(setup.length).min(layout::PAGE);
         if !setup.is_in() {
             self.dma.write_bytes(layout::CONTROL_DATA, &out[..length.min(out.len())]);
         }
-        self.dma.write_bytes(layout::SETUP, &setup.to_u64().to_le_bytes());
+        let setup_bytes = layout::in_buffer(n);
+        self.dma.write_bytes(setup_bytes, &setup.to_u64().to_le_bytes());
         let (setup_at, data_at, status_at) = (layout::qtd(n, 0), layout::qtd(n, 1), layout::qtd(n, 2));
         let status_link = self.qtd_link(n, 2);
         let data_link = self.qtd_link(n, 1);
-        let setup_physical = self.dma.physical(layout::SETUP);
+        let setup_physical = self.dma.physical(setup_bytes);
         let data_physical = self.dma.physical(layout::CONTROL_DATA);
         // The status stage goes the other way from the data (IN if none).
         let (status_pid, data_pid) = if setup.is_in() { (qh::PID_OUT, qh::PID_IN) } else { (qh::PID_IN, qh::PID_OUT) };
@@ -574,21 +720,29 @@ impl<B: Bus> Host for Controller<B> {
         self.write_qtd(status_at, qh::END, qh::token(status_pid, 0, true, true), 0);
         if length > 0 {
             self.write_qtd(data_at, status_link, qh::token(data_pid, length, true, false), data_physical);
+        } else {
+            // Not this transfer's: nothing an earlier one left in it
+            // (a halted data stage) may be read as its outcome.
+            self.dma.write32(data_at + qh::TOKEN, 0);
         }
+        // The qTDs this transfer uses: SETUP, the data stage if any, status.
+        let used: &[usize] = if length > 0 { &[0, 1, 2] } else { &[0, 2] };
         self.write_qtd(setup_at, if length > 0 { data_link } else { status_link }, qh::token(qh::PID_SETUP, 8, false, false), setup_physical);
         self.write_qh(n, target, true, false);
         let first = self.qtd_link(n, 0);
         self.arm(n, first);
         self.link_async(n);
         let finished = self.wait(|c| {
-            let any_halted = (0..3).any(|k| c.token(n, k) & qh::HALTED != 0);
+            let any_halted = used.iter().any(|&k| c.token(n, k) & qh::HALTED != 0);
             any_halted || c.token(n, 2) & qh::ACTIVE == 0
         });
-        self.unlink_async(n);
+        if !self.unlink_async(n) {
+            return Err(Failure::TimedOut);
+        }
         if !finished {
             return Err(Failure::TimedOut);
         }
-        for k in 0..3 {
+        for &k in used {
             let token = self.token(n, k);
             if token & qh::HALTED != 0 {
                 return Err(failure_of(token));
@@ -608,7 +762,8 @@ impl<B: Bus> Host for Controller<B> {
         if target.number() == 0 || target.packet == 0 || (interval.is_some() && !target.is_in()) {
             return Err("not an endpoint opened here");
         }
-        let n = (layout::FIRST_PIPE..layout::QH_COUNT).find(|&n| self.pipes[n].is_none()).ok_or("no queue head left")?;
+        let control = self.control_qh;
+        let n = (layout::FIRST_PIPE..layout::QH_COUNT).find(|&n| self.pipes[n].is_none() && !self.is_dead(n) && n != control).ok_or("no queue head left")?;
         let periodic = interval.is_some();
         self.write_qh(n, target, false, periodic);
         if periodic {
@@ -629,6 +784,7 @@ impl<B: Bus> Host for Controller<B> {
             if state.periodic {
                 self.unlink_periodic(n);
             } else {
+                // Given up if unanswered (`dead`): free, never reused.
                 self.unlink_async(n);
             }
             self.pipes[n] = None;
@@ -680,7 +836,11 @@ impl<B: Bus> Host for Controller<B> {
             return Err(Failure::Code(0));
         }
         let n = usize::from(pipe.0);
+        if self.is_dead(n) {
+            return Err(Failure::Code(0));
+        }
         let pid = if state.target.is_in() { qh::PID_IN } else { qh::PID_OUT };
+        let packet = usize::from(state.target.packet).max(1);
         let overlay = layout::qh(n) + qh::OVERLAY;
         let mut moved = 0;
         loop {
@@ -688,7 +848,12 @@ impl<B: Bus> Host for Controller<B> {
                 return Err(Failure::Code(code::STALL));
             }
             let physical = start + moved as u64;
-            let piece = (length - moved).min(qh::most(physical));
+            let mut piece = (length - moved).min(qh::most(physical));
+            // A piece with more after it: whole packets, or the device's
+            // last short one would end the transfer early.
+            if piece < length - moved && piece > packet {
+                piece -= piece % packet;
+            }
             self.write_qtd(layout::qtd(n, 0), qh::END, qh::token(pid, piece, false, true), physical);
             let first = self.qtd_link(n, 0);
             self.arm(n, first);
@@ -696,7 +861,10 @@ impl<B: Bus> Host for Controller<B> {
                 // Still the controller's: the QH out of the ring, the
                 // qTD taken back, the overlay emptied (its toggle kept),
                 // and the QH back in.
-                self.unlink_async(n);
+                if !self.unlink_async(n) {
+                    // Still perhaps the controller's: left as it is.
+                    return Err(Failure::TimedOut);
+                }
                 let token = self.token(n, 0);
                 self.dma.write32(layout::qtd(n, 0) + qh::TOKEN, token & !qh::ACTIVE);
                 let kept = self.dma.read32(overlay + qh::TOKEN) & qh::TOGGLE;
@@ -733,7 +901,8 @@ impl<B: Bus> Host for Controller<B> {
     }
 
     fn pause_for(&mut self, ticks: u64) {
-        let deadline = self.bus.ticks() + ticks;
+        // One more: the tick now may be about to end.
+        let deadline = self.bus.ticks() + ticks + 1;
         while self.bus.ticks() < deadline {
             self.bus.pause();
         }
@@ -745,5 +914,9 @@ impl<B: Bus> Host for Controller<B> {
             self.write(op::USBSTS, said);
         }
         said != 0
+    }
+
+    fn leaked(&self) -> u32 {
+        self.leaked
     }
 }
