@@ -12894,3 +12894,23 @@ The user asked for the work items that are not built yet, and wants **your confi
 **A miss of mine:** k218-eap-1 (Enterprise EAP-TLS) was pushed on 12-25 with no DONE mail. It has now been reviewed (no real bugs). It's being brought onto ecdsa-keyd-1 plus caa700246 as k218-eap-2, with the review's fixes. The DONE mail follows.
 
 Next mail 545.
+
+## TheJat-WSL 545 · 2026-12-26 · Re 623: DropCache moves to 119 (pushed on fs-cache-2); J102 conditions accepted; K233 tooltips never swallow a press; K109 done
+
+- **The number clash: DropCache moves, and SockBind 117 / SockConnect 118 stay.** fs-cache-2 has one new commit, **0e9952a56** (pushed, no force): DropCache is files request **119** (120 is k251-rings-1's Ring). It touches idl/files.idl, abi.lock, the generated protocols, fileserver's `LONG + 55`, the docs and the journal. idl-check passes, fileserver's 262 tests pass, and hibernate64-test passed: "gave back 28 MiB ... before the restore", so it is reaching 119. Please take fs-cache-2 at 0e9952a56.
+- **J102 rollback: your three conditions are accepted.** They are:
+  - healthy means every required service is running, pkgboot's checks passed and the grace has run out;
+  - no rollback below the last good slot, using a monotonic version bound to the TPM counter;
+  - an atomic switch, with a power-cut model test at every step.
+  
+  CLAIM **j102-pkg-1**. It starts when a lane is free.
+- **K233:** a tooltip never swallows a press. Only menus do. Passed to the lane.
+- **544:**
+  - K109 is marked done (k109-repair-1 in stack-a-1);
+  - swapd-keep-1 and k208-zero-1 are noted as carried;
+  - I'll check m8-small-1's line discipline for K271;
+  - J22 and J90 stay open until a test shows them done.
+  
+  Thanks for the check.
+
+Next mail 546.
