@@ -52,6 +52,11 @@ fn what_is_wrong_is_said_with_its_line() {
         ("protocol a 1\nrequest A 1\n    what", 3, "NAME: TYPE, or handle NAME"),
         ("protocol a 1\nsomething", 2, "protocol, request or reply"),
         ("# nothing", 0, "no protocol line"),
+        ("protocol a 1\nreserved 127\nrequest A 127", 3, "that byte is reserved"),
+        ("protocol a 1\nrequest A 127\nreserved 127", 3, "a request has that byte"),
+        ("protocol a 1\nreserved 9\nreserved 9", 3, "reserved twice"),
+        ("protocol a 1\nreserved 0", 2, "a reserved byte is 1 to 255"),
+        ("reserved 5", 1, "protocol NAME VERSION first"),
     ] {
         assert_eq!(parse(text).unwrap_err(), Error { line, what: String::from(what) }, "{text}");
     }
@@ -112,4 +117,21 @@ fn names_the_written_out_code_uses_are_refused() {
     // A fixed-size field's C parameter has no length: that name is free.
     assert!(parse("# A.\nprotocol p 1\n# B.\nrequest R 1\n    size: u8\n    size_length: u8\n").is_ok());
     assert!(parse("# A.\nprotocol p 1\n# B.\nrequest R 1\n    data: bytes\n").is_ok());
+}
+
+/// A byte a protocol keeps for something that is no request (unix-named-2:
+/// files' 127, whose HERE form is a listener's connection message): no
+/// request may take it, and the Rust says it - and every request's byte -
+/// for a test that nothing else the protocol's peers send is a request.
+#[test]
+fn a_reserved_byte_is_no_requests_and_is_written_out() {
+    let p = parse("# A test.\nprotocol t 1\n# Kept for the connection.\nreserved 127\nrequest A 1\nrequest B 9\n").unwrap();
+    assert_eq!(p.reserved, vec![127]);
+    let written = rust(&p);
+    assert!(written.contains("pub const RESERVED: &[u8] = &[127];"), "{written}");
+    assert!(written.contains("pub const OPS: &[u8] = &[0, 1, 9];"), "{written}");
+    assert!(page(&p).contains("127"), "the page says it");
+    // A protocol that reserves nothing is written out as before.
+    let plain = rust(&parse("protocol t 1\nrequest A 1\n").unwrap());
+    assert!(!plain.contains("RESERVED") && !plain.contains("OPS"));
 }

@@ -29,6 +29,10 @@
 //! each ending in a zero byte (as abi::arguments lays out a command line). Every protocol also has request 0,
 //! `Version` (K153): a client's version, answered with the service's.
 //!
+//! `reserved BYTE` keeps a first byte from every request (unix-named-2):
+//! for a message the protocol has that is no request. The Rust then
+//! says `RESERVED` and `OPS`, every request's byte, beside them.
+//!
 //! `signature` is a message's layout in one line, for the ABI check
 //! (K154): what was released is kept in `idl/abi.lock`, and a layout
 //! that changes without the protocol's version changing is refused.
@@ -162,6 +166,11 @@ pub struct Protocol {
     pub version: u16,
     pub doc: String,
     pub messages: Vec<Message>,
+    /// First bytes no request may have (`reserved BYTE`): kept for a
+    /// message of the protocol's that is no request (unix-named-2).
+    pub reserved: Vec<u8>,
+    /// What the protocol says of them (the comment before the first).
+    pub reserved_doc: String,
 }
 
 /// What is wrong, and on which line (from 1).
@@ -268,7 +277,7 @@ pub fn parse(text: &str) -> Result<Protocol, Error> {
         match words[..] {
             ["protocol", name, version] if protocol.is_none() && ident(name) => {
                 let version = version.parse().map_err(|_| fail("a version is a number"))?;
-                protocol = Some(Protocol { name: String::from(name), version, doc: taken, messages: vec![version_message()] });
+                protocol = Some(Protocol { name: String::from(name), version, doc: taken, messages: vec![version_message()], reserved: Vec::new(), reserved_doc: String::new() });
             }
             ["protocol", ..] => return Err(fail("protocol NAME VERSION, once, first")),
             ["request", name, op] if ident(name) => {
@@ -280,7 +289,24 @@ pub fn parse(text: &str) -> Result<Protocol, Error> {
                 if protocol.messages.iter().any(|m| m.op == Some(op) || m.name == name) {
                     return Err(fail("a second request of that byte or name"));
                 }
+                if protocol.reserved.contains(&op) {
+                    return Err(fail("that byte is reserved"));
+                }
                 protocol.messages.push(Message { name: String::from(name), op: Some(op), fields: Vec::new(), handles: Vec::new(), doc: taken });
+            }
+            ["reserved", op] => {
+                let protocol = protocol.as_mut().ok_or_else(|| fail("protocol NAME VERSION first"))?;
+                let op: u8 = op.parse().ok().filter(|&op| op != 0).ok_or_else(|| fail("a reserved byte is 1 to 255"))?;
+                if protocol.messages.iter().any(|m| m.op == Some(op)) {
+                    return Err(fail("a request has that byte"));
+                }
+                if protocol.reserved.contains(&op) {
+                    return Err(fail("reserved twice"));
+                }
+                if protocol.reserved_doc.is_empty() {
+                    protocol.reserved_doc = taken;
+                }
+                protocol.reserved.push(op);
             }
             ["reply", name] if ident(name) => {
                 let protocol = protocol.as_mut().ok_or_else(|| fail("protocol NAME VERSION first"))?;
@@ -320,6 +346,15 @@ pub fn rust(protocol: &Protocol) -> String {
     let _ = writeln!(out, "pub const VERSION: u16 = {};\n", protocol.version);
     for message in protocol.messages.iter().filter(|m| m.op.is_some()) {
         let _ = writeln!(out, "pub const OP_{}: u8 = {};", upper(&message.name), message.op.unwrap_or(0));
+    }
+    // A protocol that keeps bytes for what is no request: those, and
+    // every request's, for a test that the two never meet.
+    if !protocol.reserved.is_empty() {
+        let list = |bytes: Vec<u8>| bytes.iter().map(u8::to_string).collect::<Vec<_>>().join(", ");
+        let _ = writeln!(out, "\n/// No request's first byte. {}", protocol.reserved_doc);
+        let _ = writeln!(out, "pub const RESERVED: &[u8] = &[{}];", list(protocol.reserved.clone()));
+        let _ = writeln!(out, "/// Every request's first byte.");
+        let _ = writeln!(out, "pub const OPS: &[u8] = &[{}];", list(protocol.messages.iter().filter_map(|m| m.op).collect()));
     }
     for message in &protocol.messages {
         let life = if message.borrows() { "<'a>" } else { "" };
@@ -486,6 +521,10 @@ pub fn page(protocol: &Protocol) -> String {
         let _ = writeln!(out, "{}\n", protocol.doc);
     }
     let _ = writeln!(out, "Numbers are little-endian. A `text8` or `bytes8` is a length in one byte, then that many bytes; a `text16` a length in two bytes, then that many; a `text` or `bytes` is the rest of the message; `words` the rest too, texts each ending in a zero byte.\n");
+    if !protocol.reserved.is_empty() {
+        let bytes = protocol.reserved.iter().map(u8::to_string).collect::<Vec<_>>().join(", ");
+        let _ = writeln!(out, "Reserved, no request's first byte: {bytes}. {}\n", protocol.reserved_doc);
+    }
     for message in &protocol.messages {
         match message.op {
             Some(op) => {
