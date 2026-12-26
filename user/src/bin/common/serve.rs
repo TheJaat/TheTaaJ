@@ -76,6 +76,20 @@ const GROUP_MAX: usize = 32;
 /// The longest a file made by OPEN waits for its commit, if no request
 /// commits it first (smallfiles-3): two ticks, 10 to 20 ms.
 const DEFER_TICKS: u64 = 2;
+
+/// Blocks freed are told to the disk (DISCARD) once no request has come
+/// for this long (j115-commit-2): 50 ms. Until then they wait, so that
+/// no request pays for them, and the holes of many commits side by side
+/// go together. See `idle_discards`.
+const DISCARD_IDLE_TICKS: u64 = 5;
+/// The most discard requests one idle step sends (~100 us each under
+/// QEMU): a request that comes meanwhile waits at most for these.
+const DISCARD_STEP_RUNS: usize = 4;
+
+/// Discards told while idle so far (j115-commit-2): steps, blocks told,
+/// and the disk's DISCARD requests and nanoseconds in them - said with
+/// the file service's times.
+static IDLE_DISCARDS: [core::sync::atomic::AtomicU64; 4] = [const { core::sync::atomic::AtomicU64::new(0) }; 4];
 /// A file that, there when the service starts, keeps a file made by OPEN
 /// from being answered before its commit (smallfiles-3; on by default
 /// since block-arena-1).
@@ -1439,6 +1453,9 @@ pub fn serve_extra<'a, S: Store>(
     // Files made by OPEN and not yet committed (smallfiles-3): by when
     // they are, if no request commits them first.
     let mut deferred: Option<u64> = None;
+    // When the last request came (j115-commit-2: discards wait for
+    // DISCARD_IDLE_TICKS after it).
+    let mut quiet_since = taaj::ticks();
     // Power not found yet (fs-suspend-1): when to ask again, and how
     // many more times.
     let mut power_try = (service.power.is_none() && find_power.is_some()).then(|| (taaj::ticks() + POWER_TRY, POWER_TRIES));
@@ -1486,12 +1503,17 @@ pub fn serve_extra<'a, S: Store>(
         // (The top of the loop is counted to the request before.)
         service.times.lap(TOP);
         if service.times.on && service.times.count + 1 >= TIMES_EVERY {
+            let idle = |n: usize| IDLE_DISCARDS[n].load(core::sync::atomic::Ordering::Relaxed);
             println!(
-                "[{name}] times: {} open files, {} streams, {} watches, {} copies kept",
+                "[{name}] times: {} open files, {} streams, {} watches, {} copies kept; discards while idle: {} steps, {} blocks, {} requests, {} us",
                 service.opened.len(),
                 service.streams.len(),
                 service.watchers.len(),
-                service.maps.cache.len()
+                service.maps.cache.len(),
+                idle(0),
+                idle(1),
+                idle(2),
+                idle(3) / 1000
             );
         }
         service.times.done(name, service.store.cache_counts());
@@ -1500,9 +1522,16 @@ pub fn serve_extra<'a, S: Store>(
         // power again (fs-suspend-1), and a look at memory for the block
         // cache (j115-9).
         service.keep.arm();
-        let until = wait.into_iter().chain(deferred).chain(power_try.map(|(when, _)| when)).chain(service.keep.look_at).min();
+        // Blocks freed waiting to be told (j115-commit-2): once nothing
+        // has been asked for DISCARD_IDLE_TICKS, and no file made waits
+        // for its commit (that comes first; the step after it).
+        let idle = (deferred.is_none() && service.store.discards_waiting()).then(|| quiet_since + DISCARD_IDLE_TICKS);
+        let until = wait.into_iter().chain(deferred).chain(power_try.map(|(when, _)| when)).chain(service.keep.look_at).chain(idle).min();
         let mut from = match taaj::port_wait(port, &mut keys, until) {
-            Ok(Some(_)) => keys[0],
+            Ok(Some(_)) => {
+                quiet_since = taaj::ticks();
+                keys[0]
+            }
             Ok(None) => {
                 // No request in time to carry the files made: committed
                 // now, on their own - when their time came, or when a
@@ -1530,6 +1559,9 @@ pub fn serve_extra<'a, S: Store>(
                 scrub_step(&mut service);
                 trim_step(&mut service);
                 reseal_step(&mut service);
+                if idle.is_some_and(|when| taaj::ticks() >= when) {
+                    idle_discards(&mut service);
+                }
                 continue;
             }
             Err(error) => {
@@ -2399,6 +2431,32 @@ fn reseal_step<S: Store>(service: &mut Service<S>) {
             println!("[{}] user {user}'s home: sealing it with their key stopped: {}; again at their next log-in", service.name, status.describe())
         }
     }
+}
+
+/// One step of the discards that wait (j115-commit-2): up to
+/// DISCARD_STEP_RUNS requests. The loop's wait comes back at once while
+/// more wait (the time to wait for is past), so a request that comes
+/// meanwhile is served between two steps.
+fn idle_discards<S: Store>(service: &mut Service<S>) {
+    use core::sync::atomic::Ordering::Relaxed;
+    let before = taaj::disk::waits()[taaj::disk::Wait::DISCARD];
+    let told = service.store.discard_step(DISCARD_STEP_RUNS);
+    let after = taaj::disk::waits()[taaj::disk::Wait::DISCARD];
+    IDLE_DISCARDS[0].fetch_add(1, Relaxed);
+    IDLE_DISCARDS[1].fetch_add(u64::from(told), Relaxed);
+    IDLE_DISCARDS[2].fetch_add(after.1 - before.1, Relaxed);
+    IDLE_DISCARDS[3].fetch_add(after.0 - before.0, Relaxed);
+    // Not the next request's waits (`Times::done` counts from here).
+    service.times.waited = without_idle(service.times.waited, before, after);
+}
+
+/// `waited` (the times' last snapshot of the disk's waits) with the
+/// discards' wait of an idle step taken out: from `before` to `after`.
+fn without_idle(mut waited: [(u64, u64); taaj::disk::WAIT_KINDS], before: (u64, u64), after: (u64, u64)) -> [(u64, u64); taaj::disk::WAIT_KINDS] {
+    let kind = taaj::disk::Wait::DISCARD;
+    waited[kind].0 += after.0 - before.0;
+    waited[kind].1 += after.1 - before.1;
+    waited
 }
 
 /// One step of the trim under way, if there is one; its answer sent when

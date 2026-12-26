@@ -242,6 +242,11 @@ pub mod io {
     pub const DEALLOCATE: u32 = 1 << 2;
     pub const WRITE: u8 = 0x01;
     pub const READ: u8 = 0x02;
+    /// A Write's CDW12 bit 30, Force Unit Access (j115-commit-2): the
+    /// command completes only once its data is on the medium, not in a
+    /// volatile write cache. Every controller takes it on Write (NVMe
+    /// 1.4, 6.15); one with no volatile cache has nothing to do for it.
+    pub const FUA: u32 = 1 << 30;
 }
 
 /// Where everything lives in the driver's DMA memory: a page each, then
@@ -1458,12 +1463,29 @@ impl<B: Bus> Disk<B> {
         self.begin_at(slot, write, sector, count, first)
     }
 
+    /// `begin` of a write with Force Unit Access (j115-commit-2): `poll`
+    /// says it is done only once it is on the medium.
+    pub fn begin_fua(&mut self, slot: usize, sector: u64, count: u32) -> Result<(), Failure> {
+        let first = self.dma.physical(self.slot_at(slot));
+        self.begin_command(slot, true, true, sector, count, first)
+    }
+
+    /// `begin_at` of a write with Force Unit Access.
+    pub fn begin_fua_at(&mut self, slot: usize, sector: u64, count: u32, data: u64) -> Result<(), Failure> {
+        self.begin_command(slot, true, true, sector, count, data)
+    }
+
     /// As `begin`, but the data at `data` in the controller's addresses:
     /// a client's memory mapped for it through the IOMMU (K80), one
     /// unbroken run, page-aligned. The slot's part of the PRP list is
     /// written for it - and written back to the slot's own pages by the
     /// next `begin` - so commands in other slots are not touched.
     pub fn begin_at(&mut self, slot: usize, write: bool, sector: u64, count: u32, data: u64) -> Result<(), Failure> {
+        self.begin_command(slot, write, false, sector, count, data)
+    }
+
+    /// `begin_at`'s work; `fua` sets a write's Force Unit Access.
+    fn begin_command(&mut self, slot: usize, write: bool, fua: bool, sector: u64, count: u32, data: u64) -> Result<(), Failure> {
         assert!(slot < self.depth && self.flight[slot].is_none(), "slot {slot} is not free");
         assert!(count >= 1 && self.one_command(sector, count), "not one command: {count} at {sector}");
         self.awake()?;
@@ -1473,7 +1495,7 @@ impl<B: Bus> Disk<B> {
         let bytes = blocks as usize * self.namespace.block_size as usize;
         let list = self.list_for(at, data, bytes);
         let prps = prps(data, list, bytes);
-        let own = [lba as u32, (lba >> 32) as u32, blocks - 1, 0, 0, 0];
+        let own = [lba as u32, (lba >> 32) as u32, (blocks - 1) | if write && fua { io::FUA } else { 0 }, 0, 0, 0];
         let id = self.next_id;
         self.next_id = self.next_id.wrapping_add(1);
         let entry = command(if write { io::WRITE } else { io::READ }, id, self.namespace.id, prps.0, prps.1, own);
@@ -1608,6 +1630,16 @@ impl<B: Bus> Disk<B> {
     /// `transfer`, with slot `slot`'s data (K10). Other slots' commands
     /// may be in flight meanwhile: their answers are kept (`run`).
     pub fn transfer_in(&mut self, slot: usize, write: bool, sector: u64, count: u32) -> Result<(), Failure> {
+        self.transfer_with(slot, write, false, sector, count)
+    }
+
+    /// `transfer_in` of a write with Force Unit Access (j115-commit-2):
+    /// each of its commands is (a block read around it is not a write).
+    pub fn transfer_fua_in(&mut self, slot: usize, sector: u64, count: u32) -> Result<(), Failure> {
+        self.transfer_with(slot, true, true, sector, count)
+    }
+
+    fn transfer_with(&mut self, slot: usize, write: bool, fua: bool, sector: u64, count: u32) -> Result<(), Failure> {
         assert!(count >= 1 && count <= self.sectors_max(), "a transfer of {count} sectors");
         assert!(slot < self.depth, "slot {slot} of {}", self.depth);
         let data_at = self.slot_at(slot);
@@ -1629,19 +1661,19 @@ impl<B: Bus> Disk<B> {
             unsafe { core::ptr::copy(data, data.add(head), length) };
             let scratch = self.scratch;
             if head != 0 {
-                self.blocks(false, first, 1, scratch)?;
+                self.blocks(false, false, first, 1, scratch)?;
                 // SAFETY: `scratch` holds a block, and `head` is less.
                 unsafe { core::ptr::copy_nonoverlapping(self.dma.base.add(scratch), data, head) };
             }
             if tail != whole {
-                self.blocks(false, last, 1, scratch)?;
+                self.blocks(false, false, last, 1, scratch)?;
                 let at = tail - (blocks as usize - 1) * block; // in the last block
                 // SAFETY: `at..block` of `scratch`, to `tail..whole` of
                 // the data: both inside, and apart.
                 unsafe { core::ptr::copy_nonoverlapping(self.dma.base.add(scratch + at), data.add(tail), whole - tail) };
             }
         }
-        self.blocks(write, first, blocks, data_at)?;
+        self.blocks(write, fua, first, blocks, data_at)?;
         if !write && head != 0 {
             // SAFETY: as above.
             let data = unsafe { self.dma.base.add(data_at) };
@@ -1654,7 +1686,7 @@ impl<B: Bus> Disk<B> {
     /// `count` blocks from `lba` on, between the disk and the DMA
     /// memory at `offset` (the data, or `scratch`), in commands of at
     /// most `blocks_per_command`.
-    fn blocks(&mut self, write: bool, lba: u64, count: u32, offset: usize) -> Result<(), Failure> {
+    fn blocks(&mut self, write: bool, fua: bool, lba: u64, count: u32, offset: usize) -> Result<(), Failure> {
         let block = self.namespace.block_size as usize;
         let mut done = 0;
         while done < count {
@@ -1668,7 +1700,7 @@ impl<B: Bus> Disk<B> {
             let list = self.list_for(at, first, n as usize * block);
             let prps = prps(first, list, n as usize * block);
             let start = lba + u64::from(done);
-            let own = [start as u32, (start >> 32) as u32, n - 1, 0, 0, 0];
+            let own = [start as u32, (start >> 32) as u32, (n - 1) | if write && fua { io::FUA } else { 0 }, 0, 0, 0];
             let opcode = if write { io::WRITE } else { io::READ };
             let mut pair = self.io[0];
             let result = self.run(&mut pair, opcode, self.namespace.id, prps, own);

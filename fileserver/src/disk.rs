@@ -230,6 +230,12 @@ impl<D: BlockDevice> DiskStore<D> {
         self.volume.set_discard(on);
     }
 
+    /// Whether the blocks freed are told only when the service is idle
+    /// (`Store::discard_step`, j115-commit-2), not by each commit.
+    pub fn set_discard_later(&mut self, on: bool) {
+        self.volume.set_discard_later(on);
+    }
+
     /// No change is tried while `resting` says so (disk-gone-1): each is
     /// refused with DiskError, as the disk just did with one, and what is
     /// on the disk is still read. Each failed commit ends the service -
@@ -865,6 +871,18 @@ impl<D: BlockDevice> Store for DiskStore<D> {
         }
         self.trim = Some(self.changed()?.wipe_start().map_err(status)?);
         Ok(())
+    }
+
+    /// Not while changes are refused (`rest_while`), as `owed_wipe`.
+    fn discards_waiting(&self) -> bool {
+        self.volume.discards_waiting() && !self.resting.is_some_and(|resting| resting())
+    }
+
+    fn discard_step(&mut self, runs: usize) -> u32 {
+        match self.changed() {
+            Ok(volume) => volume.discard_waiting(runs),
+            Err(_) => 0,
+        }
     }
 
     /// Not while changes are refused (`rest_while`): the service would

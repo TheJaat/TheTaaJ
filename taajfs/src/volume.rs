@@ -79,6 +79,13 @@ type Ptr = (u32, u32);
 /// batches, in fewer requests, the runs merged.
 pub const DISCARD_BATCH: usize = 256;
 
+/// With discards told when the volume is idle (`set_discard_later`,
+/// j115-commit-2): the most blocks that wait. Past it, a commit tells the
+/// lowest runs itself, until no more wait - so a volume that is never
+/// idle keeps no more than this (64 MiB of blocks; the set, a few hundred
+/// KiB at most).
+pub const DISCARD_WAITING_MOST: usize = 16384;
+
 /// The most blocks `read_at` asks the device for at once: 256 KiB.
 const READ_RUN_MAX: usize = 64;
 
@@ -1131,6 +1138,12 @@ pub struct Volume<D: BlockDevice> {
     /// together once there are `discard_batch` (see `commit_as`).
     waiting: BTreeSet<u32>,
     discard_batch: usize,
+    /// Whether what waits is told only when the owner asks
+    /// (`discard_waiting`, j115-commit-2) - the file service, when no
+    /// request has come for a while - not by commits.
+    discard_later: bool,
+    /// DISCARD_WAITING_MOST (smaller in a test).
+    discard_most: usize,
     /// The quotas (version 18, J117) as the tree read as has them: each
     /// owner's limits and use. None: the volume keeps none.
     quotas: Option<BTreeMap<u32, Quota>>,
@@ -1456,6 +1469,8 @@ impl<D: BlockDevice> Volume<D> {
             freed: Vec::new(),
             waiting: BTreeSet::new(),
             discard_batch: DISCARD_BATCH,
+            discard_later: false,
+            discard_most: DISCARD_WAITING_MOST,
             quotas: None,
             over_quota_allowed: false,
             compression: false,
@@ -4229,7 +4244,14 @@ impl<D: BlockDevice> Volume<D> {
             let freed = self.used.freed_since(&before);
             let told = core::mem::replace(&mut self.freed, freed);
             self.waiting.extend(told);
-            if self.waiting.len() >= self.discard_batch {
+            if self.discard_later {
+                // Told when idle; only past the most, here (see
+                // DISCARD_WAITING_MOST). Each call takes at least one
+                // block out of `waiting`, so this ends.
+                while self.waiting.len() > self.discard_most {
+                    self.discard_waiting(1);
+                }
+            } else if self.waiting.len() >= self.discard_batch {
                 let waiting = core::mem::take(&mut self.waiting);
                 let fallback: BTreeSet<u32> = self.freed.iter().copied().collect();
                 self.discard_free(waiting.into_iter().filter(|n| !fallback.contains(n)));
@@ -4243,6 +4265,72 @@ impl<D: BlockDevice> Volume<D> {
     /// first commit they may be.
     pub fn set_discard_batch(&mut self, blocks: usize) {
         self.discard_batch = blocks.max(1);
+    }
+
+    /// Whether the blocks that wait are told only by `discard_waiting`
+    /// (j115-commit-2), and by a commit only past DISCARD_WAITING_MOST -
+    /// for an owner that calls it when idle. A small file made or
+    /// removed on TheTaaJ paid about one DISCARD request in its commit,
+    /// 90-120 us of ~500 (journal j115-files-1): the holes a commit
+    /// leaves are single blocks, a request each. Told later, while
+    /// nothing is asked, they cost no request its time, and the holes of
+    /// many commits side by side go as one run.
+    pub fn set_discard_later(&mut self, on: bool) {
+        self.discard_later = on;
+    }
+
+    /// Whether blocks wait to be told (`discard_waiting`).
+    pub fn discards_waiting(&self) -> bool {
+        self.discarding && !self.waiting.is_empty()
+    }
+
+    /// Up to `runs` runs of the blocks that wait told to the device, the
+    /// lowest first; how many blocks were told. Called while the volume
+    /// is idle (j115-commit-2), or by a commit past DISCARD_WAITING_MOST.
+    ///
+    /// Why it is safe at any time between commits (the same rule as
+    /// `commit_as`'s): a block waits only once a commit after the one
+    /// that freed it is on the medium (`commit_as` moves the last
+    /// commit's frees here only at the next commit, and every commit
+    /// flushes its superblock before it returns). The two slots then name
+    /// that later commit's tree and the one before it, and neither
+    /// reaches the block - unless it was given out again since, and then
+    /// it is used now, or freed again by the last commit (`freed`, the
+    /// tree before still has it): both are left out here, as `commit_as`
+    /// leaves them out. A committed tree's block is marked free only by
+    /// the commit that drops it (`update_free_map`); one a change not yet
+    /// committed gave out and dropped again is in no committed tree.
+    /// Nothing is told while changes are held: what they wrote is not yet
+    /// on the medium. A commit that fails forgets what waits
+    /// (`commit_now`): its superblock may have landed, its tree using
+    /// blocks that waited - they are not told then (a whole-volume trim,
+    /// `trim`, tells what is free later).
+    pub fn discard_waiting(&mut self, runs: usize) -> u32 {
+        if !self.discarding || self.holding || self.pending.is_some() {
+            return 0;
+        }
+        let fallback: BTreeSet<u32> = self.freed.iter().copied().collect();
+        let mut told = 0;
+        for _ in 0..runs {
+            let mut run: Option<(u32, u32)> = None;
+            while let Some(&n) = self.waiting.first() {
+                let may = n >= FIRST_DATA && self.used.get(n as usize) == Some(false) && !fallback.contains(&n);
+                match run {
+                    // Not to be told: dropped (a block freed again is
+                    // in `freed`, and waits again from the next commit).
+                    None if !may => {}
+                    None => run = Some((n, 1)),
+                    Some((first, count)) if may && first + count == n => run = Some((first, count + 1)),
+                    Some(_) => break,
+                }
+                self.waiting.pop_first();
+            }
+            let Some((first, count)) = run else { break };
+            if self.device.discard(first, count).is_ok() {
+                told += count;
+            }
+        }
+        told
     }
 
     /// Writes zeroes over the blocks of `blocks` that are free (a wipe's
@@ -4564,6 +4652,14 @@ impl<D: BlockDevice> Volume<D> {
         let result = self.commit_unforgetting(new_root, version);
         // The next commit's blocks in a stretch of their own (J115).
         self.meta_run = None;
+        // A commit that failed may have put its superblock on the disk
+        // all the same (a flush that failed after the write landed), and
+        // its tree may use blocks that wait: none of them is told
+        // (j115-commit-2: told while idle, `discard_waiting` would send
+        // them before any commit has gone over that slot again).
+        if result.is_err() {
+            self.waiting.clear();
+        }
         result
     }
 
@@ -10198,6 +10294,122 @@ mod tests {
             }
             assert!(cuts > 10, "only {cuts} cut points were tried");
         }
+    }
+
+    /// A disk with a write cache and Force Unit Access (j115-commit-2):
+    /// `write_runs_durable` as the file service's disk (`Region` in
+    /// user/src/disk.rs) does it - with nothing written since the last
+    /// flush, each block a FUA write and no flush; else the writes, then
+    /// a flush. A FUA write is a request of its own, may or may not have
+    /// landed if the power goes before the call returns (it waits in the
+    /// cache, where `lose_power` decides), and is on the medium once the
+    /// call returns - it alone: the other writes cached stay cached.
+    struct FuaDisk {
+        inner: CachingDisk,
+        unflushed: bool,
+        /// Durable writes done by FUA alone, and with a flush.
+        by_fua: usize,
+        by_flush: usize,
+        /// A test of the test: FUA even with writes not yet flushed - the
+        /// rule broken, which must lose a change that returned Ok.
+        ignore_unflushed: bool,
+    }
+
+    impl BlockDevice for FuaDisk {
+        fn read_block(&mut self, number: u32, buffer: &mut Block) -> core::result::Result<(), DeviceError> {
+            self.inner.read_block(number, buffer)
+        }
+        fn write_block(&mut self, number: u32, buffer: &Block) -> core::result::Result<(), DeviceError> {
+            self.unflushed = true;
+            self.inner.write_block(number, buffer)
+        }
+        fn flush(&mut self) -> core::result::Result<(), DeviceError> {
+            self.inner.flush()?;
+            self.unflushed = false;
+            Ok(())
+        }
+        fn write_runs_durable(&mut self, runs: &[(u32, &[u8])]) -> core::result::Result<(), DeviceError> {
+            if self.unflushed && !self.ignore_unflushed {
+                self.by_flush += 1;
+                self.write_runs(runs)?;
+                return self.flush();
+            }
+            let mut sent = Vec::new();
+            for &(first, bytes) in runs {
+                for (n, part) in bytes.chunks_exact(BLOCK_SIZE).enumerate() {
+                    let block: Block = part.try_into().unwrap();
+                    // In flight: landed or not, if the power goes now.
+                    self.inner.write_block(first + n as u32, &block)?;
+                    sent.push((first + n as u32, block));
+                }
+            }
+            // All answered: these on the medium, and only these.
+            for (number, block) in sent {
+                self.inner.blocks[number as usize] = block;
+                if let Some(at) = self.inner.cached.iter().rposition(|&(n, _)| n == number) {
+                    self.inner.cached.remove(at);
+                }
+            }
+            self.by_fua += 1;
+            Ok(())
+        }
+    }
+
+    fn fua_cuts(ignore_unflushed: bool) -> (usize, usize) {
+        use crate::cache::Cache;
+        let mut base = MemDevice::new(TOTAL);
+        format(&mut base, TOTAL).unwrap();
+        let mut v = Volume::mount(base).unwrap();
+        v.allow_checksums().unwrap();
+        v.put("old", b"before").unwrap();
+        let base = v.into_device();
+        let new_data = pattern(20 * BLOCK_SIZE + 7, 9);
+        let (mut by_fua, mut by_flush) = (0, 0);
+        for only_superblocks in [true, false] {
+            let mut cuts = 0;
+            for requests_allowed in 0.. {
+                let device = FuaDisk { inner: CachingDisk::new(base.blocks.clone(), Some(requests_allowed)), unflushed: false, by_fua: 0, by_flush: 0, ignore_unflushed };
+                // A small cache: the big file's blocks are written to
+                // make room before the commit, unflushed - and the small
+                // file's commit after it has nothing else to write.
+                let mut v = Volume::mount(Cache::new(device, 8)).unwrap();
+                let finished = v.put("old", &new_data).is_ok() && v.put("new", b"also").is_ok() && v.put("third", b"3").is_ok();
+                let disk = v.into_device().into_device();
+                by_fua += disk.by_fua;
+                by_flush += disk.by_flush;
+                let mut device = disk.inner;
+                device.lose_power(|n| only_superblocks && (n == SUPER_A || n == SUPER_B));
+                let mut v = Volume::mount(device).expect("volume must always mount");
+                let old = contents(&mut v, "old");
+                if finished {
+                    assert_eq!((old, contents(&mut v, "new"), contents(&mut v, "third")), (new_data.clone(), b"also".to_vec(), b"3".to_vec()), "changes that returned Ok were lost");
+                    break;
+                }
+                assert!(old == b"before" || old == new_data, "after {requests_allowed} requests: neither state");
+                cuts += 1;
+            }
+            assert!(cuts > 10, "only {cuts} cut points were tried");
+        }
+        (by_fua, by_flush)
+    }
+
+    /// j115-commit-2: a commit's blocks and superblock written with Force
+    /// Unit Access and no flush, where nothing else waits unflushed - the
+    /// power cut at every request, and the worst let happen to the cache:
+    /// old state or new, and a change that returned Ok there.
+    #[test]
+    fn commits_written_with_fua_still_leave_old_or_new_state() {
+        let (by_fua, by_flush) = fua_cuts(false);
+        assert!(by_fua > 10, "only {by_fua} durable writes by FUA alone");
+        assert!(by_flush > 10, "only {by_flush} with writes unflushed before them");
+    }
+
+    /// The test of the test: FUA with earlier writes not flushed loses a
+    /// change that returned Ok, and the test above sees it.
+    #[test]
+    fn fua_with_writes_not_yet_flushed_is_caught() {
+        let caught = std::panic::catch_unwind(|| fua_cuts(true)).is_err();
+        assert!(caught, "the rule broken, and no cut found a change lost");
     }
 
     /// The names in a directory, sorted, directories marked with a "/".
@@ -17210,6 +17422,204 @@ mod tests {
         assert!(batched_quiet >= 20, "batched, the first request after {batched_quiet} removes");
         assert!(each_told.len() > 240, "{} free blocks told", each_told.len());
         assert_eq!(batched_told, each_told, "the same free blocks told in the end");
+    }
+
+    // ---- discards told while idle (j115-commit-2) ------------------------------
+
+    #[test]
+    fn discards_told_while_idle_never_reach_a_tree_either_slot_names() {
+        // The same random changes as the batches' test, through the block
+        // cache, with what waits told at random points between them, a
+        // few runs at a time - as the file service does when no request
+        // comes. `Watched` checks every discard against both slots'
+        // trees and maps on the disk, and that nothing waits unflushed.
+        for seed in [99u64, 7, 12345] {
+            let mut device = watched(4096);
+            format(&mut device, 4096).unwrap();
+            let mut v = Volume::mount(crate::Cache::new(device, 64)).unwrap();
+            v.allow_checksums().unwrap();
+            v.set_discard(true);
+            v.set_discard_later(true);
+            let mut x = seed;
+            let mut next = |n: u64| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                x % n
+            };
+            let mut told = 0;
+            for step in 0..200 {
+                let name = format!("f{}", next(12));
+                match next(8) {
+                    0 => {
+                        let _ = v.delete(&name);
+                    }
+                    1 => {
+                        let _ = v.truncate(&name, next(20) * BLOCK_SIZE as u64);
+                    }
+                    2 if step % 30 == 2 => {
+                        let _ = v.snapshot(&format!("s{step}"));
+                    }
+                    3 if step % 40 == 3 => {
+                        if let Some(old) = v.snapshots().unwrap().first().cloned() {
+                            v.delete_snapshot(&old).unwrap();
+                        }
+                    }
+                    5 => {
+                        v.hold();
+                        let _ = v.put(&name, &bytes(next(9) as usize * BLOCK_SIZE, step as u8));
+                        // Held: nothing is told, whatever is asked.
+                        assert_eq!(v.discard_waiting(usize::MAX), 0, "told while changes are held");
+                        let _ = v.delete(&format!("f{}", next(12)));
+                        v.commit_held().unwrap();
+                    }
+                    _ => {
+                        let at = next(6) * BLOCK_SIZE as u64;
+                        let _ = v.put(&name, b"");
+                        v.write_at(&name, at, &bytes(1 + next(10) as usize * BLOCK_SIZE, step as u8)).unwrap();
+                    }
+                }
+                if next(3) == 0 {
+                    told += v.discard_waiting(1 + next(4) as usize);
+                }
+            }
+            told += v.discard_waiting(usize::MAX);
+            assert!(!v.discards_waiting(), "seed {seed}: all told");
+            assert!(told > 100, "seed {seed}: only {told} blocks told while idle");
+            assert_eq!(u64::from(told), v.device.device().discarded, "seed {seed}: only idle steps told blocks");
+            let cache = v.into_device();
+            let mut device = cache.into_device();
+            let report = crate::check::check(&mut device.inner).unwrap();
+            assert!(report.is_clean(), "seed {seed}: {:?}", report.problems);
+        }
+    }
+
+    #[test]
+    fn idle_discards_wait_for_the_owner_then_go_in_fewer_requests() {
+        // The removes of the batches' test, each its own commit: with
+        // discards told later, no commit sends one; told when asked, the
+        // same free blocks go - in fewer requests than one a commit, as
+        // the holes of commits side by side are one run.
+        let run = |later: bool| {
+            let mut device = watched(4096);
+            format(&mut device, 4096).unwrap();
+            let mut v = Volume::mount(device).unwrap();
+            v.allow_checksums().unwrap();
+            v.set_discard(true);
+            v.set_discard_batch(1);
+            v.set_discard_later(later);
+            for n in 0..120 {
+                v.put(&format!("f{n}"), &bytes(2 * BLOCK_SIZE, n as u8)).unwrap();
+                v.put(&format!("g{n}"), b"").unwrap();
+            }
+            let start = v.device.requests;
+            for n in 0..120 {
+                v.delete(&format!("f{n}")).unwrap();
+                v.delete(&format!("g{n}")).unwrap();
+            }
+            let by_commits = v.device.requests - start;
+            v.put("y", b"y").unwrap();
+            v.put("z", b"z").unwrap();
+            if later {
+                assert!(v.discards_waiting());
+                v.discard_waiting(usize::MAX);
+            }
+            let requests = v.device.requests - start;
+            let free = |v: &Volume<Watched>, n: u32| v.used.get(n as usize) == Some(false);
+            let told: Vec<u32> = (FIRST_DATA..4096).filter(|&n| free(&v, n) && discarded(&v.device.inner, n)).collect();
+            let mut device = v.into_device();
+            let report = crate::check::check(&mut device.inner).unwrap();
+            assert!(report.is_clean(), "{:?}", report.problems);
+            (by_commits, requests, told)
+        };
+        let (each_by_commits, each, each_told) = run(false);
+        let (later_by_commits, later, later_told) = run(true);
+        assert!(each_by_commits >= 200, "{each_by_commits} requests by commits, one a commit");
+        assert_eq!(later_by_commits, 0, "told later: no commit sends a discard");
+        assert!(later * 4 <= each, "{later} requests told later, {each} one a commit");
+        assert_eq!(later_told, each_told, "the same free blocks told in the end");
+    }
+
+    #[test]
+    fn past_the_most_a_commit_tells_what_waits_itself() {
+        let mut device = watched(4096);
+        format(&mut device, 4096).unwrap();
+        let mut v = Volume::mount(device).unwrap();
+        v.allow_checksums().unwrap();
+        v.set_discard(true);
+        v.set_discard_later(true);
+        // The most, made small for the test.
+        v.discard_most = 100;
+        for n in 0..40 {
+            v.put(&format!("f{n}"), &bytes(30 * BLOCK_SIZE, n as u8)).unwrap();
+        }
+        let before = v.device.requests;
+        for n in 0..40 {
+            v.delete(&format!("f{n}")).unwrap();
+            assert!(v.waiting.len() <= 100, "{} wait after a commit", v.waiting.len());
+        }
+        v.put("y", b"y").unwrap();
+        assert!(v.waiting.len() <= 100);
+        assert!(v.device.requests > before, "the commits told nothing");
+        assert!(v.device.discarded > 800, "only {} told", v.device.discarded);
+        let mut device = v.into_device();
+        let report = crate::check::check(&mut device.inner).unwrap();
+        assert!(report.is_clean(), "{:?}", report.problems);
+    }
+
+    #[test]
+    fn a_commit_that_fails_forgets_the_blocks_that_wait() {
+        let mut v = checked();
+        v.set_discard(true);
+        v.set_discard_later(true);
+        for n in 0..6 {
+            v.put(&format!("f{n}"), &bytes(4 * BLOCK_SIZE, n as u8)).unwrap();
+        }
+        for n in 0..6 {
+            v.delete(&format!("f{n}")).unwrap();
+        }
+        assert!(v.discards_waiting());
+        // The disk fails in the next commit: its superblock may be there
+        // or not, and its tree may use blocks that waited.
+        // (The file's 20 blocks are written first, then the commit's.)
+        v.device.writes_left = Some(22);
+        assert!(v.put("big", &bytes(20 * BLOCK_SIZE, 9)).is_err());
+        assert!(!v.discards_waiting(), "blocks still wait after a commit that failed");
+        assert_eq!(v.discard_waiting(usize::MAX), 0);
+    }
+
+    #[test]
+    fn a_power_cut_with_discards_told_while_idle_leaves_old_or_new() {
+        let mut v = checked();
+        v.put("keep", &bytes(3 * BLOCK_SIZE, 1)).unwrap();
+        for n in 0..4 {
+            v.put(&format!("a{n}"), &bytes(5 * BLOCK_SIZE, 2 + n as u8)).unwrap();
+        }
+        let base = v.into_device();
+        for writes_allowed in 0.. {
+            let device = MemDevice { blocks: base.blocks.clone(), writes_left: Some(writes_allowed) };
+            let mut v = Volume::mount(device).unwrap();
+            v.set_discard(true);
+            v.set_discard_later(true);
+            let mut done = true;
+            for n in 0..4 {
+                done = done && v.delete(&format!("a{n}")).is_ok() && v.put(&format!("b{n}"), &bytes(2 * BLOCK_SIZE, 7)).is_ok();
+                v.discard_waiting(2);
+            }
+            done = done && v.put("c", b"c").is_ok();
+            v.discard_waiting(usize::MAX);
+            let mut device = v.into_device();
+            device.writes_left = None;
+            let report = check(&mut device).unwrap();
+            assert!(report.is_clean(), "after {writes_allowed} writes: {:?}", report.problems);
+            let mut v = Volume::mount(device).unwrap();
+            assert_eq!(read(&mut v, "keep"), bytes(3 * BLOCK_SIZE, 1), "after {writes_allowed} writes");
+            if done {
+                assert_eq!(read(&mut v, "c"), b"c");
+                break;
+            }
+            assert!(writes_allowed < 10_000, "never done");
+        }
     }
 
     // ---- the whole-volume trim in steps (fstools-1) -------------------------

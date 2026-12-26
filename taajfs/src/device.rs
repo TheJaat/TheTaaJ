@@ -160,6 +160,19 @@ pub trait BlockDevice {
         Ok(())
     }
 
+    /// The runs written as `write_runs` does, and - once this returns
+    /// Ok - they and every write before them on the medium: what
+    /// `write_runs` then `flush` give, the default. A device may do better
+    /// (j115-commit-2): a disk with Force Unit Access writes the runs so,
+    /// and needs no FLUSH if nothing else was written since the last.
+    /// The order a file system needs is kept as with `flush`: nothing of
+    /// these runs is known to be on the medium before this returns, and
+    /// all of it is after.
+    fn write_runs_durable(&mut self, runs: &[(u32, &[u8])]) -> Result<(), DeviceError> {
+        self.write_runs(runs)?;
+        self.flush()
+    }
+
     /// Blocks `first` to `first + count - 1` hold nothing anyone will
     /// read again (J117): an SSD may forget them (TRIM, NVMe's
     /// deallocate), an image file may give their space back. After it,

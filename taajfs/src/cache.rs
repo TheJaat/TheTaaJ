@@ -615,9 +615,17 @@ impl<D: BlockDevice> Cache<D> {
     /// blocks, all at once as the device can. On an error, what was held
     /// is forgotten (see the rules above).
     fn write_back(&mut self) -> Result<(), DeviceError> {
+        self.write_back_as(false)
+    }
+
+    /// `write_back`, and with `durable` the device's flush with it: what
+    /// was held and every write before it on the medium when this returns
+    /// (`write_runs_durable`, j115-commit-2 - one request where a disk
+    /// with Force Unit Access can, else the writes and then a flush).
+    fn write_back_as(&mut self, durable: bool) -> Result<(), DeviceError> {
         let held: alloc::vec::Vec<u32> = self.held.iter().copied().collect();
         if held.is_empty() {
-            return Ok(());
+            return if durable { self.device.flush() } else { Ok(()) };
         }
         // Runs, each one buffer: the blocks are in order (a BTreeMap's).
         let size = core::mem::size_of::<Block>();
@@ -630,7 +638,8 @@ impl<D: BlockDevice> Cache<D> {
             }
         }
         let views: alloc::vec::Vec<(u32, &[u8])> = runs.iter().map(|(first, bytes)| (*first, &bytes[..])).collect();
-        match self.device.write_runs(&views) {
+        let written = if durable { self.device.write_runs_durable(&views) } else { self.device.write_runs(&views) };
+        match written {
             Ok(()) => {
                 for number in held {
                     if let Some(entry) = self.blocks.get_mut(&number) {
@@ -778,10 +787,10 @@ impl<D: BlockDevice> BlockDevice for Cache<D> {
         Ok(())
     }
 
-    /// What is held, written; then the device's own flush.
+    /// What is held, written; then the device's own flush - both at once
+    /// where the device can (`write_runs_durable`, j115-commit-2).
     fn flush(&mut self) -> Result<(), DeviceError> {
-        self.write_back()?;
-        self.device.flush()
+        self.write_back_as(true)
     }
 
     /// Held, to be written at the next flush (or when the cache needs
@@ -2263,5 +2272,40 @@ mod tests {
         // The oldest of the run went: 20 and 21.
         assert!(!cache.blocks.contains_key(&20) && !cache.blocks.contains_key(&21));
         consistent(&cache);
+    }
+
+    /// j115-commit-2: the cache's flush is one `write_runs_durable` of
+    /// what it holds - and, with nothing held, the device's flush all the
+    /// same: what was written to make room before is on the medium only
+    /// then.
+    #[test]
+    fn a_flush_with_nothing_held_still_flushes_what_was_written_before() {
+        let mut cache = Cache::new(crate::device::CachingDisk::new(vec![empty_block(); 64], None), 4);
+        let mut block = empty_block();
+        for n in 0..12u32 {
+            block.fill(n as u8);
+            cache.write_block(n, &block).unwrap();
+        }
+        // Written to make room, held in the disk's own cache.
+        assert!(!cache.device().cached.is_empty());
+        cache.flush().unwrap();
+        assert!(cache.device().cached.is_empty(), "the disk's cache not flushed");
+        assert_eq!(cache.held(), 0);
+        // Nothing held now, nothing new: the flush still reaches the disk.
+        let flushes = cache.device().flushes;
+        cache.flush().unwrap();
+        assert_eq!(cache.device().flushes, flushes + 1);
+        // A block written past the cache (made room for), then nothing held.
+        for n in 20..30u32 {
+            block.fill(n as u8);
+            cache.write_block(n, &block).unwrap();
+        }
+        let evicted_then_held: Vec<u32> = cache.held.iter().copied().collect();
+        assert!(!evicted_then_held.is_empty());
+        cache.flush().unwrap();
+        assert!(cache.device().cached.is_empty(), "the disk's cache not flushed");
+        for n in (0..12u32).chain(20..30) {
+            assert!(cache.device().blocks[n as usize].iter().all(|&b| b == n as u8), "block {n} not on the medium");
+        }
     }
 }

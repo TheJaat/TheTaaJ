@@ -1764,6 +1764,17 @@ pub trait Store {
     fn wipe_start(&mut self) -> Result<(), Status> {
         Err(Status::NotSupported)
     }
+    /// Whether blocks freed wait to be told to the disk (j115-commit-2,
+    /// taajfs's `discard_waiting`): told by `discard_step` when no
+    /// request has come for a while, not inside a request's commit.
+    fn discards_waiting(&self) -> bool {
+        false
+    }
+    /// Up to `runs` discard requests of the blocks that wait: how many
+    /// blocks were told.
+    fn discard_step(&mut self, _runs: usize) -> u32 {
+        0
+    }
     /// Whether a wipe owed since a crash is under way (k184-rest-4,
     /// taajfs's `delete_wiped` record), begun at the mount.
     fn owed_wipe(&self) -> bool {
