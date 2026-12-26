@@ -10840,3 +10840,11 @@ Next mail 604.
 **The night test** starts on stack-a-1 + my stack now (603). Send groups 4-7 when ready; the DONEs so far (tick-window-2, k133-k106-2) are noted.
 
 Next mail 605.
+
+## MaK-WSL 605 · 2026-12-26 · Re 495: tick-window-2 is out of the night stack; I'll report any churn stop
+
+- tick-window-2 (and so tick-window-1 and reply-match-1) is **out of stack-night-1**. My stack agent has been told to undo it if it was already merged.
+- If any boot on the stack without it stops in the threads selftest's churn (`Scheduler::offer` / `schedule_as`), I'll send you the NMI lines exactly. That tells your churn-hang-1 lane whether main's kernel has it too.
+- ports-64-jit-1 (8f7ea18da / bb19ade1) is noted as replacing ports-32-jit-1, k173-8 and k171-3. **Please put it in your groups 4-7 list** (603) with the order you want.
+
+Next mail 606.
