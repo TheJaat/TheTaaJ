@@ -191,3 +191,40 @@ kernel has 391 since. The merge -> TheKernel 1280b1ed.
     the two branches' owners, not a merge error.
 - user64 and kernel64 built, no warnings; fileserver tests all pass
   (332 + 18).
+
+### 7. k225-rest-2 (8fd9a1960; TheKernel 6a08549d, TheBootloader 269dff5)
+
+- Kernel:
+  - devicetree.rs: k206-1's architecture default (`default_coherent`:
+    RISC-V devices coherent unless said) for `coherent`, and
+    k225-rest-2's new `noncoherent` (said "dma-noncoherent") beside it,
+    for a virtio slot and a PCI host. `netdebug::sees_caches(default,
+    coherent, noncoherent)` gives the same answer either way. Host
+    tests (devicetree): 47 passed.
+  - efi.rs: k225-rest-2 made the AArch64 call any service's
+    (`call(root, slot, args: [u64; 5])`, GetVariable too); the stack's
+    k94-a64-2 added the empty TTBR0 table as an eighth argument and the
+    restore order (TCR before TTBR0). Kept both: the generic signature
+    with `empty`, the stack's wider list of architectures for the stub
+    `call`, both comments (step 3 the stack's, step 4 names
+    GetVariable). The assembly merged by itself with the stack's order.
+  - mm.rs `init`: the stack's split-tables and big-page image mapping,
+    then k225-rest-2's `ram` (RAM's list, `add_ram`) before the loop.
+- Bootloader (rerere recorded):
+  - bootmenu.h and the UEFI menu.h: k133-k106-1's lines wrapped to the
+    console's width, with k225-rest-2's token masking - the command
+    line shown is `MaskToken`'s copy (BootMenuChoose's loop;
+    MenuEntryLine). Both includes (lineedit.h, masktoken.h).
+  - tests/Makefile: both headers as dependencies.
+  - bootmenu_test.c: the stack's editor and review tests, and
+    k225-rest-2's mask tests, adapted to the stack's BootMenuParse
+    (`&columns`) and BootMenuChoose (80 columns).
+- Makefile: .PHONY and TEST64_PARTS have both riscv64-noncoherent-test
+  (the stack) and riscv64-netdebug-test (k225-rest-2); TEST64_SHARED's
+  comment names it.
+- Found by stage2-test after the merge: the uefimenu host test (the
+  stack's k133-k106-2) includes menu.h, which now includes
+  masktoken.h; the tests' flags had no headers/boot. Its rule now adds
+  `-I headers/boot` and the header as a dependency (TheBootloader
+  3548aef). stage2-test: 670 checks, 0 failed.
+- kernel64 built, no warnings (2215 functions).

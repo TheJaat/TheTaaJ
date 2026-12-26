@@ -1192,14 +1192,28 @@ A remote mechanic on the phone: "read me the gauges" (registers), "what's writte
 
 The protocol is pure code in `kernel64::gdbstub`, tested on the host: packets, registers in gdb's x86-64 layout (16 general registers, rip, eflags, six segment registers), memory reads and writes (`E14` where nothing is mapped), software breakpoints (`Z0`, `z0`), `c`, `s`, `D`, `k`, and the queries gdb sends when it connects. Anything else gets the empty answer, which gdb takes as "not supported". Framing a packet (`gdbstub.rs:148-157`) is one line of arithmetic: `data.iter().fold(0u8, |s, &b| s.wrapping_add(b))` - `fold` walks the bytes keeping a running value, and `wrapping_add` adds modulo 256 (a plain `+` on `u8` would panic on overflow in a debug build).
 
-The PC side (`arch/x86_64/gdb.rs`) exists only in a kernel built with the `gdb-stub` Cargo feature; normal builds do not even compile it. It uses COM2 (port `0x2F8`), polled, since COM1 is the kernel's log. Memory is reached by **walking the page tables by hand** from CR3, without locks, so that an address with nothing there is answered `E14` instead of faulting inside the stub. A breakpoint goes into the kernel's code, which is read-only where it runs, through the direct map. At boot it waits for gdb:
+The PC side (`arch/x86_64/gdb.rs`) exists only in a kernel built with the `gdb-stub` Cargo feature; normal builds do not even compile it. It uses COM2 (port `0x2F8`), polled, since COM1 is the kernel's log. Memory is reached by **walking the page tables by hand** from CR3, without locks, so that an address with nothing there is answered `E14` instead of faulting inside the stub. Since k225-rest-2 only the machine's own memory is reached that way (`mm::is_ram`, the memory map's memory plus the kernel and what the loader handed over), mapped write-back. The direct map covers all of a PC's first 4 GiB, devices' registers too, and reading a register can change the device. Below 1 MiB only what the firmware's map calls usable counts, and never 0xA0000 to 1 MiB: the screen's window, option ROMs and the BIOS (`memory::ram::pc_pieces`). Write-back is read from the page's PAT index in IA32_PAT (`gdbstub::x86_write_back`), not from PCD and PWT alone. Of eflags gdb may change only the arithmetic flags, TF and RF. A breakpoint goes into the kernel's code, which is read-only where it runs, through the direct map. At boot it waits for gdb, on COM2 or the kernel's network card, unless Secure Boot is on (below):
 
-`kernel/kernel64/src/arch/x86_64/gdb.rs:151-159`
+`kernel/kernel64/src/arch/x86_64/gdb.rs:247-269`
 ```rust
 pub fn wait_at_boot() {
-    init();
-    *STUB.lock() = Some(Stub::default());
-    kprintln!("[gdb] waiting for gdb on COM2, the second serial port (target remote ...)");
+    if !crate::efi::gdb_stub_allowed() {
+        return;
+    }
+    // The stub made only once it will be waited on (k225-rest-2's third
+    // review): refused, no stub is left for a later breakpoint to enter.
+    if crate::netcons::on() {
+        if !crate::netcons::gdb_allowed() {
+            return;
+        }
+        *STUB.lock() = Some(Stub::default());
+        OVER_NET.store(true, Ordering::Release);
+        kprintln!("[gdb] waiting for gdb over the network, on the kernel's card's UDP port 6667 (tools/netdebug.py --gdb-socket PATH, then target remote | nc -U PATH)");
+    } else {
+        *STUB.lock() = Some(Stub::default());
+        init();
+        kprintln!("[gdb] waiting for gdb on COM2, the second serial port (target remote ...)");
+    }
     ATTACHED.store(true, Ordering::Release);
     // SAFETY: a breakpoint: the exception handler takes it to `enter`.
     unsafe { core::arch::asm!("int3") };
@@ -1220,7 +1234,7 @@ The kernel stops itself with its own `int3`. The exception handler hands kernel 
     }
 ```
 
-`frame.cs & 3 == 0` means the trap came from ring 0 (the kernel), not from a program. At a breakpoint of the stub's own, rip is moved back onto it, as gdb expects. After `D` (detach) the breakpoints are removed and the kernel's own breakpoints are passed over again. A panic with gdb attached stops for gdb after printing its report (section 1's panic handler).
+`frame.cs & 3 == 0` means the trap came from ring 0 (the kernel), not from a program. At a breakpoint of the stub's own, rip is moved back onto it, as gdb expects. Another CPU may take a breakpoint while gdb, stopped on this one, removes it. That CPU then waits for the stub's lock, and by the time it has it the byte is the instruction again. Since k225-rest-2 it is not a stop: rip goes back one byte and the instruction runs, where before it went on from the instruction's second byte. After `D` (detach) the breakpoints are removed and the kernel's own breakpoints are passed over again. A panic with gdb attached stops for gdb after printing its report (section 1's panic handler).
 
 ### Why this way
 
@@ -1230,7 +1244,11 @@ The kernel stops itself with its own `int3`. The exception handler hands kernel 
 | Reading memory | Walking the page tables by hand | Plain pointer reads: a bad address would fault inside the stub (entry 184) |
 | In which kernels | Only with the `gdb-stub` feature | Always compiled in: normal builds are unchanged (entry 184) |
 | What is supported | Registers, memory, software breakpoints, continue, step, detach | Hardware breakpoints and watchpoints (`Z1` to `Z4`): not yet (entry 184) |
-| Which CPUs stop | The one that stopped; the others run on | Stopping every CPU: gdb sees one thread (entry 184) |
+| Which CPUs stop | The one that stopped; the others run on | Stopping every CPU: gdb sees one thread (entry 184); breakpoints are written while they run (the limit under gdb on AArch64) |
+| Who may be gdb over the network | With `token=`, whoever proves it has the token, every datagram after tagged with a key made from it; without, nobody, unless `netdebug=...,insecure` says the first sender's MAC may be (k225-rest-2's third review) | The token sent as it is, and the session bound to a MAC (the second round): anyone on the network saw it, and a MAC is easily sent by another; and guessing from a hypervisor bit, since a virtual machine's network can be a real one |
+| A breakpoint removed while another CPU was on its way to it | That CPU runs the instruction again, no stop (k225-rest-2) | Stopping the other CPUs while gdb is attached: more machinery for the same safety |
+| A register the stop's frame cannot carry back (AArch64's sp, cpsr past its flags; x86's segments) | Refused, `E14` (k225-rest-2) | Saying OK and dropping it, as before: gdb then shows a value the kernel never had |
+| Where a gdb-stub kernel may wait | Not under Secure Boot: it asks the firmware and says so, and a UEFI boot it cannot ask is a no (k225-rest-2) | A `compile_error!` for release or signed images: every kernel here is built with `--release` and signed, test kernels too, so nothing at compile time tells a test image from one for a real machine |
 
 Not yet (entry 184): tested on a real PC with a cable; AArch64 has no stub; Ctrl+C reaches the kernel only when it is stopped (the stub polls).
 
@@ -1238,7 +1256,7 @@ Not yet (entry 184): tested on a real PC with a cable; AArch64 has no stub; Ctrl
 
 Many machines have no serial port at all, but nearly all have a network card. With `netdebug=OURS,HOST[:PORT]` on the command line (`netdebug=10.0.2.15,10.0.2.2:6666`), the kernel keeps the first Intel gigabit card for itself (`netcons.rs`; entry 837). That card is never handed to init: the network service uses another card, or none. Every piece of the log then goes to HOST as a UDP datagram as well as to the serial port, and so do a stopping kernel's last words. `tools/netdebug.py` on the host receives them. The card is **polled**, never interrupted for, so it works with interrupts off and with every service dead, which is exactly when it is wanted. This is the idea behind Linux's netconsole and Windows' KDNET.
 
-A `gdb-stub` kernel with `netdebug=` waits for gdb on the card instead of COM2 (entry 838). gdb's packets come to UDP port 6667, and `tools/netdebug.py --gdb PORT` gives gdb a TCP port for them.
+A `gdb-stub` kernel with `netdebug=` waits for gdb on the card instead of COM2 (entry 838). gdb's packets come to UDP port 6667, and `tools/netdebug.py` carries them: `--gdb-socket PATH` gives gdb a Unix socket of this user's alone (0600; `target remote | nc -U PATH`), and `--gdb PORT` a TCP port on 127.0.0.1 whose client must give the token first (k225-rest-2's third review; a scripted client can, gdb cannot).
 
 **On AArch64** (netdebug-aarch64-1) the log goes the same way, from an e1000 on the PCI Express bus the device tree describes. The kernel places the card's BAR as it would for a driver. It takes the card only where the bus sees the CPUs' caches, because the card's rings are ordinary cached memory:
 
@@ -1246,16 +1264,40 @@ A `gdb-stub` kernel with `netdebug=` waits for gdb on the card instead of COM2 (
 ```rust
     // The rings are cached memory (below): a card that does not see the
     // CPUs' caches would read old descriptors and write under the caches.
-    #[cfg(target_arch = "aarch64")]
-    if !crate::arch::pci::coherent() {
-        kprintln!("[netdebug] {} {model}: the PCI bus does not see the caches (no dma-coherent) - not used", device.address);
+    if !pci_sees_caches() {
+        kprintln!("[netdebug] {} {model}: the PCI bus does not see the caches ({NOT_SEEN}) - not used", device.address);
         return None;
     }
 ```
 
-A bridge without `dma-coherent` in the tree is refused with that line, and the card goes to init like any other. AArch64 has no gdb stub yet, over either wire.
+A bridge without `dma-coherent` in the tree is refused with that line, and the card goes to init like any other. Since k225-rest-2 the kernel then tries a virtio card in the tree's places, as it does when the PCI bus has no card for it, or when the PCI card did not start. A card whose start failed is given back whole (`Claim` in `netcons.rs`). First its bus mastering goes off. Then the kernel waits for its transactions in flight (Transactions Pending, PCI Express's or, on a function that is not Express such as the I219, Advanced Features'; up to 100 ms), and resets it with a Function Level Reset if it has one and Linux does not list it as hung by one (`pci::NO_FLR`, from Linux's `quirk_no_flr`; the 82579LM and 82579V among them). After the reset what it cleared is written back, as Linux's `pci_restore_state` does: the BARs and ROM BAR, the interrupt line, Device Control (payload and read request sizes, relaxed ordering, no snoop), Device Control 2 in a version 2 capability (completion timeout, ARI, LTR), MSI's registers and MSI-X's control, then the command with bus mastering still off (`pci::quiesce`; k225-rest-2's second, third and fourth reviews). MSI-X's table is in the card's own memory and is not put back: the next driver writes it. A card with no reset is stopped only by its bus mastering, so every start refuses before it turns its receiver and transmitter on, and a virtio start refused after its queues are given resets the card (`open_kept`'s comment lists each). Then its pages come out of the IOMMU, the whole of each range even when the mapping failed part way (`iotables::Tables::map_all` maps all or nothing), and are freed. Last, the card is handed to init like any other (`[netdebug] 00:02.0 82540EM: ... - not used, given back to init`). Before, it stayed the kernel's, its pages lost, and init's driver could not have it. Since k225-rest-1 the card may also be a virtio network card in one of the tree's virtio-mmio places, on AArch64's and RISC-V's `virt` alike, through either of their register interfaces (version 1, QEMU's default, or 2). A PCI card is still preferred. The kept place is never handed to init, and the boot says so (`[virtio] 0x...: kept by the kernel for debugging over the network, not handed to init`). On RISC-V the rule is the other way round: its devices see the caches unless the tree says `dma-noncoherent` (on the device or a node above it), as the kernel's own DMA assumes, and QEMU writes neither word on its places. A RISC-V tree that does say `dma-noncoherent` has its card refused (k225-rest-2; `netdebug::sees_caches` has both rules).
 
-**Other cards** (k225-netdebug-1). Besides Intel's 8254x and the 82574L (QEMU's `e1000e`), the kernel keeps a Realtek RTL8139 (`netcons/rtl8139.rs`) or a virtio network card (`netcons/vnet.rs`), either interface: modern, its registers in memory, on any machine, or legacy, I/O ports, on a PC. Each is driven the least way that sends a frame and takes one in, polled. Intel's is preferred, so a machine with a real card and a virtual one keeps the real one. Each card answers to one small trait:
+**gdb on AArch64** (k225-rest-1). A `gdb-stub` AArch64 kernel booted with `netdebug=` waits for gdb on the card, as a PC's does (`arch/aarch64/gdb.rs`, the same protocol code, `kernel64::gdbstub`). There is no second serial port to fall back on, so without a card it says so and goes on. The registers are gdb's `org.gnu.gdb.aarch64.core` (x0-x30, sp, pc, cpsr), and the stub hands gdb that target description (`qXfer:features:read`). A breakpoint is `brk #0`, four bytes, written as one aligned 32-bit store so that no other CPU ever fetches half of it, and only at an instruction's address (`Z0` elsewhere is `E14`). The CPU saves the `brk`'s own address, so a stop at one of gdb's breakpoints stays there. The stub's own stops (the boot's wait, a panic) are `brk #0x4744` and are reported just past it. Any other `brk` is not gdb's: since k225-rest-2 it goes the kernel's usual way, as it would without gdb. A step sets MDSCR_EL1's SS and KDE with the saved PSTATE.SS. For that one instruction PSTATE.D is cleared, because no step is taken while debug exceptions are masked, and PSTATE.I is set, so an interrupt is not stepped into. At the step's stop all of it goes back as it was, MDSCR_EL1's SS too: a program being stepped by its debugger may have it on. The step's state is kept for each CPU, since MDSCR_EL1 is each CPU's own. A known limit: the other CPUs run on while gdb has one stopped, so a breakpoint is written into code they may be running. The single aligned store means they see the old instruction or the `brk`, and a CPU that took a breakpoint gdb then removed runs the instruction again. But nothing stops them for the write, as Linux's `stop_machine` would. That is the architecture's concurrent modification rule kept for `brk` only, which is one of the instructions it allows. Code is written through the direct map, then the data cache is cleaned and the instruction cache invalidated. An address is translated by the CPU itself (`at s1e1r`), and refused if PAR_EL1 says Device memory or the address is not the machine's memory (`kernel64::gdbstub::aarch64_par`, `mm::is_ram`): a device's register read through the cached direct map can hang the machine. sp is not written back (the stop's frame is on the stack sp names), so gdb's write of it is refused rather than acknowledged.
+
+**Not under Secure Boot** (k225-rest-2). A `gdb-stub` kernel lets anyone who can send it a datagram, or reach its COM2, read and write all of its memory. It is for a test machine on a network of its own, never a shared one. A machine that enforces Secure Boot runs only kernels it trusts, and a stub like that makes any kernel untrustworthy, signed or not. So before it waits, the stub asks the firmware for its `SecureBoot` variable (`efi::gdb_stub_allowed`, UEFI's GetVariable). If it is on, or the firmware will not say, the kernel says why and boots on without the stub. Since the second review of k225-rest-2 that includes a UEFI boot whose firmware the kernel cannot reach at all: an older signed loader that hands over no runtime services, or tables that could not be made. Only a BIOS boot, a firmware without the variable, or a read of 0 lets it wait. A PC's boot says which it was (the boot info's method; anything but BIOS counts as UEFI). On AArch64 a UEFI boot is one whose /chosen has any of TheTaaJBoot's UEFI properties, or Linux's `linux,uefi-system-table`:
+
+```
+[gdb] Secure Boot is on, or the firmware would not say (Value(1, 1)): a kernel built with the gdb stub does not wait for gdb here - it is for test machines, never a shared network
+```
+
+Off, it says `[gdb] Secure Boot: off` and waits; firmware with no such variable (OVMF's usual build) is the same, `[gdb] Secure Boot: the firmware has none`. Booted without UEFI there is nothing to ask (`[gdb] Secure Boot: no UEFI firmware to ask`).
+
+And over the network a **token** (k225-rest-2's second, third and fourth reviews): `netdebug=OURS,HOST[:PORT],token=HEX` (32 to 64 hex digits: 16 bytes at least) names a secret the host has too. The token itself never goes on the wire. The host says hello with a nonce of its own (`H`), the kernel answers with a fresh one (`C`), and the host proves it has the token with HMAC-SHA256(token, the kernel's nonce || the host's || `taaj-gdb`) (`A`): both nonces, so a hello whose nonce was changed on the way gets nowhere. The kernel's nonce is HMAC-SHA256 of a counter and the clock under 32 bytes drawn from its generator when the card was started - not from the generator itself, whose lock a CPU the stub stopped may hold. One answer per challenge, a wrong one included - but an answer is checked against the challenge's kernel nonce first, so a stale or guessed one is dropped and the challenge stays: only someone who saw this challenge, on the path and so able to drop the host's datagrams anyway, can use it up with a wrong answer, and the host's next hello gets a new one. The same hello again (the host says it each half second until answered) gets the same challenge again, so the answer to it still passes when the kernel is polled seldom. Then every datagram, both ways, is `D`, an 8-byte sequence number and the first 16 bytes (128 bits) of an HMAC-SHA256 over the kernel's nonce, the direction (`h` from the host, `k` from the kernel), the number and the payload. Its key is HMAC-SHA256(token, `taaj-gdb-session` || both nonces). The kernel drops a datagram whose tag is wrong, whose number is not above the last it took (a replay, or an old one), or that comes with no session; the host does the same with the kernel's. Five minutes with no good datagram end the session, and the host sends an empty one each minute to keep it. Another machine's hello does not end a session either: only a good answer starts a new one. The SHA-256 and HMAC are the kernel's own (`sha256.rs`), the portable form of the system's `crypto` crate's, checked against FIPS 180-4's and RFC 4231's cases and against Python's `hmac` (`tools/netdebug.py` computes the same). `tools/netdebug.py` reads the token from a file (`--token-file`, with a warning if its group or others may read it) or `TAAJ_GDB_TOKEN`, never its command line, which every user of the machine can read; it takes one gdb at a time, and closes a second connection while one is open - unless the open one is a TCP client that has not given the token yet, which then gives up its place; such a client has 3 seconds to give it. The session is **authenticated, not encrypted**: nobody without the token can speak for gdb, but what gdb reads of the kernel's memory, registers included, crosses the network in the clear for anyone on it to see.
+
+Without a token the kernel does not wait for gdb on the network at all: `[gdb] netdebug= has no token=HEX (nor insecure): gdb is not waited for over the network - anyone on it could be gdb` (`netdebug::gdb_over_network_allowed`). Before k225-rest-2's third review a virtual machine was let wait without one, guessed from CPUID's hypervisor bit or QEMU's `virt`; a virtual machine's network can be a real one too, so nothing is guessed now. `netdebug=...,insecure` says it outright: then the first gdb datagram's MAC is the session's, and anyone on the network who speaks first is gdb (`tools/netdebug.py --insecure`, with `--gdb-socket` only). COM2 is as it was. A `compile_error!` was the other way offered. It would need to know at compile time which images are for real machines, and nothing here says that: every kernel is built with `--release`, and every one is signed, test kernels too.
+
+The command line is in the boot log (`command line ...`), on the serial port, in the system log, over the network in the clear, and in init's copy. So every `token=`'s value is shown `(hidden)` there, and init is given the line with it hidden too (`netdebug::masked`). TheTaaJBoot's menus, BIOS and UEFI, list each entry's line with its token hidden the same way (`headers/boot/masktoken.h`); the kernel is still given it whole. Editing an entry (`e`) shows its line as it is, token included, at that console: the editors echo each key and step back over the line character by character, which a hidden value would put out of step. menu.cfg on the boot partition has it too. A line of 127 bytes, as many as TheTaaJBoot's menu and the device tree's copy keep, may have been cut: the boot says so, and a `netdebug=` that ends such a line is refused, since a token cut short would still read as one (`netdebug::maybe_cut`). Put `netdebug=` first on a long line.
+
+**AArch64's Secure Boot question** (k225-rest-2's third review). A PC's kernel knows its loader's boot method; an AArch64 kernel has only the tree. TheTaaJBoot's UEFI loader now always writes an empty `taaj,uefi` property in /chosen, and when it cannot walk the firmware's tree to add it, a node of that name last in the root (`aarch64.c`, `PutUefi` and `PutUefiNode`). The kernel takes the boot for UEFI's unless it is known not to be: QEMU's `virt` (root compatible `linux,dummy-virt`) with no marker is QEMU's `-kernel`, and nothing else is (`efiruntime::booted_by_uefi`). An old loader, U-Boot's EFI, or a tree with none of the loader's properties is then a UEFI boot whose firmware the stub must ask, and with no runtime services to ask it does not wait. So a board booted by U-Boot's `booti`, with no UEFI at all, fails closed: it says `[gdb] Secure Boot is on, or the firmware would not say (NoFirmware, a UEFI boot): ...` and gdb is not waited for.
+
+**Other cards** (k225-netdebug-1, k225-rest-1). Besides Intel's 8254x and the 82574L (QEMU's `e1000e`), the kernel keeps one of these:
+
+- Intel's I219, the chipset's Ethernet on most PCs since 2015. Its own start comes first (`e1000::pch`, the i219 driver's crate: the semaphore shared with the Management Engine, the PHY out of ULP, the address from the NVM), then its rings.
+- Realtek's RTL8111/8168 (the `rtl8168` crate), the revisions that crate drives.
+- A Realtek RTL8139 (`netcons/rtl8139.rs`).
+- A virtio network card (`netcons/vnet.rs`), either interface: modern, its registers in memory, on any machine, or legacy, I/O ports, on a PC.
+
+Each is driven the least way that sends a frame and takes one in, polled. The real cards are preferred, so a machine with a real card and a virtual one keeps the real one. QEMU has neither an I219 nor an RTL8168, so those two are tested on the host against the crates' simulated cards, and are on the hand-test list for a real PC. Each card answers to one small trait:
 
 `kernel64/src/netcons.rs`
 ```rust
@@ -1277,7 +1319,24 @@ trait Wire {
 
 The ring keeps the first 16 KiB as they came and the last 48 KiB before the card. If a boot says more, the bytes in between are lost and one late line says how many, never silently. The lines on either side of that gap are kept whole or not at all.
 
-`make netdebug64-test` boots a PC three times: the log, a stopping kernel's last words, and gdb over the card. `make netdebug-cards64-test` boots it once on each other card: the 82574L, the RTL8139, a modern and a legacy virtio card. `make aarch64-netdebug-test` boots QEMU virt three times: the log over the e1000, a tree whose bridge is not `dma-coherent`, where the card must be left alone, and the log over a virtio card on the PCI bus. Each checks that every kernel line after the card's own arrived at the host as the serial port has it, and every one before it arrived marked late, in order, once (`scripts/netdebug-early.py`).
+`make netdebug64-test` boots a PC five times:
+
+- the log;
+- a stopping kernel's last words;
+- gdb over the card, its session the token's challenge and tagged datagrams, gdb through netdebug.py's Unix socket, and the token in no log;
+- the gdb-stub kernel under Secure Boot (OVMF's snakeoil firmware, the loader signed with its key by `sbsign`), where it must not wait;
+- the same kernel with no token, where it must not wait either.
+
+`make netdebug-cards64-test` boots it once on each other card: the 82574L, the RTL8139, a modern and a legacy virtio card. It then boots the 82574L once more on the I219's rings, from a kernel built with `netdebug-i219-rings`, and the e1000 once from a kernel built with `netdebug-fail-start`, whose start fails on purpose: init must get the card and bring the network up on it. `make aarch64-netdebug-test` boots QEMU virt seven times:
+
+- the log over the e1000;
+- a tree whose bridge is not `dma-coherent`, where the card must be left alone and a virtio-mmio card kept instead;
+- the log over a virtio card on the PCI bus;
+- the log over a virtio-mmio card, once with each interface;
+- gdb over the e1000, the token's session through netdebug.py's TCP port;
+- the same through AAVMF and TheTaaJBoot (k225-rest-2's third review): the loader's `taaj,uefi` makes the kernel ask the firmware, which says Secure Boot is off.
+
+The host's gdb knows only x86, so the gdb boot is driven by `scripts/gdb-client.py`. It speaks gdb's protocol itself: the target description, registers, memory, a breakpoint, `continue`, a register written, a step, and detach. Since k225-rest-2 also what the stub must refuse: a packet longer than PacketSize, a write of sp, a breakpoint two bytes into an instruction; and after the step, cpsr's masks as they were. With `gdb-multiarch` installed, gdb itself runs the same session after it. `make riscv64-netdebug-test` boots RISC-V's `virt` three times: the log over a virtio-mmio card with each interface, then a tree with `dma-noncoherent` on its root (`scripts/dtb-add.py`), where the card must be left alone. Each checks that every kernel line after the card's own arrived at the host as the serial port has it, and every one before it arrived marked late, in order, once (`scripts/netdebug-early.py`).
 
 ### See it work
 

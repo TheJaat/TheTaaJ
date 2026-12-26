@@ -12,7 +12,7 @@ export PATH := $(PATH):/usr/sbin:/sbin
         uefi-loader run64-uefi boot64-uefi-test uefi-menu64-test bios-menu64-test uefi-place64-test aarch64-esp run-aarch64-uefi aarch64-uefi-test aarch64-menu-test user64 libc64 cprogs64 cput libc-test \
         tcc64 tcc-aarch64 tcc64-test aarch64-tcc-test nasm64 nasm-aarch64 nasm-host nasm64-test aarch64-nasm-test cxx64 cxx-aarch64 cxx64-test aarch64-cxx-test \
         pdpmake64 pdpmake-aarch64 make64-test aarch64-make-test libmake64-test aarch64-libmake-test pipe64-test aarch64-pipe-test imaged64-test aarch64-imaged-test thread64-test wake64-test aarch64-thread-test bigmem64-test aarch64-bigmem-test basics64-test aarch64-basics-test ground64-test aarch64-ground-test vector64-test ground2-64-test aarch64-ground2-test handles64-test aarch64-handles-test times64-test aarch64-times-test pages64-test aarch64-pages-test zlib64 zlib-aarch64 jobs64-test aarch64-jobs-test jobcheck64-test aarch64-jobcheck-test eintr64-test aarch64-eintr-test \
-        llvm64 llvm-aarch64 host-llvm clang-tblgen lldb64 lldb-aarch64 host-lldb-tblgen lldb64-native-test aarch64-lldb-native-test llvm64-test clang64-test aarch64-clang-test aarch64-llvm-test llvm-put llvm-put-aarch64 secureboot64-test crashrec64-test crashwords64-test crashstop64-test netdebug64-test netdebug-cards64-test aarch64-netdebug-test aarch64-crashrec-test kernel-key aarch64-secureboot-test aarch64-noncoherent-test aarch64-its-test aarch64-schedbench-test aarch64-sdhci-test aarch64-crypt-root-test aarch64-discard-test aarch64-kill-test aarch64-usbaudio-test aarch64-inithang-test aarch64-smp-test la57-64-test kernel-riscv64 riscv64-test user-riscv64 cprogs-riscv64 cprogs-riscv64-locked riscv64-disk riscv64-disk-test riscv64-pci-test riscv64-noncoherent-test riscv64-net-test run-riscv64 run-riscv64-screen kernel-loongarch64 loongarch64-test user-ppc64le user-s390x user-mips64el user-sparc64 percpu-test libc-percpu-check host-llvm-all kernel-mips64el mips64el-test kernel-sparc64 sparc64-test kernel-s390x s390x-test s390x-disk cprogs-s390x cprogs-mips64el cprogs-sparc64 mips64el-disk sparc64-disk kernel-ppc64le ppc64le-disk ppc64le-test cprogs-ppc64le numa64-test cpuoff64-test aarch64-numa-test
+        llvm64 llvm-aarch64 host-llvm clang-tblgen lldb64 lldb-aarch64 host-lldb-tblgen lldb64-native-test aarch64-lldb-native-test llvm64-test clang64-test aarch64-clang-test aarch64-llvm-test llvm-put llvm-put-aarch64 secureboot64-test crashrec64-test crashwords64-test crashstop64-test netdebug64-test netdebug-cards64-test aarch64-netdebug-test aarch64-crashrec-test kernel-key aarch64-secureboot-test aarch64-noncoherent-test aarch64-its-test aarch64-schedbench-test aarch64-sdhci-test aarch64-crypt-root-test aarch64-discard-test aarch64-kill-test aarch64-usbaudio-test aarch64-inithang-test aarch64-smp-test la57-64-test kernel-riscv64 riscv64-test user-riscv64 cprogs-riscv64 cprogs-riscv64-locked riscv64-disk riscv64-disk-test riscv64-pci-test riscv64-noncoherent-test riscv64-net-test riscv64-netdebug-test run-riscv64 run-riscv64-screen kernel-loongarch64 loongarch64-test user-ppc64le user-s390x user-mips64el user-sparc64 percpu-test libc-percpu-check host-llvm-all kernel-mips64el mips64el-test kernel-sparc64 sparc64-test kernel-s390x s390x-test s390x-disk cprogs-s390x cprogs-mips64el cprogs-sparc64 mips64el-disk sparc64-disk kernel-ppc64le ppc64le-disk ppc64le-test cprogs-ppc64le numa64-test cpuoff64-test aarch64-numa-test
 
 # Default target
 all: $(BUILD_DIR) build-bootloader build-kernel iso disk tfsdisk
@@ -3282,7 +3282,9 @@ endif
 # The other cards the kernel can keep for it (K225, k225-netdebug-1): one
 # short UEFI boot each - the 82574L (QEMU's e1000e), an RTL8139, a modern
 # and a legacy virtio card - until the host has the card's line and the
-# boot's first lines before it (scripts/netdebug-test.sh cards).
+# boot's first lines before it (scripts/netdebug-test.sh cards); and
+# (k225-rest-1) the 82574L on the I219's rings, a kernel built with
+# netdebug-i219-rings (QEMU has no I219).
 .PHONY: netdebug-cards64-test
 netdebug-cards64-test: iso64 $(KERNEL_SIGN)
 ifneq ($(HAVE_CLANG),yes)
@@ -5205,6 +5207,20 @@ else
 	@echo "qemu-system-riscv64 not found: the RISC-V kernel and disk were made, the network boots are not run"
 endif
 
+# The kernel's log over the network on RISC-V (K225, k225-rest-1): a
+# virtio-net-device in one of `virt`'s places kept by the kernel, its log
+# to the host as UDP, the boot's first lines too; init's network on a
+# second card. Both of the places' interfaces (scripts/riscv64-netdebug-
+# test.sh). By name only, as riscv64-net-test.
+NETDEBUG_RV64_LOG = $(BUILD_DIR)/riscv64/netdebug.log
+riscv64-netdebug-test: kernel-riscv64 riscv64-disk
+ifeq ($(HAVE_RV64),yes)
+	$(KERNEL64_DIR)/scripts/riscv64-netdebug-test.sh $(KERNEL_RV64_IMAGE) $(RV64_DISK) $(NETDEBUG_RV64_LOG)
+	@echo "riscv64-netdebug-test passed"
+else
+	@echo "qemu-system-riscv64 not found: the RISC-V kernel and disk were made, the network boots are not run"
+endif
+
 # As run-aarch64 and run-aarch64-screen, on RISC-V's `virt`, with its disk
 # and (k169-1) a network card on QEMU's own network, for M9's "the shell,
 # files and the network".
@@ -5625,13 +5641,27 @@ endif
 # netdebug64-test's first boot on QEMU virt - the e1000 on its PCI bus
 # kept by the kernel, its log to the host as UDP - and a second boot whose
 # bridge is not dma-coherent, where the kernel must leave the card alone
-# (scripts/aarch64-netdebug-test.sh).
+# (scripts/aarch64-netdebug-test.sh). Then (k225-netdebug-1, k225-rest-1)
+# a virtio card on PCI, a virtio-mmio card of each interface, and gdb over
+# the e1000: the kernel built with gdb-stub, in a target directory of its
+# own (target/gdb-stub, as netdebug64-test's), driven by
+# scripts/gdb-client.py.
 NETDEBUG_A64_LOG = $(BUILD_DIR)/aarch64/netdebug.log
-aarch64-netdebug-test: kernel-aarch64 user-aarch64 cprogs-aarch64 tfstool-rs
+NETDEBUG_A64_GDB = $(KERNEL64_DIR)/target/gdb-stub
+# With UEFI's tools (k225-rest-2's third review), a seventh boot through
+# AAVMF and TheTaaJBoot: the loader's partition, and the key to sign the
+# gdb-stub kernel with.
+aarch64-netdebug-test: kernel-aarch64 user-aarch64 cprogs-aarch64 tfstool-rs $(if $(filter yes,$(HAVE_A64_UEFI)),aarch64-esp $(KERNEL_SIGN))
 ifeq ($(HAVE_A64),yes)
 	@mkdir -p $(BUILD_DIR)/aarch64
 	$(call make-test-disk-from,$(NETDEBUG_A64_LOG).disk,$(A64_USER_BIN),$(C_A64_BIN))
-	@$(KERNEL64_DIR)/scripts/aarch64-netdebug-test.sh $(KERNEL_A64_IMAGE) $(NETDEBUG_A64_LOG).disk $(NETDEBUG_A64_LOG)
+	cd $(KERNEL64_DIR) && cargo build --release --quiet --features gdb-stub --target $(KERNEL_A64_TARGET) --target-dir target/gdb-stub
+	@python3 $(KERNEL64_DIR)/scripts/fill-symbols.py $(NETDEBUG_A64_GDB)/$(KERNEL_A64_TARGET)/release/kernel64 > /dev/null
+	$(LLVM_OBJCOPY) $(KERNEL_A64_IMAGE_FLAGS) $(NETDEBUG_A64_GDB)/$(KERNEL_A64_TARGET)/release/kernel64 $(BUILD_DIR)/aarch64/Image-gdb
+	@GDB_IMAGE=$(BUILD_DIR)/aarch64/Image-gdb GDB_ELF=$(NETDEBUG_A64_GDB)/$(KERNEL_A64_TARGET)/release/kernel64 \
+	    $(if $(filter yes,$(HAVE_A64_UEFI)),ESP=$(A64_ESP_IMG) KERNEL_SIGN=$(KERNEL_SIGN) KERNEL_KEY=$(KERNEL_KEY)) \
+	    $(KERNEL64_DIR)/scripts/aarch64-netdebug-test.sh $(KERNEL_A64_IMAGE) $(NETDEBUG_A64_LOG).disk $(NETDEBUG_A64_LOG)
+	@rm -f $(NETDEBUG_A64_LOG).disk
 	@echo "aarch64-netdebug-test passed"
 else
 	@echo "qemu-system-aarch64 or llvm-objcopy not found: the AArch64 boots are not run"
@@ -10712,6 +10742,7 @@ TEST64_PARTS = \
 	riscv64-pci-test \
 	riscv64-noncoherent-test \
 	riscv64-net-test \
+	riscv64-netdebug-test \
 	net64-test \
 	virtio-modern64-test \
 	$(E1000_64_PARTS) \
@@ -10923,7 +10954,8 @@ TEST64_SC ?= auto
 TEST64_SC_X86 = $(if $(filter yes,$(TEST64_SC)),yes,$(if $(filter auto,$(TEST64_SC)),$(if $(wildcard $(SC_X86_DIR)/sc),yes)))
 TEST64_SC_PARTS = $(if $(TEST64_SC_X86),sc64-test)
 # RISC-V's kernel and disk (rv-tests-1, K169): built here, once, for
-# riscv64-test, riscv64-disk-test, riscv64-pci-test and riscv64-net-test.
+# riscv64-test, riscv64-disk-test, riscv64-pci-test, riscv64-net-test and
+# riscv64-netdebug-test.
 # libc.so and its package too: imaged64, dynpaged64, imaged-restart64 and
 # clang64 need them, and so does vplay-run64's run-disk; built by those
 # parts at once, one's llvm-objcopy read the object another was writing
