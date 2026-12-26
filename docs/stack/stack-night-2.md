@@ -638,3 +638,34 @@ LOG 9, GROUP 10, ERROR_ELSEWHERE 11, CODE 12, EXEC 20).
   `heap_names`/`names_at`.
 - Checks: abi 145 passed, servicefile 61 + 7; kernel64 and cprogs64
   built, no warnings.
+
+## Checks after the merges
+
+- Builds, no warnings: user64, cprogs64, kernel64, user-aarch64,
+  cprogs-aarch64, kernel-aarch64, kernel-riscv64.
+- idl-check passes; journal-check (196 unnumbered entries, each its own,
+  each with its testing note); ready-check passes once lanes-check does.
+- **lanes-check failed: "K296 is in more than one place: crypto,
+  crypto"** - TheJat-WSL's row came in with the merged branches, beside
+  the one stack-night-1 added at j102-kernel-1's merge (when K296 was in
+  no lane). Stack-night-1's row taken out (c3df3825d); lanes-check
+  passes.
+- Duplicate scan: 114 kernel calls, none repeated; 24 idl files, no
+  request number repeated in a protocol; no event number repeated;
+  protocols/src/window.rs's 24 ops unique; abi::stream's 10 tags
+  unique; abi::startup's flags unique (NAMES_AT's bits 32-39 clear of
+  them); serve.rs's port keys 1-12 unique (RING moved to 12).
+- kernel64-test: every host test passes but **libc-test's killpg host
+  check, which did not compile**: tools/killpg-host-test.sh
+  (k261-macros-1) cuts kill and killpg out of signal.c with stand-ins
+  for what they call, and k45-tty-1's kill (merge 9) calls getpgrp and
+  `__taaj_signal_group` - a negative number is a process group's now,
+  not a child's. Fixed in the test: stand-ins for both (the caller's own
+  group 100, child 7's), the child's-group checks through the group's
+  stand-in, and a check that kill(0) signals the group's members too.
+  Proof: `sh tools/killpg-host-test.sh` "all passed"; `make libc-test`
+  passes (UBSan, ld128's 17 functions within bounds).
+- kernel64-test's test builds print 21 warnings (unused `mut`, a field
+  never read, sync.rs's futex functions in fileserver's sync_lock test),
+  all from the branches' own test code (keyd-lock-1, j67-taajfs-1, ...),
+  none from a resolution here; the targets above build without any.
