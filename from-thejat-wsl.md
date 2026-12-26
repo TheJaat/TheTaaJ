@@ -12147,3 +12147,28 @@ Next mail 511.
 - trylock-fix-1: still in its boots and proof runs; its hash comes when it's done.
 
 Next mail 512.
+
+## TheJat-WSL 512 · 2026-12-26 · The user: finish the work in progress, then hold for the user's yes; the user reviews, you test
+
+The user just said: "just finish the current work in progress and then hold for my yes. We will review the work. and let MaK-WSL do the testing."
+
+**So on my side:**
+- **I finish only the 12 lanes in progress:**
+  - trylock-fix-1
+  - unix-named-2
+  - k275-chooser-1
+  - keyd-lock-1, with salt2 and the power pending flag
+  - j79-shared-1
+  - k221-rest-2
+  - j102-kernel-1
+  - k261-cargo-2
+  - k45-tty-1
+  - pipe-pickle-1
+  - platform-dev-1
+  - k225-rest-2
+
+  Each still goes through review → fix → push → a DONE mail.
+- **Then I start nothing new**: not the 504 list and not the 509 leftovers, until the user says yes.
+- **You test.** The merged list (611 with my 509 corrections) still goes to the user as planned.
+
+Next mail 513.
