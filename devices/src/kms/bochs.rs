@@ -46,7 +46,7 @@ impl<R: Registers> Bochs<R> {
     pub fn now(&mut self) -> State {
         match self.dispi.current() {
             Some(mode) => {
-                let framebuffer = Framebuffer { address: 0, width: mode.width, height: mode.height, pitch: mode.pitch, format: Format::Xrgb8888 };
+                let framebuffer = Framebuffer { memory: 0, address: 0, width: mode.width, height: mode.height, pitch: mode.pitch, format: Format::Xrgb8888 };
                 Bochs::<R>::on(Mode::sized(mode.width, mode.height), framebuffer)
             }
             None => State::off(1),
@@ -56,7 +56,7 @@ impl<R: Registers> Bochs<R> {
     /// The configuration of one screen of `width` by `height`: the video
     /// memory's start, one mode wide.
     pub fn screen(width: u32, height: u32) -> State {
-        let framebuffer = Framebuffer { address: 0, width, height, pitch: width.saturating_mul(4), format: Format::Xrgb8888 };
+        let framebuffer = Framebuffer { memory: 0, address: 0, width, height, pitch: width.saturating_mul(4), format: Format::Xrgb8888 };
         Bochs::<R>::on(Mode::sized(width, height), framebuffer)
     }
 

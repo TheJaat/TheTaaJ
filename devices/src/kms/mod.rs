@@ -39,6 +39,7 @@
 use alloc::vec::Vec;
 
 pub mod bochs;
+pub mod virtio_gpu;
 
 #[cfg(test)]
 mod tests;
@@ -185,6 +186,12 @@ impl Format {
 /// address in Intel's GTT).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Framebuffer {
+    /// The memory object it lies in, by the device's own numbering: 0 for
+    /// a device with one (stolen memory, VRAM); a virtio GPU's resource id
+    /// (k217-kms-2's review: the same rectangle of another resource is
+    /// another framebuffer, so a commit sees the change).
+    pub memory: u32,
+    /// Its first byte's offset in that memory.
     pub address: u64,
     pub width: u32,
     pub height: u32,
@@ -508,6 +515,11 @@ impl<B: Backend> Kms<B> {
 
     pub fn backend_mut(&mut self) -> &mut B {
         &mut self.backend
+    }
+
+    /// The backend back, the layer done with.
+    pub fn into_backend(self) -> B {
+        self.backend
     }
 
     pub fn resources(&self) -> &Resources {

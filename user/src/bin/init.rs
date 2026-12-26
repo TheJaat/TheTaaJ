@@ -1032,6 +1032,29 @@ fn start_weighed(launcher: Handle, name: &str, grants: &[(Handle, u32)], argumen
     })
 }
 
+/// `start`, with a command line of one word, `word`, on a channel handed
+/// first (abi::startup::ARGUMENTS) - the program's own grants after it.
+fn start_with_arguments(launcher: Handle, name: &str, grants: &[(Handle, u32)], word: &str) -> Result<Handle, Error> {
+    let mut line = [0u8; 32];
+    let length = abi::arguments::encode(core::iter::once(word), &mut line).ok_or(Error::InvalidArgument)?;
+    if grants.len() + 1 > servicefile::GRANTS_MAX {
+        return Err(Error::InvalidArgument);
+    }
+    let (arguments_tx, arguments_rx) = taaj::channel_create()?;
+    let sent = taaj::send(arguments_tx, &line[..length], &[]);
+    let _ = taaj::close(arguments_tx);
+    if let Err(error) = sent {
+        let _ = taaj::close(arguments_rx);
+        return Err(error);
+    }
+    let mut all = [(0u64, 0u32); servicefile::GRANTS_MAX];
+    all[0] = (arguments_rx, RECEIVE);
+    all[1..=grants.len()].copy_from_slice(grants);
+    let started = start(launcher, name, &all[..=grants.len()], abi::startup::ARGUMENTS);
+    let _ = taaj::close(arguments_rx);
+    started
+}
+
 /// `start` for a program init starts once and does not watch. The
 /// handle to its process is closed - it runs on without it, as it does
 /// when init itself ends and is started again - because an ended
@@ -1741,6 +1764,11 @@ fn main() -> i64 {
     // as a machine has one screen the firmware set up.
     let mut bochs_device: Option<(PciDeviceInfo, [Handle; 3], usize)> = None;
     let mut screen_driver: &str = "";
+    // The first Intel ISA bridge's device id that is a PCH igfx knows -
+    // as Linux's i915 finds it (class 06, subclass 01): igfx is told it (k217-kms-2's
+    // second review), as the PCH numbers its GMBUS pins and has the
+    // panel's registers, and is not the graphics' to guess.
+    let mut isa_bridge: Option<u16> = None;
     // A second disk (K12): its driver's name, its description and
     // handles. Its driver is started once, for the installer.
     // The disks besides the system's, in the order found (K12, K76).
@@ -1818,6 +1846,11 @@ fn main() -> i64 {
             command_line[..command_line_len].copy_from_slice(&line[..command_line_len]);
             used = true;
         } else if let Some(mut info) = message.strip_prefix(b"pci").and_then(PciDeviceInfo::from_bytes) {
+            // The first that is a PCH igfx knows (another Intel ISA bridge
+            // may come first).
+            if isa_bridge.is_none() && info.vendor_id == 0x8086 && (info.class, info.subclass) == (0x06, 0x01) && devices::intel_display::panel::Pch::of_isa_bridge(info.device_id).is_some() {
+                isa_bridge = Some(info.device_id);
+            }
             // Its configuration windows first, from the handle that is
             // then given to its driver or closed (device-config-1).
             if count == 1 && !window_lines.is_empty() {
@@ -3345,7 +3378,15 @@ fn main() -> i64 {
             }
         }
         // (tmp is the fs program, under another name: its file says so.)
-        let process = start_weighed(launcher, service.program, &service.grants, 0, service.file.weight)?;
+        let process = match (service.name, isa_bridge) {
+            // igfx is told the PCH (`pch=DDDD`), on an arguments channel
+            // before its grants (abi::startup::ARGUMENTS).
+            // At the default weight: igfx.service says none (no service
+            // file has a `weight` yet); one that did would need
+            // start_with_arguments to take it.
+            ("igfx", Some(id)) => start_with_arguments(launcher, service.program, &service.grants, &alloc::format!("pch={id:04x}"))?,
+            _ => start_weighed(launcher, service.program, &service.grants, 0, service.file.weight)?,
+        };
         // Each new display, and each new terminal (K115), needs to be
         // told what it is drawing on, each on its own channel.
         let told = match service.name {
@@ -4137,7 +4178,7 @@ fn main() -> i64 {
                 alive_at = 0;
                 let restarted = restart_after_resume(&mut services, &launch, true);
                 println!("[init] woke from S3: {restarted}");
-                ask_screen_back(&services, screen_now.get(), bochs_requests_out);
+                ask_screen_back(&services, screen_now.get(), screen_driver, bochs_requests_out);
                 continue;
             }
             // power asks to hibernate: the lid closed (suspend-1), or the
@@ -5316,17 +5357,26 @@ fn restart_after_resume(services: &mut [Service], launch: &dyn Fn(&Service) -> R
 /// registers, and SeaBIOS does not run the VGA ROM again; the bochs
 /// started again by `restart_after_resume` finds no mode and sets none.
 /// The mode the machine had is init's alone (`screen_now`), so init asks
-/// for it on bochs's request channel, as `mode WxH` does. bochs sets it
-/// and sends the screen back, and the screen's step (`screen_index`)
-/// starts the display and the terminal again on it, once. A virtio GPU
-/// sets its scanout again at its start: nothing to ask. No answer
-/// channel: what bochs does is in its log and in the screen's step.
-fn ask_screen_back(services: &[Service], screen: Option<FramebufferInfo>, bochs: Handle) {
-    let (Some(fb), true) = (screen, services.iter().any(|s| s.name == "bochs" && !s.given_up && !s.absent && s.process != 0)) else { return };
+/// for it on the screen driver's request channel, as `mode WxH` does. The
+/// driver sets it and sends the screen back, and the screen's step
+/// (`screen_index`) starts the display and the terminal again on it,
+/// once. A virtio GPU sets its scanout again at its start: nothing to
+/// ask. No answer channel: what the driver does is in its log and in the
+/// screen's step.
+///
+/// Which driver (k217-kms-2): the one `screen_driver` names - bochs, or
+/// Intel's igfx, whose display engine a real PC's S3 leaves dark in the
+/// same way (the firmware lights the panel at boot, never at a wake):
+/// the igfx started again starts its display core, and sets the mode
+/// asked from nothing (user/src/bin/igfx.rs). Both serve "screen.mode"
+/// on the same channel.
+fn ask_screen_back(services: &[Service], screen: Option<FramebufferInfo>, driver: &str, requests: Handle) {
+    let running = |name: &str| services.iter().any(|s| s.name == name && !s.given_up && !s.absent && s.process != 0);
+    let (Some(fb), true) = (screen, matches!(driver, "bochs" | "igfx") && running(driver)) else { return };
     let request = ::bochs::size_request(fb.width, fb.height);
-    match taaj::send(bochs, request.as_bytes(), &[]) {
-        Ok(()) => println!("[init] after the wake: the screen ({}x{}) asked of bochs again", fb.width, fb.height),
-        Err(error) => println!("[init] after the wake: bochs could not be asked for the screen ({error:?}) - it stays dark"),
+    match taaj::send(requests, request.as_bytes(), &[]) {
+        Ok(()) => println!("[init] after the wake: the screen ({}x{}) asked of {driver} again", fb.width, fb.height),
+        Err(error) => println!("[init] after the wake: {driver} could not be asked for the screen ({error:?}) - it stays dark"),
     }
 }
 

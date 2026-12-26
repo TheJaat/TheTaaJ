@@ -100,6 +100,8 @@ extern crate alloc;
 mod three;
 
 use abi::{FramebufferInfo, PciDeviceInfo};
+use devices::kms::virtio_gpu::{Scanouts, Screen, VirtioGpu};
+use devices::kms::{Kms, NotSet, Refused};
 use devices::pin_retry::{Failed, PinRetry};
 use taaj::{print, println, Handle};
 use virtio::blend;
@@ -1079,10 +1081,22 @@ fn main() -> i64 {
     // once: an enabled one its own size, any other the size it gets when
     // turned on (devices::GPU_ADDED_SIZE). A device with one output pays
     // for one screen, not for two (desktop-7: it was 32 MiB whatever).
+    // Nothing is shown yet: the device was reset when this driver took it.
+    gpu.scanouts = 0;
+    // The enabled scanouts by number, in order (each monitor of a layout
+    // goes on the scanout of its place among them - k217-kms-2's review).
+    let mut enabled_numbers = [0u32; MONITORS_MAX];
+    let mut enabled_count = 0;
+    if let Some(all) = enabled {
+        for (slot, (n, _)) in enabled_numbers.iter_mut().zip(all.iter().enumerate().filter(|(n, r)| r.is_some() && (*n as u32) < gpu.outputs)) {
+            *slot = n as u32;
+            enabled_count += 1;
+        }
+    }
     if let (Some((_, count)), Some((monitors, n))) = (screens, kept_layout) {
         let room: u64 = runs[..count].iter().map(|r| r.1).sum();
         gpu.resource = SCREENS;
-        let Some((width, height)) = relayout(&mut gpu, &runs[..count], room, &monitors[..n]) else {
+        let Some((width, height)) = relayout_on(&mut gpu, &runs[..count], room, &monitors[..n], &enabled_numbers[..enabled_count]) else {
             println!("[gpu] started again, but the screen as before could not be shown");
             return 5;
         };
@@ -1105,12 +1119,15 @@ fn main() -> i64 {
             Err(error) => println!("[gpu] no screens' memory in pieces ({error:?}): one screen, in the DMA memory"),
         }
     }
-    // Every enabled scanout, side by side, in the pieces (K232).
+    // Every enabled scanout, side by side, in the pieces (K232) - each
+    // with its own number: compacting them lost it, and outputs 0 and 2
+    // lit scanouts 0 and 1 (k217-kms-2's review). Only the device's own
+    // outputs.
     if let (Some((pieces, count)), Some(all)) = (screens, enabled) {
-        let mut scanouts = [Rect::default(); gpu::SCANOUTS_MAX];
+        let mut scanouts = [(0u32, Rect::default()); gpu::SCANOUTS_MAX];
         let mut n = 0;
-        for r in all.iter().flatten() {
-            scanouts[n] = *r;
+        for (scanout, r) in all.iter().enumerate().filter_map(|(k, r)| Some((k as u32, (*r)?))).filter(|&(k, _)| k < gpu.outputs) {
+            scanouts[n] = (scanout, r);
             n += 1;
         }
         let room: u64 = runs[..count].iter().map(|r| r.1).sum();
@@ -1130,20 +1147,29 @@ fn main() -> i64 {
     let full = Rect { x: 0, y: 0, width, height };
     // SAFETY: the framebuffer, at the DMA memory's start, `room` bytes.
     unsafe { memory.write_bytes(0, (stride * height) as usize) };
-    // The resource, its memory, the scanout: each command written into
-    // the page just before it is sent (the page holds one).
-    for step in 0..3 {
+    // The resource, its memory: each command written into the page just
+    // before it is sent (the page holds one). Then the scanout, through
+    // `devices::kms` (k217-kms-2) - step 2.
+    for step in 0..2 {
         let n = match step {
             0 => gpu::create_2d(gpu.page(), RESOURCE, gpu::FORMAT_B8G8R8X8, width, height),
-            1 => gpu::attach_backing(gpu.page(), RESOURCE, info.dma_physical, stride * height),
-            _ => gpu::set_scanout(gpu.page(), 0, RESOURCE, full),
+            _ => gpu::attach_backing(gpu.page(), RESOURCE, info.dma_physical, stride * height),
         };
         if n.and_then(|n| gpu.command(n, gpu::HEADER)) != Some(gpu::OK_NODATA) {
             println!("[gpu] the device refused step {step} of setting up the screen");
             return 5;
         }
     }
-    gpu.shown[0] = (0, full);
+    let from = (gpu.resource, gpu.shown, gpu.scanouts);
+    let (result, shown, n) = set_scanouts(&mut gpu, (from.0, &from.1[..from.2 as usize]), RESOURCE, Some((width, height)), &[(0, full)]);
+    (gpu.shown, gpu.scanouts) = (shown, n);
+    match result {
+        Ok(()) => gpu.resource = RESOURCE,
+        Err(why) => {
+            println!("[gpu] the device refused step 2 of setting up the screen ({})", not_set(why));
+            return 5;
+        }
+    }
     let mut whole = Batch::default();
     whole.add(full);
     if !gpu.flush(&whole, stride) {
@@ -1276,35 +1302,156 @@ fn monitors_of(bytes: &[u8]) -> Option<([Rect; MONITORS_MAX], usize)> {
 }
 
 /// The screen off or on (K244): each scanout in `gpu.shown` set to no
-/// resource, or to its rectangle of the one the flushes show. Whether
-/// the device took every command.
+/// resource, or to its rectangle of the one the flushes show - through
+/// `devices::kms` (k217-kms-2), from all of them on to all off and back;
+/// `gpu.shown` kept for the next "on". Whether the device took every
+/// command.
 fn screen_power(gpu: &mut Gpu, on: bool) -> bool {
-    let mut ok = true;
-    for n in 0..(gpu.scanouts as usize).min(MONITORS_MAX) {
-        let (scanout, r) = gpu.shown[n];
-        let resource = if on { gpu.resource } else { 0 };
-        let length = gpu::set_scanout(gpu.page(), scanout, resource, if on { r } else { Rect::default() });
-        ok &= length.and_then(|length| gpu.command(length, gpu::HEADER)) == Some(gpu::OK_NODATA);
+    let shown = gpu.shown;
+    let count = (gpu.scanouts as usize).min(MONITORS_MAX);
+    let (from, to) = if on { (&[][..], &shown[..count]) } else { (&shown[..count], &[][..]) };
+    let resource = gpu.resource;
+    set_scanouts(gpu, (resource, from), resource, None, to).0.is_ok()
+}
+
+/// A SET_SCANOUT, as `devices::kms`'s virtio GPU backend sends it
+/// (k217-kms-2): in the command page, waited for.
+impl Scanouts for Gpu {
+    fn set_scanout(&mut self, scanout: u32, resource: u32, rect: Rect) -> bool {
+        let length = gpu::set_scanout(self.page(), scanout, resource, rect);
+        length.and_then(|length| self.command(length, gpu::HEADER)) == Some(gpu::OK_NODATA)
     }
-    ok
+}
+
+/// The scanouts set through `devices::kms` (k217-kms-2, K217): from
+/// `from` - what is shown now: a resource and its scanouts' rectangles -
+/// to `to`, each a scanout and its rectangle of `resource`, whose size is
+/// `size` (None: as big as the rectangles reach - for what was already
+/// shown on it, or turning off). Checked first, nothing sent if refused
+/// (a rectangle outside the resource, a scanout at or past the device's
+/// outputs); those going off turned off first; if the device refuses
+/// one, `from` set again (`Kms::apply`), as much of it as the device
+/// takes. The result, and what is shown afterwards - the new layout, or
+/// the old one restored - as (scanout, rectangle) in scanout order: the
+/// callers keep it in `gpu.shown`, and `resource` in `gpu.resource` on
+/// success.
+fn set_scanouts(gpu: &mut Gpu, from: (u32, &[(u32, Rect)]), resource: u32, size: Option<(u32, u32)>, to: &[(u32, Rect)]) -> (Result<(), NotSet>, [(u32, Rect); MONITORS_MAX], u32) {
+    let (old_resource, old) = from;
+    let mut shown = [(0, Rect::default()); MONITORS_MAX];
+    for (slot, one) in shown.iter_mut().zip(old) {
+        *slot = *one;
+    }
+    let unchanged = old.len().min(MONITORS_MAX) as u32;
+    // The device's own outputs: no CRTC past them, and none asked.
+    let outputs = (gpu.outputs as usize).clamp(1, gpu::SCANOUTS_MAX);
+    if to.iter().any(|&(s, _)| s as usize >= outputs) {
+        return (Err(NotSet::Refused(Refused::NoSuchPart)), shown, unchanged);
+    }
+    let reach = |rects: &mut dyn Iterator<Item = &(u32, Rect)>| {
+        rects.fold((0u32, 0u32), |(w, h), (_, r)| (w.max(r.x.saturating_add(r.width)), h.max(r.y.saturating_add(r.height))))
+    };
+    let same = old_resource == resource;
+    let (width, height) = size.unwrap_or_else(|| if same { reach(&mut old.iter().chain(to)) } else { reach(&mut to.iter()) });
+    let screen = Screen { resource, width, height };
+    let old_screen = if same {
+        screen
+    } else {
+        let (w, h) = reach(&mut old.iter());
+        Screen { resource: old_resource, width: w, height: h }
+    };
+    let mut device = VirtioGpu::new(&mut *gpu, outputs);
+    device.set_screen(old_screen);
+    device.set_screen(screen);
+    let mut kept = [(0, Rect::default()); MONITORS_MAX];
+    let mut k = 0;
+    for (slot, &one) in kept.iter_mut().zip(old.iter().filter(|&&(s, _)| (s as usize) < outputs)) {
+        *slot = one;
+        k += 1;
+    }
+    let (now, wanted) = match (device.layout(old_screen, &kept[..k]), device.layout(screen, to)) {
+        (Ok(now), Ok(wanted)) => (now, wanted),
+        (_, Err(why)) | (Err(why), _) => return (Err(NotSet::Refused(why)), shown, unchanged),
+    };
+    let mut kms = Kms::new(device, now);
+    let result = kms.apply(wanted);
+    let mut count = 0;
+    shown = [(0, Rect::default()); MONITORS_MAX];
+    for (slot, (scanout, rect, _)) in shown.iter_mut().zip(kms.backend().shown(kms.current())) {
+        *slot = (scanout, rect);
+        count += 1;
+    }
+    (result, shown, count)
+}
+
+/// The scanout each of `count` monitors goes on: `known`'s, then the
+/// lowest numbers not among them below the device's `outputs`, sorted -
+/// monitor i is the i-th scanout shown, as `several` tells the display
+/// and `relayout` reads `gpu.shown`. How many could be given one.
+fn scanout_numbers(known: &[u32], count: usize, outputs: u32) -> ([u32; MONITORS_MAX], usize) {
+    let mut numbers = [0u32; MONITORS_MAX];
+    let mut n = 0;
+    for &k in known.iter().filter(|&&k| k < outputs) {
+        if n < count.min(MONITORS_MAX) && !numbers[..n].contains(&k) {
+            numbers[n] = k;
+            n += 1;
+        }
+    }
+    for k in 0..outputs {
+        if n >= count.min(MONITORS_MAX) {
+            break;
+        }
+        if !numbers[..n].contains(&k) {
+            numbers[n] = k;
+            n += 1;
+        }
+    }
+    numbers[..n].sort_unstable();
+    (numbers, n)
+}
+
+/// Why `set_scanouts` did not, for the log.
+fn not_set(why: NotSet) -> &'static str {
+    match why {
+        NotSet::Refused(refused) => refused.why(),
+        NotSet::Failed { why, .. } => why.0,
+    }
 }
 
 /// The screens laid out again (K232): the scanouts showing the old one
 /// turned off, the old resource gone, a new one as wide as `monitors`
-/// side by side in the same pieces, each shown its rectangle. Its size;
-/// None if the device refused (the screen is then dark) or they do not
-/// fit.
+/// side by side in the same pieces, each shown its rectangle - monitor i
+/// on the scanout `numbers` gives it (the one it was on: k217-kms-2's
+/// review; they were scanouts 0..n-1 whatever the device had shown). Its
+/// size; None if the device refused (the screen is then dark) or they do
+/// not fit.
 fn relayout(gpu: &mut Gpu, runs: &[(u64, u64)], room: u64, monitors: &[Rect]) -> Option<(u32, u32)> {
+    // Each monitor on the scanout it is shown on, in order (the layout the
+    // display was told lists them so).
+    let mut numbers = [0u32; MONITORS_MAX];
+    let count = (gpu.scanouts as usize).min(MONITORS_MAX);
+    for (slot, &(scanout, _)) in numbers.iter_mut().zip(&gpu.shown[..count]) {
+        *slot = scanout;
+    }
+    relayout_on(gpu, runs, room, monitors, &numbers[..count])
+}
+
+/// `relayout`, monitor i on scanout `numbers[i]` (missing ones: the
+/// lowest unused).
+fn relayout_on(gpu: &mut Gpu, runs: &[(u64, u64)], room: u64, monitors: &[Rect], numbers: &[u32]) -> Option<(u32, u32)> {
     let width = monitors.iter().map(|m| m.x + m.width).max()?;
     let height = monitors.iter().map(|m| m.y + m.height).max()?;
     if u64::from(width) * u64::from(height) * 4 > room {
         return None;
     }
-    let none = Rect::default();
-    for scanout in 0..gpu.scanouts {
-        let n = gpu::set_scanout(gpu.page(), scanout, 0, none)?;
-        let _ = gpu.command(n, gpu::HEADER);
-    }
+    // Every scanout off (k217-kms-2: through `devices::kms`), whatever
+    // the device answers - the old resource goes next.
+    let (old, shown) = (gpu.resource, gpu.shown);
+    let count = (gpu.scanouts as usize).min(MONITORS_MAX);
+    let (numbers, placed) = scanout_numbers(numbers, monitors.len(), gpu.outputs);
+    let _ = set_scanouts(gpu, (old, &shown[..count]), old, None, &[]);
+    // The resource goes next, and the host turns off any scanout still
+    // showing it (virtio 1.2, RESOURCE_UNREF): nothing is shown after.
+    gpu.scanouts = 0;
     let n = gpu::unref(gpu.page(), SCREENS)?;
     let _ = gpu.command(n, gpu::HEADER);
     let n = gpu::create_2d(gpu.page(), SCREENS, gpu::FORMAT_B8G8R8X8, width, height)?;
@@ -1315,15 +1462,22 @@ fn relayout(gpu: &mut Gpu, runs: &[(u64, u64)], room: u64, monitors: &[Rect]) ->
     if gpu.command(n, gpu::HEADER) != Some(gpu::OK_NODATA) {
         return None;
     }
-    gpu.scanouts = 0;
-    for (scanout, r) in monitors.iter().enumerate() {
-        let n = gpu::set_scanout(gpu.page(), scanout as u32, SCREENS, *r)?;
-        if gpu.command(n, gpu::HEADER) != Some(gpu::OK_NODATA) {
-            println!("[gpu] output {scanout} refused its part of the screen");
-            return None;
-        }
-        gpu.shown[scanout] = (scanout as u32, *r);
-        gpu.scanouts += 1;
+    // Each monitor's rectangle on its scanout, in one configuration
+    // (k217-kms-2).
+    let mut wanted = [(0, Rect::default()); MONITORS_MAX];
+    for (slot, (&scanout, r)) in wanted.iter_mut().zip(numbers[..placed].iter().zip(monitors)) {
+        *slot = (scanout, *r);
+    }
+    if placed < monitors.len() {
+        println!("[gpu] {} monitor(s) asked for, {placed} output(s) to show them", monitors.len());
+    }
+    let (result, shown, n) = set_scanouts(gpu, (SCREENS, &[]), SCREENS, Some((width, height)), &wanted[..placed]);
+    // Whatever happened, what is shown now.
+    (gpu.shown, gpu.scanouts) = (shown, n);
+    gpu.resource = SCREENS;
+    if let Err(why) = result {
+        println!("[gpu] the outputs refused the new layout: {}", not_set(why));
+        return None;
     }
     print!("[gpu] the screen laid out again: {} output(s),", monitors.len());
     for r in monitors {
@@ -1338,17 +1492,21 @@ fn relayout(gpu: &mut Gpu, runs: &[(u64, u64)], room: u64, monitors: &[Rect]) ->
 /// it; init given the whole and the monitors. The resource's size, or
 /// None (nothing told to init) if the device refused or none fits.
 #[allow(clippy::too_many_arguments)]
-fn several(gpu: &mut Gpu, info: &PciDeviceInfo, interrupt: Option<Handle>, runs: &[(u64, u64)], room: u64, scanouts: &[Rect], pieces: Handle, to_init: Handle) -> Option<(u32, u32)> {
-    // None said enabled: one screen, the biggest that fits.
-    let mut one = [Rect::default()];
+fn several(gpu: &mut Gpu, info: &PciDeviceInfo, interrupt: Option<Handle>, runs: &[(u64, u64)], room: u64, scanouts: &[(u32, Rect)], pieces: Handle, to_init: Handle) -> Option<(u32, u32)> {
+    // None said enabled: one screen on scanout 0, the biggest that fits.
+    let mut one = [(0, Rect::default())];
     let scanouts = if scanouts.is_empty() {
         let (width, height) = gpu::mode(None, &SIZES, room)?;
-        one[0] = Rect { x: 0, y: 0, width, height };
+        one[0] = (0, Rect { x: 0, y: 0, width, height });
         &one[..]
     } else {
         scanouts
     };
-    let (placed, width, height) = gpu::side_by_side(scanouts, room)?;
+    let mut sizes = [Rect::default(); gpu::SCANOUTS_MAX];
+    for (slot, (_, r)) in sizes.iter_mut().zip(scanouts) {
+        *slot = *r;
+    }
+    let (placed, width, height) = gpu::side_by_side(&sizes[..scanouts.len().min(gpu::SCANOUTS_MAX)], room)?;
     let stride = width * 4;
     let length = u64::from(stride) * u64::from(height);
     let n = gpu::create_2d(gpu.page(), SCREENS, gpu::FORMAT_B8G8R8X8, width, height)?;
@@ -1359,22 +1517,27 @@ fn several(gpu: &mut Gpu, info: &PciDeviceInfo, interrupt: Option<Handle>, runs:
     if gpu.command(n, gpu::HEADER) != Some(gpu::OK_NODATA) {
         return None;
     }
-    let mut monitors = [0u8; 1 + 16 * MONITORS_MAX];
+    // Every placed scanout on its rectangle - placed[i] is scanouts[i]'s -
+    // in one configuration through `devices::kms` (k217-kms-2).
+    let mut wanted = [(0, Rect::default()); MONITORS_MAX];
     let mut count = 0;
-    for (scanout, r) in placed.iter().enumerate().filter_map(|(n, r)| Some((n, (*r)?))).take(MONITORS_MAX) {
-        let n = gpu::set_scanout(gpu.page(), scanout as u32, SCREENS, r)?;
-        if gpu.command(n, gpu::HEADER) != Some(gpu::OK_NODATA) {
-            return None;
-        }
-        for (k, field) in [r.x, r.y, r.width, r.height].iter().enumerate() {
-            monitors[1 + 16 * count + 4 * k..1 + 16 * count + 4 * k + 4].copy_from_slice(&field.to_le_bytes());
-        }
-        gpu.shown[count] = (scanout as u32, r);
+    for (slot, (scanout, r)) in wanted.iter_mut().zip(scanouts.iter().zip(&placed).filter_map(|(&(scanout, _), r)| Some((scanout, (*r)?)))) {
+        *slot = (scanout, r);
         count += 1;
     }
+    let from = (gpu.resource, gpu.shown, gpu.scanouts);
+    let (result, shown, set) = set_scanouts(gpu, (from.0, &from.1[..from.2 as usize]), SCREENS, Some((width, height)), &wanted[..count]);
+    (gpu.shown, gpu.scanouts) = (shown, set);
+    result.ok()?;
+    let mut monitors = [0u8; 1 + 16 * MONITORS_MAX];
+    for (n, (_, r)) in shown[..set as usize].iter().enumerate() {
+        for (k, field) in [r.x, r.y, r.width, r.height].iter().enumerate() {
+            monitors[1 + 16 * n + 4 * k..1 + 16 * n + 4 * k + 4].copy_from_slice(&field.to_le_bytes());
+        }
+    }
+    let count = set as usize;
     monitors[0] = count as u8;
     gpu.resource = SCREENS;
-    gpu.scanouts = count as u32;
     let mut whole = Batch::default();
     whole.add(Rect { x: 0, y: 0, width, height });
     if !gpu.flush(&whole, stride) {

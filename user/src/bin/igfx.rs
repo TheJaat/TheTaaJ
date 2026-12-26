@@ -16,9 +16,20 @@
 //!   framebuffer of ours - the GTT's first pages onto stolen memory, which
 //!   the CPU draws on through the aperture (BAR 2). Every generation, and
 //!   a laptop's panel;
-//! - another mode on an HDMI or DisplayPort monitor: a whole mode set, on
-//!   generation 9 only (`intel_display`'s comment says what is left as the
-//!   firmware set it).
+//! - another mode on an HDMI or DisplayPort monitor: a whole mode set -
+//!   on every DDI of generation 9, on the combo PHY ports of generations
+//!   11 and 12 (k217-kms-2; `intel_display`'s comment says what is left
+//!   as the firmware set it).
+//!
+//! After an S3 sleep (k217-kms-2) init starts this driver again with the
+//! other drivers, and the display engine is dark: the firmware does not
+//! start it on a wake. So at start, if the display core is off, it is
+//! started (`intel_display::bringup`, generation 9) and a laptop panel's
+//! VDD put on so its AUX answers - nothing of a screen is there to keep.
+//! Then init asks for the mode it had (`ask_screen_back`, "WxH" as `mode`
+//! asks) and it is set from nothing: the PLL, the port, the transcoder,
+//! the plane - and a laptop's panel powered and its backlight on
+//! (`intel_display::panel`), at its own mode.
 //! On success init is given the new screen - BAR 2, described for the
 //! mode - and starts the display and the terminal again on it, as for
 //! bochs. If it fails, or the driver is not there, the firmware's
@@ -41,6 +52,11 @@
 //!      aperture)
 //!   2  the requests
 //!   3  to init: "framebuffer", the description, and the memory
+//! before them, when init found the PCH's ISA bridge, the arguments
+//! (abi::startup::ARGUMENTS): `pch=DDDD`, its PCI device id in hex - the
+//! PCH numbers the GMBUS pins and has the panel's registers (k217-kms-2's
+//! second review: guessed from the graphics' id, Coffee and Comet Lake on
+//! a Kaby Point or Comet Point V board were taken for Cannon Point).
 
 #![no_std]
 #![no_main]
@@ -117,6 +133,14 @@ struct Started {
     aperture: Handle,
 }
 
+/// The PCH init named (`pch=DDDD`): None if it named none; Some(id,
+/// None) if this driver does not know it.
+fn pch_argument() -> Option<(u16, Option<intel::panel::Pch>)> {
+    let arguments = taaj::arguments();
+    let id = arguments.iter().find_map(|word| u16::from_str_radix(word.strip_prefix("pch=")?, 16).ok())?;
+    Some((id, intel::panel::Pch::of_isa_bridge(id)))
+}
+
 fn start(device: Handle) -> Result<Started, &'static str> {
     let ids = config(device, 0, 4);
     let (vendor, id) = (ids as u16, (ids >> 16) as u16);
@@ -139,9 +163,18 @@ fn start(device: Handle) -> Result<Started, &'static str> {
         memory.stolen_size >> 20,
         memory.stolen_base,
         memory.aperture >> 20,
-        if generation.modeset() { "" } else { " - this generation keeps the firmware's mode" }
+        if generation == intel::Generation::Nine { "" } else { " - whole modes on its combo PHY ports only" }
     );
     let mut r = Mapped(base);
+    // After an S3 sleep the core is off (k217-kms-2): started, or this
+    // driver cannot show anything - its AUX and GMBUS are in its power.
+    // Generations 11-12 (their start not written) go on as before: the
+    // firmware's state kept, a mode set refused while the core is off.
+    match intel::bringup::ensure_core(&mut r, generation).map_err(|why| why.0)? {
+        intel::bringup::Core::Up => {}
+        intel::bringup::Core::Started(khz) => println!("[igfx] the display core was off (after a sleep): started, its core clock {} MHz", khz / 1000),
+        intel::bringup::Core::NotStarted(why) => println!("[igfx] the display core is off: {why} - the firmware's state is kept"),
+    }
     let from_vbt = match vbt_outputs(device) {
         Ok(outputs) => Some(outputs),
         Err(why) => {
@@ -149,7 +182,33 @@ fn start(device: Handle) -> Result<Started, &'static str> {
             None
         }
     };
-    let outputs = intel::probe(&mut r, generation, from_vbt.as_deref());
+    // A laptop's panel left dark (after a sleep) answers on AUX only with
+    // its VDD on: put on for the probe, let go if no panel is found. A lit
+    // panel is left as it is (`vdd_on` writes nothing then).
+    let panel_named = from_vbt.as_ref().map_or(true, |outputs| outputs.iter().any(|o| o.internal || o.port == 0));
+    let vdd = generation == intel::Generation::Nine && panel_named && intel::panel::vdd_on(&mut r);
+    // The PCH: its ISA bridge's id from init, else guessed from ours.
+    let guess = intel::panel::Pch::of(id);
+    let pch = match pch_argument() {
+        Some((_, Some(pch))) => pch,
+        Some((pch_id, None)) => {
+            if generation == intel::Generation::Nine {
+                println!("[igfx] the PCH not recognised (id {pch_id:04x}), guessing {guess:?} from the graphics' id");
+            }
+            guess
+        }
+        None => {
+            if generation == intel::Generation::Nine {
+                println!("[igfx] the PCH not told, guessing {guess:?} from the graphics' id");
+            }
+            guess
+        }
+    };
+    let outputs = intel::probe(&mut r, generation, pch, from_vbt.as_deref());
+    let panel_found = outputs.iter().any(|o| o.kind == devices::kms::ConnectorKind::Edp);
+    if vdd && !panel_found {
+        intel::panel::vdd_off(&mut r);
+    }
     for output in &outputs {
         let name = output.name();
         let name = core::str::from_utf8(&name).unwrap_or("?").trim_end();
@@ -161,7 +220,14 @@ fn start(device: Handle) -> Result<Started, &'static str> {
     if outputs.is_empty() {
         println!("[igfx] no monitor answered: the firmware's screen is kept");
     }
-    let display = IntelDisplay::new(r, generation, outputs, memory);
+    let mut display = IntelDisplay::new(r, generation, outputs, memory);
+    // Generation 9's drive tables and panel registers by part and PCH.
+    display.part = intel::buf_trans::Part::of(id);
+    display.pch = pch;
+    // A panel's forced VDD: let go if no mode comes to light it.
+    if vdd && panel_found {
+        display.vdd_forced();
+    }
     for (pipe, crtc) in display.shown().active() {
         if let (Some(mode), Some(connector)) = (crtc.mode, crtc.connector) {
             let name = display.outputs[connector].name();
@@ -221,7 +287,9 @@ fn set(kms: &mut Kms<IntelDisplay<Mapped>>, asked: &str) -> Result<FramebufferIn
 }
 
 fn main() -> i64 {
-    let (Some(device), Some(requests), Some(to_init)) = (taaj::startup_handle(0), taaj::startup_handle(1), taaj::startup_handle(2)) else {
+    // The arguments' channel, when init gives one, comes first.
+    let first = u64::from(taaj::arguments_channel().is_some());
+    let (Some(device), Some(requests), Some(to_init)) = (taaj::startup_handle(first), taaj::startup_handle(first + 1), taaj::startup_handle(first + 2)) else {
         println!("[igfx] started without its handles");
         return 1;
     };
@@ -235,6 +303,18 @@ fn main() -> i64 {
     let mut message = [0u8; 64];
     let mut handles = [0u64; 1];
     loop {
+        // A dark panel's forced VDD (after a sleep): its deadline waited
+        // for alongside the requests, then let go.
+        if let Some(deadline) = kms.backend().vdd_deadline() {
+            let left_us = deadline.saturating_sub(taaj::monotonic_ns() / 1000);
+            let ticks = taaj::ticks() + left_us.saturating_mul(abi::TICKS_PER_SECOND) / 1_000_000 + 1;
+            if matches!(taaj::object_wait_until(&[requests], ticks), Ok(None)) {
+                if kms.backend_mut().release_idle_vdd() {
+                    println!("[igfx] no mode asked for the panel: its VDD let go");
+                }
+                continue;
+            }
+        }
         let Ok((n, count)) = taaj::receive(requests, &mut message, &mut handles) else { return 0 };
         let answer = (count == 1).then_some(handles[0]);
         let mut reply = Text::new();
