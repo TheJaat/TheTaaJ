@@ -4154,7 +4154,10 @@ endif
 # scripts/gdb-client.py.
 NETDEBUG_A64_LOG = $(BUILD_DIR)/aarch64/netdebug.log
 NETDEBUG_A64_GDB = $(KERNEL64_DIR)/target/gdb-stub
-aarch64-netdebug-test: kernel-aarch64 user-aarch64 cprogs-aarch64 tfstool-rs
+# With UEFI's tools (k225-rest-2's third review), a seventh boot through
+# AAVMF and TheTaaJBoot: the loader's partition, and the key to sign the
+# gdb-stub kernel with.
+aarch64-netdebug-test: kernel-aarch64 user-aarch64 cprogs-aarch64 tfstool-rs $(if $(filter yes,$(HAVE_A64_UEFI)),aarch64-esp $(KERNEL_SIGN))
 ifeq ($(HAVE_A64),yes)
 	@mkdir -p $(BUILD_DIR)/aarch64
 	$(call make-test-disk-from,$(NETDEBUG_A64_LOG).disk,$(A64_USER_BIN),$(C_A64_BIN))
@@ -4162,6 +4165,7 @@ ifeq ($(HAVE_A64),yes)
 	@python3 $(KERNEL64_DIR)/scripts/fill-symbols.py $(NETDEBUG_A64_GDB)/$(KERNEL_A64_TARGET)/release/kernel64 > /dev/null
 	$(LLVM_OBJCOPY) $(KERNEL_A64_IMAGE_FLAGS) $(NETDEBUG_A64_GDB)/$(KERNEL_A64_TARGET)/release/kernel64 $(BUILD_DIR)/aarch64/Image-gdb
 	@GDB_IMAGE=$(BUILD_DIR)/aarch64/Image-gdb GDB_ELF=$(NETDEBUG_A64_GDB)/$(KERNEL_A64_TARGET)/release/kernel64 \
+	    $(if $(filter yes,$(HAVE_A64_UEFI)),ESP=$(A64_ESP_IMG) KERNEL_SIGN=$(KERNEL_SIGN) KERNEL_KEY=$(KERNEL_KEY)) \
 	    $(KERNEL64_DIR)/scripts/aarch64-netdebug-test.sh $(KERNEL_A64_IMAGE) $(NETDEBUG_A64_LOG).disk $(NETDEBUG_A64_LOG)
 	@rm -f $(NETDEBUG_A64_LOG).disk
 	@echo "aarch64-netdebug-test passed"
