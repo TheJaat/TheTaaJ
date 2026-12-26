@@ -1395,6 +1395,116 @@ mod typed {
     }
 }
 
+/// The mark at the start of a pane's history kept with init
+/// (small-term-1, K270): "TPH1", then the text's length (u32
+/// little-endian), then the text - `console::Grid::kept_text`'s lines.
+const HISTORY_MAGIC: &[u8; 4] = b"TPH1";
+/// The history room's header: the mark and the length.
+pub const HISTORY_HEADER: usize = 8;
+
+/// Writes a pane's history into `room` (memory left with init): the mark
+/// cleared first, `text` given the rest to fill (it returns how many
+/// bytes it wrote), then the length and the mark - so a crash in the
+/// middle leaves a room that reads as nothing, never half a history.
+/// False (and nothing to read) if `room` has no room past the header
+/// or `text` says it wrote more than it was given.
+pub fn write_history(room: &mut [u8], text: impl FnOnce(&mut [u8]) -> usize) -> bool {
+    if room.len() <= HISTORY_HEADER {
+        if let Some(mark) = room.get_mut(..4) {
+            mark.fill(0);
+        }
+        return false;
+    }
+    room[..4].fill(0);
+    let rest = room.len() - HISTORY_HEADER;
+    let length = text(&mut room[HISTORY_HEADER..]);
+    let Some(length) = u32::try_from(length).ok().filter(|&length| length as usize <= rest) else { return false };
+    room[4..8].copy_from_slice(&length.to_le_bytes());
+    room[..4].copy_from_slice(HISTORY_MAGIC);
+    true
+}
+
+/// A pane's history as `write_history` left it - read untrusted, as
+/// memory a crashed terminal wrote: None without the mark, or with a
+/// length past the room.
+pub fn read_history(room: &[u8]) -> Option<&[u8]> {
+    if room.get(..4)? != HISTORY_MAGIC {
+        return None;
+    }
+    let length = u32::from_le_bytes(room.get(4..8)?.try_into().ok()?) as usize;
+    room.get(HISTORY_HEADER..HISTORY_HEADER.checked_add(length)?)
+}
+
+/// The name in the terminal's hold of the memory pane `pane`'s history
+/// is kept in (1 to the panes kept).
+pub fn history_name(pane: usize) -> alloc::string::String {
+    alloc::format!("history.{pane}")
+}
+
+#[cfg(test)]
+mod history {
+    use super::{history_name, read_history, write_history, HISTORY_HEADER};
+    use alloc::vec;
+
+    #[test]
+    fn a_history_comes_back_whole() {
+        let mut room = vec![0u8; 64];
+        assert_eq!(read_history(&room), None, "zeroed memory: nothing");
+        assert!(write_history(&mut room, |out| {
+            out[..5].copy_from_slice(b"hello");
+            5
+        }));
+        assert_eq!(read_history(&room), Some(&b"hello"[..]));
+        // Filled to the last byte.
+        assert!(write_history(&mut room, |out| {
+            out.fill(b'x');
+            out.len()
+        }));
+        assert_eq!(read_history(&room).map(<[u8]>::len), Some(64 - HISTORY_HEADER));
+        // Empty is a history too (a pane cleared).
+        assert!(write_history(&mut room, |_| 0));
+        assert_eq!(read_history(&room), Some(&b""[..]));
+        assert_eq!(history_name(2), "history.2");
+    }
+
+    #[test]
+    fn a_crash_while_writing_leaves_nothing() {
+        let mut room = vec![0u8; 64];
+        assert!(write_history(&mut room, |out| {
+            out[..3].copy_from_slice(b"old");
+            3
+        }));
+        // What a crash in the middle of the next write leaves: the mark
+        // already cleared.
+        let mut seen = None;
+        write_history(&mut room, |out| {
+            seen = Some(out.len());
+            0
+        });
+        assert_eq!(seen, Some(64 - HISTORY_HEADER));
+        let mut cut = room.clone();
+        assert!(!write_history(&mut cut, |_| 1000), "a length past the room is refused");
+        assert_eq!(read_history(&cut), None, "a length past the room is not written");
+        room[..4].fill(0);
+        assert_eq!(read_history(&room), None);
+    }
+
+    #[test]
+    fn what_a_crash_left_is_read_untrusted() {
+        assert_eq!(read_history(&[]), None);
+        assert_eq!(read_history(b"TPH1"), None, "no length");
+        assert_eq!(read_history(b"TPH1\x03\x00\x00\x00ab"), None, "cut short");
+        assert_eq!(read_history(b"TPH1\xff\xff\xff\xffab"), None, "a length past anything");
+        assert_eq!(read_history(b"TPH2\x02\x00\x00\x00ab"), None, "another mark");
+        assert_eq!(read_history(b"TPH1\x02\x00\x00\x00abc"), Some(&b"ab"[..]), "what follows is not read");
+        // Rooms too small to hold anything.
+        let mut small = vec![0xAAu8; HISTORY_HEADER];
+        assert!(!write_history(&mut small, |_| 0));
+        assert_eq!(&small[..4], &[0; 4]);
+        assert!(!write_history(&mut [], |_| 0));
+    }
+}
+
 #[cfg(test)]
 mod shells {
     use super::{next_shell, read_shell, shell_id, shell_name, shells_back, write_shells};

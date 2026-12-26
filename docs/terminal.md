@@ -168,8 +168,12 @@ once when the needle's first characters cannot start there.
 **Through a crash of the terminal only the newest 960 KiB are kept**,
 with the rest of its text, in the memory init keeps for it; the history
 in the terminal's own memory goes with it. Every pane has its own; the
-other panes' text through a crash is what their 64 KiB slots hold, as
-before.
+other panes' text through a crash is what their slots there hold (about
+90 KiB each) - and, since small-term-1 (K270), their history up to 1 MiB
+each: memory of the terminal's own left with init in its hold
+(`history.1` to `history.3`), written again when the pane had output,
+read back untrusted. The log says `window W: pane P's history came back
+from init: N bytes (its slot holds M)`.
 
 ## A new width: the text wrapped again (term-19)
 
@@ -226,7 +230,13 @@ the bitmap font at scale 2 (19 pixels per em) is 20, one down 18.
 
 **Ctrl+Shift+F** opens a bar over the bottom row: what is typed there
 is looked for in the screen and the whole history, from the newest
-line back, ASCII's letters whatever their case. The match is shown
+line back, letters whatever their case - Unicode's full case folding
+since small-term-1: "STRASSE" finds "Straße" and "ﬁ" finds "fi", a
+match starting and ending on a cell's edge. A character typed with
+combining marks after it finds only a cell with those marks, in that
+order; one typed without finds the letter whatever marks it has. (A
+precomposed "é" and "e" with U+0301 are not the same to it: no
+normalisation.) The match is shown
 selected (Ctrl+Shift+C copies it), the view moved to it. Every other
 match in sight is highlighted, dark on yellow, while the bar is open
 (term-10; inverted in high contrast, which has no colours).
