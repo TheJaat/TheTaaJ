@@ -1267,31 +1267,23 @@ Counting the cutlery in a restaurant before and after a party. If a fork is miss
 
 The boot tests type `ps` before running any program and again after the last, and fail if processes, threads or channels differ. About one `aarch64-keys-test` in ten failed with two channels more. Entry 173 made the test print both `ps` tables when that happens; the next night, the tables showed the shape every time (entry 179): `logd` one handle more, `fs` two, the disk driver two, two channels - a system-log write in flight, because typing `ps` is itself something new for the log. `check-boot.sh` now recognises exactly that shape and nothing else:
 
-`kernel/kernel64/scripts/check-boot.sh:381-402`
-```sh
-    in_flight=$(tr -d '\r' < "$LOG" | awk '
-        /PID  NAME +STATE +CPU +HANDLES/ { inside = 1; n++; next }
-        inside && /^[0-9]+ processes, [0-9]+ threads, [0-9]+ channels/ {
-            sum[n] = $1 " " $3; channels[n] = $5; inside = 0; next }
-        inside && NF >= 6 && $1 ~ /^[0-9]+$/ && $NF ~ /^[0-9]+$/ { handles[n, $2] += $NF; names[$2] = 1 }
-        END {
-            if (n < 2 || sum[1] != sum[n]) exit
-            d = channels[n] - channels[1]
-            if (d != 2 && d != -2) exit
-            s = d / 2; driver = ""
-            for (name in names) {
-                c = handles[n, name] - handles[1, name]
-                if (c == 0) continue
-                if (name == "logd" && c == s) { logd = 1; continue }
-                if (name == "fs" && c == 2 * s) { fs = 1; continue }
-                if (name ~ /^(blk|ahci|nvme|usb)$/ && c == 2 * s && driver == "") { driver = name; continue }
-                exit
-            }
-            if (logd && fs && driver != "") print (s > 0 ? "the last" : "the first") " ps, through logd, fs and " driver
-        }')
-    if [ -n "$in_flight" ]; then
-        echo "check-boot: the channels differ by a log write on its way at $in_flight - not a leak"
+`kernel/kernel64/scripts/ps-leftovers.awk` (check-boot.sh runs it; before checkboot-leftovers-1 this was inline in check-boot.sh)
+```awk
+    if (d == 2 || d == -2) {
+        s = d / 2; driver = ""; logd = 0; fs = 0; other = ""
+        for (name in diff) {
+            c = diff[name]
+            if (c == 0) continue
+            if (name == "logd" && c == s) { logd = 1; continue }
+            if (name == "fs" && c == 2 * s) { fs = 1; continue }
+            if (name ~ /^(blk|ahci|nvme|usb)$/ && (c == 2 * s || c == s) && driver == "") { driver = name; continue }
+            other = name
+        }
+        if (other == "" && logd && fs && driver != "") {
+            print "excused: the channels differ by a log write on its way at " (s > 0 ? "the last" : "the first") " ps, through logd, fs and " driver
 ```
+
+Three more known differences were found later, each with its own exact shape: writes still in flight at the first `ps` (m4-all-1: channels *fewer* at the end, only in logd, fs and a disk driver); power's watch of its settings made after the first `ps` when settingsd answered late (one channel more, power and settingsd one handle each, and power's "watched again" line between the two `ps`); and a restarted fs's program images (checkboot-leftovers-1: the test restarts fs between the two `ps`, and the new fs keeps a sealed copy of each of the four programs started after that (ls, write, rm, forever), four memory objects more). Each is recognised and taken away on its own, and what is left is judged as if it had never been there. Two in one boot pass, as each would alone. Where a channel difference is let through, every handle must be accounted for; `make kernel64-test` runs `ps-leftovers-test.sh`, made-up tables for each case and for leaks beside them.
 
 Any other difference still fails, with both tables in the test's output. Later, `logd` was changed to wait for the log to be quiet for 0.3 s before writing (section 4), which makes such a collision rarer still.
 
@@ -1301,6 +1293,7 @@ Any other difference still fails, with both tables in the test's output. Later, 
 |---|---|---|
 | Diagnosing a 1-in-10 failure | Make the failing log say enough (both tables) | Running it again: a rare failure cannot be chased by repetition (entry 173) |
 | The known harmless difference | Let through only its exact shape, and say so | Ignoring channel differences: a real leak would go with it (entry 179) |
+| Two known differences in one boot | Each taken away on its own, the rest judged as if it were alone | A rule per combination: each one written only for 'no other process changed' failed when two came together (checkboot-leftovers-1) |
 | The cure for good | Noted: a `ps` taken when the system is still | Asking `logd` to pause: not done; the harmless shape is let through instead (entry 179) |
 
 ### See it work
