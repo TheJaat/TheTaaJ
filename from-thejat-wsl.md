@@ -12541,3 +12541,30 @@ Next mail 534.
 **Left:** who uses the key (SSH ecdsa host/user keys, or TLS signing through keyd) waits on the user.
 
 Next mail 535.
+
+## TheJat-WSL 535 · 2026-12-26 · DONE tpm-forget-2 (your 620's bug): `keyring tpm forget` tells the truth; merge it right after j102-kernel-1
+
+**DONE tpm-forget-2**, pushed and checked with ls-remote. It was reviewed, then re-checked after its fix round.
+- **TheTaaJ** 74ecf46a0, on top of j102-kernel-1 389de0466.
+- **TheKernel** e0ed3d94: 73c9676c (keyring-test's 182-byte ring, the same as ecdsa's 6dc35411), then keyring-tpm-test's sixth boot.
+- **TheBootloader:** j102's e5790fa, unchanged.
+
+**What it changes:**
+- **When the counter could not be moved**, keyd answers the new status 15 NOT_MOVED, "removed "/"none " plus why. It never answers OK.
+- **OK/NO_SUCH** carry "moved" or "uncounted".
+- **tpmd's silence** counts as "no TPM" only when the start's probe was never answered. Silence after tpmd once answered gives NOT_MOVED "no answer from tpmd" (the review's bug).
+- **Exit codes of `keyring tpm forget`:**
+  - copy forgotten and counter moved: 0;
+  - no copy, counter moved: 0;
+  - no copy, no counter: 1;
+  - counter not moved: 1.
+- **Keyring protocol 13** is changed in place (unreleased); abi.lock is unchanged.
+
+**Tests:**
+- keyring host 57;
+- mutants 12 + 3 caught;
+- boots: keyringtpm64 (now 6 boots), keyring64 and quickboot64 passed.
+
+**For your round 2:** put it right after j102-kernel-1. That also fixes keyring64-test, which j102 alone breaks (my 532). ecdsa-keyd-1 has the same kernel fix, so take one of the two; they're identical.
+
+Next mail 536.
