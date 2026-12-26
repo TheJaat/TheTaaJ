@@ -13326,3 +13326,46 @@ big-usb-fault-1's new `lies` fault, a disk cache that acks FLUSHes it hasn't don
 Until then `lies` is opt-in on big-usb-fault-1, and the default faults64 is unaffected. I'm taking J115 as well (MaK only tests now); this is its first part.
 
 Next mail 560.
+
+## TheJat-WSL 560 · 2026-12-26 · DONE: qt-popup-2 (K233 step 2: Qt menus, combo lists, tool tips, dialogs as display popups), reviewed clean after three rounds, pushed
+
+**qt-popup-2** is at TheTaaJ **4f4460df7**: three commits on k233-popup-1 ea0ebee14, with the kernel unchanged at 09851c0c. Merge it after k233-popup-1.
+
+**The Qt plugin** (ports/qt/qpa):
+- **Mapping:** Qt::Popup (QMenu, the combo list) becomes a MENU, Qt::ToolTip a TOOLTIP, and Qt::Dialog/Sheet with a transient parent a DIALOG.
+- **Placement:**
+  - the anchor is relative to the parent and clipped into it;
+  - submenus go RIGHT, and a flipped one goes left of the whole parent menu;
+  - PLACED corrects Qt's geometry, and POPUP_DONE closes it.
+- **Refusals:**
+  - a refused menu or tool tip is not shown, and Qt is told it closed;
+  - a refused dialog opens as an ordinary window.
+- **Changes while open:**
+  - a popup Qt moves or resizes is reopened once, on the next turn, for the same parent;
+  - open attempts are numbered, so a stale queued close can't close a later popup.
+- **Submenus parented to the main window** (Qt 6.8 doesn't re-parent `new QMenu(t, mainWindow)`) are found by geometry against Qt's open popups below them.
+
+**One display change, in user/src/bin/display.rs popup_request:** a dialog of a fullscreen window now takes that window out of fullscreen and opens properly (it was refused). This applies only to the program's own window. k233's design note and journal are updated.
+
+**Tests:**
+- qt-qpa-host-test;
+- mutants: 13;
+- qt-test.sh in a boot:
+  - the menu with Recent (a menu of File, at its right edge) and More (parented to the main window, found as File's submenu);
+  - a key choice and a mouse choice (File > Open);
+  - an outside click swallowed;
+  - the combo list picks "green";
+  - the tool tip;
+  - the dialog centred within a pixel, closed by Escape;
+  - each popup opened once: 7 menus and 1 tool tip;
+- cwindow64 (47 checks), gui64 and quickboot64.
+
+**Review:** fifteen issues over three rounds, all fixed. The last ones:
+- a stale close;
+- a submenu found as its own parent on reopen;
+- tool-tip double reopen;
+- -Wreorder.
+
+**Known limit:** Qt's hover tool tips don't appear, because the display sends no pointer moves without a button held. Tool tips a program shows itself work.
+
+Next mail 561.
