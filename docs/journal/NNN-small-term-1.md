@@ -87,6 +87,8 @@ Tests (console, `--all-features`, 116 pass; gui all pass):
 
 **17 hand mutants on the new code: 16 killed, 1 equivalent.** Killed: a room row equal to the slot's first put; no line end after a room row; no line end at a gap; the epoch not compared; the room's or the slot's first number not moved; numbers without the history's length; pushes not counted; the epoch kept on an ended line, a rewrap, a reset or a smaller scrollback; the room written in the alternate screen; the alternate slot numbered as the main one; the room's row count off by one; the goes-on bit lost. Equivalent: `clear_history` keeping the epoch, since CSI 3 J always ends the history's line too (`end_history_line` bumps it); kept there for any later caller.
 
+A fourth commit closes the re-review's last weak point: a row bigger than the whole budget that `Deep::take` cannot take while the terminal's history still holds older rows is lost from the middle, so the older rows' numbers move; `keep_line` now bumps the epoch then (`spill_to`'s `lost` flag). Test `a_row_lost_from_the_middle_is_another_epoch` (with the big row: a new epoch, the slot alone; without: the same epoch, the room used); 3 hand mutants (no bump, the flag never set, the flag only with an empty history), all killed. Console 117 pass, clippy clean with and without features; no boot (only that path changed).
+
 Boots after it, one at a time: `make boot64-test` passed (`[term] window 2: pane 1's history came back from init: 223116 bytes (its slot holds 93088; 2344 older rows from its room)`, then `pane 1 put back, its text kept (223116 bytes), its shell kept`); `make gui64-test` passed; `make quickboot64-test` passed (the shell in 1.463 s).
 
 ## Bugs

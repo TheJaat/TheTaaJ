@@ -3094,19 +3094,27 @@ impl Grid {
     /// push`, `rewrap`): the attached `Deep`, its looks settled with this
     /// grid's colours and links; else nothing, and the row is gone.
     /// `lent`: it leaves because the text is wrapped again (a resize), not
-    /// because new text came (`Deep::take`, k270-more-2).
-    fn spill_to<'a>(link: DeepLink, direct: &'a [u32; DIRECT_COLOURS], links: &'a [LinkEntry; LINKS], lent: bool) -> impl FnMut(&[u8; HISTORY_BYTES], usize) + use<'a> {
+    /// because new text came (`Deep::take`, k270-more-2). `lost`, if
+    /// given, is set when a row could not be taken (one bigger than the
+    /// budget) while the `Deep` still holds older rows: a row gone from
+    /// the middle, so the older rows' numbers moved (small-term-1: the
+    /// caller bumps the epoch).
+    fn spill_to<'a>(link: DeepLink, direct: &'a [u32; DIRECT_COLOURS], links: &'a [LinkEntry; LINKS], lent: bool, lost: Option<&'a core::cell::Cell<bool>>) -> impl FnMut(&[u8; HISTORY_BYTES], usize) + use<'a> {
         #[cfg(any(test, feature = "deep"))]
         {
             move |ring: &[u8; HISTORY_BYTES], start: usize| {
                 if let Some(deep) = Grid::deep_mut(link) {
-                    deep.take(ring, start, |look| settled(look, direct, links), lent);
+                    if !deep.take(ring, start, |look| settled(look, direct, links), lent) && !deep.is_empty() {
+                        if let Some(lost) = lost {
+                            lost.set(true);
+                        }
+                    }
                 }
             }
         }
         #[cfg(not(any(test, feature = "deep")))]
         {
-            let _ = (link, direct, links, lent);
+            let _ = (link, direct, links, lent, lost);
             |_: &[u8; HISTORY_BYTES], _: usize| {}
         }
     }
@@ -4959,8 +4967,14 @@ impl Grid {
             n -= 1;
         }
         let resolve = |v: u32| entry_marks(marks, v);
-        self.history.push_spilling(n, |k| (cells[k], attrs[k]), Grid::spill_to(self.deep, &self.direct, &self.links, false), &resolve);
+        let lost = core::cell::Cell::new(false);
+        self.history.push_spilling(n, |k| (cells[k], attrs[k]), Grid::spill_to(self.deep, &self.direct, &self.links, false, Some(&lost)), &resolve);
         self.pushed = self.pushed.wrapping_add(1);
+        // A row lost between the terminal's history and the kept one:
+        // the older rows' numbers moved (small-term-1).
+        if lost.get() {
+            self.epoch = self.epoch.wrapping_add(1);
+        }
         if more {
             self.history.mark_newest();
         }
@@ -7020,6 +7034,41 @@ mod tests {
         d.g.set_scrollback(64 * 1024);
         assert!(joined(&room, &slot_of(&d.g, 64)).1 > 0);
         assert_eq!(joined(&room, &slot_of(&d.g, 64)).0, joined(&room_of(&d.g, 1 << 16), &slot_of(&d.g, 64)).0);
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)] // many lines: too slow there
+    fn a_row_lost_from_the_middle_is_another_epoch() {
+        // A row bigger than the terminal's whole budget cannot be taken
+        // there (`Deep::take` false) while it still holds older rows:
+        // gone from the middle, the older rows' numbers move - the room
+        // is not used, the slot comes back alone.
+        let fill = |g: &mut Grid, from: usize, to: usize| {
+            for i in from..to {
+                write(g, &format!("{i}\r\n"));
+            }
+        };
+        let big: String = (0..80).map(|k| format!("\x1b[38;2;{k};{};7mx", 255 - k)).collect::<String>() + "\x1b[m\r\n";
+        for with_big in [false, true] {
+            let mut d = deeper(80, 3, 512);
+            fill(&mut d.g, 0, 21_000);
+            assert!(!d.g.deep().unwrap().is_empty(), "the terminal's history holds rows");
+            let room = room_of(&d.g, 1 << 16);
+            let epoch = d.g.history_numbers().0;
+            if with_big {
+                write(&mut d.g, &big);
+            }
+            fill(&mut d.g, 21_000, 42_000);
+            assert!(!d.g.deep().unwrap().is_empty());
+            let (_, used) = joined(&room, &slot_of(&d.g, 64));
+            if with_big {
+                assert_ne!(d.g.history_numbers().0, epoch, "the big row was lost: a new epoch");
+                assert_eq!(used, 0);
+            } else {
+                assert_eq!(d.g.history_numbers().0, epoch);
+                assert!(used > 0, "the same epoch: the room's rows used");
+            }
+        }
     }
 
     #[test]
