@@ -1008,6 +1008,11 @@ endif
 $(foreach file,$(TAAJ_RELEASE_KEY).seed $(TAAJ_RELEASE_KEY).pub $(TAAJ_RELEASE_KEY).cert $(TAAJ_RELEASE_ROOT),$(if $(wildcard $(file)),,$(error the release key: there is no $(file))))
 SIGNING_KEY := $(TAAJ_RELEASE_KEY)
 endif
+# The tree's key and pkgtool, for the disks test scripts make themselves
+# (kernel64/scripts/sign-disk.sh, K106, k133-k106-1): their /bin signed as
+# a real disk's is. tfstool-rs, which every such test needs, makes both.
+export TAAJ_SIGN_KEY := $(abspath $(SIGNING_KEY))
+export TAAJ_PKGTOOL := $(abspath $(PKGTOOL))
 PACKAGE_VERSION = 0.1.0
 # What `sysinfo` and the settings window's About page say they were
 # built from (K227): the commits of TheTaaJ and TheKernel, and the day.

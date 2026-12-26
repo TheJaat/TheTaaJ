@@ -1832,6 +1832,8 @@ Stage 2 runs in protected mode, where the BIOS cannot be called. For the disk it
 
 An entry's path is written the UEFI way, `\kernel\kernel.elf`. Stage 2 turns it into its file systems' form: `kernel/kernel.elf` on FAT, which compares names without case, and `KERNEL/KERNEL.ELF` on the CD, whose names are upper case. The path `default` keeps the kernel stage 2 would boot with no menu. On an installed disk that is A/B's choice, and `slot=` goes after the entry's command line (`recovery slot=a`), as in the UEFI loader. A kernel named by its file is no A/B try, so it gets no `slot=`.
 
+menu.cfg is ASCII, for both loaders (branch `k133-k106-2`). A tab is read as a space, and every other byte outside 0x20-0x7E (control bytes, DEL, UTF-8) becomes `?` before the menu draws it or hands it on. Both consoles would otherwise pass an Escape straight to a terminal. So a kernel file with a non-ASCII name cannot be named in menu.cfg.
+
 ### Why this way
 
 Entries 256, 258 and 294 have no design-decision tables. These rows come from their "Why" and "What changed" sections:
