@@ -970,11 +970,13 @@ fn map_shared(
     };
     // A program's handle: to map, never PAGER - it cannot answer, lose,
     // write or take the object's pages as its pager.
-    // Neither DUPLICATE nor TRANSFER (the fourth review): the handle
-    // cannot outlive its program's hold of the file, nor reach another
-    // program, so no mapper is left once the hold is let go - a detached
-    // object (zeros, nothing written) serves nobody who did not let go.
-    let rights = taaj::rights::READ | if target.write { taaj::rights::WRITE } else { 0 };
+    // No DUPLICATE (the fourth review): the program cannot keep a copy of
+    // the handle while it gives one away. TRANSFER stays: the kernel moves
+    // a handle in a message only with it, and has no way to take a right
+    // away on the way, so the program may still give its one handle away
+    // (and close its hold) - the receiver then maps a detached object
+    // (journal: Not done).
+    let rights = taaj::rights::READ | taaj::rights::TRANSFER | if target.write { taaj::rights::WRITE } else { 0 };
     match taaj::duplicate(shared.files[index].strong, rights) {
         Ok(copy) => {
             shared.hold(index, key, node);

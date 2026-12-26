@@ -102,8 +102,10 @@
 //! be dropped, the FILL waits (`waiting`) and is answered when room is
 //! made. A detached object's pages are the room's too, and are dropped
 //! like any other: it is no file's, so its dirty pages are taken and let
-//! go first. Only the program that let go of its hold can map it then
-//! (a program's handle can be neither duplicated nor given away).
+//! go first. A program's handle cannot be duplicated, so a detached
+//! object is mapped only by one that let go of its hold or gave its one
+//! handle away (it must be able to travel: the kernel moves it only with
+//! TRANSFER).
 //!
 //! **Which file, by node.** A request finds the object of its file by
 //! path, or by the store's identity as it is now - a file given a second
