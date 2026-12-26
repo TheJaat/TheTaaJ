@@ -47,11 +47,19 @@ for licence in LICENSE-DejaVu.txt LICENSE-OFL.txt; do
 done
 # The input methods' dictionary (K234), made for the CJK font above
 # from Unicode's Unihan (tools/unihan.sh), and Unicode's licence; the
-# kana method's words (k234-k232-rest-1), from IPAdic (tools/ipadic.sh),
-# and IPAdic's licence.
+# kana method's words (k234-k232-rest-1) with IPAdic's licence - made
+# into build/ (`make ipadic-words`, tools/ipadic.sh; IMEWORDS names
+# another copy), not kept in the repository: where it has not been made,
+# left out, and kana converts a word at a time.
 "$TFSTOOL" mkdir "$DISK" fonts/ime > /dev/null 2>&1
+WORDS=${IMEWORDS:-$HERE/build/ipadic.imewords}
 for file in unihan.imedict LICENSE-unicode ipadic.imewords LICENSE-ipadic; do
+    from=$HERE/imedict/data/$file
+    if [ "$file" = ipadic.imewords ]; then
+        from=$WORDS
+        [ -f "$from" ] || { echo "put-fonts: no $from (make ipadic-words): the kana method's words left out"; continue; }
+    fi
     "$TFSTOOL" rm "$DISK" "fonts/ime/$file" > /dev/null 2>&1
-    "$TFSTOOL" put "$DISK" "fonts/ime/$file" "$HERE/imedict/data/$file" > /dev/null || { echo "put-fonts: cannot put $file on $DISK"; exit 1; }
+    "$TFSTOOL" put "$DISK" "fonts/ime/$file" "$from" > /dev/null || { echo "put-fonts: cannot put $file on $DISK"; exit 1; }
 done
 echo "put-fonts: $count fonts in /fonts (/fonts/sans and /fonts/serif with them), the input methods' dictionary in /fonts/ime"

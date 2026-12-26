@@ -99,6 +99,11 @@ pub const PREFERRED: i32 = 3000;
 /// reading's commonest, by cost (IPAdic's longest list, こう, has 90).
 pub const PER_READING: usize = 24;
 
+/// The most words one `@words` line may hold (IPAdic's longest, こう,
+/// has 90): a longer line is refused, and `get` never reads past it -
+/// a replaced or damaged file cannot make each key read the whole file.
+pub const LINE_WORDS_MAX: usize = 128;
+
 impl<'a> Words<'a> {
     pub fn parse(text: &'a str) -> Result<Words<'a>, Error> {
         let mut lines = text.split('\n').enumerate().map(|(n, l)| (n + 1, l.trim_end_matches('\r')));
@@ -160,8 +165,8 @@ impl<'a> Words<'a> {
             if words.entries.last().is_some_and(|(before, _)| before.as_bytes() >= reading.as_bytes()) {
                 return Err(Error::OutOfOrder(number));
             }
-            for word in rest.split('\t') {
-                if words.word(word).is_none() {
+            for (n, word) in rest.split('\t').enumerate() {
+                if n >= LINE_WORDS_MAX || words.word(word).is_none() {
                     return Err(Error::Malformed(number));
                 }
             }
@@ -195,7 +200,7 @@ impl<'a> Words<'a> {
     /// The words read `reading`, in the file's order (commonest first).
     pub fn get(&self, reading: &str) -> impl Iterator<Item = Word<'a>> + '_ {
         let found = self.entries.binary_search_by(|(r, _)| r.as_bytes().cmp(reading.as_bytes())).ok().map(|n| self.entries[n].1);
-        found.into_iter().flat_map(|rest| rest.split('\t')).filter_map(|w| self.word(w))
+        found.into_iter().flat_map(|rest| rest.split('\t').take(LINE_WORDS_MAX)).filter_map(|w| self.word(w))
     }
 
     pub fn len(&self) -> usize {
@@ -216,7 +221,7 @@ impl<'a> Words<'a> {
     /// and unknown kana from its start to its end, each beginning and
     /// ending at one of `stops` (byte offsets, rising, 0 and the end
     /// among them - where a kana the method composed ends). Empty if
-    /// `reading` is.
+    /// `reading` is, or if `stops` do not rise.
     pub fn cut(&self, reading: &str, stops: &[usize]) -> Vec<Piece<'a>> {
         self.cut_preferring(reading, stops, &|_, _| false)
     }
@@ -242,6 +247,11 @@ impl<'a> Words<'a> {
             0 | 1 => return Vec::new(),
             n => n - 1,
         };
+        // Stops that do not rise are no cut (`to - from` below would
+        // wrap): the caller's mistake, answered with none.
+        if stops.windows(2).any(|pair| pair[0] >= pair[1]) {
+            return Vec::new();
+        }
         let mut nodes: Vec<Node<'a>> = Vec::new();
         // ending[s]: the nodes ending at stop s.
         let mut ending: Vec<Vec<usize>> = (0..=last).map(|_| Vec::new()).collect();
@@ -334,6 +344,7 @@ mod tests {
 
     // Two classes each side: 0 the sentence's ends, 1 everything else.
     // Particles cheap after a noun, a noun after a particle.
+    const SMALL_HEAD: &str = "imewords 1\n# a test\n@matrix 2 2\n0 10\n10 50\n@unknown 1 1 9000\n@words\n";
     const SMALL: &str = "imewords 1\n# a test\n@matrix 2 2\n0 10\n10 50\n@unknown 1 1 9000\n@words\nが\tが 1 1 100 a\nき\t木 1 1 3000\nきた\t北 1 1 2000\t来た 1 1 2500\nた\t田 1 1 3000\nわたし\t私 1 1 1000\n";
 
     fn stops(s: &str) -> std::vec::Vec<usize> {
@@ -391,6 +402,34 @@ mod tests {
         assert_eq!(pieces[0].word.unwrap().surface, "来た");
         assert_eq!(pieces[0].word.unwrap().cost, PREFERRED);
         assert_eq!(w.cut(s, &stops(s))[0].word.unwrap().surface, "北");
+    }
+
+    #[test]
+    fn stops_that_do_not_rise_cut_nothing() {
+        let words = Words::parse(SMALL).unwrap();
+        assert!(words.cut("きたが", &[0, 6, 3, 9]).is_empty());
+        assert!(words.cut("きたが", &[0, 3, 3, 9]).is_empty());
+        assert!(!words.cut("きたが", &[0, 3, 6, 9]).is_empty());
+    }
+
+    #[test]
+    fn a_line_of_too_many_words_is_refused() {
+        let line = |n: usize| {
+            let mut text = std::string::String::from(SMALL_HEAD);
+            text.push_str("か\t");
+            for i in 0..n {
+                if i > 0 {
+                    text.push('\t');
+                }
+                text.push_str("可 1 1 100");
+            }
+            text.push('\n');
+            text
+        };
+        let ok = line(LINE_WORDS_MAX);
+        let words = Words::parse(&ok).unwrap();
+        assert_eq!(words.get("か").count(), LINE_WORDS_MAX);
+        assert_eq!(Words::parse(&line(LINE_WORDS_MAX + 1)).err(), Some(Error::Malformed(8)));
     }
 
     #[test]

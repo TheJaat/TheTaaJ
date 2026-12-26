@@ -19,6 +19,9 @@ all: $(BUILD_DIR) build-bootloader build-kernel iso disk tfsdisk
 
 # Build directory
 BUILD_DIR = build
+# The kana method's words, made from IPAdic (k234-k232-rest-1; the rule
+# is by languages64-test).
+IPADIC_WORDS = $(BUILD_DIR)/ipadic.imewords
 # crypto's audited C, for each kind of code (the rule, below user64):
 # here, before any target names it as a prerequisite.
 CRYPTO_C_DIR    = $(BUILD_DIR)/crypto-c
@@ -2984,7 +2987,7 @@ $(BIGENDIAN_PARTS):
 	@true
 endif
 
-kernel64-test: $(CRYPTO_C_DIR)/host/libtaaj_audited.a
+kernel64-test: $(CRYPTO_C_DIR)/host/libtaaj_audited.a $(IPADIC_WORDS)
 	cd $(KERNEL64_DIR) && cargo test --lib --target $(HOST_TRIPLE)
 	cd kernel/abi && cargo test
 	cd input && cargo test
@@ -5011,20 +5014,17 @@ composebench64-test: iso64 cprogs64 tfstool-rs
 	@$(KERNEL64_DIR)/scripts/compose-bench.sh $(ISO64_IMG) $(COMPOSEBENCH64_LOG).disk $(COMPOSEBENCH64_LOG)
 	@echo "composebench64-test passed"
 
-GUI64_DISK_BLOCKS = 12288
 gui64-test: iso64 cprogs64 tfstool-rs
-	@# 24 MiB: the input method, gldemo, browse, clock and calendar
-	@# (APP_PROGRAMS, about 0.5 MB each but gldemo) and the site's pages
-	@# go on this disk, more than on any other. 16 MiB left 158 blocks
-	@# free of the 160 asked for (night-b5's journal entry).
-	@# 48 MiB since k234-k232-rest-1: the kana method's words (6.1 MiB)
-	@# did not fit on 32 ("put: no free blocks").
-	$(call make-test-disk,$(GUI64_LOG).disk,$(GUI64_DISK_BLOCKS),ime gldemo browse clock calendar)
+	@# A test disk (TEST_DISK_BLOCKS, 32 MiB since night-c1): the input
+	@# method, gldemo, browse, clock and calendar (APP_PROGRAMS, about
+	@# 0.5 MB each but gldemo) and the site's pages go on this disk, more
+	@# than on any other. 16 MiB left 158 blocks free of the 160 asked
+	@# for (night-b5's journal entry). The kana method's words are not
+	@# here (languages64-test has them): kana converts a word at a time.
+	$(call make-test-disk,$(GUI64_LOG).disk,$(TEST_DISK_BLOCKS),ime gldemo browse clock calendar)
 	$(call put-site,$(GUI64_LOG).disk)
-	@# The input methods' dictionary (k234-2), where put-fonts.sh puts it,
-	@# and the kana method's words (k234-k232-rest-1, 6.1 MiB).
+	@# The input methods' dictionary (k234-2), where put-fonts.sh puts it.
 	@$(TFSTOOL_RS) mkdir $(GUI64_LOG).disk fonts > /dev/null 2>&1; $(TFSTOOL_RS) mkdir $(GUI64_LOG).disk fonts/ime > /dev/null 2>&1; $(TFSTOOL_RS) put $(GUI64_LOG).disk fonts/ime/unihan.imedict imedict/data/unihan.imedict > /dev/null
-	@$(TFSTOOL_RS) put $(GUI64_LOG).disk fonts/ime/ipadic.imewords imedict/data/ipadic.imewords > /dev/null
 	@TFSTOOL=$(TFSTOOL_RS) $(KERNEL64_DIR)/scripts/gui-test.sh x86_64 $(ISO64_IMG) $(GUI64_LOG).disk $(GUI64_LOG)
 	@echo "gui64-test passed"
 
@@ -5094,24 +5094,35 @@ endif
 # Text in every language (K117): the terminal and the editor show
 # Chinese, Japanese, Korean, nine Indian scripts, Hebrew, Arabic and Thai
 # from the fonts in /fonts, and the screen is searched for each row as
-# the same code draws it on the host (languages-test.sh). 16 MiB: the
-# fonts are 4.7 MB with the terminal's bold and oblique faces (term-14),
-# 1208 blocks with their licences - more than a test disk's 2048 hold.
+# the same code draws it on the host (languages-test.sh). The fonts are
+# 4.7 MB with the terminal's bold and oblique faces (term-14), 1208
+# blocks with their licences. Since k234-k232-rest-1 the x86_64 boot
+# also types a Japanese sentence through `ime kana` with the kana
+# method's words (put-fonts.sh puts them: $(IPADIC_WORDS)).
 LANGUAGES64_LOG     = $(BUILD_DIR)/languages64.log
 LANGUAGES_A64_LOG   = $(BUILD_DIR)/aarch64/languages.log
-# 20 MiB since night-b3: with the programs night-b3's branches made
-# bigger, 16 MiB left the fonts no room ("put: no free blocks").
-# 40 MiB since k234-k232-rest-1: put-fonts.sh puts the kana method's
-# words (6.1 MiB) with the fonts.
+# 16 MiB at first; 20 MiB since night-b3 (with the programs night-b3's
+# branches made bigger, 16 MiB left the fonts no room: "put: no free
+# blocks"); then 32 MiB, 8192 blocks (this comment stayed at 20); 40
+# MiB since k234-k232-rest-1: the kana method's words (6.1 MiB).
 LANGUAGES_DISK_BLOCKS = 10240
 
-languages64-test: iso64 cprogs64 tfstool-rs
-	$(call make-test-disk,$(LANGUAGES64_LOG).disk,$(LANGUAGES_DISK_BLOCKS))
+# The kana method's words (k234-k232-rest-1): made from IPAdic, the
+# download pinned by its SHA-256 in tools/ipadic.sh (once into
+# host-tools/ipadic), never kept in the repository. The same bytes every
+# time; MKIMEWORDS_CLASSES (a tuning knob) is unset by the script.
+$(IPADIC_WORDS): tools/ipadic.sh tools/mkimewords/src/main.rs tools/mkimewords/Cargo.toml imedict/src/words.rs imedict/data/unihan.imedict imedict/data/LICENSE-ipadic
+	tools/ipadic.sh $@
+.PHONY: ipadic-words
+ipadic-words: $(IPADIC_WORDS)
+
+languages64-test: iso64 cprogs64 tfstool-rs $(IPADIC_WORDS)
+	$(call make-test-disk,$(LANGUAGES64_LOG).disk,$(LANGUAGES_DISK_BLOCKS),ime)
 	@TFSTOOL=$(TFSTOOL_RS) tools/put-fonts.sh $(LANGUAGES64_LOG).disk > /dev/null
 	@TFSTOOL=$(TFSTOOL_RS) $(KERNEL64_DIR)/scripts/languages-test.sh x86_64 $(ISO64_IMG) $(LANGUAGES64_LOG).disk $(LANGUAGES64_LOG)
 	@echo "languages64-test passed"
 
-aarch64-languages-test: kernel-aarch64 user-aarch64 cprogs-aarch64 tfstool-rs
+aarch64-languages-test: kernel-aarch64 user-aarch64 cprogs-aarch64 tfstool-rs $(IPADIC_WORDS)
 ifeq ($(HAVE_A64),yes)
 	@mkdir -p $(BUILD_DIR)/aarch64
 	$(call make-test-disk-from,$(LANGUAGES_A64_LOG).disk,$(A64_USER_BIN),$(C_A64_BIN),$(LANGUAGES_DISK_BLOCKS))

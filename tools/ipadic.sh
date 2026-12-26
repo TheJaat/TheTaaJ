@@ -1,8 +1,13 @@
 #!/bin/sh
-# ipadic.sh - makes imedict/data/ipadic.imewords, the kana method's word
-# dictionary (K234, k234-k232-rest-1), from IPAdic.
+# ipadic.sh - makes the kana method's word dictionary (K234,
+# k234-k232-rest-1), ipadic.imewords, from IPAdic.
 #
-#   usage: tools/ipadic.sh
+#   usage: tools/ipadic.sh [OUT]   (OUT: build/ipadic.imewords if not given)
+#
+# `make ipadic-words` runs it; the disks and host tests that need the
+# dictionary depend on that. It is not kept in the repository (6.1 MiB,
+# and more with each change of mkimewords): made from the pinned download
+# the same, byte for byte, every time.
 #
 # mecab-ipadic-2.7.0-20070801.tar.gz (12 MB) is not in this repository:
 # it is downloaded once into host-tools/ipadic (git ignores host-tools)
@@ -11,15 +16,16 @@
 # SHA-256 recorded here, unpacked, and its EUC-JP files turned into
 # UTF-8 beside it (iconv). tools/mkimewords then writes the dictionary,
 # keeping the Jojo kanji of imedict/data/unihan.imedict and what
-# fonts/disk/NotoSansCJK-Regular.ttf draws. The dictionary and IPAdic's
-# licence (imedict/data/LICENSE-ipadic, its COPYING) are in the
-# repository, so a build needs none of this; run it again for a new
-# IPAdic or a change to mkimewords, and commit what changed.
+# fonts/disk/NotoSansCJK-Regular.ttf draws. IPAdic's licence
+# (imedict/data/LICENSE-ipadic, its COPYING) is in the repository and is
+# checked against the download's.
 set -eu
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 VERSION=2.7.0-20070801
 URL=http://deb.debian.org/debian/pool/main/m/mecab-ipadic/mecab-ipadic_$VERSION+main.orig.tar.gz
 SHA256=b62f527d881c504576baed9c6ef6561554658b175ce6ae0096a60307e49e3523
+OUT=${1:-$ROOT/build/ipadic.imewords}
+case $OUT in /*) ;; *) OUT=$(pwd)/$OUT ;; esac
 DIR=$ROOT/host-tools/ipadic
 TAR=$DIR/mecab-ipadic-$VERSION.tar.gz
 
@@ -50,4 +56,9 @@ exec 9>&-
 cmp -s "$FILES/COPYING" "$ROOT/imedict/data/LICENSE-ipadic" \
     || { echo "ipadic: IPAdic's COPYING differs from imedict/data/LICENSE-ipadic: read it, then copy it there" >&2; exit 1; }
 cd "$ROOT/tools/mkimewords"
-CARGO_BUILD_JOBS=2 nice -n 19 cargo run --release -q -- "$FILES" "$ROOT/imedict/data/unihan.imedict" "$ROOT/fonts/disk/NotoSansCJK-Regular.ttf" "$ROOT/imedict/data/ipadic.imewords"
+mkdir -p "$(dirname "$OUT")"
+# The class count is the file's, never the caller's environment's (a
+# tuning run's MKIMEWORDS_CLASSES would make another file); written
+# beside OUT and moved, so a stopped run leaves no half file for make.
+env -u MKIMEWORDS_CLASSES CARGO_BUILD_JOBS=2 nice -n 19 cargo run --release -q -- "$FILES" "$ROOT/imedict/data/unihan.imedict" "$ROOT/fonts/disk/NotoSansCJK-Regular.ttf" "$OUT.part"
+mv "$OUT.part" "$OUT"

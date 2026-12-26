@@ -3561,10 +3561,22 @@ impl Server {
         self.apply(response);
         // The terminal's window as the monitor's scale wants it, not as
         // the terminal's size rule made it (k234-k232-rest-1) - only
-        // where the two differ: on a screen the rule describes (the
-        // standard VGA, ramfb, a GPU's one monitor at the rule's scale)
-        // a terminal started again keeps the size its window had.
-        if terminal && self.screen.layout.monitors().first().map(|m| m.desk_size()) != Some(gui::screen::desktop(self.screen.fb.width, self.screen.fb.height)) {
+        // where needed: the window not inside the first monitor's part
+        // (a new terminal sized for a framebuffer two monitors wide), or
+        // that monitor at another scale than the size rule gives its own
+        // pixels (a dpi's, or chosen by hand) while the window is the
+        // size the rule made. A terminal started again with a size its
+        // user gave it keeps that size, with one monitor or several.
+        let needed = terminal && self.screen.layout.monitors().first().is_some_and(|m| {
+            let (width, height) = m.desk_size();
+            let Some((frame, content)) = self.desktop.window(id).map(|w| (w.frame(), w.content)) else { return false };
+            let fits = frame.width <= width && frame.height <= height;
+            let (rule_width, rule_height) = gui::screen::desktop(self.screen.fb.width, self.screen.fb.height);
+            let ruled = gui::terminal::place(rule_width, rule_height, font::WIDTH, font::HEIGHT, console::MAX_COLUMNS, console::MAX_ROWS)
+                .is_some_and(|place| (place.content_width, place.content_height) == (content.width, content.height));
+            !fits || ((width, height) != gui::screen::desktop(m.width, m.height) && ruled)
+        });
+        if needed {
             self.fit_terminal();
         }
     }

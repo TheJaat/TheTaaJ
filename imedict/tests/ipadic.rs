@@ -1,4 +1,4 @@
-//! The real word dictionary (data/ipadic.imewords, k234-k232-rest-1):
+//! The real word dictionary (build/ipadic.imewords, made by `make ipadic-words`; k234-k232-rest-1):
 //! it is read whole, and sentences typed in kana are cut into the words
 //! a reader would write.
 
@@ -7,7 +7,12 @@ use imedict::words::{phrases, Words};
 fn words() -> &'static Words<'static> {
     static TEXT: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     static WORDS: std::sync::OnceLock<Words<'static>> = std::sync::OnceLock::new();
-    let text = TEXT.get_or_init(|| std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/data/ipadic.imewords")).unwrap());
+    let text = TEXT.get_or_init(|| {
+            // Made by `make ipadic-words` (tools/ipadic.sh), not kept in
+            // the repository; IMEWORDS names another copy.
+            let path = std::env::var("IMEWORDS").unwrap_or_else(|_| std::string::String::from(concat!(env!("CARGO_MANIFEST_DIR"), "/../build/ipadic.imewords")));
+            std::fs::read_to_string(&path).unwrap_or_else(|error| panic!("{path}: {error} - run `make ipadic-words` first"))
+        });
     WORDS.get_or_init(|| Words::parse(text).unwrap())
 }
 

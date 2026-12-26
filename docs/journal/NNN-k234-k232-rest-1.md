@@ -19,7 +19,7 @@ No window event, display message or abi number was needed: the terminal is fitte
 
 - **The dictionary: IPAdic 2.7.0** (mecab-ipadic-2.7.0-20070801), MeCab's standard Japanese dictionary. Its licence (ICOT's, then NAIST's: use, copy, change and give away, the notice kept) is in `imedict/data/LICENSE-ipadic`, its COPYING as ASCII (two stray 0xF7 bytes in the original). `tools/ipadic.sh` downloads Debian's copy of the original tarball, checks its SHA-256 (b62f527d...3523), converts EUC-JP to UTF-8, checks the licence against the kept one and runs `tools/mkimewords`.
   - Rejected: Mozc's dictionary (larger and tuned for input, but its data mixes sources and licences); SKK's (readings only - no costs to choose a cut by).
-- **`tools/mkimewords`** (a host crate, three unit tests) makes `imedict/data/ipadic.imewords` (6.1 MiB, 88533 readings):
+- **`tools/mkimewords`** (a host crate, three unit tests) makes `build/ipadic.imewords` (6.1 MiB, 88533 readings; `make ipadic-words`, which the disks and host tests needing it depend on - not kept in the repository since the review, below):
   - Left out: names, organisations, proper nouns other than places, symbols; places other than countries unless common (cost under 6000); a surface with a kanji not Jōyō (unihan.imedict's kana section) or not in the disk's CJK font.
   - Kana-only verbs and adjectives only for the lemmas people write in kana (いる ある する なる できる ...); their kanji forms (居る 有る 為る 成る ...) and katakana surfaces cost 3000 more, as do two rare lemmas (逝く, 鋳る) - IPAdic's costs are for reading text, where 居ます is as likely as います.
   - IPAdic's 1316 x 1316 connection matrix clustered to 500 x 500 classes (k-means, a fixed seed, xorshift; context 0, the sentence's ends, kept alone): seven times smaller, the same cuts on the test sentences (192 and 320 classes cut them worse). Made twice: the same bytes.
@@ -29,7 +29,7 @@ No window event, display message or abi number was needed: the terminal is fitte
   - ime-6's everyday words are preferred (cost at most 3000) where they stand alone: にほん is 日本, not 二本, and 本 the counter is not.
   - **Space** commits the whole conversion; **Enter** the kana. The candidates are the first phrase's: its best text, the other words of its head's reading, ime-6's, Unihan's single kanji (each with the phrase's tail), hiragana, katakana. A digit commits that phrase and leaves the rest composed. A full composition commits its first phrase's best text.
   - `Candidate` holds its text (a fixed buffer, cut at a char boundary), no longer a `&'static str`.
-- **`ime`** loads `fonts/ime/ipadic.imewords` (8 MiB at most) only when it holds the kana method (`[ime] words: 88533 readings`), and shows " space: [first]rest".
+- **`ime`** loads `fonts/ime/ipadic.imewords` (8 MiB at most, one allocation of its size) at the kana method's first key (`[ime] words: 88533 readings`), and shows " space: [first]rest".
 
 ### Oriya (`input::ime`)
 
@@ -60,7 +60,7 @@ No window event, display message or abi number was needed: the terminal is fitte
    - **Proof:** `kana_sentences_convert_as_written` and the gui64 steps test pass; mutants 0 and 4 below are caught.
 2. **Katakana and kanji of kana verbs won** (ホン, アリガトウ, 居ます), and 逝った, 鋳ます: IPAdic's costs are an analyser's. **Fix:** the 3000 penalties above. **Proof:** the sentence tests.
 3. **Oriya's ya-phala written as ଯ** at first. **Evidence:** HarfBuzz's reference for ବିଦ୍ୟା uses ୟ (its glyph 211, the ya-phala). **Fix:** ୟ after the first letter. **Proof:** `oriya_by_itrans_spelling`; mutant 5.
-4. **gui64-test's disk had no room** for the 6.1 MiB words: `put: no free blocks`. **Fix:** its disk 48 MiB (`GUI64_DISK_BLOCKS`). **Proof:** the boot below.
+4. **gui64-test's disk had no room** for the 6.1 MiB words: `put: no free blocks`. **Fix:** its disk 48 MiB (`GUI64_DISK_BLOCKS`). **Proof:** the boot below. (Undone after the review: the words are languages64-test's now, gui64's disk 32 MiB again - review item 2.)
 5. **A terminal fitted to a 2560-wide monitor at scale 1 would ask past SIZE_MAX** (141 columns of 18 pixels, 2550): found reading the diff before the boot - `Window::resize` refuses past 2048 and the terminal would have stayed at its old size. **Fix:** columns and rows cut to what fits in 2048, still centred. **Proof:** screen64-test's two-monitor boot below: `fitted to a 2560x1440 desktop: 2040x1252 at (259, 136), 169x62 cells`.
 6. **A terminal started again lost the size its user gave it.**
    - **Evidence:** gui64-test's first boot under the merged test: `FAIL: the wallpaper was not drawn, or not taken away (K231)` - 98041 desk pixels changed, under its 100000. The log: window 7, the terminal started again with its kept 80x30 (972x612), then `the terminal's window fitted to a 1024x768 desktop: 984x632 ..., 81x31 cells` - bigger, covering more of the desk.
@@ -72,6 +72,18 @@ No window event, display message or abi number was needed: the terminal is fitte
    - **Cause:** `use_layout`'s Hello told the window manager the terminal at its size fitted for the 2560x1440 desktop (2040x1252) just after the desktop became 1280x720; the manager's copy (`Desktop::open`) refused it as too big, so it had no window 1 and its cycle went 4 -> 2. A window bigger than a desktop made smaller is refused there in general (desktop-k232-1 keeps windows' sizes across scales); only the terminal is made that big by this branch.
    - **Fix:** when the terminal answers a fit, the display sends Hello again (`terminal_refit`), now that it fits.
    - **Proof:** `composebench64-test COMPOSE_BOOTS=gpu-2560` passed: `Cycle`, `focus: window 1 "terminal"`, the bench on the 1280x720 desktop doubled.
+
+## Bugs found by review
+
+The branch's independent review (TheJat-WSL's reviewer, before push) found no blocking bug; these seven changes were asked for and made in new commits:
+
+1. **The 6.4 MB word file was committed.** It would have been the repository's largest file, and every tuning of mkimewords another 6 MB of history. **Fix:** removed from the tree; `make ipadic-words` makes `build/ipadic.imewords` from the pinned download (tools/ipadic.sh takes the output path, writes it beside and moves it, and unsets MKIMEWORDS_CLASSES); kernel64-test (the host tests), languages64-test and aarch64-languages-test depend on it; put-fonts.sh takes it from build/ (or IMEWORDS) and leaves it out, saying so, where it was not made; the host tests read it there and say to run `make ipadic-words` when it is missing. **Proof:** the made file is byte for byte the one committed before (md5 a10c7a52...); the host tests pass on it.
+2. **gui64's disk grew to 48 MiB for it.** **Fix:** back to TEST_DISK_BLOCKS, the words not put there; gui64-test's kana steps are k234-ime-2's again (watashiha 1 私, space は, chuu 1 中) with a check that no words were read; the sentence steps (私は, 学校に行きます, chuu 5 中, the `[ime] words` line) moved to languages64-test, whose disk has the words (`ime` added to it). The disk-size comments were stale ("24 MiB" for gui64's 32, "16" and "20 MiB" for languages' 32): written as they are.
+3. **The words were read at the first key whenever kana was held** (a 14 MB peak: a vector doubling, then copied to fit; and a pause for a Korean typist who never turns to kana). **Fix:** read at the kana method's first key (`look_for_words`), into one allocation of the file's size (`stat` first) kept as it is (`String::leak`, no copy to fit). **Proof:** languages64-test's `[ime] words` line comes after `ime kana`'s first key; gui64's ime, which never finds the file, starts as before.
+4. **`cut_preferring` trusted its stops to rise** (`to - from` would wrap) and **`get` read a reading's whole line**, however long a replaced file made it. **Fix:** stops that do not rise cut nothing; a line of more than LINE_WORDS_MAX (128; IPAdic's longest has 90) is refused by `parse`, and `get` reads no more. **Proof:** `stops_that_do_not_rise_cut_nothing`, `a_line_of_too_many_words_is_refused`.
+5. **A terminal started again on two monitors always refitted** - the open-time test compared the first monitor with the size rule of the whole framebuffer, two monitors wide. **Fix:** fitted on opening when its window is not inside the first monitor's part, or when that monitor is at another scale than the size rule gives its own pixels and the window is the size the rule made; a size its user gave it, that fits, is kept.
+6. **Oriya could not write ଯ after a word's first letter** (ସୂର୍ଯ୍ୟ, କାର୍ଯ୍ୟ, ଶଯ୍ୟା). **Fix:** Y is ଯ anywhere ("sUrYya", "kArYya", "shaYyA"). **Proof:** `oriya_by_itrans_spelling`, with the code points of ସୂର୍ଯ୍ୟ.
+7. **Whether the fitted terminal is sharp** was not said. It is not: the terminal does not declare `scales` (`Window::scales`), so the display asks it for the logical size and shows its pixels at the monitor's scale - at scale 2 doubled, never a buffer past 2048 (the cap is on the logical size).
 
 ## Tests
 
@@ -100,7 +112,9 @@ Boots (x86_64 under KVM), one at a time through the boot slot:
 cd input && cargo test --lib
 cd imedict && cargo test
 python3 tools/xkb-tables.py --check input/src/lib.rs   # needs libxkbcommon and xkeyboard-config
-make gui64-test          # kana sentence, Oriya, German AltGr
+make ipadic-words        # build/ipadic.imewords, from the pinned download
+make gui64-test          # kana a word at a time, Oriya, German AltGr
+make languages64-test    # the kana sentence, with the words
 make screen64-test       # the terminal fitted at scale 1 and 2
 make composebench64-test COMPOSE_BOOTS=gpu-2560
 make aarch64-gui-test boot64-test quickboot64-test
@@ -108,7 +122,7 @@ make aarch64-gui-test boot64-test quickboot64-test
 
 By hand: `ime kana &`, Ctrl+Space, type `watashihagakkouniikimasu` - the window shows "space: [私は]学校に行きます"; space commits it, 1 commits 私は alone. `ime oriya &`, `oRiA` space: ଓଡ଼ିଆ. `display layout de`, AltGr+Shift+Q: Ω.
 
-To make the word file again: `tools/ipadic.sh` (downloads 12 MB into host-tools/ipadic, checks its SHA-256).
+The word file: `make ipadic-words` (tools/ipadic.sh: downloads 12 MB once into host-tools/ipadic, checks its SHA-256, writes build/ipadic.imewords).
 
 Reviewed: the whole `git diff --cached` of both repositories, before each commit, as a reviewer - the lattice's bounds (stops past the reading, char boundaries, an empty composition, a reading with no stop), `Words::parse` on bad input (each refusal tested), `Candidate::new` cutting at a char boundary, the 8 MiB cap on the file `ime` reads, the display's fit for a monitor with no room (`place` None: nothing done) and past SIZE_MAX (bug 5), no new capability or handle (the terminal is asked through its existing window channel), no debug output left (the `debug_nihon` test removed). Found by that reading: bug 5 (a fit past SIZE_MAX). Found by the boots, not by reading: bugs 6 and 7 - the fit's effect on a kept window size and on the window manager's copy; each fix's diff was read again before its commit.
 

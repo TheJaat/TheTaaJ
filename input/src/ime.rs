@@ -1265,7 +1265,9 @@ impl Script {
             // ଢ଼ (ଓଡ଼ିଆ "oRiA"), ITRANS's spelling of ड़ ढ़, left
             // decomposed (ଡ + ଼) as U+0B5C and U+0B5D are composition
             // exclusions.
-            Script::Oriya => &[("w", Sound::Consonant("ୱ")), ("R", Sound::Consonant("ड\u{093C}")), ("Rh", Sound::Consonant("ढ\u{093C}"))],
+            // Y: ଯ where y would be ୟ - after the first letter, as in
+            // ସୂର୍ଯ୍ୟ "sUrYya", କାର୍ଯ୍ୟ "kArYya", ଶଯ୍ୟା "shaYyA".
+            Script::Oriya => &[("w", Sound::Consonant("ୱ")), ("R", Sound::Consonant("ड\u{093C}")), ("Rh", Sound::Consonant("ढ\u{093C}")), ("Y", Sound::Consonant("ଯ"))],
             Script::Telugu | Script::Kannada => DRAVIDIAN,
             // Tamil and Malayalam: zh ऴ (ழ ഴ - "tamizh", "malayALam"'s
             // neighbour "kozhikkODu").
@@ -2298,6 +2300,12 @@ mod tests {
         // ya-phala, virama and ୟ).
         assert_eq!(o("bijaya"), "ବିଜୟ");
         assert_eq!(o("yoga"), "ଯୋଗ");
+        // Y: ଯ after the first letter too (review of k234-k232-rest-1).
+        assert_eq!(o("sUrYya"), "ସୂର୍ଯ୍ୟ");
+        assert_eq!(o("kArYya"), "କାର୍ଯ୍ୟ");
+        assert_eq!(o("shaYyA"), "ଶଯ୍ୟା");
+        assert_eq!(o("sUrYya"), "\u{0B38}\u{0B42}\u{0B30}\u{0B4D}\u{0B2F}\u{0B4D}\u{0B5F}");
+        assert_eq!(o("Yoga"), "ଯୋଗ");
         assert_eq!(o("Rhaka"), "ଢ଼କ");
         // Not Dravidian: the last consonant keeps its a, no virama.
         assert_eq!(o("bhArata"), "ଭାରତ");
@@ -2856,7 +2864,12 @@ mod tests {
     fn ipadic() -> &'static imedict::words::Words<'static> {
         static TEXT: std::sync::OnceLock<std::string::String> = std::sync::OnceLock::new();
         static WORDS: std::sync::OnceLock<imedict::words::Words<'static>> = std::sync::OnceLock::new();
-        let text = TEXT.get_or_init(|| std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../imedict/data/ipadic.imewords")).unwrap());
+        let text = TEXT.get_or_init(|| {
+            // Made by `make ipadic-words` (tools/ipadic.sh), not kept in
+            // the repository; IMEWORDS names another copy.
+            let path = std::env::var("IMEWORDS").unwrap_or_else(|_| std::string::String::from(concat!(env!("CARGO_MANIFEST_DIR"), "/../build/ipadic.imewords")));
+            std::fs::read_to_string(&path).unwrap_or_else(|error| panic!("{path}: {error} - run `make ipadic-words` first"))
+        });
         WORDS.get_or_init(|| imedict::words::Words::parse(text).unwrap())
     }
 
@@ -2973,18 +2986,30 @@ mod tests {
         assert_eq!(shown(&pinyin)[0], "你好");
     }
 
-    /// gui64-test's kana steps (k234-k232-rest-1), with the dictionaries
-    /// its disk has: what each key commits.
+    fn step(ime: &mut Ime, letters: &str, key: Key) -> std::string::String {
+        typed(ime, letters);
+        assert!(matches!(ime.key(key), Outcome::Commit { .. }), "{letters}");
+        std::string::String::from(core::str::from_utf8(ime.committed()).unwrap())
+    }
+
+    /// gui64-test's kana steps, with the dictionary its disk has (Unihan's,
+    /// not the words): what each key commits.
     #[test]
     fn gui64_test_s_kana_steps_commit_what_it_expects() {
-        fn step(ime: &mut Ime, letters: &str, key: Key) -> std::string::String {
-            typed(ime, letters);
-            assert!(matches!(ime.key(key), Outcome::Commit { .. }), "{letters}");
-            std::string::String::from(core::str::from_utf8(ime.committed()).unwrap())
-        }
-        let mut ime = kana_with_words();
+        let mut ime = Ime::new(Method::Kana);
+        ime.set_dictionary(dictionary());
         assert_eq!(step(&mut ime, "ka", Key::Enter), "か");
         assert_eq!(step(&mut ime, "nihon", Key::Char('1')), "日本");
+        assert_eq!(step(&mut ime, "watashiha", Key::Char('1')), "私");
+        assert_eq!(step(&mut ime, "", Key::Char(' ')), "は");
+        assert_eq!(step(&mut ime, "chuu", Key::Char('1')), "中");
+    }
+
+    /// languages64-test's kana steps (k234-k232-rest-1), with the words
+    /// its disk has: what each key commits.
+    #[test]
+    fn languages64_test_s_kana_steps_commit_what_it_expects() {
+        let mut ime = kana_with_words();
         assert_eq!(step(&mut ime, "watashihagakkouniikimasu", Key::Char('1')), "私は");
         assert_eq!(step(&mut ime, "", Key::Char(' ')), "学校に行きます");
         // ちゅう alone is 宙 (IPAdic's 中 read so is a suffix); 中 is the

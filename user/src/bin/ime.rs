@@ -77,7 +77,23 @@ macro_rules! log {
 /// first key), leaked to be `'static`; None, said with `otherwise`, if
 /// it is missing, too long or not UTF-8.
 fn read_text(files: &taaj::files::Files, path: &str, max: usize, otherwise: &str) -> Option<&'static str> {
-    let mut bytes = alloc::vec::Vec::new();
+    // Its size asked first, so the bytes are one allocation of that
+    // size, kept as they are - not a vector doubling as it fills and
+    // then copied to fit (twice the file at its peak: 14 MB for the
+    // kana method's words). A file that grows while read is still cut
+    // at `max`.
+    let size = match files.stat(path) {
+        Ok((_, size)) => size,
+        Err(error) => {
+            log!("no {path} ({}): {otherwise}", error.describe());
+            return None;
+        }
+    };
+    if size > max as u64 {
+        log!("{path} is longer than {} KiB: {otherwise}", max / 1024);
+        return None;
+    }
+    let mut bytes = alloc::vec::Vec::with_capacity(size as usize);
     let mut too_long = false;
     let read = files.read(path, |piece| {
         if too_long || bytes.len() + piece.len() > max {
@@ -99,7 +115,7 @@ fn read_text(files: &taaj::files::Files, path: &str, max: usize, otherwise: &str
         log!("{path} is not UTF-8: {otherwise}");
         return None;
     };
-    Some(alloc::boxed::Box::leak(text.into_boxed_str()))
+    Some(text.leak())
 }
 
 struct Composer {
@@ -113,6 +129,10 @@ struct Composer {
     /// The big dictionary (k234-2) has been looked for: read once, at
     /// the first key while on - never on the way of a key after.
     looked_for_dictionary: bool,
+    /// The kana method's words looked for (k234-k232-rest-1): at the
+    /// first key the kana method takes, not before - a program holding
+    /// Korean and kana that is never turned to kana never reads them.
+    looked_for_words: bool,
 }
 
 impl Composer {
@@ -189,8 +209,6 @@ impl Composer {
     /// The big dictionary read from the disk (k234-2), once: given to
     /// the method for as long as the program runs (so leaked, to be
     /// `'static` as candidates are). Without it, the built-in tables.
-    /// And (k234-k232-rest-1) the kana method's word dictionary, if kana
-    /// is one of the methods held: without it, a word at a time.
     fn look_for_dictionary(&mut self) {
         if self.looked_for_dictionary {
             return;
@@ -207,9 +225,17 @@ impl Composer {
                 Err(error) => log!("{DICTIONARY} refused ({error:?}): the built-in tables only"),
             }
         }
-        if !self.methods.all().contains(&Method::Kana) {
+    }
+
+    /// The kana method's word dictionary (k234-k232-rest-1), once, at
+    /// the first key the kana method takes: without it, kana converts a
+    /// word at a time.
+    fn look_for_words(&mut self) {
+        if self.looked_for_words {
             return;
         }
+        self.looked_for_words = true;
+        let Some(files) = taaj::file_service() else { return };
         if let Some(text) = read_text(&files, WORDS, WORDS_MAX, "kana converts a word at a time") {
             match imedict::words::Words::parse(text) {
                 Ok(words) => {
@@ -251,7 +277,7 @@ fn main() -> i64 {
         None => gui::glyphs::Glyphs::new(TEXT_SCALE as usize),
     };
     let theme = Theme::new(window.format());
-    let mut ime = Composer { window, theme, looks: Looks::default(), ime: Ime::new(method), methods, glyphs, looked_for_dictionary: false };
+    let mut ime = Composer { window, theme, looks: Looks::default(), ime: Ime::new(method), methods, glyphs, looked_for_dictionary: false, looked_for_words: false };
     ime.window.input_method();
     ime.draw();
     if methods.several() {
@@ -292,6 +318,9 @@ fn main() -> i64 {
             Event::Key(bytes) => {
                 if !ime.ime.method().is_indic() {
                     ime.look_for_dictionary();
+                }
+                if ime.ime.method() == Method::Kana {
+                    ime.look_for_words();
                 }
                 let outcome = match input::ime::key_of(bytes) {
                     Some(key) => ime.ime.key(key),
