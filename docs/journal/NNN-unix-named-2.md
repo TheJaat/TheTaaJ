@@ -1,6 +1,6 @@
 # K264, unix-named-2: named AF_UNIX sockets after review - a client's share of the ports, a refused send that keeps the listener, a port tied to its node, one name per socket, nobody's credentials
 
-*Journal entry · TheJat-WSL, 2026-12-25. From unix-named-1 (TheTaaJ c310c2a3e, TheKernel 5376423d); branch `unix-named-2` in both, new commits only. The fixes an independent review of unix-named-1 asked for.*
+*Journal entry · TheJat-WSL, 2026-12-25. From unix-named-1 (TheTaaJ c310c2a3e, TheKernel 5376423d); branch `unix-named-2` in both, new commits only. The fixes an independent review of unix-named-1 asked for, and then those a second review of this branch asked for (2026-12-26, "Bugs found by the second review").*
 
 ## Step 0: what was there before
 
@@ -21,7 +21,7 @@
 
 ## The design of each fix (written before the code)
 
-- **D, a client's share**: `Node::client` (nodes.rs): ROOT is client 0, ROOT_READ_ONLY 1; an OPEN (or a VIEW open, or a TWIN) on one of them gets a new number, never given twice while the service runs; an OPEN or TWIN on any other node takes that node's number. A session's view, its /tmp directory and everything opened from them are one client; so is a program's private root. `CLIENT_PORTS_MAX` = 32 ports per client; at the limit a bind first lets go of that client's own ports whose listeners are gone, then is Full (ENOBUFS). PORTS_MAX stays as the bound of the whole table, swept of everyone's gone ports first, as before. Ports a restarted service takes back from its hold have no client recorded (the hold's node bytes do not say it): they are counted under `RESTORED`, against PORTS_MAX only.
+- **D, a client's share**: `Node::client` (nodes.rs): ROOT is client 0, ROOT_READ_ONLY 1; an OPEN (or a VIEW open, or a TWIN) on one of them gets a new number, never given twice while the service runs; an OPEN or TWIN on any other node takes that node's number. A session's view, its /tmp directory and everything opened from them are one client; so is a program's private root. `CLIENT_PORTS_MAX` = 32 ports per client; at the limit a bind first lets go of that client's own ports whose listeners are gone, then is Full (ENOBUFS). PORTS_MAX stays as the bound of the whole table, swept of everyone's gone ports first, as before. (First round: ports a restarted service took back were counted under `RESTORED`, against PORTS_MAX only; the second review showed that wrong - see its bug 1.)
 - **E, a refused send**: `Sent::Closed` only for PeerClosed. QueueFull and OutOfMemory are `Sent::Full` (WouldBlock: EAGAIN, a blocking connect tries again); anything else the kernel refuses (InvalidArgument - K66's cycle check - a right missing, not a handle) is `Sent::Refused`: ECONNREFUSED to the connector, the port kept. **Can never-accepting listeners push the service to OutOfMemory?** No: a port takes 32 messages at most (the kernel's QueueFull past them), each 5 bytes, so all 256 ports full hold 40 KiB of the service's 4 MiB MessageBytes - a pending connection already has a backlog, the channel's, and listen's backlog has nothing to add. OutOfMemory is still answered as a refusal for now, never as the listener gone.
 - **F, SO_PEERCRED**: uid and gid 65534 (Linux's overflow id, nobody), never 0; said never to be authority in sys/socket.h, libc and here.
 - **A port tied to its node**: `Store::socket_identity(path)` - by default the node's stamp; TaajFS's inode stamp is the generation of the commit that made it, which renames and changes of owner, mode and times keep (`set_meta` writes a v8 inode with its stamp; a socket has no bytes to change it) - with the volume's id mixed in, so a node of another volume mounted there, made in a commit of the same number, is not taken for it. The memory store gives a socket a stamp of its own when made. A port keeps the identity of the node it was bound for; a connect compares it with the node there now - another: Refused, the port let go. The hold keeps it too, and a restarted service takes a port back only if the node is still that one. (A roll back to a snapshot taken *after* the bind brings the very node back: the same identity, and its listener keeps it - which is right: it is the node it bound.)
@@ -75,11 +75,62 @@
     - **Fix**: `link_node` in lib.rs, the one LINK both call.
     - **Proof**: `a_second_name_on_disk_and_none_in_memory` now links a socket through a channel (`Nodes`) and gets NotPermitted; the mutant that takes `Nodes::dispatch` past `link_node` is caught; clib's check passes in the boot below.
 
+## Bugs found by the second review
+
+The second review (2026-12-26) confirmed the LINK, rename, sweep, send-error and handle fixes, and found these. Each fix came with a test that failed first.
+
+1. **A service restart gave every client its share anew** (nodes.rs `restore`, sockets.rs `Ports::restore`).
+   - **Evidence**: each restored node got a new client, so a session with N directories open came back as N clients, N x 32 ports; restored ports were RESTORED, counted against no client. The first round's reason - "changing the node bytes would break an upgrade" - did not hold: this branch had already changed the port's bytes (the node at 12..20).
+   - **Fix**: a node's record carries its client (flag CLIENT, 4, in the fourth byte; eight bytes after the first four); a port's carries it at 20..28. The new service maps the old numbers to its own (`Nodes::restored_client`: the roots' stay 0 and 1; any other a new number, the same for every node and port of that old client, never one it gave itself). A record from before (no flag) is still read: a view's nodes by their home one client, any other node a client of its own. `RESTORED` is gone.
+   - **Proof**: `a_restored_node_is_still_its_clients` (a session's view, file and directory one client after the restart; a private root and what it opened another; neither taken for a client the new service made first; old records grouped by home), `one_client_takes_no_more_than_its_share_...` (32 restored ports of a client: its 33rd bind Full, another client's fine), the hold test reads the client back; mutants 1-7 below.
+2. **Every program given the root bound as client 0** (user/src/files.rs `private_root_takes`).
+   - **Evidence**: SOCK_BIND and SOCK_CONNECT were not among the requests a program sends on its private root, so every root holder - init's shell, every system service - bound on the root's own channel, client 0: one could fill the 32 and refuse the rest. And a TWIN or OPEN on the root makes a new client each time.
+   - **Fix**: both go on the private root, which is opened at once for them (not after three requests, which would count a program's first binds against client 0). The second half - a root holder minting clients - cannot be fixed without the service telling root holders apart: "What is left".
+   - **Proof**: clib's new check: this program fills its 32 on the disk (its directory, through the root) and another program (`clib unix-listener`) still binds there. Without the files.rs change (built and booted so, before the change): FAILED - see the Testing note; with it, passed.
+3. **Two socket nodes could share an identity** (taajfs `next_stamp`).
+   - **Evidence**: the stamp is the next commit's generation, and the file service commits a group of up to GROUP_MAX (32) requests at once: sockets made in one group had one stamp, so a port bound for one matched another put at its path by a rename and a roll back. Volumes with no id all mixed the same zeros.
+   - **Fix**: `Volume::make_socket` commits what is held before the socket (`commit_held_first`), so each socket's node is made in a commit of its own number; generations only go up (a roll back is a commit). The exact bound is written at `DiskStore::socket_identity`: unique per volume for 2^32 commits; across volumes, two with no id (only possible where the service has no random bytes, as every change gives an id first otherwise) may collide, and FNV-1a's 64 bits about 1 in 2^64.
+   - **Proof**: `sockets_made_in_one_held_group_each_have_a_stamp_of_their_own` (four sockets, three in one held group with a file between: four stamps); mutant 14.
+4. **The weaker ones**:
+   - **A send refused for the port itself kept the port**: `sockets::sent` - a refusal that is neither no room nor PeerClosed asks whether the port is still a usable channel (`port_end`, without waiting); if not, it is the listener's doing and the port goes (Closed). Proof: `a_send_refused_for_the_port_itself_says_it_is_gone`; mutant 8.
+   - **Stale ports lingered when a connect stopped before the port** (nothing there, a file, a directory, a link): `forget_stale` / `Ports::stale` - the port at that path goes if the node there is not its own (NotFound, NotSupported, another identity); a disk not there now keeps it. Proof: `a_connect_that_finds_no_socket_lets_a_stale_port_go`; mutants 9-11.
+   - **The watch's Made note came before the port was kept**: `bind_node` notes nothing now; `bound_note` after `ports.bind` succeeds. Proof: `a_binds_watch_note_waits_for_its_port`; mutant 13. (Mutant 12 showed `bound_note`'s own watching check was `Nodes::note`'s again: removed.)
+   - **0xFF was "kept" by a comment**: the IDL tool takes `reserved BYTE` (refused for a request, and a request for it), writes `RESERVED` and `OPS` for such a protocol (files only: the other 22 protocols are written out byte for byte as before), and files.idl reserves 127. `a_sockets_connection_is_no_request` is built from `protocols::files::OPS` and `RESERVED`. Proof: the IDL's tests; mutants 15-17.
+   - **The version raise**: undoing it was not taken (two commits each way, the pattern of every TaajFS raise); all the cases are written at `Volume::make_socket` and under "What is left", and the cases refused before it are tested (a name taken, a missing directory, a quota).
+   - **"One program's share"** was the wrong words: it is one client's - a session's programs share their view and /tmp. clib, files.idl, sockets.rs and the Testing note say so now.
+   - **SO_PEERCRED 65534**: kept; "What is left" says what it breaks and when to revisit.
+   - **The test count**: the first round's taajfs count was 428, not 429; with the second round's test it is 429.
+
 ## Tests
 
-- **Host**: fileserver 266 + 7 + 3 (new: the client numbering, a socket's identity with its volume's id, the share, room before the node, the version not raised, link refused, a stale port refused, a recreated node and a rolled-back one, the connection byte); taajfs 429 + 24 + 22 + 8 (link refused and the stamp kept through mode, owner, times and a rename; the quota asked before the raise); tfstool-rs 20 + 12 (the dump of a socket).
+- **Host**: fileserver 266 + 7 + 3 (new: the client numbering, a socket's identity with its volume's id, the share, room before the node, the version not raised, link refused, a stale port refused, a recreated node and a rolled-back one, the connection byte); taajfs 428 + 24 + 22 + 8 (link refused and the stamp kept through mode, owner, times and a rename; the quota asked before the raise); tfstool-rs 20 + 12 (the dump of a socket).
 - **clib** (`named_sockets`, and `named_sockets_shared` at its end): the share (32, ENOBUFS, no node, room after a close), link of a socket on the disk EPERM, chmod of a socket on the disk and its listener still reached, SO_PEERCRED's uid and gid 65534.
-- **Hand mutants**, each applied alone in a copy of the crates (build/mut), the crate's tests run, the file restored (`un2-mutants.py` in the lane's scratchpad):
+- **Second round, host**: fileserver 270 + 7 + 3 (restored clients, restored ports' share, the send's outcome, stale ports on an early refusal, the watch note after the port, the connection byte from OPS); taajfs 429 + 24 + 22 + 8 (stamps in one held group; refused before the raise); tools/idl 6 (reserved bytes); `make idl-check`.
+- **Second round, hand mutants** (build/mut-un2b, each alone, the crate's tests run, a mutant counted caught only if a test failed): 16 of 17 caught; 12 missed because `bound_note`'s watching check repeated `Nodes::note`'s - the check removed.
+
+| # | Where | Mutant | Caught by |
+|---|---|---|---|
+| 1 | nodes.rs restore | a restored node a client of its own again | a_restored_node_is_still_its_clients |
+| 2 | nodes.rs restored_client | an old client numbered anew each time | the same |
+| 3 | nodes.rs restored_client | the roots' clients renumbered | the same |
+| 4 | nodes.rs restore | an old record's view not grouped by home | the same |
+| 5 | nodes.rs describe | the CLIENT flag left out | the same, open_files_are_kept_while_the_disk_is_gone, and the restore tests |
+| 6 | sockets.rs Port::from_bytes | the client not read back | the_hold_is_told_... |
+| 7 | sockets.rs Ports::restore | a restored port nobody's | one_client_takes_no_more_than_its_share_... |
+| 8 | sockets.rs sent | a refusal never asks after the port | a_send_refused_for_the_port_itself_says_it_is_gone |
+| 9 | sockets.rs stale | another socket's identity not stale | a_connect_that_finds_no_socket_lets_a_stale_port_go |
+| 10 | sockets.rs stale | no socket there not stale | the same |
+| 11 | sockets.rs forget_stale | the path from the root, not the channel's | the same |
+| 12 | sockets.rs bound_note | a note with nobody watching | missed: `Nodes::note` checks it - the repeated check removed |
+| 13 | sockets.rs bind_node | the note made before the port is kept | a_binds_watch_note_waits_for_its_port |
+| 14 | volume.rs make_socket | held changes not committed before a socket | sockets_made_in_one_held_group_... |
+| 15 | idl lib.rs | a request given a reserved byte | what_is_wrong_is_said_with_its_line |
+| 16 | idl lib.rs | a byte reserved after a request has it | the same |
+| 17 | idl lib.rs | OPS without Version | a_reserved_byte_is_no_requests_and_is_written_out |
+
+The files.rs routing has no host test (the user crate is built for TheTaaJ only): its test is clib's, which failed without it - "clib: FAILED: named socket: this program's share full, another program binds on the same root" (library: 2 of 861 checks failed, the second its child's exit) - and passed with it.
+
+- **First round, hand mutants**, each applied alone in a copy of the crates (build/mut), the crate's tests run, the file restored (`un2-mutants.py` in the lane's scratchpad):
 
 | # | Where | Mutant | Caught by |
 |---|---|---|---|
@@ -104,33 +155,40 @@
 | 19 | disk.rs mix_identity | the volume's id left out | a_socket_nodes_identity_is_its_volumes_too_... |
 | 20 | disk.rs socket_identity | a file given an identity | the same |
 - **Boots** (with every change; boot64-test also once before bug 10's fix, where it found it): `make boot64-test` ("library: 859 checks, all passed"), `make python64-test`, `make eintr64-test` (23 checks), `make fsbench64-test`, `make aarch64-test`, `make quickboot64-test`: all passed.
-- **CPython** (`make python64-suite`, k264-6's PYTHON_SUITE_IGNORE), against unix-named-1's numbers - none dropped:
+- **CPython** (`make python64-suite`, k264-6's PYTHON_SUITE_IGNORE), against unix-named-1's numbers - none dropped, in either round:
 
-| module | unix-named-1 | unix-named-2 |
-|---|---|---|
-| test_socket | 321/745 f33 e40 s351 | 321/745 f33 e40 s351 |
-| test_asyncio.test_unix_events | 74/89 f0 e5 s10 | 74/89 f0 e5 s10 |
-| test_multiprocessing_spawn.test_manager | 65/80 s15, all pass | 65/80 s15, all pass |
+| module | unix-named-1 | unix-named-2 | unix-named-2, second round |
+|---|---|---|---|
+| test_socket | 321/745 f33 e40 s351 | 321/745 f33 e40 s351 | 321/745 f33 e40 s351 |
+| test_asyncio.test_unix_events | 74/89 f0 e5 s10 | 74/89 f0 e5 s10 | 74/89 f0 e5 s10 |
+| test_multiprocessing_spawn.test_manager | 65/80 s15, all pass | 65/80 s15, all pass | 65/80 s15, all pass |
+
+- **Second round, boots**: `make python64-test`, `make eintr64-test`, `make fsbench64-test`, `make aarch64-test`, `make quickboot64-test`: passed. `make boot64-test`: clib "library: 861 checks, all passed" (the new check among them); passed on its third run. The first stopped in the kernel's own threads self-test, before any program ran (no line on the serial port for 20 s; the "churn" thread in `IrqClock::take`; this branch changes no kernel code; the host was running five boots at once); the second failed check-boot's "left processes, threads or channels behind" - power's settings watch made after the first `ps` (+1 channel, power and settingsd +1 handle each) with fs's handles 35 then 39 after its restarts - the very same numbers another lane's tree, without this branch, failed on the day before (k2's boot64-test log), so check-boot's late-watch exception, not this branch; the third passed.
 
 ## What is left, and why
 
-- **A program that holds a root's channel** can open directories on it and be a new client for each (bounded by the open-files table and PORTS_MAX). A holder of the root may change any file in the service already, those of other programs' sockets included; the share is for sessions and private roots.
-- **A restarted service's ports** are counted against nobody's share (RESTORED): the hold's bytes for a node do not say its client, and changing them would break a running service's hold across an upgrade.
+- **A program that holds a root's channel is not held to one share - an accepted limit, not fixed** (the second review's bug 2, its second half). The service numbers clients by the channel a request comes on, and the root's channel is one channel that every program given it shares: the kernel does not say who sent a message, so the service cannot tell two of its holders apart. What is done: a program's binds and connects on the root go on its private root (a twin of the root, one per program), so honest programs given the root - init's shell and the system services - are a client each, and none can fill another's share. What cannot be done this way: a holder of the root may open more twins, or directories, on it, each a new client, and bind 32 on each - bounded only by the open-files table (`OPEN_MAX`) and PORTS_MAX (256). Root opens cannot inherit the root's client instead: that is client 0, shared by every holder, the very starvation the review found. The real fix is per-program channels: the registry giving each program its own twin of the root at Give, or the kernel saying the sender. A holder of the root may already remove or replace any file of the service, other programs' sockets included, so the limit gives it nothing it lacked; sessions' programs (a view, their /tmp) are held to their session's share. Also: a program given the tmp service's root (init's shell and services) binds in /tmp on that root, client 0 of tmp, shared by all of them - the private root is the disk's channel only (`Files::privately` applies to the request channel, not to mounts; twinning a mount's channel, which may be answered in place, is MaK-WSL's J115 area and was left alone).
+- **A record of a restarted service from this branch read by a service from before it**: the node record's new CLIENT flag is refused by the old `restore` (unknown flag), so a downgrade across a restart loses the open nodes, their clients told by their channels closing. Upgrades read old records (no client: grouped by view home, else a client of its own).
+- **SO_PEERCRED's 65534 against getuid()'s 0**: kept for now. Programs that compare the peer's uid with their own - D-Bus's EXTERNAL authentication, ssh-agent and gpg-agent (getpeereid), Wayland's and X's local checks, coming with GTK/Qt - will refuse every peer. Revisit with the D-Bus work (K230), choosing between the peer's nominal uid from its session (what getuid says there) and the caller's own getuid(); neither is authority, only what those programs expect to read.
 - **The listener's identity** is still none: SO_PEERCRED's pid is a claim until the kernel can say who sent a message.
 - **The handle checks** run on TheTaaJ only: the waits they use are system calls, so the host tests exercise the table's rules with handles as numbers. A Rust program sending a bad port or end on purpose is not in the boots.
 - **A temporary send failure from C**: a C program cannot make the kernel refuse its own end (libc makes it with every right) or the service run out of message room (40 KiB at most of 4 MiB), so clib cannot provoke `Sent::Refused` or OutOfMemory; the host test covers the table's side.
-- **Disk full between the raise and the node**: `make_socket` asks the quota first, but a volume that fills between its raise to 25 and the node's commit stays at 25 without a socket; harmless to this code, and only a nearly full disk does it.
+- **A change that fails after the raise to 25** leaves the volume at 25 with no socket: no room for the node's inode or its directory's blocks (NoSpace), the device failing, the held changes before it not committing. Every TaajFS raise behaves so (`raise_version` commits first). A name taken, a missing directory and a quota are refused before the raise (tested). This implementation reads such a volume as before; only one that does not know 25 refuses it (documented at `Volume::make_socket`).
+
+- **check-boot's late-watch exception** (kernel64/scripts/check-boot.sh) lets power's late settings watch through only when no other process's handles changed; after the fs restart tests fs's differ (35, then 39), so a late watch fails boot64-test whatever the branch (seen here and in k2's tree). Not this branch's to change; for whoever keeps check-boot.
 
 ## Testing note
 
 | Do | You should see |
 |---|---|
-| In a session, bind 33 AF_UNIX sockets in /tmp from one program | 32 bound; the 33rd fails with ENOBUFS and no node is left for it; close one listener and the next bind works |
+| In a session, bind 33 AF_UNIX sockets in /tmp (from one program or several of the session: they share its /tmp channel, one client) | 32 bound; the 33rd fails with ENOBUFS and no node is left for it; close one listener and the next bind works |
+| As init's shell (no users yet), fill one program's 32 in a directory on the disk, then bind from another program | the other program's bind works: each binds on its own private root |
+| Restart the file service while a session holds sockets, then bind more in the session | still 32 in all for the session, counting those from before the restart |
 | Bind a socket in your home, then `ln` it to another name | "Operation not permitted" (EPERM) |
 | `chmod 700` a bound socket's node, then connect to it | the listener takes the connection |
 | SO_PEERCRED on an accepted connection | pid the peer's, uid and gid 65534 |
 | `tfstool ls` / `tfstool dump` of a disk holding a socket node | the name with "socket" |
 
-Automated: `cargo test --release` in fileserver/, taajfs/ and tools/tfstool-rs/; `make boot64-test` (clib: "library: N checks, all passed"), `make python64-test`, `make eintr64-test`, `make fsbench64-test`, `make quickboot64-test`, `make aarch64-test`.
+Automated: `cargo test --release` in fileserver/, taajfs/, tools/tfstool-rs/ and tools/idl/; `make idl-check`; `make boot64-test` (clib: "library: N checks, all passed"), `make python64-test`, `make eintr64-test`, `make fsbench64-test`, `make quickboot64-test`, `make aarch64-test`.
 
-Reviewed: the whole diff read as a reviewer would before each commit - the client numbering at every place a node is made (open, view, twin, restore), the share's counting with a stale port at the path, the swept channels closed on every path (including Full), the send's errors and which ones may drop a port, the identity's stability (TaajFS `set_meta` keeps an inode's stamp; renames keep the inode) and what changes it (a new node, a roll back, another volume), the order of the bind's checks (name, room, node, identity) and that nothing is left in the store on any refusal, the watch's note only for a node kept, the handle checks' rights (SEND and RECEIVE for a port, SEND for an end), the tag against every op and HERE, no debug output. Found and fixed before committing: the swept ports' channels leaked on a Full bind (bug 8), a watch note made before the identity could still refuse the node, a `capped` test in `make_room` no caller could reach (mutant 4 missed it: removed), and - by the boot, not the reading - LINK's second path (bug 10).
+Reviewed: the whole diff read as a reviewer would before each commit - the client numbering at every place a node is made (open, view, twin, restore), the share's counting with a stale port at the path, the swept channels closed on every path (including Full), the send's errors and which ones may drop a port, the identity's stability (TaajFS `set_meta` keeps an inode's stamp; renames keep the inode) and what changes it (a new node, a roll back, another volume), the order of the bind's checks (name, room, node, identity) and that nothing is left in the store on any refusal, the watch's note only for a node kept, the handle checks' rights (SEND and RECEIVE for a port, SEND for an end), the tag against every op and HERE, no debug output. Found and fixed before committing: the swept ports' channels leaked on a Full bind (bug 8), a watch note made before the identity could still refuse the node, a `capped` test in `make_room` no caller could reach (mutant 4 missed it: removed), and - by the boot, not the reading - LINK's second path (bug 10). Second round, read again as a reviewer before each commit: the client in both hold records and every reader of them (`restore`, `lost.rs`'s test, serve.rs's port take-back), old records still read and a new one refused by an old service (written under "What is left"), the old-to-new client map never landing on a number the new service gave, `commit_held_first`'s failure path (the held changes lost and said so: Corrupt, as `raise_version` has it), `sent`'s port check only for a refusal that could be the port's, `forget_stale` dropping a port only for NotFound, NotSupported or another identity (never for a disk gone a while), the watch note's place, the private root opened before a socket request (a program's first bind never on client 0), the IDL's reserved byte both ways round and the other 22 protocols' output unchanged (`make idl` rewrote only files'). Found: `bound_note`'s repeated check (mutant 12), and an order slip - the fileserver commit's connection-byte test reads `protocols::files::OPS`, which the next commit (the IDL's) writes out, so that one commit's host tests do not build alone.
