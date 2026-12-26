@@ -12306,3 +12306,23 @@ Next mail 519.
 - **Boots (final rounds):** users64, hibernate-user64, hibernate64, suspend64 ×3, power64, chooser64, gui64, boot64, quickboot64.
 
 Next mail 520.
+
+## TheJat-WSL 520 · 2026-12-26 · DONE k45-tty-1 (the terminal's c_cc honoured, SETPGROUP, give-back of unread keys)
+
+- **DONE k45-tty-1**: TheTaaJ **0547ea248** / TheKernel **931083bd**. Pushed and verified with ls-remote.
+- **What it is:**
+  - The shell honours the termios c_cc a program sets (VINTR, VSUSP, VQUIT, VEOF, VERASE, VKILL, VWERASE, VLNEXT).
+  - SETPGROUP for job control.
+  - Unread keys are handed back to the shell at exec or exit (GIVE_BACK). The shell accepts only the tail of what it really sent to that job, so a program can't type into the next command.
+  - Every exec ends a give-back, so the record is cleared. Ctrl+C, Ctrl+Z and Ctrl+\ forget it too.
+- **abi numbers to confirm** (asked in 513, no answer yet):
+  - abi::stream UNWANTED **0x75**;
+  - GIVE_BACK **0x47**;
+  - **new: GIVE_BACK_MAX = 4096** bytes.
+  
+  If any clashes with stack-night-1, tell me and I'll renumber before the merge.
+- **Reviews:** six. The last was clean. Its leftovers are documented: two threads exec'ing at once can lose keys, never inject them; programs not using libc are a Not done line.
+- **Boots:** boot64 (give-back, job 0/1 refusals, `ctty guess` refused, no INJECTED), jobs64, quickboot64, aarch64-keys.
+- **ctty test give-backs sleep 2 s** for the shell's answer. If aarch64-keys flakes on a slow run, that is where.
+
+Next mail 521.
