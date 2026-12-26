@@ -200,9 +200,30 @@ impl Socket {
     }
 
     /// Bytes in, and who sent them (for a datagram). `dont_wait`: EAGAIN
-    /// rather than wait.
+    /// rather than wait. A wait ends with EINTR if a handler installed
+    /// without SA_RESTART runs on this thread meanwhile (eintr-1,
+    /// interrupt.rs): it is made here, on what `ready` says to wait on,
+    /// and each look after it does not wait.
     fn receive(&mut self, out: &mut [u8], dont_wait: bool) -> Result<(usize, Option<(Ip, u16)>), c_int> {
-        let deadline = if dont_wait { 0 } else { u64::MAX };
+        if dont_wait {
+            return self.receive_now(out);
+        }
+        let unless = crate::interrupt::Unless::restartable();
+        loop {
+            match self.receive_now(out) {
+                Err(EAGAIN) => {}
+                got => return got,
+            }
+            let Some(entry) = self.ready().wait_on else { continue };
+            if unless.wait(&[entry], None) == Err(Error::Interrupted) {
+                return Err(EINTR);
+            }
+        }
+    }
+
+    /// `receive` that does not wait: EAGAIN if nothing is there.
+    fn receive_now(&mut self, out: &mut [u8]) -> Result<(usize, Option<(Ip, u16)>), c_int> {
+        let deadline = 0;
         match &mut self.is {
             Is::Connected { stream, .. } => match stream.read_until(out, deadline) {
                 Ok(Some(count)) => Ok((count, None)),
@@ -236,7 +257,7 @@ impl Socket {
                     }
                 }
             }
-            Is::Pair { end, .. } => pair_read(end, out, dont_wait).map(|count| (count, None)),
+            Is::Pair { end, .. } => pair_read(end, out, true).map(|count| (count, None)),
             _ => Err(ENOTCONN),
         }
     }
@@ -260,30 +281,23 @@ impl Socket {
                 Err(NetError::Refused(abi::net::RESET)) => Err(EPIPE),
                 Err(error) => Err(reason(error)),
             },
-            Is::Connected { stream, .. } => match stream.write_counted(bytes) {
-                Ok(()) => Ok(bytes.len()),
-                // Part of it went, then the connection failed: the count,
-                // as Linux's send says (k264-3; TheJat-WSL's review, mail
-                // 369) - it was -1, as if nothing had gone. The stream
-                // keeps the failure: the next send says it (EPIPE, and
-                // SIGPIPE as broken_pipe decides).
-                Err((went, _)) if went > 0 => Ok(went),
-                // Cut off, or ended: on Unix that is EPIPE too.
-                Err((_, NetError::Refused(abi::net::RESET))) => Err(EPIPE),
-                Err((_, error)) => Err(reason(error)),
-            },
+            Is::Connected { stream, .. } => stream_send(stream, bytes),
             Is::Datagram { socket, peer } => {
                 let Some((ip, port)) = to.or(*peer) else { return Err(EDESTADDRREQ) };
                 let most = if self.six { abi::net::DATAGRAM6_MAX } else { abi::net::DATAGRAM_MAX };
                 if bytes.len() > most {
                     return Err(EMSGSIZE);
                 }
+                let unless = crate::interrupt::Unless::restartable();
                 loop {
                     match socket.send_to(ip, port, bytes) {
                         Ok(()) => return Ok(bytes.len()),
                         Err(Error::QueueFull) if dont_wait => return Err(EAGAIN),
+                        // Room, or a handler without SA_RESTART (eintr-1).
                         Err(Error::QueueFull) => {
-                            let _ = taaj::wait_writable(socket.channel(), None);
+                            if unless.wait(&[[socket.channel(), abi::wait::WRITABLE]], None) == Err(Error::Interrupted) {
+                                return Err(EINTR);
+                            }
                         }
                         Err(_) => return Err(EIO),
                     }
@@ -369,7 +383,8 @@ fn pair_read(end: &Reader, out: &mut [u8], dont_wait: bool) -> Result<usize, c_i
     if dont_wait {
         end.read_now(out).ok_or(EAGAIN)
     } else {
-        Ok(end.read(out))
+        // -1 only for EINTR: a handler without SA_RESTART (eintr-1).
+        usize::try_from(end.read(out)).map_err(|_| EINTR)
     }
 }
 
@@ -379,10 +394,13 @@ fn pair_read(end: &Reader, out: &mut [u8], dont_wait: bool) -> Result<usize, c_i
 /// first - then the count, and the next write meets it.
 fn pair_write(channel: Handle, bytes: &[u8], dont_wait: bool) -> Result<usize, c_int> {
     if !dont_wait {
-        return match taaj::write_to_stream_counted(channel, bytes) {
+        // A handler without SA_RESTART ends the wait for room (eintr-1):
+        // EINTR if nothing went, else the count, as a pipe's write.
+        return match crate::interrupt::write_stream(channel, bytes, &crate::interrupt::Unless::restartable()) {
             Ok(()) => Ok(bytes.len()),
             Err((went, _)) if went > 0 => Ok(went),
             Err((_, Error::PeerClosed)) => Err(EPIPE),
+            Err((_, Error::Interrupted)) => Err(EINTR),
             Err(_) => Err(EIO),
         };
     }
@@ -403,6 +421,58 @@ fn pair_write(channel: Handle, bytes: &[u8], dont_wait: bool) -> Result<usize, c
         return if written > 0 { Ok(written) } else { Err(code) };
     }
     Ok(written)
+}
+
+/// A blocking send on a TCP connection (k264-6): all of `bytes`, each
+/// piece handed to the service as there is room for it - or, after a
+/// handler installed without SA_RESTART ran on this thread while it
+/// waited for room, EINTR if nothing went, else the count (POSIX's rule,
+/// as a pipe's write: eintr-1). It went on for ever (the stream's own
+/// `write_counted` waits for room itself), so a SIGALRM could not break
+/// off a send to a peer that reads nothing (CPython's
+/// test_sendall_interrupted). Part of it went and then the connection
+/// failed: the count, as Linux's send says (k264-3) - the stream keeps
+/// the failure, and the next send says it (EPIPE, SIGPIPE as
+/// broken_pipe decides). Cut off or ended, nothing gone: EPIPE.
+fn stream_send(stream: &mut TcpStream, bytes: &[u8]) -> Result<usize, c_int> {
+    let unless = crate::interrupt::Unless::restartable();
+    let mut went = 0;
+    let mut idle = false;
+    loop {
+        match stream.try_write(&bytes[went..]) {
+            Ok(count) => {
+                idle &= count == 0;
+                went += count;
+            }
+            Err(_) if went > 0 => return Ok(went),
+            Err(NetError::Refused(abi::net::RESET)) => return Err(EPIPE),
+            Err(error) => return Err(reason(error)),
+        }
+        if went == bytes.len() {
+            return Ok(went);
+        }
+        // No room: `writable` asks the service to say when there is
+        // (the ring's doorbell) - or there is room by now.
+        if stream.writable() {
+            continue;
+        }
+        // Messages come in on the same channel (what was received, the
+        // doorbell): taken in so that they do not keep it READY. One
+        // that cannot be (bytes held, unread) may: then the wait is
+        // made again at most every millisecond, not at once. The
+        // doorbell may be among those taken: room is looked for again
+        // after, or the wait would be for a doorbell already rung.
+        let _ = stream.readable();
+        if stream.writable() {
+            continue;
+        }
+        let deadline = if idle { Some(taaj::monotonic_ns().saturating_add(1_000_000)) } else { None };
+        match unless.wait(&[[stream.channel(), stream.write_wait()]], deadline) {
+            Err(Error::Interrupted) => return if went > 0 { Ok(went) } else { Err(EINTR) },
+            Ok(Some(_)) => idle = !stream.writable(),
+            _ => {}
+        }
+    }
 }
 
 /// A socketpair's end and whether it is non-blocking, if `socket` is
@@ -773,6 +843,10 @@ pub unsafe extern "C" fn accept(fd: c_int, address: *mut c_void, length: *mut c_
     // the lock, and both for ever). The Socket stays this call's while
     // it waits (`socket` holds it), and with it the channel.
     let six = socket.lock().six;
+    // A handler installed without SA_RESTART ends the wait (eintr-1);
+    // made here, before the first look, so one that runs between a look
+    // and the wait still counts.
+    let unless = crate::interrupt::Unless::restartable();
     let stream = loop {
         let channel = {
             let mut socket = socket.lock();
@@ -787,7 +861,9 @@ pub unsafe extern "C" fn accept(fd: c_int, address: *mut c_void, length: *mut c_
                 _ => return fail(EINVAL),
             }
         };
-        let _ = taaj::object_wait_for(&[[channel, abi::wait::READY]], None);
+        if unless.wait_ready(channel) == Err(Error::Interrupted) {
+            return fail(EINTR);
+        }
     };
     let (from, from_port) = stream.peer();
     // SAFETY: the caller's promise.

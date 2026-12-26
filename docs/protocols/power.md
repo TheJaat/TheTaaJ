@@ -204,3 +204,39 @@ I2cHid's answer: devices::i2c_hid::encode's bytes - a count, then each device's 
 |---|---|---|
 | 0 | devices | bytes |
 
+## Thermal (request 15)
+
+From a program on "power.watch" (sysinfo-thermal-1, K243), passed on by init as I2cHid is: what the firmware's ACPI thermal zones say, for `sysinfo`. power runs each zone's _TMP, _CRT, _HOT and _PSV when asked - not polled for this. Answered on `answer` with ThermalZones, and the channel closed.
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | (what it is) | u8 = 15 |
+
+Handles, in order: answer.
+
+## ThermalZones (a reply)
+
+Thermal's answer: devices::acpi_thermal::encode_zones's bytes - a count (at most acpi_thermal::ZONES_TOLD_MAX), then each zone's path (a length byte, then its bytes) and four u32s, little-endian: its temperature (_TMP), critical (_CRT), hot (_HOT) and passive (_PSV) trips, in tenths of a kelvin as ACPI gives them, 0xFFFFFFFF where the firmware gives none or it could not be read. A count of 0 where there are none, or no ACPI.
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | zones | bytes |
+
+## Savings (request 16)
+
+From a program on "power.watch" (m7-power-1, K247), passed on by init as Thermal is: what each power item saves, for `energy`. power works it out when asked, from the kernel's idle-state counters and the firmware's _CST and _TSS powers (devices::savings). Answered on `answer` with SavingsLines, and the channel closed.
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | (what it is) | u8 = 16 |
+
+Handles, in order: answer.
+
+## SavingsLines (a reply)
+
+Savings's answer: lines of text, each ended by a newline - an item each (the idle states, throttling, the speed cap, what is drawn), with a number only where a measured time and a firmware power stand behind it; empty where power has no firmware (no ACPI).
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | lines | bytes |
+

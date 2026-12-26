@@ -8,7 +8,10 @@
 //! plays the synthesizer's own sound). AAC (the `aac` crate, aac-2): AAC-LC in ADTS frames
 //! (`.aac`), known by the ADTS sync (layer 0, where MP3's is 1-3) or an
 //! ID3v2 tag before it; one to six channels and 7.1, 8-96 kHz; a
-//! damaged frame plays as silence and the next sync is found. AAC in
+//! damaged frame plays as silence and the next sync is found. HE-AAC
+//! (m8-small-1) too, in either container: SBR at twice the core's rate,
+//! and PS's two channels from one; the card starts at the first frame
+//! that decodes, as only it may say so. AAC in
 //! MP4 (`.m4a`, m4a-1): known by `ftyp` at byte 4 of the first piece,
 //! read before the rest; then, by reads at offsets (m4a-2), its
 //! top-level boxes' headers are read to find its index, `moov` (before
@@ -413,11 +416,13 @@ impl Aac {
                 Err(aac::Error::NotAdts) if self.channels == 0 && used == 0 => return Err(State::Failed("not a WAV, FLAC, Ogg, MP3 or AAC file")),
                 Err(_) => {
                     // Silence for the frame (1024 samples a raw data
-                    // block; one block is the usual), then the next sync.
+                    // block, 2048 with SBR; one block is the usual),
+                    // then the next sync.
                     if self.channels > 0 {
+                        let length = if self.stream.sbr() { 2048 } else { 1024 };
                         self.damaged += 1;
-                        self.out.resize(self.out.len() + 1024 * self.kept * 2, 0);
-                        self.frames += 1024;
+                        self.out.resize(self.out.len() + length * self.kept * 2, 0);
+                        self.frames += length as u64;
                     }
                     match aac::adts::sync(&rest[1..]) {
                         Some(at) => used += 1 + at,
@@ -523,6 +528,19 @@ struct Mp4Played {
     channels: usize,
     damaged: u64,
     cut: bool,
+    kind: &'static str,
+}
+
+/// What an AAC stream is, as play says it (m8-small-1): AAC-LC, or
+/// with SBR HE-AAC, and with PS too HE-AAC v2.
+fn aac_kind(stream: &aac::Stream) -> &'static str {
+    if stream.ps() {
+        "HE-AAC v2"
+    } else if stream.sbr() {
+        "HE-AAC"
+    } else {
+        "AAC-LC"
+    }
 }
 
 /// An MP4 (`.m4a`) file, read where its bytes are (m4a-2): `moov` found
@@ -569,26 +587,27 @@ fn play_mp4(card: &Audio, files: &taaj::files::Files, name: &str) -> Result<Mp4P
         _ => return Err(State::Failed("an MP4 audio track that is not AAC")),
     }
     let config = aac::config::read(track.specific).map_err(|why| State::Failed(why.describe()))?;
-    let channels = aac::channels(config.channels_config);
     let rate = aac::tables::RATES.get(usize::from(config.rate_index)).copied().ok_or(State::Failed("a reserved sampling rate index"))?;
     if track.samples == 0 && track.fragmented.is_none() {
         return Err(State::Failed("an MP4 audio track with no samples"));
     }
-    let kept = start_ogg(card, rate, channels).map_err(State::CardFailed)?;
-    // The encoder's delay and padding, as frames at the decoded rate:
-    // `skip` first, then at most `keep` (m4a-2).
-    let trim = track.trim(rate);
+    // The card starts at the first sample that decodes: SBR (HE-AAC)
+    // doubles the rate and PS makes mono two channels, and either may
+    // be found only in the samples (m8-small-1). The encoder's delay
+    // and padding, as frames at the decoded rate: `skip` first, then
+    // at most `keep` (m4a-2).
     let mut out = Mp4Out {
         card,
         config,
         stream: aac::Stream::new(),
-        order: aac_to_wave_order(channels),
-        kept,
-        skip: trim.skip,
-        keep: trim.keep.unwrap_or(u64::MAX),
+        order: &[],
+        kept: 0,
+        trims: [track.trim(rate), track.trim(2 * rate)],
+        skip: 0,
+        keep: u64::MAX,
         decoded: Vec::new(),
         bytes: Vec::new(),
-        played: Mp4Played { frames: 0, rate, channels, damaged: 0, cut: false },
+        played: Mp4Played { frames: 0, rate, channels: 0, damaged: 0, cut: false, kind: "AAC-LC" },
         any: false,
     };
     let mut going = true;
@@ -653,10 +672,10 @@ fn play_mp4(card: &Audio, files: &taaj::files::Files, name: &str) -> Result<Mp4P
             from = body + size;
         }
     }
-    out.card.samples(&out.bytes).map_err(State::CardFailed)?;
     if !out.any {
         return Err(State::Failed("no AAC sample in it that decodes"));
     }
+    out.card.samples(&out.bytes).map_err(State::CardFailed)?;
     Ok(out.played)
 }
 
@@ -667,7 +686,10 @@ struct Mp4Out<'c> {
     config: aac::config::Config,
     stream: aac::Stream,
     order: &'static [usize],
+    /// The channels sent; 0 until the card is started.
     kept: usize,
+    /// The trim at the core's rate and at twice it.
+    trims: [aac::mp4::Trim; 2],
     skip: u64,
     keep: u64,
     decoded: Vec<i16>,
@@ -678,6 +700,11 @@ struct Mp4Out<'c> {
 }
 
 impl Mp4Out<'_> {
+    /// A frame's samples, all channels: 1024 a channel, 2048 with SBR.
+    fn samples_a_frame(&self) -> usize {
+        (if self.stream.sbr() { 2048 } else { 1024 }) * self.played.channels
+    }
+
     /// Plays one sample, read from the file where the tables say; false
     /// when the playing ends there (the trim's end, or the file's).
     fn sample(&mut self, at: &mut At, length: u64, sample: Result<(u64, u32), aac::Error>) -> Result<bool, State> {
@@ -689,7 +716,6 @@ impl Mp4Out<'_> {
             self.played.cut = true;
             return Ok(false);
         };
-        let channels = self.played.channels;
         self.decoded.clear();
         let decoded = if size > SAMPLE_MOST {
             Err(aac::Error::Malformed("an MP4 sample bigger than an AAC block can be"))
@@ -703,14 +729,33 @@ impl Mp4Out<'_> {
             }
         };
         match decoded {
-            Ok(()) => self.any = true,
+            Ok(()) => {
+                if !self.any {
+                    let (rate, channels) = (self.stream.rate(), self.stream.channels());
+                    self.kept = start_ogg(self.card, rate, channels).map_err(State::CardFailed)?;
+                    self.order = aac_to_wave_order(channels);
+                    let trim = self.trims[usize::from(self.stream.sbr())];
+                    (self.skip, self.keep) = (trim.skip, trim.keep.unwrap_or(u64::MAX));
+                    self.played.rate = rate;
+                    self.played.channels = channels;
+                    self.played.kind = aac_kind(&self.stream);
+                }
+                self.any = true;
+            }
             Err(aac::Error::Unsupported(what)) if !self.any => return Err(State::Failed(what)),
+            // Before the first sample that decodes nothing is played:
+            // the rate is not yet known.
+            Err(_) if !self.any => {
+                self.played.damaged += 1;
+                return Ok(true);
+            }
             Err(_) => {
                 self.played.damaged += 1;
                 self.decoded.clear();
-                self.decoded.resize(1024 * channels, 0);
+                self.decoded.resize(self.samples_a_frame(), 0);
             }
         }
+        let channels = self.played.channels;
         for frame in self.decoded.chunks(channels) {
             if self.skip > 0 {
                 self.skip -= 1;
@@ -1252,7 +1297,7 @@ fn main() -> i64 {
     if let State::Aac(a) = &mut state {
         match a.pump(&card, true) {
             Ok(()) => {
-                aac_played = Some((a.frames, a.rate, a.channels, a.damaged));
+                aac_played = Some((a.frames, a.rate, a.channels, a.damaged, aac_kind(&a.stream)));
                 state = State::Done;
             }
             Err(failed) => state = failed,
@@ -1345,17 +1390,17 @@ fn main() -> i64 {
         println!("play: {name}: {} ms at {rate} Hz, {channels} channel(s), MP3{damaged}, played", (frames * 1000 + rate / 2) / rate);
         return 0;
     }
-    if let Some((frames, rate, channels, damaged)) = aac_played {
+    if let Some((frames, rate, channels, damaged, kind)) = aac_played {
         let rate = u64::from(rate);
         let damaged = if damaged > 0 { alloc::format!(", {damaged} damaged frame(s) played as silence") } else { alloc::string::String::new() };
-        println!("play: {name}: {} ms at {rate} Hz, {channels} channel(s), AAC-LC{damaged}, played", (frames * 1000 + rate / 2) / rate);
+        println!("play: {name}: {} ms at {rate} Hz, {channels} channel(s), {kind}{damaged}, played", (frames * 1000 + rate / 2) / rate);
         return 0;
     }
-    if let Some(Mp4Played { frames, rate, channels, damaged, cut }) = mp4_played {
+    if let Some(Mp4Played { frames, rate, channels, damaged, cut, kind }) = mp4_played {
         let rate = u64::from(rate);
         let damaged = if damaged > 0 { alloc::format!(", {damaged} damaged frame(s) played as silence") } else { alloc::string::String::new() };
         let cut = if cut { ", cut short" } else { "" };
-        println!("play: {name}: {} ms at {rate} Hz, {channels} channel(s), AAC-LC (MP4){damaged}{cut}, played", (frames * 1000 + rate / 2) / rate);
+        println!("play: {name}: {} ms at {rate} Hz, {channels} channel(s), {kind} (MP4){damaged}{cut}, played", (frames * 1000 + rate / 2) / rate);
         return 0;
     }
     if let Some((frames, rate, channels)) = vorbis_played {

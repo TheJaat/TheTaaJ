@@ -2278,6 +2278,25 @@ static void for_llvm(void)
     sigprocmask(SIG_UNBLOCK, &block, NULL);
     check(waited && caught == SIGUSR1, "a blocked signal waits until it is unblocked");
     check(raise(SIGCHLD) == 0 && kill(getpid() + 1000, SIGTERM) == -1 && errno == ESRCH, "the defaults, and kill");
+    /* killpg (k261-macros-1): each process is a group of its own, so
+     * the caller's group is the caller; negative groups are EINVAL. */
+    check(killpg(-1, SIGUSR1) == -1 && errno == EINVAL, "killpg of a negative group: EINVAL");
+    check(killpg(0, 0) == 0 && killpg(getpid(), 0) == 0 && kill(-getpid(), 0) == 0,
+          "killpg 0 and killpg/kill -own number: the caller's own group is there");
+    check(killpg(getpid() + 1000, SIGTERM) == -1 && errno == ESRCH && kill(-(getpid() + 1000), 0) == -1 &&
+              errno == ESRCH && kill(INT_MIN, 0) == -1 && errno == ESRCH,
+          "killpg and kill of a group that is no process's: ESRCH");
+    check(killpg(0, NSIG) == -1 && errno == EINVAL, "killpg of a signal that is none: EINVAL");
+    {
+        sigset_t pending;
+        caught = 0;
+        sigprocmask(SIG_BLOCK, &block, NULL);
+        int sent = killpg(getpid(), SIGUSR1) == 0;
+        sigemptyset(&pending);
+        int waiting = sigpending(&pending) == 0 && sigismember(&pending, SIGUSR1) && caught == 0;
+        sigprocmask(SIG_UNBLOCK, &block, NULL);
+        check(sent && waiting && caught == SIGUSR1, "killpg of its own group: the signal reaches the caller");
+    }
     check(strcmp(strsignal(SIGSEGV), "bad memory access") == 0, "strsignal");
 
     /* pthreads (threads.c, beside the threads test, checks them with
@@ -2463,8 +2482,21 @@ static void *ignore_pipe_later(void *unused)
     return NULL;
 }
 
+static int eintr_stdin_child(void);
+
 static int job_child(const char *what)
 {
+    /* eintr-1: "nap" says 'r' and ends 600 ms later; "eintr-stdin"
+     * reads its standard input until a signal interrupts it. */
+    if (strcmp(what, "nap") == 0) {
+        write(1, "r", 1);
+        struct timespec nap = {0, 600000000L};
+        while (nanosleep(&nap, &nap) != 0) {
+        }
+        return 0;
+    }
+    if (strcmp(what, "eintr-stdin") == 0)
+        return eintr_stdin_child();
     /* sigmask-thread-1's: "exit" says 'r' and ends; "exec-mask" execs
      * from a thread with SIGUSR2 blocked; "mask-report" is the program
      * that exec starts. */
@@ -2886,6 +2918,12 @@ static void job_control(void)
         check(kill(child, SIGCONT) == 0 && poll_change(child, &status, WCONTINUED) == child && WIFCONTINUED(status),
               "kill SIGCONT, then waitpid WNOHANG|WCONTINUED: the continue");
         check(waitpid(child, &status, WNOHANG | WUNTRACED | WCONTINUED) == 0, "asked again, 0: a continue is told once");
+        /* killpg (k261-macros-1): the child is a group of its own. */
+        check(killpg(child, SIGSTOP) == 0 && waitpid(child, &status, WUNTRACED) == child && WIFSTOPPED(status) &&
+                  WSTOPSIG(status) == SIGSTOP,
+              "killpg of the child's group: the child stops");
+        check(kill(-child, SIGCONT) == 0 && waitpid(child, &status, WCONTINUED) == child && WIFCONTINUED(status),
+              "kill -child: the child's group continues");
 
         check(kill(child, SIGSTOP) == 0 && waitpid(child, &status, WUNTRACED) == child && WIFSTOPPED(status) &&
                   WSTOPSIG(status) == SIGSTOP && !WIFEXITED(status) && !WIFSIGNALED(status) && !WIFCONTINUED(status),
@@ -4418,11 +4456,15 @@ static void locks(void)
         check(record(other, F_SETLK, F_UNLCK, 0, 0, NULL) == 0, "the parent lets go of everything");
 
         /* A signal's handler cuts a wait short (EINTR, locks-2), and the
-         * wait is dropped, never granted: the lock is free to the next. */
+         * wait is dropped, never granted: the lock is free to the next.
+         * Installed without SA_RESTART (eintr-1): signal() sets it, and
+         * then the wait goes on, as on Linux. */
         child = start_lock_child("hold-both", &output);
         said = 0;
         check(read(output, &said, 1) == 1 && said == 'l', "a child holds the file, both ways");
-        signal(SIGALRM, lock_alarm);
+        struct sigaction lock_action = {0};
+        lock_action.sa_handler = lock_alarm;
+        sigaction(SIGALRM, &lock_action, NULL);
         lock_alarms = 0;
         alarm(1);
         errno = 0;
@@ -6325,6 +6367,513 @@ static void for_lldb(void)
     close(u);
 }
 
+/* ---- EINTR (eintr-1): a call that waits, and a signal's handler ----
+ *
+ * POSIX's rule, per handler: a read, write, waitpid, sem_wait... that a
+ * handler without SA_RESTART interrupts fails with EINTR (a write that
+ * moved bytes says how many); with SA_RESTART it goes on. poll,
+ * nanosleep and sem_timedwait fail with EINTR either way. An ignored
+ * signal, or one whose default does nothing, never interrupts.
+ *
+ * Another thread sends the signal to this one (pthread_kill) every
+ * 50 ms until the call has returned - one sent before the call began
+ * waiting would only run its handler, and the call wait on, as on
+ * Linux - or, for the calls that must go on, three times and then
+ * gives them what they wait for. */
+
+static volatile sig_atomic_t eintr_caught;
+
+static void on_eintr(int signal)
+{
+    (void)signal;
+    eintr_caught++;
+}
+
+struct eintr_poker {
+    pthread_t target;
+    int signal;
+    int times;    /* signals sent at most, 50 ms apart */
+    int write_fd; /* then one byte written here, if not -1 */
+    sem_t *post;  /* or posted, if not null */
+    int process;  /* sent to the process (kill), blocked in the sender */
+    int stop;
+    pthread_t thread;
+};
+
+static void eintr_nap(long ms)
+{
+    struct timespec nap = {ms / 1000, (ms % 1000) * 1000000L};
+    while (nanosleep(&nap, &nap) != 0 && errno == EINTR) {
+    }
+}
+
+static void *eintr_poke(void *arg)
+{
+    struct eintr_poker *poker = arg;
+    if (poker->process) {
+        sigset_t mine;
+        sigemptyset(&mine);
+        sigaddset(&mine, poker->signal);
+        pthread_sigmask(SIG_BLOCK, &mine, NULL);
+    }
+    for (int n = 0; n < poker->times && !__atomic_load_n(&poker->stop, __ATOMIC_SEQ_CST); n++) {
+        eintr_nap(50);
+        if (__atomic_load_n(&poker->stop, __ATOMIC_SEQ_CST))
+            break;
+        if (poker->process)
+            kill(getpid(), poker->signal);
+        else
+            pthread_kill(poker->target, poker->signal);
+    }
+    if (poker->write_fd >= 0 || poker->post) {
+        eintr_nap(50);
+        if (poker->write_fd >= 0)
+            (void)!write(poker->write_fd, "w", 1);
+        if (poker->post)
+            sem_post(poker->post);
+    }
+    return NULL;
+}
+
+/* Starts the sender: `times` signals to this thread, then the byte to
+ * `write_fd` (-1: none). */
+static void eintr_start(struct eintr_poker *poker, int signal, int times, int write_fd)
+{
+    poker->target = pthread_self();
+    poker->signal = signal;
+    poker->times = times;
+    poker->write_fd = write_fd;
+    poker->stop = 0;
+    pthread_create(&poker->thread, NULL, eintr_poke, poker);
+}
+
+static void eintr_finish(struct eintr_poker *poker)
+{
+    __atomic_store_n(&poker->stop, 1, __ATOMIC_SEQ_CST);
+    pthread_join(poker->thread, NULL);
+}
+
+static void eintr_handler(int signal, int flags)
+{
+    struct sigaction action = {0};
+    action.sa_handler = on_eintr;
+    action.sa_flags = flags;
+    sigaction(signal, &action, NULL);
+}
+
+/* The child's side of the standard input check ("clib job-child
+ * eintr-stdin"): SIGUSR1 caught without SA_RESTART, 'r' said, then a
+ * read of standard input - a pipe nobody writes. 0 if it failed with
+ * EINTR after the handler ran; 1 if it read; 2 for another failure. */
+static int eintr_stdin_child(void)
+{
+    eintr_handler(SIGUSR1, 0);
+    (void)!write(1, "r", 1);
+    char byte;
+    ssize_t got = read(0, &byte, 1);
+    if (got == -1 && errno == EINTR && eintr_caught > 0)
+        return 0;
+    return got >= 0 ? 1 : 2;
+}
+
+/* One pipe read by several programs in turn, each taking a lock first -
+ * CPython's multiprocessing.Pool's pattern: its workers share the task
+ * pipe's read end and a named semaphore, read a length and then what it
+ * says, and the parent reads the answers in a thread while another
+ * polls (k264-6). Pool.map hung with eintr-1's pipe read (a wait for
+ * the next message, then the receive); this C version of the pattern
+ * passed with it too - python-test.sh's Pool line is what catches that
+ * (k264-6's journal) - and is kept as the pattern's own check. The
+ * parent keeps a copy of the read end, as Pool's does. */
+#define SHARED_READERS 3
+#define SHARED_TASKS 40
+
+static int shared_reader_child(void)
+{
+    sem_t *lock = sem_open("/clib-readers", 0);
+    if (lock == SEM_FAILED)
+        return 2;
+    for (;;) {
+        /* As multiprocessing's Connection reads: a 4-byte length, then
+         * what it says, in two reads of one message. */
+        int length = 0, task = -1;
+        sem_wait(lock);
+        ssize_t got = read(10, &length, sizeof length);
+        if (got == (ssize_t)sizeof length && length == (int)sizeof task)
+            got = read(10, &task, sizeof task);
+        sem_post(lock);
+        if (got != (ssize_t)sizeof task || task < 0)
+            return 0;
+        task *= 2;
+        if (write(11, &task, sizeof task) != (ssize_t)sizeof task)
+            return 3;
+    }
+}
+
+static volatile sig_atomic_t readers_late;
+
+static void on_readers_late(int signal)
+{
+    (void)signal;
+    readers_late = 1;
+}
+
+/* Pool's parent: its answers read by a thread of their own, while
+ * another polls the children's ends (Pool's worker handler). */
+struct readers_answers { int fd; int answered; long sum; };
+
+static void *read_answers(void *argument)
+{
+    struct readers_answers *answers = argument;
+    while (answers->answered < SHARED_TASKS && !readers_late) {
+        int answer;
+        if (read(answers->fd, &answer, sizeof answer) != (ssize_t)sizeof answer)
+            break;
+        answers->sum += answer;
+        answers->answered++;
+    }
+    return NULL;
+}
+
+static volatile int readers_polling;
+
+static void *poll_others(void *argument)
+{
+    int fd = *(int *)argument;
+    while (readers_polling) {
+        struct pollfd other = {fd, POLLIN, 0};
+        poll(&other, 1, 100);
+    }
+    return NULL;
+}
+
+static void shared_readers(void)
+{
+    char self[PATH_MAX];
+    ssize_t named = readlink("/proc/self/exe", self, sizeof self - 1);
+    int tasks[2], answers[2];
+    sem_unlink("/clib-readers");
+    sem_t *lock = sem_open("/clib-readers", O_CREAT | O_EXCL, 0600, 1);
+    if (named <= 0 || lock == SEM_FAILED || pipe(tasks) != 0 || pipe(answers) != 0) {
+        check(0, "a pipe for several readers: made");
+        return;
+    }
+    self[named] = '\0';
+    pid_t children[SHARED_READERS];
+    int started = 0;
+    for (int n = 0; n < SHARED_READERS; n++) {
+        posix_spawn_file_actions_t actions;
+        posix_spawn_file_actions_init(&actions);
+        posix_spawn_file_actions_adddup2(&actions, tasks[0], 10);
+        posix_spawn_file_actions_adddup2(&actions, answers[1], 11);
+        char *argv[] = {self, "shared-reader", NULL};
+        if (posix_spawn(&children[n], self, &actions, NULL, argv, environ) == 0)
+            started++;
+        posix_spawn_file_actions_destroy(&actions);
+    }
+    close(answers[1]);
+    check(started == SHARED_READERS, "a pipe for several readers: the readers started");
+    /* A first task alone, answered; then the rest at once. */
+    struct sigaction action, old;
+    memset(&action, 0, sizeof action);
+    action.sa_handler = on_readers_late;
+    sigaction(SIGALRM, &action, &old);
+    readers_late = 0;
+    alarm(10);
+    long want = 0;
+    struct readers_answers got = {answers[0], 0, 0};
+    int quiet[2];
+    pipe(quiet);
+    readers_polling = 1;
+    pthread_t reader, poller;
+    int reading = pthread_create(&reader, NULL, read_answers, &got) == 0;
+    int polling = pthread_create(&poller, NULL, poll_others, &quiet[0]) == 0;
+    for (int task = 1; task <= SHARED_TASKS; task++) {
+        want += 2 * task;
+        int message[2] = {(int)sizeof task, task};
+        if (write(tasks[1], message, sizeof message) != (ssize_t)sizeof message)
+            break;
+        if (task == 1)
+            usleep(100 * 1000);
+    }
+    if (reading)
+        pthread_join(reader, NULL);
+    readers_polling = 0;
+    if (polling)
+        pthread_join(poller, NULL);
+    close(quiet[0]);
+    close(quiet[1]);
+    long sum = got.sum;
+    int answered = got.answered;
+    alarm(0);
+    sigaction(SIGALRM, &old, NULL);
+    check(answered == SHARED_TASKS && sum == want, "a pipe read by three programs in turn: every task taken once, each answered");
+    if (answered != SHARED_TASKS)
+        printf("clib: %d of %d tasks answered\n", answered, SHARED_TASKS);
+    for (int n = 0; n < SHARED_READERS; n++) {
+        int stop[2] = {(int)sizeof(int), -1};
+        (void)!write(tasks[1], stop, sizeof stop);
+    }
+    for (int n = 0; n < started; n++)
+        waitpid(children[n], NULL, 0);
+    close(tasks[0]);
+    close(tasks[1]);
+    close(answers[0]);
+    sem_close(lock);
+    sem_unlink("/clib-readers");
+}
+
+static void interrupted_calls(void)
+{
+    struct sigaction old_usr1, old_chld, old_winch, old_urg;
+    sigaction(SIGUSR1, NULL, &old_usr1);
+    sigaction(SIGCHLD, NULL, &old_chld);
+    sigaction(SIGWINCH, NULL, &old_winch);
+    sigaction(SIGURG, NULL, &old_urg);
+    sigset_t unblocked, before;
+    sigemptyset(&unblocked);
+    sigaddset(&unblocked, SIGUSR1);
+    sigaddset(&unblocked, SIGCHLD);
+    pthread_sigmask(SIG_UNBLOCK, &unblocked, &before);
+    alarm(60); /* a call that waits after all ends clib, saying so */
+    struct eintr_poker poker = {0};
+    int ends[2];
+    char byte;
+    ssize_t got;
+
+    /* A pipe's read: EINTR without SA_RESTART, restarted with it. */
+    pipe(ends);
+    eintr_handler(SIGUSR1, 0);
+    eintr_caught = 0;
+    eintr_start(&poker, SIGUSR1, 40, -1);
+    errno = 0;
+    got = read(ends[0], &byte, 1);
+    int got_errno = errno;
+    eintr_finish(&poker);
+    check(got == -1 && got_errno == EINTR && eintr_caught > 0, "a pipe's read, a handler without SA_RESTART: -1, EINTR");
+    eintr_handler(SIGUSR1, SA_RESTART);
+    eintr_caught = 0;
+    eintr_start(&poker, SIGUSR1, 3, ends[1]);
+    got = read(ends[0], &byte, 1);
+    eintr_finish(&poker);
+    check(got == 1 && byte == 'w' && eintr_caught == 3, "a pipe's read, the handler with SA_RESTART: goes on, and reads");
+
+    /* Never interrupted: an ignored signal, and those whose default is
+     * to do nothing. The read goes on to the byte. */
+    int quiet[3] = {SIGUSR1, SIGCHLD, SIGWINCH};
+    const char *quiet_what[3] = {"an ignored SIGUSR1", "SIGCHLD at its default", "SIGWINCH at its default"};
+    signal(SIGUSR1, SIG_IGN);
+    signal(SIGCHLD, SIG_DFL);
+    signal(SIGWINCH, SIG_DFL);
+    for (int n = 0; n < 3; n++) {
+        errno = 0;
+        eintr_start(&poker, quiet[n], 3, ends[1]);
+        got = read(ends[0], &byte, 1);
+        eintr_finish(&poker);
+        char what[96];
+        snprintf(what, sizeof what, "a pipe's read: %s does not interrupt it", quiet_what[n]);
+        check(got == 1 && byte == 'w', what);
+    }
+    signal(SIGURG, SIG_DFL);
+    eintr_start(&poker, SIGURG, 3, ends[1]);
+    got = read(ends[0], &byte, 1);
+    eintr_finish(&poker);
+    check(got == 1 && byte == 'w', "a pipe's read: SIGURG at its default does not interrupt it");
+
+    /* A pipe's write: full, nothing goes - EINTR; room for some - the
+     * count of what went. */
+    static char lots[1 << 20];
+    memset(lots, 'x', sizeof lots);
+    eintr_handler(SIGUSR1, 0);
+    fcntl(ends[1], F_SETFL, O_NONBLOCK);
+    while (write(ends[1], lots, 4096) > 0) {
+    }
+    fcntl(ends[1], F_SETFL, 0);
+    eintr_caught = 0;
+    eintr_start(&poker, SIGUSR1, 40, -1);
+    errno = 0;
+    got = write(ends[1], lots, 4096);
+    got_errno = errno;
+    eintr_finish(&poker);
+    check(got == -1 && got_errno == EINTR && eintr_caught > 0, "a full pipe's write, a handler without SA_RESTART: -1, EINTR");
+    close(ends[0]);
+    close(ends[1]);
+    pipe(ends);
+    eintr_caught = 0;
+    eintr_start(&poker, SIGUSR1, 40, -1);
+    got = write(ends[1], lots, sizeof lots);
+    eintr_finish(&poker);
+    check(got > 0 && got < (ssize_t)sizeof lots && eintr_caught > 0, "a pipe's write that fills it, interrupted: the count of what went");
+    if (!(got > 0 && got < (ssize_t)sizeof lots))
+        printf("clib: the interrupted write said %ld (errno %d)\n", (long)got, errno);
+    close(ends[0]);
+    close(ends[1]);
+
+    /* A socketpair's end (k264-6: k264-4's pairs and eintr-1 merged):
+     * its read and its write wait as a pipe's do, and end as theirs. */
+    int pair[2];
+    socketpair(AF_UNIX, SOCK_STREAM, 0, pair);
+    eintr_handler(SIGUSR1, 0);
+    eintr_caught = 0;
+    eintr_start(&poker, SIGUSR1, 40, -1);
+    errno = 0;
+    got = read(pair[0], &byte, 1);
+    got_errno = errno;
+    eintr_finish(&poker);
+    check(got == -1 && got_errno == EINTR && eintr_caught > 0, "a socketpair's read, a handler without SA_RESTART: -1, EINTR");
+    eintr_handler(SIGUSR1, SA_RESTART);
+    eintr_caught = 0;
+    eintr_start(&poker, SIGUSR1, 3, pair[1]);
+    got = recv(pair[0], &byte, 1, 0);
+    eintr_finish(&poker);
+    check(got == 1 && byte == 'w' && eintr_caught == 3, "a socketpair's recv, the handler with SA_RESTART: goes on, and reads");
+    eintr_handler(SIGUSR1, 0);
+    fcntl(pair[1], F_SETFL, O_NONBLOCK);
+    while (write(pair[1], lots, 4096) > 0) {
+    }
+    fcntl(pair[1], F_SETFL, 0);
+    eintr_caught = 0;
+    eintr_start(&poker, SIGUSR1, 40, -1);
+    errno = 0;
+    got = send(pair[1], lots, 4096, 0);
+    got_errno = errno;
+    eintr_finish(&poker);
+    check(got == -1 && got_errno == EINTR && eintr_caught > 0, "a full socketpair's send, a handler without SA_RESTART: -1, EINTR");
+    close(pair[0]);
+    close(pair[1]);
+
+    /* nanosleep: EINTR and the time left, with SA_RESTART too. */
+    eintr_handler(SIGUSR1, SA_RESTART);
+    eintr_caught = 0;
+    eintr_start(&poker, SIGUSR1, 40, -1);
+    struct timespec two = {2, 0}, left = {0, 0};
+    errno = 0;
+    int slept = nanosleep(&two, &left);
+    got_errno = errno;
+    eintr_finish(&poker);
+    check(slept == -1 && got_errno == EINTR && left.tv_sec >= 1 && left.tv_sec <= 2,
+          "nanosleep, a handler with SA_RESTART: -1, EINTR, and the time left");
+
+    /* pause: EINTR once the handler has run on this thread - a signal
+     * sent to the process that the sender (blocking it) took first is
+     * handed here, and pause waits for that, not for the first wake. */
+    eintr_caught = 0;
+    poker.process = 1;
+    eintr_start(&poker, SIGUSR1, 40, -1);
+    errno = 0;
+    int paused = pause();
+    got_errno = errno;
+    int caught_then = eintr_caught;
+    eintr_finish(&poker);
+    poker.process = 0;
+    check(paused == -1 && got_errno == EINTR && caught_then > 0, "pause, a signal sent to the process: -1, EINTR, after its handler ran here");
+
+    /* poll: EINTR whatever SA_RESTART says. */
+    pipe(ends);
+    eintr_caught = 0;
+    eintr_start(&poker, SIGUSR1, 40, -1);
+    struct pollfd in = {ends[0], POLLIN, 0};
+    errno = 0;
+    int ready = poll(&in, 1, 5000);
+    got_errno = errno;
+    eintr_finish(&poker);
+    check(ready == -1 && got_errno == EINTR && eintr_caught > 0, "poll, a handler with SA_RESTART: -1, EINTR");
+
+    /* sem_wait as read; sem_timedwait EINTR either way. */
+    sem_t sem;
+    sem_init(&sem, 0, 0);
+    eintr_handler(SIGUSR1, 0);
+    eintr_caught = 0;
+    eintr_start(&poker, SIGUSR1, 40, -1);
+    errno = 0;
+    int took = sem_wait(&sem);
+    got_errno = errno;
+    eintr_finish(&poker);
+    check(took == -1 && got_errno == EINTR, "sem_wait, a handler without SA_RESTART: -1, EINTR");
+    eintr_handler(SIGUSR1, SA_RESTART);
+    poker.post = &sem;
+    eintr_start(&poker, SIGUSR1, 3, -1);
+    took = sem_wait(&sem);
+    eintr_finish(&poker);
+    poker.post = NULL;
+    check(took == 0, "sem_wait, the handler with SA_RESTART: goes on, and takes");
+    eintr_start(&poker, SIGUSR1, 40, -1);
+    struct timespec until;
+    clock_gettime(CLOCK_REALTIME, &until);
+    until.tv_sec += 5;
+    errno = 0;
+    took = sem_timedwait(&sem, &until);
+    got_errno = errno;
+    eintr_finish(&poker);
+    check(took == -1 && got_errno == EINTR, "sem_timedwait, a handler with SA_RESTART: -1, EINTR");
+    sem_destroy(&sem);
+    close(ends[0]);
+    close(ends[1]);
+
+    /* waitpid: EINTR without SA_RESTART; with it, on to the child's end. */
+    int output = -1, input = -1;
+    pid_t child = start_job_child("nap", &output, NULL);
+    check(child > 0, "a child that naps 600 ms");
+    if (child > 0) {
+        int status = 0;
+        eintr_handler(SIGUSR1, 0);
+        eintr_start(&poker, SIGUSR1, 40, -1);
+        errno = 0;
+        pid_t found = waitpid(child, &status, 0);
+        got_errno = errno;
+        eintr_finish(&poker);
+        check(found == -1 && got_errno == EINTR, "waitpid, a handler without SA_RESTART: -1, EINTR");
+        eintr_handler(SIGUSR1, SA_RESTART);
+        eintr_caught = 0;
+        eintr_start(&poker, SIGUSR1, 3, -1);
+        found = waitpid(child, &status, 0);
+        eintr_finish(&poker);
+        check(found == child && WIFEXITED(status) && WEXITSTATUS(status) == 0 && eintr_caught > 0,
+              "waitpid, the handler with SA_RESTART: goes on to the child's end");
+        close(output);
+    }
+
+    /* Standard input (a pipe the child was given): its read is EINTR. */
+    child = start_job_child("eintr-stdin", &output, &input);
+    check(child > 0, "a child reading its standard input");
+    if (child > 0) {
+        int status = 0, ended = 0;
+        for (int n = 0; n < 40 && !ended; n++) {
+            kill(child, SIGUSR1);
+            eintr_nap(50);
+            ended = waitpid(child, &status, WNOHANG) == child;
+        }
+        if (!ended) {
+            close(input);
+            input = -1;
+            waitpid(child, &status, 0);
+        }
+        check(ended && WIFEXITED(status) && WEXITSTATUS(status) == 0, "standard input's read, a handler without SA_RESTART: -1, EINTR");
+        if (input >= 0)
+            close(input);
+        close(output);
+    }
+
+    /* siginterrupt turns SA_RESTART off and on; signal() sets it. */
+    struct sigaction now;
+    signal(SIGUSR1, on_eintr);
+    sigaction(SIGUSR1, NULL, &now);
+    int by_signal = (now.sa_flags & SA_RESTART) != 0;
+    siginterrupt(SIGUSR1, 1);
+    sigaction(SIGUSR1, NULL, &now);
+    int off = !(now.sa_flags & SA_RESTART);
+    siginterrupt(SIGUSR1, 0);
+    sigaction(SIGUSR1, NULL, &now);
+    check(by_signal && off && (now.sa_flags & SA_RESTART), "signal() installs with SA_RESTART; siginterrupt takes it off and puts it back");
+
+    alarm(0);
+    sigaction(SIGUSR1, &old_usr1, NULL);
+    sigaction(SIGCHLD, &old_chld, NULL);
+    sigaction(SIGWINCH, &old_winch, NULL);
+    sigaction(SIGURG, &old_urg, NULL);
+    pthread_sigmask(SIG_SETMASK, &before, NULL);
+}
+
 int main(int argc, char **argv);
 
 static void placement(void)
@@ -6359,6 +6908,13 @@ int main(int argc, char **argv)
         printf("clib: wrote past an array on the stack, and nobody saw\n");
         return 0;
     }
+    if (argc > 1 && strcmp(argv[1], "shared-reader") == 0)
+        return shared_reader_child();
+    if (argc > 1 && strcmp(argv[1], "readers") == 0) {
+        shared_readers();
+        printf("clib readers: %d checks, %d failed\n", checks, failures);
+        return failures != 0;
+    }
     if (argc > 2 && strcmp(argv[1], "lock-child") == 0) {
         if (argc > 4) {
             probe_start = atol(argv[3]);
@@ -6371,6 +6927,15 @@ int main(int argc, char **argv)
     if (argc > 1 && strcmp(argv[1], "pairs") == 0) {
         socket_pairs();
         printf("clib pairs: %d checks, %d failed\n", checks, failures);
+        return failures != 0;
+    }
+    /* eintr-1: the EINTR checks alone (tools/eintr-test.sh). */
+    if (argc > 1 && strcmp(argv[1], "eintr") == 0) {
+        interrupted_calls();
+        if (failures == 0)
+            printf("eintr: %d checks, all passed\n", checks);
+        else
+            printf("eintr: %d of %d checks failed\n", failures, checks);
         return failures != 0;
     }
     if (argc > 1 && strcmp(argv[1], "assert") == 0) {
@@ -6421,6 +6986,8 @@ int main(int argc, char **argv)
     child_signals();
     many_handed();
     masked_wait_race();
+    interrupted_calls();
+    shared_readers();
     shared_memory();
     for_lldb();
     vector_registers();

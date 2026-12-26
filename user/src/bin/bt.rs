@@ -23,6 +23,9 @@
 //!
 //!   bt play [SECONDS]          a 440 Hz tone on the headset (2 s; 1 to
 //!                              30), as any program's sound would go
+//!   bt present                 whether the card has a headset ready
+//!                              to play on (abi::audio PRESENT, K240's
+//!                              question; k219-present-1)
 //!
 //! While pairing, what the method needs: six digits to type on the device
 //! (then Enter on it), six digits the device shows to type here, or six
@@ -228,6 +231,30 @@ fn play(seconds: u32) -> Result<(), &'static str> {
     Ok(())
 }
 
+/// `bt present`: abi::audio PRESENT asked of "bluetooth.audio" - what
+/// the audio service asks of a card that comes and goes (K240).
+fn present() -> Result<(), &'static str> {
+    let card = taaj::audio::Audio::named("bluetooth.audio").map_err(|_| "this program was not given the headsets' sound card")?;
+    let (answer, theirs) = taaj::channel_create().map_err(|_| "no channel for the answer")?;
+    if taaj::send(card.channel(), &[abi::audio::PRESENT], &[theirs]).is_err() {
+        let _ = (taaj::close(theirs), taaj::close(answer));
+        return Err("the headsets' sound card is not answering");
+    }
+    let mut reply = [0u8; 8];
+    let got = taaj::receive_until(answer, &mut reply, &mut [], taaj::ticks() + 500);
+    let _ = taaj::close(answer);
+    match got {
+        Ok((2, _)) if reply[0] == abi::audio::OK && reply[1] == 1 => println!("bt: present: a headset is ready"),
+        Ok((2, _)) if reply[0] == abi::audio::OK && reply[1] == 0 => println!("bt: present: no headset"),
+        Ok((n, _)) if n >= 1 && reply[0] != abi::audio::OK => {
+            println!("bt: present: refused ({})", reply[0]);
+            return Err("the card refused PRESENT");
+        }
+        _ => return Err("the card's answer to PRESENT was not understood"),
+    }
+    Ok(())
+}
+
 fn main() -> i64 {
     let arguments = taaj::arguments();
     let words: alloc::vec::Vec<&str> = arguments.iter().map(|w| w.as_str()).collect();
@@ -259,6 +286,7 @@ fn main() -> i64 {
                 return 2;
             }
         },
+        ["present"] => present(),
         ["pair" | "forget" | "bonds" | "cancel", ..] => {
             let Some(admin_service) = taaj::services().and_then(|services| services.lookup("bluetooth.admin").ok()) else {
                 eprintln!("bt: this program was not given Bluetooth's administration");
@@ -276,7 +304,7 @@ fn main() -> i64 {
             }
         }
         _ => {
-            eprintln!("usage: bt radios | scan [SECONDS] | list | pair ADDRESS [random|classic] | bonds | forget ADDRESS [random] | cancel | play [SECONDS]");
+            eprintln!("usage: bt radios | scan [SECONDS] | list | pair ADDRESS [random|classic] | bonds | forget ADDRESS [random] | cancel | play [SECONDS] | present");
             return 2;
         }
     };

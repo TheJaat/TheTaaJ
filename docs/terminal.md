@@ -306,7 +306,9 @@ Zoom (Ctrl+=) and high contrast are the window's, every pane's.
 - **A crash** (term-4): the first pane's grid is init's kept memory
   itself; the other panes' text - their screen and the newest of their
   history, about 200 KiB each, with their colours and styles (term-28;
-  text alone before it), wrapped lines wrapped again where they were,
+  text alone before it) and their links' addresses (m8-small-1; a link
+  whose address was changed comes back as text in its colour, never as
+  a link to act on), wrapped lines wrapped again where they were,
   wide characters and their marks whole - is copied into the rest
   of that memory at most every half second, with the tabs' shapes. A
   restarted terminal puts each one's text back, and the tabs as they
@@ -316,10 +318,18 @@ Zoom (Ctrl+=) and high contrast are the window's, every pane's.
   `term.service`, as the display leaves its windows), under "pane.N";
   N is written beside the pane's text. A restarted terminal takes them
   back and reads on: what the shell wrote meanwhile waits in its
-  channel, and the line discipline starts in its default mode, as the
-  first pane's (a program that wants raw keys asks again). The log
-  says `1 more panes were kept through the crash: 1 with their shells,
-  ...` and `pane 1 put back, its text kept (N bytes), its shell kept`.
+  channel. Each pane's line discipline is written down with it, the
+  first pane's too (m8-small-1): its mode - the shell's line editor's
+  raw mode at a prompt, a program's raw mode - and the line typed so
+  far in the canonical mode, so a restarted terminal goes on in the
+  same mode with the same half-typed line (before, every pane started
+  in the default mode, and a program that wanted raw keys had to ask
+  again). What was written down is read untrusted: a mode bit not
+  known, a line with a control character or too long, and nothing is
+  put back. The log says `1 more panes were kept through the crash: 1
+  with their shells, ...`, `pane 1's line discipline was kept: mode
+  0xc, 0 bytes typed` and `pane 1 put back, its text kept (N bytes),
+  its shell kept`.
   A pane whose shell is not held (no hold, or init did not answer) gets
   a new shell, asked of the first, with a line saying so, as before. A
   shell left with init that no kept pane names (opened after the text

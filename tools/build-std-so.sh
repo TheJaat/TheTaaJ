@@ -25,8 +25,8 @@
 #   - HASH is the SHA-256 (16 hex digits) of everything the build
 #     depends on: the patched toolchain's stamp (tools/build-std.sh: std's
 #     and libc's patches, the targets, libc's headers), `rustc -vV`, the
-#     dynamic target (ports/rust/dynamic/ARCH-unknown-taaj.json), this
-#     script and std-shims.c. It is the library's SONAME, and so every program's
+#     dynamic target (ports/rust/dynamic/ARCH-unknown-taaj.json) and this
+#     script. It is the library's SONAME, and so every program's
 #     DT_NEEDED: imaged finds a library in /system/lib by that name and
 #     nowhere else, so a program built against another std is refused
 #     ("its library libstd-....so is not in /system/lib"), never linked
@@ -61,7 +61,7 @@ done
 mkdir -p "$OUT"
 OUT=$(cd "$OUT" && pwd)
 
-HASH=$({ cat "$RUST_TAAJ/.taaj-stamp"; "$RUST_TAAJ/bin/rustc" -vV; cat "$TARGET" "$0" "$ROOT/ports/rust/dynamic/std-shims.c"; } | sha256sum | cut -c1-16)
+HASH=$({ cat "$RUST_TAAJ/.taaj-stamp"; "$RUST_TAAJ/bin/rustc" -vV; cat "$TARGET" "$0"; } | sha256sum | cut -c1-16)
 NAME=libstd-$HASH.so
 SYSLIB=$OUT/sysroot/lib/rustlib/$ARCH-unknown-taaj/lib
 if [ -f "$OUT/$NAME" ] && [ -f "$OUT/name" ] && [ "$(cat "$OUT/name")" = "$NAME" ] && [ -f "$SYSLIB/$NAME" ] &&
@@ -79,14 +79,9 @@ cp -al "$RUST_TAAJ/lib/rustlib/src/rust/library" "$WORK/library"
 rm "$WORK/library/Cargo.lock"
 cp "$RUST_TAAJ/lib/rustlib/src/rust/library/Cargo.lock" "$WORK/library/Cargo.lock"
 
-# What std calls and libc.so lacks (ports/rust/dynamic/std-shims.c says
-# why): in the library, hidden.
-case $ARCH in
-    x86_64) SHIM_FLAGS="--target=x86_64-unknown-none-elf -mno-red-zone" ;;
-    aarch64) SHIM_FLAGS="--target=aarch64-unknown-none-elf" ;;
-esac
-# shellcheck disable=SC2086 # flags are words
-clang $SHIM_FLAGS -O2 -fPIC -ffreestanding -Wall -Wextra -Werror -c "$ROOT/ports/rust/dynamic/std-shims.c" -o "$WORK/std-shims.o"
+# Every symbol std calls is libc.so's or libunwind.so's (the link's
+# --no-allow-shlib-undefined says so): killpg, the one it lacked, came
+# to libc in k261-macros-1, and k216-shared-7's std-shims.c went.
 
 # std, with the features a program's -Zbuild-std gives it (panic-unwind,
 # backtrace). The link: libc.so and libunwind.so from LINKDIR (-lunwind:
@@ -96,7 +91,7 @@ clang $SHIM_FLAGS -O2 -fPIC -ffreestanding -Wall -Wextra -Werror -c "$ROOT/ports
 # std's own warnings (one in its TheTaaJ patch) are not this build's -
 # -Zbuild-std compiles std as a dependency, which caps them the same way.
 RUSTC_BOOTSTRAP=1 RUSTC="$RUST_TAAJ/bin/rustc" \
-    RUSTFLAGS="-L $LINKDIR -C link-arg=-lunwind -C link-arg=$WORK/std-shims.o -C link-arg=-soname=$NAME -C metadata=taaj-$HASH -Zforce-unstable-if-unmarked --cap-lints allow" \
+    RUSTFLAGS="-L $LINKDIR -C link-arg=-lunwind -C link-arg=-soname=$NAME -C metadata=taaj-$HASH -Zforce-unstable-if-unmarked --cap-lints allow" \
     "$RUST_TAAJ/bin/cargo" build -q --offline --release -Zjson-target-spec \
     --manifest-path "$WORK/library/Cargo.toml" -p std --features panic-unwind,backtrace \
     --config "source.crates-io.replace-with='vendored'" --config "source.vendored.directory='$WORK/library/vendor'" \

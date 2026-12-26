@@ -21,10 +21,17 @@
  *                       set blocked in every thread, as POSIX asks)
  *   alarm, pause        (unistd.h)
  *
- * A call that waits - for input, a child, a lock - and is interrupted
- * by a handler goes on waiting afterwards (POSIX's SA_RESTART, always);
- * only nanosleep, pause and sigsuspend return EINTR. The mask is the
- * process's, not each thread's. The numbers are Linux's. */
+ * A call that waits - read and write of a pipe, a socket or the
+ * keyboard, waitpid, accept, recv, sem_wait, a lock - and is interrupted
+ * by a handler on its thread fails with EINTR (a write or a read that
+ * moved bytes says how many), unless the handler was installed with
+ * SA_RESTART: then it goes on waiting. signal() installs with
+ * SA_RESTART, as glibc's does; siginterrupt changes it. poll, select,
+ * nanosleep, sem_timedwait, sigtimedwait, pause and sigsuspend fail
+ * with EINTR whatever SA_RESTART says. A signal ignored, or one whose
+ * default does nothing (SIGCHLD, SIGWINCH, SIGURG, SIGCONT), never
+ * interrupts. pthread_cond_wait is never interrupted (eintr-1). Each
+ * thread has its own mask. The numbers are Linux's. */
 
 #ifndef _SIGNAL_H
 #define _SIGNAL_H
@@ -180,8 +187,12 @@ struct sigaction {
 
 sighandler_t signal(int signal, sighandler_t handler);
 int sigaction(int signal, const struct sigaction *action, struct sigaction *old);
+int siginterrupt(int signal, int flag);
 int raise(int signal);
 int kill(pid_t process, int signal);
+/* kill(-group, signal): every process is a group of its own here, so
+ * the caller's (0, or its own number) or a child's; EINVAL below 0. */
+int killpg(pid_t group, int signal);
 /* `signal` to `process` (this one, or a child) with `value`: its handler
  * is told SI_QUEUE and the value. EAGAIN when a real-time signal has
  * too many waiting there already. */

@@ -16,6 +16,15 @@
 //! (`desktop.access`), so they are on again at the next boot; the page
 //! shows what is kept, read from settingsd when it opens.
 //!
+//! m8-small-1 (K127): the page has a sixth row, mouse keys' speed (0
+//! slowest to 4 fastest, `display mousekeys speed N`), kept with them;
+//! and "Voice", beside "Volume and mute", is a page of the screen
+//! reader's voice - its speed, pitch and loudness - written to settingsd
+//! (`speech.rate`, `speech.pitch`, `speech.volume`), which the speaker
+//! watches: the next words are in the new voice, and it is the voice at
+//! the next start. The page shows what is kept, read untrusted
+//! (`speech::Voice::take`) as the speaker reads it.
+//!
 //! "Sound" (K237, settings-sound-1) shows the whole sound's volume and
 //! changes it: 10 quieter or louder, a level from 0 to 100, mute and
 //! unmute - told to the audio service (`mixer`) at once, so it is
@@ -51,15 +60,16 @@ taaj::program!(main);
 /// Keyboard row - in 440 pixels the row's three buttons were 74 pixels
 /// each, too narrow for its 7 characters of 12 pixels (84).
 const WIDTH: u32 = 520;
-/// Eight rows of settings, the Keyboard access, Sound and About buttons
+/// Nine rows of settings, the Keyboard access, Sound and About buttons
 /// and the status line, each row at least as tall as when there were
 /// five (32 pixels: theme-1, then settings-layouts-1, layouts-2 and
 /// settings-sound-1 each a row and its gap taller; 16 on each side,
 /// eleven rows with 12 between, the 24 of the status line: 553 gives
 /// rows of 33). mak-1222: layouts-2's eighth row and settings-sound-1's
 /// Sound button met here, each having made 464 alone; k127-settings-1's
-/// Keyboard access row made it 553 (one row and its gap, 45).
-const HEIGHT: u32 = 553;
+/// Keyboard access row made it 553 (one row and its gap, 45); and
+/// m8-small-1's Text row (subpixel text, K231) 598.
+const HEIGHT: u32 = 598;
 
 /// The Sound page's buttons: what each does to (level, muted).
 #[derive(Clone, Copy)]
@@ -112,10 +122,16 @@ type Row = (&'static str, &'static [(&'static str, u8, u8)]);
 /// k234-ime-2: Bulgarian and Serbian after them (15, 16) - nine buttons
 /// of 27 pixels (520 - 32 - 170 - 9 gaps of 8 = 246, by nine), still
 /// more than two characters' 24.
-const ROWS: [Row; 8] = [
+///
+/// "Text" (K231, m8-small-1): text in grey, or drawn for an LCD whose
+/// stripes are red, green, blue from the left (most) or the other way
+/// (`gui::subpixel`); the display keeps it (`desktop.text`) and tells
+/// every window.
+const ROWS: [Row; 9] = [
     ("Pointer speed", &[("0", abi::display::ACCEL, 0), ("1", abi::display::ACCEL, 1), ("2", abi::display::ACCEL, 2), ("3", abi::display::ACCEL, 3)]),
     ("High contrast", &[("off", abi::display::CONTRAST, 0), ("on", abi::display::CONTRAST, 1)]),
     ("Theme", &[("dark", abi::display::THEME, 0), ("light", abi::display::THEME, 1)]),
+    ("Text", &[("grey", abi::display::SUBPIXEL, 0), ("LCD rgb", abi::display::SUBPIXEL, 1), ("LCD bgr", abi::display::SUBPIXEL, 2)]),
     ("Magnifier", &[("1", abi::display::ZOOM, 1), ("2", abi::display::ZOOM, 2), ("3", abi::display::ZOOM, 3)]),
     ("Keyboard", &[("us", abi::display::LAYOUT, 0), ("dvorak", abi::display::LAYOUT, 1), ("colemak", abi::display::LAYOUT, 7)]),
     (
@@ -133,12 +149,55 @@ const ROWS: [Row; 8] = [
 /// on, the display's message and its value - as `ROWS`. Slow and bounce
 /// keys' "on" is the shell's `on`: the display's defaults, 300 ms, in
 /// ticks (`display slowkeys MS` sets another delay).
-const ACCESS_ROWS: [Row; 4] = [
+///
+/// "Mouse speed" (m8-small-1): mouse keys' speed, a level of
+/// `input::mousekeys::SPEEDS` - 2 is X's acceleration, the default.
+const ACCESS_ROWS: [Row; 5] = [
     ("Sticky keys", &[("off", abi::display::STICKY_KEYS, 0), ("on", abi::display::STICKY_KEYS, 1)]),
     ("Slow keys", &[("off", abi::display::SLOW_KEYS, 0), ("on", abi::display::SLOW_KEYS, input::access::SLOW_DEFAULT as u8)]),
     ("Bounce keys", &[("off", abi::display::BOUNCE_KEYS, 0), ("on", abi::display::BOUNCE_KEYS, input::access::BOUNCE_DEFAULT as u8)]),
     ("Mouse keys", &[("off", abi::display::MOUSE_KEYS, 0), ("on", abi::display::MOUSE_KEYS, 1)]),
+    (
+        "Mouse speed",
+        &[
+            ("0", abi::display::MOUSE_KEYS_SPEED, 0),
+            ("1", abi::display::MOUSE_KEYS_SPEED, 1),
+            ("2", abi::display::MOUSE_KEYS_SPEED, 2),
+            ("3", abi::display::MOUSE_KEYS_SPEED, 3),
+            ("4", abi::display::MOUSE_KEYS_SPEED, 4),
+        ],
+    ),
 ];
+// A button for each speed level, in order.
+const _: () = assert!(input::access_kept::SPEED_MAX == 4);
+
+/// The Voice page's rows (K127, m8-small-1): each a setting of the
+/// screen reader's voice, its name in settingsd, and its buttons - the
+/// word and the value written. Inside the speaker's ranges
+/// (`speech::RATE_RANGE` and the others); the middle of each is
+/// `speech::Voice::default()`'s.
+type VoiceRow = (&'static str, &'static str, &'static [(&'static str, u16)]);
+const VOICE_ROWS: [VoiceRow; 3] = [
+    ("Speed", "speech.rate", &[("slow", 90), ("normal", 130), ("fast", 200), ("fastest", 300)]),
+    ("Pitch", "speech.pitch", &[("low", 85), ("normal", 115), ("high", 160)]),
+    ("Loudness", "speech.volume", &[("quiet", 40), ("normal", 80), ("loud", 100)]),
+];
+// Every button inside its setting's range, so what is written is what
+// the speaker uses (not brought in), and the middle the default.
+const _: () = {
+    let ranges = [speech::RATE_RANGE, speech::PITCH_RANGE, speech::VOLUME_RANGE];
+    let mut n = 0;
+    while n < VOICE_ROWS.len() {
+        let mut b = 0;
+        while b < VOICE_ROWS[n].2.len() {
+            let value = VOICE_ROWS[n].2[b].1;
+            assert!(value >= ranges[n].0 && value <= ranges[n].1);
+            b += 1;
+        }
+        n += 1;
+    }
+    assert!(VOICE_ROWS[0].2[1].1 == 130 && VOICE_ROWS[1].2[1].1 == 115 && VOICE_ROWS[2].2[1].1 == 80);
+};
 // The defaults fit the message's one byte of ticks.
 const _: () = assert!(input::access::SLOW_DEFAULT <= 255 && input::access::BOUNCE_DEFAULT <= 255);
 
@@ -163,6 +222,9 @@ enum Part {
     Back,
     /// "Volume and mute", and a button of the Sound page.
     Sound,
+    /// "Voice", and button `b` of the Voice page's row `n`.
+    Voice,
+    VoiceSetting(usize, usize),
     Volume(Change),
     /// "Sticky, slow, mouse keys", and button `b` of the Keyboard
     /// access page's row `n`.
@@ -194,11 +256,13 @@ fn settings(bounds: gfx::Rect) -> (Form, Vec<Part>) {
     what.push(Part::Text);
     widgets.push(Widget::Button(Button::new(places[1], b"Sticky, slow, mouse keys")));
     what.push(Part::Access);
-    let places = row(parts[ROWS.len() + 1], &[Size::Fixed(170), Size::Fill(1)], 8);
+    let places = row(parts[ROWS.len() + 1], &[Size::Fixed(170), Size::Fill(2), Size::Fill(1)], 8);
     widgets.push(Widget::Label { rect: places[0], text: String::from("Sound") });
     what.push(Part::Text);
     widgets.push(Widget::Button(Button::new(places[1], b"Volume and mute")));
     what.push(Part::Sound);
+    widgets.push(Widget::Button(Button::new(places[2], b"Voice")));
+    what.push(Part::Voice);
     let places = row(parts[ROWS.len() + 2], &[Size::Fixed(170), Size::Fill(1)], 8);
     widgets.push(Widget::Label { rect: places[0], text: String::from("This system") });
     what.push(Part::Text);
@@ -307,7 +371,8 @@ fn access_row_text(n: usize, now: &Result<AccessKept, &'static str>) -> String {
         0 => on(kept.sticky),
         1 => delay(kept.slow_ms),
         2 => delay(kept.bounce_ms),
-        _ => on(kept.mouse_keys),
+        3 => on(kept.mouse_keys),
+        _ => String::from(input::access_kept::SPEED_WORDS[usize::from(kept.mouse_speed_level().min(input::access_kept::SPEED_MAX))]),
     };
     alloc::format!("{name}: {state}")
 }
@@ -320,13 +385,102 @@ const ACCESS_PATIENCE: u64 = abi::TICKS_PER_SECOND;
 /// What settingsd keeps for keyboard access (`desktop.access`), read
 /// untrusted (`input::access_kept::read`): none kept is all off.
 fn kept_access() -> Result<AccessKept, &'static str> {
+    match kept_value(input::access_kept::SETTING)? {
+        Some(text) => input::access_kept::read(&text).map_err(|_| "not a value it can read"),
+        None => Ok(AccessKept::default()),
+    }
+}
+
+/// The screen reader's voice as settingsd keeps it (m8-small-1): each
+/// `speech.` setting read as the speaker reads it (`Voice::take`: past
+/// its range brought in, not a number left at the default). The first
+/// failure to ask is why not.
+fn kept_voice() -> Result<speech::Voice, &'static str> {
+    let mut voice = speech::Voice::default();
+    for (_, name, _) in VOICE_ROWS {
+        if let Some(text) = kept_value(name)? {
+            let _ = voice.take(name, &text);
+        }
+    }
+    Ok(voice)
+}
+
+/// Row `n` of the Voice page's label: "Speed: 130", or the name alone.
+fn voice_row_text(n: usize, now: &Result<speech::Voice, &'static str>) -> String {
+    let name = VOICE_ROWS[n].0;
+    let Ok(voice) = now else { return String::from(name) };
+    let value = match n {
+        0 => voice.rate,
+        1 => voice.pitch,
+        _ => u16::from(voice.volume),
+    };
+    // Its button's word too, when it is one of them.
+    match VOICE_ROWS[n].2.iter().find(|(_, v)| *v == value) {
+        Some((word, _)) => alloc::format!("{name}: {word} ({value})"),
+        None => alloc::format!("{name}: {value}"),
+    }
+}
+
+/// The Voice page (m8-small-1): what is kept (`now`), a row for each of
+/// VOICE_ROWS, "Back", and its status line (the last widget).
+fn voice(bounds: gfx::Rect, now: &Result<speech::Voice, &'static str>) -> (Form, Vec<Part>) {
+    let mut sizes = Vec::from([Size::Fixed(24)]);
+    sizes.extend([Size::Fixed(33); VOICE_ROWS.len()]);
+    sizes.extend([Size::Fill(1), Size::Fixed(28), Size::Fixed(24)]);
+    let parts = column(inset(bounds, 16), &sizes, 12);
+    let mut widgets = Vec::new();
+    let mut what = Vec::new();
+    widgets.push(Widget::Label { rect: parts[0], text: voice_text(now) });
+    what.push(Part::Text);
+    for (n, (_, _, buttons)) in VOICE_ROWS.iter().enumerate() {
+        // 216: "Loudness: normal (80)", 18 characters of 12 pixels.
+        let mut sizes = Vec::from([Size::Fixed(216)]);
+        sizes.extend(buttons.iter().map(|_| Size::Fill(1)));
+        let places = row(parts[1 + n], &sizes, 8);
+        widgets.push(Widget::Label { rect: places[0], text: voice_row_text(n, now) });
+        what.push(Part::Text);
+        for (b, (word, _)) in buttons.iter().enumerate() {
+            widgets.push(Widget::Button(Button::new(places[b + 1], word.as_bytes())));
+            what.push(Part::VoiceSetting(n, b));
+        }
+    }
+    let back = row(parts[parts.len() - 2], &[Size::Fill(1), Size::Fixed(100)], 8);
+    widgets.push(Widget::Button(Button::new(back[1], b"Back")));
+    what.push(Part::Back);
+    widgets.push(Widget::Label { rect: parts[parts.len() - 1], text: String::from("Heard at once, kept for the next start") });
+    what.push(Part::Text);
+    (Form::new(widgets), what)
+}
+
+/// The Voice page's first line.
+fn voice_text(now: &Result<speech::Voice, &'static str>) -> String {
+    match now {
+        Ok(_) => String::from("The screen reader's voice:"),
+        Err(why) => alloc::format!("The voice kept: not known ({why})"),
+    }
+}
+
+/// `name=value` written to settingsd (m8-small-1), its answer not
+/// waited for: settingsd's log says it was kept, the speaker hears of
+/// it on its watch. False if there is no settings service or it did
+/// not take the write.
+fn keep_setting(text: &str) -> bool {
+    let Some(settings) = taaj::services().and_then(|services| services.lookup("settings").ok()) else { return false };
+    let sent = taaj::settings::set_on(settings, text);
+    let _ = taaj::close(settings);
+    sent
+}
+
+/// What settingsd keeps for `name`: Some(text), None if it keeps
+/// nothing for it, Err why it did not say (waited for ACCESS_PATIENCE).
+fn kept_value(name: &str) -> Result<Option<String>, &'static str> {
     let settings = taaj::services().and_then(|services| services.lookup("settings").ok()).ok_or("no settings service")?;
     let (answer, theirs) = taaj::channel_create().map_err(|_| {
         let _ = taaj::close(settings);
         "no channel"
     })?;
     let mut request = alloc::vec![abi::settings::GET];
-    request.extend_from_slice(input::access_kept::SETTING.as_bytes());
+    request.extend_from_slice(name.as_bytes());
     let sent = taaj::send(settings, &request, &[theirs]);
     let _ = taaj::close(settings);
     if sent.is_err() {
@@ -338,11 +492,8 @@ fn kept_access() -> Result<AccessKept, &'static str> {
     let got = taaj::receive_until(answer, &mut reply, &mut [], taaj::ticks() + ACCESS_PATIENCE);
     let _ = taaj::close(answer);
     match got {
-        Ok((n, _)) if n >= 1 && reply[0] == abi::settings::OK => {
-            let text = core::str::from_utf8(&reply[1..n]).map_err(|_| "not text")?;
-            input::access_kept::read(text).map_err(|_| "not a value it can read")
-        }
-        Ok((n, _)) if n >= 1 && reply[0] == abi::settings::NO_SUCH => Ok(AccessKept::default()),
+        Ok((n, _)) if n >= 1 && reply[0] == abi::settings::OK => core::str::from_utf8(&reply[1..n]).map(|text| Some(String::from(text))).map_err(|_| "not text"),
+        Ok((n, _)) if n >= 1 && reply[0] == abi::settings::NO_SUCH => Ok(None),
         _ => Err("no answer from settingsd"),
     }
 }
@@ -527,6 +678,8 @@ fn main() -> i64 {
     let mut audio: Option<(Audio, (u8, bool))> = None;
     // What is kept for keyboard access, while its page is shown.
     let mut access_now: Result<AccessKept, &'static str> = Err("not read");
+    // The voice kept, while its page is shown.
+    let mut voice_now: Result<speech::Voice, &'static str> = Err("not read");
     let mut keeping = Keeping { writes: LatestWrite::new(KEEP_PATIENCE), answer: None };
     app.draw(&form);
     log!("window {} open, {}x{}", app.window.id(), WIDTH, HEIGHT);
@@ -608,6 +761,7 @@ fn main() -> i64 {
                                 abi::display::STICKY_KEYS => kept.sticky = value == 1,
                                 abi::display::SLOW_KEYS => kept.slow_ms = ms(value),
                                 abi::display::BOUNCE_KEYS => kept.bounce_ms = ms(value),
+                                abi::display::MOUSE_KEYS_SPEED => *kept = kept.with_mouse_speed(value),
                                 _ => kept.mouse_keys = value == 1,
                             }
                         }
@@ -619,6 +773,32 @@ fn main() -> i64 {
                             *text = alloc::format!("{name}: {word}");
                         }
                         app.say(&alloc::format!("{name}: {word}"));
+                    }
+                    Part::Voice => {
+                        voice_now = kept_voice();
+                        (form, what) = voice(app.bounds(), &voice_now);
+                        let text = voice_text(&voice_now);
+                        log!("voice: {text}");
+                        app.say(&text);
+                    }
+                    Part::VoiceSetting(n, b) => {
+                        let (name, setting, buttons) = VOICE_ROWS[n];
+                        let (word, value) = buttons[b];
+                        let kept = keep_setting(&alloc::format!("{setting}={value}"));
+                        log!("asked: {name} {word} ({setting}={value}){}", if kept { "" } else { " - not taken by settingsd" });
+                        if kept {
+                            if let Ok(voice) = voice_now.as_mut() {
+                                let _ = voice.take(setting, &alloc::format!("{value}"));
+                            }
+                        }
+                        if let Some(Widget::Label { text, .. }) = what.iter().position(|p| matches!(p, Part::VoiceSetting(row, 0) if *row == n)).and_then(|at| form.widgets.get_mut(at.wrapping_sub(1))) {
+                            *text = voice_row_text(n, &voice_now);
+                        }
+                        let said = if kept { alloc::format!("{name}: {word}") } else { alloc::format!("{name}: not kept (no settings service)") };
+                        if let Some(Widget::Label { text, .. }) = form.widgets.last_mut() {
+                            text.clone_from(&said);
+                        }
+                        app.say(&said);
                     }
                     Part::Volume(change) => {
                         if let Some((card, now)) = audio.as_mut() {

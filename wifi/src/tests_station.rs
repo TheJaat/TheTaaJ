@@ -160,7 +160,7 @@ fn connected() -> (Station, Authenticator, [u8; 16], u64) {
     let (mut station, now) = associating(&rsn);
     station.receive(&assoc_answer(0), RX, now);
     let pmk = keys::psk(PASSPHRASE, SSID).unwrap();
-    let group = GroupKey { key: alloc::vec![0x11; 16], id: 1, rsc: 0, igtk: None };
+    let group = GroupKey { key: alloc::vec![0x11; 16], id: 1, rsc: 0, igtk: None, bigtk: None };
     let mut ap = Authenticator::new(Akm::Psk, pmk, BSSID, STA, &rsn, &rsn, [0x77; 32], &group);
     station.receive(&eapol_frame(&ap.message1().unwrap()), RX, now);
     let message2 = eapol_sent(&mut station, None);
@@ -183,7 +183,7 @@ fn from_network(to: Mac, from: Mac, payload: &[u8]) -> (Vec<u8>, Vec<u8>) {
 
 #[test]
 fn security_names_and_failures_in_words() {
-    let network = |rsn: Option<Vec<u8>>, privacy| Network { bssid: BSSID, ssid: b"caf\xc3\xa9\n".to_vec(), channel: 6, signal: -50, rsn, privacy, h2e: false };
+    let network = |rsn: Option<Vec<u8>>, privacy| Network { bssid: BSSID, ssid: b"caf\xc3\xa9\n".to_vec(), channel: 6, signal: -50, rsn, privacy, h2e: false, beacon_protection: false };
     let with = |akm: &[[u8; 4]]| Some(Rsn { akm: akm.to_vec(), ..Rsn::wpa2_psk() }.to_element());
     assert_eq!(network(with(&[AKM_SAE, AKM_PSK]), true).security(), "WPA2/WPA3-Personal");
     assert_eq!(network(with(&[AKM_SAE]), true).security(), "WPA3-Personal");
@@ -210,6 +210,9 @@ fn security_names_and_failures_in_words() {
         (Failure::Password, "SAE's exchange failed: the password is probably wrong"),
         (Failure::Deauthenticated(7), "(reason 7)"),
         (Failure::Downgrade, "other security"),
+        (Failure::Open, "open - not encrypted"),
+        (Failure::Encrypted, "a passphrase is needed"),
+        (Failure::LinkLost, "not heard for 2 s"),
     ] {
         assert!(failure.describe().contains(says), "{failure:?}: {}", failure.describe());
     }
@@ -394,7 +397,7 @@ fn a_message_3_with_other_security_than_the_beacon_leaves_at_once() {
     let (mut station, now) = associating(&rsn);
     station.receive(&assoc_answer(0), RX, now);
     let downgraded = Rsn { pairwise: alloc::vec![CIPHER_TKIP, CIPHER_CCMP], ..Rsn::wpa2_psk() }.to_element();
-    let group = GroupKey { key: alloc::vec![0x11; 16], id: 1, rsc: 0, igtk: None };
+    let group = GroupKey { key: alloc::vec![0x11; 16], id: 1, rsc: 0, igtk: None, bigtk: None };
     let mut ap = Authenticator::new(Akm::Psk, keys::psk(PASSPHRASE, SSID).unwrap(), BSSID, STA, &downgraded, &rsn, [0x77; 32], &group);
     station.receive(&eapol_frame(&ap.message1().unwrap()), RX, now);
     let message2 = eapol_sent(&mut station, None);
@@ -414,7 +417,7 @@ fn a_new_group_key_is_taken_under_the_pairwise_key() {
     let (mut station, mut ap, tk, now) = connected();
     let (mut to_station, mut from_station) = (Sender::new(&tk, 0), Receiver::new(&tk));
     // The group handshake: its message sealed, the answer sealed too.
-    let new = GroupKey { key: alloc::vec![0x22; 16], id: 2, rsc: 0, igtk: None };
+    let new = GroupKey { key: alloc::vec![0x22; 16], id: 2, rsc: 0, igtk: None, bigtk: None };
     let message = ap.group_message(&new).unwrap();
     station.receive(&to_station.seal(&eapol_frame(&message)).unwrap(), RX, now);
     let answer = eapol_sent(&mut station, Some(&mut from_station));
@@ -587,10 +590,10 @@ fn the_access_point_refuses_what_it_does_not_do() {
     ap.receive(&frame::assoc_request(STA, BSSID, SSID, &RATES, &wpa2(), 2).unwrap(), 0);
     let answer = air(&mut ap);
     assert_eq!(read(&answer[0]), (subtype::DEAUTH, STA, 6u16.to_le_bytes().to_vec()));
-    // A reassociation (roaming between access points): not done here,
-    // and not answered.
+    // A reassociation (roaming between access points, k218-wifi-3) is
+    // an association: from a station not authenticated, reason 6 too.
     ap.receive(&[Header::management(subtype::REASSOC_REQUEST, BSSID, STA, BSSID, 3).to_bytes(), alloc::vec![0; 10]].concat(), 0);
-    assert!(air(&mut ap).is_empty());
+    assert_eq!(read(&air(&mut ap)[0]), (subtype::DEAUTH, STA, 6u16.to_le_bytes().to_vec()));
     // Eight stations at most: the ninth is refused (1), one already
     // there may authenticate again.
     for n in 0..sim::STATIONS_MAX as u8 {
@@ -966,10 +969,20 @@ fn sae_with(ap: &mut AccessPoint, password: &[u8]) -> Vec<Vec<u8>> {
 
 #[test]
 fn the_access_point_takes_sae_and_refuses_what_does_not_match_it() {
-    // WPA3 alone: open system refused (13).
+    // WPA3 alone: open system is answered (k218-wifi-3: a station with a
+    // PMKSA cached uses it), but no association follows it without a
+    // PMKID the access point has (53).
     let mut ap = access_point_with(sim::Security::Wpa3);
     ap.receive(&auth_request(STA, frame::AUTH_OPEN, 1), 0);
-    assert_eq!(auth_fields(&air(&mut ap)[0]), (frame::AUTH_OPEN, 2, 13));
+    assert_eq!(auth_fields(&air(&mut ap)[0]), (frame::AUTH_OPEN, 2, 0));
+    for rsn in [wpa3(), wpa2()] {
+        ap.receive(&frame::assoc_request(STA, BSSID, SSID, &RATES, &rsn, 2).unwrap(), 0);
+        let answer = air(&mut ap);
+        assert_eq!((answer.len(), &read(&answer[0]).2[2..4]), (1, &53u16.to_le_bytes()[..]));
+    }
+    // Another SAE algorithm number than 0 or 3 is refused (13).
+    ap.receive(&auth_request(STA, 1, 1), 0);
+    assert_eq!(auth_fields(&air(&mut ap)[0]), (1, 2, 13));
     // A commit of another group: refused (77), with the group it does.
     let mut bad = Vec::from([3u8, 0, 1, 0, 126, 0, 20, 0]);
     bad.extend_from_slice(&[1; 96]);
@@ -1006,21 +1019,21 @@ fn the_access_point_takes_sae_and_refuses_what_does_not_match_it() {
     assert_eq!(eapol_on_air(&answer).len(), 1, "message 1");
 
     // Transition: a station authenticated with open system associates
-    // with PSK's AKM alone, not SAE's (72).
+    // with PSK's AKM, not SAE's without a PMKSA cached (53).
     let mut ap = access_point_with(sim::Security::Transition);
     ap.receive(&auth_request(STA, frame::AUTH_OPEN, 1), 0);
     assert_eq!(auth_fields(&air(&mut ap)[0]).2, 0);
     ap.receive(&frame::assoc_request(STA, BSSID, SSID, &RATES, &wpa3(), 2).unwrap(), 0);
-    assert_eq!(&read(&air(&mut ap)[0]).2[2..4], &72u16.to_le_bytes()[..]);
+    assert_eq!(&read(&air(&mut ap)[0]).2[2..4], &53u16.to_le_bytes()[..]);
     ap.receive(&frame::assoc_request(STA, BSSID, SSID, &RATES, &wpa2(), 3).unwrap(), 0);
     assert_eq!(eapol_on_air(&air(&mut ap)).len(), 1);
 
     // Full: the ninth station's commit is refused (1).
     let mut ap = access_point_with(sim::Security::Wpa3);
     for n in 0..sim::STATIONS_MAX as u8 {
-        ap.receive(&auth_request([2, 0, 0, 0, 2, n], frame::AUTH_OPEN, 1), 0);
+        ap.receive(&auth_request([2, 0, 0, 0, 2, n], 1, 1), 0);
     }
-    assert!(air(&mut ap).iter().all(|frame| auth_fields(frame).2 == 13), "open system: no client made");
+    assert!(air(&mut ap).iter().all(|frame| auth_fields(frame).2 == 13), "shared key: no client made");
     let commit = crate::sae::Sae::new(&crate::sae::Pt::derive(SSID, PASSPHRASE, None), STA, BSSID, None, || [0x44; 32]).unwrap().commit().unwrap();
     for n in 0..sim::STATIONS_MAX as u8 {
         ap.receive(&[Header::management(subtype::AUTH, BSSID, [2, 0, 0, 0, 3, n], BSSID, 1).to_bytes(), commit.clone()].concat(), 0);
@@ -1028,4 +1041,42 @@ fn the_access_point_takes_sae_and_refuses_what_does_not_match_it() {
     assert_eq!(air(&mut ap).len(), 2 * sim::STATIONS_MAX);
     ap.receive(&[Header::management(subtype::AUTH, BSSID, STA, BSSID, 1).to_bytes(), commit].concat(), 0);
     assert_eq!(read(&air(&mut ap)[0]).2, [3, 0, 1, 0, 1, 0]);
+}
+
+#[test]
+fn the_access_point_takes_a_pmksa_it_has_and_only_that() {
+    // SAE with the access point: both sides have the PMKID.
+    let mut ap = access_point_with(sim::Security::Wpa3);
+    let mut ours = crate::sae::Sae::new(&crate::sae::Pt::derive(SSID, PASSPHRASE, None), STA, BSSID, None, || [0x44; 32]).unwrap();
+    let commit = ours.commit().unwrap();
+    let wrap = |body: &[u8]| [Header::management(subtype::AUTH, BSSID, STA, BSSID, 1).to_bytes(), body.to_vec()].concat();
+    ap.receive(&wrap(&commit), 0);
+    let answers = air(&mut ap);
+    let Ok(crate::sae::Step::Send(confirm)) = ours.receive(&read(&answers[0]).2) else { panic!("its commit refused") };
+    let Ok(crate::sae::Step::Accepted { pmkid, .. }) = ours.receive(&read(&answers[1]).2) else { panic!("its confirm refused") };
+    ap.receive(&wrap(&confirm), 0);
+    assert_eq!(ap.counters().sae_accepted, 1);
+    // Back later with open system (k218-wifi-3): a PMKID it does not have
+    // is refused (53), its own is taken - message 1, no SAE - and in a
+    // reassociation as in an association.
+    let with = |pmkid: [u8; 16]| Rsn { pmkids: alloc::vec![pmkid], ..Rsn::parse(&wpa3()[2..]).unwrap() }.to_element();
+    let mut wrong = pmkid;
+    wrong[0] ^= 1;
+    ap.receive(&auth_request(STA, frame::AUTH_OPEN, 1), 0);
+    assert_eq!(auth_fields(&air(&mut ap)[0]).2, 0);
+    ap.receive(&frame::reassoc_request(STA, BSSID, [2, 0, 0, 0, 0, 9], SSID, &RATES, &with(wrong), 2).unwrap(), 0);
+    let answer = air(&mut ap);
+    assert_eq!((read(&answer[0]).0, &read(&answer[0]).2[2..4]), (subtype::REASSOC_RESPONSE, &53u16.to_le_bytes()[..]));
+    ap.receive(&frame::reassoc_request(STA, BSSID, [2, 0, 0, 0, 0, 9], SSID, &RATES, &with(pmkid), 3).unwrap(), 0);
+    let answer = air(&mut ap);
+    assert_eq!((read(&answer[0]).0, &read(&answer[0]).2[2..4]), (subtype::REASSOC_RESPONSE, &[0u8, 0][..]));
+    assert_eq!(eapol_on_air(&answer).len(), 1, "message 1");
+    let counters = ap.counters();
+    assert_eq!((counters.pmkid_refused, counters.pmksa_used, counters.reassociations, counters.sae_accepted), (1, 1, 1, 1));
+    // Another station naming that PMKID: not its PMKSA.
+    let other = [2, 0, 0, 0, 0, 7];
+    ap.receive(&auth_request(other, frame::AUTH_OPEN, 1), 0);
+    air(&mut ap);
+    ap.receive(&frame::assoc_request(other, BSSID, SSID, &RATES, &with(pmkid), 2).unwrap(), 0);
+    assert_eq!(&read(&air(&mut ap)[0]).2[2..4], &53u16.to_le_bytes()[..]);
 }

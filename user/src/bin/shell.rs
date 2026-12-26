@@ -329,7 +329,7 @@ const HELP: &[(&str, &str)] = &[
     ("with", "with files COMMAND   run COMMAND with the files too (readonly: to read)\nwith programs COMMAND   the files, and it may start programs (clang x.c -o x)\n"),
     ("fs", "fs stall SECONDS   a test: the file service goes silent\n"),
     ("disk", "disk, disk read N, disk write N TEXT   size; show sector N; set it\ndisk check   test the disk driver\ndisk stall SECONDS   a test: the disk driver goes silent\ndisk fail SECONDS [writes] [at N]   a test: every read and write of the disk, or every write, fails (from the Nth write)\ndisk crash N   a test: the disk driver dies in the middle of its Nth write\ndisk crash at S   a test: ... in the middle of the next write to sector S\n"),
-    ("display", "display layout NAME   the keyboard's layout: us, dvorak, colemak,\n  de, fr, uk, es, it, se, fi, pt, ch, ru, gr, ua, bg, rs\n  (Alt+Shift, pressed and let go alone, switches it to us and back)\ndisplay accel LEVEL   the mouse's acceleration: 0 (off) to 3\ndisplay scale 1|2|3|auto [OUTPUT]   a monitor's scale (0, the first, unless named)\ndisplay contrast on|off, display zoom N   high contrast; a magnifier\ndisplay reader on|off   the screen reader (Ctrl+Alt+S): said aloud\ndisplay sticky on|off   sticky keys (Shift five times): a modifier held for the next key\ndisplay slowkeys on|off|MS   slow keys (right Shift 8 s): a key counts once held MS ms (300)\ndisplay bouncekeys on|off|MS   bounce keys: a key pressed again within MS ms (300) ignored\ndisplay mousekeys on|off   mouse keys (Shift+Alt+NumLock): the keypad moves the pointer,\n  5 clicks, + twice, / * - left, middle, right, 0 holds, . lets go\ndisplay stall SECONDS   a test: the display goes silent\ndisplay crash   a test: the display crashes, the windows come back\ndisplay crash terminal   a test: the terminal crashes, the screen stays\ndisplay crash wm   a test: the window manager crashes, the windows stay\n(F11 hangs the keyboard driver, F12 crashes it)\n"),
+    ("display", "display layout NAME   the keyboard's layout: us, dvorak, colemak,\n  de, fr, uk, es, it, se, fi, pt, ch, ru, gr, ua, bg, rs\n  (Alt+Shift, pressed and let go alone, switches it to us and back)\ndisplay accel LEVEL   the mouse's acceleration: 0 (off) to 3\ndisplay scale 1|2|3|auto [OUTPUT]   a monitor's scale (0, the first, unless named)\ndisplay contrast on|off, display zoom N   high contrast; a magnifier\ndisplay reader on|off   the screen reader (Ctrl+Alt+S): said aloud\ndisplay sticky on|off   sticky keys (Shift five times): a modifier held for the next key\ndisplay slowkeys on|off|MS   slow keys (right Shift 8 s): a key counts once held MS ms (300)\ndisplay bouncekeys on|off|MS   bounce keys: a key pressed again within MS ms (300) ignored\ndisplay mousekeys on|off   mouse keys (Shift+Alt+NumLock): the keypad moves the pointer,\n  5 clicks, + twice, / * - left, middle, right, 0 holds, . lets go\ndisplay mousekeys speed N   how fast it moves: 0 slowest to 4 fastest (2)\ndisplay stall SECONDS   a test: the display goes silent\ndisplay crash   a test: the display crashes, the windows come back\ndisplay crash terminal   a test: the terminal crashes, the screen stays\ndisplay crash wm   a test: the window manager crashes, the windows stay\n(F11 hangs the keyboard driver, F12 crashes it)\n"),
     ("services", "services [NAME]   the services the shell can ask for; ask for one\n"),
     ("poweroff reboot", "poweroff, reboot   stop the services, then switch the machine off or reset it\n"),
 ];
@@ -1888,6 +1888,17 @@ impl Shell {
                     (_, None) => self.write(b"no display\n"),
                     _ => self.write(b"usage: display theme light|dark\n"),
                 },
+                // Subpixel text (K231, m8-small-1): grey, or for an
+                // LCD's RGB or BGR stripes - every window's text, and
+                // kept by settingsd (`desktop.text`).
+                _ if rest.starts_with("text") => match (gui::subpixel::read(&rest["text".len()..]), self.screen) {
+                    (Ok(way), Some(screen)) => {
+                        let _ = taaj::send(screen, &[abi::display::SUBPIXEL, way.byte()], &[]);
+                        say!(self, "display: text {}\n", way.value());
+                    }
+                    (_, None) => self.write(b"no display\n"),
+                    _ => self.write(b"usage: display text grey|rgb|bgr\n"),
+                },
                 // The screen reader (K127): Ctrl+Alt+S does the same.
                 _ if rest.starts_with("reader") => match (rest["reader".len()..].trim(), self.screen) {
                     (on @ ("on" | "off"), Some(screen)) => {
@@ -1959,8 +1970,17 @@ impl Shell {
                         let _ = taaj::send(screen, &[abi::display::MOUSE_KEYS, u8::from(on == "on")], &[]);
                         say!(self, "display: mouse keys {on}\n");
                     }
+                    // Its speed (m8-small-1): a level, 0 slowest to 4
+                    // fastest, 2 X's acceleration (the default).
+                    (speed, Some(screen)) if speed.starts_with("speed") => match speed["speed".len()..].trim().parse::<u8>().ok().filter(|&level| level <= input::access_kept::SPEED_MAX) {
+                        Some(level) => {
+                            let _ = taaj::send(screen, &[abi::display::MOUSE_KEYS_SPEED, level], &[]);
+                            say!(self, "display: mouse keys speed {}\n", input::access_kept::SPEED_WORDS[usize::from(level)]);
+                        }
+                        None => self.write(b"usage: display mousekeys speed N (0 slowest to 4 fastest, 2 normal)\n"),
+                    },
                     (_, None) => self.write(b"no display\n"),
-                    _ => self.write(b"usage: display mousekeys on|off\n"),
+                    _ => self.write(b"usage: display mousekeys on|off|speed N\n"),
                 },
                 _ if rest.starts_with("zoom") => match (rest["zoom".len()..].trim().parse::<u8>().ok().filter(|zoom| (1..=3).contains(zoom)), self.screen) {
                     (Some(zoom), Some(screen)) => {
@@ -2032,7 +2052,7 @@ impl Shell {
                     }
                     None => self.write(b"no display\n"),
                 },
-                _ => self.write(b"usage: display stall SECONDS (1 to 30), display bench, display bench compose, display keys COUNT, display layout NAME, display theme light|dark, display crash, display crash terminal, display crash wm\n"),
+                _ => self.write(b"usage: display stall SECONDS (1 to 30), display bench, display bench compose, display keys COUNT, display layout NAME, display theme light|dark, display text grey|rgb|bgr, display crash, display crash terminal, display crash wm\n"),
             },
             "disk" => self.disk(rest),
             "poweroff" | "reboot" => self.power(command == "poweroff"),

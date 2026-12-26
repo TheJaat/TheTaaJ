@@ -33,7 +33,7 @@
 #![no_main]
 
 use abi::{power, PowerInfo};
-use devices::{i2c_hid, acpi_backlight, acpi_regions, acpi_battery, acpi_cstate, acpi_ec, acpi_notify, acpi_pstate, acpi_gpe, acpi_lid, acpi_power, acpi_sleep, acpi_thermal, acpi_wake, suspend_hold};
+use devices::{i2c_hid, acpi_backlight, acpi_regions, acpi_battery, acpi_cppc, acpi_cstate, acpi_ec, acpi_notify, acpi_pstate, acpi_gpe, acpi_lid, acpi_power, acpi_sleep, acpi_thermal, acpi_wake, savings, suspend_hold};
 use taaj::{println, Handle};
 
 // K14's Route: the number init sends (abi::power::ROUTE) is the one
@@ -46,6 +46,10 @@ const _: () = assert!(power::ROUTE_PATH == protocols::power::OP_ROUTE_PATH);
 const _: () = assert!(abi::device::PATH_BRIDGES_MAX <= 255);
 // i2c-hid-1's I2cHid, sent on power.watch as Watch is.
 const _: () = assert!(power::I2C_HID == protocols::power::OP_I2C_HID);
+// sysinfo-thermal-1's Thermal, sent on power.watch as I2cHid is.
+const _: () = assert!(power::THERMAL == protocols::power::OP_THERMAL);
+// m7-power-1's Savings (K247), sent on power.watch as Thermal is.
+const _: () = assert!(power::SAVINGS == protocols::power::OP_SAVINGS);
 
 extern crate alloc;
 
@@ -199,6 +203,10 @@ struct Firmware {
     /// The cap the kernel was last told (ENERGY_INFO's CAP_SET), 100
     /// none - so a change is told and said once (`apply_cap`).
     cap_told: u64,
+    /// The firmware's milliwatts of the idle states the kernel took, in
+    /// its table's order (K247, m7-power-1) - empty until it took them;
+    /// what SAVINGS weighs each state's time by.
+    cstate_powers: alloc::vec::Vec<u32>,
     batteries: alloc::vec::Vec<alloc::string::String>,
     adapters: alloc::vec::Vec<alloc::string::String>,
     /// What the kernel was told: Some(true) on battery. None until the
@@ -614,6 +622,7 @@ impl Firmware {
             tstates_told: None,
             tstates_taken: false,
             cap_told: 100,
+            cstate_powers: alloc::vec::Vec::new(),
             batteries,
             adapters,
             on_battery: None,
@@ -1300,7 +1309,47 @@ impl Firmware {
         state
     }
 
+    /// What each power item saves, for SAVINGS (K247, m7-power-1):
+    /// `devices::savings`'s lines, worked out now - the idle states from
+    /// the kernel's counters and `_CST`'s powers, throttling from `_TSS`,
+    /// the speed cap, and what is drawn (the batteries' rate, RAPL).
+    fn savings(&self, system: Option<Handle>) -> alloc::string::String {
+        let words = system.and_then(|s| taaj::energy_info_with_idle(s, 256).ok());
+        let stats = words.as_deref().and_then(devices::idle_stats::parse);
+        let mut lines = alloc::vec::Vec::new();
+        lines.push(savings::idle(stats.as_ref(), &self.cstate_powers).1);
+        let table = match &self.tstates_table {
+            Some(Ok((table, limit))) => Some((table.as_slice(), *limit)),
+            _ => None,
+        };
+        if let Some(line) = savings::throttling(table.map(|t| t.0), table.map_or(0, |t| t.1), self.tstates_taken, self.tstates_cap) {
+            lines.push(line);
+        }
+        if let Some(line) = savings::cap(self.cap_told) {
+            lines.push(line);
+        }
+        let summary = acpi_battery::summary(&self.seen, self.on_battery);
+        let rapl = words.as_deref().filter(|w| w[0] != abi::energy::SOURCE_NONE).map(|w| w[4]);
+        lines.extend(savings::drawn(summary.source == 2, summary.rate_mw, rapl));
+        let mut out = alloc::string::String::new();
+        for line in lines {
+            out.push_str(&line);
+            out.push('\n');
+        }
+        out
+    }
+
     /// The EC polled, the lids and the batteries read: every LOOK_TICKS.
+    /// Every thermal zone read now, for THERMAL (sysinfo-thermal-1):
+    /// `_TMP` and the trips run in the firmware's AML when a program
+    /// asks, so `sysinfo` says this second's temperatures, and nothing
+    /// is polled for it. Only read: the zones' policies step at their
+    /// own periods (`look_zones`), and a reading here starts no fan and
+    /// slows no CPU - it acts on nothing.
+    fn zones_now(&mut self) -> alloc::vec::Vec<acpi_thermal::Zone> {
+        self.zones.iter().map(|watch| acpi_thermal::read(&mut self.aml, &watch.path, &mut self.machine)).collect()
+    }
+
     fn look(&mut self, system: Option<Handle>) {
         self.query_ec(true);
         self.look_at_lids();
@@ -2377,7 +2426,27 @@ fn say_pstates(f: &mut Firmware, system: Option<Handle>) {
     let mut said: alloc::vec::Vec<acpi_pstate::PStates> = alloc::vec::Vec::new();
     let mut tables: alloc::vec::Vec<Result<(alloc::vec::Vec<u8>, u64), alloc::string::String>> = alloc::vec::Vec::new();
     let mut software = false;
+    let mut dependencies: alloc::vec::Vec<(alloc::string::String, acpi_pstate::Dependency)> = alloc::vec::Vec::new();
+    let mut cppc_said: alloc::vec::Vec<acpi_cppc::Cppc> = alloc::vec::Vec::new();
+    let mut cppc_with = 0;
     for path in &cpus {
+        // CPPC (m7-power-1, K157): a processor's `_CPC`, read and said
+        // (AArch64's P-states; x86's HWP machines give it too). Nothing
+        // handed to the kernel: acpi_cppc's note.
+        match acpi_cppc::read(&mut f.aml, path, &mut f.machine) {
+            Some(Ok(c)) => {
+                cppc_with += 1;
+                if !cppc_said.contains(&c) {
+                    println!("[power] CPPC of {path}: {}", acpi_cppc::describe(&c));
+                    cppc_said.push(c);
+                }
+            }
+            Some(Err(why)) => {
+                cppc_with += 1;
+                println!("[power] CPPC of {path}: could not be read ({why})");
+            }
+            None => {}
+        }
         match acpi_pstate::read(&mut f.aml, path, &mut f.machine) {
             Some(Ok(states)) => {
                 if !said.contains(&states) {
@@ -2386,12 +2455,12 @@ fn say_pstates(f: &mut Firmware, system: Option<Handle>) {
                 }
                 tables.push(acpi_pstate::kernel_table(&states));
                 // pss-2: a domain coordinated by software (SW_ALL,
-                // SW_ANY) needs one request for all its CPUs - a later
-                // step; a `_PSD` that cannot be read is treated so too.
+                // SW_ANY) needs one request for all its CPUs - since
+                // m7-power-1 the kernel's SHARED speed; a `_PSD` that
+                // cannot be read is treated so too.
                 match acpi_pstate::read_psd(&mut f.aml, path, &mut f.machine) {
                     None => {}
-                    Some(Ok(d)) if d.per_cpu() => {}
-                    Some(Ok(_)) => software = true,
+                    Some(Ok(d)) => dependencies.push((path.clone(), d)),
                     Some(Err(why)) => {
                         println!("[power] P-states of {path}: {why}");
                         software = true;
@@ -2402,9 +2471,23 @@ fn say_pstates(f: &mut Firmware, system: Option<Handle>) {
             None => without += 1,
         }
     }
+    if cppc_with > 0 && cppc_with < cpus.len() {
+        println!("[power] CPPC: {} of {} processors have no _CPC", cpus.len() - cppc_with, cpus.len());
+    }
     if without > 0 {
         println!("[power] P-states: {without} of {} processors have no _PSS", cpus.len());
     }
+    // The domains (m7-power-1): each coordinated by software said, and
+    // what the processors' `_PSD`s disagree on - a domain in doubt is
+    // software's.
+    let (domains, odd) = acpi_pstate::domains(&dependencies);
+    for line in &odd {
+        println!("[power] P-states: _PSD {line} - taken as coordinated by software");
+    }
+    for d in domains.iter().filter(|d| d.software()) {
+        println!("[power] P-states: {} - coordinated by software", acpi_pstate::describe_domain(d));
+    }
+    software |= !odd.is_empty() || domains.iter().any(acpi_pstate::Domain::software);
     // pss-2: handed to the kernel - one table for every CPU, the same
     // in every processor's `_PSS`, coordinated by the hardware.
     let Some(first) = tables.first() else { return };
@@ -2419,13 +2502,15 @@ fn say_pstates(f: &mut Firmware, system: Option<Handle>) {
         println!("[power] P-states: the processors' _PSS differ - none handed to the kernel (one table per CPU is a later step)");
         return;
     }
-    if software {
-        println!("[power] P-states: software-coordinated domains (_PSD) - a later step; not handed over");
-        return;
-    }
     let Some(system) = system else { return };
-    match taaj::perf_states(system, table, *limit) {
+    // Software-coordinated domains (m7-power-1): one speed for every
+    // CPU, the fastest any wants (abi::perf::SHARED) - right for any
+    // grouping; per-domain speeds need the processors matched to the
+    // kernel's CPUs, a later step.
+    let domain = if software { abi::perf::SHARED } else { abi::perf::ALL_CPUS };
+    match taaj::perf_states_for(system, domain, table, *limit) {
         Ok(n) if n & abi::perf::HWP != 0 => println!("[power] P-states: the CPU chooses its own speed (HWP) - _PSS not used; _PPC made its maximum (ratio {})", n & 0xFF),
+        Ok(n) if software => println!("[power] P-states: the kernel took {n} states, one speed for every CPU (software-coordinated domains), the fastest allowed {limit}"),
         Ok(n) => println!("[power] P-states: the kernel took {n} states for every CPU, the fastest allowed {limit}"),
         Err(taaj::Error::NotFound) => println!("[power] P-states: not handed over - the kernel cannot set this CPU's speed (not Intel's EIST, or a virtual machine)"),
         Err(taaj::Error::AccessDenied) => println!("[power] P-states: not handed over - power's system handle has no POWER right (power.service's grant)"),
@@ -2466,9 +2551,9 @@ fn say_tstates(f: &mut Firmware, why: Option<&str>) {
 /// What `say_tstates` says, as lines; the speed cap `_TPC` asks for
 /// (energy-cap-1) - the lowest of the processors', 100 none; and the
 /// table for the kernel (tstates-apply-1): one for every CPU, so only
-/// where every processor with a `_TSS` has the same one, read whole,
-/// coordinated by the hardware (a software `_TSD` domain needs one
-/// request per domain - a later step, as `_PSD`'s).
+/// where every processor with a `_TSS` has the same one, read whole. A
+/// software `_TSD` domain needs one request for its CPUs: the kernel's
+/// one state for every CPU is that (m7-power-1), so it is only said.
 fn tstates_text(f: &mut Firmware) -> (alloc::string::String, u64, Option<KernelTable>) {
     use core::fmt::Write;
     let mut out = alloc::string::String::new();
@@ -2478,7 +2563,6 @@ fn tstates_text(f: &mut Firmware) -> (alloc::string::String, u64, Option<KernelT
     let mut said: alloc::vec::Vec<acpi_pstate::TStates> = alloc::vec::Vec::new();
     let mut tables: alloc::vec::Vec<KernelTable> = alloc::vec::Vec::new();
     let mut unread = false;
-    let mut software = false;
     for path in &cpus {
         match acpi_pstate::read_tstates(&mut f.aml, path, &mut f.machine) {
             Some(Ok(states)) => {
@@ -2493,11 +2577,9 @@ fn tstates_text(f: &mut Firmware) -> (alloc::string::String, u64, Option<KernelT
                     None => {}
                     Some(Ok(d)) if d.per_cpu() => {}
                     Some(Ok(d)) => {
-                        software = true;
-                        let _ = writeln!(out, "[power] T-states of {path}: throttled with its domain {} ({} processors, coordinated by software)", d.domain, d.processors);
+                        let _ = writeln!(out, "[power] T-states of {path}: throttled with its domain {} ({} processors, coordinated by software) - the kernel's one state for every CPU keeps it together", d.domain, d.processors);
                     }
                     Some(Err(why)) => {
-                        software = true;
                         let _ = writeln!(out, "[power] T-states of {path}: {why}");
                     }
                 }
@@ -2513,21 +2595,21 @@ fn tstates_text(f: &mut Firmware) -> (alloc::string::String, u64, Option<KernelT
     if with > 0 && with < cpus.len() {
         let _ = writeln!(out, "[power] T-states: {} of {} processors have no _TSS", cpus.len() - with, cpus.len());
     }
-    (out, cap, kernel_tstates(&tables, unread, software))
+    (out, cap, kernel_tstates(&tables, unread))
 }
 
 /// The one table for every CPU (tstates-apply-1), from the processors'
 /// own: None without any `_TSS`; why not, where one could not be read,
-/// two differ, a domain is coordinated by software, or the first is
-/// not the kernel's to write.
-fn kernel_tstates(tables: &[KernelTable], unread: bool, software: bool) -> Option<KernelTable> {
+/// two differ, or the first is not the kernel's to write. A domain
+/// coordinated by software (`_TSD`) is no reason (m7-power-1): the
+/// kernel's T-state is one for every CPU (kernel64::throttle), so every
+/// domain is kept together.
+fn kernel_tstates(tables: &[KernelTable], unread: bool) -> Option<KernelTable> {
     let first = tables.first()?;
     Some(if unread {
         Err(alloc::string::String::from("a processor's T-states could not be read"))
     } else if tables.iter().any(|t| t != first) {
         Err(alloc::string::String::from("the processors' _TSS differ (one table per CPU is a later step)"))
-    } else if software {
-        Err(alloc::string::String::from("software-coordinated domains (_TSD) - a later step"))
     } else {
         first.clone()
     })
@@ -2541,11 +2623,15 @@ fn say_cstates(f: &mut Firmware, system: Option<Handle>) {
     let cpus = acpi_cstate::processors(&mut f.aml, &mut f.machine);
     let mut without = 0;
     let mut tables: alloc::vec::Vec<alloc::vec::Vec<u8>> = alloc::vec::Vec::new();
+    let mut powers = alloc::vec::Vec::new();
     for path in &cpus {
         match acpi_cstate::read(&mut f.aml, path, &mut f.machine) {
             Some(Ok(states)) if !states.is_empty() => {
                 println!("[power] C-states of {path}: {}", acpi_cstate::describe(&states));
                 let (table, dropped) = acpi_cstate::kernel_table(&states);
+                if tables.is_empty() {
+                    powers = acpi_cstate::kernel_powers(&states);
+                }
                 if tables.is_empty() {
                     for why in dropped {
                         println!("[power] C-states: left out - {why}");
@@ -2568,7 +2654,10 @@ fn say_cstates(f: &mut Firmware, system: Option<Handle>) {
     }
     let Some(system) = system else { return };
     match taaj::idle_states(system, first) {
-        Ok(n) => println!("[power] C-states: the kernel took {n} states for every CPU"),
+        Ok(n) => {
+            println!("[power] C-states: the kernel took {n} states for every CPU");
+            f.cstate_powers = powers;
+        }
         Err(taaj::Error::AccessDenied) => println!("[power] C-states: not handed over - power's system handle has no POWER right (power.service's grant)"),
         Err(error) => println!("[power] C-states: the kernel refused them ({error:?})"),
     }
@@ -2912,6 +3001,35 @@ fn main() -> i64 {
             let answer = firmware.as_ref().map_or_else(|| i2c_hid::encode(&[]), |f| i2c_hid::encode(&f.touchpads));
             let told = taaj::send(handles[0], &answer, &[]).is_ok();
             println!("[power] I2C-HID: asked - {} device(s) told{}", answer[0], if told { "" } else { " (the asker had gone)" });
+            let _ = taaj::close(handles[0]);
+            continue;
+        }
+        // THERMAL (sysinfo-thermal-1, K243): `sysinfo` asks, through
+        // power.watch, what the ACPI thermal zones say - each read now,
+        // the answer on its channel, which is then closed. No ACPI (PSCI,
+        // SBI) or no zone: a count of 0, which sysinfo says. Not logged
+        // when answered: each `sysinfo` would add a line, and one written
+        // while sysinfo prints its own can land inside them on the serial
+        // console the boot tests read.
+        // SAVINGS (m7-power-1, K247): `energy` asks, through power.watch,
+        // what each power item saves - worked out now, the lines on its
+        // channel, which is then closed. Not logged, as THERMAL is not.
+        if n == 1 && message[0] == power::SAVINGS && count == 1 {
+            let lines = firmware.as_ref().map(|f| f.savings(system)).unwrap_or_default();
+            let mut out = alloc::vec![0u8; lines.len() + 8];
+            let sent = protocols::power::SavingsLines { lines: lines.as_bytes() }.encode(&mut out);
+            if sent.is_none_or(|n| taaj::send(handles[0], &out[..n], &[]).is_err()) {
+                println!("[power] savings: asked, and the answer could not be sent");
+            }
+            let _ = taaj::close(handles[0]);
+            continue;
+        }
+        if n == 1 && message[0] == power::THERMAL && count == 1 {
+            let zones = firmware.as_mut().map(Firmware::zones_now).unwrap_or_default();
+            let answer = acpi_thermal::encode_zones(&zones);
+            if taaj::send(handles[0], &answer, &[]).is_err() {
+                println!("[power] thermal: asked for the zones, and the asker had gone");
+            }
             let _ = taaj::close(handles[0]);
             continue;
         }

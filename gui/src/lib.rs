@@ -60,6 +60,7 @@ pub mod ime_credit;
 pub mod protocol;
 pub mod screen;
 pub mod spoken;
+pub mod subpixel;
 pub mod terminal;
 pub mod text;
 pub mod theme;

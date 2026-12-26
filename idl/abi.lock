@@ -900,3 +900,7 @@ block 4 Discard 11 first:u64 count:u32 &answer
 block 4 WriteManyFua 13 first:u64 count:u32 &answer &memory
 block 4 Described reply status:u8 sectors:u64 read_only:u8 depth:u8 discard:u8 discard_granularity:u32 discard_max:u32 write_many_fua:u8
 block 4 Answer reply status:u8 payload:bytes
+power 2 Thermal 15 &answer
+power 2 ThermalZones reply zones:bytes
+power 2 Savings 16 &answer
+power 2 SavingsLines reply lines:bytes

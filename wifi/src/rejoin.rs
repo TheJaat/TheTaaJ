@@ -9,7 +9,9 @@
 //!     times in all; then a scan, and the strongest network heard of the
 //!     one lost and those kept, joined; none --> waiting, a scan again
 //!   joined --> connected (the tries start over)
-//!   left (asked), or another join asked --> off
+//!   left (asked) --> off
+//!   another join asked (by hand) --> off, the network left remembered:
+//!     that join failed --> the round for the network left (k218-wifi-3)
 //! ```
 //!
 //! The waits double from `FIRST_WAIT` up to `LONGEST_WAIT`, and it never
@@ -111,6 +113,9 @@ pub struct Rejoin {
     was_connected: bool,
     /// Networks whose passphrase failed since the link was lost.
     refused: Vec<Vec<u8>>,
+    /// The network a join asked by hand left (k218-wifi-3): joined again
+    /// if that join fails.
+    previous: Option<Credentials>,
 }
 
 impl Default for Rejoin {
@@ -127,7 +132,7 @@ pub fn wait(tries: u32) -> u64 {
 
 impl Rejoin {
     pub fn new() -> Rejoin {
-        Rejoin { current: None, state: State::Off, tries: 0, joining: None, joining_credentials: None, refused: Vec::new(), was_connected: false }
+        Rejoin { current: None, state: State::Off, tries: 0, joining: None, joining_credentials: None, refused: Vec::new(), was_connected: false, previous: None }
     }
 
     /// Whether it is at work: the link lost and not yet back.
@@ -149,18 +154,43 @@ impl Rejoin {
     /// join again if the link drops. Any round under way ends.
     pub fn connected(&mut self, credentials: Credentials) {
         self.current = Some(credentials);
+        self.previous = None;
         self.state = State::Off;
         self.tries = 0;
         self.joining = None;
         self.refused.clear();
     }
 
-    /// Asked to leave, or another join asked by hand: nothing is joined
-    /// by itself until a connection is made again.
+    /// Asked to leave: nothing is joined by itself until a connection is
+    /// made again.
     pub fn left(&mut self) {
         self.current = None;
+        self.previous = None;
         self.state = State::Off;
         self.joining = None;
+    }
+
+    /// A join asked by hand has started (k218-wifi-3): the round stops for
+    /// it, the network it leaves remembered - connected to, or being
+    /// joined again by the round.
+    pub fn hand_join(&mut self) {
+        if let Some(current) = self.current.take() {
+            self.previous = Some(current);
+        }
+        self.state = State::Off;
+        self.joining = None;
+    }
+
+    /// That join failed, or was refused before it started: the network it
+    /// left is joined again by the round (the first try after
+    /// `FIRST_WAIT`), as a link lost - the machine is not left offline
+    /// by a mistyped passphrase. Whether there was one.
+    pub fn hand_join_failed(&mut self, now: u64) -> Option<Vec<u8>> {
+        let previous = self.previous.take()?;
+        let ssid = previous.ssid.clone();
+        self.current = Some(previous);
+        self.lost(now);
+        Some(ssid)
     }
 
     /// The connection ended by itself: the round starts, the first try
@@ -242,9 +272,13 @@ impl Rejoin {
     /// join or scan of the round that has ended is taken; the next step,
     /// when due, is started on `station`. `kept`: the networks kept.
     pub fn drive(&mut self, station: &mut Station, kept: &[Credentials], now: u64) -> Option<Event> {
-        let connected = station.is_connected();
+        // (Roaming to another access point of the network is still the
+        // connection - k218-wifi-3: a roam that fails is a link lost.)
+        let connected = station.is_connected() || station.is_roaming();
         let was = core::mem::replace(&mut self.was_connected, connected);
-        if was && !connected && station.phase() == Phase::Idle {
+        // (A round already started - a hand join's failure - is not
+        // started again.)
+        if was && !connected && station.phase() == Phase::Idle && !self.is_active() {
             if let Some(failure) = station.failure() {
                 self.lost(now);
                 if self.is_active() {
@@ -346,7 +380,7 @@ mod tests {
 
     fn network(ssid: &[u8], signal: i8, open: bool) -> Network {
         let rsn = (!open).then(|| crate::element::Rsn::wpa2_psk().to_element());
-        Network { bssid: [2, 0, 0, 0, 0, signal as u8], ssid: ssid.to_vec(), channel: 6, signal, rsn, privacy: !open, h2e: false }
+        Network { bssid: [2, 0, 0, 0, 0, signal as u8], ssid: ssid.to_vec(), channel: 6, signal, rsn, privacy: !open, h2e: false, beacon_protection: false }
     }
 
     #[test]
@@ -391,6 +425,44 @@ mod tests {
         // Lost again: the waits start over at 1 s.
         rejoin.lost(now);
         assert!(rejoin.next(now + 1000).is_some());
+    }
+
+    #[test]
+    fn a_join_asked_by_hand_that_fails_goes_back_to_the_network_left() {
+        // k218-wifi-3: connected to home, a join of work asked by hand
+        // stops nothing yet; it fails: home is joined again by the round.
+        let mut rejoin = Rejoin::new();
+        rejoin.connected(credentials(b"home", b"password1"));
+        rejoin.hand_join();
+        assert!(!rejoin.is_active() && rejoin.current().is_none());
+        assert_eq!(rejoin.hand_join_failed(5000), Some(b"home".to_vec()));
+        assert!(rejoin.is_active());
+        assert_eq!(rejoin.next(5000 + FIRST_WAIT), Some(Action::Join(credentials(b"home", b"password1"))));
+        // Only once: a second failure has no network left to go back to.
+        assert_eq!(rejoin.hand_join_failed(9000), None);
+        // A hand join that connects forgets the network it left.
+        rejoin.connected(credentials(b"home", b"password1"));
+        rejoin.hand_join();
+        rejoin.connected(credentials(b"work", b"password2"));
+        assert_eq!(rejoin.hand_join_failed(10_000), None);
+        assert_eq!(rejoin.current().map(|c| c.ssid.clone()), Some(b"work".to_vec()));
+        // Asked during a round (home lost): the round stops for it, and
+        // comes back if it fails - even refused before it started.
+        rejoin.connected(credentials(b"home", b"password1"));
+        rejoin.lost(20_000);
+        rejoin.hand_join();
+        assert!(!rejoin.is_active());
+        assert_eq!(rejoin.hand_join_failed(21_000), Some(b"home".to_vec()));
+        assert!(rejoin.is_active());
+        // Leaving forgets it.
+        rejoin.hand_join();
+        rejoin.left();
+        assert_eq!(rejoin.hand_join_failed(30_000), None);
+        assert!(!rejoin.is_active());
+        // With nothing joined before, nothing to go back to.
+        let mut fresh = Rejoin::new();
+        fresh.hand_join();
+        assert_eq!(fresh.hand_join_failed(0), None);
     }
 
     #[test]

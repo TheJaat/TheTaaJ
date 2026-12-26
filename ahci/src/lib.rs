@@ -255,6 +255,10 @@ pub mod ata {
     /// The disk to standby now: its cache written, a spinning disk's
     /// heads parked and its platters stopped (K8, before power-off).
     pub const STANDBY_IMMEDIATE: u8 = 0xE0;
+    /// IDLE (K246, m7-power-1): the count is the standby timer - how
+    /// long without a command before a spinning disk stops its platters
+    /// by itself (`standby_code`); 0 switches the timer off.
+    pub const IDLE: u8 = 0xE3;
     /// SET FEATURES (ahci-alpm-1): features 0x10 enables a SATA feature,
     /// 0x90 disables one; the count says which - 3 is DIPM (the disk
     /// asking for partial or slumber itself).
@@ -524,6 +528,45 @@ pub fn disks_at_most(read: impl Fn(usize) -> u32) -> usize {
     (0..32).filter(|n| implemented & (1 << n) != 0).filter(maybe).count()
 }
 
+/// The standby timer's count for `seconds` without a command (K246,
+/// m7-power-1; ATA8-ACS's IDLE and STANDBY): 1-240 are 5 s steps (to 20
+/// minutes), 241-251 30-minute steps (to 5.5 hours); never shorter than
+/// asked, so a value between steps is rounded up. 0 - no timer.
+pub fn standby_code(seconds: u32) -> u8 {
+    match seconds {
+        0 => 0,
+        1..=1200 => seconds.div_ceil(5) as u8,
+        _ => (240 + seconds.div_ceil(1800).min(11)) as u8,
+    }
+}
+
+/// The seconds a standby code means (`standby_code`'s inverse, for the
+/// log); 0 for no timer.
+pub fn standby_seconds(code: u8) -> u32 {
+    match code {
+        0 => 0,
+        1..=240 => u32::from(code) * 5,
+        241..=251 => u32::from(code - 240) * 1800,
+        252 => 21 * 60,
+        255 => 21 * 60 + 15,
+        _ => 0,
+    }
+}
+
+/// The option word for the standby timer of the disks not the
+/// system's (K246): `ahci.standby=SECONDS`, a power profile's
+/// `device_idle_seconds`; `off` or 0 - none. The last word counts; None
+/// when not given or not a number (the caller says so).
+pub const STANDBY_WORD: &str = "ahci.standby=";
+
+pub fn standby_option(options: &str) -> core::option::Option<core::result::Result<u32, &str>> {
+    let word = options.split(' ').filter_map(|word| word.strip_prefix(STANDBY_WORD)).last()?;
+    Some(match word {
+        "off" => Ok(0),
+        n => n.parse().map_err(|_| word),
+    })
+}
+
 /// The word init sends with the driver's options to say which of the
 /// controller's disks is the one its first channels are for
 /// (sata-disks-1): the Nth found, from 0. The last such word counts;
@@ -589,6 +632,10 @@ pub struct Identity {
     /// the speeds it supports (only 1.5 Gb/s, 0b001: a SATA-1 disk -
     /// dmi-quirks-1's WD quirk).
     pub sata_capability: u16,
+    /// Word 217, its nominal media rotation rate (K246, m7-power-1):
+    /// 1 - it does not spin (an SSD); 0x0401-0xFFFE - its RPM; 0 - not
+    /// said (QEMU's default, older disks).
+    pub rotation: u16,
     model: [u8; 40],
     model_length: usize,
     firmware: [u8; 8],
@@ -596,6 +643,14 @@ pub struct Identity {
 }
 
 impl Identity {
+    /// It says it spins (word 217 an RPM): a hard disk, whose platters a
+    /// standby timer stops (K246). A disk that does not say is not taken
+    /// to spin - an SSD told to stand by saves nothing and some wake
+    /// slowly.
+    pub fn spins(&self) -> bool {
+        self.rotation >= 0x0401
+    }
+
     /// The model name, as the disk spells it: "QEMU HARDDISK".
     pub fn model(&self) -> &str {
         core::str::from_utf8(&self.model[..self.model_length]).unwrap_or("?")
@@ -697,7 +752,14 @@ pub fn identify(data: &[u8; SECTOR]) -> Result<Identity, &'static str> {
     let dipm = filled(word(78)) && word(78) & (1 << 3) != 0;
     // TRIM (J117): DATA SET MANAGEMENT is a 48-bit command.
     let trim = lba48 && word(169) & 1 != 0;
-    Ok(Identity { sectors, logical, lba48, queue_depth, trim, hipm, dipm, sata_capability: sata, model, model_length, firmware, firmware_length })
+    // Word 217 (K246): kept only when it is one of the standard's
+    // values - 1, or an RPM from 0x0401 - else 0, not said.
+    let rotation = match word(217) {
+        1 => 1,
+        rpm @ 0x0401..=0xFFFE => rpm,
+        _ => 0,
+    };
+    Ok(Identity { sectors, logical, lba48, queue_depth, trim, hipm, dipm, sata_capability: sata, rotation, model, model_length, firmware, firmware_length })
 }
 
 /// Link power management (ahci-alpm-1, K83): a SATA link idle long
@@ -1188,6 +1250,7 @@ impl<H: Hba> Disk<H> {
             hipm: false,
             dipm: false,
             sata_capability: 0,
+            rotation: 0,
             model: [0; 40],
             model_length: 0,
             firmware: [0; 8],
@@ -1409,6 +1472,15 @@ impl<H: Hba> Disk<H> {
     /// A spinning disk switched off with its heads out lands them where
     /// they are ("emergency unload": counted by SMART, and wearing); an
     /// SSD writes out its own tables. The next command wakes the disk.
+    /// The standby timer (K246, m7-power-1): IDLE with `code`
+    /// (`standby_code`) - after that long without a command the disk
+    /// stops its platters; the next command spins it up again. Only
+    /// with nothing in flight.
+    pub fn set_standby(&mut self, code: u8) -> Result<(), Failure> {
+        assert!(self.idle(), "a standby timer set with others in flight");
+        self.issue(ata::IDLE, 0, u32::from(code), 0, false)
+    }
+
     pub fn shut_down(&mut self) -> Result<(), Failure> {
         self.flush()?;
         self.issue(ata::STANDBY_IMMEDIATE, 0, 0, 0, false)

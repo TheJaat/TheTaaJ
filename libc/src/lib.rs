@@ -115,6 +115,7 @@ pub mod dynamic;
 pub mod loaded;
 pub mod symbols;
 pub mod errno;
+pub mod interrupt;
 pub mod at;
 pub mod memory;
 pub mod stack;
@@ -155,6 +156,9 @@ pub mod xattr;
 pub mod window;
 /// taaj/gpu3d.h: a program's own 3D context on the GPU (K229, k229-virgl-1).
 pub mod gpu3d;
+/// taaj/audio.h: sound for C programs - a stream of the audio
+/// service's (k236-video-2).
+pub mod audio;
 /// taaj/tls.h's two calls that need the machine: the trust's loading
 /// from a directory, and a client with the clock's time and the
 /// kernel's random bytes (k235-web-1; the rest are the tls crate's).

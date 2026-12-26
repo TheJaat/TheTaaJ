@@ -4014,8 +4014,11 @@ fn main() -> i64 {
             let Ok((n, count)) = taaj::receive(watch_in, &mut asked, &mut handles) else { continue };
             let running = services.iter().any(|s| s.name == "power" && !s.given_up);
             // I2C_HID too (i2c-hid-1): the touchpads' driver asking what
-            // the firmware describes, answered by power on its channel.
-            let passed = n == 1 && matches!(asked[0], abi::power::WATCH | abi::power::I2C_HID);
+            // the firmware describes, answered by power on its channel;
+            // and THERMAL (sysinfo-thermal-1): sysinfo asking what the
+            // ACPI thermal zones say, answered the same way; and SAVINGS
+            // (m7-power-1, K247): energy asking what each item saves.
+            let passed = n == 1 && matches!(asked[0], abi::power::WATCH | abi::power::I2C_HID | abi::power::THERMAL | abi::power::SAVINGS);
             if passed && count == 1 && running && taaj::send(power_ask, &asked[..1], &handles[..1]).is_ok() {
                 continue;
             }

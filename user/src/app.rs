@@ -81,13 +81,17 @@ pub struct App {
     /// What the screen reader was last given of the form (`read`).
     read_last: Option<String>,
     pending: Vec<AppEvent>,
+    /// How text is drawn, as last told (K231, m8-small-1): put on the
+    /// glyphs before each draw, as they may be made (by the widgets, or
+    /// the program's own with the disk's fonts) after the display said.
+    subpixel: gui::subpixel::Subpixel,
 }
 
 impl App {
     pub fn open(title: &[u8], width: u32, height: u32) -> Result<App, WindowError> {
         let window = Window::open(title, width, height)?;
         let format = window.format();
-        Ok(App { window, theme: Theme::new(format), looks: Looks::default(), format, glyphs: None, keys: Keys::new(), shift: false, reader: false, read_last: None, pending: Vec::new() })
+        Ok(App { window, theme: Theme::new(format), looks: Looks::default(), format, glyphs: None, keys: Keys::new(), shift: false, reader: false, read_last: None, pending: Vec::new(), subpixel: gui::subpixel::Subpixel::Grey })
     }
 
     /// Asks the user for a file to open (K279), under `title`: the
@@ -117,7 +121,19 @@ impl App {
     pub fn open_on(server: crate::Handle, title: &[u8], width: u32, height: u32) -> Result<App, WindowError> {
         let window = Window::open_on(server, title, width, height, crate::window::OPEN_WAIT)?;
         let format = window.format();
-        Ok(App { window, theme: Theme::new(format), looks: Looks::default(), format, glyphs: None, keys: Keys::new(), shift: false, reader: false, read_last: None, pending: Vec::new() })
+        Ok(App { window, theme: Theme::new(format), looks: Looks::default(), format, glyphs: None, keys: Keys::new(), shift: false, reader: false, read_last: None, pending: Vec::new(), subpixel: gui::subpixel::Subpixel::Grey })
+    }
+
+    /// The glyphs as subpixel text was last told (K231, m8-small-1):
+    /// made now if it is not grey and there are none yet, so the first
+    /// draw is already the right way.
+    fn subpixel_glyphs(&mut self) {
+        if self.subpixel != gui::subpixel::Subpixel::Grey && self.glyphs.is_none() {
+            self.glyphs = Glyphs::new(gui::toolkit::TEXT_SCALE as usize);
+        }
+        if let Some(glyphs) = self.glyphs.as_mut() {
+            glyphs.set_render(self.subpixel.render(glyphs.render()));
+        }
     }
 
     /// The whole window, in its own coordinates.
@@ -144,6 +160,7 @@ impl App {
         let bounds = self.bounds();
         let theme = self.theme;
         let format = self.format;
+        self.subpixel_glyphs();
         let mut surface = self.window.surface();
         surface.fill(bounds, theme.panel);
         form.draw(&mut surface, &theme, &mut self.glyphs, &format);
@@ -304,6 +321,14 @@ impl App {
                 self.reader = on;
                 self.read_last = None;
             }
+            // Subpixel text (K231, m8-small-1): the glyphs drawn again
+            // the new way - nothing to draw if already so.
+            Event::Subpixel(way) if way == self.subpixel => {}
+            Event::Subpixel(way) => {
+                self.subpixel = way;
+                let _ = crate::debug_write(alloc::format!("[app] subpixel text {}\n", way.value()).as_bytes());
+                return Some(AppEvent::Theme);
+            }
             Event::Chosen { status, name } => {
                 let file = self.window.chosen().and_then(|handle| crate::files::File::from_handle(handle).ok());
                 // Picked, but the file not there to use: failed.
@@ -346,6 +371,7 @@ impl App {
         let bounds = self.bounds();
         let theme = self.theme;
         let format = self.format;
+        self.subpixel_glyphs();
         let mut surface = self.window.surface();
         surface.fill(bounds, theme.panel);
         form.draw(&mut surface, &theme, &mut self.glyphs, &format);

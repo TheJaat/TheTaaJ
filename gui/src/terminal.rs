@@ -1299,6 +1299,102 @@ pub fn read_shell(bytes: &[u8], k: usize) -> Option<u32> {
     Some(u32::from_le_bytes([word[0], word[1], word[2], word[3]])).filter(|&id| id != 0)
 }
 
+/// A pane's line discipline as kept through a crash of the terminal
+/// (K271, m8-small-1): its mode, and the line typed in it so far, not
+/// yet sent - one byte (the mode, its top bit set: written), two of the
+/// line's length (little-endian), then the line: `typed_size(line_max)` bytes in all, the rest zero. A
+/// restarted terminal puts both back (`read_typed`), so a half-typed
+/// command is still there to finish, and a program that asked for raw
+/// keys still gets them. Before, every pane came back in the default
+/// mode with an empty line, and a program in a raw mode had to ask
+/// again.
+pub const fn typed_size(line_max: usize) -> usize {
+    3 + line_max
+}
+
+/// The mode byte's mark that `write_typed` wrote it: bytes all zero (a
+/// pane never written down) read as nothing, not as a raw mode.
+const WRITTEN: u8 = 0x80;
+
+/// Writes `mode` (its top bit clear) and `line` into `out` as `read_typed` reads them; false
+/// (and `out` all zero, which reads as nothing) if `out` is too small.
+pub fn write_typed(out: &mut [u8], mode: u8, line: &[u8]) -> bool {
+    out.fill(0);
+    let Some(rest) = out.get_mut(3..3 + line.len()) else { return false };
+    let Ok(length) = u16::try_from(line.len()) else { return false };
+    rest.copy_from_slice(line);
+    out[0] = WRITTEN | mode;
+    out[1..3].copy_from_slice(&length.to_le_bytes());
+    true
+}
+
+/// A kept pane's mode and half-typed line, as `write_typed` wrote them -
+/// read untrusted, as init's memory after a crash may hold anything:
+/// None unless the mode has only bits of `modes`, the line is at most
+/// `line_max` bytes of printable UTF-8 (what the line discipline keeps
+/// of what is typed: no control code, no DEL), and a mode without
+/// `canonical` has no line (keys in a raw mode are sent at once).
+pub fn read_typed(bytes: &[u8], line_max: usize, modes: u8, canonical: u8) -> Option<(u8, &str)> {
+    let (&mode, rest) = bytes.split_first()?;
+    let length = usize::from(u16::from_le_bytes([*rest.first()?, *rest.get(1)?]));
+    if mode & WRITTEN == 0 {
+        return None;
+    }
+    let mode = mode & !WRITTEN;
+    if mode & !modes != 0 || length > line_max {
+        return None;
+    }
+    let line = core::str::from_utf8(rest.get(2..2 + length)?).ok()?;
+    if line.chars().any(char::is_control) || (mode & canonical == 0 && !line.is_empty()) {
+        return None;
+    }
+    Some((mode, line))
+}
+
+#[cfg(test)]
+mod typed {
+    use super::{read_typed, typed_size, write_typed};
+    use alloc::vec;
+
+    const MODES: u8 = 15;
+    const CANONICAL: u8 = 1;
+
+    #[test]
+    fn a_half_typed_line_and_its_mode_come_back_whole() {
+        let mut out = vec![0u8; typed_size(256)];
+        for (mode, line) in [(7u8, "make -j4 && ./run"), (7, ""), (6, ""), (15, "äöü 日本"), (1, &*"x".repeat(256))] {
+            assert!(write_typed(&mut out, mode, line.as_bytes()));
+            assert_eq!(read_typed(&out, 256, MODES, CANONICAL), Some((mode, line)), "{mode} {line:?}");
+        }
+        // Too long for the room: nothing written, nothing read.
+        assert!(!write_typed(&mut out, 7, &[b'a'; 257]));
+        assert_eq!(out, vec![0u8; typed_size(256)]);
+        assert_eq!(read_typed(&out, 256, MODES, CANONICAL), None, "all zero: nothing, not a raw mode");
+        assert_eq!(read_typed(&[0x87, 3, 0, b'a', b'b', b'c'], 2, MODES, CANONICAL), None, "past line_max");
+    }
+
+    #[test]
+    fn what_a_crash_left_is_read_untrusted() {
+        fn read(bytes: &[u8]) -> Option<(u8, &str)> {
+            read_typed(bytes, 256, MODES, CANONICAL)
+        }
+        assert_eq!(read(&[]), None);
+        assert_eq!(read(&[7]), None);
+        assert_eq!(read(&[0x87, 0]), None);
+        assert_eq!(read(&[0x87, 5, 0, b'a']), None, "the line cut short");
+        assert_eq!(read(&[0x90, 0, 0]), None, "a mode bit not known");
+        assert_eq!(read(&[0x07, 0, 0]), None, "the written mark missing");
+        assert_eq!(read(&[0x86, 1, 0, b'a']), None, "a line in a raw mode");
+        assert_eq!(read(&[0x87, 1, 0, 0x1b]), None, "an escape");
+        assert_eq!(read(&[0x87, 2, 0, b'a', b'\n']), None, "a line's end");
+        assert_eq!(read(&[0x87, 1, 0, 0x7f]), None, "DEL");
+        assert_eq!(read(&[0x87, 2, 0, 0xc3, 0x28]), None, "not UTF-8");
+        assert_eq!(read(&[0x87, 2, 0, 0xc2, 0x85]), None, "a C1 control");
+        assert_eq!(read(&[0x87, 0xff, 0xff]), None, "a length past anything");
+        assert_eq!(read(&[0x87, 2, 0, b'o', b'k', 0xAA]), Some((7, "ok")), "what follows the line is not read");
+    }
+}
+
 #[cfg(test)]
 mod shells {
     use super::{next_shell, read_shell, shell_id, shell_name, shells_back, write_shells};

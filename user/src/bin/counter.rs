@@ -281,7 +281,7 @@ fn main() -> i64 {
                 gui::protocol::FULL_REFUSED => log!("full screen refused"),
                 _ => log!("no longer covers the screen"),
             },
-            Event::Opened { .. } | Event::Refused(_) | Event::Launch(_) | Event::Speak(_) | Event::SpeakAfter(_) | Event::InputMethod(_) | Event::Chosen { .. } | Event::Shown { .. } | Event::Buffered(_) | Event::Scale(_) | Event::Dropped { .. } => {}
+            Event::Opened { .. } | Event::Refused(_) | Event::Launch(_) | Event::Speak(_) | Event::SpeakAfter(_) | Event::InputMethod(_) | Event::Chosen { .. } | Event::Subpixel(_) | Event::Shown { .. } | Event::Buffered(_) | Event::Scale(_) | Event::Dropped { .. } => {}
         }
     }
 }

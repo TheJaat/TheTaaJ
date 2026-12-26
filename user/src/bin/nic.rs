@@ -1529,8 +1529,8 @@ fn main() -> i64 {
         // On a channel (s390x): commands, not registers (k172-4).
         match taaj::device::claim_channel(handle, &info, "nic") {
             Ok(line) => {
-                interrupt = line;
-                start_on_channel(&info, handle, dma, interrupt)
+                lines.extend(line);
+                start_on_channel(&info, handle, dma, line)
             }
             Err(error) => {
                 println!("[nic] the card's interrupt: {error:?}");

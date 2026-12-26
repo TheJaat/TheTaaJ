@@ -101,7 +101,7 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::cell::RefCell;
-use input::access::{Access, Out as AccessOut};
+use input::access::{Access, Latch, Out as AccessOut};
 use input::held::{Held, Sent};
 use input::keyboard::{Keyboard, KeysDown, Press};
 use input::mousekeys::{Buttons, Event as MouseKeysEvent, MouseKeys};
@@ -1030,8 +1030,9 @@ const _: () = assert!(WM_HELD >= 2 * WINDOWS_MAX + 2 + 8);
 /// theme-2's and power's waits make it 15 here). And the GPU's driver's
 /// answer about its cursor plane (k229-1): 16. Keyboard access's: 18.
 /// The session door (k279-door-1): 19. The log-in's checker
-/// (k125-lock-1): 20; the window limit's setting, two more: 22.
-const FIXED: usize = 6 + 2 * 6 + 1 + 1 + 1 + 1;
+/// (k125-lock-1): 20; the window limit's setting, two more: 22;
+/// subpixel text's (m8-small-1, `desktop.text`), two more: 24.
+const FIXED: usize = 6 + 2 * 7 + 1 + 1 + 1 + 1;
 /// Each user's session's waits (K279, chooser-session-2): its door, its
 /// hold (closed: the session ended) and its chooser's requests (closed:
 /// its chooser ended, review point 3).
@@ -1399,6 +1400,10 @@ struct Server {
     /// way: read and watched, written whenever the user turns one on or
     /// off. Until it answers, all four are off, as they always were.
     access_setting: Option<taaj::settings::Watched>,
+    /// Subpixel text in settingsd (K231, m8-small-1: `desktop.text`,
+    /// `gui::subpixel`), the same way as the theme. Until it answers,
+    /// text is grey, as it always was.
+    subpixel_setting: Option<taaj::settings::Watched>,
     /// Its own writes of it not yet told back (`input::access_kept::Echoes`):
     /// not applied again when they are.
     access_echoes: input::access_kept::Echoes,
@@ -1436,6 +1441,9 @@ struct Server {
     /// Shift+Alt+NumLock) - off, it takes no key. What it makes waits in
     /// it until `mouse_keys_flush`, which has the pointer.
     mouse_keys: MouseKeys,
+    /// Each group of modifiers as sticky keys holds it, as last shown in
+    /// the panel and said (K127, m8-small-1; `latches_now`).
+    latches: [Latch; input::access::LATCH_NAMES.len()],
     /// For each key code down now, the window its down was told to -
     /// 0 for nobody. Its up goes there and nowhere
     /// else: a window is never told of an up whose down it did not see
@@ -1491,6 +1499,9 @@ struct Server {
     /// format to make their colours in.
     contrast: bool,
     light: bool,
+    /// How text is drawn (K231, m8-small-1): grey, or for an LCD's
+    /// stripes - the notices' here, and every window's program told.
+    subpixel: gui::subpixel::Subpixel,
     format: Format,
     /// The magnifier (K127): 1, or the desktop round the pointer shown
     /// this many times bigger; where the pointer is, for it.
@@ -1879,6 +1890,34 @@ impl Server {
             let clock = self.desktop.clock();
             self.damage.add(clock);
         }
+        self.latches_now();
+    }
+
+    /// Sticky keys' latches as they are now (K127, m8-small-1): the
+    /// panel's indicator given room while sticky keys is on (taken away
+    /// when off), drawn again when a latch changed; and what changed said
+    /// - in the log, and aloud with the screen reader on: someone who
+    /// cannot see the panel hears that Shift is latched or locked, and
+    /// when it lets go.
+    fn latches_now(&mut self) {
+        let before = (self.desktop.task_bar(), self.desktop.clock(), self.desktop.power());
+        if self.desktop.set_latches_shown(self.access.sticky()) {
+            for rect in [before.0, before.1, self.desktop.task_bar(), self.desktop.clock()].into_iter().chain(before.2).chain(self.desktop.power()).chain(self.desktop.latches()) {
+                self.damage.add(rect);
+            }
+        }
+        let now = self.access.latches();
+        if now == self.latches {
+            return;
+        }
+        if let Some(said) = input::access::latches_said(&self.latches, &now) {
+            println!("[display] sticky keys: {said}");
+            self.say(&format!("{said}."));
+        }
+        self.latches = now;
+        if let Some(rect) = self.desktop.latches() {
+            self.damage.add(rect);
+        }
     }
 
     /// What mouse keys made (K127): its moves and buttons through the
@@ -1968,6 +2007,21 @@ impl Server {
             None => println!("[display] bounce keys off"),
         }
         self.say(if delay.is_some() { "Bounce keys on." } else { "Bounce keys off." });
+    }
+
+    /// Mouse keys' speed (K127, m8-small-1): a level of
+    /// `input::mousekeys::SPEEDS`; one past them refused, said in the log.
+    fn set_mouse_keys_speed(&mut self, level: u8) {
+        if self.mouse_keys.speed() == level {
+            return;
+        }
+        if !self.mouse_keys.set_speed(level) {
+            println!("[display] mouse keys speed {level} refused: 0 to {}", input::access_kept::SPEED_MAX);
+            return;
+        }
+        let word = input::access_kept::SPEED_WORDS[usize::from(level)];
+        println!("[display] mouse keys speed {word}");
+        self.say(&format!("Mouse keys speed {word}."));
     }
 
     /// Mouse keys on or off (K127): from the shell or a window's Setting.
@@ -2933,6 +2987,82 @@ impl Server {
         }
     }
 
+    /// Asks settingsd for subpixel text as kept (K231, m8-small-1), and
+    /// to be told when it changes: the answers come in the loop.
+    fn ask_subpixel(&mut self, names: Option<Handle>) {
+        let settings = names.and_then(|names| taaj::services::Services::new(names).lookup("settings.change").ok());
+        let Some(settings) = settings else {
+            println!("[display] subpixel text: no settings to keep it in");
+            return;
+        };
+        let name = gui::subpixel::SETTING;
+        let watched = taaj::settings::Watched::start(settings, name, name);
+        if watched.reading() {
+            println!("[display] subpixel text: asked settingsd ({name})");
+        }
+        self.subpixel_setting = Some(watched);
+    }
+
+    /// Something from settingsd for subpixel text: kept, changed, none
+    /// kept (grey stays), or refused as untrusted text - left as it is,
+    /// and said.
+    fn subpixel_setting_event(&mut self, channel: Handle) {
+        let Some(watched) = self.subpixel_setting.as_mut() else { return };
+        let name = gui::subpixel::SETTING;
+        let read = match watched.event(channel) {
+            taaj::settings::Event::Value(Some(text)) => Some((gui::subpixel::read(&text), text)),
+            taaj::settings::Event::Value(None) => {
+                println!("[display] subpixel text: none kept - {} stays", self.subpixel.value());
+                None
+            }
+            taaj::settings::Event::Changed(text) => gui::subpixel::changed(&text).map(|read| (read, text)),
+            taaj::settings::Event::Gone => {
+                let gap = watched.retry_at().map_or(0, |at| at.saturating_sub(taaj::ticks()));
+                println!("[display] subpixel text: settingsd went - looking again in {} s", gap / abi::TICKS_PER_SECOND);
+                None
+            }
+            taaj::settings::Event::Nothing => None,
+        };
+        match read {
+            Some((Ok(way), _)) => {
+                println!("[display] subpixel text: {name} says {}", way.value());
+                self.set_subpixel(way, false);
+            }
+            Some((Err(why), text)) => println!("[display] subpixel text: {text:?} refused ({why:?}): kept as it is"),
+            None => {}
+        }
+    }
+
+    /// Text drawn in grey or for an LCD's stripes (K231, m8-small-1):
+    /// the notices' here, and every window's program told. Kept in
+    /// settingsd when a window or the shell asked (`keep`), as the
+    /// theme is - before the early return, for the same reason.
+    fn set_subpixel(&mut self, way: gui::subpixel::Subpixel, keep: bool) {
+        if keep {
+            if let Some(watched) = self.subpixel_setting.as_mut() {
+                watched.forget_read();
+                if !watched.set(&format!("{}={}", gui::subpixel::SETTING, way.value())) {
+                    println!("[display] subpixel text: settingsd did not take it - not kept");
+                }
+            }
+        }
+        if self.subpixel == way {
+            return;
+        }
+        self.subpixel = way;
+        if let Some(glyphs) = self.glyphs.as_mut() {
+            glyphs.set_render(way.render(glyphs.render()));
+        }
+        let mut told = 0;
+        for client in self.clients.iter().flatten() {
+            client.send(Event::Subpixel(way));
+            told += 1;
+        }
+        println!("[display] subpixel text {} - told to {told} windows", way.value());
+        let screen = self.desktop.screen();
+        self.damage.add(screen);
+    }
+
     /// Asks settingsd for sticky, slow, bounce and mouse keys as kept
     /// (K127, k127-settings-1), and to be told when they change: the
     /// answers come in the loop.
@@ -2982,6 +3112,7 @@ impl Server {
                 // A button mouse keys held, let go by turning it off, is
                 // flushed by the loop's `mouse_keys_tick`.
                 self.set_mouse_keys(kept.mouse_keys);
+                self.set_mouse_keys_speed(kept.mouse_speed_level());
             }
             Some((Err(why), text)) => println!("[display] keyboard access: {text:?} refused ({why:?}): kept as it is"),
             None => {}
@@ -2994,7 +3125,7 @@ impl Server {
     /// the rest), or by the keyboard's own shortcuts. Not when settingsd
     /// said it. The user's choice wins over a read still on its way.
     fn keep_access(&mut self) {
-        let kept = input::access_kept::Kept::from_state(self.access.sticky(), self.access.slow(), self.access.bounce(), self.mouse_keys.on(), abi::TICKS_PER_SECOND);
+        let kept = input::access_kept::Kept::from_state(self.access.sticky(), self.access.slow(), self.access.bounce(), self.mouse_keys.on(), abi::TICKS_PER_SECOND).with_mouse_speed(self.mouse_keys.speed());
         let Some(watched) = self.access_setting.as_mut() else { return };
         watched.forget_read();
         let value = kept.value();
@@ -3060,6 +3191,11 @@ impl Server {
         if let Some(watched) = self.access_setting.as_mut() {
             if watched.retry(now) {
                 println!("[display] keyboard access: settingsd asked again ({} watched, read back)", input::access_kept::SETTING);
+            }
+        }
+        if let Some(watched) = self.subpixel_setting.as_mut() {
+            if watched.retry(now) {
+                println!("[display] subpixel text: settingsd asked again ({} watched, read back)", gui::subpixel::SETTING);
             }
         }
         let Some(watched) = self.reduce_setting.as_mut() else { return };
@@ -4058,9 +4194,12 @@ impl Server {
         if self.contrast {
             client.send(Event::Contrast(true));
         }
-        // And the light theme (K231).
+        // And the light theme (K231), and subpixel text.
         if self.light {
             client.send(Event::Light(true));
+        }
+        if self.subpixel != gui::subpixel::Subpixel::Grey {
+            client.send(Event::Subpixel(self.subpixel));
         }
         if self.reader {
             client.send(Event::Reader(true));
@@ -5156,6 +5295,7 @@ impl Server {
             // again on).
             client.send(Event::Contrast(self.contrast));
             client.send(Event::Light(self.light));
+            client.send(Event::Subpixel(self.subpixel));
             client.send(Event::Reader(self.reader));
             client.send(Event::Redraw);
             self.clients[slot] = Some(client);
@@ -6104,7 +6244,7 @@ impl Server {
         // when the chosen one is not US (`Keyboard::shown_layout`).
         let shown_layout = self.keyboard.shown_layout();
         {
-            let Server { back, backdrop, theme, desktop, clients, notices, glyphs, format, clock_minute, contrast, search, animations, power, menu, .. } = self;
+            let Server { back, backdrop, theme, desktop, clients, notices, glyphs, format, clock_minute, contrast, search, animations, power, menu, subpixel, latches, .. } = self;
             let mut back = back.surface();
             let (mut region, area) = back.region(area);
             let content_of = |id: Id| content(clients, id);
@@ -6194,6 +6334,24 @@ impl Server {
                             region.text(rect.x + width as i32 + 6 - area.x, y + 8 - area.y, label, 1, backdrop.navy);
                         }
                     }
+                    // The sticky keys indicator (K127, m8-small-1), while
+                    // sticky keys is on: a letter for each group latched
+                    // (S, C, A, W), a bar under it when locked.
+                    if let Some(rect) = desktop.latches() {
+                        if !rect.clip(&area).is_empty() {
+                            let y = rect.y + (rect.height as i32 - 8 * TEXT_SCALE as i32) / 2;
+                            let cell = (rect.width / latches.len() as u32) as i32;
+                            for (at, (latch, letter)) in latches.iter().zip(gui::desktop::LATCH_LETTERS).enumerate() {
+                                let x = rect.x + at as i32 * cell;
+                                if *latch != Latch::Off {
+                                    region.text(x - area.x, y - area.y, &[letter], TEXT_SCALE, backdrop.navy);
+                                }
+                                if *latch == Latch::Locked {
+                                    region.fill(Rect::new(x - area.x, y + 8 * TEXT_SCALE as i32 + 1 - area.y, cell as u32 - 4, 2), backdrop.navy);
+                                }
+                            }
+                        }
+                    }
                     // The menu (K119), over the windows: in each row the
                     // program the search found there (K233), all of them
                     // in order when nothing is typed; the chosen row
@@ -6257,6 +6415,9 @@ impl Server {
                         draw_notice_box(&mut region, rect, theme, -area.x, -area.y);
                         if glyphs.is_none() {
                             *glyphs = Glyphs::new(TEXT_SCALE as usize);
+                            if let Some(made) = glyphs.as_mut() {
+                                made.set_render(subpixel.render(made.render()));
+                            }
                         }
                         let cell = (GLYPH_WIDTH + 1) * TEXT_SCALE;
                         let fits = ((rect.width - 20) / cell) as usize;
@@ -6810,6 +6971,7 @@ fn main() -> i64 {
         volume: None,
         theme_setting: None,
         access_setting: None,
+        subpixel_setting: None,
         access_echoes: input::access_kept::Echoes::new(),
         gestures: Gestures::default(),
         super_alone: false,
@@ -6822,6 +6984,7 @@ fn main() -> i64 {
         driver_keys: KeysDown::new(),
         access: Access::new(),
         mouse_keys: MouseKeys::new(),
+        latches: [Latch::Off; input::access::LATCH_NAMES.len()],
         key_window: [0; KEY_CODES],
         wm,
         wm_held: Held::new(),
@@ -6840,6 +7003,7 @@ fn main() -> i64 {
         blanker: Blanker::new(gui::idle::ticks(gui::idle::DEFAULT_MINUTES, abi::TICKS_PER_SECOND), taaj::ticks()),
         contrast: false,
         light: false,
+        subpixel: gui::subpixel::Subpixel::Grey,
         format,
         zoom: 1,
         pointer_at: (width as i32 / 2, height as i32 / 2),
@@ -6892,6 +7056,7 @@ fn main() -> i64 {
     // what settingsd keeps - the user's last choice, across boots - wins.
     server.ask_theme(taaj::startup_handle(10).filter(|&names| taaj::memory_size(names).is_err()));
     server.ask_access(taaj::startup_handle(10).filter(|&names| taaj::memory_size(names).is_err()));
+    server.ask_subpixel(taaj::startup_handle(10).filter(|&names| taaj::memory_size(names).is_err()));
     // The batteries' charge and the source, for the panel (K159): asked
     // now, and again each minute while there is none (`tick`); without
     // `power.watch` in the manifest, or with no power service, None, and
@@ -6960,6 +7125,7 @@ fn main() -> i64 {
         Power,
         ThemeSetting,
         AccessSetting,
+        SubpixelSetting,
         Plane,
         Client(usize),
         Choice(usize),
@@ -7032,6 +7198,11 @@ fn main() -> i64 {
                 wait_on(channel, From::AccessSetting);
             }
         }
+        if let Some(watched) = &server.subpixel_setting {
+            for channel in watched.waits() {
+                wait_on(channel, From::SubpixelSetting);
+            }
+        }
         for (slot, client) in server.clients.iter().enumerate() {
             if let Some(client) = client {
                 wait_on(client.channel, From::Client(slot));
@@ -7092,6 +7263,7 @@ fn main() -> i64 {
         let due = server.volume_setting.as_ref().and_then(|watched| watched.retry_at()).map_or(due, |at| due.min(at));
         let due = server.theme_setting.as_ref().and_then(|watched| watched.retry_at()).map_or(due, |at| due.min(at));
         let due = server.access_setting.as_ref().and_then(|watched| watched.retry_at()).map_or(due, |at| due.min(at));
+        let due = server.subpixel_setting.as_ref().and_then(|watched| watched.retry_at()).map_or(due, |at| due.min(at));
         // And a finger held still, for its long press (K232).
         let due = server.touch_due().map_or(due, |at| due.min(at));
         // And a window's frame request with nothing left to draw for it,
@@ -7236,6 +7408,8 @@ fn main() -> i64 {
                 // Sticky, slow, bounce and mouse keys, as kept or as
                 // changed (K127, k127-settings-1).
                 From::AccessSetting => server.access_setting_event(waited[ready]),
+                // Subpixel text, as kept or as changed (K231, m8-small-1).
+                From::SubpixelSetting => server.subpixel_setting_event(waited[ready]),
                 // The GPU's driver about its cursor plane (k229-1).
                 From::Plane => {
                     let same = server.screen.plane_event(&mut mouse.arrow, mouse.x, mouse.y);
@@ -7342,7 +7516,7 @@ fn main() -> i64 {
                     }
                     None => continue,
                 },
-                abi::display::ACCEL | abi::display::CONTRAST | abi::display::ZOOM | abi::display::READER | abi::display::THEME | abi::display::MONITORS | abi::display::REDUCE_MOTION | abi::display::STICKY_KEYS | abi::display::SLOW_KEYS | abi::display::BOUNCE_KEYS | abi::display::MOUSE_KEYS => {
+                abi::display::ACCEL | abi::display::CONTRAST | abi::display::ZOOM | abi::display::READER | abi::display::THEME | abi::display::MONITORS | abi::display::REDUCE_MOTION | abi::display::STICKY_KEYS | abi::display::SLOW_KEYS | abi::display::BOUNCE_KEYS | abi::display::MOUSE_KEYS | abi::display::SUBPIXEL | abi::display::MOUSE_KEYS_SPEED => {
                     message[..2].copy_from_slice(&[kind, value]);
                     2
                 }
@@ -7802,7 +7976,15 @@ impl Server {
                 self.keep_access();
                 self.mouse_keys_flush(mouse, batch);
             }
+            [abi::display::MOUSE_KEYS_SPEED, level] => {
+                self.set_mouse_keys_speed(level);
+                self.keep_access();
+            }
             [abi::display::ZOOM, zoom] if (1..=3).contains(&zoom) => self.set_zoom(u32::from(zoom), mouse),
+            [abi::display::SUBPIXEL, way] => match gui::subpixel::Subpixel::from_byte(way) {
+                Ok(way) => self.set_subpixel(way, true),
+                Err(why) => println!("[display] subpixel text {way} refused ({why:?})"),
+            },
             // The screen off when idle (K244): `display blank N`.
             [abi::display::BLANK, minutes] => self.set_blank(minutes, true),
             [abi::display::ACCEL, level] if level <= abi::display::ACCEL_MAX => {

@@ -1931,8 +1931,15 @@ pub fn idle_states(system: Handle, table: &[u8]) -> Result<u64, Error> {
 /// entries taken, or abi::perf::HWP | the ratio where the CPU chooses
 /// its own speed.
 pub fn perf_states(system: Handle, table: &[u8], limit: u64) -> Result<u64, Error> {
+    perf_states_for(system, abi::perf::ALL_CPUS, table, limit)
+}
+
+/// PERF_STATES for `domain`: abi::perf::ALL_CPUS (each CPU its own
+/// speed) or abi::perf::SHARED (m7-power-1: one speed, the fastest any
+/// CPU wants - a software-coordinated `_PSD`).
+pub fn perf_states_for(system: Handle, domain: u64, table: &[u8], limit: u64) -> Result<u64, Error> {
     let count = (table.len() / abi::perf::ENTRY_BYTES) as u64;
-    abi::decode(syscall5(call::PERF_STATES, system, abi::perf::ALL_CPUS, table.as_ptr() as u64, count, limit))
+    abi::decode(syscall5(call::PERF_STATES, system, domain, table.as_ptr() as u64, count, limit))
 }
 
 /// THROTTLE_STATES (K157, tstates-apply-1): the CPUs' throttling states

@@ -22,6 +22,9 @@
 //! is not playing; `IDLE_MS` after a sound ends with nothing new, it is
 //! suspended (AVDTP SUSPEND), as other hosts do, so that the headset may
 //! sleep its radio.
+//! PRESENT (K240's, k219-present-1) answers 1 while a headset is ready
+//! to stream - connected, its stream agreed and opened - and 0 otherwise
+//! (no radio too), so the audio service knows when the card can play.
 
 use super::{ms, put, ChannelNote, Engine, Info, Queue, QUEUE};
 use abi::audio;
@@ -293,6 +296,13 @@ impl Speakers {
                 Some(&audio::START) => audio::DEVICE,
                 Some(&audio::SAMPLES | &audio::DRAIN) => audio::NOT_STARTED,
                 Some(&audio::STOP) => audio::OK,
+                // No radio, no headset (K240's PRESENT).
+                Some(&audio::PRESENT) => {
+                    if let Some(to) = reply_to {
+                        answer(to, &[audio::OK, 0]);
+                    }
+                    continue;
+                }
                 Some(&audio::RECORD | &audio::TAKE | &audio::RECORD_STOP) => audio::NO_INPUT,
                 _ => audio::BAD_REQUEST,
             };
@@ -367,6 +377,13 @@ impl Speakers {
                 self.end_stream(audio::OK);
                 self.idle_since = Some(ms(now));
                 give(audio::OK)
+            }
+            // K240's PRESENT: 1 while a headset is ready to stream (what
+            // START would play on), else 0.
+            Some((&audio::PRESENT, [])) => {
+                if let Some(to) = reply_to {
+                    answer(to, &[audio::OK, u8::from(at.is_some())]);
+                }
             }
             Some((&audio::RECORD | &audio::TAKE | &audio::RECORD_STOP, _)) => give(audio::NO_INPUT),
             _ => give(audio::BAD_REQUEST),

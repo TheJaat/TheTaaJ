@@ -1523,6 +1523,14 @@ A test request, `display crash terminal`, makes `term` panic on purpose. init re
 
 **Its name: `TERM=taaj` (term-taaj-1).** A program finds out what a terminal understands by its name, the `TERM` variable, looked up in the **terminfo** database: one compiled file per terminal, listing *capabilities* such as `cup` (move the cursor) or `smglr` (set left and right margins) and the bytes for each. TheTaaJ's terminal has an entry of its own, `terminfo/taaj.ti`: xterm-256color's capabilities where the grid does the same thing, the left and right margins that xterm-256color's entry leaves out, and none of what the grid does not draw (dim, blink, line-drawing characters). The compiled file, from ncurses' `tic`, is kept in the tree (`terminfo/t/taaj`, checked against the source by `tools/terminfo-check.sh`) and goes on the run disks in the `terminfo` package, at `/system/share/terminfo/t/taaj`. The shell says `TERM=taaj` unless it was given a TERM: an SSH session's is the client's own terminal's name, which is kept, or `taaj` when the client sent none (`input::pty::session_term`). In the other direction, TheTaaJ's `ssh` is to tell another machine `xterm-256color`, a name every machine knows (chapter 14). [docs/terminal.md](../docs/terminal.md) lists every sequence and every capability. No program on TheTaaJ reads terminfo yet; the entry is there for the first curses port.
 
+**And what each pane was doing at its keyboard (m8-small-1).** Two more things now survive a crash.
+
+The first is the links. The other panes' text is written down as text with escape sequences, and since m8-small-1 a link is written with its address, as OSC 8 around its cells. So a link printed in a tab can still be opened after the crash. A link whose address was changed (cut, or characters taken out of it) comes back as plain text in its colour. It never comes back as a link that looks whole but points somewhere else.
+
+The second is each pane's line discipline, the first pane's too: its mode, and the line typed so far. These are written down beside the text. A shell at its prompt reads raw keys for its own line editor, and a program may have asked for raw keys; after the crash both go on in the mode they had. A half-typed line in the canonical mode is still there to finish. Before this, every pane started again in the default mode, and a program that wanted raw keys had to ask again.
+
+What was written down is read untrusted, because a crash may leave anything in memory. A mode bit that is not known, a line with a control character, or one longer than the discipline takes, and nothing is put back. The log says `[term] the first pane's line discipline was kept: mode 0xc, 0 bytes typed`, and the same for `pane 1`.
+
 ### Why this way
 
 Entries 175 and 176 give their reasons in prose; the rows are taken from there:
@@ -1651,7 +1659,7 @@ That second rule came from a bug. The first version showed every key at once, as
 
 The **LITERAL** mark (the bytes `\0key\0` before the key) came with termios (entry 341): in raw mode a program that turned signals off must receive Ctrl+C as a key, but the shell, which hands keys on, would otherwise read a lone 0x03 as "send SIGINT" and a lone 0x04 as "end of input". The shell removes the mark (`abi::stream::as_typed`) where keys go to a program.
 
-After every foreground job the shell sends `MODE_DEFAULT` again: a program that left the terminal raw, or crashed in raw mode, does not leave the shell's next line raw. A new terminal also starts in the default mode.
+After every foreground job the shell sends `MODE_DEFAULT` again: a program that left the terminal raw, or crashed in raw mode, does not leave the shell's next line raw. A new terminal also starts in the default mode, unless it replaces one that crashed: then each pane's mode and half-typed line are taken from what the crashed one wrote down (m8-small-1, above).
 
 **Keys typed before the greeting (entry 266).** A terminal that replaces one that crashed must start "as if asked", because its shell is already waiting and will not ask again. But a *first* terminal that did so showed keys typed very early ahead of the shell's greeting. The GUI test, which selects the first 7 cells of the first row expecting `Welcome`, once found `countWe` there: the test had typed `counter` as soon as the log said the shell was ready, and under load `term` took the keys before the greeting. The fix is a second constructor:
 

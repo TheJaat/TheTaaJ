@@ -11,7 +11,7 @@ export PATH := $(PATH):/usr/sbin:/sbin
         kernel64 iso64 run64 run-disk boot64-test smp64-test big64-test kernel64-test coverage coverage-raise fault64-test test64 test64-again \
         uefi-loader run64-uefi boot64-uefi-test uefi-menu64-test bios-menu64-test uefi-place64-test aarch64-esp run-aarch64-uefi aarch64-uefi-test aarch64-menu-test user64 libc64 cprogs64 cput libc-test \
         tcc64 tcc-aarch64 tcc64-test aarch64-tcc-test nasm64 nasm-aarch64 nasm-host nasm64-test aarch64-nasm-test cxx64 cxx-aarch64 cxx64-test aarch64-cxx-test \
-        pdpmake64 pdpmake-aarch64 make64-test aarch64-make-test libmake64-test aarch64-libmake-test pipe64-test aarch64-pipe-test imaged64-test aarch64-imaged-test thread64-test wake64-test aarch64-thread-test bigmem64-test aarch64-bigmem-test basics64-test aarch64-basics-test ground64-test aarch64-ground-test vector64-test ground2-64-test aarch64-ground2-test handles64-test aarch64-handles-test times64-test aarch64-times-test pages64-test aarch64-pages-test zlib64 zlib-aarch64 jobs64-test aarch64-jobs-test jobcheck64-test aarch64-jobcheck-test \
+        pdpmake64 pdpmake-aarch64 make64-test aarch64-make-test libmake64-test aarch64-libmake-test pipe64-test aarch64-pipe-test imaged64-test aarch64-imaged-test thread64-test wake64-test aarch64-thread-test bigmem64-test aarch64-bigmem-test basics64-test aarch64-basics-test ground64-test aarch64-ground-test vector64-test ground2-64-test aarch64-ground2-test handles64-test aarch64-handles-test times64-test aarch64-times-test pages64-test aarch64-pages-test zlib64 zlib-aarch64 jobs64-test aarch64-jobs-test jobcheck64-test aarch64-jobcheck-test eintr64-test aarch64-eintr-test \
         llvm64 llvm-aarch64 host-llvm clang-tblgen lldb64 lldb-aarch64 host-lldb-tblgen lldb64-native-test aarch64-lldb-native-test llvm64-test clang64-test aarch64-clang-test aarch64-llvm-test llvm-put llvm-put-aarch64 secureboot64-test crashrec64-test crashwords64-test crashstop64-test netdebug64-test netdebug-cards64-test aarch64-netdebug-test aarch64-crashrec-test kernel-key aarch64-secureboot-test aarch64-noncoherent-test aarch64-its-test aarch64-schedbench-test aarch64-sdhci-test aarch64-crypt-root-test aarch64-discard-test aarch64-kill-test aarch64-usbaudio-test aarch64-inithang-test aarch64-smp-test la57-64-test kernel-riscv64 riscv64-test user-riscv64 cprogs-riscv64 cprogs-riscv64-locked riscv64-disk riscv64-disk-test riscv64-pci-test riscv64-noncoherent-test riscv64-net-test run-riscv64 run-riscv64-screen kernel-loongarch64 loongarch64-test user-ppc64le user-s390x user-mips64el user-sparc64 percpu-test libc-percpu-check host-llvm-all kernel-mips64el mips64el-test kernel-sparc64 sparc64-test kernel-s390x s390x-test s390x-disk cprogs-s390x cprogs-mips64el cprogs-sparc64 mips64el-disk sparc64-disk kernel-ppc64le ppc64le-disk ppc64le-test cprogs-ppc64le numa64-test cpuoff64-test aarch64-numa-test
 
 # Default target
@@ -594,15 +594,18 @@ CRASHED_DRIVER = kbd
 # too: the restarted terminal puts its text back; Ctrl+Shift+W then
 # closes it. Since k271-crash-1 its shell is kept too (left with init,
 # taken back): the line typed in it after the crash is the same shell
-# process's as the one before (check-boot.sh compares them).
-TERMINAL_KEYS   = ctrl-shift-t see:pane,1,opened e c h o spc k e p t spc i n spc a spc t a b ret ~ ctrl-pgup see:tab,1,of,2 \
+# process's as the one before (check-boot.sh compares them). Since
+# m8-small-1 its line discipline too: half that line is typed before the
+# crash, at the shell's prompt (its line editor's raw mode, kept), the
+# rest after it.
+TERMINAL_KEYS   = ctrl-shift-t see:pane,1,opened e c h o spc k e p t spc i n spc a spc t a b ret ~ e c h o spc s a m ctrl-pgup see:tab,1,of,2 \
                   d i s p l a y spc c r a s h spc t e r m i n a l ret see:was,kept: see:pane,1,put,back \
-                  ctrl-pgdn next:tab,2,of,2 e c h o spc s a m e spc s h e l l ret ~ ctrl-shift-w see:pane,1,closed e c h o spc a f t e r ret ~
+                  ctrl-pgdn next:tab,2,of,2 e spc s h e l l ret ~ ctrl-shift-w see:pane,1,closed e c h o spc a f t e r ret ~
 # `stty size` (K44): the terminal's rows and columns - term's on the PC
 # (31 81 on 1024x768, 33 102 on 1280x800), the serial driver's 80 by 24
 # on AArch64 (aarch64-keys-test).
 EXPECT_SIZE     = ^(31 81|33 102)\s*$$
-EXPECT_TERMINAL = \[shell\] line: .echo kept in a tab.;\[term\] asked to crash;\[init\] term ended with code -2 - restarting it;\[term\] the text on the screen was kept: [0-9]+ lines shown again;\[term\] 1 more panes were kept through the crash: 1 with their shells, a new shell asked for 0;\[term\] window [0-9]+: pane 1 put back, its text kept \([1-9][0-9]* bytes\), its shell kept;\[shell\] line: .echo same shell.;\[term\] window [0-9]+: pane 1 closed;^after\s*$$
+EXPECT_TERMINAL = \[shell\] line: .echo kept in a tab.;\[term\] asked to crash;\[init\] term ended with code -2 - restarting it;\[term\] the first pane.s line discipline was kept: mode 0x[0-9a-f]+, [0-9]+ bytes typed;\[term\] the text on the screen was kept: [0-9]+ lines shown again;\[term\] 1 more panes were kept through the crash: 1 with their shells, a new shell asked for 0;\[term\] window [0-9]+: pane 1.s line discipline was kept: mode 0xc, 0 bytes typed;\[term\] window [0-9]+: pane 1 put back, its text kept \([1-9][0-9]* bytes\), its shell kept;\[shell\] line: .echo same shell.;\[term\] window [0-9]+: pane 1 closed;^after\s*$$
 # The shell's language (J82, libc/src/sh.rs at the keyboard): $(...)
 # and variables, a for loop, $? of a command not there, a wildcard, an
 # if, and Ctrl+C stopping a loop of builtins - none of which starts the
@@ -1080,7 +1083,7 @@ endif
 export TAAJ_COMMIT := $(or $(shell git rev-parse --short HEAD 2>/dev/null),unknown)
 export TAAJ_KERNEL_COMMIT := $(or $(shell git -C kernel rev-parse --short HEAD 2>/dev/null),unknown)
 export TAAJ_BUILD_DATE := $(or $(shell TZ=UTC0 git log -1 --format=%cd --date=format-local:%Y-%m-%d 2>/dev/null),$(if $(SOURCE_DATE_EPOCH),$(shell date -u -d @$(SOURCE_DATE_EPOCH) +%Y-%m-%d 2>/dev/null)),unknown)
-DISK_PROGRAMS = ls cat write append rm mkdir mv ln cp wc yes primes forever given niccheck net6check ping netinfo route netbench netfilter timesync service poisoned askoff survive namesurvive memuser netsurvive mail netescape tlsget setting audit logcheck udpecho udpsend udpdrain tcpecho tcpsend httpd counter edit killcheck log top trace profile debug jobcheck
+DISK_PROGRAMS = ls cat write append rm mkdir mv ln cp wc yes primes forever given niccheck net6check ping netinfo route netbench netstress netfilter timesync service poisoned askoff survive namesurvive memuser netsurvive mail netescape tlsget setting audit logcheck udpecho udpsend udpdrain tcpecho tcpsend httpd counter edit killcheck log top trace profile debug jobcheck
 # The web site httpd gives out (user/www), put in the directory www of a
 # disk: put-site DISK. Only the run disks and the HTTP test's disk have
 # it - the other test disks are counted, directory by directory.
@@ -1528,8 +1531,11 @@ TEST_LIBC_PACKAGE ?= no
 # the headers), which only a test that compiles on TheTaaJ needs. It
 # brings libc with it, which it needs.
 TEST_LIBC_DEV_PACKAGE ?= no
+# vplay, the film player, on the run disks wherever FFmpeg builds
+# (k236-video-3; put-vplay below, by vplay64's rules).
+VPLAY ?= yes
 
-run-disk: user64 cprogs64 taajui64 pdpmake64 tcc64 cxx64 zlib64 nasm64 git64 $(IPADIC_WORDS) $(if $(filter 1 yes,$(NETSURF)),netsurf64) tfstool-rs roots terminfo-package64 $(if $(filter yes,$(RUN_DISK_BOOT)),iso64) $(if $(filter yes,$(RUN_LIBC_PACKAGE)),libc-package64 libc-dev-package64)
+run-disk: user64 cprogs64 taajui64 pdpmake64 tcc64 cxx64 zlib64 nasm64 git64 $(IPADIC_WORDS) $(if $(filter 1 yes,$(NETSURF)),netsurf64) $(if $(filter 1 yes,$(VPLAY)),vplay64-for-disk) tfstool-rs roots terminfo-package64 $(if $(filter yes,$(RUN_DISK_BOOT)),iso64) $(if $(filter yes,$(RUN_LIBC_PACKAGE)),libc-package64 libc-dev-package64)
 	@[ -f $(RUN_DISK) ] || { $(TFSTOOL_RS) mkfs $(RUN_DISK) $(RUN_DISK_BLOCKS) > /dev/null && truncate -s $$(($(RUN_DISK_BLOCKS) * 4096)) $(RUN_DISK) \
 	    && echo "Made a new disk: $(RUN_DISK)"; }
 	@rm -f $(RUN_DISK).tosign $(RUN_DISK).topack
@@ -1604,6 +1610,7 @@ ifeq ($(HAVE_CC),yes)
 	      $(TFSTOOL_RS) rm $(RUN_DISK) share/sc/tutorial.sc > /dev/null 2>&1; \
 	      $(TFSTOOL_RS) put $(RUN_DISK) share/sc/tutorial.sc $(SC_X86_DIR)/tutorial.sc > /dev/null; } || exit 1; \
 	else echo "run-disk: sc not built (make sc64): left out"; fi
+	$(call put-vplay,$(RUN_DISK),$(VPLAY_X86_DIR)/vplay)
 	@# SSH both ways (K185): ssh to another machine, and sshd for one to
 	@# come in (sshd-2; M4's manual test begins with it).
 	@$(call put-signed-program,$(RUN_DISK),ssh,$(USER_BIN)/ssh)
@@ -2429,7 +2436,8 @@ endif
 # A USB speaker (K240): QEMU's usb-audio on an xHCI controller, no HD
 # Audio card - usbaudio is the audio service's card; QEMU's recording of
 # it is measured as audio64-test's.
-# The TPM (tpmd-1, K182): QEMU's tpm-tis over swtpm - ACPI's TPM2 read
+# The TPM (tpmd-1, K182): QEMU's tpm-tis over swtpm, then its tpm-crb
+# (tpm-crb-1: the CRB interface, Intel PTT's and AMD fTPM's) - ACPI's TPM2 read
 # by the kernel, locality 0's registers to tpmd, "tpm" (keyd's) and
 # "tpm.check" served; tpmcheck through tpm.check, and what tpm.check must
 # not do refused; then a boot without one. Passes with a message where
@@ -2459,7 +2467,8 @@ keyringtpm64-test: iso64 cprogs64 tfstool-rs
 # copy to the PCR 9 it will measure; its first start unlocks the ring
 # without the passphrase; a kernel nobody sealed for is refused
 # (scripts/tpm-update-test.sh). Passes with a message without swtpm.
-# In TEST64_PARTS (MaK-WSL 549).
+# In TEST64_PARTS (MaK-WSL 549). Twice: QEMU's tpm-tis, then its tpm-crb
+# (tpm-crb-1), the same checks.
 TPMUPDATE64_LOG = $(BUILD_DIR)/tpmupdate64.log
 # put-boot's disk, and room for kernel2.elf (another kernel's size).
 TPMUPDATE64_DISK_BLOCKS = 20480
@@ -2472,8 +2481,12 @@ ifneq ($(HAVE_CLANG),yes)
 endif
 	$(call make-test-disk,$(TPMUPDATE64_LOG).disk,$(TPMUPDATE64_DISK_BLOCKS))
 	$(call put-boot,$(TPMUPDATE64_LOG).disk)
-	@TFSTOOL=$(TFSTOOL_RS) OVMF=$(OVMF_TPM_CODE) OVMF_VARS=$(OVMF_TPM_VARS) LOADER=$(UEFI_EFI) KERNEL=$(ISO64_DIR)/kernel/kernel.elf MKFS_FAT=$(MKFS_FAT) \
+	@TFSTOOL=$(TFSTOOL_RS) OVMF=$(OVMF_TPM_CODE) OVMF_VARS=$(OVMF_TPM_VARS) LOADER=$(UEFI_EFI) KERNEL=$(ISO64_DIR)/kernel/kernel.elf MKFS_FAT=$(MKFS_FAT) TPM_DEVICE=tpm-tis \
 	    $(KERNEL64_DIR)/scripts/tpm-update-test.sh $(TPMUPDATE64_LOG).disk $(TPMUPDATE64_LOG)
+	$(call make-test-disk,$(TPMUPDATE64_LOG).crb.disk,$(TPMUPDATE64_DISK_BLOCKS))
+	$(call put-boot,$(TPMUPDATE64_LOG).crb.disk)
+	@TFSTOOL=$(TFSTOOL_RS) OVMF=$(OVMF_TPM_CODE) OVMF_VARS=$(OVMF_TPM_VARS) LOADER=$(UEFI_EFI) KERNEL=$(ISO64_DIR)/kernel/kernel.elf MKFS_FAT=$(MKFS_FAT) TPM_DEVICE=tpm-crb \
+	    $(KERNEL64_DIR)/scripts/tpm-update-test.sh $(TPMUPDATE64_LOG).crb.disk $(TPMUPDATE64_LOG).crb
 	@echo "tpmupdate64-test passed"
 
 USBAUDIO64_LOG = $(BUILD_DIR)/usbaudio64.log
@@ -3654,6 +3667,9 @@ libc-test:
 	$(LIBC_DIR)/target/string-test
 	rustc --edition 2021 --test $(LIBC_DIR)/src/errno.rs -o $(LIBC_DIR)/target/errno-test
 	$(LIBC_DIR)/target/errno-test
+	@# What a call that waits does after a signal's handler (eintr-1).
+	rustc --edition 2021 --test $(LIBC_DIR)/src/interrupt.rs -o $(LIBC_DIR)/target/interrupt-test
+	$(LIBC_DIR)/target/interrupt-test
 	rustc --edition 2021 --test $(LIBC_DIR)/src/number.rs -o $(LIBC_DIR)/target/number-test
 	$(LIBC_DIR)/target/number-test
 	rustc --edition 2021 --test $(LIBC_DIR)/src/words.rs -o $(LIBC_DIR)/target/words-test
@@ -3685,6 +3701,8 @@ libc-test:
 	@# x86_64 host run. Its cost: imaged-link-test --ignored --nocapture.
 	rustc --edition 2021 -O --test user/src/bin/imaged/link.rs -o $(LIBC_DIR)/target/imaged-link-test
 	$(LIBC_DIR)/target/imaged-link-test
+	@# killpg and kill(-group) (k261-macros-1), cut out of signal.c.
+	sh tools/killpg-host-test.sh $(LIBC_DIR)/c/signal.c $(LIBC_DIR)/target/host/killpg
 	@# The images imaged keeps (shlib-2): by content, bounded, oldest out.
 	rustc --edition 2021 --test user/src/bin/imaged/cache.rs -o $(LIBC_DIR)/target/imaged-cache-test
 	$(LIBC_DIR)/target/imaged-cache-test
@@ -4074,7 +4092,7 @@ aarch64-test-disk: user-aarch64 cprogs-aarch64 tfstool-rs
 # TaajFS volume kept from one run to the next, its programs replaced
 # with the ones just built.
 RUN_A64_DISK = $(BUILD_DIR)/aarch64/taaj-disk.img
-run-aarch64-disk: user-aarch64 cprogs-aarch64 taajui-aarch64 pdpmake-aarch64 tcc-aarch64 cxx-aarch64 zlib-aarch64 nasm-aarch64 git-aarch64 tfstool-rs roots terminfo-package-aarch64 $(IPADIC_WORDS)
+run-aarch64-disk: user-aarch64 cprogs-aarch64 taajui-aarch64 pdpmake-aarch64 tcc-aarch64 cxx-aarch64 zlib-aarch64 nasm-aarch64 git-aarch64 $(if $(filter 1 yes,$(VPLAY)),vplay-aarch64-for-disk) tfstool-rs roots terminfo-package-aarch64 $(IPADIC_WORDS)
 	@mkdir -p $(BUILD_DIR)/aarch64
 	@[ -f $(RUN_A64_DISK) ] || { $(TFSTOOL_RS) mkfs $(RUN_A64_DISK) $(RUN_DISK_BLOCKS) > /dev/null && truncate -s $$(($(RUN_DISK_BLOCKS) * 4096)) $(RUN_A64_DISK) \
 	    && printf 'Hello from the host\n' > $(RUN_A64_DISK).welcome && $(TFSTOOL_RS) put $(RUN_A64_DISK) welcome $(RUN_A64_DISK).welcome > /dev/null \
@@ -4111,6 +4129,7 @@ ifeq ($(HAVE_CC),yes)
 	@$(call put-signed-program,$(RUN_A64_DISK),git-remote-https,$(A64_USER_BIN)/git-remote-https)
 	@$(call put-signed-program,$(RUN_A64_DISK),ssh,$(A64_USER_BIN)/ssh)
 	@$(call put-signed-program,$(RUN_A64_DISK),sshd,$(A64_USER_BIN)/sshd)
+	$(call put-vplay,$(RUN_A64_DISK),$(VPLAY_A64_DIR)/vplay)
 	@clang $(TAAJ_A64_CFLAGS) -c $(THREADS_C) -o $(C_A64_BIN)/threads.o && ld.lld $(TAAJ_A64_LDFLAGS) $(C_A64_BIN)/threads.o $(C_A64_BIN)/libc.a -o $(C_A64_BIN)/threads
 	@$(call put-signed-program,$(RUN_A64_DISK),threads,$(C_A64_BIN)/threads)
 	@clang $(TAAJ_A64_CFLAGS) -c $(BIGMEM_C) -o $(C_A64_BIN)/bigmem.o && ld.lld $(TAAJ_A64_LDFLAGS) $(C_A64_BIN)/bigmem.o $(C_A64_BIN)/libc.a -o $(C_A64_BIN)/bigmem
@@ -5707,27 +5726,65 @@ rusthello-dyn-aarch64: rust-std libc-shared-aarch64 cxx-shared-aarch64 tfstool-r
 rust-std-package64: rusthello-dyn64
 rust-std-package-aarch64: rusthello-dyn-aarch64
 
+# Rust libraries loaded later into a Rust program with std inside
+# (k261-macros-1): the shape of rustc and its proc-macros, with what can
+# be built today (ports/rust/late/src/main.rs says how). rustlate: std
+# static (-Zbuild-std), libc.so and libunwind.so shared (the dynamic
+# target); liblatea.so and liblateb.so: dylibs built -C prefer-dynamic
+# against libstd-HASH.so (its sysroot), lateb needing latea; the two in
+# a package of their own, rust-late, needing rust-std. In
+# RUST_STD_DIR/late-ARCH.
+# rust-late ARCH
+define rust-late
+	@mkdir -p $(RUST_STD_DIR)/late-$(1)
+	cd ports/rust/late && RUSTC=$(abspath $(RUST_TAAJ))/bin/rustc \
+	    RUSTFLAGS="-L $(abspath $(RUST_STD_DIR))/$(1)-dyn -C link-arg=-lunwind -C link-arg=-s" \
+	    $(abspath $(RUST_TAAJ))/bin/cargo build --release -q --offline -Zbuild-std=std,panic_unwind -Zjson-target-spec \
+	    --target ../dynamic/$(1)-unknown-taaj.json --target-dir $(abspath $(RUST_STD_DIR))/late-target/$$(cut -c1-16 $(abspath $(RUST_TAAJ))/.taaj-stamp)
+	@cp $(RUST_STD_DIR)/late-target/$$(cut -c1-16 $(RUST_TAAJ)/.taaj-stamp)/$(1)-unknown-taaj/release/rustlate $(RUST_STD_DIR)/late-$(1)/rustlate
+	@for lib in latea lateb; do \
+	    if [ $$lib = lateb ]; then more="-C link-arg=$(abspath $(RUST_STD_DIR))/late-$(1)/liblatea.so"; else more=""; fi; \
+	    RUSTC_BOOTSTRAP=1 $(RUST_TAAJ)/bin/rustc --edition 2021 --crate-type dylib --crate-name $$lib -C prefer-dynamic -C opt-level=2 -C panic=unwind \
+	        --sysroot $(RUST_STD_DIR)/std-so/$(1)/sysroot -L $(RUST_STD_DIR)/$(1)-dyn -C link-arg=-lunwind -C link-arg=-s $$more \
+	        -Zunstable-options --target ports/rust/dynamic/$(1)-unknown-taaj.json \
+	        ports/rust/late/$$lib.rs -o $(RUST_STD_DIR)/late-$(1)/lib$$lib.so || exit 1; \
+	done
+	@$(PKGTOOL) pack $(RUST_STD_DIR)/late-$(1)/rust-late-$(PACKAGE_VERSION).pkg --key $(SIGNING_KEY).seed --name rust-late \
+	    --version $(PACKAGE_VERSION) --summary "k261-macros-1's Rust libraries loaded later (std64-test)" \
+	    --needs rust-std --dir lib --file lib/liblatea.so=$(RUST_STD_DIR)/late-$(1)/liblatea.so \
+	    --file lib/liblateb.so=$(RUST_STD_DIR)/late-$(1)/liblateb.so > /dev/null
+endef
+RUST_LATE_PKG_X86 = $(RUST_STD_DIR)/late-x86_64/rust-late-$(PACKAGE_VERSION).pkg
+RUST_LATE_PKG_A64 = $(RUST_STD_DIR)/late-aarch64/rust-late-$(PACKAGE_VERSION).pkg
+.PHONY: rustlate64 rustlate-aarch64
+rustlate64: rusthello-dyn64
+	$(call rust-late,x86_64)
+rustlate-aarch64: rusthello-dyn-aarch64
+	$(call rust-late,aarch64)
+
 # The std test's disk has libc's, libunwind's and rust-std's packages in
 # use, and rusthello built both ways: /bin/rusthello (static, from the
 # shell) and /bin/drusthello (shared, started by sh, which asks imaged).
 std64-test aarch64-std-test: TEST_LIBC_PACKAGE = yes
-std64-test: iso64 cprogs64 tfstool-rs rusthello64 rusthello-dyn64 cxx-package64
+std64-test: iso64 cprogs64 tfstool-rs rusthello64 rusthello-dyn64 cxx-package64 rustlate64
 	$(call make-test-disk,$(STD64_LOG).disk,$(BOOT_TEST_DISK_BLOCKS))
 	$(call put-store-package,$(STD64_LOG).disk,$(LIBUNWIND_PKG_X86),libunwind)
 	$(call put-store-package,$(STD64_LOG).disk,$(RUST_STD_PKG_X86),rust-std)
-	$(call sign-disk-for,$(STD64_LOG).disk,rusthello=$(RUST_STD_DIR)/rusthello-x86_64 drusthello=$(RUST_STD_DIR)/rusthello-dyn-x86_64)
-	@TFSTOOL=$(TFSTOOL_RS) DYN_PROGRAM=$(RUST_STD_DIR)/rusthello-dyn-x86_64 STD_SO=$$(cat $(RUST_STD_DIR)/std-so/x86_64/name) \
+	$(call put-store-package,$(STD64_LOG).disk,$(RUST_LATE_PKG_X86),rust-late)
+	$(call sign-disk-for,$(STD64_LOG).disk,rusthello=$(RUST_STD_DIR)/rusthello-x86_64 drusthello=$(RUST_STD_DIR)/rusthello-dyn-x86_64 rustlate=$(RUST_STD_DIR)/late-x86_64/rustlate)
+	@TFSTOOL=$(TFSTOOL_RS) DYN_PROGRAM=$(RUST_STD_DIR)/rusthello-dyn-x86_64 STD_SO=$$(cat $(RUST_STD_DIR)/std-so/x86_64/name) LATE_PROGRAM=$(RUST_STD_DIR)/late-x86_64/rustlate \
 	    $(KERNEL64_DIR)/scripts/std-test.sh x86_64 $(ISO64_IMG) $(STD64_LOG).disk $(STD64_LOG) $(RUST_STD_DIR)/rusthello-x86_64
 	@echo "std64-test passed"
 
-aarch64-std-test: kernel-aarch64 user-aarch64 cprogs-aarch64 tfstool-rs rusthello-aarch64 rusthello-dyn-aarch64 cxx-package-aarch64
+aarch64-std-test: kernel-aarch64 user-aarch64 cprogs-aarch64 tfstool-rs rusthello-aarch64 rusthello-dyn-aarch64 cxx-package-aarch64 rustlate-aarch64
 ifeq ($(HAVE_A64),yes)
 	@mkdir -p $(BUILD_DIR)/aarch64
 	$(call make-test-disk-from,$(STD_A64_LOG).disk,$(A64_USER_BIN),$(C_A64_BIN),$(BOOT_TEST_DISK_BLOCKS))
 	$(call put-store-package,$(STD_A64_LOG).disk,$(LIBUNWIND_PKG_A64),libunwind)
 	$(call put-store-package,$(STD_A64_LOG).disk,$(RUST_STD_PKG_A64),rust-std)
-	$(call sign-disk-for,$(STD_A64_LOG).disk,rusthello=$(RUST_STD_DIR)/rusthello-aarch64 drusthello=$(RUST_STD_DIR)/rusthello-dyn-aarch64)
-	@TFSTOOL=$(TFSTOOL_RS) DYN_PROGRAM=$(RUST_STD_DIR)/rusthello-dyn-aarch64 STD_SO=$$(cat $(RUST_STD_DIR)/std-so/aarch64/name) \
+	$(call put-store-package,$(STD_A64_LOG).disk,$(RUST_LATE_PKG_A64),rust-late)
+	$(call sign-disk-for,$(STD_A64_LOG).disk,rusthello=$(RUST_STD_DIR)/rusthello-aarch64 drusthello=$(RUST_STD_DIR)/rusthello-dyn-aarch64 rustlate=$(RUST_STD_DIR)/late-aarch64/rustlate)
+	@TFSTOOL=$(TFSTOOL_RS) DYN_PROGRAM=$(RUST_STD_DIR)/rusthello-dyn-aarch64 STD_SO=$$(cat $(RUST_STD_DIR)/std-so/aarch64/name) LATE_PROGRAM=$(RUST_STD_DIR)/late-aarch64/rustlate \
 	    $(KERNEL64_DIR)/scripts/std-test.sh aarch64 $(KERNEL_A64_IMAGE) $(STD_A64_LOG).disk $(STD_A64_LOG) $(RUST_STD_DIR)/rusthello-aarch64
 	@echo "aarch64-std-test passed"
 else
@@ -6255,6 +6312,19 @@ netbench-parallel64-test: iso64 cprogs64 tfstool-rs
 	$(call make-test-disk,$(NETBENCH_PAR64_LOG).disk)
 	@sh tools/netbench-parallel-test.sh $(ISO64_IMG) $(NETBENCH_PAR64_LOG).disk $(NETBENCH_PAR64_LOG) $(KERNEL64_DIR)/scripts $(or $(NETBENCH_MIB),16) "$(or $(NETBENCH_COUNTS),1 4 8)"
 	@echo "netbench-parallel64-test passed"
+
+# Many connections at once through the network service's threads (K203
+# step 3, tools/netstress-test.sh): netstress's 8 threads of 100
+# connections each, half through loopback and half to an echo server on
+# this host through the card, every byte checked, one in eight dropped
+# half sent - and nothing left over once TIME-WAIT has passed; then
+# netinfo says the shards. NETSTRESS_THREADS and NETSTRESS_ROUNDS change
+# how many.
+NETSTRESS64_LOG = $(BUILD_DIR)/netstress64.log
+netstress64-test: iso64 cprogs64 tfstool-rs
+	$(call make-test-disk,$(NETSTRESS64_LOG).disk)
+	@sh tools/netstress-test.sh $(ISO64_IMG) $(NETSTRESS64_LOG).disk $(NETSTRESS64_LOG) $(KERNEL64_DIR)/scripts $(or $(NETSTRESS_THREADS),8) $(or $(NETSTRESS_ROUNDS),100)
+	@echo "netstress64-test passed"
 
 # K228's step 0: netbench over a tap device, beside a Linux guest in the
 # same QEMU (tools/nettap/tap-bench.sh; the tap is made in a network
@@ -7026,6 +7096,132 @@ ifeq ($(HAVE_CC),yes)
 	@echo "sc64-test passed"
 else
 	@echo "FAIL: sc needs clang and lld (sudo apt install clang lld)"; exit 1
+endif
+
+# H.264 and VP9 films (K236, k236-video-1): FFmpeg 9.1's own decoders
+# and its MP4 and Matroska/WebM demuxers, LGPL only and nothing else of
+# it (ports/ffmpeg/UPSTREAM), and vplay, the player made of them, which
+# shows a film in a window or, with -c, prints each frame's MD5 and how
+# fast they were decoded. tools/build-ffmpeg.sh says how; the source is
+# downloaded once into host-tools/. vplay-test checks on the host what
+# vplay decides itself (ports/ffmpeg/vplay.h: the window's size, YUV to
+# RGB, drawing, timing).
+.PHONY: vplay64 vplay-aarch64 vplay-test video-codecs64-test aarch64-video-codecs-test
+VPLAY_X86_DIR = $(BUILD_DIR)/ffmpeg/x86_64
+VPLAY_A64_DIR = $(BUILD_DIR)/ffmpeg/aarch64
+vplay64: libc64
+ifeq ($(HAVE_CC),yes)
+	+@AR=$(LLVM_AR) tools/build-ffmpeg.sh x86_64 $(VPLAY_X86_DIR) "$(TAAJ_CFLAGS)" "$(TAAJ_LDFLAGS)" $(LIBC_A)
+else
+	@echo "Clang or lld not found: no vplay (sudo apt install clang lld)"
+endif
+
+vplay-aarch64: cprogs-aarch64
+ifeq ($(HAVE_CC),yes)
+	+@AR=$(LLVM_AR) tools/build-ffmpeg.sh aarch64 $(VPLAY_A64_DIR) "$(TAAJ_A64_CFLAGS)" "$(TAAJ_A64_LDFLAGS)" $(C_A64_BIN)/libc.a
+else
+	@echo "Clang or lld not found: no vplay for AArch64 (sudo apt install clang lld)"
+endif
+
+# vplay on the run disks (k236-video-3): `make run64`'s disk, the stick
+# (RUN_DISK_BOOT=yes, so what `install` copies) and run-aarch64's carry
+# vplay wherever FFmpeg builds - clang and lld here, and its source in
+# host-tools/ or a network to fetch it (the first build about 3 minutes,
+# then only vplay.c's link). `VPLAY=no` leaves it out. A build that
+# fails (no network, say) does not stop the disk: vplay is left out with
+# a line saying so, and `video` - the small Rust player of Motion JPEG
+# AVI films on every disk - stays the player there. vplay goes in /bin,
+# signed, so the shell gives it its manifest's names (windows, audio,
+# the files to read).
+# (VPLAY ?= yes is set above run-disk, whose prerequisites read it.)
+.PHONY: vplay64-for-disk vplay-aarch64-for-disk
+vplay64-for-disk: libc64
+ifeq ($(HAVE_CC),yes)
+	+@AR=$(LLVM_AR) tools/build-ffmpeg.sh x86_64 $(VPLAY_X86_DIR) "$(TAAJ_CFLAGS)" "$(TAAJ_LDFLAGS)" $(LIBC_A) \
+	    || { rm -f $(VPLAY_X86_DIR)/vplay; echo "run disk: vplay did not build (above): left out; video still plays AVI films"; }
+endif
+vplay-aarch64-for-disk: cprogs-aarch64
+ifeq ($(HAVE_CC),yes)
+	+@AR=$(LLVM_AR) tools/build-ffmpeg.sh aarch64 $(VPLAY_A64_DIR) "$(TAAJ_A64_CFLAGS)" "$(TAAJ_A64_LDFLAGS)" $(C_A64_BIN)/libc.a \
+	    || { rm -f $(VPLAY_A64_DIR)/vplay; echo "run disk: vplay for AArch64 did not build (above): left out; video still plays AVI films"; }
+endif
+# put-vplay DISK VPLAY: VPLAY in DISK's /bin, signed, if it was built
+# (and VPLAY is not no); else an old one taken off the kept disk, so
+# that /bin/vplay is never a program from an earlier build.
+define put-vplay
+	@if [ "$(filter 1 yes,$(VPLAY))" ] && [ -f $(2) ]; then \
+	    $(call put-signed-program,$(1),vplay,$(2)) || exit 1; \
+	else $(TFSTOOL_RS) rm $(1) bin/vplay > /dev/null 2>&1; \
+	    echo "$(1): no vplay ($(if $(filter 1 yes,$(VPLAY)),not built,VPLAY=$(VPLAY))): video plays AVI films"; fi
+endef
+
+vplay-test:
+	@mkdir -p $(BUILD_DIR)
+	@$(HOST_CC) -std=c11 -O2 -Wall -Wextra -Werror ports/ffmpeg/vplay-test.c -o $(BUILD_DIR)/vplay-test
+	@$(BUILD_DIR)/vplay-test
+
+# vplay.h fuzzed on the host (k236-video-2): ports/ffmpeg/vplay-fuzz.c
+# with the host's clang, libFuzzer and AddressSanitizer, for
+# VPLAY_FUZZ_SECONDS; what it found interesting is kept in
+# build/fuzz/corpus/vplay, a crash written to build/fuzz/crashes/vplay/.
+# (fuzz/'s targets are Rust, tools/fuzz.sh's; FFmpeg's own parsers are
+# fuzzed upstream, OSS-Fuzz.)
+# The host's own clang (the project's LLVM on PATH has no libFuzzer).
+VPLAY_FUZZ_SECONDS ?= 60
+VPLAY_FUZZ_CC ?= /usr/bin/clang
+.PHONY: vplay-fuzz
+vplay-fuzz:
+	@mkdir -p $(BUILD_DIR)/fuzz/corpus/vplay $(BUILD_DIR)/fuzz/crashes/vplay
+	@$(VPLAY_FUZZ_CC) -std=c11 -O1 -g -Wall -Wextra -Werror -fsanitize=fuzzer,address,undefined -fno-sanitize-recover=undefined \
+	    ports/ffmpeg/vplay-fuzz.c -o $(BUILD_DIR)/vplay-fuzz
+	@$(BUILD_DIR)/vplay-fuzz -max_total_time=$(VPLAY_FUZZ_SECONDS) -print_final_stats=1 \
+	    -artifact_prefix=$(BUILD_DIR)/fuzz/crashes/vplay/ $(BUILD_DIR)/fuzz/corpus/vplay 2>&1 | grep -E 'Done|stat::number_of_executed_units|ERROR|SUMMARY|crash-' ; \
+	    if ls $(BUILD_DIR)/fuzz/crashes/vplay/ | grep -q .; then echo "vplay-fuzz: a crash (build/fuzz/crashes/vplay/)"; exit 1; fi
+	@echo "vplay-fuzz: no crash in $(VPLAY_FUZZ_SECONDS) s"
+
+# The run disk's vplay (k236-video-3): a run disk made by run-disk as
+# for a user (at another path, so the user's own is not touched) must
+# carry vplay, signed, and play a film from it with its sound
+# (kernel64/scripts/vplay-run-test.sh; the film made by the host's
+# FFmpeg, as video-codecs64-test's).
+VPLAY_RUN64_LOG = $(BUILD_DIR)/vplay-run64.log
+.PHONY: vplay-run64-test
+vplay-run64-test: iso64 tfstool-rs
+ifeq ($(HAVE_CC),yes)
+	@rm -f $(VPLAY_RUN64_LOG).disk $(VPLAY_RUN64_LOG).disk.tosign
+	+@$(MAKE) --no-print-directory run-disk RUN_DISK=$(VPLAY_RUN64_LOG).disk VPLAY=yes RUN_DISK_BOOT=no > $(VPLAY_RUN64_LOG).make 2>&1 \
+	    || { tail -20 $(VPLAY_RUN64_LOG).make; echo "FAIL: the run disk was not made (all of it: $(VPLAY_RUN64_LOG).make)"; exit 1; }
+	@grep -a 'vplay' $(VPLAY_RUN64_LOG).make || true
+	@TFSTOOL=$(TFSTOOL_RS) $(KERNEL64_DIR)/scripts/vplay-run-test.sh $(ISO64_IMG) $(VPLAY_RUN64_LOG).disk $(VPLAY_RUN64_LOG)
+	@echo "vplay-run64-test passed"
+else
+	@echo "FAIL: vplay needs clang and lld (sudo apt install clang lld)"; exit 1
+endif
+
+# The films are made at test time by the host's FFmpeg with x264 and
+# libvpx (tools/host-ffmpeg.sh builds one into host-tools/ unless
+# FFMPEG names one), from its testsrc2 pattern - never committed. The
+# boot decodes each with `vplay -c`, and every frame's MD5 must be the
+# host's FFmpeg's (and, for VP9, libvpx's); the speed at 640x360 is
+# printed beside the host's. Then one film plays in a window
+# (kernel64/scripts/video-codecs-test.sh).
+VIDEO_CODECS64_LOG = $(BUILD_DIR)/video-codecs64.log
+VIDEO_CODECS_A64_LOG = $(BUILD_DIR)/aarch64/video-codecs.log
+video-codecs64-test: iso64 vplay64 vplay-test tfstool-rs
+ifeq ($(HAVE_CC),yes)
+	@TFSTOOL=$(TFSTOOL_RS) $(KERNEL64_DIR)/scripts/video-codecs-test.sh x86_64 $(ISO64_IMG) $(VIDEO_CODECS64_LOG).disk $(VIDEO_CODECS64_LOG) $(VPLAY_X86_DIR)/vplay
+	@echo "video-codecs64-test passed"
+else
+	@echo "FAIL: vplay needs clang and lld (sudo apt install clang lld)"; exit 1
+endif
+
+aarch64-video-codecs-test: kernel-aarch64 vplay-aarch64 tfstool-rs
+ifeq ($(HAVE_A64)$(HAVE_CC),yesyes)
+	@mkdir -p $(BUILD_DIR)/aarch64
+	@TFSTOOL=$(TFSTOOL_RS) $(KERNEL64_DIR)/scripts/video-codecs-test.sh aarch64 $(KERNEL_A64_IMAGE) $(VIDEO_CODECS_A64_LOG).disk $(VIDEO_CODECS_A64_LOG) $(VPLAY_A64_DIR)/vplay
+	@echo "aarch64-video-codecs-test passed"
+else
+	@echo "qemu-system-aarch64, llvm-objcopy, clang or lld not found: the AArch64 vplay boot is not run"
 endif
 
 # mail64-test (K236): `mail` lists and reads an INBOX over IMAP and sends
@@ -8509,9 +8705,11 @@ IMAGED_A64_LOG = $(BUILD_DIR)/aarch64/imaged.log
 LIBC_SO_PROGRAMS = chello clib dyntls dlopentest dynwait dynnice dynbig
 # Test libraries for them (shlib-3): libc/programs/libNAME.c; those only
 # dlopentest loads later (shlib-8), never linked with a program. libbig
-# (6 MiB of constants) is dynbig's, for dynpaged-test (j29-paged-2).
-export LIBC_SO_LIBRARIES = tls latedep late latetls big
-export LIBC_SO_LATE = latedep late latetls
+# (6 MiB of constants) is dynbig's, for dynpaged-test (j29-paged-2);
+# liblatetlsuse uses the program's and liblatetls's thread-locals
+# (k261-macros-1).
+export LIBC_SO_LIBRARIES = tls latedep late latetls big latetlsuse
+export LIBC_SO_LATE = latedep late latetls latetlsuse
 libc-shared64: libc64
 ifeq ($(HAVE_CC),yes)
 	@LLVM_OBJCOPY=$(LLVM_OBJCOPY) LLVM_AR=$(LLVM_AR) tools/build-libc-so.sh x86_64 $(C_BIN) "$(TAAJ_CFLAGS)" "$(LIBC_C_X86)" "$(LIBC_SO_PROGRAMS)" $(LIBC_RUST_PRIVATE)
@@ -9244,6 +9442,21 @@ ifeq ($(HAVE_A64),yes)
 else
 	@echo "NOTE: aarch64-escape-test skipped - it needs qemu-system-aarch64"
 endif
+
+# EINTR (eintr-1, tools/eintr-test.sh): a call that waits and a signal's
+# handler, by POSIX's rule per handler - clib's interrupted_calls alone,
+# clib put on a test disk (`eclib`), so a libc changed is tested with clib
+# linked again and no new image.
+EINTR64_LOG   = $(BUILD_DIR)/eintr64.log
+EINTR_A64_LOG = $(BUILD_DIR)/aarch64/eintr.log
+eintr64-test: iso64 cprogs64 tfstool-rs
+	@TFSTOOL=$(TFSTOOL_RS) sh tools/eintr-test.sh x86_64 $(ISO64_IMG) $(EINTR64_LOG).disk $(EINTR64_LOG) $(KERNEL64_DIR)/scripts $(C_BIN)/clib
+	@echo "eintr64-test passed"
+
+aarch64-eintr-test: kernel-aarch64 user-aarch64 cprogs-aarch64 tfstool-rs
+	@mkdir -p $(BUILD_DIR)/aarch64
+	@TFSTOOL=$(TFSTOOL_RS) sh tools/eintr-test.sh aarch64 $(KERNEL_A64_IMAGE) $(EINTR_A64_LOG).disk $(EINTR_A64_LOG) $(KERNEL64_DIR)/scripts $(C_A64_BIN)/clib
+	@echo "aarch64-eintr-test passed"
 
 BASICS64_LOG   = $(BUILD_DIR)/basics64.log
 BASICS_A64_LOG = $(BUILD_DIR)/aarch64/basics.log
@@ -10372,6 +10585,9 @@ TEST64_PARTS = \
 	netsurf-window64-test \
 	netsurf-web64-test \
 	$(TEST64_SC_PARTS) \
+	video-codecs64-test \
+	vplay-run64-test \
+	aarch64-video-codecs-test \
 	make64-test \
 	aarch64-make-test \
 	libmake64-test \
@@ -10470,6 +10686,7 @@ TEST64_PARTS = \
 	netinfo64-test \
 	aarch64-netinfo-test \
 	lossy64-test \
+	netstress64-test \
 	aarch64-lossy-test \
 	aarch64-route-test \
 	aarch64-swap-test \
@@ -10553,6 +10770,8 @@ TEST64_PARTS = \
 	aarch64-bigmem-test \
 	basics64-test \
 	aarch64-basics-test \
+	eintr64-test \
+	aarch64-eintr-test \
 	ground64-test \
 	aarch64-ground-test \
 	vector64-test \
