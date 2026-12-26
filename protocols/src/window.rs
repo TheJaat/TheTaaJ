@@ -31,6 +31,7 @@ pub const OP_DRAG_FILE: u8 = 20;
 pub const OP_DROPS: u8 = 21;
 pub const OP_BUFFER: u8 = 22;
 pub const OP_FULLSCREEN: u8 = 23;
+pub const OP_POPUP: u8 = 24;
 
 /// The client's version of the protocol; the service answers with its own (a reply of a byte, 0, and its version as a u16), or closes the answer if it serves none older.
 ///
@@ -764,6 +765,61 @@ impl Fullscreen {
         }
         let on = get_u8(message, &mut at)?;
         (at == message.len()).then_some(Fullscreen { on })
+    }
+}
+
+/// Program to server (k233-popup-1, K233, mail 543): a popup or dialog of this window - asked on its own channel, so only its owner can. `kind` 1 MENU (takes the keys and the pointer while open; a press outside its chain ends it), 2 TOOLTIP (takes nothing; any press ends it and goes on where it was aimed - only a menu's ending press is swallowed), 3 DIALOG (a framed window kept above this one, centred on it); `edge` 0 below the anchor (flipped above if it fits only there), 1 right of it (flipped left), a DIALOG's 0; the anchor (x and y are i32, here u32 of the same bits) in this window's pixels from its content's top-left, its sides 0 to SIZE_MAX, cut to the content (wholly outside: refused); the new window's size in this window's pixels, 1 to SIZE_MAX each; a title of at most TITLE_MAX bytes. A MENU or TOOLTIP only while this window (or the window under its menus) has the focus, at most 8 menus deep, one tool tip. The handles, as OPEN's: the new window's channel and its memory of width x height x 4 bytes; the answer, Opened or Refused, comes on the new channel. Ended with its parent.
+///
+/// Its handles, in order: channel, memory.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Popup<'a> {
+    pub kind: u8,
+    pub edge: u8,
+    pub x: u32,
+    pub y: u32,
+    pub anchor_width: u16,
+    pub anchor_height: u16,
+    pub width: u16,
+    pub height: u16,
+    pub title: &'a [u8],
+}
+
+impl<'a> Popup<'a> {
+    pub const OP: u8 = 24;
+    pub const HANDLES: usize = 2;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u8(out, &mut at, Self::OP)?;
+        put_u8(out, &mut at, self.kind)?;
+        put_u8(out, &mut at, self.edge)?;
+        put_u32(out, &mut at, self.x)?;
+        put_u32(out, &mut at, self.y)?;
+        put_u16(out, &mut at, self.anchor_width)?;
+        put_u16(out, &mut at, self.anchor_height)?;
+        put_u16(out, &mut at, self.width)?;
+        put_u16(out, &mut at, self.height)?;
+        put_bytes(out, &mut at, self.title)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &'a [u8]) -> Option<Self> {
+        let mut at = 0;
+        if get_u8(message, &mut at)? != Self::OP {
+            return None;
+        }
+        let kind = get_u8(message, &mut at)?;
+        let edge = get_u8(message, &mut at)?;
+        let x = get_u32(message, &mut at)?;
+        let y = get_u32(message, &mut at)?;
+        let anchor_width = get_u16(message, &mut at)?;
+        let anchor_height = get_u16(message, &mut at)?;
+        let width = get_u16(message, &mut at)?;
+        let height = get_u16(message, &mut at)?;
+        let title = get_bytes(message, &mut at)?;
+        (at == message.len()).then_some(Popup { kind, edge, x, y, anchor_width, anchor_height, width, height, title })
     }
 }
 
@@ -1613,6 +1669,114 @@ impl<'a> SpeakAfter<'a> {
     }
 }
 
+/// Server to program: kind 20 (REDRAW, K204's rest, desktop-19), draw the whole window again and send its damage - a display started again showed it from what it kept. Nothing follows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Redraw {
+    pub kind: u8,
+}
+
+impl Redraw {
+    pub const HANDLES: usize = 0;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u8(out, &mut at, self.kind)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &[u8]) -> Option<Self> {
+        let mut at = 0;
+        let kind = get_u8(message, &mut at)?;
+        (at == message.len()).then_some(Redraw { kind })
+    }
+}
+
+/// Server to program: kind 25 (SUBPIXEL, m8-small-1, K231), draw text 0 in grey, 1 for an LCD's RGB stripes, 2 for BGR (gui::subpixel).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Subpixel {
+    pub kind: u8,
+    pub way: u8,
+}
+
+impl Subpixel {
+    pub const HANDLES: usize = 0;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u8(out, &mut at, self.kind)?;
+        put_u8(out, &mut at, self.way)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &[u8]) -> Option<Self> {
+        let mut at = 0;
+        let kind = get_u8(message, &mut at)?;
+        let way = get_u8(message, &mut at)?;
+        (at == message.len()).then_some(Subpixel { kind, way })
+    }
+}
+
+/// Server to program, on a popup's channel: kind 28 (POPUP_DONE, k233-popup-1) - the popup ended: `why` 1 a press outside its chain, 2 its parent changed (closed, moved, resized, put away, lost the focus; the screens changed, a system screen came up), 3 another took its place. It is off the screen already; the server closes its end of the channel next.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PopupDone {
+    pub kind: u8,
+    pub why: u8,
+}
+
+impl PopupDone {
+    pub const HANDLES: usize = 0;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u8(out, &mut at, self.kind)?;
+        put_u8(out, &mut at, self.why)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &[u8]) -> Option<Self> {
+        let mut at = 0;
+        let kind = get_u8(message, &mut at)?;
+        let why = get_u8(message, &mut at)?;
+        (at == message.len()).then_some(PopupDone { kind, why })
+    }
+}
+
+/// Server to program, on a menu's or tool tip's channel: kind 29 (PLACED, k233-popup-1), once after Opened - where it went after flipping and sliding to stay on the screen: its content's top-left (i32s, here u32 of the same bits) in its parent's pixels from the parent's content's top-left.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Placed {
+    pub kind: u8,
+    pub x: u32,
+    pub y: u32,
+}
+
+impl Placed {
+    pub const HANDLES: usize = 0;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u8(out, &mut at, self.kind)?;
+        put_u32(out, &mut at, self.x)?;
+        put_u32(out, &mut at, self.y)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &[u8]) -> Option<Self> {
+        let mut at = 0;
+        let kind = get_u8(message, &mut at)?;
+        let x = get_u32(message, &mut at)?;
+        let y = get_u32(message, &mut at)?;
+        (at == message.len()).then_some(Placed { kind, x, y })
+    }
+}
+
 /// Server to program: kind 27 (FULLSCREEN_STATE), K125, k125-lock-1 - `state` 1 the window covers the screen now (a Resize to the screen's size comes too), 0 it no longer does (and a Resize back), 2 its Fullscreen was refused.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FullscreenState {
@@ -1821,6 +1985,7 @@ pub enum Request<'a> {
     Drops(Drops),
     Buffer(Buffer),
     Fullscreen(Fullscreen),
+    Popup(Popup<'a>),
 }
 
 impl<'a> Request<'a> {
@@ -1851,6 +2016,7 @@ impl<'a> Request<'a> {
             Drops::OP => Drops::decode(message).map(Request::Drops),
             Buffer::OP => Buffer::decode(message).map(Request::Buffer),
             Fullscreen::OP => Fullscreen::decode(message).map(Request::Fullscreen),
+            Popup::OP => Popup::decode(message).map(Request::Popup),
             _ => None,
         }
     }
@@ -1978,6 +2144,10 @@ mod written_tests {
         assert_eq!(Fullscreen::decode(&out[..n]), Some(sent));
         assert_eq!(Request::decode(&out[..n]), Some(Request::Fullscreen(sent)));
         assert_eq!(Fullscreen::decode(&out[..n + 1]), None);
+        let sent = Popup { kind: 7, edge: 7, x: 0x1234_5678, y: 0x1234_5678, anchor_width: 0x1234, anchor_height: 0x1234, width: 0x1234, height: 0x1234, title: b"x" };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(Popup::decode(&out[..n]), Some(sent));
+        assert_eq!(Request::decode(&out[..n]), Some(Request::Popup(sent)));
         let sent = Open { kind: 7, width: 0x1234, height: 0x1234, title: b"x" };
         let n = sent.encode(&mut out).unwrap();
         assert_eq!(Open::decode(&out[..n]), Some(sent));
@@ -2090,6 +2260,22 @@ mod written_tests {
         let sent = SpeakAfter { kind: 7, text: b"x" };
         let n = sent.encode(&mut out).unwrap();
         assert_eq!(SpeakAfter::decode(&out[..n]), Some(sent));
+        let sent = Redraw { kind: 7 };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(Redraw::decode(&out[..n]), Some(sent));
+        assert_eq!(Redraw::decode(&out[..n + 1]), None);
+        let sent = Subpixel { kind: 7, way: 7 };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(Subpixel::decode(&out[..n]), Some(sent));
+        assert_eq!(Subpixel::decode(&out[..n + 1]), None);
+        let sent = PopupDone { kind: 7, why: 7 };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(PopupDone::decode(&out[..n]), Some(sent));
+        assert_eq!(PopupDone::decode(&out[..n + 1]), None);
+        let sent = Placed { kind: 7, x: 0x1234_5678, y: 0x1234_5678 };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(Placed::decode(&out[..n]), Some(sent));
+        assert_eq!(Placed::decode(&out[..n + 1]), None);
         let sent = FullscreenState { kind: 7, state: 7 };
         let n = sent.encode(&mut out).unwrap();
         assert_eq!(FullscreenState::decode(&out[..n]), Some(sent));

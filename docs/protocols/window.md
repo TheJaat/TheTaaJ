@@ -245,6 +245,25 @@ Program to server: cover the whole screen, panel and all (`on` 1), or not any mo
 | 0 | (what it is) | u8 = 23 |
 | 1 | on | u8 |
 
+## Popup (request 24)
+
+Program to server (k233-popup-1, K233, mail 543): a popup or dialog of this window - asked on its own channel, so only its owner can. `kind` 1 MENU (takes the keys and the pointer while open; a press outside its chain ends it), 2 TOOLTIP (takes nothing; any press ends it and goes on where it was aimed - only a menu's ending press is swallowed), 3 DIALOG (a framed window kept above this one, centred on it); `edge` 0 below the anchor (flipped above if it fits only there), 1 right of it (flipped left), a DIALOG's 0; the anchor (x and y are i32, here u32 of the same bits) in this window's pixels from its content's top-left, its sides 0 to SIZE_MAX, cut to the content (wholly outside: refused); the new window's size in this window's pixels, 1 to SIZE_MAX each; a title of at most TITLE_MAX bytes. A MENU or TOOLTIP only while this window (or the window under its menus) has the focus, at most 8 menus deep, one tool tip. The handles, as OPEN's: the new window's channel and its memory of width x height x 4 bytes; the answer, Opened or Refused, comes on the new channel. Ended with its parent.
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | (what it is) | u8 = 24 |
+| 1 | kind | u8 |
+| 2 | edge | u8 |
+| 3 | x | u32 |
+| 7 | y | u32 |
+| 11 | anchor_width | u16 |
+| 13 | anchor_height | u16 |
+| 15 | width | u16 |
+| 17 | height | u16 |
+| 19 | title | bytes |
+
+Handles, in order: channel, memory.
+
 ## Open (a reply)
 
 Program to server, on "windows": kind 1 (OPEN), a window of this size (1 to SIZE_MAX each) and title (at most TITLE_MAX bytes). The handles: the window's channel, and its memory of width x height x 4 bytes.
@@ -534,6 +553,42 @@ Server to program, to the terminal only: kind 19 (SPEAK_AFTER), the focused wind
 |---|---|---|
 | 0 | kind | u8 |
 | 1 | text | bytes |
+
+## Redraw (a reply)
+
+Server to program: kind 20 (REDRAW, K204's rest, desktop-19), draw the whole window again and send its damage - a display started again showed it from what it kept. Nothing follows.
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | kind | u8 |
+
+## Subpixel (a reply)
+
+Server to program: kind 25 (SUBPIXEL, m8-small-1, K231), draw text 0 in grey, 1 for an LCD's RGB stripes, 2 for BGR (gui::subpixel).
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | kind | u8 |
+| 1 | way | u8 |
+
+## PopupDone (a reply)
+
+Server to program, on a popup's channel: kind 28 (POPUP_DONE, k233-popup-1) - the popup ended: `why` 1 a press outside its chain, 2 its parent changed (closed, moved, resized, put away, lost the focus; the screens changed, a system screen came up), 3 another took its place. It is off the screen already; the server closes its end of the channel next.
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | kind | u8 |
+| 1 | why | u8 |
+
+## Placed (a reply)
+
+Server to program, on a menu's or tool tip's channel: kind 29 (PLACED, k233-popup-1), once after Opened - where it went after flipping and sliding to stay on the screen: its content's top-left (i32s, here u32 of the same bits) in its parent's pixels from the parent's content's top-left.
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | kind | u8 |
+| 1 | x | u32 |
+| 5 | y | u32 |
 
 ## FullscreenState (a reply)
 

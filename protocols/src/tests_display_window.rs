@@ -137,7 +137,7 @@ fn display_messages_the_shell_writes() {
 
 #[test]
 fn window_requests_are_gui_s() {
-    let cases: [(gp::Request, window::Request); 38] = [
+    let cases: [(gp::Request, window::Request); 41] = [
         (gp::Request::Damage(Rect::new(4, 5, 100, 30)), window::Request::Damage(window::Damage { x: 4, y: 5, width: 100, height: 30 })),
         (gp::Request::Damage(Rect::new(0, 2048, 2048, 0)), window::Request::Damage(window::Damage { x: 0, y: 2048, width: 2048, height: 0 })),
         (gp::Request::Title(b"counter: 3"), window::Request::Title(window::Title { title: b"counter: 3" })),
@@ -177,6 +177,19 @@ fn window_requests_are_gui_s() {
         // Full screen (K125, k125-lock-1).
         (gp::Request::Fullscreen(true), window::Request::Fullscreen(window::Fullscreen { on: 1 })),
         (gp::Request::Fullscreen(false), window::Request::Fullscreen(window::Fullscreen { on: 0 })),
+        // Popups and dialogs (k233-popup-1, K233).
+        (
+            gp::Request::Popup(gp::PopupAsk { kind: gui::popup::Kind::Menu, edge: gui::popup::Edge::Below, x: -4, y: 20, anchor_width: 100, anchor_height: 0, width: 120, height: 80, title: b"File" }),
+            window::Request::Popup(window::Popup { kind: 1, edge: 0, x: -4i32 as u32, y: 20, anchor_width: 100, anchor_height: 0, width: 120, height: 80, title: b"File" }),
+        ),
+        (
+            gp::Request::Popup(gp::PopupAsk { kind: gui::popup::Kind::Tooltip, edge: gui::popup::Edge::Right, x: 0, y: 2048, anchor_width: 2048, anchor_height: 2048, width: 1, height: 2048, title: b"" }),
+            window::Request::Popup(window::Popup { kind: 2, edge: 1, x: 0, y: 2048, anchor_width: 2048, anchor_height: 2048, width: 1, height: 2048, title: b"" }),
+        ),
+        (
+            gp::Request::Popup(gp::PopupAsk { kind: gui::popup::Kind::Dialog, edge: gui::popup::Edge::Below, x: 0, y: 0, anchor_width: 0, anchor_height: 0, width: 200, height: 100, title: b"cwindow dialog" }),
+            window::Request::Popup(window::Popup { kind: 3, edge: 0, x: 0, y: 0, anchor_width: 0, anchor_height: 0, width: 200, height: 100, title: b"cwindow dialog" }),
+        ),
     ];
     for (real, described) in cases {
         let real_bytes = generated(|out| real.encode(out));
@@ -204,12 +217,14 @@ fn window_requests_are_gui_s() {
             window::Request::Drops(m) => m.encode(out),
             window::Request::Buffer(m) => m.encode(out),
             window::Request::Fullscreen(m) => m.encode(out),
+            window::Request::Popup(m) => m.encode(out),
             window::Request::Version(m) => m.encode(out),
         });
         assert_eq!(described_bytes, real_bytes, "{real:?}");
         assert_eq!(window::Request::decode(&real_bytes), Some(described), "{real:?}");
     }
     assert_eq!((window::Copied::HANDLES, window::Resized::HANDLES, window::DragFile::HANDLES, window::Buffer::HANDLES), (1, 1, 1, 1));
+    assert_eq!(window::Popup::HANDLES, 2);
 }
 
 #[test]
@@ -275,6 +290,14 @@ fn window_events_are_gui_s() {
     // k229-compose-1: Buffer's answer, at its own number (26).
     check(gp::Event::Buffered(0), &|o| window::Buffered { kind: 26, status: 0 }.encode(o));
     check(gp::Event::Buffered(3), &|o| window::Buffered { kind: 26, status: 3 }.encode(o));
+    // The two kept out of the IDL until k233-popup-1: Redraw (20) and
+    // Subpixel (25).
+    check(gp::Event::Redraw, &|o| window::Redraw { kind: 20 }.encode(o));
+    check(gp::Event::Subpixel(gui::subpixel::Subpixel::Bgr), &|o| window::Subpixel { kind: 25, way: 2 }.encode(o));
+    // k233-popup-1: a popup's end and where it went.
+    check(gp::Event::PopupDone(gui::popup::OUTSIDE), &|o| window::PopupDone { kind: 28, why: 1 }.encode(o));
+    check(gp::Event::PopupDone(gui::popup::REPLACED), &|o| window::PopupDone { kind: 28, why: 3 }.encode(o));
+    check(gp::Event::Placed { x: -12, y: 300 }, &|o| window::Placed { kind: 29, x: -12i32 as u32, y: 300 }.encode(o));
     // And back: what the server sends reads as the described reply.
     let n = gp::Event::Wheel { x: -5, y: 300, clicks: -2 }.encode(&mut out).unwrap();
     assert_eq!(window::Wheel::decode(&out[..n]), Some(window::Wheel { kind: 8, x: -5i32 as u32, y: 300, clicks: 0xFE }));

@@ -55,6 +55,7 @@ pub mod gesture;
 pub mod glyphs;
 pub mod launcher;
 pub mod limits;
+pub mod popup;
 pub mod idle;
 pub mod ime_credit;
 pub mod protocol;

@@ -26,7 +26,7 @@ use abi::rights::{DUPLICATE, READ, TRANSFER};
 use core::cell::Cell;
 use gfx::{Format, Rect, Surface};
 use gui::frames::{Pacer, Stats};
-use gui::protocol::{Event, Open, Request};
+use gui::protocol::{Event, Open, PopupAsk, Request};
 
 use crate::{Error, Handle};
 
@@ -116,7 +116,7 @@ impl Window {
         let mut message = [0u8; 64];
         let length = request.encode(&mut message).ok_or(WindowError::Invalid)?;
         let server = crate::services().ok_or(WindowError::NoServer)?.lookup("windows").map_err(|_| WindowError::NoServer)?;
-        let result = Self::open_with(server, &message[..length], &request, OPEN_WAIT);
+        let result = Self::open_with(server, &message[..length], width, height, OPEN_WAIT);
         let _ = crate::close(server);
         result
     }
@@ -131,12 +131,26 @@ impl Window {
         let request = Open { width, height, title };
         let mut message = [0u8; 64];
         let length = request.encode(&mut message).ok_or(WindowError::Invalid)?;
-        Self::open_with(server, &message[..length], &request, wait)
+        Self::open_with(server, &message[..length], width, height, wait)
     }
 
-    fn open_with(server: Handle, message: &[u8], request: &Open, wait: u64) -> Result<Window, WindowError> {
+    /// A popup or dialog of this window (K233, k233-popup-1): asked on
+    /// this window's channel - its new window answered as `open`'s, on a
+    /// channel of its own. A menu or tool tip draws at this window's
+    /// scale; its first event after opening is `Event::Placed`.
+    pub fn popup(&self, ask: &PopupAsk) -> Result<Window, WindowError> {
+        let mut message = [0u8; 64];
+        let length = Request::Popup(*ask).encode(&mut message).ok_or(WindowError::Invalid)?;
+        let window = Self::open_with(self.channel, &message[..length], ask.width, ask.height, OPEN_WAIT)?;
+        if ask.kind != gui::popup::Kind::Dialog {
+            window.scale.set(self.scale.get());
+        }
+        Ok(window)
+    }
+
+    fn open_with(server: Handle, message: &[u8], width: u32, height: u32, wait: u64) -> Result<Window, WindowError> {
         // The pixels: whole pages, mapped here to draw in.
-        let size = request.bytes().next_multiple_of(crate::page_size());
+        let size = (u64::from(width) * u64::from(height) * 4).next_multiple_of(crate::page_size());
         let memory = crate::memory_create(size)?;
         let pixels = match crate::memory_map(memory, true) {
             Ok(pixels) => pixels.cast::<u32>(),
@@ -147,7 +161,7 @@ impl Window {
         };
         // From here on, a failure must undo the mapping and the memory:
         // `Window`'s Drop does, so build one now with what there is.
-        let mut window = Window { channel: 0, memory, pixels, width: request.width, height: request.height, id: 0, format: Format::XRGB8888, paste: Cell::new(None), resized: Cell::new(None), chosen: Cell::new(None), pacer: Cell::new(Pacer::new()), scale: Cell::new(1), dropped: Cell::new(None) };
+        let mut window = Window { channel: 0, memory, pixels, width, height, id: 0, format: Format::XRGB8888, paste: Cell::new(None), resized: Cell::new(None), chosen: Cell::new(None), pacer: Cell::new(Pacer::new()), scale: Cell::new(1), dropped: Cell::new(None) };
         let (ours, theirs) = crate::channel_create()?;
         window.channel = ours;
         // The server gets a copy it can only read.

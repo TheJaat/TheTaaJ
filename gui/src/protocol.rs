@@ -361,6 +361,9 @@ const SUBPIXEL: u8 = 25;
 // MaK-WSL's, 25 TheJat-WSL's SUBPIXEL): it had taken 23 too.
 const BUFFERED: u8 = 26;
 const FULLSCREEN_STATE: u8 = 27;
+// k233-popup-1 (K233, mail 543).
+const POPUP_DONE: u8 = 28;
+const PLACED: u8 = 29;
 
 /// `Event::Fullscreen`'s values (k125-lock-1).
 pub const FULL_OFF: u8 = 0;
@@ -524,6 +527,21 @@ pub enum Event<'a> {
     /// was refused (`FULL_REFUSED`) - k125-lock-1. It is asked to resize
     /// (`Resize`) as well, to the screen's size or back.
     Fullscreen(u8),
+    /// The popup ended (k233-popup-1, K233): `popup::OUTSIDE` a press
+    /// outside its chain, `PARENT` its parent changed, `REPLACED` another
+    /// took its place. It is off the screen already and takes no input;
+    /// the server closes its end of the channel next. Window event 28.
+    PopupDone(u8),
+    /// Where a menu or tool tip went (k233-popup-1): its content's
+    /// top-left, in its parent's pixels from the parent's content's
+    /// top-left - after flipping and sliding to stay on the screen. Sent
+    /// once, after `Opened`. Window event 29.
+    Placed { x: i32, y: i32 },
+}
+
+/// `Event::PopupDone`'s reasons, 1 to 3.
+fn popup_why(why: u8) -> bool {
+    (crate::popup::OUTSIDE..=crate::popup::REPLACED).contains(&why)
 }
 
 impl<'a> Event<'a> {
@@ -637,6 +655,18 @@ impl<'a> Event<'a> {
                 writer.byte(BUFFERED)?;
                 writer.byte(status)?;
             }
+            Event::PopupDone(why) => {
+                if !popup_why(why) {
+                    return None;
+                }
+                writer.byte(POPUP_DONE)?;
+                writer.byte(why)?;
+            }
+            Event::Placed { x, y } => {
+                writer.byte(PLACED)?;
+                writer.bytes(&x.to_le_bytes())?;
+                writer.bytes(&y.to_le_bytes())?;
+            }
             Event::Shown { serial, outcome, time, refresh } => {
                 writer.byte(SHOWN)?;
                 writer.bytes(&serial.to_le_bytes())?;
@@ -713,6 +743,8 @@ impl<'a> Event<'a> {
                 refresh: u32::from_le_bytes(rest[13..17].try_into().ok()?),
             }),
             (FULLSCREEN_STATE, 1) if rest[0] <= FULL_REFUSED => Some(Event::Fullscreen(rest[0])),
+            (POPUP_DONE, 1) if popup_why(rest[0]) => Some(Event::PopupDone(rest[0])),
+            (PLACED, 8) => Some(Event::Placed { x: i32::from_le_bytes(rest[0..4].try_into().ok()?), y: i32::from_le_bytes(rest[4..8].try_into().ok()?) }),
             (CHOSEN, 1..) => {
                 // The same checks as the chooser's own message's: a name,
                 // plain, only with a pick.
@@ -765,6 +797,8 @@ fn scale_valid(scale: u8) -> bool {
     (1..=crate::screen::MAX as u8).contains(&scale)
 }
 const FULLSCREEN: u8 = 23;
+// k233-popup-1 (K233, mail 543).
+const POPUP: u8 = 24;
 
 /// The most text one `Request::Say` carries (K127's screen reader): a
 /// line or two - what is said is the latest, and a long text would only
@@ -897,6 +931,42 @@ pub enum Request<'a> {
     /// `Event::Fullscreen(FULL_REFUSED)` - the user's Super+F is the
     /// other way. Leaving is always allowed. Window request 23.
     Fullscreen(bool),
+    /// A popup or dialog of this window (k233-popup-1, K233): asked on the
+    /// parent's own channel, so only its owner can. Two handles come with
+    /// it, as with OPEN: the new window's channel and its memory; the
+    /// answer, `Event::Opened` or `Refused`, comes on the new channel.
+    /// Window request 24.
+    Popup(PopupAsk<'a>),
+}
+
+/// What `Request::Popup` asks (k233-popup-1): what kind
+/// (`popup::Kind`), which side of the anchor (`popup::Edge`; a dialog's
+/// 0), the anchor in the parent's pixels from its content's top-left
+/// (its sides 0 to SIZE_MAX), the new window's size in the parent's
+/// pixels (1 to SIZE_MAX each) and its title (at most TITLE_MAX).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct PopupAsk<'a> {
+    pub kind: crate::popup::Kind,
+    pub edge: crate::popup::Edge,
+    pub x: i32,
+    pub y: i32,
+    pub anchor_width: u32,
+    pub anchor_height: u32,
+    pub width: u32,
+    pub height: u32,
+    pub title: &'a [u8],
+}
+
+impl PopupAsk<'_> {
+    fn valid(&self) -> bool {
+        let dialog_edge = self.kind != crate::popup::Kind::Dialog || self.edge == crate::popup::Edge::Below;
+        dialog_edge && self.anchor_width <= SIZE_MAX && self.anchor_height <= SIZE_MAX && valid_size(self.width, self.height) && self.title.len() <= TITLE_MAX
+    }
+
+    /// The bytes the new window's memory must hold at least.
+    pub fn bytes(&self) -> u64 {
+        u64::from(self.width) * u64::from(self.height) * 4
+    }
 }
 
 /// A `Request::Choose` the display passes on: a title of at most
@@ -1046,6 +1116,20 @@ impl<'a> Request<'a> {
                 writer.byte(DROPS)?;
                 writer.byte(u8::from(on))?;
             }
+            Request::Popup(ask) => {
+                if !ask.valid() {
+                    return None;
+                }
+                writer.byte(POPUP)?;
+                writer.byte(ask.kind.byte())?;
+                writer.byte(ask.edge.byte())?;
+                writer.bytes(&ask.x.to_le_bytes())?;
+                writer.bytes(&ask.y.to_le_bytes())?;
+                for side in [ask.anchor_width, ask.anchor_height, ask.width, ask.height] {
+                    writer.bytes(&(side as u16).to_le_bytes())?;
+                }
+                writer.bytes(ask.title)?;
+            }
         }
         Some(writer.length)
     }
@@ -1101,6 +1185,21 @@ impl<'a> Request<'a> {
             }
             (DROPS, 1) if rest[0] <= 1 => Some(Request::Drops(rest[0] == 1)),
             (FULLSCREEN, 1) if rest[0] <= 1 => Some(Request::Fullscreen(rest[0] == 1)),
+            (POPUP, 18..) => {
+                let side = |at: usize| u32::from(u16::from_le_bytes([rest[at], rest[at + 1]]));
+                let ask = PopupAsk {
+                    kind: crate::popup::Kind::from_byte(rest[0])?,
+                    edge: crate::popup::Edge::from_byte(rest[1])?,
+                    x: i32::from_le_bytes(rest[2..6].try_into().ok()?),
+                    y: i32::from_le_bytes(rest[6..10].try_into().ok()?),
+                    anchor_width: side(10),
+                    anchor_height: side(12),
+                    width: side(14),
+                    height: side(16),
+                    title: &rest[18..],
+                };
+                ask.valid().then_some(Request::Popup(ask))
+            }
             _ => None,
         }
     }
@@ -1489,5 +1588,57 @@ mod tests {
         // Not an OPEN either.
         assert_eq!(Open::decode(&out[..n]), None);
         assert_eq!(Request::decode(&[ATTENTION, 0]), None, "Attention has nothing after it");
+    }
+
+    #[test]
+    fn popups_go_there_and_back_and_out_of_range_ones_do_not() {
+        use crate::popup::{Edge, Kind};
+        let menu = PopupAsk { kind: Kind::Menu, edge: Edge::Below, x: -4, y: 20, anchor_width: 100, anchor_height: 0, width: 120, height: 80, title: b"File" };
+        let mut out = [0u8; 64];
+        let n = Request::Popup(menu).encode(&mut out).unwrap();
+        assert_eq!(&out[..n], b"\x18\x01\x00\xfc\xff\xff\xff\x14\x00\x00\x00\x64\x00\x00\x00\x78\x00\x50\x00File");
+        assert_eq!(Request::decode(&out[..n]), Some(Request::Popup(menu)));
+        assert_eq!(menu.bytes(), 120 * 80 * 4);
+        let tip = PopupAsk { kind: Kind::Tooltip, edge: Edge::Right, title: b"", anchor_width: SIZE_MAX, ..menu };
+        let dialog = PopupAsk { kind: Kind::Dialog, width: SIZE_MAX, height: 1, title: &[b'x'; TITLE_MAX], ..menu };
+        for ask in [tip, dialog] {
+            let n = Request::Popup(ask).encode(&mut out).unwrap();
+            assert_eq!(Request::decode(&out[..n]), Some(Request::Popup(ask)));
+        }
+        // Out of range: refused to write and to read.
+        for bad in [
+            PopupAsk { width: 0, ..menu },
+            PopupAsk { height: SIZE_MAX + 1, ..menu },
+            PopupAsk { anchor_height: SIZE_MAX + 1, ..menu },
+            PopupAsk { title: &[b'x'; TITLE_MAX + 1], ..menu },
+            PopupAsk { kind: Kind::Dialog, edge: Edge::Right, ..menu },
+        ] {
+            assert_eq!(Request::Popup(bad).encode(&mut out), None, "{bad:?}");
+        }
+        let n = Request::Popup(menu).encode(&mut out).unwrap();
+        let mut bytes = out[..n].to_vec();
+        bytes[1] = 4; // no such kind
+        assert_eq!(Request::decode(&bytes), None);
+        bytes[1] = 1;
+        bytes[2] = 2; // no such edge
+        assert_eq!(Request::decode(&bytes), None);
+        bytes[2] = 0;
+        bytes[15] = 0; // width 0
+        bytes[16] = 0;
+        assert_eq!(Request::decode(&bytes), None);
+        assert_eq!(Request::decode(&out[..18]), None, "cut short");
+        assert_eq!(Request::decode(&[POPUP, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 1, 0]), Some(Request::Popup(PopupAsk { kind: Kind::Dialog, edge: Edge::Below, x: 0, y: 0, anchor_width: 0, anchor_height: 0, width: 1, height: 1, title: b"" })));
+        // The events: why it ended (1 to 3), where it went.
+        for event in [Event::PopupDone(crate::popup::OUTSIDE), Event::PopupDone(crate::popup::PARENT), Event::PopupDone(crate::popup::REPLACED), Event::Placed { x: -12, y: 300 }] {
+            let n = event.encode(&mut out).unwrap();
+            assert_eq!(Event::decode(&out[..n]), Some(event));
+        }
+        assert_eq!(Event::PopupDone(0).encode(&mut out), None);
+        assert_eq!(Event::PopupDone(4).encode(&mut out), None);
+        assert_eq!(Event::decode(&[POPUP_DONE, 4]), None);
+        assert_eq!(Event::decode(&[POPUP_DONE]), None);
+        assert_eq!(Event::decode(&[PLACED, 0, 0, 0, 0, 0, 0, 0]), None);
+        let n = Event::Placed { x: -1, y: 2 }.encode(&mut out).unwrap();
+        assert_eq!(&out[..n], &[29, 0xff, 0xff, 0xff, 0xff, 2, 0, 0, 0]);
     }
 }

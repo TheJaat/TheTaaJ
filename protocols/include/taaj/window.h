@@ -30,6 +30,7 @@
 #define WINDOW_OP_DROPS 21
 #define WINDOW_OP_BUFFER 22
 #define WINDOW_OP_FULLSCREEN 23
+#define WINDOW_OP_POPUP 24
 
 /* The client's version of the protocol; the service answers with its own (a reply of a byte, 0, and its version as a u16), or closes the answer if it serves none older. Handles: answer. Its length, or 0 if it does not fit. */
 static inline size_t window_version_encode(unsigned char *out, size_t room, uint16_t version)
@@ -309,6 +310,33 @@ static inline size_t window_fullscreen_encode(unsigned char *out, size_t room, u
     if (!taaj_put_u8(out, room, &at, 23))
         return 0;
     if (!taaj_put_u8(out, room, &at, on))
+        return 0;
+    return at;
+}
+
+/* Program to server (k233-popup-1, K233, mail 543): a popup or dialog of this window - asked on its own channel, so only its owner can. `kind` 1 MENU (takes the keys and the pointer while open; a press outside its chain ends it), 2 TOOLTIP (takes nothing; any press ends it and goes on where it was aimed - only a menu's ending press is swallowed), 3 DIALOG (a framed window kept above this one, centred on it); `edge` 0 below the anchor (flipped above if it fits only there), 1 right of it (flipped left), a DIALOG's 0; the anchor (x and y are i32, here u32 of the same bits) in this window's pixels from its content's top-left, its sides 0 to SIZE_MAX, cut to the content (wholly outside: refused); the new window's size in this window's pixels, 1 to SIZE_MAX each; a title of at most TITLE_MAX bytes. A MENU or TOOLTIP only while this window (or the window under its menus) has the focus, at most 8 menus deep, one tool tip. The handles, as OPEN's: the new window's channel and its memory of width x height x 4 bytes; the answer, Opened or Refused, comes on the new channel. Ended with its parent. Handles: channel, memory. Its length, or 0 if it does not fit. */
+static inline size_t window_popup_encode(unsigned char *out, size_t room, uint8_t kind, uint8_t edge, uint32_t x, uint32_t y, uint16_t anchor_width, uint16_t anchor_height, uint16_t width, uint16_t height, const void *title, size_t title_length)
+{
+    size_t at = 0;
+    if (!taaj_put_u8(out, room, &at, 24))
+        return 0;
+    if (!taaj_put_u8(out, room, &at, kind))
+        return 0;
+    if (!taaj_put_u8(out, room, &at, edge))
+        return 0;
+    if (!taaj_put_u32(out, room, &at, x))
+        return 0;
+    if (!taaj_put_u32(out, room, &at, y))
+        return 0;
+    if (!taaj_put_u16(out, room, &at, anchor_width))
+        return 0;
+    if (!taaj_put_u16(out, room, &at, anchor_height))
+        return 0;
+    if (!taaj_put_u16(out, room, &at, width))
+        return 0;
+    if (!taaj_put_u16(out, room, &at, height))
+        return 0;
+    if (!taaj_put_bytes(out, room, &at, title, title_length))
         return 0;
     return at;
 }
@@ -655,6 +683,50 @@ static inline size_t window_speak_after_encode(unsigned char *out, size_t room, 
     if (!taaj_put_u8(out, room, &at, kind))
         return 0;
     if (!taaj_put_bytes(out, room, &at, text, text_length))
+        return 0;
+    return at;
+}
+
+/* Server to program: kind 20 (REDRAW, K204's rest, desktop-19), draw the whole window again and send its damage - a display started again showed it from what it kept. Nothing follows. Handles: none. Its length, or 0 if it does not fit. */
+static inline size_t window_redraw_encode(unsigned char *out, size_t room, uint8_t kind)
+{
+    size_t at = 0;
+    if (!taaj_put_u8(out, room, &at, kind))
+        return 0;
+    return at;
+}
+
+/* Server to program: kind 25 (SUBPIXEL, m8-small-1, K231), draw text 0 in grey, 1 for an LCD's RGB stripes, 2 for BGR (gui::subpixel). Handles: none. Its length, or 0 if it does not fit. */
+static inline size_t window_subpixel_encode(unsigned char *out, size_t room, uint8_t kind, uint8_t way)
+{
+    size_t at = 0;
+    if (!taaj_put_u8(out, room, &at, kind))
+        return 0;
+    if (!taaj_put_u8(out, room, &at, way))
+        return 0;
+    return at;
+}
+
+/* Server to program, on a popup's channel: kind 28 (POPUP_DONE, k233-popup-1) - the popup ended: `why` 1 a press outside its chain, 2 its parent changed (closed, moved, resized, put away, lost the focus; the screens changed, a system screen came up), 3 another took its place. It is off the screen already; the server closes its end of the channel next. Handles: none. Its length, or 0 if it does not fit. */
+static inline size_t window_popup_done_encode(unsigned char *out, size_t room, uint8_t kind, uint8_t why)
+{
+    size_t at = 0;
+    if (!taaj_put_u8(out, room, &at, kind))
+        return 0;
+    if (!taaj_put_u8(out, room, &at, why))
+        return 0;
+    return at;
+}
+
+/* Server to program, on a menu's or tool tip's channel: kind 29 (PLACED, k233-popup-1), once after Opened - where it went after flipping and sliding to stay on the screen: its content's top-left (i32s, here u32 of the same bits) in its parent's pixels from the parent's content's top-left. Handles: none. Its length, or 0 if it does not fit. */
+static inline size_t window_placed_encode(unsigned char *out, size_t room, uint8_t kind, uint32_t x, uint32_t y)
+{
+    size_t at = 0;
+    if (!taaj_put_u8(out, room, &at, kind))
+        return 0;
+    if (!taaj_put_u32(out, room, &at, x))
+        return 0;
+    if (!taaj_put_u32(out, room, &at, y))
         return 0;
     return at;
 }

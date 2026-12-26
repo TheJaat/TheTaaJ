@@ -904,3 +904,8 @@ power 2 Thermal 15 &answer
 power 2 ThermalZones reply zones:bytes
 power 2 Savings 16 &answer
 power 2 SavingsLines reply lines:bytes
+window 1 Popup 24 kind:u8 edge:u8 x:u32 y:u32 anchor_width:u16 anchor_height:u16 width:u16 height:u16 title:bytes &channel &memory
+window 1 Redraw reply kind:u8
+window 1 Subpixel reply kind:u8 way:u8
+window 1 PopupDone reply kind:u8 why:u8
+window 1 Placed reply kind:u8 x:u32 y:u32

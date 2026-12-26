@@ -42,6 +42,7 @@ const SIZED: u8 = 8;
 const SHORTCUT: u8 = 9;
 const MOTION: u8 = 10;
 const MENU_ENTRIES: u8 = 11;
+const TRANSIENT: u8 = 12;
 
 const HELLO: u8 = 1;
 const PLACE: u8 = 2;
@@ -104,6 +105,10 @@ pub enum Report {
     /// package put in use since adds one. Only the count changes - the
     /// windows stay as they are, which a `Reset` would throw away.
     MenuEntries { count: u8 },
+    /// A window is a dialog of another (K233, k233-popup-1): kept just
+    /// above it, put away and carried to other desks with it - told after
+    /// its `Opened`, and to a new manager after the `Existing` of both.
+    Transient { id: Id, parent: Id },
 }
 
 /// The keys the server keeps for the system (K127), and what they ask.
@@ -248,6 +253,16 @@ impl Manager {
             // The program's to do (it panics); nothing to decide.
             Report::Crash => {}
             Report::Motion { id, on } => self.desktop.set_motion(id, on),
+            Report::Transient { id, parent } => {
+                // Just opened, on top: its parent comes up under it, as on
+                // the server's copy. Told to a new manager (after
+                // `Existing`) the family is together already and nothing
+                // moves.
+                let on_top = self.desktop.stack().last().is_some_and(|window| window.id == id);
+                if self.desktop.set_parent(id, parent) && on_top {
+                    self.desktop.bring_to_top(id);
+                }
+            }
             // The rows a click or a digit can choose (K275). None left
             // with the menu open: closed, as the server's copy then is.
             Report::MenuEntries { count } => {
@@ -660,6 +675,7 @@ impl Report {
             Report::Crash => writer.byte(CRASH),
             Report::Motion { id, on } => writer.byte(MOTION).u32(id).byte(u8::from(on)),
             Report::MenuEntries { count } => writer.byte(MENU_ENTRIES).byte(count),
+            Report::Transient { id, parent } => writer.byte(TRANSIENT).u32(id).u32(parent),
         };
         writer.length
     }
@@ -715,6 +731,7 @@ impl Report {
                 _ => return None,
             },
             MENU_ENTRIES => Report::MenuEntries { count: reader.byte()? },
+            TRANSIENT => Report::Transient { id: reader.u32()?, parent: reader.u32()? },
             _ => return None,
         };
         reader.end(report)
@@ -836,9 +853,53 @@ mod tests {
             Report::MenuEntries { count: 0 },
             Report::MenuEntries { count: 9 },
             Report::MenuEntries { count: 255 },
+            Report::Transient { id: 9, parent: 0xFFFF_FFFF },
         ] {
             assert_eq!(report_again(report), Some(report));
         }
+    }
+
+    /// k233-popup-1: a dialog told the manager - its copy keeps it above
+    /// its parent when a click raises the parent, as the server's does.
+    #[test]
+    fn a_dialog_told_the_manager_comes_forward_with_its_parent() {
+        let mut manager = screen();
+        manager.report(Report::Opened { id: 2, width: 240, height: 110, closable: true, at: Some((300, 300)) });
+        manager.report(Report::Opened { id: 4, width: 100, height: 100, closable: true, at: Some((600, 500)) });
+        // Counter's dialog, opened while another window is over counter:
+        // counter comes up under it.
+        manager.report(Report::Opened { id: 3, width: 100, height: 50, closable: true, at: Some((350, 330)) });
+        manager.report(Report::Transient { id: 3, parent: 2 });
+        assert_eq!(manager.desktop().window(3).unwrap().parent, Some(2));
+        assert_eq!(manager.desktop().stack().map(|w| w.id).collect::<Vec<_>>(), [4, 2, 3]);
+        // Told again (a new manager's Existing, then this): nothing moves.
+        manager.report(Report::Transient { id: 3, parent: 2 });
+        assert_eq!(manager.desktop().stack().map(|w| w.id).collect::<Vec<_>>(), [4, 2, 3]);
+        manager.report(Report::Shortcut(Shortcut::Cycle));
+        let before: Vec<Id> = manager.desktop().stack().map(|w| w.id).collect();
+        manager.report(Report::Transient { id: 3, parent: 2 });
+        assert_eq!(manager.desktop().stack().map(|w| w.id).collect::<Vec<_>>(), before);
+        manager.desktop.bring_to_top(4);
+        // A press on counter's content, clear of the dialog: counter and
+        // its dialog over it.
+        let mut server = Desktop::new(1024, 768);
+        for (id, w, h, at) in [(2, 240, 110, (300, 300)), (3, 100, 50, (350, 330)), (4, 100, 100, (600, 500))] {
+            server.open_as(id, b"", w, h, true, Some(at)).unwrap();
+        }
+        server.set_parent(3, 2);
+        server.bring_to_top(4);
+        let decisions = manager.report(Report::Pointer { x: 310, y: 400, buttons: 1 });
+        // What ended on top is raised: the dialog - which on the server's
+        // copy brings its parent up under it, the same order.
+        assert!(decisions.contains(&Decision::Raise { id: 3 }), "{decisions:?}");
+        server.bring_to_top(3);
+        let order: Vec<Id> = manager.desktop().stack().map(|w| w.id).collect();
+        assert_eq!(order, [4, 2, 3]);
+        assert_eq!(server.stack().map(|w| w.id).collect::<Vec<_>>(), order);
+        // Read whole or not at all.
+        let mut out = [0u8; MESSAGE_MAX];
+        let n = Report::Transient { id: 3, parent: 2 }.encode(&mut out);
+        assert_eq!(Report::decode(&out[..n - 1]), None);
     }
 
     #[test]

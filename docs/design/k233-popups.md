@@ -37,7 +37,7 @@ request Popup 24
     y: u32             # its top, likewise
     anchor_width: u16  # 0 to SIZE_MAX
     anchor_height: u16 # 0 to SIZE_MAX
-    width: u16         # the new window's content, 1 to SIZE_MAX, in the parent's pixels (its scale)
+    width: u16         # the new window's content, 1 to SIZE_MAX: for a menu or tool tip in the parent's pixels (its scale); for a dialog in desktop pixels, as OPEN's (a dialog has its own scale)
     height: u16
     title: bytes       # at most TITLE_MAX: a dialog's title bar; for a popup, the log and the screen reader
     handle channel     # the new window's channel, as OPEN's
@@ -103,7 +103,7 @@ In desktop pixels, after the parent's scale is taken off. The anchor is first **
 ### TOOLTIP
 
 - Opened only while its root has the focus (Qt shows tool tips for the active window only, by default); at most **one** per root - a new one replaces the old (why 3). Its parent may be a window, a dialog or a MENU.
-- Takes no input: the pointer over a tool tip is over whatever is under it; it never gets keys. Any press anywhere ends it (why 1).
+- Takes no input: the pointer over a tool tip is over whatever is under it; it never gets keys. Any press anywhere ends it (why 1), and - unlike a menu's - that press is **not swallowed**: it goes on to what it was aimed at (MaK 623).
 
 ### Ending (why 2: its parent changed)
 

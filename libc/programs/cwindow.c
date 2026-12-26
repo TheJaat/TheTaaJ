@@ -5,10 +5,18 @@
    blank pixels when the display asks (and refused when it has not) and
    drawn again; closed. And (qt-1) taaj_window_fd: poll() says when an
    event is there, before g; the descriptor closed with the window. For cwindow-test.sh, which presses g, resizes
-   the window by keys (Alt+F8) and presses q, checking the screen:
+   the window by keys (Alt+F8) and presses p, checking the screen:
      440x240: magenta 200x100 at (10, 10), green 200x100 at (220, 10),
               the rest white;
      resized: all blue, at the size the display asked for.
+   Then (k233-popup-1, K233) popups: p opens a tool tip (yellow 80x24),
+   a menu (cyan 120x80) and its submenu (orange 100x60) - the screen
+   taken; k goes to the submenu; a click on the menu's item chooses it
+   with the mouse (the menu closed, its submenu and the tool tip ended by
+   the display); m opens the menu again, Down and Enter choose with the
+   keys; m again, and a click outside ends it; d opens a dialog centred
+   on the window, and a menu of the dialog; q closes the window - the
+   dialog and its menu end with it.
    Each step says so ("[cwindow] ..."); the last line counts the checks. */
 
 #include <errno.h>
@@ -136,6 +144,166 @@ static int until_key(char want) {
     }
 }
 
+/* The popups (k233-popup-1): the windows open, by name. */
+enum { MAIN, TIP, MENU, SUB, DIALOG, DMENU, WINDOWS };
+static const char *const names[WINDOWS] = {"window", "tip", "menu", "sub", "dialog", "dmenu"};
+static taaj_window *open_windows[WINDOWS];
+static uint8_t menu_buttons;
+static int menu_row;
+static int quitting;
+
+/* Fills all of popup `which` with one colour and damages it. */
+static void paint(int which, unsigned r, unsigned g, unsigned b) {
+    uint32_t width, height;
+    size_t stride;
+    uint32_t *pixels = taaj_window_pixels(open_windows[which], &width, &height, &stride);
+    if (pixels == NULL)
+        return;
+    for (uint32_t row = 0; row < height; row++)
+        for (uint32_t column = 0; column < width; column++)
+            pixels[row * stride + column] = colour(r, g, b);
+    taaj_window_damage(open_windows[which], 0, 0, width, height);
+}
+
+/* Opens popup `which` of window `parent`; says it, and where it went
+   (its PLACED, the first event a menu or tool tip is sent). */
+static void open_popup(int which, int parent, int kind, int edge, int32_t x, int32_t y, uint32_t aw, uint32_t ah,
+                       uint32_t width, uint32_t height, unsigned r, unsigned g, unsigned b) {
+    open_windows[which] = taaj_window_popup(open_windows[parent], kind, edge, x, y, aw, ah, width, height, names[which]);
+    if (open_windows[which] == NULL) {
+        char why[65];
+        taaj_window_refused(why, sizeof why);
+        printf("[cwindow] FAILED: no %s (errno %d, \"%s\")\n", names[which], errno, why);
+        failed++;
+        return;
+    }
+    printf("[cwindow] %s open\n", names[which]);
+    paint(which, r, g, b);
+    if (kind == TAAJ_POPUP_DIALOG)
+        return;
+    struct taaj_window_event e;
+    int placed = taaj_window_wait(open_windows[which], 3000) == 1 && taaj_window_event(open_windows[which], &e) == 0 &&
+                 e.kind == TAAJ_WINDOW_PLACED;
+    CHECK(placed, "a popup is told where it went first");
+    if (placed)
+        printf("[cwindow] %s placed at %d,%d\n", names[which], e.u.pointer.x, e.u.pointer.y);
+}
+
+static void close_popup(int which) {
+    taaj_window_close(open_windows[which]);
+    open_windows[which] = NULL;
+}
+
+/* One event of window `which`. */
+static void popup_event(int which, const struct taaj_window_event *e) {
+    const char *name = names[which];
+    switch (e->kind) {
+    case TAAJ_WINDOW_KEY: {
+        const uint8_t *key = e->u.key.bytes;
+        uint32_t length = e->u.key.length;
+        if (length == 1 && key[0] >= ' ')
+            printf("[cwindow] key %c in %s\n", key[0], name);
+        else
+            printf("[cwindow] key of %u bytes in %s\n", length, name);
+        if (which == MENU && length == 3 && memcmp(key, "\x1b[B", 3) == 0) {
+            menu_row++;
+        } else if (which == MENU && length == 1 && (key[0] == '\r' || key[0] == '\n')) {
+            printf("[cwindow] chose item %d with the keys\n", menu_row);
+            close_popup(MENU);
+        } else if (which == MAIN && length == 1 && key[0] == 'm' && open_windows[MENU] == NULL) {
+            menu_row = 0;
+            open_popup(MENU, MAIN, TAAJ_POPUP_MENU, TAAJ_POPUP_BELOW, 20, 10, 100, 20, 120, 80, 0, 255, 255);
+        } else if (which == MAIN && length == 1 && key[0] == 'd' && open_windows[DIALOG] == NULL) {
+            open_popup(DIALOG, MAIN, TAAJ_POPUP_DIALOG, TAAJ_POPUP_BELOW, 0, 0, 0, 0, 200, 100, 0, 128, 0);
+            open_popup(DMENU, DIALOG, TAAJ_POPUP_MENU, TAAJ_POPUP_BELOW, 10, 10, 50, 20, 100, 50, 255, 255, 255);
+        } else if (length == 1 && key[0] == 'q') {
+            close_popup(MAIN);
+            quitting = 1;
+            printf("[cwindow] closed\n");
+        }
+        break;
+    }
+    case TAAJ_WINDOW_POINTER:
+        printf("[cwindow] pointer %d,%d buttons %u in %s\n", e->u.pointer.x, e->u.pointer.y, e->u.pointer.buttons, name);
+        if (which == MENU) {
+            if (menu_buttons != 0 && e->u.pointer.buttons == 0) {
+                printf("[cwindow] chose item at %d,%d with the mouse\n", e->u.pointer.x, e->u.pointer.y);
+                close_popup(MENU);
+            }
+            menu_buttons = e->u.pointer.buttons;
+        }
+        break;
+    case TAAJ_WINDOW_POPUP_DONE:
+        printf("[cwindow] popup %s done %d\n", name, e->u.on);
+        CHECK(e->u.on >= TAAJ_POPUP_OUTSIDE && e->u.on <= TAAJ_POPUP_REPLACED, "a popup's end says why");
+        close_popup(which);
+        break;
+    case TAAJ_WINDOW_PLACED:
+        printf("[cwindow] FAILED: %s placed again\n", name);
+        failed++;
+        break;
+    default:
+        break;
+    }
+}
+
+/* Every window's events until the q's work is seen through: the window
+   closed, the dialog's channel closed by the display and its menu ended. */
+static void popups(void) {
+    char why[65];
+    errno = 0;
+    CHECK(taaj_window_popup(NULL, TAAJ_POPUP_MENU, 0, 0, 0, 1, 1, 10, 10, "x") == NULL && errno == EINVAL, "a NULL parent is refused");
+    errno = 0;
+    CHECK(taaj_window_popup(window, 4, 0, 0, 0, 1, 1, 10, 10, "x") == NULL && errno == EINVAL, "an unknown kind is refused");
+    errno = 0;
+    CHECK(taaj_window_popup(window, TAAJ_POPUP_MENU, 2, 0, 0, 1, 1, 10, 10, "x") == NULL && errno == EINVAL, "an unknown edge is refused");
+    errno = 0;
+    CHECK(taaj_window_popup(window, TAAJ_POPUP_MENU, 0, 0, 0, 1, 1, 0, 10, "x") == NULL && errno == EINVAL, "a side of 0 is refused");
+    errno = 0;
+    CHECK(taaj_window_popup(window, TAAJ_POPUP_DIALOG, TAAJ_POPUP_RIGHT, 0, 0, 0, 0, 10, 10, "x") == NULL && errno == EINVAL, "a dialog with an edge is refused");
+    errno = 0;
+    CHECK(taaj_window_popup(window, TAAJ_POPUP_MENU, 0, 5000, 10, 1, 1, 10, 10, "x") == NULL && errno == EACCES, "an anchor outside the window is refused");
+    taaj_window_refused(why, sizeof why);
+    printf("[cwindow] refused: %s\n", why);
+    errno = 0;
+    CHECK(taaj_window_popup(window, TAAJ_POPUP_MENU, 0, 10, 10, 1, 1, 2000, 10, "x") == NULL && errno == EACCES, "a popup bigger than the screen is refused");
+
+    open_windows[MAIN] = window;
+    open_popup(TIP, MAIN, TAAJ_POPUP_TOOLTIP, TAAJ_POPUP_BELOW, 300, 10, 20, 20, 80, 24, 255, 255, 0);
+    open_popup(MENU, MAIN, TAAJ_POPUP_MENU, TAAJ_POPUP_BELOW, 20, 10, 100, 20, 120, 80, 0, 255, 255);
+    open_popup(SUB, MENU, TAAJ_POPUP_MENU, TAAJ_POPUP_RIGHT, 0, 20, 120, 20, 100, 60, 255, 128, 0);
+    printf("[cwindow] popups open\n");
+    int dialog_ended = 0, idle = 0;
+    while (!(quitting && open_windows[DMENU] == NULL && dialog_ended) && idle < 6000) {
+        int any = 0;
+        for (int which = 0; which < WINDOWS; which++) {
+            struct taaj_window_event e;
+            int ready = open_windows[which] == NULL ? 0 : taaj_window_wait(open_windows[which], 0);
+            if (ready == 0)
+                continue;
+            any = 1;
+            /* Its channel closed by the display: an error now or at the
+               next event. */
+            if (ready != 1 || taaj_window_event(open_windows[which], &e) != 0) {
+                printf("[cwindow] %s ended (errno %d)\n", names[which], errno);
+                if (which == DIALOG)
+                    dialog_ended = quitting;
+                close_popup(which);
+                continue;
+            }
+            popup_event(which, &e);
+        }
+        if (!any) {
+            struct timespec pause = {0, 10000000};
+            nanosleep(&pause, NULL);
+            idle += quitting;
+        }
+    }
+    CHECK(dialog_ended, "the dialog ended with its parent");
+    CHECK(open_windows[DMENU] == NULL, "the dialog's menu ended with it");
+    window = NULL;
+}
+
 int main(void) {
     char words[8];
     uint32_t width, height;
@@ -247,14 +415,13 @@ int main(void) {
         said(&e);
     }
 
-    if (until_key('q') != 0) {
-        printf("[cwindow] FAILED: the window went before q\n");
+    if (until_key('p') != 0) {
+        printf("[cwindow] FAILED: the window went before p\n");
         return 1;
     }
-    taaj_window_close(window);
+    popups();
     errno = 0;
     CHECK(fcntl(fd, F_GETFD) == -1 && errno == EBADF, "the window's descriptor closed with it");
-    printf("[cwindow] closed\n");
     printf("[cwindow] %d checks, %d failed\n", checks, failed);
     return failed != 0;
 }

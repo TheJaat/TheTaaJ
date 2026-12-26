@@ -306,6 +306,10 @@ pub struct Window {
     /// the title bar and border stay solid, so that whose window it is
     /// is always plain.
     pub opacity: u8,
+    /// The window it is a dialog of (K233, k233-popup-1): kept just above
+    /// it, put away and carried to another desk with it, and given no
+    /// task bar button of its own.
+    pub parent: Option<Id>,
     title: [u8; TITLE_MAX],
     title_length: usize,
 }
@@ -841,6 +845,19 @@ impl Desktop {
         opened.map(|(_, response)| response)
     }
 
+    /// A number for a window this desktop does not hold (k233-popup-1: a
+    /// popup, which the display keeps apart) - from the same count as its
+    /// windows', so that no window ever gets it too.
+    pub fn reserve_id(&mut self) -> Id {
+        loop {
+            let id = self.next_id;
+            self.next_id = self.next_id.checked_add(1).unwrap_or(1);
+            if id != 0 && self.index(id).is_none() {
+                return id;
+            }
+        }
+    }
+
     /// Moves a window's frame to (x, y), kept where its title bar can be
     /// reached: what the window manager decided (K?-window-manager).
     pub fn place(&mut self, id: Id, x: i32, y: i32) -> Response {
@@ -880,6 +897,7 @@ impl Desktop {
             away: false,
             motion: false,
             opacity: 255,
+            parent: None,
             title: [0; TITLE_MAX],
             title_length: 0,
         };
@@ -1241,7 +1259,8 @@ impl Desktop {
         // This desktop's windows (K233).
         let mut ids = [0 as Id; WINDOWS_MAX];
         let mut count = 0;
-        for window in self.stack().filter(|window| !window.away) {
+        // Not dialogs (k233-popup-1): they come with their parent.
+        for window in self.stack().filter(|window| !window.away && window.parent.is_none()) {
             ids[count] = window.id;
             count += 1;
         }
@@ -1297,6 +1316,9 @@ impl Desktop {
     /// none (the keys go on to it; nothing else could take them).
     pub fn minimise(&mut self, id: Id) -> Response {
         let mut response = Response::default();
+        // A dialog goes with the window it belongs to (k233-popup-1): it
+        // has no task bar button to come back by on its own.
+        let id = self.top_of(id);
         let Some(index) = self.index(id) else { return response };
         let window = self.windows[index].as_mut().expect("inside the count");
         if window.minimised {
@@ -1307,10 +1329,18 @@ impl Desktop {
         response.damage.add(with_shadow(frame));
         response.damage.add(self.task_bar());
         response.minimised = Some(id);
+        // Its dialogs with it (k233-popup-1).
+        let dialogs = self.dialogs_of(id);
+        for &dialog in &dialogs {
+            if let Some(window) = self.index(dialog).and_then(|at| self.windows[at].as_mut()) {
+                window.minimised = true;
+                response.damage.add(window.outer());
+            }
+        }
         if self.drag.is_some_and(|drag| drag.id == id) {
             self.drag = None;
         }
-        if self.focus == Some(id) {
+        if self.focus.is_some_and(|focus| focus == id || dialogs.contains(&focus)) {
             if let Some(top) = self.top_shown() {
                 self.give_focus(top, &mut response);
             }
@@ -1330,6 +1360,12 @@ impl Desktop {
         response.damage.add(window.outer());
         response.damage.add(self.task_bar());
         response.restored = Some(id);
+        for dialog in self.dialogs_of(id) {
+            if let Some(window) = self.index(dialog).and_then(|at| self.windows[at].as_mut()) {
+                window.minimised = false;
+                response.damage.add(window.outer());
+            }
+        }
         self.raise(id, &mut response);
         self.give_focus(id, &mut response);
         response
@@ -1703,10 +1739,19 @@ impl Desktop {
         let frame = window.frame();
         response.damage.add(with_shadow(frame));
         response.damage.add(self.task_bar());
+        // Its dialogs with it (k233-popup-1).
+        let dialogs = self.dialogs_of(id);
+        for &dialog in &dialogs {
+            if let Some(window) = self.index(dialog).and_then(|at| self.windows[at].as_mut()) {
+                window.desk = to;
+                window.away = to != current;
+                response.damage.add(window.outer());
+            }
+        }
         if self.drag.is_some_and(|drag| drag.id == id) {
             self.drag = None;
         }
-        if self.focus == Some(id) && to != current {
+        if self.focus.is_some_and(|focus| focus == id || dialogs.contains(&focus)) && to != current {
             match self.top_shown() {
                 Some(top) => self.give_focus(top, &mut response),
                 None => response.blurred = self.focus.take(),
@@ -1722,6 +1767,82 @@ impl Desktop {
     /// Puts a window on top: all of it is drawn again (what covered it
     /// is now under it).
     fn raise(&mut self, id: Id, response: &mut Response) {
+        // A family together (k233-popup-1): the window its dialogs
+        // belong to, its other dialogs in their order, then this one and
+        // its own dialogs above them - so a dialog is never under its
+        // parent, and the manager's copy, told to raise whatever ended on
+        // top, comes to the same order.
+        let top = self.top_of(id);
+        self.raise_one(top, response);
+        for dialog in self.dialogs_of(top) {
+            if dialog != id && !self.descends(dialog, id) {
+                self.raise_one(dialog, response);
+            }
+        }
+        if id != top {
+            self.raise_one(id, response);
+        }
+        for dialog in self.dialogs_of(id) {
+            self.raise_one(dialog, response);
+        }
+    }
+
+    /// The dialogs of `id`, and theirs, bottom first (k233-popup-1).
+    fn dialogs_of(&self, id: Id) -> alloc::vec::Vec<Id> {
+        self.stack().filter(|window| window.id != id && self.descends(window.id, id)).map(|window| window.id).collect()
+    }
+
+    /// Whether `id` is a dialog of `ancestor`, or of one of its dialogs.
+    fn descends(&self, id: Id, ancestor: Id) -> bool {
+        let mut at = id;
+        for _ in 0..=crate::popup::DEPTH_MAX {
+            match self.window(at).and_then(|window| window.parent) {
+                Some(parent) if parent == ancestor => return true,
+                Some(parent) => at = parent,
+                None => return false,
+            }
+        }
+        false
+    }
+
+    /// The window `id` is a dialog of, at the bottom of its parents -
+    /// itself if it is none's (k233-popup-1).
+    pub fn top_of(&self, id: Id) -> Id {
+        let mut at = id;
+        for _ in 0..=crate::popup::DEPTH_MAX {
+            match self.window(at).and_then(|window| window.parent) {
+                Some(parent) => at = parent,
+                None => break,
+            }
+        }
+        at
+    }
+
+    /// Makes `id` a dialog of `parent` (k233-popup-1) - its place in the
+    /// stack as it was: `bring_to_top(id)` brings the family up. False - nothing changed - if either is not a window, it would be
+    /// its own, or the dialogs would nest past `popup::DEPTH_MAX`.
+    pub fn set_parent(&mut self, id: Id, parent: Id) -> bool {
+        if id == parent || self.index(parent).is_none() || self.descends(parent, id) {
+            return false;
+        }
+        let mut depth = 1;
+        let mut at = parent;
+        while let Some(up) = self.window(at).and_then(|window| window.parent) {
+            depth += 1;
+            at = up;
+            if depth > crate::popup::DEPTH_MAX {
+                return false;
+            }
+        }
+        let Some(index) = self.index(id) else { return false };
+        if let Some(window) = self.windows[index].as_mut() {
+            window.parent = Some(parent);
+        }
+        true
+    }
+
+    /// Puts one window on top.
+    fn raise_one(&mut self, id: Id, response: &mut Response) {
         let Some(index) = self.index(id) else { return };
         if index + 1 == self.count {
             return;
@@ -1789,6 +1910,79 @@ mod tests {
         let (terminal, _) = d.open(b"terminal", 984, 632, false, Some((19, 80))).unwrap();
         let (counter, _) = d.open(b"counter", 240, 110, true, None).unwrap();
         (d, terminal, counter)
+    }
+
+    /// k233-popup-1: a dialog of counter's - opened on top, then kept
+    /// just above counter however counter comes forward; no task bar
+    /// button of its own; put away, brought back and carried to another
+    /// desk with it.
+    #[test]
+    fn a_dialog_stays_above_its_parent_and_goes_where_it_goes() {
+        let (mut d, terminal, counter) = terminal_and_counter();
+        let (dialog, _) = d.open(b"dialog", 100, 50, true, Some((300, 300))).unwrap();
+        assert!(d.set_parent(dialog, counter));
+        assert_eq!(d.window(dialog).unwrap().parent, Some(counter));
+        let order = |d: &Desktop| d.stack().map(|w| w.id).collect::<alloc::vec::Vec<_>>();
+        assert_eq!(order(&d), [terminal, counter, dialog]);
+        // The terminal clicked: on top; then counter's button: counter
+        // and its dialog over it.
+        d.focus_on(terminal);
+        d.bring_to_top(terminal);
+        assert_eq!(order(&d), [counter, dialog, terminal]);
+        d.bring_to_top(counter);
+        assert_eq!(order(&d), [terminal, counter, dialog]);
+        // Two buttons, none the dialog's.
+        assert_eq!(d.tasks().map(|(id, _)| id).collect::<alloc::vec::Vec<_>>(), [terminal, counter]);
+        // Put away with counter - asked of the dialog too, it is counter
+        // that goes (it has no button to come back by).
+        d.focus_on(dialog);
+        let put = d.minimise(dialog);
+        assert_eq!(put.minimised, Some(counter));
+        assert!(d.window(counter).unwrap().minimised && d.window(dialog).unwrap().minimised);
+        assert_eq!(d.focus(), Some(terminal), "the focus left the dialog put away");
+        assert_eq!(put.focus, Some((Some(dialog), terminal)));
+        let back = d.restore(counter);
+        assert!(!d.window(dialog).unwrap().minimised);
+        assert_eq!(back.restored, Some(counter));
+        assert_eq!(order(&d), [terminal, counter, dialog]);
+        // To desk 2 with counter.
+        d.focus_on(dialog);
+        let sent = d.send_to_desk(counter, 1);
+        assert_eq!((d.window(dialog).unwrap().desk, d.window(dialog).unwrap().away), (1, true));
+        assert_eq!(sent.focus, Some((Some(dialog), terminal)));
+        // Two dialogs: the lower one brought forward goes over its
+        // sister, the family over the terminal.
+        d.send_to_desk(counter, 0);
+        let (second, _) = d.open(b"second", 100, 50, true, Some((320, 320))).unwrap();
+        assert!(d.set_parent(second, counter));
+        d.bring_to_top(terminal);
+        assert_eq!(order(&d), [counter, dialog, second, terminal]);
+        d.bring_to_top(dialog);
+        assert_eq!(order(&d), [terminal, counter, second, dialog]);
+        // Closed: counter's going leaves the dialog a window as any
+        // other (the display ends it).
+        d.close(counter);
+        assert!(d.window(dialog).is_some());
+    }
+
+    #[test]
+    fn a_dialog_cannot_be_its_own_or_nest_too_deep() {
+        let (mut d, terminal, counter) = terminal_and_counter();
+        assert!(!d.set_parent(counter, counter));
+        assert!(!d.set_parent(counter, 99));
+        assert!(!d.set_parent(99, counter));
+        assert!(d.set_parent(counter, terminal));
+        assert!(!d.set_parent(terminal, counter), "round");
+        assert_eq!(d.top_of(counter), terminal);
+        let mut parent = counter;
+        for n in 2..=crate::popup::DEPTH_MAX {
+            let (dialog, _) = d.open(b"d", 50, 50, true, None).unwrap();
+            assert!(d.set_parent(dialog, parent), "depth {n}");
+            parent = dialog;
+        }
+        let (deep, _) = d.open(b"d", 50, 50, true, None).unwrap();
+        assert!(!d.set_parent(deep, parent), "past DEPTH_MAX");
+        assert_eq!(d.top_of(parent), terminal);
     }
 
     /// K159: the power indicator - its text from what the power service

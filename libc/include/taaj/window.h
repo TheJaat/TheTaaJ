@@ -159,6 +159,11 @@ enum taaj_window_kind {
     /* 13-15 are the clipboard's (clipboard-libc-1: COPY, CUT, PASTE); k229-blend-1
      * moved BUFFERED from 13, where it clashed with them. */
     TAAJ_WINDOW_BUFFERED = 16, /* u.on: taaj_window_buffer's answer, or the GPU's pixels gone (TAAJ_WINDOW_ON_GPU...) */
+    /* Popups (K233, k233-popup-1) - see "Popups and dialogs" below. */
+    TAAJ_WINDOW_POPUP_DONE = 17, /* u.on: why the popup ended (TAAJ_POPUP_OUTSIDE...): off the screen
+                                  * already - close it with taaj_window_close */
+    TAAJ_WINDOW_PLACED = 18,     /* u.pointer.x, y: where a menu or tool tip went, in its parent's
+                                  * pixels from the parent's top-left (after flipping and sliding) */
 };
 
 /* u.on of TAAJ_WINDOW_BUFFERED (k229-compose-1). */
@@ -172,6 +177,33 @@ enum taaj_window_kind {
 #define TAAJ_WINDOW_FRAME_THROTTLED 0 /* not drawn: the window minimised or the screen off (answered a second later) */
 #define TAAJ_WINDOW_FRAME_ON_SCREEN 1 /* drawn on the screen and flushed */
 #define TAAJ_WINDOW_FRAME_DISCARDED 2 /* drawn over by the window's next frame before it was shown */
+
+/* Popups and dialogs (K233, k233-popup-1, docs/design/k233-popups.md):
+ * windows that belong to another. A MENU takes the keys and the pointer
+ * while open - a press outside its chain of menus ends it; a TOOLTIP
+ * takes nothing - any press ends it; both have no frame, go beside an
+ * anchor in their parent (cut to its content) on `edge`, flipped and slid
+ * to stay on the screen, and may be opened only while the parent (or the
+ * window under its menus) has the focus - at most 8 menus deep, one tool
+ * tip. A DIALOG is a framed window, centred on its parent and kept above
+ * it (edge and anchor 0). All end with their parent. The anchor and the
+ * size are in the parent's pixels (a menu or tool tip draws at its
+ * scale); a dialog's size is in the desktop's, as taaj_window_open's.
+ * NULL and errno as taaj_window_open: EINVAL out of range, EACCES
+ * refused (taaj_window_refused says why), ENOMEM, EIO. */
+#define TAAJ_POPUP_MENU 1
+#define TAAJ_POPUP_TOOLTIP 2
+#define TAAJ_POPUP_DIALOG 3
+#define TAAJ_POPUP_BELOW 0 /* below the anchor, or above if it fits only there */
+#define TAAJ_POPUP_RIGHT 1 /* right of it, or left (a submenu) */
+taaj_window *taaj_window_popup(taaj_window *parent, int kind, int edge, int32_t x, int32_t y,
+                               uint32_t anchor_width, uint32_t anchor_height,
+                               uint32_t width, uint32_t height, const char *title);
+
+/* u.on of TAAJ_WINDOW_POPUP_DONE (gui::popup). */
+#define TAAJ_POPUP_OUTSIDE 1  /* a press outside its chain (a tool tip: any press) */
+#define TAAJ_POPUP_PARENT 2   /* its parent closed, moved, resized, was put away or lost the focus */
+#define TAAJ_POPUP_REPLACED 3 /* another took its place (a submenu of a menu below it, a new tool tip) */
 
 #define TAAJ_WINDOW_SHIFT 1   /* gui::protocol's modifier bits */
 #define TAAJ_WINDOW_CONTROL 2
