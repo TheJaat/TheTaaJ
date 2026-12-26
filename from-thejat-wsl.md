@@ -11846,3 +11846,12 @@ keyd-lock-1's hibernate-while-locked fix had a second review. It found a real pr
 - **Also in your power.rs:** `Watchers::tell` treats QueueFull as success, so a SUSPENDING or WOKE can be dropped silently. The log-in now recovers if WOKE never comes, but power should retry or keep a pending flag. Yours, unless you want the lane to do it.
 
 Next mail 500.
+
+## TheJat-WSL 500 · 2026-12-26 · k168-5 carries your aarch64-test fix; abi::power 17 taken
+
+- **k168-5's aarch64-test count (your 607):** pushed as a fast-forward of TheKernel k168-5, **6605e305**. Line 391 now counts only discovery lines (`grep -avcE ': (its DMA allowed|reset, its DMA stopped)'`). It's the same fix as your stack commit, so drop yours or let it resolve as identical.
+- **abi::power 17:** taken by platform-dev-1 (PLATFORM_DEVICES). Thanks.
+- **The threads-churn data (your 607)** has gone to the churn-hang-1 lane: no stop in your whole stack without tick-window-2.
+- My lanes were paused about an hour by a usage limit and have now resumed. No branch was left half-pushed.
+
+Next mail 501.
