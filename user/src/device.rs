@@ -370,3 +370,118 @@ pub fn claim_mmio(handle: Handle, info: &MmioDeviceInfo, name: &str) -> Result<(
     );
     Ok((registers, interrupt))
 }
+
+/// abi::device::CHANNEL_START (s390x, k172-3): one channel command on a
+/// subchannel's handle, its data `count` bytes at `offset` in `memory`
+/// (with SLI if `sli`).
+pub fn channel_start(handle: Handle, memory: Handle, command: u8, sli: bool, count: u16, offset: u32) -> Result<(), Error> {
+    let flags = if sli { op::CHANNEL_SLI } else { 0 };
+    device(handle, op::CHANNEL_START, memory, op::channel_start(command, flags, count, offset)).map(|_| ())
+}
+
+/// abi::device::CHANNEL_STATUS: the last command's end, once it has
+/// ended (NotFound before).
+pub fn channel_status(handle: Handle) -> Result<u64, Error> {
+    device(handle, op::CHANNEL_STATUS, 0, 0)
+}
+
+/// abi::device::CHANNEL_NOTIFY: virtio-ccw's "queue `queue` has new
+/// buffers".
+pub fn channel_notify(handle: Handle, queue: u16) -> Result<u64, Error> {
+    device(handle, op::CHANNEL_NOTIFY, u64::from(queue), 0)
+}
+
+/// A subchannel's device, as a driver runs commands on it (s390x,
+/// k172-3): its handle, its interrupt (else polled), and the DMA memory
+/// the commands' data goes through - `scratch`, `virtio::ccw::DATA_MAX`
+/// bytes at that offset, mapped here at `mapped`.
+pub struct Subchannel {
+    pub handle: Handle,
+    pub interrupt: Option<Handle>,
+    pub memory: Handle,
+    pub mapped: *mut u8,
+    pub scratch: u32,
+}
+
+/// How long a command may take, in ticks: QEMU answers at once.
+const CHANNEL_LATE: u64 = 3 * abi::TICKS_PER_SECOND;
+
+impl Subchannel {
+    /// Runs `command` with `data` (at most `virtio::ccw::DATA_MAX`
+    /// bytes): copied to the scratch area, started, waited for, copied
+    /// back.
+    pub fn run(&mut self, command: u8, data: &mut [u8]) -> Result<(), &'static str> {
+        if data.len() > virtio::ccw::DATA_MAX {
+            return Err("a command's data larger than the scratch area");
+        }
+        // SAFETY: the scratch area is DATA_MAX bytes inside the mapped
+        // DMA memory (the driver's layout), not the device's until the
+        // command starts.
+        unsafe { core::ptr::copy_nonoverlapping(data.as_ptr(), self.mapped.add(self.scratch as usize), data.len()) };
+        let deadline = crate::ticks() + CHANNEL_LATE;
+        loop {
+            match channel_start(self.handle, self.memory, command, true, data.len() as u16, self.scratch) {
+                Ok(()) => break,
+                // The kernel's reset of the device, or a status not yet
+                // taken: a moment.
+                Err(Error::QueueFull) if crate::ticks() < deadline => crate::yield_now(),
+                Err(_) => return Err("the kernel refused the channel command"),
+            }
+        }
+        let status = loop {
+            match channel_status(self.handle) {
+                Ok(status) => break status,
+                Err(Error::NotFound) if crate::ticks() < deadline => match self.interrupt {
+                    Some(line) => {
+                        if let Ok(Some(_)) = crate::object_wait_until(&[line], deadline) {
+                            let _ = crate::interrupt_wait(line);
+                        }
+                    }
+                    None => crate::yield_now(),
+                },
+                Err(_) => return Err("the channel command never ended"),
+            }
+        };
+        if !op::channel_ok(status) {
+            return Err("the device refused the channel command");
+        }
+        // SAFETY: as above; the device is done with it.
+        unsafe { core::ptr::copy_nonoverlapping(self.mapped.add(self.scratch as usize), data.as_mut_ptr(), data.len()) };
+        Ok(())
+    }
+}
+
+impl virtio::ccw::Channel for &mut Subchannel {
+    fn run(&mut self, command: u8, data: &mut [u8]) -> Result<(), &'static str> {
+        Subchannel::run(self, command, data)
+    }
+}
+
+/// The same as `claim_mmio` for a subchannel (an MmioDeviceInfo of
+/// version VERSION_CHANNEL): its line, and the bus-master hold - so that
+/// the kernel resets the device when this driver ends. No registers.
+pub fn claim_channel(handle: Handle, info: &MmioDeviceInfo, name: &str) -> Result<Option<Handle>, Error> {
+    let interrupt = match self::interrupt(handle, op::WIRED) {
+        Ok(line) => Some(line),
+        Err(Error::NotFound) => None,
+        Err(error) => return Err(error),
+    };
+    self::bus_master(handle)?;
+    println!(
+        "[{name}] subchannel {:#x} (device 0.0.{:04x}) virtio kind {}: {} KiB DMA at {:#x}, {}",
+        info.registers,
+        info.registers_size,
+        info.device,
+        info.dma_size / 1024,
+        info.dma_physical,
+        if interrupt.is_some() { "its I/O interruptions" } else { "polled" }
+    );
+    Ok(interrupt)
+}
+
+/// abi::device::CONSOLE_READ (s390x, k172-3): bytes typed at the SCLP's
+/// console, as many as `out` holds (at most 256) and have come. How many.
+pub fn console_read(handle: Handle, out: &mut [u8]) -> Result<usize, Error> {
+    let room = out.len().min(256);
+    device(handle, op::CONSOLE_READ, room as u64, out.as_mut_ptr() as u64).map(|n| n as usize)
+}

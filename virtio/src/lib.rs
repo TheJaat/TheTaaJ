@@ -24,6 +24,8 @@
 use core::sync::atomic::{fence, Ordering};
 
 pub mod modern;
+/// virtio over s390x's channel subsystem (k172-3).
+pub mod ccw;
 /// Buffers as runs of slots in one area (K228 step 2).
 pub mod slots;
 /// Frames received in merged buffers (K228 step 3).

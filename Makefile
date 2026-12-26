@@ -4348,7 +4348,11 @@ endif
 # s390x (K172, k172-2): the sixth CPU's kernel, the first big-endian
 # one - the SCLP's console, interruptions through the lowcore, its own
 # five-level tables, the clock comparator, threads, on one CPU, and the
-# first programs (user-s390x's, built in, as RISC-V's); no devices yet.
+# first programs (user-s390x's, built in, as RISC-V's). k172-3: the
+# channel subsystem's devices (a virtio disk driven by blk over
+# virtio-ccw), and init with the shell on the SCLP's console - its
+# fourth boot, typed at, with a TaajFS disk holding `welcome` (a line
+# for the shell's `source`).
 # Asked for by name only (kernel-s390x, s390x-test), as LoongArch's.
 # Rust ships no ready-built library for
 # s390x-unknown-none-softfloat, so core and alloc are built from the
@@ -4367,9 +4371,14 @@ kernel-s390x: user-s390x
 	cd $(KERNEL64_DIR) && RUSTC_BOOTSTRAP=1 cargo build --release --target $(KERNEL_S390X_TARGET) \
 	    -Z build-std=core,alloc -Z build-std-features=compiler-builtins-mem
 
-s390x-test: kernel-s390x
+S390X_INIT_DISK    = $(BUILD_DIR)/s390x/init-disk.img
+
+s390x-test: kernel-s390x tfstool-rs
 ifeq ($(HAVE_S390X),yes)
-	QEMU_S390X=$(QEMU_S390X) $(KERNEL64_DIR)/scripts/s390x-test.sh $(KERNEL_S390X_ELF) $(BUILD_DIR)/s390x
+	@mkdir -p $(BUILD_DIR)/s390x
+	@rm -f $(S390X_INIT_DISK) && $(TFSTOOL_RS) mkfs $(S390X_INIT_DISK) 2048 > /dev/null && truncate -s $$((2048 * 4096)) $(S390X_INIT_DISK)
+	@printf 'echo Hello from the disk\n' > $(S390X_INIT_DISK).welcome && $(TFSTOOL_RS) put $(S390X_INIT_DISK) welcome $(S390X_INIT_DISK).welcome > /dev/null && rm -f $(S390X_INIT_DISK).welcome
+	QEMU_S390X=$(QEMU_S390X) $(KERNEL64_DIR)/scripts/s390x-test.sh $(KERNEL_S390X_ELF) $(BUILD_DIR)/s390x $(S390X_INIT_DISK)
 else
 	@echo "$(QEMU_S390X) not found: the s390x kernel was built, its boots are not run (sudo apt install qemu-system-s390x)"
 endif

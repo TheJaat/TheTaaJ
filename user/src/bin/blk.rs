@@ -6,7 +6,10 @@
 //! description that arrives first: the two are of different lengths.
 //! Only setting the device up, telling it of a new request and
 //! answering its interrupt differ - `Transport` below; the queue, the
-//! requests and the service are the same code.
+//! requests and the service are the same code. On s390x (k172-3) the
+//! disk is on a channel (virtio-ccw): set up with channel commands
+//! through its device handle, notified through it, its interruptions
+//! said by indicators in the DMA memory - `start_on_channel`.
 //!
 //! Startup handles, from whoever starts it (init; on AArch64, so far,
 //! the kernel's self-test):
@@ -88,6 +91,10 @@ enum Transport {
     /// its capability says, read to let the pin down - or none. `status`:
     /// its device status byte, in the common structure (virtio-zero-1).
     Notify { notify: *mut u16, isr: Option<*mut u8>, status: *mut u8 },
+    /// A virtio-ccw device (s390x, k172-3): no registers. Notified
+    /// through its handle (CHANNEL_NOTIFY); its interruptions come with
+    /// queue 0's bit set in `indicators`, a doubleword in the DMA memory.
+    Channel { device: Handle, indicators: *mut u64 },
 }
 
 impl Transport {
@@ -121,6 +128,9 @@ impl Transport {
             // area (checked in `start_modern`). A modern device is told
             // which queue by the value: 0.
             Transport::Notify { notify, .. } => unsafe { notify.write_volatile(0u16.to_le()) },
+            Transport::Channel { device, .. } => {
+                let _ = taaj::device::channel_notify(device, 0);
+            }
         }
     }
 
@@ -137,6 +147,9 @@ impl Transport {
             // inside the BAR (checked in `start_modern`). Volatile: a
             // question put to the device.
             Transport::Notify { status, .. } => unsafe { status.read_volatile() },
+            // No status to read before virtio-ccw's revision 2: a device
+            // that gives up is seen by its requests not coming back.
+            Transport::Channel { .. } => legacy::ACKNOWLEDGE | legacy::DRIVER | modern::FEATURES_OK | legacy::DRIVER_OK,
         }
     }
 
@@ -151,6 +164,9 @@ impl Transport {
             Transport::Memory(registers) => unsafe { Transport::write(registers, mmio::STATUS, 0) },
             // SAFETY: as for `status`.
             Transport::Notify { status, .. } => unsafe { status.write_volatile(0) },
+            // The kernel resets it (VDEV_RESET) when this driver's
+            // bus-master handle closes, at its end (k172-3).
+            Transport::Channel { .. } => {}
         }
     }
 
@@ -187,6 +203,13 @@ impl Transport {
             Transport::Memory(registers) => unsafe {
                 let why = Transport::read(registers, mmio::INTERRUPT_STATUS);
                 Transport::write(registers, mmio::INTERRUPT_ACK, why);
+            },
+            // The indicators cleared: the device sets queue 0's bit again
+            // before its next interruption.
+            // SAFETY: an aligned doubleword in the DMA memory, which the
+            // device sets atomically (compare and swap, virtio-ccw.c).
+            Transport::Channel { indicators, .. } => unsafe {
+                (*indicators.cast::<core::sync::atomic::AtomicU64>()).swap(0, core::sync::atomic::Ordering::AcqRel);
             },
         }
     }
@@ -851,6 +874,94 @@ fn start_modern_on_pci(info: &PciDeviceInfo, structures: &Structures, registers:
     Ok(disk)
 }
 
+/// Where a virtio-ccw device's commands' data goes, in the DMA memory
+/// (k172-3): past the slots' headers (`DEPTH_MAX` of 32 bytes), before
+/// the data. And the indicators' doubleword after it.
+const CHANNEL_SCRATCH: usize = 0x8C00;
+const CHANNEL_INDICATORS: usize = 0x8F00;
+const _: () = assert!(HEADER + DEPTH_MAX * SLOT_HEADER <= CHANNEL_SCRATCH);
+const _: () = assert!(CHANNEL_SCRATCH + virtio::ccw::DATA_MAX <= CHANNEL_INDICATORS && CHANNEL_INDICATORS + 8 <= DATA);
+
+/// The description is of a virtio-ccw device (s390x, k172-3): set up
+/// with channel commands (`virtio::ccw`), at revision 1 - the modern
+/// interface's queue.
+fn start_on_channel(info: &MmioDeviceInfo, handle: Handle, dma: Handle, interrupt: Option<Handle>) -> Result<Disk, i64> {
+    if info.dma_size < DMA_NEEDED {
+        println!("[blk] no usable device description");
+        return Err(2);
+    }
+    let memory = map(dma, "the DMA memory")?;
+    // SAFETY: the DMA memory's first pages, not yet the device's.
+    unsafe {
+        memory.write_bytes(0, QUEUE_AREA);
+        memory.add(CHANNEL_INDICATORS).cast::<u64>().write_volatile(0);
+    }
+    let mut channel = taaj::device::Subchannel { handle, interrupt, memory: dma, mapped: memory, scratch: CHANNEL_SCRATCH as u32 };
+    let indicators = interrupt.map(|_| info.dma_physical + CHANNEL_INDICATORS as u64);
+    let mut ccw = virtio::ccw::Ccw::new(&mut channel, indicators);
+    let wanted = u64::from(virtio::block::FEATURE_FLUSH | virtio::block::FEATURE_READ_ONLY | virtio::block::FEATURE_DISCARD | virtio::ring::FEATURE_EVENT_IDX);
+    let queue = Wanted { index: 0, physical: info.dma_physical, room: QUEUE_AREA, vector: None };
+    let mut given = [Given { layout: Layout::legacy(2), notify_off: 0 }];
+    // A command refused is the better reason: start's own follows from it.
+    let started = modern::start(&mut ccw, wanted, &[queue], &mut given);
+    let started = match ccw.failed() {
+        Some(why) => Err(why),
+        None => started,
+    };
+    let accepted = started.map_err(|why| {
+        println!("[blk] the device would not start: {why}");
+        5
+    })?;
+    // The configuration, little-endian from revision 1: the size, then
+    // (at DISCARD_CONFIG) the discard limits.
+    let mut config = [0u8; virtio::ccw::DATA_MAX];
+    ccw.read_config(&mut config).map_err(|why| {
+        println!("[blk] the device's configuration: {why}");
+        5
+    })?;
+    let word = |at: usize| u32::from_le_bytes([config[at], config[at + 1], config[at + 2], config[at + 3]]);
+    let sectors = u64::from(word(0)) | u64::from(word(4)) << 32;
+    let at = virtio::block::DISCARD_CONFIG as usize;
+    let discard = (accepted & u64::from(virtio::block::FEATURE_DISCARD) != 0).then(|| virtio::block::discard_limits(word(at), word(at + 4), word(at + 8))).flatten();
+    // SAFETY: the start of the DMA memory, the queue's.
+    let mut queue = unsafe { Queue::modern(memory, given[0].layout) };
+    if accepted & u64::from(virtio::ring::FEATURE_EVENT_IDX) != 0 {
+        queue.use_event_idx();
+    }
+    let mut disk = Disk {
+        // SAFETY: inside the DMA memory, 8-aligned.
+        transport: Transport::Channel { device: handle, indicators: unsafe { memory.add(CHANNEL_INDICATORS).cast() } },
+        queue,
+        memory,
+        physical: info.dma_physical,
+        interrupt,
+        sectors,
+        read_only: accepted & u64::from(virtio::block::FEATURE_READ_ONLY) != 0,
+        cache: accepted & u64::from(virtio::block::FEATURE_FLUSH) != 0,
+        translated: false,
+        discard,
+        modern: true,
+        depth: 1,
+        heads: [None; DEPTH_MAX],
+        started: [0; DEPTH_MAX],
+        direct: None,
+    };
+    disk.depth = depth_for(info.dma_size, disk.queue.size());
+    println!(
+        "[blk] virtio disk on subchannel {:#x} (device 0.0.{:04x}), revision 1: {} sectors ({} KiB){}{}, queue of {}, {} at once, {}",
+        info.registers,
+        info.registers_size,
+        disk.sectors,
+        disk.sectors / 2,
+        if disk.read_only { ", read-only" } else { "" },
+        if disk.cache { ", a write cache (flushed on commit)" } else { "" },
+        disk.queue.size(),
+        disk.depth,
+        if interrupt.is_some() { "interrupts" } else { "polled" }
+    );
+    Ok(disk)
+}
+
 /// The description is of a device in memory.
 fn start_in_memory(info: &MmioDeviceInfo, registers: Handle, dma: Handle, interrupt: Option<Handle>) -> Result<Disk, i64> {
     // What must hold for the register accesses to be inside what gets
@@ -965,6 +1076,15 @@ fn main() -> i64 {
             Ok((ports, interrupt)) => start_on_pci(&info, ports, dma, interrupt),
             Err(error) => {
                 println!("[blk] the device's ports or interrupt: {error:?}");
+                Err(2)
+            }
+        }
+    } else if let Some(info) = MmioDeviceInfo::from_bytes(described).filter(|info| info.version == MmioDeviceInfo::VERSION_CHANNEL) {
+        // On a channel (s390x): commands, not registers (k172-3).
+        match taaj::device::claim_channel(handle, &info, "blk") {
+            Ok(interrupt) => start_on_channel(&info, handle, dma, interrupt),
+            Err(error) => {
+                println!("[blk] the device's interrupt: {error:?}");
                 Err(2)
             }
         }
