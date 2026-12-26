@@ -10,11 +10,13 @@
 //!     be sealed with the user's own key and unreadable until they log
 //!     in; written by an administrator's `sshkey`. The lines are those of
 //!     OpenSSH's authorized_keys that sshd-2 takes: `ssh-ed25519 AAAA...
-//!     [comment]`; a line with options before its key is passed over, as
+//!     [comment]`, or `ecdsa-sha2-nistp256 AAAA... [comment]` (ssh-ecdsa-1);
+//!     a line with options before its key is passed over, as
 //!     honouring the key without its options would let it do more;
 //!   - **the proof**: the bytes the client signed and its signature,
 //!     which sshd passes on and logind checks again itself - the user's
-//!     name, the service, the method and the key in them, then Ed25519.
+//!     name, the service, the method and the key in them, then the
+//!     signature: Ed25519, or ECDSA P-256 over SHA-256 (ssh-ecdsa-1).
 //!     sshd cannot sign for anyone, so the only proofs it can show are
 //!     ones a real client made, over a session id;
 //!   - **a session id used once**: a proof shown again is refused
@@ -27,7 +29,7 @@
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use ssh::keys;
+use ssh::keys::{self, PublicKey};
 use ssh::wire::Reader;
 
 use crate::{Start, User};
@@ -52,27 +54,30 @@ pub const LINE_MAX: usize = 1024;
 pub const FILE_MAX: usize = KEYS_MAX * (LINE_MAX + 1);
 
 /// A key line: its key, and its comment (what follows, often
-/// `user@host`). None for anything else - another type, options before
-/// the key, a key that is not one.
-pub fn key_line(line: &str) -> Option<([u8; 32], &str)> {
+/// `user@host`). The type is ssh-ed25519 or ecdsa-sha2-nistp256
+/// (ssh-ecdsa-1), and the blob's own type the same. None for anything
+/// else - another type, options before the key, a key that is not one.
+pub fn key_line(line: &str) -> Option<(PublicKey, &str)> {
     let line = line.trim();
     let mut words = line.splitn(3, |c: char| c.is_ascii_whitespace());
-    (words.next()? == keys::ED25519).then_some(())?;
-    let key = keys::from_blob(&keys::unbase64(words.next()?)?)?;
+    let kind = words.next()?;
+    let key = PublicKey::from_blob(&keys::unbase64(words.next()?)?)?;
+    (key.algorithm() == kind).then_some(())?;
     Some((key, words.next().unwrap_or("").trim()))
 }
 
 /// The keys in a list's text, in its order. Blank lines, `#` comments
-/// and lines that are not an Ed25519 key without options are passed
-/// over; past KEYS_MAX keys, the rest are not read.
-pub fn listed(text: &str) -> Vec<[u8; 32]> {
+/// and lines that are not a key without options are passed over; past
+/// KEYS_MAX keys, the rest are not read.
+pub fn listed(text: &str) -> Vec<PublicKey> {
     text.lines().filter_map(key_line).map(|(key, _)| key).take(KEYS_MAX).collect()
 }
 
 /// Why `sshkey add` refused a line.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AddKeyError {
-    /// Not `ssh-ed25519 AAAA... [comment]` (options are not taken: a
+    /// Not `ssh-ed25519 AAAA... [comment]` or `ecdsa-sha2-nistp256
+    /// AAAA... [comment]` (options are not taken: a
     /// key whose options were dropped would do more than it may).
     NotAKey,
     /// Longer than LINE_MAX, or with a line break in it.
@@ -130,7 +135,7 @@ pub fn remove_key(text: &str, n: usize) -> Option<String> {
 /// The keys of a list as `sshkey list` shows them: number (from 1), the
 /// SHA-256 fingerprint as `ssh-keygen -l` writes it, the comment.
 pub fn describe(text: &str) -> Vec<(usize, String, String)> {
-    text.lines().filter_map(key_line).take(KEYS_MAX).enumerate().map(|(at, (key, comment))| (at + 1, keys::fingerprint(&key), String::from(comment))).collect()
+    text.lines().filter_map(key_line).take(KEYS_MAX).enumerate().map(|(at, (key, comment))| (at + 1, key.fingerprint(), String::from(comment))).collect()
 }
 
 /// SSH_MSG_USERAUTH_REQUEST (RFC 4252 5): the signed request's kind.
@@ -162,7 +167,7 @@ pub enum ProofError {
 /// signature. Its session id if it is good. Every field is checked, not
 /// only the signature: a proof signed for another name or key must not
 /// do for this one, however good its signature.
-pub fn check_proof(user: &str, key: &[u8; 32], signed: &[u8], signature: &[u8; 64]) -> Result<[u8; SESSION_ID], ProofError> {
+pub fn check_proof(user: &str, key: &PublicKey, signed: &[u8], signature: &[u8; 64]) -> Result<[u8; SESSION_ID], ProofError> {
     let mut r = Reader::new(signed);
     let malformed = |_| ProofError::Malformed;
     let session = r.string().map_err(malformed)?;
@@ -179,13 +184,16 @@ pub fn check_proof(user: &str, key: &[u8; 32], signed: &[u8], signature: &[u8; 6
     let algorithm = r.string().map_err(malformed)?;
     let blob = r.string().map_err(malformed)?;
     r.end().map_err(malformed)?;
-    if algorithm != keys::ED25519.as_bytes() || keys::from_blob(blob) != Some(*key) {
+    if algorithm != key.algorithm().as_bytes() || PublicKey::from_blob(blob) != Some(*key) {
         return Err(ProofError::OtherKey);
     }
-    // Ours: Chosen's Ed25519 is crypto's own (K180's table), and Chosen
-    // is only there with the audited libraries built in - this crate is
-    // also host-tested without them.
-    crypto::ed25519::verify(key, signed, signature).map_err(|_| ProofError::BadSignature)?;
+    // Ours: Chosen's Ed25519 and ECDSA verifiers are crypto's own (K180's
+    // table), and Chosen is only there with the audited libraries built
+    // in - this crate is also host-tested without them. `verify` takes
+    // ECDSA's r and s only in 1 to n - 1, over SHA-256 of the bytes.
+    if !key.verify::<crypto::Ours>(signed, signature) {
+        return Err(ProofError::BadSignature);
+    }
     Ok(session)
 }
 
@@ -348,7 +356,7 @@ impl Refusal {
 /// not. The proof, its freshness and the room are checked after this.
 /// An unknown name and a known one whose list lacks the key are told
 /// apart only in the log: the client is refused the same way.
-pub fn may_log_in<'a>(start: &'a Start, name: &str, key: &[u8; 32], listed: &[[u8; 32]], admins: bool) -> Result<&'a User, Refusal> {
+pub fn may_log_in<'a>(start: &'a Start, name: &str, key: &PublicKey, listed: &[PublicKey], admins: bool) -> Result<&'a User, Refusal> {
     let users = match start {
         Start::Open => return Err(Refusal::NoUsers),
         Start::Damaged => return Err(Refusal::Damaged),
@@ -358,7 +366,7 @@ pub fn may_log_in<'a>(start: &'a Start, name: &str, key: &[u8; 32], listed: &[[u
     if user.admin && !admins {
         return Err(Refusal::Administrator);
     }
-    if !listed.iter().any(|have| crypto::ct::equal(have, key)) {
+    if !listed.iter().any(|have| crypto::ct::equal(have.raw(), key.raw())) {
         return Err(Refusal::NotListed);
     }
     Ok(user)

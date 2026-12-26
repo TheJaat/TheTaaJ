@@ -16,12 +16,12 @@ const USER_SEED: [u8; 32] = [0x31; 32];
 const OTHER_SEED: [u8; 32] = [0x41; 32];
 const SESSION: [u8; 32] = [0x5a; 32];
 
-fn identity(seed: [u8; 32]) -> Identity {
-    Identity { seed, public: Ours::ed25519_public(&seed), comment: String::new() }
+fn identity(seed: [u8; 32]) -> keys::Identity {
+    keys::Identity { seed, public: Ours::ed25519_public(&seed), comment: String::new() }
 }
 
 fn server() -> Server<Ours> {
-    Server::new(ServerConfig { host: identity(HOST_SEED).into(), random: [9; 32] })
+    Server::new(ServerConfig { hosts: vec![identity(HOST_SEED).into()], random: [9; 32] })
 }
 
 /// A server past the key exchange, at `state`: no exchange made keys,
@@ -139,7 +139,7 @@ fn a_signed_key_is_asked_about_then_let_in() {
     signed.extend_from_slice(&request[..1 + r.position()]);
     let signature = Ours::ed25519_sign(&USER_SEED, &signed);
     let proof = Proof { signed: signed.clone(), signature };
-    assert_eq!(server.question(), Some(&Question::Login { user: String::from("bob"), key: Ours::ed25519_public(&USER_SEED), proof: Some(proof) }));
+    assert_eq!(server.question(), Some(&Question::Login { user: String::from("bob"), key: PublicKey::Ed25519(Ours::ed25519_public(&USER_SEED)), proof: Some(proof) }));
     assert!(server.question().unwrap().signed());
     assert!(Ours::ed25519_verify(&Ours::ed25519_public(&USER_SEED), &signed, &signature).is_ok());
     assert!(sent(&mut server).is_empty());
@@ -566,7 +566,7 @@ fn a_client_version_that_is_not_ssh_2_ends_it() {
 fn a_new_exchange_the_client_asks_for_holds_our_output_until_newkeys() {
     for strict in [true, false] {
         let mut server = running("count", 1000, 100);
-        server.negotiated = Some(kex::negotiate_server(&client_init(strict)).unwrap());
+        server.negotiated = Some(kex::negotiate_server(&client_init(strict), keys::ED25519).unwrap());
         assert_eq!(server.strict(), strict);
         // Input enough that taking it owes the client half the window.
         let piece = vec![0x62u8; MAX_DATA as usize];
@@ -648,9 +648,25 @@ fn talk<C: Suite, S: Suite>(user: [u8; 32], command: &str, input: &[u8], run: im
 }
 
 /// `talk`, with the host key given: a seed or a signer (sshd-k7).
-fn talk_with<C: Suite, S: Suite>(host: HostKey, user: [u8; 32], command: &str, input: &[u8], mut run: impl FnMut(&mut Server<S>, &[u8])) -> (Client<C>, Server<S>, Vec<u8>) {
-    let mut client = Client::<C>::new(Config { user: String::from("bob"), command: String::from(command), identity: identity(user), random: [0x61; 32] });
-    let mut server = Server::<S>::new(ServerConfig { host, random: [0x62; 32] });
+fn talk_with<C: Suite, S: Suite>(host: HostKey, user: [u8; 32], command: &str, input: &[u8], run: impl FnMut(&mut Server<S>, &[u8])) -> (Client<C>, Server<S>, Vec<u8>) {
+    let ours = PublicKey::Ed25519(Ours::ed25519_public(&HOST_SEED));
+    talk_keys(vec![host], ours, identity(user).into(), PublicKey::Ed25519(Ours::ed25519_public(&USER_SEED)), command, input, run)
+}
+
+/// `talk`, with every key given (ssh-ecdsa-1): the server's host keys,
+/// the one the client must be shown, the client's key, and the one key
+/// the server lets in.
+fn talk_keys<C: Suite, S: Suite>(
+    hosts: Vec<HostKey>,
+    shown: PublicKey,
+    user: keys::Signing,
+    allowed: PublicKey,
+    command: &str,
+    input: &[u8],
+    mut run: impl FnMut(&mut Server<S>, &[u8]),
+) -> (Client<C>, Server<S>, Vec<u8>) {
+    let mut client = Client::<C>::new(Config { user: String::from("bob"), command: String::from(command), identity: user, random: [0x61; 32] });
+    let mut server = Server::<S>::new(ServerConfig { hosts, random: [0x62; 32] });
     client.write(input);
     client.close_input();
     let mut stdout = Vec::new();
@@ -659,7 +675,7 @@ fn talk_with<C: Suite, S: Suite>(host: HostKey, user: [u8; 32], command: &str, i
             break;
         }
         if let Some(key) = client.host_key() {
-            assert_eq!(key, Ours::ed25519_public(&HOST_SEED));
+            assert_eq!(key, shown);
             let _ = client.trust_host_key();
         }
         stdout.extend_from_slice(&client.take_stdout());
@@ -676,9 +692,9 @@ fn talk_with<C: Suite, S: Suite>(host: HostKey, user: [u8; 32], command: &str, i
                     wire::string(&mut id, &server.session_id.unwrap());
                     assert!(proof.signed.starts_with(&id));
                     assert_eq!(proof.signed[id.len()], USERAUTH_REQUEST);
-                    assert!(S::ed25519_verify(&key, &proof.signed, &proof.signature).is_ok());
+                    assert!(key.verify::<S>(&proof.signed, &proof.signature));
                 }
-                let _ = server.answer(user == "bob" && key == Ours::ed25519_public(&USER_SEED));
+                let _ = server.answer(user == "bob" && key == allowed);
             }
             Some(Question::Run { command: asked }) => {
                 assert_eq!(asked, command.as_bytes());
@@ -745,8 +761,8 @@ fn session<C: Suite, S: Suite>() {
     // A client whose signature is not its key's: refused before asking.
     let mut liar = identity(OTHER_SEED);
     liar.public = Ours::ed25519_public(&USER_SEED);
-    let mut client = Client::<C>::new(Config { user: String::from("bob"), command: String::from("x"), identity: liar, random: [0x63; 32] });
-    let mut server = Server::<S>::new(ServerConfig { host: identity(HOST_SEED).into(), random: [0x64; 32] });
+    let mut client = Client::<C>::new(Config { user: String::from("bob"), command: String::from("x"), identity: liar.into(), random: [0x63; 32] });
+    let mut server = Server::<S>::new(ServerConfig { hosts: vec![identity(HOST_SEED).into()], random: [0x64; 32] });
     for _ in 0..20 {
         let _ = client.receive(&server.take_output());
         if client.host_key().is_some() {
@@ -908,8 +924,12 @@ struct Keeper {
 }
 
 impl HostSigner for Keeper {
-    fn public(&mut self) -> Option<[u8; 32]> {
-        self.public
+    fn algorithm(&self) -> &'static str {
+        keys::ED25519
+    }
+
+    fn public(&mut self) -> Option<PublicKey> {
+        self.public.map(PublicKey::Ed25519)
     }
 
     fn sign(&mut self, h: &[u8]) -> Option<[u8; 64]> {
@@ -973,5 +993,154 @@ fn a_signer_that_cannot_sign_ends_the_exchange() {
             other => panic!("the client saw {other:?}"),
         }
         assert_eq!(signed.lock().unwrap().len(), usize::from(asked));
+    }
+}
+
+/// P-256 keys for the ssh-ecdsa-1 tests.
+fn p256(byte: u8) -> keys::P256Identity {
+    keys::P256Identity::new([byte; 32], String::new()).unwrap()
+}
+
+/// A P-256 host key kept elsewhere, as keyd keeps it (ssh-ecdsa-1):
+/// signs with `private`, says `public`.
+struct P256Keeper {
+    private: [u8; 32],
+    public: PublicKey,
+    signed: std::sync::Arc<std::sync::Mutex<Vec<Vec<u8>>>>,
+}
+
+impl HostSigner for P256Keeper {
+    fn algorithm(&self) -> &'static str {
+        keys::ECDSA_P256
+    }
+
+    fn public(&mut self) -> Option<PublicKey> {
+        Some(self.public)
+    }
+
+    fn sign(&mut self, h: &[u8]) -> Option<[u8; 64]> {
+        self.signed.lock().unwrap().push(h.to_vec());
+        Ours::ecdsa_p256_sign(&self.private, &Ours::sha256(h), crypto::rsa::Digest::Sha256).ok()
+    }
+}
+
+fn ecdsa_sessions<C: Suite, S: Suite>() {
+    let host = p256(0x21);
+    let (host_public, user_public) = (PublicKey::P256(host.public), PublicKey::P256(p256(0x31).public));
+    let ed_host = PublicKey::Ed25519(Ours::ed25519_public(&HOST_SEED));
+    let ed_user = PublicKey::Ed25519(Ours::ed25519_public(&USER_SEED));
+    let greet = |done: &mut bool| {
+        let done = core::cell::Cell::new(*done);
+        move |server: &mut Server<S>, _: &[u8]| {
+            if !done.get() {
+                server.write(b"p256\n");
+                server.exit(0);
+                done.set(true);
+            }
+        }
+    };
+    // The ECDSA host key alone, and an ECDSA user key.
+    let (client, server, stdout) = talk_keys::<C, S>(vec![p256(0x21).into()], host_public, p256(0x31).into(), user_public, "greet", b"", greet(&mut false));
+    assert_eq!((client.error(), client.exit()), (None, Some(&Exit::Status(0))));
+    assert_eq!(stdout, b"p256\n");
+    assert_eq!(server.negotiated().unwrap().host_key, keys::ECDSA_P256);
+    // Both host keys: our client takes Ed25519, its first; an Ed25519
+    // user key with it.
+    let (client, server, _) = talk_keys::<C, S>(vec![p256(0x21).into(), identity(HOST_SEED).into()], ed_host, identity(USER_SEED).into(), ed_user, "greet", b"", greet(&mut false));
+    assert_eq!(client.error(), None);
+    assert_eq!(server.negotiated().unwrap().host_key, keys::ED25519);
+    // The ECDSA host key signing elsewhere: asked once, for H.
+    let signed = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let keeper = P256Keeper { private: host.private, public: host_public, signed: std::sync::Arc::clone(&signed) };
+    let (client, server, _) = talk_keys::<C, S>(vec![HostKey::Signer(Box::new(keeper))], host_public, p256(0x31).into(), user_public, "greet", b"", greet(&mut false));
+    assert_eq!(client.error(), None);
+    assert_eq!(*signed.lock().unwrap(), vec![server.session_id.unwrap().to_vec()]);
+    // One that signs with another key than it names: no reply is sent.
+    let keeper = P256Keeper { private: p256(0x22).private, public: host_public, signed: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())) };
+    let (client, server, _) = talk_keys::<C, S>(vec![HostKey::Signer(Box::new(keeper))], host_public, p256(0x31).into(), user_public, "greet", b"", |_, _| panic!("no session"));
+    assert_eq!(server.error(), Some(&Error::HostKeyFailed));
+    assert!(matches!(client.error(), Some(Error::Disconnected { .. })));
+    // An ECDSA user key the server does not let in.
+    let (client, server, _) = talk_keys::<C, S>(vec![p256(0x21).into()], host_public, p256(0x41).into(), user_public, "greet", b"", |_, _| {});
+    assert_eq!(client.error(), Some(&Error::Refused(String::from("publickey"))));
+    assert_eq!(server.user(), None);
+}
+
+#[test]
+fn ecdsa_host_and_user_keys_between_our_client_and_server() {
+    ecdsa_sessions::<Ours, Ours>();
+    #[cfg(feature = "audited")]
+    {
+        ecdsa_sessions::<crypto::Audited, Ours>();
+        ecdsa_sessions::<Ours, crypto::Audited>();
+    }
+}
+
+/// ssh-ecdsa-1: a USERAUTH_REQUEST whose algorithm is not its blob's
+/// type, or whose ECDSA signature is malformed, is refused without
+/// asking the caller.
+#[test]
+fn an_ecdsa_request_that_does_not_hold_together_is_refused() {
+    let user = p256(0x31);
+    let key = PublicKey::P256(user.public);
+    let request = |algorithm: &str, blob: &[u8], signature: Option<Vec<u8>>| {
+        message(USERAUTH_REQUEST, |out| {
+            wire::string(out, b"bob");
+            wire::string(out, b"ssh-connection");
+            wire::string(out, b"publickey");
+            wire::boolean(out, signature.is_some());
+            wire::string(out, algorithm.as_bytes());
+            wire::string(out, blob);
+            if let Some(signature) = &signature {
+                wire::string(out, signature);
+            }
+        })
+    };
+    // Signed as the server checks it: the session id, then the request.
+    let signed_request = |algorithm: &str, mangle: &dyn Fn([u8; 64]) -> Vec<u8>| {
+        let unsigned = request(algorithm, &key.blob(), None);
+        let mut head = unsigned.clone();
+        // Its boolean, before the algorithm and blob, made TRUE.
+        let flag = head.len() - 1 - (4 + key.blob().len()) - (4 + algorithm.len());
+        head[flag] = 1;
+        let mut data = Vec::new();
+        wire::string(&mut data, &SESSION);
+        data.extend_from_slice(&head);
+        let mut identity = keys::Signing::from(p256(0x31));
+        let raw = identity.sign::<Ours>(&key, &data).unwrap();
+        request(algorithm, &key.blob(), Some(mangle(raw)))
+    };
+    // A good one is asked about.
+    let mut server = at(State::Auth);
+    feed(&mut server, &signed_request(keys::ECDSA_P256, &|raw| key.signature_blob(&raw))).unwrap();
+    assert!(matches!(server.question(), Some(Question::Login { proof: Some(_), .. })), "{:?}", server.question());
+    // The rest are refused, never asked.
+    let n_s = |raw: [u8; 64]| {
+        let mut inner = Vec::new();
+        wire::mpint(&mut inner, &raw[..32]);
+        let n = [0xffu8, 0xff, 0xff, 0xff, 0, 0, 0, 0, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xbc, 0xe6, 0xfa, 0xad, 0xa7, 0x17, 0x9e, 0x84, 0xf3, 0xb9, 0xca, 0xc2, 0xfc, 0x63, 0x25, 0x51];
+        wire::mpint(&mut inner, &n);
+        let mut out = Vec::new();
+        wire::string(&mut out, keys::ECDSA_P256.as_bytes());
+        wire::string(&mut out, &inner);
+        out
+    };
+    let cases: Vec<(&str, Vec<u8>)> = vec![
+        ("an ECDSA blob named ssh-ed25519", request(keys::ED25519, &key.blob(), None)),
+        ("an Ed25519 blob named ecdsa", request(keys::ECDSA_P256, &keys::blob(&Ours::ed25519_public(&USER_SEED)), None)),
+        ("another curve's name", request("ecdsa-sha2-nistp384", &key.blob(), None)),
+        ("s is n", signed_request(keys::ECDSA_P256, &n_s)),
+        ("a signature of another key", signed_request(keys::ECDSA_P256, &|raw| {
+            let mut changed = raw;
+            changed[5] ^= 1;
+            key.signature_blob(&changed)
+        })),
+        ("an Ed25519 signature blob", signed_request(keys::ECDSA_P256, &|raw| PublicKey::Ed25519([0; 32]).signature_blob(&raw))),
+    ];
+    for (why, bad) in cases {
+        let mut server = at(State::Auth);
+        feed(&mut server, &bad).unwrap();
+        assert_eq!(server.question(), None, "{why}");
+        assert_eq!(sent(&mut server), vec![failure()], "{why}");
     }
 }

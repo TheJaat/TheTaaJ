@@ -22,7 +22,7 @@ static inline size_t login_version_encode(unsigned char *out, size_t room, uint1
     return at;
 }
 
-/* Would `key` (an Ed25519 public key, 32 bytes) let `user` in? For the client's question before it signs (USERAUTH_PK_OK). Answered Answer: OK or REFUSED. Limited per name in a minute (users::remote::CHECKS_PER_MINUTE): more are refused. Handles: answer. Its length, or 0 if it does not fit. */
+/* Would `key` (an Ed25519 public key, 32 bytes, or an ECDSA P-256 point in SEC 1's uncompressed form, 65 bytes: ssh-ecdsa-1) let `user` in? For the client's question before it signs (USERAUTH_PK_OK). Answered Answer: OK or REFUSED. Limited per name in a minute (users::remote::CHECKS_PER_MINUTE): more are refused. Handles: answer. Its length, or 0 if it does not fit. */
 static inline size_t login_check_encode(unsigned char *out, size_t room, const void *user, size_t user_length, const void *key, size_t key_length)
 {
     size_t at = 0;
@@ -35,7 +35,7 @@ static inline size_t login_check_encode(unsigned char *out, size_t room, const v
     return at;
 }
 
-/* `user`'s shell on a terminal: `keys` is its standard input (receive), `screen` its standard output (send) - the pty's shell ends - with TERM `term`. `peer` is the client's address, for logind's log. `proof` (the bytes the client signed) and `signature` (64 bytes) are the proof, by `key`. Answered Answer; the handles are taken whatever it answers. Handles: answer, keys, screen, session. Its length, or 0 if it does not fit. */
+/* `user`'s shell on a terminal: `keys` is its standard input (receive), `screen` its standard output (send) - the pty's shell ends - with TERM `term`. `peer` is the client's address, for logind's log. `proof` (the bytes the client signed) and `signature` (64 bytes: Ed25519's, or ECDSA's r || s over SHA-256 for a P-256 `key`) are the proof, by `key` (32 or 65 bytes, as Check's). Answered Answer; the handles are taken whatever it answers. Handles: answer, keys, screen, session. Its length, or 0 if it does not fit. */
 static inline size_t login_shell_encode(unsigned char *out, size_t room, const void *user, size_t user_length, const void *peer, size_t peer_length, const void *key, size_t key_length, const void *signature, size_t signature_length, const void *proof, size_t proof_length, const void *term, size_t term_length)
 {
     size_t at = 0;

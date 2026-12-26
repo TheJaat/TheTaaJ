@@ -1662,8 +1662,9 @@ impl Shell {
         }
     }
 
-    /// `sshkey add NAME LINE`: an Ed25519 public key line, as
-    /// `ssh-keygen` writes it into id_ed25519.pub, added to their list.
+    /// `sshkey add NAME LINE`: an Ed25519 or ECDSA P-256 public key line
+    /// (ssh-ecdsa-1), as `ssh-keygen` writes it into id_ed25519.pub or
+    /// id_ecdsa.pub, added to their list.
     fn ssh_key_add(&self, files: &Files, users: &[User], name: &str, line: &str) {
         use users::remote::AddKeyError;
         let Some(path) = self.ssh_keys_path(users, name) else { return };
@@ -1674,13 +1675,13 @@ impl Shell {
         };
         let added = match users::remote::add_key(&text, line) {
             Ok(added) => added,
-            Err(AddKeyError::NotAKey) => return self.write(b"sshkey: not an Ed25519 public key line ('ssh-ed25519 AAAA... [comment]', with no options before it)\n"),
+            Err(AddKeyError::NotAKey) => return self.write(b"sshkey: not an Ed25519 or ECDSA P-256 public key line ('ssh-ed25519 AAAA... [comment]' or 'ecdsa-sha2-nistp256 AAAA... [comment]', with no options before it)\n"),
             Err(AddKeyError::TooLong) => return self.write(b"sshkey: one line, of at most 1024 bytes\n"),
             Err(AddKeyError::Again) => return say!(self, "sshkey: {name} has that key already\n"),
             Err(AddKeyError::Full) => return say!(self, "sshkey: {name} has as many keys as a list holds ({})\n", users::remote::KEYS_MAX),
         };
         if self.write_ssh_keys(files, &path, &added).is_ok() {
-            let fingerprint = users::remote::key_line(line).map(|(key, _)| ssh::keys::fingerprint(&key)).unwrap_or_default();
+            let fingerprint = users::remote::key_line(line).map(|(key, _)| key.fingerprint()).unwrap_or_default();
             println!("[login] sshkey: a key added for a user");
             say!(self, "sshkey: {fingerprint} added for {name}\n");
         }

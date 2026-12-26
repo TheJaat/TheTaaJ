@@ -1782,12 +1782,36 @@ pub fn signs_memory(name: &str) -> bool {
     name.len() > KERNEL_PREFIX.len() && name.starts_with(KERNEL_PREFIX) && valid_name(name)
 }
 
+/// The names of the P-256 host keys (ssh-ecdsa-1): `host.ecdsa-...`, as
+/// sshd's `host.ecdsa-sha2-nistp256`. Every other host key is Ed25519.
+pub const HOST_P256_PREFIX: &str = "host.ecdsa-";
+
+/// Whether `name` is a host key's: a valid name after `host.`.
+pub fn host_key_name(name: &str) -> bool {
+    name.len() > HOST_PREFIX.len() && name.starts_with(HOST_PREFIX) && valid_name(name)
+}
+
+/// The one kind a host key named `name` may be (ssh-ecdsa-1): a P-256
+/// signing key for a name starting HOST_P256_PREFIX, else an Ed25519 one.
+/// The name fixes the kind, so whoever holds keyring.host is never handed
+/// a key of a kind it did not name - an ECDSA key where sshd expects its
+/// Ed25519 key, or the other way round.
+pub fn host_key_kind(name: &str) -> Kind {
+    if name.starts_with(HOST_P256_PREFIX) {
+        Kind::SignP256
+    } else {
+        Kind::Sign
+    }
+}
+
 /// Whether keyring.host may open or make the kept key `name` of `kind`: a
-/// valid name after `host.`, and an Ed25519 signing key. A hybrid key is
-/// not one: SSH's host key signs the exchange hash itself, and a hybrid
-/// key signs only signature blocks.
+/// host key's name, and the kind that name fixes (`host_key_kind`) - an
+/// Ed25519 signing key, or a P-256 one named `host.ecdsa-*`. A hybrid key
+/// is never one: SSH's host key signs the exchange hash itself, and a
+/// hybrid key signs only signature blocks.
 pub fn host_key_allowed(name: &str, kind: Kind) -> bool {
-    name.len() > HOST_PREFIX.len() && name.starts_with(HOST_PREFIX) && valid_name(name) && kind == Kind::Sign
+    // `host.ecdsa-` alone names no key of either kind.
+    host_key_name(name) && name != HOST_P256_PREFIX && kind == host_key_kind(name)
 }
 
 /// The longest message a host key signs (keyhost-1): SSH's exchange hash

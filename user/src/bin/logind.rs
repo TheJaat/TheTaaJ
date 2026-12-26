@@ -285,7 +285,7 @@ impl Logind {
 
     /// The keys in `name`'s list: none if it is not there or cannot be
     /// read (fail closed).
-    fn listed(&self, name: &str) -> Vec<[u8; 32]> {
+    fn listed(&self, name: &str) -> Vec<ssh::keys::PublicKey> {
         let Some(path) = remote::authorized_path(name) else { return Vec::new() };
         match self.read(&format!("/{path}"), remote::FILE_MAX) {
             Read::Text(text) => remote::listed(&text),
@@ -312,7 +312,8 @@ impl Logind {
     }
 
     fn check(&mut self, request: &wire::Check) -> u8 {
-        let Ok(key) = <[u8; 32]>::try_from(request.key) else { return BAD };
+        // 32 bytes an Ed25519 key, 65 a P-256 point (ssh-ecdsa-1).
+        let Some(key) = ssh::keys::PublicKey::from_raw(request.key) else { return BAD };
         if !self.checks.allow(request.user, now_ms()) {
             println!("[logind] check: too many for one name in a minute: refused");
             return REFUSED;
@@ -330,13 +331,15 @@ impl Logind {
     /// The checks every start makes (the module's header): the user, or
     /// why not - in the log, with the peer, never to the client.
     fn admit(&mut self, user: &str, peer: &str, key: &[u8], signature: &[u8], proof: &[u8]) -> Result<(User, u64), u8> {
-        let (Ok(key), Ok(signature)) = (<[u8; 32]>::try_from(key), <[u8; 64]>::try_from(signature)) else { return Err(BAD) };
+        // The key: 32 bytes Ed25519, 65 a P-256 point on the curve; the
+        // signature 64 raw bytes either way (ssh-ecdsa-1).
+        let (Some(key), Ok(signature)) = (ssh::keys::PublicKey::from_raw(key), <[u8; 64]>::try_from(signature)) else { return Err(BAD) };
         // The peer is sshd's text: shown only as an address may be
         // written, never as lines of its own in the log.
         let peer = if !peer.is_empty() && peer.bytes().all(|b| b.is_ascii_alphanumeric() || b".:[]%-".contains(&b)) { peer } else { "an address not shown" };
         let start = self.users();
         let refused = |why: Refusal| {
-            println!("[logind] {} from {peer}, key {}: refused - {}", said(&start, user), ssh::keys::fingerprint(&key), why.describe());
+            println!("[logind] {} from {peer}, key {}: refused - {}", said(&start, user), key.fingerprint(), why.describe());
             REFUSED
         };
         let admins = self.admins_allowed();
@@ -350,7 +353,7 @@ impl Logind {
         // remembers costs keyd nothing; keyd's record is used up here.
         remote::signed_just_now(self.admin.as_ref().map(|admin| admin.fresh(&id))).map_err(refused)?;
         let session = self.sessions.begin(found.number).map_err(refused)?;
-        println!("[logind] user {} from {peer}, key {}: logged in (session {session}){}", found.number, ssh::keys::fingerprint(&key), if found.admin { ", an administrator" } else { "" });
+        println!("[logind] user {} from {peer}, key {}: logged in (session {session}){}", found.number, key.fingerprint(), if found.admin { ", an administrator" } else { "" });
         Ok((found, session))
     }
 

@@ -53,6 +53,13 @@
 #                                key kept by keyd, said the same at both
 #                                starts (sshd-k7)                 session 7
 #   service status sshd          typed on the machine: running, on at boot
+#   ann's ECDSA key, with only the machine's ECDSA host key known
+#                                (ssh-ecdsa-1: HostKeyAlgorithms
+#                                ecdsa-sha2-nistp256): keyd's P-256 host
+#                                key, host.ecdsa-sha2-nistp256, signs the
+#                                exchange; ann's ecdsa-sha2-nistp256 key,
+#                                added with sshkey, let in   session 8
+#   a stranger's ECDSA key       refused
 #   setting set ssh.admins yes   typed on the machine, whose shell has
 #                                every name: `setting` is given
 #                                settings.admin (settings-guard-1), the
@@ -61,7 +68,7 @@
 #                                now let in, as an administrator; and her
 #                                remote session (REMOTE_NAMES: settings
 #                                to read only) cannot turn it off
-#                                                                 session 8
+#                                                                 session 9
 #   setting get ssh.admins       typed on the machine: still yes
 #
 # That a program holding settings.change alone - as the terminal and the
@@ -112,6 +119,9 @@ rm -rf "$WORK" && mkdir -p "$WORK" || fail "cannot make $WORK"
 for key in ada ann bob stranger; do
     ssh-keygen -q -t ed25519 -N '' -C "$key@host" -f "$WORK/$key" || fail "ssh-keygen could not make $key's key"
 done
+for key in ann_ecdsa stranger_ecdsa; do
+    ssh-keygen -q -t ecdsa -b 256 -N '' -C "ecdsa@host" -f "$WORK/$key" || fail "ssh-keygen could not make $key"
+done
 pub() { cut -d' ' -f1,2,3 "$WORK/$1.pub"; }
 
 port=$(free_port)
@@ -121,6 +131,9 @@ printf 'echo one from sh\nexit 5\n' > "$WORK/script"
 RING=sesame-ring-5
 
 OPTIONS="-F /dev/null -p $port -o IdentitiesOnly=yes -o BatchMode=yes -o ConnectTimeout=30 -o StrictHostKeyChecking=yes -o UserKnownHostsFile=$WORK/known_hosts -o LogLevel=ERROR"
+# The same with only the machine's ECDSA host key known and asked for
+# (ssh-ecdsa-1); ssh takes an option's first value, so not appended.
+ECDSA_OPTIONS="-F /dev/null -p $port -o IdentitiesOnly=yes -o BatchMode=yes -o ConnectTimeout=30 -o StrictHostKeyChecking=yes -o UserKnownHostsFile=$WORK/known_hosts_ecdsa -o HostKeyAlgorithms=ecdsa-sha2-nistp256 -o LogLevel=ERROR"
 # login NAME KEY USER COMMAND: its output, errors and status in $WORK.
 login() {
     name=$1 key=$2 user=$3
@@ -130,16 +143,21 @@ login() {
     echo $? > "$WORK/$name.code"
 }
 (
+    # Ten minutes: the keys typed before sshd listens (ssh-ecdsa-1's
+    # ECDSA line made it more than the five minutes this was).
     waited=0
     until grep -aq 'sshd: listening on port 22 for the machine' "$LOG" 2>/dev/null; do
-        [ $waited -ge 600 ] && exit 1
+        [ $waited -ge 1200 ] && exit 1
         sleep 0.5
         waited=$((waited + 1))
     done
     # The machine's host key, as sshd said it: the only one trusted.
-    hostkey=$(tr -d '\r' < "$LOG" | grep -a "^sshd: the machine's host key: " | head -1 | sed "s/^sshd: the machine's host key: //" | cut -d' ' -f1,2)
+    hostkey=$(tr -d '\r' < "$LOG" | grep -a "^sshd: the machine's host key: ssh-ed25519 " | head -1 | sed "s/^sshd: the machine's host key: //" | cut -d' ' -f1,2)
     [ -n "$hostkey" ] || exit 1
     printf '[127.0.0.1]:%s %s\n' "$port" "$hostkey" > "$WORK/known_hosts"
+    # And its ECDSA one (ssh-ecdsa-1), alone in a known_hosts of its own.
+    ecdsakey=$(tr -d '\r' < "$LOG" | grep -a "^sshd: the machine's host key: ecdsa-sha2-nistp256 " | head -1 | sed "s/^sshd: the machine's host key: //" | cut -d' ' -f1,2)
+    [ -n "$ecdsakey" ] && printf '[127.0.0.1]:%s %s\n' "$port" "$ecdsakey" > "$WORK/known_hosts_ecdsa"
     login home ann ann 'pwd; cat hers; ls /home; cat /etc/users; cat /system/share/probe; echo user $USER'
     login status ann ann 'exit 3'
     login annasbob ann bob 'echo no'
@@ -166,6 +184,14 @@ login() {
         waited=$((waited + 1))
     done
     login again ann ann 'echo again'
+    # ECDSA both ways (ssh-ecdsa-1): only the ECDSA host key known and
+    # asked for, ann's ECDSA key; then a stranger's ECDSA key.
+    # shellcheck disable=SC2086
+    ssh $ECDSA_OPTIONS -i "$WORK/ann_ecdsa" ann@127.0.0.1 'echo ecdsa $USER' < /dev/null > "$WORK/ecdsa.out" 2> "$WORK/ecdsa.err"
+    echo $? > "$WORK/ecdsa.code"
+    # shellcheck disable=SC2086
+    ssh $ECDSA_OPTIONS -i "$WORK/stranger_ecdsa" ann@127.0.0.1 'echo no' < /dev/null > "$WORK/ecdsastranger.out" 2> "$WORK/ecdsastranger.err"
+    echo $? > "$WORK/ecdsastranger.code"
     # An administrator once ssh.admins is yes (settings-guard-1): set on
     # the machine through settings.admin, which only an administrator's
     # session (and the machine's shell) has.
@@ -184,13 +210,14 @@ peer=$!
 # then kills sshd under the sixth.
 STEPS="see~~:ready,-,type,a,command $(useradd ada sesame-ada-3) $(useradd ann sesame-ann-7) $(useradd bob sesame-bob-4) \
 $(line "sshkey add ann $(pub ann)") $(line "sshkey add bob $(pub bob)") $(line "sshkey add ada $(pub ada)") \
+$(line "sshkey add ann $(pub ann_ecdsa)") \
 $(line 'echo hers > /home/ann/hers') $(line 'sshkey list ann') \
 $(line "echo $RING > ring") $(line 'keyring unlock < ring') see~~:keyring:,unlocked $(line 'rm ring') \
 see~~:listening,on,port,22,for \
 see~~:session,1,ended see~~:session,2,ended see~~:session,3,ended see~~:session,4,ended see~~:session,5,ended \
 see~~:(session,6) $(line 'service kill sshd') see~~:session,6,ended see~~:listening,on,port,22,for \
 see~~:session,7,ended $(line 'service status sshd') \
-$(line 'setting set ssh.admins yes') see~~:session,8,ended $(line 'setting get ssh.admins')"
+$(line 'setting set ssh.admins yes') see~~:session,9,ended $(line 'setting get ssh.admins')"
 NETDEV="user,id=n0,hostfwd=tcp:127.0.0.1:$port-:22"
 echo "Booting with the machine's sshd: ann, bob and others log in from this host through logind (log: $LOG)..."
 DISK="$DISK" SMP=2 KEYS="$STEPS" QEMU_ARGS="-netdev $NETDEV -device ${NIC:-virtio-net-pci},netdev=n0" \
@@ -233,6 +260,8 @@ KEPT=$(text "$LOG" | grep -an '^\[init\] started sshd, kept on at boot' | head -
 said '^keyring: unlocked \(a new ring, made with this passphrase\)' "the system key ring was not made"
 said '^sshd: listening on port 22 for the machine.s users, through logind; host key SHA256:' "the machine's sshd did not start on port 22"
 said "^sshd: the machine's host key: ssh-ed25519 AAAA" "the machine's sshd did not say its host key"
+said "^sshd: the machine's host key: ecdsa-sha2-nistp256 AAAAE2VjZHNh" "the machine's sshd did not say its ECDSA host key (keyd's kind 5)"
+said '^sshkey: SHA256:[^ ]+ added for ann' "sshkey did not add ann's keys"
 # 1: ann, as herself, in her view.
 code home 0 "ann's command did not run"
 out home '^/home/ann$' "ann's command did not start in her home"
@@ -279,14 +308,22 @@ code forever 255 "a connection whose sshd was killed did not end as a lost one"
 said '^\[init\] killing sshd, when asked' "sshd was not killed"
 said '^\[logind\] user 1001.s session 6 ended' "logind did not end ann's command when sshd went"
 [ "$(text "$LOG" | grep -ac '^sshd: listening on port 22 for the machine')" -ge 2 ] || fail "init did not start sshd again after it was killed"
-# 7: the same host key at both starts (keyd's, sshd-k7), and the client
-# that trusted the first took the second.
-[ "$(text "$LOG" | grep -a "^sshd: the machine's host key: " | sort -u | wc -l)" -eq 1 ] \
-    || fail "the host key changed when sshd started again: $(text "$LOG" | grep -a "^sshd: the machine's host key: " | tr '\n' ' ')"
+# 7: the same host keys at both starts (keyd's, sshd-k7) - two of them,
+# Ed25519 and ECDSA (ssh-ecdsa-1) - and the client that trusted the
+# first took the second.
+[ "$(text "$LOG" | grep -a "^sshd: the machine's host key: " | sort -u | wc -l)" -eq 2 ] \
+    || fail "the host keys changed when sshd started again: $(text "$LOG" | grep -a "^sshd: the machine's host key: " | tr '\n' ' ')"
 code again 0 "ann could not log in to the sshd init started again (its host key not the one known)"
 out again '^again$' "ann's command after sshd's restart did not run"
 said '^\[logind\] user 1001.s session 7 ended, status 0' "logind did not end ann's session 7"
 said '^sshd running.*, on at boot$' "service status sshd did not say it runs and is on at boot"
+# ECDSA (ssh-ecdsa-1): keyd's P-256 host key checked by OpenSSH, ann's
+# ECDSA key let in through logind; a stranger's refused.
+ann_ecdsa_print=$(ssh-keygen -l -f "$WORK/ann_ecdsa.pub" | cut -d' ' -f2)
+code ecdsa 0 "ann's ECDSA key, with the machine's ECDSA host key alone known, was not let in"
+out ecdsa '^ecdsa ann$' "ann's command over ECDSA did not run as ann"
+said "^\[logind\] user 1001 from 10\.0\.2\.2, key $(echo "$ann_ecdsa_print" | sed 's/[+.]/\\&/g'): logged in \(session 8\)" "logind did not log ann in with her ECDSA key"
+refused ecdsastranger "a stranger's ECDSA key"
 # 8: ssh.admins (settings-guard-1): set by the machine's `setting` on
 # settings.admin, then ada is let in; her remote session cannot turn it
 # off again.
@@ -296,12 +333,12 @@ text "$LOG" | grep -aq '^\[settings\] ssh.admins: refused' && fail "settingsd re
 code admin2 0 "ada, an administrator once ssh.admins is yes, was not let in"
 out admin2 '^admin ada$' "ada's command did not run as ada"
 out admin2 '^set 1$' "ada's remote session changed ssh.admins: a remote session has the settings to read only"
-said '^\[logind\] user 1000 from 10\.0\.2\.2, key SHA256:[^ ]+: logged in \(session 8\), an administrator' "logind did not log ada in as an administrator"
-said '^\[logind\] user 1000.s session 8 ended' "logind did not end ada's session 8"
+said '^\[logind\] user 1000 from 10\.0\.2\.2, key SHA256:[^ ]+: logged in \(session 9\), an administrator' "logind did not log ada in as an administrator"
+said '^\[logind\] user 1000.s session 9 ended' "logind did not end ada's session 9"
 text "$LOG" | grep -aq '^\[settings\] ssh.admins=no' && fail "ssh.admins was turned off from ada's remote session"
 # keyd signed every session id (keyhost-1's Fresh): none refused for it.
 text "$LOG" | grep -aq 'did not sign its session id' && fail "logind refused a session id as not signed by the host key just now"
 text "$LOG" | grep -aE 'sshd: .*(panicked|page fault)|"sshd" killed|\[logind\] .*panicked' | head -1 | grep -q . && fail "sshd or logind failed: $(text "$LOG" | grep -aE 'panicked|page fault' | head -1)"
 grep -a 'has not answered for' "$LOG" && fail "a service stopped answering during the test"
-echo "sshusers: the machine's sshd (net.ssh, login.remote and keyring.host only), kept on at boot by the disk, on port 22 through logind - bob cannot turn it on or off, ann and bob each as themselves in their own views, exit 3's status, ann's key as bob, a stranger and an administrator refused, ssh -tt's shell, ssh -T's sh, a session ended when sshd was killed, the same host key from keyd after init started it again, an administrator let in once the machine's setting set ssh.admins on settings.admin, and not able to turn it off over SSH"
+echo "sshusers: the machine's sshd (net.ssh, login.remote and keyring.host only), kept on at boot by the disk, on port 22 through logind - bob cannot turn it on or off, ann and bob each as themselves in their own views, exit 3's status, ann's key as bob, a stranger and an administrator refused, ssh -tt's shell, ssh -T's sh, a session ended when sshd was killed, the same host keys from keyd after init started it again, keyd's ECDSA P-256 host key and ann's ECDSA key, an administrator let in once the machine's setting set ssh.admins on settings.admin, and not able to turn it off over SSH"
 exit 0

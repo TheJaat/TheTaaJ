@@ -262,12 +262,14 @@ impl Keyring {
 
     /// keyring.host's (keyhost-1): the machine's host key `name` (a name
     /// starting `host.`, as `host.ssh-ed25519`), made - an Ed25519 key,
-    /// kept in the system ring - if there is none yet. The ring must be
+    /// or for a `host.ecdsa-*` name a P-256 one (ssh-ecdsa-1:
+    /// `keyring::host_key_kind`), kept in the system ring - if there is
+    /// none yet. The ring must be
     /// unlocked: LOCKED otherwise, and `wait_unlocked("")` says when it
     /// is. Two programs making it at once: the second's EXISTS is taken as
     /// "open it".
     pub fn host_key(&self, name: &str) -> Result<Key, KeyError> {
-        self.open_or_make(Kind::Sign, name)
+        self.open_or_make(keyring::host_key_kind(name), name)
     }
 
     /// keyring.bluetooth's (bt-keyring-1): the Bluetooth key `name` (a

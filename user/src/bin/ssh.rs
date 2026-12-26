@@ -1,6 +1,7 @@
 //! ssh - runs a command on another machine over SSH (K185; ssh-1):
 //!
 //!   ssh [-v] [-n] [-i KEY] [-p PORT] [-o OPTION=VALUE]... [USER@]HOST COMMAND...
+//!   ssh -y [-i KEY]
 //!
 //! USER is $USER when it is not given.
 //!
@@ -9,8 +10,13 @@
 //! command's output had and how many new key exchanges the server asked
 //! for on the way (its RekeyLimit).
 //!
-//! KEY is an OpenSSH Ed25519 private key without a passphrase
-//! (`ssh-keygen -t ed25519 -N ''`), by default $HOME/.ssh/id_ed25519.
+//! KEY is an OpenSSH private key without a passphrase, Ed25519 or ECDSA
+//! P-256 (`ssh-keygen -t ed25519 -N ''`, `-t ecdsa -b 256`; ssh-ecdsa-1),
+//! by default $HOME/.ssh/id_ed25519. Or `keyring:NAME`: the kept key
+//! NAME in the user's own key ring (the session's "keyring"), an Ed25519
+//! signing key or a P-256 one (`keyring make sign-p256 NAME`) - it signs
+//! in keyd, and never comes here. `ssh -y -i KEY` prints KEY's public
+//! line, for the server's authorized_keys, and ends.
 //! The host's key is checked against known_hosts ($HOME/.ssh/known_hosts,
 //! or `-o UserKnownHostsFile=FILE`): a host it does not know is refused,
 //! unless `-o StrictHostKeyChecking=accept-new`, which takes the key and
@@ -39,8 +45,9 @@ use alloc::vec::Vec;
 
 use crypto::Chosen;
 use fileserver::protocol::Status;
-use ssh::keys::{self, Known};
+use ssh::keys::{self, Known, PublicKey, Signing};
 use ssh::{Client, Config, Exit};
+use taaj::keyring::{Key, Keyring, Kind};
 use taaj::files::{FileError, Files};
 use taaj::net::{Ipv4, Net};
 use taaj::{eprint, eprintln};
@@ -60,8 +67,47 @@ const INPUT_AHEAD: usize = 256 * 1024;
 const FAILED: i64 = 255;
 
 fn usage() -> i64 {
-    eprintln!("usage: ssh [-v] [-n] [-i KEY] [-p PORT] [-o StrictHostKeyChecking=yes|accept-new] [-o UserKnownHostsFile=FILE] [-o SendEnv=NAME] [USER@]HOST COMMAND...");
+    eprintln!("usage: ssh [-v] [-n] [-i KEY|keyring:NAME] [-p PORT] [-o StrictHostKeyChecking=yes|accept-new] [-o UserKnownHostsFile=FILE] [-o SendEnv=NAME] [USER@]HOST COMMAND...\n       ssh -y [-i KEY|keyring:NAME]");
     2
+}
+
+/// A user's key kept in their ring (ssh-ecdsa-1): keyd signs with it,
+/// and gives its public key; the secret never comes here.
+struct RingKey {
+    key: Key,
+    algorithm: &'static str,
+}
+
+impl ssh::Signer for RingKey {
+    fn algorithm(&self) -> &'static str {
+        self.algorithm
+    }
+
+    fn public(&mut self) -> Option<PublicKey> {
+        PublicKey::from_raw(&self.key.public_key().ok()?)
+    }
+
+    fn sign(&mut self, data: &[u8]) -> Option<[u8; 64]> {
+        // keyd's Sign: Ed25519's signature, or for a P-256 key ECDSA's
+        // r || s over SHA-256 of the bytes - what SSH signs with each.
+        self.key.sign(data).ok()
+    }
+}
+
+/// `keyring:NAME`'s key: opened in the session's ring, of a kind SSH
+/// signs with.
+fn ring_key(name: &str) -> Result<Signing, String> {
+    let ring = Keyring::new().ok_or_else(|| String::from("keyring: no key ring for this program (a user's session has one)"))?;
+    let key = ring.open(name).map_err(|error| format!("keyring:{name}: {}", error.describe()))?;
+    let algorithm = match key.describe().map_err(|error| format!("keyring:{name}: {}", error.describe()))? {
+        (Kind::Sign, _) => keys::ED25519,
+        (Kind::SignP256, _) => keys::ECDSA_P256,
+        _ => return Err(format!("keyring:{name}: not a key SSH signs with (keyring make sign-p256 NAME, or sign NAME)")),
+    };
+    let mut signing = Signing::Signer(alloc::boxed::Box::new(RingKey { key, algorithm }));
+    // Its public key now, so a key keyd cannot give is said here.
+    signing.public().ok_or_else(|| format!("keyring:{name}: keyd gave no public key"))?;
+    Ok(signing)
 }
 
 fn address(text: &str) -> Option<Ipv4> {
@@ -83,6 +129,22 @@ fn read(files: &Files, path: &str) -> Result<Option<Vec<u8>>, String> {
     }
 }
 
+/// Our key: `keyring:NAME`'s, or a key file's (Ed25519 or ECDSA P-256).
+fn load_key(files: &Files, key_path: &str) -> Result<Signing, String> {
+    if let Some(name) = key_path.strip_prefix("keyring:") {
+        return ring_key(name);
+    }
+    match read(files, key_path) {
+        Ok(Some(mut text)) => {
+            let key = core::str::from_utf8(&text).map_err(|_| keys::KeyError::NotAKey).and_then(keys::any_private_key::<Chosen>);
+            crypto::ct::wipe(&mut text);
+            key.map(Signing::from).map_err(|error| format!("{key_path}: {}", error.describe()))
+        }
+        Ok(None) => Err(format!("{key_path}: no such key (-i names one)")),
+        Err(error) => Err(error),
+    }
+}
+
 fn main() -> i64 {
     let line = taaj::command_line();
     let home = line.environment.iter().find_map(|word| word.strip_prefix("HOME=")).map(String::from);
@@ -99,9 +161,11 @@ fn main() -> i64 {
     let mut port = 22u16;
     let mut words = line.arguments.iter();
     let mut destination = None;
+    let mut print_public = false;
     while let Some(word) = words.next() {
         match word.as_str() {
             "-v" => verbose = true,
+            "-y" => print_public = true,
             "-n" => no_input = true,
             "-i" => match words.next() {
                 Some(path) => key_path = path.clone(),
@@ -128,6 +192,32 @@ fn main() -> i64 {
         }
     }
     let command: Vec<&str> = words.map(String::as_str).collect();
+    if print_public {
+        if destination.is_some() {
+            return usage();
+        }
+        let Some(files) = taaj::file_service() else {
+            eprintln!("ssh: no files for this program");
+            return FAILED;
+        };
+        let mut identity = match load_key(&files, &key_path) {
+            Ok(identity) => identity,
+            Err(why) => {
+                eprintln!("ssh: {why}");
+                return FAILED;
+            }
+        };
+        return match identity.public() {
+            Some(public) => {
+                taaj::println!("{}", public.line());
+                0
+            }
+            None => {
+                eprintln!("ssh: {key_path}: no public key");
+                FAILED
+            }
+        };
+    }
     let (Some(destination), false) = (destination, command.is_empty()) else {
         return usage();
     };
@@ -150,24 +240,10 @@ fn main() -> i64 {
         eprintln!("ssh: no files for this program");
         return FAILED;
     };
-    let identity = match read(&files, &key_path) {
-        Ok(Some(mut text)) => {
-            let identity = core::str::from_utf8(&text).map_err(|_| keys::KeyError::NotAKey).and_then(keys::private_key::<Chosen>);
-            crypto::ct::wipe(&mut text);
-            match identity {
-                Ok(identity) => identity,
-                Err(error) => {
-                    eprintln!("ssh: {key_path}: {}", error.describe());
-                    return FAILED;
-                }
-            }
-        }
-        Ok(None) => {
-            eprintln!("ssh: {key_path}: no such key (-i names one)");
-            return FAILED;
-        }
-        Err(error) => {
-            eprintln!("ssh: {error}");
+    let identity = match load_key(&files, &key_path) {
+        Ok(identity) => identity,
+        Err(why) => {
+            eprintln!("ssh: {why}");
             return FAILED;
         }
     };
@@ -224,7 +300,7 @@ fn main() -> i64 {
                 Known::Yes => None,
                 Known::Unknown if accept_new => match files.append(&known_path, keys::known_line(host, port, &key).as_bytes()) {
                     Ok(_) => {
-                        eprintln!("ssh: added {}'s key ({}) to {known_path}", keys::host_name(host, port), keys::fingerprint(&key));
+                        eprintln!("ssh: added {}'s key ({}) to {known_path}", keys::host_name(host, port), key.fingerprint());
                         None
                     }
                     Err(error) => Some(format!("{known_path}: {}", error.describe())),
@@ -232,12 +308,12 @@ fn main() -> i64 {
                 Known::Unknown => Some(format!(
                     "{}'s key ({}) is not in {known_path}; -o StrictHostKeyChecking=accept-new takes it and adds it there",
                     keys::host_name(host, port),
-                    keys::fingerprint(&key)
+                    key.fingerprint()
                 )),
                 Known::Changed => Some(format!(
                     "{}'s key ({}) is NOT the one in {known_path}: someone may be in the middle, or the host's key changed. Refused",
                     keys::host_name(host, port),
-                    keys::fingerprint(&key)
+                    key.fingerprint()
                 )),
                 Known::Revoked => Some(format!("{}'s key is revoked in {known_path}", keys::host_name(host, port))),
             };
@@ -249,7 +325,7 @@ fn main() -> i64 {
             }
             if verbose {
                 if let Some(n) = client.negotiated() {
-                    eprintln!("ssh: {}; {}, {} out, {} in; host key {} checked", client.server_version(), n.method.name(), n.out.name(), n.into.name(), keys::fingerprint(&key));
+                    eprintln!("ssh: {}; {}, {} out, {} in; host key {} checked", client.server_version(), n.method.name(), n.out.name(), n.into.name(), key.fingerprint());
                 }
             }
             if let Err(error) = client.trust_host_key() {

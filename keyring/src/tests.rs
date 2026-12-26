@@ -1185,6 +1185,21 @@ fn host_keys_are_sign_keys_named_host() {
     assert!(!host_key_allowed("host.ssh-ed25519", Kind::Seal));
     assert!(!host_key_allowed("host.ssh-ed25519", Kind::Derive));
     assert!(!host_key_allowed("host.ssh-ed25519", Kind::SignHybrid));
+    // ssh-ecdsa-1: a P-256 host key named host.ecdsa-*, and only there.
+    assert!(host_key_allowed("host.ecdsa-sha2-nistp256", Kind::SignP256));
+    assert!(host_key_allowed("host.ecdsa-x", Kind::SignP256));
+    assert!(!host_key_allowed("host.ecdsa-sha2-nistp256", Kind::Sign), "the name fixes the kind");
+    assert!(!host_key_allowed("host.ssh-ed25519", Kind::SignP256), "the name fixes the kind");
+    assert!(!host_key_allowed("host.ecdsa-", Kind::SignP256), "a prefix alone");
+    assert!(!host_key_allowed("host.ecdsa-", Kind::Sign), "nor is it an Ed25519 key's name");
+    assert!(!host_key_allowed("ecdsa-sha2-nistp256", Kind::SignP256));
+    assert!(!host_key_allowed("host.ecdsa-Bad", Kind::SignP256));
+    assert!(!host_key_allowed("host.ecdsa-sha2-nistp256", Kind::Seal));
+    assert_eq!(host_key_kind("host.ecdsa-sha2-nistp256"), Kind::SignP256);
+    assert_eq!(host_key_kind("host.ssh-ed25519"), Kind::Sign);
+    assert_eq!(host_key_kind("host.ecdsa"), Kind::Sign);
+    assert!(host_key_name("host.ecdsa-sha2-nistp256") && host_key_name("host.ssh-ed25519"));
+    assert!(!host_key_name("host.") && !host_key_name("kernel.sign"));
 }
 
 #[test]
