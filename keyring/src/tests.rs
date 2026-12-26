@@ -1789,6 +1789,10 @@ fn a_seal_moves_the_counter_on_before_it_seals_for_the_value_above() {
     assert_eq!(seal_steps(u64::MAX - 2), Some(SealSteps { first: u64::MAX - 1, epoch: u64::MAX }));
     assert_eq!(seal_steps(u64::MAX - 1), None);
     assert_eq!(seal_steps(u64::MAX), None);
+    // TpmForget (ninth review): two on, past a copy one above the counter.
+    assert_eq!(forget_target(4), Some(6));
+    assert_eq!(forget_target(u64::MAX - 2), Some(u64::MAX));
+    assert_eq!(forget_target(u64::MAX - 1), None);
 }
 
 /// The model (seventh and eighth reviews): the TPM's counter, the ring's
@@ -1833,6 +1837,11 @@ mod model {
         /// never unseal again), in place or staged: the attacker keeps them
         /// all. Sorted.
         copies: Vec<u64>,
+        /// The epoch of the copies in place.
+        in_place: Option<u64>,
+        /// keyd's `first_unseals`: that the copies in place unseal, so
+        /// settling seals nothing.
+        believed: bool,
     }
 
     fn insert(list: &mut Vec<u64>, value: u64) {
@@ -1843,7 +1852,7 @@ mod model {
 
     impl World {
         fn new(counter: u64, sealed: u64, v1: bool, copies: &[u64]) -> World {
-            World { counter, sealed, v1, written: alloc::vec![sealed], staged: None, copies: copies.to_vec() }
+            World { counter, sealed, v1, written: alloc::vec![sealed], staged: None, copies: copies.to_vec(), in_place: copies.last().copied(), believed: !copies.is_empty() }
         }
         fn forget_passed(&mut self) {
             let counter = self.counter;
@@ -1876,6 +1885,8 @@ mod model {
         Restage(usize),
         /// Something else increments the counter.
         Bump,
+        /// TpmForget: the copies removed and the counter moved on.
+        Forget,
         /// A start's roll forward of staged copies, cut at this increment
         /// (happening or not), or not cut.
         Start(Option<(u64, bool)>),
@@ -1889,6 +1900,11 @@ mod model {
         /// The most increments one move makes, and the most a staged copy
         /// may be rolled forward by.
         moves: u64,
+        /// Where TpmForget moves the counter from its value.
+        forget: fn(u64) -> u64,
+        /// Whether `first_unseals` is cleared before the seal's first
+        /// increment (the ninth review), or only when it completes.
+        clears: bool,
     }
 
     fn eighth(counter: u64, _sealed: u64) -> Option<(Option<u64>, u64)> {
@@ -1907,8 +1923,20 @@ mod model {
         Some((Some(first), first.checked_add(1)?))
     }
 
-    const OURS: Rule = Rule { plan: eighth, records: false, moves: 1 };
-    const SEVENTH: Rule = Rule { plan: seventh, records: true, moves: REACH };
+    fn forget_ours(counter: u64) -> u64 {
+        forget_target(counter).expect("not at the counter's end")
+    }
+    fn forget_one(counter: u64) -> u64 {
+        counter + 1
+    }
+    const OURS: Rule = Rule { plan: eighth, records: false, moves: 1, forget: forget_ours, clears: true };
+    const SEVENTH: Rule = Rule { plan: seventh, records: true, moves: REACH, forget: forget_one, clears: false };
+    /// d5fb7fdc0's keyd, before the ninth review: TpmForget one step on,
+    /// and `first_unseals` kept through a seal failing past its first
+    /// increment.
+    const EIGHTH_COMMIT: Rule = Rule { plan: eighth, records: false, moves: 1, forget: forget_one, clears: false };
+    const FORGET_ONE: Rule = Rule { forget: forget_one, ..OURS };
+    const KEEPS_BELIEF: Rule = Rule { clears: false, ..OURS };
 
     /// Increments toward `target`, at most `cap`, cut at the `fail`-th:
     /// Ok(true) when there, Ok(false) when cut, Err when the cap would be
@@ -1945,6 +1973,11 @@ mod model {
                 Fail::First(at, happened) => Some((at, happened)),
                 _ => None,
             };
+            // keyd clears its belief before it asks for the increment
+            // (ninth review: an increment whose answer is lost happened).
+            if rule.clears {
+                world.believed = false;
+            }
             let there = increment(world, first, rule.moves, cut)?;
             world.forget_passed();
             if !there || world.counter != first {
@@ -1989,7 +2022,32 @@ mod model {
             return Err(format!("a copy for {old} still unseals after the seal for {epoch}, from {before:?}"));
         }
         world.forget_passed();
+        (world.in_place, world.believed) = (Some(epoch), true);
         Ok(true)
+    }
+
+    /// keyd's belief after a step of its own that moved the counter:
+    /// `first_unseals` only while the copies in place do unseal (else KernelSettle and TpmForgetNext
+    /// would seal nothing, and the next start ask for the passphrase).
+    fn belief(world: &World) -> Result<(), String> {
+        match (world.believed, world.in_place) {
+            (true, Some(epoch)) if epoch >= world.counter => Ok(()),
+            (true, _) => Err(format!("keyd believes the copies in place unseal, but the counter passed them: {world:?}")),
+            (false, _) => Ok(()),
+        }
+    }
+
+    /// TpmForget: every file removed, the counter moved `rule.forget` on;
+    /// no copy kept anywhere may unseal after it.
+    fn forget(world: &mut World, rule: &Rule) -> Result<(), String> {
+        let before = world.clone();
+        world.counter = (rule.forget)(world.counter);
+        (world.staged, world.in_place, world.believed) = (None, None, false);
+        world.forget_passed();
+        match world.copies.first() {
+            Some(copy) => Err(format!("a copy for {copy} still unseals after TpmForget, from {before:?}")),
+            None => Ok(()),
+        }
     }
 
     /// The start's roll forward (`staged_fate`, the rule's bound): the
@@ -2006,18 +2064,24 @@ mod model {
         }
         if world.counter == staged {
             world.staged = None;
+            (world.in_place, world.believed) = (Some(staged), true);
             if let Some(old) = before.copies.iter().find(|&&copy| copy > staged && before.counter < staged) {
                 return Err(format!("a copy for {old} still unseals after the roll forward to {staged}, from {before:?}"));
             }
-        } else if world.counter > staged || staged - world.counter > rule.moves {
-            world.staged = None;
+        } else {
+            if world.counter > staged || staged - world.counter > rule.moves {
+                world.staged = None;
+            }
+            // The start tries the copies in place: keyd believes what it
+            // finds.
+            world.believed = world.in_place.is_some_and(|epoch| epoch >= world.counter);
         }
         world.forget_passed();
         Ok(())
     }
 
     fn ops() -> Vec<Op> {
-        let mut ops = alloc::vec![Op::Unknown, Op::Bump, Op::Start(None)];
+        let mut ops = alloc::vec![Op::Unknown, Op::Bump, Op::Forget, Op::Start(None)];
         ops.extend((0..3).map(Op::Rollback));
         ops.extend((0..3).map(Op::Restage));
         let mut fails = alloc::vec![Fail::None, Fail::Seal, Fail::Record, Fail::Stage];
@@ -2073,8 +2137,17 @@ mod model {
                         return Some((trail.clone(), why));
                     }
                 }
+                Op::Forget => {
+                    if let Err(why) = forget(&mut next, rule) {
+                        trail.push(op);
+                        return Some((trail.clone(), why));
+                    }
+                }
                 Op::Seal(fail) => {
-                    if let Err(why) = seal(&mut next, rule, fail) {
+                    // keyd's belief checked where its own increment moved
+                    // the counter (one from outside it cannot know of).
+                    let from = next.counter;
+                    if let Err(why) = seal(&mut next, rule, fail).and_then(|_| if next.counter > from { belief(&next) } else { Ok(()) }) {
                         trail.push(op);
                         return Some((trail.clone(), why));
                     }
@@ -2112,6 +2185,34 @@ mod model {
         if let Some((trail, why)) = violation(&OURS) {
             panic!("{why}\nafter {trail:?}");
         }
+    }
+
+    /// The model finds what the ninth review found in d5fb7fdc0's keyd:
+    /// TpmForget one step on leaves a copy staged by a seal cut between
+    /// its increments unsealing; and `first_unseals` kept through a seal
+    /// failing past its first increment believes ended copies unseal.
+    #[test]
+    fn the_eighth_reviews_forget_and_belief_fail_the_model() {
+        let (trail, why) = violation(&FORGET_ONE).expect("a forget one step on passes the model");
+        assert!(why.contains("after TpmForget"), "{why} after {trail:?}");
+        let (trail, why) = violation(&KEEPS_BELIEF).expect("first_unseals kept passes the model");
+        assert!(why.contains("keyd believes"), "{why} after {trail:?}");
+        assert!(violation(&EIGHTH_COMMIT).is_some());
+        // The review's own steps: a seal cut after its staging, then the
+        // forget.
+        let mut world = World::new(5, 5, false, &[5]);
+        assert_eq!(seal(&mut world, &OURS, Fail::Stage), Ok(false));
+        assert_eq!(world.copies, [7]);
+        assert!(forget(&mut world.clone(), &FORGET_ONE).is_err_and(|why| why.contains("a copy for 7")));
+        assert_eq!(forget(&mut world, &OURS), Ok(()));
+        // A seal failing at the TPM after its first increment: keyd no
+        // longer believes the ended copy in place.
+        let mut world = World::new(5, 5, false, &[5]);
+        assert_eq!(seal(&mut world, &OURS, Fail::Seal), Ok(false));
+        assert_eq!((world.counter, world.believed), (6, false));
+        let mut world = World::new(5, 5, false, &[5]);
+        assert_eq!(seal(&mut world, &KEEPS_BELIEF, Fail::Seal), Ok(false));
+        assert!(belief(&world).is_err());
     }
 
     /// The model finds what the eighth review found in the seventh

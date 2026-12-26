@@ -315,7 +315,7 @@ static inline size_t keyring_tpm_seal_encode(unsigned char *out, size_t room)
     return at;
 }
 
-/* Since version 4 (k182-3). keyring.admin's: /var/keys/ring.tpm removed - the ring unlocked by its passphrase alone from then on. NO_SUCH if there is none. Answered Answer. Handles: answer. Its length, or 0 if it does not fit. */
+/* Since version 4 (k182-3). keyring.admin's: /var/keys/ring.tpm removed - the ring unlocked by its passphrase alone from then on. NO_SUCH if there is none. The copy for the next start goes too (since version 11), and the staged ones (since version 13, j102-kernel-1); and since version 13 the TPM's epoch counter, where there is one, is moved two on - past every copy keyd could have sealed, wherever kept - with NO_SUCH too. Answered Answer. Handles: answer. Its length, or 0 if it does not fit. */
 static inline size_t keyring_tpm_forget_encode(unsigned char *out, size_t room)
 {
     size_t at = 0;

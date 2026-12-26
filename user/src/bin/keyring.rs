@@ -41,7 +41,7 @@
 //!                                  (k182-3; j102-kernel-1). Refused at a
 //!                                  BIOS start: nothing measures its kernel
 //!   keyring tpm forget             that copy removed (the TPM's counter
-//!                                  moved on: no copy of it unseals)
+//!                                  moved two on: no copy of it unseals)
 //!   keyring tpm unlock             the ring unlocked by that copy
 //!
 //! A sign-hybrid key (keyring-pq-1) is Ed25519 and ML-DSA-65; it signs

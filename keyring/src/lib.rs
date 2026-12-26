@@ -819,6 +819,16 @@ pub fn seal_steps(counter: u64) -> Option<SealSteps> {
     Some(SealSteps { first, epoch: first.checked_add(1)? })
 }
 
+/// Where TpmForget moves the TPM's counter, read at `counter` (ninth
+/// review): two above it, past every copy keyd could have sealed - a
+/// copy is for at most one above the counter (a seal cut off between its
+/// increments, its staged files kept and put back), and one increment
+/// would leave that one unsealing. None where the counter would pass its
+/// end.
+pub fn forget_target(counter: u64) -> Option<u64> {
+    counter.checked_add(2)
+}
+
 /// What a start does with copies a seal staged (`resolve_staged`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StagedFate {
