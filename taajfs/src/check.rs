@@ -1065,11 +1065,23 @@ pub struct Report {
     /// and takes this one - `fallback_words`. With it, `passed_over`
     /// (if set) was passed over for this, not for its record.
     pub fallen_back: Option<String>,
+    /// Blocks the map marks used that nothing reaches and that do not
+    /// read (a device error): kept out of use, as a mount keeps a bad
+    /// block of a record it passed over (taajfs-fallback-1). Not a
+    /// problem - the map is safe - and a repair keeps them marked; said,
+    /// so an admin knows of the bad sectors.
+    pub kept_out: Vec<u32>,
 }
 
 impl Report {
     pub fn is_clean(&self) -> bool {
         self.problems.is_empty()
+    }
+
+    /// `kept_out` in words, for fsck's line: leaked blocks kept out of
+    /// use because they would not read - bad sectors.
+    pub fn kept_out_words(&self) -> Option<String> {
+        (!self.kept_out.is_empty()).then(|| format!("{} blocks marked used that nothing reaches, kept out of use because they would not read (bad sectors): {}", self.kept_out.len(), ranges(&self.kept_out)))
     }
 }
 
@@ -1148,15 +1160,16 @@ pub fn record_read<D: BlockDevice>(device: &mut D, sb: &Superblock) -> core::res
 /// a commit cut short, which leaves the slot before it whole - the newer.
 /// With it, when the newer was passed over for a block of its record the
 /// device did not give (`record_read`'s Err), that block and why, in
-/// words: the mount and fsck say it as a fallback (taajfs-fallback-1).
-pub fn live_slot<D: BlockDevice>(device: &mut D, a: &Superblock, b: &Superblock) -> (usize, Option<String>) {
+/// words: the mount and fsck say it as a fallback, and the mount keeps
+/// the block out of use - a bad sector (taajfs-fallback-1).
+pub fn live_slot<D: BlockDevice>(device: &mut D, a: &Superblock, b: &Superblock) -> (usize, Option<(u32, String)>) {
     let (newer, older) = if b.generation > a.generation { (1, 0) } else { (0, 1) };
     let sbs = [a, b];
     let newer_read = record_read(device, sbs[newer]);
     if newer_read == Ok(true) || !record_holds(device, sbs[older]) {
         return (newer, None);
     }
-    let why = newer_read.err().map(|(number, error)| format!("block {number} of its commit record cannot be read ({error}, {RECORD_TRIES} tries)"));
+    let why = newer_read.err().map(|(number, error)| (number, format!("block {number} of its commit record cannot be read ({error}, {RECORD_TRIES} tries); it is kept out of use")));
     (older, why)
 }
 
@@ -1255,6 +1268,12 @@ pub fn slots<D: BlockDevice>(device: &mut D) -> core::result::Result<([Slot; 2],
 /// other, and why, in words. Both unreadable: `live_slot`'s pick, no
 /// words (a mount refuses the volume; a check reports what it finds).
 pub fn slots_why<D: BlockDevice>(device: &mut D) -> core::result::Result<([Slot; 2], usize, Option<String>), String> {
+    slots_pick(device).map(|(slots, live, why, _)| (slots, live, why))
+}
+
+/// `slots_why`, and the block of a passed-over record that did not read
+/// (`live_slot`), which a mount keeps out of use and so does a repair.
+fn slots_pick<D: BlockDevice>(device: &mut D) -> core::result::Result<([Slot; 2], usize, Option<String>, Option<u32>), String> {
     let mut slots = [Slot { letter: 'A', number: SUPER_A, sb: None }, Slot { letter: 'B', number: SUPER_B, sb: None }];
     for slot in slots.iter_mut() {
         let mut block = empty_block();
@@ -1264,14 +1283,15 @@ pub fn slots_why<D: BlockDevice>(device: &mut D) -> core::result::Result<([Slot;
     }
     let live = match (slots[0].sb, slots[1].sb) {
         (Some(a), Some(b)) => live_slot(device, &a, &b),
-        (Some(_), None) => return Ok((slots, 0, None)),
-        (None, Some(_)) => return Ok((slots, 1, None)),
+        (Some(_), None) => return Ok((slots, 0, None, None)),
+        (None, Some(_)) => return Ok((slots, 1, None, None)),
         (None, None) => return Err("no valid superblock in either slot".to_string()),
     };
     // Passed over for a record block that does not read: said as a
     // fallback, as the mount says it (`Volume::open`).
     let (live, unread) = live;
-    let unread = unread.map(|why| {
+    let bad = unread.as_ref().map(|(number, _)| *number);
+    let unread = unread.map(|(_, why)| {
         let (taken, passed) = (slots[live].sb.expect("valid"), slots[1 - live].sb.expect("valid"));
         fallback_words(slots[live].letter, taken.generation, slots[1 - live].letter, passed.generation, &why)
     });
@@ -1280,13 +1300,13 @@ pub fn slots_why<D: BlockDevice>(device: &mut D) -> core::result::Result<([Slot;
     // Damage alone passes a slot over: a block the device did not give
     // (`Need::Unread`) says nothing of what was written.
     let Err(Need::Damaged(why)) = mount_needs(device, &taken) else {
-        return Ok((slots, live, unread));
+        return Ok((slots, live, unread, bad));
     };
     if mount_needs(device, &passed).is_err() {
-        return Ok((slots, live, unread));
+        return Ok((slots, live, unread, bad));
     }
     let said = fallback_words(slots[other].letter, passed.generation, slots[live].letter, taken.generation, &why);
-    Ok((slots, other, Some(said)))
+    Ok((slots, other, Some(said), None))
 }
 
 /// What a mount that fell back says (fs's console, fsck's line): the
@@ -1299,7 +1319,7 @@ pub fn fallback_words(taken: char, taken_generation: u32, passed: char, passed_g
 /// Checks the volume on `device`: everything the live tree reaches, and
 /// the free map. Err: it cannot be checked at all (no valid superblock).
 pub fn check<D: BlockDevice>(device: &mut D) -> core::result::Result<Report, String> {
-    let (slots, live, fallen_back) = slots_why(device)?;
+    let (slots, live, fallen_back, bad) = slots_pick(device)?;
     let sb = slots[live].sb.expect("the live slot is valid");
     let mut walker = Walker::new(device, sb);
     let whole = walker.walk((sb.root_dir, sb.root_check), &mut |_| {});
@@ -1338,6 +1358,12 @@ pub fn check<D: BlockDevice>(device: &mut D) -> core::result::Result<Report, Str
     if let Some((record, _)) = sb.record() {
         reached.set(record as usize, true);
     }
+    // A block of the passed-over record that did not read: kept out of
+    // use, as the mount keeps it - reached, so a repair keeps it marked.
+    let mut kept_out: Vec<u32> = bad.filter(|&number| number < sb.total_blocks).into_iter().collect();
+    for &number in &kept_out {
+        reached.set(number as usize, true);
+    }
     let mut in_use = u64::from(reached.count());
 
     // The free map against the tree.
@@ -1365,6 +1391,18 @@ pub fn check<D: BlockDevice>(device: &mut D) -> core::result::Result<Report, Str
                 // reached, and are not lost but the damage's own - and
                 // repair, writing the map again, frees them anyway.
                 let damaged = problems.iter().any(|p| matches!(p.kind, Kind::Damaged | Kind::Directory));
+                // Those that do not read: bad sectors, kept out of use
+                // (taajfs-fallback-1) - reached, so a repair keeps them,
+                // damage elsewhere or not.
+                let mut block = empty_block();
+                leaked.retain(|&number| match device.read_block(number, &mut block) {
+                    Err(error) if error.what != crate::seal::SEAL_FAILED && error.what != crate::seal::KEY_ABSENT => {
+                        kept_out.push(number);
+                        reached.set(number as usize, true);
+                        false
+                    }
+                    _ => true,
+                });
                 if !leaked.is_empty() && !damaged {
                     problems.push(Problem {
                         path: "-".into(),
@@ -1426,6 +1464,7 @@ pub fn check<D: BlockDevice>(device: &mut D) -> core::result::Result<Report, Str
             _ => None,
         },
         fallen_back,
+        kept_out,
     })
 }
 
@@ -1470,6 +1509,7 @@ pub fn repair<D: BlockDevice>(mut device: D) -> core::result::Result<(D, Vec<Str
                 Ok(volume) => volume,
                 Err((device, error)) => return Err((device, format!("cannot open the volume to repair it: {error}"))),
             };
+            volume.kept_out = report.kept_out.clone();
             let result = volume.finish_repair();
             device = volume.into_device();
             if let Err(error) = result {
@@ -1577,6 +1617,8 @@ pub fn repair<D: BlockDevice>(mut device: D) -> core::result::Result<(D, Vec<Str
             Ok(volume) => volume,
             Err((device, error)) => return Err((device, format!("cannot open the volume to repair it: {error}"))),
         };
+        // Bad sectors stay kept out in the map this repair writes.
+        volume.kept_out = report.kept_out.clone();
         let mut failed = None;
         for ((_, path), (remove, sizes)) in &fixes {
             let names: Vec<&str> = path.split('/').filter(|n| !n.is_empty()).collect();

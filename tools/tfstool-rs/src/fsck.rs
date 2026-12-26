@@ -110,6 +110,9 @@ pub fn print_with<W: Write>(report: &Report, slots: Option<&SlotsReport>, out: &
     if let Some(why) = &report.fallen_back {
         writeln!(out, "fsck: fell back: {why}")?;
     }
+    if let Some(words) = report.kept_out_words() {
+        writeln!(out, "fsck: {words}")?;
+    }
     if let Some(slots) = slots {
         print_slots(slots, out)?;
     }
