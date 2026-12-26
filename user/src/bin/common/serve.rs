@@ -1066,8 +1066,15 @@ fn shared_message(name: &str, store: &mut impl Store, nodes: &Nodes, shared: &mu
     while matches!(taaj::poll(&[channel]), Ok(Some(_))) {
         let n = match taaj::receive(channel, &mut message, &mut []) {
             Ok((n, _)) => n,
-            Err(_) => {
+            // Gone only when the kernel's end closed, the object with it;
+            // any other failure leaves the object, and its pages, there,
+            // its channel read again at its next wake (the seventh review).
+            Err(error) if fileserver::shared::Shared::channel_gone(error) => {
                 gone = true;
+                break;
+            }
+            Err(error) => {
+                println!("[{name}] a shared object's message could not be read: {error:?}");
                 break;
             }
         };
@@ -1215,17 +1222,16 @@ fn shared_lingering(name: &str, store: &mut impl Store, nodes: &mut Nodes, share
     *tried = taaj::ticks();
     for id in ids {
         let Some(index) = shared.index_of(id) else { continue };
-        let errors = shared.files[index].errors();
         if shared.write_back(store, &mut KernelCalls, index).is_err() {
             continue;
         }
-        // What this write-back did, said as it is (the sixth review): a
-        // page it could not write, or every one written - the error
-        // noted when it never settled (`shared_write_back`) said only
-        // that they were not written then.
+        // Said by its own errors since it began to linger (the seventh
+        // review): a page not written (or the object gone, or a kernel
+        // at odds: noted too), or all written after all - the note of its
+        // never settling said only that they were not written then.
         let file = &shared.files[index];
-        if file.errors() != errors {
-            println!("[{name}] /{}: a shared mapping's pages settled after its last close; some could not be written: {:?}", file.path, file.error);
+        if shared.lingering_failed(index) {
+            println!("[{name}] /{}: a shared mapping's pages settled after its last close; not all were written: {:?}", file.path, file.error);
         } else if file.error_untold() {
             println!("[{name}] /{}: a shared mapping's pages written after all; the error noted while they were not was told to nobody", file.path);
         } else {
@@ -2038,7 +2044,8 @@ pub fn serve_extra<'a, S: Store>(
         // cache (j115-9).
         service.keep.arm();
         // A shared file that lingers, tried again in time (the fifth review).
-        let linger = shared_lingers(&service.shared).then(|| service.linger_tried + LINGER_TICKS);
+        // (Or a node of one removed, left to close: the seventh review.)
+        let linger = (shared_lingers(&service.shared) || service.shared.closing_left()).then(|| service.linger_tried + LINGER_TICKS);
         let until = wait.into_iter().chain(deferred).chain(power_try.map(|(when, _)| when)).chain(service.keep.look_at).chain(linger).min();
         let mut from = match taaj::port_wait(port, &mut keys, until) {
             Ok(Some(_)) => keys[0],

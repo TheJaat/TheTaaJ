@@ -64,6 +64,35 @@ This is the design after the third review (below, "Third review: one object per 
 - A mapping past 4 GiB (one memory object's most): refused by `__taaj_file_map` and `__taaj_file_share`, so libc reads it into reserved memory (RESERVE_MAX, 64 GiB of address room): whole. Not done (below).
 - The address room a shared mapping takes is its object's size from the file's start, not only the mapping's: a 4 KiB mapping at offset 1 GiB of a 1 GiB file maps 1 GiB of address space, no memory.
 
+## Seventh review
+
+The seventh review found no real bug. It confirmed:
+- the `lists_fit` arithmetic;
+- each node closed once;
+- PeerClosed as the only "gone" status;
+- no spin;
+- the retry running first.
+
+Three small fixes:
+1. **A receive error on an object's channel was taken for the object gone** (`shared_message`), which is the W3 pattern again: a live object dropped with unwritten pages. *Fix:* only PeerClosed is gone (`Shared::channel_gone`). Any other error is logged, and the channel is read again at its next wake. I checked that `retry_waiting`'s Filled::Gone comes only from a real gone: the object missing, `lose_page` false (PeerClosed only), or Supply::Gone (PeerClosed only). *Test:* `only_peer_closed_means_an_objects_channel_is_gone`.
+2. **A node left to close was not seen by the timer.** The service's wait also ends for `closing_left()`; the pass then closes the node and nothing re-arms.
+3. **The settle log goes by the file's own errors since it began to linger** (`lingered_at`, set at `linger`, after the note of its never settling; `lingering_failed`), not by the count around one write-back. A take that finds the object gone, or a page out of order (a kernel at odds), now notes DiskError for a file's object, so neither a sync nor the settle log says its pages were written. A detached object's pages go nowhere anyway. *Test:* `a_lingering_file_tells_whether_its_own_pages_failed`.
+
+**Tests:**
+- fileserver: 290 + 7 + 3 passed (shared::tests 41).
+
+**Mutants:** 3, each applied alone, all caught:
+- any receive error taken for gone (the old way);
+- the linger count left unset;
+- gone or out of order not noted.
+
+**Reviewed (seventh review):** the diff read as a reviewer before the commit:
+- The new DiskError note on Gone or out-of-order reaches only an object that is not detached. A held object cannot go: the service's strong handle keeps it.
+- A receive error other than PeerClosed breaks out of the loop, and the channel is bound again for its next wake. Kernel messages fit the buffer (HEADER + a page), so no message stays stuck.
+- The timer arm for a node to close fires once: the pass empties `closing`.
+
+Found nothing more.
+
 ## Sixth review
 
 The sixth review found no real bug. It confirmed:

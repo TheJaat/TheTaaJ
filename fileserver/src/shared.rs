@@ -308,6 +308,9 @@ pub struct SharedFile {
     /// The errors each open file (its number in the port's keys) has been
     /// told of, or counted from when it was opened.
     seen: Vec<(u64, u32)>,
+    /// Its error count when it began to linger (`Shared::linger`): an
+    /// error since is one of its lingering pages (`lingering_failed`).
+    lingered_at: u32,
 }
 
 impl SharedFile {
@@ -332,6 +335,7 @@ impl SharedFile {
             errors: 0,
             error_seen: false,
             seen: Vec::new(),
+            lingered_at: 0,
         }
     }
 
@@ -828,10 +832,33 @@ impl Shared {
     /// a rename, a removal or a new file of its name never gets its pages
     /// (the fifth review).
     pub fn linger(&mut self, index: usize, node: usize) {
-        let holds = &mut self.files[index].holds;
-        if !holds.iter().any(|&(k, _)| k == LINGER) {
-            holds.push((LINGER, node));
+        let file = &mut self.files[index];
+        if !file.holds.iter().any(|&(k, _)| k == LINGER) {
+            file.holds.push((LINGER, node));
+            // Counted past the note of its never settling (the caller's,
+            // made before): only errors after that are its pages' own.
+            file.lingered_at = file.errors;
         }
+    }
+
+    /// Whether a page of lingering file `index` could not be written since
+    /// it began to linger (the seventh review: its own error state, not
+    /// one write-back's) - else its pages are all written once it settles.
+    pub fn lingering_failed(&self, index: usize) -> bool {
+        self.files[index].errors != self.files[index].lingered_at
+    }
+
+    /// Whether a node of a lingering file removed is still to close
+    /// (`take_closing`): the service's wait ends for it (the seventh review).
+    pub fn closing_left(&self) -> bool {
+        !self.closing.is_empty()
+    }
+
+    /// Whether a receive error on an object's channel means the object is
+    /// gone: only PeerClosed (the seventh review). Any other leaves it
+    /// there, with its pages - never dropped for a failed call.
+    pub fn channel_gone(error: abi::Error) -> bool {
+        error == abi::Error::PeerClosed
     }
 
     /// The node file `index` lingers through, if it does.
@@ -1070,7 +1097,15 @@ impl Shared {
                 Take::Moving(page) => return Err(Pending { index, page }),
                 // A page out of order: a kernel at odds with this one;
                 // nothing more asked of this object.
-                Take::Taken(_) | Take::Gone => return Ok(()),
+                // Its pages are not known written then: an error noted
+                // (the seventh review), so neither a sync nor the settle
+                // log says they were. (A detached object's go nowhere.)
+                Take::Taken(_) | Take::Gone => {
+                    if !file.detached {
+                        file.note_error(Status::DiskError);
+                    }
+                    return Ok(());
+                }
                 // Not settled: asked again, as for a page moving - a
                 // lingering object stays (the sixth review: a failed call
                 // taken for "gone" ended it with dirty pages unwritten).
@@ -1293,6 +1328,9 @@ mod tests {
         fn take_dirty(&mut self, handle: u64, from: u64, out: &mut [u8]) -> (Take, u32) {
             if self.fail_takes {
                 return (Take::Failed, 0);
+            }
+            if self.gone.contains(&handle) {
+                return (Take::Gone, 0);
             }
             let object = self.object(handle);
             let mut dirty: Vec<u64> = object.dirty.iter().copied().filter(|&p| p >= from / PAGE).collect();
@@ -1739,6 +1777,35 @@ mod tests {
         shared.files.push(SharedFile::new(id, "g", 8, 1));
         let _ = shared.remove(0);
         assert!(shared.take_closing().is_empty());
+    }
+
+    #[test]
+    fn only_peer_closed_means_an_objects_channel_is_gone() {
+        assert!(Shared::channel_gone(abi::Error::PeerClosed));
+        for error in [abi::Error::Interrupted, abi::Error::InvalidArgument, abi::Error::OutOfMemory, abi::Error::QueueFull] {
+            assert!(!Shared::channel_gone(error), "{error:?}");
+        }
+    }
+
+    #[test]
+    fn a_lingering_file_tells_whether_its_own_pages_failed() {
+        // The seventh review: the settle log goes by the file's own
+        // errors since it began to linger.
+        let (mut shared, mut kernel, mut store) = mapped(1, b'.');
+        shared.hold(0, 1, 5);
+        let _ = shared.released(1);
+        shared.files[0].note_error(Status::DiskError); // never settled
+        shared.linger(0, 5);
+        assert!(!shared.lingering_failed(0), "the never-settled note is not its pages' failing");
+        touch(&mut shared, &mut kernel, &mut store, 0, 0);
+        kernel.map_write(7, 0, b"late");
+        assert_eq!(shared.write_back(&mut store, &mut kernel, 0), Ok(()));
+        assert!(!shared.lingering_failed(0), "written after all");
+        // The object gone under it: not written after all.
+        kernel.map_write(7, 0, b"lost");
+        kernel.gone.insert(7);
+        assert_eq!(shared.write_back(&mut store, &mut kernel, 0), Ok(()));
+        assert!(shared.lingering_failed(0));
     }
 
     #[test]
