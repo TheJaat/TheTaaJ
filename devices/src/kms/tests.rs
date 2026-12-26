@@ -491,3 +491,181 @@ fn a_restore_goes_on_past_a_refused_scanout() {
     assert_eq!(kms.backend().device.showing, [(0, 3, rect(0, 0, 1024, 768)), (1, 3, rect(1024, 0, 1024, 768))]);
     assert_eq!(kms.current(), &two);
 }
+
+/// Each refusal reaches the log and the user in its own words: the
+/// configuration refused is the one named.
+#[test]
+fn a_refusal_says_why_in_words() {
+    let mut kms = Kms::new(recorder(), State::off(2));
+    let with = |change: &dyn Fn(&mut CrtcState)| {
+        let mut state = hdmi_on(0);
+        change(&mut state.crtcs[0]);
+        state
+    };
+    let mut twice = hdmi_on(0);
+    twice.crtcs[1] = CrtcState { plane: Some(1), ..twice.crtcs[0] };
+    for (state, words) in [
+        (State::off(3), "the configuration does not name every CRTC"),
+        (with(&|c| c.plane = None), "a screen without its connector, encoder, plane or framebuffer"),
+        (with(&|c| c.encoder = Some(7)), "a part the device does not have"),
+        (with(&|c| { c.connector = Some(1); c.encoder = Some(1) }), "no monitor there"),
+        (with(&|c| c.plane = Some(1)), "those parts cannot be connected"),
+        (twice, "a part used twice"),
+        (with(&|c| c.mode = Some(Mode { clock_khz: 74_250, ..M1080 })), "not a mode the monitor offers"),
+        (with(&|c| c.framebuffer = Some(Framebuffer { width: 1280, ..fb(0) })), "the framebuffer does not fit the mode"),
+    ] {
+        match kms.apply(state.clone()) {
+            Err(NotSet::Refused(why)) => assert_eq!(why.why(), words, "{state:?}"),
+            other => panic!("not refused: {other:?}"),
+        }
+    }
+    assert!(kms.backend().commits.is_empty());
+}
+
+/// The connectors' names, as the display settings list them.
+#[test]
+fn a_connector_is_named_as_its_socket_is_labelled() {
+    let names = [ConnectorKind::Edp, ConnectorKind::DisplayPort, ConnectorKind::Hdmi, ConnectorKind::Dvi, ConnectorKind::Virtual].map(ConnectorKind::name);
+    assert_eq!(names, ["eDP", "DP", "HDMI", "DVI", "virtual"]);
+}
+
+/// A part past what the masks can name (a 33rd CRTC, encoders past 31)
+/// is refused, not shifted out of the masks into another part's bit.
+#[test]
+fn a_part_past_the_masks_is_refused() {
+    let mut device = recorder();
+    let r = &mut device.resources;
+    r.crtcs = (0..33).map(|_| Crtc { name: "X" }).collect();
+    r.encoders = (0..33).map(|_| Encoder { crtcs: u32::MAX }).collect();
+    r.planes = (0..65).map(|_| plane(u32::MAX)).collect();
+    r.connectors[0].encoders = u32::MAX;
+    r.connectors = alloc::vec![r.connectors[0].clone(); 65];
+    let mut kms = Kms::new(device, State::off(33));
+    // The last part of each that the masks can name is taken: CRTC 31,
+    // encoder 31, plane 63, connector 63.
+    let last = CrtcState { mode: Some(M1080), connector: Some(63), encoder: Some(31), plane: Some(63), framebuffer: Some(fb(0)) };
+    assert_eq!(kms.apply(State::one(33, 31, last)), Ok(()));
+    assert_eq!(kms.backend().commits.len(), 1);
+    // One past each is refused, never shifted into another part's bit:
+    // CRTC 32 (past the encoders' and planes' u32 masks), encoder 32
+    // (past the connectors'), plane 64 and connector 64 (past the u64s).
+    for (crtc, state) in [
+        (32, last),
+        (31, CrtcState { encoder: Some(32), ..last }),
+        (31, CrtcState { plane: Some(64), ..last }),
+        (31, CrtcState { connector: Some(64), ..last }),
+    ] {
+        assert_eq!(kms.apply(State::one(33, crtc, state)), Err(NotSet::Refused(Refused::NoSuchPart)), "CRTC {crtc}: {state:?}");
+    }
+    assert_eq!(kms.backend().commits.len(), 1);
+}
+
+/// `State::one` for a CRTC the device does not have: every CRTC off
+/// (which the common rules then take as off), never a panic.
+#[test]
+fn one_screen_on_a_crtc_not_there_is_all_off() {
+    assert_eq!(hdmi_on(5), State::off(2));
+}
+
+/// The same timing in the base block and again (a monitor repeating its
+/// preferred mode) is one mode.
+#[test]
+fn a_timing_given_twice_is_one_mode() {
+    let dtd = [0x02, 0x3A, 0x80, 0x18, 0x71, 0x38, 0x2D, 0x40, 0x58, 0x2C, 0x45, 0x00, 0x56, 0x50, 0x21, 0x00, 0x00, 0x1E];
+    let mut block = [0u8; 128];
+    block[..8].copy_from_slice(&[0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x00]);
+    block[18] = 1;
+    block[19] = 4;
+    block[54..72].copy_from_slice(&dtd);
+    block[72..90].copy_from_slice(&dtd);
+    block[127] = 0u8.wrapping_sub(block.iter().fold(0u8, |s, &b| s.wrapping_add(b)));
+    let monitor = edid::Monitor::parse(&block).unwrap();
+    assert_eq!(modes_of(&monitor), [M1080]);
+}
+
+/// A device without flips (the trait's own answer): a flip fails in its
+/// words, and nothing is ever waiting.
+#[test]
+fn a_device_without_flips_says_so() {
+    use self::virtio_gpu::VirtioGpu;
+    let mut device = VirtioGpu::new(ControlQueue::default(), 1);
+    assert!(!device.can_flip());
+    assert_eq!(device.flip(0, &fb(0)), Err(Failed("no flips on this device")));
+    assert!(device.flip_done(0));
+    assert!(device.device.sent.is_empty());
+}
+
+/// QEMU's VGA with its display off (or not at 32 bits) shows nothing:
+/// the start's configuration is every CRTC off.
+#[test]
+fn qemus_vga_off_at_start_is_no_screen() {
+    use self::bochs::Bochs;
+    let mut dispi = qemu_vga();
+    dispi.registers.regs[::bochs::index::ENABLE] = 0;
+    assert_eq!(Bochs::new(dispi).now(), State::off(1));
+    let mut dispi = qemu_vga();
+    dispi.registers.regs[::bochs::index::BPP] = 16;
+    assert_eq!(Bochs::new(dispi).now(), State::off(1));
+}
+
+/// The driver hands the common layer its control queue by reference.
+#[test]
+fn a_virtio_gpu_drives_a_borrowed_queue() {
+    use self::virtio_gpu::{Screen, VirtioGpu};
+    let mut queue = ControlQueue::default();
+    {
+        let mut device = VirtioGpu::new(&mut queue, 1);
+        let screen = Screen { resource: 4, width: 800, height: 600 };
+        device.set_screen(screen);
+        let state = device.layout(screen, &[(0, rect(0, 0, 800, 600))]).unwrap();
+        let mut kms = Kms::new(device, State::off(1));
+        assert_eq!(kms.apply(state), Ok(()));
+    }
+    assert_eq!(queue.sent, [(0, 4, rect(0, 0, 800, 600))]);
+}
+
+/// A resource set again under its id replaces its size (a resize), and
+/// takes no second slot: the other resource known stays known, and the
+/// old size is not found first.
+#[test]
+fn a_resource_set_again_is_resized_not_added() {
+    use self::virtio_gpu::{Screen, VirtioGpu};
+    let mut device = VirtioGpu::new(ControlQueue::default(), 1);
+    let (a, b) = (Screen { resource: 1, width: 640, height: 480 }, Screen { resource: 2, width: 800, height: 600 });
+    device.set_screen(b);
+    device.set_screen(a);
+    let bigger = Screen { resource: 1, width: 1024, height: 768 };
+    device.set_screen(bigger);
+    // Resource 1's new size is shown whole; resource 2 still known.
+    let big = device.layout(bigger, &[(0, rect(0, 0, 1024, 768))]).unwrap();
+    assert_eq!(device.check(&big), Ok(()));
+    let on_b = device.layout(b, &[(0, rect(0, 0, 800, 600))]).unwrap();
+    assert_eq!(device.check(&on_b), Ok(()));
+    // Modes for a scanout it does not have: nothing changes.
+    device.set_modes(3, &[(640, 480)]);
+    assert!(device.resources().connectors[0].modes.is_empty());
+}
+
+/// A restore to a resource since forgotten (two others set after it)
+/// cannot be sent: said, and the restore reported failed - never a
+/// scanout pointed at a resource the driver no longer knows.
+#[test]
+fn a_restore_to_a_forgotten_resource_is_not_sent() {
+    use self::virtio_gpu::{Screen, VirtioGpu};
+    let old = Screen { resource: 1, width: 1024, height: 768 };
+    let mut device = VirtioGpu::new(ControlQueue::default(), 2);
+    device.set_screen(old);
+    let before = device.layout(old, &[(0, rect(0, 0, 1024, 768))]).unwrap();
+    let mut kms = Kms::new(device, State::off(2));
+    assert_eq!(kms.apply(before.clone()), Ok(()));
+    let (a, b) = (Screen { resource: 2, width: 2048, height: 768 }, Screen { resource: 3, width: 2048, height: 768 });
+    kms.backend_mut().set_screen(a);
+    kms.backend_mut().set_screen(b);
+    kms.backend_mut().device.refuse = vec![1];
+    kms.backend_mut().device.sent.clear();
+    let both = kms.backend().layout(b, &[(0, rect(0, 0, 1024, 768)), (1, rect(1024, 0, 1024, 768))]).unwrap();
+    assert_eq!(kms.apply(both), Err(NotSet::Failed { why: Failed("an output refused its part of the screen"), restored: false }));
+    // The restore turned scanout 1 off, and sent nothing for scanout 0.
+    assert_eq!(kms.backend().device.sent, [(0, 3, rect(0, 0, 1024, 768)), (1, 3, rect(1024, 0, 1024, 768)), (1, 0, rect(0, 0, 0, 0))]);
+    assert_eq!(kms.current(), &before);
+}

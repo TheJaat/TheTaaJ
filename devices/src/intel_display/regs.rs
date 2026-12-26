@@ -156,10 +156,13 @@ pub const TRANS_CONF_ENABLE: u32 = 1 << 31;
 pub const TRANS_CONF_STATE: u32 = 1 << 30;
 
 /// TRANS_CLK_SEL (Vol 2c): which DDI's clock a transcoder A-C runs from
-/// - 31:29, the DDI's number plus one; 0 none. (The eDP transcoder always
-/// runs from DDI A's.)
-pub const fn trans_clk_sel(t: Transcoder) -> u32 {
-    0x4_6140 + 4 * (t as u32)
+/// - 31:29, the DDI's number plus one; 0 none. None for the eDP
+/// transcoder: it has no such register, and always runs from DDI A's.
+pub const fn trans_clk_sel(t: Transcoder) -> Option<u32> {
+    match t {
+        Transcoder::Edp => None,
+        _ => Some(0x4_6140 + 4 * (t as u32)),
+    }
 }
 pub const fn clk_sel_port(port: u8) -> u32 {
     (port as u32 + 1) << 29

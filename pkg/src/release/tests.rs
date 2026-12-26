@@ -153,3 +153,49 @@ fn a_revoked_list_s_text_is_read_strictly() {
     assert!(revoke::<Ours>(&many, &root, &[9; 32]).is_none());
     assert!(revoke::<Ours>(&many[..REVOKED_KEYS_MAX], &root, &[9; 32]).is_some());
 }
+
+/// Each refusal says why in words (pkg prints them as they are).
+#[test]
+fn a_refusal_says_why() {
+    assert_eq!(Refusal::TooBig.to_string(), "larger than it may be");
+    assert_eq!(Refusal::Format("not text").to_string(), "not in its format: not text");
+    assert_eq!(Refusal::Revoked.to_string(), "its key is revoked");
+    let signature = Refusal::Signature(Refused::UntrustedKey).to_string();
+    assert_eq!(signature, crate::Error::Signature(Refused::UntrustedKey).to_string());
+    assert!(!signature.is_empty());
+}
+
+/// A revoked list names at most REVOKED_KEYS_MAX keys: one more is
+/// neither made nor read.
+#[test]
+fn a_revoked_list_names_at_most_its_most_keys() {
+    let id = |n: usize| {
+        let mut id = [0u8; 32];
+        id[..8].copy_from_slice(&(n as u64).to_be_bytes());
+        id
+    };
+    let root = hybrid(1);
+    let most: Vec<[u8; 32]> = (0..REVOKED_KEYS_MAX).map(id).collect();
+    let bytes = revoke::<Ours>(&most, &root, &[9; 32]).unwrap();
+    assert_eq!(open_revoked::<Ours>(&bytes, &[public(&root)], Policy::AcceptClassic).unwrap(), most);
+    // The same id twice is one key.
+    let mut twice = most.clone();
+    twice.push(id(0));
+    let once = revoke::<Ours>(&twice, &root, &[9; 32]).unwrap();
+    assert_eq!(open_revoked::<Ours>(&once, &[public(&root)], Policy::AcceptClassic).unwrap(), most);
+    let mut over = most.clone();
+    over.push(id(REVOKED_KEYS_MAX));
+    assert_eq!(revoke::<Ours>(&over, &root, &[9; 32]), None);
+    let mut text = alloc::format!("{REVOKED}\n");
+    for id in &over {
+        text.push_str(&alloc::format!("key {}\n", hex(id)));
+    }
+    assert_eq!(parse_revoked(&text), Err(Refusal::TooBig));
+    // A list longer than REVOKED_MAX bytes is refused before its
+    // signature is looked at (a good signature after it changes nothing).
+    let mut long = vec![b'k'; REVOKED_MAX + 1 - bytes.len()];
+    long.extend_from_slice(&bytes);
+    assert_eq!(open_revoked::<Ours>(&long, &[public(&root)], Policy::AcceptClassic), Err(Refusal::TooBig));
+    // At REVOKED_MAX bytes it is read, and refused by its signature.
+    assert!(matches!(open_revoked::<Ours>(&long[1..], &[public(&root)], Policy::AcceptClassic), Err(Refusal::Signature(_))));
+}

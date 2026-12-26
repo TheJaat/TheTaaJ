@@ -26,11 +26,17 @@ pub enum Error {
     Nak,
     /// The controller did not finish.
     Timeout,
+    /// More bytes than the 8-bit index reaches from the offset asked:
+    /// nothing read, no cycle started.
+    PastIndex,
 }
 
 /// Reads `out.len()` bytes (at most 256: an 8-bit index) from `offset` of
 /// the EDID on pin pair `pin`.
 pub fn read_edid<R: Registers>(r: &mut R, pin: u8, offset: u8, out: &mut [u8]) -> Result<(), Error> {
+    if out.len() > 256 - usize::from(offset) {
+        return Err(Error::PastIndex);
+    }
     let result = transfer(r, pin, offset, out);
     if result.is_err() {
         // Clear the NAK or the stuck cycle: SW_CLR_INT set, then clear
@@ -43,7 +49,7 @@ pub fn read_edid<R: Registers>(r: &mut R, pin: u8, offset: u8, out: &mut [u8]) -
 }
 
 fn transfer<R: Registers>(r: &mut R, pin: u8, offset: u8, out: &mut [u8]) -> Result<(), Error> {
-    if out.is_empty() || out.len() > 256 - usize::from(offset) {
+    if out.is_empty() {
         return Ok(());
     }
     // No interrupts: polled.

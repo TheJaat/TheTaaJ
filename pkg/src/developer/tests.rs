@@ -214,3 +214,22 @@ fn a_program_s_names_are_cut_to_its_user_s_set_by_what_the_session_holds() {
     assert_eq!(cut(&uses, &[]), (vec![], vec!["files.look", "tmp", "keyring"]));
     assert_eq!(cut(&[], &ALLOWED), (vec![], vec![]));
 }
+
+/// A user's list names at most PROGRAMS_MAX programs, as a system list:
+/// one more is neither made nor read.
+#[test]
+fn a_users_list_names_at_most_its_most_programs() {
+    let h = "0".repeat(64);
+    let mut text = String::from("TheTaaJ user programs 1 bob\n");
+    for n in 0..programs::PROGRAMS_MAX {
+        text.push_str(&alloc::format!("program p{n:05} 9 {h} -\n"));
+    }
+    let most = UserPrograms::parse(&text).unwrap();
+    assert_eq!(most.programs.len(), programs::PROGRAMS_MAX);
+    assert_eq!(UserPrograms::parse(&most.text()), Ok(most.clone()));
+    text.push_str(&alloc::format!("program p{:05} 9 {h} -\n", programs::PROGRAMS_MAX));
+    assert_eq!(UserPrograms::parse(&text), Err(Refusal::TooBig));
+    let mut over = most.programs.clone();
+    over.push(program("zz", b"one more", &[]));
+    assert_eq!(UserPrograms::new("bob", over), None);
+}

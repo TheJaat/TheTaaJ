@@ -635,3 +635,100 @@ fn the_snapshot_taken_is_noted_strictly() {
     assert_eq!(snapshot(&mut disk).unwrap(), None);
     snapshot_forgotten(&mut disk).unwrap();
 }
+
+/// A record's symbolic links are read and written back as `link`, and
+/// owned like its files (a link a package put is its to replace).
+#[test]
+fn a_record_keeps_its_links() {
+    let text = "package p\nversion 1.0.0\nsigner ab\ndir bin\nfile bin/p\nlink bin/q\nmanifest\n";
+    let read = Record::parse(text).unwrap();
+    assert_eq!(read.entries, [(Kind::Directory, "bin".to_string()), (Kind::File, "bin/p".to_string()), (Kind::Link, "bin/q".to_string())]);
+    assert_eq!(read.text(), text);
+    assert!(Record::parse("package p\nversion 1.0.0\nsigner ab\nlinks bin/q\nmanifest\n").unwrap_err().contains("\"links\" is no kind"));
+    assert_eq!(Record::parse("package p\nversion 1.0.0\nsigner ab\nlink ../q\nmanifest\n").unwrap_err(), "not a record (../q is no path a package may have)");
+}
+
+/// A plan may change at most CHANGES_MAX files: one more is refused,
+/// read from the disk or made.
+#[test]
+fn a_plan_changes_at_most_its_most_files() {
+    let mut text = alloc::format!("{MAGIC}\npackage a - 1.0.0\n");
+    for n in 0..CHANGES_MAX {
+        text.push_str(&alloc::format!("add bin/f{n}\n"));
+    }
+    assert_eq!(Plan::parse(&text).unwrap().steps.len(), CHANGES_MAX);
+    text.push_str("add bin/one-more\n");
+    assert!(Plan::parse(&text).unwrap_err().contains("more files than an update may change"));
+
+    // cat 0.2.0 with more files: each a step, with bin/cat's, the
+    // dropped bin/cat.txt's and cat's record's.
+    let (disk, installed) = disk();
+    let offer = |extra: usize| {
+        let mut entries = vec![(Kind::Directory, String::from("bin")), (Kind::File, String::from("bin/cat"))];
+        entries.extend((0..extra).map(|n| (Kind::File, alloc::format!("bin/f{n}"))));
+        vec![(header("cat", "0.2.0"), entries)]
+    };
+    let plan = plan_for(&disk, &installed, &offer(CHANGES_MAX - 3)).unwrap();
+    assert_eq!(plan.steps.len(), CHANGES_MAX);
+    assert!(plan_for(&disk, &installed, &offer(CHANGES_MAX - 2)).unwrap_err().contains("more files than one update may change"));
+}
+
+/// While an update is being put in place (a committed plan), nothing
+/// else touches var/sysupdate: clean, rollback and confirm each refuse
+/// and leave the disk as it was; while a rollback is, clean and confirm
+/// refuse.
+#[test]
+fn an_update_being_put_in_place_is_finished_first() {
+    let (mut disk, installed) = disk();
+    let plan = plan_for(&disk, &installed, &offered()).unwrap();
+    clean(&mut disk).unwrap();
+    stage(&mut disk, &plan).unwrap();
+    commit(&mut disk, &plan).unwrap();
+    let before = disk.files.clone();
+    assert!(clean(&mut disk).unwrap_err().contains("plan is there: nothing is cleaned"));
+    assert!(rollback(&mut disk).unwrap_err().contains("is finished first"));
+    assert!(confirm(&mut disk).unwrap_err().contains("is finished first"));
+    assert_eq!(disk.files, before);
+    apply(&mut disk).unwrap();
+    assert_eq!(seen(&disk), Seen::New);
+
+    // A rollback committed and cut off before its first step.
+    disk.rename(KEPT, BACK).unwrap();
+    let before = disk.files.clone();
+    assert!(clean(&mut disk).unwrap_err().contains("back is there"));
+    assert!(confirm(&mut disk).unwrap_err().contains("is finished first"));
+    assert_eq!(disk.files, before);
+    assert_eq!(at_boot(&mut disk).unwrap(), Boot::RolledBack(plan));
+    assert_eq!(seen(&disk), Seen::Old);
+}
+
+/// A plan or a rollback on the disk that cannot be read: said at boot,
+/// and nothing in /bin touched.
+#[test]
+fn a_plan_or_rollback_not_understood_at_boot_touches_nothing() {
+    for path in [PLAN, BACK] {
+        let (mut disk, installed) = disk();
+        let plan = plan_for(&disk, &installed, &offered()).unwrap();
+        update(&mut disk, &plan).unwrap();
+        disk.files.insert(path.to_string(), b"TheTaaJ system update 1\nadd ../etc/passwd\n".to_vec());
+        let before = disk.files.clone();
+        assert!(matches!(at_boot(&mut disk).unwrap(), Boot::Unreadable(_)), "{path}");
+        assert!(matches!(at_boot(&mut disk).unwrap(), Boot::Unreadable(_)), "{path}: said at every start");
+        assert_eq!(disk.files, before, "{path}");
+    }
+}
+
+/// What a copy into previous/ cut off left (previous/N.part) goes with
+/// the rollback.
+#[test]
+fn a_rollback_removes_a_cut_off_copy() {
+    let (mut disk, installed) = disk();
+    let plan = plan_for(&disk, &installed, &offered()).unwrap();
+    update(&mut disk, &plan).unwrap();
+    let part = alloc::format!("{}.part", previous(9));
+    disk.files.insert(part.clone(), b"half".to_vec());
+    assert_eq!(rollback(&mut disk).unwrap(), plan);
+    assert_eq!(seen(&disk), Seen::Old);
+    assert!(!disk.files.contains_key(&part));
+    assert!(disk.files(PREVIOUS).unwrap().is_empty());
+}

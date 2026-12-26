@@ -771,3 +771,10 @@ conflict: docs/items/era-19.md's rows - theirs' rows with the stack's
 edits put back (tools: a row merge applying ours' changes against the
 base onto theirs). hda 127 passed; kernel64 and cprogs64 built, no
 warnings.
+
+### 22. coverage-floors-2 (d65e0a6ef)
+
+Tests that bring pkg and devices to 100%. Merged cleanly. devices 330
+passed (the stack's platform-dev-1 table rows included), pkg 121 passed.
+Whether devices stays at 100% with the stack's other new devices code is
+the full test's coverage part.
