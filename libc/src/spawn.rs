@@ -204,7 +204,14 @@ struct Member {
     child: Option<c_int>,
     group_id: c_int,
     group: Handle,
+    /// This entry and no other (k45-tty-1's third review): a handle's
+    /// number is given out again once closed, so `prune` knows the
+    /// entries it judged by this, never by the handle.
+    serial: u64,
 }
+
+/// The next `Member::serial`.
+static MEMBER_SERIAL: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(1);
 
 /// `Member::group_id` for this program's own group (`getpgrp()`).
 const OWN: c_int = 0;
@@ -271,25 +278,28 @@ fn forget_member(child: c_int) {
 /// (JOB_TERMINAL's SIGNAL, signal 0). A kernel that cannot say (before
 /// k45-tty-1's review): kept, as long as this program runs.
 fn prune() {
-    let lingering: Vec<(Handle, c_int)> = {
+    let lingering: Vec<(Handle, c_int, u64)> = {
         let members = GROUPS.lock();
-        members.iter().filter(|member| member.child.is_none()).map(|member| (member.group, member.group_id)).collect()
+        members.iter().filter(|member| member.child.is_none()).map(|member| (member.group, member.group_id, member.serial)).collect()
     };
     if lingering.is_empty() {
         return;
     }
-    let mut over: Vec<Handle> = Vec::new();
-    for &(handle, group_id) in &lingering {
-        let shared = group_id != OWN && GROUPS.lock().iter().any(|other| other.group_id == group_id && other.group != handle && !over.contains(&other.group));
+    // Judged without the lock (the kernel is asked), so by serial: under
+    // the lock again only these entries go - not another that has the
+    // same handle number since (the third review).
+    let mut over: Vec<u64> = Vec::new();
+    for &(handle, group_id, serial) in &lingering {
+        let shared = group_id != OWN && GROUPS.lock().iter().any(|other| other.group_id == group_id && other.serial != serial && !over.contains(&other.serial));
         if shared || taaj::job_terminal_count(handle) == Ok(0) {
-            over.push(handle);
+            over.push(serial);
         }
     }
     // Only the entries this call took out are closed (k45-tty-1's second
     // review): two threads pruning at once may both find a group over,
     // and one handle must not be closed twice - the second close could
     // close a handle number given out again meanwhile.
-    let removed = crate::take_out::take_out(&mut GROUPS.lock(), |member| member.child.is_none() && over.contains(&member.group), |member| member.group);
+    let removed = crate::take_out::take_out(&mut GROUPS.lock(), |member| member.child.is_none() && over.contains(&member.serial), |member| member.group);
     for handle in removed {
         let _ = taaj::close(handle);
     }
@@ -981,7 +991,8 @@ pub(crate) fn adopt(process: Handle, group: Option<(Option<c_int>, Handle)>) -> 
     }
     let _ = taaj::process_notify_as(process, abi::signal::SIGCHLD, id as u64);
     if let Some((group_id, handle)) = group {
-        GROUPS.lock().push(Member { child: Some(id), group_id: group_id.unwrap_or(id), group: handle });
+        let serial = MEMBER_SERIAL.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        GROUPS.lock().push(Member { child: Some(id), group_id: group_id.unwrap_or(id), group: handle, serial });
     }
     children(|list| list.push((id, process)));
     id
@@ -2205,12 +2216,6 @@ impl abi::exec::Steps for Exec<'_> {
     type Prepared = Handle;
 
     fn hand_down(&mut self) -> Result<Standard, c_int> {
-        // An asking for keys sent ahead (a raw mode timed by VMIN and
-        // VTIME, k45-tty-1's review) taken back: the next program asks
-        // when it reads. What came for it and was not read goes back to
-        // the shell for the next program (k45-tty-1's second review) -
-        // the keyboard is not a channel a forwarder could carry.
-        crate::descriptors::input_give_back();
         // The keyboard as standard input (J57's last part): handed on as
         // Unix's exec leaves the terminal on descriptor 0. Here it is not
         // shared - typed lines go to whoever asked for them - and an exec
@@ -2262,16 +2267,29 @@ impl abi::exec::Steps for Exec<'_> {
     }
 
     fn exec(&mut self, prepared: Handle) -> c_int {
+        // An asking for keys sent ahead (a raw mode timed by VMIN and
+        // VTIME, k45-tty-1's review) taken back: the next program asks
+        // when it reads. What came for it and was not read goes back to
+        // the shell for the next program (k45-tty-1's second review) -
+        // the keyboard is not a channel a forwarder could carry. Here,
+        // the next self prepared, the last step before the swap (the
+        // third review: an exec that fails sooner - ENOENT in a PATH
+        // search - leaves the input as it was).
+        crate::descriptors::input_give_back();
         // SAFETY: C functions of libc's (signal.c), taking nothing.
         let (blocked, kept) = unsafe { (__taaj_signal_blocked(), __taaj_signal_kept()) };
         // Returns only if refused; the prepared record is gone either way.
         // The kernel holds the mask from the swap, and the kept signals
         // with it (POSIX: blocked signals stay pending across an exec).
-        match taaj::process_exec(prepared, blocked, kept) {
+        let code = match taaj::process_exec(prepared, blocked, kept) {
             abi::Error::Interrupted => crate::errno::EINTR,
             abi::Error::OutOfMemory => ENOMEM,
             _ => EIO,
-        }
+        };
+        // Refused: the caller goes on reading, asking again (what it gave
+        // back comes to its next WANT).
+        crate::descriptors::input_exec_failed();
+        code
     }
 }
 

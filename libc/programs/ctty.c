@@ -60,6 +60,27 @@
  *   ctty: giveback - type a line             x y z Enter
  *   ctty: giveback: yz
  *
+ * `ctty inject` (k45-tty-1's third review, TheTaaJ only): a give-back
+ * of bytes the shell never sent - a line for the prompt, and one far
+ * longer than a piece - which the shell refuses (and says so); the
+ * prompt must never run the line (the boot looks for its output):
+ *
+ *   ctty: inject: sent
+ *
+ * `ctty inject late` sends it after 3 seconds - long enough to be
+ * stopped (Ctrl+Z) and sent to the background (`bg`) first:
+ *
+ *   ctty: inject - waiting                   ctrl-z, then bg
+ *   ctty: inject: sent late
+ *
+ * `ctty failexec` (the third review): one byte of a line read, then an
+ * exec that fails (ENOENT); the program goes on reading the rest, and
+ * then asks for a new line:
+ *
+ *   ctty: failexec - type a line             a b c Enter
+ *   ctty: failexec - type another            d Enter
+ *   ctty: failexec: bc, then d
+ *
  * `ctty stop` (k45-tty-1's review): a raw mode with VINTR ^X, stopped by
  * Ctrl+Z and brought back by `fg` - the mode and the characters still
  * the program's (TheTaaJ only: on Linux the terminal keeps them anyway):
@@ -556,6 +577,71 @@ static int givenback(void)
     return 1;
 }
 
+#ifndef __linux__
+extern int __taaj_test_give_back(const char *bytes, size_t length);
+#endif
+
+/* `ctty inject` (the third review): the line is made of two halves so
+ * that its output, a line "INJECTED", is printed by nothing else. */
+static int inject(int late)
+{
+    if (late) {
+        prompt("inject - waiting");
+        struct timespec three = {3, 0};
+        nanosleep(&three, NULL);
+    }
+#ifdef __linux__
+    printf(late ? "ctty: inject: sent late\n" : "ctty: inject: sent\n");
+    return 0;
+#else
+    static char big[16000];
+    memset(big, 'z', sizeof big);
+    char line[32];
+    snprintf(line, sizeof line, "echo %s%s\r", "INJ", "ECTED");
+    int sent = __taaj_test_give_back(big, sizeof big) == 0 && __taaj_test_give_back(line, strlen(line)) == 0;
+    if (late) {
+        /* Still running while the shell reads it: a job's input is
+         * closed, unread, once the job ends. */
+        struct timespec two = {2, 0};
+        nanosleep(&two, NULL);
+    }
+    printf(!sent ? "ctty: inject: FAILED: not sent\n" : late ? "ctty: inject: sent late\n" : "ctty: inject: sent\n");
+    return !sent;
+#endif
+}
+
+static int failexec(void)
+{
+    char key = 0;
+    prompt("failexec - type a line");
+    if (read(0, &key, 1) != 1 || key != 'a') {
+        printf("ctty: failexec: FAILED: the first byte was %02x\n", (unsigned char)key);
+        return 1;
+    }
+    char *next[] = {"no-such-program", NULL};
+    execv("/bin/no-such-program", next);
+    if (errno != ENOENT) {
+        printf("ctty: failexec: FAILED: exec: %s\n", strerror(errno));
+        return 1;
+    }
+    char rest[16];
+    memset(rest, 0, sizeof rest);
+    ssize_t n = read(0, rest, sizeof rest - 1);
+    if (n != 3 || memcmp(rest, "bc\n", 3) != 0) {
+        printf("ctty: failexec: FAILED: after the exec %zd bytes\n", n);
+        return 1;
+    }
+    prompt("failexec - type another");
+    memset(rest, 0, sizeof rest);
+    n = read(0, rest, sizeof rest - 1);
+    if (n != 2 || memcmp(rest, "d\n", 2) != 0) {
+        printf("ctty: failexec: FAILED: the next line %zd bytes\n", n);
+        return 1;
+    }
+    printf("ctty: failexec: bc, then d\n");
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
     if (argc > 0 && argv[0])
@@ -572,6 +658,10 @@ int main(int argc, char **argv)
         return giveback();
     if (argc > 1 && strcmp(argv[1], "givenback") == 0)
         return givenback();
+    if (argc > 1 && strcmp(argv[1], "inject") == 0)
+        return inject(argc > 2 && strcmp(argv[2], "late") == 0);
+    if (argc > 1 && strcmp(argv[1], "failexec") == 0)
+        return failexec();
     if (argc > 1 && strcmp(argv[1], "spawner") == 0)
         return spawner();
     printf("ctty: a terminal: in %d out %d err %d\n", isatty(0), isatty(1), isatty(2));

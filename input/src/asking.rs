@@ -19,6 +19,9 @@ pub struct Asking {
     asked: bool,
     /// An UNWANT sent and its UNWANTED not come yet.
     unwanting: bool,
+    /// Answers given up on (`reset`, k45-tty-1's third review): still
+    /// to come, late, and to be passed over when they do.
+    owed: u32,
 }
 
 impl Asking {
@@ -45,9 +48,14 @@ impl Asking {
         self.unwanting = true;
     }
 
-    /// A DATA came: the WANT it answered is used up.
+    /// A DATA came: the WANT it answered is used up. While an answer
+    /// given up on is still to come, a DATA answers the WANT that was
+    /// being taken back, not one sent since the reset - the shell reads
+    /// that one only after the UNWANT (the model's third test found it).
     pub fn on_data(&mut self) {
-        self.asked = false;
+        if self.owed == 0 {
+            self.asked = false;
+        }
     }
 
     /// An UNWANTED came: nothing is asked any more. `answer`: the
@@ -57,10 +65,39 @@ impl Asking {
     /// shell holding a WANT the reader thinks taken back (the model
     /// below found it).
     pub fn on_unwanted(&mut self, answer: bool) {
+        if self.owed > 0 {
+            // While an UNWANT given up on (`reset`) is unanswered,
+            // everything the shell sends is about the WANT it took back:
+            // its answer, or `bg`'s taking back of that same WANT - a
+            // WANT sent since is still asked.
+            if answer {
+                self.owed -= 1;
+            }
+            return;
+        }
         self.asked = false;
         if answer {
             self.unwanting = false;
         }
+    }
+
+    /// An answer waited for too long (an exec's second), or an exec that
+    /// failed after its asking was taken back (k45-tty-1's third
+    /// review): the taking back given up, so that the next read asks
+    /// again rather than wait for ever; the answer, when it comes, is
+    /// passed over. The shell holds no WANT of this reader's after it
+    /// read the UNWANT, so a new WANT is the only one.
+    pub fn reset(&mut self) {
+        if self.unwanting {
+            self.unwanting = false;
+            self.asked = false;
+            self.owed += 1;
+        }
+    }
+
+    /// Whether answers given up on are still to come.
+    pub fn owed(&self) -> u32 {
+        self.owed
     }
 
     /// Whether an UNWANTED is still to come: before an exec the reader
@@ -107,6 +144,12 @@ mod tests {
         unwants: usize,
         bgs: usize,
         datas_read: usize,
+        /// Answers the shell could not send yet (a full queue): sent
+        /// later, in order (shell.rs's pending resend).
+        pending: usize,
+        /// Times the reader may give up waiting (an exec's timeout, or a
+        /// failed exec): `reset`.
+        resets: usize,
     }
 
     impl World {
@@ -154,18 +197,43 @@ mod tests {
                 }
                 next.push(world);
             }
-            // A key is typed: sent if asked for, else kept by the shell.
+            // The same, its answer kept back by a full queue.
+            if let Some(&Up::Unwant) = self.up.front() {
+                let mut world = self.clone();
+                world.up.pop_front();
+                world.wanted = false;
+                world.pending += 1;
+                next.push(world);
+            }
+            // A kept answer sent at last - before any DATA (see the keys).
+            if self.pending > 0 {
+                let mut world = self.clone();
+                world.pending -= 1;
+                world.down.push_back(Down::Unwanted(true));
+                next.push(world);
+            }
+            // The reader gives up waiting for its answer.
+            if self.resets > 0 && self.reader.settling() {
+                let mut world = self.clone();
+                world.resets -= 1;
+                world.reader.reset();
+                next.push(world);
+            }
+            // A key is typed: sent if asked for, else kept by the shell -
+            // and kept while an answer waits to go, which goes first
+            // (shell.rs sends nothing to a feed with an answer pending).
             if self.keys > 0 {
                 let mut world = self.clone();
                 world.keys -= 1;
-                if world.wanted {
+                if world.wanted && world.pending == 0 {
                     world.wanted = false;
                     world.down.push_back(Down::Data);
                 }
                 next.push(world);
             }
-            // `bg`: the shell takes a WANT it holds back.
-            if self.bgs > 0 && self.wanted {
+            // `bg`: the shell takes a WANT it holds back (after a pending
+            // answer, as everything else).
+            if self.bgs > 0 && self.wanted && self.pending == 0 {
                 let mut world = self.clone();
                 world.bgs -= 1;
                 world.wanted = false;
@@ -177,7 +245,7 @@ mod tests {
 
         /// Quiet: nothing on the way, and nothing left that would move.
         fn quiet(&self) -> bool {
-            self.up.is_empty() && self.down.is_empty()
+            self.up.is_empty() && self.down.is_empty() && self.pending == 0
         }
     }
 
@@ -189,6 +257,7 @@ mod tests {
             *quiet_seen += 1;
             assert_eq!(world.wanted, world.reader.asked(), "the shell's WANT and the reader's apart: {world:?}");
             assert!(!world.reader.settling(), "an UNWANTED never came: {world:?}");
+            assert_eq!(world.reader.owed(), 0, "an answer given up on never came: {world:?}");
         }
         if depth == 0 {
             return;
@@ -209,15 +278,51 @@ mod tests {
             unwants: 2,
             bgs: 1,
             datas_read: 0,
+            pending: 0,
+            resets: 0,
         };
         let mut quiet_seen = 0;
         explore(&start, 14, &mut quiet_seen);
         assert!(quiet_seen > 1000, "the model explored only {quiet_seen} quiet states");
     }
 
-    /// The crossing the second review found: WANT, then UNWANT, and a key
-    /// typed as the shell has the WANT but not yet the UNWANT. The reader
-    /// sends no second WANT before the UNWANTED, so the shell holds none.
+    /// k45-tty-1's third review: an answer kept back by a full queue and
+    /// sent late, and a reader that gave up waiting for it (an exec's
+    /// timeout, a failed exec) - still never apart once quiet.
+    #[test]
+    fn a_late_answer_and_a_reader_that_gave_up() {
+        let start = World {
+            reader: Asking::default(),
+            wanted: false,
+            up: VecDeque::new(),
+            down: VecDeque::new(),
+            keys: 2,
+            unwants: 2,
+            bgs: 1,
+            datas_read: 0,
+            pending: 0,
+            resets: 2,
+        };
+        let mut quiet_seen = 0;
+        explore(&start, 14, &mut quiet_seen);
+        assert!(quiet_seen > 1000, "the model explored only {quiet_seen} quiet states");
+    }
+
+    /// A reset reader asks again at once; the late answer is passed over
+    /// and leaves its new WANT asked.
+    #[test]
+    fn a_reset_reader_asks_again() {
+        let mut reader = Asking::default();
+        reader.asked_now();
+        reader.unwanted_now();
+        assert!(!reader.should_ask());
+        reader.reset();
+        assert!(reader.should_ask() && !reader.settling());
+        reader.asked_now();
+        reader.on_unwanted(true); // the late answer
+        assert!(reader.asked() && !reader.should_ask() && reader.owed() == 0);
+    }
+
     /// `bg`'s UNWANTED while the reader's own UNWANT is on its way: no
     /// WANT until the answer to that UNWANT.
     #[test]
@@ -231,6 +336,9 @@ mod tests {
         assert!(reader.should_ask() && !reader.settling());
     }
 
+    /// The crossing the second review found: WANT, then UNWANT, and a key
+    /// typed as the shell has the WANT but not yet the UNWANT. The reader
+    /// sends no second WANT before the UNWANTED, so the shell holds none.
     #[test]
     fn an_unwant_crossing_a_data() {
         let mut reader = Asking::default();

@@ -40,4 +40,21 @@ mod tests {
         assert_eq!(second, Vec::<i32>::new());
         assert_eq!(list, vec![(Some(1), 5), (None, 9)]);
     }
+
+    /// k45-tty-1's third review: judged by identity, not by the handle's
+    /// number. Entry 1 (handle 7) is judged over without the lock; another
+    /// thread takes it out and closes 7, and a new entry 2 gets the number
+    /// 7 again. The first prune's take-out leaves entry 2 alone.
+    #[test]
+    fn a_handle_number_given_out_again_is_not_taken() {
+        // (serial, child, handle)
+        let mut list = vec![(1u64, None::<i32>, 7)];
+        let over = [1u64];
+        let other = take_out(&mut list, |&(serial, child, _)| child.is_none() && over.contains(&serial), |&(_, _, h)| h);
+        assert_eq!(other, vec![7]);
+        list.push((2, None, 7));
+        let first = take_out(&mut list, |&(serial, child, _)| child.is_none() && over.contains(&serial), |&(_, _, h)| h);
+        assert_eq!(first, Vec::<i32>::new(), "the new entry with the old number is not closed");
+        assert_eq!(list, vec![(2, None, 7)]);
+    }
 }

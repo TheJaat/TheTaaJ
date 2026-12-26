@@ -813,22 +813,6 @@ struct Redirection {
 /// An input being sent to a program as its standard input, a piece at
 /// a time: where the next piece starts, and the piece that was made
 /// ready but has not fitted into the channel yet.
-/// A program's asking for the keyboard taken back (k45-tty-1's second
-/// review): `[UNWANTED, which]` on its input - the answer to its UNWANT,
-/// or the shell's own at `bg`. A full queue is waited for a while (the
-/// program reads its input as it waits); a program gone is nothing.
-fn unwanted(to: Handle, which: u8) {
-    let started = taaj::ticks();
-    loop {
-        match taaj::send(to, &[abi::stream::UNWANTED, which], &[]) {
-            Err(taaj::Error::QueueFull) if taaj::ticks() - started < 100 => {
-                let _ = taaj::wait_writable(to, Some(started + 100));
-            }
-            _ => return,
-        }
-    }
-}
-
 struct Feed {
     to: Handle,
     from: Supply,
@@ -842,6 +826,96 @@ struct Feed {
     /// For the keyboard: whether the program has asked for input and
     /// not been given a line yet.
     wanted: bool,
+    /// For the keyboard (k45-tty-1's third review): UNWANTED messages
+    /// not sent yet - a full queue - sent before anything else goes to
+    /// it, from the loop, without waiting there.
+    answers: VecDeque<u8>,
+    /// What was sent it, as typed, the last GIVE_BACK_MAX bytes: what a
+    /// give-back must be the end of.
+    sent: VecDeque<Vec<u8>>,
+    /// A give-back coming in, and whether it already went wrong (too
+    /// long).
+    giving: Vec<u8>,
+    giving_bad: bool,
+    /// What it gave back, for its own next WANT only - before anything
+    /// typed ahead; dropped with the job.
+    given_back: VecDeque<Vec<u8>>,
+}
+
+impl Feed {
+    /// `[UNWANTED, which]` to the program: the answer to its UNWANT, or
+    /// the shell's own taking back at `bg` - in order after anything
+    /// still pending.
+    fn tell_unwanted(&mut self, which: u8) {
+        self.answers.push_back(which);
+        self.send_answers();
+    }
+
+    /// The pending UNWANTED messages sent, as many as its queue takes:
+    /// true if all went (or the program is gone - nothing more to send).
+    fn send_answers(&mut self) -> bool {
+        while let Some(&which) = self.answers.front() {
+            match taaj::send(self.to, &[abi::stream::UNWANTED, which], &[]) {
+                Ok(()) => {
+                    self.answers.pop_front();
+                }
+                Err(Error::QueueFull) => return false,
+                Err(_) => {
+                    self.answers.clear();
+                    return true;
+                }
+            }
+        }
+        true
+    }
+
+    /// A piece sent it, remembered as typed - the last GIVE_BACK_MAX
+    /// bytes of them.
+    fn remember_sent(&mut self, piece: Vec<u8>) {
+        self.sent.push_back(piece);
+        while self.sent.iter().map(Vec::len).sum::<usize>() > abi::stream::GIVE_BACK_MAX {
+            self.sent.pop_front();
+        }
+    }
+
+    /// A GIVE_BACK message (`body`: what follows its first byte) taken
+    /// in: bytes added to the give-back coming in, or with none its end -
+    /// kept for this input's next WANT if it is the end of what was sent
+    /// it (lineedit::typed::given_back), refused and said otherwise.
+    /// What is accepted is no longer counted as sent.
+    fn take_give_back(&mut self, body: &[u8], job: usize) {
+        if !body.is_empty() {
+            if self.giving.len() + body.len() > abi::stream::GIVE_BACK_MAX {
+                self.giving_bad = true;
+                self.giving.clear();
+            } else if !self.giving_bad {
+                self.giving.extend_from_slice(body);
+            }
+            return;
+        }
+        let bytes = core::mem::take(&mut self.giving);
+        let bad = core::mem::replace(&mut self.giving_bad, false);
+        let mark = |tail: &[u8]| -> Vec<u8> {
+            if tail.len() == 1 && abi::stream::is_word(tail[0]) {
+                [abi::stream::LITERAL, tail].concat()
+            } else {
+                tail.to_vec()
+            }
+        };
+        match (!bad).then(|| lineedit::typed::given_back(&self.sent, &bytes, abi::stream::as_typed, mark)).flatten() {
+            Some(pieces) => {
+                if !pieces.is_empty() {
+                    println!("[shell] job {job}: {} bytes given back before an exec, for its next read", bytes.len());
+                }
+                for _ in 0..pieces.len() {
+                    self.sent.pop_back();
+                }
+                self.given_back = pieces;
+            }
+            None if bad => println!("[shell] job {job}: a give-back of more than {} bytes refused", abi::stream::GIVE_BACK_MAX),
+            None => println!("[shell] job {job}: a give-back of {} bytes refused - not what was sent it", bytes.len()),
+        }
+    }
 }
 
 /// What a program is to have as its standard input: its end of a
@@ -2837,7 +2911,20 @@ impl Shell {
         };
         let (ours, theirs) = taaj::channel_create()?;
         let feed =
-            Feed { to: ours, from, offset: 0, message: [0; abi::MESSAGE_MAX as usize], length: 0, last: false, wanted: false };
+            Feed {
+                to: ours,
+                from,
+                offset: 0,
+                message: [0; abi::MESSAGE_MAX as usize],
+                length: 0,
+                last: false,
+                wanted: false,
+                answers: VecDeque::new(),
+                sent: VecDeque::new(),
+                giving: Vec::new(),
+                giving_bad: false,
+                given_back: VecDeque::new(),
+            };
         Ok((Some(theirs), Some(feed)))
     }
 
@@ -3453,6 +3540,14 @@ impl Shell {
             let mut feeding = false;
             for job in jobs.iter_mut() {
                 if let Some(sending) = &mut job.feed {
+                    // UNWANTED answers a full queue kept back (k45-tty-1's
+                    // third review): sent before anything else goes to
+                    // it; while any is left nothing is typed to it, and
+                    // the loop looks again a tick later.
+                    if matches!(sending.from, Supply::Keyboard) && !sending.send_answers() {
+                        feeding = true;
+                        continue;
+                    }
                     if matches!(sending.from, Supply::Keyboard) {
                         // What is typed is the foreground job's only: a
                         // job stopped with its keyboard (Ctrl+Z on
@@ -3567,6 +3662,7 @@ impl Shell {
                 Some(Source::Asking(at)) => {
                     let job = &mut jobs[at];
                     let background = job.number != 0;
+                    let job_number = job.number;
                     let mut wants_in_background = false;
                     let mut told_mode = None;
                     if let Some(asking) = &mut job.feed {
@@ -3587,7 +3683,7 @@ impl Shell {
                                 // the keyboard, its question still asked.
                                 if background {
                                     wants_in_background = true;
-                                } else if self.typed_ahead.borrow().is_empty() {
+                                } else if self.typed_ahead.borrow().is_empty() && asking.given_back.is_empty() {
                                     // Nothing kept for it here: the
                                     // terminal is told someone waits, and
                                     // takes the keys typed meanwhile now.
@@ -3603,15 +3699,19 @@ impl Shell {
                             // program counts its asking as still asked.
                             Ok((1, _)) if message[0] == abi::stream::UNWANT => {
                                 asking.wanted = false;
-                                unwanted(asking.to, abi::stream::UNWANTED_ANSWER);
+                                asking.tell_unwanted(abi::stream::UNWANTED_ANSWER);
                             }
                             // Keys it was sent and did not read, before an
-                            // exec (k45-tty-1's second review): in front of
-                            // what is typed ahead, for the next program.
+                            // exec (k45-tty-1's second review): kept for
+                            // this input's next WANT - the program after
+                            // the exec - and only if they are what was
+                            // sent it (the third review: never typed for
+                            // the shell or another job).
+                            Ok((n, _)) if n >= 1 && message[0] == abi::stream::GIVE_BACK && matches!(asking.from, Supply::Keyboard) => {
+                                asking.take_give_back(&message[1..n], job_number);
+                            }
                             Ok((n, _)) if n >= 1 && message[0] == abi::stream::GIVE_BACK => {
-                                if n > 1 {
-                                    self.typed_ahead.borrow_mut().push_front(message[1..n].to_vec());
-                                }
+                                println!("[shell] job {job_number}: a give-back refused - its input is not the keyboard");
                             }
                             // The mode it set (k45-tty-1's review, from the
                             // program itself since the second): kept with
@@ -3786,15 +3886,31 @@ impl Shell {
         let mut typed = self.typed_ahead.borrow_mut();
         let message = &mut feed.message;
         let to = feed.to;
-        let handed = lineedit::typed::hand_over(&mut typed, &mut feed.wanted, CTRL_D, |piece| {
+        let mut went: Option<Vec<u8>> = None;
+        // What this program gave back before its exec goes first, to it
+        // alone (k45-tty-1's third review); then what was typed ahead.
+        let from = if feed.given_back.is_empty() { &mut *typed } else { &mut feed.given_back };
+        let handed = lineedit::typed::hand_over(from, &mut feed.wanted, CTRL_D, |piece| {
             // A raw key marked as a key (J85: Ctrl+C or Ctrl+D in a raw
-            // mode) goes to the program as the key it is.
-            let piece = abi::stream::as_typed(piece);
-            let length = 1 + piece.len();
+            // mode) goes to the program as the key it is. A piece never
+            // holds more than a message does (PIECE_MAX); one that did
+            // would not go, rather than overrun.
+            let typed = abi::stream::as_typed(piece);
+            let length = 1 + typed.len();
+            if length > message.len() {
+                return false;
+            }
             message[0] = abi::stream::DATA;
-            message[1..length].copy_from_slice(piece);
-            taaj::send(to, &message[..length], &[]).is_ok()
+            message[1..length].copy_from_slice(typed);
+            let ok = taaj::send(to, &message[..length], &[]).is_ok();
+            if ok {
+                went = Some(piece.to_vec());
+            }
+            ok
         });
+        if let Some(piece) = went {
+            feed.remember_sent(piece);
+        }
         handed == lineedit::typed::Handed::Going
     }
 
@@ -4054,7 +4170,7 @@ impl Shell {
             // mode) and is not reading is left running.
             if let Some(feed) = job.feed.as_mut().filter(|feed| feed.wanted && matches!(feed.from, Supply::Keyboard)) {
                 feed.wanted = false;
-                unwanted(feed.to, abi::stream::UNWANTED_BG);
+                feed.tell_unwanted(abi::stream::UNWANTED_BG);
             }
             job.text.clone()
         };
@@ -4349,7 +4465,18 @@ impl Shell {
     /// else one from the keyboard driver - waiting for it, and looking
     /// after the background jobs meanwhile.
     fn next_key(&self, input: &mut [u8; PIECE_MAX]) -> Result<usize, Error> {
-        let n = if let Some(mut key) = self.typed_ahead.borrow_mut().pop_front() {
+        // Taken out first: the queue is not borrowed while the keyboard
+        // is waited for below (a give-back's arm in `attend` borrowed it
+        // too, and the shell panicked - the third review's mutant boot).
+        let ahead = self.typed_ahead.borrow_mut().pop_front();
+        let n = if let Some(mut key) = ahead {
+            // Never more than the buffer (k45-tty-1's third review: a
+            // piece too long crashed the shell here): the rest stays
+            // first in the queue.
+            if key.len() > input.len() {
+                let rest = key.split_off(input.len());
+                self.typed_ahead.borrow_mut().push_front(rest);
+            }
             input[..key.len()].copy_from_slice(&key);
             // It may be a password's (the log-in reads through here): not
             // left in freed memory (users-3, TheJat-WSL's point 2).

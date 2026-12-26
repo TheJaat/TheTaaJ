@@ -536,7 +536,12 @@ impl Input {
     /// held; then what is held and not handed out given back to the
     /// shell (abi::stream::GIVE_BACK), for the next program to read
     /// first - kept here it would be lost at the swap. Only the
-    /// keyboard's: any other input is handed on as a channel.
+    /// keyboard's: any other input is handed on as a channel. No answer
+    /// by `deadline` (k45-tty-1's third review): the taking back given
+    /// up (`Asking::reset`), so that a read after a failed exec asks
+    /// again. In order, in pieces of input::discipline::PIECE_MAX, then
+    /// GIVE_BACK alone to end them; more than GIVE_BACK_MAX bytes the
+    /// shell would refuse, so none go.
     pub fn give_back(&mut self, deadline: u64) {
         let Some(channel) = self.channel else { return };
         if !self.keyboard {
@@ -549,13 +554,20 @@ impl Input {
                     Ok((length, _)) => self.take_in(&message[..length]),
                     Err(_) => return,
                 },
-                _ => break, // no answer: an older shell, or none
+                _ => {
+                    // No answer in time: given up, its answer passed
+                    // over when it comes.
+                    self.asking.reset();
+                    break;
+                }
             }
         }
+        if self.taken >= self.held.len() || self.held.len() - self.taken > abi::stream::GIVE_BACK_MAX {
+            return;
+        }
         let rest = self.take_held();
-        let mut message = alloc::vec::Vec::with_capacity(abi::stream::DATA_MAX + 1);
-        // Last piece first: the shell puts each in front.
-        for piece in rest.chunks(abi::stream::DATA_MAX).rev() {
+        let mut message = alloc::vec::Vec::with_capacity(input::discipline::PIECE_MAX + 1);
+        for piece in rest.chunks(input::discipline::PIECE_MAX) {
             message.clear();
             message.push(abi::stream::GIVE_BACK);
             message.extend_from_slice(piece);
@@ -563,6 +575,15 @@ impl Input {
                 return;
             }
         }
+        let _ = send_patiently(channel, &[abi::stream::GIVE_BACK]);
+    }
+
+    /// An exec failed after `give_back` (k45-tty-1's third review): the
+    /// caller goes on as it was, and its next read asks again - what it
+    /// gave back is the shell's for this input's next WANT, so it comes
+    /// back to it.
+    pub fn exec_failed(&mut self) {
+        self.asking.reset();
     }
 
     fn read_for_once(&mut self, out: &mut [u8], min: usize, time: u64) -> usize {

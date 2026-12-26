@@ -223,6 +223,38 @@ pub(crate) fn input_give_back() {
     }
 }
 
+/// For tests only (ctty's inject check, k45-tty-1's third review): a
+/// give-back of `length` bytes at `bytes` sent on standard input's
+/// channel as a program could, in one message (abi::stream::GIVE_BACK,
+/// then the bytes, then GIVE_BACK alone) - bytes the shell never sent it,
+/// which the shell must refuse. 0 if sent, -1 if not.
+///
+/// # Safety
+/// `bytes` points to `length` readable bytes.
+#[no_mangle]
+pub unsafe extern "C" fn __taaj_test_give_back(bytes: *const u8, length: usize) -> core::ffi::c_int {
+    // SAFETY: the caller's promise.
+    let bytes = unsafe { core::slice::from_raw_parts(bytes, length) };
+    let Some(channel) = INPUT.try_lock().and_then(|mut input| input.get_or_insert_with(taaj::input).handle()) else { return -1 };
+    let mut message = alloc::vec::Vec::with_capacity(1 + length);
+    message.push(abi::stream::GIVE_BACK);
+    message.extend_from_slice(bytes);
+    if taaj::send_patiently(channel, &message).is_err() || taaj::send_patiently(channel, &[abi::stream::GIVE_BACK]).is_err() {
+        return -1;
+    }
+    0
+}
+
+/// The exec after `input_give_back` failed (k45-tty-1's third review):
+/// the next read of standard input asks again.
+pub(crate) fn input_exec_failed() {
+    if let Some(mut input) = INPUT.try_lock() {
+        if let Some(input) = input.as_mut() {
+            input.exec_failed();
+        }
+    }
+}
+
 /// Whether reading standard input would not wait - `(bytes, ended)` -
 /// and the channel to wait on until it would. None while another thread
 /// is reading it (and holds it): then only its channel is known.
