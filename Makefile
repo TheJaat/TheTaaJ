@@ -12,7 +12,7 @@ export PATH := $(PATH):/usr/sbin:/sbin
         uefi-loader run64-uefi boot64-uefi-test uefi-menu64-test bios-menu64-test uefi-place64-test aarch64-esp run-aarch64-uefi aarch64-uefi-test aarch64-menu-test user64 libc64 cprogs64 cput libc-test \
         tcc64 tcc-aarch64 tcc64-test aarch64-tcc-test nasm64 nasm-aarch64 nasm-host nasm64-test aarch64-nasm-test cxx64 cxx-aarch64 cxx64-test aarch64-cxx-test \
         pdpmake64 pdpmake-aarch64 make64-test aarch64-make-test libmake64-test aarch64-libmake-test pipe64-test aarch64-pipe-test imaged64-test aarch64-imaged-test thread64-test wake64-test aarch64-thread-test bigmem64-test aarch64-bigmem-test basics64-test aarch64-basics-test ground64-test aarch64-ground-test vector64-test ground2-64-test aarch64-ground2-test handles64-test aarch64-handles-test times64-test aarch64-times-test pages64-test aarch64-pages-test zlib64 zlib-aarch64 jobs64-test aarch64-jobs-test jobcheck64-test aarch64-jobcheck-test \
-        llvm64 llvm-aarch64 host-llvm clang-tblgen lldb64 lldb-aarch64 host-lldb-tblgen lldb64-native-test aarch64-lldb-native-test llvm64-test clang64-test aarch64-clang-test aarch64-llvm-test llvm-put llvm-put-aarch64 secureboot64-test crashrec64-test crashwords64-test crashstop64-test netdebug64-test netdebug-cards64-test aarch64-netdebug-test aarch64-crashrec-test kernel-key aarch64-secureboot-test aarch64-noncoherent-test aarch64-its-test aarch64-schedbench-test aarch64-sdhci-test aarch64-crypt-root-test aarch64-discard-test aarch64-kill-test aarch64-usbaudio-test aarch64-inithang-test aarch64-smp-test la57-64-test kernel-riscv64 riscv64-test user-riscv64 cprogs-riscv64 cprogs-riscv64-locked riscv64-disk riscv64-disk-test riscv64-pci-test riscv64-noncoherent-test riscv64-net-test run-riscv64 run-riscv64-screen kernel-loongarch64 loongarch64-test user-ppc64le user-s390x user-mips64el user-sparc64
+        llvm64 llvm-aarch64 host-llvm clang-tblgen lldb64 lldb-aarch64 host-lldb-tblgen lldb64-native-test aarch64-lldb-native-test llvm64-test clang64-test aarch64-clang-test aarch64-llvm-test llvm-put llvm-put-aarch64 secureboot64-test crashrec64-test crashwords64-test crashstop64-test netdebug64-test netdebug-cards64-test aarch64-netdebug-test aarch64-crashrec-test kernel-key aarch64-secureboot-test aarch64-noncoherent-test aarch64-its-test aarch64-schedbench-test aarch64-sdhci-test aarch64-crypt-root-test aarch64-discard-test aarch64-kill-test aarch64-usbaudio-test aarch64-inithang-test aarch64-smp-test la57-64-test kernel-riscv64 riscv64-test user-riscv64 cprogs-riscv64 cprogs-riscv64-locked riscv64-disk riscv64-disk-test riscv64-pci-test riscv64-noncoherent-test riscv64-net-test run-riscv64 run-riscv64-screen kernel-loongarch64 loongarch64-test user-ppc64le user-s390x user-mips64el user-sparc64 percpu-test libc-percpu-check host-llvm-all
 
 # Default target
 all: $(BUILD_DIR) build-bootloader build-kernel iso disk tfsdisk
@@ -256,7 +256,19 @@ export PATH := $(HOME)/.cargo/bin:$(PATH)
 # built by it; libc++ 23's headers need a clang of 21 or later, and the
 # byte-for-byte checks the same release on both sides.
 HOST_LLVM_VERSION = 23.1.5
-HOST_LLVM := $(CURDIR)/host-tools/llvm-$(HOST_LLVM_VERSION)
+# Which build of it (K166): llvm-23.1.5, X86 and AArch64 only, the one
+# every tree has; or llvm-23.1.5-all, every Tier 1-3 CPU of
+# docs/port-contract.md (X86, AArch64, ARM, RISCV, LoongArch, PowerPC,
+# SystemZ, Mips, Sparc), built beside it by `make host-llvm-all` and
+# switched to by HOST_LLVM_NAME=llvm-23.1.5-all - not yet the default:
+# the RISC-V and LoongArch builds still take the system's clang
+# (SYSTEM_PATH, below) and would move to 23 with it, which wants a full
+# test first. The port (llvm64, llvm-aarch64) is configured with the
+# same list (LLVM_PORT_TARGETS).
+HOST_LLVM_NAME = llvm-$(HOST_LLVM_VERSION)
+HOST_LLVM := $(CURDIR)/host-tools/$(HOST_LLVM_NAME)
+LLVM_ALL_TARGETS = X86;AArch64;ARM;RISCV;LoongArch;PowerPC;SystemZ;Mips;Sparc
+LLVM_PORT_TARGETS = $(if $(filter %-all,$(HOST_LLVM_NAME)),$(LLVM_ALL_TARGETS),X86;AArch64)
 # The kernel on an image keeps its symbols and loses its debug lines
 # (image-strip-1): by LLVM 23.1.5's llvm-objcopy, the release TheTaaJ
 # runs itself (llvm64), not the host's GNU strip - a self-build on
@@ -4327,6 +4339,37 @@ SPARC64_CARGO       = CARGO_TARGET_DIR=target/sparc64-cc $(USER_CARGO)
 user-sparc64: PATH := $(SYSTEM_PATH)
 user-sparc64: $(CRYPTO_C_DIR)/sparc64/libtaaj_audited.a user-files-check
 	cd user && $(SPARC64_CARGO) build --release --target ../targets/$(USER_SPARC64_TARGET).json $(addprefix --bin ,$(USER_SPARC64_BINS))
+
+# K166: libc's per-CPU files for every Tier 1-3 CPU. percpu-test builds
+# setjmp.c and fenv.c with tools/percpu-test.c for each CPU and runs it
+# on QEMU as a bare machine where qemu-system-* is installed for it
+# (AArch64, ARMv7-A, RISC-V 64 and 32, LoongArch64 here: setjmp and
+# longjmp keep every callee-saved register, the four rounding modes
+# round, the flags are raised, tested and cleared, fegetenv/fesetenv);
+# the others are built (every instruction assembled for its CPU). About
+# ten seconds. libc-percpu-check builds libc's Rust half - the thread
+# pointer (threads.rs) - for the CPUs whose taaj library builds: the
+# PowerPC64s, s390x, MIPS64 and SPARC64. LoongArch64, ARMv7-A and
+# RISC-V 32 wait for their system call (taaj::syscall6: K170, K175) and
+# RISC-V 32 for 64-bit atomics in abi (K175). The system's clang, as
+# the other new CPUs' (its LLVM has every target), until
+# HOST_LLVM_NAME=llvm-23.1.5-all is the default.
+PERCPU_CPUS = x86_64 aarch64 riscv64 i686 riscv32 loongarch64 armv7 ppc64le ppc64 s390x mips64el sparc64
+LIBC_PERCPU_TARGETS = powerpc64le-unknown-none:ppc64le powerpc64-unknown-none:ppc64 s390x-unknown-none:s390x \
+                      mips64el-unknown-none:mips64el sparc64-unknown-none:sparc64
+percpu-test libc-percpu-check: PATH := $(SYSTEM_PATH)
+percpu-test:
+	@for cpu in $(PERCPU_CPUS); do sh tools/percpu-test.sh $$cpu $(BUILD_DIR)/percpu/$$cpu || exit 1; done
+	@echo "percpu-test passed"
+
+libc-percpu-check: $(foreach t,$(LIBC_PERCPU_TARGETS),$(CRYPTO_C_DIR)/$(lastword $(subst :, ,$(t)))/libtaaj_audited.a)
+	@for pair in $(LIBC_PERCPU_TARGETS); do \
+	    target=$$(echo $$pair | cut -d: -f1); \
+	    echo "  CARGO   libc's Rust half for $$target"; \
+	    (cd $(LIBC_DIR) && $(USER_CARGO) build --release --offline -q -Zjson-target-spec \
+	        --target ../targets/$$target.json --target-dir $(abspath $(BUILD_DIR)/libc-percpu-check)) || exit 1; \
+	done
+	@echo "libc-percpu-check: libc's Rust half built for $(foreach t,$(LIBC_PERCPU_TARGETS),$(lastword $(subst :, ,$(t))))"
 
 # RISC-V's disk (K169, rv-disk-1): AArch64's test disk made for the
 # third CPU - every program a package (make-test-disk-from), built for
@@ -9275,12 +9318,17 @@ TAAJ_A64_LLVM_CFLAGS   = --target=aarch64-unknown-none-elf -std=c11 -O2 -fno-sta
                          -nostdlibinc -isystem $(LIBC_DIR)/include -w
 
 # The host's LLVM, if it is not built yet (an hour or two, once).
+# host-llvm-all (K166): the build with every Tier 1-3 target, beside the
+# one in use (host-tools/llvm-23.1.5-all; 22 minutes and 490 MB on
+# TheJat-WSL, the build directory deleted after) - built, not switched to.
 host-llvm:
-	@sh tools/build-host-llvm.sh
+	@HOST_LLVM_NAME=$(HOST_LLVM_NAME) sh tools/build-host-llvm.sh
+host-llvm-all:
+	@HOST_LLVM_NAME=llvm-$(HOST_LLVM_VERSION)-all sh tools/build-host-llvm.sh
 
 llvm64: cxx64 host-llvm
 ifeq ($(HAVE_CC),yes)
-	@LLVM_TBLGEN=$(LLVM_TBLGEN) CLANG_TBLGEN=$(abspath $(CLANG_TBLGEN)) LLVM_AR=$(LLVM_AR) \
+	@LLVM_TBLGEN=$(LLVM_TBLGEN) CLANG_TBLGEN=$(abspath $(CLANG_TBLGEN)) LLVM_AR=$(LLVM_AR) LLVM_TARGETS="$(LLVM_PORT_TARGETS)" \
 	    TAAJ_LLVM_LINK="ld.lld $(TAAJ_CXX_LDFLAGS) {objects} $(CXX_X86_DIR)/libc++.a $(LIBC_A) -o {output}" \
 	    python3 tools/build-llvm.py x86_64 $(LLVM_X86_DIR) "$(TAAJ_LLVM_CXXFLAGS)" "$(TAAJ_LLVM_CFLAGS)" $(LLVM_TOOLS)
 else
@@ -9289,7 +9337,7 @@ endif
 
 llvm-aarch64: cxx-aarch64 host-llvm
 ifeq ($(HAVE_CC),yes)
-	@LLVM_TBLGEN=$(LLVM_TBLGEN) CLANG_TBLGEN=$(abspath $(CLANG_TBLGEN)) LLVM_AR=$(LLVM_AR) \
+	@LLVM_TBLGEN=$(LLVM_TBLGEN) CLANG_TBLGEN=$(abspath $(CLANG_TBLGEN)) LLVM_AR=$(LLVM_AR) LLVM_TARGETS="$(LLVM_PORT_TARGETS)" \
 	    TAAJ_LLVM_LINK="ld.lld $(TAAJ_A64_CXX_LDFLAGS) {objects} $(CXX_A64_DIR)/libc++.a $(C_A64_BIN)/libc.a -o {output}" \
 	    python3 tools/build-llvm.py aarch64 $(LLVM_A64_DIR) "$(TAAJ_A64_LLVM_CXXFLAGS)" "$(TAAJ_A64_LLVM_CFLAGS)" $(LLVM_TOOLS)
 else

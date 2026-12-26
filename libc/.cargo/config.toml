@@ -89,6 +89,36 @@ rustc-cfg = ["intrinsics_enabled", "optimizations_enabled", "f16_enabled", "f128
 
 # The release and dev profiles: in this crate's Cargo.toml until
 # repro-1, which made it a member of the top workspace (../Cargo.toml).
+# K166: libc built for the rest of the Tier 1-3 CPUs (make libc-check-*),
+# each with its crypto's C (tools/crypto-c.sh KIND) - the programs' own
+# targets (user/.cargo/config.toml) and, for LoongArch64 and ARMv7-A,
+# Rust's built-in ones (core and alloc from rust-src as everywhere).
+# Not linked into programs yet: no kernel runs them.
+[target.powerpc64le-unknown-none]
+rustflags = ["-C", "relocation-model=pie", "-L", "native=build/crypto-c/ppc64le"]
+
+[target.powerpc64-unknown-none]
+rustflags = ["-C", "relocation-model=pie", "-L", "native=build/crypto-c/ppc64"]
+
+[target.s390x-unknown-none]
+rustflags = ["-C", "relocation-model=pie", "-L", "native=build/crypto-c/s390x"]
+
+[target.mips64el-unknown-none]
+rustflags = ["-C", "relocation-model=pie", "-L", "native=build/crypto-c/mips64el"]
+
+# Fixed-address, as SPARC64's programs (lld makes no SPARC PIE).
+[target.sparc64-unknown-none]
+rustflags = ["-C", "relocation-model=static", "-L", "native=build/crypto-c/sparc64"]
+
+[target.loongarch64-unknown-none]
+rustflags = ["-C", "relocation-model=pie", "-L", "native=build/crypto-c/loongarch64"]
+
+[target.armv7a-none-eabihf]
+rustflags = ["-C", "relocation-model=pie", "-L", "native=build/crypto-c/armv7"]
+
+[target.riscv32gc-unknown-none-elf]
+rustflags = ["-C", "relocation-model=pie", "-L", "native=build/crypto-c/riscv32"]
+
 [profile.dev]
 panic = "abort"
 
