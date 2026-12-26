@@ -1053,14 +1053,15 @@ impl Keyd {
                 }
             }
             Some(protocol::Request::Import(protocol::Import { kind, name, secret })) if keeps => {
-                let imported = match (Kind::from_u8(kind), <[u8; 32]>::try_from(secret), self.parts(scope)) {
+                // Straight from the message into a Secret (wiped when
+                // dropped), with no [u8; 32] copy left on the stack
+                // (ecdsa-keyd-1's review); the message is wiped by the loop.
+                let given = if secret.len() == 32 { Secret::of(secret) } else { None };
+                let imported = match (Kind::from_u8(kind), given, self.parts(scope)) {
                     (None, _, _) => Err(Error::WrongKind),
-                    (_, Err(_), _) => Err(Error::Length),
+                    (_, None, _) => Err(Error::Length),
                     (_, _, None) => Err(Error::Locked),
-                    (Some(kind), Ok(bytes), Some((ring, disk))) => {
-                        let secret = Secret::new(bytes);
-                        ring.import_kept::<Chosen>(name, kind, &secret, disk, &mut TaajRandom)
-                    }
+                    (Some(kind), Some(secret), Some((ring, disk))) => ring.import_kept::<Chosen>(name, kind, &secret, disk, &mut TaajRandom),
                 };
                 match imported {
                     Ok(()) => {

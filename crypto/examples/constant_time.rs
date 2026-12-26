@@ -348,15 +348,17 @@ fn main() {
         core::hint::black_box(crypto::poly1305::poly1305(key, &[3; 64]));
     });
     // keyd's P-256 keys (ecdsa-keyd-1): every new, imported and opened
-    // key's range is asked (from_bytes_checked), and a derived key's 32
-    // bytes are mapped into 1 to n - 1 (from_hash_nonzero). The fixed
-    // class (zeros) is out of range, the random one in it: the answer
-    // differs, the time must not.
+    // key's range is asked (from_bytes_checked), and a derived key's 48
+    // bytes are mapped into 1 to n - 1 (from_wide_nonzero, FIPS 186-5's
+    // A.2.1). The fixed class (zeros) is out of range, the random one in
+    // it: the answer differs, the time must not. The 48 bytes are the 32
+    // secret ones and their first 16 again.
     measure("P-256 private key range check, the key (ecdsa-keyd-1)", "ours", budget, |secret| {
         core::hint::black_box(crypto::p256::Scalar::from_bytes_checked(secret).1);
     });
-    measure("P-256 key from HKDF's bytes, the bytes (ecdsa-keyd-1)", "ours", budget, |secret| {
-        core::hint::black_box(crypto::p256::Scalar::from_hash_nonzero(secret).to_bytes());
+    measure("P-256 key from 48 bytes of HKDF (A.2.1), the bytes (ecdsa-keyd-1)", "ours", budget, |secret| {
+        let wide: [u8; 48] = core::array::from_fn(|i| secret[i % 32]);
+        core::hint::black_box(crypto::p256::Scalar::from_wide_nonzero(&wide).to_bytes());
     });
     // ML-KEM-768 (mlkem-1), ours. Decapsulation's secret
     // is whether the ciphertext was valid (the Fujisaki-Okamoto

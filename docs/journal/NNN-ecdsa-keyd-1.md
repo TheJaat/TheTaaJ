@@ -20,14 +20,14 @@
 
 - **Kind 5, `sign-p256`** (`keyring::Kind::SignP256`): an ECDSA private key on P-256. Its 32 secret bytes are the scalar d itself, big-endian, 1 to n - 1. That is what a TLS server's key file (RFC 5915) and an OpenSSH ECDSA key hold, so one can be imported as it is.
   - **Made:** random bytes drawn again until they are in range (FIPS 186-5, A.2.2). The range is checked by mask (`Scalar::from_bytes_checked`), so only a redraw shows in the time, about once in 2^32 keys. Eight draws out of range in a row means the generator is broken: RANDOM, not an endless loop (`P256_DRAWS`).
-  - **Derived:** HKDF's 32 bytes, as for every kind (the kind is in the info), then mapped into 1 to n - 1 by mask (`Scalar::from_hash_nonzero`: (v mod (n - 1)) + 1). There is no second try, so the derived key is the same each time and the time does not depend on it. The bias is about 2^-32 on a few values, as in SAE's use of the same map.
+  - **Derived:** FIPS 186-5's A.2.1 (the review round). 48 bytes c of HKDF's output (n's 256 bits and 64 more; the kind is in the info, as for every kind), and the key (c mod (n - 1)) + 1 (`Scalar::from_wide_nonzero`). The remainder is taken a bit at a time in 384 fixed steps, each a doubling, the bit added and n - 1 taken off by mask, so there is no branch or memory access that depends on c, and its copies are wiped. There is no second try, so the derived key is the same each time; the bias is below 2^-64. This map is fixed now: a derived key is the same at every boot, so changing the map later would change every derived key.
   - **Imported:** LENGTH unless the 32 bytes are in 1 to n - 1 (`fits`).
   - **Opened from the disk:** DAMAGED if a kept file's sealed bytes are not in range. Only a keyd with other rules could have written one.
 - **`keyring::sign_p256`:** ECDSA on P-256 over SHA-256 of the message, through the suite: r || s, 32 bytes each.
   - s is as computed, not made low. TLS and SSH accept either, and RFC 6979's examples and BearSSL's signer give it so; that keeps the bytes comparable.
   - RFC 6979's nonce makes the signature deterministic: the same key and message always give the same bytes.
   - WRONG_KIND for any other kind; LENGTH for a secret that does not fit.
-- **The public key** (`public_key`): SEC 1's uncompressed point, 0x04 || x || y, 65 bytes (`P256_PUBLIC`). It is d G computed through `Suite::p256_mul`, so either suite gives it (both are constant time: ours is the ladder, BearSSL's is `ec_p256_m31`).
+- **The public key** (`public_key`): SEC 1's uncompressed point, 0x04 || x || y, 65 bytes (`P256_PUBLIC`). It is d G by `crypto::ecdsa::public_p256` (the constant-time ladder), which wipes its copy of d. `Suite::p256_mul` is not used: in both suites it leaves a copy of the scalar unwiped (the review round). The point is the same whichever suite signs, and the tests check it against RFC 6979's and against the audited suite's verifier.
 - **keyd** (`use_key`): on a sign-p256 key's channel, Sign answers `sign_p256` and Public answers the point.
   - Everything else answers WRONG_KIND: Seal, Unseal, Derive, SignBlock (docs/signatures.md has no ECDSA version), and SignMemory (kernel keys are Ed25519).
   - keyring.host still makes and opens only Ed25519 `host.*` keys.
@@ -53,7 +53,7 @@
 |---|---|---|
 | What the secret is | The scalar d, 32 bytes | A seed hashed to d at each use: then an existing TLS or SSH key could not be imported, and the kept file would hold something no other tool reads |
 | New keys out of range | Drawn again, by mask, at most 8 times | `from_hash_nonzero` on random bytes: a bias of 2^-32 is harmless, but FIPS 186-5's rejection method is the textbook one for new keys, and its one branch is as rare as RFC 6979's own |
-| Derived keys | HKDF's bytes mapped into range | Drawing HKDF again with a counter: a branch on the secret, and a second format for the info |
+| Derived keys | FIPS 186-5 A.2.1: 48 bytes of HKDF reduced mod (n - 1), plus 1 | 32 bytes mapped the same way (the first version): a bias near 2^-32; drawing HKDF again with a counter: a branch on the secret, and a second format for the info |
 | What Sign signs | SHA-256 of the data, keyd hashing | A digest given by the client: a client could have any 32 bytes signed with no message behind them, and the two protocols that need this (TLS 1.3's CertificateVerify, SSH's exchange hash) send short messages anyway |
 | The signature's form | r \|\| s, raw | DER: SSH wants two mpints, TLS wants DER; the caller encodes (`crypto::ecdsa::encode_der`) |
 | Low s | Not forced | Neither TLS nor SSH asks for it; RFC 6979's vectors, OpenSSL and BearSSL give s as computed |
@@ -83,6 +83,19 @@ keyd-lock-1 and j102-kernel-1 both change keyd and the keyring crate, so both we
 3. **keyring64-test failed on j102-kernel-1's ring** (found by the first keyring64-test). The failure was "/var/keys/ring is 182 bytes, not 109 (a version 2 ring)". j102-kernel-1 made new rings version 3: version 2's 109 bytes, plus the master key's check (24 + 17 + 16) and the TPM epoch's 16 bytes, 182 in all (`RING3_LENGTH`). The script still asked for 109. This is j102-kernel-1's bug, which its own keyring64-test would show; it is not this step's. The script now asks for 182 and says why (TheKernel `keyring-test.sh`). The same fix belongs on j102-kernel-1 if it merges before this branch. The proof: keyring64-test passed after it (Testing note).
 4. **A test's comment was wrong** (found in my own review, before any commit). It said a derived key "in range already" is HKDF's bytes unchanged. `from_hash_nonzero` gives (v mod (n - 1)) + 1, which is never v itself. The assertion was right; the comment now says so, and a check that the key is not the raw bytes was added.
 5. **An RFC 6979 vector mistyped** (found by the first host test run). The SHA-256 "test" signature had two stray digits ("end byte index 130 is out of bounds"). It was corrected from the RFC. The proof: both suites now give exactly the RFC's bytes.
+
+## The review round
+
+The review of ed7e703d4 / 6dc35411 found no real bugs, and asked for three changes before the push, made in a new commit:
+1. **The derived-key map is decided now, as FIPS 186-5 A.2.1** (above). The new `crypto::p256::Scalar::from_wide_nonzero` is checked against values worked out with Python's integers (`c % (n - 1) + 1`), not with this code: zero, all ones, n - 1, n - 2, a multiple of n - 1 plus 5, and the bytes 0 to 47 (`a_wide_value_maps_into_1_to_n_minus_1`). keyring's derive test checks one whole derivation the same way: HKDF-SHA256(DERIVE_SALT, 32 sevens, 05 "tls", 48) from Python's hmac, then the key; it also checks that HKDF's 16 extra bytes do not stay in the key's buffer.
+2. **The public key comes from `crypto::ecdsa::public_p256`**, which wipes d, instead of `S::p256_mul(&G, d)`.
+3. **Wiped copies:** `from_hash_nonzero`'s value, less and reduced (SAE's map, which wifi uses: wifi's 112 tests pass); keyd's Import builds the Secret straight from the message, with no `[u8; 32]` left on the stack, for every kind.
+
+Mutants of the round (9, each alone, crypto's p256 tests and keyring's; scratchpad `ecdsa-mutants-2.py`): 383 steps, the bits read low first, the mask inverted, no + 1, mod n instead of n - 1, the fifth limb never subtracting, the derive using the old 32-byte map, the derive not mapping, and the derive leaving HKDF's top 16 bytes in the buffer. The last one survived at first; the buffer check was added, and then it was caught. All 9 are caught.
+
+Boots after the round: keyring64-test passed ("[keycheck] 154 checks, all passed", the ring kept across a boot), and quickboot64-test passed. Host tests: keyring 75 (`--features audited`), crypto's lib 46, wifi 112.
+
+Timing (3 s a row: at 6 s the runs were killed at the 3 GiB cap on a busy machine): the A.2.1 map, the bytes: 1,457,000 samples, |t| 1.8; the range check 1.4; d G by `public_p256` 0.8 and 1.3 (ours, our CPU's code and portable), and 2.4 for the audited row (still `p256_mul`, kept for comparison); the control 3095.6. All are under 4.5.
 
 ## Tests
 

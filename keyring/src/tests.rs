@@ -2668,6 +2668,12 @@ const N_MINUS_1: &str = "ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac
 const RFC6979_KEY: &str = "c9afa9d845ba75166b5c215767b1d6934e50c3db36e89b127b8a622b120f6721";
 const RFC6979_PUBLIC: &str = "60fed4ba255a9d31c961eb74c6356d68c049b8923b61fa6ce669622e60f29fb67903fe1008b8bc99a41ae9e95628bc64f2f1b20c2d7e9f5177a3c294d4462299";
 
+/// The generator of P-256, x then y (SEC 2, 2.4.2).
+const P256_G: [u8; 64] = [
+    0x6b, 0x17, 0xd1, 0xf2, 0xe1, 0x2c, 0x42, 0x47, 0xf8, 0xbc, 0xe6, 0xe5, 0x63, 0xa4, 0x40, 0xf2, 0x77, 0x03, 0x7d, 0x81, 0x2d, 0xeb, 0x33, 0xa0, 0xf4, 0xa1, 0x39, 0x45, 0xd8, 0x98, 0xc2, 0x96,
+    0x4f, 0xe3, 0x42, 0xe2, 0xfe, 0x1a, 0x7f, 0x9b, 0x8e, 0xe7, 0xeb, 0x4a, 0x7c, 0x0f, 0x9e, 0x16, 0x2b, 0xce, 0x33, 0x57, 0x6b, 0x31, 0x5e, 0xce, 0xcb, 0xb6, 0x40, 0x68, 0x37, 0xbf, 0x51, 0xf5,
+];
+
 fn p256_key(text: &str) -> Secret {
     Secret::of(&hex(text)).unwrap()
 }
@@ -2857,12 +2863,18 @@ fn p256_keys_derived_are_in_range_and_the_same_each_time() {
     assert_ne!(a.bytes(), derive::<Ours>(&k, Kind::SignP256, b"ssh").unwrap().bytes());
     // Not the Ed25519 key of the same context: the kind is in the info.
     assert_ne!(a.bytes(), derive::<Ours>(&k, Kind::Sign, b"tls").unwrap().bytes());
-    // HKDF's bytes v, mapped into 1 to n - 1: (v mod (n - 1)) + 1 - so
-    // never the bytes themselves.
-    let mut raw = [0u8; 32];
-    <Ours as Suite>::hkdf_sha256(DERIVE_SALT, k.bytes(), &[&[Kind::SignP256 as u8][..], b"tls"].concat(), &mut raw).unwrap();
-    assert_eq!(a.bytes(), crypto::p256::Scalar::from_hash_nonzero(&raw).to_bytes());
-    assert_ne!(a.bytes(), raw);
+    // FIPS 186-5's A.2.1: 48 bytes c of HKDF's output, and the key
+    // (c mod (n - 1)) + 1. Both worked out with Python's hmac and integers,
+    // not with this code: HKDF-SHA256(DERIVE_SALT, 32 sevens, 05 "tls",
+    // 48), then `c % (n - 1) + 1`.
+    let mut wide = [0u8; 48];
+    <Ours as Suite>::hkdf_sha256(DERIVE_SALT, k.bytes(), &[&[Kind::SignP256 as u8][..], b"tls"].concat(), &mut wide).unwrap();
+    assert_eq!(wide.to_vec(), hex("20b895833d495f29f196e5b3755bf2c8151738c0f5728bf6ebceb4e3b51d96b495ad0b7d9e15e65dc117bf926e4016c3"));
+    assert_eq!(a.bytes(), hex("3504b8b1cc0f96459caad71af8b8a902ca6e649f9a7b154f40244ce20a755144"));
+    assert_eq!(a.bytes(), crypto::p256::Scalar::from_wide_nonzero(&wide).to_bytes());
+    assert_ne!(a.bytes(), &wide[..32]);
+    // HKDF's 48 bytes do not stay behind the key's 32 in its buffer.
+    assert!(a.bytes[32..].iter().all(|&byte| byte == 0), "the wide bytes wiped");
     // Many contexts: every one a key that signs and checks.
     for n in 0..32u8 {
         let d = derive::<Ours>(&k, Kind::SignP256, &[n]).unwrap();

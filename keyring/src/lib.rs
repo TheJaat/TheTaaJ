@@ -20,8 +20,9 @@
 //!   be imported as it is. It signs SHA-256 of a message (RFC 6979's
 //!   deterministic nonce, constant time: `crypto::ecdsa`), and its public
 //!   key is SEC 1's uncompressed point, 65 bytes. A new one is random
-//!   bytes drawn again until they are in range; a derived one is HKDF's 32
-//!   bytes mapped into 1 to n - 1 (`Scalar::from_hash_nonzero`);
+//!   bytes drawn again until they are in range; a derived one is 48 bytes
+//!   of HKDF's output c, mapped to (c mod (n - 1)) + 1 - FIPS 186-5's
+//!   A.2.1, a bias below 2^-64 (`Scalar::from_wide_nonzero`);
 //! - `Derive`: 32 bytes, only for deriving other keys from (HKDF-SHA256),
 //!   the same ones each time for the same context: a disk's key from the
 //!   machine's, say (K109), with nothing more kept.
@@ -430,16 +431,23 @@ fn derive_into<S: Suite>(key: &Secret, kind: Kind, context: &[u8], out: &mut Sec
     info.extend_from_slice(context);
     crypto::ct::wipe(&mut out.bytes);
     out.length = kind.secret_length();
-    S::hkdf_sha256(DERIVE_SALT, key.bytes(), &info, &mut out.bytes[..out.length]).expect("64 bytes is in range");
     if kind == Kind::SignP256 {
-        // HKDF's 32 bytes mapped into 1 to n - 1 by mask, with no second
-        // try: the same key each time, and no time that depends on it.
-        let mut scalar = crypto::p256::Scalar::from_hash_nonzero(out.first());
+        // FIPS 186-5's A.2.1: 48 bytes c (n's 256 bits and 64 more), and
+        // the key (c mod (n - 1)) + 1, by mask - no second try, so the
+        // same key each time and no time that depends on it, and a bias
+        // below 2^-64. Fixed once and for all: a derived key is the same
+        // at every boot, so another map would be another key.
+        S::hkdf_sha256(DERIVE_SALT, key.bytes(), &info, &mut out.bytes[..P256_WIDE]).expect("48 bytes is in range");
+        let wide: &[u8; P256_WIDE] = out.bytes[..P256_WIDE].try_into().expect("48 bytes");
+        let mut scalar = crypto::p256::Scalar::from_wide_nonzero(wide);
         let mut bytes = scalar.to_bytes();
+        crypto::ct::wipe(&mut out.bytes);
         out.bytes[..32].copy_from_slice(&bytes);
         crypto::ct::wipe(&mut bytes);
         scalar.wipe();
+        return Ok(());
     }
+    S::hkdf_sha256(DERIVE_SALT, key.bytes(), &info, &mut out.bytes[..out.length]).expect("64 bytes is in range");
     Ok(())
 }
 
@@ -453,11 +461,9 @@ pub fn public<S: Suite>(key: &Secret) -> [u8; 32] {
     S::ed25519_public(key.first())
 }
 
-/// The generator of P-256, x then y (SEC 2, 2.4.2): a public key is d G.
-const P256_G: [u8; 64] = [
-    0x6b, 0x17, 0xd1, 0xf2, 0xe1, 0x2c, 0x42, 0x47, 0xf8, 0xbc, 0xe6, 0xe5, 0x63, 0xa4, 0x40, 0xf2, 0x77, 0x03, 0x7d, 0x81, 0x2d, 0xeb, 0x33, 0xa0, 0xf4, 0xa1, 0x39, 0x45, 0xd8, 0x98, 0xc2, 0x96,
-    0x4f, 0xe3, 0x42, 0xe2, 0xfe, 0x1a, 0x7f, 0x9b, 0x8e, 0xe7, 0xeb, 0x4a, 0x7c, 0x0f, 0x9e, 0x16, 0x2b, 0xce, 0x33, 0x57, 0x6b, 0x31, 0x5e, 0xce, 0xcb, 0xb6, 0x40, 0x68, 0x37, 0xbf, 0x51, 0xf5,
-];
+/// How many bytes of HKDF's output a derived `SignP256` key is made from
+/// (FIPS 186-5, A.2.1: n's 256 bits and 64 more).
+const P256_WIDE: usize = 48;
 
 /// The length of a `SignP256` key's public key: SEC 1's uncompressed
 /// point, 0x04 then x and y.
@@ -481,12 +487,17 @@ pub fn sign_p256<S: Suite>(key: &Secret, kind: Kind, message: &[u8]) -> Result<[
     S::ecdsa_p256_sign(key.first(), &hashed, crypto::rsa::Digest::Sha256).map_err(|_| Error::Length)
 }
 
-/// A `SignP256` key's public key: 0x04 || x || y.
-fn p256_public<S: Suite>(key: &Secret) -> Result<Vec<u8>, Error> {
+/// A `SignP256` key's public key: 0x04 || x || y. By
+/// `crypto::ecdsa::public_p256` (the constant-time ladder), which wipes
+/// its copy of d - not `Suite::p256_mul`, whose scalar copy is left
+/// unwiped in both suites (ecdsa-keyd-1's review). Ours whichever suite
+/// signs: a public key is the same either way, and the tests compare it
+/// with RFC 6979's and with the audited suite's signatures checked.
+fn p256_public(key: &Secret) -> Result<Vec<u8>, Error> {
     if !fits(Kind::SignP256, key) {
         return Err(Error::Length);
     }
-    let point = S::p256_mul(&P256_G, key.first()).map_err(|_| Error::Length)?;
+    let point = crypto::ecdsa::public_p256(key.first()).map_err(|_| Error::Length)?;
     let mut public = Vec::with_capacity(P256_PUBLIC);
     public.push(0x04);
     public.extend_from_slice(&point);
@@ -509,7 +520,7 @@ fn signer<S: Suite>(key: &Secret, kind: Kind) -> Result<Signer, Error> {
 /// and for `SignP256` SEC 1's uncompressed point, 65 bytes.
 pub fn public_key<S: Suite>(key: &Secret, kind: Kind) -> Result<Vec<u8>, Error> {
     if kind == Kind::SignP256 {
-        return p256_public::<S>(key);
+        return p256_public(key);
     }
     Ok(signer::<S>(key, kind)?.public::<S>().to_bytes())
 }
