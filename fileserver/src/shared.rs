@@ -150,8 +150,11 @@ pub enum Take {
     None,
     /// This dirty page is on its way out (its STORE being made) or in.
     Moving(u64),
-    /// The object is gone (or the call refused).
+    /// The object is gone.
     Gone,
+    /// The call failed otherwise (the sixth review): nothing taken, the
+    /// object still there - asked again later; never taken for settled.
+    Failed,
 }
 
 impl Take {
@@ -529,6 +532,9 @@ pub struct Shared {
     /// FILLs that found no room and nothing to drop: (id, page), answered
     /// when room is made (`retry_waiting`).
     waiting: Vec<(u64, u64)>,
+    /// The nodes of lingering files removed (`remove`), for the service
+    /// to close (`take_closing`).
+    closing: Vec<usize>,
 }
 
 /// The most files mapped shared at once: each holds a channel and a port
@@ -559,15 +565,18 @@ pub const LINGER: u64 = u64::MAX;
 /// dirty bit, a 2-byte STORE count), rounded up.
 pub const LIST_BYTES_PER_PAGE: u64 = 24;
 
-/// Whether an object's lists may grow by `more` pages (charged to the
-/// service: its own memory, `limit` and `used` bytes): their cost within
-/// an eighth of what the limit leaves past `headroom`, as /shm's objects
-/// are (the fifth review) - so mappings of big files never take the
-/// memory the service needs for its own work, and are refused (Busy: the
-/// client copies) first.
-pub fn lists_fit(more: u64, limit: u64, used: u64, headroom: u64) -> bool {
-    let room = limit.saturating_sub(used).saturating_sub(headroom);
-    more.saturating_mul(LIST_BYTES_PER_PAGE) <= room / 8
+/// Whether the objects' lists, `pages` pages of them now, may grow by
+/// `more` (charged to the service: its own memory, `limit` and `used`
+/// bytes, `used` counting the lists already): all of them within an
+/// eighth of what the limit leaves past `headroom` and the service's own
+/// use, as /shm's objects are (the fifth review) - so mappings of big
+/// files never take the memory the service needs for its own work, and
+/// are refused (Busy: the client copies) first. The total, not each
+/// grant (the sixth review: an eighth of what each left took ever more).
+pub fn lists_fit(pages: u64, more: u64, limit: u64, used: u64, headroom: u64) -> bool {
+    let lists = pages.saturating_mul(LIST_BYTES_PER_PAGE);
+    let room = limit.saturating_sub(used.saturating_sub(lists)).saturating_sub(headroom);
+    pages.saturating_add(more).saturating_mul(LIST_BYTES_PER_PAGE) <= room / 8
 }
 
 /// The most objects at once, detached ones too.
@@ -651,11 +660,34 @@ pub fn write_length(op: u8, data: &[u8]) -> u64 {
 
 impl Shared {
     pub fn new(page: u64) -> Shared {
-        Shared { files: Vec::new(), page, next: 1, age: VecDeque::new(), waiting: Vec::new() }
+        Shared { files: Vec::new(), page, next: 1, age: VecDeque::new(), waiting: Vec::new(), closing: Vec::new() }
     }
 
+    /// No file mapped shared, and no node left to close.
     pub fn is_empty(&self) -> bool {
-        self.files.is_empty()
+        self.files.is_empty() && self.closing.is_empty()
+    }
+
+    /// File `index` gone (its object's channel closed): taken out. The
+    /// node it lingered through, if it did, is kept for the service to
+    /// close (`take_closing`; the sixth review: else that node, and a
+    /// removed file set aside for it, stayed until a restart).
+    pub fn remove(&mut self, index: usize) -> SharedFile {
+        if let Some(node) = self.lingers(index) {
+            self.closing.push(node);
+        }
+        self.files.swap_remove(index)
+    }
+
+    /// The nodes to close: those of lingering files removed.
+    pub fn take_closing(&mut self) -> Vec<usize> {
+        core::mem::take(&mut self.closing)
+    }
+
+    /// The pages of every object's lists, all together: what the service
+    /// pays the kernel for them (`lists_fit`).
+    pub fn lists_pages(&self) -> u64 {
+        self.files.iter().map(|file| file.pages).sum()
     }
 
     /// A new pager's number; never 0.
@@ -1039,6 +1071,10 @@ impl Shared {
                 // A page out of order: a kernel at odds with this one;
                 // nothing more asked of this object.
                 Take::Taken(_) | Take::Gone => return Ok(()),
+                // Not settled: asked again, as for a page moving - a
+                // lingering object stays (the sixth review: a failed call
+                // taken for "gone" ended it with dirty pages unwritten).
+                Take::Failed => return Err(Pending { index, page: from }),
                 Take::None => {}
             }
             // The scan's end: every STORE sent so far must have been
@@ -1198,6 +1234,8 @@ mod tests {
         objects: HashMap<u64, Object>,
         /// Objects gone (their mappings all unmapped).
         gone: HashSet<u64>,
+        /// Every SUPPLY_TAKE_DIRTY refused (not gone): Take::Failed.
+        fail_takes: bool,
     }
 
     impl Kernel {
@@ -1253,6 +1291,9 @@ mod tests {
             }
         }
         fn take_dirty(&mut self, handle: u64, from: u64, out: &mut [u8]) -> (Take, u32) {
+            if self.fail_takes {
+                return (Take::Failed, 0);
+            }
             let object = self.object(handle);
             let mut dirty: Vec<u64> = object.dirty.iter().copied().filter(|&p| p >= from / PAGE).collect();
             dirty.sort_unstable();
@@ -1654,11 +1695,64 @@ mod tests {
     fn lists_fit_in_an_eighth_of_the_room_past_the_headroom() {
         let mib = 1 << 20;
         // 64 MiB of limit, 16 used, 16 headroom: 32 left, 4 MiB for lists.
-        assert!(lists_fit(4 * mib / LIST_BYTES_PER_PAGE, 64 * mib, 16 * mib, 16 * mib));
-        assert!(!lists_fit(4 * mib / LIST_BYTES_PER_PAGE + 1, 64 * mib, 16 * mib, 16 * mib));
-        assert!(!lists_fit(1, 16 * mib, 16 * mib, 16 * mib), "no room left");
-        assert!(lists_fit(0, 0, 0, 0));
-        assert!(!lists_fit(u64::MAX, u64::MAX, 0, 0), "never wraps");
+        assert!(lists_fit(0, 4 * mib / LIST_BYTES_PER_PAGE, 64 * mib, 16 * mib, 16 * mib));
+        assert!(!lists_fit(0, 4 * mib / LIST_BYTES_PER_PAGE + 1, 64 * mib, 16 * mib, 16 * mib));
+        assert!(!lists_fit(0, 1, 16 * mib, 16 * mib, 16 * mib), "no room left");
+        assert!(lists_fit(0, 0, 0, 0, 0));
+        assert!(!lists_fit(0, u64::MAX, u64::MAX, 0, 0), "never wraps");
+        assert!(!lists_fit(u64::MAX, 1, u64::MAX, u64::MAX, 0), "nor the total");
+    }
+
+    #[test]
+    fn many_objects_lists_stay_within_the_eighth_all_together() {
+        // The sixth review's: grants one after another, each charged to
+        // the service (`used` grows by it). The total stays within an
+        // eighth of the room the service had for them, never 1-(7/8)^n.
+        let mib = 1 << 20;
+        let (limit, own, headroom) = (64 * mib, 16 * mib, 16 * mib);
+        let room = limit - own - headroom;
+        let (mut pages, mut grants) = (0u64, 0);
+        let each = 1000;
+        while lists_fit(pages, each, limit, own + pages * LIST_BYTES_PER_PAGE, headroom) {
+            pages += each;
+            grants += 1;
+            assert!(grants < 10_000);
+        }
+        assert!(pages * LIST_BYTES_PER_PAGE <= room / 8);
+        assert!((pages + each) * LIST_BYTES_PER_PAGE > room / 8, "and close to it: {grants} grants");
+    }
+
+    #[test]
+    fn a_lingering_file_removed_leaves_its_node_to_close() {
+        let (mut shared, _kernel, _store) = mapped(1, b'o');
+        shared.hold(0, 1, 5);
+        let _ = shared.released(1);
+        shared.linger(0, 5);
+        assert!(shared.take_closing().is_empty());
+        let file = shared.remove(0);
+        assert_eq!(file.id, 1);
+        assert!(!shared.is_empty(), "a node still to close");
+        assert_eq!(shared.take_closing(), [5]);
+        assert!(shared.is_empty());
+        // One that did not linger leaves none.
+        let id = shared.next_id();
+        shared.files.push(SharedFile::new(id, "g", 8, 1));
+        let _ = shared.remove(0);
+        assert!(shared.take_closing().is_empty());
+    }
+
+    #[test]
+    fn a_failed_take_is_never_taken_for_settled() {
+        // The sixth review: a refused call is not the object gone - its
+        // dirty pages are asked again, never left unwritten as settled.
+        let (mut shared, mut kernel, mut store) = mapped(1, b'.');
+        touch(&mut shared, &mut kernel, &mut store, 0, 0);
+        kernel.map_write(7, 0, b"dirty");
+        kernel.fail_takes = true;
+        assert_eq!(shared.write_back(&mut store, &mut kernel, 0), Err(Pending { index: 0, page: 0 }));
+        kernel.fail_takes = false;
+        assert_eq!(shared.write_back(&mut store, &mut kernel, 0), Ok(()));
+        assert_eq!(&file_of(&mut store, "f")[..5], b"dirty");
     }
 
     #[test]

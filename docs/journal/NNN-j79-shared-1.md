@@ -64,6 +64,38 @@ This is the design after the third review (below, "Third review: one object per 
 - A mapping past 4 GiB (one memory object's most): refused by `__taaj_file_map` and `__taaj_file_share`, so libc reads it into reserved memory (RESERVE_MAX, 64 GiB of address room): whole. Not done (below).
 - The address room a shared mapping takes is its object's size from the file's start, not only the mapping's: a 4 KiB mapping at offset 1 GiB of a 1 GiB file maps 1 GiB of address space, no memory.
 
+## Sixth review
+
+The sixth review found no real bug. It confirmed:
+- the kernel's grow charge and refund on every path;
+- the linger lifecycle: no node kept twice, and its slot never reused while kept;
+- the 20-tick timer, with no busy wake-ups;
+- errseq, including descriptors that were dup'd, which are told once.
+
+Its weaker points, each fixed:
+1. **W1: `lists_fit` capped each grant, not the total.** `memory_used` already counts the earlier lists, so n grants reached 1-(7/8)^n of the room. *Fix:* the total of every object's lists (`Shared::lists_pages` × LIST_BYTES_PER_PAGE) is compared with an eighth of the room the service had for them. *Test:* `many_objects_lists_stay_within_the_eighth_all_together`.
+2. **W2: a lingering file's object gone leaked its node.** `shared_remove` dropped the file without closing the node it lingered through, so the node, and a removed file set aside for it, stayed until a restart. *Fix:* `Shared::remove` keeps the node for the service to close (`take_closing`), and `shared_lingering` closes it. Shared counts as not empty while one is left. *Test:* `a_lingering_file_removed_leaves_its_node_to_close`.
+3. **W3: a failed SUPPLY_TAKE_DIRTY was taken for the object gone** (this predates the fifth review). `KernelCalls::take_dirty` mapped every error to Gone, which `write_back` takes for settled. A transient error could end a linger with dirty pages unwritten and no error noted. *Fix:* only PeerClosed (the object gone) is Gone; any other error is Take::Failed, asked again as for a page moving. After SETTLE_TRIES it lingers with DiskError noted. *Test:* `a_failed_take_is_never_taken_for_settled`.
+4. **W7: the log no longer says "not written" when the pages landed.** The error noted when a write-back never settled says only that the pages were not written then. When they are written later, the settle log says so ("written after all"), and says separately whether that error was told to anyone. A page that really could not be written is logged as such. The note itself stays: an fsync told EIO then was told the truth for that moment.
+5. **W5:** Not done says a restart loses a lingering object's dirty pages.
+
+**Tests:**
+- fileserver: 288 + 7 + 3 passed (shared::tests 39).
+
+**Mutants:** 5 hand mutants, each applied alone, all caught:
+- each grant capped (the old way);
+- the lists counted twice;
+- a lingering file's node not kept to close;
+- `is_empty` forgetting the nodes to close;
+- a failed take taken for settled (the old way).
+
+**Reviewed (sixth review):** the diff read as a reviewer before the commit:
+- The new `Take::Failed` reaches no match but `write_back`'s: the enum's other users compare by variant.
+- `shared_remove`'s callers all run where `shared_lingering` follows: after the request, the message, or the timer. So a node left to close is closed in the same pass, and the `is_empty` guard no longer skips it.
+- The settle log compares the error count before and after its own write-back, so it never calls an older note new.
+
+Found: `shared_retry` (which may find a lingering file gone) ran after `shared_lingering` in the request path. Its node then waited for the next pass. The retry now runs first.
+
 ## Fifth review
 
 The fifth review confirmed the fourth's fixes: the charge and refund are symmetric; swapping the lists cannot use freed memory, because every reader goes under the lock; the premap, the guard fix and `mapping_allowed` are right; and a detached object cannot corrupt, hang, leak or fault forever. The coordinator accepted the detached-object limit (third item). It found one real bug and weaker points:
@@ -80,7 +112,7 @@ The fifth review confirmed the fourth's fixes: the charge and refund are symmetr
 6. **Accounts.**
    - *Swap:* swap pieces are made by the program whose heap they are (allocator.rs, swap.rs), so their lists are charged to it, not to swapd. That is SWAP lists without dirty bits, about 18 bytes a page: 4.5 MiB for 4 GiB of heap, 0.1%. Every program's default limit is the machine's free memory less a sixteenth (`account::default_limit`), so there is room.
    - *File service:* its limit is that default too. It pays for its FILE objects' lists and its MAP_PAGED (CLEAN) objects' lists (16 bytes a page; 4 MiB for a 1 GiB file).
-   - *Fix:* a shared object's lists may now take only an eighth of what the service's limit leaves past MAP_HEADROOM (`lists_fit`, as /shm's objects), else Busy and libc copies. So mappings of big files never take the memory the service needs for its own work. The CLEAN objects' lists are not capped; they were small beside the cache in every boot.
+   - *Fix:* all the shared objects' lists together may take only an eighth of what the service's limit leaves past MAP_HEADROOM and its own use (`lists_fit`, as /shm's objects), else Busy and libc copies. (The total since the sixth review: before it each grant was capped at an eighth of what the earlier ones left, so n grants reached 1-(7/8)^n of the room.) So mappings of big files never take the memory the service needs for its own work. The CLEAN objects' lists are not capped; they were small beside the cache in every boot.
    - *Test:* `lists_fit_in_an_eighth_of_the_room_past_the_headroom`.
    - No limit raised.
 7. **Journal:** shared::tests was 32, not 34. The receiver's view of a detached object (last state until dropped, then zeros) is in Not done.
@@ -274,7 +306,7 @@ The first design's (1-3), then the rework's own (4, 5).
   - **On a store that matches names without case**, a write through a name that differs only in case finds no object: `of_file` compares paths, and `Store::identity` is None for a file with one name. The write goes to the file but not into the mapping's pages, and the mapping's dirty pages are not written back first, so a later write-back may undo it. TaajFS matches names exactly.
 - **Bytes a mapping wrote past the file's old end are dropped** when the file grows over them: a grow puts the file's bytes (zeros, or what the write put there) into the pages between the old end and the new, over the mapping's. As on Unix, a mapping never makes a file longer, and such bytes were never the file's.
 - **Page lists cost their maker** (the fourth review): `Pages::cost` (16 bytes an entry, a dirty bit, a 2-byte STORE count) is charged when a paged object is made or grown, refused past the account's limit. They are not made lazily: every page's entry exists from the start, as before.
-- **A file service restart** (K146) loses the objects: a mapping's next touch of a page not there ends the program (its pager gone), and what was there is not written back. As j29-paged-1's paged objects; the cure is K88's for every pager.
+- **A file service restart** (K146) loses the objects: a mapping's next touch of a page not there ends the program (its pager gone), and what was there is not written back. A lingering object's dirty pages, whose write-back never settled, are lost the same way. As j29-paged-1's paged objects; the cure is K88's for every pager.
 - **`pager_of`'s check has no host test** (it needs a process); the right itself is host-tested (cap), the check is read, and a boot test of a program trying MEMORY_SUPPLY on its mapping's handle would need libc to hand that handle out, which it does not.
 - **msync's error test**: clib has no way to make the system disk refuse a write on demand; the error path is host-tested (`a_write_back_that_failed_is_told_to_the_next_sync_once`).
 

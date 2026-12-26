@@ -846,7 +846,11 @@ impl fileserver::shared::Kernel for KernelCalls {
     fn take_dirty(&mut self, object: u64, from: u64, out: &mut [u8]) -> (fileserver::shared::Take, u32) {
         match taaj::memory_take_dirty(object, from, out) {
             Ok((what, page, sent)) => (fileserver::shared::Take::from_answer(what, page), sent),
-            Err(_) => (fileserver::shared::Take::Gone, 0),
+            // Gone only when the object is (its pager handle's object
+            // dropped: PeerClosed); any other refusal is asked again
+            // (the sixth review), never taken for settled.
+            Err(Error::PeerClosed) => (fileserver::shared::Take::Gone, 0),
+            Err(_) => (fileserver::shared::Take::Failed, 0),
         }
     }
     fn supply_page(&mut self, object: u64, offset: u64, bytes: &[u8]) -> fileserver::shared::Supply {
@@ -889,8 +893,8 @@ fn shared_follow(nodes: &Nodes, shared: &mut fileserver::shared::Shared) {
 /// memory is charged to this service (the fourth review), so within an
 /// eighth of what its limit leaves past MAP_HEADROOM
 /// (`fileserver::shared::lists_fit`; the fifth review).
-fn shared_lists_fit(more: u64) -> bool {
-    fileserver::shared::lists_fit(more, taaj::memory_limit(0), taaj::memory_used(), MAP_HEADROOM)
+fn shared_lists_fit(shared: &fileserver::shared::Shared, more: u64) -> bool {
+    fileserver::shared::lists_fit(shared.lists_pages(), more, taaj::memory_limit(0), taaj::memory_used(), MAP_HEADROOM)
 }
 
 /// The pages all shared objects may hold (`fileserver::shared::room_pages`).
@@ -928,7 +932,7 @@ fn map_shared(
         // file shares it, so each page has one copy. A longer mapping
         // makes it longer first; the mappings made before keep theirs.
         Some(index) => {
-            if !fileserver::shared::mapping_allowed(target.key.size, end, page) || !shared_lists_fit((end / page).saturating_sub(shared.files[index].pages)) {
+            if !fileserver::shared::mapping_allowed(target.key.size, end, page) || !shared_lists_fit(shared, (end / page).saturating_sub(shared.files[index].pages)) {
                 return refused(reply, Status::Busy);
             }
             if !shared.lengthen(&mut KernelCalls, index, end / page) {
@@ -944,7 +948,7 @@ fn map_shared(
             }
             // Far past the file's end: its lists would cost the kernel
             // for nothing (the fourth review). The client copies.
-            if !fileserver::shared::mapping_allowed(target.key.size, end, page) || !shared_lists_fit(size / page) {
+            if !fileserver::shared::mapping_allowed(target.key.size, end, page) || !shared_lists_fit(shared, size / page) {
                 return refused(reply, Status::Busy);
             }
             // Room counted in pages there, not sizes: a new object costs
@@ -1019,7 +1023,8 @@ fn shared_locate(nodes: &Nodes) -> impl FnMut(usize) -> fileserver::shared::Loca
 /// Shared file `id` let go here: its object gone (its channel closed).
 fn shared_remove(name: &str, shared: &mut fileserver::shared::Shared, id: u64) {
     let Some(index) = shared.index_of(id) else { return };
-    let file = shared.files.swap_remove(index);
+    // A lingering one's node closed by `shared_lingering` (the sixth review).
+    let file = shared.remove(index);
     // What it cost: the boot test wants a 64 MiB mapping touched here
     // and there to have read few of its pages.
     println!("[{name}] /{}: its shared object let go: {} of its {} pages read", file.path, file.given_count(), file.pages);
@@ -1181,7 +1186,9 @@ fn shared_let_go(name: &str, store: &mut impl Store, nodes: &Nodes, shared: &mut
         return true;
     }
     if shared.files[index].error_untold() {
-        println!("[{name}] /{}: pages of a shared mapping not written at its last close: {:?}", shared.files[index].path, shared.files[index].error);
+        // Told to nobody: the last write-back error, which may have been
+        // only that pages had not settled then (the sixth review).
+        println!("[{name}] /{}: a shared mapping's last write-back error was told to nobody before its last close: {:?}", shared.files[index].path, shared.files[index].error);
     }
     if shared.files[index].held && shared.files[index].holds.is_empty() {
         shared.let_go(index);
@@ -1195,6 +1202,10 @@ fn shared_let_go(name: &str, store: &mut impl Store, nodes: &Nodes, shared: &mut
 /// slow every request. One that settles lingers no more: its node closed
 /// (a file removed meanwhile goes then), and let go if nobody holds it.
 fn shared_lingering(name: &str, store: &mut impl Store, nodes: &mut Nodes, shared: &mut fileserver::shared::Shared, tried: &mut u64) {
+    // Lingering files gone meanwhile (`shared_remove`): their nodes.
+    for node in shared.take_closing() {
+        nodes.close(store, node);
+    }
     let ids: Vec<u64> = (0..shared.files.len()).filter(|&index| shared.lingers(index).is_some()).map(|index| shared.files[index].id).collect();
     // (No system call for the time when none lingers: this runs after
     // every request.)
@@ -1204,12 +1215,19 @@ fn shared_lingering(name: &str, store: &mut impl Store, nodes: &mut Nodes, share
     *tried = taaj::ticks();
     for id in ids {
         let Some(index) = shared.index_of(id) else { continue };
+        let errors = shared.files[index].errors();
         if shared.write_back(store, &mut KernelCalls, index).is_err() {
             continue;
         }
+        // What this write-back did, said as it is (the sixth review): a
+        // page it could not write, or every one written - the error
+        // noted when it never settled (`shared_write_back`) said only
+        // that they were not written then.
         let file = &shared.files[index];
-        if file.error_untold() {
-            println!("[{name}] /{}: a shared mapping's pages settled after its last close, but some were not written: {:?}, told to nobody", file.path, file.error);
+        if file.errors() != errors {
+            println!("[{name}] /{}: a shared mapping's pages settled after its last close; some could not be written: {:?}", file.path, file.error);
+        } else if file.error_untold() {
+            println!("[{name}] /{}: a shared mapping's pages written after all; the error noted while they were not was told to nobody", file.path);
         } else {
             println!("[{name}] /{}: a shared mapping's pages written after all", file.path);
         }
@@ -2308,8 +2326,10 @@ fn serve_one<S: Store>(service: &mut Service<S>, key: u64) -> Served {
         shared_follow(&service.nodes, &mut service.shared);
     }
     if !service.shared.is_empty() {
-        shared_lingering(service.name, service.store, &mut service.nodes, &mut service.shared, &mut service.linger_tried);
         shared_retry(service.name, service.store, &service.nodes, &mut service.shared);
+        // After the retry: a lingering file it found gone has its node
+        // closed in this pass (the sixth review).
+        shared_lingering(service.name, service.store, &mut service.nodes, &mut service.shared, &mut service.linger_tried);
     }
     service.times.lap(SERVE);
     // Served, and the service lived: no request in the record (K148).
