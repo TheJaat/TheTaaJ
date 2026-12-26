@@ -99,7 +99,12 @@ The test, `aarch64-cpuoff-test.sh` (`make aarch64-cpuoff-test`):
 
 An independent review of the branch found nothing certain. It asked for four changes before merge, made in new commits:
 
-1. **AMD's erratum 1386.** On family 17h (Zen 1 and Zen 2), XSAVES may fail to save the XMM state, and Linux clears XSAVES on every family-17h AMD CPU ("x86/cpu/amd: Disable XSAVES on AMD family 0x17", 2023). This is from memory: no Linux source or AMD revision guide was on this machine to check. `xstate::how` now skips XSAVES when `xsaves_erratum` holds: vendor AMD (CPUID 0) and family 0x17 (CPUID 1, with the extended family, as `energy::Cpuid::from_leaf1` reads it). It falls back to XSAVEOPT, then XSAVEC. Those parts have no supervisor state, so nothing is lost. Hygon's family 18h, also Zen 1, is not recognized as AMD here and keeps XSAVES (Not done). Host test: `no_xsaves_on_amd_family_17h` covers Zen 2 (XSAVEOPT), Zen 3 (XSAVES), Zen 2 without XSAVEOPT (XSAVEC), and an Intel CPU of "family 17h".
+1. **AMD's erratum 1386.** On family 17h (Zen 1 and Zen 2), XSAVES may fail to save the XMM state, and Linux clears XSAVES on every family-17h AMD CPU ("x86/cpu/amd: Disable XSAVES on AMD family 0x17", 2023). This is from memory: no Linux source or AMD revision guide was on this machine to check. `xstate::how` now skips XSAVES when `xsaves_erratum` holds: vendor AMD (CPUID 0) and family 0x17 (CPUID 1, with the extended family, as `energy::Cpuid::from_leaf1` reads it). It falls back to XSAVEOPT, then XSAVEC. Those parts have no supervisor state, so nothing is lost. Hygon ("HygonGenuine") family 18h is skipped as well, a conservative choice. It is the same Zen 1 silicon, and whether Linux covers it was not checked offline. The fallback costs nothing measurable, while being wrong the other way corrupts XMM registers. Host test: `no_xsaves_on_amd_family_17h` covers these cases:
+   - Zen 2 gets XSAVEOPT.
+   - Zen 3 keeps XSAVES.
+   - Zen 2 without XSAVEOPT gets XSAVEC.
+   - Hygon 18h gets XSAVEOPT.
+   - Hygon "17h", AMD "18h" and an Intel "17h" all keep XSAVES.
 2. **The XSAVES block's size is checked, not trusted.** `xstate::compacted_size` adds up the parts of XCR0 | IA32_XSS from their own sub-leaves 2..62: EAX is the size, and ECX bit 1 means the part starts on a 64-byte boundary. `xsaves_area` takes the larger of that and 0xD,1:EBX, rounded to 64. If EBX is 0 or smaller than the sum, it gives None. `enable_fpu` then does not use XSAVES and logs "[cpu] XSAVES not used: CPUID gives its block N bytes, its parts add up to M". Host test: `the_xsaves_size_adds_up` covers AVX (832), AVX-512 (2432), an aligned part after an odd end, the larger taken, and EBX 0 or short refused.
 3. **K262:**
    - A parked stop replaced at the call's return is now always told again (`reported_after_park` is false). The debugger's copy of the registers is stale: the call's answer is now in them, and they are now writable. The ABI's IN_CALL doc says so.
@@ -122,7 +127,6 @@ Mutants of these changes, each applied alone: 10 in all, 9 caught. The erratum's
 - **The switch's other costs (K254):** sched-9, -31, -32 and -34 measured the switch's path and cut what they found. No new cost was named, and nothing was taken on here.
 - **XSAVES measured where it can pay (K254):** a host with AVX-512, or with a supervisor part turned on, and more rounds on a quiet host for the handoff's lean.
 - **A K262 step that is not the whole call:** STEP on a thread parked in a call lets the call finish, however long it waits. Interrupting the call for the debugger (option 1 above) stays refused for the compound calls.
-- **Hygon (family 18h, Zen 1) and erratum 1386:** not recognized as AMD, so it keeps XSAVES. Whether Linux clears XSAVES there too was not checked offline.
 - **K223's other leftovers:** the SBSA watchdog booted, a GIC with two security states, KVM's steal time, and a KVM host with counters. They are hardware and firmware, not code here.
 
 ## The goals
@@ -163,6 +167,7 @@ After the review's fixes, rerun:
 - `make debugwait64-test` passed: stopped at 0x583fec4885, the nap whole (892).
 - `make debug64-test` passed.
 - `make quickboot64-test` passed (2.190 s).
+- Hygon added to the erratum's skip: the host tests again (1191 passed), the mutant that drops Hygon's clause caught, and `make vector64-test` again, which passed: `by XSAVES (832 bytes)`, mixed (SSE) with 291 signals and mixed (AVX) with 365, every register kept.
 - Not booted: the S3 path's IA32_XSS write-back. suspend tests were not run in this round, and with XSS 0 it writes what the reset left.
 
 To try it by hand:
