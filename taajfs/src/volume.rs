@@ -7456,7 +7456,17 @@ impl<D: BlockDevice> Volume<D> {
     /// way); a volume that never has one stays as it was. A name taken -
     /// by a socket too - is Exists: `bind` gives EADDRINUSE. A node its
     /// owner's quota has no room for is refused before the raise
-    /// (unix-named-2): a bind refused leaves the version as it was.
+    /// (unix-named-2): a bind refused leaves the version as it was - for
+    /// a name taken, a missing directory, a quota. What can still fail
+    /// after the raise is the change itself - no room for its inode or
+    /// its directory's blocks (NoSpace), the device failing, the held
+    /// changes before it not committing - which leaves the volume at 25
+    /// with no socket, as every raise of TaajFS leaves its version when
+    /// the change it was for fails (`raise_version`'s way: its commits
+    /// first). This implementation reads such a volume as before; only
+    /// one that does not know 25 refuses it. Its stamp is one no other
+    /// socket's node of the volume has: held changes are committed
+    /// before it.
     pub fn make_socket(&mut self, path: &str, mode: u16) -> Result<()> {
         let (dirs, name) = split_leaf(path)?;
         if self.find(&dirs, name)?.is_some() {
@@ -7467,6 +7477,12 @@ impl<D: BlockDevice> Volume<D> {
         self.quota_allows(Meta::new(mode).owner, 1, 1)?;
         self.allow_sockets()?;
         self.allow_name(name)?;
+        // Its stamp is its identity to the file service (unix-named-2):
+        // the changes held so far committed first, so it is in a commit
+        // no other socket's node was made in - its stamp (`next_stamp`)
+        // one no other socket of this volume has. (Generations only go
+        // up, roll backs too being commits; a u32's worth of commits.)
+        self.commit_held_first()?;
         self.change(|v| {
             let time = v.time_now();
             let meta = Meta { changed: time, ..Meta::new(mode & 0o7777) };
@@ -11776,6 +11792,10 @@ mod tests {
         assert!(before < VERSION_SOCKETS);
         assert!(matches!(v.make_socket("s", 0o700), Err(Error::Quota(0))));
         assert_eq!(v.superblock().version, before, "refused before the raise");
+        // A name taken, a directory not there: refused before it too.
+        assert!(matches!(v.make_socket("f", 0o700), Err(Error::Exists)));
+        assert!(v.make_socket("none/s", 0o700).is_err());
+        assert_eq!(v.superblock().version, before, "a name taken, a directory missing");
         let mut v = remount(v);
         assert_eq!(v.superblock().version, before, "and on the disk");
         assert!(matches!(v.lookup("s"), Err(Error::NotFound)));
@@ -11783,6 +11803,37 @@ mod tests {
         v.set_quota(0, 0, 2).unwrap();
         v.make_socket("s", 0o700).unwrap();
         assert_eq!(v.superblock().version, VERSION_SOCKETS);
+    }
+
+    /// Sockets' nodes made in one held group (the file service's J71
+    /// groups, up to its GROUP_MAX requests) each have a stamp of their
+    /// own (unix-named-2's second review): the stamp is a node's identity
+    /// to the service, and two the same let a port bound for one be
+    /// taken for the other once a roll back or a rename put it at the
+    /// path. The held changes before a socket are committed first.
+    #[test]
+    fn sockets_made_in_one_held_group_each_have_a_stamp_of_their_own() {
+        let mut v = mapped();
+        v.make_socket("first", 0o700).unwrap();
+        v.hold();
+        v.make_socket("a", 0o700).unwrap();
+        v.put("f", b"between").unwrap();
+        v.make_socket("b", 0o700).unwrap();
+        v.make_socket("c", 0o700).unwrap();
+        v.commit_held().unwrap();
+        let mut stamps: Vec<u64> = ["first", "a", "b", "c"].iter().map(|name| {
+            let file = v.lookup(name).unwrap();
+            v.stamp(&file).unwrap()
+        }).collect();
+        let kept = stamps.clone();
+        stamps.sort_unstable();
+        stamps.dedup();
+        assert_eq!(stamps.len(), 4, "{kept:?}");
+        // What the group held is all there, after a remount too.
+        let mut v = remount(v);
+        for name in ["first", "a", "b", "c", "f"] {
+            v.lookup(name).unwrap();
+        }
     }
 
     #[test]
