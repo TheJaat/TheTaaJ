@@ -319,8 +319,11 @@ impl Driver {
             if let Some(held) = stream.held.take() {
                 let a = ahead as u64;
                 stream.ahead = (stream.ahead.0.min(a), stream.ahead.1.max(a), stream.ahead.2 + a, stream.ahead.3 + 1);
-                let mut reply = [audio::OK, 0, 0, 0, 0];
+                let mut reply = [audio::OK, 0, 0, 0, 0, 0, 0, 0, 0];
                 reply[1..5].copy_from_slice(&pending.to_le_bytes());
+                // And the underruns since START: the audio service's
+                // POSITION (audio-k239-k242-1).
+                reply[5..9].copy_from_slice(&stream.underruns.to_le_bytes());
                 answer(held, &reply);
             }
         }

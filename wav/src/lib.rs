@@ -57,6 +57,12 @@ pub struct Format {
     pub bits: u8,
     /// The data chunk's length in bytes.
     pub length: u64,
+    /// The channels' speakers (audio-k239-k242-1, K242's surround): an
+    /// extensible chunk's `dwChannelMask`, if it is one for the count -
+    /// only the eleven positions the mixer knows (`0x7FF`), one bit a
+    /// channel; else 0, the WAVE order's default for the count (which a
+    /// file of a wrong mask is played as, as before).
+    pub mask: u32,
 }
 
 impl Format {
@@ -104,14 +110,14 @@ pub fn header(bytes: &[u8]) -> Result<Option<(Format, usize)>, &'static str> {
     }
     let word = |at: usize| u16::from_le_bytes([bytes[at], bytes[at + 1]]);
     let long = |at: usize| u32::from_le_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]]);
-    let mut format: Option<(Encoding, u32, u8, u8)> = None;
+    let mut format: Option<(Encoding, u32, u8, u8, u32)> = None;
     let mut at = 12;
     while at + 8 <= bytes.len() {
         let (id, size) = (&bytes[at..at + 4], long(at + 4) as usize);
         let body = at + 8;
         if id == b"data" {
-            let (encoding, rate, channels, bits) = format.ok_or("no \"fmt \" chunk before the samples")?;
-            return Ok(Some((Format { encoding, rate, channels, bits, length: size as u64 }, body)));
+            let (encoding, rate, channels, bits, mask) = format.ok_or("no \"fmt \" chunk before the samples")?;
+            return Ok(Some((Format { encoding, rate, channels, bits, length: size as u64, mask }, body)));
         }
         if body.saturating_add(size) > bytes.len() {
             return Ok(None); // the chunk is not all here yet
@@ -147,7 +153,12 @@ pub fn header(bytes: &[u8]) -> Result<Option<(Format, usize)>, &'static str> {
             if rate == 0 {
                 return Err("a rate of 0 Hz");
             }
-            format = Some((encoding, rate, channels as u8, bits as u8));
+            // The speakers, from an extensible chunk: kept only if they
+            // are as many as the channels and all known (a file whose
+            // mask is wrong plays in the default order, as before).
+            let mask = if word(body) == 0xFFFE { long(body + 20) } else { 0 };
+            let mask = if mask & !0x7FF == 0 && mask.count_ones() == u32::from(channels) { mask } else { 0 };
+            format = Some((encoding, rate, channels as u8, bits as u8, mask));
         }
         // Chunks are padded to an even length.
         at = body + size + (size & 1);

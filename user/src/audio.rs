@@ -160,6 +160,51 @@ impl Audio {
         self.ask(&request[..length], &mut [0; 160]).map(|_| ())
     }
 
+    /// As `start_bits`, the channels' speakers `mask` (audio-k239-k242-1,
+    /// K242's surround: abi::audio's `SPEAKER_*` bits, one a channel in
+    /// their order; 0 is the WAVE order's default for the count). The
+    /// audio service folds them to the card's (ITU-R BS.775). A layout
+    /// that is the default is asked in START's old bytes.
+    pub fn start_layout(&self, rate: u32, channels: u8, bits: u8, mask: u32) -> Result<(), AudioError> {
+        if mask == 0 || audio::default_layout(channels) == Some(mask) {
+            return self.start_bits(rate, channels, bits);
+        }
+        let mut request = [audio::START, 0, 0, 0, 0, channels, bits, 0, 0, 0, 0];
+        request[1..5].copy_from_slice(&rate.to_le_bytes());
+        request[7..11].copy_from_slice(&mask.to_le_bytes());
+        self.ask(&request, &mut [0; 160]).map(|_| ())
+    }
+
+    /// This stream's queue in the audio service held to `ms` (1 to 255;
+    /// 0 the service's default, 400 ms) - K239, audio-k239-k242-1. Each
+    /// `samples` then returns once the service has taken the sound out
+    /// to mix it: the program's cue to make the next, a few
+    /// milliseconds before it is needed, so what it makes is heard that
+    /// soon. The driver alone refuses it (BAD_REQUEST).
+    pub fn pace(&self, ms: u8) -> Result<(), AudioError> {
+        self.ask(&[audio::PACE, ms], &mut [0; 160]).map(|_| ())
+    }
+
+    /// How many of the audio service's frames (48 kHz) are ahead of the
+    /// next sample this stream sends: it is heard about that long after
+    /// it is sent (audio-k239-k242-1, DELAY; the card's codec after it).
+    pub fn delay(&self) -> Result<u32, AudioError> {
+        let mut reply = [0u8; 160];
+        if self.ask(&[audio::DELAY], &mut reply)? < 4 {
+            return Err(AudioError::Unreachable(Error::InvalidArgument));
+        }
+        Ok(u32::from_le_bytes([reply[1], reply[2], reply[3], reply[4]]))
+    }
+
+    /// How much of this stream the card has played since its START, in
+    /// its own frames, its gaps and the card's underruns
+    /// (audio-k239-k242-1, POSITION: a player's clock - vplay's).
+    pub fn position(&self) -> Result<audio::Position, AudioError> {
+        let mut reply = [0u8; 160];
+        let n = self.ask(&[audio::POSITION], &mut reply)?;
+        audio::Position::decode(&reply[1..=n]).ok_or(AudioError::Unreachable(Error::InvalidArgument))
+    }
+
     /// Samples, in as many requests as they need; returns when they
     /// are all in the card's ring.
     pub fn samples(&self, bytes: &[u8]) -> Result<(), AudioError> {

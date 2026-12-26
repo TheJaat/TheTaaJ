@@ -1,6 +1,7 @@
 //! The synthesizer: the song's events at their frames, voices with
 //! their waves and envelopes, mixed to 16-bit stereo.
 
+use crate::sf2::{self, Bank};
 use crate::smf::{Division, Event, Kind, Song};
 use alloc::vec::Vec;
 
@@ -57,6 +58,86 @@ const SINE: [i16; 256] = [
 /// 2^(k/12), k = 0..12, in 16.16 fixed point: the equal-tempered
 /// semitones of an octave.
 const SEMITONE: [u32; 13] = [65536, 69433, 73562, 77936, 82570, 87480, 92682, 98193, 104032, 110218, 116772, 123715, 131072];
+
+/// The sine at `phase` (a period 2^32), between the table's steps on a
+/// straight line: -32767..=32767 (the test bank's sample, sf2.rs).
+pub(crate) fn sine(phase: u32) -> i16 {
+    let at = (phase >> 24) as usize;
+    let (a, b) = (i32::from(SINE[at]), i32::from(SINE[(at + 1) & 255]));
+    let part = ((phase >> 8) & 0xFFFF) as i32;
+    (a + (((b - a) * part) >> 16)) as i16
+}
+
+/// 2^(cents/1200) in 32.32 fixed point (cents -12000 to 12000; beyond,
+/// held there): a pitch's ratio, a timecent's seconds, and - through
+/// `centibels` - a loudness (audio-k239-k242-1's SoundFont voices). Off
+/// by at most ~1.5 cents (a straight line between semitones).
+fn ratio(cents: i32) -> u64 {
+    let cents = cents.clamp(-12_000, 12_000);
+    let octave = cents.div_euclid(1200);
+    let within = cents.rem_euclid(1200) as usize;
+    let (semitone, part) = (within / 100, within % 100);
+    let low = u64::from(SEMITONE[semitone]);
+    let high = u64::from(SEMITONE[semitone + 1]);
+    let r = (low + (high - low) * part as u64 / 100) << 16;
+    if octave >= 0 {
+        r << octave
+    } else {
+        r >> -octave
+    }
+}
+
+/// `cb` centibels below full as a gain of 65536: 10^(-cb/200) - that
+/// is 2^(-cb x 19.93 / 1200).
+fn centibels(cb: i32) -> u32 {
+    (ratio(-(cb.clamp(0, 1440) * 19_932 / 1000)) >> 16) as u32
+}
+
+/// A SoundFont voice's sample being played (audio-k239-k242-1).
+#[derive(Clone, Copy, Debug)]
+struct SfVoice {
+    /// Where in the bank's samples, 32.32; and the step a frame.
+    at: u64,
+    step: u64,
+    end: u32,
+    loop_start: u32,
+    loop_end: u32,
+    mode: u8,
+    /// Its region's attenuation, of 65536.
+    gain: u32,
+    /// Its region's pan, -500..=500.
+    pan: i32,
+    /// Its key's pitch from the sample's own, in cents (the scale
+    /// tuning, the region's tuning): the channel's bend is added.
+    cents: i32,
+    rate: u32,
+}
+
+impl SfVoice {
+    /// The sample at `at`, between two on a straight line; then moved
+    /// on by the step (and `extra`, vibrato's); looped while the loop
+    /// holds; None past its end.
+    fn next(&mut self, samples: &[i16], released: bool, extra: i64) -> Option<i32> {
+        let looping = self.mode == 1 || (self.mode == 3 && !released);
+        let i = (self.at >> 32) as usize;
+        if i >= self.end as usize || i >= samples.len() {
+            return None;
+        }
+        let a = i32::from(samples[i]);
+        let after = if looping && i + 1 >= self.loop_end as usize { self.loop_start as usize } else { i + 1 };
+        let b = if after < self.end as usize && after < samples.len() { i32::from(samples[after]) } else { 0 };
+        let part = (self.at & 0xFFFF_FFFF) as i64;
+        let value = a + ((i64::from(b - a) * part) >> 32) as i32;
+        self.at = self.at.saturating_add_signed(self.step as i64 + extra);
+        if looping {
+            let (start, end) = (u64::from(self.loop_start) << 32, u64::from(self.loop_end) << 32);
+            while self.at >= end && end > start {
+                self.at -= end - start;
+            }
+        }
+        Some(value)
+    }
+}
 
 /// A voice's wave.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -134,7 +215,11 @@ fn drum(key: u8) -> (Wave, u8, u32, u32) {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Stage {
     Off,
+    /// A SoundFont voice's delay before its attack (audio-k239-k242-1).
+    Delay,
     Attack,
+    /// Held at full after the attack (a SoundFont voice's hold).
+    Hold,
     Decay,
     Sustain,
     Release,
@@ -167,6 +252,14 @@ struct Voice {
     age: u64,
     /// Its key's own pressure (polyphonic aftertouch): vibrato.
     pressure: u8,
+    /// A SoundFont voice's sample (audio-k239-k242-1), else None: the
+    /// wave.
+    sf: Option<SfVoice>,
+    /// Frames left in the delay or the hold, and the hold's length.
+    wait: u32,
+    hold_frames: u32,
+    /// Its exclusive class (a SoundFont's): 0 none.
+    exclusive: u16,
 }
 
 const QUIET: Voice = Voice {
@@ -189,6 +282,10 @@ const QUIET: Voice = Voice {
     noise: 1,
     age: 0,
     pressure: 0,
+    sf: None,
+    wait: 0,
+    hold_frames: 0,
+    exclusive: 0,
 };
 
 impl Voice {
@@ -205,11 +302,19 @@ impl Voice {
     fn advance(&mut self) {
         match self.stage {
             Stage::Off | Stage::Sustain => {}
+            Stage::Delay | Stage::Hold => {
+                if self.wait > 0 {
+                    self.wait -= 1;
+                } else {
+                    self.stage = if self.stage == Stage::Delay { Stage::Attack } else { Stage::Decay };
+                }
+            }
             Stage::Attack => {
                 self.level = self.level.saturating_add(self.attack_step);
                 if self.level >= LEVEL_MAX {
                     self.level = LEVEL_MAX;
-                    self.stage = Stage::Decay;
+                    self.wait = self.hold_frames;
+                    self.stage = if self.hold_frames > 0 { Stage::Hold } else { Stage::Decay };
                 }
             }
             Stage::Decay => {
@@ -288,9 +393,12 @@ struct Channel {
     pressure: u8,
     /// The reverb send (CC91), 0 (none, until a song sets it) to 127.
     reverb: u8,
+    /// The bank chosen (CC0, bank select's high 7 bits): a SoundFont's
+    /// presets are found by it and the program (audio-k239-k242-1).
+    bank: u16,
 }
 
-const FRESH: Channel = Channel { program: 0, volume: 100, expression: 127, pan: 64, pedal: false, bend: 0, rpn: RPN_NULL, bend_range: 200, fine: 0, coarse: 0, modulation: 0, pressure: 0, reverb: 0 };
+const FRESH: Channel = Channel { program: 0, volume: 100, expression: 127, pan: 64, pedal: false, bend: 0, rpn: RPN_NULL, bend_range: 200, fine: 0, coarse: 0, modulation: 0, pressure: 0, reverb: 0, bank: 0 };
 
 impl Channel {
     /// Cents from the key's own pitch: the bend at its range, the tuning.
@@ -413,12 +521,21 @@ pub struct Player {
     lfo_step: u32,
     /// The reverb, once a song has sent to it.
     reverb: Option<Reverb>,
+    /// A SoundFont (audio-k239-k242-1): a note its bank has a preset and
+    /// a region for is played from its samples; any other, as before.
+    bank: Option<Bank>,
 }
 
 impl Player {
     /// A song to be played at `rate` frames a second, for at most
     /// `limit` frames.
     pub fn new(song: Song, rate: u32, limit: u64) -> Player {
+        Player::with_bank(song, rate, limit, None)
+    }
+
+    /// As `new`, its notes played from `bank`'s samples where it has
+    /// them (audio-k239-k242-1).
+    pub fn with_bank(song: Song, rate: u32, limit: u64, bank: Option<Bank>) -> Player {
         Player {
             events: song.events,
             next: 0,
@@ -442,7 +559,72 @@ impl Player {
             lfo: 0,
             lfo_step: ((u128::from(VIBRATO_MILLIHERTZ) << 32) / (u128::from(rate.max(1)) * 1000)).min(u128::from(u32::MAX / 2)) as u32,
             reverb: None,
+            bank,
         }
+    }
+
+    /// Voices from the SoundFont started for this note, if it has a
+    /// preset with regions for it: how many (audio-k239-k242-1).
+    fn note_on_bank(&mut self, channel: u8, key: u8, velocity: u8) -> usize {
+        let state = self.channels[channel as usize];
+        let Some(bank) = self.bank.as_ref() else { return 0 };
+        let (bank_number, program) = if channel == 9 { (sf2::DRUMS, u16::from(state.program)) } else { (state.bank, u16::from(state.program)) };
+        let Some(preset) = bank.preset(bank_number, program) else { return 0 };
+        // At most four layers a note (a stereo pair, two velocity
+        // splits), so a bank cannot take every voice with one key.
+        let regions: Vec<sf2::Region> = bank.regions_for(preset, key, velocity).take(4).copied().collect();
+        for region in &regions {
+            // Its class's other voices on the channel stopped (a hi-hat
+            // closed cuts the open one).
+            if region.exclusive != 0 {
+                for v in self.voices.iter_mut().filter(|v| v.channel == channel && v.exclusive == region.exclusive) {
+                    v.stage = Stage::Off;
+                }
+            }
+            let n = self.free_voice();
+            self.started += 1;
+            let frames = |tc: i32| ((u64::from(self.rate) * ratio(tc)) >> 32).clamp(1, u64::from(u32::MAX)) as u32;
+            let mut voice = QUIET;
+            voice.channel = channel;
+            voice.key = key;
+            voice.velocity = velocity;
+            voice.age = self.started;
+            voice.drum = channel == 9 && region.mode == 0;
+            voice.exclusive = region.exclusive;
+            voice.step = self.step(key, state.cents());
+            let cents = (i32::from(key) - i32::from(region.root)) * region.scale + region.tune;
+            let mut sf = SfVoice {
+                at: u64::from(region.start) << 32,
+                step: 0,
+                end: region.end,
+                loop_start: region.loop_start,
+                loop_end: region.loop_end,
+                mode: region.mode,
+                gain: centibels(region.attenuation),
+                pan: region.pan,
+                cents,
+                rate: region.rate,
+            };
+            sf.step = self.sf_step(&sf, state.cents());
+            voice.sf = Some(sf);
+            voice.wait = frames(region.delay).saturating_sub(1);
+            voice.stage = if region.delay > -12_000 { Stage::Delay } else { Stage::Attack };
+            voice.attack_step = (LEVEL_MAX / frames(region.attack)).max(1);
+            voice.hold_frames = if region.hold > -12_000 { frames(region.hold) } else { 0 };
+            voice.sustain_level = ((u64::from(LEVEL_MAX) * u64::from(centibels(region.sustain))) >> 16) as u32;
+            voice.decay_step = ((LEVEL_MAX - voice.sustain_level) / frames(region.decay)).max(1);
+            voice.release_frames = frames(region.release).min(self.frames_of_ms(RELEASE_MOST_MS));
+            self.voices[n] = voice;
+        }
+        regions.len()
+    }
+
+    /// A SoundFont voice's step: its sample's rate made this one's, at
+    /// its pitch and `offset` more cents.
+    fn sf_step(&self, sf: &SfVoice, offset: i32) -> u64 {
+        let step = u128::from(ratio(sf.cents + offset)) * u128::from(sf.rate) / u128::from(self.rate);
+        // At most 64 samples a frame: past that it is noise anyway.
+        u64::try_from(step).unwrap_or(u64::MAX).min(64 << 32)
     }
 
     /// Whether the song ended at a silence of more than
@@ -562,6 +744,9 @@ impl Player {
 
     fn note_on(&mut self, channel: u8, key: u8, velocity: u8) {
         self.quiet_since = None;
+        if self.note_on_bank(channel, key, velocity) > 0 {
+            return;
+        }
         let n = self.free_voice();
         self.started += 1;
         let state = self.channels[channel as usize];
@@ -614,6 +799,7 @@ impl Player {
     fn control(&mut self, channel: u8, controller: u8, value: u8) {
         let state = &mut self.channels[channel as usize];
         match controller {
+            0 => state.bank = u16::from(value),
             1 => state.modulation = value,
             7 => state.volume = value,
             10 => state.pan = value,
@@ -707,6 +893,12 @@ impl Player {
             let voice = self.voices[n];
             if voice.channel == channel && !voice.drum && voice.stage != Stage::Off {
                 self.voices[n].step = self.step(voice.key, cents);
+                if let Some(sf) = voice.sf {
+                    let step = self.sf_step(&sf, cents);
+                    if let Some(sf) = self.voices[n].sf.as_mut() {
+                        sf.step = step;
+                    }
+                }
             }
         }
     }
@@ -736,6 +928,7 @@ impl Player {
         // Vibrato's sine now, -32767..=32767.
         let lfo = i64::from(SINE[(self.lfo >> 24) as usize]);
         self.lfo = self.lfo.wrapping_add(self.lfo_step);
+        let samples: &[i16] = self.bank.as_ref().map_or(&[], |b| &b.samples);
         for voice in self.voices.iter_mut() {
             if voice.stage == Stage::Off {
                 continue;
@@ -745,7 +938,22 @@ impl Player {
             // of about 1 + 1/1731.
             let depth = if voice.drum { 0 } else { state.modulation.max(state.pressure).max(voice.pressure) };
             let wobble = if depth == 0 { 0 } else { (i64::from(voice.step) * VIBRATO_CENTS * i64::from(depth) * lfo / (127 * 32767 * 1731)) as i32 };
-            let wave = i64::from(voice.wave(wobble));
+            let released = voice.stage == Stage::Release;
+            let (wave, pan) = match voice.sf.as_mut() {
+                // A SoundFont voice (audio-k239-k242-1): its sample, at
+                // its region's attenuation; its region's pan added to the
+                // channel's (each -500..500 of the way).
+                Some(sf) => {
+                    let extra = if wobble == 0 { 0 } else { (i128::from(sf.step) * i128::from(wobble) / i128::from(voice.step.max(1))) as i64 };
+                    let Some(value) = sf.next(samples, released, extra) else {
+                        voice.stage = Stage::Off;
+                        continue;
+                    };
+                    let pan = ((i64::from(state.pan) - 64) * 500 / 64 + i64::from(sf.pan)).clamp(-500, 500);
+                    ((i64::from(value) * i64::from(sf.gain)) >> 16, ((pan + 500) * 128 / 1000).min(127))
+                }
+                None => (i64::from(voice.wave(wobble)), i64::from(state.pan)),
+            };
             // Loudness: the envelope (20 bits), the velocity, the
             // channel's volume and expression (7 bits each), a drum's
             // own (8 bits) - straight, not on a curve.
@@ -756,7 +964,6 @@ impl Player {
             // 16 + 21 bits of gain: back to 16 (127^3 is about 2^21).
             let sample = (wave * gain) >> 37;
             // Pan: the middle both sides at full, the ends one side.
-            let pan = i64::from(state.pan);
             left += sample * ((127 - pan) * 2).min(127) / 127;
             right += sample * (pan * 2).min(127) / 127;
             send += sample * i64::from(state.reverb) / 127;
