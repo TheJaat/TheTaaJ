@@ -1192,8 +1192,13 @@ pub enum RewrapSaid {
     NotLive,
     /// NO_SUCH: they have no ring.
     NoRing,
-    /// Anything else, or no answer.
+    /// keyd answered it with another refusal (its disk, a length):
+    /// nothing changed.
     Failed,
+    /// Sent, and no answer: the ring may follow the new password.
+    Unknown,
+    /// No keyring.admin here: passwd stops.
+    NoKeyd,
 }
 
 /// How `passwd` ended.
@@ -1210,12 +1215,18 @@ pub enum PasswdDone {
     /// written: the old password is still the log-in's. `passwd` again
     /// (the ring follows any password it sets) mends it.
     RingAheadOfList,
+    /// keyd did not answer the Rewrap: the ring may or may not follow
+    /// the new password; nothing else written.
+    Unknown,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum RingAfter {
     Rewrapped,
     SetAside(bool),
+    /// No session held it, but the new password opens it already (a
+    /// Rewrap before a cut, passwd run again after the logout): kept.
+    FollowsAlready,
     None,
 }
 
@@ -1226,11 +1237,18 @@ pub enum RingAfter {
 /// written. A screen lock at any moment before the Rewrap makes it
 /// REFUSED, and then nothing is written: there is no state where the list
 /// has the new password and a live ring opens only with the old.
-pub fn passwd(rewrap: &mut dyn FnMut() -> RewrapSaid, write: &mut dyn FnMut() -> bool, retire: &mut dyn FnMut() -> bool) -> PasswdDone {
+pub fn passwd(rewrap: &mut dyn FnMut() -> RewrapSaid, write: &mut dyn FnMut() -> bool, opens: &mut dyn FnMut() -> bool, retire: &mut dyn FnMut() -> bool) -> PasswdDone {
     match rewrap() {
         RewrapSaid::Rewrapped if write() => PasswdDone::Changed(RingAfter::Rewrapped),
         RewrapSaid::Rewrapped => PasswdDone::RingAheadOfList,
-        RewrapSaid::NotLive if write() => PasswdDone::Changed(RingAfter::SetAside(retire())),
+        // No session: a ring the new password opens already (a Rewrap
+        // before a cut, mended after the logout) is kept, never set aside
+        // with its keys (third review, bug 1).
+        RewrapSaid::NotLive if write() => match opens() {
+            true => PasswdDone::Changed(RingAfter::FollowsAlready),
+            false => PasswdDone::Changed(RingAfter::SetAside(retire())),
+        },
+        RewrapSaid::Unknown => PasswdDone::Unknown,
         RewrapSaid::NoRing if write() => PasswdDone::Changed(RingAfter::None),
         said => PasswdDone::NothingChanged(said),
     }
@@ -1273,16 +1291,15 @@ impl HeldHibernate {
     }
 }
 
-/// HibernateUser's answer while the ring is locked, given once
-/// (keyd-lock-1's second review, bug 1): the kept key is taken, put in
-/// `reply` (salt, then key) and wiped, so that one lock seals at most one
-/// image with it - ChaCha20-Poly1305's nonces are the records' indexes,
-/// and a second image under the same key and salt would repeat them. A
-/// second HibernateUser in the same lock finds nothing: false, and keyd
-/// answers LOCKED.
+/// HibernateUser's answer while the ring is locked with its screen: the
+/// kept key's salt, then the key, put in `reply`. Given for every image
+/// of that lock (keyd-lock-1's third review): each image has its own
+/// salt2 (`hibernate_image_key`), so a failed snapshot or write does not
+/// use the key up, and a retry is sealed under another image key. Not
+/// moved out: what is kept stays where it lies until `drop_held` wipes
+/// it there. False: nothing kept.
 pub fn give_held(held: &mut Option<HeldHibernate>, reply: &mut Vec<u8>) -> bool {
-    match held.take() {
-        // Dropped at the end of this arm: its key wiped (Secret's drop).
+    match held.as_ref() {
         Some(kept) => {
             kept.answer(reply);
             true
@@ -1291,43 +1308,43 @@ pub fn give_held(held: &mut Option<HeldHibernate>, reply: &mut Vec<u8>) -> bool 
     }
 }
 
-/// How many salts of keyd's kept keys `hibernate` remembers having
-/// written an image with (`salt_used`, `salts_with`).
-pub const USED_SALTS_MOST: usize = 32;
-
-/// Whether `salt` is among those in `record` (16 bytes each, as
-/// `salts_with` writes them): a key keyd kept, given again, would write
-/// a second image under the same key and salt - refused (second review,
-/// bug 1, the guard behind `give_held`).
-pub fn salt_used(record: &[u8], salt: &[u8; HIBERNATE_SALT]) -> bool {
-    record.chunks_exact(HIBERNATE_SALT).any(|kept| kept == salt)
+/// The kept key let go of (an unlock, the last session's end), wiped
+/// where it lies (keyd-lock-1's third review, bug 2): `take` would move
+/// it out first - a copy, leaving the bytes in `held`'s own storage. Set
+/// to None in place, it is dropped there, and Secret's drop wipes them.
+pub fn drop_held(held: &mut Option<HeldHibernate>) {
+    *held = None;
 }
 
-/// `record` with `salt` added, the oldest let go of past
-/// `USED_SALTS_MOST`.
-pub fn salts_with(record: &[u8], salt: &[u8; HIBERNATE_SALT]) -> Vec<u8> {
-    let whole: Vec<&[u8]> = record.chunks_exact(HIBERNATE_SALT).collect();
-    let keep = whole.len().min(USED_SALTS_MOST - 1);
-    let mut out = Vec::with_capacity((keep + 1) * HIBERNATE_SALT);
-    for kept in &whole[whole.len() - keep..] {
-        out.extend_from_slice(kept);
+/// An image's key (keyd-lock-1's third review, MaK's salt2, mail 609):
+/// HKDF-SHA256 of `k` (keyd's key, or the passphrase's) with the image's
+/// own `salt2` as HKDF's salt and `info` (the header's,
+/// `devices::hibernate::Header::image_info`). Every image draws a fresh
+/// salt2, so no two images share a key - a retry, or a second image
+/// after a resume, included - and ChaCha20-Poly1305's nonces (the
+/// records' indexes) never repeat under one key.
+pub fn hibernate_image_key<S: Suite>(k: &[u8], salt2: &[u8; HIBERNATE_SALT], info: &[u8], out: &mut [u8; 32]) -> Result<(), Error> {
+    if k.len() != 32 {
+        return Err(Error::Length);
     }
-    out.extend_from_slice(salt);
-    out
+    S::hkdf_sha256(salt2, k, info, out).map_err(|_| Error::Length)
 }
 
 /// HibernateUser's answer's data, read by `hibernate`: the salt the key
 /// is for, and the key. 32 bytes: the key for the salt `asked`; 48 (a
 /// ring locked with its screen, `HeldHibernate`): keyd's salt, then the
 /// key - taken only when an image is being written (`writing`): a resume
-/// must open the image with the salt in its header. None for anything
-/// else.
-pub fn hibernate_answer(data: &[u8], asked: &[u8; HIBERNATE_SALT], writing: bool) -> Option<([u8; HIBERNATE_SALT], [u8; 32])> {
-    match data.len() {
-        32 => Some((*asked, data.try_into().ok()?)),
-        48 if writing => Some((data[..HIBERNATE_SALT].try_into().ok()?, data[HIBERNATE_SALT..].try_into().ok()?)),
-        _ => None,
-    }
+/// must open the image with the salt in its header. The key is put in
+/// `key` (its caller's, wiped there - not handed back by value, which
+/// would leave copies); the salt is returned. None for anything else.
+pub fn hibernate_answer(data: &[u8], asked: &[u8; HIBERNATE_SALT], writing: bool, key: &mut [u8; 32]) -> Option<[u8; HIBERNATE_SALT]> {
+    let (salt, bytes) = match data.len() {
+        32 => (*asked, data),
+        48 if writing => (data[..HIBERNATE_SALT].try_into().ok()?, &data[HIBERNATE_SALT..]),
+        _ => return None,
+    };
+    key.copy_from_slice(bytes);
+    Some(salt)
 }
 
 #[cfg(test)]

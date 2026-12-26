@@ -922,7 +922,11 @@ impl Shell {
                     let _ = taaj::object_wait_for(&[[channel, abi::wait::WRITABLE]], Some(taaj::ticks() + 50));
                 };
                 let _ = on.into_channel();
-                let why = if event == RingEvent::Suspending { "the machine is about to sleep" } else { "the screen is locked" };
+                let why = match event {
+                    RingEvent::Suspending => "the machine is about to sleep",
+                    RingEvent::Woke => "the machine slept, and no word came before it",
+                    _ => "the screen is locked",
+                };
                 match locked {
                     Ok(()) => println!("[login] user {}'s key ring locked: {why}", ring.user),
                     // Never holds the suspend back for ever: said, loudly.
@@ -1018,8 +1022,10 @@ impl Shell {
                         println!("[login] ready for the machine to sleep");
                     }
                     // Back (or it did not sleep): passwords are checked again.
+                    // A WOKE with no SUSPENDING heard for that sleep locks
+                    // the ring (third review): RingLock says so.
                     Some(abi::power::EVENT_WOKE) => {
-                        ring.state.on(gui::trusted::RingEvent::Woke);
+                        self.ring_event(ring, gui::trusted::RingEvent::Woke, None);
                     }
                     _ => {}
                 }
@@ -1498,7 +1504,9 @@ impl Shell {
                 let refused = core::cell::RefCell::new(String::new());
                 let done = keyring::passwd(
                     &mut || match admin.as_ref().map(|admin| admin.rewrap(number, password.as_bytes())) {
-                        None => keyring::RewrapSaid::NoRing,
+                        // No keyring.admin: passwd stops (third review) -
+                        // a ring might be there, and could not follow.
+                        None => keyring::RewrapSaid::NoKeyd,
                         Some(Ok(())) => keyring::RewrapSaid::Rewrapped,
                         Some(Err(error)) => {
                             *refused.borrow_mut() = String::from(error.describe());
@@ -1506,7 +1514,10 @@ impl Shell {
                                 Some(taaj::keyring::REFUSED) => keyring::RewrapSaid::Refused,
                                 Some(taaj::keyring::LOCKED) => keyring::RewrapSaid::NotLive,
                                 Some(taaj::keyring::NO_SUCH) => keyring::RewrapSaid::NoRing,
-                                _ => keyring::RewrapSaid::Failed,
+                                // keyd answered, and changed nothing.
+                                Some(_) => keyring::RewrapSaid::Failed,
+                                // Sent, and no answer: it may have.
+                                None => keyring::RewrapSaid::Unknown,
                             }
                         }
                     },
@@ -1518,6 +1529,12 @@ impl Shell {
                             && !self.slot_add("passwd", name, &password).is_some_and(|status| status != lock::OK)
                             && self.write_users(files, &users).is_ok()
                     },
+                    // A logged-out user's ring the new password opens
+                    // already (a Rewrap before a cut, passwd run again with
+                    // the same password): kept (third review, bug 1). The
+                    // Session's channel is let go of at once, and the ring
+                    // locked again with it.
+                    &mut || admin.as_ref().is_some_and(|admin| admin.session(number, password.as_bytes()).is_ok()),
                     &mut || match admin.as_ref().map(|admin| admin.retire(number)) {
                         Some(Ok(())) => true,
                         Some(Err(error)) => {
@@ -1644,6 +1661,7 @@ impl Shell {
                     RingAfter::Rewrapped => say!(self, "passwd: {name}'s key ring now opens with it\n"),
                     RingAfter::SetAside(true) => say!(self, "passwd: {name} is not logged in, so their key ring could not be moved to the new password: it was set aside, as /var/keys/users/{number}.retired, and a new one is made at their next log-in\n"),
                     RingAfter::SetAside(false) => say!(self, "passwd: {name}'s key ring could not be set aside: {why}\n"),
+                    RingAfter::FollowsAlready => say!(self, "passwd: {name} is not logged in, and their key ring opens with the new password already: kept\n"),
                     RingAfter::None => {}
                 }
             }
@@ -1651,8 +1669,13 @@ impl Shell {
             // never set aside, and the list not written.
             PasswdDone::NothingChanged(RewrapSaid::Refused) => say!(self, "passwd: {name}'s key ring: {why} - nothing changed\n"),
             PasswdDone::NothingChanged(RewrapSaid::Failed) if !why.is_empty() => say!(self, "passwd: {name}'s key ring: {why} - nothing changed\n"),
+            PasswdDone::NothingChanged(RewrapSaid::NoKeyd) => say!(self, "passwd: no keyd (keyring.admin) here, so {name}'s key ring could not follow a new password - nothing changed\n"),
+            PasswdDone::Unknown => say!(self, "passwd: {name}'s key ring: keyd did not answer ({why}) - unknown: the ring may follow the new password; the password was not changed. Run passwd {name} again with the same new password\n"),
             PasswdDone::NothingChanged(_) => say!(self, "passwd: {name}'s password could not be written - nothing changed\n"),
-            PasswdDone::RingAheadOfList => say!(self, "passwd: {name}'s key ring opens with the new password, but the password list could not be written: the old password still logs them in - run passwd {name} again\n"),
+            // Mended while they are still logged in with any password, or
+            // after with the same one: the ring then opens with it, and
+            // is kept (third review, bug 1).
+            PasswdDone::RingAheadOfList => say!(self, "passwd: {name}'s key ring opens with the new password, but the password list could not be written: the old password still logs them in - run passwd {name} again while {name} is still logged in, or later with the same new password\n"),
         }
     }
 

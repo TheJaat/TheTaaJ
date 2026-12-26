@@ -1510,7 +1510,25 @@ struct Watcher {
     /// It sent HOLD (suspend-3): waited for before each suspend, by
     /// this name in the log.
     holds: Option<alloc::string::String>,
+    /// SUSPENDING and WOKE that found its channel full: sent again, in
+    /// order (keyd-lock-1's third review, as MaK-WSL prefers).
+    pending: devices::suspend_hold::Pending,
 }
+
+/// A send to a watcher, as devices::suspend_hold sees it.
+fn sent_to(channel: Handle, message: &[u8]) -> devices::suspend_hold::Sent {
+    use devices::suspend_hold::Sent;
+    match taaj::send(channel, message, &[]) {
+        Ok(()) => Sent::Done,
+        Err(taaj::Error::QueueFull) => Sent::Full,
+        Err(_) => Sent::Gone,
+    }
+}
+
+/// How soon power tries again a watcher's SUSPENDING or WOKE that found
+/// its channel full - between READYs while a suspend waits, or as one
+/// of power's own turns.
+const PENDING_AGAIN_TICKS: u64 = abi::TICKS_PER_SECOND / 10;
 
 /// The most watchers: a desktop, a few applets, the tests.
 const WATCHERS_MAX: usize = 16;
@@ -1532,25 +1550,52 @@ impl Watchers {
         }
         let Some(n) = (protocols::power::Event { kind, value, text }).encode(&mut out) else { return };
         // SUSPENDING and WOKE are not dropped on a full channel as the
-        // rest may be (keyd-lock-1's second review): a holder that never
-        // hears WOKE takes the machine as asleep (the log-in then checks
-        // no password). Sent again once there is room, waiting up to
-        // 100 ms; still full, said.
+        // rest may be (keyd-lock-1's third review): a holder that never
+        // hears WOKE takes the machine as asleep, one that never hears
+        // SUSPENDING does not lock what it should. Kept for the watcher
+        // and sent again in order - before anything newer, while a
+        // suspend waits for its holders, at power's next short turn -
+        // never waited for here. A peer gone: the watcher dropped.
         let must = kind == abi::power::EVENT_SUSPENDING || kind == abi::power::EVENT_WOKE;
-        self.0.retain(|watcher| match taaj::send(watcher.channel, &out[..n], &[]) {
-            Err(taaj::Error::QueueFull) if must => {
-                let room = taaj::object_wait_for(&[[watcher.channel, abi::wait::WRITABLE]], Some(taaj::ticks() + 100));
-                if !matches!(room, Ok(Some(_))) || taaj::send(watcher.channel, &out[..n], &[]).is_err() {
-                    println!("[power] a watcher's channel stayed full: it was not told event {kind}");
+        self.0.retain_mut(|watcher| {
+            let channel = watcher.channel;
+            let sent = if must || !watcher.pending.is_empty() {
+                let flushed = watcher.pending.flush(&mut |m| sent_to(channel, m));
+                match (must, flushed) {
+                    (true, devices::suspend_hold::Sent::Gone) => flushed,
+                    (true, _) => watcher.pending.send(&out[..n], &mut |m| sent_to(channel, m)),
+                    // The rest may be dropped (as before), but not jump
+                    // what waits.
+                    (false, devices::suspend_hold::Sent::Done) => sent_to(channel, &out[..n]),
+                    (false, other) => other,
                 }
-                true
+            } else {
+                sent_to(channel, &out[..n])
+            };
+            if sent == devices::suspend_hold::Sent::Gone {
+                let _ = taaj::close(channel);
+                return false;
             }
-            Ok(()) | Err(taaj::Error::QueueFull) => true,
-            Err(_) => {
-                let _ = taaj::close(watcher.channel);
-                false
-            }
+            true
         });
+    }
+
+    /// Every watcher's kept SUSPENDING and WOKE sent again, as far as
+    /// their channels take them; watchers gone dropped.
+    fn flush_pending(&mut self) {
+        self.0.retain_mut(|watcher| {
+            let channel = watcher.channel;
+            if watcher.pending.flush(&mut |m| sent_to(channel, m)) == devices::suspend_hold::Sent::Gone {
+                let _ = taaj::close(channel);
+                return false;
+            }
+            true
+        });
+    }
+
+    /// Whether any watcher has an event kept for it.
+    fn pending(&self) -> bool {
+        self.0.iter().any(|watcher| !watcher.pending.is_empty())
     }
 
     /// What the watchers sent since the last look (suspend-3): HOLD
@@ -1586,9 +1631,26 @@ impl Watchers {
         let mut round = devices::suspend_hold::Round::new(holders.iter().copied(), taaj::ticks(), abi::TICKS_PER_SECOND, wait_ms);
         let mut message = [0u8; 128];
         while !round.over(taaj::ticks()) {
+            // A holder whose SUSPENDING found its channel full is told it
+            // again as the wait goes on (keyd-lock-1's third review): no
+            // fixed wait per watcher, the round's own deadline the bound.
+            // Watchers gone stay in the list here (the round counts them
+            // by index): `gone` below, and the next tell drops them.
+            let mut deadline = round.deadline();
+            for &n in round.waiting() {
+                let watcher = &mut self.0[n];
+                let channel = watcher.channel;
+                if watcher.pending.flush(&mut |m| sent_to(channel, m)) == devices::suspend_hold::Sent::Full {
+                    deadline = deadline.min(taaj::ticks() + PENDING_AGAIN_TICKS);
+                }
+            }
             let waiting: alloc::vec::Vec<usize> = round.waiting().to_vec();
             let channels: alloc::vec::Vec<Handle> = waiting.iter().map(|&n| self.0[n].channel).collect();
-            let Ok(Some(at)) = taaj::object_wait_until(&channels, round.deadline()) else { break };
+            let at = match taaj::object_wait_until(&channels, deadline) {
+                Ok(Some(at)) => at,
+                Ok(None) => continue,
+                Err(_) => break,
+            };
             let who = waiting[at];
             match taaj::receive(channels[at], &mut message, &mut []) {
                 Ok((n, _)) if n == 1 && message[0] == power::READY => {
@@ -2621,6 +2683,12 @@ fn main() -> i64 {
     // before) until one is read.
     let mut usb_profile = &devices::power::PROFILES[1];
     loop {
+        // SUSPENDING and WOKE a watcher's full channel kept (keyd-lock-1's
+        // third review): sent again at each turn, and a turn soon while
+        // any waits (the deadline below).
+        if watchers.pending() {
+            watchers.flush_pending();
+        }
         if disk_profile.look(system) {
             next_usb_policy = taaj::ticks();
         }
@@ -2695,6 +2763,8 @@ fn main() -> i64 {
         let deadline = if usb_policy.iter().any(|(channel, _)| channel.is_some()) { deadline.min(next_usb_policy) } else { deadline };
         // ... and the disks' next look at the profile (device-idle-2).
         let deadline = deadline.min(disk_profile.deadline());
+        // ... and a watcher's kept SUSPENDING or WOKE (third review).
+        let deadline = if watchers.pending() { deadline.min(taaj::ticks() + PENDING_AGAIN_TICKS) } else { deadline };
         // The SCI and the settings' changes as well as requests: whichever
         // comes. (`waits`: requests first, then the SCI's line, then
         // the setting's channel - each only when there.)
@@ -2784,10 +2854,10 @@ fn main() -> i64 {
                 let _ = taaj::close(handles[0]);
                 continue;
             }
-            watchers.0.push(Watcher { channel: handles[0], holds: None });
+            watchers.0.push(Watcher { channel: handles[0], holds: None, pending: Default::default() });
             println!("[power] a watcher added ({} now)", watchers.0.len());
             let state = firmware.as_ref().map(Firmware::state).unwrap_or_default();
-            let mut new = Watchers(alloc::vec![Watcher { channel: handles[0], holds: None }]);
+            let mut new = Watchers(alloc::vec![Watcher { channel: handles[0], holds: None, pending: Default::default() }]);
             for (kind, value, text) in &state {
                 new.tell(*kind, *value, text);
             }

@@ -75,11 +75,17 @@ impl Drop for Key {
     }
 }
 
-fn key(passphrase: &str, header: &Header) -> Option<Key> {
-    let mut key = Key([0; 32]);
+/// K from a passphrase (Argon2id with the header's salt), into `key`.
+fn key(passphrase: &str, header: &Header, key: &mut Key) -> bool {
     let params = Params { passes: header.passes, memory: header.memory_kib, lanes: 1 };
-    Audited::argon2id(params, passphrase.as_bytes(), &header.salt, &[], b"TheTaaJ hibernate", &mut key.0).ok()?;
-    Some(key)
+    Audited::argon2id(params, passphrase.as_bytes(), &header.salt, &[], b"TheTaaJ hibernate", &mut key.0).is_ok()
+}
+
+/// The image's own key from K and the header's salt2 (keyd-lock-1,
+/// MaK's salt2): HKDF-SHA256(K, salt2, "taaj hibernate image v<N>"),
+/// into `key` - every image its own, whatever K it shares.
+fn image_key(header: &Header, k: &Key, key: &mut Key) -> bool {
+    keyring::hibernate_image_key::<Audited>(&k.0, &header.salt2, &header.image_info(), &mut key.0).is_ok()
 }
 
 fn usage() -> i64 {
@@ -178,17 +184,19 @@ fn main() -> i64 {
     }
 }
 
-/// The image's key, from keyd: its answer to Hibernate for the header's
-/// salt (keyd-hibernate-1), and the salt it is for. The answer channel is
-/// closed after, and the answer's bytes wiped; K is said nowhere.
+/// K, from keyd: its answer to Hibernate for the header's salt
+/// (keyd-hibernate-1), put in `key`, and the salt it is for. The answer
+/// channel is closed after, and the answer's bytes wiped; K is said
+/// nowhere.
 ///
 /// While the user's ring is locked with their screen (keyd-lock-1's
 /// review, point 5) keyd answers a key it kept at the lock for a salt of
 /// its own, with that salt: taken only when an image is being written
 /// (`writing`), which then carries keyd's salt in its header - the
-/// resume, with the ring unlocked by the password, derives the same key
-/// from it.
-fn keyring_key(keyring: taaj::Handle, header: &Header, writing: bool) -> Result<(Key, [u8; 16]), &'static str> {
+/// resume, with the ring unlocked by the password, derives the same K
+/// from it. Each image's own key comes from K and its salt2
+/// (`image_key`), so the same K for every image of one lock is safe.
+fn keyring_key(keyring: taaj::Handle, header: &Header, writing: bool, key: &mut Key) -> Result<[u8; 16], &'static str> {
     use protocols::keyring as protocol;
     let mut request = [0u8; 2 + 16 + 4];
     // The system ring's (version 3) or the user's own (version 4,
@@ -207,19 +215,17 @@ fn keyring_key(keyring: taaj::Handle, header: &Header, writing: bool) -> Result<
     let got = taaj::receive_until(answer, &mut reply, &mut [], taaj::ticks() + 3000);
     let _ = taaj::close(answer);
     let result = match got {
-        Ok((n, _)) if n > 1 && reply[0] == 0 => match keyring::hibernate_answer(&reply[1..n], &header.salt, writing) {
-            Some((salt, mut bytes)) => {
-                let key = Key(bytes);
-                crypto::ct::wipe(&mut bytes);
+        Ok((n, _)) if n > 1 && reply[0] == 0 => match keyring::hibernate_answer(&reply[1..n], &header.salt, writing, &mut key.0) {
+            Some(salt) => {
                 if salt != header.salt {
                     println!("hibernate: the user's ring is locked with their screen: the key keyd kept at the lock, for its salt");
                 }
-                Ok((key, salt))
+                Ok(salt)
             }
             None => Err("keyd's answer is not a key"),
         },
         Ok((n, _)) if n >= 1 && reply[0] == 9 => Err(match header.source {
-            hibernate::Source::User(_) => "the user's ring is locked (they are not logged in)",
+            hibernate::Source::User(_) => "the user's ring is locked (they are not logged in, or it was locked with no key kept for this)",
             _ => "the keyring is locked",
         }),
         Ok(_) => Err("keyd refused"),
@@ -229,55 +235,16 @@ fn keyring_key(keyring: taaj::Handle, header: &Header, writing: bool) -> Result<
     result
 }
 
-/// The new image's key, and its salt put in `header`: None, said, if
-/// there is none. A salt of keyd's (a key it kept at a screen lock) is
-/// never written with twice (keyd-lock-1's second review, bug 1):
-/// recorded before the first record is sealed with it.
-fn image_key(files: &taaj::files::Files, secret: &Secret, header: &mut Header) -> Option<Key> {
-    match key_for(secret, header, true) {
-        Ok((key, salt)) => {
-            if salt != header.salt && !first_use_of_kept_salt(files, &salt) {
-                return None;
-            }
-            header.salt = salt;
-            Some(key)
-        }
-        Err(why) => {
-            eprintln!("hibernate: no key for the image: {why}");
-            None
-        }
-    }
-}
-
-/// Where `hibernate` remembers the salts of keyd's kept keys it wrote an
-/// image with (keyring::salts_with).
-const USED_SALTS: &str = "var/hibernate.salts";
-
-/// Whether `salt` (keyd's, for a key it kept at a screen lock) was never
-/// written with, recorded now if so: the same key and salt never seal two
-/// images, even if keyd gave its key twice (keyd-lock-1's second review,
-/// bug 1). A record that cannot be written: no image.
-fn first_use_of_kept_salt(files: &taaj::files::Files, salt: &[u8; 16]) -> bool {
-    let mut record = alloc::vec::Vec::new();
-    let _ = files.read(USED_SALTS, |piece| record.extend_from_slice(piece));
-    if keyring::salt_used(&record, salt) {
-        eprintln!("hibernate: keyd's kept key was given again for a salt an image was written with already: no image");
-        return false;
-    }
-    let _ = files.make_directory("var");
-    if files.write(USED_SALTS, &keyring::salts_with(&record, salt)).is_err() {
-        eprintln!("hibernate: /{USED_SALTS} cannot be written: no image");
-        return false;
-    }
-    true
-}
-
-/// The key for `header`, from where `secret` says, and the salt it is
-/// for - another than the header's only from keyd, and only `writing`.
-fn key_for(secret: &Secret, header: &Header, writing: bool) -> Result<(Key, [u8; 16]), &'static str> {
+/// K for `header`, from where `secret` says, put in `key`; and the salt
+/// it is for - another than the header's only from keyd, and only
+/// `writing`.
+fn key_for(secret: &Secret, header: &Header, writing: bool, key: &mut Key) -> Result<[u8; 16], &'static str> {
     match *secret {
-        Secret::Passphrase(passphrase) => key(passphrase, header).map(|key| (key, header.salt)).ok_or("the key could not be made"),
-        Secret::Keyring(keyring) => keyring_key(keyring, header, writing),
+        Secret::Passphrase(passphrase) => match self::key(passphrase, header, key) {
+            true => Ok(header.salt),
+            false => Err("the key could not be made"),
+        },
+        Secret::Keyring(keyring) => keyring_key(keyring, header, writing, key),
     }
 }
 
@@ -330,42 +297,6 @@ fn image(given: &Given, secret: &Secret) -> i64 {
         eprintln!("hibernate: this program was not given the system's handle with DEBUG (system.debug)");
         return 2;
     };
-    let mut salt = [0u8; 16];
-    if taaj::random(&mut salt).is_err() {
-        eprintln!("hibernate: no random numbers for the salt");
-        return 1;
-    }
-    let (memory_kib, passes, source) = match secret {
-        Secret::Passphrase(_) => (MEMORY_KIB, PASSES, hibernate::Source::Passphrase),
-        Secret::Keyring(_) => match session_user(files) {
-            Ok(Some((name, number))) => {
-                println!("hibernate: {name} is logged in: the image is sealed with their own ring (user {number})");
-                (0, 0, hibernate::Source::User(number))
-            }
-            Ok(None) => (0, 0, hibernate::Source::Keyring),
-            Err(why) => {
-                eprintln!("hibernate: {why}: no image");
-                return 1;
-            }
-        },
-    };
-    // count and frames: the snapshot's, below.
-    let mut header = Header { salt, memory_kib, passes, count: 0, frames: 0, source };
-    // keyd's key BEFORE the snapshot (keyd-lock-1's second review, bug 1):
-    // keyd gives the key it kept at a screen lock once, so the snapshot -
-    // the image - holds a keyd that no longer has it, and the machine
-    // resumed from it cannot seal a second image with it. K is then in
-    // this program's memory in the image, which K itself seals. A
-    // passphrase's key is made after the snapshot, as before.
-    // K, for this function only: wiped when `key` is dropped at its end
-    // (Key's Drop: volatile writes).
-    let early = match secret {
-        Secret::Keyring(_) => match image_key(files, secret, &mut header) {
-            Some(key) => Some(key),
-            None => return 1,
-        },
-        Secret::Passphrase(_) => None,
-    };
     let started = taaj::monotonic_ns();
     let snapshot = match taaj::hibernate_snapshot(system) {
         // A later boot restored the image this call made: this program,
@@ -401,17 +332,50 @@ fn image(given: &Given, secret: &Secret) -> i64 {
         eprintln!("hibernate: the snapshot's header is not one");
         return 1;
     };
-    header.count = count;
-    header.frames = frames;
-    let key = match early {
-        Some(key) => key,
-        None => match image_key(files, secret, &mut header) {
-            Some(key) => key,
-            None => return 1,
+    // The header's salt (K's, for keyd or Argon2id) and the image's own
+    // salt2 (keyd-lock-1, MaK's salt2): both fresh each image.
+    let mut salt = [0u8; 16];
+    let mut salt2 = [0u8; 16];
+    if taaj::random(&mut salt).is_err() || taaj::random(&mut salt2).is_err() {
+        eprintln!("hibernate: no random numbers for the salts");
+        return 1;
+    }
+    let (memory_kib, passes, source) = match secret {
+        Secret::Passphrase(_) => (MEMORY_KIB, PASSES, hibernate::Source::Passphrase),
+        Secret::Keyring(_) => match session_user(files) {
+            Ok(Some((name, number))) => {
+                println!("hibernate: {name} is logged in: the image is sealed with their own ring (user {number})");
+                (0, 0, hibernate::Source::User(number))
+            }
+            Ok(None) => (0, 0, hibernate::Source::Keyring),
+            Err(why) => {
+                eprintln!("hibernate: {why}: no image");
+                return 1;
+            }
         },
     };
+    let mut header = Header { salt, memory_kib, passes, count, frames, source, salt2 };
     let mut resume = [0u64; hibernate::RESUME_WORDS];
     resume.copy_from_slice(&words[6..6 + hibernate::RESUME_WORDS]);
+    // K, then the image's own key from it and salt2: each wiped when
+    // dropped (Key's Drop: volatile writes), filled where they lie - not
+    // handed back by value, which would leave copies.
+    let mut k = Key([0; 32]);
+    match key_for(secret, &header, true, &mut k) {
+        // keyd's salt, for a key it kept at a screen lock: K's, in the
+        // header for the resume.
+        Ok(salt) => header.salt = salt,
+        Err(why) => {
+            eprintln!("hibernate: no key for the image: {why}");
+            return 1;
+        }
+    }
+    let mut key = Key([0; 32]);
+    if !image_key(&header, &k, &mut key) {
+        eprintln!("hibernate: the image's key could not be made: no image");
+        return 1;
+    }
+    drop(k);
     let _ = files.make_directory("var");
     // The header last (hibernate::Writing): a cut anywhere - power, or
     // init killing a run that took too long - leaves no image, never a
@@ -458,12 +422,18 @@ fn image(given: &Given, secret: &Secret) -> i64 {
 }
 
 /// The image's header read, its key made and checked, its length
-/// checked: (header, key, the header's bytes), or the exit status.
-fn open(files: &taaj::files::Files, secret: &Secret) -> Result<(Header, Key, alloc::vec::Vec<u8>), i64> {
+/// checked: (header, the header's bytes), the key put in `key`; or the
+/// exit status.
+fn open(files: &taaj::files::Files, secret: &Secret, key: &mut Key) -> Result<(Header, alloc::vec::Vec<u8>), i64> {
     let mut first = alloc::vec::Vec::new();
     let _ = files.read_from(FILE, 0, |piece| first.extend_from_slice(piece));
     let Some(header) = Header::peek(&first) else {
-        println!("hibernate: no image in /{FILE}");
+        // Before each image had its own key (keyd-lock-1, MaK's salt2):
+        // not resumed, and said so.
+        match hibernate::old_version(&first) {
+            Some(version) => println!("hibernate: /{FILE} is an image of an older hibernate (version {version}, before each image had a key of its own): not resumed"),
+            None => println!("hibernate: no image in /{FILE}"),
+        }
         return Err(1);
     };
     // A keyring image (version 3, hibernate-key-1; 4, k245-user-1) is
@@ -483,14 +453,18 @@ fn open(files: &taaj::files::Files, secret: &Secret) -> Result<(Header, Key, all
             return Err(status);
         }
     }
-    let key = match key_for(secret, &header, false) {
-        Ok((key, _)) => key,
-        Err(why) => {
-            println!("hibernate: no key for /{FILE}: {why}");
-            return Err(1);
-        }
-    };
-    if !header.verify(&first, &key) {
+    // K, then the image's own key from it and the header's salt2.
+    let mut k = Key([0; 32]);
+    if let Err(why) = key_for(secret, &header, false, &mut k) {
+        println!("hibernate: no key for /{FILE}: {why}");
+        return Err(1);
+    }
+    if !image_key(&header, &k, key) {
+        println!("hibernate: /{FILE}: its key could not be made");
+        return Err(1);
+    }
+    drop(k);
+    if !header.verify(&first, key) {
         println!("hibernate: /{FILE}: the key is not the image's (a wrong passphrase, or another ring), or its header was changed");
         return Err(1);
     }
@@ -498,7 +472,7 @@ fn open(files: &taaj::files::Files, secret: &Secret) -> Result<(Header, Key, all
         println!("hibernate: /{FILE}: {} bytes, not the {} its header says - cut short or added to", files.size(FILE).unwrap_or(0), header.file_bytes());
         return Err(1);
     }
-    Ok((header, key, first))
+    Ok((header, first))
 }
 
 /// How long to wait before asking keyd again, when its answer channel
@@ -582,7 +556,8 @@ fn read_record(files: &taaj::files::Files, i: u64, record: &mut [u8; RECORD]) ->
 }
 
 fn check(files: &taaj::files::Files, secret: &Secret) -> i64 {
-    let (header, key, _) = match open(files, secret) {
+    let mut key = Key([0; 32]);
+    let (header, _) = match open(files, secret, &mut key) {
         Ok(opened) => opened,
         Err(status) => return status,
     };
@@ -616,7 +591,8 @@ fn resume(given: &Given, secret: &Secret) -> i64 {
         eprintln!("hibernate: this program was not given the system's handle with DEBUG (system.debug)");
         return 2;
     };
-    let (header, key, first) = match open(files, secret) {
+    let mut key = Key([0; 32]);
+    let (header, first) = match open(files, secret, &mut key) {
         Ok(opened) => opened,
         Err(status) => return status,
     };

@@ -100,6 +100,60 @@ impl Round {
     }
 }
 
+/// What a send to a watcher did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Sent {
+    Done,
+    /// Its channel was full: tried again later.
+    Full,
+    /// Its peer has gone: the watcher is dropped.
+    Gone,
+}
+
+/// The most events kept for one watcher whose channel was full.
+pub const PENDING_MOST: usize = 4;
+
+/// Events a watcher must hear - SUSPENDING, WOKE - that found its channel
+/// full (keyd-lock-1's third review, as MaK-WSL prefers: kept and sent
+/// again, never blocking power): sent in their order before anything
+/// newer, at the next event, while a suspend waits for its holders, or
+/// at power's next short turn. Past PENDING_MOST the oldest goes.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Pending(Vec<Vec<u8>>);
+
+impl Pending {
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// `message`, a must-hear event, sent after what waits: Gone if the
+    /// peer has gone.
+    pub fn send(&mut self, message: &[u8], send: &mut dyn FnMut(&[u8]) -> Sent) -> Sent {
+        if self.0.len() == PENDING_MOST {
+            self.0.remove(0);
+        }
+        self.0.push(message.to_vec());
+        self.flush(send)
+    }
+
+    /// What waits, sent in order until one finds the channel full.
+    pub fn flush(&mut self, send: &mut dyn FnMut(&[u8]) -> Sent) -> Sent {
+        while let Some(first) = self.0.first() {
+            match send(first) {
+                Sent::Done => {
+                    self.0.remove(0);
+                }
+                Sent::Full => return Sent::Full,
+                Sent::Gone => {
+                    self.0.clear();
+                    return Sent::Gone;
+                }
+            }
+        }
+        Sent::Done
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -156,5 +210,56 @@ mod tests {
         assert_eq!(wait_from_setting("power.lid=off"), None, "another setting");
         assert_eq!(wait_from_setting("power.suspend-waits=500"), None, "not a prefix match");
         assert!(WAIT_SETTING.starts_with(crate::acpi_lid::PREFIX), "power's one watch covers it");
+    }
+
+    /// keyd-lock-1's third review: SUSPENDING and WOKE are never dropped
+    /// on a full channel - kept, and sent in order once there is room;
+    /// a peer gone is said, to drop the watcher.
+    #[test]
+    fn must_hear_events_wait_for_room_in_their_order() {
+        let mut pending = Pending::default();
+        let mut room = 0usize;
+        let mut got: Vec<Vec<u8>> = Vec::new();
+        let mut send = |message: &[u8], room: &mut usize, got: &mut Vec<Vec<u8>>| {
+            if *room == 0 {
+                return Sent::Full;
+            }
+            *room -= 1;
+            got.push(message.to_vec());
+            Sent::Done
+        };
+        assert_eq!(pending.send(b"suspending", &mut |m| send(m, &mut room, &mut got)), Sent::Full);
+        assert!(!pending.is_empty());
+        assert_eq!(pending.send(b"woke", &mut |m| send(m, &mut room, &mut got)), Sent::Full);
+        // Room for one: the older first, the newer still kept.
+        room = 1;
+        assert_eq!(pending.flush(&mut |m| send(m, &mut room, &mut got)), Sent::Full);
+        assert_eq!(got, [b"suspending".to_vec()]);
+        room = 5;
+        assert_eq!(pending.flush(&mut |m| send(m, &mut room, &mut got)), Sent::Done);
+        assert_eq!(got, [b"suspending".to_vec(), b"woke".to_vec()]);
+        assert!(pending.is_empty());
+        // With nothing waiting and room: sent at once, nothing kept.
+        assert_eq!(pending.send(b"suspending", &mut |m| send(m, &mut room, &mut got)), Sent::Done);
+        assert!(pending.is_empty());
+        // A new event never jumps what waits.
+        room = 0;
+        pending.send(b"a", &mut |m| send(m, &mut room, &mut got));
+        room = 9;
+        got.clear();
+        assert_eq!(pending.send(b"b", &mut |m| send(m, &mut room, &mut got)), Sent::Done);
+        assert_eq!(got, [b"a".to_vec(), b"b".to_vec()]);
+        // Past PENDING_MOST, the oldest goes.
+        room = 0;
+        for n in 0..PENDING_MOST as u8 + 2 {
+            pending.send(&[n], &mut |m| send(m, &mut room, &mut got));
+        }
+        room = 99;
+        got.clear();
+        pending.flush(&mut |m| send(m, &mut room, &mut got));
+        assert_eq!(got.len(), PENDING_MOST);
+        assert_eq!(got.last().unwrap(), &[PENDING_MOST as u8 + 1].to_vec(), "the newest kept");
+        // The peer gone: said, and nothing kept for it.
+        assert_eq!(pending.send(b"x", &mut |_| Sent::Gone), Sent::Gone);
     }
 }

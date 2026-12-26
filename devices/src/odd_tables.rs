@@ -859,12 +859,17 @@ impl acpi_ec::Ports for GpePorts {
 
 #[test]
 fn an_image_header_of_another_kind() {
-    // Version 2's words, under another magic.
+    // A passphrase image's words (version 5 since salt2), under another
+    // magic.
     let mut bytes = std::vec![0u8; hibernate::HEADER];
-    bytes[8..12].copy_from_slice(&2u32.to_le_bytes());
+    bytes[8..12].copy_from_slice(&hibernate::VERSION.to_le_bytes());
     assert_eq!(hibernate::Header::peek(&bytes), None);
     bytes[..8].copy_from_slice(&hibernate::MAGIC);
     assert!(hibernate::Header::peek(&bytes).is_some_and(|h| h.opens_with(hibernate::Source::Passphrase)));
+    // Version 2, before salt2: not read, only said to be an old image.
+    bytes[8..12].copy_from_slice(&2u32.to_le_bytes());
+    assert_eq!(hibernate::Header::peek(&bytes), None);
+    assert_eq!(hibernate::old_version(&bytes), Some(2));
 }
 
 #[test]

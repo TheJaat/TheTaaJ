@@ -549,7 +549,8 @@ impl Keyd {
         self.users[at].channels = self.users[at].channels.saturating_sub(1);
         if self.users[at].channels == 0 {
             self.users[at].ring.lock();
-            self.users[at].held = None;
+            // Wiped where it lies (third review, bug 2).
+            keyring::drop_held(&mut self.users[at].held);
             let closed = self.drop_keys_of(Origin::User(session.user));
             println!("[keyd] user {}'s ring locked: their last session let go of it; {closed} channels to its keys closed", session.user);
             self.forget_waiters_of(Scope::User(session.user));
@@ -631,9 +632,10 @@ impl Keyd {
                 };
                 // Locked with their screen (keyd-lock-1's review, point 5):
                 // the key kept at the lock, with its salt - 48 bytes. Given
-                // once (second review, bug 1): taken and wiped here, so a
-                // second image in the same lock is refused LOCKED and never
-                // repeats the first's nonces under the same key.
+                // for every image of the lock (third review): each image
+                // seals with HKDF(K, its own salt2), so a retry after a
+                // failed snapshot or write gets it again, and no two images
+                // share a key.
                 let held = self.users.iter_mut().find(|entry| entry.number == user).map(|entry| &mut entry.held);
                 match (key, held) {
                     (Ok(key), _) => {
@@ -643,10 +645,10 @@ impl Keyd {
                     (Err(Error::Locked), Some(held)) if held.is_some() => {
                         reply.push(OK);
                         keyring::give_held(held, reply);
-                        println!("[keyd] user {user}'s ring is locked with their screen: the hibernation key kept at the lock given, once, with its salt");
+                        println!("[keyd] user {user}'s ring is locked with their screen: the hibernation key kept at the lock given, with its salt");
                     }
                     (Err(Error::Locked), Some(_)) => {
-                        println!("[keyd] user {user}'s ring is locked, with no hibernation key kept (none, or given already): LOCKED");
+                        println!("[keyd] user {user}'s ring is locked, with no hibernation key kept: LOCKED");
                         reply.push(LOCKED);
                     }
                     (Err(error), _) => reply.push(status(error)),
@@ -1126,7 +1128,7 @@ impl Keyd {
                         // Unlocked again: the key kept for a hibernate
                         // while locked goes (wiped).
                         if let Some(user) = self.users.iter_mut().find(|user| user.number == number) {
-                            user.held = None;
+                            keyring::drop_held(&mut user.held);
                         }
                         reply.push(if how == Unlocked::Made { MADE } else { OK });
                         println!("[keyd] user {number}'s session: their ring {}", if how == Unlocked::Made { "made" } else { "unlocked" });
@@ -1296,6 +1298,9 @@ impl Keyd {
         }
         if let Some(at) = self.users.iter().position(|user| user.number == number) {
             self.users[at].ring.lock();
+            // Wiped where it lies before the entry is moved out (third
+            // review, bug 2): swap_remove would leave its bytes behind.
+            keyring::drop_held(&mut self.users[at].held);
             self.users.swap_remove(at);
         }
         self.drop_keys_of(Origin::User(number));

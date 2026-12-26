@@ -545,6 +545,9 @@ pub struct RingLock {
     /// (`now`): past SLEEP_MOST_MS of it, the machine is back, whether or
     /// not EVENT_WOKE came (second review, bug 3).
     sleep_seen_ms: Option<u64>,
+    /// A SUSPENDING came since the last WOKE: its WOKE locks nothing
+    /// more. A WOKE with none before it locks the ring (third review).
+    suspend_seen: bool,
 }
 
 /// How long the log-in runs after EVENT_SUSPENDING before it takes the
@@ -596,7 +599,7 @@ pub enum RingAction {
 impl RingLock {
     /// `ring`: whether the session has a ring to lock.
     pub fn new(ring: bool) -> RingLock {
-        RingLock { ring, locked: false, sleeping: false, sleeps: 0, sleep_seen_ms: None }
+        RingLock { ring, locked: false, sleeping: false, sleeps: 0, sleep_seen_ms: None, suspend_seen: false }
     }
 
     /// Whether the log-in believes the ring locked.
@@ -644,12 +647,23 @@ impl RingLock {
             RingEvent::Suspending => {
                 self.sleeping = true;
                 self.sleep_seen_ms = None;
+                self.suspend_seen = true;
                 self.sleeps = self.sleeps.wrapping_add(1);
             }
-            RingEvent::Woke | RingEvent::WatchLost => {
+            RingEvent::WatchLost => {
                 self.sleeping = false;
                 self.sleep_seen_ms = None;
                 return RingAction::Nothing;
+            }
+            RingEvent::Woke => {
+                self.sleeping = false;
+                self.sleep_seen_ms = None;
+                // The machine slept with no SUSPENDING heard before it
+                // (lost on a full channel, or on a watch let go of): the
+                // ring was not locked for that sleep - locked now
+                // (third review, the backstop).
+                let seen = core::mem::replace(&mut self.suspend_seen, false);
+                return if self.ring && !seen { RingAction::Lock } else { RingAction::Nothing };
             }
             _ => {}
         }
@@ -1070,9 +1084,10 @@ mod tests {
         let again = ring.begin_check();
         assert!(ring.counts(again));
         assert_eq!(ring.on(RingEvent::Checked { answer: Check::Right, began: again }), RingAction::Unlock);
-        // Woke with nothing before it changes nothing.
+        // Woke with nothing before it: checks as before, and (third
+        // review) the ring locked - the sleep's SUSPENDING was not heard.
         let mut fresh = RingLock::new(true);
-        assert_eq!(fresh.on(RingEvent::Woke), RingAction::Nothing);
+        assert_eq!(fresh.on(RingEvent::Woke), RingAction::Lock);
         assert!(fresh.may_check());
     }
 
@@ -1134,5 +1149,34 @@ mod tests {
         assert!(lock_again(LOCK_TRIES - 1, true));
         assert!(!lock_again(LOCK_TRIES, true));
         assert!(!lock_again(1, false), "refused, or keyd gone: not again");
+    }
+
+    /// keyd-lock-1's third review: a WOKE with no SUSPENDING before it
+    /// for that sleep (the SUSPENDING lost, or the watch taken again
+    /// meanwhile) locks the ring - the machine slept, and nothing locked
+    /// it before. A WOKE after a SUSPENDING locks nothing more.
+    #[test]
+    fn a_wake_with_no_suspend_before_it_locks_the_ring() {
+        let mut ring = RingLock::new(true);
+        assert_eq!(ring.on(RingEvent::Woke), RingAction::Lock, "slept with nothing locking the ring first");
+        ring.done(RingAction::Lock, true);
+        assert!(ring.locked());
+        // The usual order: SUSPENDING locks, WOKE adds nothing.
+        let mut usual = RingLock::new(true);
+        assert_eq!(usual.on(RingEvent::Suspending), RingAction::Lock);
+        usual.done(RingAction::Lock, true);
+        assert_eq!(usual.on(RingEvent::Woke), RingAction::Nothing);
+        // The sleep's bound or a lost watch ended the wait for WOKE: the
+        // SUSPENDING was still seen, so its WOKE locks nothing more.
+        let mut bound = RingLock::new(true);
+        bound.on(RingEvent::Suspending);
+        bound.now(0);
+        bound.now(SLEEP_MOST_MS);
+        assert!(bound.may_check());
+        assert_eq!(bound.on(RingEvent::Woke), RingAction::Nothing);
+        // A second WOKE with no SUSPENDING between: locks again.
+        assert_eq!(bound.on(RingEvent::Woke), RingAction::Lock);
+        // No ring: nothing.
+        assert_eq!(RingLock::new(false).on(RingEvent::Woke), RingAction::Nothing);
     }
 }
