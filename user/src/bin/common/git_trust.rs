@@ -24,36 +24,99 @@ use alloc::vec::Vec;
 /// The file of certificates to trust in place of /etc/tls, if any -
 /// from `config`, what `git config --get-urlmatch http URL` printed
 /// ("http.KEY VALUE" a line, keys in lower case), and git's
-/// `environment` - or why the helper must not go on.
+/// `environment` - or why the helper must not go on. Whatever would
+/// change what is trusted and is not read here is refused, never
+/// passed over: an empty or valueless CA file (git would hand curl
+/// nothing; this would trust /etc/tls), a CA directory, a pinned key.
 pub fn ca_file(config: &str, environment: &[String]) -> Result<Option<String>, String> {
     let variable = |name: &str| environment.iter().find_map(|v| v.strip_prefix(name)?.strip_prefix('='));
     if variable("GIT_SSL_NO_VERIFY").is_some() {
         return Err(String::from(NOT_OFF_ENV));
     }
-    let mut file = None;
+    if variable("GIT_SSL_CAPATH").is_some() {
+        return Err(String::from("GIT_SSL_CAPATH is set: git on TheTaaJ does not take a directory of certificates (GIT_SSL_CAINFO names a file of them)"));
+    }
+    let mut file: Option<Option<&str>> = None;
     for line in config.lines() {
         // "KEY VALUE", or "KEY" alone for a key with no `=` (true).
         let (key, value) = match line.split_once(' ') {
             Some((key, value)) => (key, Some(value)),
             None => (line, None),
         };
-        match (key, value) {
-            // git's false (git-config(1), "boolean"): the empty string too.
-            ("http.sslverify", Some(value)) if matches!(value.trim().to_ascii_lowercase().as_str(), "false" | "no" | "off" | "0" | "") => {
-                return Err(String::from(NOT_OFF_CONFIG));
+        match key {
+            "http.sslverify" => match value.map_or(Some(true), git_bool) {
+                Some(true) => {}
+                Some(false) => return Err(String::from(NOT_OFF_CONFIG)),
+                None => return Err(String::from("http.sslVerify is not a boolean git takes: git on TheTaaJ always checks the server's certificate")),
+            },
+            "http.sslcainfo" => file = Some(value),
+            "http.sslcapath" => {
+                return Err(String::from("http.sslCAPath is set: git on TheTaaJ does not take a directory of certificates (http.sslCAInfo names a file of them)"));
             }
-            ("http.sslcainfo", value) => file = value.map(String::from),
+            "http.pinnedpubkey" => return Err(String::from("http.pinnedPubkey is set: not supported by git on TheTaaJ")),
             _ => {}
         }
     }
-    if let Some(given) = variable("GIT_SSL_CAINFO") {
-        file = Some(String::from(given));
+    let file = match variable("GIT_SSL_CAINFO") {
+        Some(given) => Some(given),
+        None => match file {
+            Some(Some(value)) => Some(value),
+            Some(None) => return Err(String::from("http.sslCAInfo has no value: it names the file of certificates to trust")),
+            None => None,
+        },
+    };
+    let Some(file) = file else { return Ok(None) };
+    if file.is_empty() {
+        return Err(String::from("http.sslCAInfo or GIT_SSL_CAINFO is empty: it names the file of certificates to trust"));
     }
-    // An empty one is none, as git's; `~/` is the home's (git's path type).
-    Ok(file.filter(|f| !f.is_empty()).map(|f| match (f.strip_prefix("~/"), variable("HOME")) {
+    // `~/` is the home's (git's path type).
+    Ok(Some(match (file.strip_prefix("~/"), variable("HOME")) {
         (Some(rest), Some(home)) => alloc::format!("{}/{rest}", home.trim_end_matches('/')),
-        _ => f,
+        _ => String::from(file),
     }))
+}
+
+/// A boolean as git reads one (config.c `git_parse_maybe_bool`): true,
+/// yes, on / false, no, off and the empty string, in any case; or an
+/// integer as strtoimax reads it in base 0 (a sign; 0x hex, a leading 0
+/// octal) with at most one of git's units after it (k, m, g), true when
+/// not zero. None for anything else, which git refuses.
+pub fn git_bool(value: &str) -> Option<bool> {
+    match value.to_ascii_lowercase().as_str() {
+        "true" | "yes" | "on" => return Some(true),
+        "false" | "no" | "off" | "" => return Some(false),
+        _ => {}
+    }
+    let text = value.trim_start_matches([' ', '\t', '\n', '\r', '\x0b', '\x0c']);
+    let text = text.strip_prefix(['+', '-']).unwrap_or(text);
+    let bytes = text.as_bytes();
+    let hex = bytes.len() > 2 && bytes[0] == b'0' && (bytes[1] | 0x20) == b'x' && bytes[2].is_ascii_hexdigit();
+    let (digits, radix) = if hex { (&text[2..], 16) } else if bytes.first() == Some(&b'0') { (text, 8) } else { (text, 10) };
+    let length = digits.bytes().take_while(|&b| (b as char).is_digit(radix)).count();
+    if length == 0 {
+        return None;
+    }
+    match &digits[length..] {
+        "" | "k" | "K" | "m" | "M" | "g" | "G" => Some(digits[..length].bytes().any(|b| b != b'0')),
+        _ => None,
+    }
+}
+
+/// The address to ask git's settings for (`git config --get-urlmatch`):
+/// `url` as git was given it, its user kept - `http.https://ann@host/.*`
+/// matches only with it - and its password, if any, never passed on.
+pub fn config_url(url: &str) -> String {
+    let Some(scheme_end) = url.find("://") else { return String::from(url) };
+    let start = scheme_end + 3;
+    let rest = &url[start..];
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let Some(at) = rest[..authority_end].rfind('@') else { return String::from(url) };
+    let user = rest[..at].split(':').next().unwrap_or("");
+    if user.is_empty() {
+        alloc::format!("{}{}", &url[..start], &rest[at + 1..])
+    } else {
+        alloc::format!("{}{user}@{}", &url[..start], &rest[at + 1..])
+    }
 }
 
 pub const NOT_OFF_CONFIG: &str = "http.sslVerify is false: git on TheTaaJ always checks the server's certificate, and does not turn that off (http.sslCAInfo names certificates to trust)";
@@ -201,15 +264,58 @@ mod tests {
         assert_eq!(ca_file("http.sslcainfo ~/ca.pem\n", &env(&["HOME=/home/ann/"])).unwrap().as_deref(), Some("/home/ann/ca.pem"));
         assert_eq!(ca_file("http.sslcainfo ~/ca.pem\n", &[]).unwrap().as_deref(), Some("~/ca.pem"));
         assert_eq!(ca_file("http.sslcainfo /a.pem\n", &env(&["GIT_SSL_CAINFO=/b.pem"])).unwrap().as_deref(), Some("/b.pem"));
-        assert_eq!(ca_file("http.sslcainfo \n", &[]).unwrap(), None);
         assert_eq!(ca_file("", &env(&["GIT_SSL_CAINFOX=/x", "XGIT_SSL_CAINFO=/y"])).unwrap(), None);
+        // The last value is git's.
+        assert_eq!(ca_file("http.sslcainfo /a.pem\nhttp.sslcainfo /b.pem\n", &[]).unwrap().as_deref(), Some("/b.pem"));
+    }
+
+    #[test]
+    fn what_is_not_read_is_refused() {
+        // Empty or valueless: never /etc/tls instead.
+        assert!(ca_file("http.sslcainfo \n", &[]).unwrap_err().contains("empty"));
+        assert!(ca_file("http.sslcainfo\n", &[]).unwrap_err().contains("no value"));
+        assert!(ca_file("", &env(&["GIT_SSL_CAINFO="])).unwrap_err().contains("empty"));
+        assert!(ca_file("http.sslcainfo /a.pem\n", &env(&["GIT_SSL_CAINFO="])).unwrap_err().contains("empty"));
+        // GIT_SSL_CAINFO over a valueless one, as git's.
+        assert_eq!(ca_file("http.sslcainfo\n", &env(&["GIT_SSL_CAINFO=/b.pem"])).unwrap().as_deref(), Some("/b.pem"));
+        assert!(ca_file("http.sslcapath /etc/ssl/certs\n", &[]).unwrap_err().contains("http.sslCAPath"));
+        assert!(ca_file("http.sslcapath\n", &[]).unwrap_err().contains("http.sslCAPath"));
+        assert!(ca_file("", &env(&["GIT_SSL_CAPATH=/d"])).unwrap_err().contains("GIT_SSL_CAPATH"));
+        assert!(ca_file("", &env(&["GIT_SSL_CAPATH="])).unwrap_err().contains("GIT_SSL_CAPATH"));
+        assert!(ca_file("http.pinnedpubkey sha256//AAAA\n", &[]).unwrap_err().contains("not supported"));
+        assert!(ca_file("", &env(&["GIT_SSL_CAPATHX=/d"])).is_ok());
+    }
+
+    #[test]
+    fn booleans_as_git_reads_them() {
+        for off in ["false", "no", "off", "", "FALSE", "Off", "0", "00", "+0", "-0", "0k", "0K", "0m", "0G", "0x0", "0X00", " 0", "000g"] {
+            assert_eq!(git_bool(off), Some(false), "{off:?}");
+        }
+        for on in ["true", "YES", "on", "1", "-1", "+2", "1k", "0x10", "010", "7g", "0x1M", " 5"] {
+            assert_eq!(git_bool(on), Some(true), "{on:?}");
+        }
+        for bad in ["maybe", "0x", "08", "0kk", "k", "+", "0 ", "1.0", "0b0", "1t", "0xg", "- 0"] {
+            assert_eq!(git_bool(bad), None, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn the_address_asked_for_keeps_its_user_only() {
+        assert_eq!(config_url("https://host/r.git"), "https://host/r.git");
+        assert_eq!(config_url("https://ann@host:8443/r.git"), "https://ann@host:8443/r.git");
+        assert_eq!(config_url("https://ann:se%40cret@host/r.git"), "https://ann@host/r.git");
+        assert_eq!(config_url("https://:pw@host/r.git"), "https://host/r.git");
+        assert_eq!(config_url("https://a%40b:pw@host/x@y"), "https://a%40b@host/x@y");
+        assert_eq!(config_url("https://host/x@y"), "https://host/x@y");
+        assert_eq!(config_url("not a url"), "not a url");
     }
 
     #[test]
     fn checking_is_never_turned_off() {
-        for off in ["false", "no", "off", "0", "FALSE", "Off"] {
+        for off in ["false", "no", "off", "0", "FALSE", "Off", "00", "+0", "0k", "0x0"] {
             assert_eq!(ca_file(&alloc::format!("http.sslverify {off}\n"), &[]).unwrap_err(), NOT_OFF_CONFIG, "{off}");
         }
+        assert!(ca_file("http.sslverify maybe\n", &[]).unwrap_err().contains("not a boolean"));
         assert_eq!(ca_file("http.sslcainfo /a.pem\nhttp.sslverify false\n", &[]).unwrap_err(), NOT_OFF_CONFIG);
         assert_eq!(ca_file("http.sslverify \n", &[]).unwrap_err(), NOT_OFF_CONFIG);
         for on in ["true", "yes", "on", "1"] {

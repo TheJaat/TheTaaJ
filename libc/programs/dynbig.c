@@ -19,10 +19,16 @@
  *                     15 read ahead with each page the others read, so
  *                     each is asked of packages after the upgrade, from
  *                     the first version's package it holds
+ *   dynbig late LIB    reads every 37th page, then loads LIB later
+ *                     (dlopen; liblatedep.so in dynpaged-test, k261-rest-1)
+ *                     and calls its dep_add: imaged links it against this
+ *                     program's image, which holds libbig.so's file pages
+ *                     and cannot be mapped - it reads it - then the marker
  *
  * Then "dynbig: marker N, R of its P table pages read, W words wrong, in
  * T us" (N "not read" for `time`; T the reading's time, the wait left
  * out), exit 0 if no word was wrong and the marker was 1 or 2, else 1. */
+#include <dlfcn.h>
 #include <stdio.h>
 #include <string.h>
 #include <time.h>
@@ -69,13 +75,27 @@ int main(int argc, char **argv)
         unsigned long later = pages / 2 + (STRIDE + STRIDE / 2 - pages / 2 % STRIDE) % STRIDE;
         wrong += big_check(later, pages, STRIDE, &read);
         took += now_us() - started;
+    } else if (argc == 3 && strcmp(argv[1], "late") == 0) {
+        wrong += big_check(0, pages, STRIDE, &read);
+        void *library = dlopen(argv[2], RTLD_NOW);
+        if (library == NULL) {
+            printf("dynbig: dlopen(\"%s\") failed: %s\n", argv[2], dlerror());
+            return 1;
+        }
+        int (*add)(int) = (int (*)(int))dlsym(library, "dep_add");
+        int sum = add == NULL ? -1 : add(41);
+        printf("dynbig: %s loaded later: dep_add(41) = %d\n", argv[2], sum);
+        if (sum != 42)
+            return 1;
+        marker = big_marker();
+        took = now_us() - started;
     } else if (argc == 1 || (argc == 2 && strcmp(argv[1], "time") == 0)) {
         wrong += big_check(0, pages, STRIDE, &read);
         if (argc == 1)
             marker = big_marker();
         took = now_us() - started;
     } else {
-        fprintf(stderr, "usage: dynbig [time | wait FILE]\n");
+        fprintf(stderr, "usage: dynbig [time | wait FILE | late LIBRARY]\n");
         return 2;
     }
     char said[16];

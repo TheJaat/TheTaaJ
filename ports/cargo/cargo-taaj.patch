@@ -169,16 +169,58 @@
          use libc::___errno as errno_location;
 --- a/patched/git2-curl-0.22.0/Cargo.toml
 +++ b/patched/git2-curl-0.22.0/Cargo.toml
-@@ -50,6 +50,9 @@
+@@ -50,6 +50,15 @@
  
  [dependencies.curl]
  version = "0.4.33"
 +# TheTaaJ (ports/cargo, k261-rest-1): not curl's default `ssl` (OpenSSL):
 +# cargo's own curl says which TLS (TheTaaJ's there, OpenSSL elsewhere).
 +default-features = false
++
++[dependencies.curl-sys]
++version = "0.4.90"
++# TheTaaJ (ports/cargo, k261-rest-1): curl's options the curl crate has
++# no method for (CURLOPT_REDIR_PROTOCOLS_STR); its TLS as `curl` above.
++default-features = false
  
  [dependencies.git2]
  version = "0.21"
+--- a/patched/git2-curl-0.22.0/src/lib.rs
++++ b/patched/git2-curl-0.22.0/src/lib.rs
+@@ -150,6 +150,17 @@
+         h.url(&url)?;
+         h.useragent(&agent)?;
+         h.follow_location(true)?;
++        // TheTaaJ (ports/cargo, k261-rest-1): a redirect from https only
++        // to https, as libgit2's own transport (never to clear text);
++        // from http to either. Said on every request: the handle is
++        // cargo's, shared by every repository it fetches.
++        let secure = parsed.scheme() == "https";
++        let protocols: &[u8] = if secure { b"https\0" } else { b"http,https\0" };
++        // CURLOPT_REDIR_PROTOCOLS_STR (curl 7.85): a string option, 319.
++        let set = unsafe { curl_sys::curl_easy_setopt(h.raw(), curl_sys::CURLOPTTYPE_OBJECTPOINT + 319, protocols.as_ptr()) };
++        if set != curl_sys::CURLE_OK {
++            return Err(self.err("curl cannot keep redirects to https"));
++        }
+         match self.method {
+             "GET" => h.get(true)?,
+             "PUT" => h.put(true)?,
+@@ -210,6 +221,15 @@
+             h.perform()?;
+         }
+ 
++        // TheTaaJ (k261-rest-1): what came from anywhere but https, for an
++        // https request, is not used - whatever curl followed.
++        if secure {
++            match h.effective_url() {
++                Ok(Some(effective)) if effective.get(..8).map_or(false, |s| s.eq_ignore_ascii_case("https://")) => {}
++                _ => return Err(self.err("redirected off https: refused")),
++            }
++        }
++
+         let code = h.response_code()?;
+         if code != 200 {
+             return Err(self.err(
 --- a/patched/gix-index-0.53.0/Cargo.toml
 +++ b/patched/gix-index-0.53.0/Cargo.toml
 @@ -134,7 +134,7 @@
@@ -885,7 +927,7 @@
  dependencies = [
   "cfg-if",
   "libc",
-@@ -1457,8 +1449,6 @@
+@@ -1457,10 +1449,9 @@
  [[package]]
  name = "git2-curl"
  version = "0.22.0"
@@ -893,8 +935,11 @@
 -checksum = "1f1f6fe01327a2f7a1d6ee519c14651f79530aa4d64e870f4cf672efe697bea5"
  dependencies = [
   "curl",
++ "curl-sys",
   "git2",
-@@ -1842,8 +1832,6 @@
+  "log",
+  "url",
+@@ -1842,8 +1833,6 @@
  [[package]]
  name = "gix-index"
  version = "0.53.0"
@@ -903,7 +948,7 @@
  dependencies = [
   "bitflags 2.13.0",
   "bstr",
-@@ -1995,8 +1983,6 @@
+@@ -1995,8 +1984,6 @@
  [[package]]
  name = "gix-prompt"
  version = "0.15.1"
@@ -912,7 +957,7 @@
  dependencies = [
   "gix-command",
   "gix-config-value",
-@@ -2826,8 +2812,6 @@
+@@ -2826,8 +2813,6 @@
  [[package]]
  name = "jobserver"
  version = "0.1.34"
@@ -921,7 +966,7 @@
  dependencies = [
   "getrandom 0.3.4",
   "libc",
-@@ -2867,9 +2851,7 @@
+@@ -2867,9 +2852,7 @@
  
  [[package]]
  name = "libc"
@@ -932,7 +977,7 @@
  
  [[package]]
  name = "libgit2-sys"
-@@ -4382,8 +4364,6 @@
+@@ -4382,8 +4365,6 @@
  [[package]]
  name = "socket2"
  version = "0.6.4"
@@ -941,7 +986,7 @@
  dependencies = [
   "libc",
   "windows-sys 0.61.2",
-@@ -4504,14 +4484,12 @@
+@@ -4504,14 +4485,12 @@
  [[package]]
  name = "tempfile"
  version = "3.27.0"

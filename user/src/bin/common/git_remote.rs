@@ -74,6 +74,8 @@ pub fn main() -> i64 {
     // A login in the address is taken out before it is read: the URL
     // reader refuses `user@host` (a way to make a link look like
     // another site's, in a browser), and it is never sent as part of one.
+    // git's settings are looked up with the user (never the password).
+    let config_url = crate::git_trust::config_url(url);
     let (url, user, password) = split_login(url);
     let Some(url) = Url::parse(&url) else {
         eprintln!("git-remote-http: {url}: not an http:// or https:// address it can use");
@@ -84,7 +86,7 @@ pub fn main() -> i64 {
         return 128;
     };
     let environment = line.environment;
-    let network = match trusted(&files, &environment, &url) {
+    let network = match trusted(&files, &environment, &config_url) {
         Ok(network) => network,
         Err(why) => {
             eprintln!("fatal: {url}: {why}");
@@ -206,10 +208,12 @@ struct Login {
 /// (git_trust.rs): /etc/tls, or the file http.sslCAInfo or
 /// GIT_SSL_CAINFO names - read whole, or the helper stops; and never
 /// with checking turned off.
-fn trusted(files: &taaj::files::Files, environment: &[String], url: &Url) -> Result<Network, String> {
+fn trusted(files: &taaj::files::Files, environment: &[String], url: &str) -> Result<Network, String> {
     let mut network = Network::new(files);
     // http.* for this address, as git's http.c reads them (exit 1: none).
-    let (code, config) = git(environment, &["config", "--get-urlmatch", "http", &format!("{url}")], "", CONFIG_MAX)?;
+    // Its errors not read with them: a warning on standard error is not
+    // a setting.
+    let (code, config) = git(environment, &["config", "--get-urlmatch", "http", url], "", CONFIG_MAX, false)?;
     if code != 0 && code != 1 {
         return Err(format!("git config --get-urlmatch ended with {code}: {}", config.trim()));
     }
@@ -232,9 +236,9 @@ fn trusted(files: &taaj::files::Files, environment: &[String], url: &Url) -> Res
 const CONFIG_MAX: usize = 64 << 10;
 
 /// `git ARGUMENTS`, started with git's `environment` and given `input`
-/// on its standard input: how it ended, and what it wrote (its errors
-/// with its output, the first `max` bytes).
-fn git(environment: &[String], arguments: &[&str], input: &str, max: usize) -> Result<(i64, String), String> {
+/// on its standard input: how it ended, and what it wrote (the first
+/// `max` bytes) - its errors with its output if `errors`, else not read.
+fn git(environment: &[String], arguments: &[&str], input: &str, max: usize, errors: bool) -> Result<(i64, String), String> {
     let (ours_in, theirs_in) = taaj::channel_create().map_err(|_| "no channel")?;
     let (theirs_out, ours_out) = match taaj::channel_create() {
         Ok(pair) => pair,
@@ -246,7 +250,7 @@ fn git(environment: &[String], arguments: &[&str], input: &str, max: usize) -> R
     };
     // Its errors come back with its output: said with ours if it fails.
     let rights = abi::rights::SEND | abi::rights::DUPLICATE | abi::rights::TRANSFER;
-    let error = taaj::duplicate(theirs_out, rights).ok();
+    let error = if errors { taaj::duplicate(theirs_out, rights).ok() } else { None };
     let given = taaj::start::Given { input: Some(theirs_in), output: Some(theirs_out), error, no_log: true, services: true, ..Default::default() };
     // git's, but never a prompt on the terminal: its input here is
     // this program's channel, not a keyboard. (libc's getpass reads
@@ -343,7 +347,7 @@ impl Remote {
     /// `git credential OPERATION`, given `input`: what it wrote, if it
     /// ended well.
     fn credential(&self, operation: &str, input: &str) -> Result<String, String> {
-        let (code, said) = git(&self.environment, &["credential", operation], input, SHOWN_MAX)?;
+        let (code, said) = git(&self.environment, &["credential", operation], input, SHOWN_MAX, true)?;
         if code != 0 {
             let last = said.lines().rev().find(|line| !line.trim().is_empty()).unwrap_or("").trim();
             return Err(if last.is_empty() { format!("git credential {operation} ended with {code}") } else { format!("git credential {operation} ended with {code}: {last}") });

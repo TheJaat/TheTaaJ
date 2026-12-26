@@ -1,6 +1,6 @@
 # k261-rest-1 (K261): proc-macros on AArch64, and git over HTTPS - git's own helper checked and told http.sslCAInfo, cargo's git dependencies through curl
 
-*Journal entry · TheJat-WSL, 2026-12-26. On `stack-night-2` (TheTaaJ 9171fd579, TheKernel 08de3a2d); TheKernel k261-rest-1 bc12e1c7. K261's row (`docs/items/era-25.md`) ends "Left: proc-macros on AArch64, git over HTTPS". Two parts. Files: `tools/build-rustc-dynamic.sh`, the `Makefile`, TheKernel's `kernel64/scripts/procmacro-test.sh` (proc-macros on AArch64); `user/src/bin/common/git_trust.rs` (new), `connect.rs`, `git_remote.rs`, `user/src/bin/git-remote-http.rs`, `git-remote-https.rs`, TheKernel's `kernel64/scripts/git-http-test.sh` and `git-http-host.py`; `ports/cargo/cargo-taaj.patch`, `ports/cargo/UPSTREAM`, `tools/build-cargo.sh`, `tools/cargo-https-test.sh`, `tools/cargo-https-host.py` (git over HTTPS); K261's row.*
+*Journal entry · TheJat-WSL, 2026-12-26. On `stack-night-2` (TheTaaJ 9171fd579, TheKernel 08de3a2d); TheKernel k261-rest-1 bc12e1c7, then c59fb290 after the review. K261's row (`docs/items/era-25.md`) ends "Left: proc-macros on AArch64, git over HTTPS". Two parts. Files: `tools/build-rustc-dynamic.sh`, the `Makefile`, TheKernel's `kernel64/scripts/procmacro-test.sh` (proc-macros on AArch64); `user/src/bin/common/git_trust.rs` (new), `connect.rs`, `git_remote.rs`, `user/src/bin/git-remote-http.rs`, `git-remote-https.rs`, TheKernel's `kernel64/scripts/git-http-test.sh` and `git-http-host.py`; `ports/cargo/cargo-taaj.patch`, `ports/cargo/UPSTREAM`, `tools/build-cargo.sh`, `tools/cargo-https-test.sh`, `tools/cargo-https-host.py` (git over HTTPS); K261's row.*
 
 ## What was there (searched first)
 
@@ -72,13 +72,29 @@
 
 1. **Every proc-macro load into rustc was refused on stack-night-2** ("[imaged] refused loading the unsigned libhello_derive.so later: an image that could not be read").
    - *Cause:* j29-paged-2 composes a program past PAGED_MIN (4 MiB) from its own file, which makes its image a mixed object. A mixed object cannot be mapped (MEMORY_MAP refuses it, as j29-paged-2's journal says), but a library loaded later is linked by mapping the running program's images (`images_of`). rustc (161 MB) is such a program. Every dlopen into a big linked program failed the same way. procmacro64-test was not in j29-paged-2's boots.
-   - *Fix:* imaged reads and composes a big program whole again, as before j29-paged-2 (`PAGE_BIG_PROGRAMS`, with a comment on why). Big libraries stay paged, and the test is dynpaged's. Making link_late read a mixed image (PROCESS_IMAGE reads it; MEMORY_READ in 128 KiB pieces) is left for j29's owner (Not done).
+   - *Fix:* imaged reads and composes a big program whole again, as before j29-paged-2 (`PAGE_BIG_PROGRAMS`, with a comment on why). This was not the whole fix: see Bugs 6, from the review.
    - *Proof:* procmacro64-test failed on the branch as it was, then passed. The AArch64 boots pass. dynpaged64-test passed.
 2. **`http.sslVerify` with an empty value** is false in git (`git_config_bool("")`), and a key with no value is true. The first parse took both as "set". It now keeps None and Some("") apart.
    - *Proof:* `checking_is_never_turned_off` (it failed first); mutants M3 and M4.
 3. **githttp64-test: `rm` was not on the disk** ("unknown command: rm" in /g/pemca). bin/rm is now taken from HELPERS.
 4. **libgit2 sends Host without the port** for the default-less https URL it was given, so the server line is `git.taaj.test 200`. The checks take `(:PORT)?`.
 5. **The output of `git config` was cut at 2 KiB**, the limit `git credential` uses. A cut line could be the sslCAInfo that narrows trust, so the helper would have trusted /etc/tls instead. It now reads up to 64 KiB and refuses anything longer (found by the review).
+
+Found by the independent review of the first commit (74db687c9), fixed in a second:
+
+6. **A program linked with a big library still could not load anything later.** imaged still composed a mixed image for a program linked with a signed library over 4 MiB (`composed`), and `images_of` maps every image of the asker.
+   - *Evidence:* dynpaged-test's new step `dynbig late liblatedep.so`, with the kernel's half taken out (mutant K1): "[imaged] refused loading liblatedep.so later: an image that could not be read".
+   - *Fix:* the preferred one, not turning paging off. MEMORY_READ (TheKernel ipc.rs) now reads a mixed object, the one kind that cannot be mapped. It goes page by page through `read_paged`: a file page is asked of its pager and waited for with no lock held, and a plain page is copied from its frame, into a kernel page and then to the caller. It needs READ and is bounded as plain memory's reads are. imaged's `images_of` maps an image as before. If that fails, it reads the image whole (`read_image`, at most 256 MiB, in MEMORY_COPY_MAX pieces) into its own memory, and `Held::read` parses the copy as it parsed the mapping. Big programs stay unpaged (`PAGE_BIG_PROGRAMS`): for rustc that copy would be 135 MB per proc-macro.
+   - *A second dlopen after a big late library* is not this case. A late image is linked into imaged's own bytes and sealed (`load_late`: `sealed(&image.bytes)`), so it is plain memory and maps as before. Only images composed ahead of time can be mixed.
+   - *Proof:* dynpaged64-test with `== late ==` passed; mutant K1 caught.
+7. **cargo followed a redirect from https to http.** git2-curl turns `follow_location` on and takes the new base from the effective URL, so a 301 to http:// was followed in clear text: the host's cargo does this today (see the host run below).
+   - *Fix:* the patched git2-curl sets CURLOPT_REDIR_PROTOCOLS_STR on every request through curl-sys: "https" for an https base, "http,https" otherwise, since the handle is shared. After the transfer, a response to an https request whose effective URL is not https is refused before anything in it is used. git2-curl now depends on curl-sys, also without default features, and the Cargo.lock entry says so.
+   - *Proof:* cargo-https-test's new /gitredir/ answers 301 to a second, clear-text server of the same repository, which logs "PLAIN ..." lines. On TheTaaJ cargo now fails with `Protocol "http" is disabled (in redirect)`, and no PLAIN request is made. On the host, the host's cargo follows the redirect, which the test checks for, showing it can see one followed. Mutant C2 (the protocols always "http,https") was caught: PLAIN requests appeared, and cargo then stopped on the second check ("redirected off https: refused").
+8. **git's settings were asked for without the address's user**, so `http.https://ann@host/.sslCAInfo` never matched. The helper now asks with the user and never the password (`git_trust::config_url`).
+   - *Proof:* githttp64-test's /g/userca; boot mutant G2 (the user dropped) caught; host test `the_address_asked_for_keeps_its_user_only`.
+9. **What the helper does not read was passed over and fell back to /etc/tls:** an empty GIT_SSL_CAINFO, an `http.sslCAInfo` with no value or an empty one, `http.sslCAPath`, GIT_SSL_CAPATH, `http.pinnedPubkey`. Each is now refused and said; the pinned key as "not supported". *Proof:* `what_is_not_read_is_refused`.
+10. **`http.sslVerify` was read with only git's words**, so `00`, `+0`, `0k` and `0x0`, all false to git (`git_parse_maybe_bool`: strtoimax in base 0 and a k/m/g unit), passed as true. `git_bool` now reads it as git does. A value git refuses is refused here too. *Proof:* `booleans_as_git_reads_them`.
+11. **`git config`'s standard error came back with its output**, so a warning line could be read as a setting. For the config call it is no longer given an error channel; `git credential`'s errors are still read, for its message.
 
 ## How I checked it
 
@@ -109,8 +125,9 @@
 
 ## Not done
 
-- **git built with curl** (the brief's "remote-https uses the same TLS"): not done, because TheTaaJ's own helper already serves https:// for git over the same `tls` crate (What was there). `http.sslCAInfo` and the refusal of `http.sslVerify` false are what it lacked. Other `http.ssl*` settings (sslCert/sslKey client certificates, sslCAPath, pinnedPubkey) are not read. The helper does no client certificates at all.
-- **A big linked program paged from its own file** is off (Bugs 1). To turn it back on, link_late must read a mixed image without mapping it (PROCESS_IMAGE or MEMORY_READ). That belongs to j29's lane.
+- **git built with curl** (the brief's "remote-https uses the same TLS"): not done, because TheTaaJ's own helper already serves https:// for git over the same `tls` crate (What was there). `http.sslCAInfo` and the refusal of `http.sslVerify` false are what it lacked. sslCAPath, GIT_SSL_CAPATH and pinnedPubkey are refused (Bugs 9). The client-certificate settings (sslCert, sslKey) are not read: the helper does no client certificates at all.
+- **A big linked program paged from its own file** is off (Bugs 1). A late load into one would now work (Bugs 6), but by reading the whole image each time. To turn paging back on, link_late would have to read only the pages it needs (headers, the objects' table, the dynamic sections and symbols), or imaged would have to keep a readable copy of those. That belongs to j29's lane.
+- **A late load into a program linked with a big library reads that image whole** (Bugs 6): its file pages are asked of packages once more, and copied into imaged's memory for the link (up to 256 MiB, `READ_IMAGE_MAX`). Any dynamic program can make imaged do this for each dlopen. No kernel host test was added for the mixed MEMORY_READ; dynpaged-test's late step boots it on both CPUs.
 - **The AArch64 dynamic rustc is built by hand** (`make rustc-dynamic-aarch64`, about 40 minutes and 5.3 GB of build-dyn after x86_64's stage 1). Neither CPU's is in a package; the tests copy it onto their disk.
 - **`[hold] node.N could not be kept: init's queue is full`** appeared some 30 times in aarch64-cargo-procmacro-test, while init hashed rustc's 161 MB for build-code under TCG. The test passed. fs's node holds were dropped, and said; a restart of fs would lose them. This was already the case: hold.rs's message comes from the full test of 2026-12-16. Not changed here.
 - cargo's git transport needs `needs_custom_http_transport` no longer. The upstream function is untouched.
@@ -130,11 +147,28 @@ tested on TheJat-WSL, 2026-12-26 (x86_64 with KVM; AArch64 under TCG), one boot 
 - `make procmacro64-test` failed (Bugs 1), then passed (boot mutant I1).
 - `make cargo-procmacro64-test` (lane-b's x86_64 dynamic rustc, read-only), `make dynpaged64-test` (big libraries still paged), `make quickboot64-test` (1.264 s) - passed; `make libc-test` passed after the last imaged.rs edit.
 - After the review: githttp64-test's /g/pemca check made strict (below), then `make githttp64-test` passed again, and a script mutant (pemca given other.pem) was caught.
+- After the independent review, second commit:
+  - Host: `make git-trust-host-test`, 10 passed. 14 more hand mutants (R1-R14: each refusal passed over, the env not taking precedence over the config, integer zero, units, hex, sign, octal, a bad boolean, the password kept, the user dropped), each applied alone and restored: all caught. `sh tools/cargo-https-test.sh host` passed, and showed the host's cargo following https to http.
+  - Boots:
+    - `make dynpaged64-test` passed, with the late step;
+    - `make githttp64-test` passed, with /g/userca;
+    - `make cargo64-https-test` passed, with /gitredir/;
+    - `make aarch64-dynpaged-test` passed: the late step took 242 ms under TCG;
+    - `make aarch64-cargo-https-test`, `make procmacro64-test`, `make cargo-procmacro64-test` and `make quickboot64-test` passed;
+    - `make libc-test` passed.
+  - Boot mutants, each restored and rebuilt: K1 (the kernel's mixed read off) failed dynpaged64-test; G2 (the user dropped) failed githttp64-test; C2 (redirect protocols left open) failed cargo64-https-test. All caught.
+  - The effective-URL check alone is a second layer: with the protocols open (C2) it was the one that stopped cargo, so it is shown working, but with the protocols set it never fires.
 - Reviewed: the whole diff of both repos before each commit, as a reviewer would. Checked:
   - error paths: every failure in `trusted` stops the helper before any connection, and nothing falls back to /etc/tls once a file is named; `trust_only` changes nothing when it refuses;
   - bounds: `git config` output read to 64 KiB, then refused; the credential read keeps its 2 KiB; `piece[1..n.min(1 + max - said.len())]` stays within `n` and `max`;
   - handles: `git()` closes both of its channels and the process on every path, as `credential` did;
   - capability rules: build-code is untouched (init's rule is shared by both CPUs, and nothing AArch64-only was added); cargo's libgit2 HTTPS uses only cargo's curl handle;
   - no debug output left; the patch applies with no offset or fuzz.
+
+  Reviewed again for the second commit, as a reviewer would:
+  - the kernel's mixed read: it takes no lock across `read_paged` (the handle table's guard is dropped when the `let` ends), its bounds and READ are as for plain memory, it uses a kernel page buffer, and the caller's buffer is checked first;
+  - imaged's copy: bounded at 256 MiB, reserved with `try_reserve_exact`, the handle closed on every early return, no unmap of a copy;
+  - git2-curl: the option is set on every request, so a shared handle never carries one repository's setting to the next, and the effective-URL check comes before anything in the response is used;
+  - the new refusals: each is said, none falls back to /etc/tls.
 
   Found by the review: the `git config` output was cut at 2 KiB (Bugs 5). /g/pemca's check was an `echo` that would have printed even if the clone failed; it now checks the clone's own commit (`pemca:SUBJECT`), and the script mutant shows it. The AArch64 comments called the disk "in memory"; they now say virtio-mmio. In imaged.rs the constant was among the `use` lines; it now comes after them.
