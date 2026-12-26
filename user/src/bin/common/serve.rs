@@ -828,7 +828,7 @@ fn fill_pages(store: &mut impl Store, pager: &mut Pager, buffer: &mut Vec<u8>, o
 ///
 /// The kernel's side of a shared object, as `fileserver::shared` asks for
 /// it: MEMORY_SUPPLY - an answer, a loss, SUPPLY_WRITE,
-/// SUPPLY_TAKE_DIRTY and SUPPLY_EVICT - through the pager's handle
+/// SUPPLY_TAKE_DIRTY, SUPPLY_EVICT and SUPPLY_GROW - through the pager's handle
 /// (WRITE and PAGER).
 struct KernelCalls;
 
@@ -856,6 +856,9 @@ impl fileserver::shared::Kernel for KernelCalls {
     fn lose_page(&mut self, object: u64, offset: u64) -> bool {
         !matches!(taaj::memory_lose(object, offset), Err(Error::PeerClosed))
     }
+    fn grow(&mut self, object: u64, size: u64) -> bool {
+        taaj::memory_grow(object, size).is_ok()
+    }
     fn drop_clean(&mut self, object: u64, offset: u64) -> fileserver::shared::Evict {
         match taaj::memory_evict(object, offset) {
             Ok(true) => fileserver::shared::Evict::Evicted,
@@ -873,7 +876,7 @@ const SETTLE_TRIES: u32 = 10_000;
 
 /// The shared objects' paths from their holders' nodes, as they are now
 /// (`Shared::follow`): a rename moved them, a removal or a rename over
-/// set them aside, a file gone detached its objects.
+/// set them aside, a file gone detached its object.
 fn shared_follow(nodes: &Nodes, shared: &mut fileserver::shared::Shared) {
     shared.follow(shared_locate(nodes));
 }
@@ -908,8 +911,19 @@ fn map_shared(
     let Some(end) = target.key.offset.checked_add(target.key.length).and_then(|end| end.checked_next_multiple_of(page)) else {
         return refused(reply, Status::BadRequest);
     };
-    let (index, made) = match shared.find(store, path, end) {
-        Some(index) => (index, false),
+    let (index, made) = match shared.find(store, path) {
+        // The file's one object (the third review): every mapping of the
+        // file shares it, so each page has one copy. A longer mapping
+        // makes it longer first; the mappings made before keep theirs.
+        Some(index) => {
+            if end > protocol::PAGED_MAX {
+                return refused(reply, Status::TooBig);
+            }
+            if !shared.lengthen(&mut KernelCalls, index, end / page) {
+                return refused(reply, Status::Busy);
+            }
+            (index, false)
+        }
         None => {
             let Some(whole) = target.key.size.checked_next_multiple_of(page) else { return refused(reply, Status::TooBig) };
             let size = whole.max(end);
@@ -1056,22 +1070,20 @@ fn shared_message(name: &str, store: &mut impl Store, nodes: &Nodes, shared: &mu
     true
 }
 
-/// The dirty pages of shared files `ids` (every object of one file)
-/// written to the file (`Shared::write_back`), asked again each time a
-/// STORE must be read first: that object's channel read in between,
-/// after a moment for an eviction under way to end.
-fn shared_write_back(name: &str, store: &mut impl Store, nodes: &Nodes, shared: &mut fileserver::shared::Shared, ids: &[u64]) {
+/// The dirty pages of shared file `id` written to the file
+/// (`Shared::write_back`), asked again each time a STORE must be read
+/// first: its channel read in between, after a moment for an eviction
+/// under way to end.
+fn shared_write_back(name: &str, store: &mut impl Store, nodes: &Nodes, shared: &mut fileserver::shared::Shared, id: u64) {
     for _ in 0..SETTLE_TRIES {
-        let group: Vec<usize> = ids.iter().filter_map(|&id| shared.index_of(id)).collect();
-        if group.is_empty() {
-            return;
-        }
-        match shared.write_back(store, &mut KernelCalls, &group) {
+        let Some(index) = shared.index_of(id) else { return };
+        match shared.write_back(store, &mut KernelCalls, index) {
             Ok(()) => return,
-            Err(pending) => {
-                let id = shared.files[pending.index].id;
+            Err(_) => {
                 taaj::yield_now();
-                shared_message(name, store, nodes, shared, id);
+                if !shared_message(name, store, nodes, shared, id) {
+                    return;
+                }
             }
         }
     }
@@ -1080,10 +1092,9 @@ fn shared_write_back(name: &str, store: &mut impl Store, nodes: &Nodes, shared: 
 
 /// `length` bytes at `offset` of shared file `id`, as the file has them
 /// now, put into its pages there (`Shared::written`), as
-/// `shared_write_back` goes about its pages. Given up on a page that
-/// never settles, the rest is put in before that object's next
-/// write-back takes any page (`Shared::defer`), so its old bytes there
-/// never reach the file.
+/// `shared_write_back` goes about its pages. A page that never settles
+/// (a kernel that lost an eviction) is left guarded: its old bytes there
+/// never reach the file, though its mappings show them until it goes.
 fn shared_written(name: &str, store: &mut impl Store, nodes: &Nodes, shared: &mut fileserver::shared::Shared, id: u64, offset: u64, length: u64) {
     let mut from = 0;
     for _ in 0..SETTLE_TRIES {
@@ -1099,14 +1110,12 @@ fn shared_written(name: &str, store: &mut impl Store, nodes: &Nodes, shared: &mu
             }
         }
     }
-    let start = offset.max(from * taaj::page_size());
-    shared.defer(id, start, (offset + length).saturating_sub(start));
-    println!("[{name}] a shared file's page {from} never settled: a write put in its mapping later");
+    println!("[{name}] a shared file's page {from} never settled: a write not put in its mapping");
 }
 
-/// The ids of every object of the file at `path`.
-fn shared_ids(store: &mut impl Store, shared: &fileserver::shared::Shared, path: &str) -> Vec<u64> {
-    shared.of_file(store, path).iter().map(|&index| shared.files[index].id).collect()
+/// The id of the object of the file at `path`, if it is mapped shared.
+fn shared_id(store: &mut impl Store, shared: &fileserver::shared::Shared, path: &str) -> Option<u64> {
+    shared.of_file(store, path).map(|index| shared.files[index].id)
 }
 
 /// Open file `key` closed (its number in the port's keys): each file
@@ -1118,10 +1127,7 @@ fn shared_released(name: &str, store: &mut impl Store, nodes: &Nodes, shared: &m
     let free = shared.released(key);
     let ids: Vec<u64> = free.iter().map(|&index| shared.files[index].id).collect();
     for id in ids {
-        let Some(index) = shared.index_of(id) else { continue };
-        let path = shared.files[index].path.clone();
-        let group = shared_ids(store, shared, &path);
-        shared_write_back(name, store, nodes, shared, &group);
+        shared_write_back(name, store, nodes, shared, id);
         let Some(index) = shared.index_of(id) else { continue };
         if let Some(status) = shared.files[index].error {
             println!("[{name}] /{}: pages of a shared mapping not written at its last close: {status:?}", shared.files[index].path);
@@ -1137,9 +1143,9 @@ fn shared_released(name: &str, store: &mut impl Store, nodes: &Nodes, shared: &m
 /// is served so that what it changes is put into the mappings after.
 struct SharedTouch {
     path: String,
-    /// The file's objects when the request came: those its changes go
+    /// The file's object when the request came: what its changes go
     /// into, whatever name the file has after it.
-    ids: Vec<u64>,
+    id: u64,
     op: u8,
     number: u64,
     /// A WRITE's or WRITE_FROM's length (`write_length`).
@@ -1149,7 +1155,7 @@ struct SharedTouch {
 }
 
 /// Before a request is served: if it names a file mapped shared, the
-/// dirty pages of every object of that file written to it - the request
+/// dirty pages of its object written to it - the request
 /// reads what the mappings wrote - and the request noted (`SharedTouch`).
 /// An fsync's STAT (`protocol::STAT_SYNC`) is refused, unserved, with a
 /// write-back error noted since the last one (the second).
@@ -1160,22 +1166,17 @@ fn shared_before(name: &str, store: &mut impl Store, nodes: &Nodes, shared: &mut
     let Some(request) = Request::decode(message) else { return (None, None) };
     let Ok((path, _)) = nodes.resolve(node, request.name) else { return (None, None) };
     shared_follow(nodes, shared);
-    let ids = shared_ids(store, shared, &path);
-    if ids.is_empty() {
-        return (None, None);
-    }
-    shared_write_back(name, store, nodes, shared, &ids);
-    let refusal = if request.op == protocol::STAT && request.number == protocol::STAT_SYNC {
-        let group: Vec<usize> = ids.iter().filter_map(|&id| shared.index_of(id)).collect();
-        shared.take_error(&group)
-    } else {
-        None
+    let Some(id) = shared_id(store, shared, &path) else { return (None, None) };
+    shared_write_back(name, store, nodes, shared, id);
+    let refusal = match shared.index_of(id) {
+        Some(index) if request.op == protocol::STAT && request.number == protocol::STAT_SYNC => shared.take_error(index),
+        _ => None,
     };
     let touch = SharedTouch {
         before: store.size(&path).unwrap_or(0),
         length: fileserver::shared::write_length(request.op, request.data),
         path,
-        ids,
+        id,
         op: request.op,
         number: request.number,
     };
@@ -1191,38 +1192,31 @@ fn shared_after(name: &str, store: &mut impl Store, nodes: &Nodes, shared: &mut 
     shared_follow(nodes, shared);
     let after = store.size(&touch.path).unwrap_or(0);
     let ranges = fileserver::shared::changes(touch.op, touch.number, touch.length, touch.before, after);
-    for &id in &touch.ids {
-        for &(offset, length) in &ranges {
-            shared_written(name, store, nodes, shared, id, offset, length);
-        }
+    for &(offset, length) in &ranges {
+        shared_written(name, store, nodes, shared, touch.id, offset, length);
     }
 }
 
 /// An output stream's bytes about to go into `path` (`take_from`): the
 /// dirty pages of a file mapped shared written first, so a page's old
 /// bytes past the file's end cannot later go over what the stream adds.
-/// Returns the ids of its objects and the file's size before, for
+/// Returns the id of its object and the file's size before, for
 /// `shared_stream_after`; None if the file is not mapped shared.
-fn shared_stream_before(name: &str, store: &mut impl Store, nodes: &Nodes, shared: &mut fileserver::shared::Shared, path: &str) -> Option<(Vec<u64>, u64)> {
+fn shared_stream_before(name: &str, store: &mut impl Store, nodes: &Nodes, shared: &mut fileserver::shared::Shared, path: &str) -> Option<(u64, u64)> {
     if shared.is_empty() {
         return None;
     }
     shared_follow(nodes, shared);
-    let ids = shared_ids(store, shared, path);
-    if ids.is_empty() {
-        return None;
-    }
-    shared_write_back(name, store, nodes, shared, &ids);
-    Some((ids, store.size(path).unwrap_or(0)))
+    let id = shared_id(store, shared, path)?;
+    shared_write_back(name, store, nodes, shared, id);
+    Some((id, store.size(path).unwrap_or(0)))
 }
 
 /// The stream's bytes put into the file's pages there: what it grew by.
-fn shared_stream_after(name: &str, store: &mut impl Store, nodes: &Nodes, shared: &mut fileserver::shared::Shared, path: &str, (ids, before): (Vec<u64>, u64)) {
+fn shared_stream_after(name: &str, store: &mut impl Store, nodes: &Nodes, shared: &mut fileserver::shared::Shared, path: &str, (id, before): (u64, u64)) {
     let after = store.size(path).unwrap_or(0);
     for (offset, length) in fileserver::shared::changes(protocol::STREAM_OUT, 0, 0, before, after) {
-        for &id in &ids {
-            shared_written(name, store, nodes, shared, id, offset, length);
-        }
+        shared_written(name, store, nodes, shared, id, offset, length);
     }
 }
 

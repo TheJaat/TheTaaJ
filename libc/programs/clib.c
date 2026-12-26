@@ -5906,8 +5906,8 @@ static int share_file(const char *path, size_t size, int byte)
 /* What the review of j79-shared-1 found, each by the way a program
  * meets it: a file saved by a rename over it while mapped (the old
  * file's pages never reach the new one); `cmd >> file` while mapped (the
- * stream's bytes kept); two mappings of different lengths (two objects:
- * neither undoes what the other wrote); a write() past the end (no
+ * stream's bytes kept); two mappings of different lengths (one object,
+ * grown: neither undoes what the other wrote); a write() past the end (no
  * mapping bytes in the hole); the mapping's hold no descriptor (a child
  * is given none, and closing every descriptor loses no write). */
 static void shared_mappings_reviewed(void)
@@ -5968,8 +5968,9 @@ static void shared_mappings_reviewed(void)
         close(fd);
     unlink(path);
 
-    /* Two mappings of different lengths: the longer one, made second, is
-     * an object of its own. */
+    /* Two mappings of different lengths: the longer one, made second,
+     * grows the file's one object (the third review) - one copy of each
+     * page, so a write through one is in the other at once. */
     path = "clibtwo";
     fd = share_file(path, 100, 't');
     char *shorter = fd >= 0 ? mmap(NULL, page, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0) : MAP_FAILED;
@@ -5978,6 +5979,7 @@ static void shared_mappings_reviewed(void)
     if (shorter != MAP_FAILED && longer != MAP_FAILED) {
         char c = 0;
         longer[10] = 'B';
+        check(shorter[10] == 'B', "two mappings of different lengths are one page: the write is in the other at once");
         check(pread(fd, &c, 1, 10) == 1 && c == 'B' && shorter[10] == 'B', "what the longer wrote is in the file and the shorter");
         longer[10] = 'C';
         check(fstat(fd, &st) == 0 && pread(fd, &c, 1, 10) == 1 && c == 'C', "the shorter's old page never undoes it");

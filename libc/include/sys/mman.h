@@ -49,14 +49,13 @@
  *                      never written: a mapping never makes a file
  *                      longer, and a file cut under a mapping reads
  *                      zeros past its new end - no SIGBUS. Goes whole,
- *                      as a private mapping does. The object is as long
- *                      as the file, or the longest mapping when it was
- *                      made: a longer mapping made while it lives gets
- *                      an object of its own, and the two agree at each
- *                      request about the file, not at once. A file removed, or
- *                      renamed with its directory, while mapped: its
- *                      pages in memory stay, the rest read zeros, and
- *                      nothing more is written to it
+ *                      as a private mapping does. Every mapping of a
+ *                      file is one object, grown to the longest
+ *                      mapping: each page of the file is one page of
+ *                      memory, whoever maps it. A file renamed while
+ *                      mapped, or its directory, is followed; one
+ *                      removed or renamed over stays the mapping's file
+ *                      (set aside) while the mapping lives
  *   any other file, MAP_SHARED and PROT_WRITE
  *                      read into reserved memory, and written back to the
  *                      file on msync, on munmap and when the program

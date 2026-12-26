@@ -4,16 +4,22 @@
 //! the others, by read() and by a program started from the file, and
 //! written to the file.
 //!
-//! **The object.** For a file mapped shared, the service makes one paged
-//! object of the file's pages from its start (MEMORY_PAGED with
-//! `abi::pager::SWAP | abi::pager::FILE`) - as long as the file, or the
-//! longest mapping asked for, if that is longer - and is its pager. Every
-//! program mapping the file is given that object (MAP with
-//! `protocol::MAP_SHARE`), writable with `protocol::MAP_SHARE_WRITE` on a
-//! channel open for writing, and maps it whole: the mapping is at the
-//! offset asked for, inside it. Its pages are asked for as they are first
-//! touched (`fill_run`: the file's bytes, zeros past its end), so a
-//! mapping of any size costs only the pages touched.
+//! **The object: one per file.** For a file mapped shared, the service
+//! makes one paged object of the file's pages from its start
+//! (MEMORY_PAGED with `abi::pager::SWAP | abi::pager::FILE`) - as long as
+//! the file, or the longest mapping asked for, if that is longer - and is
+//! its pager. Every program mapping the file is given that object (MAP
+//! with `protocol::MAP_SHARE`), writable with `protocol::MAP_SHARE_WRITE`
+//! on a channel open for writing, and maps it whole: the mapping is at
+//! the offset asked for, inside it. A mapping longer than the object
+//! makes it longer first (SUPPLY_GROW, `Shared::lengthen`); the mappings
+//! made before keep their lengths. So each page of the file has one copy
+//! in memory, whoever maps it - nothing to merge between copies. (Before
+//! the third review a longer mapping got an object of its own, and three
+//! reviews in a row found bytes lost in merging their copies.) Its pages
+//! are asked for as they are first touched (`fill_run`: the file's
+//! bytes, zeros past its end), so a mapping of any size costs only the
+//! pages touched.
 //!
 //! **Dirty pages, from the kernel.** A FILE object's page is mapped
 //! read-only until a mapping writes it: that write faults, and the
@@ -41,19 +47,6 @@
 //! old end never show in a hole. A page not there needs nothing: its
 //! next fill reads the file.
 //!
-//! **Two objects of one file.** A mapping longer than the file's object,
-//! made while it lives, gets an object of its own (an object cannot be
-//! made longer, nor mapped from an offset). Their dirty pages are taken
-//! together; a page dirty in both is merged byte by byte against the
-//! file (each object's changes kept, the later one's where both changed
-//! a byte); the result goes to the file and into every object's page
-//! there - only the bytes that differ from what that page held, so a
-//! mapping's write made meanwhile elsewhere in the page stays. An
-//! object whose page is on its way out when those bytes come (its STORE
-//! being made) gets a guard, as for a write() (below), and the bytes are
-//! put into it again once its STORE is read (`redo`): its STORE, made
-//! before them, never undoes them.
-//!
 //! **A STORE older than a write.** The kernel may be making a STORE of a
 //! dirty page while a write() is served: the STORE then brings the
 //! page's bytes from before the write, and would put them back in the
@@ -62,12 +55,18 @@
 //! read. A write that finds the page not there while the counts differ,
 //! or the page moving, notes a guard: the bytes it wrote, and the count
 //! up to which messages are older than it. Such a STORE is written to the
-//! file except where the guard is.
+//! file except where the guard is; so is a dirty page taken while a
+//! write() waits for it to stop moving (an eviction given up). A guard
+//! goes when its message is read, when the page takes the write in
+//! place, and when the page goes without a message or comes back from
+//! the file (no message older than the file's bytes is left then) - so
+//! none outlives its use, and there are at most as many as messages on
+//! their way and pages moving (one a page and count, a bit a byte).
 //!
 //! **A STORE is a merge.** A page's bytes and the file's agree when the
-//! page is filled, and every change the file gets after - a write(),
-//! another object's write-back, a stream - is put into the page in place,
-//! or, if the page is on its way out, guarded. So a STORE's base, the
+//! page is filled, and every change the file gets after - a write(), a
+//! stream, a cut - is put into the page in place, or, if the page is on
+//! its way out, guarded. So a STORE's base, the
 //! file as the page last agreed with it, is the file now except where a
 //! guard is: a byte that differs from the file outside the guards is the
 //! mapping's own change, and is written; a guarded byte is the file's
@@ -97,13 +96,15 @@
 //! whether a page was placed) less those sent back or dropped. All the
 //! objects together keep within a room of pages (`room_pages`). A FILL
 //! that finds the room full makes room first: the oldest pages placed,
-//! across every object, are dropped by the service itself
+//! across every file, are dropped by the service itself
 //! (SUPPLY_EVICT) - clean ones at once, dirty ones once written back. A
 //! touch is never ended because of what others touched: if nothing can
 //! be dropped, the FILL waits (`waiting`) and is answered when room is
-//! made.
+//! made. A detached object's pages are not the room's: they are nobody's
+//! file's, can be neither written back nor dropped, and would otherwise
+//! keep every FILL waiting with nothing to make room.
 //!
-//! **Which file, by node.** A request finds the objects of its file by
+//! **Which file, by node.** A request finds the object of its file by
 //! path, or by the store's identity as it is now - a file given a second
 //! name after it was mapped is found through either.
 
@@ -204,6 +205,9 @@ pub trait Kernel {
     fn lose_page(&mut self, object: u64, offset: u64) -> bool;
     /// SUPPLY_EVICT: the clean page at `offset` dropped by the service.
     fn drop_clean(&mut self, object: u64, offset: u64) -> Evict;
+    /// SUPPLY_GROW: the object made `size` bytes long. False if the
+    /// kernel had no room (nothing changed).
+    fn grow(&mut self, object: u64, size: u64) -> bool;
 }
 
 /// A STORE must be read before going on: of page `page` of file `index`
@@ -214,15 +218,25 @@ pub struct Pending {
     pub page: u64,
 }
 
-/// Bytes of a page a write() put in the file while a STORE older than it
-/// was on its way (the module's "A STORE older than a write").
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+/// Bytes of a page that write()s put in the file while the page could
+/// not take them - a STORE older than them on its way, or the page
+/// moving (the module's "A STORE older than a write"): one guard for each
+/// page and count, the bytes a bit each. So there are at most as many as
+/// messages on their way, and pages moving, and no guard ever covers a
+/// byte no write() changed.
+#[derive(Clone, PartialEq, Eq, Debug)]
 struct Guard {
     page: u64,
-    start: usize,
-    end: usize,
-    /// Messages of the page up to this count are older than the write.
+    /// Messages of the page up to this count are older than the writes.
     until: u16,
+    /// The bytes guarded, a bit each.
+    bytes: Vec<u64>,
+}
+
+impl Guard {
+    fn covers(&self, at: usize) -> bool {
+        self.bytes.get(at / 64).is_some_and(|word| word & (1 << (at % 64)) != 0)
+    }
 }
 
 /// Where an open file is now (`Shared::follow`).
@@ -253,7 +267,8 @@ pub struct SharedFile {
     /// to new mappings. Once let go, the object lives only as long as a
     /// mapping does, and it is detached: nothing more is written.
     pub held: bool,
-    /// Its pages, from the file's start.
+    /// Its pages, from the file's start: as long as its longest mapping
+    /// (`Shared::lengthen`), never shorter.
     pub pages: u64,
     /// Pages given at least once, a bit each: what was read of the file.
     given: Vec<u64>,
@@ -272,7 +287,9 @@ pub struct SharedFile {
     /// The open files that hold it: (number in the port's keys, node).
     pub holds: Vec<(u64, usize)>,
     /// The file is gone, or the object let go: pages are filled with
-    /// zeros, and nothing is written back.
+    /// zeros, nothing is written back, and its pages are not the room's
+    /// (they are nobody's file now: they can be neither written back nor
+    /// dropped without their bytes going).
     pub detached: bool,
     /// A dirty page that could not be written to the file, kept for the
     /// next fsync or msync to be told.
@@ -312,6 +329,11 @@ impl SharedFile {
 
     /// Page `page` placed by the kernel (a FILL answered, and the kernel
     /// said it placed it): there now. Counted once, however often said.
+    /// Its FILL came after every message of the page sent before it (one
+    /// channel, in order), so every guard of the page whose message was
+    /// on its way is gone already; one left is for a message that will
+    /// never come - an eviction given up - and goes now: the page holds
+    /// the file's bytes, and a later STORE of it is the mapping's.
     pub fn supplied(&mut self, page: u64) {
         if page < self.pages {
             self.given[(page / 64) as usize] |= 1 << (page % 64);
@@ -319,6 +341,16 @@ impl SharedFile {
                 self.present[(page / 64) as usize] |= 1 << (page % 64);
                 self.resident += 1;
             }
+            self.forget_guards(page);
+        }
+    }
+
+    /// Longer, to `pages` pages (its object grown: `Shared::lengthen`).
+    fn lengthen(&mut self, pages: u64) {
+        if pages > self.pages {
+            self.pages = pages;
+            self.given.resize(pages.div_ceil(64) as usize, 0);
+            self.present.resize(pages.div_ceil(64) as usize, 0);
         }
     }
 
@@ -355,15 +387,43 @@ impl SharedFile {
         }
     }
 
-    /// A guard on `start..end` of `page`, for messages up to `until`.
+    /// A guard on `start..end` of `page`, for messages up to `until`:
+    /// added to the page's guard for that count, if it has one.
     fn guard(&mut self, page: u64, start: usize, end: usize, until: u16) {
-        self.guards.push(Guard { page, start, end, until });
+        let at = match self.guards.iter().position(|guard| guard.page == page && guard.until == until) {
+            Some(at) => at,
+            None => {
+                self.guards.push(Guard { page, until, bytes: Vec::new() });
+                self.guards.len() - 1
+            }
+        };
+        let bytes = &mut self.guards[at].bytes;
+        if bytes.len() < end.div_ceil(64) {
+            bytes.resize(end.div_ceil(64), 0);
+        }
+        for i in start..end {
+            bytes[i / 64] |= 1 << (i % 64);
+        }
     }
 
-    /// The page is there and holds the write: no message sent after
-    /// `sent` can be older than it - guards waiting for later ones go.
+    /// The page holds the writes now, or is not there with no message of
+    /// it on its way: no message sent after `sent` can be older than
+    /// them - guards waiting for later ones go.
     fn written_in_place(&mut self, page: u64, sent: u16) {
         self.guards.retain(|guard| guard.page != page || !later(guard.until, sent));
+    }
+
+    /// Every guard of `page` gone: the page went without a message (the
+    /// service dropped it), or came back from the file (`supplied`) - no
+    /// message of it older than the file's bytes is on its way.
+    fn forget_guards(&mut self, page: u64) {
+        self.guards.retain(|guard| guard.page != page);
+    }
+
+    /// Whether byte `at` of `page` is guarded, for a message numbered
+    /// `number` (None: any - a dirty page taken, which no message brings).
+    fn guarded(&self, page: u64, at: usize, number: Option<u16>) -> bool {
+        self.guards.iter().any(|guard| guard.page == page && number.is_none_or(|number| !later(number, guard.until)) && guard.covers(at))
     }
 
     /// How many guards are kept (for the tests and the service's log).
@@ -393,11 +453,6 @@ pub struct Shared {
     /// FILLs that found no room and nothing to drop: (id, page), answered
     /// when room is made (`retry_waiting`).
     waiting: Vec<(u64, u64)>,
-    /// Bytes of the file to put into an object's pages again: (id,
-    /// offset, length) - another object's write-back, or a write(), that
-    /// found the page moving. Done first at the next write-back of that
-    /// object, so no dirty page of it is taken with old bytes there.
-    redo: Vec<(u64, u64, u64)>,
 }
 
 /// The most files mapped shared at once: each holds a channel and a port
@@ -482,7 +537,7 @@ pub fn write_length(op: u8, data: &[u8]) -> u64 {
 
 impl Shared {
     pub fn new(page: u64) -> Shared {
-        Shared { files: Vec::new(), page, next: 1, age: VecDeque::new(), waiting: Vec::new(), redo: Vec::new() }
+        Shared { files: Vec::new(), page, next: 1, age: VecDeque::new(), waiting: Vec::new() }
     }
 
     pub fn is_empty(&self) -> bool {
@@ -496,9 +551,12 @@ impl Shared {
         id
     }
 
-    /// The pages all the objects hold now, as far as the service knows.
+    /// The pages the objects of files hold now, as far as the service
+    /// knows: the room's. A detached object's are not counted - they can
+    /// be neither written back nor dropped, and would hold the room for
+    /// every file (the third review).
     pub fn resident(&self) -> u64 {
-        self.files.iter().map(|file| file.resident).sum()
+        self.files.iter().filter(|file| !file.detached).map(|file| file.resident).sum()
     }
 
     pub fn index_of(&self, id: u64) -> Option<usize> {
@@ -525,22 +583,36 @@ impl Shared {
         }
     }
 
-    /// The file's object for a mapping that ends at `end`: the newest one
-    /// of this file long enough, if any.
-    pub fn find(&self, store: &mut impl Store, path: &str, end: u64) -> Option<usize> {
-        let identity = store.identity(path);
-        (0..self.files.len()).rev().find(|&i| {
-            let file = &self.files[i];
-            file.held && !file.detached && file.pages * self.page >= end && same_file(store, file, path, identity)
-        })
+    /// The object of the file at `path`, for a new mapping: the file's
+    /// one object, if it has one (made longer if the mapping is:
+    /// `lengthen`).
+    pub fn find(&self, store: &mut impl Store, path: &str) -> Option<usize> {
+        self.of_file(store, path).filter(|&index| self.files[index].held)
     }
 
-    /// The objects of the file at `path` - by its path, or by the store's
+    /// The object of the file at `path` - by its path, or by the store's
     /// identity of it as it is now (a second name given since it was
-    /// mapped, or the name it was mapped by gone).
-    pub fn of_file(&self, store: &mut impl Store, path: &str) -> Vec<usize> {
+    /// mapped, or the name it was mapped by gone). A file has one at
+    /// most: a mapping of it is given that one (`find`), whatever its
+    /// length; a detached object is no file's.
+    pub fn of_file(&self, store: &mut impl Store, path: &str) -> Option<usize> {
         let identity = store.identity(path);
-        (0..self.files.len()).filter(|&i| !self.files[i].detached && same_file(store, &self.files[i], path, identity)).collect()
+        (0..self.files.len()).find(|&i| !self.files[i].detached && same_file(store, &self.files[i], path, identity))
+    }
+
+    /// File `index`'s object made `pages` long (SUPPLY_GROW), if it is
+    /// shorter: for a mapping longer than it. The mappings made before
+    /// keep theirs. False if the kernel had no room.
+    pub fn lengthen(&mut self, kernel: &mut impl Kernel, index: usize, pages: u64) -> bool {
+        let file = &mut self.files[index];
+        if pages <= file.pages {
+            return true;
+        }
+        if !kernel.grow(file.object, pages * self.page) {
+            return false;
+        }
+        file.lengthen(pages);
+        true
     }
 
     /// The open file numbered `key` in the port's keys, node `node`,
@@ -575,16 +647,10 @@ impl Shared {
         file.detached = true;
     }
 
-    /// The first write-back error of the file's objects, taken: what an
-    /// fsync or msync of it is told.
-    pub fn take_error(&mut self, group: &[usize]) -> Option<Status> {
-        let mut first = None;
-        for &index in group {
-            if let Some(status) = self.files[index].error.take() {
-                first.get_or_insert(status);
-            }
-        }
-        first
+    /// The first write-back error of file `index`'s object since the
+    /// last, taken: what an fsync or msync of it is told.
+    pub fn take_error(&mut self, index: usize) -> Option<Status> {
+        self.files[index].error.take()
     }
 
     /// A message on the channel of the object `id`, handled: its paths
@@ -622,12 +688,14 @@ impl Shared {
             return Filled::Done;
         }
         let id = self.files[index].id;
-        if self.resident() >= room {
+        // A detached object's pages (zeros) are not the room's.
+        let detached = self.files[index].detached;
+        if !detached && self.resident() >= room {
             self.make_room(store, kernel, ahead.clamp(1, DROP_BATCH));
         }
         // `make_room` may have found this object gone.
         let Some(index) = self.index_of(id) else { return Filled::Gone };
-        let left = room.saturating_sub(self.resident());
+        let left = if detached { 1 } else { room.saturating_sub(self.resident()) };
         if left == 0 {
             if !self.waiting.contains(&(id, page)) {
                 self.waiting.push((id, page));
@@ -645,7 +713,9 @@ impl Shared {
             match kernel.supply_page(object, at * self.page, bytes) {
                 Supply::Placed => {
                     self.files[index].supplied(at);
-                    self.age.push_back((id, at));
+                    if !detached {
+                        self.age.push_back((id, at));
+                    }
                 }
                 Supply::NotPlaced => {}
                 // No memory now: the rest when asked (the kernel asks
@@ -664,25 +734,21 @@ impl Shared {
     }
 
     /// Room made for up to `want` pages: the oldest pages placed, across
-    /// every object, dropped by the service (SUPPLY_EVICT). A dirty one
-    /// cannot be: if too few clean ones were, every object's dirty pages
+    /// every file, dropped by the service (SUPPLY_EVICT). A dirty one
+    /// cannot be: if too few clean ones were, every file's dirty pages
     /// are written back (they are clean then) and the oldest tried once
-    /// more. Returns how many were dropped.
+    /// more. Returns how many were dropped. A page whose write-back
+    /// failed is clean all the same and may be dropped, its bytes gone -
+    /// as reclaim's STORE of it would be; the error is told to the next
+    /// fsync.
     pub fn make_room(&mut self, store: &mut impl Store, kernel: &mut impl Kernel, want: u64) -> u64 {
         let mut dropped = self.drop_oldest(kernel, want);
         if dropped < want {
-            // Each file's objects together, as `write_back` wants them.
-            let mut groups: Vec<Vec<usize>> = Vec::new();
             for index in 0..self.files.len() {
-                if self.files[index].detached || self.files[index].resident == 0 || groups.iter().any(|group| group.contains(&index)) {
-                    continue;
+                if !self.files[index].detached && self.files[index].resident > 0 {
+                    // A page moving is on its way out anyway.
+                    let _ = self.write_back(store, kernel, index);
                 }
-                let path = self.files[index].path.clone();
-                groups.push(self.of_file(store, &path));
-            }
-            for group in groups {
-                // A page moving is on its way out anyway.
-                let _ = self.write_back(store, kernel, &group);
             }
             dropped += self.drop_oldest(kernel, want - dropped);
         }
@@ -698,12 +764,14 @@ impl Shared {
             looks -= 1;
             let Some((id, page)) = self.age.pop_front() else { break };
             let Some(index) = self.index_of(id) else { continue };
-            if !self.files[index].is_present(page) {
+            // A detached object's page is nobody's file's: kept.
+            if self.files[index].detached || !self.files[index].is_present(page) {
                 continue;
             }
             match kernel.drop_clean(self.files[index].object, page * self.page) {
                 Evict::Evicted => {
                     self.files[index].gone(page);
+                    self.files[index].forget_guards(page);
                     dropped += 1;
                 }
                 Evict::Kept => self.age.push_back((id, page)),
@@ -729,32 +797,6 @@ impl Shared {
     /// FILLs waiting for room (for the service's log and the tests).
     pub fn waiting(&self) -> usize {
         self.waiting.len()
-    }
-
-    /// `length` bytes at `offset` of the file of object `id` to put into
-    /// its pages again before its next write-back takes any (`redo`): a
-    /// `written` that gave up on a page that stayed moving.
-    pub fn defer(&mut self, id: u64, offset: u64, length: u64) {
-        self.redo.push((id, offset, length));
-    }
-
-    /// The `redo` of the objects `group`, done (`written` each): Pending
-    /// if a page is moving still - what is left stays for the next time.
-    fn redo_for(&mut self, store: &mut impl Store, kernel: &mut impl Kernel, group: &[usize]) -> Result<(), Pending> {
-        let ids: Vec<u64> = group.iter().map(|&index| self.files[index].id).collect();
-        let mut at = 0;
-        while at < self.redo.len() {
-            let (id, offset, length) = self.redo[at];
-            if !ids.contains(&id) {
-                at += 1;
-                continue;
-            }
-            if let Some(index) = self.index_of(id) {
-                self.written(store, kernel, index, offset, length, 0)?;
-            }
-            self.redo.remove(at);
-        }
-        Ok(())
     }
 
     /// The pages a FILL of page `first` of file `index` answers, read into
@@ -792,174 +834,59 @@ impl Shared {
             return Err(Status::BadRequest);
         }
         let number = file.count_store(page);
-        let guards: Vec<Guard> = file.guards.iter().copied().filter(|g| g.page == page && !later(number, g.until)).collect();
+        let result = match bytes {
+            Some(bytes) if !file.detached => write_page(store, file, page, page_size, bytes, Some(number)),
+            _ => Ok(()),
+        };
         // The guards this message caught up with go.
+        let file = &mut self.files[index];
         file.guards.retain(|g| g.page != page || later(g.until, number));
-        let Some(bytes) = bytes else { return Ok(()) };
+        result
+    }
+
+    /// The dirty pages of file `index`'s object taken from the kernel and
+    /// written to the file - so that what is served next reads what the
+    /// mappings wrote. Only dirty pages: a page no mapping wrote is never
+    /// written. Each page's bytes are written where they differ from the
+    /// file's, but for bytes guarded - a write() the page could not take
+    /// yet (it was moving), which the file has and the page not.
+    /// Pending if a STORE must be read first - a dirty page on its way
+    /// out, or a STORE sent and not read yet (the kernel's count ahead of
+    /// the service's) - after the pages taken so far are written; asked
+    /// again, it goes on from where the kernel's marks are. A write that
+    /// fails is noted on the object, for fsync. A detached object's pages
+    /// are left as they are: nothing is written for it.
+    pub fn write_back(&mut self, store: &mut impl Store, kernel: &mut impl Kernel, index: usize) -> Result<(), Pending> {
+        let page_size = self.page;
+        let file = &mut self.files[index];
         if file.detached {
             return Ok(());
         }
-        let size = match store.size(&file.path) {
-            Ok(size) => size,
-            Err(status) => {
-                file.note_error(status);
-                return Err(status);
-            }
-        };
-        let within = size.saturating_sub(page * page_size).min(page_size) as usize;
-        let mut start = 0;
-        // Each run between guards, written where it differs.
-        let mut cuts: Vec<(usize, usize)> = guards.iter().map(|g| (g.start, g.end)).collect();
-        cuts.sort_unstable();
-        for (cut_start, cut_end) in cuts.into_iter().chain(core::iter::once((within, within))) {
-            let end = cut_start.min(within);
-            if start < end {
-                if let Err(status) = write_differing(store, &file.path, page * page_size + start as u64, &bytes[start..end]) {
-                    file.note_error(status);
-                    return Err(status);
-                }
-            }
-            start = start.max(cut_end);
-        }
-        Ok(())
-    }
-
-    /// The dirty pages of the file's objects `group` (every object of one
-    /// file, `of_file`) taken from the kernel and written to the file -
-    /// so that what is served next reads what the mappings wrote. Only
-    /// dirty pages: a page no mapping wrote is never written. A page
-    /// dirty in more than one object is merged (the module's "Two objects
-    /// of one file"); what one object wrote goes into the others' pages
-    /// there. Pending if a STORE must be read first - a dirty page on its
-    /// way out, or a STORE sent and not read yet (the kernel's count
-    /// ahead of the service's) - after the pages taken so far are
-    /// written; asked again, it goes on from where the kernel's marks
-    /// are. A write that fails is noted on the object, for fsync.
-    pub fn write_back(&mut self, store: &mut impl Store, kernel: &mut impl Kernel, group: &[usize]) -> Result<(), Pending> {
-        let page_size = self.page;
-        // Bytes still to put into a page first: until they are, a take of
-        // that page would bring old bytes to the merge.
-        self.redo_for(store, kernel, group)?;
-        let mut taken: Vec<(usize, u64, Vec<u8>)> = Vec::new();
-        let mut pending = None;
-        'objects: for &index in group {
-            let file = &self.files[index];
-            let mut from = 0;
-            while from < file.pages {
-                let mut bytes = alloc::vec![0u8; page_size as usize];
-                let (take, sent) = kernel.take_dirty(file.object, from * page_size, &mut bytes);
-                match take {
-                    Take::Taken(page) if page >= from && page < file.pages => {
-                        taken.push((index, page, bytes));
-                        from = page + 1;
-                        continue;
-                    }
-                    // A page out of order: a kernel at odds with this
-                    // one; nothing more asked of this object.
-                    Take::Taken(_) | Take::Gone => {}
-                    Take::Moving(page) => {
-                        pending = Some(Pending { index, page });
-                        break 'objects;
-                    }
-                    Take::None => {}
-                }
-                // The scan's end: every STORE sent so far must have been
-                // read, or its bytes are not in the file yet.
-                if sent != file.sent_read & abi::pager::TAKE_SENT_MASK && take == Take::None {
-                    pending = Some(Pending { index, page: from });
-                    break 'objects;
-                }
-                break;
-            }
-        }
-        self.put_back(store, kernel, group, taken);
-        match pending {
-            Some(pending) => Err(pending),
-            None => Ok(()),
-        }
-    }
-
-    /// `write_back`'s second half: each page taken, merged with the same
-    /// page taken from the group's other objects, written to the file
-    /// (within it), and put into every object of the group whose page is
-    /// there, where it differs from what that page holds.
-    fn put_back(&mut self, store: &mut impl Store, kernel: &mut impl Kernel, group: &[usize], mut taken: Vec<(usize, u64, Vec<u8>)>) {
-        let page_size = self.page;
-        // In page order, each page's takes in the group's order (stable).
-        taken.sort_by_key(|&(_, page, _)| page);
-        let mut at = 0;
-        while at < taken.len() {
-            let page = taken[at].1;
-            let end = at + taken[at..].iter().take_while(|&&(_, p, _)| p == page).count();
-            let file = &self.files[taken[at].0];
-            if file.detached {
-                at = end;
-                continue;
-            }
-            let path = file.path.clone();
-            let size = store.size(&path).unwrap_or(0);
-            let within = size.saturating_sub(page * page_size).min(page_size) as usize;
-            // The file's bytes now: what every object's clean page holds,
-            // and what each dirty one changed from.
-            let mut base = alloc::vec![0u8; within];
-            let read = read_fully(store, &path, page * page_size, &mut base);
-            let mut merged = base.clone();
-            for (_, _, bytes) in &taken[at..end] {
-                for i in 0..within {
-                    if bytes[i] != base[i] {
-                        merged[i] = bytes[i];
-                    }
-                }
-            }
-            if let Err(status) = read.and_then(|()| write_changed(store, &path, page * page_size, &base, &merged)) {
-                for &(index, _, _) in &taken[at..end] {
-                    self.files[index].note_error(status);
-                }
-            }
-            // Every object's page there made the merged bytes: a dirty
-            // one's own bytes compared, a clean one's the file's.
-            for &index in group {
-                if page >= self.files[index].pages || self.files[index].detached {
+        let mut bytes = alloc::vec![0u8; page_size as usize];
+        let mut from = 0;
+        while from < file.pages {
+            let (take, sent) = kernel.take_dirty(file.object, from * page_size, &mut bytes);
+            match take {
+                Take::Taken(page) if page >= from && page < file.pages => {
+                    // Noted on the object (`write_page`), for fsync.
+                    let _ = write_page(store, file, page, page_size, &bytes, None);
+                    from = page + 1;
                     continue;
                 }
-                let was = taken[at..end].iter().find(|&&(i, _, _)| i == index).map_or(&base[..], |(_, _, bytes)| &bytes[..within]);
-                let object = self.files[index].object;
-                let mut i = 0;
-                while i < within {
-                    if was[i] == merged[i] {
-                        i += 1;
-                        continue;
-                    }
-                    let run = i + (i..within).take_while(|&j| was[j] != merged[j]).count();
-                    let offset = page * page_size + i as u64;
-                    let (found, sent) = kernel.write(object, offset, &merged[i..run]);
-                    let file = &mut self.files[index];
-                    match found {
-                        Found::Done => file.written_in_place(page, sent),
-                        // Not there: its next fill reads the file - but a
-                        // STORE of it made before these bytes may still
-                        // be on its way, and must not undo them.
-                        Found::NotThere => {
-                            if sent != file.stores_read(page) {
-                                file.guard(page, i, run, sent);
-                            }
-                        }
-                        // On its way out (the second review): its STORE,
-                        // made before these bytes, is guarded - and if
-                        // the page stays after all, the bytes are put in
-                        // again before its next take (`redo`).
-                        Found::Moving => {
-                            file.guard(page, i, run, sent.wrapping_add(1));
-                            let id = file.id;
-                            self.redo.push((id, offset, (run - i) as u64));
-                        }
-                        Found::Gone => {}
-                    }
-                    i = run;
-                }
+                Take::Moving(page) => return Err(Pending { index, page }),
+                // A page out of order: a kernel at odds with this one;
+                // nothing more asked of this object.
+                Take::Taken(_) | Take::Gone => return Ok(()),
+                Take::None => {}
             }
-            at = end;
+            // The scan's end: every STORE sent so far must have been
+            // read, or its bytes are not in the file yet.
+            if sent != file.sent_read & abi::pager::TAKE_SENT_MASK {
+                return Err(Pending { index, page: from });
+            }
+            break;
         }
+        Ok(())
     }
 
     /// A request wrote `length` bytes at `offset` of file `index` (or
@@ -967,8 +894,12 @@ impl Shared {
     /// now - zeros past its end - put into its pages there, from page
     /// `from` on, the pages' dirty marks left as they are. A page not
     /// there needs nothing, unless a STORE of it older than this write is
-    /// on its way: then a guard. A page moving: a guard too, and Pending -
-    /// asked again from that page once the messages that came are read.
+    /// on its way: then a guard. A page moving: a guard too, the rest of
+    /// the range put in all the same, and Pending for the first page
+    /// moving - asked again from there once the messages that came are
+    /// read. So while the caller reads them (and may write pages back to
+    /// make room) every page of the range has the bytes or is guarded
+    /// (the third review: a write-back then never reverts this write).
     pub fn written(&mut self, store: &mut impl Store, kernel: &mut impl Kernel, index: usize, offset: u64, length: u64, from: u64) -> Result<(), Pending> {
         let page_size = self.page;
         let file = &mut self.files[index];
@@ -978,6 +909,7 @@ impl Shared {
         let end = offset.saturating_add(length).min(file.pages * page_size);
         let first = (offset / page_size).max(from);
         let mut bytes = alloc::vec![0u8; page_size as usize];
+        let mut moving = None;
         let mut page = first;
         while page * page_size < end {
             if file.is_given(page) {
@@ -990,22 +922,26 @@ impl Shared {
                 let (found, sent) = kernel.write(file.object, start, part);
                 match found {
                     Found::Done => file.written_in_place(page, sent),
-                    Found::NotThere => {
-                        if sent != file.stores_read(page) {
-                            file.guard(page, within_start, within_end, sent);
-                        }
-                    }
+                    // Not there: a guard if a STORE of it older than
+                    // this write is on its way; else any guard waiting
+                    // for a later message is left from an eviction given
+                    // up, and goes (the third review).
+                    Found::NotThere if sent != file.stores_read(page) => file.guard(page, within_start, within_end, sent),
+                    Found::NotThere => file.written_in_place(page, sent),
                     Found::Moving => {
                         // The STORE being made, if it is sent, is the next.
                         file.guard(page, within_start, within_end, sent.wrapping_add(1));
-                        return Err(Pending { index, page });
+                        moving.get_or_insert(page);
                     }
                     Found::Gone => return Ok(()),
                 }
             }
             page += 1;
         }
-        Ok(())
+        match moving {
+            Some(page) => Err(Pending { index, page }),
+            None => Ok(()),
+        }
     }
 }
 
@@ -1039,11 +975,33 @@ fn write_changed(store: &mut impl Store, path: &str, offset: u64, was: &[u8], no
     store.write(path, offset + first as u64, &now[first..=last]).map(|_| ())
 }
 
-/// `bytes` written at `offset` of `path` where the file has other bytes.
-fn write_differing(store: &mut impl Store, path: &str, offset: u64, bytes: &[u8]) -> Result<(), Status> {
-    let mut was = alloc::vec![0u8; bytes.len()];
-    read_fully(store, path, offset, &mut was)?;
-    write_changed(store, path, offset, &was, bytes)
+/// Page `page` of `file` (`bytes`: a STORE's, numbered `number`, or a
+/// dirty page taken, None) written to the file within its end, where it
+/// differs from the file's bytes - but not a byte guarded for it: there
+/// the file has a write() the page did not. A page's bytes and the
+/// file's agree when it is filled, and every change of the file after
+/// is put into the page or guarded: so a byte that differs and is not
+/// guarded is the mapping's own (the module's "A STORE is a merge"). A
+/// mapping never makes the file longer: bytes past its end are dropped,
+/// as on Unix. A failure is noted on the object, for fsync.
+fn write_page(store: &mut impl Store, file: &mut SharedFile, page: u64, page_size: u64, bytes: &[u8], number: Option<u16>) -> Result<(), Status> {
+    let result = (|| {
+        let size = store.size(&file.path)?;
+        let within = size.saturating_sub(page * page_size).min(page_size) as usize;
+        let mut now = alloc::vec![0u8; within];
+        read_fully(store, &file.path, page * page_size, &mut now)?;
+        let mut wanted = now.clone();
+        for (i, byte) in wanted.iter_mut().enumerate() {
+            if !file.guarded(page, i, number) {
+                *byte = bytes[i];
+            }
+        }
+        write_changed(store, &file.path, page * page_size, &now, &wanted)
+    })();
+    if let Err(status) = result {
+        file.note_error(status);
+    }
+    result
 }
 
 #[cfg(test)]
@@ -1068,6 +1026,8 @@ mod tests {
         queue: Vec<(u64, Option<Vec<u8>>)>,
         /// Pages told lost (K294).
         lost: Vec<u64>,
+        /// Its size, as last grown (0 before).
+        size: u64,
     }
 
     /// Every object, by the pager's handle to it.
@@ -1170,6 +1130,11 @@ mod tests {
             }
             Evict::Evicted
         }
+        fn grow(&mut self, handle: u64, size: u64) -> bool {
+            let object = self.object(handle);
+            object.size = object.size.max(size);
+            true
+        }
     }
 
     fn file_of(store: &mut RamStore, path: &str) -> Vec<u8> {
@@ -1194,13 +1159,6 @@ mod tests {
         mapped_bytes(&vec![fill; (pages * PAGE) as usize], pages)
     }
 
-    /// A second object of the same file, of `pages` pages (handle 8).
-    fn second_object(shared: &mut Shared, pages: u64) -> usize {
-        let id = shared.next_id();
-        shared.files.push(SharedFile::new(id, "f", 8, pages));
-        shared.files.len() - 1
-    }
-
     /// A touch of page `page` of object `index`: its FILL answered.
     fn touch(shared: &mut Shared, kernel: &mut Kernel, store: &mut RamStore, index: usize, page: u64) {
         let mut buffer = Vec::new();
@@ -1217,13 +1175,13 @@ mod tests {
         }
     }
 
-    /// A request about the file, as serve.rs goes about it: every object's
+    /// A request about the file, as serve.rs goes about it: its object's
     /// dirty pages written back (STOREs read when asked), then `change` -
     /// the request - then the bytes its op changed put into the pages.
     fn request(shared: &mut Shared, kernel: &mut Kernel, store: &mut RamStore, op: u8, number: u64, data: &[u8]) {
-        let group = shared.of_file(store, "f");
+        let index = shared.of_file(store, "f").expect("mapped");
         for _ in 0..8 {
-            match shared.write_back(store, kernel, &group) {
+            match shared.write_back(store, kernel, index) {
                 Ok(()) => break,
                 Err(pending) => drain(shared, kernel, store, pending.index),
             }
@@ -1241,44 +1199,28 @@ mod tests {
         }
         let after = store.size("f").unwrap_or(0);
         for (offset, length) in changes(op, number, write_length(op, data), before, after) {
-            for &index in &group {
-                assert_eq!(shared.written(store, kernel, index, offset, length, 0), Ok(()));
-            }
+            assert_eq!(shared.written(store, kernel, index, offset, length, 0), Ok(()));
         }
     }
 
     #[test]
-    fn two_objects_of_one_file_a_stale_page_never_undoes_the_others_write() {
-        // The reviewer's case: A of one page, then a longer mapping, B,
-        // its own object. Both have page 0 there.
+    fn a_longer_mapping_shares_the_one_object_so_no_copy_is_stale() {
+        // The first reviewer's case, as it is now: a mapping of one page,
+        // then a longer one - the same object, made longer, so both see
+        // one copy of page 0 and nothing is merged.
         let (mut shared, mut kernel, mut store) = mapped(1, b'.');
-        let b = second_object(&mut shared, 2);
+        assert_eq!(shared.find(&mut store, "f"), Some(0));
+        assert!(shared.lengthen(&mut kernel, 0, 2));
         touch(&mut shared, &mut kernel, &mut store, 0, 0);
-        touch(&mut shared, &mut kernel, &mut store, b, 0);
-        kernel.map_write(8, 10, b"B");
-        // A read() of the file: B's write is in it, A's stale page is not
-        // written over it, and A's page has it now.
+        touch(&mut shared, &mut kernel, &mut store, 0, 1);
+        kernel.map_write(7, 10, b"B");
+        kernel.map_write(7, PAGE + 1, b"x");
         request(&mut shared, &mut kernel, &mut store, crate::protocol::READ, 0, b"");
         assert_eq!(file_of(&mut store, "f")[10], b'B');
-        assert_eq!(kernel.map_read(7, 10, 1), b"B", "what one object wrote is in the other");
+        assert_eq!(store.size("f"), Ok(PAGE), "a mapping never makes the file longer");
         request(&mut shared, &mut kernel, &mut store, crate::protocol::READ, 0, b"");
         assert_eq!(file_of(&mut store, "f")[10], b'B', "a second look writes nothing old back");
-        // Both write the same page, other bytes: both kept.
-        kernel.map_write(7, 20, b"A");
-        kernel.map_write(8, 30, b"b");
-        request(&mut shared, &mut kernel, &mut store, crate::protocol::STAT, 0, b"");
-        let file = file_of(&mut store, "f");
-        assert_eq!((file[10], file[20], file[30]), (b'B', b'A', b'b'));
-        for handle in [7, 8] {
-            assert_eq!(kernel.map_read(handle, 10, 21), file[10..31].to_vec(), "object {handle}");
-            assert!(kernel.objects[&handle].dirty.is_empty());
-        }
-        // The same byte by both: the later object in the file's order.
-        kernel.map_write(7, 40, b"1");
-        kernel.map_write(8, 40, b"2");
-        request(&mut shared, &mut kernel, &mut store, crate::protocol::STAT, 0, b"");
-        assert_eq!(file_of(&mut store, "f")[40], b'2');
-        assert_eq!(kernel.map_read(7, 40, 1), b"2");
+        assert_eq!(shared.files.len(), 1);
     }
 
     #[test]
@@ -1324,8 +1266,7 @@ mod tests {
         // the write's bytes go in, the mapping's byte stays.
         let (mut shared, mut kernel, mut store) = mapped(1, b'.');
         touch(&mut shared, &mut kernel, &mut store, 0, 0);
-        let group = shared.of_file(&mut store, "f");
-        assert_eq!(shared.write_back(&mut store, &mut kernel, &group), Ok(()));
+        assert_eq!(shared.write_back(&mut store, &mut kernel, 0), Ok(()));
         kernel.map_write(7, 10, b"M");
         store.write("f", 40, b"W").unwrap();
         for (offset, length) in changes(crate::protocol::WRITE, 40, 1, PAGE, PAGE) {
@@ -1389,11 +1330,11 @@ mod tests {
         let mut node_at = |node: usize| if node == 5 { Located::At(String::from("REMOVED/0")) } else { Located::Gone };
         shared.follow(&mut node_at);
         assert_eq!(shared.files[0].path, "REMOVED/0");
-        assert!(shared.of_file(&mut store, "f").is_empty(), "the new file has no object yet");
-        assert_eq!(shared.find(&mut store, "f", PAGE), None, "a mapping of it gets a new one");
+        assert_eq!(shared.of_file(&mut store, "f"), None, "the new file has no object yet");
+        assert_eq!(shared.find(&mut store, "f"), None, "a mapping of it gets a new one");
         // The old object's pages go to the old file, never to the new.
-        let group = shared.of_file(&mut store, "REMOVED/0");
-        assert_eq!(shared.write_back(&mut store, &mut kernel, &group), Ok(()));
+        assert_eq!(shared.of_file(&mut store, "REMOVED/0"), Some(0));
+        assert_eq!(shared.write_back(&mut store, &mut kernel, 0), Ok(()));
         assert_eq!(file_of(&mut store, "f"), b"replacement");
         assert_eq!(&file_of(&mut store, "REMOVED/0")[..5], b"old's");
         // Removed with nowhere to set it aside: detached.
@@ -1458,18 +1399,18 @@ mod tests {
             shared.files[0].supplied(page);
         }
         kernel.map_write(7, 0, b"lost?");
-        assert_eq!(shared.write_back(&mut store, &mut kernel, &[0]), Ok(()));
-        assert_eq!(shared.take_error(&[0]), Some(Status::DiskError), "msync's MS_SYNC is told");
-        assert_eq!(shared.take_error(&[0]), None, "once");
+        assert_eq!(shared.write_back(&mut store, &mut kernel, 0), Ok(()));
+        assert_eq!(shared.take_error(0), Some(Status::DiskError), "msync's MS_SYNC is told");
+        assert_eq!(shared.take_error(0), None, "once");
         // A STORE that fails is told too.
         kernel.map_write(7, PAGE, b"s");
         kernel.evict(7, 1);
         drain(&mut shared, &mut kernel, &mut store, 0);
-        assert_eq!(shared.take_error(&[0]), Some(Status::DiskError));
+        assert_eq!(shared.take_error(0), Some(Status::DiskError));
         store.fail = false;
         kernel.map_write(7, 0, b"kept!");
-        assert_eq!(shared.write_back(&mut store, &mut kernel, &[0]), Ok(()));
-        assert_eq!(shared.take_error(&[0]), None);
+        assert_eq!(shared.write_back(&mut store, &mut kernel, 0), Ok(()));
+        assert_eq!(shared.take_error(0), None);
         assert_eq!(&file_of(&mut store.inner, "f")[..5], b"kept!");
     }
 
@@ -1598,25 +1539,29 @@ mod tests {
         kernel.map_write(7, PAGE, b"gone");
         kernel.evict(7, 1);
         // Page 0 taken and written; page 1's STORE not read yet.
-        assert_eq!(shared.write_back(&mut store, &mut kernel, &[0]), Err(Pending { index: 0, page: 1 }));
+        assert_eq!(shared.write_back(&mut store, &mut kernel, 0), Err(Pending { index: 0, page: 1 }));
         assert_eq!(&file_of(&mut store, "f")[..4], b"zero", "what was taken is written first");
         drain(&mut shared, &mut kernel, &mut store, 0);
-        assert_eq!(shared.write_back(&mut store, &mut kernel, &[0]), Ok(()));
+        assert_eq!(shared.write_back(&mut store, &mut kernel, 0), Ok(()));
         assert_eq!(&file_of(&mut store, "f")[PAGE as usize..][..4], b"gone");
         touch(&mut shared, &mut kernel, &mut store, 0, 1);
         kernel.map_write(7, PAGE, b"m");
         kernel.object(7).moving.insert(1, 1);
-        assert_eq!(shared.write_back(&mut store, &mut kernel, &[0]), Err(Pending { index: 0, page: 1 }), "moving: asked again");
-        assert_eq!(shared.write_back(&mut store, &mut kernel, &[0]), Ok(()));
+        assert_eq!(shared.write_back(&mut store, &mut kernel, 0), Err(Pending { index: 0, page: 1 }), "moving: asked again");
+        assert_eq!(shared.write_back(&mut store, &mut kernel, 0), Ok(()));
         assert_eq!(file_of(&mut store, "f")[PAGE as usize], b'm');
     }
 
     #[test]
     fn holders_finding_letting_go_and_the_room() {
-        let (mut shared, _kernel, mut store) = mapped(2, b'.');
-        assert_eq!(shared.find(&mut store, "f", 2 * PAGE), Some(0));
-        assert_eq!(shared.find(&mut store, "f", 2 * PAGE + 1), None, "longer: another object");
-        assert_eq!(shared.find(&mut store, "g", PAGE), None);
+        let (mut shared, mut kernel, mut store) = mapped(2, b'.');
+        assert_eq!(shared.find(&mut store, "f"), Some(0));
+        assert_eq!(shared.find(&mut store, "g"), None);
+        // A longer mapping: the same object, made longer.
+        assert!(shared.lengthen(&mut kernel, 0, 5));
+        assert_eq!((shared.files[0].pages, kernel.objects[&7].size), (5, 5 * PAGE));
+        assert!(shared.lengthen(&mut kernel, 0, 3), "never shorter");
+        assert_eq!(shared.files[0].pages, 5);
         shared.hold(0, 5, 50);
         shared.hold(0, 5, 50);
         shared.hold(0, 6, 60);
@@ -1624,8 +1569,8 @@ mod tests {
         assert!(shared.released(5).is_empty());
         assert_eq!(shared.released(6), vec![0]);
         shared.let_go(0);
-        assert_eq!(shared.find(&mut store, "f", PAGE), None, "a new mapping gets a new object");
-        assert!(shared.of_file(&mut store, "f").is_empty(), "and nothing more is written through this one");
+        assert_eq!(shared.find(&mut store, "f"), None, "a new mapping gets a new object");
+        assert_eq!(shared.of_file(&mut store, "f"), None, "and nothing more is written through this one");
         // The room: pages there, not sizes.
         assert_eq!(room_pages(1 << 30, 16 << 20, PAGE), ((1 << 30) - (16 << 20)) / 2 / PAGE);
         assert_eq!(room_pages(0, 16 << 20, PAGE), ROOM_MIN, "never none");
@@ -1715,72 +1660,147 @@ mod tests {
     }
 
     #[test]
-    fn review_cross_object_store_in_flight_undoes_other_objects_write() {
-        // The second review's case: O1 and O2 map one file; O1's page 0
-        // dirty at byte 20, O2's dirty at byte 30 and on its way out (its
-        // STORE being made). O1's byte must stay in the file.
+    fn a_write_that_finds_its_page_moving_is_never_undone_by_its_store_or_its_take() {
+        // The second review's case, as it is with one object: a write()
+        // while the page, dirty at byte 30, is on its way out. Its STORE,
+        // made before the write, comes: the write's byte stays.
         let (mut shared, mut kernel, mut store) = mapped(1, b'.');
-        let b = second_object(&mut shared, 2);
         touch(&mut shared, &mut kernel, &mut store, 0, 0);
-        touch(&mut shared, &mut kernel, &mut store, b, 0);
-        kernel.map_write(7, 20, b"A");
-        kernel.map_write(8, 30, b"b");
-        // Its take and the write of O1's byte into it both find it moving.
-        kernel.object(8).moving.insert(0, 2);
-        let group = shared.of_file(&mut store, "f");
-        assert_eq!(shared.write_back(&mut store, &mut kernel, &group), Err(Pending { index: b, page: 0 }));
-        assert_eq!(file_of(&mut store, "f")[20], b'A');
-        // Its STORE, made before O1's byte, comes.
-        kernel.evict(8, 0);
-        drain(&mut shared, &mut kernel, &mut store, b);
+        kernel.map_write(7, 30, b"b");
+        kernel.object(7).moving.insert(0, 1);
+        store.write("f", 20, b"W").unwrap();
+        assert_eq!(shared.written(&mut store, &mut kernel, 0, 20, 1, 0), Err(Pending { index: 0, page: 0 }));
+        kernel.evict(7, 0);
+        drain(&mut shared, &mut kernel, &mut store, 0);
         let file = file_of(&mut store, "f");
-        assert_eq!((file[20], file[30]), (b'A', b'b'), "O2's change written, O1's not undone");
-        assert_eq!(shared.write_back(&mut store, &mut kernel, &group), Ok(()));
-        touch(&mut shared, &mut kernel, &mut store, b, 0);
-        assert_eq!(kernel.map_read(8, 20, 11), file[20..31].to_vec(), "O2 filled again: both");
-        assert_eq!(file_of(&mut store, "f")[20], b'A');
+        assert_eq!((file[20], file[30]), (b'W', b'b'), "the mapping's change written, the write's kept");
+        assert_eq!(shared.written(&mut store, &mut kernel, 0, 20, 1, 0), Ok(()));
+        assert_eq!(shared.files[0].guards(), 0);
+        // Given up instead (the page stays, dirty, without the write's
+        // byte) and taken by a write-back meanwhile: its old byte is not
+        // written back over the write's.
+        let (mut shared, mut kernel, mut store) = mapped(1, b'.');
+        touch(&mut shared, &mut kernel, &mut store, 0, 0);
+        kernel.map_write(7, 30, b"b");
+        kernel.object(7).moving.insert(0, 1);
+        store.write("f", 20, b"W").unwrap();
+        assert_eq!(shared.written(&mut store, &mut kernel, 0, 20, 1, 0), Err(Pending { index: 0, page: 0 }));
+        assert_eq!(shared.write_back(&mut store, &mut kernel, 0), Ok(()));
+        let file = file_of(&mut store, "f");
+        assert_eq!((file[20], file[30]), (b'W', b'b'));
+        assert_eq!(shared.written(&mut store, &mut kernel, 0, 20, 1, 0), Ok(()));
+        assert_eq!((kernel.map_read(7, 20, 1), shared.files[0].guards()), (b"W".to_vec(), 0));
     }
 
     #[test]
-    fn another_objects_store_already_sent_never_undoes_a_write_back() {
-        // O2's page left already (its STORE sent, not read yet) when O1's
-        // write-back puts O1's byte in the file: the STORE, older than
-        // that byte, is guarded there.
+    fn rv3_a_guard_left_by_an_eviction_given_up_goes_when_the_service_drops_the_page() {
+        // The third review's: a write() finds the page moving (a guard
+        // for the STORE being made); the eviction is given up, and the
+        // service drops the page itself - no message ever comes. Refilled,
+        // written by a mapping, then sent in a STORE: its byte is written.
         let (mut shared, mut kernel, mut store) = mapped(1, b'.');
-        let b = second_object(&mut shared, 2);
         touch(&mut shared, &mut kernel, &mut store, 0, 0);
-        touch(&mut shared, &mut kernel, &mut store, b, 0);
-        kernel.map_write(7, 20, b"A");
-        kernel.map_write(8, 30, b"b");
-        kernel.evict(8, 0);
-        let group = shared.of_file(&mut store, "f");
-        assert_eq!(shared.write_back(&mut store, &mut kernel, &group), Err(Pending { index: b, page: 0 }), "its STORE read first");
-        drain(&mut shared, &mut kernel, &mut store, b);
-        let file = file_of(&mut store, "f");
-        assert_eq!((file[20], file[30]), (b'A', b'b'));
-        assert_eq!(shared.write_back(&mut store, &mut kernel, &group), Ok(()));
+        kernel.object(7).moving.insert(0, 1);
+        store.write("f", 20, b"W").unwrap();
+        assert!(shared.written(&mut store, &mut kernel, 0, 20, 1, 0).is_err());
+        let id = shared.files[0].id;
+        shared.age.push_back((id, 0));
+        assert_eq!(shared.drop_oldest(&mut kernel, 1), 1);
+        let guards_left = shared.files[0].guards();
+        assert_eq!(shared.written(&mut store, &mut kernel, 0, 20, 1, 0), Ok(()), "not there now");
+        touch(&mut shared, &mut kernel, &mut store, 0, 0);
+        assert_eq!(kernel.map_read(7, 20, 1), b"W", "refilled from the file");
+        kernel.map_write(7, 20, b"Z");
+        kernel.evict(7, 0);
+        drain(&mut shared, &mut kernel, &mut store, 0);
+        assert_eq!((guards_left, file_of(&mut store, "f")[20]), (0, b'Z'), "no guard left; the STORE's byte written");
     }
 
     #[test]
-    fn a_page_moving_that_stays_gets_the_other_objects_bytes_before_its_take() {
-        // As above, but O2's eviction is given up (its channel full): the
-        // page stays, dirty, without O1's byte. It is put in before O2's
-        // page is taken, so its old byte never goes back to the file.
-        let (mut shared, mut kernel, mut store) = mapped(1, b'.');
-        let b = second_object(&mut shared, 2);
+    fn a_guard_left_by_an_eviction_given_up_goes_when_a_write_finds_the_page_gone_or_refilled() {
+        // As above, the page gone without a message some other way: a
+        // write that finds it not there, with nothing on its way, ends
+        // the guard; so does a refill.
+        for refill_first in [false, true] {
+            let (mut shared, mut kernel, mut store) = mapped(1, b'.');
+            touch(&mut shared, &mut kernel, &mut store, 0, 0);
+            kernel.object(7).moving.insert(0, 1);
+            store.write("f", 20, b"W").unwrap();
+            assert!(shared.written(&mut store, &mut kernel, 0, 20, 1, 0).is_err());
+            kernel.object(7).there.remove(&0);
+            if refill_first {
+                touch(&mut shared, &mut kernel, &mut store, 0, 0);
+            } else {
+                assert_eq!(shared.written(&mut store, &mut kernel, 0, 20, 1, 0), Ok(()));
+                assert_eq!(shared.files[0].guards(), 0, "gone before any refill: none is kept for nothing");
+                touch(&mut shared, &mut kernel, &mut store, 0, 0);
+            }
+            assert_eq!(shared.files[0].guards(), 0, "refill first: {refill_first}");
+            kernel.map_write(7, 20, b"Z");
+            kernel.evict(7, 0);
+            drain(&mut shared, &mut kernel, &mut store, 0);
+            assert_eq!(file_of(&mut store, "f")[20], b'Z');
+        }
+    }
+
+    #[test]
+    fn rv3_make_room_inside_a_pending_written_undoes_the_write() {
+        let (mut shared, mut kernel, mut store) = mapped(2, b'.');
         touch(&mut shared, &mut kernel, &mut store, 0, 0);
-        touch(&mut shared, &mut kernel, &mut store, b, 0);
-        kernel.map_write(7, 20, b"A");
-        kernel.map_write(8, 30, b"b");
-        kernel.object(8).moving.insert(0, 2);
-        let group = shared.of_file(&mut store, "f");
-        assert_eq!(shared.write_back(&mut store, &mut kernel, &group), Err(Pending { index: b, page: 0 }));
-        // No STORE came: it stayed.
-        assert_eq!(shared.write_back(&mut store, &mut kernel, &group), Ok(()));
-        let file = file_of(&mut store, "f");
-        assert_eq!((file[20], file[30]), (b'A', b'b'));
-        assert_eq!(kernel.map_read(8, 20, 1), b"A");
-        assert_eq!(shared.files[b].guards(), 0, "its guard gone once the byte is in");
+        touch(&mut shared, &mut kernel, &mut store, 0, 1);
+        // The request: a write across pages 0 and 1 (its write-back before found nothing).
+        store.write("f", 4090, b"WWWWWWWWWW").unwrap();
+        // Meanwhile a mapping writes elsewhere in page 1.
+        kernel.map_write(7, 5000, b"m");
+        kernel.object(7).moving.insert(0, 1);
+        assert_eq!(shared.written(&mut store, &mut kernel, 0, 4090, 10, 0), Err(Pending { index: 0, page: 0 }));
+        // shared_written reads the channel: a FILL with the room full makes room.
+        shared.make_room(&mut store, &mut kernel, 1);
+        assert_eq!(&file_of(&mut store, "f")[4096..4100], b"WWWW", "the write() kept");
+        assert_eq!(file_of(&mut store, "f")[5000], b'm');
+    }
+
+    #[test]
+    fn guards_of_one_page_and_count_are_one_and_cover_only_written_bytes() {
+        let mut file = SharedFile::new(1, "f", 7, 1);
+        file.guard(0, 10, 12, 3);
+        file.guard(0, 20, 21, 3);
+        file.guard(0, 11, 15, 3);
+        file.guard(0, 40, 41, 4);
+        assert_eq!(file.guards(), 2);
+        let covered: Vec<usize> = (0..64).filter(|&i| file.guarded(0, i, None)).collect();
+        assert_eq!(covered, vec![10, 11, 12, 13, 14, 20, 40]);
+        assert!(file.guarded(0, 40, Some(4)) && !file.guarded(0, 10, Some(4)), "a message after a guard's count is not held by it");
+    }
+
+    #[test]
+    fn a_detached_objects_pages_never_hold_the_room() {
+        // The third review's hang: an object detached (its handle given
+        // to another program, its holder gone) with every page dirty. Its
+        // pages are not the room's; a FILL of another file is answered.
+        let (mut shared, mut kernel, mut store) = mapped(2, b'.');
+        touch(&mut shared, &mut kernel, &mut store, 0, 0);
+        touch(&mut shared, &mut kernel, &mut store, 0, 1);
+        kernel.map_write(7, 0, b"a");
+        kernel.map_write(7, PAGE, b"b");
+        shared.let_go(0);
+        assert_eq!(shared.resident(), 0);
+        store.write("g", 0, &[b'g'; PAGE as usize]).unwrap();
+        let id = shared.next_id();
+        shared.files.push(SharedFile::new(id, "g", 9, 1));
+        let mut buffer = Vec::new();
+        assert_eq!(shared.fill(&mut store, &mut kernel, 1, 0, 2, 1, &mut buffer), Filled::Done);
+        assert_eq!(kernel.map_read(9, 0, 1), b"g");
+        // And the room never drops a detached page (its bytes would go),
+        // even a clean one: only g's.
+        kernel.object(7).dirty.clear();
+        let detached = shared.files[0].id;
+        shared.age.push_front((detached, 0));
+        shared.age.push_front((detached, 1));
+        assert_eq!(shared.drop_oldest(&mut kernel, 4), 1);
+        assert_eq!((kernel.map_read(7, 0, 1), kernel.map_read(7, PAGE, 1)), (b"a".to_vec(), b"b".to_vec()));
+        // A FILL of the detached object is answered too, with zeros.
+        assert_eq!(shared.fill(&mut store, &mut kernel, 0, 1, 0, 1, &mut buffer), Filled::Done);
     }
 
     #[test]
@@ -1909,9 +1929,8 @@ mod tests {
         assert_eq!(shared.fill(&mut store, &mut kernel, 0, 0, 64, 1, &mut buffer), Filled::Done);
         kernel.map_write(7, 0, b"mapped");
         store.link("b", "a");
-        let group = shared.of_file(&mut store, "b");
-        assert_eq!(group, vec![0], "found through b");
-        assert_eq!(shared.write_back(&mut store, &mut kernel, &group), Ok(()));
+        assert_eq!(shared.of_file(&mut store, "b"), Some(0), "found through b");
+        assert_eq!(shared.write_back(&mut store, &mut kernel, 0), Ok(()));
         store.write("b", 10, b"W").unwrap();
         assert_eq!(shared.written(&mut store, &mut kernel, 0, 10, 1, 0), Ok(()));
         assert_eq!(kernel.map_read(7, 0, 11), b"mapped....W");
@@ -1921,8 +1940,8 @@ mod tests {
         store.make_directory("REMOVED").unwrap();
         store.rename("a", "REMOVED/0").unwrap();
         shared.follow(|_| Located::At(String::from("REMOVED/0")));
-        assert_eq!(shared.of_file(&mut store, "b"), vec![0]);
-        assert!(shared.of_file(&mut store, "c").is_empty());
+        assert_eq!(shared.of_file(&mut store, "b"), Some(0));
+        assert_eq!(shared.of_file(&mut store, "c"), None);
     }
 
     #[test]

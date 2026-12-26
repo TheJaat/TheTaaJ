@@ -1747,6 +1747,14 @@ pub fn memory_evict(memory: Handle, offset: u64) -> Result<bool, Error> {
     abi::decode(syscall5(call::MEMORY_SUPPLY, memory, offset, 0, word, 0)).map(|answer| answer == abi::pager::EVICTED)
 }
 
+/// The pager of a file's shared object makes it `size` bytes long
+/// (MEMORY_SUPPLY's SUPPLY_GROW, j79-shared-1): one object per file, as
+/// long as its longest mapping. Never shorter. Needs WRITE and PAGER.
+pub fn memory_grow(memory: Handle, size: u64) -> Result<(), Error> {
+    let word = abi::pager::supply_word(abi::pager::SUPPLY_GROW);
+    abi::decode(syscall5(call::MEMORY_SUPPLY, memory, size, 0, word, 0)).map(|_| ())
+}
+
 /// The pager of a file's shared object (`abi::pager::FILE`,
 /// j79-shared-1) writes `bytes` at `offset`, in one page, in place if the
 /// page is there, its dirty mark left alone (MEMORY_SUPPLY's
