@@ -211,7 +211,7 @@ The coordinator's fifth review of fb46ff59, 8cc283d and f2f7671be confirmed thes
    - all of the LAPIC's megabyte but its page.
 
    Now:
-   - `PC_PLACES` is an allowlist: only AMD's FCH I2C controllers 0-4, a page each from 0xFEDC2000.
+   - `PC_PLACES` is an allowlist: only AMD's FCH I2C controllers, a page each from 0xFEDC2000. The last page, 0xFEDC6000, is I2C or UART0, depending on the family. Since the sixth review this applies on an AMD or Hygon PC only.
    - Refusal::ChipsetWindow is a backstop by name, checked before the place. It covers the seven windows above and, where an Intel host bridge or LPC bridge says them, MCHBAR (00:00.0, 0x48), DMIBAR (0x68), EPBAR (0x40) and RCBA (00:1F.0, 0xF0), wherever firmware put them.
    - Tests: `on_ovmfs_pc_...` (each named window refused as such, the rest of 0xFEC00000-4 GiB outside the place, AMD's I2C pages given) and `intels_chipset_says_where_its_own_registers_are`.
    - The self-test now has 23 refusals on a PC: its free page is in the place, and its stand-ins are in a free stretch anywhere.
@@ -258,6 +258,42 @@ The review's hardening, done:
 - aarch64: 20 refusals, sealed by power, then by init.
 - riscv64.
 - Host: kernel64 795 pass, 3 ignored; devices 192; servicefile 58+5; bootloader 545.
+
+## The sixth review
+
+The sixth review of 4f799854, 6480d88 and 452beae1d found no real bugs. It confirmed:
+- the Intel config reads (offsets, masks, enable bits);
+- the E820 bound;
+- that the self-test cannot widen a grant;
+- that ChipsetWindow is checked before Placement.
+
+Its small final round:
+1. **`PC_PLACES` only on an AMD or Hygon PC** (`rules::amd_host`). The host bridge's (00:00.0) vendor must be 0x1022 or 0x1D94, or the CPUID vendor AuthenticAMD or HygonGenuine. On an Intel PC the place is empty and every ask is outside it. QEMU's host bridge is Intel's, and under KVM the CPU's vendor is the host's. The first platform64 boot after this change therefore refused GPF0 and I2CF as outside the windows on this Intel machine. That shows the gate is wired, but the test failed. Now platform-test, and thermal-test's touchpad boot (9), run on `-cpu ${TAAJ_CPU:-qemu64},vendor=AuthenticAMD`. platform-test also boots a second time with vendor=GenuineIntel: GPF0 and I2CF are refused as outside the windows, nothing is granted, and the self-test passes. Tests: `only_an_amd_or_hygon_host_has_the_fchs_windows`, and platform64's Intel boot.
+2. **A PSP-shared bus is never asked for, whichever of its ids says so.** AMDI0019 is the DesignWare bus AMD's PSP drives too, where a PMIC or a VRM can sit. It was already refused when it came first. Now a device with AMDI0019 anywhere among its `_HID` and `_CID`s is PspI2c, even after an AMDI0010. The FCH's own I2C ids are still asked for: AMDI0010, AMD0010 and AMDI0510, all plain DesignWare I2C in Linux's list. No UART id is taken: no driver here wants one. Test: `a_bus_the_psp_shares_is_never_asked_for_whichever_id_says_it`.
+3. **0xFEDC6000 is labelled** "I2C or UART0, depending on the family".
+4. **init seals at a deadline.** Where power holds the platform handle at the end of the boot, init seals it 30 seconds later (`PLATFORM_SEAL_DEADLINE_SECONDS`), from its supervising loop: `seal_at` is a wake time like the watchdog's and the restarts'. This covers power hung in AML, which neither seals nor ends. A second seal changes nothing, and the kernel prints nothing for it, so the kernel's "sealed by init" means power was late. The deadline was first a thread of its own. boot64 caught that: the thread ended 30 seconds after the boot, so the first `ps` showed 40 threads and the last 39.
+
+**Mutants for items 1-2**: 8, all caught:
+- `amd_host`: any bridge taken; Hygon's bridge dropped; the device id read as the vendor; AMD's or Hygon's CPU dropped;
+- acpi_pins: the PSP check removed; the PSP check on the `_HID` only; PspI2c asked for.
+
+**Not reached by a host test**: the `amd_host` wiring in `gather` (platform64's Intel boot covers it), and init's deadline. The deadline is not booted: no boot has power hang in its AML.
+
+**What these choices cost, knowingly:**
+- **Sealing early on power's first failure loses ACPI-only I2C until reboot.** A power that fails or is given up on seals through its guard or through init, and a power started again cannot ask any more. This fails closed: a touchpad on AMD's I2C stays off until the next boot.
+- **Stale X_ pointers refuse everything.** All four FADT pointers (DSDT, X_DSDT, FACS, X_FACS) are refused. If firmware leaves a stale X_ pointer at memory that is not a table, that memory is refused too. If any of them cannot be read, every ask is refused (fails closed).
+- **MCHBAR, DMIBAR, EPBAR and RCBA are read once, at boot.** Firmware does not move them after boot; anything that did would not be seen.
+- **AMD's GPIO is refused**, so an i2c-hid device whose interrupt is an AMD GPIO pin polls instead.
+
+**Boots after the sixth review's round** (this worktree, one at a time, the kernel at 0e533e23, the bootloader at 6480d88). All passed, and no log has the self-test's FAILED:
+- platform64: on the AMD-vendor boot, 23 refusals, GPF0 and I2CF granted, sealed by power; on the Intel boot, both refused as outside the windows, nothing granted, the self-test passing with 7 stand-ins.
+- thermal64: I2CA granted, GPO1's page refused as a chipset's own registers.
+- iommu64-amd, boot64, quickboot64: 23 refusals.
+- Failures on the way, each fixed and booted again:
+  - platform64's first boot after the vendor gate: KVM's CPU is the host's (Intel), so the AMD window was refused.
+  - boot64 caught the deadline's thread, which ended under the `ps` check.
+- One more boot64 failure, not reproduced: a stall in the threads self-test (`IrqClock::take` under `schedule_as`), while another lane's KVM boots were running. This round changed nothing in the scheduler or irqtime. The next boot64 got past the threads self-test, and a third passed.
+- Host: kernel64 796 pass, 3 ignored; devices 193.
 
 ## Tests
 
