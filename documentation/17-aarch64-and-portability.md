@@ -2111,7 +2111,7 @@ Programs ask the page size at run time since entry 306 (K161): system call 63 `p
 
 Five levels on the PC are switched on by the loaders (CR4.LA57 can change only with paging off; the UEFI loader briefly leaves long mode to do it). The kernel follows what it finds:
 
-`kernel/kernel64/src/mm.rs:542-549`
+`kernel/kernel64/src/mm.rs:557-564`
 ```rust
     // The shape the loader started the CPU on (K205): with five levels
     // (LA57) CR3 is the root of a five-level tree, and so must be every

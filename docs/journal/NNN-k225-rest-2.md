@@ -1,6 +1,6 @@
-# K225's review fixed: the gdb stubs' memory, steps and breakpoints, a failed card given back, RISC-V's dma-noncoherent, no stub under Secure Boot (k225-rest-2: K225)
+# K225's review fixed: the gdb stubs' memory, steps and breakpoints, a failed card given back, RISC-V's dma-noncoherent, no stub under Secure Boot, gdb's token (k225-rest-2: K225)
 
-*Journal entry #NNN · TheJat-WSL, 2026-12-26. On `k225-rest-1` (64bcb7a32, TheKernel 59a39d35), unmerged. An independent review of k225-rest-1 found twelve faults; this entry fixes each, with a test that fails without the fix wherever one can be written.*
+*Journal entry #NNN · TheJat-WSL, 2026-12-26. On `k225-rest-1` (64bcb7a32, TheKernel 59a39d35), unmerged. An independent review of k225-rest-1 found twelve faults; this entry fixes each, with a test that fails without the fix wherever one can be written. A second review of this branch found three more and five weaker ones, fixed in its second TheKernel commit ("Bugs found by second review").*
 
 ## Searched first
 
@@ -145,6 +145,57 @@ Each of these was in this branch's own tests, found by running them:
 - **QEMU writes `/chosen`'s bootargs** into the tree it dumps (`-machine dumpdtb`) only with `-kernel`; with `-append` alone it refused and wrote nothing. `riscv64-netdebug-test`'s third boot now dumps it with the kernel given.
 - **QEMU's AArch64 virt marks every virtio-mmio place `dma-coherent` itself.** With only one virtio card, the fallback would have taken init's only network card in boot 2, so that boot now has a second one.
 
+### Bugs found by second review
+
+The second review confirmed several parts of the first round right:
+
+- packet parsing;
+- the RAM table, the memory checks and the PAR mask;
+- AArch64's breakpoints and the trap order;
+- per-CPU steps and the refused registers;
+- that a refused stub does nothing;
+- the order in which a card is given back.
+
+It found three real bugs and five weaker ones. Each is fixed in a commit of its own, after the first (no amend), with a test that fails without the fix. The mutants named are in the table below.
+
+1. **The Secure Boot gate failed open.**
+   - Cause: when the kernel could not call the runtime services at all (`efi::ROOT` 0), it took the boot for one with no firmware, and allowed the stub. That is a UEFI boot from an older signed loader that hands over no runtime services, an `efi::init` that failed, or an AArch64 boot with no `taaj,efi-runtime`. An old signed loader plus the signed gdb-stub kernel on a Secure Boot machine then gave the whole LAN the kernel's memory.
+   - Fix: fail closed. `stub_allowed(said, uefi)` allows only a BIOS boot, a firmware without the variable, or a read of 0.
+     - A PC's boot says what it was (the boot info's method; anything but BIOS counts as UEFI). `efi::UEFI_BOOT` is true until the boot says otherwise.
+     - An AArch64 boot is UEFI's if /chosen has any of TheTaaJBoot's UEFI properties or Linux's `linux,uefi-system-table` (`efiruntime::UEFI_CHOSEN`).
+   - Also a token: `netdebug=OURS,HOST[:PORT],token=HEX` (8 to 32 bytes).
+     - Only a datagram that starts `taaj-gdb-token:HEX` and a newline starts gdb's session, compared in constant time. After it only that sender's MAC is gdb (the host's IP was already required).
+     - Without a token, the first gdb datagram's MAC is the session's for good, and the stub waits on the network only in a virtual machine: CPUID's hypervisor bit on a PC, QEMU's `virt` (`linux,dummy-virt`) on AArch64 (`netdebug::gdb_over_network_allowed`).
+     - `tools/netdebug.py --token HEX` sends the token line first on each gdb connection.
+   - Proof:
+     - host tests: `a_uefi_boot_that_cannot_ask_the_firmware_does_not_open_the_stub`, `with_a_token_only_its_datagram_starts_gdbs_session`, `without_a_token_the_first_gdb_datagrams_mac_is_the_sessions`, `gdb_over_a_real_machines_network_needs_a_token`, `a_token_on_the_command_line_is_read_and_never_shown`; mutants N1-N9;
+     - `netdebug64-test`'s new boot 5: no hypervisor bit (`-cpu max,-hypervisor`) and no token, so the kernel does not wait;
+     - boot 3 on x86 and boot 6 on AArch64 now run gdb through a token session.
+   - The review's strongest fix, gdb-stub kernels signed with a test-only key that real machines' loaders never accept, is not done (below).
+2. **x86's `is_ram` covered device memory below 1 MiB.**
+   - Cause: `main.rs` hands `mm::init` all of 0 to 1 MiB as taken (the real-mode table, the loader), and `is_ram` counted every taken range as memory, VGA's 0xA0000-0xBFFFF and the option ROMs included.
+   - Fix: on a PC, below 1 MiB only what the firmware's map calls usable, and never 0xA0000 to 1 MiB (`memory::ram::pc_pieces`, `mm::add_ram`).
+   - Proof: `a_pcs_first_mib_is_memory_only_where_usable_and_below_the_screen`; N10, N11.
+3. **A partly failed IOMMU mapping left the card reaching freed pages.**
+   - Cause: `Tables::map` can stop part way when a table cannot be made. `Claim` marked a range as mapped only when `map_own` succeeded, so its `drop` freed the pages without taking out the part that was mapped.
+   - Fix, two parts:
+     - `iotables::Tables::map_all` maps all or nothing, and `map_one_to_one` uses it;
+     - `Claim::drop` always unmaps the whole range given to `map_own`, then frees it.
+   - Proof: `a_mapping_that_runs_out_of_tables_part_way_leaves_nothing_mapped`, with a table allocation that fails on purpose part way through a range (N12). The `Claim` side is in the kernel binary and has no host test.
+
+Weaker, also fixed:
+
+- **A card given back is quiesced** (`pci::quiesce`, from `devices::release`).
+  - After its bus mastering is off, the kernel waits for PCI Express's Device Status Transactions Pending to clear (up to 100 ms).
+  - If Device Capabilities offers a Function Level Reset, the card gets one, then the 100 ms the specification gives it.
+  - After the reset its BARs, interrupt line and command (bus mastering off) are written back.
+  - A card that cannot reset itself alone is drained only: no driver-specific reset (below).
+  - Proof: `a_function_given_back_is_drained_then_reset_and_put_back_where_it_was`; N13-N16.
+- **x86's stub reads only write-back pages by the PAT.** The leaf's PAT index (PWT, PCD, and PAT at bit 7 or, in a huge entry, bit 12) chooses a byte of IA32_PAT, which must be type 6 (`gdbstub::x86_write_back`). Proof: `the_x86_stub_reads_only_write_back_pages_by_the_pat`; N17, N18.
+- **x86's eflags writes are limited** to CF, PF, AF, ZF, SF, OF, TF and RF (`X86_EFLAGS_GDB`), as AArch64's are to NZCV. Proof: `gdb_changes_only_the_arithmetic_flags_trap_and_resume_in_eflags`; N19, N20.
+- **AArch64 code changed while other CPUs run** is now written up in chapter 18 as a known limit: no stop-the-world, only the single aligned store and re-execution.
+- The rest is in Not done: x86 `#DB` while attached with K262's watchpoints, the two-byte `int $3`, and the stub's heap use.
+
 ## Tests
 
 - **Host:** `cargo test --lib --target x86_64-unknown-linux-gnu` in kernel64: **792 passed**, 0 failed, 3 ignored. That is 782 before, plus 10 new: 6 in gdbstub, 2 in `memory::ram`, 1 in pci, 1 in netdebug, and the device tree test extended. `cargo check` was clean, with no warnings, for x86_64 and AArch64 (each with and without `gdb-stub`) and for riscv64imac.
@@ -183,18 +234,56 @@ Each of these was in this branch's own tests, found by running them:
   - `make riscv64-netdebug-test`, three boots. Boot 3: `[netdebug] 0x10007000 virtio-net: its place does not see the caches (dma-noncoherent) - not used`.
   - The covering boots, at TheKernel 5f2f4668, one after another: `make boot64-test` (913 s), `make aarch64-test` (522 s), `make riscv64-test` (177 s) and `make quickboot64-test` (the shell in 2.061 s). Each passed.
 
+- **Second review, host:** 802 passed, 0 failed, 3 ignored, both without and with `--features gdb-stub`. That is 792, plus 10: 3 in gdbstub, 4 in netdebug, 1 each in `memory::ram`, iotables and pci. `cargo check` is clean, with no warnings, for x86_64 and AArch64 (each with and without gdb-stub) and for riscv64imac.
+- **Second review, hand mutants: 20 of 20 caught.** N5 survived its first run; the token test then gained a token with two more zero bytes, and it was caught.
+
+| # | Mutant | Caught by |
+|---|---|---|
+| N1 | a UEFI boot that cannot ask allowed | `a_uefi_boot_that_cannot_ask_the_firmware_...` |
+| N2 | the UEFI flag ignored | the same |
+| N3 | no token needed outside a VM | `gdb_over_a_real_machines_network_needs_a_token` |
+| N4 | a wrong token accepted | `with_a_token_only_its_datagram_starts_gdbs_session` |
+| N5 | the token's length not compared | the same |
+| N6 | the token session not bound to its MAC | the same |
+| N7 | plain datagrams taken before the token | the same |
+| N8 | without a token, no session MAC | `without_a_token_the_first_gdb_datagrams_mac_...` |
+| N9 | a token of 1 byte taken | `options_read_from_the_command_line` |
+| N10 | all of the first MiB memory again | `a_pcs_first_mib_is_memory_only_where_usable_...` |
+| N11 | usable memory allowed into the hole | the same |
+| N12 | `map_all` leaves a partial mapping | `a_mapping_that_runs_out_of_tables_part_way_...` |
+| N13 | FLR without the capability | `a_function_given_back_is_drained_then_reset_...` |
+| N14 | Transactions Pending not waited for | the same |
+| N15 | the header not put back after FLR | the same |
+| N16 | bus mastering back on after FLR | the same |
+| N17 | the PAT ignored (PCD/PWT only) | `the_x86_stub_reads_only_write_back_pages_by_the_pat` |
+| N18 | a huge page's PAT bit read at bit 7 | the same |
+| N19 | any eflags accepted | `gdb_changes_only_the_arithmetic_flags_...` |
+| N20 | DF allowed to gdb | the same |
+
+- **Second review, boots** (all passed):
+  - `make netdebug64-test`, five boots, 406 s. Boot 3: gdb through a token session (`netdebug=...,token=`, `netdebug.py --token`). Boot 4: `[gdb] Secure Boot is on, or the firmware would not say (Value(1, 1), a UEFI boot): ...`. Boot 5 (`-cpu max,-hypervisor`, no token): `[gdb] not a virtual machine, and netdebug= has no token=HEX: gdb is not waited for over this network - anyone on it could be gdb`, then the boot finished.
+  - `make netdebug-cards64-test`: its new last boot is the 82574L, a PCI Express function, whose start fails. It was drained, given back, and driven by init (`[e1000] Intel 82574L at ...`, `[net] this machine is ...`). QEMU's 82574L offers no FLR, so the reset path is host-tested only.
+  - `make aarch64-netdebug-test`, six boots: gdb-client through a token session, every check as before.
+  - `make riscv64-netdebug-test`, three boots.
+  - `make boot64-test` (953 s) and `make quickboot64-test`.
+
 ## Not done
 
 - **Two CPUs at once.** No boot drives findings 3 and 4 (a step on one CPU while another takes a breakpoint, a breakpoint removed under a waiting CPU). They are host-tested as decisions (`Stub::trap`) and read; the per-CPU word has no test.
 - **A real machine.** As in k225-rest-1: the I219, the RTL8168, and now the Secure Boot refusal on real firmware (OVMF's snakeoil keys only).
 - **x86's `int 3` (two bytes, `cd 03`)** is not recognised as a trap by `Machine::is_trap`. The kernel never uses it; gdb uses `int3`.
+- **A test-only signing key for gdb-stub kernels** (the second review's strongest fix for finding 1): a K107 key id of its own that sign-disk uses only for gdb-stub builds, so real machines' loaders never accept them. Every kernel is signed with the one `build/keys/kernel.key`, and the loader embeds the one public key (`kernel-key.h`). A second key means a loader change in the bootloader repository and a choice of which loaders take it. Raised with the coordinator, not done here.
+- **AArch64's UEFI evidence** is /chosen's properties. A UEFI loader older than the ones that write any of them (the first AArch64 loader, 2026-11-21, wrote none) is taken for no UEFI, and that boot's stub is not refused for Secure Boot. On a real machine the token rule still applies there: no token, no gdb on the network.
+- **x86 `#DB` while attached, with K262's watchpoints:** which way a program's hardware watchpoint goes when it fires in the kernel (a copy to or from its memory) while gdb is attached, the stub's step path or the debugger's, was not examined. It is untested and unchanged here.
+- **The stub's heap use:** `Stub` and `Receiver` keep `Vec`s and answer with `Vec`s. A stop inside the allocator, with its lock held, could hang the stub. Unchanged.
+- **The device's own reset** for a card without FLR (conventional PCI's e1000, an RTL8139): it is drained (bus mastering off, then Transactions Pending where there is one), not reset by its driver's own register.
 - A card given back keeps its BARs where the kernel placed them and the address space `map_mmio` gave its registers (not unmapped: nothing in the kernel unmaps that range yet).
 
 ## Testing note
 
 - **Automated:**
-  - `make netdebug64-test`: four boots; the fourth under Secure Boot needs `/usr/share/OVMF/OVMF_*_4M.snakeoil.fd`, `/usr/share/ovmf/PkKek-1-snakeoil.{key,pem}` (package `ovmf`) and `sbsign` (`sbsigntool`).
-  - `make netdebug-cards64-test`: six boots, the last the card whose start fails.
+  - `make netdebug64-test`: five boots (the fifth, no hypervisor bit and no token, since the second review); the fourth under Secure Boot needs `/usr/share/OVMF/OVMF_*_4M.snakeoil.fd`, `/usr/share/ovmf/PkKek-1-snakeoil.{key,pem}` (package `ovmf`) and `sbsign` (`sbsigntool`).
+  - `make netdebug-cards64-test`: seven boots, the last two cards whose start fails (the e1000, then the 82574L).
   - `make aarch64-netdebug-test`: six boots, boot 2 now ending on a virtio-mmio card.
   - `make riscv64-netdebug-test`: three boots.
 - **If boot 4 fails** with "did not refuse", look in `build/netdebug64/secure.log.text` for `[gdb] Secure Boot` and the loader's own `Secure Boot: on`/`off` line.
@@ -211,3 +300,13 @@ Each of these was in this branch's own tests, found by running them:
     - no new message text differs from what the boot scripts grep for.
   - Docs: three chapter quotes that this branch's lines shifted were re-pointed (04-memory, 17), and chapter 18's x86 `wait_at_boot` quote, stale since k225-rest-1, now matches. `~/src/doc-check.py` went from 625 to 621 problems; none of the remaining ones is in a file this branch changed and broke.
   - Found: OVMF's snakeoil key needs its pass phrase, and the RISC-V tree dump needs `-kernel` (both test scripts, fixed above). Nothing else.
+  - Second round: the whole TheKernel diff since 5f2f4668 was read again before its commit. Checked:
+    - the token is never printed (`Token`'s Debug gives its length only) and is compared in constant time;
+    - the gdb session is bound before any datagram reaches the stub;
+    - `UEFI_BOOT` starts true, so a kernel that cannot tell is treated as UEFI's;
+    - x86 still offers COM2 when there is no `netdebug=`: the token rule is for the network only;
+    - `quiesce` runs after bus mastering is off and before the IOMMU unmap and the frees;
+    - `Claim::drop` unmaps every range, mapped or not (`iommu::unmap` with no domain does nothing);
+    - `pc_pieces` is used on x86 only.
+
+    Found: the Secure Boot line now ends `, a UEFI boot)`, which netdebug-test.sh's grep did not expect (fixed in the script, boot 4 re-run). Three chapter quotes moved again with mm.rs and x86's `wait_at_boot`, and were re-pointed. doc-check is at 621, as before.

@@ -6,7 +6,7 @@ its kernel log, and its last words when it stops, as UDP datagrams from port
 6666 to HOST:PORT. This prints them as they come, and keeps them in a file.
 
     tools/netdebug.py [--port 6666] [--log FILE] [--ready FILE] [--seconds N]
-                      [--gdb TCP_PORT --kernel ADDRESS[:PORT]]
+                      [--gdb TCP_PORT --kernel ADDRESS[:PORT] [--token HEX]]
 
   --port    the UDP port to listen on (the option's PORT; 6666 if none)
   --log     also append everything received to FILE
@@ -15,6 +15,10 @@ its kernel log, and its last words when it stops, as UDP datagrams from port
   --gdb     for a kernel built with gdb-stub: listen on TCP_PORT for gdb
             (`target remote :TCP_PORT`), and carry its bytes to the
             kernel's UDP port 6667 at ADDRESS (--kernel), the answers back
+  --token   the kernel's netdebug=...,token=HEX: each gdb connection's first
+            datagram starts "taaj-gdb-token:HEX" and a newline, which starts
+            the kernel's gdb session (k225-rest-2); without it the kernel
+            takes gdb's datagrams only in a virtual machine
 
 The boot's first lines - what the kernel said before its card was up, from its
 first line on - come first, once the kernel has found this host, each begun
@@ -55,6 +59,7 @@ def main():
     parser.add_argument("--seconds", type=float)
     parser.add_argument("--gdb", type=int)
     parser.add_argument("--kernel")
+    parser.add_argument("--token")
     options = parser.parse_args()
     if options.gdb is not None and not options.kernel:
         parser.error("--gdb needs --kernel ADDRESS[:PORT]")
@@ -76,6 +81,9 @@ def main():
     log = open(options.log, "ab") if options.log else None
     end = time.monotonic() + options.seconds if options.seconds else None
     datagrams = gdb_in = gdb_out = late = 0
+    # The session's token, before the first datagram of each connection.
+    token_line = f"taaj-gdb-token:{options.token}\n".encode() if options.token else b""
+    send_token = False
     try:
         while True:
             timeout = None
@@ -101,6 +109,7 @@ def main():
                     if gdb_client is not None:
                         gdb_client.close()
                     gdb_client, _ = gdb_server.accept()
+                    send_token = bool(token_line)
                 elif ready is gdb_client:
                     data = gdb_client.recv(1400)
                     if not data:
@@ -108,6 +117,9 @@ def main():
                         gdb_client = None
                         continue
                     gdb_out += len(data)
+                    if send_token:
+                        data = token_line + data
+                        send_token = False
                     gdb_udp.send(data)
                 elif ready is gdb_udp:
                     try:

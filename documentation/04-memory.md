@@ -138,7 +138,7 @@ Rust notes. `<U, R, I>` are **generic parameters**; the `where` clause says what
 
 **Memory in two goes** (entry 053). Before the kernel has its own page tables it can only touch the part of memory the boot tables reach: `mmu::early_reach()`, the first 4 GiB on a PC, the one GiB the kernel was loaded in on AArch64. The bitmap and every new page table must be written in that time. So `mm::init` hands memory to the allocator in two goes: what is in reach first, the tables built from it, then the rest.
 
-`kernel/kernel64/src/mm.rs:531-535`
+`kernel/kernel64/src/mm.rs:546-550`
 ```rust
     // The first go: only the memory in reach.
     for range in usable().filter_map(|r| inside(&r, &reach)) {
