@@ -375,7 +375,9 @@ fn image(given: &Given, secret: &Secret) -> i64 {
         eprintln!("hibernate: the image's key could not be made: no image");
         return 1;
     }
-    drop(k);
+    // K wiped where it lies (fourth review): drop(k) would move it
+    // first, and could leave the moved-from copy.
+    crypto::ct::wipe(&mut k.0);
     let _ = files.make_directory("var");
     // The header last (hibernate::Writing): a cut anywhere - power, or
     // init killing a run that took too long - leaves no image, never a
@@ -463,7 +465,9 @@ fn open(files: &taaj::files::Files, secret: &Secret, key: &mut Key) -> Result<(H
         println!("hibernate: /{FILE}: its key could not be made");
         return Err(1);
     }
-    drop(k);
+    // K wiped where it lies (fourth review): drop(k) would move it
+    // first, and could leave the moved-from copy.
+    crypto::ct::wipe(&mut k.0);
     if !header.verify(&first, key) {
         println!("hibernate: /{FILE}: the key is not the image's (a wrong passphrase, or another ring), or its header was changed");
         return Err(1);

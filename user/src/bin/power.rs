@@ -1660,6 +1660,18 @@ impl Watchers {
                 Err(_) => round.gone(who),
             }
         }
+        // A holder its SUSPENDING never reached (its channel full to the
+        // end, keyd-lock-1's fourth review): it could do nothing before
+        // the sleep - for the log-in, the machine sleeps with the user's
+        // key ring unlocked. Said loudly, apart from a holder merely late.
+        for &n in round.waiting() {
+            if !self.0[n].pending.is_empty() {
+                println!(
+                    "[power] WARNING: {} never got SUSPENDING (its channel stayed full): it could not get ready - suspending anyway, with what it guards (a key ring) not made safe",
+                    self.0[n].holds.as_deref().unwrap_or("a holder")
+                );
+            }
+        }
         let late: alloc::vec::Vec<&str> = round.waiting().iter().filter_map(|&n| self.0[n].holds.as_deref()).collect();
         if late.is_empty() {
             alloc::format!("{} of {} holders ready", holders.len(), holders.len())

@@ -570,8 +570,9 @@ impl Keyd {
         // A hibernate while locked still seals the image under their own
         // ring, never the system's (review point 5): its key for a salt of
         // keyd's kept, made before the master key goes.
+        // Made in its slot, never moved through a Result (fourth review).
         if was {
-            user.held = keyring::HeldHibernate::hold::<Chosen>(&user.ring, &mut TaajRandom).ok();
+            let _ = keyring::HeldHibernate::hold_in::<Chosen>(&mut user.held, &user.ring, &mut TaajRandom);
         }
         let held = user.held.is_some();
         user.ring.lock();

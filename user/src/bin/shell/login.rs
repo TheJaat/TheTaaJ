@@ -1529,12 +1529,28 @@ impl Shell {
                             && !self.slot_add("passwd", name, &password).is_some_and(|status| status != lock::OK)
                             && self.write_users(files, &users).is_ok()
                     },
-                    // A logged-out user's ring the new password opens
-                    // already (a Rewrap before a cut, passwd run again with
-                    // the same password): kept (third review, bug 1). The
+                    // A logged-out user's ring: the new password tried on
+                    // it before the list is written. One it opens already
+                    // (a Rewrap before a cut, passwd run again with the
+                    // same password) is kept (third review, bug 1); the
                     // Session's channel is let go of at once, and the ring
-                    // locked again with it.
-                    &mut || admin.as_ref().is_some_and(|admin| admin.session(number, password.as_bytes()).is_ok()),
+                    // locked again with it. Only FORGED - a real wrong
+                    // password - lets it be set aside: keyd's backoff
+                    // ("too soon after a wrong password"), a full table,
+                    // its disk or no answer say nothing about the password
+                    // (fourth review).
+                    &mut || match admin.as_ref().map(|admin| admin.session(number, password.as_bytes())) {
+                        Some(Ok(_)) => keyring::RingTry::Opens,
+                        Some(Err(error)) if error.status() == Some(taaj::keyring::FORGED) => keyring::RingTry::Forged,
+                        Some(Err(error)) => {
+                            *refused.borrow_mut() = String::from(error.describe());
+                            keyring::RingTry::Other
+                        }
+                        None => {
+                            *refused.borrow_mut() = String::from("no keyd (keyring.admin) here");
+                            keyring::RingTry::Other
+                        }
+                    },
                     &mut || match admin.as_ref().map(|admin| admin.retire(number)) {
                         Some(Ok(())) => true,
                         Some(Err(error)) => {
@@ -1671,6 +1687,9 @@ impl Shell {
             PasswdDone::NothingChanged(RewrapSaid::Failed) if !why.is_empty() => say!(self, "passwd: {name}'s key ring: {why} - nothing changed\n"),
             PasswdDone::NothingChanged(RewrapSaid::NoKeyd) => say!(self, "passwd: no keyd (keyring.admin) here, so {name}'s key ring could not follow a new password - nothing changed\n"),
             PasswdDone::Unknown => say!(self, "passwd: {name}'s key ring: keyd did not answer ({why}) - unknown: the ring may follow the new password; the password was not changed. Run passwd {name} again with the same new password\n"),
+            // The new password could not be tried on a logged-out ring
+            // (fourth review): never set aside for that.
+            PasswdDone::NotTried => say!(self, "passwd: {name} is not logged in, and the new password could not be tried on their key ring ({why}) - nothing changed, the ring kept. Run passwd {name} again in a while\n"),
             PasswdDone::NothingChanged(_) => say!(self, "passwd: {name}'s password could not be written - nothing changed\n"),
             // Mended while they are still logged in with any password, or
             // after with the same one: the ring then opens with it, and

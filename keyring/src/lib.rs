@@ -354,15 +354,24 @@ pub fn open<S: Suite>(key: &Secret, aad: &[u8], sealed: &[u8]) -> Result<Vec<u8>
 /// a sealing key and a signing key that have nothing in common. A
 /// `SignHybrid` key is 64 bytes of HKDF's output, both its seeds.
 pub fn derive<S: Suite>(key: &Secret, kind: Kind, context: &[u8]) -> Result<Secret, Error> {
+    let mut derived = Secret { bytes: [0; SECRET_MAX], length: kind.secret_length() };
+    derive_into::<S>(key, kind, context, &mut derived)?;
+    Ok(derived)
+}
+
+/// `derive`, into `out` where it lies (its bytes wiped first, its length
+/// the kind's).
+fn derive_into<S: Suite>(key: &Secret, kind: Kind, context: &[u8], out: &mut Secret) -> Result<(), Error> {
     if context.len() > CONTEXT_MAX {
         return Err(Error::Length);
     }
     let mut info = Vec::with_capacity(1 + context.len());
     info.push(kind as u8);
     info.extend_from_slice(context);
-    let mut derived = Secret { bytes: [0; SECRET_MAX], length: kind.secret_length() };
-    S::hkdf_sha256(DERIVE_SALT, key.bytes(), &info, &mut derived.bytes[..derived.length]).expect("64 bytes is in range");
-    Ok(derived)
+    crypto::ct::wipe(&mut out.bytes);
+    out.length = kind.secret_length();
+    S::hkdf_sha256(DERIVE_SALT, key.bytes(), &info, &mut out.bytes[..out.length]).expect("64 bytes is in range");
+    Ok(())
 }
 
 /// An Ed25519 signature of `message` by the seed `key` (a `Sign` key's).
@@ -827,13 +836,21 @@ impl Ring {
     /// begin with - and then that test's count is changed on purpose,
     /// in review (TheJat-WSL's, mailbox 25).
     pub fn hibernate_key<S: Suite>(&self, salt: &[u8]) -> Result<Secret, Error> {
+        let mut key = Secret { bytes: [0; SECRET_MAX], length: Kind::Seal.secret_length() };
+        self.hibernate_key_into::<S>(salt, &mut key)?;
+        Ok(key)
+    }
+
+    /// The same, made in `out` where it lies (keyd-lock-1's fourth
+    /// review: keyd's kept key, never moved).
+    pub fn hibernate_key_into<S: Suite>(&self, salt: &[u8], out: &mut Secret) -> Result<(), Error> {
         if salt.len() != HIBERNATE_SALT {
             return Err(Error::Length);
         }
         let mut context = [0u8; HIBERNATE_LABEL.len() + HIBERNATE_SALT];
         context[..HIBERNATE_LABEL.len()].copy_from_slice(HIBERNATE_LABEL);
         context[HIBERNATE_LABEL.len()..].copy_from_slice(salt);
-        self.derive_from_master::<S>(Kind::Seal, &context)
+        self.derive_from_master_into::<S>(Kind::Seal, &context, out)
     }
 
     /// The key a user's files on the TaajFS volume `volume_id` are sealed
@@ -877,7 +894,15 @@ impl Ring {
     /// `derive` from the master key: private, called three times - by
     /// `hibernate_key`, `volume_key` and `volume_wrap_key` (see there).
     fn derive_from_master<S: Suite>(&self, kind: Kind, context: &[u8]) -> Result<Secret, Error> {
-        derive::<S>(self.master()?, kind, context)
+        let mut derived = Secret { bytes: [0; SECRET_MAX], length: kind.secret_length() };
+        self.derive_from_master_into::<S>(kind, context, &mut derived)?;
+        Ok(derived)
+    }
+
+    /// The same, into `out` where it lies (keyd-lock-1's fourth review).
+    /// The one derivation straight from the master key.
+    fn derive_from_master_into<S: Suite>(&self, kind: Kind, context: &[u8], out: &mut Secret) -> Result<(), Error> {
+        derive_into::<S>(self.master()?, kind, context, out)
     }
 
     /// The master key forgotten (wiped).
@@ -1218,6 +1243,24 @@ pub enum PasswdDone {
     /// keyd did not answer the Rewrap: the ring may or may not follow
     /// the new password; nothing else written.
     Unknown,
+    /// No session held the ring, and the new password could not be tried
+    /// on it (keyd refused the Session for another reason than a wrong
+    /// password: too soon after one, its table full, its disk, no
+    /// answer): nothing written, the ring kept (fourth review).
+    NotTried,
+}
+
+/// What trying the new password on a ring no session holds said
+/// (keyd-lock-1's fourth review): only a real wrong password (FORGED)
+/// lets `passwd` set the ring aside.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum RingTry {
+    /// The Session unlocked it: the new password opens it already.
+    Opens,
+    /// FORGED: the new password does not open it.
+    Forged,
+    /// Refused for anything else, or no answer: not known.
+    Other,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -1237,16 +1280,23 @@ pub enum RingAfter {
 /// written. A screen lock at any moment before the Rewrap makes it
 /// REFUSED, and then nothing is written: there is no state where the list
 /// has the new password and a live ring opens only with the old.
-pub fn passwd(rewrap: &mut dyn FnMut() -> RewrapSaid, write: &mut dyn FnMut() -> bool, opens: &mut dyn FnMut() -> bool, retire: &mut dyn FnMut() -> bool) -> PasswdDone {
+pub fn passwd(rewrap: &mut dyn FnMut() -> RewrapSaid, write: &mut dyn FnMut() -> bool, opens: &mut dyn FnMut() -> RingTry, retire: &mut dyn FnMut() -> bool) -> PasswdDone {
     match rewrap() {
         RewrapSaid::Rewrapped if write() => PasswdDone::Changed(RingAfter::Rewrapped),
         RewrapSaid::Rewrapped => PasswdDone::RingAheadOfList,
-        // No session: a ring the new password opens already (a Rewrap
-        // before a cut, mended after the logout) is kept, never set aside
-        // with its keys (third review, bug 1).
-        RewrapSaid::NotLive if write() => match opens() {
-            true => PasswdDone::Changed(RingAfter::FollowsAlready),
-            false => PasswdDone::Changed(RingAfter::SetAside(retire())),
+        // No session: the new password tried on the ring first, before
+        // anything is written. One it opens already (a Rewrap before a
+        // cut, mended after the logout) is kept (third review, bug 1);
+        // only a real wrong password (FORGED) sets it aside - a Session
+        // refused for anything else (too soon after a wrong password, a
+        // full table, keyd's disk, no answer) says nothing about the
+        // password, and nothing is written (fourth review).
+        RewrapSaid::NotLive => match opens() {
+            RingTry::Opens if write() => PasswdDone::Changed(RingAfter::FollowsAlready),
+            RingTry::Opens => PasswdDone::RingAheadOfList,
+            RingTry::Forged if write() => PasswdDone::Changed(RingAfter::SetAside(retire())),
+            RingTry::Forged => PasswdDone::NothingChanged(RewrapSaid::NotLive),
+            RingTry::Other => PasswdDone::NotTried,
         },
         RewrapSaid::Unknown => PasswdDone::Unknown,
         RewrapSaid::NoRing if write() => PasswdDone::Changed(RingAfter::None),
@@ -1274,7 +1324,22 @@ pub struct HeldHibernate {
 }
 
 impl HeldHibernate {
-    /// Made from the unlocked `ring`, just before it is locked.
+    /// Made in `slot` from the unlocked `ring`, just before it is locked:
+    /// the salt and key filled where they are kept, never moved through a
+    /// Result or an Option (keyd-lock-1's fourth review). On an error the
+    /// slot is None.
+    pub fn hold_in<S: Suite>(slot: &mut Option<HeldHibernate>, ring: &Ring, random: &mut dyn Random) -> Result<(), Error> {
+        *slot = None;
+        let HeldHibernate { salt, key } = slot.insert(HeldHibernate { salt: [0; HIBERNATE_SALT], key: Secret { bytes: [0; SECRET_MAX], length: 32 } });
+        let made = random.fill(salt).and_then(|()| ring.hibernate_key_into::<S>(salt, key));
+        if made.is_err() {
+            *slot = None;
+        }
+        made
+    }
+
+    /// Made from the unlocked `ring` (tests: moves the key).
+    #[cfg(test)]
     pub fn hold<S: Suite>(ring: &Ring, random: &mut dyn Random) -> Result<HeldHibernate, Error> {
         let mut salt = [0u8; HIBERNATE_SALT];
         random.fill(&mut salt)?;

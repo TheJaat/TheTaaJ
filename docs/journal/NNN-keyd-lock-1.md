@@ -67,7 +67,7 @@ The design is MaK-WSL's (K245's format, mail 609), done in this lane after the t
 - **What it ends.** No two images share a key: not a retry after a failed snapshot or write, not a second image under the one key keyd keeps for a lock, not an image made again after a resume (rollback). Each record's nonce, its index, is therefore never used twice under one key. keyd's kept key is now given for every image of a lock (`keyring::give_held` no longer takes it), so a failed snapshot or write does not use it up.
 - **What it removes.** The second review's one-shot answer, its reordering of hibernate.rs (the key is again fetched after the snapshot, as MaK-WSL wrote it), and `/var/hibernate.salts` (no longer useful: no salt is reused).
 - **What did not change.** The 32/48-byte HibernateUser reply, the label (`LABEL`, keyd's own derivation), and the records' associated data.
-- **Kernel.** At a resume the kernel stirs its random numbers again (`random::resumed`: the CPU's random numbers, the new boot's counter, loop timings), so the resumed machine does not repeat the random numbers the image's boot handed out after the snapshot. If the generator's lock was held at the snapshot, the samples go through the pool instead. The log says which.
+- **Kernel.** At a resume the kernel stirs its random numbers again (`random::resumed`: the CPU's random numbers, the new boot's counter, loop timings), so the resumed machine does not repeat the random numbers the image's boot handed out after the snapshot. Always under the generator's own lock (fourth review): taken while the other CPUs are still parked if it is free, else after they go on, as the CPU that held it at the snapshot lets it go. The log says which.
 
 ## Bugs
 
@@ -132,6 +132,20 @@ It found no nonce reuse on normal paths. It confirmed the kernel change is fine 
    - A watcher whose peer has gone is dropped, the must-hear path included.
    - The log-in's backstop: a WOKE with no SUSPENDING heard for that sleep locks the ring (`RingLock`; this also covers a SUSPENDING lost on a watch that was taken again).
    - Tests: `must_hear_events_wait_for_room_in_their_order` (devices), `a_wake_with_no_suspend_before_it_locks_the_ring` (gui).
+
+### Bugs found by fourth review (the coordinator's, 2026-12-26)
+
+It confirmed salt2 and the nonces (every record, the header tag and the resume words under the image key; a swapped salt2 fails the tag; the version bound), when the salts are drawn, the reseed before userland, Pending's order and its overflow failing closed, the backstop, no passwd oracle and the in-place wipes. One real bug, and four hardening points, in new commits, no amend; each with a test that failed before it where it has a host test.
+
+17. **passwd's mend set aside a logged-out ring on any refused Session.** Bug 13's try took every refusal as "the new password does not open it". keyd's Session also refuses for "too soon after a wrong password" (its backoff), a full table, its disk, or no answer. After a cut, the user trying the old password (FORGED, backoff set) and the administrator then running `passwd` inside the backoff got the ring retired: its keys lost. Fixes:
+   - The try is three-way (`keyring::RingTry`: Opens, Forged, Other). Only FORGED, a real wrong password, sets the ring aside.
+   - Anything else is `PasswdDone::NotTried`: nothing written, the ring kept, and "the new password could not be tried on their key ring (WHY) - nothing changed, the ring kept. Run passwd NAME again in a while".
+   - The try now comes before the list is written, so NotTried changes nothing at all. A ring it opens with the list then not written is `RingAheadOfList`, as for a live one.
+   - Test: `passwd_never_sets_aside_a_ring_it_could_not_try` (and `passwd_with_a_lock_in_between_changes_nothing`'s order).
+18. **The kernel's reseed could land only in the 64-bit pool.** When the generator's lock was held at the snapshot, the third round's samples went to the lock-free pool, which carries 64 bits. Now `random::resumed` tries the lock while the other CPUs are still parked (so nothing runs before the stir); if a parked CPU held it, it is called again after they go on and waits for the lock. Booted only (random.rs is the kernel binary's).
+19. **Moves of secrets in hibernate and keyd.** `drop(k)` moved K before its Drop wiped it: now `crypto::ct::wipe(&mut k.0)` where it lies. keyd's kept key is made in its own slot (`HeldHibernate::hold_in`, `Ring::hibernate_key_into`, the master-key derivation `derive_from_master_into`), never moved through a Result and an Option. `HeldHibernate::hold` is now for tests only. The guard test on derivations from the master key counts the same three, through the in-place form. Test: `a_held_hibernation_key_is_made_where_it_is_kept`.
+20. **A holder never told SUSPENDING was said like a late one.** power now prints `[power] WARNING: NAME never got SUSPENDING (its channel stayed full) ...` for each holder whose kept SUSPENDING is still waiting at the round's end: for the log-in, the machine then sleeps with the ring unlocked. Not booted (it needs a full channel at a suspend).
+21. **The WOKE backstop missed a failed Lock.** A SUSPENDING heard whose Lock failed (keyd's channel full every try, keyd gone) left the machine asleep with the ring unlocked, and its WOKE locked nothing. `RingLock` now remembers a failed Lock (`lock_missed`) and its WOKE sends Lock again. Test: `a_wake_after_a_failed_lock_locks_the_ring`.
 
 ## Tests
 
@@ -272,6 +286,35 @@ Boots after the third review's fixes, one at a time through the boot slots, all 
 - users64-test: ann's `passwd bob` while he is out tries the new password on his ring first, which does not open it, then sets it aside as before.
 - Not booted: a WOKE with no SUSPENDING, a full watcher channel, and passwd's mend after a logout. All three are host-tested only.
 
+After the fourth review's fixes (2026-12-26):
+
+| Command | Result |
+|---|---|
+| `cd keyring && cargo test --release` | 47 passed: `passwd_never_sets_aside_a_ring_it_could_not_try`, `a_held_hibernation_key_is_made_where_it_is_kept`; the master-key guard test counts the in-place form |
+| `cd gui && cargo test --release --lib` | 328 passed: `a_wake_after_a_failed_lock_locks_the_ring` |
+| `cd devices && cargo test --release --lib`, servicefile, protocols | 173, 55 + 5, 51 passed |
+| `cd kernel/kernel64 && cargo test --lib --target x86_64-unknown-linux-gnu`; `make idl-check` | 770 passed, 3 ignored; idl-check passes |
+
+Hand mutants for the fourth review (`kl-mutants5.py`): **10 of 10 failed a test**:
+- a refused try setting the ring aside;
+- a refused try writing the list;
+- FORGED setting aside with the list not written;
+- a ring the new password opens set aside;
+- the list written before the try;
+- a failed hold leaving a slot;
+- a hold drawing no salt;
+- the backstop ignoring a failed Lock;
+- a failed Lock not remembered;
+- every Lock taken as missed.
+
+An eleventh mutant, an unlock not clearing `lock_missed`, survived. It was equivalent: every SUSPENDING sends a Lock whose answer sets the flag again. The clearing was removed.
+
+Boots after the fourth review's fixes, one at a time through the boot slots, all **passed** on the first run: `make hibernate-user64-test`, `make hibernate64-test`, `make users64-test`, `make suspend64-test`, `make power64-test`, `make quickboot64-test`.
+- Every resume logs `random numbers stirred again (0 from the CPU)` without the "after the other CPUs went on" variant: the lock was free while the CPUs were parked, and the stir came first.
+- users64-test: `passwd bob` while he is out sets his ring aside as before (the try said FORGED).
+- After the build for these boots, the "no keyd (keyring.admin) here" text for the try was added. It is only a message, checked with `cargo check`, not booted.
+- Not booted: a try refused for another reason than FORGED, a failed Lock before a sleep, and power's warning for a holder never told. All three are host-tested or read only.
+
 ## Not done
 
 - **CheckAsk's password field is not marked `secret`.** Not done: needs k218-wifi-2 (8ca49e375 brings tools/idl's `secret` marker; this base has none).
@@ -279,9 +322,12 @@ Boots after the third review's fixes, one at a time through the boot slots, all 
 - **The hibernation key kept while locked is an interim answer.** keyd holds one image key for its own salt for as long as the screen is locked, so a memory read of keyd then gives that image's key (not the ring's). The later design: at the lock keyd keeps only the public half of an X25519 key whose private half is sealed under the ring. A hibernate then seals the image key to that public key (ephemeral X25519, then HKDF), and nothing in memory can open the image until the password unlocks the ring. It needs a new image header version (MaK-WSL's K245) and no new keyd number. A hibernate while locked is not booted: no boot test has a user's session at hibernate (the path is host-tested, and chooser64-test sees keyd keep the key at the lock).
 - **The machine's message bytes are wiped, but not the senders' and receivers' own buffers** beyond what each program already does (the log-in, display and keyd wipe theirs).
 - **A watcher that never reads keeps power turning every 100 ms** while its kept SUSPENDING or WOKE waits (at most 4 kept), until the watcher goes. That is a light, bounded cost, chosen over dropping the events.
-- **Stack copies of K inside keyd.** The keyring crate returns Secrets by value (`derive`, `hibernate_key`, `HeldHibernate::hold`), so moved-from copies stay on keyd's stack until overwritten. Only the kept key's own storage and hibernate's keys are wiped where they lie.
-- **passwd's try after a logout counts as a failed log-in** in keyd's per-user waits when the new password does not open the ring. The ring is then set aside at once (retire drops the entry and its waits), so nothing is delayed in practice.
-- **The backstop locks the ring even when the screen is not locked.** After a WOKE with no SUSPENDING, the ring is locked and opens again only with a right password at the screen lock. If the display's own SUSPENDING was not lost, the screen locked at the suspend anyway; if it was, the user's programs see LOCKED until they lock and unlock the screen.
+- **Stack copies of K inside keyd.** The keyring crate returns Secrets by value elsewhere (`derive`, `hibernate_key` for an unlocked ring's answer), so moved-from copies stay on keyd's stack until overwritten. The kept key is made and wiped where it lies, and so are hibernate's keys.
+- **passwd's try after a logout is a Session like a log-in's.** keyd cannot tell it apart without a new request or flag (not taken here):
+  - When the new password does not open the ring, it counts as a failed log-in and sets the user's backoff. The ring is then set aside at once (retire drops the entry and its waits), so nothing is delayed - except when the list then cannot be written: the ring stays, and the user waits out one backoff.
+  - When it opens the ring, keyd wakes the WaitUser waits on it (a `hibernate resume` waiting for that user) just before the channel is let go of and the ring locked again. Such a resume then asks HibernateUser of a locked ring and is told LOCKED: it is not resumed then, and waits for the user's own log-in only if it is started again.
+- **A split in flight at the snapshot.** If a parked CPU held the generator's lock at the snapshot, that CPU's request and any random request on the other CPUs before the resume's stir takes the lock hand out keys from the image's generator (as the image's boot handed them out). Every split after the stir is from the stirred generator. With the lock free at the snapshot - the usual case - the stir comes before any other CPU runs.
+- **The backstop locks the ring even when the screen is not locked.** After a WOKE with no SUSPENDING, or after a sleep whose Lock failed, the ring is locked and opens again only with a right password at the screen lock. If the display's own SUSPENDING was not lost, the screen locked at the suspend anyway; if it was, the user's programs see LOCKED until they lock and unlock the screen.
 - **An old image (versions 2 to 4) on the disk at the first boot of this branch is not resumed**, and stays on the disk until the next image replaces it.
 - **A resume is refused if the user locks the screen in the fresh boot** before `hibernate resume` has the ring: WaitUser waits for an unlocked ring, and the fresh boot's lock locks it.
 - **A suspend during keyd's Argon2id at an unlock.** The log-in is waiting on keyd for that second or two and cannot say READY. The power service's wait may end first, and the machine then sleeps with the ring just unlocked. The Lock goes out at the wake.
@@ -322,8 +368,14 @@ Reviewed a fourth time after the third review's fixes and salt2, the whole new d
 - **Keys:** every image key is HKDF(K, a fresh salt2, the version's info). salt2 is covered by the header's tag and the resume words' seal. Old versions are refused by name. K and the image key are filled where they lie and wiped on drop. keyd's kept key is wiped in place on every path that lets it go, retire's swap_remove included.
 - **passwd:** each answer of keyd's maps to one outcome (Rewrapped, Refused, NotLive, NoRing, Failed, Unknown, NoKeyd). No path sets aside a ring the new password opens, and no path writes the list after an unanswered Rewrap.
 - **power:** no send waits. Kept events go out in order, and a gone peer is dropped. `wait_for_holders` no longer ends its round early on a short deadline (`Ok(None)` continues).
-- **Kernel:** the reseed takes the generator's lock only with `try_lock` (a parked CPU may have held it at the snapshot), otherwise it goes through the lock-free pool.
+- **Kernel:** the reseed takes the generator's lock only with `try_lock` (a parked CPU may have held it at the snapshot), otherwise it goes through the lock-free pool. (The fourth review replaced the pool path: bug 18.)
 - **Others' files:** devices/src/hibernate.rs and suspend_hold.rs, hibernate.rs and power.rs are MaK-WSL's K245 and suspend files. The salt2 format is MaK-WSL's design (mail 609), and the reorder from the second round is reverted.
+
+Reviewed a fifth time after the fourth review's fixes, the whole new diff as a reviewer before committing:
+- **passwd:** only FORGED retires a logged-out ring. Every other refusal, and no keyd, is NotTried with the reason, and nothing is written. The try comes before the list, so an Opens with the list not written is RingAheadOfList.
+- **Keys:** the kept key is made in keyd's slot and wiped there on every path. A failed hold leaves None. `derive_into` wipes the out bytes before HKDF writes them. hibernate wipes K in place.
+- **Kernel:** the stir takes the lock with try_lock while the other CPUs are parked, else with lock() after they go on (no deadlock: the boot CPU never holds it there). The samples are wiped after.
+- **power, log-in:** the warning reads only Pending's state. `lock_missed` is set by every Lock's answer, and read only at WOKE.
 
 Reviewed a third time after the second review's fixes, the whole new diff as a reviewer before committing:
 - **Nonce reuse:** one image per kept key. keyd's `give_held` takes it, and the image holds a keyd without it. hibernate's salt record is written before the first record is sealed, and a record it cannot write means no image.

@@ -602,13 +602,20 @@ fn the_hibernate_and_volume_keys_are_the_only_keys_derived_from_the_master_key()
     // a decision, made in review, with this count changed.
     let source = include_str!("lib.rs");
     let code: String = source.lines().filter(|line| !line.trim_start().starts_with("//")).collect::<Vec<_>>().join("\n");
-    assert_eq!(code.matches("derive::<S>(self.master()").count(), 1, "a derive straight from the master key");
-    assert_eq!(code.matches("derive::<S>(master").count(), 0, "a derive from the master key under another name");
+    // keyd-lock-1's fourth review: the one derive straight from the
+    // master key writes in place (`derive_into`, inside
+    // `derive_from_master_into`); `derive_from_master` and
+    // `hibernate_key` are wrappers over it - the same three derivations.
+    assert_eq!(code.matches("derive_into::<S>(self.master()").count(), 1, "a derive straight from the master key");
+    assert_eq!(code.matches("derive::<S>(self.master()").count(), 0, "a derive straight from the master key");
+    assert_eq!(code.matches("derive::<S>(master").count() + code.matches("derive_into::<S>(master").count(), 0, "a derive from the master key under another name");
+    assert_eq!(code.matches("self.derive_from_master_into::<").count(), 2, "derive_from_master_into called by more than derive_from_master and hibernate_key_into");
+    assert_eq!(code.matches("self.derive_from_master_into::<S>(Kind::Seal").count(), 1, "hibernate_key_into's seal key");
     // k184-rest-2, decided in review: a third, `volume_wrap_key`, kind
     // seal as the hibernate key - kept apart by its label, which begins
     // with another byte and has the same length (checked below).
-    assert_eq!(code.matches("self.derive_from_master::<").count(), 3, "derive_from_master called by more than hibernate_key, volume_key and volume_wrap_key");
-    assert_eq!(code.matches("self.derive_from_master::<S>(Kind::Seal").count(), 2, "only the hibernate and volume wrap keys are derived as seal keys");
+    assert_eq!(code.matches("self.derive_from_master::<").count(), 2, "derive_from_master called by more than volume_key and volume_wrap_key");
+    assert_eq!(code.matches("self.derive_from_master::<S>(Kind::Seal").count(), 1, "only the hibernate and volume wrap keys are derived as seal keys");
     assert_ne!(HIBERNATE_LABEL[0], VOLUME_WRAP_LABEL[0], "the two seal labels must differ in their first byte");
     assert_eq!(HIBERNATE_LABEL.len() + HIBERNATE_SALT, VOLUME_WRAP_LABEL.len() + VOLUME_ID, "same-length infos: neither a prefix of the other");
     assert_eq!(code.matches("self.derive_from_master::<S>(Kind::Derive").count(), 1, "the volume key alone is derived as a derive key");
@@ -1295,6 +1302,28 @@ fn a_held_hibernation_key_is_the_ring_s_for_its_own_salt() {
     }
 }
 
+/// keyd-lock-1's fourth review: the key kept at a lock made in keyd's
+/// own slot (`hold_in`), not moved there through a Result and an Option -
+/// the ring's key for the salt it picked; a locked ring leaves the slot
+/// empty.
+#[test]
+fn a_held_hibernation_key_is_made_where_it_is_kept() {
+    let mut disk = Disk::default();
+    let mut random = Counter(17);
+    let mut ring = Ring::new();
+    let mut slot = None;
+    assert!(HeldHibernate::hold_in::<Ours>(&mut slot, &ring, &mut random).is_err(), "a locked ring holds nothing");
+    assert!(slot.is_none());
+    ring.unlock::<Ours>(b"correct horse", &mut disk, &mut random).unwrap();
+    HeldHibernate::hold_in::<Ours>(&mut slot, &ring, &mut random).unwrap();
+    let mut data = Vec::new();
+    assert!(give_held(&mut slot, &mut data));
+    assert_eq!(data.len(), 48);
+    let salt: [u8; HIBERNATE_SALT] = data[..16].try_into().unwrap();
+    assert_ne!(salt, [0; HIBERNATE_SALT], "a salt drawn");
+    assert_eq!(&data[16..], ring.hibernate_key::<Ours>(&salt).unwrap().bytes());
+}
+
 /// keyd-lock-1's third review: the key kept at a lock is given for every
 /// image of that lock - each image has its own salt2, so a failed
 /// snapshot or write does not use it up - and dropping it wipes it where
@@ -1347,17 +1376,18 @@ fn an_image_key_comes_from_k_and_its_own_salt2() {
 }
 
 /// A keyd for `passwd`'s order: the user's ring, `unlocked` and held by
-/// `channels` sessions; `opens_new`: the new password already opens it.
+/// `channels` sessions; `opens_new`: what trying the new password on it
+/// says.
 struct PasswdKeyd {
     unlocked: bool,
     channels: u32,
-    opens_new: bool,
+    opens_new: RingTry,
     answer: Option<RewrapSaid>,
     steps: Vec<&'static str>,
 }
 
 fn keyd(unlocked: bool, channels: u32) -> PasswdKeyd {
-    PasswdKeyd { unlocked, channels, opens_new: false, answer: None, steps: Vec::new() }
+    PasswdKeyd { unlocked, channels, opens_new: RingTry::Forged, answer: None, steps: Vec::new() }
 }
 
 fn passwd_with(keyd: &mut PasswdKeyd, write_ok: bool) -> PasswdDone {
@@ -1412,7 +1442,7 @@ fn passwd_with_a_lock_in_between_changes_nothing() {
     // written, then the ring set aside.
     let mut k = keyd(false, 0);
     assert_eq!(passwd_with(&mut k, true), PasswdDone::Changed(RingAfter::SetAside(true)));
-    assert_eq!(k.steps, ["rewrap", "write", "try", "retire"]);
+    assert_eq!(k.steps, ["rewrap", "try", "write", "retire"]);
     let mut k = keyd(false, 0);
     assert_eq!(passwd_with(&mut k, false), PasswdDone::NothingChanged(RewrapSaid::NotLive));
     assert!(!k.steps.contains(&"retire"), "a ring set aside for a password never written");
@@ -1425,7 +1455,7 @@ fn passwd_with_a_lock_in_between_changes_nothing() {
 #[test]
 fn passwd_keeps_a_logged_out_ring_the_new_password_opens() {
     let mut k = keyd(false, 0);
-    k.opens_new = true;
+    k.opens_new = RingTry::Opens;
     assert_eq!(passwd_with(&mut k, true), PasswdDone::Changed(RingAfter::FollowsAlready));
     assert!(!k.steps.contains(&"retire"), "a ring the new password opens set aside: {:?}", k.steps);
     // No answer to a Rewrap that was sent: unknown, nothing written.
@@ -1443,4 +1473,30 @@ fn passwd_keeps_a_logged_out_ring_the_new_password_opens() {
     k.answer = Some(RewrapSaid::Failed);
     assert_eq!(passwd_with(&mut k, true), PasswdDone::NothingChanged(RewrapSaid::Failed));
     assert!(!k.steps.contains(&"write"));
+}
+
+/// keyd-lock-1's fourth review: the new password tried on a logged-out
+/// ring is refused for another reason than a wrong password - too soon
+/// after the old one was mistyped (keyd's backoff), its table full, its
+/// disk, no answer. The ring is never set aside for that (its keys would
+/// be lost), and nothing is written: the administrator is told to try
+/// again. Only FORGED sets it aside.
+#[test]
+fn passwd_never_sets_aside_a_ring_it_could_not_try() {
+    let mut k = keyd(false, 0);
+    k.opens_new = RingTry::Other;
+    assert_eq!(passwd_with(&mut k, true), PasswdDone::NotTried);
+    assert!(!k.steps.contains(&"retire"), "a ring set aside on a refusal that was not FORGED: {:?}", k.steps);
+    assert!(!k.steps.contains(&"write"), "the list written for a ring that could not be tried: {:?}", k.steps);
+    // Tried before the list is written: the new password opening it,
+    // then the list.
+    let mut k = keyd(false, 0);
+    k.opens_new = RingTry::Opens;
+    assert_eq!(passwd_with(&mut k, true), PasswdDone::Changed(RingAfter::FollowsAlready));
+    assert_eq!(k.steps, ["rewrap", "try", "write"]);
+    // Opens with it, the list not written: the ring is ahead of the list.
+    let mut k = keyd(false, 0);
+    k.opens_new = RingTry::Opens;
+    assert_eq!(passwd_with(&mut k, false), PasswdDone::RingAheadOfList);
+    assert!(!k.steps.contains(&"retire"));
 }

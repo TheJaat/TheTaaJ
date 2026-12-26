@@ -548,6 +548,10 @@ pub struct RingLock {
     /// A SUSPENDING came since the last WOKE: its WOKE locks nothing
     /// more. A WOKE with none before it locks the ring (third review).
     suspend_seen: bool,
+    /// The last Lock sent failed (keyd's channel full every try, keyd
+    /// gone): the ring may be unlocked though `locked` says the screen
+    /// needs the password. The next WOKE locks it again (fourth review).
+    lock_missed: bool,
 }
 
 /// How long the log-in runs after EVENT_SUSPENDING before it takes the
@@ -599,7 +603,7 @@ pub enum RingAction {
 impl RingLock {
     /// `ring`: whether the session has a ring to lock.
     pub fn new(ring: bool) -> RingLock {
-        RingLock { ring, locked: false, sleeping: false, sleeps: 0, sleep_seen_ms: None, suspend_seen: false }
+        RingLock { ring, locked: false, sleeping: false, sleeps: 0, sleep_seen_ms: None, suspend_seen: false, lock_missed: false }
     }
 
     /// Whether the log-in believes the ring locked.
@@ -662,8 +666,9 @@ impl RingLock {
                 // (lost on a full channel, or on a watch let go of): the
                 // ring was not locked for that sleep - locked now
                 // (third review, the backstop).
+                // So was a sleep whose Lock failed (fourth review).
                 let seen = core::mem::replace(&mut self.suspend_seen, false);
-                return if self.ring && !seen { RingAction::Lock } else { RingAction::Nothing };
+                return if self.ring && (!seen || self.lock_missed) { RingAction::Lock } else { RingAction::Nothing };
             }
             _ => {}
         }
@@ -683,7 +688,12 @@ impl RingLock {
     /// was not needed. An unlock refused leaves it locked until `known`.
     pub fn done(&mut self, action: RingAction, ok: bool) {
         match action {
-            RingAction::Lock => self.locked = true,
+            RingAction::Lock => {
+                self.locked = true;
+                self.lock_missed = !ok;
+            }
+            // `lock_missed` stays: every SUSPENDING sends a Lock again,
+            // whose answer sets it.
             RingAction::Unlock if ok => self.locked = false,
             _ => {}
         }
@@ -1178,5 +1188,41 @@ mod tests {
         assert_eq!(bound.on(RingEvent::Woke), RingAction::Lock);
         // No ring: nothing.
         assert_eq!(RingLock::new(false).on(RingEvent::Woke), RingAction::Nothing);
+    }
+
+    /// keyd-lock-1's fourth review: SUSPENDING was heard, but its Lock
+    /// failed (keyd's channel full every try, keyd gone) - the machine
+    /// slept with the ring unlocked. Its WOKE locks it, as a WOKE with no
+    /// SUSPENDING does; once a Lock went through, WOKE adds nothing.
+    #[test]
+    fn a_wake_after_a_failed_lock_locks_the_ring() {
+        let mut ring = RingLock::new(true);
+        assert_eq!(ring.on(RingEvent::Suspending), RingAction::Lock);
+        ring.done(RingAction::Lock, false);
+        assert_eq!(ring.on(RingEvent::Woke), RingAction::Lock, "slept with the ring unlocked, its Lock failed");
+        ring.done(RingAction::Lock, true);
+        // The next sleep's Lock went through: nothing more at its WOKE.
+        assert_eq!(ring.on(RingEvent::Suspending), RingAction::Lock);
+        ring.done(RingAction::Lock, true);
+        assert_eq!(ring.on(RingEvent::Woke), RingAction::Nothing);
+        // A screen lock's Lock that failed, then a sleep whose Lock went
+        // through: nothing at the WOKE.
+        let mut screen = RingLock::new(true);
+        assert_eq!(screen.on(RingEvent::ScreenLocked), RingAction::Lock);
+        screen.done(RingAction::Lock, false);
+        assert_eq!(screen.on(RingEvent::Suspending), RingAction::Lock);
+        screen.done(RingAction::Lock, true);
+        assert_eq!(screen.on(RingEvent::Woke), RingAction::Nothing);
+        // A failed Lock, a right password that unlocked, then a sleep
+        // whose Lock went through: nothing at the WOKE.
+        let mut opened = RingLock::new(true);
+        assert_eq!(opened.on(RingEvent::ScreenLocked), RingAction::Lock);
+        opened.done(RingAction::Lock, false);
+        let began = opened.begin_check();
+        assert_eq!(opened.on(RingEvent::Checked { answer: Check::Right, began }), RingAction::Unlock);
+        opened.done(RingAction::Unlock, true);
+        assert_eq!(opened.on(RingEvent::Suspending), RingAction::Lock);
+        opened.done(RingAction::Lock, true);
+        assert_eq!(opened.on(RingEvent::Woke), RingAction::Nothing);
     }
 }
