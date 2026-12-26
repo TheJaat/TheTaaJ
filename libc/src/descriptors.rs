@@ -209,6 +209,20 @@ pub(crate) fn input_unwant() {
     }
 }
 
+/// Before an exec (k45-tty-1's second review): an asking sent ahead
+/// taken back and its answer waited for (up to a second), then the keys
+/// this program was sent and did not read given back to the shell, for
+/// the next program to read first (taaj's `Input::give_back`). Not while
+/// another thread is reading (it holds the input).
+pub(crate) fn input_give_back() {
+    if let Some(mut input) = INPUT.try_lock() {
+        if let Some(input) = input.as_mut() {
+            input.unwant();
+            input.give_back(taaj::ticks() + 100);
+        }
+    }
+}
+
 /// Whether reading standard input would not wait - `(bytes, ended)` -
 /// and the channel to wait on until it would. None while another thread
 /// is reading it (and holds it): then only its channel is known.

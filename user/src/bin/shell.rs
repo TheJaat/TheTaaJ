@@ -813,6 +813,22 @@ struct Redirection {
 /// An input being sent to a program as its standard input, a piece at
 /// a time: where the next piece starts, and the piece that was made
 /// ready but has not fitted into the channel yet.
+/// A program's asking for the keyboard taken back (k45-tty-1's second
+/// review): `[UNWANTED, which]` on its input - the answer to its UNWANT,
+/// or the shell's own at `bg`. A full queue is waited for a while (the
+/// program reads its input as it waits); a program gone is nothing.
+fn unwanted(to: Handle, which: u8) {
+    let started = taaj::ticks();
+    loop {
+        match taaj::send(to, &[abi::stream::UNWANTED, which], &[]) {
+            Err(taaj::Error::QueueFull) if taaj::ticks() - started < 100 => {
+                let _ = taaj::wait_writable(to, Some(started + 100));
+            }
+            _ => return,
+        }
+    }
+}
+
 struct Feed {
     to: Handle,
     from: Supply,
@@ -3552,8 +3568,9 @@ impl Shell {
                     let job = &mut jobs[at];
                     let background = job.number != 0;
                     let mut wants_in_background = false;
+                    let mut told_mode = None;
                     if let Some(asking) = &mut job.feed {
-                        let mut message = [0u8; 16];
+                        let mut message = alloc::vec![0u8; abi::MESSAGE_MAX as usize];
                         match taaj::receive(asking.to, &mut message, &mut []) {
                             // From here on, what is typed is the
                             // program's - starting with whatever was
@@ -3581,8 +3598,26 @@ impl Shell {
                             // libc's asking ahead in a timed raw mode, on
                             // a change of mode or an exec): what is typed
                             // from now on is kept here for its next asking.
+                            // Answered, after any DATA already sent for it
+                            // (k45-tty-1's second review): until then the
+                            // program counts its asking as still asked.
                             Ok((1, _)) if message[0] == abi::stream::UNWANT => {
                                 asking.wanted = false;
+                                unwanted(asking.to, abi::stream::UNWANTED_ANSWER);
+                            }
+                            // Keys it was sent and did not read, before an
+                            // exec (k45-tty-1's second review): in front of
+                            // what is typed ahead, for the next program.
+                            Ok((n, _)) if n >= 1 && message[0] == abi::stream::GIVE_BACK => {
+                                if n > 1 {
+                                    self.typed_ahead.borrow_mut().push_front(message[1..n].to_vec());
+                                }
+                            }
+                            // The mode it set (k45-tty-1's review, from the
+                            // program itself since the second): kept with
+                            // its job, for `fg`.
+                            Ok((n, _)) if abi::stream::mode_told(&message[..n]).is_some() => {
+                                told_mode = abi::stream::mode_told(&message[..n]);
                             }
                             Ok(_) => {}
                             // The program has let go of its input.
@@ -3591,6 +3626,9 @@ impl Shell {
                                 job.feed = None;
                             }
                         }
+                    }
+                    if told_mode.is_some() {
+                        job.mode = told_mode;
                     }
                     if wants_in_background && !job.is_stopped() {
                         job.stop_for_input();
@@ -3604,14 +3642,6 @@ impl Shell {
                     Ok((n, _)) if abi::stream::resized(&input[..n]).is_some() => {
                         if let Some(size) = abi::stream::resized(&input[..n]) {
                             self.resized(size, jobs.iter().find(|job| job.number == 0));
-                        }
-                    }
-                    // A program set the terminal's mode (k45-tty-1's
-                    // review): kept with the foreground job, for `fg`.
-                    // Never a key.
-                    Ok((n, _)) if abi::stream::mode_told(&input[..n]).is_some() => {
-                        if let Some(job) = jobs.iter_mut().find(|job| job.number == 0) {
-                            job.mode = abi::stream::mode_told(&input[..n]);
                         }
                     }
                     // The panel's menu (K119), through the terminal: the
@@ -4016,12 +4046,15 @@ impl Shell {
             job.tell_place(self.tostop.get());
             job.resume();
             // Stopped while it waited for the keyboard (Ctrl+Z on `cat`):
-            // its question is still asked, and asked again of nobody - in
-            // the background it gets no keys. Stopped again at once, and
-            // said (SIGTTIN, K45), as a Unix job is when its read is tried
-            // again; `fg` is the way to answer it.
-            if job.wants_keyboard() {
-                job.stop_for_input();
+            // its question is taken back (k45-tty-1's second review:
+            // abi::stream::UNWANTED) - a program reading asks again, and
+            // asked in the background it is stopped (SIGTTIN, K45), as a
+            // Unix job is when its read is tried again; `fg` is the way to
+            // answer it. One that only asked ahead (libc's timed raw
+            // mode) and is not reading is left running.
+            if let Some(feed) = job.feed.as_mut().filter(|feed| feed.wanted && matches!(feed.from, Supply::Keyboard)) {
+                feed.wanted = false;
+                unwanted(feed.to, abi::stream::UNWANTED_BG);
             }
             job.text.clone()
         };
@@ -5140,9 +5173,6 @@ impl Shell {
                         self.resized(size, None);
                     }
                 }
-                // A mode a program set (k45-tty-1's review): no job to
-                // keep it for here. Never a key.
-                Ok((n, _)) if abi::stream::mode_told(&input[..n]).is_some() => {}
                 Ok((n, _)) => {
                     // The panel's menu (K119): a command line, as attend
                     // makes it.

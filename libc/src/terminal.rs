@@ -188,17 +188,32 @@ pub unsafe extern "C" fn __taaj_tty_mode_chars(fd: c_int, mode: c_int, chars: *c
     }
     let Some(screen) = terminal() else { return fail(ENOTTY) };
     let bits = (mode.max(0) & c_int::from(abi::display::MODE_DEFAULT)) as u8;
-    // The short form first, then the long one (k45-tty-1's review): a
-    // terminal that knows only the short form takes the mode from it and
-    // leaves the other - POSIX's tcsetattr succeeds when it could do any
-    // of what was asked - and one that knows both ends with the long
-    // form's characters (the short form's mode is the same, so nothing
-    // typed is sent twice).
-    if taaj::send(screen, &[abi::display::MODE, bits], &[]).is_err() || taaj::send(screen, &abi::display::mode_message(bits, &kept), &[]).is_err() {
+    // The long form only (k45-tty-1's second review): every receiver
+    // takes it - term, serial and the ssh pty all parse it with
+    // display::mode_of_message - and one message is one change: the
+    // short form sent first ran the default characters for a moment, and
+    // a full queue between the two left them for good. A full queue is
+    // waited out, as a write's is.
+    let long = abi::display::mode_message(bits, &kept);
+    if taaj::send_patiently(screen, &long).is_err() {
         return fail(EIO);
     }
+    tell_shell(&long);
     retime(timing_word(bits, &kept));
     0
+}
+
+/// The mode a program set told to its shell (abi::stream::MODE_TOLD, on
+/// the keyboard input - so the shell knows whose job's it is, k45-tty-1's
+/// second review), for `fg` to set again after Ctrl+Z. Only a program
+/// whose input is the keyboard; nothing if it cannot be sent.
+fn tell_shell(long: &[u8; abi::display::MODE_LONG]) {
+    if !taaj::input_is_keyboard() {
+        return;
+    }
+    if let Some(input) = taaj::stdin() {
+        let _ = taaj::send_patiently(input, &abi::stream::mode_told_message(long));
+    }
 }
 
 /// `READ_TIMED` set to `word` (k45-tty-1's review): a timed mode asks the

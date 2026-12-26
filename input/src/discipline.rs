@@ -262,17 +262,14 @@ impl Discipline {
     }
 
     /// A MODE message of either form (abi::display::mode_of_message):
-    /// false, and nothing changed, if it is not one. The long form - a
-    /// program's tcsetattr - is told to the reader too, after it is set
-    /// (abi::stream::MODE_TOLD, k45-tty-1's review): the shell keeps it
-    /// with the job, to set it again when `fg` brings the job back.
+    /// false, and nothing changed, if it is not one. (The shell hears of
+    /// a program's mode from the program, on its input -
+    /// abi::stream::MODE_TOLD, k45-tty-1's second review - not from here:
+    /// a terminal cannot tell whose job sent it.)
     pub fn mode_message(&mut self, message: &[u8], send: &mut impl FnMut(&[u8])) -> bool {
         match abi::display::mode_of_message(message) {
             Some((mode, chars)) => {
                 self.set_mode_and_chars(mode, chars, send);
-                if let Ok(long) = <&[u8; abi::display::MODE_LONG]>::try_from(message) {
-                    send(&abi::stream::mode_told_message(long));
-                }
                 true
             }
             None => false,
@@ -297,8 +294,19 @@ impl Discipline {
         if wanted == DISABLED {
             return false;
         }
-        let other_code = matches!(wanted, BACKSPACE | DELETE) && matches!(byte, BACKSPACE | DELETE) && !self.chars.contains(&byte);
+        let other_code = matches!(wanted, BACKSPACE | DELETE) && matches!(byte, BACKSPACE | DELETE) && !self.in_use(byte);
         byte == wanted || (index == CHAR_ERASE && other_code)
+    }
+
+    /// Whether `byte` is a special character in use now (k45-tty-1's
+    /// second review): VINTR, VQUIT and VSUSP under ISIG (SIGNALS),
+    /// VERASE, VKILL, VEOF and VWERASE in the canonical mode - never VMIN
+    /// or VTIME, which are numbers.
+    fn in_use(&self, byte: u8) -> bool {
+        let signals = [CHAR_INTR, CHAR_QUIT, CHAR_SUSP];
+        let editing = [CHAR_ERASE, CHAR_KILL, CHAR_EOF, CHAR_WERASE];
+        let used = |indexes: &[usize]| indexes.iter().any(|&index| self.chars[index] == byte);
+        (self.mode & SIGNALS != 0 && used(&signals)) || (self.mode & CANONICAL != 0 && used(&editing))
     }
 
     /// The shell's word for a signal key under SIGNALS (abi::stream's
@@ -1039,6 +1047,31 @@ mod tests {
         assert_eq!(sent, vec![b"a\n".to_vec()]);
     }
 
+    /// k45-tty-1's second review: only the characters in use make BS and
+    /// DEL two keys - VMIN or VTIME (numbers, not keys) equal to 0x08 or
+    /// 0x7f, or a signal character with ISIG off, leave Backspace's two
+    /// codes one key for VERASE.
+    #[test]
+    fn only_active_characters_part_bs_and_del() {
+        for index in [CHAR_MIN, CHAR_TIME] {
+            for code in [0x08, 0x7f] {
+                let mut discipline = with_chars(DEFAULT, &[(index, code)]);
+                let (_, sent) = run(&mut discipline, &[b"a", b"b", b"\x08", b"\n"]);
+                assert_eq!(sent, vec![b"a\n".to_vec()], "VMIN/VTIME {code:#x}: BS still erases");
+                let (_, sent) = run(&mut discipline, &[b"a", b"b", b"\x7f", b"\n"]);
+                assert_eq!(sent, vec![b"a\n".to_vec()], "VMIN/VTIME {code:#x}: DEL still erases");
+            }
+        }
+        // VINTR BS with ISIG off: not a key in use, so BS erases.
+        let mut discipline = with_chars(CANONICAL | ECHO, &[(CHAR_INTR, 0x08)]);
+        let (_, sent) = run(&mut discipline, &[b"a", b"b", b"\x08", b"\n"]);
+        assert_eq!(sent, vec![b"a\n".to_vec()]);
+        // With ISIG on it is VINTR's.
+        let mut discipline = with_chars(DEFAULT, &[(CHAR_INTR, 0x08)]);
+        let (_, sent) = run(&mut discipline, &[b"a", b"b", b"\x08"]);
+        assert_eq!(sent, vec![b"\x03".to_vec()]);
+    }
+
     /// k45-tty-1's review: a signal key at or above 0x80 is echoed as
     /// "M-" and its low half, not as a lone byte a screen cannot show.
     #[test]
@@ -1055,21 +1088,18 @@ mod tests {
         assert_eq!(shown, b"M-^?\n");
     }
 
-    /// k45-tty-1's review: the long form is told to the reader (the shell
-    /// keeps it for `fg`), after what the mode change sent; the short form
-    /// is not (the shell's own).
+    /// k45-tty-1's second review: a mode change sends the reader only
+    /// what was typed (the half line a raw mode lets go), never anything
+    /// about the mode - the shell hears of it from the program.
     #[test]
-    fn the_long_form_is_told_to_the_reader() {
+    fn a_mode_change_sends_only_what_was_typed() {
         let mut chars = CHARS_DEFAULT;
         chars[CHAR_INTR] = 0x18;
         let long = abi::display::mode_message(SIGNALS, &chars);
         let mut discipline = Discipline::new();
         let (_, mut sent) = typed_to(&mut discipline, &[b"a"]);
         discipline.mode_message(&long, &mut |b: &[u8]| sent.push(b.to_vec()));
-        assert_eq!(sent, vec![b"a".to_vec(), abi::stream::mode_told_message(&long).to_vec()]);
-        let mut sent = Vec::new();
-        discipline.mode_message(&[abi::display::MODE, DEFAULT], &mut |b: &[u8]| sent.push(b.to_vec()));
-        assert!(sent.is_empty());
+        assert_eq!(sent, vec![b"a".to_vec()]);
     }
 
     /// k45-tty-1's review: libc sends the short form, then the long one

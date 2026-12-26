@@ -35,6 +35,8 @@
  *   ctty: kill ^H, erase DEL: c
  *   ctty: no iexten - type a line            a b spc c d ctrl-w Enter
  *   ctty: no iexten: ab cd
+ *   ctty: vmin bs - type a line              a b ctrl-h c Enter, VMIN 8
+ *   ctty: vmin bs: ac                        (k45-tty-1's second review)
  *   ctty: eof ^E - type a ctrl-d b ctrl-e, then ctrl-e
  *   ctty: eof ^E: ab, then the end           last: the end is for good
  *   ctty: cc: all passed
@@ -51,6 +53,13 @@
  * its children in no other group, waitid(P_PGID), waitpid(0), and a group
  * that lives on in a grandchild after its members were waited for.
  *
+ * `ctty giveback` (k45-tty-1's second review): one byte of a typed line
+ * read, then an exec - the next program reads the rest of the line.
+ * Started with programs (an exec reads /bin/ctty and asks init):
+ *
+ *   ctty: giveback - type a line             x y z Enter
+ *   ctty: giveback: yz
+ *
  * `ctty stop` (k45-tty-1's review): a raw mode with VINTR ^X, stopped by
  * Ctrl+Z and brought back by `fg` - the mode and the characters still
  * the program's (TheTaaJ only: on Linux the terminal keeps them anyway):
@@ -64,6 +73,7 @@
  * hold (k45-tty-1's journal: run there in a pseudo-terminal). */
 
 #include <errno.h>
+#include <limits.h>
 #include <signal.h>
 #include <spawn.h>
 #include <stdio.h>
@@ -254,6 +264,23 @@ static int cc_checks(void)
     int kept = (n == 6 && memcmp(first, "ab cd\n", 6) == 0) || (n == 7 && memcmp(first, "ab cd\x17\n", 7) == 0);
     judge(kept, "no iexten: ab cd", "without IEXTEN, ^W erased a word");
 
+    /* VMIN is a number, not a key (the second review): VMIN 8 in the
+     * canonical mode leaves Backspace's BS erasing - TheTaaJ's VERASE
+     * takes both of the key's codes; Linux's tells them apart, so there
+     * ^H is a byte of the line. */
+    t = before;
+    t.c_cc[VMIN] = 0x08;
+    tcsetattr(0, TCSANOW, &t);
+    prompt("vmin bs - type a line");
+    memset(first, 0, sizeof first);
+    n = read(0, first, sizeof first - 1);
+#ifdef __linux__
+    int erased = n == 5 && memcmp(first, "ab\bc\n", 5) == 0;
+#else
+    int erased = n == 3 && memcmp(first, "ac\n", 3) == 0;
+#endif
+    judge(erased, "vmin bs: ac", "with VMIN 8, BS did not erase");
+
     /* Last: the end of the input is for good here - TheTaaJ's shell
      * closes the program's keyboard at it (k45-tty-1's review's run).
      * VEOF ^E: Ctrl+D no end of anything; ^E sends the half line, then
@@ -278,6 +305,10 @@ static int cc_checks(void)
 }
 
 static int group_checks_run, group_checks_failed;
+#ifndef __linux__
+/* libc's test hook (spawn.rs): the next child's number, the old one back. */
+extern int __taaj_test_next_child(int next);
+#endif
 
 static void group_check(int ok, const char *what)
 {
@@ -382,6 +413,20 @@ static void group_review_checks(posix_spawnattr_t *attributes)
             nanosleep(&tick, NULL);
     }
     group_check(gone, "review: the group is gone once the grandchild ended");
+#ifndef __linux__
+    /* The second review: a child's number is never this program's pid,
+     * even where the numbers meet (a kernel pid from 2^30 up), and none
+     * is given once they would wrap. Through libc's test hook. */
+    int saved = __taaj_test_next_child(getpid());
+    pid_t same = -1;
+    group_check(posix_spawnp(&same, nothing[0], NULL, NULL, nothing, environ) == 0 && same != getpid(),
+                "second review: a child's number is never this program's pid");
+    group_check(waitpid(same, &status, 0) == same, "second review: that child waited for");
+    __taaj_test_next_child(INT_MAX - 8);
+    pid_t none = -1;
+    group_check(posix_spawnp(&none, nothing[0], NULL, NULL, nothing, environ) == EAGAIN, "second review: no number left: EAGAIN");
+    __taaj_test_next_child(saved);
+#endif
 }
 
 /* posix_spawn's SETPGROUP (k45-tty-1). */
@@ -468,6 +513,49 @@ static int stop_checks(void)
     return cc_failed != 0;
 }
 
+/* `ctty giveback` (the second review): one byte of a line read, then an
+ * exec; `ctty givenback`, the program after it, reads the rest within 3
+ * seconds (raw, VMIN 0 VTIME 30, so that a lost rest is a failure, not a
+ * wait for ever). */
+static int giveback(void)
+{
+    char key = 0;
+    prompt("giveback - type a line");
+    if (read(0, &key, 1) != 1 || key != 'x') {
+        printf("ctty: giveback: FAILED: the first byte was %02x\n", (unsigned char)key);
+        return 1;
+    }
+    char *next[] = {self_name, "givenback", NULL};
+#ifdef __linux__
+    execvp(next[0], next);
+#else
+    execv("/bin/ctty", next); /* where the disk keeps programs, as cexec */
+#endif
+    printf("ctty: giveback: FAILED: exec: %s\n", strerror(errno));
+    return 1;
+}
+
+static int givenback(void)
+{
+    struct termios before, t;
+    char rest[16];
+    memset(rest, 0, sizeof rest);
+    tcgetattr(0, &before);
+    t = before;
+    t.c_lflag &= ~(tcflag_t)(ICANON | ECHO);
+    t.c_cc[VMIN] = 0;
+    t.c_cc[VTIME] = 30;
+    tcsetattr(0, TCSANOW, &t);
+    ssize_t n = read(0, rest, sizeof rest - 1);
+    tcsetattr(0, TCSANOW, &before);
+    if (n == 3 && memcmp(rest, "yz\n", 3) == 0) {
+        printf("ctty: giveback: yz\n");
+        return 0;
+    }
+    printf("ctty: giveback: FAILED: after the exec %zd bytes\n", n);
+    return 1;
+}
+
 int main(int argc, char **argv)
 {
     if (argc > 0 && argv[0])
@@ -480,6 +568,10 @@ int main(int argc, char **argv)
         return stop_checks();
     if (argc > 1 && strcmp(argv[1], "nothing") == 0)
         return 0;
+    if (argc > 1 && strcmp(argv[1], "giveback") == 0)
+        return giveback();
+    if (argc > 1 && strcmp(argv[1], "givenback") == 0)
+        return givenback();
     if (argc > 1 && strcmp(argv[1], "spawner") == 0)
         return spawner();
     printf("ctty: a terminal: in %d out %d err %d\n", isatty(0), isatty(1), isatty(2));

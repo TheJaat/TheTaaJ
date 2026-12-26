@@ -127,6 +127,7 @@ pub mod semaphores;
 /// Named semaphores' deciding (semopen-1): host-tested on its own.
 pub mod named;
 pub mod spawn;
+mod take_out;
 pub mod status;
 pub mod statvfs;
 pub mod quota;

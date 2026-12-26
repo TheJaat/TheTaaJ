@@ -1852,8 +1852,10 @@ int kill(pid_t process, int signal)
         return signal == 0 ? 0 : __taaj_signal_self(signal);
     }
     /* The process's: taken by any thread that does not block it. A
-     * child's number is never it (spawn.rs's CHILD_FIRST). */
-    if (process == getpid())
+     * child's number is never it (spawn.rs's CHILD_FIRST, and adopt skips
+     * it); a pid past INT_MAX reads as negative here, and a negative
+     * number is a group's (k45-tty-1's second review). */
+    if (process > 0 && process == getpid())
         return signal == 0 ? 0 : __taaj_signal_self(signal);
     /* A process group of this program's children (k45-tty-1: started by
      * posix_spawn with POSIX_SPAWN_SETPGROUP): every program in it. */

@@ -285,8 +285,12 @@ fn prune() {
             over.push(handle);
         }
     }
-    GROUPS.lock().retain(|member| member.child.is_some() || !over.contains(&member.group));
-    for handle in over {
+    // Only the entries this call took out are closed (k45-tty-1's second
+    // review): two threads pruning at once may both find a group over,
+    // and one handle must not be closed twice - the second close could
+    // close a handle number given out again meanwhile.
+    let removed = crate::take_out::take_out(&mut GROUPS.lock(), |member| member.child.is_none() && over.contains(&member.group), |member| member.group);
+    for handle in removed {
         let _ = taaj::close(handle);
     }
 }
@@ -340,11 +344,33 @@ pub extern "C" fn __taaj_signal_group(group: c_int, signal: c_int) -> c_int {
         if signal == 0 {
             return 0;
         }
-        found.iter().filter_map(|member| taaj::duplicate(member.group, abi::rights::KILL).ok()).collect()
+        let mut copies = Vec::new();
+        for member in found {
+            match taaj::duplicate(member.group, abi::rights::KILL) {
+                Ok(copy) => copies.push(copy),
+                Err(_) => {
+                    // No copy (out of handles): EAGAIN, as before the
+                    // review's round - nothing sent yet (k45-tty-1's
+                    // second review: errors said again, not 0).
+                    for copy in copies {
+                        let _ = taaj::close(copy);
+                    }
+                    return EAGAIN;
+                }
+            }
+        }
+        copies
     };
+    // A group the kernel refuses the signal to: ESRCH for one named by
+    // number, as before; in this program's own group the others still go
+    // and itself is signalled after (signal.c) - nothing to say there.
+    let mut refused = false;
     for handle in copies {
-        let _ = taaj::job_terminal_signal(handle, signal as u64);
+        refused |= taaj::job_terminal_signal(handle, signal as u64).is_err();
         let _ = taaj::close(handle);
+    }
+    if refused && !own {
+        return ESRCH;
     }
     // The own group's children with no group of their own here (popen's,
     // system's, or a start whose group could not be made): each itself.
@@ -380,6 +406,29 @@ fn scheduling(attributes: &Attributes) -> Result<Option<crate::sched::Level>, c_
 /// waiting for a child: any thread may start or wait for one.
 static CHILDREN: taaj::sync::Mutex<Vec<(c_int, Handle)>> = taaj::sync::Mutex::new(Vec::new());
 static NEXT_ID: AtomicI32 = AtomicI32::new(CHILD_FIRST);
+
+/// Children's numbers kept back from c_int's top (k45-tty-1's second
+/// review): a start is refused (EAGAIN) once fewer are left, before
+/// NEXT_ID could wrap to a negative number - kill(-N) names groups with
+/// those - with room for the starts other threads have begun.
+const IDS_KEPT: c_int = 1 << 16;
+
+/// Whether a child can still be given a number of its own: EAGAIN if not.
+fn ids_left() -> Result<(), c_int> {
+    if NEXT_ID.load(Ordering::Relaxed) < c_int::MAX - IDS_KEPT {
+        Ok(())
+    } else {
+        Err(EAGAIN)
+    }
+}
+
+/// For tests only (ctty's group checks, k45-tty-1's second review): the
+/// next child's number set to `next`; the number it would have had is
+/// returned, to be set back. Only a program's own numbering changes.
+#[no_mangle]
+pub extern "C" fn __taaj_test_next_child(next: c_int) -> c_int {
+    NEXT_ID.swap(next, Ordering::Relaxed)
+}
 /// The program images this process's starts have read (K212,
 /// images-1): a program started again from an unchanged file is not
 /// read again (taaj::images). Serves the process's namespace: replaced
@@ -894,6 +943,7 @@ unsafe fn spawn(
 /// (`process_group`), or None for a kernel group made by `start`. Kept
 /// by `adopt` once it started; on an error the caller's to close.
 fn run(path: &str, words: &[String], actions: &[Action], command: bool, environment: &[u8], level: Option<crate::sched::Level>, group: Option<(Option<c_int>, Handle)>) -> Result<c_int, c_int> {
+    ids_left()?;
     let name = words.first().cloned().unwrap_or_else(|| String::from(path));
     // The last Root action, if any: the new program's tree.
     let root = match actions.iter().rev().find_map(|action| if let Action::Root(path) = action { Some(path) } else { None }) {
@@ -921,7 +971,14 @@ fn run(path: &str, words: &[String], actions: &[Action], command: bool, environm
 /// the child is listed (k45-tty-1's review), so that no waitpid finds it
 /// without its group - and none that reaps it leaves the entry behind.
 pub(crate) fn adopt(process: Handle, group: Option<(Option<c_int>, Handle)>) -> c_int {
-    let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+    // Never this program's own number (k45-tty-1's second review): a
+    // kernel pid from 2^30 up could be one of these, and kill and getpgid
+    // must never mistake a child for the program or its group.
+    let me = crate::system::getpid();
+    let mut id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+    if id == me {
+        id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+    }
     let _ = taaj::process_notify_as(process, abi::signal::SIGCHLD, id as u64);
     if let Some((group_id, handle)) = group {
         GROUPS.lock().push(Member { child: Some(id), group_id: group_id.unwrap_or(id), group: handle });
@@ -2150,8 +2207,10 @@ impl abi::exec::Steps for Exec<'_> {
     fn hand_down(&mut self) -> Result<Standard, c_int> {
         // An asking for keys sent ahead (a raw mode timed by VMIN and
         // VTIME, k45-tty-1's review) taken back: the next program asks
-        // when it reads.
-        crate::descriptors::input_unwant();
+        // when it reads. What came for it and was not read goes back to
+        // the shell for the next program (k45-tty-1's second review) -
+        // the keyboard is not a channel a forwarder could carry.
+        crate::descriptors::input_give_back();
         // The keyboard as standard input (J57's last part): handed on as
         // Unix's exec leaves the terminal on descriptor 0. Here it is not
         // shared - typed lines go to whoever asked for them - and an exec
@@ -2740,6 +2799,12 @@ pub(crate) fn start_jobs(jobs: &[Job], input: Option<c_int>, mut output: Option<
     let mut reading = input;
     let mut failed = None;
     for (n, job) in jobs.iter().enumerate() {
+        // No number left for a child (k45-tty-1's second review).
+        if let Err(code) = ids_left() {
+            complain(&alloc::format!("{who}: {}: {}\n", job.words[0], describe(code)));
+            failed = Some(Failed::NotStarted(code));
+            break;
+        }
         let mut actions = Vec::new();
         if let Some(from) = reading {
             actions.push(Action::Dup2 { from, to: 0 });

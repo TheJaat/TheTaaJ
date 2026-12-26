@@ -369,10 +369,26 @@ pub struct Input {
     /// Whether the input is the keyboard: then nothing comes until it
     /// is asked for (abi::stream::WANT).
     keyboard: bool,
-    /// Whether it has been asked for, and has not come yet. One
-    /// asking, one line: a second would have the shell hold the next
-    /// line typed for a program that is not waiting for it.
-    asked: bool,
+    /// Whether it has been asked for, and has not come yet - and
+    /// whether an asking is being taken back (input's `asking`, the
+    /// protocol's rules, k45-tty-1's second review). One asking, one
+    /// line: a second would have the shell hold the next line typed for
+    /// a program that is not waiting for it.
+    asking: input::asking::Asking,
+}
+
+/// `message` sent on `channel`, waiting while its queue is full - as a
+/// write waits (k45-tty-1's second review: a WANT or UNWANT that found
+/// the queue full ended the input for good).
+pub fn send_patiently(channel: Handle, message: &[u8]) -> Result<(), Error> {
+    loop {
+        match send(channel, message, &[]) {
+            Err(Error::QueueFull) => {
+                wait_writable(channel, None)?;
+            }
+            other => return other,
+        }
+    }
 }
 
 /// This program's standard input. Make one, and keep it: a second one
@@ -383,7 +399,7 @@ pub fn input() -> Input {
         held: alloc::vec::Vec::new(),
         taken: 0,
         keyboard: input_is_keyboard(),
-        asked: false,
+        asking: input::asking::Asking::default(),
     }
 }
 
@@ -411,34 +427,57 @@ impl Input {
                 self.taken += n;
                 return n;
             }
-            let Some(channel) = self.channel else { return 0 };
             // A keyboard is asked before it is waited for. If the
             // asking cannot be sent, nobody is there to answer.
-            if self.keyboard && !self.asked {
-                if send(channel, &[abi::stream::WANT], &[]).is_err() {
-                    self.channel = None;
-                    return 0;
-                }
-                self.asked = true;
+            if !self.ask() {
+                return 0;
             }
+            let Some(channel) = self.channel else { return 0 };
             // Off the stack, uncleared: read no further than what came
             // (K295, message_buffer.rs).
             let mut message = message_buffer::MessageBuffer::uncleared();
             match receive(channel, &mut message[..], &mut []) {
                 // A message with no bytes in it is not the end: only a
                 // closed channel is. Go round again.
-                Ok((length, _)) if length >= 1 && message[0] == abi::stream::DATA => {
-                    self.asked = false;
-                    self.held.clear();
-                    self.held.extend_from_slice(&message[1..length]);
-                    self.taken = 0;
-                }
-                Ok(_) => {} // not part of the stream
+                Ok((length, _)) => self.take_in(&message[..length]),
                 Err(_) => {
                     self.channel = None;
                     return 0;
                 }
             }
+        }
+    }
+
+    /// A WANT sent if the keyboard is to be asked now (`Asking`'s
+    /// rules); false if it could not be - the input is over.
+    fn ask(&mut self) -> bool {
+        let Some(channel) = self.channel else { return false };
+        if self.keyboard && self.asking.should_ask() {
+            if send_patiently(channel, &[abi::stream::WANT]).is_err() {
+                self.channel = None;
+                return false;
+            }
+            self.asking.asked_now();
+        }
+        true
+    }
+
+    /// A message that came on the input taken in: DATA's bytes kept
+    /// after whatever is held and not yet handed out, UNWANTED's answer
+    /// noted (k45-tty-1's second review); anything else is not part of
+    /// the stream.
+    fn take_in(&mut self, message: &[u8]) {
+        match message {
+            [abi::stream::DATA, bytes @ ..] => {
+                self.asking.on_data();
+                self.held.drain(..self.taken);
+                self.taken = 0;
+                self.held.extend_from_slice(bytes);
+            }
+            [abi::stream::UNWANTED, which] if self.keyboard => {
+                self.asking.on_unwanted(*which == abi::stream::UNWANTED_ANSWER);
+            }
+            _ => {}
         }
     }
 
@@ -472,24 +511,57 @@ impl Input {
     /// already (k45-tty-1's review: libc's raw mode timed by VMIN and
     /// VTIME keeps one asking ahead of the reads).
     pub fn want_ahead(&mut self) {
-        let Some(channel) = self.channel else { return };
-        if self.keyboard && !self.asked {
-            if send(channel, &[abi::stream::WANT], &[]).is_err() {
-                self.channel = None;
-                return;
-            }
-            self.asked = true;
-        }
+        self.ask();
     }
 
     /// An asking sent ahead taken back (abi::stream::UNWANT, k45-tty-1's
     /// review): on a change to a mode whose reads are not timed, and
     /// before an exec - keys typed from now on are kept by the shell for
-    /// whoever asks next. Whatever was sent before it is read as usual.
+    /// whoever asks next. Whatever was sent before it is read as usual;
+    /// the asking counts until the shell's UNWANTED says it is taken
+    /// back (k45-tty-1's second review).
     pub fn unwant(&mut self) {
         let Some(channel) = self.channel else { return };
-        if self.keyboard && self.asked && send(channel, &[abi::stream::UNWANT], &[]).is_ok() {
-            self.asked = false;
+        if self.keyboard && self.asking.should_unwant() {
+            if send_patiently(channel, &[abi::stream::UNWANT]).is_err() {
+                self.channel = None;
+                return;
+            }
+            self.asking.unwanted_now();
+        }
+    }
+
+    /// Before an exec (k45-tty-1's second review): the UNWANT's answer
+    /// waited for, until `deadline` (ticks), every DATA sent before it
+    /// held; then what is held and not handed out given back to the
+    /// shell (abi::stream::GIVE_BACK), for the next program to read
+    /// first - kept here it would be lost at the swap. Only the
+    /// keyboard's: any other input is handed on as a channel.
+    pub fn give_back(&mut self, deadline: u64) {
+        let Some(channel) = self.channel else { return };
+        if !self.keyboard {
+            return;
+        }
+        while self.asking.settling() {
+            let mut message = message_buffer::MessageBuffer::uncleared();
+            match object_wait_until(&[channel], deadline) {
+                Ok(Some(_)) => match receive(channel, &mut message[..], &mut []) {
+                    Ok((length, _)) => self.take_in(&message[..length]),
+                    Err(_) => return,
+                },
+                _ => break, // no answer: an older shell, or none
+            }
+        }
+        let rest = self.take_held();
+        let mut message = alloc::vec::Vec::with_capacity(abi::stream::DATA_MAX + 1);
+        // Last piece first: the shell puts each in front.
+        for piece in rest.chunks(abi::stream::DATA_MAX).rev() {
+            message.clear();
+            message.push(abi::stream::GIVE_BACK);
+            message.extend_from_slice(piece);
+            if send_patiently(channel, &message).is_err() {
+                return;
+            }
         }
     }
 
@@ -510,14 +582,10 @@ impl Input {
             }
             // None: wait for ever. Some(0): only what is there now.
             let deadline = input::discipline::timed_read_deadline(min, time, got, started, last);
-            let Some(channel) = self.channel else { return got };
-            if self.keyboard && !self.asked {
-                if send(channel, &[abi::stream::WANT], &[]).is_err() {
-                    self.channel = None;
-                    return got;
-                }
-                self.asked = true;
+            if !self.ask() {
+                return got;
             }
+            let Some(channel) = self.channel else { return got };
             let mut message = message_buffer::MessageBuffer::uncleared();
             let received = match deadline {
                 None => receive(channel, &mut message[..], &mut []),
@@ -528,13 +596,7 @@ impl Input {
                 },
             };
             match received {
-                Ok((length, _)) if length >= 1 && message[0] == abi::stream::DATA => {
-                    self.asked = false;
-                    self.held.clear();
-                    self.held.extend_from_slice(&message[1..length]);
-                    self.taken = 0;
-                }
-                Ok(_) => {}
+                Ok((length, _)) => self.take_in(&message[..length]),
                 Err(_) => {
                     self.channel = None;
                     return got;
@@ -553,14 +615,10 @@ impl Input {
             if self.taken < self.held.len() {
                 return (true, false);
             }
-            let Some(channel) = self.channel else { return (false, true) };
-            if self.keyboard && !self.asked {
-                if send(channel, &[abi::stream::WANT], &[]).is_err() {
-                    self.channel = None;
-                    return (false, true);
-                }
-                self.asked = true;
+            if !self.ask() {
+                return (false, true);
             }
+            let Some(channel) = self.channel else { return (false, true) };
             if !matches!(poll(&[channel]), Ok(Some(_))) {
                 return (false, false);
             }
@@ -568,13 +626,7 @@ impl Input {
             // (K295, message_buffer.rs).
             let mut message = message_buffer::MessageBuffer::uncleared();
             match receive(channel, &mut message[..], &mut []) {
-                Ok((length, _)) if length >= 1 && message[0] == abi::stream::DATA => {
-                    self.asked = false;
-                    self.held.clear();
-                    self.held.extend_from_slice(&message[1..length]);
-                    self.taken = 0;
-                }
-                Ok(_) => {}
+                Ok((length, _)) => self.take_in(&message[..length]),
                 Err(_) => self.channel = None,
             }
         }
