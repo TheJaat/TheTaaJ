@@ -2452,14 +2452,20 @@ tpm64-test: iso64 cprogs64 tfstool-rs
 	@TFSTOOL=$(TFSTOOL_RS) $(KERNEL64_DIR)/scripts/tpm-test.sh $(ISO64_IMG) $(TPM64_LOG).disk $(TPM64_LOG)
 	@echo "tpm64-test passed"
 
-# The keyring's TPM copy (k182-3): the system ring sealed to PCRs 0, 7, 9,
-# unlocked at keyd's start, refused with another firmware (PCR 0) and
-# sealed again after the passphrase; then a boot without a TPM. Four
-# boots, one disk, one swtpm state. Passes with a message where swtpm is
-# not installed. In TEST64_PARTS (MaK-WSL's 305).
+# The keyring's TPM copy (k182-3): the system ring sealed to PCRs 0, 4, 7,
+# 9 and the TPM's counter (j102-kernel-1), unlocked at keyd's start,
+# refused with another firmware (PCR 0) and sealed again after the
+# passphrase - UEFI boots (OVMF), as keyd seals nothing to a PCR 9 no
+# loader measured; then a BIOS start with the TPM (nothing tried, nothing
+# sealed) and a boot without a TPM. Five boots, one disk, one swtpm
+# state. Passes with a message where swtpm is not installed. In
+# TEST64_PARTS (MaK-WSL's 305).
 KEYRINGTPM64_LOG = $(BUILD_DIR)/keyringtpm64.log
 .PHONY: keyringtpm64-test
 keyringtpm64-test: iso64 cprogs64 tfstool-rs
+ifneq ($(HAVE_CLANG),yes)
+	@echo "FAIL: the TPM copy needs a UEFI start, and the UEFI loader needs clang and lld (sudo apt install clang lld)"; exit 1
+endif
 	$(call make-test-disk,$(KEYRINGTPM64_LOG).disk)
 	@TFSTOOL=$(TFSTOOL_RS) $(KERNEL64_DIR)/scripts/keyring-tpm-test.sh $(ISO64_IMG) $(KEYRINGTPM64_LOG).disk $(KEYRINGTPM64_LOG)
 	@echo "keyringtpm64-test passed"
@@ -2477,18 +2483,23 @@ TPMUPDATE64_LOG = $(BUILD_DIR)/tpmupdate64.log
 TPMUPDATE64_DISK_BLOCKS = 20480
 OVMF_TPM_CODE = /usr/share/OVMF/OVMF_CODE_4M.fd
 OVMF_TPM_VARS = /usr/share/OVMF/OVMF_VARS_4M.fd
-.PHONY: tpmupdate64-test
-tpmupdate64-test: iso64 cprogs64 tfstool-rs
+# tools/tpm-legacy (fourth review): the copies an older keyd left, made
+# on the host through swtpm's TCP port, for the upgrade boots.
+TPM_LEGACY = tools/tpm-legacy/target/release/tpm-legacy
+.PHONY: tpm-legacy tpmupdate64-test
+tpm-legacy:
+	cd tools/tpm-legacy && cargo build --release
+tpmupdate64-test: iso64 cprogs64 tfstool-rs tpm-legacy
 ifneq ($(HAVE_CLANG),yes)
 	@echo "FAIL: the A/B kernels are the UEFI loader's, which needs clang and lld (sudo apt install clang lld)"; exit 1
 endif
 	$(call make-test-disk,$(TPMUPDATE64_LOG).disk,$(TPMUPDATE64_DISK_BLOCKS))
 	$(call put-boot,$(TPMUPDATE64_LOG).disk)
-	@TFSTOOL=$(TFSTOOL_RS) OVMF=$(OVMF_TPM_CODE) OVMF_VARS=$(OVMF_TPM_VARS) LOADER=$(UEFI_EFI) KERNEL=$(ISO64_DIR)/kernel/kernel.elf MKFS_FAT=$(MKFS_FAT) TPM_DEVICE=tpm-tis \
+	@TFSTOOL=$(TFSTOOL_RS) TPM_LEGACY=$(TPM_LEGACY) OVMF=$(OVMF_TPM_CODE) OVMF_VARS=$(OVMF_TPM_VARS) LOADER=$(UEFI_EFI) KERNEL=$(ISO64_DIR)/kernel/kernel.elf MKFS_FAT=$(MKFS_FAT) TPM_DEVICE=tpm-tis \
 	    $(KERNEL64_DIR)/scripts/tpm-update-test.sh $(TPMUPDATE64_LOG).disk $(TPMUPDATE64_LOG)
 	$(call make-test-disk,$(TPMUPDATE64_LOG).crb.disk,$(TPMUPDATE64_DISK_BLOCKS))
 	$(call put-boot,$(TPMUPDATE64_LOG).crb.disk)
-	@TFSTOOL=$(TFSTOOL_RS) OVMF=$(OVMF_TPM_CODE) OVMF_VARS=$(OVMF_TPM_VARS) LOADER=$(UEFI_EFI) KERNEL=$(ISO64_DIR)/kernel/kernel.elf MKFS_FAT=$(MKFS_FAT) TPM_DEVICE=tpm-crb \
+	@TFSTOOL=$(TFSTOOL_RS) TPM_LEGACY=$(TPM_LEGACY) OVMF=$(OVMF_TPM_CODE) OVMF_VARS=$(OVMF_TPM_VARS) LOADER=$(UEFI_EFI) KERNEL=$(ISO64_DIR)/kernel/kernel.elf MKFS_FAT=$(MKFS_FAT) TPM_DEVICE=tpm-crb \
 	    $(KERNEL64_DIR)/scripts/tpm-update-test.sh $(TPMUPDATE64_LOG).crb.disk $(TPMUPDATE64_LOG).crb
 	@echo "tpmupdate64-test passed"
 
@@ -5292,8 +5303,9 @@ ifeq ($(HAVE_A64_UEFI),yes)
 	$(MAKE) -C $(UEFI_DIR) ROOT_DIR=$(abspath bootloader) MONOCYPHER=$(abspath $(MONOCYPHER_DIR)) KEY_HEADER_DIR=$(abspath $(KERNEL_KEY_DIR)) aarch64
 	$(KERNEL_SIGN) sign $(KERNEL_KEY) $(KERNEL_A64_IMAGE)
 	@rm -f $(A64_ESP_IMG)
-	@# 32 MiB, as the installer's: the kernel is 8.4 MB, and crashrec-test
-	@# puts a second one beside it - 16 no longer held two (m1-fixes-1).
+	@# 32 MiB: the kernel is 8.4 MB, and crashrec-test puts a second one
+	@# beside it - 16 no longer held two (m1-fixes-1). (The installer's,
+	@# the PC's, is 64 MiB since j102-kernel-1.)
 	$(MKFS_FAT) -C -n $(ESP_LABEL) $(A64_ESP_IMG) $(A64_ESP_KIB) >/dev/null
 	$(call esp-files,$(A64_ESP_IMG),$(A64_ESP_FILES))
 else

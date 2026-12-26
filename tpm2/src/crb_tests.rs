@@ -387,7 +387,7 @@ fn sealing_and_unsealing_work_through_crb_against_swtpm() {
     let mut tpm = Tpm::new(Crb::new(Model::qemu(socket), BASE).unwrap());
     assert_eq!(tpm.random(16).unwrap().len(), 16);
     let pcrs = [0u8, 7];
-    let sealed = tpm.seal(b"a key that wraps keys", &pcrs).unwrap();
+    let sealed = tpm.seal(b"a key that wraps keys", &pcrs, None).unwrap();
     assert_eq!(tpm.unseal(&sealed).unwrap(), b"a key that wraps keys");
     tpm.pcr_extend(7, &[0x5A; 32]).unwrap();
     assert!(tpm.unseal(&sealed).is_err());

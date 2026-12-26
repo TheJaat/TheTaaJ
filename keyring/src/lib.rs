@@ -50,8 +50,16 @@
 //!   (`wrapped`), bound to the ring's directory. A new passphrase is one
 //!   write of that small file (`Ring::rewrap`), every kept key left as it
 //!   is - a password changed must not need 200 files written again, cut
-//!   anywhere between. Rewrapping a version 1 ring makes it a version 2
-//!   one with the same master key.
+//!   anywhere between. Rewrapping a version 1 ring makes it a version 3
+//!   one with the same master key;
+//! - version 3 (j102-kernel-1, second review): version 2's, and a check
+//!   sealed under the master key itself (`MASTER_CHECK_TEXT`), so that a
+//!   master key had another way - the TPM's copy - can be told as this
+//!   ring's or not without a kept key to open. A version 2 ring becomes a
+//!   version 3 one at its next unlock by the passphrase. After the check,
+//!   in the clear (third review), the TPM epoch counter's value at keyd's
+//!   last seal (0: none) - bound into the check's additional data, so it
+//!   is read before the unlock and believed only once the check opens.
 //!
 //! **Secrets are wiped**: every `Secret` when it is dropped, every key
 //! made for one message, and the passphrase's buffer by keyd.
@@ -116,6 +124,12 @@ const CHECK_TEXT: &[u8] = b"TheTaaJ keyring 1";
 const CHECK_AAD: &[u8] = b"TheTaaJ keyring check";
 /// What a kept key's seal is bound to, before its kind and name.
 const KEY_AAD: &[u8] = b"TheTaaJ keyring key";
+/// A version 3 ring's check (j102-kernel-1, second review): this text
+/// sealed under the master key, bound to MASTER_CHECK_AAD and the ring's
+/// directory - the master key's one other use beside sealing kept keys,
+/// whose additional data always starts with KEY_AAD.
+const MASTER_CHECK_TEXT: &[u8] = b"TheTaaJ keyring 3";
+const MASTER_CHECK_AAD: &[u8] = b"TheTaaJ keyring master check 3";
 
 /// What a version 2 ring's wrapped master key is bound to, before the
 /// ring's directory; and what Argon2id's key for it is made for.
@@ -289,6 +303,10 @@ pub trait Storage {
     fn write(&mut self, path: &str, bytes: &[u8]) -> Result<(), Error>;
     /// Gone; Ok if it was not there.
     fn remove(&mut self, path: &str) -> Result<(), Error>;
+    /// The file `from` named `to` instead, replacing what `to` named, in
+    /// one step - either name's file whole at a crash (third review: the
+    /// TPM's staged copies). NO_SUCH if `from` is not there.
+    fn rename(&mut self, from: &str, to: &str) -> Result<(), Error>;
     /// The names of the files (not directories) in `directory`.
     fn list(&mut self, directory: &str) -> Result<Vec<String>, Error>;
     fn make_directory(&mut self, path: &str) -> Result<(), Error>;
@@ -448,7 +466,8 @@ fn key_aad(kind: Kind, name: &str) -> Vec<u8> {
 }
 
 /// The ring's file, read: its version, parameters, salt, and what is
-/// sealed in it - version 1's check, or version 2's wrapped master key.
+/// sealed in it - version 1's check, or version 2's wrapped master key,
+/// or version 3's wrapped master key and then its check.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct RingFile {
     version: u8,
@@ -462,13 +481,63 @@ struct RingFile {
 const HEADER_LENGTH: usize = 8 + 1 + 12 + SALT;
 const CHECK_LENGTH: usize = NONCE + CHECK_TEXT.len() + TAG;
 const WRAPPED_LENGTH: usize = NONCE + 32 + TAG;
-/// A version 1 ring's file, and a version 2 one's.
+const MASTER_CHECK_LENGTH: usize = NONCE + MASTER_CHECK_TEXT.len() + TAG;
+/// A version 1 ring's file, a version 2 one's, and a version 3 one's
+/// (its check, then the epoch recorded: 16 bytes, `Epochs::bytes`).
 const RING_LENGTH: usize = HEADER_LENGTH + CHECK_LENGTH;
 const RING2_LENGTH: usize = HEADER_LENGTH + WRAPPED_LENGTH;
+const RING3_LENGTH: usize = RING2_LENGTH + MASTER_CHECK_LENGTH + 16;
+/// A version 3 file as the third review's keyd wrote it (never released):
+/// one epoch of 8 bytes after the check. Read, its epochs unknown; written
+/// again in the 16-byte form at the next record (fifth review).
+const RING3_OLD_LENGTH: usize = RING2_LENGTH + MASTER_CHECK_LENGTH + 8;
+
+/// What a version 3 ring's file records of the TPM's epoch counter
+/// (j102-kernel-1, third review), in the clear after its check and bound
+/// into it. 0 for none. Nothing of a seal's safety rests on it (eighth
+/// review: any file keyd ever wrote still opens, put back; `seal_steps`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Epochs {
+    /// The counter's value where keyd last moved it (third review): a
+    /// counter gone or below it was undefined or reset by something else.
+    pub moved: u64,
+}
+
+/// An epoch the ring's file does not tell (fifth review): a file whose
+/// check does not open, or the third review's 8-byte form. Never 0 -
+/// "none" - which an attacker could otherwise bring about by changing one
+/// byte of the check.
+pub const UNKNOWN: u64 = u64::MAX;
+
+impl Epochs {
+    /// Not told.
+    pub const UNKNOWN: Epochs = Epochs { moved: UNKNOWN };
+
+    /// The 16 bytes after the check: the counter's value, then 8 bytes
+    /// written as zeros and never read (the fourth to seventh reviews'
+    /// highest epoch sealed for, which the eighth review found unsafe to
+    /// rely on: a file put back says an older one).
+    fn bytes(&self) -> [u8; 16] {
+        let mut out = [0u8; 16];
+        out[..8].copy_from_slice(&self.moved.to_be_bytes());
+        out
+    }
+
+    fn of(bytes: &[u8]) -> Epochs {
+        Epochs { moved: u64::from_be_bytes(bytes[..8].try_into().expect("8 bytes")) }
+    }
+}
+
+/// A version 3 ring's check's additional data: MASTER_CHECK_AAD, then the
+/// ring's directory (a user's ring's check opens as no other's), then the
+/// epochs recorded (third review: changed, the check does not open).
+fn master_check_aad(directory: &str, epochs: Epochs) -> Vec<u8> {
+    [MASTER_CHECK_AAD, directory.as_bytes(), &epochs.bytes()].concat()
+}
 
 impl RingFile {
     fn encode(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(RING2_LENGTH);
+        let mut out = Vec::with_capacity(RING3_LENGTH);
         out.extend_from_slice(RING_MAGIC);
         out.push(self.version);
         out.extend_from_slice(&self.passes.to_le_bytes());
@@ -490,6 +559,8 @@ impl RingFile {
         let length = match version {
             1 => RING_LENGTH,
             2 => RING2_LENGTH,
+            3 if bytes.len() == RING3_OLD_LENGTH => RING3_OLD_LENGTH,
+            3 => RING3_LENGTH,
             _ => return Err(Error::Damaged),
         };
         if bytes.len() != length {
@@ -509,15 +580,84 @@ impl RingFile {
         Params { passes: self.passes, memory: self.memory, lanes: self.lanes }
     }
 
-    /// A new version 2 file: `master` wrapped under Argon2id's key for
-    /// `passphrase`, with a new salt and NEW_PARAMS, bound to `directory`.
-    fn wrapping<S: Suite>(master: &Secret, passphrase: &[u8], directory: &str, random: &mut dyn Random) -> Result<RingFile, Error> {
+    /// A new version 3 file: `master` wrapped under Argon2id's key for
+    /// `passphrase`, with a new salt and NEW_PARAMS, bound to `directory`,
+    /// and the master key's check, recording `epochs`.
+    fn wrapping<S: Suite>(master: &Secret, passphrase: &[u8], directory: &str, epochs: Epochs, random: &mut dyn Random) -> Result<RingFile, Error> {
         let mut salt = [0u8; SALT];
         random.fill(&mut salt)?;
-        let mut ring = RingFile { version: 2, passes: NEW_PARAMS.passes, memory: NEW_PARAMS.memory, lanes: NEW_PARAMS.lanes, salt, sealed: Vec::new() };
+        let mut ring = RingFile { version: 3, passes: NEW_PARAMS.passes, memory: NEW_PARAMS.memory, lanes: NEW_PARAMS.lanes, salt, sealed: Vec::new() };
         let key = argon2_key::<S>(passphrase, &ring, WRAP_INFO)?;
         ring.sealed = seal::<S>(&key, &wrap_aad(directory), master.bytes(), random)?;
+        ring.sealed.extend_from_slice(&seal::<S>(master, &master_check_aad(directory, epochs), MASTER_CHECK_TEXT, random)?);
+        ring.sealed.extend_from_slice(&epochs.bytes());
         Ok(ring)
+    }
+
+    /// A version 2 file made version 3 (its next unlock by the
+    /// passphrase), or a version 3 one's check made anew: the same
+    /// parameters, salt and wrapped key, and the check of `master` - the
+    /// key it was just opened to - recording `epochs`, after them.
+    fn with_check<S: Suite>(&self, master: &Secret, directory: &str, epochs: Epochs, random: &mut dyn Random) -> Result<RingFile, Error> {
+        if self.version != 2 && self.version != 3 {
+            return Err(Error::WrongKind);
+        }
+        let mut ring = self.clone();
+        ring.version = 3;
+        ring.sealed.truncate(WRAPPED_LENGTH);
+        ring.sealed.extend_from_slice(&seal::<S>(master, &master_check_aad(directory, epochs), MASTER_CHECK_TEXT, random)?);
+        ring.sealed.extend_from_slice(&epochs.bytes());
+        Ok(ring)
+    }
+
+    /// The epoch a version 3 file records (third review), as written -
+    /// not yet checked. A version 2 file is from before the counter was
+    /// recorded - keyd never moved it; the third review's 8-byte form is
+    /// not read (unknown). A version 1 file has no room to record it:
+    /// none.
+    fn epochs(&self) -> Epochs {
+        match self.version {
+            3 if self.sealed.len() == RING3_LENGTH - HEADER_LENGTH => Epochs::of(&self.sealed[self.sealed.len() - 16..]),
+            3 => Epochs::UNKNOWN,
+            _ => Epochs::default(),
+        }
+    }
+
+    /// The epochs believed with `master` (fifth review): a version 3
+    /// file's when its check opens, unknown when it does not; a version 1
+    /// or 2 file's as `epochs` says (no check covers them, and they say
+    /// only what an older file could).
+    fn believed<S: Suite>(&self, master: &Secret, directory: &str) -> Epochs {
+        match (self.version, self.checks::<S>(master, directory)) {
+            (3, Some(true)) | (1 | 2, _) => self.epochs(),
+            _ => Epochs::UNKNOWN,
+        }
+    }
+
+    /// Whether `master` is this ring's master key, by its file's check:
+    /// None for a version 2 file, which has none. Version 1's check is
+    /// sealed under the master key too. Version 3's covers the recorded
+    /// epoch.
+    fn checks<S: Suite>(&self, master: &Secret, directory: &str) -> Option<bool> {
+        let (aad, sealed, text): (Vec<u8>, &[u8], &[u8]) = match self.version {
+            1 => (CHECK_AAD.to_vec(), &self.sealed, CHECK_TEXT),
+            // Over the bytes after it as written: 16 (`Epochs::bytes`),
+            // or the third review's 8 (fifth review: still opens).
+            3 => (
+                [MASTER_CHECK_AAD, directory.as_bytes(), &self.sealed[WRAPPED_LENGTH + MASTER_CHECK_LENGTH..]].concat(),
+                &self.sealed[WRAPPED_LENGTH..WRAPPED_LENGTH + MASTER_CHECK_LENGTH],
+                MASTER_CHECK_TEXT,
+            ),
+            _ => return None,
+        };
+        Some(match open::<S>(master, &aad, sealed) {
+            Ok(mut opened) => {
+                let right = crypto::ct::equal(&opened, text);
+                crypto::ct::wipe(&mut opened);
+                right
+            }
+            Err(_) => false,
+        })
     }
 
     /// The master key this file and `passphrase` give: Forged if the
@@ -538,7 +678,7 @@ impl RingFile {
             }
             _ => {
                 let key = argon2_key::<S>(passphrase, self, WRAP_INFO)?;
-                let mut bytes = open::<S>(&key, &wrap_aad(directory), &self.sealed)?;
+                let mut bytes = open::<S>(&key, &wrap_aad(directory), &self.sealed[..WRAPPED_LENGTH])?;
                 let master = if bytes.len() == 32 { Secret::of(&bytes).ok_or(Error::Damaged) } else { Err(Error::Damaged) };
                 crypto::ct::wipe(&mut bytes);
                 master
@@ -564,7 +704,181 @@ pub const TPM_FILE: &str = "var/keys/ring.tpm";
 /// to the PCRs as they are at the same moment, so the kernel running
 /// then (the one an update falls back to) still unlocks the ring too.
 pub const TPM_NEXT_FILE: &str = "var/keys/ring.tpm.next";
+/// The copies staged (third review): written for the counter's next
+/// value before keyd moves it, renamed over TPM_FILE and TPM_NEXT_FILE
+/// once it moved - or at the next start, if the counter is at their
+/// epoch then - and removed if it is not. Until the counter moves the
+/// copies in place, sealed for its value now, still unseal.
+pub const TPM_STAGED_FILE: &str = "var/keys/ring.tpm.new";
+pub const TPM_NEXT_STAGED_FILE: &str = "var/keys/ring.tpm.next.new";
+/// The kernels that came up in slots A and B (j102-kernel-1, review): the
+/// SHA-256 of each slot's file the last time a start of it came up and
+/// keyd checked it against PCR 9. Sealed under the master key - the EFI
+/// system partition the slots live on is not authenticated, so this is
+/// what `kernels back` is checked against before keyd seals a copy for
+/// the kernel before. Bound (second review) to the TPM's epoch and the
+/// volume's id: a record kept from before the last copies were sealed, or
+/// from another disk, opens as none.
+pub const KERNELS_FILE: &str = "var/keys/kernels";
+const KERNELS_MAGIC: &[u8; 8] = b"TAAJKRN2";
+/// Its sealing's additional data, before the epoch and the volume id:
+/// unlike KEY_AAD's ("...key") from its 18th byte, so a kept key's file
+/// opens nothing here, nor this there.
+const KERNELS_AAD: &[u8] = b"TheTaaJ keyring kernels 2";
+
+/// What the record of kernels is bound to (second review): the TPM's
+/// epoch counter as the record was written, and the system volume's id
+/// (zeros for a volume without one).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct KernelsBound {
+    pub epoch: u64,
+    pub volume: [u8; VOLUME_ID],
+}
+
+fn kernels_aad(bound: &KernelsBound) -> Vec<u8> {
+    let mut aad = Vec::with_capacity(KERNELS_AAD.len() + 8 + VOLUME_ID);
+    aad.extend_from_slice(KERNELS_AAD);
+    aad.extend_from_slice(&bound.epoch.to_be_bytes());
+    aad.extend_from_slice(&bound.volume);
+    aad
+}
 const TPM_MAGIC: &[u8; 8] = b"TAAJTPM1";
+
+/// What settling the TPM's copies with the kernel running takes
+/// (j102-kernel-1, review and second review: keyd's KernelSettle, its
+/// own clock, a refused try's TpmForgetNext, TpmNext for the kernel
+/// running). The copy for the next start only ever unlocks a start of
+/// another kernel, and the first copy, if it did not unseal at this
+/// start, is the kernel before's: both must end - and a file removed
+/// ends nothing if a copy of it was kept, so ending is sealing the first
+/// copy anew and moving the TPM's epoch on, which needs the ring
+/// unlocked.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Settle {
+    /// Nothing to end: the first copy unseals now, no next start's copy
+    /// is kept, and no settle is owed.
+    Nothing,
+    /// Seal the first copy anew, move the epoch on, remove the next
+    /// start's file.
+    Reseal,
+    /// Locked: owed until the unlock - and the next start's file removed
+    /// now if `forget_next` (the first copy unseals at this start, so
+    /// nothing this kernel needs goes with it).
+    Wait { forget_next: bool },
+}
+
+/// tpm2's magic for a secret sealed with an epoch (`TPME`), which keyring
+/// does not depend on to read.
+const SEALED_EPOCH_MAGIC: &[u8] = b"TPME";
+
+/// Whether the TPM's epoch counter, at `counter` (None: not defined),
+/// stands where the ring's file says keyd last moved it, `recorded` (0:
+/// never - a ring from before the counter, or never sealed): at it or
+/// above (third review). Not: something else undefined the counter, or
+/// reset the TPM - and keyd then tries no copy, so that one sealed with
+/// no epoch, which only a counter's existence ends, never comes back.
+///
+/// UNKNOWN (fifth review: the file does not tell): stands only where the
+/// counter is there - every copy with no epoch is then ended by it, and
+/// every copy with one by its policy.
+pub fn counter_stands(recorded: u64, counter: Option<u64>) -> bool {
+    match recorded {
+        0 => true,
+        UNKNOWN => counter.is_some(),
+        recorded => counter.is_some_and(|counter| counter >= recorded),
+    }
+}
+
+/// The two values of a seal (eighth review): the counter, read at
+/// `counter`, is first moved to `first` - confirmed there - and only then
+/// are copies sealed for `epoch`, one above it, staged, the counter moved
+/// to `epoch`, and the copies put in place.
+///
+/// The invariant, from the TPM alone - nothing the ring's file says, which
+/// may be put back from any time, is needed for it: a copy for `e` is
+/// written only after the counter was confirmed at `e - 1`. So any later
+/// seal reads the counter at `e - 1` or above, seals for `e + 1` or above,
+/// and completes past `e`: after a seal completes only its own copies
+/// unseal (a copy for N unseals only while the counter is at most N), and
+/// a seal cut off before its copies are staged leaves none.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SealSteps {
+    /// Where the counter is moved before anything is sealed.
+    pub first: u64,
+    /// The epoch the copies are sealed for: `first` + 1.
+    pub epoch: u64,
+}
+
+/// The seal's steps from the counter at `counter`. Two increments a seal:
+/// cut off after the first and before the copies are staged, a seal has
+/// ended the copies in place and left none - the passphrase at the next
+/// start; cut off after the staging, the start after rolls them forward
+/// (`staged_fate`). None where the counter would pass its end.
+pub fn seal_steps(counter: u64) -> Option<SealSteps> {
+    let first = counter.checked_add(1)?;
+    Some(SealSteps { first, epoch: first.checked_add(1)? })
+}
+
+/// Where TpmForget moves the TPM's counter, read at `counter` (ninth
+/// review): two above it, past every copy keyd could have sealed - a
+/// copy is for at most one above the counter (a seal cut off between its
+/// increments, its staged files kept and put back), and one increment
+/// would leave that one unsealing. None where the counter would pass its
+/// end.
+pub fn forget_target(counter: u64) -> Option<u64> {
+    counter.checked_add(2)
+}
+
+/// What a start does with copies a seal staged (`resolve_staged`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StagedFate {
+    /// The counter is at their epoch (the seal's increment happened) and
+    /// every staged file is whole: put in place.
+    Promote,
+    /// The counter is one below it and the staged files are whole
+    /// (fourth review): incremented once, then put in place - rolled
+    /// forward, as the seal meant. Never more (eighth review): a seal
+    /// stages copies for one above the counter it confirmed.
+    RollForward,
+    /// The counter passed them, or is gone, or more than one below them
+    /// (no seal of keyd's stages those), or a staged file is not whole
+    /// (never one keyd wrote: put in place it would be DAMAGED): removed.
+    Drop,
+}
+
+/// The fate of copies staged for `staged` (None: not readable) where the
+/// counter is at `counter` (None: not defined), `whole` whether every
+/// staged file decodes and is for that epoch.
+pub fn staged_fate(staged: Option<u64>, counter: Option<u64>, whole: bool) -> StagedFate {
+    match (staged, counter) {
+        (Some(staged), Some(counter)) if whole && staged == counter => StagedFate::Promote,
+        (Some(staged), Some(counter)) if whole && counter.checked_add(1) == Some(staged) => StagedFate::RollForward,
+        _ => StagedFate::Drop,
+    }
+}
+
+/// `first_unseals`: the first copy unsealed at this start, or was sealed
+/// to its PCRs since. `next_kept`: a copy for the next start is (its file
+/// is there). `owed`: a settle asked while locked. `unlocked`: the system
+/// ring is.
+pub fn settle(first_unseals: bool, next_kept: bool, owed: bool, unlocked: bool) -> Settle {
+    if first_unseals && !next_kept && !owed {
+        Settle::Nothing
+    } else if unlocked {
+        Settle::Reseal
+    } else {
+        Settle::Wait { forget_next: first_unseals && next_kept }
+    }
+}
+
+/// Slot `slot`'s place in the record: A first, then B.
+fn kernel_index(slot: u8) -> Result<usize, Error> {
+    match slot {
+        b'a' => Ok(0),
+        b'b' => Ok(1),
+        _ => Err(Error::BadName),
+    }
+}
 const TPM_AAD: &[u8] = b"TheTaaJ keyring tpm 1";
 /// The most a TPM's sealed object may take in the copy's file: tpm2's
 /// `Sealed` is a few hundred bytes.
@@ -679,7 +993,26 @@ impl Ring {
         }
         match storage.read(&self.ring_file())? {
             Some(bytes) => {
-                let master = RingFile::decode(&bytes)?.master::<S>(passphrase, &self.directory)?;
+                let file = RingFile::decode(&bytes)?;
+                let master = file.master::<S>(passphrase, &self.directory)?;
+                // A version 2 ring gets its check (second review): what
+                // tells the TPM's copy's master key as this ring's - and
+                // a version 3 one whose check does not open, a new one.
+                // Not written, it is tried again at the next unlock. The
+                // epoch a check that does not open covered is not believed
+                // (fourth review's review: written under the new check it
+                // would be, raised or lowered): UNKNOWN, as
+                // `checked_epochs` reads it (fifth review: not none); keyd
+                // records it again at its next seal. A version 2 file's
+                // too (sixth review: 0, "never moved", under a check that
+                // opens, would keep a copy with no epoch unsealing with
+                // the counter undefined): UNKNOWN, so a copy is tried only
+                // with the counter there.
+                if file.version == 2 || (file.version == 3 && file.checks::<S>(&master, &self.directory) != Some(true)) {
+                    if let Ok(checked) = file.with_check::<S>(&master, &self.directory, Epochs::UNKNOWN, random) {
+                        let _ = storage.write(&self.ring_file(), &checked.encode());
+                    }
+                }
                 self.master = Some(master);
                 Ok(Unlocked::Opened)
             }
@@ -692,7 +1025,7 @@ impl Ring {
                     return Err(Error::Damaged);
                 }
                 let master = make_for(Kind::Seal, random)?;
-                let ring = RingFile::wrapping::<S>(&master, passphrase, &self.directory, random)?;
+                let ring = RingFile::wrapping::<S>(&master, passphrase, &self.directory, Epochs::default(), random)?;
                 storage.make_directory("var")?;
                 storage.make_directory(DIRECTORY)?;
                 if self.directory != DIRECTORY {
@@ -707,16 +1040,65 @@ impl Ring {
     }
 
     /// The master key wrapped again under `passphrase` (a password
-    /// changed, users-4): the ring's file written once, as version 2,
+    /// changed, users-4): the ring's file written once, as version 3,
     /// with a new salt; every kept key left as it is. Refused while
-    /// locked. A version 1 ring becomes a version 2 one with the same
+    /// locked. A version 1 ring becomes a version 3 one with the same
     /// master key, so its kept keys still open.
     pub fn rewrap<S: Suite>(&self, passphrase: &[u8], storage: &mut dyn Storage, random: &mut dyn Random) -> Result<(), Error> {
         if passphrase.is_empty() || passphrase.len() > PASSPHRASE_MAX {
             return Err(Error::Length);
         }
         let master = self.master()?;
-        let ring = RingFile::wrapping::<S>(master, passphrase, &self.directory, random)?;
+        let ring = RingFile::wrapping::<S>(master, passphrase, &self.directory, self.checked_epochs::<S>(storage).unwrap_or(Epochs::UNKNOWN), random)?;
+        storage.write(&self.ring_file(), &ring.encode())
+    }
+
+    /// The TPM epoch the ring's file records (third review: the counter's
+    /// value at keyd's last seal; 0 where none is), read while locked too
+    /// - not checked: a changed one makes the TPM's copy FORGED by the
+    /// ring's check (`master_of_copy`). 0 with no file, and for a file
+    /// that is no version 3 one.
+    pub fn recorded_epoch(&self, storage: &mut dyn Storage) -> Result<u64, Error> {
+        match storage.read(&self.ring_file())? {
+            Some(bytes) => Ok(RingFile::decode(&bytes)?.epochs().moved),
+            None => Ok(0),
+        }
+    }
+
+    /// The epoch recorded, believed (`RingFile::believed`): UNKNOWN where
+    /// the file's check does not open (fifth review: not none), and with no
+    /// file (unlocked, the file is missing: `rewrap` writes a new one).
+    /// Unlocked.
+    pub fn checked_epochs<S: Suite>(&self, storage: &mut dyn Storage) -> Result<Epochs, Error> {
+        let master = self.master()?;
+        let Some(bytes) = storage.read(&self.ring_file())? else { return Ok(Epochs::UNKNOWN) };
+        Ok(RingFile::decode(&bytes)?.believed::<S>(master, &self.directory))
+    }
+
+    /// `epoch` recorded in the ring's file as where keyd moved the TPM's
+    /// counter (third review): written after it moved it there. The
+    /// system ring only, unlocked; a version 2 file becomes version 3.
+    /// WRONG_KIND for a version 1 ring, which has no room for it
+    /// (rewrapped by a new passphrase, it is version 3).
+    pub fn record_epoch<S: Suite>(&self, epoch: u64, storage: &mut dyn Storage, random: &mut dyn Random) -> Result<(), Error> {
+        self.record::<S>(|_| Epochs { moved: epoch }, storage, random)
+    }
+
+    /// The ring's file with its epoch made `change(as checked)`.
+    fn record<S: Suite>(&self, change: impl Fn(Epochs) -> Epochs, storage: &mut dyn Storage, random: &mut dyn Random) -> Result<(), Error> {
+        if !self.is_system() {
+            return Err(Error::WrongKind);
+        }
+        let master = self.master()?;
+        let file = RingFile::decode(&storage.read(&self.ring_file())?.ok_or(Error::Damaged)?)?;
+        let now = file.believed::<S>(master, &self.directory);
+        let epochs = change(now);
+        // Written unless the file already says it, checked, in the
+        // 16-byte form.
+        if file.sealed.len() == RING3_LENGTH - HEADER_LENGTH && file.checks::<S>(master, &self.directory) == Some(true) && epochs == now {
+            return Ok(());
+        }
+        let ring = file.with_check::<S>(master, &self.directory, epochs, random)?;
         storage.write(&self.ring_file(), &ring.encode())
     }
 
@@ -741,6 +1123,84 @@ impl Ring {
     /// unlocked.
     pub fn keep_tpm_next<S: Suite>(&self, key: &Secret, sealed: &[u8], storage: &mut dyn Storage, random: &mut dyn Random) -> Result<(), Error> {
         self.keep_tpm_in::<S>(TPM_NEXT_FILE, key, sealed, storage, random)
+    }
+
+    /// The copies staged for the counter's next value (third review):
+    /// `first` to TPM_STAGED_FILE, and `next` - a copy for the next start -
+    /// to TPM_NEXT_STAGED_FILE, each wrapped under its key as
+    /// `keep_tpm_copy` does. A next copy staged before goes, so that
+    /// promoting never puts an older one in place. The system ring only,
+    /// unlocked.
+    pub fn stage_tpm_copies<S: Suite>(&self, first: (&Secret, &[u8]), next: Option<(&Secret, &[u8])>, storage: &mut dyn Storage, random: &mut dyn Random) -> Result<(), Error> {
+        if !self.is_system() {
+            return Err(Error::WrongKind);
+        }
+        // Locked: refused before anything is removed.
+        self.master()?;
+        storage.remove(TPM_NEXT_STAGED_FILE)?;
+        self.keep_tpm_in::<S>(TPM_STAGED_FILE, first.0, first.1, storage, random)?;
+        if let Some((key, sealed)) = next {
+            self.keep_tpm_in::<S>(TPM_NEXT_STAGED_FILE, key, sealed, storage, random)?;
+        }
+        Ok(())
+    }
+
+    /// A copy staged, if any (`tpm_copy`'s rules): the first, else the
+    /// next start's - both are sealed for the same epoch. Read while
+    /// locked too.
+    pub fn tpm_staged(&self, storage: &mut dyn Storage) -> Result<Option<TpmCopy>, Error> {
+        if !self.is_system() {
+            return Ok(None);
+        }
+        let bytes = match storage.read(TPM_STAGED_FILE)? {
+            Some(bytes) => Some(bytes),
+            None => storage.read(TPM_NEXT_STAGED_FILE)?,
+        };
+        bytes.map(|bytes| TpmCopy::decode(&bytes)).transpose()
+    }
+
+    /// Both staged copies, each if there: the first, the next start's.
+    /// DAMAGED if either is not one keyd wrote. Read while locked too.
+    pub fn staged_copies(&self, storage: &mut dyn Storage) -> Result<(Option<TpmCopy>, Option<TpmCopy>), Error> {
+        if !self.is_system() {
+            return Ok((None, None));
+        }
+        let first = storage.read(TPM_STAGED_FILE)?.map(|bytes| TpmCopy::decode(&bytes)).transpose()?;
+        let next = storage.read(TPM_NEXT_STAGED_FILE)?.map(|bytes| TpmCopy::decode(&bytes)).transpose()?;
+        Ok((first, next))
+    }
+
+    /// The staged copies put in place (the counter is at their epoch):
+    /// each renamed over its file, the next start's first - each rename
+    /// whole, so a crash between leaves the rest staged, and promoting
+    /// again finishes it. A next start's file in place with none staged
+    /// stays: sealed for an epoch the counter passed, it no longer
+    /// unseals, and settling removes it. Locked too (nothing is opened).
+    /// False with nothing staged.
+    pub fn promote_staged(&self, storage: &mut dyn Storage) -> Result<bool, Error> {
+        if !self.is_system() {
+            return Err(Error::WrongKind);
+        }
+        let mut any = false;
+        for (staged, file) in [(TPM_NEXT_STAGED_FILE, TPM_NEXT_FILE), (TPM_STAGED_FILE, TPM_FILE)] {
+            if storage.read(staged)?.is_some() {
+                storage.rename(staged, file)?;
+                any = true;
+            }
+        }
+        Ok(any)
+    }
+
+    /// The staged copies removed (the counter never reached their epoch,
+    /// or passed it): false if none was there. Locked too.
+    pub fn drop_staged(&self, storage: &mut dyn Storage) -> Result<bool, Error> {
+        if !self.is_system() {
+            return Err(Error::WrongKind);
+        }
+        let there = storage.read(TPM_STAGED_FILE)?.is_some() || storage.read(TPM_NEXT_STAGED_FILE)?.is_some();
+        storage.remove(TPM_NEXT_STAGED_FILE)?;
+        storage.remove(TPM_STAGED_FILE)?;
+        Ok(there)
     }
 
     fn keep_tpm_in<S: Suite>(&self, file: &str, key: &Secret, sealed: &[u8], storage: &mut dyn Storage, random: &mut dyn Random) -> Result<(), Error> {
@@ -794,33 +1254,133 @@ impl Ring {
             return Err(Error::WrongKind);
         }
         let next = self.forget_tpm_next(storage)?;
+        let staged = self.drop_staged(storage)?;
         if storage.read(TPM_FILE)?.is_none() {
-            return Ok(next);
+            return Ok(next || staged);
         }
         storage.remove(TPM_FILE)?;
         Ok(true)
     }
 
+    /// The record of kernels that came up (KERNELS_FILE), both slots:
+    /// None for a slot never recorded. DAMAGED for a file that is not one
+    /// this ring sealed for `bound`. The system ring only, unlocked.
+    fn kernels<S: Suite>(&self, bound: &KernelsBound, storage: &mut dyn Storage) -> Result<[Option<[u8; 32]>; 2], Error> {
+        if !self.is_system() {
+            return Err(Error::WrongKind);
+        }
+        let master = self.master()?;
+        let Some(file) = storage.read(KERNELS_FILE)? else { return Ok([None, None]) };
+        if file.len() != 8 + 64 + SEALED_EXTRA || &file[..8] != KERNELS_MAGIC {
+            return Err(Error::Damaged);
+        }
+        let mut bytes = open::<S>(master, &kernels_aad(bound), &file[8..]).map_err(|_| Error::Damaged)?;
+        let mut out = [None, None];
+        for (slot, hash) in out.iter_mut().zip(bytes.chunks_exact(32)) {
+            if hash != [0; 32] {
+                *slot = Some(hash.try_into().map_err(|_| Error::Damaged)?);
+            }
+        }
+        crypto::ct::wipe(&mut bytes);
+        Ok(out)
+    }
+
+    /// The SHA-256 recorded for slot `slot` ('a' or 'b') when a start of
+    /// it last came up: None if none was. DAMAGED as `kernels`.
+    pub fn kernel_recorded<S: Suite>(&self, slot: u8, bound: &KernelsBound, storage: &mut dyn Storage) -> Result<Option<[u8; 32]>, Error> {
+        let index = kernel_index(slot)?;
+        Ok(self.kernels::<S>(bound, storage)?[index])
+    }
+
+    /// The record sealed again for `to` (the epoch moved on): what it held
+    /// for `from`. False if there was none to carry (none, or not
+    /// opening for `from`: then it is removed - a record nobody can open
+    /// is no record, and `back` is refused until a slot comes up again).
+    pub fn rebind_kernels<S: Suite>(&self, from: &KernelsBound, to: &KernelsBound, storage: &mut dyn Storage, random: &mut dyn Random) -> Result<bool, Error> {
+        if from == to {
+            return Ok(true);
+        }
+        match self.kernels::<S>(from, storage) {
+            Ok([None, None]) => Ok(false),
+            Ok(record) => self.write_kernels::<S>(&record, to, storage, random).map(|()| true),
+            Err(Error::Damaged) => storage.remove(KERNELS_FILE).map(|()| false),
+            Err(error) => Err(error),
+        }
+    }
+
+    fn write_kernels<S: Suite>(&self, record: &[Option<[u8; 32]>; 2], bound: &KernelsBound, storage: &mut dyn Storage, random: &mut dyn Random) -> Result<(), Error> {
+        let mut bytes = [0u8; 64];
+        for (out, hash) in bytes.chunks_exact_mut(32).zip(record.iter()) {
+            if let Some(hash) = hash {
+                out.copy_from_slice(hash);
+            }
+        }
+        let sealed = seal::<S>(self.master()?, &kernels_aad(bound), &bytes, random)?;
+        crypto::ct::wipe(&mut bytes);
+        let mut file = Vec::with_capacity(8 + sealed.len());
+        file.extend_from_slice(KERNELS_MAGIC);
+        file.extend_from_slice(&sealed);
+        storage.write(KERNELS_FILE, &file)
+    }
+
+    /// `kernel` recorded for slot `slot`: a start of it came up, its PCR 9
+    /// checked (keyd's KernelUp). The other slot's record is kept; a
+    /// damaged record is written anew (what it held is lost, so `back` is
+    /// refused until that slot comes up again). False if it was recorded
+    /// already: nothing written. The system ring only, unlocked.
+    pub fn record_kernel<S: Suite>(&self, slot: u8, kernel: &[u8; 32], bound: &KernelsBound, storage: &mut dyn Storage, random: &mut dyn Random) -> Result<bool, Error> {
+        let index = kernel_index(slot)?;
+        if *kernel == [0; 32] {
+            return Err(Error::Length);
+        }
+        let mut record = match self.kernels::<S>(bound, storage) {
+            Ok(record) => record,
+            Err(Error::Damaged) => [None, None],
+            Err(error) => return Err(error),
+        };
+        if record[index] == Some(*kernel) {
+            return Ok(false);
+        }
+        record[index] = Some(*kernel);
+        self.write_kernels::<S>(&record, bound, storage, random)?;
+        Ok(true)
+    }
+
     /// The master key `copy` holds, under `key` (what the TPM unsealed):
     /// FORGED if `key` is not the one it was wrapped under. And it must be
-    /// this ring's: where kept keys are, it must open the first of them
-    /// (by name) - a copy written by someone who could write /var/keys
-    /// and use the TPM, wrapping a master key of their own, opens no key
-    /// of this ring's (FORGED). See the journal's Limits for a ring with
-    /// no kept keys.
+    /// this ring's - a copy written by someone who could write /var/keys
+    /// and use the TPM, wrapping a master key of their own, is FORGED: by
+    /// the ring file's check (version 1 and 3, j102-kernel-1 second
+    /// review); for a version 2 ring, which has none, it must open the
+    /// first kept key (by name), and with no kept key it is refused -
+    /// FORGED - until the passphrase's next unlock gives the ring its
+    /// check. DAMAGED with no ring file.
     fn master_of_copy<S: Suite>(&self, key: &Secret, copy: &TpmCopy, storage: &mut dyn Storage) -> Result<Secret, Error> {
         let mut bytes = open::<S>(key, &tpm_aad::<S>(&copy.sealed), &copy.wrapped)?;
         let master = if bytes.len() == 32 { Secret::of(&bytes).ok_or(Error::Damaged) } else { Err(Error::Damaged) };
         crypto::ct::wipe(&mut bytes);
         let master = master?;
+        let file = RingFile::decode(&storage.read(&self.ring_file())?.ok_or(Error::Damaged)?)?;
+        match file.checks::<S>(&master, &self.directory) {
+            Some(true) => return Ok(master),
+            Some(false) => return Err(Error::Forged),
+            None => {}
+        }
+        // A copy sealed with an epoch is only ever kept beside a ring
+        // with a check (version 3: keyd records the epoch there before it
+        // seals one): beside a version 2 file it is a version 3 one cut
+        // down (fifth review) - its epochs then unknown, its counter check
+        // gone - and it is refused.
+        if copy.sealed.starts_with(SEALED_EPOCH_MAGIC) {
+            return Err(Error::Forged);
+        }
         let trial = Ring { master: Some(master), directory: self.directory.clone() };
         let first = storage.list(&self.directory)?.into_iter().filter_map(|file| file.strip_suffix(".key").filter(|name| valid_name(name)).map(String::from)).min();
-        if let Some(name) = first {
-            match trial.open_kept::<S>(&name, storage) {
-                Ok(_) => {}
-                Err(Error::Damaged) => return Err(Error::Forged),
-                Err(error) => return Err(error),
-            }
+        let Some(name) = first else { return Err(Error::Forged) };
+        match trial.open_kept::<S>(&name, storage) {
+            Ok(_) => {}
+            Err(Error::Damaged) => return Err(Error::Forged),
+            Err(error) => return Err(error),
         }
         trial.master.ok_or(Error::Locked)
     }

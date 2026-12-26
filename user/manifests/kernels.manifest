@@ -3,6 +3,8 @@
 # disk itself, "boot.disk"), and the files, to read a new kernel from.
 uses efi
 uses files from files.look
-# keyd's TpmNext alone (j102-reseal-1, J102): once a new kernel is in
-# place, the keyring's TPM copy sealed for its first start too.
+# keyd's narrow channel (j102-reseal-1, j102-kernel-1, J102): once a new kernel is in
+# place, the keyring's TPM copy sealed for its first start too; and
+# `kernels good`'s and `kernels back`'s checks and settling (KernelUp,
+# KernelSettle, KernelBack, TpmForgetNext).
 uses keyring.kernels

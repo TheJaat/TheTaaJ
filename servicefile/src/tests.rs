@@ -286,6 +286,10 @@ fn the_files_init_is_built_with_are_right() {
     let btd = service("btd", &texts[btd]).unwrap();
     assert!(btd.serves.iter().any(|serve| serve.name == "bluetooth.audio" && serve.handle == "bluetooth.audio.out"), "btd does not serve bluetooth.audio");
     assert_eq!(btd.grants.iter().position(|grant| grant.handle == "bluetooth.audio.in"), Some(7), "btd looks for bluetooth.audio at handle 7");
+    // Its pings (j102-kernel-1, fifth review), its 11th (startup handle
+    // 10, after keyring.wifi.in's 9: k218-wifi-1), and init's watch on them.
+    assert_eq!(keyd.grants.iter().position(|grant| grant.handle == "keyd.ping.rx"), Some(10), "keyd looks for its pings at handle 10");
+    assert_eq!(keyd.watch(|_| true).map(|watch| watch.handle), Some("keyd.ping.tx"), "init does not watch keyd on its pings");
     for serve in &conf.serves {
         all_names.push(serve.name);
     }

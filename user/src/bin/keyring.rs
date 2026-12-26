@@ -35,10 +35,13 @@
 //!
 //!   keyring tpm seal               the system ring's master key kept a
 //!                                  second time, sealed to the TPM's PCRs
-//!                                  0, 7 and 9: unlocked at the start with
-//!                                  no passphrase while they are the same
-//!                                  (k182-3)
-//!   keyring tpm forget             that copy removed
+//!                                  0, 4, 7 and 9 and its counter:
+//!                                  unlocked at the start with no
+//!                                  passphrase while they are the same
+//!                                  (k182-3; j102-kernel-1). Refused at a
+//!                                  BIOS start: nothing measures its kernel
+//!   keyring tpm forget             that copy removed (the TPM's counter
+//!                                  moved two on: no copy of it unseals)
 //!   keyring tpm unlock             the ring unlocked by that copy
 //!
 //! A sign-hybrid key (keyring-pq-1) is Ed25519 and ML-DSA-65; it signs
@@ -246,7 +249,7 @@ fn main() -> i64 {
         ["lock"] => ring.lock().map(|()| println!("keyring: locked")),
         ["tpm", what @ ("seal" | "forget" | "unlock")] => {
             let done = match what {
-                "seal" => ring.tpm_seal().map(|()| println!("keyring: the master key sealed to the TPM (PCRs 0, 7, 9): the ring unlocks at the start without the passphrase")),
+                "seal" => ring.tpm_seal().map(|()| println!("keyring: the master key sealed to the TPM (PCRs 0, 4, 7, 9, and its counter): the ring unlocks at the start without the passphrase")),
                 "forget" => ring.tpm_forget().map(|()| println!("keyring: the TPM's copy forgotten: the passphrase alone unlocks the ring")),
                 _ => ring.tpm_unlock().map(|()| println!("keyring: unlocked by the TPM")),
             };

@@ -54,8 +54,9 @@ typed() {
 }
 
 rm -f "$LOG.esp" "$DRIVE" "$LOG.state" "$LOG.boot" "$LOG.boot.text" "$LOG.after" "$LOG.fsck"
-# 32 MiB, as `install` makes it.
-"$MKFS_FAT" -C -n TAAJESP "$LOG.esp" 32768 > /dev/null || fail "cannot make the EFI system partition"
+# 64 MiB, as `install` makes it (kernels A and B, 16.8 MB each at
+# stack-night-1, no longer fitted in 32).
+"$MKFS_FAT" -C -n TAAJESP "$LOG.esp" 65536 > /dev/null || fail "cannot make the EFI system partition"
 mmd -i "$LOG.esp" ::/EFI ::/EFI/BOOT ::/kernel || fail "mmd"
 mcopy -i "$LOG.esp" "$LOADER" ::/EFI/BOOT/BOOTX64.EFI && mcopy -i "$LOG.esp" "$KERNEL" ::/kernel/kernel.elf \
     && mcopy -i "$LOG.esp" "$KERNEL" ::/kernel/kernel-b.elf || fail "mcopy"
@@ -94,7 +95,7 @@ mtype -i "$ESP" ::/kernel/w.txt > /dev/null 2>&1 && fail "write wrote the partit
 mtype -i "$ESP" ::/kernel/copy.txt > /dev/null 2>&1 && fail "cp wrote the partition"
 [ "$(mtype -i "$ESP" ::/kernel/boot.state 2>/dev/null | tr -s ' ' | sed 's/ $//')" = "good=b try=- left=0" ] || fail "boot.state does not say B is good"
 if command -v fsck.fat > /dev/null; then
-    dd if="$DRIVE" of="$LOG.after" bs=1M skip=1 count=32 2>/dev/null
+    dd if="$DRIVE" of="$LOG.after" bs=1M skip=1 count=64 2>/dev/null
     fsck.fat -n "$LOG.after" > "$LOG.fsck" 2>&1 || { cat "$LOG.fsck"; fail "fsck.fat finds the partition damaged"; }
     rm -f "$LOG.after" "$LOG.fsck"
 else
