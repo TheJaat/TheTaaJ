@@ -16,10 +16,10 @@ The chooser's protocol as the Rust programs use it (paint, edit, view: `Window::
 
 - `int taaj_window_choose(taaj_window *w, int save, const char *title, const char *name)` - `Request::Choose`. The title is cut at a character's edge to `TAAJ_WINDOW_CHOOSER_TITLE_MAX` (48), as a window's title is cut; the name is never cut (cut, it would be another name): for a save it must be a plain name (`gui::chooser::plain_name`: 1-64 bytes, no `/`, no control character, not `.`/`..`, not `*.saving`), for an open NULL or "". EINVAL otherwise - said here, not sent to be refused. EBUSY while the window's choice is open.
 - `TAAJ_WINDOW_CHOSEN` with `u.chosen.status` (`TAAJ_WINDOW_PICKED`, `_CANCELLED`, `_FAILED`, `_REFUSED`: `gui::chooser::Status`'s bytes, checked at build time) and `u.chosen.length` (the name's bytes). The union's layout is unchanged (40 bytes, `u` at 4; the build asserts it).
-- `int taaj_window_chosen_fd(taaj_window *w, char *name, size_t size)` - the picked file as **a descriptor of libc's own table** (`descriptors.rs`'s `File`: the file's channel, offset 0, `O_RDONLY` for an open, `O_WRONLY` for a save), so a C program uses `read`, `write`, `lseek`, `fstat`, `fdopen` and `close` on it as on any file. Once (ENOENT after). EMFILE with no descriptor free, and then the file stays the window's for a second try. The kind is asked of the file service (`File::from_handle`) with no lock held, as descriptors.rs requires. The name goes out `snprintf`'s way.
+- `int taaj_window_chosen_fd(taaj_window *w, char *name, size_t size)` - the picked file as **a descriptor of libc's own table** (`descriptors.rs`'s `File`: the file's channel, offset 0, `O_RDONLY` for an open, `O_WRONLY` for a save), so a C program uses `read`, `write`, `lseek`, `fstat`, `fdopen` and `close` on it as on any file. Once (ENOENT after). EMFILE with no descriptor free - when asked, or when the slot was to be filled (another thread took the last) - and then the file is kept for a second try (in the window, or in libc's `CWindow::file` once taken out of it; review A4). The kind is asked of the file service (`File::from_handle`) with no lock held, as descriptors.rs requires; the slot is found and filled under one lock. Close-on-exec, as window.h says. Its `File::path` is `chooser:NAME` (`descriptors::CHOSEN_PATH`), not a path: the file is in the chooser's namespace, not the program's, so fstat looks for no mount on it and `fchdir`/`fdopendir` refuse it (ENOTDIR). The name goes out `snprintf`'s way.
 - `int taaj_window_chosen_done(taaj_window *w, int kept)` - `Request::Done`, only for a picked save not yet done (EINVAL otherwise).
 - **One choice at a time per window** (`libc/src/choice.rs`, `Choice`: Idle, Asked, Saving): the display's own rule (`display.rs`'s `choose` refuses a window with a choice open, and a picked save stays open until `choice_done`), so libc says EBUSY where the display would answer Refused, and EINVAL for a done the display would drop without a word. A self-contained file, host-tested by `make libc-test`.
-- **No ambient authority:** nothing of the file service or any name is given; the program gets the one file the chooser opened, and only for the way it was asked (an open cannot write, a save cannot read: `read` on a save's descriptor is EBADF, `write` on an open's EBADF). `cchoose` and `notes` have `uses windows` and nothing else.
+- **No ambient authority:** nothing of the file service or any name is given; the program gets the one file the chooser opened, and only for the way it was asked, enforced by the file service, not only by libc: an open's channel is the file service's read-only one (every change ReadOnly), and a save's is **written only** (review A1: the chooser opens `TARGET.saving` with `open::WRITE` and without `open::READ`, and the service now refuses READ, READ_INTO, READ_INTO_AT, MAP and STREAM_IN on such a channel with NotPermitted, and any OPEN from it that would read - so even raw file-protocol requests, after the save is kept and the channel follows the rename to the user's target, get none of the file's bytes). libc says the same first: `read`/`pread` on a save's descriptor are EBADF, `write` on an open's EBADF. What a write-only channel still answers: STAT (fstat on O_WRONLY) and the attributes (as Linux's fgetxattr on O_WRONLY; libc's fsetxattr reads an attribute's type before writing it). `cchoose` and `notes` have `uses windows` and nothing else.
 
 ### libtaajui 1.2
 
@@ -31,7 +31,7 @@ The chooser's protocol as the Rust programs use it (paint, edit, view: `Window::
 
 ### notes
 
-Ctrl+O opens a file the user picks as a new note (its name the title, its first 64 KiB the text). Ctrl+E saves the selected note to a file the user picks, its title plus `.txt` suggested (a `/` or control character as `-`, cut at a character's edge to fit 64 bytes, `note.txt` if nothing is left); the note's text is copied when asked and travels in `user_data`, which the callback frees - so a note changed or deleted while the chooser is open saves what was asked. The save is kept only if every byte was written. Ctrl+S still says the titles (gui-test.sh's step), so these are new keys.
+Ctrl+O opens a file the user picks as a new note (its name the title, its first 64 KiB the text). Ctrl+E saves the selected note to a file the user picks, its title plus `.txt` suggested (`taajui/c/notes_name.h`, host-tested: the title decoded as UTF-8 and every `/`, control character - C0, DEL and C1, all that `plain_name`'s `char::is_control` refuses - bidirectional control, and byte that is not UTF-8 as `-`; cut at a character's edge to fit 64 bytes, `note.txt` if nothing is left); the note's text is copied when asked and travels in `user_data`, which the callback frees - so a note changed or deleted while the chooser is open saves what was asked. The save is kept only if every byte was written. Ctrl+S still says the titles (gui-test.sh's step), so these are new keys.
 
 ### libtaajui.so.1
 
@@ -58,6 +58,24 @@ Ctrl+O opens a file the user picks as a new note (its name the title, its first 
 2. **A wait in the new test steps that could never match** - the test's mistake. *Evidence:* the second run, `qemu-boot: never saw "[cchoose] checks"` (it went on after its 90 seconds; everything else passed). *Cause:* the line is `[cchoose] 47 checks, all passed`, and a `see:` cannot hold its comma. *Fix:* the wait dropped (the line is checked in the log after the boot). *Proof:* the final run (Tests).
 3. **notes.c's file handlers came after their first use** (C needs them declared first): the first `make taajui64` stopped, `use of undeclared identifier 'on_opened'`. Moved above the key handler.
 4. **Found reading the diff before committing:** a picked save whose descriptor libc could not give (EIO from the file service) would have left libc's choice open with libtaajui told FAILED, which never says done - the window's every later choice then EBUSY. libtaajui now gives such a save up in libc at once (`backend.rs`), and the header says what a C program should do (`taaj_window_chosen_done(w, 0)`).
+
+## Bugs found by review
+
+An independent review of the branch as handed over (d88402c38, TheKernel 8639aadd) found these; each fixed in new commits, each with a test that fails without the fix (Tests, "After the review": mutations R1-R20).
+
+- **A1. A save's descriptor could be read - "a save cannot read" was libc's say only.**
+  - *Cause:* the chooser opens a save as `open::WRITE | open::CREATE | open::TRUNCATE`, but the file service had two levels only (`fileserver/src/nodes.rs`'s `opened`: `access = if writes { access } else { ReadOnly }`), and never looked at `open::READ` ("every open allows that; the flag is for clarity"). A WRITE-only open was a read-write channel; libc's O_WRONLY only stopped libc's own `read`. A program sending raw file-protocol requests on the descriptor's channel (READ, READ_INTO, MAP, STREAM_IN) got the file's bytes - and after `done(kept=1)` the channel follows the rename onto the user's target, so a save of an existing file read what the user had there before.
+  - *Fix (file service):* a write-only level - `Node::reads`, false for a file opened with WRITE and without READ (a directory is always read: its names are what it is opened for; an open without WRITE reads whether or not it says READ, as before, so no open that read before stops). `Nodes::may_read` refuses, with NotPermitted, the requests that give the file's bytes (`gives_contents`: READ, READ_INTO, READ_INTO_AT, MAP - read or write, the pages hold the bytes - STREAM_IN; and LIST, QUERY, READLINK, which a file never answers anyway), on every path they come by (`answer`, `serve_into`, `mapped`, `open_stream`); an OPEN on such a channel that would read (READ asked, or WRITE not) is refused, and one that writes gives another write-only channel; a node kept with the service's hold carries the level (`describe`'s fourth byte, WRITTEN_ONLY; a record saying a directory is written only is refused). STAT, ACCESS, WATCH, LOCK and the attributes still answer, as on a Linux O_WRONLY descriptor: a refusal of ATTR_READ would have broken `fsetxattr` on every O_WRONLY descriptor - libc's `xattr.rs` reads an attribute's type before writing it - and cp gives a copy its attributes through the descriptor it writes. `protocol::open::READ`'s and `Status::NotPermitted`'s comments say so.
+  - *Every in-tree open with WRITE and no READ, checked (grep `open::WRITE` and `O_WRONLY`):* libc's `open_flags` (O_WRONLY: C programs, which read only through libc - EBADF already - and whose `mmap`/`__taaj_file_map`/`__taaj_file_read_into` check `reads()` first); libc's directory opens (`descriptors.rs` 522, `spawn.rs`'s `open_root`, `namespace.rs`: directories, and with READ); `fsbench`'s small files (written, then read by name on the root's channel); the chooser's save (written only - the point); `viewescape`'s and `session.rs`'s opens (directories and views). None reads back through a write-only channel, so no READ had to be added. The host tests that did (`open_files_follow_their_file`'s `made` and `emptied`, `MAKE` in the commit tests) now open with READ, as their reads need.
+  - *Also in the chooser* (`user/src/bin/chooser.rs`, K279; MaK-WSL agreed these are this branch's, mail 600): `TARGET.saving` was opened `WRITE | CREATE | TRUNCATE` without NOFOLLOW, so a symbolic link planted there would have been followed - its target emptied and handed out - and a planted regular file (a second name of another file, J109's hard links) emptied and reused. Now the save always writes a new file: whatever has the name - a stale one a crash left, or something planted - is removed first (`fileserver::save::clear_stale`: the name only, never what a link names or a second name's other names; nothing there is fine; a removal that fails, a directory with something in it, refuses the save), then it is opened `WRITE | CREATE | EXCLUSIVE | NOFOLLOW` - Exists if anything came back in between, and the save answers Failed.
+  - *Proof:* `a_file_opened_to_write_only_gives_nothing_of_what_it_holds` (fileserver): READ, READ_INTO, READ_INTO_AT, MAP, STREAM_IN, LIST, QUERY, READLINK refused, nothing written into the buffer; no reading channel re-opened from it; written, truncated, stamped, STAT and attributes said; a second channel from it written only too; still written only after a rename onto another file and after a hold's restore; the chooser's flags refusing a planted link and a planted file (Exists, the file not emptied) and making a new file written only. `a_stale_or_planted_saving_is_cleared_and_never_reused` (fileserver::save): a second name of another file, a stale file and a symbolic link planted as `f.saving` each removed with the other file whole, a directory with something in it refused (NotEmpty). In the boot, `choosecheck abandon` asks READ and MAP straight on a save's channel (taaj::files, below libc): `refused (true), mapped: refused (true)`.
+- **A2. A note whose title had a C1 control could never be saved.** *Cause:* notes.c's `file_name` turned only bytes below 0x20 and 0x7F into `-`, but `gui::chooser::plain_name` refuses every `char::is_control()` - C1 (U+0080-U+009F) too: a title with U+0085 gave a name libtaajui refused (EINVAL) before asking. *Fix:* `file_name` moved to `taajui/c/notes_name.h` and decodes UTF-8: every control character (C0, DEL, C1), `/`, byte that is not well-formed UTF-8 (stray continuation, overlong, surrogate, cut short) and bidirectional control (ALM, LRM, RLM, U+202A-202E, U+2066-2069 - they turn the name shown around, `evil<RLO>txt.exe`) is one `-`. *Proof:* `notes_name_test.c` (make libc-test, ASan/UBSan): the cases, and every two-byte start before U+00A0 giving a name that passes plain_name's rule written again in C. *A weaker concern, not changed:* `plain_name` itself allows the bidirectional controls in a name an application suggests (and the user types); the chooser shows names as they are. That is K279's to decide (the display draws the name; a name the user picks with such a character is theirs).
+- **A3. A picked file never taken stayed open past a later answer; a Picked answer without a handle would have handed out the old file.** *Cause:* `user/src/window.rs`'s `receive` replaced (and closed) the kept handle only on a Picked answer carrying one: a Cancelled, Failed or Refused answer left an untaken pick's file open in the window (until another pick or the window's close), and a Picked answer with no handle left the old file to be taken as the new pick's. *Fix:* the decision is `gui::chooser::chosen_handles`: every Chosen answer replaces what is kept - the Picked answer's first handle, or nothing - and the old file is closed. *Proof:* `a_window_keeps_only_the_last_picks_file` (gui).
+- **A4. The EMFILE race in `taaj_window_chosen_fd` lost the file.** *Cause:* the free-slot check and the insert were two `descriptors::with` calls with `picked` cleared and the handle taken out of the window between them: another thread taking the last descriptor in between made the second fail EMFILE with the file already dropped - the header's "the file is kept" untrue. *Fix:* the slot is found and filled under one lock; if none is free then, the file (already asked its kind) is kept in `CWindow::file` with the pick for the next call, and let go by the next answer or the window's close. (Not the reviewer's placeholder slot: an `Open::Reserved` would have had to be handled by every `match` on the table - poll, spawn's inheritance, fstat, close by another thread - where keeping the file back needs nothing of the table.) *Proof:* cchoose fills its table with `dup` and checks EMFILE, then one closed and the file given (`the open's descriptor, after one was closed`, read back whole). The race itself needs a second thread between two locks - not made to happen in a boot; the path is the same `window.file` the early EMFILE does not use, read in review.
+- **Weaker, also fixed:**
+  - `tools/build-taajui-so.sh` looked at llvm-readelf's and llvm-nm's output through pipes, where `sh` counts only the last command's status: a failing readelf made `grep -q COPY` find nothing and pass. Every tool's output is now taken into a variable first (with `set -e`, a failure stops the script; `sh` has no portable pipefail), and an empty answer fails. The dynamic notes is checked for COPY, IRELATIVE and TEXTREL too (none). `the_header_s_version_is_the_library_s` (gui, `--features c`): `gui::ui::VERSION` is taaj/ui.h's TAAJ_UI_VERSION_MAJOR and _MINOR, and `taaj_ui_version()` both - the SONAME comes from the header's major.
+  - The chosen descriptor is close-on-exec (window.h): a program this one starts is not given the user's file unless fcntl says so. cchoose checks FD_CLOEXEC on both.
+  - `File::path` was the bare name ("fromc.txt"), which fstat took for a path in the program's namespace (`mount_of`) and fchdir/fdopendir would have used as one. Now `chooser:NAME`, documented on `File::path`: no mount looked for, fchdir and fdopendir ENOTDIR. cchoose checks fchdir.
 
 ## Tests
 
@@ -102,17 +120,68 @@ The kind's number changed after the first round (MaK-WSL's mail 592: 16 is their
 | `boot64-test` | passed (kind 16, KVM) | |
 | `quickboot64-test` | passed (kind 16); passed again on kind 17 | |
 
+### After the review
+
+**Host:**
+- `fileserver`: `cargo test --release`, all passed (248 + 7 + 3), 2 new: `a_file_opened_to_write_only_gives_nothing_of_what_it_holds` (A1, and the chooser's flags), `a_stale_or_planted_saving_is_cleared_and_never_reused`.
+- `gui`: `cargo test` and `cargo test --features c`, all passed (337 and 379), 2 new: `a_window_keeps_only_the_last_picks_file` (A3), `the_header_s_version_is_the_library_s`.
+- `make libc-test`: passed, with `notes_name_test` (A2) new in it (ASan/UBSan).
+- No manifest or service file changed (servicefile not needed).
+
+**Hand mutations**, each applied alone in place (no build running), the test run, the file put back (a script copying it aside first; R18-R20 on a copy of the crate, as a boot was building). 20, all caught:
+
+| # | Mutation | Caught by |
+|---|---|---|
+| R1 | `may_read` never refuses | `a_file_opened_to_write_only_...` |
+| R2 | MAP not refused on a write-only channel | the same |
+| R3 | STREAM_IN not refused | the same |
+| R4 | READ_INTO and READ_INTO_AT not checked (`serve_into`) | the same |
+| R5 | `open::READ` not looked at (the code before the fix) | the same |
+| R6 | any OPEN allowed from a write-only channel | the same |
+| R7 | an OPEN with READ and WRITE allowed from one | the same |
+| R8 | `describe` leaves WRITTEN_ONLY out | the same |
+| R9 | `restore` ignores WRITTEN_ONLY | the same |
+| R10 | `restore` takes a directory marked written only | the same, and `a_held_record_never_comes_back_as_a_view_of_more` |
+| R11 | the chooser's flags without NOFOLLOW (as the test asks them) | the same |
+| R12 | a Cancelled/Failed/Refused answer keeps the old pick (the code before) | `a_window_keeps_only_the_last_picks_file` |
+| R13 | a Picked answer with no handle keeps the old one | the same |
+| R14 | C1 not mapped (the `file_name` before) | `notes_name_test` |
+| R15 | bidirectional controls not mapped | the same |
+| R16 | overlong UTF-8 accepted (`\xc0\xaf`, a `/`) | the same |
+| R17 | the cut a byte early | the same |
+| R18 | `clear_stale` ignores a removal that failed | `a_stale_or_planted_saving_is_cleared_and_never_reused` |
+| R19 | `clear_stale` removes nothing | the same |
+| R20 | the chooser's flags without EXCLUSIVE (emptying, as before) | `a_file_opened_to_write_only_...` |
+
+libc's `taaj_window_chosen_fd` (A4), the close-on-exec and the `chooser:` path are libc's, built only for TheTaaJ: checked by cchoose in the boot (54 checks, 7 new: pread EBADF, FD_CLOEXEC on both files, fstat's size, fchdir ENOTDIR, the table filled and EMFILE, the file given after a close).
+
+**Builds**, no warnings but the bootloader's own: `make iso64 cprogs64 taajui64 taajui-package64` (libtaajui.so.1: 61 names; the dynamic notes: 26 464 bytes, no COPY, IRELATIVE or TEXTREL - the script's new checks), and AArch64's (below).
+
+**Boots**, one at a time in this worktree, the lane's boot slots:
+
+| Boot | Result | What it showed |
+|---|---|---|
+| `chooser64-test` | passed, first run | `[choosecheck] the save's file read through its channel: refused (true), mapped: refused (true)` (the READ is the telling one: a service that keeps no map objects says NotPermitted to a MAP anyway); `[cchoose] 54 checks, all passed`; paint's, edit's and notes' saves through write-only channels as before (`[paint] saved picture.png`, `[edit] saved untitled.txt`, `[notes] saved note 1 as Welcome.txt`); fromc.txt on the disk is "written by C" |
+| `chooser64-test` (again, after MaK-WSL's mail 600: `.saving` cleared, then create-new) | passed, first run | the same lines |
+| `gui64-test` | passed, first run | `[notes] libtaajui 1.2`, notes' steps as before |
+| `boot64-test` (with smp64-test before it) | passed, first run | the C programs' O_WRONLY opens through the write-only level: `files: 49 checks, all passed`, `streams: 52 checks, all passed`, `library: 727 checks, all passed`, cfile's scratch file written and removed |
+| `aarch64-gui-test` | passed, first run (AArch64 built with no warning; its notes linked dynamically, 23 384 bytes, past the new COPY checks) | notes on AArch64 as before |
+| `quickboot64-test` | passed, first run | the shell in 1.632 s |
+
 ## Not done
 
 - **A dynamic notes booted.** `libtaajui.so.1`, its package and `build/c/dynamic/notes` (and `build/c-aarch64/`'s) are built and checked, and imaged's own linker links them on the host (x86_64: 1 551 relocations, median 465 us; AArch64: 1 827, median 555 us). One boot was tried: chooser64-test with the libc and taajui packages on its disk (`[packages] in use at /system: libc 0.1.0, notes 0.1.0, taajui 0.1.0`) and the dynamic notes as `/bin/notes` - the shell's `notes &` gave `[init] did not start notes for the shell: NotExecutable`: the shell's own starts go to init, which takes static programs only; a dynamic one starts through libc's `posix_spawn` (imaged-test's `with programs sh -c '...'`). Put back to the static notes rather than change how the test starts it; a boot of it is imaged64-test's to add (its disk has the libc package and `sh`).
 - Programs built against libtaajui.so on TheTaaJ itself (clang's driver finds `libc.so` in `/system/lib`; it would need `-ltaajui` resolving to `libtaajui.so.1`, a `libtaajui.so` link name in a dev package).
+- From the review: the EMFILE race itself (another thread taking the last descriptor between `taaj_window_chosen_fd`'s two looks at the table) is not made to happen by any test - the file kept then is the same `CWindow::file` path, read in review; and `gui::chooser::plain_name` still allows bidirectional controls in a suggested name (A2's weaker concern, K279's to decide).
 - k275-capi-2's other leftovers stand: dragging text out of a C window; notes' program in its package's `/system/bin` (J99); building libtaajui on TheTaaJ. And K275's: Theme stable, GTK/Qt.
 
 ## Testing note
 
 ```
-make libc-test                                # choice-test among them
-cd gui && cargo test --features c --lib ui::  # 41 passed
+make libc-test                                # choice-test and notes-name-test among them
+cd fileserver && cargo test --release         # a_file_opened_to_write_only_gives_nothing_of_what_it_holds
+cd gui && cargo test --features c --lib ui::  # 42 passed
+cd gui && cargo test --lib chooser::          # a_window_keeps_only_the_last_picks_file
 make taajui-package64                         # libtaajui.so.1: 61 names; notes: 26464 bytes
 make chooser64-test
 make gui64-test && make aarch64-gui-test
@@ -120,10 +189,12 @@ make gui64-test && make aarch64-gui-test
 
 | Look for | You should see |
 |---|---|
-| `build/chooser64.log` | `[cchoose] 47 checks, all passed`; `[chooser] choice 9: /fromc.txt saved`; `[chooser] choice 12: /fromc.txt not saved: /fromc.txt.saving removed`; `[notes] saved note 1 as Welcome.txt: 36 bytes`; `[notes] opened fromc.txt: 13 bytes as note 3` |
+| `build/chooser64.log` | `[cchoose] 54 checks, all passed`; `[choosecheck] the save's file read through its channel: refused (true), mapped: refused (true)`; `[chooser] choice 9: /fromc.txt saved`; `[chooser] choice 12: /fromc.txt not saved: /fromc.txt.saving removed`; `[notes] saved note 1 as Welcome.txt: 36 bytes`; `[notes] opened fromc.txt: 13 bytes as note 3` |
 | `build/gui64.log` | `[notes] libtaajui 1.2` |
 | `llvm-nm -D --defined-only build/c/libtaajui.so.1` | only `taaj_ui_*` names |
 
-By hand, in `make run64`: start Notes from the panel menu, select a note, Ctrl+E - the chooser's window opens suggesting its title with `.txt`; Enter saves it. Ctrl+O, type the name, Enter: the file comes back as a new note. notes' manifest has no `files`: the chooser is the only way it reaches one.
+By hand, in `make run64`: give a note a title with a control character from another program's paste (U+0085), Ctrl+E - the chooser suggests it with `-` in its place (before the review libtaajui refused the save). Start Notes from the panel menu, select a note, Ctrl+E - the chooser's window opens suggesting its title with `.txt`; Enter saves it. Ctrl+O, type the name, Enter: the file comes back as a new note. notes' manifest has no `files`: the chooser is the only way it reaches one.
 
 Reviewed: the whole diff read before committing as a reviewer would - error paths (EMFILE keeps the file; EIO leaves a save open, Bug 4), the descriptor table's lock not held while the file service is asked, bounds (the name copied within 64 bytes, `snprintf`'s cut at a character's edge), one choice at a time in libc, libtaajui and the display alike, no authority beyond the one file (an open's descriptor cannot write, a save's cannot read), the callback's once on every path (answer, destroy, display gone, app destroyed), no debug output left.
+
+Reviewed (after the review's findings): the whole new diff read again before each commit - the write-only level on every path a read can come by in the file service (`answer`, `serve_into`, `mapped`, `open_stream`, OPEN from the node, TWIN directories only, the hold's record), and what it must not break: every in-tree WRITE-without-READ open (none reads back), directories always read, an open without WRITE reading as before, fsetxattr on O_WRONLY (why the attributes stay answered); libc's slot found and filled under one lock, the kept file let go on every later answer and with the window, no lock held over the file service; the path mark refused where a path would be used; the shell script failing closed on a tool's failure; notes_name.h never reading past the title's NUL (a NUL is never a continuation byte). Found by this reading: a MAP refused for no map objects is NotPermitted too, so the boot's MAP check alone would not tell - the READ beside it does, and the host test checks MAP exactly (said in Tests).
