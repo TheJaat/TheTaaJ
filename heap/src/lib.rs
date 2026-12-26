@@ -439,6 +439,81 @@ mod tests {
         assert!(h.allocate(layout(16, 16)).is_none());
     }
 
+    /// A region too small to hold one whole 16-byte unit once its ends
+    /// are rounded in (heap-coverage-1: `add_region`'s early return, never
+    /// run before) adds nothing: no bytes counted, no empty free block in
+    /// the list (which `allocate` and `insert` would then walk), and
+    /// nothing handed out from it.
+    #[test]
+    fn a_region_without_a_whole_unit_adds_nothing() {
+        let page = Layout::from_size_align(4096, 4096).unwrap();
+        // SAFETY: a non-zero size.
+        let memory = unsafe { std::alloc::alloc(page) };
+        let _backing = Backing(memory, page);
+        let base = memory as usize;
+        let mut h = Heap::empty();
+        // SAFETY: inside the 4096 bytes just allocated.
+        unsafe {
+            h.add_region(base + 1, 30); // rounds to base+16..base+16
+            h.add_region(base + 64, 15); // rounds to base+64..base+64
+            h.add_region(base + 128, 0);
+        }
+        assert_eq!(h.total(), 0);
+        assert_eq!(h.free_blocks(), 0, "an empty block was put in the list");
+        assert!(h.allocate(layout(16, 16)).is_none());
+        // One byte more and the first holds exactly one unit.
+        unsafe { h.add_region(base + 1, 31) };
+        assert_eq!(h.total(), UNIT);
+        assert_eq!(h.allocate(layout(16, 16)).map(|p| p as usize), Some(base + 16));
+    }
+
+    /// `release_tail` with no free block, and with a last free block that
+    /// ends before the heap does (heap-coverage-1: its first two Nones,
+    /// the second never run before); and with free blocks before the
+    /// last: the walk goes past them (never run before either) to the one
+    /// at the heap's end, and leaves them be.
+    #[test]
+    fn a_free_tail_is_found_past_the_other_free_blocks() {
+        const P: usize = 4096;
+        let (mut h, start, _backing) = heap(4 * P);
+        let all = layout(4 * P, 16);
+        let whole = h.allocate(all).unwrap();
+        assert_eq!(h.free_blocks(), 0);
+        assert_eq!(h.release_tail(start + 4 * P, P, P), None, "nothing free");
+        assert_eq!(h.total(), 4 * P);
+        unsafe { h.deallocate(whole, all) };
+        // The last free block ends before the heap does: what follows it
+        // is in use, so there is no free tail.
+        let (one, three) = (layout(P, 16), layout(3 * P, 16));
+        let first = h.allocate(one).unwrap();
+        let _rest = h.allocate(three).unwrap();
+        unsafe { h.deallocate(first, one) };
+        assert_eq!(h.free_blocks(), 1);
+        assert_eq!(h.release_tail(start + 4 * P, P, P), None, "the free block is not at the end");
+        assert_eq!(h.total(), 4 * P);
+        assert_eq!(h.free_blocks(), 1);
+
+        let (mut h, start, _backing) = heap(16 * P);
+        let page = layout(P, 16);
+        let a = h.allocate(page).unwrap();
+        let _b = h.allocate(page).unwrap();
+        let c = h.allocate(page).unwrap();
+        let _d = h.allocate(page).unwrap();
+        unsafe {
+            h.deallocate(a, page);
+            h.deallocate(c, page);
+        }
+        // Free: a, c, and the tail from 4 pages on - three blocks.
+        assert_eq!(h.free_blocks(), 3);
+        assert_eq!(h.release_tail(start + 16 * P, P, P), Some(start + 4 * P));
+        assert_eq!(h.total(), 4 * P);
+        assert_eq!(h.free_blocks(), 2, "a and c were taken too");
+        // a and c are still the heap's to hand out, first fit first.
+        assert_eq!(h.allocate(page).map(|p| p as usize), Some(start));
+        assert_eq!(h.allocate(page).map(|p| p as usize), Some(start + 2 * P));
+        assert!(h.allocate(page).is_none());
+    }
+
     #[test]
     fn the_pages_a_free_lets_go_of() {
         const P: usize = 4096;
