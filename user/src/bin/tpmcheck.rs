@@ -3,13 +3,13 @@
 //! Transport that is tpmd's service, each command sent with a channel for
 //! its answer.
 //!
-//!   tpmcheck          random bytes; PCRs 0, 7, 9 and 16 read; PCR 16
+//!   tpmcheck          random bytes; PCRs 0, 4, 7, 9 and 16 read; PCR 16
 //!                     extended and read again; then what tpmd must refuse
 //!                     here: extending PCR 9, TPM2_Clear, and sealing (a
 //!                     primary key made) - keyd's alone. It ends with
 //!                     "tpmcheck: random bytes, PCRs read, PCR 16
 //!                     extended; PCR 9, Clear and sealing refused".
-//!   tpmcheck pcrs     PCRs 0, 7, 9 and 16, each a line - what the
+//!   tpmcheck pcrs     PCRs 0, 4, 7, 9 and 16, each a line - what the
 //!                     keyring's TPM copy is sealed to (k182-3), and the
 //!                     debug PCR.
 
@@ -29,8 +29,14 @@ use tpm_service::{no_tpm, Service};
 
 taaj::program!(main);
 
-/// The PCRs printed: the keyring copy's three, and the debug PCR.
-const SHOWN: [u8; 4] = [0, 7, 9, 16];
+/// The PCRs printed: the keyring copy's four (PCR 4 since j102-kernel-1's
+/// second review), and the debug PCR.
+const SHOWN: [u8; 5] = [0, 4, 7, 9, 16];
+/// PCR 9's and PCR 16's places among SHOWN's values (a PCR added to
+/// SHOWN moves them: j102-kernel-1's fifth review missed one).
+const PCR9_AT: usize = 3;
+const PCR16_AT: usize = 4;
+const _: () = assert!(SHOWN[PCR9_AT] == 9 && SHOWN[PCR16_AT] == 16);
 
 /// TPM2_Clear under the lockout hierarchy, its header and handle only: it
 /// must never reach the TPM (and without its authorization area the TPM
@@ -101,7 +107,7 @@ fn main() -> i64 {
         return 1;
     }
     match tpm.pcr_read(&[16]) {
-        Ok(after) if after.first() != values.get(3) => println!("tpmcheck: PCR 16 extended"),
+        Ok(after) if after.first() != values.get(PCR16_AT) => println!("tpmcheck: PCR 16 extended"),
         Ok(_) => {
             eprintln!("tpmcheck: PCR 16 extended, but it reads the same");
             return 1;
@@ -130,7 +136,7 @@ fn main() -> i64 {
     }
     // PCR 9 is as it was.
     match tpm.pcr_read(&[9]) {
-        Ok(now) if now.first() == values.get(2) => {}
+        Ok(now) if now.first() == values.get(PCR9_AT) => {}
         _ => {
             eprintln!("tpmcheck: PCR 9 changed");
             return 1;

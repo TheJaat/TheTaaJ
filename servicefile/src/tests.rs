@@ -263,6 +263,10 @@ fn the_files_init_is_built_with_are_right() {
     // keyring.kernels (j102-reseal-1), its 9th (startup handle 8).
     assert!(keyd.serves.iter().any(|serve| serve.name == "keyring.kernels"), "keyd does not serve keyring.kernels");
     assert_eq!(keyd.grants.iter().position(|grant| grant.handle == "keyring.kernels.in"), Some(8), "keyd looks for keyring.kernels at handle 8");
+    // Its pings (j102-kernel-1, fifth review), its 10th (startup handle 9),
+    // and init's watch on them.
+    assert_eq!(keyd.grants.iter().position(|grant| grant.handle == "keyd.ping.rx"), Some(9), "keyd looks for its pings at handle 9");
+    assert_eq!(keyd.watch(|_| true).map(|watch| watch.handle), Some("keyd.ping.tx"), "init does not watch keyd on its pings");
     for serve in &conf.serves {
         all_names.push(serve.name);
     }

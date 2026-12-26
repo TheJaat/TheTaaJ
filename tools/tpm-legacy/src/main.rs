@@ -11,6 +11,11 @@
 //! are 64 hex digits; OUT gets var/keys/ring (version 2, as the older
 //! keyring wrote it), disk.key, ring.tpm, ring.tpm.next.
 //! The TPM's state then holds no epoch counter, as an older keyd's TPM.
+//!
+//!   tpm-legacy stage PORT PASSFILE DIR PCR0 PCR4 PCR7 PCR9 [bump] [forged]
+//!
+//! (fifth review): a staged first copy, as a seal cut off leaves one - see
+//! `stage`.
 
 use std::io::{Read, Write};
 use std::net::TcpStream;
@@ -103,20 +108,7 @@ fn run(args: &[String]) -> Result<(), String> {
     let passphrase = passphrase.strip_suffix(b"\n").unwrap_or(&passphrase);
     let (pcr0, pcr7) = (pcr(pcr0)?, pcr(pcr7)?);
     let (first9, next9) = (pcr(first9)?, pcr(next9)?);
-    let port = port.parse::<u16>().map_err(|_| format!("not a port: {port}"))?;
-    // swtpm listens a moment after it starts: five seconds for it.
-    let mut tries = 0;
-    let stream = loop {
-        match TcpStream::connect(("127.0.0.1", port)) {
-            Ok(stream) => break stream,
-            Err(_) if tries < 50 => {
-                tries += 1;
-                std::thread::sleep(std::time::Duration::from_millis(100));
-            }
-            Err(error) => return Err(format!("swtpm: {error}")),
-        }
-    };
-    let mut tpm = tpm2::Tpm::new(Socket(stream));
+    let mut tpm = connect(port)?;
     if tpm.epoch().map_err(|e| format!("the TPM's counter: {e:?}"))?.is_some() {
         return Err(String::from("the TPM has keyd's epoch counter: an older keyd's TPM had none"));
     }
@@ -147,9 +139,79 @@ fn run(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+/// swtpm's command port, `port`, connected - five seconds for swtpm to
+/// listen after it starts.
+fn connect(port: &str) -> Result<tpm2::Tpm<Socket>, String> {
+    let port = port.parse::<u16>().map_err(|_| format!("not a port: {port}"))?;
+    let mut tries = 0;
+    loop {
+        match TcpStream::connect(("127.0.0.1", port)) {
+            Ok(stream) => return Ok(tpm2::Tpm::new(Socket(stream))),
+            Err(_) if tries < 50 => {
+                tries += 1;
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+            Err(error) => return Err(format!("swtpm: {error}")),
+        }
+    }
+}
+
+/// `tpm-legacy stage PORT PASSFILE DIR PCR0 PCR4 PCR7 PCR9 [bump] [forged]`
+/// (fifth review): a first copy staged as a seal cut off before its
+/// increment leaves one - this keyd's form, PCRs 0, 4, 7, 9 and the epoch
+/// above the counter - in DIR/var/keys/ring.tpm.new, for the ring in
+/// DIR/var/keys/ring (opened with the passphrase). `bump`: the counter
+/// incremented first, as a seal cut off part of the way through its
+/// increments leaves it - the copies in place then ended. `forged`: the
+/// copy holds another ring's master key, as one planted would.
+fn stage(args: &[String]) -> Result<(), String> {
+    let [port, passfile, dir, pcr0, pcr4, pcr7, pcr9, flags @ ..] = args else {
+        return Err(String::from("usage: tpm-legacy stage PORT PASSFILE DIR PCR0 PCR4 PCR7 PCR9 [bump] [forged]"));
+    };
+    let (bump, forged) = (flags.iter().any(|f| f == "bump"), flags.iter().any(|f| f == "forged"));
+    if flags.iter().any(|f| f != "bump" && f != "forged") {
+        return Err(format!("not a flag: {flags:?}"));
+    }
+    let passphrase = std::fs::read(passfile).map_err(|e| format!("{passfile}: {e}"))?;
+    let passphrase = passphrase.strip_suffix(b"\n").unwrap_or(&passphrase);
+    let values = [pcr(pcr0)?, pcr(pcr4)?, pcr(pcr7)?, pcr(pcr9)?];
+    let mut tpm = connect(port)?;
+    let mut counter = tpm.epoch().map_err(|e| format!("the TPM's counter: {e:?}"))?.ok_or("the TPM has no counter of keyd's")?;
+    if bump {
+        counter = tpm.epoch_bump().map_err(|e| format!("incrementing the counter: {e:?}"))?;
+    }
+    let epoch = counter + 1;
+    let mut disk = Directory(PathBuf::from(dir));
+    let mut ring = Ring::new();
+    ring.unlock::<Ours>(passphrase, &mut disk, &mut Urandom).map_err(|e| format!("the ring: {}", e.describe()))?;
+    if forged {
+        let other = PathBuf::from(dir).join("forged");
+        std::fs::create_dir_all(&other).map_err(|e| format!("{}: {e}", other.display()))?;
+        disk = Directory(other);
+        ring = Ring::new();
+        ring.unlock::<Ours>(b"someone else's", &mut disk, &mut Urandom).map_err(|e| format!("another ring: {}", e.describe()))?;
+    }
+    let key = keyring::make_for(Kind::Seal, &mut Urandom).map_err(|e| e.describe().to_string())?;
+    let sealed = tpm.seal_to(key.bytes(), &[0, 4, 7, 9], &values, Some(epoch)).map_err(|e| format!("sealing: {e:?}"))?.to_bytes();
+    ring.stage_tpm_copies::<Ours>((&key, &sealed), None, &mut disk, &mut Urandom).map_err(|e| format!("staging: {}", e.describe()))?;
+    if forged {
+        std::fs::rename(disk.0.join(keyring::TPM_STAGED_FILE), PathBuf::from(dir).join(keyring::TPM_STAGED_FILE)).map_err(|e| format!("the staged copy: {e}"))?;
+    }
+    println!(
+        "tpm-legacy: a first copy staged for epoch {epoch}{}{} in {dir}/var/keys",
+        if bump { format!(" (the counter incremented to {counter} first)") } else { String::new() },
+        if forged { ", holding another ring's master key" } else { "" }
+    );
+    Ok(())
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    if let Err(why) = run(&args) {
+    let done = match args.first().map(String::as_str) {
+        Some("stage") => stage(&args[1..]),
+        _ => run(&args),
+    };
+    if let Err(why) = done {
         eprintln!("tpm-legacy: {why}");
         std::process::exit(1);
     }

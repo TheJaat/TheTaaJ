@@ -487,6 +487,10 @@ const MASTER_CHECK_LENGTH: usize = NONCE + MASTER_CHECK_TEXT.len() + TAG;
 const RING_LENGTH: usize = HEADER_LENGTH + CHECK_LENGTH;
 const RING2_LENGTH: usize = HEADER_LENGTH + WRAPPED_LENGTH;
 const RING3_LENGTH: usize = RING2_LENGTH + MASTER_CHECK_LENGTH + 16;
+/// A version 3 file as the third review's keyd wrote it (never released):
+/// one epoch of 8 bytes after the check. Read, its epochs unknown; written
+/// again in the 16-byte form at the next record (fifth review).
+const RING3_OLD_LENGTH: usize = RING2_LENGTH + MASTER_CHECK_LENGTH + 8;
 
 /// What a version 3 ring's file records of the TPM's epoch counter
 /// (j102-kernel-1, third and fourth reviews), in the clear after its
@@ -502,7 +506,18 @@ pub struct Epochs {
     pub sealed: u64,
 }
 
+/// An epoch the ring's file does not tell (fifth review): a file whose
+/// check does not open, one written before epochs were recorded (version
+/// 1 and 2: the highest sealed for), or the third review's 8-byte form.
+/// Never 0 - "none" - which an attacker could otherwise bring about by
+/// changing one byte of the check, or by cutting a version 3 file down
+/// to version 2, and with it an epoch sealed for again.
+pub const UNKNOWN: u64 = u64::MAX;
+
 impl Epochs {
+    /// Neither epoch told.
+    pub const UNKNOWN: Epochs = Epochs { moved: UNKNOWN, sealed: UNKNOWN };
+
     fn bytes(&self) -> [u8; 16] {
         let mut out = [0u8; 16];
         out[..8].copy_from_slice(&self.moved.to_be_bytes());
@@ -547,6 +562,7 @@ impl RingFile {
         let length = match version {
             1 => RING_LENGTH,
             2 => RING2_LENGTH,
+            3 if bytes.len() == RING3_OLD_LENGTH => RING3_OLD_LENGTH,
             3 => RING3_LENGTH,
             _ => return Err(Error::Damaged),
         };
@@ -598,11 +614,31 @@ impl RingFile {
     }
 
     /// The epochs a version 3 file records (third review), as written -
-    /// not yet checked: none for other versions, which record none.
+    /// not yet checked. A version 2 file is from before the counter was
+    /// recorded - keyd never moved it - and does not tell the highest epoch
+    /// sealed for (fifth review: a version 3 file cut down to version 2
+    /// would otherwise say none); the third review's 8-byte form tells
+    /// neither. A version 1 file has no room to record them, ever (only a
+    /// new passphrase makes it version 3), and no other file is cut down
+    /// to it: none, as before the fifth review - an UNKNOWN there would
+    /// cost INCREMENTS_MAX increments at every seal, not once.
     fn epochs(&self) -> Epochs {
         match self.version {
-            3 => Epochs::of(&self.sealed[self.sealed.len() - 16..]),
+            3 if self.sealed.len() == RING3_LENGTH - HEADER_LENGTH => Epochs::of(&self.sealed[self.sealed.len() - 16..]),
+            3 => Epochs::UNKNOWN,
+            2 => Epochs { moved: 0, sealed: UNKNOWN },
             _ => Epochs::default(),
+        }
+    }
+
+    /// The epochs believed with `master` (fifth review): a version 3
+    /// file's when its check opens, unknown when it does not; a version 1
+    /// or 2 file's as `epochs` says (no check covers them, and they say
+    /// only what an older file could).
+    fn believed<S: Suite>(&self, master: &Secret, directory: &str) -> Epochs {
+        match (self.version, self.checks::<S>(master, directory)) {
+            (3, Some(true)) | (1 | 2, _) => self.epochs(),
+            _ => Epochs::UNKNOWN,
         }
     }
 
@@ -613,7 +649,13 @@ impl RingFile {
     fn checks<S: Suite>(&self, master: &Secret, directory: &str) -> Option<bool> {
         let (aad, sealed, text): (Vec<u8>, &[u8], &[u8]) = match self.version {
             1 => (CHECK_AAD.to_vec(), &self.sealed, CHECK_TEXT),
-            3 => (master_check_aad(directory, self.epochs()), &self.sealed[WRAPPED_LENGTH..self.sealed.len() - 16], MASTER_CHECK_TEXT),
+            // Over the bytes after it as written: 16 (`Epochs::bytes`),
+            // or the third review's 8 (fifth review: still opens).
+            3 => (
+                [MASTER_CHECK_AAD, directory.as_bytes(), &self.sealed[WRAPPED_LENGTH + MASTER_CHECK_LENGTH..]].concat(),
+                &self.sealed[WRAPPED_LENGTH..WRAPPED_LENGTH + MASTER_CHECK_LENGTH],
+                MASTER_CHECK_TEXT,
+            ),
             _ => return None,
         };
         Some(match open::<S>(master, &aad, sealed) {
@@ -733,14 +775,26 @@ pub enum Settle {
     Wait { forget_next: bool },
 }
 
+/// tpm2's magic for a secret sealed with an epoch (`TPME`), which keyring
+/// does not depend on to read.
+const SEALED_EPOCH_MAGIC: &[u8] = b"TPME";
+
 /// Whether the TPM's epoch counter, at `counter` (None: not defined),
 /// stands where the ring's file says keyd last moved it, `recorded` (0:
 /// never - a ring from before the counter, or never sealed): at it or
 /// above (third review). Not: something else undefined the counter, or
 /// reset the TPM - and keyd then tries no copy, so that one sealed with
 /// no epoch, which only a counter's existence ends, never comes back.
+///
+/// UNKNOWN (fifth review: the file does not tell): stands only where the
+/// counter is there - every copy with no epoch is then ended by it, and
+/// every copy with one by its policy.
 pub fn counter_stands(recorded: u64, counter: Option<u64>) -> bool {
-    recorded == 0 || counter.is_some_and(|counter| counter >= recorded)
+    match recorded {
+        0 => true,
+        UNKNOWN => counter.is_some(),
+        recorded => counter.is_some_and(|counter| counter >= recorded),
+    }
 }
 
 /// The most increments keyd makes to bring the TPM's counter to an epoch
@@ -759,8 +813,15 @@ pub const INCREMENTS_MAX: u64 = 64;
 /// unseals), as keyd's own seals keep `sealed` within reach of the
 /// counter; refusing there would refuse every seal for good. None where
 /// the counter is at its end.
+///
+/// `sealed` UNKNOWN (fifth review): INCREMENTS_MAX above the counter. Every
+/// copy this TPM's counter could still let unseal was sealed for at most
+/// that - a seal is never for more - so all of them end.
 pub fn seal_epoch(counter: u64, sealed: u64) -> Option<u64> {
     let next = counter.checked_add(1)?;
+    if sealed == UNKNOWN {
+        return counter.checked_add(INCREMENTS_MAX);
+    }
     match sealed.checked_add(1) {
         Some(above) if above > next && above - counter <= INCREMENTS_MAX => Some(above),
         _ => Some(next),
@@ -938,11 +999,11 @@ impl Ring {
                 // Not written, it is tried again at the next unlock. The
                 // epochs a check that does not open covered are not
                 // believed (fourth review's review: written under the new
-                // check they would be, raised or lowered): none, as
-                // `checked_epochs` reads them; keyd records the counter
-                // again at its next seal.
+                // check they would be, raised or lowered): UNKNOWN, as
+                // `checked_epochs` reads them (fifth review: not none);
+                // keyd records them again at its next seal.
                 if file.version == 2 || (file.version == 3 && file.checks::<S>(&master, &self.directory) != Some(true)) {
-                    if let Ok(checked) = file.with_check::<S>(&master, &self.directory, Epochs::default(), random) {
+                    if let Ok(checked) = file.with_check::<S>(&master, &self.directory, file.believed::<S>(&master, &self.directory), random) {
                         let _ = storage.write(&self.ring_file(), &checked.encode());
                     }
                 }
@@ -982,7 +1043,7 @@ impl Ring {
             return Err(Error::Length);
         }
         let master = self.master()?;
-        let ring = RingFile::wrapping::<S>(master, passphrase, &self.directory, self.checked_epochs::<S>(storage).unwrap_or_default(), random)?;
+        let ring = RingFile::wrapping::<S>(master, passphrase, &self.directory, self.checked_epochs::<S>(storage).unwrap_or(Epochs::UNKNOWN), random)?;
         storage.write(&self.ring_file(), &ring.encode())
     }
 
@@ -998,14 +1059,14 @@ impl Ring {
         }
     }
 
-    /// The epochs recorded, believed: the file's check opens under the
-    /// master key - else none (a file not read, too, for `rewrap`, which
-    /// writes the whole file anyway). Unlocked.
+    /// The epochs recorded, believed (`RingFile::believed`): UNKNOWN where
+    /// the file's check does not open (fifth review: not none), and with no
+    /// file (unlocked, the file is missing: `rewrap` writes a new one).
+    /// Unlocked.
     pub fn checked_epochs<S: Suite>(&self, storage: &mut dyn Storage) -> Result<Epochs, Error> {
         let master = self.master()?;
-        let Some(bytes) = storage.read(&self.ring_file())? else { return Ok(Epochs::default()) };
-        let file = RingFile::decode(&bytes)?;
-        Ok(if file.checks::<S>(master, &self.directory) == Some(true) { file.epochs() } else { Epochs::default() })
+        let Some(bytes) = storage.read(&self.ring_file())? else { return Ok(Epochs::UNKNOWN) };
+        Ok(RingFile::decode(&bytes)?.believed::<S>(master, &self.directory))
     }
 
     /// `epoch` recorded in the ring's file as where keyd moved the TPM's
@@ -1015,7 +1076,9 @@ impl Ring {
     /// a version 1 ring, which has no room for it (rewrapped by a new
     /// passphrase, it is version 3).
     pub fn record_epoch<S: Suite>(&self, epoch: u64, storage: &mut dyn Storage, random: &mut dyn Random) -> Result<(), Error> {
-        self.record::<S>(|now| Epochs { moved: epoch, sealed: now.sealed.max(epoch) }, storage, random)
+        // A highest sealed for that is unknown stays so: only a seal's
+        // own record (`record_sealed`) tells it.
+        self.record::<S>(|now| Epochs { moved: epoch, sealed: if now.sealed == UNKNOWN { UNKNOWN } else { now.sealed.max(epoch) } }, storage, random)
     }
 
     /// `sealed` recorded as the highest epoch a copy was sealed for
@@ -1023,7 +1086,9 @@ impl Ring {
     /// flushed - before keyd stages copies for it, so that no later seal
     /// is for it again. Never lowered. As `record_epoch` otherwise.
     pub fn record_sealed<S: Suite>(&self, sealed: u64, storage: &mut dyn Storage, random: &mut dyn Random) -> Result<(), Error> {
-        self.record::<S>(|now| Epochs { moved: now.moved, sealed: now.sealed.max(sealed) }, storage, random)
+        // Unknown before: `sealed` is above all it could have been
+        // (`seal_epoch`).
+        self.record::<S>(|now| Epochs { moved: now.moved, sealed: if now.sealed == UNKNOWN { sealed } else { now.sealed.max(sealed) } }, storage, random)
     }
 
     /// The ring's file with its epochs made `change(as checked)`.
@@ -1033,10 +1098,11 @@ impl Ring {
         }
         let master = self.master()?;
         let file = RingFile::decode(&storage.read(&self.ring_file())?.ok_or(Error::Damaged)?)?;
-        let checked = file.version == 3 && file.checks::<S>(master, &self.directory) == Some(true);
-        let now = if checked { file.epochs() } else { Epochs::default() };
+        let now = file.believed::<S>(master, &self.directory);
         let epochs = change(now);
-        if checked && epochs == now {
+        // Written unless the file already says it, checked, in the
+        // 16-byte form.
+        if file.sealed.len() == RING3_LENGTH - HEADER_LENGTH && file.checks::<S>(master, &self.directory) == Some(true) && epochs == now {
             return Ok(());
         }
         let ring = file.with_check::<S>(master, &self.directory, epochs, random)?;
@@ -1306,6 +1372,14 @@ impl Ring {
             Some(true) => return Ok(master),
             Some(false) => return Err(Error::Forged),
             None => {}
+        }
+        // A copy sealed with an epoch is only ever kept beside a ring
+        // with a check (version 3: keyd records the epoch there before it
+        // seals one): beside a version 2 file it is a version 3 one cut
+        // down (fifth review) - its epochs then unknown, its counter check
+        // gone - and it is refused.
+        if copy.sealed.starts_with(SEALED_EPOCH_MAGIC) {
+            return Err(Error::Forged);
         }
         let trial = Ring { master: Some(master), directory: self.directory.clone() };
         let first = storage.list(&self.directory)?.into_iter().filter_map(|file| file.strip_suffix(".key").filter(|name| valid_name(name)).map(String::from)).min();
