@@ -414,6 +414,17 @@ pub fn admit(nodes: impl IntoIterator<Item = u64>, node: u64) -> Result<(), Stat
 /// other clients kept it busy).
 pub const EVENTS_PER_RING: usize = 4;
 
+/// What the file service's loop does at its top, before the port
+/// (`Turns::before`).
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+pub struct Before {
+    /// Run the timed duties due - the commit of files made held back,
+    /// the block cache's look - now, whatever the port has.
+    pub duties: bool,
+    /// Serve a ready ring, not the port.
+    pub ring: bool,
+}
+
 /// Whose turn it is, between the port and the rings that are ready.
 #[derive(Default)]
 pub struct Turns {
@@ -434,11 +445,19 @@ impl Turns {
     }
 
     /// Whether to serve a ready ring now, before the port: once
-    /// EVENTS_PER_RING port events went first - unless a timed duty is
-    /// due (the commit of files made, the cache's look), which the
-    /// port's wait, given up at once, runs first.
-    pub fn ring_first(&self, any_ready: bool, timer_due: bool) -> bool {
-        any_ready && !timer_due && self.events >= EVENTS_PER_RING
+    /// EVENTS_PER_RING port events went first.
+    pub fn ring_first(&self, any_ready: bool) -> bool {
+        any_ready && self.events >= EVENTS_PER_RING
+    }
+
+    /// What the loop does before it looks at the port: the timed duties
+    /// due, and whether a ready ring goes first.
+    pub fn before(&self, any_ready: bool, duties_due: bool) -> Before {
+        // The duties run at the top of the loop when due, not only when
+        // the port's wait gives up empty - which a busy port never does
+        // (the second review: a commit held back for ever, and with
+        // rings held back behind it).
+        Before { duties: duties_due, ring: self.ring_first(any_ready) }
     }
 
     /// The next ready ring of `ready`, round from the one after the last
@@ -665,7 +684,7 @@ mod tests {
         let mut turns = Turns::new();
         let (mut rings, mut events) = (0, 0);
         for _ in 0..1000 {
-            if turns.ring_first(true, false) {
+            if turns.ring_first(true) {
                 assert_eq!(turns.pick(&[true]), Some(0));
                 rings += 1;
             } else {
@@ -676,7 +695,7 @@ mod tests {
         assert!(rings >= 1000 / (EVENTS_PER_RING + 1) - 1, "{rings} ring turns against {events} port events");
         assert!(events >= 1000 * EVENTS_PER_RING / (EVENTS_PER_RING + 1) - 1, "the port still served");
         // Nothing ready: the port only.
-        assert!(!Turns { next: 0, events: 100 }.ring_first(false, false));
+        assert!(!Turns { next: 0, events: 100 }.ring_first(false));
     }
 
     #[test]
@@ -696,10 +715,35 @@ mod tests {
     }
 
     #[test]
-    fn a_timed_duty_comes_before_a_ring() {
-        let turns = Turns { next: 0, events: 1000 };
-        assert!(turns.ring_first(true, false));
-        assert!(!turns.ring_first(true, true), "the commit or the cache's look first");
+    fn a_duty_that_stays_due_starves_neither_itself_nor_the_rings() {
+        // The second review of k251-rings-1: files made wait for their
+        // commit (due at tick 10), a ring is always ready, and other
+        // clients keep the port busy with reads - each a group that
+        // takes the early answer and leaves the commit waiting. The
+        // port's wait never gives up empty, so the duties must run at the
+        // top of the loop, and a duty due must not hold back the ring.
+        const DUE: u64 = 10;
+        let mut turns = Turns::new();
+        let mut deferred = Some(DUE);
+        let (mut committed, mut rings) = (None, 0);
+        for now in 0..500u64 {
+            let before = turns.before(true, deferred.is_some_and(|when| now >= when));
+            if before.duties && deferred.is_some_and(|when| now >= when) {
+                deferred = None;
+                committed = Some(now);
+            }
+            if before.ring {
+                turns.pick(&[true]).unwrap();
+                rings += 1;
+            } else {
+                turns.event();
+            }
+        }
+        assert_eq!(committed, Some(DUE), "the commit at its time");
+        assert!(rings >= 500 / (EVENTS_PER_RING as u64 + 1) - 1, "{rings} ring turns in 500");
+        // Nothing due: no duties; nothing ready: the port.
+        assert!(!Turns::new().before(true, false).duties);
+        assert!(!Turns { next: 0, events: 100 }.before(false, true).ring);
     }
 
     #[test]

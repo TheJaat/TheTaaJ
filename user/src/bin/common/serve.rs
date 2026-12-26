@@ -1317,18 +1317,25 @@ pub fn serve_extra<'a, S: Store>(
         // A ring with requests it may take: served next, after a look at
         // whatever else is ready (K251 step 3).
         let any_ready = service.rings.iter().any(|ring| ring.ready);
+        // The timed duties due now - files made waiting for their commit,
+        // the block cache's look - run here, whatever the port has (power
+        // looked for again runs at the top, above). Before, they ran only
+        // when the port's wait gave up empty, which a port kept busy never
+        // does: the commit of files made waited for ever behind other
+        // clients' reads, and with the review's first fix rings waited
+        // behind it (the second review of k251-rings-1).
+        let now = taaj::ticks();
+        let duties_due = deferred.is_some_and(|when| now >= when) || service.keep.look_at.is_some_and(|when| now >= when);
+        let before = service.turns.before(any_ready, duties_due);
+        if before.duties && run_duties(&mut service, name, &mut deferred, false).is_err() {
+            return CANNOT_WRITE;
+        }
         let rings_ready = any_ready.then(taaj::ticks);
         let until = wait.into_iter().chain(deferred).chain(power_try.map(|(when, _)| when)).chain(service.keep.look_at).chain(rings_ready).min();
-        // The timed duties due now - files made waiting for their commit,
-        // the block cache's look, power looked for again - run before any
-        // ring's turn: the wait below, given up at once, runs them (the
-        // review of k251-rings-1: a ring always ready starved them).
-        let now = taaj::ticks();
-        let timer_due = deferred.into_iter().chain(service.keep.look_at).chain(power_try.map(|(when, _)| when)).any(|when| now >= when);
         // A ready ring's turn, once the port has had EVENTS_PER_RING
         // while it waited (the review: served only when the port had
         // nothing, a ring starved while other clients kept it busy).
-        let ring_turn = if service.turns.ring_first(any_ready, timer_due) { next_ring(&mut service) } else { None };
+        let ring_turn = if before.ring { next_ring(&mut service) } else { None };
         let mut from = match ring_turn.map(|key| Ok(Some(key))).unwrap_or_else(|| taaj::port_wait(port, &mut keys, until).map(|got| got.map(|_| keys[0]))) {
             Ok(Some(key)) => {
                 if any_ready && ring_turn.is_none() {
@@ -1336,12 +1343,6 @@ pub fn serve_extra<'a, S: Store>(
                 }
                 key
             }
-            // A ring ready, nothing else: its requests are the group's
-            // first - unless a timed duty is due.
-            Ok(None) if any_ready && !timer_due => match next_ring(&mut service) {
-                Some(key) => key,
-                None => continue,
-            },
             Ok(None) => {
                 // No request in time to carry the files made: committed
                 // now, on their own - when their time came, or when a
@@ -1350,25 +1351,18 @@ pub fn serve_extra<'a, S: Store>(
                 // committed volume, as before smallfiles-3 (night-b5's
                 // merge). (Or a wake to look for power again, at the top
                 // of the loop: fs-suspend-1, night-b13's merge.)
-                if deferred.is_some_and(|when| wait.is_some() || taaj::ticks() >= when) {
-                    deferred = None;
-                    if let Err(status) = service.store.commit_held() {
-                        println!("[{name}] cannot write the disk: {}; files made and answered are lost, and ending", status.describe());
-                        return CANNOT_WRITE;
-                    }
-                    let changes = service.nodes.take_changes();
-                    service.maps.seen = 0;
-                    service.watchers.tell(&changes, &mut Channels { hold: service.hold.as_ref() });
-                    // The live queries too, as after a group's commit
-                    // (J113; smallfiles-3's commit on its own predates them).
-                    tell_lives(&mut service.lives, service.store, &changes, service.hold.as_ref());
-                }
-                if service.keep.look_at.is_some_and(|when| taaj::ticks() >= when) {
-                    service.keep.look(name, service.store);
+                if run_duties(&mut service, name, &mut deferred, wait.is_some()).is_err() {
+                    return CANNOT_WRITE;
                 }
                 scrub_step(&mut service);
                 trim_step(&mut service);
-                continue;
+                // A ring ready, nothing else: its requests are the
+                // group's first (the step above taken first: a ring
+                // always ready no longer holds a scrub back).
+                match any_ready.then(|| next_ring(&mut service)).flatten() {
+                    Some(key) => key,
+                    None => continue,
+                }
             }
             Err(error) => {
                 println!("[{name}] cannot wait: {error:?}");
@@ -1416,7 +1410,7 @@ pub fn serve_extra<'a, S: Store>(
             // event, or - the port having none - a ready ring (the review
             // of k251-rings-1: rings and port in turn here too).
             let any_ready = service.rings.iter().any(|ring| ring.ready);
-            let turn = if service.turns.ring_first(any_ready, false) { next_ring(&mut service) } else { None };
+            let turn = if service.turns.ring_first(any_ready) { next_ring(&mut service) } else { None };
             let next = match turn {
                 Some(key) => Some(key),
                 None => {
@@ -1559,6 +1553,31 @@ fn make_ring(rings: &mut Vec<Ringed>, node: u64, doorbell: Handle) -> Result<Han
     }
     rings.push(Ringed { id, node, doorbell, base, served, ready: false });
     Ok(memory)
+}
+
+/// The timed duties, each if due: the files made held back committed
+/// (smallfiles-3) - when their time came, or at once with `force` (a
+/// scrub's or trim's step to come) - and the block cache's look
+/// (j115-9). Err once the disk cannot be written: said, and the service
+/// ends (CANNOT_WRITE).
+fn run_duties<S: Store>(service: &mut Service<'_, S>, name: &str, deferred: &mut Option<u64>, force: bool) -> Result<(), ()> {
+    if deferred.is_some_and(|when| force || taaj::ticks() >= when) {
+        *deferred = None;
+        if let Err(status) = service.store.commit_held() {
+            println!("[{name}] cannot write the disk: {}; files made and answered are lost, and ending", status.describe());
+            return Err(());
+        }
+        let changes = service.nodes.take_changes();
+        service.maps.seen = 0;
+        service.watchers.tell(&changes, &mut Channels { hold: service.hold.as_ref() });
+        // The live queries too, as after a group's commit (J113;
+        // smallfiles-3's commit on its own predates them).
+        tell_lives(&mut service.lives, service.store, &changes, service.hold.as_ref());
+    }
+    if service.keep.look_at.is_some_and(|when| taaj::ticks() >= when) {
+        service.keep.look(name, service.store);
+    }
+    Ok(())
 }
 
 /// The next ready ring's key, round from the last served

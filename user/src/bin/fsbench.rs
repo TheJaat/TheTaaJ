@@ -317,6 +317,39 @@ fn through_a_ring(files: &Files, name: &impl Fn(usize) -> String) -> Result<(), 
         }
     }
     println!("fsbench: a second ring on one channel refused, and {} doorbells that are not channels", fileserver::rings::RINGS_MAX + 1);
+    // Every ring taken (the service cannot tell one program from another,
+    // so one may take them all - the second review of k251-rings-1): the
+    // next is refused Busy, and the program keeps to messages, which are
+    // still served; the rings given back, one is had again.
+    let mut more = Vec::new();
+    let refused = loop {
+        match files.ring() {
+            Ok(another) if more.len() < fileserver::rings::RINGS_MAX => more.push(another),
+            Ok(_) => return Err(("more rings than RINGS_MAX given", FileError::Refused(Status::Ok))),
+            Err(FileError::Refused(Status::Busy)) => break more.len() + 1,
+            Err(error) => return Err(("a ring when all are taken: not refused Busy", error)),
+        }
+    };
+    files.stat(&name(0)).map_err(|e| ("a name looked up by a call while every ring is taken", e))?;
+    drop(more);
+    // The service lets a ring go when it hears its channel closed: a
+    // moment later than this.
+    let mut again = None;
+    for _ in 0..100 {
+        match files.ring() {
+            Ok(another) => {
+                again = Some(another);
+                break;
+            }
+            Err(FileError::Refused(Status::Busy)) => taaj::sleep(1),
+            Err(error) => return Err(("a ring after the others were given back", error)),
+        }
+    }
+    if again.is_none() {
+        return Err(("a ring after the others were given back: still Busy", FileError::Refused(Status::Busy)));
+    }
+    drop(again);
+    println!("fsbench: all {refused} rings taken, the next refused Busy and served by calls, and one had again after");
     let stat = |n: usize| (protocol::STAT, name(n * 7919 % NAMES), protocol::STAT_FOLLOW, Vec::new());
     let (mut by_calls, mut by_ring) = (Vec::new(), Vec::new());
     for _ in 0..4 {
