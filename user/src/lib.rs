@@ -6,6 +6,9 @@
 //! thinnest layer that makes writing one pleasant.
 
 #![no_std]
+// MIPS's and SPARC's inline assembly is not yet stable in Rust (K173,
+// k173-1 and k173-2).
+#![cfg_attr(any(target_arch = "mips64", target_arch = "sparc64"), feature(asm_experimental_arch))]
 
 extern crate alloc;
 
@@ -81,9 +84,14 @@ pub type Handle = u64;
 ///              instruction   number   arguments                  result
 ///   x86_64     syscall       RAX      RDI RSI RDX R10 R8 R9      RAX
 ///   AArch64    svc #0        x8       x0  x1  x2  x3  x4 x5      x0
+///   RISC-V 64  ecall         a7       a0  a1  a2  a3  a4 a5      a0
+///   i686       int 0x80      eax      a block in memory, at ebx  edx:eax
 /// ```
 ///
-/// Everything above this function is the same on both.
+/// A 32-bit CPU (K175) has too few registers for six u64s: the six go
+/// as a block (`abi::Arguments`), the u64 answer in a register pair -
+/// the same values as on the others, so everything above this function
+/// is the same on every CPU.
 #[inline(always)]
 pub fn syscall(number: u64, a: u64, b: u64, c: u64) -> u64 {
     syscall6(number, a, b, c, 0, 0, 0)
@@ -153,6 +161,29 @@ pub fn syscall6(number: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> 
     result
 }
 
+/// The raw system call with six arguments, on i686 (K175): `int 0x80`,
+/// the number in eax, the six arguments as a block in memory whose
+/// address is in ebx, and the answer in edx:eax (abi::Arguments says
+/// the convention for every 32-bit CPU). The kernel reads the block and
+/// returns every register but eax and edx as it found them. Not
+/// `nomem`: the call may write the memory its arguments point at.
+#[cfg(target_arch = "x86")]
+#[inline(always)]
+pub fn syscall6(number: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> u64 {
+    let block: abi::Arguments = [a, b, c, d, e, f];
+    let (low, high): (u32, u32);
+    // SAFETY: the kernel validates every argument; the worst a bad one
+    // does is return an error. `block` lives until the call is back.
+    unsafe {
+        asm!("int 0x80",
+             inlateout("eax") number as u32 => low,
+             in("ebx") block.as_ptr(),
+             lateout("edx") high,
+             options(nostack));
+    }
+    u64::from(high) << 32 | u64::from(low)
+}
+
 /// The raw system call with six arguments, on PowerPC64 (K171,
 /// k171-1; no kernel for it yet, so this is the convention it will
 /// keep): `sc`, the number in r0 and the arguments in r3 to r8, the
@@ -170,6 +201,86 @@ pub fn syscall6(number: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> 
              in("r0") number,
              inlateout("r3") a => result,
              in("r4") b, in("r5") c, in("r6") d, in("r7") e, in("r8") f,
+             options(nostack));
+    }
+    result
+}
+
+/// The raw system call with six arguments, on s390x (K172, k172-1; no
+/// kernel for it yet, so this is the convention it will keep): `svc 0`,
+/// the number in r1 and the arguments in r2 to r7, the answer in r2 -
+/// Linux's registers on s390x (with `svc 0`, not the number in the
+/// instruction's byte, which holds only 0-255). As on the other CPUs,
+/// the kernel is to return every register but r2 as it found it (the
+/// condition code included), and errors are in the answer. r6 and r7
+/// are callee-saved in the s390x ABI: the compiler saves them around
+/// this asm itself, as they are named as inputs.
+#[cfg(target_arch = "s390x")]
+#[inline(always)]
+pub fn syscall6(number: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> u64 {
+    let result: u64;
+    // SAFETY: the kernel validates every argument; the worst a bad one
+    // does is return an error.
+    unsafe {
+        asm!("svc 0",
+             in("r1") number,
+             inlateout("r2") a => result,
+             in("r3") b, in("r4") c, in("r5") d, in("r6") e, in("r7") f,
+             options(nostack));
+    }
+    result
+}
+
+/// The raw system call with six arguments, on MIPS64 (K173, k173-1,
+/// the n64 ABI; no kernel for it yet, so this is the convention it will
+/// keep): `syscall`, the number in v0 ($2) and the arguments in a0 to a5
+/// ($4-$9), the answer in v0 - Linux's registers for n64. Unlike Linux,
+/// a3 ($7) is not an error flag on the way back: errors are in the
+/// answer, as on every CPU here, and the kernel returns every register
+/// but v0 as it found it (a3 and the t registers included).
+#[cfg(target_arch = "mips64")]
+#[inline(always)]
+pub fn syscall6(number: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> u64 {
+    let result: u64;
+    // SAFETY: the kernel validates every argument; the worst a bad one
+    // does is return an error.
+    unsafe {
+        asm!("syscall",
+             inlateout("$2") number => result,
+             in("$4") a, in("$5") b, in("$6") c, in("$7") d, in("$8") e, in("$9") f,
+             options(nostack));
+    }
+    result
+}
+
+/// The raw system call with six arguments, on SPARC64 (K173, k173-2; no
+/// kernel for it yet, so this is the convention it will keep): `ta
+/// 0x6d` (software trap 109, Linux's for 64-bit programs), the number in
+/// %g1 and the arguments in %o0 to %o5, the answer in %o0 - Linux's
+/// registers. Unlike Linux, the carry flag is not an error flag on the
+/// way back: errors are in the answer, as on every CPU here, and the
+/// kernel returns every register but %o0 as it found it (the condition
+/// codes included). The trap rotates no register window: %o0-%o5 are
+/// the caller's own, which the kernel sees as its first window's %i0-%i5
+/// only after its trap entry does a `save`.
+#[cfg(target_arch = "sparc64")]
+#[inline(always)]
+pub fn syscall6(number: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> u64 {
+    let result: u64;
+    // SAFETY: the kernel validates every argument; the worst a bad one
+    // does is return an error.
+    unsafe {
+        // %g1 is reserved by LLVM (a scratch register of its own) and
+        // cannot be an operand, so the asm puts the number there itself
+        // and gives LLVM its value back after the trap.
+        asm!("mov %g1, {saved}",
+             "mov {number}, %g1",
+             "ta 0x6d",
+             "mov {saved}, %g1",
+             number = in(reg) number,
+             saved = out(reg) _,
+             inlateout("o0") a => result,
+             in("o1") b, in("o2") c, in("o3") d, in("o4") e, in("o5") f,
              options(nostack));
     }
     result
@@ -823,10 +934,11 @@ pub fn interrupt_wait(line: Handle) -> Result<u64, Error> {
 pub fn ioports_enable(ports: Handle) -> Result<(), Error> {
     let at = abi::decode(syscall(call::IOPORTS_ENABLE, ports, 0, 0))?;
     // Where ports are memory (AArch64, K207), the kernel answers where
-    // port 0 would be mapped: the same for every call of a process.
-    #[cfg(not(target_arch = "x86_64"))]
+    // port 0 would be mapped: the same for every call of a process. On
+    // the PC, 64- and 32-bit (K175), the TSS's bitmap is all.
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "x86")))]
     port::PORTS.store(at, core::sync::atomic::Ordering::Release);
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
     let _ = at;
     Ok(())
 }
@@ -834,8 +946,8 @@ pub fn ioports_enable(ports: Handle) -> Result<(), Error> {
 /// Direct I/O port access - the same instructions the kernel uses, in
 /// ring 3. Allowed only for ports enabled with `ioports_enable`; any
 /// other port is a general protection fault, and the kernel kills the
-/// process.
-#[cfg(target_arch = "x86_64")]
+/// process. The same instructions on i686 (K175).
+#[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
 pub mod port {
     use core::arch::asm;
 
@@ -889,7 +1001,7 @@ pub mod port {
 /// on a page not mapped faults, and the kernel ends the process, as an
 /// `in` of a port not allowed does on a PC. The same functions as the
 /// PC's, so a driver is written once.
-#[cfg(not(target_arch = "x86_64"))]
+#[cfg(not(any(target_arch = "x86_64", target_arch = "x86")))]
 pub mod port {
     use core::sync::atomic::{AtomicU64, Ordering};
 

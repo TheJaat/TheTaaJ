@@ -11,5 +11,5 @@
 | E4 | A redirected file written in one commit, not one per message | S | **Done by J71 (entry 226)**: what waits on an output stream is added in one commit, and with the requests waiting with it |
 | E5 | Swap to a disk file | L | Later; with Era 16's K89. **Done (entry 307)**: `swapd` and its protocol (`idl/swap.idl`), `taaj::swap::Swap`: a paged object whose pages the kernel sends to swapd before it drops them, kept in /var/swap and read back when touched; `swap64-test`, `aarch64-swap-test` (160 MiB on a 192 MiB machine). Swap for every program's own memory is K208 |
 | E6 | TheKernel standalone (not needing `heap`, `virtio`, `console`, `user/` from the parent) | M | |
-| E7 | The 32-bit kernel booted again, or retired officially | S | Decide with the user |
+| E7 | The 32-bit kernel booted again, or retired officially | S | The user decided on 32-bit builds of the Rust kernel (K175). `k175-design-1` proposes retiring the old C++ kernel officially (not booted again; removed from TheKernel's top once i686 boots), its multiboot-1 entry the model for i686's: the user's word wanted |
 | E8 | Users' documentation: a "how to use TheTaaJ" page for the website | S | **Done (entry 145)**: `docs/using-taaj.md`, linked from the README - what is on `main`; kept up to date by the steps that change what a user sees |

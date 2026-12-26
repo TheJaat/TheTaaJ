@@ -15,7 +15,10 @@
 extern "C" {
 #endif
 
-#if defined(__x86_64__)
+/* i686 (K175) as x86_64: programs and libc are built for SSE2 there
+ * too (targets/i686-unknown-none-hardfloat.json), with the x87 for long
+ * double. */
+#if defined(__x86_64__) || defined(__i386__)
 
 #define FE_INVALID 1
 #define FE_DIVBYZERO 4

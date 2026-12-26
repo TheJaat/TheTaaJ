@@ -13,7 +13,7 @@ taaj::program!(main);
 fn main() -> i64 {
     taaj::println!("[cli] trying to disable interrupts...");
     // SAFETY: none - this is meant to fault.
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
     unsafe {
         core::arch::asm!("cli")
     };

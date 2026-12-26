@@ -40,6 +40,9 @@ const BREAKPOINT: &[u8] = &abi::debug::BREAKPOINT_X86_64;
 const BREAKPOINT: &[u8] = &abi::debug::BREAKPOINT_AARCH64;
 #[cfg(target_arch = "riscv64")]
 const BREAKPOINT: &[u8] = &abi::debug::BREAKPOINT_RISCV64;
+// i686 (K175, k175-6a): `int3` is the same byte as on x86_64.
+#[cfg(target_arch = "x86")]
+const BREAKPOINT: &[u8] = &abi::debug::BREAKPOINT_X86_64;
 
 #[cfg(target_arch = "x86_64")]
 const REGISTERS: [&str; 16] = ["rax", "rbx", "rcx", "rdx", "rsi", "rdi", "rbp", "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15", ""];
@@ -54,6 +57,16 @@ const REGISTERS: [&str; 31] = [
     "ra", "", "gp", "tp", "t0", "t1", "t2", "s0", "s1", "a0", "a1", "a2", "a3", "a4", "a5", "a6", "a7", "s2", "s3", "s4", "s5", "s6", "s7",
     "s8", "s9", "s10", "s11", "t3", "t4", "t5", "t6",
 ];
+// i686 (K175): the 32-bit registers in x86_64's first seven places
+// (abi::signal::Context); r8 to r15's places are not shown.
+#[cfg(target_arch = "x86")]
+const REGISTERS: [&str; 7] = ["eax", "ebx", "ecx", "edx", "esi", "edi", "ebp"];
+
+/// How many hex digits a register is shown with: its width.
+#[cfg(target_pointer_width = "64")]
+const DIGITS: usize = 16;
+#[cfg(target_pointer_width = "32")]
+const DIGITS: usize = 8;
 
 /// Starts `name` from the disk through init (taaj::start), with this
 /// program's output and errors as its own (the screen, if they are);
@@ -144,7 +157,7 @@ impl Session {
                 Some((thread, c)) => {
                     println!("debug: thread {thread}: pc {:#x}  sp {:#x}  flags {:#x}", c.pc, c.sp, c.flags);
                     for (n, name) in REGISTERS.iter().enumerate().filter(|(_, n)| !n.is_empty()) {
-                        print!("{name:>4} {:#018x}{}", c.registers[n], if n % 4 == 3 { "\n" } else { "  " });
+                        print!("{name:>4} {:#0width$x}{}", c.registers[n], if n % 4 == 3 { "\n" } else { "  " }, width = DIGITS + 2);
                     }
                     println!();
                 }

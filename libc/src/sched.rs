@@ -390,7 +390,7 @@ pub unsafe extern "C" fn sched_rr_get_interval(pid: c_int, interval: *mut crate:
     let ns = abi::sched::SLICE_NS;
     // SAFETY: not null; the rest is the caller's promise.
     unsafe {
-        (*interval).tv_sec = (ns / 1_000_000_000) as core::ffi::c_long;
+        (*interval).tv_sec = (ns / 1_000_000_000) as crate::system::TimeT;
         (*interval).tv_nsec = (ns % 1_000_000_000) as core::ffi::c_long;
     }
     0

@@ -18,7 +18,7 @@ use taaj::sync::Mutex;
 
 use crate::descriptors::fail;
 use crate::errno::{EAGAIN, EINTR, EINVAL};
-use crate::system::{timespec, Timespec, Timeval};
+use crate::system::{timespec, TimeT, Timespec, Timeval};
 
 const CLOCK_REALTIME: c_int = 0;
 const CLOCK_MONOTONIC: c_int = 1;
@@ -101,7 +101,7 @@ fn timeval(nanoseconds: u64) -> Timeval {
     // Rounded up, as setitimer's old value is: a time left is never 0
     // while the alarm is still to ring.
     let micros = nanoseconds.div_ceil(1000);
-    Timeval { tv_sec: (micros / 1_000_000) as c_long, tv_usec: (micros % 1_000_000) as c_long }
+    Timeval { tv_sec: (micros / 1_000_000) as TimeT, tv_usec: (micros % 1_000_000) as c_long }
 }
 
 /// Sets the alarm to ring in `value` and then every `interval` (0: once;

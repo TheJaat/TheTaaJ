@@ -425,7 +425,7 @@ static int sort(int count, char **words)
 
 static void *bench_thread(void *argument)
 {
-    unsigned long seed = 0x9e3779b97f4a7c15ul * ((uintptr_t)argument + 1);
+    uint64_t seed = UINT64_C(0x9e3779b97f4a7c15) * ((uintptr_t)argument + 1);
     void **places = calloc(PLACES, sizeof *places);
     if (places == NULL)
         return (void *)1;
@@ -511,7 +511,11 @@ int main(int argc, char **argv)
     if (argc > 1 && strcmp(argv[1], "huge") == 0) {
         /* A terabyte. The answer must be NULL - not a crash, and not
          * an address that fails later when it is written to. */
+#if SIZE_MAX > 0xffffffffu
         size_t terabyte = (size_t)1 << 40;
+#else
+        size_t terabyte = (size_t)3 << 30; /* i686 (K175): more than its 2 GiB */
+#endif
         void *block = malloc(terabyte);
         if (block == NULL) {
             complain("cmem: no memory for a terabyte\n");

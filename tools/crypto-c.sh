@@ -11,8 +11,8 @@
 # Prints a script (no loops, no substitutions: TheTaaJ's sh runs it as
 # it is) that compiles every file into OUT and archives them as
 # OUT/libtaaj_audited.a. KIND is whom the code is for: x86_64, aarch64,
-# riscv64, ppc64le (TheTaaJ's programs, libc and std programs: freestanding, the
-# C library's headers), or host (the host's tests and tools). ROOT is
+# riscv64, ppc64le, s390x, mips64el, sparc64, i686 (TheTaaJ's programs, libc and std programs:
+# freestanding, the C library's headers), or host (the host's tests and tools). ROOT is
 # the tree's top as the script will see it, OUT the directory the
 # archive goes in (it must exist); both absolute. The script runs
 # ${CC:-clang} and ${AR:-llvm-ar}.
@@ -82,8 +82,26 @@ riscv64) TARGET="--target=riscv64-unknown-elf $FREE -march=rv64gc -mabi=lp64d" ;
 # programs (targets/powerpc64le-unknown-none.json). Built, not yet run:
 # no kernel for it.
 ppc64le) TARGET="--target=powerpc64le-unknown-none-elf $FREE -mabi=elfv2" ;;
+# s390x (K172, k172-1): big-endian, z10 (Linux's baseline), hard
+# float, as the programs (targets/s390x-unknown-none.json). Built, not
+# yet run.
+s390x) TARGET="--target=s390x-unknown-none-elf $FREE -march=z10" ;;
+# MIPS64 little-endian (K173, k173-1): the n64 ABI, MIPS64 release 2,
+# hard float, a GOT of any size (-mxgot), as the programs
+# (targets/mips64el-unknown-none.json). Built, not yet run.
+mips64el) TARGET="--target=mips64el-unknown-none-elf $FREE -mabi=64 -march=mips64r2 -mxgot" ;;
+# SPARC64 (K173, k173-2): SPARC V9, big-endian, hard float, as the
+# programs (targets/sparc64-unknown-none.json) - and, as they are, not
+# position-independent (-fno-pie after FREE's -fPIE: lld makes no SPARC
+# PIE), addresses below 4 GiB. Built, not yet run.
+sparc64) TARGET="--target=sparcv9-unknown-none-elf $FREE -fno-pie -mcmodel=medlow" ;;
+# i686 (K175, k175-6b): SSE2 and SSE's float math, as the programs
+# (targets/i686-unknown-none-hardfloat.json, pentium4) and libc's C half
+# (the Makefile's TAAJ_I686_CFLAGS). Built, not yet run: the i686 kernel
+# does not run programs yet.
+i686) TARGET="--target=i686-unknown-none-elf $FREE -march=pentium4 -mfpmath=sse" ;;
 host) TARGET="-fPIC" ;;
-*) fail "KIND is x86_64, aarch64, riscv64, ppc64le or host, not $KIND" ;;
+*) fail "KIND is x86_64, aarch64, riscv64, ppc64le, s390x, mips64el, sparc64, i686 or host, not $KIND" ;;
 esac
 # BearSSL's CPU-specific code off: plain C, the same on every CPU.
 OFF="-DBR_AES_X86NI=0 -DBR_SSE2=0 -DBR_RDRAND=0 -DBR_POWER8=0 -DBR_USE_URANDOM=0 -DBR_USE_UNIX_TIME=0 -DBR_USE_WIN32_RAND=0 -DBR_USE_WIN32_TIME=0"

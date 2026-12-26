@@ -1,0 +1,27 @@
+{
+  "arch": "s390x",
+  "cpu": "z10",
+  "crt-objects-fallback": "false",
+  "data-layout": "E-S64-m:e-i1:8:16-i8:8:16-i64:64-f128:64-v128:64-a:8:16-n32:64",
+  "linker": "rust-lld",
+  "linker-flavor": "gnu-lld",
+  "llvm-target": "s390x-unknown-none-elf",
+  "max-atomic-width": 64,
+  "metadata": {
+    "description": "TheTaaJ user programs and libc on s390x (K172): s390x-unknown-linux-gnu's spec with no OS, z10 (Linux's baseline), hard float, no vector facility",
+    "host_tools": false,
+    "std": false,
+    "tier": 3
+  },
+  "min-global-align": 16,
+  "panic-strategy": "abort",
+  "plt-by-default": false,
+  "position-independent-executables": true,
+  "relro-level": "full",
+  "stack-probes": {
+    "kind": "inline"
+  },
+  "static-position-independent-executables": true,
+  "target-endian": "big",
+  "target-pointer-width": 64
+}

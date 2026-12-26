@@ -1,5 +1,7 @@
 /* elf.h - the ELF types a program reads its own headers with (link.h,
- * getauxval's AT_PHDR). Only the 64-bit ones: every program here is. */
+ * getauxval's AT_PHDR). The 64-bit ones, and the 32-bit ones for i686's
+ * programs (K175, k175-5b-2: the kernel hands an ELF32 program its own
+ * headers, as in its file). link.h's ElfW picks by the pointer's size. */
 #ifndef _ELF_H
 #define _ELF_H
 
@@ -23,6 +25,23 @@ typedef struct {
     Elf64_Xword p_memsz;
     Elf64_Xword p_align;
 } Elf64_Phdr;
+
+typedef uint16_t Elf32_Half;
+typedef uint32_t Elf32_Word;
+typedef int32_t  Elf32_Sword;
+typedef uint32_t Elf32_Addr;
+typedef uint32_t Elf32_Off;
+
+typedef struct {
+    Elf32_Word p_type;
+    Elf32_Off  p_offset;
+    Elf32_Addr p_vaddr;
+    Elf32_Addr p_paddr;
+    Elf32_Word p_filesz;
+    Elf32_Word p_memsz;
+    Elf32_Word p_flags;
+    Elf32_Word p_align;
+} Elf32_Phdr;
 
 #define PT_NULL         0
 #define PT_LOAD         1

@@ -178,6 +178,44 @@ __asm__(
     "    add a0, a0, a1\n"
     "    ret\n");
 
+#elif defined(__i386__)
+
+/* i686 (K175), the System V i386 convention: the arguments on the
+ * stack, 4(%esp) the buffer and 8(%esp) the value. jmp_buf: ebx, esi,
+ * edi, ebp, the stack pointer as it will be after setjmp returns, and
+ * the return address. No absolute address, so position-independent as
+ * it is. */
+__asm__(
+    ".text\n"
+    ".global setjmp\n"
+    ".type setjmp, @function\n"
+    "setjmp:\n"
+    "    movl 4(%esp), %eax\n"
+    "    movl %ebx, (%eax)\n"
+    "    movl %esi, 4(%eax)\n"
+    "    movl %edi, 8(%eax)\n"
+    "    movl %ebp, 12(%eax)\n"
+    "    leal 4(%esp), %ecx\n" /* the return address is popped by ret */
+    "    movl %ecx, 16(%eax)\n"
+    "    movl (%esp), %ecx\n"
+    "    movl %ecx, 20(%eax)\n"
+    "    xorl %eax, %eax\n"
+    "    ret\n"
+    ".global longjmp\n"
+    ".type longjmp, @function\n"
+    "longjmp:\n"
+    "    movl 4(%esp), %edx\n"
+    "    movl 8(%esp), %eax\n"
+    "    testl %eax, %eax\n"
+    "    jnz 1f\n"
+    "    incl %eax\n" /* longjmp(b, 0) makes setjmp return 1 */
+    "1:  movl (%edx), %ebx\n"
+    "    movl 4(%edx), %esi\n"
+    "    movl 8(%edx), %edi\n"
+    "    movl 12(%edx), %ebp\n"
+    "    movl 16(%edx), %esp\n"
+    "    jmp *20(%edx)\n");
+
 #else
-#error "setjmp and longjmp are written for x86_64, AArch64 and RISC-V 64 only"
+#error "setjmp and longjmp are written for x86_64, AArch64, RISC-V 64 and i686 only"
 #endif

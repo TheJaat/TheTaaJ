@@ -9,8 +9,10 @@ extern "C" {
 #include <time.h>
 
 struct timeval {
-    long tv_sec;  /* seconds (since the system started: see time.h) */
-    long tv_usec; /* and microseconds: here, in steps of a tick, 10 ms */
+    time_t tv_sec; /* seconds (since the system started: see time.h); a
+                    * time_t, 64 bits on i686 as everywhere (K175) - on the
+                    * 64-bit machines the long it always was */
+    long tv_usec;  /* and microseconds: here, in steps of a tick, 10 ms */
 };
 
 /* The time now into *tv. The time zone is ignored (POSIX says to pass

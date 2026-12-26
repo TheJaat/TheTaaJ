@@ -58,6 +58,17 @@ rustflags = ["-C", "relocation-model=pie", "-L", "native=build/crypto-c/x86_64"]
 [target.x86_64-unknown-none-hardfloat.compiler-rt]
 rustc-cfg = ["intrinsics_enabled", "optimizations_enabled", "f16_enabled", "f128_enabled", 'feature="mem"', "mem_unaligned"]
 
+# i686 (K175, k175-6b), asked for by name (the Makefile's check-i686):
+# position-independent as x86_64's, crypto's audited C built for i686
+# (tools/crypto-c.sh i686).
+[target.i686-unknown-none-hardfloat]
+rustflags = ["-C", "relocation-model=pie", "-L", "native=build/crypto-c/i686"]
+
+# compiler_builtins's build script's output for i686, as x86_64's above
+# (read from its run/stdout, k175-6b: the same lines).
+[target.i686-unknown-none-hardfloat.compiler-rt]
+rustc-cfg = ["intrinsics_enabled", "optimizations_enabled", "f16_enabled", "f128_enabled", 'feature="mem"', "mem_unaligned"]
+
 # The AArch64 build is asked for by name (the Makefile's cprogs-aarch64);
 # aarch64-unknown-none, hard float, as user/'s.
 [target.aarch64-unknown-none]

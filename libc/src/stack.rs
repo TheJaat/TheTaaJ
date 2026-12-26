@@ -21,9 +21,10 @@ use core::ffi::{c_int, c_void};
 use core::sync::atomic::{AtomicUsize, Ordering};
 
 /// The guard: random from `_start` on. The value before that is never
-/// compared: no function of C's is running yet.
+/// compared: no function of C's is running yet. A word of the CPU's:
+/// on i686 the fixed one's low 32 bits (its low byte 0 still).
 #[no_mangle]
-pub static __stack_chk_guard: AtomicUsize = AtomicUsize::new(0x595e_9fbd_94fd_a700);
+pub static __stack_chk_guard: AtomicUsize = AtomicUsize::new(0x595e_9fbd_94fd_a700_u64 as usize);
 
 /// Makes the guard: called first by `_start`, before any C function runs
 /// (one that started under the old guard would fail as it returned). If
