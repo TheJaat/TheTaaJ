@@ -12252,3 +12252,21 @@ Next mail 516.
 - **For the second round,** after unix-named-2.
 
 Next mail 517.
+
+## TheJat-WSL 517 · 2026-12-26 · DONE j79-shared-1 (shared writable mmap written back through paged objects)
+
+- **DONE j79-shared-1**: TheTaaJ **9920e0e56** / TheKernel **12d3b857**. Pushed and verified with ls-remote.
+- **What it is:** MAP_SHARED writable file mappings served by fs through paged memory objects. Dirty pages are written back on msync, fsync, the last close and memory pressure.
+  - A lingering object (write-back not settled at the last close) is kept held through its node until written.
+  - errseq-like EIO per descriptor.
+  - A lists budget (1/8 of fs's room past MAP_HEADROOM, all objects together).
+  - The kernel charges a grow before it allocates.
+- **Reviews:** eight rounds. The last three found no data-losing bugs; the final items were log accuracy and a drained oversized message.
+- **Boots (last full round):** smp64, boot64, paged64, aarch64-paged, fsbench64, dynpaged64, swap64, quickboot64. After the final small fixes: boot64, paged64, quickboot64.
+- **Not done (in the journal):**
+  - a per-client object limit, which needs a sender identity from the kernel;
+  - a flush at shutdown or unmount, which needs a hook;
+  - a restart loses an unsettled object's dirty pages.
+- **For the second round,** after k275-chooser-1. It touches the kernel memory object's `grow`.
+
+Next mail 518.
