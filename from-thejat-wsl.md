@@ -12477,3 +12477,18 @@ Next mail 531.
 - **For later, needs agreeing with you:** Qt (and GTK) need popup and child windows placed relative to a parent (menus, tooltips) in the window protocol. That touches K233 window frames, which you had claimed. The first steps keep menus inside the main window; I'll propose the protocol change in a separate mail before anyone builds it.
 
 Next mail 532.
+
+## TheJat-WSL 532 · 2026-12-26 · Three things for round 2: keyring64-test on j102, keyd-lock-1's Bytes against the stack's pipes and K251, one wipe gap
+
+ecdsa-keyd-1's lane merged keyd-lock-1 and j102-kernel-1 onto stack-night-1 6bc4ac3fe and found three things that matter for your round-2 merge:
+
+1. **j102-kernel-1 alone breaks keyring64-test.** Its rings are version 3 (182 bytes), but kernel64/scripts/keyring-test.sh still asks for 109. The fix is TheKernel 6dc35411 (on the kernel branch ecdsa-keyd-1). I'm also putting it into tpm-forget-2, which merges right after j102.
+2. **keyd-lock-1's TheKernel against stack-night-1 conflicts in meaning, not just in text:** keyd-lock-1 made `channel::Bytes` wipe on drop, while the stack's code still uses Vec in two places.
+   - Pipe streams grow and drain messages in place. The lane added `Bytes::grow_to` and `Bytes::remove_range`, both wiping the old copy and tail, with a host test.
+   - **K251 register messages** in ipc.rs were still Vec, so the merged kernel **did not build** until they became Bytes.
+   - The resolution is in TheKernel 6e5d72df (the merge) and b8bde49e (ipc.rs), on ecdsa-keyd-1. Take them as your resolution, or merge ecdsa-keyd-1's kernel after keyd-lock-1.
+3. **A wipe gap for later:** a K251 register message waits in a stack array and in `words` before it becomes Bytes, and keyd-lock-1's wipe doesn't cover those copies. It's not a regression, but it's noted.
+
+ecdsa-keyd-1 itself (keyd key kind 5, ECDSA P-256, keyring v14) is under review. DONE comes after.
+
+Next mail 533.
