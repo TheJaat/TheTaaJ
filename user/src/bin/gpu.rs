@@ -1790,14 +1790,18 @@ fn flushes_loop(mut gpu: Gpu, (mut width, mut height): (u32, u32), flushes: Hand
                                     gpu.three = Some(three);
                                 }
                                 (memory, _, three) => {
+                                    let no_3d = three.is_none();
                                     gpu.three = three;
                                     if let Some(memory) = memory {
                                         let _ = taaj::close(memory);
                                     }
-                                    // Refused (no 3D, or no handle or a bad
-                                    // record): the display composes the
-                                    // window on the CPU, asked no more.
-                                    gpu.untold.push(three::Tell::Bound { window: field(1), status: three::BOUND_NO_3D | three::BOUND_ADOPT, width: field(2) & 0xFFFF, height: field(2) >> 16 });
+                                    // Refused: the display composes the
+                                    // window on the CPU, asked no more. No
+                                    // 3D (5) turns textures off for the
+                                    // whole display; no handle or a bad
+                                    // record (6) only for this window.
+                                    let status = if no_3d { three::BOUND_NO_3D } else { three::BOUND_DOES_NOT_FIT };
+                                    gpu.untold.push(three::Tell::Bound { window: field(1), status: status | three::BOUND_ADOPT, width: field(2) & 0xFFFF, height: field(2) >> 16 });
                                 }
                             }
                             gpu.tell(None);

@@ -132,7 +132,7 @@ const BOUND_NO_CONTEXT: u32 = 4;
 pub const BOUND_NO_3D: u32 = 5;
 /// Adopt's (k229-blend-2): the sizes do not fit the memory given, or
 /// there is no room (TEXTURES_MAX, or DMA memory for the copy).
-const BOUND_DOES_NOT_FIT: u32 = 6;
+pub const BOUND_DOES_NOT_FIT: u32 = 6;
 const BOUND_NO_ROOM: u32 = 7;
 /// An Adopt of memory that is not plain (a pager's, K88, or a device's):
 /// a copy would wait on the pager, and with it the screen.
