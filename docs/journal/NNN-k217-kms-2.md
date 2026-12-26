@@ -151,7 +151,7 @@ Automated: `make suspend64-test` (the screen asked of the running screen driver 
 
 By hand, on a real PC with Intel graphics of 2015-2021: docs/milestones/real-pc-list.md, Milestone 8 ("Intel's built-in graphics"), items (5) and (6) for this step.
 
-Reviewed (third review fixes): the diff read again before committing - LINK_RATE_SET only for a sink with a table, a chosen rate not in its table refused rather than guessed, the all-ones guard, init's change confined to the ISA bridge test. Tests: `cargo test --release` in devices, 219 passed; 5 more hand mutants, all caught (codes past HBR2 not taken, no rate table, the rate set by code to a table's sink, pattern 3 below DPCD 1.2, an all-ones read taken).
+Reviewed (third review fixes): the diff read again before committing - LINK_RATE_SET only for a sink with a table, a chosen rate not in its table refused rather than guessed, the all-ones guard, init's change confined to the ISA bridge test. Tests: `cargo test --release` in devices, 219 passed; 5 more hand mutants, all caught (codes past HBR2 not taken, no rate table, the rate set by code to a table's sink, pattern 3 below DPCD 1.2, an all-ones read taken). `make iso64`: no warnings. Boots, one at a time: `quickboot64-test` (2.1 s), `gui64-test`, `boot64-test`, all passed first time.
 
 Reviewed (second review fixes): each item checked against i915's source (intel_combo_phy.c, intel_combo_phy_regs.h, intel_pch.c, intel_gmbus.c, intel_bios.c, intel_ddi_buf_trans.c, intel_dp_link_training.c, drm_dp.h) before writing it; the diff read again - igfx's startup handles shifted only when the arguments' channel is there, init's channel closed on every path, the grants still within GRANTS_MAX, no new abi number and no .service change.
 
