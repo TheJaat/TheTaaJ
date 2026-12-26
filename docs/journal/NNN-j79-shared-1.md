@@ -162,6 +162,16 @@ The first design's (1-3), then the rework's own (4, 5).
 
 Found: the survived mutant 24, and that `shared_after` looked up objects by the path after the request, which a rename by that request had changed. It now keeps the ids it found before.
 
+**Boots after the second review's fixes, each passed** (kernel d906aaf6, TheTaaJ 9890b32df), one at a time:
+- smp64-test.
+- boot64-test: "library: 762 checks, all passed", with "/clibshared: ... 67 of its 16384 pages read" as before.
+- paged64-test and aarch64-paged-test: mmappaged's "16 pages written through one mapping, seen in another and by pread; a pwrite seen; kept after munmap: 0 wrong"; "/mapped.big: ... 256 of its 1544 / 1543 pages read".
+- fsbench64-test, dynpaged64-test, swap64-test.
+- quickboot64-test: 1.632 s to the shell.
+- aarch64-test: "all passed"; its KERNEL STACK OVERFLOW lines come from its fault boots.
+
+No "never settled" or "could not be written back" line in any of them.
+
 **Boots of the rework, each passed** (kernel 61b3344e; x86_64 under KVM, AArch64 under TCG), one at a time:
 - boot64-test (smp64-test first, 20 CPUs): "library: 762 checks, all passed" (the 6 skipped are long double's, as before), with `shared_mappings_reviewed`; the file service's let-go lines: "/clibshared: ... 67 of its 16384 pages read", "/clibsaved: ... 1 of its 1" and the replaced file's under "/.taaj-removed/0: ... 1 of its 1" (the old file's object followed it there), "/clibappended", "/clibtwo" twice (two objects, 1 of 1 and 2 of 4), "/clibheld".
 - paged64-test and aarch64-paged-test: mmappaged's "16 pages written through one mapping, seen in another and by pread; a pwrite seen; kept after munmap: 0 wrong"; "/mapped.big: its shared object let go: 256 of its 1543 pages read" (AArch64).
