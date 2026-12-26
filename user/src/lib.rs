@@ -2702,6 +2702,14 @@ pub fn memory_map(memory: Handle, writable: bool) -> Result<*mut u8, Error> {
     abi::decode(syscall(call::MEMORY_MAP, memory, u64::from(writable), 0)).map(|a| a as *mut u8)
 }
 
+/// Maps a memory object read-only, only if no page of it comes from a
+/// pager (MEMORY_MAP's RESIDENT, k261-rest-1): WrongType for a paged
+/// object, an alias of one or a mixed one - so a touch never waits on
+/// another program. Returns where.
+pub fn memory_map_resident(memory: Handle) -> Result<*const u8, Error> {
+    abi::decode(syscall(call::MEMORY_MAP, memory, abi::memory_map::RESIDENT, 0)).map(|a| a as *const u8)
+}
+
 /// Maps a memory object copy-on-write (K201): its pages read until
 /// written, and a page written becomes this program's own copy - the
 /// object, and everyone else's mapping of it, never change. Sealed

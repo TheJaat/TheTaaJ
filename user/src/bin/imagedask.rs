@@ -10,6 +10,14 @@
 //! WHY". Then imaged's version is asked; and LoadFile, an unsigned
 //! library, asked on "imaged" - which every program that starts programs
 //! has - must be refused (k261-macros-2: only on "build-code").
+//!
+//! Then two Loads whose image this program made itself, its own pager
+//! never answering (k261-rest-1), each refused within the second -
+//! imaged neither waits on that pager nor reads the image into its
+//! memory: "imagedask: Load with a mixed image of its own: refused: WHY"
+//! (a sealed page and a page of a clean paged object, composed) and
+//! "...with a paged image of its own: refused: WHY" (the clean paged
+//! object itself).
 
 #![no_std]
 #![no_main]
@@ -17,7 +25,7 @@
 extern crate alloc;
 
 use alloc::vec::Vec;
-use protocols::imaged::{LoadFile, Prepare, Prepared, Version, VERSION};
+use protocols::imaged::{Image, Load, LoadFile, Prepare, Prepared, Version, VERSION};
 use taaj::rights::{READ, TRANSFER};
 use taaj::{eprintln, println, Handle};
 
@@ -139,6 +147,56 @@ fn main() -> i64 {
             failed = true;
         }
     }
+    // Images of its own, paged by itself (k261-rest-1). The pager's end
+    // is kept open and never read: a page asked of it never comes.
+    let page = taaj::page_size();
+    let made = (|| {
+        let (pager_ours, pager_theirs) = taaj::channel_create().ok()?;
+        let paged = taaj::memory_paged_flags(2 * page, pager_theirs, 1, abi::pager::CLEAN).ok()?;
+        let plain = sealed(&alloc::vec![0x5a; page as usize])?;
+        let mixed = taaj::memory_compose(&[(paged, 0, 1), (plain, 0, 1)]).ok()?;
+        Some((pager_ours, paged, mixed))
+    })();
+    let Some((pager, paged, mixed)) = made else {
+        println!("imagedask: could not make an image of its own");
+        return 1;
+    };
+    for (what, image) in [("a mixed image", mixed), ("a paged image", paged)] {
+        let asked = (|| {
+            let (images_ours, images_theirs) = taaj::channel_create().ok()?;
+            let (ours, theirs) = taaj::channel_create().ok()?;
+            let mut message = [0u8; 8];
+            let length = (Image { index: 0, global: 1 }).encode(&mut message)?;
+            let handle = taaj::duplicate(image, READ | TRANSFER).ok()?;
+            taaj::send(images_ours, &message[..length], &[handle]).ok()?;
+            let mut request = [0u8; 64];
+            // Load's version 2: no thread-local reserve after the images.
+            let length = (Load { version: 2, flags: 0, count: 1, length: 7, name: "libx.so" }).encode(&mut request)?;
+            let started = taaj::monotonic_ns();
+            taaj::send(imaged, &request[..length], &[theirs, images_theirs]).ok()?;
+            let mut answer = alloc::vec![0u8; 512];
+            let mut given = [0 as Handle; 1];
+            let answered = taaj::receive_until(ours, &mut answer, &mut given, taaj::ticks() + 100).ok().map(|(n, _)| n);
+            let _ = taaj::close(ours);
+            let _ = taaj::close(images_ours);
+            answered.map(|n| {
+                answer.truncate(n);
+                (answer, (taaj::monotonic_ns() - started) / 1000)
+            })
+        })();
+        match asked.as_ref().and_then(|(answer, us)| Prepared::decode(answer).map(|p| (p, *us))) {
+            Some((Prepared { status: 2, reason }, us)) => println!("imagedask: Load with {what} of its own: refused: {reason} ({us} us)"),
+            Some((Prepared { status, reason }, _)) => {
+                println!("imagedask: Load with {what} of its own: answered {status} ({reason}), NOT refused");
+                failed = true;
+            }
+            None => {
+                println!("imagedask: Load with {what} of its own: no answer within the second");
+                failed = true;
+            }
+        }
+    }
+    let _ = taaj::close(pager);
     let _ = taaj::close(imaged);
     i64::from(failed)
 }

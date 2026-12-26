@@ -1,6 +1,6 @@
 # k261-rest-1 (K261): proc-macros on AArch64, and git over HTTPS - git's own helper checked and told http.sslCAInfo, cargo's git dependencies through curl
 
-*Journal entry · TheJat-WSL, 2026-12-26. On `stack-night-2` (TheTaaJ 9171fd579, TheKernel 08de3a2d); TheKernel k261-rest-1 bc12e1c7, then c59fb290 after the review. K261's row (`docs/items/era-25.md`) ends "Left: proc-macros on AArch64, git over HTTPS". Two parts. Files: `tools/build-rustc-dynamic.sh`, the `Makefile`, TheKernel's `kernel64/scripts/procmacro-test.sh` (proc-macros on AArch64); `user/src/bin/common/git_trust.rs` (new), `connect.rs`, `git_remote.rs`, `user/src/bin/git-remote-http.rs`, `git-remote-https.rs`, TheKernel's `kernel64/scripts/git-http-test.sh` and `git-http-host.py`; `ports/cargo/cargo-taaj.patch`, `ports/cargo/UPSTREAM`, `tools/build-cargo.sh`, `tools/cargo-https-test.sh`, `tools/cargo-https-host.py` (git over HTTPS); K261's row.*
+*Journal entry · TheJat-WSL, 2026-12-26. On `stack-night-2` (TheTaaJ 9171fd579, TheKernel 08de3a2d); TheKernel k261-rest-1 bc12e1c7, then c59fb290 after the review, then e977b942 after the re-review. K261's row (`docs/items/era-25.md`) ends "Left: proc-macros on AArch64, git over HTTPS". Two parts. Files: `tools/build-rustc-dynamic.sh`, the `Makefile`, TheKernel's `kernel64/scripts/procmacro-test.sh` (proc-macros on AArch64); `user/src/bin/common/git_trust.rs` (new), `connect.rs`, `git_remote.rs`, `user/src/bin/git-remote-http.rs`, `git-remote-https.rs`, TheKernel's `kernel64/scripts/git-http-test.sh` and `git-http-host.py`; `ports/cargo/cargo-taaj.patch`, `ports/cargo/UPSTREAM`, `tools/build-cargo.sh`, `tools/cargo-https-test.sh`, `tools/cargo-https-host.py` (git over HTTPS); K261's row.*
 
 ## What was there (searched first)
 
@@ -96,6 +96,22 @@ Found by the independent review of the first commit (74db687c9), fixed in a seco
 10. **`http.sslVerify` was read with only git's words**, so `00`, `+0`, `0k` and `0x0`, all false to git (`git_parse_maybe_bool`: strtoimax in base 0 and a k/m/g unit), passed as true. `git_bool` now reads it as git does. A value git refuses is refused here too. *Proof:* `booleans_as_git_reads_them`.
 11. **`git config`'s standard error came back with its output**, so a warning line could be read as a setting. For the config call it is no longer given an error channel; `git credential`'s errors are still read, for its message.
 
+Found by the re-review of the second commit (634faf972), fixed in a third:
+
+12. **Memory exhaustion against imaged (a security bug).** Bugs 6's `read_image` read any mixed object the asker handed in, through its pager, up to 256 MiB an image and 32 images a Load, zero-filled at once and charged to imaged. Any program can make a mixed object: a clean paged object with itself as the pager, composed with a sealed page. So imaged could be made to hold gigabytes while it waited, inside MEMORY_READ, on a pager that never answers, and every dynamic program's start would stall behind it.
+    - *Fix (the re-review's first choice): imaged reads only mixed images it composed itself.*
+      - When `composed` makes a mixed object, a program's image with a big library's file pages, imaged marks it with the kernel's linker handle (MEMORY_MARK_LINKED). The kernel now lets a mixed object be marked; it is sealed from birth.
+      - MEMORY_READ reads a mixed object only if it is marked (`abi::may_read_mixed`) and answers AccessDenied at once otherwise. Only imaged holds the linker handle.
+      - PROCESS_MAP_IMAGE never maps a mixed object, even a marked one (`abi::may_map_late`), so the mark's old meaning is unchanged for late images.
+      - The file pages of a marked image are a signed library's, served by packages, never by a pager the asker runs.
+      - imaged probes one byte with MEMORY_READ before it allocates anything. That checks READ and who made the object.
+      - The 256 MiB budget is now for the whole Load, not each image. When memory is short it is nothing.
+    - *Identity is not by handle comparison:* no kernel call says which object a handle is (k261-cargo-2's journal). The mark is the kernel's record that imaged made the object.
+13. **The older hang path: a clean paged object handed in as an image.** imaged mapped it, and the first read in `Held::read` waited on the asker's pager.
+    - *Fix: refused, not bounded.* MEMORY_MAP has a new mode, RESIDENT: read-only, WrongType for any object whose pages a pager gives (a paged object, an alias of one, a mixed one; `abi::memory_map::resident_refused`). imaged maps every asker's image with it. A paged image then fails the one-byte probe as well (WrongType), so it is refused.
+    - Every image imaged makes is plain sealed memory or a composed object of plain pieces, so those map as before. The mixed ones are read as Bugs 12 describes.
+    - *Proof for 12 and 13:* imagedask now sends two Loads whose image it made itself, with its own pager never answering: a mixed image and a clean paged one. imaged64-test checks both are refused within the second. They were, in 20 and 17 us, with nothing allocated before the probe. dynpaged64-test's late load still works (the image is marked).
+
 ## How I checked it
 
 - Host: `make git-trust-host-test`, 7 passed. Hand mutants M1-M12 on git_trust.rs were each applied alone and restored, and all 12 were caught:
@@ -127,7 +143,7 @@ Found by the independent review of the first commit (74db687c9), fixed in a seco
 
 - **git built with curl** (the brief's "remote-https uses the same TLS"): not done, because TheTaaJ's own helper already serves https:// for git over the same `tls` crate (What was there). `http.sslCAInfo` and the refusal of `http.sslVerify` false are what it lacked. sslCAPath, GIT_SSL_CAPATH and pinnedPubkey are refused (Bugs 9). The client-certificate settings (sslCert, sslKey) are not read: the helper does no client certificates at all.
 - **A big linked program paged from its own file** is off (Bugs 1). A late load into one would now work (Bugs 6), but by reading the whole image each time. To turn paging back on, link_late would have to read only the pages it needs (headers, the objects' table, the dynamic sections and symbols), or imaged would have to keep a readable copy of those. That belongs to j29's lane.
-- **A late load into a program linked with a big library reads that image whole** (Bugs 6): its file pages are asked of packages once more, and copied into imaged's memory for the link (up to 256 MiB, `READ_IMAGE_MAX`). Any dynamic program can make imaged do this for each dlopen. No kernel host test was added for the mixed MEMORY_READ; dynpaged-test's late step boots it on both CPUs.
+- **A late load into a program linked with a big library reads that image whole** (Bugs 6): its file pages are asked of packages once more, and copied into imaged's memory for the link (up to 256 MiB for one Load, `READ_LOAD_MAX`; none while memory is short). Only images imaged composed and marked are read this way, through packages (Bugs 12). A program can still hand in such an image of its own at every dlopen. No kernel host test was added for the mixed MEMORY_READ; dynpaged-test's late step boots it on both CPUs.
 - **The AArch64 dynamic rustc is built by hand** (`make rustc-dynamic-aarch64`, about 40 minutes and 5.3 GB of build-dyn after x86_64's stage 1). Neither CPU's is in a package; the tests copy it onto their disk.
 - **`[hold] node.N could not be kept: init's queue is full`** appeared some 30 times in aarch64-cargo-procmacro-test, while init hashed rustc's 161 MB for build-code under TCG. The test passed. fs's node holds were dropped, and said; a restart of fs would lose them. This was already the case: hold.rs's message comes from the full test of 2026-12-16. Not changed here.
 - cargo's git transport needs `needs_custom_http_transport` no longer. The upstream function is untouched.
@@ -158,6 +174,17 @@ tested on TheJat-WSL, 2026-12-26 (x86_64 with KVM; AArch64 under TCG), one boot 
     - `make libc-test` passed.
   - Boot mutants, each restored and rebuilt: K1 (the kernel's mixed read off) failed dynpaged64-test; G2 (the user dropped) failed githttp64-test; C2 (redirect protocols left open) failed cargo64-https-test. All caught.
   - The effective-URL check alone is a second layer: with the protocols open (C2) it was the one that stopped cargo, so it is shown working, but with the protocols set it never fires.
+- After the re-review, third commit:
+  - Host: kernel/abi `cargo test --release`, 146 passed, including `late_maps_and_mixed_reads_k261_rest_1`. kernel64's lib tests, 1316 passed.
+  - Boots:
+    - `make imaged64-test` failed once: imagedask sent Load version 4, which only LoadFile has. Load's version is 2, and the test then passed, with both of imagedask's own images refused (20 and 17 us);
+    - `make dynpaged64-test`, `make procmacro64-test`, `make cargo-procmacro64-test` and `make quickboot64-test` passed;
+    - `make aarch64-dynpaged-test` and `make aarch64-imaged-test` passed.
+  - Boot mutants, each applied alone and restored:
+    - K2: the kernel reads any mixed object. imaged64-test failed: imaged waited on imagedask's pager, so no answer came within the second.
+    - I2: imaged maps without RESIDENT. imaged64-test failed: the paged image hung imaged.
+    - I3: imaged does not mark its mixed images. dynpaged64-test failed: the log line said "not marked", and the late load was refused ("an image imaged did not make, ...").
+    - All three caught.
 - Reviewed: the whole diff of both repos before each commit, as a reviewer would. Checked:
   - error paths: every failure in `trusted` stops the helper before any connection, and nothing falls back to /etc/tls once a file is named; `trust_only` changes nothing when it refuses;
   - bounds: `git config` output read to 64 KiB, then refused; the credential read keeps its 2 KiB; `piece[1..n.min(1 + max - said.len())]` stays within `n` and `max`;
@@ -170,5 +197,7 @@ tested on TheJat-WSL, 2026-12-26 (x86_64 with KVM; AArch64 under TCG), one boot 
   - imaged's copy: bounded at 256 MiB, reserved with `try_reserve_exact`, the handle closed on every early return, no unmap of a copy;
   - git2-curl: the option is set on every request, so a shared handle never carries one repository's setting to the next, and the effective-URL check comes before anything in the response is used;
   - the new refusals: each is said, none falls back to /etc/tls.
+
+  Reviewed again for the third commit: the mark is set only on a mixed object imaged composed (`from_files > 0`), and only with the linker handle. A marked mixed object is never mapped late. RESIDENT refuses an alias of a clean object, because `clean_of` resolves the alias first. The one-byte probe comes before any allocation. The budget is one for the whole Load and is nothing while memory is short. Every early return in `images_of` closes the handle.
 
   Found by the review: the `git config` output was cut at 2 KiB (Bugs 5). /g/pemca's check was an `echo` that would have printed even if the clone failed; it now checks the clone's own commit (`pemca:SUBJECT`), and the script mutant shows it. The AArch64 comments called the disk "in memory"; they now say virtio-mmio. In imaged.rs the constant was among the `use` lines; it now comes after them.

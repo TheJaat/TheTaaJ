@@ -691,6 +691,13 @@ impl State {
         let mut line = alloc::format!(", {from_libraries} of {} pages the libraries' own, {own} its own", pages.len());
         if from_files > 0 {
             line.push_str(&alloc::format!(", {from_files} paged from their files"));
+            // A mixed object (k261-rest-1): marked as imaged's, so that
+            // MEMORY_READ reads it when a library is loaded into its
+            // program later - and reads no mixed object anyone else made.
+            // Unmarked (no linker handle), such a load is refused.
+            if !self.linker.is_some_and(|linker| taaj::memory_mark_linked(linker, handle).is_ok()) {
+                line.push_str(", not marked (no library can be loaded into it later)");
+            }
         }
         Some((handle, own * page, line))
     }
@@ -804,17 +811,33 @@ impl Drop for Mapped {
     }
 }
 
-/// The most of an image that cannot be mapped read into imaged's memory
-/// for a Load (k261-rest-1): the program and the libraries it was
-/// linked with, a big library's file pages among them.
-const READ_IMAGE_MAX: u64 = 256 << 20;
+/// The most imaged reads into its memory for one Load (k261-rest-1):
+/// images that cannot be mapped, all of them together - the program and
+/// the libraries it was linked with, a big library's file pages among
+/// them. One budget for the Load, not one an image: a Load carries up
+/// to IMAGES_MAX images.
+const READ_LOAD_MAX: u64 = 256 << 20;
 
-/// An image that cannot be mapped, read whole (MEMORY_READ, which reads
-/// a mixed object's file pages through their pager), or why not.
-fn read_image(handle: Handle, size: u64) -> Result<Vec<u8>, &'static str> {
-    if size == 0 || size > READ_IMAGE_MAX {
-        return Err("an image that could not be read (bigger than imaged reads)");
+/// An image that cannot be mapped (RESIDENT refused it), read whole, or
+/// why not. Only a mixed object imaged composed and marked can be read
+/// (MEMORY_READ: AccessDenied for anyone else's, WrongType for a paged
+/// object): its file pages come from packages, never from a pager the
+/// asker runs. One byte is read first - READ, and whose the object is,
+/// checked - before anything is allocated; then at most `budget` bytes,
+/// taken from it.
+fn read_image(handle: Handle, size: u64, budget: &mut u64) -> Result<Vec<u8>, &'static str> {
+    let mut first = [0u8; 1];
+    match taaj::memory_read(handle, 0, &mut first) {
+        Ok(()) => {}
+        Err(taaj::Error::AccessDenied) | Err(taaj::Error::WrongType) => {
+            return Err("an image imaged did not make, or one another program pages");
+        }
+        Err(_) => return Err("an image that could not be read"),
     }
+    if size == 0 || size > *budget {
+        return Err("images bigger in all than imaged reads for one load, or memory short now");
+    }
+    *budget -= size;
     let mut bytes = Vec::new();
     bytes.try_reserve_exact(size as usize).map_err(|_| "no memory to read an image now")?;
     bytes.resize(size as usize, 0);
@@ -829,9 +852,14 @@ fn read_image(handle: Handle, size: u64) -> Result<Vec<u8>, &'static str> {
 
 /// The asker's images, as Load said they come: `count` Image messages
 /// already waiting on `images` (they were sent before the request, so
-/// none is waited for). Each mapped read-only; their numbers distinct.
-fn images_of(images: Handle, count: usize) -> Result<Vec<Mapped>, &'static str> {
+/// none is waited for). Each mapped read-only, and only if no page of it
+/// comes from a pager (RESIDENT, k261-rest-1: no touch waits on a
+/// program the asker runs) - or else, one imaged composed of a library's
+/// file pages, read (`read_image`), unless memory is `short`; their
+/// numbers distinct.
+fn images_of(images: Handle, count: usize, short: bool) -> Result<Vec<Mapped>, &'static str> {
     let mut mapped: Vec<Mapped> = Vec::new();
+    let mut budget = if short { 0 } else { READ_LOAD_MAX };
     let mut message = [0u8; 16];
     for _ in 0..count {
         let mut given = [0 as Handle; HANDLES_MAX];
@@ -848,9 +876,9 @@ fn images_of(images: Handle, count: usize) -> Result<Vec<Mapped>, &'static str> 
             close(&[handle]);
             return Err("an image that could not be read");
         };
-        let (at, copy) = match taaj::memory_map(handle, false) {
-            Ok(at) => (at as *const u8, None),
-            Err(_) => match read_image(handle, size) {
+        let (at, copy) = match taaj::memory_map_resident(handle) {
+            Ok(at) => (at, None),
+            Err(_) => match read_image(handle, size, &mut budget) {
                 Ok(copy) => (core::ptr::null(), Some(copy)),
                 Err(why) => {
                     close(&[handle]);
@@ -937,7 +965,7 @@ fn load_late(name: &str, version: u16, count: u8, to: Handle, images: Handle, un
         return refuse(to, &what, "no images, or more than a process has");
     }
     let started = taaj::monotonic_ns();
-    let mapped = match images_of(images, count) {
+    let mapped = match images_of(images, count, state.short()) {
         Ok(mapped) => mapped,
         Err(why) => return refuse(to, &what, why),
     };
