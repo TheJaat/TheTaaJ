@@ -114,6 +114,10 @@ pub enum Why {
     /// The station's certificate could not be had or signed with (the
     /// keyring locked, or refused).
     Certificate,
+    /// TLS failed on this station for a fault of its own (an
+    /// internal_error alert sent that its certificate's signer did not
+    /// cause, k218-eap-2).
+    Internal,
 }
 
 impl Why {
@@ -130,6 +134,7 @@ impl Why {
             Why::ServerSaid(alert) => alloc::format!("the network's server ended TLS (alert {alert})"),
             Why::Refused => String::from("the network refused this identity (EAP-Failure)"),
             Why::Certificate => String::from("the client certificate's key could not be used (is the keyring unlocked?)"),
+            Why::Internal => String::from("this station's TLS failed with a fault of its own (alert 80)"),
         }
     }
 }
@@ -142,6 +147,9 @@ pub trait Tls {
     fn is_connected(&self) -> bool;
     fn read(&mut self, out: &mut [u8]) -> usize;
     fn eap_tls_key_material(&self) -> Result<[u8; 128], tls::Error>;
+    /// Whether the handshake ended because the certificate's signer
+    /// refused (`tls::Connection::signer_refused`).
+    fn signer_refused(&self) -> bool;
 }
 
 impl<S: crypto::Suite> Tls for tls::Connection<S> {
@@ -163,6 +171,10 @@ impl<S: crypto::Suite> Tls for tls::Connection<S> {
 
     fn eap_tls_key_material(&self) -> Result<[u8; 128], tls::Error> {
         tls::Connection::eap_tls_key_material(self)
+    }
+
+    fn signer_refused(&self) -> bool {
+        tls::Connection::signer_refused(self)
     }
 }
 
@@ -335,8 +347,27 @@ impl Fragments {
         self.sent = 0;
     }
 
-    /// A piece that came: Some(the whole message) once the last has.
+    /// What has come of a message in pieces forgotten (k218-eap-2): after
+    /// a piece that is refused, so that one spoofed fragment - a length
+    /// that is too long, or another than the first's - does not leave the
+    /// next message's pieces refused until EAP_WAIT.
+    fn forget_incoming(&mut self) {
+        self.incoming = Vec::new();
+        self.expected = None;
+        self.pieces = 0;
+    }
+
+    /// A piece that came: Some(the whole message) once the last has. A
+    /// piece refused forgets the message's pieces before it.
     fn came(&mut self, flags: u8, length: Option<usize>, bytes: &[u8]) -> Result<Option<Vec<u8>>, Error> {
+        let came = self.piece(flags, length, bytes);
+        if came.is_err() {
+            self.forget_incoming();
+        }
+        came
+    }
+
+    fn piece(&mut self, flags: u8, length: Option<usize>, bytes: &[u8]) -> Result<Option<Vec<u8>>, Error> {
         if let Some(length) = length {
             // The length in a later piece must be the first's (RFC 5216:
             // only the first need have it).
@@ -377,11 +408,25 @@ pub enum Step {
     Failed(Why, Option<Vec<u8>>),
 }
 
-/// The MSK (RFC 5216): wiped when dropped, never formatted.
-#[derive(PartialEq, Eq)]
-pub struct Msk(pub [u8; MSK]);
+/// The MSK (RFC 5216): wiped when dropped, never formatted, its bytes
+/// not public - the PMK alone is taken from it - and compared in
+/// constant time.
+pub struct Msk([u8; MSK]);
+
+impl PartialEq for Msk {
+    fn eq(&self, other: &Msk) -> bool {
+        crypto::ct::equal(&self.0, &other.0)
+    }
+}
+
+impl Eq for Msk {}
 
 impl Msk {
+    #[cfg(test)]
+    pub(crate) fn new(bytes: [u8; MSK]) -> Msk {
+        Msk(bytes)
+    }
+
     /// The PMK of AKM 1 and 5: the MSK's first 256 bits (802.11-2020
     /// 12.7.1.3).
     pub fn pmk(&self) -> [u8; 32] {
@@ -527,7 +572,10 @@ impl Peer {
             let why = match error {
                 tls::Error::Sent(tls::Alert::UnknownCa) => Why::ServerCa,
                 tls::Error::Sent(tls::Alert::BadCertificate) => Why::ServerName,
-                tls::Error::Sent(tls::Alert::InternalError) => Why::Certificate,
+                // The certificate's signer refused (the keyring locked,
+                // or the key not there); any other internal_error is TLS's.
+                tls::Error::Sent(tls::Alert::InternalError) if tls.signer_refused() => Why::Certificate,
+                tls::Error::Sent(tls::Alert::InternalError) => Why::Internal,
                 tls::Error::Sent(alert) => Why::Tls(alert as u8),
                 tls::Error::Received(code) => Why::ServerSaid(code),
                 tls::Error::NotReady | tls::Error::Closed => Why::Tls(80),
@@ -548,6 +596,8 @@ impl Peer {
                 // Anything else is not EAP-TLS 1.3's.
                 _ => {
                     let frame = eapol(EAPOL_PACKET, &packet(RESPONSE, id, Some(TLS), &[0]));
+                    self.tls = None;
+                    self.committed = false;
                     return Ok(Step::Failed(Why::Tls(10), Some(frame)));
                 }
             }
@@ -565,6 +615,11 @@ impl Peer {
     /// EAP-TLS's start: a TLS client, pinned to the network's CA and
     /// server name, its ClientHello sent.
     fn begin(&mut self, id: u8) -> Result<Step, Error> {
+        // A new start: whatever TLS and pieces there were are over, even
+        // if no new client can be made (k218-eap-2).
+        self.tls = None;
+        self.committed = false;
+        self.fragments = Fragments::default();
         let mut random = [0u8; tls::CLIENT_RANDOM];
         for piece in random.chunks_mut(32) {
             piece.copy_from_slice(&(self.nonces)()[..piece.len()]);
@@ -580,8 +635,6 @@ impl Peer {
             let frame = eapol(EAPOL_PACKET, &packet(RESPONSE, id, Some(NAK), &[0]));
             return Ok(Step::Failed(Why::Certificate, Some(frame)));
         };
-        self.committed = false;
-        self.fragments = Fragments::default();
         self.fragments.send(tls.take_output());
         self.tls = Some(tls);
         let piece = self.fragments.next().ok_or(Error::Unexpected)?;

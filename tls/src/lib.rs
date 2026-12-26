@@ -495,6 +495,10 @@ pub struct Connection<S: Suite> {
     /// close_notify sent; received.
     closed: bool,
     peer_closed: bool,
+    /// A client's: its `Signer` refused to sign the CertificateVerify
+    /// (k218-eap-2), so that a caller can tell that from TLS's own
+    /// internal_error.
+    signer_refused: bool,
     _suite: PhantomData<S>,
 }
 
@@ -638,6 +642,7 @@ impl<S: Suite> Connection<S> {
             taken: 0,
             closed: false,
             peer_closed: false,
+            signer_refused: false,
             _suite: PhantomData,
         }
     }
@@ -761,6 +766,13 @@ impl<S: Suite> Connection<S> {
     /// The cipher suite agreed (once it is).
     pub fn cipher(&self) -> Cipher {
         self.cipher
+    }
+
+    /// A client's: whether the handshake ended because its `Signer`
+    /// refused to sign the CertificateVerify (an internal_error alert was
+    /// sent), rather than for a fault of TLS's own (k218-eap-2).
+    pub fn signer_refused(&self) -> bool {
+        self.signer_refused
     }
 
     /// A server's: the client's certificate chain (DER, the leaf first),
@@ -1472,7 +1484,10 @@ impl<S: Suite> Connection<S> {
             flight.extend_from_slice(&certificate);
             if let Some(identity) = identity.as_mut() {
                 let content = verify_content(b"TLS 1.3, client CertificateVerify", &self.transcript_hash());
-                let signature = identity.signer.sign(&content).ok_or(Alert::InternalError)?;
+                let Some(signature) = identity.signer.sign(&content) else {
+                    self.signer_refused = true;
+                    return Err(Alert::InternalError);
+                };
                 let mut w = Writer::new();
                 w.u16(identity.signer.scheme());
                 w.vector(2, |w| w.bytes(&signature));

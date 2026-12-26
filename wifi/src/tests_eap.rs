@@ -110,8 +110,7 @@ fn eap_tls_gives_both_sides_one_msk() {
     let Some(Step::Success(peer_msk)) = peer_end else { panic!("{peer_end:?}") };
     let Some(server::Step::Success(server_msk, _)) = server_end else { panic!("{server_end:?}") };
     assert_eq!(peer_msk, server_msk);
-    assert_ne!(peer_msk.0, [0; eap::MSK]);
-    assert_eq!(peer_msk.pmk()[..], peer_msk.0[..32]);
+    assert_ne!(peer_msk.pmk(), [0; 32]);
     assert_eq!(alloc::format!("{peer_msk:?}"), "Msk(not shown)");
     assert_eq!(server.identity, IDENTITY);
     assert_eq!(server.client_certificate.as_deref(), Some(&certs("ed-client.der")[..]));
@@ -360,7 +359,7 @@ fn settings_that_pin_nothing() {
 
 #[test]
 fn every_why_says_something() {
-    for why in [Why::NoAnswer, Why::Unfinished, Why::Method, Why::ServerCa, Why::ServerName, Why::Tls(45), Why::ServerSaid(116), Why::ServerSaid(42), Why::ServerSaid(80), Why::Refused, Why::Certificate] {
+    for why in [Why::NoAnswer, Why::Unfinished, Why::Method, Why::ServerCa, Why::ServerName, Why::Tls(45), Why::ServerSaid(116), Why::ServerSaid(42), Why::ServerSaid(80), Why::Refused, Why::Certificate, Why::Internal] {
         assert!(why.describe().len() > 20, "{why:?}");
     }
     assert!(Why::ServerCa.describe().contains("CA pinned"));
@@ -492,7 +491,11 @@ fn a_network_that_never_starts_eap() {
 
 #[test]
 fn msk_is_wiped_and_never_shown() {
-    let msk = Msk([7; eap::MSK]);
+    let msk = Msk::new([7; eap::MSK]);
+    assert_eq!(msk, Msk::new([7; eap::MSK]));
+    let mut other = [7; eap::MSK];
+    other[eap::MSK - 1] = 8;
+    assert_ne!(msk, Msk::new(other), "the second half compared too");
     assert_eq!(msk.pmk(), [7; 32]);
     assert_eq!(alloc::format!("{msk:?}"), "Msk(not shown)");
 }
@@ -604,4 +607,174 @@ fn certificate_files_der_and_pem() {
     assert_eq!(eap::certificates(b"-----BEGIN CERTIFICATE-----\nAAE=\n-----END CERTIFICATE-----"), Some(alloc::vec![alloc::vec![0, 1]]));
     assert_eq!(eap::certificates(&[0x30, 0].repeat(9)), None, "more than 8");
     assert_eq!(eap::certificates(&[0x30, 0].repeat(8)).map(|c| c.len()), Some(8));
+}
+
+/// k218-eap-2: the peer and the server until one ends, from the frame
+/// `to_peer` on - `run`'s loop, for a test that has done its own steps
+/// first.
+fn finish(peer: &mut Peer, server: &mut Server, mut to_peer: Vec<u8>) -> Option<Step> {
+    for _ in 0..200 {
+        let answer = match peer.receive(&to_peer) {
+            Ok(Step::Send(frame)) => frame,
+            Ok(step) => return Some(step),
+            Err(error) => panic!("the peer dropped a frame: {error:?}"),
+        };
+        match server.receive(&answer) {
+            Ok(server::Step::Send(frame)) => to_peer = frame,
+            Ok(server::Step::Success(_, frame)) => return peer.receive(&frame).ok(),
+            Ok(server::Step::Failure(frame)) => return peer.receive(&frame).ok(),
+            Err(error) => panic!("the server dropped a frame: {error:?}"),
+        }
+    }
+    panic!("no end");
+}
+
+/// A spoofed first piece: L says 1000 bytes, M more to come.
+fn spoofed_piece(id: u8) -> Vec<u8> {
+    let mut data = alloc::vec![eap::FLAG_LENGTH | eap::FLAG_MORE];
+    data.extend_from_slice(&1000u32.to_be_bytes());
+    data.extend_from_slice(&[0x16; 10]);
+    request(id, eap::TLS, &data)
+}
+
+/// k218-eap-2: one spoofed fragment - taken, then the server's own
+/// first piece refused for its other length - does not spoil the join:
+/// the refused piece forgets what had come, and the server's piece sent
+/// again (its answer never came) is taken, and the join ends in Success.
+#[test]
+fn one_spoofed_fragment_does_not_spoil_the_join() {
+    let mut peer = Peer::new(good(), random);
+    let mut server = Server::new(eap_test::server(WALL), random);
+    let server::Step::Send(mut to_peer) = server.start() else { panic!() };
+    for _ in 0..200 {
+        let (_, body) = eap::parse_eapol(&to_peer).unwrap();
+        let packet = Packet::parse(body).unwrap();
+        // The server's first flight, not an acknowledgement of ours.
+        if packet.kind == Some(eap::TLS) && packet.data.len() > 1 && packet.data[0] & eap::FLAG_START == 0 {
+            let spoofed = spoofed_piece(packet.id.wrapping_add(100));
+            assert_eq!(response(peer.receive(&spoofed)).3, alloc::vec![0], "a spoofed piece taken: it cannot be told");
+            assert_eq!(peer.receive(&to_peer), Err(crate::Error::Malformed), "the server's piece, of another length");
+            let end = finish(&mut peer, &mut server, to_peer);
+            assert!(matches!(end, Some(Step::Success(_))), "{end:?}");
+            return;
+        }
+        let Ok(Step::Send(answer)) = peer.receive(&to_peer) else { panic!() };
+        let Ok(server::Step::Send(next)) = server.receive(&answer) else { panic!() };
+        to_peer = next;
+    }
+    panic!("no flight");
+}
+
+/// k218-eap-2: a new EAP-TLS Start forgets the pieces of the exchange
+/// before it - one spoofed piece before the server's start spoils
+/// nothing.
+#[test]
+fn a_new_start_forgets_what_came_before() {
+    let mut peer = Peer::new(good(), random);
+    let mut server = Server::new(eap_test::server(WALL), random);
+    let server::Step::Send(mut to_peer) = server.start() else { panic!() };
+    // The identity, answered; the server's start comes next.
+    let Ok(Step::Send(answer)) = peer.receive(&to_peer) else { panic!() };
+    let Ok(server::Step::Send(next)) = server.receive(&answer) else { panic!() };
+    to_peer = next;
+    let id = Packet::parse(eap::parse_eapol(&to_peer).unwrap().1).unwrap().id;
+    // A spoofed start of its own, and a spoofed first piece after it.
+    response(peer.receive(&request(id.wrapping_add(50), eap::TLS, &[eap::FLAG_START])));
+    assert_eq!(response(peer.receive(&spoofed_piece(id.wrapping_add(51)))).3, alloc::vec![0]);
+    let end = finish(&mut peer, &mut server, to_peer);
+    assert!(matches!(end, Some(Step::Success(_))), "{end:?}");
+}
+
+std::thread_local! {
+    /// What `FakeTls` does: 0 internal_error, 1 internal_error from a
+    /// signer's refusal, 2 connected with a commitment that is not 0x00.
+    static FAKE: Cell<u8> = const { Cell::new(0) };
+}
+
+/// A TLS client that ends as `FAKE` says, for what the real one cannot
+/// easily be made to do.
+struct FakeTls;
+
+impl eap::Tls for FakeTls {
+    fn receive(&mut self, _: &[u8]) -> Result<(), tls::Error> {
+        match FAKE.with(Cell::get) {
+            0 | 1 => Err(tls::Error::Sent(tls::Alert::InternalError)),
+            _ => Ok(()),
+        }
+    }
+
+    fn take_output(&mut self) -> Vec<u8> {
+        alloc::vec![22, 3, 3, 0, 1, 1]
+    }
+
+    fn is_connected(&self) -> bool {
+        FAKE.with(Cell::get) == 2
+    }
+
+    fn read(&mut self, out: &mut [u8]) -> usize {
+        out[0] = 5;
+        1
+    }
+
+    fn eap_tls_key_material(&self) -> Result<[u8; 128], tls::Error> {
+        Ok([9; 128])
+    }
+
+    fn signer_refused(&self) -> bool {
+        FAKE.with(Cell::get) == 1
+    }
+}
+
+fn fake(_: tls::ClientConfig, _: Option<tls::ClientIdentity>) -> Option<Box<dyn eap::Tls>> {
+    Some(Box::new(FakeTls))
+}
+
+/// k218-eap-2: an internal_error of TLS's own is not said as the client
+/// certificate's key (`Why::Internal`); one its signer caused is
+/// (`Why::Certificate`); and a commitment that is not EAP-TLS 1.3's
+/// ends TLS - a Failure after it is the method's, an EAP-TLS piece
+/// after it dropped.
+#[test]
+fn tls_failures_said_for_what_they_are() {
+    for (mode, why) in [(0, Why::Internal), (1, Why::Certificate), (2, Why::Tls(10))] {
+        FAKE.with(|fake| fake.set(mode));
+        let mut peer = Peer::new(Enterprise { connect: fake, ..good() }, random);
+        response(peer.receive(&request(1, eap::TLS, &[eap::FLAG_START])));
+        let Ok(Step::Failed(said, Some(_))) = peer.receive(&request(2, eap::TLS, &[0, 22, 3, 3])) else { panic!("mode {mode}") };
+        assert_eq!(said, why, "mode {mode}");
+        let failure = eap::eapol(eap::EAPOL_PACKET, &eap::packet(eap::FAILURE, 3, None, &[]));
+        assert_eq!(peer.receive(&failure), Ok(Step::Failed(Why::Method, None)), "mode {mode}: no TLS kept");
+        assert_eq!(peer.receive(&request(4, eap::TLS, &[0, 22])), Err(crate::Error::Unexpected), "mode {mode}");
+    }
+    assert_ne!(Why::Internal.describe(), Why::Certificate.describe());
+}
+
+/// k218-eap-2: Ann's P-256 certificate (under the test ECDSA root), its
+/// key the committed test scalar.
+struct AnnP256;
+
+impl Credentials for AnnP256 {
+    fn identity(&mut self) -> Option<tls::ClientIdentity> {
+        let scalar: [u8; 32] = certs("ec-client.scalar").try_into().unwrap();
+        let chain = eap::certificates(&certs("ec-client-chain.pem")).unwrap();
+        Some(tls::ClientIdentity { chain, signer: Box::new(tls::KeySigner::<Ours>::new(tls::ServerKey::EcdsaP256(scalar))) })
+    }
+
+    fn now(&self) -> i64 {
+        WALL
+    }
+}
+
+/// k218-eap-2: a station with a P-256 client certificate - signing its
+/// CertificateVerify by ECDSA - joins as one with an Ed25519 one; the
+/// committed scalar is the certificate's key.
+#[test]
+fn a_p256_client_certificate_joins() {
+    let mut peer = Peer::new(Enterprise { credentials: Box::new(AnnP256), ..good() }, random);
+    let mut server = Server::new(eap_test::server(WALL), random);
+    let (peer_end, server_end, _) = run(&mut peer, &mut server);
+    let Some(Step::Success(peer_msk)) = peer_end else { panic!("{peer_end:?}") };
+    let Some(server::Step::Success(server_msk, _)) = server_end else { panic!("{server_end:?}") };
+    assert_eq!(peer_msk, server_msk);
+    assert_eq!(server.client_certificate.as_deref(), Some(&certs("ec-client.der")[..]));
 }

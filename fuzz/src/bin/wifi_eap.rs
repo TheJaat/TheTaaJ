@@ -75,10 +75,10 @@ fuzz::fuzz_target!(|data: &[u8]| {
     if let server::Step::Send(frame) = server.start() {
         to_peer.push_back(frame);
     }
-    let (mut peer_ended, mut server_msk) = (false, None);
-    let peer_msk = std::cell::Cell::new(None);
+    let (mut peer_ended, mut server_msk) = (false, None::<eap::Msk>);
+    let peer_msk = std::cell::RefCell::new(None::<eap::Msk>);
     let mut steps = data.iter();
-    let mut to_the_peer = |frame: Vec<u8>, peer: &mut Peer, to_server: &mut VecDeque<Vec<u8>>, server_msk: &Option<[u8; eap::MSK]>| {
+    let mut to_the_peer = |frame: Vec<u8>, peer: &mut Peer, to_server: &mut VecDeque<Vec<u8>>, server_msk: &Option<eap::Msk>| {
         if peer_ended {
             return;
         }
@@ -93,11 +93,11 @@ fuzz::fuzz_target!(|data: &[u8]| {
             }
             Ok(Step::Success(msk)) => {
                 peer_ended = true;
-                assert_ne!(msk.0, [0; eap::MSK]);
+                assert_ne!(msk.pmk(), [0; 32]);
                 if let Some(theirs) = server_msk {
-                    assert_eq!(&msk.0, theirs, "the peer's MSK is not the server's");
+                    assert_eq!(&msk, theirs, "the peer's MSK is not the server's");
                 }
-                peer_msk.set(Some(msk.0));
+                *peer_msk.borrow_mut() = Some(msk);
             }
             Ok(Step::Failed(_, frame)) => {
                 peer_ended = true;
@@ -127,10 +127,10 @@ fuzz::fuzz_target!(|data: &[u8]| {
                 match server.receive(&frame) {
                     Ok(server::Step::Send(frame)) => to_peer.push_back(frame),
                     Ok(server::Step::Success(msk, frame)) => {
-                        if let Some(ours) = peer_msk.get() {
-                            assert_eq!(ours, msk.0, "the server's MSK is not the peer's");
+                        if let Some(ours) = peer_msk.borrow().as_ref() {
+                            assert_eq!(ours, &msk, "the server's MSK is not the peer's");
                         }
-                        server_msk = Some(msk.0);
+                        server_msk = Some(msk);
                         to_peer.push_back(frame);
                     }
                     Ok(server::Step::Failure(frame)) => to_peer.push_back(frame),

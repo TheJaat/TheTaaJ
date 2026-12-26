@@ -5,6 +5,8 @@
 
 use super::*;
 use alloc::boxed::Box;
+use alloc::rc::Rc;
+use core::cell::RefCell;
 
 /// Both ends' anchors: the Ed25519 root and the ECDSA root.
 fn client_anchors() -> Anchors {
@@ -176,6 +178,44 @@ fn clients_a_server_refuses() {
     let (a, b) = talk(&mut client, &mut server);
     assert_eq!(a, Err(Error::Sent(Alert::InternalError)));
     assert_eq!(b, Err(Error::Received(80)));
+    assert!(client.signer_refused(), "the signer's refusal told from TLS's own faults (k218-eap-2)");
+}
+
+/// A signer that keeps what it was asked to sign.
+struct Recording(Rc<RefCell<Vec<Vec<u8>>>>);
+
+impl Signer for Recording {
+    fn scheme(&self) -> u16 {
+        ED25519
+    }
+
+    fn sign(&mut self, content: &[u8]) -> Option<Vec<u8>> {
+        self.0.borrow_mut().push(content.to_vec());
+        Some(Ours::ed25519_sign(&seed("ed-client"), content).to_vec())
+    }
+}
+
+/// k218-eap-2: what a client's signer is asked to sign is RFC 8446
+/// 4.4.3's content and nothing else - 64 spaces, the client's role, a
+/// zero byte, the transcript hash - the one form keyd signs with an
+/// Enterprise network's key (keyring's `is_client_certificate_verify`);
+/// once a handshake; and a handshake that went well is no signer's
+/// refusal.
+#[test]
+fn a_signer_is_asked_to_sign_the_client_certificate_verify_content_alone() {
+    let seen = Rc::new(RefCell::new(Vec::new()));
+    let identity = ClientIdentity { chain: alloc::vec![certificate("ed-client"), certificate("intermediate")], signer: Box::new(Recording(seen.clone())) };
+    let mut client = client_with::<Ours>(Some(identity), 9);
+    let mut server = asking_server::<Ours>(true);
+    assert_eq!(talk(&mut client, &mut server), (Ok(()), Ok(())));
+    assert!(!client.signer_refused());
+    let seen = seen.borrow();
+    assert_eq!(seen.len(), 1, "one signature a handshake");
+    let content = &seen[0];
+    assert_eq!(content.len(), 64 + 33 + 1 + 32);
+    assert!(content[..64].iter().all(|&b| b == b' '));
+    assert_eq!(&content[64..97], b"TLS 1.3, client CertificateVerify");
+    assert_eq!(content[97], 0);
 }
 
 #[test]
