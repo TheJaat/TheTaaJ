@@ -230,6 +230,29 @@ A fifth independent review of 6219c265..4f78921d found no real bugs in the chang
 30. **A broken VT-d unit still turned translation on; a unit that did not turn it on still lent addresses.**
     - Fix (2365e68a): `Intel::enable` on a broken unit leaves translation off and logs it. `iommu::enable` marks any unit whose `enable` answered false as broken and logs it, so nothing is mapped through it. Before, a unit whose translation command timed out went on lending its window's addresses, which a device that is not translated reaches as physical memory.
 
+### Found by sixth review (k221-rest-2)
+
+A sixth independent review of 4f78921d..f7e429b3 confirmed three things: AMD's room math (byte offsets, the 4096-byte ring, the wrap); the lock order shared state, then `REMAP`, then a ring, with no reentry; and VT-d's `Remap` order, with the write-buffer result honoured. It found one real hole, which the fifth round's fix 30 opened.
+
+31. **A device behind a VT-d unit whose `enable` failed could DMA to all of physical memory.**
+    - Evidence: after fix 30, `Intel::enable` on a broken unit left translation off. `pci::Gate::may_master` and `devices::may_master` still let the driver turn bus mastering on, and a ring-3 driver could then program any physical address.
+    - Fix (TheKernel f60b6a9c, 61b49932):
+      - Every unit says whether it translates (`Unit::translating`).
+      - `iommu::may_master` refuses a function whose claiming unit does not translate, once `enable` has run. `devices::may_master` asks it, outside the gate's lock, and logs `bus mastering refused - the IOMMU unit that claims it does not translate`.
+      - A unit that breaks later while translating still lets its devices master: they stay confined to their tables.
+      - AMD-Vi's `on` stays true after an unconfirmed `enable`, since ENABLE is written and the unit translates. The shared state's broken flag guards it. RISC-V counts as translating once its mode is taken.
+    - In the boots no driver reaches BUS_MASTER behind such a unit: its DMA memory is refused first, since the unit is broken. So `enable` (61b49932) also names, through the same decision, each attached function whose bus mastering will be refused.
+    - Proof: boot mutants of `iommu64-test` with the first VT-d invalidation forced to fail.
+      - With the fix: `remapping unit 0 did not turn translation on`, then `00:00.0 ... 00:1f.3: its unit does not translate - its bus mastering will be refused` for each of the ten functions.
+      - With `may_master` allowing every function (the mutant): the first line only, nothing refused.
+32. **Broken units were answered unevenly** (consistency).
+    - Fix (f60b6a9c):
+      - `Intel::invalidate` answers, and `Intel::attach` returns it, as AMD-Vi's does.
+      - `iommu::attach` marks a unit broken at once when its attach failed and the unit says it is broken (`Unit::broken`), so `map` and `map_own` refuse before one more unconfirmed mapping.
+      - A VT-d interrupt entry that is not confirmed is cleared and not given, as AMD-Vi's (fix 27).
+      - `start_remapping` refuses while a unit is broken.
+    - Proof: by reading; no QEMU unit fails.
+
 ## Tests
 
 - **Host:**
@@ -250,12 +273,14 @@ A fifth independent review of 6219c265..4f78921d found no real bugs in the chang
     - from the second review, each caught: `own` removing from the window before mapping, and giving back on refusal as before; `take_out` keeping no time; `freed` ignoring the old time, and taking the new time over the old (survived at first: a case with an earlier new time added, TheKernel efd991f6); `release` keeping passed `used` times; `lost` ignored; the window inserting past its cap on `remove` and on `give`, and keeping the smaller part.
     - from the k221-rest-2 review, each caught: `map_frames` without its flush, without its unmap, and flushing on success too (`a_refused_program_mapping_is_taken_out_and_flushed`); `own_refused` giving held runs to the window, and taking them out of `Held` (`a_refused_own_mapping_leaves_held_memory_held`); `hold` with no cap, not joining, joining with the new run's time only; `take_out`'s split dropping the left part, and splitting past the cap (`held_memory_is_bounded`, and the other two Held tests for the split).
   - boots, each a build and an `iommu64-test` (three VT-d machines):
+    - from the sixth review: see bug 31 (bus mastering behind a unit that does not translate);
     - from the fourth review: `dma_map_with` not keeping a `Stuck` refusal's frames: fails on every function - `FAILED: its DMA memory in the IOMMU: a client's memory its unit may still reach was freed`;
     - ACCESS_PLATFORM refused (`accepted_features` without it): fails - `vconsole did not start behind the IOMMU` on the sdhci and usb machines, the NVMe one's steps never ending; vconsole says `the device would not start: the device did not take the features`;
     - the DMA grant not unmapping (`DmaGrant::drop` without `unmap_own`): fails - `a kernel selftest failed` on all three, `FAILED: its DMA memory in the IOMMU: its memory was still mapped for it after it was freed`;
     - refused DMA memory given (bug 1's error path off): fails - `memory was given though its mapping was refused`;
     - freed memory back to the window at once (bug 4's hold off): fails - `memory a driver's device could reach was not held out of the window`.
-- **Boots after the fifth review's fixes** (the final tree): `iommu64-amd-test`, `iommu64-test`, `aarch64-smmu-test` (the kernel rebuilt for AArch64), `boot64-test` and `quickboot64-test` all passed on the first run. Every IOMMU machine shows the selftest line with `(0 page(s) kept now)`, and none says `did not do what it was given`, `did not turn translation on`, `not turned on`, `did not confirm` or `never freed`. VT-d medians for 1 page: 1.9-3.2 µs to map, 16-26 µs to close; AMD-Vi 31-52 µs (the host loaded). `cargo check --release` for x86_64, AArch64 and RISC-V: no warnings.
+- **Boots after the sixth review's fixes** (the final tree): `iommu64-test`, `iommu64-amd-test`, `aarch64-smmu-test` (the kernel rebuilt for AArch64), `boot64-test` and `quickboot64-test` all passed on the first run. Drivers turned bus mastering on as before (`[pci] ... bus mastering on`), with no `will be refused` or `bus mastering refused` line. Every IOMMU machine shows the selftest line with `(0 page(s) kept now)`, and none says `did not do what it was given`, `did not turn translation on`, `did not confirm` or `never freed`. Host tests: 782 pass, 3 ignored. `cargo check --release` for x86_64, AArch64 and RISC-V: no warnings.
+- **Boots after the fifth review's fixes**: `iommu64-amd-test`, `iommu64-test`, `aarch64-smmu-test` (the kernel rebuilt for AArch64), `boot64-test` and `quickboot64-test` all passed on the first run. Every IOMMU machine shows the selftest line with `(0 page(s) kept now)`, and none says `did not do what it was given`, `did not turn translation on`, `not turned on`, `did not confirm` or `never freed`. VT-d medians for 1 page: 1.9-3.2 µs to map, 16-26 µs to close; AMD-Vi 31-52 µs (the host loaded). `cargo check --release` for x86_64, AArch64 and RISC-V: no warnings.
 - **Boots after the fourth review's fixes**: `sdhci64-test`, `quickboot64-test`, `boot64-test` and `aarch64-smmu-test` (the kernel rebuilt for AArch64) passed on the first run. `iommu64-test` and `iommu64-amd-test` failed on the first run, both on one check: the scripts still wanted the selftest line's old end, without `kept when not confirmed (...)` (4f78921d fixed the scripts). Run again, both passed. Every IOMMU machine shows the new selftest line with `(0 page(s) kept now)`, vconsole ready, no FAILED, and no `did not confirm`, `did not do what it was given` or `never freed`. VT-d medians for 1 page: 1.9-3.1 µs to map, 16-26 µs to close (the host loaded with other lanes' boots); AMD-Vi 32-45 µs.
   - `cargo check --release` for x86_64, AArch64 and RISC-V: no warnings.
 - **Boots after the third review's fixes**: `iommu64-test`, `iommu64-amd-test`, `aarch64-smmu-test` (the kernel rebuilt for AArch64), `sdhci64-test` and `quickboot64-test` passed on the first run. Every IOMMU machine shows the selftest line (now with the stuck-refusal check) and vconsole ready, with no FAILED and no `did not confirm`. VT-d medians for 1 page: 2.0-2.2 µs to map, 10.4-16.8 µs to close; AMD-Vi 28 µs.
@@ -333,3 +358,9 @@ A fifth independent review of 6219c265..4f78921d found no real bugs in the chang
   - an interrupt entry not confirmed is cleared before `REMAP` is let go, so nothing else can find it in between;
   - VT-d: the `Remap` pushed before the first invalidation is the one `broke` finds by `slot`. `enable` checks the flag after `invalidate`, so a failure in `enable`'s own invalidation counts too;
   - `iommu::enable` marking a unit broken touches only `state.broken`, which `map`, `map_own`, `unmap` and `unmap_own` read under the same lock.
+- Reviewed (the sixth review's fixes, TheKernel f60b6a9c, 61b49932): its staged diff, as a reviewer would. Checked:
+  - `devices::may_master` lets the gate's lock go before taking the IOMMU's, and nothing takes them the other way (`iommu::enable` calls `iommu_decided` only after dropping its state lock);
+  - `iommu::may_master` picks the claiming unit as `attach` does, and answers true before `enable` and for functions no unit claims, as before;
+  - every unit's `translating` is the hardware's state: VT-d's TE command answered, AMD-Vi's ENABLE written, the SMMU's CR0 acknowledged, RISC-V's mode taken;
+  - the inherent `is_broken` and the trait's `broken` cannot recurse into each other;
+  - VT-d's interrupt entry is recorded in `entries` only once confirmed, so its index stays the next free one after a refusal.
