@@ -293,9 +293,18 @@ pub struct SharedFile {
     /// zeros and nothing is written back. Its pages are still the room's,
     /// and dropped to make room (their bytes go: it is no file's).
     pub detached: bool,
-    /// A dirty page that could not be written to the file, kept for the
-    /// next fsync or msync to be told.
+    /// The last write-back error (a dirty page that could not be written
+    /// to the file), and how many there have been, wrapping: each open
+    /// file is told of them once, at its next fsync or msync (`take_error`),
+    /// as Linux's errseq tells each open file description.
     pub error: Option<Status>,
+    errors: u32,
+    /// Whether any open file has been told of the last error: an open made
+    /// before that is told of it at its first sync (`opened`).
+    error_seen: bool,
+    /// The errors each open file (its number in the port's keys) has been
+    /// told of, or counted from when it was opened.
+    seen: Vec<(u64, u32)>,
 }
 
 impl SharedFile {
@@ -317,6 +326,9 @@ impl SharedFile {
             holds: Vec::new(),
             detached: false,
             error: None,
+            errors: 0,
+            error_seen: false,
+            seen: Vec::new(),
         }
     }
 
@@ -447,8 +459,56 @@ impl SharedFile {
         self.guards.len()
     }
 
-    fn note_error(&mut self, status: Status) {
-        self.error.get_or_insert(status);
+    /// A write-back error: told once to each open file at its next sync.
+    pub fn note_error(&mut self, status: Status) {
+        self.error = Some(status);
+        self.errors = self.errors.wrapping_add(1);
+        self.error_seen = false;
+    }
+
+    /// How many write-back errors it has had, wrapping.
+    pub fn errors(&self) -> u32 {
+        self.errors
+    }
+
+    /// Whether its last error was told to nobody (every open file of it
+    /// closed first): the service's log says so when it lets it go.
+    pub fn error_untold(&self) -> bool {
+        self.errors != 0 && !self.error_seen
+    }
+
+    /// The open file `key` opened now: counted from the errors it has had,
+    /// but for one nobody was told of yet, which it is told (Linux's
+    /// errseq_sample).
+    fn opened(&mut self, key: u64) {
+        let from = if self.error_seen || self.errors == 0 { self.errors } else { self.errors.wrapping_sub(1) };
+        match self.seen.iter_mut().find(|(k, _)| *k == key) {
+            Some(entry) => entry.1 = from,
+            None => self.seen.push((key, from)),
+        }
+    }
+
+    /// The error to tell open file `key` (None: no open file - the root)
+    /// at its sync: the last one, if any came since it was told or opened.
+    /// An open file the service never saw opened (it was open before the
+    /// object was made) counts from no error.
+    fn take_error(&mut self, key: Option<u64>) -> Option<Status> {
+        let told = match key {
+            Some(key) => match self.seen.iter_mut().find(|(k, _)| *k == key) {
+                Some(entry) => core::mem::replace(&mut entry.1, self.errors),
+                None => {
+                    self.seen.push((key, self.errors));
+                    0
+                }
+            },
+            None if self.error_seen => self.errors,
+            None => self.errors.wrapping_sub(1),
+        };
+        if told == self.errors {
+            return None;
+        }
+        self.error_seen = true;
+        self.error
     }
 }
 
@@ -488,6 +548,26 @@ pub const PAST_END_MAX: u64 = 64 << 20;
 pub fn mapping_allowed(size: u64, end: u64, page: u64) -> bool {
     let whole = size.div_ceil(page.max(1)).saturating_mul(page.max(1));
     end <= whole.saturating_add(PAST_END_MAX) && end <= crate::protocol::PAGED_MAX
+}
+
+/// The hold of a file that lingers (`Shared::linger`): no open file's
+/// number in the port's keys, which count up from 1.
+pub const LINGER: u64 = u64::MAX;
+
+/// What one page costs the kernel in a FILE object's lists, at most (the
+/// fourth review's charge: kernel64 `Pages::cost` - a 16-byte entry, a
+/// dirty bit, a 2-byte STORE count), rounded up.
+pub const LIST_BYTES_PER_PAGE: u64 = 24;
+
+/// Whether an object's lists may grow by `more` pages (charged to the
+/// service: its own memory, `limit` and `used` bytes): their cost within
+/// an eighth of what the limit leaves past `headroom`, as /shm's objects
+/// are (the fifth review) - so mappings of big files never take the
+/// memory the service needs for its own work, and are refused (Busy: the
+/// client copies) first.
+pub fn lists_fit(more: u64, limit: u64, used: u64, headroom: u64) -> bool {
+    let room = limit.saturating_sub(used).saturating_sub(headroom);
+    more.saturating_mul(LIST_BYTES_PER_PAGE) <= room / 8
 }
 
 /// The most objects at once, detached ones too.
@@ -674,6 +754,7 @@ impl Shared {
     pub fn released(&mut self, key: u64) -> Vec<usize> {
         let mut free = Vec::new();
         for (i, file) in self.files.iter_mut().enumerate() {
+            file.seen.retain(|&(k, _)| k != key);
             if let Some(at) = file.holds.iter().position(|&(k, _)| k == key) {
                 file.holds.swap_remove(at);
                 if file.holds.is_empty() {
@@ -693,10 +774,50 @@ impl Shared {
         file.detached = true;
     }
 
-    /// The first write-back error of file `index`'s object since the
-    /// last, taken: what an fsync or msync of it is told.
-    pub fn take_error(&mut self, index: usize) -> Option<Status> {
-        self.files[index].error.take()
+    /// The write-back error file `index`'s object had since open file
+    /// `key` was last told (or opened), if any: what its fsync or msync
+    /// is told, once (the fifth review: each open file, as errseq).
+    pub fn take_error(&mut self, index: usize, key: Option<u64>) -> Option<Status> {
+        self.files[index].take_error(key)
+    }
+
+    /// Open file `key` opened now on the file at `path`: if the file has
+    /// an object, the open counts its errors from now (`opened`).
+    pub fn opened(&mut self, store: &mut impl Store, path: &str, key: u64) {
+        if let Some(index) = self.of_file(store, path) {
+            self.files[index].opened(key);
+        }
+    }
+
+    /// File `index`, held by nobody now but with pages not yet written
+    /// (their write-back never settled), kept held through `node` - the
+    /// node of its last holder, kept open by the service - until they
+    /// are: its path is followed through it as a holder's (`follow`), so
+    /// a rename, a removal or a new file of its name never gets its pages
+    /// (the fifth review).
+    pub fn linger(&mut self, index: usize, node: usize) {
+        let holds = &mut self.files[index].holds;
+        if !holds.iter().any(|&(k, _)| k == LINGER) {
+            holds.push((LINGER, node));
+        }
+    }
+
+    /// The node file `index` lingers through, if it does.
+    pub fn lingers(&self, index: usize) -> Option<usize> {
+        self.files[index].holds.iter().find(|&&(k, _)| k == LINGER).map(|&(_, node)| node)
+    }
+
+    /// File `index`'s pages written at last: it lingers no more. The node
+    /// it lingered through, for the service to close; and it is let go
+    /// if nobody else holds it now.
+    pub fn end_linger(&mut self, index: usize) -> Option<usize> {
+        let file = &mut self.files[index];
+        let at = file.holds.iter().position(|&(k, _)| k == LINGER)?;
+        let (_, node) = file.holds.swap_remove(at);
+        if file.holds.is_empty() {
+            self.let_go(index);
+        }
+        Some(node)
     }
 
     /// A message on the channel of the object `id`, handled: its paths
@@ -1439,20 +1560,105 @@ mod tests {
             kernel.supply(7, page, &buffer);
             shared.files[0].supplied(page);
         }
+        shared.files[0].opened(1);
         kernel.map_write(7, 0, b"lost?");
         assert_eq!(shared.write_back(&mut store, &mut kernel, 0), Ok(()));
-        assert_eq!(shared.take_error(0), Some(Status::DiskError), "msync's MS_SYNC is told");
-        assert_eq!(shared.take_error(0), None, "once");
+        assert_eq!(shared.take_error(0, Some(1)), Some(Status::DiskError), "msync's MS_SYNC is told");
+        assert_eq!(shared.take_error(0, Some(1)), None, "once");
         // A STORE that fails is told too.
         kernel.map_write(7, PAGE, b"s");
         kernel.evict(7, 1);
         drain(&mut shared, &mut kernel, &mut store, 0);
-        assert_eq!(shared.take_error(0), Some(Status::DiskError));
+        assert_eq!(shared.take_error(0, Some(1)), Some(Status::DiskError));
         store.fail = false;
         kernel.map_write(7, 0, b"kept!");
         assert_eq!(shared.write_back(&mut store, &mut kernel, 0), Ok(()));
-        assert_eq!(shared.take_error(0), None);
+        assert_eq!(shared.take_error(0, Some(1)), None);
         assert_eq!(&file_of(&mut store.inner, "f")[..5], b"kept!");
+    }
+
+    #[test]
+    fn each_open_file_is_told_of_an_error_once_as_errseq() {
+        // The fifth review: every open file open at the error is told,
+        // once each; one opened after an error someone was told is not;
+        // one opened after an error nobody was told is.
+        let (mut shared, _kernel, mut store) = mapped(1, b'.');
+        shared.opened(&mut store, "f", 1);
+        shared.opened(&mut store, "f", 2);
+        shared.files[0].note_error(Status::DiskError);
+        assert_eq!(shared.take_error(0, Some(1)), Some(Status::DiskError));
+        assert_eq!(shared.take_error(0, Some(1)), None, "once for each");
+        shared.opened(&mut store, "f", 3);
+        assert_eq!(shared.take_error(0, Some(3)), None, "opened after it was told");
+        assert_eq!(shared.take_error(0, Some(2)), Some(Status::DiskError), "the other open file too");
+        assert_eq!(shared.take_error(0, Some(2)), None);
+        // An error nobody is told of: the next open is.
+        shared.files[0].note_error(Status::DiskError);
+        let _ = shared.released(1);
+        let _ = shared.released(2);
+        let _ = shared.released(3);
+        assert!(shared.files[0].error_untold());
+        shared.opened(&mut store, "f", 4);
+        assert_eq!(shared.take_error(0, Some(4)), Some(Status::DiskError));
+        assert!(!shared.files[0].error_untold());
+        assert_eq!(shared.take_error(0, None), None, "the root: told already");
+    }
+
+    #[test]
+    fn a_lingering_object_follows_its_file_and_never_writes_a_new_one_of_its_name() {
+        // The fifth review: a write-back given up at the last close (a
+        // page moving for good), then `rm f` and a new f. The object
+        // lingers through its last node, followed to where the old file
+        // went; the new f is another file: its own object, its own bytes.
+        let (mut shared, mut kernel, mut store) = mapped(1, b'o');
+        shared.hold(0, 1, 5);
+        touch(&mut shared, &mut kernel, &mut store, 0, 0);
+        kernel.map_write(7, 0, b"old's");
+        kernel.object(7).moving.insert(0, 1);
+        assert!(shared.write_back(&mut store, &mut kernel, 0).is_err(), "given up");
+        assert_eq!(shared.released(1), [0]);
+        shared.linger(0, 5);
+        store.make_directory("REMOVED").unwrap();
+        store.rename("f", "REMOVED/0").unwrap();
+        store.write("f", 0, b"new file").unwrap();
+        shared.follow(|node| if node == 5 { Located::At(String::from("REMOVED/0")) } else { Located::Gone });
+        assert_eq!(shared.files[0].path, "REMOVED/0");
+        assert_eq!(shared.of_file(&mut store, "f"), None, "the new f has no object yet");
+        assert_eq!(shared.find(&mut store, "f"), None, "and a new mapping of it is not given the old one");
+        // It settles: the old pages reach the old file only.
+        kernel.object(7).moving.clear();
+        assert_eq!(shared.write_back(&mut store, &mut kernel, 0), Ok(()));
+        assert_eq!(shared.end_linger(0), Some(5), "its node for the service to close");
+        assert!(shared.files[0].detached && !shared.files[0].held);
+        assert_eq!(file_of(&mut store, "f"), b"new file");
+        assert_eq!(&file_of(&mut store, "REMOVED/0")[..5], b"old's");
+        assert_eq!(shared.lingers(0), None);
+    }
+
+    #[test]
+    fn a_lingering_object_another_holds_again_is_not_let_go_when_it_settles() {
+        let (mut shared, _kernel, _store) = mapped(1, b'o');
+        shared.hold(0, 1, 5);
+        let _ = shared.released(1);
+        shared.linger(0, 5);
+        shared.linger(0, 5);
+        shared.hold(0, 2, 6);
+        assert_eq!(shared.released(1), Vec::<usize>::new());
+        assert_eq!(shared.end_linger(0), Some(5));
+        assert!(shared.files[0].held && !shared.files[0].detached, "held by open file 2 still");
+        assert_eq!(shared.end_linger(0), None);
+        assert_eq!(shared.released(2), [0]);
+    }
+
+    #[test]
+    fn lists_fit_in_an_eighth_of_the_room_past_the_headroom() {
+        let mib = 1 << 20;
+        // 64 MiB of limit, 16 used, 16 headroom: 32 left, 4 MiB for lists.
+        assert!(lists_fit(4 * mib / LIST_BYTES_PER_PAGE, 64 * mib, 16 * mib, 16 * mib));
+        assert!(!lists_fit(4 * mib / LIST_BYTES_PER_PAGE + 1, 64 * mib, 16 * mib, 16 * mib));
+        assert!(!lists_fit(1, 16 * mib, 16 * mib, 16 * mib), "no room left");
+        assert!(lists_fit(0, 0, 0, 0));
+        assert!(!lists_fit(u64::MAX, u64::MAX, 0, 0), "never wraps");
     }
 
     #[test]

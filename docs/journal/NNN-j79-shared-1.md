@@ -64,6 +64,43 @@ This is the design after the third review (below, "Third review: one object per 
 - A mapping past 4 GiB (one memory object's most): refused by `__taaj_file_map` and `__taaj_file_share`, so libc reads it into reserved memory (RESERVE_MAX, 64 GiB of address room): whole. Not done (below).
 - The address room a shared mapping takes is its object's size from the file's start, not only the mapping's: a 4 KiB mapping at offset 1 GiB of a 1 GiB file maps 1 GiB of address space, no memory.
 
+## Fifth review
+
+The fifth review confirmed the fourth's fixes: the charge and refund are symmetric; swapping the lists cannot use freed memory, because every reader goes under the lock; the premap, the guard fix and `mapping_allowed` are right; and a detached object cannot corrupt, hang, leak or fault forever. The coordinator accepted the detached-object limit (third item). It found one real bug and weaker points:
+
+1. **A lingering object was not followed** (real). An object whose write-back never settled at the last close was kept with no holder, so `follow` skipped it. After `rm f; create f` (or `mv f g; create f`) its pages were written into the new f, and a new mapping of f was given the old object.
+   - *Fix:* it lingers through its last holder's node, which the service keeps open (`Shared::linger`, the LINGER hold). `follow`, renames and removals treat it as a held file: a removed one waits in REMOVED until the node closes. Once its pages are written (`shared_lingering`) the node closes and the object is let go, if nobody else holds it.
+   - *Tests:* `a_lingering_object_follows_its_file_and_never_writes_a_new_one_of_its_name` (give-up, close, rm, a new f: the new f keeps its bytes, the old pages reach REMOVED), and `a_lingering_object_another_holds_again_is_not_let_go_when_it_settles`.
+2. **Lingering needs a timer.** A lingering object is tried again after every request, after every message on a shared object's channel, and, while nothing comes, every LINGER_TICKS (20 ticks) by the service's wait. What it writes there is committed at once. Shutdown and unmount have no hook (Not done).
+3. **EIO per open file, as errseq.** Each open file open at an error is told once at its next fsync or msync; the service samples at OPEN. The settle log says when an error was told to nobody. The journal's errseq claim is corrected.
+   - *Test:* `each_open_file_is_told_of_an_error_once_as_errseq`.
+4. **Kernel: a grow is charged before it allocates.** The most a grow can cost is charged before `Room::new`, then settled under the lock: the object only grows meanwhile, so the cost then is never more. A refused or lost grow gives it all back. `grow_with` returns Ok(old lists) or Err(room unused), and the size is stored only when the lists are as long. The charge order is not host-tested: memory_object.rs is in the kernel binary and needs ipc objects; it is read, and exercised by every boot.
+   - *Test:* the grow test checks Err for too-short rooms.
+5. **A per-client limit on objects**: not possible here. The file service is told nothing of who sent a request (Not done says why, and what it costs: Busy, then libc copies).
+6. **Accounts.**
+   - *Swap:* swap pieces are made by the program whose heap they are (allocator.rs, swap.rs), so their lists are charged to it, not to swapd. That is SWAP lists without dirty bits, about 18 bytes a page: 4.5 MiB for 4 GiB of heap, 0.1%. Every program's default limit is the machine's free memory less a sixteenth (`account::default_limit`), so there is room.
+   - *File service:* its limit is that default too. It pays for its FILE objects' lists and its MAP_PAGED (CLEAN) objects' lists (16 bytes a page; 4 MiB for a 1 GiB file).
+   - *Fix:* a shared object's lists may now take only an eighth of what the service's limit leaves past MAP_HEADROOM (`lists_fit`, as /shm's objects), else Busy and libc copies. So mappings of big files never take the memory the service needs for its own work. The CLEAN objects' lists are not capped; they were small beside the cache in every boot.
+   - *Test:* `lists_fit_in_an_eighth_of_the_room_past_the_headroom`.
+   - No limit raised.
+7. **Journal:** shared::tests was 32, not 34. The receiver's view of a detached object (last state until dropped, then zeros) is in Not done.
+
+**Tests:**
+- fileserver: 285 + 7 + 3 passed (shared::tests 36).
+- kernel64: 783 passed (memory::paged 17).
+
+**Mutants:** 8 hand mutants, each applied alone, all caught:
+- a lingering object kept with no hold. This is the old way; the test then fails at its path staying "f".
+- `end_linger` never letting go;
+- `end_linger` letting go while another holds it;
+- an untold error not told to the next open;
+- an error told again and again;
+- only the first open file told (the old take);
+- the lists' budget the whole room;
+- `grow_with` reporting a refusal as grown.
+
+The timer and the OPEN sample are serve.rs's loop: read, and exercised by the boots.
+
 ## Fourth review
 
 The fourth review confirmed the one-object design's core: SUPPLY_GROW's checks, overflow handling and ordering; the fault path's bounds; and the guard and STORE merging in every interleaving. It found these, two of them proven by failing host tests:
@@ -85,7 +122,7 @@ The fourth review confirmed the one-object design's core: SUPPLY_GROW's checks, 
 6. **Journal:** ROLLBACK, a store matching names without case, and a mapping's bytes past the old end are in Not done.
 
 **Tests:**
-- fileserver: 281 + 7 + 3 passed (shared::tests 34).
+- fileserver: 281 + 7 + 3 passed (shared::tests 32; 34 counted other modules' tests whose names hold "shared").
 - kernel64: 783 passed (memory::paged 17).
 - abi: 104 passed.
 
@@ -225,10 +262,13 @@ The first design's (1-3), then the rework's own (4, 5).
 - **A file over 4 GiB** mapped is still read into reserved memory whole: one memory object is at most MEMORY_MAX. Pieces of several objects in one mapping would need the kernel to map an object at an offset of a reservation.
 - **A detached object's pages** are never written to the file again, and its pages read zeros once dropped. Since the fourth review a program's handle cannot be duplicated, but it can still be moved once: a program that gives its one handle to another and closes its hold leaves the receiver mapping a detached object. Otherwise only a program that let go of its own hold, or one whose file is gone with nowhere to set it aside, maps one. Linux would keep writing the file. A full fix needs the kernel to send a handle without TRANSFER, or the service to follow a file it no longer holds.
 - **A write() whose page never stops moving** (a kernel that lost an eviction: SETTLE_TRIES, 10,000 yields) is left guarded until the page is refilled, dropped or written over there: its old bytes never reach the file, but its mappings show them until then. A write-back that never settles notes DiskError, so the next fsync or msync(MS_SYNC) gets EIO. At the last close it keeps the object held, retried once after each request, instead of detaching it with dirty pages; while it lingers, a rename of its file is not followed (no holder's node is left).
-- **Errors, Linux-like, not more**: a page that could not be written is clean after its take (its bytes are kept only in the mapping); the error is told once, to the next fsync or msync of the file by anyone, as Linux's errseq does for the first. A program that never syncs only sees the service's log line.
+- **Errors, Linux-like, not more**: a page that could not be written is clean after its take (its bytes are kept only in the mapping). Since the fifth review the error is told as Linux's errseq tells it: once to each open file that was open at the error, at its next fsync or msync. An open made after someone was told is not told; an open made while nobody was told yet is. An error told to nobody when the object settles is in the service's log. A program that never syncs only sees that log line.
 - **Hard links**: the object follows the node it was opened through; a write() through another name of the file is matched by `Store::identity`, asked when needed (a name given after the mapping counts).
 - **A FILL waiting for room** is tried again after every message and request the service handles. A service with nothing else to do leaves it waiting until the next event (a STORE or DROP from reclaim, a close). It can only happen when every page there is dirty again or moving at once.
-- **A per-client limit on objects** and **a write-back rate limit**: see the second review's weaker items.
+- **A per-client limit on objects** (the fifth review asked for one, 16 per client): the kernel tells a service nothing of who sent a message, and a root channel is shared by every program the registry gave it to. So the file service cannot tell clients apart, and one program can fill OBJECTS_MAX with detached objects, each kept by a live mapping of its own. Others are then refused (Busy) and libc copies: slower, not wrong. Each such object's lists are charged to the file service and bounded by `lists_fit`. A fix needs a sender identity from the kernel (K103's accounts are per process, not told to the receiver).
+- **A write-back rate limit**: see the second review's weaker items.
+- **Shutdown and unmount**: the file service has no hook that runs at shutdown or unmount before the disk goes. Dirty pages are written at each sync, at each request about the file, at the last close, and while lingering on a timer, but not at a shutdown with mappings still live. A program's own msync or munmap before it ends is what makes them safe, as on Linux without a clean unmount.
+- **The receiver of a detached object** (a handle given away, the hold closed): its mappings show the pages' last state while they are there. Once the room drops them, they read zeros. Nothing of its writes reaches the file.
 - **Writes the hooks do not see** (the fourth review). `shared_before` and `shared_after` run for requests on the file service's channels about a path they resolve:
   - **ROLLBACK or a snapshot restore** under a mapped file changes it without them. The pages there keep the newer bytes and are written back at the next request about it, undoing the rollback for those pages.
   - **On a store that matches names without case**, a write through a name that differs only in case finds no object: `of_file` compares paths, and `Store::identity` is None for a file with one name. The write goes to the file but not into the mapping's pages, and the mapping's dirty pages are not written back first, so a later write-back may undo it. TaajFS matches names exactly.
@@ -241,6 +281,14 @@ The first design's (1-3), then the rework's own (4, 5).
 ## Testing note
 
 **Reviewed:** the rework's diff read as a reviewer before each commit - the kernel's take (mark cleared and page Evicting under one lock before any take-out; the copy only after every mapping's entry is gone and its CPUs told; a failed copy re-marks), the upgrade path (tables lock held from the touch to the new entry, so a take waits for it), `pager_of` on every MEMORY_SUPPLY path including a lose, the DROP's count kept with the STORE's; the service's merge (a byte written only where a taken page differs from the file now), the order of write-back and `written` around every request and stream, `follow` before every lookup, the orphan object on a failed client copy, libc's hold closed after the unmap on every path. Found: the survived mutant (bug 4), the take answer's sign bit (bug 5), and two clib checks of my own that would have been weak (a descriptor count by "the next number", a dup2 from descriptor 0 a child may not have) - rewritten before any boot.
+
+**Reviewed (fifth review):** the diff read as a reviewer before each commit:
+- **kernel:** two grows at once still charge `cost(final) - cost(first)` in all: each settles against the size it finds under the lock. Every path that does not grow gives back all it charged.
+- **service:** a lingering object's node is kept open only by `shared_released` returning true, and closed only by `shared_lingering` after `end_linger`. `nodes.close` then removes a file set aside in REMOVED, if no other node has it. A lingering object stays `held`, so a new mapping of its file is given it, and a later settle does not let it go while that holder is open. The idle path commits what it wrote. The OPEN sample runs only when shared files exist.
+
+Found:
+- `shared_lingering` asked the time (a system call) after every request, even with nothing lingering. It now returns first.
+- A lingering object detached by `follow` (its file removed with nowhere to set it aside) settles at once: a detached object's pages are taken and discarded.
 
 **Reviewed (fourth review):** the diff read as a reviewer before each commit:
 - **kernel:** `map_memory` uses the one size it read for the allocation, the alignment and the premap, and the failure path unmaps only below the failing page, which lies inside the mapping. `grow` allocates the room before the lock, decides and charges under it, and frees outside it on every path, including a refused charge and a lost race. The charge at MEMORY_PAGED is given back if making the object fails, and Drop gives back the cost of the length the lists have then, the invariant being charged = cost(length). MEMORY_PAGED is the only maker of paged objects.
