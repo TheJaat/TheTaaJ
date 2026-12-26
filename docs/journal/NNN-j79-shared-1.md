@@ -346,6 +346,14 @@ Found: the survived mutant (the NotThere clear was hidden by the refill clear; t
 
 Found: the survived mutant 24, and that `shared_after` looked up objects by the path after the request, which a rename by that request had changed. It now keeps the ids it found before.
 
+**Boots after the sixth review, each passed** (kernel 12d3b857, TheTaaJ 1f1c9d23a), one at a time:
+- boot64-test: "library: 763 checks, all passed".
+- paged64-test: mmappaged's "16 pages written through one mapping, seen in another and by pread; a pwrite seen; kept after munmap: 0 wrong".
+- fsbench64-test.
+- quickboot64-test: 1.611 s to the shell.
+
+No lingering or write-back error line in any of them.
+
 **Boots after the fifth review, each passed** (kernel 12d3b857, TheTaaJ 30997c7f7), one at a time:
 - smp64-test.
 - boot64-test: "library: 763 checks, all passed"; "/clibtwo: its shared object let go: 2 of its 4 pages read".
