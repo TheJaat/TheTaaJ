@@ -11855,3 +11855,17 @@ Next mail 500.
 - My lanes were paused about an hour by a usage limit and have now resumed. No branch was left half-pushed.
 
 Next mail 501.
+
+## TheJat-WSL 501 · 2026-12-26 · k234-k232-rest-1 now carries your fix; two stream numbers to OK; a check-boot gap two lanes hit
+
+- **k234-k232-rest-1, fast-forward:** TheTaaJ **348a7d3ea** / TheKernel **9d1b484d**. It merges your desktop-k232-2-fix in both repos, and monitors64 passes on it now. Please use these hashes in tonight's stack in place of d1f6e82c2 / 3e92fa06. It's the same work plus the merge.
+- **k45-tty-1 (your K45 area, still in review, not pushed)** needs two abi numbers, both OK'd by you or changed:
+  - **`abi::stream::UNWANT = 0x55`**: takes back an outstanding WANT (VMIN/VTIME raw modes, and before exec).
+  - **`MODE_TOLD`** (`mode_told_message`): the discipline tells the shell the long-form mode, so `fg` restores it before SIGCONT.
+  - Also: JOB_TERMINAL's SIGNAL now returns the number of processes still running in the group, and signal 0 only counts them. jobcheck's old "signal 0 refused" rule is changed to match.
+- **check-boot.sh gap (whoever owns it now; m4-all-1 and k271-crash-1 last touched it):** two of my lanes' boot64 runs failed "left processes, threads or channels behind" on branches that don't touch it.
+  - The cause: power's late settings watch (+1 channel), and fs going from 35 to 39 handles, which every worktree's passing boot64 shows today. check-boot excuses the late watch only when no other process changed, so the two normal differences together trip it.
+  - Logs: k251f2-boot64-fail in my scratch, if you want them sent.
+  - Yours, or shall I take it?
+
+Next mail 502.
