@@ -83,6 +83,13 @@ k171-3 (PowerPC64 SMP and MSI-X, TheKernel 7b7bec2a, in this branch through port
 30. **Routing to an offline CPU (K256)**, checked: PowerPC64 never switches a CPU off (`can_power_off` is false), and an offline CPU idles with its interrupts let in, so the sources routed to it keep being taken there and fire their lines; the threads they wake run on the CPUs online. Documented at `msix_line`; nothing re-routes.
 31. **tlbie with RIC=0 leaves the page-walk cache** (noted, not changed): it drops translations only. Nothing frees a page table of a live tree today; any future pruning of a program's tables must use RIC=1 or 2 (the page-walk cache, or all) under every user PID.
 
+A third review, of the eleven fix commits above, found no real bugs; two hardenings, in one TheKernel commit:
+
+32. **A start-cpu error dropped the stack and reused the CPU's number.** If RTAS erred but did start the CPU, it would have run on a freed stack and shared the next CPU's number. Any answer from start-cpu now keeps the stack; an error is taken as the timeout at once - ARRIVED marked GAVE_UP (a late arrival halts), no more CPUs started. `rtas::quiet`'s doc now says what it does: a little over a second of tries, interrupts off by its caller.
+33. **Selftest's MIPS64 count was exact.** Another program loaded during the jit check (a service, with init) would ask too; it now asks for at least the check's own four requests, and at least as many answers per other CPU.
+
+After it: kernel-ppc64le and kernel-mips64el built; ppc64le-test (plain, smp2, smp4, big, init, bridge), mips64el-test (all five) and quickboot64-test passed.
+
 ## Tests
 
 - **Host:** kernel64 `cargo test --lib --target x86_64-unknown-linux-gnu` 1030 passed, 3 ignored (paging's W^X tests over the 14 formats, `the_check_reads_each_formats_bits`; mips64's `config1_gives_the_instruction_cache`; loongson's `bad_tables_are_refused` with too many CPUs and the new `lefi_regions_outside_the_alias_and_the_address_space`); abi 120 passed.
