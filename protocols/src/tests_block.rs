@@ -38,8 +38,14 @@ fn the_block_requests_are_laid_out_as_abi_block_says() {
         (block::INFO, block::READ, block::WRITE, block::READ_MANY, block::WRITE_MANY, block::STALL, block::FLUSH, block::CRASH, block::CRASH_AT, block::SHUT_DOWN)
     );
     // INFO's answer, as block_service writes it: with K10's depth
-    // (version 2) and J117's discard fields (version 3).
-    let mut answer = [0u8; 1 + block::INFO_SIZE];
+    // (version 2) and J117's discard fields (version 3). idl/block.idl
+    // describes version 3 (`protocol block 3`): the answer's version 3
+    // length. (j115-commit-2 made abi::block::INFO_SIZE version 4's, a
+    // byte longer for WRITE_MANY_FUA, and this test, written with
+    // INFO_SIZE, no longer decoded - found in stack-night-1. Version 4 in
+    // idl/block.idl, Described's byte and WriteManyFua 13, is left to
+    // j115-commit-2.)
+    let mut answer = [0u8; 1 + block::INFO_SIZE_V3];
     answer[1..9].copy_from_slice(&24576u64.to_le_bytes());
     answer[9] = 1;
     answer[10] = 8;
