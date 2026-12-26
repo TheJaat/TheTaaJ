@@ -265,3 +265,35 @@ kernel has 391 since. The merge -> TheKernel 1280b1ed.
   "swap.", "power.suspend-wait"]` (swap-limits-1's and keyd-lock-1's);
   the doc line and the test name both. servicefile tests pass.
 - `make idl` again; kernel64 built, no warnings.
+
+### 9. k45-tty-1 (0547ea248; TheKernel 931083bd)
+
+Process groups for real, VMIN/VTIME, the keys a program did not read
+given back at exec. abi::stream UNWANTED 0x75 and GIVE_BACK 0x47 beside
+UNWANT 0x55; every stream tag differs (DATA 2, WANT 0x57, UNWANT 0x55,
+UNWANTED 0x75, GIVE_BACK 0x47, and the control bytes 0x03, 0x1c, 0x1a,
+0x04).
+
+- Kernel: clean merge.
+- Makefile EXPECT_C: the stack's (memory 23 checks, clibshared) with
+  k45-tty-1's ctty lines after "ctty: back: canonical echo signals".
+- libc/c/signal.c and signal.h: **k45-tty-1's `kill` and `killpg`
+  replace the stack's** (k261-macros-1's, where every process was a
+  group of its own and `kill(-n)` meant process n). Now a negative
+  number is a real group of this program's children (ESRCH for any
+  other), 0 and `-getpgrp()` the program's own group, INT_MIN ESRCH.
+  killpg's comment names both branches.
+- libc/src/descriptors.rs `read_input`: the stack's (eintr-1: waits on
+  the channel, EINTR from a handler without SA_RESTART, returns isize)
+  with k45-tty-1's timed read first: in a raw mode with VMIN/VTIME on the
+  keyboard, `read_for` waits by itself - a handler does not cut that
+  wait short (said in the comment). Then k45-tty-1's want-ahead,
+  unwant, give-back and its test entry.
+- libc/src/spawn.rs: `ask_init` takes both the stack's `grants` and
+  k45-tty-1's `group`; `waitpid` keeps the stack's `wait_used` (wait4's
+  usage) with k45-tty-1's group filter (-1, 0, -pgid, a pid); a reaped
+  child is both `reaped` (its time counted, J122) and `forget_member`
+  (k45-tty-1). The same in `waitid`.
+- user/src/bin/shell.rs `Job::new`: the stack's (errors, the pumped
+  channels) with k45-tty-1's `mode: None`.
+- kernel64 and cprogs64 built, no warnings.

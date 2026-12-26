@@ -190,8 +190,9 @@ int sigaction(int signal, const struct sigaction *action, struct sigaction *old)
 int siginterrupt(int signal, int flag);
 int raise(int signal);
 int kill(pid_t process, int signal);
-/* kill(-group, signal): every process is a group of its own here, so
- * the caller's (0, or its own number) or a child's; EINVAL below 0. */
+/* `signal` to every program of the process group `group` (k45-tty-1): a
+ * group of this program's children, started by posix_spawn with
+ * POSIX_SPAWN_SETPGROUP - kill(-group, signal). ESRCH for any other. */
 int killpg(pid_t group, int signal);
 /* `signal` to `process` (this one, or a child) with `value`: its handler
  * is told SI_QUEUE and the value. EAGAIN when a real-time signal has

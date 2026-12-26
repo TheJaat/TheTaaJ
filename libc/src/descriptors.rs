@@ -194,6 +194,15 @@ fn read_input(out: &mut [u8]) -> isize {
     let unless = crate::interrupt::Unless::restartable();
     let mut input = INPUT.lock();
     let input = input.get_or_insert_with(taaj::input);
+    // The keyboard in a raw mode this program set with VMIN and VTIME
+    // (K45, k45-tty-1): POSIX's timed read, which waits in `read_for`
+    // itself - not cut short by a handler (EINTR) as the plain wait
+    // below is (stack-night-2: eintr-1's wait and k45-tty-1's timing
+    // together). A file or a pipe as standard input is never timed, as
+    // on Linux.
+    if let Some((min, time)) = crate::terminal::read_timing().filter(|_| taaj::input_is_keyboard()) {
+        return input.read_for(out, min, time) as isize;
+    }
     loop {
         let (bytes, ended) = input.ready();
         let channel = input.handle();
@@ -204,6 +213,87 @@ fn read_input(out: &mut [u8]) -> isize {
             if unless.wait_ready(channel) == Err(Error::Interrupted) {
                 return fail(crate::errno::EINTR);
             }
+        }
+    }
+}
+
+/// The keyboard asked ahead for its next keys (k45-tty-1's review): a raw
+/// mode timed by VMIN and VTIME was just set. Not while a read is waiting
+/// (it asked already).
+pub(crate) fn input_want_ahead() {
+    if let Some(mut input) = INPUT.try_lock() {
+        if taaj::input_is_keyboard() {
+            input.get_or_insert_with(taaj::input).want_ahead();
+        }
+    }
+}
+
+/// An asking sent ahead taken back (k45-tty-1's review): a mode whose
+/// reads are not timed was set, or an exec is next. Not while a read is
+/// waiting: that one is asking for itself.
+pub(crate) fn input_unwant() {
+    if let Some(mut input) = INPUT.try_lock() {
+        if let Some(input) = input.as_mut() {
+            input.unwant();
+        }
+    }
+}
+
+/// Before an exec (k45-tty-1's second review): an asking sent ahead
+/// taken back and its answer waited for (up to a second), then the keys
+/// this program was sent and did not read given back to the shell, for
+/// the next program to read first (taaj's `Input::give_back`). Not while
+/// another thread is reading (it holds the input).
+pub(crate) fn input_give_back() {
+    if let Some(mut input) = INPUT.try_lock() {
+        if let Some(input) = input.as_mut() {
+            input.unwant();
+            input.give_back(taaj::ticks() + 100);
+            return;
+        }
+    }
+    // Standard input never read here, or another thread reading it (it
+    // holds the input, and what it holds is lost): the give-back's end
+    // alone, straight on the channel (k45-tty-1's fifth review) - it
+    // clears the shell's record of what was sent this input, so that
+    // the next image cannot confirm a guess at what this one read. Only
+    // while descriptor 0 is the keyboard's channel still: a closed one's
+    // handle number may be another's by now.
+    if taaj::input_is_keyboard() && with(|state| matches!(state.table.first(), Some(Some(Open::Input)))) {
+        if let Some(channel) = taaj::stdin() {
+            let _ = taaj::send_patiently(channel, &[abi::stream::GIVE_BACK]);
+        }
+    }
+}
+
+/// For tests only (ctty's inject check, k45-tty-1's third review): a
+/// give-back of `length` bytes at `bytes` sent on standard input's
+/// channel as a program could, in one message (abi::stream::GIVE_BACK,
+/// then the bytes, then GIVE_BACK alone) - bytes the shell never sent it,
+/// which the shell must refuse. 0 if sent, -1 if not.
+///
+/// # Safety
+/// `bytes` points to `length` readable bytes.
+#[no_mangle]
+pub unsafe extern "C" fn __taaj_test_give_back(bytes: *const u8, length: usize) -> core::ffi::c_int {
+    // SAFETY: the caller's promise.
+    let bytes = unsafe { core::slice::from_raw_parts(bytes, length) };
+    let Some(channel) = INPUT.try_lock().and_then(|mut input| input.get_or_insert_with(taaj::input).handle()) else { return -1 };
+    let mut message = alloc::vec::Vec::with_capacity(1 + length);
+    message.push(abi::stream::GIVE_BACK);
+    message.extend_from_slice(bytes);
+    if taaj::send_patiently(channel, &message).is_err() || taaj::send_patiently(channel, &[abi::stream::GIVE_BACK]).is_err() {
+        return -1;
+    }
+    0
+}
+
+/// The exec after `input_give_back` failed (k45-tty-1's third review):
+/// the next read of standard input asks again.
+pub(crate) fn input_exec_failed() {
+    if let Some(mut input) = INPUT.try_lock() {
+        if let Some(input) = input.as_mut() {
+            input.exec_failed();
         }
     }
 }

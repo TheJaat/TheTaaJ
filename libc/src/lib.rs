@@ -137,6 +137,7 @@ pub mod mask;
 /// C is given (J99, j99-system-2): host-tested on its own.
 pub mod command;
 pub mod spawn;
+mod take_out;
 pub mod status;
 pub mod statvfs;
 pub mod quota;

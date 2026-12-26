@@ -137,7 +137,10 @@ const PIECE_MAX: usize = input::discipline::PIECE_MAX;
 const CTRL_C: &[u8] = b"\x03";
 /// Ctrl+Z, sent alone by the terminal under ISIG as Ctrl+C is (K45).
 const CTRL_Z: &[u8] = b"\x1a";
-use abi::signal::{SIGCONT, SIGTSTP, SIGTTIN, SIGTTOU};
+/// Ctrl+\, sent alone by the terminal under ISIG (k45-tty-1: VQUIT) -
+/// or whichever key a program made VQUIT: SIGQUIT for the foreground job.
+const CTRL_BACKSLASH: &[u8] = b"\x1c";
+use abi::signal::{SIGCONT, SIGQUIT, SIGTSTP, SIGTTIN, SIGTTOU};
 
 /// The program images the shell's starts have read (images-1): a
 /// command typed again is not read again (taaj::images).
@@ -634,6 +637,37 @@ struct Job {
     /// `fg` and `bg` continue all of them through. None if no group
     /// could be made: then only its own programs are reached.
     group: Option<JobGroup>,
+    /// The terminal's mode and characters as a program of it last set
+    /// them (k45-tty-1's review: its terminal tells, stream::MODE_TOLD),
+    /// set again when `fg` brings it back - the shell's own mode was the
+    /// terminal's meanwhile. None if it set none.
+    mode: Option<[u8; abi::display::MODE_LONG]>,
+}
+
+/// A signal key's signal (Ctrl+C's SIGINT, Ctrl+\'s SIGQUIT, Ctrl+Z's
+/// SIGTSTP - or whichever keys a program made them, k45-tty-1) to the
+/// foreground job: its running programs - never the shell, init or a
+/// background job. Through the job's group when it has one (k45-tty-1),
+/// as POSIX's terminal sends them to its foreground process group, so a
+/// program one of the job's programs started is reached too (`make`'s
+/// compiler, `sh -c`'s child) - as `kill`, `fg` and `bg` reach it since
+/// k45-2; else to the shell's own process handles. How many of the
+/// job's programs were running: 0 for no foreground job.
+fn signal_foreground(jobs: &[Job], signal: u64) -> usize {
+    let Some(job) = jobs.iter().find(|job| job.number == 0) else { return 0 };
+    let targets = lineedit::jobs::signal_targets(Some(job.codes.as_slice()));
+    if targets.is_empty() {
+        return 0;
+    }
+    // A group the kernel refuses to signal (none should be) falls back
+    // to the shell's own programs: the key must not reach nobody.
+    let through_group = job.group.as_ref().is_some_and(|group| taaj::job_terminal_signal(group.0, signal).is_ok());
+    if !through_group {
+        for &n in &targets {
+            let _ = taaj::signal_send(job.processes[n], signal);
+        }
+    }
+    targets.len()
 }
 
 /// A job's group handle, closed when the job is forgotten (k45-2): a
@@ -669,7 +703,7 @@ impl Job {
     ) -> Job {
         let codes = alloc::vec![None; processes.len()];
         let stopped = alloc::vec![None; processes.len()];
-        Job { number, text, names, processes, codes, stopped, told_stopped: false, output, sink, feed, failed: None, errors, errors_failed: Vec::new(), group }
+        Job { number, text, names, processes, codes, stopped, told_stopped: false, output, sink, feed, failed: None, errors, errors_failed: Vec::new(), group, mode: None }
     }
 
     /// The shell's ends of its channels - output, input, errors - let
@@ -888,6 +922,18 @@ struct Redirection {
     text: String,
 }
 
+/// A signal key (Ctrl+C, Ctrl+Z, Ctrl+\): what the foreground job gave
+/// back goes, as what was typed ahead does (k45-tty-1's fourth review) -
+/// and what was sent it and a give-back half come (the fifth): one
+/// arriving after the key is refused, as POSIX's flush would lose it.
+fn forget_given_back(jobs: &mut [Job]) {
+    for job in jobs.iter_mut().filter(|job| job.number == 0) {
+        if let Some(feed) = job.feed.as_mut() {
+            feed.returns.forget();
+        }
+    }
+}
+
 /// An input being sent to a program as its standard input, a piece at
 /// a time: where the next piece starts, and the piece that was made
 /// ready but has not fitted into the channel yet.
@@ -904,6 +950,91 @@ struct Feed {
     /// For the keyboard: whether the program has asked for input and
     /// not been given a line yet.
     wanted: bool,
+    /// For the keyboard (k45-tty-1's third review): UNWANTED messages
+    /// not sent yet - a full queue - sent before anything else goes to
+    /// it, from the loop, without waiting there; when to try again, and
+    /// the wait before the try after (the fourth review: 1, 2, 4 ...
+    /// ticks, at most ANSWER_WAIT_MAX).
+    answers: input::asking::Answers,
+    answers_at: u64,
+    answers_wait: u64,
+    /// Its give-backs (lineedit::typed::GiveBack): what was sent it, and
+    /// what it gave back, for its own next WANT only - before anything
+    /// typed ahead; dropped with the job.
+    returns: lineedit::typed::GiveBack,
+}
+
+/// The longest wait between two tries at sending pending answers: about
+/// a second.
+const ANSWER_WAIT_MAX: u64 = abi::TICKS_PER_SECOND;
+
+impl Feed {
+    /// `[UNWANTED, which]` to the program: the answer to its UNWANT, or
+    /// the shell's own taking back at `bg` - in order after anything
+    /// still pending.
+    fn tell_unwanted(&mut self, which: u8) {
+        if self.answers.is_empty() {
+            self.answers_wait = 1;
+            self.answers_at = 0;
+        }
+        self.answers.push(which);
+        self.send_answers(taaj::ticks());
+    }
+
+    /// The pending UNWANTED messages sent, as many as its queue takes,
+    /// if it is time to try (`now`): true if none is left (or the program
+    /// is gone - nothing more to send). A full queue: tried again later,
+    /// each wait twice the one before.
+    fn send_answers(&mut self, now: u64) -> bool {
+        if self.answers.is_empty() {
+            return true;
+        }
+        if now < self.answers_at {
+            return false;
+        }
+        while let Some(which) = self.answers.front() {
+            match taaj::send(self.to, &[abi::stream::UNWANTED, which], &[]) {
+                Ok(()) => {
+                    self.answers.pop();
+                }
+                Err(Error::QueueFull) => {
+                    self.answers_at = now + self.answers_wait;
+                    self.answers_wait = (self.answers_wait * 2).min(ANSWER_WAIT_MAX);
+                    return false;
+                }
+                Err(_) => {
+                    self.answers.clear();
+                    return true;
+                }
+            }
+        }
+        true
+    }
+
+    /// When the pending answers are to be tried again, if any are left.
+    fn answers_due(&self) -> Option<u64> {
+        (!self.answers.is_empty()).then_some(self.answers_at)
+    }
+
+    /// A GIVE_BACK message (`body`: what follows its first byte) taken
+    /// in (lineedit::typed::GiveBack): at its end, kept for this input's
+    /// next WANT if it is the end of what was sent it, refused and said
+    /// otherwise.
+    fn take_give_back(&mut self, body: &[u8], job: usize) {
+        let mark = |tail: &[u8]| -> Vec<u8> {
+            if tail.len() == 1 && abi::stream::is_word(tail[0]) {
+                [abi::stream::LITERAL, tail].concat()
+            } else {
+                tail.to_vec()
+            }
+        };
+        match self.returns.take(body, abi::stream::GIVE_BACK_MAX, abi::stream::as_typed, mark) {
+            None | Some(lineedit::typed::GaveBack::Kept(0)) => {}
+            Some(lineedit::typed::GaveBack::Kept(n)) => println!("[shell] job {job}: {n} bytes given back before an exec, for its next read"),
+            Some(lineedit::typed::GaveBack::TooLong) => println!("[shell] job {job}: a give-back of more than {} bytes refused", abi::stream::GIVE_BACK_MAX),
+            Some(lineedit::typed::GaveBack::NotSent(n)) => println!("[shell] job {job}: a give-back of {n} bytes refused - not what was sent it"),
+        }
+    }
 }
 
 /// What a program is to have as its standard input: its end of a
@@ -3158,7 +3289,19 @@ impl Shell {
         };
         let (ours, theirs) = taaj::channel_create()?;
         let feed =
-            Feed { to: ours, from, offset: 0, message: [0; abi::MESSAGE_MAX as usize], length: 0, last: false, wanted: false };
+            Feed {
+                to: ours,
+                from,
+                offset: 0,
+                message: [0; abi::MESSAGE_MAX as usize],
+                length: 0,
+                last: false,
+                wanted: false,
+                answers: input::asking::Answers::default(),
+                answers_at: 0,
+                answers_wait: 1,
+                returns: lineedit::typed::GiveBack::default(),
+            };
         Ok((Some(theirs), Some(feed)))
     }
 
@@ -3892,6 +4035,13 @@ impl Shell {
             let mut feeding = false;
             for job in jobs.iter_mut() {
                 if let Some(sending) = &mut job.feed {
+                    // UNWANTED answers a full queue kept back (k45-tty-1's
+                    // third review): sent before anything else goes to
+                    // it; while any is left nothing is typed to it, and
+                    // the loop looks again a tick later.
+                    if matches!(sending.from, Supply::Keyboard) && !sending.send_answers(taaj::ticks()) {
+                        continue;
+                    }
                     if matches!(sending.from, Supply::Keyboard) {
                         // What is typed is the foreground job's only: a
                         // job stopped with its keyboard (Ctrl+Z on
@@ -3969,6 +4119,14 @@ impl Shell {
                 (Some(soon), Some(grace)) => Some(soon.min(grace)),
                 (soon, grace) => soon.or(grace),
             };
+            // Answers a full queue kept back (k45-tty-1's third review):
+            // woken when the next try is due - backing off, not every
+            // tick (the fourth review).
+            let answers_due = jobs.iter().filter_map(|job| job.feed.as_ref().and_then(Feed::answers_due)).min();
+            let deadline = match (deadline, answers_due) {
+                (Some(at), Some(due)) => Some(at.min(due.max(taaj::ticks() + 1))),
+                (at, due) => at.or(due.map(|due| due.max(taaj::ticks() + 1))),
+            };
             let ready = match taaj::object_wait_for_or_signal(&handles, deadline) {
                 Err(Error::Interrupted) => None,
                 other => other?,
@@ -4022,9 +4180,11 @@ impl Shell {
                 Some(Source::Asking(at)) => {
                     let job = &mut jobs[at];
                     let background = job.number != 0;
+                    let job_number = job.number;
                     let mut wants_in_background = false;
+                    let mut told_mode = None;
                     if let Some(asking) = &mut job.feed {
-                        let mut message = [0u8; 16];
+                        let mut message = alloc::vec![0u8; abi::MESSAGE_MAX as usize];
                         match taaj::receive(asking.to, &mut message, &mut []) {
                             // From here on, what is typed is the
                             // program's - starting with whatever was
@@ -4032,6 +4192,9 @@ impl Shell {
                             // top of the loop).
                             Ok((1, _)) if message[0] == abi::stream::WANT => {
                                 asking.wanted = true;
+                                // A give-back whose end never came is
+                                // dropped (the fourth review).
+                                asking.returns.boundary();
                                 // A background job that asks for the
                                 // keyboard (it kept it when Ctrl+Z and
                                 // `bg` sent it there) gets none - keys are
@@ -4041,12 +4204,42 @@ impl Shell {
                                 // the keyboard, its question still asked.
                                 if background {
                                     wants_in_background = true;
-                                } else if self.typed_ahead.borrow().is_empty() {
+                                } else if self.typed_ahead.borrow().is_empty() && asking.returns.given_back.is_empty() {
                                     // Nothing kept for it here: the
                                     // terminal is told someone waits, and
                                     // takes the keys typed meanwhile now.
                                     self.ask_to_read();
                                 }
+                            }
+                            // Its asking taken back (k45-tty-1's review:
+                            // libc's asking ahead in a timed raw mode, on
+                            // a change of mode or an exec): what is typed
+                            // from now on is kept here for its next asking.
+                            // Answered, after any DATA already sent for it
+                            // (k45-tty-1's second review): until then the
+                            // program counts its asking as still asked.
+                            Ok((1, _)) if message[0] == abi::stream::UNWANT => {
+                                asking.wanted = false;
+                                asking.returns.boundary();
+                                asking.tell_unwanted(abi::stream::UNWANTED_ANSWER);
+                            }
+                            // Keys it was sent and did not read, before an
+                            // exec (k45-tty-1's second review): kept for
+                            // this input's next WANT - the program after
+                            // the exec - and only if they are what was
+                            // sent it (the third review: never typed for
+                            // the shell or another job).
+                            Ok((n, _)) if n >= 1 && message[0] == abi::stream::GIVE_BACK && matches!(asking.from, Supply::Keyboard) => {
+                                asking.take_give_back(&message[1..n], job_number);
+                            }
+                            Ok((n, _)) if n >= 1 && message[0] == abi::stream::GIVE_BACK => {
+                                println!("[shell] job {job_number}: a give-back refused - its input is not the keyboard");
+                            }
+                            // The mode it set (k45-tty-1's review, from the
+                            // program itself since the second): kept with
+                            // its job, for `fg`.
+                            Ok((n, _)) if abi::stream::mode_told(&message[..n]).is_some() => {
+                                told_mode = abi::stream::mode_told(&message[..n]);
                             }
                             Ok(_) => {}
                             // The program has let go of its input.
@@ -4055,6 +4248,9 @@ impl Shell {
                                 job.feed = None;
                             }
                         }
+                    }
+                    if told_mode.is_some() {
+                        job.mode = told_mode;
                     }
                     if wants_in_background && !job.is_stopped() {
                         job.stop_for_input();
@@ -4105,6 +4301,7 @@ impl Shell {
                         // was meant for the program being stopped,
                         // not for the shell's next line.
                         self.typed_ahead.borrow_mut().clear();
+                        forget_given_back(&mut jobs);
                         // The foreground job only: a background job is
                         // ended by name, with `kill`.
                         // One that ended a moment ago, and has not
@@ -4113,12 +4310,7 @@ impl Shell {
                         // program may catch - to tidy up before it
                         // ends, or not to end. One that does not catch
                         // it ends as if killed (`kill` always kills).
-                        let foreground = jobs.iter().find(|job| job.number == 0);
-                        for n in lineedit::jobs::signal_targets(foreground.map(|job| job.codes.as_slice())) {
-                            if let Some(job) = foreground {
-                                let _ = taaj::signal_send(job.processes[n], abi::signal::SIGINT);
-                            }
-                        }
+                        signal_foreground(&jobs, abi::signal::SIGINT);
                     }
                     // Ctrl+Z (K45): SIGTSTP to the foreground job's
                     // running programs only - never the shell, init or a
@@ -4132,15 +4324,21 @@ impl Shell {
                     // job running: Ctrl+C still ends it.
                     Ok((n, _)) if &input[..n] == CTRL_Z => {
                         self.typed_ahead.borrow_mut().clear();
-                        let foreground = jobs.iter().find(|job| job.number == 0);
-                        let targets = lineedit::jobs::signal_targets(foreground.map(|job| job.codes.as_slice()));
-                        if let Some(job) = foreground {
-                            for &n in &targets {
-                                let _ = taaj::signal_send(job.processes[n], SIGTSTP);
-                            }
+                        forget_given_back(&mut jobs);
+                        let targets = signal_foreground(&jobs, SIGTSTP);
+                        if targets > 0 {
+                            println!("[shell] ctrl+z: SIGTSTP to {targets} program(s)");
                         }
-                        if !targets.is_empty() {
-                            println!("[shell] ctrl+z: SIGTSTP to {} program(s)", targets.len());
+                    }
+                    // Ctrl+\ (k45-tty-1, VQUIT): SIGQUIT to the foreground
+                    // job, as Ctrl+C's SIGINT - the line typed dropped by
+                    // the terminal, what was typed ahead here too.
+                    Ok((n, _)) if &input[..n] == CTRL_BACKSLASH => {
+                        self.typed_ahead.borrow_mut().clear();
+                        forget_given_back(&mut jobs);
+                        let targets = signal_foreground(&jobs, SIGQUIT);
+                        if targets > 0 {
+                            println!("[shell] ctrl+\\: SIGQUIT to {targets} program(s)");
                         }
                     }
                     Ok((n, _)) => {
@@ -4237,15 +4435,43 @@ impl Shell {
         let mut typed = self.typed_ahead.borrow_mut();
         let message = &mut feed.message;
         let to = feed.to;
-        let handed = lineedit::typed::hand_over(&mut typed, &mut feed.wanted, CTRL_D, |piece| {
+        let mut went: Option<Vec<u8>> = None;
+        // What this program gave back before its exec goes first, to it
+        // alone (k45-tty-1's third review); then what was typed ahead.
+        let from = if feed.returns.given_back.is_empty() { &mut *typed } else { &mut feed.returns.given_back };
+        // A piece never holds more than a message does: the terminal's
+        // are PIECE_MAX at most, and a give-back's are pieces sent before
+        // (lineedit::typed::GiveBack) - so this is not reached (the fifth
+        // review). Kept as a fallback that cannot panic or close the
+        // keyboard (the fourth): split, the rest next - never leaving a
+        // Ctrl+D alone as the rest (it would end the input); a LITERAL
+        // piece is a few bytes, never split.
+        if let Some(front) = from.front_mut() {
+            if front.len() >= message.len() {
+                let mut at = message.len() - 1;
+                if front.len() - at == 1 && front[at] == CTRL_D[0] {
+                    at -= 1;
+                }
+                let rest = front.split_off(at);
+                from.insert(1, rest);
+            }
+        }
+        let handed = lineedit::typed::hand_over(from, &mut feed.wanted, CTRL_D, |piece| {
             // A raw key marked as a key (J85: Ctrl+C or Ctrl+D in a raw
             // mode) goes to the program as the key it is.
-            let piece = abi::stream::as_typed(piece);
-            let length = 1 + piece.len();
+            let typed = abi::stream::as_typed(piece);
+            let length = 1 + typed.len();
             message[0] = abi::stream::DATA;
-            message[1..length].copy_from_slice(piece);
-            taaj::send(to, &message[..length], &[]).is_ok()
+            message[1..length].copy_from_slice(typed);
+            let ok = taaj::send(to, &message[..length], &[]).is_ok();
+            if ok {
+                went = Some(piece.to_vec());
+            }
+            ok
         });
+        if let Some(piece) = went {
+            feed.returns.sent(piece, abi::stream::GIVE_BACK_MAX);
+        }
         handed == lineedit::typed::Handed::Going
     }
 
@@ -4415,6 +4641,12 @@ impl Shell {
             };
             job.number = 0;
             let stopped = job.is_stopped();
+            // The terminal as the job left it (k45-tty-1's review): its
+            // mode and characters, set before it goes on - as a POSIX
+            // job-control shell's tcsetattr before SIGCONT.
+            if let (Some(mode), Some(screen)) = (job.mode, self.screen) {
+                let _ = taaj::send(screen, &mode, &[]);
+            }
             // In front before it is continued (K45's SIGTTOU): a program
             // stopped in a write asks again once continued, and goes on.
             job.tell_place(self.tostop.get());
@@ -4493,12 +4725,15 @@ impl Shell {
             job.tell_place(self.tostop.get());
             job.resume();
             // Stopped while it waited for the keyboard (Ctrl+Z on `cat`):
-            // its question is still asked, and asked again of nobody - in
-            // the background it gets no keys. Stopped again at once, and
-            // said (SIGTTIN, K45), as a Unix job is when its read is tried
-            // again; `fg` is the way to answer it.
-            if job.wants_keyboard() {
-                job.stop_for_input();
+            // its question is taken back (k45-tty-1's second review:
+            // abi::stream::UNWANTED) - a program reading asks again, and
+            // asked in the background it is stopped (SIGTTIN, K45), as a
+            // Unix job is when its read is tried again; `fg` is the way to
+            // answer it. One that only asked ahead (libc's timed raw
+            // mode) and is not reading is left running.
+            if let Some(feed) = job.feed.as_mut().filter(|feed| feed.wanted && matches!(feed.from, Supply::Keyboard)) {
+                feed.wanted = false;
+                feed.tell_unwanted(abi::stream::UNWANTED_BG);
             }
             job.text.clone()
         };
@@ -4806,7 +5041,18 @@ impl Shell {
     /// else one from the keyboard driver - waiting for it, and looking
     /// after the background jobs meanwhile.
     fn next_key(&self, input: &mut [u8; PIECE_MAX]) -> Result<usize, Error> {
-        let n = if let Some(mut key) = self.typed_ahead.borrow_mut().pop_front() {
+        // Taken out first: the queue is not borrowed while the keyboard
+        // is waited for below (a give-back's arm in `attend` borrowed it
+        // too, and the shell panicked - the third review's mutant boot).
+        let ahead = self.typed_ahead.borrow_mut().pop_front();
+        let n = if let Some(mut key) = ahead {
+            // Never more than the buffer (k45-tty-1's third review: a
+            // piece too long crashed the shell here): the rest stays
+            // first in the queue.
+            if key.len() > input.len() {
+                let rest = key.split_off(input.len());
+                self.typed_ahead.borrow_mut().push_front(rest);
+            }
             input[..key.len()].copy_from_slice(&key);
             // It may be a password's (the log-in reads through here): not
             // left in freed memory (users-3, TheJat-WSL's point 2).

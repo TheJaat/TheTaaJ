@@ -62,6 +62,8 @@ int __taaj_signal_setup(uint64_t entry, uint64_t caught, uint64_t ignored, uint6
 int __taaj_signal_nocldstop(int on);
 int __taaj_signal_self(int signal);
 int __taaj_signal_child(int id, int signal);
+/* spawn.rs (k45-tty-1): a group of this program's children - 0, ESRCH or EINVAL. */
+int __taaj_signal_group(int group, int signal);
 int __taaj_signals_must_wait(void);
 void __taaj_signal_entry(void);
 /* signals.rs and threads.rs: this thread's slot below; refusing the
@@ -2627,18 +2629,39 @@ int kill(pid_t process, int signal)
         errno = EINVAL;
         return -1;
     }
-    /* A group, -process: the process of that number (above). INT_MIN
-     * has no positive group number: no such group. */
-    if (process < -1) {
-        if (process == INT_MIN) {
-            errno = ESRCH;
+    /* No group has the number INT_MIN negates to (none would fit). */
+    if (process == INT_MIN) {
+        errno = ESRCH;
+        return -1;
+    }
+    /* This program's own process group (0, or -getpgrp() - k45-tty-1's
+     * review): its children in no other group and what they started,
+     * then the program itself, last, so that a signal that ends it ends
+     * it after the others were sent theirs. */
+    if (process == 0 || (process < -1 && -process == getpgrp())) {
+        int error = __taaj_signal_group(getpgrp(), signal);
+        if (error) {
+            errno = error;
             return -1;
         }
-        process = -process;
-    }
-    /* The process's: taken by any thread that does not block it. */
-    if (process == 0 || process == getpid())
         return signal == 0 ? 0 : __taaj_signal_self(signal);
+    }
+    /* The process's: taken by any thread that does not block it. A
+     * child's number is never it (spawn.rs's CHILD_FIRST, and adopt skips
+     * it); a pid past INT_MAX reads as negative here, and a negative
+     * number is a group's (k45-tty-1's second review). */
+    if (process > 0 && process == getpid())
+        return signal == 0 ? 0 : __taaj_signal_self(signal);
+    /* A process group of this program's children (k45-tty-1: started by
+     * posix_spawn with POSIX_SPAWN_SETPGROUP): every program in it. */
+    if (process < -1) {
+        int error = __taaj_signal_group(-process, signal);
+        if (error) {
+            errno = error;
+            return -1;
+        }
+        return 0;
+    }
     int error = __taaj_signal_child(process, signal);
     if (error) {
         errno = error;
@@ -2647,18 +2670,18 @@ int kill(pid_t process, int signal)
     return 0;
 }
 
-/* killpg(group, signal) (k261-macros-1; Rust's std calls it, for
- * Child::send_process_group_signal): POSIX's kill(-group, signal) for a
- * group above 1. As Linux and glibc: group 0 is the caller's own group
- * (kill(0)), 1 is kill(-1), and a negative group is EINVAL - POSIX
- * leaves those undefined. */
+/* killpg(group, signal) (k261-macros-1, for Rust's std's
+ * Child::send_process_group_signal; real groups since k45-tty-1):
+ * kill(-group, signal); 0 is the
+ * caller's own group, kill(0, ...) - itself and its children in no
+ * other group (k45-tty-1's review). */
 int killpg(pid_t group, int signal)
 {
     if (group < 0) {
         errno = EINVAL;
         return -1;
     }
-    return kill(-group, signal);
+    return kill(group == 0 ? 0 : -group, signal);
 }
 
 /* sigqueue-1: `signal` to `process` - this program, or a child it
