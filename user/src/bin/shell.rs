@@ -2038,7 +2038,16 @@ impl Shell {
             "poweroff" | "reboot" => self.power(command == "poweroff"),
             "services" => match arguments {
                 [] => match self.services.list() {
-                    Ok(names) => say!(self, "{}\n", names.join(" ")),
+                    // Written whole, not through say!'s 512 bytes: the
+                    // shell's namespace passed 512 bytes in stack-night-1
+                    // (518: jit and bluetooth.audio), and say! cut the
+                    // list and its newline off (boot64-test's
+                    // EXPECT_NAMES).
+                    Ok(names) => {
+                        let mut line = names.join(" ");
+                        line.push('\n');
+                        self.write(line.as_bytes());
+                    }
                     Err(error) => say!(self, "services: {}\n", error.describe()),
                 },
                 // Asks, as a program would - and gives back at once
