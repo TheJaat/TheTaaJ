@@ -1384,8 +1384,13 @@ TEST_LIBC_DEV_PACKAGE ?= no
 run-disk: user64 cprogs64 pdpmake64 tcc64 cxx64 zlib64 nasm64 git64 $(if $(filter 1 yes,$(NETSURF)),netsurf64) tfstool-rs roots $(if $(filter yes,$(RUN_DISK_BOOT)),iso64) $(if $(filter yes,$(RUN_LIBC_PACKAGE)),libc-package64 libc-dev-package64)
 	@[ -f $(RUN_DISK) ] || { $(TFSTOOL_RS) mkfs $(RUN_DISK) $(RUN_DISK_BLOCKS) > /dev/null && truncate -s $$(($(RUN_DISK_BLOCKS) * 4096)) $(RUN_DISK) \
 	    && echo "Made a new disk: $(RUN_DISK)"; }
-	@if [ $$(($$(wc -c < $(RUN_DISK)) / 4096)) -lt $(RUN_DISK_BLOCKS) ]; then \
-	    $(TFSTOOL_RS) grow $(RUN_DISK) $(RUN_DISK_BLOCKS) || exit 1; fi
+	@# The volume's own size (fsck's "N of TOTAL blocks in use"), not the
+	@# file's: grown only if smaller, and only a volume that checks clean.
+	@check=$$($(TFSTOOL_RS) fsck $(RUN_DISK) 2>&1) \
+	    || { echo "$$check" | tail -3; echo "run-disk: $(RUN_DISK) does not check clean: repair it with \`$(TFSTOOL_RS) fsck $(RUN_DISK) --repair\` (or remove it for a new one)"; exit 1; }; \
+	total=$$(echo "$$check" | sed -n 's/.* of \([0-9][0-9]*\) blocks in use.*/\1/p' | tail -1); \
+	[ -n "$$total" ] || { echo "run-disk: tfstool fsck did not say $(RUN_DISK)'s size"; exit 1; }; \
+	if [ "$$total" -lt $(RUN_DISK_BLOCKS) ]; then $(TFSTOOL_RS) grow $(RUN_DISK) $(RUN_DISK_BLOCKS) || exit 1; fi
 	@rm -f $(RUN_DISK).tosign
 	@for program in $(DISK_PROGRAMS) $(APP_PROGRAMS); do \
 	    $(call put-signed-program,$(RUN_DISK),$$program,$(USER_BIN)/$$program) || exit 1; \

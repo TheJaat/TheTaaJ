@@ -80,10 +80,9 @@ static char TaajProgram;
 #define TAAJ_RUNTIME_DECLARE(NAME)                                             \
   extern "C" void TaajRuntime_##NAME() __asm__(#NAME);
 TAAJ_RUNTIME_DECLARE(__extendhfsf2)
+TAAJ_RUNTIME_DECLARE(__extendhfdf2)
 TAAJ_RUNTIME_DECLARE(__truncsfhf2)
 TAAJ_RUNTIME_DECLARE(__truncdfhf2)
-TAAJ_RUNTIME_DECLARE(__gnu_h2f_ieee)
-TAAJ_RUNTIME_DECLARE(__gnu_f2h_ieee)
 TAAJ_RUNTIME_DECLARE(__powisf2)
 TAAJ_RUNTIME_DECLARE(__powidf2)
 TAAJ_RUNTIME_DECLARE(__divti3)
@@ -167,11 +166,15 @@ void *DynamicLibrary::HandleSet::DLSym(void *Handle, const char *Symbol) {
       TAAJ_SYMBOL(ldexp, double (*)(double, int)),
 #define TAAJ_RUNTIME(NAME)                                                     \
   { #NAME, reinterpret_cast<void *>(&TaajRuntime_##NAME) }
+      // The half floats pass in xmm0 (_Float16, LLVM 23's x86-64 ABI),
+      // as compiler_builtins' are (disassembled, k230-llvmpipe-1). Not
+      // __gnu_h2f_ieee / __gnu_f2h_ieee: there they take and give the
+      // half's bits in an integer register, so code calling them the
+      // floating-point way would get garbage, silently.
       TAAJ_RUNTIME(__extendhfsf2),
+      TAAJ_RUNTIME(__extendhfdf2),
       TAAJ_RUNTIME(__truncsfhf2),
       TAAJ_RUNTIME(__truncdfhf2),
-      TAAJ_RUNTIME(__gnu_h2f_ieee),
-      TAAJ_RUNTIME(__gnu_f2h_ieee),
       TAAJ_RUNTIME(__powisf2),
       TAAJ_RUNTIME(__powidf2),
       TAAJ_RUNTIME(__divti3),

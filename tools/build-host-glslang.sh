@@ -12,10 +12,14 @@
 # it is pinned as the host's LLVM is: glslang's release source from
 # GitHub (the tag's archive; glslang's releases carry no source asset),
 # checked against the SHA-256 below (measured from two downloads,
-# 2026-12-25) - or, since GitHub makes tag archives afresh and their
-# compression may change while the files do not, against CONTENT, the
-# SHA-256 of its files' names and SHA-256s (sorted). Neither matching,
-# it stops: it fails closed, and the person decides. Built with the host's
+# 2026-12-25), and only then extracted. Since GitHub makes tag archives
+# afresh and their compression may change while the files do not, an
+# archive whose bytes differ is read without extracting by
+# tools/source-archive.py (only files and directories, no absolute or
+# ".." names, one top directory, no duplicates; a sorted record of each
+# member's type, mode, name, size and SHA-256) and extracted, with
+# tarfile's safe "data" filter, only if that record's SHA-256 is CONTENT.
+# Neither matching, it stops: it fails closed. Built with the host's
 # cmake into host-tools/ (git ignores it): the tarball, the source, the
 # build (removed once installed), and
 # host-tools/glslang-16.7.0/bin/glslangValidator.
@@ -28,7 +32,7 @@ set -eu
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 VERSION=16.7.0
 SHA256=68b6beb0d4575fdac61b0530a46a427993543124f751fd08954048b4bf6ec04e
-CONTENT=0cba2692f7fb77e96a734575c69c9138bf25c043ea8fcdac85de16ccf54c30d4
+CONTENT=382dec12dc1f025cfd18f6eb14ee66b6558f4b6931026dfed61b18c45886e96d
 URL=https://github.com/KhronosGroup/glslang/archive/refs/tags/$VERSION.tar.gz
 HOST=$ROOT/host-tools
 TARBALL=$HOST/glslang-$VERSION.tar.gz
@@ -54,20 +58,18 @@ if [ ! -f "$TARBALL" ]; then
              exit 1; }
     mv "$TARBALL.part" "$TARBALL"
 fi
-# The files' hash: their names and SHA-256s, sorted, and the links'.
-content() {
-    (cd "$1" && { LC_ALL=C find . -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum
-                  LC_ALL=C find . -type l -printf '%p -> %l\n' | LC_ALL=C sort; } | sha256sum | cut -d' ' -f1)
-}
 if [ ! -f "$SOURCE/CMakeLists.txt" ]; then
     rm -rf "$SOURCE" "$SOURCE.new"
     mkdir -p "$SOURCE.new"
-    tar -xzf "$TARBALL" -C "$SOURCE.new" --strip-components=1 \
-        || { rm -rf "$SOURCE.new"; echo "build-host-glslang: $TARBALL is not a gzip tar; remove it to download again" >&2; exit 1; }
-    if ! echo "$SHA256  $TARBALL" | sha256sum -c --quiet - > /dev/null 2>&1 && [ "$(content "$SOURCE.new")" != "$CONTENT" ]; then
-        rm -rf "$SOURCE.new"
-        echo "build-host-glslang: $TARBALL is not glslang $VERSION's source (neither its SHA-256 nor its files' are the pinned ones); remove it to download again" >&2
-        exit 1
+    if echo "$SHA256  $TARBALL" | sha256sum -c --quiet - > /dev/null 2>&1; then
+        tar -xzf "$TARBALL" -C "$SOURCE.new" --strip-components=1 \
+            || { rm -rf "$SOURCE.new"; echo "build-host-glslang: $TARBALL did not extract" >&2; exit 1; }
+    else
+        echo "build-host-glslang: $TARBALL's bytes are not the pinned ones: checking its files"
+        python3 -I "$ROOT/tools/source-archive.py" extract "$TARBALL" "$SOURCE.new" "$CONTENT" > /dev/null \
+            || { rm -rf "$SOURCE.new"
+                 echo "build-host-glslang: $TARBALL is not glslang $VERSION's source (neither its SHA-256 nor its files' are the pinned ones); remove it to download again" >&2
+                 exit 1; }
     fi
     mv "$SOURCE.new" "$SOURCE"
 fi
