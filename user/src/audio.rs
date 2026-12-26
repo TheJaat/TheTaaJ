@@ -233,9 +233,18 @@ impl Audio {
     /// input does not take them refuses (`AudioError::Refused` with
     /// UNSUPPORTED): ask for 16. 16 is asked as before, in five bytes.
     pub fn record_bits(&self, rate: u32, channels: u8, bits: u8) -> Result<(), AudioError> {
-        let mut request = [audio::RECORD, 0, 0, 0, 0, channels, bits];
+        self.record_flags(rate, channels, bits, 0)
+    }
+
+    /// As `record_bits`, with RECORD's flags (K242: `audio::RECORD_ECHO`,
+    /// what the card plays taken out of what it records). No flags are
+    /// asked as before, in five or six bytes; with flags, seven - which
+    /// a driver from before them refuses (`AudioError::Refused` with
+    /// BAD_REQUEST).
+    pub fn record_flags(&self, rate: u32, channels: u8, bits: u8, flags: u8) -> Result<(), AudioError> {
+        let mut request = [audio::RECORD, 0, 0, 0, 0, channels, bits, flags];
         request[1..5].copy_from_slice(&rate.to_le_bytes());
-        let length = if bits == 16 { 6 } else { 7 };
+        let length = if flags != 0 { 8 } else if bits == 16 { 6 } else { 7 };
         self.ask(&request[..length], &mut [0; 160]).map(|_| ())
     }
 

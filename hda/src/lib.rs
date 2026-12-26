@@ -46,6 +46,8 @@ use alloc::vec::Vec;
 pub mod cards;
 pub mod mix;
 pub mod quirks;
+pub mod echo;
+pub mod voice;
 
 #[cfg(test)]
 mod tests;
@@ -1694,6 +1696,19 @@ impl<B: Bus> Player<B> {
         Ok(recorder.take(out))
     }
 
+    /// Where both streams are, read one right after the other (K242:
+    /// the echo canceller's line-up, `echo::EchoLink::anchor`): the
+    /// input's bytes written and the output's bytes played since each
+    /// started. None unless both run.
+    pub fn positions(&mut self) -> Result<Option<(u64, u64)>, Failure> {
+        if !self.running || !self.recording() {
+            return Ok(None);
+        }
+        self.poll()?;
+        self.record_poll()?;
+        Ok(self.recorder.as_ref().map(|r| (r.ring.played, self.ring.played)))
+    }
+
     /// Whether the input stream runs.
     pub fn recording(&self) -> bool {
         self.recorder.as_ref().is_some_and(|r| r.running)
@@ -1753,6 +1768,12 @@ impl Recorder {
     /// Bytes written since the start.
     pub fn recorded(&self) -> u64 {
         self.ring.played
+    }
+
+    /// Bytes taken (or lost) since the start: where the next `take`
+    /// begins in the input's count.
+    pub fn taken(&self) -> u64 {
+        self.taken
     }
 
     /// Bytes recorded and not yet taken.
