@@ -885,7 +885,10 @@ fn main() -> i64 {
         given_back: 0,
         said_given: false,
         short: false,
-        kept: swapkeep::kept::Kept::new(swapkeep::kept::max_pages(page_size, BATCH)),
+        // At least four batches, in this machine's pages: `batch`
+        // (k161-pagesize-2's BATCH_BYTES) where swap-limits-1 had
+        // the fixed BATCH of 64 (stack-night-1).
+        kept: swapkeep::kept::Kept::new(swapkeep::kept::max_pages(page_size, batch(page_size))),
     };
     println!("[swapd] ready: memory swapped to /{FILE}, up to {} MiB, each page encrypted with a key made at boot", limit >> 20);
     println!("[swapd] each program may keep {} MiB of it ({share}% of the file, {} MiB at most), in all its sessions", budget >> 20, cap >> 20);
