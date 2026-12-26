@@ -3797,6 +3797,7 @@ fn main() -> i64 {
     // recovery start, say) - init seals now (the fourth review).
     let acpi = power.is_some_and(|(info, _, _)| info.kind == abi::power::ACPI);
     let power_holds = services.iter().any(|s| !s.absent && !s.given_up && s.grants.iter().any(|&(handle, _)| handle == platform));
+    let mut seal_at = None;
     if platform != 0 && !(acpi && power_holds) {
         match taaj::device::platform_seal(platform) {
             Ok(()) => println!("[init] the platform handle sealed: no new platform device from now on"),
@@ -3805,19 +3806,12 @@ fn main() -> i64 {
     } else if platform != 0 {
         // power holds it, and seals it once its asks are done - unless
         // its AML hangs, and power neither seals nor ends. A deadline
-        // (the sixth review of platform-dev-1): init seals it then. A
-        // second seal changes nothing and the kernel says nothing of
-        // it; the kernel's "sealed by init" says power was late.
-        if let Err(error) = taaj::thread::spawn_with(32 * 1024, move || {
-            taaj::sleep(PLATFORM_SEAL_DEADLINE_SECONDS * TICKS_PER_SECOND);
-            if let Err(error) = taaj::device::platform_seal(platform) {
-                println!("[init] the platform handle could not be sealed at its deadline ({error:?})");
-            }
-        }) {
-            // No thread: seal now rather than leave it open for good.
-            println!("[init] no thread for the platform handle's deadline ({error:?}): sealed now");
-            let _ = taaj::device::platform_seal(platform);
-        }
+        // (the sixth review of platform-dev-1): init's loop below seals
+        // it then. A second seal changes nothing and the kernel says
+        // nothing of it; the kernel's "sealed by init" says power was
+        // late. (Not a thread of its own: one that ends 30 s later
+        // changes init's thread count under the boot tests' `ps`.)
+        seal_at = Some(taaj::ticks() + PLATFORM_SEAL_DEADLINE_SECONDS * TICKS_PER_SECOND);
     }
     // And the packages tried (J102): came up, by the same rule - not in a
     // recovery start, nor when init was started again.
@@ -3847,6 +3841,13 @@ fn main() -> i64 {
         if taaj::ticks() >= alive_at {
             keeper.alive(ALIVE_LIMIT);
             alive_at = taaj::ticks() + ALIVE_EVERY;
+        }
+        // The platform handles' deadline, if power has not sealed them.
+        if seal_at.is_some_and(|at| taaj::ticks() >= at) {
+            seal_at = None;
+            if let Err(error) = taaj::device::platform_seal(platform) {
+                println!("[init] the platform handle could not be sealed at its deadline ({error:?})");
+            }
         }
         // Held drivers whose answers did not come in time (K14): started
         // without their pins.
@@ -3887,7 +3888,7 @@ fn main() -> i64 {
             println!("[init] looks {away} ticks late at its services: each has its time to answer again");
         }
         let again = services.iter().filter_map(|service| service.again_at).min().unwrap_or(u64::MAX);
-        let mut wake = routes.wake().min(alive_at).min(again);
+        let mut wake = routes.wake().min(alive_at).min(again).min(seal_at.unwrap_or(u64::MAX));
         for (n, service) in services.iter_mut().enumerate() {
             let (process, name) = (service.process, service.name);
             let Some(watch) = service.watch.as_mut().filter(|_| !service.given_up && process != 0) else { continue };
