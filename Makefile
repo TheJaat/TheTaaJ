@@ -2649,7 +2649,8 @@ endif
 # stalls, restarts, wrong data and leaks (tools/soak.py). faults64:
 # FAULTS_RUNS boots, each given a random fault at a random moment - a
 # service killed, a disk driver crashed, the power cut mid-write, memory
-# starved - and checked for recovery (tools/faults.py). linux-faults:
+# starved, a disk's write cache losing writes at the cut (K214,
+# tools/wcache.py) - and checked for recovery (tools/faults.py). linux-faults:
 # the same faults done to a Linux guest on this PC (tools/linux-faults.py;
 # LINUX_KERNEL, a bzImage, and BUSYBOX, a static busybox, must be given).
 # SOAK_LOCK: a lock each boot holds (the boot tests' /tmp/taaj-test64.lock

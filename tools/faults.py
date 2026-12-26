@@ -26,13 +26,25 @@ write, armed before the writes:
             then working again: every file must be acked in the end
   worn      the same of its writes alone (`disk fail N writes`): what is
             on the disk must still be read meanwhile
+  cache     the disk has a write cache (wcache.py, an NBD disk): it
+            answers writes before they are on the medium; the power cut
+            at a random moment of the writes loses a random part of what
+            was not flushed. Every acked file must still be there: TaajFS
+            acks only after its commit's flushes
+  lies      the same, and the cache also lies about its last two FLUSHes:
+            what it acked then is lost at the cut as unflushed writes are.
+            Acked files may be lost; what must hold is that nothing is
+            wrong silently - every acked file that reads is exactly as
+            written, a commit that did not land whole is passed over (its
+            record's checksums, version 22) or the damage reported by fsck
+            ("detected"), and the machine boots again
 
 With the disk gone, the machine must still take lines, start a program
 it carries itself, answer one that looks for a file (with an error), and
 tell the writer its files failed; then the power is cut, and the disk
 checked and booted again as after a power cut.
 
-A run recovered when, after its fault:
+A run recovered when, after its fault (`lies`: as said above):
 
   - the machine still answers: `echo alive-R` runs within 60 s (for the
     power cut: the disk boots again, to the shell, within 180 s)
@@ -53,8 +65,11 @@ import sys
 import time
 
 import taajmachine as tm
+import wcache
 
-KINDS = ["service", "disk", "power", "memory", "display", "gone", "fails", "worn"]
+KINDS = ["service", "disk", "power", "memory", "display", "gone", "fails", "worn", "cache", "lies"]
+# `lies`: how many of the last FLUSHes the cache answers before it is done.
+LIED_FLUSHES = 2
 # Not killed: the kernel's and init's own, and what this harness types
 # through (the keyboard's driver is - its restart is waited for).
 SPARED = {"init", "kernel", "shell", "idle", "power"}
@@ -94,6 +109,33 @@ def without_disk(m, run, result):
         result["problems"].append("without its disk: " + m.dead())
 
 
+def check_lied(tfstool, image, names):
+    """After a cache that lied (`lies`): no silent damage. Returns (what
+    is wrong, acked files lost, what fsck said, whether fsck found the
+    volume damaged). An acked file that is not there - or that reads as
+    an error - was lost to the lie, which no filesystem can help. One
+    that reads without an error and is not as written is the silent
+    damage this looks for: tfstool reads through the same `taajfs` code
+    as the file service, so a program would have been handed those
+    bytes, whatever fsck says. A volume fsck reports damaged (both slots'
+    trees hit) is damage noticed: said, not a failure."""
+    wrong = []
+    fsck = subprocess.run([tfstool, "fsck", image], capture_output=True)
+    said = fsck.stdout.decode(errors="replace")
+    slots = [l.strip() for l in said.splitlines() if "passed over" in l or "damaged" in l or "checksum" in l][:3]
+    lost = 0
+    for name in names:
+        got = subprocess.run([tfstool, "get", image, name], capture_output=True)
+        if got.returncode != 0:
+            lost += 1
+        elif got.stdout != tm.killcheck_contents(name):
+            wrong.append(f"{name}: acked, read back without an error, and not as written ({len(got.stdout)} bytes)")
+    if fsck.returncode != 0 and not slots:
+        tail = said.strip().splitlines()[-3:]
+        slots.append("fsck: " + " / ".join(tail))
+    return wrong, lost, slots, fsck.returncode != 0
+
+
 def one_run(a, run, base_disk):
     seed = a.seed + run
     rng = random.Random(seed)
@@ -102,7 +144,12 @@ def one_run(a, run, base_disk):
     log = f"{a.log}.{run}"
     # Sparse: the 64 MiB disk is mostly holes.
     subprocess.run(["cp", "--sparse=always", base_disk, disk], check=True)
-    m = tm.Machine(a.iso, disk, log, lock=a.lock)
+    cache = server = None
+    if kind in ("cache", "lies"):
+        # The disk behind a write cache that loses writes (wcache.py).
+        cache = wcache.Cache(disk, lies=LIED_FLUSHES if kind == "lies" else 0)
+        server = wcache.Server(cache, f"{log}.nbd")
+    m = tm.Machine(a.iso, disk, log, lock=a.lock, drive=server.drive() if server else None)
     result = {"run": run, "seed": seed, "kind": kind, "what": "", "answered": None, "problems": []}
     kset = "f" + "abcdefghij"[run % 10]
     # Long enough that a fault typed after a random number of acks (below
@@ -176,7 +223,7 @@ def one_run(a, run, base_disk):
             which = rng.choice(["terminal", "wm"])
             result["what"] = f"display crash {which} after {delay} acked"
             m.run(f"display crash {which}", 30)
-        elif kind in ("power", "gone"):
+        elif kind in ("power", "gone", "cache", "lies"):
             if kind == "gone":
                 result["what"] = f"disk gone after {delay} acked"
                 m.lose_disk()
@@ -186,7 +233,24 @@ def one_run(a, run, base_disk):
             text = m.text()
             m.cut_power()
             names = tm.acked(text)
-            result["problems"] += tm.check_image(a.tfstool, disk, names)
+            if cache:
+                # The cut, as the cache's: a random part of what it held
+                # reaches the image, the rest is lost.
+                server.stop()
+                if server.error:
+                    result["problems"].append(f"the cache's server failed: {server.error}")
+                kept, lost = cache.cut(rng)
+                cache.close()
+                cache = None
+                result["what"] = f"{kind}: cut after {delay} acked, {lost} of {kept + lost} cached writes lost"
+            if kind == "lies":
+                wrong, gone, said, damaged = check_lied(a.tfstool, disk, names)
+                result["problems"] += wrong
+                result["lost"] = gone
+                result["said"] = said
+                result["detected"] = damaged
+            else:
+                result["problems"] += tm.check_image(a.tfstool, disk, names)
             result["acked"] = len(names)
             # And it boots again: the volume as the cut left it.
             again = tm.Machine(a.iso, disk, log + ".again", lock=a.lock)
@@ -235,13 +299,23 @@ def one_run(a, run, base_disk):
         result["problems"].append(f"the harness could not do it: {error!r}")
     finally:
         m.stop()
+        if server:
+            server.stop()
+        if cache:
+            cache.close()
     return result
 
 
 def verdict(r):
     if r["problems"]:
         return "NOT RECOVERED: " + "; ".join(r["problems"])
-    return "missed" if r.get("missed") else "recovered"
+    if r.get("missed"):
+        return "missed"
+    if r.get("lost") or r.get("said"):
+        # `lies`: what the lie cost, and what TaajFS said of it.
+        how = "detected (fsck: the volume is damaged)" if r.get("detected") else "recovered"
+        return f"{how}, {r.get('lost', 0)} acked lost to the lie" + "".join(f"; {s}" for s in r.get("said", []))
+    return "recovered"
 
 
 def main():
@@ -265,7 +339,7 @@ def main():
         if not r["problems"]:
             for leftover in (f"{a.log}.{run}.disk", f"{a.log}.{run}", f"{a.log}.{run}.again",
                              f"{a.log}.{run}.stderr", f"{a.log}.{run}.again.stderr",
-                             f"{a.log}.{run}.qmp", f"{a.log}.{run}.monitor"):
+                             f"{a.log}.{run}.qmp", f"{a.log}.{run}.monitor", f"{a.log}.{run}.nbd"):
                 if os.path.exists(leftover):
                     os.remove(leftover)
         state = verdict(r)

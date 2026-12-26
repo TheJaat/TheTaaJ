@@ -72,8 +72,11 @@ class Stall(Exception):
 class Machine:
     """One boot. `disk`: the raw image attached as its virtio disk."""
 
-    def __init__(self, iso, disk, log, memory="512M", smp=2, accel=None, lock=None, extra=()):
+    def __init__(self, iso, disk, log, memory="512M", smp=2, accel=None, lock=None, extra=(), drive=None):
+        # `drive`: QEMU's -drive for the disk, if not the file `disk` itself
+        # (wcache.py's disk with a write cache, K214).
         self.iso, self.disk, self.log = iso, disk, log
+        self.drive = drive or f"file={disk},format=raw,if=none,cache=unsafe,id=disk0"
         self.memory, self.smp = memory, smp
         self.accel = accel or os.environ.get("TAAJ_ACCEL") or ("kvm" if os.access("/dev/kvm", os.R_OK | os.W_OK) else "tcg")
         self.lock_path, self.extra = lock, list(extra)
@@ -101,7 +104,7 @@ class Machine:
                 "-qmp", f"unix:{self.log}.qmp,server,nowait",
                 "-monitor", f"unix:{self.log}.monitor,server,nowait",
                 "-vga", "std", "-global", "VGA.xres=1024", "-global", "VGA.yres=768",
-                "-drive", f"file={self.disk},format=raw,if=none,cache=unsafe,id=disk0",
+                "-drive", self.drive,
                 "-device", "virtio-blk-pci,drive=disk0"] + self.extra
         self.qemu = subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=open(self.log + ".stderr", "wb"))
         self.started = time.monotonic()
