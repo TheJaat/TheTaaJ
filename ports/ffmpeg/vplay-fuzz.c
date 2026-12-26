@@ -164,6 +164,46 @@ static void aclock(struct bytes *b)
     }
 }
 
+/* The card's count with time only going forward, as vplay's main
+ * thread sees it (audio-rest-1's review): every piece announced then
+ * sent, readings of any value at moments between, the guess taking over
+ * at any point; while the count is the clock, successive reads never
+ * go back. */
+static void aclock_forward(struct bytes *b)
+{
+    struct vplay_aclock c;
+    double rate = (double)(take(b, 2) % 192000 + 1);
+    double base = (double)take(b, 2);
+    vplay_aclock_start(&c, rate, base, -1);
+    double now = 1000, last = -1e300;
+    int steps = (int)(take(b, 1) % 128);
+    for (int i = 0; i < steps; i++) {
+        int what = (int)take(b, 1);
+        if (what & 1 && !c.ended) { /* ended: all sent, no more sends */
+            double frames = (double)(take(b, 2) % 20000);
+            double wait = (double)take(b, 1) / 4;
+            vplay_aclock_sending(&c, frames);
+            vplay_aclock_sent(&c, frames, now, now + wait);
+            now += wait;
+        }
+        double step = (double)take(b, 1) / 8;
+        if (what & 2)
+            vplay_aclock_played(&c, (double)take(b, 3) - 1000, now + step * (double)(take(b, 1) % 2));
+        now += step;
+        if (what == 255)
+            c.ended = 1;
+        int was_position = c.by_position;
+        if (what == 254)
+            vplay_aclock_guess(&c, now);
+        double at = vplay_aclock_ms(&c, now);
+        if (!(at == at))
+            abort();
+        if (c.start_ms >= 0 && was_position && at < last - 1e-9)
+            abort(); /* the clock went back */
+        last = c.by_position ? at : -1e300;
+    }
+}
+
 static void times(struct bytes *b)
 {
     double position = (double)(int32_t)take(b, 4), delta = (double)(int32_t)take(b, 4), duration = (double)(int32_t)take(b, 4);
@@ -247,13 +287,14 @@ static void overlays(struct bytes *b)
 int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
 {
     struct bytes b = { data, size };
-    switch (take(&b, 1) % 7) {
+    switch (take(&b, 1) % 8) {
     case 0: draw(&b); break;
     case 1: place(&b); break;
     case 2: samples(&b); break;
     case 3: aclock(&b); break;
     case 4: times(&b); break;
     case 5: srt(&b); break;
+    case 7: aclock_forward(&b); break;
     default: overlays(&b); break;
     }
     return 0;

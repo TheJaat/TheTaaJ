@@ -223,6 +223,9 @@ struct Driver {
     echo: Option<hda::echo::EchoLink>,
     echo_made: u64,
     echo_sent: u64,
+    /// Frames of the last sound's batches still in flight at a START:
+    /// their answers are not the new sound's (audio-rest-1's review).
+    echo_stale: u64,
 }
 
 /// The speaker's frames as the echo canceller keeps them: stereo,
@@ -303,6 +306,7 @@ impl Driver {
         }
         self.end(audio::DEVICE);
         self.in_flight.clear();
+        self.echo_stale = 0;
     }
 
     /// Sends what is queued, a batch at a time, while the lead has room
@@ -391,7 +395,10 @@ impl Driver {
     /// The bus answered batch `seq` (and any before it).
     fn done(&mut self, seq: u32, failed: Option<u8>) {
         let Some(index) = self.in_flight.iter().position(|b| b.seq == seq) else { return };
-        self.echo_sent += self.in_flight.drain(..=index).map(|b| b.frames as u64).sum::<u64>();
+        let answered = self.in_flight.drain(..=index).map(|b| b.frames as u64).sum::<u64>();
+        let stale = answered.min(self.echo_stale);
+        self.echo_stale -= stale;
+        self.echo_sent += answered - stale;
         self.heard_at = taaj::ticks();
         if let Some(stream) = self.stream.as_mut() {
             if let Some(code) = failed {
@@ -518,6 +525,7 @@ impl Driver {
                 self.dither.reset();
                 self.echo_made = 0;
                 self.echo_sent = 0;
+                self.echo_stale = self.in_flight.iter().map(|b| b.frames as u64).sum();
                 if let (Some(link), Some(far)) = (self.echo.as_mut(), echo_format(&speaker)) {
                     link.playing(far);
                 }
@@ -931,7 +939,7 @@ fn main() -> i64 {
         println!("[usbaudio] usb is not there");
         return 2;
     }
-    let mut driver = Driver { link, buffer: None, speaker: None, dither: mix::Dither::new(), stream: None, in_flight: VecDeque::new(), seq: 0, page: 0, heard_at: 0, last: audio::Latency::default(), pace: Pace::new(48_000), feedback_said: false, microphone: None, recording: None, recorded_last: (0, 0), echo: None, echo_made: 0, echo_sent: 0 };
+    let mut driver = Driver { link, buffer: None, speaker: None, dither: mix::Dither::new(), stream: None, in_flight: VecDeque::new(), seq: 0, page: 0, heard_at: 0, last: audio::Latency::default(), pace: Pace::new(48_000), feedback_said: false, microphone: None, recording: None, recorded_last: (0, 0), echo: None, echo_made: 0, echo_sent: 0, echo_stale: 0 };
     let mut welcomed = false;
     let mut message = alloc::vec![0u8; abi::MESSAGE_MAX as usize];
     let mut handles = [0u64; abi::MESSAGE_HANDLES_MAX as usize];

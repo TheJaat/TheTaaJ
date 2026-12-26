@@ -589,10 +589,11 @@ impl Driver {
             }
             (ClassOf::Audio, Message::Iso { seq, slot, dci, at, frames, frame, packets }) => match self.queue_batch(seq, slot, dci, at, frames, frame, packets) {
                 Ok(()) => return, // answered when its last packet has gone
-                // The speaker was unplugged as the batch came, before
-                // usbaudio heard (audio-rest-1: audioswitch64-test, a
-                // loaded host): not a refusal - its Detached is on the
-                // way.
+                // A slot with no device in it now: the speaker unplugged
+                // as the batch came, before usbaudio heard
+                // (audio-rest-1: audioswitch64-test, a loaded host) - its
+                // Detached is on the way. (A slot never filled is empty
+                // too: either way nothing is queued, and the batch fails.)
                 Err(UNPLUGGED) => {
                     println!("[usb] usbaudio's batch for slot {slot}, unplugged: dropped");
                     (seq, Err(Failure::Code(0)))
@@ -688,8 +689,9 @@ impl Driver {
     }
 }
 
-/// A batch for a slot with no device in it now (`queue_batch`): the
-/// device was unplugged before its driver heard.
+/// A batch for a slot with no device in it now (`queue_batch`): most
+/// likely the device unplugged before its driver heard; dropped, not
+/// called a refusal.
 const UNPLUGGED: &str = "a device unplugged";
 
 /// A request a class driver had no business asking: said, and answered

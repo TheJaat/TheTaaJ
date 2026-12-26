@@ -353,6 +353,9 @@ static inline void vplay_interleave(enum vplay_sample kind, int planar, const ui
  * it as before. */
 #define VPLAY_POSITION_EVERY_MS 10.0
 #define VPLAY_RUN_ON_MS 50.0
+/* Errors in a row from POSITION before the guess takes over (one, as a
+ * card is switched or unplugged, is passed over): audio-rest-1's review. */
+#define VPLAY_POSITION_FAILURES 5
 
 struct vplay_aclock {
     double rate;     /* frames a second */
@@ -416,7 +419,11 @@ static inline void vplay_aclock_sending(struct vplay_aclock *c, double frames)
  * the card's start, read at monotonic `at` (the middle of the request).
  * Taken whole as the clock's fix. Not before the first send (the clock
  * has not started), and not once the sound has all been sent and the
- * count has reached its end (the clock runs on past it). */
+ * count has reached its end (the clock runs on past it). A reading
+ * behind what the clock already says at `at` (it ran on past a count
+ * that stalled) does not take the clock back: it holds still where it
+ * is until the count passes it (audio-rest-1's review). The first
+ * reading is taken whole: the guess before it is not the card's. */
 static inline void vplay_aclock_played(struct vplay_aclock *c, double played, double at)
 {
     if (c->start_ms < 0 || !(played >= 0) || !(at == at))
@@ -426,12 +433,36 @@ static inline void vplay_aclock_played(struct vplay_aclock *c, double played, do
     double most = c->sent + c->sending;
     if (played > most)
         played = most;
-    c->moving = c->by_position ? played > c->fix_pos : played > 0;
+    double was = c->by_position ? vplay_aclock_heard(c, at) : 0;
+    if (played < was) {
+        c->moving = 0;
+        played = was;
+    } else {
+        c->moving = c->by_position ? played > c->fix_pos : played > 0;
+    }
     c->by_position = 1;
     c->fix_ms = at;
     c->fix_pos = played;
     c->snap = 0;
     c->fixes++;
+}
+
+/* The card's count no longer answered (audio-rest-1's review): the
+ * guess takes over from where the clock is at monotonic `now` - its
+ * fixes from the sends again, the depth measured by the next send that
+ * waits if it was not (`vplay_aclock_sent` kept the origin of that
+ * measure while the count made the fixes). */
+static inline void vplay_aclock_guess(struct vplay_aclock *c, double now)
+{
+    if (!c->by_position)
+        return;
+    double heard = vplay_aclock_heard(c, now);
+    c->by_position = 0;
+    c->moving = 0;
+    c->sending = 0;
+    c->fix_ms = now;
+    c->fix_pos = heard;
+    c->snap = 0;
 }
 
 /* `frames` sent: the send began at `before` and returned at `after`

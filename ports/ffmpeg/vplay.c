@@ -157,6 +157,7 @@ struct sound {
     double kept_ms; /* put back by the last pause */
     /* The card's count (audio-rest-1, POSITION): the main thread's. */
     int no_position;  /* the service does not answer it: the guess */
+    int position_failures; /* errors in a row since its last answer */
     int said_clock;   /* the clock's line printed */
     double asked_ms;  /* monotonic ms POSITION was last asked */
 
@@ -364,8 +365,13 @@ static void sound_ask_position(struct sound *s, int now_too)
     double after = now_ms();
     pthread_mutex_lock(&s->lock);
     if (asked < 0) {
-        if (error != EAGAIN) {
+        /* Not answered by this service (ENOTSUP): the guess from now.
+         * Any other error (EIO as the card is switched or unplugged,
+         * ENOMEM) is passed over - the guess takes over only after
+         * VPLAY_POSITION_FAILURES of them in a row. */
+        if (error != EAGAIN && (error == ENOTSUP || ++s->position_failures >= VPLAY_POSITION_FAILURES)) {
             s->no_position = 1;
+            vplay_aclock_guess(&s->clock, after);
             printf("[vplay] %s: the card's count is not answered (%s): the clock reckoned from the sends\n", name,
                    strerror(error));
             if (!s->said_clock && s->depth >= 0) {
@@ -376,6 +382,7 @@ static void sound_ask_position(struct sound *s, int now_too)
             }
         }
     } else if (generation == s->generation && !s->held) {
+        s->position_failures = 0;
         vplay_aclock_played(&s->clock, (double)position.played, (before + after) / 2);
         double ahead = s->clock.sent - (double)position.played;
         if (!s->said_clock && s->clock.by_position && position.played > 0
