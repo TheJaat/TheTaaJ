@@ -23,6 +23,8 @@ pub struct Seen {
     pub when_asked: bool,
     /// Stopped on request (K144).
     pub stopped: bool,
+    /// A console session (`session`): the machine's shell.
+    pub session: bool,
     /// init gave up on it: it ended too often, or could not be started.
     pub given_up: bool,
     /// It has a process now (started, and not waiting to be started
@@ -43,13 +45,13 @@ pub fn running_all(services: impl IntoIterator<Item = Seen>) -> bool {
 }
 
 /// Whether a service's end since "up" counts against the start
-/// (`ends_since_up`): only a service init must run (`required`), and not
-/// a clean end (code 0) - a user typing `exit` in the machine's shell,
-/// which init starts again, is no failure. A crash, a kill by init's
-/// watchdog, a refusal (any code but 0) counts. `seen` as it was when it
-/// ended.
-pub fn end_counts(seen: Seen, code: i64) -> bool {
-    seen.required() && code != 0
+/// (`ends_since_up`): any end of a service init must run (`required`),
+/// whatever its code - a daemon ending with 0 and started again failed
+/// as much as one that crashed - but a console session's (`session`,
+/// the machine's shell): its user ends it, `exit 1` as much as `exit`.
+/// `seen` as it was when it ended.
+pub fn end_counts(seen: Seen) -> bool {
+    seen.required() && !seen.session
 }
 
 /// At the end of the grace: still `running_all`, and no service init
@@ -97,16 +99,14 @@ mod tests {
 
     #[test]
     fn only_a_required_service_failing_counts_as_an_end() {
-        // A required service crashing, killed, refused: counted.
-        assert!(end_counts(running(), 1));
-        assert!(end_counts(running(), -1001));
-        // A clean end (the shell's `exit`): not.
-        assert!(!end_counts(running(), 0));
-        // Services init need not run: never, whatever their code (sshd
-        // `start when-asked`, one stopped on request, not this machine's).
+        // A required service's end, whatever its code: counted.
+        assert!(end_counts(running()));
+        // The machine's shell (`session`): its user's, never counted.
+        assert!(!end_counts(Seen { session: true, ..running() }));
+        // Services init need not run: never (sshd `start when-asked`, one
+        // stopped on request, not this machine's).
         for not_required in [Seen { when_asked: true, ..running() }, Seen { stopped: true, ..running() }, Seen { absent: true, ..running() }] {
-            assert!(!end_counts(not_required, 1));
-            assert!(!end_counts(not_required, -1001));
+            assert!(!end_counts(not_required));
         }
     }
 }

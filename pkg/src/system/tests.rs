@@ -835,8 +835,19 @@ fn an_update_with_a_kernel_goes_back_only_through_its_kernel() {
     assert!(disk.files.contains_key(KEPT));
     assert!(kernel_marked(&mut disk).unwrap());
     assert!(disk.files.contains_key(KERNEL_GOOD));
-    assert_eq!(confirm(&mut disk).unwrap(), Some(plan));
+    assert_eq!(confirm(&mut disk).unwrap(), Some(plan.clone()));
     assert!(!disk.files.contains_key(KERNEL_GOOD));
+    // kernel.good missed at the start that came up: a later start of the
+    // kernel tried writes it (the re-review's finding), and confirm goes.
+    let (mut disk, installed) = disk_with_kernel();
+    let plan = kernel_plan(&disk, &installed, true);
+    update(&mut disk, &plan).unwrap();
+    assert!(matches!(at_boot(&mut disk, Some(b'b')).unwrap(), Boot::Trying { .. }));
+    came_up(&mut disk).unwrap();
+    assert!(confirm(&mut disk).is_err());
+    assert_eq!(at_boot(&mut disk, Some(b'b')).unwrap(), Boot::Settled);
+    assert!(disk.files.contains_key(KERNEL_GOOD));
+    assert_eq!(confirm(&mut disk).unwrap(), Some(plan));
     // Without a kernel, by hand as before.
     let (mut plain, installed) = disk_with_kernel();
     let plain_plan = plan_for(&plain, &installed, &offered()).unwrap();
@@ -995,7 +1006,9 @@ fn try_confirm(machine: &mut Machine) -> Result<(), String> {
 /// pkgboot again): `boot.good`, then the kernel's boot.state, then
 /// `kernel.good` once init says `kernels good` marked it.
 fn model_marks(machine: &mut Machine, booted: u8, goes: Goes) -> Result<(), String> {
-    came_up(&mut machine.disk)?;
+    // pkgboot marks, and waits for init's word, only at a start trying
+    // the update; at a later start the kernel's mark is at_boot's.
+    let trying = came_up(&mut machine.disk)?;
     stopped(machine)?;
     if goes == Goes::KernelGoodFails {
         return try_confirm(machine);
@@ -1008,8 +1021,10 @@ fn model_marks(machine: &mut Machine, booted: u8, goes: Goes) -> Result<(), Stri
         Start::Good { .. } => {}
         _ => return try_confirm(machine),
     }
-    kernel_marked(&mut machine.disk)?;
-    stopped(machine)?;
+    if trying {
+        kernel_marked(&mut machine.disk)?;
+        stopped(machine)?;
+    }
     try_confirm(machine)
 }
 
@@ -1062,6 +1077,12 @@ fn settle(machine: &mut Machine) -> K {
     let good = machine.slots[slot_index(machine.state.good)];
     assert_eq!(machine.state.trying, b'-', "still trying: {:?}", machine.state);
     assert_eq!(seen(&machine.disk) == Seen::New, good == K::New, "the good kernel {good:?} and the packages differ");
+    // Live (the re-review's finding): settled on the new pair, the update
+    // was confirmed - a cut between the kernel's boot.state and
+    // `kernel.good` is made good by a later start's at_boot.
+    if good == K::New {
+        assert!(!machine.disk.files.contains_key(KEPT), "settled on the new pair, never confirmed");
+    }
     assert_eq!(at_boot(&mut machine.disk, Some(machine.state.good)).unwrap(), Boot::Settled);
     good
 }
@@ -1209,6 +1230,9 @@ fn cut_kernel_only(plan: &Plan, disk: Memory, starts: &[Goes], uncut: K) -> (usi
         let good = machine.slots[slot_index(machine.state.good)];
         let package = if machine.disk.get(KERNEL_PATH) == Some("boot/kernel.elf 0.2.0") { K::New } else { K::Before };
         assert_eq!(good, package);
+        if good == K::New {
+            assert!(!machine.disk.files.contains_key(KEPT), "settled on the new kernel, never confirmed");
+        }
         good
     };
     let mut total = whole.clone();

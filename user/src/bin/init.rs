@@ -1345,6 +1345,7 @@ fn seen_of(service: &Service) -> servicefile::health::Seen {
     servicefile::health::Seen {
         absent: service.absent,
         when_asked: service.file.when_asked,
+        session: service.file.session,
         stopped: service.stopped,
         given_up: service.given_up,
         running: service.process != 0 && service.again_at.is_none(),
@@ -4597,11 +4598,11 @@ fn main() -> i64 {
             continue;
         }
         // An end since "up" (j102-pkg-1): the start is not healthy, and
-        // pkgboot's grace marks nothing. Only a service init must run,
-        // and not a clean end (a user's `exit` in the shell): sshd's
-        // ends (`start when-asked`), or one stopped on request, are not
-        // the start failing (health::end_counts).
-        if CAME_UP.load(core::sync::atomic::Ordering::Relaxed) && servicefile::health::end_counts(seen_of(service), code) {
+        // pkgboot's grace marks nothing. Any end of a service init must
+        // run, whatever its code, but the shell's (`session`: its user's
+        // `exit`): sshd's ends (`start when-asked`), or one stopped on
+        // request, are not the start failing (health::end_counts).
+        if CAME_UP.load(core::sync::atomic::Ordering::Relaxed) && servicefile::health::end_counts(seen_of(service)) {
             ENDS_SINCE_UP.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
         }
         // Too many restarts lately?

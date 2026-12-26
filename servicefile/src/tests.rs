@@ -159,6 +159,16 @@ fn a_service_may_wait_to_be_asked() {
     assert_eq!(service("x", "stop never\nstart when-asked").unwrap_err(), Error { line: 0, what: "stop never and start when-asked" });
 }
 
+/// `session` (j102-pkg-1): a console session, whose ends are its user's;
+/// nothing after the word.
+#[test]
+fn a_service_may_be_a_console_session() {
+    assert!(service("shell", "grant names send\nsession\n").unwrap().session);
+    assert!(!service("net", "grant names send\nuses nic\n").unwrap().session);
+    assert_eq!(service("x", "session yes").unwrap_err(), Error { line: 1, what: "session, alone" });
+    assert_eq!(service("x", "session\nsession extra").unwrap_err(), Error { line: 2, what: "session, alone" });
+}
+
 #[test]
 fn init_conf_says_the_order_and_its_own_names() {
     let read = init("start a\nstart b if usb\nstart c\nstart b\n# b once\nserves init requests send receive\n").unwrap();
@@ -235,6 +245,10 @@ fn the_files_init_is_built_with_are_right() {
             "{name} uses keyring.host: only sshd and the machine's shell may"
         );
         assert!(*name == "sshd" || !read.when_asked, "{name} is started only when asked: say why here first");
+        // `session` (j102-pkg-1): the machine's shell alone - a service
+        // marked so can end in an update's grace without the start
+        // failing, so none but a console session may say it.
+        assert_eq!(read.session, *name == "shell", "{name}: only the machine's shell is a console session");
         // keyring.bluetooth (bt-keyring-1): btd's alone - the bond table's
         // sealing key - and its receiving end keyd's alone. btd never has
         // keyring.admin, nor any other keyring channel.

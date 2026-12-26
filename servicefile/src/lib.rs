@@ -58,6 +58,10 @@
 //!   An administrator may keep one on at boot (`service enable NAME`,
 //!   sshd-boot-1): init lists it in `/etc/init/enabled` (`enabled`) and
 //!   starts it at each boot until `service disable NAME`.
+//! - `session`: a console session - the machine's shell, whose user
+//!   ends it (`exit`, any code) and init starts it again. Its ends do not
+//!   count against a start's grace (health::end_counts, j102-pkg-1): any
+//!   other required service's end does, whatever its code.
 //! - `weight N`: its group's weight (K100, k100-weight-1), 1 to 10000,
 //!   100 if not said - as Linux's `cpu.weight`. The services share the
 //!   services' group of processes in proportion to their weights: a
@@ -289,6 +293,9 @@ pub struct Service<'a> {
     pub stop_grace: u64,
     /// Started only when asked, never at boot (`start when-asked`).
     pub when_asked: bool,
+    /// A console session (`session`, j102-pkg-1): its user ends it, so
+    /// its ends are not a start failing.
+    pub session: bool,
     /// Its `config-window` lines (K14, device-config-1): windows on PCI
     /// functions' configuration space, sent on `config.windows`.
     pub config_windows: Vec<config::Window<'a>>,
@@ -435,6 +442,7 @@ pub fn service<'a>(name: &'a str, text: &'a str) -> Result<Service<'a>, Error> {
         stays: false,
         stop_grace: STOP_GRACE_DEFAULT,
         when_asked: false,
+        session: false,
         config_windows: Vec::new(),
         swap: true,
         weight: abi::sched::WEIGHT_DEFAULT,
@@ -540,6 +548,10 @@ pub fn service<'a>(name: &'a str, text: &'a str) -> Result<Service<'a>, Error> {
             "start" => match words[..] {
                 [_, "when-asked"] => service.when_asked = true,
                 _ => return Err(fail("start when-asked")),
+            },
+            "session" => match words[..] {
+                [_] => service.session = true,
+                _ => return Err(fail("session, alone")),
             },
             _ => return Err(fail("not a line a service file has")),
         }

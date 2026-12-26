@@ -916,6 +916,19 @@ pub fn at_boot<D: Disk + ?Sized>(disk: &mut D, booted: Option<u8>) -> Result<Boo
         }
     }
     if there(disk, CAME_UP)? {
+        // An update with a kernel, at a start of its kernel after one came
+        // up: that kernel is the good one now - the loader boots the slot
+        // tried again only once `kernels good` made it good (a try with
+        // starts left is taken once; then boot.state names it good, or the
+        // loader goes back). `kernel.good` written if the start that came
+        // up missed it (`kernels good` past pkgboot's wait, a cut between
+        // its boot.state and the RENAME, a shutdown not waiting longer):
+        // otherwise the update could never be confirmed, nor rolled back
+        // by hand (the re-review's finding).
+        if plan.kernel.is_some() && !there(disk, KERNEL_GOOD)? {
+            disk.write(KERNEL_GOOD_NEW, b"kernel good\n")?;
+            disk.rename(KERNEL_GOOD_NEW, KERNEL_GOOD)?;
+        }
         remove_if_there(disk, TRIED)?;
         return Ok(Boot::Settled);
     }
