@@ -97,6 +97,67 @@ pub fn through_zoom(x: i32, y: i32, part: (i32, i32, u32, u32), view: (i32, i32)
     (view.0.saturating_add(x.saturating_sub(part.0) / zoom), view.1.saturating_add(y.saturating_sub(part.1) / zoom))
 }
 
+/// The zoom's view held still for one touch (the re-review of
+/// small-display-1). The display's zoom follows the pointer, and a
+/// touch moves the pointer: mapped through a view that moved after each
+/// report, a tap's hover, press and release landed at three places (at
+/// 2x, 820, 1000 and 1140 for one finger at x 1000) - a click turned
+/// into a small drag. So the view's corner is taken once, when the
+/// touch's first report is mapped, and every report of the touch goes
+/// through it; the display draws the zoom from it too while it is held
+/// (`origin`). A pinch that changes the zoom takes it again for the
+/// new zoom (`map`, its zoom no longer the one held). Let go when the
+/// touch ends (`release`): the zoom then follows the pointer again.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Frozen {
+    /// The view's corner and the zoom it was taken at.
+    held: Option<(i32, i32, i32)>,
+}
+
+impl Frozen {
+    pub const fn new() -> Frozen {
+        Frozen { held: None }
+    }
+
+    /// The corner held for `zoom`, if any: where the display draws the
+    /// zoom from while a touch lasts.
+    pub fn origin(&self, zoom: i32) -> Option<(i32, i32)> {
+        match self.held {
+            Some((x, y, at)) if at == zoom => Some((x, y)),
+            _ => None,
+        }
+    }
+
+    /// A report at (`x`, `y`) on the touched monitor's `part`, mapped
+    /// through the view held - or, none held for this `zoom`, through
+    /// `fresh` (the view round the pointer now), which is then held.
+    /// Zoom 1: as it is, nothing held.
+    pub fn map(&mut self, x: i32, y: i32, part: (i32, i32, u32, u32), zoom: i32, fresh: (i32, i32)) -> (i32, i32) {
+        if zoom <= 1 {
+            return (x, y);
+        }
+        let origin = match self.origin(zoom) {
+            Some(origin) => origin,
+            None => {
+                self.held = Some((fresh.0, fresh.1, zoom));
+                fresh
+            }
+        };
+        through_zoom(x, y, part, origin, zoom)
+    }
+
+    /// Held from now for `zoom` at `fresh` (after a pinch changed the
+    /// zoom: the new view, round the pinch).
+    pub fn hold(&mut self, fresh: (i32, i32), zoom: i32) {
+        self.held = (zoom > 1).then_some((fresh.0, fresh.1, zoom));
+    }
+
+    /// The touch has ended.
+    pub fn release(&mut self) {
+        self.held = None;
+    }
+}
+
 /// The left and right buttons' bits, as in a pointer report.
 pub const LEFT: u8 = 1;
 pub const RIGHT: u8 = 2;
@@ -165,6 +226,14 @@ impl Default for Gestures {
 impl Gestures {
     pub fn new(thresholds: Thresholds) -> Gestures {
         Gestures { state: State::Idle, thresholds }
+    }
+
+    /// Whether a touch is under way: a finger down since the last frame
+    /// with none. The display takes the zoom's view afresh for a touch
+    /// that begins (`Frozen`), so that one whose end never came (its
+    /// driver gone) leaves nothing held for the next.
+    pub fn touching(&self) -> bool {
+        self.state != State::Idle
     }
 
     /// When `tick` has a long press to make, if a finger is waiting.

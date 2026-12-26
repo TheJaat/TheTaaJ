@@ -2,7 +2,7 @@
 //! sequences: each frame as a driver sends it, and the pointer reports
 //! that must come of it.
 
-use gui::gesture::{on_desktop, on_monitor, through_zoom, Finger, Gestures, Pointing, Thresholds, LEFT, RIGHT, THRESHOLDS};
+use gui::gesture::{on_desktop, on_monitor, through_zoom, Finger, Frozen, Gestures, Pointing, Thresholds, LEFT, RIGHT, THRESHOLDS};
 use gui::screen;
 
 /// A recording: frames at their times (ms), and the clock looked at
@@ -276,4 +276,116 @@ fn a_touch_while_zoomed_lands_on_what_is_shown_under_it() {
     for zoom in [1, 0, -2] {
         assert_eq!(through_zoom(1234, 567, part, (400, 300), zoom), (1234, 567));
     }
+}
+
+/// The display's loop for a touch while zoomed, as display.rs runs it:
+/// each report mapped through the held view (`Frozen`), or - `frozen`
+/// false, the first version - through the view round the pointer as it
+/// is, and the pointer then put at the mapped point. A 1280x720 monitor
+/// at zoom 2 shows a 640x360 piece centred on the pointer. Each report's
+/// desktop point and buttons; the touch ends with no fingers.
+fn zoomed_touch(frames: &[Step], frozen: bool) -> Vec<(i32, i32, u8)> {
+    const PART: (i32, i32, u32, u32) = (0, 0, 1280, 720);
+    let fresh = |pointer: (i32, i32)| ((pointer.0 - 320).clamp(0, 640), (pointer.1 - 180).clamp(0, 360));
+    let mut gestures = Gestures::default();
+    let mut view = Frozen::new();
+    let mut pointer = (640, 360);
+    let mut out = Vec::new();
+    for step in frames {
+        let mut reports = Vec::new();
+        let ended = match *step {
+            Frame(at, fingers) => {
+                if !gestures.touching() {
+                    view.release();
+                }
+                gestures.frame(at, fingers, &mut |p| reports.push(p));
+                fingers.is_empty()
+            }
+            Tick(at) => {
+                gestures.tick(at, &mut |p| reports.push(p));
+                false
+            }
+        };
+        for p in reports {
+            let (x, y) = if frozen { view.map(p.x, p.y, PART, 2, fresh(pointer)) } else { through_zoom(p.x, p.y, PART, fresh(pointer), 2) };
+            pointer = (x, y);
+            out.push((x, y, p.buttons));
+        }
+        if ended {
+            view.release();
+        }
+    }
+    out
+}
+
+/// The re-review's case: a tap off-centre at zoom 2 hovers, presses and
+/// lets go at one desktop point - what was shown under the finger
+/// (the view round (640, 360) is from (320, 180); x 1000 / 2 + 320).
+/// Mapped through a view that followed the pointer it was three points,
+/// a click turned into a drag.
+#[test]
+fn a_tap_while_zoomed_hovers_presses_and_lets_go_at_one_point() {
+    let tap = [Frame(0, &[(0, 1000, 200)][..]), Frame(30, &[]) ];
+    let held = zoomed_touch(&tap, true);
+    assert_eq!(held, [(820, 280, 0), (820, 280, LEFT), (820, 280, 0)]);
+    // The first version's: the press and the release elsewhere.
+    let moving = zoomed_touch(&tap, false);
+    assert_eq!(moving[0], (820, 280, 0));
+    assert_ne!(moving[1].0, 820);
+}
+
+/// A finger held still while zoomed does not creep: a long press's
+/// hover and right click at one point, frame after frame, and the next
+/// touch takes the view afresh round where the pointer is then.
+#[test]
+fn a_finger_held_while_zoomed_does_not_creep() {
+    let still = [(3u8, 1100, 600)];
+    let out = zoomed_touch(&[Frame(0, &still), Frame(100, &still), Frame(200, &still), Tick(700), Frame(800, &still), Frame(900, &[])], true);
+    let first = (out[0].0, out[0].1);
+    assert!(out.iter().all(|&(x, y, _)| (x, y) == first), "{out:?}");
+    assert!(out.iter().any(|&(_, _, b)| b == RIGHT));
+    // The pointer is now at (870, 480); a second tap's view is round it,
+    // from (550, 300): x 0 is 550.
+    let again = zoomed_touch(&[Frame(0, &still), Frame(100, &[]), Frame(200, &[(4, 0, 0)]), Frame(230, &[])], true);
+    assert_eq!(again[0], (870, 480, 0));
+    assert_eq!(again[again.len() - 1], (550, 300, 0));
+}
+
+/// A pinch that changes the zoom takes the view again for the new zoom
+/// (`Frozen::hold`); its old corner is no longer used, and zoom 1 maps
+/// nothing.
+#[test]
+fn a_held_view_is_for_its_zoom_only() {
+    let part = (0, 0, 1280, 720);
+    let mut view = Frozen::new();
+    assert_eq!(view.map(100, 100, part, 2, (320, 180)), (370, 230));
+    // The view round the pointer moved: the held one is used.
+    assert_eq!(view.map(100, 100, part, 2, (0, 0)), (370, 230));
+    assert_eq!(view.origin(2), Some((320, 180)));
+    // Zoom 3 now (a pinch): taken afresh, and held from then.
+    assert_eq!(view.origin(3), None);
+    view.hold((400, 200), 3);
+    assert_eq!(view.map(300, 90, part, 3, (0, 0)), (500, 230));
+    // Zoom 1: unchanged, and nothing held for it.
+    assert_eq!(view.map(300, 90, part, 1, (0, 0)), (300, 90));
+    view.hold((5, 5), 1);
+    assert_eq!(view.origin(1), None);
+    view.hold((400, 200), 3);
+    view.release();
+    assert_eq!(view.origin(3), None);
+}
+
+/// `touching`: from a frame with a finger to the frame with none - what
+/// the display takes the zoom's view afresh by.
+#[test]
+fn touching_is_from_the_first_finger_to_the_last_lift() {
+    let mut gestures = Gestures::default();
+    let mut ignore = |_: Pointing| {};
+    assert!(!gestures.touching());
+    gestures.frame(0, &[(0, 10, 10)], &mut ignore);
+    assert!(gestures.touching());
+    gestures.frame(10, &[(0, 10, 10), (1, 50, 10)], &mut ignore);
+    assert!(gestures.touching());
+    gestures.frame(20, &[], &mut ignore);
+    assert!(!gestures.touching());
 }

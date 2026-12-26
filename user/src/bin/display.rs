@@ -1435,6 +1435,8 @@ struct Server {
     /// (`touch_part`): what a gesture's report is mapped through the
     /// zoom from.
     touched: (i32, i32, u32, u32),
+    /// The zoom's view held still while a touch lasts (`gesture::Frozen`).
+    touch_view: gesture::Frozen,
     /// Sticky keys and slow keys (K127, access-keys-1), in front of the
     /// keyboard: both off unless turned on (`display sticky on`,
     /// `display slowkeys on`, a window's Setting, five Shift presses, the
@@ -3857,9 +3859,15 @@ impl Server {
         let (desk_width, desk_height) = self.screen.desktop();
         let zoom = self.zoom.max(1) as i32;
         let (width, height) = (m.desk_size().0 as i32 / zoom, m.desk_size().1 as i32 / zoom);
-        let (x, y) = self.pointer_at;
-        let left = (x - width / 2).clamp(0, (desk_width as i32 - width).max(0));
-        let top = (y - height / 2).clamp(0, (desk_height as i32 - height).max(0));
+        // Held still while a touch lasts (`touch_view`), else round the
+        // pointer.
+        let (left, top) = match self.touch_view.origin(zoom) {
+            Some(origin) => origin,
+            None => {
+                let (x, y) = self.pointer_at;
+                ((x - width / 2).clamp(0, (desk_width as i32 - width).max(0)), (y - height / 2).clamp(0, (desk_height as i32 - height).max(0)))
+            }
+        };
         Some(View { desk: Rect::new(left, top, width as u32, height as u32), screen: (m.x as i32, m.y as i32), scale: m.scale * self.zoom.max(1) })
     }
 
@@ -6998,6 +7006,7 @@ fn main() -> i64 {
         keyboard: Keyboard::new(),
         driver_keys: DriverKeys::new(),
         touched: (0, 0, 0, 0),
+        touch_view: gesture::Frozen::new(),
         access: Access::new(),
         mouse_keys: MouseKeys::new(),
         latches: [Latch::Off; input::access::LATCH_NAMES.len()],
@@ -7848,9 +7857,17 @@ impl Server {
             let (x, y) = gesture::on_monitor(contact.x, contact.y, part, ABSOLUTE_MAX);
             *finger = (contact.id, x, y);
         }
+        // A touch that begins takes the zoom's view afresh.
+        if !self.gestures.touching() {
+            self.touch_view.release();
+        }
         let mut reports = Reports::default();
         self.gestures.frame(now_ms(), &fingers[..touch.contacts().len()], &mut |p| reports.push(p));
         self.gestured(&reports, mouse, batch);
+        // The touch over: the zoom follows the pointer again.
+        if touch.contacts().is_empty() {
+            self.touch_view.release();
+        }
     }
 
     /// The touchscreen's monitor's part of the desktop (K232,
@@ -7952,8 +7969,11 @@ impl Server {
             // While zoomed, what the magnified monitor shows under the
             // finger (the review of small-display-1): the view round the
             // pointer, as it is when the report comes.
+            // Through the view held for the touch (`gesture::Frozen`):
+            // the pointer this moves must not move the view the next
+            // report is mapped through.
             let (x, y) = match self.zoom_view() {
-                Some(view) if self.zoom > 1 => gesture::through_zoom(p.x, p.y, self.touched, (view.desk.x, view.desk.y), self.zoom as i32),
+                Some(view) if self.zoom > 1 => self.touch_view.map(p.x, p.y, self.touched, self.zoom as i32, (view.desk.x, view.desk.y)),
                 _ => (p.x, p.y),
             };
             mouse.place(x, y, p.buttons, width, height);
@@ -7963,7 +7983,13 @@ impl Server {
             if p.zoom != 0 {
                 let zoom = (self.zoom as i32).saturating_add(i32::from(p.zoom)).clamp(1, 3) as u32;
                 if zoom != self.zoom {
+                    // Let go first: the new zoom's view is taken round the
+                    // pinch, then held for the rest of the touch.
+                    self.touch_view.release();
                     self.set_zoom(zoom, mouse);
+                    if let Some(view) = self.zoom_view() {
+                        self.touch_view.hold((view.desk.x, view.desk.y), self.zoom as i32);
+                    }
                 }
             }
         }
