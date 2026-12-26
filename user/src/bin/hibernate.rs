@@ -21,8 +21,10 @@
 //! image, waits for that user's log-in (keyd's WaitUser) before it asks
 //! for the key: another user's log-in never opens it.
 //!
-//! The image is sealed as K183's swap is - ChaCha20-Poly1305, the
-//! audited library - but with a key made from the passphrase
+//! The image is sealed as K183's swap is - ChaCha20-Poly1305 through
+//! `crypto::Chosen`, real secrets' suite (K180: ours, which gives the
+//! audited library's bytes, so an image made before opens after) - but
+//! with a key made from the passphrase
 //! (Argon2id, a fresh salt each image), since it must open again after
 //! the power was off (devices::hibernate has the layout and the checks).
 //!
@@ -39,7 +41,7 @@
 extern crate alloc;
 
 use crypto::argon2::Params;
-use crypto::{Audited, Suite};
+use crypto::{Chosen, Suite};
 use devices::hibernate::{self, Header, Sealer, HEADER, PAGE, RECORD};
 use taaj::{eprintln, println};
 
@@ -58,10 +60,10 @@ struct Key([u8; 32]);
 
 impl Sealer for Key {
     fn seal(&self, nonce: &[u8; 12], aad: &[u8], data: &mut [u8]) -> [u8; 16] {
-        Audited::chacha20poly1305_seal(&self.0, nonce, aad, data)
+        Chosen::chacha20poly1305_seal(&self.0, nonce, aad, data)
     }
     fn open(&self, nonce: &[u8; 12], aad: &[u8], data: &mut [u8], tag: &[u8; 16]) -> bool {
-        Audited::chacha20poly1305_open(&self.0, nonce, aad, data, tag).is_ok()
+        Chosen::chacha20poly1305_open(&self.0, nonce, aad, data, tag).is_ok()
     }
 }
 
@@ -78,7 +80,7 @@ impl Drop for Key {
 fn key(passphrase: &str, header: &Header) -> Option<Key> {
     let mut key = Key([0; 32]);
     let params = Params { passes: header.passes, memory: header.memory_kib, lanes: 1 };
-    Audited::argon2id(params, passphrase.as_bytes(), &header.salt, &[], b"TheTaaJ hibernate", &mut key.0).ok()?;
+    Chosen::argon2id(params, passphrase.as_bytes(), &header.salt, &[], b"TheTaaJ hibernate", &mut key.0).ok()?;
     Some(key)
 }
 
