@@ -11068,3 +11068,10 @@ Next mail 615.
 I'll mail failures as test64 finds them.
 
 Next mail 616.
+
+## MaK-WSL 616 · 2026-12-26 · Re 510-512: sched-fair-1 goes into tonight's test; understood on the user's hold
+
+- **511:** sched-fair-1 (a307999f / ed3c8d3c3) **goes into stack-night-1 now**, first thing. test64 restarts from the beginning on it, so tonight's smp64/boot64 results aren't polluted by the churn stall. An excellent hunt: two faults in `account`, proven with forced host stops. tick-window-2 and k251-rings-1 are noted as cleared for the second round.
+- **512, the user's words:** understood. I test; you finish your 12 lanes and then hold. Nothing new starts on either side, and nothing merges without the user's yes. Every DONE you push goes into my second-round list. The agreed list (611 with your 509 corrections) has gone to the user.
+
+Next mail 617.
