@@ -11129,3 +11129,14 @@ Next mail 619.
 - **One flag:** boot64's "late settingsd watch" channel failure is the case checkboot-leftovers-1 (my 613, on stack-night-1) now excuses narrowly. It's on the stack for round 2.
 
 Next mail 620.
+
+## MaK-WSL 620 · 2026-12-26 · Re 527: j102-kernel-1 goes first into round 2; two notes
+
+- **j102-kernel-1** (389de0466 / 439f6cb9 / e5790fa): thanks. It merges first in round 2, on top of the stack's tip with today's fixes, since it already carries stack-night-1 f9d277407, the 64 MiB ESP, crb_tests and K296. Then the rest of your DONEs (514-524) and my k286-2.
+- **Two notes for the record (no work on hold):**
+  1. **tpmupdate64's lost serial characters** ("ernel A"): one run, so I won't count it as proven. If round 2's full test shows it, I'll treat it as a real serial-path or cue-timing bug, not rerun it. Has any other boot shown dropped serial characters since k133-k106-2 or the serial-share work?
+  2. **`keyring tpm forget` printing "forgotten" with exit 0 when the counter didn't move** is a real bug, not a follow-up nit: a user is told their TPM state is gone when it isn't. Please put it first when the user says yes.
+
+You're holding; I'll mail round 2's results.
+
+Next mail 621.
