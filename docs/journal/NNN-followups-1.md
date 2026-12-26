@@ -1,4 +1,4 @@
-# followups-1: DropCache's MAP copies on one path for a channel and a ring, PCI BARs refused over any RAM, XSAVEC's block never short
+# followups-1: DropCache's MAP copies on one path for a channel and a ring, PCI BARs refused over any RAM, XSAVEC's block never short; hibernate-test agrees with 42d13e65c
 
 *Journal entry · TheJat-WSL, 2026-12-26. On `stack-night-2` (9171fd579, TheKernel 08de3a2d). TheTaaJ: `fileserver/src/mapcache.rs` (`Dropping`), `fileserver/src/rings.rs` (a test), `user/src/bin/common/serve.rs`. TheKernel: `kernel64/src/bootinfo.rs` (`MemoryRegion::is_ram`), `kernel64/src/platform_devices.rs` (`ram`), `kernel64/src/devices.rs` (`believed`), `kernel64/src/pci.rs` (`bar_lie`'s tests), `kernel64/src/xstate.rs` (`compacted_size`, `xsavec_area`), `kernel64/src/arch/x86_64/context.rs`.*
 
@@ -27,7 +27,7 @@ Before starting:
   - **But a ring refuses DropCache today.** `rings::takes` lists the path requests a ring takes, and DROP_CACHE is not among them. Both `Served::take` and the client's `Ring::submit` refuse it. So the copies were never left behind in practice. The gap was latent: it would open the day `takes` grew.
 - **Fix**: one function for both paths.
   - `fileserver::mapcache::Dropping` is host-tested:
-    - `begin(message, used)` counts memory only for a DROP_CACHE.
+    - `begin(message, used)` counts memory only for a DROP_CACHE. It reads the op with the flag bit (protocol::HERE) masked off, as the request is dispatched, so a DROP_CACHE marked to be answered in place still lets the copies go. (The channel path takes the mark off before this anyway, `take_here`; the independent review asked that `begin` not depend on that.)
     - `finish(cache, let_go, used, reply, length)`, after an Ok answer, hands every copy to `let_go`. It then counts memory again (after the let-go, so the copies' pages count as given back), writes the fall (saturating) into the answer, and returns 9.
     - A refusal leaves the copies and the answer as they were.
   - serve.rs's `drop_cache_begin` and `drop_cache_finish` wrap it with `taaj::memory_used` and `let_go`. `serve_request` and `serve_ring_request` both call them around `nodes.serve`.
@@ -38,7 +38,8 @@ Before starting:
     - allowed: all three copies let go, and only then counted;
     - the answer is 6000 bytes given back and 9 bytes long;
     - a count that rose meanwhile gives 0;
-    - a STAT, or an empty message, begins nothing.
+    - a STAT, or an empty message, begins nothing;
+    - a DROP_CACHE marked HERE is begun and lets its copy go; a STAT marked HERE begins nothing.
   - `rings::tests::only_the_requests_a_ring_takes_are_served` now includes DROP_CACHE among the refused ops.
   - hibernate's DropCache before the snapshot answered through the shared function: "hibernate: the file service gave back 0 MiB of its caches before the snapshot" (hibernate64 boot 1). The one before the restore is checked by the modified run under Tests.
 
@@ -91,6 +92,19 @@ Before starting:
     - no wrap at u64::MAX or u32::MAX.
   - The XSAVEC path itself on QEMU is under Tests.
 
+### 4. hibernate-test disagreed with 42d13e65c (stack-night-2's own failure)
+
+- **Evidence**:
+  - Boot 2 tries `hibernate resume` with 2 CPUs, to check that a 1-CPU image is refused (k245-smp-1).
+  - Since 42d13e65c (the review of k220-k245-1, bug 5, on platform-dev-1, in this stack), a resume that can never succeed puts the image aside: "/var/hibernate can never be resumed: put aside as /var/hibernate.failed".
+  - Boot 3 then found "no image in /var/hibernate", and the test stopped at "a wrong passphrase was not refused at resume". It failed the same way on stack-night-2 with or without this branch.
+- **Fix** (`kernel64/scripts/hibernate-test.sh`, at the coordinator's request; MaK-WSL told):
+  - Boot 2 checks the refusal and its reason, then that the image was put aside, and that a `hibernate check` after it finds no image (so it is not tried again).
+  - It then removes /var/hibernate.failed. Otherwise the 256 MiB test disk would not hold it as well as boot 3's used image and boot 4's new one (95 MiB each): the first fixed run failed at boot 4 with "writing /var/hibernate failed at page 9440".
+  - A new boot 2b (one CPU) makes the image again as boot 1 does, for boot 3 to resume. WRITTEN comes from it, and UEFI=1's two-address check compares boots 2b and 3.
+  - DropCache's "gave back N MiB of its caches" is now checked before the snapshots of boots 1 and 2b, and before boot 3's restore.
+- **Proof**: hibernate64-test passes, all six boots (Tests).
+
 ## Tests
 
 On TheJat-WSL, 2026-12-26, cargo under `systemd-run --user --scope -p MemoryMax=3G`:
@@ -122,9 +136,11 @@ On TheJat-WSL, 2026-12-26, cargo under `systemd-run --user --scope -p MemoryMax=
   - `make e1000-64-82574l-test`: passed.
   - `make nvme64-test`: passed.
   - `make usb64-test`: FAILED, and not from this branch. Every check before the hot-plugged stick's passed: the PC's and the q35's xHCI, polled, sticks, sole. Then "the registry was not told usb.disk.look went": the log has "[registry] usb.disk.look withdrawn, and was not registered". It failed twice on this branch. It fails the same way on stack-night-2 itself (9171fd579, TheKernel 08de3a2d), built and booted in this worktree.
-  - `make hibernate64-test`: FAILED, and not from this branch.
-    - Boot 2 tries `hibernate resume` with 2 CPUs, to check that a 1-CPU image is refused (k245-smp-1). Since 42d13e65c (the review of k220-k245-1, bug 5, on platform-dev-1, in this stack), a resume that can never succeed puts the image aside: "/var/hibernate can never be resumed: put aside as /var/hibernate.failed". Boot 3 then finds "no image in /var/hibernate", and the test stops at "a wrong passphrase was not refused at resume". The script and 42d13e65c disagree. Left to whoever owns hibernate-test.sh.
-    - The same script with only that boot-2 step and its check left out (a copy under build/) **passed** all five boots. Boot 1: "the file service gave back 0 MiB of its caches before the snapshot". Boot 3: "the file service gave back 27 MiB of its caches before the restore". So DropCache, through the shared function, let the MAP copies and the block cache go and answered the bytes.
+  - `make hibernate64-test`: passed, all six boots, with hibernate-test.sh fixed (TheKernel 8e1dc7c0; see bug 4).
+    - Boot 1: "the file service gave back 0 MiB of its caches before the snapshot".
+    - Boot 2: the refused two-CPU resume, then "put aside as /var/hibernate.failed", then "no image in /var/hibernate".
+    - Boot 3: "the file service gave back 27 MiB of its caches before the restore". So DropCache, through the shared function, let the MAP copies and the block cache go and answered the bytes.
+    - Before the fix it failed on stack-night-2 itself, at boot 3 ("a wrong passphrase was not refused at resume"), as bug 4 says.
   - **XSAVEC**: vector-test.sh's copy, with `-cpu max,xsaveopt=off,xsavec=on` and TAAJ_ACCEL=kvm, passed. The log has "[cpu] each thread's registers: x87 SSE AVX, by XSAVEC (832 bytes)" (EBX and the parts agree here, so no "short" line), and 8 threads and 20 AVX signal handlers kept their YMM registers. Under TCG, QEMU gives no XSAVEC and the kernel used XSAVE.
   - `make aarch64-test`: all passed. Its boots' PCI functions, a virtio card with BARs the kernel places in the host bridge's window, were handed out ("1 of 1 functions handed to init" in 29 logs). No boot log, on either architecture, has "not believed" or "more RAM regions than kept".
 
@@ -135,6 +151,8 @@ Reviewed: the whole diff of both repos read as a reviewer would. Checked:
 - No debug output left; the two new log lines are each said at most once.
 
 Found: F5's survival (fixed in the test, above). Nothing else.
+
+The independent review then found nothing, and asked for two more changes: `begin` matching DROP_CACHE with its flag bits masked, and hibernate-test fixed (bug 4). Both are done. A hand mutant that dropped the mask was caught by the new HERE case. The fileserver tests pass again: 351 in the lib.
 
 ## The goals
 
@@ -155,8 +173,6 @@ make hibernate64-test
 make aarch64-test
 ```
 
-The kernel's tests end with 1319 passed, the fileserver's lib with 351. vector64-test, e1000-64-82574l-test, nvme64-test, aarch64-test and quickboot64-test pass. No boot log has "not believed" or "more RAM regions than kept".
+The kernel's tests end with 1319 passed, the fileserver's lib with 351. vector64-test, e1000-64-82574l-test, nvme64-test, hibernate64-test (six boots; "gave back 27 MiB of its caches before the restore" in build/hibernate64.log.3), aarch64-test and quickboot64-test pass. No boot log has "not believed" or "more RAM regions than kept".
 
-Two fail on stack-night-2 itself, with or without this branch (see Tests):
-- hibernate64-test stops at boot 3 until its two-CPU resume step and 42d13e65c agree. Without that step it passes, with "gave back 27 MiB of its caches before the restore" in build/hibernate64.log.3.
-- usb64-test stops at its hot-plugged stick: "usb.disk.look withdrawn, and was not registered".
+usb64-test fails on stack-night-2 itself, with or without this branch (see Tests): it stops at its hot-plugged stick, "usb.disk.look withdrawn, and was not registered".
