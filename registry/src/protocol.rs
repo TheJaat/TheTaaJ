@@ -102,6 +102,27 @@ pub fn well_carried(name: &str) -> bool {
     !name.starts_with(CARRIED_PREFIX) || carried(name).is_some()
 }
 
+/// imaged's channel for unsigned code (k261-macros-2): the one service
+/// the registry knows by name. A name meaning it is `build-code` or
+/// `carried.build-code`, and those names mean nothing else (k261-cargo-2,
+/// second review): libc's posix_spawn withholds it by its name, so it
+/// may never go by another.
+pub const CODE_NAME: &str = "build-code";
+
+/// Whether `name` is one libc's posix_spawn never hands down as it is:
+/// build-code, or a carried name. LIST lists these whether or not a
+/// service is registered under them - libc decides by what is held.
+pub fn withheld(name: &str) -> bool {
+    name == CODE_NAME || name.starts_with(CARRIED_PREFIX)
+}
+
+/// Whether `name` may mean the service `service` as far as build-code
+/// goes: a name for build-code is a withheld one (`build-code`,
+/// `carried.build-code`), and `build-code` means build-code.
+pub fn code_named(name: &str, service: &str) -> bool {
+    (service == CODE_NAME) == (name == CODE_NAME || carried(name) == Some(CODE_NAME))
+}
+
 /// LIST's reply, written into `out` (its first byte the status): OK and
 /// the names, or NOT_FOUND alone if they do not fit (k261-cargo-2: never
 /// an empty OK - libc's posix_spawn takes the list for every name the

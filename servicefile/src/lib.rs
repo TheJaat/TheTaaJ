@@ -672,5 +672,25 @@ pub fn carries_build_code(text: &str) -> bool {
     manifest(text).is_ok_and(|uses| uses.contains(&(CARRIED_BUILD_CODE, CARRIED_BUILD_CODE)))
 }
 
+/// A manifest's names as the shell gives them (k261-cargo-2, second
+/// review): build-code only if a trusted key signed the program
+/// (`signed` - not a disk with no key, where nothing is checked) and its
+/// image is dynamic (`dynamic`: a static rustc loads no proc-macro, and
+/// the libc.a it was linked with may predate the rule that withholds
+/// build-code from what it starts); `carried.build-code` only if signed.
+/// Every other name as it is. A developer who wants rustc's proc-macros
+/// on their own disk trusts a key of their own (packages/trusted) and
+/// signs /bin/rustc and /bin/cargo with it (`pkgtool sign-bin`).
+pub fn code_checked<'a>(names: Vec<(&'a str, &'a str)>, signed: bool, dynamic: bool) -> Vec<(&'a str, &'a str)> {
+    names
+        .into_iter()
+        .filter(|&(given, _)| match given {
+            BUILD_CODE_NAME => signed && dynamic,
+            CARRIED_BUILD_CODE => signed,
+            _ => true,
+        })
+        .collect()
+}
+
 /// The name a heap that may be swapped is given (swap-default-1).
 pub const SWAP_NAME: (&str, &str) = ("swap", "swap");

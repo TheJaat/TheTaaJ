@@ -602,3 +602,21 @@ fn init_conf_keeps_its_order_promises() {
         assert!(at(kept) < at("shell"), "{kept} before the shell, and stopped after it");
     }
 }
+
+/// k261-cargo-2, second review: build-code only to a program a trusted
+/// key signed and that is dynamic (a static rustc loads no proc-macro,
+/// and its libc.a may predate the rule that withholds build-code from
+/// its children); the carried name only to a program a key signed. A
+/// disk with no trusted key gives neither.
+#[test]
+fn build_code_needs_a_signature_and_a_dynamic_image() {
+    let rustc = manifest("uses files\nuses init\nuses build-code\n").unwrap();
+    let cargo = manifest("uses files\nuses init\ncarries build-code\n").unwrap();
+    assert_eq!(code_checked(rustc.clone(), true, true), rustc);
+    assert_eq!(code_checked(rustc.clone(), true, false), vec![("files", "files"), ("init", "init")], "a static rustc");
+    assert_eq!(code_checked(rustc.clone(), false, true), vec![("files", "files"), ("init", "init")], "no trusted key");
+    assert_eq!(code_checked(cargo.clone(), true, false), cargo, "a static carrier carries");
+    assert_eq!(code_checked(cargo.clone(), false, false), vec![("files", "files"), ("init", "init")], "no trusted key: nothing carried");
+    let plain = manifest("uses files\nuses tmp\n").unwrap();
+    assert_eq!(code_checked(plain.clone(), false, false), plain, "other names as they are");
+}

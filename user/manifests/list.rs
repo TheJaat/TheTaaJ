@@ -30,7 +30,6 @@ const MANIFESTS: &[(&str, &str)] = &[
     ("clang", include_str!("clang.manifest")),
     ("clock", include_str!("clock.manifest")),
     ("cnet", include_str!("cnet.manifest")),
-    ("codeload", include_str!("codeload.manifest")),
     ("counter", include_str!("counter.manifest")),
     ("cp", include_str!("cp.manifest")),
     ("cpus", include_str!("cpus.manifest")),

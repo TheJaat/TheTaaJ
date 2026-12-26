@@ -261,6 +261,13 @@ pub const CARRIED_PREFIX: &str = "carried.";
 /// the system's rustc alone - a project naming a "rustc" of its own
 /// (RUSTC, `build.rustc`, a wrapper) gets nothing, nor does /bin/rustc
 /// if it is not the signed one.
+///
+/// Each program here must be one /bin/signed lists by its hash: a path
+/// `bin/NAME`. `taaj::signed::Trust::check` answers Signed for any
+/// `system/...` path without hashing it (a package's own files, checked
+/// when the package was installed), so a CARRIED_TO program in /system
+/// would be handed build-code on its path alone
+/// (`carried_to_programs_are_hashed`, k261-cargo-2's second review).
 pub const CARRIED_TO: &[(&str, &str)] = &[(CODE_NAME, "bin/rustc")];
 
 /// Whether `name` is a carried name.
@@ -879,6 +886,17 @@ mod tests {
         assert_eq!(handed_on("carried.carried.build-code", rustc, true), None);
         assert!(is_carried("carried.build-code") && !is_carried("build-code"));
         assert_eq!(CARRIED_PREFIX, "carried.", "the registry's and servicefile's");
+    }
+
+    /// k261-cargo-2, second review: every program a carried name goes
+    /// to is one /bin/signed hashes - in /bin, no deeper - never in
+    /// /system, which Trust::check takes as signed by its path.
+    #[test]
+    fn carried_to_programs_are_hashed() {
+        for &(_, to) in CARRIED_TO {
+            let name = to.strip_prefix("bin/").unwrap_or_else(|| panic!("{to}: not in /bin"));
+            assert!(!name.is_empty() && !name.contains('/'), "{to}: one name in /bin");
+        }
     }
 
     /// k261-cargo-2: build-code itself is never handed down - not by

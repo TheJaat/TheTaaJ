@@ -104,8 +104,8 @@ fn what_must_not_swap_says_so() {
 
 /// Who may load unsigned code (k261-macros-2, the user's option A for
 /// Rust proc-macros): the programs whose manifest says `uses build-code`
-/// - rustc, which loads the proc-macros cargo has just built, and
-/// codeload, imaged64-test's check of it - those that carry it to hand on
+/// - rustc, which loads the proc-macros cargo has just built - those
+/// that carry it to hand on
 /// (cargo; k261-cargo-1 - imaged64-test's carrier runs as /bin/cargo,
 /// k261-cargo-2, so no test program's manifest carries it) - and no
 /// service: imaged serves it, and the shell alone holds it, and its
@@ -115,7 +115,7 @@ fn what_must_not_swap_says_so() {
 fn who_may_load_unsigned_code_says_so() {
     let mut code: Vec<&str> = manifests::FILES.iter().filter(|(_, text)| servicefile::uses_build_code(text)).map(|(name, _)| *name).collect();
     code.sort_unstable();
-    assert_eq!(code, ["codeload", "rustc"], "the manifests that say `uses build-code`");
+    assert_eq!(code, ["rustc"], "the manifests that say `uses build-code` (k261-cargo-2, second review: codeload's is gone - no test program's manifest in every shell holds it)");
     // Carried (k261-cargo-1, the user's choice): cargo alone, which hands
     // it to the signed rustc alone.
     let carried: Vec<&str> = manifests::FILES.iter().filter(|(_, text)| servicefile::carries_build_code(text)).map(|(name, _)| *name).collect();

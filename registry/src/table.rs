@@ -8,7 +8,7 @@
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use crate::protocol::{carried, valid_name, well_carried, CARRIED_PREFIX, GIVEN_MAX, GIVE_NAME};
+use crate::protocol::{carried, code_named, valid_name, well_carried, withheld, CARRIED_PREFIX, GIVEN_MAX, GIVE_NAME};
 
 /// Most services registered at once. (It was 32: the keyring's two
 /// names, K182, made 34 with init's, and the last two registered -
@@ -217,6 +217,10 @@ impl<H> Table<H> {
                 return None;
             }
             let (_, service) = from.names.iter().find(|(name, _)| name == old)?;
+            // build-code by no other name (k261-cargo-2, second review).
+            if !code_named(new, service) {
+                return None;
+            }
             meant.push((String::from(new), service.clone()));
         }
         Some(meant)
@@ -238,8 +242,8 @@ impl<H> Table<H> {
             && self.namespaces.len() < NAMESPACES_MAX
             && self.given.len() + given.len() <= GIVEN_TOTAL_MAX;
         // No handle given under a carried name (k261-cargo-2): only init
-        // makes those.
-        let valid = valid_name(label) && given.iter().all(|(name, _, _)| valid_name(name) && *name != GIVE_NAME && !name.starts_with(CARRIED_PREFIX)) && distinct;
+        // makes those; nor as build-code, which is imaged's alone.
+        let valid = valid_name(label) && given.iter().all(|(name, _, _)| valid_name(name) && *name != GIVE_NAME && !withheld(name)) && distinct;
         let narrowed = if allowed && fits && valid { self.narrowed(index, names) } else { None };
         let Some(mut meant) = narrowed else {
             return Err((channel, given.into_iter().map(|(_, handle, _)| handle).collect()));
@@ -341,7 +345,7 @@ impl<H> Table<H> {
             && odd.is_empty()
             && pairs.len() <= NAMES_MAX
             && given.len() <= GIVEN_MAX
-            && pairs.iter().all(|&[name, service]| valid_name(name) && well_carried(name) && name != GIVE_NAME && (valid_name(service) || kth(service).is_some()));
+            && pairs.iter().all(|&[name, service]| valid_name(name) && well_carried(name) && code_named(name, service) && name != GIVE_NAME && (valid_name(service) || kth(service).is_some()));
         if !valid || self.namespaces.len() == NAMESPACES_MAX || self.given.len() + given.len() > GIVEN_TOTAL_MAX {
             return refuse(channel, given);
         }
@@ -379,12 +383,15 @@ impl<H> Table<H> {
     }
 
     /// The names a lookup from the namespace at `index` would find, in
-    /// the namespace's order.
+    /// the namespace's order - and every withheld name it holds
+    /// (`protocol::withheld`), registered or not (k261-cargo-2, second
+    /// review): libc's posix_spawn decides what to hand down by this
+    /// list, and must see build-code held while imaged restarts.
     pub fn list(&self, index: usize) -> Vec<&str> {
         let names = self.namespaces.get(index).map_or(&[][..], |namespace| &namespace.names[..]);
         names
             .iter()
-            .filter(|(_, meant)| self.service(meant).is_some())
+            .filter(|(name, meant)| self.service(meant).is_some() || withheld(name))
             .map(|(name, _)| name.as_str())
             .collect()
     }
@@ -574,6 +581,43 @@ mod tests {
         assert_eq!(crate::protocol::carried("carried."), None);
         assert_eq!(crate::protocol::carried("carried.carried.x"), None);
         assert_eq!(crate::protocol::carried("build-code"), None);
+    }
+
+    /// k261-cargo-2, second review: build-code held but not registered
+    /// (imaged not started yet, or restarting) is still listed - libc's
+    /// posix_spawn decides by what LIST says is held, and a hidden
+    /// build-code would let it hand the whole namespace down.
+    #[test]
+    fn a_withheld_name_is_listed_registered_or_not() {
+        let mut table = filled();
+        table.add_namespace("rustc", &["files", "build-code"], 102).unwrap();
+        table.add_namespace("cargo", &["files", "carried.build-code", "nic"], 103).unwrap();
+        assert_eq!(table.list(2), ["files", "build-code"], "build-code held, nothing registered under it");
+        assert_eq!(table.list(3), ["files", "carried.build-code"], "the carried name too; nic, not registered, is not");
+        assert_eq!(table.lookup(2, "build-code"), Err(Miss::NotRegistered));
+    }
+
+    /// k261-cargo-2, second review: build-code goes by no other name - a
+    /// name meaning it is `build-code` or `carried.build-code`, and those
+    /// names mean nothing else - so libc's check of the name cannot be
+    /// passed by renaming it (`foo` meaning build-code).
+    #[test]
+    fn build_code_is_never_renamed() {
+        let mut table = filled();
+        assert_eq!(table.register("build-code", 13, 1), Ok(None));
+        table.add_namespace("rustc", &["files", "build-code"], 102).unwrap();
+        assert_eq!(table.narrow(2, "evil", &[("foo", "build-code")], 300), Err(300));
+        assert_eq!(table.narrow(2, "evil", &[("files", "build-code")], 301), Err(301));
+        assert_eq!(table.narrow(2, "evil", &[("build-code", "files")], 302), Err(302), "nor another service as build-code");
+        assert_eq!(table.narrow(2, "linker", &[("build-code", "build-code"), ("files", "files")], 303), Ok(()), "as itself: still build-code");
+        table.add_namespace("login", &[GIVE_NAME, "build-code"], 104).unwrap();
+        let login = 4;
+        assert_eq!(table.give(login, "s", alloc::vec![("build-code", 50, 1)], &[], 304), Err((304, alloc::vec![50])), "no handle given as build-code");
+        assert_eq!(table.give(login, "s", alloc::vec![("files", 51, 1)], &[("x", "build-code")], 305), Err((305, alloc::vec![51])));
+        // A restored namespace keeps the rule.
+        assert_eq!(table.restore(b"r\0foo\0build-code\0", 306), Err(306));
+        assert_eq!(table.restore(b"r\0build-code\0files\0", 307), Err(307));
+        assert_eq!(table.restore(b"r\0build-code\0build-code\0", 308), Ok(()));
     }
 
     /// k261-cargo-2: a GIVE (the log-in's) hands a carried name on as

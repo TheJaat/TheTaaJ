@@ -1595,12 +1595,17 @@ pub(crate) fn find_command(name: &str) -> Option<String> {
 /// name is handed on (k261-cargo-1), so only a real signature counts
 /// (k261-cargo-2): a disk with no key trusted checks nothing, and then
 /// nothing is handed on - the shell runs such a disk's programs with
-/// their manifests' names, but build-code goes to no unsigned rustc.
+/// their manifests' names but no build-code, and build-code goes to no
+/// unsigned rustc.
 ///
 /// The keys and the list are read from the root ("/"), whatever this
 /// program's current directory: from "" they were read from it, so cargo
 /// building in /app found no key, and NotChecked passed (k261-cargo-2,
 /// cargo-procmacro64-test's first run).
+///
+/// `file` is always a CARRIED_TO program, in /bin: `Trust::check` takes
+/// any `system/...` path as signed without hashing it, which is why
+/// CARRIED_TO may name only /bin programs (`carried_to_programs_are_hashed`).
 fn program_signed(file: &str, memory: Handle, size: u64) -> bool {
     with(|state| {
         let files: &taaj::files::Files = state.files()?;

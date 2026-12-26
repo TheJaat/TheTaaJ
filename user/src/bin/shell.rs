@@ -184,6 +184,22 @@ fn manifest(name: &str) -> Vec<(&'static str, &'static str)> {
     names
 }
 
+/// Whether the program read into `image` is linked against shared
+/// libraries (libc's `imaged::dynamic`, as posix_spawn decides it): only
+/// such a rustc is given build-code (k261-cargo-2, second review). Not
+/// readable: no.
+fn image_dynamic(image: Handle) -> bool {
+    let (Ok(size), Ok(address)) = (taaj::memory_size(image), taaj::memory_map(image, false)) else {
+        return false;
+    };
+    // SAFETY: a read-only mapping of the object's `size` bytes, unmapped
+    // below after its only use.
+    let bytes = unsafe { core::slice::from_raw_parts(address, size as usize) };
+    let dynamic = imaged_decide::dynamic(bytes) == Some(true);
+    let _ = taaj::memory_unmap(address);
+    dynamic
+}
+
 /// "swap" added to `names`, if they are not empty and it is not there
 /// (swap-default-1). Never to none: each program given names has a
 /// namespace of its own in the registry while it runs, and the registry
@@ -2723,7 +2739,8 @@ impl Shell {
                 taaj::signed::Developer::NotHome => {}
                 // A user's own program's heap may be swapped too: its
                 // pages count against it (swap-default-1).
-                taaj::signed::Developer::Signed(mut uses) => {
+                taaj::signed::Developer::Signed(uses) => {
+                    let mut uses = servicefile::code_checked(uses, true, image_dynamic(image));
                     with_swap(&mut uses);
                     return uses;
                 }
@@ -2735,7 +2752,11 @@ impl Shell {
             }
         }
         match trust.check(&path, image, size) {
-            taaj::signed::Answer::Signed | taaj::signed::Answer::NotChecked => manifest(name),
+            // build-code (k261-cargo-2, second review): only to a program
+            // a trusted key signed - never on a disk with no key - and,
+            // to use, only to a dynamic one (servicefile::code_checked).
+            taaj::signed::Answer::Signed => servicefile::code_checked(manifest(name), true, image_dynamic(image)),
+            taaj::signed::Answer::NotChecked => servicefile::code_checked(manifest(name), false, false),
             taaj::signed::Answer::Unsigned(why) => {
                 println!("[shell] {name} is not signed ({why}): started with no names from its manifest");
                 tell!(self, "{name}: not signed ({why}): started with no names\n");
