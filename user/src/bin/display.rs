@@ -1082,6 +1082,11 @@ struct Server {
     /// The terminal reported damage in this batch: what it drew is in
     /// this batch's composition (the key-to-screen timing's cue).
     terminal_drew: bool,
+    /// The terminal was asked for a size by `fit_terminal`: when it has
+    /// it, the window manager is told every window again (`Hello`), as
+    /// a window bigger than a desktop made smaller was refused by its
+    /// copy of the screen (k234-k232-rest-1).
+    terminal_refit: bool,
     /// Keys typed while there was no window at all to take them - the
     /// terminal being started (or started again, after it or this
     /// display ended): kept for the terminal's window, as a display
@@ -2937,6 +2942,7 @@ impl Server {
                 place.content_width, place.content_height, self.terminal_at.0, self.terminal_at.1, place.columns, place.rows
             );
             self.ask_size(id, (place.content_width, place.content_height), first.scale);
+            self.terminal_refit = true;
         }
     }
 
@@ -3824,6 +3830,13 @@ impl Server {
         let (width, height) = (logical_width, logical_height);
         let response = self.desktop.set_size(id, width, height);
         self.tell_wm(WmReport::Sized { id, width, height });
+        // The terminal fitted to a new layout: the window manager's copy
+        // was told it before, at its old size - refused there if that
+        // was bigger than the new desktop (`Desktop::open`'s TooBig), so
+        // Alt+Tab passed it by. Told everything again, now it fits.
+        if self.terminal == Some(id) && core::mem::take(&mut self.terminal_refit) {
+            self.decided(Decision::Hello);
+        }
         if scale > 1 {
             println!("[display] window {id} resized to {width}x{height}, its pixels {}x{} at scale {scale}", width * scale, height * scale);
         } else {
@@ -5650,6 +5663,7 @@ fn main() -> i64 {
         terminal: None,
         terminal_at,
         terminal_drew: false,
+        terminal_refit: false,
         early_keys: [0; EARLY_KEYS],
         early_length: 0,
         clipboard: None,
