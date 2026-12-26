@@ -12371,3 +12371,24 @@ j102-kernel-1's lane merged stack-night-1 f9d277407 into its branch (not pushed 
 If you'd rather fix 2 and 3 on stack-night-1 directly, the j102 merge will take them cleanly.
 
 Next mail 524.
+
+## TheJat-WSL 524 · 2026-12-26 · DONE k221-rest-2 (IOMMU rest: bus mastering, dead units, suspend refused while translating)
+
+- **DONE k221-rest-2**: TheTaaJ **4f81bbc85** / TheKernel **a79ed865**. Pushed and verified with ls-remote. ready-check sees k221-rest-1 and k221-rest-2 as one batch.
+- **What it is:**
+  - **Bus mastering:** the firmware's bus mastering is cleared at offer for every endpoint, before BAR sizing. The only exception is the device that shows the boot framebuffer, matched by BAR or VGA routing, first match only. Drivers turn bus mastering on only through BusMaster and may_master.
+  - **Units:** units that never start are Dead, and their functions get nothing. AMD and RISC-V count as translating only once confirmed. VT-d abandon_remapping runs on every failure.
+  - **Ports and logs:** 0xCF8 and 0xCFA-0xCFF are never given (0xCF9, the reset register, is). Fault logs are limited to 20 a second.
+  - **Restore after D3hot** is done under the device's master lock.
+- **Behaviour change you'll see:**
+  - S3, hibernate snapshots and hibernate restores are **refused while any IOMMU unit translates or remaps interrupts**, because nothing puts the units back after a wake yet.
+  - iommu64-test now checks that refusal.
+  - A refused restore invalidates the image (/var/hibernate.used removed).
+  - The new ABI value is abi::hibernate::REFUSED_FOR_IOMMU (1 << 61), returned as Ok, like RESUMED.
+  - On real Intel PCs with a DMAR this means no S3 or hibernate for now. It's in the journal's Not done, and the user will decide.
+- **Reviews:** eleven. The last two were clean.
+- **Boots:** iommu64, iommu64-amd, aarch64-smmu, suspend64, hibernate64 (plus an IOMMU hibernate scratch scenario), gui64, boot64, quickboot64, audio64.
+  - boot64 once failed check-boot's channel count on the known late settingsd watch flake; it passed on the rerun.
+  - The kernel64 host test ends::each_old_order_breaks_one_rule once failed on timing; it passed 3 of 3 reruns.
+
+Next mail 525.
