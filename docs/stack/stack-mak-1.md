@@ -137,7 +137,8 @@ never resolved by hand: `make idl` writes them from the resolved idl/.
 
 ## Not proven here, for the stack test
 
-- The two boot failures above.
+- The two boot failures above: causes and fixes in the last section;
+  only boot64-test's EXPECT_NAMES `gpu3d` is left, for k229-blend-1.
 
 - gui64-test and aarch64-gui-test: the notes window's place moved one
   cascade step (j99-system-1 with k275-capi-1's package) - inferred.
@@ -145,3 +146,140 @@ never resolved by hand: `make idl` writes them from the resolved idl/.
   (k229-compose-1): virgl64-test, gui64-test with two monitors.
 - The window numbers Buffer 22, BUFFERED 26 and libc 16 are not yet
   claimed with TheJat-WSL; k229-blend-1 is to take the same ones.
+
+## The two smoke failures: causes found (2026-12-26)
+
+Found by reading the code, measuring on the host, and boots run one at
+a time under the test lock. To measure origin/main the same way, this
+tree was checked out at 831046758 (kernel e5ffca9b) and built
+(`kernel-aarch64` and boot64-test's disk, made by its own
+`make-test-disk`), then put back on stack-mak-1.
+
+### 1. boot64-test's clib: two causes, neither the merges
+
+**The three xattr checks are a stale test, not a full disk.**
+- taajfs-attrs-2 (inside live-links-1) raised libc's XATTR_SIZE_MAX
+  from 4079 to 8192, which is ATTRIBUTE_SENT_MAX, what one request
+  carries. It also let a file's list grow past one block: TaajFS
+  version 24, 69424 bytes.
+- libc/programs/clib.c still set a 5000-byte value expecting E2BIG, and
+  then a 4070-byte one expecting ENOSPC. Both are now accepted, so both
+  checks fail whatever room the disk has.
+- `removexattr, fremovexattr` failed next: user.big was still in the
+  list, so listxattr was not 0.
+- taajfs-attrs-2's journal lists host tests, attrs64-test and
+  live64-test, but no boot64-test, which is where clib runs.
+
+**"a 1 MiB file to map" is the disk room.**
+- The boot64 disk (BOOT_TEST_DISK_BLOCKS 8192, 32 MiB) was made from
+  each tree. origin/main has 2300 blocks free after its files; the
+  stack has 388. That is 1912 blocks, 7.4 MiB, more.
+- By file, the stack adds:
+  - pagedprog: 6325944 bytes, 1545 blocks.
+  - mmappaged: 224984.
+  - pagedcheck: 80976.
+  - virglcheck: 59480.
+  - sound: 42800.
+  - The rest is growth: heapswap +45 KB, jobcheck +28 KB, and about 20
+    KB in each of ~30 C programs from libc's growth.
+- pagedprog, pagedcheck and mmappaged come from j29-paged-1
+  (TheJat-WSL's). It came into the stack inside j115-files-1, which is
+  built on it.
+- pagedprog is 6 MiB of constants. j29-paged-1 put it in DISK_PROGRAMS,
+  so it goes on all ~140 test disks, but only paged-test.sh runs it,
+  and its two disks are 128 MiB (PAGED_TEST_DISK_BLOCKS).
+- At clib's turn the disk had too little left for a 1 MiB file plus the
+  boot's logs (fs said 97 blocks free after the crash tests).
+- On origin/main the disk is 2300 blocks free, and nothing pins 8192:
+  check-boot's EXPECT_DISK is worked out from BOOT_TEST_DISK_BLOCKS.
+  So a bigger image would also hide it. But the right fix is not to
+  put a 6 MiB program on disks whose tests never start it.
+
+**Fixes, each its own commit here:**
+- 346f3daa9: clib.c checks E2BIG with XATTR_SIZE_MAX + 1 bytes. For
+  ENOSPC it sets eight values of XATTR_SIZE_MAX, which fit, and a ninth
+  that does not (as fileserver's attributes_work does), then removes
+  the eight. **To be carried by live-links-1-r** (taajfs-attrs-2's
+  line).
+- ce4468170: `PAGED_PROGRAMS = pagedcheck pagedprog`, out of
+  DISK_PROGRAMS and given as APPS to paged64-test's and
+  aarch64-paged-test's disks alone. The stack's boot64 disk then has
+  1964 blocks free. **To be carried by j29-paged-1** (TheJat-WSL's), or
+  its j29-paged-2.
+
+**Proof, boot64-test again (b74179e4f):**
+- `library: 728 checks, all passed`, with none FAILED; fs mounted with
+  1964 blocks free.
+- The run still fails only on the known EXPECT_NAMES `gpu3d` (left to
+  k229-blend-1).
+- check-boot.sh run again on that same serial log with `gpu3d` added to
+  the expected names exits 0, so nothing else in boot64-test fails.
+
+### 2. aarch64-test's `reserved` and `reserved-high`: the image grew, the range was fixed
+
+**The range.**
+- kernel64/scripts/aarch64-test.sh allowed a fixed 16 MiB under what
+  the tree gives (`free - 16` to `free - 1`), whatever the kernel's
+  size. It had been passed before, at 4 and 8 MiB, as the image grew.
+
+**The growth.**
+- The image's in-memory size (its header) is 13344768 bytes on
+  origin/main and 14385152 on the stack: +1040384, 1016 KiB.
+- From the ELF:
+  - Embedded programs (in .rodata): +635664, 620 KiB. The largest are
+    mnt +128 KB, fs +108 KB, display +66 KB, igfx +64 KB (new,
+    k217-kms-1), dev +39 KB, proc +38 KB, gpu +36 KB and shell +31 KB.
+    mnt and fs grow with taajfs and fileserver (taajfs-attrs-2 and
+    live-links-1, j29-paged-1, j115-files-1). display and gpu grow with
+    desktop-k232 and k229-compose-1. These are attributed by program,
+    not by building each branch alone.
+  - .text: +210756.
+  - .bss: +125143.
+  - .data: +20560.
+
+**Why only these two boots failed.**
+- The reserved boots' `-dtb` trees are 2117216 bytes once QEMU has
+  them, against 1048576 for the plain boots.
+- Their frames add up exactly. For `reserved`: 4095 frames are used.
+  The image is 3512, the tree 517, the bitmap 36 and the crash record
+  16, which is 4081; the other 14 are the first page tables.
+- So `reserved` has 479 MiB free. On main, 1016 KiB less image gives
+  480, just inside 480-495. The boots with a 1 MiB tree had 1 MiB to
+  spare; those with 2 MiB trees (clockless, nogic, notimer, unnamed,
+  disk-level, disk-noncoherent) were on the bound's last MiB.
+
+**Fix** (TheKernel 7c08c41e; TheTaaJ b74179e4f points to it):
+- The lower end is now read, not fixed. It is what the tree gives, less
+  the image's in-memory size (from the boot's own image's header, so
+  the 16 KiB and 64 KiB page kernels use theirs), the tree's bytes and
+  the bitmap's KiB (from the kernel's own `[tree] device tree at`
+  and `[memory] ... bitmap` lines), the crash record's 64 KiB, and 2
+  MiB for page tables, reservations below the image and page rounding.
+- Checked against all 28 counted boots' logs on the stack: every one is
+  inside its new range (`reserved` 478-495 got 479; `reserved-high`
+  6109-6127 got 6111).
+- **To be carried by a new boot-lane branch, `aarch64-free-range-1`.**
+  No single branch is at fault: the combined growth crossed a fixed
+  allowance.
+
+**Proof, aarch64-test again (b74179e4f):** `aarch64-test: all passed`,
+with no FAILED line. `reserved` had 479 MiB free and `reserved-high`
+6111, the same as before, and both are now inside the range.
+
+### init's `named` count, and nic.wlan
+
+- 204 in this stack is checked by the compiler: the array's length is
+  in its type, and `make user64` and `user-aarch64` built it.
+- It is origin/main's 199, plus k229-virgl-1's gpu3d.out and
+  k217-kms-1's four igfx.* names.
+- The 205 in TheJat-WSL's mail 468 is the count after its own group 7
+  (stack-g7-1), with k218-wifi-2's keyring.wifi.in/out.
+- **nic.wlan comes from k218-wifi-2** (TheJat-WSL's). It gives the
+  shell `uses nic.wlan` in user/services/shell.service, for `niccheck
+  stall nic.wlan`. EXPECT_NAMES is fixed for it in stack-g7-1
+  (19e4988f6) and stack-a-1 (6a55db8f1).
+- k218-wifi-2 is **not in this stack** (`merge-base --is-ancestor`:
+  no). So neither nic.wlan nor its two `named` entries belong here.
+- When both stacks meet: `named` is 199 + 5 (here) + k218-wifi-2's
+  entries, and EXPECT_NAMES needs both `nic.wlan` (after `nic`) and
+  `gpu3d` (after `files.slots`).
