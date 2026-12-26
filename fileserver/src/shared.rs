@@ -848,6 +848,16 @@ impl Shared {
         self.files[index].errors != self.files[index].lingered_at
     }
 
+    /// File `index`'s write-back never settled: DiskError noted, for the
+    /// next sync - but not on a file that lingers already (the eighth
+    /// check): its note was made when it began to, and `lingering_failed`
+    /// counts only its pages' own failures since.
+    pub fn never_settled(&mut self, index: usize) {
+        if self.lingers(index).is_none() {
+            self.files[index].note_error(Status::DiskError);
+        }
+    }
+
     /// Whether a node of a lingering file removed is still to close
     /// (`take_closing`): the service's wait ends for it (the seventh review).
     pub fn closing_left(&self) -> bool {
@@ -1806,6 +1816,22 @@ mod tests {
         kernel.gone.insert(7);
         assert_eq!(shared.write_back(&mut store, &mut kernel, 0), Ok(()));
         assert!(shared.lingering_failed(0));
+    }
+
+    #[test]
+    fn a_lingering_files_never_settling_again_is_not_its_pages_failing() {
+        // The eighth check: a request naming a lingering file's path
+        // gives up on its write-back again; that is not a page that
+        // failed since it began to linger.
+        let (mut shared, _kernel, _store) = mapped(1, b'.');
+        shared.hold(0, 1, 5);
+        let _ = shared.released(1);
+        shared.never_settled(0);
+        assert_eq!(shared.files[0].errors(), 1, "noted before it lingers");
+        shared.linger(0, 5);
+        shared.never_settled(0);
+        assert_eq!(shared.files[0].errors(), 1);
+        assert!(!shared.lingering_failed(0));
     }
 
     #[test]

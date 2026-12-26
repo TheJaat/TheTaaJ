@@ -64,6 +64,21 @@ This is the design after the third review (below, "Third review: one object per 
 - A mapping past 4 GiB (one memory object's most): refused by `__taaj_file_map` and `__taaj_file_share`, so libc reads it into reserved memory (RESERVE_MAX, 64 GiB of address room): whole. Not done (below).
 - The address room a shared mapping takes is its object's size from the file's start, not only the mapping's: a 4 KiB mapping at offset 1 GiB of a 1 GiB file maps 1 GiB of address space, no memory.
 
+## Eighth check
+
+The eighth check found nothing that loses data. It raised two small items:
+1. **A message on an object's channel too long for the buffer, or carrying handles** (BufferTooSmall) was left queued, and readiness is level-triggered, so the loop would wake forever. No kernel pager message is like that. *Fix:* it is now received whole (MESSAGE_MAX bytes, MESSAGE_HANDLES_MAX handles), its handles closed, and dropped with a log line. If even that fails, the loop stops.
+2. **`lingering_failed` counted a later "never settled" note** made by `shared_write_back` on a request naming a lingering file's path. *Fix:* `Shared::never_settled` makes no note on a file that lingers already, since its note was made when it began to. *Test:* `a_lingering_files_never_settling_again_is_not_its_pages_failing`. A mutant that notes it anyway is caught.
+
+**Tests:**
+- fileserver: 291 + 7 + 3 passed (shared::tests 42).
+
+**Reviewed (eighth check):** the diff read as a reviewer before the commit:
+- The drain receives only after BufferTooSmall: the message is still at the head of the queue, so the larger receive takes that message.
+- `never_settled` changes nothing for a file that does not linger: it notes DiskError as before.
+
+Found nothing more.
+
 ## Seventh review
 
 The seventh review found no real bug. It confirmed:

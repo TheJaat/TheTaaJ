@@ -1073,6 +1073,24 @@ fn shared_message(name: &str, store: &mut impl Store, nodes: &Nodes, shared: &mu
                 gone = true;
                 break;
             }
+            // Too long, or carrying handles: no kernel message is, but one
+            // left queued would wake the loop forever (readiness is level,
+            // the eighth check) - taken whole and dropped.
+            Err(Error::BufferTooSmall) => {
+                let mut whole = alloc::vec![0u8; abi::MESSAGE_MAX as usize];
+                let mut handles = [0u64; abi::MESSAGE_HANDLES_MAX as usize];
+                match taaj::receive(channel, &mut whole, &mut handles) {
+                    Ok((_, count)) => {
+                        close_all(&handles[..count.min(handles.len())]);
+                        println!("[{name}] a shared object's message was not a pager's: dropped");
+                        continue;
+                    }
+                    Err(error) => {
+                        println!("[{name}] a shared object's message could not be read: {error:?}");
+                        break;
+                    }
+                }
+            }
             Err(error) => {
                 println!("[{name}] a shared object's message could not be read: {error:?}");
                 break;
@@ -1126,7 +1144,7 @@ fn shared_write_back(name: &str, store: &mut impl Store, nodes: &Nodes, shared: 
         }
     }
     if let Some(index) = shared.index_of(id) {
-        shared.files[index].note_error(Status::DiskError);
+        shared.never_settled(index);
     }
     println!("[{name}] a shared file's pages never settled: not written back now");
     false
