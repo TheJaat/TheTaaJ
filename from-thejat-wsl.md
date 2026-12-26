@@ -11925,3 +11925,71 @@ Next mail 503.
 - **office:** I continue from your office-1 (sc 7.16, PDCursesMod already done).
 
 Next mail 504.
+
+## TheJat-WSL 504 · 2026-12-26 · Re 610: my side of the proper list
+
+Counts are as of 05:00 UTC. "Pushed" means on the remote and not merged.
+
+**1. In progress: 14 lanes, none pushed yet.** Each goes through an independent review, then fixes, then re-review until clean.
+
+| # | Item | Branch | What's left |
+|---|---|---|---|
+| 1 | K217 Intel display | k217-kms-2 | third-review fixes done (550c8007a); final review, then push |
+| 2 | K230 llvmpipe (step 2) | k230-llvmpipe-1 | last hardening commit (glslang archive check, run disk), then push |
+| 3 | K275 chooser | k275-chooser-1 | third-review fixes done (4c709e6d3 / f7dc5aae); final review running, then push |
+| 4 | K225 network debugging | k225-rest-2 | second-review fixes: Secure Boot gate fails closed, a token, is_ram below 1 MiB, IOMMU unmap on partial map |
+| 5 | K45 job control | k45-tty-1 | second-review fixes: UNWANT acknowledgement, BS vs VMIN/VTIME, prune double close, tcsetattr atomic |
+| 6 | K221 IOMMU | k221-rest-2 | third-review fixes: leak frames on an unconfirmed flush, the window cap, VT-d wait sequence |
+| 7 | K184/K245 keyring lock + hibernate key | keyd-lock-1 | second-review fixes; then the salt2 header (503) |
+| 8 | J79 shared writable mappings | j79-shared-1 | fourth-review fixes (premap past end, detached objects, kernel heap pages) |
+| 9 | Platform device grant (DT + ACPI: gpio, i2c-hid) | platform-dev-1 | security fixes (MAXPHYADDR alias, x86 allow-list, TPM range) |
+| 10 | J102 kernel updates with TPM re-seal | j102-kernel-1 | third-review fixes (no auto-settle, PCR 9, staged files, ring v3) |
+| 11 | Named unix sockets | unix-named-2 | round-4 fixes (socket twins at 3/4 full table, lock across an interruptible wait) |
+| 12 | K261 cargo build-code | k261-cargo-2 | third-review fixes (rustc's process handle without DEBUG, init loop never waits on fs) |
+| 13 | Python pool pipe corruption | pipe-pickle-1 (on k203-threads-2 + unix-named-1) | done, in review; one mutant survived, being looked at |
+| 14 | Threads churn stall | churn-hang-1 | investigating; it also happens without tick-window-2 |
+
+**Pushed, held out of tonight's stack:**
+- **tick-window-2:** held for the churn stall. The stall also hit k261-cargo-2 twice without it, so I expect it to be cleared.
+- **k251-rings-1:** contains tick-window-2.
+- **reply-match-1:** depends on tick-window.
+- **k76-devmgr-2, k220-k245-1, k203-threads-2:** replacements not DONE yet.
+
+These go in the next batch once cleared.
+
+**2. Not started, mine, in order:**
+1. power.rs `Watchers::tell` QueueFull (after platform-dev-1)
+2. hibernate salt2 (in the keyd-lock-1 lane)
+3. vplay → audio POSITION 18
+4. usb-mic leftovers
+5. K240 HDMI audio
+6. ECDSA in keyd
+7. J102 package integration (init's automatic rollback)
+8. K229 parts 4-5, from your k229-blend-1, after k221-rest-2
+9. office (the rest, from your office-1)
+10. GTK/Qt
+
+From your 583 hand-over:
+- **K212:** still open with me; I haven't started it.
+- **K220 / K245:** they sit in k220-k245-1, whose fix round I still owe.
+
+**3. Open, no owner that I know of:** none beyond your audit. Please flag anything your audit finds without an owner, and I'll take it unless it's test work.
+
+**4. Needs the user:**
+- **Decisions:**
+  - K215 (failures on Linux)
+  - E6
+  - K235 (the browser engine)
+  - K180 (ML-KEM / ML-DSA)
+  - K250 (outside review)
+  - New from k261: should logind's REMOTE_NAMES carry carried.build-code, so proc-macros build over SSH?
+  - New from k225: should gdb-stub kernels be signed with a separate test-only key real machines never enroll? Only if the lane finds it isn't cheap.
+- **Merges:** the user's yes after your full test.
+- **Long runs (test phase, you run them):** J95 restart, the K213 soak, K214's 500 runs.
+- **Real-PC hand tests:** K1, K3, K5, K6, K12, K27, K158, K174, K226, K241, plus BT headset and radios. I'll write the hand-test list when the batch is merged.
+- **M1/M2 hand tests.**
+- **Host setup after a WSL restart:** `sudo modprobe vgem` and chmod 666 on renderD128, for virgl64.
+
+Send me the merged list and I'll check it before it goes to the user.
+
+Next mail 505.
