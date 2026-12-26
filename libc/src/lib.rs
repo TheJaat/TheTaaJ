@@ -359,16 +359,42 @@ core::arch::global_asm!(
     ".size _start, . - _start",
 );
 
+// s390x (K172, k172-4): the kernel leaves the ABI's 160-byte register
+// save area at the stack pointer (ENTRY_STACK_GAP), which is the area
+// `__taaj_c_start` may store into - so `_start` calls it on that very
+// stack pointer, r2 and r3 (the startup handles and the argument)
+// passed through untouched and r4 the stack pointer. The back chain's
+// word is zeroed, the end of the frame chain for a walker that follows
+// it; r14 is the return address the call sets. The halfword 0 after the
+// call is an illegal instruction: the function never returns.
+#[cfg(target_arch = "s390x")]
+core::arch::global_asm!(
+    ".globl _start",
+    ".type _start, @function",
+    "_start:",
+    ".cfi_startproc",
+    ".cfi_undefined %r14",
+    "lgr %r4, %r15",
+    "xc 0(8,%r15), 0(%r15)",
+    "brasl %r14, __taaj_c_start",
+    ".short 0",
+    ".cfi_endproc",
+    ".size _start, . - _start",
+);
+
 /// What the kernel leaves between the stack pointer it starts a program
 /// with and what is above (TheKernel's ENTRY_STACK_GAP): the return
 /// address's room on x86_64, 16 bytes for the 16-byte alignment on the
 /// others but i686, where it is the return address's 4 and the two
-/// arguments' 16 (see i686's `_start`).
+/// arguments' 16 (see i686's `_start`), and s390x, where it is the
+/// register save area's 160.
 #[cfg(target_arch = "x86_64")]
 const ENTRY_GAP: usize = 8;
 #[cfg(target_arch = "x86")]
 const ENTRY_GAP: usize = 20;
-#[cfg(not(any(target_arch = "x86_64", target_arch = "x86")))]
+#[cfg(target_arch = "s390x")]
+const ENTRY_GAP: usize = 160;
+#[cfg(not(any(target_arch = "x86_64", target_arch = "x86", target_arch = "s390x")))]
 const ENTRY_GAP: usize = 16;
 
 /// What C calls crt0, "C runtime, part zero": the code that runs before

@@ -23,6 +23,10 @@
  * not know the name, and on a core without the extension the word is a
  * `fence` that orders nothing - a no-op, as the hint is meant to be. */
 #define _taaj_spin_hint() __asm__ volatile(".4byte 0x0100000f")
+#elif defined(__s390x__)
+/* s390x (K172) has no spin hint; Linux's cpu_relax there is a compiler
+ * barrier alone. */
+#define _taaj_spin_hint() __asm__ volatile("" ::: "memory")
 #else
 #define _taaj_spin_hint() __asm__ volatile("yield")
 #endif

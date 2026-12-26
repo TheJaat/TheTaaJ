@@ -1835,6 +1835,61 @@ __asm__(".text\n"
         "    li a7, 37\n"
         "    ecall\n"
         "    ebreak\n");
+#elif defined(__s390x__)
+/* s390x (K172, k172-4): the kernel enters with r2 the signal, r3 the
+ * context and r15 the context's address (signals.rs: the context is the
+ * top of the stack it gives). f0-f15 and the FPC are kept around the
+ * handler, as on RISC-V: the kernel's context holds r0-r15 only. 296
+ * bytes: the 160 of the ABI's register save area at the stack pointer,
+ * which the called function may write, then the FPC (8, keeping 8-byte
+ * alignment) and the 16 registers. The system call is s390x's: `svc 0`,
+ * its number in r1, the context in r2. The halfword 0 after it is an
+ * illegal instruction, never reached. */
+__asm__(".text\n"
+        ".global __taaj_signal_entry\n"
+        ".type __taaj_signal_entry, @function\n"
+        "__taaj_signal_entry:\n"
+        "    lgr %r10, %r3\n"          /* the context, across the call (r10 is saved in it) */
+        "    aghi %r15, -296\n"
+        "    stfpc 160(%r15)\n"
+        "    std %f0, 168(%r15)\n"
+        "    std %f1, 176(%r15)\n"
+        "    std %f2, 184(%r15)\n"
+        "    std %f3, 192(%r15)\n"
+        "    std %f4, 200(%r15)\n"
+        "    std %f5, 208(%r15)\n"
+        "    std %f6, 216(%r15)\n"
+        "    std %f7, 224(%r15)\n"
+        "    std %f8, 232(%r15)\n"
+        "    std %f9, 240(%r15)\n"
+        "    std %f10, 248(%r15)\n"
+        "    std %f11, 256(%r15)\n"
+        "    std %f12, 264(%r15)\n"
+        "    std %f13, 272(%r15)\n"
+        "    std %f14, 280(%r15)\n"
+        "    std %f15, 288(%r15)\n"
+        "    brasl %r14, __taaj_signal_dispatch\n"
+        "    lfpc 160(%r15)\n"
+        "    ld %f0, 168(%r15)\n"
+        "    ld %f1, 176(%r15)\n"
+        "    ld %f2, 184(%r15)\n"
+        "    ld %f3, 192(%r15)\n"
+        "    ld %f4, 200(%r15)\n"
+        "    ld %f5, 208(%r15)\n"
+        "    ld %f6, 216(%r15)\n"
+        "    ld %f7, 224(%r15)\n"
+        "    ld %f8, 232(%r15)\n"
+        "    ld %f9, 240(%r15)\n"
+        "    ld %f10, 248(%r15)\n"
+        "    ld %f11, 256(%r15)\n"
+        "    ld %f12, 264(%r15)\n"
+        "    ld %f13, 272(%r15)\n"
+        "    ld %f14, 280(%r15)\n"
+        "    ld %f15, 288(%r15)\n"
+        "    lgr %r2, %r10\n"
+        "    lghi %r1, 37\n"
+        "    svc 0\n"
+        "    .short 0\n");
 #else
 #error "signal.c: no signal entry for this CPU"
 #endif

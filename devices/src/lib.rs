@@ -302,8 +302,8 @@ pub fn for_mmio(kind: u32, version: u32) -> Option<&'static Driver> {
 }
 
 /// The drivers that set their device up with channel commands too
-/// (virtio::ccw): blk, so far.
-pub const CHANNEL_DRIVERS: &[&str] = &["blk"];
+/// (virtio::ccw): blk, and nic (k172-4).
+pub const CHANNEL_DRIVERS: &[&str] = &["blk", "nic"];
 
 /// The USB sticks' buffer (K78): DMA memory of the xHCI controller's,
 /// given by init to usb, which hands it to usbstorage - a page for a
@@ -590,10 +590,11 @@ mod tests {
         assert_eq!(name(for_pci(&pci(0x1234, 0x1111, (3, 0, 0)))), Some("bochs"));
         assert_eq!(name(for_pci(&pci(0x1234, 0x1111, (3, 0x80, 0)))), Some("bochs"), "bochs-display");
         assert_eq!(name(for_mmio(virtio::mmio::DEVICE_SOUND, 2)), Some("vsound"));
-        // On a channel (s390x, k172-3): blk alone speaks virtio-ccw.
+        // On a channel (s390x, k172-3): blk and nic (k172-4) speak
+        // virtio-ccw.
         let channel = abi::MmioDeviceInfo::VERSION_CHANNEL;
         assert_eq!(name(for_mmio(virtio::mmio::DEVICE_BLOCK, channel)), Some("blk"));
-        assert_eq!(name(for_mmio(virtio::mmio::DEVICE_NETWORK, channel)), None);
+        assert_eq!(name(for_mmio(virtio::mmio::DEVICE_NETWORK, channel)), Some("nic"));
         assert_eq!(name(for_mmio(virtio::mmio::DEVICE_INPUT, channel)), None);
         assert_eq!(name(for_mmio(virtio::mmio::DEVICE_BLOCK, 3)), None, "no other version");
     }

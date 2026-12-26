@@ -31,6 +31,24 @@
 #error "these are the functions for the 128-bit long double"
 #endif
 
+/* Big-endian (s390x, TheTaaJ k172-4): the sign and exponent first, as
+ * FreeBSD's sparc64 and powerpc64 _fpmath.h have them. */
+#if __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
+union IEEEl2bits {
+	long double	e;
+	struct {
+		unsigned int		sign	:1;
+		unsigned int		exp	:15;
+		unsigned long long	manh	:48;
+		unsigned long long	manl	:64;
+	} bits;
+	struct {
+		unsigned int		expsign	:16;
+		unsigned long long	manh	:48;
+		unsigned long long	manl	:64;
+	} xbits;
+};
+#else
 union IEEEl2bits {
 	long double	e;
 	struct {
@@ -45,6 +63,7 @@ union IEEEl2bits {
 		unsigned int		expsign	:16;
 	} xbits;
 };
+#endif
 
 #define	LDBL_NBIT	0
 #define	LDBL_IMPLICIT_NBIT
@@ -128,10 +147,23 @@ rnint(double x)
 typedef uint32_t u_int32_t;
 typedef uint64_t u_int64_t;
 
-/* A long double as four 32-bit or two 64-bit words, little-endian. */
+/* A long double as four 32-bit or two 64-bit words, in memory's order:
+ * the most significant first on a big-endian CPU (s390x, k172-4). */
 typedef union
 {
   long double value;
+#if __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
+  struct {
+    u_int32_t mswhi;
+    u_int32_t mswlo;
+    u_int32_t lswhi;
+    u_int32_t lswlo;
+  } parts32;
+  struct {
+    u_int64_t msw;
+    u_int64_t lsw;
+  } parts64;
+#else
   struct {
     u_int32_t lswlo;
     u_int32_t lswhi;
@@ -142,6 +174,7 @@ typedef union
     u_int64_t lsw;
     u_int64_t msw;
   } parts64;
+#endif
 } ieee_quad_shape_type;
 
 typedef union

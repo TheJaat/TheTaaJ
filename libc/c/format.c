@@ -558,11 +558,14 @@ static struct binary from_long_double(long double value)
         b.kind = 0;
     else
         normalise(&b, u128_of(mantissa), (field ? field : 1) - 16383 - 63);
-#elif defined(__aarch64__) || defined(__riscv)
-    /* IEEE's 128-bit (AArch64's and RISC-V's): 112 bits of mantissa, 15 of exponent, the sign. */
+#elif defined(__aarch64__) || defined(__riscv) || defined(__s390x__)
+    /* IEEE's 128-bit (AArch64's, RISC-V's and s390x's): 112 bits of
+     * mantissa, 15 of exponent, the sign. The high half is the second
+     * 8 bytes, but on a big-endian CPU (s390x, K172) the first. */
     uint64_t low, high;
-    memcpy(&low, &value, 8);
-    memcpy(&high, (const char *)&value + 8, 8);
+    int high_first = __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__;
+    memcpy(&low, (const char *)&value + (high_first ? 8 : 0), 8);
+    memcpy(&high, (const char *)&value + (high_first ? 0 : 8), 8);
     b.negative = (int)(high >> 63);
     int field = (int)(high >> 48 & 0x7fff);
     u128 mantissa = u128_make(high & ((UINT64_C(1) << 48) - 1), low);

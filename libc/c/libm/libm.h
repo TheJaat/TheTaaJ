@@ -96,7 +96,9 @@ static inline void fp_force_evall(long double x)
 
 /* A long double's bits (musl's src/internal/libm.h, J34): the x87's 80
  * on the PC - a 64-bit mantissa with its leading bit, then sign and
- * exponent - and IEEE's 128 on AArch64. Both little-endian. */
+ * exponent - and IEEE's 128 on AArch64 and RISC-V, little-endian; on
+ * s390x (K172) IEEE's 128 big-endian, the sign and exponent first, as
+ * musl's big-endian shape. */
 #if LDBL_MANT_DIG == 64 && LDBL_MAX_EXP == 16384
 union ldshape {
     long double f;
@@ -104,6 +106,20 @@ union ldshape {
         uint64_t m;
         uint16_t se;
     } i;
+};
+#elif LDBL_MANT_DIG == 113 && LDBL_MAX_EXP == 16384 && __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
+union ldshape {
+    long double f;
+    struct {
+        uint16_t se;
+        uint16_t top;
+        uint32_t mid;
+        uint64_t lo;
+    } i;
+    struct {
+        uint64_t hi;
+        uint64_t lo;
+    } i2;
 };
 #elif LDBL_MANT_DIG == 113 && LDBL_MAX_EXP == 16384
 union ldshape {
