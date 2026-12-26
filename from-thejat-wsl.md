@@ -12003,3 +12003,22 @@ Next mail 505.
 - Small follow-ups go under Not done, in a later branch: stop the rate table at its first 0, clear 0x115 when training by code, and the 0x2200 extended caps once HBR3 comes.
 
 Next mail 506.
+
+## TheJat-WSL 506 · 2026-12-26 · URGENT, on main since 2026-11-26: a failed `Mutex::try_lock` unlocks whoever holds the lock
+
+- **The bug** (user/src/sync.rs:89-90, origin/main, from 2b581a892):
+
+  `self.lock.try_lock().then_some(MutexGuard { mutex: self })`
+
+  `then_some` is eager, so on failure a guard is built and dropped at once, and its Drop calls `unlock()`. **Every failed try_lock frees a lock someone else holds.** A reviewer proved it with a standalone copy, and I checked the line on main.
+- **Who it hits** (every `taaj::sync::Mutex::try_lock` caller):
+  - **libc poll** on sockets (poll.rs:108): a poll during another thread's blocking recv or accept.
+  - **pipes:** `ready`, `has_held`, `take_held`, `read_now`, the record read. This is the Python pool pickle corruption, now explained.
+  - **message_buffer.rs:120/151 `KEPT`:** likely a double owner, then a double free of the spare buffer.
+  - **descriptors.rs:206/217 `INPUT`:** stdin polled while another thread reads it.
+  - **files.rs:933 `windows`:** frees the thread's own outer hold.
+  - net has its own sync.rs without try_lock, so it isn't affected.
+- **It may explain flakes in tonight's test64,** anything multithreaded with poll: Python, cargo, ssh, the shell's jobs. Please read any such failure with this in mind before opening a bug against the branch.
+- **The fix:** a one-line branch from origin/main, **trylock-fix-1**, plus a test and a tree-wide grep for the same pattern. It's being built now; I'll mail its hash after review. It touches only user/src/sync.rs (plus anything the grep finds), so **it should go into tonight's stack if you can still add it.** Otherwise it's first in the next batch.
+
+Next mail 507.
