@@ -20,7 +20,8 @@
 //!   3. the mapping closed: the device writing there again - refused by
 //!      the IOMMU (the kernel says so on the log), the page untouched;
 //!   4. a measurement, not a check (k221-rest-1): a mapping and its
-//!      close against a copy, for a frame's size and for 64 KiB.
+//!      close (each timed alone, for 1, 16 and 256 pages: k221-rest-2)
+//!      against a copy, for a frame's size and for 64 KiB.
 //!
 //! Then it waits for ever: a test driver has nothing to serve, and init
 //! must not take its end for a crash to restart.
@@ -147,32 +148,48 @@ fn checks(edu: &Edu, info: &PciDeviceInfo, dma: *mut u8, device: Handle) -> Resu
     Ok(())
 }
 
-/// Rounds of each, timed together: the mean is said.
+/// Rounds of each: the copies' mean is said, and the mappings' median
+/// and slowest (each round timed alone).
 const ROUNDS: u64 = 64;
 
 /// Times DMA_MAP and its close - the mapping made, the unit's cached
-/// translations flushed as it goes - for a 4 KiB and a 64 KiB memory
-/// object, against copying a full Ethernet frame (1514 bytes) and 64 KiB
-/// between two buffers of the program's (a driver's copy goes into its
-/// DMA memory, which on the PC is ordinary cached memory: the same cost;
-/// edu's own is one page). Said on the log; nothing is checked: the
-/// numbers are the machine's (under QEMU, every flush is a trap to it).
+/// translations flushed as it goes - each on its own, for memory objects
+/// of 1, 16 and 256 pages (k221-rest-2: what grows with the pages and
+/// what does not), against copying a full Ethernet frame (1514 bytes)
+/// and 64 KiB between two buffers of the program's (a driver's copy goes
+/// into its DMA memory, which on the PC is ordinary cached memory: the
+/// same cost; edu's own is one page). Said on the log; nothing is
+/// checked: the numbers are the machine's (under QEMU, every flush is a
+/// trap to it).
 fn measure(device: Handle) {
     const FRAME: usize = 1514;
     const BIG: usize = 64 * 1024;
-    let mut mean = [0u64; 4];
-    for (n, pages) in [1u64, 16].into_iter().enumerate() {
+    const SIZES: [u64; 3] = [1, 16, 256];
+    // Each size's median map and close, and the slowest of each: under
+    // QEMU one round in many waits for the host (another machine's
+    // CPUs, its own threads), and a mean says more of those than of
+    // the mapping (k221-rest-2: the "~1 ms" of k221-rest-1's sdhci
+    // machine).
+    let mut maps = [(0u64, 0u64); SIZES.len()];
+    let mut slowest = [(0u64, 0u64); SIZES.len()];
+    for (n, pages) in SIZES.into_iter().enumerate() {
         // Written first, as step 2's page is: a client's memory has its
         // frames when it is lent.
         let Ok(memory) = taaj::memory_create(pages * 4096) else { return };
         let Ok(mine) = taaj::memory_map(memory, true) else { return };
         // SAFETY: the mapping just made, `pages` pages long.
         unsafe { mine.write_bytes(0x5A, (pages * 4096) as usize) };
-        let start = taaj::monotonic_ns();
-        for _ in 0..ROUNDS {
+        let mut mapping = [0u64; ROUNDS as usize];
+        let mut closing = [0u64; ROUNDS as usize];
+        for round in 0..ROUNDS as usize {
+            let start = taaj::monotonic_ns();
             match taaj::device::dma_map(device, memory, 32) {
-                Ok((mapping, _)) => {
-                    let _ = taaj::close(mapping);
+                Ok((handle, _)) => {
+                    let mapped = taaj::monotonic_ns();
+                    let _ = taaj::close(handle);
+                    let closed = taaj::monotonic_ns();
+                    mapping[round] = mapped - start;
+                    closing[round] = closed - mapped;
                 }
                 Err(error) => {
                     println!("[edu] not measured: dma_map refused {pages} page(s): {error:?}");
@@ -180,7 +197,11 @@ fn measure(device: Handle) {
                 }
             }
         }
-        mean[n] = (taaj::monotonic_ns() - start) / ROUNDS;
+        mapping.sort_unstable();
+        closing.sort_unstable();
+        let middle = ROUNDS as usize / 2;
+        maps[n] = (mapping[middle], closing[middle]);
+        slowest[n] = (mapping[ROUNDS as usize - 1], closing[ROUNDS as usize - 1]);
         let _ = taaj::close(memory);
     }
     // Both written first, so that their frames are there (as a client's
@@ -192,6 +213,7 @@ fn measure(device: Handle) {
     let (from, to) = unsafe { (core::slice::from_raw_parts_mut(from, BIG), core::slice::from_raw_parts_mut(to, BIG)) };
     to.fill(0);
     from.fill(0xA5);
+    let mut copies = [0u64; 2];
     for (n, length) in [FRAME, BIG].into_iter().enumerate() {
         let start = taaj::monotonic_ns();
         for round in 0..ROUNDS {
@@ -199,11 +221,15 @@ fn measure(device: Handle) {
             to[..length].copy_from_slice(core::hint::black_box(&from[..length]));
             core::hint::black_box(&to[..length]);
         }
-        mean[2 + n] = (taaj::monotonic_ns() - start) / ROUNDS;
+        copies[n] = (taaj::monotonic_ns() - start) / ROUNDS;
     }
     println!(
-        "[edu] measured (mean of {ROUNDS}): DMA_MAP and its close {} ns for 4 KiB, {} ns for 64 KiB; a copy {} ns for {FRAME} bytes, {} ns for 64 KiB",
-        mean[0], mean[1], mean[2], mean[3]
+        "[edu] measured (median of {ROUNDS}): DMA_MAP {} ns and its close {} ns for 1 page, {} and {} ns for 16, {} and {} ns for 256; a copy (mean) {} ns for {FRAME} bytes, {} ns for 64 KiB",
+        maps[0].0, maps[0].1, maps[1].0, maps[1].1, maps[2].0, maps[2].1, copies[0], copies[1]
+    );
+    println!(
+        "[edu] the slowest of {ROUNDS}: DMA_MAP {} ns and its close {} ns for 1 page, {} and {} ns for 16, {} and {} ns for 256",
+        slowest[0].0, slowest[0].1, slowest[1].0, slowest[1].1, slowest[2].0, slowest[2].1
     );
 }
 
