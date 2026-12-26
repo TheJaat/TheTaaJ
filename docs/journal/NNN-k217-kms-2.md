@@ -96,6 +96,20 @@ A second independent review checked the first round's fixes against i915 (the ta
 13. **The PCH was guessed from the graphics' id**, and it numbers the GMBUS pins too: on Cannon Point, DDI B is pin 1, C 2, D 4, and a VBT's pin 3 means pin 4 and its 4 pin 3 (i915's gmbus_pins_cnp, cnp_ddc_pin_map). So no HDMI monitor's EDID was ever found on a Coffee or Comet Lake, and Z370 or H410/B460 boards got the wrong PCH. init now records the first Intel ISA bridge (class 06, subclass 01) among the PCI functions the kernel hands it, and starts igfx with the argument `pch=DDDD` on an arguments channel (abi::startup::ARGUMENTS, as `hibernate` gets its own; no new number, no kernel change). igfx maps it as intel_pch_type does (`Pch::of_isa_bridge`: SPT, SPT-LP, KBP and CMP-V to Sunrise Point, CNP, CNP-LP, CMP and CMP2 to Cannon Point). It guesses from its own id only when it is not told, and says so. The one choice drives the panel's registers and the pins (`cannon_points_gmbus_pins_are_its_own`).
 14. Weaker ones, also fixed: the lane reversal the firmware left in DDI_BUF_CTL is kept with the VBT's (i915's saved_port_bits), for boards without a VBT or with one older than version 184; equalization uses training pattern 3 when the sink takes it (DPCD 0x002 bit 6, as i915 does whatever the rate), and the simulated HBR2 sink that takes it locks only to it (`an_hbr2_sink_that_takes_pattern_3_equalizes_on_it`). Skylake Y's HDMI entry 6 (0x80006013, 0xC0) was checked against i915's source: the code was right, and the review's 0xC1 was not.
 
+### Bugs found by third review
+
+The third review found nothing wrong in the second round's fixes. It found one older bug and some small items; each has a test that failed first.
+
+15. **An HBR3 sink, or an eDP 1.4 panel with a rate table, could get no mode at all.** `link_for` knew only the codes 0x06, 0x0A and 0x14, so MAX_LINK_RATE 0x1E (HBR3), or 0 (a panel listing its rates in SUPPORTED_LINK_RATES, DPCD 0x010), meant no rate.
+   - Now a sink takes every rate here up to its code, so HBR3 includes HBR2 and below.
+   - For a panel with a rate table, the rates it lists that the source makes (1.62, 2.7, 5.4 Gbps) are read. The chosen one is set by its index in LINK_RATE_SET (0x115), with LINK_BW_SET 0, as eDP 1.4 asks.
+   - The simulated sinks check both ways of setting the rate (`an_hbr3_sink_and_an_edp_rate_table_get_the_rates_they_take`).
+16. Small ones:
+   - Pattern 3 is used only from DPCD 1.2.
+   - init names the first Intel ISA bridge that is a PCH igfx knows, not just the first one.
+   - igfx logs "not recognised (id ...)" separately from "not told".
+   - A DDI_BUF_CTL read as all ones (a port whose power well is off) no longer sets the lane reversal.
+
 ## Tests
 
 - `cargo test --release` in devices: 214 passed (203 before the review's fixes, 192 before this step). New:
@@ -117,6 +131,8 @@ A second independent review checked the first round's fixes against i915 (the ta
 - **Generation 9's iboost** (the tables' third column, DISPIO_CR_TX_BMU_CR0 at 0x6C00C) is not written. At a boot the firmware's stays. After a sleep the register's reset value is not known here, so the entries i915 boosts (bit 31 in their first word) may drive weaker than Intel meant. PCH_RAWCLK_FREQ is left as the firmware set it. The PCH is guessed from the graphics' id when init has not named one (no Intel ISA bridge found).
 - **The VBT's panel type 255 and the OpRegion's override**: the panel type is read from block 40 only; a table whose type is 255 (ask the OpRegion's mailbox) or that the OpRegion overrides gets the ordinary eDP tables.
 - **The firmware's lane reversal after a sleep**: igfx is started again after a wake and reads DDI_BUF_CTL's reversal as cleared, so only the VBT's word remains.
+- **Ice Point's Type-C VBT pins** (a VBT's 4 and up meaning pins 9 and up, i915's icp_ddc_pin_map) are not mapped: a VBT pin is taken as it is on generations 11-12, and their Type-C ports are refused anyway. DDI_BUF_CTL is read at probe on every port, a Type-C one before its power well; an all-ones read is ignored.
+- **eDP's intermediate link rates** (2.16, 2.43, 3.24, 4.32 Gbps) from a panel's table are not made: only the table's RBR, HBR and HBR2.
 - **Training pattern 4** (DP 1.4, used by i915 on generations 10 and later when the sink takes it) is not sent: pattern 3 or 2.
 - **Generations 11-12's Type-C ports, their eDP, and their combo PHY's swing tables** (PORT_TX_DW2/4/5/7): a sink needing more than the PHY's own level does not train.
 - **Taking a firmware-lit Type-C screen off** (generations 11-12, to show another port): `combo_disable` turns off its transcoder, DDI buffer and training, but not its Type-C PHY or PLL (not written), which stay as the firmware left them.
@@ -134,6 +150,8 @@ The screen a user had before closing the lid comes back after opening it, on the
 Automated: `make suspend64-test` (the screen asked of the running screen driver after the wake - bochs in QEMU - and shown), `make screen64-test` (virtio-gpu through `devices::kms`: one output and two, Ctrl+Alt+P's layout, restarts), `make mode64-test`, `make gui64-test`, `make power64-test`, `make boot64-test`, `make quickboot64-test`, `make aarch64-gui-test` (virtio-gpu on AArch64); `cd devices && cargo test --release` (the simulated Intel display engine: sleep, panel, generations 11/12; the virtio GPU backend).
 
 By hand, on a real PC with Intel graphics of 2015-2021: docs/milestones/real-pc-list.md, Milestone 8 ("Intel's built-in graphics"), items (5) and (6) for this step.
+
+Reviewed (third review fixes): the diff read again before committing - LINK_RATE_SET only for a sink with a table, a chosen rate not in its table refused rather than guessed, the all-ones guard, init's change confined to the ISA bridge test. Tests: `cargo test --release` in devices, 219 passed; 5 more hand mutants, all caught (codes past HBR2 not taken, no rate table, the rate set by code to a table's sink, pattern 3 below DPCD 1.2, an all-ones read taken).
 
 Reviewed (second review fixes): each item checked against i915's source (intel_combo_phy.c, intel_combo_phy_regs.h, intel_pch.c, intel_gmbus.c, intel_bios.c, intel_ddi_buf_trans.c, intel_dp_link_training.c, drm_dp.h) before writing it; the diff read again - igfx's startup handles shifted only when the arguments' channel is there, init's channel closed on every path, the grants still within GRANTS_MAX, no new abi number and no .service change.
 

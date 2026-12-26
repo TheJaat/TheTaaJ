@@ -106,7 +106,17 @@ impl Sink {
         let lanes = self.get(0x101) & 0x1F;
         let pattern = self.get(0x102) & 3;
         let swing = self.get(0x103) & 3;
-        let cr = !self.broken && !self.alternating && swing >= self.wants_swing && pattern != 0 && self.wire != 0;
+        // Its rate: with MAX_LINK_RATE 0 (an eDP 1.4 rate table), only
+        // LINK_BW_SET 0 and an index of a rate it lists; else a code no
+        // higher than its own (an HBR3 sink: up to 0x1E).
+        let rate = match self.get(0x001) {
+            0 => {
+                let i = u32::from(self.get(0x115));
+                self.get(0x100) == 0 && i < 8 && (self.get(0x010 + 2 * i) != 0 || self.get(0x011 + 2 * i) != 0)
+            }
+            max => (1..=max).contains(&self.get(0x100)),
+        };
+        let cr = rate && !self.broken && !self.alternating && swing >= self.wants_swing && pattern != 0 && self.wire != 0;
         // Equalization on the pattern it was told and receives: 2, or 3
         // if it takes 3 - the only one an HBR2 link of a TPS3 sink locks to.
         let eq = pattern >= 2 && self.wire == pattern && (pattern == 2 || self.tps3) && !(self.tps3 && self.get(0x100) == 0x14 && pattern != 3);
@@ -215,6 +225,8 @@ struct Sim {
     /// The PCH: Cannon Point has no PP_DIVISOR, and its PWM's period and
     /// duty are two registers.
     pch: panel::Pch,
+    /// Ports whose power well is off: their DDI_BUF_CTL reads all ones.
+    unpowered: u16,
     /// What the hardware would not have taken, in the order done.
     violations: Vec<&'static str>,
 }
@@ -226,7 +238,7 @@ const FRAME_US: u64 = 16_000;
 
 impl Sim {
     fn new() -> Sim {
-        let mut sim = Sim { regs: BTreeMap::new(), writes: vec![], now: 0, next_vblank: FRAME_US, ddc: BTreeMap::new(), gmbus: vec![], gmbus_nak: false, gmbus_active: false, sinks: BTreeMap::new(), pcode_busy: 0, aux_log: vec![], generation: Generation::Nine, pg0_at: 0, pw1_early: false, idle_at: BTreeMap::new(), idle_pending: vec![], violations: vec![], panel_on_a: true, reversed: 0, pch: panel::Pch::Spt };
+        let mut sim = Sim { regs: BTreeMap::new(), writes: vec![], now: 0, next_vblank: FRAME_US, ddc: BTreeMap::new(), gmbus: vec![], gmbus_nak: false, gmbus_active: false, sinks: BTreeMap::new(), pcode_busy: 0, aux_log: vec![], generation: Generation::Nine, pg0_at: 0, pw1_early: false, idle_at: BTreeMap::new(), idle_pending: vec![], violations: vec![], panel_on_a: true, reversed: 0, pch: panel::Pch::Spt, unpowered: 0 };
         // A 675 MHz core clock: (675 * 2) - 2.
         sim.regs.insert(regs::CDCLK_CTL, 1348);
         // The core the firmware started (k217-kms-2): power well 1 and the
@@ -422,6 +434,10 @@ impl Registers for Sim {
         }
         for port in 0..9 {
             if offset == regs::ddi_buf_ctl(port) {
+                // A port whose power well is off reads as all ones.
+                if self.unpowered & 1 << port != 0 {
+                    return u32::MAX;
+                }
                 return stored & !regs::buf::IDLE | if stored & regs::buf::ENABLE == 0 { regs::buf::IDLE } else { 0 };
             }
             if offset == regs::dp_tp_status(port) {
@@ -814,7 +830,7 @@ fn a_displayport_sinks_dpcd_and_edid_are_read_over_aux() {
     sink.defer = true;
     sim.sinks.insert(2, sink);
     // Deferred once, then answered.
-    assert_eq!(aux::sink(&mut sim, 2), Some(aux::Sink { revision: 0x12, max_bw_code: 0x14, max_lanes: 4, enhanced_framing: true, aux_rd_interval: 0, tps3: false }));
+    assert_eq!(aux::sink(&mut sim, 2), Some(aux::Sink { revision: 0x12, max_bw_code: 0x14, max_lanes: 4, enhanced_framing: true, aux_rd_interval: 0, tps3: false, rate_index: None }));
     let (bytes, n) = aux::edid(&mut sim, 2).unwrap();
     assert_eq!(&bytes[..n], &edid[..]);
     // A request's bytes as the data registers hold them: a native read of
@@ -1239,7 +1255,7 @@ fn what_the_hardware_cannot_do_is_refused_with_nothing_written() {
     assert_eq!(refused(&mut kms, dp), "its pixel clock is over the display's core clock");
     kms.backend_mut().cdclk_khz = 675_000;
     // A one-lane RBR sink: 1080p does not fit.
-    let narrow = aux::Sink { revision: 0x12, max_bw_code: 0x06, max_lanes: 1, enhanced_framing: false, aux_rd_interval: 0, tps3: false };
+    let narrow = aux::Sink { revision: 0x12, max_bw_code: 0x06, max_lanes: 1, enhanced_framing: false, aux_rd_interval: 0, tps3: false, rate_index: None };
     kms.backend_mut().outputs[1].sink = Some(narrow);
     let dp = kms.backend().screen(0, 1, mode_of(&DTD_1080P));
     assert_eq!(refused(&mut kms, dp), "more than the DisplayPort link carries");
@@ -1851,7 +1867,7 @@ fn a_cannon_point_laptops_panel_is_lit_by_its_own_registers() {
 }
 
 fn sim_clone(sim: &Sim) -> Sim {
-    Sim { regs: sim.regs.clone(), writes: vec![], now: sim.now, next_vblank: sim.next_vblank, ddc: sim.ddc.clone(), gmbus: vec![], gmbus_nak: false, gmbus_active: false, sinks: sim.sinks.clone(), pcode_busy: 0, aux_log: vec![], generation: sim.generation, pg0_at: sim.pg0_at, pw1_early: false, idle_at: BTreeMap::new(), idle_pending: vec![], violations: vec![], panel_on_a: true, reversed: 0, pch: panel::Pch::Spt }
+    Sim { regs: sim.regs.clone(), writes: vec![], now: sim.now, next_vblank: sim.next_vblank, ddc: sim.ddc.clone(), gmbus: vec![], gmbus_nak: false, gmbus_active: false, sinks: sim.sinks.clone(), pcode_busy: 0, aux_log: vec![], generation: sim.generation, pg0_at: sim.pg0_at, pw1_early: false, idle_at: BTreeMap::new(), idle_pending: vec![], violations: vec![], panel_on_a: true, reversed: 0, pch: panel::Pch::Spt, unpowered: 0 }
 }
 
 #[test]
@@ -1928,6 +1944,11 @@ fn the_firmwares_lane_reversal_is_kept_without_the_vbts_word() {
     assert!(kms.backend().outputs[1].board.lane_reversal);
     assert_eq!(kms.apply(kms_screen(&kms, 0, 1, &DTD_1080P)), Ok(()));
     assert!(kms.backend().registers.writes_to(regs::ddi_buf_ctl(2)).iter().all(|v| v & regs::buf::PORT_REVERSAL != 0));
+    // A port read as all ones (its power well off) says nothing.
+    let (mut sim, outputs) = desktop();
+    sim.unpowered = 1 << 2;
+    let found = probe(&mut sim, Generation::Nine, panel::Pch::Spt, Some(&outputs));
+    assert!(found.iter().all(|o| !o.board.lane_reversal));
 }
 
 #[test]
@@ -1978,4 +1999,42 @@ fn an_hbr2_sink_that_takes_pattern_3_equalizes_on_it() {
     let mut kms = device(desktop(), Generation::Nine);
     assert_eq!(kms.apply(kms_screen(&kms, 0, 1, &DTD_1080P)), Ok(()));
     assert!(kms.backend().registers.writes_to(regs::dp_tp_ctl(2)).iter().all(|v| v & regs::tp::PATTERN_MASK != regs::tp::PATTERN_3));
+}
+
+// --- k217-kms-2's third review ---------------------------------------------------
+
+#[test]
+fn an_hbr3_sink_and_an_edp_rate_table_get_the_rates_they_take() {
+    // An HBR3 monitor (MAX_LINK_RATE 0x1E): every rate here is below it,
+    // and 1080p goes out at the slowest that carries it. Before, 0x1E was
+    // no known code, the sink had no rate, and no mode could be set.
+    let (mut sim, outputs) = desktop();
+    sim.sinks.insert(2, Sink::new(0x1E, 4, edid_with(&[DTD_1080P, DTD_720P], false)));
+    let mut kms = device((sim, outputs), Generation::Nine);
+    assert_eq!(kms.apply(kms_screen(&kms, 0, 1, &DTD_1080P)), Ok(()));
+    assert_eq!(kms.backend().registers.sinks[&2].get(0x100), 0x06, "four RBR lanes carry it");
+    // An eDP 1.4 panel on DDI A: MAX_LINK_RATE 0, its rates in a table -
+    // 1.62, 2.16 (not made here), 2.7 and 5.4 Gbps at 0, 1, 2, 3. Two
+    // lanes: 1080p needs HBR2, chosen by its index (3), LINK_BW_SET 0.
+    let (mut sim, outputs) = laptop();
+    sim.sleep();
+    let mut panel = Sink::new(0x00, 2, edid_with(&[DTD_1080P], false));
+    for (i, rate) in [8100u16, 10800, 13500, 27000].iter().enumerate() {
+        let [lo, hi] = rate.to_le_bytes();
+        panel.dpcd.insert(0x010 + 2 * i as u32, lo);
+        panel.dpcd.insert(0x011 + 2 * i as u32, hi);
+    }
+    sim.sinks.insert(0, panel);
+    let mut kms = woken(sim, &outputs, Generation::Nine);
+    assert_eq!(kms.backend().outputs[0].sink.and_then(|s| s.rate_index), Some([Some(0), Some(2), Some(3)]));
+    assert_eq!(kms.apply(kms_screen(&kms, 0, 0, &DTD_1080P)), Ok(()));
+    let sink = &kms.backend().registers.sinks[&0];
+    assert_eq!((sink.get(0x100), sink.get(0x115)), (0, 3));
+    // TPS3 is a DPCD 1.2 feature: a 1.1 sink's bit 6 is not read as it.
+    let (mut sim, _) = desktop();
+    let mut old = Sink::new(0x0A, 4, edid_with(&[DTD_1080P], false));
+    old.dpcd.insert(0x000, 0x11);
+    old.dpcd.insert(0x002, 4 | 0x80 | 0x40);
+    sim.sinks.insert(2, old);
+    assert_eq!(aux::sink(&mut sim, 2).map(|s| s.tps3), Some(false));
 }

@@ -133,12 +133,12 @@ struct Started {
     aperture: Handle,
 }
 
-/// The PCH init named (`pch=DDDD`), if it did and it is one generation 9
-/// knows.
-fn pch_argument() -> Option<(u16, intel::panel::Pch)> {
+/// The PCH init named (`pch=DDDD`): None if it named none; Some(id,
+/// None) if this driver does not know it.
+fn pch_argument() -> Option<(u16, Option<intel::panel::Pch>)> {
     let arguments = taaj::arguments();
     let id = arguments.iter().find_map(|word| u16::from_str_radix(word.strip_prefix("pch=")?, 16).ok())?;
-    intel::panel::Pch::of_isa_bridge(id).map(|pch| (id, pch))
+    Some((id, intel::panel::Pch::of_isa_bridge(id)))
 }
 
 fn start(device: Handle) -> Result<Started, &'static str> {
@@ -188,12 +188,18 @@ fn start(device: Handle) -> Result<Started, &'static str> {
     let panel_named = from_vbt.as_ref().map_or(true, |outputs| outputs.iter().any(|o| o.internal || o.port == 0));
     let vdd = generation == intel::Generation::Nine && panel_named && intel::panel::vdd_on(&mut r);
     // The PCH: its ISA bridge's id from init, else guessed from ours.
+    let guess = intel::panel::Pch::of(id);
     let pch = match pch_argument() {
-        Some((_, pch)) => pch,
-        None => {
-            let guess = intel::panel::Pch::of(id);
+        Some((_, Some(pch))) => pch,
+        Some((pch_id, None)) => {
             if generation == intel::Generation::Nine {
-                println!("[igfx] the PCH not named: taken for {guess:?} from the graphics' id");
+                println!("[igfx] the PCH not recognised (id {pch_id:04x}), guessing {guess:?} from the graphics' id");
+            }
+            guess
+        }
+        None => {
+            if generation == intel::Generation::Nine {
+                println!("[igfx] the PCH not told, guessing {guess:?} from the graphics' id");
             }
             guess
         }

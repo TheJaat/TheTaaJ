@@ -340,7 +340,10 @@ pub fn probe<R: Registers>(r: &mut R, generation: Generation, pch: panel::Pch, f
         // (i915's saved_port_bits): a board without a VBT, or with one
         // older than version 184, keeps it (k217-kms-2's second review).
         // Only at a boot: a sleep clears it, and then the VBT alone says.
-        board.lane_reversal |= r.read(regs::ddi_buf_ctl(port)) & regs::buf::PORT_REVERSAL != 0;
+        // An all-ones read is a port whose power well is off (a Type-C
+        // port of generations 11-12 before its well): no word at all.
+        let ctl = r.read(regs::ddi_buf_ctl(port));
+        board.lane_reversal |= ctl != u32::MAX && ctl & regs::buf::PORT_REVERSAL != 0;
         // Generations 11-12: a combo port's AUX channel has its own power
         // well (k217-kms-2), requested before it is asked - a request
         // only, nothing the screen depends on.
@@ -623,8 +626,9 @@ impl<R: Registers> IntelDisplay<R> {
     /// rate its sink takes at its most lanes that carries it.
     fn link_for(&self, output: &Output, mode: &Mode) -> Option<(pll::LinkRate, u8)> {
         let sink = output.sink?;
-        let max = pll::rate_for_bw_code(sink.max_bw_code).map_or(0, |rate| rate.symbol_khz);
-        pll::RATES.iter().copied().filter(|rate| rate.symbol_khz <= max).find(|&rate| pll::link_carries(mode.clock_khz, 4, rate, sink.max_lanes)).map(|rate| (rate, sink.max_lanes))
+        // The rates the sink takes (`Sink::takes`: up to its code - HBR3's
+        // above HBR2 is every rate here - or its eDP 1.4 table's).
+        pll::RATES.iter().copied().filter(|rate| sink.takes(rate.bw_code)).find(|&rate| pll::link_carries(mode.clock_khz, 4, rate, sink.max_lanes)).map(|rate| (rate, sink.max_lanes))
     }
 
     /// One CRTC's own rules, for a whole mode set.

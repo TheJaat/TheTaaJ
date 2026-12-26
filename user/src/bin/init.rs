@@ -1709,8 +1709,8 @@ fn main() -> i64 {
     // as a machine has one screen the firmware set up.
     let mut bochs_device: Option<(PciDeviceInfo, [Handle; 3], usize)> = None;
     let mut screen_driver: &str = "";
-    // The first Intel ISA bridge's device id - the PCH's, as Linux's i915
-    // finds it (class 06, subclass 01): igfx is told it (k217-kms-2's
+    // The first Intel ISA bridge's device id that is a PCH igfx knows -
+    // as Linux's i915 finds it (class 06, subclass 01): igfx is told it (k217-kms-2's
     // second review), as the PCH numbers its GMBUS pins and has the
     // panel's registers, and is not the graphics' to guess.
     let mut isa_bridge: Option<u16> = None;
@@ -1791,7 +1791,9 @@ fn main() -> i64 {
             command_line[..command_line_len].copy_from_slice(&line[..command_line_len]);
             used = true;
         } else if let Some(mut info) = message.strip_prefix(b"pci").and_then(PciDeviceInfo::from_bytes) {
-            if isa_bridge.is_none() && info.vendor_id == 0x8086 && (info.class, info.subclass) == (0x06, 0x01) {
+            // The first that is a PCH igfx knows (another Intel ISA bridge
+            // may come first).
+            if isa_bridge.is_none() && info.vendor_id == 0x8086 && (info.class, info.subclass) == (0x06, 0x01) && devices::intel_display::panel::Pch::of_isa_bridge(info.device_id).is_some() {
                 isa_bridge = Some(info.device_id);
             }
             // Its configuration windows first, from the handle that is
