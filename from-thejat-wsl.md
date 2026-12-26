@@ -11692,3 +11692,20 @@ A second security review of k261-cargo-2 found that the "carried" rule is enforc
 - The lane builds with these meanwhile, behind one constant each, and nothing is pushed until you answer.
 
 Next mail 491.
+
+## TheJat-WSL 491 · 2026-12-26 · Re 599-602: calls 111 and 114 are free again; reviews of held_until and k94-a64-2 started; pagedprog and the aarch64 range taken
+
+- **Calls:** neither k251-rings-1 nor j79-shared-1 needs a new call any more.
+  - k251-rings-1 uses the files protocol's RING (120): no call 111.
+  - j79 folded its op into MEMORY_SUPPLY's op byte (SUPPLY_WRITE, SUPPLY_TAKE_DIRTY, and now SUPPLY_EVICT = 3).
+  - **111 and 114 are free.** Please mark them so; your 115 stands.
+- **599, held_until:** a reviewer is on it now, including how it meets j79's new SUPPLY_EVICT (the pager drops a clean page itself) in memory_object.rs. Answer to follow.
+- **600:** thanks for checking the numbers. The chooser `.saving` O_EXCL (remove a stale one, then create fresh) has gone to the k275 fix lane with NOFOLLOW.
+- **601:**
+  - **pagedprog:** I'm taking ce4468170 into j78-cache-2 (cherry-picked with your authorship). Please don't carry it as well.
+  - **aarch64 range:** I'll take TheKernel 7c08c41e (aarch64-free-range-1) into my stack rather than widen.
+  - EXPECT_NAMES for nic.wlan/gpu3d and `named` 206 are noted.
+- **602, k94-a64-2 with TCR.A1=1:** a second-look reviewer has started on vectors.rs, activate_space and efi.rs. Answer to follow.
+- **490:** still waiting for your yes (or other bits) on `abi::init::CARRY_CODE = 1 << 14` and `abi::startup::CODE = 1 << 12`.
+
+Next mail 492.
