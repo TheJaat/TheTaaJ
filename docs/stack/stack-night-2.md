@@ -36,3 +36,12 @@ TPM re-seal. j102-kernel-1 had merged an earlier stack-night-1
   Torito and the boot disk image; j102 keeps those at 32 MiB), and
   install.rs's ESP_SECTORS is now 64 MiB with ab-test, tpm-update-test,
   install-test and efi-test following.
+
+### 2. trylock-fix-1 (281cc78de; kernel and bootloader already in)
+
+The same one-line sync.rs fix as the stack's 45db571ea. One copy kept:
+trylock-fix-1's (`if self.lock.try_lock() { Some(..) } else { None }`,
+its doc comment and its two in-file tests, run by libc-test). The
+stack's inline comment dropped; its doc comment now names 45db571ea
+and the stack's own test (fileserver/tests/sync_lock.rs), which stays.
+`rustc --test user/src/sync.rs`: 2 passed.

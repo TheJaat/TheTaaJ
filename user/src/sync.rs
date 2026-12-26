@@ -86,13 +86,20 @@ impl<T> Mutex<T> {
     }
 
     /// The value, if the lock is free now; None without waiting if not.
+    ///
+    /// Not `try_lock().then_some(MutexGuard { .. })`: then_some's
+    /// argument is made whether or not the lock was taken, and a guard
+    /// made and dropped on the way to None unlocked the lock another
+    /// thread held (trylock-fix-1) - every try_lock that found the lock
+    /// held set it free under its holder, and two threads were inside.
+    /// (The stack's own copy of this fix, 45db571ea, is its test
+    /// fileserver/tests/sync_lock.rs; this one kept.)
     pub fn try_lock(&self) -> Option<MutexGuard<'_, T>> {
-        // `then`, not `then_some`: then_some's guard is built whether or
-        // not the lock was taken, and a guard not returned is dropped at
-        // once - its Drop unlocks, so every failed try_lock freed a lock
-        // another thread held (TheJat-WSL's mail 506; on main since
-        // 2026-11-26). Tested on the host: fileserver/tests/sync_lock.rs.
-        self.lock.try_lock().then(|| MutexGuard { mutex: self })
+        if self.lock.try_lock() {
+            Some(MutexGuard { mutex: self })
+        } else {
+            None
+        }
     }
 }
 
@@ -119,5 +126,50 @@ impl<T> DerefMut for MutexGuard<'_, T> {
 impl<T> Drop for MutexGuard<'_, T> {
     fn drop(&mut self) {
         self.mutex.lock.unlock();
+    }
+}
+
+// Host tests (make libc-test: `rustc --test user/src/sync.rs`). The
+// futex calls are the kernel's; here, alone, a wait returns at once and
+// a wake does nothing - the tests take no lock that is waited for.
+#[cfg(test)]
+fn futex_wait(_word: &AtomicU32, _expected: u32, _deadline: u64) -> Result<(), ()> {
+    Ok(())
+}
+
+#[cfg(test)]
+fn futex_wake(_word: &AtomicU32, _count: u32) -> u64 {
+    0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_try_lock_that_finds_the_lock_held_leaves_it_held() {
+        let mutex = Mutex::new(5);
+        let held = mutex.lock();
+        assert!(mutex.try_lock().is_none());
+        // The first failed try left it held: so does the second.
+        assert!(mutex.try_lock().is_none(), "a failed try_lock set the holder's lock free");
+        assert_eq!(*held, 5);
+        drop(held);
+        let mut taken = mutex.try_lock().expect("free once its holder let go");
+        *taken = 6;
+        assert!(mutex.try_lock().is_none(), "held by the try_lock that took it");
+        drop(taken);
+        assert_eq!(*mutex.lock(), 6);
+    }
+
+    #[test]
+    fn a_lock_held_and_tried_is_not_free() {
+        let lock = Lock::new();
+        lock.lock();
+        assert!(!lock.try_lock());
+        assert!(!lock.try_lock());
+        lock.unlock();
+        assert!(lock.try_lock());
+        lock.unlock();
     }
 }
