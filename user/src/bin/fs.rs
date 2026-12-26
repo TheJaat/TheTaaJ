@@ -349,6 +349,12 @@ fn ready<D: BlockDevice>(mut store: DiskStore<D>, sectors: u64, discards: Option
     if u64::from(store.total_blocks()) * SECTORS_PER_BLOCK > sectors {
         return Err(NoVolume::None(format!("the volume says it has {} blocks; the disk is smaller", store.total_blocks())));
     }
+    // The older superblock slot taken (taajfs-fallback-1): said whatever
+    // `say` is, before anything is written - the first commit goes over
+    // the slot passed over, and this line is what is left of it.
+    if let Some(why) = store.fallen_back() {
+        println!("[fs] TAAJFS FELL BACK TO THE OLDER SUPERBLOCK SLOT: {why}");
+    }
     // A file's time is the machine's (TaajFS version 6): the real-time
     // clock at boot, and the counter since.
     store.set_clock(taaj::realtime_ns);

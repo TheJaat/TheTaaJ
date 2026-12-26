@@ -290,6 +290,14 @@ impl<D: BlockDevice> DiskStore<D> {
         self.volume.superblock().total_blocks
     }
 
+    /// Why the mount took the older superblock slot, if it did
+    /// (taajfs-fallback-1, `Volume::fallen_back`): the newer one's root or
+    /// free map does not read. For the service to say at once - the next
+    /// commit writes over the slot passed over.
+    pub fn fallen_back(&self) -> Option<&str> {
+        self.volume.fallen_back()
+    }
+
     /// Unmounts, handing the device back.
     pub fn into_device(self) -> D {
         self.volume.into_device()

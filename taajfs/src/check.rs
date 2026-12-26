@@ -1060,6 +1060,11 @@ pub struct Report {
     /// power cut - or a block it wrote damaged since, which this cannot
     /// tell apart. Not a problem: the live slot is whole; but said.
     pub passed_over: Option<usize>,
+    /// Why the live slot is not `live_slot`'s pick (taajfs-fallback-1):
+    /// a mount cannot read that one's root or free map (`mount_needs`),
+    /// and takes this one - `fallback_words`. With it, `passed_over`
+    /// (if set) was passed over for this, not for its record.
+    pub fallen_back: Option<String>,
 }
 
 impl Report {
@@ -1103,10 +1108,48 @@ pub fn live_slot<D: BlockDevice>(device: &mut D, a: &Superblock, b: &Superblock)
     }
 }
 
+/// What a mount needs of a slot beyond its superblock and its record
+/// (taajfs-fallback-1): its root's first block, read through the check
+/// its superblock carries (on a volume with copies, J116, its copy will
+/// do); and its free map whole - or, as a mount then makes the map again
+/// from the tree, every metadata block of the tree (data blocks are not
+/// read). Err: what does not read, in words. `Volume::mount` does the
+/// same steps on its own reads; the tests hold the two to one answer.
+pub fn mount_needs<D: BlockDevice>(device: &mut D, sb: &Superblock) -> core::result::Result<(), String> {
+    let root = (sb.root_dir, sb.root_check);
+    let mut walker = Walker::new(device, *sb);
+    walker.verify_data = false;
+    walker.read_meta(root, "").map_err(|why| format!("its root's first block: {why}"))?;
+    let map = if sb.free_map() == 0 {
+        String::from("it keeps none on the disk")
+    } else {
+        match read_map(walker.device, sb) {
+            Ok(_) => return Ok(()),
+            Err(why) => why,
+        }
+    };
+    let whole = walker.walk(root, &mut |_| {});
+    let damage = walker.problems.iter().find(|p| matches!(p.kind, Kind::Root | Kind::Directory | Kind::Damaged));
+    match (whole, damage) {
+        (true, None) => Ok(()),
+        (_, Some(problem)) => Err(format!("its free map does not read ({map}), and the tree to make it again from does not either: {}: {}", display(&problem.path), problem.what)),
+        (false, None) => Err(format!("its free map does not read ({map}), and the tree to make it again from does not either")),
+    }
+}
+
 /// Reads both superblock slots, and which is live: the newest valid
 /// one whose commit landed whole (`live_slot`; on a tie, slot A, as a
 /// mount takes). Err: no valid one.
 pub fn slots<D: BlockDevice>(device: &mut D) -> core::result::Result<([Slot; 2], usize), String> {
+    slots_why(device).map(|(slots, live, _)| (slots, live))
+}
+
+/// `slots`, and the slot a mount takes as a mount takes it
+/// (taajfs-fallback-1): `live_slot`'s pick, unless a mount cannot read
+/// it (`mount_needs`) and can read the other valid slot - then the
+/// other, and why, in words. Both unreadable: `live_slot`'s pick, no
+/// words (a mount refuses the volume; a check reports what it finds).
+pub fn slots_why<D: BlockDevice>(device: &mut D) -> core::result::Result<([Slot; 2], usize, Option<String>), String> {
     let mut slots = [Slot { letter: 'A', number: SUPER_A, sb: None }, Slot { letter: 'B', number: SUPER_B, sb: None }];
     for slot in slots.iter_mut() {
         let mut block = empty_block();
@@ -1114,18 +1157,35 @@ pub fn slots<D: BlockDevice>(device: &mut D) -> core::result::Result<([Slot; 2],
             slot.sb = Some(Superblock::parse(&block));
         }
     }
-    match (slots[0].sb, slots[1].sb) {
-        (Some(a), Some(b)) => Ok((slots, live_slot(device, &a, &b))),
-        (Some(_), None) => Ok((slots, 0)),
-        (None, Some(_)) => Ok((slots, 1)),
-        (None, None) => Err("no valid superblock in either slot".to_string()),
+    let live = match (slots[0].sb, slots[1].sb) {
+        (Some(a), Some(b)) => live_slot(device, &a, &b),
+        (Some(_), None) => return Ok((slots, 0, None)),
+        (None, Some(_)) => return Ok((slots, 1, None)),
+        (None, None) => return Err("no valid superblock in either slot".to_string()),
+    };
+    let other = 1 - live;
+    let (taken, passed) = (slots[live].sb.expect("valid"), slots[other].sb.expect("valid"));
+    let Err(why) = mount_needs(device, &taken) else {
+        return Ok((slots, live, None));
+    };
+    if mount_needs(device, &passed).is_err() {
+        return Ok((slots, live, None));
     }
+    let said = fallback_words(slots[other].letter, passed.generation, slots[live].letter, taken.generation, &why);
+    Ok((slots, other, Some(said)))
+}
+
+/// What a mount that fell back says (fs's console, fsck's line): the
+/// slot taken, the slot passed over, and why.
+pub fn fallback_words(taken: char, taken_generation: u32, passed: char, passed_generation: u32, why: &str) -> String {
+    let lost = if passed_generation > taken_generation { format!(" - what slot {passed}'s commit changed is lost,") } else { String::from(" -") };
+    format!("slot {taken} (generation {taken_generation}) taken, not slot {passed} (generation {passed_generation}): {why}{lost} and the next commit writes over slot {passed}")
 }
 
 /// Checks the volume on `device`: everything the live tree reaches, and
 /// the free map. Err: it cannot be checked at all (no valid superblock).
 pub fn check<D: BlockDevice>(device: &mut D) -> core::result::Result<Report, String> {
-    let (slots, live) = slots(device)?;
+    let (slots, live, fallen_back) = slots_why(device)?;
     let sb = slots[live].sb.expect("the live slot is valid");
     let mut walker = Walker::new(device, sb);
     let whole = walker.walk((sb.root_dir, sb.root_check), &mut |_| {});
@@ -1245,9 +1305,11 @@ pub fn check<D: BlockDevice>(device: &mut D) -> core::result::Result<Report, Str
         fallback,
         quotas,
         passed_over: match (slots[0].sb, slots[1].sb) {
+            _ if fallen_back.is_some() => Some(1 - live),
             (Some(a), Some(b)) => Some(if b.generation > a.generation { 1 } else { 0 }).filter(|&newer| newer != live),
             _ => None,
         },
+        fallen_back,
     })
 }
 
@@ -1279,6 +1341,24 @@ pub fn repair<D: BlockDevice>(mut device: D) -> core::result::Result<(D, Vec<Str
             Ok(report) => report,
             Err(why) => return Err((device, why)),
         };
+        // A mount takes the older slot (taajfs-fallback-1): asked to
+        // repair, its tree is made the volume's by a commit, which goes
+        // over the slot passed over - the next mount needs no fallback.
+        if let Some(why) = &report.fallen_back {
+            let slot = report.slots[report.live];
+            let sb = slot.sb.expect("the live slot is valid");
+            let mut volume = match Volume::open_for_repair(device, slot.number, &report.reached, report.newest) {
+                Ok(volume) => volume,
+                Err((device, error)) => return Err((device, format!("cannot open the volume to repair it: {error}"))),
+            };
+            let result = volume.finish_repair();
+            device = volume.into_device();
+            if let Err(error) = result {
+                return Err((device, format!("taking slot {}'s tree: {error}", slot.letter)));
+            }
+            done.push(format!("{why}: slot {}'s tree (generation {}) is the volume's now", slot.letter, sb.generation));
+            continue;
+        }
         if report.is_clean() {
             return Ok((device, done, report));
         }
@@ -1732,13 +1812,18 @@ mod tests {
         let root = v.superblock().root_dir;
         let mut device = v.into_device();
         flip(&mut device, root);
+        // The live slot is the one a mount takes (taajfs-fallback-1): the
+        // other, whole - and why.
         let report = checked(&mut device);
-        assert_eq!(found(&report), [(String::new(), Kind::Root)]);
-        assert!(report.fallback.is_some());
+        assert_eq!(found(&report), []);
+        assert_eq!(report.passed_over, Some(1 - report.live));
+        assert!(report.fallen_back.as_ref().unwrap().contains(&format!("its root's first block: block {root} is not what was written")), "{:?}", report.fallen_back);
         let (mut v, done) = repaired(device);
-        assert!(done[0].contains("is the volume's now"), "{done:?}");
+        assert!(done.len() == 1 && done[0].contains("is the volume's now"), "{done:?}");
         assert_eq!(read(&mut v, "before"), b"in both trees");
         assert!(v.lookup("after").is_err(), "the newest change is lost");
+        let v = Volume::mount(v.into_device()).unwrap();
+        assert!(v.fallen_back().is_none(), "the repair's commit went over the slot passed over");
         // Both slots unreadable at the root: nothing to fall back to.
         let mut v = populated(8);
         v.put("x", b"x").unwrap();

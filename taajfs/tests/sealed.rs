@@ -272,7 +272,14 @@ impl BlockDevice for Reads {
 /// What reading the whole volume on `disk` gives: its tree, or the
 /// first error.
 fn read_whole(crypto: &Test, disk: MemDevice) -> Result<BTreeMap<String, Vec<u8>>, String> {
+    read_whole_how(crypto, disk).map(|(t, _)| t)
+}
+
+/// `read_whole`, and whether the mount took the older slot for the
+/// newer one's root or map (taajfs-fallback-1).
+fn read_whole_how(crypto: &Test, disk: MemDevice) -> Result<(BTreeMap<String, Vec<u8>>, bool), String> {
     let mut v = mounted(crypto, disk).map_err(|e| e.to_string())?;
+    let fell_back = v.fallen_back().is_some();
     let t = tree(&mut v).map_err(|e| e.to_string())?;
     // The snapshot's names too: its tree is read through its own blocks.
     let mut t = t;
@@ -281,7 +288,7 @@ fn read_whole(crypto: &Test, disk: MemDevice) -> Result<BTreeMap<String, Vec<u8>
             t.insert(format!("@before/{directory}/{}", file.name), file.size.to_le_bytes().to_vec());
         }
     }
-    Ok(t)
+    Ok((t, fell_back))
 }
 
 #[test]
@@ -340,12 +347,15 @@ fn a_flipped_bit_in_any_block_is_found_or_read_from_a_copy_and_never_read_as_dat
                 _ if live => "block in use",
                 _ => "free block",
             };
-            match read_whole(&crypto, damaged) {
-                Ok(got) => {
+            match read_whole_how(&crypto, damaged) {
+                Ok((got, fell_back)) => {
                     assert_eq!(got, expected, "copies {copies}: block {number} ({kind}) damaged: read as other data");
                     // A block in use is read only through its seal: it
-                    // passed only from its copy.
-                    if kind == "block in use" && !copies {
+                    // passed only from its copy - or the newer slot's root
+                    // or map, its seal not holding, passed the mount to the
+                    // older slot, whose tree reads the same (taajfs-
+                    // fallback-1).
+                    if kind == "block in use" && !copies && !fell_back {
                         panic!("block {number}, in use, damaged and read without an error");
                     }
                 }

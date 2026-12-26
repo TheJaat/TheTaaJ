@@ -1460,6 +1460,9 @@ pub struct Volume<D: BlockDevice> {
     /// The block the commit under way writes its record to (version 22,
     /// j115-3), while its free map is worked out: marked in that map.
     next_record: Option<u32>,
+    /// Why this mount took the older slot (taajfs-fallback-1): the newer
+    /// one's root or free map does not read. `check::fallback_words`.
+    fallen_back: Option<String>,
 }
 
 /// The most answers `NameCache` keeps before it starts again: each is
@@ -1628,27 +1631,108 @@ impl<D: BlockDevice> Volume<D> {
     ///
     /// Takes the device by value: the volume owns it from now on, so
     /// nothing else can write to the disk behind the volume's back.
+    ///
+    /// A slot whose root or free map does not read (`mount_slot`: a
+    /// checksum, or damage that makes no sense) is passed over for the
+    /// other valid slot, if that one reads (taajfs-fallback-1): a disk
+    /// whose cache acked flushes it then lost (K214's `lies`) leaves a
+    /// newer superblock over a tree that never landed. `fallen_back`
+    /// says so. Nothing is written: the next commit goes over the slot
+    /// passed over, as every commit goes over the slot not mounted. Not
+    /// for a device error (a disk gone for a moment must not roll the
+    /// volume back), and both slots failing is the first one's error.
     pub fn mount(device: D) -> Result<Volume<D>> {
-        let mut volume = Self::open(device, None).map_err(|(_, error)| error)?;
-        // Version 7: the map on the disk, if it reads as a sound one;
-        // else - or below version 7 - the walk of the whole tree.
-        if volume.sb.free_map() == 0 || volume.read_free_map().is_err() {
-            volume.map = None;
-            volume.stale_map = volume.named_by_map();
-            volume.rebuild_free_map()?;
-        }
-        #[cfg(test)]
-        if volume.map.is_some() {
-            // The map read is what the walk finds - and the newest time
-            // it keeps is at least the newest any inode holds.
-            let newest = volume.newest;
-            volume.newest = 0;
-            volume.check_against_walk("the free map on the disk is not the tree's")?;
-            assert!(newest >= volume.newest, "the map's newest time is older than an inode's");
-            volume.newest = newest;
-        }
+        let mut volume = match Self::mount_slot(device, None) {
+            Ok(volume) => volume,
+            Err((device, error, tried)) => {
+                let Some((tried, tried_sb)) = tried.filter(|_| damage(&error)) else {
+                    return Err(error);
+                };
+                // (The other slot not valid: `open` finds no superblock
+                // there, and the first error is the answer.)
+                let other = if tried == SUPER_A { SUPER_B } else { SUPER_A };
+                match Self::mount_slot(device, Some(other)) {
+                    Ok(mut volume) => {
+                        let letter = |slot| if slot == SUPER_A { 'A' } else { 'B' };
+                        let tree = match tried_sb.free_map() {
+                            0 => "the tree its free map is made from does not read",
+                            _ => "its free map does not read, and the tree to make it again from does not either",
+                        };
+                        let why = match &error {
+                            Error::Checksum(number) if *number == tried_sb.root_dir => format!("its root's first block: block {number} is not what was written (its checksum does not match)"),
+                            Error::Checksum(number) => format!("{tree}: block {number} is not what was written (its checksum does not match)"),
+                            Error::Corrupt(what) => format!("{tree}: {what}"),
+                            Error::Magic => format!("{tree}: a block of it is not what it should be"),
+                            other => format!("{tree}: {other}"),
+                        };
+                        volume.fallen_back = Some(crate::check::fallback_words(letter(other), volume.sb.generation, letter(tried), tried_sb.generation, &why));
+                        volume
+                    }
+                    Err(_) => return Err(error),
+                }
+            }
+        };
         volume.load_quotas()?;
         Ok(volume)
+    }
+
+    /// Why this mount took the older slot (taajfs-fallback-1), in
+    /// words for a console: the slot taken, the one passed over and
+    /// what of it does not read. None: the slot a mount takes first.
+    pub fn fallen_back(&self) -> Option<&str> {
+        self.fallen_back.as_deref()
+    }
+
+    /// `mount`'s steps on one slot (`slot`, or `open`'s pick): the
+    /// superblock, its root's first block through its check, and the
+    /// free map - the one on the disk if it reads as a sound one, else
+    /// (or below version 7) the walk of the whole tree. What
+    /// `check::mount_needs` checks, on the volume's own reads. Err: the
+    /// device back, why, and the slot tried (None: no valid one).
+    #[allow(clippy::type_complexity)]
+    fn mount_slot(device: D, slot: Option<u32>) -> core::result::Result<Volume<D>, (D, Error, Option<(u32, Superblock)>)> {
+        let mut volume = Self::open(device, slot).map_err(|(device, error)| (device, error, None))?;
+        let tried = Some((volume.slot, volume.sb));
+        match volume.mount_map() {
+            Ok(()) => Ok(volume),
+            Err(error) => Err((volume.into_device(), error, tried)),
+        }
+    }
+
+    /// The root's first block read through its check, then the free map
+    /// (`mount_slot`).
+    fn mount_map(&mut self) -> Result<()> {
+        // One block: a mount whose map reads never read the root before,
+        // and a superblock over a root that never landed was taken
+        // (taajfs-fallback-1).
+        self.read_checked((self.sb.root_dir, self.sb.root_check))?;
+        // Version 7: the map on the disk, if it reads as a sound one;
+        // else - or below version 7 - the walk of the whole tree.
+        if self.sb.free_map() == 0 || self.read_free_map().is_err() {
+            self.map = None;
+            self.stale_map = self.named_by_map();
+            self.rebuild_free_map()?;
+        }
+        #[cfg(test)]
+        if self.map.is_some() {
+            // The map read is what the walk finds - and the newest time
+            // it keeps is at least the newest any inode holds.
+            let newest = self.newest;
+            let kept = (self.used.clone(), self.used_count, self.fresh.clone());
+            self.newest = 0;
+            match self.check_against_walk("the free map on the disk is not the tree's") {
+                // A tree damaged under a map that reads: a mount never
+                // walks it (the test build's walk is no mount's), so it is
+                // no reason to fall back, nor something to compare.
+                Err(error) if damage(&error) => (self.used, self.used_count, self.fresh) = kept,
+                result => {
+                    result?;
+                    assert!(newest >= self.newest, "the map's newest time is older than an inode's");
+                }
+            }
+            self.newest = newest;
+        }
+        Ok(())
     }
 
     /// The volume, its superblocks read but no free map yet: the newest
@@ -1750,6 +1834,7 @@ impl<D: BlockDevice> Volume<D> {
             ceiling: u32::MAX,
             names: Lock::default(),
             next_record: None,
+            fallen_back: None,
             #[cfg(test)]
             depths: (INODE8_POINTERS, INODE8_POINTERS * INDEX8_POINTERS),
             #[cfg(test)]
@@ -9880,6 +9965,22 @@ mod tests {
         Volume::mount(device).unwrap()
     }
 
+    /// A tree damaged in the newest slot: refused (Corrupt) where that
+    /// slot is the only one; with the older slot there, the mount takes
+    /// that one and says why (taajfs-fallback-1).
+    fn refused_at_mount(device: MemDevice) {
+        let sbs: Vec<(u32, Superblock)> =
+            [SUPER_A, SUPER_B].into_iter().filter(|&n| Superblock::block_is_valid(&device.blocks[n as usize])).map(|n| (n, Superblock::parse(&device.blocks[n as usize]))).collect();
+        assert_eq!(sbs.len(), 2, "two slots");
+        let newest = if sbs[1].1.generation > sbs[0].1.generation { sbs[1].0 } else { sbs[0].0 };
+        let mut alone = MemDevice { blocks: device.blocks.clone(), writes_left: None };
+        alone.blocks[if newest == SUPER_A { SUPER_B } else { SUPER_A } as usize] = empty_block();
+        assert!(matches!(Volume::mount(alone), Err(Error::Corrupt(_))), "the damaged slot alone mounted");
+        let v = Volume::mount(device).expect("the older slot mounts");
+        assert_ne!(v.slot, newest);
+        assert!(v.fallen_back().unwrap().contains("does not read"), "{:?}", v.fallen_back());
+    }
+
     /// The version each valid superblock slot says.
     fn slot_versions(device: &MemDevice) -> Vec<u32> {
         [SUPER_A, SUPER_B]
@@ -10136,12 +10237,12 @@ mod tests {
         // More blocks than its index blocks could name.
         let mut device = MemDevice { blocks: good.blocks.clone(), writes_left: None };
         put_u32(&mut device.blocks[inode], 12, u32::MAX);
-        assert!(matches!(Volume::mount(device), Err(Error::Corrupt(_))));
+        refused_at_mount(device);
 
         // An index block outside the volume.
         let mut device = MemDevice { blocks: good.blocks.clone(), writes_left: None };
         put_u32(&mut device.blocks[inode], 16, BIG_TOTAL + 1);
-        assert!(matches!(Volume::mount(device), Err(Error::Corrupt(_))));
+        refused_at_mount(device);
     }
 
     #[test]
@@ -10922,7 +11023,7 @@ mod tests {
         let mut device = v.into_device();
         let back = DirEntry::new("back", root, 0, TYPE_DIR);
         device.blocks[inside as usize] = DirBlock::new(vec![back], 0).to_block();
-        assert!(matches!(Volume::mount(device), Err(Error::Corrupt(_))));
+        refused_at_mount(device);
 
         // Two names for one directory.
         let mut v = fresh();
@@ -10935,7 +11036,7 @@ mod tests {
             DirEntry::new("two", shared, 0, TYPE_DIR),
         ];
         device.blocks[root as usize] = DirBlock::new(entries, 0).to_block();
-        assert!(matches!(Volume::mount(device), Err(Error::Corrupt(_))));
+        refused_at_mount(device);
     }
 
     /// A slot whose inode is 0 is unused: never a name, whether it is
@@ -12204,11 +12305,16 @@ mod tests {
         flip(&mut v, h.inode);
         says_checksum(v.lookup("h/n7"), h.inode);
 
-        // A mount of a damaged volume refuses the tree, not just a file:
-        // the walk of the test build reads every directory and inode.
+        // A mount reads the root and the map, not the tree under them
+        // (taajfs-fallback-1: the test build's walk no longer refuses
+        // what the mount never reads): the newer tree is taken, and the
+        // damaged directory is that directory's error.
         let mut device = MemDevice { blocks: base.blocks.clone(), writes_left: None };
         device.blocks[d as usize][200] ^= 1;
-        says_checksum(Volume::mount(device).map(|_| ()), d);
+        let mut v = Volume::mount(device).unwrap();
+        assert!(v.fallen_back().is_none());
+        says_checksum(v.lookup("d/g"), d);
+        assert_eq!(contents(&mut v, "f"), pattern(3 * BLOCK_SIZE, 8));
     }
 
     #[test]
@@ -18912,6 +19018,331 @@ mod tests {
         device.blocks[older as usize][0] ^= 1;
         let mut v = Volume::mount(device).unwrap();
         assert_eq!(contents(&mut v, "third"), b"3", "neither record holds: the newest slot");
+    }
+
+    // ---- taajfs-fallback-1: the older slot when the newer's root or map
+    // does not read ---------------------------------------------------
+
+    /// What the newer commit of `two_slots` writes: more blocks than a
+    /// record lists, so its record is empty and holds whatever else did
+    /// not land - seed 60's case (a commit whose record lists its root
+    /// and map is passed over for them already, `live_slot`).
+    fn third() -> Vec<u8> {
+        pattern((RECORD_MAX + 40) * BLOCK_SIZE + 5, 4)
+    }
+
+    /// Two commits over `recording_base`: "second" in the older slot's
+    /// tree, "third" (`third()`) added by the newer, under an empty
+    /// record. The device, the newer slot's number and its superblock.
+    fn two_slots(copies: bool) -> (MemDevice, u32, Superblock) {
+        two_slots_of(BIG_TOTAL, copies)
+    }
+
+    /// `two_slots` on a volume of `total` blocks.
+    fn two_slots_of(total: u32, copies: bool) -> (MemDevice, u32, Superblock) {
+        let base = recording_base_with(total, copies);
+        let mut v = Volume::mount(MemDevice { blocks: base, writes_left: None }).unwrap();
+        v.put("second", b"2").unwrap();
+        v.put("third", &third()).unwrap();
+        let (slot, sb) = (v.slot, v.sb);
+        if let Some((record, _)) = sb.record() {
+            assert_eq!(CommitRecord::parse(&v.device.blocks[record as usize]).unwrap().blocks, [], "an empty record");
+        }
+        (v.into_device(), slot, sb)
+    }
+
+    /// What fsck and a mount say of `device`: the slot fsck says is live
+    /// (its number) and why it fell back, if it did; the mount's slot and
+    /// why, or its error. The two must name one slot.
+    fn fsck_and_mount(device: MemDevice) -> (Result<Volume<MemDevice>>, Option<String>) {
+        let mut device = device;
+        let (slots, live, said) = crate::check::slots_why(&mut device).unwrap();
+        let mounted = Volume::mount(device);
+        if let Ok(v) = &mounted {
+            assert_eq!(v.slot, slots[live].number, "fsck and the mount take one slot: fsck {said:?}, mount {:?}", v.fallen_back());
+            assert_eq!(v.fallen_back().is_some(), said.is_some(), "fsck and the mount both fell back, or neither: {said:?} / {:?}", v.fallen_back());
+        }
+        (mounted, said)
+    }
+
+    /// The older tree, read back as it was: "second", and nothing the
+    /// newer commit made.
+    fn older_tree_read(v: &mut Volume<MemDevice>, said: &str) {
+        assert_eq!(contents(v, "second"), b"2", "{said}");
+        assert_eq!(contents(v, "old"), b"before", "{said}");
+        assert!(matches!(v.lookup("third"), Err(Error::NotFound)), "{said}: the newer commit's file read");
+    }
+
+    /// The newer slot's root's first block not what was written (K214's
+    /// `lies`, seed 60: block 7185): a mount and fsck take the older slot,
+    /// say why, and read its tree as it was; fsck finds it clean.
+    #[test]
+    fn a_newer_slot_whose_root_does_not_read_falls_back_to_the_older() {
+        let (mut device, newer, sb) = two_slots(false);
+        device.blocks[sb.root_dir as usize][64] ^= 0x20;
+        let (mounted, said) = fsck_and_mount(device);
+        let mut v = mounted.expect("the older slot mounts");
+        assert_ne!(v.slot, newer);
+        assert_eq!(v.sb.generation + 1, sb.generation);
+        let why = v.fallen_back().unwrap().to_string();
+        let letter = if newer == SUPER_A { 'A' } else { 'B' };
+        assert!(why.contains(&format!("not slot {letter} (generation {})", sb.generation)), "{why}");
+        assert!(why.contains(&format!("its root's first block: block {} is not what was written", sb.root_dir)), "{why}");
+        assert!(said.unwrap().contains(&format!("block {}", sb.root_dir)));
+        older_tree_read(&mut v, "root");
+        let mut device = v.into_device();
+        let report = crate::check::check(&mut device).unwrap();
+        assert!(report.is_clean(), "{:?}", report.problems.iter().map(|p| &p.what).collect::<Vec<_>>());
+        assert_eq!(report.passed_over, Some(1 - report.live));
+        assert!(report.fallen_back.is_some());
+    }
+
+    /// Each block of the newer slot's free map, and with it a block of
+    /// the tree the newer commit wrote (the map is made again from the
+    /// tree, so a map alone is no reason): the older slot. The same map
+    /// block alone: the newer tree, whole, its map made again - no
+    /// fallback, nothing lost.
+    #[test]
+    fn a_newer_slot_whose_map_and_tree_do_not_read_falls_back() {
+        // Big enough for a chunk after the index.
+        let (mut base, _, sb) = two_slots_of((crate::format::INLINE8_BITS + 200) as u32, false);
+        let map = crate::check::read_map(&mut base, &sb).unwrap();
+        let older = {
+            let (slots, live, _) = crate::check::slots_why(&mut base).unwrap();
+            slots[1 - live].sb.unwrap()
+        };
+        let older_map = crate::check::read_map(&mut base, &older).unwrap();
+        // A tree block only the newer commit wrote: "third"'s inode.
+        let deep = {
+            let mut v = Volume::mount(MemDevice { blocks: base.blocks.clone(), writes_left: None }).unwrap();
+            v.lookup("third").unwrap().inode
+        };
+        let mut tried = 0;
+        // Each block of the map, its own and those it shares with the
+        // older slot's (a chunk no commit since changed): a shared one
+        // makes the older slot walk its tree for its map, and still mount.
+        let mut shared = 0;
+        for &block in &map.blocks {
+            shared += usize::from(older_map.blocks.contains(&block));
+            tried += 1;
+            // The map alone.
+            let mut device = MemDevice { blocks: base.blocks.clone(), writes_left: None };
+            device.blocks[block as usize][300] ^= 1;
+            let (mounted, said) = fsck_and_mount(device);
+            let mut v = mounted.unwrap_or_else(|e| panic!("map block {block} alone: {e}"));
+            assert!(said.is_none() && v.fallen_back().is_none(), "map block {block} alone: fell back");
+            assert_eq!(contents(&mut v, "third"), third());
+            // The map and the tree.
+            let mut device = MemDevice { blocks: base.blocks.clone(), writes_left: None };
+            device.blocks[block as usize][300] ^= 1;
+            device.blocks[deep as usize][300] ^= 1;
+            let (mounted, said) = fsck_and_mount(device);
+            let mut v = mounted.unwrap_or_else(|e| panic!("map block {block} and the tree: {e}"));
+            let why = v.fallen_back().unwrap_or_else(|| panic!("map block {block} and the tree: no fallback")).to_string();
+            assert!(why.contains(&format!("block {deep} is not what was written")), "{why}");
+            assert!(said.unwrap().contains("its free map does not read"));
+            older_tree_read(&mut v, &format!("map block {block}"));
+        }
+        assert!(tried >= 2 && shared < tried, "{tried} map blocks, {shared} shared");
+    }
+
+    /// The newer tree damaged under a map that reads (a file's inode, an
+    /// index block, its data): the mount never reads it and takes the
+    /// newer slot - the damage is that file's error, and fsck's to report.
+    #[test]
+    fn a_newer_slot_whose_map_reads_is_kept_for_damage_deeper_in() {
+        let (base, newer, _) = two_slots(false);
+        let (inode, index, data) = {
+            let mut v = Volume::mount(MemDevice { blocks: base.blocks.clone(), writes_left: None }).unwrap();
+            let third = v.lookup("third").unwrap();
+            let inode = v.read_inode((third.inode, third.check)).unwrap();
+            let data = v.file_blocks(&inode).unwrap()[0].0;
+            assert!(inode.is_big());
+            (third.inode, inode.blocks[0], data)
+        };
+        for (what, block) in [("an inode", inode), ("an index block", index), ("a data block", data)] {
+            let mut device = MemDevice { blocks: base.blocks.clone(), writes_left: None };
+            device.blocks[block as usize][10] ^= 1;
+            let (mounted, said) = fsck_and_mount(device);
+            let mut v = mounted.unwrap();
+            assert!(said.is_none() && v.fallen_back().is_none(), "{what}: fell back");
+            assert_eq!(v.slot, newer, "{what}");
+            let read = v.lookup("third").and_then(|file| v.read_all(&file));
+            assert!(read.is_err(), "{what}: read without an error");
+            assert_eq!(contents(&mut v, "second"), b"2");
+        }
+    }
+
+    /// The newer slot passed over for its record (a block it wrote did
+    /// not land: a data block of "third") and the older one's root not
+    /// what was written, under its empty record (a big commit): the newer
+    /// is taken after all, said so - its tree with that one block an
+    /// error, never wrong bytes. (With the older root in its record,
+    /// neither record holds and `live_slot` takes the newer itself.)
+    #[test]
+    fn an_older_slot_that_does_not_read_falls_forward_to_the_newer() {
+        let base = recording_base(BIG_TOTAL);
+        let mut v = Volume::mount(MemDevice { blocks: base, writes_left: None }).unwrap();
+        v.put("second", &third()).unwrap();
+        let older_root = v.sb.root_dir;
+        v.put("third", &pattern(2 * BLOCK_SIZE, 6)).unwrap();
+        let (newer, sb) = (v.slot, v.sb);
+        let file = v.lookup("third").unwrap();
+        let data = v.read_inode((file.inode, file.check)).unwrap().blocks[0];
+        let mut device = v.into_device();
+        device.blocks[data as usize][7] ^= 1;
+        assert!(!crate::check::record_holds(&mut device, &sb), "the newer record does not hold");
+        device.blocks[older_root as usize][64] ^= 0x20;
+        let (mounted, said) = fsck_and_mount(MemDevice { blocks: device.blocks.clone(), writes_left: None });
+        let mut v = mounted.unwrap();
+        assert_eq!(v.slot, newer);
+        let why = v.fallen_back().unwrap().to_string();
+        assert!(why.contains(&format!("its root's first block: block {older_root}")) && !why.contains("is lost"), "{why}");
+        assert!(said.is_some());
+        assert_eq!(contents(&mut v, "second"), third());
+        let file = v.lookup("third").unwrap();
+        assert!(matches!(v.read_all(&file), Err(Error::Checksum(n)) if n == data));
+        let report = crate::check::check(&mut device).unwrap();
+        assert_eq!(report.passed_over, Some(1 - report.live), "the older slot said passed over");
+        assert_eq!(report.slots[report.live].number, newer);
+    }
+
+    /// Both slots' roots not what was written: a clean refusal - the
+    /// newer slot's error, as before - and nothing written.
+    #[test]
+    fn both_slots_unreadable_is_a_clean_refusal() {
+        let (mut device, _, sb) = two_slots(false);
+        let older = {
+            let (slots, live, _) = crate::check::slots_why(&mut device).unwrap();
+            slots[1 - live].sb.unwrap()
+        };
+        device.blocks[sb.root_dir as usize][64] ^= 0x20;
+        device.blocks[older.root_dir as usize][64] ^= 0x20;
+        let before = device.blocks.clone();
+        let (slots, live, said) = crate::check::slots_why(&mut device).unwrap();
+        assert_eq!((slots[live].sb.unwrap().generation, said), (sb.generation, None));
+        device.writes_left = Some(0);
+        match Volume::mount(device) {
+            Err(Error::Checksum(block)) => assert_eq!(block, sb.root_dir),
+            Err(other) => panic!("another error: {other}"),
+            Ok(_) => panic!("mounted with both roots damaged"),
+        }
+        let mut device = MemDevice { blocks: before, writes_left: None };
+        let report = crate::check::check(&mut device).unwrap();
+        assert!(!report.is_clean() && report.fallen_back.is_none());
+    }
+
+    /// The newer slot whole: no fallback, and a mount writes nothing.
+    #[test]
+    fn a_whole_newer_slot_is_taken_with_no_fallback() {
+        let (device, newer, _) = two_slots(false);
+        let before = device.blocks.clone();
+        let (mounted, said) = fsck_and_mount(device);
+        let mut v = mounted.unwrap();
+        assert_eq!((v.slot, said, v.fallen_back()), (newer, None, None));
+        assert_eq!(contents(&mut v, "third"), third());
+        assert!(v.into_device().blocks == before, "a mount wrote");
+    }
+
+    /// A device error reading the newer root is not a checksum: no
+    /// fallback (a disk gone for a moment must not roll the volume back,
+    /// as the next commit would make for good).
+    #[test]
+    fn a_device_error_does_not_fall_back() {
+        struct Failing(MemDevice, u32);
+        impl BlockDevice for Failing {
+            fn read_block(&mut self, number: u32, buffer: &mut Block) -> core::result::Result<(), DeviceError> {
+                if number == self.1 {
+                    return Err(DeviceError::new("the disk did not answer"));
+                }
+                self.0.read_block(number, buffer)
+            }
+            fn write_block(&mut self, number: u32, buffer: &Block) -> core::result::Result<(), DeviceError> {
+                self.0.write_block(number, buffer)
+            }
+            fn flush(&mut self) -> core::result::Result<(), DeviceError> {
+                self.0.flush()
+            }
+        }
+        let (device, _, sb) = two_slots(false);
+        match Volume::mount(Failing(device, sb.root_dir)) {
+            Err(Error::Device(_)) => {}
+            Err(other) => panic!("another error: {other}"),
+            Ok(v) => panic!("mounted slot {} ({:?})", v.slot, v.fallen_back()),
+        }
+    }
+
+    /// On a volume that keeps copies (J116), a newer root whose copy
+    /// reads is no reason to fall back: it is read from its copy.
+    #[test]
+    fn a_newer_root_with_a_good_copy_does_not_fall_back() {
+        let (device, newer, sb) = two_slots(true);
+        let mut device = device;
+        device.blocks[sb.root_dir as usize][64] ^= 0x20;
+        let (mounted, said) = fsck_and_mount(device);
+        let mut v = mounted.unwrap();
+        assert_eq!((v.slot, said.is_none(), v.fallen_back().is_none()), (newer, true, true));
+        assert_eq!(contents(&mut v, "third"), third());
+    }
+
+    /// K214's seed 60 as it happened: a commit too big for its record (an
+    /// empty record, which holds) whose tree a lying cache lost - every
+    /// block it wrote but the record and the superblock back as it was.
+    /// The older slot is taken; the next commit goes over the abandoned
+    /// slot, and a power cut at any write of it leaves a volume that
+    /// mounts - the older tree again, or the new commit - never anything
+    /// read wrong.
+    #[test]
+    fn a_big_commit_whose_tree_a_lying_cache_lost_falls_back_and_the_next_commit_is_safe() {
+        let base = recording_base(BIG_TOTAL);
+        let mut v = Volume::mount(MemDevice { blocks: base, writes_left: None }).unwrap();
+        v.put("second", b"2").unwrap();
+        let before = v.device.blocks.clone();
+        v.put("third", &third()).unwrap();
+        let (newer, sb) = (v.slot, v.sb);
+        let (record, _) = sb.record().unwrap();
+        let mut device = v.into_device();
+        let mut empty = empty_block();
+        device.read_block(record, &mut empty).unwrap();
+        assert_eq!(CommitRecord::parse(&empty).unwrap().blocks, [], "an empty record");
+        for n in 0..BIG_TOTAL as usize {
+            if n != newer as usize && n != record as usize {
+                device.blocks[n] = before[n];
+            }
+        }
+        assert!(crate::check::record_holds(&mut device, &sb), "the empty record holds");
+        let (mounted, said) = fsck_and_mount(device);
+        let mut v = mounted.unwrap();
+        assert!(said.is_some());
+        assert_ne!(v.slot, newer);
+        older_tree_read(&mut v, "lost commit");
+        let fallen = v.into_device();
+        // The next commit after the fallback, cut at each write.
+        let mut cuts = 0;
+        for writes in 0.. {
+            let mut device = MemDevice { blocks: fallen.blocks.clone(), writes_left: None };
+            let mut v = Volume::mount(device).unwrap();
+            v.device.writes_left = Some(writes);
+            let finished = v.put("fourth", b"4").is_ok();
+            device = v.into_device();
+            device.writes_left = None;
+            let said = format!("cut after {writes} writes");
+            let mut v = Volume::mount(device).unwrap_or_else(|e| panic!("{said}: no mount: {e}"));
+            older_tree_read(&mut v, &said);
+            match v.lookup("fourth") {
+                Ok(_) => assert_eq!(contents(&mut v, "fourth"), b"4", "{said}"),
+                Err(Error::NotFound) => assert!(!finished, "{said}: the commit finished and was lost"),
+                Err(other) => panic!("{said}: {other}"),
+            }
+            if finished {
+                assert!(v.fallen_back().is_none(), "{said}: the abandoned slot still taken after the commit");
+                assert_eq!(v.slot, newer, "the commit went over the abandoned slot");
+                fsck_clean(&mut v.into_device(), &said);
+                break;
+            }
+            cuts += 1;
+        }
+        assert!(cuts > 3, "only {cuts} cut points");
     }
 
     /// On a volume that keeps copies, one bad block of the newest commit

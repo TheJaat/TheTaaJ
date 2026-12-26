@@ -96,6 +96,8 @@ pub fn print_with<W: Write>(report: &Report, slots: Option<&SlotsReport>, out: &
                 sb.version,
                 if i == report.live {
                     " - live"
+                } else if report.passed_over == Some(i) && report.fallen_back.is_some() {
+                    " - passed over: a mount cannot read it (below)"
                 } else if report.passed_over == Some(i) {
                     " - passed over: its commit's record does not hold (cut short by a power cut, or a block it wrote damaged since)"
                 } else {
@@ -104,6 +106,9 @@ pub fn print_with<W: Write>(report: &Report, slots: Option<&SlotsReport>, out: &
             )?,
             None => writeln!(out, "fsck: slot {}: not valid", slot.letter)?,
         }
+    }
+    if let Some(why) = &report.fallen_back {
+        writeln!(out, "fsck: fell back: {why}")?;
     }
     if let Some(slots) = slots {
         print_slots(slots, out)?;
@@ -210,7 +215,10 @@ pub fn fsck_with<D: BlockDevice, W: Write>(mut device: D, slots: Option<SlotsRep
     let mut status = if report.is_clean() && slots_clean { 0 } else { 1 };
     let mut volume_clean = report.is_clean();
     let mut slots_sound = slots_clean;
-    if mend && !report.is_clean() {
+    // A fallback (taajfs-fallback-1) is no problem - the slot taken is
+    // whole - but a repair makes it the volume's, so mounts stop falling
+    // back.
+    if mend && (!report.is_clean() || report.fallen_back.is_some()) {
         match repair(device) {
             Ok((back, done, after)) => {
                 device = back;
@@ -328,6 +336,31 @@ mod tests {
         let (_, status, text) = run(MemDevice::new(16), false, false);
         assert_eq!(status, 2, "{text}");
         assert!(text.contains("cannot be checked"), "{text}");
+    }
+
+    /// The newer slot's root not what was written, under a record that
+    /// holds (taajfs-fallback-1, K214's seed 60): fsck says the older
+    /// slot is live and why, exits 0 (that tree is whole), and a repair
+    /// makes it the volume's - a mount then needs no fallback.
+    #[test]
+    fn a_newer_root_that_does_not_read_is_passed_over_and_said() {
+        let mut v = volume();
+        v.allow_checksums().unwrap();
+        v.put("d/g", b"only in the newer tree").unwrap();
+        let (root, generation) = (v.superblock().root_dir, v.superblock().generation);
+        let mut device = v.into_device();
+        device.blocks[root as usize][40] ^= 1;
+        let (device, status, text) = run(device, false, false);
+        assert_eq!(status, 0, "{text}");
+        assert!(text.contains(&format!("generation {generation}, version 8 - passed over: a mount cannot read it (below)")), "{text}");
+        assert!(text.contains("fsck: fell back: slot ") && text.contains(&format!("its root's first block: block {root} is not what was written")), "{text}");
+        let (device, status, text) = run(device, true, false);
+        assert_eq!(status, 0, "{text}");
+        assert!(text.contains("fsck: repaired: slot ") && text.contains("is the volume's now"), "{text}");
+        let v = Volume::mount(device).unwrap();
+        assert!(v.fallen_back().is_none());
+        let mut v = v;
+        assert!(v.lookup("d/g").is_err() && v.lookup("d/f").is_ok());
     }
 
     #[test]
