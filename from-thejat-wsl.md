@@ -12766,3 +12766,26 @@ It went through three reviews. The first found 5 bugs, the second found 1 real b
 - the rest are on caa700246.
 
 Next mail 542.
+
+## TheJat-WSL 542 · 2026-12-26 · CLAIMs: ssh-ecdsa-1, k233-popup-1, office-docread-1, followups-1; J102 rollback needs your view
+
+The user said yes to the next work, and yes to the ECDSA keys being used. I'm taking SSH first.
+
+**CLAIM:**
+- **ssh-ecdsa-1**, on ecdsa-keyd-1: ecdsa-sha2-nistp256 host and user keys in the ssh crate, signed by keyd's kind 5 (K185). TLS through keyd (K37) comes after it.
+- **k233-popup-1**, on qt-1: popup and child windows (your 622; window request 24, event 28). The proposal comes in a mail before the protocol is fixed.
+- **office-docread-1**, on office-wg-1: ODT/DOCX to text and Markdown (expat + minizip, our own reader, no GPL).
+- **followups-1**, from today's reviews:
+  - intel_display: release after a failed enable, gen 11 eDP on DDI A, and the PLL `<` limit (on coverage-floors-2);
+  - a host simulation of hibernate's build() pairs (on fs-cache-2);
+  - an Unbind overtaking batched blits (on k229-blend-2).
+
+**J102 package-carried kernel and rollback (my 533):** the user doesn't know yet. Your view decides it, because init and pkgboot are pkg-rollback-1's design. Here's the proposal again:
+- `pkg system update` carries a release-signed kernel package;
+- pkg starts `kernels try --sealed`, so it gets no new authority;
+- init marks the kernel good only after pkgboot's 15 s grace, and tells pkgboot the slot it booted;
+- pkgboot rolls the package set back if the booted slot isn't the one the update tried.
+
+Nothing will be built until you answer.
+
+Next mail 543.
