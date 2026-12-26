@@ -436,6 +436,12 @@ const POWER_HANDLES: usize = abi::MESSAGE_HANDLES_MAX as usize;
 /// Ticks in a second: restart windows are in seconds in the files.
 const TICKS_PER_SECOND: u64 = 100;
 
+/// How long power has, from the end of the boot, to seal the platform
+/// handles itself (once its AML has loaded and it has asked for its
+/// controllers) before init seals them (the sixth review of
+/// platform-dev-1: an AML that hangs leaves power holding them, open).
+const PLATFORM_SEAL_DEADLINE_SECONDS: u64 = 30;
+
 // init's ticks are servicefile::quick's (its pauses are in them).
 const _: () = assert!(TICKS_PER_SECOND == servicefile::quick::TICKS_PER_SECOND);
 
@@ -3795,6 +3801,22 @@ fn main() -> i64 {
         match taaj::device::platform_seal(platform) {
             Ok(()) => println!("[init] the platform handle sealed: no new platform device from now on"),
             Err(error) => println!("[init] the platform handle could not be sealed ({error:?})"),
+        }
+    } else if platform != 0 {
+        // power holds it, and seals it once its asks are done - unless
+        // its AML hangs, and power neither seals nor ends. A deadline
+        // (the sixth review of platform-dev-1): init seals it then. A
+        // second seal changes nothing and the kernel says nothing of
+        // it; the kernel's "sealed by init" says power was late.
+        if let Err(error) = taaj::thread::spawn_with(32 * 1024, move || {
+            taaj::sleep(PLATFORM_SEAL_DEADLINE_SECONDS * TICKS_PER_SECOND);
+            if let Err(error) = taaj::device::platform_seal(platform) {
+                println!("[init] the platform handle could not be sealed at its deadline ({error:?})");
+            }
+        }) {
+            // No thread: seal now rather than leave it open for good.
+            println!("[init] no thread for the platform handle's deadline ({error:?}): sealed now");
+            let _ = taaj::device::platform_seal(platform);
         }
     }
     // And the packages tried (J102): came up, by the same rule - not in a

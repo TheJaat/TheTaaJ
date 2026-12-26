@@ -81,7 +81,13 @@ pub fn kind(id: &str) -> Option<Kind> {
 pub fn controllers(devices: &[aml::Device]) -> Vec<Controller> {
     let mut found = Vec::new();
     for device in devices.iter().filter(|d| d.status & 1 != 0) {
-        let Some((id, kind)) = device.hid.iter().chain(device.cids.iter()).find_map(|id| Some((id, kind(id)?))) else { continue };
+        let Some((id, mut kind)) = device.hid.iter().chain(device.cids.iter()).find_map(|id| Some((id, kind(id)?))) else { continue };
+        // A bus the PSP drives too (where a PMIC or a VRM can sit) is
+        // one whichever of its ids says so, before or after an I2C
+        // controller's (the sixth review of platform-dev-1).
+        if device.hid.iter().chain(device.cids.iter()).any(|id| designware::amd::SHARED_WITH_PSP.contains(&id.as_str())) {
+            kind = Kind::PspI2c;
+        }
         let memory = device
             .resources
             .iter()
@@ -775,5 +781,30 @@ mod tests {
             problems: Vec::new(),
         };
         assert_eq!(controllers(&[device])[0].memory, [(0x1_0000_0500, 0x400)]);
+    }
+
+    #[test]
+    fn a_bus_the_psp_shares_is_never_asked_for_whichever_id_says_it() {
+        let bus = |hid: &str, cids: &[&str]| aml::Device {
+            path: "\\_SB_.I2CB".into(),
+            hid: Some(hid.into()),
+            cids: cids.iter().map(|&c| c.into()).collect(),
+            uid: None,
+            adr: None,
+            status: 0xF,
+            resources: alloc::vec![Resource::Memory { base: 0xFEDC_3000, length: 0x1000, writable: true }],
+            problems: Vec::new(),
+        };
+        for device in [bus("AMDI0019", &[]), bus("AMDI0019", &["AMDI0010"]), bus("AMDI0010", &["AMDI0019"]), bus("NOPE0000", &["AMDI0010", "AMDI0019"])] {
+            let found = controllers(&[device]);
+            assert_eq!(found[0].kind, Kind::PspI2c);
+            assert_eq!(platform_ask_or_why(&found[0], 0x1000).map(|a| a.start), Err("not one a driver here drives"));
+        }
+        // The FCH's own I2C controllers are asked for.
+        for hid in ["AMDI0010", "AMD0010", "AMDI0510"] {
+            let found = controllers(&[bus(hid, &[])]);
+            assert!(matches!(found[0].kind, Kind::AmdI2c { .. }), "{hid}");
+            assert_eq!(platform_ask(&found[0], 0x1000).map(|a| (a.start, a.size)), Some((0xFEDC_3000, 0x1000)), "{hid}");
+        }
     }
 }
