@@ -34,6 +34,7 @@ pub mod hosts;
 pub mod hotplug;
 pub mod ntp;
 pub mod ports;
+pub mod siphash;
 pub mod http;
 pub mod stack;
 pub mod sync;
