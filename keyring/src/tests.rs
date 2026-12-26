@@ -1559,8 +1559,8 @@ fn the_rings_file_records_the_tpms_epoch_under_its_check() {
     v1.unlock::<Ours>(b"old pass", &mut old, &mut random).unwrap();
     assert_eq!(v1.recorded_epoch(&mut old), Ok(0));
     assert_eq!(v1.record_epoch::<Ours>(3, &mut old, &mut random), Err(Error::WrongKind));
-    // Fifth review: none, not UNKNOWN - it can never record them, and an
-    // UNKNOWN would cost INCREMENTS_MAX increments at every seal.
+    // None: it can never record one (and nothing of a seal's safety rests
+    // on it: keyring::seal_steps).
     assert_eq!(v1.checked_epochs::<Ours>(&mut old), Ok(Epochs::default()));
 }
 
@@ -1654,13 +1654,13 @@ fn staged_copies_take_the_old_ones_place_only_when_promoted() {
     assert_eq!(user.drop_staged(&mut disk), Err(Error::WrongKind));
 }
 
-/// The highest epoch sealed for (fourth review): recorded under the
-/// ring's check beside the counter's, written as the seal's plan says
-/// (seventh review: above the highest recorded, or replacing one unknown or
-/// out of reach), never lowered by recording where the counter moved -
-/// kept by a new passphrase, and a changed one makes the TPM's copy FORGED.
+/// The counter's value recorded under the ring's check (third review),
+/// in the 16-byte form whose second 8 bytes are written as zeros and never
+/// read (eighth review: the fourth to seventh reviews' highest epoch
+/// sealed for, a file of theirs still opening); kept by a new passphrase,
+/// and not believed where the check does not open.
 #[test]
-fn the_highest_epoch_sealed_for_is_recorded_and_never_lowered() {
+fn the_recorded_epoch_is_under_the_check_and_its_second_word_is_not_read() {
     let mut disk = Disk::default();
     let mut random = Counter(1401);
     let mut ring = Ring::new();
@@ -1668,57 +1668,53 @@ fn the_highest_epoch_sealed_for_is_recorded_and_never_lowered() {
     ring.keep_tpm_copy::<Ours>(&key(0x61), &[0x3C; 300], &mut disk, &mut random).unwrap();
     let copy = ring.tpm_copy(&mut disk).unwrap().unwrap();
     assert_eq!(ring.checked_epochs::<Ours>(&mut disk), Ok(Epochs::default()));
-    assert_eq!(Ring::new().record_sealed::<Ours>(5, &mut disk, &mut random), Err(Error::Locked));
-    ring.record_sealed::<Ours>(5, &mut disk, &mut random).unwrap();
-    assert_eq!(ring.checked_epochs::<Ours>(&mut disk), Ok(Epochs { moved: 0, sealed: 5 }));
-    // Written as given (seventh review): the plan's epoch is above it, or
-    // replaces one out of reach.
-    ring.record_sealed::<Ours>(3, &mut disk, &mut random).unwrap();
-    assert_eq!(ring.checked_epochs::<Ours>(&mut disk).unwrap().sealed, 3);
-    ring.record_sealed::<Ours>(5, &mut disk, &mut random).unwrap();
-    // The counter moved to 4 (below 5: a seal for 5 failed before): 5 stays.
-    ring.record_epoch::<Ours>(4, &mut disk, &mut random).unwrap();
-    assert_eq!(ring.checked_epochs::<Ours>(&mut disk), Ok(Epochs { moved: 4, sealed: 5 }));
-    // Moved past it: the highest is at least where the counter is.
+    assert_eq!(Ring::new().record_epoch::<Ours>(7, &mut disk, &mut random), Err(Error::Locked));
     ring.record_epoch::<Ours>(7, &mut disk, &mut random).unwrap();
-    assert_eq!(ring.checked_epochs::<Ours>(&mut disk), Ok(Epochs { moved: 7, sealed: 7 }));
+    assert_eq!(ring.checked_epochs::<Ours>(&mut disk), Ok(Epochs { moved: 7 }));
+    let file = disk.files[RING_FILE].clone();
+    assert_eq!(file.len(), RING3_LENGTH);
+    assert_eq!(&file[file.len() - 8..], &[0; 8], "the second word written as zeros");
+    Ring::new().unlock_by_tpm::<Ours>(&key(0x61), &copy, &mut disk).unwrap();
+    // A file of de90148e6's (the seventh review): its second word,
+    // under its check, opens and is not read.
+    let master = ring.master().unwrap();
+    let mut words = [0u8; 16];
+    words[..8].copy_from_slice(&9u64.to_be_bytes());
+    words[8..].copy_from_slice(&74u64.to_be_bytes());
+    let check = seal::<Ours>(master, &[MASTER_CHECK_AAD, DIRECTORY.as_bytes(), &words].concat(), MASTER_CHECK_TEXT, &mut random).unwrap();
+    let seventh: Vec<u8> = file[..HEADER_LENGTH + WRAPPED_LENGTH].iter().chain(check.iter()).chain(words.iter()).copied().collect();
+    disk.files.insert(RING_FILE.to_string(), seventh);
+    assert_eq!(ring.checked_epochs::<Ours>(&mut disk), Ok(Epochs { moved: 9 }));
     Ring::new().unlock_by_tpm::<Ours>(&key(0x61), &copy, &mut disk).unwrap();
     ring.rewrap::<Ours>(b"new", &mut disk, &mut random).unwrap();
-    assert_eq!(ring.checked_epochs::<Ours>(&mut disk), Ok(Epochs { moved: 7, sealed: 7 }), "a new passphrase keeps both");
-    // Lowered in the file: the check does not open, the copy is FORGED,
-    // and keyd believes neither (fifth review: UNKNOWN, not 0 - its seal
-    // then moves the counter INCREMENTS_MAX on first).
-    let mut lowered = disk.files[RING_FILE].clone();
-    let at = lowered.len() - 8;
-    lowered[at..].copy_from_slice(&1u64.to_be_bytes());
-    disk.files.insert(RING_FILE.to_string(), lowered);
+    assert_eq!(ring.checked_epochs::<Ours>(&mut disk), Ok(Epochs { moved: 9 }), "a new passphrase keeps it");
+    let file = disk.files[RING_FILE].clone();
+    assert_eq!(&file[file.len() - 8..], &[0; 8]);
+    // The second word changed: under the check, so the check does not
+    // open, the copy is FORGED, and the epoch is not believed.
+    let mut changed = file.clone();
+    let at = changed.len() - 1;
+    changed[at] = 1;
+    disk.files.insert(RING_FILE.to_string(), changed);
     assert_eq!(Ring::new().unlock_by_tpm::<Ours>(&key(0x61), &copy, &mut disk), Err(Error::Forged));
     assert_eq!(ring.checked_epochs::<Ours>(&mut disk), Ok(Epochs::UNKNOWN));
-    // The passphrase unlock writes a new check: over UNKNOWN, not the
-    // ones the old check did not cover (raised or lowered alike), nor 0.
+    // The passphrase unlock writes a new check over UNKNOWN, not what the
+    // old check did not cover.
     let mut again = Ring::new();
     again.unlock::<Ours>(b"new", &mut disk, &mut random).unwrap();
     assert_eq!(again.checked_epochs::<Ours>(&mut disk), Ok(Epochs::UNKNOWN));
-    let mut raised = disk.files[RING_FILE].clone();
-    let at = raised.len() - 8;
-    raised[at..].copy_from_slice(&1000u64.to_be_bytes());
-    disk.files.insert(RING_FILE.to_string(), raised);
-    Ring::new().unlock::<Ours>(b"new", &mut disk, &mut random).unwrap();
-    assert_eq!(again.checked_epochs::<Ours>(&mut disk), Ok(Epochs::UNKNOWN), "a raised one is not believed either");
-    // Recorded with the check not opening: what the unchecked file says
-    // is not carried over.
+    // Recorded with the check not opening: written as given.
     let mut changed = disk.files[RING_FILE].clone();
     let at = changed.len() - 16;
     changed[at..at + 8].copy_from_slice(&77u64.to_be_bytes());
     disk.files.insert(RING_FILE.to_string(), changed);
-    ring.record_sealed::<Ours>(3, &mut disk, &mut random).unwrap();
-    assert_eq!(ring.checked_epochs::<Ours>(&mut disk), Ok(Epochs { moved: UNKNOWN, sealed: 3 }));
+    ring.record_epoch::<Ours>(3, &mut disk, &mut random).unwrap();
+    assert_eq!(ring.checked_epochs::<Ours>(&mut disk), Ok(Epochs { moved: 3 }));
     // A new passphrase over a file that does not read: UNKNOWN, not none.
     disk.files.insert(RING_FILE.to_string(), vec![1, 2, 3]);
     ring.rewrap::<Ours>(b"after", &mut disk, &mut random).unwrap();
     assert_eq!(ring.checked_epochs::<Ours>(&mut disk), Ok(Epochs::UNKNOWN));
     // Nor over a file gone.
-    ring.record_sealed::<Ours>(20, &mut disk, &mut random).unwrap();
     disk.files.remove(RING_FILE);
     assert_eq!(ring.checked_epochs::<Ours>(&mut disk), Ok(Epochs::UNKNOWN));
     ring.rewrap::<Ours>(b"again", &mut disk, &mut random).unwrap();
@@ -1726,10 +1722,10 @@ fn the_highest_epoch_sealed_for_is_recorded_and_never_lowered() {
 }
 
 /// Fifth review: a version 3 file cut down to version 2 (the version is
-/// in no additional data, and a kept key still opens it) tells no highest
-/// epoch sealed for, and a copy sealed with an epoch beside it is
-/// refused; the third review's 8-byte form still opens, its epochs
-/// unknown, and is written in the 16-byte form at the next record.
+/// in no additional data, and a kept key still opens it) says "never
+/// moved", and a copy sealed with an epoch beside it is refused; the
+/// third review's 8-byte form still opens, its epoch unknown, and is
+/// written in the 16-byte form at the next record.
 #[test]
 fn a_ring_cut_down_to_version_2_or_in_the_old_form_tells_no_epochs() {
     let mut disk = Disk::default();
@@ -1742,7 +1738,6 @@ fn a_ring_cut_down_to_version_2_or_in_the_old_form_tells_no_epochs() {
     ring.keep_tpm_copy::<Ours>(&key(0x81), &with_epoch, &mut disk, &mut random).unwrap();
     ring.keep_tpm_next::<Ours>(&key(0x82), &[0x3C; 300], &mut disk, &mut random).unwrap();
     let (copy, legacy) = (ring.tpm_copy(&mut disk).unwrap().unwrap(), ring.tpm_next(&mut disk).unwrap().unwrap());
-    ring.record_sealed::<Ours>(9, &mut disk, &mut random).unwrap();
     ring.record_epoch::<Ours>(8, &mut disk, &mut random).unwrap();
     Ring::new().unlock_by_tpm::<Ours>(&key(0x81), &copy, &mut disk).unwrap();
     let whole = disk.files[RING_FILE].clone();
@@ -1751,11 +1746,10 @@ fn a_ring_cut_down_to_version_2_or_in_the_old_form_tells_no_epochs() {
     assert_eq!(Ring::new().unlock_by_tpm::<Ours>(&key(0x81), &copy, &mut disk), Err(Error::Forged), "a copy with an epoch beside a version 2 file");
     Ring::new().unlock_by_tpm::<Ours>(&key(0x82), &legacy, &mut disk).unwrap();
     assert_eq!(Ring::new().recorded_epoch(&mut disk), Ok(0));
-    assert_eq!(ring.checked_epochs::<Ours>(&mut disk), Ok(Epochs { moved: 0, sealed: UNKNOWN }));
-    assert_eq!(seal_plan(8, ring.checked_epochs::<Ours>(&mut disk).unwrap().sealed), Some(SealPlan { first: Some(8 + INCREMENTS_MAX), epoch: 8 + INCREMENTS_MAX + 1 }));
-    // The passphrase gives it a check again - over both epochs unknown,
-    // not none (sixth review: the counter's too, so a copy with no epoch
-    // is tried only with the counter there).
+    assert_eq!(ring.checked_epochs::<Ours>(&mut disk), Ok(Epochs::default()));
+    // The passphrase gives it a check again - over the epoch unknown, not
+    // none (sixth review: so a copy with no epoch is tried only with the
+    // counter there).
     Ring::new().unlock::<Ours>(b"pass", &mut disk, &mut random).unwrap();
     assert_eq!(disk.files[RING_FILE][8], 3);
     assert_eq!(ring.checked_epochs::<Ours>(&mut disk), Ok(Epochs::UNKNOWN));
@@ -1781,59 +1775,43 @@ fn a_ring_cut_down_to_version_2_or_in_the_old_form_tells_no_epochs() {
     disk.files.insert(RING_FILE.to_string(), whole[..HEADER_LENGTH + WRAPPED_LENGTH].iter().chain(check.iter()).chain(8u64.to_be_bytes().iter()).copied().collect());
     ring.record_epoch::<Ours>(10, &mut disk, &mut random).unwrap();
     assert_eq!(disk.files[RING_FILE].len(), RING3_LENGTH);
-    assert_eq!(ring.checked_epochs::<Ours>(&mut disk), Ok(Epochs { moved: 10, sealed: UNKNOWN }));
-    ring.record_sealed::<Ours>(74, &mut disk, &mut random).unwrap();
-    assert_eq!(ring.checked_epochs::<Ours>(&mut disk), Ok(Epochs { moved: 10, sealed: 74 }));
+    assert_eq!(ring.checked_epochs::<Ours>(&mut disk), Ok(Epochs { moved: 10 }));
     Ring::new().unlock_by_tpm::<Ours>(&key(0x81), &copy, &mut disk).unwrap();
 }
 
-/// The seal's plan (fourth and seventh reviews): above the counter and
-/// every epoch sealed for, within reach; the counter moved first where the
-/// file cannot bound the copies sealed before.
+/// The seal's steps (eighth review): the counter moved on once before
+/// anything is sealed, the copies for one above that.
 #[test]
-fn a_seal_is_for_an_epoch_above_every_one_sealed_for_before() {
-    let plain = |epoch| Some(SealPlan { first: None, epoch });
-    let moved = |first: u64| Some(SealPlan { first: Some(first), epoch: first + 1 });
-    assert_eq!(seal_plan(0, 0), plain(1));
-    assert_eq!(seal_plan(4, 0), plain(5));
-    assert_eq!(seal_plan(4, 4), plain(5));
-    assert_eq!(seal_plan(4, 5), plain(6), "a seal for 5 failed: 5 is never sealed for again");
-    assert_eq!(seal_plan(7, 5), plain(8));
-    assert_eq!(seal_plan(4, 4 + INCREMENTS_MAX - 1), plain(4 + INCREMENTS_MAX));
-    // At the reach's end (seals failing in a row, the counter stuck): the
-    // counter moved there first (seventh review: never back to its next).
-    assert_eq!(seal_plan(4, 4 + INCREMENTS_MAX), moved(4 + INCREMENTS_MAX));
-    // Unknown, or out of reach (another TPM's): the counter moved
-    // INCREMENTS_MAX on first, past every copy it could still let unseal.
-    assert_eq!(seal_plan(4, UNKNOWN), moved(4 + INCREMENTS_MAX));
-    assert_eq!(seal_plan(4, 5 + INCREMENTS_MAX), moved(4 + INCREMENTS_MAX));
-    assert_eq!(seal_plan(4, u64::MAX - 1), moved(4 + INCREMENTS_MAX));
-    assert_eq!(seal_plan(0, UNKNOWN), moved(INCREMENTS_MAX));
+fn a_seal_moves_the_counter_on_before_it_seals_for_the_value_above() {
+    assert_eq!(seal_steps(0), Some(SealSteps { first: 1, epoch: 2 }));
+    assert_eq!(seal_steps(4), Some(SealSteps { first: 5, epoch: 6 }));
     // The counter's end.
-    assert_eq!(seal_plan(u64::MAX, 0), None);
-    assert_eq!(seal_plan(u64::MAX - INCREMENTS_MAX - 1, UNKNOWN), moved(u64::MAX - 1));
-    assert_eq!(seal_plan(u64::MAX - INCREMENTS_MAX, UNKNOWN), None);
-    assert_eq!(seal_plan(u64::MAX - 1, UNKNOWN), None);
+    assert_eq!(seal_steps(u64::MAX - 2), Some(SealSteps { first: u64::MAX - 1, epoch: u64::MAX }));
+    assert_eq!(seal_steps(u64::MAX - 1), None);
+    assert_eq!(seal_steps(u64::MAX), None);
 }
 
-/// The model (seventh review): the counter, the ring's file and every copy
-/// ever written, kept by an attacker who may also make the file stop
-/// telling (UNKNOWN: its check broken, the passphrase then writing a new
-/// one over UNKNOWN), put a kept copy back as the staged one, or have
-/// something else increment the counter; a failure injected at every step
-/// of every seal, and of the start's roll forward; every sequence of up to
-/// seven operations, from a fresh counter, one with a seal behind it, and
-/// ones with seals failed before (the file telling, or not). After any
-/// seal completes, no copy but its own unseals; a seal with nothing failing
-/// always completes; and no move needs more increments than keyd makes
-/// (no lockout beyond the passphrase the ended copies then ask for).
+/// The model (seventh and eighth reviews): the TPM's counter, the ring's
+/// file and every copy ever written, kept by an attacker who may also make
+/// the file stop telling (its check broken; the passphrase then writes a
+/// new one over UNKNOWN), put back any file keyd ever wrote (its check
+/// opens: nothing in it is fresh), put a kept copy back as the staged one,
+/// or have something else increment the counter; a version 1 ring, whose
+/// file records nothing (the seal goes on); a failure injected at every
+/// step of every seal - each increment, happening or not, the TPM's seal,
+/// the file's write, the staging - and of the start's roll forward; every
+/// sequence of up to DEPTH operations. After any seal completes, no copy
+/// but its own unseals; a seal with nothing failing always completes; and
+/// no move needs more increments than keyd makes (no lockout: at worst
+/// the passphrase once, where a fault ended the copies in place).
 mod model {
     use super::*;
     use alloc::collections::BTreeSet;
     use alloc::format;
     use alloc::string::String;
 
-    /// The reach in the model: small, so that every failure point is tried.
+    /// The seventh review's reach, scaled down so that every failure point
+    /// is tried.
     const REACH: u64 = 3;
     /// Operations in a sequence.
     const DEPTH: usize = 7;
@@ -1841,22 +1819,31 @@ mod model {
     #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
     struct World {
         counter: u64,
-        /// The highest epoch sealed for, as the file tells it.
+        /// The highest epoch sealed for, as the file tells it (the seventh
+        /// review's rule reads it; UNKNOWN where it does not tell).
         sealed: u64,
+        /// A version 1 ring: its file records nothing, and reads 0.
+        v1: bool,
+        /// Every value of `sealed` a genuine file ever said (sorted): the
+        /// attacker can put any of them back.
+        written: Vec<u64>,
         /// The epoch of the copies staged (written, not yet in place).
         staged: Option<u64>,
-        /// Every copy ever written to the disk that the counter has not
-        /// passed (those never unseal again), in place or staged: the
-        /// attacker keeps them all. Sorted.
+        /// Every copy ever written that the counter has not passed (those
+        /// never unseal again), in place or staged: the attacker keeps them
+        /// all. Sorted.
         copies: Vec<u64>,
     }
 
+    fn insert(list: &mut Vec<u64>, value: u64) {
+        if let Err(at) = list.binary_search(&value) {
+            list.insert(at, value);
+        }
+    }
+
     impl World {
-        fn keep(&mut self, epoch: u64) {
-            if !self.copies.contains(&epoch) {
-                self.copies.push(epoch);
-                self.copies.sort_unstable();
-            }
+        fn new(counter: u64, sealed: u64, v1: bool, copies: &[u64]) -> World {
+            World { counter, sealed, v1, written: alloc::vec![sealed], staged: None, copies: copies.to_vec() }
         }
         fn forget_passed(&mut self) {
             let counter = self.counter;
@@ -1865,9 +1852,9 @@ mod model {
     }
 
     /// Where a seal fails: an increment of the first move or of the move
-    /// to the epoch (the n-th, the increment happening or not), the TPM's
-    /// seal, the record's write, or the staging (its files written, then
-    /// the write reported failed).
+    /// to the epoch (the n-th, happening or not), the TPM's seal, the
+    /// file's write, or the staging (its files written, then the write
+    /// reported failed).
     #[derive(Clone, Copy, Debug)]
     enum Fail {
         None,
@@ -1881,50 +1868,47 @@ mod model {
     #[derive(Clone, Copy, Debug)]
     enum Op {
         Seal(Fail),
-        /// The file made to stop telling (its check broken; the passphrase
-        /// then writes UNKNOWN).
+        /// The file made to stop telling.
         Unknown,
+        /// A file keyd wrote before put back (its `written[n]`).
+        Rollback(usize),
         /// A copy the attacker kept put back as the staged one.
         Restage(usize),
-        /// Something else increments the counter (another system).
+        /// Something else increments the counter.
         Bump,
         /// A start's roll forward of staged copies, cut at this increment
         /// (happening or not), or not cut.
         Start(Option<(u64, bool)>),
     }
 
-    /// The plan function under test: (counter, sealed) -> (first, epoch).
-    type Plan = fn(u64, u64) -> Option<(Option<u64>, u64)>;
-
-    fn ours(counter: u64, sealed: u64) -> Option<(Option<u64>, u64)> {
-        seal_plan_within(counter, sealed, REACH).map(|plan| (plan.first, plan.epoch))
-    }
-
-    /// The sixth commit's rule, scaled to REACH (`seal_epoch`: UNKNOWN for
-    /// REACH + 1 above, the known reach REACH + 2, out of reach the
-    /// counter's next), its never-lowered record, and its moves of up to
-    /// REACH + 2.
-    fn sixth(counter: u64, sealed: u64) -> Option<(Option<u64>, u64)> {
-        let next = counter.checked_add(1)?;
-        if sealed == UNKNOWN {
-            return Some((None, counter + REACH + 1));
-        }
-        match sealed.checked_add(1) {
-            Some(above) if above > next && above - counter <= REACH + 2 => Some((None, above)),
-            _ => Some((None, next)),
-        }
-    }
-
     struct Rule {
-        plan: Plan,
-        /// `record_sealed` writes as given (ours) or keeps the highest.
-        lower: bool,
-        /// The most increments one move makes (keyd's `move_to`).
+        /// (counter, sealed as the file tells it) -> (first move, epoch).
+        plan: fn(u64, u64) -> Option<(Option<u64>, u64)>,
+        /// Whether the seal writes its epoch to the file first.
+        records: bool,
+        /// The most increments one move makes, and the most a staged copy
+        /// may be rolled forward by.
         moves: u64,
     }
 
-    const OURS: Rule = Rule { plan: ours, lower: true, moves: REACH };
-    const SIXTH: Rule = Rule { plan: sixth, lower: false, moves: REACH + 2 };
+    fn eighth(counter: u64, _sealed: u64) -> Option<(Option<u64>, u64)> {
+        seal_steps(counter).map(|steps| (Some(steps.first), steps.epoch))
+    }
+
+    /// de90148e6's `seal_plan_within`, at REACH.
+    fn seventh(counter: u64, sealed: u64) -> Option<(Option<u64>, u64)> {
+        if sealed <= counter {
+            return Some((None, counter.checked_add(1)?));
+        }
+        if sealed != UNKNOWN && sealed - counter < REACH {
+            return Some((None, sealed + 1));
+        }
+        let first = if sealed != UNKNOWN && sealed - counter == REACH { sealed } else { counter.checked_add(REACH)? };
+        Some((Some(first), first.checked_add(1)?))
+    }
+
+    const OURS: Rule = Rule { plan: eighth, records: false, moves: 1 };
+    const SEVENTH: Rule = Rule { plan: seventh, records: true, moves: REACH };
 
     /// Increments toward `target`, at most `cap`, cut at the `fail`-th:
     /// Ok(true) when there, Ok(false) when cut, Err when the cap would be
@@ -1949,27 +1933,39 @@ mod model {
         Ok(true)
     }
 
-    /// One seal as keyd's `seal_copies` makes it. Err: a lockout, or a
-    /// completed seal after which an older copy still unseals.
+    /// One seal as keyd's `seal_copies` makes it. Ok(whether it
+    /// completed); Err: a lockout, or a completed seal after which an
+    /// older copy still unseals.
     fn seal(world: &mut World, rule: &Rule, fail: Fail) -> Result<bool, String> {
         let before = world.clone();
-        let (first, epoch) = (rule.plan)(world.counter, world.sealed).ok_or_else(|| format!("no plan from {before:?}"))?;
+        let told = if world.v1 { 0 } else { world.sealed };
+        let (first, epoch) = (rule.plan)(world.counter, told).ok_or_else(|| format!("no plan from {before:?}"))?;
         if let Some(first) = first {
             let cut = match fail {
                 Fail::First(at, happened) => Some((at, happened)),
                 _ => None,
             };
-            if !increment(world, first, rule.moves, cut)? || world.counter != first {
+            let there = increment(world, first, rule.moves, cut)?;
+            world.forget_passed();
+            if !there || world.counter != first {
                 return Ok(false);
             }
         }
-        if let Fail::Seal | Fail::Record = fail {
+        if let Fail::Seal = fail {
             return Ok(false);
         }
-        // The record, before any copy is written.
-        world.sealed = if rule.lower || world.sealed == UNKNOWN { epoch } else { world.sealed.max(epoch) };
+        if rule.records {
+            // A version 1 file cannot record it: keyd seals all the same.
+            if !world.v1 {
+                if let Fail::Record = fail {
+                    return Ok(false);
+                }
+                world.sealed = epoch;
+                insert(&mut world.written, epoch);
+            }
+        }
         // Staged: written, so kept, even if the write is then said failed.
-        world.keep(epoch);
+        insert(&mut world.copies, epoch);
         world.staged = Some(epoch);
         if let Fail::Stage = fail {
             return Ok(false);
@@ -1978,9 +1974,9 @@ mod model {
             Fail::Move(at, happened) => Some((at, happened)),
             _ => None,
         };
-        let there = increment(world, epoch, rule.moves, cut)?;
-        // keyd reads the counter: at the epoch the seal completed; past it
-        // (or never reaching it) the staged copies go.
+        increment(world, epoch, rule.moves, cut)?;
+        // keyd reads the counter: at the epoch the seal completed; past
+        // it the staged copies go; below, they stay for the start.
         if world.counter != epoch {
             if world.counter > epoch {
                 world.staged = None;
@@ -1988,9 +1984,7 @@ mod model {
             world.forget_passed();
             return Ok(false);
         }
-        let _ = there;
         world.staged = None;
-        // Only its own copy unseals: every older one is for less.
         if let Some(old) = before.copies.iter().find(|&&copy| copy >= epoch) {
             return Err(format!("a copy for {old} still unseals after the seal for {epoch}, from {before:?}"));
         }
@@ -1998,23 +1992,35 @@ mod model {
         Ok(true)
     }
 
-    /// The start's roll forward (`staged_fate`): the counter moved to the
-    /// staged epoch, if within reach; dropped if passed.
-    fn start(world: &mut World, rule: &Rule, cut: Option<(u64, bool)>) {
-        let Some(staged) = world.staged else { return };
+    /// The start's roll forward (`staged_fate`, the rule's bound): the
+    /// counter moved to the staged epoch, if within it, and the copies put
+    /// in place - the cut-off seal completed, so no older copy may unseal
+    /// after it; put in place at it (no seal completes there: copies of
+    /// seals cut off since may still unseal, as before any start);
+    /// dropped if passed or beyond.
+    fn start(world: &mut World, rule: &Rule, cut: Option<(u64, bool)>) -> Result<(), String> {
+        let Some(staged) = world.staged else { return Ok(()) };
+        let before = world.clone();
         if staged > world.counter && staged - world.counter <= rule.moves {
-            if let Ok(true) = increment(world, staged, rule.moves, cut) {
-                world.staged = None;
+            increment(world, staged, rule.moves, cut)?;
+        }
+        if world.counter == staged {
+            world.staged = None;
+            if let Some(old) = before.copies.iter().find(|&&copy| copy > staged && before.counter < staged) {
+                return Err(format!("a copy for {old} still unseals after the roll forward to {staged}, from {before:?}"));
             }
-        } else if staged < world.counter {
+        } else if world.counter > staged || staged - world.counter > rule.moves {
             world.staged = None;
         }
         world.forget_passed();
+        Ok(())
     }
 
     fn ops() -> Vec<Op> {
-        let mut ops = vec![Op::Unknown, Op::Bump, Op::Restage(0), Op::Restage(1), Op::Start(None)];
-        let mut fails = vec![Fail::None, Fail::Seal, Fail::Record, Fail::Stage];
+        let mut ops = alloc::vec![Op::Unknown, Op::Bump, Op::Start(None)];
+        ops.extend((0..3).map(Op::Rollback));
+        ops.extend((0..3).map(Op::Restage));
+        let mut fails = alloc::vec![Fail::None, Fail::Seal, Fail::Record, Fail::Stage];
         for at in 0..REACH {
             for happened in [false, true] {
                 fails.push(Fail::First(at, happened));
@@ -2047,7 +2053,12 @@ mod model {
         for op in ops() {
             let mut next = world.clone();
             match op {
+                Op::Unknown if next.v1 => continue,
                 Op::Unknown => next.sealed = UNKNOWN,
+                Op::Rollback(n) => match next.written.get(n) {
+                    Some(&sealed) if !next.v1 && sealed != next.sealed => next.sealed = sealed,
+                    _ => continue,
+                },
                 Op::Bump => {
                     next.counter += 1;
                     next.forget_passed();
@@ -2056,7 +2067,12 @@ mod model {
                     Some(&copy) => next.staged = Some(copy),
                     None => continue,
                 },
-                Op::Start(cut) => start(&mut next, rule, cut),
+                Op::Start(cut) => {
+                    if let Err(why) = start(&mut next, rule, cut) {
+                        trail.push(op);
+                        return Some((trail.clone(), why));
+                    }
+                }
                 Op::Seal(fail) => {
                     if let Err(why) = seal(&mut next, rule, fail) {
                         trail.push(op);
@@ -2073,16 +2089,17 @@ mod model {
         None
     }
 
-    /// Where the search starts: a fresh counter; a seal behind it, its copy
-    /// in place; seals failed before (the highest sealed for 1 to REACH
-    /// above, those copies kept); and the file not telling.
+    /// Where the search starts: a fresh counter, a seal behind it (its copy
+    /// in place), the same with the file not telling, and both as version
+    /// 1 rings.
     fn worlds() -> Vec<World> {
-        let mut worlds = vec![World { counter: 0, sealed: 0, staged: None, copies: vec![] }, World { counter: 5, sealed: 5, staged: None, copies: vec![5] }];
-        for above in 1..=REACH {
-            worlds.push(World { counter: 5, sealed: 5 + above, staged: Some(5 + above), copies: (5..=5 + above).collect() });
-            worlds.push(World { counter: 5, sealed: UNKNOWN, staged: Some(5 + above), copies: (5..=5 + above).collect() });
-        }
-        worlds
+        alloc::vec![
+            World::new(0, 0, false, &[]),
+            World::new(5, 5, false, &[5]),
+            World::new(5, UNKNOWN, false, &[5]),
+            World::new(0, 0, true, &[]),
+            World::new(5, 0, true, &[5]),
+        ]
     }
 
     fn violation(rule: &Rule) -> Option<(Vec<Op>, String)> {
@@ -2097,32 +2114,48 @@ mod model {
         }
     }
 
-    /// The model finds what the seventh review found in the sixth commit's
-    /// rule: a copy kept from failed seals survives a completed one.
+    /// The model finds what the eighth review found in the seventh
+    /// review's rule (de90148e6): a genuine older file put back, and a copy
+    /// kept from a cut-off seal unseals after the next one completes.
     #[test]
-    fn the_sixth_commits_rule_fails_the_model() {
-        let (trail, why) = violation(&SIXTH).expect("the sixth commit's rule passes the model: the model is too weak");
+    fn the_seventh_reviews_rule_fails_the_model() {
+        let (trail, why) = violation(&SEVENTH).expect("the seventh review's rule passes the model: the model is too weak");
         assert!(why.contains("still unseals"), "{why} after {trail:?}");
+        // The review's own three steps, from a seal behind the counter.
+        let mut world = World::new(5, 5, false, &[5]);
+        assert_eq!(seal(&mut world, &SEVENTH, Fail::Stage), Ok(false));
+        world.sealed = world.written[0];
+        assert!(seal(&mut world, &SEVENTH, Fail::None).is_err_and(|why| why.contains("a copy for 6 still unseals after the seal for 6")));
+        // And on a version 1 ring, which records nothing: two steps.
+        let mut world = World::new(5, 0, true, &[5]);
+        assert_eq!(seal(&mut world, &SEVENTH, Fail::Stage), Ok(false));
+        assert!(seal(&mut world, &SEVENTH, Fail::None).is_err());
+        // The same three steps under this rule: the seal completes, the
+        // kept copy ended.
+        let mut world = World::new(5, 5, false, &[5]);
+        assert_eq!(seal(&mut world, &OURS, Fail::Stage), Ok(false));
+        assert_eq!(world.copies, [7]);
+        assert_eq!(seal(&mut world, &OURS, Fail::None), Ok(true));
+        assert_eq!((world.counter, world.copies.as_slice()), (8, &[8][..]));
     }
 }
 
-/// What a start does with staged copies (fourth review): put in place at
-/// the counter's value, rolled forward below it when whole, dropped
-/// otherwise.
+/// What a start does with staged copies (fourth and eighth reviews): put
+/// in place at the counter's value, rolled forward from one below it when
+/// whole, dropped otherwise.
 #[test]
 fn staged_copies_are_promoted_rolled_forward_or_dropped() {
     assert_eq!(staged_fate(Some(5), Some(5), true), StagedFate::Promote);
     assert_eq!(staged_fate(Some(5), Some(5), false), StagedFate::Drop, "not whole: never keyd's, and DAMAGED in place");
-    assert_eq!(staged_fate(Some(5), Some(4), true), StagedFate::RollForward(1));
-    assert_eq!(staged_fate(Some(6), Some(4), true), StagedFate::RollForward(2));
+    assert_eq!(staged_fate(Some(5), Some(4), true), StagedFate::RollForward);
     assert_eq!(staged_fate(Some(5), Some(4), false), StagedFate::Drop, "not whole");
     assert_eq!(staged_fate(Some(5), Some(6), true), StagedFate::Drop, "passed");
     assert_eq!(staged_fate(Some(5), None, true), StagedFate::Drop, "the counter gone");
     assert_eq!(staged_fate(None, Some(5), true), StagedFate::Drop);
-    assert_eq!(staged_fate(Some(4 + INCREMENTS_MAX), Some(4), true), StagedFate::RollForward(INCREMENTS_MAX));
-    // Past the reach: no seal of this TPM's is for more (seventh review:
-    // the first move keeps every copy within it).
-    assert_eq!(staged_fate(Some(5 + INCREMENTS_MAX), Some(4), true), StagedFate::Drop);
+    // More than one above: no seal of keyd's stages those (eighth review).
+    assert_eq!(staged_fate(Some(6), Some(4), true), StagedFate::Drop);
+    assert_eq!(staged_fate(Some(u64::MAX), Some(4), true), StagedFate::Drop);
+    assert_eq!(staged_fate(Some(0), Some(u64::MAX), true), StagedFate::Drop);
 }
 
 /// Both staged copies read (fourth review): each if there, DAMAGED for one

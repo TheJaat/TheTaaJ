@@ -564,8 +564,9 @@ struct Keyd {
     /// The system volume's id, once asked.
     volume: Option<[u8; 16]>,
     /// init's pings (startup handle 10, fifth review): answered by the
-    /// loop, and between the TPM's increments - a seal may owe up to
-    /// INCREMENTS_MAX of them twice, longer than init's patience for keyd.
+    /// loop, and between the TPM's increments and seals - each increment
+    /// asked again for up to 5.55 s while the TPM rate-limits NV writes,
+    /// longer than init's patience for keyd.
     pings: Option<Handle>,
 }
 
@@ -1252,10 +1253,9 @@ impl Keyd {
     /// while the TPM rate-limits NV writes (third review): 50 ms, then
     /// twice as long each time up to a second, nine times at most - 5.55 s
     /// in all (fifth review: was 750 ms, little for a TPM that
-    /// throttles every write and a seal owing up to INCREMENTS_MAX
-    /// increments, which then failed partway). init's pings are answered
-    /// before each try (`pings`): the waits, and the increments a seal
-    /// owes, outlast its patience for keyd.
+    /// throttles every write). init's pings are answered before each try
+    /// (`pings`): the waits outlast its patience for keyd. The counter's
+    /// value after it.
     fn bump(tpm: &mut Tpm<Service>, pings: Option<Handle>) -> Result<u64, tpm2::Error> {
         let mut wait = abi::TICKS_PER_SECOND / 20;
         let mut tries = 0;
@@ -1272,30 +1272,14 @@ impl Keyd {
         }
     }
 
-    /// The counter incremented until it is at `target` (fourth review: a
-    /// seal after a failed one owes more than one increment): its value
-    /// then, which is `target` unless something else moved it too. At
-    /// most INCREMENTS_MAX increments (seventh review: no copy is ever
-    /// sealed for more above the counter; a seal's first move is as far).
-    fn move_to(tpm: &mut Tpm<Service>, target: u64, pings: Option<Handle>) -> Result<u64, tpm2::Error> {
-        let mut moved = Self::bump(tpm, pings)?;
-        for _ in 1..keyring::INCREMENTS_MAX {
-            if moved >= target {
-                break;
-            }
-            moved = Self::bump(tpm, pings)?;
-        }
-        Ok(moved)
-    }
-
     /// Copies staged by a seal cut off (third, fourth and fifth reviews):
     /// put in place if the TPM's counter is at their epoch - the seal's
     /// increment happened; removed if the counter passed them or is gone,
     /// or a file is not whole. Below their epoch, a whole set is rolled
-    /// forward only once one of its copies unseals at this start and
-    /// unlocks the ring (fifth review: a copy planted with an edited
-    /// epoch, or not this ring's, would cost up to INCREMENTS_MAX
-    /// increments and end the copies in place) - the ring is then
+    /// forward - one increment, the most a seal leaves owed (eighth
+    /// review) - only once one of its copies unseals at this start and
+    /// unlocks the ring (fifth review: a copy planted, not this ring's,
+    /// would end the copies in place for nothing) - the ring is then
     /// unlocked by it, whether or not the counter can be moved: a counter
     /// moved part of the way has ended the copies in place, and the staged
     /// one is the only one that still unseals. Some(owed) when a staged
@@ -1333,7 +1317,7 @@ impl Keyd {
                 self.ring.promote_staged(&mut self.disk).map_err(TpmFailed::Ring)?;
                 println!("[keyd] the copies a cut-off seal staged put in place: the TPM's counter had moved to them");
             }
-            keyring::StagedFate::RollForward(_) => {
+            keyring::StagedFate::RollForward => {
                 let (Some(target), Some(mut tpm)) = (staged, tpm) else { return Ok(None) };
                 let (first, next) = self.ring.staged_copies(&mut self.disk).map_err(TpmFailed::Ring)?;
                 let by_first = match &first {
@@ -1350,7 +1334,7 @@ impl Keyd {
                     return Ok(None);
                 }
                 let which = if by_first { "the first (this start's)" } else { "the next start's" };
-                return Ok(Some(match Self::move_to(&mut tpm, target, self.pings) {
+                return Ok(Some(match Self::bump(&mut tpm, self.pings) {
                     // The ring is unlocked from here: a file that cannot be
                     // moved is said, never an error (the unlock's own
                     // steps - waking, settling - must still run).
@@ -1574,31 +1558,30 @@ impl Keyd {
                 error.describe()
             )),
         })?;
-        // Above every epoch a copy was ever sealed for (fourth review): a
-        // seal whose increment failed dropped its staged copies, and a
-        // copy of them kept aside must not unseal again after this one.
-        // Where the file cannot bound those (its highest sealed for
-        // unknown, or at or past the reach), the counter is moved first,
-        // before anything is sealed (seventh review, `keyring::seal_plan`):
-        // after this seal completes only its own copies unseal, and a
-        // move cut off part of the way leaves no new copy.
-        let sealed_before = self.ring.checked_epochs::<Chosen>(&mut self.disk).map_err(TpmFailed::Ring)?.sealed;
-        let plan = keyring::seal_plan(epoch, sealed_before).ok_or(TpmFailed::Unasked(String::from("the TPM's counter is at its end: nothing sealed")))?;
-        if let Some(first) = plan.first {
-            match Self::move_to(&mut tpm, first, self.pings) {
-                Ok(moved) if moved == first => {}
-                // Something else moved it too: planned again at the next
-                // seal, from where it is.
-                Ok(moved) => return Err(TpmFailed::Unasked(alloc::format!("the TPM's counter moved to {moved}, not {first}: something else moved it - nothing sealed"))),
-                Err(error) => {
-                    return Err(TpmFailed::Unasked(alloc::format!(
-                        "the TPM's counter could not be moved past the copies sealed before ({}): nothing sealed, and the copies in place may no longer unseal - the passphrase at the next start",
-                        error.describe()
-                    )))
-                }
+        // The counter moved on once, and confirmed there, before anything
+        // is sealed (eighth review, `keyring::seal_steps`): a copy for an
+        // epoch is only ever written after the counter was at the one
+        // below it, so every copy sealed before - kept anywhere, whatever
+        // the ring's file says - ends when this seal completes.
+        let steps = keyring::seal_steps(epoch).ok_or(TpmFailed::Unasked(String::from("the TPM's counter is at its end: nothing sealed")))?;
+        match Self::bump(&mut tpm, self.pings) {
+            Ok(moved) if moved == steps.first => {}
+            // Something else moved it too: the next seal starts again from
+            // where it is.
+            Ok(moved) => {
+                return Err(TpmFailed::Unasked(alloc::format!(
+                    "the TPM's counter moved to {moved}, not {}: something else moved it - nothing sealed, and the copies in place no longer unseal",
+                    steps.first
+                )))
+            }
+            Err(error) => {
+                return Err(TpmFailed::Unasked(alloc::format!(
+                    "the TPM's counter could not be moved on before sealing ({}): nothing sealed, and the copies in place may no longer unseal - the passphrase at the next start",
+                    error.describe()
+                )))
             }
         }
-        let new = plan.epoch;
+        let new = steps.epoch;
         let key = keyring::make_for(Kind::Seal, &mut TaajRandom).map_err(TpmFailed::Ring)?;
         // Pings before each seal (sixth review): each a few TPM commands.
         Self::ping(self.pings);
@@ -1612,19 +1595,10 @@ impl Keyd {
             }
             None => None,
         };
-        // Recorded before the copies are written anywhere (a copy only
-        // sealed, never written, cannot be kept aside) - on the disk, each
-        // of the file service's commits being flushed before it answers.
-        match self.ring.record_sealed::<Chosen>(new, &mut self.disk, &mut TaajRandom) {
-            Ok(()) => {}
-            // A version 1 ring has no room: sealed as before it.
-            Err(Error::WrongKind) => println!("[keyd] the ring's file (version 1) cannot record the epoch sealed for: a new passphrase makes it version 3"),
-            Err(error) => return Err(TpmFailed::Ring(error)),
-        }
         self.ring
             .stage_tpm_copies::<Chosen>((&key, &sealed), staged_next.as_ref().map(|(key, sealed)| (key, sealed.as_slice())), &mut self.disk, &mut TaajRandom)
             .map_err(TpmFailed::Ring)?;
-        let moved = match Self::move_to(&mut tpm, new, self.pings) {
+        let moved = match Self::bump(&mut tpm, self.pings) {
             Ok(moved) => moved,
             Err(error) => {
                 // Told by the counter itself if it answers (fourth
@@ -1632,8 +1606,8 @@ impl Keyd {
                 // part of the way - the staged copies stay, and the start
                 // after rolls them forward (`resolve_staged`), as it does
                 // when the counter cannot be read; gone or past it,
-                // something else has it, and they go. The next seal is
-                // for a value above them in any case (`record_sealed`).
+                // something else has it, and they go. The next seal ends
+                // them in any case (`keyring::seal_steps`).
                 match tpm.epoch() {
                     Ok(Some(now)) if now == new => now,
                     Ok(Some(now)) if now < new => return Err(TpmFailed::of(error)),

@@ -2508,7 +2508,8 @@ fn main() -> i64 {
     let Ok((keyring_admin_in, keyring_admin_out)) = keeper.pair("keyring.admin.in") else { return 2 };
     // keyd's pings (fifth review of j102-kernel-1): answered on a channel
     // of their own, so keyd answers them while it moves the TPM's counter
-    // (up to 64 increments), when it answers no request.
+    // (each increment asked again while the TPM throttles it), when it
+    // answers no request.
     let Ok((keyd_ping_tx, keyd_ping_rx)) = keeper.pair("keyd.ping.tx") else { return 2 };
     // keyring.volumes (k184-rest-1): mounting's narrow channel to keyd,
     // for mnt instead of keyring.admin.
