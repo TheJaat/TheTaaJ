@@ -351,6 +351,14 @@ pub unsafe extern "C" fn mkdirat(dirfd: c_int, path: *const c_char, mode: c_uint
     // own 0755. The mask is read in `with`: a parent's is taken there,
     // at the first use of the descriptors' state (descriptors.rs).
     let made = with(|state| crate::at::place(state, dirfd, name)).and_then(|place| {
+        // The root itself ("/", "/.", "a/.."): there already, EEXIST as
+        // POSIX says - the service is asked to make a directory with no
+        // name and refuses it EINVAL, and a program making a path's
+        // directories from the root on (WordGrinder's Mkdirs) stopped at
+        // the first (office-wg-1).
+        if place.shown.trim_matches('/').is_empty() {
+            return Err(EEXIST);
+        }
         place.files.make_directory(&place.name).map_err(reason)?;
         if let Some(mode) = crate::mask::directory(mode, crate::mask::get()) {
             place.files.set_mode(&place.name, mode).map_err(reason)?;

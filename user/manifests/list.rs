@@ -153,5 +153,6 @@ const MANIFESTS: &[(&str, &str)] = &[
     ("vplay", include_str!("vplay.manifest")),
     ("wc", include_str!("wc.manifest")),
     ("wifi", include_str!("wifi.manifest")),
+    ("wordgrinder", include_str!("wordgrinder.manifest")),
     ("write", include_str!("write.manifest")),
 ];

@@ -741,3 +741,11 @@ merged cleanly.
 - user/src/keyring.rs: both re-exports (CounterEnd, Forgot, NOT_MOVED;
   P256_PUBLIC).
 - kernel64 and cprogs64 built, no warnings.
+
+### 19. office-wg-1 (25c70517d)
+
+WordGrinder (office), a TEST64_WG part run only where it is built
+(auto). One conflict: TEST64_SHARED - the stack's line (llvmjit64,
+libc-shared64, libc-package64, sc64) with theirs'
+`$(if $(TEST64_WG_X86),wordgrinder64 wordgrinder-host)` at the end.
+WordGrinder is not built in this tree, so test64 skips it (said).

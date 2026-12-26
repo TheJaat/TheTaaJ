@@ -1,0 +1,14 @@
+--- a/src/lua/main.lua
++++ b/src/lua/main.lua
+@@ -17,7 +17,10 @@
+ 
+ -- Determine the user's home directory.
+ 
+-HOME = os.getenv("HOME") or os.getenv("USERPROFILE")
++-- No HOME (TheTaaJ's console shell gives none: its cd goes to the root,
++-- the user's own files): the root, so the settings are /.wordgrinder
++-- rather than a nil concatenated at start-up.
++HOME = os.getenv("HOME") or os.getenv("USERPROFILE") or ""
+ CONFIGDIR = HOME .. "/.wordgrinder"
+ local configfile = CONFIGDIR.."/startup.lua"
+ 

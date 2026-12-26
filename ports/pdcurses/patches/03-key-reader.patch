@@ -1,0 +1,157 @@
+--- a/vt/pdckbd.c
++++ b/vt/pdckbd.c
+@@ -242,6 +242,16 @@
+              { CTL_DOWN,   CTL,      "[1;5B"   },
+              { CTL_RIGHT,  CTL,      "[1;5C"   },
+              { CTL_LEFT,   CTL,      "[1;5D"   },
++             /* TheTaaJ (ports/pdcurses): Ctrl+Shift with the arrows,
++                xterm's "1;6", as the Ctrl key with both modifiers
++                (PDC_get_key_modifiers tells them apart).  Unknown
++                before: the reader went on taking bytes after them. */
++             { CTL_UP,     CTL|SHF,  "[1;6A"   },
++             { CTL_DOWN,   CTL|SHF,  "[1;6B"   },
++             { CTL_RIGHT,  CTL|SHF,  "[1;6C"   },
++             { CTL_LEFT,   CTL|SHF,  "[1;6D"   },
++             { CTL_END,    CTL|SHF,  "[1;6F"   },
++             { CTL_HOME,   CTL|SHF,  "[1;6H"   },
+              { CTL_END,    CTL,      "[1;5F"   },
+              { CTL_HOME,   CTL,      "[1;5H"   },
+              { KEY_F(25),  CTL,      "[1;5P"   },   /* ctrl-f1 */
+@@ -288,6 +298,8 @@
+              { KEY_SNEXT,  SHF,      "[6;2~"   },   /* shift-pgdn */
+              { ALT_PGDN,   ALT,      "[6;3~"   },
+              { CTL_PGDN,   CTL,      "[6;5~"   },
++             { CTL_PGUP,   CTL|SHF,  "[5;6~"   },   /* TheTaaJ: as [1;6 */
++             { CTL_PGDN,   CTL|SHF,  "[6;6~"   },
+              { KEY_NPAGE,  0,        "[6~"     },
+              { KEY_HOME,   0,        "[7~"     },    /* rxvt */
+              { KEY_END,    0,        "[8~"     },    /* rxvt */
+@@ -343,7 +355,10 @@
+                   ALT_SEMICOLON, ALT_BQUOTE, ALT_ESC,
+                   ALT_BSLASH, ALT_EQUAL, ALT_MINUS, ALT_ENTER, ALT_BKSP };
+ 
+-      if( tptr)
++      /* TheTaaJ (ports/pdcurses): strchr finds a zero byte too - its
++         string's end - so Escape then a NUL (Ctrl+Space) read codes[14],
++         past the array. */
++      if( c && tptr)
+           rval = codes[tptr - text];
+       else
+          {
+@@ -381,10 +396,22 @@
+ 
+ static int _look_up_key( const int *c, const int count, int *modifiers)
+ {
+-   char definition[MAX_COUNT];
++   char definition[MAX_COUNT + 2];
+    int i;
+ 
+-   assert( count < (int)sizeof( definition) - 2);
++   /* TheTaaJ (ports/pdcurses): the escape, up to MAX_COUNT bytes and the
++      terminating zero fit for any count PDC_get_key passes; a longer one
++      (none) is no key.  Before, the buffer was MAX_COUNT bytes and only
++      an assert (gone under NDEBUG) stood between a 14- or 15-byte
++      unknown sequence and the stack. */
++   if( count < 1 || count > MAX_COUNT)
++      return( 0);
++   /* A zero byte (Escape, then Ctrl+Space) would end the string early:
++      it was looked up as "" - a start of every key - and the reader took
++      the next 14 bytes with it. No key has one. */
++   for( i = 0; i < count; i++)
++      if( !c[i])
++         return( 0);
+    *definition = 0x1b;
+    for( i = 0; i < count; i++)
+       definition[i + 1] = (char)c[i];
+@@ -458,6 +485,22 @@
+             rval = xlate_vt_codes( c, count, &modifiers);
+             if( (rval == ALT_LBRACKET || rval == ALT_O) && check_key( NULL))
+                rval = -1;
++            /* TheTaaJ (ports/pdcurses): a control sequence no key is bound
++               to ends at its final byte (0x40-0x7e after "ESC ["; the one
++               byte after "ESC O"); it is dropped there.  Before, the
++               reader went on taking the keys typed after it, up to
++               MAX_COUNT bytes, as part of it.  Only when nothing in the
++               table starts so: "ESC [ [" is the start of the Linux
++               console's F1-F5 ("ESC [ [ A"), and -1 says that as well
++               as "no key" (the lookup's 0 is "no key").  "ESC [ M" (the
++               traditional mouse report) has three more bytes. */
++            if( rval == -1
++                     && (!c[count - 1]      /* a zero byte: no key has one */
++                         || (count >= 2 && c[0] == '[' && c[1] != 'M'
++                              && c[count - 1] >= 0x40 && c[count - 1] <= 0x7e)
++                         || (count == 2 && c[0] == 'O'))
++                     && !_look_up_key( c, count, NULL))
++               break;
+             }
+ #ifdef LINUX_FRAMEBUFFER_PORT
+          if( rval == ALT_MINUS)
+@@ -507,18 +550,24 @@
+             else                 /* SGR mouse encoding */
+                {
+                int n_fields;
+-               int n_bytes;
++               int n_bytes = -1;
+                char tbuff[MAX_COUNT];
+ 
+-               assert( c[1] == '<');
++               /* TheTaaJ (ports/pdcurses): what the terminal sent is
++                  checked, not asserted - a malformed report ("ESC [ < 1 M",
++                  "ESC [ < x;y;z M") left x and y unset, and with NDEBUG
++                  they were used so; it is dropped instead. */
++               if( c[1] != '<' || count < 3 || count >= MAX_COUNT)
++                  return( -1);
+                for( i = 0; i < count; i++)
+                   tbuff[i] = (char)c[i];
+                tbuff[count] = '\0';
+                n_fields = sscanf( tbuff + 2, "%d;%d;%d%n", &idx,
+                                                     &x, &y, &n_bytes);
+-               assert( n_fields == 3);
+-               assert( c[count] == 'M' || c[count] == 'm');
+-               assert( n_bytes == count - 2);
++               if( n_fields != 3 || n_bytes != count - 2
++                         || (c[count] != 'M' && c[count] != 'm')
++                         || idx < 0 || x < 1 || y < 1)
++                  return( -1);     /* columns and rows count from 1 */
+                button = idx & 3;
+                if( 3 == n_fields)
+                   {
+@@ -584,10 +633,10 @@
+          {
+          if( !check_key( &c[0]))    /* we should get at least one */
+             {                       /* continuation byte    */
+-            assert( 0);
+             return( -1);
+             }
+-         assert( (c[0] & 0xc0) == 0x80);
++         if( (c[0] & 0xc0) != 0x80)   /* TheTaaJ: not UTF-8: dropped, */
++            return( -1);              /* not asserted (ports/pdcurses) */
+          c[0] &= 0x3f;
+          if( !(rval & 0x20))      /* two-byte : U+0080 to U+07ff */
+             rval = c[0] | ((rval & 0x1f) << 6);
+@@ -595,10 +644,10 @@
+             {
+             if( !check_key( &c[1]))   /* in this situation,  we should get */
+                {                     /* at least one more continuation byte */
+-               assert( 0);
+                return( -1);
+                }
+-            assert( (c[1] & 0xc0) == 0x80);
++            if( (c[1] & 0xc0) != 0x80)
++               return( -1);
+             c[1] &= 0x3f;
+             if( !(rval & 0x10))   /* three-byte : U+0800 - U+ffff */
+                rval = (c[1] | (c[0] << 6) | ((rval & 0xf) << 12));
+@@ -606,10 +655,10 @@
+                {              /* (Supplemental Multilingual Plane) */
+                if( !check_key( &c[2]))
+                   {
+-                  assert( 0);
+                   return( -1);
+                   }
+-               assert( (c[2] & 0xc0) == 0x80);
++               if( (c[2] & 0xc0) != 0x80)
++                  return( -1);
+ #if WCHAR_MAX > 65535
+                c[2] &= 0x3f;
+                rval = (c[2] | (c[1] << 6) | (c[0] << 12) | ((rval & 0xf) << 18));
