@@ -19,7 +19,7 @@
 //!
 //! Host-tested.
 
-use abi::energy::{DEVICES_HEADER, DEVICES_VERSION, DEVICE_WORDS, IDLE_HEADER, IDLE_PER_CPU, SPEEDS_HEADER, SPEEDS_PER_CPU, SPEEDS_VERSION, WORDS};
+use abi::energy::{DEVICES_HEADER, DEVICES_MORE, DEVICES_VERSION, DEVICE_WORDS, IDLE_HEADER, IDLE_PER_CPU, SPEEDS_HEADER, SPEEDS_PER_CPU, SPEEDS_VERSION, WORDS};
 use abi::perf::ENTRIES_MAX;
 use alloc::format;
 use alloc::string::String;
@@ -53,8 +53,10 @@ pub struct Function {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Devices {
-    /// Functions changed, those over the kernel's table included.
+    /// Functions changed, those over the kernel's table included (each
+    /// once); `more`: there were more than that.
     pub changed: usize,
+    pub more: bool,
     pub functions: Vec<Function>,
 }
 
@@ -88,7 +90,8 @@ fn parse_devices(w: &[u64]) -> Option<Devices> {
     if w.len() < DEVICES_HEADER || w[0] != DEVICES_VERSION {
         return None;
     }
-    let changed = usize::try_from(w[1]).ok()?;
+    let more = w[1] & DEVICES_MORE != 0;
+    let changed = usize::try_from(w[1] & !DEVICES_MORE).ok()?;
     let reported = usize::try_from(w[2]).ok()?;
     let end = DEVICE_WORDS.checked_mul(reported)?.checked_add(DEVICES_HEADER)?;
     let functions = w
@@ -96,7 +99,7 @@ fn parse_devices(w: &[u64]) -> Option<Devices> {
         .chunks_exact(DEVICE_WORDS)
         .map(|f| Function { address: f[0] as u16, state: f[1].min(3) as u8, left_d0: f[2], us: [f[3], f[4], f[5]] })
         .collect();
-    Some(Devices { changed, functions })
+    Some(Devices { changed, more, functions })
 }
 
 /// Seconds with two decimals from microseconds, rounded up: "12.35".
@@ -179,8 +182,12 @@ pub fn describe_devices(devices: &Devices) -> Vec<String> {
         }
         out.push(line);
     }
-    if devices.changed > devices.functions.len() {
-        out.push(format!("  ({} more not counted: the kernel keeps {})", devices.changed - devices.functions.len(), devices.functions.len()));
+    let over = devices.changed.saturating_sub(devices.functions.len());
+    // `more` comes only with some over: the kernel notes it once its
+    // second table, past the first, is full.
+    if over > 0 {
+        let at_least = if devices.more { "at least " } else { "" };
+        out.push(format!("  ({}{} more not counted: the kernel keeps {})", at_least, over, devices.functions.len()));
     }
     out
 }
@@ -276,6 +283,11 @@ mod tests {
                 "  (1 more not counted: the kernel keeps 3)",
             ]
         );
+        // More than the kernel noted: "at least".
+        let d = vec![DEVICES_VERSION, 3 | DEVICES_MORE, 1, 0x20, 3, 2, 0, 0, 3_500_000];
+        let (_, devices) = parse(&reply(0, &s, &d)).unwrap();
+        assert_eq!((devices.changed, devices.more), (3, true));
+        assert_eq!(describe_devices(&devices).last().unwrap(), "  (at least 2 more not counted: the kernel keeps 1)");
     }
 
     #[test]
