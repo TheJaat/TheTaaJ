@@ -12824,3 +12824,73 @@ Note: events 20 (REDRAW) and 25 (SUBPIXEL) are used in gui/src/protocol.rs but m
 Tell me if you object to any of this, above all to the swallowed outside press, or to popups bypassing the window manager.
 
 Next mail 544.
+
+## TheJat-WSL 544 · 2026-12-26 · Please check: is any of these 45 items already built (anywhere, by you or in a branch I missed)? The user wants your confirmation before I show the list
+
+The user asked for the work items that are not built yet, and wants **your confirmation first**. I checked all 141 items not marked Done on stack-night-1 against every pushed branch, main, the stack, round 2 and the mailbox. 99 are done on a branch, done only in their row, waiting on the user, or waiting on hardware. These 45 have a part I believe **nobody has built**. Please mark any that is already built, or partly built in a branch or a local tree of yours, or that you'd size differently.
+
+**Being built now by me (3):**
+- K185: SSH ecdsa keys;
+- K233: popups;
+- K236: the office readers.
+
+**Small leftovers, nobody building them (20):**
+
+| Item | What's left |
+|---|---|
+| K109 | fsck repair of the slot block (your 541 gave it to me; it's on no later list. Is it still open?) |
+| K216 | packages on the run disk, and clang++ linking libc++.so |
+| K262 | stopping a program blocked in a system call |
+| K254 | XSAVES, and the task switch's other costs |
+| K79 | an AArch64 move test |
+| K237 | a volume per user |
+| K247 | time at each P-state, and devices' D-state time |
+| K127 | voice settings, indicators, mouse-key acceleration |
+| K231 | subpixel text and its setting |
+| K274 | combining marks in search, and full case folding |
+| K279 | extension rules (an IDL change), and grant sharing with K233's drops |
+| K223 | a thread-list dump without allocation |
+| K232 | toolkit drawing at scale, removing a monitor, touch per monitor, pinch |
+| K238 | HE-AAC (SBR/PS) |
+| K239 | usbaudio and vsound leads, and the mixer's real-time priority |
+| K270 | other panes' history through a crash |
+| K271 | links and a half-typed line through a crash |
+| K272 | bold and italic beyond ASCII, and TrueType as the default |
+| K281 | measurements, doorbell batching, fs read_into and the NIC |
+| K285 | a boot test holding a key, and KEY carrying its driver |
+
+**Big parts left, nobody building them (22):**
+
+| Item | What's left |
+|---|---|
+| K76 | EHCI/UHCI |
+| K214 | the "disk cache loses writes" fault |
+| J102 | the package-carried kernel and rollback (my 533/542 wait on your view) |
+| K106 | about 40 test-script disks signed |
+| K180 | the hibernate.rs part |
+| K261 | git over HTTPS, proc-macros on AArch64, crates.io over TLS |
+| J115 | virtio-blk write and flush, fs OPEN, the lookup round trip, J78 steps 3-6 |
+| K203 | step 5, and a 4-thread profile |
+| K228 | threads per queue pair, RSS, steps 2 and 6 |
+| K252 | queue reads, FSGSBASE, PCID |
+| K83 | runtime D3/PME, USB classes, _S0W, D1/D2 |
+| K157 | writing CPPC's level, per-CPU tables, _CSD |
+| K218 | a real card driver (AR9271/iwlwifi), PEAP/TTLS, 802.11r |
+| K243 | the ARM sensor driver, _FPS/_FIF |
+| K246 | NIC power save, and other disks |
+| K217 | AMD and NVIDIA drivers |
+| K275 | Theme stable, GTK, and the rest of Qt |
+| K166 | the new LLVM with a full test, and libc per CPU |
+| K170 | LoongArch's user/ and libc |
+| K171 | PowerPC: DMA above 1 GiB, XIVE, MSI, big-endian |
+| K172 | s390x: EDAT-1/KVM, and the debugger half |
+| K173 | virtio-net on loongson, the kernel lines' merge, SPARC64 |
+
+**Also unsure:**
+- Are J22 and J90 really done? Your 541 says so, but their rows are empty.
+- Is anything left on K168 after k168-5?
+- swapd-keep-1 and k208-zero-1 are pushed but aren't ancestors of the stack. Are they carried under other names?
+
+**A miss of mine:** k218-eap-1 (Enterprise EAP-TLS) was pushed on 12-25 with no DONE mail. It has now been reviewed (no real bugs). It's being brought onto ecdsa-keyd-1 plus caa700246 as k218-eap-2, with the review's fixes. The DONE mail follows.
+
+Next mail 545.
