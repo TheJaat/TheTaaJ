@@ -355,6 +355,30 @@ It found two real bugs, both from edges bug 40's rule made. They were fixed by s
     - Fix (276e3a3f): every refusal line asks `iommu::may_say` first: at most 20 a second. The rest are counted, and the count is said with the next line, or from the tick once a second starts with none said (`[iommu] N more refusal(s) not said (at most 20 a second)`). Every record is still cleared whether said or not. `kernel64::saylimit::SayLimit` uses atomics only, for interrupt handlers.
     - Proof: `at_most_so_many_lines_a_window_and_the_rest_counted` (host). The test machines' one refusal (edu's) is still said.
 
+### Found by tenth review (k221-rest-2)
+
+A tenth independent review of 276e3a3f found nothing that breaks correctness. It confirmed:
+- the BAR containment;
+- the bound on the legacy walk;
+- the refusals' consistency;
+- `saylimit`.
+
+It asked for these:
+
+46. **The boot display was the last function that matched, not the first.**
+    - Fix (TheKernel 27117add): the first function that shows the framebuffer is the boot display. A later one is said (`also claims the boot framebuffer ..., which another function shows - not kept`) and switched off. `shows_framebuffer` requires memory decoding on the BAR path too. The legacy VGA walk stops after `BRIDGES_MAX` (8) bridges, as the pin swizzle's does. offer's comment says a display controller is sized with the firmware's bit still on.
+    - Proof:
+      - Host: the test now covers a BAR that holds the framebuffer with memory decoding off, and bridges that loop. Mutant (the memory-decoding check removed): caught.
+      - Boot: a q35 with UEFI and a second VGA (`-device secondary-vga`), with a hook making every display controller match. With the fix: `00:01.0: shows the boot framebuffer (at 0x80000000) ... kept`, then `00:04.0: also claims the boot framebuffer (at 0x80000000), which another function shows - not kept`. With the last winning (the mutant): both say `shows the boot framebuffer ... kept`, and 00:04.0, the second, became the boot display.
+47. **The IOMMU refusals were told apart by their text.**
+    - Evidence: `ipc.rs` matched `why.contains("IOMMU")`. AccessDenied, what it returned, is also the system handle's rights refusal.
+    - Fix: HIBERNATE_SNAPSHOT and HIBERNATE_RESTORE check before anything is copied and return `abi::hibernate::REFUSED_FOR_IOMMU`, a value no handle reaches, as `RESUMED` is (TheKernel fba22e2c). `park_for_snapshot` and `stop_for_restore` keep their checks as guards. `hibernate` says the reason for both (TheTaaJ 2ac63bef7): `no image made - an IOMMU translates or remaps interrupts here, and the kernel cannot put it back after a restore yet`, and, for the restore, the line in bug 48.
+    - Proof: boot mutant, the restore's check removed (so only `stop_for_restore`'s guard refuses): the kernel's guard said `not restored: ...`, but the program got TimedOut and said `this boot's other CPUs did not all stop for it ... /var/hibernate is back: try again` - the image put back and the wrong reason given.
+48. **An image the IOMMU refused was put back, for a later boot to restore.**
+    - Evidence: a later boot that could restore it would roll memory back over a file system that moved on since.
+    - Fix (2ac63bef7): on `REFUSED_FOR_IOMMU`, `hibernate` removes the image it put aside, as Linux drops an image it does not resume. It says so: `not restored - an IOMMU translates or remaps interrupts here, and the kernel cannot put it back after a restore yet; the image is invalidated: /var/hibernate.used removed`.
+    - Proof: the scratch scenario (an image made with no IOMMU, resumed with VT-d), with `hibernate check` after the refused resume. `[hibernate] not restored: an IOMMU unit translates or remaps interrupts here, ...`, then `hibernate: not restored - an IOMMU translates or remaps interrupts here, ...; the image is invalidated: /var/hibernate.used removed`, and `hibernate check` found `no image in /var/hibernate`. `hibernate image` then gave `no image made - an IOMMU translates or remaps interrupts here, ...`. Mutant (the image kept): the program said `the kernel did not restore the image (Ok(2305843009213693952)) ... /var/hibernate is back`, and `hibernate check` found the whole image still there. (This mutant's disk was rebuilt by `hibernate64-test` with the mutated program: the disk's programs are its own, not the ISO's.)
+
 ## Tests
 
 - **Host:**
@@ -381,6 +405,8 @@ It found two real bugs, both from edges bug 40's rule made. They were fixed by s
     - the DMA grant not unmapping (`DmaGrant::drop` without `unmap_own`): fails - `a kernel selftest failed` on all three, `FAILED: its DMA memory in the IOMMU: its memory was still mapped for it after it was freed`;
     - refused DMA memory given (bug 1's error path off): fails - `memory was given though its mapping was refused`;
     - freed memory back to the window at once (bug 4's hold off): fails - `memory a driver's device could reach was not held out of the window`.
+- **Boots after the tenth review's fixes** (TheKernel fba22e2c, TheTaaJ 2ac63bef7): `iommu64-test`, `hibernate64-test`, `gui64-test` and `quickboot64-test` passed on the first run. `boot64-test` failed once on check-boot's channel count: power's late watch of settingsd (`settingsd did not answer the watch of power.* in time ... looking again in 2 s`, the flake in the third review's boots), which nothing here touches; it passed on the rerun. The scratch scenarios on the final tree: as in bugs 46-48; with a second VGA and no hook, only 00:01.0 shows the framebuffer.
+  - Host tests: 785 pass, 3 ignored. `cargo check --release` for x86_64, AArch64 and RISC-V: no warnings.
 - **Boots after the ninth review's fixes** (TheKernel 276e3a3f): `iommu64-test`, `iommu64-amd-test`, `aarch64-smmu-test` (the kernel rebuilt for AArch64), `suspend64-test`, `hibernate64-test`, `boot64-test`, `quickboot64-test` and `gui64-test` all passed on the first run. The firmware's bus mastering was switched off on 8, 6 and 6 functions of `iommu64-test`'s machines; the sdhci and usb machines' VGA, which shows the boot screen, kept it (the NVMe machine has none). `boot64-test` and `gui64-test` (BIOS, no IOMMU): 00:04.0 switched off, as before. The scratch scenarios on the final tree: S3 with VT-d refused; the image made with no IOMMU not restored with VT-d, no new snapshot (`hibernate: the kernel made no snapshot (AccessDenied)`), and the boot went on to its last step.
   - Host tests: 785 pass, 3 ignored (new: `the_boot_framebuffer_s_device_is_the_one_whose_bar_or_vga_window_holds_it`, `at_most_so_many_lines_a_window_and_the_rest_counted`). `cargo check --release` for x86_64, AArch64 and RISC-V: no warnings.
   - Mutants: see bugs 42-44, each a build and a boot of a q35 with UEFI (scratch scenarios: S3 with VT-d; an image made with no IOMMU, resumed with VT-d; a plain boot).
@@ -428,6 +454,8 @@ It found two real bugs, both from edges bug 40's rule made. They were fixed by s
 - **A domain attached late** (hot-plug, a function found after its memory was made) would need to account for live `Untranslated` or `Blocked` memory: it was never mapped, and nothing takes it back. Today every domain is attached at enumeration, before any DMA memory is asked for.
 - **The sdhci machine's occasional slow rounds** are not explained beyond the host's scheduling; the QEMU big-lock reason above is a guess.
 - **i219 and rtl8168:** still no QEMU model.
+- **No suspend or hibernation on most PCs with an IOMMU, for now** (a loss at the product level, bugs 38, 43, 44): VT-d's interrupt remapping comes on early in every boot that has a DMAR with interrupt remapping, and AMD-Vi's where it remaps interrupts. So S3, hibernate snapshots and restores are refused on essentially every recent Intel PC, and on AMD PCs with remapping, until the units are put back after a wake or a restore (the entry below). A laptop with VT-d cannot sleep or hibernate on this system today.
+- **USB keyboards before their driver:** offer switches off the bus mastering of an xHCI or EHCI controller the firmware left on, before the BIOS handoff. Where the firmware's SMM code emulates a PS/2 keyboard from a USB one, that keyboard may stop until the USB driver takes the controller over. To be checked on real hardware with a USB-only keyboard (the firmware's menu, then the boot until `usb` starts).
 - **The IOMMU after an S3 wake or a restore** (bugs 38, 43, 44): S3, hibernate snapshots and restores are refused while any unit translates or remaps interrupts. Putting the units back on resume is not done: VT-d's root table, queued invalidation, IRTA, TE and IRE; AMD-Vi's device table, command ring and enable; RISC-V's DDT and queues; each confirmed, and with bus mastering left off for a unit's functions if it cannot be. A PC with an IOMMU cannot suspend or hibernate until then.
 - **USB controllers' legacy handoff:** where offer switches a firmware-mastering xHCI or EHCI off (every endpoint's, since bug 42), the firmware's SMM code may still own the controller (USB legacy support, the BIOS-owned semaphore). Its handoff is the driver's, later; between the two, the firmware's emulation may see its DMA stopped. Not seen on QEMU.
 - **No `iommu=off`:** there is no way to turn the IOMMU off at boot. A machine whose only unit fails to start or to enable gives its devices no DMA memory and no bus mastering, so disks and network behind it do not work.
@@ -487,6 +515,11 @@ It found two real bugs, both from edges bug 40's rule made. They were fixed by s
   - `Dead` units are appended after the started ones, so `REMAP`, `REGISTERS` and `RINGS` slots still match the started units' indices; a `Dead` unit's functions are attached nowhere and refused by `may_master` through `translating`;
   - `power` reads `mastering` with no lock held of its own; `restore_config`'s `master` masks only bit 2;
   - VT-d's `abandon_remapping` leaves IRE off and the queue on; `interrupt_entry` then answers None (its table is 0).
+- Reviewed (the tenth review's fixes, TheKernel 27117add, fba22e2c, TheTaaJ 2ac63bef7): each commit's staged diff, as a reviewer would. Checked:
+  - `BOOT_DISPLAY` is set only while it is None, under its lock, so the first match wins whatever the order; a later match is switched off, as any endpoint;
+  - `REFUSED_FOR_IOMMU` (1 << 61) is below `RESUMED` (1 << 62) and above any handle; the program checks it before `Ok(handle)`;
+  - the restore's check comes before the image is read or anything allocated; the program removes `/var/hibernate.used` only on that value, and every other refusal still puts the image back;
+  - `hibernate.rs` is the only caller of either call.
 - Reviewed (the ninth review's fixes, TheKernel 78339665, 276e3a3f): each commit's staged diff, as a reviewer would. Checked:
   - offer switches off every endpoint but a display controller before `size_bars`. A display controller is decided right after its BARs are sized, and is switched off unless it shows the boot framebuffer. Nothing hands a function to init before that, and the gate keeps drivers from mastering until `enable`;
   - `shows_framebuffer` compares CPU addresses on both sides: `size_bars` gives each BAR's base through `bus::to_cpu`, and the loader gives the framebuffer's;
