@@ -81,7 +81,7 @@ Bug 4: the registry's "no room, or a bad name: a registration was dropped" named
    - Fix: a table of 128, and the host test.
    - Proof: the test fails at 64 (77 names) and passes at 128. usb64-test passes the hotstick checks (below).
 2. **The power-off log lost its last lines** (stack-night-2).
-   - Evidence: build/usb-64.stick.text. After `[init] stopped usbhid` (first run) or after the shell's `ran "poweroff"` (second run), nothing comes until `[process] 66 "logd" exited` and `the console is the serial line again, from ring place N`. kbd, e1000, mnt, ..., vconsole, dev, tmp, bochs and wm never appear stopped. stack-night-1-era logs (TheTaaJ-fix10's) show them all, logd before vconsole.
+   - Evidence: build/usb-64.stick.text. After `[init] stopped usbhid` (first run) or after the shell's `ran "poweroff"` (second run), nothing comes until `[process] 66 "logd" exited` and `the console is the serial line again, from ring place N`. kbd, e1000, mnt, ..., vconsole, dev, tmp, bochs and wm never appear stopped. stack-night-1-era logs show them all, logd before vconsole.
    - Cause: k286-2's namespaces for swapping services made vconsole "use" swapd, so it was stopped before logd.
    - Fix: vconsole `swap no`, its host check, and the boot check of the order.
    - Proof: removing the `swap no` line fails `what_must_not_swap_says_so`. usb64-test passes (below).
