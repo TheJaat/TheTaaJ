@@ -556,3 +556,29 @@ bootloader change.
   servicefile 61 + 7; kernel64 and cprogs64 built, no warnings.
   llvmpipe64-test is not built here (no LLVM JIT or glslang built in
   this tree: MESA_LLVM=auto leaves it out of test64).
+
+### 15a. tick-window-2 (40b600b3d; TheKernel 2ffacab8)
+
+The timer self-tests judged by the counter whatever the host stops
+(tick-window-1, -2), and reply-match-1 (a port's key handed to one
+waiter only).
+
+Kernel:
+- ipc.rs (port_wait, port_reply_receive): tick-window-2's `told` (a
+  word that cannot be written gives the key back) and give_back of
+  every key on a failed copy - with the stack's words in the CPU's own
+  order (k172-2, `to_ne_bytes`: big-endian s390x, sparc64, ppc64)
+  instead of theirs' `to_le_bytes`.
+- arch/aarch64/mod.rs and arch/mod.rs: `wait_for_interrupt` removed
+  from AArch64 and its re-export, as tick-window-2 did (unused since
+  its Ran::wait spins for the second timer interrupt); the stack's
+  `shared_line_exists` kept. The stack's other ports (i686, armv7,
+  MIPS64, PowerPC64, s390x) still define and re-export theirs - unused,
+  harmless; port-contract.md no longer asks for it.
+
+TheTaaJ:
+- user/src/bin/ipcbench.rs (pool): reply-match-1's client byte and
+  whole-reply check, through the stack's `call_in_memory` (k251-regs-1:
+  the pool's calls stay in memory).
+- Kernel lib tests: 1313 passed; abi 144. kernel64, cprogs64,
+  kernel-aarch64, kernel-riscv64 built, no warnings.
