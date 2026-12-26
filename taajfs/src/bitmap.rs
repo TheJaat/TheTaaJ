@@ -17,7 +17,8 @@
 use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
-use core::cell::Cell;
+// (Shared by readers of the volume: a Cell they may hold `&` of, J78.)
+use crate::sync::SyncCell as Cell;
 
 use crate::format::{empty_block, Block, BLOCK_SIZE, INLINE8_BITS};
 

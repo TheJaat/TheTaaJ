@@ -46,6 +46,7 @@ use core::fmt;
 
 use crate::bitmap::{same, Bitmap};
 use crate::device::{BlockDevice, DeviceError};
+use crate::sync::Lock;
 use crate::format::{
     CommitRecord, FEATURE_RECORD, RECORD_MAX, VERSION_RECORD, empty_block, get_u32, get_u64, put_u32, put_u64, Block, DirBlock, DirEntry, Inode, Superblock, BLOCK_SIZE, DIR_ENTRIES,
     FIRST_DATA, INDEX_BLOCKS, INODE_BLOCKS, MAGIC, MAX_BLOCKS, MAX_FILE_SIZE, LONG_NAME_MAX, NAME_MAX, SUPER_A, SUPER_B,
@@ -1026,8 +1027,220 @@ const RUN_MOST: u32 = 256;
 /// settles for the longest it saw.
 const RUN_TRIES: usize = 1024;
 
+/// A reader's look at a volume (J78, step 1 of docs/design/fs-threads.md):
+/// one tree, by its root, read through `&self` - so that several threads
+/// can read one volume at once, as the file service's readers are to.
+///
+/// A tree is never written over (copy-on-write): a change writes new
+/// blocks and a new root. So a view reads its tree whole and as it was,
+/// with nothing locked on the volume, for as long as its blocks are not
+/// given out again - which `&Volume` makes sure of here, since every
+/// change takes `&mut`. (Readers beside a writer, on a tree the writer
+/// has published, are the design's later steps: its epochs keep a freed
+/// block from reuse while a reader may still read it.)
+///
+/// What a read changes is the cache's (its own locks: cache.rs) and the
+/// volume's name cache (a lock of its own, held for a look or a put,
+/// never across a read of the device). A read that finds a metadata
+/// block bad mends it from its copy as the volume's reads do (`mend`),
+/// held in the cache as a write; and keeps no access time (`read_at`'s
+/// `keep_access_times` is a change, the writer's).
+///
+/// What outside code cannot do (j78-cache-2), each beside what it can.
+/// Read a volume through `&self` on a device without reads of its own
+/// through `&self` - the read takes it as `&mut`, which a `&D` from
+/// `Volume::device` beside it would alias:
+///
+/// ```compile_fail,E0596
+/// fn read(v: &taajfs::Volume<taajfs::MemDevice>) {
+///     let _ = v.read_held(1, 0, &mut [0u8; 1]);
+/// }
+/// ```
+/// ```
+/// fn read(v: &mut taajfs::Volume<taajfs::MemDevice>) {
+///     let _ = v.read_held(1, 0, &mut [0u8; 1]);
+/// }
+/// ```
+///
+/// Name an older tree's root (`Volume::view_at`): its blocks may be the
+/// live tree's now, and a view's mend would write over them.
+///
+/// ```compile_fail,E0624
+/// fn old(v: &taajfs::Volume<taajfs::Cache<taajfs::MemDevice>>, root: (u32, u32)) {
+///     let _ = v.view_at(root);
+/// }
+/// ```
+/// ```
+/// fn now(v: &taajfs::Volume<taajfs::Cache<taajfs::MemDevice>>) {
+///     let _ = v.view().root();
+/// }
+/// ```
+pub struct View<'a, D: BlockDevice> {
+    volume: &'a Volume<D>,
+    root: Ptr,
+}
+
+impl<D: BlockDevice> View<'_, D> {
+    /// The root directory's block and check: `Volume::view_at` (crate
+    /// only) gives a view of the same tree again.
+    pub fn root(&self) -> (u32, u32) {
+        self.root
+    }
+
+    /// As `Volume::lookup`, in this view's tree.
+    pub fn lookup(&self, path: &str) -> Result<FileInfo> {
+        self.volume.lookup_in_tree(self.root, path)
+    }
+
+    /// As `Volume::list_in`, in this view's tree.
+    pub fn list_in(&self, path: &str) -> Result<Vec<FileInfo>> {
+        self.volume.list_in_tree(self.root, path)
+    }
+
+    /// As `Volume::metadata`, in this view's tree.
+    pub fn metadata(&self, path: &str) -> Result<Metadata> {
+        self.volume.metadata_in_tree(self.root, path)
+    }
+
+    /// As `Volume::read_at`, with no access time kept. `file` is one this
+    /// view's `lookup` or `list_in` gave (its inode is in this tree).
+    pub fn read_at(&self, file: &FileInfo, offset: u64, buffer: &mut [u8]) -> Result<usize> {
+        self.volume.read_file(file, offset, buffer)
+    }
+
+    /// The whole file `path` names.
+    pub fn read_all(&self, path: &str) -> Result<Vec<u8>> {
+        let file = self.lookup(path)?;
+        let mut data = vec![0u8; file.size as usize];
+        let got = self.read_at(&file, 0, &mut data)?;
+        data.truncate(got);
+        Ok(data)
+    }
+
+    /// As `Volume::read_held`: a held file, as it was when it was held.
+    pub fn read_held(&self, id: u64, offset: u64, buffer: &mut [u8]) -> Result<usize> {
+        self.volume.held_read(id, offset, buffer)
+    }
+}
+
+/// The volume's device (J78): reads through `&self`.
+///
+/// A volume's reads take `&self`, so that several threads can read one
+/// volume at once (`View`), while a change takes `&mut`. A device with
+/// reads of its own through `&self` (`BlockDevice::SHARED`: the block
+/// cache, and `Look` over one) is read through them. Any other is read
+/// through `&mut`, taken here for the one read: only ever from a call
+/// that began with `&mut Volume`, since a volume on such a device gives
+/// no `View` (`Volume::view` refuses it when built). A second taking at
+/// once - a read inside a read - is a bug, and panics.
+///
+/// The rules this rests on, for the code of this file: no `&D` (`Deref`)
+/// is kept across a read - each is a temporary for one call to the
+/// device's own `&self` methods (`user_key`, `cache_counts`...); and no
+/// `pub` method of `Volume` that reads takes `&self` (j78-cache-2): a
+/// caller's `&D` from `Volume::device` would alias the `&mut D` a read
+/// takes. Reads through `&self` from outside are `View`'s alone.
+struct DevCell<D> {
+    device: core::cell::UnsafeCell<D>,
+    taken: core::sync::atomic::AtomicBool,
+}
+
+// SAFETY: a device with shared reads is reached through `&D` only, and
+// `&mut D` only through `&mut DevCell`; one without is reached through
+// `&mut D` one taking at a time (`taken`), and is never read through a
+// `View` (see above).
+unsafe impl<D: Send + Sync> Sync for DevCell<D> {}
+
+impl<D: BlockDevice> DevCell<D> {
+    fn new(device: D) -> DevCell<D> {
+        DevCell { device: core::cell::UnsafeCell::new(device), taken: core::sync::atomic::AtomicBool::new(false) }
+    }
+
+    fn into_inner(self) -> D {
+        self.device.into_inner()
+    }
+
+    /// The device taken for one read, where it has no shared reads.
+    fn with_mut<T>(&self, read: impl FnOnce(&mut D) -> T) -> T {
+        use core::sync::atomic::Ordering::{Acquire, Release};
+        assert!(!self.taken.swap(true, Acquire), "a device without shared reads read twice at once");
+        // Given back however the read ends - a panic too (j78-cache-2):
+        // else a test that catches it finds the device taken for good.
+        struct GiveBack<'a>(&'a core::sync::atomic::AtomicBool);
+        impl Drop for GiveBack<'_> {
+            fn drop(&mut self) {
+                self.0.store(false, Release);
+            }
+        }
+        let _give_back = GiveBack(&self.taken);
+        // SAFETY: see the type: only one taking at a time, and no `&D`
+        // kept across it.
+        read(unsafe { &mut *self.device.get() })
+    }
+
+    fn read_block(&self, number: u32, block: &mut Block) -> core::result::Result<(), DeviceError> {
+        if D::SHARED {
+            return self.read_block_shared(number, block);
+        }
+        self.with_mut(|device| device.read_block(number, block))
+    }
+
+    fn read_checked_block(&self, number: u32, block: &mut Block, check: u32) -> core::result::Result<bool, DeviceError> {
+        if D::SHARED {
+            return self.read_checked_block_shared(number, block, check);
+        }
+        self.with_mut(|device| device.read_checked_block(number, block, check))
+    }
+
+    fn read_blocks(&self, first: u32, buffer: &mut [u8]) -> core::result::Result<(), DeviceError> {
+        if D::SHARED {
+            return self.read_blocks_shared(first, buffer);
+        }
+        self.with_mut(|device| device.read_blocks(first, buffer))
+    }
+
+    fn read_checked_blocks(&self, first: u32, buffer: &mut [u8], checks: &[u32]) -> core::result::Result<Option<usize>, DeviceError> {
+        if D::SHARED {
+            return self.read_checked_blocks_shared(first, buffer, checks);
+        }
+        self.with_mut(|device| device.read_checked_blocks(first, buffer, checks))
+    }
+
+    fn read_medium(&self, number: u32, block: &mut Block) -> core::result::Result<(), DeviceError> {
+        if D::SHARED {
+            return self.read_medium_shared(number, block);
+        }
+        self.with_mut(|device| device.read_medium(number, block))
+    }
+
+    /// `mend`'s write: metadata, sealed with the volume's key.
+    fn mend(&self, number: u32, block: &Block) -> core::result::Result<(), DeviceError> {
+        if D::SHARED {
+            return self.mend_shared(number, block);
+        }
+        self.with_mut(|device| {
+            device.key_block(number, 0);
+            device.write_block(number, block)
+        })
+    }
+}
+
+impl<D> core::ops::Deref for DevCell<D> {
+    type Target = D;
+    fn deref(&self) -> &D {
+        // SAFETY: see the type.
+        unsafe { &*self.device.get() }
+    }
+}
+
+impl<D> core::ops::DerefMut for DevCell<D> {
+    fn deref_mut(&mut self) -> &mut D {
+        self.device.get_mut()
+    }
+}
+
 pub struct Volume<D: BlockDevice> {
-    device: D,
+    device: DevCell<D>,
     /// The live superblock, and which slot it came from.
     sb: Superblock,
     slot: u32,
@@ -1040,7 +1253,7 @@ pub struct Volume<D: BlockDevice> {
     used_count: u32,
     /// Metadata blocks mended when read (`mend`), and whether reads mend
     /// now: not during the test build's walks, which check, not change.
-    mended: u64,
+    mended: core::sync::atomic::AtomicU64,
     mending: bool,
     /// Blocks handed out since the last commit: the ones the new tree
     /// does not use are free again once it is committed.
@@ -1190,7 +1403,7 @@ pub struct Volume<D: BlockDevice> {
     low_mark: usize,
     /// What a name in a directory chain was found to be (J115): see
     /// `NameCache`.
-    names: NameCache,
+    names: Lock<NameCache>,
     /// The block the commit under way writes its record to (version 22,
     /// j115-3), while its free map is worked out: marked in that map.
     next_record: Option<u32>,
@@ -1434,12 +1647,12 @@ impl<D: BlockDevice> Volume<D> {
             return Err((device, Error::NoSuper));
         };
         let mut volume = Volume {
-            device,
+            device: DevCell::new(device),
             sb,
             slot,
             lowest,
             used: Bitmap::new(0),
-            mended: 0,
+            mended: core::sync::atomic::AtomicU64::new(0),
             mending: true,
             used_count: 0,
             fresh: Vec::new(),
@@ -1482,7 +1695,7 @@ impl<D: BlockDevice> Volume<D> {
             giving_id: false,
             copies: false,
             ceiling: u32::MAX,
-            names: NameCache::default(),
+            names: Lock::default(),
             next_record: None,
             #[cfg(test)]
             depths: (INODE8_POINTERS, INODE8_POINTERS * INDEX8_POINTERS),
@@ -1505,7 +1718,7 @@ impl<D: BlockDevice> Volume<D> {
 
     /// Unmounts and hands the device back.
     pub fn into_device(self) -> D {
-        self.device
+        self.device.into_inner()
     }
 
     /// The device, to look at (its cache's counts, say).
@@ -1550,7 +1763,7 @@ impl<D: BlockDevice> Volume<D> {
 
     // ---- block helpers ----------------------------------------------
 
-    fn read(&mut self, number: u32) -> Result<Block> {
+    fn read(&self, number: u32) -> Result<Block> {
         let mut block = empty_block();
         self.device.read_block(number, &mut block).map_err(|e| sealed_error(number, e))?;
         Ok(block)
@@ -1833,7 +2046,7 @@ impl<D: BlockDevice> Volume<D> {
     /// that failed, so without this every later read would fail from
     /// memory, and a read the device got wrong once (a cable, a bus) is
     /// not a bad block. `read_medium` forgets the cached bytes first.
-    fn read_checked(&mut self, pointer: Ptr) -> Result<Block> {
+    fn read_checked(&self, pointer: Ptr) -> Result<Block> {
         let mut block = empty_block();
         self.read_checked_into(pointer, &mut block)?;
         Ok(block)
@@ -1843,7 +2056,7 @@ impl<D: BlockDevice> Volume<D> {
     /// read parses at once (j115-8: a block returned through the checks
     /// below was moved, 4 KiB at a time, three times more). What `block`
     /// holds after an error is no block to use.
-    fn read_checked_into(&mut self, (number, check): Ptr, block: &mut Block) -> Result<()> {
+    fn read_checked_into(&self, (number, check): Ptr, block: &mut Block) -> Result<()> {
         let primary = if check == 0 {
             self.device.read_block(number, block).map_err(|e| sealed_error(number, e))
         } else {
@@ -1891,22 +2104,22 @@ impl<D: BlockDevice> Volume<D> {
     /// file's data, whose copy's place still holds the old metadata - and
     /// that must not be written over it. A device that will not write (a
     /// read-only one) is left as it is: the next read finds the copy again.
-    fn mend(&mut self, number: u32, copy: u32, block: &Block) {
+    fn mend(&self, number: u32, copy: u32, block: &Block) {
         let ours = |n: u32| self.used.get(n as usize) == Some(true);
         if !self.mending || !ours(number) || !ours(copy) || self.written.contains_key(&number) || self.fresh.contains(&number) {
             return;
         }
-        // Metadata is sealed with the volume's key, at its own place.
-        self.device.key_block(number, 0);
-        if self.device.write_block(number, block).is_ok() {
-            self.mended += 1;
+        // Metadata is sealed with the volume's key, at its own place (a
+        // read with `&self` only: held in the cache as any write, J78).
+        if self.device.mend(number, block).is_ok() {
+            self.mended.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
         }
     }
 
     /// How many metadata blocks were found bad when read and written
     /// again from their copies since the volume was mounted (J116).
     pub fn mended_on_reads(&self) -> u64 {
-        self.mended
+        self.mended.load(core::sync::atomic::Ordering::Relaxed)
     }
 
     /// Blocks of metadata read through `pointers`, in order, as
@@ -1914,7 +2127,7 @@ impl<D: BlockDevice> Volume<D> {
     /// on the disk in one request, up to READ_RUN_MAX at a time. One that is
     /// not what its pointer says is read again by itself, and from its
     /// copy.
-    fn read_all_checked(&mut self, pointers: &[Ptr]) -> Result<Vec<Block>> {
+    fn read_all_checked(&self, pointers: &[Ptr]) -> Result<Vec<Block>> {
         let mut blocks = Vec::with_capacity(pointers.len());
         let mut buffer = Vec::new();
         while let Some(&(first, _)) = pointers.get(blocks.len()) {
@@ -2043,7 +2256,7 @@ impl<D: BlockDevice> Volume<D> {
         Ok(self.device.flush()?)
     }
 
-    fn read_dir_block(&mut self, pointer: Ptr) -> Result<DirBlock> {
+    fn read_dir_block(&self, pointer: Ptr) -> Result<DirBlock> {
         let mut block = empty_block();
         self.read_checked_into(pointer, &mut block)?;
         let dir = DirBlock::parse(&block);
@@ -2055,7 +2268,7 @@ impl<D: BlockDevice> Volume<D> {
         Ok(dir)
     }
 
-    fn read_inode(&mut self, pointer: Ptr) -> Result<Inode> {
+    fn read_inode(&self, pointer: Ptr) -> Result<Inode> {
         let mut block = empty_block();
         self.read_checked_into(pointer, &mut block)?;
         let inode = Inode::parse(&block);
@@ -2071,7 +2284,7 @@ impl<D: BlockDevice> Volume<D> {
     /// C guards against a looping chain with a counter. A set of the
     /// blocks already visited catches a loop on its first repeat, and
     /// says exactly where.
-    fn directory_chain(&mut self, first: Ptr) -> Result<Vec<(u32, DirBlock)>> {
+    fn directory_chain(&self, first: Ptr) -> Result<Vec<(u32, DirBlock)>> {
         let mut chain = Vec::new();
         let mut seen = BTreeSet::new();
         // A hashed directory (version 7): its index - a block with no
@@ -2158,7 +2371,7 @@ impl<D: BlockDevice> Volume<D> {
     /// `chain`; `seen` holds those already visited. Each block is read
     /// through the pointer before it: the version-8 block before names
     /// its next with its check.
-    fn follow_chain(&mut self, mut next: Ptr, seen: &mut BTreeSet<u32>, chain: &mut Vec<(u32, DirBlock)>) -> Result<()> {
+    fn follow_chain(&self, mut next: Ptr, seen: &mut BTreeSet<u32>, chain: &mut Vec<(u32, DirBlock)>) -> Result<()> {
         while next.0 != 0 {
             let number = next.0;
             if number >= self.sb.total_blocks {
@@ -2182,7 +2395,7 @@ impl<D: BlockDevice> Volume<D> {
 
     /// The first block of the directory `first` points to: checked to be
     /// inside the volume, and against its check.
-    fn first_block(&mut self, first: Ptr) -> Result<Block> {
+    fn first_block(&self, first: Ptr) -> Result<Block> {
         if first.0 >= self.sb.total_blocks {
             return Err(Error::Corrupt(format!("directory block {} is outside the volume", first.0)));
         }
@@ -2191,7 +2404,7 @@ impl<D: BlockDevice> Volume<D> {
 
     /// If the directory that starts at `first` is hashed (version 7), the
     /// first block of each of its buckets (0 for an empty one).
-    fn hashed_index(&mut self, first: Ptr) -> Result<Option<Vec<Ptr>>> {
+    fn hashed_index(&self, first: Ptr) -> Result<Option<Vec<Ptr>>> {
         let block = self.first_block(first)?;
         self.index_of(first.0, &block)
     }
@@ -2225,8 +2438,8 @@ impl<D: BlockDevice> Volume<D> {
 
     /// The entry called `name` in the directory that starts at `first`,
     /// if there is one: in a hashed directory, from its one bucket.
-    fn find_in(&mut self, first: Ptr, name: &str) -> Result<Option<DirEntry>> {
-        if let Some(found) = self.names.get(first, name) {
+    fn find_in(&self, first: Ptr, name: &str) -> Result<Option<DirEntry>> {
+        if let Some(found) = self.names.lock().get(first, name) {
             return Ok(found);
         }
         let (found, chain) = self.find_in_chain(first, name)?;
@@ -2239,19 +2452,22 @@ impl<D: BlockDevice> Volume<D> {
         // most often a create's look - the second of its version when
         // nothing changed the directory since the last file was opened
         // (a 0 B file's open(O_CREAT) paid this parse each time: j115-6).
-        let again = self.names.dirs.contains_key(&first);
-        if again && found.is_some() && chain.len() <= BULK_MAX && self.names.has_room(chain.len() + 1) {
+        // (The directory was read with the cache let go: `NameCache` is a
+        // leaf lock, J78.)
+        let mut names = self.names.lock();
+        let again = names.dirs.contains_key(&first);
+        if again && found.is_some() && chain.len() <= BULK_MAX && names.has_room(chain.len() + 1) {
             for entry in &chain {
-                self.names.put_bytes(first, entry.name_bytes(), Some(*entry));
+                names.put_bytes(first, entry.name_bytes(), Some(*entry));
             }
         }
-        self.names.put(first, name, found);
+        names.put(first, name, found);
         Ok(found)
     }
 
     /// The entry called `name`, and every live entry of the chain read
     /// to find it (none when its bucket is empty).
-    fn find_in_chain(&mut self, first: Ptr, name: &str) -> Result<(Option<DirEntry>, Vec<DirEntry>)> {
+    fn find_in_chain(&self, first: Ptr, name: &str) -> Result<(Option<DirEntry>, Vec<DirEntry>)> {
         let entries = match self.hashed_index(first)? {
             Some(buckets) => match buckets[bucket_of(name.as_bytes(), buckets.len())] {
                 (0, _) => return Ok((None, Vec::new())),
@@ -2266,12 +2482,13 @@ impl<D: BlockDevice> Volume<D> {
     /// How often `find_in` was answered from what it kept, and how often
     /// it read the directory (J115).
     pub fn name_cache_counts(&self) -> (u64, u64) {
-        (self.names.hits, self.names.misses)
+        let names = self.names.lock();
+        (names.hits, names.misses)
     }
 
     /// Every live entry of the one chain of directory blocks that starts
     /// at `first` (a plain directory, or one bucket of a hashed one).
-    fn chain_entries(&mut self, first: Ptr) -> Result<Vec<DirEntry>> {
+    fn chain_entries(&self, first: Ptr) -> Result<Vec<DirEntry>> {
         let mut chain = Vec::new();
         self.follow_chain(first, &mut BTreeSet::new(), &mut chain)?;
         let mut entries = Vec::new();
@@ -2283,7 +2500,7 @@ impl<D: BlockDevice> Volume<D> {
 
     /// Every live entry of the directory that starts at block `first`
     /// (unused slots skipped).
-    fn entries(&mut self, first: Ptr) -> Result<Vec<DirEntry>> {
+    fn entries(&self, first: Ptr) -> Result<Vec<DirEntry>> {
         let mut entries = Vec::new();
         for (_, dir) in self.directory_chain(first)? {
             gather_live(&mut entries, dir.entries);
@@ -2322,7 +2539,7 @@ impl<D: BlockDevice> Volume<D> {
         if let Some(log) = self.scrub_log.as_mut() {
             log.rewalk = true;
         }
-        self.names.forget(); // the free map replaced: blocks may be free again (`NameCache`)
+        self.names.get_mut().forget(); // the free map replaced: blocks may be free again (`NameCache`)
         self.used = Bitmap::new(self.sb.total_blocks as usize);
         self.used_count = 0;
         self.fresh.clear();
@@ -2472,7 +2689,7 @@ impl<D: BlockDevice> Volume<D> {
             return Err(bad("it does not mark the superblocks and its own blocks"));
         }
         self.used_count = used.count();
-        self.names.forget(); // the free map replaced: blocks may be free again (`NameCache`)
+        self.names.get_mut().forget(); // the free map replaced: blocks may be free again (`NameCache`)
         self.used = used;
         self.fresh.clear();
         self.newest = newest;
@@ -3237,7 +3454,7 @@ impl<D: BlockDevice> Volume<D> {
     fn mark_free(&mut self, number: u32) {
         // A block free again may be given out with other bytes: no
         // answer kept under it outlives it (`NameCache`).
-        self.names.forget_block(number);
+        self.names.get_mut().forget_block(number);
         if self.used.set(number as usize, false) {
             self.used_count -= 1;
         }
@@ -3472,16 +3689,17 @@ impl<D: BlockDevice> Volume<D> {
         // The walk is a check, not a change: what the cache kept is still
         // true after it (a production commit never walks), so it is put
         // back, and the tests see the cache as the service does.
-        let names = core::mem::take(&mut self.names);
+        let names = core::mem::take(self.names.get_mut());
         // Nor does it mend what it reads (j116-mend-1): a damaged block
         // stays for the test to find.
         let mending = core::mem::replace(&mut self.mending, false);
         let result = self.check_against_walk_now(what);
         self.mending = mending;
-        let (hits, misses) = (self.names.hits, self.names.misses);
-        self.names = names;
-        self.names.hits += hits;
-        self.names.misses += misses;
+        let kept = self.names.get_mut();
+        let (hits, misses) = (kept.hits, kept.misses);
+        *kept = names;
+        kept.hits += hits;
+        kept.misses += misses;
         result
     }
 
@@ -4038,7 +4256,7 @@ impl<D: BlockDevice> Volume<D> {
 
     /// What the compressed stream in `blocks` makes, a cluster of at
     /// most `slots` blocks.
-    fn read_stream(&mut self, blocks: &[Ptr], slots: usize) -> Result<Vec<u8>> {
+    fn read_stream(&self, blocks: &[Ptr], slots: usize) -> Result<Vec<u8>> {
         let mut raw = Vec::with_capacity(blocks.len() * BLOCK_SIZE);
         for &pointer in blocks {
             if pointer.0 == 0 {
@@ -4193,7 +4411,7 @@ impl<D: BlockDevice> Volume<D> {
             // What was held before the failure is gone, and what came
             // after it was built on that: none of it is committed.
             if pending.is_some() {
-                self.names.forget(); // the held tree's blocks are free again, even if the rebuild fails
+                self.names.get_mut().forget(); // the held tree's blocks are free again, even if the rebuild fails
                 let _ = self.rebuild_free_map();
                 let _ = self.load_quotas();
             }
@@ -4205,7 +4423,7 @@ impl<D: BlockDevice> Volume<D> {
         if let Err(error) = self.commit_as(root, self.sb.version) {
             // The committed tree is the old one: what only the held
             // changes reached is free again, and its quotas are the ones.
-            self.names.forget(); // even if the rebuild below fails
+            self.names.get_mut().forget(); // even if the rebuild below fails
             let _ = self.rebuild_free_map();
             let _ = self.load_quotas();
             return Err(error);
@@ -4640,7 +4858,7 @@ impl<D: BlockDevice> Volume<D> {
         }
         // Its free map too, copies and all: a mount of that slot reads
         // it (fstools-1's test found the trim telling its blocks).
-        if let Ok(map) = crate::check::read_map(&mut self.device, &sb) {
+        if let Ok(map) = crate::check::read_map(&mut *self.device, &sb) {
             for number in map.blocks {
                 reached.set(number as usize, true);
             }
@@ -4829,7 +5047,7 @@ impl<D: BlockDevice> Volume<D> {
             self.used = map.used;
             // What this commit freed takes its answers with it; the rest
             // are still the bytes they were read from (`NameCache`).
-            self.names.keep_used(&self.used);
+            self.names.get_mut().keep_used(&self.used);
             self.used_count = map.count;
             self.fresh.clear();
             // Held files' blocks (J29 part 2), free on the disk's map but
@@ -4848,7 +5066,7 @@ impl<D: BlockDevice> Volume<D> {
         // Repairing, below version 7: the new tree's blocks, walked.
         if self.repairing {
             (self.used, self.used_count) = self.walked((new_root.0, root_check))?;
-            self.names.keep_used(&self.used); // what the walk left out is free (`NameCache`)
+            self.names.get_mut().keep_used(&self.used); // what the walk left out is free (`NameCache`)
             self.fresh.clear();
             return Ok(());
         }
@@ -5757,7 +5975,7 @@ impl<D: BlockDevice> Volume<D> {
         let saved = (self.sb, self.used.clone(), self.used_count, core::mem::take(&mut self.fresh));
         self.pinned = None;
         self.sb.total_blocks = total;
-        self.names.forget(); // the free map replaced: blocks may be free again (`NameCache`)
+        self.names.get_mut().forget(); // the free map replaced: blocks may be free again (`NameCache`)
         self.used = self.used.resized(total as usize);
         self.used_count = self.used.count();
         let version = self.sb.version;
@@ -5772,7 +5990,7 @@ impl<D: BlockDevice> Volume<D> {
         self.ceiling = ceiling;
         if result.is_err() {
             (self.sb, self.used, self.used_count, self.fresh) = saved;
-            self.names.keep_used(&self.used); // what the resize took is free again (`NameCache`)
+            self.names.get_mut().keep_used(&self.used); // what the resize took is free again (`NameCache`)
         }
         result
     }
@@ -5854,7 +6072,7 @@ impl<D: BlockDevice> Volume<D> {
     /// Data block `n` of a file, with its check, without reading every
     /// index block: None past its end. `cache` keeps the index block last
     /// read at each level, so a run of blocks reads each one once.
-    fn data_pointer(&mut self, inode: &Inode, n: usize, cache: &mut [Option<(u32, Block)>; 2]) -> Result<Option<Ptr>> {
+    fn data_pointer(&self, inode: &Inode, n: usize, cache: &mut [Option<(u32, Block)>; 2]) -> Result<Option<Ptr>> {
         if !inode.is_big() {
             return Ok(inode.blocks.get(n).map(|&b| (b, inode.checks.get(n).copied().unwrap_or(0))));
         }
@@ -5888,7 +6106,7 @@ impl<D: BlockDevice> Volume<D> {
 
     /// The index block `pointer` points to: from `slot` if it is the one
     /// last read there, else read (and checked) into it.
-    fn cached_index<'a>(&mut self, slot: &'a mut Option<(u32, Block)>, pointer: Ptr) -> Result<&'a Block> {
+    fn cached_index<'a>(&self, slot: &'a mut Option<(u32, Block)>, pointer: Ptr) -> Result<&'a Block> {
         if slot.as_ref().is_none_or(|(number, _)| *number != pointer.0) {
             *slot = Some((pointer.0, self.read_index(pointer)?));
         }
@@ -5897,7 +6115,7 @@ impl<D: BlockDevice> Volume<D> {
 
     /// An index block, checked to be inside the volume, and against its
     /// pointer's check.
-    fn read_index(&mut self, pointer: Ptr) -> Result<Block> {
+    fn read_index(&self, pointer: Ptr) -> Result<Block> {
         let number = pointer.0;
         if number < FIRST_DATA || number >= self.sb.total_blocks {
             return Err(Error::Corrupt(format!("index block {number} is outside the volume")));
@@ -6028,7 +6246,7 @@ impl<D: BlockDevice> Volume<D> {
                 (self.used, self.used_count) = (before.0, before.1);
                 self.fresh.truncate(before.2);
                 // What it took is free again: no answer read from it stays.
-                self.names.keep_used(&self.used);
+                self.names.get_mut().keep_used(&self.used);
             } else {
                 // A commit landed and something after it failed: the map
                 // is that commit's; walk to be sure. (The original error
@@ -6042,14 +6260,14 @@ impl<D: BlockDevice> Volume<D> {
     /// The first block of each directory on the way down `dirs`: the
     /// root's, then one per name. Fails if a name is missing, or is a
     /// file.
-    fn descend(&mut self, dirs: &[&str]) -> Result<Vec<Ptr>> {
+    fn descend(&self, dirs: &[&str]) -> Result<Vec<Ptr>> {
         self.descend_from(self.root(), dirs)
     }
 
     /// The same, down a tree whose root directory starts at `root` -
     /// which need not be the committed one: a change made of two steps
     /// walks, for its second, the tree its first step wrote.
-    fn descend_from(&mut self, root: Ptr, dirs: &[&str]) -> Result<Vec<Ptr>> {
+    fn descend_from(&self, root: Ptr, dirs: &[&str]) -> Result<Vec<Ptr>> {
         let mut firsts = vec![root];
         for name in dirs {
             let here = firsts[firsts.len() - 1];
@@ -6068,7 +6286,7 @@ impl<D: BlockDevice> Volume<D> {
     /// A name of a file in the inode table (J109) comes back as that
     /// file: the table's inode, size and kind, under the name asked for
     /// (`find_name` gives the name itself).
-    fn find(&mut self, dirs: &[&str], leaf: &str) -> Result<Option<DirEntry>> {
+    fn find(&self, dirs: &[&str], leaf: &str) -> Result<Option<DirEntry>> {
         let root = self.root();
         match self.find_name(dirs, leaf)? {
             Some(entry) => self.resolve(root, entry).map(Some),
@@ -6079,7 +6297,7 @@ impl<D: BlockDevice> Volume<D> {
     /// The entry called `leaf` in the directory `dirs` leads to, as it
     /// is: a name of a file in the inode table is TYPE_LINKED, its
     /// number.
-    fn find_name(&mut self, dirs: &[&str], leaf: &str) -> Result<Option<DirEntry>> {
+    fn find_name(&self, dirs: &[&str], leaf: &str) -> Result<Option<DirEntry>> {
         let firsts = self.descend(dirs)?;
         self.find_in(firsts[dirs.len()], leaf)
     }
@@ -6088,7 +6306,7 @@ impl<D: BlockDevice> Volume<D> {
 
     /// The inode table's entry for the file numbered `number`, in the
     /// tree at `root`. A name for a number the table has not is damage.
-    fn table_entry(&mut self, root: Ptr, number: u32) -> Result<DirEntry> {
+    fn table_entry(&self, root: Ptr, number: u32) -> Result<DirEntry> {
         let missing = || Error::Corrupt(format!("a name for file {number}, which the inode table has not"));
         let table = self.find_in(root, TABLE_NAME)?.filter(|t| t.kind == TYPE_DIR).ok_or_else(missing)?;
         let entry = self.find_in((table.inode, table.check), &table_name(number))?.ok_or_else(missing)?;
@@ -6100,7 +6318,7 @@ impl<D: BlockDevice> Volume<D> {
 
     /// `entry` as the file it names: itself, or - a name of a file in
     /// the inode table - that file's entry under this name.
-    fn resolve(&mut self, root: Ptr, entry: DirEntry) -> Result<DirEntry> {
+    fn resolve(&self, root: Ptr, entry: DirEntry) -> Result<DirEntry> {
         if entry.kind != TYPE_LINKED {
             return Ok(entry);
         }
@@ -6596,7 +6814,7 @@ impl<D: BlockDevice> Volume<D> {
     }
 
     /// The same, in the tree at `root`.
-    fn list_in_tree(&mut self, root: Ptr, path: &str) -> Result<Vec<FileInfo>> {
+    fn list_in_tree(&self, root: Ptr, path: &str) -> Result<Vec<FileInfo>> {
         let dirs = components(path)?;
         let firsts = self.descend_from(root, &dirs)?;
         let mut listed = Vec::new();
@@ -6621,7 +6839,7 @@ impl<D: BlockDevice> Volume<D> {
     }
 
     /// The same, in the tree at `root`.
-    fn lookup_in_tree(&mut self, root: Ptr, path: &str) -> Result<FileInfo> {
+    fn lookup_in_tree(&self, root: Ptr, path: &str) -> Result<FileInfo> {
         let mut dirs = components(path)?;
         let Some(leaf) = dirs.pop() else {
             let (inode, check) = root;
@@ -6649,14 +6867,20 @@ impl<D: BlockDevice> Volume<D> {
     /// What `path` is (J76): its kind, size, owner, group, mode, times,
     /// stamp and links - from its inode, or a directory's first block.
     pub fn metadata(&mut self, path: &str) -> Result<Metadata> {
+        let root = self.root();
+        self.metadata_in_tree(root, path)
+    }
+
+    /// The same, in the tree at `root`.
+    fn metadata_in_tree(&self, root: Ptr, path: &str) -> Result<Metadata> {
         let names = components(path)?;
         let (pointer, kind, number) = match names.split_last() {
-            None => (self.root(), TYPE_DIR, 0),
+            None => (root, TYPE_DIR, 0),
             Some((leaf, dirs)) => {
                 // `find`, in two: the name as it is, then the file.
-                let named = self.find_name(dirs, leaf)?.ok_or(Error::NotFound)?;
+                let firsts = self.descend_from(root, dirs)?;
+                let named = self.find_in(firsts[dirs.len()], leaf)?.ok_or(Error::NotFound)?;
                 let number = if named.kind == TYPE_LINKED { named.inode } else { 0 };
-                let root = self.root();
                 let entry = self.resolve(root, named)?;
                 ((entry.inode, entry.check), entry.kind, number)
             }
@@ -6664,7 +6888,7 @@ impl<D: BlockDevice> Volume<D> {
         // The number is the name's, not the block's: set on what the
         // cache keeps by block (`NameCache`) as it is handed out, never
         // kept with it.
-        if let Some(found) = self.names.metadata(pointer, kind) {
+        if let Some(found) = self.names.lock().metadata(pointer, kind) {
             return Ok(Metadata { number, ..found });
         }
         let found = if kind == TYPE_DIR {
@@ -6677,7 +6901,7 @@ impl<D: BlockDevice> Volume<D> {
             Metadata::new(kind, inode.size, meta, inode.time, inode.stamp, links)
         };
         // Kept under the block it came from, as `NameCache` says.
-        self.names.put_metadata(pointer, found);
+        self.names.lock().put_metadata(pointer, found);
         Ok(Metadata { number, ..found })
     }
 
@@ -7844,7 +8068,7 @@ impl<D: BlockDevice> Volume<D> {
         Ok(done)
     }
 
-    fn read_file(&mut self, file: &FileInfo, offset: u64, buffer: &mut [u8]) -> Result<usize> {
+    fn read_file(&self, file: &FileInfo, offset: u64, buffer: &mut [u8]) -> Result<usize> {
         if file.kind == TYPE_DIR {
             return Err(Error::IsDirectory);
         }
@@ -8008,6 +8232,34 @@ impl<D: BlockDevice> Volume<D> {
             piece = end;
         }
         Ok(done)
+    }
+
+    /// A reader's look at the tree the volume reads as now (J78): see
+    /// `View`. Only on a device with reads through `&self`
+    /// (`BlockDevice::SHARED`: a volume on a `Cache`); on any other it
+    /// does not build. Panics if the program has not set the locks' yield
+    /// hook (`taajfs::sync::set_yield`, j78-cache-2): readers need it.
+    pub fn view(&self) -> View<'_, D> {
+        self.view_at(self.root())
+    }
+
+    /// A reader's look at the tree whose root directory is at `root` -
+    /// one the volume read as earlier, say (`View::root`). Its blocks
+    /// must not have been given out again since: a tree still committed
+    /// or held, or a file held (`hold_file`).
+    ///
+    /// Crate-private (j78-cache-2): a view's read mends a bad metadata
+    /// block from its copy, a write. Given a root whose tree was since
+    /// replaced and its blocks given out again, that mend would put the
+    /// old tree's block over a block the live tree uses now. Until
+    /// epochs (J78 step 3) say which old roots are still whole, only the
+    /// volume's own code - which knows - names one.
+    pub(crate) fn view_at(&self, root: (u32, u32)) -> View<'_, D> {
+        const { assert!(D::SHARED, "a View needs a device with reads through &self (a Cache)") };
+        // Views are how readers come: the yield hook first (sync.rs's
+        // rule), or their waits spin out whole time slices.
+        assert!(crate::sync::yield_set(), "a View before taajfs::sync::set_yield");
+        View { volume: self, root }
     }
 
     /// The whole file.
@@ -8549,7 +8801,18 @@ impl<D: BlockDevice> Volume<D> {
 
     /// Reads the file held as `id` as it was when it was held (as
     /// `read_at`, but no access time is kept). NotFound for no such hold.
+    ///
+    /// `&mut self` (j78-cache-2): on a device without reads through
+    /// `&self` the read takes the device as `&mut D`, which a `&D` from
+    /// `device()` beside it would alias. Readers through `&self` use
+    /// `View::read_held`, which only a device with shared reads gives.
     pub fn read_held(&mut self, id: u64, offset: u64, buffer: &mut [u8]) -> Result<usize> {
+        self.held_read(id, offset, buffer)
+    }
+
+    /// `read_held` through `&self`: for this file's code and `View` only
+    /// (see `DevCell`'s rule).
+    fn held_read(&self, id: u64, offset: u64, buffer: &mut [u8]) -> Result<usize> {
         let file = self.holds.iter().find(|held| held.id == id).map(|held| held.file.clone()).ok_or(Error::NotFound)?;
         self.read_file(&file, offset, buffer)
     }
@@ -9231,6 +9494,7 @@ impl<D: BlockDevice> Volume<D> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cache::Cache;
     use crate::device::{CachingDisk, MemDevice};
     use crate::format::VERSION;
 
@@ -18626,7 +18890,7 @@ mod tests {
         v.put("a", b"one").unwrap();
         v.lookup("a").unwrap();
         v.lookup("a").unwrap();
-        assert_eq!(v.names.count, 0, "a pointer with no check names a block, not its bytes");
+        assert_eq!(v.names.lock().count, 0, "a pointer with no check names a block, not its bytes");
     }
 
     #[test]
@@ -18694,13 +18958,13 @@ mod tests {
         for n in 0..20 {
             v.lookup(&format!("d/f{n}")).unwrap();
         }
-        let before: Vec<Ptr> = v.names.dirs.keys().copied().collect();
+        let before: Vec<Ptr> = v.names.lock().dirs.keys().copied().collect();
         assert!(!before.is_empty());
         // A removal frees blocks: nothing kept by pointer before it may
         // outlive it (what the removal looked up after is the new tree's).
         v.delete("d/f0").unwrap();
         for first in &before {
-            assert!(!v.names.dirs.contains_key(first), "an answer kept under {first:?} across a block freed");
+            assert!(!v.names.lock().dirs.contains_key(first), "an answer kept under {first:?} across a block freed");
         }
         assert!(matches!(v.lookup("d/f0"), Err(Error::NotFound)));
         assert_eq!(v.lookup("d/f1").unwrap().size, 1);
@@ -18735,11 +18999,11 @@ mod tests {
         let d = v.lookup("d").unwrap();
         assert!(v.hashed_index((d.inode, d.check)).unwrap().is_none(), "one chain, not buckets");
         v.lookup("d/f0").unwrap();
-        let kept = v.names.count;
+        let kept = v.names.lock().count;
         assert!(matches!(v.lookup("d/absent"), Err(Error::NotFound)));
-        assert_eq!(v.names.count, kept + 1, "a miss keeps its own answer, nothing more");
+        assert_eq!(v.names.lock().count, kept + 1, "a miss keeps its own answer, nothing more");
         v.lookup("d/f1").unwrap();
-        assert!(v.names.count >= kept + 5, "a second read that finds its name keeps the chain's");
+        assert!(v.names.lock().count >= kept + 5, "a second read that finds its name keeps the chain's");
         let (_, misses) = v.name_cache_counts();
         assert_eq!(v.lookup("d/f4").unwrap().size, 1);
         assert_eq!(v.name_cache_counts().1, misses, "answered from the names kept");
@@ -18752,7 +19016,7 @@ mod tests {
         v.put("d/a", b"x").unwrap();
         for n in 0..(NAME_CACHE_MAX + 10) {
             let _ = v.lookup(&format!("d/absent{n}"));
-            assert!(v.names.count <= NAME_CACHE_MAX);
+            assert!(v.names.lock().count <= NAME_CACHE_MAX);
         }
         assert_eq!(v.lookup("d/a").unwrap().size, 1);
     }
@@ -19061,4 +19325,229 @@ mod tests {
         v.resize(total - 64).unwrap();
         assert!(v.hold_file("").is_err(), "the root is no file");
     }
+
+    // ---- j78-cache-1: View, reads through &self ------------------------
+
+    /// The volume on `v`'s disk again, through a block cache: the device a
+    /// `View` reads through (`BlockDevice::SHARED`).
+    fn cached(v: Volume<MemDevice>, shards: usize) -> Volume<Cache<MemDevice>> {
+        let depths = v.depths;
+        let mut v = Volume::mount(Cache::with_shards(v.into_device(), 256, 128, shards)).unwrap();
+        v.depths = depths;
+        v
+    }
+
+    /// Every path under `dir`, directories first.
+    fn every_path<D: BlockDevice>(v: &mut Volume<D>, dir: &str, out: &mut Vec<String>) {
+        for file in v.list_in(dir).unwrap() {
+            out.push(file.path.clone());
+            if file.kind == TYPE_DIR {
+                every_path(v, &file.path, out);
+            }
+        }
+    }
+
+    /// What one path reads as, through the volume: its entry, metadata,
+    /// listing or bytes - as text, to compare.
+    fn read_through_volume<D: BlockDevice>(v: &mut Volume<D>, path: &str) -> String {
+        let file = v.lookup(path);
+        let bytes = match &file {
+            Ok(file) if file.kind == TYPE_DIR => format!("{:?}", v.list_in(path)),
+            Ok(file) => format!("{:?}", v.read_all(file)),
+            Err(_) => String::new(),
+        };
+        format!("{file:?} {:?} {bytes}", v.metadata(path))
+    }
+
+    /// The same, through a view.
+    fn read_through_view<D: BlockDevice>(view: &View<'_, D>, path: &str) -> String {
+        let file = view.lookup(path);
+        let bytes = match &file {
+            Ok(file) if file.kind == TYPE_DIR => format!("{:?}", view.list_in(path)),
+            Ok(_) => format!("{:?}", view.read_all(path)),
+            Err(_) => String::new(),
+        };
+        format!("{file:?} {:?} {bytes}", view.metadata(path))
+    }
+
+    /// The design's step 1 test: every read through a `View` of the tree
+    /// the volume reads as gives what the volume gives - files, an index
+    /// block's big file, a hard link, a symbolic link, the snapshots' and
+    /// the indexes' directories, names that are not there.
+    #[test]
+    fn a_view_reads_what_the_volume_reads() {
+        for shards in [1, 4] {
+            let mut v = cached(with_copies(), shards);
+            v.symlink("d/ln", b"../big").unwrap();
+            let mut paths = vec![String::new(), String::from("nothing"), String::from("d/nothing"), String::from("big/under")];
+            every_path(&mut v, "", &mut paths);
+            assert!(paths.len() > 40, "{paths:?}");
+            let seen: Vec<String> = {
+                let view = v.view();
+                paths.iter().map(|path| read_through_view(&view, path)).collect()
+            };
+            for (path, seen) in paths.iter().zip(&seen) {
+                assert_eq!(*seen, read_through_volume(&mut v, path), "{shards} shards: {path:?} reads otherwise through a view");
+            }
+            // A file through the view piece by piece, as a reader serves
+            // READ_AT.
+            let view = v.view();
+            let big = view.lookup("big").unwrap();
+            let mut piece = vec![0u8; 5000];
+            assert_eq!(view.read_at(&big, 3 * BLOCK_SIZE as u64 + 7, &mut piece).unwrap(), 5000);
+            assert_eq!(piece, bytes(30 * BLOCK_SIZE + 5, 7)[3 * BLOCK_SIZE + 7..3 * BLOCK_SIZE + 5007]);
+        }
+    }
+
+    /// While changes are held, the committed tree's blocks are not given
+    /// out again: a view of it and a view of the held tree read at once,
+    /// each its own tree. And a held file (`hold_file`) reads as it was
+    /// through a view after the file is written over and removed.
+    #[test]
+    fn a_view_of_a_tree_reads_that_tree_through_later_changes() {
+        let mut v = cached(with_copies(), 4);
+        let committed = v.view().root();
+        let id = v.hold_file("d/f5").unwrap();
+        v.hold();
+        v.put("d/f3", b"held, not committed").unwrap();
+        v.delete("d/f4").unwrap();
+        v.put("new", &bytes(9000, 3)).unwrap();
+        {
+            let (old, held) = (v.view_at(committed), v.view());
+            assert_ne!(old.root(), held.root());
+            assert_eq!(old.read_all("d/f3").unwrap(), bytes(103, 3));
+            assert_eq!((old.metadata("d/f3").unwrap().size, held.metadata("d/f3").unwrap().size), (103, 19));
+            assert_eq!((old.list_in("d").unwrap().len(), held.list_in("d").unwrap().len()), (40, 39));
+            assert_eq!(held.read_all("d/f3").unwrap(), b"held, not committed");
+            assert_eq!(old.read_all("d/f4").unwrap(), bytes(104, 4));
+            assert!(matches!(held.lookup("d/f4"), Err(Error::NotFound)));
+            assert!(matches!(old.lookup("new"), Err(Error::NotFound)));
+            assert_eq!(held.read_all("new").unwrap(), bytes(9000, 3));
+        }
+        v.commit_held().unwrap();
+        for round in 0..20u8 {
+            v.put("d/f5", &bytes(3000 + usize::from(round), round)).unwrap();
+        }
+        v.delete("d/f5").unwrap();
+        let mut held = vec![0u8; 105];
+        assert_eq!(v.view().read_held(id, 0, &mut held).unwrap(), 105);
+        assert_eq!(held, bytes(105, 5));
+        v.release_hold(id);
+        assert!(v.view().read_held(id, 0, &mut held).is_err());
+    }
+
+    /// A metadata block found bad by a view's read is read from its copy
+    /// and mended, as the volume's reads mend (j116-mend-1): held in the
+    /// cache, and on the disk at the next flush.
+    #[test]
+    fn a_views_read_mends_a_bad_block_from_its_copy() {
+        let mut v = with_copies();
+        let total = v.superblock().total_blocks;
+        let inode = v.lookup("d/f9").unwrap().inode;
+        flip(&mut v, inode);
+        let mut v = cached(v, 4);
+        assert_eq!(v.view().read_all("d/f9").unwrap(), bytes(109, 9));
+        assert_eq!(v.mended_on_reads(), 1);
+        v.flush().unwrap();
+        let device = v.into_device().into_device();
+        assert_eq!(device.blocks[inode as usize], device.blocks[copy_of(total, inode) as usize], "mended on the disk");
+    }
+
+    /// j78-cache-2: a view - how readers come - before the locks' yield
+    /// hook is set is refused (sync.rs's rule): readers waiting without
+    /// it spin out whole time slices.
+    #[test]
+    #[should_panic(expected = "a View before taajfs::sync::set_yield")]
+    fn a_view_before_the_yield_hook_is_refused() {
+        let v = cached(fresh(), 1);
+        crate::sync::NO_HOOK.with(|none| none.set(true));
+        let _ = v.view();
+    }
+
+    /// j78-cache-2: a device without shared reads, taken as `&mut` for
+    /// one read, is given back however the read ends - a panic too: else
+    /// every read after one caught would find it taken and panic.
+    #[test]
+    fn a_device_taken_for_a_read_that_panics_is_given_back() {
+        let cell = DevCell::new(MemDevice::new(4));
+        let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| cell.with_mut(|_| panic!("the read failed"))));
+        assert!(caught.is_err());
+        let mut block = empty_block();
+        cell.read_block(1, &mut block).expect("the device given back");
+        // Still one taking at a time.
+        let inside = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| cell.with_mut(|_| cell.with_mut(|_| ()))));
+        assert!(inside.is_err(), "a read inside a read let in");
+        cell.read_block(2, &mut block).expect("given back after that panic too");
+    }
+
+    /// Readers on four threads, each through its own views, beside a
+    /// writer that changes the files over and over through the write
+    /// lock (`&mut`): every file read whole as one of its versions, never
+    /// a mix, and each reader sees the versions in order.
+    #[test]
+    fn readers_through_views_beside_a_writer() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::{Arc, RwLock};
+        const FILES: usize = 12;
+        // Version `round` of file `n`: its length and every byte say both.
+        let version = |n: usize, round: usize| -> Vec<u8> {
+            let len = 50 + (n * 977 + round * 1301) % 9000;
+            let mut bytes = bytes(len, (n * 7 + round) as u8);
+            bytes[..8].copy_from_slice(&(round as u64).to_le_bytes());
+            bytes
+        };
+        let mut v = cached(fresh(), 1);
+        v.make_directory("d").unwrap();
+        for n in 0..FILES {
+            v.put(&format!("d/f{n}"), &version(n, 0)).unwrap();
+        }
+        let volume = Arc::new(RwLock::new(v));
+        let done = Arc::new(AtomicBool::new(false));
+        let mut readers = Vec::new();
+        for t in 0..4usize {
+            let (volume, done) = (volume.clone(), done.clone());
+            readers.push(std::thread::spawn(move || {
+                let mut last = [0u64; FILES];
+                let mut reads = 0;
+                while !done.load(Ordering::Relaxed) {
+                    let v = volume.read().unwrap();
+                    let view = v.view();
+                    assert_eq!(view.list_in("d").unwrap().len(), FILES);
+                    for k in 0..FILES {
+                        let n = (k + t) % FILES;
+                        let data = view.read_all(&format!("d/f{n}")).unwrap();
+                        let round = u64::from_le_bytes(data[..8].try_into().unwrap());
+                        assert_eq!(data, version(n, round as usize), "file {n}: not one of its versions");
+                        assert!(round >= last[n], "file {n} went back from version {} to {round}", last[n]);
+                        last[n] = round;
+                        reads += 1;
+                    }
+                }
+                reads
+            }));
+        }
+        let rounds = if crate::covering() { 10 } else { 60 };
+        for round in 1..=rounds {
+            let mut v = volume.write().unwrap();
+            // Some rounds held and committed as one, as the service's
+            // groups are.
+            if round % 3 == 0 {
+                v.hold();
+            }
+            for n in (0..FILES).filter(|n| (n + round) % 2 == 0) {
+                v.put(&format!("d/f{n}"), &version(n, round)).unwrap();
+            }
+            if round % 3 == 0 {
+                v.commit_held().unwrap();
+            }
+            drop(v);
+            std::thread::yield_now();
+        }
+        done.store(true, Ordering::Relaxed);
+        let reads: usize = readers.into_iter().map(|r| r.join().unwrap()).sum();
+        assert!(reads > 0);
+        let mut v = Arc::try_unwrap(volume).ok().expect("the readers are done").into_inner().unwrap();
+        v.check_against_walk("readers beside a writer").unwrap();
+    }
 }
+

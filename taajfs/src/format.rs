@@ -440,6 +440,11 @@ mod clmul {
     static FOUND: AtomicU8 = AtomicU8::new(0);
 
     pub(super) fn available() -> bool {
+        // Miri has no CPUID or system registers: the plain sum there
+        // (j78-cache-2, so the cache's and the device's tests run under it).
+        if cfg!(miri) {
+            return false;
+        }
         match FOUND.load(Ordering::Relaxed) {
             1 => true,
             2 => false,
@@ -632,6 +637,11 @@ mod crc32x {
     static FOUND: AtomicU8 = AtomicU8::new(0);
 
     pub(super) fn available() -> bool {
+        // Miri has no CPUID or system registers: the plain sum there
+        // (j78-cache-2, so the cache's and the device's tests run under it).
+        if cfg!(miri) {
+            return false;
+        }
         match FOUND.load(Ordering::Relaxed) {
             1 => true,
             2 => false,
