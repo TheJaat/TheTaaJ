@@ -132,6 +132,7 @@ int main(void) {
     REFUSED(fgetxattr(fd, "user.from", back, sizeof back), EPERM, "an attribute read through a save's file");
     REFUSED(flistxattr(fd, back, sizeof back), EPERM, "the attributes listed through a save's file");
     REFUSED(fsetxattr(fd, "user.from", "C", 1, XATTR_REPLACE), EPERM, "XATTR_REPLACE, which a save's file cannot tell");
+    REFUSED(fremovexattr(fd, "user.none"), EPERM, "an attribute removed through a save's file (its ENODATA would tell)");
     CHECK(close(fd) == 0, "the save's file closed");
     CHECK(taaj_window_chosen_done(window, 1) == 0, "the save done");
     REFUSED(taaj_window_chosen_done(window, 1), EINVAL, "done twice");
@@ -191,9 +192,14 @@ int main(void) {
     if (answer(window, &event) != 0)
         return 1;
     CHECK(event.u.chosen.status == TAAJ_WINDOW_PICKED, "the second save picked");
-    /* Given up before its file is taken: the file goes with it, never
-       handed out after (the second review's W2). */
-    CHECK(taaj_window_chosen_done(window, 0) == 0, "the save given up");
+    /* Said kept before its file is taken: nothing was written to it, so
+       it is given up, not put in place of fromc.txt (which it would
+       empty - the third review), and said EINVAL. The file goes with
+       it, never handed out after (the second review's W2). The test
+       script finds the chooser removed fromc.txt.saving, and fromc.txt
+       as saved first. */
+    REFUSED(taaj_window_chosen_done(window, 1), EINVAL, "a save kept with its file never taken");
+    REFUSED(taaj_window_chosen_done(window, 0), EINVAL, "the save given up already");
     REFUSED(taaj_window_chosen_fd(window, NULL, 0), ENOENT, "no file after the save is given up");
     printf("[cchoose] gave up the second save\n");
 

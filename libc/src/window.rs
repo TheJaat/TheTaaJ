@@ -229,6 +229,11 @@ pub struct CWindow {
     /// EMFILE keeps the file as the header says. Let go (closed) with
     /// the next answer, and with the window.
     file: Option<taaj::files::File>,
+    /// Whether the last pick's file was given to the program (a
+    /// descriptor from taaj_window_chosen_fd): only then may a save be
+    /// kept - else nothing was written to it, and keeping it would put
+    /// an empty file in place of the one chosen (the third review).
+    taken: bool,
 }
 
 /// The display's words for the last EACCES from taaj_window_open, and
@@ -305,7 +310,7 @@ pub unsafe extern "C" fn taaj_window_open(title: *const c_char, width: u32, heig
     match Window::open(title, width, height) {
         Ok(window) => {
             let buffer = vec![0u8; MESSAGE].into_boxed_slice().try_into().expect("MESSAGE bytes");
-            Box::into_raw(Box::new(CWindow { window, buffer, key_at: 0, key_end: 0, resize_asked: false, copy_asked: false, paste: None, choice: Choice::Idle, picked: None, file: None }))
+            Box::into_raw(Box::new(CWindow { window, buffer, key_at: 0, key_end: 0, resize_asked: false, copy_asked: false, paste: None, choice: Choice::Idle, picked: None, file: None, taken: false }))
         }
         Err(error) => {
             if let WindowError::Refused(words, length) = error {
@@ -634,6 +639,7 @@ pub unsafe extern "C" fn taaj_window_event(window: *mut CWindow, event: *mut Win
                     // A file kept by an EMFILE goes as taaj::window's own
                     // does: the next answer closes a pick not taken.
                     window.file = None;
+                    window.taken = false;
                     if status == gui::chooser::Status::Picked {
                         // A plain name, at most NAME_MAX: the protocol's
                         // decode checked it.
@@ -857,6 +863,7 @@ pub unsafe extern "C" fn taaj_window_chosen_fd(window: *mut CWindow, name: *mut 
         return fail(EMFILE, -1);
     };
     window.picked = None;
+    window.taken = true;
     if size > 0 {
         // snprintf's way, at a character's edge (a plain name is UTF-8).
         let n = cut(picked, size - 1);
@@ -889,7 +896,15 @@ pub unsafe extern "C" fn taaj_window_chosen_done(window: *mut CWindow, kept: c_i
     if let Some(handle) = window.window.chosen() {
         let _ = taaj::close(handle);
     }
-    window.window.done(kept != 0);
+    // Kept only when its file was given out: one never taken (not asked
+    // for, refused EMFILE, or EIO) holds nothing the program wrote, and
+    // keeping it would empty the file the user chose. Given up instead,
+    // and said (the third review).
+    let taken = core::mem::replace(&mut window.taken, false);
+    window.window.done(kept != 0 && taken);
+    if kept != 0 && !taken {
+        return fail(EINVAL, -1);
+    }
     0
 }
 

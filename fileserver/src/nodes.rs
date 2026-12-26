@@ -383,6 +383,14 @@ impl Nodes {
         if matches!(request.op, protocol::CRASH | protocol::STALL | protocol::MKINDEX | protocol::RMINDEX) && self.get(id).is_some_and(|node| node.view.is_some()) {
             return Err(Status::NotPermitted);
         }
+        // Nor a channel that stands for one file: what a program is given
+        // to write a save or read an open (the file chooser), or a file
+        // opened anywhere, is not a way to stop or hold the service that
+        // every program waits on (k275-chooser-1, the third review). The
+        // tests send them on a directory's channel - the root's.
+        if matches!(request.op, protocol::CRASH | protocol::STALL) && self.get(id).is_some_and(|node| node.kind == Kind::File) {
+            return Err(Status::NotPermitted);
+        }
         let changes = matches!(request.op, protocol::REMOVE | protocol::RENAME | protocol::LINK);
         if changes && access == Access::ReadOnly {
             return Err(Status::ReadOnly);
@@ -1085,15 +1093,31 @@ fn list_seen(store: &mut impl Store, dir: &str, from: u64, ids: bool, out: &mut 
 /// that none ever could. (`no_request_on_a_write_only_channel_gives_what_
 /// the_file_holds` sends every request byte there is.)
 ///
+/// ATTR_REMOVE too, though a change: its Ok or NoAttribute would tell
+/// whether the file has an attribute of a name, one guess at a time
+/// (the third review). Linux lets O_WRONLY remove one; here fremovexattr
+/// on such a descriptor is EPERM.
+///
 /// Answered still: what says *of* the file - STAT, ACCESS, WATCH, LOCK's
 /// GET - as fstat does on a descriptor opened O_WRONLY. Writing an
-/// attribute (ATTR_WRITE, ATTR_REMOVE) is a change, allowed; libc's
-/// fsetxattr, which asks an attribute's type first to keep it, writes
-/// as given when that is refused (`xattr.rs`'s `set`).
+/// attribute (ATTR_WRITE) is a change, allowed; libc's fsetxattr, which
+/// asks an attribute's type first to keep it, writes as given when that
+/// is refused (`xattr.rs`'s `set`). ATTR_WRITE's TooBig still depends on
+/// the attributes the file has (the journal's Not done).
 fn gives_contents(op: u8) -> bool {
     matches!(
         op,
-        protocol::READ | protocol::READ_INTO | protocol::READ_INTO_AT | protocol::MAP | protocol::STREAM_IN | protocol::ATTRS | protocol::ATTR_READ | protocol::LIST | protocol::QUERY | protocol::READLINK
+        protocol::READ
+            | protocol::READ_INTO
+            | protocol::READ_INTO_AT
+            | protocol::MAP
+            | protocol::STREAM_IN
+            | protocol::ATTRS
+            | protocol::ATTR_READ
+            | protocol::ATTR_REMOVE
+            | protocol::LIST
+            | protocol::QUERY
+            | protocol::READLINK
     )
 }
 
@@ -2083,10 +2107,6 @@ mod tests {
         let holds = |payload: &[u8]| [BYTES, NAME.as_bytes(), VALUE].iter().any(|secret| payload.windows(secret.len()).any(|w| w == *secret));
         let mut leaked_when_read = 0;
         for op in 0..=255u8 {
-            // The service's own test requests: stop it, or hold it.
-            if matches!(op, protocol::CRASH | protocol::STALL) {
-                continue;
-            }
             for writes_only in [true, false] {
                 let mut store = disk();
                 let mut nodes = Nodes::new(&mut store);
@@ -2109,6 +2129,30 @@ mod tests {
             }
         }
         assert!(leaked_when_read >= 3, "READ, ATTRS and ATTR_READ give them on a channel that reads ({leaked_when_read})");
+    }
+
+    /// k275-chooser-1, the third review: a channel that stands for one
+    /// file - a save's, written only; an open's, read only; one opened to
+    /// both - neither stops nor holds the service (CRASH, STALL). A
+    /// directory's channel that may change files still does: the tests'.
+    #[test]
+    fn no_file_s_channel_stops_or_holds_the_service() {
+        let mut store = disk();
+        let mut nodes = Nodes::new(&mut store);
+        assert_eq!(write(&mut nodes, &mut store, ROOT, "f", b"x"), Status::Ok);
+        assert_eq!(ask(&mut nodes, &mut store, ROOT, protocol::MKDIR, "d", 0, &[]).0, Status::Ok);
+        for flags in [open::WRITE, open::READ, open::READ | open::WRITE, open::WRITE | open::CREATE] {
+            let id = open_node(&mut nodes, &mut store, ROOT, "f", flags).unwrap();
+            for op in [protocol::CRASH, protocol::STALL] {
+                assert_eq!(ask(&mut nodes, &mut store, id, op, "", 1, &[]).0, Status::NotPermitted, "op {op}, flags {flags}");
+            }
+        }
+        let dir = open_node(&mut nodes, &mut store, ROOT, "d", open::DIRECTORY | open::READ | open::WRITE).unwrap();
+        for id in [ROOT, dir] {
+            for op in [protocol::CRASH, protocol::STALL] {
+                assert_eq!(ask(&mut nodes, &mut store, id, op, "", 1, &[]).0, Status::Ok, "op {op}, node {id}");
+            }
+        }
     }
 
     /// k275-chooser-1: a file opened with WRITE and not READ is written
@@ -2162,6 +2206,12 @@ mod tests {
         assert_eq!(ask(&mut nodes, &mut store, saving, protocol::TRUNCATE, "", 3, &[]).0, Status::Ok);
         assert_eq!(ask(&mut nodes, &mut store, saving, protocol::TOUCH, "", 0, &[]).0, Status::Ok);
         assert_eq!(ask(&mut nodes, &mut store, saving, protocol::ATTR_WRITE, "", u64::from(INT32), &data[..length]).0, Status::Ok);
+        // Not an attribute taken away: Ok or NoAttribute would say whether
+        // the file has one of that name (the third review).
+        for name in ["rating", "none-of-this-name"] {
+            assert_eq!(ask(&mut nodes, &mut store, saving, protocol::ATTR_REMOVE, "", 0, name.as_bytes()).0, Status::NotPermitted, "{name}");
+        }
+        assert_eq!(ask(&mut nodes, &mut store, both, protocol::ATTR_REMOVE, "", 0, b"none-of-this-name").0, Status::NoAttribute, "a channel that reads still may");
         // A second channel from it is written only too.
         let again = open_node(&mut nodes, &mut store, saving, "", open::WRITE).unwrap();
         refused(&mut nodes, &mut store, again);

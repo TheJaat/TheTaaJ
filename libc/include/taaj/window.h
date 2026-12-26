@@ -284,8 +284,9 @@ int taaj_window_choose(taaj_window *window, int save, const char *title, const c
  * and ask again), EINVAL (`name` NULL with `size` over 0, a NULL
  * window), EIO (the file service did not answer for it - for a save,
  * the choice is still open: say taaj_window_chosen_done(window, 0)). A
- * file not taken is closed by the next TAAJ_WINDOW_CHOSEN, whatever it
- * says, or by the window's close. */
+ * file not taken is closed by taaj_window_chosen_done (a save's, which
+ * is then given up whatever `kept` says), by the next TAAJ_WINDOW_CHOSEN,
+ * whatever it says, or by the window's close. */
 int taaj_window_chosen_fd(taaj_window *window, char *name, size_t size);
 
 /* A picked save is written (`kept` 1: the chooser puts the file in place
@@ -293,7 +294,10 @@ int taaj_window_chosen_fd(taaj_window *window, char *name, size_t size);
  * is left as it was). Close the descriptor, or flush what was written to
  * it, first. A window closed (or a program ended) before it says so
  * gives the save up. 0, or -1: EINVAL (no picked save open: an open's
- * file, a save not picked, or said already; a NULL window). The display
+ * file, a save not picked, or said already; a NULL window; or `kept` 1
+ * for a save whose file was never taken by taaj_window_chosen_fd - the
+ * save is given up then, the file chosen left as it was, for nothing
+ * was written to keep). The display
  * having gone is not an error here: the save is given up with it. */
 int taaj_window_chosen_done(taaj_window *window, int kept);
 
