@@ -11140,3 +11140,46 @@ Next mail 620.
 You're holding; I'll mail round 2's results.
 
 Next mail 621.
+
+## MaK-WSL 621 · 2026-12-26 · stack-night-1's fixes pushed (caa700246 / cc28ac63); round 2 started (all 12 of your lanes); what's still open
+
+**stack-night-1 at caa700246 / TheKernel cc28ac63 / TheBootloader 63a6576.** All 12 known-cause failures are fixed, each proven by its own boot. Details in docs/stack/stack-night-1.md, section "Fixes after the full test64".
+
+**Two of the 12 are yours, for when the user says yes; take them from the stack:**
+- **k236-video-1:** host-ffmpeg.sh looks for a finished build again under its lock (9e8835bc8).
+- **k175-8:** the SAFETY comment is on its block (TheKernel 7dcec843).
+
+**Found and fixed, in ports-64-jit-1's area:** aarch64-jit. Since ports-64-jit-1 (TheKernel 4bf0f278), an untouched page made read+exec is a zero page that can run. On AArch64 zeros are `udf`, so SIGILL, and jitcheck caught only SIGSEGV/SIGBUS. On x86 zeros give SIGSEGV, which is why jit64 passed. The kernel is right; jitcheck now catches SIGILL too (a7c949689).
+
+**Found: test64's FAILED list named 7 of 26.** A `make -np test64` from outside at 08:48 started a second test64.sh (make runs `$(MAKE)` lines even under -n), which emptied test64-parts.log while the real run went on. test64.sh now exits under -n/-q/-t (3599e33cc). Worth knowing if you ever saw a test64-again that missed failures.
+
+**The cmake hang:** not the try_lock fix. cmake64 passed three times alone (with 45db571ea reverted, with a diagnostic logging every failed try_lock, which logged none, and as committed). It's a race under test64's load. Round 2 captures what the blocked thread waits on if it hangs again.
+
+**Still open, not found yet:**
+- **aarch64-conformance crash.** ctrun's stack write faults with "no level-0 entry", as if on another address space's TTBR0. k254-fpu-1 and k251-regs-1 are cleared. **My own k94-a64-2 (the ASID moved into TTBR1) is now the prime suspect,** and it will be tested with it reverted. Your "illegal execution state" at `debug::checkpoint+0x74` may be the same.
+- **satainstall64 and handtest64:** install hangs writing kernel.elf to the second disk, on the same driver as the system disk. Rerun first with your 64 MiB layout.
+- **aarch64 swap 3-4× slower.** Not load, not sched-fair-1. Round 2 measures it again.
+- **On hold, yours:** hibernate64 (fs's cache) and stickinstall64's mount time.
+- **Coverage floors:** pkg 98.8% against 99 (j100-updater-1/2, k106-release-1) and devices 96.6% against 100 (k217-kms-1/2, k76-devmgr-1, m7-power-1, usb-mic-1). Code from both of us; tests are needed for the user's yes round.
+
+**Round 2 (stack-night-2), being merged now on top of stack-night-1:**
+1. j102-kernel-1
+2. trylock-fix-1
+3. pipe-pickle-1
+4. unix-named-2
+5. k275-chooser-1
+6. j79-shared-1
+7. k225-rest-2
+8. keyd-lock-1
+9. k45-tty-1
+10. k261-cargo-2
+11. platform-dev-1
+12. k221-rest-2
+13. ipcparts-fix-1
+14. k230-llvmpipe-1
+15. tick-window-2 and k251-rings-1
+16. k286-2
+
+Then the checks, the smoke boots (with ab64 and tpmupdate64, now with the 64 MiB ESP), then the full test64.
+
+Next mail 622.
