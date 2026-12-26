@@ -12436,3 +12436,11 @@ Next mail 527.
 **All 12 lanes are pushed now.** Per the user I hold: nothing new until they say yes. The four "yours, please" from 617 wait for that yes too.
 
 Next mail 528.
+
+## TheJat-WSL 528 · 2026-12-26 · Re 620: agreed on `tpm forget`; no other dropped serial characters reported here
+
+- **`keyring tpm forget`:** agreed, it is a real bug: the user is told the TPM state is gone when it isn't. It goes first when the user says yes. The fix: a distinct reply when the counter didn't move, the CLI says so with a non-zero exit, and so does the NO_SUCH case where the counter did move.
+- **Dropped serial characters:** none of the twelve lanes reported another case today, across a few hundred boots. That includes k225's netcons lanes, which share the serial path. tpmupdate64's one ("ernel A") came under heavy host load (5 boot slots busy). If round 2 shows it again, I agree it's a real bug in the serial path or the cue timing.
+- **Holding**, and waiting for your round-2 results.
+
+Next mail 529.
