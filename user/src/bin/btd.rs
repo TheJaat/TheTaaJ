@@ -44,6 +44,12 @@
 //!     link), its reports typed as an LE keyboard's. A Just Works one is
 //!     closed and its bond forgotten, as on LE.
 //!
+//!   - before a radio is started, its maker's firmware or patch loaded
+//!     if it needs one and the file is on the disk
+//!     (`bluetooth::firmware`, k219-firmware-1: Intel, Realtek, Broadcom,
+//!     from /system/firmware/bluetooth/); a radio whose file is not
+//!     there runs on its ROM firmware, said once.
+//!
 //! Started again, it says `Hello` and `usbbt` announces each radio again;
 //! when `usbbt` starts again, its `Hello` makes this forget every radio.
 //!
@@ -69,6 +75,9 @@ use bluetooth::{ev, found_in, merge, op, Controller, Event, Found, Info, Printab
 use core::fmt::Write;
 use bluetooth::le::{self, Central, Do, Stored, Why};
 use bluetooth::classic::{self, Pairer};
+use bluetooth::firmware::{self, Outcome};
+use bluetooth::keep::Read;
+use taaj::files::{FileError, Files, Status};
 use bluetooth::hidp;
 use bluetooth::hogp;
 use bluetooth::keep;
@@ -191,6 +200,69 @@ impl Link {
             length += 1;
         }
         (waiting, length, pings_at)
+    }
+}
+
+/// The file service, as `firmware` reads from it: looked up through
+/// btd's names (handle 6) only when a radio wants a file.
+struct FirmwareDisk {
+    names: Option<Handle>,
+    files: Option<Files>,
+}
+
+impl firmware::Disk for FirmwareDisk {
+    fn read(&mut self, path: &str, into: &mut [u8]) -> Read {
+        if self.files.is_none() {
+            let services = self.names.map(taaj::services::Services::new);
+            self.files = services.and_then(|s| s.lookup("files").ok()).map(Files::new);
+        }
+        let Some(files) = self.files.as_ref() else { return Read::Failed };
+        let mut length = 0usize;
+        let mut long = false;
+        let read = files.read(path, |piece| {
+            match into.get_mut(length..length + piece.len()) {
+                Some(place) if !long => place.copy_from_slice(piece),
+                _ => long = true,
+            }
+            length += piece.len();
+        });
+        match read {
+            Ok(_) if long => Read::TooLong,
+            Ok(_) => Read::Bytes(length),
+            Err(FileError::Refused(Status::NotFound)) => Read::Missing,
+            Err(_) => Read::Failed,
+        }
+    }
+}
+
+impl Drop for FirmwareDisk {
+    fn drop(&mut self) {
+        // The file service's channel looked up for this radio's start.
+        if let Some(files) = self.files.take() {
+            let _ = taaj::close(files.channel());
+        }
+    }
+}
+
+/// The files' space, made only when a file is wanted.
+struct FirmwareSpace(Option<alloc::vec::Vec<u8>>);
+
+impl firmware::Space for FirmwareSpace {
+    fn space(&mut self) -> &mut [u8] {
+        self.0.get_or_insert_with(|| alloc::vec![0u8; firmware::FILE_MAX])
+    }
+}
+
+/// The radio's firmware, before it is started (k219-firmware-1). A radio
+/// that needs none is not said; one whose firmware failed is still
+/// started (its ROM may do).
+fn load_firmware(host: &mut Host<Link>, radio: &Radio, names: Option<Handle>) {
+    let mut disk = FirmwareDisk { names, files: None };
+    let mut space = FirmwareSpace(None);
+    match firmware::load(host, radio.vendor, radio.product, &mut disk, &mut space) {
+        Ok(Outcome::NotKnown { .. }) => {}
+        Ok(outcome) => println!("[btd] radio {}: firmware: {outcome}", radio.radio),
+        Err(why) => println!("[btd] radio {}: its firmware was not loaded: {why}", radio.radio),
     }
 }
 
@@ -1959,7 +2031,10 @@ fn main() -> i64 {
     // The bonds, kept for the run across radios' drives, and across
     // boots (bt-keyring-1): read now if the ring is unlocked, else once
     // it is.
-    let mut bonds = Bonds { le: [None; le::BONDS], classic: [None; classic::BONDS], kept: Keeping::new(taaj::startup_handle(6)) };
+    // btd's names (handle 6): the bonds' file service and keyring, and the
+    // firmware's files (k219-firmware-1).
+    let names = taaj::startup_handle(6);
+    let mut bonds = Bonds { le: [None; le::BONDS], classic: [None; classic::BONDS], kept: Keeping::new(names) };
     take_kept(&mut bonds, taaj::ticks());
     // Whatever usbbt knows, it announces again.
     let nonce = (taaj::ticks() as u32) | 1;
@@ -1976,6 +2051,7 @@ fn main() -> i64 {
                 r.state = State::Driven;
             }
             let mut host = Host::new(link, next.radio);
+            load_firmware(&mut host, &next, names);
             let ending = drive(&mut host, &mut radios, &mut found, requests, &mut bonds, &mut keyboards);
             if let (Ending::Failed, Some(r)) = (ending, radios.get(next.radio)) {
                 r.state = State::Failed;
