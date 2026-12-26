@@ -78,6 +78,7 @@ Save `/var/log/system.log` here even if all went well: it lists every device in 
 | `clock` | A window with the right time (in UTC) |
 | A USB microphone or USB headset (usb-mic-1; never tried: QEMU has no USB microphone). Plug it in, then `log -a` | `[usb] port N: a microphone (VVVV:PPPP, full speed): 1 channel(s), 16-bit, 48000 Hz, packets of ... - to usbaudio` (a headset: a speaker line too) |
 | `sound use usbaudio` (if the PC has its own sound card), then `record /tmp/m.wav 5000` while speaking, then `play /tmp/m.wav` | Your voice back, at its pitch, for 5 seconds (recorded at 22.05 kHz mono: the microphone's 48 kHz resampled); `log -a` ends with `[usbaudio] recorded N bytes, 0 lost; P packet(s) not heard` - write down N and P (P should be 0 or a few) |
+| A USB headset (audio-rest-1): `sound use usbaudio`, then `beep 440 4000 &` and at once `record /tmp/t.wav 3000`; again `beep 440 4000 &` and `record -e /tmp/q.wav 3000` (hold the headset's microphone near its ear cup, or turn the volume up) | `log -a` shows `[usbaudio] recording: ..., echo cancelled` for the second; played back, the beep in q.wav is much quieter than in t.wav after the first half second (the filter learning) |
 
 ### 5. A day
 

@@ -272,6 +272,19 @@ impl EchoLink {
         self.anchor = Some((c, p));
     }
 
+    /// A line-up whose played count may be up to `behind_ms` behind
+    /// the moment the captured one is of (audio-rest-1, a USB headset's:
+    /// the speaker's count is known a batch at a time, as the bus
+    /// answers each, while the microphone's comes with its packets). The
+    /// played count is taken `behind_ms` ahead: the line-up is then never
+    /// before the sound the microphone hears - a count read later than
+    /// its moment only puts it further ahead, and the filter, which
+    /// looks back `ECHO_MS`, finds the echo behind it.
+    pub fn anchor_behind(&mut self, captured: u64, played: u64, behind_ms: u32) {
+        let Some(play) = self.play else { return };
+        self.anchor(captured, played + frames(behind_ms, play.rate) * play.frame() as u64);
+    }
+
     /// The played frame (fractional) lined up with captured frame `c` by
     /// the line-up alone, without the margin.
     fn predict(&self, c: u64) -> Option<f64> {
@@ -663,6 +676,108 @@ mod tests {
         // filter learns little, but the voice is kept.
         let (_, level) = echo_run(16_000, 0.5);
         assert!(level.abs() < 1.5, "the voice {level} dB");
+    }
+
+    /// A USB headset (audio-rest-1): the speaker's frames go out in
+    /// batches of 5 ms, kept up to 20 ms ahead, its count known only as
+    /// each batch is answered, `answer_ms` after the bus has sent it; the
+    /// microphone's packets (1 ms at full speed, 125 us at high) told of
+    /// eight at a time, each `Heard` 0 to 3 ms after its last packet,
+    /// the line-up from the count before it. The echo `path_ms` behind
+    /// what the bus sent. How much the echo is down in the last second
+    /// (dB), and the line-ups replaced.
+    fn usb_echo_run(capture_rate: u32, packet_us: u32, answer_ms: f64, path_ms: f64, behind_ms: u32) -> (f64, u32) {
+        let capture = format_bits(capture_rate, 1, 16).unwrap();
+        let mut link = EchoLink::new(capture, Some(play48())).unwrap();
+        // Noise, not tones: a tone's future is its past, and a filter
+        // that only looks back would take an echo ahead of the line-up
+        // too - the test would prove nothing.
+        // Noise, its top cut by two poles near 7 kHz (as a microphone
+        // hears it: white noise between two captured frames is not
+        // sound the filter can follow).
+        let mut noise = vec![0.0f64; 48_000 * 5];
+        let (mut a, mut b, mut seed) = (0.0, 0.0, 1u64);
+        for x in noise.iter_mut() {
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+            let white = (seed >> 40) as f64 / f64::from(1u32 << 24) - 0.5;
+            a += 0.6 * (white - a);
+            b += 0.6 * (a - b);
+            *x = 1.2 * b;
+        }
+        let far = |i: i64| if i < 0 { 0.0 } else { noise[i as usize] };
+        // The speaker plays from t = 0, the microphone from 0.1 s.
+        let start = 0.1;
+        let seconds = 4.0;
+        let n = (f64::from(capture_rate) * seconds) as usize;
+        let path = (path_ms * 48.0) as i64;
+        let echo = |c: usize| {
+            let i = ((start + c as f64 / f64::from(capture_rate)) * 48_000.0).round() as i64;
+            0.3 * far(i - path) - 0.1 * far(i - path - 384)
+        };
+        let mut recorded = mono16(&(0..n).map(|c| echo(c) as f32).collect::<Vec<_>>());
+        let batch = 240u64; // 5 ms of 48 kHz
+        let mut fed = 0u64; // frames given to the link (batches made)
+        let packet = f64::from(packet_us) / 1e6;
+        let mut taken = 0usize; // captured bytes processed
+        let mut heard = 0u64; // packets told of
+        while taken < recorded.len() {
+            // Eight packets more told of, at bus time `now` (s).
+            heard += 8;
+            let jitter = (heard / 8 * 7 % 4) as f64 / 1000.0;
+            let now = start + heard as f64 * packet + jitter;
+            let bus = (now * 48_000.0) as u64;
+            // Batches made up to 20 ms ahead of the bus, each answered
+            // `answer_ms` after the bus has sent all of it.
+            while fed < bus + 960 {
+                let piece: Vec<f32> = (fed..fed + batch).map(|i| far(i as i64) as f32).collect();
+                link.played(fed * 8, &stereo32(&piece));
+                fed += batch;
+            }
+            let answered = ((now - answer_ms / 1000.0).max(0.0) * 48_000.0) as u64 / batch * batch;
+            link.anchor_behind(taken as u64, answered * 8, behind_ms);
+            let end = (((heard as f64 * packet * f64::from(capture_rate)) as usize) * 2).min(recorded.len());
+            link.process(taken as u64, &mut recorded[taken..end]);
+            taken = end;
+        }
+        let out = samples16(&recorded);
+        let last = n - capture_rate as usize..n;
+        let echo_in: Vec<f32> = last.clone().map(|c| echo(c) as f32).collect();
+        let residual: Vec<f32> = last.map(|c| out[c]).collect();
+        (10.0 * (power(&echo_in) / power(&residual)).log10(), link.reanchored)
+    }
+
+    #[test]
+    fn a_usb_headsets_counts_still_line_up() {
+        for (rate, packet_us) in [(16_000, 1000), (48_000, 1000), (16_000, 125), (48_000, 125)] {
+            for path_ms in [0.5, 4.0, 30.0] {
+                let (down, reanchored) = usb_echo_run(rate, packet_us, 4.0, path_ms, 10);
+                assert!(down > 20.0, "{rate} Hz, {packet_us} us, {path_ms} ms: the echo down {down} dB");
+                assert_eq!(reanchored, 0, "{rate} Hz, {packet_us} us");
+            }
+        }
+        // The speaker's count taken at its word, answered 12 ms late (a
+        // busy bus driver): at high speed, with the echo close behind,
+        // the line-up is after it and the filter, which only looks back,
+        // cannot take it. Taken that much ahead, it can.
+        let (down, _) = usb_echo_run(16_000, 125, 12.0, 0.5, 0);
+        assert!(down < 10.0, "the echo down {down} dB without the batch's lag");
+        let (down, _) = usb_echo_run(16_000, 125, 12.0, 0.5, 20);
+        assert!(down > 20.0, "the echo down {down} dB with it");
+    }
+
+    #[test]
+    fn a_line_up_behind_is_moved_ahead_in_whole_frames() {
+        let capture = format_bits(16_000, 1, 16).unwrap();
+        let mut link = EchoLink::new(capture, Some(play48())).unwrap();
+        link.anchor_behind(32, 48 * 8 * 30, 10);
+        assert_eq!(link.anchor, Some((16, 48 * 40)));
+        let mut link = EchoLink::new(capture, Some(play48())).unwrap();
+        link.anchor_behind(0, 0, 0);
+        assert_eq!(link.anchor, Some((0, 0)));
+        // No sound playing: nothing.
+        let mut link = EchoLink::new(capture, None).unwrap();
+        link.anchor_behind(32, 1 << 20, 10);
+        assert_eq!(link.anchor, None);
     }
 
     #[test]
