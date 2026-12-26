@@ -830,7 +830,7 @@ mod tests {
         let mut producer = unsafe { ring::Producer::new(memory.0.add(REQUESTS_AT), REQUESTS).unwrap() };
         let mut out = [0u8; MESSAGE_MAX];
         let mut buffer = [0u8; MESSAGE_MAX];
-        for (op, served_as) in [(protocol::OPEN, false), (protocol::MAP, false), (protocol::READ_INTO, false), (protocol::LOCK, false), (protocol::CRASH, false), (protocol::STALL, false), (protocol::USER_KEY, false), (protocol::STAT | protocol::HERE, false), (protocol::READ, true), (protocol::WRITE, true)] {
+        for (op, served_as) in [(protocol::OPEN, false), (protocol::MAP, false), (protocol::READ_INTO, false), (protocol::LOCK, false), (protocol::CRASH, false), (protocol::STALL, false), (protocol::DROP_CACHE, false), (protocol::USER_KEY, false), (protocol::STAT | protocol::HERE, false), (protocol::READ, true), (protocol::WRITE, true)] {
             let n = Request::new(op, "x", 0).encode(&mut out).unwrap();
             producer.push(7, &[&out[..n]]).unwrap();
             let taken = served.take(&mut buffer).unwrap().unwrap();
