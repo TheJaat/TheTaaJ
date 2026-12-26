@@ -245,6 +245,7 @@ mod tests {
     /// set from two at once); a lock of one is Sync (the lock is the
     /// point), and a guard of a Sync value too.
     #[test]
+    #[allow(clippy::assertions_on_constants)] // the point: what the types say
     fn a_guard_is_sync_only_where_its_value_is() {
         assert!(!SyncOf::<Guard<'static, core::cell::Cell<u32>>>::SYNC, "a guard of a Cell is Sync");
         assert!(SyncOf::<Lock<core::cell::Cell<u32>>>::SYNC);
