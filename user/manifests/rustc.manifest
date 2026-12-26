@@ -12,8 +12,11 @@
 #               proc-macros cargo has just built in target/ - unsigned
 #               libraries, into rustc itself, through imaged; what they
 #               need (std, libc.so) still from /system/lib, signed.
-#               servicefile's who_may_load_unsigned_code_says_so lists
-#               who says this
+#               Not a name (k261-cargo-2's second review): the shell asks
+#               init on carried.build-code's channel, and init hands it,
+#               as a startup handle, to the signed, dynamic /bin/rustc
+#               alone. servicefile's who_may_load_unsigned_code_says_so
+#               lists who says this
 uses files
 uses tmp
 uses dev

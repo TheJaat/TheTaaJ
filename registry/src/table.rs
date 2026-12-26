@@ -8,7 +8,7 @@
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use crate::protocol::{carried, code_named, valid_name, well_carried, withheld, CARRIED_PREFIX, GIVEN_MAX, GIVE_NAME};
+use crate::protocol::{carried, carried_service, code_named, valid_name, well_carried, withheld, CARRIED_PREFIX, GIVEN_MAX, GIVE_NAME};
 
 /// Most services registered at once. (It was 32: the keyring's two
 /// names, K182, made 34 with init's, and the last two registered -
@@ -63,9 +63,6 @@ pub enum Miss {
     /// It is, but nothing is registered under it - the service has not
     /// started, or the machine has no such device.
     NotRegistered,
-    /// It is a carried name (`protocol::CARRIED_PREFIX`, k261-cargo-1):
-    /// held to be handed on, never looked up by its holder.
-    Carried,
 }
 
 impl Miss {
@@ -118,8 +115,8 @@ impl<H> Table<H> {
     /// `Err(handle)` if the name is not valid or the table is full:
     /// the handle was not taken.
     pub fn register(&mut self, name: &str, handle: H, rights: u32) -> Result<Option<H>, H> {
-        // Never under a carried name (k261-cargo-2): one means the
-        // service it carries, and a lookup never finds it.
+        // Never under a carried name (k261-cargo-2): one means its own
+        // service (`protocol::carried_service`), registered under that.
         if !valid_name(name) || name.starts_with(CARRIED_PREFIX) {
             return Err(handle);
         }
@@ -151,17 +148,18 @@ impl<H> Table<H> {
     /// `Err(channel)` if a name is not valid, there are too many, or
     /// the table is full.
     ///
-    /// A carried name (k261-cargo-2) means the service it carries: the
-    /// shell's `carried.build-code` is build-code, to give on as itself
-    /// (cargo's manifest says `carries build-code`). init is the only
-    /// maker of carried names; `carried.` and `carried.carried.x` are
-    /// refused.
+    /// A carried name (k261-cargo-2) means its own service
+    /// (`protocol::carried_service`): the shell's `carried.build-code` is
+    /// `build-code.carry`, init's channel to ask for build-code for the
+    /// system's rustc on (cargo's manifest says `carries build-code`).
+    /// init is the only maker of carried names; `carried.` and
+    /// `carried.carried.x` are refused.
     pub fn add_namespace(&mut self, label: &str, names: &[&str], channel: H) -> Result<Option<H>, H> {
         if !valid_name(label) || names.len() > NAMES_MAX || !names.iter().all(|name| valid_name(name) && well_carried(name)) {
             return Err(channel);
         }
         let may_give = names.contains(&GIVE_NAME);
-        let names = names.iter().map(|&name| (String::from(name), String::from(carried(name).unwrap_or(name)))).collect();
+        let names = names.iter().map(|&name| (String::from(name), carried_service(name).unwrap_or_else(|| String::from(name)))).collect();
         if let Some(namespace) = self.namespaces.iter_mut().find(|namespace| !namespace.narrowed && namespace.label == label) {
             namespace.names = names;
             namespace.may_give = may_give;
@@ -206,18 +204,19 @@ impl<H> Table<H> {
             if new == GIVE_NAME || old == GIVE_NAME || !valid_name(new) {
                 return None;
             }
-            // A carried name (k261-cargo-1) is handed on as itself or as
-            // what it carries (`build-code` from `carried.build-code`),
-            // under no other name. Never made from a plain name
-            // (k261-cargo-2): only init makes carried names, so a
-            // program holding build-code - rustc, a proc-macro in it -
-            // cannot make itself a carrier. Nor `carried.carried.x`.
+            // A carried name (k261-cargo-1) is handed on as itself, under
+            // no other name - and never as what it carries (k261-cargo-2,
+            // second review: `build-code` from `carried.build-code` made
+            // the carried name a formality - its holder could narrow
+            // build-code for itself). Never made from a plain name: only
+            // init makes carried names. Nor `carried.carried.x`.
             let marked = |name: &str| name.starts_with(CARRIED_PREFIX);
-            if (marked(old) || marked(new)) && !((new == old && carried(old).is_some()) || carried(old) == Some(new)) {
+            if (marked(old) || marked(new)) && !(new == old && carried(old).is_some()) {
                 return None;
             }
             let (_, service) = from.names.iter().find(|(name, _)| name == old)?;
-            // build-code by no other name (k261-cargo-2, second review).
+            // build-code and a carried name's service by no other name
+            // (k261-cargo-2, second review).
             if !code_named(new, service) {
                 return None;
             }
@@ -371,12 +370,11 @@ impl<H> Table<H> {
 
     /// The service `name`, as seen from the namespace at `index`: its
     /// handle, and the rights a copy is to carry.
+    ///
+    /// A carried name is found too (k261-cargo-2, second review): it
+    /// means init's channel to ask on (`protocol::carried_service`),
+    /// never what it carries.
     pub fn lookup(&self, index: usize, name: &str) -> Result<(&H, u32), Miss> {
-        // Carried (k261-cargo-1): never found by its holder, whose
-        // namespace has it only to hand on.
-        if name.starts_with(CARRIED_PREFIX) {
-            return Err(Miss::Carried);
-        }
         let meant = self.namespaces.get(index).and_then(|namespace| namespace.names.iter().find(|(allowed, _)| allowed == name));
         let Some((_, meant)) = meant else { return Err(Miss::NotInNamespace) };
         self.service(meant).map(|service| (&service.handle, service.rights)).ok_or(Miss::NotRegistered)
@@ -530,57 +528,84 @@ mod tests {
         assert_eq!(table.lookup(0, "files"), Ok((&10, 1)));
     }
 
-    /// k261-cargo-1: cargo's namespace has `carried.build-code`, which it
-    /// cannot look up, and hands on - to rustc as build-code, to nothing
-    /// else under any other name. k261-cargo-2: init alone makes it (the
-    /// shell's namespace, meaning build-code); nobody makes one from a
-    /// plain name.
+    /// k261-cargo-1: cargo's namespace has `carried.build-code`, handed on
+    /// as itself and under no other name. k261-cargo-2: init alone makes
+    /// it (the shell's namespace); nobody makes one from a plain name.
+    /// k261-cargo-2's second review: it means init's channel to ask on,
+    /// `build-code.carry` - found by a lookup, never build-code - and a
+    /// NARROW never turns it into `build-code`, for anyone.
     #[test]
-    fn a_carried_name_is_handed_on_never_found() {
+    fn a_carried_name_is_init_s_channel_never_what_it_carries() {
         let mut table = filled();
         assert_eq!(table.register("build-code", 13, 1), Ok(None));
-        // init makes the shell's namespace (2) with build-code, and
-        // carried.build-code meaning it.
+        assert_eq!(table.register("build-code.carry", 14, 1), Ok(None));
+        // init makes the shell's namespace (2) with carried.build-code,
+        // meaning init's channel; and build-code too, as a namespace may.
         table.add_namespace("shell2", &["files", "build-code", "carried.build-code"], 102).unwrap();
-        assert_eq!(table.lookup(2, "carried.build-code"), Err(Miss::Carried));
-        assert_eq!(table.list(2), ["files", "build-code", "carried.build-code"], "listed while build-code is registered");
+        assert_eq!(table.lookup(2, "carried.build-code"), Ok((&14, 1)), "init's channel, not build-code");
+        assert_eq!(table.list(2), ["files", "build-code", "carried.build-code"]);
         // The shell gives cargo (3) the carried name as itself.
         assert_eq!(table.narrow(2, "cargo", &[("files", "files"), ("carried.build-code", "carried.build-code")], 300), Ok(()));
-        assert_eq!(table.lookup(3, "carried.build-code"), Err(Miss::Carried), "its holder cannot use it");
+        assert_eq!(table.lookup(3, "carried.build-code"), Ok((&14, 1)));
         assert_eq!(table.lookup(3, "build-code"), Err(Miss::NotInNamespace));
-        assert_eq!(table.list(3), ["files", "carried.build-code"], "listed: how libc knows what it carries");
-        // To rustc as build-code; to a build script without it.
-        assert_eq!(table.narrow(3, "rustc", &[("files", "files"), ("build-code", "carried.build-code")], 301), Ok(()));
-        assert_eq!(table.lookup(4, "build-code"), Ok((&13, 1)));
-        assert_eq!(table.narrow(3, "build-script", &[("files", "files")], 302), Ok(()));
-        assert_eq!(table.lookup(5, "build-code"), Err(Miss::NotInNamespace));
-        // Carried on as itself: still not found.
+        assert_eq!(table.list(3), ["files", "carried.build-code"], "listed: how libc knows what it holds");
+        // Never as build-code (the second review's finding 0): not for
+        // rustc, not for the carrier itself - nobody.
+        assert_eq!(table.narrow(3, "rustc", &[("files", "files"), ("build-code", "carried.build-code")], 301), Err(301));
+        assert_eq!(table.narrow(2, "rustc", &[("build-code", "carried.build-code")], 302), Err(302));
+        // Carried on as itself: the same channel.
         assert_eq!(table.narrow(3, "cargo2", &[("carried.build-code", "carried.build-code")], 303), Ok(()));
-        assert_eq!(table.lookup(6, "carried.build-code"), Err(Miss::Carried));
+        assert_eq!(table.lookup(4, "carried.build-code"), Ok((&14, 1)));
         // Under any other name, or another name as carried: refused.
         assert_eq!(table.narrow(3, "sneak", &[("files.look", "carried.build-code")], 304), Err(304));
         assert_eq!(table.narrow(3, "sneak", &[("carried.files", "carried.build-code")], 305), Err(305));
         assert_eq!(table.narrow(2, "sneak", &[("carried.build-code", "files")], 306), Err(306));
         assert_eq!(table.narrow(2, "sneak", &[("carried.files", "build-code")], 307), Err(307));
         assert_eq!(table.narrow(2, "sneak", &[("carried.", "build-code")], 308), Err(308));
-        assert_eq!(table.lookup(0, "carried."), Err(Miss::Carried));
-        // k261-cargo-2: never made from a plain name - not by the shell,
-        // not by rustc (4), which holds build-code itself.
+        assert_eq!(table.lookup(0, "carried."), Err(Miss::NotInNamespace));
+        // Never made from a plain name - not by the shell, which holds
+        // build-code.
         assert_eq!(table.narrow(2, "mint", &[("carried.build-code", "build-code")], 309), Err(309));
-        assert_eq!(table.narrow(4, "mint", &[("carried.build-code", "build-code")], 310), Err(310));
-        assert_eq!(table.narrow(4, "mint", &[("files", "files"), ("carried.files", "files")], 311), Err(311), "one name refused refuses all");
+        assert_eq!(table.narrow(2, "mint", &[("files", "files"), ("carried.files", "files")], 311), Err(311), "one name refused refuses all");
         // Nor carried twice, nor carrying nothing - in NARROW or from init.
         assert_eq!(table.narrow(3, "twice", &[("carried.carried.build-code", "carried.build-code")], 312), Err(312));
         assert_eq!(table.narrow(3, "twice", &[("carried.build-code", "carried.carried.build-code")], 313), Err(313));
         assert_eq!(table.add_namespace("twice", &["files", "carried.carried.build-code"], 314), Err(314));
         assert_eq!(table.add_namespace("nothing", &["carried."], 315), Err(315));
         // Nor registered under a carried name.
-        assert_eq!(table.register("carried.build-code", 14, 1), Err(14));
-        // What a name carries.
+        assert_eq!(table.register("carried.build-code", 15, 1), Err(15));
+        // What a name carries, and the service it means.
         assert_eq!(crate::protocol::carried("carried.build-code"), Some("build-code"));
         assert_eq!(crate::protocol::carried("carried."), None);
         assert_eq!(crate::protocol::carried("carried.carried.x"), None);
         assert_eq!(crate::protocol::carried("build-code"), None);
+        assert_eq!(crate::protocol::carried_service("carried.build-code").as_deref(), Some("build-code.carry"));
+        assert_eq!(crate::protocol::carried_service("build-code"), None);
+    }
+
+    /// k261-cargo-2, second review: init's channel to ask on goes by its
+    /// carried name alone - a plain name for it would be handed down by
+    /// libc, which withholds by name, to every program a carrier starts.
+    #[test]
+    fn a_carried_name_s_service_is_never_renamed() {
+        let mut table = filled();
+        assert_eq!(table.register("build-code.carry", 14, 1), Ok(None));
+        table.add_namespace("cargo", &["files", "carried.build-code"], 102).unwrap();
+        assert_eq!(table.narrow(2, "evil", &[("foo", "carried.build-code")], 300), Err(300));
+        assert_eq!(table.narrow(2, "evil", &[("build-code.carry", "carried.build-code")], 301), Err(301));
+        // A namespace from init naming the service itself: refused when
+        // restored, and found as nothing (its name is not the carried one).
+        assert_eq!(table.restore(b"r foo build-code.carry ", 302), Err(302));
+        assert_eq!(table.restore(b"r carried.build-code build-code ", 303), Err(303), "nor the carried name as build-code");
+        assert_eq!(table.restore(b"r carried.build-code build-code.carry ", 304), Ok(()));
+        assert_eq!(table.lookup(3, "carried.build-code"), Ok((&14, 1)));
+        assert!(crate::protocol::code_named("carried.build-code", "build-code.carry"));
+        assert!(!crate::protocol::code_named("carried.build-code", "build-code"));
+        assert!(!crate::protocol::code_named("build-code", "build-code.carry"));
+        assert!(!crate::protocol::code_named("carried.files", "build-code.carry"));
+        assert!(!crate::protocol::code_named("files", "files.carry"));
+        assert!(crate::protocol::code_named("files", "files"));
+        assert!(!crate::protocol::code_named("carried.x", "x"));
     }
 
     /// k261-cargo-2, second review: build-code held but not registered
@@ -598,9 +623,9 @@ mod tests {
     }
 
     /// k261-cargo-2, second review: build-code goes by no other name - a
-    /// name meaning it is `build-code` or `carried.build-code`, and those
-    /// names mean nothing else - so libc's check of the name cannot be
-    /// passed by renaming it (`foo` meaning build-code).
+    /// name meaning it is `build-code`, and that name means nothing else -
+    /// so libc's check of the name cannot be passed by renaming it (`foo`
+    /// meaning build-code).
     #[test]
     fn build_code_is_never_renamed() {
         let mut table = filled();

@@ -5,15 +5,14 @@ grant names send
 uses keys display init system system.debug files files.look tmp tmp.look mnt mnt.look dev proc
 uses disk.look nic net net.admin windows trace trace.symbols install.disk install.disk.2 install.disk.3 boot.disk audio init.services init.power
 uses settings settings.change settings.admin audit swap keyring keyring.admin keyring.volumes keyring.host packages screen.mode tpm.check bluetooth bluetooth.admin wlan power.watch imaged
-# build-code (k261-macros-2): loading unsigned code (rustc's
-# proc-macros) - given on only to the programs whose manifest says `uses
-# build-code` (servicefile's checks), and to a user's session
-# (USER_NAMES), whose rustc may say so too.
-uses build-code
-# carried.build-code (k261-cargo-2): build-code held to hand on, which a
-# lookup never finds - given as itself to the programs whose manifest
-# says `carries build-code` (cargo), and to a user's session. Only init
-# makes a carried name: the registry never makes one from build-code.
+# carried.build-code (k261-cargo-2): init's channel to ask on for
+# build-code - loading unsigned code, rustc's proc-macros - which init
+# hands, as a startup handle, to the signed, dynamic /bin/rustc alone
+# (the second review's design: no namespace holds build-code itself, the
+# shell's neither). The shell asks there for a program whose manifest
+# says `uses build-code` (rustc), and gives the name as itself to those
+# whose manifest says `carries build-code` (cargo), and to a user's
+# session. Only init makes a carried name.
 uses carried.build-code
 # keyring.host (keyhost-1): for keycheck's checks of it. The shell holds
 # keyring.admin, which opens every kept key, so it gains no power; it is

@@ -10,8 +10,10 @@ grant names send
 # build-code (k261-macros-2, the user's option A for Rust proc-macros):
 # a second channel, on which alone imaged takes LoadFile - a library that
 # is no signed package's, handed over as a file (a proc-macro cargo has
-# just built). The shell gives its other end only to programs whose
-# manifest says `uses build-code` (servicefile's checks: rustc).
+# just built). Its other end is init's alone (k261-cargo-2's second
+# review): init hands it, as a startup handle, to the signed, dynamic
+# /bin/rustc only, asked on carried.build-code's channel. Not served by
+# the registry: no namespace holds it.
 grant build-code.in receive
 # The kernel's linker handle (shlib-8): imaged marks each library image
 # it links for a running process with it, and the kernel maps into a
@@ -19,4 +21,3 @@ grant build-code.in receive
 grant linker none if linker
 uses packages
 serves imaged imaged.out send
-serves build-code build-code.out send

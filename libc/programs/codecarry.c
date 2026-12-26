@@ -3,7 +3,9 @@
  * processes it starts). Signed, linked with libc.so, put in /bin as
  * /bin/cargo (k261-cargo-2: cargo's manifest, `carries build-code` - no
  * test program's manifest carries it), so the shell gives it
- * `carried.build-code` - which the registry never answers a lookup of.
+ * `carried.build-code`: init's channel to ask on for build-code, never
+ * build-code itself (k261-cargo-2's second review). posix_spawn asks
+ * there for a start of /bin/rustc, and init decides.
  *
  *   codecarry           its own dlopen of /target/libunsigned.so fails,
  *                       errno EPERM: the carrier cannot use what it
@@ -13,7 +15,8 @@
  *                       way a build script is) - and /bin/rustc, a signed
  *                       copy of codecheck at the one path build-code is
  *                       handed to, which loads the library with it - and
- *                       starts a child of its own, given none.
+ *                       starts two children of its own - /codecheck and
+ *                       /bin/rustc itself - given none.
  *   codecarry unsigned  the same, /bin/rustc no longer as /bin/signed
  *                       says (the test changed it): it is started
  *                       `deny` and must be refused too - the signature,
@@ -62,8 +65,8 @@ static int run(const char *path, const char *mode)
 int main(int argc, char **argv)
 {
     int unsigned_rustc = argc > 1 && strcmp(argv[1], "unsigned") == 0;
-    /* The carrier itself: libc looks up "build-code", which it was not
-     * given - only "carried.build-code", which nobody can look up. */
+    /* The carrier itself: build-code is a startup handle init hands the
+     * signed /bin/rustc alone - this program has none. */
     errno = 0;
     void *library = dlopen("/target/libunsigned.so", RTLD_NOW);
     int error = errno;

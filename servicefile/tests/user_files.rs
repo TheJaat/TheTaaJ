@@ -108,9 +108,9 @@ fn what_must_not_swap_says_so() {
 /// that carry it to hand on
 /// (cargo; k261-cargo-1 - imaged64-test's carrier runs as /bin/cargo,
 /// k261-cargo-2, so no test program's manifest carries it) - and no
-/// service: imaged serves it, and the shell alone holds it, and its
-/// carried name, to give on. Adding a program here is a choice made in
-/// this list, not by accident.
+/// service: imaged serves it, init alone holds it and hands it to rustc
+/// (k261-cargo-2), and the shell holds its carried name. Adding a program
+/// here is a choice made in this list, not by accident.
 #[test]
 fn who_may_load_unsigned_code_says_so() {
     let mut code: Vec<&str> = manifests::FILES.iter().filter(|(_, text)| servicefile::uses_build_code(text)).map(|(name, _)| *name).collect();
@@ -131,8 +131,17 @@ fn who_may_load_unsigned_code_says_so() {
         let service = servicefile::service(name, text).unwrap_or_else(|error| panic!("{name}.service: {error:?}"));
         assert!(service.grants.iter().all(|grant| grant.handle != "build-code.out"), "{name}.service is granted build-code's sending end");
         assert!(service.grants.iter().all(|grant| grant.handle != "build-code.in") || *name == "imaged", "{name}.service is granted build-code's requests: only imaged");
-        assert!(service.serves.iter().all(|serve| serve.name != servicefile::BUILD_CODE_NAME || (*name == "imaged" && serve.handle == "build-code.out")), "{name}.service serves build-code: only imaged, its own channel");
-        assert!(!service.uses.contains(&servicefile::BUILD_CODE_NAME) || *name == "shell", "{name}.service uses build-code: only the shell, which gives it on");
+        // Nor serves it (k261-cargo-2's second review): init alone holds
+        // build-code.out, and the registry has no build-code to find.
+        assert!(service.serves.iter().all(|serve| serve.name != servicefile::BUILD_CODE_NAME && serve.handle != "build-code.out"), "{name}.service serves build-code: init alone holds it");
+        // k261-cargo-2, the second review's design: build-code is no
+        // namespace's - init hands it to rustc as a startup handle - so
+        // no service uses it, the shell included.
+        assert!(!service.uses.contains(&servicefile::BUILD_CODE_NAME), "{name}.service uses build-code: no namespace holds it");
+        // And what carried.build-code means, init's carry.requests: served
+        // by init alone (init.conf), granted to no service.
+        assert!(service.grants.iter().all(|grant| grant.handle != "carry.requests"), "{name}.service is granted init's carry.requests");
+        assert!(service.serves.iter().all(|serve| serve.name != "build-code.carry" && serve.handle != "carry.requests"), "{name}.service serves build-code.carry: only init");
         // k261-cargo-2: the carried name too - init makes it in the
         // shell's namespace alone, which gives it to cargo as itself.
         assert_eq!(service.uses.contains(&servicefile::CARRIED_BUILD_CODE), *name == "shell", "{name}.service: only the shell uses carried.build-code, and it does");

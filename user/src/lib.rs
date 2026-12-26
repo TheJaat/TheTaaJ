@@ -2102,6 +2102,13 @@ pub fn services() -> Option<services::Services> {
     flagged_handle(abi::startup::SERVICES).map(services::Services::new)
 }
 
+/// Its channel to imaged's build-code (abi::startup::CODE, k261-cargo-2),
+/// if init handed it one: the signed /bin/rustc only. SEND alone - it
+/// can be used here, never handed on.
+pub fn build_code() -> Option<Handle> {
+    flagged_handle(abi::startup::CODE)
+}
+
 /// The directory this program was started in (abi::startup::DIRECTORY),
 /// for a program that keeps its own (the shell, shell-16) rather than
 /// asking `file_service`: None if none was given, or it is not text.

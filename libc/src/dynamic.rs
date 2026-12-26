@@ -716,12 +716,6 @@ unsafe fn load_late(name: &[u8], global: bool, unsigned: Option<(taaj::Handle, t
     }
 }
 
-/// build-code's channel (k261-macros-2), once looked up: 0 not yet,
-/// NO_CODE if this program was not given it. Read and written under the
-/// dlopen lock.
-static CODE: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
-const NO_CODE: u64 = u64::MAX;
-
 /// What an unsigned library file's image is read through: nothing is
 /// kept in it after a load (rustc loads each proc-macro once).
 static UNSIGNED_IMAGES: taaj::sync::Mutex<taaj::images::Images> = taaj::sync::Mutex::new(taaj::images::Images::new());
@@ -730,9 +724,14 @@ static UNSIGNED_IMAGES: taaj::sync::Mutex<taaj::images::Images> = taaj::sync::Mu
 /// (k261-macros-2, the user's option A for Rust proc-macros): its name
 /// (the path's last part, what it is known by after), its image (read
 /// as posix_spawn reads a program) and build-code's channel - or why
-/// not, with errno set: EPERM if this program was not given build-code
-/// (its manifest does not say `uses build-code`), as every program but
-/// rustc; nothing else is asked then.
+/// not, with errno set: EPERM if this program was not given build-code,
+/// as every program but rustc; nothing else is asked then.
+///
+/// build-code is a startup handle (abi::startup::CODE, k261-cargo-2's
+/// second review): init hands it to the signed, dynamic /bin/rustc
+/// alone, started by the shell or by cargo on `carried.build-code`'s
+/// channel. It is never a registry name: without the handle there is no
+/// build-code, and nothing is looked up.
 ///
 /// # Safety
 /// The dlopen lock is held.
@@ -744,20 +743,12 @@ unsafe fn unsigned_library(asked: &[u8]) -> Result<(&[u8], taaj::Handle, taaj::H
     let Some(name) = crate::imaged::unsigned_name(asked) else {
         return refused(ENOENT, c"dlopen: only libraries in /system/lib are loaded, by name - or a library file by its path, with build-code");
     };
-    let code = match CODE.load(Ordering::Relaxed) {
-        0 => {
-            let found = taaj::services().and_then(|services| services.lookup(crate::imaged::CODE_NAME).ok()).unwrap_or(NO_CODE);
-            CODE.store(found, Ordering::Relaxed);
-            found
-        }
-        code => code,
-    };
-    if code == NO_CODE {
+    let Some(code) = taaj::build_code() else {
         return refused(
             crate::errno::EPERM,
-            c"dlopen: only libraries in /system/lib are loaded, by name - a library file elsewhere only by a program given build-code (its manifest says `uses build-code`)",
+            c"dlopen: only libraries in /system/lib are loaded, by name - a library file elsewhere only by a program given build-code: init hands it to the signed, dynamic /bin/rustc alone, started by the shell or by cargo (init's log says why it did not)",
         );
-    }
+    };
     let Ok(path) = core::str::from_utf8(asked) else {
         return refused(ENOENT, c"dlopen: a library file's path that is not UTF-8");
     };

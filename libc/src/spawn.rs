@@ -1299,15 +1299,19 @@ fn start(
                     }
                 },
             };
-            // k261-cargo-1: a carrier hands its carried name to one
-            // program alone, if signed - checked here, on the image that
-            // will run, before imaged is handed it; and only when a name
-            // it holds may go to that program (rustc started by cargo),
-            // never for any other start.
-            let signed = crate::imaged::signature_wanted(&listed, &file) && program_signed(&file, memory, size);
+            // k261-cargo-2, second review: a start of the system's rustc
+            // asks init for build-code (abi::init::CARRY_CODE), and init
+            // decides - on the very object it starts, so it is handed the
+            // sealed file, never an image: init checks it and has imaged
+            // prepare it. Not for an exec, nor in a tree of its own.
+            let carry = root.is_none() && !exec && crate::imaged::asks_code(&file);
             // K216: a program linked against shared libraries is started
             // from the image imaged prepares; a static one asks nothing.
-            let image = match prepared(&file, memory, size) {
+            let image = match carry {
+                true => Ok(memory),
+                false => prepared(&file, memory, size),
+            };
+            let image = match image {
                 Ok(image) => image,
                 Err(code) => {
                     let _ = taaj::close(memory);
@@ -1316,7 +1320,7 @@ fn start(
                 }
             };
             times.mark(5);
-            let asked = ask_init(&file, &directory, image, name, arguments, standard, environment, root.as_ref(), exec, level.is_some(), &listed, signed);
+            let asked = ask_init(&file, &directory, image, name, arguments, standard, environment, root.as_ref(), exec, level.is_some(), &listed, carry);
             // Started stopped (ask_init's `stopped`): its priority, then let go.
             let asked = match (asked, level) {
                 (Ok(process), Some(level)) => give_scheduling(process, level),
@@ -1589,48 +1593,22 @@ pub(crate) fn find_command(name: &str) -> Option<String> {
     })
 }
 
-/// Whether the program `file` (a path from the root) read into `memory`
-/// (sealed, `size` bytes) is signed (K106): the bytes that will run,
-/// hashed and checked against /bin/signed. Asked only before a carried
-/// name is handed on (k261-cargo-1), so only a real signature counts
-/// (k261-cargo-2): a disk with no key trusted checks nothing, and then
-/// nothing is handed on - the shell runs such a disk's programs with
-/// their manifests' names but no build-code, and build-code goes to no
-/// unsigned rustc.
-///
-/// The keys and the list are read from the root ("/"), whatever this
-/// program's current directory: from "" they were read from it, so cargo
-/// building in /app found no key, and NotChecked passed (k261-cargo-2,
-/// cargo-procmacro64-test's first run).
-///
-/// `file` is always a CARRIED_TO program, in /bin: `Trust::check` takes
-/// any `system/...` path as signed without hashing it, which is why
-/// CARRIED_TO may name only /bin programs (`carried_to_programs_are_hashed`).
-fn program_signed(file: &str, memory: Handle, size: u64) -> bool {
-    with(|state| {
-        let files: &taaj::files::Files = state.files()?;
-        let trust = taaj::signed::Trust::load(files, "/");
-        Some(matches!(trust.check(file, memory, size), taaj::signed::Answer::Signed))
-    })
-    .unwrap_or(false)
-}
-
 /// The registry handed to a program this one starts (k261-cargo-2), from
 /// this program's names, `listed` (asked at this start): a copy of this
 /// program's own if none is withheld (`imaged::withheld`, a carried name
-/// or build-code); else a namespace of the child's own - every name but
-/// those, and a carried one as what it carries only to its program,
-/// `signed` (`imaged::handed_on`). Ok(None): it gets no names (none kept,
-/// or the copy could not be made, as before). A namespace that cannot be
-/// made refuses the start (EPERM): never the copy instead.
-fn child_registry(services: &taaj::services::Services, name: &str, listed: &[String], file: &str, signed: bool) -> Result<Option<Handle>, c_int> {
+/// or build-code); else a namespace of the child's own with every name
+/// but those (`imaged::handed_on`) - /bin/rustc's too, whose build-code
+/// init hands it itself. Ok(None): it gets no names (none kept, or the
+/// copy could not be made, as before). A namespace that cannot be made
+/// refuses the start (EPERM): never the copy instead.
+fn child_registry(services: &taaj::services::Services, name: &str, listed: &[String]) -> Result<Option<Handle>, c_int> {
     use taaj::rights::{DUPLICATE, SEND, TRANSFER};
-    let handing = crate::imaged::handing(listed, file, signed);
+    let handing = crate::imaged::handing(listed);
     crate::imaged::registry_for(
         handing,
         || taaj::duplicate(services.handle(), SEND | DUPLICATE | TRANSFER).ok(),
         || {
-            let kept: Vec<(&str, &str)> = listed.iter().filter_map(|listed| crate::imaged::handed_on(listed, file, signed)).collect();
+            let kept: Vec<(&str, &str)> = listed.iter().filter_map(|listed| crate::imaged::handed_on(listed)).collect();
             services.narrow(&registry_label(name), &kept).map_err(|_| EPERM)
         },
     )
@@ -1724,7 +1702,7 @@ fn ask_init(
     exec: bool,
     stopped: bool,
     listed: &[String],
-    signed: bool,
+    carry: bool,
 ) -> Result<Handle, c_int> {
     use abi::startup::{KEYBOARD, SCREEN, SERVICES, STDERR, STDIN, STDOUT};
     let mut given = alloc::vec![image];
@@ -1750,7 +1728,7 @@ fn ask_init(
     // or, from a program holding a withheld name, a namespace of the
     // child's own (k261-cargo-1, k261-cargo-2).
     let registry = match root {
-        None => match child_registry(&services, name, listed, file, signed) {
+        None => match child_registry(&services, name, listed) {
             Ok(registry) => registry,
             Err(code) => {
                 close_given(&given);
@@ -1865,10 +1843,34 @@ fn ask_init(
     // is its file's own name, cut there if need be. Which file it is goes
     // apart, in `file`.
     let name = process_name(name);
+    // build-code asked for (k261-cargo-2, second review; `carry`): on
+    // carried.build-code's channel if this program holds that name - init
+    // hands build-code only to a request that came there - else on
+    // init's, as any start, where init hands none. The channel is looked
+    // up for this start and let go of after it; not found, the start is
+    // refused (EPERM), as every failure on this path.
+    let flags = if carry { flags | abi::init::CARRY_CODE } else { flags };
+    let carried = match carry && crate::imaged::asks_on_carried(listed, file) {
+        true => match services.lookup(crate::imaged::CARRIED_CODE) {
+            Ok(channel) => Some(channel),
+            Err(_) => {
+                close_given(&given);
+                return Err(EPERM);
+            }
+        },
+        false => None,
+    };
+    // Until the request is sent: the handles, and that channel too.
+    let give_up = |given: &[Handle]| {
+        close_given(given);
+        if let Some(channel) = carried {
+            let _ = taaj::close(channel);
+        }
+    };
     let request = abi::init::Run { kind, flags, name, directory, file: &whole, arguments };
     let mut message = [0u8; abi::MESSAGE_MAX as usize];
     let Some(size) = request.encode(&mut message) else {
-        close_given(&given);
+        give_up(&given);
         return Err(E2BIG);
     };
     // An exec's (J57, abi::init::EXEC): this process's ticket, last
@@ -1878,13 +1880,13 @@ fn ask_init(
         match taaj::exec_ticket() {
             Ok(ticket) => given.push(ticket),
             Err(_) => {
-                close_given(&given);
+                give_up(&given);
                 return Err(ENOMEM);
             }
         }
     }
     let Ok((mine, theirs)) = taaj::channel_create() else {
-        close_given(&given);
+        give_up(&given);
         return Err(ENOMEM);
     };
     given.push(theirs);
@@ -1896,14 +1898,18 @@ fn ask_init(
     // waiting soon after it answers: call-reply-1's journal.)
     let mut answer = [0u8; 128];
     let mut process = [0u64; 1];
-    let mut sent = taaj::call_reply(init, &message[..size], &given, mine, &mut answer, &mut process, None);
+    let mut sent = taaj::call_reply(carried.unwrap_or(init), &message[..size], &given, mine, &mut answer, &mut process, None);
     // init's end gone, the request not sent (spawn-10): the handle kept
     // is an init's that has ended - an init started again has another.
     // Looked up afresh, and asked once more; the handles are still ours.
-    if let Err(taaj::CallReplyError { error: taaj::Error::PeerClosed, sent: false }) = sent {
+    // (carried.build-code's channel, just looked up, is not kept.)
+    if let (Err(taaj::CallReplyError { error: taaj::Error::PeerClosed, sent: false }), None) = (&sent, carried) {
         if let Some(again) = taaj::start::kept_again(taaj::start::Kept::Init, init) {
             sent = taaj::call_reply(again, &message[..size], &given, mine, &mut answer, &mut process, None);
         }
+    }
+    if let Some(channel) = carried {
+        let _ = taaj::close(channel);
     }
     let reply = match sent {
         Ok(reply) => Ok(reply),

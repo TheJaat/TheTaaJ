@@ -9,19 +9,17 @@
 #   init        starting rustc, build scripts and test programs
 #               (imaged with it: rustc is linked against libc.so)
 #   build-code  carried, not used (k261-cargo-1, the user's choice):
-#               cargo holds it as `carried.build-code`, which it cannot
-#               look up, and libc's posix_spawn hands it on - as
-#               build-code - to the signed /bin/rustc alone, so rustc can
-#               load the proc-macros cargo has just built. Build scripts,
-#               test programs, the linker rustc starts and anything else
-#               cargo runs never get it (k261-cargo-2: posix_spawn hands
-#               build-code itself to no program). cargo is trusted to
-#               hand it only to rustc: it could narrow a namespace with
-#               build-code for itself, which the registry cannot tell
-#               from rustc's - the guarantee is about everything cargo
-#               runs, not cargo's own code, which is why cargo must be
-#               signed for the shell to give it this. imaged64-test's
-#               carrier (codecarry) runs as /bin/cargo, with these names.
+#               cargo holds `carried.build-code` - since k261-cargo-2's
+#               second review init's channel to ask on, never build-code
+#               itself. libc's posix_spawn asks there for each start of
+#               /bin/rustc, and init hands build-code, as a startup
+#               handle, only if the program it starts is the signed,
+#               dynamic /bin/rustc. cargo cannot load code itself, and
+#               nothing else it runs - build scripts, test programs, the
+#               linker rustc starts, a rustc a build script starts - gets
+#               build-code. cargo must be signed for the shell to give
+#               it this all the same. imaged64-test's carrier
+#               (codecarry) runs as /bin/cargo, with these names.
 #               servicefile's who_may_load_unsigned_code_says_so lists
 #               who carries it
 uses files

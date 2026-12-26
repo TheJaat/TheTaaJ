@@ -3050,6 +3050,21 @@ impl Shell {
         } else {
             names
         };
+        // build-code is never a name (k261-cargo-2, the second review's
+        // design). A program whose manifest says `uses build-code` - rustc,
+        // signed and dynamic (servicefile::code_checked) - is asked of init
+        // on `carried.build-code`'s channel with CARRY_CODE, its file sent
+        // rather than an image: init checks that file itself, and hands
+        // build-code as a startup handle if it may.
+        let code = (servicefile::BUILD_CODE_NAME, servicefile::BUILD_CODE_NAME);
+        let carry = grant == Grant::Usual && names.contains(&code);
+        let without_code: Vec<(&str, &str)>;
+        let names = if names.iter().any(|&(given, _)| given == code.0) {
+            without_code = names.iter().copied().filter(|&(given, _)| given != code.0).collect();
+            &without_code[..]
+        } else {
+            names
+        };
         // In a user's session (K108, users-3) a program is given what it
         // asks for that the session has: its manifest's "proc" or "mnt",
         // which a user is not given, are left out - the program then has
@@ -3120,10 +3135,13 @@ impl Shell {
         if keyboard && stdin.is_some() {
             flags |= abi::startup::KEYBOARD as u16;
         }
+        if carry {
+            flags |= abi::init::CARRY_CODE;
+        }
         // A program linked against shared libraries is started from the
         // image imaged prepares, as posix_spawn starts one
         // (k261-macros-2); a static one asks nothing.
-        let image = match image.map(|image| self.prepared(name, image)) {
+        let image = match image.map(|image| if carry { Ok(image) } else { self.prepared(name, image) }) {
             Some(Err(why)) => {
                 close_all([stdout, services, stdin, stderr].into_iter().flatten());
                 tell!(self, "run: {name}: {why}\n");
@@ -3191,10 +3209,27 @@ impl Shell {
             tell!(self, "run: {name}: the arguments and the environment are too long\n");
             return None;
         };
-        let sent = match self.init {
+        // build-code asked for: on carried.build-code's channel, looked
+        // up for this start (the shell holds the name; a user's session
+        // too, USER_NAMES). Not there: not started.
+        let carried = match carry {
+            true => match self.services.lookup(imaged_decide::CARRIED_CODE) {
+                Ok(channel) => Some(channel),
+                Err(error) => {
+                    close_all(handles.iter().copied().chain([answer]));
+                    tell!(self, "run: {name}: build-code cannot be asked for: {}\n", error.describe());
+                    return None;
+                }
+            },
+            false => None,
+        };
+        let sent = match carried.or(self.init) {
             Some(init) => taaj::send(init, &message[..length], handles),
             None => Err(Error::InvalidArgument),
         };
+        if let Some(channel) = carried {
+            let _ = taaj::close(channel);
+        }
         if sent.is_err() {
             close_all(handles.iter().copied().chain([answer])); // not sent: still ours
             self.tell(b"cannot reach init: cannot run programs\n");

@@ -68,18 +68,19 @@
 //! the program's NAME (`uses files from files.look`: the files, to read
 //! only). A program without one is given nothing. `uses build-code`
 //! (k261-macros-2) lets the program load a library that is no signed
-//! package's (rustc, its proc-macros); build-code is never given under
-//! another name, nor another name as build-code. `carries build-code`
-//! (k261-cargo-1, cargo) gives it as `carried.build-code`: held to hand
-//! on - libc's posix_spawn gives it to the signed rustc alone, as
-//! build-code - and never looked up by its holder (the registry's rule).
+//! package's (rustc, its proc-macros). Since k261-cargo-2's second
+//! review build-code is no name: the shell asks init to start such a
+//! program with it (abi::init::CARRY_CODE), on `carried.build-code`'s
+//! channel, and init hands it as a startup handle to the signed, dynamic
+//! /bin/rustc alone - checked by init on the object it starts.
+//! `carries build-code` (k261-cargo-1, cargo) gives `carried.build-code`
+//! - init's channel to ask on, never build-code itself: libc's
+//! posix_spawn asks there for a start of /bin/rustc, and init decides.
 //! The shell has `carried.build-code` from init (its service file's
 //! `uses`) and gives it as itself (k261-cargo-2: only init makes a
-//! carried name). A carrier is trusted to hand it only to rustc - it
-//! could narrow a namespace with build-code for itself - so only a
-//! signed program's manifest says `carries`; the guarantee is about
-//! everything the carrier runs (build scripts, tests, a linker), which
-//! posix_spawn starts without it.
+//! carried name). A carrier cannot load code itself, nor give anything
+//! but /bin/rustc build-code; only a signed program's manifest says
+//! `carries` all the same.
 //!
 //! `init.conf` has `start NAME` lines, in order (a name already started
 //! is passed over: `usb` comes early when it drives the disk), and
@@ -647,8 +648,10 @@ pub fn swaps(text: &str) -> bool {
 /// The right to load unsigned code (k261-macros-2, the user's option A
 /// for Rust proc-macros): imaged's "build-code" channel, the only one it
 /// takes LoadFile on - a library that is no signed package's, handed
-/// over as a file. A program is given it only if its manifest says `uses
-/// build-code`; whoever starts it adds nothing, and under no other name.
+/// over as a file. A program's manifest says `uses build-code` to have
+/// it; since k261-cargo-2's second review init alone hands it, as a
+/// startup handle, to the signed, dynamic /bin/rustc - no namespace
+/// holds it.
 pub const BUILD_CODE_NAME: &str = "build-code";
 
 /// Whether a program whose manifest is `text` may load unsigned code
@@ -659,10 +662,12 @@ pub fn uses_build_code(text: &str) -> bool {
 }
 
 /// A carried name's prefix (k261-cargo-1): the registry's
-/// (`registry::protocol::CARRIED_PREFIX`, which a lookup never finds).
+/// (`registry::protocol::CARRIED_PREFIX`).
 pub const CARRIED_PREFIX: &str = "carried.";
 
-/// build-code as a carrier holds it (k261-cargo-1): `carries build-code`.
+/// build-code as a carrier holds it (k261-cargo-1): `carries build-code`
+/// - init's channel to ask on for build-code for /bin/rustc
+/// (k261-cargo-2's second review), never build-code itself.
 pub const CARRIED_BUILD_CODE: &str = "carried.build-code";
 
 /// Whether a program whose manifest is `text` carries build-code to hand
@@ -672,8 +677,9 @@ pub fn carries_build_code(text: &str) -> bool {
     manifest(text).is_ok_and(|uses| uses.contains(&(CARRIED_BUILD_CODE, CARRIED_BUILD_CODE)))
 }
 
-/// A manifest's names as the shell gives them (k261-cargo-2, second
-/// review): build-code only if a trusted key signed the program
+/// A manifest's names as the shell takes them (k261-cargo-2, second
+/// review) - build-code meaning "asked of init", which checks again
+/// itself: build-code only if a trusted key signed the program
 /// (`signed` - not a disk with no key, where nothing is checked) and its
 /// image is dynamic (`dynamic`: a static rustc loads no proc-macro, and
 /// the libc.a it was linked with may predate the rule that withholds

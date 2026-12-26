@@ -261,10 +261,15 @@ fn the_files_init_is_built_with_are_right() {
     // makes, that the registry lets GIVE (K108, users-2's GIVE_NAME).
     let shell = names.iter().position(|name| name == "shell").unwrap();
     let shell = service("shell", &texts[shell]).unwrap();
-    // A carried name (k261-cargo-2) means what it carries: served if that is.
+    // A carried name (k261-cargo-2's second review) means its own
+    // service, what it carries with ".carry" (init's carry.requests, as
+    // init.conf serves `build-code.carry`): served if that is.
     for used in &shell.uses {
-        let meant = used.strip_prefix(CARRIED_PREFIX).unwrap_or(used);
-        assert!(*used == "registry.give" || all_names.contains(&meant), "the shell uses {used}, which nobody serves");
+        let meant = match used.strip_prefix(CARRIED_PREFIX) {
+            Some(carried) => alloc::format!("{carried}.carry"),
+            None => String::from(*used),
+        };
+        assert!(*used == "registry.give" || all_names.contains(&meant.as_str()), "the shell uses {used}, which nobody serves");
     }
     assert!(shell.uses.contains(&"registry.give"), "the shell is the log-in: it gives users' sessions their names");
     // settings.admin (settings-guard-1) changes the guarded settings -
@@ -459,7 +464,11 @@ fn the_manifests_the_shell_is_built_with_are_right() {
         let uses = manifest(&text).unwrap_or_else(|error| panic!("{path:?}: {error:?}"));
         assert!(!uses.is_empty(), "{path:?} gives nothing: then it needs no manifest");
         for &(_, given) in &uses {
-            assert!(shell.uses.contains(&given), "{path:?}: the shell cannot give {given}");
+            // build-code is no name the shell gives (k261-cargo-2, the
+            // second review's design): it asks init on carried.build-code's
+            // channel, which it holds, and init hands build-code itself.
+            let needs = if given == BUILD_CODE_NAME { CARRIED_BUILD_CODE } else { given };
+            assert!(shell.uses.contains(&needs), "{path:?}: the shell cannot give {given}");
         }
         // The guarded settings (settings-guard-1): only `setting` is given
         // settings.admin, and under its own name - never as "settings",

@@ -883,12 +883,13 @@ impl Shell {
 /// (`ssh.`): settingsd refuses them on this channel, and `settings.admin`
 /// is ADMIN_ONLY. Not over SSH (logind's REMOTE_NAMES): someone away
 /// from the PC does not change how it behaves for whoever is at it (U3).
-// "build-code" (k261-macros-2): a user's rustc, whose manifest says
-// `uses build-code`, loads the proc-macros cargo built, as the machine
-// shell's does. "carried.build-code" (k261-cargo-2): what a user's
-// cargo, whose manifest says `carries build-code`, is given as itself -
-// the registry never makes a carried name from build-code.
-const USER_NAMES: &[&str] = &["init", "imaged", "net", "audio", "power.watch", "settings", "settings.change", "mnt.look", "windows", "screen.text", "dev", "packages", "build-code", "carried.build-code"];
+// "carried.build-code" (k261-cargo-2): init's channel to ask on for
+// build-code - a user's rustc, whose manifest says `uses build-code`, is
+// started there by the session's shell, as the machine shell's is, and a
+// user's cargo, whose manifest says `carries build-code`, is given it as
+// itself. build-code itself is no namespace's (the second review's
+// design): init hands it to the signed, dynamic /bin/rustc alone.
+const USER_NAMES: &[&str] = &["init", "imaged", "net", "audio", "power.watch", "settings", "settings.change", "mnt.look", "windows", "screen.text", "dev", "packages", "carried.build-code"];
 // No name only an administrator's session has (settings-guard-1:
 // settings.admin, which changes ssh.admins): checked as it is built.
 const _: () = assert!(taaj::session::none_admin_only(USER_NAMES));

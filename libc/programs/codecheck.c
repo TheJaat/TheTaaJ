@@ -15,8 +15,13 @@
  *                   unsigned library loaded with build-code: 42 from it"
  *                   Then, as rustc starts its linker, it starts
  *                   /codecheck deny (k261-cargo-2): a program started by
- *                   one holding build-code is not given it - "codecheck:
- *                   a program it starts is given no build-code"
+ *                   one holding build-code is not given it; and, as a
+ *                   proc-macro could, /bin/rustc deny - itself, signed and
+ *                   dynamic, asked of init on init's own channel (this
+ *                   program does not hold carried.build-code), so given
+ *                   nothing either (k261-cargo-2's second review) -
+ *                   "codecheck: a program it starts is given no
+ *                   build-code"
  *   codecheck deny  no build-code (codeload started `with programs`).
  *                   The same dlopen fails, errno EPERM, dlerror naming
  *                   build-code. Says "codecheck: without build-code an
@@ -51,6 +56,21 @@ static const char *reason(void)
     return why != NULL ? why : "(no reason)";
 }
 
+/* Starts `path` as `name` deny, and waits: whether it was refused
+ * build-code, as it must be. */
+static int started_denied(const char *path, char *name)
+{
+    char *words[] = {name, "deny", NULL};
+    pid_t child;
+    int status = -1;
+    int error = posix_spawn(&child, path, NULL, NULL, words, environ);
+    if (error != 0)
+        printf("codecheck: cannot start %s deny: error %d\n", path, error);
+    else if (waitpid(child, &status, 0) != child)
+        status = -1;
+    return error == 0 && WIFEXITED(status) && WEXITSTATUS(status) == 0;
+}
+
 static void allowed(void)
 {
     void *library = dlopen("/target/libunsigned.so", RTLD_NOW);
@@ -83,15 +103,11 @@ static void allowed(void)
     /* k261-cargo-2: what this program starts - rustc's linker, a
      * project's `linker = "./evil"`, anything a proc-macro starts - is
      * not given build-code. The child is refused, or says WRONG. */
-    char *words[] = {"codecheck", "deny", NULL};
-    pid_t child;
-    int status = -1;
-    int error = posix_spawn(&child, "/codecheck", NULL, NULL, words, environ);
-    if (error != 0)
-        printf("codecheck: cannot start /codecheck deny: error %d\n", error);
-    else if (waitpid(child, &status, 0) != child)
-        status = -1;
-    check(error == 0 && WIFEXITED(status) && WEXITSTATUS(status) == 0, "a program started by one holding build-code was given it");
+    check(started_denied("/codecheck", "codecheck"), "a program started by one holding build-code was given it");
+    /* The second review's design: /bin/rustc started by rustc - init
+     * hands build-code only to a start asked on carried.build-code's
+     * channel, which this program does not hold. */
+    check(started_denied("/bin/rustc", "rustc"), "/bin/rustc, started by one holding build-code, was given it");
     if (failures == 0)
         printf("codecheck: a program it starts is given no build-code\n");
 }

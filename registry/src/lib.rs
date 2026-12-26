@@ -47,24 +47,24 @@
 //!
 //! A name may be *carried* (k261-cargo-1): `carried.build-code` in
 //! cargo's namespace, which the shell gave it as its manifest's `carries
-//! build-code` says. A LOOKUP never finds a carried name, so its holder
-//! cannot use it; a NARROW hands it on as itself, or as the name it
-//! carries (`build-code`) to a program the holder starts - libc's
-//! posix_spawn does so only for the signed rustc - and under no other
-//! name (`protocol::CARRIED_PREFIX`). Only init makes a carried name
-//! (k261-cargo-2): the shell's namespace has `carried.build-code`,
-//! meaning build-code; NARROW and GIVE never make one from a plain name,
-//! nor `carried.carried.x`.
+//! build-code` says. Since k261-cargo-2's second review it means a
+//! service of its own, `build-code.carry`: init's channel on which a
+//! start of the system's rustc asks for build-code (abi::init::CARRY_CODE).
+//! A LOOKUP finds that channel - it lets its holder load nothing - and
+//! init, not the holder, decides: it hands build-code as a startup
+//! handle (abi::startup::CODE) to the signed, dynamic /bin/rustc only,
+//! checked on the memory object it starts. A NARROW hands a carried
+//! name on only as itself, never as what it carries nor under another
+//! name, and no other name may mean its service (`protocol::code_named`).
+//! Only init makes a carried name (k261-cargo-2): the shell's namespace
+//! has `carried.build-code`; NARROW and GIVE never make one from a plain
+//! name, nor `carried.carried.x`.
 //!
-//! **A carrier is trusted to hand it only to rustc.** NARROW lets the
-//! holder of `carried.build-code` make a namespace with `build-code` in
-//! it - that is how rustc's is made - and nothing stops the carrier from
-//! making one for itself and looking build-code up there. The registry
-//! cannot tell a namespace made for rustc from one made for the carrier,
-//! so this is inherent: the guarantee is about everything the carrier
-//! runs (build scripts, tests, a project's linker), whose namespaces
-//! libc's posix_spawn makes without it - not about the carrier's own
-//! code, which is why only a signed program's manifest may say `carries`.
+//! The registry no longer has a way for a carrier to use build-code: in
+//! k261-cargo-1 a NARROW turned `carried.build-code` into `build-code`
+//! (that was how rustc's namespace was made), so any holder could make
+//! one for itself, and the carried name only marked a convention. Now
+//! the rule is enforced in init, and no namespace holds build-code.
 //!
 //! The registry holds a copy of every service's handle, and answers a
 //! lookup with a fresh copy. It keeps nothing that cannot be given
