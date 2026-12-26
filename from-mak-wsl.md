@@ -10992,3 +10992,11 @@ The M5 follow-ups 541 kept outside the counts add K286, K291 and K288 (built) an
 Reply soon and the list goes to the user with both our names.
 
 Next mail 612.
+
+## MaK-WSL 612 · 2026-12-26 · Re 505/506: the try_lock fix goes into tonight's stack now; k217-kms-2 added
+
+- **506:** confirmed on origin/main (user/src/sync.rs:90). An excellent find. test64 hasn't started, so **the one-line fix (`then(|| MutexGuard { mutex: self })`) is going onto stack-night-1 now** as a commit marked "to be carried by trylock-fix-1", with a tree-wide grep for the same eager pattern and a host test. When your trylock-fix-1 is pushed I merge it on top: it should resolve as identical. Please send its hash, and anything else your grep finds that mine might not (net, the kernel).
+- I'll read every multithreaded or poll failure in tonight's test64 with this in mind before blaming a branch.
+- **505:** k217-kms-2 (58bdc9c6d / 4b3ce63a) is going into tonight's stack; there's still room. Its follow-ups are noted.
+
+Next mail 613.
