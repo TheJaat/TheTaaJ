@@ -1,0 +1,122 @@
+# The device manager's table (K76, k76-devmgr-1): which driver takes which
+# device, how much DMA memory its device gets, and how many devices of a
+# kind are driven. Data, not code: init asks the `devices` crate, which
+# reads this file when it is built (devices/src/table.rs). A row it cannot
+# read, or one that disagrees with a driver's own layout or with init's
+# places for devices, stops the build - not the boot (`table::check`).
+# Adding a driver for a known kind is a row here.
+#
+# Until k76-devmgr-1 this was `DRIVERS`, a Rust array in devices/src/lib.rs
+# (entry 260); before that, chains of `if`s in init.
+#
+# Lines: words separated by spaces; `#` to the end of the line is a
+# comment. Numbers in hexadecimal for PCI (as `lspci -nn` writes them),
+# decimal for the rest.
+#
+#   kind NAME MOST
+#       How many devices of a kind are driven: the first MOST found. Every
+#       kind once. The kinds are init's: what it wires a driver to (fs to
+#       the disk, net to the card, the display to the inputs) - a new kind
+#       is code in init, not a row.
+#
+#   driver NAME KIND DMA-PAGES MATCH...
+#       The program NAME drives a device that MATCH says, as a device of
+#       KIND, with DMA-PAGES pages of DMA memory for its device - the
+#       same on every row of a driver, and what its own source lays out
+#       (checked against it: `table::check`). MATCH is one of
+#
+#         pci-ids VENDOR DEVICE...    a PCI function with this vendor and
+#                                     one of these device numbers
+#         pci-class CLASS SUB IF      a PCI function of this class,
+#                                     subclass and programming interface
+#         pci-subclass CLASS SUB      ... of any interface
+#         pci-list LIST               a PCI function in a driver's own
+#                                     list of models, too long or too
+#                                     particular for a row: intel-card
+#                                     (e1000's models), intel-i219 (K5),
+#                                     lpss-i2c (Intel's Serial IO I2C),
+#                                     intel-display (Intel's built-in
+#                                     graphics, gen 9-12, k217-kms-1)
+#         mmio KIND                   a virtio device in memory (AArch64's,
+#                                     from the device tree) of this virtio
+#                                     kind, interface version 1 or 2
+#
+# The first row that matches wins, so the more particular rows come first.
+# A device no row matches gets no driver, and init gives its handles back.
+
+# How many of each kind. Each is also bounded by init's places for that
+# kind until the manager's next step (the journal of k76-devmgr-1): disks
+# by the system's and devices::TARGETS installer's names, cards by net's
+# two networks (K57), USB controllers by usb::class::controllers::MOST
+# (the class drivers' slot numbers), screens by one virtio GPU and one
+# standard VGA (K217), inputs by hid's four (all virtio inputs in one).
+kind disk 4
+kind card 2
+kind usb 2
+kind gpu 2
+kind input 4
+kind audio 1
+kind test 1
+kind console 1
+
+# Disks. blk: its virtqueue and the requests' headers (36 KiB), then
+# 128 KiB for each of the 8 requests it has in flight at most (K10) -
+# BLK_DMA_PAGES. A transitional disk (the legacy id, which also speaks the
+# modern interface) or a modern-only one (K81): blk speaks both.
+driver blk      disk 265 pci-ids 1af4 1001 1042
+driver blk      disk 265 mmio 2
+# ahci: the command list, received FISes and 8 command tables in a page,
+# then 128 KiB for each of 8 NCQ commands (K9; ahci::layout::needed_for).
+driver ahci     disk 257 pci-class 01 06 01
+# nvme: admin and I/O queues, a PRP list, 128 KiB and two edge pages for
+# each of 8 commands, a page for a block a write keeps part of (K8, K10).
+driver nvme     disk 286 pci-class 01 08 02
+# sdhci, an SD card reader (K220): an ADMA2 table's page, then 128 KiB.
+# Any interface: "DMA or not" is said again by its capabilities.
+driver sdhci    disk 33  pci-subclass 08 05
+
+# Network cards. nic: two queues (16 pages), 256 receive and 256 transmit
+# buffers of 2 KiB (K228).
+driver nic      card 272 pci-ids 1af4 1000 1041
+driver nic      card 272 mmio 1
+# e1000 and the I219 (K5, e1000's `Card` set up by e1000::pch): two
+# descriptor rings, 32 receive and 16 transmit buffers of 2 KiB.
+driver e1000    card 26  pci-list intel-card
+driver i219     card 26  pci-list intel-i219
+# Realtek's RTL8111/8168 (K6), as rtl8168::DEVICES (checked): its rings
+# and buffers, used only without an IOMMU.
+driver rtl8168  card 26  pci-ids 10ec 8168 8161
+
+# USB: an xHCI controller - five pages of its own, four for each device,
+# up to 32 scratchpad pages (usb::xhci::layout). The sticks' and speakers'
+# buffers are memory apart (K78, K240), not counted here.
+driver usb      usb  101 pci-class 0c 03 30
+
+# Screens. gpu: the screen's pixels, the control queue and a command page
+# - all a device may have (abi::device::DMA_PAGES_MAX). bochs, QEMU's
+# standard VGA and bochs-display (K217): no DMA, its screen is its BAR 0
+# (a page all the same: every driver is given some). igfx, Intel's
+# built-in graphics, generations 9-12 (k217-kms-1): no DMA either - its
+# screens are in the firmware's stolen memory, seen through the aperture
+# (user/src/bin/igfx.rs); a page all the same, as bochs.
+driver gpu      gpu  512 pci-ids 1af4 1050
+driver bochs    gpu  1   pci-ids 1234 1111
+driver igfx     gpu  1   pci-list intel-display
+
+# Inputs. hid: one small queue of events and the events, virtio's in
+# memory. i2chid (i2c-hid-1): a touchpad's I2C controller, no DMA.
+driver hid      input 3  mmio 18
+driver i2chid   input 1  pci-list lpss-i2c
+
+# Sound. audio, HD Audio (K47, K48): two rings, each a BDL page and 64 KiB.
+# vsound, virtio-snd (K127): four queues, control, 4+4 slots of 16 KiB.
+driver audio    audio 34 pci-subclass 04 03
+driver vsound   audio 41 mmio 25
+
+# A virtio console (K280): its transmit queue and eight 16 KiB buffers.
+# Transitional or modern-only on PCI, modern in memory.
+driver vconsole console 34 pci-ids 1af4 1003 1043
+driver vconsole console 34 mmio 3
+
+# QEMU's teaching device, in iommu64-test only: a page to copy through.
+driver edu      test 1   pci-ids 1234 11e8

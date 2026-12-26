@@ -60,7 +60,7 @@ use core::cell::UnsafeCell;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering};
 
 pub use fileserver::path;
-pub use fileserver::protocol::{flock, lock, open, Kind, Space, Status, COMPONENT_MAX, MAP_ALIGN, MAP_MAX, NAME_MAX, PATH_ROOM, SPACE_READ_ONLY};
+pub use fileserver::protocol::{flock, lock, open, Kind, Space, Status, COMPONENT_MAX, MAP_ALIGN, MAP_MAX, MAP_PAGED, NAME_MAX, PAGED_MAX, PATH_ROOM, SPACE_READ_ONLY};
 /// /shm's flags and names (J59), for `Files::shm_open`.
 pub use fileserver::protocol::{shm_name_ok, SHM_CREATE, SHM_EXCLUSIVE, SHM_SIZE_MAX, SHM_WRITE};
 use fileserver::here::Line;
@@ -97,7 +97,10 @@ pub const LINKS_MAX: usize = 8;
 pub const WRITES_IN_FLIGHT: usize = 8;
 
 /// Attribute types, and what a value of each may be (J111): TaajFS's.
+/// (ATTRIBUTE_VALUE_MAX is what TaajFS keeps, 64 KiB less a byte;
+/// ATTRIBUTE_SENT_MAX what a request carries - taajfs-attrs-2.)
 pub use taajfs::format::{attribute_type, valid_attribute_value, ATTRIBUTE_VALUE_MAX};
+pub use fileserver::protocol::ATTRIBUTE_SENT_MAX;
 
 /// One attribute of a file, as ATTRS lists it (J111).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1266,6 +1269,14 @@ impl Files {
         self.with_channel_data(protocol::LIVE, dir, 0, query.as_bytes()).map(|(channel, _)| LiveQuery { channel })
     }
 
+    /// The same, and a match renamed in the directory that still
+    /// matches is told as one Moved, not a Left and an Entered
+    /// (protocol::LIVE_MOVES, live-links-1). A service of before says
+    /// Left and Entered all the same.
+    pub fn live_query_moves(&self, dir: &str, query: &str) -> Result<LiveQuery, FileError> {
+        self.with_channel_data(protocol::LIVE, dir, protocol::LIVE_MOVES, query.as_bytes()).map(|(channel, _)| LiveQuery { channel })
+    }
+
     /// A shared memory object in the file service's /shm (J59, POSIX
     /// shm_open): `name` one name, no '/'; `flags` protocol::SHM_CREATE,
     /// SHM_EXCLUSIVE, SHM_WRITE; `mode` its permission bits if made.
@@ -1461,11 +1472,17 @@ impl Files {
         self.call_with(protocol::USER_KEY, path, protocol::USER_KEY_REMOVE, &user.to_le_bytes(), &mut reply).map(|_| ())
     }
 
-    /// The empty directory `path` given `user`'s key (0: none): what is
-    /// made in it takes it.
-    pub fn user_key_set(&self, path: &str, user: u16) -> Result<(), FileError> {
+    /// The directory `path` given `user`'s key (0: none, an empty one
+    /// only): what is made in it takes it. One with files in it (a home
+    /// made before per-user keys, k184-wipe-1) is sealed with the key file
+    /// by file by the file service, which needs the key loaded: true if
+    /// that was begun (or is under way). A service from before answers
+    /// nothing: false.
+    pub fn user_key_set(&self, path: &str, user: u16) -> Result<bool, FileError> {
         let mut reply = MessageBuffer::zeroed();
-        self.call_with(protocol::USER_KEY, path, protocol::USER_KEY_SET, &user.to_le_bytes(), &mut reply).map(|_| ())
+        let n = self.call_with(protocol::USER_KEY, path, protocol::USER_KEY_SET, &user.to_le_bytes(), &mut reply)?;
+        // n counts the payload, after the status byte.
+        Ok(n >= 1 && reply[1] == 1)
     }
 
     /// A writable clone `name` of the snapshot `snapshot` (snap-3).
@@ -1696,6 +1713,45 @@ impl Files {
         let mut reply = MessageBuffer::zeroed();
         self.call(protocol::REMOVE, name, 0, &[], &mut reply).map(|_| ())
     }
+
+    /// Removes the file `name` and wipes its bytes (k184-wipe-1, `rm
+    /// --wipe`, for key material): the file service writes zeroes over
+    /// the free space in steps from now on, and a crash leaves that owed
+    /// to the next mount. What was done; `Wipe::NotWiped` from a file
+    /// service that only removed it (one from before this).
+    pub fn remove_wiped(&self, name: &str) -> Result<Wipe, FileError> {
+        let (_, _, mount) = self.route(name);
+        if mount {
+            return Err(FileError::Refused(Status::MountPoint));
+        }
+        let mut reply = MessageBuffer::zeroed();
+        let n = self.call(protocol::REMOVE, name, protocol::REMOVE_WIPED, &[], &mut reply)?;
+        // n counts the payload, after the status byte: WIPED, then one.
+        if n < 9 || reply[1..9] != protocol::WIPED.to_le_bytes() {
+            return Ok(Wipe::NotWiped);
+        }
+        Ok(match reply[9] {
+            protocol::WIPE_OWED => Wipe::Owed,
+            protocol::WIPE_STILL_REACHED => Wipe::StillReached,
+            protocol::WIPE_SEALED => Wipe::Sealed,
+            _ => Wipe::NotWiped,
+        })
+    }
+}
+
+/// What a wiped removal did (`Files::remove_wiped`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Wipe {
+    /// Removed; the free space being written with zeroes.
+    Owed,
+    /// Removed and the wipe begun, but another name of the file or a
+    /// snapshot still holds its bytes: the wipe does not reach them.
+    StillReached,
+    /// Removed only, on an encrypted disk: its free blocks hold nothing
+    /// readable without the disk's key.
+    Sealed,
+    /// Removed, not wiped: the file service did not say it wiped.
+    NotWiped,
 }
 
 /// Closes each of `handles`, for when they are not wanted any more and
@@ -2555,9 +2611,20 @@ impl File {
     /// such objects, Busy when it holds all it may: the caller reads the
     /// file itself instead.
     pub fn map(&self, offset: u64, length: u64) -> Result<(Handle, u64), FileError> {
+        self.map_flags(offset, length, 0)
+    }
+
+    /// `map` with MAP's flags (protocol::MAP_PAGED, J29 part 2: a paged
+    /// object welcome, and up to PAGED_MAX bytes). The flags only if
+    /// there are any: a service from before them takes the length alone.
+    pub fn map_flags(&self, offset: u64, length: u64, flags: u64) -> Result<(Handle, u64), FileError> {
         let mut reply = MessageBuffer::zeroed();
         let mut object = [0 as Handle; 1];
-        let request = Request { op: protocol::MAP, name: "", number: offset, data: &length.to_le_bytes() };
+        let mut data = [0u8; 16];
+        data[..8].copy_from_slice(&length.to_le_bytes());
+        data[8..].copy_from_slice(&flags.to_le_bytes());
+        let data = if flags == 0 { &data[..8] } else { &data[..] };
+        let request = Request { op: protocol::MAP, name: "", number: offset, data };
         let (n, count) = exchange_for(self.way(), self.patience, request, &[], &mut reply, &mut object)?;
         if count != 1 || n < 8 {
             close_all(&object[..count]);
@@ -2736,6 +2803,10 @@ pub enum LiveEvent {
     Entered(String),
     /// A file that matched does not, or is gone.
     Left(String),
+    /// A file that matched at the first path matches at the second,
+    /// renamed there in the directory - only for `live_query_moves`.
+    /// The first is in the answer, the second not.
+    Moved(String, String),
     /// Every file that matched when it was asked has been told.
     Current,
     /// Events were lost, the channel being full: ask `query` again for
@@ -2768,6 +2839,10 @@ impl LiveQuery {
         Some(match code {
             protocol::event::ENTERED => LiveEvent::Entered(path),
             protocol::event::LEFT => LiveEvent::Left(path),
+            protocol::event::MOVED => match path.split_once('\0') {
+                Some((from, to)) => LiveEvent::Moved(String::from(from), String::from(to)),
+                None => LiveEvent::Ended,
+            },
             protocol::event::CURRENT => LiveEvent::Current,
             protocol::event::OVERFLOWED => LiveEvent::Overflowed,
             _ => LiveEvent::Ended,

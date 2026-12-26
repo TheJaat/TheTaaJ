@@ -1,0 +1,686 @@
+diff -ruN a/src/gallium/auxiliary/target-helpers/inline_sw_helper.h b/src/gallium/auxiliary/target-helpers/inline_sw_helper.h
+--- a/src/gallium/auxiliary/target-helpers/inline_sw_helper.h
++++ b/src/gallium/auxiliary/target-helpers/inline_sw_helper.h
+@@ -39,7 +39,10 @@
+       screen = llvmpipe_create_screen(winsys);
+ #endif
+ 
+-#if defined(GALLIUM_VIRGL)
++/* Not on TheTaaJ (K229, k229-virgl-1): virpipe is virgl over vtest's
++ * socket to a renderer on the same machine; TheTaaJ's virgl is the
++ * GPU's, chosen in osmesa_target.c. */
++#if defined(GALLIUM_VIRGL) && !defined(__TAAJ__)
+    if (screen == NULL && strcmp(driver, "virpipe") == 0) {
+       struct virgl_winsys *vws;
+       vws = virgl_vtest_winsys_wrap(winsys);
+diff -ruN a/src/gallium/drivers/virgl/meson.build b/src/gallium/drivers/virgl/meson.build
+--- a/src/gallium/drivers/virgl/meson.build
++++ b/src/gallium/drivers/virgl/meson.build
+@@ -25,7 +25,9 @@
+ )
+ 
+ virgl_deps = [libvirgl]
+-if not with_platform_windows
++if host_machine.system() == 'taaj'
++  virgl_deps += libvirgltaaj
++elif not with_platform_windows
+   virgl_deps += libvirgldrm
+   virgl_deps += libvirglvtest
+ endif
+diff -ruN a/src/gallium/drivers/virgl/virgl_context.c b/src/gallium/drivers/virgl/virgl_context.c
+--- a/src/gallium/drivers/virgl/virgl_context.c
++++ b/src/gallium/drivers/virgl/virgl_context.c
+@@ -23,8 +23,13 @@
+ 
+ #include <string.h>
+ #ifndef _WIN32
++/* Not on TheTaaJ (K229, k229-virgl-1): libdrm's header, and nothing in
++ * this driver calls its functions (fences as file descriptors are the
++ * winsys', which TheTaaJ's has not). */
++#ifndef __TAAJ__
+ #include <libsync.h>
+ #endif
++#endif
+ 
+ #include "pipe/p_shader_tokens.h"
+ 
+diff -ruN a/src/gallium/drivers/virgl/virgl_screen.c b/src/gallium/drivers/virgl/virgl_screen.c
+--- a/src/gallium/drivers/virgl/virgl_screen.c
++++ b/src/gallium/drivers/virgl/virgl_screen.c
+@@ -950,7 +950,12 @@
+    struct mesa_sha1 sha1_ctx;
+    _mesa_sha1_init(&sha1_ctx);
+ 
+-#ifdef HAVE_DL_ITERATE_PHDR
++/* Not on TheTaaJ (K229, k229-virgl-1): its libc has dl_iterate_phdr,
++ * but its programs are linked without a build id, so the note is NULL
++ * and build_id_length read address 4 (glspin's page fault, the journal's
++ * Bugs). Mesa's shader cache is off there (-Dshader-cache=disabled), so
++ * the cache's key needs no build id. */
++#if defined(HAVE_DL_ITERATE_PHDR) && !defined(__TAAJ__)
+    const struct build_id_note *note =
+       build_id_find_nhdr_for_addr(virgl_disk_cache_create);
+    assert(note);
+diff -ruN a/src/gallium/meson.build b/src/gallium/meson.build
+--- a/src/gallium/meson.build
++++ b/src/gallium/meson.build
+@@ -171,7 +171,11 @@
+ endif
+ if with_gallium_virgl
+   subdir('winsys/virgl/common')
+-  if not with_platform_windows
++  if host_machine.system() == 'taaj'
++    # TheTaaJ (K229, k229-virgl-1): its own winsys, over the GPU
++    # driver's channel - no libdrm, no vtest socket.
++    subdir('winsys/virgl/taaj')
++  elif not with_platform_windows
+     subdir('winsys/virgl/drm')
+     subdir('winsys/virgl/vtest')
+   endif
+diff -ruN a/src/gallium/targets/osmesa/meson.build b/src/gallium/targets/osmesa/meson.build
+--- a/src/gallium/targets/osmesa/meson.build
++++ b/src/gallium/targets/osmesa/meson.build
+@@ -15,6 +15,12 @@
+   osmesa_link_deps += files('osmesa.sym')
+ endif
+ 
++# TheTaaJ (K229, k229-virgl-1): virgl's video calls answered "none" (no
++# video here), as the other targets without video do.
++if with_gallium_virgl
++  osmesa_link_with += libgalliumvl_stub
++endif
++
+ osmesa_def = custom_target(
+   'osmesa.def',
+   input: 'osmesa.def.in',
+@@ -39,6 +45,9 @@
+   ],
+   dependencies : [
+     dep_ws2_32, dep_thread, dep_clock, dep_unwind, driver_swrast, idep_mesautil,
++    # TheTaaJ (K229, k229-virgl-1): virgl too, chosen at run time
++    # (osmesa_target.c). An empty dependency where virgl is not built.
++    driver_virgl,
+   ],
+   name_prefix : host_machine.system() == 'windows' ? '' : [],  # otherwise mingw will create libosmesa.dll
+   soversion : host_machine.system() == 'windows' ? '' : '8',
+diff -ruN a/src/gallium/targets/osmesa/osmesa_target.c b/src/gallium/targets/osmesa/osmesa_target.c
+--- a/src/gallium/targets/osmesa/osmesa_target.c
++++ b/src/gallium/targets/osmesa/osmesa_target.c
+@@ -26,6 +26,12 @@
+ 
+ #include "sw/null/null_sw_winsys.h"
+ 
++#if defined(__TAAJ__) && defined(GALLIUM_VIRGL)
++#include <stdlib.h>
++#include <string.h>
++#include "virgl/taaj/virgl_taaj_public.h"
++#endif
++
+ 
+ struct pipe_screen *
+ osmesa_create_screen(void);
+@@ -37,6 +43,19 @@
+    struct sw_winsys *winsys;
+    struct pipe_screen *screen;
+ 
++#if defined(__TAAJ__) && defined(GALLIUM_VIRGL)
++   /* TheTaaJ (K229, k229-virgl-1): the host's GPU through virgl when the
++    * machine's GPU offers 3D and this program was given "gpu3d" -
++    * unless GALLIUM_DRIVER names another (softpipe: the CPU anyway).
++    * Without either, softpipe, as before. */
++   const char *asked = getenv("GALLIUM_DRIVER");
++   if (asked == NULL || strcmp(asked, "virgl") == 0) {
++      screen = virgl_taaj_screen_create();
++      if (screen)
++         return debug_screen_wrap(screen);
++   }
++#endif
++
+    /* We use a null software winsys since we always just render to ordinary
+     * driver resources.
+     */
+diff -ruN a/src/gallium/winsys/virgl/taaj/meson.build b/src/gallium/winsys/virgl/taaj/meson.build
+--- a/src/gallium/winsys/virgl/taaj/meson.build
++++ b/src/gallium/winsys/virgl/taaj/meson.build
+@@ -0,0 +1,10 @@
++# TheTaaJ's winsys for Mesa's virgl driver (K229, k229-virgl-1): over the
++# GPU driver's gpu3d channel (libc's taaj/gpu3d.h), in place of the drm
++# and vtest ones (no libdrm, no sockets to a renderer).
++libvirgltaaj = static_library(
++  'virgltaaj',
++  ['virgl_taaj_winsys.c'],
++  include_directories : [inc_include, inc_src, inc_mapi, inc_mesa, inc_gallium, inc_gallium_aux, inc_gallium_drivers, inc_virtio],
++  dependencies : [idep_mesautil],
++  gnu_symbol_visibility : 'hidden',
++)
+diff -ruN a/src/gallium/winsys/virgl/taaj/virgl_taaj_public.h b/src/gallium/winsys/virgl/taaj/virgl_taaj_public.h
+--- a/src/gallium/winsys/virgl/taaj/virgl_taaj_public.h
++++ b/src/gallium/winsys/virgl/taaj/virgl_taaj_public.h
+@@ -0,0 +1,15 @@
++/*
++ * virgl_taaj_public.h - Mesa's virgl driver on TheTaaJ (K229,
++ * k229-virgl-1): the winsys over the GPU driver's gpu3d channel.
++ */
++#ifndef VIRGL_TAAJ_PUBLIC_H
++#define VIRGL_TAAJ_PUBLIC_H
++
++struct pipe_screen;
++
++/* virgl's screen over a context of this program's own on the host's
++ * GPU, or NULL - no "gpu3d" for it, no GPU driver, or a device without
++ * VIRGL: then the caller draws on the CPU (softpipe). */
++struct pipe_screen *virgl_taaj_screen_create(void);
++
++#endif
+diff -ruN a/src/gallium/winsys/virgl/taaj/virgl_taaj_winsys.c b/src/gallium/winsys/virgl/taaj/virgl_taaj_winsys.c
+--- a/src/gallium/winsys/virgl/taaj/virgl_taaj_winsys.c
++++ b/src/gallium/winsys/virgl/taaj/virgl_taaj_winsys.c
+@@ -0,0 +1,508 @@
++/*
++ * virgl_taaj_winsys.c - Mesa's virgl driver on TheTaaJ (K229,
++ * k229-virgl-1): its winsys over the GPU driver's gpu3d channel
++ * (libc's taaj/gpu3d.h), as Mesa's vtest and drm winsyses are over a
++ * socket and the kernel's ioctls.
++ *
++ * What it is, against those two:
++ * - A resource's guest memory is a piece of the context's arena - DMA
++ *   memory this program maps, cut by the GPU's driver at Create (as a
++ *   drm winsys' GEM object). resource_map is a pointer into it.
++ * - Every request is answered before the next is sent, and the host has
++ *   done a submit's commands (issued them to its GL) and a transfer
++ *   (copied the bytes) by the time it answers: so nothing is ever busy,
++ *   resource_wait has nothing to wait for, and a fence is signalled
++ *   when made. Mesa's driver still works as with an asynchronous winsys;
++ *   it only never waits. (Overlapping the guest and the host is a later
++ *   step: fences answered by the host, the driver's SUBMIT_3D fenced.)
++ * - Streams are copied into a piece of the arena kept for them - the
++ *   piece of a buffer resource made first and never used on the host,
++ *   so no resource of Mesa's is ever given those bytes - and submitted
++ *   from there: the GPU's driver copies them out again, checks its copy
++ *   (only this context's resources, commands it knows) and hands it to
++ *   the host.
++ * - No import or export (dma-bufs, blobs): an OSMesa program draws in
++ *   its own resources. Those calls say no.
++ *
++ * Copyright: this file is TheTaaJ's, written for Mesa's interface
++ * (virgl_winsys.h, MIT) with vtest's winsys (Red Hat, MIT) as the map.
++ */
++
++#include <errno.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++
++#include <taaj/gpu3d.h>
++
++#include "util/u_inlines.h"
++#include "util/u_memory.h"
++#include "util/format/u_format.h"
++#include "util/u_thread.h"
++#include "pipe/p_defines.h"
++#include "pipe/p_state.h"
++
++#include "virgl/virgl_winsys.h"
++#include "virtio-gpu/virgl_hw.h"
++#include "util/macros.h"
++#include "virgl/virgl_public.h"
++#include "virgl_taaj_public.h"
++
++/* idl/gpu3d.idl's Submit: the most bytes a stream may have (Mesa's
++ * VIRGL_MAX_CMDBUF_DWORDS), and the room the driver keeps for streams
++ * at the arena's end. */
++#define TAAJ_SUBMIT_MAX (VIRGL_MAX_CMDBUF_DWORDS * 4)
++/* The arena asked for: 16 MiB - a 640x480 window's colour and depth,
++ * Mesa's staging buffer (1 MiB) and its buffers, with room - or less
++ * when the driver has not that much DMA memory left (its screens share
++ * the budget): 8, then 4 MiB. */
++static const uint32_t taaj_arena_pages[] = { 4096, 2048, 1024 };
++
++struct virgl_hw_res {
++   struct pipe_reference reference;
++   uint32_t res_handle;
++   int num_cs_references;
++   uint32_t size;
++   void *ptr;
++   enum pipe_format format;
++   uint32_t bind, width, height;
++};
++
++struct taaj_fence {
++   struct pipe_reference reference;
++};
++
++struct virgl_taaj_cmd_buf {
++   struct virgl_cmd_buf base;
++   uint32_t *buf;
++   unsigned nres, cres;
++   struct virgl_hw_res **res_bo;
++   struct virgl_winsys *ws;
++};
++
++struct virgl_taaj_winsys {
++   struct virgl_winsys base;
++   taaj_gpu3d *gpu;
++   uint8_t *arena;
++   uint64_t bytes;
++   /* Where streams are written: the piece of the stream resource. */
++   uint64_t stream_at;
++   uint32_t stream_id;
++   /* One request at a time on the channel (Mesa may call from its
++    * threads). */
++   mtx_t mutex;
++};
++
++static inline struct virgl_taaj_winsys *
++taaj_winsys(struct virgl_winsys *vws)
++{
++   return (struct virgl_taaj_winsys *)vws;
++}
++
++static inline struct virgl_taaj_cmd_buf *
++taaj_cmd_buf(struct virgl_cmd_buf *cbuf)
++{
++   return (struct virgl_taaj_cmd_buf *)cbuf;
++}
++
++static int
++taaj_transfer(struct virgl_winsys *vws, struct virgl_hw_res *res, int direction,
++              const struct pipe_box *box, uint32_t stride, uint32_t layer_stride,
++              uint32_t buf_offset, uint32_t level)
++{
++   struct virgl_taaj_winsys *tws = taaj_winsys(vws);
++   mtx_lock(&tws->mutex);
++   int ret = taaj_gpu3d_transfer(tws->gpu, res->res_handle, direction, level,
++                                 box->x, box->y, box->z, box->width, box->height, box->depth,
++                                 buf_offset, stride, layer_stride);
++   mtx_unlock(&tws->mutex);
++   if (ret < 0)
++      fprintf(stderr, "virgl (taaj): a transfer of resource %u refused (errno %d)\n", res->res_handle, errno);
++   return ret;
++}
++
++static int
++virgl_taaj_transfer_put(struct virgl_winsys *vws, struct virgl_hw_res *res,
++                        const struct pipe_box *box, uint32_t stride, uint32_t layer_stride,
++                        uint32_t buf_offset, uint32_t level)
++{
++   return taaj_transfer(vws, res, TAAJ_GPU3D_TO_HOST, box, stride, layer_stride, buf_offset, level);
++}
++
++static int
++virgl_taaj_transfer_get(struct virgl_winsys *vws, struct virgl_hw_res *res,
++                        const struct pipe_box *box, uint32_t stride, uint32_t layer_stride,
++                        uint32_t buf_offset, uint32_t level)
++{
++   return taaj_transfer(vws, res, TAAJ_GPU3D_FROM_HOST, box, stride, layer_stride, buf_offset, level);
++}
++
++static void
++taaj_res_destroy(struct virgl_taaj_winsys *tws, struct virgl_hw_res *res)
++{
++   mtx_lock(&tws->mutex);
++   taaj_gpu3d_destroy(tws->gpu, res->res_handle);
++   mtx_unlock(&tws->mutex);
++   FREE(res);
++}
++
++static void
++virgl_taaj_resource_reference(struct virgl_winsys *vws, struct virgl_hw_res **dres,
++                              struct virgl_hw_res *sres)
++{
++   struct virgl_hw_res *old = *dres;
++   if (pipe_reference(old ? &old->reference : NULL, sres ? &sres->reference : NULL))
++      taaj_res_destroy(taaj_winsys(vws), old);
++   *dres = sres;
++}
++
++static struct virgl_hw_res *
++virgl_taaj_resource_create(struct virgl_winsys *vws, enum pipe_texture_target target,
++                           const void *map_front_private, uint32_t format, uint32_t bind,
++                           uint32_t width, uint32_t height, uint32_t depth,
++                           uint32_t array_size, uint32_t last_level, uint32_t nr_samples,
++                           uint32_t flags, uint32_t size)
++{
++   struct virgl_taaj_winsys *tws = taaj_winsys(vws);
++   struct virgl_hw_res *res = CALLOC_STRUCT(virgl_hw_res);
++   if (!res)
++      return NULL;
++   /* Persistent and coherent mappings are blobs: not served. */
++   (void)map_front_private;
++   const struct taaj_gpu3d_resource r = {
++      .target = target, .format = pipe_to_virgl_format(format), .bind = bind,
++      .width = width, .height = height, .depth = depth, .array_size = array_size,
++      .last_level = last_level, .nr_samples = nr_samples, .flags = 0,
++   };
++   uint32_t id;
++   uint64_t offset;
++   mtx_lock(&tws->mutex);
++   int ret = taaj_gpu3d_create(tws->gpu, &r, size, &id, &offset);
++   mtx_unlock(&tws->mutex);
++   if (ret < 0) {
++      fprintf(stderr, "virgl (taaj): no resource of %ux%u, %u bytes (errno %d)\n", width, height, size, errno);
++      FREE(res);
++      return NULL;
++   }
++   res->res_handle = id;
++   res->size = size;
++   res->ptr = size ? tws->arena + offset : NULL;
++   res->format = format;
++   res->bind = bind;
++   res->width = width;
++   res->height = height;
++   (void)flags;
++   pipe_reference_init(&res->reference, 1);
++   p_atomic_set(&res->num_cs_references, 0);
++   return res;
++}
++
++static void *
++virgl_taaj_resource_map(struct virgl_winsys *vws, struct virgl_hw_res *res)
++{
++   (void)vws;
++   return res->ptr;
++}
++
++/* Every request is done when answered: nothing is busy. */
++static void
++virgl_taaj_resource_wait(struct virgl_winsys *vws, struct virgl_hw_res *res)
++{
++   (void)vws;
++   (void)res;
++}
++
++static bool
++virgl_taaj_resource_is_busy(struct virgl_winsys *vws, struct virgl_hw_res *res)
++{
++   (void)vws;
++   (void)res;
++   return false;
++}
++
++static struct virgl_hw_res *
++virgl_taaj_resource_create_from_handle(struct virgl_winsys *vws, struct winsys_handle *whandle,
++                                       struct pipe_resource *templ, uint32_t *plane,
++                                       uint32_t *stride, uint32_t *plane_offset,
++                                       uint64_t *modifier, uint32_t *blob_mem)
++{
++   (void)vws; (void)whandle; (void)templ; (void)plane; (void)stride;
++   (void)plane_offset; (void)modifier; (void)blob_mem;
++   return NULL;
++}
++
++static void
++virgl_taaj_resource_set_type(struct virgl_winsys *vws, struct virgl_hw_res *res,
++                             uint32_t format, uint32_t bind, uint32_t width, uint32_t height,
++                             uint32_t usage, uint64_t modifier, uint32_t plane_count,
++                             const uint32_t *plane_strides, const uint32_t *plane_offsets)
++{
++   (void)vws; (void)res; (void)format; (void)bind; (void)width; (void)height;
++   (void)usage; (void)modifier; (void)plane_count; (void)plane_strides; (void)plane_offsets;
++}
++
++static bool
++virgl_taaj_resource_get_handle(struct virgl_winsys *vws, struct virgl_hw_res *res,
++                               uint32_t stride, struct winsys_handle *whandle)
++{
++   (void)vws; (void)res; (void)stride; (void)whandle;
++   return false;
++}
++
++static uint32_t
++virgl_taaj_resource_get_storage_size(struct virgl_winsys *vws, struct virgl_hw_res *res)
++{
++   (void)vws;
++   return res->size;
++}
++
++static struct virgl_cmd_buf *
++virgl_taaj_cmd_buf_create(struct virgl_winsys *vws, uint32_t size)
++{
++   struct virgl_taaj_cmd_buf *cbuf = CALLOC_STRUCT(virgl_taaj_cmd_buf);
++   if (!cbuf)
++      return NULL;
++   cbuf->nres = 512;
++   cbuf->res_bo = CALLOC(cbuf->nres, sizeof(struct virgl_hw_res *));
++   cbuf->buf = CALLOC(size, sizeof(uint32_t));
++   if (!cbuf->res_bo || !cbuf->buf) {
++      FREE(cbuf->res_bo);
++      FREE(cbuf->buf);
++      FREE(cbuf);
++      return NULL;
++   }
++   cbuf->ws = vws;
++   cbuf->base.buf = cbuf->buf;
++   return &cbuf->base;
++}
++
++static void
++taaj_release_all_res(struct virgl_taaj_cmd_buf *cbuf)
++{
++   for (unsigned i = 0; i < cbuf->cres; i++) {
++      p_atomic_dec(&cbuf->res_bo[i]->num_cs_references);
++      virgl_taaj_resource_reference(cbuf->ws, &cbuf->res_bo[i], NULL);
++   }
++   cbuf->cres = 0;
++}
++
++static void
++virgl_taaj_cmd_buf_destroy(struct virgl_cmd_buf *_cbuf)
++{
++   struct virgl_taaj_cmd_buf *cbuf = taaj_cmd_buf(_cbuf);
++   taaj_release_all_res(cbuf);
++   FREE(cbuf->res_bo);
++   FREE(cbuf->buf);
++   FREE(cbuf);
++}
++
++static void
++taaj_add_res(struct virgl_taaj_cmd_buf *cbuf, struct virgl_hw_res *res)
++{
++   for (unsigned i = 0; i < cbuf->cres; i++)
++      if (cbuf->res_bo[i] == res)
++         return;
++   if (cbuf->cres >= cbuf->nres) {
++      unsigned more = cbuf->nres + 256;
++      struct virgl_hw_res **grown = REALLOC(cbuf->res_bo, cbuf->nres * sizeof(*grown), more * sizeof(*grown));
++      if (!grown) {
++         fprintf(stderr, "virgl (taaj): no room to keep resource %u\n", res->res_handle);
++         return;
++      }
++      cbuf->res_bo = grown;
++      cbuf->nres = more;
++   }
++   cbuf->res_bo[cbuf->cres] = NULL;
++   virgl_taaj_resource_reference(cbuf->ws, &cbuf->res_bo[cbuf->cres], res);
++   p_atomic_inc(&res->num_cs_references);
++   cbuf->cres++;
++}
++
++static struct pipe_fence_handle *
++taaj_fence_create(void)
++{
++   struct taaj_fence *fence = CALLOC_STRUCT(taaj_fence);
++   if (fence)
++      pipe_reference_init(&fence->reference, 1);
++   return (struct pipe_fence_handle *)fence;
++}
++
++static int
++virgl_taaj_submit_cmd(struct virgl_winsys *vws, struct virgl_cmd_buf *_cbuf,
++                      struct pipe_fence_handle **fence)
++{
++   struct virgl_taaj_winsys *tws = taaj_winsys(vws);
++   struct virgl_taaj_cmd_buf *cbuf = taaj_cmd_buf(_cbuf);
++   int ret = 0;
++   if (cbuf->base.cdw > 0) {
++      uint32_t bytes = cbuf->base.cdw * 4;
++      if (bytes > TAAJ_SUBMIT_MAX) {
++         fprintf(stderr, "virgl (taaj): a stream of %u bytes, over %u\n", bytes, TAAJ_SUBMIT_MAX);
++         ret = -1;
++      } else {
++         mtx_lock(&tws->mutex);
++         memcpy(tws->arena + tws->stream_at, cbuf->buf, bytes);
++         ret = taaj_gpu3d_submit(tws->gpu, tws->stream_at, bytes);
++         mtx_unlock(&tws->mutex);
++         if (ret < 0)
++            fprintf(stderr, "virgl (taaj): a stream of %u bytes refused (errno %d)\n", bytes, errno);
++      }
++   }
++   if (fence && ret == 0)
++      *fence = taaj_fence_create();
++   taaj_release_all_res(cbuf);
++   cbuf->base.cdw = 0;
++   return ret;
++}
++
++static void
++virgl_taaj_emit_res(struct virgl_winsys *vws, struct virgl_cmd_buf *_cbuf,
++                    struct virgl_hw_res *res, bool write_buf)
++{
++   struct virgl_taaj_cmd_buf *cbuf = taaj_cmd_buf(_cbuf);
++   (void)vws;
++   if (write_buf)
++      cbuf->base.buf[cbuf->base.cdw++] = res->res_handle;
++   taaj_add_res(cbuf, res);
++}
++
++static bool
++virgl_taaj_res_is_referenced(struct virgl_winsys *vws, struct virgl_cmd_buf *cbuf,
++                             struct virgl_hw_res *res)
++{
++   (void)vws;
++   (void)cbuf;
++   return p_atomic_read(&res->num_cs_references) != 0;
++}
++
++static int
++virgl_taaj_get_caps(struct virgl_winsys *vws, struct virgl_drm_caps *caps)
++{
++   struct virgl_taaj_winsys *tws = taaj_winsys(vws);
++   virgl_ws_fill_new_caps_defaults(caps);
++   mtx_lock(&tws->mutex);
++   long got = taaj_gpu3d_caps(tws->gpu, &caps->caps, sizeof(caps->caps));
++   mtx_unlock(&tws->mutex);
++   return got < 0 ? -1 : 0;
++}
++
++static struct pipe_fence_handle *
++virgl_taaj_cs_create_fence(struct virgl_winsys *vws, int fd)
++{
++   (void)vws;
++   (void)fd;
++   return taaj_fence_create();
++}
++
++static bool
++virgl_taaj_fence_wait(struct virgl_winsys *vws, struct pipe_fence_handle *fence, uint64_t timeout)
++{
++   (void)vws;
++   (void)fence;
++   (void)timeout;
++   return true;
++}
++
++static void
++virgl_taaj_fence_reference(struct virgl_winsys *vws, struct pipe_fence_handle **dst,
++                           struct pipe_fence_handle *src)
++{
++   struct taaj_fence *old = (struct taaj_fence *)*dst;
++   struct taaj_fence *new_fence = (struct taaj_fence *)src;
++   (void)vws;
++   if (pipe_reference(old ? &old->reference : NULL, new_fence ? &new_fence->reference : NULL))
++      FREE(old);
++   *dst = src;
++}
++
++static void
++virgl_taaj_winsys_destroy(struct virgl_winsys *vws)
++{
++   struct virgl_taaj_winsys *tws = taaj_winsys(vws);
++   /* Closing frees every resource of the context, the stream's too. */
++   taaj_gpu3d_close(tws->gpu);
++   mtx_destroy(&tws->mutex);
++   FREE(tws);
++}
++
++static struct virgl_winsys *
++virgl_taaj_winsys_create(void)
++{
++   taaj_gpu3d *gpu = NULL;
++   for (unsigned i = 0; !gpu && i < ARRAY_SIZE(taaj_arena_pages); i++) {
++      gpu = taaj_gpu3d_open(taaj_arena_pages[i]);
++      /* Only no room is worth a smaller arena; ENODEV (no 3D, or no
++       * "gpu3d" for this program) and the rest are the answer. */
++      if (!gpu && errno != ENOSPC)
++         return NULL; /* the caller draws on the CPU */
++   }
++   if (!gpu)
++      return NULL;
++   uint64_t bytes = 0;
++   uint8_t *arena = taaj_gpu3d_arena(gpu, &bytes);
++   /* The stream's piece: a buffer the host has but is never told of. */
++   const struct taaj_gpu3d_resource stream = {
++      .target = PIPE_BUFFER, .format = VIRGL_FORMAT_R8_UNORM, .bind = VIRGL_BIND_CUSTOM,
++      .width = TAAJ_SUBMIT_MAX, .height = 1, .depth = 1, .array_size = 1,
++   };
++   uint32_t stream_id;
++   uint64_t stream_at;
++   if (!arena || taaj_gpu3d_create(gpu, &stream, TAAJ_SUBMIT_MAX, &stream_id, &stream_at) < 0) {
++      fprintf(stderr, "virgl (taaj): no room for the stream in a %llu-byte arena\n", (unsigned long long)bytes);
++      taaj_gpu3d_close(gpu);
++      return NULL;
++   }
++   struct virgl_taaj_winsys *tws = CALLOC_STRUCT(virgl_taaj_winsys);
++   if (!tws) {
++      taaj_gpu3d_close(gpu);
++      return NULL;
++   }
++   tws->gpu = gpu;
++   tws->arena = arena;
++   tws->bytes = bytes;
++   tws->stream_at = stream_at;
++   tws->stream_id = stream_id;
++   (void)mtx_init(&tws->mutex, mtx_plain);
++
++   tws->base.destroy = virgl_taaj_winsys_destroy;
++   tws->base.transfer_put = virgl_taaj_transfer_put;
++   tws->base.transfer_get = virgl_taaj_transfer_get;
++   tws->base.resource_create = virgl_taaj_resource_create;
++   tws->base.resource_reference = virgl_taaj_resource_reference;
++   tws->base.resource_map = virgl_taaj_resource_map;
++   tws->base.resource_wait = virgl_taaj_resource_wait;
++   tws->base.resource_is_busy = virgl_taaj_resource_is_busy;
++   tws->base.resource_create_from_handle = virgl_taaj_resource_create_from_handle;
++   tws->base.resource_set_type = virgl_taaj_resource_set_type;
++   tws->base.resource_get_handle = virgl_taaj_resource_get_handle;
++   tws->base.resource_get_storage_size = virgl_taaj_resource_get_storage_size;
++   tws->base.cmd_buf_create = virgl_taaj_cmd_buf_create;
++   tws->base.cmd_buf_destroy = virgl_taaj_cmd_buf_destroy;
++   tws->base.emit_res = virgl_taaj_emit_res;
++   tws->base.submit_cmd = virgl_taaj_submit_cmd;
++   tws->base.res_is_referenced = virgl_taaj_res_is_referenced;
++   tws->base.get_caps = virgl_taaj_get_caps;
++   tws->base.cs_create_fence = virgl_taaj_cs_create_fence;
++   tws->base.fence_wait = virgl_taaj_fence_wait;
++   tws->base.fence_reference = virgl_taaj_fence_reference;
++   tws->base.supports_fences = 0;
++   /* Transfers in the stream (TRANSFER3D): the host reads and writes the
++    * resource's piece while it runs the stream, which it has done when
++    * the submit is answered - so a map after a flush sees the bytes. */
++   tws->base.supports_encoded_transfers = 1;
++   tws->base.supports_coherent = 0;
++   return &tws->base;
++}
++
++struct pipe_screen *
++virgl_taaj_screen_create(void)
++{
++   struct virgl_winsys *vws = virgl_taaj_winsys_create();
++   if (!vws)
++      return NULL;
++   /* No driconf options: TheTaaJ has no drirc files (xmlconfig is off). */
++   struct pipe_screen *screen = virgl_create_screen(vws, NULL);
++   if (!screen)
++      vws->destroy(vws);
++   return screen;
++}

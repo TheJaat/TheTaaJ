@@ -38,8 +38,15 @@ taaj::program!(main);
 const BREAKPOINT: &[u8] = &abi::debug::BREAKPOINT_X86_64;
 #[cfg(target_arch = "aarch64")]
 const BREAKPOINT: &[u8] = &abi::debug::BREAKPOINT_AARCH64;
-#[cfg(target_arch = "riscv64")]
+#[cfg(any(target_arch = "riscv64", target_arch = "riscv32"))]
 const BREAKPOINT: &[u8] = &abi::debug::BREAKPOINT_RISCV64;
+// i686 (K175, k175-6a): `int3` is the same byte as on x86_64.
+#[cfg(target_arch = "x86")]
+const BREAKPOINT: &[u8] = &abi::debug::BREAKPOINT_X86_64;
+// ARMv7-A (K175, k175-armv7-1): `bkpt #0` in A32 (0xE1200070), a
+// prefetch abort with a debug event, which the kernel gives the debugger.
+#[cfg(target_arch = "arm")]
+const BREAKPOINT: &[u8] = &0xE120_0070u32.to_le_bytes();
 
 #[cfg(target_arch = "x86_64")]
 const REGISTERS: [&str; 16] = ["rax", "rbx", "rcx", "rdx", "rsi", "rdi", "rbp", "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15", ""];
@@ -49,11 +56,25 @@ const REGISTERS: [&str; 31] = [
     "x21", "x22", "x23", "x24", "x25", "x26", "x27", "x28", "x29", "x30",
 ];
 // RISC-V (K169): x1 to x31 by their ABI names; x2 is `sp`, shown with pc.
-#[cfg(target_arch = "riscv64")]
+#[cfg(any(target_arch = "riscv64", target_arch = "riscv32"))]
 const REGISTERS: [&str; 31] = [
     "ra", "", "gp", "tp", "t0", "t1", "t2", "s0", "s1", "a0", "a1", "a2", "a3", "a4", "a5", "a6", "a7", "s2", "s3", "s4", "s5", "s6", "s7",
     "s8", "s9", "s10", "s11", "t3", "t4", "t5", "t6",
 ];
+// i686 (K175): the 32-bit registers in x86_64's first seven places
+// (abi::signal::Context); r8 to r15's places are not shown.
+#[cfg(target_arch = "x86")]
+const REGISTERS: [&str; 7] = ["eax", "ebx", "ecx", "edx", "esi", "edi", "ebp"];
+// ARMv7-A: r0 to r12, then sp (shown with pc) and lr, in the kernel's
+// places (kernel64::armv7::user).
+#[cfg(target_arch = "arm")]
+const REGISTERS: [&str; 15] = ["r0", "r1", "r2", "r3", "r4", "r5", "r6", "r7", "r8", "r9", "r10", "r11", "r12", "", "lr"];
+
+/// How many hex digits a register is shown with: its width.
+#[cfg(target_pointer_width = "64")]
+const DIGITS: usize = 16;
+#[cfg(target_pointer_width = "32")]
+const DIGITS: usize = 8;
 
 /// Starts `name` from the disk through init (taaj::start), with this
 /// program's output and errors as its own (the screen, if they are);
@@ -144,7 +165,7 @@ impl Session {
                 Some((thread, c)) => {
                     println!("debug: thread {thread}: pc {:#x}  sp {:#x}  flags {:#x}", c.pc, c.sp, c.flags);
                     for (n, name) in REGISTERS.iter().enumerate().filter(|(_, n)| !n.is_empty()) {
-                        print!("{name:>4} {:#018x}{}", c.registers[n], if n % 4 == 3 { "\n" } else { "  " });
+                        print!("{name:>4} {:#0width$x}{}", c.registers[n], if n % 4 == 3 { "\n" } else { "  " }, width = DIGITS + 2);
                     }
                     println!();
                 }

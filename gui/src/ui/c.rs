@@ -1,0 +1,867 @@
+//! libtaajui's C names (k275-capi-1): libc/include/taaj/ui.h says what
+//! each does. Every one checks what it is given before anything else - a
+//! NULL, a handle stale or of another kind, an index, a size - and
+//! answers with an error code, never a crash. None panics on purpose:
+//! the work they call indexes nothing it has not checked, and does its
+//! arithmetic saturating or in a wider type. (A Rust panic cannot cross
+//! into C: libtaajui is built with panic = "abort", and its panic
+//! handler ends the program, saying so - `taajui/src/lib.rs`.)
+//!
+//! Handlers are called by `run_calls`, after `with` has let the state
+//! go: so a handler may call any of these.
+
+use alloc::string::String;
+use alloc::vec::Vec;
+use core::ffi::{c_char, c_int, c_void};
+use core::sync::atomic::{AtomicI32, Ordering};
+
+use super::*;
+
+/// taaj_ui_last_error's answer.
+static LAST_ERROR: AtomicI32 = AtomicI32::new(0);
+
+fn failed<T>(error: Error) -> *mut T {
+    LAST_ERROR.store(error.code(), Ordering::Relaxed);
+    core::ptr::null_mut()
+}
+
+/// 0, or the error's code.
+fn code(result: Result<(), Error>) -> c_int {
+    match result {
+        Ok(()) => 0,
+        Err(error) => error.code(),
+    }
+}
+
+/// A count or id, or the error's code.
+fn number(result: Result<i32, Error>) -> c_int {
+    match result {
+        Ok(n) => n,
+        Err(error) => error.code(),
+    }
+}
+
+/// A handle from C: NULL is Invalid; anything else is looked up (and is
+/// Stale if it is not one of ours).
+fn handle(pointer: *mut c_void) -> Result<Handle, Error> {
+    if pointer.is_null() {
+        return Err(Error::Invalid);
+    }
+    Ok(Handle(pointer as usize as u64))
+}
+
+fn app_of(pointer: *mut c_void) -> Result<u64, Error> {
+    if pointer.is_null() {
+        return Err(Error::Invalid);
+    }
+    Ok(pointer as usize as u64)
+}
+
+/// A string from C: at most `max` bytes before its 0 (Range if none is
+/// found by then - no reading on past it), a broken byte as U+FFFD.
+///
+/// # Safety
+/// `text` is NULL or a string ended by 0, or at least `max + 1`
+/// readable bytes.
+unsafe fn string(text: *const c_char, max: usize) -> Result<String, Error> {
+    if text.is_null() {
+        return Err(Error::Invalid);
+    }
+    let mut length = 0;
+    // Safety: read one byte at a time, stopping at the 0 or at max.
+    while unsafe { *text.add(length) } != 0 {
+        length += 1;
+        if length > max {
+            return Err(Error::Range);
+        }
+    }
+    // Safety: `length` bytes were just read.
+    let bytes = unsafe { core::slice::from_raw_parts(text.cast::<u8>(), length) };
+    Ok(String::from_utf8_lossy(bytes).into_owned())
+}
+
+/// `text` into C's buffer, snprintf's way: its whole length returned,
+/// at most `size - 1` bytes and a 0 written, cut at a character's edge.
+///
+/// # Safety
+/// `buffer` is NULL (with size 0) or `size` writable bytes.
+unsafe fn copy_out(text: &str, buffer: *mut c_char, size: usize) -> Result<i32, Error> {
+    let length = i32::try_from(text.len()).map_err(|_| Error::Range)?;
+    if size == 0 {
+        return Ok(length);
+    }
+    if buffer.is_null() {
+        return Err(Error::Invalid);
+    }
+    let mut room = text.len().min(size - 1);
+    while !text.is_char_boundary(room) {
+        room -= 1;
+    }
+    // Safety: room < size bytes, and the 0 at `room`, all within `size`.
+    unsafe {
+        core::ptr::copy_nonoverlapping(text.as_ptr(), buffer.cast::<u8>(), room);
+        *buffer.add(room) = 0;
+    }
+    Ok(length)
+}
+
+/// A widget made in the app.
+fn make(app: *mut c_void, kind: impl FnOnce() -> Result<Kind, Error>) -> *mut c_void {
+    let made = app_of(app).and_then(|app| with_app(app, |state| state.make(kind()?)));
+    match made {
+        Ok(handle) => to_c(handle),
+        Err(error) => failed(error),
+    }
+}
+
+/// `f` with the widget's object, as `Kind` says.
+fn on_widget<R>(widget: *mut c_void, f: impl FnOnce(&mut State, Handle) -> Result<R, Error>) -> Result<R, Error> {
+    let handle = handle(widget)?;
+    with(|state| {
+        state.object(handle)?;
+        f(state, handle)
+    })
+}
+
+/// `f` with the widget's kind, if the call is for it (`pick`); the
+/// window drawn again after.
+fn on_kind<R>(widget: *mut c_void, f: impl FnOnce(&mut Kind) -> Result<R, Error>) -> Result<R, Error> {
+    on_widget(widget, |state, handle| {
+        let result = f(&mut state.object_mut(handle)?.kind)?;
+        state.touch(handle);
+        Ok(result)
+    })
+}
+
+/// An index from C, within `count`.
+fn index(index: c_int, count: usize) -> Result<usize, Error> {
+    usize::try_from(index).ok().filter(|&i| i < count).ok_or(Error::Range)
+}
+
+// ---- the library --------------------------------------------------------------
+
+#[no_mangle]
+pub extern "C" fn taaj_ui_version() -> u32 {
+    (u32::from(VERSION.0) << 16) | u32::from(VERSION.1)
+}
+
+#[no_mangle]
+pub extern "C" fn taaj_ui_last_error() -> c_int {
+    LAST_ERROR.load(Ordering::Relaxed)
+}
+
+#[no_mangle]
+pub extern "C" fn taaj_ui_strerror(error: c_int) -> *const c_char {
+    // Each a static string ended by 0.
+    let text: &'static [u8] = match error {
+        0 => b"no error\0",
+        -1 => b"a NULL, or an argument out of its range\0",
+        -2 => b"a handle destroyed, or never made\0",
+        -3 => b"a widget of another kind than the call is for\0",
+        -4 => b"in a container already, an app already, or a call in progress\0",
+        -5 => b"the display did not open the window\0",
+        -6 => b"an index past the end, or more than a limit\0",
+        -7 => b"nothing to answer: no copy asked, or no paste being handled\0",
+        _ => b"not an error of taaj/ui.h\0",
+    };
+    text.as_ptr().cast()
+}
+
+// ---- the app ----------------------------------------------------------------------
+
+/// # Safety
+/// `name` is NULL or a string ended by 0 (it is only checked; the
+/// display takes each window's own title).
+#[no_mangle]
+pub unsafe extern "C" fn taaj_ui_app_new(name: *const c_char) -> *mut c_void {
+    // Safety: as the caller promises.
+    if let Err(error) = unsafe { string(name, TEXT_MAX) } {
+        return failed(error);
+    }
+    match app_new(Backend::new()) {
+        Ok(app) => app as usize as *mut c_void,
+        Err(error) => failed(error),
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn taaj_ui_app_run(app: *mut c_void) -> c_int {
+    code(app_of(app).and_then(run))
+}
+
+#[no_mangle]
+pub extern "C" fn taaj_ui_app_iterate(app: *mut c_void, timeout_ms: c_int) -> c_int {
+    match app_of(app).and_then(|app| iterate(app, timeout_ms)) {
+        Ok(handled) => c_int::from(handled),
+        Err(error) => error.code(),
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn taaj_ui_app_quit(app: *mut c_void) -> c_int {
+    code(app_of(app).and_then(|app| {
+        with_app(app, |state| {
+            state.quit = true;
+            Ok(())
+        })
+    }))
+}
+
+#[no_mangle]
+pub extern "C" fn taaj_ui_app_destroy(app: *mut c_void) -> c_int {
+    match app_of(app).and_then(app_destroy) {
+        Ok(calls) => {
+            run_calls(calls);
+            0
+        }
+        Err(error) => error.code(),
+    }
+}
+
+// ---- signals and timers -------------------------------------------------------------
+
+#[no_mangle]
+pub extern "C" fn taaj_ui_signal_connect(widget: *mut c_void, signal: c_int, callback: Option<Callback>, data: *mut c_void) -> c_int {
+    let Some(callback) = callback else { return Error::Invalid.code() };
+    let Some(signal) = Signal::from_code(signal) else { return Error::Invalid.code() };
+    number(on_widget(widget, |state, handle| state.connect(handle, signal, callback, data)))
+}
+
+#[no_mangle]
+pub extern "C" fn taaj_ui_signal_disconnect(widget: *mut c_void, id: c_int) -> c_int {
+    code(on_widget(widget, |state, handle| state.disconnect(handle, id)))
+}
+
+#[no_mangle]
+pub extern "C" fn taaj_ui_timer_add(app: *mut c_void, interval_ms: u32, callback: Option<TimerCallback>, data: *mut c_void) -> c_int {
+    let Some(callback) = callback else { return Error::Invalid.code() };
+    number(app_of(app).and_then(|app| with_app(app, |state| state.timer_add(interval_ms, callback, data))))
+}
+
+#[no_mangle]
+pub extern "C" fn taaj_ui_timer_remove(app: *mut c_void, id: c_int) -> c_int {
+    code(app_of(app).and_then(|app| with_app(app, |state| state.timer_remove(id))))
+}
+
+// ---- every widget ---------------------------------------------------------------------
+
+#[no_mangle]
+pub extern "C" fn taaj_ui_widget_destroy(widget: *mut c_void) -> c_int {
+    let result = on_widget(widget, |state, handle| {
+        if matches!(state.object(handle)?.kind, Kind::Canvas(_)) {
+            return Err(Error::Kind);
+        }
+        state.destroy(handle);
+        Ok(core::mem::take(&mut state.calls))
+    });
+    match result {
+        Ok(calls) => {
+            run_calls(calls);
+            0
+        }
+        Err(error) => error.code(),
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn taaj_ui_widget_set_size_request(widget: *mut c_void, width: u32, height: u32) -> c_int {
+    code(on_widget(widget, |state, handle| {
+        let object = state.object_mut(handle)?;
+        if matches!(object.kind, Kind::Window(_) | Kind::Canvas(_)) {
+            return Err(Error::Kind);
+        }
+        set_request(object, width, height);
+        state.touch(handle);
+        Ok(())
+    }))
+}
+
+#[no_mangle]
+pub extern "C" fn taaj_ui_widget_grab_focus(widget: *mut c_void) -> c_int {
+    code(on_widget(widget, |state, handle| state.grab_focus(handle)))
+}
+
+#[no_mangle]
+pub extern "C" fn taaj_ui_widget_has_focus(widget: *mut c_void) -> c_int {
+    match on_widget(widget, |state, handle| state.has_focus(handle)) {
+        Ok(focused) => c_int::from(focused),
+        Err(error) => error.code(),
+    }
+}
+
+/// # Safety
+/// Each out pointer is NULL or a place to write its value.
+#[no_mangle]
+pub unsafe extern "C" fn taaj_ui_widget_get_rect(widget: *mut c_void, x: *mut i32, y: *mut i32, width: *mut u32, height: *mut u32) -> c_int {
+    let result = on_widget(widget, |state, handle| {
+        let rect = state.object(handle)?.rect;
+        let (ox, oy) = state.origin(handle);
+        Ok((rect.x.saturating_add(ox), rect.y.saturating_add(oy), rect.width, rect.height))
+    });
+    match result {
+        Ok((rx, ry, rw, rh)) => {
+            // Safety: each NULL or writable, as the caller promises.
+            unsafe {
+                if !x.is_null() {
+                    *x = rx;
+                }
+                if !y.is_null() {
+                    *y = ry;
+                }
+                if !width.is_null() {
+                    *width = rw;
+                }
+                if !height.is_null() {
+                    *height = rh;
+                }
+            }
+            0
+        }
+        Err(error) => error.code(),
+    }
+}
+
+// ---- windows -------------------------------------------------------------------------
+
+/// # Safety
+/// `title` is NULL or a string ended by 0.
+#[no_mangle]
+pub unsafe extern "C" fn taaj_ui_window_new(app: *mut c_void, title: *const c_char, width: u32, height: u32) -> *mut c_void {
+    // Safety: as the caller promises.
+    let title = match unsafe { string(title, TEXT_MAX) } {
+        Ok(title) => title,
+        Err(error) => return failed(error),
+    };
+    match app_of(app).and_then(|app| with_app(app, |state| state.window_new(&title, width, height))) {
+        Ok(handle) => to_c(handle),
+        Err(error) => failed(error),
+    }
+}
+
+/// # Safety
+/// `title` is NULL or a string ended by 0.
+#[no_mangle]
+pub unsafe extern "C" fn taaj_ui_window_set_title(window: *mut c_void, title: *const c_char) -> c_int {
+    // Safety: as the caller promises.
+    let title = match unsafe { string(title, TEXT_MAX) } {
+        Ok(title) => title,
+        Err(error) => return error.code(),
+    };
+    code(on_widget(window, |state, handle| state.set_title(handle, &title)))
+}
+
+#[no_mangle]
+pub extern "C" fn taaj_ui_window_set_child(window: *mut c_void, child: *mut c_void) -> c_int {
+    let result = handle(child).and_then(|child| {
+        on_widget(window, |state, handle| {
+            if !matches!(state.object(handle)?.kind, Kind::Window(_)) {
+                return Err(Error::Kind);
+            }
+            state.set_child(handle, child)?;
+            Ok(core::mem::take(&mut state.calls))
+        })
+    });
+    match result {
+        Ok(calls) => {
+            run_calls(calls);
+            0
+        }
+        Err(error) => error.code(),
+    }
+}
+
+// ---- layout ----------------------------------------------------------------------------
+
+#[no_mangle]
+pub extern "C" fn taaj_ui_box_new(app: *mut c_void, vertical: c_int, spacing: u32, margin: u32) -> *mut c_void {
+    make(app, || Ok(box_(vertical != 0, spacing.min(SIDE_MAX), margin.min(SIDE_MAX))))
+}
+
+#[no_mangle]
+pub extern "C" fn taaj_ui_box_add(container: *mut c_void, child: *mut c_void, expand: c_int) -> c_int {
+    let child = match handle(child) {
+        Ok(child) => child,
+        Err(error) => return error.code(),
+    };
+    code(on_widget(container, |state, handle| state.box_add(handle, child, expand != 0)))
+}
+
+#[no_mangle]
+pub extern "C" fn taaj_ui_scroll_new(app: *mut c_void) -> *mut c_void {
+    make(app, || Ok(scroll()))
+}
+
+#[no_mangle]
+pub extern "C" fn taaj_ui_scroll_set_child(container: *mut c_void, child: *mut c_void) -> c_int {
+    let result = handle(child).and_then(|child| {
+        on_widget(container, |state, handle| {
+            if !matches!(state.object(handle)?.kind, Kind::Scroll(_)) {
+                return Err(Error::Kind);
+            }
+            state.set_child(handle, child)?;
+            Ok(core::mem::take(&mut state.calls))
+        })
+    });
+    match result {
+        Ok(calls) => {
+            run_calls(calls);
+            0
+        }
+        Err(error) => error.code(),
+    }
+}
+
+// ---- widgets ----------------------------------------------------------------------------
+
+/// # Safety
+/// `text` is NULL or a string ended by 0.
+#[no_mangle]
+pub unsafe extern "C" fn taaj_ui_label_new(app: *mut c_void, text: *const c_char) -> *mut c_void {
+    // Safety: as the caller promises.
+    let text = unsafe { string(text, TEXT_MAX) };
+    make(app, || Ok(label(text?)))
+}
+
+/// # Safety
+/// `text` is NULL or a string ended by 0.
+#[no_mangle]
+pub unsafe extern "C" fn taaj_ui_label_set_text(widget: *mut c_void, text: *const c_char) -> c_int {
+    // Safety: as the caller promises.
+    let text = match unsafe { string(text, TEXT_MAX) } {
+        Ok(text) => text,
+        Err(error) => return error.code(),
+    };
+    code(on_kind(widget, |kind| match kind {
+        Kind::Label(old) => {
+            *old = text;
+            Ok(())
+        }
+        _ => Err(Error::Kind),
+    }))
+}
+
+/// # Safety
+/// `text` is NULL or a string ended by 0.
+#[no_mangle]
+pub unsafe extern "C" fn taaj_ui_button_new(app: *mut c_void, text: *const c_char) -> *mut c_void {
+    // Safety: as the caller promises.
+    let text = unsafe { string(text, TEXT_MAX) };
+    make(app, || Ok(button(text?)))
+}
+
+/// # Safety
+/// `text` is NULL or a string ended by 0.
+#[no_mangle]
+pub unsafe extern "C" fn taaj_ui_button_set_label(widget: *mut c_void, text: *const c_char) -> c_int {
+    // Safety: as the caller promises.
+    let text = match unsafe { string(text, TEXT_MAX) } {
+        Ok(text) => text,
+        Err(error) => return error.code(),
+    };
+    code(on_kind(widget, |kind| match kind {
+        Kind::Button(data) => {
+            data.label = text;
+            Ok(())
+        }
+        _ => Err(Error::Kind),
+    }))
+}
+
+#[no_mangle]
+pub extern "C" fn taaj_ui_entry_new(app: *mut c_void, max: u32) -> *mut c_void {
+    make(app, || {
+        let max = max as usize;
+        if max == 0 || max > TEXT_MAX {
+            return Err(Error::Invalid);
+        }
+        Ok(entry(max))
+    })
+}
+
+/// # Safety
+/// `text` is NULL or a string ended by 0.
+#[no_mangle]
+pub unsafe extern "C" fn taaj_ui_entry_set_text(widget: *mut c_void, text: *const c_char) -> c_int {
+    // Safety: as the caller promises.
+    let text = match unsafe { string(text, TEXT_MAX) } {
+        Ok(text) => text,
+        Err(error) => return error.code(),
+    };
+    code(on_kind(widget, |kind| match kind {
+        Kind::Entry(field) => {
+            field.set_text(&text);
+            Ok(())
+        }
+        _ => Err(Error::Kind),
+    }))
+}
+
+/// # Safety
+/// `buffer` is NULL (size 0) or `size` writable bytes.
+#[no_mangle]
+pub unsafe extern "C" fn taaj_ui_entry_get_text(widget: *mut c_void, buffer: *mut c_char, size: usize) -> c_int {
+    let text = on_widget(widget, |state, handle| match &state.object(handle)?.kind {
+        Kind::Entry(field) => Ok(field.text()),
+        _ => Err(Error::Kind),
+    });
+    // Safety: as the caller promises.
+    number(text.and_then(|text| unsafe { copy_out(&text, buffer, size) }))
+}
+
+/// # Safety
+/// `text` is NULL or a string ended by 0.
+#[no_mangle]
+pub unsafe extern "C" fn taaj_ui_check_new(app: *mut c_void, text: *const c_char, checked: c_int) -> *mut c_void {
+    // Safety: as the caller promises.
+    let text = unsafe { string(text, TEXT_MAX) };
+    make(app, || Ok(check(text?, checked != 0)))
+}
+
+#[no_mangle]
+pub extern "C" fn taaj_ui_check_set(widget: *mut c_void, checked: c_int) -> c_int {
+    code(on_kind(widget, |kind| match kind {
+        Kind::Check(data) => {
+            data.checked = checked != 0;
+            Ok(())
+        }
+        _ => Err(Error::Kind),
+    }))
+}
+
+#[no_mangle]
+pub extern "C" fn taaj_ui_check_get(widget: *mut c_void) -> c_int {
+    number(on_widget(widget, |state, handle| match &state.object(handle)?.kind {
+        Kind::Check(data) => Ok(c_int::from(data.checked)),
+        _ => Err(Error::Kind),
+    }))
+}
+
+#[no_mangle]
+pub extern "C" fn taaj_ui_list_new(app: *mut c_void) -> *mut c_void {
+    make(app, || Ok(list()))
+}
+
+/// The list's rows changed by `f`, the selection kept where it was if
+/// that row is still there (List::set_items puts it on the first).
+fn change_rows(widget: *mut c_void, f: impl FnOnce(&mut Vec<String>) -> Result<i32, Error>) -> c_int {
+    number(on_kind(widget, |kind| {
+        let Kind::List(list) = kind else { return Err(Error::Kind) };
+        let mut rows = list.items().to_vec();
+        let selected = list.selected();
+        let top = list.top();
+        let answer = f(&mut rows)?;
+        let count = rows.len();
+        list.set_items(rows);
+        if let Some(row) = selected.filter(|&row| row < count) {
+            // Back to where it was, scrolled as it was where it can be.
+            list.select_row(top.min(count - 1));
+            list.select_row(row);
+        }
+        Ok(answer)
+    }))
+}
+
+/// # Safety
+/// `text` is NULL or a string ended by 0.
+#[no_mangle]
+pub unsafe extern "C" fn taaj_ui_list_append(widget: *mut c_void, text: *const c_char) -> c_int {
+    // Safety: as the caller promises.
+    let text = match unsafe { string(text, TEXT_MAX) } {
+        Ok(text) => text,
+        Err(error) => return error.code(),
+    };
+    change_rows(widget, |rows| {
+        if rows.len() >= ITEMS_MAX {
+            return Err(Error::Range);
+        }
+        rows.push(text);
+        Ok(rows.len() as i32 - 1)
+    })
+}
+
+/// # Safety
+/// `text` is NULL or a string ended by 0.
+#[no_mangle]
+pub unsafe extern "C" fn taaj_ui_list_set(widget: *mut c_void, at: c_int, text: *const c_char) -> c_int {
+    // Safety: as the caller promises.
+    let text = match unsafe { string(text, TEXT_MAX) } {
+        Ok(text) => text,
+        Err(error) => return error.code(),
+    };
+    change_rows(widget, |rows| {
+        let at = index(at, rows.len())?;
+        rows[at] = text;
+        Ok(0)
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn taaj_ui_list_remove(widget: *mut c_void, at: c_int) -> c_int {
+    // The selection: on the row after the one removed, which takes its
+    // place - or the new last row.
+    number(on_kind(widget, |kind| {
+        let Kind::List(list) = kind else { return Err(Error::Kind) };
+        let mut rows = list.items().to_vec();
+        let at = index(at, rows.len())?;
+        let selected = list.selected();
+        rows.remove(at);
+        let count = rows.len();
+        list.set_items(rows);
+        if let Some(row) = selected.filter(|_| count > 0) {
+            let row = if row > at { row - 1 } else { row };
+            list.select_row(row.min(count - 1));
+        }
+        Ok(0)
+    }))
+}
+
+#[no_mangle]
+pub extern "C" fn taaj_ui_list_clear(widget: *mut c_void) -> c_int {
+    change_rows(widget, |rows| {
+        rows.clear();
+        Ok(0)
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn taaj_ui_list_count(widget: *mut c_void) -> c_int {
+    number(on_widget(widget, |state, handle| match &state.object(handle)?.kind {
+        Kind::List(list) => Ok(list.items().len() as i32),
+        _ => Err(Error::Kind),
+    }))
+}
+
+#[no_mangle]
+pub extern "C" fn taaj_ui_list_selected(widget: *mut c_void) -> c_int {
+    number(on_widget(widget, |state, handle| match &state.object(handle)?.kind {
+        Kind::List(list) => Ok(list.selected().map_or(-1, |row| row as i32)),
+        _ => Err(Error::Kind),
+    }))
+}
+
+#[no_mangle]
+pub extern "C" fn taaj_ui_list_select(widget: *mut c_void, at: c_int) -> c_int {
+    code(on_kind(widget, |kind| {
+        let Kind::List(list) = kind else { return Err(Error::Kind) };
+        let at = index(at, list.items().len())?;
+        list.select_row(at);
+        Ok(())
+    }))
+}
+
+/// # Safety
+/// `buffer` is NULL (size 0) or `size` writable bytes.
+#[no_mangle]
+pub unsafe extern "C" fn taaj_ui_list_get(widget: *mut c_void, at: c_int, buffer: *mut c_char, size: usize) -> c_int {
+    let text = on_widget(widget, |state, handle| match &state.object(handle)?.kind {
+        Kind::List(list) => {
+            let at = index(at, list.items().len())?;
+            Ok(list.items()[at].clone())
+        }
+        _ => Err(Error::Kind),
+    });
+    // Safety: as the caller promises.
+    number(text.and_then(|text| unsafe { copy_out(&text, buffer, size) }))
+}
+
+#[no_mangle]
+pub extern "C" fn taaj_ui_text_new(app: *mut c_void) -> *mut c_void {
+    make(app, || Ok(text_view()))
+}
+
+/// # Safety
+/// `text` is NULL or a string ended by 0.
+#[no_mangle]
+pub unsafe extern "C" fn taaj_ui_text_set_text(widget: *mut c_void, text: *const c_char) -> c_int {
+    // Safety: as the caller promises.
+    let text = match unsafe { string(text, TEXT_MAX) } {
+        Ok(text) => text,
+        Err(error) => return error.code(),
+    };
+    code(on_kind(widget, |kind| match kind {
+        Kind::Text(view) => {
+            view.set_text(&text);
+            Ok(())
+        }
+        _ => Err(Error::Kind),
+    }))
+}
+
+/// # Safety
+/// `buffer` is NULL (size 0) or `size` writable bytes.
+#[no_mangle]
+pub unsafe extern "C" fn taaj_ui_text_get_text(widget: *mut c_void, buffer: *mut c_char, size: usize) -> c_int {
+    let text = on_widget(widget, |state, handle| match &state.object(handle)?.kind {
+        Kind::Text(view) => Ok(view.text()),
+        _ => Err(Error::Kind),
+    });
+    // Safety: as the caller promises.
+    number(text.and_then(|text| unsafe { copy_out(&text, buffer, size) }))
+}
+
+// ---- copy and paste (k275-capi-2) ---------------------------------------------------
+
+/// A window's handle from C: Kind if it is a widget of another kind.
+fn window_handle(state: &mut State, window: *mut c_void) -> Result<Handle, Error> {
+    let handle = handle(window)?;
+    state.window_mut(handle)?;
+    Ok(handle)
+}
+
+/// # Safety
+/// `text` is NULL or a string ended by 0.
+#[no_mangle]
+pub unsafe extern "C" fn taaj_ui_clipboard_offer_text(window: *mut c_void, text: *const c_char) -> c_int {
+    // Safety: as the caller promises.
+    let text = match unsafe { string(text, TEXT_MAX) } {
+        Ok(text) => text,
+        Err(error) => return error.code(),
+    };
+    number(with(|state| {
+        let window = window_handle(state, window)?;
+        state.clipboard_offer(window, &text)
+    }))
+}
+
+/// # Safety
+/// `buffer` is NULL (size 0) or `size` writable bytes.
+#[no_mangle]
+pub unsafe extern "C" fn taaj_ui_clipboard_paste_text(window: *mut c_void, buffer: *mut c_char, size: usize) -> c_int {
+    let text = with(|state| {
+        let window = window_handle(state, window)?;
+        state.clipboard_paste(window)
+    });
+    // Safety: as the caller promises.
+    number(text.and_then(|text| unsafe { copy_out(&text, buffer, size) }))
+}
+
+// ---- drawing --------------------------------------------------------------------------
+
+#[no_mangle]
+pub extern "C" fn taaj_ui_drawing_new(app: *mut c_void, width: u32, height: u32, focusable: c_int) -> *mut c_void {
+    make(app, || {
+        if width > SIDE_MAX || height > SIDE_MAX {
+            return Err(Error::Invalid);
+        }
+        Ok(drawing(width, height, focusable != 0))
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn taaj_ui_drawing_queue_draw(widget: *mut c_void) -> c_int {
+    code(on_kind(widget, |kind| match kind {
+        Kind::Drawing(data) => {
+            data.wanted = true;
+            Ok(())
+        }
+        _ => Err(Error::Kind),
+    }))
+}
+
+/// `f` on the canvas's surface.
+fn on_canvas<R>(canvas: *mut c_void, f: impl FnOnce(&mut Surface, &mut u32, &Look, &mut Option<Glyphs>) -> R) -> Result<R, Error> {
+    let handle = handle(canvas)?;
+    with(|state| state.with_canvas(handle, f))
+}
+
+#[no_mangle]
+pub extern "C" fn taaj_ui_canvas_set_color(canvas: *mut c_void, rgb: u32) -> c_int {
+    code(on_canvas(canvas, |_, colour, look, _| {
+        *colour = look.format.pixel((rgb >> 16) as u8, (rgb >> 8) as u8, rgb as u8);
+    }))
+}
+
+#[no_mangle]
+pub extern "C" fn taaj_ui_canvas_set_theme_color(canvas: *mut c_void, which: c_int) -> c_int {
+    code(on_canvas(canvas, |_, colour, look, _| match theme_colour(&look.theme, which) {
+        Some(pixel) => {
+            *colour = pixel;
+            Ok(())
+        }
+        None => Err(Error::Invalid),
+    })
+    .and_then(|r| r))
+}
+
+#[no_mangle]
+pub extern "C" fn taaj_ui_canvas_fill_rect(canvas: *mut c_void, x: i32, y: i32, width: u32, height: u32) -> c_int {
+    code(on_canvas(canvas, |surface, colour, _, _| surface.fill(Rect::new(x, y, width.min(SIDE_MAX * 2), height.min(SIDE_MAX * 2)), *colour)))
+}
+
+#[no_mangle]
+pub extern "C" fn taaj_ui_canvas_stroke_rect(canvas: *mut c_void, x: i32, y: i32, width: u32, height: u32, line_width: u32) -> c_int {
+    if line_width == 0 || line_width > 64 {
+        return Error::Invalid.code();
+    }
+    code(on_canvas(canvas, |surface, colour, _, _| {
+        let (w, h) = (width.min(SIDE_MAX * 2), height.min(SIDE_MAX * 2));
+        let t = line_width.min(w).min(h);
+        let right = x.saturating_add(w as i32).saturating_sub(t as i32);
+        let bottom = y.saturating_add(h as i32).saturating_sub(t as i32);
+        surface.fill(Rect::new(x, y, w, t), *colour);
+        surface.fill(Rect::new(x, bottom, w, t), *colour);
+        surface.fill(Rect::new(x, y, t, h), *colour);
+        surface.fill(Rect::new(right, y, t, h), *colour);
+    }))
+}
+
+#[no_mangle]
+pub extern "C" fn taaj_ui_canvas_line(canvas: *mut c_void, x0: i32, y0: i32, x1: i32, y1: i32) -> c_int {
+    code(on_canvas(canvas, |surface, colour, _, _| line(surface, *colour, x0, y0, x1, y1)))
+}
+
+/// # Safety
+/// `text` is NULL or a string ended by 0.
+#[no_mangle]
+pub unsafe extern "C" fn taaj_ui_canvas_text(canvas: *mut c_void, x: i32, y: i32, text: *const c_char) -> c_int {
+    // Safety: as the caller promises.
+    let text = match unsafe { string(text, TEXT_MAX) } {
+        Ok(text) => text,
+        Err(error) => return error.code(),
+    };
+    number(on_canvas(canvas, |surface, colour, look, glyphs| {
+        let cells = (surface.width() / CELL_WIDTH + 1) as usize;
+        text_line(surface, x, y, &text, cells, *colour, glyphs, &look.format) as i32
+    }))
+}
+
+/// # Safety
+/// `rgba` is NULL or `height` rows of `stride` readable bytes (the last
+/// row `width * 4`).
+#[no_mangle]
+pub unsafe extern "C" fn taaj_ui_canvas_image(canvas: *mut c_void, x: i32, y: i32, width: u32, height: u32, rgba: *const u8, stride: usize) -> c_int {
+    if rgba.is_null() || width == 0 || height == 0 || width > IMAGE_SIDE_MAX || height > IMAGE_SIDE_MAX {
+        return Error::Invalid.code();
+    }
+    let row = width as usize * 4;
+    if stride < row {
+        return Error::Invalid.code();
+    }
+    let Some(length) = (height as usize - 1).checked_mul(stride).and_then(|n| n.checked_add(row)) else { return Error::Invalid.code() };
+    // Safety: the caller promises `length` readable bytes.
+    let pixels = unsafe { core::slice::from_raw_parts(rgba, length) };
+    code(on_canvas(canvas, |surface, _, look, _| image(surface, &look.format, x, y, width, height, pixels, stride)))
+}
+
+/// # Safety
+/// `text` is NULL or a string ended by 0; `width`, `height` NULL or
+/// places to write.
+#[no_mangle]
+pub unsafe extern "C" fn taaj_ui_text_size(text: *const c_char, width: *mut u32, height: *mut u32) -> c_int {
+    // Safety: as the caller promises.
+    let text = match unsafe { string(text, TEXT_MAX) } {
+        Ok(text) => text,
+        Err(error) => return error.code(),
+    };
+    let (w, h) = text_size(&text);
+    // Safety: as the caller promises.
+    unsafe {
+        if !width.is_null() {
+            *width = w;
+        }
+        if !height.is_null() {
+            *height = h;
+        }
+    }
+    0
+}

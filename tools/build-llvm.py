@@ -139,7 +139,11 @@ SCAN = ["lib", "utils/TableGen", "../clang/lib", "../lld/Common", "../lld/ELF", 
 SCAN_TABLEGEN = ["include", "../clang/include", "../lldb/tools/driver", "tools/llvm-objcopy", "tools/llvm-nm"]
 
 # The targets built, and the parts of each that "AllTargets..." means.
-TARGETS = ["X86", "AArch64"]
+# LLVM_TARGETS in the environment (CMake's LLVM_TARGETS_TO_BUILD, ";"
+# between them) chooses them: the Makefile passes LLVM_PORT_TARGETS, the
+# same list as the host's LLVM in use (K166: X86 and AArch64, or every
+# Tier 1-3 CPU with host-tools' llvm-23.1.5-all).
+TARGETS = [t for t in os.environ.get("LLVM_TARGETS", "X86;AArch64").split(";") if t]
 # What CMake's variables hold here, for the lists that use them (a
 # tool's LLVM_LINK_COMPONENTS starts with ${LLVM_TARGETS_TO_BUILD}).
 CMAKE_VARIABLES = {"LLVM_TARGETS_TO_BUILD": TARGETS}
@@ -907,7 +911,7 @@ def main():
     config = os.path.join(LLVM, "include", "llvm", "Config")
     for name in ("config.h", "llvm-config.h", "abi-breaking.h", "Targets.h"):
         configure(os.path.join(config, name + ".cmake"), os.path.join(gen, "include/llvm/Config", name), values)
-    targets = ["X86", "AArch64"]
+    targets = TARGETS
     for kind, macro, enum in (("Targets", "TARGET", "TARGETS"), ("AsmPrinters", "ASM_PRINTER", "ASM_PRINTERS"),
                               ("AsmParsers", "ASM_PARSER", "ASM_PARSERS"),
                               ("Disassemblers", "DISASSEMBLER", "DISASSEMBLERS"),

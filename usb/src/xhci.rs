@@ -175,6 +175,9 @@ pub mod code {
     /// interval had passed when the controller came to it - not sent.
     pub const RING_UNDERRUN: u8 = 14;
     pub const MISSED_SERVICE: u8 = 23;
+    /// Isochronous IN (usb-mic-1): a packet came with no TRB queued for
+    /// it - lost.
+    pub const RING_OVERRUN: u8 = 15;
 }
 
 /// Endpoint types, for an endpoint context.
@@ -280,6 +283,15 @@ pub const FEEDBACK_RING_TRBS: usize = 16;
 pub const FEEDBACK_BUFFER: usize = layout::ENDPOINT_BUFFER;
 /// The bytes a feedback value is at most (16.16 in four).
 pub const FEEDBACK_BYTES: usize = 4;
+/// A microphone's isochronous IN endpoint (usb-mic-1): a ring of 48
+/// TRBs in the endpoint page's room after the feedback ring (0x500 to
+/// the feedback buffer at 0x800), in the slot's third place - so a
+/// headset's speaker (first place), its feedback (second) and its
+/// microphone (third) each have their own. Its packets go into the
+/// sound buffer, not here.
+pub const MIC_RING: usize = FEEDBACK_RING + 16 * FEEDBACK_RING_TRBS;
+pub const MIC_RING_TRBS: usize = (layout::ENDPOINT_BUFFER - MIC_RING) / 16;
+const _: () = assert!(MIC_RING == 0x500 && MIC_RING_TRBS == 48);
 /// How long a command or a transfer may take: 1 s. A reset, 1 s too.
 pub const WAIT: u64 = 100;
 /// How long a bulk transfer may take: 10 s. A stick may stop to tidy
@@ -1520,6 +1532,61 @@ impl<B: Bus> Controller<B> {
     /// of it (at most FEEDBACK_BYTES).
     pub fn feedback(&self, slot: u8, length: usize) -> &[u8] {
         self.dma.bytes(layout::device(slot) + 3 * layout::PAGE + FEEDBACK_BUFFER, length.min(FEEDBACK_BYTES))
+    }
+
+    /// Sets up a microphone's isochronous IN endpoint (usb-mic-1) - its
+    /// address, largest packet and bInterval - with one Configure
+    /// Endpoint command that adds it alone: a headset's speaker,
+    /// configured before (`configure_isoch`), goes on as it was. It takes
+    /// the slot's third place, its ring `MIC_RING_TRBS` long at
+    /// `MIC_RING`. Returns its DCI.
+    pub fn configure_isoch_in(&mut self, slot: u8, address: u8, packet: u16, b_interval: u8) -> Result<u8, &'static str> {
+        let Some(mut s) = self.slot(slot).copied() else { return Err("no such slot") };
+        if address & 0x80 == 0 || address & 0x0F == 0 {
+            return Err("not an IN endpoint, or endpoint 0");
+        }
+        let dci = 2 * (address & 0x0F) + 1;
+        if s.endpoints[..2].iter().flatten().any(|(d, _)| *d == dci) {
+            return Err("an endpoint configured already");
+        }
+        let ring = Ring::new(layout::device(slot) + 3 * layout::PAGE + MIC_RING, MIC_RING_TRBS);
+        s.endpoints[2] = Some((dci, ring));
+        s.last_dci = s.last_dci.max(dci);
+        self.slots[usize::from(slot) - 1] = Some(s);
+        self.input_slot_and_ep0(slot, 0b1 | 1 << dci);
+        let ctx = self.input(slot, 1 + usize::from(dci));
+        let packet = u32::from(packet & 0x7FF);
+        self.dma.write32(ctx, u32::from(isoch_interval(s.speed, b_interval)) << 16);
+        // No retries (CErr 0, as every isochronous endpoint), the type,
+        // the packet size.
+        self.dma.write32(ctx + 4, ep::ISOCH_IN << 3 | packet << 16);
+        let dequeue = ring.dequeue_for_controller(&self.dma);
+        self.dma.write64(ctx + 8, dequeue);
+        self.dma.write32(ctx + 16, packet | packet << 16);
+        let input = self.dma.physical(self.input(slot, 0));
+        self.command(input, trb::CONFIGURE_ENDPOINT << 10 | u32::from(slot) << 24)
+            .map_err(|_| "the controller would not configure the endpoint")?;
+        Ok(dci)
+    }
+
+    /// Asks a microphone's endpoint `dci` (an IN one) for one packet of
+    /// at most `length` bytes, into the physical address `at` (memory
+    /// the caller chose: its place in the sound buffer, within a page):
+    /// one Isoch TRB, "as soon as possible", with an event whether it is
+    /// short or not - each packet's length is in its own event (the
+    /// bytes not moved), and a microphone's packets differ by a frame.
+    /// Returns the TRB's address, which its event names. The caller
+    /// keeps count: at most `MIC_RING_TRBS - 1` queued at once.
+    pub fn queue_isoch_in(&mut self, slot: u8, dci: u8, at: u64, length: usize) -> Result<u64, Failure> {
+        let Some(mut s) = self.slot(slot).copied() else { return Err(Failure::Code(0)) };
+        if dci & 1 == 0 {
+            return Err(Failure::Code(0));
+        }
+        let Some((_, ring)) = s.endpoints[2].as_mut().filter(|(d, _)| *d == dci) else { return Err(Failure::Code(0)) };
+        let trb = ring.push(&mut self.dma, at, (length & 0x1_FFFF) as u32, trb::ISOCH << 10 | trb::SIA | trb::SHORT_EVENT | trb::DONE_EVENT);
+        self.slots[usize::from(slot) - 1] = Some(s);
+        self.ring_doorbell(slot, dci);
+        Ok(trb)
     }
 
     /// Queues packets on isochronous endpoint `dci`: `lengths[n]` bytes

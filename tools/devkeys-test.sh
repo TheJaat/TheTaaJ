@@ -23,10 +23,17 @@
 #           public key exported, and refused where only an
 #           administrator may write (/packages/developers). ann: trusts
 #           it. bob: devsign --check says signed, with its names; the
-#           program changed, not signed; signed again, signed. ann:
-#           the trust taken away. bob: not signed. poweroff.
+#           program changed, not signed; signed again, signed.
+#           Per-developer name sets (/packages/developers/bob.names):
+#           ann narrows bob's set to tmp - his program is given no
+#           names, devsign says what it asks that the set lacks; ann
+#           widens it to files.look and keyring (keyring is no user
+#           program's without a set) - bob asks keyring too, and is
+#           given both; ann writes a set naming mnt - refused whole,
+#           bob's program given no names. ann: the set and the trust
+#           taken away. bob: not signed. poweroff.
 #   host    ~/bin/signed is bob's list, with the names, and its
-#           signature block; the trust file is gone.
+#           signature block; the trust file and the set are gone.
 
 set -u
 IMAGE=$1
@@ -68,7 +75,7 @@ $(keys 'poweroff') ret"
 has "$LOG.first" '^useradd: ann is user 1000, an administrator, home /home/ann$' "ann was not made the first user"
 has "$LOG.first" '^useradd: bob is user 1001, home /home/bob$' "bob was not made a user"
 
-boot "$LOG.second" 900 "$(login bob $BOB) \
+boot "$LOG.second" 1500 "$(login bob $BOB) \
 $(line 'keyring make sign-hybrid developer') $(line "mkdir $BIN") $(line "cp /bin/cat $BIN/mycat") \
 $(line "echo uses files from files.look > $BIN/mycat.manifest") $(line 'echo hello-from-bob > /home/bob/note') \
 $(line 'echo mark untrusted') $(line 'devsign --check') $(line "$BIN/mycat /home/bob/note") $(line 'devsign') \
@@ -82,7 +89,15 @@ $(line 'ls /packages/developers') $(line 'echo mark ann-runs-it') $(line "$BIN/m
 $(login bob $BOB) $(line 'echo mark trusted') $(line 'devsign --check') $(line "$BIN/mycat /home/bob/note") \
 $(line "echo changed >> $BIN/mycat") $(line 'echo mark changed') $(line 'devsign --check') $(line "$BIN/mycat /home/bob/note") \
 $(line 'devsign') $(line 'echo mark signed-again') $(line 'devsign --check') $(keys 'exit') ret \
-$(login ann $ANN) $(line 'rm /packages/developers/bob.pub') $(keys 'exit') ret \
+$(login ann $ANN) $(line 'echo tmp > /home/ann/narrow') $(line 'cp /home/ann/narrow /packages/developers/bob.names') $(keys 'exit') ret \
+$(login bob $BOB) $(line 'echo mark narrowed') $(line 'devsign --check') $(line "$BIN/mycat /home/bob/note") $(line 'devsign') $(keys 'exit') ret \
+$(login ann $ANN) $(line 'echo files.look > /home/ann/wide') $(line 'echo keyring >> /home/ann/wide') \
+$(line 'rm /packages/developers/bob.names') $(line 'cp /home/ann/wide /packages/developers/bob.names') $(keys 'exit') ret \
+$(login bob $BOB) $(line "echo uses keyring >> $BIN/mycat.manifest") $(line 'echo mark widened') $(line 'devsign') $(line 'devsign --check') \
+$(line "$BIN/mycat /home/bob/note") $(keys 'exit') ret \
+$(login ann $ANN) $(line 'echo mnt > /home/ann/bad') $(line 'rm /packages/developers/bob.names') $(line 'cp /home/ann/bad /packages/developers/bob.names') $(keys 'exit') ret \
+$(login bob $BOB) $(line 'echo mark bad-set') $(line 'devsign --check') $(line "$BIN/mycat /home/bob/note") $(keys 'exit') ret \
+$(login ann $ANN) $(line 'rm /packages/developers/bob.names') $(line 'rm /packages/developers/bob.pub') $(keys 'exit') ret \
 $(login bob $BOB) $(line 'echo mark trust-taken-away') $(line 'devsign --check') $(keys 'exit') ret \
 $(login ann $ANN) $(keys 'poweroff') ret"
 L="$LOG.second"
@@ -123,14 +138,35 @@ step signed-again | grep -aq '^devsign: mycat: signed - given files from files.l
     || fail "$L: the changed program, signed again, was not signed"
 step trust-taken-away | grep -aq '^devsign: mycat: not signed (no developer key is trusted for bob)$' \
     || fail "$L: bob's program was still signed after ann took the trust away"
+# Per-developer name sets.
+step narrowed | grep -aq '^devsign: mycat: signed - given no names$' \
+    || fail "$L: bob's program kept files.look with his set narrowed to tmp"
+step narrowed | grep -aq "^\[signed\] mycat: not given files.look - not in the names an administrator lets bob's programs have$" \
+    || fail "$L: the shell did not say what it cut from bob's program"
+step narrowed | grep -aq '^hello-from-bob$' && fail "$L: bob's program read his file with his set narrowed to tmp"
+step narrowed | grep -aq "^devsign: mycat: asks for files.look, not in the names bob's programs may have (/packages/developers/bob.names): not given until it is$" \
+    || fail "$L: devsign did not say what bob's set lacks"
+step widened | grep -aq '^devsign: mycat: signed - given files from files.look, keyring$' \
+    || fail "$L: bob's program was not given keyring with his set widened to it"
+step widened | grep -aq 'asks for' && fail "$L: devsign said bob's widened set lacks a name"
+step widened | grep -aq '^hello-from-bob$' || fail "$L: bob's program did not read his file with files.look in his set"
+step widened | grep -aq 'is not signed' && fail "$L: the shell refused bob's program with his set widened"
+step bad-set | grep -aq '^devsign: mycat: not signed (/packages/developers/bob.names: "mnt" is no name a user.s program may be given)$' \
+    || fail "$L: a set naming mnt was not refused"
+step bad-set | grep -aq 'is not signed (/packages/developers/bob.names: "mnt" is no name' \
+    || fail "$L: the shell gave names with a set naming mnt"
+step bad-set | grep -aq '^hello-from-bob$' && fail "$L: bob's program read his file under a set naming mnt"
 hasnt "$L" 'sesame' "a password is in the log"
 
 # On the host: bob's list as it is on the disk.
 "$TFSTOOL" get "$DISK" home/bob/bin/signed > "$LOG.signed" 2> "$LOG.host" || fail "no /home/bob/bin/signed on the disk (log: $LOG.host)"
 head -c 28 "$LOG.signed" | grep -aq '^TheTaaJ user programs 1 bob$' || fail "the list is not bob's ($LOG.signed)"
-grep -aEq '^program mycat [0-9]+ [0-9a-f]{64} files=files\.look$' "$LOG.signed" || fail "the list does not name mycat with its names ($LOG.signed)"
 grep -aq '^program bad ' "$LOG.signed" && fail "the list names the program that asked for mnt"
 if "$TFSTOOL" get "$DISK" packages/developers/bob.pub > /dev/null 2>&1; then
     fail "the trust file is still on the disk after ann removed it"
 fi
-echo "devkeys: a user's program signed with their own ring's key once an administrator trusted it, with its names; refused untrusted, changed, asking mnt and after the trust was taken away; a user could not trust their own key"
+if "$TFSTOOL" get "$DISK" packages/developers/bob.names > /dev/null 2>&1; then
+    fail "bob's set is still on the disk after ann removed it"
+fi
+grep -aEq '^program mycat [0-9]+ [0-9a-f]{64} files=files\.look,keyring$' "$LOG.signed" || fail "the list does not name mycat with keyring ($LOG.signed)"
+echo "devkeys: a user's program signed with their own ring's key once an administrator trusted it, with its names, cut to the administrator's set for that user (narrowed, widened, a bad set refused); refused untrusted, changed, asking mnt and after the trust was taken away; a user could not trust their own key"

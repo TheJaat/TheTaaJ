@@ -81,10 +81,10 @@ fn round_trip(bonds: &[Stored]) -> Vec<u8> {
 
 #[test]
 fn round_trips_of_none_one_and_eight() {
-    assert_eq!(round_trip(&[]), [b'T', b'B', b'B', 2, 0, 0, 0, 0]);
+    assert_eq!(round_trip(&[]), [b'T', b'B', b'B', 3, 0, 0, 0, 0]);
     round_trip(&[stored(1, Method::JustWorks, false, None)]);
     round_trip(&eight());
-    assert_eq!(ENCODED_MAX, 648);
+    assert_eq!(ENCODED_MAX, 680);
     assert_eq!(round_trip(&eight()).len(), HEADER + BONDS * ENTRY);
     // Every method, with and without each flag, one at a time.
     for method in METHODS {
@@ -134,6 +134,12 @@ fn every_truncation_and_bit_flip_decodes_to_none_or_itself() {
                 assert_eq!(bonds.len(), count);
                 let mut again = [0u8; ENCODED_MAX];
                 let n = enc(&bonds, &mut again).unwrap();
+                // The version's bit 0: 3 made 2, a version 2 table of
+                // the same LE bonds (it has no classic ones), written
+                // back as version 3.
+                if bit == 3 * 8 {
+                    flipped[3] = MAGIC[3];
+                }
                 assert_eq!(again[..n], flipped[..], "bit {bit}");
             }
         }
@@ -152,7 +158,7 @@ fn what_decode_refuses() {
         assert!(table.iter().all(Option::is_none), "{what}");
     };
     let mut b = good.clone();
-    b[3] = 3;
+    b[3] = 4;
     refused(&b, &mut table, "an unknown version");
     let mut b = good.clone();
     b[0] = b'X';
@@ -297,10 +303,11 @@ fn a_bond_for_one_link_is_a_callers_mistake_in_debug_builds() {
     enc(&[once], &mut [0u8; ENCODED_MAX]);
 }
 
-// bt-keyring-1: version 2, with classic bonds.
+// bt-keyring-1: classic bonds (version 2); k219-reconnect-1: their
+// class of device (version 3).
 
 fn classic_bond(n: u8, authenticated: bool) -> classic::Bond {
-    classic::Bond { peer: crate::Address([n, 0x51, 0x52, 0x53, 0x54, 0x55]), key: Secret([0x30 | n; 16]), authenticated }
+    classic::Bond { peer: crate::Address([n, 0x51, 0x52, 0x53, 0x54, 0x55]), key: Secret([0x30 | n; 16]), authenticated, class: 0x24_0400 | u32::from(n) }
 }
 
 fn classic_eight() -> Vec<classic::Bond> {
@@ -333,13 +340,89 @@ fn classic_bonds_round_trip_beside_le_ones() {
 fn a_classic_entry_is_laid_out_as_documented() {
     let le = stored(1, Method::JustWorks, false, None);
     let blob = both_round_trip(&[le], &[classic_bond(4, true), classic_bond(5, false)]);
-    assert_eq!(blob[..8], [b'T', b'B', b'B', 2, 1, 2, 0, 0]);
+    assert_eq!(blob[..8], [b'T', b'B', b'B', 3, 1, 2, 0, 0]);
     let e = &blob[HEADER + ENTRY..];
+    assert_eq!(e.len(), 2 * 28);
     assert_eq!(e[0..6], [4, 0x51, 0x52, 0x53, 0x54, 0x55]);
     assert_eq!((e[6], e[7]), (1, 0));
     assert_eq!(e[8..24], [0x34; 16]);
+    // The class of device, 0x240404, little endian; then a zero.
+    assert_eq!(e[24..28], [0x04, 0x04, 0x24, 0]);
     assert_eq!((e[CLASSIC_ENTRY + 6], e[CLASSIC_ENTRY + 7]), (0, 0));
-    assert_eq!(e[CLASSIC_ENTRY + 8..], [0x35; 16]);
+    assert_eq!(e[CLASSIC_ENTRY + 8..CLASSIC_ENTRY + 24], [0x35; 16]);
+    assert_eq!(e[CLASSIC_ENTRY + 24..], [0x05, 0x04, 0x24, 0]);
+    // A class not known is written as zeros.
+    let unknown = classic::Bond { class: 0, ..classic_bond(6, true) };
+    let blob = both_round_trip(&[], &[unknown]);
+    assert_eq!(blob[HEADER + 24..], [0, 0, 0, 0]);
+}
+
+/// A version 2 table (bt-keyring-1's, every btd's before
+/// k219-reconnect-1), built byte by byte as that format's documentation
+/// says: `le` LE entries, then 24-byte classic entries with no class.
+fn version_2(le: &[Stored], classic: &[classic::Bond]) -> Vec<u8> {
+    let mut blob = vec![b'T', b'B', b'B', 2, le.len() as u8, classic.len() as u8, 0, 0];
+    let v3 = both_round_trip(le, &[]);
+    blob.extend_from_slice(&v3[HEADER..]);
+    for bond in classic {
+        blob.extend_from_slice(&bond.peer.0);
+        blob.push(u8::from(bond.authenticated));
+        blob.push(0);
+        blob.extend_from_slice(&bond.key.0);
+    }
+    assert_eq!(blob.len(), HEADER + le.len() * ENTRY + classic.len() * CLASSIC_ENTRY_V2);
+    blob
+}
+
+#[test]
+fn a_version_2_table_is_read_its_classes_not_known() {
+    let le = &eight()[..2];
+    let classic = [classic_bond(4, true), classic_bond(5, false)];
+    let old = version_2(le, &classic);
+    let mut table = [None; BONDS];
+    let mut classic_table = [None; classic::BONDS];
+    assert_eq!(decode(&old, &mut table, &mut classic_table), Ok((2, 2)));
+    assert_eq!(table.iter().flatten().copied().collect::<Vec<_>>(), le);
+    // The same bonds, every class 0: not known (btd: as before, a
+    // keyboard unless a search says audio).
+    let unknown: Vec<classic::Bond> = classic.iter().map(|b| classic::Bond { class: 0, ..*b }).collect();
+    assert_eq!(classic_table.iter().flatten().copied().collect::<Vec<_>>(), unknown);
+    // Written back as version 3, which reads back the same.
+    let mut again = [0u8; ENCODED_MAX];
+    let n = encode(le, &unknown, &mut again).unwrap();
+    assert_eq!(again[..4], MAGIC);
+    assert_eq!(n, HEADER + 2 * ENTRY + 2 * CLASSIC_ENTRY);
+    assert_eq!(again[..n], both_round_trip(le, &unknown)[..]);
+    // Empty and LE-only version 2 tables too.
+    assert_eq!(decode(&version_2(&[], &[]), &mut table, &mut classic_table), Ok((0, 0)));
+    assert_eq!(decode(&version_2(&eight(), &[]), &mut table, &mut classic_table), Ok((BONDS, 0)));
+    assert_eq!(decode(&version_2(&[], &classic_eight()), &mut table, &mut classic_table), Ok((0, 8)));
+    assert!(classic_table.iter().flatten().all(|b| b.class == 0));
+}
+
+#[test]
+fn each_version_is_read_with_its_own_entries_only() {
+    let mut table = [None; BONDS];
+    let mut classic_table = [None; classic::BONDS];
+    let classic = [classic_bond(4, true), classic_bond(5, false)];
+    // Version 2's magic on version 3's entries, and the other way.
+    let mut b = both_round_trip(&[], &classic);
+    b[3] = 2;
+    assert_eq!(decode(&b, &mut table, &mut classic_table), Err(Refused::Damaged), "version 2 with 28-byte entries");
+    let mut b = version_2(&[], &classic);
+    b[3] = 3;
+    assert_eq!(decode(&b, &mut table, &mut classic_table), Err(Refused::Damaged), "version 3 with 24-byte entries");
+    // Version 2 as strict as before: its padding and flags.
+    for (offset, value) in [(6, 2), (7, 1)] {
+        let mut b = version_2(&[], &classic);
+        b[HEADER + CLASSIC_ENTRY_V2 + offset] = value;
+        assert_eq!(decode(&b, &mut table, &mut classic_table), Err(Refused::Damaged), "byte {offset}");
+        assert!(classic_table.iter().all(Option::is_none));
+    }
+    // Version 3's class: its top byte must be zero.
+    let mut b = both_round_trip(&[], &classic);
+    b[HEADER + 27] = 1;
+    assert_eq!(decode(&b, &mut table, &mut classic_table), Err(Refused::Damaged), "a class past 24 bits");
 }
 
 #[test]
@@ -404,7 +487,7 @@ fn another_version_is_told_apart_from_damage() {
     let good = both_round_trip(&eight()[..1], &classic_eight()[..1]);
     let mut table = [None; BONDS];
     let mut classic_table = [None; classic::BONDS];
-    for version in [0u8, 1, 3, 0xFF] {
+    for version in [0u8, 1, 4, 0xFF] {
         let mut b = good.clone();
         b[3] = version;
         assert_eq!(decode(&b, &mut table, &mut classic_table), Err(Refused::Version(version)));
@@ -424,13 +507,14 @@ fn another_version_is_told_apart_from_damage() {
     // Another magic and another version: damage, the version unread.
     let mut b = good.clone();
     b[0] = b'X';
-    b[3] = 3;
+    b[3] = 4;
     assert_eq!(decode(&b, &mut table, &mut classic_table), Err(Refused::Damaged));
     for short in [&b""[..], b"T", b"TB", b"TBB"] {
         assert_eq!(decode(short, &mut table, &mut classic_table), Err(Refused::Damaged));
     }
     assert_eq!(decode(b"TBB\x05", &mut table, &mut classic_table), Err(Refused::Version(5)));
     assert_eq!(decode(b"TBB\x02", &mut table, &mut classic_table), Err(Refused::Damaged));
+    assert_eq!(decode(b"TBB\x03", &mut table, &mut classic_table), Err(Refused::Damaged));
     // A table taken before is emptied by a refusal, never left half.
     assert!(decode(&good, &mut table, &mut classic_table).is_ok());
     let mut b = good.clone();

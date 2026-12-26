@@ -196,6 +196,80 @@ fn dependency(object: &Object) -> Result<Dependency, Odd> {
     Ok(Dependency { domain: words[2], coordination: words[3], processors: words[4] })
 }
 
+/// A dependency domain (m7-power-1, K157): the processors whose `_PSD`
+/// (or `_TSD`) name it, as they say it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Domain {
+    pub domain: u64,
+    pub coordination: u64,
+    /// How many processors its `_PSD`s say it has (the first's).
+    pub declared: u64,
+    pub members: Vec<String>,
+}
+
+impl Domain {
+    /// Its CPUs' requests must be one, by software (SW_ALL, SW_ANY),
+    /// for more than one CPU.
+    pub fn software(&self) -> bool {
+        self.coordination != HW_ALL && (self.declared > 1 || self.members.len() > 1)
+    }
+}
+
+/// `_PSD`'s or `_TSD`'s coordination type, said.
+pub fn coordination_name(coordination: u64) -> &'static str {
+    match coordination {
+        SW_ALL => "SW_ALL",
+        SW_ANY => "SW_ANY",
+        HW_ALL => "HW_ALL",
+        _ => "unknown",
+    }
+}
+
+/// The processors grouped by their dependency (`_PSD` or `_TSD`):
+/// each domain once, in the order first named, and what does not agree
+/// - a domain whose processors give different coordination types or
+/// counts, or whose count is not the processors that name it. A domain
+/// in doubt is taken as coordinated by software: one request for all
+/// is never wrong, only less saving (the caller's SHARED).
+pub fn domains(each: &[(String, Dependency)]) -> (Vec<Domain>, Vec<String>) {
+    let mut out: Vec<Domain> = Vec::new();
+    let mut odd = Vec::new();
+    for (path, d) in each {
+        match out.iter_mut().find(|x| x.domain == d.domain) {
+            Some(x) => {
+                if x.coordination != d.coordination || x.declared != d.processors {
+                    odd.push(format!(
+                        "domain {}: {path} says {} of {}, {} said {} of {}",
+                        d.domain,
+                        coordination_name(d.coordination),
+                        d.processors,
+                        x.members[0],
+                        coordination_name(x.coordination),
+                        x.declared
+                    ));
+                    if x.coordination == HW_ALL {
+                        x.coordination = d.coordination;
+                    }
+                }
+                x.members.push(path.clone());
+            }
+            None => out.push(Domain { domain: d.domain, coordination: d.coordination, declared: d.processors, members: alloc::vec![path.clone()] }),
+        }
+    }
+    for x in &out {
+        if x.declared != x.members.len() as u64 {
+            odd.push(format!("domain {}: {} processors by its count, {} name it", x.domain, x.declared, x.members.len()));
+        }
+    }
+    (out, odd)
+}
+
+/// A domain said: "domain 0: SW_ALL, 2 processors (\\_SB_.CPX0 \\_SB_.CPX1)".
+pub fn describe_domain(d: &Domain) -> String {
+    let n = d.members.len();
+    format!("domain {}: {}, {n} processor{} ({})", d.domain, coordination_name(d.coordination), if n == 1 { "" } else { "s" }, d.members.join(" "))
+}
+
 /// Processor `path`'s `_PSD`: None if it has none (each CPU its own).
 pub fn read_psd(aml: &mut Interpreter, path: &str, host: &mut dyn Host) -> Option<Result<Dependency, String>> {
     let name = format!("{path}._PSD");
@@ -674,4 +748,39 @@ mod tests {
         assert_eq!(parse_psd(&tsd(&[5, 0, 1, 7, 2])), Err("_PSD's coordination type is none of SW_ALL, SW_ANY, HW_ALL"));
     }
 
+    /// m7-power-1 (K157): processors grouped by their `_PSD`'s domain,
+    /// what disagrees said, a domain in doubt software's.
+    #[test]
+    fn processors_are_grouped_into_their_domains() {
+        let d = |domain, coordination, processors| Dependency { domain, coordination, processors };
+        let p = |n: usize| alloc::format!("\\_SB_.CPU{n}");
+        // Two hardware domains of two, as a laptop's: none software.
+        let each = [(p(0), d(0, HW_ALL, 2)), (p(1), d(0, HW_ALL, 2)), (p(2), d(1, HW_ALL, 2)), (p(3), d(1, HW_ALL, 2))];
+        let (domains, odd) = super::domains(&each);
+        assert_eq!(domains.len(), 2);
+        assert!(odd.is_empty(), "{odd:?}");
+        assert!(domains.iter().all(|x| !x.software()));
+        assert_eq!(describe_domain(&domains[1]), "domain 1: HW_ALL, 2 processors (\\_SB_.CPU2 \\_SB_.CPU3)");
+        // One software domain of all four (SW_ALL, as many AMD tables).
+        let each: Vec<_> = (0..4).map(|n| (p(n), d(0, SW_ALL, 4))).collect();
+        let (domains, odd) = super::domains(&each);
+        assert_eq!((domains.len(), domains[0].members.len(), domains[0].software()), (1, 4, true));
+        assert!(odd.is_empty());
+        // SW_ANY of one CPU: its own.
+        let (domains, _) = super::domains(&[(p(0), d(3, SW_ANY, 1))]);
+        assert!(!domains[0].software());
+        assert_eq!(describe_domain(&domains[0]), "domain 3: SW_ANY, 1 processor (\\_SB_.CPU0)");
+        // Disagreements: a count that is not its members; types that
+        // differ (taken as software); a later count that differs.
+        let (domains_, odd) = super::domains(&[(p(0), d(0, HW_ALL, 2)), (p(1), d(0, SW_ALL, 2)), (p(2), d(0, HW_ALL, 2))]);
+        assert!(domains_[0].software(), "a domain in doubt is software's");
+        assert_eq!(odd, [
+            "domain 0: \\_SB_.CPU1 says SW_ALL of 2, \\_SB_.CPU0 said HW_ALL of 2",
+            "domain 0: \\_SB_.CPU2 says HW_ALL of 2, \\_SB_.CPU0 said SW_ALL of 2",
+            "domain 0: 2 processors by its count, 3 name it",
+        ]);
+        let (_, odd) = super::domains(&[(p(0), d(5, SW_ANY, 2)), (p(1), d(5, SW_ANY, 3))]);
+        assert_eq!(odd[0], "domain 5: \\_SB_.CPU1 says SW_ANY of 3, \\_SB_.CPU0 said SW_ANY of 2");
+        assert_eq!(coordination_name(7), "unknown");
+    }
 }

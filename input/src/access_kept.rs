@@ -17,8 +17,11 @@
 //! always written together, so they can never be read half-changed.
 //!
 //! **The value:** `off` (none on), or the ones on, in this order, joined
-//! by commas: `sticky`, `slow-MS`, `bounce-MS`, `mousekeys` - for example
-//! `sticky,slow-300`. MS is milliseconds, 10 to 2550: the range the
+//! by commas: `sticky`, `slow-MS`, `bounce-MS`, `mousekeys`,
+//! `mousespeed-N` - for example `sticky,slow-300`. N is mouse keys' speed
+//! (m8-small-1), a level of `mousekeys::SPEEDS` (0 to 4), written only
+//! when it is not the default (2, X's acceleration) - kept with mouse keys
+//! off too, for when it is turned on. MS is milliseconds, 10 to 2550: the range the
 //! shell's `display slowkeys MS` takes, and what one byte of ticks (the
 //! display's message, `abi::display::SLOW_KEYS`) can carry at 100 ticks a
 //! second. Milliseconds, not ticks, so that the file means the same to a
@@ -40,6 +43,13 @@ pub const SETTING: &str = "desktop.access";
 pub const MS_MIN: u16 = 10;
 pub const MS_MAX: u16 = 2550;
 
+/// Mouse keys' highest speed level kept.
+pub const SPEED_MAX: u8 = crate::mousekeys::SPEEDS.len() as u8 - 1;
+
+/// Each speed level in words, for the settings window and the screen
+/// reader.
+pub const SPEED_WORDS: [&str; crate::mousekeys::SPEEDS.len()] = ["slowest", "slow", "normal", "fast", "fastest"];
+
 /// What is kept: which of the four are on, and the two delays.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub struct Kept {
@@ -49,6 +59,9 @@ pub struct Kept {
     /// Bounce keys' delay in milliseconds, None off.
     pub bounce_ms: Option<u16>,
     pub mouse_keys: bool,
+    /// Mouse keys' speed (m8-small-1), a level of `mousekeys::SPEEDS`;
+    /// None the default (`mousekeys::SPEED_DEFAULT`).
+    pub mouse_speed: Option<u8>,
 }
 
 /// Why a kept value was refused.
@@ -60,7 +73,8 @@ pub enum Refused {
     Unknown,
     /// The same one twice, or out of order.
     Order,
-    /// A delay that is not a number of milliseconds from 10 to 2550.
+    /// A delay that is not a number of milliseconds from 10 to 2550, or
+    /// a speed that is not one of the levels (the default never written).
     Delay,
 }
 
@@ -86,6 +100,9 @@ impl Kept {
         if self.mouse_keys {
             add("mousekeys");
         }
+        if let Some(level) = self.mouse_speed.filter(|&level| level != crate::mousekeys::SPEED_DEFAULT) {
+            add(&alloc::format!("mousespeed-{}", level.min(SPEED_MAX)));
+        }
         if out.is_empty() {
             out.push_str("off");
         }
@@ -96,7 +113,18 @@ impl Kept {
     /// (`Access::slow`, `Access::bounce`), at `ticks_per_second`.
     pub fn from_state(sticky: bool, slow_ticks: Option<u64>, bounce_ticks: Option<u64>, mouse_keys: bool, ticks_per_second: u64) -> Kept {
         let ms = |ticks: u64| (ticks.saturating_mul(1000) / ticks_per_second.max(1)).clamp(u64::from(MS_MIN), u64::from(MS_MAX)) as u16;
-        Kept { sticky, slow_ms: slow_ticks.filter(|&t| t > 0).map(ms), bounce_ms: bounce_ticks.filter(|&t| t > 0).map(ms), mouse_keys }
+        Kept { sticky, slow_ms: slow_ticks.filter(|&t| t > 0).map(ms), bounce_ms: bounce_ticks.filter(|&t| t > 0).map(ms), mouse_keys, mouse_speed: None }
+    }
+
+    /// With mouse keys' speed `level` (`MouseKeys::speed`): None for
+    /// the default, as `read` gives it.
+    pub fn with_mouse_speed(self, level: u8) -> Kept {
+        Kept { mouse_speed: (level != crate::mousekeys::SPEED_DEFAULT).then_some(level.min(SPEED_MAX)), ..self }
+    }
+
+    /// Mouse keys' speed as a level to set: the default for None.
+    pub fn mouse_speed_level(&self) -> u8 {
+        self.mouse_speed.unwrap_or(crate::mousekeys::SPEED_DEFAULT)
     }
 
     /// A delay in milliseconds as the display's ticks, at
@@ -130,6 +158,9 @@ impl Kept {
         }
         if self.mouse_keys {
             add(String::from("mouse keys on"));
+        }
+        if let Some(level) = self.mouse_speed.filter(|&level| level != crate::mousekeys::SPEED_DEFAULT) {
+            add(alloc::format!("mouse keys speed {}", SPEED_WORDS[usize::from(level.min(SPEED_MAX))]));
         }
         if out.is_empty() {
             out.push_str("all off");
@@ -180,6 +211,14 @@ pub fn read(value: &str) -> Result<Kept, Refused> {
         } else if item == "mousekeys" {
             kept.mouse_keys = true;
             4
+        } else if let Some(digit) = item.strip_prefix("mousespeed-") {
+            // One digit, a level of SPEEDS; the default is never written,
+            // so is not read either (one value for each state).
+            match digit.as_bytes() {
+                [d @ b'0'..=b'9'] if d - b'0' <= SPEED_MAX && d - b'0' != crate::mousekeys::SPEED_DEFAULT => kept.mouse_speed = Some(d - b'0'),
+                _ => return Err(Refused::Delay),
+            }
+            5
         } else {
             return Err(Refused::Unknown);
         };
@@ -265,17 +304,25 @@ mod tests {
             for mouse_keys in [false, true] {
                 for slow_ms in delays {
                     for bounce_ms in delays {
-                        let kept = Kept { sticky, slow_ms, bounce_ms, mouse_keys };
-                        let value = kept.value();
-                        assert_eq!(read(&value), Ok(kept), "{value}");
-                        assert_eq!(changed(&alloc::format!("{SETTING}={value}")), Some(Ok(kept)));
-                        assert!(value.len() <= abi::settings::VALUE_MAX && !value.chars().any(char::is_control), "settingsd takes {value:?}");
+                        for mouse_speed in [None, Some(0), Some(1), Some(3), Some(SPEED_MAX)] {
+                            let kept = Kept { sticky, slow_ms, bounce_ms, mouse_keys, mouse_speed };
+                            let value = kept.value();
+                            assert_eq!(read(&value), Ok(kept), "{value}");
+                            assert_eq!(changed(&alloc::format!("{SETTING}={value}")), Some(Ok(kept)));
+                            assert!(value.len() <= abi::settings::VALUE_MAX && !value.chars().any(char::is_control), "settingsd takes {value:?}");
+                        }
                     }
                 }
             }
         }
         assert_eq!(Kept::default().value(), "off");
-        assert_eq!(Kept { sticky: true, slow_ms: Some(300), bounce_ms: None, mouse_keys: true }.value(), "sticky,slow-300,mousekeys");
+        assert_eq!(Kept { sticky: true, slow_ms: Some(300), bounce_ms: None, mouse_keys: true, mouse_speed: None }.value(), "sticky,slow-300,mousekeys");
+        assert_eq!(Kept { mouse_keys: true, mouse_speed: Some(4), ..Kept::default() }.value(), "mousekeys,mousespeed-4");
+        assert_eq!(Kept { mouse_speed: Some(0), ..Kept::default() }.value(), "mousespeed-0", "kept with mouse keys off");
+        assert_eq!(Kept { mouse_speed: Some(crate::mousekeys::SPEED_DEFAULT), ..Kept::default() }.value(), "off", "the default not written");
+        assert_eq!(Kept::default().with_mouse_speed(2), Kept::default());
+        assert_eq!(Kept::default().with_mouse_speed(3).mouse_speed_level(), 3);
+        assert_eq!(Kept::default().mouse_speed_level(), crate::mousekeys::SPEED_DEFAULT);
         assert_eq!(read(" sticky,bounce-300 \r\n"), Ok(Kept { sticky: true, bounce_ms: Some(300), ..Kept::default() }), "a hand-edited line");
     }
 
@@ -296,6 +343,14 @@ mod tests {
             ("slow", Refused::Unknown),
             ("slow300", Refused::Unknown),
             ("mousekeys,sticky", Refused::Order),
+            ("mousespeed-3,mousekeys", Refused::Order),
+            ("mousespeed-1,mousespeed-1", Refused::Order),
+            ("mousespeed-2", Refused::Delay),
+            ("mousespeed-5", Refused::Delay),
+            ("mousespeed-", Refused::Delay),
+            ("mousespeed-03", Refused::Delay),
+            ("mousespeed--1", Refused::Delay),
+            ("mousespeed-x", Refused::Delay),
             ("sticky,sticky", Refused::Order),
             ("slow-300,slow-400", Refused::Order),
             ("bounce-300,slow-300", Refused::Order),
@@ -335,7 +390,7 @@ mod tests {
     fn delays_go_between_ticks_and_milliseconds() {
         // The display's defaults: 30 ticks is 300 ms, and back.
         let kept = Kept::from_state(true, Some(crate::access::SLOW_DEFAULT), Some(crate::access::BOUNCE_DEFAULT), false, TPS);
-        assert_eq!(kept, Kept { sticky: true, slow_ms: Some(300), bounce_ms: Some(300), mouse_keys: false });
+        assert_eq!(kept, Kept { sticky: true, slow_ms: Some(300), bounce_ms: Some(300), mouse_keys: false, mouse_speed: None });
         assert_eq!(Kept::ticks(kept.slow_ms, TPS), 30);
         // Off is None either way; 0 ticks is off too.
         assert_eq!(Kept::from_state(false, None, Some(0), true, TPS), Kept { mouse_keys: true, ..Kept::default() });
@@ -387,6 +442,7 @@ mod tests {
     #[test]
     fn said_in_words() {
         assert_eq!(Kept::default().describe(), "all off");
-        assert_eq!(Kept { sticky: true, slow_ms: Some(300), bounce_ms: Some(500), mouse_keys: true }.describe(), "sticky keys on, slow keys 300 ms, bounce keys 500 ms, mouse keys on");
+        assert_eq!(Kept { sticky: true, slow_ms: Some(300), bounce_ms: Some(500), mouse_keys: true, mouse_speed: None }.describe(), "sticky keys on, slow keys 300 ms, bounce keys 500 ms, mouse keys on");
+        assert_eq!(Kept { mouse_speed: Some(4), ..Kept::default() }.describe(), "mouse keys speed fastest");
     }
 }

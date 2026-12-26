@@ -18,12 +18,12 @@
 
 An update's kernel goes up in this order (`kernels try [--sealed] FILE`):
 
-1. FILE checked (an x86_64 ELF64), copied to the slot that is not good (as before: `new.elf`, renamed), its `.sig` with it; the partition flushed.
+1. FILE checked (an x86_64 ELF64), copied to the slot that is not good (as before: `new.elf`, renamed), its `.sig` with it; on the disk when the efi service answers (since the merge with stack-night-1, j67-taajfs-1; before, a flush of this program's own mount).
 2. **Measured from the partition:** the partition mounted again and the slot's file read back and hashed, a MiB at a time. These are the bytes the loader hashes into PCR 9. If they are not FILE's (SHA-256 compared), it is refused.
 3. **Sealed for that measurement:** keyd's TpmNext. keyd's answer now carries the PCR 9 it sealed to; `kernels` computes the loader's PCR 9 itself (`tpm2::loader_pcr9`: SHA-256(zeros, SHA-256(file))) and compares (`tpm2::sealed_for_kernel`). A copy sealed to another value is refused always: the first start would ask for the passphrase, and the copy names a kernel that is not the one in place. A copy that could not be sealed (locked ring, no TPM answering) is said, and with `--sealed` refused: an unattended update must not reboot into a start that waits for a passphrase.
-4. **Only then the switch:** `\kernel\tried` (the slot, "b\n") and `boot.state` (`try=b left=1`), flushed.
+4. **Only then the switch:** `\kernel\tried` (the slot, "b\n") and `boot.state` (`try=b left=1`), each on the disk when the efi service answers.
 
-A refusal flushes what was written and leaves `boot.state` trying nothing: the good kernel boots.
+A refusal leaves `boot.state` trying nothing: the good kernel boots.
 
 **`kernels back [--sealed]`**: the other slot's kernel, the one before, put up to be tried once again by steps 2-4 (measured, sealed for, checked). The A/B fallback still applies: if it does not come up, the good one comes back. For an update's kernel that came up, was marked good, and is found wanting later.
 
@@ -35,7 +35,7 @@ A refusal flushes what was written and leaves `boot.state` trying nothing: the g
 
 **keyd acts on nothing the partition says without a check** (review; "nothing on the partition is trusted" said more than holds: which kernel boots is still the partition's, and with Secure Boot off anyone with the disk decides it - what they cannot do is get a copy sealed for their kernel, or make another loader unseal one). Before any of that, `kernels good SLOT` measures SLOT's file and asks keyd, KernelUp: keyd checks PCR 9 against SHA-256(zeros, that measurement) (`tpm2::running_kernel`), and refuses - FORGED - if the slot named is not the kernel running; then nothing changes at all. If it is, keyd records the slot's kernel (`/var/keys/kernels`, sealed under the master key, bound to the TPM's epoch and the volume) and does nothing else (second review). `kernels` then writes and flushes boot.state and `unrun`, and only then asks KernelSettle (43): keyd checks the slot again and, unless the first copy unsealed at this start and no next start's copy is kept, seals the first copy anew for this start and moves the TPM's epoch on - the kernel before's copies and a failed try's no longer unseal, wherever a copy of their file was kept - then removes the next start's file. KernelSettle never seals a copy for any kernel but the one running. A locked ring: the record and the settle wait for the unlock, KernelSettle answers LOCKED (`tried` of a failed try kept until then). init takes the command line's last word as the slot (`boot_state::loader_slot`): both loaders append their own `slot=` last. `kernels back` is KernelBack: TpmNext for the kernel before, only if keyd recorded those very bytes for that slot when it came up; and `\kernel\unrun`, written before `kernels try` replaces a slot's file and removed when that slot comes up, makes `back` refuse a kernel that never ran.
 
-`kernels` gets keyring.kernels in the namespace init gives it (init.rs: `["boot.disk", "keyring.kernels"]`); the shell's `kernels` already had it.
+`kernels` gets keyring.kernels in the namespace init gives it (init.rs: `["efi", "keyring.kernels"]` since the merge with stack-night-1, `["boot.disk", "keyring.kernels"]` before); the shell's `kernels` already had it.
 
 **keyring.kernels** (protocol 11, unreleased, so the same version; `idl/keyring.idl`, `make idl`): TpmNext (39) answers "next" + the 32-byte PCR 9 sealed to, or "same"; KernelUp (40), KernelBack (41), TpmForgetNext (42) and KernelSettle (43) are new; status 14 NOT_YET is answered while keyd's start is still trying the TPM's copy (the probe), by every request that acts on the copies, and `kernels` asks again for up to 40 seconds. Settling (`keyring::settle`) is sealing the first copy anew and moving the epoch on, then removing the next start's file - only with the ring unlocked; locked, it is owed until the unlock (and the next start's file removed at once only if the first copy unsealed at this start).
 
@@ -78,7 +78,7 @@ And `kernels good`'s order: KernelUp (check, record) - boot.state and `unrun` wr
 
 | Question | Chosen | Not chosen, and why |
 |---|---|---|
-| What is measured | The slot's file read back from the partition, after a flush and a fresh mount | The bytes in `kernels`' memory (j102-reseal-1): a write that went wrong would be sealed for and put up |
+| What is measured | The slot's file read back from the partition (before the merge with stack-night-1: after a flush and a fresh mount; since: through the efi service, the partition's one writer) | The bytes in `kernels`' memory (j102-reseal-1): a write that went wrong would be sealed for and put up |
 | Who predicts PCR 9 | Both: keyd from its PCRs (as before), `kernels` from the partition's bytes; they must agree | Only keyd: nothing checked a wrong prediction - the update's first start would ask for the passphrase, found only after the reboot |
 | When the switch is | After the seal and the check | Before (j102-reseal-1): a failed or wrong seal still left the try in place |
 | A seal that failed | Said; refused with `--sealed` | Refused always: a machine whose ring is locked at update time could never update its kernel without unlocking first; a person at the console can type the passphrase once |
@@ -294,6 +294,16 @@ Found while testing, in the test only (tpm-update-test.sh):
    - Also: if something else moves the counter during the first move, keyd refuses ("something else moved it") instead of sealing for an epoch the counter may already have passed.
 2. **The comments and text saying this needed "the file to stop telling again"** are replaced by the invariant.
 
+## Merged with stack-night-1
+
+`origin/stack-night-1` (f9d277407) merged into this branch, in TheTaaJ, TheKernel (its kernel pointer) and the bootloader (its pointer). Every conflict was decided, not taken from one side:
+
+- **The keyring protocol is version 13.** stack-night-1's version 11 is j102-reseal-1 alone (keyring.kernels, TpmNext) and its version 12 is k218-wifi-1 (keyring.wifi). This branch's KernelUp (40), KernelBack (41), TpmForgetNext (42), KernelSettle (43) and status 14 NOT_YET become version 13, on top of 12. So does what changed under 11 here: copies sealed to PCR 4 and the counter, none to an unmeasured PCR 9, and TpmNext's answer carrying the PCR 9 sealed to. `idl/abi.lock` gets version 13's layouts; version 11's are stack-night-1's again.
+- **`kernels` goes through the efi service** (stack-night-1's j67-taajfs-1: `Esp(Files)`, `uses efi`). This branch's measuring, `tried`/`unrun` files and `put_up` are ported onto it: the slot's file is measured as the service streams it, the small files are read with one READ and written whole, and `finish` does nothing (each change is on the disk when the service answers). boot.state's `State` stays taajfs::boot_state's. The namespace init gives `kernels good` is `["efi", "keyring.kernels"]`: stack-night-1 gave it `efi` alone, which `kernels good` here needs keyd beside.
+- **keyd's handles:** keyring.wifi.in at 9 (stack-night-1), keyd.ping.rx at 10 (this branch; the placeholder `grant files.out none` at 9 goes). `WIFI` is `u64::MAX - 8`, `PINGS` `u64::MAX - 9`. init's named array is 217 (stack-night-1's 215, and keyd.ping.rx/tx).
+- **K296 put in the `crypto` lane** (docs/lanes.md): stack-night-1's tpm-crb-1 opened it in era-29.md and in no lane, so lanes-check, and with it ready-check, refused the merged tree.
+- **tpm-update-test** runs with `TPM_LEGACY` in both of stack-night-1's runs (tpm-tis and tpm-crb); keyring-tpm-test's header has both sides' words.
+
 ## Tests
 
 - **Host:**
@@ -417,7 +427,7 @@ Found while testing, in the test only (tpm-update-test.sh):
 - **Host:**
   - `cd keyring && cargo test --release`: 50 pass. New: `a_ring_cut_down_to_version_2_or_in_the_old_form_tells_no_epochs`. Changed to UNKNOWN: `the_highest_epoch_sealed_for_is_recorded_and_never_lowered` (a file gone, or not reading, at a new passphrase), `a_counter_gone_or_below_the_recorded_epoch_does_not_stand`, `a_seal_is_for_an_epoch_above_every_one_sealed_for_before`, `the_rings_file_records_the_tpms_epoch_under_its_check`. Version 1 says none (in `the_rings_file_records_the_tpms_epoch_under_its_check`).
   - `cd tpm2 && cargo test --release`: 29 pass (swtpm). On the host's swtpm, 64 increments take 9 ms (timed once, not kept).
-  - `cd servicefile && cargo test --release`: 54 + 5 pass after keyd.service changed. The user-files test now also checks that keyd's pings are handle 9 and its watch is on `keyd.ping.tx`.
+  - `cd servicefile && cargo test --release`: 54 + 5 pass after keyd.service changed. The user-files test now also checks that keyd's pings are handle 9 (handle 10 since the sixth commit) and its watch is on `keyd.ping.tx`.
   - tools/tpm-legacy's `stage` mode was run by hand against swtpm before the boots.
 - **Hand mutants on the host** (keyring; each alone, the file put back and touched; 15 in all):
   - D1: a copy with an epoch accepted beside version 2. D2: version 2 telling the highest sealed for as 0.
@@ -455,6 +465,14 @@ Found while testing, in the test only (tpm-update-test.sh):
 - **Boots** (KVM, 2026-12-26, this round's image before the merge with stack-night-1): **tpmupdate64-test passed** (nineteen boots; the upgrade's seal now moves the counter 64 first, then seals for one above), **keyringtpm64-test passed**. These ran before one later change, keyd refusing when something else moves the counter during the first move; the boots after the merge include it.
 - **Independent review** of the uncommitted change: no counterexample to the invariant. Its points are taken: the model's caps on moves, the invariant checked at the leaves, more depth and start worlds, re-staging and outside increments, keyd refusing when the counter moves past the first move, and the journal's wording.
 
+### The merge with stack-night-1 (the ninth commit)
+
+- **Host:** keyring 55 pass (with stack-night-1's Wi-Fi tests), servicefile 56 + 6, protocols 54 (`VERSION == 13`), tpm2 37, taajfs boot_state 9, `make idl-check` clean, lanes-check clean.
+- **Independent review** of the staged merge: all seven decisions checked. It found one real break. `tpm2/src/crb_tests.rs` (stack-night-1's tpm-crb-1) still called the two-argument `seal`, so tpm2's host tests did not compile; it now passes `None`, as tis_tests does. It also found stale words: documentation/02-booting.md's copy of `kernels.rs`' header (with an older second copy after it, now gone), the kernels manifest's comment, and the placeholder in this journal. All fixed.
+- **Boots** (KVM, 2026-12-26, the merged image): **keyringtpm64-test passed**, **tpm64-test passed**, **wifi64-test passed**, **quickboot64-test passed**, **boot64-test passed** (with smp64-test).
+- **ab64-test and tpmupdate64-test failed on stack-night-1's ESP size, not on this branch.** Both stopped at their first `mcopy`: "Disk full". stack-night-1's kernel is 16.8 MB (its own log: 16,799,960 bytes; 16,848,920 here). Two of them, kernel A and kernel B, do not fit the 32 MiB ESP these tests make, which is the size `install` makes (`ESP_SECTORS`). So on stack-night-1 an installed disk cannot hold kernels A and B either: `kernels try` would answer "no room left". This merge does not change that; it is reported, not decided here (the installer's ESP, or the kernel's size). To check this branch's code anyway, both tests were run with a 64 MiB ESP: a change to their `mkfs.fat` lines made for the run alone, put back after, and not committed. With it: **ab64-test passed**, **tpmupdate64-test passed** (both runs, tpm-tis and tpm-crb, all their boots).
+- The manifest comment and the documentation changed after the image was built; boot64-test rebuilt the image with them before it booted.
+
 ## Not done
 
 - **The kernel as a package.** `pkg update` does not yet carry a kernel: a package holding `kernel/kernel.elf` would be put up by `pkg update` calling `kernels try --sealed` (pkg's namespace would need boot.disk and keyring.kernels, or pkg starting `kernels`), and `pkg rollback` calling `kernels back`. Not here because pkg.rs and pkgboot.rs are being rewritten on `j100-updater-1`/`-2`, unmerged; it should go on top of them.
@@ -480,6 +498,8 @@ Found while testing, in the test only (tpm-update-test.sh):
 - **The record of kernels** is made only on a start with a TPM copy kept, the ring unlocked (or at its unlock), PCR 9 measured and the TPM's counter defined; it opens only for the epoch and volume it was written for, so a seal whose rebinding was cut off (a crash between the counter's increment and the rewrite) refuses `kernels back` until a slot comes up again: after `keyring tpm seal` on a machine that has never had an update, `kernels back` is refused until each slot has come up once with the copy kept (the safe way). A BIOS start (PCR 9 zero) records nothing and checks nothing (`Running::Unmeasured`).
 - **A TPM that fails at "up"** (KernelUp REFUSED): the A/B step is still taken (the kernel did come up), the next start's copy stays until a start where the TPM answers, and a failed try's `tried` is kept so that start asks again.
 
+- **The read back is the efi service's** (since the merge with stack-night-1): `kernels` measures the bytes the service gives back, which it wrote with FLUSH; a service whose cache differed from its disk would make the measure that of the cache. It is the one writer of the partition, and the loader then checks the measurement again at boot (PCR 9 against the sealed copy).
+
 ## Testing note
 
 - `cd taajfs && cargo test --release --lib`, `cd tpm2 && cargo test --release` (with swtpm), `cd keyring && cargo test --release`, `cd protocols && cargo test --release`, `cd servicefile && cargo test --release`, `make idl-check`.
@@ -491,6 +511,7 @@ Found while testing, in the test only (tpm-update-test.sh):
 - `make keyringtpm64-test` (UEFI with OVMF_CODE_4M.fd; the other firmware OVMF_CODE_4M.secboot.fd with SMM; a BIOS start with the TPM: nothing tried, nothing sealed).
 - `make ab64-test` (`kernels try` with no TPM copy: no new line), `make tpm64-test`, `make boot64-test`, `make quickboot64-test`.
 - By hand on a PC with a TPM (UEFI): `keyring tpm seal`, `kernels try --sealed boot/kernel.elf` (a new build), reboot: no passphrase; then `kernels back`, reboot: the old kernel, no passphrase. The owner authorization must be empty (keyd says so otherwise). A BIOS start: `keyring tpm seal` refused, with why.
+- Reviewed (the merge with stack-night-1, the ninth commit, before committing): the whole staged merge read as a reviewer, after an independent review (its one break, tpm2's crb test, fixed; its stale words fixed). Checked: every conflict's decision (keyring version 13 over 12, abi.lock's 11 and 12 as stack-night-1's; `kernels` on the efi service, its order of writes and keyd calls as before; keyd's handles 9 and 10 and its narrow lists; init's 217 and `["efi", "keyring.kernels"]`; both tpm-update-test runs given TPM_LEGACY; the kernel merge's scripts with both TPM_DEVICE and TPM_LEGACY); that the temporary 64 MiB ESP is not committed; no debug output.
 - Reviewed (the eighth commit, before committing): the whole `git diff --cached` read as a reviewer, after an independent review (no counterexample; its points taken). Checked: `seal_plan_within`'s four cases against the invariant (copies at most the reach above the counter they were sealed at, and at most the recorded highest while it is told); `record_sealed` writing as given, never below the recorded value except where it is unknown or out of reach; keyd's first move before `seal_to`, an error with nothing sealed on any failure, and `from = E` for the kernels record; `move_to` at most 64; `staged_fate` at most 64; the model's operations against keyd's order; no debug output.
 - Reviewed (the seventh commit, before committing): the whole `git diff --cached` of TheTaaJ and TheKernel read as a reviewer, after an independent review (no serious finding; its text points taken). Checked: handle 10 and `u64::MAX - 9` against stack-night-1's keyd.service and keyd.rs (wifi 9, `u64::MAX - 8`); `grant files.out none` at 9 as K218's branches hold 8; the UNKNOWN seal 65 above with `checked_add`, `MOVES_MAX` in `seal_epoch`, `staged_fate` and `move_to` (one bump plus 65 at most); the passphrase's rewrite of a version 2 file with both epochs UNKNOWN; pings before each unseal and seal; the dead boot's pattern against keyd's line; no debug output, no new capability.
 - Reviewed (the sixth commit, before committing): the whole `git diff --cached` of TheTaaJ and TheKernel, read as a reviewer, after an independent review of the uncommitted change; its findings 1, 3, 4 and 5 are fixed, and finding 2 is stated (Not done: an older genuine version 2 file). A second independent review covered the ping channel and tpmcheck's fix: it found no bugs, and its suggested servicefile check was added. What I checked:

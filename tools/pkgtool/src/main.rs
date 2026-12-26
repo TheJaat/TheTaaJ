@@ -16,12 +16,15 @@
 //!       what is in it, once its signature checks
 //!   (Before any command that opens an image: --user NAME --password-file FILE
 //!   for a system disk with user slots, K109, as tfstool takes them.)
-//!   pkgtool install IMAGE --trust PUB... [--policy classic|hybrid] PACKAGE...
+//!   pkgtool install IMAGE --trust PUB... [--policy classic|hybrid] [--adopt] PACKAGE...
 //!       installed into a TaajFS image: each checked against the keys,
 //!       what each needs there or among them, no file of another's or of
 //!       no package's written over; a package there already replaced (its
 //!       files that the new one has not, removed); each recorded in
-//!       var/packages/NAME
+//!       var/packages/NAME. --adopt (J100, a kept run disk made of
+//!       packages): a file of no package's where a package has one is
+//!       taken over - the program make put there before - never one of
+//!       another package's
 //!   pkgtool installed IMAGE
 //!       the packages an image has, and their versions
 //!   pkgtool repo DIRECTORY --key SEED --name NAME [--sequence N]
@@ -31,6 +34,20 @@
 //!       else by the repository's own key) - with its size, SHA-256 and
 //!       needs. The sequence is the last index's plus one unless given; it
 //!       expires in DAYS (7 if not given), or at SECONDS since 1970
+//!   pkgtool certify OUT --key ROOT_SEED --line LINE SUBJECT_PUB
+//!       a certificate (K106's release key, pkg::release): SUBJECT_PUB is
+//!       the intermediate key of release line LINE, signed by the root -
+//!       for packages/trusted/NAME.cert, beside the root's public key in
+//!       packages/roots
+//!   pkgtool revoke OUT --key ROOT_SEED [PUB]...
+//!       the revoked list (packages/revoked): each PUB's key no longer
+//!       trusted, signed by the root; none listed, an empty list
+//!   pkgtool trusted --root PUB... [--cert CERT]... [--revoked FILE]
+//!                   [--trust PUB]... [--policy classic|hybrid] [--expect PUB]
+//!       which keys a disk with these files trusts, as TheTaaJ reads them
+//!       (taaj::signed::trusted): each key's id, and each certificate or
+//!       list not taken, with why; with --expect, refused unless PUB's
+//!       key is one of them (the Makefile's check of the release key)
 //!
 //! A key file (--key) is a private key of either kind; --trust each a
 //! public key of either kind. --policy: whether Ed25519 alone is taken
@@ -88,7 +105,7 @@ fn main() -> ExitCode {
 }
 
 fn usage() -> String {
-    String::from("usage: pkgtool [--user NAME --password-file FILE] key NAME [--classic] | pack OUT --key SEED --name NAME --version X.Y.Z [...] | programs DIRECTORY --key SEED --version X.Y.Z --bin BIN [--manifests DIR] NAME... | show PACKAGE --trust PUB... [--policy classic|hybrid] | install IMAGE --trust PUB... [--policy classic|hybrid] PACKAGE... | installed IMAGE | repo DIRECTORY --key SEED --name NAME [--sequence N] [--expires DAYS | --until SECONDS] [--trust PUB]... [--policy classic|hybrid] | sign-bin OUT --key SEED FILE...")
+    String::from("usage: pkgtool [--user NAME --password-file FILE] key NAME [--classic] | pack OUT --key SEED --name NAME --version X.Y.Z [...] | programs DIRECTORY --key SEED --version X.Y.Z --bin BIN [--manifests DIR] NAME... | show PACKAGE --trust PUB... [--policy classic|hybrid] | install IMAGE --trust PUB... [--policy classic|hybrid] [--adopt] PACKAGE... | installed IMAGE | repo DIRECTORY --key SEED --name NAME [--sequence N] [--expires DAYS | --until SECONDS] [--trust PUB]... [--policy classic|hybrid] | sign-bin OUT --key SEED FILE... | certify OUT --key ROOT_SEED --line LINE SUBJECT_PUB | revoke OUT --key ROOT_SEED [PUB]... | trusted --root PUB... [--cert CERT]... [--revoked FILE] [--trust PUB]... [--policy classic|hybrid] [--expect PUB]")
 }
 
 fn run(arguments: &[String]) -> Result<(), String> {
@@ -113,6 +130,9 @@ fn run(arguments: &[String]) -> Result<(), String> {
         "install" => install(rest),
         "repo" => repo(rest),
         "sign-bin" => sign_bin(rest),
+        "certify" => certify(rest),
+        "revoke" => revoke(rest),
+        "trusted" => show_trusted(rest),
         "installed" => match rest {
             [image] => {
                 let mut volume = open_image(image)?;
@@ -503,6 +523,76 @@ fn sign_bin(arguments: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+/// `bytes` written to `out` whole or not at all: as `.part`, renamed.
+fn write_whole(out: &str, bytes: &[u8]) -> Result<(), String> {
+    let part = format!("{out}.part");
+    fs::write(&part, bytes).map_err(|error| format!("{part}: {error}"))?;
+    fs::rename(&part, out).map_err(|error| format!("{out}: {error}"))
+}
+
+fn certify(arguments: &[String]) -> Result<(), String> {
+    let options = Options::parse(arguments, &["key", "line"])?;
+    let [out, subject] = &options.words[..] else { return Err(usage()) };
+    let root = read_signer(options.needed("key")?)?;
+    let line = options.needed("line")?;
+    let subject = read_public(subject)?;
+    let root_public = root.public::<Audited>();
+    if subject == root_public {
+        return Err(String::from("certify: a root does not certify itself - a root signs for no package"));
+    }
+    let bytes = pkg::release::certify::<Audited>(line, &subject, &root, &signing_rnd()?)
+        .ok_or_else(|| format!("--line {line}: 1 to {} of a-z, 0-9, '-' and '.', a letter or digit first", pkg::release::LINE_MAX))?;
+    // Checked as a machine will check it, before it is written.
+    pkg::release::open_certificate::<Audited>(&bytes, &[root_public.clone()], Policy::AcceptClassic).map_err(|why| format!("the certificate made does not check: {why}"))?;
+    write_whole(out, &bytes)?;
+    println!("pkgtool: {out}: key {} certified for {line} by root {}", hex(&subject.id::<Audited>()), hex(&root_public.id::<Audited>()));
+    Ok(())
+}
+
+fn revoke(arguments: &[String]) -> Result<(), String> {
+    let options = Options::parse(arguments, &["key"])?;
+    let [out, keys @ ..] = &options.words[..] else { return Err(usage()) };
+    let root = read_signer(options.needed("key")?)?;
+    let ids: Vec<[u8; 32]> = keys.iter().map(|path| read_public(path).map(|key| key.id::<Audited>())).collect::<Result<_, _>>()?;
+    let bytes = pkg::release::revoke::<Audited>(&ids, &root, &signing_rnd()?).ok_or_else(|| format!("more than {} keys", pkg::release::REVOKED_KEYS_MAX))?;
+    pkg::release::open_revoked::<Audited>(&bytes, &[root.public::<Audited>()], Policy::AcceptClassic).map_err(|why| format!("the list made does not check: {why}"))?;
+    write_whole(out, &bytes)?;
+    println!("pkgtool: {out}: {} key{} revoked", ids.len(), if ids.len() == 1 { "" } else { "s" });
+    Ok(())
+}
+
+fn show_trusted(arguments: &[String]) -> Result<(), String> {
+    let options = Options::parse(arguments, &["root", "cert", "revoked", "trust", "policy", "expect"])?;
+    if !options.words.is_empty() {
+        return Err(usage());
+    }
+    let direct = trusted(&options)?;
+    let roots: Vec<PublicKey> = options.all("root").into_iter().map(read_public).collect::<Result<_, _>>()?;
+    let paths = options.all("cert");
+    let certificates: Vec<Vec<u8>> = paths.iter().map(|path| fs::read(path).map_err(|error| format!("{path}: {error}"))).collect::<Result<_, _>>()?;
+    let revoked = options.one("revoked")?.map(|path| fs::read(path).map_err(|error| format!("{path}: {error}"))).transpose()?;
+    let bytes: Vec<&[u8]> = certificates.iter().map(Vec::as_slice).collect();
+    let found = pkg::release::trusted::<Audited>(&direct, &roots, &bytes, revoked.as_deref(), policy(&options)?);
+    if let Some(why) = found.revoked_refused {
+        println!("revoked list not taken ({why}): no certified key is trusted");
+    }
+    for (at, why) in &found.refused {
+        println!("{} not taken: {why}", paths[*at]);
+    }
+    for key in &found.keys {
+        println!("trusted {}", hex(&key.id::<Audited>()));
+    }
+    if found.keys.is_empty() {
+        return Err(String::from("no key is trusted"));
+    }
+    if let Some(path) = options.one("expect")? {
+        if !found.keys.contains(&read_public(path)?) {
+            return Err(format!("{path} is not one of the keys trusted"));
+        }
+    }
+    Ok(())
+}
+
 /// What an image's record of a package says.
 struct Record {
     version: Version,
@@ -608,7 +698,10 @@ fn entry_kind(kind: Kind) -> &'static str {
 }
 
 fn install(arguments: &[String]) -> Result<(), String> {
-    let options = Options::parse(arguments, &["trust", "policy"])?;
+    // --adopt is a flag, no value: taken out before the options are read.
+    let adopt = arguments.iter().any(|word| word == "--adopt");
+    let arguments: Vec<String> = arguments.iter().filter(|word| *word != "--adopt").cloned().collect();
+    let options = Options::parse(&arguments, &["trust", "policy"])?;
     let (image, paths) = options.words.split_first().ok_or_else(usage)?;
     let keys = trusted(&options)?;
     let policy = policy(&options)?;
@@ -669,6 +762,8 @@ fn install(arguments: &[String]) -> Result<(), String> {
             }
         }
     }
+    // The files of no package's that --adopt takes over.
+    let mut adopted: Vec<&str> = Vec::new();
     for (&path, &(name, directory)) in &claimed {
         // Each directory above it: a directory, wherever it is said.
         let mut above = path;
@@ -687,6 +782,7 @@ fn install(arguments: &[String]) -> Result<(), String> {
             (Some(false), true, _) => return Err(format!("{path} is a file there; {name} has a directory")),
             (Some(false), false, Some(&old)) if old == name => {}
             (Some(false), false, Some(&old)) => return Err(format!("{path} is {old}'s, not {name}'s")),
+            (Some(false), false, None) if adopt => adopted.push(path),
             (Some(false), false, None) => return Err(format!("{path} is there already, and is no package's")),
         }
     }
@@ -735,5 +831,8 @@ fn install(arguments: &[String]) -> Result<(), String> {
     }
     let count = packages.len();
     println!("pkgtool: {count} package{} installed in {image}", if count == 1 { "" } else { "s" });
+    if !adopted.is_empty() {
+        println!("pkgtool: {} file{} of no package's taken over: {}", adopted.len(), if adopted.len() == 1 { "" } else { "s" }, adopted.join(" "));
+    }
     Ok(())
 }

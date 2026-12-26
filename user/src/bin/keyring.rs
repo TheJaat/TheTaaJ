@@ -25,8 +25,8 @@
 //!                                  the key in FILE (32 bytes, made
 //!                                  elsewhere: an encrypted volume's, by
 //!                                  tfstool) kept as NAME (K184); FILE
-//!                                  can then go (rm it, then
-//!                                  `fstrim --wipe` for its older copies)
+//!                                  can then go (`rm --wipe FILE`: it and
+//!                                  its older copies wiped)
 //!   keyring import seal|sign|derive NAME -
 //!                                  the key from standard input instead
 //!                                  (k184-rest-1): 32 bytes, or 64 hex

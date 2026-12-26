@@ -57,7 +57,7 @@ mkdir -p "$OUT"
 OUT=$(cd "$OUT" && pwd)
 
 # 1. The tree: cargo, the crates the patch changes, the libc crate.
-stamp=$(cat "$ROOT/ports/cargo/cargo-taaj.patch" "$0" "$ROOT/ports/rust/libc-taaj.manifest" \
+stamp=$(cat "$ROOT/ports/cargo/cargo-taaj.patch" "$ROOT/ports/cargo/curl-taaj-tls.c" "$0" "$ROOT/ports/rust/libc-taaj.manifest" \
     "$ROOT/ports/rust/libc-taaj.patch" "$ROOT/ports/rustc/libc-rustc.patch" | sha256sum | cut -d' ' -f1)
 if [ ! -f "$OUT/.taaj-stamp" ] || [ "$(cat "$OUT/.taaj-stamp")" != "$stamp" ]; then
     echo "build-cargo: making the tree in $OUT..."
@@ -69,6 +69,9 @@ if [ ! -f "$OUT/.taaj-stamp" ] || [ "$(cat "$OUT/.taaj-stamp")" != "$stamp" ]; t
         rm -f "$OUT/patched/$crate/.cargo-checksum.json"
     done
     patch -p1 -s -d "$OUT" < "$ROOT/ports/cargo/cargo-taaj.patch"
+    # curl's TLS on TheTaaJ (k261-tls-1): the C library's taaj/tls.h
+    # behind curl's vtls, compiled by the patched build script.
+    cp "$ROOT/ports/cargo/curl-taaj-tls.c" "$OUT/patched/curl-sys-0.4.90+curl-8.21.0/curl/lib/vtls/taaj.c"
     cp -a "$RELEASE/vendor/libc-0.2.189" "$OUT/taaj-libc"
     rm -f "$OUT/taaj-libc/.cargo-checksum.json"
     patch -p1 -s -d "$OUT/taaj-libc" < "$ROOT/ports/rust/libc-taaj.patch"
@@ -123,8 +126,9 @@ directory = "$RELEASE/vendor"
 offline = true
 EOF
 
-# 3. cargo, for TheTaaJ: no TLS, SSH or HTTP/2 there (the patch), and gix
-#    without an HTTP transport (http-transport-none).
+# 3. cargo, for TheTaaJ: curl's TLS TheTaaJ's own (k261-tls-1), no SSH or
+#    HTTP/2 there (the patch), and gix without an HTTP transport
+#    (http-transport-none).
 echo "  CARGO   cargo 1.100.0 ($TARGET)"
 (
     cd "$OUT/src"

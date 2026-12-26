@@ -42,6 +42,17 @@
 //!     library go, and keeps nothing new while it stays low - each made
 //!     again on demand.
 //!
+//! Big files are paged (j29-paged-2): a library in /system/lib past one
+//! MAP (fileserver's PAGED_MIN, 4 MiB) is mapped from a clean paged
+//! object packages makes of it (MAP_PAGED, read from the package as it
+//! was checked), and a program past it is composed from the file object
+//! it was handed. Their read-only segments are left out of what the
+//! linker copies (link.rs's `link_paged`): imaged reads only headers,
+//! symbols and relocations, and the image is composed of the files'
+//! pages there (share.rs's `File`, a mixed object in the kernel), each
+//! read only when the program first touches it. Pages a relocation
+//! writes are the image's own, as before; smaller files as before.
+//!
 //! It holds its requests, and /system to read: no other files, no other
 //! service. What it reads is what it is handed, mapped read-only, and
 //! the signed packages' libraries; what it hands back is sealed before
@@ -71,6 +82,7 @@ use protocols::imaged::{Image, Load, Prepare, Prepared, Request, Reserve, Versio
 use alloc::rc::Rc;
 use alloc::string::String;
 use alloc::vec::Vec;
+use fileserver::protocol::{MAP_PAGED, PAGED_MIN};
 use taaj::files::Files;
 use taaj::services::Services;
 use taaj::{println, Handle};
@@ -95,12 +107,25 @@ const CACHE_BYTES: u64 = 32 << 20;
 const SIGNED_HASH: &str = "taaj:sha256";
 /// The libraries kept, checked, for the next link (System::checked).
 const LIBRARY_BYTES: usize = 8 << 20;
+/// The paged libraries kept (j29-paged-2): not counted in LIBRARY_BYTES,
+/// at most this many, the oldest out first.
+const PAGED_KEPT: usize = 8;
 /// The rights of the handles to an image imaged hands out: every one
 /// but WRITE. A composed image's handle has no WRITE (MEMORY_COMPOSE:
 /// it is sealed), and a duplicate cannot ask for more than its handle
 /// has - asking for all of them, as before spawn-5, would be refused,
 /// and no image kept. A sealed copy is written by nobody either.
 const IMAGE_RIGHTS: u32 = abi::rights::ALL & !abi::rights::WRITE;
+
+/// The rights to ask for a copy of `image`'s handle with: IMAGE_RIGHTS,
+/// less any its handle lacks. An image composed of a paged library's
+/// pages (j29-paged-2) has only what packages' handle to the library had
+/// (READ, DUPLICATE, TRANSFER: MEMORY_COMPOSE gives no right a source
+/// lacked), and a copy asking for more is refused - the image was then
+/// never kept.
+fn image_rights(image: Handle) -> u32 {
+    IMAGE_RIGHTS & taaj::rights_of(image)
+}
 /// The zeroes images are composed of where they have nothing else
 /// (spawn-5): the gaps between a library's segments, up to its alignment
 /// - 64 KiB on AArch64.
@@ -171,6 +196,25 @@ fn sealed_and_mapped(bytes: &[u8]) -> Option<(Handle, *const u8)> {
     }
 }
 
+/// A big library (j29-paged-2): the file at `path` in /system, past one
+/// MAP, as the clean paged object packages makes of it (MAP_PAGED),
+/// mapped read-only - its pages read only where they are read. None if
+/// it is not that big, or packages will not: it is read as before.
+fn paged_library(packages: &Files, name: &str, path: &str, hash: Hash) -> Option<Kept> {
+    let (_, size) = packages.stat(path).ok()?;
+    if size <= PAGED_MIN {
+        return None;
+    }
+    // One byte more than STAT said: a file grown meanwhile says so.
+    let (object, got) = packages.map(path, 0, size + 1, MAP_PAGED).ok()?;
+    let length = usize::try_from(size).ok().filter(|_| got == size);
+    let Some((length, at)) = length.and_then(|length| Some((length, taaj::memory_map(object, false).ok()?))) else {
+        close(&[object]);
+        return None;
+    };
+    Some(Kept { hash, object, at, length, paged: true, name: String::from(name) })
+}
+
 /// A library checked against its signed hash, kept (System::checked):
 /// in a sealed memory object of its own (spawn-5), read through a
 /// read-only mapping of it - the bytes linked - and whose pages the
@@ -182,9 +226,21 @@ struct Kept {
     object: Handle,
     at: *const u8,
     length: usize,
+    /// A clean paged object of the library's file (j29-paged-2), not a
+    /// copy: its mapping fills a page only where it is read, and it is
+    /// not counted against LIBRARY_BYTES - its pages are given back by
+    /// the kernel when memory runs low, and read again if touched.
+    paged: bool,
+    /// Its name in /system/lib.
+    name: String,
 }
 
 impl Kept {
+    /// What it counts against LIBRARY_BYTES: a paged one nothing.
+    fn counted(&self) -> usize {
+        if self.paged { 0 } else { self.length }
+    }
+
     fn bytes(&self) -> &[u8] {
         // SAFETY: a read-only mapping of a sealed object, `length` bytes,
         // unmapped only when this is dropped.
@@ -210,6 +266,11 @@ struct Library {
 }
 
 impl Library {
+    /// Whether it is read from a paged object (j29-paged-2).
+    fn paged(&self) -> bool {
+        self.kept.as_ref().is_some_and(|kept| kept.paged)
+    }
+
     fn bytes(&self) -> &[u8] {
         match &self.kept {
             Some(kept) => kept.bytes(),
@@ -285,6 +346,30 @@ impl System {
             }
         }
         let packages = self.packages.as_ref().ok_or("imaged has no /system to find its libraries in")?;
+        // A big library (j29-paged-2): paged, if packages will. Its bytes
+        // are not hashed here - that would read them all: packages reads
+        // a held file only from its package as it checked it, signature
+        // and every file's hash (fileserver's packages::Holds).
+        if let Some(hash) = signed {
+            if let Some(kept) = paged_library(packages, name, &alloc::format!("lib/{name}"), hash) {
+                let kept = Rc::new(kept);
+                // Not counted against LIBRARY_BYTES, so put out otherwise:
+                // a paged library of another hash is of an older version
+                // (its images go when next asked for, cache.rs), and at
+                // most PAGED_KEPT are kept.
+                self.checked.retain(|other| !(other.paged && other.name == name));
+                let mut extra = (self.checked.iter().filter(|other| other.paged).count() + 1).saturating_sub(PAGED_KEPT);
+                self.checked.retain(|other| {
+                    let out = extra > 0 && other.paged;
+                    extra -= usize::from(out);
+                    !out
+                });
+                if self.keep {
+                    self.checked.push(Rc::clone(&kept));
+                }
+                return Ok(Library { name: String::from(name), bytes: Vec::new(), kept: Some(kept), signed });
+            }
+        }
         let mut bytes = Vec::new();
         if packages.read(&alloc::format!("lib/{name}"), |piece| bytes.extend_from_slice(piece)).is_err() {
             return Err(alloc::format!("its library {name} is not in /system/lib"));
@@ -298,11 +383,11 @@ impl System {
             if bytes.len() <= LIBRARY_BYTES {
                 // Put out, its mapping stays while a Library of this
                 // request still holds it (Rc).
-                while self.checked.iter().map(|kept| kept.length).sum::<usize>() + bytes.len() > LIBRARY_BYTES {
+                while self.checked.iter().map(|kept| kept.counted()).sum::<usize>() + bytes.len() > LIBRARY_BYTES {
                     self.checked.remove(0);
                 }
                 if let Some((object, at)) = sealed_and_mapped(&bytes) {
-                    let kept = Rc::new(Kept { hash, object, at, length: bytes.len() });
+                    let kept = Rc::new(Kept { hash, object, at, length: bytes.len(), paged: false, name: String::from(name) });
                     if self.keep {
                         self.checked.push(Rc::clone(&kept));
                     }
@@ -374,7 +459,7 @@ impl State {
     fn give_back(&mut self) {
         let (images, image_bytes) = self.images.held();
         let libraries = self.system.checked.len();
-        let library_bytes: usize = self.system.checked.iter().map(|kept| kept.length).sum();
+        let library_bytes: usize = self.system.checked.iter().map(|kept| kept.counted()).sum();
         close(&self.images.clear());
         // Each Kept unmaps and closes its object when the last holder
         // lets it go: here, as no request is being served.
@@ -395,7 +480,7 @@ impl State {
     /// what they were; else linked now, sealed, and kept if every
     /// library's package says its hash. A handle of the asker's own,
     /// and what to say on the log.
-    fn image(&mut self, path: &str, bytes: &[u8]) -> Result<(Handle, String), String> {
+    fn image(&mut self, path: &str, bytes: &[u8], file: Handle) -> Result<(Handle, String), String> {
         let started = taaj::monotonic_ns();
         // Memory running low: nothing made now is kept (K216 step 7) -
         // neither the image nor a library read for it. The image is
@@ -405,13 +490,17 @@ impl State {
         // The program's key: hashed only when there is something kept to
         // look for, or something to keep - never for nothing.
         let key = || sha256(&[link::VERSION.as_bytes(), bytes]);
+        // A big program (j29-paged-2): its read-only pages composed from
+        // its file, not read here - so not hashed either, and its image
+        // neither looked for nor kept.
+        let program_paged = bytes.len() as u64 > PAGED_MIN;
         let mut program = None;
-        if self.images.held().0 > 0 {
+        if self.images.held().0 > 0 && !program_paged {
             let hash = key();
             program = Some(hash);
             let system = &self.system;
             if let Some(&image) = self.images.find(&hash, |name| system.signed_hash(name)) {
-                let mine = taaj::duplicate(image, IMAGE_RIGHTS).map_err(|_| String::from("no handle for the image now"))?;
+                let mine = taaj::duplicate(image, image_rights(image)).map_err(|_| String::from("no handle for the image now"))?;
                 let (count, held) = self.images.held();
                 return Ok((
                     mine,
@@ -435,20 +524,34 @@ impl State {
             close(&stale);
         }
         let found = self.system.libraries(path, bytes)?;
-        let image = link::link(
-            path,
-            bytes,
-            |name| found.iter().find(|have| have.name == name).map(|have| have.bytes()),
-            plan::float_abi_refusal,
-        )?;
+        let find = |name: &str| found.iter().find(|have| have.name == name).map(|have| have.bytes());
+        let paged = |object: Option<&str>| match object {
+            None => program_paged,
+            Some(name) => found.iter().any(|have| have.name == name && have.paged()),
+        };
+        let paged_link = program_paged || found.iter().any(Library::paged);
+        let image = link::link_paged(path, bytes, find, plan::float_abi_refusal, paged, taaj::page_size())?;
         // Kept only if every library's package says its hash (and then
         // the bytes linked were checked against it, read_library).
         let signed: Option<Vec<(String, Hash)>> = found.iter().map(|library| library.signed.map(|hash| (library.name.clone(), hash))).collect();
         // Of the library's pages where they are still its own (spawn-5);
         // a plain sealed copy if that cannot be done.
-        let (handle, own_bytes, shared) = match self.composed(&image, &found) {
-            Some((handle, own_bytes, shared)) => (handle, own_bytes, shared),
-            None => (sealed(&image.bytes, |_| {}).ok_or("no memory for the image now")?, image.bytes.len() as u64, String::new()),
+        let (image, (handle, own_bytes, shared)) = match self.composed(&image, &found, Some(file)) {
+            Some(made) => (image, made),
+            // Paged, but not composed (j29-paged-2): its bytes have zeroes
+            // where the files' pages were to be - linked again whole.
+            None if paged_link => {
+                let image = link::link(path, bytes, find, plan::float_abi_refusal)?;
+                let made = match self.composed(&image, &found, None) {
+                    Some(made) => made,
+                    None => (sealed(&image.bytes, |_| {}).ok_or("no memory for the image now")?, image.bytes.len() as u64, String::new()),
+                };
+                (image, made)
+            }
+            None => {
+                let made = (sealed(&image.bytes, |_| {}).ok_or("no memory for the image now")?, image.bytes.len() as u64, String::new());
+                (image, made)
+            }
         };
         let line = alloc::format!(
             "[imaged] linked /{path} with {} ahead of time: {} bytes, {} relocations for the kernel, in {} us{shared}{}",
@@ -456,16 +559,16 @@ impl State {
             image.bytes.len(),
             image.relocations,
             (taaj::monotonic_ns() - started) / 1000,
-            if signed.is_some() { ", kept" } else { "" }
+            if signed.is_some() && !program_paged { ", kept" } else { "" }
         );
-        let Some(signed) = signed else { return Ok((handle, line)) };
+        let Some(signed) = signed.filter(|_| !program_paged) else { return Ok((handle, line)) };
         // Memory runs low: the image is the asker's alone, not kept.
         if !keep {
             return Ok((handle, alloc::format!("{line} (not kept: memory runs low)")));
         }
         // The asker gets a handle of its own; without one, the image
         // goes to it and is not kept.
-        let Ok(mine) = taaj::duplicate(handle, IMAGE_RIGHTS) else {
+        let Ok(mine) = taaj::duplicate(handle, image_rights(handle)) else {
             return Ok((handle, line));
         };
         let program = program.unwrap_or_else(key);
@@ -480,7 +583,12 @@ impl State {
     /// MEMORY_COMPOSE): the handle, the bytes of its own, and what to
     /// add to the log line. None if it could not be made - the caller
     /// then seals a copy of it all, as before.
-    fn composed(&mut self, image: &link::Image, found: &[Library]) -> Option<(Handle, u64, String)> {
+    ///
+    /// The pages the linker left out (j29-paged-2, `from_files`) are
+    /// their files' - the program's `program`, a paged library's object -
+    /// and a paged library's pages are never compared (that would read
+    /// them).
+    fn composed(&mut self, image: &link::Image, found: &[Library], program: Option<Handle>) -> Option<(Handle, u64, String)> {
         let page = taaj::page_size();
         // The image's libraries, in its order, with the bytes of those
         // kept in a sealed object.
@@ -489,12 +597,14 @@ impl State {
             .iter()
             .map(|(name, _)| found.iter().find(|have| have.name == *name).and_then(|have| have.kept.as_deref()))
             .collect();
-        let files: Vec<Option<&[u8]>> = kept.iter().map(|k| k.map(Kept::bytes)).collect();
-        let pages = share::pages(&image.bytes, &image.from_libraries, &files, page);
+        let files: Vec<Option<&[u8]>> = kept.iter().map(|k| k.filter(|k| !k.paged).map(Kept::bytes)).collect();
+        let mut pages = share::pages(&image.bytes, &image.from_libraries, &files, page);
+        share::mark_files(&mut pages, &image.from_files, page);
         let zero_pages = (ZERO_BYTES / page).max(1);
         let (runs, own) = share::runs(&pages, zero_pages);
         let from_libraries = pages.iter().filter(|p| matches!(p, share::Page::Library { .. })).count();
-        if from_libraries == 0 || runs.len() > 1024 {
+        let from_files = pages.iter().filter(|p| matches!(p, share::Page::File { .. })).count();
+        if from_libraries + from_files == 0 || runs.len() > 1024 {
             return None;
         }
         if runs.iter().any(|run| run.0 == share::Source::Zero) && self.zero.is_none() {
@@ -518,6 +628,8 @@ impl State {
                     share::Source::Own => own_object?,
                     share::Source::Zero => self.zero?,
                     share::Source::Library(n) => kept.get(n).copied().flatten()?.object,
+                    share::Source::File(0) => program?,
+                    share::Source::File(n) => kept.get(n - 1).copied().flatten().filter(|k| k.paged)?.object,
                 };
                 Some((object, first, count))
             })
@@ -536,7 +648,10 @@ impl State {
             }
         }
         let handle = composed.ok()?;
-        let line = alloc::format!(", {from_libraries} of {} pages the libraries' own, {own} its own", pages.len());
+        let mut line = alloc::format!(", {from_libraries} of {} pages the libraries' own, {own} its own", pages.len());
+        if from_files > 0 {
+            line.push_str(&alloc::format!(", {from_files} paged from their files"));
+        }
         Some((handle, own * page, line))
     }
 }
@@ -574,7 +689,7 @@ fn prepare(request: &Prepare, file: Handle, to: Handle, counts: &mut [u64; 3], s
             None => answer(to, plan::NOT_NOW, "no memory for the image now", None),
         },
         Plan::Link => {
-            match state.image(path, bytes) {
+            match state.image(path, bytes, file) {
                 Ok((handle, line)) => {
                     counts[1] += 1;
                     println!("{line}");

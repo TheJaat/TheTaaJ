@@ -23,6 +23,8 @@
 #![no_std]
 #![no_main]
 
+extern crate alloc;
+
 use abi::{nic, PciDeviceInfo};
 use e1000::{layout, reg, Bus, Dma};
 use taaj::nic_service::{self, Address};
@@ -66,8 +68,9 @@ impl Bus for Registers {
 }
 
 /// The card, and whether it cuts segments up (K58: every model here
-/// but the 82543GC, which is older than TSO).
-struct Intel(e1000::Card<Registers>, bool);
+/// but the 82543GC, which is older than TSO); and its device handle,
+/// for its power state (K83).
+struct Intel(e1000::Card<Registers>, bool, Handle);
 
 impl nic_service::Card for Intel {
     fn address(&self) -> [u8; nic::ADDRESS] {
@@ -115,6 +118,38 @@ impl nic_service::Card for Intel {
         // Reading the cause is the answer; what the cause was does not
         // matter - the service looks at both rings after every interrupt.
         let _ = self.0.interrupt_seen();
+    }
+
+    /// K83 (m7-power-1): put to sleep when the driver ends - stopped
+    /// (`service stop`, shutdown) or with no clients left - as Linux's
+    /// e1000 does at its shutdown without wake-on-LAN.
+    fn sleeps_at_end(&self) -> bool {
+        true
+    }
+
+    /// Quiet, then D3hot. A card without PCI power management (QEMU's
+    /// 82540EM has none) stays in D0, quiet. The next driver puts it
+    /// back in D0 at its start (`awake`).
+    fn sleep(&mut self) -> alloc::string::String {
+        self.0.quiesce();
+        match taaj::device::power(self.2, abi::device::D3HOT) {
+            Ok(_) => alloc::string::String::from("the card quiet, in D3hot"),
+            Err(error) => alloc::format!("the card quiet; it has no power state to go to ({error:?}) - left in D0"),
+        }
+    }
+}
+
+/// K83 (m7-power-1): the card in D0 before it is set up - a driver before
+/// this one (`sleep`) or the firmware may have left it in D3hot, where
+/// its registers do not answer. Out of D3hot it was reset, which
+/// `Card::start` does anyway; before its BAR and interrupt are claimed,
+/// since the kernel puts back the configuration it had going to sleep.
+/// Said only when it was asleep.
+fn awake(handle: Handle) {
+    match taaj::device::power(handle, abi::device::D0) {
+        Ok(abi::device::D3HOT) => println!("[e1000] the card was in D3hot - back in D0 (K83)"),
+        Ok(before) if before != abi::device::D0 => println!("[e1000] the card was in D{before} - back in D0 (K83)"),
+        _ => {}
     }
 }
 
@@ -191,7 +226,7 @@ fn start(info: &PciDeviceInfo, registers: Handle, dma: Handle, lines: &[Handle])
         // its `[pci] ...: MSI-X entry n` lines say where each goes.
         println!("[e1000] MSI-X: receive on entry {receive}, transmit on entry {transmit}, the link and the rest on entry {other}, each entry's line on CPU (entry, round the CPUs)");
     }
-    Ok(Intel(card, segments))
+    Ok(Intel(card, segments, 0))
 }
 
 fn main() -> i64 {
@@ -224,6 +259,10 @@ fn main() -> i64 {
     // device's costs one look and nothing more.
     let msix_card = e1000::model(info.vendor_id, info.device_id) == Some("82574L");
     let kinds: &[u64] = if msix_card { &[abi::device::MSIX, abi::device::MSI, abi::device::WIRED] } else { &[abi::device::MSI, abi::device::WIRED] };
+    // Woken first (K83): out of D3hot the kernel writes back the
+    // configuration the card had when it went there, which would undo an
+    // interrupt set up before it.
+    awake(handle);
     let (registers, interrupt) = match taaj::device::claim_pci(handle, &mut info, 0, kinds, "e1000") {
         Ok(claimed) => claimed,
         Err(error) => {
@@ -250,7 +289,7 @@ fn main() -> i64 {
         }
     }
     let mut card = match start(&info, registers, dma, &lines[..count]) {
-        Ok(card) => card,
+        Ok(card) => Intel(card.0, card.1, handle),
         Err(code) => return code,
     };
     nic_service::serve_lines(&mut card, "e1000", requests, &lines[..count])

@@ -1,0 +1,17 @@
+# cargo (K261): Rust's package and build tool, run by name. What
+# `with programs cargo` gives it, and the network:
+#   files, tmp, dev, proc, packages
+#          the project, its target/ and cargo's home (/.cargo), as a
+#          compiler's
+#   init   starting rustc, build scripts and the programs it builds or
+#          tests (posix_spawn); they get these same names
+#   net    crates fetched from a registry over HTTPS (k261-tls-1: curl
+#          over TheTaaJ's own TLS, the server's certificate checked
+#          against /etc/tls); --offline or a local mirror needs none
+uses files
+uses tmp
+uses dev
+uses proc
+uses packages
+uses init
+uses net

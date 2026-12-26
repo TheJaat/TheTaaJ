@@ -36,10 +36,13 @@ extern crate alloc;
 pub mod active;
 pub mod developer;
 pub mod fetch;
+pub mod packaged;
 pub mod programs;
 pub mod repo;
 pub mod record;
+pub mod release;
 pub mod switch;
+pub mod system;
 pub mod signature;
 pub mod stream;
 

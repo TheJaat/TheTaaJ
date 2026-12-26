@@ -12,8 +12,11 @@
 //! USES is the program's names, as its manifest's lines say them: `-`
 //! for none, else `GIVEN` or `GIVEN=FROM`, comma-separated, each GIVEN
 //! once - `files=files.look` is `uses files from files.look`. Both sides
-//! must be in [`ALLOWED`]: a user's program never asks for a name that
-//! administers, whatever its list says.
+//! must be in [`GRANTABLE`]: a user's program never asks for a name that
+//! administers, whatever its list says. What it is given is cut to its
+//! user's set: [`ALLOWED`], unless an administrator wrote another in
+//! `/packages/developers/USER.names` ([`names`], [`cut`]; from
+//! [`GRANTABLE`] too, so never a name that administers).
 //!
 //! The list is `~/bin/signed`, made by `devsign`. It is checked against
 //! the key in `/packages/developers/USER.pub` alone - never the keys in
@@ -42,12 +45,31 @@ pub const USER_MAX: usize = 32;
 /// The most names one program may ask for.
 pub const USES_MAX: usize = 16;
 
-/// The names a user's program may be given, sorted: the files (to change
+/// The names a user's program may be given when an administrator has
+/// written no set for its user (`USER.names`), sorted: the files (to change
 /// or only to read), /tmp, /dev, /proc, starting programs, windows, the
 /// network and sound. Nothing that administers - no `mnt`, disks,
 /// `packages`, `keyring.admin`, `net.admin`, settings - and the shell
 /// cuts this again to what the user's session has.
 pub const ALLOWED: [&str; 10] = ["audio", "dev", "files", "files.look", "init", "net", "proc", "tmp", "tmp.look", "windows"];
+
+/// The names an administrator may add for one developer's programs
+/// (`packages/developers/USER.names`), which none has by default: the
+/// session's own key ring (devsign's `keyring`, never `keyring.admin`),
+/// Bluetooth as a user's (never `bluetooth.admin`), settings read (never
+/// `settings.change` or `settings.admin`). Nothing that administers.
+pub const EXTRA: [&str; 3] = ["bluetooth", "keyring", "settings"];
+
+/// Every name a user's list may say, sorted: [`ALLOWED`] and [`EXTRA`].
+/// What a program is given of them is cut to its user's set
+/// ([`names`], else [`ALLOWED`]) and then to the session's.
+pub const GRANTABLE: [&str; 13] = ["audio", "bluetooth", "dev", "files", "files.look", "init", "keyring", "net", "proc", "settings", "tmp", "tmp.look", "windows"];
+
+/// An administrator's set for one developer, from the disk's root:
+/// `packages/developers/USER.names`.
+pub const NAMES_SUFFIX: &str = ".names";
+/// The longest set file taken.
+pub const NAMES_MAX: usize = 1024;
 
 /// A user's name as a list may have it: the users crate's rule
 /// (`users::valid_name`, which `useradd` keeps), written again here so
@@ -64,11 +86,52 @@ pub fn allowed(name: &str) -> Option<&'static str> {
     ALLOWED.binary_search(&name).ok().map(|at| ALLOWED[at])
 }
 
+/// A name a user's list may say: one of [`GRANTABLE`], as its static
+/// string.
+pub fn grantable(name: &str) -> Option<&'static str> {
+    GRANTABLE.binary_search(&name).ok().map(|at| GRANTABLE[at])
+}
+
+/// An administrator's set for one developer (`USER.names`) read: a name
+/// a line, each one of [`GRANTABLE`], each once; blank lines and lines
+/// starting '#' are not names. Strict: a set with a name not known, or
+/// one twice, is refused whole, saying the name - a set half taken is
+/// not what the administrator wrote. An empty set is a set: that
+/// developer's programs get no names.
+pub fn names(bytes: &[u8]) -> Result<Vec<&'static str>, String> {
+    if bytes.len() > NAMES_MAX {
+        return Err(String::from("larger than a set of names may be"));
+    }
+    let text = core::str::from_utf8(bytes).map_err(|_| String::from("not text"))?;
+    let mut set: Vec<&'static str> = Vec::new();
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let name = grantable(line).ok_or_else(|| alloc::format!("\"{line}\" is no name a user's program may be given"))?;
+        if set.contains(&name) {
+            return Err(alloc::format!("\"{line}\" twice"));
+        }
+        set.push(name);
+    }
+    set.sort_unstable();
+    Ok(set)
+}
+
+/// A program's names cut to `set` (its user's): each kept whose second
+/// half - the name the session holds, `files.look` in `files=files.look`
+/// - is in the set. The names cut, by that half, second.
+pub fn cut(uses: &[(&'static str, &'static str)], set: &[&'static str]) -> (Vec<(&'static str, &'static str)>, Vec<&'static str>) {
+    let (kept, dropped): (Vec<_>, Vec<_>) = uses.iter().partition(|(_, from)| set.contains(from));
+    (kept, dropped.into_iter().map(|(_, from)| from).collect())
+}
+
 /// A program in a user's list, with its names.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct UserProgram {
     pub program: Program,
-    /// (its name for it, the name given), each from [`ALLOWED`].
+    /// (its name for it, the name given), each from [`GRANTABLE`].
     pub uses: Vec<(&'static str, &'static str)>,
 }
 
@@ -80,14 +143,16 @@ pub struct UserPrograms {
     pub programs: Vec<UserProgram>,
 }
 
-/// A manifest's names checked for a user's program: each side allowed,
+/// A manifest's names checked for a user's program: each side one a
+/// user's list may say ([`GRANTABLE`]: [`ALLOWED`], or [`EXTRA`] for an
+/// administrator to give),
 /// each given name once, at most USES_MAX. The first refused, as a
 /// word to say, if one is.
 pub fn uses<'a>(names: &[(&'a str, &'a str)]) -> Result<Vec<(&'static str, &'static str)>, &'a str> {
     let mut out: Vec<(&'static str, &'static str)> = Vec::new();
     for &(given, from) in names {
-        let given_ok = allowed(given).ok_or(given)?;
-        let from_ok = allowed(from).ok_or(from)?;
+        let given_ok = grantable(given).ok_or(given)?;
+        let from_ok = grantable(from).ok_or(from)?;
         if out.iter().any(|&(was, _)| was == given_ok) || out.len() == USES_MAX {
             return Err(given);
         }

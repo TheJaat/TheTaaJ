@@ -62,6 +62,104 @@ pub const CHANNELS_MAX: u8 = 8;
 /// (24 bits used) or 16-bit - both little-endian, left then right.
 pub const CARD_BITS: [u8; 2] = [32, 16];
 
+/// Speaker positions (K242's surround, audio-k239-k242-1): the bits of
+/// a channel layout, which are WAVE_FORMAT_EXTENSIBLE's `dwChannelMask`
+/// bits (Microsoft's KSAUDIO_SPEAKER_* - the numbers every WAVE file,
+/// FLAC's WAVEFORMATEXTENSIBLE_CHANNEL_MASK tag and abi::audio's START
+/// use). A stream's channels come in the order of their bits, lowest
+/// first.
+pub mod speaker {
+    pub const FL: u32 = 0x1;
+    pub const FR: u32 = 0x2;
+    pub const FC: u32 = 0x4;
+    pub const LFE: u32 = 0x8;
+    pub const BL: u32 = 0x10;
+    pub const BR: u32 = 0x20;
+    pub const FLC: u32 = 0x40;
+    pub const FRC: u32 = 0x80;
+    pub const BC: u32 = 0x100;
+    pub const SL: u32 = 0x200;
+    pub const SR: u32 = 0x400;
+    /// Every position this mixer knows: the eleven above. (WAVE's
+    /// higher bits - the top speakers - are refused, not guessed at.)
+    pub const KNOWN: u32 = 0x7FF;
+}
+
+/// Which speaker each of a stream's channels is for (`speaker` bits; a
+/// channel per bit, in the bits' order).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Layout(pub u32);
+
+impl Layout {
+    /// One channel: heard from the front, in both of a pair of speakers
+    /// at full (as before K242's layouts - see `DownMix`).
+    pub const MONO: Layout = Layout(speaker::FC);
+    pub const STEREO: Layout = Layout(speaker::FL | speaker::FR);
+    /// Four: the front pair and the back pair.
+    pub const QUAD: Layout = Layout(speaker::FL | speaker::FR | speaker::BL | speaker::BR);
+    /// 5.1: FL FR FC LFE BL BR.
+    pub const SURROUND_51: Layout = Layout(speaker::FL | speaker::FR | speaker::FC | speaker::LFE | speaker::BL | speaker::BR);
+    /// 7.1: FL FR FC LFE BL BR SL SR.
+    pub const SURROUND_71: Layout = Layout(Layout::SURROUND_51.0 | speaker::SL | speaker::SR);
+
+    /// What a stream of `channels` channels is when it does not say
+    /// (START's old five or six bytes): the WAVE and FLAC orders -
+    ///
+    /// ```text
+    ///   1: mono            2: FL FR             3: FL FR FC
+    ///   4: FL FR BL BR     5: FL FR FC BL BR    6: FL FR FC LFE BL BR (5.1)
+    ///   7: FL FR FC LFE BC SL SR (6.1)          8: FL FR FC LFE BL BR SL SR (7.1)
+    /// ```
+    pub const fn default_for(channels: u8) -> Option<Layout> {
+        use speaker::*;
+        Some(Layout(match channels {
+            1 => FC,
+            2 => FL | FR,
+            3 => FL | FR | FC,
+            4 => FL | FR | BL | BR,
+            5 => FL | FR | FC | BL | BR,
+            6 => FL | FR | FC | LFE | BL | BR,
+            7 => FL | FR | FC | LFE | BC | SL | SR,
+            8 => FL | FR | FC | LFE | BL | BR | SL | SR,
+            _ => return None,
+        }))
+    }
+
+    /// The layout `mask` says for `channels`: 0 is the default for the
+    /// count; otherwise only known positions, one bit a channel. None
+    /// for anything else (read untrusted: START's bytes).
+    pub const fn of(channels: u8, mask: u32) -> Option<Layout> {
+        if mask == 0 {
+            return Layout::default_for(channels);
+        }
+        if mask & !speaker::KNOWN != 0 || mask.count_ones() != channels as u32 || channels == 0 || channels > CHANNELS_MAX {
+            return None;
+        }
+        Some(Layout(mask))
+    }
+
+    pub const fn channels(self) -> usize {
+        self.0.count_ones() as usize
+    }
+
+    pub const fn has(self, position: u32) -> bool {
+        self.0 & position != 0
+    }
+
+    /// The channel `position` is, in a stream of this layout.
+    pub const fn index(self, position: u32) -> Option<usize> {
+        if !self.has(position) {
+            return None;
+        }
+        Some((self.0 & (position - 1)).count_ones() as usize)
+    }
+
+    /// The positions, in the channels' order.
+    pub fn positions(self) -> impl Iterator<Item = u32> {
+        (0..11).map(|bit| 1u32 << bit).filter(move |&p| self.0 & p != 0)
+    }
+}
+
 /// A program's sound, as it says in START.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Format {
@@ -69,14 +167,24 @@ pub struct Format {
     pub channels: u8,
     /// 16, 24 (three bytes) or 32 (four).
     pub bits: u8,
+    /// Its channels' speakers (audio-k239-k242-1): START's layout, else
+    /// the default for the count (`Layout::default_for`).
+    pub layout: Layout,
 }
 
 impl Format {
     /// None for a rate outside 1 Hz to 192 kHz, no channels or more
     /// than eight, or a sample size other than 16, 24 or 32.
     pub fn new(rate: u32, channels: u8, bits: u8) -> Option<Format> {
+        Format::with_layout(rate, channels, bits, 0)
+    }
+
+    /// As `new`, the channels' speakers `mask` (`Layout::of`: 0 is the
+    /// default for the count).
+    pub fn with_layout(rate: u32, channels: u8, bits: u8, mask: u32) -> Option<Format> {
         let ok = (1..=192_000).contains(&rate) && (1..=CHANNELS_MAX).contains(&channels) && matches!(bits, 16 | 24 | 32);
-        ok.then_some(Format { rate, channels, bits })
+        let layout = Layout::of(channels, mask)?;
+        ok.then_some(Format { rate, channels, bits, layout })
     }
 
     pub const fn sample_bytes(&self) -> usize {
@@ -88,13 +196,50 @@ impl Format {
     }
 
     /// From START's payload: the rate (4 bytes), the channels, and - if
-    /// there - the bits (K242; 16 without).
+    /// there - the bits (K242; 16 without), and after them the layout
+    /// (audio-k239-k242-1: a u32 LE of `speaker` bits, 0 for the
+    /// default; without it, the default - so an old program's stereo is
+    /// stereo, and its 5.1 the WAVE order's, as before).
     pub fn from_start(payload: &[u8]) -> Option<Format> {
         match *payload {
             [a, b, c, d, channels] => Format::new(u32::from_le_bytes([a, b, c, d]), channels, 16),
             [a, b, c, d, channels, bits] => Format::new(u32::from_le_bytes([a, b, c, d]), channels, bits),
+            [a, b, c, d, channels, bits, m0, m1, m2, m3] => Format::with_layout(u32::from_le_bytes([a, b, c, d]), channels, bits, u32::from_le_bytes([m0, m1, m2, m3])),
             _ => None,
         }
+    }
+
+    /// START's payload for this format (the inverse of `from_start`):
+    /// the old five or six bytes when the layout is the default for the
+    /// count - every driver takes those - else the ten.
+    pub fn start_payload(&self, out: &mut [u8; 10]) -> usize {
+        out[..4].copy_from_slice(&self.rate.to_le_bytes());
+        out[4] = self.channels;
+        out[5] = self.bits;
+        if Layout::default_for(self.channels) != Some(self.layout) {
+            out[6..10].copy_from_slice(&self.layout.0.to_le_bytes());
+            10
+        } else if self.bits == 16 {
+            5
+        } else {
+            6
+        }
+    }
+
+    /// START's payload as the audio service asks a card for it
+    /// (audio-k239-k242-1, bug 8): more than two channels always with
+    /// their layout - ten bytes - even the default 5.1 or 7.1. A driver
+    /// from before layouts takes five or six bytes of any 1 to 8
+    /// channels (K242) and folds them to its speaker itself; asked in
+    /// ten, it says BAD_REQUEST, and the service folds for it, at its
+    /// own speaker's channels. Two channels or one: as `start_payload`.
+    pub fn card_start_payload(&self, out: &mut [u8; 10]) -> usize {
+        let n = self.start_payload(out);
+        if self.channels > 2 && n < 10 {
+            out[6..10].copy_from_slice(&self.layout.0.to_le_bytes());
+            return 10;
+        }
+        n
     }
 }
 
@@ -111,42 +256,227 @@ pub fn read_sample(b: &[u8]) -> i32 {
 const MINUS_3DB: i64 = 11_585;
 const ONE_Q14: i64 = 1 << 14;
 
-/// Each channel's weight in the left side and in the right, Q14, for 3
-/// to 8 channels in the WAVE/FLAC orders:
+/// A stream's channels made another layout's (K242; audio-k239-k242-1
+/// made it any layout to any, not only to two): each output channel a
+/// weighted sum of the input's, Q14, divided by the row's own scale.
 ///
-/// ```text
-///   3: FL FR FC        4: FL FR BL BR      5: FL FR FC BL BR
-///   6: FL FR FC LFE BL BR (5.1)            7: FL FR FC LFE BC SL SR
-///   8: FL FR FC LFE BL BR SL SR (7.1)
-/// ```
-fn weights(channels: u8) -> ([i64; 8], [i64; 8]) {
-    let (c, s, o) = (MINUS_3DB, MINUS_3DB, ONE_Q14);
-    // 6.1's back centre is behind the listener: half into each side.
-    let bc = ONE_Q14 / 2;
-    match channels {
-        3 => ([o, 0, c, 0, 0, 0, 0, 0], [0, o, c, 0, 0, 0, 0, 0]),
-        4 => ([o, 0, s, 0, 0, 0, 0, 0], [0, o, 0, s, 0, 0, 0, 0]),
-        5 => ([o, 0, c, s, 0, 0, 0, 0], [0, o, c, 0, s, 0, 0, 0]),
-        6 => ([o, 0, c, 0, s, 0, 0, 0], [0, o, c, 0, 0, s, 0, 0]),
-        7 => ([o, 0, c, 0, bc, s, 0, 0], [0, o, c, 0, bc, 0, s, 0]),
-        _ => ([o, 0, c, 0, s, 0, s, 0], [0, o, c, 0, 0, s, 0, s]),
+/// Where each input speaker goes, if the output has no speaker there
+/// (ITU-R BS.775's down-mix, as K242's stereo fold had it):
+///
+/// - the centre (FC) into the front pair at -3 dB each;
+/// - the LFE dropped (a speaker set without a sub has no place for
+///   it: BS.775 leaves it out);
+/// - a back speaker (BL, BR) to the side one on its side if there is
+///   one, else into the front one at -3 dB; a side one (SL, SR) to the
+///   back one, else into the front at -3 dB;
+/// - the back centre (BC) into the back pair at -3 dB, else the side
+///   pair at -3 dB, else half into each front speaker (6.1's fold);
+/// - the front-of-centre pair (FLC, FRC) to their front speaker;
+/// - one channel alone (mono) to the front pair at full, as it always
+///   was - not to a centre speaker, so that a mono sound is as loud,
+///   and from the same place, on every card.
+///
+/// Each output row is then scaled down by its weights' sum, if that is
+/// more than one: every channel at full volume is full volume, never
+/// clipped (5.1 to two: the front at 0.414, the centre and surrounds at
+/// 0.293). A speaker the input has and the output too passes at 1 - a
+/// layout to itself is a copy, bit for bit.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DownMix {
+    from: Layout,
+    to: Layout,
+    /// weights[out][in], Q14.
+    weights: [[i64; CHANNELS_MAX as usize]; CHANNELS_MAX as usize],
+    /// Each row's divisor: its weights' sum, at least one (Q14).
+    scale: [i64; CHANNELS_MAX as usize],
+}
+
+impl DownMix {
+    pub fn new(from: Layout, to: Layout) -> DownMix {
+        use speaker::*;
+        let mut weights = [[0i64; CHANNELS_MAX as usize]; CHANNELS_MAX as usize];
+        let mut put = |position: u32, input: usize, weight: i64| {
+            if let Some(out) = to.index(position) {
+                weights[out][input] += weight;
+            }
+        };
+        for (input, position) in from.positions().enumerate() {
+            if from == Layout::MONO {
+                put(FL, input, ONE_Q14);
+                put(FR, input, ONE_Q14);
+                if !to.has(FL) && !to.has(FR) {
+                    put(FC, input, ONE_Q14);
+                }
+                continue;
+            }
+            if to.has(position) {
+                put(position, input, ONE_Q14);
+                continue;
+            }
+            let (c, half) = (MINUS_3DB, ONE_Q14 / 2);
+            match position {
+                FC => {
+                    put(FL, input, c);
+                    put(FR, input, c);
+                }
+                LFE => {}
+                BL | BR | SL | SR => {
+                    let left = position == BL || position == SL;
+                    let other = match position {
+                        BL => SL,
+                        BR => SR,
+                        SL => BL,
+                        _ => BR,
+                    };
+                    if to.has(other) {
+                        put(other, input, ONE_Q14);
+                    } else {
+                        put(if left { FL } else { FR }, input, c);
+                    }
+                }
+                BC => {
+                    if to.has(BL) && to.has(BR) {
+                        put(BL, input, c);
+                        put(BR, input, c);
+                    } else if to.has(SL) && to.has(SR) {
+                        put(SL, input, c);
+                        put(SR, input, c);
+                    } else {
+                        put(FL, input, half);
+                        put(FR, input, half);
+                    }
+                }
+                FLC => put(FL, input, ONE_Q14),
+                FRC => put(FR, input, ONE_Q14),
+                // The front pair itself, on an output without it (a
+                // centre speaker alone): there, at -3 dB each.
+                _ => put(FC, input, c),
+            }
+        }
+        let mut scale = [ONE_Q14; CHANNELS_MAX as usize];
+        for (row, s) in weights.iter().zip(scale.iter_mut()) {
+            *s = row.iter().sum::<i64>().max(ONE_Q14);
+        }
+        DownMix { from, to, weights, scale }
+    }
+
+    pub fn from(&self) -> Layout {
+        self.from
+    }
+
+    pub fn to(&self) -> Layout {
+        self.to
+    }
+
+    /// One output row's weights as fractions (for the tests and for a
+    /// reader: `weights[out][in]` / its scale).
+    pub fn weight(&self, out: usize, input: usize) -> f64 {
+        self.weights[out][input] as f64 / self.scale[out] as f64
+    }
+
+    /// One frame (`from`'s channels, 24-bit) into `out` (`to`'s).
+    pub fn apply(&self, input: &[i32], out: &mut [i32]) {
+        if self.from == self.to {
+            out[..input.len()].copy_from_slice(input);
+            return;
+        }
+        for (o, slot) in out.iter_mut().take(self.to.channels()).enumerate() {
+            let row = &self.weights[o];
+            let sum: i64 = input.iter().zip(row).map(|(&x, &w)| i64::from(x) * w).sum();
+            *slot = (sum / self.scale[o]) as i32;
+        }
     }
 }
 
-/// One frame of 1 to 8 samples (24-bit) folded to stereo.
+/// One frame of 1 to 8 samples (24-bit), in the default layout for
+/// their count, folded to stereo.
 pub fn down_mix(samples: &[i32]) -> Frame {
-    match samples.len() {
-        0 => (0, 0),
-        1 => (samples[0], samples[0]),
-        2 => (samples[0], samples[1]),
-        n => {
-            let (l, r) = weights(n.min(8) as u8);
-            // Scaled by the sum of a side's weights: every channel at
-            // full volume is full volume.
-            let norm: i64 = l.iter().sum();
-            let side = |w: &[i64; 8]| (samples.iter().zip(w).map(|(&x, &w)| i64::from(x) * w).sum::<i64>() / norm) as i32;
-            (side(&l), side(&r))
+    let Some(from) = Layout::default_for(samples.len() as u8) else { return (0, 0) };
+    let mut out = [0i32; 2];
+    DownMix::new(from, Layout::STEREO).apply(samples, &mut out);
+    (out[0], out[1])
+}
+
+/// Frames of a layout's channels, queued (the mixer's, audio-k239-k242-1:
+/// a stream made the card's channels waits here) - interleaved, so a
+/// stereo card's queue is as small as K242's `VecDeque<Frame>` was.
+#[derive(Clone, Debug, Default)]
+pub struct Queue {
+    samples: VecDeque<i32>,
+    channels: usize,
+}
+
+impl Queue {
+    pub fn new(channels: usize) -> Queue {
+        Queue { samples: VecDeque::new(), channels: channels.clamp(1, CHANNELS_MAX as usize) }
+    }
+
+    pub fn channels(&self) -> usize {
+        self.channels
+    }
+
+    /// Frames queued.
+    pub fn len(&self) -> usize {
+        self.samples.len() / self.channels
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.samples.is_empty()
+    }
+
+    pub fn clear(&mut self) {
+        self.samples.clear();
+    }
+
+    /// One frame (its first `channels` samples) at the end.
+    pub fn push(&mut self, frame: &[i32]) {
+        self.samples.extend(frame[..self.channels].iter().copied());
+    }
+
+    /// The first frame, taken off.
+    pub fn pop(&mut self) -> Option<[i32; CHANNELS_MAX as usize]> {
+        if self.is_empty() {
+            return None;
         }
+        let mut frame = [0i32; CHANNELS_MAX as usize];
+        for slot in frame.iter_mut().take(self.channels) {
+            *slot = self.samples.pop_front().unwrap_or(0);
+        }
+        Some(frame)
+    }
+
+    /// Up to `frames` frames taken off and added into `sums` (the same
+    /// channels, interleaved) at `gain`; how many.
+    pub fn take_into(&mut self, sums: &mut [i64], frames: usize, gain: u32) -> usize {
+        let n = frames.min(self.len()).min(sums.len() / self.channels);
+        for (sum, x) in sums.iter_mut().zip(self.samples.drain(..n * self.channels)) {
+            *sum += scaled(i64::from(x), gain);
+        }
+        n
+    }
+
+    /// Every frame queued made `mix`'s layout (a card of other channels
+    /// took the sound: K240's switch, audio-k239-k242-1).
+    pub fn remap(&mut self, mix: &DownMix) {
+        let (from, to) = (mix.from().channels(), mix.to().channels());
+        if from != self.channels {
+            self.samples.clear();
+            self.channels = to.max(1);
+            return;
+        }
+        let mut out = VecDeque::with_capacity(self.len() * to);
+        let mut frame = [0i32; CHANNELS_MAX as usize];
+        for input in self.samples.make_contiguous().chunks_exact(from) {
+            mix.apply(input, &mut frame);
+            out.extend(frame[..to].iter().copied());
+        }
+        self.samples = out;
+        self.channels = to.max(1);
+    }
+
+    /// The frames as stereo pairs (tests; a stereo queue).
+    pub fn pairs(&self) -> Vec<Frame> {
+        self.samples.iter().copied().collect::<Vec<i32>>().chunks_exact(self.channels).map(|f| (f[0], *f.get(1).unwrap_or(&f[0]))).collect()
     }
 }
 
@@ -283,25 +613,29 @@ static UP: [i32; WEIGHTS] = {
 };
 
 /// The rate changed: the windowed-sinc filter run over the frames as
-/// they come (see the module comment).
+/// they come (see the module comment) - of any number of channels
+/// (audio-k239-k242-1: the output's, after the down-mix, so a 7.1
+/// stream for a stereo card costs what a stereo one does).
 #[derive(Debug, Clone)]
 struct Sinc {
     from: u64,
     to: u64,
+    /// Channels a frame.
+    channels: usize,
     /// The next output frame is `at` frames and `rem / to` of one past
-    /// `history[HALF - 1]` - kept exactly, so that N frames in are
-    /// exactly ceil(N * to / from) out, however they come.
+    /// frame HALF - 1 of `history` - kept exactly, so that N frames in
+    /// are exactly ceil(N * to / from) out, however they come.
     at: usize,
     rem: u64,
-    /// Input frames the filter still needs; HALF - 1 of silence before
-    /// the first.
-    history: VecDeque<Frame>,
+    /// Input frames the filter still needs, interleaved; HALF - 1 of
+    /// silence before the first.
+    history: VecDeque<i32>,
     /// Going down: this rate's own filter (`UP` otherwise).
     table: Option<Vec<i32>>,
 }
 
 impl Sinc {
-    fn new(from: u32, to: u32) -> Sinc {
+    fn new(from: u32, to: u32, channels: usize) -> Sinc {
         // Below the lower of the two Nyquist frequencies: nothing the
         // output cannot carry is let through, nothing folds back.
         let table = (to < from).then(|| {
@@ -309,35 +643,46 @@ impl Sinc {
             fill(0.5 * f64::from(to) / f64::from(from), &mut table);
             table
         });
-        let mut sinc = Sinc { from: u64::from(from), to: u64::from(to), at: 0, rem: 0, history: VecDeque::new(), table };
+        let mut sinc = Sinc { from: u64::from(from), to: u64::from(to), channels, at: 0, rem: 0, history: VecDeque::new(), table };
         sinc.reset();
         sinc
     }
 
     fn reset(&mut self) {
         self.history.clear();
-        self.history.extend(core::iter::repeat_n((0, 0), HALF - 1));
+        self.history.extend(core::iter::repeat_n(0, (HALF - 1) * self.channels));
         self.at = 0;
         self.rem = 0;
     }
 
-    fn one(&self) -> Frame {
+    /// Frames in `history`.
+    fn frames(&self) -> usize {
+        self.history.len() / self.channels
+    }
+
+    fn one(&self) -> [i32; CHANNELS_MAX as usize] {
         let table: &[i32] = self.table.as_deref().unwrap_or(&UP);
         // Where between two rows, in 16-bit fixed point.
         let position = self.rem * (PHASES as u64) * 65_536 / self.to;
         let p = ((position >> 16) as usize).min(PHASES - 1);
         let w = (position - ((p as u64) << 16)).min(65_536) as i64;
         let (a, b) = (&table[p * TAPS..(p + 1) * TAPS], &table[(p + 1) * TAPS..(p + 2) * TAPS]);
-        let (mut l, mut r) = (0i64, 0i64);
+        let mut sums = [0i64; CHANNELS_MAX as usize];
+        let n = self.channels;
         for j in 0..TAPS {
             let (a, b) = (i64::from(a[j]), i64::from(b[j]));
             let weight = a + (((b - a) * w) >> 16);
-            let (x, y) = self.history[self.at + j];
-            l += weight * i64::from(x);
-            r += weight * i64::from(y);
+            let at = (self.at + j) * n;
+            for (c, sum) in sums.iter_mut().take(n).enumerate() {
+                *sum += weight * i64::from(self.history[at + c]);
+            }
         }
         let back = |v: i64| ((v + (1 << 29)) >> 30).clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
-        (back(l), back(r))
+        let mut out = [0i32; CHANNELS_MAX as usize];
+        for (o, &sum) in out.iter_mut().zip(sums.iter()).take(n) {
+            *o = back(sum);
+        }
+        out
     }
 
     fn advance(&mut self) {
@@ -346,14 +691,14 @@ impl Sinc {
         self.rem %= self.to;
     }
 
-    fn push(&mut self, frame: Frame, out: &mut VecDeque<Frame>) {
-        self.history.push_back(frame);
-        while self.at + TAPS <= self.history.len() {
-            out.push_back(self.one());
+    fn push(&mut self, frame: &[i32], out: &mut impl FnMut(&[i32])) {
+        self.history.extend(frame[..self.channels].iter().copied());
+        while self.at + TAPS <= self.frames() {
+            out(&self.one()[..self.channels]);
             self.advance();
             if self.at > 0 {
-                let drop = self.at.min(self.history.len());
-                self.history.drain(..drop);
+                let drop = self.at.min(self.frames());
+                self.history.drain(..drop * self.channels);
                 self.at -= drop;
             }
         }
@@ -361,22 +706,38 @@ impl Sinc {
 
     /// The output frames that fall before the input's end, the filter
     /// run on silence past it.
-    fn finish(&mut self, out: &mut VecDeque<Frame>) {
-        let end = self.history.len() - (HALF - 1);
-        self.history.extend(core::iter::repeat_n((0, 0), TAPS));
+    fn finish(&mut self, out: &mut impl FnMut(&[i32])) {
+        let end = self.frames() - (HALF - 1);
+        self.history.extend(core::iter::repeat_n(0, TAPS * self.channels));
         while self.at < end {
-            out.push_back(self.one());
+            out(&self.one()[..self.channels]);
             self.advance();
         }
         self.reset();
     }
+
+    /// What it holds made another layout's (`mix`): the card changed
+    /// under a playing stream.
+    fn remap(&mut self, mix: &DownMix) {
+        let to = mix.to().channels();
+        let mut history = VecDeque::with_capacity(self.frames() * to);
+        let mut frame = [0i32; CHANNELS_MAX as usize];
+        for input in self.history.make_contiguous().chunks_exact(self.channels) {
+            mix.apply(input, &mut frame);
+            history.extend(frame[..to].iter().copied());
+        }
+        self.history = history;
+        self.channels = to;
+    }
 }
 
-/// One program's sound, made the mixer's rate, stereo and 24-bit as it
-/// comes.
+/// One program's sound, made the mixer's rate, its output's channels
+/// (stereo, or the card's: audio-k239-k242-1) and 24-bit as it comes.
 #[derive(Debug, Clone)]
 pub struct Resampler {
     format: Format,
+    /// Its channels made these (`DownMix`), before the rate is changed.
+    mix: DownMix,
     /// None at the output's own rate: passed through.
     sinc: Option<Sinc>,
     /// A frame's bytes split between two pushes.
@@ -397,22 +758,57 @@ impl Resampler {
         Resampler::of(Format::new(rate, channels, 16)?, to)
     }
 
-    /// Sound in `format`, to the rate `to` (1 Hz to 192 kHz).
+    /// Sound in `format`, to the rate `to` (1 Hz to 192 kHz), stereo.
     pub fn of(format: Format, to: u32) -> Option<Resampler> {
-        if !(1..=192_000).contains(&to) {
+        Resampler::to_layout(format, to, Layout::STEREO)
+    }
+
+    /// Sound in `format`, to the rate `to` and the channels of `out`
+    /// (the mixer's: the card's layout).
+    pub fn to_layout(format: Format, to: u32, out: Layout) -> Option<Resampler> {
+        if !(1..=192_000).contains(&to) || out.channels() == 0 {
             return None;
         }
-        let sinc = (format.rate != to).then(|| Sinc::new(format.rate, to));
-        Some(Resampler { format, sinc, partial: [0; 32], partial_length: 0 })
+        let sinc = (format.rate != to).then(|| Sinc::new(format.rate, to, out.channels()));
+        Some(Resampler { format, mix: DownMix::new(format.layout, out), sinc, partial: [0; 32], partial_length: 0 })
     }
 
     pub fn format(&self) -> Format {
         self.format
     }
 
+    /// The layout it makes.
+    pub fn output(&self) -> Layout {
+        self.mix.to()
+    }
+
+    /// From now on, `out`'s channels (the card changed: K240's switch to
+    /// a card of other channels); what the filter holds made `out`'s too.
+    pub fn set_output(&mut self, out: Layout) {
+        let old = self.mix.to();
+        if old == out {
+            return;
+        }
+        if let Some(sinc) = self.sinc.as_mut() {
+            sinc.remap(&DownMix::new(old, out));
+        }
+        self.mix = DownMix::new(self.format.layout, out);
+    }
+
     /// `bytes` (interleaved, little-endian; split anywhere, even inside
-    /// a frame) made frames of the mixer's, into `out`.
-    pub fn push(&mut self, mut bytes: &[u8], out: &mut VecDeque<Frame>) {
+    /// a frame) made stereo frames of the mixer's, into `out`. For a
+    /// stereo output (`of`, `new`, `between`): the others' first two
+    /// channels.
+    pub fn push(&mut self, bytes: &[u8], out: &mut VecDeque<Frame>) {
+        self.feed(bytes, &mut |f: &[i32]| out.push_back((f[0], *f.get(1).unwrap_or(&f[0]))));
+    }
+
+    /// `bytes` made frames of the output's layout, into `out`.
+    pub fn push_queue(&mut self, bytes: &[u8], out: &mut Queue) {
+        self.feed(bytes, &mut |f: &[i32]| out.push(f));
+    }
+
+    fn feed(&mut self, mut bytes: &[u8], out: &mut impl FnMut(&[i32])) {
         let size = self.format.frame_bytes();
         // A frame begun in the last push.
         if self.partial_length > 0 {
@@ -436,23 +832,34 @@ impl Resampler {
         self.partial_length = rest.len();
     }
 
-    fn frame(&mut self, bytes: &[u8], out: &mut VecDeque<Frame>) {
+    fn frame(&mut self, bytes: &[u8], out: &mut impl FnMut(&[i32])) {
         let mut samples = [0i32; CHANNELS_MAX as usize];
         let width = self.format.sample_bytes();
         let channels = usize::from(self.format.channels);
         for (n, sample) in samples.iter_mut().take(channels).enumerate() {
             *sample = read_sample(&bytes[n * width..(n + 1) * width]);
         }
-        let frame = down_mix(&samples[..channels]);
+        let mut made = [0i32; CHANNELS_MAX as usize];
+        self.mix.apply(&samples[..channels], &mut made);
+        let made = &made[..self.mix.to().channels()];
         match self.sinc.as_mut() {
-            Some(sinc) => sinc.push(frame, out),
-            None => out.push_back(frame),
+            Some(sinc) => sinc.push(made, out),
+            None => out(made),
         }
     }
 
     /// No more is coming: the output frames up to the sound's end (so
     /// that its length is kept: N frames at half the rate are 2N).
     pub fn finish(&mut self, out: &mut VecDeque<Frame>) {
+        self.end(&mut |f: &[i32]| out.push_back((f[0], *f.get(1).unwrap_or(&f[0]))));
+    }
+
+    /// `finish`, into a queue of the output's layout.
+    pub fn finish_queue(&mut self, out: &mut Queue) {
+        self.end(&mut |f: &[i32]| out.push(f));
+    }
+
+    fn end(&mut self, out: &mut impl FnMut(&[i32])) {
         if let Some(sinc) = self.sinc.as_mut() {
             sinc.finish(out);
         }
@@ -496,6 +903,16 @@ pub fn add(sum: &mut Sum, frame: Frame, gain: u32) {
 }
 
 /// The bytes a frame takes in a card format (`CARD_BITS`).
+/// The bytes a frame of `channels` takes in a card format.
+pub const fn card_frame_bytes_n(bits: u8, channels: usize) -> usize {
+    if bits > 16 {
+        4 * channels
+    } else {
+        2 * channels
+    }
+}
+
+/// The bytes a stereo frame takes in a card format (`CARD_BITS`).
 pub const fn card_frame_bytes(bits: u8) -> usize {
     if bits > 16 {
         8
@@ -512,8 +929,9 @@ pub struct Dither {
     /// The noise's state.
     noise: u32,
     /// The shaper's memory (noise-shape-1): each channel's last
-    /// `SHAPE.len()` errors, newest first, in 24-bit units.
-    errors: [[i32; SHAPE_TAPS]; 2],
+    /// `SHAPE.len()` errors, newest first, in 24-bit units - for up to
+    /// eight channels (audio-k239-k242-1: a surround card's).
+    errors: [[i32; SHAPE_TAPS]; CHANNELS_MAX as usize],
 }
 
 /// How many past errors the noise shaper weighs (`SHAPE`).
@@ -544,13 +962,13 @@ const ERROR_MAX: i32 = 2 * 256;
 
 impl Dither {
     pub const fn new() -> Dither {
-        Dither { noise: 0x9E37_79B9, errors: [[0; SHAPE_TAPS]; 2] }
+        Dither { noise: 0x9E37_79B9, errors: [[0; SHAPE_TAPS]; CHANNELS_MAX as usize] }
     }
 
     /// The shaper's memory forgotten (noise-shape-1): when a new sound
     /// starts after silence, the errors of the last one mean nothing.
     pub fn reset(&mut self) {
-        self.errors = [[0; SHAPE_TAPS]; 2];
+        self.errors = [[0; SHAPE_TAPS]; CHANNELS_MAX as usize];
     }
 
     /// Triangular noise of one 16-bit step each way, in 24-bit units
@@ -581,7 +999,8 @@ impl Dither {
         ((x + 128 + self.tpdf()) >> 8).clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16
     }
 
-    /// A 24-bit sample of `channel` (0 left, 1 right; more is right)
+    /// A 24-bit sample of `channel` (0 left, 1 right, up to 7 on a
+    /// surround card; more is the eighth)
     /// made 16 bits as `narrow` does, but with its noise shaped
     /// (noise-shape-1, `SHAPE`): the hiss moved from where hearing is
     /// keen to where it is dull. As in `narrow`, a sample with no bits
@@ -590,7 +1009,7 @@ impl Dither {
     /// not a shaped hiss dying away, and a 16-bit file at its own
     /// volume reaches the card bit for bit.
     pub fn narrow_shaped(&mut self, channel: usize, x: i32) -> i16 {
-        let channel = channel.min(1);
+        let channel = channel.min(CHANNELS_MAX as usize - 1);
         if x & 0xFF == 0 {
             self.errors[channel] = [0; SHAPE_TAPS];
             return (x >> 8) as i16;
@@ -654,6 +1073,148 @@ pub fn mix<'a>(streams: impl Iterator<Item = (&'a mut VecDeque<Frame>, u32)>, fr
     }
     for (n, sum) in sums.into_iter().enumerate() {
         clip((scaled(sum.0, master), scaled(sum.1, master)), bits, dither, &mut out[size * n..size * (n + 1)]);
+    }
+}
+
+/// One frame's sums (any number of channels) as the card's bytes,
+/// clipped as `clip` does; the bytes written.
+pub fn clip_n(sums: &[i64], bits: u8, dither: &mut Dither, out: &mut [u8]) -> usize {
+    let one = |x: i64| x.clamp(-i64::from(FULL), i64::from(FULL) - 1) as i32;
+    let mut at = 0;
+    for (channel, &sum) in sums.iter().enumerate() {
+        let x = one(sum);
+        if bits > 16 {
+            out[at..at + 4].copy_from_slice(&(x << 8).to_le_bytes());
+            at += 4;
+        } else {
+            out[at..at + 2].copy_from_slice(&dither.narrow_shaped(channel, x).to_le_bytes());
+            at += 2;
+        }
+    }
+    at
+}
+
+/// `mix` for queues of `channels` channels (the mixer's since
+/// audio-k239-k242-1: the card's layout): `frames` frames of each
+/// stream at its gain, added, made `master`'s volume and clipped into
+/// `out` - silence where a stream has run dry. On a stereo card the
+/// bytes are `mix`'s, to the bit.
+pub fn mix_queues<'a>(streams: impl Iterator<Item = (&'a mut Queue, u32)>, frames: usize, channels: usize, master: u32, bits: u8, dither: &mut Dither, out: &mut [u8]) {
+    let size = card_frame_bytes_n(bits, channels);
+    assert!(out.len() >= size * frames);
+    let mut sums = alloc::vec![0i64; frames * channels];
+    for (stream, gain) in streams {
+        if stream.channels() == channels {
+            stream.take_into(&mut sums, frames, gain);
+        }
+    }
+    for (n, frame) in sums.chunks_exact_mut(channels).enumerate() {
+        for sum in frame.iter_mut() {
+            *sum = scaled(*sum, master);
+        }
+        clip_n(frame, bits, dither, &mut out[size * n..size * (n + 1)]);
+    }
+}
+
+/// The frame of the sum being heard now (audio-k239-k242-1, POSITION):
+/// of `sent` frames sent to the driver, `in_flight` are in the block it
+/// has not answered yet, and at its last answer, `since_ns` ago, `ahead`
+/// of those before were still ahead of the card - which has played
+/// `RATE` frames a second since. Never past what the driver had: while
+/// the card plays silence (its underrun, or the sum ran out) the
+/// reckoning stops at the last frame it was given.
+pub fn heard_now(sent: u64, in_flight: u64, ahead: u64, since_ns: u64) -> u64 {
+    let played = since_ns.saturating_mul(u64::from(RATE)) / 1_000_000_000;
+    sent.saturating_sub(in_flight).saturating_sub(ahead.saturating_sub(played))
+}
+
+/// Frames of the sum (`RATE`) as frames of a stream of `rate`: the
+/// resampler puts the stream's frame 0 at the sum's frame 0 (its filter
+/// centred, `Sinc`), so N of the one are N * rate / RATE of the other.
+pub fn stream_frames(frames: u64, rate: u32) -> u64 {
+    frames.saturating_mul(u64::from(rate)) / u64::from(RATE)
+}
+
+/// What of one stream the card has played (audio-k239-k242-1, the audio
+/// service's POSITION, for a player's clock: vplay's). Each block of
+/// the sum takes up to a block of the stream's frames, from the block's
+/// start - fewer when its queue ran dry, and the rest of the block is
+/// its silence. So the stream's frames heard, when the sum's frame
+/// `heard` is being heard, are those of the blocks before it and of the
+/// block it is in, up to it: silence the card plays for the stream is
+/// not counted, and the count stands still through it.
+#[derive(Debug, Clone, Default)]
+pub struct Played {
+    /// Blocks not yet all heard that took some of the stream: the sum's
+    /// frame each began at, and the stream's frames it took.
+    blocks: VecDeque<(u64, u64)>,
+    /// The stream's frames in blocks already all heard.
+    done: u64,
+    /// The most `at` said: a clock does not go back (the reckoning
+    /// between two of the driver's answers runs on the time since, and
+    /// may be a little ahead of the next answer).
+    told: u64,
+    /// The last block found the queue dry: a gap goes on.
+    dry: bool,
+    /// The gaps: times the stream's queue ran dry while it played.
+    pub gaps: u32,
+}
+
+impl Played {
+    pub fn new() -> Played {
+        Played::default()
+    }
+
+    /// A block of `frames` frames of the sum, beginning at its frame
+    /// `start`, took `taken` of the stream's. `owed`: the stream should
+    /// have filled it (it is in the sum and not at its end) - short of
+    /// that is a gap, counted once however many blocks it lasts.
+    pub fn mixed(&mut self, start: u64, taken: u64, frames: u64, owed: bool) {
+        if taken > 0 {
+            self.blocks.push_back((start, taken));
+        }
+        let dry = owed && taken < frames;
+        if dry && !self.dry {
+            self.gaps = self.gaps.saturating_add(1);
+        }
+        self.dry = dry;
+    }
+
+    /// The stream's frames heard (the sum's frames), the sum's frame
+    /// `heard` being heard. Never less than it said before.
+    pub fn at(&mut self, heard: u64) -> u64 {
+        while let Some(&(start, taken)) = self.blocks.front() {
+            if heard < start + taken {
+                break;
+            }
+            self.done += taken;
+            self.blocks.pop_front();
+        }
+        // The block `heard` is in (the loop leaves only one it has not
+        // passed): its frames up to it - its silence after them never.
+        let partial = self.blocks.front().map_or(0, |&(start, _)| heard.saturating_sub(start));
+        self.told = self.told.max(self.done + partial);
+        self.told
+    }
+
+    /// The stream drained to its end and the card played it all (its
+    /// DRAIN answered): every frame it took is heard.
+    pub fn all_heard(&mut self) {
+        self.done += self.blocks.drain(..).map(|(_, taken)| taken).sum::<u64>();
+        self.told = self.told.max(self.done);
+    }
+
+    /// Stopped (or cut off): what it said stands, and the blocks not
+    /// yet heard never will be - nor are they kept to be counted
+    /// against the next sound's frames of the sum.
+    pub fn stop(&mut self) {
+        self.blocks.clear();
+        self.done = self.told;
+    }
+
+    /// Blocks it still holds (tests: it is pruned as they are heard).
+    pub fn held(&self) -> usize {
+        self.blocks.len()
     }
 }
 
@@ -1026,7 +1587,7 @@ mod tests {
         assert_eq!(d.errors[0], [0; SHAPE_TAPS], "the left channel's memory untouched by the right's");
         // reset forgets.
         d.reset();
-        assert_eq!(d.errors, [[0; SHAPE_TAPS]; 2]);
+        assert_eq!(d.errors, [[0; SHAPE_TAPS]; CHANNELS_MAX as usize]);
     }
 
     #[test]
@@ -1075,5 +1636,317 @@ mod tests {
         let mut streams: Vec<VecDeque<Frame>> = (0..16).map(|_| [top].into_iter().collect()).collect();
         mix(streams.iter_mut().map(|s| (s, UNITY)), 1, UNITY, 16, &mut Dither::new(), &mut out);
         assert_eq!(samples_of(&out), [i16::MAX, i16::MIN]);
+    }
+
+    /// K242's stereo fold before audio-k239-k242-1, kept here as it was:
+    /// each channel's weight in the left side and in the right, Q14,
+    /// for 3 to 8 channels in the WAVE/FLAC orders.
+    fn old_weights(channels: u8) -> ([i64; 8], [i64; 8]) {
+        let (c, s, o) = (MINUS_3DB, MINUS_3DB, ONE_Q14);
+        let bc = ONE_Q14 / 2;
+        match channels {
+            3 => ([o, 0, c, 0, 0, 0, 0, 0], [0, o, c, 0, 0, 0, 0, 0]),
+            4 => ([o, 0, s, 0, 0, 0, 0, 0], [0, o, 0, s, 0, 0, 0, 0]),
+            5 => ([o, 0, c, s, 0, 0, 0, 0], [0, o, c, 0, s, 0, 0, 0]),
+            6 => ([o, 0, c, 0, s, 0, 0, 0], [0, o, c, 0, 0, s, 0, 0]),
+            7 => ([o, 0, c, 0, bc, s, 0, 0], [0, o, c, 0, bc, 0, s, 0]),
+            _ => ([o, 0, c, 0, s, 0, s, 0], [0, o, c, 0, 0, s, 0, s]),
+        }
+    }
+
+    fn old_down_mix(samples: &[i32]) -> Frame {
+        match samples.len() {
+            1 => (samples[0], samples[0]),
+            2 => (samples[0], samples[1]),
+            n => {
+                let (l, r) = old_weights(n as u8);
+                let norm: i64 = l.iter().sum();
+                let side = |w: &[i64; 8]| (samples.iter().zip(w).map(|(&x, &w)| i64::from(x) * w).sum::<i64>() / norm) as i32;
+                (side(&l), side(&r))
+            }
+        }
+    }
+
+    /// audio-k239-k242-1: the any-layout-to-any down-mix gives, for every
+    /// default layout to stereo, K242's fold to the bit - so every sound
+    /// on a stereo card is what it was.
+    #[test]
+    fn the_fold_to_stereo_is_k242s_to_the_bit() {
+        let mut x: u32 = 0x1234_5678;
+        for channels in 1..=8usize {
+            for _ in 0..2000 {
+                let samples: Vec<i32> = (0..channels)
+                    .map(|_| {
+                        x ^= x << 13;
+                        x ^= x >> 17;
+                        x ^= x << 5;
+                        (x as i32) >> 8
+                    })
+                    .collect();
+                assert_eq!(down_mix(&samples), old_down_mix(&samples), "{channels}: {samples:?}");
+            }
+        }
+    }
+
+    /// ITU-R BS.775's down-mix to any layout: the weights where the
+    /// output has no speaker for an input's.
+    #[test]
+    fn surround_is_folded_to_the_cards_layout_by_itus_weights() {
+        let near = |a: f64, b: f64| (a - b).abs() < 1e-3;
+        let r2 = core::f64::consts::FRAC_1_SQRT_2;
+        // 5.1 to stereo: a side's sum 1 + 2 x 0.707, scaled to 1.
+        let d = DownMix::new(Layout::SURROUND_51, Layout::STEREO);
+        let side = 1.0 + 2.0 * r2;
+        assert!(near(d.weight(0, 0), 1.0 / side) && near(d.weight(0, 2), r2 / side) && near(d.weight(0, 4), r2 / side));
+        assert!(near(d.weight(0, 1), 0.0) && near(d.weight(0, 3), 0.0) && near(d.weight(0, 5), 0.0), "the LFE dropped, the right kept right");
+        assert!(near(d.weight(1, 1), 1.0 / side) && near(d.weight(1, 2), r2 / side) && near(d.weight(1, 5), r2 / side));
+        // 7.1 to 5.1: the sides go to the backs; FL, FR, FC and LFE pass.
+        let d = DownMix::new(Layout::SURROUND_71, Layout::SURROUND_51);
+        for k in 0..4 {
+            assert!(near(d.weight(k, k), 1.0), "channel {k} passes");
+        }
+        assert!(near(d.weight(4, 4), 0.5) && near(d.weight(4, 6), 0.5) && near(d.weight(5, 5), 0.5) && near(d.weight(5, 7), 0.5));
+        assert!(near(d.weight(0, 6), 0.0), "a side is not in the front when there is a back");
+        // 5.1 to 7.1: the backs pass; nothing reaches the sides (no
+        // up-mix is made).
+        let d = DownMix::new(Layout::SURROUND_51, Layout::SURROUND_71);
+        assert!(near(d.weight(4, 4), 1.0) && near(d.weight(6, 4), 0.0) && near(d.weight(7, 5), 0.0));
+        // 6.1 (its back centre) to 5.1: into both backs at -3 dB.
+        let d = DownMix::new(Layout::default_for(7).unwrap(), Layout::SURROUND_51);
+        let back = 1.0 + r2; // BL's row: SL at 1 and BC at 0.707
+        assert!(near(d.weight(4, 4), r2 / back) && near(d.weight(4, 5), 1.0 / back) && near(d.weight(5, 4), r2 / back) && near(d.weight(5, 6), 1.0 / back));
+        // Mono to anything with a front pair: both at full; stereo to
+        // 5.1: its own two only.
+        let d = DownMix::new(Layout::MONO, Layout::SURROUND_51);
+        assert!(near(d.weight(0, 0), 1.0) && near(d.weight(1, 0), 1.0) && near(d.weight(2, 0), 0.0));
+        let d = DownMix::new(Layout::STEREO, Layout::SURROUND_71);
+        let mut out = [7i32; 8];
+        d.apply(&[1000, -2000], &mut out);
+        assert_eq!(out, [1000, -2000, 0, 0, 0, 0, 0, 0]);
+        // A layout to itself: a copy.
+        let d = DownMix::new(Layout::SURROUND_71, Layout::SURROUND_71);
+        let frame = [1, -2, 3, -4, 5, -6, 7, -8];
+        let mut out = [0i32; 8];
+        d.apply(&frame, &mut out);
+        assert_eq!(out, frame);
+        // Every channel at full volume is full volume on any layout, not
+        // past it.
+        for from in 1..=8u8 {
+            for to in [Layout::STEREO, Layout::QUAD, Layout::SURROUND_51, Layout::SURROUND_71] {
+                let from = Layout::default_for(from).unwrap();
+                let mut out = [0i32; 8];
+                DownMix::new(from, to).apply(&std::vec![FULL - 1; from.channels()], &mut out);
+                assert!(out.iter().all(|&o| o < FULL), "{from:?} to {to:?}: {out:?}");
+            }
+        }
+    }
+
+    /// START's ten bytes: a layout, read untrusted; the payload written
+    /// back the same, in the old bytes when the layout is the default.
+    #[test]
+    fn start_says_its_layout() {
+        let f = Format::from_start(&[0x80, 0xBB, 0, 0, 6, 16, 0x3F, 0, 0, 0]).unwrap();
+        assert_eq!((f.channels, f.layout), (6, Layout::SURROUND_51));
+        let f = Format::from_start(&[0x80, 0xBB, 0, 0, 2, 16, 0x00, 0x06, 0, 0]).unwrap();
+        assert_eq!(f.layout, Layout(speaker::SL | speaker::SR), "a stereo pair at the sides");
+        assert_eq!(Format::from_start(&[0x80, 0xBB, 0, 0, 2, 16, 0, 0, 0, 0]).unwrap().layout, Layout::STEREO, "0: the default");
+        assert_eq!(Format::from_start(&[0x80, 0xBB, 0, 0, 2, 16, 1, 0, 0, 0]), None, "one bit for two channels");
+        assert_eq!(Format::from_start(&[0x80, 0xBB, 0, 0, 1, 16, 0, 8, 0, 0]), None, "a top speaker: not known");
+        assert_eq!(Format::from_start(&[0x80, 0xBB, 0, 0, 2, 16, 3, 0, 0]), None, "nine bytes");
+        for (channels, bits, mask) in [(2u8, 16u8, 0u32), (2, 32, 0), (6, 16, 0x3F), (6, 24, 0x60F), (8, 32, 0x63F), (1, 16, 0x4)] {
+            let f = Format::with_layout(44_100, channels, bits, mask).unwrap();
+            let mut out = [0u8; 10];
+            let n = f.start_payload(&mut out);
+            assert_eq!(Format::from_start(&out[..n]), Some(f));
+            let default = mask == 0 || Layout::default_for(channels) == Some(Layout(mask));
+            assert_eq!(n, if !default { 10 } else if bits == 16 { 5 } else { 6 });
+            // A card is asked for surround always in ten bytes (bug 8),
+            // which an old driver refuses by their length.
+            let n = f.card_start_payload(&mut out);
+            assert_eq!(Format::from_start(&out[..n]), Some(f));
+            assert_eq!(n, if channels > 2 { 10 } else if !default { 10 } else if bits == 16 { 5 } else { 6 }, "{channels} channel(s), mask {mask:#x}");
+        }
+    }
+
+    /// A queue folded to another layout (the card changed under it), and
+    /// a 5.1 stream made a 5.1 card's as it comes - then the same stream
+    /// moved to a stereo card mid-way, its filter's history too.
+    #[test]
+    fn queues_and_filters_follow_the_card_to_other_channels() {
+        let mut q = Queue::new(2);
+        q.push(&[1000, -1000]);
+        q.push(&[400, 600]);
+        q.remap(&DownMix::new(Layout::STEREO, Layout::SURROUND_51));
+        assert_eq!((q.channels(), q.len()), (6, 2));
+        assert_eq!(q.pop().unwrap()[..6], [1000, -1000, 0, 0, 0, 0]);
+        q.remap(&DownMix::new(Layout::SURROUND_51, Layout::STEREO));
+        assert_eq!(q.pairs(), [(400 * 16384 / 39554, 600 * 16384 / 39554)]);
+        // A 44.1 kHz 5.1 tone, in its centre only, to a 5.1 card: in the
+        // centre alone; then to stereo: in both sides, at 0.293.
+        let mut r = Resampler::to_layout(Format::new(44_100, 6, 16).unwrap(), RATE, Layout::SURROUND_51).unwrap();
+        let mut input = Vec::new();
+        for n in 0..4410 {
+            let x = (f64::from(n) * 2.0 * core::f64::consts::PI * 441.0 / 44_100.0).sin() * 16000.0;
+            for c in 0..6 {
+                input.extend_from_slice(&(if c == 2 { x as i16 } else { 0 }).to_le_bytes());
+            }
+        }
+        let mut q = Queue::new(6);
+        r.push_queue(&input[..input.len() / 2], &mut q);
+        let mut frames = Vec::new();
+        while let Some(f) = q.pop() {
+            frames.push(f);
+        }
+        assert!(frames.iter().all(|f| f[0] == 0 && f[1] == 0 && f[3] == 0 && f[4] == 0 && f[5] == 0), "the centre alone");
+        assert!(frames.iter().map(|f| f[2].abs()).max().unwrap() > 15000 << 8);
+        r.set_output(Layout::STEREO);
+        let mut stereo = Queue::new(2);
+        r.push_queue(&input[input.len() / 2..], &mut stereo);
+        r.finish_queue(&mut stereo);
+        assert_eq!(frames.len() + stereo.len(), 4800, "a tenth of a second at 48 kHz, to the frame, through the move");
+        let pairs = stereo.pairs();
+        let peak = pairs[200..].iter().map(|p| p.0.abs()).max().unwrap();
+        assert!(pairs.iter().all(|p| p.0 == p.1), "the centre in both sides alike");
+        assert!((f64::from(peak) / f64::from(16000 << 8) - 0.293).abs() < 0.02, "{peak}");
+    }
+
+    /// `mix_queues` on stereo queues writes what `mix` does, to the bit;
+    /// on six channels, each channel its own.
+    #[test]
+    fn queues_are_mixed_as_frames_were() {
+        let a: Vec<Frame> = (0..50).map(|n| (w(n * 300 - 7000), w(9000 - n * 170))).collect();
+        let b: Vec<Frame> = (0..30).map(|n| (w(n * 11), w(-n * 13))).collect();
+        let mut old_a: VecDeque<Frame> = a.iter().copied().collect();
+        let mut old_b: VecDeque<Frame> = b.iter().copied().collect();
+        let mut qa = Queue::new(2);
+        let mut qb = Queue::new(2);
+        for &(l, r) in &a {
+            qa.push(&[l, r]);
+        }
+        for &(l, r) in &b {
+            qb.push(&[l, r]);
+        }
+        for bits in [16u8, 32] {
+            let (mut want, mut got) = (std::vec![0u8; 8 * 40], std::vec![0u8; 8 * 40]);
+            mix([(&mut old_a, UNITY), (&mut old_b, gain(60, false))].into_iter(), 20, gain(90, false), bits, &mut Dither::new(), &mut want);
+            mix_queues([(&mut qa, UNITY), (&mut qb, gain(60, false))].into_iter(), 20, 2, gain(90, false), bits, &mut Dither::new(), &mut got);
+            assert_eq!(want, got, "{bits}-bit");
+        }
+        let mut six = Queue::new(6);
+        six.push(&[w(1), w(2), w(3), w(4), w(5), w(6)]);
+        let mut out = std::vec![0u8; 12 * 2];
+        mix_queues([(&mut six, UNITY)].into_iter(), 2, 6, UNITY, 16, &mut Dither::new(), &mut out);
+        assert_eq!(samples_of(&out), [1, 2, 3, 4, 5, 6, 0, 0, 0, 0, 0, 0]);
+    }
+
+    /// audio-k239-k242-1 (POSITION): the frame heard now is what was
+    /// sent, less the block in flight, less what was ahead at the
+    /// driver's last answer as the card has played it since - and never
+    /// past what the driver was given.
+    #[test]
+    fn the_frame_heard_now_is_reckoned_from_the_drivers_answer() {
+        // 5 ms since the answer: 240 of the 480 ahead played.
+        assert_eq!(heard_now(1000, 120, 480, 5_000_000), 640);
+        // Just answered: all 480 still ahead.
+        assert_eq!(heard_now(1000, 120, 480, 0), 400);
+        // Nothing in flight.
+        assert_eq!(heard_now(1000, 0, 480, 0), 520);
+        // Long since (the card ran dry): the last frame it was given.
+        assert_eq!(heard_now(1000, 120, 480, 1_000_000_000), 880);
+        assert_eq!(heard_now(100, 120, 0, 0), 0);
+        assert_eq!(stream_frames(48_000, 44_100), 44_100);
+        assert_eq!(stream_frames(48_000 * 3600, 8_000), 8_000 * 3600);
+        assert_eq!(stream_frames(5, 8_000), 0);
+    }
+
+    /// A card that plays on without a break, the driver answering each
+    /// block with what is ahead of it: the reckoning is the card's own
+    /// position at any moment, to a frame (the rounding), and a steady
+    /// stream's played frames are those.
+    #[test]
+    fn a_steady_stream_is_heard_where_the_card_is() {
+        const BLOCK: u64 = 120;
+        const LEAD: u64 = 480;
+        // The card starts playing at 1 ms (48 frames) and goes on at RATE.
+        let card_at = |ns: u64| (ns * 48 / 1_000_000).saturating_sub(48);
+        let mut played = Played::new();
+        let (mut sent, mut ahead, mut answered) = (0u64, 0u64, 0u64);
+        let mut ns = 0u64;
+        let mut worst = 0i64;
+        while ns < 2_000_000_000 {
+            // The driver answers a block once the card is within LEAD of it.
+            if sent < card_at(ns) + LEAD {
+                played.mixed(sent, BLOCK, BLOCK, true);
+                sent += BLOCK;
+                ahead = sent - card_at(ns);
+                answered = ns;
+            }
+            ns += 250_000;
+            let heard = heard_now(sent, 0, ahead, ns - answered);
+            let truth = card_at(ns).min(sent);
+            let off = (heard as i64 - truth as i64).abs();
+            if answered <= 1_000_000 {
+                // Answered before the card started: until the next
+                // answer the reckoning runs as if it played from then -
+                // ahead by the time it had not.
+                assert!(off as u64 <= (ns - answered) * 48 / 1_000_000 + 1, "at {ns} ns, off by {off}");
+            } else {
+                worst = worst.max(off);
+            }
+            assert_eq!(played.at(heard), heard, "a full stream is the sum");
+        }
+        assert!(worst <= 1, "off by {worst} frames");
+        assert_eq!(played.gaps, 0);
+        assert!(played.held() <= (LEAD / BLOCK) as usize + 2, "pruned as heard: {}", played.held());
+    }
+
+    /// A stream that falls behind: the card plays its silence and the
+    /// count stands still through it, one gap however many blocks it
+    /// lasts; the frames after are counted on from where it stopped.
+    #[test]
+    fn a_gap_is_not_counted_as_played() {
+        let mut p = Played::new();
+        for b in 0..3 {
+            p.mixed(b * 120, 120, 120, true);
+        }
+        p.mixed(360, 50, 120, true); // ran dry 50 frames into block 3
+        p.mixed(480, 0, 120, true);
+        p.mixed(600, 0, 120, true);
+        p.mixed(720, 120, 120, true); // back
+        assert_eq!(p.gaps, 1, "one gap, three blocks long");
+        assert_eq!(p.at(100), 100);
+        assert_eq!(p.at(400), 400);
+        // In the silence: 410 heard, standing still.
+        for heard in [410, 500, 650, 720] {
+            assert_eq!(p.at(heard), 410, "at {heard}");
+        }
+        assert_eq!(p.at(730), 420);
+        // A reckoning a little behind the last (the driver's answer
+        // came after one run ahead): it stands, not back.
+        assert_eq!(p.at(725), 420);
+        assert_eq!(p.at(840), 530);
+        // A clock does not go back.
+        assert_eq!(p.at(800), 530);
+        // A short last block (its end, not owed) is no gap.
+        p.mixed(840, 30, 120, false);
+        p.mixed(960, 0, 120, false);
+        assert_eq!(p.gaps, 1);
+        assert_eq!(p.at(10_000), 560);
+        assert_eq!(p.held(), 0);
+        // A second gap is counted.
+        p.mixed(1080, 0, 120, true);
+        p.mixed(1200, 120, 120, true);
+        p.mixed(1320, 0, 120, true);
+        assert_eq!(p.gaps, 3);
+        // Drained to the end: all it took is heard.
+        p.all_heard();
+        assert_eq!(p.at(0), 680);
+        // Stopped with blocks unheard: they are not counted later.
+        p.mixed(1440, 120, 120, true);
+        p.mixed(1560, 120, 120, true);
+        assert_eq!(p.at(1500), 740);
+        p.stop();
+        assert_eq!(p.held(), 0);
+        assert_eq!(p.at(100_000), 740);
     }
 }

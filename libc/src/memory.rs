@@ -59,6 +59,13 @@
 //! lock for every malloc and free took twenty times as long as one
 //! thread alone; the journal entry has the numbers.
 //!
+//! Bigger blocks are the heap's list's: first fit, but the list is
+//! short - Mesa's context, 930 of them, walks about 11 free blocks for
+//! each (malloc-large-1 measured it). A big calloc is asked of the heap
+//! zeroed: it writes nothing where its memory was never handed out - it
+//! is zero as the kernel gave it - and has the kernel zero a big block's
+//! pages elsewhere (user/src/allocator.rs, alloc_zeroed; heap::fresh).
+//!
 //! Mistakes are caught where it costs nothing (J41): free reads the
 //! header, and a block it has already freed has a mark there (FREED),
 //! and a pointer malloc never returned has nonsense there. Either ends
@@ -75,11 +82,11 @@
 //! those whose manifest says `swap no`. TAAJ_HEAP=reserved in the
 //! environment turns it off; TAAJ_HEAP=swap, as before, on.
 
-use alloc::alloc::{alloc, dealloc};
+use alloc::alloc::{alloc, alloc_zeroed, dealloc};
 use core::alloc::Layout;
 use core::ffi::{c_char, c_void};
 use core::ptr;
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use heap::pieces::{self, Cache, Pieces};
 
 /// `__taaj_reserve(size)` (for mmap.c): `size` bytes of reserved memory
@@ -124,6 +131,57 @@ pub extern "C" fn __taaj_protect(start: *mut c_void, length: usize, access: core
         Ok(()) => 0,
         Err(error) => memory_failure(error),
     }
+}
+
+/// The jit handle (jit-1), once asked for: 0 not yet, NO_JIT if this
+/// program was not given one.
+static JIT: AtomicU64 = AtomicU64::new(0);
+const NO_JIT: u64 = u64::MAX;
+
+/// The jit handle ("jit" among the program's names: its manifest says
+/// `uses jit`), asked of the registry at the first PROT_EXEC and kept;
+/// None if it was not given. Two threads asking at once each get one;
+/// the first kept, the other closed.
+fn jit_handle() -> Option<taaj::Handle> {
+    match JIT.load(Ordering::Acquire) {
+        NO_JIT => return None,
+        0 => {}
+        jit => return Some(jit),
+    }
+    let found = taaj::services().and_then(|services| services.lookup("jit").ok()).unwrap_or(NO_JIT);
+    match JIT.compare_exchange(0, found, Ordering::AcqRel, Ordering::Acquire) {
+        Ok(_) => (found != NO_JIT).then_some(found),
+        Err(kept) => {
+            if found != NO_JIT {
+                let _ = taaj::close(found);
+            }
+            (kept != NO_JIT).then_some(kept)
+        }
+    }
+}
+
+/// `__taaj_protect_code(start, length)` (for mmap.c, jit-1): the pages
+/// made code - read and run, never written again (MEMORY_PROTECT's
+/// READ_EXECUTE, with the jit handle). 0, or -1 with errno: EACCES if
+/// this program was not given "jit" or the kernel refused (a page with
+/// no access), EINVAL, ENOMEM as for __taaj_protect.
+#[no_mangle]
+pub extern "C" fn __taaj_protect_code(start: *mut c_void, length: usize) -> core::ffi::c_int {
+    let Some(jit) = jit_handle() else {
+        crate::errno::errno.store(crate::errno::EACCES, Ordering::Relaxed);
+        return -1;
+    };
+    match taaj::memory_protect_code(start.cast(), length as u64, jit) {
+        Ok(()) => 0,
+        Err(error) => memory_failure(error),
+    }
+}
+
+/// `__taaj_has_jit()` (for mmap.c, jit-1): 1 if this program was given
+/// the jit handle - PROT_EXEC is then passed to the kernel - else 0.
+#[no_mangle]
+pub extern "C" fn __taaj_has_jit() -> core::ffi::c_int {
+    core::ffi::c_int::from(jit_handle().is_some())
 }
 
 /// `__taaj_discard(start, length)` (for mmap.c): MEMORY_DISCARD - the
@@ -192,6 +250,8 @@ pub extern "C" fn __taaj_object_close(handle: u64) {
 fn memory_failure(error: taaj::Error) -> core::ffi::c_int {
     let code = match error {
         taaj::Error::InvalidArgument => crate::errno::EINVAL,
+        // Code stays code; code only with the jit handle (jit-1).
+        taaj::Error::AccessDenied => crate::errno::EACCES,
         _ => crate::errno::ENOMEM,
     };
     crate::errno::errno.store(code, Ordering::Relaxed);
@@ -463,8 +523,9 @@ fn class(whole: usize, alignment: usize) -> Option<usize> {
 
 /// `size` bytes on a multiple of `alignment` (a power of two, 16 or
 /// more), behind a header of `alignment` bytes whose last 16 say the
-/// size and alignment; a guard after, if checking.
-fn allocate(size: usize, alignment: usize) -> *mut c_void {
+/// size and alignment; a guard after, if checking. All zero if
+/// `zeroed` (calloc).
+fn allocate(size: usize, alignment: usize, zeroed: bool) -> *mut c_void {
     let guarded = checking();
     let Some(whole) = size.checked_add(alignment).and_then(|n| n.checked_add(if guarded { GUARD } else { 0 })) else {
         return no_memory();
@@ -477,7 +538,15 @@ fn allocate(size: usize, alignment: usize) -> *mut c_void {
         };
         // SAFETY: the layout is never of size zero: it includes the
         // header.
-        unsafe { alloc(layout) }
+        // A zeroed one is asked of the heap zeroed (malloc-large-1):
+        // the heap knows which of its memory is zero still, as the
+        // kernel gave it, and has the kernel zero a big block's pages
+        // rather than write them (user/src/allocator.rs, alloc_zeroed).
+        // Written here, every page of the block was faulted in, charged
+        // and written, though the program might use a few: 768 callocs
+        // of 256 KiB, a quarter of each touched, took 2-4 times as long
+        // so (the journal entry's numbers).
+        unsafe { if zeroed { alloc_zeroed(layout) } else { alloc(layout) } }
     };
     if block.is_null() {
         return no_memory();
@@ -488,7 +557,14 @@ fn allocate(size: usize, alignment: usize) -> *mut c_void {
     unsafe {
         let start = block.add(alignment);
         write_header(start, size, alignment, guarded);
-        if guarded {
+        if zeroed {
+            // A small block, from its class's pieces, is written here;
+            // a big one came zeroed. The header and guard are outside
+            // the program's bytes, so writing them spoiled nothing.
+            if class(whole, alignment).is_some() {
+                ptr::write_bytes(start, 0, size);
+            }
+        } else if guarded {
             ptr::write_bytes(start, 0xaa, size);
         }
         start.cast()
@@ -533,7 +609,7 @@ fn no_memory() -> *mut c_void {
 /// can be freed.
 #[no_mangle]
 pub extern "C" fn malloc(size: usize) -> *mut c_void {
-    allocate(size, ALIGNMENT)
+    allocate(size, ALIGNMENT, false)
 }
 
 /// `aligned_alloc(alignment, size)`: as malloc, on a multiple of
@@ -545,7 +621,7 @@ pub extern "C" fn aligned_alloc(alignment: usize, size: usize) -> *mut c_void {
         crate::errno::errno.store(crate::errno::EINVAL, Ordering::Relaxed);
         return ptr::null_mut();
     }
-    allocate(size, alignment.max(ALIGNMENT))
+    allocate(size, alignment.max(ALIGNMENT), false)
 }
 
 /// `posix_memalign(out, alignment, size)`: as aligned_alloc, the block
@@ -562,7 +638,7 @@ pub unsafe extern "C" fn posix_memalign(out: *mut *mut c_void, alignment: usize,
         return crate::errno::EINVAL;
     }
     let before = crate::errno::errno.load(Ordering::Relaxed);
-    let block = allocate(size, alignment.max(ALIGNMENT));
+    let block = allocate(size, alignment.max(ALIGNMENT), false);
     crate::errno::errno.store(before, Ordering::Relaxed);
     if block.is_null() {
         return crate::errno::ENOMEM;
@@ -601,12 +677,7 @@ pub extern "C" fn calloc(count: usize, size: usize) -> *mut c_void {
     let Some(total) = count.checked_mul(size) else {
         return no_memory();
     };
-    let block = malloc(total);
-    if !block.is_null() {
-        // SAFETY: malloc returned `total` writable bytes.
-        unsafe { ptr::write_bytes(block.cast::<u8>(), 0, total) };
-    }
-    block
+    allocate(total, ALIGNMENT, true)
 }
 
 /// `realloc(pointer, size)`: the same bytes in a block of a new size.

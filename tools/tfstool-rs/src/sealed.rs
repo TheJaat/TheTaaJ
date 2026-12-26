@@ -280,6 +280,15 @@ impl BlockDevice for Disk {
     fn grow_own(&mut self, total: u32) -> Result<(), DeviceError> {
         each!(self, d => d.grow_own(total))
     }
+    fn rewrite_own_slots(&mut self) -> bool {
+        each!(self, d => d.rewrite_own_slots())
+    }
+    fn own_slots_pending(&self) -> bool {
+        each!(self, d => d.own_slots_pending())
+    }
+    fn check_own_slots(&mut self) -> Option<taajfs::seal::SlotsReport> {
+        each!(self, d => d.check_own_slots())
+    }
 }
 
 impl KeySlots for Disk {

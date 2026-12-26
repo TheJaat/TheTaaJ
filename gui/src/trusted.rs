@@ -12,23 +12,60 @@
 //!
 //! ```text
 //!   Ctrl+Alt+Delete ──▶ the system's screen: L lock, Escape back
-//!                          │ L, no passphrase yet
+//!                          │ L, no passphrase yet, no log-in's check
 //!                          ▼
 //!                       choose a passphrase, Enter; again, Enter
-//!                          │ the same twice                │ L, one set
+//!                          │ the same twice                │ L, one set (or a check)
 //!                          ▼                                ▼
 //!                       locked: the passphrase, Enter ──▶ back to the windows
+//!                          │ a log-in's check (k125-lock-1)
+//!                          ▼
+//!                       checking: the log-in says right ──▶ back to the windows
+//!                                                wrong ──▶ locked, a wait
 //! ```
 //!
-//! The passphrase is never kept: its hash is, with a salt (`hash` is the
-//! caller's - SHA-256 in the window server). Until users and login (K108)
-//! it is the lock's own, chosen at the first lock.
+//! Whose password opens it (k125-lock-1). Before any user is made (K108)
+//! the lock has a passphrase of its own, chosen at the first lock; its
+//! hash is kept, with a salt (`hash` is the caller's - SHA-256 in the
+//! window server), never the passphrase. Once someone has logged in,
+//! the log-in gives the display a channel to check passwords on (its
+//! CHECKER, `gui::protocol`): the lock then opens only for the password
+//! of the user whose session it is, checked by the log-in itself
+//! against the user list (`users::Logins`, Argon2id, its own waits) -
+//! the display never sees a hash of it, and keeps no copy. The display
+//! only passes what was typed on (`Outcome::Check`, `take_check`) and
+//! is told right or wrong (`checked`).
+//!
+//! Wrong guesses cost time (k125-lock-1): after each, Enter is refused
+//! for a wait that doubles - 1 s, 2 s, 4 s ... a minute at most, as the
+//! log-in's own (`wait_after`) - on either kind of lock. The log-in's
+//! wait, if longer, is taken (its count is per name, and survives this
+//! display). What is typed is wiped (zeros written) as it is taken.
 
 use alloc::string::String;
 use alloc::vec::Vec;
 
 /// The longest passphrase, in bytes.
 pub const PASSPHRASE_MAX: usize = 64;
+
+/// The wait after the first wrong guess, and the longest, in ms: as
+/// `users::Logins` waits at the log-in.
+pub const WAIT_FIRST_MS: u64 = 1000;
+pub const WAIT_MOST_MS: u64 = 60_000;
+
+/// How long an answer from the log-in is waited for, in ms: its check is
+/// Argon2id at 64 MiB and 3 passes, some seconds under emulation (the
+/// log-in's own UNLOCK_WAIT_MS allows a minute for the same work in the
+/// file service). No answer by then: still locked, and said.
+pub const CHECK_PATIENCE_MS: u64 = 90_000;
+
+/// The wait before the next guess after `wrong` wrong ones in a row.
+pub fn wait_after(wrong: u32) -> u64 {
+    match wrong {
+        0 => 0,
+        n => (WAIT_FIRST_MS << (n - 1).min(16)).min(WAIT_MOST_MS),
+    }
+}
 
 /// What the system's screen shows now.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -41,6 +78,9 @@ pub enum Screen {
     Choosing { again: bool },
     /// Locked: only the passphrase opens it.
     Locked,
+    /// Locked, and what was typed is with the log-in, being checked
+    /// (k125-lock-1): no key does anything until it answers.
+    Checking,
 }
 
 /// What a key did, for the server to draw and say.
@@ -60,12 +100,38 @@ pub enum Outcome {
     Mismatch,
     /// Not the passphrase: still locked.
     Wrong,
+    /// Enter too soon after a wrong guess: nothing was checked, and what
+    /// was typed is gone. This many ms are left.
+    Wait(u64),
+    /// What was typed is to go to the log-in (`take_check`): the screen
+    /// is `Checking` until `checked`.
+    Check,
+    /// The log-in did not answer in CHECK_PATIENCE_MS, or went: still
+    /// locked.
+    NoAnswer,
+    /// The session whose password opened the lock ended while it was
+    /// locked (`set_checker(false)`), and the lock had no passphrase of
+    /// its own: open - what is behind it is the log-in's prompt.
+    Ended,
+}
+
+/// The log-in's answer about a password (k125-lock-1).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Check {
+    /// The session's user's password.
+    Right,
+    /// Not it - and the log-in's own wait before its next check, in ms.
+    Wrong { wait_ms: u64 },
 }
 
 /// The trusted path's state.
 pub struct Trusted {
     screen: Screen,
+    /// What is being typed; its room taken once (PASSPHRASE_MAX), so it
+    /// never moves and leaves no copy behind (`wipe`).
     typed: Vec<u8>,
+    /// What was typed, while it goes to the log-in (`take_check`).
+    pending: Vec<u8>,
     /// The first passphrase's hash, while it is typed again.
     first: Option<[u8; 32]>,
     /// The lock's passphrase's hash, salted, once one is chosen.
@@ -74,13 +140,41 @@ pub struct Trusted {
     hash: fn(&[u8]) -> [u8; 32],
     /// Wrong passphrases since the last right one.
     pub wrong: u32,
+    /// No guess is checked before this time (ms, the caller's clock).
+    until: u64,
+    /// The log-in checks the password (k125-lock-1): a session is on.
+    checker: bool,
+    /// When what was typed went to the log-in (ms).
+    asked_at: u64,
+}
+
+/// Zeros over every byte `bytes` holds, then empty: written so that the
+/// compiler cannot leave them out (they are never read again).
+fn wipe(bytes: &mut Vec<u8>) {
+    for byte in bytes.iter_mut() {
+        // SAFETY: a valid, aligned byte of the vector.
+        unsafe { core::ptr::write_volatile(byte, 0) };
+    }
+    bytes.clear();
 }
 
 impl Trusted {
     /// `salt`: anything a guess cannot know in advance (the server's clock
     /// when it started). `hash`: a cryptographic hash.
     pub fn new(salt: [u8; 16], hash: fn(&[u8]) -> [u8; 32]) -> Trusted {
-        Trusted { screen: Screen::None, typed: Vec::new(), first: None, lock: None, salt, hash, wrong: 0 }
+        Trusted {
+            screen: Screen::None,
+            typed: Vec::with_capacity(PASSPHRASE_MAX),
+            pending: Vec::new(),
+            first: None,
+            lock: None,
+            salt,
+            hash,
+            wrong: 0,
+            until: 0,
+            checker: false,
+            asked_at: 0,
+        }
     }
 
     pub fn screen(&self) -> Screen {
@@ -93,12 +187,18 @@ impl Trusted {
         self.screen != Screen::None
     }
 
+    /// Whether the screen is locked (checking counts): nothing of the
+    /// windows may be shown, no key may reach them.
+    pub fn locked(&self) -> bool {
+        matches!(self.screen, Screen::Locked | Screen::Checking)
+    }
+
     /// The combination (Ctrl+Alt+Delete): the system's screen comes up -
     /// or, locked, stays, with what was typed forgotten.
     pub fn attention(&mut self) -> Outcome {
-        self.typed.clear();
+        wipe(&mut self.typed);
         match self.screen {
-            Screen::Locked => Outcome::Changed,
+            Screen::Locked | Screen::Checking => Outcome::Changed,
             _ => {
                 self.screen = Screen::Menu;
                 self.first = None;
@@ -107,31 +207,74 @@ impl Trusted {
         }
     }
 
-    /// Lock at once (Ctrl+Alt+L): locked if a passphrase is chosen, else
-    /// as L on the system's screen - choose one first.
+    /// Lock at once (Ctrl+Alt+L, Super+L): locked if a passphrase is
+    /// chosen or the log-in checks, else as L on the system's screen -
+    /// choose one first. Already locked: nothing changes.
     pub fn lock_now(&mut self) -> Outcome {
-        self.screen = Screen::Menu;
-        self.key(b'l')
-    }
-
-    /// Lock because the screen went off (lock-blank-1, K244): locked if a
-    /// passphrase is chosen, whatever the system's screen showed - what
-    /// was typed forgotten. Without one, nothing: going off never asks
-    /// for a passphrase (nobody is there to choose it); Ctrl+Alt+L does.
-    /// Nothing too if already locked.
-    pub fn lock_if_chosen(&mut self) -> Outcome {
-        if self.lock.is_none() || self.screen == Screen::Locked {
+        if self.locked() {
             return Outcome::Nothing;
         }
-        self.typed.clear();
+        self.screen = Screen::Menu;
+        self.key(b'l', 0)
+    }
+
+    /// Lock because the screen went off (lock-blank-1, K244) or the
+    /// machine is about to sleep (k125-lock-1): locked if it can lock,
+    /// whatever the system's screen showed - what was typed forgotten.
+    /// Without a passphrase or a check, nothing: going off never asks for
+    /// a passphrase (nobody is there to choose it); Ctrl+Alt+L does.
+    /// Nothing too if already locked.
+    pub fn lock_if_chosen(&mut self) -> Outcome {
+        if !self.can_lock() || self.locked() {
+            return Outcome::Nothing;
+        }
+        wipe(&mut self.typed);
         self.first = None;
         self.screen = Screen::Locked;
         Outcome::Locked
     }
 
-    /// Whether a passphrase is chosen: the screen can lock.
+    /// Whether it can lock without asking anything first: a passphrase is
+    /// chosen, or the log-in checks the session's password.
     pub fn can_lock(&self) -> bool {
-        self.lock.is_some()
+        self.lock.is_some() || self.checker
+    }
+
+    /// Whether the log-in checks the password now.
+    pub fn checks(&self) -> bool {
+        self.checker
+    }
+
+    /// The log-in gave a channel to check on (true), or it closed
+    /// (false: the session ended, or the log-in went). Closed while
+    /// checking: still locked, and said. Closed while locked: the lock's
+    /// own passphrase opens it from now on, if one was chosen; if none
+    /// was, it opens (`Ended`) - the session it kept is over, and what is
+    /// behind it is the log-in asking for a name.
+    pub fn set_checker(&mut self, on: bool) -> Outcome {
+        let was = core::mem::replace(&mut self.checker, on);
+        if on || !was {
+            return Outcome::Nothing;
+        }
+        let checking = self.screen == Screen::Checking;
+        wipe(&mut self.pending);
+        if self.locked() && self.lock.is_none() {
+            wipe(&mut self.typed);
+            self.screen = Screen::None;
+            self.wrong = 0;
+            self.until = 0;
+            return Outcome::Ended;
+        }
+        if checking {
+            self.screen = Screen::Locked;
+            return Outcome::NoAnswer;
+        }
+        Outcome::Nothing
+    }
+
+    /// How long before the next guess is checked, in ms, if a wait is on.
+    pub fn waiting(&self, now: u64) -> Option<u64> {
+        (now < self.until).then(|| self.until - now)
     }
 
     /// The text the screen shows: its heading, and the line under it - a
@@ -143,18 +286,24 @@ impl Trusted {
             Screen::Menu => ("TheTaaJ - the system's own screen", String::from("L: lock the screen    Escape: back to the windows")),
             Screen::Choosing { again: false } => ("Choose a passphrase for the lock, then Enter", stars()),
             Screen::Choosing { again: true } => ("The same passphrase again, then Enter", stars()),
+            Screen::Locked if self.checker => ("Locked - your password, then Enter", stars()),
             Screen::Locked => ("Locked - the passphrase, then Enter", stars()),
+            Screen::Checking => ("Locked - checking the password", String::new()),
         }
     }
 
     /// One byte of a key (the terminal's bytes: Enter as '\n' or '\r',
-    /// Backspace as 0x08 or 0x7F, Escape as 0x1B).
-    pub fn key(&mut self, byte: u8) -> Outcome {
+    /// Backspace as 0x08 or 0x7F, Escape as 0x1B), at `now` (ms, any
+    /// clock that only goes forward: the waits are counted on it).
+    pub fn key(&mut self, byte: u8, now: u64) -> Outcome {
         match (self.screen, byte) {
             (Screen::None, _) => Outcome::Nothing,
+            // With the log-in's answer on its way, no key does anything:
+            // a second guess cannot be sent before the first is answered.
+            (Screen::Checking, _) => Outcome::Nothing,
             (Screen::Menu, b'l' | b'L') => {
-                self.typed.clear();
-                if self.lock.is_some() {
+                wipe(&mut self.typed);
+                if self.can_lock() {
                     self.screen = Screen::Locked;
                     Outcome::Locked
                 } else {
@@ -170,20 +319,24 @@ impl Trusted {
             // Escape while choosing: back to the menu; while locked, what
             // was typed goes.
             (Screen::Choosing { .. }, 0x1B) => {
-                self.typed.clear();
+                wipe(&mut self.typed);
                 self.first = None;
                 self.screen = Screen::Menu;
                 Outcome::Changed
             }
             (Screen::Locked, 0x1B) => {
-                self.typed.clear();
+                wipe(&mut self.typed);
                 Outcome::Changed
             }
             (_, 0x08 | 0x7F) => {
+                if let Some(last) = self.typed.last_mut() {
+                    // SAFETY: a valid byte of the vector.
+                    unsafe { core::ptr::write_volatile(last, 0) };
+                }
                 self.typed.pop();
                 Outcome::Changed
             }
-            (_, b'\n' | b'\r') => self.enter(),
+            (_, b'\n' | b'\r') => self.enter(now),
             (_, byte) if byte >= 0x20 && self.typed.len() < PASSPHRASE_MAX => {
                 self.typed.push(byte);
                 Outcome::Changed
@@ -192,11 +345,31 @@ impl Trusted {
         }
     }
 
-    fn enter(&mut self) -> Outcome {
-        let typed = core::mem::take(&mut self.typed);
-        let hashed = self.salted(&typed);
+    fn enter(&mut self, now: u64) -> Outcome {
+        if self.screen == Screen::Locked {
+            // Too soon after a wrong one: not checked, and gone - a guess
+            // typed during the wait is not kept for its end.
+            if let Some(left) = self.waiting(now) {
+                wipe(&mut self.typed);
+                return Outcome::Wait(left);
+            }
+            if self.typed.is_empty() {
+                return Outcome::Changed;
+            }
+            if self.checker {
+                wipe(&mut self.pending);
+                self.pending.extend_from_slice(&self.typed);
+                wipe(&mut self.typed);
+                self.screen = Screen::Checking;
+                self.asked_at = now;
+                return Outcome::Check;
+            }
+        }
+        let hashed = self.salted(&self.typed);
+        let empty = self.typed.is_empty();
+        wipe(&mut self.typed);
         match self.screen {
-            Screen::Choosing { again: false } if typed.is_empty() => Outcome::Changed,
+            Screen::Choosing { again: false } if empty => Outcome::Changed,
             Screen::Choosing { again: false } => {
                 self.first = Some(hashed);
                 self.screen = Screen::Choosing { again: true };
@@ -214,57 +387,131 @@ impl Trusted {
             }
             Screen::Locked => {
                 if self.lock == Some(hashed) {
-                    self.screen = Screen::None;
-                    self.wrong = 0;
+                    self.right();
                     Outcome::Unlocked
                 } else {
-                    self.wrong += 1;
+                    self.wrong_one(now, 0);
                     Outcome::Wrong
                 }
             }
-            Screen::None | Screen::Menu => Outcome::Nothing,
+            Screen::None | Screen::Menu | Screen::Checking => Outcome::Nothing,
         }
+    }
+
+    fn right(&mut self) {
+        self.screen = Screen::None;
+        self.wrong = 0;
+        self.until = 0;
+    }
+
+    /// A wrong guess at `now`: counted, and the wait set - ours, or the
+    /// log-in's if longer.
+    fn wrong_one(&mut self, now: u64, theirs: u64) {
+        self.wrong = self.wrong.saturating_add(1);
+        self.until = now + wait_after(self.wrong).max(theirs.min(WAIT_MOST_MS));
+    }
+
+    /// What was typed, for the log-in to check (after `Outcome::Check`):
+    /// the caller sends it and wipes it. Empty if nothing is waiting.
+    pub fn take_check(&mut self) -> Vec<u8> {
+        core::mem::take(&mut self.pending)
+    }
+
+    /// The log-in's answer (k125-lock-1). Only while checking: an answer
+    /// at any other time - none was asked for - changes nothing.
+    pub fn checked(&mut self, answer: Check, now: u64) -> Outcome {
+        if self.screen != Screen::Checking {
+            return Outcome::Nothing;
+        }
+        match answer {
+            Check::Right => {
+                self.right();
+                Outcome::Unlocked
+            }
+            Check::Wrong { wait_ms } => {
+                self.screen = Screen::Locked;
+                self.wrong_one(now, wait_ms);
+                Outcome::Wrong
+            }
+        }
+    }
+
+    /// When an answer from the log-in is given up on (ms), if one is
+    /// awaited.
+    pub fn check_due(&self) -> Option<u64> {
+        (self.screen == Screen::Checking).then(|| self.asked_at + CHECK_PATIENCE_MS)
+    }
+
+    /// The time is `now`: an answer awaited too long is given up on -
+    /// still locked, counted as a wrong guess (a log-in that never
+    /// answers must not let guesses through faster).
+    pub fn tick(&mut self, now: u64) -> Outcome {
+        match self.check_due() {
+            Some(due) if now >= due => {
+                self.screen = Screen::Locked;
+                self.wrong_one(now, 0);
+                Outcome::NoAnswer
+            }
+            _ => Outcome::Nothing,
+        }
+    }
+
+    /// What a display started again needs to come back locked
+    /// (k125-lock-1): whether it is, and the lock's own passphrase's salt
+    /// and hash if one was chosen - 50 bytes. Kept in the display's hold,
+    /// so that a display that crashed - or was made to - does not come
+    /// back with the windows showing.
+    pub fn kept(&self) -> [u8; 50] {
+        let mut out = [0u8; 50];
+        out[0] = u8::from(self.locked());
+        if let Some(lock) = self.lock {
+            out[1] = 1;
+            out[2..18].copy_from_slice(&self.salt);
+            out[18..50].copy_from_slice(&lock);
+        }
+        out
+    }
+
+    /// `kept`'s bytes taken back: locked if it was. Anything not 50 bytes
+    /// brings back no passphrase - but locked, if the first byte is not
+    /// 0, whatever else is wrong: a damaged record fails closed.
+    ///
+    /// `checker`: whether the log-in's channel came back too. Locked with
+    /// nothing that could open it - no passphrase of its own, no check -
+    /// it is not locked: a lock nobody can open would keep the user out
+    /// of their own windows for good.
+    pub fn restore(&mut self, bytes: &[u8], checker: bool) -> bool {
+        self.checker = checker;
+        let mut locked = bytes.first() != Some(&0) && !bytes.is_empty();
+        if let Ok(kept) = <&[u8; 50]>::try_from(bytes) {
+            if kept[1] == 1 {
+                self.salt.copy_from_slice(&kept[2..18]);
+                let mut lock = [0u8; 32];
+                lock.copy_from_slice(&kept[18..50]);
+                self.lock = Some(lock);
+            }
+        }
+        locked &= self.can_lock();
+        if locked {
+            wipe(&mut self.typed);
+            self.screen = Screen::Locked;
+        }
+        locked
     }
 
     fn salted(&self, passphrase: &[u8]) -> [u8; 32] {
         let mut input = Vec::with_capacity(16 + passphrase.len());
         input.extend_from_slice(&self.salt);
         input.extend_from_slice(passphrase);
-        (self.hash)(&input)
+        let hashed = (self.hash)(&input);
+        wipe(&mut input);
+        hashed
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn going_off_locks_only_with_a_passphrase_chosen() {
-        let mut t = Trusted::new([7; 16], hash);
-        assert!(!t.can_lock());
-        assert_eq!(t.lock_if_chosen(), Outcome::Nothing, "no passphrase: never asks for one");
-        assert_eq!(t.screen(), Screen::None);
-        // Chosen at a first Ctrl+Alt+L, then unlocked.
-        t.lock_now();
-        for b in b"pass\npass\n" {
-            t.key(*b);
-        }
-        assert!(t.can_lock());
-        for b in b"pass\n" {
-            t.key(*b);
-        }
-        assert_eq!(t.screen(), Screen::None);
-        // Half-typed on the menu, then the screen goes off: locked, the
-        // half-typed forgotten.
-        t.attention();
-        assert_eq!(t.lock_if_chosen(), Outcome::Locked);
-        assert_eq!(t.screen(), Screen::Locked);
-        assert_eq!(t.lock_if_chosen(), Outcome::Nothing, "already locked");
-        for b in b"pass\n" {
-            t.key(*b);
-        }
-        assert_eq!(t.screen(), Screen::None, "the same passphrase opens it");
-    }
 
     /// Not a cryptographic hash: enough to tell inputs apart here.
     fn hash(input: &[u8]) -> [u8; 32] {
@@ -276,20 +523,47 @@ mod tests {
         out
     }
 
+    /// Typed at `now`: the last key's outcome.
+    fn typed_at(t: &mut Trusted, bytes: &[u8], now: u64) -> Outcome {
+        bytes.iter().map(|&b| t.key(b, now)).last().unwrap_or(Outcome::Nothing)
+    }
+
     fn typed(t: &mut Trusted, bytes: &[u8]) -> Outcome {
-        bytes.iter().map(|&b| t.key(b)).last().unwrap_or(Outcome::Nothing)
+        typed_at(t, bytes, 0)
+    }
+
+    #[test]
+    fn going_off_locks_only_with_a_passphrase_chosen() {
+        let mut t = Trusted::new([7; 16], hash);
+        assert!(!t.can_lock());
+        assert_eq!(t.lock_if_chosen(), Outcome::Nothing, "no passphrase: never asks for one");
+        assert_eq!(t.screen(), Screen::None);
+        // Chosen at a first Ctrl+Alt+L, then unlocked.
+        t.lock_now();
+        typed(&mut t, b"pass\npass\n");
+        assert!(t.can_lock());
+        typed(&mut t, b"pass\n");
+        assert_eq!(t.screen(), Screen::None);
+        // Half-typed on the menu, then the screen goes off: locked, the
+        // half-typed forgotten.
+        t.attention();
+        assert_eq!(t.lock_if_chosen(), Outcome::Locked);
+        assert_eq!(t.screen(), Screen::Locked);
+        assert_eq!(t.lock_if_chosen(), Outcome::Nothing, "already locked");
+        typed(&mut t, b"pass\n");
+        assert_eq!(t.screen(), Screen::None, "the same passphrase opens it");
     }
 
     #[test]
     fn the_combination_brings_up_the_systems_screen_and_escape_goes_back() {
         let mut t = Trusted::new([7; 16], hash);
         assert!(!t.active());
-        assert_eq!(t.key(b'x'), Outcome::Nothing, "no screen: keys are the windows'");
+        assert_eq!(t.key(b'x', 0), Outcome::Nothing, "no screen: keys are the windows'");
         assert_eq!(t.attention(), Outcome::Changed);
         assert!(t.active());
         assert_eq!(t.lines().0, "TheTaaJ - the system's own screen");
-        assert_eq!(t.key(b'x'), Outcome::Nothing);
-        assert_eq!(t.key(0x1B), Outcome::Gone);
+        assert_eq!(t.key(b'x', 0), Outcome::Nothing);
+        assert_eq!(t.key(0x1B, 0), Outcome::Gone);
         assert!(!t.active());
     }
 
@@ -297,13 +571,13 @@ mod tests {
     fn the_first_lock_chooses_a_passphrase_twice_then_it_opens_the_lock() {
         let mut t = Trusted::new([7; 16], hash);
         t.attention();
-        assert_eq!(t.key(b'l'), Outcome::Changed);
+        assert_eq!(t.key(b'l', 0), Outcome::Changed);
         assert_eq!(t.screen(), Screen::Choosing { again: false });
         // Enter on nothing: still asked.
-        assert_eq!(t.key(b'\n'), Outcome::Changed);
+        assert_eq!(t.key(b'\n', 0), Outcome::Changed);
         typed(&mut t, b"open sesame");
         assert_eq!(t.lines().1, "***********", "a star a byte, never the passphrase");
-        t.key(b'\n');
+        t.key(b'\n', 0);
         assert_eq!(t.screen(), Screen::Choosing { again: true });
         // Not the same: chosen again, from the start.
         assert_eq!(typed(&mut t, b"open sesamo\n"), Outcome::Mismatch);
@@ -311,22 +585,24 @@ mod tests {
         typed(&mut t, b"open sesame\n");
         assert_eq!(typed(&mut t, b"open sesame\n"), Outcome::Set);
         assert_eq!(t.screen(), Screen::Locked);
-        // Locked: a wrong one, Backspace, Escape; then the right one.
-        assert_eq!(typed(&mut t, b"guess\n"), Outcome::Wrong);
+        // Locked: a wrong one, Backspace, Escape; then the right one -
+        // after the wait the wrong one earned.
+        assert_eq!(typed_at(&mut t, b"guess\n", 1000), Outcome::Wrong);
         assert_eq!(t.wrong, 1);
         typed(&mut t, b"open sesamx\x08e");
         assert_eq!(t.lines().1.len(), 11);
-        t.key(0x1B);
+        t.key(0x1B, 0);
         assert_eq!(t.lines().1, "", "Escape forgets what was typed");
         // The combination while locked: still locked.
         assert_eq!(t.attention(), Outcome::Changed);
         assert_eq!(t.screen(), Screen::Locked);
-        assert_eq!(typed(&mut t, b"open sesame\r"), Outcome::Unlocked);
+        assert_eq!(typed_at(&mut t, b"open sesame\r", 2000), Outcome::Unlocked);
         assert!(!t.active());
         assert_eq!(t.wrong, 0);
         // The next lock asks nothing: it locks.
         assert_eq!(t.lock_now(), Outcome::Locked);
-        assert_eq!(typed(&mut t, b"open sesame\n"), Outcome::Unlocked);
+        assert_eq!(t.lock_now(), Outcome::Nothing, "already locked");
+        assert_eq!(typed_at(&mut t, b"open sesame\n", 2000), Outcome::Unlocked);
     }
 
     #[test]
@@ -334,16 +610,180 @@ mod tests {
         let mut t = Trusted::new([0; 16], hash);
         assert_eq!(t.lock_now(), Outcome::Changed, "no passphrase yet: choose one");
         typed(&mut t, b"abc");
-        assert_eq!(t.key(0x1B), Outcome::Changed);
+        assert_eq!(t.key(0x1B, 0), Outcome::Changed);
         assert_eq!(t.screen(), Screen::Menu);
-        t.key(b'L');
+        t.key(b'L', 0);
         for _ in 0..PASSPHRASE_MAX + 10 {
-            t.key(b'a');
+            t.key(b'a', 0);
         }
         assert_eq!(t.lines().1.len(), PASSPHRASE_MAX);
-        assert_eq!(t.key(0x07), Outcome::Nothing, "a control byte is no part of it");
+        assert_eq!(t.key(0x07, 0), Outcome::Nothing, "a control byte is no part of it");
         // The same passphrase with another salt is another hash.
         assert_ne!(Trusted::new([1; 16], hash).salted(b"x"), Trusted::new([2; 16], hash).salted(b"x"));
         assert_eq!(Trusted::new([1; 16], hash).lines().0, "");
+    }
+
+    #[test]
+    fn the_waits_double_to_a_minute() {
+        assert_eq!(wait_after(0), 0);
+        assert_eq!(wait_after(1), 1000);
+        assert_eq!(wait_after(2), 2000);
+        assert_eq!(wait_after(3), 4000);
+        assert_eq!(wait_after(6), 32_000);
+        assert_eq!(wait_after(7), WAIT_MOST_MS);
+        assert_eq!(wait_after(u32::MAX), WAIT_MOST_MS, "no overflow");
+    }
+
+    /// Locked with the lock's own passphrase "right" at time 0.
+    fn locked_own() -> Trusted {
+        let mut t = Trusted::new([3; 16], hash);
+        t.lock_now();
+        typed(&mut t, b"right\nright\n");
+        assert_eq!(t.screen(), Screen::Locked);
+        t
+    }
+
+    #[test]
+    fn a_wrong_guess_makes_the_next_wait_and_one_typed_meanwhile_is_not_checked() {
+        let mut t = locked_own();
+        assert_eq!(typed_at(&mut t, b"nope\n", 10_000), Outcome::Wrong);
+        assert_eq!(t.waiting(10_000), Some(1000));
+        // The right one, too soon: not checked, forgotten, still locked.
+        assert_eq!(typed_at(&mut t, b"right\n", 10_500), Outcome::Wait(500));
+        assert_eq!(t.screen(), Screen::Locked);
+        assert_eq!(t.lines().1, "", "typed during the wait: gone");
+        assert_eq!(t.wrong, 1, "a refused Enter is no guess");
+        // Two more wrong: the wait doubles each time.
+        assert_eq!(typed_at(&mut t, b"nope\n", 11_000), Outcome::Wrong);
+        assert_eq!(t.waiting(11_000), Some(2000));
+        assert_eq!(typed_at(&mut t, b"nope\n", 13_000), Outcome::Wrong);
+        assert_eq!(t.waiting(13_000), Some(4000));
+        assert_eq!(t.waiting(17_000), None);
+        assert_eq!(typed_at(&mut t, b"right\n", 17_000), Outcome::Unlocked);
+        assert_eq!((t.wrong, t.waiting(17_000)), (0, None), "the right one forgets the count");
+    }
+
+    #[test]
+    fn with_the_log_ins_check_the_password_goes_to_it_and_no_key_counts_meanwhile() {
+        let mut t = Trusted::new([3; 16], hash);
+        assert_eq!(t.set_checker(true), Outcome::Nothing);
+        assert!(t.can_lock() && t.checks());
+        // No passphrase to choose: L locks at once.
+        assert_eq!(t.lock_now(), Outcome::Locked);
+        assert_eq!(t.lines().0, "Locked - your password, then Enter");
+        assert_eq!(typed_at(&mut t, b"hunter2\n", 5000), Outcome::Check);
+        assert_eq!(t.screen(), Screen::Checking);
+        assert!(t.locked() && t.active());
+        assert_eq!(t.lines().1, "", "nothing of it shown");
+        assert_eq!(t.take_check(), b"hunter2".to_vec());
+        assert!(t.take_check().is_empty(), "taken once");
+        // Keys while checking: nothing; the combination: still locked.
+        assert_eq!(typed_at(&mut t, b"x\n", 5100), Outcome::Nothing);
+        assert_eq!(t.attention(), Outcome::Changed);
+        assert_eq!(t.screen(), Screen::Checking);
+        // Wrong, with the log-in's wait longer than ours: theirs.
+        assert_eq!(t.checked(Check::Wrong { wait_ms: 8000 }, 6000), Outcome::Wrong);
+        assert_eq!(t.screen(), Screen::Locked);
+        assert_eq!(t.waiting(6000), Some(8000));
+        // An answer nobody asked for changes nothing.
+        assert_eq!(t.checked(Check::Right, 6000), Outcome::Nothing);
+        assert!(t.locked());
+        assert_eq!(typed_at(&mut t, b"hunter2\n", 7000), Outcome::Wait(7000));
+        assert_eq!(typed_at(&mut t, b"hunter2\n", 14_000), Outcome::Check);
+        assert_eq!(t.checked(Check::Right, 15_000), Outcome::Unlocked);
+        assert!(!t.active());
+        assert_eq!(t.wrong, 0);
+    }
+
+    #[test]
+    fn a_log_in_that_never_answers_is_given_up_on_and_counts_as_wrong() {
+        let mut t = Trusted::new([3; 16], hash);
+        t.set_checker(true);
+        t.lock_now();
+        typed_at(&mut t, b"pw\n", 1000);
+        assert_eq!(t.check_due(), Some(1000 + CHECK_PATIENCE_MS));
+        assert_eq!(t.tick(1000 + CHECK_PATIENCE_MS - 1), Outcome::Nothing);
+        assert_eq!(t.tick(1000 + CHECK_PATIENCE_MS), Outcome::NoAnswer);
+        assert_eq!(t.screen(), Screen::Locked);
+        assert_eq!(t.wrong, 1);
+        assert_eq!(t.check_due(), None);
+        assert_eq!(t.tick(u64::MAX / 2), Outcome::Nothing);
+    }
+
+    #[test]
+    fn the_session_ending_opens_a_lock_with_no_passphrase_of_its_own_and_not_one_with() {
+        // Only the log-in's check: its session ended - open.
+        let mut t = Trusted::new([3; 16], hash);
+        t.set_checker(true);
+        t.lock_now();
+        typed(&mut t, b"half");
+        assert_eq!(t.set_checker(false), Outcome::Ended);
+        assert!(!t.active());
+        assert!(!t.can_lock());
+        // Ended while checking: the answer can never come; open too.
+        t.set_checker(true);
+        t.lock_now();
+        typed(&mut t, b"pw\n");
+        assert_eq!(t.set_checker(false), Outcome::Ended);
+        assert!(t.take_check().is_empty(), "what was typed is gone");
+        // A passphrase of its own chosen before the log-in: it opens the
+        // lock again once the session ends - never nothing.
+        let mut t = locked_own();
+        typed(&mut t, b"right\n");
+        t.set_checker(true);
+        t.lock_now();
+        typed_at(&mut t, b"guess\n", 100);
+        assert_eq!(t.screen(), Screen::Checking);
+        assert_eq!(t.set_checker(false), Outcome::NoAnswer);
+        assert_eq!(t.screen(), Screen::Locked);
+        assert_eq!(t.lines().0, "Locked - the passphrase, then Enter");
+        assert_eq!(typed_at(&mut t, b"right\n", 100), Outcome::Unlocked);
+        // Not locked when the session ends: nothing.
+        t.set_checker(true);
+        assert_eq!(t.set_checker(false), Outcome::Nothing);
+        assert_eq!(t.set_checker(false), Outcome::Nothing, "twice");
+    }
+
+    #[test]
+    fn a_display_started_again_comes_back_locked() {
+        let mut t = locked_own();
+        let kept = t.kept();
+        assert_eq!(kept[0], 1);
+        let mut again = Trusted::new([9; 16], hash);
+        assert!(again.restore(&kept, false));
+        assert_eq!(again.screen(), Screen::Locked);
+        assert_eq!(typed(&mut again, b"right\n"), Outcome::Unlocked, "the same passphrase, its salt kept");
+        // Unlocked when kept: not locked again, the passphrase kept.
+        typed(&mut t, b"right\n");
+        let mut again = Trusted::new([9; 16], hash);
+        assert!(!again.restore(&t.kept(), false));
+        assert!(!again.active());
+        assert!(again.can_lock());
+        // Locked by the log-in's check, which came back: locked.
+        let mut t = Trusted::new([1; 16], hash);
+        t.set_checker(true);
+        t.lock_now();
+        let mut again = Trusted::new([9; 16], hash);
+        assert!(again.restore(&t.kept(), true));
+        assert_eq!(again.lines().0, "Locked - your password, then Enter");
+        // ... which did not: nothing could open it - not locked.
+        let mut again = Trusted::new([9; 16], hash);
+        assert!(!again.restore(&t.kept(), false));
+        // A damaged record that says locked: locked if anything opens it.
+        let mut again = Trusted::new([9; 16], hash);
+        assert!(again.restore(&[1, 2, 3], true));
+        assert!(!Trusted::new([9; 16], hash).restore(&[], true));
+    }
+
+    #[test]
+    fn wipe_leaves_zeros_where_the_bytes_were() {
+        let mut bytes = Vec::with_capacity(8);
+        bytes.extend_from_slice(b"secret");
+        let at = bytes.as_ptr();
+        wipe(&mut bytes);
+        assert!(bytes.is_empty());
+        // SAFETY: the vector's room is still its own, 8 bytes.
+        let left = unsafe { core::slice::from_raw_parts(at, 6) };
+        assert_eq!(left, &[0; 6]);
     }
 }

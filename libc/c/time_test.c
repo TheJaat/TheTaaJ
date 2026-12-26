@@ -27,6 +27,14 @@ size_t taaj_strftime(char *to, size_t size, const char *format, const struct tm 
 extern char *taaj_tzname[2];
 extern long taaj_timezone;
 extern int taaj_daylight;
+/* sys/timeb.h's struct (time.c's ftime), named apart from the host's. */
+struct taaj_timeb {
+    time_t time;
+    unsigned short millitm;
+    short timezone;
+    short dstflag;
+};
+int taaj_ftime(struct taaj_timeb *tp);
 
 /* time.c's lock, built against our pthread.h, whose mutex is not glibc's:
  * its two calls come here (the Makefile renames them), a spin on the
@@ -249,6 +257,29 @@ static void timegm_against_host(void)
     unsetenv("TZ");
 }
 
+/* ftime (sys/timeb.h): the host's clock_gettime cut to milliseconds -
+ * never ahead of a reading after it, never behind one before it by a
+ * millisecond or more; no zone. */
+static void ftime_against_host(void)
+{
+    for (int round = 0; round < 1000; round++) {
+        struct timespec before, after;
+        struct taaj_timeb got;
+        memset(&got, 0x55, sizeof got);
+        clock_gettime(CLOCK_REALTIME, &before);
+        int result = taaj_ftime(&got);
+        clock_gettime(CLOCK_REALTIME, &after);
+        long long ms = (long long)got.time * 1000 + got.millitm;
+        long long low = (long long)before.tv_sec * 1000 + before.tv_nsec / 1000000;
+        long long high = (long long)after.tv_sec * 1000 + after.tv_nsec / 1000000;
+        checks++;
+        if (result != 0 || got.millitm > 999 || ms < low || ms > high || got.timezone != 0 || got.dstflag != 0) {
+            fail("ftime", "not the host's time to the millisecond, or a zone");
+            return;
+        }
+    }
+}
+
 int main(void)
 {
     static const char *const zones[] = {
@@ -291,6 +322,7 @@ int main(void)
     spoiled("/usr/share/zoneinfo/America/New_York");
     spoiled("/usr/share/zoneinfo/Europe/Dublin");
     timegm_against_host();
+    ftime_against_host();
     if (failures) {
         printf("time: %ld of %ld checks differ from the host's\n", failures, checks);
         return 1;

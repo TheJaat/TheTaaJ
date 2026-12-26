@@ -72,6 +72,12 @@ pub trait Device {
     fn discard(&mut self, _first: u64, _count: u32) -> u8 {
         block::UNSUPPORTED
     }
+    /// Whether it takes WRITE_MANY_FUA (j115-commit-2), said in INFO's
+    /// answer. Only a queued driver can (`Queued::fua`); `serve` answers
+    /// it UNSUPPORTED.
+    fn fua(&self) -> bool {
+        false
+    }
     /// K80, as `Queued::direct`: the device's handle, for a client's
     /// memory to be mapped for it instead of copied through the data
     /// buffer. None (the default): always copied.
@@ -225,8 +231,14 @@ fn answer(device: &mut impl Device, request: &[u8], reply: &mut [u8], may_write:
         return 1;
     }
     let op = request.first().copied();
-    if matches!(op, Some(block::WRITE | block::WRITE_MANY | block::FLUSH | block::SHUT_DOWN | block::DISCARD)) && !may_write {
+    if matches!(op, Some(block::WRITE | block::WRITE_MANY | block::WRITE_MANY_FUA | block::FLUSH | block::SHUT_DOWN | block::DISCARD)) && !may_write {
         reply[0] = block::READ_ONLY;
+        return 1;
+    }
+    // j115-commit-2: a driver served one request at a time (`serve`) has
+    // no FUA (INFO says so); a queued one takes it in `serve_queued`.
+    if op == Some(block::WRITE_MANY_FUA) {
+        reply[0] = block::UNSUPPORTED;
         return 1;
     }
     if let (Some(op @ (block::READ_MANY | block::WRITE_MANY)), Some(lent)) = (op, lent) {
@@ -258,6 +270,8 @@ fn answer(device: &mut impl Device, request: &[u8], reply: &mut [u8], may_write:
             reply[11] = u8::from(limits.is_some());
             reply[12..16].copy_from_slice(&granularity.max(1).to_le_bytes());
             reply[16..20].copy_from_slice(&most.to_le_bytes());
+            // j115-commit-2: whether it takes WRITE_MANY_FUA.
+            reply[20] = u8::from(device.fua());
             (block::OK, block::INFO_SIZE)
         }
         (Some(block::READ), Some(sector)) if request.len() == block::REQUEST_SIZE => {
@@ -298,7 +312,7 @@ static FAIL_TICKS: AtomicU64 = AtomicU64::new(0);
 
 /// Whether this request is to fail now, as the FAIL test asked.
 fn failing(op: Option<u8>) -> bool {
-    if matches!(op, Some(block::WRITE | block::WRITE_MANY)) && FAIL_IN.load(Ordering::Relaxed) != 0 && FAIL_IN.fetch_sub(1, Ordering::Relaxed) == 1 {
+    if matches!(op, Some(block::WRITE | block::WRITE_MANY | block::WRITE_MANY_FUA)) && FAIL_IN.load(Ordering::Relaxed) != 0 && FAIL_IN.fetch_sub(1, Ordering::Relaxed) == 1 {
         FAILS_UNTIL.store(crate::ticks() + FAIL_TICKS.load(Ordering::Relaxed), Ordering::Relaxed);
     }
     let until = FAILS_UNTIL.load(Ordering::Relaxed);
@@ -309,13 +323,13 @@ fn failing(op: Option<u8>) -> bool {
 /// CRASH_AT). Counts it: to be asked of every request, once.
 fn crash_due(request: &[u8]) -> bool {
     let op = request.first().copied();
-    if !matches!(op, Some(block::WRITE | block::WRITE_MANY)) || request.len() < 9 {
+    if !matches!(op, Some(block::WRITE | block::WRITE_MANY | block::WRITE_MANY_FUA)) || request.len() < 9 {
         return false;
     }
     // Where it writes: a WRITE one sector, a WRITE_MANY its count.
     let first = u64::from_le_bytes(request[1..9].try_into().unwrap_or([0; 8]));
     let sectors = match (op, request.get(9..13)) {
-        (Some(block::WRITE_MANY), Some(count)) => u64::from(u32::from_le_bytes(count.try_into().unwrap_or([0; 4]))),
+        (Some(block::WRITE_MANY | block::WRITE_MANY_FUA), Some(count)) => u64::from(u32::from_le_bytes(count.try_into().unwrap_or([0; 4]))),
         _ => 1,
     };
     let at = CRASH_AT.load(Ordering::Relaxed);
@@ -331,7 +345,7 @@ fn crash_due(request: &[u8]) -> bool {
 /// (its reply channel closes).
 fn die_mid_write(device: &mut impl Device, name: &str, request: &[u8], lent: Option<Handle>) -> ! {
     let op = request.first().copied();
-    if let (Some(block::WRITE_MANY), Some(lent), true) = (op, lent, request.len() == block::MANY_REQUEST_SIZE) {
+    if let (Some(block::WRITE_MANY | block::WRITE_MANY_FUA), Some(lent), true) = (op, lent, request.len() == block::MANY_REQUEST_SIZE) {
         let sector = u64::from_le_bytes(request[1..9].try_into().unwrap_or([0; 8]));
         let count = u32::from_le_bytes(request[9..13].try_into().unwrap_or([0; 4]));
         let written = count / 2;
@@ -474,7 +488,7 @@ impl Shut {
     fn note(&mut self, op: Option<u8>, status: u8) {
         match op {
             Some(block::SHUT_DOWN) => self.0 = status == block::OK,
-            Some(block::READ | block::WRITE | block::READ_MANY | block::WRITE_MANY | block::FLUSH | block::DISCARD) => self.0 = false,
+            Some(block::READ | block::WRITE | block::READ_MANY | block::WRITE_MANY | block::WRITE_MANY_FUA | block::FLUSH | block::DISCARD) => self.0 = false,
             _ => {}
         }
     }
@@ -595,6 +609,21 @@ pub trait Queued {
     fn start_at(&mut self, _slot: usize, _write: bool, _sector: u64, _count: u32, _at: u64) -> Option<u8> {
         None
     }
+    /// Whether it takes WRITE_MANY_FUA (j115-commit-2): a write the disk
+    /// answers only once it is on the medium (NVMe's FUA bit). False
+    /// (the default): every WRITE_MANY_FUA is answered UNSUPPORTED.
+    fn fua(&self) -> bool {
+        false
+    }
+    /// As `start` for a write, with Force Unit Access: `finished` says
+    /// OK only once the sectors are on the medium. Asked only if `fua`.
+    fn start_fua(&mut self, _slot: usize, _sector: u64, _count: u32) -> u8 {
+        block::UNSUPPORTED
+    }
+    /// As `start_at` for a write, with Force Unit Access.
+    fn start_fua_at(&mut self, _slot: usize, _sector: u64, _count: u32, _at: u64) -> Option<u8> {
+        None
+    }
     /// What to wait on for `finished` to have news: its interrupt. None:
     /// the driver is polled.
     fn interrupt(&self) -> Option<Handle>;
@@ -691,6 +720,9 @@ impl<Q: Queued> Device for OneAtATime<'_, Q> {
     }
     fn discard(&mut self, first: u64, count: u32) -> u8 {
         self.0.discard(first, count)
+    }
+    fn fua(&self) -> bool {
+        self.0.fua()
     }
 }
 
@@ -807,12 +839,13 @@ fn direct_works() {
 /// object `lent` (K80): its answer, or None to copy it through the slot
 /// instead - no IOMMU, a handle the kernel will not map, or a transfer
 /// the driver cannot do so. `lent` was checked to hold the transfer.
-fn begin_direct(device: &mut impl Queued, slot: usize, write: bool, sector: u64, count: u32, lent: Handle) -> Option<Result<Answer, u8>> {
+fn begin_direct(device: &mut impl Queued, slot: usize, write: bool, fua: bool, sector: u64, count: u32, lent: Handle) -> Option<Result<Answer, u8>> {
     let (mapping, at) = match map_direct(device.direct(), write, lent)? {
         Ok(mapped) => mapped,
         Err(status) => return Some(Err(status)),
     };
-    match device.start_at(slot, write, sector, count, at) {
+    let started = if fua { device.start_fua_at(slot, sector, count, at) } else { device.start_at(slot, write, sector, count, at) };
+    match started {
         None => {
             let _ = crate::close(mapping);
             None
@@ -842,12 +875,17 @@ fn begin(
     let (write, count, many) = match (op, request.len(), lent) {
         (block::READ, block::REQUEST_SIZE, _) => (false, 1, false),
         (block::WRITE, n, _) if n == block::REQUEST_SIZE + block::SECTOR => (true, 1, false),
-        (block::READ_MANY | block::WRITE_MANY, block::MANY_REQUEST_SIZE, Some(_)) => {
+        (block::READ_MANY | block::WRITE_MANY | block::WRITE_MANY_FUA, block::MANY_REQUEST_SIZE, Some(_)) => {
             let count = request.get(9..13).and_then(|b| b.try_into().ok()).map(u32::from_le_bytes);
-            (op == block::WRITE_MANY, count.unwrap_or(0), true)
+            (op != block::READ_MANY, count.unwrap_or(0), true)
         }
         _ => return Err(block::BAD_REQUEST),
     };
+    // j115-commit-2: Force Unit Access, where the driver takes it.
+    let fua = op == block::WRITE_MANY_FUA;
+    if fua && !device.fua() {
+        return Err(block::UNSUPPORTED);
+    }
     let sector = sector.ok_or(block::BAD_REQUEST)?;
     if let Some(status) = refused(device.sectors(), device.read_only(), write, sector, count) {
         return Err(status);
@@ -860,7 +898,7 @@ fn begin(
         if !crate::memory_size(lent).is_ok_and(|size| size >= length as u64) {
             return Err(block::BAD_REQUEST);
         }
-        if let Some(started) = begin_direct(device, slot, write, sector, count, lent) {
+        if let Some(started) = begin_direct(device, slot, write, fua, sector, count, lent) {
             return started;
         }
         if write {
@@ -877,7 +915,8 @@ fn begin(
     } else {
         Answer::Sector
     };
-    match device.start(slot, write, sector, count) {
+    let started = if fua { device.start_fua(slot, sector, count) } else { device.start(slot, write, sector, count) };
+    match started {
         block::OK => Ok(answer),
         status => Err(status),
     }
@@ -1058,7 +1097,7 @@ pub fn serve_queued(device: &mut impl Queued, name: &str, writers: Handle, reade
         let lent = (received == 2).then_some(handles[1]);
         let request = &message[..n];
         let op = request.first().copied();
-        let writes = matches!(op, Some(block::WRITE | block::WRITE_MANY | block::FLUSH | block::SHUT_DOWN | block::DISCARD));
+        let writes = matches!(op, Some(block::WRITE | block::WRITE_MANY | block::WRITE_MANY_FUA | block::FLUSH | block::SHUT_DOWN | block::DISCARD));
         if writes && !may_write {
             send_answer(reply, lent, &[block::READ_ONLY]);
             continue;
@@ -1072,7 +1111,7 @@ pub fn serve_queued(device: &mut impl Queued, name: &str, writers: Handle, reade
             shut.note(op, 0);
         }
         match op {
-            Some(block::READ | block::WRITE | block::READ_MANY | block::WRITE_MANY) => {
+            Some(block::READ | block::WRITE | block::READ_MANY | block::WRITE_MANY | block::WRITE_MANY_FUA) => {
                 // The crash tests die in the middle of a write: with
                 // nothing else in flight, as `serve` does them.
                 if crash_due(request) {

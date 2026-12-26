@@ -104,6 +104,25 @@ pub struct Device {
     /// when read, and how many times it was.
     pub feedback: Vec<u8>,
     pub feedback_reads: u32,
+    /// A microphone (usb-mic-1): its endpoint, interface and frame, how
+    /// long each packet it sends is (in frames, round and round), which
+    /// packets it misses (Missed Service), the bytes it sent, and the
+    /// rate SET_CUR set on its endpoint.
+    pub microphone: Option<Mic>,
+}
+
+#[derive(Clone, Default)]
+pub struct Mic {
+    pub endpoint: u8,
+    pub interface: u8,
+    pub frame: usize,
+    pub frames: Vec<usize>,
+    pub missed: Vec<u64>,
+    /// Packets asked for, and every byte sent, in order (a packet
+    /// missed sends none).
+    pub asked: u64,
+    pub sent: Vec<u8>,
+    pub rate_set: Option<u32>,
 }
 
 /// A simulated CDC-ECM adapter's wire: frames waiting to come in, and
@@ -992,6 +1011,14 @@ impl State {
             }
             // A speaker's (K240) SET_CUR of its rate. (Its SET_INTERFACE is
             // the general arm's above, which records `alternates` too.)
+            (0x22, 1) if d.microphone.as_ref().is_some_and(|m| setup.index == u16::from(m.endpoint)) && setup.value == 0x0100 && setup.length == 3 => {
+                // A microphone's (usb-mic-1): only in its streaming
+                // setting, where its endpoint is.
+                let m = d.microphone.as_mut().unwrap();
+                assert!(d.alternates.get(&m.interface).is_some_and(|&a| a != 0), "a microphone's rate set before its streaming setting");
+                m.rate_set = Some(u32::from_le_bytes([d.out_data[0], d.out_data[1], d.out_data[2], 0]));
+                Some(Vec::new())
+            }
             (0x22, 1) if d.played.is_some() && setup.value == 0x0100 && setup.length == 3 => Some(Vec::new()),
             // A UAC2 speaker's clock (k240-uac2-1): RANGE, CUR read and
             // written - asked of the AudioControl interface (0), the
@@ -1240,6 +1267,36 @@ impl State {
     fn isoch(&mut self, slot: u8, dci: u8) {
         let device = self.slots[&slot].device;
         let packet = self.slots[&slot].endpoints[&dci].packet as usize;
+        if self.devices[device].microphone.as_ref().is_some_and(|m| dci == 2 * (m.endpoint & 0xF) + 1) {
+            // A microphone (usb-mic-1): each TRB a packet of what it
+            // heard - its length the frames it has for that interval -
+            // with an event each, short or not; or a missed interval.
+            while let Some((at, buffer, status, control)) = self.next_trb(slot, dci) {
+                assert_eq!(trb::kind(control), trb::ISOCH, "an isochronous endpoint is sent Isoch TRBs");
+                assert!(control & trb::SIA != 0, "a packet without its time or SIA");
+                assert!(control & trb::DONE_EVENT != 0, "a microphone's packet with no event: its length would not be known");
+                let length = (status & 0x1FFFF) as usize;
+                assert!(length > 0 && length <= packet, "a read of {length} bytes on an endpoint of {packet}");
+                assert!(buffer / 0x1000 == (buffer + length as u64 - 1) / 0x1000, "a packet across a page");
+                let d = &mut self.devices[device];
+                let m = d.microphone.as_mut().unwrap();
+                assert!(d.alternates.get(&m.interface).is_some_and(|&a| a != 0), "packets asked for before SET_INTERFACE");
+                let n = m.asked;
+                m.asked += 1;
+                if m.missed.contains(&n) {
+                    self.complete_transfer(at, 23, length as u32, slot, dci);
+                    continue;
+                }
+                let frames = m.frames[n as usize % m.frames.len()];
+                let bytes: Vec<u8> = (0..frames * m.frame).map(|i| (m.sent.len() + i) as u8).collect();
+                assert!(bytes.len() <= length, "the device sends {} bytes, asked for {length} (babble)", bytes.len());
+                m.sent.extend_from_slice(&bytes);
+                self.at(buffer, bytes.len()).copy_from_slice(&bytes);
+                let code = if bytes.len() < length { 13 } else { 1 };
+                self.complete_transfer(at, code, (length - bytes.len()) as u32, slot, dci);
+            }
+            return;
+        }
         if dci % 2 == 1 {
             // Its feedback endpoint (k240-feedback-1): each TRB a read
             // of what it says, short if it says less.
@@ -1323,7 +1380,7 @@ impl State {
                     } else if self.devices[self.slots[&slot].device].serial && dci.is_multiple_of(2) {
                         // An adapter's output; its input is never asked for here.
                         self.bulk(slot, dci);
-                    } else if self.devices[self.slots[&slot].device].played.is_some() {
+                    } else if self.devices[self.slots[&slot].device].played.is_some() || self.devices[self.slots[&slot].device].microphone.is_some() {
                         self.isoch(slot, dci);
                     } else {
                         self.pump();
@@ -2051,6 +2108,47 @@ pub mod make {
             config: crate::audio::tests::qemu_usb_audio(),
             played: Some(Vec::new()),
             ..super::Device::default()
+        }
+    }
+
+    /// A CM108 microphone adapter (usb-mic-1): full speed,
+    /// `audio::tests::cm108_microphone`'s descriptors, 48 frames of 2
+    /// bytes a millisecond, now and then 47 or 49 (an adaptive device's
+    /// stream, as a host whose frames are not quite its clock's sees).
+    pub fn cm108_microphone() -> super::Device {
+        super::Device {
+            speed: 1,
+            descriptor: device(8, 0x0D8C, 0x013C),
+            config: crate::audio::tests::cm108_microphone(),
+            report_descriptor: std::vec![0; 50],
+            microphone: Some(super::Mic { endpoint: 0x82, interface: 1, frame: 2, frames: std::vec![48, 48, 49, 48, 47, 48, 48, 48, 48], ..super::Mic::default() }),
+            ..super::Device::default()
+        }
+    }
+
+    /// A C-Media headset (usb-mic-1): `audio::tests::cmedia_headset`'s
+    /// descriptors, its speaker played to, its microphone 44 or 45
+    /// frames at 44.1 kHz... set by the host to 48: 48 of 2 bytes.
+    pub fn cmedia_headset() -> super::Device {
+        super::Device {
+            speed: 1,
+            descriptor: device(64, 0x0D8C, 0x000C),
+            config: crate::audio::tests::cmedia_headset(),
+            report_descriptor: std::vec![0; 50],
+            played: Some(Vec::new()),
+            microphone: Some(super::Mic { endpoint: 0x82, interface: 2, frame: 2, frames: std::vec![48], ..super::Mic::default() }),
+            ..super::Device::default()
+        }
+    }
+
+    /// A UAC2 headset at high speed (usb-mic-1): `uac2_speaker`'s clock
+    /// and speaker, and a microphone of mono 24 bits in four bytes, six
+    /// frames a microframe at 48 kHz.
+    pub fn uac2_headset() -> super::Device {
+        super::Device {
+            config: crate::audio::tests::uac2_headset(),
+            microphone: Some(super::Mic { endpoint: 0x82, interface: 2, frame: 4, frames: std::vec![6], ..super::Mic::default() }),
+            ..uac2_speaker()
         }
     }
 

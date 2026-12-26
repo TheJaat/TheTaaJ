@@ -46,20 +46,18 @@ rm -f "$PORT/libc/src/__support/ryu_long_double_constants.h"
 # from third-party/ (one header).
 copy third-party/siphash
 
-# LLVM: every library, but of the targets only X86 and AArch64 (and the
-# files common to all), and the .td files of ARM, PowerPC and RISC-V -
-# the TargetParser is written from ARM.td, PPC.td and RISCV.td whatever
-# the targets.
+# LLVM: every library, but of the targets only the Tier 1-3 CPUs'
+# (K166: docs/port-contract.md; the Makefile's LLVM_ALL_TARGETS) and the
+# files common to all. Until K166 only X86 and AArch64, with the .td
+# files of ARM, PowerPC and RISC-V that the TargetParser is written from.
 copy llvm/include llvm/lib llvm/tools/llc llvm/tools/llvm-mc llvm/tools/llvm-ar llvm/tools/llvm-objcopy llvm/tools/llvm-nm \
     llvm/utils/TableGen llvm/LICENSE.TXT
 for target in "$PORT"/llvm/lib/Target/*/; do
     case $(basename "$target") in
-    X86 | AArch64) ;;
-    ARM | PowerPC | RISCV) find "$target" -type f ! -name '*.td' -delete ;;
+    X86 | AArch64 | ARM | RISCV | LoongArch | PowerPC | SystemZ | Mips | Sparc) ;;
     *) rm -rf "$target" ;;
     esac
 done
-find "$PORT/llvm/lib/Target/ARM" "$PORT/llvm/lib/Target/PowerPC" "$PORT/llvm/lib/Target/RISCV" -type d -empty -delete
 
 # Clang: the libraries the clang program is made of - not the static
 # analyser, the interpreter, CIR, the directory watcher, the other
@@ -86,14 +84,17 @@ copy lld/CMakeLists.txt lld/include lld/Common lld/ELF lld/COFF lld/tools/lld ll
 # ones journal entry 1113, k262-1, chose, and Platform/POSIX, which
 # TheTaaJ's own host platform is built on - the gdb-remote client to
 # TheTaaJ's own debugserver, ELF and DWARF, C's, C++'s and Rust's types
-# through Clang's, x86-64 and AArch64 - and their LINK_LIBS). Of the
+# through Clang's, x86-64 and AArch64, the source highlighters - one at
+# least: lldb's SourceManager takes one for granted, k262-4 - and their
+# LINK_LIBS). Of the
 # Host layer only common/ and posix/ (TheTaaJ's own, taaj/, is not
 # upstream). With scripts/generate-sbapi-dwarf-enum.py, which writes the
 # API's SBLanguages.h, and utils/TableGen, the source of lldb-tblgen
 # (tools/build-host-lldb-tblgen.sh builds the host's). Not the tests,
 # the bindings, the documentation or the other tools.
 LLDB_PLUGINS="ABI/AArch64 ABI/X86 Architecture/AArch64 Disassembler/LLVMC DynamicLoader/POSIX-DYLD
-    DynamicLoader/Static ExpressionParser/Clang Instruction/ARM64 JITLoader/GDB Language/CPlusPlus
+    DynamicLoader/Static ExpressionParser/Clang Highlighter/Clang Highlighter/Default Instruction/ARM64
+    JITLoader/GDB Language/CPlusPlus
     Language/ObjC Language/ObjCPlusPlus LanguageRuntime/CPlusPlus LanguageRuntime/ObjC
     LanguageRuntime/ObjC/AppleObjCRuntime ObjectContainer/BSD-Archive ObjectFile/ELF ObjectFile/Mach-O
     ObjectFile/PDB ObjectFile/Placeholder Platform/POSIX Platform/gdb-server Process/Utility Process/elf-core

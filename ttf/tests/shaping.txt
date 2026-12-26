@@ -93,6 +93,12 @@ NotoSansOriya-Regular.ttf	ଭାଷା	41@0,0 57@833,0 49@1034,0 57@1775,0	1976
 NotoSansOriya-Regular.ttf	ପ୍ରେମ	67@0,0 38@534,0 203@767,0 42@1275,0	2016
 NotoSansOriya-Regular.ttf	କ୍ତ	250@0,0	820
 NotoSansOriya-Regular.ttf	ଶ୍ରୀ	48@0,0 203@233,0 60@741,0	1053
+NotoSansOriya-Regular.ttf	ବିଦ୍ୟା	40@0,0 58@53,0 35@718,0 211@1470,0 57@1899,0	2100
+NotoSansOriya-Regular.ttf	ବିଜୟ	40@0,0 58@53,0 25@718,0 76@1470,0	2318
+NotoSansOriya-Regular.ttf	ଯୋଗ	67@0,0 43@534,0 57@1318,0 20@1519,0	2260
+NotoSansOriya-Regular.ttf	ୱେବ	67@0,0 52@534,0 40@1234,0	1952
+NotoSansOriya-Regular.ttf	ଭାରତ	41@0,0 57@833,0 44@1034,0 33@1783,0	2517
+NotoSansOriya-Regular.ttf	ଢ଼କ	78@0,0 18@734,0	1486
 NotoSansTamil-Regular.ttf	தமிழ்	23@0,0 27@825,0 40@1683,0 92@1945,0	2803
 NotoSansTamil-Regular.ttf	கொ	44@0,0 16@901,0 39@1726,0	2366
 NotoSansTamil-Regular.ttf	கோ	45@0,0 16@720,0 39@1545,0	2185

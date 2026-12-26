@@ -61,6 +61,12 @@ impl Host for Noting<'_> {
     fn write(&mut self, space: u8, address: u64, bits: u8, value: u64) -> Result<(), aml::Error> {
         self.inner.write(space, address, bits, value).inspect_err(|_| self.note(Access { space, address, bits, written: Some(value) }))
     }
+    // Passed on (k13-pci-1): a field the inner machine would refuse in
+    // part is refused whole. Not noted here - no write was tried, and
+    // power's own machine says why (its configuration windows).
+    fn may_write(&mut self, space: u8, address: u64, bits: u8) -> bool {
+        self.inner.may_write(space, address, bits)
+    }
     fn sleep(&mut self, microseconds: u64) {
         self.inner.sleep(microseconds);
     }

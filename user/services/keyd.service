@@ -34,11 +34,10 @@ grant keyring.bluetooth.in receive
 # handle 8. TpmNext alone, no key reached - for `kernels try`, which puts
 # the kernel in place and holds no other keyring channel.
 grant keyring.kernels.in receive
-# Handle 9 is keyring.wifi.in's (k218-wifi-1, K218, on its own branch).
-# Until it is here, files.out again with no rights holds its place, so
-# that keyd's pings are at 10 either way; keyd reads nothing at 9. The
-# merge puts keyring.wifi.in here instead.
-grant files.out none
+# wlan's Wi-Fi networks across boots (k218-wifi-1, K218): handle 9. The
+# same for a kept sealing key named wifi.* - for wlan, whose table of
+# networks and passphrases it seals; wlan holds no other key.
+grant keyring.wifi.in receive
 # Its pings (handle 10; fifth review of j102-kernel-1): on a channel of
 # their own, so that keyd answers them while it moves the TPM's counter
 # - up to 64 increments, twice in a seal - and between unseals, answering no request
@@ -50,6 +49,7 @@ serves keyring.volumes keyring.volumes.out send
 serves keyring.host keyring.host.out send
 serves keyring.bluetooth keyring.bluetooth.out send
 serves keyring.kernels keyring.kernels.out send
+serves keyring.wifi keyring.wifi.out send
 # The longer patience: an unlock makes the master key with Argon2id (8
 # MiB, 3 passes), seconds on an emulated CPU, and answers nothing else
 # meanwhile.

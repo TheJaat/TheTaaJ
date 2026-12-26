@@ -208,6 +208,42 @@ impl Queued for Nvme {
         self.direct
     }
 
+    /// j115-commit-2: every NVMe controller takes a Write with FUA (CDW12
+    /// bit 30) - the file service's commit then needs no FLUSH after it.
+    fn fua(&self) -> bool {
+        true
+    }
+
+    /// As `start`, a write with FUA: one command, or the whole transfer
+    /// now (part of a block, or more than a command moves), each of its
+    /// write commands with FUA.
+    fn start_fua(&mut self, slot: usize, sector: u64, count: u32) -> u8 {
+        if self.disk.one_command(sector, count) {
+            return match self.disk.begin_fua(slot, sector, count) {
+                Ok(()) => block::OK,
+                Err(failure) => status("write", sector, count, Err(failure)),
+            };
+        }
+        let result = status("write", sector, count, self.disk.transfer_fua_in(slot, sector, count));
+        match self.done.iter_mut().find(|d| d.is_none()) {
+            Some(free) => {
+                *free = Some((slot, result));
+                block::OK
+            }
+            None => result, // cannot be: a slot each, DEPTH_MAX of them
+        }
+    }
+
+    fn start_fua_at(&mut self, slot: usize, sector: u64, count: u32, at: u64) -> Option<u8> {
+        if !self.disk.one_command(sector, count) {
+            return None;
+        }
+        Some(match self.disk.begin_fua_at(slot, sector, count, at) {
+            Ok(()) => block::OK,
+            Err(failure) => status("write", sector, count, Err(failure)),
+        })
+    }
+
     /// K80: one command on the client's memory; a transfer of part of a
     /// block (done in pieces through the slot) is not.
     fn start_at(&mut self, slot: usize, write: bool, sector: u64, count: u32, at: u64) -> Option<u8> {

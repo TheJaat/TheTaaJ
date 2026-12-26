@@ -23,7 +23,7 @@ fn draw(font: &Font, glyph: u16) {
         let _ = ttf::rasterise(font, glyph, size);
     }
     let _ = ttf::rasterise_with(font, glyph, 11, Render::DEFAULT);
-    let _ = ttf::rasterise_with(font, glyph, 9, Render { hinting: true, darken: true, subpixel: true });
+    let _ = ttf::rasterise_with(font, glyph, 9, Render { hinting: true, darken: true, subpixel: true, bgr: glyph % 2 == 1 });
 }
 
 fuzz::fuzz_target!(|data: &[u8]| {

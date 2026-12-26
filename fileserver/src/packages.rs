@@ -43,6 +43,25 @@ use crate::{names, Attribute, Store};
 /// mailbox 19).
 pub const SIGNED_HASH: &str = "taaj:sha256";
 
+/// The attribute every file in /system has (J99, j99-system-1): what a
+/// program in the file is given - its SHA-256 as signed (32 bytes), then
+/// its package's manifest (K105's text, which the package's signature
+/// covers; empty for none), RAW. The shell starts a package's program by
+/// name from /system/bin and reads this, once, to know both together:
+/// the hash its sealed image must have and the names it may get. One
+/// attribute, not two, so that the two cannot come from two sets of
+/// packages - a `pkg add` between two reads could pair one version's
+/// hash with another's manifest; one answer is one store.
+pub const GRANTS: &str = "taaj:grants";
+
+/// The longest manifest GRANTS carries. Every manifest TheTaaJ has is a
+/// few lines. A package may hold MANIFEST_MAX (16 KiB), but GRANTS must
+/// stay small enough to be copied with the file (`cp` keeps attributes,
+/// and a TaajFS file holds at most ATTRIBUTE_VALUE_MAX, under 4 KiB, of
+/// them all together): a longer manifest gives its files no GRANTS, and
+/// a program from it is started with no names - the shell says so.
+pub const GRANTS_MANIFEST_MAX: usize = 2048;
+
 /// A file of a layer: what it is, its mode, its path from the root of
 /// the tree, and where its bytes are in its package - a link's bytes
 /// are its target.
@@ -62,6 +81,9 @@ pub struct LayerFile {
 pub struct Layer {
     /// The package's name, for what `new` says.
     pub name: String,
+    /// The package's manifest (K105's text, signed with it): what its
+    /// programs are given, said by GRANTS.
+    pub manifest: String,
     pub files: Vec<LayerFile>,
 }
 
@@ -70,6 +92,86 @@ pub trait Source {
     /// Bytes of layer `layer`'s package from `offset`, into `out`; how
     /// many were read. Fewer than asked only at the package's end.
     fn read(&mut self, layer: usize, offset: u64, out: &mut [u8]) -> Result<usize, Status>;
+}
+
+/// A package file held for objects paged from one of its files
+/// (j29-paged-2): read as it is, and asked whether it is still what the
+/// service checked. The service's is an open channel to the package
+/// file, which follows it through a rename or a removal - `pkg add`
+/// writes a new package beside the old one and renames it over, so a
+/// replaced package is still read as it was - and its size and change
+/// stamp when it was checked: a package written in place since then is
+/// no longer what was signed, and nothing more is read from it.
+pub trait HeldPackage {
+    /// Bytes of the package from `offset` into `out`; how many.
+    fn read(&self, offset: u64, out: &mut [u8]) -> Result<usize, Status>;
+    /// Whether the package is still as it was checked.
+    fn unchanged(&self) -> bool;
+}
+
+/// The files of /system held for paged objects (j29-paged-2,
+/// `Store::hold_file`): each its package, where its bytes are in it,
+/// and its size. Kept by the service beside the tree, not in it: a new
+/// set of packages makes a new tree, and the objects paged from the old
+/// one's files go on reading them.
+pub struct Holds<H: HeldPackage> {
+    list: BTreeMap<u64, (H, u64, u64)>,
+    next: u64,
+}
+
+impl<H: HeldPackage> Default for Holds<H> {
+    fn default() -> Self {
+        Holds { list: BTreeMap::new(), next: 1 }
+    }
+}
+
+impl<H: HeldPackage> Holds<H> {
+    /// Holds the file of `size` bytes at `offset` in `package`, if the
+    /// package is still as it was checked (else Busy): its hold's id,
+    /// and its size.
+    pub fn hold(&mut self, package: H, offset: u64, size: u64) -> Result<(u64, u64), Status> {
+        if !package.unchanged() {
+            return Err(Status::Busy);
+        }
+        let id = self.next;
+        self.next += 1;
+        self.list.insert(id, (package, offset, size));
+        Ok((id, size))
+    }
+
+    /// Bytes of the file held as `id` from `offset` into `out`: how many,
+    /// none past its end. DiskError once its package has changed since
+    /// it was checked (or is shorter than its index said): no byte that
+    /// was not signed is read.
+    pub fn read(&self, id: u64, offset: u64, out: &mut [u8]) -> Result<usize, Status> {
+        let (package, start, size) = self.list.get(&id).ok_or(Status::NotFound)?;
+        if offset >= *size {
+            return Ok(0);
+        }
+        if !package.unchanged() {
+            return Err(Status::DiskError);
+        }
+        let n = usize::try_from(size - offset).map_or(out.len(), |left| left.min(out.len()));
+        let mut done = 0;
+        while done < n {
+            let got = package.read(start + offset + done as u64, &mut out[done..n])?;
+            if got == 0 {
+                return Err(Status::DiskError);
+            }
+            done += got;
+        }
+        Ok(n)
+    }
+
+    /// Lets the hold `id` go.
+    pub fn release(&mut self, id: u64) {
+        self.list.remove(&id);
+    }
+
+    /// How many are held.
+    pub fn count(&self) -> usize {
+        self.list.len()
+    }
 }
 
 /// Why a set of layers cannot be shown together: the path, and the two
@@ -100,6 +202,8 @@ pub struct PackageStore<S: Source> {
     /// Each directory's names, in name order.
     children: BTreeMap<String, Vec<String>>,
     names: Vec<String>,
+    /// Each layer's manifest, by layer: what GRANTS says.
+    manifests: Vec<String>,
     source: S,
     /// Every file's change stamp: one for the whole set, higher for
     /// each new set the service makes (STAT's "changed later").
@@ -118,6 +222,7 @@ impl<S: Source> PackageStore<S> {
             nodes: BTreeMap::new(),
             children: BTreeMap::new(),
             names: layers.iter().map(|layer| layer.name.clone()).collect(),
+            manifests: layers.iter().map(|layer| layer.manifest.clone()).collect(),
             source,
             stamp,
         };
@@ -162,6 +267,18 @@ impl<S: Source> PackageStore<S> {
     /// reads from.
     pub fn source(&mut self) -> &mut S {
         &mut self.source
+    }
+
+    /// Where the file at `path` is (j29-paged-2): its package's layer,
+    /// the offset of its bytes in that package, and its size - for the
+    /// service to hold it for a paged object (`Holds`). Only a file.
+    pub fn place(&self, path: &str) -> Result<(usize, u64, u64), Status> {
+        let node = self.find(path)?;
+        match node.kind {
+            Kind::File => Ok((node.layer, node.offset, node.size)),
+            Kind::Directory => Err(Status::IsDirectory),
+            Kind::Symlink => Err(Status::Link),
+        }
     }
 
     /// The packages shown, by name, in the order they were given.
@@ -231,15 +348,24 @@ impl<S: Source> Store for PackageStore<S> {
         Ok((node.kind, node.size))
     }
 
-    /// A file's signed hash (SIGNED_HASH); a directory has none, and a
-    /// link has its target's hash only through its target.
+    /// A file's signed hash (SIGNED_HASH), and its hash with its
+    /// package's manifest (GRANTS) if that is not too long; a directory
+    /// has none, and a link has its target's only through its target.
     fn attributes(&mut self, path: &str) -> Result<Vec<Attribute>, Status> {
+        use taajfs::format::attribute_type::RAW;
         let node = self.find(path)?;
-        Ok(if node.kind == Kind::File {
-            alloc::vec![Attribute::new(SIGNED_HASH, taajfs::format::attribute_type::RAW, &node.hash)]
-        } else {
-            Vec::new()
-        })
+        if node.kind != Kind::File {
+            return Ok(Vec::new());
+        }
+        let mut attributes = alloc::vec![Attribute::new(SIGNED_HASH, RAW, &node.hash)];
+        let manifest = self.manifests.get(node.layer).map_or("", String::as_str);
+        if manifest.len() <= GRANTS_MANIFEST_MAX {
+            let mut grants = Vec::with_capacity(32 + manifest.len());
+            grants.extend_from_slice(&node.hash);
+            grants.extend_from_slice(manifest.as_bytes());
+            attributes.push(Attribute::new(GRANTS, RAW, &grants));
+        }
+        Ok(attributes)
     }
 
     fn read_only(&self) -> bool {
@@ -365,6 +491,7 @@ mod tests {
         let layers = alloc::vec![
             Layer {
                 name: String::from("ls"),
+                manifest: String::from("uses files from files.look\n"),
                 files: alloc::vec![
                     file(Kind::File, 0o755, "bin/ls", 8, 12),
                     file(Kind::Symlink, 0o777, "bin/dir", 21, 2),
@@ -373,6 +500,7 @@ mod tests {
             },
             Layer {
                 name: String::from("libc"),
+                manifest: String::new(),
                 files: alloc::vec![
                     file(Kind::Directory, 0o700, "bin", 0, 0),
                     file(Kind::Directory, 0o755, "lib", 0, 0),
@@ -428,7 +556,11 @@ mod tests {
         let hash = file(Kind::File, 0, "lib/libc.a", 0, 0).hash;
         assert_eq!(
             store.attributes("lib/libc.a"),
-            Ok(alloc::vec![Attribute::new(SIGNED_HASH, taajfs::format::attribute_type::RAW, &hash)])
+            Ok(alloc::vec![
+                Attribute::new(SIGNED_HASH, taajfs::format::attribute_type::RAW, &hash),
+                // No manifest: the hash alone.
+                Attribute::new(GRANTS, taajfs::format::attribute_type::RAW, &hash),
+            ])
         );
         assert_eq!(store.attributes("/bin/ls").unwrap()[0].value, file(Kind::File, 0, "bin/ls", 0, 0).hash);
         // A directory and a link have none; nothing, NotFound.
@@ -437,6 +569,42 @@ mod tests {
         assert_eq!(store.attributes("nothing"), Err(Status::NotFound));
         // Nobody can give a file in /system another.
         assert!(store.set_attribute("lib/libc.a", Attribute::new(SIGNED_HASH, 0, &[0; 32])).is_err());
+    }
+
+    #[test]
+    fn every_file_says_its_grants_with_its_hash() {
+        use taajfs::format::attribute_type::RAW;
+        let (mut layers, memory) = two();
+        let mut store = PackageStore::new(&layers, memory, 7).unwrap();
+        // ls's program: its own hash, then its package's manifest - one
+        // value, so the two are always of one set (J99).
+        let mut grants = file(Kind::File, 0, "bin/ls", 0, 0).hash.to_vec();
+        grants.extend_from_slice(b"uses files from files.look\n");
+        let got = store.attributes("bin/ls").unwrap();
+        assert_eq!(got[1], Attribute::new(GRANTS, RAW, &grants));
+        // Every file of the package, its manual too, with its own hash.
+        let mut manual = file(Kind::File, 0, "share/man/ls", 0, 0).hash.to_vec();
+        manual.extend_from_slice(b"uses files from files.look\n");
+        assert_eq!(store.attributes("share/man/ls").unwrap()[1].value, manual);
+        // None for a directory or a link.
+        assert!(store.attributes("bin").unwrap().is_empty());
+        assert!(store.attributes("bin/dir").unwrap().is_empty());
+        assert!(store.set_attribute("bin/ls", Attribute::new(GRANTS, RAW, &[0; 32])).is_err());
+        // What the shell reads it as (pkg::system).
+        assert_eq!(GRANTS, pkg::packaged::GRANTS);
+        assert_eq!(pkg::packaged::grants(&grants), Some((file(Kind::File, 0, "bin/ls", 0, 0).hash, "uses files from files.look\n")));
+        // A manifest of GRANTS_MANIFEST_MAX is carried; one byte more is
+        // not, and SIGNED_HASH stays.
+        let (_, memory) = two();
+        layers[0].manifest = "#".repeat(GRANTS_MANIFEST_MAX);
+        let mut store = PackageStore::new(&layers, memory, 7).unwrap();
+        assert_eq!(store.attributes("bin/ls").unwrap()[1].value.len(), 32 + GRANTS_MANIFEST_MAX);
+        let (_, memory) = two();
+        layers[0].manifest.push('#');
+        let mut store = PackageStore::new(&layers, memory, 7).unwrap();
+        let got = store.attributes("bin/ls").unwrap();
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].name, SIGNED_HASH);
     }
 
     #[test]
@@ -550,5 +718,59 @@ mod tests {
         let (status, listing) = ask(&mut store, protocol::LIST, "", 0, &[]);
         assert_eq!(status, Status::Ok);
         assert!(listing.windows(3).any(|w| w == b"bin"), "the root lists bin");
+    }
+
+    /// A package as the service holds it (j29-paged-2): its bytes, and a
+    /// flag the test sets when it is "written in place".
+    struct Kept {
+        bytes: alloc::rc::Rc<core::cell::RefCell<Vec<u8>>>,
+        changed: alloc::rc::Rc<core::cell::Cell<bool>>,
+    }
+
+    impl HeldPackage for Kept {
+        fn read(&self, offset: u64, out: &mut [u8]) -> Result<usize, Status> {
+            let bytes = self.bytes.borrow();
+            let start = (offset as usize).min(bytes.len());
+            let n = (bytes.len() - start).min(out.len());
+            out[..n].copy_from_slice(&bytes[start..start + n]);
+            Ok(n)
+        }
+        fn unchanged(&self) -> bool {
+            !self.changed.get()
+        }
+    }
+
+    #[test]
+    fn a_held_file_reads_from_its_place_in_its_package() {
+        let (layers, memory) = two();
+        let store = PackageStore::new(&layers, memory, 1).unwrap();
+        let (layer, offset, size) = store.place("include/stdio.h").unwrap();
+        assert_eq!((layer, offset, size), (1, 16, 5));
+        assert_eq!(store.place("lib"), Err(Status::IsDirectory));
+        assert_eq!(store.place("nothing"), Err(Status::NotFound));
+        let bytes = alloc::rc::Rc::new(core::cell::RefCell::new(b"0123456789abcdefABCDEFGH".to_vec()));
+        let changed = alloc::rc::Rc::new(core::cell::Cell::new(false));
+        let mut holds = Holds::default();
+        let (id, held) = holds.hold(Kept { bytes: bytes.clone(), changed: changed.clone() }, offset, size).unwrap();
+        assert_eq!(held, 5);
+        let mut out = [0u8; 8];
+        assert_eq!(holds.read(id, 0, &mut out), Ok(5), "the file's 5 bytes, not the package's rest");
+        assert_eq!(&out[..5], b"ABCDE");
+        assert_eq!(holds.read(id, 3, &mut out), Ok(2));
+        assert_eq!(&out[..2], b"DE");
+        assert_eq!(holds.read(id, 5, &mut out), Ok(0), "past its end");
+        // The package replaced by a rename keeps reading as it was (the
+        // service's channel follows the old file); written in place, it is
+        // no longer what was signed: nothing more is read.
+        changed.set(true);
+        assert_eq!(holds.read(id, 0, &mut out), Err(Status::DiskError));
+        assert_eq!(holds.hold(Kept { bytes: bytes.clone(), changed: changed.clone() }, 0, 4), Err(Status::Busy), "not held once changed");
+        holds.release(id);
+        assert_eq!(holds.count(), 0);
+        assert_eq!(holds.read(id, 0, &mut out), Err(Status::NotFound));
+        // A package cut short after its check: an error, never a hang.
+        changed.set(false);
+        let (short, _) = holds.hold(Kept { bytes: bytes.clone(), changed }, 20, 8).unwrap();
+        assert_eq!(holds.read(short, 0, &mut out), Err(Status::DiskError));
     }
 }

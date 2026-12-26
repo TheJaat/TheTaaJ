@@ -10,6 +10,11 @@
 //!
 //! Reviewed by MaK-WSL as a header (mailbox 272/364) before it was
 //! written.
+//!
+//! The clipboard (clipboard-libc-1, MaK-WSL's 567 for libtaajui): COPY,
+//! CUT and PASTE named, and the two calls over taaj::window's own
+//! `Window::copy` and `Window::pasted` - the display's protocol as the
+//! Rust programs use it (the terminal, counter, edit), nothing new.
 
 use crate::errno::{errno, EACCES, EAGAIN, EINVAL, EIO, ENOENT, ENOMEM, EPIPE};
 use alloc::boxed::Box;
@@ -18,7 +23,7 @@ use core::ffi::{c_char, c_int, CStr};
 use core::ptr;
 use core::sync::atomic::Ordering;
 use gfx::Rect;
-use gui::protocol::{Event, SIZE_MAX, TITLE_MAX};
+use gui::protocol::{Event, CLIPBOARD_MAX, SIZE_MAX, TITLE_MAX};
 use taaj::sync::Mutex;
 use taaj::window::{Window, WindowError, MESSAGE};
 use taaj::Error;
@@ -41,7 +46,20 @@ pub mod kind {
     pub const CONTRAST: c_int = 9;
     pub const LIGHT: c_int = 10;
     pub const READER: c_int = 11;
+    pub const SHOWN: c_int = 12;
+    pub const COPY: c_int = 13;
+    pub const CUT: c_int = 14;
+    pub const PASTE: c_int = 15;
+    pub const BUFFERED: c_int = 16;
 }
+
+/// TAAJ_WINDOW_CLIPBOARD_MAX.
+pub const CLIPBOARD_BYTES: usize = 65536;
+const _: () = assert!(CLIPBOARD_BYTES == CLIPBOARD_MAX as usize);
+
+/// What taaj_window_clipboard_offer takes as its kind: NULL or one of
+/// these (TAAJ_WINDOW_TEXT first) - the display has plain text alone.
+pub const TEXT_KINDS: [&[u8]; 2] = [b"text/plain;charset=utf-8", b"text/plain"];
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -81,6 +99,36 @@ pub struct Size {
     pub height: u32,
 }
 
+/// A frame's answer (window-frames-1): the time in two halves, so that
+/// the union keeps its 4-byte alignment and the event its layout.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Shown {
+    pub serial: u32,
+    pub refresh_ns: u32,
+    pub time_low: u32,
+    pub time_high: u32,
+    pub outcome: u8,
+}
+
+/// A paste's length (clipboard-libc-1).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Paste {
+    pub length: u32,
+}
+
+/// struct taaj_window_frame_stats.
+#[repr(C)]
+pub struct FrameStats {
+    pub shown: u64,
+    pub throttled: u64,
+    pub discarded: u64,
+    pub measured: u64,
+    pub latency_total_ns: u64,
+    pub latency_max_ns: u64,
+}
+
 /// struct taaj_window_event's union `u`.
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -91,6 +139,8 @@ pub union Payload {
     pub wheel: Wheel,
     pub resize: Size,
     pub on: c_int,
+    pub shown: Shown,
+    pub paste: Paste,
 }
 
 /// struct taaj_window_event. `kind` is the C enum: an int on every
@@ -126,6 +176,13 @@ pub struct CWindow {
     /// takes new pixels only then (it refuses others, and goes on
     /// showing the old - a program would draw where nothing shows).
     resize_asked: bool,
+    /// A TAAJ_WINDOW_COPY or CUT was given and not yet answered: the
+    /// display keeps only an answer to the copy it just asked for (it
+    /// closes any other, and the program would think it copied).
+    copy_asked: bool,
+    /// The last TAAJ_WINDOW_PASTE's length, until it is read: its text
+    /// is in the memory `window` keeps for `Window::pasted`.
+    paste: Option<u32>,
 }
 
 /// The display's words for the last EACCES from taaj_window_open, and
@@ -202,7 +259,7 @@ pub unsafe extern "C" fn taaj_window_open(title: *const c_char, width: u32, heig
     match Window::open(title, width, height) {
         Ok(window) => {
             let buffer = vec![0u8; MESSAGE].into_boxed_slice().try_into().expect("MESSAGE bytes");
-            Box::into_raw(Box::new(CWindow { window, buffer, key_at: 0, key_end: 0, resize_asked: false }))
+            Box::into_raw(Box::new(CWindow { window, buffer, key_at: 0, key_end: 0, resize_asked: false, copy_asked: false, paste: None }))
         }
         Err(error) => {
             if let WindowError::Refused(words, length) = error {
@@ -297,6 +354,87 @@ pub unsafe extern "C" fn taaj_window_damage(window: *mut CWindow, x: i32, y: i32
     let rect = Rect { x, y, width, height }.clip(&bounds);
     if !rect.is_empty() {
         window.window.damage(rect);
+    }
+}
+
+/// # Safety
+/// `window` is NULL or open.
+#[no_mangle]
+pub unsafe extern "C" fn taaj_window_present(window: *mut CWindow, x: i32, y: i32, width: u32, height: u32) {
+    // SAFETY: the caller's.
+    let Some(window) = (unsafe { window.as_mut() }) else {
+        return;
+    };
+    let bounds = Rect { x: 0, y: 0, width: window.window.width(), height: window.window.height() };
+    // An empty part is still a frame: asked about, so that the pacing
+    // goes on (the display answers it at its next tick).
+    window.window.present(Rect { x, y, width, height }.clip(&bounds));
+}
+
+/// The window's pixels a GPU resource (k229-compose-1): taaj/window.h.
+///
+/// # Safety
+/// `window` is NULL or open.
+#[no_mangle]
+pub unsafe extern "C" fn taaj_window_buffer(window: *mut CWindow, share: u32, proof: u64) -> c_int {
+    // SAFETY: the caller's.
+    let Some(window) = (unsafe { window.as_mut() }) else {
+        if proof != 0 {
+            let _ = taaj::close(proof);
+        }
+        return fail(EINVAL, -1);
+    };
+    match window.window.buffer(share, (proof != 0).then_some(proof)) {
+        Ok(()) => 0,
+        Err(error) => fail(system_errno(error), -1),
+    }
+}
+
+/// # Safety
+/// `window` is NULL or open.
+#[no_mangle]
+pub unsafe extern "C" fn taaj_window_until_frame(window: *const CWindow) -> c_int {
+    // SAFETY: the caller's.
+    // NULL: -1 and EINVAL, as taaj_window_wait and taaj_window_event say
+    // (window-frames-2, TheJat-WSL's review, mail 449): 0 - "draw now" -
+    // had a render loop given no window spin.
+    let Some(window) = (unsafe { window.as_ref() }) else {
+        return fail(EINVAL, -1);
+    };
+    // Up, to the millisecond: a wait that ends early draws a frame the
+    // display would hold for its next tick anyway.
+    window.window.until_frame().div_ceil(1_000_000).min(c_int::MAX as u64) as c_int
+}
+
+/// # Safety
+/// `window` is NULL or open; `stats` is NULL or writable.
+#[no_mangle]
+pub unsafe extern "C" fn taaj_window_frame_stats(window: *const CWindow, stats: *mut FrameStats) {
+    // SAFETY: the caller's.
+    let (Some(window), Some(out)) = (unsafe { window.as_ref() }, unsafe { stats.as_mut() }) else {
+        return;
+    };
+    let s = window.window.frame_stats();
+    *out = FrameStats { shown: s.shown, throttled: s.throttled, discarded: s.discarded, measured: s.measured, latency_total_ns: s.latency_total_ns, latency_max_ns: s.latency_max_ns };
+}
+
+/// # Safety
+/// `window` is NULL or open.
+#[no_mangle]
+pub unsafe extern "C" fn taaj_window_frame_stats_reset(window: *mut CWindow) {
+    // SAFETY: the caller's.
+    if let Some(window) = unsafe { window.as_ref() } {
+        window.window.frame_stats_reset();
+    }
+}
+
+/// # Safety
+/// `window` is NULL or open.
+#[no_mangle]
+pub unsafe extern "C" fn taaj_window_pace_by_tick(window: *mut CWindow, on: c_int) {
+    // SAFETY: the caller's.
+    if let Some(window) = unsafe { window.as_ref() } {
+        window.window.pace_by_tick(on != 0);
     }
 }
 
@@ -441,6 +579,32 @@ pub unsafe extern "C" fn taaj_window_event(window: *mut CWindow, event: *mut Win
                     u.on = on as c_int;
                     kind::READER
                 }
+                // The pacer has it already (taaj::window's receive);
+                // passed on for a program that counts its frames.
+                Event::Shown { serial, outcome, time, refresh } => {
+                    u.shown = Shown { serial, refresh_ns: refresh, time_low: time as u32, time_high: (time >> 32) as u32, outcome: outcome as u8 };
+                    kind::SHOWN
+                }
+                // k229-compose-1: the answer to taaj_window_buffer.
+                Event::Buffered(status) => {
+                    u.on = c_int::from(status);
+                    kind::BUFFERED
+                }
+                Event::Copy => {
+                    window.copy_asked = true;
+                    kind::COPY
+                }
+                Event::Cut => {
+                    window.copy_asked = true;
+                    kind::CUT
+                }
+                // Its memory is the window's (taaj::window's receive),
+                // until taaj_window_clipboard_read or the next paste.
+                Event::Paste(length) => {
+                    window.paste = Some(length);
+                    u.paste = Paste { length };
+                    kind::PASTE
+                }
                 _ => kind::OTHER,
             };
         };
@@ -459,6 +623,83 @@ pub unsafe extern "C" fn taaj_window_event(window: *mut CWindow, event: *mut Win
     0
 }
 
+/// Whether `kind` names what taaj_window_clipboard_offer can offer: NULL
+/// (None) or one of TEXT_KINDS.
+pub const fn text_kind(kind: Option<&[u8]>) -> bool {
+    let Some(kind) = kind else { return true };
+    let mut k = 0;
+    while k < TEXT_KINDS.len() {
+        let known = TEXT_KINDS[k];
+        if known.len() == kind.len() {
+            let mut i = 0;
+            while i < kind.len() && kind[i] == known[i] {
+                i += 1;
+            }
+            if i == kind.len() {
+                return true;
+            }
+        }
+        k += 1;
+    }
+    false
+}
+
+/// # Safety
+/// `window` is NULL or open; `kind` is NULL or ended with a 0; `data`
+/// is NULL or has `size` bytes to read.
+#[no_mangle]
+pub unsafe extern "C" fn taaj_window_clipboard_offer(window: *mut CWindow, kind: *const c_char, data: *const u8, size: usize) -> c_int {
+    // SAFETY: the caller's.
+    let Some(window) = (unsafe { window.as_mut() }) else {
+        return fail(EINVAL, -1);
+    };
+    // SAFETY: NULL or ended with a 0, the caller's.
+    let kind = (!kind.is_null()).then(|| unsafe { CStr::from_ptr(kind) }.to_bytes());
+    if !text_kind(kind) || (data.is_null() && size > 0) || !window.copy_asked {
+        return fail(EINVAL, -1);
+    }
+    let text: &[u8] = if size == 0 {
+        &[]
+    } else {
+        // SAFETY: `size` bytes at `data`, not NULL (above), the caller's.
+        unsafe { core::slice::from_raw_parts(data, size) }
+    };
+    let text = &text[..cut(text, CLIPBOARD_BYTES)];
+    match window.window.copy(text) {
+        Ok(()) => {
+            window.copy_asked = false;
+            text.len() as c_int
+        }
+        Err(error) => fail(system_errno(error), -1),
+    }
+}
+
+/// # Safety
+/// `window` is NULL or open; `out` is NULL or has room for `size` bytes.
+#[no_mangle]
+pub unsafe extern "C" fn taaj_window_clipboard_read(window: *mut CWindow, out: *mut u8, size: usize) -> c_int {
+    // SAFETY: the caller's.
+    let Some(window) = (unsafe { window.as_mut() }) else {
+        return fail(EINVAL, -1);
+    };
+    if out.is_null() && size > 0 {
+        return fail(EINVAL, -1);
+    }
+    let Some(length) = window.paste.take() else {
+        return fail(ENOENT, -1);
+    };
+    let mut none = [0u8; 0];
+    let out: &mut [u8] = if size == 0 {
+        &mut none
+    } else {
+        // SAFETY: room for `size` bytes at `out`, not NULL (above), the
+        // caller's.
+        unsafe { core::slice::from_raw_parts_mut(out, size) }
+    };
+    // Its memory closed, whatever fits: nothing kept for a second read.
+    window.window.pasted(length, out).len() as c_int
+}
+
 // Checked at every build, for every target: libc's crate builds only
 // for TheTaaJ, so tests here could not run on the host.
 
@@ -474,6 +715,14 @@ const _: () = {
     assert!(offset_of!(WindowEvent, u) == 4);
     assert!(size_of::<WindowEvent>() == 40);
     assert!(size_of::<WindowFormat>() == 6);
+    // window-frames-1's answer fits the union as it was: no layout moved.
+    assert!(size_of::<Shown>() == 20);
+    assert!(align_of::<Shown>() == 4);
+    assert!(size_of::<FrameStats>() == 48);
+    // clipboard-libc-1's paste fits the union as it was too.
+    assert!(size_of::<Paste>() == 4);
+    assert!(CLIPBOARD_BYTES <= c_int::MAX as usize, "an offer's or a read's count is an int");
+    assert!(CLIPBOARD_BYTES as u64 <= abi::MEMORY_COPY_MAX, "a paste is read whole in one MEMORY_READ");
     assert!(KEY_MAX >= 4, "a piece must hold any one character");
 };
 
@@ -510,4 +759,20 @@ const _: () = {
     // Not UTF-8: cut where asked.
     assert!(cut(&[0x80; 40], 32) == 32);
     assert!(cut(&[0xff; 40], 32) == 32);
+};
+
+// What an offer takes as its kind (clipboard-libc-1): NULL, or plain
+// text named as the header names it - not another type, not a prefix.
+const _: () = {
+    assert!(text_kind(None));
+    assert!(text_kind(Some(b"text/plain;charset=utf-8")));
+    assert!(text_kind(Some(b"text/plain")));
+    assert!(!text_kind(Some(b"")));
+    assert!(!text_kind(Some(b"text/plai")));
+    assert!(!text_kind(Some(b"text/plainx")));
+    assert!(!text_kind(Some(b"text/html")));
+    assert!(!text_kind(Some(b"image/png")));
+    // A big offer is cut to the clipboard at a character's edge: a
+    // 2-byte character across the end left out whole.
+    assert!(cut(&[b'a'; CLIPBOARD_BYTES + 1], CLIPBOARD_BYTES) == CLIPBOARD_BYTES);
 };

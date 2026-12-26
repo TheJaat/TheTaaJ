@@ -959,3 +959,368 @@ fn a_field_of_no_bits_or_past_its_space_is_no_panic() {
     m.values.insert((space::SYSTEM_IO, 0x70), 0x42);
     assert_eq!(aml.evaluate("\\NEXT", &[], &mut m), Ok(Object::Integer(0x42)));
 }
+
+// K13, k13-pci-1: PCI_Config regions served through configuration
+// windows (pci_config), as power serves them.
+
+mod pci_windows {
+    use super::*;
+    use crate::pci_config::{self, Config, Function, Refused, Windows};
+
+    /// The kernel's side: each function's 256 bytes, and the windows it
+    /// made - a handle, its function and the registers it writes. It
+    /// checks as device.rs does (alignment, 256 bytes, the range), so a
+    /// write the host let through wrongly would show here too.
+    #[derive(Default)]
+    pub(super) struct Kernel {
+        pub space: BTreeMap<Function, [u8; 256]>,
+        pub windows: Vec<(u64, Function, u16, u16)>,
+        pub writes: Vec<(Function, u16, u8, u32)>,
+    }
+
+    impl Config for Kernel {
+        fn read(&mut self, window: u64, offset: u16, bytes: u8) -> Option<u32> {
+            let &(_, function, ..) = self.windows.iter().find(|w| w.0 == window)?;
+            let space = self.space.get(&function)?;
+            (offset % u16::from(bytes) == 0 && offset + u16::from(bytes) <= 256).then(|| (0..bytes).fold(0u32, |v, i| v | u32::from(space[usize::from(offset) + usize::from(i)]) << (8 * i)))
+        }
+        fn write(&mut self, window: u64, offset: u16, bytes: u8, value: u32) -> Option<()> {
+            let &(_, function, first, end) = self.windows.iter().find(|w| w.0 == window)?;
+            if offset % u16::from(bytes) != 0 || offset < first || offset + u16::from(bytes) > end {
+                return None;
+            }
+            let space = self.space.get_mut(&function)?;
+            for i in 0..bytes {
+                space[usize::from(offset) + usize::from(i)] = (value >> (8 * i)) as u8;
+            }
+            self.writes.push((function, offset, bytes, value));
+            Some(())
+        }
+    }
+
+    /// power's machine, for PCI_Config alone: the windows, and every
+    /// refusal noted (power says each in its log).
+    pub(super) struct Board {
+        pub windows: Windows<Kernel>,
+        pub refused: Vec<(u64, u8, Option<u64>, Refused)>,
+    }
+
+    impl Host for Board {
+        fn read(&mut self, space: u8, address: u64, bits: u8) -> Result<u64, Error> {
+            if space != space::PCI_CONFIG {
+                return Err(Error::Host(space));
+            }
+            self.windows.read(address, bits).map_err(|why| {
+                self.refused.push((address, bits, None, why));
+                Error::Host(space)
+            })
+        }
+        fn write(&mut self, space: u8, address: u64, bits: u8, value: u64) -> Result<(), Error> {
+            if space != space::PCI_CONFIG {
+                return Err(Error::Host(space));
+            }
+            self.windows.write(address, bits, value).map_err(|why| {
+                self.refused.push((address, bits, Some(value), why));
+                Error::Host(space)
+            })
+        }
+        fn may_write(&mut self, space: u8, address: u64, bits: u8) -> bool {
+            space == space::PCI_CONFIG && self.windows.may_write(address, bits)
+        }
+    }
+
+    const ISA: Function = Function { bus: 0, device: 1, function: 0 };
+    const OTHER: Function = Function { bus: 0, device: 2, function: 0 };
+
+    /// A board with ISA's space (and OTHER's) filled with its offsets'
+    /// low bytes, and windows on ISA, each (first, last).
+    pub(super) fn board(on: Function, windows: &[(u8, u8)]) -> Board {
+        let mut kernel = Kernel::default();
+        for f in [ISA, OTHER, on] {
+            kernel.space.insert(f, core::array::from_fn(|i| i as u8));
+        }
+        let mut w = Windows::new(kernel);
+        for (n, &(first, last)) in windows.iter().enumerate() {
+            let handle = 10 + n as u64;
+            w.config.windows.push((handle, on, u16::from(first), u16::from(last) + 1));
+            w.add(on, first, last, handle).unwrap();
+        }
+        Board { windows: w, refused: Vec::new() }
+    }
+
+    fn at(f: Function, offset: u64) -> u64 {
+        f.address() | offset
+    }
+
+    /// QEMU's PIIX links on the ISA bridge's PIRQ registers, through a
+    /// window on 0x60-0x63: _STA and _CRS read them, routing sets the
+    /// unset ones with _SRS - each write the kernel's - and set links
+    /// are left alone. The same board with no window: every access
+    /// refused, as before k13-pci-1.
+    #[test]
+    fn links_read_and_set_through_the_isa_bridges_window() {
+        use crate::routing;
+        let mut aml = Interpreter::new();
+        let mut b = board(ISA, &[(0x60, 0x63)]);
+        aml.load(&dsdt(&piix_board(&[5, 10, 11])), &mut b).unwrap();
+        let space = b.windows.config.space.get_mut(&ISA).unwrap();
+        space[0x60..0x64].copy_from_slice(&[0x80, 0x80, 11, 0x80]);
+        let bridges = routing::routes(&mut aml, &mut b);
+        let routes = bridges[0].routes.as_ref().unwrap_or_else(|e| panic!("{e:?} {:?}", b.refused));
+        assert_eq!(routes.iter().map(|r| r.gsi).collect::<Vec<_>>(), vec![10, 5, 5, 11, 11]);
+        assert_eq!(b.windows.config.writes, vec![(ISA, 0x60, 1, 10), (ISA, 0x61, 1, 5), (ISA, 0x63, 1, 11)]);
+        assert_eq!(&b.windows.config.space[&ISA][0x60..0x64], &[10, 5, 11, 11]);
+        assert!(b.windows.reads > 0 && b.windows.writes == 3, "{} reads, {} writes", b.windows.reads, b.windows.writes);
+        assert!(b.refused.is_empty(), "{:?}", b.refused);
+
+        // No window: refused, read and written, the kernel never asked.
+        let mut aml = Interpreter::new();
+        let mut none = board(ISA, &[]);
+        aml.load(&dsdt(&piix_board(&[5, 10, 11])), &mut none).unwrap();
+        assert!(routing::routes(&mut aml, &mut none)[0].routes.is_err());
+        assert!(none.windows.config.writes.is_empty());
+        assert!(none.refused.iter().all(|r| r.3 == Refused::NoWindow) && !none.refused.is_empty());
+    }
+
+    /// A field across two dwords (DWordAcc, 16 bits from bit 24 of a
+    /// region at 0x60: the top byte of 0x60's dword, the low of 0x64's).
+    /// Read and written whole where one window covers both; where the
+    /// window has only the first dword, the write is refused before
+    /// either dword is touched (Host::may_write) - not left half done -
+    /// and the read still served (reads reach the whole function).
+    #[test]
+    fn a_field_across_two_dwords_is_written_whole_or_not_at_all() {
+        let body = || {
+            dsdt(&[device(
+                "PCI0",
+                &[
+                    name("_BBN", int(0)),
+                    device(
+                        "ISA_",
+                        &[name("_ADR", int(0x0001_0000)), region("CFG", space::PCI_CONFIG, 0x60, 8), field("CFG", 0x03, &[("", 24), ("XDW", 16)]), method("SETX", 1, &[store(arg(0), nm("XDW"))])],
+                    ),
+                ],
+            )])
+        };
+        let mut aml = Interpreter::new();
+        let mut b = board(ISA, &[(0x60, 0x67)]);
+        aml.load(&body(), &mut b).unwrap();
+        // 0x63 and 0x64 hold 0x63, 0x64.
+        assert_eq!(aml.evaluate("\\PCI0.ISA_.XDW_", &[], &mut b), Ok(Object::Integer(0x6463)));
+        aml.evaluate("\\PCI0.ISA_.SETX", &[Object::Integer(0xBEEF)], &mut b).unwrap();
+        let s = &b.windows.config.space[&ISA];
+        assert_eq!(&s[0x60..0x68], &[0x60, 0x61, 0x62, 0xEF, 0xBE, 0x65, 0x66, 0x67], "the other bytes preserved");
+        assert_eq!(b.windows.config.writes, vec![(ISA, 0x60, 4, 0xEF62_6160), (ISA, 0x64, 4, 0x6766_65BE)]);
+
+        let mut aml = Interpreter::new();
+        let mut half = board(ISA, &[(0x60, 0x63)]);
+        aml.load(&body(), &mut half).unwrap();
+        assert_eq!(aml.evaluate("\\PCI0.ISA_.XDW_", &[], &mut half), Ok(Object::Integer(0x6463)), "read: the whole function");
+        assert_eq!(aml.evaluate("\\PCI0.ISA_.SETX", &[Object::Integer(0xBEEF)], &mut half), Err(Error::Host(space::PCI_CONFIG)));
+        assert!(half.windows.config.writes.is_empty(), "nothing written: {:?}", half.windows.config.writes);
+        assert_eq!(half.windows.config.space[&ISA][0x63], 0x63);
+    }
+
+    /// Never the header: a field on BAR0 (0x10), the command register
+    /// (0x04) or a bridge's bus numbers (0x18) is read, never written,
+    /// even by a host whose kernel would take it - the window itself
+    /// never covers them. Nor another function, nor past 256 bytes.
+    #[test]
+    fn the_header_other_functions_and_extended_space_are_never_written() {
+        let mut aml = Interpreter::new();
+        let mut b = board(ISA, &[(0x60, 0x63)]);
+        // A kernel that would take anything on ISA: the refusal must be
+        // the host's own.
+        b.windows.config.windows[0].2 = 0;
+        b.windows.config.windows[0].3 = 0x100;
+        aml.load(
+            &dsdt(&[
+                device(
+                    "ISA_",
+                    &[
+                        name("_ADR", int(0x0001_0000)),
+                        region("HDR", space::PCI_CONFIG, 0, 0x40),
+                        field("HDR", 0x01, &[("", 32), ("CMD", 16), ("", 16 + 64), ("BAR0", 32), ("", 32), ("BUSN", 24)]),
+                        region("EXT", space::PCI_CONFIG, 0x100, 4),
+                        field("EXT", 0x03, &[("AER", 32)]),
+                        region("QW", space::PCI_CONFIG, 0x60, 8),
+                        field("QW", 0x04, &[("QWRD", 64)]),
+                        method("WBAR", 0, &[store(int(0xFEB0_0000), nm("BAR0"))]),
+                        method("WCMD", 0, &[store(int(0), nm("CMD"))]),
+                        method("WBUS", 0, &[store(int(0x00_0201), nm("BUSN"))]),
+                        method("WEXT", 0, &[store(int(1), nm("AER"))]),
+                        method("WQWD", 0, &[store(int(1), nm("QWRD"))]),
+                    ],
+                ),
+                device("OTH_", &[name("_ADR", int(0x0002_0000)), region("PIRQ", space::PCI_CONFIG, 0x60, 4), field("PIRQ", 0x01, &[("PRQ0", 8)]), method("WOTH", 0, &[store(int(5), nm("PRQ0"))])]),
+            ]),
+            &mut b,
+        )
+        .unwrap();
+        assert_eq!(aml.evaluate("\\ISA_.BAR0", &[], &mut b), Ok(Object::Integer(0x1312_1110)), "the header read");
+        for (method, why) in [("\\ISA_.WBAR", Refused::Header), ("\\ISA_.WCMD", Refused::Header), ("\\ISA_.WBUS", Refused::Header), ("\\ISA_.WEXT", Refused::Past), ("\\ISA_.WQWD", Refused::Width), ("\\OTH_.WOTH", Refused::NoWindow)] {
+            assert_eq!(aml.evaluate(method, &[], &mut b), Err(Error::Host(space::PCI_CONFIG)), "{method}");
+            // Refused ahead (may_write): nothing reached the host's write.
+            assert!(b.refused.iter().all(|r| r.2.is_none()), "{method}: {:?}", b.refused);
+            let address = match method {
+                "\\ISA_.WBAR" => at(ISA, 0x10),
+                "\\ISA_.WCMD" => at(ISA, 0x04),
+                "\\ISA_.WBUS" => at(ISA, 0x18),
+                "\\ISA_.WEXT" => at(ISA, 0x100),
+                "\\ISA_.WQWD" => at(ISA, 0x60),
+                _ => at(OTHER, 0x60),
+            };
+            let bits = match method {
+                "\\ISA_.WQWD" => 64,
+                "\\ISA_.WEXT" | "\\ISA_.WBAR" => 32,
+                "\\ISA_.WOTH" | "\\OTH_.WOTH" => 8,
+                _ => 8,
+            };
+            assert_eq!(b.windows.write(address, bits, 0), Err(why), "{method}");
+        }
+        assert!(b.windows.config.writes.is_empty(), "{:?}", b.windows.config.writes);
+        assert_eq!(aml.evaluate("\\ISA_.AER_", &[], &mut b), Err(Error::Host(space::PCI_CONFIG)), "no extended space");
+        assert_eq!(aml.evaluate("\\OTH_.PRQ0", &[], &mut b), Err(Error::Host(space::PCI_CONFIG)), "another function, not read");
+        assert_eq!(b.refused.iter().map(|r| r.3).collect::<Vec<_>>(), vec![Refused::Past, Refused::NoWindow]);
+    }
+
+    /// The checks themselves, one by one: width, alignment, a value
+    /// wider than its access, each window's own range (two windows on
+    /// one function: a write may not straddle the gap), the kernel's
+    /// refusal, and windows that init's message could not honestly
+    /// describe.
+    #[test]
+    fn each_access_is_checked_against_one_window() {
+        let mut b = board(ISA, &[(0x60, 0x63), (0x68, 0x6B)]);
+        let w = &mut b.windows;
+        assert_eq!(w.read(at(ISA, 0x00), 32), Ok(0x0302_0100), "the ids: read");
+        assert_eq!(w.read(at(ISA, 0xFC), 32), Ok(0xFFFE_FDFC), "the last dword");
+        assert_eq!(w.read(at(ISA, 0x61), 16), Err(Refused::Width), "unaligned");
+        assert_eq!(w.read(at(ISA, 0x60), 24), Err(Refused::Width));
+        assert_eq!(w.read(at(ISA, 0x60), 64), Err(Refused::Width));
+        assert_eq!(w.read(1 << 28 | at(ISA, 0x60), 8), Err(Refused::NoWindow), "a segment above the bus");
+        assert_eq!(w.write(at(ISA, 0x60), 8, 0x100), Err(Refused::Width), "a value wider than its access");
+        assert_eq!(w.write(at(ISA, 0x63), 8, 1), Ok(()));
+        assert_eq!(w.write(at(ISA, 0x68), 32, 0x0B0B_0B0B), Ok(()));
+        assert_eq!(w.write(at(ISA, 0x64), 32, 0), Err(Refused::Outside), "between the windows");
+        assert_eq!(w.write(at(ISA, 0x5C), 32, 0), Err(Refused::Outside));
+        assert_eq!(w.write(at(ISA, 0x6C), 8, 0), Err(Refused::Outside), "just past the second");
+        assert_eq!(w.write(at(ISA, 0x3C), 8, 0), Err(Refused::Header), "the interrupt line");
+        assert!(w.may_write(at(ISA, 0x62), 16) && !w.may_write(at(ISA, 0x62), 32) && !w.may_write(at(OTHER, 0x60), 8));
+        assert_eq!((w.write_refused(at(ISA, 0x64), 32), w.write_refused(at(ISA, 0x10), 32)), (Some(Refused::Outside), Some(Refused::Header)));
+        assert_eq!((w.reads, w.writes), (2, 2));
+        // The kernel refusing (its window narrower than power was told):
+        // said as the kernel's refusal, not counted as done.
+        w.config.windows[0].3 = 0x62;
+        assert_eq!(w.write(at(ISA, 0x62), 8, 1), Err(Refused::Kernel));
+        assert_eq!(w.writes, 2);
+        // Windows init's message could not describe honestly.
+        assert_eq!(w.add(ISA, 0x3F, 0x43, 1), Err("it starts in the standard header"));
+        assert_eq!(w.add(ISA, 0x70, 0x6F, 1), Err("an empty range"));
+        assert_eq!(w.add(Function { bus: 0, device: 0x20, function: 0 }, 0x60, 0x63, 1), Err("no such function"));
+        for n in 2..pci_config::WINDOWS_MAX {
+            w.add(ISA, 0x80, 0x80, n as u64).unwrap();
+        }
+        assert_eq!(w.add(ISA, 0x80, 0x80, 99), Err("too many windows"));
+        assert_eq!(pci_config::describe(at(Function { bus: 2, device: 0x1F, function: 3 }, 0x68), 8), "02:1f.3 +0x68 (8 bits)");
+        assert_eq!(pci_config::describe(1 << 28, 8), "0x10000000 (8 bits)");
+        // What power's log says of each refusal: each its own words.
+        let all = [Refused::NoWindow, Refused::Width, Refused::Past, Refused::Header, Refused::Outside, Refused::Kernel];
+        let says: std::collections::BTreeSet<&str> = all.iter().map(|r| r.says()).collect();
+        assert_eq!(says.len(), all.len());
+        assert!(Refused::Header.says().contains("BARs"));
+    }
+
+    /// _REG (PCI_Config, 1) in each device whose PCI_Config region is on
+    /// a function with a window - once, though it has two regions - and
+    /// not in a device without one (its regions are refused), nor in a
+    /// device with a _REG and no PCI_Config region. The firmware's flag
+    /// then lets its method read the register it guarded.
+    #[test]
+    fn reg_is_run_where_the_regions_are_served() {
+        let reg = |flag: &str| method("_REG", 2, &[if_(op(0x93, &[arg(0), int(2)]), &[store(arg(1), nm(flag))])]);
+        let mut aml = Interpreter::new();
+        let mut b = board(ISA, &[(0x60, 0x63)]);
+        aml.load(
+            &dsdt(&[device(
+                "PCI0",
+                &[
+                    name("_BBN", int(0)),
+                    device(
+                        "ISA_",
+                        &[
+                            name("_ADR", int(0x0001_0000)),
+                            name("REGF", int(0)),
+                            region("PIRQ", space::PCI_CONFIG, 0x60, 4),
+                            field("PIRQ", 0x01, &[("PRQ0", 8)]),
+                            region("IDS", space::PCI_CONFIG, 0, 4),
+                            reg("REGF"),
+                            method("RDQ0", 0, &[if_(nm("REGF"), &[ret(nm("PRQ0"))]), ret(int(0xFF))]),
+                        ],
+                    ),
+                    device("OTH_", &[name("_ADR", int(0x0002_0000)), name("REGF", int(0)), region("PIRQ", space::PCI_CONFIG, 0x60, 4), reg("REGF")]),
+                    device("NOPC", &[name("_ADR", int(0x0001_0000)), name("REGF", int(0)), reg("REGF")]),
+                ],
+            )]),
+            &mut b,
+        )
+        .unwrap();
+        assert_eq!(aml.evaluate("\\PCI0.ISA_.RDQ0", &[], &mut b), Ok(Object::Integer(0xFF)), "before _REG: the firmware's default");
+        let windows = b.windows.windows().to_vec();
+        let served = move |f: Function| windows.iter().any(|w| w.function == f);
+        let told = pci_config::connect(&mut aml, &mut b, &served);
+        assert_eq!(told, vec![("\\PCI0.ISA_._REG".into(), Ok(()))]);
+        assert_eq!(aml.get("\\PCI0.ISA_.REGF"), Some(&Object::Integer(1)));
+        assert_eq!(aml.get("\\PCI0.OTH_.REGF"), Some(&Object::Integer(0)), "no window: not told");
+        assert_eq!(aml.get("\\PCI0.NOPC.REGF"), Some(&Object::Integer(0)), "no PCI_Config region: not told");
+        assert_eq!(aml.evaluate("\\PCI0.ISA_.RDQ0", &[], &mut b), Ok(Object::Integer(0x60)), "after: the register");
+        assert_eq!(aml.pci_function("\\PCI0.OTH_", &mut b), Ok(OTHER.address()));
+    }
+
+    /// A PCI_Config region past its function's 4 KiB is refused, not
+    /// wrapped onto the function's header (as `& 0xFFF` did before).
+    #[test]
+    fn a_region_past_its_functions_space_is_refused() {
+        let mut aml = Interpreter::new();
+        let mut b = board(ISA, &[(0x60, 0x63)]);
+        aml.load(&dsdt(&[device("ISA_", &[name("_ADR", int(0x0001_0000)), region("WRAP", space::PCI_CONFIG, 0x1060, 4), field("WRAP", 0x01, &[("PRQ0", 8)])])]), &mut b).unwrap();
+        assert!(matches!(aml.evaluate("\\ISA_.PRQ0", &[], &mut b), Err(Error::Type(_))));
+        assert_eq!(b.windows.reads, 0);
+    }
+
+    /// QEMU's own q35 DSDT, with the ICH9's LPC bridge (00:1f.0) and the
+    /// two windows power.service asks for there: every device - the PIC
+    /// mode links LNKA-LNKH, whose _STA and _CRS read PIRQA-H - is
+    /// evaluated without a problem, their reads served, nothing written,
+    /// nothing refused. (Run with no window, the same links fail.)
+    #[test]
+    fn qemus_q35_links_are_read_through_the_lpc_bridges_windows() {
+        let lpc = Function { bus: 0, device: 0x1F, function: 0 };
+        let mut aml = Interpreter::new();
+        let mut b = board(lpc, &[(0x60, 0x63), (0x68, 0x6B)]);
+        // SeaBIOS's routing: PIRQA-D 10, 10, 11, 11; E-H 10, 10, 11, 11.
+        let s = b.windows.config.space.get_mut(&lpc).unwrap();
+        s[0x60..0x64].copy_from_slice(&[10, 10, 11, 11]);
+        s[0x68..0x6C].copy_from_slice(&[10, 10, 11, 11]);
+        aml.load(&qemu_table("q35-dsdt.aml"), &mut b).unwrap();
+        let devices = aml.devices(&mut b);
+        // (The HPET's _STA reads system memory, which this board does
+        // not serve: only PCI_Config is looked at.)
+        let pci_problem = |d: &crate::eval::Device| d.problems.iter().any(|(_, e)| *e == Error::Host(space::PCI_CONFIG));
+        for d in &devices {
+            assert!(!pci_problem(d), "{}: {:?} (refused {:?})", d.path, d.problems, b.refused);
+        }
+        assert!(devices.iter().filter(|d| d.path.contains(".LNK")).count() >= 8);
+        assert!(b.refused.is_empty(), "{:?}", b.refused);
+        assert!(b.windows.reads >= 16, "{} reads", b.windows.reads);
+        assert!(b.windows.config.writes.is_empty());
+        let lnka = devices.iter().find(|d| d.path.ends_with("LNKA")).expect("LNKA");
+        assert!(lnka.resources.iter().any(|r| matches!(r, Resource::Irq { lines, .. } if lines == &[10])), "{:?}", lnka.resources);
+
+        let mut aml = Interpreter::new();
+        let mut none = board(lpc, &[]);
+        aml.load(&qemu_table("q35-dsdt.aml"), &mut none).unwrap();
+        let devices = aml.devices(&mut none);
+        assert!(devices.iter().any(|d| d.path.ends_with("LNKA") && pci_problem(d)));
+    }
+}

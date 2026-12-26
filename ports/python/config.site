@@ -10,3 +10,8 @@ ac_cv_buggy_getaddrinfo=no
 # so - every module is built into the program.
 ac_cv_func_dlopen=no
 ac_cv_lib_dl_dlopen=no
+# tzset follows TZ (J103: POSIX TZ strings, and zone files under
+# /share/zoneinfo), as the test configure runs would find - it runs none
+# when cross-building, and says no: time.tzset was missing, and 43 tests
+# skipped "tzset required" (k264-4).
+ac_cv_working_tzset=yes

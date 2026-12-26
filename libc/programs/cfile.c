@@ -15,6 +15,7 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -221,7 +222,13 @@ static int check_files(void)
     close(out);
     unlink(SCRATCH);
     check(errno == 0, "a call that works does not touch errno");
+    /* More than there is: 1 TiB, or 3 GiB on i686 (K175), more than a
+     * 32-bit program's half of the memory. */
+#if SIZE_MAX > 0xffffffffu
     FAILS(malloc((size_t)1 << 40) == NULL ? -1 : 0, ENOMEM, "malloc says ENOMEM");
+#else
+    FAILS(malloc((size_t)3 << 30) == NULL ? -1 : 0, ENOMEM, "malloc says ENOMEM");
+#endif
     check(strcmp(strerror(ENOENT), "no such file or directory") == 0, "strerror");
 
     printf("files: %d checks", passed);

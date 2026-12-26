@@ -42,7 +42,22 @@
 //!     (`bluetooth::hidp`, bt-classic-hid-1) - its SDP record read, its
 //!     control and interrupt channels opened (only on an authenticated
 //!     link), its reports typed as an LE keyboard's. A Just Works one is
-//!     closed and its bond forgotten, as on LE.
+//!     closed and its bond forgotten, as on LE;
+//!   - a classic device whose class of device is audio (a headset,
+//!     headphones, a speaker: `a2dp::is_audio_class`) paired or secured -
+//!     the class a search found, the one its own page carried, or the one
+//!     kept with its bond (k219-reconnect-1: so a bonded headset back
+//!     after btd starts again, or after a reboot, needs no search):
+//!     A2DP's source run on it instead (`bluetooth::a2dp`, k219-a2dp-1),
+//!     Just Works enough (AVDTP needs encryption, not a passkey), and the
+//!     headset ready is the sound card served on "bluetooth.audio"
+//!     (`speakers`, common/btd_audio.rs).
+//!
+//!   - before a radio is started, its maker's firmware or patch loaded
+//!     if it needs one and the file is on the disk
+//!     (`bluetooth::firmware`, k219-firmware-1: Intel, Realtek, Broadcom,
+//!     from /system/firmware/bluetooth/); a radio whose file is not
+//!     there runs on its ROM firmware, said once.
 //!
 //! Started again, it says `Hello` and `usbbt` announces each radio again;
 //! when `usbbt` starts again, its `Hello` makes this forget every radio.
@@ -54,6 +69,9 @@
 //!   3  requests on "bluetooth.admin"
 //!   4  the keys' channel: Bluetooth keyboards' bytes (send only)
 //!   5  the display's channel: their key codes (send only)
+//!   6  its names (the bonds' files and keyring.bluetooth)
+//!   7  requests on "bluetooth.audio" (abi::audio: a headset as a sound
+//!      card, k219-a2dp-1)
 
 #![no_std]
 #![no_main]
@@ -69,6 +87,9 @@ use bluetooth::{ev, found_in, merge, op, Controller, Event, Found, Info, Printab
 use core::fmt::Write;
 use bluetooth::le::{self, Central, Do, Stored, Why};
 use bluetooth::classic::{self, Pairer};
+use bluetooth::firmware::{self, Outcome};
+use bluetooth::keep::Read;
+use taaj::files::{FileError, Files, Status};
 use bluetooth::hidp;
 use bluetooth::hogp;
 use bluetooth::keep;
@@ -83,6 +104,11 @@ use taaj::{keys, println, Error, Handle};
 use usb::class::Place;
 
 taaj::program!(main);
+
+// Headsets: A2DP, and the sound card they are (k219-a2dp-1).
+#[path = "common/btd_audio.rs"]
+mod speakers;
+use speakers::Speakers;
 
 /// Statuses (idl/bluetooth.idl).
 const OK: u8 = 0;
@@ -191,6 +217,69 @@ impl Link {
             length += 1;
         }
         (waiting, length, pings_at)
+    }
+}
+
+/// The file service, as `firmware` reads from it: looked up through
+/// btd's names (handle 6) only when a radio wants a file.
+struct FirmwareDisk {
+    names: Option<Handle>,
+    files: Option<Files>,
+}
+
+impl firmware::Disk for FirmwareDisk {
+    fn read(&mut self, path: &str, into: &mut [u8]) -> Read {
+        if self.files.is_none() {
+            let services = self.names.map(taaj::services::Services::new);
+            self.files = services.and_then(|s| s.lookup("files").ok()).map(Files::new);
+        }
+        let Some(files) = self.files.as_ref() else { return Read::Failed };
+        let mut length = 0usize;
+        let mut long = false;
+        let read = files.read(path, |piece| {
+            match into.get_mut(length..length + piece.len()) {
+                Some(place) if !long => place.copy_from_slice(piece),
+                _ => long = true,
+            }
+            length += piece.len();
+        });
+        match read {
+            Ok(_) if long => Read::TooLong,
+            Ok(_) => Read::Bytes(length),
+            Err(FileError::Refused(Status::NotFound)) => Read::Missing,
+            Err(_) => Read::Failed,
+        }
+    }
+}
+
+impl Drop for FirmwareDisk {
+    fn drop(&mut self) {
+        // The file service's channel looked up for this radio's start.
+        if let Some(files) = self.files.take() {
+            let _ = taaj::close(files.channel());
+        }
+    }
+}
+
+/// The files' space, made only when a file is wanted.
+struct FirmwareSpace(Option<alloc::vec::Vec<u8>>);
+
+impl firmware::Space for FirmwareSpace {
+    fn space(&mut self) -> &mut [u8] {
+        self.0.get_or_insert_with(|| alloc::vec![0u8; firmware::FILE_MAX])
+    }
+}
+
+/// The radio's firmware, before it is started (k219-firmware-1). A radio
+/// that needs none is not said; one whose firmware failed is still
+/// started (its ROM may do).
+fn load_firmware(host: &mut Host<Link>, radio: &Radio, names: Option<Handle>) {
+    let mut disk = FirmwareDisk { names, files: None };
+    let mut space = FirmwareSpace(None);
+    match firmware::load(host, radio.vendor, radio.product, &mut disk, &mut space) {
+        Ok(Outcome::NotKnown { .. }) => {}
+        Ok(outcome) => println!("[btd] radio {}: firmware: {outcome}", radio.radio),
+        Err(why) => println!("[btd] radio {}: its firmware was not loaded: {why}", radio.radio),
     }
 }
 
@@ -454,9 +543,10 @@ fn bonds_text(bonds: &Bonds) -> String {
     for bond in bonds.classic.iter().flatten() {
         let _ = writeln!(
             text,
-            "{} classic, {}",
+            "{} classic, {}{}",
             bond.peer,
-            if bond.authenticated { "protected against a man in the middle" } else { "Just Works: not protected against a man in the middle" }
+            if bond.authenticated { "protected against a man in the middle" } else { "Just Works: not protected against a man in the middle" },
+            if bluetooth::a2dp::is_audio_class(bond.class) { ", audio" } else { "" }
         );
     }
     for stored in bonds.le.iter().flatten() {
@@ -776,7 +866,17 @@ fn act_classic<T: bluetooth::Transport>(
     now: u64,
     pairing: &mut Option<Handle>,
     keyboards: &mut Keyboards,
+    speakers: &mut Speakers,
+    found: &[Option<Found>],
 ) {
+    // A headset: its class of device audio - the pairer's (a search's
+    // given at connect, the device's page's, or the one kept with its
+    // bond: k219-reconnect-1), else a search's since (a bond kept before
+    // classes were, by bond format 2).
+    let audio = |peer: &bluetooth::Address, class: u32| match class {
+        0 => found_class(found, peer).is_some_and(bluetooth::a2dp::is_audio_class),
+        class => bluetooth::a2dp::is_audio_class(class),
+    };
     match d {
         classic::Do::Command { opcode, parameters } => {
             if let Err(why) = controller.send(opcode, parameters) {
@@ -787,6 +887,10 @@ fn act_classic<T: bluetooth::Transport>(
             engine.set_security(handle, security, now, &mut |o| put(o, info, false, queue));
             if security == Security::None {
                 keyboards.end(handle, engine);
+                speakers.end(handle);
+            } else if speakers.has(handle) {
+                // A headset: L2CAP has its link's security; its source
+                // needs no more.
             } else {
                 keyboards.security(handle, security, now, engine, queue, info, &mut |h, r| disconnect(controller, h, r));
             }
@@ -805,9 +909,12 @@ fn act_classic<T: bluetooth::Transport>(
         classic::Do::Connected { handle, peer } => println!("[btd] link {handle:#x} to {peer} (classic): connected, as asked; securing it"),
         classic::Do::Back { handle, peer } => {
             println!("[btd] link {handle:#x}: {peer} classic is back (it connected to this host): securing it with its bond");
+            // A keyboard's own channels are awaited on it
+            // (`Keyboards::start_classic`); a headset's source opens its
+            // channels itself, and lets `back` go.
             keyboards.back = Some(handle);
         }
-        classic::Do::Paired { handle, peer, authenticated } => {
+        classic::Do::Paired { handle, peer, authenticated, class } => {
             let mut text = String::new();
             let _ = writeln!(
                 text,
@@ -817,9 +924,14 @@ fn act_classic<T: bluetooth::Transport>(
             println!("[btd] link {handle:#x}: {}", text.trim_end());
             reply(pairing.take(), OK, &text);
             let security = if authenticated { Security::Authenticated } else { Security::Encrypted };
-            keyboards.start_classic(handle, peer, security, now, engine, queue, info, &mut |h, r| disconnect(controller, h, r));
+            if audio(&peer, class) {
+                keyboards.back = keyboards.back.filter(|&b| b != handle);
+                speakers.start(handle, peer, now, engine, queue, info, &mut |h, r| disconnect(controller, h, r));
+            } else {
+                keyboards.start_classic(handle, peer, security, now, engine, queue, info, &mut |h, r| disconnect(controller, h, r));
+            }
         }
-        classic::Do::Secured { handle, peer, authenticated } => {
+        classic::Do::Secured { handle, peer, authenticated, class } => {
             let mut text = String::new();
             let _ = writeln!(
                 text,
@@ -829,7 +941,12 @@ fn act_classic<T: bluetooth::Transport>(
             println!("[btd] link {handle:#x}: {}", text.trim_end());
             reply(pairing.take(), OK, &text);
             let security = if authenticated { Security::Authenticated } else { Security::Encrypted };
-            keyboards.start_classic(handle, peer, security, now, engine, queue, info, &mut |h, r| disconnect(controller, h, r));
+            if audio(&peer, class) {
+                keyboards.back = keyboards.back.filter(|&b| b != handle);
+                speakers.start(handle, peer, now, engine, queue, info, &mut |h, r| disconnect(controller, h, r));
+            } else {
+                keyboards.start_classic(handle, peer, security, now, engine, queue, info, &mut |h, r| disconnect(controller, h, r));
+            }
         }
         classic::Do::Failed { peer, why } => {
             keyboards.back = None;
@@ -838,6 +955,11 @@ fn act_classic<T: bluetooth::Transport>(
             reply(pairing.take(), FAILED, &text);
         }
     }
+}
+
+/// The class of device a search found for classic device `peer`.
+fn found_class(found: &[Option<Found>], peer: &bluetooth::Address) -> Option<u32> {
+    found.iter().flatten().find(|f| !f.le && f.address == *peer).and_then(|f| f.class)
 }
 
 fn classic_why_text(why: classic::Why) -> String {
@@ -1417,6 +1539,7 @@ fn drive(
     mut requests: Requests,
     bonds: &mut Bonds,
     keyboards: &mut Keyboards,
+    speakers: &mut Speakers,
 ) -> Ending {
     let radio = host.radio;
     let mut controller = match Controller::start(&mut *host) {
@@ -1453,6 +1576,10 @@ fn drive(
     let mut policy = Policy::none();
     policy.serve(l2cap::PSM_HID_CONTROL, Security::Authenticated);
     policy.serve(l2cap::PSM_HID_INTERRUPT, Security::Authenticated);
+    // AVDTP (k219-a2dp-1), on encrypted links: a headset may open its
+    // signalling channel itself. On a link with no headset driven it is
+    // closed, as a keyboard's channel on a link without one.
+    policy.serve(l2cap::PSM_AVDTP, Security::Encrypted);
     let mut engine = Engine::new(policy);
     // Page scan while a classic bond exists (`policy::start` turned it
     // off): for a bonded keyboard to come back.
@@ -1477,15 +1604,26 @@ fn drive(
     // The Pair request being answered, as it goes.
     let mut pairing: Option<Handle> = None;
     let mut fixed = [0u8; l2cap::FRAME_MAX];
+    // A pairing done (k219-a2dp-1): its bond kept at the next turn, not
+    // only at the next admin request (a bond made and the machine turned
+    // off before any was lost).
+    let mut bonded = false;
     // The central's asks, done (`act`), at each call.
     macro_rules! out {
         ($now:expr) => {
-            &mut |d| act(d, &mut controller, &mut engine, &mut queue, &info, $now, &mut pairing, keyboards)
+            &mut |d| {
+                bonded |= matches!(d, Do::Paired { .. });
+                act(d, &mut controller, &mut engine, &mut queue, &info, $now, &mut pairing, keyboards)
+            }
         };
     }
     macro_rules! classic_out {
         ($now:expr) => {
-            &mut |d| act_classic(d, &mut controller, &mut engine, &mut queue, &info, $now, &mut pairing, keyboards)
+            &mut |d| {
+                // A bond's link secured may have taught its bond a class.
+                bonded |= matches!(d, classic::Do::Paired { .. } | classic::Do::Secured { .. });
+                act_classic(d, &mut controller, &mut engine, &mut queue, &info, $now, &mut pairing, keyboards, speakers, &*found)
+            }
         };
     }
     // Bonded devices reconnected when they advertise (bt-hogp-1).
@@ -1499,6 +1637,9 @@ fn drive(
         // The kept bonds, once the ring is unlocked (bt-keyring-1): into
         // the radio's central and pairer, and reconnected when they
         // advertise.
+        if core::mem::take(&mut bonded) {
+            keep_bonds(&central, &classic, bonds);
+        }
         if bonds.kept.due(now) {
             keep_bonds(&central, &classic, bonds);
             if take_kept(bonds, now) {
@@ -1600,6 +1741,7 @@ fn drive(
                 Act::LinkDown { handle, reason } => {
                     let le = credits.is_le(handle);
                     keyboards.end(handle, &mut engine);
+                    speakers.end(handle);
                     engine.link_down(handle, &mut |o| put(o, &info, le, &mut queue));
                     central.link_down(handle, out!(now));
                     classic.link_down(handle, classic_out!(now));
@@ -1620,12 +1762,14 @@ fn drive(
                     if !on {
                         engine.set_security(handle, Security::None, now, &mut |o| put(o, &info, false, &mut queue));
                         keyboards.end(handle, &mut engine);
+                        speakers.end(handle);
                     } else if enabled != classic::AES_CCM && enabled != policy::REFRESHED {
                         // A secure link's encryption gone to E0 (a
                         // downgrade the pairer, done with it, does not
                         // see): its security none, the link closed.
                         engine.set_security(handle, Security::None, now, &mut |o| put(o, &info, false, &mut queue));
                         keyboards.end(handle, &mut engine);
+                        speakers.end(handle);
                         if !classic.is_busy() {
                             println!("[btd] link {handle:#x} (classic): its encryption is no longer AES-CCM: closed");
                             let mut parameters = [classic::AUTHENTICATION_FAILURE; 3];
@@ -1675,11 +1819,22 @@ fn drive(
                 o => put(o, &info, le, &mut queue),
             });
             for note in notes {
-                keyboards.channel(note, now, &mut engine, &mut queue, &info, &mut |h, r| disconnect(&mut controller, h, r));
+                let handle = match note {
+                    ChannelNote::Opened { handle, .. } | ChannelNote::Closed { handle, .. } => handle,
+                };
+                if speakers.has(handle) {
+                    speakers.channel(note, now, &mut engine, &mut queue, &info, &mut |h, r| disconnect(&mut controller, h, r));
+                } else {
+                    keyboards.channel(note, now, &mut engine, &mut queue, &info, &mut |h, r| disconnect(&mut controller, h, r));
+                }
             }
             if let Some((handle, cid, length)) = data {
                 let payload = &fixed[..length];
-                keyboards.classic(handle, now, &mut engine, &mut queue, &info, &mut |h, r| disconnect(&mut controller, h, r), &mut |c, o| c.data(cid, payload, ms(now), o));
+                if speakers.has(handle) {
+                    speakers.data(handle, cid, payload, now, &mut engine, &mut queue, &info, &mut |h, r| disconnect(&mut controller, h, r));
+                } else {
+                    keyboards.classic(handle, now, &mut engine, &mut queue, &info, &mut |h, r| disconnect(&mut controller, h, r), &mut |c, o| c.data(cid, payload, ms(now), o));
+                }
             }
             match mine {
                 Some((handle, l2cap::CID_SMP, length)) => {
@@ -1722,6 +1877,8 @@ fn drive(
         }
         // Keyboards' timeouts and held keys' repeats, each turn.
         let repeat_at = keyboards.tick(now, &mut engine, &mut queue, &info, &mut |h, r| disconnect(&mut controller, h, r));
+        // Headsets: their timeouts, the card's requests, the sound sent.
+        busy |= speakers.tick(now, &mut engine, &mut queue, &info, &mut |h, r| disconnect(&mut controller, h, r));
         if now >= next_tick {
             central.tick(ms(now), out!(now));
             classic.tick(ms(now), classic_out!(now));
@@ -1738,7 +1895,14 @@ fn drive(
                 put(o, &info, le, &mut queue)
             });
             for note in notes {
-                keyboards.channel(note, now, &mut engine, &mut queue, &info, &mut |h, r| disconnect(&mut controller, h, r));
+                let handle = match note {
+                    ChannelNote::Opened { handle, .. } | ChannelNote::Closed { handle, .. } => handle,
+                };
+                if speakers.has(handle) {
+                    speakers.channel(note, now, &mut engine, &mut queue, &info, &mut |h, r| disconnect(&mut controller, h, r));
+                } else {
+                    keyboards.channel(note, now, &mut engine, &mut queue, &info, &mut |h, r| disconnect(&mut controller, h, r));
+                }
             }
             next_tick = now + 50;
         }
@@ -1794,7 +1958,9 @@ fn drive(
                             && !found.iter().flatten().any(|f| f.le && f.address.0 == peer.bytes)) =>
                 {
                     let address = bluetooth::Address(peer.bytes);
-                    match classic.connect(address, ms(now), classic_out!(now)) {
+                    // The class a search found, kept with the bond.
+                    let class = found_class(found, &address).unwrap_or(0);
+                    match classic.connect_with_class(address, class, ms(now), classic_out!(now)) {
                         Ok(()) => {
                             println!("[btd] radio {radio}: connecting to {address} (classic) to pair, as the user asked");
                             pairing = answer;
@@ -1890,8 +2056,21 @@ fn drive(
         }
         // Nothing to do: wait for the link, a ping, a request, or the
         // next deadline.
-        let (waiting, length, pings_at) = controller.transport().channel.waiting(requests);
+        let (some, length, pings_at) = controller.transport().channel.waiting(requests);
+        let mut waiting = [some[0]; 5];
+        waiting[..length].copy_from_slice(&some[..length]);
+        let length = match speakers.card {
+            Some(card) => {
+                waiting[length] = card;
+                length + 1
+            }
+            None => length,
+        };
         let mut deadline = search.as_ref().map_or(next_tick, |s| s.end.min(next_tick));
+        // A headset playing: each tick, for its pace.
+        if speakers.playing() {
+            deadline = deadline.min(now + 1);
+        }
         if let Some(at) = repeat_at {
             deadline = deadline.min(at);
         }
@@ -1904,9 +2083,10 @@ fn drive(
             // One of them closed: init's pings or requests (the system
             // going down), or the link - which the next look at it finds.
             // Only the link is waited on from then on.
-            Err(_) if controller.transport().channel.pings.is_some() || requests.plain.is_some() || requests.admin.is_some() => {
+            Err(_) if controller.transport().channel.pings.is_some() || requests.plain.is_some() || requests.admin.is_some() || speakers.card.is_some() => {
                 controller.transport().channel.pings = None;
                 requests = Requests { plain: None, admin: None };
+                speakers.card = None;
             }
             Err(_) => break Ending::Gone,
         }
@@ -1918,6 +2098,7 @@ fn drive(
     for handle in keyboards.boards.iter().flatten().map(|b| b.handle).collect::<alloc::vec::Vec<_>>() {
         keyboards.end(handle, &mut engine);
     }
+    speakers.end_all();
     keep_bonds(&central, &classic, bonds);
     let (acl_dropped, dropped, events_dropped) = (controller.transport().acl_dropped, controller.transport().dropped, controller.events_dropped);
     if acl_dropped > 0 || dropped > 0 || events_dropped > 0 {
@@ -1950,6 +2131,8 @@ fn main() -> i64 {
         keys.keys_up();
     }
     let mut keyboards = Keyboards { boards: [const { None }; KEYBOARDS], keys, refused: [None; KEYBOARDS], back: None, descriptors: [const { None }; KEYBOARDS] };
+    // The headsets' card (k219-a2dp-1).
+    let mut speakers = Speakers::new(taaj::startup_handle(7));
     if requests.plain.is_none() {
         println!("[btd] started without \"bluetooth\": no requests are taken");
     }
@@ -1959,7 +2142,10 @@ fn main() -> i64 {
     // The bonds, kept for the run across radios' drives, and across
     // boots (bt-keyring-1): read now if the ring is unlocked, else once
     // it is.
-    let mut bonds = Bonds { le: [None; le::BONDS], classic: [None; classic::BONDS], kept: Keeping::new(taaj::startup_handle(6)) };
+    // btd's names (handle 6): the bonds' file service and keyring, and the
+    // firmware's files (k219-firmware-1).
+    let names = taaj::startup_handle(6);
+    let mut bonds = Bonds { le: [None; le::BONDS], classic: [None; classic::BONDS], kept: Keeping::new(names) };
     take_kept(&mut bonds, taaj::ticks());
     // Whatever usbbt knows, it announces again.
     let nonce = (taaj::ticks() as u32) | 1;
@@ -1976,7 +2162,8 @@ fn main() -> i64 {
                 r.state = State::Driven;
             }
             let mut host = Host::new(link, next.radio);
-            let ending = drive(&mut host, &mut radios, &mut found, requests, &mut bonds, &mut keyboards);
+            load_firmware(&mut host, &next, names);
+            let ending = drive(&mut host, &mut radios, &mut found, requests, &mut bonds, &mut keyboards, &mut speakers);
             if let (Ending::Failed, Some(r)) = (ending, radios.get(next.radio)) {
                 r.state = State::Failed;
             }
@@ -2005,6 +2192,7 @@ fn main() -> i64 {
             answer_admin_idle(request, answer, &mut bonds);
             bonds.kept.store(&bonds.le, &bonds.classic, taaj::ticks());
         }
+        busy |= speakers.idle();
         if bonds.kept.due(taaj::ticks()) {
             busy = take_kept(&mut bonds, taaj::ticks()) || busy;
         }
@@ -2014,11 +2202,18 @@ fn main() -> i64 {
         // Also keyd's answer to the bonds' wait (bt-keyring-1), and the
         // time a failed read of them is tried again.
         let (some, length, pings_at) = link.waiting(requests);
-        let mut waiting = [some[0]; 5];
+        let mut waiting = [some[0]; 6];
         waiting[..length].copy_from_slice(&some[..length]);
         let length = match bonds.kept.waiting_on() {
             Some(answer) => {
                 waiting[length] = answer;
+                length + 1
+            }
+            None => length,
+        };
+        let length = match speakers.card {
+            Some(card) => {
+                waiting[length] = card;
                 length + 1
             }
             None => length,

@@ -59,7 +59,9 @@ dependencies = [
  "abi",
  "ahci",
  "aml",
+ "bochs",
  "e1000",
+ "edid",
  "hda",
  "hid",
  "nvme",
@@ -314,6 +316,7 @@ dependencies = [
  "heap",
  "http",
  "image",
+ "lineedit",
  "tls",
  "ttf",
  "user",
@@ -322,6 +325,13 @@ dependencies = [
 [[package]]
 name = "taajfs"
 version = "0.1.0"
+
+[[package]]
+name = "taajui"
+version = "0.1.0"
+dependencies = [
+ "gui",
+]
 
 [[package]]
 name = "tls"

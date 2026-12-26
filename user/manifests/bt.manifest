@@ -2,3 +2,5 @@
 uses bluetooth
 # Pairing and bonds (bt-le-1): bt is run by the user, at the shell.
 uses bluetooth.admin
+# A tone on the headset (k219-a2dp-1): bt play, to its sound card.
+uses bluetooth.audio

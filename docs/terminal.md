@@ -2,12 +2,14 @@
 
 What TheTaaJ's terminal (`term`, drawing a `console::Grid`) does with the
 bytes a program writes to it - since K269 (branch term-1), a subset of
-xterm's. The shell sets `TERM=xterm-256color` (its own variable, not
-exported: since shell-env-1 programs get the exported variables, and
-exporting TERM is a step of its own), and
-everything below is what a program told that may send. A shell given a
-TERM in its environment keeps that one instead, exported (winch-1): an
-SSH session's, the name of the client's own terminal (pty-req).
+xterm's. The shell sets `TERM=taaj` (term-taaj-1; `xterm-256color` before
+it), its own variable, not exported (since shell-env-1 programs get the
+exported variables, and exporting TERM is a step of its own). `taaj` is
+TheTaaJ's own terminfo entry (below), and everything in this file is what
+a program told that may send. A shell given a TERM in its environment
+keeps that one instead, exported (winch-1): an SSH session's, the name of
+the client's own terminal (pty-req) - or `taaj` when the client named
+none.
 
 ## Characters and control codes
 
@@ -37,7 +39,7 @@ SSH session's, the name of the client's own terminal (pty-req).
 | `ESC H` | HTS | A tab stop at the cursor's column (term-26) |
 | `ESC P $ q` setting `ESC \` (or BEL) | DECRQSS | A program asks a setting (k269-reports-1). The cursor's shape (`SP q`) is answered `ESC P 1 $ r N SP q ESC \`, the pen (`m`) `ESC P 1 $ r 0;...m ESC \` as SGR, the scrolling region (`r`) `ESC P 1 $ r T;B r ESC \`, and the left and right margins (`s`, k269-margins-1) `ESC P 1 $ r L;R s ESC \` (the screen's edges while DECLRMM is off). Any other setting gets `ESC P 0 $ r ESC \`. The answer is made of the terminal's own numbers, never of the question's bytes |
 | `ESC P` (any other), `ESC X`, `ESC ^`, `ESC _` ... `ESC \` | DCS, SOS, PM, APC | Swallowed whole |
-| `ESC =`, `ESC >` | DECKPAM, DECKPNM | The keypad in the application's form (term-6): its digits, `.`, `+`, `-` and `*` send `ESC O` and xterm's letter (`p` to `y`, `n`, `k`, `m`, `j`), whatever Num Lock says; back to its own characters. The keypad's Enter and `/` reach the terminal as the main keys, so they stay `\r` and `/` |
+| `ESC =`, `ESC >` | DECKPAM, DECKPNM | The keypad in the application's form (term-6): its digits, `.`, `+`, `-` and `*` send `ESC O` and xterm's letter (`p` to `y`, `n`, `k`, `m`, `j`), whatever Num Lock says, and its Enter and `/` `ESC O M` and `ESC O o` (term-12; terminfo's `kent`, `kpDIV`); back to its own characters |
 | Any other | | Nothing |
 
 ## CSI sequences (`ESC [` ... final byte)
@@ -137,15 +139,31 @@ goes back to the bottom. The alternate screen has none.
 (k270-more-1, `console::Deep`): the rows that leave the 960 KiB go
 there instead of away - 8 MiB a pane by default, the setting
 `terminal.scrollback` (MiB a pane, 0 for none, 256 at most; read when
-the terminal starts). With it a pane keeps about 135,000 rows of a
-build's output, 87,000 plain rows of 80, 45,000 of 60 Cyrillic letters,
-50,000 of 39 Chinese characters. Scrolling, search, a double click's
+the terminal starts, and taken at once when it changes while the
+terminal runs: k270-more-2, a smaller value drops the oldest lines
+there and then). With it a pane keeps about 149,000 rows of a build's
+output, 93,000 plain rows of 80, 46,000 of 60 Cyrillic letters, 53,000
+of 39 Chinese characters (k270-more-2; 135,000, 87,000, 45,000, 50,000
+before, when its rows' list counted against the budget too). Scrolling, search, a double click's
 word and a resize see one history: the newest 960 KiB, then the rest,
 oldest at the top. Rows there keep their text; a 24-bit colour becomes
 the nearest of the 256 and a link becomes plain text in its colour (the
 colour and link tables are the screen's). When the terminal is short of
 memory (its memory limit, or the heap says no) the oldest lines go
 first; the terminal never fails for it.
+
+**A cell's marks** (combining characters: an accent after its letter, a
+vowel sign) are kept in both histories, up to three a cell as on the
+screen (k270-more-2; before, they were dropped as the row scrolled off,
+and "é" written as e and U+0301 came back as "e"). A marked cell costs
+its marks' two bytes each, and its base's own bytes as before; a row
+without marks costs what it did. A search compares a cell's base, as on
+the screen.
+
+**A search that finds nothing** in a full 8 MiB history takes about a
+third of the time it did (k270-more-2, measured in its journal): each
+history line's characters are read once, and a column is passed over at
+once when the needle's first characters cannot start there.
 
 **Through a crash of the terminal only the newest 960 KiB are kept**,
 with the rest of its text, in the memory init keeps for it; the history
@@ -174,7 +192,8 @@ That holds for the history and for the screen, as in VTE's and kitty's terminals
   - the worst case, a full history of 319-cell lines, takes about 1 ms (release build, host; 960 KiB since k270-budget-1: 5-20 ms);
   - a window drag that sends many sizes is wrapped again once per batch of events, before drawing, not once per size.
 - **When the history does not fit** at the new width, its oldest lines go to the history in the terminal's own memory (k270-more-1; before, they were dropped). A line longer than the scratch space (38,400 cells), or a history whose lines would grow and shrink at once, is not wrapped again: the kept history is moved there whole instead (before, it was emptied).
-- **The history in the terminal's own memory** is not copied at a resize: each of its lines is kept as the rows it scrolled off as, and only where its rows start at the new width is worked out again - counted for a line with no wide character, walked for one with. A line that goes on from it into the kept history is first moved to it whole, so no line is cut where the two meet. A full 8 MiB history takes about 2-30 ms (host, measured in k270-more-1's journal). A narrower width means more rows, which count against its budget (8 bytes a row): the oldest lines go if they no longer fit, and do not come back when the window widens again.
+- **The history in the terminal's own memory** is not copied at a resize: each of its lines is kept as the rows it scrolled off as, and only where its rows start at the new width is worked out again - counted for a line with no wide character, walked for one with. A line that goes on from it into the kept history is first moved to it whole, so no line is cut where the two meet. A full 8 MiB history takes about 2-30 ms (host, measured in k270-more-1's journal). A narrower width means more rows; they do not count against its budget (k270-more-2; before, at 8 bytes a row, a narrower window dropped the oldest lines for good). The list of where its rows start keeps at most a quarter of the budget's worth (262,144 rows of 8 MiB, every plain line of 80 down to 27 columns); past that the oldest rows are hidden, not dropped, and shown again when the window widens.
+- **What the kept history gives up as it wraps** at a narrower width goes to the terminal's own history past its budget, lent - nothing older is dropped for it - and **comes back when the window widens again**: the kept history is filled again from the newest whole lines there (`Grid::refill`, k270-more-2), so a crash after a narrow moment keeps as much as before. A line that goes on into the kept history stays where it is.
 
 ## Fonts and zoom (K272)
 
@@ -287,7 +306,9 @@ Zoom (Ctrl+=) and high contrast are the window's, every pane's.
 - **A crash** (term-4): the first pane's grid is init's kept memory
   itself; the other panes' text - their screen and the newest of their
   history, about 200 KiB each, with their colours and styles (term-28;
-  text alone before it), wrapped lines wrapped again where they were,
+  text alone before it) and their links' addresses (m8-small-1; a link
+  whose address was changed comes back as text in its colour, never as
+  a link to act on), wrapped lines wrapped again where they were,
   wide characters and their marks whole - is copied into the rest
   of that memory at most every half second, with the tabs' shapes. A
   restarted terminal puts each one's text back, and the tabs as they
@@ -297,10 +318,18 @@ Zoom (Ctrl+=) and high contrast are the window's, every pane's.
   `term.service`, as the display leaves its windows), under "pane.N";
   N is written beside the pane's text. A restarted terminal takes them
   back and reads on: what the shell wrote meanwhile waits in its
-  channel, and the line discipline starts in its default mode, as the
-  first pane's (a program that wants raw keys asks again). The log
-  says `1 more panes were kept through the crash: 1 with their shells,
-  ...` and `pane 1 put back, its text kept (N bytes), its shell kept`.
+  channel. Each pane's line discipline is written down with it, the
+  first pane's too (m8-small-1): its mode - the shell's line editor's
+  raw mode at a prompt, a program's raw mode - and the line typed so
+  far in the canonical mode, so a restarted terminal goes on in the
+  same mode with the same half-typed line (before, every pane started
+  in the default mode, and a program that wanted raw keys had to ask
+  again). What was written down is read untrusted: a mode bit not
+  known, a line with a control character or too long, and nothing is
+  put back. The log says `1 more panes were kept through the crash: 1
+  with their shells, ...`, `pane 1's line discipline was kept: mode
+  0xc, 0 bytes typed` and `pane 1 put back, its text kept (N bytes),
+  its shell kept`.
   A pane whose shell is not held (no hold, or init did not answer) gets
   a new shell, asked of the first, with a line saying so, as before. A
   shell left with init that no kept pane names (opened after the text
@@ -361,33 +390,61 @@ another path. The first Enter only says it was seen.
   opens. In rows of plain text; a row drawn whole (text beyond ASCII)
   shows no underline.
 
-## A terminfo description
+## The terminfo entry: taaj
 
-There is no terminfo database on TheTaaJ yet (no curses has been ported).
-For a port that wants one, this is the subset above, in terminfo's own
-source form:
+TheTaaJ's terminal has its own entry (term-taaj-1, the user's decision):
+`TERM=taaj`. Its source is `terminfo/taaj.ti` in the tree, which lists
+what each capability is and why the ones left out are left out; the
+compiled form, made by ncurses' `tic -x`, is kept beside it as
+`terminfo/t/taaj`, so a disk does not depend on the host's tic.
+`tools/terminfo-check.sh` compiles the source again and compares the two
+(byte for byte, or by `infocmp -d` when the host's tic writes another
+layout); `make terminfo-package64` runs it before it packs them.
 
-```
-taaj|TheTaaJ's terminal,
-	am, bce, msgr, xenl,
-	colors#256, cols#80, it#8, lines#24, pairs#65536,
-	bel=^G, bold=\E[1m, clear=\E[H\E[2J, cr=\r,
-	csr=\E[%i%p1%d;%p2%dr, cub=\E[%p1%dD, cub1=^H,
-	cud=\E[%p1%dB, cud1=\n, cuf=\E[%p1%dC, cuf1=\E[C,
-	cup=\E[%i%p1%d;%p2%dH, cuu=\E[%p1%dA, cuu1=\E[A,
-	civis=\E[?25l, cnorm=\E[?25h, dch=\E[%p1%dP, dch1=\E[P,
-	dl=\E[%p1%dM, dl1=\E[M, ech=\E[%p1%dX, ed=\E[J, el=\E[K,
-	el1=\E[1K, home=\E[H, hpa=\E[%i%p1%dG, ht=^I, ich=\E[%p1%d@,
-	il=\E[%p1%dL, il1=\E[L, ind=\n, indn=\E[%p1%dS, rev=\E[7m,
-	ri=\EM, rin=\E[%p1%dT, rc=\E8, sc=\E7, rmcup=\E[?1049l,
-	smcup=\E[?1049h, rmso=\E[27m, smso=\E[7m, rmul=\E[24m,
-	smul=\E[4m, sitm=\E[3m, ritm=\E[23m, sgr0=\E[m,
-	setaf=\E[%?%p1%{8}%<%t3%p1%d%e%p1%{16}%<%t9%p1%{8}%-%d%e38;5;%p1%d%;m,
-	setab=\E[%?%p1%{8}%<%t4%p1%d%e%p1%{16}%<%t10%p1%{8}%-%d%e48;5;%p1%d%;m,
-	op=\E[39;49m, vpa=\E[%i%p1%dd, rmam=\E[?7l, smam=\E[?7h,
-	kcuu1=\E[A, kcud1=\E[B, kcuf1=\E[C, kcub1=\E[D, khome=\E[H,
-	kend=\E[F, kich1=\E[2~, kdch1=\E[3~, kpp=\E[5~, knp=\E[6~,
-	kbs=^H, kmous=\E[M,
-```
+On the machine both are in the `terminfo` package, which the run disks
+have in use: **`/system/share/terminfo/t/taaj`** and
+`/system/share/terminfo/taaj.ti`. That is ncurses' layout (a directory
+named by the first letter). Nothing on TheTaaJ reads terminfo yet: there
+is no curses, `tput`, `infocmp`, vim or tmux port, and libc has no
+terminfo or termcap lookup. A port of ncurses is to be built with
+`--with-terminfo-dirs=/system/share/terminfo` (or run with
+`TERMINFO=/system/share/terminfo`).
 
-There is no insert mode (`smir`): a curses library inserts with `ich`.
+What it says, in short - xterm-256color's capabilities where the grid
+does the same, and:
+
+- **added:** the left and right margins (`smglr`, `smglp`, `smgrp`,
+  `mgc`: DECLRMM and DECSLRM, k269-margins-1), which xterm-256color's
+  entry leaves out; 24-bit colour (`Tc`, `setrgbf`, `setrgbb`); the
+  title (`hs`, `tsl`, `fsl`, `dsl`: OSC 2); `U8#1` (line drawing as
+  UTF-8);
+- **as xterm-256color:** 256 colours (`setaf`, `setab`, `colors#0x100`,
+  `pairs#0x10000`), bold, italic, underline, reverse, the alternate
+  screen (`smcup` without xterm's title stack), bracketed paste (`BE`,
+  `BD`, `PS`, `PE`), SGR mouse reports (`XM`, `xm`, `kmous=\E[<`),
+  focus reports (`fe`, `fd`, `kxIN`, `kxOUT`, `XF`), the cursor's shape
+  (`Ss`; `Se` is `CSI 0 SP q`, the terminal's own shape), insert and
+  delete of lines and characters, insert mode, `ech`, `rep`, scrolling
+  regions and `indn`/`rin`, tab stops (`hts`, `tbc`, `cbt`), `E3`, the
+  reports (`u6`-`u9`, `RV`), DECSTR in `rs2`;
+- **different from xterm-256color:** `kbs=^H` (Backspace sends 0x08);
+  F1-F4 are `\E[11~`-`\E[14~`; `cud1=\E[B` and `ind=\ED`, because a line
+  feed here also returns the carriage; the modified keys are only those
+  sent (Ctrl and Alt with the arrows, Home, End and Delete - no Shift);
+- **left out**, as the grid does not do them: dim, blink, invisible and
+  crossed-out text, `acsc` (one character set), `flash`, `cvvis`, `bel`,
+  setting colours (`initc`, `ccc`, `oc`), the cursor's colour, `Smulx`
+  (SGR `4:3` is read as `4;3`), the meta key, the printer, `Ms` (OSC 52
+  is refused unless the user allows it), XTVERSION, synchronized output.
+  DECIC, DECDC, DECBI and DECFI have no terminfo capability.
+
+**Another machine does not know `taaj`.** TheTaaJ's own `ssh` is to send
+`xterm-256color` in pty-req (`ssh::REMOTE_TERM`) once it asks for a
+terminal (it runs commands only today): the far end's programs then use
+xterm's sequences, which this terminal does, except that line drawing
+(`acsc`) shows as letters - with a UTF-8 locale, `NCURSES_NO_UTF8_ACS=1`
+on the far end draws boxes as UTF-8. Someone logging in to another
+machine from a TheTaaJ terminal by another client can copy
+`/system/share/terminfo/taaj.ti` there and run `tic -x taaj.ti`. Coming
+in to TheTaaJ's sshd, a client's TERM is kept (it is the client's own
+terminal that reads the output); a client that sends none gets `taaj`.

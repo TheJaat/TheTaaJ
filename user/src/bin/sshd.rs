@@ -1180,12 +1180,11 @@ impl ShellSession {
     fn start(term: &[u8], columns: u32, rows: u32, environment: &[String]) -> Result<ShellSession, String> {
         let (session, ends) = Session::new(&Terminal { term, columns, rows }).map_err(|error| format!("no terminal: {error:?}"))?;
         // sshd's environment, with the client's TERM if it named one
-        // the terminal takes (not sshd's own).
+        // the terminal takes, else TheTaaJ's own, taaj (term-taaj-1) -
+        // never sshd's own.
         let term = session.environment();
-        let mut words: Vec<&str> = environment.iter().map(String::as_str).filter(|word| term.is_none() || !word.starts_with("TERM=")).collect();
-        if let Some(term) = &term {
-            words.push(term);
-        }
+        let mut words: Vec<&str> = environment.iter().map(String::as_str).filter(|word| !word.starts_with("TERM=")).collect();
+        words.push(&term);
         let given = Given { input: Some(ends.keys), output: Some(ends.screen), no_log: true, services: true, ..Default::default() };
         // The shell's ends go with the start, started or not.
         let process = taaj::start::start_built_in("shell", &[], &words, given)?;
@@ -1197,8 +1196,8 @@ impl ShellSession {
     /// logind lets them, with the client's TERM if the terminal took it.
     fn start_remote(login: Handle, who: &LoggedIn, peer: &str, term: &[u8], columns: u32, rows: u32) -> Result<ShellSession, String> {
         let (session, ends) = Session::new(&Terminal { term, columns, rows }).map_err(|error| format!("no terminal: {error:?}"))?;
-        let term = session.environment();
-        let term = term.as_deref().and_then(|word| word.strip_prefix("TERM=")).unwrap_or("");
+        // The client's TERM, or taaj when it named none (term-taaj-1).
+        let term = session.term();
         let Ok((ours, theirs)) = taaj::channel_create() else {
             let _ = taaj::close(ends.keys);
             let _ = taaj::close(ends.screen);

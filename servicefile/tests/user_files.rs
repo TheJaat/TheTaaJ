@@ -101,3 +101,19 @@ fn what_must_not_swap_says_so() {
         assert!(!servicefile::swaps(text), "{name}.manifest must say `swap no` (K292)");
     }
 }
+
+/// Who may make code at run time (jit-1, the user's option A): the
+/// programs whose manifest says `uses jit`, and no service - the jit
+/// handle goes to programs through the shell only. Adding a program here
+/// is a choice made in this list, not by accident.
+#[test]
+fn who_may_make_code_says_so() {
+    let mut jit: Vec<&str> = manifests::FILES.iter().filter(|(_, text)| servicefile::uses_jit(text)).map(|(name, _)| *name).collect();
+    jit.sort_unstable();
+    assert_eq!(jit, ["jitcheck"], "the manifests that say `uses jit`");
+    for (name, text) in services::FILES {
+        let service = servicefile::service(name, text).unwrap_or_else(|error| panic!("{name}.service: {error:?}"));
+        assert!(service.grants.iter().all(|grant| grant.handle != servicefile::JIT_NAME), "{name}.service is granted jit");
+        assert!(!service.uses.contains(&servicefile::JIT_NAME) || *name == "shell", "{name}.service uses jit: only the shell, which gives it on");
+    }
+}

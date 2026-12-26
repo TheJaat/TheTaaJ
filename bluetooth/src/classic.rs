@@ -37,7 +37,8 @@
 //! **A bonded device that comes back** (bt-classic-again-1): a keyboard
 //! that slept, or was turned off and on, pages this host, which page
 //! scans while any classic bond exists. Its Connection Request is taken
-//! only if the address has a bond, its class of device is a peripheral,
+//! only if the address has a bond, its class of device is a peripheral
+//! or audio (a headset turned on pages its host too: k219-reconnect-1),
 //! nothing else is being connected or paired, and its wait (below) is
 //! over; this host stays the peripheral (`ROLE_STAY_PERIPHERAL`). The
 //! device then authenticates: the bond's key is given (Link Key Request
@@ -53,6 +54,16 @@
 //! starts it over. A busy host, or a device still waiting, is rejected
 //! with "limited resources" (0x0D). An address without a bond is not
 //! taken here: `policy` rejects it at once, and nothing is kept for it.
+//!
+//! **The class of device** (k219-reconnect-1): what a device is - a
+//! keyboard, a headset - decides which profile btd runs on its link, so
+//! it is kept with the bond (`Bond::class`, bond format 3) and said with
+//! `Do::Paired` and `Do::Secured`. It is the class the caller gave
+//! (`connect_with_class`: what a search found), or the one a device's
+//! own Connection Request carries; a bond's link with neither says the
+//! bond's. A bond's class is updated only once its link is secure with
+//! the bond's key (the device is the one bonded), and only by a class
+//! known (not 0).
 //!
 //! Every pairing event for an address this host is not pairing with is
 //! not taken here (`on_event` says false): `policy` refuses it.
@@ -109,6 +120,14 @@ pub const LIMITED_RESOURCES: u8 = 0x0D;
 /// The major device class "peripheral" (keyboards, mice), bits 12-8 of
 /// the class of device.
 pub const MAJOR_PERIPHERAL: u32 = 0x05;
+/// The major device class "audio/video" (headsets, headphones,
+/// speakers): a bonded one's page is taken too (k219-reconnect-1).
+pub const MAJOR_AUDIO: u32 = 0x04;
+
+/// A class of device's major class (bits 12-8).
+pub const fn major(class: u32) -> u32 {
+    (class >> 8) & 0x1F
+}
 
 /// A bond: the device and the key pairing gave it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -117,6 +136,10 @@ pub struct Bond {
     pub key: Secret,
     /// A type 8 key: protected against a man in the middle.
     pub authenticated: bool,
+    /// Its class of device (24 bits: what it is, a keyboard or a
+    /// headset), as a search or its own page said it; 0 not known (a
+    /// bond kept by bond format 2, before k219-reconnect-1).
+    pub class: u32,
 }
 
 /// Why a device, or its link, did not get there.
@@ -157,10 +180,12 @@ pub enum Do<'a> {
     /// A bonded device connected to this host: being secured with its
     /// bond (bt-classic-again-1).
     Back { handle: u16, peer: Address },
-    /// Paired, the link secure, the bond kept.
-    Paired { handle: u16, peer: Address, authenticated: bool },
-    /// A bond's link secure with its key.
-    Secured { handle: u16, peer: Address, authenticated: bool },
+    /// Paired, the link secure, the bond kept. `class`: the device's
+    /// class of device, 0 if not known.
+    Paired { handle: u16, peer: Address, authenticated: bool, class: u32 },
+    /// A bond's link secure with its key. `class`: as for `Paired` (the
+    /// link's, else the bond's).
+    Secured { handle: u16, peer: Address, authenticated: bool, class: u32 },
     Failed { peer: Address, why: Why },
 }
 
@@ -202,6 +227,9 @@ struct Current {
     /// whether this host has asked for authentication on it.
     incoming: bool,
     asked: bool,
+    /// Its class of device: the caller's (a search's) or its Connection
+    /// Request's; 0 not known.
+    class: u32,
 }
 
 pub struct Pairer {
@@ -254,8 +282,15 @@ impl Pairer {
     }
 
     /// Connect to `peer` (Create Connection), to pair with it or use its
-    /// bond.
+    /// bond; its class of device not known.
     pub fn connect(&mut self, peer: Address, now: u64, out: &mut dyn FnMut(Do)) -> Result<(), Why> {
+        self.connect_with_class(peer, 0, now, out)
+    }
+
+    /// `connect`, with the class of device a search found for `peer` (0
+    /// none): kept with a bond this pairing makes, said with
+    /// `Do::Paired` and `Do::Secured`.
+    pub fn connect_with_class(&mut self, peer: Address, class: u32, now: u64, out: &mut dyn FnMut(Do)) -> Result<(), Why> {
         self.now = now;
         if self.current.is_some() {
             return Err(Why::Busy);
@@ -268,7 +303,7 @@ impl Pairer {
         p[8] = 1;
         p[12] = 1;
         command(op::CREATE_CONNECTION, &p, out);
-        self.current = Some(Current { peer, handle: None, step: Step::Connecting, deadline: now + TIMEOUT_MS, key: None, bonded: false, peer_io: None, cancelled: None, incoming: false, asked: false });
+        self.current = Some(Current { peer, handle: None, step: Step::Connecting, deadline: now + TIMEOUT_MS, key: None, bonded: false, peer_io: None, cancelled: None, incoming: false, asked: false, class: class & 0xFF_FFFF });
         Ok(())
     }
 
@@ -365,11 +400,12 @@ impl Pairer {
         let p = event.parameters;
         match event.code {
             // Address, class of device, link type (1: ACL): a device pages
-            // this host. Only a bonded peripheral's is taken here.
+            // this host. Only a bonded peripheral's or audio device's is
+            // taken here.
             ev::CONNECTION_REQUEST if p.len() >= 10 && p[9] == 1 => {
                 let peer = address_at(p, 0).unwrap();
                 let class = u32::from_le_bytes([p[6], p[7], p[8], 0]);
-                if self.bond_of(&peer).is_none() || (class >> 8) & 0x1F != MAJOR_PERIPHERAL {
+                if self.bond_of(&peer).is_none() || !matches!(major(class), MAJOR_PERIPHERAL | MAJOR_AUDIO) {
                     return false;
                 }
                 if self.current.is_some() || now < self.wait_of(&peer).map_or(0, |(_, until)| until) {
@@ -377,7 +413,7 @@ impl Pairer {
                     return true;
                 }
                 to(op::ACCEPT_CONNECTION_REQUEST, &peer, &[ROLE_STAY_PERIPHERAL], out);
-                self.current = Some(Current { peer, handle: None, step: Step::Connecting, deadline: now + TIMEOUT_MS, key: None, bonded: true, peer_io: None, cancelled: None, incoming: true, asked: false });
+                self.current = Some(Current { peer, handle: None, step: Step::Connecting, deadline: now + TIMEOUT_MS, key: None, bonded: true, peer_io: None, cancelled: None, incoming: true, asked: false, class });
                 true
             }
             ev::LINK_KEY_REQUEST if self.ours(address_at(p, 0)) => {
@@ -591,10 +627,21 @@ impl Pairer {
             if current.incoming {
                 self.again.iter_mut().filter(|a| a.is_some_and(|(p, _, _)| p == peer)).for_each(|a| *a = None);
             }
-            out(Do::Secured { handle, peer, authenticated });
+            // Secure with the bond's key: the device is the one bonded,
+            // and a class known now is kept with its bond.
+            let mut class = current.class;
+            if let Some(bond) = self.bond_of(&peer).and_then(|at| self.bonds[at].as_mut()) {
+                if class == 0 {
+                    class = bond.class;
+                } else {
+                    bond.class = class;
+                }
+            }
+            out(Do::Secured { handle, peer, authenticated, class });
         } else {
-            self.keep(Bond { peer, key, authenticated });
-            out(Do::Paired { handle, peer, authenticated });
+            let class = current.class;
+            self.keep(Bond { peer, key, authenticated, class });
+            out(Do::Paired { handle, peer, authenticated, class });
         }
     }
 

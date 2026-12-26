@@ -118,6 +118,7 @@ use taaj::files::{path, FileError, Files, Kind};
 use taaj::images::{ImageError, Images};
 use taaj::services::{ServiceError, Services};
 use taaj::{println, Buffer, Error, Handle};
+use lineedit::redirect::{Input, Step, Target};
 
 taaj::program!(main);
 
@@ -136,7 +137,7 @@ const PIECE_MAX: usize = input::discipline::PIECE_MAX;
 const CTRL_C: &[u8] = b"\x03";
 /// Ctrl+Z, sent alone by the terminal under ISIG as Ctrl+C is (K45).
 const CTRL_Z: &[u8] = b"\x1a";
-use abi::signal::{SIGCONT, SIGTSTP, SIGTTIN};
+use abi::signal::{SIGCONT, SIGTSTP, SIGTTIN, SIGTTOU};
 
 /// The program images the shell's starts have read (images-1): a
 /// command typed again is not read again (taaj::images).
@@ -166,6 +167,12 @@ include!("../../manifests/list.rs");
 /// registry's). None if it has none, or one the shell cannot read. With
 /// them "swap", for its heap (swap-default-1), unless the manifest says
 /// `swap no`.
+/// Whether program `name`'s built-in manifest lets its windows cover the
+/// screen when it asks (K125, k125-lock-1: `fullscreen`).
+fn manifest_fullscreen(name: &str) -> bool {
+    MANIFESTS.iter().find(|&&(program, _)| program == name).is_some_and(|&(_, text)| servicefile::fullscreen(text))
+}
+
 fn manifest(name: &str) -> Vec<(&'static str, &'static str)> {
     let Some(&(_, text)) = MANIFESTS.iter().find(|&&(program, _)| program == name) else { return Vec::new() };
     let Ok(mut names) = servicefile::manifest(text) else { return Vec::new() };
@@ -295,6 +302,8 @@ const HELP: &[(&str, &str)] = &[
     ("mem", "mem   the memory: in use, free, the kernel's\n"),
     ("ps", "ps   the processes\n"),
     ("> >> <", "COMMAND > FILE, >> FILE, < FILE   output into FILE, added to it; input from it\n  (with no input given, a program reads what is typed; Ctrl+D ends it)\n"),
+    ("2> 2>> 2>&1 >&2", "COMMAND 2> FILE, 2>> FILE   its errors into FILE, added to it\nCOMMAND > FILE 2>&1   its errors with its output; >&2: its output with its errors\n  (left to right: 2>&1 > FILE leaves the errors on the screen)\n"),
+    ("<< <<-", "COMMAND << END   the lines typed after it, up to END, as its input -\n  $NAME and $(...) in them expanded, unless the word is quoted ('END');\n  <<- END takes the tabs at their starts off\n"),
     ("|", "A | B   what A prints is what B reads\n"),
     ("; && ||", "A; B, A && B, A || B   one, then the other; B if A worked; B if it did not\n"),
     ("if while for case function", "if, while, for, case, NAME() { ...; }   the shell's language (sh)\n"),
@@ -303,7 +312,7 @@ const HELP: &[(&str, &str)] = &[
     ("& jobs fg bg kill wait", "COMMAND &   run in the background\njobs   list the jobs in the background (+ the current, - the previous)\nfg [JOB]   continue JOB (the current one) in the foreground\nbg [JOB]   continue the stopped JOB in the background\nkill JOB   end JOB, stopped or not\nwait   wait for them all - not the stopped ones (Ctrl+C: stop waiting)\n  JOB: N, %N, %%, %-, %NAME (its line starts so), %?TEXT (has TEXT)\nCtrl+Z stops the foreground job and gives the prompt back: fg or bg\n  continue it, kill ends it\n"),
     ("cd pwd", "cd [DIR], pwd   go to DIR (to the root); say where this is\n"),
     ("time", "time COMMAND   run COMMAND, and say how long it took\n"),
-    ("stty", "stty size   the terminal's rows and columns\nstty raw N   the next N keys, as a program in raw mode gets them\n"),
+    ("stty", "stty size   the terminal's rows and columns\nstty raw N   the next N keys, as a program in raw mode gets them\nstty tostop   a background job that writes here is stopped until fg\n  (stty -tostop: its output shows, as at first; stty: which)\n"),
     ("terminal", "terminal   another terminal, in a window, with a shell of its own\n"),
     ("exit", "exit   end this shell, in a terminal opened by `terminal`\n"),
     ("source", "source FILE   run FILE's lines as commands; stop at one that fails\n"),
@@ -320,7 +329,7 @@ const HELP: &[(&str, &str)] = &[
     ("with", "with files COMMAND   run COMMAND with the files too (readonly: to read)\nwith programs COMMAND   the files, and it may start programs (clang x.c -o x)\n"),
     ("fs", "fs stall SECONDS   a test: the file service goes silent\n"),
     ("disk", "disk, disk read N, disk write N TEXT   size; show sector N; set it\ndisk check   test the disk driver\ndisk stall SECONDS   a test: the disk driver goes silent\ndisk fail SECONDS [writes] [at N]   a test: every read and write of the disk, or every write, fails (from the Nth write)\ndisk crash N   a test: the disk driver dies in the middle of its Nth write\ndisk crash at S   a test: ... in the middle of the next write to sector S\n"),
-    ("display", "display layout NAME   the keyboard's layout: us, dvorak, colemak,\n  de, fr, uk, es, it, se, fi, pt, ch, ru, gr, ua\n  (Alt+Shift, pressed and let go alone, switches it to us and back)\ndisplay accel LEVEL   the mouse's acceleration: 0 (off) to 3\ndisplay contrast on|off, display zoom N   high contrast; a magnifier\ndisplay reader on|off   the screen reader (Ctrl+Alt+S): said aloud\ndisplay sticky on|off   sticky keys (Shift five times): a modifier held for the next key\ndisplay slowkeys on|off|MS   slow keys (right Shift 8 s): a key counts once held MS ms (300)\ndisplay bouncekeys on|off|MS   bounce keys: a key pressed again within MS ms (300) ignored\ndisplay mousekeys on|off   mouse keys (Shift+Alt+NumLock): the keypad moves the pointer,\n  5 clicks, + twice, / * - left, middle, right, 0 holds, . lets go\ndisplay stall SECONDS   a test: the display goes silent\ndisplay crash   a test: the display crashes, the windows come back\ndisplay crash terminal   a test: the terminal crashes, the screen stays\ndisplay crash wm   a test: the window manager crashes, the windows stay\n(F11 hangs the keyboard driver, F12 crashes it)\n"),
+    ("display", "display layout NAME   the keyboard's layout: us, dvorak, colemak,\n  de, fr, uk, es, it, se, fi, pt, ch, ru, gr, ua, bg, rs\n  (Alt+Shift, pressed and let go alone, switches it to us and back)\ndisplay accel LEVEL   the mouse's acceleration: 0 (off) to 3\ndisplay scale 1|2|3|auto [OUTPUT]   a monitor's scale (0, the first, unless named)\ndisplay contrast on|off, display zoom N   high contrast; a magnifier\ndisplay reader on|off   the screen reader (Ctrl+Alt+S): said aloud\ndisplay sticky on|off   sticky keys (Shift five times): a modifier held for the next key\ndisplay slowkeys on|off|MS   slow keys (right Shift 8 s): a key counts once held MS ms (300)\ndisplay bouncekeys on|off|MS   bounce keys: a key pressed again within MS ms (300) ignored\ndisplay mousekeys on|off   mouse keys (Shift+Alt+NumLock): the keypad moves the pointer,\n  5 clicks, + twice, / * - left, middle, right, 0 holds, . lets go\ndisplay mousekeys speed N   how fast it moves: 0 slowest to 4 fastest (2)\ndisplay stall SECONDS   a test: the display goes silent\ndisplay crash   a test: the display crashes, the windows come back\ndisplay crash terminal   a test: the terminal crashes, the screen stays\ndisplay crash wm   a test: the window manager crashes, the windows stay\n(F11 hangs the keyboard driver, F12 crashes it)\n"),
     ("services", "services [NAME]   the services the shell can ask for; ask for one\n"),
     ("poweroff reboot", "poweroff, reboot   stop the services, then switch the machine off or reset it\n"),
 ];
@@ -388,6 +397,12 @@ struct Shell {
     /// as one program would. None between lines, or if it could not be
     /// made (the programs then start in a group each, as init gives).
     job_group: Cell<Option<Handle>>,
+    /// `stty tostop` (K45's SIGTTOU, k45-k253-1): a job in the background
+    /// that writes to the terminal is stopped, `stopped (wants output)`,
+    /// until `fg`. Off at first, as on Unix: background output shows.
+    /// The shell keeps it, for it owns the jobs - every program it
+    /// starts, and every job's, is told (abi::job_terminal's word).
+    tostop: Cell<bool>,
     /// Whether the line being run has failed: a program that ended with
     /// a code other than 0 (or was killed), a command that is not
     /// there, a directory `cd` could not go to. Cleared as each line
@@ -402,6 +417,15 @@ struct Shell {
     /// `time`'s clocks when it began, one for each `time` running
     /// (`time time ls`): what `Keyboard::own_after` reads.
     timings: RefCell<Vec<(u64, Option<u64>)>>,
+    /// The file mode mask (`umask`, J122): what files the shell makes
+    /// for `>` do not get, and what the programs it starts begin with
+    /// (abi::descriptors::MASK; libc takes it). 022 at the start, as a
+    /// program told none.
+    umask: Cell<u32>,
+    /// The processor time of the programs the shell started and saw end
+    /// (J122, `times`' second line): each read as its handle is let go
+    /// (`let_go`), theirs only.
+    children_ns: Cell<u64>,
     /// How many copies of the language run here, inside one another
     /// (COPIES_MAX).
     copies: Cell<u32>,
@@ -471,13 +495,23 @@ fn read_whole(files: &Files, name: &str, most: u64) -> Option<String> {
 }
 
 /// One command of a pipeline, as this shell runs it: its words, and
-/// the file its input comes from and the one its output goes to, if it
-/// said so (`< FILE`; `> FILE`, or `>> FILE` - the true).
+/// where its standard input, output and error are, once its
+/// redirections are applied (`lineedit::redirect`, j82-shell-1).
 #[derive(Default)]
 struct Command {
     words: Vec<String>,
-    output: Option<(String, bool)>,
-    input: Option<String>,
+    /// `< FILE` or `<< END`, if it said: the first command's only.
+    input: Option<lineedit::redirect::Input>,
+    /// Where its output goes: `Place::Pipe` for every command but the
+    /// last, which may send it anywhere (`> FILE`, `>&2`).
+    output: Place,
+    /// Where its errors go: `2> FILE`, `2>&1`, or where they were going.
+    errors: Place,
+    /// The files its redirections name (as typed) and whether each is
+    /// added to: made, or emptied, before the line runs.
+    files: Vec<(String, bool)>,
+    /// Its redirections as typed, for `jobs` (`line_text`).
+    shown: String,
     /// A builtin, a function or a compound command (`{ ...; }`,
     /// `while ...`) in a pipeline: the language's copy of itself (J82).
     /// First in the pipeline it runs here, its output kept - as one of
@@ -498,10 +532,61 @@ struct Saved {
     previous: Redirection,
     /// The output file named, for a message if writing to it failed.
     output: Option<String>,
-    /// Whether the input, and the output, were the ones from before -
-    /// carried in, and so carried back out.
+    /// Whether the input, the output and the errors were the ones from
+    /// before - carried in, and so carried back out.
     input_carried: bool,
     output_carried: bool,
+    errors_carried: bool,
+}
+
+/// Where a command's standard output or error ends up (j82-shell-1):
+/// what `lineedit::redirect` resolved, made whole - the places the line
+/// was given put in for `Target::Output` and `Target::Errors`.
+#[derive(Clone, Default, PartialEq, Eq)]
+enum Place {
+    /// The user's screen.
+    #[default]
+    Screen,
+    /// The next command of the pipeline.
+    Pipe,
+    /// Added to this file: a whole path from the root.
+    File(String),
+    /// Kept in memory (`$(...)`, before a `|`): `Redirection::kept`.
+    Memory,
+}
+
+impl Place {
+    /// Where a line's output or errors go (None: the screen).
+    fn of(sink: &Option<Sink>) -> Place {
+        match sink {
+            None | Some(Sink::Screen) => Place::Screen,
+            Some(Sink::File(path)) => Place::File(path.clone()),
+            Some(Sink::Memory) => Place::Memory,
+        }
+    }
+
+    /// The same as a line's sink. A pipe is the next command's: kept in
+    /// memory when what writes it is the shell itself (`run_pipeline`).
+    fn sink(&self) -> Sink {
+        match self {
+            Place::Screen => Sink::Screen,
+            Place::File(path) => Sink::File(path.clone()),
+            Place::Pipe | Place::Memory => Sink::Memory,
+        }
+    }
+}
+
+/// A program's errors on their way to a file (`2> FILE`), or - inside
+/// `$(...)` - to the output kept there (`$( { a | b; } 2>&1 )`: a's
+/// errors, which do not go through b): the shell's end of the channel
+/// the program writes them to, as `Job::output` is for its output.
+struct Pumped {
+    channel: Handle,
+    /// The file (whole path), or None: where the line's output goes -
+    /// only for the foreground job, whose line is still being run.
+    sink: Option<String>,
+    /// The first thing that went wrong writing the file.
+    failed: Option<FileError>,
 }
 
 /// Programs the shell started and has not finished with: one program,
@@ -537,14 +622,60 @@ struct Job {
     feed: Option<Feed>,
     /// The first thing that went wrong writing `sink`.
     failed: Option<FileError>,
+    /// Its programs' errors that go to a file, or into the output kept
+    /// in memory (`2> FILE`, j82-shell-1): one for each such program.
+    errors: Vec<Pumped>,
+    /// Those whose file could not be written, kept to be told when the
+    /// job is over.
+    errors_failed: Vec<Pumped>,
+    /// Its group of processes, the shell's own copy (with KILL, k45-2):
+    /// where its word at the terminal is kept (K45's SIGTTOU) - one SET
+    /// for every program of it, and every program they start - and what
+    /// `fg` and `bg` continue all of them through. None if no group
+    /// could be made: then only its own programs are reached.
+    group: Option<JobGroup>,
+}
+
+/// A job's group handle, closed when the job is forgotten (k45-2): a
+/// job is taken apart field by field in several places, and this one
+/// must never be left behind open.
+struct JobGroup(Handle);
+
+impl Drop for JobGroup {
+    fn drop(&mut self) {
+        let _ = taaj::close(self.0);
+    }
+}
+
+/// The word a job's group is given (K45's SIGTTOU): behind unless it is
+/// in front, and whether `stty tostop` is on.
+fn place_word(background: bool, tostop: bool) -> u64 {
+    (if background { abi::job_terminal::BACKGROUND } else { 0 }) | (if tostop { abi::job_terminal::TOSTOP } else { 0 })
 }
 
 impl Job {
-    /// A job of `processes`, all running.
-    fn new(number: usize, text: String, names: Vec<String>, processes: Vec<Handle>, output: Option<Handle>, sink: Option<String>, feed: Option<Feed>) -> Job {
+    /// A job of `processes`, all running, in `group`.
+    #[allow(clippy::too_many_arguments)] // each one of its parts, given
+    fn new(
+        number: usize,
+        text: String,
+        names: Vec<String>,
+        processes: Vec<Handle>,
+        output: Option<Handle>,
+        sink: Option<String>,
+        feed: Option<Feed>,
+        errors: Vec<Pumped>,
+        group: Option<JobGroup>,
+    ) -> Job {
         let codes = alloc::vec![None; processes.len()];
         let stopped = alloc::vec![None; processes.len()];
-        Job { number, text, names, processes, codes, stopped, told_stopped: false, output, sink, feed, failed: None }
+        Job { number, text, names, processes, codes, stopped, told_stopped: false, output, sink, feed, failed: None, errors, errors_failed: Vec::new(), group }
+    }
+
+    /// The shell's ends of its channels - output, input, errors - let
+    /// go of: the job is given up.
+    fn channels(self) -> impl Iterator<Item = Handle> {
+        self.output.into_iter().chain(self.feed.map(|feed| feed.to)).chain(self.errors.into_iter().map(|pumped| pumped.channel))
     }
 
     /// Running, stopped or over: a pipeline is stopped only when every
@@ -582,9 +713,29 @@ impl Job {
 
     /// How its stop is said: "stopped (wants input)" when the shell
     /// stopped it for asking for the keyboard in the background
-    /// (SIGTTIN, K45) - bash's "Stopped (tty input)" - "stopped" else.
+    /// (SIGTTIN, K45) - bash's "Stopped (tty input)" - "stopped (wants
+    /// output)" when it wrote to the terminal from the background under
+    /// `stty tostop` (SIGTTOU, k45-k253-1: bash's "Stopped (tty
+    /// output)"), "stopped" else.
     fn stopped_as(&self) -> &'static str {
-        if self.stop_signal() == SIGTTIN { "stopped (wants input)" } else { "stopped" }
+        match self.stop_signal() {
+            SIGTTIN => "stopped (wants input)",
+            SIGTTOU => "stopped (wants output)",
+            _ => "stopped",
+        }
+    }
+
+    /// Tells it where it is now (K45's SIGTTOU, k45-k253-1): behind
+    /// unless it is the foreground job (0), and whether `stty tostop` is
+    /// on - the word the kernel's JOB_TERMINAL decides by when a program
+    /// writes to the terminal or changes its settings. On its group
+    /// (k45-2): every program of it, and every program they started, in
+    /// one call. Before a continue: `fg` tells it it is in front first,
+    /// so that the write it was stopped in goes on.
+    fn tell_place(&self, tostop: bool) {
+        if let Some(group) = &self.group {
+            let _ = taaj::job_terminal_set(group.0, place_word(self.number != 0, tostop));
+        }
     }
 
     /// The signal that stopped it: the first stopped program's.
@@ -595,11 +746,24 @@ impl Job {
     /// Continues every stopped program (SIGCONT). It is running from
     /// here on, as far as the shell is concerned: the kernel's own
     /// news of the continue, when it comes, says the same.
+    ///
+    /// Through its group when it has one (k45-2): a program one of its
+    /// programs started - `make`'s compiler, a script's `cat` - stopped
+    /// by SIGTTOU with the rest of the job (POSIX sends it to the whole
+    /// group), is continued too, as POSIX's shell continues the process
+    /// group; the shell holds no handle to it.
     fn resume(&mut self) {
+        let mut any = false;
         for (n, &process) in self.processes.iter().enumerate() {
             if self.codes[n].is_none() && self.stopped[n].take().is_some() {
-                let _ = taaj::signal_send(process, SIGCONT);
+                any = true;
+                if self.group.is_none() {
+                    let _ = taaj::signal_send(process, SIGCONT);
+                }
             }
+        }
+        if let Some(group) = self.group.as_ref().filter(|_| any) {
+            let _ = taaj::job_terminal_signal(group.0, SIGCONT);
         }
         self.told_stopped = false;
     }
@@ -612,7 +776,7 @@ impl Job {
     /// Whether there is nothing left to do for it: the programs have
     /// ended and their last output has been taken.
     fn over(&self) -> bool {
-        self.ended() && self.output.is_none() && self.feed.is_none()
+        self.ended() && self.output.is_none() && self.feed.is_none() && self.errors.is_empty()
     }
 
     /// How it ended, in a word or a few - the first program that did
@@ -679,6 +843,10 @@ enum Sink {
     /// Kept in memory (`Redirection::kept`), for the next command of a
     /// pipeline.
     Memory,
+    /// The user's screen, said (j82-shell-1): `>&2` inside a redirection
+    /// that sent the output elsewhere (`{ echo x >&2; } > f`). No sink
+    /// at all means the same, where nothing said otherwise.
+    Screen,
 }
 
 /// Where a program's input comes from, when the shell provides it.
@@ -696,6 +864,13 @@ enum Supply {
 #[derive(Default)]
 struct Redirection {
     output: Option<Sink>,
+    /// Where the errors go (j82-shell-1: `2> FILE`, `2>&1`): a builtin's
+    /// complaints, and every program's standard error. None: the screen.
+    errors: Option<Sink>,
+    /// The first thing that went wrong writing `errors`' file (a
+    /// builtin's; a program's is its job's): after it nothing more is
+    /// written there.
+    errors_failed: Option<FileError>,
     /// Taken by the first program the line starts.
     input: Option<Supply>,
     /// The first thing that went wrong writing the output. After it
@@ -821,7 +996,33 @@ impl Shell {
                 redirection.overflowed |= bytes.len() > room;
                 redirection.kept.extend_from_slice(&bytes[..bytes.len().min(room)]);
             }
-            None => self.tell(bytes),
+            None | Some(Sink::Screen) => self.tell(bytes),
+        }
+    }
+
+    /// A builtin's complaint - its standard error - where the line sent
+    /// the errors (j82-shell-1): the screen, a file (`2> FILE`), or with
+    /// the output (`2>&1`). The shell's own messages ("unknown command")
+    /// are not a command's errors, and stay `tell`'s.
+    fn write_errors(&self, bytes: &[u8]) {
+        let errors = self.redirection.borrow().errors.clone();
+        match errors {
+            None | Some(Sink::Screen) => self.tell(bytes),
+            // Only ever with the output in memory too (`redirected` and
+            // `commands` refuse it otherwise): the same place.
+            Some(Sink::Memory) => self.write(bytes),
+            Some(Sink::File(path)) => {
+                if self.redirection.borrow().errors_failed.is_some() {
+                    return;
+                }
+                let written = match &self.files {
+                    Some(files) => files.append(&path, bytes).map(|_| ()),
+                    None => Err(FileError::Unreachable(Error::PeerClosed)),
+                };
+                if let Err(error) = written {
+                    self.redirection.borrow_mut().errors_failed = Some(error);
+                }
+            }
         }
     }
 
@@ -851,57 +1052,89 @@ impl Shell {
         }
     }
 
-    /// Gets a command's output file and input file ready, before it
-    /// runs: the input from a file that is there, and the output file
-    /// made, or emptied. Why not, if either cannot be: then nothing is
-    /// to run, and nothing was changed.
+    /// Gets a command's input and output files ready, before it runs:
+    /// the input from a file that is there (or a here-document's text),
+    /// and each output file made, or emptied - in the order the
+    /// redirections name them (`files`: `> out 2> err`). Why not, if one
+    /// cannot be: then nothing is to run.
     ///
-    /// The output file is made, or emptied, here - before the command
+    /// The output files are made, or emptied, here - before the command
     /// starts, as in a Unix shell. So `ls > list` lists `list` itself,
     /// empty; and `cat < f > f` empties `f` before `cat` has read it.
     /// The input is looked at first, so that a line whose input is not
     /// there does not cost an output file its contents.
-    fn prepare(&self, input: Option<&String>, output: Option<&(String, bool)>) -> Result<(Option<Supply>, Option<Sink>), String> {
+    fn prepare(&self, input: Option<&Input>, files: &[(String, bool)]) -> Result<Option<Supply>, String> {
         let here = self.directory.borrow().clone();
         let mut supply = None;
-        if let Some(name) = input {
-            let path = path::resolve(&here, name);
-            let Some(files) = self.look.as_ref().or(self.files.as_ref()) else {
-                return Err(alloc::format!("{name}: no file service"));
-            };
-            match files.stat(&path) {
-                Ok((Kind::File | Kind::Symlink, _)) => {}
-                Ok((Kind::Directory, _)) => return Err(alloc::format!("{name}: is a directory")),
-                Err(error) => return Err(alloc::format!("{name}: {}", error.describe())),
+        match input {
+            Some(Input::File(name)) => {
+                let path = path::resolve(&here, name);
+                let Some(files) = self.look.as_ref().or(self.files.as_ref()) else {
+                    return Err(alloc::format!("{name}: no file service"));
+                };
+                match files.stat(&path) {
+                    Ok((Kind::File | Kind::Symlink, _)) => {}
+                    Ok((Kind::Directory, _)) => return Err(alloc::format!("{name}: is a directory")),
+                    Err(error) => return Err(alloc::format!("{name}: {}", error.describe())),
+                }
+                supply = Some(Supply::File(path));
             }
-            supply = Some(Supply::File(path));
+            // A here-document (j82-shell-1): its text, expanded already by
+            // the language, is sent down the program's input channel as
+            // an own command's output is before a `|` - no file in /tmp,
+            // so nothing to clean up and nothing another program can see.
+            Some(Input::Text(text)) => supply = Some(Supply::Memory(Vec::from(text.as_bytes()))),
+            None => {}
         }
-        let mut sink = None;
-        if let Some((name, append)) = output {
+        for (name, append) in files {
             let path = path::resolve(&here, name);
-            let Some(files) = &self.files else {
+            let Some(service) = &self.files else {
                 return Err(alloc::format!("{name}: no file service"));
             };
             // Adding nothing makes the file if it is not there, and
-            // leaves it alone if it is.
-            let made = if *append { files.append(&path, &[]) } else { files.write(&path, &[]) };
+            // leaves it alone if it is. One made here gets 0666 less the
+            // umask (J122) - set only if that is not the service's 0644,
+            // and only if it was not there: asked first then.
+            let mode = 0o666 & !self.umask.get() & 0o777;
+            let new = mode != 0o644 && service.stat(&path).is_err();
+            let made = if *append { service.append(&path, &[]) } else { service.write(&path, &[]) };
             if let Err(error) = made {
                 return Err(alloc::format!("{name}: {}", error.describe()));
             }
-            sink = Some(Sink::File(path));
+            if new {
+                let _ = service.set_mode(&path, mode);
+            }
         }
-        Ok((supply, sink))
+        Ok(supply)
     }
 
-    /// Changes where output goes and input comes from, for a command
-    /// (`prepare`), until `restore`. What it does not change is carried
-    /// in from before: `{ ls; echo x < f; } > list` puts both in list.
-    /// An input carried in is still taken by the first program that
-    /// reads it; one not taken goes back out.
-    fn redirected(&self, input: Option<&String>, output: Option<&(String, bool)>) -> Result<Saved, String> {
-        let (supply, sink) = self.prepare(input, output)?;
+    /// Changes where output and errors go and input comes from, for a
+    /// command (`prepare`), until `restore`: `output` and `errors` are
+    /// None where they stay as they were. What it does not change is
+    /// carried in from before: `{ ls; echo x < f; } > list` puts both in
+    /// list. An input carried in is still taken by the first program
+    /// that reads it; one not taken goes back out.
+    fn redirected(&self, input: Option<&Input>, output: Option<Sink>, errors: Option<Sink>, files: &[(String, bool)]) -> Result<Saved, String> {
+        // Errors kept in memory go into the output's `kept` - which is
+        // this level's only if the output is kept too. `x=$(ls 2>&1 >
+        // f)` would have kept them where nothing reads them: refused.
+        {
+            let redirection = self.redirection.borrow();
+            let output_now = output.as_ref().or(redirection.output.as_ref());
+            let errors_now = errors.as_ref().or(redirection.errors.as_ref());
+            if matches!(errors_now, Some(Sink::Memory)) && !matches!(output_now, Some(Sink::Memory)) {
+                return Err(String::from(MEMORY_ERRORS));
+            }
+        }
+        let supply = self.prepare(input, files)?;
         let mut previous = self.redirection.take();
-        let (input_carried, output_carried) = (supply.is_none(), sink.is_none());
+        let (input_carried, output_carried, errors_carried) = (supply.is_none(), output.is_none(), errors.is_none());
+        // The output file by the name it was given, for a message if
+        // writing it fails (as before j82-shell-1): `>&2` names none.
+        let named = match &output {
+            Some(Sink::File(path)) => Some(self.named(path, files)),
+            _ => None,
+        };
         let mut next = Redirection {
             input: supply.or_else(|| previous.input.take()),
             background: previous.background,
@@ -916,16 +1149,32 @@ impl Shell {
             next.overflowed = core::mem::take(&mut previous.overflowed);
             next.failed = previous.failed.take();
         } else {
-            next.output = sink;
+            next.output = output;
+        }
+        if errors_carried {
+            next.errors = previous.errors.clone();
+            next.errors_failed = previous.errors_failed.take();
+        } else {
+            next.errors = errors;
         }
         *self.redirection.borrow_mut() = next;
-        Ok(Saved { previous, output: output.map(|(name, _)| name.clone()), input_carried, output_carried })
+        Ok(Saved { previous, output: named, input_carried, output_carried, errors_carried })
+    }
+
+    /// The name `path` was given in `files` (`2> err`: "err"), or the
+    /// whole path if none of them is it (`>&2`, carried from before).
+    fn named(&self, path: &str, files: &[(String, bool)]) -> String {
+        let here = self.directory.borrow().clone();
+        match files.iter().rev().find(|(name, _)| path::resolve(&here, name) == path) {
+            Some((name, _)) => name.clone(),
+            None => alloc::format!("{}", path::display(path)),
+        }
     }
 
     /// Puts back what `redirected` changed. False - said - if writing
-    /// the output file it opened failed on the way.
+    /// the output file, or the errors' file, it opened failed on the way.
     fn restore(&self, saved: Saved) -> bool {
-        let Saved { mut previous, output, input_carried, output_carried } = saved;
+        let Saved { mut previous, output, input_carried, output_carried, errors_carried } = saved;
         let done = self.redirection.take();
         if input_carried {
             previous.input = done.input;
@@ -937,6 +1186,12 @@ impl Shell {
             previous.failed = done.failed;
         } else if let (Some(name), Some(error)) = (output, done.failed) {
             tell!(self, "{name}: {}\n", error.describe());
+            written = false;
+        }
+        if errors_carried {
+            previous.errors_failed = done.errors_failed;
+        } else if let (Some(Sink::File(path)), Some(error)) = (&done.errors, done.errors_failed) {
+            tell!(self, "{}: {}\n", path::display(path), error.describe());
             written = false;
         }
         *self.redirection.borrow_mut() = previous;
@@ -1154,10 +1409,11 @@ impl Shell {
 
     /// What Tab could put in place of `word` (J83). A command's name -
     /// the first word, with no '/' in it: the shell's own commands, the
-    /// language's builtins, and the files in the root and in /bin (where
-    /// a bare name is looked for). Anything else: the names in the
-    /// directory the word names, a directory's with '/' after it. Names
-    /// starting with '.' only when the word does.
+    /// language's builtins, and the files in the root, /bin and
+    /// /system/bin (where a bare name is looked for, J99). Anything
+    /// else: the names in the directory the word names, a directory's
+    /// with '/' after it. Names starting with '.' only when the word
+    /// does.
     fn completions(&self, word: &str, command: bool) -> Vec<String> {
         let mut words: Vec<String> = Vec::new();
         let Some(files) = self.look.as_ref().or(self.files.as_ref()) else { return words };
@@ -1276,9 +1532,13 @@ impl Shell {
             // command, and then becomes the input of what follows.
             // And it is waited for, whatever the line ends in: the &
             // is put aside until the programs after it are started.
-            let (output, background) = {
+            // Its errors where its redirections said (j82-shell-1): `2>&1`
+            // into the pipe - kept in memory with its output - or a file,
+            // or where the line's were going.
+            let (output, errors, errors_failed, background) = {
                 let mut redirection = self.redirection.borrow_mut();
-                (redirection.output.replace(Sink::Memory), core::mem::take(&mut redirection.background))
+                let errors = redirection.errors.replace(commands[0].errors.sink());
+                (redirection.output.replace(Sink::Memory), errors, redirection.errors_failed.take(), core::mem::take(&mut redirection.background))
             };
             match &commands[0].here {
                 Some(copy) => {
@@ -1295,6 +1555,13 @@ impl Shell {
             let mut redirection = self.redirection.borrow_mut();
             redirection.output = output;
             redirection.background = background;
+            redirection.errors = errors;
+            let failed = core::mem::replace(&mut redirection.errors_failed, errors_failed);
+            if let (Place::File(path), Some(error)) = (&commands[0].errors, failed) {
+                drop(redirection);
+                tell!(self, "{}: {}\n", path::display(path), error.describe());
+                redirection = self.redirection.borrow_mut();
+            }
             let kept = core::mem::take(&mut redirection.kept);
             redirection.input = Some(Supply::Memory(kept));
             if core::mem::take(&mut redirection.overflowed) {
@@ -1307,6 +1574,7 @@ impl Shell {
         // Start them, first to last. `carried` is the receiving end of
         // the channel the previous program writes to: this one's input.
         let mut started: Vec<Handle> = Vec::new();
+        let mut pumped: Vec<Pumped> = Vec::new();
         let mut carried: Option<Handle> = None;
         let mut ours: (Option<Handle>, Option<Feed>) = (None, None);
         let mut images = images.into_iter();
@@ -1339,15 +1607,30 @@ impl Shell {
                     theirs
                 })
             };
-            let process = match (stdin, stdout) {
-                (Ok(stdin), Ok(stdout)) => self.start_with_environment(name, arguments, image, Grant::Usual, stdout, Stdin { channel: stdin, keyboard }, &command.environment),
-                (stdin, stdout) => {
-                    tell!(self, "run: {name}: no channel for its output or input\n");
+            // Its errors (j82-shell-1): the screen, its output's channel
+            // (`2>&1`: the next program's input, or the line's output), or
+            // a channel of their own to a file.
+            let errors = match &stdout {
+                Ok(stdout) => self.errors_end(&command.errors, &command.output, stdout),
+                Err(error) => Err(*error),
+            };
+            let process = match (stdin, stdout, errors) {
+                (Ok(stdin), Ok(stdout), Ok((stderr, theirs))) => {
+                    let process = self.start_with_environment(name, arguments, image, Grant::Usual, stdout, Stdin { channel: stdin, keyboard }, stderr, &command.environment);
+                    match process {
+                        Some(_) => pumped.extend(theirs),
+                        None => close_all(theirs.map(|pumped| pumped.channel)),
+                    }
+                    process
+                }
+                (stdin, stdout, errors) => {
+                    tell!(self, "run: {name}: no channel for its output, input or errors\n");
                     let stdout = stdout.ok().and_then(|output| match output {
                         Output::Channel(handle) => Some(handle),
                         Output::Screen => None,
                     });
-                    close_all(stdin.ok().flatten().into_iter().chain(stdout).chain(image));
+                    let errors = errors.ok().into_iter().flat_map(|(stderr, theirs)| [stderr, theirs.map(|pumped| pumped.channel)]).flatten();
+                    close_all(stdin.ok().flatten().into_iter().chain(stdout).chain(image).chain(errors));
                     None
                 }
             };
@@ -1371,10 +1654,10 @@ impl Shell {
         let (output, feed) = ours;
         if !failed && self.redirection.borrow().background {
             let names = programs.iter().map(|command| String::from(name(command))).collect();
-            return self.background(names, started, output, feed);
+            return self.background(names, started, output, feed, pumped);
         }
         let names = programs.iter().map(|command| String::from(name(command))).collect();
-        let codes = match self.wait_for(names, &started, output, feed) {
+        let codes = match self.wait_for(names, &started, output, feed, pumped) {
             // Stopped (Ctrl+Z): a job now, which keeps the handles.
             Ok(Waited::Stopped(signal)) => return self.stopped_status(signal),
             Ok(Waited::Ended(codes)) => Ok(codes),
@@ -1388,7 +1671,7 @@ impl Shell {
                 last = status_of(code);
                 self.record_status(last);
             }
-            let _ = taaj::close(process);
+            self.let_go(process);
         }
         // A pipeline's status is its last command's, as POSIX says:
         // `false | true` is 0. `report` above set it from any that
@@ -1441,7 +1724,9 @@ impl Shell {
                     Ok(count @ 1..=RAW_KEYS_MAX) => self.raw_keys(count),
                     _ => say!(self, "usage: stty raw N (1 to {RAW_KEYS_MAX} keys)\n"),
                 },
-                _ => self.write(b"usage: stty size, stty raw N\n"),
+                [word] if word == "tostop" || word == "-tostop" => self.set_tostop(word == "tostop"),
+                [] => say!(self, "{}\n", if self.tostop.get() { "tostop" } else { "-tostop" }),
+                _ => self.write(b"usage: stty size, stty raw N, stty tostop, stty -tostop\n"),
             },
             "mem" => self.mem(),
             "ps" => self.ps(),
@@ -1563,6 +1848,26 @@ impl Shell {
                         (None, _) => say!(self, "usage: display accel LEVEL (0, off, to {})\n", abi::display::ACCEL_MAX),
                     }
                 }
+                // A monitor's scale (K232, desktop-k232-1): chosen by
+                // hand, 1 to 3, or automatic again - output 0 (the first)
+                // unless another is named.
+                _ if rest.starts_with("scale") => {
+                    let mut words = rest["scale".len()..].split_whitespace();
+                    let scale = match words.next() {
+                        Some("auto") => Some(0),
+                        Some(n) => n.parse::<u8>().ok().filter(|n| (1..=3).contains(n)),
+                        None => None,
+                    };
+                    let output = words.next().map_or(Some(0), |n| n.parse::<u8>().ok().filter(|n| *n < 4));
+                    match (scale, output, words.next(), self.screen) {
+                        (Some(scale), Some(output), None, Some(screen)) => {
+                            let _ = taaj::send(screen, &[abi::display::SCALE, output, scale], &[]);
+                            say!(self, "display: output {output} at scale {}\n", if scale == 0 { "auto" } else { ["", "1", "2", "3"][usize::from(scale)] });
+                        }
+                        (Some(_), Some(_), None, None) => self.write(b"no display\n"),
+                        _ => self.write(b"usage: display scale 1|2|3|auto [OUTPUT 0-3]\n"),
+                    }
+                }
                 // High contrast and the magnifier (K127).
                 _ if rest.starts_with("contrast") => match (rest["contrast".len()..].trim(), self.screen) {
                     (on @ ("on" | "off"), Some(screen)) => {
@@ -1582,6 +1887,17 @@ impl Shell {
                     }
                     (_, None) => self.write(b"no display\n"),
                     _ => self.write(b"usage: display theme light|dark\n"),
+                },
+                // Subpixel text (K231, m8-small-1): grey, or for an
+                // LCD's RGB or BGR stripes - every window's text, and
+                // kept by settingsd (`desktop.text`).
+                _ if rest.starts_with("text") => match (gui::subpixel::read(&rest["text".len()..]), self.screen) {
+                    (Ok(way), Some(screen)) => {
+                        let _ = taaj::send(screen, &[abi::display::SUBPIXEL, way.byte()], &[]);
+                        say!(self, "display: text {}\n", way.value());
+                    }
+                    (_, None) => self.write(b"no display\n"),
+                    _ => self.write(b"usage: display text grey|rgb|bgr\n"),
                 },
                 // The screen reader (K127): Ctrl+Alt+S does the same.
                 _ if rest.starts_with("reader") => match (rest["reader".len()..].trim(), self.screen) {
@@ -1654,8 +1970,17 @@ impl Shell {
                         let _ = taaj::send(screen, &[abi::display::MOUSE_KEYS, u8::from(on == "on")], &[]);
                         say!(self, "display: mouse keys {on}\n");
                     }
+                    // Its speed (m8-small-1): a level, 0 slowest to 4
+                    // fastest, 2 X's acceleration (the default).
+                    (speed, Some(screen)) if speed.starts_with("speed") => match speed["speed".len()..].trim().parse::<u8>().ok().filter(|&level| level <= input::access_kept::SPEED_MAX) {
+                        Some(level) => {
+                            let _ = taaj::send(screen, &[abi::display::MOUSE_KEYS_SPEED, level], &[]);
+                            say!(self, "display: mouse keys speed {}\n", input::access_kept::SPEED_WORDS[usize::from(level)]);
+                        }
+                        None => self.write(b"usage: display mousekeys speed N (0 slowest to 4 fastest, 2 normal)\n"),
+                    },
                     (_, None) => self.write(b"no display\n"),
-                    _ => self.write(b"usage: display mousekeys on|off\n"),
+                    _ => self.write(b"usage: display mousekeys on|off|speed N\n"),
                 },
                 _ if rest.starts_with("zoom") => match (rest["zoom".len()..].trim().parse::<u8>().ok().filter(|zoom| (1..=3).contains(zoom)), self.screen) {
                     (Some(zoom), Some(screen)) => {
@@ -1727,13 +2052,22 @@ impl Shell {
                     }
                     None => self.write(b"no display\n"),
                 },
-                _ => self.write(b"usage: display stall SECONDS (1 to 30), display bench, display bench compose, display keys COUNT, display layout NAME, display theme light|dark, display crash, display crash terminal, display crash wm\n"),
+                _ => self.write(b"usage: display stall SECONDS (1 to 30), display bench, display bench compose, display keys COUNT, display layout NAME, display theme light|dark, display text grey|rgb|bgr, display crash, display crash terminal, display crash wm\n"),
             },
             "disk" => self.disk(rest),
             "poweroff" | "reboot" => self.power(command == "poweroff"),
             "services" => match arguments {
                 [] => match self.services.list() {
-                    Ok(names) => say!(self, "{}\n", names.join(" ")),
+                    // Written whole, not through say!'s 512 bytes: the
+                    // shell's namespace passed 512 bytes in stack-night-1
+                    // (518: jit and bluetooth.audio), and say! cut the
+                    // list and its newline off (boot64-test's
+                    // EXPECT_NAMES).
+                    Ok(names) => {
+                        let mut line = names.join(" ");
+                        line.push('\n');
+                        self.write(line.as_bytes());
+                    }
                     Err(error) => say!(self, "services: {}\n", error.describe()),
                 },
                 // Asks, as a program would - and gives back at once
@@ -1865,6 +2199,20 @@ impl Shell {
                 None
             }
         }
+    }
+
+    /// `stty tostop` and `stty -tostop` (K45's SIGTTOU, k45-k253-1):
+    /// on, a background job that writes to the terminal is stopped -
+    /// told `[N]+ stopped (wants output)` - until `fg` brings it in
+    /// front, where its write goes on. Every job is told at once (its
+    /// programs' words), and every program started from here on at its
+    /// start.
+    fn set_tostop(&self, on: bool) {
+        self.tostop.set(on);
+        for job in self.jobs.borrow().iter() {
+            job.tell_place(on);
+        }
+        println!("[shell] stty: tostop {} (K45)", if on { "on" } else { "off" });
     }
 
     /// `stty raw N`: the terminal asked for every key as it comes, with
@@ -2121,7 +2469,10 @@ impl Shell {
 
     fn mem(&self) {
         let Some(info) = self.system_info() else { return };
-        let mib = |frames: u64| frames * 4096 / (1024 * 1024);
+        // A frame is a page, whatever its size on this CPU (K161: 16 or
+        // 64 KiB on some AArch64 kernels, K205).
+        let page = taaj::page_size();
+        let mib = |frames: u64| frames * page / (1024 * 1024);
         let used = info.frames_total - info.frames_free;
         say!(
             self,
@@ -2517,8 +2868,14 @@ impl Shell {
         let alone = taaj::monotonic_ns().saturating_sub(started);
 
         // 3-7. Requests the driver must refuse without touching memory.
-        let small = memory(4096, READ | WRITE).ok_or("no memory")?;
-        check(refused(disk.raw(&request(READ_MANY, 0, 16), Some(small)), BAD_REQUEST), "a memory object too small was accepted")?;
+        // One page, and one sector more than it holds (K161): a memory
+        // object is made in whole pages, so with 16 or 64 KiB pages
+        // (K205) the 4 KiB asked for before held the 16 sectors asked,
+        // and the driver was right to take it.
+        let page = taaj::page_size();
+        let small = memory(page, READ | WRITE).ok_or("no memory")?;
+        let past_it = (page / SECTOR as u64 + 1).min(u64::from(SECTORS_MAX)) as u32;
+        check(refused(disk.raw(&request(READ_MANY, 0, past_it), Some(small)), BAD_REQUEST), "a memory object too small was accepted")?;
         let (ours, theirs) = taaj::channel_create().map_err(|_| "no channel")?;
         check(refused(disk.raw(&request(READ_MANY, 0, 8), Some(theirs)), BAD_REQUEST), "a channel was accepted as memory")?;
         let _ = taaj::close(ours);
@@ -2609,9 +2966,13 @@ impl Shell {
     /// The size is the file's, asked again: had the file changed since it
     /// was read, the size or the hash no longer matches the list, and the
     /// program is not signed - the check fails closed.
-    fn signed_manifest(&self, name: &str, image: Handle) -> Vec<(&'static str, &'static str)> {
+    ///
+    /// And whether its windows may cover the screen (k125-lock-1): only
+    /// as the system's own manifest, signed or with nothing checked,
+    /// says - never a developer's list (K106), which names names only.
+    fn signed_manifest(&self, name: &str, image: Handle) -> (Vec<(&'static str, &'static str)>, bool) {
         let path = self.program_path(name);
-        let Some(files) = self.look.as_ref().or(self.files.as_ref()) else { return Vec::new() };
+        let Some(files) = self.look.as_ref().or(self.files.as_ref()) else { return (Vec::new(), false) };
         // Loaded again whenever anything it reads changed - /bin/signed,
         // the policy, a trusted key added or removed - or when that
         // cannot be told (no fingerprint): never an old answer kept.
@@ -2620,8 +2981,28 @@ impl Shell {
         if print.is_none() || cached.as_ref().is_none_or(|(was, _)| Some(*was) != print) {
             *cached = Some((print.unwrap_or(0), taaj::signed::Trust::load(files, "")));
         }
-        let Some((_, trust)) = cached.as_ref() else { return Vec::new() };
+        let Some((_, trust)) = cached.as_ref() else { return (Vec::new(), false) };
         let size = files.size(&path).unwrap_or(0);
+        // A package's program (J99, j99-system-1): in /system, given
+        // what its package's manifest grants if its bytes are the ones
+        // its package signed - asked first, and whatever the keys: never
+        // `manifest(name)`, the system's own program of that name's.
+        match taaj::signed::package(files, &path, image, size) {
+            taaj::signed::Packaged::NotPackage => {}
+            taaj::signed::Packaged::Signed(uses) => {
+                println!("[shell] {name}: /{path}, signed by its package");
+                // Never full screen by its manifest (k125-lock-1 met
+                // j99-system-1 in stack-night-1): a package is not the
+                // system, as a developer's list is not - the user's
+                // Super+F still makes its window cover the screen.
+                return (uses, false);
+            }
+            taaj::signed::Packaged::Unsigned(why) => {
+                println!("[shell] {name} is not signed ({why}): started with no names from its manifest");
+                tell!(self, "{name}: not signed ({why}): started with no names\n");
+                return (Vec::new(), false);
+            }
+        }
         // A program a user built (K106's rest, k106-dev-1): in a home's
         // bin, signed by that user's own list, and given its names only
         // in that user's session - whose it is, the file service's view
@@ -2636,41 +3017,86 @@ impl Shell {
                 // pages count against it (swap-default-1).
                 taaj::signed::Developer::Signed(mut uses) => {
                     with_swap(&mut uses);
-                    return uses;
+                    return (uses, false);
                 }
                 taaj::signed::Developer::Unsigned(why) => {
                     println!("[shell] {name} is not signed ({why}): started with no names from its manifest");
                     tell!(self, "{name}: not signed ({why}): started with no names\n");
-                    return Vec::new();
+                    return (Vec::new(), false);
                 }
             }
         }
         match trust.check(&path, image, size) {
-            taaj::signed::Answer::Signed | taaj::signed::Answer::NotChecked => manifest(name),
+            taaj::signed::Answer::Signed | taaj::signed::Answer::NotChecked => (manifest(name), manifest_fullscreen(name)),
             taaj::signed::Answer::Unsigned(why) => {
                 println!("[shell] {name} is not signed ({why}): started with no names from its manifest");
                 tell!(self, "{name}: not signed ({why}): started with no names\n");
-                Vec::new()
+                (Vec::new(), false)
             }
         }
+    }
+
+    /// Whether this shell makes programs their own doors to the display
+    /// (k125-lock-1): init's, which has the display's session door and
+    /// may GIVE - the log-in's names. Another shell (an administrator's
+    /// session, a terminal's own) has neither: its programs share its
+    /// `windows`.
+    fn program_door_maker(&self) -> bool {
+        self.services.list().is_ok_and(|names| names.iter().any(|name| name == "windows.sessions") && names.iter().any(|name| name == "windows"))
+    }
+
+    /// A program's own door to the display (k125-lock-1): a channel whose
+    /// receiving end goes to the display with PROGRAM (its permission to
+    /// cover the screen, `fullscreen`), on the session door only init's
+    /// shell holds; the sending end, send-only, is the program's
+    /// `windows`. None if the display could not be told.
+    fn program_door(&self, fullscreen: bool) -> Option<Handle> {
+        let sessions = self.services.lookup("windows.sessions").ok()?;
+        let Ok((theirs, ours)) = taaj::channel_create() else {
+            let _ = taaj::close(sessions);
+            return None;
+        };
+        let permits = if fullscreen { gui::protocol::PERMIT_FULLSCREEN } else { 0 };
+        let told = taaj::send(sessions, &[gui::protocol::PROGRAM, permits], &[theirs]);
+        let _ = taaj::close(sessions);
+        if told.is_err() {
+            close_all([theirs, ours]);
+            println!("[shell] the display was not told of a program's door: the shared windows channel");
+            return None;
+        }
+        // Only to send on: the program never reads another's OPEN.
+        let door = taaj::duplicate(ours, taaj::rights::SEND | taaj::rights::DUPLICATE | taaj::rights::TRANSFER).ok();
+        let _ = taaj::close(ours);
+        door
     }
 
     /// The file a program's name means, as a path from the root without
     /// the '/' in front ("" is the root): a name with a '/' in it is a
     /// path from here; a bare name is a file in the root, or else one in
     /// /bin - the two places libc's exec looks without a PATH (see
-    /// `program_image`). If neither has it, the root's name, for the
-    /// message.
+    /// `program_image`) - or else one in /system/bin, a package's (J99,
+    /// j99-system-1). In that order (`complete::command_file`): the
+    /// system's programs before a package's, so a package can add a
+    /// command but never take one the system has. If none has it, the
+    /// root's name, for the message.
     fn program_path(&self, name: &str) -> String {
+        use lineedit::complete::{command_file, Found};
         if name.contains('/') {
             return path::resolve(&self.directory.borrow(), name);
         }
-        let in_bin = alloc::format!("bin/{name}");
-        let files = self.look.as_ref().or(self.files.as_ref());
-        match files {
-            Some(files) if files.size(name).is_err() && matches!(files.stat(&in_bin), Ok((Kind::File, _))) => in_bin,
-            _ => String::from(name),
-        }
+        let Some(files) = self.look.as_ref().or(self.files.as_ref()) else { return String::from(name) };
+        command_file(name, |path| {
+            // The root's: anything there of that name (its size asked,
+            // as before); elsewhere only a file.
+            if !path.contains('/') {
+                return if files.size(path).is_ok() { Found::Other } else { Found::Nothing };
+            }
+            match files.stat(path) {
+                Ok((Kind::File, _)) => Found::File,
+                Ok(_) => Found::Other,
+                Err(_) => Found::Nothing,
+            }
+        })
     }
 
     /// A copy of one of the shell's own handles, to give to a program:
@@ -2684,7 +3110,9 @@ impl Shell {
     /// The program's end of a channel for its output, and ours - if
     /// the line sent the output anywhere but the screen.
     fn output_end(&self) -> Result<(Output, Option<Handle>), Error> {
-        if self.redirection.borrow().output.is_none() {
+        // The screen said (`>&2`, j82-shell-1) is the screen too: given
+        // as it, with no channel through the shell.
+        if matches!(self.redirection.borrow().output, None | Some(Sink::Screen)) {
             return Ok((Output::Screen, None));
         }
         let (ours, theirs) = taaj::channel_create()?;
@@ -2710,6 +3138,31 @@ impl Shell {
         let feed =
             Feed { to: ours, from, offset: 0, message: [0; abi::MESSAGE_MAX as usize], length: 0, last: false, wanted: false };
         Ok((Some(theirs), Some(feed)))
+    }
+
+    /// A program's standard error (j82-shell-1), where `errors` says,
+    /// with its output going to `output` through `stdout`: None for the
+    /// usual (the screen); a copy of its output's channel when both go
+    /// to one place (`2>&1`, `> f 2>&1`) - one channel keeps their
+    /// order; else a channel of its own, whose other end its job reads
+    /// and adds to the file (`Pumped`).
+    fn errors_end(&self, errors: &Place, output: &Place, stdout: &Output) -> Result<(Option<Handle>, Option<Pumped>), Error> {
+        if errors == output {
+            return match stdout {
+                Output::Channel(channel) => Self::delegate(Some(*channel)).map(|copy| (Some(copy), None)).ok_or(Error::InvalidArgument),
+                Output::Screen => Ok((None, None)),
+            };
+        }
+        let sink = match errors {
+            // A pipe is only ever the output's, and so equal to it.
+            Place::Screen | Place::Pipe => return Ok((None, None)),
+            Place::File(path) => Some(path.clone()),
+            // Into the line's output, kept in memory (`commands` and
+            // `redirected` make sure it is).
+            Place::Memory => None,
+        };
+        let (ours, theirs) = taaj::channel_create()?;
+        Ok((Some(theirs), Some(Pumped { channel: ours, sink, failed: None })))
     }
 
     /// Asks init to start `name`, then waits for it - a foreground job.
@@ -2751,20 +3204,38 @@ impl Shell {
             }
         };
         let keyboard = matches!(&feed, Some(Feed { from: Supply::Keyboard, .. }));
-        let Some(process) = self.start_with_environment(name, arguments, image, grant, stdout, Stdin { channel: stdin, keyboard }, environment) else {
-            self.failed.set(true);
-            return close_all(output.into_iter().chain(feed.map(|feed| feed.to)));
+        // Its standard error: where the line sends the errors (j82-shell-1).
+        let (output_place, errors_place) = {
+            let redirection = self.redirection.borrow();
+            (Place::of(&redirection.output), Place::of(&redirection.errors))
         };
+        let (stderr, pumped) = match self.errors_end(&errors_place, &output_place, &stdout) {
+            Ok(ends) => ends,
+            Err(_) => {
+                tell!(self, "run: {name}: no channel for its errors\n");
+                self.failed.set(true);
+                let stdout = match stdout {
+                    Output::Channel(theirs) => Some(theirs),
+                    Output::Screen => None,
+                };
+                return close_all(output.into_iter().chain(feed.map(|feed| feed.to)).chain(stdout).chain(stdin).chain(image));
+            }
+        };
+        let Some(process) = self.start_with_environment(name, arguments, image, grant, stdout, Stdin { channel: stdin, keyboard }, stderr, environment) else {
+            self.failed.set(true);
+            return close_all(output.into_iter().chain(feed.map(|feed| feed.to)).chain(pumped.map(|pumped| pumped.channel)));
+        };
+        let pumped: Vec<Pumped> = pumped.into_iter().collect();
         if self.redirection.borrow().background {
-            return self.background(alloc::vec![String::from(name)], alloc::vec![process], output, feed);
+            return self.background(alloc::vec![String::from(name)], alloc::vec![process], output, feed, pumped);
         }
-        let code = match self.wait_for(alloc::vec![String::from(name)], &[process], output, feed) {
+        let code = match self.wait_for(alloc::vec![String::from(name)], &[process], output, feed, pumped) {
             Ok(Waited::Stopped(signal)) => return self.stopped_status(signal),
             Ok(Waited::Ended(codes)) => Ok(codes[0]),
             Err(error) => Err(error),
         };
         self.report(name, code, explicit);
-        let _ = taaj::close(process);
+        self.let_go(process);
     }
 
     /// Says how a program ended, if that needs saying. It is the
@@ -2794,6 +3265,22 @@ impl Shell {
     }
 
     /// The names this shell has, if it is a user's session; None if not.
+    /// The names a shell of an extra terminal - and an administrator's
+    /// session (K279, k279-chooser-1: there with its own door as
+    /// `windows`) - is given: every name this shell has but its keys and
+    /// its screen, whose own come as its standard input and output
+    /// (K?-more-terminals).
+    fn shell_names(&self) -> Vec<String> {
+        let mut listed = self.services.list().unwrap_or_default();
+        // Nor files.unlock (K109): the log-in's alone - an administrator's
+        // session keeps users' slots (files.slots), but never unlocks.
+        // Nor windows.sessions (K279, k279-door-1): the display's session
+        // door is the log-in's alone too - registering sessions is not an
+        // administrator's program's business.
+        listed.retain(|name| name != "keys" && name != "display" && name != "files.unlock" && name != "windows.sessions");
+        listed
+    }
+
     fn session_has(&self) -> core::cell::Ref<'_, Option<Vec<String>>> {
         if self.session.borrow().is_none() {
             let names = self.services.list().unwrap_or_default();
@@ -2816,13 +3303,16 @@ impl Shell {
     /// happens: if the program cannot be started, this says why and
     /// closes them.
     fn start(&self, name: &str, arguments: &[String], image: Option<Handle>, grant: Grant, stdout: Output, stdin: Stdin) -> Option<Handle> {
-        self.start_with_environment(name, arguments, image, grant, stdout, stdin, &[])
+        self.start_with_environment(name, arguments, image, grant, stdout, stdin, None, &[])
     }
 
     /// `start`, the program given `environment` too - `NAME=value` words
     /// (shell-env-1): a command's exported and own variables. None is
     /// no environment, as `start` gives (a terminal, a pane's shell).
-    #[allow(clippy::too_many_arguments)] // `start`'s, and the one more it is for
+    /// And `errors`: its standard error, if a redirection gave it one
+    /// (j82-shell-1: `2> FILE`, `2>&1`) - None for the usual, below.
+    /// Given away here too, as the channel ends are.
+    #[allow(clippy::too_many_arguments)] // `start`'s, and the two more it is for
     fn start_with_environment(
         &self,
         name: &str,
@@ -2831,10 +3321,15 @@ impl Shell {
         grant: Grant,
         stdout: Output,
         stdin: Stdin,
+        errors: Option<Handle>,
         environment: &[String],
     ) -> Option<Handle> {
         let Stdin { channel: stdin, keyboard } = stdin;
         let on_screen = matches!(stdout, Output::Screen);
+        // Standard error given by a redirection is never the screen (that
+        // is given as None): a file's or a pipe's, which the program must
+        // write as a stream - waited for, never dropped (j82-shell-1).
+        let errors_elsewhere = errors.is_some();
         // Standard error is this shell's screen - except for a program
         // that gets a screen of its own: a pane's or another terminal's
         // shell writes its complaints to its own screen, and a terminal
@@ -2842,6 +3337,7 @@ impl Shell {
         // channel open after we ended, so `exit` in a pane whose shell
         // had opened other panes never closed it (term-5, term-4's bug 4).
         let stderr = match (&grant, &stdout) {
+            _ if errors.is_some() => errors,
             (Grant::Shell | Grant::Given, Output::Channel(own)) => Self::delegate(Some(*own)),
             (Grant::Terminal, _) => None,
             _ => Self::delegate(self.screen),
@@ -2854,7 +3350,7 @@ impl Shell {
         // so the program gets them divided as they are here.
         let mut encoded = [0u8; 2 * LINE_MAX];
         let Some(length) = abi::arguments::encode(arguments.iter().map(String::as_str), &mut encoded) else {
-            close_all([image, stdout, stdin].into_iter().flatten());
+            close_all([image, stdout, stdin, stderr].into_iter().flatten());
             tell!(self, "run: {name}: the arguments are too long\n");
             return None;
         };
@@ -2871,7 +3367,7 @@ impl Shell {
             let packed_length = abi::arguments::encode(environment.iter().map(String::as_str), &mut words)
                 .and_then(|words_length| abi::init::pack(&encoded[..length], &words[..words_length], &mut packed));
             let Some(packed_length) = packed_length else {
-                close_all([image, stdout, stdin].into_iter().flatten());
+                close_all([image, stdout, stdin, stderr].into_iter().flatten());
                 tell!(self, "run: {name}: the arguments and the environment are too long\n");
                 return None;
             };
@@ -2893,25 +3389,15 @@ impl Shell {
         // nothing - 89 MB for clang in /bin at every `with files clang`
         // (clang-manifest-1) - and said "started with no names" of a
         // program started with names.
-        let from_manifest = match image {
+        let (from_manifest, may_cover) = match image {
             Some(image) if matches!(grant, Grant::Usual) => self.signed_manifest(name, image),
-            _ => Vec::new(),
+            _ => (Vec::new(), false),
         };
         // An extra terminal's shell gets every name this one has but the
         // keys and the screen: its own come as its standard input and
         // output (K?-more-terminals).
-        let listed = if matches!(grant, Grant::Shell) { self.services.list().unwrap_or_default() } else { Vec::new() };
-        // Nor files.unlock (K109): the log-in's alone - an administrator's
-        // session keeps users' slots (files.slots), but never unlocks.
-        // Nor windows.sessions (K279, k279-door-1): the display's session
-        // door is the log-in's alone too - registering sessions is not an
-        // administrator's program's business.
-        let shell_names: Vec<(&str, &str)> = listed
-            .iter()
-            .map(String::as_str)
-            .filter(|&name| name != "keys" && name != "display" && name != "files.unlock" && name != "windows.sessions")
-            .map(|name| (name, name))
-            .collect();
+        let listed = if matches!(grant, Grant::Shell) { self.shell_names() } else { Vec::new() };
+        let shell_names: Vec<(&str, &str)> = listed.iter().map(|name| (name.as_str(), name.as_str())).collect();
         let names: &[(&str, &str)] = match grant {
             Grant::Terminal => &[("windows", "windows")],
             Grant::Shell => &shell_names,
@@ -2967,6 +3453,34 @@ impl Shell {
             // never refused for its heap's sake: asked again without it.
             // With "swap" alone left out, nothing: no channel, as for a
             // program given no names.
+            // A program that opens windows, started by init's shell - the
+            // one shell that may GIVE - gets a door of its own to the
+            // display (K125, k125-lock-1): its windows counted against
+            // its own limit, and whether it may cover the screen told
+            // with it, from its manifest. Not made (no display, the
+            // display's table full): the shared `windows`, as before.
+            names if names.contains(&("windows", "windows")) && matches!(grant, Grant::Usual) && self.program_door_maker() => {
+                let others: Vec<(&str, &str)> = names.iter().copied().filter(|&given| given != ("windows", "windows")).collect();
+                let given = |names: &[(&str, &str)]| match self.program_door(may_cover) {
+                    Some(door) => self.services.give(&label(name), &[("windows", door)], names),
+                    None => self.services.narrow(&label(name), &[names, &[("windows", "windows")]].concat()),
+                };
+                match given(&others).or_else(|error| {
+                    // Without "swap", as below.
+                    let without: Vec<(&str, &str)> = others.iter().copied().filter(|&given| given != servicefile::SWAP_NAME).collect();
+                    if without.len() == others.len() {
+                        return Err(error);
+                    }
+                    given(&without)
+                }) {
+                    Ok(channel) => Some(channel),
+                    Err(error) => {
+                        close_all([image, stdout, stdin].into_iter().flatten());
+                        tell!(self, "run: {name}: it cannot be given its services: {}\n", error.describe());
+                        return None;
+                    }
+                }
+            }
             names => match self.services.narrow(&label(name), names).map(Some).or_else(|error| {
                 let without: Vec<(&str, &str)> = names.iter().copied().filter(|&given| given != servicefile::SWAP_NAME).collect();
                 match without.len() {
@@ -2977,7 +3491,7 @@ impl Shell {
             }) {
                 Ok(channel) => channel,
                 Err(error) => {
-                    close_all([image, stdout, stdin].into_iter().flatten());
+                    close_all([image, stdout, stdin, stderr].into_iter().flatten());
                     tell!(self, "run: {name}: it cannot be given its services: {}\n", error.describe());
                     return None;
                 }
@@ -2999,8 +3513,8 @@ impl Shell {
                 return None;
             }
         };
-        // The five below, the group and the answer's.
-        let mut handles = [0u64; 7];
+        // The five below, the descriptors', the group and the answer's.
+        let mut handles = [0u64; 8];
         let mut count = 0;
         // SCREEN brings no handle: it says what the output is.
         // SHELL: init's log says who asked.
@@ -3009,6 +3523,9 @@ impl Shell {
         // sends nothing until the program asks.
         if keyboard && stdin.is_some() {
             flags |= abi::startup::KEYBOARD as u16;
+        }
+        if errors_elsewhere && stderr.is_some() {
+            flags |= abi::startup::ERROR_ELSEWHERE as u16;
         }
         // In the order of the flags' bits, which is the order init
         // expects the handles in.
@@ -3019,7 +3536,8 @@ impl Shell {
             (abi::startup::STDIN, stdin),
             // Standard error is the screen, wherever the output goes:
             // a complaint is for whoever is watching, not for the file
-            // or the next program.
+            // or the next program - unless the line said (`2> FILE`,
+            // `2>&1`: `errors`).
             (abi::startup::STDERR, stderr),
         ];
         for (flag, handle) in offered {
@@ -3029,10 +3547,28 @@ impl Shell {
                 flags |= flag as u16;
             }
         }
+        // The umask (J122), if it is not the 022 a program starts with
+        // anyway: in a channel of descriptors (abi::descriptors::MASK),
+        // as libc's posix_spawn hands it down - the only entry, the
+        // shell hands down no descriptors - after the flags' handles,
+        // before the group's (abi::init::DESCRIPTORS).
+        let mut descriptors = false;
+        if let Some(channel) = mask_channel(self.umask.get()) {
+            handles[count] = channel;
+            count += 1;
+            descriptors = true;
+        }
         // The job's group (K100, startup::GROUP in the request's
-        // flags): a copy for each program, after the flags' handles.
-        // Without one, init gives the program a group of its own.
-        if let Some(copy) = self.job_group.get().and_then(|group| taaj::duplicate(group, taaj::rights::DUPLICATE | taaj::rights::TRANSFER).ok()) {
+        // flags): a copy for each program, after the flags' handles -
+        // without KILL, so that no program sets its job's word at the
+        // terminal or signals its job (k45-2). Without one, init gives
+        // the program a group of its own. Not for a terminal or the
+        // shell of a terminal of its own (k45-2): they are no job of
+        // this terminal's, and the job's word (K45's SIGTTOU), which
+        // every program inside its group reads, would stop that shell's
+        // prompt in its own window.
+        let job_group = self.job_group.get().filter(|_| !matches!(grant, Grant::Terminal | Grant::Shell));
+        if let Some(copy) = job_group.and_then(|group| taaj::duplicate(group, taaj::rights::DUPLICATE | taaj::rights::TRANSFER).ok()) {
             handles[count] = copy;
             count += 1;
             flags |= abi::startup::GROUP as u16;
@@ -3053,7 +3589,8 @@ impl Shell {
             kind: (if image.is_some() { abi::init::IMAGE } else { abi::init::BUILT_IN })
                 | abi::init::LOG
                 | abi::init::REPLY
-                | if environment.is_empty() { 0 } else { abi::init::ENVIRONMENT },
+                | if environment.is_empty() { 0 } else { abi::init::ENVIRONMENT }
+                | if descriptors { abi::init::DESCRIPTORS } else { 0 },
             flags,
             name,
             directory: &directory,
@@ -3106,6 +3643,19 @@ impl Shell {
 }
 
 impl Shell {
+    /// Lets go of a program's handle once the shell is done with it: if
+    /// it has ended, what it used is counted to the children's time
+    /// first (J122, `times`) - read from the handle, all of it now. One
+    /// killed and not yet ended, whose time is not all there, is not
+    /// counted; nor anything a kernel from before cannot say.
+    fn let_go(&self, process: Handle) {
+        if let Ok(Some(_)) = taaj::poll(&[process]) {
+            let used = taaj::process_cpu_ns_of(process).unwrap_or(0);
+            self.children_ns.set(self.children_ns.get().saturating_add(used));
+        }
+        let _ = taaj::close(process);
+    }
+
     /// Waits for the foreground programs to end - one, or the several
     /// of a pipeline - and returns their exit codes, in their order.
     /// They become the foreground job, and `attend` does the rest:
@@ -3115,10 +3665,10 @@ impl Shell {
     /// stopped (Ctrl+Z, K45): it is then a background job, which keeps
     /// them, and its stop has been told. `names` are the programs',
     /// for how they end.
-    fn wait_for(&self, names: Vec<String>, processes: &[Handle], output: Option<Handle>, feed: Option<Feed>) -> Result<Waited, Error> {
+    fn wait_for(&self, names: Vec<String>, processes: &[Handle], output: Option<Handle>, feed: Option<Feed>, errors: Vec<Pumped>) -> Result<Waited, Error> {
         // The line, for `jobs` and `fg` if it is stopped.
         let text = self.redirection.borrow().text.clone();
-        self.jobs.borrow_mut().push(Job::new(0, text, names, processes.to_vec(), output, None, feed));
+        self.jobs.borrow_mut().push(Job::new(0, text, names, processes.to_vec(), output, None, feed, errors, self.job_group_copy()));
         let attended = self.attend(Until::Foreground, &mut [0u8; PIECE_MAX]);
         // The terminal as it was, whatever the programs asked of it (a
         // raw mode, no echo): the shell's next line is typed as usual -
@@ -3131,18 +3681,26 @@ impl Shell {
                 // The wait itself failed: the job is given up.
                 let mut jobs = self.jobs.borrow_mut();
                 if let Some(at) = jobs.iter().position(|job| job.number == 0) {
-                    let job = jobs.remove(at);
-                    close_all(job.output.into_iter().chain(job.feed.map(|feed| feed.to)));
+                    close_all(jobs.remove(at).channels());
                 }
                 Err(result.err().unwrap_or(Error::InvalidArgument))
             }
         }
     }
 
+    /// The shell's own copy of the line's job group, for its Job
+    /// (k45-2): with KILL - the word at the terminal set and the job
+    /// continued through it after the line's own handle is closed.
+    fn job_group_copy(&self) -> Option<JobGroup> {
+        let group = self.job_group.get()?;
+        let rights = taaj::rights::DUPLICATE | taaj::rights::TRANSFER | taaj::rights::KILL;
+        taaj::duplicate(group, rights).ok().map(JobGroup)
+    }
+
     /// Makes what was just started a background job: says its number,
     /// and does not wait. From here on `attend` looks after it, and
     /// the job owns the process handles.
-    fn background(&self, names: Vec<String>, processes: Vec<Handle>, output: Option<Handle>, feed: Option<Feed>) {
+    fn background(&self, names: Vec<String>, processes: Vec<Handle>, output: Option<Handle>, feed: Option<Feed>, errors: Vec<Pumped>) {
         let (text, sink) = {
             let redirection = self.redirection.borrow();
             let sink = match &redirection.output {
@@ -3156,7 +3714,7 @@ impl Shell {
         // another job while the user may still be thinking of the old.
         let number = jobs.iter().map(|job| job.number).max().unwrap_or(0) + 1;
         tell!(self, "[{number}] {text}\n");
-        jobs.push(Job::new(number, text, names, processes, output, sink, feed));
+        jobs.push(Job::new(number, text, names, processes, output, sink, feed, errors, self.job_group_copy()));
     }
 
     /// The foreground job (`jobs[at]`) has stopped (K45): it becomes a
@@ -3193,6 +3751,9 @@ impl Shell {
             job.text = job.names.join(" | ");
         }
         job.told_stopped = true;
+        // Behind now (K45's SIGTTOU): continued from elsewhere, or by `bg`,
+        // it is a background job's write that `stty tostop` stops.
+        job.tell_place(self.tostop.get());
         let signal = job.stop_signal();
         println!("[shell] job {number} stopped by {} (K45), in the background", abi::signal::name(signal));
         tell!(self, "[{number}]+ stopped  {}\n", job.text);
@@ -3238,6 +3799,8 @@ impl Shell {
             Process(usize, usize),
             /// This job's output channel.
             Output(usize),
+            /// This job's errors channel (`Job::errors`), by its place.
+            Errors(usize, usize),
             /// This job's input channel, when its input is the
             /// keyboard: where the program says it wants a line.
             Asking(usize),
@@ -3291,7 +3854,9 @@ impl Shell {
                 if let Some(at) = jobs.iter().position(|job| job.number == 0 && job.over()) {
                     // `flatten` drops the Nones - there are none: it
                     // is over.
-                    return Ok(Attended::Ended(jobs.remove(at).codes.into_iter().flatten().collect()));
+                    let job = jobs.remove(at);
+                    self.tell_errors_failed(&job);
+                    return Ok(Attended::Ended(job.codes.into_iter().flatten().collect()));
                 }
                 if let Some(at) = jobs.iter().position(|job| job.number == 0 && job.is_stopped()) {
                     if let Some(signal) = self.stop_foreground(&mut jobs, at) {
@@ -3357,6 +3922,9 @@ impl Shell {
                 if let Some(output) = job.output {
                     watch(output, abi::wait::READY, Source::Output(at));
                 }
+                for (n, pumped) in job.errors.iter().enumerate() {
+                    watch(pumped.channel, abi::wait::READY, Source::Errors(at, n));
+                }
                 if let Some(Feed { to, from: Supply::Keyboard, .. }) = &job.feed {
                     watch(*to, abi::wait::READY, Source::Asking(at));
                 }
@@ -3413,6 +3981,19 @@ impl Shell {
                         if !self.take_output(channel, &job.sink, &mut job.failed) {
                             let _ = taaj::close(channel);
                             job.output = None;
+                        }
+                    }
+                }
+                Some(Source::Errors(at, n)) => {
+                    let job = &mut jobs[at];
+                    let pumped = &mut job.errors[n];
+                    if !self.take_output(pumped.channel, &pumped.sink, &mut pumped.failed) {
+                        let _ = taaj::close(pumped.channel);
+                        let gone = job.errors.remove(n);
+                        // Its failure, if writing failed, is told with the
+                        // job's end: kept until then.
+                        if gone.failed.is_some() {
+                            job.errors_failed.push(gone);
                         }
                     }
                 }
@@ -3586,6 +4167,30 @@ impl Shell {
         if let Some(feed) = job.feed.take() {
             let _ = taaj::close(feed.to);
         }
+        for mut pumped in core::mem::take(&mut job.errors) {
+            while let Ok(Some(_)) = taaj::poll(&[pumped.channel]) {
+                if !self.take_output(pumped.channel, &pumped.sink, &mut pumped.failed) {
+                    break;
+                }
+            }
+            let _ = taaj::close(pumped.channel);
+            if pumped.failed.is_some() {
+                job.errors_failed.push(pumped);
+            }
+        }
+    }
+
+    /// Says which of a job's errors files could not be written - or
+    /// not to the end (j82-shell-1): as for its output's file.
+    fn tell_errors_failed(&self, job: &Job) {
+        for pumped in &job.errors_failed {
+            if let (Some(path), Some(error)) = (&pumped.sink, pumped.failed) {
+                match job.number {
+                    0 => tell!(self, "{}: {}\n", path::display(path), error.describe()),
+                    number => tell!(self, "[{number}] {}: {}\n", path::display(path), error.describe()),
+                }
+            }
+        }
     }
 
     /// Gives the keyboard to a program that has asked for input: what
@@ -3655,7 +4260,8 @@ impl Shell {
             if let (Some(path), Some(error)) = (&job.sink, job.failed) {
                 tell!(self, "[{}] /{path}: {}\n", job.number, error.describe());
             }
-            close_all(job.processes);
+            self.tell_errors_failed(&job);
+            job.processes.into_iter().for_each(|process| self.let_go(process));
         }
     }
 
@@ -3787,6 +4393,9 @@ impl Shell {
             };
             job.number = 0;
             let stopped = job.is_stopped();
+            // In front before it is continued (K45's SIGTTOU): a program
+            // stopped in a write asks again once continued, and goes on.
+            job.tell_place(self.tostop.get());
             // Continued before it is waited for: SIGCONT, after which
             // the kernel's continue is news this wait takes.
             job.resume();
@@ -3815,7 +4424,7 @@ impl Shell {
                 // for a command's, nor `report_jobs`, as for one that
                 // ended in the background. (Not closed, each `fg` left an
                 // ended process behind: night-b2, boot64-test's `ps`.)
-                close_all(processes);
+                processes.into_iter().for_each(|process| self.let_go(process));
                 for (name, code) in names.iter().zip(codes) {
                     self.report(name, Ok(code), false);
                 }
@@ -3828,8 +4437,9 @@ impl Shell {
             result => {
                 let mut jobs = self.jobs.borrow_mut();
                 if let Some(at) = jobs.iter().position(|job| job.number == 0) {
-                    let job = jobs.remove(at);
-                    close_all(job.output.into_iter().chain(job.feed.map(|feed| feed.to)).chain(job.processes));
+                    let mut job = jobs.remove(at);
+                    let processes = core::mem::take(&mut job.processes);
+                    close_all(job.channels().chain(processes));
                 }
                 drop(jobs);
                 say!(self, "fg: the wait failed: {:?}\n", result.err().unwrap_or(Error::InvalidArgument));
@@ -3855,6 +4465,10 @@ impl Shell {
                 drop(jobs);
                 return say!(self, "bg: {}\n", lineedit::jobs::describe(lineedit::jobs::Problem::NoSuch));
             };
+            // Behind (K45's SIGTTOU): a program stopped in a write under
+            // `stty tostop` asks again once continued, and is stopped
+            // again - as a Unix job is when its write is tried again.
+            job.tell_place(self.tostop.get());
             job.resume();
             // Stopped while it waited for the keyboard (Ctrl+Z on `cat`):
             // its question is still asked, and asked again of nobody - in
@@ -3938,6 +4552,12 @@ impl Shell {
                     handles.push(output);
                     what.push((at, None));
                 }
+                // Errors to a file (j82-shell-1) are taken too, or a
+                // program with a full errors channel would not end.
+                for pumped in &job.errors {
+                    handles.push(pumped.channel);
+                    what.push((at, None));
+                }
             }
             if what.iter().all(|&(_, n)| n.is_none()) && terminals.is_empty() {
                 break;
@@ -3955,10 +4575,17 @@ impl Shell {
                     match program {
                         Some(n) => job.codes[n] = Some(taaj::wait_any(&[job.processes[n]]).map_or(-1, |(_, code)| code)),
                         None => {
-                            if let Some(channel) = job.output {
+                            let channel = handles[index];
+                            if job.output == Some(channel) {
                                 if !self.take_output(channel, &job.sink, &mut job.failed) {
                                     let _ = taaj::close(channel);
                                     job.output = None;
+                                }
+                            } else if let Some(n) = job.errors.iter().position(|pumped| pumped.channel == channel) {
+                                let pumped = &mut job.errors[n];
+                                if !self.take_output(channel, &pumped.sink, &mut pumped.failed) {
+                                    let _ = taaj::close(channel);
+                                    job.errors.remove(n);
                                 }
                             }
                         }
@@ -4013,6 +4640,14 @@ impl Shell {
             drop(jobs);
             return say!(self, "kill: no job {number} (see jobs)\n");
         };
+        // To the whole job through its group (k45-2), as POSIX's kill of
+        // a job is to its process group: a program one of its programs
+        // started too - `kill -s CONT` continues a grandchild stopped by
+        // SIGTTOU with the rest.
+        if let Some(group) = &job.group {
+            let _ = taaj::job_terminal_signal(group.0, signal);
+            return;
+        }
         for (n, &process) in job.processes.iter().enumerate() {
             if job.codes[n].is_none() {
                 let _ = taaj::signal_send(process, signal);
@@ -4026,13 +4661,24 @@ impl Shell {
             drop(jobs);
             return say!(self, "kill: no job {number} (see jobs)\n");
         };
-        for (n, &process) in job.processes.iter().enumerate() {
-            if job.codes[n].is_some() {
-                continue;
-            }
+        // Its own programs killed first - a kill's code (abi::STOPPED,
+        // "killed") is the first and stays - then every program of its
+        // group (k45-2): one its programs started, stopped by SIGTTOU
+        // with the job (the kernel stops the whole group), would otherwise
+        // stay stopped after them. (SIGKILL to the group first made the
+        // job's own programs end "by SIGKILL": boot64-test's `[3] killed
+        // forever yield`, k45-2's Bugs.)
+        let live: Vec<usize> = (0..job.processes.len()).filter(|&n| job.codes[n].is_none()).collect();
+        for &n in &live {
             // A kill that fails found the program already ended; the
-            // wait then returns at once, with how it did end.
-            let _ = taaj::kill(process);
+            // wait below then returns at once, with how it did end.
+            let _ = taaj::kill(job.processes[n]);
+        }
+        if let Some(group) = &job.group {
+            let _ = taaj::job_terminal_signal(group.0, abi::signal::SIGKILL);
+        }
+        for n in live {
+            let process = job.processes[n];
             // A stopped program too: a kill always lets it go (K45).
             if let Ok((_, code)) = taaj::wait_any(&[process]) {
                 job.codes[n] = Some(code);
@@ -4205,8 +4851,10 @@ impl sh::System for Keyboard<'_> {
     }
 
     /// Standard output goes where the command's output goes; standard
-    /// error - a builtin's complaint, the language's own - is for the
-    /// user, wherever the output went, as the shell's own messages are.
+    /// error - a builtin's complaint, the language's own - where its
+    /// errors go: the user's screen, wherever the output went, unless a
+    /// redirection said otherwise (`cd nowhere 2> err`, `{ ...; } 2>&1`,
+    /// j82-shell-1), as in any shell.
     fn write(&mut self, fd: u32, text: &str) {
         self.write_bytes(fd, text.as_bytes());
     }
@@ -4216,7 +4864,7 @@ impl sh::System for Keyboard<'_> {
     /// gets what was asked for, as `write` gives bytes anyway.
     fn write_bytes(&mut self, fd: u32, bytes: &[u8]) {
         match fd {
-            2 => self.shell.tell(bytes),
+            2 => self.shell.write_errors(bytes),
             _ => self.shell.write(bytes),
         }
     }
@@ -4226,23 +4874,34 @@ impl sh::System for Keyboard<'_> {
     }
 
     /// A builtin's, a function's or a compound command's redirections:
-    /// `< FILE`, `> FILE`, `>> FILE` - those the shell has. Another one
-    /// (`2> FILE`, `N>&M`, `<< END`) is refused, said, and nothing runs:
-    /// half a redirection is worse than none. `exec > FILE` (not to be
-    /// put back) too: this shell's own output stays the screen.
+    /// `< FILE`, `<< END`, `> FILE`, `>> FILE`, `2> FILE`, `2>> FILE`,
+    /// `2>&1`, `>&2` (j82-shell-1), applied left to right
+    /// (`lineedit::redirect`). Another one (`3> FILE`, `2>&-`) is
+    /// refused, said, and nothing runs: half a redirection is worse than
+    /// none. `exec > FILE` (not to be put back) too: this shell's own
+    /// output stays the screen.
     fn redirect(&mut self, redirections: &[sh::Redirection], save: bool) -> Result<Saved, String> {
         if !save {
             return Err(String::from("at the keyboard the shell's own input and output stay the terminal's"));
         }
-        let (mut input, mut output) = (None, None);
-        for redirection in redirections {
-            match redirection {
-                sh::Redirection::In { fd: 0, path } => input = Some(path.clone()),
-                sh::Redirection::Out { fd: 1, path, append } => output = Some((path.clone(), *append)),
-                other => return Err(unsupported(other)),
-            }
-        }
-        self.shell.redirected(input.as_ref(), output.as_ref())
+        let resolved = lineedit::redirect::resolve(redirections.iter().map(step))?;
+        let shell = self.shell;
+        let (output_now, errors_now) = {
+            let redirection = shell.redirection.borrow();
+            (Place::of(&redirection.output), Place::of(&redirection.errors))
+        };
+        let here = shell.directory.borrow().clone();
+        let place = |target: &Target| match target {
+            Target::Output => output_now.clone(),
+            Target::Errors => errors_now.clone(),
+            Target::File(name) => Place::File(path::resolve(&here, name)),
+        };
+        let (output, errors) = (place(&resolved.output), place(&resolved.errors));
+        // Only what changed is given: the rest is carried in, with what
+        // its output has kept so far.
+        let output = (output != output_now).then(|| output.sink());
+        let errors = (errors != errors_now).then(|| errors.sink());
+        shell.redirected(resolved.input.as_ref(), output, errors, &resolved.files)
     }
 
     fn restore(&mut self, saved: Saved) {
@@ -4360,7 +5019,8 @@ impl sh::System for Keyboard<'_> {
         signals::take()
     }
 
-    /// Where `run_words` would find the program: the root, then /bin.
+    /// Where `run_words` would find the program: the root, then /bin,
+    /// then /system/bin (J99) - what `type` and `command -v` say.
     fn find_program(&mut self, name: &str) -> Option<String> {
         let files = self.shell.look.as_ref().or(self.shell.files.as_ref())?;
         let path = self.shell.program_path(name);
@@ -4400,14 +5060,21 @@ impl sh::System for Keyboard<'_> {
         Err(String::from("this limit cannot be raised, or changed, here"))
     }
 
-    /// TheTaaJ's files have no permission bits yet: the mask is kept by
-    /// the language (`umask` says it) and changes nothing made - as
-    /// libc's `umask` does.
-    fn set_umask(&mut self, _mask: u32) {}
+    /// The shell's mask from now on (J122): the files it makes for `>`
+    /// and the programs it starts (`Shell::start`) have it.
+    fn set_umask(&mut self, mask: u32) {
+        self.shell.umask.set(mask & 0o777);
+    }
 
-    /// This shell's own processor time; its children's is not counted.
+    /// A copy of the language (`run_copy`) starts with the shell's mask.
+    fn mask_now(&mut self) -> u32 {
+        self.shell.umask.get()
+    }
+
+    /// This shell's own processor time, and that of the programs it saw
+    /// end (J122, `Shell::let_go`) - theirs, not their children's.
     fn cpu_times(&mut self) -> (Option<u64>, Option<u64>) {
-        (Some(taaj::process_cpu_ns()), None)
+        (Some(taaj::process_cpu_ns()), Some(self.shell.children_ns.get()))
     }
 }
 
@@ -4542,27 +5209,38 @@ enum IntTrap {
     Ignore,
 }
 
-/// A redirection the keyboard's shell does not have yet, said.
-fn unsupported(redirection: &sh::Redirection) -> String {
-    let what = match redirection {
-        sh::Redirection::In { fd, .. } => alloc::format!("{fd}< FILE"),
-        sh::Redirection::Out { fd, append: false, .. } => alloc::format!("{fd}> FILE"),
-        sh::Redirection::Out { fd, append: true, .. } => alloc::format!("{fd}>> FILE"),
-        sh::Redirection::Copy { fd, to } => alloc::format!("{fd}>&{to}"),
-        sh::Redirection::Close { fd } => alloc::format!("{fd}>&-"),
-        sh::Redirection::ReadWrite { fd, .. } => alloc::format!("{fd}<> FILE"),
-        sh::Redirection::Here { .. } => String::from("<< (a here-document)"),
-    };
-    alloc::format!("{what}: not at the keyboard yet - < FILE, > FILE and >> FILE are (a script's shell, sh -c '...', has the rest)")
+/// A redirection as `lineedit::redirect` takes it (j82-shell-1).
+fn step(redirection: &sh::Redirection) -> Step<'_> {
+    match redirection {
+        sh::Redirection::In { fd, path } => Step::In { fd: *fd, path },
+        sh::Redirection::Out { fd, path, append } => Step::Out { fd: *fd, path, append: *append },
+        sh::Redirection::Copy { fd, to } => Step::Copy { fd: *fd, to: *to },
+        sh::Redirection::Close { fd } => Step::Close { fd: *fd },
+        sh::Redirection::ReadWrite { fd, path } => Step::ReadWrite { fd: *fd, path },
+        sh::Redirection::Here { fd, text } => Step::Here { fd: *fd, text },
+    }
 }
 
-/// `$?` for how a program ended (`report`'s `code`): 0 for success -
-/// and for a writer that stopped because its reader went (`yes |
-/// head`); 128 + N for one ended by signal N (137 for one the kernel
-/// killed, or `kill` stopped); its exit code otherwise, as a byte - 1 if
-/// that byte would say success when the code did not.
+/// A redirection as typed, near enough, for a job's line (`jobs`): a
+/// here-document by its mark alone - its text is not part of the line.
+fn shown(redirection: &sh::Redirection) -> String {
+    let fd = |fd: u32, usual: u32| if fd == usual { String::new() } else { alloc::format!("{fd}") };
+    match redirection {
+        sh::Redirection::In { fd: n, path } => alloc::format!(" {}< {path}", fd(*n, 0)),
+        sh::Redirection::Out { fd: n, path, append } => alloc::format!(" {}{} {path}", fd(*n, 1), if *append { ">>" } else { ">" }),
+        sh::Redirection::Copy { fd: n, to } => alloc::format!(" {}>&{to}", fd(*n, 1)),
+        sh::Redirection::Close { fd: n } => alloc::format!(" {}>&-", fd(*n, 1)),
+        sh::Redirection::ReadWrite { fd: n, path } => alloc::format!(" {}<> {path}", fd(*n, 0)),
+        sh::Redirection::Here { fd: n, .. } => alloc::format!(" {}<<", fd(*n, 0)),
+    }
+}
+
+/// Errors kept in memory while the output goes elsewhere: they would be
+/// kept where nothing reads them.
+const MEMORY_ERRORS: &str = "2>&1 inside $(...) or before a |, with the output then sent elsewhere: not at the keyboard - sh -c '...' has it";
+
 /// A pipeline as a line: each command's words, `|` between them, and
-/// its files (`< in`, `> out`, `>> out`).
+/// its redirections (`< in`, `> out`, `2> err`, `2>&1`).
 fn line_text(line: &[Command]) -> String {
     let mut text = String::new();
     for (n, command) in line.iter().enumerate() {
@@ -4570,18 +5248,16 @@ fn line_text(line: &[Command]) -> String {
             text.push_str(" | ");
         }
         text.push_str(&command.words.join(" "));
-        if let Some(input) = &command.input {
-            text.push_str(" < ");
-            text.push_str(input);
-        }
-        if let Some((output, adding)) = &command.output {
-            text.push_str(if *adding { " >> " } else { " > " });
-            text.push_str(output);
-        }
+        text.push_str(&command.shown);
     }
     text
 }
 
+/// `$?` for how a program ended (`report`'s `code`): 0 for success -
+/// and for a writer that stopped because its reader went (`yes |
+/// head`); 128 + N for one ended by signal N (137 for one the kernel
+/// killed, or `kill` stopped); its exit code otherwise, as a byte - 1 if
+/// that byte would say success when the code did not.
 fn status_of(code: Result<i64, Error>) -> i32 {
     match code {
         Ok(0) | Ok(abi::NO_READER) => 0,
@@ -4635,7 +5311,19 @@ impl Shell {
                 return 1;
             }
         }
-        let saved = match self.redirected(first.input.as_ref(), last.output.as_ref()) {
+        // The first command's input, the last's output and errors, as
+        // the line's; what did not change is carried in. Every file any
+        // of them names is made first, in order, as a Unix shell opens
+        // them before it starts the programs. (A command before the last
+        // has its errors to itself: `run_pipeline` gives them.)
+        let (output_now, errors_now) = {
+            let redirection = self.redirection.borrow();
+            (Place::of(&redirection.output), Place::of(&redirection.errors))
+        };
+        let output = (last.output != output_now).then(|| last.output.sink());
+        let errors = (last.errors != errors_now).then(|| last.errors.sink());
+        let files: Vec<(String, bool)> = line.iter().flat_map(|command| command.files.iter().cloned()).collect();
+        let saved = match self.redirected(first.input.as_ref(), output, errors, &files) {
             Ok(saved) => saved,
             Err(why) => {
                 tell!(self, "{why}\n");
@@ -4659,8 +5347,14 @@ impl Shell {
             None => taaj::sched_group_create(None).ok(),
             Some(_) => None,
         };
-        if job_group.is_some() {
+        if let Some(group) = job_group {
             self.job_group.set(job_group);
+            // Its place at the terminal before its first program starts
+            // (K45's SIGTTOU, k45-2): behind for a line run with `&`, and
+            // whether `stty tostop` is on - on the group, which every
+            // program of the line, and every program they start, reads.
+            let background = self.redirection.borrow().background;
+            let _ = taaj::job_terminal_set(group, place_word(background, self.tostop.get()));
         }
         match line.as_slice() {
             // A subshell, `( ... )`: the language, here.
@@ -4687,12 +5381,22 @@ impl Shell {
 
     /// The language's commands as this shell runs them (`Command`).
     /// None - said - for what it cannot run: a redirection it does not
-    /// have, or an input file anywhere but first or an output file
-    /// anywhere but last. Each keeps its environment (`export`,
-    /// `NAME=value COMMAND`), which its program is given (shell-env-1;
-    /// until then such a line was refused, rather than run without).
+    /// have, or an input anywhere but first or an output file anywhere
+    /// but last. Each keeps its environment (`export`, `NAME=value
+    /// COMMAND`), which its program is given (shell-env-1; until then
+    /// such a line was refused, rather than run without).
+    ///
+    /// Each command's redirections are applied left to right
+    /// (`lineedit::redirect`, j82-shell-1), against where the line's
+    /// output and errors go now - before `run_commands` changes them:
+    /// `ls 2>&1 > f` sends the errors to the screen, `ls > f 2>&1` to f.
     fn commands(&self, commands: &[sh::Command], background: bool) -> Option<Vec<Command>> {
         let last = commands.len().saturating_sub(1);
+        let (output_now, errors_now) = {
+            let redirection = self.redirection.borrow();
+            (Place::of(&redirection.output), Place::of(&redirection.errors))
+        };
+        let here = self.directory.borrow().clone();
         let mut line = Vec::new();
         for (n, command) in commands.iter().enumerate() {
             let mut out = Command { environment: command.environment.clone(), ..Command::default() };
@@ -4712,25 +5416,42 @@ impl Shell {
                 }
                 None => out.words = command.words.clone(),
             }
-            for redirection in &command.redirections {
-                match redirection {
-                    sh::Redirection::In { fd: 0, path } if n == 0 => out.input = Some(path.clone()),
-                    sh::Redirection::In { fd: 0, .. } => {
-                        self.tell(b"only the first command of a pipeline can take its input from a file\n");
-                        return None;
-                    }
-                    sh::Redirection::Out { fd: 1, path, append } if n == last => out.output = Some((path.clone(), *append)),
-                    sh::Redirection::Out { fd: 1, .. } => {
-                        self.tell(b"only the last command of a pipeline can send its output to a file\n");
-                        return None;
-                    }
-                    other => {
-                        tell!(self, "{}\n", unsupported(other));
-                        return None;
-                    }
+            let resolved = match lineedit::redirect::resolve(command.redirections.iter().map(step)) {
+                Ok(resolved) => resolved,
+                Err(why) => {
+                    tell!(self, "{why}\n");
+                    return None;
                 }
+            };
+            if resolved.input.is_some() && n > 0 {
+                self.tell(b"only the first command of a pipeline can take its input from a file or a here-document\n");
+                return None;
             }
+            // Its own output, before its redirections: the next command,
+            // or - for the last - wherever the line's goes.
+            let own = if n == last { output_now.clone() } else { Place::Pipe };
+            let place = |target: &Target| match target {
+                Target::Output => own.clone(),
+                Target::Errors => errors_now.clone(),
+                Target::File(name) => Place::File(path::resolve(&here, name)),
+            };
+            out.output = place(&resolved.output);
+            out.errors = place(&resolved.errors);
+            if out.output != own && n != last {
+                self.tell(b"only the last command of a pipeline can send its output to a file, or to standard error\n");
+                return None;
+            }
+            out.input = resolved.input;
+            out.files = resolved.files;
+            out.shown = command.redirections.iter().map(shown).collect();
             line.push(out);
+        }
+        // Errors kept in memory go into the line's output - only if that
+        // is kept in memory too (`redirected` says the same).
+        let kept = line.last().is_some_and(|command| command.output == Place::Memory);
+        if !kept && line.iter().any(|command| command.errors == Place::Memory) {
+            tell!(self, "{MEMORY_ERRORS}\n");
+            return None;
         }
         Some(line)
     }
@@ -4748,9 +5469,13 @@ impl Shell {
         }
         self.copies.set(self.copies.get() + 1);
         let directory = self.directory.borrow().clone();
+        // The mask too is the copy's own (J122): `(umask 077; ...)`
+        // leaves this shell's as it was, as a Unix shell's fork does.
+        let umask = self.umask.get();
         let mut language = sh::Shell::new(Keyboard { shell: self }, environment, copy.zero.clone(), words.to_vec());
         let status = language.run(&alloc::format!("{}{}", copy.functions, copy.script));
         *self.directory.borrow_mut() = directory;
+        self.umask.set(umask);
         self.copies.set(self.copies.get() - 1);
         status
     }
@@ -5043,7 +5768,24 @@ impl Shell {
             Ok(None) => return say!(self, "open {path}: there is no {program}\n"),
             Err(why) => return say!(self, "open {path}: {program} {why}\n"),
         };
-        let Some(process) = self.start(program, &arguments, Some(image), Grant::Usual, Output::Screen, Stdin { channel: None, keyboard: false }) else {
+        // A job behind, as `&` makes one (K45's SIGTTOU): a group of its
+        // own, its word set before it starts, as a line's (k45-2). Not
+        // inside a line, so no line's group is in the way.
+        let made = match self.job_group.get() {
+            None => taaj::sched_group_create(None).ok(),
+            Some(_) => None,
+        };
+        if let Some(group) = made {
+            let _ = taaj::job_terminal_set(group, place_word(true, self.tostop.get()));
+            self.job_group.set(Some(group));
+        }
+        let started = self.start(program, &arguments, Some(image), Grant::Usual, Output::Screen, Stdin { channel: None, keyboard: false });
+        let group = self.job_group_copy();
+        if let Some(made) = made {
+            self.job_group.set(None);
+            let _ = taaj::close(made);
+        }
+        let Some(process) = started else {
             return;
         };
         println!("[shell] the terminal asked to open {path}: {program} started, its arguments {arguments:?}");
@@ -5052,7 +5794,7 @@ impl Shell {
         let mut jobs = self.jobs.borrow_mut();
         let number = jobs.iter().map(|job| job.number).max().unwrap_or(0) + 1;
         tell!(self, "[{number}] {text}\n");
-        jobs.push(Job { number, text, names: alloc::vec![String::from(program)], processes: alloc::vec![process], codes: alloc::vec![None], stopped: alloc::vec![None], told_stopped: false, output: None, sink: None, feed: None, failed: None });
+        jobs.push(Job::new(number, text, alloc::vec![String::from(program)], alloc::vec![process], None, None, None, Vec::new(), group));
     }
 
     /// The two clocks `time` reads: the ticks since boot, and the work
@@ -5123,6 +5865,26 @@ fn label(name: &str) -> String {
 }
 
 /// Closes handles the shell has no more use for.
+/// A channel holding the mask `mask` alone (abi::descriptors::MASK,
+/// J122), its sending end closed - None for 022, which a program starts
+/// with anyway, or if it could not be made (the program then starts
+/// with 022).
+fn mask_channel(mask: u32) -> Option<Handle> {
+    if mask & 0o777 == 0o022 {
+        return None;
+    }
+    let (ours, theirs) = taaj::channel_create().ok()?;
+    let mut message = [0u8; 4];
+    let sent = abi::descriptors::Entry::Mask { mask: (mask & 0o777) as u16 }.encode(&mut message).is_some_and(|n| taaj::send(ours, &message[..n], &[]).is_ok());
+    let _ = taaj::close(ours);
+    if sent {
+        Some(theirs)
+    } else {
+        let _ = taaj::close(theirs);
+        None
+    }
+}
+
 fn close_all(handles: impl IntoIterator<Item = Handle>) {
     for handle in handles {
         let _ = taaj::close(handle);
@@ -5194,8 +5956,11 @@ fn main() -> i64 {
         jobs: RefCell::new(Vec::new()),
         failed: Cell::new(false),
         job_group: Cell::new(None),
+        tostop: Cell::new(false),
         status: Cell::new(0),
         timings: RefCell::new(Vec::new()),
+        umask: Cell::new(0o022),
+        children_ns: Cell::new(0),
         copies: Cell::new(0),
         interrupt: Cell::new(false),
         int_trap: Cell::new(IntTrap::Default),
@@ -5248,9 +6013,14 @@ fn main() -> i64 {
     // SIGTERM caught from the start (stop-2): the session's end, passed on
     // to what the shell starts before the shell ends.
     signals::start();
-    // TERM (K269): what the terminal understands - the part of xterm's
-    // 256-colour control sequences that `console::Grid` reads (the list:
-    // docs/terminal.md). The shell's own variable, not exported. Since
+    // TERM (K269): what the terminal understands - `taaj` since
+    // term-taaj-1, TheTaaJ's own terminfo entry (/system/share/terminfo/
+    // t/taaj, terminfo/taaj.ti), which says what `console::Grid` reads
+    // (the list: docs/terminal.md) - xterm-256color's sequences where they
+    // are the same, the left and right margins (smglr) xterm-256color's
+    // entry leaves out, and none of what the grid does not draw. Every
+    // shell writes to `term`: the console's, a terminal's, a pane's. The
+    // shell's own variable, not exported. Since
     // shell-env-1 an exported one would reach every program started
     // here, and some change what they print for a terminal they know of
     // (colours): exporting it is its own step, with the tests that read
@@ -5259,7 +6029,7 @@ fn main() -> i64 {
     match &term_given {
         Some(name) => println!("[shell] TERM={name}, as the terminal said"),
         None => {
-            language.run("TERM=xterm-256color");
+            language.run(&alloc::format!("TERM={}", input::pty::OWN_TERM));
         }
     }
     // The greeting and the prompt first, then "ready" in the log: the

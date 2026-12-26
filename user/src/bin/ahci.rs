@@ -109,6 +109,32 @@ struct Sata {
     control: Option<Handle>,
     hba_vendor: u16,
     lpm_seen: u32,
+    /// K246 (m7-power-1): not the disk init's first channels are for -
+    /// not the system's - so a spinning one may stand by when idle; and
+    /// the standby timer's code last set on it.
+    other: bool,
+    standby_set: Option<u8>,
+}
+
+/// K246: `ahci.standby=` - seconds without a command before a spinning
+/// disk that is not the system's stops its platters (a power profile's
+/// `device_idle_seconds`); u32::MAX while not given, and nothing is set.
+static STANDBY_SECONDS: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(u32::MAX);
+
+/// `ahci.standby=` from option words, kept; a word that is no number
+/// said and ignored. True if it was there.
+fn take_standby(words: &str) -> bool {
+    match ahci::standby_option(words) {
+        None => false,
+        Some(Ok(seconds)) => {
+            STANDBY_SECONDS.store(seconds, core::sync::atomic::Ordering::Relaxed);
+            true
+        }
+        Some(Err(word)) => {
+            println!("[ahci] \"ahci.standby={word}\" is not a number of seconds (or off) - ignored");
+            false
+        }
+    }
 }
 
 /// device-idle-2: counts the run-time changes of `LPM_OPTION`. The disk
@@ -148,6 +174,30 @@ fn status(what: core::fmt::Arguments, result: Result<(), Failure>) -> u8 {
 }
 
 impl Sata {
+    /// K246 (m7-power-1): a spinning disk that is not the system's told
+    /// its standby timer (`ahci.standby=`), when it differs from the one
+    /// set - at the start and at a profile's change, with nothing in
+    /// flight. The system disk is never stood by (its log and its
+    /// files' writes would spin it up again and again), nor a disk that
+    /// does not say it spins (an SSD saves nothing by it).
+    fn standby(&mut self) {
+        let seconds = STANDBY_SECONDS.load(core::sync::atomic::Ordering::Relaxed);
+        if !self.other || !self.disk.identity.spins() || seconds == u32::MAX || !self.disk.idle() {
+            return;
+        }
+        let code = ahci::standby_code(seconds);
+        if self.standby_set == Some(code) {
+            return;
+        }
+        let (port, rpm) = (self.disk.port(), self.disk.identity.rotation);
+        match self.disk.set_standby(code) {
+            Ok(()) if code == 0 => println!("[ahci] port {port}: a {rpm} RPM disk, not the system's: its standby timer off"),
+            Ok(()) => println!("[ahci] port {port}: a {rpm} RPM disk, not the system's: standby after {} s without a command (ATA IDLE, timer {code})", ahci::standby_seconds(code)),
+            Err(failure) => println!("[ahci] port {port}: the disk refused its standby timer ({failure:?}) - not asked again"),
+        }
+        self.standby_set = Some(code);
+    }
+
     /// A transfer that ended: its slot and block status, a failure said
     /// in the log.
     fn report(&mut self, slot: usize, result: Result<(), Failure>) -> (usize, u8) {
@@ -186,18 +236,27 @@ impl Queued for Sata {
     fn control_message(&mut self, message: &[u8]) {
         use core::sync::atomic::Ordering;
         let Some(words) = devices::options_words(message) else { return };
+        // K246: the standby timer of the disks not the system's comes
+        // with the same message (a profile's `ahci.standby=`).
+        let standby = take_standby(words);
         let option = match ahci::lpm::given(words) {
+            None if standby => None,
             None => return,
             Some(ahci::lpm::Option::Unknown(word)) => {
                 println!("[ahci] \"ahci.lpm={word}\" is not known (off, force, max_performance, med_power_with_dipm or min_power) - ignored");
-                return;
+                if !standby {
+                    return;
+                }
+                None
             }
-            Some(ahci::lpm::Option::Off) => 1,
-            Some(ahci::lpm::Option::Force) => 2,
-            Some(ahci::lpm::Option::MinPower) => 3,
-            Some(ahci::lpm::Option::Default) => 0,
+            Some(ahci::lpm::Option::Off) => Some(1),
+            Some(ahci::lpm::Option::Force) => Some(2),
+            Some(ahci::lpm::Option::MinPower) => Some(3),
+            Some(ahci::lpm::Option::Default) => Some(0),
         };
-        LPM_OPTION.store(option, Ordering::Relaxed);
+        if let Some(option) = option {
+            LPM_OPTION.store(option, Ordering::Relaxed);
+        }
         // Release: a disk that sees the new count sees the option.
         LPM_CHANGES.fetch_add(1, Ordering::Release);
         self.idle();
@@ -214,6 +273,7 @@ impl Queued for Sata {
             return;
         }
         self.lpm_seen = changes;
+        self.standby();
         let port = self.disk.port();
         let plan = self.disk.lpm_plan(lpm_option(), self.hba_vendor);
         match self.disk.change_lpm(plan) {
@@ -497,7 +557,7 @@ fn start(info: &PciDeviceInfo, (base, size): (*mut u8, usize), dma: Dma, interru
     if disk.identity.trim {
         println!("[ahci] takes discards: TRIM, up to {} sectors each", ahci::TRIM_SECTORS_MAX);
     }
-    Ok(Sata { disk, interrupt, bell: false, flight: [(false, 0, 0); DEPTH_MAX], done: [None; DEPTH_MAX], direct: None, control: None, hba_vendor: info.vendor_id, lpm_seen: 0 })
+    Ok(Sata { disk, interrupt, bell: false, flight: [(false, 0, 0); DEPTH_MAX], done: [None; DEPTH_MAX], direct: None, control: None, hba_vendor: info.vendor_id, lpm_seen: 0, other: false, standby_set: None })
 }
 
 /// A Sata moved to the thread that serves it (ahci-ports-2). Not Send by
@@ -577,6 +637,7 @@ fn main() -> i64 {
                     ahci::lpm::Option::Default => 0,
                 };
                 LPM_OPTION.store(option, core::sync::atomic::Ordering::Relaxed);
+                take_standby(words);
                 chosen = ahci::first_option(words);
             }
             Ok((n, _)) => break &message[..n],
@@ -701,6 +762,12 @@ fn several(info: &PciDeviceInfo, mapped: (*mut u8, usize), first: Dma, interrupt
     }
     for (sata, _) in disks.iter_mut() {
         sata.direct = direct;
+    }
+    // K246: every disk but the first - init's, the system's - may stand
+    // by when idle, if it spins: its timer set now, before it is served.
+    for (sata, _) in disks.iter_mut().skip(1) {
+        sata.other = true;
+        sata.standby();
     }
     let (mut main, (writers, readers)) = disks.remove(0);
     main.control = Some(control);

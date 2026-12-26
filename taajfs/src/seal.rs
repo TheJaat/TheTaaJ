@@ -825,6 +825,24 @@ impl<D: BlockDevice, C: Crypto> Sealed<D, C> {
         check_slots(&mut self.inner, &mut self.crypto, Some(&super_key))
     }
 
+    /// The user slot block written again at both its places (K109's
+    /// repair, `tfstool fsck --repair`), from the slots this open holds -
+    /// those of the copy the newest sound superblock names. Nothing is
+    /// written now: the next commits write it, by the rule every slot
+    /// change keeps (`write_slot_block`). If the other superblock names
+    /// another copy than the newest (an older generation, a copy damaged
+    /// since, a binding that does not read), the first commit only writes
+    /// that superblock again, naming the newest's copy; the second writes
+    /// a new copy at the place neither then names. If both name the same
+    /// copy, one commit. Callers commit until `user_slots_pending` is
+    /// false - at most twice. Afterwards both superblocks are this open's
+    /// writing and both copies they name are sound.
+    pub fn rewrite_user_slots(&mut self) -> Result<(), &'static str> {
+        let users = self.users.as_mut().ok_or("the volume has no user slots")?;
+        users.dirty = true;
+        Ok(())
+    }
+
     /// Whether the volume's master key is opened by users' passwords.
     pub fn has_user_slots(&self) -> bool {
         self.users.is_some()
@@ -2105,6 +2123,18 @@ impl<D: BlockDevice, C: Crypto> BlockDevice for Sealed<D, C> {
 
     fn grow_own(&mut self, total: u32) -> Result<(), DeviceError> {
         self.grow_to(total)
+    }
+
+    fn rewrite_own_slots(&mut self) -> bool {
+        self.rewrite_user_slots().is_ok()
+    }
+
+    fn own_slots_pending(&self) -> bool {
+        self.user_slots_pending()
+    }
+
+    fn check_own_slots(&mut self) -> Option<SlotsReport> {
+        self.check_user_slots()
     }
 
     fn read_medium(&mut self, number: u32, buffer: &mut Block) -> Result<(), DeviceError> {

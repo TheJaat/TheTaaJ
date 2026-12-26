@@ -35,10 +35,18 @@
 //! The other disks' files that are TheTaaJ's own - a system installed on
 //! one - are at /mnt/disk, /mnt/disk.2 and /mnt/disk.3, by the disk's
 //! number in `install --list` (mnt-disks-1): started from a stick, what
-//! is on the PC can be read. Only read: an installed system that is
-//! hibernated trusts that nothing on its disk has changed, and the
-//! installer may write the disk at any time. Each is looked for when it
-//! is asked for, and one installed over meanwhile is mounted anew.
+//! is on the PC can be read. An installed system's (its disk has an EFI
+//! system partition) or a hibernated one's only read: a hibernated system
+//! trusts that nothing on its disk has changed, and the installer may
+//! write the disk at any time. Any other - a disk of files - is written
+//! (j67-taajfs-1), each commit guarded against another writer meanwhile
+//! (`taajfs::device::Guard`: the superblocks must still be the ones mnt
+//! last saw). Each is looked for when it is asked for, and one installed
+//! over meanwhile is mounted anew.
+//!
+//! Started as the service "efi" instead (user/services/efi.service), with
+//! the system disk ("boot.disk") as its one name, it serves the system
+//! disk's EFI system partition, for /efi (`system_esp`).
 //!
 //! With no volume for /mnt itself it
 //! serves an empty directory that cannot be changed, so that /mnt is
@@ -82,7 +90,7 @@ use taaj::files::Files;
 use taaj::keyring::{self, KeyError, Keyring, Waiting as KeyWait};
 use taaj::sealed::{aad, unwrap, TaajCrypto, KEYD_SLOT, KEYD_VOLUME_SLOT};
 use taajfs::seal::{OpenError, Sealed};
-use taajfs::device::Look;
+use taajfs::device::{Guard, Look, Watched, WATCHED_BYTES};
 use taajfs::Cache;
 use taaj::services::{ServiceError, Services};
 use taaj::{println, Handle};
@@ -824,6 +832,12 @@ fn open_foreign(name: &str, handle: Handle, (start, count): (u64, u64), at: &str
 
 /// The two superblocks' first sectors, as they are on a disk now.
 type Supers = [[u8; SECTOR]; 2];
+const _: () = assert!(SECTOR == WATCHED_BYTES);
+
+/// The file a hibernated system's image is in (hibernate's FILE): a
+/// volume holding it is another system's, asleep, which trusts that
+/// nothing on its disk changes until it wakes.
+const HIBERNATION_IMAGE: &str = "var/hibernate";
 
 /// Where the TaajFS volume on `disk` is, if there is one in the clear,
 /// and its superblocks. Says nothing: most disks have none, and each
@@ -848,6 +862,35 @@ fn supers(disk: &Disk, start: u64) -> Option<Supers> {
     Some(supers)
 }
 
+/// Why the plain TaajFS volume on another disk, mounted in `store` only
+/// to be read, is to stay so (j67-taajfs-1) - None: it is written.
+///
+/// - **An installed system's**: its disk has an EFI system partition, so
+///   it starts by itself (`install` made it, or another machine's
+///   installer). mnt-disks-1's reasons stand: the installer may write it
+///   at any time, and a system's files are its own; a repair from a stick
+///   that needs to write one is for its own change.
+/// - **Hibernated**: the volume holds a hibernation image. The system on
+///   it trusts that nothing on its disk changes until it wakes.
+/// - **A disk only to be read** (its driver says so).
+///
+/// Else it is a disk of files - made by `tfstool` or by another TheTaaJ
+/// for files alone - and written, guarded against another writer by
+/// `Guard`.
+fn only_read(disk: &Disk, store: &mut impl Store) -> Option<&'static str> {
+    let Ok((sectors, protected)) = disk.info() else { return Some("its driver does not say what the disk is") };
+    if protected {
+        return Some("the disk is read-only");
+    }
+    if taajfs::partition::find_esp(sectors, &mut |lba, out| disk.read(lba, out).is_ok()).is_some() {
+        return Some("an installed system's (its disk has an EFI system partition)");
+    }
+    if store.stat(HIBERNATION_IMAGE).is_ok() {
+        return Some("a system hibernated on it (/var/hibernate is there)");
+    }
+    None
+}
+
 /// The disks besides the system's, by their names in the registry (K76).
 const OTHER_DISKS: [&str; DISKS] = ["install.disk", "install.disk.2", "install.disk.3"];
 
@@ -862,10 +905,14 @@ struct OtherDisks {
     /// (k184-rest-2: made by mkvol), read-write: its superblocks change
     /// with each commit, so it is there while its disk is.
     sealed: [bool; DISKS],
-    /// Each one mounted: where its volume starts, and its superblocks
-    /// then. Nobody writes such a disk but the installer, so while they
-    /// are the same it is the same volume.
+    /// Each one mounted only to be read: where its volume starts, and
+    /// its superblocks then. Nobody writes such a disk but the installer,
+    /// so while they are the same it is the same volume.
     mounted: [Option<(u64, Supers)>; DISKS],
+    /// Each one mounted to be written (j67-taajfs-1): where its volume
+    /// starts, and the superblocks it was last seen with - at the mount,
+    /// then as mnt itself wrote them (`Guard`).
+    written: [Option<(u64, Watched)>; DISKS],
     /// The superblocks of one that did not mount: said once, not at each
     /// listing.
     refused: [Option<Supers>; DISKS],
@@ -883,16 +930,41 @@ impl OtherDisks {
         }
         let at = mount_name(STICKS + n);
         let window = Window::new(abi::block::SECTORS_MAX).ok()?;
-        match DiskStore::mount(Look(Region::new(disk, window, start, count))) {
-            Ok(store) => {
-                println!("[mnt] ready: disk {}'s TaajFS at sectors {start} to {}, at /mnt/{at}, read only", n + 1, start + count - 1);
-                self.mounted[n] = Some((start, supers));
-                Some(Mounted { volume: Box::new(store), read_only: true })
-            }
+        let mut store = match DiskStore::mount(Look(Region::new(disk, window, start, count))) {
+            Ok(store) => store,
             Err(error) => {
                 println!("[mnt] disk {}'s TaajFS did not mount: {error}", n + 1);
                 self.refused[n] = Some(supers);
-                None
+                return None;
+            }
+        };
+        let last = start + count - 1;
+        match only_read(&Disk::new(handle), &mut store) {
+            Some(why) => {
+                println!("[mnt] ready: disk {}'s TaajFS at sectors {start} to {last}, at /mnt/{at}, read only", n + 1);
+                println!("[mnt] disk {}: only read - {why}", n + 1);
+                self.mounted[n] = Some((start, supers));
+                Some(Mounted { volume: Box::new(store), read_only: true })
+            }
+            None => {
+                drop(store);
+                let window = Window::new(abi::block::SECTORS_MAX).ok()?;
+                let mounted = Guard::new(Region::new(Disk::new(handle), window, start, count))
+                    .map_err(|error| alloc::format!("{error}"))
+                    .and_then(|(guard, watched)| DiskStore::mount(guard).map(|store| (store, watched)).map_err(|error| alloc::format!("{error}")));
+                match mounted {
+                    Ok((mut store, watched)) => {
+                        store.set_clock(taaj::realtime_ns);
+                        println!("[mnt] ready: disk {}'s TaajFS at sectors {start} to {last}, at /mnt/{at}, read-write", n + 1);
+                        self.written[n] = Some((start, watched));
+                        Some(Mounted { volume: Box::new(store), read_only: false })
+                    }
+                    Err(error) => {
+                        println!("[mnt] disk {}'s TaajFS did not mount to be written: {error}", n + 1);
+                        self.refused[n] = Some(supers);
+                        None
+                    }
+                }
             }
         }
     }
@@ -933,12 +1005,16 @@ impl OtherDisks {
         if self.sealed[n] {
             return self.disks[n].is_some();
         }
+        if let (Some(handle), Some((start, watched))) = (self.disks[n], &self.written[n]) {
+            return !watched.replaced() && supers(&Disk::new(handle), *start).is_some_and(|now| watched.still(&now));
+        }
         let (Some(handle), Some((start, then))) = (self.disks[n], &self.mounted[n]) else { return false };
         supers(&Disk::new(handle), *start).is_some_and(|now| now == *then)
     }
 
     fn left(&mut self, n: usize) {
         self.mounted[n] = None;
+        self.written[n] = None;
         self.sealed[n] = false;
         println!("[mnt] disk {}: gone, or installed over - no longer at /mnt/{}", n + 1, mount_name(STICKS + n));
     }
@@ -1044,6 +1120,60 @@ impl Sticks for UsbSticks {
     }
 }
 
+/// The system disk's name in the registry: the efi service's one name.
+const SYSTEM_DISK: &str = "boot.disk";
+
+/// The system disk's EFI system partition (j67-taajfs-1; K132, K133,
+/// K134): the kernels, their signatures, `boot.state` and `menu.cfg`.
+/// mnt started as the service "efi" serves it, and is the one writer of
+/// it while the system runs - `kernels` writes through it, and so does
+/// the machine's shell; ordinary programs are not given "efi" (their
+/// manifests do not name it), and a user's session never is. Two
+/// writers of one FAT who do not know of each other is how a FAT is
+/// damaged (entry 320's reason for leaving it out of /mnt). The loaders
+/// write `boot.state` too, before the system runs; after a resume from
+/// hibernation the service is started again (it uses the system disk),
+/// so what it knows of the partition is read again.
+fn system_esp(services: &Services) -> Option<FatStore<DiskSectors>> {
+    let handle = services.lookup(SYSTEM_DISK).inspect_err(|error| println!("[efi] cannot ask for the system disk: {}", error.describe())).ok()?;
+    let disk = Disk::new(handle);
+    let Ok((sectors, protected)) = disk.info() else {
+        println!("[efi] the system disk's driver does not answer: /efi is empty");
+        return None;
+    };
+    let Some((start, count)) = taajfs::partition::find_esp(sectors, &mut |lba, out| disk.read(lba, out).is_ok()) else {
+        println!("[efi] the system disk has no EFI system partition (not an installed disk): /efi is empty");
+        return None;
+    };
+    let last = start + count - 1;
+    if protected {
+        println!("[efi] the system disk is read-only: its EFI system partition is not served");
+        return None;
+    }
+    let window = share("the system disk")?;
+    let mut boot = [0u8; SECTOR];
+    if disk.read(start, &mut boot).is_err() {
+        println!("[efi] cannot read the EFI system partition: /efi is empty");
+        return None;
+    }
+    match FatStore::mount(DiskSectors { disk, window, start, sectors: count, boot }) {
+        Ok(mut store) => {
+            store.set_clock(taaj::realtime_ns);
+            println!(
+                "[efi] ready: the system disk's EFI system partition, {:?} at sectors {start} to {last}, {} of {} KiB free, at /efi",
+                store.kind(),
+                store.free_bytes() / 1024,
+                store.total_bytes() / 1024
+            );
+            Some(store)
+        }
+        Err(error) => {
+            println!("[efi] the EFI system partition, sectors {start} to {last}: {error}: /efi is empty");
+            None
+        }
+    }
+}
+
 fn main() -> i64 {
     let Some(requests) = taaj::startup_handle(0) else {
         println!("[mnt] started without a request channel");
@@ -1054,6 +1184,15 @@ fn main() -> i64 {
     // the requests it died serving, a page - it has no disks.)
     let registry = taaj::startup_handle(2).filter(|&handle| taaj::memory_size(handle).is_err());
     let services = registry.map(Services::new);
+    // Started as "efi" (j67-taajfs-1): its namespace is the system disk.
+    // Asked by listing the names, not by looking one up: a name looked
+    // for and not there is said in the log, at every start of mnt.
+    if let Some(services) = services.as_ref().filter(|services| services.list().is_ok_and(|names| names.iter().any(|name| name == SYSTEM_DISK))) {
+        return match system_esp(services) {
+            Some(mut store) => serve::serve("efi", &mut store, requests, look),
+            None => serve::serve("efi", &mut Nothing { root: true }, requests, look),
+        };
+    }
     // The file service (K184: an encrypted volume's key), the sixth, and
     // keyd (tfs-crypt-4: the key of a volume with a keyd slot; it may not
     // have started yet, and is asked only when it is needed). mnt keeps
@@ -1086,7 +1225,7 @@ fn main() -> i64 {
     });
     // USB sticks, at /mnt/usb, /mnt/usb.2 ...: looked for as they are
     // asked for (mnt is a service; there is no "each run" to look in).
-    let sticks = UsbSticks { services, looked: [None; STICKS], mounted: [None; STICKS], unknown: [None; STICKS], others: OtherDisks { disks, base: base_disk, sealed: [false; DISKS], mounted: [None; DISKS], refused: [None; DISKS] }, files, keyring };
+    let sticks = UsbSticks { services, looked: [None; STICKS], mounted: [None; STICKS], unknown: [None; STICKS], others: OtherDisks { disks, base: base_disk, sealed: [false; DISKS], mounted: [None; DISKS], written: [const { None }; DISKS], refused: [None; DISKS] }, files, keyring };
     let mut mounts = Mounts::new(base, sticks);
     serve::serve("mnt", &mut mounts, requests, look)
 }

@@ -1,11 +1,11 @@
-/* The `block` protocol, version 3. The disk's driver protocol (abi::block): what fs and init ask blk, ahci, nvme or usb, a sector of 512 bytes at a time or many at once through a memory object. Every request comes with a channel for the answer first. Read, Stall, Crash and CrashAt are a byte and a u64; the answer is a status (0 OK, 1 IO_ERROR, 2 OUT_OF_RANGE, 3 READ_ONLY, 4 BAD_REQUEST, 5 NO_MEDIUM, 6 UNSUPPORTED) and a payload.
+/* The `block` protocol, version 4. The disk's driver protocol (abi::block): what fs and init ask blk, ahci, nvme or usb, a sector of 512 bytes at a time or many at once through a memory object. Every request comes with a channel for the answer first. Read, Stall, Crash and CrashAt are a byte and a u64; the answer is a status (0 OK, 1 IO_ERROR, 2 OUT_OF_RANGE, 3 READ_ONLY, 4 BAD_REQUEST, 5 NO_MEDIUM, 6 UNSUPPORTED) and a payload.
  * Written by tools/idl from idl/block.idl: change that, not this. */
 #ifndef TAAJ_PROTOCOL_BLOCK_H
 #define TAAJ_PROTOCOL_BLOCK_H
 
 #include <taaj/wire.h>
 
-#define BLOCK_VERSION 3
+#define BLOCK_VERSION 4
 #define BLOCK_OP_VERSION 0
 #define BLOCK_OP_INFO 1
 #define BLOCK_OP_READ 2
@@ -18,6 +18,7 @@
 #define BLOCK_OP_CRASH_AT 9
 #define BLOCK_OP_SHUT_DOWN 10
 #define BLOCK_OP_DISCARD 11
+#define BLOCK_OP_WRITE_MANY_FUA 13
 
 /* The client's version of the protocol; the service answers with its own (a reply of a byte, 0, and its version as a u16), or closes the answer if it serves none older. Handles: answer. Its length, or 0 if it does not fit. */
 static inline size_t block_version_encode(unsigned char *out, size_t room, uint16_t version)
@@ -153,8 +154,21 @@ static inline size_t block_discard_encode(unsigned char *out, size_t room, uint6
     return at;
 }
 
-/* What Info is answered; since version 2 (K10), how many requests the driver takes at once - 1 for one that answers each before it reads the next; since version 3 (J117), whether it takes Discard (1) or not (0), the sectors a discard is best aligned to and a multiple of (its granularity, at least 1), and the most sectors one Discard may name. A client reading only the first fields still works. Handles: none. Its length, or 0 if it does not fit. */
-static inline size_t block_described_encode(unsigned char *out, size_t room, uint8_t status, uint64_t sectors, uint8_t read_only, uint8_t depth, uint8_t discard, uint32_t discard_granularity, uint32_t discard_max)
+/* Since version 4 (j115-commit-2): as WriteMany - the same fields and memory object - but answered only once its sectors are on the medium, not in the disk's cache (the disk's Force Unit Access: what a Flush after the write would give, for this write alone). Says nothing of any other write. Only where Described says the disk takes it - UNSUPPORTED elsewhere; only on the channel that may write. (Request 12, abi::block's FAIL, is a test's, and not described here.) Handles: answer, memory. Its length, or 0 if it does not fit. */
+static inline size_t block_write_many_fua_encode(unsigned char *out, size_t room, uint64_t first, uint32_t count)
+{
+    size_t at = 0;
+    if (!taaj_put_u8(out, room, &at, 13))
+        return 0;
+    if (!taaj_put_u64(out, room, &at, first))
+        return 0;
+    if (!taaj_put_u32(out, room, &at, count))
+        return 0;
+    return at;
+}
+
+/* What Info is answered; since version 2 (K10), how many requests the driver takes at once - 1 for one that answers each before it reads the next; since version 3 (J117), whether it takes Discard (1) or not (0), the sectors a discard is best aligned to and a multiple of (its granularity, at least 1), and the most sectors one Discard may name; since version 4 (j115-commit-2), whether it takes WriteManyFua (1) or not (0). A client reading only the first fields still works: one that wants the later ones checks the answer's length (abi::block::INFO_SIZE_V2, INFO_SIZE_V3, INFO_SIZE), as version 3's servers answer without the last byte. Handles: none. Its length, or 0 if it does not fit. */
+static inline size_t block_described_encode(unsigned char *out, size_t room, uint8_t status, uint64_t sectors, uint8_t read_only, uint8_t depth, uint8_t discard, uint32_t discard_granularity, uint32_t discard_max, uint8_t write_many_fua)
 {
     size_t at = 0;
     if (!taaj_put_u8(out, room, &at, status))
@@ -170,6 +184,8 @@ static inline size_t block_described_encode(unsigned char *out, size_t room, uin
     if (!taaj_put_u32(out, room, &at, discard_granularity))
         return 0;
     if (!taaj_put_u32(out, room, &at, discard_max))
+        return 0;
+    if (!taaj_put_u8(out, room, &at, write_many_fua))
         return 0;
     return at;
 }

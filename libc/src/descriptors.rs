@@ -37,7 +37,7 @@ use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::cell::UnsafeCell;
-use core::ffi::{c_char, c_int, c_long, c_void, CStr};
+use core::ffi::{c_char, c_int, c_long, c_uint, c_void, CStr};
 use core::ptr;
 use core::sync::atomic::Ordering;
 
@@ -175,8 +175,28 @@ pub(crate) struct State {
 /// holds only this one.
 static INPUT: Mutex<Option<taaj::Input>> = Mutex::new(None);
 
-fn read_input(out: &mut [u8]) -> usize {
-    INPUT.lock().get_or_insert_with(taaj::input).read(out)
+/// Standard input (or /dev/tty) read: up to `out.len()` bytes, waiting
+/// until there are some; 0 at the end. -1 with EINTR if a handler
+/// installed without SA_RESTART ran on this thread while it waited
+/// (eintr-1, interrupt.rs): the wait is made here, on the channel, and
+/// the read only once a read would not wait. (A keyboard is asked for
+/// its line by `ready`, once, as by `read`.)
+fn read_input(out: &mut [u8]) -> isize {
+    let unless = crate::interrupt::Unless::restartable();
+    let mut input = INPUT.lock();
+    let input = input.get_or_insert_with(taaj::input);
+    loop {
+        let (bytes, ended) = input.ready();
+        let channel = input.handle();
+        if bytes || ended || channel.is_none() {
+            return input.read(out) as isize;
+        }
+        if let Some(channel) = channel {
+            if unless.wait_ready(channel) == Err(Error::Interrupted) {
+                return fail(crate::errno::EINTR);
+            }
+        }
+    }
 }
 
 /// Whether reading standard input would not wait - `(bytes, ended)` -
@@ -243,6 +263,11 @@ impl State {
         while let Ok((length, count)) = taaj::receive(channel, &mut message, &mut handles) {
             let handle = (count == 1).then_some(handles[0]);
             let entry = Entry::decode(&message[..length]).filter(|entry| entry.has_handle() == handle.is_some());
+            // The parent's umask (J122): this program's from the start.
+            if let Some(Entry::Mask { mask }) = entry {
+                crate::mask::set(u32::from(mask));
+                continue;
+            }
             // One of the parent's mounts: kept for the namespace, below.
             if let (Some(Entry::Mount { path }), Some(handle)) = (&entry, handle) {
                 if let Ok(directory) = taaj::files::File::from_handle(handle) {
@@ -455,25 +480,39 @@ pub(crate) unsafe fn text<'a>(path: *const c_char) -> Result<&'a str, c_int> {
 /// 17) and its memory store share.
 pub const NAME_MAX: usize = taaj::files::COMPONENT_MAX;
 
-/// `open(path, flags)`: what the C function `open` calls (libc/c/fcntl.c
-/// - it takes `...`, for a third argument nothing here uses).
+/// `open(path, flags)`, a file it makes 0666 less the umask: for this
+/// library's own opens, and C's from before fcntl.c passed the mode.
 ///
 /// # Safety
 /// `path` must be null or point to a string that ends in a zero byte.
 #[no_mangle]
 pub unsafe extern "C" fn __taaj_open(path: *const c_char, flags: c_int) -> c_int {
     // SAFETY: the caller's promise, passed on.
-    unsafe { __taaj_openat(crate::at::AT_FDCWD, path, flags) }
+    unsafe { __taaj_openat_mode(crate::at::AT_FDCWD, path, flags, 0o666) }
 }
 
-/// `openat(dirfd, path, flags)`: open, with `path` taken from the
-/// directory `dirfd` is open on (at.rs) - what the C function `openat`
-/// calls (libc/c/fcntl.c).
+/// `openat(dirfd, path, flags)`: as `__taaj_open`, from `dirfd`.
 ///
 /// # Safety
 /// `path` must be null or point to a string that ends in a zero byte.
 #[no_mangle]
 pub unsafe extern "C" fn __taaj_openat(dirfd: c_int, path: *const c_char, flags: c_int) -> c_int {
+    // SAFETY: the caller's promise, passed on.
+    unsafe { __taaj_openat_mode(dirfd, path, flags, 0o666) }
+}
+
+/// `openat(dirfd, path, flags, mode)`: open, with `path` taken from the
+/// directory `dirfd` is open on (at.rs) - what the C functions `open`
+/// and `openat` call (libc/c/fcntl.c), `mode` their third argument
+/// (read only with O_CREAT). A file made here gets `mode` less the
+/// umask (J122, `mask::plan`): the service makes every file 0644, so a
+/// mode that comes to anything else is set once the file is made - and
+/// only if it was made here, never on one that was there.
+///
+/// # Safety
+/// `path` must be null or point to a string that ends in a zero byte.
+#[no_mangle]
+pub unsafe extern "C" fn __taaj_openat_mode(dirfd: c_int, path: *const c_char, flags: c_int, mode: c_uint) -> c_int {
     // SAFETY: the caller's promise.
     let name = match unsafe { text(path) } {
         Ok(name) => name,
@@ -525,7 +564,7 @@ pub unsafe extern "C" fn __taaj_openat(dirfd: c_int, path: *const c_char, flags:
                 },
             }
         };
-        let mut opened = open_as(flags);
+        let mut opened = open_making(flags, mode, &open_as);
         // A directory opened only to read, without O_DIRECTORY, is opened
         // as with it (open-dir-1), as Linux does: POSIX's EISDIR is for
         // opening one to write. CPython's shutil.rmtree, os.fwalk and
@@ -560,6 +599,37 @@ pub unsafe extern "C" fn __taaj_openat(dirfd: c_int, path: *const c_char, flags:
         state.set_cloexec(slot, flags & O_CLOEXEC != 0);
         slot as c_int
     })
+}
+
+/// `open_as(flags)`, a file made by it given `mode` less the umask (J122,
+/// `mask::plan`) - open's, and posix_spawn's file actions' beyond 2. The
+/// service makes every file 0644: a mode that comes to that asks once,
+/// as before. Another is set once the file is made, and only if it was
+/// made here: with O_EXCL first where O_EXCL was not asked, so that a
+/// file made here is told from one that was there; there already, it is
+/// opened as asked (a second request, only then). Set on the open file,
+/// not by its name (renamed meanwhile, it is still the file); a store
+/// that keeps no modes refusing it does not undo the open - the file is
+/// made, as POSIX's open must leave it. Not for use inside `with` if
+/// the umask may not be taken yet: callers are in it already.
+pub(crate) fn open_making(
+    flags: c_int,
+    mode: c_uint,
+    open_as: impl Fn(c_int) -> Result<(taaj::files::File, String), FileError>,
+) -> Result<(taaj::files::File, String), FileError> {
+    use crate::mask::Plan;
+    let (opened, made_mode) = match crate::mask::plan(flags & O_CREAT != 0, flags & O_EXCL != 0, mode, crate::mask::get()) {
+        Plan::AsAsked => (open_as(flags), None),
+        Plan::Exclusive(mode) => (open_as(flags), Some(mode)),
+        Plan::ExclusiveFirst(mode) => match open_as(flags | O_EXCL) {
+            Err(FileError::Refused(taaj::files::Status::Exists)) => (open_as(flags), None),
+            made => (made, Some(mode)),
+        },
+    };
+    if let (Ok((file, _)), Some(mode)) = (&opened, made_mode) {
+        let _ = file.set_mode(mode);
+    }
+    opened
 }
 
 /// `files.open_reached(name, wanted)`: the file, and where it was opened
@@ -660,8 +730,8 @@ pub unsafe extern "C" fn read(fd: c_int, buffer: *mut c_void, count: usize) -> i
     let out = unsafe { core::slice::from_raw_parts_mut(buffer.cast::<u8>(), count) };
     // The table is let go: what is read now may wait (see STATE).
     match open {
-        Open::Input | Open::Terminal => read_input(out) as isize,
-        Open::Socket(socket) => socket.lock().read(out),
+        Open::Input | Open::Terminal => read_input(out),
+        Open::Socket(socket) => crate::sockets::read(&socket, out),
         Open::PipeRead(end) => end.read_as_asked(out),
         Open::File(file) => {
             let mut file = file.lock();
@@ -724,11 +794,13 @@ unsafe fn write_part(fd: c_int, buffer: *const c_void, count: usize, after_some:
     // The table is let go: a write may wait for room (see STATE).
     match open {
         Open::Output => output(bytes, after_some),
-        Open::Error | Open::Terminal => taaj::write_error(bytes).map_or_else(|_| fail(EIO), |_| count as isize),
+        // The terminal asked first where it is the screen (K45's SIGTTOU),
+        // its answer judged by libc (`terminal::goes_on`, k45-2).
+        Open::Error | Open::Terminal => written(taaj::write_error_judged(bytes, crate::terminal::goes_on), count),
         // The socket's lock let go before a broken pipe is said: a
         // SIGPIPE handler may use the socket (k264-2).
         Open::Socket(socket) => {
-            let sent = socket.lock().write(bytes);
+            let sent = crate::sockets::write(&socket, bytes);
             match sent {
                 Ok(count) => count as isize,
                 Err(EPIPE) => broken_pipe(!after_some),
@@ -896,14 +968,19 @@ pub unsafe extern "C" fn __taaj_file_map(fd: c_int, offset: i64, length: u64, ob
     }
     let Some(Open::File(file)) = with(|state| state.entry(fd)) else { return -1 };
     let Ok(offset) = u64::try_from(offset) else { return -1 };
-    if offset % taaj::files::MAP_ALIGN != 0 || length == 0 || length > taaj::files::MAP_MAX {
+    // Past one MAP: a paged object (J29 part 2, MAP_PAGED) - its pages
+    // read by the service as they are touched, the file's bytes as they
+    // were when it was made.
+    let paged = length > taaj::files::MAP_MAX;
+    if offset % taaj::files::MAP_ALIGN != 0 || length == 0 || length > taaj::files::PAGED_MAX {
         return -1;
     }
     let file = file.lock();
     if !file.reads() {
         return -1;
     }
-    match file.file.map(offset, length) {
+    let flags = if paged { taaj::files::MAP_PAGED } else { 0 };
+    match file.file.map_flags(offset, length, flags) {
         Ok((handle, bytes)) => {
             // SAFETY: the caller's promise; neither is null.
             unsafe {
@@ -1255,7 +1332,10 @@ pub extern "C" fn isatty(fd: c_int) -> c_int {
     let no = with(|state| match usize::try_from(fd).ok().and_then(|fd| state.table.get(fd)).and_then(Option::as_ref) {
         Some(Open::Output) if taaj::output_is_screen() => 0,
         Some(Open::Input) if taaj::input_is_keyboard() => 0,
-        Some(Open::Error | Open::Terminal) => 0,
+        // Standard error sent to a file at the keyboard (`2> FILE`,
+        // j82-shell-1) is not a terminal.
+        Some(Open::Error) if taaj::error_is_screen() => 0,
+        Some(Open::Terminal) => 0,
         Some(_) => ENOTTY,
         None => EBADF,
     });
@@ -1340,6 +1420,23 @@ pub extern "C" fn fsync(fd: c_int) -> c_int {
     }
 }
 
+/// `sync()`: what was written put on the disk (mesa-1: Mesa's ddebug
+/// driver calls it after writing a dump). What this program wrote is
+/// at the file services already but for what a service holds of a file
+/// still open (smallfiles-3, above), so every file open here is asked
+/// as fsync asks one; other programs' files are theirs to fsync. POSIX
+/// lets sync return before the writing is done, and gives it no
+/// failure to report: a file that cannot say is passed over.
+#[no_mangle]
+pub extern "C" fn sync() {
+    let files: Vec<_> = with(|state| {
+        state.table.iter().filter_map(|open| if let Some(Open::File(file)) = open { Some(file.clone()) } else { None }).collect()
+    });
+    for file in files {
+        let _ = file.lock().file.stat();
+    }
+}
+
 // fcntl's commands and flags (fcntl.h).
 const F_DUPFD: c_int = 0;
 const F_GETFD: c_int = 1;
@@ -1409,7 +1506,6 @@ pub extern "C" fn __taaj_flock(fd: c_int, operation: c_int) -> c_int {
 }
 
 extern "C" {
-    fn __taaj_handlers_run() -> core::ffi::c_ulong;
     /// signal.c: 0 a signal's default, 1 ignored, 2 caught or blocked.
     fn __taaj_signal_disposition(signal: c_int) -> c_int;
     fn raise(signal: c_int) -> c_int;
@@ -1457,25 +1553,34 @@ fn output(bytes: &[u8], after_some: bool) -> isize {
     let count = bytes.len() as isize;
     match taaj::stdout() {
         // The reader gone part way through: the count (k264-3).
-        Some(stream) if !taaj::output_is_screen() => match taaj::write_to_stream_counted(stream, bytes) {
+        // A handler without SA_RESTART ends a wait for room (eintr-1).
+        Some(stream) if !taaj::output_is_screen() => match crate::interrupt::write_stream(stream, bytes, &crate::interrupt::Unless::restartable()) {
             Ok(()) => count,
             Err((went, error)) => crate::pipes::went_or(went, error, after_some),
         },
-        _ => taaj::write(bytes).map_or_else(|_| fail(EIO), |_| count),
+        _ => written(taaj::write_judged(bytes, crate::terminal::goes_on), count as usize),
     }
 }
 
-/// For a lock's wait (locks-2): whether a signal's handler has run since
-/// the wait began - POSIX's EINTR. A signal that only came, blocked, and
-/// was kept pending (signal.c) interrupts the wait too, but it waits on.
-fn handler_ran() -> impl FnMut() -> bool {
-    // SAFETY: signal.c's counter, read atomically there.
-    let before = unsafe { __taaj_handlers_run() };
-    move || {
-        // SAFETY: as above.
-        let now = unsafe { __taaj_handlers_run() };
-        now != before
+/// What a write to the screen (or the log) returns: `count`, or -1 and
+/// errno - the terminal's refusal as libc says it (`terminal::refused`:
+/// EIO for an orphaned job, k45-2), EIO for a write that failed.
+fn written(result: Result<u64, taaj::Unwritten>, count: usize) -> isize {
+    match result {
+        Ok(_) => count as isize,
+        Err(taaj::Unwritten::Terminal(wait)) => fail(crate::terminal::refused(wait)),
+        Err(taaj::Unwritten::Failed(_)) => fail(EIO),
     }
+}
+
+/// For a lock's wait (locks-2): whether a signal's handler installed
+/// without SA_RESTART has run on this thread since the wait began -
+/// POSIX's EINTR (eintr-1: any handler, before). A signal that only
+/// came, blocked, and was kept pending (signal.c), or whose handler has
+/// SA_RESTART, interrupts the wait too, but it waits on.
+fn handler_ran() -> impl FnMut() -> bool {
+    let unless = crate::interrupt::Unless::restartable();
+    move || unless.ran()
 }
 
 /// This program's key for fcntl's locks (fileserver's `locks`): 64 random

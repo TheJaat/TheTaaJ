@@ -58,6 +58,12 @@
 //!   An administrator may keep one on at boot (`service enable NAME`,
 //!   sshd-boot-1): init lists it in `/etc/init/enabled` (`enabled`) and
 //!   starts it at each boot until `service disable NAME`.
+//! - `weight N`: its group's weight (K100, k100-weight-1), 1 to 10000,
+//!   100 if not said - as Linux's `cpu.weight`. The services share the
+//!   services' group of processes in proportion to their weights: a
+//!   service of weight 200 gets twice what one of 100 gets while both
+//!   are busy. Only between services: their group as a whole still gets
+//!   one share against the sessions'.
 //!
 //! `grant`, `serves`, `watch` and `finish` may end with `if FACT` or
 //! `unless FACT`: the line counts only then.
@@ -66,7 +72,9 @@
 //! read by the shell the same way: `uses NAME` for each name the program
 //! is given, or `uses NAME from OTHER` for the registry's OTHER under
 //! the program's NAME (`uses files from files.look`: the files, to read
-//! only). A program without one is given nothing.
+//! only). A program without one is given nothing. `uses jit` (jit-1) lets
+//! the program make code at run time; jit is never given under another
+//! name, nor another name as jit.
 //!
 //! `init.conf` has `start NAME` lines, in order (a name already started
 //! is passed over: `usb` comes early when it drives the disk), and
@@ -101,6 +109,9 @@ pub const FACTS: &[&str] = &[
     // That screen is QEMU's standard VGA, whose mode a driver can set
     // (K217).
     "bochs",
+    // That screen is Intel's built-in graphics, generations 9-12, whose
+    // mode a driver can set (k217-kms-1).
+    "igfx",
     // The serial port is the terminal: no display, no window.
     "serial-terminal",
     // A terminal of some kind to show text on.
@@ -130,6 +141,8 @@ pub const FACTS: &[&str] = &[
     "log",
     // The kernel's linker handle, for imaged (shlib-8).
     "linker",
+    // The kernel's jit handle (jit-1): code made at run time.
+    "jit",
     // Memory for the screen's text, kept across a terminal's restart.
     "screen-text",
     // A recovery start (K133): the least that works.
@@ -282,6 +295,9 @@ pub struct Service<'a> {
     /// given "swap" among its names - not among `uses`, which also
     /// orders restarts after a resume. `swap no REASON...` says why not.
     pub swap: bool,
+    /// Its group's weight (`weight N`, k100-weight-1):
+    /// abi::sched::WEIGHT_DEFAULT unless said.
+    pub weight: u64,
 }
 
 /// `stop after`'s default: time to save a file or two, short enough that
@@ -420,6 +436,7 @@ pub fn service<'a>(name: &'a str, text: &'a str) -> Result<Service<'a>, Error> {
         when_asked: false,
         config_windows: Vec::new(),
         swap: true,
+        weight: abi::sched::WEIGHT_DEFAULT,
     };
     let mut program = false;
     let mut swap_said = false;
@@ -512,6 +529,13 @@ pub fn service<'a>(name: &'a str, text: &'a str) -> Result<Service<'a>, Error> {
                 }
                 _ => return Err(fail("stop never, or stop after SECONDS")),
             },
+            "weight" => {
+                let [_, weight] = words[..] else { return Err(fail("weight N")) };
+                service.weight = number(weight).map_err(fail)?;
+                if !(abi::sched::WEIGHT_MIN..=abi::sched::WEIGHT_MAX).contains(&service.weight) {
+                    return Err(fail("weight: 1 to 10000"));
+                }
+            }
             "start" => match words[..] {
                 [_, "when-asked"] => service.when_asked = true,
                 _ => return Err(fail("start when-asked")),
@@ -581,12 +605,24 @@ fn no_swap(words: &[&str], said: &mut bool) -> Result<(), &'static str> {
 pub fn manifest(text: &str) -> Result<Vec<(&str, &str)>, Error> {
     let mut uses = Vec::new();
     let mut swap_said = false;
+    let mut full_said = false;
     for (line, words) in lines(text) {
         match words[..] {
             ["uses", name] => uses.push((name, name)),
+            // The jit handle (jit-1) only under its own name: libc asks
+            // for "jit", and a manifest says plainly that its program
+            // may make code.
+            ["uses", name, "from", other] if (name == JIT_NAME) != (other == JIT_NAME) => {
+                return Err(Error { line, what: "jit is given only as itself: uses jit" })
+            }
             ["uses", name, "from", other] => uses.push((name, other)),
             ["uses", ..] => return Err(Error { line, what: "uses NAME, or uses NAME from OTHER" }),
             ["swap", ..] => no_swap(&words, &mut swap_said).map_err(|what| Error { line, what })?,
+            // k125-lock-1: its windows may cover the screen when it asks
+            // (`fullscreen`, below) - once, and nothing after the word.
+            ["fullscreen"] if !full_said => full_said = true,
+            ["fullscreen"] => return Err(Error { line, what: "a second fullscreen line" }),
+            ["fullscreen", ..] => return Err(Error { line, what: "fullscreen, alone" }),
             _ => return Err(Error { line, what: "not a line a manifest has" }),
         }
     }
@@ -599,6 +635,28 @@ pub fn manifest(text: &str) -> Result<Vec<(&str, &str)>, Error> {
 /// so a developer's signed list (devsign, K106) need not name it.
 pub fn swaps(text: &str) -> bool {
     !lines(text).any(|(_, words)| words.first() == Some(&"swap"))
+}
+
+/// Whether a program whose manifest is `text` may make its windows
+/// cover the whole screen when it asks (K125, k125-lock-1): its manifest
+/// says `fullscreen`. Not a name: whoever starts it tells the display,
+/// with the program's own door (`gui::protocol::PROGRAM`). Without it,
+/// only the user's Super+F makes its window full screen.
+pub fn fullscreen(text: &str) -> bool {
+    lines(text).any(|(_, words)| words[..] == ["fullscreen"])
+}
+
+/// The jit handle's name (jit-1): code made at run time - MEMORY_PROTECT's
+/// read and run, which libc's mprotect and mmap ask with PROT_EXEC. A
+/// program is given it only if its manifest says `uses jit`; whoever
+/// starts it adds nothing (unlike "swap"), and under no other name.
+pub const JIT_NAME: &str = "jit";
+
+/// Whether a program whose manifest is `text` may make code at run time
+/// (jit-1): it says `uses jit`. A manifest that cannot be read gives
+/// nothing.
+pub fn uses_jit(text: &str) -> bool {
+    manifest(text).is_ok_and(|uses| uses.contains(&(JIT_NAME, JIT_NAME)))
 }
 
 /// The name a heap that may be swapped is given (swap-default-1).

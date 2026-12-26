@@ -36,7 +36,10 @@
 //!   - `net`: network adapters (CDC-ECM): finding one, its address, its
 //!     notifications, and its frames put back together (usbnet-1).
 //!   - `audio`: a USB Audio Class 1 speaker's descriptors and requests,
-//!     and how its stream is cut into isochronous packets (K240).
+//!     and how its stream is cut into isochronous packets (K240); a
+//!     microphone's setting found the same way (usb-mic-1).
+//!   - `mic`: a microphone's packets asked for, one an interval, and
+//!     each one's length said to its class driver (usb-mic-1).
 //!
 //! All of it is written against `xhci::Bus` and tested on the host
 //! against a simulated controller with simulated devices (`tests/`).
@@ -53,6 +56,7 @@ pub mod net;
 pub mod rndis;
 pub mod serial;
 pub mod disks;
+pub mod mic;
 pub mod storage;
 pub mod uvc;
 pub mod suspend;

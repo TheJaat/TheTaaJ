@@ -1,0 +1,85 @@
+# ports-32-jit-1 (M9, K175, K251, jit-1): code made at run time and register messages on the 32-bit ports - i686, ARMv7 and RV32
+
+*Journal entry · TheJat-WSL, 2026-12-25. TheTaaJ and TheKernel `ports-32-jit-1`, made at origin/ports-32-1 (TheTaaJ d668d3d9d, TheKernel 7d5fa032), with origin/k251-regs-1 (TheTaaJ 85c52177e, TheKernel 0afa55df; it brings ipcbench-ways-1) and origin/jit-1 (TheTaaJ ba414cf72, TheKernel 5cd53ded) merged in, for the one-batch stack. TheKernel: paging.rs (the three formats' W^X arms, tests), process.rs (the cache step on the way to code), arch/arm/mmu.rs (code_written's stride), syscall.rs (dispatch_block), the three 32-bit trap paths, abi (regs::BLOCK_OUT, block_out), boot_i686.rs (the jit handle), programs.rs, selftest/user.rs (`jit`), i686-test.sh, armv7-test.sh, riscv32-test.sh. TheTaaJ: user/src/lib.rs (syscall6_regs for the 32-bit CPUs and a fallback), user/src/bin/jitrun.rs and regscheck.rs (new), libc/programs/jitcheck.c.*
+
+## Step 0: what was there
+
+- No item row of its own: jit-1 is K230's decision (the user's option A), K251's register messages are K251 step 1's (era-13), the ports are K175's (era-28). Their journals: NNN-jit-1 ("Formats of the other lanes' ports (i686's PAE, armv7, s390x, mips, sparc) are not in paging.rs on main: their lanes add their arm to this one function"), NNN-k251-regs-1 (the register table names x86_64, AArch64, RISC-V 64 and LoongArch; every other CPU answers UnknownCall: "nothing done"), NNN-ports-32-1.
+- Branches: origin/jit-1, origin/k251-regs-1 and origin/ports-32-1, none in main (`git merge-base --is-ancestor`), no other branch for W^X or register messages on a 32-bit CPU. origin/stack-g6-1 (78cf92393 / b1bfe4b1) had merged jit-1 and k251-regs-1 against main and group 6; its merge messages say what the final stack takes (call::LAST = CHANNEL_REPLY_RECEIVE_REGS, 113; fuzz NUMBERS 118) and that "the port formats' arms ... come with the ports (S3)". Those resolutions were reused here.
+- Before this branch, on the ports: the 32-bit trap paths called plain `syscall::dispatch`, so 112 and 113 were UnknownCall; and `paging::Format::user_writable_and_executable` had no arm for X86Pae, ArmLpae or Sv32 (ports-32-1 predates jit-1).
+
+## What was done
+
+**1. The merges.** TheKernel: k251-regs-1 (fdd4e4ce) - one conflict, RV64's ecall in arch/riscv64/traps.rs: ports-32-1 made the frame's registers `Reg` (usize, shared with RV32), k251-regs-1 added the write-back; both kept (the arguments widened from Reg, the answer narrowed back, a1 to a5 written word by word). jit-1 (f5b22a02) - paging.rs: ports-32-1's `Table` get/set (4- and 8-byte entries), `OutOfRange`, `table_entry_for_user`'s level and the tree's own big page against jit-1's W^X; all kept (map: the format's `holds`, then W^X on the leaf entry, which is then the entry set; split: `covers(2)`, then W^X; jit-1's split test through Table's set/get). TheTaaJ: k251-regs-1 (d45367e6c) - user/src/lib.rs, ports-32-1's syscall6 for seven CPUs and k251-regs-1's syscall6_regs for three, both kept; jit-1 (46dc9dbab) - the gitlink only. servicefile's tests pass after the merges (54 + 6).
+
+**2. W^X on the 32-bit formats (TheKernel 6f6e9581).** Each arm reads the CPU's own bits:
+
+| Format | Writable by a program | Runnable by a program |
+|---|---|---|
+| X86Pae (i686 PAE) | U/S (bit 2) and R/W (bit 1) | NX (bit 63) clear - and only where the CPU has NX (`X86_NO_EXECUTE`, from mm::init on i686 as on x86_64) |
+| ArmLpae (LPAE long descriptors) | AP[2:1] = 01: AP[1] (bit 6, PL0) set, AP[2] (bit 7, read-only) clear | XN (bit 54) clear; PXN (53) is the kernel's, not asked |
+| Sv32 | U (bit 4) and W (bit 2) | X (bit 3) |
+
+So `PageTables::map` and `split` refuse a program's page writable and runnable on every port. jit-1's two loops over the formats run over `W_XOR_X_SHAPES` (SHAPES and Sv32: Sv32's big page is 4 MiB, so the tests step by `covers(2)` and take 4 MiB-aligned frames); the per-format bit test takes each port's bits away one at a time and reads `leaf_entry`'s data, code and both back through each arm. K175's PAE, LPAE and Sv32 tests had mapped program pages writable and runnable (Bugs, 1).
+
+**3. The instruction caches on the way to code (TheKernel 303a01e2, e1647b69).** jit-1's RW to RX is two steps under one walk mark (read-only and a shootdown; the caches; runnable and a shootdown). Per port:
+- **ARMv7:** each page made code goes through `mmu::code_written` as on AArch64 - DCCMVAU over the page's lines, DSB, ICIALLUIS and BPIALLIS (inner shareable: every CPU), DSB, ISB - before the page is mapped to run, through the kernel's own mapping of the frame (`mm::with_page`: the direct map, or a temporary mapping for a frame of high memory, where `phys_to_virt` would panic). Before this branch ARMv7 took the "no address" path, `code_written(null, 0)`, which cleaned no line (Bugs, 2). And the stride is the CPU's smallest data cache line from CTR's DminLine, not a fixed 32 bytes (Bugs, 3).
+- **RV32:** `fence.i` on this hart and the SBI's remote `fence.i` on every other hart (smp.rs's `fence_i_others`, the harts' masks 32 bits wide since k175-rv32-2), once, between the two shootdowns - RV64's path, now said for both.
+- **i686:** nothing beyond the TLB shootdowns: the PC keeps instruction fetches coherent with writes.
+`process::code_cache_steps` counts the steps (one a page on AArch64 and ARMv7, one a call elsewhere): QEMU's translated code follows writes by itself, so a step left out shows in no program's answer - only in the count the kernel's check asks for.
+
+**4. The jit handle and a check on each port's boot (TheKernel 303a01e2, TheTaaJ 22f1ee2c0).** i686's own `start_init` now offers init the jit handle (`ipc::offer_jit`); ARMv7 and RV32 use main.rs's `start_init`, which jit-1 already changed. The ports' boots have no disk of C programs (ARMv7, RV32) or run them only in i686's disk boot, so `selftest::user`'s new `jit` (i686, ARMv7, RV32) checks in the kernel's own boot:
+- a program's page writable and runnable is refused by `PageTables::map` in the CPU's format (at a program's address in the kernel's tables: refused before any table is made). Not on a PC CPU without NX - QEMU's default `qemu32` has none, and there no entry can keep a page from running; the line says so;
+- `jitrun` (new, user/src/bin/jitrun.rs) started with the jit handle as its first handle: `return 42` written into reserved read-write memory, refused with handle 0 and with a number past its own, made code, run, read back; read-write, read-only and none refused afterwards, an access past READ_EXECUTE InvalidArgument, still 42; `return 7` from read-only to code: 7. Started with no handle: READ_EXECUTE refused with every handle number below 64, the page still writable;
+- two cache steps counted; twice, no frame leaked.
+jitcheck.c gained `return VALUE` for i686 (x86_64's bytes) and ARMv7 (A32 `mov r0, #VALUE; bx lr`) - its `#error` stopped cprogs-i686 and cprogs-armv7 once jit-1 put it in C_PROGRAMS - and its raw MEMORY_PROTECT through the 32-bit CPUs' argument block, so jitdeny asks the kernel past libc there too. i686-test's new **jit boot** (the disk boot's machine with `-cpu qemu32,+nx`) runs jitcheck and jitdeny from the disk, as jit64-test does, and finds the kernel's check refusing W^X with NX on.
+
+**5. K251's register messages on the ports (TheKernel 4ef43c75, TheTaaJ b66ee586d).** A 32-bit CPU takes its six arguments as a block of u64s in memory (abi::Arguments), so its "registers" are the block's words. `syscall::dispatch_block`, now the three trap paths' one entry, reads the block as before, calls `dispatch_returning_args` (112 and 113 answered), and after a call `returns_args` names writes `args[1..6]` back at the block's byte 8 - words 1 to 5 (`abi::regs::BLOCK_OUT`, `block_out`: little-endian, word 0, the handle, untouched). The whole 32-byte message both ways, as on the 64-bit CPUs, and its bytes are the block's own bytes. The block's 40 bytes are checked writable first (`check_writable_waiting`): a block the kernel could not write back to is BadAddress before anything is sent or taken, so no answer is lost to it. user/src/lib.rs's `syscall6_regs` for i686, ARMv7 and RV32 builds the block as mutable memory (`as_mut_ptr`: the kernel writes it) and reads words 1 to 5 back; for PowerPC64, s390x, MIPS64 and SPARC64 (programs built, no kernel writing back yet) it answers UnknownCall without a system call, and `call` takes the way through memory (Bugs, 4).
+- **regscheck** (new, user/src/bin/regscheck.rs), in the ports' user check: one channel, a server thread in `reply_receive_regs`, requests of 0 to 32 bytes by `call_regs` and by `call_in_memory`; each answer fills the rest of the 32 bytes from its request's bytes and its place, so every word carries its own bytes both ways and a word written to the wrong slot, or not at all, is a wrong answer; SENT read back from the length's word after a call that went (a 2-byte request: SENT is 1), NOT_SENT after a 33-byte one refused (a kernel that wrote nothing back would leave 33 there).
+- i686's jit boot also types `with programs ipcbench ways`: ipcbench's own both-ways checks (the register messages "the same answers as messages in memory, 0 to 32 bytes") through the block (Bugs, 5).
+
+## Bugs
+
+1. **K175's paging tests mapped program pages writable and runnable.**
+   - **Evidence:** with the ports' arms, nine paging tests failed: "called `Result::unwrap()` on an `Err` value: WritableAndExecutable" (pae_leaves_are_x86_64s_bit_for_bit, lpae_entries_are_aarch64s_descriptors, sv32_megapages_split_into_1024_pages, pae_processes_share_the_kernel_half_from_2_gib and five more).
+   - **Cause:** their fixtures' program pages were `USER | WRITABLE | OWNED` (or `USER | WRITABLE`) without NO_EXECUTE - the same as jit-1's Bug 1 for main's formats.
+   - **Fix:** NO_EXECUTE added; the two bit-for-bit comparisons (PAE against x86_64, LPAE against AArch64) take a code set (`USER | OWNED`) beside the data set.
+   - **Proof:** paging's 66 host tests pass.
+2. **ARMv7's way to code cleaned no data cache line.**
+   - **Evidence:** jit-1's protect_memory called `mmu::code_written(core::ptr::null(), 0)` on every CPU but AArch64; ARMv7's code_written loops `while line < end` from `start & !31` to `start + length`: no line for a length of 0, only the ICIALLUIS after it.
+   - **Cause:** jit-1 sorted the CPUs as "AArch64 by address, the rest once with no address"; ARMv7, which needs the clean by address as AArch64 does, came later (ports-32-1).
+   - **Fix:** `code_page` takes ARMv7 with AArch64 (per page, through `mm::with_page`), and the "once" path leaves it out.
+   - **Proof:** armv7-test's checks boot: "each page's data cache cleaned (DCCMVAU) and the instruction caches dropped (ICIALLUIS)", 2 steps counted; the per-page call left out (a booted mutant) panics the kernel's jit check. Real cores only, for the cache itself (Testing note).
+3. **ARMv7's code_written stepped by 32 bytes whatever the CPU's line.**
+   - **Evidence:** arch/arm/mmu.rs: "DCCMVAU, by 32-byte lines - the smallest any ARMv7 has". CTR's DminLine allows 16-byte lines (value 2).
+   - **Cause:** a fixed stride where AArch64's code_written reads CTR_EL0.
+   - **Fix:** the stride from CTR (`mrc p15, 0, rN, c0, c0, 1`, bits 19:16, log2 of the words).
+   - **Proof:** armv7-test's boots (programs' code pages and jit code both through it) pass; on a CPU with 16-byte lines, every other line would have been skipped - not one QEMU models.
+4. **k251-regs-1 left the CPUs without a kernel with no syscall6_regs.**
+   - **Evidence:** after the merge, user/src/lib.rs's `call_regs` and `reply_receive_regs` call `syscall6_regs`, defined only for x86_64, AArch64 and RISC-V 64: the user crate for i686, ARMv7, RV32, PowerPC64, s390x, MIPS64 and SPARC64 could not compile.
+   - **Cause:** k251-regs-1 was made on main, where those CPUs' programs are not built.
+   - **Fix:** the three 32-bit ones through the block (step 5); the other four answer UnknownCall without a system call.
+   - **Proof:** kernel-i686, kernel-armv7 and kernel-riscv32 build their programs.
+5. **i686-test's jit boot could not run ipcbench.**
+   - **Evidence:** the first jit boot: "unknown command: ipcbench (try help)" after jitcheck's 31 and jitdeny's 8 checks had passed; typed as `with programs ipcbench ways`, the same answer.
+   - **Cause:** two: ipcbench has no manifest and starts its other end through init, so ipcbench-test types `with programs ipcbench ...`; and it is not on the i686 disk at all (DISK_PROGRAMS and C_PROGRAMS: ipcbench-test makes its own disks with it).
+   - **Fix:** `with programs ipcbench ways`, waiting for ways' second line (TheKernel daf50fdf); i686-test.sh's fourth argument IPCBENCH, put in the jit boot's copy as bin/ipcbench, which the Makefile's i686-disk signs into /bin/signed (sign-disk-for) and i686-test passes (TheKernel ab1d6605, TheTaaJ 75e4dc3da).
+   - **Proof:** the jit boot: ipcbench's "register messages gave the same answers as messages in memory, 0 to 32 bytes" and its handle checks, both ipcbench processes exiting 0.
+
+## Tests
+
+- Host: kernel64 `cargo test --lib` 916 passed (3 ignored), paging:: 66; kernel/abi 120 (new: `a_32_bit_block_gets_words_1_to_5_back_where_they_came_from`); servicefile `cargo test --release` 54 + 6.
+- Hand mutants, host (9 of 9 killed): PAE's arm dropped; x86's R/W bit not asked (PAE and x86_64); LPAE reading PXN (53) for XN; LPAE ignoring AP[2]; Sv32's arm false; Sv32 (and Sv39-57) ignoring U; map's W^X check for 4 KiB pages only; block_out from word 0 (the wrong slots); block_out big-endian.
+- Hand mutants, booted (one `noinit` boot of the port each, 7 of 7 killed): RV32 with no write-back into the block - regscheck "FAILED (11): 0 bytes: the answer's bytes are wrong" (zeros); i686 written back at word 0 - regscheck 11 (the answer shifted by a word); ARMv7's trap path back on plain dispatch - regscheck "FAILED (12): the kernel does not answer register messages (UnknownCall)"; ARMv7's per-page cache step left out - the kernel's jit check panics (no steps counted); RV32's fence.i step left out - the same; READ_EXECUTE without asking for the jit handle (ARMv7) - jitrun "FAILED (10): code made with a handle that is not the jit handle"; user side, RV32's syscall6_regs reading words 0 to 4 - regscheck 11. Not made: a block not writable (no check asks for one; the precheck is argued, not measured), i686's offer_jit left out (the jit boot's jitcheck would show it).
+- Boots, one at a time: **i686-test** - checks (qemu32, no NX: the jit line says so; regscheck), init, panic, disk, memory 3G and 8G (KVM) passed on the final kernel; the jit boot first failed on ipcbench (Bugs, 5), then passed alone after the fix with the disk made again (W^X refused with NX on, jitcheck 31 checks, jitdeny 8, ipcbench's both ways); **armv7-test** (checks, checks-smp2, disk, disk-smp4, init, memory-3G) passed; **riscv32-test** (checks, sbi, smp2, smp4, disk, memory 2G and 3G, init) passed - the jit line and regscheck in every checks boot, RV32's remote fence.i on 2 and 4 harts; **jit64-test** (jitcheck 31, jitdeny 8 on x86_64), **ipcbench64-test** (x86_64 and AArch64, 1 and 2 CPUs: the register messages the same both ways), **aarch64-test** and **quickboot64-test** passed.
+
+## What the 64-bit ports will need
+
+The S3 ports with programs built and no kernel yet (PowerPC64, s390x, MIPS64, SPARC64), when their kernels come:
+- **W^X:** an arm of `user_writable_and_executable` for each format (Radix, S390x, Mips, Sparc) read from its own bits, added to `W_XOR_X_SHAPES` and the per-format bit test - map and split refuse through it already.
+- **The cache step:** PowerPC64 needs `dcbst` per line, `sync`, `icbi` per line, `isync` (by address: per page in `code_page`, as ARM); s390x keeps fetches coherent (nothing, as x86); MIPS64 `synci` per line plus a hazard barrier, and on several CPUs an IPI or an instruction-cache flush on each (synci is local on older cores); SPARC64 `flush` per 8 bytes (coherent on UltraSPARC, but the pipeline must see it).
+- **Register messages:** their arguments are in registers (r3-r8, r2-r7, a0-a5, o0-o5), so their trap paths call `dispatch_returning_args` and write `args[1..6]` back to the length's and w0-w3's registers (k251-regs-1's table gains their rows), and user/src/lib.rs's `syscall6_regs` for each replaces the UnknownCall fallback. regscheck and jitrun then join their user checks, and jitrun's and jitcheck's `return VALUE` need each CPU's two instructions.
+
+## Testing note
+
+Automated: `make i686-test` (the checks boot's jit line and regscheck; the new jit boot with NX: W^X refused, jitcheck, jitdeny, `with programs ipcbench ways`), `make armv7-test`, `make riscv32-test` (jit lines and regscheck in every checks boot), `make jit64-test`, `make ipcbench64-test`, `make aarch64-test`, `make quickboot64-test`, and the host tests (`make kernel64-test`). By hand, on real ARMv7 and RV32 boards with several cores: a JIT's code run on another core right after mprotect - the instruction-cache steps QEMU cannot show.

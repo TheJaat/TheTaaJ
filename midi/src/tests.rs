@@ -702,3 +702,199 @@ fn pressure_events_are_read() {
     let kinds: Vec<Kind> = smf::read(&bytes).unwrap().events.iter().map(|e| e.kind).collect();
     assert_eq!(kinds, std::vec![Kind::Pressure(3, 90), Kind::KeyPressure(3, 60, 70), Kind::KeyPressure(3, 45, 5)]);
 }
+
+// SoundFonts (audio-k239-k242-1).
+
+use crate::sf2::{self, TestBank};
+
+fn bank(t: TestBank) -> sf2::Bank {
+    sf2::read(&t.bytes()).expect("the test bank reads")
+}
+
+/// The test bank read: its name, both presets, one region each - the
+/// drum preset's tuning the instrument's and its own added - the loop
+/// over the last period, the envelope as written.
+#[test]
+fn a_soundfont_is_read_into_presets_and_regions() {
+    let b = bank(TestBank::DEFAULT);
+    assert_eq!(b.name, "TheTaaJ test bank");
+    assert_eq!(b.samples.len(), 4000 + 46);
+    let names: Vec<(&str, u16, u16)> = b.presets.iter().map(|p| (p.name.as_str(), p.bank, p.program)).collect();
+    assert_eq!(names, [("Test sine", 0, 0), ("Test drum", 128, 0)]);
+    let melodic = b.preset(0, 0).unwrap();
+    let r = b.regions_for(melodic, 69, 100).copied().collect::<Vec<_>>();
+    assert_eq!(r.len(), 1);
+    let r = r[0];
+    assert_eq!((r.start, r.end, r.loop_start, r.loop_end, r.mode), (0, 4000, 3900, 4000, 1));
+    assert_eq!((r.rate, r.root, r.scale, r.tune), (44_000, 69, 100, 1200));
+    assert_eq!((r.attack, r.release, r.sustain, r.decay, r.delay, r.hold), (-12_000, -3986, 0, -12_000, -12_000, -12_000));
+    let drums = b.preset(128, 0).unwrap();
+    assert_eq!(b.regions_for(drums, 40, 1).next().unwrap().tune, 2400, "the preset's 12 semitones added to the instrument's");
+    // Fallbacks: drums of another kit to kit 0; a melodic bank to bank
+    // 0's program; a program the bank lacks to none.
+    assert_eq!(b.preset(128, 25).unwrap().name, "Test drum");
+    assert_eq!(b.preset(8, 0).unwrap().name, "Test sine");
+    assert!(b.preset(0, 40).is_none());
+}
+
+/// Played from the bank: A4 an octave up (the instrument's tuning) at
+/// 880 Hz, E5 at 1318.5, a whole-step bend on top, a drum two octaves
+/// up (the kit's tuning added to the instrument's); a program the bank lacks plays the synthesizer's own sound, at
+/// A4's own 440.
+#[test]
+fn notes_are_played_from_the_soundfonts_samples_at_their_pitch() {
+    let near = |got: f64, want: f64| (got - want).abs() < want * 0.004;
+    for (key, want) in [(69u8, 880.0), (76, 1318.51), (57, 440.0)] {
+        let out = crate::render_with(&one_note(0, key, 480), RATE, RATE as u64, Some(bank(TestBank::DEFAULT))).unwrap();
+        let f = frequency(&out, 1000, 20_000);
+        assert!(near(f, want), "key {key}: {f} Hz");
+    }
+    // A full bend up (two semitones, RPN 0's default): B5's 987.8.
+    let bent = file(0, 480, &[track(&[(0, &[0xE0, 0x7F, 0x7F]), (0, &[0x90, 69, 100]), (480, &[0x80, 69, 0])])]);
+    let out = crate::render_with(&bent, RATE, RATE as u64, Some(bank(TestBank::DEFAULT))).unwrap();
+    assert!(near(frequency(&out, 1000, 20_000), 987.77), "{}", frequency(&out, 1000, 20_000));
+    // Channel 10, key 57 (A3, 220 Hz): the drum kit's two octaves up,
+    // 880 Hz - where the melodic preset gives 440.
+    let drum = file(0, 480, &[track(&[(0, &[0x99, 57, 100]), (480, &[0x89, 57, 0])])]);
+    let out = crate::render_with(&drum, RATE, RATE as u64, Some(bank(TestBank::DEFAULT))).unwrap();
+    assert!(near(frequency(&out, 1000, 20_000), 880.0), "{}", frequency(&out, 1000, 20_000));
+    // Program 40, which the bank does not have: the synthesizer's own.
+    let out = crate::render_with(&one_note(40, 69, 480), RATE, RATE as u64, Some(bank(TestBank::DEFAULT))).unwrap();
+    assert!(near(frequency(&out, 5000, 20_000), 440.0));
+}
+
+/// Known samples: a bank at the output's rate, played at its root, is
+/// its samples one for one - each times one gain, in order, then the
+/// loop over and over; let go, it fades out over its release (0.1 s)
+/// and ends.
+#[test]
+fn a_sample_at_its_root_and_rate_is_played_sample_for_sample() {
+    let t = TestBank { rate: RATE, root: 60, coarse: 0, ..TestBank::DEFAULT };
+    let b = bank(t);
+    let samples = b.samples.clone();
+    let out = crate::render_with(&one_note(0, 60, 960), RATE, RATE as u64 * 2, Some(b)).unwrap();
+    let left: Vec<i64> = out.chunks(2).map(|f| i64::from(f[0])).collect();
+    // The attack is instant (-12000 timecents: a millisecond): from
+    // frame 100 the level is full and steady.
+    let at = 100;
+    let gain = left[at + 25] as f64 / f64::from(samples[at + 25]);
+    assert!(gain > 0.2, "{gain}");
+    for n in at..4000 {
+        let want = f64::from(samples[n]) * gain;
+        assert!((left[n] as f64 - want).abs() <= 1.5, "frame {n}: {} for {want}", left[n]);
+    }
+    // Looped: the last period (3900..4000) again and again.
+    for n in 4000..40_000 {
+        assert_eq!(left[n], left[3900 + (n - 4000) % 100], "frame {n}");
+    }
+    // Let go at a second: quiet within its release, and ended.
+    let after = &left[RATE as usize + RATE as usize / 10 + 100..];
+    assert!(after.iter().all(|&x| x.abs() <= 1), "silent after its release");
+    assert!(out.len() / 2 < RATE as usize + RATE as usize / 5, "and ended: {} frames", out.len() / 2);
+}
+
+/// A bank of untrusted bytes: every cut, every byte changed - refused or
+/// read, never a panic, and what is read plays.
+#[test]
+fn every_damaged_soundfont_is_refused_or_read_never_a_panic() {
+    let good = TestBank::DEFAULT.bytes();
+    for cut in 0..good.len() {
+        if let Ok(b) = sf2::read(&good[..cut]) {
+            let _ = crate::render_with(&one_note(0, 69, 96), RATE, 4800, Some(b));
+        }
+    }
+    let mut state = 7u64;
+    for _ in 0..20_000 {
+        let mut bytes = good.clone();
+        for _ in 0..1 + noise(&mut state) % 4 {
+            let at = (noise(&mut state) % bytes.len() as u64) as usize;
+            bytes[at] = noise(&mut state) as u8;
+        }
+        if let Ok(b) = sf2::read(&bytes) {
+            for r in &b.regions {
+                assert!(r.start < r.end && r.end as usize <= b.samples.len());
+                assert!(r.mode == 0 || (r.start <= r.loop_start && r.loop_start < r.loop_end && r.loop_end <= r.end));
+            }
+            let _ = crate::render_with(&one_note(0, 69, 96), RATE, 4800, Some(b));
+        }
+    }
+    assert_eq!(sf2::read(b"RIFF\x04\0\0\0sfbk").err(), Some(sf2::Error::Corrupt("a SoundFont without its sample data or its presets")));
+    assert_eq!(sf2::read(b"RIFF\0\0\0\0WAVE").err(), Some(sf2::Error::NotSf2));
+    assert_eq!(sf2::read(b"RIFF\xff\0\0\0sfbk").err(), Some(sf2::Error::Truncated));
+}
+
+/// A region whose sample is past the samples, and one whose loop is
+/// outside its sample: the first left out, the second played unlooped.
+#[test]
+fn a_region_outside_its_samples_is_left_out_and_a_bad_loop_unlooped() {
+    let good = TestBank::DEFAULT.bytes();
+    let shdr = good.windows(4).position(|w| w == b"shdr").unwrap() + 8;
+    let mut far = good.clone();
+    far[shdr + 24..shdr + 28].copy_from_slice(&100_000u32.to_le_bytes());
+    let b = sf2::read(&far).unwrap();
+    assert!(b.regions.is_empty(), "its end past the samples");
+    let mut bad_loop = good.clone();
+    bad_loop[shdr + 32..shdr + 36].copy_from_slice(&5000u32.to_le_bytes());
+    let b = sf2::read(&bad_loop).unwrap();
+    assert_eq!(b.regions[0].mode, 0, "a loop past the sample's end: none");
+    // Unlooped, a held note ends with its sample (4000 frames at 44 kHz,
+    // an octave up: about 2200 at 48 kHz), not at its note off.
+    let out = crate::render_with(&one_note(0, 69, 960), RATE, RATE as u64 * 2, Some(b)).unwrap();
+    let left: Vec<i16> = out.chunks(2).map(|f| f[0]).collect();
+    assert!(left[..2000].iter().any(|&x| x.abs() > 1000), "it sounded");
+    assert!(left[2300..].iter().all(|&x| x == 0), "and ended with its sample");
+}
+
+/// The boot test's bank (audioextra64-test) is the test bank's bytes,
+/// committed so the boot needs no tool to make it; written again with
+/// `WRITE_TEST_BANK=1 cargo test`.
+#[test]
+fn the_boot_tests_bank_is_the_test_banks_bytes() {
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/testdata/test.sf2");
+    if std::env::var_os("WRITE_TEST_BANK").is_some() {
+        std::fs::create_dir_all(concat!(env!("CARGO_MANIFEST_DIR"), "/testdata")).unwrap();
+        std::fs::write(path, TestBank::DEFAULT.bytes()).unwrap();
+    }
+    assert!(std::fs::read(path).unwrap() == TestBank::DEFAULT.bytes(), "testdata/test.sf2 is not the test bank: WRITE_TEST_BANK=1 cargo test");
+}
+
+/// The instrument zone's attenuation: 60 centibels is half the
+/// amplitude (10^(-60/200) = 0.501), against the same note without.
+#[test]
+fn a_regions_attenuation_is_in_centibels() {
+    let play = |t: TestBank| crate::render_with(&one_note(0, 69, 480), RATE, RATE as u64, Some(bank(t))).unwrap();
+    let full = loudness(&play(TestBank::DEFAULT), 2000, 20_000);
+    let less = loudness(&play(TestBank { attenuation: 60, ..TestBank::DEFAULT }), 2000, 20_000);
+    assert!((less / full - 0.501).abs() < 0.01, "{full} then {less}: {}", less / full);
+    let quiet = loudness(&play(TestBank { attenuation: 200, ..TestBank::DEFAULT }), 2000, 20_000);
+    assert!((quiet / full - 0.1).abs() < 0.005, "20 dB: {}", quiet / full);
+}
+
+/// Scale tuning: 50 cents a key, so an octave of keys above the root is
+/// a tritone up - A5 from this bank (an octave up) at 880 x 2^(1/2).
+#[test]
+fn scale_tuning_is_cents_a_key() {
+    let t = TestBank { scale: 50, ..TestBank::DEFAULT };
+    let out = crate::render_with(&one_note(0, 81, 480), RATE, RATE as u64, Some(bank(t))).unwrap();
+    let f = frequency(&out, 1000, 20_000);
+    assert!((f - 1244.5).abs() < 5.0, "{f} Hz");
+}
+
+/// Sample mode 3: looped while the key is down, then played through to
+/// its end - the note ends with its sample, not after its release (1 s
+/// here); mode 1 goes on looping through the release.
+#[test]
+fn mode_3_plays_on_to_the_samples_end_when_let_go() {
+    let held = |mode| {
+        let t = TestBank { mode, release: 0, ..TestBank::DEFAULT };
+        let out = crate::render_with(&one_note(0, 69, 470), RATE, RATE as u64 * 3, Some(bank(t))).unwrap();
+        out.chunks(2).rposition(|f| f[0] != 0).unwrap_or(0)
+    };
+    // Let go at 470 ticks (23500 frames; not 480: at 24000 frames, 44000
+    // samples, the sample is just at its end, a whole number of loops
+    // in): the loop's 100 samples at 44 kHz an octave up are 55 frames
+    // more at most.
+    let three = held(3);
+    assert!((23_500..23_560).contains(&three), "mode 3 sounded to frame {three}");
+    assert!(held(1) > 30_000, "mode 1 sounded on through its release");
+}

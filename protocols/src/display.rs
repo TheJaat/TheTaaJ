@@ -34,6 +34,7 @@ pub const OP_REDUCE_MOTION: u8 = 24;
 pub const OP_DIRECTORY: u8 = 25;
 pub const OP_TOUCH: u8 = 26;
 pub const OP_CHOSEN: u8 = 27;
+pub const OP_SCALE: u8 = 32;
 
 /// The client's version of the protocol; the service answers with its own (a reply of a byte, 0, and its version as a u16), or closes the answer if it serves none older.
 ///
@@ -847,6 +848,38 @@ impl<'a> Chosen<'a> {
     }
 }
 
+/// A monitor's scale (K232, desktop-k232-1): `output` 0 to 3 (the GPU's scanout order; 0 the one monitor of any other screen), `scale` 1 to 3 chosen by hand or 0 automatic (the one its size calls for). The desktop is laid out again; each window that draws at its monitor's scale is told the new one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Scale {
+    pub output: u8,
+    pub scale: u8,
+}
+
+impl Scale {
+    pub const OP: u8 = 32;
+    pub const HANDLES: usize = 0;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u8(out, &mut at, Self::OP)?;
+        put_u8(out, &mut at, self.output)?;
+        put_u8(out, &mut at, self.scale)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &[u8]) -> Option<Self> {
+        let mut at = 0;
+        if get_u8(message, &mut at)? != Self::OP {
+            return None;
+        }
+        let output = get_u8(message, &mut at)?;
+        let scale = get_u8(message, &mut at)?;
+        (at == message.len()).then_some(Scale { output, scale })
+    }
+}
+
 /// The terminal's answer to Size: `kind` is SIZE (10) again, then its columns and rows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SizeAnswer {
@@ -907,6 +940,7 @@ pub enum Request<'a> {
     Directory(Directory<'a>),
     Touch(Touch<'a>),
     Chosen(Chosen<'a>),
+    Scale(Scale),
 }
 
 impl<'a> Request<'a> {
@@ -940,6 +974,7 @@ impl<'a> Request<'a> {
             Directory::OP => Directory::decode(message).map(Request::Directory),
             Touch::OP => Touch::decode(message).map(Request::Touch),
             Chosen::OP => Chosen::decode(message).map(Request::Chosen),
+            Scale::OP => Scale::decode(message).map(Request::Scale),
             _ => None,
         }
     }
@@ -1082,6 +1117,11 @@ mod written_tests {
         let n = sent.encode(&mut out).unwrap();
         assert_eq!(Chosen::decode(&out[..n]), Some(sent));
         assert_eq!(Request::decode(&out[..n]), Some(Request::Chosen(sent)));
+        let sent = Scale { output: 7, scale: 7 };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(Scale::decode(&out[..n]), Some(sent));
+        assert_eq!(Request::decode(&out[..n]), Some(Request::Scale(sent)));
+        assert_eq!(Scale::decode(&out[..n + 1]), None);
         let sent = SizeAnswer { kind: 7, columns: 0x1234, rows: 0x1234 };
         let n = sent.encode(&mut out).unwrap();
         assert_eq!(SizeAnswer::decode(&out[..n]), Some(sent));

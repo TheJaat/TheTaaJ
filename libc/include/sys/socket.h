@@ -45,7 +45,7 @@ struct sockaddr_storage {
 };
 
 #define AF_UNSPEC 0
-#define AF_UNIX 1      /* names in the file system: not here (socket fails) */
+#define AF_UNIX 1      /* socketpair, and unnamed sockets (k264-4): names in the file system are not here (bind, connect: EOPNOTSUPP) */
 #define AF_LOCAL AF_UNIX
 #define AF_INET 2      /* IPv4 */
 #define AF_INET6 10    /* IPv6 (K36) */
@@ -205,9 +205,10 @@ struct cmsghdr {
 ssize_t sendmsg(int socket, const struct msghdr *message, int flags);
 ssize_t recvmsg(int socket, struct msghdr *message, int flags);
 
-/* A pair of connected sockets: a Unix one (AF_UNIX) is not here
- * (EAFNOSUPPORT, as socket says); TCP and UDP have no such pair, as on
- * Linux (EOPNOTSUPP). */
+/* A pair of connected sockets (k264-4): AF_UNIX and SOCK_STREAM (with
+ * SOCK_NONBLOCK, SOCK_CLOEXEC), made of one channel; no other AF_UNIX
+ * type (EPROTONOSUPPORT); TCP and UDP have no such pair, as on Linux
+ * (EOPNOTSUPP). socket(AF_UNIX, ...) makes one that stays unnamed. */
 int socketpair(int domain, int type, int protocol, int sockets[2]);
 
 #ifdef __cplusplus

@@ -29,6 +29,9 @@ pub mod subtype {
     /// Data subtypes: plain data, and QoS data (bit 3 set).
     pub const DATA: u8 = 0;
     pub const QOS_DATA: u8 = 8;
+    /// Data subtype 4: Null - no body, sent for its Power Management bit
+    /// (k218-wifi-3: a station leaving its channel to scan).
+    pub const NULL: u8 = 4;
 }
 
 /// Frame Control's flag bits (its second byte).
@@ -294,10 +297,12 @@ pub fn open_auth_request(from: Mac, bssid: Mac, sequence: u16) -> Vec<u8> {
 
 /// An Association Request to `bssid` for `ssid`: its rates, and the
 /// RSN element the station chose (which the 4-way handshake's second
-/// message carries again).
+/// message carries again) - none, and no Privacy bit, for an open
+/// network (k218-wifi-2).
 pub fn assoc_request(from: Mac, bssid: Mac, ssid: &[u8], rates: &[u8], rsn: &[u8], sequence: u16) -> Result<Vec<u8>, Error> {
     let mut frame = Header::management(subtype::ASSOC_REQUEST, bssid, from, bssid, sequence).to_bytes();
-    frame.extend_from_slice(&(CAPABILITY_ESS | CAPABILITY_PRIVACY).to_le_bytes());
+    let capability = if rsn.is_empty() { CAPABILITY_ESS } else { CAPABILITY_ESS | CAPABILITY_PRIVACY };
+    frame.extend_from_slice(&capability.to_le_bytes());
     // Listen interval: every 10 beacons.
     frame.extend_from_slice(&10u16.to_le_bytes());
     crate::element::push(&mut frame, crate::element::SSID, ssid)?;
@@ -306,10 +311,65 @@ pub fn assoc_request(from: Mac, bssid: Mac, ssid: &[u8], rates: &[u8], rsn: &[u8
     Ok(frame)
 }
 
+/// A Reassociation Request to `bssid` (k218-wifi-3: roaming within one
+/// network): an Association Request's fields with the address of the
+/// access point the station is leaving after the listen interval.
+pub fn reassoc_request(from: Mac, bssid: Mac, current: Mac, ssid: &[u8], rates: &[u8], rsn: &[u8], sequence: u16) -> Result<Vec<u8>, Error> {
+    let mut frame = Header::management(subtype::REASSOC_REQUEST, bssid, from, bssid, sequence).to_bytes();
+    let capability = if rsn.is_empty() { CAPABILITY_ESS } else { CAPABILITY_ESS | CAPABILITY_PRIVACY };
+    frame.extend_from_slice(&capability.to_le_bytes());
+    frame.extend_from_slice(&10u16.to_le_bytes());
+    frame.extend_from_slice(&current);
+    crate::element::push(&mut frame, crate::element::SSID, ssid)?;
+    crate::element::push(&mut frame, crate::element::RATES, rates)?;
+    frame.extend_from_slice(rsn);
+    Ok(frame)
+}
+
+/// The elements of an Association Request's body (`reassociation`: a
+/// Reassociation Request's, with the current access point's address).
+pub fn request_elements(body: &[u8], reassociation: bool) -> Result<Elements<'_>, Error> {
+    let at = if reassociation { 10 } else { 4 };
+    Elements::new(take(body, at, body.len().saturating_sub(at))?)
+}
+
+/// A Null data frame from a station to its access point (k218-wifi-3),
+/// its Power Management bit `dozing`: set, the access point keeps the
+/// station's frames until one comes with it clear - what a station
+/// sends before it leaves its channel to scan, and when it is back.
+pub fn null_data(from: Mac, bssid: Mac, dozing: bool, sequence: u16) -> Vec<u8> {
+    let flags = flag::TO_DS | if dozing { flag::POWER_MANAGEMENT } else { 0 };
+    Header { control: FrameControl::new(Kind::Data, subtype::NULL, flags), sequence: sequence << 4, addr1: bssid, addr3: bssid, ..Header::management(0, bssid, from, bssid, 0) }.to_bytes()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::hex;
+
+    #[test]
+    fn reassociation_and_null_frames() {
+        let me = [2, 0, 0, 0, 0, 1];
+        let (old, new) = ([2, 0, 0, 0, 0, 0xa0], [2, 0, 0, 0, 0, 0xa4]);
+        let frame = reassoc_request(me, new, old, b"net", &[0x82], &[48, 2, 1, 0], 7).unwrap();
+        let header = Header::parse(&frame).unwrap();
+        assert_eq!((header.control.subtype(), header.addr1, header.addr2, header.sequence >> 4), (subtype::REASSOC_REQUEST, new, me, 7));
+        let body = &frame[header.length..];
+        assert_eq!(&body[4..10], &old);
+        let elements = request_elements(body, true).unwrap();
+        assert_eq!((elements.ssid(), elements.rsn_bytes()), (Some(&b"net"[..]), Some(&[48u8, 2, 1, 0][..])));
+        // An Association Request's elements start 6 bytes earlier.
+        let assoc = assoc_request(me, new, b"net", &[0x82], &[], 1).unwrap();
+        assert_eq!(request_elements(&assoc[24..], false).unwrap().ssid(), Some(&b"net"[..]));
+        assert_eq!(request_elements(&[0; 5], true).err(), Some(Error::Truncated));
+        // Null: to the access point, no body, Power Management as asked.
+        let null = null_data(me, new, true, 9);
+        let header = Header::parse(&null).unwrap();
+        assert_eq!((header.control.kind(), header.control.subtype(), header.length, null.len()), (Kind::Data, subtype::NULL, 24, 24));
+        assert!(header.control.has(flag::TO_DS) && header.control.has(flag::POWER_MANAGEMENT) && !header.control.has(flag::FROM_DS));
+        assert_eq!((header.addr1, header.addr2, header.addr3), (new, me, new));
+        assert!(!Header::parse(&null_data(me, new, false, 10)).unwrap().control.has(flag::POWER_MANAGEMENT));
+    }
 
     #[test]
     fn headers_of_every_shape_are_read_and_written_back() {

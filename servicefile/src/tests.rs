@@ -254,6 +254,19 @@ fn the_files_init_is_built_with_are_right() {
             assert_eq!(read.uses, vec!["files", "keyring.bluetooth"], "btd's names");
             assert!(read.grants.iter().all(|grant| !grant.handle.starts_with("keyring")), "btd is granted a keyring handle");
         }
+        // keyring.wifi (k218-wifi-1): wlan's alone, the same way - the
+        // kept networks' sealing key - and its receiving end keyd's.
+        assert!(*name == "wlan" || !read.uses.contains(&"keyring.wifi"), "{name} uses keyring.wifi: only wlan may");
+        assert!(
+            read.grants.iter().all(|grant| !grant.handle.starts_with("keyring.wifi") || (*name == "keyd" && grant.handle == "keyring.wifi.in")),
+            "{name} is granted a keyring.wifi handle: only keyd, its receiving end"
+        );
+        if *name == "wlan" {
+            assert_eq!(read.uses, vec!["files", "keyring.wifi"], "wlan's names");
+            assert!(read.grants.iter().all(|grant| !grant.handle.starts_with("keyring")), "wlan is granted a keyring handle");
+            // Its names at handle 2, where wlan looks.
+            assert_eq!(read.grants.iter().position(|grant| grant.handle == "names"), Some(2), "wlan looks for its names at handle 2");
+        }
     }
     // keyd serves keyring.bluetooth, its 8th grant (startup handle 7).
     let keyd = names.iter().position(|name| name == "keyd").expect("keyd.service");
@@ -263,6 +276,16 @@ fn the_files_init_is_built_with_are_right() {
     // keyring.kernels (j102-reseal-1), its 9th (startup handle 8).
     assert!(keyd.serves.iter().any(|serve| serve.name == "keyring.kernels"), "keyd does not serve keyring.kernels");
     assert_eq!(keyd.grants.iter().position(|grant| grant.handle == "keyring.kernels.in"), Some(8), "keyd looks for keyring.kernels at handle 8");
+    // And keyring.wifi, its 10th (startup handle 9, k218-wifi-1), after
+    // keyring.kernels.in at 8 (j102-reseal-1, above).
+    assert!(keyd.serves.iter().any(|serve| serve.name == "keyring.wifi"), "keyd does not serve keyring.wifi");
+    assert_eq!(keyd.grants.iter().position(|grant| grant.handle == "keyring.wifi.in"), Some(9), "keyd looks for keyring.wifi at handle 9");
+    // btd serves bluetooth.audio (k219-a2dp-1), its headsets' sound card,
+    // from its 8th grant (startup handle 7).
+    let btd = names.iter().position(|name| name == "btd").expect("btd.service");
+    let btd = service("btd", &texts[btd]).unwrap();
+    assert!(btd.serves.iter().any(|serve| serve.name == "bluetooth.audio" && serve.handle == "bluetooth.audio.out"), "btd does not serve bluetooth.audio");
+    assert_eq!(btd.grants.iter().position(|grant| grant.handle == "bluetooth.audio.in"), Some(7), "btd looks for bluetooth.audio at handle 7");
     // Its pings (j102-kernel-1, fifth review), its 11th (startup handle
     // 10, after keyring.wifi.in's 9: k218-wifi-1), and init's watch on them.
     assert_eq!(keyd.grants.iter().position(|grant| grant.handle == "keyd.ping.rx"), Some(10), "keyd looks for its pings at handle 10");
@@ -382,6 +405,16 @@ fn a_manifest_says_what_a_program_is_given() {
     assert_eq!(manifest("").unwrap(), vec![]);
     assert_eq!(manifest("uses a b").unwrap_err(), Error { line: 1, what: "uses NAME, or uses NAME from OTHER" });
     assert_eq!(manifest("\ngrant a send").unwrap_err(), Error { line: 2, what: "not a line a manifest has" });
+    // jit-1: the jit handle, by its own name only.
+    assert_eq!(manifest("uses jit\nuses windows\n").unwrap(), vec![("jit", "jit"), ("windows", "windows")]);
+    assert_eq!(manifest("uses jit from jit\n").unwrap(), vec![("jit", "jit")]);
+    let only = Error { line: 2, what: "jit is given only as itself: uses jit" };
+    assert_eq!(manifest("uses dev\nuses jit from system\n").unwrap_err(), only, "something else as jit");
+    assert_eq!(manifest("uses dev\nuses code from jit\n").unwrap_err(), only, "jit under another name");
+    assert!(uses_jit("# a JIT\nuses windows\nuses jit\n"));
+    assert!(!uses_jit("uses windows\n"), "not said: no code made");
+    assert!(!uses_jit("uses jit from system\n"), "a manifest that cannot be read gives nothing");
+    assert!(!uses_jit("uses jitter\n"));
 }
 
 /// swap-default-1: a heap may be swapped unless the file says why not,
@@ -404,6 +437,19 @@ fn a_swap_line_says_why_a_heap_is_never_swapped() {
     assert!(swaps(""));
     assert!(!swaps("# why\nswap no a reason\n"));
     assert!(swaps("# swap no, in a comment only\n"));
+}
+
+/// k125-lock-1: a manifest may say its windows may cover the screen -
+/// one word, once; `fullscreen` reads it.
+#[test]
+fn a_manifest_may_ask_to_cover_the_screen() {
+    assert_eq!(manifest("uses windows\nfullscreen\n").unwrap(), vec![("windows", "windows")]);
+    assert!(fullscreen("uses windows\nfullscreen\n"));
+    assert!(!fullscreen("uses windows\n"));
+    assert!(!fullscreen("# fullscreen, in a comment only\n"));
+    assert_eq!(manifest("fullscreen\nfullscreen\n").unwrap_err(), Error { line: 2, what: "a second fullscreen line" });
+    assert_eq!(manifest("fullscreen yes\n").unwrap_err(), Error { line: 1, what: "fullscreen, alone" });
+    assert!(!fullscreen("fullscreen yes\n"));
 }
 
 /// Every service file that says `swap no` says why, and the ones whose
@@ -476,8 +522,10 @@ fn private_settings_are_logged_without_their_values() {
 fn guarded_settings_are_changed_on_settings_admin_only() {
     use crate::settings::{guarded, may_set, Channel, GUARDED_PREFIXES, GUARDED_REFUSAL};
     // ssh.admins (U2) and anything else of the SSH server's.
-    assert_eq!(GUARDED_PREFIXES, &["ssh."]);
-    for name in ["ssh.admins", "ssh.port", "ssh."] {
+    assert_eq!(GUARDED_PREFIXES, &["ssh.", "desktop.window-limit", "swap."]);
+    // And the window limit (k125-lock-1), and swapd's budget per program
+    // (K290, swap-limits-1).
+    for name in ["ssh.admins", "ssh.port", "ssh.", "desktop.window-limit", "swap.program-share", "swap.program-max"] {
         assert!(guarded(name), "{name}");
         assert_eq!(may_set(Channel::Change, name), Err(GUARDED_REFUSAL), "{name} on settings.change");
         assert_eq!(may_set(Channel::Admin, name), Ok(()), "{name} on settings.admin");
@@ -495,6 +543,7 @@ fn guarded_settings_are_changed_on_settings_admin_only() {
         "desktop.screen-off",
         "desktop.reduce-motion",
         "audio.volume",
+        "audio.output",
         "speech.rate",
         "power.lid",
         "power.button",
@@ -504,6 +553,8 @@ fn guarded_settings_are_changed_on_settings_admin_only() {
         "test.settingsescape.marker",
         "ssh",
         "sshd.x",
+        "swap",
+        "swapd.x",
         "SSH.admins",
         "x.ssh.admins",
     ] {
@@ -577,4 +628,19 @@ fn init_conf_keeps_its_order_promises() {
     for kept in ["registry", "fs", "logd", "swapd", "settingsd"] {
         assert!(at(kept) < at("shell"), "{kept} before the shell, and stopped after it");
     }
+}
+
+/// k100-weight-1: `weight N`, 1 to 10000 (Linux's cpu.weight), 100 if
+/// not said.
+#[test]
+fn a_weight_is_read_within_its_range() {
+    assert_eq!(service("x", "").unwrap().weight, 100);
+    assert_eq!(service("x", "weight 1").unwrap().weight, 1);
+    assert_eq!(service("x", "weight 250").unwrap().weight, 250);
+    assert_eq!(service("x", "weight 10000").unwrap().weight, 10000);
+    assert_eq!(fails("weight 0").what, "weight: 1 to 10000");
+    assert_eq!(fails("weight 10001").what, "weight: 1 to 10000");
+    assert_eq!(fails("weight heavy").what, "not a number");
+    assert_eq!(fails("weight").what, "weight N");
+    assert_eq!(fails("weight 1 2").what, "weight N");
 }

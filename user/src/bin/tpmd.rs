@@ -1,10 +1,13 @@
 //! tpmd (tpmd-1, K182): the TPM's driver - a program of its own, as
 //! MaK-WSL's 299 asked. It is given the TPM's registers and nothing
-//! else: the device init got from the kernel (ACPI's TPM2, the FIFO
-//! interface at the PC's 0xFED40000, locality 0's page alone -
+//! else: the device init got from the kernel (ACPI's TPM2, the FIFO or
+//! CRB interface at the PC's 0xFED40000, locality 0's page alone -
 //! kernel64::tpm2 refuses any other place), granted as "tpm.device" to
-//! this program alone. It serves two names, each with one call - a TPM
-//! 2.0 command in, the TPM's response out (tpm2::tis carries it) - and
+//! this program alone. Which interface the page has, its INTF_ID says
+//! (tpm-crb-1): the FIFO (tpm2::tis: a discrete TPM, QEMU's tpm-tis) or
+//! CRB (tpm2::crb: Intel's PTT, QEMU's tpm-crb - its buffers in the same
+//! page, checked to be). It serves two names, each with one call - a TPM
+//! 2.0 command in, the TPM's response out (either carries it) - and
 //! carries only the commands `tpm2::allowed` lets that name's clients
 //! send (MaK-WSL's 305):
 //!
@@ -36,6 +39,7 @@ extern crate alloc;
 use alloc::vec::Vec;
 
 use taaj::{println, Handle};
+use tpm2::crb::{self, Crb, Interface};
 use tpm2::tis::{Registers, Tis, SIZE};
 use tpm2::allowed::{allowed, Profile};
 use tpm2::{Tpm, Transport};
@@ -71,13 +75,52 @@ impl Registers for Mapped {
     }
 }
 
-fn start(device: Handle) -> Result<Tis<Mapped>, alloc::string::String> {
+/// The TPM behind either interface: one `Transport` for the rest.
+enum Driver {
+    Fifo(Tis<Mapped>),
+    Crb(Crb<Mapped>),
+}
+
+impl Transport for Driver {
+    fn exchange(&mut self, command: &[u8]) -> Result<Vec<u8>, alloc::string::String> {
+        match self {
+            Driver::Fifo(tis) => tis.exchange(command),
+            Driver::Crb(crb) => crb.exchange(command),
+        }
+    }
+}
+
+impl Driver {
+    fn vendor_device(&mut self) -> (u16, u16) {
+        match self {
+            Driver::Fifo(tis) => tis.vendor_device(),
+            Driver::Crb(crb) => crb.vendor_device(),
+        }
+    }
+
+    fn name(&self) -> &'static str {
+        match self {
+            Driver::Fifo(_) => "FIFO interface",
+            Driver::Crb(_) => "CRB interface",
+        }
+    }
+}
+
+fn start(device: Handle) -> Result<Driver, alloc::string::String> {
     let (registers, bar) = taaj::device::bar(device, 0).map_err(|_| "the device gives no registers (BAR 0)")?;
     if bar.io || bar.size < SIZE as u64 {
         return Err("its BAR 0 is not locality 0's page of the TPM's memory".into());
     }
     let base = taaj::memory_map(registers, true).map_err(|_| "its registers cannot be mapped")?;
-    Tis::new(Mapped(base))
+    let mut mapped = Mapped(base);
+    // INTF_ID, at 0x30 in both interfaces' page.
+    let id = mapped.read32(crb::INTF_ID);
+    match crb::interface(id) {
+        Some(Interface::Fifo) => Tis::new(mapped).map(Driver::Fifo),
+        // The buffers' physical addresses are checked against the page's.
+        Some(Interface::Crb) => Crb::new(mapped, bar.base).map(Driver::Crb),
+        None => Err(alloc::format!("an interface neither driver knows (INTF_ID {id:#x})")),
+    }
 }
 
 fn main() -> i64 {
@@ -85,20 +128,21 @@ fn main() -> i64 {
         println!("[tpmd] started without its handles");
         return 1;
     };
-    let mut tis = match start(device) {
-        Ok(tis) => tis,
+    let mut driver = match start(device) {
+        Ok(driver) => driver,
         Err(why) => {
             println!("[tpmd] {why}");
             return 2;
         }
     };
-    let (vendor, id) = tis.vendor_device();
+    let (vendor, id) = driver.vendor_device();
+    let interface = driver.name();
     // Started, and answering: Startup(CLEAR), then 8 random bytes.
-    let mut tpm = Tpm::new(tis);
+    let mut tpm = Tpm::new(driver);
     let checked = tpm.startup().and_then(|()| tpm.random(8));
-    let mut tis = tpm.transport;
+    let mut driver = tpm.transport;
     match checked {
-        Ok(bytes) => println!("[tpmd] a TPM 2.0 (vendor {vendor:#06x}, device {id:#06x}), FIFO interface: it answers ({} random bytes); serving \"tpm\" and \"tpm.check\"", bytes.len()),
+        Ok(bytes) => println!("[tpmd] a TPM 2.0 (vendor {vendor:#06x}, device {id:#06x}), {interface}: it answers ({} random bytes); serving \"tpm\" and \"tpm.check\"", bytes.len()),
         Err(why) => {
             println!("[tpmd] the TPM (vendor {vendor:#06x}) does not answer: {}", why.describe());
             return 2;
@@ -127,7 +171,7 @@ fn main() -> i64 {
             continue;
         }
         let answer = handles[0];
-        let carried = allowed(profile, &message[..n]).map_err(alloc::string::String::from).and_then(|()| tis.exchange(&message[..n]));
+        let carried = allowed(profile, &message[..n]).map_err(alloc::string::String::from).and_then(|()| driver.exchange(&message[..n]));
         match carried {
             Ok(response) => {
                 let _ = taaj::send(answer, &response, &[]);

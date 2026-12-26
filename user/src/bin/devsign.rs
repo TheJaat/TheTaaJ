@@ -10,8 +10,11 @@
 //! `~/bin/NAME.manifest`, in the form of the system's (`uses NAME`,
 //! `uses NAME from OTHER`). A program without one is not listed, and says
 //! so. A manifest asking a name a user's program may not have
-//! (`pkg::developer::ALLOWED`: no `mnt`, disks, `packages`,
-//! `keyring.admin` ...) is refused, and nothing is written.
+//! (`pkg::developer::GRANTABLE`: no `mnt`, disks, `packages`,
+//! `keyring.admin` ...) is refused, and nothing is written. A name it may
+//! have but its user's set does not - `ALLOWED`, or the set an
+//! administrator wrote in `/packages/developers/USER.names` - is signed
+//! and said: the shell will not give it until the set has it.
 //!
 //! **The key:** a signing key kept in the session's own key ring,
 //! `developer` unless `--key` names another (`keyring make sign-hybrid
@@ -101,6 +104,7 @@ fn hash(files: &Files, path: &str) -> Result<(u64, [u8; 32]), String> {
 
 fn sign(files: &Files, user: &str, key: &str) -> Result<usize, String> {
     let bin = alloc::format!("home/{user}/bin");
+    let set = taaj::signed::developer_names(files, "", user);
     let mut listed = Vec::new();
     for name in programs_in(files, &bin)? {
         let path = alloc::format!("{bin}/{name}");
@@ -115,8 +119,18 @@ fn sign(files: &Files, user: &str, key: &str) -> Result<usize, String> {
         let text = core::str::from_utf8(&text).map_err(|_| alloc::format!("{name}.manifest: not text"))?;
         let names = servicefile::manifest(text).map_err(|error| alloc::format!("{name}.manifest, line {}: {}", error.line, error.what))?;
         let uses = developer::uses(&names).map_err(|refused| {
-            alloc::format!("{name}.manifest asks for {refused}: not a name a user's program may have, or one asked twice (may: {})", developer::ALLOWED.join(", "))
+            alloc::format!("{name}.manifest asks for {refused}: not a name a user's program may have, or one asked twice (may: {})", developer::GRANTABLE.join(", "))
         })?;
+        // Per-developer name sets: what the shell will cut, said now.
+        match &set {
+            Ok(set) => {
+                let (_, dropped) = developer::cut(&uses, set);
+                if !dropped.is_empty() {
+                    println!("devsign: {name}: asks for {}, not in the names {user}'s programs may have (/packages/developers/{user}.names): not given until it is", dropped.join(", "));
+                }
+            }
+            Err(why) => println!("devsign: {name}: {why}: given no names until it is put right"),
+        }
         let (size, sha256) = hash(files, &path)?;
         listed.push(UserProgram { program: Program { name, size, sha256 }, uses });
     }

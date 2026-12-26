@@ -22,5 +22,10 @@ grant display.tx send
 # one key, bluetooth.bonds, seals the table. Never keyring.admin.
 grant names send
 uses files keyring.bluetooth
+# Its headsets as a sound card (k219-a2dp-1): abi::audio's requests
+# (handle 7), a driver's - for bt play, and the audio service once
+# K240 chooses between cards.
+grant bluetooth.audio.in receive
+serves bluetooth.audio bluetooth.audio.out send
 watch btd.ping.tx ping 200
 priority watched

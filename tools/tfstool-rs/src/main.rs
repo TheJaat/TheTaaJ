@@ -403,8 +403,9 @@ fn run(args: &[&str]) -> Result<ExitCode, String> {
             Ok(ExitCode::SUCCESS)
         }
 
-        // A file's attributes (J111): each one's name, type (its four
-        // letters), size and - text, or hex - its value.
+        // A file's attributes (J111) - or a directory's (version 23) -
+        // each one's name, type (its four letters), size and - text, or
+        // hex - its value.
         ["attrs", image, name] => {
             let list = open(image)?.attributes(name).map_err(|e| format!("attrs: {name}: {e}"))?;
             for attribute in list {
@@ -418,7 +419,8 @@ fn run(args: &[&str]) -> Result<ExitCode, String> {
             Ok(ExitCode::SUCCESS)
         }
 
-        // A string attribute (J111): the volume becomes version 10.
+        // A string attribute (J111): the volume becomes version 10 - 23
+        // if it is a directory's.
         ["setattr", image, name, attribute, text] => {
             let given = tfstool::format::Attribute::new(attribute, tfstool::format::attribute_type::STRING, text.as_bytes());
             open(image)?.set_attribute(name, given).map_err(|e| format!("setattr: {name}: {attribute}: {e}"))?;
@@ -1132,6 +1134,38 @@ mod tests {
         assert_eq!(v.list_in("d").unwrap().len(), 1);
     }
 
+    /// A directory's attributes (TaajFS version 23, taajfs-attrs-2): given
+    /// by `setattr`, read by `attrs` and the volume, checked by `fsck`.
+    #[test]
+    fn setattr_gives_a_directory_the_root_and_a_long_value_attributes_and_fsck_passes() {
+        let (image, file) = (super::tests::image("dir-attrs"), super::tests::image("dir-attrs-file"));
+        KEY.with(|k| k.set(None));
+        run(&["mkfs", &image.0, "512"]).unwrap();
+        run(&["mkdir", &image.0, "docs"]).unwrap();
+        fs::write(&file.0, b"x").unwrap();
+        run(&["put", &image.0, "docs/f", &file.0]).unwrap();
+        run(&["setattr", &image.0, "docs", "window", "10,10"]).unwrap();
+        run(&["setattr", &image.0, "", "volume", "home"]).unwrap();
+        run(&["attrs", &image.0, "docs"]).unwrap();
+        run(&["fsck", &image.0]).unwrap();
+        let mut v = open(&image.0).unwrap();
+        assert_eq!(v.superblock().version, tfstool::format::VERSION_DIR_ATTRIBUTES);
+        let window = tfstool::format::Attribute::new("window", tfstool::format::attribute_type::STRING, b"10,10");
+        assert_eq!(v.attributes("docs").unwrap(), [window]);
+        assert_eq!(v.attributes("").unwrap().len(), 1);
+        let f = v.lookup("docs/f").unwrap();
+        assert_eq!(v.read_all(&f).unwrap(), b"x");
+        drop(v);
+        // A value past one block (version 24): tfstool writes and reads
+        // it whole, as the file protocol does not yet.
+        let long = "0123456789abcdef".repeat(1250);
+        run(&["setattr", &image.0, "docs/f", "long", &long]).unwrap();
+        run(&["fsck", &image.0]).unwrap();
+        let mut v = open(&image.0).unwrap();
+        assert_eq!(v.superblock().version, tfstool::format::VERSION_BIG_ATTRIBUTES);
+        assert_eq!(v.attribute("docs/f", "long").unwrap().unwrap().value, long.as_bytes());
+    }
+
     #[test]
     fn a_clone_is_written_in_and_a_roll_back_keeps_the_live_tree() {
         let (image, file) = (super::tests::image("clones"), super::tests::image("clone-file"));
@@ -1426,8 +1460,25 @@ mod tests {
         fs::write(&image.0, &bytes).unwrap();
         assert_eq!(run(&["fsck", &image.0]).unwrap(), ExitCode::from(1));
         assert_eq!(run(&["fsck", &image.0, "--repair"]).unwrap(), ExitCode::from(2));
+        assert_eq!(fs::read(&image.0).unwrap(), bytes, "not repaired without the key: nothing written");
         fs::write(&image.0, &saved).unwrap();
         assert_eq!(run(&["fsck", &image.0]).unwrap(), ExitCode::SUCCESS);
+        // The older superblock's copy damaged: opened by bob, repaired (1),
+        // then clean with no key and with it (k109-repair-1). First a slot
+        // change, so that the older superblock is from after the shrink.
+        by("bob", &ann, &["slot-add", &image.0, "bob", &ann.0]).unwrap();
+        let changed = fs::read(&image.0).unwrap();
+        let sb = |n: usize| tfstool::format::Superblock::parse(&changed[n * BLOCK_SIZE..(n + 1) * BLOCK_SIZE]);
+        let newer = usize::from(sb(1).generation > sb(0).generation);
+        let older = taajfs::seal::user_slot_binding(&changed[(1 - newer) * BLOCK_SIZE..(2 - newer) * BLOCK_SIZE]).unwrap();
+        let mut bytes = changed.clone();
+        bytes[older.place() as usize * BLOCK_SIZE + 30] ^= 1;
+        fs::write(&image.0, &bytes).unwrap();
+        assert_eq!(run(&["fsck", &image.0]).unwrap(), ExitCode::from(1));
+        assert_eq!(by("bob", &ann, &["fsck", &image.0]).unwrap(), ExitCode::from(1));
+        assert_eq!(by("bob", &ann, &["fsck", &image.0, "--repair"]).unwrap(), ExitCode::from(1));
+        assert_eq!(run(&["fsck", &image.0]).unwrap(), ExitCode::SUCCESS);
+        assert_eq!(by("bob", &ann, &["fsck", &image.0]).unwrap(), ExitCode::SUCCESS);
         sealed::set_user("bob", b"ann's pass".to_vec());
         let mut v = open(&image.0).unwrap();
         let file = v.lookup("note").unwrap();

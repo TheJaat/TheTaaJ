@@ -110,7 +110,9 @@ impl Search {
 
     /// The programs that match, best first: their places in `names`.
     /// All of them, in order, when nothing is typed.
-    pub fn results(&self, names: &[&str]) -> Vec<usize> {
+    /// Any list of names: `&str`s, or the menu's entries (K275,
+    /// `apps::Entry`, matched by name).
+    pub fn results<S: AsRef<str>>(&self, names: &[S]) -> Vec<usize> {
         ranked(names, self.query())
     }
 
@@ -132,7 +134,7 @@ impl Search {
 
     /// The program in row `row` of the results: a click, a digit, or
     /// Enter on the chosen row. None for a row that shows nothing.
-    pub fn program(&self, names: &[&str], row: usize) -> Option<usize> {
+    pub fn program<S: AsRef<str>>(&self, names: &[S], row: usize) -> Option<usize> {
         self.results(names).get(row).copied()
     }
 }

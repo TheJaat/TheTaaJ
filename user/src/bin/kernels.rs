@@ -13,8 +13,8 @@
 //! ```
 //!
 //! An update's kernel (J102, j102-kernel-1), in this order: the file is
-//! copied to the slot that is not good and the partition flushed; it is
-//! read back from the partition and measured - SHA-256 of the bytes the
+//! copied to the slot that is not good (on the disk when the efi service
+//! answers); it is read back from the partition and measured - SHA-256 of the bytes the
 //! loader will hash, refused if they are not FILE's; keyd is asked to
 //! seal the keyring's TPM copy for that measurement (keyring.kernels'
 //! TpmNext) and the PCR 9 it sealed to is checked against the one
@@ -46,10 +46,13 @@
 //! line's last word ("slot=b"). Not in a recovery start: that is not
 //! the system working.
 //!
-//! The partition is written through the system disk's channel
-//! ("boot.disk"), as a stretch of sectors (`taaj::disk::Region`): fs
-//! uses the same disk, but only its TaajFS partition, so the two never
-//! touch the same sectors.
+//! The partition is written through the efi service (j67-taajfs-1), the
+//! one writer of it while the system runs - mnt started as "efi", on the
+//! system disk's EFI system partition. Until then this program mounted
+//! the FAT itself, on the system disk's channel ("boot.disk"); with
+//! /efi served too, that would have been two writers of one FAT. Every
+//! change there is on the disk when the service answers (a FAT change
+//! ends with the disk's FLUSH).
 
 #![no_std]
 #![no_main]
@@ -59,7 +62,7 @@ extern crate alloc;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
-use taaj::disk::{Disk, Region, Window};
+use taaj::files::{FileError, Files};
 use taaj::{eprintln, println};
 
 taaj::program!(main);
@@ -71,48 +74,64 @@ fn slot_name(slot: u8) -> char {
     (slot - b'a' + b'A') as char
 }
 
-type Esp = fat::Volume<Region>;
+/// The system disk's EFI system partition: the efi service's files.
+struct Esp(Files);
 
-/// The system disk's EFI system partition, mounted.
+impl Esp {
+    fn remove(&mut self, path: &str) -> Result<(), FileError> {
+        self.0.remove(path)
+    }
+    fn write(&mut self, path: &str, data: &[u8]) -> Result<(), FileError> {
+        self.0.write(path, data).map(|_| ())
+    }
+    fn rename(&mut self, from: &str, to: &str) -> Result<(), FileError> {
+        self.0.rename(from, to)
+    }
+}
+
+/// The system disk's EFI system partition, through the efi service.
 fn esp() -> Result<Esp, String> {
     let channel = taaj::services()
-        .and_then(|services| services.lookup("boot.disk").ok())
-        .ok_or("not allowed the system disk")?;
-    let disk = Disk::new(channel);
-    let (sectors, read_only) = disk.info().map_err(|e| format!("the system disk: {}", e.describe()))?;
-    if read_only {
-        return Err("the system disk is read-only".into());
+        .and_then(|services| services.lookup("efi").ok())
+        .ok_or("not allowed the EFI system partition (\"efi\")")?;
+    let files = Files::new(channel);
+    // No partition (a disk started from a CD, a test's): the service
+    // serves an empty directory, and says why in the log.
+    match files.stat("kernel") {
+        Ok(_) => Ok(Esp(files)),
+        Err(FileError::Refused(fileserver::protocol::Status::NotFound)) => {
+            Err("the system disk has no EFI system partition with kernels - it was not installed (`install`)".into())
+        }
+        Err(error) => Err(format!("the EFI system partition: {}", error.describe())),
     }
-    let (first, count) = taajfs::partition::find_esp(sectors, &mut |lba, out| disk.read(lba, out).is_ok())
-        .ok_or("the system disk has no EFI system partition - it was not installed (`install`)")?;
-    let window = Window::new(abi::block::SECTORS_MAX).map_err(|e| format!("no memory to share with the disk driver ({e:?})"))?;
-    fat::Volume::mount(Region::new(disk, window, first, count)).map_err(|e| format!("the EFI system partition: {e}"))
 }
 
 fn read_state(esp: &mut Esp) -> Result<State, String> {
-    let mut text = [0u8; STATE_SIZE];
-    let n = esp.read(STATE, 0, &mut text).map_err(|e| format!("\\kernel\\boot.state: {e} - this disk boots one kernel only"))?;
-    State::parse(&text[..n]).ok_or_else(|| "\\kernel\\boot.state is not one this system reads".into())
+    let mut text = Vec::with_capacity(STATE_SIZE);
+    esp.0
+        .read(STATE, |piece| text.extend_from_slice(&piece[..piece.len().min(STATE_SIZE - text.len())]))
+        .map_err(|e| format!("\\kernel\\boot.state: {} - this disk boots one kernel only", e.describe()))?;
+    State::parse(&text).ok_or_else(|| "\\kernel\\boot.state is not one this system reads".into())
 }
 
 /// Writes the state over the file's 32 bytes: the same size, in place,
 /// as the loader writes it.
 fn write_state(esp: &mut Esp, state: State) -> Result<(), String> {
-    esp.write(STATE, 0, &state.text()).map_err(|e| format!("writing \\kernel\\boot.state: {e}"))?;
+    esp.0.write_from(STATE, 0, &state.text()).map_err(|e| format!("writing \\kernel\\boot.state: {}", e.describe()))?;
     Ok(())
 }
 
-fn finish(esp: Esp) -> Result<(), String> {
-    let mut region = esp.into_device();
-    fat::Sectors::flush(&mut region).map_err(|e| format!("the EFI system partition: {e}"))
+/// Each change was on the disk when the service answered it.
+fn finish(_esp: Esp) -> Result<(), String> {
+    Ok(())
 }
 
 fn show() -> Result<(), String> {
     let mut esp = esp()?;
     let state = read_state(&mut esp)?;
     for slot in [b'a', b'b'] {
-        let what = match esp.find(slot_path(slot)) {
-            Ok(entry) => format!("\\{} ({} KiB)", slot_path(slot).replace('/', "\\"), entry.size / 1024),
+        let what = match esp.0.stat(slot_path(slot)) {
+            Ok((_, size)) => format!("\\{} ({} KiB)", slot_path(slot).replace('/', "\\"), size / 1024),
             Err(_) => String::from("none"),
         };
         let role = if state.trying == slot && state.left > 0 {
@@ -129,35 +148,33 @@ fn show() -> Result<(), String> {
     Ok(())
 }
 
-/// SHA-256 of the file at `path` on the partition, read back as the
-/// loader will read it (j102-kernel-1): what PCR 9 measures, and what the
-/// keyring's copy for the next start is sealed for. A piece at a time.
+/// SHA-256 of the file at `path` on the partition, read back through the
+/// efi service (j102-kernel-1; j67-taajfs-1: its one writer): what PCR 9
+/// measures of the bytes the loader will read, and what the keyring's
+/// copy for the next start is sealed for. A piece at a time, as the
+/// service sends them.
 fn measure(esp: &mut Esp, path: &str) -> Result<[u8; 32], String> {
-    let size = esp.find(path).map_err(|e| format!("\\{}: {e}", path.replace('/', "\\")))?.size;
-    let mut piece = alloc::vec![0u8; 1 << 20];
     let mut hash = crypto::sha2::Sha256::new();
-    let mut at = 0u64;
-    while at < u64::from(size) {
-        let n = esp.read(path, at, &mut piece).map_err(|e| format!("reading \\{} back: {e}", path.replace('/', "\\")))?;
-        if n == 0 {
-            return Err(format!("\\{} ended before its size", path.replace('/', "\\")));
-        }
-        hash.update(&piece[..n]);
-        at += n as u64;
-    }
+    esp.0.read(path, |piece| hash.update(piece)).map_err(|e| format!("reading \\{} back: {}", path.replace('/', "\\"), e.describe()))?;
     Ok(hash.finish())
 }
 
 /// `\kernel\tried` or `\kernel\unrun`: the slot it names, if any.
 fn read_slot_file(esp: &mut Esp, path: &str) -> Option<u8> {
     let mut text = [0u8; 4];
-    let n = esp.read(path, 0, &mut text).ok()?;
+    let mut n = 0;
+    esp.0
+        .read_from(path, 0, |piece| {
+            n = piece.len().min(text.len());
+            text[..n].copy_from_slice(&piece[..n]);
+        })
+        .ok()?;
     boot_state::parse_tried(&text[..n])
 }
 
 fn write_slot_file(esp: &mut Esp, path: &str, slot: u8) -> Result<(), String> {
     let _ = esp.remove(path);
-    esp.write(path, 0, &boot_state::tried_text(slot)).map_err(|e| format!("writing \\{}: {e}", path.replace('/', "\\")))?;
+    esp.write(path, &boot_state::tried_text(slot)).map_err(|e| format!("writing \\{}: {}", path.replace('/', "\\"), e.describe()))?;
     Ok(())
 }
 
@@ -278,9 +295,9 @@ enum How {
 
 /// The slot `other`, its file in place, measured from the partition and
 /// the keyring sealed for it; then put up to be tried at the next start:
-/// `\kernel\tried`, then boot.state `next`. A refusal flushes what was
-/// written and leaves boot.state as it is, and a copy keyd sealed for it
-/// is let go. The line keyd's answer gave.
+/// `\kernel\tried`, then boot.state `next`. A refusal leaves boot.state
+/// as it is, and a copy keyd sealed for it is let go. The line keyd's
+/// answer gave.
 fn put_up(mut esp: Esp, other: u8, next: State, wanted: Option<&[u8; 32]>, sealed_only: bool, how: How) -> Result<Option<String>, String> {
     let measured = match measure(&mut esp, slot_path(other)) {
         Ok(measured) => measured,
@@ -357,7 +374,7 @@ fn try_kernel(file: &str, sealed_only: bool) -> Result<(), String> {
     // kernel - and the state still says it.
     let new = "kernel/new.elf";
     let _ = esp.remove(new);
-    esp.write(new, 0, &data).map_err(|e| format!("copying {file} to the EFI system partition: {e}"))?;
+    esp.write(new, &data).map_err(|e| format!("copying {file} to the EFI system partition: {}", e.describe()))?;
     let size = data.len();
     drop(data);
     // Its signature (K107), FILE.sig, goes with it - or the slot's old
@@ -371,13 +388,14 @@ fn try_kernel(file: &str, sealed_only: bool) -> Result<(), String> {
     if signed {
         let new_sig = "kernel/new.sig";
         let _ = esp.remove(new_sig);
-        esp.write(new_sig, 0, &signature).map_err(|e| format!("copying {file}.sig to the EFI system partition: {e}"))?;
-        esp.rename(new_sig, &sig).map_err(|e| format!("naming the new kernel's signature: {e}"))?;
+        esp.write(new_sig, &signature).map_err(|e| format!("copying {file}.sig to the EFI system partition: {}", e.describe()))?;
+        esp.rename(new_sig, &sig).map_err(|e| format!("naming the new kernel's signature: {}", e.describe()))?;
     }
     let _ = esp.remove(slot_path(other));
-    esp.rename(new, slot_path(other)).map_err(|e| format!("naming the new kernel: {e}"))?;
-    // On the disk before it is read back (j102-kernel-1): the bytes
-    // measured are the partition's, not this program's cache of them.
+    esp.rename(new, slot_path(other)).map_err(|e| format!("naming the new kernel: {}", e.describe()))?;
+    // On the disk when the efi service answered (j67-taajfs-1), before
+    // it is read back and measured (j102-kernel-1); boot.state is written
+    // only after that, by put_up.
     finish(esp)?;
     let said = put_up(crate::esp()?, other, State { good: state.good, trying: other, left: 1 }, Some(&wanted), sealed_only, How::Try)?;
     println!(
@@ -413,10 +431,10 @@ fn back(sealed_only: bool) -> Result<(), String> {
             slot_name(state.good)
         ),
     })?;
-    let size = esp
-        .find(slot_path(other))
-        .map_err(|_| format!("kernel {}: none - there is no kernel before kernel {} to go back to", slot_name(other), slot_name(state.good)))?
-        .size;
+    let (_, size) = esp
+        .0
+        .stat(slot_path(other))
+        .map_err(|_| format!("kernel {}: none - there is no kernel before kernel {} to go back to", slot_name(other), slot_name(state.good)))?;
     let said = put_up(esp, other, next, None, sealed_only, How::Back)?;
     println!(
         "kernels: kernel {} ({} KiB), the kernel before kernel {}, is tried again at the next start, and kernel {} comes back if it does not come up",

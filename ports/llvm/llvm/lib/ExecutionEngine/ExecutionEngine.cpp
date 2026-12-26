@@ -507,8 +507,17 @@ ExecutionEngine *EngineBuilder::create(TargetMachine *TM) {
 
   // Make sure we can resolve symbols in the program as well. The zero arg
   // to the function tells DynamicLibrary to load the program, not a library.
+#if !defined(__TAAJ__)
   if (sys::DynamicLibrary::LoadLibraryPermanently(nullptr, ErrorStr))
     return nullptr;
+#else
+  // TheTaaJ (k262-4): LLVM is built without dlopen there (HAVE_DLOPEN 0),
+  // so the program's own symbols cannot be searched and the call above
+  // always failed - "dlopen() not supported on this platform", and no
+  // engine. Its one user, LLDB, finds every symbol an expression names
+  // through its own memory manager (in the program debugged, not in
+  // lldb), so there is nothing to load.
+#endif
 
   // If the user specified a memory manager but didn't specify which engine to
   // create, we assume they only want the JIT, and we fail if they only want

@@ -43,7 +43,7 @@ const FILES: [(&str, &str, Part); 4] = [
     (
         "toolkit",
         include_str!("../src/toolkit.rs"),
-        Part::Except(&["Theme.*", "draw_frame", "draw_grip", "draw_task", "draw_menu_entry", "draw_notice_box"]),
+        Part::Except(&["Theme.*", "draw_frame", "draw_grip", "grip_colour", "draw_task", "draw_menu_entry", "draw_notice_box"]),
     ),
     ("text", include_str!("../src/text.rs"), Part::Only(&["Key"])),
     ("app", include_str!("../../user/src/app.rs"), Part::All),

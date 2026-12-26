@@ -264,6 +264,8 @@ impl State {
                 let lba = u64::from_le_bytes([fis[4], fis[5], fis[6], fis[7] & 0x0F, 0, 0, 0, 0]);
                 (lba, if fis[12] == 0 { 256 } else { u32::from(fis[12]) })
             }
+            // K246: IDLE's count is the standby timer.
+            ata::IDLE => (0, u32::from(fis[12])),
             _ => (0, 0),
         };
         if matches!(command, ata::READ_DMA_EXT | ata::WRITE_DMA_EXT | ata::READ_DMA | ata::WRITE_DMA) {
@@ -278,6 +280,10 @@ impl State {
             }
             ata::STANDBY_IMMEDIATE => {
                 assert!(!write && bytes == 0, "STANDBY IMMEDIATE moves no data");
+                None
+            }
+            ata::IDLE => {
+                assert!(!write && bytes == 0, "IDLE moves no data");
                 None
             }
             ata::READ_LOG_EXT if self.log_refused => Some(0x04),
@@ -1021,6 +1027,43 @@ fn shutting_down_flushes_then_stands_the_disk_by() {
     disk.shut_down().unwrap();
     let done = sim.0.borrow().done.clone();
     assert_eq!(&done[done.len() - 2..], &[(ata::FLUSH_CACHE_EXT, 0, 0), (ata::STANDBY_IMMEDIATE, 0, 0)]);
+    disk.transfer(false, 1, 1).unwrap();
+}
+
+/// K246 (m7-power-1): the standby timer's codes, the option word, word
+/// 217 read, and IDLE sent with the code as its count.
+#[test]
+fn a_spinning_disks_standby_timer() {
+    // 5 s steps to 20 minutes, rounded up; then 30-minute steps.
+    assert_eq!([standby_code(0), standby_code(1), standby_code(5), standby_code(30), standby_code(31), standby_code(120), standby_code(600), standby_code(1200)], [0, 1, 1, 6, 7, 24, 120, 240]);
+    assert_eq!([standby_code(1201), standby_code(1800), standby_code(1801), standby_code(19800), standby_code(u32::MAX)], [241, 241, 242, 251, 251]);
+    for seconds in [1, 5, 29, 30, 600, 1199, 1200, 1201, 7200, 19800] {
+        assert!(standby_seconds(standby_code(seconds)) >= seconds, "never shorter than asked: {seconds}");
+    }
+    assert_eq!([standby_seconds(0), standby_seconds(6), standby_seconds(241), standby_seconds(252), standby_seconds(253), standby_seconds(255)], [0, 30, 1800, 1260, 0, 1275]);
+    assert_eq!(standby_option("ahci.lpm=min_power ahci.standby=30"), Some(Ok(30)));
+    assert_eq!(standby_option("ahci.standby=30 ahci.standby=off"), Some(Ok(0)), "the last counts");
+    assert_eq!(standby_option("ahci.standby=soon"), Some(Err("soon")));
+    assert_eq!(standby_option("ahci.lpm=min_power"), None);
+    // Word 217: an RPM spins; 1 (an SSD), 0 and the reserved values not.
+    let with_rotation = |rpm: u16| {
+        let mut data = identify_data(1 << 20, true, "SPINNER");
+        data[434..436].copy_from_slice(&rpm.to_le_bytes());
+        identify(data.as_slice().try_into().unwrap()).unwrap()
+    };
+    assert_eq!((with_rotation(7200).rotation, with_rotation(7200).spins()), (7200, true));
+    assert_eq!((with_rotation(1).rotation, with_rotation(1).spins()), (1, false));
+    assert_eq!((with_rotation(0).rotation, with_rotation(0).spins()), (0, false));
+    assert_eq!(with_rotation(0x0400).rotation, 0, "reserved");
+    assert_eq!(with_rotation(0xFFFF).rotation, 0, "reserved");
+    assert_eq!((with_rotation(0x0401).spins(), with_rotation(0xFFFE).spins()), (true, true));
+    // IDLE with the code; the disk answers after.
+    let sim = machine(Some(0));
+    let mut disk = start(&sim, true).unwrap();
+    disk.set_standby(standby_code(30)).unwrap();
+    assert_eq!(sim.0.borrow().done.last(), Some(&(ata::IDLE, 0, 6)));
+    disk.set_standby(0).unwrap();
+    assert_eq!(sim.0.borrow().done.last(), Some(&(ata::IDLE, 0, 0)));
     disk.transfer(false, 1, 1).unwrap();
 }
 

@@ -315,3 +315,245 @@ fn a_volume_with_per_user_keys_grows_and_its_users_files_keep_their_keys() {
     let report = taajfs::check::check(&mut v.into_device()).unwrap();
     assert!(report.problems.is_empty(), "{:?}", report.problems);
 }
+
+// ---- an existing home sealed with its user's key (k184-wipe-1) --------
+
+const CAT: u16 = 1003;
+const CAT_KEY: [u8; 32] = [0xCA; 32];
+
+/// cat's home made before per-user keys reached it: no key, its files
+/// under the volume's. A file bigger than a re-seal's chunk, a small one
+/// (inline), an empty one, a directory with a file, a symbolic link, and
+/// a directory of bob's sealed with his key.
+fn old_home(crypto: &Test) -> Volume<Disk> {
+    let mut v = made(crypto, true);
+    v.make_directory("home").unwrap();
+    v.make_directory("home/cat").unwrap();
+    v.put("home/cat/big", &big()).unwrap();
+    v.put("home/cat/small", b"a little of cat's").unwrap();
+    v.put("home/cat/empty", b"").unwrap();
+    v.make_directory("home/cat/docs").unwrap();
+    v.put("home/cat/docs/letter", &b"dear cat, ".repeat(700)).unwrap();
+    v.symlink("home/cat/link", b"docs/letter").unwrap();
+    v.device_mut().add_user_key(BOB, &BOB_KEY);
+    v.make_directory("home/cat/bobs").unwrap();
+    v.set_key("home/cat/bobs", BOB).unwrap();
+    v.put("home/cat/bobs/his", b"bob's, in cat's home").unwrap();
+    // One of bob's moved out of his directory: a file with his key
+    // straight in cat's home, which her re-seal must leave as it is.
+    v.put("home/cat/bobs/loose", &b"bob's, moved ".repeat(800)).unwrap();
+    v.rename("home/cat/bobs/loose", "home/cat/loose").unwrap();
+    v.device_mut().remove_user_key(BOB);
+    v.set_times("home/cat/big", None, Some(1_234_567_890)).unwrap();
+    v
+}
+
+fn big() -> Vec<u8> {
+    (0..300 * 1024u32).map(|i| (i % 251) as u8).collect()
+}
+
+/// Steps until done; how many it took.
+fn finish(v: &mut Volume<Disk>, reseal: &mut taajfs::Reseal) -> usize {
+    for steps in 1..1000 {
+        if v.reseal_step(reseal).unwrap() {
+            return steps;
+        }
+    }
+    panic!("the re-seal never ended");
+}
+
+/// Each 4 KiB of the file at `path` refused as Locked: every block of it
+/// is sealed with a key not loaded.
+fn every_block_locked(v: &mut Volume<Disk>, path: &str) {
+    let file = v.lookup(path).unwrap();
+    let mut buffer = [0u8; 4096];
+    let mut offset = 0;
+    while offset < file.size {
+        assert!(matches!(v.read_at(&file, offset, &mut buffer), Err(Error::Locked)), "{path} at {offset} opened without its key");
+        offset += 4096;
+    }
+}
+
+#[test]
+fn an_existing_home_is_sealed_with_its_users_key_a_file_a_step() {
+    let crypto = crypto();
+    let mut v = old_home(&crypto);
+    assert_eq!(v.metadata("home/cat/big").unwrap().key, 0);
+    v.device_mut().add_user_key(CAT, &CAT_KEY);
+    let mut reseal = v.reseal_begin("/home/cat/", CAT).unwrap().expect("not sealed yet");
+    assert_eq!((reseal.user(), reseal.home()), (CAT, "home/cat"));
+    // The home takes the key at once: what is made in it meanwhile is
+    // sealed with it from the start.
+    assert_eq!(v.metadata("home/cat").unwrap().key, CAT);
+    v.put("home/cat/made-meanwhile", b"new during the re-seal").unwrap();
+    assert_eq!(v.metadata("home/cat/made-meanwhile").unwrap().key, CAT);
+    // The record is hidden.
+    assert!(v.list_in("").unwrap().iter().all(|f| f.name == "home"), "{:?}", v.list_in("").unwrap());
+    let steps = finish(&mut v, &mut reseal);
+    assert!(steps >= 9, "a file or directory a step: {steps}");
+    assert_eq!(reseal.files, 4, "big, small, empty, letter");
+    assert_eq!(reseal.others, 2, "bob's directory and file, left as they are");
+    for path in ["home/cat/big", "home/cat/small", "home/cat/empty", "home/cat/docs", "home/cat/docs/letter"] {
+        assert_eq!(v.metadata(path).unwrap().key, CAT, "{path}");
+    }
+    assert_eq!(v.metadata("home/cat/bobs").unwrap().key, BOB);
+    assert_eq!(v.metadata("home/cat/bobs/his").unwrap().key, BOB);
+    assert_eq!(v.metadata("home/cat/loose").unwrap().key, BOB);
+    every_block_locked(&mut v, "home/cat/loose");
+    assert_eq!(v.metadata("home/cat/big").unwrap().modified, 1_234_567_890, "its time kept");
+    assert_eq!(read(&mut v, "home/cat/big").unwrap(), big());
+    assert_eq!(read(&mut v, "home/cat/small").unwrap(), b"a little of cat's");
+    assert_eq!(read(&mut v, "home/cat/empty").unwrap(), b"");
+    assert_eq!(v.read_link("home/cat/link").unwrap(), b"docs/letter");
+    // Done: asked again, nothing to do and nothing written.
+    let generation = v.superblock().generation;
+    assert!(v.reseal_begin("home/cat", CAT).unwrap().is_none());
+    assert_eq!(v.superblock().generation, generation);
+    // Across a remount, and with cat logged out: every block of hers
+    // locked; the names and sizes there; the rest of the volume as before.
+    let mut v = remounted(&crypto, v);
+    for path in ["home/cat/big", "home/cat/small", "home/cat/docs/letter", "home/cat/made-meanwhile"] {
+        every_block_locked(&mut v, path);
+    }
+    assert_eq!(v.metadata("home/cat/big").unwrap().size, 300 * 1024);
+    v.device_mut().add_user_key(CAT, &CAT_KEY);
+    v.device_mut().add_user_key(BOB, &BOB_KEY);
+    let report = taajfs::check::check(v.device_mut()).unwrap();
+    assert!(report.problems.is_empty(), "{:?}", report.problems);
+    assert_eq!(read(&mut v, "home/cat/docs/letter").unwrap(), b"dear cat, ".repeat(700));
+    assert!(v.reseal_begin("home/cat", CAT).unwrap().is_none(), "done across the remount too");
+}
+
+#[test]
+fn a_reseal_cut_at_any_write_leaves_each_file_whole_and_the_next_log_in_finishes_it() {
+    let crypto = crypto();
+    let start = old_home(&crypto).into_device().into_inner();
+    let open = |disk: MemDevice| {
+        let sealed = Sealed::open(disk, crypto.clone(), |name, _, wrapped| (name == KEY_NAME).then(|| unwrap(wrapped)).flatten()).unwrap();
+        let mut v = Volume::mount(sealed).unwrap();
+        v.device_mut().add_user_key(CAT, &CAT_KEY);
+        // Bob's too, for the check: it reads every block.
+        v.device_mut().add_user_key(BOB, &BOB_KEY);
+        v
+    };
+    let copy = |disk: &MemDevice| MemDevice { blocks: disk.blocks.clone(), writes_left: None };
+    // How many writes the whole re-seal takes.
+    let mut whole = copy(&start);
+    whole.writes_left = Some(usize::MAX);
+    let mut v = open(whole);
+    let mut reseal = v.reseal_begin("home/cat", CAT).unwrap().unwrap();
+    finish(&mut v, &mut reseal);
+    let total = usize::MAX - v.into_device().into_inner().writes_left.unwrap();
+    assert!(total > 10, "{total}");
+    let mut sealed_some = 0;
+    for allowed in (0..total).step_by(if total > 200 { 3 } else { 1 }) {
+        let mut cut = copy(&start);
+        cut.writes_left = Some(allowed);
+        let mut v = open(cut);
+        if let Ok(Some(mut reseal)) = v.reseal_begin("home/cat", CAT) {
+            while let Ok(false) = v.reseal_step(&mut reseal) {}
+        }
+        let mut cut = v.into_device().into_inner();
+        cut.writes_left = None;
+        let mut v = open(cut);
+        let report = taajfs::check::check(v.device_mut()).unwrap();
+        assert!(report.problems.is_empty(), "cut after {allowed}: {:?}", report.problems);
+        // Every file whole, whichever key it has.
+        assert_eq!(read(&mut v, "home/cat/big").unwrap(), big(), "cut after {allowed}");
+        assert_eq!(read(&mut v, "home/cat/docs/letter").unwrap(), b"dear cat, ".repeat(700), "cut after {allowed}");
+        sealed_some += usize::from(v.metadata("home/cat/big").unwrap().key == CAT);
+        // The next log-in finishes it, and then every block is hers.
+        if let Some(mut reseal) = v.reseal_begin("home/cat", CAT).unwrap() {
+            finish(&mut v, &mut reseal);
+        }
+        assert!(v.reseal_begin("home/cat", CAT).unwrap().is_none(), "cut after {allowed}: done");
+        v.device_mut().remove_user_key(CAT);
+        v.device_mut().forget_cached();
+        for path in ["home/cat/big", "home/cat/small", "home/cat/docs/letter"] {
+            every_block_locked(&mut v, path);
+        }
+    }
+    assert!(sealed_some > 0, "some cuts came after the big file's commit");
+}
+
+#[test]
+fn a_reseal_is_refused_where_it_cannot_be_and_waits_for_a_key_let_go() {
+    let crypto = crypto();
+    let mut v = old_home(&crypto);
+    // No key loaded: Locked, nothing written.
+    let generation = v.superblock().generation;
+    assert!(matches!(v.reseal_begin("home/cat", CAT), Err(Error::Locked)));
+    assert_eq!(v.superblock().generation, generation);
+    v.device_mut().add_user_key(CAT, &CAT_KEY);
+    assert!(matches!(v.reseal_begin("home/cat/big", CAT), Err(Error::NotDirectory)));
+    assert!(matches!(v.reseal_begin("", CAT), Err(Error::BadSize)), "never the root");
+    assert!(matches!(v.reseal_begin("home/cat", 0), Err(Error::BadSize)));
+    assert!(matches!(v.reseal_begin("home/cat/bobs", CAT), Err(Error::Exists)), "another user's directory");
+    assert!(matches!(v.reseal_begin("home/none", CAT), Err(Error::NotFound)));
+    let mut plain = made(&crypto, false);
+    plain.make_directory("d").unwrap();
+    assert!(plain.reseal_begin("d", CAT).is_err());
+    // Her key let go mid-walk (her last session ended): Locked, and the
+    // record keeps it owed although her home has her key.
+    let mut reseal = v.reseal_begin("home/cat", CAT).unwrap().unwrap();
+    assert!(!v.reseal_step(&mut reseal).unwrap());
+    v.device_mut().remove_user_key(CAT);
+    assert!(matches!(v.reseal_step(&mut reseal), Err(Error::Locked)));
+    assert_eq!(v.metadata("home/cat").unwrap().key, CAT);
+    v.device_mut().add_user_key(CAT, &CAT_KEY);
+    let mut again = v.reseal_begin("home/cat", CAT).unwrap().expect("still owed: the record names it");
+    finish(&mut v, &mut again);
+    assert_eq!(again.files, 4);
+    assert!(v.reseal_begin("home/cat", CAT).unwrap().is_none());
+}
+
+/// A file's re-seal that fails half way - the disk full - commits none of
+/// it: the file keeps the disk's key, whole, and the next log-in (room
+/// made) seals it. Committed half, its key would say done while its
+/// first blocks only were sealed with hers.
+#[test]
+fn a_reseal_that_runs_out_of_room_leaves_the_file_as_it_was_for_the_next_try() {
+    let crypto = crypto();
+    let mut v = made(&crypto, true);
+    v.make_directory("home").unwrap();
+    v.make_directory("home/cat").unwrap();
+    v.put("home/cat/big", &big()).unwrap();
+    v.make_directory("fill").unwrap();
+    let mut filled = 0;
+    while v.put(&format!("fill/{filled}"), &[7u8; 4 * 4096]).is_ok() {
+        filled += 1;
+    }
+    assert!(filled > 10, "{filled}");
+    // Room for the re-seal's start, not for a whole chunk of the file.
+    for n in 0..4 {
+        let _ = v.delete(&format!("fill/{n}"));
+    }
+    let _ = v.delete(&format!("fill/{filled}"));
+    v.device_mut().add_user_key(CAT, &CAT_KEY);
+    let mut reseal = v.reseal_begin("home/cat", CAT).unwrap().expect("begun");
+    let failed = loop {
+        match v.reseal_step(&mut reseal) {
+            Ok(false) => {}
+            Ok(true) => panic!("sealed with no room for it"),
+            Err(error) => break error,
+        }
+    };
+    assert!(!matches!(failed, Error::Locked), "{failed:?}");
+    assert_eq!(v.metadata("home/cat/big").unwrap().key, 0, "not said to be hers half sealed");
+    assert_eq!(read(&mut v, "home/cat/big").unwrap(), big());
+    let mut v = remounted(&crypto, v);
+    let report = taajfs::check::check(v.device_mut()).unwrap();
+    assert!(report.problems.is_empty(), "{:?}", report.problems);
+    assert_eq!(v.metadata("home/cat/big").unwrap().key, 0);
+    // Room made; her next log-in finishes it.
+    for n in 4..filled {
+        v.delete(&format!("fill/{n}")).unwrap();
+    }
+    v.device_mut().add_user_key(CAT, &CAT_KEY);
+    let mut again = v.reseal_begin("home/cat", CAT).unwrap().expect("still owed");
+    finish(&mut v, &mut again);
+    assert_eq!(again.files, 1);
+    v.device_mut().remove_user_key(CAT);
+    v.device_mut().forget_cached();
+    every_block_locked(&mut v, "home/cat/big");
+}

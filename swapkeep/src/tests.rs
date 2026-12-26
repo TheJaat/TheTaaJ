@@ -3,7 +3,10 @@
 //! discarded and zero-filled, in random orders, while swapd reads its
 //! channel, answers FILLs and gives pages back with a disk that takes
 //! nothing. The kernel's half is as `Paged::give_back` and
-//! `Paged::supply` (TheKernel's memory_object.rs).
+//! `Paged::supply` (TheKernel's memory_object.rs). Since K291 a discard
+//! also sends swapd a FORGET - sometimes at once, sometimes later, as the
+//! kernel sends it after dropping the page - and a FILL's answer owed
+//! from before a discard is passed over (`Pages::stale_answer`).
 
 use super::*;
 use std::collections::VecDeque;
@@ -73,6 +76,8 @@ enum Page {
 enum Message {
     Store(usize, u32),
     Fill(usize),
+    /// K291: a discarded page, its kernel STORE count when discarded.
+    Forget(usize, u16),
 }
 
 struct World {
@@ -90,6 +95,16 @@ struct World {
     stored: Vec<bool>,
     seed: u64,
     taken: u32,
+    /// The kernel's answers owed to FILLs of pages a discard made Fresh
+    /// (K291, `Pages::stale_answer`): passed over when they come.
+    owed: Vec<u8>,
+    /// Discards whose FORGET is not sent yet (K291): the kernel sends it
+    /// after dropping the page, not under the lock - page, count.
+    unsent: Vec<(usize, u16)>,
+    /// Copies swapd dropped for a FORGET, and FORGETs that found a later
+    /// STORE read (kept).
+    forgot: u32,
+    forget_kept: u32,
 }
 
 impl World {
@@ -105,6 +120,10 @@ impl World {
             stored: vec![false; pages],
             seed,
             taken: 0,
+            owed: vec![0; pages],
+            unsent: Vec::new(),
+            forgot: 0,
+            forget_kept: 0,
         }
     }
 
@@ -116,8 +135,14 @@ impl World {
     }
 
     /// The kernel's supply (a FILL's answer): passed over if the page is
-    /// there, being evicted, or Fresh (a ZERO object's, discarded).
+    /// there, being evicted, or Fresh (a ZERO object's, discarded) - or
+    /// if it answers a FILL sent before a discard (K291), whatever the
+    /// page is now.
     fn supply(&mut self, n: usize, version: u32) {
+        if self.owed[n] > 0 {
+            self.owed[n] -= 1;
+            return;
+        }
         if matches!(self.pages[n], Page::Missing | Page::Asked) {
             self.pages[n] = Page::Present(version);
         }
@@ -174,10 +199,20 @@ impl World {
             },
             // A discard (K291): zero at the next touch. An eviction is
             // waited out first, as the kernel does.
+            // Its FORGET (K291) is sent at once, or left for later, with
+            // the count the page had when it was dropped.
             3 if self.random(4) == 0 => {
                 self.end_eviction(n);
+                if self.pages[n] == Page::Asked {
+                    self.owed[n] += 1;
+                }
                 self.pages[n] = Page::Fresh;
                 self.latest[n] = 0;
+                self.unsent.push((n, self.kernel_stores[n]));
+            }
+            3 if !self.unsent.is_empty() && self.random(2) == 0 => {
+                let (n, count) = self.unsent.remove(0);
+                self.channel.push_back(Message::Forget(n, count));
             }
             // swapd reads its channel.
             3 | 4 | 5 => self.swapd_read(),
@@ -194,6 +229,15 @@ impl World {
                 self.counts.stored(n as u64);
                 self.pending.push((n, version));
                 self.stored[n] = true;
+            }
+            Message::Forget(n, count) => {
+                if self.stored[n] && self.counts.forget_wanted(n as u64, count) {
+                    self.stored[n] = false;
+                    self.pending.retain(|&(at, _)| at != n);
+                    self.forgot += 1;
+                } else if self.stored[n] {
+                    self.forget_kept += 1;
+                }
             }
             Message::Fill(n) => {
                 if !self.counts.fill_wanted(n as u64) {
@@ -247,6 +291,40 @@ impl World {
             }
         }
     }
+}
+
+/// K291: everything sent and read at the end, a page whose last change
+/// was a discard leaves swapd nothing - its copy freed.
+fn drain(world: &mut World) {
+    for (n, count) in core::mem::take(&mut world.unsent) {
+        world.channel.push_back(Message::Forget(n, count));
+    }
+    while !world.channel.is_empty() {
+        world.swapd_read();
+        world.check();
+    }
+    for n in 0..world.pages.len() {
+        if world.pages[n] == Page::Fresh {
+            assert!(!world.stored[n] && !world.pending.iter().any(|&(at, _)| at == n), "page {n} discarded, its copy kept (seed {})", world.seed);
+        }
+    }
+}
+
+#[test]
+fn a_forget_frees_a_discarded_copy_and_never_a_later_one() {
+    let (mut forgot, mut kept) = (0, 0);
+    for seed in 1..=2000u64 {
+        let mut world = World::new(4, seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
+        for _ in 0..2000 {
+            world.step();
+        }
+        drain(&mut world);
+        forgot += world.forgot;
+        kept += world.forget_kept;
+    }
+    // Both happened, many times: copies freed, and FORGETs that came
+    // after a later STORE (the race the counts are for).
+    assert!(forgot > 10_000 && kept > 500, "{forgot} forgotten, {kept} kept");
 }
 
 #[test]

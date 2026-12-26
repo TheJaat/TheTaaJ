@@ -25,16 +25,24 @@
 //! descriptor `dup` made of it shares it, as POSIX's open file
 //! description does; `fcntl(F_SETFL)`, `pipe2` and `ioctl(FIONBIO)` set
 //! it. Then nothing waits: a read with nothing there fails with EAGAIN
-//! (`Reader::read_now`); a write finding the channel's queue full
-//! (abi::CHANNEL_QUEUE_MAX messages; a send never waits, QueueFull)
-//! fails with EAGAIN if it wrote nothing, or says how much it wrote. A
-//! write of DATA_MAX bytes or fewer (fpathconf's _PC_PIPE_BUF) is one
-//! message: all of it or none. No kernel change was needed: the channel
+//! (`Reader::read_now`); a write finding the pipe full (a send never
+//! waits, QueueFull) fails with EAGAIN if it wrote nothing, or says how
+//! much it wrote. A write of DATA_MAX bytes or fewer (fpathconf's
+//! _PC_PIPE_BUF) is one message: all of it or none.
+//!
+//! **Capacity** (pipe-capacity-1): a pipe's channel is a stream channel
+//! (abi::channel_flags::STREAM), which holds abi::stream::CAPACITY bytes
+//! - 64 KiB, Linux's - however they were written: a small write joins
+//! the last message waiting, whole, in the kernel. It held 32 messages,
+//! so 32 writes of a byte filled it. A read asks the kernel for no
+//! more than it wants (`asked_room`), so what it did not ask for stays
+//! in the pipe for any reader, as POSIX's pipe does. No kernel change was needed: the channel
 //! says whether a message is there (taaj::poll) and whether a send
 //! would find room (abi::wait::WRITABLE), without waiting.
 
 use crate::descriptors::{broken_pipe, fail, with, Open};
-use crate::errno::{EAGAIN, EFAULT, EINVAL, EMFILE, EPIPE, EIO, ENFILE};
+use crate::errno::{EAGAIN, EFAULT, EINTR, EINVAL, EMFILE, EPIPE, EIO, ENFILE};
+use crate::interrupt::Unless;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::ffi::c_int;
@@ -61,7 +69,17 @@ pub(crate) struct Reader {
     held: Mutex<Held>,
     /// O_NONBLOCK, for every descriptor of this end.
     pub(crate) nonblocking: AtomicBool,
+    /// One end of a socketpair (k264-4, sockets.rs): the channel is
+    /// written on too, and a PAIR_SHUT message from the other end is
+    /// the end of what it sends (its shutdown(SHUT_WR)), as a closed
+    /// peer is. A pipe's reader takes no such message from anyone.
+    pair: bool,
 }
+
+/// From one end of a socketpair to the other (k264-4): nothing more
+/// comes - its shutdown(SHUT_WR). One byte, so never a DATA message
+/// (those are two bytes and more); only a pair's reader looks for it.
+pub(crate) const PAIR_SHUT: u8 = 0x53;
 
 struct Held {
     bytes: Vec<u8>,
@@ -75,6 +93,29 @@ impl Reader {
             channel: Channel(channel),
             held: Mutex::new(Held { bytes: Vec::new(), taken: 0, ended: false }),
             nonblocking: AtomicBool::new(false),
+            pair: false,
+        }
+    }
+
+    /// One end of a socketpair (k264-4): read as a pipe's, and ended by
+    /// the other end's PAIR_SHUT as by its closing.
+    pub(crate) fn for_pair(channel: Handle) -> Reader {
+        Reader { pair: true, ..Reader::new(channel) }
+    }
+
+    /// What one receive on the channel brought, taken in: a DATA
+    /// message's bytes held, the end (the peer gone, or a pair's
+    /// PAIR_SHUT) noted; anything else is not part of the stream.
+    fn take_in(&self, held: &mut Held, received: Result<(usize, usize), Error>, message: &[u8]) {
+        match received {
+            Ok((length, _)) if length > 1 && message[0] == abi::stream::DATA => {
+                held.bytes.clear();
+                held.bytes.extend_from_slice(&message[1..length]);
+                held.taken = 0;
+            }
+            Ok((1, _)) if self.pair && message[0] == PAIR_SHUT => held.ended = true,
+            Ok(_) => {} // empty, or not part of the stream
+            Err(_) => held.ended = true,
         }
     }
 
@@ -99,7 +140,7 @@ impl Reader {
     /// `read_now`'s - EAGAIN for nothing there yet.
     pub(crate) fn read_as_asked(&self, out: &mut [u8]) -> isize {
         if !self.nonblocking.load(Ordering::Relaxed) {
-            return self.read(out) as isize;
+            return self.read(out);
         }
         match self.read_now(out) {
             Some(n) => n as isize,
@@ -128,51 +169,60 @@ impl Reader {
                 return None;
             }
             let mut message = [0u8; abi::MESSAGE_MAX as usize];
-            match taaj::receive(self.channel.0, &mut message, &mut []) {
-                Ok((length, _)) if length > 1 && message[0] == abi::stream::DATA => {
-                    held.bytes.clear();
-                    held.bytes.extend_from_slice(&message[1..length]);
-                    held.taken = 0;
-                }
-                Ok(_) => {}
-                Err(_) => held.ended = true,
-            }
+            let received = match taaj::receive(self.channel.0, &mut message[..asked_room(out.len())], &mut []) {
+                Err(Error::BufferTooSmall) => taaj::receive(self.channel.0, &mut message, &mut []),
+                received => received,
+            };
+            self.take_in(&mut held, received, &message);
         }
     }
 
     /// Up to `out.len()` bytes, waiting until there are some; 0 at the
-    /// end, when every writer has closed its end and all was read.
-    pub(crate) fn read(&self, out: &mut [u8]) -> usize {
+    /// end, when every writer has closed its end and all was read. -1
+    /// with EINTR if a handler installed without SA_RESTART ran on this
+    /// thread while it waited (eintr-1, interrupt.rs).
+    pub(crate) fn read(&self, out: &mut [u8]) -> isize {
+        let unless = Unless::restartable();
         let mut held = self.held.lock();
         loop {
             if held.taken < held.bytes.len() {
                 let n = out.len().min(held.bytes.len() - held.taken);
                 out[..n].copy_from_slice(&held.bytes[held.taken..held.taken + n]);
                 held.taken += n;
-                return n;
+                return n as isize;
             }
             if held.ended {
                 return 0;
             }
+            // A message or the end, or the handler's EINTR - waited for
+            // in the receive (k264-6: interrupt::receive says why). No
+            // more than was asked for (`asked_room`).
             let mut message = [0u8; abi::MESSAGE_MAX as usize];
-            match taaj::receive(self.channel.0, &mut message, &mut []) {
-                Ok((length, _)) if length > 1 && message[0] == abi::stream::DATA => {
-                    held.bytes.clear();
-                    held.bytes.extend_from_slice(&message[1..length]);
-                    held.taken = 0;
-                }
-                Ok(_) => {} // empty, or not part of the stream
-                Err(_) => held.ended = true,
+            let received = match crate::interrupt::receive(self.channel.0, &mut message[..asked_room(out.len())], &unless) {
+                Err(Error::BufferTooSmall) => crate::interrupt::receive(self.channel.0, &mut message, &unless),
+                received => received,
+            };
+            if received == Err(Error::Interrupted) {
+                return fail(EINTR);
             }
+            self.take_in(&mut held, received, &message);
         }
     }
 }
 
 impl Reader {
     /// Whether a read would not wait, found out without waiting:
-    /// `(bytes, ended)`. Messages already there are taken in. None if
-    /// another thread is reading now (and so holds the bytes): what it
-    /// is waiting for, poll can wait for too, on the channel.
+    /// `(bytes, ended)`. None if another thread is reading now (and so
+    /// holds the bytes): what it is waiting for, poll can wait for too,
+    /// on the channel.
+    ///
+    /// Bytes waiting in the channel are left there (pipe-capacity-1): a
+    /// receive into one byte takes only a message of one byte (a pair's
+    /// PAIR_SHUT, an empty DATA) and is refused, BufferTooSmall, by one
+    /// with bytes - which says there are some. Taken in here, they were
+    /// this process's alone: a pipe several programs read (Pool's
+    /// workers poll it, then read) lost to the one that polled whatever
+    /// a message held, several writes once small writes join.
     pub(crate) fn ready(&self) -> Option<(bool, bool)> {
         let mut held = self.held.try_lock()?;
         loop {
@@ -185,18 +235,28 @@ impl Reader {
             if !matches!(taaj::poll(&[self.channel.0]), Ok(Some(_))) {
                 return Some((false, false));
             }
-            let mut message = [0u8; abi::MESSAGE_MAX as usize];
+            let mut message = [0u8; 1];
             match taaj::receive(self.channel.0, &mut message, &mut []) {
-                Ok((length, _)) if length > 1 && message[0] == abi::stream::DATA => {
-                    held.bytes.clear();
-                    held.bytes.extend_from_slice(&message[1..length]);
-                    held.taken = 0;
-                }
-                Ok(_) => {}
-                Err(_) => held.ended = true,
+                Err(Error::BufferTooSmall) => return Some((true, false)),
+                received => self.take_in(&mut held, received, &message),
             }
         }
     }
+}
+
+/// The receive buffer for a read of `asked` bytes: the stream's tag and
+/// that many bytes, at least one, at most a message's (pipe-capacity-1).
+/// A pipe's channel is a stream channel: the kernel hands a reader the
+/// first part of a longer message and keeps the rest for the next read
+/// - by whichever program - as POSIX's pipe does. Read whole, a message
+/// that held several writes (small writes join) was this process's
+/// alone, and a pipe several programs read (multiprocessing's task
+/// pipe) lost to one what the others were to read. Any other channel
+/// (standard input from a program, a socketpair) refuses a buffer
+/// smaller than its message, BufferTooSmall: the reader then takes it
+/// whole into `Held`, as before.
+fn asked_room(asked: usize) -> usize {
+    asked.clamp(1, abi::stream::DATA_MAX) + 1
 }
 
 /// The end of a stream that is written: the channel, and O_NONBLOCK.
@@ -226,7 +286,7 @@ pub(crate) fn write(end: &WriteEnd, bytes: &[u8], after_some: bool) -> isize {
     if end.nonblocking.load(Ordering::Relaxed) {
         return write_now(end, bytes, after_some);
     }
-    match taaj::write_to_stream_counted(end.channel.0, bytes) {
+    match crate::interrupt::write_stream(end.channel.0, bytes, &Unless::restartable()) {
         Ok(()) => bytes.len() as isize,
         Err((went, error)) => went_or(went, error, after_some),
     }
@@ -240,10 +300,12 @@ pub(crate) fn write(end: &WriteEnd, bytes: &[u8], after_some: bool) -> isize {
 /// did (k264-1's review, `write_now`). (Linux raises SIGPIPE with the
 /// count too; here it comes with the next write, which a program that
 /// writes on after a short count makes at once.) None went: the reader
-/// gone, `broken_pipe`.
+/// gone, `broken_pipe`; a handler without SA_RESTART run while it waited
+/// for room, EINTR (eintr-1; with bytes gone, their count).
 pub(crate) fn went_or(went: usize, error: Error, after_some: bool) -> isize {
     match error {
         _ if went > 0 => went as isize,
+        Error::Interrupted => fail(EINTR),
         Error::PeerClosed => broken_pipe(!after_some),
         _ => fail(EIO),
     }
@@ -292,7 +354,10 @@ pub unsafe extern "C" fn pipe(fds: *mut c_int) -> c_int {
     if fds.is_null() {
         return fail(EFAULT);
     }
-    let Ok((read_end, write_end)) = taaj::channel_create() else { return fail(ENFILE) };
+    // A stream channel (pipe-capacity-1): 64 KiB of data, as Linux's
+    // pipe holds, however small the writes - each its own message, 32
+    // writes of a byte filled a pipe (test_io's test_reentrant_write_*).
+    let Ok((read_end, write_end)) = taaj::channel_create_stream() else { return fail(ENFILE) };
     let ends = with(|state| {
         let Some(read) = state.free_slot() else {
             let _ = taaj::close(read_end);

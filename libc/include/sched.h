@@ -4,9 +4,12 @@
  * SCHED_OTHER's priority is 0: how important a program is, is its nice
  * value (setpriority, nice). SCHED_FIFO and SCHED_RR are the kernel's
  * real-time class (K253, 1..99), within the caller's ceiling - EPERM for
- * anything the shell starts. Threads of one real-time priority take
- * turns each slice, so both read back as SCHED_RR, and
- * sched_rr_get_interval says the slice (20 ms). A cpu_set_t
+ * anything the shell starts. SCHED_RR's threads of one real-time
+ * priority take turns each slice - sched_rr_get_interval says it
+ * (20 ms); SCHED_FIFO's do not: one runs until it blocks, yields or a
+ * more important one wants the CPU. Each reads back as set. A program
+ * posix_spawn starts inherits its starter's policy and priority unless
+ * the scheduling attributes say otherwise (spawn.h). A cpu_set_t
  * holds CPU_SETSIZE (1024, as glibc's) CPUs; the kernel has up to 256,
  * all of which can be named (K258, call::SCHED_AFFINITY). */
 

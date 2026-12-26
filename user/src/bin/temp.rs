@@ -30,7 +30,13 @@ fn main() -> i64 {
         }
     };
     if header[0] == abi::thermal::SENSOR_NONE {
-        println!("temp: no temperature sensor this system can read (an emulator's CPU, AMD's, or AArch64's)");
+        println!("temp: no temperature sensor this system can read (an emulator's CPU, an AMD CPU before family 10h, or AArch64's)");
+        return 0;
+    }
+    if header[0] == abi::thermal::SENSOR_AMD {
+        // m7-power-1 (K243): AMD's sensor is the package's alone.
+        let now = if header[2] == 0 { String::from("not read yet") } else { alloc::format!("{} °C", header[2]) };
+        println!("temp: package {now} (AMD's sensor); limit {} °C (warned from {} °C)", header[1], header[3]);
         return 0;
     }
     let mut line = String::new();

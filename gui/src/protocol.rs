@@ -235,6 +235,97 @@ pub fn is_session_chooser(bytes: &[u8]) -> bool {
     bytes == [SESSION_CHOOSER]
 }
 
+/// On the display's session door (`windows.sessions`, the log-in's
+/// alone - init's shell), k125-lock-1: a program's own door. Two bytes,
+/// PROGRAM and its permissions (`PERMIT_FULLSCREEN`), and exactly one
+/// handle: the receiving end of a channel whose sending end the shell
+/// gives the program as its `windows` (the registry's GIVE). Windows
+/// opened through it count against one program's limit
+/// (`limits::Programs`), and it may go full screen on its own only if
+/// its permissions say. Not answered: refused (anywhere else, other
+/// bytes, other handles, the display's table full), the handle is
+/// closed, and the program finds its `windows` closed - it opens no
+/// window, rather than one counted as nobody's.
+pub const PROGRAM: u8 = 5;
+/// PROGRAM's permission: its windows may cover the whole screen when the
+/// program asks (`Request::Fullscreen`) - its manifest says `fullscreen`.
+pub const PERMIT_FULLSCREEN: u8 = 1;
+
+/// PROGRAM's permissions, if `bytes` is a PROGRAM message - none other
+/// than those known.
+pub fn program_door(bytes: &[u8]) -> Option<u8> {
+    match bytes {
+        [PROGRAM, permits] if permits & !PERMIT_FULLSCREEN == 0 => Some(*permits),
+        _ => None,
+    }
+}
+
+/// On the display's session door (k125-lock-1): the log-in's channel for
+/// checking the session's password at the screen lock - one byte,
+/// CHECKER, and exactly one handle, one end of a channel; the log-in
+/// keeps the other, and closes it when the session ends. Sent when a
+/// session starts (an administrator's too). The display sends `CheckAsk`
+/// on it, and the log-in answers `CheckAnswer`. A newer one takes the
+/// place of the one before.
+pub const CHECKER: u8 = 6;
+
+/// True for a CHECKER message: the one byte, nothing after it.
+pub fn is_checker(bytes: &[u8]) -> bool {
+    bytes == [CHECKER]
+}
+
+/// On the checker, from the display: is this the session's user's
+/// password? 1 to `trusted::PASSPHRASE_MAX` bytes after the byte 1.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct CheckAsk<'a> {
+    pub password: &'a [u8],
+}
+
+impl<'a> CheckAsk<'a> {
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        if self.password.is_empty() || self.password.len() > crate::trusted::PASSPHRASE_MAX {
+            return None;
+        }
+        let out = out.get_mut(..1 + self.password.len())?;
+        out[0] = 1;
+        out[1..].copy_from_slice(self.password);
+        Some(out.len())
+    }
+
+    pub fn decode(bytes: &'a [u8]) -> Option<CheckAsk<'a>> {
+        match bytes.split_first()? {
+            (1, password) if (1..=crate::trusted::PASSPHRASE_MAX).contains(&password.len()) => Some(CheckAsk { password }),
+            _ => None,
+        }
+    }
+}
+
+/// On the checker, from the log-in: `[1]` right, `[2, wait u32 LE]` not
+/// it - and how long, in ms, before it checks again for that name.
+pub fn check_answer_encode(answer: crate::trusted::Check, out: &mut [u8; 5]) -> usize {
+    match answer {
+        crate::trusted::Check::Right => {
+            out[0] = 1;
+            1
+        }
+        crate::trusted::Check::Wrong { wait_ms } => {
+            out[0] = 2;
+            out[1..5].copy_from_slice(&(wait_ms.min(u64::from(u32::MAX)) as u32).to_le_bytes());
+            5
+        }
+    }
+}
+
+/// The log-in's answer read: None for anything else (the display then
+/// takes it as no answer).
+pub fn check_answer_decode(bytes: &[u8]) -> Option<crate::trusted::Check> {
+    match bytes {
+        [1] => Some(crate::trusted::Check::Right),
+        [2, a, b, c, d] => Some(crate::trusted::Check::Wrong { wait_ms: u64::from(u32::from_le_bytes([*a, *b, *c, *d])) }),
+        _ => None,
+    }
+}
+
 fn valid_size(width: u32, height: u32) -> bool {
     (1..=SIZE_MAX).contains(&width) && (1..=SIZE_MAX).contains(&height)
 }
@@ -261,6 +352,22 @@ const INPUT_METHOD_ON: u8 = 18;
 const SPEAK_AFTER: u8 = 19;
 const REDRAW: u8 = 20;
 const CHOSEN: u8 = 21;
+const SHOWN: u8 = 22;
+const SCALE: u8 = 23;
+const DROPPED: u8 = 24;
+// m8-small-1 (K231), TheJat-WSL's in the numbers agreed.
+const SUBPIXEL: u8 = 25;
+// k229-compose-1's, after the numbers agreed with TheJat-WSL (22-24
+// MaK-WSL's, 25 TheJat-WSL's SUBPIXEL): it had taken 23 too.
+const BUFFERED: u8 = 26;
+const FULLSCREEN_STATE: u8 = 27;
+
+/// `Event::Fullscreen`'s values (k125-lock-1).
+pub const FULL_OFF: u8 = 0;
+pub const FULL_ON: u8 = 1;
+/// Asked by the program, and not allowed: its manifest does not say
+/// `fullscreen` (only the user's Super+F makes it full screen then).
+pub const FULL_REFUSED: u8 = 2;
 
 /// The most text the clipboard holds, in bytes (K120).
 pub const CLIPBOARD_MAX: u32 = 64 * 1024;
@@ -342,6 +449,13 @@ pub enum Event<'a> {
     /// after `Opened` while it is on. A program that does not know it
     /// stays dark.
     Light(bool),
+    /// Subpixel text (K231, m8-small-1): the program draws its text in
+    /// grey, or for an LCD's RGB or BGR stripes (`subpixel::Subpixel`,
+    /// `glyphs::Glyphs::set_render`). Sent as `Light` is: to every
+    /// window when it changes, and to a new one after `Opened` while it
+    /// is not grey. A program that does not know it draws grey. Window
+    /// event 25 (22-24 are MaK-WSL's Shown, Scale and Dropped).
+    Subpixel(crate::subpixel::Subpixel),
     /// To the input method's window only (K234, `Request::InputMethod`):
     /// it was turned on (Ctrl+Space) - the keys meant for the window
     /// with the focus come to it now - or off.
@@ -376,6 +490,40 @@ pub enum Event<'a> {
     /// open to read (an open) or to write (a save) - nothing more.
     /// Window event 21.
     Chosen { status: crate::chooser::Status, name: &'a str },
+    /// The answer to `Request::Frame` (window-frames-1): what became of
+    /// the frame asked about by `serial` (`frames::Outcome`); `time`, the
+    /// monotonic clock's nanoseconds when it was flushed to the screen
+    /// (or answered, if not shown); `refresh`, nanoseconds from one of
+    /// the display's frames to the next. Window event 22.
+    Shown { serial: u32, outcome: crate::frames::Outcome, time: u64, refresh: u32 },
+    /// The answer to `Request::Buffer` (k229-compose-1), and said again
+    /// when the GPU's pixels stop being shown: 0 composed from the GPU
+    /// resource; 1 the window's memory is shown (no GPU composition, or
+    /// share 0 asked); 2 refused; 3 gone (the resource destroyed, or the
+    /// GPU's driver started again). Window event 26.
+    Buffered(u8),
+    /// Draw at this scale (desktop-k232-1): 1 to `screen::MAX` of the
+    /// window's pixels to each of the desktop's - that of the monitor
+    /// holding most of the window. Sent only to a window that said it
+    /// can (`Request::Scaled`), when it does and whenever the scale
+    /// changes; followed by a `Resize` to its size at that scale, as the
+    /// user's own resizes are. The program answers `Request::Scaled`
+    /// with the scale, then `Resized` as ever: everything it says stays
+    /// in its own pixels. Window event 23.
+    Scale(u8),
+    /// A file dropped on the window (desktop-k232-1, K233): the user
+    /// dragged it from another window and let go over this one's content.
+    /// Its plain name (`chooser::plain_name`, never a path) and whether
+    /// the source let it be written (`writable`); the one handle that
+    /// comes with it is the file - that file only, opened by the source,
+    /// read-only unless `writable`. Sent only to a window that takes
+    /// drops (`Request::Drops`). Window event 24.
+    Dropped { writable: bool, name: &'a str },
+    /// The window covers the whole screen now (`FULL_ON`), or not any
+    /// more (`FULL_OFF`), or the program's `Request::Fullscreen(true)`
+    /// was refused (`FULL_REFUSED`) - k125-lock-1. It is asked to resize
+    /// (`Resize`) as well, to the screen's size or back.
+    Fullscreen(u8),
 }
 
 impl<'a> Event<'a> {
@@ -449,6 +597,10 @@ impl<'a> Event<'a> {
                 writer.byte(LIGHT)?;
                 writer.byte(u8::from(on))?;
             }
+            Event::Subpixel(way) => {
+                writer.byte(SUBPIXEL)?;
+                writer.byte(way.byte())?;
+            }
             Event::InputMethod(on) => {
                 writer.byte(INPUT_METHOD_ON)?;
                 writer.byte(u8::from(on))?;
@@ -468,11 +620,44 @@ impl<'a> Event<'a> {
                 writer.byte(SPEAK_AFTER)?;
                 writer.bytes(text)?;
             }
+            Event::Fullscreen(state) => {
+                if state > FULL_REFUSED {
+                    return None;
+                }
+                writer.byte(FULLSCREEN_STATE)?;
+                writer.byte(state)?;
+            }
             Event::Chosen { status, name } => {
                 let mut bytes = [0u8; 2 + crate::chooser::NAME_MAX];
                 let n = crate::chooser::Chosen { status, name }.encode(&mut bytes)?;
                 writer.byte(CHOSEN)?;
                 writer.bytes(&bytes[1..n])?;
+            }
+            Event::Buffered(status) => {
+                writer.byte(BUFFERED)?;
+                writer.byte(status)?;
+            }
+            Event::Shown { serial, outcome, time, refresh } => {
+                writer.byte(SHOWN)?;
+                writer.bytes(&serial.to_le_bytes())?;
+                writer.byte(outcome as u8)?;
+                writer.bytes(&time.to_le_bytes())?;
+                writer.bytes(&refresh.to_le_bytes())?;
+            }
+            Event::Scale(scale) => {
+                if !scale_valid(scale) {
+                    return None;
+                }
+                writer.byte(SCALE)?;
+                writer.byte(scale)?;
+            }
+            Event::Dropped { writable, name } => {
+                if !crate::chooser::plain_name(name) {
+                    return None;
+                }
+                writer.byte(DROPPED)?;
+                writer.byte(u8::from(writable))?;
+                writer.bytes(name.as_bytes())?;
             }
         }
         Some(writer.length)
@@ -512,8 +697,22 @@ impl<'a> Event<'a> {
             (CONTRAST, 1) if rest[0] <= 1 => Some(Event::Contrast(rest[0] == 1)),
             (READER, 1) if rest[0] <= 1 => Some(Event::Reader(rest[0] == 1)),
             (LIGHT, 1) if rest[0] <= 1 => Some(Event::Light(rest[0] == 1)),
+            (SUBPIXEL, 1) => crate::subpixel::Subpixel::from_byte(rest[0]).ok().map(Event::Subpixel),
             (INPUT_METHOD_ON, 1) if rest[0] <= 1 => Some(Event::InputMethod(rest[0] == 1)),
             (REDRAW, 0) => Some(Event::Redraw),
+            (BUFFERED, 1) if rest[0] <= 3 => Some(Event::Buffered(rest[0])),
+            (SCALE, 1) if scale_valid(rest[0]) => Some(Event::Scale(rest[0])),
+            (DROPPED, 2..) if rest[0] <= 1 => {
+                let name = core::str::from_utf8(&rest[1..]).ok()?;
+                crate::chooser::plain_name(name).then_some(Event::Dropped { writable: rest[0] == 1, name })
+            }
+            (SHOWN, 17) => Some(Event::Shown {
+                serial: u32::from_le_bytes(rest[0..4].try_into().ok()?),
+                outcome: crate::frames::Outcome::from_byte(rest[4])?,
+                time: u64::from_le_bytes(rest[5..13].try_into().ok()?),
+                refresh: u32::from_le_bytes(rest[13..17].try_into().ok()?),
+            }),
+            (FULLSCREEN_STATE, 1) if rest[0] <= FULL_REFUSED => Some(Event::Fullscreen(rest[0])),
             (CHOSEN, 1..) => {
                 // The same checks as the chooser's own message's: a name,
                 // plain, only with a pick.
@@ -552,6 +751,20 @@ const DRAG: u8 = 14;
 const OPACITY: u8 = 15;
 pub(crate) const CHOOSE: u8 = 16;
 const DONE: u8 = 17;
+const FRAME: u8 = 18;
+const SCALED: u8 = 19;
+const DRAG_FILE: u8 = 20;
+const DROPS: u8 = 21;
+// k229-compose-1's, after desktop-k232-1's 19-21 (agreed with
+// TheJat-WSL): it had taken 19 too.
+const BUFFER: u8 = 22;
+
+/// A scale the window protocol carries (desktop-k232-1): 1 to
+/// `screen::MAX`.
+fn scale_valid(scale: u8) -> bool {
+    (1..=crate::screen::MAX as u8).contains(&scale)
+}
+const FULLSCREEN: u8 = 23;
 
 /// The most text one `Request::Say` carries (K127's screen reader): a
 /// line or two - what is said is the latest, and a long text would only
@@ -645,6 +858,45 @@ pub enum Request<'a> {
     /// A save's file is written (true) or given up (false): the chooser
     /// then puts it in place, or removes it. Window request 17.
     Done(bool),
+    /// Tell me when what this window has damaged so far is on the
+    /// screen (window-frames-1, `frames`): answered once by
+    /// `Event::Shown` with this serial. Send it after the frame's
+    /// damage. One waits a window; a second answers the first at once,
+    /// discarded. Window request 18.
+    Frame(u32),
+    /// This window's pixels are a GPU resource the program shares
+    /// (k229-compose-1): the share's number, and with the message its
+    /// proof (one handle) - from the GPU's driver (gpu3d's Share). 0,
+    /// with no handle: the window's memory again. Answered by
+    /// `Event::Buffered`. Window request 22.
+    Buffer(u32),
+    /// The window's pixels are drawn at this scale from the next
+    /// `Resized` on (desktop-k232-1): 1 to `screen::MAX`. The first says
+    /// the program can draw at any scale it is told (`Event::Scale`);
+    /// until it is sent the window is drawn at 1 and enlarged by the
+    /// display, as every window was. After that, each `Event::Scale` is
+    /// answered with this, then the `Resized` that answers its `Resize`.
+    /// Window request 19.
+    Scaled(u8),
+    /// A file joins the drag the user's held press in this window started
+    /// (desktop-k232-1, K233), or starts one: its plain name, and whether
+    /// the window it is dropped on may write it; the one handle with it
+    /// is the file, opened by this program (read-only, unless
+    /// `writable`). Let go over a window that takes drops, that window
+    /// gets the file (`Event::Dropped`); over one that does not, the
+    /// drag's text, if it has one, is pasted as before, and the file is
+    /// given to no one. Window request 20.
+    DragFile { writable: bool, name: &'a str },
+    /// Files may (true) or may not be dropped on this window
+    /// (desktop-k232-1): every window starts not taking them. Window
+    /// request 21.
+    Drops(bool),
+    /// Cover the whole screen (true), panel and all, or not any more
+    /// (k125-lock-1). Allowed only if the program's manifest says
+    /// `fullscreen` (`PERMIT_FULLSCREEN`); else answered
+    /// `Event::Fullscreen(FULL_REFUSED)` - the user's Super+F is the
+    /// other way. Leaving is always allowed. Window request 23.
+    Fullscreen(bool),
 }
 
 /// A `Request::Choose` the display passes on: a title of at most
@@ -759,9 +1011,40 @@ impl<'a> Request<'a> {
                 writer.bytes(title.as_bytes())?;
                 writer.bytes(name.as_bytes())?;
             }
+            Request::Fullscreen(on) => {
+                writer.byte(FULLSCREEN)?;
+                writer.byte(u8::from(on))?;
+            }
             Request::Done(kept) => {
                 writer.byte(DONE)?;
                 writer.byte(u8::from(kept))?;
+            }
+            Request::Frame(serial) => {
+                writer.byte(FRAME)?;
+                writer.bytes(&serial.to_le_bytes())?;
+            }
+            Request::Buffer(share) => {
+                writer.byte(BUFFER)?;
+                writer.bytes(&share.to_le_bytes())?;
+            }
+            Request::Scaled(scale) => {
+                if !scale_valid(scale) {
+                    return None;
+                }
+                writer.byte(SCALED)?;
+                writer.byte(scale)?;
+            }
+            Request::DragFile { writable, name } => {
+                if !crate::chooser::plain_name(name) {
+                    return None;
+                }
+                writer.byte(DRAG_FILE)?;
+                writer.byte(u8::from(writable))?;
+                writer.bytes(name.as_bytes())?;
+            }
+            Request::Drops(on) => {
+                writer.byte(DROPS)?;
+                writer.byte(u8::from(on))?;
             }
         }
         Some(writer.length)
@@ -809,6 +1092,15 @@ impl<'a> Request<'a> {
                 (save <= 1 && choose_valid(save == 1, title, name)).then_some(Request::Choose { save: save == 1, title, name })
             }
             (DONE, 1) if rest[0] <= 1 => Some(Request::Done(rest[0] == 1)),
+            (FRAME, 4) => Some(Request::Frame(u32::from_le_bytes([rest[0], rest[1], rest[2], rest[3]]))),
+            (BUFFER, 4) => Some(Request::Buffer(u32::from_le_bytes([rest[0], rest[1], rest[2], rest[3]]))),
+            (SCALED, 1) if scale_valid(rest[0]) => Some(Request::Scaled(rest[0])),
+            (DRAG_FILE, 2..) if rest[0] <= 1 => {
+                let name = core::str::from_utf8(&rest[1..]).ok()?;
+                crate::chooser::plain_name(name).then_some(Request::DragFile { writable: rest[0] == 1, name })
+            }
+            (DROPS, 1) if rest[0] <= 1 => Some(Request::Drops(rest[0] == 1)),
+            (FULLSCREEN, 1) if rest[0] <= 1 => Some(Request::Fullscreen(rest[0] == 1)),
             _ => None,
         }
     }
@@ -836,6 +1128,48 @@ impl Writer<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn program_doors_checkers_and_their_answers_go_there_and_back() {
+        // PROGRAM: its permissions, none unknown.
+        assert_eq!(program_door(&[PROGRAM, 0]), Some(0));
+        assert_eq!(program_door(&[PROGRAM, PERMIT_FULLSCREEN]), Some(PERMIT_FULLSCREEN));
+        assert_eq!(program_door(&[PROGRAM, 2]), None, "a permission nobody knows");
+        assert_eq!(program_door(&[PROGRAM]), None);
+        assert_eq!(program_door(&[PROGRAM, 0, 0]), None);
+        assert_eq!(program_door(&[SESSION, 0]), None);
+        assert!(is_checker(&[CHECKER]));
+        assert!(!is_checker(&[CHECKER, 0]) && !is_checker(&[SESSION]));
+        // A password asked about: 1 to PASSPHRASE_MAX bytes.
+        let mut out = [0u8; 80];
+        let n = CheckAsk { password: b"hunter2" }.encode(&mut out).unwrap();
+        assert_eq!(&out[..n], b"\x01hunter2");
+        assert_eq!(CheckAsk::decode(&out[..n]), Some(CheckAsk { password: b"hunter2" }));
+        assert_eq!(CheckAsk { password: b"" }.encode(&mut out), None);
+        let long = [b'a'; crate::trusted::PASSPHRASE_MAX + 1];
+        assert_eq!(CheckAsk { password: &long }.encode(&mut out), None);
+        assert_eq!(CheckAsk::decode(&[1]), None);
+        assert_eq!(CheckAsk::decode(b"\x02pw"), None);
+        let mut too_long = vec![1u8];
+        too_long.extend_from_slice(&long);
+        assert_eq!(CheckAsk::decode(&too_long), None);
+        // Its answers.
+        let mut answer = [0u8; 5];
+        for check in [crate::trusted::Check::Right, crate::trusted::Check::Wrong { wait_ms: 0 }, crate::trusted::Check::Wrong { wait_ms: 60_000 }] {
+            let n = check_answer_encode(check, &mut answer);
+            assert_eq!(check_answer_decode(&answer[..n]), Some(check));
+        }
+        assert_eq!(check_answer_decode(&[]), None);
+        assert_eq!(check_answer_decode(&[1, 0]), None);
+        assert_eq!(check_answer_decode(&[2, 1, 2, 3]), None);
+        assert_eq!(check_answer_decode(&[3]), None);
+        // A wait past u32's ms is the most a u32 says, not wrapped.
+        let n = check_answer_encode(crate::trusted::Check::Wrong { wait_ms: u64::MAX }, &mut answer);
+        assert_eq!(check_answer_decode(&answer[..n]), Some(crate::trusted::Check::Wrong { wait_ms: u64::from(u32::MAX) }));
+        // The fullscreen event: its three values, no fourth.
+        assert_eq!(Event::Fullscreen(3).encode(&mut out), None);
+        assert_eq!(Event::decode(&[FULLSCREEN_STATE, 3]), None);
+    }
 
     #[test]
     fn an_open_request_goes_there_and_back() {
@@ -938,12 +1272,27 @@ mod tests {
             Event::Contrast(false),
             Event::Light(true),
             Event::Light(false),
+            Event::Subpixel(crate::subpixel::Subpixel::Grey),
+            Event::Subpixel(crate::subpixel::Subpixel::Rgb),
+            Event::Subpixel(crate::subpixel::Subpixel::Bgr),
             Event::InputMethod(true),
             Event::InputMethod(false),
             Event::Redraw,
             Event::SpeakAfter(b"after"),
             Event::Chosen { status: crate::chooser::Status::Picked, name: "pic.png" },
             Event::Chosen { status: crate::chooser::Status::Refused, name: "" },
+            Event::Shown { serial: 0x1234_5678, outcome: crate::frames::Outcome::Shown, time: 0x0102_0304_0506_0708, refresh: 10_000_000 },
+            Event::Shown { serial: u32::MAX, outcome: crate::frames::Outcome::Discarded, time: u64::MAX, refresh: 0 },
+            Event::Shown { serial: 1, outcome: crate::frames::Outcome::Throttled, time: 0, refresh: 1 },
+            Event::Buffered(0),
+            Event::Buffered(3),
+            Event::Scale(1),
+            Event::Scale(3),
+            Event::Dropped { writable: false, name: "notes.txt" },
+            Event::Dropped { writable: true, name: "日记" },
+            Event::Fullscreen(FULL_OFF),
+            Event::Fullscreen(FULL_ON),
+            Event::Fullscreen(FULL_REFUSED),
         ];
         let mut out = [0u8; 64];
         for event in events {
@@ -980,6 +1329,21 @@ mod tests {
             b"\x15\x00",                         // CHOSEN: picked, with no name
             b"\x15\x00a/b",                      // CHOSEN: a path
             b"\x15\x01x",                        // CHOSEN: cancelled, with a name
+            b"\x16\x01\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00\x00\x80\x96\x98", // SHOWN cut short
+            b"\x16\x01\x00\x00\x00\x03\x00\x00\x00\x00\x00\x00\x00\x00\x80\x96\x98\x00", // SHOWN: no such outcome
+            b"\x16\x01\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00\x00\x80\x96\x98\x00\x00", // SHOWN with something after it
+            b"\x17",                             // SCALE with no scale
+            b"\x17\x00",                         // SCALE 0
+            b"\x17\x04",                         // SCALE past screen::MAX
+            b"\x17\x02\x00",                     // SCALE with something after it
+            b"\x18\x00",                         // DROPPED with no name
+            b"\x18\x02a",                        // DROPPED neither writable nor not
+            b"\x18\x00a/b",                      // DROPPED: a path
+            b"\x18\x00..",                       // DROPPED: the folder above
+            b"\x18\x00a\nb",                     // DROPPED: a control character
+            b"\x19\x03",                         // SUBPIXEL: no such way
+            b"\x19",                             // SUBPIXEL cut short
+            b"\x19\x01\x01",                     // SUBPIXEL with more after it
         ] {
             assert_eq!(Event::decode(bytes), None, "{bytes:?}");
         }
@@ -988,7 +1352,7 @@ mod tests {
     #[test]
     fn requests_go_there_and_back_and_out_of_range_ones_do_not() {
         let mut out = [0u8; 64];
-        for request in [Request::Damage(Rect::new(4, 5, 100, 30)), Request::Title(b"counter: 3"), Request::Title(b""), Request::Wrote(0), Request::Wrote(u32::MAX), Request::Copied(12), Request::Resized { width: 480, height: 312 }, Request::Attention, Request::Setting { kind: 15, value: 2 }, Request::InputMethod, Request::Commit("你好".as_bytes()), Request::Caret { x: 40, y: 300, height: 16 }, Request::Motion(true), Request::Motion(false), Request::Wallpaper { width: 1920, height: 1080 }, Request::Wallpaper { width: 0, height: 0 }, Request::Drag(1), Request::Drag(CLIPBOARD_MAX), Request::Opacity(0), Request::Opacity(200), Request::Opacity(255), Request::Choose { save: true, title: "Save the picture", name: "pic.png" }, Request::Choose { save: false, title: "", name: "" }, Request::Done(true), Request::Done(false)] {
+        for request in [Request::Damage(Rect::new(4, 5, 100, 30)), Request::Title(b"counter: 3"), Request::Title(b""), Request::Wrote(0), Request::Wrote(u32::MAX), Request::Copied(12), Request::Resized { width: 480, height: 312 }, Request::Attention, Request::Setting { kind: 15, value: 2 }, Request::InputMethod, Request::Commit("你好".as_bytes()), Request::Caret { x: 40, y: 300, height: 16 }, Request::Motion(true), Request::Motion(false), Request::Wallpaper { width: 1920, height: 1080 }, Request::Wallpaper { width: 0, height: 0 }, Request::Drag(1), Request::Drag(CLIPBOARD_MAX), Request::Opacity(0), Request::Opacity(200), Request::Opacity(255), Request::Choose { save: true, title: "Save the picture", name: "pic.png" }, Request::Choose { save: false, title: "", name: "" }, Request::Done(true), Request::Done(false), Request::Frame(0), Request::Frame(u32::MAX), Request::Buffer(0), Request::Buffer(7), Request::Scaled(1), Request::Scaled(3), Request::DragFile { writable: false, name: "notes.txt" }, Request::DragFile { writable: true, name: "a b" }, Request::Drops(true), Request::Drops(false), Request::Fullscreen(true), Request::Fullscreen(false)] {
             let n = request.encode(&mut out).unwrap();
             assert_eq!(Request::decode(&out[..n]), Some(request));
         }
@@ -1005,7 +1369,35 @@ mod tests {
         assert_eq!(Request::decode(&[CHOOSE, 2, 0]), None);
         assert_eq!(Request::decode(&[CHOOSE, 0, 5, b'a']), None);
         assert_eq!(Request::decode(&[DONE, 2]), None);
+        // A frame's serial is four bytes, no more, no less.
+        assert_eq!(Request::decode(&[FRAME, 1, 0, 0]), None);
+        assert_eq!(Request::decode(&[FRAME, 1, 0, 0, 0, 0]), None);
+        let n = Request::Frame(0x0403_0201).encode(&mut out).unwrap();
+        assert_eq!(&out[..n], &[FRAME, 1, 2, 3, 4]);
+        // A share's number is four bytes; a Buffered status one of four.
+        assert_eq!(Request::decode(&[BUFFER, 1, 0, 0]), None);
+        assert_eq!(Request::decode(&[BUFFER, 1, 0, 0, 0, 0]), None);
+        assert_eq!(Event::decode(&[BUFFERED, 4]), None);
+        assert_eq!(Event::decode(&[BUFFERED, 0, 0]), None);
+        assert_eq!(Request::decode(&[FULLSCREEN, 2]), None);
+        assert_eq!(Request::decode(&[FULLSCREEN]), None);
         assert_eq!(Request::decode(&[MOTION]), None);
+        // desktop-k232-1: a scale is 1 to screen::MAX; a dragged file's
+        // name is plain, never a path; Drops is 0 or 1.
+        assert_eq!(Request::Scaled(0).encode(&mut out), None);
+        assert_eq!(Request::Scaled(4).encode(&mut out), None);
+        assert_eq!(Request::decode(&[SCALED, 0]), None);
+        assert_eq!(Request::decode(&[SCALED, 4]), None);
+        assert_eq!(Request::decode(&[SCALED, 2, 0]), None);
+        assert_eq!(Request::DragFile { writable: false, name: "/etc/passwd" }.encode(&mut out), None);
+        assert_eq!(Request::DragFile { writable: false, name: "" }.encode(&mut out), None);
+        assert_eq!(Request::decode(&[DRAG_FILE, 0, b'.', b'.']), None);
+        assert_eq!(Request::decode(&[DRAG_FILE, 2, b'a']), None);
+        assert_eq!(Request::decode(&[DRAG_FILE, 0]), None);
+        assert_eq!(Request::decode(&[DROPS, 2]), None);
+        assert_eq!(Request::decode(&[DROPS]), None);
+        let n = Request::DragFile { writable: true, name: "x" }.encode(&mut out).unwrap();
+        assert_eq!(&out[..n], &[DRAG_FILE, 1, b'x']);
         // A wallpaper is both sides or neither, each at most SIZE_MAX.
         assert_eq!(Request::Wallpaper { width: 0, height: 10 }.encode(&mut out), None);
         assert_eq!(Request::Wallpaper { width: SIZE_MAX + 1, height: 10 }.encode(&mut out), None);

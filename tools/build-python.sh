@@ -154,7 +154,7 @@ echo "  PYTHON  python $VERSION ($ARCH)"
 # Linked again each time: CPython's Makefile does not know the program
 # depends on TheTaaJ's C library.
 rm -f "$SRC/python"
-${MAKE:-make} -C "$SRC" python pybuilddir.txt > "$OUT/build.log" 2>&1 \
+${MAKE:-make} -C "$SRC" python pybuilddir.txt build-details.json > "$OUT/build.log" 2>&1 \
     || { grep -E 'error:' "$OUT/build.log" | head -30 >&2; echo "build-python: CPython did not build (all of it: $OUT/build.log)" >&2; exit 1; }
 
 # What goes on the disk: OUT/root, made again each time.
@@ -168,8 +168,11 @@ cp "$SRC/python" "$OUT/root/bin/python3"
 # Where shared extension modules would be: none, but getpath looks for
 # the directory to find exec_prefix, and warns at every start without it.
 mkdir -p "$LIB/lib-dynload"
-# sysconfig's facts about this build (make pybuilddir.txt wrote them).
-cp "$SRC/$(cat "$SRC/pybuilddir.txt")"/_sysconfigdata_*.py "$LIB/"
+# sysconfig's facts about this build (make pybuilddir.txt wrote them),
+# its _sysconfig_vars JSON and PEP 739's build-details.json, which make
+# install puts beside them
+# (k264-4: test_build_details looked for it there).
+cp "$SRC/$(cat "$SRC/pybuilddir.txt")"/_sysconfigdata_*.py "$SRC/$(cat "$SRC/pybuilddir.txt")"/_sysconfig_vars_*.json "$SRC/$(cat "$SRC/pybuilddir.txt")"/build-details.json "$LIB/"
 "$HOST_PYTHON" -I -m compileall -q -j 0 --invalidation-mode unchecked-hash -d "/lib/python$SHORT" "$LIB" > "$OUT/compileall.log" 2>&1 \
     || { tail -20 "$OUT/compileall.log" >&2; echo "build-python: the standard library did not compile" >&2; exit 1; }
 echo "  PYTHON  $OUT/root/bin/python3 ($(wc -c < "$OUT/root/bin/python3") bytes); lib/python$SHORT: $(find "$LIB" -type f | wc -l) files, $(du -sk "$LIB" | cut -f1) KiB"

@@ -299,3 +299,20 @@ fn not_avi_and_nonsense_are_errors_never_panics() {
         }
     }
 }
+
+#[test]
+fn films_that_are_not_avi_are_known_by_their_first_bytes() {
+    // An MP4 (ftyp first, any brand) and a Matroska or WebM file (EBML).
+    assert_eq!(film_kind(b"\0\0\0\x20ftypisom\0\0\x02\0"), Some("MP4"));
+    assert_eq!(film_kind(b"\0\0\0\x1cftyp"), Some("MP4"));
+    assert_eq!(film_kind(&[0x1a, 0x45, 0xdf, 0xa3, 0x9f, 0x42, 0x86]), Some("Matroska or WebM"));
+    assert_eq!(film_kind(&[0x1a, 0x45, 0xdf, 0xa3]), Some("Matroska or WebM"));
+    // Too short, or something else: an AVI, a JPEG, ftyp in the wrong place.
+    assert_eq!(film_kind(b"\0\0\0\x20fty"), None);
+    assert_eq!(film_kind(&[0x1a, 0x45, 0xdf]), None);
+    assert_eq!(film_kind(b"RIFF\0\0\0\0AVI "), None);
+    assert_eq!(film_kind(JPEG), None);
+    assert_eq!(film_kind(b"ftyp\0\0\0\0"), None);
+    assert_eq!(film_kind(&[0x1a, 0x45, 0xdf, 0xa4]), None);
+    assert_eq!(film_kind(b""), None);
+}

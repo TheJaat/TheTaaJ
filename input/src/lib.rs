@@ -93,22 +93,36 @@ const DVORAK_PLAIN: &str = "\0\x1b1234567890[]\x08\t',.pyfgcrl/=\n\0aoeuidhtns-`
 const DVORAK_SHIFTED: &str = "\0\x1b!@#$%^&*(){}\x08\t\"<>PYFGCRL?+\n\0AOEUIDHTNS_~\0|:QJKXBMWVZ\0*\0 \0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0";
 const DE_PLAIN: &str = "\0\x1b1234567890ß\u{0301}\x08\tqwertzuiopü+\n\0asdfghjklöä\u{0302}\0#yxcvbnm,.-\0*\0 \0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0<";
 const DE_SHIFTED: &str = "\0\x1b!\"§$%&/()=?\u{0300}\x08\tQWERTZUIOPÜ*\n\0ASDFGHJKLÖÄ°\0'YXCVBNM;:_\0*\0 \0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0>";
-const DE_ALTGR: &str = "\0\0\0²³\0\0\0{[]}\\\0\0\0@\0€\0\0\0\0\0\0\0\0~\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0µ\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0|";
+const DE_ALTGR: &str = "\0\0¹²³¼½¬{[]}\\\0\0\0@ſ€¶ŧ←↓→øþ\u{0308}~\0\0æſðđŋħ\0ĸł\0\u{0302}′\0’»«¢„“”µ·…–\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0|";
 const FR_PLAIN: &str = "\0\x1b&é\"'(-è_çà)=\x08\tazertyuiop\u{0302}$\n\0qsdfghjklmù²\0*wxcvbn,;:!\0*\0 \0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0<";
-const FR_SHIFTED: &str = "\0\x1b1234567890°+\x08\tAZERTYUIOP\u{0308}£\n\0QSDFGHJKLM%\0\0µWXCVBN?./§\0*\0 \0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0>";
-const FR_ALTGR: &str = "\0\0\0\u{0303}#{[|\u{0300}\\^@]}\0\0\0\0€\0\0\0\0\0\0\0\0¤\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0";
+const FR_SHIFTED: &str = "\0\x1b1234567890°+\x08\tAZERTYUIOP\u{0308}£\n\0QSDFGHJKLM%~\0µWXCVBN?./§\0*\0 \0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0>";
+const FR_ALTGR: &str = "\0\0¹~#{[|`\\^@]}\0\0æ«€¶ŧ←↓→øþ\u{0308}¤\0\0@ßðđŋħ\0ĸłµ\u{0302}¬\0\u{0300}ł»¢„“”\u{0301}•·\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0|";
 // layouts-1 (K234): the UK's, Spain's and Italy's, as Linux's xkb has
-// them (the third level on AltGr; xkb's fourth, AltGr with Shift, is
-// not kept - nothing in these needs it but rare signs).
+// them.
+// k234-k232-rest-1 (K234): the AltGr tables of de, fr, uk, es and it
+// (above and below) are xkb's whole third level, and each has its fourth
+// (AltGr with Shift), generated as layouts-2's by `tools/xkb-tables.py`
+// (libxkbcommon 1.13.1, xkeyboard-config 2.46: `de`, `fr`, `gb`, `es`,
+// `it`); they were a hand-picked subset. The plain and Shift tables came
+// back the same but for one key: French Shift+² is ~ (xkb's `fr(basic)`
+// TLDE is `twosuperior, asciitilde`), which the hand table had left out.
+// French AltGr+é and AltGr+è are xkb's plain ~ and `, no longer dead
+// keys (`fr(basic)` has asciitilde and grave there; `fr(latin9)` the
+// dead ones).
 const GB_PLAIN: &str = "\0\x1b1234567890-=\x08\tqwertyuiop[]\n\0asdfghjkl;'`\0#zxcvbnm,./\0*\0 \0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\\";
 const GB_SHIFTED: &str = "\0\x1b!\"£$%^&*()_+\x08\tQWERTYUIOP{}\n\0ASDFGHJKL:@¬\0~ZXCVBNM<>?\0*\0 \0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0|";
-const GB_ALTGR: &str = "\0\0\0\0\0€\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0|\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0|";
+const GB_ALTGR: &str = "\0\0¹²³€½¾{[]}\\\0\0\0@ſe¶ŧ←↓→øþ\u{0308}\u{0303}\0\0æßðđŋħ\0ĸł\u{0301}\u{0302}|\0\u{0300}«»¢„“”µ•·\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0|";
 const ES_PLAIN: &str = "\0\x1b1234567890'¡\x08\tqwertyuiop\u{0300}+\n\0asdfghjklñ\u{0301}º\0çzxcvbnm,.-\0*\0 \0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0<";
 const ES_SHIFTED: &str = "\0\x1b!\"·$%&/()=?¿\x08\tQWERTYUIOP\u{0302}*\n\0ASDFGHJKLÑ\u{0308}ª\0ÇZXCVBNM;:_\0*\0 \0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0>";
-const ES_ALTGR: &str = "\0\0|@#~\0¬\0\0\0\0\\\0\0\0\0\0€\0\0\0\0\0\0\0[]\0\0\0\0\0\0\0\0\0\0\0\u{0303}{\\\0}\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0|";
+const ES_ALTGR: &str = "\0\0|@#~½¬{[]}\\\0\0\0@ſ€¶ŧ←↓→øþ[]\0\0æßðđŋħ\0ĸł\u{0303}{\\\0}«»¢„“”µ•·\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0|";
 const IT_PLAIN: &str = "\0\x1b1234567890'ì\x08\tqwertyuiopè+\n\0asdfghjklòà\\\0ùzxcvbnm,.-\0*\0 \0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0<";
 const IT_SHIFTED: &str = "\0\x1b!\"£$%&/()=?^\x08\tQWERTYUIOPé*\n\0ASDFGHJKLç°|\0§ZXCVBNM;:_\0*\0 \0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0>";
-const IT_ALTGR: &str = "\0\0\0\0\0\0\0\0{[]}`~\0\0\0\0€\0\0\0\0\0\0\0[]\0\0\0\0\0\0\0\0\0\0\0@#¬\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0";
+const IT_ALTGR: &str = "\0\0¹²³¼½¬{[]}`~\0\0@ſ€¶ŧ←↓→øþ[]\0\0æßðđŋħ\0ĸł@#¬\0\u{0300}«»¢“”ñµ\u{0301}·\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0«";
+const DE_ALTGR_SHIFT: &str = "\0\0¡⅛£¤⅜⅝⅞™±°¿\0\0\0Ω§€®Ŧ¥↑ıØÞ\0¯\0\0ÆẞÐªŊĦ\0&Ł\0\0″\0\0›‹©‚‘’º×÷—\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0";
+const FR_ALTGR_SHIFT: &str = "\0\0¡⅛£$⅜⅝⅞™±°¿\0\0\0Æ<¢®Ŧ¥↑ıØÞ\0\0\0\0ΩẞÐªŊĦ\0&Łº\0¬\0\0Ł>©‚‘’\0×÷\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0¦";
+const GB_ALTGR_SHIFT: &str = "\0\0¡⅛£¼⅜⅝⅞™±°¿\0\0\0Ω§E®Ŧ¥↑ıØÞ\0\0\0\0ÆẞÐªŊĦ\0&Ł\0\0|\0\0<>©‚‘’º×÷\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0¦";
+const ES_ALTGR_SHIFT: &str = "\0\0¡⅛£$⅜⅝⅞™±°¿\0\0\0Ω§¢®Ŧ¥↑ıØÞ\0\0\0\0ÆẞÐªŊĦ\0&Ł\0\0\\\0\0<>©‚‘’º×÷\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0¦";
+const IT_ALTGR_SHIFT: &str = "\0\0¡\0\u{0303}⅛⅜⅝⅞™±\0¿\u{0302}\0\0Ω§¢®Ŧ¥↑ıØÞ{}\0\0ÆẞÐªŊĦ\0&Ł\0\0¦\0\0<>©‘’Ñº×\u{0308}÷\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0»";
 
 // layouts-2 (K234): Colemak, Swedish, Finnish, Portuguese, Swiss German
 // and Russian, from xkb's `us(colemak)`, `se`, `fi`, `pt`, `ch(de)` and
@@ -152,8 +166,8 @@ const RU_SHIFTED: &str = "\0\x1b!\"№;%:?*()_+\x08\tЙЦУКЕНГШЩЗХЪ\n\
 // nothing. The generator gave layouts-2's plain, Shift and AltGr tables
 // of these five again, character for character. Colemak's many `~` are
 // xkb's (`us(colemak_base)` has asciitilde on a dozen fourth levels).
-// The first five layouts (de, fr, uk, es, it) keep a subset of AltGr and
-// have no fourth level: their AltGr+Shift is AltGr alone, as before.
+// The first five layouts (de, fr, uk, es, it) had a subset of AltGr and
+// no fourth level until k234-k232-rest-1, which made them xkb's whole.
 const COLEMAK_ALTGR_SHIFT: &str = "\0\0¹²³£¥ĦÐÞ“”—÷\0\0ÄÅÃØ~ĐŁÚÜÖ‹›\0\0Á~ẞ\0~~ÑÉÍÓÕ~\0~Æ~ÇŒ~~~~~~\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0—";
 const SE_ALTGR_SHIFT: &str = "\0\0¹²³¼‰√÷«»°¿¬\0\0ΩΣ¢™Þ¥↑ıŒΠ\0\0\0\0ºẞÐªŊĦ\0†ŁØÆ¾\0×<>🄯‚‘’º\0…\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0¦";
 const FI_ALTGR_SHIFT: &str = "\0\0¡”»«“„\0<>°¿\0\0\0QW\0RÞYU|Œ\0\0\0\0\0ƏẞÐFGHJ\0\0ØÆ\0\0\0Ʒ·CVBŊ—‘\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0¦";
@@ -182,6 +196,29 @@ const UA_PLAIN: &str = "\0\x1b1234567890-=\x08\tйцукенгшщзхї\n\0фі
 const UA_SHIFTED: &str = "\0\x1b!\"№;%:?*()_+\x08\tЙЦУКЕНГШЩЗХЇ\n\0ФІВАПРОЛДЖЄʼ\0ҐЯЧСМИТЬБЮ,\0*\0 \0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0|";
 const UA_ALTGR: &str = "\0\0¹²§$°<>•[]—≠\0\0јџў®ёњґ\0\0\0\0ъ\0\0\0ы\0\0\0\0\0љђ\0э\0\0\\\0ћ©\0\0™\0«»/\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0|";
 const UA_ALTGR_SHIFT: &str = "\0\0\0’₴€\0\0\0\0{}–±\0\0ЈЏЎ\0ЁЊҐ\0\0\0\0Ъ\0\0\0Ы\0\0\0\0\0ЉЂ\0Э~\0|\0Ћ\0\0\0\0\0„“…\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0¦";
+// k234-ime-2 (K234): Bulgarian and Serbian, generated as the tables
+// above (libxkbcommon 1.13.1, xkeyboard-config 2.46, the generator first
+// giving every table of layouts-2 and k234-scripts-1 back character for
+// character).
+// Bulgarian (xkb's default `bg`, section `bds`: BDS 5237:2006, the
+// state standard): its letters where the standard puts them (, у е и ш
+// щ on the top row, ь я а о ж on the home row, ѝ on the ISO key), the
+// digits' Shift ! ? + " % = : / – №. xkb's `bg` leaves the right Alt as
+// Alt_R (its file asks that it "not include level3(ralt_switch)": the
+// third and fourth levels are for those who choose the lv3 option), so
+// it has no AltGr here, as Russian.
+const BG_PLAIN: &str = "\0\x1b1234567890-.\x08\t,уеишщксдзц;\n\0ьяаожгтнвмч(\0„юйъэфхпрлб\0*\0 \0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0ѝ";
+const BG_SHIFTED: &str = "\0\x1b!?+\"%=:/–№$€\x08\tыУЕИШЩКСДЗЦ§\n\0ѝЯАОЖГТНВМЧ)\0“ЮЙЪЭФХПРЛБ\0*\0 \0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0Ѝ";
+// Serbian (xkb's default `rs`, section `basic`: Cyrillic, QWERTZ - љ њ
+// on Q W, з on Y, ж on Z and the backslash key, ђ ш ч ћ where German has
+// its umlauts). AltGr and AltGr+Shift are xkb's `rs(cyrlevel3)`: the
+// signs and arrows, € on E, dead ^ ` ´ on 3, 7 and 9 (its dead caron,
+// breve, ring, ogonek, double acute, dot and cedilla make nothing, as on
+// the other layouts: `compose` knows only the five).
+const RS_PLAIN: &str = "\0\x1b1234567890'+\x08\tљњертзуиопшђ\n\0асдфгхјклчћ`\0жжџцвбнм,.-\0*\0 \0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0<";
+const RS_SHIFTED: &str = "\0\x1b!\"#$%&/()=?*\x08\tЉЊЕРТЗУИОПШЂ\n\0АСДФГХЈКЛЧЋ~\0ЖЖЏЦВБНМ;:_\0*\0 \0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0>";
+const RS_ALTGR: &str = "\0\0\0\0\u{0302}\0\0\0\u{0300}\0\u{0301}\0\0\0\0\0\\|€¶…←↓→§\0÷×\0\0\0„“[]\0\0\0\0\0\0°\0¤‘’¢@{}^<>—\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0|";
+const RS_ALTGR_SHIFT: &str = "\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0£®\0¥↑\0\0\0\0\0\0\0\0»«\0\0\0\0\0\0\0\0¬\0\0\0\0©\0\0\0\0\0\0–\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0¦";
 
 /// Which character each key makes (K116, K234): chosen in user space, by
 /// the display (`display layout NAME`), not built into a driver.
@@ -237,12 +274,19 @@ pub enum Layout {
     /// apostrophe left of 1; AltGr and AltGr+Shift xkb's third and fourth
     /// levels (other Slavic Cyrillic, ₴). Ctrl and Alt make the US keys.
     Ua,
+    /// Bulgarian (`bg`, k234-ime-2): BDS 5237:2006, the state standard;
+    /// no AltGr, as xkb's default. Ctrl and Alt make the US keys.
+    Bg,
+    /// Serbian (`rs`, k234-ime-2): Cyrillic on QWERTZ (љ њ on Q W);
+    /// AltGr and AltGr+Shift xkb's third and fourth levels. Ctrl and Alt
+    /// make the US keys.
+    Rs,
 }
 
 impl Layout {
     /// Their places are the settings window's and `search`'s values for
     /// `abi::display::LAYOUT`: new layouts go at the end.
-    pub const ALL: [Layout; 15] = [
+    pub const ALL: [Layout; 17] = [
         Layout::Us,
         Layout::Dvorak,
         Layout::De,
@@ -258,6 +302,8 @@ impl Layout {
         Layout::Ru,
         Layout::Gr,
         Layout::Ua,
+        Layout::Bg,
+        Layout::Rs,
     ];
 
     /// Its name, as `display layout` takes it.
@@ -280,6 +326,9 @@ impl Layout {
             // and xkb's Ukrainian is `ua` too.
             Layout::Gr => "gr",
             Layout::Ua => "ua",
+            // xkb's names (Serbia's is `rs`, its ISO 3166 code).
+            Layout::Bg => "bg",
+            Layout::Rs => "rs",
         }
     }
 
@@ -305,11 +354,11 @@ impl Layout {
         match self {
             Layout::Us => (US_PLAIN, US_SHIFTED, None, None),
             Layout::Dvorak => (DVORAK_PLAIN, DVORAK_SHIFTED, None, None),
-            Layout::De => (DE_PLAIN, DE_SHIFTED, Some(DE_ALTGR), None),
-            Layout::Fr => (FR_PLAIN, FR_SHIFTED, Some(FR_ALTGR), None),
-            Layout::Uk => (GB_PLAIN, GB_SHIFTED, Some(GB_ALTGR), None),
-            Layout::Es => (ES_PLAIN, ES_SHIFTED, Some(ES_ALTGR), None),
-            Layout::It => (IT_PLAIN, IT_SHIFTED, Some(IT_ALTGR), None),
+            Layout::De => (DE_PLAIN, DE_SHIFTED, Some(DE_ALTGR), Some(DE_ALTGR_SHIFT)),
+            Layout::Fr => (FR_PLAIN, FR_SHIFTED, Some(FR_ALTGR), Some(FR_ALTGR_SHIFT)),
+            Layout::Uk => (GB_PLAIN, GB_SHIFTED, Some(GB_ALTGR), Some(GB_ALTGR_SHIFT)),
+            Layout::Es => (ES_PLAIN, ES_SHIFTED, Some(ES_ALTGR), Some(ES_ALTGR_SHIFT)),
+            Layout::It => (IT_PLAIN, IT_SHIFTED, Some(IT_ALTGR), Some(IT_ALTGR_SHIFT)),
             Layout::Colemak => (COLEMAK_PLAIN, COLEMAK_SHIFTED, Some(COLEMAK_ALTGR), Some(COLEMAK_ALTGR_SHIFT)),
             Layout::Se => (SE_PLAIN, SE_SHIFTED, Some(SE_ALTGR), Some(SE_ALTGR_SHIFT)),
             Layout::Fi => (SE_PLAIN, SE_SHIFTED, Some(FI_ALTGR), Some(FI_ALTGR_SHIFT)),
@@ -318,6 +367,8 @@ impl Layout {
             Layout::Ru => (RU_PLAIN, RU_SHIFTED, None, None),
             Layout::Gr => (GR_PLAIN, GR_SHIFTED, Some(GR_ALTGR), Some(GR_ALTGR_SHIFT)),
             Layout::Ua => (UA_PLAIN, UA_SHIFTED, Some(UA_ALTGR), Some(UA_ALTGR_SHIFT)),
+            Layout::Bg => (BG_PLAIN, BG_SHIFTED, None, None),
+            Layout::Rs => (RS_PLAIN, RS_SHIFTED, Some(RS_ALTGR), Some(RS_ALTGR_SHIFT)),
         }
     }
 
@@ -328,7 +379,8 @@ impl Layout {
     }
 
     /// Whether the layout's letters are not Latin (layouts-2: Russian;
-    /// k234-scripts-1: Greek and Ukrainian),
+    /// k234-scripts-1: Greek and Ukrainian; k234-ime-2: Bulgarian and
+    /// Serbian),
     /// so that with Ctrl or Alt held its keys make the US characters:
     /// Ctrl+С (the C key) must still be Ctrl-C, and Alt+Ф (the A key)
     /// ESC a - `terminal_bytes` makes control codes and ESC sequences
@@ -336,7 +388,7 @@ impl Layout {
     /// VTE, Konsole and GTK do on Linux (the first Latin layout's
     /// keysym for a shortcut).
     fn latin_shortcuts(self) -> bool {
-        matches!(self, Layout::Ru | Layout::Gr | Layout::Ua)
+        matches!(self, Layout::Ru | Layout::Gr | Layout::Ua | Layout::Bg | Layout::Rs)
     }
 
     /// Whether Caps Lock is a Backspace (xkb's `us(colemak)`: `key
@@ -615,8 +667,8 @@ impl Decoder {
                         let use_fourth = if letter { shift != self.caps_lock } else { shift };
                         if use_fourth { fourth } else { third }
                     }
-                    // No fourth level (the first five layouts' subset of
-                    // AltGr): AltGr+Shift is AltGr alone, as it was.
+                    // No fourth level (no layout with AltGr is without
+                    // one since k234-k232-rest-1): AltGr+Shift is AltGr.
                     None => third,
                 }
             }
@@ -1297,7 +1349,7 @@ mod tests {
 
     #[test]
     fn every_layout_is_listed_once_with_a_name_of_its_own() {
-        assert_eq!(Layout::ALL.len(), 15);
+        assert_eq!(Layout::ALL.len(), 17);
         for (n, layout) in Layout::ALL.iter().enumerate() {
             assert_eq!(Layout::from_name(layout.name().as_bytes()), Some(*layout));
             assert!(layout.name().len() <= 16, "abi::display::LAYOUT_NAME_MAX");
@@ -1309,12 +1361,13 @@ mod tests {
         // The places the settings window and `search` send (their
         // values for abi::display::LAYOUT): layouts-2's after layouts-1's,
         // k234-scripts-1's after layouts-2's.
-        let places = ["us", "dvorak", "de", "fr", "uk", "es", "it", "colemak", "se", "fi", "pt", "ch", "ru", "gr", "ua"];
+        // k234-ime-2's after those.
+        let places = ["us", "dvorak", "de", "fr", "uk", "es", "it", "colemak", "se", "fi", "pt", "ch", "ru", "gr", "ua", "bg", "rs"];
         for (n, name) in places.iter().enumerate() {
             assert_eq!(Layout::ALL[n].name(), *name);
         }
         // xkb's spellings that are not names here.
-        for name in [&b"gb"[..], b"us(colemak)", b"ch(de)", b"sv", b"RU", b"el", b"gr(basic)", b"ua(unicode)"] {
+        for name in [&b"gb"[..], b"us(colemak)", b"ch(de)", b"sv", b"RU", b"el", b"gr(basic)", b"ua(unicode)", b"bg(bds)", b"sr", b"rs(latin)"] {
             assert_eq!(Layout::from_name(name), None);
         }
     }
@@ -1538,6 +1591,90 @@ mod tests {
         assert_eq!(bytes_on(Layout::Ua, &keys), "Привіт, м'ята ґанок їжака є".as_bytes());
     }
 
+    /// k234-ime-2: Bulgarian, xkb's `bg(bds)` (BDS 5237:2006).
+    #[test]
+    fn bulgarian_types_its_letters_and_has_no_altgr() {
+        assert_eq!(typed_on(Layout::Bg, &[0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18, 0x19, 0x1A, 0x1B]), ",уеишщксдзц;");
+        assert_eq!(typed_on(Layout::Bg, &[0x1E, 0x1F, 0x20, 0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x28, 0x29]), "ьяаожгтнвмч(");
+        assert_eq!(typed_on(Layout::Bg, &[0x2B, 0x2C, 0x2D, 0x2E, 0x2F, 0x30, 0x31, 0x32, 0x33, 0x34, 0x35, 0x56]), "„юйъэфхпрлбѝ");
+        // Shift: the Q key's ы, the A key's ѝ (BDS puts both there), the
+        // digits' ! ? + " % = : / – №, and ). § on ].
+        assert_eq!(shifted_on(Layout::Bg, &[0x10, 0x1E, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0A, 0x0B, 0x29, 0x1B]), "ыѝ!?+\"%=:/–№)§");
+        // No AltGr: xkb's `bg` leaves the right Alt as Alt.
+        assert!(!Layout::Bg.has_altgr());
+        // "Здравей, свят" key by key; Ctrl + the I key (с) is Ctrl-I.
+        let keys = [SHIFT | 0x19, 0x18, 0x33, 0x20, 0x26, 0x12, 0x2D, 0x10, 0x39, 0x17, 0x26, 0x1F, 0x24];
+        assert_eq!(keys_on(Layout::Bg, &keys), "Здравей, свят");
+        assert_eq!(bytes_on(Layout::Bg, &keys), "Здравей, свят".as_bytes());
+        let mut d = Decoder::new();
+        d.set_layout(Layout::Bg);
+        d.feed(0x1D);
+        let events = press(&mut d, &[0x2E]);
+        assert_eq!(terminal_bytes(events[0], d.control_held(), d.alt_held()).unwrap().as_bytes(), [3], "Ctrl + the C key (ъ) is Ctrl-C");
+    }
+
+    /// k234-ime-2: Serbian, xkb's `rs(basic)`: Cyrillic on QWERTZ, with
+    /// `rs(cyrlevel3)` on AltGr.
+    #[test]
+    fn serbian_types_its_letters_and_xkb_s_third_and_fourth_levels() {
+        assert_eq!(typed_on(Layout::Rs, &[0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18, 0x19, 0x1A, 0x1B]), "љњертзуиопшђ");
+        assert_eq!(typed_on(Layout::Rs, &[0x1E, 0x1F, 0x20, 0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x28, 0x2B]), "асдфгхјклчћж");
+        assert_eq!(typed_on(Layout::Rs, &[0x2C, 0x2D, 0x2E, 0x2F, 0x30, 0x31, 0x32, 0x33, 0x34, 0x35, 0x0C, 0x0D]), "жџцвбнм,.-'+");
+        assert_eq!(shifted_on(Layout::Rs, &[0x10, 0x11, 0x24, 0x2D, 0x03, 0x08, 0x0C]), "ЉЊЈЏ\"/?");
+        // AltGr: \ | € ¶ … ← „ “ [ ] ¢ @ { } — ; with Shift £ ® ¥ ↑ » « © –.
+        assert_eq!(altgr_on(Layout::Rs, &[0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x1F, 0x20, 0x21, 0x22, 0x2E, 0x2F, 0x30, 0x31, 0x35]), "\\|€¶…←„“[]¢@{}—");
+        let fourth: Vec<u16> = [0x12, 0x13, 0x15, 0x16, 0x1F, 0x20, 0x2E, 0x35].iter().map(|&k| ALTGR | SHIFT | k).collect();
+        assert_eq!(keys_on(Layout::Rs, &fourth), "£®¥↑»«©–");
+        // AltGr+9 is the dead acute, AltGr+3 the dead circumflex: with a
+        // space after, the marks themselves.
+        assert_eq!(keys_on(Layout::Rs, &[ALTGR | 0x0A, 0x39, ALTGR | 0x04, 0x39]), "´^");
+        // AltGr+8, xkb's dead double grave, makes nothing (`compose`
+        // knows only the five): the а after it plain.
+        assert_eq!(keys_on(Layout::Rs, &[ALTGR | 0x09, 0x1E]), "а");
+        // "Здраво, свете" key by key; Ctrl + the C key (ц) is Ctrl-C.
+        let keys = [SHIFT | 0x15, 0x20, 0x13, 0x1E, 0x2F, 0x18, 0x33, 0x39, 0x1F, 0x2F, 0x12, 0x14, 0x12];
+        assert_eq!(keys_on(Layout::Rs, &keys), "Здраво, свете");
+        let mut d = Decoder::new();
+        d.set_layout(Layout::Rs);
+        d.feed(0x1D);
+        let events = press(&mut d, &[0x2E]);
+        assert_eq!(terminal_bytes(events[0], d.control_held(), d.alt_held()).unwrap().as_bytes(), [3]);
+    }
+
+    #[test]
+    fn the_first_five_have_xkb_s_whole_altgr_and_fourth_level() {
+        // k234-k232-rest-1: de, fr, uk, es and it as xkeyboard-config
+        // 2.46's symbols files write them (each key's line quoted).
+        // de: AD01 `q Q at Greek_OMEGA`, AC02 `s S U017F U1E9E`,
+        // AE11 `ssharp question backslash questiondown`, AB07 `m M mu
+        // masculine`.
+        assert_eq!(altgr_on(Layout::De, &[0x10, 0x1F, 0x0C, 0x32]), "@ſ\\µ");
+        assert_eq!(keys_on(Layout::De, &[ALTGR | SHIFT | 0x10, ALTGR | SHIFT | 0x1F, ALTGR | SHIFT | 0x0C, ALTGR | SHIFT | 0x32]), "Ωẞ¿º");
+        // fr: AD01 `a A ae AE`, AE02 `eacute 2 asciitilde oneeighth`,
+        // AC10 `m M mu masculine`, TLDE `twosuperior asciitilde`.
+        assert_eq!(altgr_on(Layout::Fr, &[0x10, 0x03, 0x27]), "æ~µ");
+        assert_eq!(keys_on(Layout::Fr, &[ALTGR | SHIFT | 0x10, ALTGR | SHIFT | 0x03, ALTGR | SHIFT | 0x27, SHIFT | 0x29]), "Æ⅛º~");
+        // uk: AE04 `4 dollar EuroSign onequarter`, latin's AC02 `s S
+        // ssharp U1E9E`; AC11's dead circumflex on AltGr, then a.
+        assert_eq!(altgr_on(Layout::Uk, &[0x05, 0x1F]), "€ß");
+        assert_eq!(keys_on(Layout::Uk, &[ALTGR | SHIFT | 0x05, ALTGR | SHIFT | 0x1F, ALTGR | 0x28, 0x1E]), "¼ẞâ");
+        // es: AC10 `ntilde Ntilde dead_tilde dead_doubleacute` (AltGr+ñ
+        // then n is ñ; its fourth, a dead key `compose` does not know,
+        // nothing), AE02 `2 quotedbl at oneeighth`.
+        assert_eq!(keys_on(Layout::Es, &[ALTGR | 0x27, 0x31, ALTGR | SHIFT | 0x27, 0x1E, ALTGR | SHIFT | 0x03]), "ña⅛");
+        // it: AC10 `ograve ccedilla at dead_cedilla` (nothing on the
+        // fourth), AD11 `egrave eacute bracketleft braceleft`, latin's
+        // AD03 `e E EuroSign cent`.
+        assert_eq!(altgr_on(Layout::It, &[0x27, 0x1A, 0x12]), "@[€");
+        assert_eq!(keys_on(Layout::It, &[ALTGR | SHIFT | 0x27, ALTGR | SHIFT | 0x1A, ALTGR | SHIFT | 0x12]), "{¢");
+        // Caps Lock on the fourth as on the others: German AltGr+Q's @
+        // is no letter, so Caps changes nothing; French AltGr+A's æ is.
+        let mut d = Decoder::new();
+        d.set_layout(Layout::Fr);
+        press(&mut d, &[0x3A, 0xBA]);
+        assert_eq!(keys_typed(&mut d, &[ALTGR | 0x10, ALTGR | SHIFT | 0x10]), "Ææ");
+    }
+
     #[test]
     fn altgr_with_shift_is_xkb_s_fourth_level() {
         // layouts-2's five: AltGr as before, AltGr+Shift its capital or
@@ -1557,9 +1694,9 @@ mod tests {
         // A dead key `compose` does not know makes nothing (Swedish's
         // AltGr+Shift+Å, xkb's dead ring above): the a after it plain.
         assert_eq!(keys_on(Layout::Se, &[ALTGR | SHIFT | 0x1A, 0x1E]), "a");
-        // The first five have no fourth level: AltGr+Shift is AltGr, as
-        // before (German's @ on Q, € on E).
-        assert_eq!(keys_on(Layout::De, &[ALTGR | SHIFT | 0x10, ALTGR | SHIFT | 0x12]), "@€");
+        // The first five have a fourth level too since k234-k232-rest-1
+        // (German's Ω on Q; € on E on both, as xkb's `de` has it).
+        assert_eq!(keys_on(Layout::De, &[ALTGR | SHIFT | 0x10, ALTGR | SHIFT | 0x12]), "Ω€");
         // AltGr+Shift is never Alt+Shift's switch.
         let mut d = Decoder::new();
         d.set_layout(Layout::Gr);

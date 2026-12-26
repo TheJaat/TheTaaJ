@@ -6,6 +6,9 @@
 //! thinnest layer that makes writing one pleasant.
 
 #![no_std]
+// MIPS's and SPARC's inline assembly is not yet stable in Rust (K173,
+// k173-1 and k173-2).
+#![cfg_attr(any(target_arch = "mips64", target_arch = "sparc64"), feature(asm_experimental_arch))]
 
 extern crate alloc;
 
@@ -13,6 +16,7 @@ mod allocator;
 pub mod block_service;
 // btd's bonds kept across boots (bt-keyring-1).
 pub mod bonds_kept;
+pub mod wifi_kept;
 pub mod caught;
 pub mod device;
 pub mod disk;
@@ -50,6 +54,8 @@ pub mod pool;
 pub mod pty;
 pub mod thread;
 pub mod window;
+// A program's own 3D context on the GPU (K229, k229-virgl-1).
+pub mod gpu3d;
 pub mod wav;
 /// What every application with a window does (K121).
 pub mod app;
@@ -60,7 +66,7 @@ pub mod chosen;
 
 use core::arch::asm;
 use core::fmt::{self, Write};
-use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicPtr, AtomicU32, AtomicU64, Ordering};
 
 pub use abi::{call, rights, Error};
 pub use allocator::{heap_free_blocks, heap_from_swap, heap_regions, heap_swap_service, heap_usage};
@@ -78,9 +84,14 @@ pub type Handle = u64;
 ///              instruction   number   arguments                  result
 ///   x86_64     syscall       RAX      RDI RSI RDX R10 R8 R9      RAX
 ///   AArch64    svc #0        x8       x0  x1  x2  x3  x4 x5      x0
+///   RISC-V 64  ecall         a7       a0  a1  a2  a3  a4 a5      a0
+///   i686       int 0x80      eax      a block in memory, at ebx  edx:eax
 /// ```
 ///
-/// Everything above this function is the same on both.
+/// A 32-bit CPU (K175) has too few registers for six u64s: the six go
+/// as a block (`abi::Arguments`), the u64 answer in a register pair -
+/// the same values as on the others, so everything above this function
+/// is the same on every CPU.
 #[inline(always)]
 pub fn syscall(number: u64, a: u64, b: u64, c: u64) -> u64 {
     syscall6(number, a, b, c, 0, 0, 0)
@@ -150,6 +161,376 @@ pub fn syscall6(number: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> 
     result
 }
 
+/// The raw system call with six arguments, on i686 (K175): `int 0x80`,
+/// the number in eax, the six arguments as a block in memory whose
+/// address is in ebx, and the answer in edx:eax (abi::Arguments says
+/// the convention for every 32-bit CPU). The kernel reads the block and
+/// returns every register but eax and edx as it found them. Not
+/// `nomem`: the call may write the memory its arguments point at.
+#[cfg(target_arch = "x86")]
+#[inline(always)]
+pub fn syscall6(number: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> u64 {
+    let block: abi::Arguments = [a, b, c, d, e, f];
+    let (low, high): (u32, u32);
+    // SAFETY: the kernel validates every argument; the worst a bad one
+    // does is return an error. `block` lives until the call is back.
+    unsafe {
+        asm!("int 0x80",
+             inlateout("eax") number as u32 => low,
+             in("ebx") block.as_ptr(),
+             lateout("edx") high,
+             options(nostack));
+    }
+    u64::from(high) << 32 | u64::from(low)
+}
+
+/// The raw system call with six arguments, on ARMv7-A (K175, k175-1's
+/// convention, k175-armv7-1's kernel): `svc #0`, the number in r7, r0
+/// the address of the six u64 arguments in a block (abi::Arguments, as
+/// i686's), the answer in r1:r0. The kernel returns every register but
+/// r0 and r1 as it found it (arch/arm/vectors.rs).
+#[cfg(target_arch = "arm")]
+#[inline(always)]
+pub fn syscall6(number: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> u64 {
+    let block: abi::Arguments = [a, b, c, d, e, f];
+    let (low, high): (u32, u32);
+    // SAFETY: the kernel validates every argument; the worst a bad one
+    // does is return an error. `block` lives until the call is back.
+    unsafe {
+        asm!("svc #0",
+             in("r7") number as u32,
+             inlateout("r0") block.as_ptr() => low,
+             lateout("r1") high,
+             options(nostack));
+    }
+    u64::from(high) << 32 | u64::from(low)
+}
+
+/// The raw system call with six arguments, on RISC-V 32 (K175, k175-1's
+/// convention, k175-rv32-1's kernel): `ecall`, the number in a7, a0 the
+/// address of the six u64 arguments in a block (abi::Arguments, as
+/// i686's and ARMv7's), the answer in a1:a0. The kernel returns every
+/// register but a0 and a1 as it found it (arch/riscv64/traps.rs).
+#[cfg(target_arch = "riscv32")]
+#[inline(always)]
+pub fn syscall6(number: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> u64 {
+    let block: abi::Arguments = [a, b, c, d, e, f];
+    let (low, high): (u32, u32);
+    // SAFETY: the kernel validates every argument; the worst a bad one
+    // does is return an error. `block` lives until the call is back.
+    unsafe {
+        asm!("ecall",
+             in("a7") number as u32,
+             inlateout("a0") block.as_ptr() => low,
+             lateout("a1") high,
+             options(nostack));
+    }
+    u64::from(high) << 32 | u64::from(low)
+}
+
+/// RV32's 64-bit atomics (K175: "RV32 with locks"): the programs'
+/// target says `max-atomic-width` 64, so every `AtomicU64` operation is
+/// a call to LLVM's `__atomic_*_8`, defined here over a table of
+/// spinlocks (abi::atomic64) - one per program, as its memory is; a
+/// program's threads share it. No interrupts to mask in user mode: a
+/// thread switched out holding a lock only makes the others spin until
+/// it runs again.
+#[cfg(target_arch = "riscv32")]
+mod atomic64 {
+    static LOCKS: abi::atomic64::Table = abi::atomic64::Table::new();
+    abi::atomic64_libcalls!(LOCKS, ());
+}
+
+/// The raw system call with six arguments, on PowerPC64 (K171,
+/// k171-1; no kernel for it yet, so this is the convention it will
+/// keep): `sc`, the number in r0 and the arguments in r3 to r8, the
+/// answer in r3 - Linux's registers on PowerPC64. As on the other CPUs,
+/// the kernel is to return every register but r3 as it found it, and
+/// no error flag in CR0: errors are in the answer, as everywhere here.
+#[cfg(target_arch = "powerpc64")]
+#[inline(always)]
+pub fn syscall6(number: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> u64 {
+    let result: u64;
+    // SAFETY: the kernel validates every argument; the worst a bad one
+    // does is return an error.
+    unsafe {
+        asm!("sc",
+             in("r0") number,
+             inlateout("r3") a => result,
+             in("r4") b, in("r5") c, in("r6") d, in("r7") e, in("r8") f,
+             options(nostack));
+    }
+    result
+}
+
+/// The raw system call with six arguments, on s390x (K172, k172-1; no
+/// kernel for it yet, so this is the convention it will keep): `svc 0`,
+/// the number in r1 and the arguments in r2 to r7, the answer in r2 -
+/// Linux's registers on s390x (with `svc 0`, not the number in the
+/// instruction's byte, which holds only 0-255). As on the other CPUs,
+/// the kernel is to return every register but r2 as it found it (the
+/// condition code included), and errors are in the answer. r6 and r7
+/// are callee-saved in the s390x ABI: the compiler saves them around
+/// this asm itself, as they are named as inputs.
+#[cfg(target_arch = "s390x")]
+#[inline(always)]
+pub fn syscall6(number: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> u64 {
+    let result: u64;
+    // SAFETY: the kernel validates every argument; the worst a bad one
+    // does is return an error.
+    unsafe {
+        asm!("svc 0",
+             in("r1") number,
+             inlateout("r2") a => result,
+             in("r3") b, in("r4") c, in("r5") d, in("r6") e, in("r7") f,
+             options(nostack));
+    }
+    result
+}
+
+/// The raw system call with six arguments, on MIPS64 (K173, k173-1,
+/// the n64 ABI; no kernel for it yet, so this is the convention it will
+/// keep): `syscall`, the number in v0 ($2) and the arguments in a0 to a5
+/// ($4-$9), the answer in v0 - Linux's registers for n64. Unlike Linux,
+/// a3 ($7) is not an error flag on the way back: errors are in the
+/// answer, as on every CPU here, and the kernel returns every register
+/// but v0 as it found it (a3 and the t registers included).
+#[cfg(target_arch = "mips64")]
+#[inline(always)]
+pub fn syscall6(number: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> u64 {
+    let result: u64;
+    // SAFETY: the kernel validates every argument; the worst a bad one
+    // does is return an error.
+    unsafe {
+        asm!("syscall",
+             inlateout("$2") number => result,
+             in("$4") a, in("$5") b, in("$6") c, in("$7") d, in("$8") e, in("$9") f,
+             options(nostack));
+    }
+    result
+}
+
+/// The raw system call with six arguments, on SPARC64 (K173, k173-2; no
+/// kernel for it yet, so this is the convention it will keep): `ta
+/// 0x6d` (software trap 109, Linux's for 64-bit programs), the number in
+/// %g1 and the arguments in %o0 to %o5, the answer in %o0 - Linux's
+/// registers. Unlike Linux, the carry flag is not an error flag on the
+/// way back: errors are in the answer, as on every CPU here, and the
+/// kernel returns every register but %o0 as it found it (the condition
+/// codes included). The trap rotates no register window: %o0-%o5 are
+/// the caller's own, which the kernel sees as its first window's %i0-%i5
+/// only after its trap entry does a `save`.
+#[cfg(target_arch = "sparc64")]
+#[inline(always)]
+pub fn syscall6(number: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> u64 {
+    let result: u64;
+    // SAFETY: the kernel validates every argument; the worst a bad one
+    // does is return an error.
+    unsafe {
+        // %g1 is reserved by LLVM (a scratch register of its own) and
+        // cannot be an operand, so the asm puts the number there itself
+        // and gives LLVM its value back after the trap.
+        asm!("mov %g1, {saved}",
+             "mov {number}, %g1",
+             "ta 0x6d",
+             "mov {saved}, %g1",
+             number = in(reg) number,
+             saved = out(reg) _,
+             inlateout("o0") a => result,
+             in("o1") b, in("o2") c, in("o3") d, in("o4") e, in("o5") f,
+             options(nostack));
+    }
+    result
+}
+
+/// The raw system call for register messages (K251, abi::regs): six
+/// arguments in, and the result with arguments 2 to 6 out - the kernel
+/// writes its answer back into the registers they came in.
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+pub fn syscall6_regs(number: u64, args: [u64; 6]) -> (u64, [u64; 5]) {
+    let result: u64;
+    let mut out = [args[1], args[2], args[3], args[4], args[5]];
+    // SAFETY: as `syscall6`; the five registers are outputs too.
+    unsafe {
+        asm!("syscall",
+             inlateout("rax") number => result,
+             in("rdi") args[0],
+             inlateout("rsi") out[0], inlateout("rdx") out[1], inlateout("r10") out[2], inlateout("r8") out[3], inlateout("r9") out[4],
+             out("rcx") _, out("r11") _,
+             options(nostack));
+    }
+    (result, out)
+}
+
+/// `syscall6_regs` on AArch64: x1 to x5 come back.
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+pub fn syscall6_regs(number: u64, args: [u64; 6]) -> (u64, [u64; 5]) {
+    let result: u64;
+    let mut out = [args[1], args[2], args[3], args[4], args[5]];
+    // SAFETY: as `syscall6`; the five registers are outputs too.
+    unsafe {
+        asm!("svc #0",
+             in("x8") number,
+             inlateout("x0") args[0] => result,
+             inlateout("x1") out[0], inlateout("x2") out[1], inlateout("x3") out[2], inlateout("x4") out[3], inlateout("x5") out[4],
+             options(nostack));
+    }
+    (result, out)
+}
+
+/// `syscall6_regs` on RISC-V 64: a1 to a5 come back.
+#[cfg(target_arch = "riscv64")]
+#[inline(always)]
+pub fn syscall6_regs(number: u64, args: [u64; 6]) -> (u64, [u64; 5]) {
+    let result: u64;
+    let mut out = [args[1], args[2], args[3], args[4], args[5]];
+    // SAFETY: as `syscall6`; the five registers are outputs too.
+    unsafe {
+        asm!("ecall",
+             in("a7") number,
+             inlateout("a0") args[0] => result,
+             inlateout("a1") out[0], inlateout("a2") out[1], inlateout("a3") out[2], inlateout("a4") out[3], inlateout("a5") out[4],
+             options(nostack));
+    }
+    (result, out)
+}
+
+/// `syscall6_regs` on i686 (ports-32-jit-1): the six arguments go as
+/// `syscall6`'s block, and the kernel writes its answer back into the
+/// block's words 1 to 5 (abi::regs::BLOCK_OUT) - the 32-bit CPUs'
+/// "registers", a whole message wide.
+#[cfg(target_arch = "x86")]
+#[inline(always)]
+pub fn syscall6_regs(number: u64, args: [u64; 6]) -> (u64, [u64; 5]) {
+    let mut block: abi::Arguments = args;
+    let (low, high): (u32, u32);
+    // SAFETY: as `syscall6`; the kernel may write the block's words 1 to
+    // 5, which it is given as mutable memory that lives until the call
+    // is back.
+    unsafe {
+        asm!("int 0x80",
+             inlateout("eax") number as u32 => low,
+             in("ebx") block.as_mut_ptr(),
+             lateout("edx") high,
+             options(nostack));
+    }
+    (u64::from(high) << 32 | u64::from(low), [block[1], block[2], block[3], block[4], block[5]])
+}
+
+/// `syscall6_regs` on ARMv7 (ports-32-jit-1): the answer in the block's
+/// words 1 to 5, as i686's.
+#[cfg(target_arch = "arm")]
+#[inline(always)]
+pub fn syscall6_regs(number: u64, args: [u64; 6]) -> (u64, [u64; 5]) {
+    let mut block: abi::Arguments = args;
+    let (low, high): (u32, u32);
+    // SAFETY: as i686's.
+    unsafe {
+        asm!("svc #0",
+             in("r7") number as u32,
+             inlateout("r0") block.as_mut_ptr() => low,
+             lateout("r1") high,
+             options(nostack));
+    }
+    (u64::from(high) << 32 | u64::from(low), [block[1], block[2], block[3], block[4], block[5]])
+}
+
+/// `syscall6_regs` on RV32 (ports-32-jit-1): the answer in the block's
+/// words 1 to 5, as i686's.
+#[cfg(target_arch = "riscv32")]
+#[inline(always)]
+pub fn syscall6_regs(number: u64, args: [u64; 6]) -> (u64, [u64; 5]) {
+    let mut block: abi::Arguments = args;
+    let (low, high): (u32, u32);
+    // SAFETY: as i686's.
+    unsafe {
+        asm!("ecall",
+             in("a7") number as u32,
+             inlateout("a0") block.as_mut_ptr() => low,
+             lateout("a1") high,
+             options(nostack));
+    }
+    (u64::from(high) << 32 | u64::from(low), [block[1], block[2], block[3], block[4], block[5]])
+}
+
+/// `syscall6_regs` on PowerPC64 (ports-64-jit-1): r4 to r8 come back.
+#[cfg(target_arch = "powerpc64")]
+#[inline(always)]
+pub fn syscall6_regs(number: u64, args: [u64; 6]) -> (u64, [u64; 5]) {
+    let result: u64;
+    let mut out = [args[1], args[2], args[3], args[4], args[5]];
+    // SAFETY: as `syscall6`; the five registers are outputs too.
+    unsafe {
+        asm!("sc",
+             in("r0") number,
+             inlateout("r3") args[0] => result,
+             inlateout("r4") out[0], inlateout("r5") out[1], inlateout("r6") out[2], inlateout("r7") out[3], inlateout("r8") out[4],
+             options(nostack));
+    }
+    (result, out)
+}
+
+/// `syscall6_regs` on s390x (ports-64-jit-1): r3 to r7 come back (r6
+/// and r7, callee-saved, saved by the compiler around the asm as
+/// `syscall6`'s are).
+#[cfg(target_arch = "s390x")]
+#[inline(always)]
+pub fn syscall6_regs(number: u64, args: [u64; 6]) -> (u64, [u64; 5]) {
+    let result: u64;
+    let mut out = [args[1], args[2], args[3], args[4], args[5]];
+    // SAFETY: as `syscall6`; the five registers are outputs too.
+    unsafe {
+        asm!("svc 0",
+             in("r1") number,
+             inlateout("r2") args[0] => result,
+             inlateout("r3") out[0], inlateout("r4") out[1], inlateout("r5") out[2], inlateout("r6") out[3], inlateout("r7") out[4],
+             options(nostack));
+    }
+    (result, out)
+}
+
+/// `syscall6_regs` on MIPS64 (ports-64-jit-1): a1 to a5 ($5-$9) come
+/// back.
+#[cfg(target_arch = "mips64")]
+#[inline(always)]
+pub fn syscall6_regs(number: u64, args: [u64; 6]) -> (u64, [u64; 5]) {
+    let result: u64;
+    let mut out = [args[1], args[2], args[3], args[4], args[5]];
+    // SAFETY: as `syscall6`; the five registers are outputs too.
+    unsafe {
+        asm!("syscall",
+             inlateout("$2") number => result,
+             in("$4") args[0],
+             inlateout("$5") out[0], inlateout("$6") out[1], inlateout("$7") out[2], inlateout("$8") out[3], inlateout("$9") out[4],
+             options(nostack));
+    }
+    (result, out)
+}
+
+/// `syscall6_regs` on SPARC64 (ports-64-jit-1): %o1 to %o5 come back;
+/// the number in %g1 as `syscall6` puts it there.
+#[cfg(target_arch = "sparc64")]
+#[inline(always)]
+pub fn syscall6_regs(number: u64, args: [u64; 6]) -> (u64, [u64; 5]) {
+    let result: u64;
+    let mut out = [args[1], args[2], args[3], args[4], args[5]];
+    // SAFETY: as `syscall6`; the five registers are outputs too.
+    unsafe {
+        asm!("mov %g1, {saved}",
+             "mov {number}, %g1",
+             "ta 0x6d",
+             "mov {saved}, %g1",
+             number = in(reg) number,
+             saved = out(reg) _,
+             inlateout("o0") args[0] => result,
+             inlateout("o1") out[0], inlateout("o2") out[1], inlateout("o3") out[2], inlateout("o4") out[3], inlateout("o5") out[4],
+             options(nostack));
+    }
+    (result, out)
+}
+
 pub fn exit(code: i64) -> ! {
     syscall(call::EXIT, code as u64, 0, 0);
     unreachable!("exit returned")
@@ -183,38 +564,108 @@ pub const LOG_IS_SCREEN: bool = cfg!(not(target_arch = "x86_64"));
 /// only work, and a program that writes for ever (`yes`) would never
 /// stop. (Unix does this with a signal, SIGPIPE.) Few programs check
 /// what a print returned, so it cannot be left to them.
+///
+/// Before a write to the screen, the terminal is asked whether a job in
+/// the background may (K45's SIGTTOU, `terminal_wait`): it may be
+/// stopped there until it is in front, and a job whose shell has ended
+/// is refused (Err(AccessDenied); C's EIO).
 pub fn write(bytes: &[u8]) -> Result<u64, Error> {
+    write_judged(bytes, TerminalWait::goes_on).map_err(Unwritten::error)
+}
+
+/// `write`, with the terminal's answer judged by `goes_on` before a
+/// byte goes (k45-2): libc's write says what a refusal is to C - EIO
+/// for an orphaned job, and (TheJat-WSL's eintr-1) EINTR for a caught
+/// signal. Asked only when the bytes go to the screen. A closure, so
+/// that a judge may hold what it saw before the wait (eintr-1's
+/// `Unless::restartable()`, whose `ran()` tells a handler without
+/// SA_RESTART from one with it).
+pub fn write_judged(bytes: &[u8], goes_on: impl FnOnce(TerminalWait) -> bool) -> Result<u64, Unwritten> {
     match stdout() {
         Some(screen) if output_is_screen() => {
+            ask_terminal(goes_on)?;
             write_to_display(screen, bytes);
             if LOG_IS_SCREEN {
                 return Ok(bytes.len() as u64);
             }
-            debug_write(bytes)
+            debug_write(bytes).map_err(Unwritten::Failed)
         }
         Some(output) => match write_to_stream(output, bytes) {
             Ok(()) => Ok(bytes.len() as u64),
             Err(Error::PeerClosed) => exit(abi::NO_READER),
-            Err(error) => Err(error),
+            Err(error) => Err(Unwritten::Failed(error)),
         },
-        None => debug_write(bytes),
+        None => debug_write(bytes).map_err(Unwritten::Failed),
     }
+}
+
+/// Why a write did not happen (k45-2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Unwritten {
+    /// The terminal's answer, refused by the caller's `goes_on` before a
+    /// byte went (`terminal_wait`).
+    Terminal(TerminalWait),
+    /// The write failed.
+    Failed(Error),
+}
+
+impl Unwritten {
+    /// As an Error, for `write`'s callers: a refusal by the terminal is
+    /// AccessDenied - not allowed to write there now.
+    pub fn error(self) -> Error {
+        match self {
+            Unwritten::Terminal(_) => Error::AccessDenied,
+            Unwritten::Failed(error) => error,
+        }
+    }
+}
+
+/// The terminal asked before a write to the screen (`terminal_wait`),
+/// its answer judged by `goes_on`.
+fn ask_terminal(goes_on: impl FnOnce(TerminalWait) -> bool) -> Result<(), Unwritten> {
+    let wait = terminal_wait(abi::job_terminal::OUTPUT);
+    if goes_on(wait) { Ok(()) } else { Err(Unwritten::Terminal(wait)) }
 }
 
 /// Writes raw bytes to standard error: where a program says what went
 /// wrong, apart from what it was asked to produce. `eprintln!` ends up
-/// here. For now that is always the screen (and the debug log, as for
-/// anything shown there) - so it is written as text for the display
-/// is written, and given up on if the display has stopped. A program started
-/// without one - a service, a test - has only the debug log.
+/// here. Usually that is the screen (and the debug log, as for anything
+/// shown there) - so it is written as text for the display is written,
+/// and given up on if the display has stopped. Sent to a file or another
+/// program (`2> FILE`, `startup::ERROR_ELSEWHERE`, j82-shell-1) it is
+/// written as any such output is: waited for, never dropped, and not
+/// copied to the log - a reader that has gone is said as an error, not
+/// an end of the program (its errors are not its result). A program
+/// started without one - a service, a test - has only the debug log.
 pub fn write_error(bytes: &[u8]) -> Result<u64, Error> {
-    if let Some(screen) = flagged_handle(abi::startup::STDERR) {
-        write_to_display(screen, bytes);
+    write_error_judged(bytes, TerminalWait::goes_on).map_err(Unwritten::error)
+}
+
+/// `write_error`, with the terminal's answer judged by `goes_on`, as
+/// `write_judged`.
+pub fn write_error_judged(bytes: &[u8], goes_on: impl FnOnce(TerminalWait) -> bool) -> Result<u64, Unwritten> {
+    if let Some(channel) = flagged_handle(abi::startup::STDERR) {
+        // Where the bytes go is decided before the terminal is asked: a
+        // write that does not go to the screen never stops (K45, k45-2).
+        // A file or another program (`2> FILE`, j82-shell-1) is written
+        // as any such output is, and the terminal never asked.
+        if !error_is_screen() {
+            return write_to_stream(channel, bytes).map(|()| bytes.len() as u64).map_err(Unwritten::Failed);
+        }
+        ask_terminal(goes_on)?;
+        write_to_display(channel, bytes);
         if LOG_IS_SCREEN {
             return Ok(bytes.len() as u64);
         }
     }
-    debug_write(bytes)
+    debug_write(bytes).map_err(Unwritten::Failed)
+}
+
+/// Whether standard error is the screen, as it is unless its starter
+/// said otherwise (`startup::ERROR_ELSEWHERE`): libc asks, for the
+/// terminal (`isatty(2)`).
+pub fn error_is_screen() -> bool {
+    stderr().is_some() && STARTUP_ARGUMENT.load(Ordering::Relaxed) & abi::startup::ERROR_ELSEWHERE == 0
 }
 
 /// Whether standard output is the screen - someone is looking at it -
@@ -617,10 +1068,25 @@ pub fn process_cpu_ns() -> u64 {
     abi::decode(syscall(call::CLOCK, abi::clock::PROCESS_CPU, 0, 0)).unwrap_or(0)
 }
 
+/// The CPU time of the process `process` names (a handle to it, any
+/// rights), in nanoseconds (clock::PROCESS_CPU_OF, J122): all it used,
+/// once it has ended. A kernel from before refuses (InvalidArgument).
+pub fn process_cpu_ns_of(process: Handle) -> Result<u64, Error> {
+    abi::decode(syscall(call::CLOCK, abi::clock::PROCESS_CPU_OF, process, 0))
+}
+
 /// A new channel: the handles of its two ends.
 pub fn channel_create() -> Result<(Handle, Handle), Error> {
     let mut ends = [0u64; 2];
     abi::decode(syscall(call::CHANNEL_CREATE, ends.as_mut_ptr() as u64, 0, 0))?;
+    Ok((ends[0], ends[1]))
+}
+
+/// A new stream channel (pipe-capacity-1, abi::channel_flags::STREAM):
+/// a pipe's - its room 64 KiB of data, small writes joined.
+pub fn channel_create_stream() -> Result<(Handle, Handle), Error> {
+    let mut ends = [0u64; 2];
+    abi::decode(syscall(call::CHANNEL_CREATE, ends.as_mut_ptr() as u64, abi::channel_flags::STREAM, 0))?;
     Ok((ends[0], ends[1]))
 }
 
@@ -721,10 +1187,11 @@ pub fn interrupt_wait(line: Handle) -> Result<u64, Error> {
 pub fn ioports_enable(ports: Handle) -> Result<(), Error> {
     let at = abi::decode(syscall(call::IOPORTS_ENABLE, ports, 0, 0))?;
     // Where ports are memory (AArch64, K207), the kernel answers where
-    // port 0 would be mapped: the same for every call of a process.
-    #[cfg(not(target_arch = "x86_64"))]
+    // port 0 would be mapped: the same for every call of a process. On
+    // the PC, 64- and 32-bit (K175), the TSS's bitmap is all.
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "x86")))]
     port::PORTS.store(at, core::sync::atomic::Ordering::Release);
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
     let _ = at;
     Ok(())
 }
@@ -732,8 +1199,8 @@ pub fn ioports_enable(ports: Handle) -> Result<(), Error> {
 /// Direct I/O port access - the same instructions the kernel uses, in
 /// ring 3. Allowed only for ports enabled with `ioports_enable`; any
 /// other port is a general protection fault, and the kernel kills the
-/// process.
-#[cfg(target_arch = "x86_64")]
+/// process. The same instructions on i686 (K175).
+#[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
 pub mod port {
     use core::arch::asm;
 
@@ -787,7 +1254,7 @@ pub mod port {
 /// on a page not mapped faults, and the kernel ends the process, as an
 /// `in` of a port not allowed does on a PC. The same functions as the
 /// PC's, so a driver is written once.
-#[cfg(not(target_arch = "x86_64"))]
+#[cfg(not(any(target_arch = "x86_64", target_arch = "x86")))]
 pub mod port {
     use core::sync::atomic::{AtomicU64, Ordering};
 
@@ -1024,7 +1491,48 @@ pub fn port_wait(port: Handle, keys: &mut [u64], deadline: Option<u64>) -> Resul
 /// Sends a request on `channel` and waits for the next message at the
 /// same end, its reply, in one call (K61): as `send`, then `receive`.
 /// Until `deadline`, if there is one (TimedOut, the request sent).
+///
+/// A call whose request, answer buffer and their handles would all fit in
+/// registers - no handles either way, at most `abi::regs::MAX` bytes each,
+/// no deadline - goes in registers (`call_regs`, K251): the same answers,
+/// no memory copied. A kernel without them: as before.
 pub fn call(
+    channel: Handle,
+    request: &[u8],
+    handles: &[Handle],
+    reply: &mut [u8],
+    reply_handles: &mut [Handle],
+    deadline: Option<u64>,
+) -> Result<(usize, usize), Error> {
+    let fits = abi::regs::MAX as usize;
+    if handles.is_empty() && reply_handles.is_empty() && request.len() <= fits && reply.len() <= fits && deadline.is_none() && regs_known() {
+        match call_regs(channel, request, reply) {
+            Ok(length) => return Ok((length, 0)),
+            Err(CallReplyError { error: Error::UnknownCall, sent: false }) => no_regs(),
+            // An answer with handles, or longer than `reply`: refused as
+            // channel_call refuses it, left for a receive.
+            Err(CallReplyError { error, .. }) => return Err(error),
+        }
+    }
+    call_in_memory(channel, request, handles, reply, reply_handles, deadline)
+}
+
+/// Register messages (K251) answered by this kernel: false once one
+/// said UnknownCall (a kernel before them, or a CPU whose code does not
+/// yet return them), and never asked again.
+static REGS: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(true);
+
+fn regs_known() -> bool {
+    REGS.load(Ordering::Relaxed)
+}
+
+fn no_regs() {
+    REGS.store(false, Ordering::Relaxed);
+}
+
+/// `call` always through memory (channel_call's request words), as before
+/// K251's register messages: for a measurement of both ways.
+pub fn call_in_memory(
     channel: Handle,
     request: &[u8],
     handles: &[Handle],
@@ -1135,6 +1643,80 @@ pub fn reply_receive(
         // The answer went; only the wait was cut short: wait again.
         Err(Error::Interrupted) if sent && deadline.is_none() => receive(channel, buffer, handles).map_err(|error| CallReplyError { error, sent }),
         Err(error) => Err(CallReplyError { error, sent }),
+    }
+}
+
+/// A request of at most `abi::regs::MAX` bytes sent on `channel` and the
+/// answer waited for at the same end, both in registers
+/// (CHANNEL_CALL_REGS, K251): no memory of this program's read or
+/// written by the kernel. The answer's length; its bytes in `reply` (as
+/// many as fit). Errors as `call_reply`'s, `sent` saying whether the
+/// request went: BufferTooSmall with it, an answer longer than
+/// `abi::regs::MAX` or with handles, left for a `receive`; UnknownCall
+/// without it, a kernel with no register messages (nothing done);
+/// Interrupted with it, a signal during the wait (the answer still
+/// comes). A request too long: InvalidArgument, not sent.
+pub fn call_regs(channel: Handle, request: &[u8], reply: &mut [u8]) -> Result<usize, CallReplyError> {
+    if request.len() as u64 > abi::regs::MAX {
+        return Err(CallReplyError { error: Error::InvalidArgument, sent: false });
+    }
+    let words = abi::regs::pack(request);
+    let (made, out) = syscall6_regs(call::CHANNEL_CALL_REGS, [channel, request.len() as u64, words[0], words[1], words[2], words[3]]);
+    // An old kernel left the registers as they were: `out[0]` is then
+    // the request's length, never SENT's 1 unless it was 1 byte long -
+    // so UnknownCall is read as not sent whatever it says.
+    let sent = out[0] == abi::regs::SENT;
+    match abi::decode(made) {
+        Ok(length) => {
+            abi::regs::unpack(&[out[1], out[2], out[3], out[4]], length, reply);
+            Ok(length as usize)
+        }
+        Err(Error::UnknownCall) => Err(CallReplyError { error: Error::UnknownCall, sent: false }),
+        Err(error) => Err(CallReplyError { error, sent }),
+    }
+}
+
+/// What `reply_receive_regs` received: a request in registers, or one
+/// it could not take there (too long, or with handles) - waiting at the
+/// end for a `receive` with room.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RegsReceived {
+    /// The request's length; its bytes in the buffer given.
+    Request(usize),
+    /// BufferTooSmall: a bigger request, still at the end.
+    TooBig,
+}
+
+/// A server's answer of at most `abi::regs::MAX` bytes sent on `channel`
+/// (None: no answer, a server's first wait), then its wait for the next
+/// request at the same end, both in registers
+/// (CHANNEL_REPLY_RECEIVE_REGS, K251): `reply_receive` for a server
+/// answering channel_call on the end it receives at, with no memory
+/// copied. The request's bytes go into `buffer`. Errors as
+/// `reply_receive`'s (`sent` false: the answer's own, or UnknownCall - a
+/// kernel without register messages, nothing done). A signal during the
+/// wait waits again, with no answer to send.
+pub fn reply_receive_regs(channel: Handle, answer: Option<&[u8]>, buffer: &mut [u8]) -> Result<RegsReceived, CallReplyError> {
+    let mut answer = answer;
+    loop {
+        let (length, words) = match answer {
+            Some(bytes) if bytes.len() as u64 > abi::regs::MAX => return Err(CallReplyError { error: Error::InvalidArgument, sent: false }),
+            Some(bytes) => (bytes.len() as u64, abi::regs::pack(bytes)),
+            None => (abi::regs::NO_ANSWER, [0; abi::regs::WORDS]),
+        };
+        let (made, out) = syscall6_regs(call::CHANNEL_REPLY_RECEIVE_REGS, [channel, length, words[0], words[1], words[2], words[3]]);
+        let sent = out[0] == abi::regs::SENT;
+        match abi::decode(made) {
+            Ok(got) => {
+                abi::regs::unpack(&[out[1], out[2], out[3], out[4]], got, buffer);
+                return Ok(RegsReceived::Request(got as usize));
+            }
+            Err(Error::BufferTooSmall) if sent => return Ok(RegsReceived::TooBig),
+            Err(Error::UnknownCall) => return Err(CallReplyError { error: Error::UnknownCall, sent: false }),
+            // The answer went; only the wait was cut short: wait again.
+            Err(Error::Interrupted) if sent => answer = None,
+            Err(error) => return Err(CallReplyError { error, sent }),
+        }
     }
 }
 
@@ -1357,8 +1939,15 @@ pub fn idle_states(system: Handle, table: &[u8]) -> Result<u64, Error> {
 /// entries taken, or abi::perf::HWP | the ratio where the CPU chooses
 /// its own speed.
 pub fn perf_states(system: Handle, table: &[u8], limit: u64) -> Result<u64, Error> {
+    perf_states_for(system, abi::perf::ALL_CPUS, table, limit)
+}
+
+/// PERF_STATES for `domain`: abi::perf::ALL_CPUS (each CPU its own
+/// speed) or abi::perf::SHARED (m7-power-1: one speed, the fastest any
+/// CPU wants - a software-coordinated `_PSD`).
+pub fn perf_states_for(system: Handle, domain: u64, table: &[u8], limit: u64) -> Result<u64, Error> {
     let count = (table.len() / abi::perf::ENTRY_BYTES) as u64;
-    abi::decode(syscall5(call::PERF_STATES, system, abi::perf::ALL_CPUS, table.as_ptr() as u64, count, limit))
+    abi::decode(syscall5(call::PERF_STATES, system, domain, table.as_ptr() as u64, count, limit))
 }
 
 /// THROTTLE_STATES (K157, tstates-apply-1): the CPUs' throttling states
@@ -1519,6 +2108,23 @@ pub fn sched_group_create(parent: Option<Handle>) -> Result<Handle, Error> {
     abi::decode(syscall(call::SCHED_GROUP_CREATE, parent.unwrap_or(0), 0, 0))
 }
 
+/// Sets the weight of the group `group` names (K100, k100-weight-1):
+/// abi::sched::WEIGHT_MIN to WEIGHT_MAX, the default 100 - groups in one
+/// parent share it in proportion to their weights. Needs WRITE on the
+/// handle, which only the maker of a group inside a group it holds has.
+/// Returns the weight it had.
+pub fn sched_group_set_weight(group: Handle, weight: u64) -> Result<u64, Error> {
+    if weight == 0 {
+        return Err(Error::InvalidArgument);
+    }
+    abi::decode(syscall(call::SCHED_GROUP_WEIGHT, group, weight, 0))
+}
+
+/// The weight of the group `group` names (K100, k100-weight-1).
+pub fn sched_group_weight(group: Handle) -> Result<u64, Error> {
+    abi::decode(syscall(call::SCHED_GROUP_WEIGHT, group, 0, 0))
+}
+
 /// The calling thread runs on `context` from now on (K97): at its
 /// priority, and within its budget.
 pub fn sched_context_bind(context: Handle) -> Result<(), Error> {
@@ -1558,6 +2164,114 @@ pub fn alarm_every(nanoseconds: u64, interval: u64) -> Result<u64, Error> {
 /// The nanoseconds this process's alarm has left, or 0: nothing changes.
 pub fn alarm_left() -> u64 {
     abi::decode(syscall(call::ALARM, 0, 0, 1)).unwrap_or(0)
+}
+
+/// Sets a job's word at its terminal (K45's SIGTTOU, k45-k253-1, k45-2):
+/// abi::job_terminal's BACKGROUND and TOSTOP, on the job's group of
+/// processes (`group`, sched_group_create's handle, with KILL) - every
+/// program in it, and every program they start, now and later. The
+/// shell's, for each of its jobs; this program becomes the one whose
+/// end orphans the job.
+pub fn job_terminal_set(group: Handle, word: u64) -> Result<(), Error> {
+    abi::decode(syscall(call::JOB_TERMINAL, group, abi::job_terminal::SET, word)).map(|_| ())
+}
+
+/// The word: this program's (`abi::signal::SELF`: its job's, and an
+/// outer job's around it, together), a program's it holds with KILL, or
+/// a group's own.
+pub fn job_terminal_get(handle: Handle) -> Result<u64, Error> {
+    abi::decode(syscall(call::JOB_TERMINAL, handle, abi::job_terminal::GET, 0))
+}
+
+/// Sends `signal` to every program of the job's group `group` (held
+/// with KILL) - its programs and the programs they started, as POSIX's
+/// killpg (k45-2): the shell's `fg` and `bg` continue a grandchild
+/// stopped by SIGTTOU so.
+pub fn job_terminal_signal(group: Handle, signal: u64) -> Result<(), Error> {
+    abi::decode(syscall(call::JOB_TERMINAL, group, abi::job_terminal::SIGNAL, signal)).map(|_| ())
+}
+
+/// What `terminal_wait` found (K45's SIGTTOU, k45-2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TerminalWait {
+    /// Go ahead: in front, or a write with `tostop` off, or SIGTTOU
+    /// ignored or blocked - or a kernel that does not know the call.
+    Go,
+    /// A signal was caught by a handler before the program could go on:
+    /// SIGTTOU itself, or one that came while it was stopped (SIGCONT's
+    /// handler too) - Linux's write would fail with EINTR, unless the
+    /// handler has SA_RESTART. TheJat-WSL's eintr-1 maps it so in libc.
+    Caught,
+    /// The job is behind and its shell has ended: nobody can bring it in
+    /// front, so the write or the change is refused (POSIX's EIO for an
+    /// orphaned process group). Nothing was sent.
+    Orphaned,
+}
+
+impl TerminalWait {
+    /// Whether a program of this library's own goes on: all but an
+    /// orphaned job's. (A Caught it has no handler to be told of: it
+    /// goes on, as before k45-2.)
+    pub fn goes_on(self) -> bool {
+        self != TerminalWait::Orphaned
+    }
+}
+
+/// libc's two answers for `terminal_wait` (k45-2): whether this
+/// program writes to its terminal or changes its settings without
+/// asking - true while it ignores SIGTTOU or the calling thread blocks
+/// it, POSIX's two exceptions (only libc knows its mask: a blocked
+/// signal is one signal.c catches to keep, and the kernel, asked, would
+/// send it) - and how many of its handlers have run (signal.c's count),
+/// to tell a signal caught while stopped. Null: a program of this
+/// library's own - it asks always (the kernel knows what it ignores and
+/// holds), and has no handlers.
+static TERMINAL_UNASKED: AtomicPtr<()> = AtomicPtr::new(core::ptr::null_mut());
+static HANDLERS_RUN: AtomicPtr<()> = AtomicPtr::new(core::ptr::null_mut());
+
+/// Sets `terminal_wait`'s two questions for libc (TERMINAL_UNASKED,
+/// HANDLERS_RUN).
+pub fn set_terminal_hooks(unasked: fn() -> bool, handlers_run: fn() -> u64) {
+    HANDLERS_RUN.store(handlers_run as *mut (), Ordering::Release);
+    TERMINAL_UNASKED.store(unasked as *mut (), Ordering::Release);
+}
+
+/// Before this program writes to its terminal (`what` OUTPUT) or
+/// changes its settings (SETTINGS): the kernel asked whether a job in
+/// the background may (JOB_TERMINAL's CHECK, K45's SIGTTOU). Stopped by
+/// SIGTTOU, it asks again once continued - with `fg` it is in front and
+/// goes on, with `bg` it is stopped again, as POSIX's write is retried -
+/// unless a handler ran meanwhile (a signal caught while it was
+/// stopped, or SIGCONT's): then Caught, as Linux's write ends with
+/// EINTR. SIGTTOU caught by a handler: Caught, the handler run. A job
+/// whose shell has ended: Orphaned. Its caller decides what each means
+/// (`TerminalWait::goes_on`, libc's `terminal::goes_on`). One call per
+/// write to the screen - nothing next to the terminal's work to draw it.
+pub fn terminal_wait(what: u64) -> TerminalWait {
+    let unasked = TERMINAL_UNASKED.load(Ordering::Acquire);
+    if !unasked.is_null() {
+        // SAFETY: set only by `set_terminal_hooks`, from a `fn() -> bool`.
+        let unasked: fn() -> bool = unsafe { core::mem::transmute(unasked) };
+        if unasked() {
+            return TerminalWait::Go;
+        }
+    }
+    let handlers_run = || {
+        let count = HANDLERS_RUN.load(Ordering::Acquire);
+        // SAFETY: set only by `set_terminal_hooks`, from a `fn() -> u64`.
+        (!count.is_null()).then(|| unsafe { core::mem::transmute::<*mut (), fn() -> u64>(count) }())
+    };
+    let before = handlers_run();
+    loop {
+        match abi::decode(syscall(call::JOB_TERMINAL, abi::signal::SELF, abi::job_terminal::CHECK, what)) {
+            Ok(abi::job_terminal::STOPPED) if handlers_run() != before => return TerminalWait::Caught,
+            Ok(abi::job_terminal::STOPPED) => {}
+            Ok(abi::job_terminal::CAUGHT) => return TerminalWait::Caught,
+            Ok(abi::job_terminal::ORPHANED) => return TerminalWait::Orphaned,
+            // GO, or a kernel that does not know the call: on, as before.
+            _ => return TerminalWait::Go,
+        }
+    }
 }
 
 /// Sends `signal` to `process` (a handle with the KILL right, or
@@ -1668,14 +2382,16 @@ pub fn cpu_features(which: u64) -> Result<u64, Error> {
 
 /// The size of a page on this machine, in bytes (K161): what memory
 /// objects, reservations and protections are counted in. Asked of the
-/// kernel once, then remembered.
+/// kernel once, then remembered. The one source every program and libc
+/// (sysconf, getpagesize, AT_PAGESZ) reads; always a power of two from
+/// abi::PAGE_SIZE_MIN to abi::PAGE_SIZE_MAX (`abi::page_size_from`).
 pub fn page_size() -> u64 {
     static KNOWN: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
     let known = KNOWN.load(core::sync::atomic::Ordering::Relaxed);
     if known != 0 {
         return known;
     }
-    let size = abi::decode(syscall(call::PAGE_SIZE, 0, 0, 0)).unwrap_or(abi::PAGE_SIZE_MIN);
+    let size = abi::page_size_from(syscall(call::PAGE_SIZE, 0, 0, 0));
     KNOWN.store(size, core::sync::atomic::Ordering::Relaxed);
     size
 }
@@ -1727,6 +2443,19 @@ pub fn memory_give_back(memory: Handle, offset: u64, page: &[u8], stores: u16) -
 /// than K294, which knows no such answer.
 pub fn memory_lose(memory: Handle, offset: u64) -> Result<(), Error> {
     abi::decode(syscall(call::MEMORY_SUPPLY, memory, offset, 0)).map(|_| ())
+}
+
+/// A new pager for a paged object whose pager is gone (K88,
+/// k88-restart-1: MEMORY_ATTACH): its pages not there asked through the
+/// channel whose other end is `channel`, with `key`, from now on - and
+/// every toucher waiting asks again. `memory`: a pager's handle to it
+/// (WRITE), kept by the old pager in its hold (K146). With `channel`
+/// None: no pager will come - a touch of a page not there fails at once
+/// (SIGBUS; EFAULT in a system call). AccessDenied while its pager is
+/// there; PeerClosed if the object is gone; UnknownCall from a kernel
+/// older than k88-restart-1.
+pub fn memory_attach(memory: Handle, channel: Option<Handle>, key: u64) -> Result<(), Error> {
+    abi::decode(syscall(call::MEMORY_ATTACH, memory, channel.unwrap_or(0), key)).map(|_| ())
 }
 
 /// Maps a memory object; returns where.
@@ -1889,6 +2618,14 @@ pub fn memory_size(memory: Handle) -> Result<u64, Error> {
     abi::decode(syscall(call::MEMORY_SIZE, memory, 0, 0))
 }
 
+/// Whether the pages of both memory objects are counted against one
+/// account - one process's (K290, MEMORY_SAME_ACCOUNT): swapd's budget
+/// per process. Both handles need WRITE (AccessDenied without, mail
+/// 492). UnknownCall from a kernel older than swap-limits-1.
+pub fn memory_same_account(a: Handle, b: Handle) -> Result<bool, Error> {
+    abi::decode(syscall(call::MEMORY_SAME_ACCOUNT, a, b, 0)).map(|same| same == 1)
+}
+
 /// `buffer.len()` bytes of the memory object from `offset`, copied into
 /// `buffer` with no mapping made (memrw-1, MEMORY_READ): needs READ, at
 /// most `abi::MEMORY_COPY_MAX` bytes. WrongType for an object that is
@@ -1971,6 +2708,15 @@ pub fn memory_reserve(size: u64, writable: bool) -> Result<*mut u8, Error> {
 /// Whole pages, in one reservation (MEMORY_PROTECT).
 pub fn memory_protect(start: *mut u8, length: u64, access: u64) -> Result<(), Error> {
     abi::decode(syscall(call::MEMORY_PROTECT, start as u64, length, access)).map(|_| ())
+}
+
+/// Makes the pages of `start..start+length` in this program's reserved
+/// memory code (jit-1, MEMORY_PROTECT's READ_EXECUTE): read and run,
+/// never written again. `jit` is the jit handle ("jit", given only to a
+/// program whose manifest says `uses jit`): AccessDenied without it, for
+/// a page with no access, and for any later change of these pages.
+pub fn memory_protect_code(start: *mut u8, length: u64, jit: Handle) -> Result<(), Error> {
+    abi::decode(syscall5(call::MEMORY_PROTECT, start as u64, length, abi::access::READ_EXECUTE, jit, 0)).map(|_| ())
 }
 
 /// Gives back the memory of the pages of `start..start+length` in this
@@ -2145,11 +2891,20 @@ pub fn file_service() -> Option<files::Files> {
 /// - /tmp (J64): another file service, its files in memory. Without
 ///   it, /tmp is whatever the disk has there.
 /// - /mnt (J67): the FAT volume on the disk, by the mnt service.
+/// - /efi (j67-taajfs-1): the system disk's EFI system partition, by the
+///   efi service - given to `kernels` and the machine's shell to change,
+///   to ls and cat to read; no other program names it.
 /// - /dev (J65): the devices' service.
 /// - /system (J99): the packages in use, by the packages service.
 /// - /proc (J66): the kernel's numbers.
-pub const MOUNTS: [(&str, &str, &str); 5] =
-    [("/tmp", "tmp", "tmp.look"), ("/mnt", "mnt", "mnt.look"), ("/dev", "dev", "dev"), ("/system", "packages", "packages"), ("/proc", "proc", "proc")];
+pub const MOUNTS: [(&str, &str, &str); 6] = [
+    ("/tmp", "tmp", "tmp.look"),
+    ("/mnt", "mnt", "mnt.look"),
+    ("/efi", "efi", "efi.look"),
+    ("/dev", "dev", "dev"),
+    ("/system", "packages", "packages"),
+    ("/proc", "proc", "proc"),
+];
 
 /// `files` with every service of MOUNTS that `lookup` finds mounted
 /// where it goes - the read-only ones for `look`. Every program's file

@@ -1,0 +1,468 @@
+//! Where libtaajui's windows are (k275-capi-1): on TheTaaJ, libc's
+//! taaj/window.h (the program links libc.a after libtaajui.a, and these
+//! names are found there); on the host, windows in memory, which the
+//! tests fill with events and read the pixels of.
+//!
+//! Why libc's windows and not the window protocol spoken here: libc
+//! already speaks it (`taaj::window`), and holds the program's channels
+//! and the one copy of the taaj runtime. libtaajui carries its own Rust
+//! runtime, made private to it (the Makefile's TAAJUI_PRIVATE), and so
+//! must not keep any of the program's system state of its own - it
+//! asks libc, by C names, for everything (windows, memory, the clock).
+
+use alloc::vec::Vec;
+
+use gfx::{Format, Rect, Surface};
+
+/// What a wait on a window found.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Wait {
+    Ready,
+    Timeout,
+    /// The display has gone (the window with it).
+    Gone,
+}
+
+/// A window's event, as libc gives it.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum RawEvent {
+    /// What a terminal sends for the keys ("a", "\r", "\x1b[A").
+    Key(Vec<u8>),
+    KeyCode { code: u16, down: bool, modifiers: u8 },
+    Pointer { x: i32, y: i32, buttons: u8 },
+    Wheel { x: i32, y: i32, clicks: i8 },
+    Focus(bool),
+    Close,
+    Resize { width: u32, height: u32 },
+    Redraw,
+    Contrast(bool),
+    Light(bool),
+    /// Ctrl+Shift+C (k275-capi-2): the display asks for what is
+    /// selected - answered with `Backend::offer`, once, or not at all.
+    Copy,
+    /// Ctrl+Shift+X: as Copy, and what was offered is taken out.
+    Cut,
+    /// Ctrl+Shift+V, or text dropped on the window: the text, read from
+    /// libc at once (its memory is freed by the read; a paste is read
+    /// once), at most CLIPBOARD_MAX bytes.
+    Paste(Vec<u8>),
+    /// Something this library does not use (the reader, frames' answers).
+    Other,
+    Gone,
+}
+
+#[cfg(target_os = "none")]
+pub use self::libc_windows::Backend;
+#[cfg(not(target_os = "none"))]
+pub use self::memory::Backend;
+
+#[cfg(target_os = "none")]
+mod libc_windows {
+    use super::*;
+    use core::ffi::{c_char, c_int, c_void};
+
+    const KEY_MAX: usize = 32;
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct Key {
+        bytes: [u8; KEY_MAX],
+        length: u32,
+    }
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct KeyCode {
+        code: u16,
+        down: u8,
+        modifiers: u8,
+    }
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct Pointer {
+        x: i32,
+        y: i32,
+        buttons: u8,
+    }
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct Wheel {
+        x: i32,
+        y: i32,
+        clicks: i8,
+    }
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct Size {
+        width: u32,
+        height: u32,
+    }
+    /// u.paste (clipboard-libc-1).
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct Paste {
+        length: u32,
+    }
+    /// struct taaj_window_event's union (libc/include/taaj/window.h).
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    union Payload {
+        key: Key,
+        keycode: KeyCode,
+        pointer: Pointer,
+        wheel: Wheel,
+        resize: Size,
+        on: c_int,
+        paste: Paste,
+    }
+    #[repr(C)]
+    struct WindowEvent {
+        kind: c_int,
+        u: Payload,
+    }
+    #[repr(C)]
+    #[derive(Default)]
+    struct WindowFormat {
+        red_size: u8,
+        red_shift: u8,
+        green_size: u8,
+        green_shift: u8,
+        blue_size: u8,
+        blue_shift: u8,
+    }
+    #[repr(C)]
+    struct Timespec {
+        seconds: i64,
+        nanoseconds: i64,
+    }
+    // The header's sizes: a change to libc's layout is a build error here.
+    const _: () = assert!(core::mem::size_of::<WindowEvent>() == 40);
+    const _: () = assert!(core::mem::offset_of!(WindowEvent, u) == 4);
+
+    const CLOCK_MONOTONIC: c_int = 1;
+    /// TAAJ_WINDOW_COPY, _CUT, _PASTE (clipboard-libc-1: after SHOWN, 12).
+    const KIND_COPY: c_int = 13;
+    const KIND_CUT: c_int = 14;
+    const KIND_PASTE: c_int = 15;
+    /// TAAJ_WINDOW_CLIPBOARD_MAX: a paste's length is never more (libc
+    /// says so); a bigger one is read only this far.
+    const CLIPBOARD_MAX: usize = crate::protocol::CLIPBOARD_MAX as usize;
+
+    extern "C" {
+        fn taaj_window_open(title: *const c_char, width: u32, height: u32) -> *mut c_void;
+        fn taaj_window_close(window: *mut c_void);
+        fn taaj_window_pixels(window: *mut c_void, width: *mut u32, height: *mut u32, stride: *mut usize) -> *mut u32;
+        fn taaj_window_format(window: *const c_void, format: *mut WindowFormat);
+        fn taaj_window_damage(window: *mut c_void, x: i32, y: i32, width: u32, height: u32);
+        fn taaj_window_resize(window: *mut c_void, width: u32, height: u32) -> c_int;
+        fn taaj_window_set_title(window: *mut c_void, title: *const c_char);
+        fn taaj_window_wait(window: *mut c_void, timeout_ms: c_int) -> c_int;
+        fn taaj_window_event(window: *mut c_void, event: *mut WindowEvent) -> c_int;
+        fn taaj_window_clipboard_offer(window: *mut c_void, kind: *const c_char, data: *const c_void, size: usize) -> c_int;
+        fn taaj_window_clipboard_read(window: *mut c_void, out: *mut c_void, size: usize) -> c_int;
+        fn clock_gettime(clock: c_int, time: *mut Timespec) -> c_int;
+    }
+
+    /// The windows open, by place: libc's handles.
+    pub struct Backend {
+        windows: Vec<*mut c_void>,
+    }
+
+    impl Default for Backend {
+        fn default() -> Backend {
+            Backend::new()
+        }
+    }
+
+    /// `text` with a 0 after it, for C (a 0 inside ends it early, as C
+    /// would read it).
+    fn c_string(text: &str) -> Vec<u8> {
+        let mut bytes: Vec<u8> = text.bytes().take_while(|&b| b != 0).collect();
+        bytes.push(0);
+        bytes
+    }
+
+    impl Backend {
+        pub fn new() -> Backend {
+            Backend { windows: Vec::new() }
+        }
+
+        fn window(&self, id: usize) -> *mut c_void {
+            self.windows.get(id).copied().unwrap_or(core::ptr::null_mut())
+        }
+
+        pub fn open(&mut self, title: &str, width: u32, height: u32) -> Option<usize> {
+            let title = c_string(title);
+            // Safety: a string ended by 0; libc checks the sizes.
+            let window = unsafe { taaj_window_open(title.as_ptr().cast(), width, height) };
+            if window.is_null() {
+                return None;
+            }
+            if let Some(place) = self.windows.iter().position(|w| w.is_null()) {
+                self.windows[place] = window;
+                return Some(place);
+            }
+            self.windows.push(window);
+            Some(self.windows.len() - 1)
+        }
+
+        pub fn close(&mut self, id: usize) {
+            if let Some(window) = self.windows.get_mut(id) {
+                // Safety: libc's handle, closed once (then NULL here, and
+                // libc does nothing with a NULL).
+                unsafe { taaj_window_close(*window) };
+                *window = core::ptr::null_mut();
+            }
+        }
+
+        pub fn format(&self, id: usize) -> Format {
+            let mut f = WindowFormat::default();
+            // Safety: a handle of ours (or NULL, which libc refuses).
+            unsafe { taaj_window_format(self.window(id), &mut f) };
+            if f.red_size == 0 && f.green_size == 0 && f.blue_size == 0 {
+                return Format::XRGB8888;
+            }
+            Format { red_size: f.red_size, red_shift: f.red_shift, green_size: f.green_size, green_shift: f.green_shift, blue_size: f.blue_size, blue_shift: f.blue_shift }
+        }
+
+        pub fn surface(&mut self, id: usize) -> Option<Surface<'_>> {
+            let window = self.window(id);
+            if window.is_null() {
+                return None;
+            }
+            let (mut width, mut height, mut stride) = (0u32, 0u32, 0usize);
+            // Safety: libc gives the pixels' address and their shape,
+            // valid until the next resize or close - neither of which
+            // happens while the surface (borrowing self) lives.
+            let pixels = unsafe { taaj_window_pixels(window, &mut width, &mut height, &mut stride) };
+            if pixels.is_null() || width == 0 || height == 0 || stride < width as usize {
+                return None;
+            }
+            let length = (height as usize - 1).checked_mul(stride)?.checked_add(width as usize)?;
+            // Safety: as above - `length` pixels from `pixels` are the window's.
+            let pixels = unsafe { core::slice::from_raw_parts_mut(pixels, length) };
+            Surface::new(pixels, width, height, stride)
+        }
+
+        pub fn damage(&mut self, id: usize, rect: Rect) {
+            // Safety: a handle of ours; libc clips.
+            unsafe { taaj_window_damage(self.window(id), rect.x, rect.y, rect.width, rect.height) };
+        }
+
+        pub fn resize(&mut self, id: usize, width: u32, height: u32) -> bool {
+            // Safety: a handle of ours.
+            unsafe { taaj_window_resize(self.window(id), width, height) == 0 }
+        }
+
+        pub fn set_title(&mut self, id: usize, title: &str) {
+            let title = c_string(title);
+            // Safety: a handle of ours, a string ended by 0.
+            unsafe { taaj_window_set_title(self.window(id), title.as_ptr().cast()) };
+        }
+
+        pub fn wait(&mut self, id: usize, timeout_ms: i32) -> Wait {
+            let window = self.window(id);
+            if window.is_null() {
+                return Wait::Gone;
+            }
+            // Safety: a handle of ours.
+            match unsafe { taaj_window_wait(window, timeout_ms) } {
+                1 => Wait::Ready,
+                0 => Wait::Timeout,
+                _ => Wait::Gone,
+            }
+        }
+
+        pub fn event(&mut self, id: usize) -> RawEvent {
+            let window = self.window(id);
+            if window.is_null() {
+                return RawEvent::Gone;
+            }
+            let mut event = WindowEvent { kind: 0, u: Payload { on: 0 } };
+            // Safety: a handle of ours; libc fills every byte of `u`.
+            if unsafe { taaj_window_event(window, &mut event) } != 0 {
+                return RawEvent::Gone;
+            }
+            // Safety: each arm reads the member `kind` says libc wrote.
+            unsafe {
+                match event.kind {
+                    1 => {
+                        let key = event.u.key;
+                        let length = (key.length as usize).min(KEY_MAX);
+                        RawEvent::Key(key.bytes[..length].to_vec())
+                    }
+                    2 => RawEvent::KeyCode { code: event.u.keycode.code, down: event.u.keycode.down != 0, modifiers: event.u.keycode.modifiers },
+                    3 => RawEvent::Pointer { x: event.u.pointer.x, y: event.u.pointer.y, buttons: event.u.pointer.buttons },
+                    4 => RawEvent::Wheel { x: event.u.wheel.x, y: event.u.wheel.y, clicks: event.u.wheel.clicks },
+                    5 => RawEvent::Focus(event.u.on != 0),
+                    6 => RawEvent::Close,
+                    7 => RawEvent::Resize { width: event.u.resize.width, height: event.u.resize.height },
+                    8 => RawEvent::Redraw,
+                    9 => RawEvent::Contrast(event.u.on != 0),
+                    10 => RawEvent::Light(event.u.on != 0),
+                    KIND_COPY => RawEvent::Copy,
+                    KIND_CUT => RawEvent::Cut,
+                    KIND_PASTE => {
+                        let length = (event.u.paste.length as usize).min(CLIPBOARD_MAX);
+                        let mut text = alloc::vec![0u8; length];
+                        // Safety: a handle of ours and `length` bytes to fill.
+                        let read = taaj_window_clipboard_read(window, text.as_mut_ptr().cast(), length);
+                        // Unreadable (libc says ENOENT or EIO): an empty
+                        // paste, as Rust's Window::pasted gives.
+                        text.truncate(usize::try_from(read).unwrap_or(0));
+                        RawEvent::Paste(text)
+                    }
+                    _ => RawEvent::Other,
+                }
+            }
+        }
+
+        /// What is selected, to the display, answering the last Copy or
+        /// Cut: the bytes it took (cut at a character's edge to
+        /// CLIPBOARD_MAX by libc), or None if it did not.
+        pub fn offer(&mut self, id: usize, text: &[u8]) -> Option<usize> {
+            let window = self.window(id);
+            if window.is_null() {
+                return None;
+            }
+            // Safety: a handle of ours, `text.len()` bytes; NULL kind is
+            // plain text. libc copies them before it returns.
+            let offered = unsafe { taaj_window_clipboard_offer(window, core::ptr::null(), text.as_ptr().cast(), text.len()) };
+            usize::try_from(offered).ok()
+        }
+
+        pub fn now_ms(&self) -> u64 {
+            let mut time = Timespec { seconds: 0, nanoseconds: 0 };
+            // Safety: a timespec to fill.
+            if unsafe { clock_gettime(CLOCK_MONOTONIC, &mut time) } != 0 {
+                return 0;
+            }
+            (time.seconds.max(0) as u64).saturating_mul(1000).saturating_add(time.nanoseconds.max(0) as u64 / 1_000_000)
+        }
+    }
+}
+
+#[cfg(not(target_os = "none"))]
+pub mod memory {
+    //! Windows in memory, for the host's tests: events queued by the
+    //! test, pixels read back, a clock the test moves.
+    use super::*;
+    use alloc::collections::VecDeque;
+    use alloc::string::String;
+    use alloc::vec;
+
+    pub struct Window {
+        pub title: String,
+        pub width: u32,
+        pub height: u32,
+        pub pixels: Vec<u32>,
+        pub events: VecDeque<RawEvent>,
+        pub damaged: usize,
+        pub open: bool,
+        /// The display has gone: every wait says so.
+        pub gone: bool,
+    }
+
+    #[derive(Default)]
+    pub struct Backend {
+        pub windows: Vec<Window>,
+        pub now: u64,
+        /// The display refuses windows (no "windows" in the manifest).
+        pub refuse: bool,
+        /// Waits that ran out, for the tests' sake.
+        pub timeouts: usize,
+        /// What each window offered the clipboard, in order.
+        pub offers: Vec<(usize, Vec<u8>)>,
+        /// The display takes no offer (it has gone).
+        pub refuse_offers: bool,
+    }
+
+    impl Backend {
+        pub fn new() -> Backend {
+            Backend::default()
+        }
+
+        pub fn open(&mut self, title: &str, width: u32, height: u32) -> Option<usize> {
+            if self.refuse {
+                return None;
+            }
+            self.windows.push(Window { title: String::from(title), width, height, pixels: vec![0; width as usize * height as usize], events: VecDeque::new(), damaged: 0, open: true, gone: false });
+            Some(self.windows.len() - 1)
+        }
+
+        pub fn close(&mut self, id: usize) {
+            if let Some(window) = self.windows.get_mut(id) {
+                window.open = false;
+            }
+        }
+
+        pub fn format(&self, _id: usize) -> Format {
+            Format::XRGB8888
+        }
+
+        pub fn surface(&mut self, id: usize) -> Option<Surface<'_>> {
+            let window = self.windows.get_mut(id).filter(|w| w.open)?;
+            Surface::new(&mut window.pixels, window.width, window.height, window.width as usize)
+        }
+
+        pub fn damage(&mut self, id: usize, _rect: Rect) {
+            if let Some(window) = self.windows.get_mut(id) {
+                window.damaged += 1;
+            }
+        }
+
+        pub fn resize(&mut self, id: usize, width: u32, height: u32) -> bool {
+            let Some(window) = self.windows.get_mut(id).filter(|w| w.open) else { return false };
+            window.width = width;
+            window.height = height;
+            window.pixels = vec![0; width as usize * height as usize];
+            true
+        }
+
+        pub fn set_title(&mut self, id: usize, title: &str) {
+            if let Some(window) = self.windows.get_mut(id) {
+                window.title = String::from(title);
+            }
+        }
+
+        /// Ready if an event is queued; else the clock moves on by the
+        /// time asked (none for "as long as it takes": the test is over).
+        pub fn wait(&mut self, id: usize, timeout_ms: i32) -> Wait {
+            let Some(window) = self.windows.get(id).filter(|w| w.open) else { return Wait::Gone };
+            if window.gone {
+                return Wait::Gone;
+            }
+            if !window.events.is_empty() {
+                return Wait::Ready;
+            }
+            if timeout_ms > 0 {
+                self.now += timeout_ms as u64;
+            }
+            self.timeouts += 1;
+            Wait::Timeout
+        }
+
+        pub fn event(&mut self, id: usize) -> RawEvent {
+            self.windows.get_mut(id).and_then(|w| w.events.pop_front()).unwrap_or(RawEvent::Gone)
+        }
+
+        pub fn now_ms(&self) -> u64 {
+            self.now
+        }
+
+        /// As libc: cut at a character's edge to CLIPBOARD_MAX.
+        pub fn offer(&mut self, id: usize, text: &[u8]) -> Option<usize> {
+            if self.refuse_offers || !self.windows.get(id).is_some_and(|w| w.open) {
+                return None;
+            }
+            let mut length = text.len().min(CLIPBOARD_MAX);
+            while length < text.len() && length > 0 && text[length] & 0xC0 == 0x80 {
+                length -= 1;
+            }
+            self.offers.push((id, text[..length].to_vec()));
+            Some(length)
+        }
+    }
+
+    /// gui::protocol::CLIPBOARD_MAX, as libc's TAAJ_WINDOW_CLIPBOARD_MAX.
+    pub const CLIPBOARD_MAX: usize = crate::protocol::CLIPBOARD_MAX as usize;
+}

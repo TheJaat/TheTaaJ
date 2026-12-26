@@ -1,0 +1,2195 @@
+//! libtaajui's core (K275, k275-capi-1): the toolkit's widgets kept in a
+//! tree of handles, laid out in boxes, drawn and given events - for the
+//! C interface (`c`, libc/include/taaj/ui.h says what each call does).
+//!
+//! Why a tree of handles and not `widgets::Form`: a C program builds its
+//! window from calls - make a box, add a button to it - and holds what
+//! it made as handles it can use after the thing is gone. So every
+//! object lives here, in `Objects`, behind a `Handle` with a generation:
+//! a handle of something destroyed is found out (`Error::Stale`), never
+//! followed. The widgets themselves are the toolkit's - `TextField`,
+//! `List`, `toolkit::Button`'s press logic, `text_line` - so a C
+//! program's window looks and behaves as a Rust program's does.
+//!
+//! The state is one `State` per process (one app), reached only through
+//! `with`, which takes a flag first: a second call while one is in
+//! progress (another thread) is `Error::Busy`, never a second `&mut`.
+//! Handlers (the C callbacks) are never called with the state held:
+//! what happened is gathered as `Call`s, the flag dropped, and then they
+//! run - so a handler may call anything (`c` runs them).
+//!
+//! Nothing here touches a machine: windows are opened, drawn and read
+//! through `backend` - libc's taaj/window.h on TheTaaJ, a window in
+//! memory on the host, where `cargo test --features c` drives the whole
+//! interface (`tests`).
+
+use alloc::string::String;
+use alloc::vec;
+use alloc::vec::Vec;
+use core::ffi::c_void;
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+
+use gfx::{Format, Image, Rect, Surface};
+
+use crate::glyphs::Glyphs;
+use crate::text::{Key, Keys};
+use crate::toolkit::{text_height, Button, Looks, Press, Theme};
+use crate::widgets::{inset, text_line, List, ListOutcome, TextField, FieldOutcome, CELL_WIDTH, SCROLL_BAR};
+
+pub mod backend;
+pub mod c;
+pub mod textview;
+
+#[cfg(test)]
+mod tests;
+
+use backend::{Backend, RawEvent, Wait};
+use textview::TextView;
+
+/// The C header's limits (TAAJ_UI_*_MAX): each bounds what a program
+/// can make the library hold, so no call takes unbounded memory.
+pub const TEXT_MAX: usize = 65536;
+pub const ITEMS_MAX: usize = 4096;
+pub const OBJECTS_MAX: usize = 4096;
+pub const TIMERS_MAX: usize = 64;
+pub const WINDOWS_MAX: usize = 8;
+/// A window's side (gui::protocol::SIZE_MAX).
+pub const SIDE_MAX: u32 = 2048;
+/// A picture's side given to a canvas.
+pub const IMAGE_SIDE_MAX: u32 = 8192;
+/// The interface's version, (major, minor): TAAJ_UI_VERSION_*.
+pub const VERSION: (u16, u16) = (1, 1);
+/// How long the loop waits on one window at a time when more than one
+/// is open: libc's taaj_window_wait takes one window, so the others are
+/// looked at this often.
+pub const MANY_WINDOWS_SLICE_MS: i32 = 20;
+/// The most window messages taken in one turn of the loop, so that a
+/// flood of pointer reports cannot hold off timers and drawing.
+const EVENTS_PER_TURN: usize = 64;
+
+/// The C header's TAAJ_UI_E* codes.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Error {
+    Invalid = -1,
+    Stale = -2,
+    Kind = -3,
+    Busy = -4,
+    NoWindow = -5,
+    Range = -6,
+    /// Nothing to answer (k275-capi-2): no copy asked, no paste waiting.
+    Nothing = -7,
+}
+
+impl Error {
+    pub fn code(self) -> i32 {
+        self as i32
+    }
+}
+
+/// TAAJ_UI_SIGNAL_*.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Signal {
+    Clicked = 1,
+    Toggled = 2,
+    Changed = 3,
+    Activate = 4,
+    Selected = 5,
+    Draw = 6,
+    Pointer = 7,
+    Key = 8,
+    Close = 9,
+    Destroy = 10,
+    /// The clipboard (k275-capi-2): Ctrl+Shift+C, X or V, sent to the
+    /// window when the focused widget has no text of its own to answer
+    /// with (an entry and a text view answer themselves).
+    Copy = 11,
+    Cut = 12,
+    Paste = 13,
+}
+
+impl Signal {
+    pub fn from_code(code: i32) -> Option<Signal> {
+        Some(match code {
+            1 => Signal::Clicked,
+            2 => Signal::Toggled,
+            3 => Signal::Changed,
+            4 => Signal::Activate,
+            5 => Signal::Selected,
+            6 => Signal::Draw,
+            7 => Signal::Pointer,
+            8 => Signal::Key,
+            9 => Signal::Close,
+            10 => Signal::Destroy,
+            11 => Signal::Copy,
+            12 => Signal::Cut,
+            13 => Signal::Paste,
+            _ => return None,
+        })
+    }
+}
+
+/// TAAJ_UI_KEY_* and TAAJ_UI_MOD_*.
+pub mod keys {
+    pub const ENTER: u32 = 0x110001;
+    pub const BACKSPACE: u32 = 0x110002;
+    pub const DELETE: u32 = 0x110003;
+    pub const TAB: u32 = 0x110004;
+    pub const UP: u32 = 0x110005;
+    pub const DOWN: u32 = 0x110006;
+    pub const LEFT: u32 = 0x110007;
+    pub const RIGHT: u32 = 0x110008;
+    pub const HOME: u32 = 0x110009;
+    pub const END: u32 = 0x11000A;
+    pub const PAGE_UP: u32 = 0x11000B;
+    pub const PAGE_DOWN: u32 = 0x11000C;
+    pub const ESCAPE: u32 = 0x11000D;
+    pub const SHIFT: u32 = 1;
+    pub const CONTROL: u32 = 2;
+}
+
+/// The left button's bit in a pointer report.
+const LEFT_BUTTON: u8 = 1;
+/// The Escape key's code (Linux's, as the display sends every key).
+const ESCAPE_CODE: u16 = 1;
+
+/// struct taaj_ui_event, as C lays it out (tests check the offsets the
+/// header's _Static_asserts in notes.c check).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CEvent {
+    pub signal: i32,
+    pub index: i32,
+    pub x: i32,
+    pub y: i32,
+    pub buttons: u32,
+    pub clicks: i32,
+    pub key: u32,
+    pub modifiers: u32,
+    pub checked: i32,
+    pub width: u32,
+    pub height: u32,
+    pub canvas: *mut c_void,
+}
+
+impl CEvent {
+    pub fn new(signal: Signal) -> CEvent {
+        CEvent { signal: signal as i32, index: -1, x: 0, y: 0, buttons: 0, clicks: 0, key: 0, modifiers: 0, checked: 0, width: 0, height: 0, canvas: core::ptr::null_mut() }
+    }
+}
+
+/// A C handler: taaj_ui_callback. Option of a fn pointer is the C NULL
+/// pointer's (Rust guarantees it), so a NULL callback reads as None.
+pub type Callback = extern "C" fn(*mut c_void, *const CEvent, *mut c_void);
+/// taaj_ui_timer_callback.
+pub type TimerCallback = extern "C" fn(*mut c_void) -> i32;
+
+// ---- handles ------------------------------------------------------------------
+
+/// A slot's place and generation: (generation << 32) | (place + 1), so
+/// never 0 (C's NULL). Handed to C as a pointer-sized value that is not
+/// an address.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, PartialOrd, Ord)]
+pub struct Handle(pub u64);
+
+impl Handle {
+    fn new(place: usize, generation: u32) -> Handle {
+        Handle((u64::from(generation) << 32) | (place as u64 + 1))
+    }
+
+    fn place(self) -> Option<usize> {
+        (self.0 as u32 as usize).checked_sub(1)
+    }
+
+    fn generation(self) -> u32 {
+        (self.0 >> 32) as u32
+    }
+}
+
+/// Every generation ever given, over every app this process makes: a
+/// handle from an app destroyed never matches an object of the next.
+static GENERATIONS: AtomicU32 = AtomicU32::new(1);
+
+fn next_generation() -> u32 {
+    // 0 is skipped so that a handle is never all of its high half 0 by
+    // chance of the count wrapping (4 billion objects later).
+    loop {
+        let generation = GENERATIONS.fetch_add(1, Ordering::Relaxed);
+        if generation != 0 {
+            return generation;
+        }
+    }
+}
+
+struct Slot {
+    generation: u32,
+    object: Option<Object>,
+}
+
+/// Every widget and canvas, by handle.
+#[derive(Default)]
+pub struct Objects {
+    slots: Vec<Slot>,
+    free: Vec<usize>,
+    live: usize,
+}
+
+impl Objects {
+    fn insert(&mut self, object: Object) -> Result<Handle, Error> {
+        if self.live >= OBJECTS_MAX {
+            return Err(Error::Range);
+        }
+        let generation = next_generation();
+        let place = match self.free.pop() {
+            Some(place) => place,
+            None => {
+                self.slots.push(Slot { generation: 0, object: None });
+                self.slots.len() - 1
+            }
+        };
+        let slot = self.slots.get_mut(place).ok_or(Error::Range)?;
+        slot.generation = generation;
+        slot.object = Some(object);
+        self.live += 1;
+        Ok(Handle::new(place, generation))
+    }
+
+    fn slot(&self, handle: Handle) -> Result<&Slot, Error> {
+        let slot = handle.place().and_then(|place| self.slots.get(place)).ok_or(Error::Stale)?;
+        if slot.generation != handle.generation() || slot.object.is_none() {
+            return Err(Error::Stale);
+        }
+        Ok(slot)
+    }
+
+    pub fn get(&self, handle: Handle) -> Result<&Object, Error> {
+        self.slot(handle)?.object.as_ref().ok_or(Error::Stale)
+    }
+
+    pub fn get_mut(&mut self, handle: Handle) -> Result<&mut Object, Error> {
+        self.slot(handle)?;
+        let place = handle.place().ok_or(Error::Stale)?;
+        self.slots.get_mut(place).and_then(|slot| slot.object.as_mut()).ok_or(Error::Stale)
+    }
+
+    fn remove(&mut self, handle: Handle) -> Option<Object> {
+        self.slot(handle).ok()?;
+        let place = handle.place()?;
+        let object = self.slots.get_mut(place)?.object.take()?;
+        self.free.push(place);
+        self.live -= 1;
+        Some(object)
+    }
+
+    pub fn live(&self) -> usize {
+        self.live
+    }
+
+    fn handles(&self) -> Vec<Handle> {
+        self.slots.iter().enumerate().filter(|(_, slot)| slot.object.is_some()).map(|(place, slot)| Handle::new(place, slot.generation)).collect()
+    }
+}
+
+// ---- objects ------------------------------------------------------------------
+
+/// A handler connected to an object.
+#[derive(Clone, Copy)]
+struct Handler {
+    id: i32,
+    signal: Signal,
+    callback: Callback,
+    data: *mut c_void,
+}
+
+/// One object: a widget (windows are widgets) or a canvas.
+pub struct Object {
+    pub kind: Kind,
+    /// The container it is in.
+    parent: Option<Handle>,
+    /// Where it is, in its space: its window's, or the scroll area's
+    /// it is inside (each scroll area's content has its own (0, 0)).
+    pub rect: Rect,
+    /// taaj_ui_widget_set_size_request.
+    request: (u32, u32),
+    handlers: Vec<Handler>,
+}
+
+pub enum Kind {
+    // Boxed: a window's data (its theme, keys, glyphs) is far bigger than
+    // any widget's.
+    Window(alloc::boxed::Box<WindowData>),
+    Box(BoxData),
+    Scroll(ScrollData),
+    Label(String),
+    Button(ButtonData),
+    Entry(TextField),
+    Check(CheckData),
+    List(List),
+    Text(TextView),
+    Drawing(DrawingData),
+    Canvas(CanvasData),
+}
+
+impl Kind {
+    /// The signals a kind sends: connecting another is `Error::Kind`.
+    fn sends(&self, signal: Signal) -> bool {
+        use Signal::*;
+        match signal {
+            Destroy => !matches!(self, Kind::Canvas(_)),
+            Clicked => matches!(self, Kind::Button(_)),
+            Toggled => matches!(self, Kind::Check(_)),
+            Changed => matches!(self, Kind::Entry(_) | Kind::Text(_)),
+            Activate => matches!(self, Kind::Entry(_) | Kind::List(_)),
+            Selected => matches!(self, Kind::List(_)),
+            Draw | Pointer => matches!(self, Kind::Drawing(_)),
+            Key => matches!(self, Kind::Drawing(_) | Kind::Window(_)),
+            Close | Copy | Cut | Paste => matches!(self, Kind::Window(_)),
+        }
+    }
+
+    /// Takes the keyboard's focus.
+    fn focusable(&self) -> bool {
+        match self {
+            Kind::Button(_) | Kind::Entry(_) | Kind::Check(_) | Kind::List(_) | Kind::Text(_) => true,
+            Kind::Drawing(drawing) => drawing.focusable,
+            _ => false,
+        }
+    }
+}
+
+pub struct WindowData {
+    /// The backend's window.
+    pub id: usize,
+    pub title: String,
+    pub child: Option<Handle>,
+    pub focus: Option<Handle>,
+    /// The widget a press went to: it gets the pointer until the
+    /// buttons are let go (a button pressed and let go elsewhere is no
+    /// click; a list's scroll bar dragged).
+    grab: Option<Handle>,
+    buttons: u8,
+    shift: bool,
+    keys: Keys,
+    pub width: u32,
+    pub height: u32,
+    pub format: Format,
+    pub theme: Theme,
+    looks: Looks,
+    glyphs: Option<Glyphs>,
+    /// The window has the keyboard (drawn as focused).
+    active: bool,
+    /// Something changed: lay out and draw again.
+    pub dirty: bool,
+    /// The display asked for a copy and the window's COPY or CUT
+    /// handlers are being called: taaj_ui_clipboard_offer_text may
+    /// answer, once (k275-capi-2). Cleared by the first answer and after
+    /// the handlers (`Call::Over`) - so an answer outside them, or a
+    /// second one, is `Error::Nothing`, never an offer the display would
+    /// refuse ("offered a copy nobody asked for").
+    copy_asked: bool,
+    /// A paste the window's PASTE handlers are being called with, to be
+    /// read by taaj_ui_clipboard_paste_text; gone after them.
+    paste: Option<String>,
+}
+
+pub struct BoxData {
+    pub vertical: bool,
+    pub spacing: u32,
+    pub margin: u32,
+    /// Each child and whether it takes a share of the room left.
+    pub children: Vec<(Handle, bool)>,
+}
+
+pub struct ScrollData {
+    pub child: Option<Handle>,
+    /// How far down the content is scrolled, in pixels.
+    pub offset: u32,
+    /// The content's height, as last laid out.
+    content: u32,
+    /// The thumb held by the pointer: where in it.
+    dragging: Option<i32>,
+}
+
+pub struct ButtonData {
+    pub label: String,
+    /// The toolkit's press logic (its label unused: this one's is
+    /// owned and may be any text, `label`).
+    press: Button,
+}
+
+pub struct CheckData {
+    pub label: String,
+    pub checked: bool,
+    /// The left button went down on it and is still down.
+    held: bool,
+}
+
+pub struct DrawingData {
+    pub min: (u32, u32),
+    pub focusable: bool,
+    /// What the program drew, its size's pixels (rect's size).
+    pixels: Vec<u32>,
+    size: (u32, u32),
+    /// To be drawn again (queue_draw, a new size, a new theme).
+    pub wanted: bool,
+}
+
+pub struct CanvasData {
+    /// The drawing area it draws on.
+    drawing: Handle,
+    /// The colour, as a pixel of the window's format.
+    colour: u32,
+}
+
+impl Object {
+    fn new(kind: Kind) -> Object {
+        Object { kind, parent: None, rect: Rect::default(), request: (0, 0), handlers: Vec::new() }
+    }
+}
+
+// ---- calls to C -------------------------------------------------------------------
+
+/// A handler to call, once the state is let go.
+pub enum Call {
+    Signal { callback: Callback, widget: Handle, event: CEvent, data: *mut c_void },
+    /// The window's clipboard handlers have all run: its copy ask and
+    /// its paste are over (k275-capi-2).
+    Over { window: Handle },
+}
+
+struct Timer {
+    id: i32,
+    interval: u64,
+    due: u64,
+    callback: TimerCallback,
+    data: *mut c_void,
+    /// Being run now: a remove from its own callback is seen after.
+    running: bool,
+    removed: bool,
+}
+
+/// Everything one app has.
+pub struct State {
+    /// The app's handle: a number given once per process.
+    pub app: u64,
+    pub backend: Backend,
+    pub objects: Objects,
+    pub windows: Vec<Handle>,
+    timers: Vec<Timer>,
+    next_id: i32,
+    pub calls: Vec<Call>,
+    /// taaj_ui_app_quit was asked.
+    pub quit: bool,
+    /// The loop is running (taaj_ui_app_run or _iterate): it is not
+    /// entered again, and the app is not destroyed under it.
+    pub running: bool,
+}
+
+/// The one app's state, and the flag that guards it.
+struct Global {
+    taken: AtomicBool,
+    state: core::cell::UnsafeCell<Option<State>>,
+}
+
+// Safety: `state` is reached only by `with`, which holds `taken` (an
+// atomic swap) for exactly as long as the &mut it gives out lives.
+unsafe impl Sync for Global {}
+
+static GLOBAL: Global = Global { taken: AtomicBool::new(false), state: core::cell::UnsafeCell::new(None) };
+/// The app numbers given, so a handle of an app destroyed is never the
+/// next one's.
+static APPS: AtomicU64 = AtomicU64::new(1);
+
+/// Lets go of the flag when dropped - on the host a test's assertion
+/// unwinding through `with` must not leave the state taken for the next.
+struct Taken;
+
+impl Drop for Taken {
+    fn drop(&mut self) {
+        GLOBAL.taken.store(false, Ordering::Release);
+    }
+}
+
+/// `f` with the state, the app there or not; Busy if the state is
+/// already taken.
+pub fn with_global<R>(f: impl FnOnce(&mut Option<State>) -> R) -> Result<R, Error> {
+    if GLOBAL.taken.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() {
+        return Err(Error::Busy);
+    }
+    let _taken = Taken;
+    // Safety: `taken` is ours until `_taken` drops, after `f`.
+    let state = unsafe { &mut *GLOBAL.state.get() };
+    Ok(f(state))
+}
+
+/// `f` with the app's state; Stale if there is no app.
+pub fn with<R>(f: impl FnOnce(&mut State) -> Result<R, Error>) -> Result<R, Error> {
+    with_global(|state| match state {
+        Some(state) => f(state),
+        None => Err(Error::Stale),
+    })?
+}
+
+/// `f` with the app's state, if `app` is its handle.
+pub fn with_app<R>(app: u64, f: impl FnOnce(&mut State) -> Result<R, Error>) -> Result<R, Error> {
+    with(|state| if state.app == app && app != 0 { f(state) } else { Err(Error::Stale) })
+}
+
+/// Makes the app. Busy if there is one.
+pub fn app_new(backend: Backend) -> Result<u64, Error> {
+    with_global(|state| {
+        if state.is_some() {
+            return Err(Error::Busy);
+        }
+        let app = APPS.fetch_add(1, Ordering::Relaxed);
+        *state = Some(State { app, backend, objects: Objects::default(), windows: Vec::new(), timers: Vec::new(), next_id: 1, calls: Vec::new(), quit: false, running: false });
+        Ok(app)
+    })?
+}
+
+/// Destroys the app and everything in it: the DESTROY handlers to call.
+pub fn app_destroy(app: u64) -> Result<Vec<Call>, Error> {
+    with_global(|global| {
+        let state = global.as_mut().ok_or(Error::Stale)?;
+        if state.app != app || app == 0 {
+            return Err(Error::Stale);
+        }
+        if state.running {
+            return Err(Error::Busy);
+        }
+        // Each top object (a window, or a widget in nothing) with what
+        // is inside it, so every DESTROY handler is called once.
+        for handle in state.objects.handles() {
+            if state.objects.get(handle).is_ok_and(|object| object.parent.is_none()) {
+                state.destroy(handle);
+            }
+        }
+        let calls = core::mem::take(&mut state.calls);
+        *global = None;
+        Ok(calls)
+    })?
+}
+
+// ---- the state's work ---------------------------------------------------------------
+
+impl State {
+    fn fresh_id(&mut self) -> i32 {
+        let id = self.next_id;
+        // Ids are positive: a negative return is an error.
+        self.next_id = if self.next_id == i32::MAX { 1 } else { self.next_id + 1 };
+        id
+    }
+
+    pub fn make(&mut self, kind: Kind) -> Result<Handle, Error> {
+        self.objects.insert(Object::new(kind))
+    }
+
+    pub fn object(&self, handle: Handle) -> Result<&Object, Error> {
+        self.objects.get(handle)
+    }
+
+    pub fn object_mut(&mut self, handle: Handle) -> Result<&mut Object, Error> {
+        self.objects.get_mut(handle)
+    }
+
+    /// The window `handle` is in (itself, for a window), if any.
+    pub fn window_of(&self, handle: Handle) -> Option<Handle> {
+        let mut at = handle;
+        // Bounded by the objects there are: a tree has no cycles (`adopt`
+        // refuses one), but a walk never trusts that.
+        for _ in 0..=OBJECTS_MAX {
+            let object = self.objects.get(at).ok()?;
+            if matches!(object.kind, Kind::Window(_)) {
+                return Some(at);
+            }
+            at = object.parent?;
+        }
+        None
+    }
+
+    /// The window marked to be drawn again.
+    pub fn touch(&mut self, handle: Handle) {
+        if let Some(window) = self.window_of(handle) {
+            if let Ok(Object { kind: Kind::Window(data), .. }) = self.objects.get_mut(window) {
+                data.dirty = true;
+            }
+        }
+    }
+
+    pub fn window_mut(&mut self, handle: Handle) -> Result<&mut WindowData, Error> {
+        match &mut self.objects.get_mut(handle)?.kind {
+            Kind::Window(data) => Ok(data),
+            _ => Err(Error::Kind),
+        }
+    }
+
+    /// Opens a window.
+    pub fn window_new(&mut self, title: &str, width: u32, height: u32) -> Result<Handle, Error> {
+        if width == 0 || height == 0 || width > SIDE_MAX || height > SIDE_MAX {
+            return Err(Error::Invalid);
+        }
+        if self.windows.len() >= WINDOWS_MAX || self.objects.live() >= OBJECTS_MAX {
+            return Err(Error::Range);
+        }
+        let id = self.backend.open(title, width, height).ok_or(Error::NoWindow)?;
+        let format = self.backend.format(id);
+        let looks = Looks::default();
+        let data = WindowData {
+            id,
+            title: String::from(title),
+            child: None,
+            focus: None,
+            grab: None,
+            buttons: 0,
+            shift: false,
+            keys: Keys::new(),
+            width,
+            height,
+            format,
+            theme: Theme::of(format, looks),
+            looks,
+            glyphs: None,
+            active: true,
+            dirty: true,
+            copy_asked: false,
+            paste: None,
+        };
+        match self.make(Kind::Window(alloc::boxed::Box::new(data))) {
+            Ok(handle) => {
+                self.windows.push(handle);
+                Ok(handle)
+            }
+            Err(error) => {
+                self.backend.close(id);
+                Err(error)
+            }
+        }
+    }
+
+    /// `child` put into `container` (its owner from now): Busy if it is
+    /// in one already; Invalid for a window, itself, or a container it
+    /// holds (a cycle).
+    fn adopt(&mut self, container: Handle, child: Handle) -> Result<(), Error> {
+        let object = self.objects.get(child)?;
+        if matches!(object.kind, Kind::Window(_) | Kind::Canvas(_)) {
+            return Err(Error::Kind);
+        }
+        if object.parent.is_some() {
+            return Err(Error::Busy);
+        }
+        // `child` has no parent, so it holds `container` only if
+        // `container`'s parents lead to it.
+        let mut at = Some(container);
+        for _ in 0..=OBJECTS_MAX {
+            let Some(handle) = at else { break };
+            if handle == child {
+                return Err(Error::Invalid);
+            }
+            at = self.objects.get(handle)?.parent;
+        }
+        self.objects.get_mut(child)?.parent = Some(container);
+        Ok(())
+    }
+
+    pub fn box_add(&mut self, container: Handle, child: Handle, expand: bool) -> Result<(), Error> {
+        let Kind::Box(data) = &self.objects.get(container)?.kind else { return Err(Error::Kind) };
+        if data.children.len() >= OBJECTS_MAX {
+            return Err(Error::Range);
+        }
+        self.adopt(container, child)?;
+        if let Kind::Box(data) = &mut self.objects.get_mut(container)?.kind {
+            data.children.push((child, expand));
+        }
+        self.after_adding(container, child);
+        Ok(())
+    }
+
+    /// The one child of a window or a scroll area: one already there is
+    /// destroyed (it was the container's).
+    pub fn set_child(&mut self, container: Handle, child: Handle) -> Result<(), Error> {
+        let old = match &self.objects.get(container)?.kind {
+            Kind::Window(data) => data.child,
+            Kind::Scroll(data) => data.child,
+            _ => return Err(Error::Kind),
+        };
+        if old == Some(child) {
+            return Ok(());
+        }
+        self.adopt(container, child)?;
+        if let Some(old) = old {
+            self.destroy(old);
+        }
+        match &mut self.objects.get_mut(container)?.kind {
+            Kind::Window(data) => data.child = Some(child),
+            Kind::Scroll(data) => {
+                data.child = Some(child);
+                data.offset = 0;
+            }
+            _ => {}
+        }
+        self.after_adding(container, child);
+        Ok(())
+    }
+
+    /// A widget added to a window: drawn, and given the focus if the
+    /// window has none and it takes it.
+    fn after_adding(&mut self, container: Handle, child: Handle) {
+        self.touch(container);
+        let Some(window) = self.window_of(container) else { return };
+        let has_focus = match &self.objects.get(window).map(|o| &o.kind) {
+            Ok(Kind::Window(data)) => data.focus.is_some_and(|focus| self.objects.get(focus).is_ok()),
+            _ => true,
+        };
+        if !has_focus {
+            if let Some(first) = self.focusable_in(child).first().copied() {
+                if let Ok(data) = self.window_mut(window) {
+                    data.focus = Some(first);
+                }
+            }
+        }
+    }
+
+    /// Destroys `handle` and everything in it, taking it out of its
+    /// container; the DESTROY handlers go to `calls`.
+    pub fn destroy(&mut self, handle: Handle) {
+        let Ok(object) = self.objects.get(handle) else { return };
+        // Out of its container first.
+        if let Some(parent) = object.parent {
+            if let Ok(container) = self.objects.get_mut(parent) {
+                match &mut container.kind {
+                    Kind::Box(data) => data.children.retain(|&(child, _)| child != handle),
+                    Kind::Scroll(data) if data.child == Some(handle) => data.child = None,
+                    Kind::Window(data) if data.child == Some(handle) => data.child = None,
+                    _ => {}
+                }
+            }
+            self.touch(parent);
+        }
+        // Then it and everything inside, the innermost first (each
+        // DESTROY handler sees its own; the order is the tree's).
+        let mut order = Vec::new();
+        self.subtree(handle, &mut order);
+        for &gone in order.iter().rev() {
+            let Some(object) = self.objects.remove(gone) else { continue };
+            match &object.kind {
+                Kind::Window(data) => {
+                    self.backend.close(data.id);
+                    self.windows.retain(|&window| window != gone);
+                }
+                // A canvas of a drawing area destroyed in its own DRAW
+                // handler is stale at once.
+                Kind::Drawing(_) => {
+                    for canvas in self.objects.handles() {
+                        if matches!(self.objects.get(canvas).map(|o| &o.kind), Ok(Kind::Canvas(CanvasData { drawing, .. })) if *drawing == gone) {
+                            self.objects.remove(canvas);
+                        }
+                    }
+                }
+                _ => {}
+            }
+            for handler in object.handlers.iter().filter(|handler| handler.signal == Signal::Destroy) {
+                self.calls.push(Call::Signal { callback: handler.callback, widget: gone, event: CEvent::new(Signal::Destroy), data: handler.data });
+            }
+        }
+    }
+
+    /// `handle` and what it holds, each before what it holds.
+    fn subtree(&self, handle: Handle, out: &mut Vec<Handle>) {
+        let mut stack = vec![handle];
+        while let Some(at) = stack.pop() {
+            let Ok(object) = self.objects.get(at) else { continue };
+            out.push(at);
+            if out.len() > OBJECTS_MAX {
+                return;
+            }
+            match &object.kind {
+                Kind::Window(data) => stack.extend(data.child),
+                Kind::Scroll(data) => stack.extend(data.child),
+                Kind::Box(data) => stack.extend(data.children.iter().rev().map(|&(child, _)| child)),
+                _ => {}
+            }
+        }
+    }
+
+    /// The widgets under `handle` that take the focus, in the order
+    /// Tab visits them (the tree's).
+    fn focusable_in(&self, handle: Handle) -> Vec<Handle> {
+        let mut all = Vec::new();
+        self.subtree(handle, &mut all);
+        all.retain(|&h| self.objects.get(h).is_ok_and(|object| object.kind.focusable()));
+        all
+    }
+
+    pub fn connect(&mut self, handle: Handle, signal: Signal, callback: Callback, data: *mut c_void) -> Result<i32, Error> {
+        let object = self.objects.get(handle)?;
+        if !object.kind.sends(signal) {
+            return Err(Error::Kind);
+        }
+        if object.handlers.len() >= TIMERS_MAX {
+            return Err(Error::Range);
+        }
+        let id = self.fresh_id();
+        self.objects.get_mut(handle)?.handlers.push(Handler { id, signal, callback, data });
+        Ok(id)
+    }
+
+    pub fn disconnect(&mut self, handle: Handle, id: i32) -> Result<(), Error> {
+        let object = self.objects.get_mut(handle)?;
+        let before = object.handlers.len();
+        object.handlers.retain(|handler| handler.id != id);
+        if object.handlers.len() == before {
+            return Err(Error::Invalid);
+        }
+        Ok(())
+    }
+
+    /// `event` to every handler of its signal on `handle`, in the order
+    /// they were connected.
+    fn emit(&mut self, handle: Handle, event: CEvent) {
+        let Ok(object) = self.objects.get(handle) else { return };
+        for handler in &object.handlers {
+            if handler.signal as i32 == event.signal {
+                self.calls.push(Call::Signal { callback: handler.callback, widget: handle, event, data: handler.data });
+            }
+        }
+    }
+
+    pub fn grab_focus(&mut self, handle: Handle) -> Result<(), Error> {
+        if !self.objects.get(handle)?.kind.focusable() {
+            return Err(Error::Kind);
+        }
+        // A widget in no window yet takes it when it gets one? No - the
+        // window gives the focus to its first; asking before is refused.
+        let window = self.window_of(handle).ok_or(Error::Invalid)?;
+        let data = self.window_mut(window)?;
+        data.focus = Some(handle);
+        data.dirty = true;
+        Ok(())
+    }
+
+    pub fn has_focus(&self, handle: Handle) -> Result<bool, Error> {
+        self.objects.get(handle)?;
+        let Some(window) = self.window_of(handle) else { return Ok(false) };
+        match &self.objects.get(window)?.kind {
+            Kind::Window(data) => Ok(data.focus == Some(handle)),
+            _ => Ok(false),
+        }
+    }
+
+    // ---- timers --------------------------------------------------------------
+
+    pub fn timer_add(&mut self, interval_ms: u32, callback: TimerCallback, data: *mut c_void) -> Result<i32, Error> {
+        if interval_ms == 0 {
+            return Err(Error::Invalid);
+        }
+        if self.timers.iter().filter(|timer| !timer.removed).count() >= TIMERS_MAX {
+            return Err(Error::Range);
+        }
+        let id = self.fresh_id();
+        let interval = u64::from(interval_ms);
+        let due = self.backend.now_ms().saturating_add(interval);
+        self.timers.push(Timer { id, interval, due, callback, data, running: false, removed: false });
+        Ok(id)
+    }
+
+    pub fn timer_remove(&mut self, id: i32) -> Result<(), Error> {
+        let timer = self.timers.iter_mut().find(|timer| timer.id == id && !timer.removed).ok_or(Error::Invalid)?;
+        if timer.running {
+            timer.removed = true;
+        } else {
+            self.timers.retain(|timer| timer.id != id);
+        }
+        Ok(())
+    }
+
+    /// The timers due now, marked running: their callbacks and data.
+    pub fn timers_due(&mut self) -> Vec<(i32, TimerCallback, *mut c_void)> {
+        let now = self.backend.now_ms();
+        let mut due = Vec::new();
+        for timer in self.timers.iter_mut().filter(|timer| !timer.removed && timer.due <= now) {
+            timer.running = true;
+            due.push((timer.id, timer.callback, timer.data));
+        }
+        due
+    }
+
+    /// A timer's callback said `again`: run it an interval from now, or
+    /// forget it (as when it was removed while it ran).
+    pub fn timer_ran(&mut self, id: i32, again: bool) {
+        let now = self.backend.now_ms();
+        if let Some(timer) = self.timers.iter_mut().find(|timer| timer.id == id) {
+            timer.running = false;
+            if again && !timer.removed {
+                timer.due = now.saturating_add(timer.interval);
+                return;
+            }
+        }
+        self.timers.retain(|timer| timer.id != id);
+    }
+
+    /// Milliseconds until the next timer is due (0 if one is), or None.
+    pub fn next_timer(&self) -> Option<u64> {
+        let now = self.backend.now_ms();
+        self.timers.iter().filter(|timer| !timer.removed).map(|timer| timer.due.saturating_sub(now)).min()
+    }
+
+    // ---- sizes and places ------------------------------------------------------
+
+    /// How big a widget wants to be: its own size, at least its request.
+    pub fn natural(&self, handle: Handle) -> (u32, u32) {
+        self.natural_depth(handle, 0)
+    }
+
+    fn natural_depth(&self, handle: Handle, depth: usize) -> (u32, u32) {
+        let Ok(object) = self.objects.get(handle) else { return (0, 0) };
+        if depth > OBJECTS_MAX {
+            return (0, 0);
+        }
+        let line = text_height();
+        let own = match &object.kind {
+            Kind::Label(text) => (cells(text) * CELL_WIDTH + 8, line + 8),
+            Kind::Button(data) => (cells(&data.label) * CELL_WIDTH + 24, line + 16),
+            Kind::Entry(field) => ((field.max.clamp(4, 16) as u32) * CELL_WIDTH + 8, line + 12),
+            Kind::Check(data) => (CHECK_BOX + 8 + cells(&data.label) * CELL_WIDTH + 4, line + 8),
+            Kind::List(list) => (12 * CELL_WIDTH, list.row_height * 4),
+            Kind::Text(_) => (20 * CELL_WIDTH + 8, textview::ROW_HEIGHT * 5 + 8),
+            Kind::Drawing(data) => data.min,
+            Kind::Scroll(_) => (64, 64),
+            Kind::Box(data) => {
+                let mut along = 0u32;
+                let mut across = 0u32;
+                for (n, &(child, _)) in data.children.iter().enumerate() {
+                    let (w, h) = self.natural_depth(child, depth + 1);
+                    let (a, c) = if data.vertical { (h, w) } else { (w, h) };
+                    along = along.saturating_add(a).saturating_add(if n > 0 { data.spacing } else { 0 });
+                    across = across.max(c);
+                }
+                let margin = data.margin.saturating_mul(2);
+                if data.vertical {
+                    (across.saturating_add(margin), along.saturating_add(margin))
+                } else {
+                    (along.saturating_add(margin), across.saturating_add(margin))
+                }
+            }
+            Kind::Window(data) => (data.width, data.height),
+            Kind::Canvas(_) => (0, 0),
+        };
+        (own.0.max(object.request.0), own.1.max(object.request.1))
+    }
+
+    /// Places `handle` at `rect` (in its space) and everything in it.
+    pub fn layout(&mut self, handle: Handle, rect: Rect) {
+        self.layout_depth(handle, rect, 0);
+    }
+
+    fn layout_depth(&mut self, handle: Handle, rect: Rect, depth: usize) {
+        if depth > OBJECTS_MAX {
+            return;
+        }
+        // What the children get, worked out first (it reads the tree).
+        let mut children: Vec<(Handle, Rect)> = Vec::new();
+        let mut scroll_content = None;
+        match self.objects.get(handle).map(|o| &o.kind) {
+            Ok(Kind::Box(data)) => {
+                let area = inset_safe(rect, data.margin);
+                let sizes: Vec<u32> = data.children.iter().map(|&(child, _)| {
+                    let (w, h) = self.natural(child);
+                    if data.vertical { h } else { w }
+                }).collect();
+                let expanders = data.children.iter().filter(|(_, expand)| *expand).count() as u32;
+                let room = if data.vertical { area.height } else { area.width };
+                let gaps = data.spacing.saturating_mul(data.children.len().saturating_sub(1) as u32);
+                let wanted = sizes.iter().fold(0u32, |sum, &size| sum.saturating_add(size)).saturating_add(gaps);
+                let mut spare = room.saturating_sub(wanted);
+                let mut at = if data.vertical { area.y } else { area.x };
+                let mut shares_left = expanders;
+                for (&(child, expand), &size) in data.children.iter().zip(&sizes) {
+                    let mut size = size;
+                    if expand && shares_left > 0 {
+                        // The spare room shared out, the remainder to the last.
+                        let share = if shares_left == 1 { spare } else { spare / shares_left.max(1) };
+                        size = size.saturating_add(share);
+                        spare -= share;
+                        shares_left -= 1;
+                    }
+                    // Never past the box: what does not fit is cut.
+                    let end = if data.vertical { area.y.saturating_add(area.height as i32) } else { area.x.saturating_add(area.width as i32) };
+                    let size = size.min(end.saturating_sub(at).max(0) as u32);
+                    let child_rect = if data.vertical { Rect::new(area.x, at, area.width, size) } else { Rect::new(at, area.y, size, area.height) };
+                    children.push((child, child_rect));
+                    at = at.saturating_add(size as i32).saturating_add(data.spacing as i32);
+                }
+            }
+            Ok(Kind::Window(data)) => {
+                if let Some(child) = data.child {
+                    children.push((child, Rect::new(0, 0, data.width, data.height)));
+                }
+            }
+            Ok(Kind::Scroll(data)) => {
+                if let Some(child) = data.child {
+                    let (_, h) = self.natural(child);
+                    // The content is as wide as the area less its bar
+                    // when it is taller than the area, and at least as
+                    // tall as the area. Its own space: (0, 0) the area's
+                    // top-left, scrolled up by the offset.
+                    let width = if h > rect.height { rect.width.saturating_sub(SCROLL_BAR) } else { rect.width };
+                    let height = h.max(rect.height);
+                    let offset = data.offset.min(height - rect.height.min(height));
+                    scroll_content = Some((height, offset));
+                    children.push((child, Rect::new(0, -(offset as i32), width, height)));
+                }
+            }
+            _ => {}
+        }
+        let Ok(object) = self.objects.get_mut(handle) else { return };
+        object.rect = rect;
+        match &mut object.kind {
+            Kind::Scroll(data) => {
+                let (content, offset) = scroll_content.unwrap_or((rect.height, 0));
+                data.content = content;
+                data.offset = offset;
+            }
+            // The toolkit's widgets keep their own rectangles; each kept
+            // big enough for the arithmetic they do on it (a list's
+            // scroll bar is taken from its width).
+            Kind::Entry(field) => field.rect = Rect::new(rect.x, rect.y, rect.width.max(CELL_WIDTH + 8), rect.height.max(text_height())),
+            Kind::List(list) => {
+                list.rect = Rect::new(rect.x, rect.y, rect.width.max(SCROLL_BAR + CELL_WIDTH * 2), rect.height.max(list.row_height));
+                // Rows selected before the list had its size were
+                // scrolled to as if one row showed: its top is brought
+                // back within what the new size shows (the wheel's
+                // clamp, moving nothing else). Bug 1 of the journal.
+                list.wheel(0);
+            }
+            Kind::Button(data) => data.press.rect = rect,
+            Kind::Text(view) => view.set_rect(rect),
+            // A new size: new pixels, and the program asked to draw them.
+            Kind::Drawing(data) if data.size != (rect.width, rect.height) => {
+                data.size = (rect.width, rect.height);
+                let pixels = (rect.width as usize).saturating_mul(rect.height as usize);
+                data.pixels = vec![0; pixels];
+                data.wanted = true;
+            }
+            _ => {}
+        }
+        for (child, child_rect) in children {
+            self.layout_depth(child, child_rect, depth + 1);
+        }
+    }
+
+    /// The window's (0, 0) in `handle`'s space: the scroll areas it is
+    /// inside, each one's place in the space around it, added up - and
+    /// less their offsets, which are in the rects already.
+    pub fn origin(&self, handle: Handle) -> (i32, i32) {
+        let (mut x, mut y) = (0i32, 0i32);
+        let mut at = self.objects.get(handle).ok().and_then(|object| object.parent);
+        for _ in 0..=OBJECTS_MAX {
+            let Some(handle) = at else { break };
+            let Ok(object) = self.objects.get(handle) else { break };
+            if matches!(object.kind, Kind::Scroll(_)) {
+                x = x.saturating_add(object.rect.x);
+                y = y.saturating_add(object.rect.y);
+            }
+            at = object.parent;
+        }
+        (x, y)
+    }
+
+    /// The widget under (x, y) of `handle`'s space, the innermost: the
+    /// scroll area itself when on its bar.
+    fn hit(&self, handle: Handle, x: i32, y: i32, depth: usize) -> Option<Handle> {
+        let object = self.objects.get(handle).ok()?;
+        if depth > OBJECTS_MAX || (!matches!(object.kind, Kind::Window(_)) && !object.rect.contains(x, y)) {
+            return None;
+        }
+        match &object.kind {
+            Kind::Window(data) => data.child.and_then(|child| self.hit(child, x, y, depth + 1)),
+            Kind::Box(data) => data.children.iter().find_map(|&(child, _)| self.hit(child, x, y, depth + 1)).or(Some(handle)),
+            Kind::Scroll(data) => {
+                if scroll_bar(object.rect, data).is_some_and(|(track, _)| track.contains(x, y)) {
+                    return Some(handle);
+                }
+                let inner = data.child.and_then(|child| self.hit(child, x - object.rect.x, y - object.rect.y, depth + 1));
+                inner.or(Some(handle))
+            }
+            _ => Some(handle),
+        }
+    }
+
+    // ---- events ------------------------------------------------------------------
+
+    /// One raw event to window `window`: what it does to the widgets,
+    /// the handlers it calls into `calls`.
+    pub fn deliver(&mut self, window: Handle, event: RawEvent) {
+        match event {
+            RawEvent::Key(bytes) => {
+                for byte in bytes {
+                    let key = match self.window_mut(window) {
+                        Ok(data) => data.keys.feed(byte),
+                        Err(_) => return,
+                    };
+                    if let Some(key) = key {
+                        self.key(window, Some(key), 0);
+                    }
+                }
+            }
+            RawEvent::KeyCode { code, down, modifiers } => {
+                if let Ok(data) = self.window_mut(window) {
+                    data.shift = modifiers & crate::protocol::SHIFT != 0;
+                }
+                if code == ESCAPE_CODE && down {
+                    self.key(window, None, keys::ESCAPE);
+                }
+            }
+            RawEvent::Pointer { x, y, buttons } => self.pointer(window, x, y, buttons),
+            RawEvent::Wheel { x, y, clicks } => self.wheel(window, x, y, clicks),
+            RawEvent::Focus(on) => {
+                if let Ok(data) = self.window_mut(window) {
+                    data.active = on;
+                    data.dirty = true;
+                }
+            }
+            RawEvent::Close => {
+                let asked = self.objects.get(window).is_ok_and(|object| object.handlers.iter().any(|handler| handler.signal == Signal::Close));
+                if asked {
+                    self.emit(window, CEvent::new(Signal::Close));
+                } else {
+                    self.destroy(window);
+                }
+            }
+            RawEvent::Gone => self.destroy(window),
+            RawEvent::Resize { width, height } => {
+                let Ok(data) = self.window_mut(window) else { return };
+                let id = data.id;
+                let (width, height) = (width.clamp(1, SIDE_MAX), height.clamp(1, SIDE_MAX));
+                if self.backend.resize(id, width, height) {
+                    if let Ok(data) = self.window_mut(window) {
+                        data.width = width;
+                        data.height = height;
+                        data.dirty = true;
+                    }
+                }
+            }
+            RawEvent::Redraw => self.redraw_all(window),
+            RawEvent::Contrast(on) | RawEvent::Light(on) => {
+                let Ok(data) = self.window_mut(window) else { return };
+                if matches!(event, RawEvent::Contrast(_)) {
+                    data.looks.contrast = on;
+                } else {
+                    data.looks.light = on;
+                }
+                data.theme = Theme::of(data.format, data.looks);
+                self.redraw_all(window);
+            }
+            RawEvent::Copy | RawEvent::Cut => self.copy(window, matches!(event, RawEvent::Cut)),
+            RawEvent::Paste(bytes) => self.paste(window, &bytes),
+            RawEvent::Other => {}
+        }
+    }
+
+    /// Ctrl+Shift+C or X (k275-capi-2): the focused entry or text view
+    /// answers with its selection (or, with none, nothing - the protocol's
+    /// "not at all if nothing is selected"); a cut takes the selection out
+    /// once the display has it. Any other focus: the window's COPY or CUT
+    /// handlers are asked, and may answer with
+    /// taaj_ui_clipboard_offer_text while they run.
+    fn copy(&mut self, window: Handle, cut: bool) {
+        let Ok(data) = self.window_mut(window) else { return };
+        let id = data.id;
+        let focus = data.focus;
+        let selected = focus.and_then(|focus| match &self.objects.get(focus).ok()?.kind {
+            Kind::Entry(field) => Some(field.selected_text()),
+            Kind::Text(view) => Some(view.selected_text()),
+            _ => None,
+        });
+        match (selected, focus) {
+            (Some(text), Some(focus)) => {
+                let Some(text) = text else { return };
+                if self.backend.offer(id, text.as_bytes()).is_none() || !cut {
+                    return;
+                }
+                let changed = match self.objects.get_mut(focus).map(|object| &mut object.kind) {
+                    Ok(Kind::Entry(field)) => field.delete_selection(),
+                    Ok(Kind::Text(view)) => view.delete_selection(),
+                    _ => false,
+                };
+                if changed {
+                    self.touch(focus);
+                    self.emit(focus, CEvent::new(Signal::Changed));
+                }
+            }
+            _ => {
+                if let Ok(data) = self.window_mut(window) {
+                    data.copy_asked = true;
+                }
+                self.emit(window, CEvent::new(if cut { Signal::Cut } else { Signal::Copy }));
+                self.calls.push(Call::Over { window });
+            }
+        }
+    }
+
+    /// Ctrl+Shift+V, or text dropped (k275-capi-2): into the focused
+    /// entry or text view, over its selection; any other focus, to the
+    /// window's PASTE handlers, which read it with
+    /// taaj_ui_clipboard_paste_text while they run. The bytes are UTF-8
+    /// by agreement only: a broken byte is U+FFFD.
+    fn paste(&mut self, window: Handle, bytes: &[u8]) {
+        let text = String::from_utf8_lossy(bytes).into_owned();
+        let Ok(data) = self.window_mut(window) else { return };
+        let focus = data.focus;
+        let taken = focus.and_then(|focus| match &mut self.objects.get_mut(focus).ok()?.kind {
+            Kind::Entry(field) => Some(field.insert(&text)),
+            Kind::Text(view) => Some(view.insert(&text)),
+            _ => None,
+        });
+        match (taken, focus) {
+            (Some(changed), Some(focus)) => {
+                if changed {
+                    self.touch(focus);
+                    self.emit(focus, CEvent::new(Signal::Changed));
+                }
+            }
+            _ => {
+                // A 0 would end the text early for C, which reads it as
+                // a string: left out, as the entry leaves out control
+                // characters.
+                let text: String = text.chars().filter(|&c| c != '\0').collect();
+                if let Ok(data) = self.window_mut(window) {
+                    data.paste = Some(text);
+                }
+                self.emit(window, CEvent::new(Signal::Paste));
+                self.calls.push(Call::Over { window });
+            }
+        }
+    }
+
+    /// taaj_ui_clipboard_offer_text: the window's open copy ask answered
+    /// with `text`; the bytes the display took.
+    pub fn clipboard_offer(&mut self, window: Handle, text: &str) -> Result<i32, Error> {
+        let data = self.window_mut(window)?;
+        if !data.copy_asked {
+            return Err(Error::Nothing);
+        }
+        let id = data.id;
+        let offered = self.backend.offer(id, text.as_bytes()).ok_or(Error::NoWindow)?;
+        // Answered: one answer per ask (a failed one may be tried again).
+        self.window_mut(window)?.copy_asked = false;
+        i32::try_from(offered).map_err(|_| Error::Range)
+    }
+
+    /// taaj_ui_clipboard_paste_text's text: the paste being handled.
+    pub fn clipboard_paste(&mut self, window: Handle) -> Result<String, Error> {
+        self.window_mut(window)?.paste.clone().ok_or(Error::Nothing)
+    }
+
+    /// `Call::Over`: the window's clipboard handlers are done.
+    pub fn clipboard_over(&mut self, window: Handle) {
+        if let Ok(data) = self.window_mut(window) {
+            data.copy_asked = false;
+            data.paste = None;
+        }
+    }
+
+    /// Everything in `window` drawn again, its drawing areas' handlers
+    /// asked again too (a new theme's colours).
+    fn redraw_all(&mut self, window: Handle) {
+        let mut all = Vec::new();
+        self.subtree(window, &mut all);
+        for handle in all {
+            match self.objects.get_mut(handle).map(|o| &mut o.kind) {
+                Ok(Kind::Drawing(data)) => data.wanted = true,
+                Ok(Kind::Window(data)) => data.dirty = true,
+                _ => {}
+            }
+        }
+    }
+
+    /// A key: `key` decoded from the bytes, or `special` (Escape).
+    pub fn key(&mut self, window: Handle, key: Option<Key>, special: u32) {
+        let Ok(data) = self.window_mut(window) else { return };
+        let shift = data.shift;
+        let focus = data.focus;
+        if key == Some(Key::Tab) {
+            self.move_focus(window, shift);
+            return;
+        }
+        let (code, modifiers) = match key {
+            Some(key) => key_code(key),
+            None => (special, 0),
+        };
+        let modifiers = modifiers | if shift { keys::SHIFT } else { 0 };
+        let mut taken = false;
+        if let (Some(key), Some(focus)) = (key, focus) {
+            taken = self.key_to(focus, key, shift, code, modifiers);
+            self.touch(focus);
+        }
+        if !taken {
+            let mut event = CEvent::new(Signal::Key);
+            event.key = code;
+            event.modifiers = modifiers;
+            self.emit(window, event);
+        }
+    }
+
+    /// A key to the focused widget; whether it took it.
+    fn key_to(&mut self, handle: Handle, key: Key, shift: bool, code: u32, modifiers: u32) -> bool {
+        let Ok(object) = self.objects.get_mut(handle) else { return false };
+        let mut events = Vec::new();
+        let taken = match &mut object.kind {
+            Kind::Button(_) => {
+                let press = matches!(key, Key::Enter | Key::Char(' '));
+                if press {
+                    events.push(CEvent::new(Signal::Clicked));
+                }
+                press
+            }
+            Kind::Check(data) => {
+                let press = matches!(key, Key::Enter | Key::Char(' '));
+                if press {
+                    data.checked = !data.checked;
+                    let mut event = CEvent::new(Signal::Toggled);
+                    event.checked = i32::from(data.checked);
+                    events.push(event);
+                }
+                press
+            }
+            Kind::Entry(field) => match field.key(key, shift) {
+                FieldOutcome::Nothing => false,
+                FieldOutcome::Moved => true,
+                FieldOutcome::Changed => {
+                    events.push(CEvent::new(Signal::Changed));
+                    true
+                }
+                FieldOutcome::Submitted => {
+                    events.push(CEvent::new(Signal::Activate));
+                    true
+                }
+            },
+            Kind::List(list) => list_outcome(list.key(key), &mut events),
+            Kind::Text(view) => {
+                let (taken, changed) = view.key(key, shift);
+                if changed {
+                    events.push(CEvent::new(Signal::Changed));
+                }
+                taken
+            }
+            Kind::Drawing(_) => {
+                let mut event = CEvent::new(Signal::Key);
+                event.key = code;
+                event.modifiers = modifiers;
+                events.push(event);
+                true
+            }
+            _ => false,
+        };
+        for event in events {
+            self.emit(handle, event);
+        }
+        taken
+    }
+
+    /// Tab (forward) or Shift+Tab (back) among the window's widgets that
+    /// take the focus.
+    fn move_focus(&mut self, window: Handle, back: bool) {
+        let all = self.focusable_in(window);
+        let Ok(data) = self.window_mut(window) else { return };
+        if all.is_empty() {
+            return;
+        }
+        let at = data.focus.and_then(|focus| all.iter().position(|&h| h == focus));
+        let next = match (at, back) {
+            (None, false) => 0,
+            (None, true) => all.len() - 1,
+            (Some(at), false) => (at + 1) % all.len(),
+            (Some(at), true) => (at + all.len() - 1) % all.len(),
+        };
+        data.focus = all.get(next).copied();
+        data.dirty = true;
+    }
+
+    fn pointer(&mut self, window: Handle, x: i32, y: i32, buttons: u8) {
+        let Ok(data) = self.window_mut(window) else { return };
+        let pressed = buttons & LEFT_BUTTON != 0 && data.buttons & LEFT_BUTTON == 0;
+        let any_before = data.buttons != 0;
+        data.buttons = buttons;
+        let grab = data.grab.filter(|_| any_before);
+        let target = match grab {
+            Some(grab) if self.objects.get(grab).is_ok() => Some(grab),
+            _ => self.hit(window, x, y, 0),
+        };
+        let Some(target) = target else { return };
+        if pressed {
+            let focusable = self.objects.get(target).is_ok_and(|object| object.kind.focusable());
+            if let Ok(data) = self.window_mut(window) {
+                data.grab = Some(target);
+                if focusable && data.focus != Some(target) {
+                    data.focus = Some(target);
+                    data.dirty = true;
+                }
+            }
+        }
+        if buttons == 0 {
+            if let Ok(data) = self.window_mut(window) {
+                data.grab = None;
+            }
+        }
+        // Into the target's space.
+        let (ox, oy) = self.origin(target);
+        let (x, y) = (x.saturating_sub(ox), y.saturating_sub(oy));
+        let Ok(object) = self.objects.get_mut(target) else { return };
+        let rect = object.rect;
+        let mut events = Vec::new();
+        let mut changed = true;
+        match &mut object.kind {
+            Kind::Button(data) => match data.press.pointer(x, y, buttons) {
+                Press::Clicked => events.push(CEvent::new(Signal::Clicked)),
+                Press::Changed => {}
+                Press::None => changed = false,
+            },
+            Kind::Check(data) => {
+                if pressed {
+                    data.held = rect.contains(x, y);
+                } else if buttons & LEFT_BUTTON == 0 {
+                    if data.held && rect.contains(x, y) {
+                        data.checked = !data.checked;
+                        let mut event = CEvent::new(Signal::Toggled);
+                        event.checked = i32::from(data.checked);
+                        events.push(event);
+                    }
+                    data.held = false;
+                }
+            }
+            Kind::Entry(field) => {
+                if pressed {
+                    field.click(x);
+                } else {
+                    changed = false;
+                }
+            }
+            Kind::List(list) => {
+                changed = list_outcome(list.pointer(x, y, buttons), &mut events);
+            }
+            Kind::Text(view) => {
+                if pressed {
+                    view.click(x, y);
+                } else {
+                    changed = false;
+                }
+            }
+            Kind::Drawing(_) => {
+                let mut event = CEvent::new(Signal::Pointer);
+                event.x = x - rect.x;
+                event.y = y - rect.y;
+                event.buttons = u32::from(buttons);
+                events.push(event);
+                changed = false;
+            }
+            Kind::Scroll(data) => {
+                changed = scroll_pointer(rect, data, x, y, buttons, pressed);
+            }
+            _ => changed = pressed,
+        }
+        if changed {
+            self.touch(target);
+        }
+        for event in events {
+            self.emit(target, event);
+        }
+    }
+
+    /// The wheel, to the innermost widget under the pointer that scrolls.
+    fn wheel(&mut self, window: Handle, x: i32, y: i32, clicks: i8) {
+        let mut at = self.hit(window, x, y, 0);
+        for _ in 0..=OBJECTS_MAX {
+            let Some(handle) = at else { return };
+            let (ox, oy) = self.origin(handle);
+            let Ok(object) = self.objects.get_mut(handle) else { return };
+            let rect = object.rect;
+            let parent = object.parent;
+            let taken = match &mut object.kind {
+                Kind::List(list) => {
+                    list.wheel(i32::from(clicks));
+                    true
+                }
+                Kind::Text(view) => {
+                    view.wheel(i32::from(clicks));
+                    true
+                }
+                Kind::Scroll(data) => {
+                    let most = data.content.saturating_sub(rect.height);
+                    let step = 3 * text_height() as i64 * i64::from(clicks);
+                    data.offset = (i64::from(data.offset) - step).clamp(0, i64::from(most)) as u32;
+                    true
+                }
+                Kind::Drawing(_) => {
+                    let mut event = CEvent::new(Signal::Pointer);
+                    event.x = x - ox - rect.x;
+                    event.y = y - oy - rect.y;
+                    event.clicks = i32::from(clicks);
+                    self.emit(handle, event);
+                    return;
+                }
+                _ => false,
+            };
+            if taken {
+                self.touch(handle);
+                return;
+            }
+            at = parent;
+        }
+    }
+
+    // ---- drawing -------------------------------------------------------------------
+
+    /// The window laid out, and its drawing areas that want drawing given
+    /// canvases: the DRAW calls go to `calls`. Then `compose`.
+    pub fn prepare(&mut self, window: Handle) -> Result<Vec<Handle>, Error> {
+        let data = self.window_mut(window)?;
+        let (width, height) = (data.width, data.height);
+        let format = data.format;
+        self.layout(window, Rect::new(0, 0, width, height));
+        let mut all = Vec::new();
+        self.subtree(window, &mut all);
+        let mut canvases = Vec::new();
+        for handle in all {
+            let (wanted, size) = match self.objects.get(handle).map(|o| &o.kind) {
+                Ok(Kind::Drawing(data)) => (data.wanted, data.size),
+                _ => continue,
+            };
+            if !wanted || size.0 == 0 || size.1 == 0 {
+                continue;
+            }
+            let panel = self.window_mut(window)?.theme.panel;
+            if let Ok(Object { kind: Kind::Drawing(data), .. }) = self.objects.get_mut(handle) {
+                data.pixels.fill(panel);
+                data.wanted = false;
+            }
+            let colour = format.pixel(0, 0, 0);
+            let canvas = self.make(Kind::Canvas(CanvasData { drawing: handle, colour }))?;
+            canvases.push(canvas);
+            let mut event = CEvent::new(Signal::Draw);
+            event.width = size.0;
+            event.height = size.1;
+            event.canvas = canvas.0 as usize as *mut c_void;
+            self.emit(handle, event);
+        }
+        if let Ok(data) = self.window_mut(window) {
+            data.dirty = true;
+        }
+        Ok(canvases)
+    }
+
+    /// Whether `window` has something to draw.
+    pub fn wants_drawing(&self, window: Handle) -> bool {
+        let Ok(Object { kind: Kind::Window(data), .. }) = self.objects.get(window) else { return false };
+        if data.dirty {
+            return true;
+        }
+        let mut all = Vec::new();
+        self.subtree(window, &mut all);
+        all.iter().any(|&handle| matches!(self.objects.get(handle).map(|o| &o.kind), Ok(Kind::Drawing(DrawingData { wanted: true, .. }))))
+    }
+
+    /// The window's pixels drawn from its widgets, and shown.
+    pub fn compose(&mut self, window: Handle) {
+        let Ok(Object { kind: Kind::Window(data), .. }) = self.objects.get_mut(window) else { return };
+        let id = data.id;
+        let mut glyphs = data.glyphs.take();
+        data.dirty = false;
+        let (width, height) = (data.width, data.height);
+        let State { backend, objects, .. } = self;
+        let Ok(Object { kind: Kind::Window(data), .. }) = objects.get(window) else { return };
+        let look = Look { theme: data.theme, format: data.format, focus: data.focus.filter(|_| data.active) };
+        if let Some(mut surface) = backend.surface(id) {
+            surface.fill(surface.bounds(), look.theme.panel);
+            if let Some(child) = data.child {
+                draw(objects, child, &mut surface, &look, &mut glyphs, 0);
+            }
+        }
+        backend.damage(id, Rect::new(0, 0, width, height));
+        if let Ok(Object { kind: Kind::Window(data), .. }) = self.objects.get_mut(window) {
+            data.glyphs = glyphs;
+        }
+    }
+
+    /// Canvas `canvas`'s drawing area's pixels, the window's look and
+    /// glyphs - for a canvas call.
+    pub fn with_canvas<R>(&mut self, canvas: Handle, f: impl FnOnce(&mut Surface, &mut u32, &Look, &mut Option<Glyphs>) -> R) -> Result<R, Error> {
+        let (drawing, colour) = match &self.objects.get(canvas)?.kind {
+            Kind::Canvas(data) => (data.drawing, data.colour),
+            _ => return Err(Error::Kind),
+        };
+        let window = self.window_of(drawing).ok_or(Error::Stale)?;
+        let (look, mut glyphs) = match &mut self.objects.get_mut(window)?.kind {
+            Kind::Window(data) => (Look { theme: data.theme, format: data.format, focus: None }, data.glyphs.take()),
+            _ => return Err(Error::Stale),
+        };
+        let mut colour = colour;
+        let result = match &mut self.objects.get_mut(drawing)?.kind {
+            Kind::Drawing(data) => {
+                let (w, h) = data.size;
+                match Surface::new(&mut data.pixels, w, h, w as usize) {
+                    Some(mut surface) => Ok(f(&mut surface, &mut colour, &look, &mut glyphs)),
+                    None => Err(Error::Stale),
+                }
+            }
+            _ => Err(Error::Stale),
+        };
+        if let Ok(Object { kind: Kind::Window(data), .. }) = self.objects.get_mut(window) {
+            data.glyphs = glyphs;
+        }
+        if let Ok(Object { kind: Kind::Canvas(data), .. }) = self.objects.get_mut(canvas) {
+            data.colour = colour;
+        }
+        result
+    }
+
+    pub fn remove(&mut self, handle: Handle) {
+        self.objects.remove(handle);
+    }
+
+    pub fn set_title(&mut self, window: Handle, title: &str) -> Result<(), Error> {
+        let data = self.window_mut(window)?;
+        data.title = String::from(title);
+        let id = data.id;
+        self.backend.set_title(id, title);
+        Ok(())
+    }
+
+    /// Windows the loop has: whether `window`'s backend is ready.
+    pub fn wait(&mut self, window: Handle, timeout_ms: i32) -> Wait {
+        let Ok(Object { kind: Kind::Window(data), .. }) = self.objects.get(window) else { return Wait::Gone };
+        self.backend.wait(data.id, timeout_ms)
+    }
+
+    /// The next event of `window`'s, after `wait` said it was ready.
+    pub fn take_event(&mut self, window: Handle) -> RawEvent {
+        let Ok(Object { kind: Kind::Window(data), .. }) = self.objects.get(window) else { return RawEvent::Gone };
+        self.backend.event(data.id)
+    }
+
+    pub fn events_per_turn() -> usize {
+        EVENTS_PER_TURN
+    }
+}
+
+/// What drawing needs of its window.
+pub struct Look {
+    pub theme: Theme,
+    pub format: Format,
+    /// The focused widget, if the window has the keyboard.
+    pub focus: Option<Handle>,
+}
+
+/// The check box's square, a side.
+const CHECK_BOX: u32 = 16;
+
+/// Characters in `text`: its cells in the toolkit's font.
+fn cells(text: &str) -> u32 {
+    text.chars().count().min(SIDE_MAX as usize) as u32
+}
+
+/// `inset` that never underflows (a margin larger than the area).
+fn inset_safe(area: Rect, margin: u32) -> Rect {
+    let margin = margin.min(area.width / 2).min(area.height / 2);
+    inset(area, margin)
+}
+
+fn key_code(key: Key) -> (u32, u32) {
+    match key {
+        Key::Char(c) => (c as u32, 0),
+        Key::Enter => (keys::ENTER, 0),
+        Key::Backspace => (keys::BACKSPACE, 0),
+        Key::Delete => (keys::DELETE, 0),
+        Key::Tab => (keys::TAB, 0),
+        Key::Up => (keys::UP, 0),
+        Key::Down => (keys::DOWN, 0),
+        Key::Left => (keys::LEFT, 0),
+        Key::Right => (keys::RIGHT, 0),
+        Key::Home => (keys::HOME, 0),
+        Key::End => (keys::END, 0),
+        Key::PageUp => (keys::PAGE_UP, 0),
+        Key::PageDown => (keys::PAGE_DOWN, 0),
+        Key::Control(letter) => (u32::from(letter.to_ascii_lowercase()), keys::CONTROL),
+    }
+}
+
+/// A list's outcome as signals; whether it changed anything.
+fn list_outcome(outcome: ListOutcome, events: &mut Vec<CEvent>) -> bool {
+    match outcome {
+        ListOutcome::Nothing => false,
+        ListOutcome::Scrolled => true,
+        ListOutcome::Selected(row) => {
+            let mut event = CEvent::new(Signal::Selected);
+            event.index = row as i32;
+            events.push(event);
+            true
+        }
+        ListOutcome::Activated(row) => {
+            let mut event = CEvent::new(Signal::Activate);
+            event.index = row as i32;
+            events.push(event);
+            true
+        }
+    }
+}
+
+/// A scroll area's bar: its track and thumb, if the content is taller.
+fn scroll_bar(rect: Rect, data: &ScrollData) -> Option<(Rect, Rect)> {
+    if data.content <= rect.height || rect.width < SCROLL_BAR || rect.height == 0 {
+        return None;
+    }
+    let track = Rect::new(rect.x + (rect.width - SCROLL_BAR) as i32, rect.y, SCROLL_BAR, rect.height);
+    let length = ((u64::from(rect.height) * u64::from(rect.height) / u64::from(data.content.max(1))) as u32).max(16).min(rect.height);
+    let most = data.content - rect.height;
+    let room = rect.height - length;
+    let at = (u64::from(room) * u64::from(data.offset.min(most)) / u64::from(most.max(1))) as u32;
+    Some((track, Rect::new(track.x, track.y + at as i32, SCROLL_BAR, length)))
+}
+
+/// The pointer on a scroll area's bar: a press on the thumb holds it, on
+/// the track pages; a held thumb follows. Whether it moved.
+fn scroll_pointer(rect: Rect, data: &mut ScrollData, x: i32, y: i32, buttons: u8, pressed: bool) -> bool {
+    if buttons & LEFT_BUTTON == 0 {
+        data.dragging = None;
+        return false;
+    }
+    let Some((track, thumb)) = scroll_bar(rect, data) else { return false };
+    let most = data.content - rect.height;
+    if let (false, Some(grip)) = (pressed, data.dragging) {
+        let room = track.height.saturating_sub(thumb.height).max(1);
+        let at = (y - grip - track.y).clamp(0, room as i32) as u64;
+        let offset = ((at * u64::from(most) + u64::from(room) / 2) / u64::from(room)) as u32;
+        let moved = offset != data.offset;
+        data.offset = offset;
+        return moved;
+    }
+    if !pressed {
+        return false;
+    }
+    if thumb.contains(x, y) {
+        data.dragging = Some(y - thumb.y);
+        return false;
+    }
+    data.offset = if y < thumb.y { data.offset.saturating_sub(rect.height) } else { data.offset.saturating_add(rect.height).min(most) };
+    true
+}
+
+/// Draws `handle` and what it holds onto `surface`, whose (0, 0) is the
+/// handle's space's.
+fn draw(objects: &Objects, handle: Handle, surface: &mut Surface, look: &Look, glyphs: &mut Option<Glyphs>, depth: usize) {
+    let Ok(object) = objects.get(handle) else { return };
+    if depth > OBJECTS_MAX {
+        return;
+    }
+    let r = object.rect;
+    let theme = &look.theme;
+    let focused = look.focus == Some(handle);
+    let line = text_height();
+    match &object.kind {
+        Kind::Label(text) => {
+            let y = r.y + (r.height.saturating_sub(line) / 2) as i32;
+            text_line(surface, r.x + 4, y, text, (r.width.saturating_sub(8) / CELL_WIDTH) as usize, theme.text, glyphs, &look.format);
+        }
+        Kind::Button(data) => {
+            // toolkit::Button::draw's look, with a label of any text.
+            surface.fill(r, if focused { theme.title_focused } else { theme.button_edge });
+            let face = inset_safe(r, if focused { 2 } else { 1 });
+            let pressed = data.press.pressed();
+            surface.fill(face, if pressed { theme.button_pressed } else { theme.button });
+            let shift = i32::from(pressed);
+            let width = cells(&data.label) * CELL_WIDTH;
+            let x = r.x + (r.width.saturating_sub(width) / 2) as i32 + shift;
+            let y = r.y + (r.height.saturating_sub(line) / 2) as i32 + shift;
+            let (mut inside, area) = surface.region(face);
+            text_line(&mut inside, x - area.x, y - area.y, &data.label, (face.width / CELL_WIDTH) as usize, theme.button_text, glyphs, &look.format);
+        }
+        Kind::Entry(field) => field.draw(surface, theme, focused, glyphs, &look.format),
+        Kind::Check(data) => {
+            let y = r.y + (r.height.saturating_sub(CHECK_BOX) / 2) as i32;
+            let square = Rect::new(r.x + 2, y, CHECK_BOX, CHECK_BOX);
+            surface.fill(square, if focused { theme.title_focused } else { theme.button_edge });
+            surface.fill(inset(square, 2), theme.panel);
+            if data.checked {
+                surface.fill(inset(square, 4), theme.title_focused);
+            }
+            let ty = r.y + (r.height.saturating_sub(line) / 2) as i32;
+            let x = square.x + CHECK_BOX as i32 + 8;
+            let room = r.width.saturating_sub(CHECK_BOX + 10);
+            text_line(surface, x, ty, &data.label, (room / CELL_WIDTH) as usize, theme.text, glyphs, &look.format);
+        }
+        Kind::List(list) => list.draw(surface, theme, focused, glyphs, &look.format),
+        Kind::Text(view) => view.draw(surface, theme, focused, glyphs, &look.format),
+        Kind::Drawing(data) => {
+            if let Some(image) = Image::new(&data.pixels, data.size.0, data.size.1, data.size.0 as usize) {
+                surface.copy(&image, image.bounds(), r.x, r.y);
+            }
+            if focused {
+                surface.fill(Rect::new(r.x, r.y + r.height as i32 - 2, r.width, 2), theme.title_focused);
+            }
+        }
+        Kind::Box(data) => {
+            for &(child, _) in &data.children {
+                draw(objects, child, surface, look, glyphs, depth + 1);
+            }
+        }
+        Kind::Scroll(data) => {
+            // The content drawn on pixels of the area's size, its own
+            // space's (0, 0) their top-left, then copied in: what is
+            // scrolled out of the area is cut off for free.
+            if r.width > 0 && r.height > 0 {
+                let mut pixels = vec![theme.panel; r.width as usize * r.height as usize];
+                if let Some(mut inner) = Surface::new(&mut pixels, r.width, r.height, r.width as usize) {
+                    if let Some(child) = data.child {
+                        draw(objects, child, &mut inner, look, glyphs, depth + 1);
+                    }
+                }
+                if let Some(image) = Image::new(&pixels, r.width, r.height, r.width as usize) {
+                    surface.copy(&image, image.bounds(), r.x, r.y);
+                }
+            }
+            if let Some((track, thumb)) = scroll_bar(r, data) {
+                surface.fill(track, theme.border);
+                surface.fill(inset(thumb, 1), theme.button_edge);
+            }
+        }
+        Kind::Window(_) | Kind::Canvas(_) => {}
+    }
+}
+
+// ---- making widgets ---------------------------------------------------------------
+
+pub fn label(text: String) -> Kind {
+    Kind::Label(text)
+}
+
+pub fn button(label: String) -> Kind {
+    Kind::Button(ButtonData { label, press: Button::new(Rect::default(), b"") })
+}
+
+pub fn entry(max: usize) -> Kind {
+    Kind::Entry(TextField::new(Rect::default(), max))
+}
+
+pub fn check(label: String, checked: bool) -> Kind {
+    Kind::Check(CheckData { label, checked, held: false })
+}
+
+pub fn list() -> Kind {
+    Kind::List(List::new(Rect::default()))
+}
+
+pub fn text_view() -> Kind {
+    Kind::Text(TextView::new())
+}
+
+pub fn drawing(width: u32, height: u32, focusable: bool) -> Kind {
+    Kind::Drawing(DrawingData { min: (width, height), focusable, pixels: Vec::new(), size: (0, 0), wanted: true })
+}
+
+pub fn box_(vertical: bool, spacing: u32, margin: u32) -> Kind {
+    Kind::Box(BoxData { vertical, spacing, margin, children: Vec::new() })
+}
+
+pub fn scroll() -> Kind {
+    Kind::Scroll(ScrollData { child: None, offset: 0, content: 0, dragging: None })
+}
+
+/// A widget's request (taaj_ui_widget_set_size_request).
+pub fn set_request(object: &mut Object, width: u32, height: u32) {
+    object.request = (width.min(SIDE_MAX), height.min(SIDE_MAX));
+}
+
+/// Draws a line on a canvas: Bresenham's, both ends, clipped by `put`.
+pub fn line(surface: &mut Surface, colour: u32, x0: i32, y0: i32, x1: i32, y1: i32) {
+    // In i64, so no coordinate the program gives can overflow; the
+    // steps are bounded by the surface (each side at most SIDE_MAX) -
+    // a line from far outside is clipped to it first.
+    let bounds = surface.bounds();
+    let Some((x0, y0, x1, y1)) = clip_line(bounds, i64::from(x0), i64::from(y0), i64::from(x1), i64::from(y1)) else { return };
+    let (dx, dy) = ((x1 - x0).abs(), -(y1 - y0).abs());
+    let (sx, sy) = (if x0 < x1 { 1 } else { -1 }, if y0 < y1 { 1 } else { -1 });
+    let (mut x, mut y, mut error) = (x0, y0, dx + dy);
+    loop {
+        surface.put(x as i32, y as i32, colour);
+        if x == x1 && y == y1 {
+            break;
+        }
+        let twice = 2 * error;
+        if twice >= dy {
+            error += dy;
+            x += sx;
+        }
+        if twice <= dx {
+            error += dx;
+            y += sy;
+        }
+    }
+}
+
+/// The part of a line inside `bounds` (Liang-Barsky, in fixed steps of
+/// the line's own direction), rounded to pixels: None if it misses.
+fn clip_line(bounds: Rect, x0: i64, y0: i64, x1: i64, y1: i64) -> Option<(i64, i64, i64, i64)> {
+    let (left, top) = (i64::from(bounds.x), i64::from(bounds.y));
+    let (right, bottom) = (left + i64::from(bounds.width) - 1, top + i64::from(bounds.height) - 1);
+    if right < left || bottom < top {
+        return None;
+    }
+    let inside = |x: i64, y: i64| x >= left && x <= right && y >= top && y <= bottom;
+    if inside(x0, y0) && inside(x1, y1) {
+        return Some((x0, y0, x1, y1));
+    }
+    // Parametric in f64: coordinates are at most 2^32 apart, exact enough
+    // to land within a pixel of the true crossing.
+    let (dx, dy) = ((x1 - x0) as f64, (y1 - y0) as f64);
+    let (mut t0, mut t1) = (0.0f64, 1.0f64);
+    let edges = [(-dx, (x0 - left) as f64), (dx, (right - x0) as f64), (-dy, (y0 - top) as f64), (dy, (bottom - y0) as f64)];
+    for (p, q) in edges {
+        if p == 0.0 {
+            if q < 0.0 {
+                return None;
+            }
+        } else {
+            let r = q / p;
+            if p < 0.0 {
+                if r > t1 {
+                    return None;
+                }
+                if r > t0 {
+                    t0 = r;
+                }
+            } else {
+                if r < t0 {
+                    return None;
+                }
+                if r < t1 {
+                    t1 = r;
+                }
+            }
+        }
+    }
+    let at = |t: f64| -> (i64, i64) {
+        let x = x0 as f64 + t * dx;
+        let y = y0 as f64 + t * dy;
+        let round = |v: f64| if v < 0.0 { (v - 0.5) as i64 } else { (v + 0.5) as i64 };
+        (round(x).clamp(left, right), round(y).clamp(top, bottom))
+    };
+    let (ax, ay) = at(t0);
+    let (bx, by) = at(t1);
+    Some((ax, ay, bx, by))
+}
+
+/// The scroll area's place in its content, for tests and the header's
+/// get_rect.
+pub fn scroll_offset(object: &Object) -> Option<u32> {
+    match &object.kind {
+        Kind::Scroll(data) => Some(data.offset),
+        _ => None,
+    }
+}
+
+/// `(byte)` the toolkit draws for a cell: used by `taaj_ui_text_size`.
+pub fn text_size(text: &str) -> (u32, u32) {
+    (cells(text) * CELL_WIDTH, text_height())
+}
+
+/// The canvas's colours by theme (TAAJ_UI_COLOR_*).
+pub fn theme_colour(theme: &Theme, which: i32) -> Option<u32> {
+    Some(match which {
+        0 => theme.panel,
+        1 => theme.text,
+        2 => theme.title_focused,
+        _ => return None,
+    })
+}
+
+/// A picture mixed onto a canvas (taaj_ui_canvas_image): `rgba` is
+/// `height` rows of `stride` bytes, checked by the caller to be that
+/// long.
+#[allow(clippy::too_many_arguments)] // taaj_ui_canvas_image's own
+pub fn image(surface: &mut Surface, format: &Format, x: i32, y: i32, width: u32, height: u32, rgba: &[u8], stride: usize) {
+    let bounds = surface.bounds();
+    for row in 0..height {
+        let py = i64::from(y) + i64::from(row);
+        if py < 0 || py >= i64::from(bounds.height) {
+            continue;
+        }
+        for column in 0..width {
+            let px = i64::from(x) + i64::from(column);
+            if px < 0 || px >= i64::from(bounds.width) {
+                continue;
+            }
+            let at = row as usize * stride + column as usize * 4;
+            let Some(&[r, g, b, a]) = rgba.get(at..at + 4).and_then(|p| <&[u8; 4]>::try_from(p).ok()) else { continue };
+            if a == 0 {
+                continue;
+            }
+            let under = surface.get(px as i32, py as i32).unwrap_or(0);
+            surface.put(px as i32, py as i32, format.mix(under, format.pixel(r, g, b), a));
+        }
+    }
+}
+
+// ---- the loop ------------------------------------------------------------------------
+
+/// The C value of a handle (a pointer that is not an address).
+pub fn to_c(handle: Handle) -> *mut c_void {
+    handle.0 as usize as *mut c_void
+}
+
+/// Calls the handlers gathered, the state let go.
+pub fn run_calls(calls: Vec<Call>) {
+    for call in calls {
+        match call {
+            Call::Signal { callback, widget, event, data } => callback(to_c(widget), &event, data),
+            // Not Busy: no handler is running, and nothing else holds the
+            // state between calls (the app may be gone: nothing to do).
+            Call::Over { window } => {
+                let _ = with(|state| {
+                    state.clipboard_over(window);
+                    Ok(())
+                });
+            }
+        }
+    }
+}
+
+/// The milliseconds to wait: the program's limit (negative: none) and
+/// the next timer's, the nearer.
+fn wait_for(timeout_ms: i32, timer: Option<u64>) -> i32 {
+    let timer = timer.map(|ms| ms.min(i32::MAX as u64) as i32);
+    match (timeout_ms < 0, timer) {
+        (true, None) => -1,
+        (true, Some(timer)) => timer,
+        (false, None) => timeout_ms,
+        (false, Some(timer)) => timeout_ms.min(timer),
+    }
+}
+
+/// One turn of the loop (taaj_ui_app_iterate): whether anything was
+/// handled.
+pub fn iterate(app: u64, timeout_ms: i32) -> Result<bool, Error> {
+    with_app(app, |state| {
+        if state.running {
+            return Err(Error::Busy);
+        }
+        state.running = true;
+        Ok(())
+    })?;
+    let result = turn(app, timeout_ms);
+    // The app cannot have gone: it is not destroyed while running.
+    let _ = with_app(app, |state| {
+        state.running = false;
+        Ok(())
+    });
+    result
+}
+
+fn turn(app: u64, timeout_ms: i32) -> Result<bool, Error> {
+    let mut handled = false;
+    // Draw what changed: the drawing areas' handlers first, the state let
+    // go while they run, then every widget onto the window.
+    let windows = with_app(app, |state| Ok(state.windows.clone()))?;
+    for window in windows {
+        let prepared = with_app(app, |state| {
+            if !state.wants_drawing(window) {
+                return Ok(None);
+            }
+            let canvases = state.prepare(window)?;
+            Ok(Some((canvases, core::mem::take(&mut state.calls))))
+        });
+        let Ok(Some((canvases, calls))) = prepared else { continue };
+        run_calls(calls);
+        with_app(app, |state| {
+            for canvas in canvases {
+                state.remove(canvas);
+            }
+            if state.object(window).is_ok() {
+                state.compose(window);
+            }
+            Ok(())
+        })?;
+    }
+    // Wait for a window's event, or the next timer, or the time given.
+    let ready = with_app(app, |state| {
+        let wait = if state.quit { 0 } else { wait_for(timeout_ms, state.next_timer()) };
+        let windows = state.windows.clone();
+        let mut ready = Vec::new();
+        match windows.len() {
+            0 => {}
+            1 => {
+                if state.wait(windows[0], wait) != Wait::Timeout {
+                    ready.push(windows[0]);
+                }
+            }
+            _ => {
+                // libc waits on one window at a time: each is looked at,
+                // then the first waited on for a slice, and again.
+                let mut left = wait;
+                loop {
+                    for &window in &windows {
+                        if state.wait(window, 0) != Wait::Timeout {
+                            ready.push(window);
+                        }
+                    }
+                    if !ready.is_empty() || left == 0 {
+                        break;
+                    }
+                    let slice = if left < 0 { MANY_WINDOWS_SLICE_MS } else { left.min(MANY_WINDOWS_SLICE_MS) };
+                    if state.wait(windows[0], slice) != Wait::Timeout {
+                        ready.push(windows[0]);
+                        break;
+                    }
+                    if left > 0 {
+                        left -= slice;
+                    }
+                }
+            }
+        }
+        Ok(ready)
+    })?;
+    // Each ready window's events, its handlers called after each.
+    for window in ready {
+        for _ in 0..State::events_per_turn() {
+            let (calls, more) = with_app(app, |state| {
+                let event = state.take_event(window);
+                state.deliver(window, event);
+                let more = state.object(window).is_ok() && state.wait(window, 0) == Wait::Ready;
+                Ok((core::mem::take(&mut state.calls), more))
+            })?;
+            run_calls(calls);
+            handled = true;
+            if !more {
+                break;
+            }
+        }
+    }
+    // The timers due.
+    let due = with_app(app, |state| Ok(state.timers_due()))?;
+    for (id, callback, data) in due {
+        let again = callback(data) != 0;
+        with_app(app, |state| {
+            state.timer_ran(id, again);
+            Ok(())
+        })?;
+        handled = true;
+    }
+    Ok(handled)
+}
+
+/// The loop until no window is left or quit is asked (taaj_ui_app_run).
+pub fn run(app: u64) -> Result<(), Error> {
+    loop {
+        let stop = with_app(app, |state| {
+            if state.running {
+                return Err(Error::Busy);
+            }
+            let stop = state.quit || state.windows.is_empty();
+            state.quit = false;
+            Ok(stop)
+        })?;
+        if stop {
+            return Ok(());
+        }
+        iterate(app, -1)?;
+    }
+}

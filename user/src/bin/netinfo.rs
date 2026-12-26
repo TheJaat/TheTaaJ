@@ -84,6 +84,12 @@ fn main() -> i64 {
         counted[protocol::ICMP_ERRORS]
     );
     println!("filtered {} packets dropped by the filter's rules", counted[protocol::FILTERED]);
+    // The connections' shards (K203 step 3), each served by a thread of
+    // its own: how many connections each has.
+    if let Some(shards) = net.shards().ok().filter(|shards| !shards.is_empty()) {
+        let each: Vec<String> = shards.iter().map(|load| alloc::format!("{load}")).collect();
+        println!("shards   {}, a thread each; connections {}", shards.len(), each.join(", "));
+    }
     // IPv6 (K36): each address, and the router a router said it is.
     if let Ok(six) = net.info6() {
         for &(address, prefix, state) in &six.addresses[..six.count] {

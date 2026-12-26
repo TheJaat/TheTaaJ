@@ -7,6 +7,12 @@ there is no `iasl` on the machines that build TheTaaJ:
     python3 tools/fake-ssdt.py devices/testdata/ssdt-thermal-warm.aml --tmp 70 --crt 100 --psv 60 --ac0 40
     python3 tools/fake-ssdt.py devices/testdata/ssdt-thermal-critical.aml --tmp 105 --crt 100 --ac0 40
 
+For `sysinfo` (sysinfo-thermal-1): a zone below freezing (-5 °C,
+2682 tenths of a kelvin) with every trip `sysinfo` shows - `_CRT`,
+`_HOT` and `_PSV` - and no fan:
+
+    python3 tools/fake-ssdt.py devices/testdata/ssdt-thermal-trips.aml --tmp -5 --crt 100 --hot 95 --psv 60
+
 The boot tests make theirs the same way and give them to QEMU with
 `-acpitable file=...`.
 
@@ -72,3 +78,16 @@ with `_BCL` (100 on mains, 40 on battery; 10, 20, 40, 70, 100), `_BCM`
 and `_BQC` over a name at 70 - thermal64-test's lid table has the same:
 
     python3 tools/fake-ssdt.py devices/testdata/ssdt-backlight.aml --backlight 1
+
+For K17's zone that notifies (m7-power-1; thermal-test's boot 10): a
+zone at 50 °C read every 60 s (`_TZP` 600) with the passive formula's
+constants (`_TC1` 4, `_TC2` 3, `_TSP` 20), and a lid whose third `_LID`
+warms the zone to 62 °C and does `Notify (\_TZ.TZ00, 0x80)`:
+
+    python3 tools/fake-ssdt.py devices/testdata/ssdt-thermal-notify.aml --tmp 50 --crt 100 --psv 60 --tz-notify 3,62
+
+For `acpi_cppc` (m7-power-1, K157): the processor `\_SB.CPX0` with a
+revision 3 `_CPC` - performance 40/30/12/8, its controls the CPU's MSRs,
+800 and 3000 MHz its lowest and nominal frequencies:
+
+    python3 tools/fake-ssdt.py devices/testdata/ssdt-cppc.aml --cpc 1

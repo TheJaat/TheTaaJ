@@ -113,30 +113,13 @@ int mtx_trylock(mtx_t *mutex)
     return error == 0 ? thrd_success : error == EBUSY ? thrd_busy : thrd_error;
 }
 
-/* Whether a is after b. */
-static int later(const struct timespec *a, const struct timespec *b)
-{
-    return a->tv_sec > b->tv_sec || (a->tv_sec == b->tv_sec && a->tv_nsec >= b->tv_nsec);
-}
-
-/* There is no pthread_mutex_timedlock yet: the lock is tried, and while
- * another thread holds it, tried again a millisecond later - or sooner,
- * at the deadline - until it is taken or the deadline has passed. */
+/* A TIME_UTC deadline is a time of day, as pthread_mutex_timedlock's
+ * (CLOCK_REALTIME): the waiting is the kernel's (mesa-1; until then the
+ * lock was tried again every millisecond). */
 int mtx_timedlock(mtx_t *__restrict mutex, const struct timespec *__restrict deadline)
 {
-    for (;;) {
-        int answer = mtx_trylock(mutex);
-        if (answer != thrd_busy)
-            return answer;
-        struct timespec now;
-        if (timespec_get(&now, TIME_UTC) != TIME_UTC)
-            return thrd_error;
-        if (later(&now, deadline))
-            return thrd_timedout;
-        long long rest = (long long)(deadline->tv_sec - now.tv_sec) * 1000000000LL + (deadline->tv_nsec - now.tv_nsec);
-        struct timespec nap = {0, rest < 1000000 ? (long)rest : 1000000};
-        nanosleep(&nap, NULL);
-    }
+    int error = pthread_mutex_timedlock(&mutex->__mutex, deadline);
+    return error == 0 ? thrd_success : error == ETIMEDOUT ? thrd_timedout : thrd_error;
 }
 
 int mtx_unlock(mtx_t *mutex)

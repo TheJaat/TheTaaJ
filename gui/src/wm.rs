@@ -41,6 +41,7 @@ const EXISTING: u8 = 7;
 const SIZED: u8 = 8;
 const SHORTCUT: u8 = 9;
 const MOTION: u8 = 10;
+const MENU_ENTRIES: u8 = 11;
 
 const HELLO: u8 = 1;
 const PLACE: u8 = 2;
@@ -98,6 +99,11 @@ pub enum Report {
     /// content, or no longer (`Window::motion`) - told to a new manager
     /// after the window's `Existing`.
     Motion { id: Id, on: bool },
+    /// The panel's menu has this many entries now (K275, k275-menu-1):
+    /// the display reads them from /system as the menu opens, and a
+    /// package put in use since adds one. Only the count changes - the
+    /// windows stay as they are, which a `Reset` would throw away.
+    MenuEntries { count: u8 },
 }
 
 /// The keys the server keeps for the system (K127), and what they ask.
@@ -242,6 +248,14 @@ impl Manager {
             // The program's to do (it panics); nothing to decide.
             Report::Crash => {}
             Report::Motion { id, on } => self.desktop.set_motion(id, on),
+            // The rows a click or a digit can choose (K275). None left
+            // with the menu open: closed, as the server's copy then is.
+            Report::MenuEntries { count } => {
+                self.desktop.set_menu_entries(usize::from(count));
+                if count == 0 && self.desktop.set_menu(false).menu.is_some() {
+                    decisions.push(Decision::Menu { open: false });
+                }
+            }
             Report::Opened { id, width, height, closable, at } => {
                 // On top, with the focus - the server shows it so at once;
                 // where it goes is the manager's to say.
@@ -645,6 +659,7 @@ impl Report {
             }
             Report::Crash => writer.byte(CRASH),
             Report::Motion { id, on } => writer.byte(MOTION).u32(id).byte(u8::from(on)),
+            Report::MenuEntries { count } => writer.byte(MENU_ENTRIES).byte(count),
         };
         writer.length
     }
@@ -699,6 +714,7 @@ impl Report {
                 (id, 1) => Report::Motion { id, on: true },
                 _ => return None,
             },
+            MENU_ENTRIES => Report::MenuEntries { count: reader.byte()? },
             _ => return None,
         };
         reader.end(report)
@@ -817,6 +833,9 @@ mod tests {
             Report::Crash,
             Report::Motion { id: 3, on: true },
             Report::Motion { id: 3, on: false },
+            Report::MenuEntries { count: 0 },
+            Report::MenuEntries { count: 9 },
+            Report::MenuEntries { count: 255 },
         ] {
             assert_eq!(report_again(report), Some(report));
         }
@@ -1041,6 +1060,32 @@ mod tests {
         // Ctrl+Escape twice: opened, closed.
         manager.report(Report::Shortcut(Shortcut::Menu));
         assert_eq!(manager.report(Report::Shortcut(Shortcut::Menu)), vec![Decision::Menu { open: false }]);
+    }
+
+    #[test]
+    fn the_menu_s_entries_change_without_a_reset() {
+        let mut manager = terminal_and_counter();
+        // Two entries: a third row is no entry.
+        manager.report(Report::Shortcut(Shortcut::Menu));
+        assert!(manager.report(Report::Shortcut(Shortcut::Choose(2))).is_empty());
+        // A package's entry read as the menu opened (K275): the third
+        // row starts it - and the windows are as they were.
+        let windows = manager.desktop().stack().count();
+        assert!(manager.report(Report::MenuEntries { count: 3 }).is_empty());
+        assert_eq!(manager.desktop().stack().count(), windows);
+        assert_eq!(manager.report(Report::Shortcut(Shortcut::Choose(2))), vec![Decision::Menu { open: false }, Decision::Launch { entry: 2 }]);
+        // Its third row by the pointer too: 28 high each, from 48.
+        manager.report(Report::Pointer { x: 40, y: 30, buttons: 1 });
+        manager.report(Report::Pointer { x: 40, y: 30, buttons: 0 });
+        assert_eq!(manager.report(Report::Pointer { x: 40, y: 48 + 2 * 28 + 10, buttons: 1 }), vec![Decision::Menu { open: false }, Decision::Launch { entry: 2 }]);
+        manager.report(Report::Pointer { x: 40, y: 48 + 2 * 28 + 10, buttons: 0 });
+        // More than the menu shows: MENU_MAX rows.
+        manager.report(Report::MenuEntries { count: 200 });
+        manager.report(Report::Shortcut(Shortcut::Menu));
+        assert!(manager.report(Report::Shortcut(Shortcut::Choose(crate::desktop::MENU_MAX as u8))).is_empty());
+        // None left with it open: closed.
+        assert_eq!(manager.report(Report::MenuEntries { count: 0 }), vec![Decision::Menu { open: false }]);
+        assert!(manager.report(Report::Shortcut(Shortcut::Menu)).is_empty());
     }
 
     #[test]

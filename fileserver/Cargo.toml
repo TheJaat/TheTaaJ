@@ -19,3 +19,5 @@ protocols = { path = "../protocols" }
 fat = { path = "../fat", features = ["make"] }
 # Sealed volumes for the per-user keys' test (K184, k184-2).
 crypto = { path = "../crypto" }
+# GRANTS said the same in both (J99): the shell reads it with pkg's name.
+pkg = { path = "../pkg" }

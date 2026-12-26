@@ -54,6 +54,14 @@ use wire::Reader;
 pub use keys::{Known, KeyError};
 pub use server::{HostKey, HostSigner, Proof, Question, Server, ServerConfig};
 
+/// The terminal's name this client is to give another machine (pty-req's
+/// TERM, term-taaj-1), once it asks for a terminal - it does not yet (see
+/// above): xterm-256color, not TheTaaJ's own `taaj`. The far machine
+/// reads the name from its own terminfo, which will not have `taaj`, and
+/// TheTaaJ's terminal does xterm-256color's sequences (all but a few it
+/// draws plainly: dim, blink, line-drawing characters).
+pub const REMOTE_TERM: &str = "xterm-256color";
+
 // Message numbers (RFC 4250 4.1).
 pub const DISCONNECT: u8 = 1;
 pub const IGNORE: u8 = 2;

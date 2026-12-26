@@ -260,6 +260,112 @@ pub fn celsius(dk: u64) -> String {
     alloc::format!("{}{}.{}", if c < 0 { "-" } else { "" }, c.abs() / 10, c.abs() % 10)
 }
 
+/// Tenths of a kelvin as whole degrees Celsius, rounded half away from
+/// zero (sysinfo-thermal-1): 70.4 °C is 70, 70.5 is 71, -3.5 is -4, and
+/// -0.4 is 0, not "-0". Whole degrees, as `sysinfo`'s Temperature line
+/// says the CPU's sensors (which read whole degrees).
+pub fn whole_celsius(dk: u64) -> i64 {
+    let tenths = i64::try_from(dk).unwrap_or(i64::MAX) - 2732;
+    if tenths >= 0 {
+        (tenths + 5) / 10
+    } else {
+        -((-tenths + 5) / 10)
+    }
+}
+
+/// A temperature or trip not given (or not readable) in
+/// `encode_zones`'s fields.
+pub const NOT_GIVEN: u32 = u32::MAX;
+/// The most zones one answer to power's Thermal carries: a laptop has a
+/// handful; 32 of the longest paths (255 bytes) fit a message (16 KiB)
+/// with room to spare.
+pub const ZONES_TOLD_MAX: usize = 32;
+
+/// The zones as power's ThermalZones carries them (idl/power.idl,
+/// sysinfo-thermal-1): a count, then each zone's path (a length byte,
+/// then its bytes; cut at 255) and its temperature, critical, hot and
+/// passive trips, each a little-endian u32 in tenths of a kelvin,
+/// NOT_GIVEN for None. Only those: the fans and the passive formula's
+/// constants are power's business, not what `sysinfo` shows. At most
+/// ZONES_TOLD_MAX zones; a value that would not fit under NOT_GIVEN is
+/// told as not given rather than as a wrong temperature.
+pub fn encode_zones(zones: &[Zone]) -> Vec<u8> {
+    let told = &zones[..zones.len().min(ZONES_TOLD_MAX)];
+    let mut out = alloc::vec![told.len() as u8];
+    // NOT_GIVEN itself is u32::MAX, so a value over it, or at it, goes
+    // as not given.
+    let field = |v: Option<u64>| v.and_then(|v| u32::try_from(v).ok()).unwrap_or(NOT_GIVEN);
+    for zone in told {
+        let path = &zone.path.as_bytes()[..zone.path.len().min(255)];
+        out.push(path.len() as u8);
+        out.extend_from_slice(path);
+        for v in [zone.temperature, zone.critical, zone.hot, zone.passive] {
+            out.extend_from_slice(&field(v).to_le_bytes());
+        }
+    }
+    out
+}
+
+/// `encode_zones`'s bytes read back: each zone's path, temperature and
+/// trips (the rest of `Zone` left empty). None if they are not exactly
+/// that - short, long, a count over ZONES_TOLD_MAX, a path not UTF-8.
+pub fn decode_zones(bytes: &[u8]) -> Option<Vec<Zone>> {
+    let (&count, mut rest) = bytes.split_first()?;
+    if usize::from(count) > ZONES_TOLD_MAX {
+        return None;
+    }
+    let mut zones = Vec::new();
+    for _ in 0..count {
+        let (&length, after) = rest.split_first()?;
+        let length = usize::from(length);
+        if after.len() < length + 16 {
+            return None;
+        }
+        let path = core::str::from_utf8(&after[..length]).ok()?;
+        let value = |n: usize| {
+            let at = length + 4 * n;
+            let v = u32::from_le_bytes([after[at], after[at + 1], after[at + 2], after[at + 3]]);
+            (v != NOT_GIVEN).then_some(u64::from(v))
+        };
+        let (temperature, critical, hot, passive) = (value(0), value(1), value(2), value(3));
+        zones.push(Zone { path: path.into(), temperature, critical, hot, passive, ..Zone::default() });
+        rest = &after[length + 16..];
+    }
+    rest.is_empty().then_some(zones)
+}
+
+/// What `sysinfo` says of one zone (sysinfo-thermal-1): its path and
+/// temperature in whole degrees Celsius, then the trips the firmware
+/// gives - "\_TZ_.TZ00 70 °C; critical 100 °C, passive 60 °C". A zone
+/// whose `_TMP` could not be read (an EC that does not answer, a region
+/// power has no access to) says so, with its trips all the same.
+pub fn zone_line(zone: &Zone) -> String {
+    let mut line = match zone.temperature {
+        Some(t) => alloc::format!("{} {} °C", zone.path, whole_celsius(t)),
+        None => alloc::format!("{} not readable (_TMP)", zone.path),
+    };
+    let trips: Vec<String> = [("critical", zone.critical), ("hot", zone.hot), ("passive", zone.passive)]
+        .into_iter()
+        .filter_map(|(name, trip)| trip.map(|dk| alloc::format!("{name} {} °C", whole_celsius(dk))))
+        .collect();
+    if !trips.is_empty() {
+        line.push_str("; ");
+        line.push_str(&trips.join(", "));
+    }
+    line
+}
+
+/// `sysinfo`'s lines for the ACPI thermal zones, under its Temperature
+/// line: one per zone, or one saying there are none (no zone in the
+/// firmware's tables, or no ACPI - QEMU's machines, AArch64's), as its
+/// Disks line says there is no disk controller rather than nothing.
+pub fn zones_lines(zones: &[Zone]) -> Vec<String> {
+    if zones.is_empty() {
+        return alloc::vec![String::from("  zones        no ACPI thermal zone")];
+    }
+    zones.iter().map(|zone| alloc::format!("  zone         {}", zone_line(zone))).collect()
+}
+
 /// What a reading calls for.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Action {
@@ -806,6 +912,136 @@ mod tests {
     // Made by tools/fake-ssdt.py (see testdata/README.md).
     const WARM: &[u8] = include_bytes!("../testdata/ssdt-thermal-warm.aml");
     const HOT: &[u8] = include_bytes!("../testdata/ssdt-thermal-critical.aml");
+    const TRIPS: &[u8] = include_bytes!("../testdata/ssdt-thermal-trips.aml");
+
+    /// m7-power-1 (K17): thermal-test's boot 10's table through the real
+    /// interpreter - a zone read every 60 s (`_TZP` 600) whose firmware
+    /// (the lid's third `_LID`, standing for an EC query) warms it and
+    /// notifies it; the Notify sorted to the zone, the zone read warmer,
+    /// and the passive formula's first sample 94 % (3 x 2.0 K off 100).
+    #[test]
+    fn a_zone_that_notifies_is_read_at_once_and_slowed_by_its_formula() {
+        let mut aml = loaded(include_bytes!("../testdata/ssdt-thermal-notify.aml"));
+        let path = "\\_TZ_.TZ00";
+        let zone = read(&mut aml, path, &mut Nothing);
+        assert_eq!((zone.temperature, zone.passive, zone.critical), (Some(3232), Some(3332), Some(3732)));
+        assert_eq!((zone.polling, zone.tc1, zone.tc2, zone.sample), (Some(600), Some(4), Some(3), Some(20)));
+        assert_eq!(zone.period_text(), "read every 60 s (_TZP 600)");
+        assert_eq!(zone.period(false, 100), 6000);
+        assert_eq!(zone.period(true, 100), 200, "slowed: every _TSP");
+        let lid = "\\_SB_.LID0";
+        for _ in 0..2 {
+            assert_eq!(crate::acpi_lid::open(&mut aml, lid, &mut Nothing), Some(true));
+            assert!(aml.notified.is_empty());
+        }
+        assert_eq!(read(&mut aml, path, &mut Nothing).temperature, Some(3232), "not warmed before the third reading");
+        assert_eq!(crate::acpi_lid::open(&mut aml, lid, &mut Nothing), Some(true));
+        let zones = [String::from(path)];
+        let watched = crate::acpi_notify::Watched { zones: &zones, ..Default::default() };
+        let notices = crate::acpi_notify::sort(&mut aml.notified, &watched);
+        assert_eq!(notices.zones, [0]);
+        let warm = read(&mut aml, path, &mut Nothing);
+        assert_eq!(warm.temperature, Some(3352));
+        let mut passive = Passive::default();
+        assert_eq!(passive.sample(0, 200, 3352, 3332, 4, 3), Some(94));
+        assert_eq!(passive.sample(100, 200, 3352, 3332, 4, 3), None, "between samples");
+        assert_eq!(passive.sample(200, 200, 3352, 3332, 4, 3), Some(88));
+        // Only the third reading notifies.
+        assert_eq!(crate::acpi_lid::open(&mut aml, lid, &mut Nothing), Some(true));
+        assert!(aml.notified.is_empty());
+    }
+
+    /// sysinfo-thermal-1: what power answers Thermal with, from the
+    /// fake SSDTs through the real interpreter - `_TMP` below freezing
+    /// and `_HOT` read, encoded, decoded, and said as `sysinfo` says it.
+    #[test]
+    fn the_zones_are_told_as_sysinfo_shows_them() {
+        let mut aml = loaded(TRIPS);
+        let path = "\\_TZ_.TZ00";
+        assert_eq!(zones(&aml), [path]);
+        let zone = read(&mut aml, path, &mut Nothing);
+        assert_eq!((zone.temperature, zone.critical, zone.hot, zone.passive), (Some(2682), Some(3732), Some(3682), Some(3332)));
+        let bytes = encode_zones(core::slice::from_ref(&zone));
+        assert_eq!(bytes.len(), 1 + 1 + path.len() + 16);
+        assert_eq!(bytes[..2], [1, path.len() as u8]);
+        assert_eq!(bytes[2 + path.len()..6 + path.len()], 2682u32.to_le_bytes());
+        let told = decode_zones(&bytes).expect("decoded");
+        assert_eq!(told.len(), 1);
+        assert_eq!((told[0].path.as_str(), told[0].temperature, told[0].critical, told[0].hot, told[0].passive), (path, Some(2682), Some(3732), Some(3682), Some(3332)));
+        assert_eq!(zones_lines(&told), ["  zone         \\_TZ_.TZ00 -5 °C; critical 100 °C, hot 95 °C, passive 60 °C"]);
+
+        // The warm zone has no _HOT: left out of the line.
+        let mut aml = loaded(WARM);
+        let warm = read(&mut aml, path, &mut Nothing);
+        let told = decode_zones(&encode_zones(&[warm, zone])).expect("decoded");
+        assert_eq!(told[0].hot, None);
+        assert_eq!(
+            zones_lines(&told),
+            ["  zone         \\_TZ_.TZ00 70 °C; critical 100 °C, passive 60 °C", "  zone         \\_TZ_.TZ00 -5 °C; critical 100 °C, hot 95 °C, passive 60 °C"]
+        );
+    }
+
+    #[test]
+    fn no_zone_and_unreadable_zones_are_said() {
+        assert_eq!(encode_zones(&[]), [0]);
+        assert_eq!(decode_zones(&[0]), Some(Vec::new()));
+        assert_eq!(zones_lines(&[]), ["  zones        no ACPI thermal zone"]);
+        // An EC that does not answer: no temperature, the trips still.
+        let zone = Zone { path: "\\_TZ_.CPUZ".into(), critical: Some(3732), ..Zone::default() };
+        let told = decode_zones(&encode_zones(core::slice::from_ref(&zone))).expect("decoded");
+        assert_eq!(told, core::slice::from_ref(&zone));
+        assert_eq!(zone_line(&zone), "\\_TZ_.CPUZ not readable (_TMP); critical 100 °C");
+        assert_eq!(zone_line(&Zone { path: "Z".into(), temperature: Some(3432), ..Zone::default() }), "Z 70 °C");
+        // The bytes exactly, as protocols' test of ThermalZones has them.
+        let tz0 = Zone { path: "TZ0".into(), temperature: Some(3432), critical: Some(3732), ..Zone::default() };
+        assert_eq!(encode_zones(&[tz0]), [1, 3, b'T', b'Z', b'0', 0x68, 0x0D, 0, 0, 0x94, 0x0E, 0, 0, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF]);
+    }
+
+    #[test]
+    fn whole_degrees_are_rounded_half_away_from_zero() {
+        for (dk, c) in [(2732, 0), (3432, 70), (3436, 70), (3437, 71), (3441, 71), (2728, 0), (2727, -1), (2697, -4), (2698, -3), (2722, -1), (0, -273), (12_732, 1000)] {
+            assert_eq!(whole_celsius(dk), c, "{dk} tenths of a kelvin");
+        }
+        assert_eq!(whole_celsius(u64::MAX), (i64::MAX - 2732 + 5) / 10, "no overflow");
+    }
+
+    #[test]
+    fn what_is_not_one_answer_is_refused() {
+        let zone = Zone { path: "\\_TZ_.TZ00".into(), temperature: Some(3000), ..Zone::default() };
+        let good = encode_zones(&[zone]);
+        assert!(decode_zones(&good).is_some());
+        assert_eq!(decode_zones(&[]), None, "empty");
+        assert_eq!(decode_zones(&good[..good.len() - 1]), None, "short");
+        let mut long = good.clone();
+        long.push(0);
+        assert_eq!(decode_zones(&long), None, "a byte too many");
+        let mut more = good.clone();
+        more[0] = 2;
+        assert_eq!(decode_zones(&more), None, "a count over what follows");
+        // A count over the most, every zone it counts there all the same.
+        let one = encode_zones(&[Zone { path: "Z".into(), ..Zone::default() }]);
+        let mut over = alloc::vec![ZONES_TOLD_MAX as u8 + 1];
+        for _ in 0..=ZONES_TOLD_MAX {
+            over.extend_from_slice(&one[1..]);
+        }
+        assert_eq!(decode_zones(&over), None, "a count over the most");
+        over[0] = ZONES_TOLD_MAX as u8;
+        over.truncate(over.len() - (one.len() - 1));
+        assert_eq!(decode_zones(&over).map(|z| z.len()), Some(ZONES_TOLD_MAX), "the most");
+        let mut bad = good.clone();
+        bad[2] = 0xFF;
+        assert_eq!(decode_zones(&bad), None, "a path not UTF-8");
+        // Too many zones: the first ZONES_TOLD_MAX told; too long a path
+        // cut at 255 bytes; a value at or over NOT_GIVEN told as not given.
+        let many: Vec<Zone> = (0..ZONES_TOLD_MAX + 3).map(|n| Zone { path: alloc::format!("Z{n}"), ..Zone::default() }).collect();
+        let told = decode_zones(&encode_zones(&many)).expect("decoded");
+        assert_eq!(told.len(), ZONES_TOLD_MAX);
+        assert_eq!(told[ZONES_TOLD_MAX - 1].path, alloc::format!("Z{}", ZONES_TOLD_MAX - 1));
+        let long = Zone { path: "A".repeat(300), temperature: Some(u64::from(NOT_GIVEN)), critical: Some(1 << 40), hot: Some(u64::from(NOT_GIVEN) - 1), ..Zone::default() };
+        let told = decode_zones(&encode_zones(&[long])).expect("decoded");
+        assert_eq!(told[0].path.len(), 255);
+        assert_eq!((told[0].temperature, told[0].critical, told[0].hot), (None, None, Some(u64::from(NOT_GIVEN) - 1)));
+    }
 
     #[test]
     fn a_zone_is_found_and_read() {

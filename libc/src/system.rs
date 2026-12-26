@@ -113,10 +113,15 @@ pub unsafe extern "C" fn __taaj_parse_float(text: *const c_char, end: *mut *mut 
     }
 }
 
-/// `struct timeval`, as sys/time.h declares it.
+/// time.h's `time_t`: 64 bits on every machine - `long` on the 64-bit
+/// ones, `long long` on i686 (K175), so 2038 is no limit there either.
+pub type TimeT = i64;
+
+/// `struct timeval`, as sys/time.h declares it: a time_t and a long
+/// (12 bytes on i686, the time_t 4-aligned as i386 aligns it).
 #[repr(C)]
 pub struct Timeval {
-    pub(crate) tv_sec: c_long,
+    pub(crate) tv_sec: TimeT,
     pub(crate) tv_usec: c_long,
 }
 
@@ -134,8 +139,8 @@ fn since_epoch() -> (u64, u64) {
 /// # Safety
 /// `t` must be null or valid for writing.
 #[no_mangle]
-pub unsafe extern "C" fn time(t: *mut c_long) -> c_long {
-    let seconds = since_epoch().0 as c_long;
+pub unsafe extern "C" fn time(t: *mut TimeT) -> TimeT {
+    let seconds = since_epoch().0 as TimeT;
     if !t.is_null() {
         // SAFETY: the caller's promise.
         unsafe { t.write(seconds) };
@@ -154,15 +159,16 @@ pub unsafe extern "C" fn gettimeofday(tv: *mut Timeval, _tz: *mut u8) -> c_int {
     let (seconds, microseconds) = since_epoch();
     if !tv.is_null() {
         // SAFETY: the caller's promise.
-        unsafe { tv.write(Timeval { tv_sec: seconds as c_long, tv_usec: microseconds as c_long }) };
+        unsafe { tv.write(Timeval { tv_sec: seconds as TimeT, tv_usec: microseconds as c_long }) };
     }
     0
 }
 
-/// `struct timespec`, as time.h declares it.
+/// `struct timespec`, as time.h declares it: a time_t and a long - 16
+/// bytes on the 64-bit machines, 12 on i686.
 #[repr(C)]
 pub struct Timespec {
-    pub(crate) tv_sec: c_long,
+    pub(crate) tv_sec: TimeT,
     pub(crate) tv_nsec: c_long,
 }
 
@@ -176,7 +182,7 @@ const TIME_UTC: c_int = 1;
 
 /// Nanoseconds as a timespec.
 pub(crate) fn timespec(nanoseconds: u64) -> Timespec {
-    Timespec { tv_sec: (nanoseconds / 1_000_000_000) as c_long, tv_nsec: (nanoseconds % 1_000_000_000) as c_long }
+    Timespec { tv_sec: (nanoseconds / 1_000_000_000) as TimeT, tv_nsec: (nanoseconds % 1_000_000_000) as c_long }
 }
 
 /// `clock_gettime(clock, t)`: the time on CLOCK_REALTIME (since 1970),
@@ -238,7 +244,9 @@ fn ticks(nanoseconds: u64) -> c_long {
 
 /// `times(buffer)`: the processor time this program has used, all its
 /// threads together, as tms_utime - the kernel keeps no separate system
-/// time, so tms_stime is 0, and none for children (0 too). Returns the
+/// time, so tms_stime is 0 - and its children's that it waited for as
+/// tms_cutime (J122: read from each as it was waited for, spawn.rs;
+/// their own, not their children's), tms_cstime 0. Returns the
 /// ticks since the system started, which only mean anything as a
 /// difference.
 ///
@@ -247,7 +255,7 @@ fn ticks(nanoseconds: u64) -> c_long {
 #[no_mangle]
 pub unsafe extern "C" fn times(buffer: *mut Tms) -> c_long {
     if !buffer.is_null() {
-        let used = Tms { tms_utime: ticks(taaj::process_cpu_ns()), tms_stime: 0, tms_cutime: 0, tms_cstime: 0 };
+        let used = Tms { tms_utime: ticks(taaj::process_cpu_ns()), tms_stime: 0, tms_cutime: ticks(crate::mask::children_ns()), tms_cstime: 0 };
         // SAFETY: the caller's promise.
         unsafe { buffer.write(used) };
     }
@@ -258,10 +266,51 @@ pub unsafe extern "C" fn times(buffer: *mut Tms) -> c_long {
 /// then fourteen counts.
 #[repr(C)]
 pub struct Rusage {
-    ru_utime: [c_long; 2],
-    ru_stime: [c_long; 2],
+    ru_utime: Timeval,
+    ru_stime: Timeval,
     counts: [c_long; 14],
 }
+
+impl Rusage {
+    /// `nanoseconds` of processor time as ru_utime; everything else 0.
+    pub(crate) fn of(nanoseconds: u64) -> Rusage {
+        // Timevals since k175-6b (a 64-bit time_t and a long, the sizes
+        // asserted below); j122-rest-1's `of` built them as arrays -
+        // joined in stack-night-1.
+        let micros = nanoseconds / 1000;
+        let utime = Timeval { tv_sec: (micros / 1_000_000) as TimeT, tv_usec: (micros % 1_000_000) as c_long };
+        Rusage { ru_utime: utime, ru_stime: Timeval { tv_sec: 0, tv_usec: 0 }, counts: [0; 14] }
+    }
+}
+
+// The sizes time.h, sys/time.h and sys/resource.h give (clang's for
+// each target, k175-6b): a timespec and a timeval are a 64-bit time_t
+// and a long - 16 bytes on the 64-bit machines, 12 on i686, where the
+// time_t is 4-aligned; struct rusage is two of them and 14 longs. On
+// ARMv7 and RV32 (k175-armv7-2, k175-rv32-2) the time_t is 8-aligned:
+// 16 each, rusage 88.
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(
+    core::mem::size_of::<Timespec>() == 16
+        && core::mem::size_of::<Timeval>() == 16
+        && core::mem::size_of::<Rusage>() == 144
+);
+#[cfg(target_arch = "x86")]
+const _: () = assert!(
+    core::mem::size_of::<Timespec>() == 12
+        && core::mem::offset_of!(Timespec, tv_nsec) == 8
+        && core::mem::size_of::<Timeval>() == 12
+        && core::mem::size_of::<Rusage>() == 80
+);
+// RV32 and ARMv7 (k175-rv32-2): the time_t 8-aligned, so a timespec is
+// 16 there too, and struct rusage 2 x 16 + 14 x 4 = 88 (clang's).
+#[cfg(all(target_pointer_width = "32", not(target_arch = "x86")))]
+const _: () = assert!(
+    core::mem::size_of::<Timespec>() == 16
+        && core::mem::offset_of!(Timespec, tv_nsec) == 8
+        && core::mem::size_of::<Timeval>() == 16
+        && core::mem::size_of::<Rusage>() == 88
+);
 
 const RUSAGE_SELF: c_int = 0;
 const RUSAGE_CHILDREN: c_int = -1;
@@ -271,8 +320,9 @@ const RUSAGE_THREAD: c_int = 1;
 /// the processor time of all its threads as ru_utime (the kernel's
 /// CPU-time clock, as `times` and `clock`), the kernel keeping no
 /// separate system time (ru_stime 0); RUSAGE_THREAD says the same - the
-/// kernel counts a process's time, not a thread's. Its children's time
-/// is not kept: RUSAGE_CHILDREN is all 0. The counts after the times
+/// kernel counts a process's time, not a thread's. RUSAGE_CHILDREN: the
+/// processor time of the children waited for (J122, as `times`' tms_
+/// cutime). The counts after the times
 /// (memory, faults, switches) are not kept either: 0. 0, or -1 with
 /// EINVAL for any other `who`.
 ///
@@ -282,16 +332,14 @@ const RUSAGE_THREAD: c_int = 1;
 pub unsafe extern "C" fn getrusage(who: c_int, usage: *mut Rusage) -> c_int {
     let used = match who {
         RUSAGE_SELF | RUSAGE_THREAD => taaj::process_cpu_ns(),
-        RUSAGE_CHILDREN => 0,
+        RUSAGE_CHILDREN => crate::mask::children_ns(),
         _ => {
             errno.store(crate::errno::EINVAL, Ordering::Relaxed);
             return -1;
         }
     };
-    let micros = used / 1000;
-    let utime = [(micros / 1_000_000) as c_long, (micros % 1_000_000) as c_long];
     // SAFETY: the caller's promise.
-    unsafe { usage.write(Rusage { ru_utime: utime, ru_stime: [0, 0], counts: [0; 14] }) };
+    unsafe { usage.write(Rusage::of(used)) };
     0
 }
 
@@ -612,7 +660,21 @@ pub struct Utsname {
 const MACHINE: &[u8] = b"aarch64";
 #[cfg(target_arch = "riscv64")]
 const MACHINE: &[u8] = b"riscv64";
-#[cfg(not(any(target_arch = "aarch64", target_arch = "riscv64")))]
+#[cfg(target_arch = "x86")]
+const MACHINE: &[u8] = b"i686";
+#[cfg(target_arch = "s390x")]
+const MACHINE: &[u8] = b"s390x";
+#[cfg(target_arch = "mips64")]
+const MACHINE: &[u8] = b"mips64";
+#[cfg(target_arch = "sparc64")]
+const MACHINE: &[u8] = b"sparc64";
+#[cfg(target_arch = "powerpc64")]
+const MACHINE: &[u8] = b"ppc64le";
+#[cfg(target_arch = "arm")]
+const MACHINE: &[u8] = b"armv7l";
+#[cfg(target_arch = "riscv32")]
+const MACHINE: &[u8] = b"riscv32";
+#[cfg(not(any(target_arch = "aarch64", target_arch = "riscv64", target_arch = "x86", target_arch = "s390x", target_arch = "mips64", target_arch = "sparc64", target_arch = "powerpc64", target_arch = "arm", target_arch = "riscv32")))]
 const MACHINE: &[u8] = b"x86_64";
 
 /// `uname(out)`: what system this is (see sys/utsname.h). LLVM asks it
@@ -705,8 +767,11 @@ pub unsafe extern "C" fn setrlimit(resource: c_int, limit: *const Rlimit) -> c_i
         if wanted.current > now.current {
             return crate::descriptors::fail(crate::errno::EPERM);
         }
-        // Rounded down to whole pages, at least one.
-        taaj::memory_limit(wanted.current.max(4096));
+        // Rounded down to whole pages by the kernel, at least one: a page
+        // of this machine's (K161) - with 16 KiB pages a floor of 4096
+        // was rounded down to no page at all, and nothing more could be
+        // touched.
+        taaj::memory_limit(wanted.current.max(page_size() as u64));
         return 0;
     }
     if wanted.current == now.current && wanted.maximum == now.maximum {
@@ -720,7 +785,7 @@ pub unsafe extern "C" fn setrlimit(resource: c_int, limit: *const Rlimit) -> c_i
 #[no_mangle]
 pub extern "C" fn usleep(microseconds: u32) -> c_int {
     let wanted = Timespec {
-        tv_sec: (microseconds / 1_000_000) as c_long,
+        tv_sec: (microseconds / 1_000_000) as TimeT,
         tv_nsec: ((microseconds % 1_000_000) * 1000) as c_long,
     };
     // SAFETY: `wanted` is readable, and no time is left to be told.

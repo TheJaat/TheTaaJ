@@ -266,6 +266,16 @@ From the file chooser, on a choice's own channel only (K279) - the channel the d
 
 Handles, in order: file.
 
+## Scale (request 32)
+
+A monitor's scale (K232, desktop-k232-1): `output` 0 to 3 (the GPU's scanout order; 0 the one monitor of any other screen), `scale` 1 to 3 chosen by hand or 0 automatic (the one its size calls for). The desktop is laid out again; each window that draws at its monitor's scale is told the new one.
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | (what it is) | u8 = 32 |
+| 1 | output | u8 |
+| 2 | scale | u8 |
+
 ## SizeAnswer (a reply)
 
 The terminal's answer to Size: `kind` is SIZE (10) again, then its columns and rows.

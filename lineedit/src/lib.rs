@@ -71,6 +71,7 @@ extern crate alloc;
 
 pub mod colour;
 pub mod complete;
+pub mod redirect;
 pub mod syntax;
 
 /// The shell's syntax check (shell-12, 14): for a line, where it first

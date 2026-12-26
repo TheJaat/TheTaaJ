@@ -41,7 +41,7 @@ use crate::{Error, Handle};
 use alloc::vec::Vec;
 use input::pty::Pty;
 
-pub use input::pty::{term_name, TERM_MAX};
+pub use input::pty::{session_term, term_name, OWN_TERM, TERM_MAX};
 
 /// The most bytes handed to the client in one call of `to_client`: a
 /// size an SSH channel's data message takes comfortably (sshd-2 writes
@@ -95,8 +95,9 @@ pub struct Session {
     /// Where the shell's screen messages come from. None once every
     /// writer has closed it (`screen_closed`).
     screen: Option<Handle>,
-    /// The terminal's name, if pty-req gave a usable one (`term_name`).
-    term: Option<Vec<u8>>,
+    /// The terminal's name: pty-req's if it gave a usable one
+    /// (`term_name`), else TheTaaJ's own (`input::pty::session_term`).
+    term: alloc::string::String,
     /// When the pty began holding part of an escape sequence (a lone
     /// ESC so far), in ticks: `deadline` is SEQUENCE_WAIT after it.
     holding_since: Option<u64>,
@@ -124,7 +125,7 @@ impl Session {
             pty: Pty::new(terminal.columns, terminal.rows),
             keys: Some(keys),
             screen: Some(screen),
-            term: term_name(terminal.term).map(|name| name.as_bytes().to_vec()),
+            term: alloc::string::String::from(session_term(terminal.term)),
             holding_since: None,
             bad_messages: 0,
             message: alloc::vec![0; abi::MESSAGE_MAX as usize],
@@ -132,14 +133,18 @@ impl Session {
         Ok((session, ShellEnds { keys: shell_keys, screen: shell_screen }))
     }
 
-    /// `TERM=name` for the shell's environment, if pty-req named a
-    /// terminal `term_name` takes. The shell keeps it, exported, as its
-    /// TERM (winch-1): the client's terminal reads what is sent, so its
-    /// own name is the right one. With none, the shell's own default
-    /// (xterm-256color, unexported) stands.
-    pub fn environment(&self) -> Option<alloc::string::String> {
-        let term = core::str::from_utf8(self.term.as_deref()?).ok()?;
-        Some(alloc::format!("TERM={term}"))
+    /// The terminal's name for the shell's TERM (term-taaj-1): the one
+    /// pty-req named, if `term_name` takes it - the client's terminal
+    /// reads what is sent, so its own name is the right one - else
+    /// TheTaaJ's own, `taaj` (`input::pty::OWN_TERM`).
+    pub fn term(&self) -> &str {
+        &self.term
+    }
+
+    /// `TERM=name` for the shell's environment (`term`). The shell keeps
+    /// it, exported, as its TERM (winch-1).
+    pub fn environment(&self) -> alloc::string::String {
+        alloc::format!("TERM={}", self.term)
     }
 
     /// The size SIZE is answered with: columns, rows.

@@ -53,6 +53,7 @@
 #include <stdatomic.h> /* TCC: __atomic_load_n, __atomic_store_n, __ATOMIC_SEQ_CST */
 #include <stdint.h>
 #include <stdlib.h>
+#include <sys/auxv.h>
 #include <sys/select.h>
 #include <time.h>
 #include <unistd.h>
@@ -93,25 +94,47 @@ int __taaj_signal_queue_child(int id, const struct taaj_info *info);
 void __taaj_signal_hold(uint64_t mask);
 int __taaj_signal_take(uint64_t set, struct taaj_info *info, uint32_t *word, uint32_t seen, uint64_t ns);
 
+/* The 64-bit words read and written atomically - signal sets, a kept
+ * entry's word and target - aligned to their 8 bytes: i686 (K175) would
+ * give a 64-bit integer 4 in a structure and behind a pointer, and an
+ * atomic access to one clang cannot see aligned is a call to a library
+ * function libc does not have. The members are of these types, so that
+ * their addresses are too. Nothing changes on the 64-bit machines, where
+ * they are so already. */
+#if __SIZEOF_LONG__ == 4
+typedef sigset_t aligned_set __attribute__((aligned(8)));
+typedef uint64_t aligned_u64 __attribute__((aligned(8)));
+typedef int64_t aligned_i64 __attribute__((aligned(8)));
+#else
+typedef sigset_t aligned_set;
+typedef uint64_t aligned_u64;
+typedef int64_t aligned_i64;
+#endif
+
 /* One thread's signals. Slot 0 is the main thread's; pthread_create
  * takes one for each thread it makes (as many as the kernel lets a
  * process have, abi::THREADS_MAX). */
 struct thread_signals {
     uint32_t used;     /* 0 free, 1 a thread's, 2 being made */
     uint32_t refusing; /* in a hand-off: the kernel gives it none */
-    sigset_t blocked;  /* its mask */
-    sigset_t pending;  /* sent to it while it blocked them */
+    aligned_set blocked;  /* its mask */
+    aligned_set pending;  /* sent to it while it blocked them */
     /* Taken from the kernel while it was where no handler may run
      * (wake-lost-1: inside libc's descriptor table's lock), not yet
      * seen to: `__taaj_signal_run_waiting` does, as it leaves. */
-    sigset_t deferred;
+    aligned_set deferred;
     /* Handed off and not taken (`hand_off` gave up): when this thread
      * takes one back from the kernel, it goes to the pending set it
      * belongs in (its info says which: `info_from`) - if it is that
      * one, which `retake_seen` (taken[signal] when it gave up) tells. */
-    sigset_t retake;
+    aligned_set retake;
     uint32_t retake_seen[NSIG];
     uint32_t handled; /* handlers run on it: sigsuspend's count */
+    /* Of those, the handlers installed without SA_RESTART (eintr-1): a
+     * call that waits and may restart (read, write, waitpid, accept,
+     * recv, sem_wait, a lock) ends with EINTR if this moved while it
+     * waited - libc/src/interrupt.rs. */
+    uint32_t restartless;
     /* Made new each time the slot is given to a thread: a signal sent
      * to the thread that had it before (`target_of`) is not this one's. */
     uint32_t generation;
@@ -127,7 +150,7 @@ static struct thread_signals slots[SLOTS] = {[0] = {.used = 1}};
 
 static struct sigaction actions[NSIG];
 /* Sent to the process while no thread could take them. */
-static sigset_t pending;
+static aligned_set pending;
 /* Each signal's count of times a thread took it from the kernel: what a
  * thread handing one on waits on. */
 static uint32_t taken[NSIG];
@@ -141,7 +164,7 @@ static uint32_t taken_waiters;
  * cannot miss this count passing a value it read before. */
 static uint32_t waits_begun;
 /* Signals the program is ending by (`die`): never caught again. */
-static sigset_t dying;
+static aligned_set dying;
 /* Every change to what the kernel must be told (`tell_kernel`). */
 static uint32_t changes;
 /* Moved each time a signal is kept pending, for a thread's or the
@@ -155,10 +178,11 @@ static uint32_t kept;
 #define HAND_OFF_TRIES 200
 #define HAND_OFF_NS 1000000
 
-/* SIGKILL and SIGSTOP are never blocked. */
-#define UNBLOCKABLE ((1UL << SIGKILL) | (1UL << SIGSTOP))
+/* SIGKILL and SIGSTOP are never blocked. (Sets are built from a
+ * sigset_t 1, not 1UL: a long is 32 bits on i686, K175, a set 64.) */
+#define UNBLOCKABLE (((sigset_t)1 << SIGKILL) | ((sigset_t)1 << SIGSTOP))
 /* SIGRTMIN to SIGRTMAX (sigqueue-1). */
-#define REALTIME (~((1UL << SIGRTMIN) - 1))
+#define REALTIME (~(((sigset_t)1 << SIGRTMIN) - 1))
 
 /* The signals kept pending here, with their infos (sigqueue-1): entries
  * for the signals in one of the sets - a thread's `pending` (its slot's
@@ -240,10 +264,10 @@ typedef char refusable_leaves_a_queue[REFUSABLE_INFOS > 0 && REFUSABLE_INFOS >= 
 #define ENTRY_SEQ(word) ((uint32_t)((word) >> 32))
 #define ENTRY_WORD(seq, state) (((uint64_t)(seq) << 32) | (state))
 struct kept_info {
-    uint64_t word;
+    aligned_u64 word;
     int where;
     int signal;
-    int64_t to;
+    aligned_i64 to;
     siginfo_t info;
 };
 static struct kept_info kept_infos[KEPT_INFOS];
@@ -257,8 +281,8 @@ static uint32_t kept_count;
  * it the kernel refused (a full queue): slots with one in their
  * `pending`, and signals with one in the process's. `retry_stranded`
  * sends them on once there may be room (finding 4). */
-static sigset_t stranded_slots; /* a bit for each slot */
-static sigset_t stranded_signals;
+static aligned_set stranded_slots; /* a bit for each slot */
+static aligned_set stranded_signals;
 
 static int valid(int signal)
 {
@@ -272,7 +296,7 @@ static int is_realtime(int signal)
 
 static sigset_t bit(int signal)
 {
-    return 1UL << signal;
+    return (sigset_t)1 << signal;
 }
 
 /* What a signal does when nothing was said: most end the program;
@@ -298,12 +322,12 @@ static int is_fault(int signal)
     return signal == SIGSEGV || signal == SIGBUS || signal == SIGILL || signal == SIGFPE;
 }
 
-static sigset_t load(sigset_t *set)
+static sigset_t load(aligned_set *set)
 {
     return __atomic_load_n(set, __ATOMIC_SEQ_CST);
 }
 
-#if defined(__x86_64__)
+#if defined(__x86_64__) || defined(__i386__)
 /* The bytes __taaj_signal_entry saves the vector registers in: xsave's
  * block for the parts the kernel turned on (CPUID leaf 13's EBX), when
  * it saves them with xsave (leaf 1's ECX bit 27, OSXSAVE) - which, with
@@ -459,7 +483,7 @@ static int put_info(int where, int signal, const siginfo_t *info, int64_t to, in
     return -1;
 }
 
-static uint64_t load64(uint64_t *word)
+static uint64_t load64(aligned_u64 *word)
 {
     return __atomic_load_n(word, __ATOMIC_SEQ_CST);
 }
@@ -624,7 +648,7 @@ static int kept_for(int where, int signal, int64_t to, int except)
 
 /* Every signal kept in `set` (the set `where`): its bits, and the
  * real-time signals' entries. */
-static sigset_t kept_in_set(sigset_t *set, int where)
+static sigset_t kept_in_set(aligned_set *set, int where)
 {
     return load(set) | realtime_kept(where);
 }
@@ -639,7 +663,7 @@ static sigset_t kept_in_set(sigset_t *set, int where)
  * A real-time one: an entry of its own - or, with none free, the bit
  * (libc's guess) unless `refuse`. 1 kept with its info, 0 without, -1
  * refused. */
-static int keep_in(sigset_t *set, int where, int signal, const siginfo_t *info, int64_t to, int64_t seq, int refuse)
+static int keep_in(aligned_set *set, int where, int signal, const siginfo_t *info, int64_t to, int64_t seq, int refuse)
 {
     uint32_t order = 0;
     int entry = put_info(where, signal, info, to, seq, refuse, &order);
@@ -706,7 +730,7 @@ static void take_entry(int entry, struct taken_one *one)
  * pending set an entry kept for the thread its slot had before is
  * dropped (finding 3): the next is taken; a standard signal's bit with
  * only such entries was theirs, and is gone with them. */
-static int take_from(sigset_t *set, int where, int signal, struct taken_one *one)
+static int take_from(aligned_set *set, int where, int signal, struct taken_one *one)
 {
     int had_bit = 0, dropped = 0;
     if (!is_realtime(signal)) {
@@ -815,14 +839,14 @@ static int another_takes(struct thread_signals *self, int signal)
  * or a handler's on this one), so the kernel is left with the last. */
 static void tell_kernel(void)
 {
-#if defined(__x86_64__)
+#if defined(__x86_64__) || defined(__i386__)
     find_xsave();
 #endif
     __atomic_fetch_add(&changes, 1, __ATOMIC_SEQ_CST);
     uint32_t seen;
     do {
         seen = load32(&changes);
-        sigset_t every = ~0UL;
+        sigset_t every = ~(sigset_t)0;
         for (int i = 0; i < SLOTS; i++)
             if (load32(&slots[i].used) == 1)
                 every &= load(&slots[i].blocked);
@@ -956,6 +980,7 @@ int __taaj_signal_thread_new(sigset_t *hold)
         __atomic_store_n(&slot->deferred, 0, __ATOMIC_SEQ_CST);
         __atomic_store_n(&slot->retake, 0, __ATOMIC_SEQ_CST);
         __atomic_store_n(&slot->handled, 0, __ATOMIC_SEQ_CST);
+        __atomic_store_n(&slot->restartless, 0, __ATOMIC_SEQ_CST);
         for (int signal = 0; signal < NSIG; signal++)
             __atomic_store_n(&slot->in_flight[signal], 0, __ATOMIC_SEQ_CST);
         /* A send to the thread this slot had is not this one's. */
@@ -1090,6 +1115,10 @@ static void deliver(int signal, void *context, const siginfo_t *info)
      * the entry, every other signal kept off it until it made a call. */
     if ((extra & ~before) || context)
         tell_kernel();
+    /* Counted before `handled`: a wait that sees `handled` move and
+     * looks at this then sees it moved too (interrupt.rs's Rule). */
+    if (!(action.sa_flags & SA_RESTART))
+        __atomic_fetch_add(&self->restartless, 1, __ATOMIC_SEQ_CST);
     __atomic_fetch_add(&self->handled, 1, __ATOMIC_SEQ_CST);
     /* A sigtimedwait on this thread that has looked at `handled` but not
      * yet slept must not sleep through this: its wait on `kept` then
@@ -1115,7 +1144,7 @@ static void deliver(int signal, void *context, const siginfo_t *info)
 
 /* Takes `signal` out of `set` (the set `where`) and runs it, with its
  * info, if it was there: 1 if it was. */
-static int deliver_from(sigset_t *set, int where, int signal)
+static int deliver_from(aligned_set *set, int where, int signal)
 {
     struct taken_one one;
     if (!take_from(set, where, signal, &one))
@@ -1544,7 +1573,18 @@ void __taaj_signal_run_waiting(void)
  * with whatever was left on it, and xsave64 writes XSTATE_BV's bits
  * only for the parts it saves (keeping the others) and leaves the rest
  * of the header alone, while xrstor64 faults on a bit XCR0 lacks or on
- * anything but 0 after XSTATE_BV. */
+ * anything but 0 after XSTATE_BV.
+ *
+ * Debuggers unwind through it (k262-4): LLDB on TheTaaJ takes a frame
+ * of __taaj_signal_entry for a signal's, and finds the interrupted
+ * code's registers in the context - from the stack pointer before the
+ * instruction at offset 4, from rbx (x19) after it (PlatformTaaJ's
+ * GetTrapHandlerUnwindPlan, ports/llvm/lldb). So the context's address
+ * stays in rbx (x19) from offset 4 to the end, and the stack pointer
+ * stays at the context until then: a change to the first instructions
+ * changes that plan too. Its labels are numbered, not named: a named one
+ * is a symbol, and lldb took the return from the C code for a function
+ * of that name's (`__taaj_signal_fxsave + 17`), not this one's. */
 #if defined(__x86_64__)
 __asm__(".text\n"
         ".global __taaj_signal_entry\n"
@@ -1554,7 +1594,7 @@ __asm__(".text\n"
         "    mov %rsi, %rbx\n"          /* the context, across the call (rbx is saved in it) */
         "    mov __taaj_signal_xsave(%rip), %rcx\n"
         "    test %rcx, %rcx\n"
-        "    jz __taaj_signal_fxsave\n"
+        "    jz 1f\n"                  /* fxsave instead */
         "    sub %rcx, %rsp\n"          /* xsave's block, 64-byte aligned */
         "    and $-64, %rsp\n"
         "    xor %eax, %eax\n"          /* its whole header: 0 */
@@ -1573,16 +1613,100 @@ __asm__(".text\n"
         "    mov $-1, %eax\n"
         "    mov $-1, %edx\n"
         "    .byte 0x48, 0x0f, 0xae, 0x2c, 0x24\n" /* xrstor64 (%rsp) */
-        "    jmp __taaj_signal_back\n"
-        "__taaj_signal_fxsave:\n"
+        "    jmp 2f\n"
+        "1:\n"
         "    sub $512, %rsp\n"          /* fxsave's 512 bytes, still 16-byte aligned */
         "    .byte 0x48, 0x0f, 0xae, 0x04, 0x24\n" /* fxsave64 (%rsp) */
         "    call __taaj_signal_dispatch\n"
         "    .byte 0x48, 0x0f, 0xae, 0x0c, 0x24\n" /* fxrstor64 (%rsp) */
-        "__taaj_signal_back:\n"
+        "2:\n"
         "    mov %rbx, %rdi\n"
         "    mov $37, %eax\n"
         "    syscall\n"
+        "    ud2\n");
+#elif defined(__i386__)
+/* i686 (K175): the kernel enters with the signal in eax and the context
+ * in edx - its registers, not the stack, as on the 64-bit CPUs; k175-5's
+ * delivery is to match - and the stack pointer at the context, 16-byte
+ * aligned. __taaj_signal_dispatch is called the i386 way, its two
+ * arguments on the stack. ebx keeps the context and edi the FP block
+ * across the call (both callee-saved; the kernel puts every register
+ * back at signal_return anyway). __taaj_signal_xsave is read relative
+ * to a label: i686 has no rip-relative address, and the code stays
+ * position-independent. The instructions are written as their 32-bit
+ * encodings, as the 64-bit ones above. signal_return (37) is the 32-bit
+ * trap (abi::ARGUMENTS): int 0x80, the number in eax, in ebx the address
+ * of the six u64 arguments - here the context, then zeros. */
+__asm__(".text\n"
+        ".global __taaj_signal_entry\n"
+        ".type __taaj_signal_entry, @function\n"
+        "__taaj_signal_entry:\n"
+        "    cld\n"
+        "    mov %edx, %ebx\n"          /* the context */
+        "    mov %eax, %esi\n"          /* the signal */
+        "    call 1f\n"
+        "1:  pop %ecx\n"
+        "    mov __taaj_signal_xsave-1b(%ecx), %ecx\n" /* its low half: the size is small */
+        "    test %ecx, %ecx\n"
+        "    jz 2f\n"
+        "    sub %ecx, %esp\n"          /* xsave's block, 64-byte aligned */
+        "    and $-64, %esp\n"
+        "    xor %eax, %eax\n"          /* its whole header: 0 */
+        "    mov %eax, 512(%esp)\n"
+        "    mov %eax, 516(%esp)\n"
+        "    mov %eax, 520(%esp)\n"
+        "    mov %eax, 524(%esp)\n"
+        "    mov %eax, 528(%esp)\n"
+        "    mov %eax, 532(%esp)\n"
+        "    mov %eax, 536(%esp)\n"
+        "    mov %eax, 540(%esp)\n"
+        "    mov %eax, 544(%esp)\n"
+        "    mov %eax, 548(%esp)\n"
+        "    mov %eax, 552(%esp)\n"
+        "    mov %eax, 556(%esp)\n"
+        "    mov %eax, 560(%esp)\n"
+        "    mov %eax, 564(%esp)\n"
+        "    mov %eax, 568(%esp)\n"
+        "    mov %eax, 572(%esp)\n"
+        "    mov $-1, %eax\n"           /* every part the kernel turned on */
+        "    mov $-1, %edx\n"
+        "    .byte 0x0f, 0xae, 0x24, 0x24\n" /* xsave (%esp) */
+        "    mov %esp, %edi\n"
+        "    sub $8, %esp\n"            /* 16-byte aligned at the call */
+        "    push %ebx\n"
+        "    push %esi\n"
+        "    call __taaj_signal_dispatch\n"
+        "    mov %edi, %esp\n"
+        "    mov $-1, %eax\n"
+        "    mov $-1, %edx\n"
+        "    .byte 0x0f, 0xae, 0x2c, 0x24\n" /* xrstor (%esp) */
+        "    jmp 3f\n"
+        "2:  sub $512, %esp\n"          /* fxsave's 512 bytes, still 16-byte aligned */
+        "    .byte 0x0f, 0xae, 0x04, 0x24\n" /* fxsave (%esp) */
+        "    mov %esp, %edi\n"
+        "    sub $8, %esp\n"
+        "    push %ebx\n"
+        "    push %esi\n"
+        "    call __taaj_signal_dispatch\n"
+        "    mov %edi, %esp\n"
+        "    .byte 0x0f, 0xae, 0x0c, 0x24\n" /* fxrstor (%esp) */
+        "3:  sub $48, %esp\n"           /* signal_return's six arguments */
+        "    mov %ebx, (%esp)\n"
+        "    xor %eax, %eax\n"
+        "    mov %eax, 4(%esp)\n"
+        "    mov %eax, 8(%esp)\n"
+        "    mov %eax, 12(%esp)\n"
+        "    mov %eax, 16(%esp)\n"
+        "    mov %eax, 20(%esp)\n"
+        "    mov %eax, 24(%esp)\n"
+        "    mov %eax, 28(%esp)\n"
+        "    mov %eax, 32(%esp)\n"
+        "    mov %eax, 36(%esp)\n"
+        "    mov %eax, 40(%esp)\n"
+        "    mov %eax, 44(%esp)\n"
+        "    mov %esp, %ebx\n"
+        "    mov $37, %eax\n"
+        "    int $0x80\n"
         "    ud2\n");
 #elif defined(__aarch64__)
 __asm__(".text\n"
@@ -1642,7 +1766,34 @@ __asm__(".text\n"
  * change the interrupted code's. If this thread never used FP before
  * (sstatus.FS off), the first fsd traps and the kernel turns the
  * registers on, zeroed - one trap, and nothing else changes. 272
- * bytes: fcsr, the 32 registers, and 8 to keep sp a multiple of 16. */
+ * bytes: fcsr, the 32 registers, and 8 to keep sp a multiple of 16.
+ * RV32 (K175, k175-rv32-2): fcsr in 4 of its 8 bytes, and
+ * signal_return's argument is the address of the six u64 arguments
+ * (abi::ARGUMENTS, as every 32-bit CPU's call): the context, then zeros,
+ * on the stack. */
+#if __riscv_xlen == 32
+#define TAAJ_RV_FCSR_SAVE "    sw t0, 0(sp)\n"
+#define TAAJ_RV_FCSR_LOAD "    lw t0, 0(sp)\n"
+#define TAAJ_RV_RETURN_ARGUMENT \
+    "    addi sp, sp, -48\n" \
+    "    sw s1, 0(sp)\n" \
+    "    sw zero, 4(sp)\n" \
+    "    sw zero, 8(sp)\n" \
+    "    sw zero, 12(sp)\n" \
+    "    sw zero, 16(sp)\n" \
+    "    sw zero, 20(sp)\n" \
+    "    sw zero, 24(sp)\n" \
+    "    sw zero, 28(sp)\n" \
+    "    sw zero, 32(sp)\n" \
+    "    sw zero, 36(sp)\n" \
+    "    sw zero, 40(sp)\n" \
+    "    sw zero, 44(sp)\n" \
+    "    mv a0, sp\n"
+#else
+#define TAAJ_RV_FCSR_SAVE "    sd t0, 0(sp)\n"
+#define TAAJ_RV_FCSR_LOAD "    ld t0, 0(sp)\n"
+#define TAAJ_RV_RETURN_ARGUMENT "    mv a0, s1\n"
+#endif
 __asm__(".text\n"
         ".global __taaj_signal_entry\n"
         ".type __taaj_signal_entry, %function\n"
@@ -1682,9 +1833,9 @@ __asm__(".text\n"
         "    fsd f30, 248(sp)\n"
         "    fsd f31, 256(sp)\n"
         "    frcsr t0\n"
-        "    sd t0, 0(sp)\n"
+        TAAJ_RV_FCSR_SAVE
         "    call __taaj_signal_dispatch\n"
-        "    ld t0, 0(sp)\n"
+        TAAJ_RV_FCSR_LOAD
         "    fscsr t0\n"
         "    fld f0, 8(sp)\n"
         "    fld f1, 16(sp)\n"
@@ -1718,10 +1869,617 @@ __asm__(".text\n"
         "    fld f29, 240(sp)\n"
         "    fld f30, 248(sp)\n"
         "    fld f31, 256(sp)\n"
-        "    mv a0, s1\n"
+        TAAJ_RV_RETURN_ARGUMENT
         "    li a7, 37\n"
         "    ecall\n"
         "    ebreak\n");
+#elif defined(__s390x__)
+/* s390x (K172, k172-4): the kernel enters with r2 the signal, r3 the
+ * context and r15 the context's address (signals.rs: the context is the
+ * top of the stack it gives). The FP state is kept around the handler,
+ * as on RISC-V: the kernel's context holds r0-r15 only. 680 bytes: the
+ * 160 of the ABI's register save area at the stack pointer, which the
+ * called function may write, then the FPC (8, keeping 8-byte alignment)
+ * and 512 for the registers. Where the kernel keeps v0-v31 (k172-6:
+ * AT_HWCAP's VXRS, `__taaj_signal_vectors`), all 32 vectors - f0-f15
+ * are v0-v15's left halves, and the right halves and v16-v31 are the
+ * interrupted code's too, which a handler built for z13 may change;
+ * else f0-f15, each where its vector's place is. r11 holds which across
+ * the handler (the kernel's context has the program's r11). The system
+ * call is s390x's: `svc 0`, its number in r1, the context in r2. The
+ * halfword 0 after it is an illegal instruction, never reached. */
+__attribute__((visibility("hidden"))) unsigned char __taaj_signal_vectors;
+__asm__(".text\n"
+        ".global __taaj_signal_entry\n"
+        ".type __taaj_signal_entry, @function\n"
+        "__taaj_signal_entry:\n"
+        "    lgr %r10, %r3\n"          /* the context, across the call (r10 is saved in it) */
+        "    aghi %r15, -680\n"
+        "    stfpc 160(%r15)\n"
+        "    larl %r1, __taaj_signal_vectors\n"
+        "    llgc %r11, 0(%r1)\n"
+        "    ltgr %r11, %r11\n"
+        "    je 1f\n"
+        "    .machine push\n"
+        "    .machine z13\n"
+        "    vstm %v0, %v15, 168(%r15)\n"
+        "    vstm %v16, %v31, 424(%r15)\n"
+        "    .machine pop\n"
+        "    j 2f\n"
+        "1:\n"
+        "    std %f0, 168(%r15)\n"
+        "    std %f1, 184(%r15)\n"
+        "    std %f2, 200(%r15)\n"
+        "    std %f3, 216(%r15)\n"
+        "    std %f4, 232(%r15)\n"
+        "    std %f5, 248(%r15)\n"
+        "    std %f6, 264(%r15)\n"
+        "    std %f7, 280(%r15)\n"
+        "    std %f8, 296(%r15)\n"
+        "    std %f9, 312(%r15)\n"
+        "    std %f10, 328(%r15)\n"
+        "    std %f11, 344(%r15)\n"
+        "    std %f12, 360(%r15)\n"
+        "    std %f13, 376(%r15)\n"
+        "    std %f14, 392(%r15)\n"
+        "    std %f15, 408(%r15)\n"
+        "2:\n"
+        "    brasl %r14, __taaj_signal_dispatch\n"
+        "    lfpc 160(%r15)\n"
+        "    ltgr %r11, %r11\n"
+        "    je 3f\n"
+        "    .machine push\n"
+        "    .machine z13\n"
+        "    vlm %v0, %v15, 168(%r15)\n"
+        "    vlm %v16, %v31, 424(%r15)\n"
+        "    .machine pop\n"
+        "    j 4f\n"
+        "3:\n"
+        "    ld %f0, 168(%r15)\n"
+        "    ld %f1, 184(%r15)\n"
+        "    ld %f2, 200(%r15)\n"
+        "    ld %f3, 216(%r15)\n"
+        "    ld %f4, 232(%r15)\n"
+        "    ld %f5, 248(%r15)\n"
+        "    ld %f6, 264(%r15)\n"
+        "    ld %f7, 280(%r15)\n"
+        "    ld %f8, 296(%r15)\n"
+        "    ld %f9, 312(%r15)\n"
+        "    ld %f10, 328(%r15)\n"
+        "    ld %f11, 344(%r15)\n"
+        "    ld %f12, 360(%r15)\n"
+        "    ld %f13, 376(%r15)\n"
+        "    ld %f14, 392(%r15)\n"
+        "    ld %f15, 408(%r15)\n"
+        "4:\n"
+        "    lgr %r2, %r10\n"
+        "    lghi %r1, 37\n"
+        "    svc 0\n"
+        "    .short 0\n");
+#elif defined(__mips64)
+/* MIPS64 (K173, k173-7), n64: the kernel enters with a0 the signal, a1
+ * the context, sp the context's address and t9 the entry's own (as a
+ * call through a register: position-independent code finds its GOT
+ * from it, so gp is computed first). f0-f31 and the FCSR are kept
+ * around the handler, as on RISC-V: the kernel's context holds r1-r31
+ * only. 272 bytes: the FCSR, the 32 registers (64 bits each: n64's
+ * FR=1), and 8 to keep sp a multiple of 16. The delay slots are filled
+ * here (noreorder). The system call is n64's: `syscall`, its number in
+ * v0, the context in a0. `break` after it is never reached. */
+__asm__(".text\n"
+        ".set push\n"
+        ".set noreorder\n"
+        ".global __taaj_signal_entry\n"
+        ".type __taaj_signal_entry, @function\n"
+        "__taaj_signal_entry:\n"
+        "    lui $gp, %hi(%neg(%gp_rel(__taaj_signal_entry)))\n"
+        "    daddu $gp, $gp, $25\n"
+        "    daddiu $gp, $gp, %lo(%neg(%gp_rel(__taaj_signal_entry)))\n"
+        "    move $16, $5\n"           /* the context, across the call (s0 is saved in it) */
+        "    daddiu $sp, $sp, -272\n"
+        "    cfc1 $8, $31\n"
+        "    sd $8, 0($sp)\n"
+        "    sdc1 $f0, 8($sp)\n"
+        "    sdc1 $f1, 16($sp)\n"
+        "    sdc1 $f2, 24($sp)\n"
+        "    sdc1 $f3, 32($sp)\n"
+        "    sdc1 $f4, 40($sp)\n"
+        "    sdc1 $f5, 48($sp)\n"
+        "    sdc1 $f6, 56($sp)\n"
+        "    sdc1 $f7, 64($sp)\n"
+        "    sdc1 $f8, 72($sp)\n"
+        "    sdc1 $f9, 80($sp)\n"
+        "    sdc1 $f10, 88($sp)\n"
+        "    sdc1 $f11, 96($sp)\n"
+        "    sdc1 $f12, 104($sp)\n"
+        "    sdc1 $f13, 112($sp)\n"
+        "    sdc1 $f14, 120($sp)\n"
+        "    sdc1 $f15, 128($sp)\n"
+        "    sdc1 $f16, 136($sp)\n"
+        "    sdc1 $f17, 144($sp)\n"
+        "    sdc1 $f18, 152($sp)\n"
+        "    sdc1 $f19, 160($sp)\n"
+        "    sdc1 $f20, 168($sp)\n"
+        "    sdc1 $f21, 176($sp)\n"
+        "    sdc1 $f22, 184($sp)\n"
+        "    sdc1 $f23, 192($sp)\n"
+        "    sdc1 $f24, 200($sp)\n"
+        "    sdc1 $f25, 208($sp)\n"
+        "    sdc1 $f26, 216($sp)\n"
+        "    sdc1 $f27, 224($sp)\n"
+        "    sdc1 $f28, 232($sp)\n"
+        "    sdc1 $f29, 240($sp)\n"
+        "    sdc1 $f30, 248($sp)\n"
+        "    sdc1 $f31, 256($sp)\n"
+        "    lui $25, %call_hi(__taaj_signal_dispatch)\n"
+        "    daddu $25, $25, $gp\n"
+        "    ld $25, %call_lo(__taaj_signal_dispatch)($25)\n"
+        "    jalr $25\n"
+        "    nop\n"
+        "    ld $8, 0($sp)\n"
+        "    ctc1 $8, $31\n"
+        "    ldc1 $f0, 8($sp)\n"
+        "    ldc1 $f1, 16($sp)\n"
+        "    ldc1 $f2, 24($sp)\n"
+        "    ldc1 $f3, 32($sp)\n"
+        "    ldc1 $f4, 40($sp)\n"
+        "    ldc1 $f5, 48($sp)\n"
+        "    ldc1 $f6, 56($sp)\n"
+        "    ldc1 $f7, 64($sp)\n"
+        "    ldc1 $f8, 72($sp)\n"
+        "    ldc1 $f9, 80($sp)\n"
+        "    ldc1 $f10, 88($sp)\n"
+        "    ldc1 $f11, 96($sp)\n"
+        "    ldc1 $f12, 104($sp)\n"
+        "    ldc1 $f13, 112($sp)\n"
+        "    ldc1 $f14, 120($sp)\n"
+        "    ldc1 $f15, 128($sp)\n"
+        "    ldc1 $f16, 136($sp)\n"
+        "    ldc1 $f17, 144($sp)\n"
+        "    ldc1 $f18, 152($sp)\n"
+        "    ldc1 $f19, 160($sp)\n"
+        "    ldc1 $f20, 168($sp)\n"
+        "    ldc1 $f21, 176($sp)\n"
+        "    ldc1 $f22, 184($sp)\n"
+        "    ldc1 $f23, 192($sp)\n"
+        "    ldc1 $f24, 200($sp)\n"
+        "    ldc1 $f25, 208($sp)\n"
+        "    ldc1 $f26, 216($sp)\n"
+        "    ldc1 $f27, 224($sp)\n"
+        "    ldc1 $f28, 232($sp)\n"
+        "    ldc1 $f29, 240($sp)\n"
+        "    ldc1 $f30, 248($sp)\n"
+        "    ldc1 $f31, 256($sp)\n"
+        "    move $4, $16\n"
+        "    li $2, 37\n"
+        "    syscall\n"
+        "    break\n"
+        ".set pop\n");
+#elif defined(__sparc__) && defined(__arch64__)
+/* SPARC64 (K173, k173-7): the kernel enters as if the handler had been
+ * called - %o0 the signal, %o1 the context, %sp (biased by 2047) a
+ * minimal frame below the context, every window of the program written
+ * to its stack (TheKernel's traps.rs, `enter`). The entry takes a window
+ * of its own: 176 bytes for its window's save area and a callee's
+ * arguments, then %fsr and the 32 double registers (%f0-%f62) - every FP
+ * register, none of which SPARC's ABI has a callee keep, and the
+ * kernel's context holds the integer registers only - 448 in all, a
+ * multiple of 16. The system call: `ta 0x6d`, its number in %g1, the
+ * context in %o0. `illtrap` after it is never reached. */
+__asm__(".text\n"
+        ".global __taaj_signal_entry\n"
+        ".type __taaj_signal_entry, #function\n"
+        "__taaj_signal_entry:\n"
+        "    save %sp, -448, %sp\n"
+        "    stx %fsr, [%sp + 2223]\n"
+        "    std %f0, [%sp + 2231]\n"
+        "    std %f2, [%sp + 2239]\n"
+        "    std %f4, [%sp + 2247]\n"
+        "    std %f6, [%sp + 2255]\n"
+        "    std %f8, [%sp + 2263]\n"
+        "    std %f10, [%sp + 2271]\n"
+        "    std %f12, [%sp + 2279]\n"
+        "    std %f14, [%sp + 2287]\n"
+        "    std %f16, [%sp + 2295]\n"
+        "    std %f18, [%sp + 2303]\n"
+        "    std %f20, [%sp + 2311]\n"
+        "    std %f22, [%sp + 2319]\n"
+        "    std %f24, [%sp + 2327]\n"
+        "    std %f26, [%sp + 2335]\n"
+        "    std %f28, [%sp + 2343]\n"
+        "    std %f30, [%sp + 2351]\n"
+        "    std %f32, [%sp + 2359]\n"
+        "    std %f34, [%sp + 2367]\n"
+        "    std %f36, [%sp + 2375]\n"
+        "    std %f38, [%sp + 2383]\n"
+        "    std %f40, [%sp + 2391]\n"
+        "    std %f42, [%sp + 2399]\n"
+        "    std %f44, [%sp + 2407]\n"
+        "    std %f46, [%sp + 2415]\n"
+        "    std %f48, [%sp + 2423]\n"
+        "    std %f50, [%sp + 2431]\n"
+        "    std %f52, [%sp + 2439]\n"
+        "    std %f54, [%sp + 2447]\n"
+        "    std %f56, [%sp + 2455]\n"
+        "    std %f58, [%sp + 2463]\n"
+        "    std %f60, [%sp + 2471]\n"
+        "    std %f62, [%sp + 2479]\n"
+        "    mov %i0, %o0\n"
+        "    call __taaj_signal_dispatch\n"
+        "    mov %i1, %o1\n"            /* in the delay slot */
+        "    ldx [%sp + 2223], %fsr\n"
+        "    ldd [%sp + 2231], %f0\n"
+        "    ldd [%sp + 2239], %f2\n"
+        "    ldd [%sp + 2247], %f4\n"
+        "    ldd [%sp + 2255], %f6\n"
+        "    ldd [%sp + 2263], %f8\n"
+        "    ldd [%sp + 2271], %f10\n"
+        "    ldd [%sp + 2279], %f12\n"
+        "    ldd [%sp + 2287], %f14\n"
+        "    ldd [%sp + 2295], %f16\n"
+        "    ldd [%sp + 2303], %f18\n"
+        "    ldd [%sp + 2311], %f20\n"
+        "    ldd [%sp + 2319], %f22\n"
+        "    ldd [%sp + 2327], %f24\n"
+        "    ldd [%sp + 2335], %f26\n"
+        "    ldd [%sp + 2343], %f28\n"
+        "    ldd [%sp + 2351], %f30\n"
+        "    ldd [%sp + 2359], %f32\n"
+        "    ldd [%sp + 2367], %f34\n"
+        "    ldd [%sp + 2375], %f36\n"
+        "    ldd [%sp + 2383], %f38\n"
+        "    ldd [%sp + 2391], %f40\n"
+        "    ldd [%sp + 2399], %f42\n"
+        "    ldd [%sp + 2407], %f44\n"
+        "    ldd [%sp + 2415], %f46\n"
+        "    ldd [%sp + 2423], %f48\n"
+        "    ldd [%sp + 2431], %f50\n"
+        "    ldd [%sp + 2439], %f52\n"
+        "    ldd [%sp + 2447], %f54\n"
+        "    ldd [%sp + 2455], %f56\n"
+        "    ldd [%sp + 2463], %f58\n"
+        "    ldd [%sp + 2471], %f60\n"
+        "    ldd [%sp + 2479], %f62\n"
+        "    mov %i1, %o0\n"
+        "    mov 37, %g1\n"
+        "    ta 0x6d\n"
+        "    illtrap 0\n");
+#elif defined(__powerpc64__)
+/* PowerPC64 little-endian (K171, k171-2): ELFv2. The kernel enters
+ * with r3 the signal, r4 the context, r12 this entry's address (the TOC
+ * is made from it, as every global entry does) and r1 32 bytes below
+ * the context, a frame header of its own (arch/powerpc64/traps.rs).
+ * The kernel's context holds the general registers only; the FP, VMX
+ * and VSX registers - all 64 VSX registers, which hold the 32 FP and 32
+ * vector ones - FPSCR and VSCR are kept here around the handler, as
+ * RISC-V's f-registers are. The frame: the 32-byte header, the 64
+ * registers 16 bytes each (stxvd2x and lxvd2x, a pair that gives back
+ * what it took), FPSCR (through f0, once it is saved) and VSCR (through
+ * v0): 1088 bytes, 16-aligned. r31 keeps the context across the call:
+ * signal_return gives every general register back from it anyway. The
+ * system call is `sc`, its number in r0, the context in r3; the `trap`
+ * after it is never reached. */
+__asm__(".text\n"
+        ".global __taaj_signal_entry\n"
+        ".type __taaj_signal_entry, @function\n"
+        "__taaj_signal_entry:\n"
+        "    addis 2, 12, .TOC.-__taaj_signal_entry@ha\n"
+        "    addi 2, 2, .TOC.-__taaj_signal_entry@l\n"
+        "    .localentry __taaj_signal_entry, .-__taaj_signal_entry\n"
+        "    mr 31, 4\n"
+        "    stdu 1, -1088(1)\n"
+        "    li 11, 32\n"
+        "    stxvd2x 0, 1, 11\n"
+        "    li 11, 48\n"
+        "    stxvd2x 1, 1, 11\n"
+        "    li 11, 64\n"
+        "    stxvd2x 2, 1, 11\n"
+        "    li 11, 80\n"
+        "    stxvd2x 3, 1, 11\n"
+        "    li 11, 96\n"
+        "    stxvd2x 4, 1, 11\n"
+        "    li 11, 112\n"
+        "    stxvd2x 5, 1, 11\n"
+        "    li 11, 128\n"
+        "    stxvd2x 6, 1, 11\n"
+        "    li 11, 144\n"
+        "    stxvd2x 7, 1, 11\n"
+        "    li 11, 160\n"
+        "    stxvd2x 8, 1, 11\n"
+        "    li 11, 176\n"
+        "    stxvd2x 9, 1, 11\n"
+        "    li 11, 192\n"
+        "    stxvd2x 10, 1, 11\n"
+        "    li 11, 208\n"
+        "    stxvd2x 11, 1, 11\n"
+        "    li 11, 224\n"
+        "    stxvd2x 12, 1, 11\n"
+        "    li 11, 240\n"
+        "    stxvd2x 13, 1, 11\n"
+        "    li 11, 256\n"
+        "    stxvd2x 14, 1, 11\n"
+        "    li 11, 272\n"
+        "    stxvd2x 15, 1, 11\n"
+        "    li 11, 288\n"
+        "    stxvd2x 16, 1, 11\n"
+        "    li 11, 304\n"
+        "    stxvd2x 17, 1, 11\n"
+        "    li 11, 320\n"
+        "    stxvd2x 18, 1, 11\n"
+        "    li 11, 336\n"
+        "    stxvd2x 19, 1, 11\n"
+        "    li 11, 352\n"
+        "    stxvd2x 20, 1, 11\n"
+        "    li 11, 368\n"
+        "    stxvd2x 21, 1, 11\n"
+        "    li 11, 384\n"
+        "    stxvd2x 22, 1, 11\n"
+        "    li 11, 400\n"
+        "    stxvd2x 23, 1, 11\n"
+        "    li 11, 416\n"
+        "    stxvd2x 24, 1, 11\n"
+        "    li 11, 432\n"
+        "    stxvd2x 25, 1, 11\n"
+        "    li 11, 448\n"
+        "    stxvd2x 26, 1, 11\n"
+        "    li 11, 464\n"
+        "    stxvd2x 27, 1, 11\n"
+        "    li 11, 480\n"
+        "    stxvd2x 28, 1, 11\n"
+        "    li 11, 496\n"
+        "    stxvd2x 29, 1, 11\n"
+        "    li 11, 512\n"
+        "    stxvd2x 30, 1, 11\n"
+        "    li 11, 528\n"
+        "    stxvd2x 31, 1, 11\n"
+        "    li 11, 544\n"
+        "    stxvd2x 32, 1, 11\n"
+        "    li 11, 560\n"
+        "    stxvd2x 33, 1, 11\n"
+        "    li 11, 576\n"
+        "    stxvd2x 34, 1, 11\n"
+        "    li 11, 592\n"
+        "    stxvd2x 35, 1, 11\n"
+        "    li 11, 608\n"
+        "    stxvd2x 36, 1, 11\n"
+        "    li 11, 624\n"
+        "    stxvd2x 37, 1, 11\n"
+        "    li 11, 640\n"
+        "    stxvd2x 38, 1, 11\n"
+        "    li 11, 656\n"
+        "    stxvd2x 39, 1, 11\n"
+        "    li 11, 672\n"
+        "    stxvd2x 40, 1, 11\n"
+        "    li 11, 688\n"
+        "    stxvd2x 41, 1, 11\n"
+        "    li 11, 704\n"
+        "    stxvd2x 42, 1, 11\n"
+        "    li 11, 720\n"
+        "    stxvd2x 43, 1, 11\n"
+        "    li 11, 736\n"
+        "    stxvd2x 44, 1, 11\n"
+        "    li 11, 752\n"
+        "    stxvd2x 45, 1, 11\n"
+        "    li 11, 768\n"
+        "    stxvd2x 46, 1, 11\n"
+        "    li 11, 784\n"
+        "    stxvd2x 47, 1, 11\n"
+        "    li 11, 800\n"
+        "    stxvd2x 48, 1, 11\n"
+        "    li 11, 816\n"
+        "    stxvd2x 49, 1, 11\n"
+        "    li 11, 832\n"
+        "    stxvd2x 50, 1, 11\n"
+        "    li 11, 848\n"
+        "    stxvd2x 51, 1, 11\n"
+        "    li 11, 864\n"
+        "    stxvd2x 52, 1, 11\n"
+        "    li 11, 880\n"
+        "    stxvd2x 53, 1, 11\n"
+        "    li 11, 896\n"
+        "    stxvd2x 54, 1, 11\n"
+        "    li 11, 912\n"
+        "    stxvd2x 55, 1, 11\n"
+        "    li 11, 928\n"
+        "    stxvd2x 56, 1, 11\n"
+        "    li 11, 944\n"
+        "    stxvd2x 57, 1, 11\n"
+        "    li 11, 960\n"
+        "    stxvd2x 58, 1, 11\n"
+        "    li 11, 976\n"
+        "    stxvd2x 59, 1, 11\n"
+        "    li 11, 992\n"
+        "    stxvd2x 60, 1, 11\n"
+        "    li 11, 1008\n"
+        "    stxvd2x 61, 1, 11\n"
+        "    li 11, 1024\n"
+        "    stxvd2x 62, 1, 11\n"
+        "    li 11, 1040\n"
+        "    stxvd2x 63, 1, 11\n"
+        "    mffs 0\n"
+        "    stfd 0, 1056(1)\n"
+        "    mfvscr 0\n"
+        "    li 11, 1072\n"
+        "    stvx 0, 1, 11\n"
+        "    bl __taaj_signal_dispatch\n"
+        "    nop\n"
+        "    li 11, 1072\n"
+        "    lvx 0, 1, 11\n"
+        "    mtvscr 0\n"
+        "    lfd 0, 1056(1)\n"
+        "    mtfsf 0xff, 0\n"
+        "    li 11, 32\n"
+        "    lxvd2x 0, 1, 11\n"
+        "    li 11, 48\n"
+        "    lxvd2x 1, 1, 11\n"
+        "    li 11, 64\n"
+        "    lxvd2x 2, 1, 11\n"
+        "    li 11, 80\n"
+        "    lxvd2x 3, 1, 11\n"
+        "    li 11, 96\n"
+        "    lxvd2x 4, 1, 11\n"
+        "    li 11, 112\n"
+        "    lxvd2x 5, 1, 11\n"
+        "    li 11, 128\n"
+        "    lxvd2x 6, 1, 11\n"
+        "    li 11, 144\n"
+        "    lxvd2x 7, 1, 11\n"
+        "    li 11, 160\n"
+        "    lxvd2x 8, 1, 11\n"
+        "    li 11, 176\n"
+        "    lxvd2x 9, 1, 11\n"
+        "    li 11, 192\n"
+        "    lxvd2x 10, 1, 11\n"
+        "    li 11, 208\n"
+        "    lxvd2x 11, 1, 11\n"
+        "    li 11, 224\n"
+        "    lxvd2x 12, 1, 11\n"
+        "    li 11, 240\n"
+        "    lxvd2x 13, 1, 11\n"
+        "    li 11, 256\n"
+        "    lxvd2x 14, 1, 11\n"
+        "    li 11, 272\n"
+        "    lxvd2x 15, 1, 11\n"
+        "    li 11, 288\n"
+        "    lxvd2x 16, 1, 11\n"
+        "    li 11, 304\n"
+        "    lxvd2x 17, 1, 11\n"
+        "    li 11, 320\n"
+        "    lxvd2x 18, 1, 11\n"
+        "    li 11, 336\n"
+        "    lxvd2x 19, 1, 11\n"
+        "    li 11, 352\n"
+        "    lxvd2x 20, 1, 11\n"
+        "    li 11, 368\n"
+        "    lxvd2x 21, 1, 11\n"
+        "    li 11, 384\n"
+        "    lxvd2x 22, 1, 11\n"
+        "    li 11, 400\n"
+        "    lxvd2x 23, 1, 11\n"
+        "    li 11, 416\n"
+        "    lxvd2x 24, 1, 11\n"
+        "    li 11, 432\n"
+        "    lxvd2x 25, 1, 11\n"
+        "    li 11, 448\n"
+        "    lxvd2x 26, 1, 11\n"
+        "    li 11, 464\n"
+        "    lxvd2x 27, 1, 11\n"
+        "    li 11, 480\n"
+        "    lxvd2x 28, 1, 11\n"
+        "    li 11, 496\n"
+        "    lxvd2x 29, 1, 11\n"
+        "    li 11, 512\n"
+        "    lxvd2x 30, 1, 11\n"
+        "    li 11, 528\n"
+        "    lxvd2x 31, 1, 11\n"
+        "    li 11, 544\n"
+        "    lxvd2x 32, 1, 11\n"
+        "    li 11, 560\n"
+        "    lxvd2x 33, 1, 11\n"
+        "    li 11, 576\n"
+        "    lxvd2x 34, 1, 11\n"
+        "    li 11, 592\n"
+        "    lxvd2x 35, 1, 11\n"
+        "    li 11, 608\n"
+        "    lxvd2x 36, 1, 11\n"
+        "    li 11, 624\n"
+        "    lxvd2x 37, 1, 11\n"
+        "    li 11, 640\n"
+        "    lxvd2x 38, 1, 11\n"
+        "    li 11, 656\n"
+        "    lxvd2x 39, 1, 11\n"
+        "    li 11, 672\n"
+        "    lxvd2x 40, 1, 11\n"
+        "    li 11, 688\n"
+        "    lxvd2x 41, 1, 11\n"
+        "    li 11, 704\n"
+        "    lxvd2x 42, 1, 11\n"
+        "    li 11, 720\n"
+        "    lxvd2x 43, 1, 11\n"
+        "    li 11, 736\n"
+        "    lxvd2x 44, 1, 11\n"
+        "    li 11, 752\n"
+        "    lxvd2x 45, 1, 11\n"
+        "    li 11, 768\n"
+        "    lxvd2x 46, 1, 11\n"
+        "    li 11, 784\n"
+        "    lxvd2x 47, 1, 11\n"
+        "    li 11, 800\n"
+        "    lxvd2x 48, 1, 11\n"
+        "    li 11, 816\n"
+        "    lxvd2x 49, 1, 11\n"
+        "    li 11, 832\n"
+        "    lxvd2x 50, 1, 11\n"
+        "    li 11, 848\n"
+        "    lxvd2x 51, 1, 11\n"
+        "    li 11, 864\n"
+        "    lxvd2x 52, 1, 11\n"
+        "    li 11, 880\n"
+        "    lxvd2x 53, 1, 11\n"
+        "    li 11, 896\n"
+        "    lxvd2x 54, 1, 11\n"
+        "    li 11, 912\n"
+        "    lxvd2x 55, 1, 11\n"
+        "    li 11, 928\n"
+        "    lxvd2x 56, 1, 11\n"
+        "    li 11, 944\n"
+        "    lxvd2x 57, 1, 11\n"
+        "    li 11, 960\n"
+        "    lxvd2x 58, 1, 11\n"
+        "    li 11, 976\n"
+        "    lxvd2x 59, 1, 11\n"
+        "    li 11, 992\n"
+        "    lxvd2x 60, 1, 11\n"
+        "    li 11, 1008\n"
+        "    lxvd2x 61, 1, 11\n"
+        "    li 11, 1024\n"
+        "    lxvd2x 62, 1, 11\n"
+        "    li 11, 1040\n"
+        "    lxvd2x 63, 1, 11\n"
+        "    mr 3, 31\n"
+        "    li 0, 37\n"
+        "    sc\n"
+        "    trap\n");
+#elif defined(__arm__)
+/* ARMv7-A (k175-armv7-2): the kernel enters with r0 the signal and r1
+ * the context (arch/arm/vectors.rs), sp at the context. d0-d15 and
+ * FPSCR are kept around the handler, as the other CPUs' FP registers:
+ * the kernel's context holds none. Only d0-d15: programs are built for
+ * a VFPv3-D16 (Rust's armv7a-none-eabihf, the Makefile's
+ * TAAJ_ARMV7_CFLAGS), so nothing here uses d16-d31. 136 bytes: FPSCR,
+ * a word to keep sp 8-aligned, the 16 registers. signal_return (37) is
+ * the 32-bit trap (k175-1): svc #0, the number in r7, r0 the address of
+ * the six u64 arguments - the context, then zeros - in a block below. */
+__asm__(".text\n"
+        ".arm\n"
+        ".global __taaj_signal_entry\n"
+        ".type __taaj_signal_entry, %function\n"
+        "__taaj_signal_entry:\n"
+        "    mov r4, r1\n"            /* the context, across the call (r4 is saved in it) */
+        "    sub sp, sp, #136\n"
+        "    vmrs r5, fpscr\n"
+        "    str r5, [sp]\n"
+        "    add r6, sp, #8\n"
+        "    vstmia r6, {d0-d15}\n"
+        "    bl __taaj_signal_dispatch\n"
+        "    add r6, sp, #8\n"
+        "    vldmia r6, {d0-d15}\n"
+        "    ldr r5, [sp]\n"
+        "    vmsr fpscr, r5\n"
+        "    sub sp, sp, #48\n"
+        "    mov r0, #0\n"
+        "    mov r1, #0\n"
+        "    strd r0, r1, [sp, #8]\n"
+        "    strd r0, r1, [sp, #16]\n"
+        "    strd r0, r1, [sp, #24]\n"
+        "    strd r0, r1, [sp, #32]\n"
+        "    strd r0, r1, [sp, #40]\n"
+        "    str r4, [sp]\n"
+        "    str r1, [sp, #4]\n"
+        "    mov r0, sp\n"
+        "    mov r7, #37\n"
+        "    svc #0\n"
+        "    udf #0\n");
 #else
 #error "signal.c: no signal entry for this CPU"
 #endif
@@ -1748,19 +2506,44 @@ int sigaction(int signal, const struct sigaction *action, struct sigaction *old)
             errno = EINVAL;
             return -1;
         }
+#if defined(__s390x__)
+        /* Whether the signal entry keeps v0-v31 (k172-6): asked before
+         * the first handler is in place, so before any can run. */
+        if (!__taaj_signal_vectors && (getauxval(AT_HWCAP) & HWCAP_S390_VXRS))
+            __taaj_signal_vectors = 1;
+#endif
         actions[signal] = *action;
         tell_kernel();
     }
     return 0;
 }
 
+/* `signal(signal, handler)`: sigaction with SA_RESTART, as glibc's
+ * (BSD's) signal: a call that waits goes on waiting after the handler
+ * (eintr-1). sigaction without SA_RESTART is what makes it EINTR. */
 sighandler_t signal(int signal, sighandler_t handler)
 {
     struct sigaction action = {0}, old;
     action.sa_handler = handler;
+    action.sa_flags = SA_RESTART;
     if (sigaction(signal, &action, &old) != 0)
         return SIG_ERR;
     return old.sa_handler;
+}
+
+/* `siginterrupt(signal, flag)`: whether the handler of `signal` makes a
+ * call that waits end with EINTR (flag 1: SA_RESTART taken off) or go
+ * on (0: SA_RESTART put on). 0, or -1 with EINVAL. */
+int siginterrupt(int signal, int flag)
+{
+    struct sigaction action;
+    if (sigaction(signal, 0, &action) != 0)
+        return -1;
+    if (flag)
+        action.sa_flags &= ~SA_RESTART;
+    else
+        action.sa_flags |= SA_RESTART;
+    return sigaction(signal, &action, 0);
 }
 
 /* `signal` to the thread `target` (`__taaj_signal_target`: pthread_kill,
@@ -1825,12 +2608,33 @@ int raise(int signal)
 
 /* This program, or a child it started (signals.rs says why no other):
  * any other pid is ESRCH, no process of its own (spawn.rs). Signal 0
- * asks only "is it there?". */
+ * asks only "is it there?".
+ *
+ * Process groups (k261-macros-1, for killpg): every process here is a
+ * group of its own, numbered as the process (system.rs's getpgid,
+ * setpgid; posix_spawn's SETPGROUP takes only the child's own). The
+ * shell's jobs and init's sessions are K100's scheduling groups
+ * (SchedGroup handles), which share CPU time and have no number a
+ * signal could name. So kill(-g) for g > 1 is POSIX's "every process
+ * in group g", which is process g alone: the caller itself, or its
+ * child g, or ESRCH - nobody else's group can be reached, as nobody
+ * else's process. kill(-1), "every process it may signal", is not
+ * that yet: it would be every child, whose list is spawn.rs's; ESRCH
+ * as before. */
 int kill(pid_t process, int signal)
 {
     if (signal < 0 || signal >= NSIG) {
         errno = EINVAL;
         return -1;
+    }
+    /* A group, -process: the process of that number (above). INT_MIN
+     * has no positive group number: no such group. */
+    if (process < -1) {
+        if (process == INT_MIN) {
+            errno = ESRCH;
+            return -1;
+        }
+        process = -process;
     }
     /* The process's: taken by any thread that does not block it. */
     if (process == 0 || process == getpid())
@@ -1841,6 +2645,20 @@ int kill(pid_t process, int signal)
         return -1;
     }
     return 0;
+}
+
+/* killpg(group, signal) (k261-macros-1; Rust's std calls it, for
+ * Child::send_process_group_signal): POSIX's kill(-group, signal) for a
+ * group above 1. As Linux and glibc: group 0 is the caller's own group
+ * (kill(0)), 1 is kill(-1), and a negative group is EINVAL - POSIX
+ * leaves those undefined. */
+int killpg(pid_t group, int signal)
+{
+    if (group < 0) {
+        errno = EINVAL;
+        return -1;
+    }
+    return kill(-group, signal);
 }
 
 /* sigqueue-1: `signal` to `process` - this program, or a child it
@@ -1882,7 +2700,7 @@ int sigemptyset(sigset_t *set)
 
 int sigfillset(sigset_t *set)
 {
-    *set = ~0UL;
+    *set = ~(sigset_t)0;
     return 0;
 }
 
@@ -2069,7 +2887,7 @@ int sigtimedwait(const sigset_t *set, siginfo_t *info, const struct timespec *ti
         errno = EINVAL;
         return -1;
     }
-    sigset_t wanted = *set & ~UNBLOCKABLE & ~1UL;
+    sigset_t wanted = *set & ~UNBLOCKABLE & ~(sigset_t)1;
     struct thread_signals *self = me();
     uint32_t handled = load32(&self->handled);
     long long deadline = -1;
@@ -2132,7 +2950,7 @@ int sigwaitinfo(const sigset_t *set, siginfo_t *info)
  * can be waited for: EINVAL, as no signal could ever end the wait. */
 int sigwait(const sigset_t *set, int *signal)
 {
-    if ((*set & ~UNBLOCKABLE & ~1UL) == 0)
+    if ((*set & ~UNBLOCKABLE & ~(sigset_t)1) == 0)
         return EINVAL;
     for (;;) {
         int taken_one = sigtimedwait(set, 0, 0);
@@ -2160,6 +2978,13 @@ unsigned long __taaj_handlers_run(void)
 const uint32_t *__taaj_handled_word(void)
 {
     return &me()->handled;
+}
+
+/* Where the calling thread's count of handlers run without SA_RESTART
+ * is (eintr-1): the waits that restart compare it (interrupt.rs). */
+const uint32_t *__taaj_restartless_word(void)
+{
+    return &me()->restartless;
 }
 
 /* ppoll and pselect's part: `mask` set (if not null) as the calling
@@ -2284,7 +3109,7 @@ char *strsignal(int signal)
 }
 
 /* sigsetjmp's other half (setjmp.h): the blocked signals, kept... */
-void __taaj_sigjmp_save(unsigned long *mask)
+void __taaj_sigjmp_save(sigset_t *mask)
 {
     sigprocmask(SIG_SETMASK, NULL, mask);
 }

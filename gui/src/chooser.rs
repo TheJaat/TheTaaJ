@@ -67,7 +67,10 @@ pub enum Status {
     Picked = 0,
     /// The user closed the chooser, or pressed Escape.
     Cancelled = 1,
-    /// The file could not be opened (or the chooser ended).
+    /// The chooser could not serve the choice: no window for it, too
+    /// many saves waiting, or the chooser ended. (A file picked that
+    /// could not be opened is said in the chooser's window, and the
+    /// choice goes on - k279-chooser-1; before, it was Failed.)
     Failed = 2,
     /// The display refused the request: one is open for this window, the
     /// name is not plain, or there is no chooser.
@@ -208,6 +211,61 @@ pub struct Entry {
     pub folder: bool,
 }
 
+/// An entry as a folder's listing names it (the file service's kinds).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Listed {
+    File,
+    Folder,
+    /// A symbolic link: a folder or a file as what it leads to says.
+    Link,
+}
+
+/// What the chooser walks through: its own files (the service), or a
+/// tree of the tests' own. Every path is from the top of the chooser's
+/// files, as `Browser`'s folders are.
+pub trait Folders {
+    /// `folder`'s entries with plain names (`plain_name`: the others are
+    /// never shown), unsorted - at most `max` + 1 of them, so that one
+    /// more says there are more - or why it cannot be listed.
+    fn list(&mut self, folder: &str, max: usize) -> Result<Vec<(String, Listed)>, String>;
+    /// Whether the link `path` leads to a folder (true) or a file
+    /// (false); None if it leads nowhere that can be reached - a link
+    /// to nothing, a loop, or a place not readable.
+    fn is_folder(&mut self, path: &str) -> Option<bool>;
+}
+
+/// A listing as the browser shows it (k279-chooser-1): each link a
+/// folder or a file as what it leads to, asked of `is_folder` - one
+/// question a link, and a listing has at most ENTRIES_MAX + 1 entries
+/// (`Folders::list`), so a folder of links costs no more. A link that leads nowhere
+/// is shown as a file: picking it says why in the window.
+///
+/// Before, a link was listed as a file whatever it led to: a link to a
+/// folder could not be entered, and picking it opened a folder, which
+/// ended the whole choice Failed.
+///
+/// **Why this widens nothing:** the chooser never follows a link
+/// itself. It asks its own files, which follow links within what they
+/// reach (a session's chooser: its user's view); a link out of that
+/// view leads nowhere for it, and is shown as a file that cannot be
+/// opened. And a path through links is still a plain path within
+/// PATH_MAX and DEPTH_MAX (`join`), so a loop of links (`a` to `.`) is
+/// walked at most DEPTH_MAX deep.
+pub fn resolve(folder: &str, listing: Vec<(String, Listed)>, mut is_folder: impl FnMut(&str) -> Option<bool>) -> Vec<(String, bool)> {
+    listing
+        .into_iter()
+        .filter(|(name, _)| plain_name(name))
+        .map(|(name, listed)| {
+            let folder_too = match listed {
+                Listed::Folder => true,
+                Listed::File => false,
+                Listed::Link => join(folder, &name).and_then(|path| is_folder(&path)).unwrap_or(false),
+            };
+            (name, folder_too)
+        })
+        .collect()
+}
+
 /// The chooser's window's state: the folder shown, its entries (folders
 /// first, then by name), the one selected, and for a save the name typed
 /// and whether replacing a file is being asked.
@@ -225,13 +283,52 @@ pub struct Browser {
     /// For a save: replacing this path was asked (Enter or `y` again
     /// replaces it; Escape or `n` goes back).
     pub asking: Option<String>,
+    /// What went wrong at the last step, shown in the window until the
+    /// next key (k279-chooser-1): a folder that cannot be listed, a file
+    /// that cannot be opened or written. Before, the first ended the
+    /// step with a line in the log only - the window looked as if the
+    /// key did nothing - and the second ended the whole choice Failed,
+    /// so one unreadable file in a folder threw the user out of the
+    /// chooser and the application had to ask again.
+    pub note: Option<String>,
 }
 
 impl Browser {
     /// A browser at `folder`; for a save, `name` suggested.
     pub fn new(save: bool, folder: &str, name: &str) -> Browser {
         let name = if save && plain_name(name) { String::from(name) } else { String::new() };
-        Browser { save, folder: String::from(folder), entries: Vec::new(), cut: false, selected: 0, name, asking: None }
+        Browser { save, folder: String::from(folder), entries: Vec::new(), cut: false, selected: 0, name, asking: None, note: None }
+    }
+
+    /// Goes to `folder` through `folders` (k279-chooser-1): listed, its
+    /// links shown as what they lead to, and shown - true. If it cannot
+    /// be listed (not there, not a folder, not readable: permission
+    /// denied), the browser stays where it was and says why in its note -
+    /// false. The walk the chooser service does, and the host tests do
+    /// with a tree of their own.
+    pub fn go(&mut self, folders: &mut impl Folders, folder: &str) -> bool {
+        match folders.list(folder, ENTRIES_MAX) {
+            Ok(listing) => {
+                // At most ENTRIES_MAX + 1 entries: set_entries keeps the
+                // first ENTRIES_MAX and says it cut the rest.
+                let entries = resolve(folder, listing, |path| folders.is_folder(path));
+                self.folder = String::from(folder);
+                self.set_entries(entries);
+                self.note = None;
+                true
+            }
+            Err(why) => {
+                self.note = Some(alloc::format!("/{folder} cannot be opened: {why}"));
+                false
+            }
+        }
+    }
+
+    /// A pick the chooser could not open (to read, or for a save to
+    /// write beside): said in the window, and the choice goes on - the
+    /// user picks another, or cancels (k279-chooser-1).
+    pub fn not_picked(&mut self, path: &str, why: &str) {
+        self.note = Some(alloc::format!("/{path} cannot be {}: {why}", if self.save { "written" } else { "opened" }));
     }
 
     /// The folder's entries, as listed: sorted, folders first, at most
@@ -268,6 +365,8 @@ impl Browser {
     /// A key, from the user (the display lets nothing else reach the
     /// chooser's window).
     pub fn key(&mut self, key: Key) -> Outcome {
+        // A note is read by the next key.
+        self.note = None;
         if let Some(path) = self.asking.clone() {
             return match key {
                 Key::Enter | Key::Char('y' | 'Y') => {
@@ -627,6 +726,227 @@ mod tests {
         assert_eq!(ending(Some(&[DONE, 1, 0])), Ending::Remove);
         assert_eq!(ending(None), Ending::Remove, "the channel closed: the display or the application went");
         assert_eq!(Status::from_byte(4), None);
+    }
+
+    /// A tree of the tests' own for `Folders` (k279-chooser-1): each
+    /// path from the top is a folder, a folder not readable, a file, or
+    /// a link to another path from the top. Links are followed within
+    /// the tree only, at most 40 on one path - as the file service does
+    /// within a chooser's files.
+    #[derive(Default)]
+    struct Tree {
+        nodes: alloc::collections::BTreeMap<String, Node>,
+        /// How many links `is_folder` was asked about.
+        asked: usize,
+    }
+
+    #[derive(Clone)]
+    enum Node {
+        Folder,
+        Denied,
+        File,
+        Link(&'static str),
+    }
+
+    impl Tree {
+        fn with(nodes: &[(&str, Node)]) -> Tree {
+            Tree { nodes: nodes.iter().map(|(path, node)| (path.to_string(), node.clone())).collect(), asked: 0 }
+        }
+
+        /// `path` with every link on it followed: the node it reaches.
+        fn real(&self, path: &str) -> Option<(String, Node)> {
+            let mut at = String::new();
+            let mut hops = 0;
+            for part in path.split('/').filter(|p| !p.is_empty()) {
+                at = if at.is_empty() { part.to_string() } else { alloc::format!("{at}/{part}") };
+                while let Some(Node::Link(to)) = self.nodes.get(&at) {
+                    hops += 1;
+                    if hops > 40 {
+                        return None;
+                    }
+                    at = to.to_string();
+                }
+                self.nodes.get(&at)?;
+            }
+            let node = if at.is_empty() { Node::Folder } else { self.nodes.get(&at)?.clone() };
+            Some((at, node))
+        }
+    }
+
+    impl Folders for Tree {
+        fn list(&mut self, folder: &str, max: usize) -> Result<Vec<(String, Listed)>, String> {
+            let (at, node) = self.real(folder).ok_or_else(|| "not there".to_string())?;
+            match node {
+                Node::Folder => {}
+                Node::Denied => return Err("permission denied".to_string()),
+                _ => return Err("not a folder".to_string()),
+            }
+            let mut listed = Vec::new();
+            for (path, node) in &self.nodes {
+                let Some(name) = (if at.is_empty() { Some(path.as_str()) } else { path.strip_prefix(&alloc::format!("{at}/")) }) else { continue };
+                if name.contains('/') || !plain_name(name) || listed.len() > max {
+                    continue;
+                }
+                let kind = match node {
+                    Node::Folder | Node::Denied => Listed::Folder,
+                    Node::File => Listed::File,
+                    Node::Link(_) => Listed::Link,
+                };
+                listed.push((name.to_string(), kind));
+            }
+            Ok(listed)
+        }
+
+        fn is_folder(&mut self, path: &str) -> Option<bool> {
+            self.asked += 1;
+            match self.real(path)?.1 {
+                Node::Folder | Node::Denied => Some(true),
+                Node::File => Some(false),
+                Node::Link(_) => None,
+            }
+        }
+    }
+
+    fn shown(b: &Browser) -> Vec<String> {
+        b.entries.iter().map(|e| if e.folder { alloc::format!("{}/", e.name) } else { e.name.clone() }).collect()
+    }
+
+    #[test]
+    fn a_link_is_shown_as_what_it_leads_to_and_walked_into() {
+        let mut tree = Tree::with(&[
+            ("docs", Node::Folder),
+            ("docs/a.txt", Node::File),
+            ("to-docs", Node::Link("docs")),
+            ("to-a", Node::Link("docs/a.txt")),
+            ("dead", Node::Link("gone")),
+            ("round", Node::Link("round")),
+        ]);
+        let mut b = Browser::new(false, "", "");
+        assert!(b.go(&mut tree, ""));
+        assert_eq!(shown(&b), ["docs/", "to-docs/", "dead", "round", "to-a"], "a link to a folder is a folder; to a file, to nothing or to itself, a file");
+        // Into the link: its folder's entries, under the link's name.
+        b.selected = 1;
+        assert_eq!(b.key(Key::Enter), Outcome::Go("to-docs".to_string()));
+        assert!(b.go(&mut tree, "to-docs"));
+        assert_eq!(b.folder, "to-docs");
+        assert_eq!(shown(&b), ["../", "a.txt"]);
+        // Up goes back the way it came (the link's folder), not to the
+        // folder the link leads to's parent.
+        assert_eq!(b.key(Key::Backspace), Outcome::Go(String::new()));
+        // A link to a file is picked as a file, by its own name: the
+        // file service follows it when the chooser opens it.
+        assert!(b.go(&mut tree, ""));
+        b.selected = 4;
+        assert_eq!(b.key(Key::Enter), Outcome::Pick("to-a".to_string()));
+    }
+
+    #[test]
+    fn a_loop_of_links_is_walked_no_deeper_than_the_depth() {
+        // `here` leads to the folder it is in: Enter on it again and
+        // again goes one deeper each time, until the path would be too
+        // deep - then nothing more happens.
+        let mut tree = Tree::with(&[("loop", Node::Folder), ("loop/here", Node::Link("loop"))]);
+        let mut b = Browser::new(false, "loop", "");
+        assert!(b.go(&mut tree, "loop"));
+        let mut steps = 0;
+        loop {
+            let at = b.entries.iter().position(|e| e.name == "here").expect("the link is listed");
+            // A folder while a path through it can still be walked; at
+            // the deepest folder, its path would be too deep: not asked
+            // about, shown as a file, and Enter on it does nothing.
+            assert_eq!(b.entries[at].folder, b.folder.split('/').count() < DEPTH_MAX, "at {}", b.folder);
+            b.selected = at;
+            match b.key(Key::Enter) {
+                Outcome::Go(folder) => {
+                    assert!(folder.split('/').count() <= DEPTH_MAX && folder.len() <= PATH_MAX);
+                    assert!(b.go(&mut tree, &folder));
+                }
+                Outcome::Drawn => break,
+                other => panic!("{other:?}"),
+            }
+            steps += 1;
+            assert!(steps <= DEPTH_MAX, "the walk must end");
+        }
+        assert_eq!(b.folder.split('/').count(), DEPTH_MAX, "stopped at the deepest folder a path may name");
+    }
+
+    #[test]
+    fn a_folder_that_cannot_be_listed_keeps_the_browser_where_it_was() {
+        let mut tree = Tree::with(&[("secret", Node::Denied), ("a.txt", Node::File), ("to-secret", Node::Link("secret"))]);
+        let mut b = Browser::new(false, "", "");
+        assert!(b.go(&mut tree, ""));
+        let before = shown(&b);
+        assert_eq!(b.key(Key::Enter), Outcome::Go("secret".to_string()));
+        assert!(!b.go(&mut tree, "secret"), "permission denied");
+        assert_eq!(b.folder, "", "the browser stays");
+        assert_eq!(shown(&b), before, "with its entries");
+        assert_eq!(b.note.as_deref(), Some("/secret cannot be opened: permission denied"), "and says why, in the window");
+        // Through a link to it: the same.
+        assert!(!b.go(&mut tree, "to-secret"));
+        assert_eq!(b.folder, "");
+        // Not there (removed meanwhile): the same.
+        assert!(!b.go(&mut tree, "gone"));
+        assert_eq!(b.note.as_deref(), Some("/gone cannot be opened: not there"));
+        // The next key reads the note.
+        b.key(Key::Down);
+        assert_eq!(b.note, None);
+    }
+
+    #[test]
+    fn a_pick_that_cannot_be_opened_keeps_the_choice() {
+        let mut b = Browser::new(true, "", "a.txt");
+        b.set_entries([]);
+        assert_eq!(b.key(Key::Enter), Outcome::Pick("a.txt".to_string()));
+        b.not_picked("a.txt", "read-only");
+        assert_eq!(b.note.as_deref(), Some("/a.txt cannot be written: read-only"));
+        // The choice goes on: another name, picked.
+        b.key(Key::Backspace);
+        assert_eq!(b.note, None);
+        b.key(Key::Char('2'));
+        assert_eq!(b.key(Key::Enter), Outcome::Pick("a.tx2".to_string()));
+        let mut b = Browser::new(false, "", "");
+        b.not_picked("dead", "not there");
+        assert_eq!(b.note.as_deref(), Some("/dead cannot be opened: not there"));
+    }
+
+    #[test]
+    fn a_very_long_folder_is_cut_says_so_and_asks_about_few_links() {
+        // (The names never shown - `.saving`, a control character - are
+        // not counted by `Folders::list`: below, a folder of exactly
+        // ENTRIES_MAX plain names with them beside is not said to be cut.)
+        // Twice ENTRIES_MAX links: the first ENTRIES_MAX shown, the
+        // window says there are more, and no more links asked about
+        // than one listing brings (ENTRIES_MAX + 1).
+        let mut nodes: Vec<(String, Node)> = Vec::new();
+        nodes.push(("big".to_string(), Node::Folder));
+        for i in 0..2 * ENTRIES_MAX {
+            nodes.push((alloc::format!("big/l{i:05}"), Node::Link("big")));
+        }
+        let mut tree = Tree { nodes: nodes.into_iter().collect(), asked: 0 };
+        let mut b = Browser::new(false, "", "");
+        assert!(b.go(&mut tree, "big"));
+        assert_eq!(b.entries.len(), ENTRIES_MAX + 1, "the first ENTRIES_MAX, and ..");
+        assert!(b.entries[1].folder, "each a link to a folder");
+        assert!(b.cut, "the window says the rest are not shown");
+        assert!(tree.asked <= ENTRIES_MAX + 1, "{} links asked about", tree.asked);
+        // Exactly ENTRIES_MAX plain names, and names never shown beside
+        // them: all shown, and not said to be cut.
+        let mut nodes: Vec<(String, Node)> = alloc::vec![("full".to_string(), Node::Folder)];
+        for i in 0..ENTRIES_MAX {
+            nodes.push((alloc::format!("full/f{i:05}"), Node::File));
+        }
+        // Sorted before every plain one, so they would be counted first.
+        for bad in ["full/.x.saving", "full/\tx"] {
+            nodes.push((bad.to_string(), Node::File));
+        }
+        let mut tree = Tree { nodes: nodes.into_iter().collect(), asked: 0 };
+        assert!(b.go(&mut tree, "full"));
+        assert_eq!(b.entries.len(), ENTRIES_MAX + 1);
+        assert!(!b.cut, "nothing more to show");
+        // An empty folder: just the way up.
+        let mut tree = Tree::with(&[("empty", Node::Folder)]);
+        assert!(b.go(&mut tree, "empty"));
+        assert_eq!(shown(&b), ["../"]);
     }
 
     /// chooser-admin-1: the machine's chooser, the choices it serves in

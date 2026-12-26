@@ -20,10 +20,13 @@
 //! **Only what the session may reach** (K108). Each user's session has
 //! a chooser of its own (below, chooser-session-2) holding only that
 //! user's view, and the display sends it only the choices of that
-//! session's windows. The machine's chooser - this service, with the
-//! whole disk - is reached only by windows opened through the machine's
-//! door: init's programs, an administrator's session (which has the
-//! whole disk already), and the shell of a machine with no users. So
+//! session's windows. Since k279-chooser-1 an administrator's session
+//! has one too, holding the whole disk (what the session has already)
+//! and starting in their home. The machine's chooser - this service,
+//! with the whole disk - is reached only by windows opened through the
+//! machine's door: init's programs (the desktop's launcher among them),
+//! an administrator's session the display could not register, and the
+//! shell of a machine with no users. So
 //! who is at the keyboard (`/var/session`) no longer decides what it
 //! reaches: chooser-session-1 kept it to the latest log-in's view, which
 //! an administrator's later log-in widened for a user's open programs;
@@ -32,6 +35,13 @@
 //! reads that file for one thing only, where a choice starts: the first
 //! after an administrator logs in starts in their home
 //! (`gui::chooser::MachineStart`, chooser-admin-1).
+//!
+//! **The walk** (`gui::chooser::Browser::go`, `Folders`, k279-chooser-1):
+//! a link is shown as what it leads to - a folder can be entered - asked
+//! of these files, which follow it within what they reach; a folder
+//! that cannot be listed (permission denied, gone) or a pick that
+//! cannot be opened or written is said in the window, and the choice
+//! goes on. Nothing is handed out until a file is open.
 //!
 //! **A save is put in place only when the application says so.** After
 //! the pick, the chooser waits - with the next requests - for `DONE`
@@ -45,13 +55,16 @@
 //! the order the display passed them): `[chooser] choice C for window
 //! N: open|save "TITLE", starting in /FOLDER`, `choice C: picked /PATH`,
 //! `choice C: asks to replace /PATH`, `choice C: cancelled`,
+//! `choice C: in /FOLDER` (walked into), `choice C: /FOLDER cannot be
+//! listed`, `choice C: could not open /PATH: WHY` (the choice goes on),
 //! `choice C: /PATH saved`, `choice C: /PATH not
 //! saved: /PATH.saving removed`.
 //!
 //! **A session's own chooser** (K279, chooser-session-2): started for a
-//! user's session with its requests on its standard input and its names
-//! only the session's `files` - the user's view, exactly what their
-//! shell has. It chooses through those files only, starting in the
+//! session with its requests on its standard input and its names only
+//! the session's `files` - a user's view, or for an administrator the
+//! whole disk (k279-chooser-1): exactly what their shell has. It chooses
+//! through those files only, starting in the
 //! folder its one argument names (the log-in gives the user's home),
 //! and never reads `/var/session`. The display sends it
 //! only the choices of windows opened through that session's door
@@ -114,18 +127,36 @@ fn shown(path: &str) -> String {
     format!("/{}", path.trim_start_matches('/'))
 }
 
-/// The folder's entries, or None if it cannot be listed.
-fn list(files: &Files, folder: &str) -> Option<Vec<(String, bool)>> {
-    let mut entries = Vec::new();
-    let name = if folder.is_empty() { "." } else { folder };
-    files
-        .list(name, |entry, kind, _| {
-            if entries.len() <= chooser::ENTRIES_MAX {
-                entries.push((String::from(entry), kind == Kind::Directory));
-            }
-        })
-        .ok()?;
-    Some(entries)
+/// The chooser's own files, walked (`gui::chooser::Folders`,
+/// k279-chooser-1): what is listed, and where a link leads - both asked
+/// of the file service, which follows links within these files only (a
+/// session's chooser: its user's view).
+struct Walk<'a>(&'a Files);
+
+impl chooser::Folders for Walk<'_> {
+    fn list(&mut self, folder: &str, max: usize) -> Result<Vec<(String, chooser::Listed)>, String> {
+        let mut entries = Vec::new();
+        let name = if folder.is_empty() { "." } else { folder };
+        self.0
+            .list(name, |entry, kind, _| {
+                // Names never shown are not counted: the window says
+                // "only the first N" only when there are more to show.
+                if entries.len() <= max && chooser::plain_name(entry) {
+                    let listed = match kind {
+                        Kind::Directory => chooser::Listed::Folder,
+                        Kind::Symlink => chooser::Listed::Link,
+                        Kind::File => chooser::Listed::File,
+                    };
+                    entries.push((String::from(entry), listed));
+                }
+            })
+            .map_err(|error| String::from(error.describe()))?;
+        Ok(entries)
+    }
+
+    fn is_folder(&mut self, path: &str) -> Option<bool> {
+        self.0.stat(path).ok().map(|(kind, _)| kind == Kind::Directory)
+    }
 }
 
 fn draw(app: &mut App, browser: &Browser, heading: &str) {
@@ -160,7 +191,11 @@ fn draw(app: &mut App, browser: &Browser, heading: &str) {
     if browser.entries.is_empty() {
         text(&mut surface, y, "(empty)", theme.text);
     }
-    if browser.cut {
+    // What went wrong at the last step, in place of the "cut" line:
+    // the one the user needs now.
+    if let Some(note) = &browser.note {
+        text(&mut surface, bottom, note, theme.text);
+    } else if browser.cut {
         text(&mut surface, bottom, &format!("(only the first {} shown)", chooser::ENTRIES_MAX), theme.text);
     }
     let mut y = HEIGHT as i32 - 2 * line as i32 - 6;
@@ -193,14 +228,12 @@ fn answer(channel: Handle, status: Status, name: &str, file: Option<Handle>) {
 /// returned, to wait for the application's DONE.
 fn serve(files: &Files, forward: &Forward, channel: Handle, last: &mut String, number: u64) -> Option<Saving> {
     let mut browser = Browser::new(forward.save, last, forward.name);
-    let listed = match list(files, &browser.folder) {
-        Some(listed) => listed,
-        None => {
-            browser.folder = String::new();
-            list(files, "").unwrap_or_default()
-        }
-    };
-    browser.set_entries(listed);
+    // Where it was left - or, gone or no longer readable, the top.
+    let start = browser.folder.clone();
+    if !browser.go(&mut Walk(files), &start) && !browser.go(&mut Walk(files), "") {
+        browser.folder = String::new();
+        browser.set_entries([]);
+    }
     let heading = format!("{}: {}", if forward.save { "Save" } else { "Open" }, forward.title);
     let mut app = match App::open_on(channel, heading.as_bytes(), WIDTH, HEIGHT) {
         Ok(app) => app,
@@ -257,21 +290,22 @@ fn serve(files: &Files, forward: &Forward, channel: Handle, last: &mut String, n
                 }
                 draw(&mut app, &browser, &heading);
             }
-            Outcome::Go(folder) => match list(files, &folder) {
-                Some(listed) => {
-                    browser.folder = folder;
-                    browser.set_entries(listed);
-                    draw(&mut app, &browser, &heading);
+            Outcome::Go(folder) => {
+                // Not listed (permission denied, gone): it stays, and
+                // the window says why (k279-chooser-1).
+                if browser.go(&mut Walk(files), &folder) {
+                    log!("choice {number}: in {}", shown(&folder));
+                } else {
+                    log!("choice {number}: {} cannot be listed", shown(&folder));
                 }
-                None => log!("choice {number}: {} cannot be listed", shown(&folder)),
-            },
+                draw(&mut app, &browser, &heading);
+            }
             Outcome::Cancel => {
                 log!("choice {number}: cancelled");
                 answer(channel, Status::Cancelled, "", None);
                 return None;
             }
             Outcome::Pick(path) => {
-                *last = String::from(chooser::parent(&path));
                 let name = String::from(path.rsplit('/').next().unwrap_or(&path));
                 // Only the rights asked for: to read for an open; for a
                 // save, to write the file beside the one chosen - beside
@@ -286,21 +320,29 @@ fn serve(files: &Files, forward: &Forward, channel: Handle, last: &mut String, n
                     (files.open(&path, open::READ), None)
                 };
                 let handle = opened.and_then(|file| if file.kind() == Kind::File { file.share() } else { Err(taaj::files::FileError::Refused(taaj::files::Status::IsDirectory)) });
-                return match handle {
+                match handle {
                     Ok(handle) => {
+                        // The folder last used: only a pick that was
+                        // given (a failed one leaves it).
+                        *last = String::from(chooser::parent(&path));
                         log!("choice {number}: picked {}", shown(&path));
                         answer(channel, Status::Picked, &name, Some(handle));
-                        place.map(|place| Saving { number, channel, path, place })
+                        return place.map(|place| Saving { number, channel, path, place });
                     }
+                    // Not opened (not readable, not writable, a link to
+                    // nothing, a folder): said in the window, and the
+                    // choice goes on (k279-chooser-1) - before, it was
+                    // answered Failed, and the application had to ask
+                    // again. Nothing was handed out.
                     Err(error) => {
                         log!("choice {number}: could not open {}: {}", shown(&path), error.describe());
                         if let Some(place) = &place {
                             save::give_up(&mut &*files, place);
                         }
-                        answer(channel, Status::Failed, "", None);
-                        None
+                        browser.not_picked(&path, error.describe());
+                        draw(&mut app, &browser, &heading);
                     }
-                };
+                }
             }
         }
     }
@@ -357,7 +399,7 @@ fn main() -> i64 {
     let mut last = String::new();
     if for_session {
         if let Some(home) = taaj::arguments().into_iter().next().filter(|home| chooser::plain_folder(home)) {
-            if list(&files, &home).is_some() {
+            if chooser::Folders::list(&mut Walk(&files), &home, 0).is_ok() {
                 last = home;
             }
         }

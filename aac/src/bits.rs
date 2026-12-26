@@ -3,6 +3,7 @@
 //! once where it matters, and every loop that reads also stops on it, so
 //! a cut frame can never make the decoder spin.
 
+#[derive(Clone)]
 pub struct Bits<'a> {
     data: &'a [u8],
     /// The next bit's position, in bits from the start of `data`.
@@ -66,5 +67,22 @@ impl<'a> Bits<'a> {
     pub fn align(&mut self) {
         let rest = (8 - (self.pos & 7)) & 7;
         self.skip(rest);
+    }
+
+    /// The next `n` bits copied out, realigned to start a byte (the
+    /// last byte padded with zeros); past the end, as many as there are
+    /// and `over` set.
+    pub fn take(&mut self, n: usize) -> alloc::vec::Vec<u8> {
+        let n = if n > self.left() {
+            self.over = true;
+            self.left()
+        } else {
+            n
+        };
+        let mut out = alloc::vec![0u8; n.div_ceil(8)];
+        for i in 0..n {
+            out[i >> 3] |= (self.bit() as u8) << (7 - (i & 7));
+        }
+        out
     }
 }

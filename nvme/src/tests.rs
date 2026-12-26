@@ -136,6 +136,9 @@ struct State {
     time: u64,
     /// Commands carried out: (opcode, namespace, lba, blocks).
     done: Vec<(u8, u32, u64, u32)>,
+    /// j115-commit-2: the reads and writes carried out with CDW12's FUA
+    /// bit set: (opcode, lba).
+    fua: Vec<(u8, u64)>,
     fail_next: Option<u16>,
     hang_next: bool,
     fatal_next: bool,
@@ -515,6 +518,9 @@ impl State {
                     other => panic!("I/O opcode {other:#x}"),
                 }
                 offset += length;
+            }
+            if c[12] & io::FUA != 0 {
+                self.fua.push((opcode, lba));
             }
             self.done.push((opcode, namespace, lba, blocks));
             0
@@ -1764,4 +1770,53 @@ fn a_profile_change_reaches_a_running_controller() {
     let mut disk = start(&sim, false).unwrap();
     assert_eq!(disk.set_apst(Some((5000, false))), Ok(ApstChange::Unchanged));
     assert_eq!(sim.0.borrow().apst_sets, 0);
+}
+
+// ---- j115-commit-2: writes with Force Unit Access ----------------------------
+
+#[test]
+fn a_write_with_fua_sets_cdw12_bit_30_and_no_other_command_does() {
+    let sim = machine_for(4);
+    let mut disk = start(&sim, true).unwrap();
+    // Plain reads and writes: no FUA.
+    slot(&mut disk, 1, 8 * SECTOR).fill(1);
+    disk.begin(1, true, 16, 8).unwrap();
+    disk.begin(2, false, 40, 8).unwrap();
+    while disk.poll().is_some() {}
+    disk.transfer(true, 3, 2).unwrap();
+    assert!(sim.0.borrow().fua.is_empty(), "FUA where none was asked: {:?}", sim.0.borrow().fua);
+    // In flight, from the slot and from other memory (K80's way).
+    slot(&mut disk, 1, 8 * SECTOR).fill(7);
+    disk.begin_fua(1, 64, 8).unwrap();
+    assert_eq!(disk.poll().map(|(n, r)| (n, r.is_ok())), Some((1, true)));
+    assert_eq!(disk_bytes(&sim, 64, 8), vec![7u8; 8 * SECTOR]);
+    let at = PHYSICAL + layout::DATA as u64;
+    disk.begin_fua_at(0, 200, 1, at).unwrap();
+    while disk.poll().is_some() {}
+    assert_eq!(sim.0.borrow().fua, [(io::WRITE, 64), (io::WRITE, 200)]);
+    // The length and the rest of CDW12 are as without it.
+    assert_eq!(&sim.0.borrow().done[sim.0.borrow().done.len() - 2..], &[(io::WRITE, 1, 64, 8), (io::WRITE, 1, 200, 1)]);
+}
+
+#[test]
+fn a_write_with_fua_split_or_inside_4k_blocks_has_it_on_each_write_only() {
+    // A limit of 16 KiB a command: 72 sectors are three writes, each FUA.
+    let sim = machine();
+    sim.0.borrow_mut().mdts = 2;
+    let mut disk = start(&sim, true).unwrap();
+    let pattern: Vec<u8> = (0..72 * SECTOR).map(|i| (i / 3) as u8).collect();
+    data(&mut disk, pattern.len()).copy_from_slice(&pattern);
+    disk.transfer_fua_in(0, 100, 72).unwrap();
+    assert_eq!(disk_bytes(&sim, 100, 72), pattern);
+    assert_eq!(sim.0.borrow().fua, [(io::WRITE, 100), (io::WRITE, 132), (io::WRITE, 164)]);
+    // 4 KiB blocks, part of one written: the block read (no FUA), then
+    // written whole with it.
+    let sim = machine();
+    sim.0.borrow_mut().block_shift = 12;
+    let mut disk = start(&sim, true).unwrap();
+    data(&mut disk, 3 * SECTOR).fill(9);
+    disk.transfer_fua_in(0, 9, 3).unwrap();
+    assert_eq!(disk_bytes(&sim, 9, 3), vec![9u8; 3 * SECTOR]);
+    assert_eq!(sim.0.borrow().fua, [(io::WRITE, 1)], "the write of block 1, and only it");
+    assert!(sim.0.borrow().done.iter().any(|&(op, _, lba, _)| op == io::READ && lba == 1), "the block read first");
 }

@@ -203,6 +203,16 @@ pub enum Note {
     ClassicBack { device: usize, handle: u16 },
     /// It asked the host for a channel to `psm` itself.
     ClassicAsks { device: usize, psm: u16 },
+    /// Its ROM, given firmware (k219-firmware-1).
+    Firmware(Firmware),
+    // The headset (k219-a2dp-1).
+    /// Its AVDTP acceptor did this (a stream configured, opened, started,
+    /// ...; or a command refused).
+    Audio { device: usize, event: crate::avdtp::Event },
+    /// What it has heard: frames decoded, packets lost (sequence numbers
+    /// skipped), packets or frames not read, and the sound's level (the
+    /// left channel's RMS since the last note).
+    Heard { device: usize, frames: u32, lost: u32, bad: u32, level: u16 },
 }
 
 /// What the radio says.
@@ -344,6 +354,9 @@ pub struct Radio {
     scanning: bool,
     /// The host's Write Scan Enable: page scan on (bt-classic-again-1).
     page_scan: bool,
+    /// A maker's ROM that wants firmware (k219-firmware-1); None: the
+    /// radio needs none.
+    rom: Option<Rom>,
 }
 
 impl Default for Radio {
@@ -477,7 +490,19 @@ impl Radio {
             next_handle: FIRST_HANDLE,
             scanning: false,
             page_scan: false,
+            rom: None,
         }
+    }
+
+    /// With a maker's ROM that wants firmware (k219-firmware-1).
+    pub fn with_rom(mut self, rom: Rom) -> Radio {
+        self.rom = Some(rom);
+        self
+    }
+
+    /// Its ROM, as the firmware left it.
+    pub fn rom(&self) -> Option<&Rom> {
+        self.rom.as_ref()
     }
 
     /// A keyboard's place, by its link.
@@ -502,13 +527,18 @@ impl Radio {
         }
         let opcode = u16::from_le_bytes([bytes[0], bytes[1]]);
         let p = &bytes[3..];
+        if let Some(rom) = self.rom.as_mut() {
+            if rom.command(opcode, p, now, out) {
+                return;
+            }
+        }
         match opcode {
             op::RESET => {
                 for k in self.keyboards.iter_mut() {
                     k.link = None;
                 }
                 for k in self.classic.iter_mut() {
-                    k.link = None;
+                    k.reset(now);
                 }
                 self.paging = None;
                 self.connecting = None;
@@ -741,6 +771,9 @@ impl Radio {
 
     /// Time: pairings' timeouts, and the keyboards' typing.
     pub fn tick(&mut self, now: u64, out: &mut dyn FnMut(Out)) {
+        if let Some(rom) = self.rom.as_mut() {
+            rom.tick(now, out);
+        }
         for at in 0..DEVICES {
             let mut said = SmpSaid::default();
             if let Some(pairing) = self.keyboards[at].link.as_mut().and_then(|l| l.pairing.as_mut()) {
@@ -1081,8 +1114,12 @@ fn advertise(device: &Device, out: &mut dyn FnMut(Out)) {
 
 #[path = "sim_classic.rs"]
 mod bredr;
-pub use bredr::{hid_record, ClassicDevice, CLASSIC_AGAIN_TYPED, CLASSIC_ALL, CLASSIC_AWAY_MS, CLASSIC_DEVICES, CLASSIC_JUST_WORKS, CLASSIC_JUST_WORKS_TYPED, CLASSIC_KEYBOARD, CLASSIC_OWN_CHANNELS_MS, CLASSIC_PAGES_MAX, CLASSIC_PAGE_MS, CLASSIC_TYPED, CLASS_KEYBOARD, PASSKEY_TYPING_MS, SDP_PIECE};
+pub use bredr::{hid_record, ClassicDevice, CLASSIC_AGAIN_TYPED, CLASSIC_ALL, CLASSIC_AWAY_MS, CLASSIC_DEVICES, CLASSIC_HEADSET, CLASSIC_JUST_WORKS, CLASSIC_JUST_WORKS_TYPED, CLASSIC_KEYBOARD, CLASSIC_OWN_CHANNELS_MS, CLASSIC_PAGES_MAX, CLASSIC_PAGE_MS, CLASSIC_TYPED, CLASS_HEADSET, CLASS_KEYBOARD, HEADSET_TAKES, HEARD_EVERY, PASSKEY_TYPING_MS, SDP_PIECE};
 use bredr::ClassicKeyboard;
+
+#[path = "sim_firmware.rs"]
+mod rom;
+pub use rom::{digest, Firmware, Rom, RomKind, DIGEST_START, REALTEK_PATCHED_SUBVERSION};
 
 #[cfg(test)]
 #[path = "sim_tests.rs"]

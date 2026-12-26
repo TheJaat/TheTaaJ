@@ -77,6 +77,22 @@ impl Accel {
     }
 }
 
+/// Mouse keys' speeds (K127, m8-small-1): `abi::display::MOUSE_KEYS_SPEED`'s
+/// levels, slowest first. Each keeps X's delay and interval and changes
+/// how soon the pointer is at full speed and how fast that is - slower
+/// for a hand that needs to place it to the pixel, faster across a big
+/// screen. Level 2 is X's own.
+pub const SPEEDS: [Accel; 5] = [
+    Accel { time_to_max: 60, max_speed: 10, ..Accel::X },
+    Accel { time_to_max: 45, max_speed: 20, ..Accel::X },
+    Accel::X,
+    Accel { time_to_max: 20, max_speed: 45, ..Accel::X },
+    Accel { time_to_max: 10, max_speed: 60, ..Accel::X },
+];
+
+/// The level mouse keys starts at: X's acceleration.
+pub const SPEED_DEFAULT: u8 = 2;
+
 /// The buttons, as the display's `Mouse` keeps them (a report's bits).
 pub const LEFT: u8 = 1;
 pub const RIGHT: u8 = 2;
@@ -222,6 +238,26 @@ impl MouseKeys {
 
     pub fn on(&self) -> bool {
         self.on
+    }
+
+    /// Its speed, a level of `SPEEDS` (K127, m8-small-1).
+    pub fn speed(&self) -> u8 {
+        SPEEDS.iter().position(|accel| *accel == self.accel).map_or(SPEED_DEFAULT, |at| at as u8)
+    }
+
+    /// Its speed set to `level` of `SPEEDS`: false (nothing changed) for
+    /// a level past them. A move under way goes on from as far along
+    /// the new curve as it was along the old one: at full speed, the new
+    /// full speed.
+    pub fn set_speed(&mut self, level: u8) -> bool {
+        let Some(accel) = SPEEDS.get(usize::from(level)) else { return false };
+        let before = self.accel.time_to_max.max(1);
+        self.accel = *accel;
+        if let Some(motion) = self.motion.as_mut() {
+            let share = u64::from(motion.count.min(before)) * u64::from(accel.time_to_max) / u64::from(before);
+            motion.count = share as u32;
+        }
+        true
     }
 
     fn push(&mut self, event: Event) {
@@ -464,6 +500,70 @@ mod tests {
         keys.set(true);
         assert!(keys.take().as_slice().is_empty());
         keys
+    }
+
+    /// Each timed move's pixels, holding keypad 6 from tick 0 for `moves`.
+    fn steps(keys: &mut MouseKeys, moves: usize) -> Vec<i32> {
+        assert!(keys.key(KP_6, true, 0));
+        let mut out = Vec::new();
+        let _ = keys.take();
+        while out.len() < moves {
+            let at = keys.next().expect("not moving");
+            keys.due(at);
+            for event in keys.take() {
+                if let Event::Move { dx, .. } = event {
+                    out.push(dx);
+                }
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn its_speed_is_a_level_and_changes_the_curve() {
+        // m8-small-1: level 2 is X's; slower levels reach a lower top
+        // later, faster ones a higher top sooner; a level past them is
+        // refused and changes nothing.
+        let mut keys = on();
+        assert_eq!(keys.speed(), SPEED_DEFAULT);
+        assert_eq!(SPEEDS[usize::from(SPEED_DEFAULT)], Accel::X);
+        let x = steps(&mut keys, 70);
+        assert_eq!(x[29], 30, "X's top after 30 moves");
+        assert_eq!(*x.iter().max().unwrap(), 30);
+        for level in 0..SPEEDS.len() as u8 {
+            let mut keys = on();
+            assert!(keys.set_speed(level));
+            assert_eq!(keys.speed(), level);
+            let got = steps(&mut keys, 70);
+            let accel = SPEEDS[usize::from(level)];
+            assert_eq!(*got.iter().max().unwrap(), accel.max_speed as i32, "level {level}'s top");
+            assert_eq!(got[accel.time_to_max as usize - 1], accel.max_speed as i32, "level {level} at full speed in time");
+            assert!(got[0] < accel.max_speed as i32, "level {level} at full speed at once");
+            assert!(got.windows(2).all(|pair| pair[0] <= pair[1]), "level {level} slowed while held");
+        }
+        let total = |level: u8| {
+            let mut keys = on();
+            keys.set_speed(level);
+            steps(&mut keys, 40).iter().sum::<i32>()
+        };
+        assert!((0..4).all(|level| total(level) < total(level + 1)), "each level faster than the one before");
+        let mut keys = on();
+        assert!(keys.set_speed(4));
+        assert!(!keys.set_speed(5));
+        assert!(!keys.set_speed(255));
+        assert_eq!(keys.speed(), 4, "a refused level changed it");
+    }
+
+    #[test]
+    fn a_slower_speed_takes_a_move_under_way_down_to_its_top() {
+        let mut keys = on();
+        let fast = steps(&mut keys, 40);
+        assert_eq!(*fast.last().unwrap(), 30);
+        assert!(keys.set_speed(0));
+        let at = keys.next().unwrap();
+        keys.due(at);
+        let next: Vec<Event> = keys.take().collect();
+        assert_eq!(next, [Event::Move { dx: 10, dy: 0 }], "not at the new top at once");
     }
 
     fn tap(keys: &mut MouseKeys, code: u16, now: u64) -> Vec<Event> {

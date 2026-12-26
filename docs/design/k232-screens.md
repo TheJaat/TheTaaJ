@@ -110,7 +110,7 @@
 - **Settings kept per monitor** by identity: its scale, its place, primary or not, on or off. Where kept: the settings service, keys such as `display.monitor.<vendor>-<product>-<serial>.scale` **(the key form is TheJat-WSL's to agree)**. A monitor with no serial (QEMU's give none **(guess)**) is known by its name and output number.
 - **Workspaces, maximise, panel:** maximise and snap fill the monitor holding the window's middle. **One panel, on the primary** first (simplest, and what M8's test needs); a panel per monitor (each with its own windows' tasks) is an option to ask the user. Workspaces are K233's (windows), not this item's.
 - **Focus across monitors:** keyboard focus stays the focused window's, whatever monitor; new windows open on the monitor with the pointer; Alt+Tab covers every monitor. No per-monitor focus.
-- **Default scale from the size:** pixels per inch from EDID's mm; scale 2 at **(guess)** 180 dpi and up, 3 at 270 and up, the size rule when there are no mm. A 27-inch 2560x1440 monitor (109 dpi) becomes 1, as entry 227 wished; a 13-inch 2560x1600 laptop (232 dpi) stays 2.
+- **Default scale from the size:** pixels per inch from EDID's mm; scale 2 at **(guess)** 180 dpi and up, 3 at 270 and up, the size rule when there are no mm. **(Decided 2026-12-25, built in desktop-k232-2: 2 from 170 dpi, 3 from 300; 1 when the EDID gives no size.)** A 27-inch 2560x1440 monitor (109 dpi) becomes 1, as entry 227 wished; a 13-inch 2560x1600 laptop (232 dpi) stays 2.
 
 ### (d) Touch
 
@@ -171,7 +171,7 @@
 
 **For the user:**
 1. Integer scales first, half steps (1.5) only if asked: right?
-2. The default scale from the monitor's inches (a 27-inch 2560x1440 at 1, a 13-inch laptop at 2) rather than from pixels alone: right?
+2. The default scale from the monitor's inches (a 27-inch 2560x1440 at 1, a 13-inch laptop at 2) rather than from pixels alone: right? **Answered (the user, 2026-12-25): yes - the EDID's physical size; about 2x above ~170 dpi, 1x below; 1x when the EDID gives no size; `display scale` by hand still overrides it, per monitor. Built in desktop-k232-2 (journal `NNN-desktop-k232-2.md`): 2 from 170 dpi, 3 from 300, a monitor's part of the desktop never under 1024x600 by it; screens nothing tells the size of keep the size rule.**
 3. One panel on the primary monitor, or a panel on each?
 4. Edge swipes on touchscreens: wanted, and which?
 5. Sharp text costs the CPU on big screens (**(guess)** ~1.5x a whole frame at 2560x1440): build step 5 before K229's GPU composition, or after it?

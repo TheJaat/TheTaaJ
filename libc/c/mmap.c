@@ -28,6 +28,8 @@
 void *__taaj_reserve(size_t size);
 int __taaj_unmap(void *start);
 int __taaj_protect(void *start, size_t length, int access);
+int __taaj_protect_code(void *start, size_t length);
+int __taaj_has_jit(void);
 int __taaj_discard(void *start, size_t length);
 void *__taaj_object_begin(size_t size, unsigned long long *handle);
 void *__taaj_object_private(unsigned long long handle, void *filled, int writable);
@@ -74,6 +76,10 @@ static struct mapping {
     struct timespec changed;
     off_t size;
     int writable;
+    /* Anonymous private memory, the only kind that may become code
+     * (jit-1): mmap(MAP_PRIVATE | MAP_ANONYMOUS). Not a file's copy, nor
+     * a shared object's. */
+    int anonymous;
 } *mappings;
 static size_t mapping_count, mapping_room;
 
@@ -255,7 +261,7 @@ static void *map_private(size_t rounded, int writable, int fd, off_t offset)
  * start only (EINVAL), and no longer than its size rounded up to a page
  * (ENXIO). NULL if `fd` is not such a descriptor; MAP_FAILED with
  * errno if it is and the mapping cannot be made. */
-static int remember(void *start, size_t length, int fd, off_t offset, size_t file_bytes);
+static int remember(void *start, size_t length, int fd, off_t offset, size_t file_bytes, int anonymous);
 static void *map_shm(size_t rounded, int protection, int flags, int fd, off_t offset)
 {
     unsigned long long handle, size;
@@ -306,7 +312,7 @@ static void *map_shm(size_t rounded, int protection, int flags, int fd, off_t of
             errno = why;
             return MAP_FAILED;
         }
-        if (remember(copy, rounded, -1, 0, 0) != 0) {
+        if (remember(copy, rounded, -1, 0, 0, 0) != 0) {
             __taaj_unmap(copy);
             errno = ENOMEM;
             return MAP_FAILED;
@@ -346,7 +352,7 @@ static void object_gone_locked(unsigned long long object)
     __taaj_object_close(object);
 }
 
-static int remember(void *start, size_t length, int fd, off_t offset, size_t file_bytes)
+static int remember(void *start, size_t length, int fd, off_t offset, size_t file_bytes, int anonymous)
 {
     pthread_mutex_lock(&lock);
     int result = 0;
@@ -367,6 +373,7 @@ static int remember(void *start, size_t length, int fd, off_t offset, size_t fil
         mappings[mapping_count].offset = offset;
         mappings[mapping_count].file_bytes = file_bytes;
         mappings[mapping_count].object = NO_OBJECT;
+        mappings[mapping_count].anonymous = anonymous;
         mapping_count++;
     }
     pthread_mutex_unlock(&lock);
@@ -386,7 +393,10 @@ void *mmap(void *address, size_t length, int protection, int flags, int fd, off_
         errno = EINVAL;
         return MAP_FAILED;
     }
-    if (protection & PROT_EXEC) {
+    /* Code made at run time (jit-1, sys/mman.h): only anonymous private
+     * memory, never writable too, and only in a program given "jit". */
+    int anonymous = (flags & MAP_ANONYMOUS) && (flags & MAP_PRIVATE);
+    if ((protection & PROT_EXEC) && (!anonymous || (protection & PROT_WRITE) || !__taaj_has_jit())) {
         errno = EACCES;
         return MAP_FAILED;
     }
@@ -441,8 +451,16 @@ void *mmap(void *address, size_t length, int protection, int flags, int fd, off_
         lseek(fd, was, SEEK_SET);
     }
     /* Read-only or out of reach, once filled: the file was read in
-     * while the pages could still be written. */
-    if (access_for(protection) != 2 && __taaj_protect(memory, rounded, access_for(protection)) != 0) {
+     * while the pages could still be written. Or code (jit-1): zeros,
+     * which stay out of reach for running until written - and they
+     * cannot be - so of little use, but what was asked. */
+    if ((protection & PROT_EXEC) && __taaj_protect_code(memory, rounded) != 0) {
+        int why = errno;
+        __taaj_unmap(memory);
+        errno = why;
+        return MAP_FAILED;
+    }
+    if (!(protection & PROT_EXEC) && access_for(protection) != 2 && __taaj_protect(memory, rounded, access_for(protection)) != 0) {
         int why = errno;
         __taaj_unmap(memory);
         errno = why;
@@ -463,7 +481,7 @@ void *mmap(void *address, size_t length, int protection, int flags, int fd, off_
         static pthread_once_t once = PTHREAD_ONCE_INIT;
         pthread_once(&once, register_write_all_back);
     }
-    if (remember(memory, rounded, shared, offset, got) != 0) {
+    if (remember(memory, rounded, shared, offset, got, anonymous) != 0) {
         if (shared >= 0)
             close(shared);
         __taaj_unmap(memory);
@@ -518,7 +536,9 @@ int munmap(void *address, size_t length)
 
 int mprotect(void *address, size_t length, int protection)
 {
-    if (protection & PROT_EXEC) {
+    /* Never writable and executable at once (jit-1); code only in a
+     * program given "jit". */
+    if ((protection & PROT_EXEC) && ((protection & PROT_WRITE) || !__taaj_has_jit())) {
         errno = EACCES;
         return -1;
     }
@@ -537,6 +557,20 @@ int mprotect(void *address, size_t length, int protection)
      * asked for that, nothing to do; for anything else, refused. */
     pthread_mutex_lock(&lock);
     struct mapping *m = find_locked(address);
+    /* Code (jit-1): from anonymous private memory only - an mmap of it,
+     * or memory no mmap made (malloc's, a thread's stack: the kernel
+     * says whether it is reserved memory). Never a file's mapping, its
+     * copy, or a shared object. Then the kernel's READ_EXECUTE, which
+     * keeps the rest of the rule: from readable pages, one way. */
+    if (protection & PROT_EXEC) {
+        int refused = m != NULL && !(m->object == NO_OBJECT && m->anonymous);
+        pthread_mutex_unlock(&lock);
+        if (refused) {
+            errno = EACCES;
+            return -1;
+        }
+        return __taaj_protect_code(address, rounded);
+    }
     if (m != NULL && m->object != NO_OBJECT) {
         int same = access_for(protection) == (m->writable ? 2 : 1);
         pthread_mutex_unlock(&lock);
@@ -609,10 +643,11 @@ int posix_madvise(void *address, size_t length, int advice)
 /* __clear_cache(start, end): makes code just written to memory safe to
  * run - on AArch64 the instruction cache must be told. Normally the
  * compiler's runtime library has it; LLVM calls it after changing a
- * mapping's protection (sys::Memory::protectMappedMemory). On TheTaaJ a
- * program cannot make memory executable (PROT_EXEC is refused above),
- * so no code it writes is ever run, and there is nothing to make safe.
- * Only the kernel loads code, and it keeps the caches right itself. */
+ * mapping's protection (sys::Memory::protectMappedMemory). On TheTaaJ
+ * code written at run time becomes runnable only through mprotect's
+ * PROT_EXEC (jit-1), and the kernel makes the caches right there - on
+ * every CPU, before the pages can be run - as it does for the code it
+ * loads. Nothing is left to do here. */
 void __clear_cache(void *start, void *end)
 {
     (void)start;

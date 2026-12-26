@@ -486,7 +486,7 @@ Unix's answer from the 1970s is to give every program **two** outputs: descripto
 
 ### An analogy
 
-A shop has a counter where it hands out what customers bought, and a separate complaints desk. If the shop put complaint letters into the customers' shopping bags, the customer would take them home with the groceries. Two outlets, each with its own reader. Where it stops being accurate: a shop's complaints desk can be moved; on TheTaaJ, standard error is always the screen (`2>` redirection came later, in the shell's own language).
+A shop has a counter where it hands out what customers bought, and a separate complaints desk. If the shop put complaint letters into the customers' shopping bags, the customer would take them home with the groceries. Two outlets, each with its own reader. Where it stops being accurate: a shop's complaints desk can be moved; on TheTaaJ, standard error is the screen unless a `2>` moves it (in `sh` first, at the keyboard since j82-shell-1).
 
 ### How TheTaaJ does it
 
@@ -737,7 +737,7 @@ What is still not done (entry 208): blocks over 8 KiB still go to the O(n) heap 
 
 | Type | You should see |
 |---|---|
-| `cmem` | `strings: 28 checks, all passed`, `memory: 20 checks, all passed` |
+| `cmem` | `strings: 28 checks, all passed`, `memory: 23 checks, all passed` |
 | `cmem sort pear apple fig apple` | `apple apple fig pear` |
 | `cmem huge` | `cmem: no memory for a terabyte`, exit code 1 |
 | `cmem twice` | `malloc: free or realloc of a block already freed (the block at 0x...)`, then `cmem was ended by signal 6 (SIGABRT)` |
@@ -1758,7 +1758,7 @@ From entry 057:
 ### See it work
 
 - On the host: `make cprogs-aarch64` builds `build/c-aarch64/libc.a` and the programs.
-- `make aarch64-keys-test` boots AArch64 and types the C programs; it expects, among others, `library: N checks, all passed` from `clib` and `memory: 20 checks, all passed` from `cmem`.
+- `make aarch64-keys-test` boots AArch64 and types the C programs; it expects, among others, `library: N checks, all passed` from `clib` and `memory: 23 checks, all passed` from `cmem`.
 
 ### Read more
 
@@ -1930,7 +1930,7 @@ pub(crate) fn write(end: &WriteEnd, bytes: &[u8]) -> isize {
 **Non-blocking ends** (pipe-nonblock-1). Event loops such as libuv's set **`O_NONBLOCK`** on their pipes: then a call that would wait fails with `EAGAIN` ("try again") instead, and `poll` says when to try again. The flag lives on the end, so every descriptor `dup` made of it shares it, as POSIX's *open file description* does; `fcntl(F_SETFL)`, `pipe2(fds, O_NONBLOCK)` and `ioctl(FIONBIO)` set it. A channel already answers the two questions without waiting: whether a message is there (`taaj::poll`), and whether a send would find room (`abi::wait::WRITABLE`; a send itself never waits, a full queue is `QueueFull`). So nothing in the kernel changed:
 
 - a read with nothing there: `EAGAIN`; after the last writer closed, 0 as always;
-- a write into a full pipe (`abi::CHANNEL_QUEUE_MAX` messages): `EAGAIN` if nothing fitted, else the bytes that did, a **partial write**. One message holds up to `DATA_MAX` bytes, `fpathconf`'s `_PC_PIPE_BUF`, so a write that size or smaller goes all or none, POSIX's rule for `PIPE_BUF`;
+- a write into a full pipe: `EAGAIN` if nothing fitted, else the bytes that did, a **partial write**. One message holds up to `DATA_MAX` bytes, `fpathconf`'s `_PC_PIPE_BUF`, so a write that size or smaller goes all or none, POSIX's rule for `PIPE_BUF`. A pipe holds 64 KiB, as Linux's does (`abi::stream::CAPACITY`, pipe-capacity-1): its channel is made a *stream channel* (`abi::channel_flags::STREAM`), whose room the kernel counts in bytes, and a small write joins the last message waiting, whole. Before, a pipe held `abi::CHANNEL_QUEUE_MAX` (32) messages, so 32 writes of one byte filled it;
 - `poll` says `POLLOUT` for a write end only while its queue has room, and waits for room with `WRITABLE` (before, it said writable always, and a loop of non-blocking writes would have spun on `EAGAIN`).
 
 (A program whose *standard output's* reader has gone is ended by the runtime, and `waitpid` reports that as SIGPIPE through `abi::NO_READER`, shown in `status_of` above.)

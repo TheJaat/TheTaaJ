@@ -1,7 +1,8 @@
 //! mode - the screen's modes (K217): `mode` lists them, the current
 //! first; `mode 800x600` sets one. Asked of the display driver that
-//! serves "screen.mode" (on QEMU's standard VGA, `bochs`); the display
-//! and the terminal then start again on the new screen.
+//! serves "screen.mode" (on QEMU's standard VGA, `bochs`; on Intel's
+//! built-in graphics, `igfx`, k217-kms-1); the display and the terminal
+//! then start again on the new screen.
 
 #![no_std]
 #![no_main]

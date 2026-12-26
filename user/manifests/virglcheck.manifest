@@ -1,0 +1,3 @@
+# virglcheck: the GPU's 3D contexts checked (K229, k229-virgl-1). "gpu3d"
+# alone: a context of its own, as every GL program would hold.
+uses gpu3d

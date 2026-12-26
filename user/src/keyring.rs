@@ -56,7 +56,7 @@ pub const STORAGE: u8 = 10;
 pub const RANDOM: u8 = 11;
 pub const MADE: u8 = 12;
 pub const FULL: u8 = 13;
-/// keyd's start is still trying the TPM's copy: ask again (version 11).
+/// keyd's start is still trying the TPM's copy: ask again (version 13).
 pub const NOT_YET: u8 = 14;
 /// A `keyd-volume` slot's wrapped master key's length (k184-rest-2).
 pub const WRAPPED: usize = taajfs::seal::WRAPPED_SIZE;
@@ -203,6 +203,15 @@ impl Keyring {
         Some(Keyring { channel })
     }
 
+    /// "keyring.wifi" (k218-wifi-1, K218) through a registry channel
+    /// given to the program as a startup handle of its own (wlan's 2): a
+    /// Wi-Fi key opened or made (`wifi_key`), which seals and unseals
+    /// alone, and the wait for the ring.
+    pub fn wifi_in(services: &crate::services::Services) -> Option<Keyring> {
+        let channel = services.lookup("keyring.wifi").ok()?;
+        Some(Keyring { channel })
+    }
+
     fn named(name: &str) -> Option<Keyring> {
         let channel = crate::services()?.lookup(name).ok()?;
         Some(Keyring { channel })
@@ -266,6 +275,13 @@ impl Keyring {
     /// key, kept in the system ring - if there is none yet. LOCKED while
     /// the ring is locked, as `host_key`.
     pub fn bluetooth_key(&self, name: &str) -> Result<Key, KeyError> {
+        self.open_or_make(Kind::Seal, name)
+    }
+
+    /// keyring.wifi's (k218-wifi-1): the Wi-Fi key `name` (a name
+    /// starting `wifi.`, as `wifi.networks`), opened or made, as
+    /// `bluetooth_key`.
+    pub fn wifi_key(&self, name: &str) -> Result<Key, KeyError> {
         self.open_or_make(Kind::Seal, name)
     }
 

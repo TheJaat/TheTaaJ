@@ -14,6 +14,11 @@
 # block equals its copy again.
 #
 #   usage: scrub-test.sh ISO DISK LOG USER_BIN
+#
+# TEST_SCRIPTS, if set: where qemu-boot.sh and key-names.py are (k168-3) -
+# tools/on-aarch64.sh sets it to its shim, whose qemu-boot.sh boots
+# AArch64's virt machine; kernel64/scripts otherwise. ISO is then
+# AArch64's kernel image and USER_BIN its programs.
 
 set -u
 ISO=$1
@@ -22,7 +27,7 @@ LOG=$3
 BIN=$4
 HERE=$(cd "$(dirname "$0")" && pwd)
 ROOT=$(cd "$HERE/.." && pwd)
-SCRIPTS=$ROOT/kernel/kernel64/scripts
+SCRIPTS=${TEST_SCRIPTS:-$ROOT/kernel/kernel64/scripts}
 TFSTOOL=${TFSTOOL:-$ROOT/tools/tfstool-rs/target/release/tfstool}
 TEXT="this file was kept through two damaged blocks"
 

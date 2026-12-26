@@ -58,7 +58,9 @@ build() {
 seed() { # seed TARGET DIR
     case $1 in
     elf)
-        for f in "$ROOT"/user/target/*-none*/release/* "$ROOT"/build/c/*; do
+        # (And the kernel's test programs for s390x, MIPS64 and SPARC64,
+        # big-endian and MIPS's REL among them: K172.)
+        for f in "$ROOT"/user/target/*-none*/release/* "$ROOT"/build/c/* "$ROOT"/kernel/kernel64/src/testdata/hello-*; do
             [ -f "$f" ] && [ ! -x "$f.d" ] && [ "$(head -c 4 "$f" | od -An -tx1 | tr -d ' ')" = 7f454c46 ] &&
                 [ "$(stat -c %s "$f")" -lt 65536 ] && cp "$f" "$2/$(basename "$(dirname "$(dirname "$f")")")-$(basename "$f")"
         done 2>/dev/null
@@ -111,6 +113,19 @@ TERM
         python3 -I "$ROOT/tools/make-test-avi.py" "$2/sound.avi" --width 16 --height 16 --fps 10 --seconds 0.3 > /dev/null
         python3 -I "$ROOT/tools/make-test-avi.py" "$2/silent.avi" --width 24 --height 8 --fps 25 --seconds 0.2 --no-sound --no-index > /dev/null
         ;;
+    aac)
+        # The HE-AAC test files (m8-small-1): SBR in single and pair
+        # elements, coupled, and PS - so the fuzzer starts inside SBR.
+        cp "$ROOT"/aac/testdata/he/*.aac "$2"/ 2>/dev/null
+        ;;
+    tpm_crb)
+        # QEMU's tpm-crb page as SeaBIOS left it (tpm-crb-1), idle and
+        # ready, then a 20-byte response for the buffer at 0x80.
+        python3 -I -c '
+import sys
+page = bytes.fromhex("83000000000000000000000001000000000000000000000000000000000000000000000000000000000000000000000011580200141000000000000000000000000000000000000000000000000000000000000000000000800f00008000d4fe00000000800f00008000d4fe0000000000000000000000000000000000000000")
+open(sys.argv[1] + "/qemu", "wb").write(page + bytes([0x80, 1, 0, 0, 0, 20]) + bytes(14))' "$2"
+        ;;
     mp4)
         # The aac crate's MP4 test files: plain, gapless (moov first,
         # an edit list) and fragmented (k238-fmp4-1: moofs after moov).
@@ -148,6 +163,14 @@ WAV
         # aml-fuzz-1: every fake-ssdt table in devices/testdata (batteries,
         # C/P/T-states, an EC, a lid, thermal zones, device power) and
         # QEMU's DSDT shape from acpi_aml.
+        for t in "$ROOT"/devices/testdata/*.aml; do
+            cp "$t" "$2/$(basename "$t" .aml)"
+        done
+        ;;
+    aml_pci)
+        # k13-pci-1: QEMU's q35 DSDT (its links on the LPC bridge's PIRQ
+        # registers) and a PIIX-shaped one, and the fake-ssdt tables.
+        cp "$ROOT/aml/testdata/q35-dsdt.aml" "$2/q35-dsdt"
         for t in "$ROOT"/devices/testdata/*.aml; do
             cp "$t" "$2/$(basename "$t" .aml)"
         done
@@ -453,6 +476,11 @@ events = bytes([0, 0xC0, 72, 0, 0xB0, 101, 0, 0, 100, 0, 0, 6, 12, 0, 91, 100, 0
 song = b"MThd" + (6).to_bytes(4, "big") + bytes([0, 0, 0, 1, 0, 96]) + b"MTrk" + len(events).to_bytes(4, "big") + events
 open(sys.argv[1] + "/controls.mid", "wb").write(song)' "$2"
         ;;
+    sf2)
+        # audio-k239-k242-1: the midi crate's generated test bank (its
+        # tests keep midi/testdata/test.sf2 equal to it).
+        cp "$ROOT/midi/testdata/test.sf2" "$2/test.sf2"
+        ;;
     net_tcp)
         # net-tcp-fuzz-1: whole conversations, in the target's own steps
         # (fuzz/src/bin/net_tcp.rs): accepted, data both ways, a segment
@@ -495,7 +523,8 @@ open(d+"/hosts","wb").write(b"\x03127.0.0.1 localhost loop\n::1 localhost\n# c\n
         # k240-uac2-1: QEMU's usb-audio (UAC1) with a 10.14 feedback
         # value after it, and a UAC2 DAC (a clock 0x29, two settings,
         # feedback) with its clock's RANGE answer - the configuration
-        # padded to a multiple of 4, its length/4 the first byte.
+        # padded to a multiple of 4, its length/4 the first byte. And
+        # (usb-mic-1) a CM108 microphone.
         python3 -I -c '
 import struct, sys
 def total(c):
@@ -517,7 +546,16 @@ for alt, sub, bits, packet in [(1, 4, 24, 64), (2, 2, 16, 32)]:
           6, 0x24, 2, 1, sub, bits, 7, 5, 1, 5, packet, 0, 1, 8, 0x25, 1, 0, 0, 0, 0, 0, 7, 5, 0x81, 0x11, 4, 0, 4]
 rng = struct.pack("<H", 3) + struct.pack("<9I", 44100, 44100, 0, 48000, 48000, 0, 88200, 192000, 88200)
 seed("uac2", total(d), rng, True)
-seed("uac2-feedback", total(d), struct.pack("<I", 6 << 16), True)' "$2"
+seed("uac2-feedback", total(d), struct.pack("<I", 6 << 16), True)
+# usb-mic-1: a CM108 microphone (lsusb: mono 16-bit at 48/44.1 kHz on
+# isochronous IN 0x82, 100 bytes; a HID interface beside it).
+m = [9, 2, 0, 0, 3, 1, 0, 0x80, 50, 9, 4, 0, 0, 0, 1, 1, 0, 0, 9, 0x24, 1, 0, 1, 55, 0, 1, 1,
+     12, 0x24, 2, 2, 1, 2, 0, 1, 1, 0, 0, 0, 9, 0x24, 3, 7, 1, 1, 0, 8, 0, 7, 0x24, 5, 8, 1, 10, 0,
+     9, 0x24, 6, 10, 2, 1, 0x43, 0, 0, 9, 4, 1, 0, 0, 1, 2, 0, 0, 9, 4, 1, 1, 1, 1, 2, 0, 0,
+     7, 0x24, 1, 7, 1, 1, 0, 14, 0x24, 2, 1, 1, 2, 16, 2, 0x80, 0xBB, 0, 0x44, 0xAC, 0,
+     9, 5, 0x82, 9, 100, 0, 1, 0, 0, 7, 0x25, 1, 1, 0, 0, 0,
+     9, 4, 2, 0, 1, 3, 0, 0, 0, 9, 0x21, 0, 1, 0, 1, 0x22, 50, 0, 7, 5, 0x87, 3, 4, 0, 32]
+seed("cm108-mic", total(m), b"", False)' "$2"
         ;;
     audio_latency)
         # k239-lead-1: a LATENCY answer as the driver writes it (playing,
@@ -527,6 +565,20 @@ seed("uac2-feedback", total(d), struct.pack("<I", 6 << 16), True)' "$2"
 import struct, sys
 open(sys.argv[1] + "/playing", "wb").write(bytes([1]) + struct.pack("<7I", 10000, 30000, 2, 4000, 11000, 8000, 97))
 open(sys.argv[1] + "/none", "wb").write(bytes([0]) + struct.pack("<7I", 10000, 10000, 0, 0, 0, 0, 0))' "$2"
+        ;;
+    audio_cards)
+        # k240-switch-1: a CARDS answer as the mixer writes it (usbaudio
+        # chosen, follow on; hda there, usbaudio there and playing,
+        # bluetooth.audio not there), one with nothing chosen and no
+        # card, and two audio.output values.
+        python3 -I -c '
+import sys
+def card(flags, name): return bytes([flags, len(name)]) + name
+answer = bytes([1, 8]) + b"usbaudio" + card(1, b"hda") + card(7, b"usbaudio") + card(4, b"bluetooth.audio")
+open(sys.argv[1] + "/three", "wb").write(answer)
+open(sys.argv[1] + "/none", "wb").write(bytes([0, 0]))
+open(sys.argv[1] + "/kept", "wb").write(b"usbaudio follow")
+open(sys.argv[1] + "/auto", "wb").write(b"auto")' "$2"
         ;;
     fat)
         # The first byte picks the volume (FAT12, FAT16, FAT32, exFAT); no

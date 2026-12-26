@@ -2,8 +2,9 @@
 # cargo-nomirror-test.sh - cargo on TheTaaJ with no mirror named
 # (cargo-curl-1): a project that names a dependency on crates.io, and no
 # .cargo/config.toml replacing it. cargo goes for crates.io's index; the
-# program has no network ("net" is not in its namespace) and curl has no
-# TLS, so the download fails. It must end with a clear error, and no
+# program, started `with programs`, has no network ("net" is not in its
+# namespace; by name its manifest gives it - cargo-https-test.sh), so the
+# download fails. It must end with a clear error, and no
 # thread of it may panic: before cargo-curl-1, curl_multi_init gave NULL
 # (curl's multi handle woke itself through a TCP connection to
 # 127.0.0.1, which a program without the network cannot make) and curl's

@@ -492,6 +492,22 @@ impl<B: Bus> Card<B> {
         self.bus.read(reg::STATUS) & reg::STATUS_LU != 0
     }
 
+    /// The card made quiet before it is put in D3hot (K83, m7-power-1):
+    /// no interrupt, receiving and sending off - as Linux's e1000_down
+    /// does before a suspend - so that it does nothing between now and
+    /// the state change, nor raises a line nobody takes. What it held in
+    /// its rings is the old driver's; a new one resets the card first.
+    pub fn quiesce(&mut self) {
+        self.bus.write(reg::IMC, u32::MAX);
+        let receive = self.bus.read(reg::RCTL) & !reg::RCTL_EN;
+        self.bus.write(reg::RCTL, receive);
+        let send = self.bus.read(reg::TCTL) & !reg::TCTL_EN;
+        self.bus.write(reg::TCTL, send);
+        self.msix_mask = 0;
+        // Read back: the writes reach the card before its state changes.
+        let _ = self.bus.read(reg::STATUS);
+    }
+
     /// Every frame the card has received since the last look, in order,
     /// to `pass`: the frame, or None for one that arrived damaged (the
     /// card found an error in it, other than a wrong checksum) or did not

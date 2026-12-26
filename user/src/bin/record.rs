@@ -1,5 +1,10 @@
-//! `record FILE MS [RATE [CHANNELS [BITS]]]`: the microphone (or line
-//! in) to a WAV file, for MS milliseconds (TheTaaJ K48's second half).
+//! `record [-n] [-e] FILE MS [RATE [CHANNELS [BITS]]]`: the microphone
+//! (or line in) to a WAV file, for MS milliseconds (TheTaaJ K48's
+//! second half). With `-n` (K242, voice-1) its steady noise - a fan,
+//! hum, hiss - is taken down before it is written (`hda::voice`: some
+//! 17 dB of a steady noise, a voice kept), each channel on its own.
+//! With `-e` (k242-voice-1) the driver takes the echo of what the card
+//! is playing out of what it records (RECORD_ECHO, `hda::echo`).
 //! PCM of BITS (16 if not said, or 24: sound-7 - if the card's input
 //! takes 24, else 16, and said), at RATE Hz (22050 if not said; any
 //! rate the card takes: `hda::format`), one channel if not said.
@@ -47,15 +52,52 @@ fn number(text: &str) -> Option<u64> {
     text.parse().ok()
 }
 
+/// The PCM in `sound` (16-bit, or 24-bit in three bytes, `channels`
+/// interleaved) with its steady noise taken down, each channel apart.
+fn clean(sound: &mut [u8], rate: u32, channels: usize, bits: u8) {
+    let width = usize::from(bits / 8);
+    let frame = width * channels;
+    let full = if bits == 16 { 32768.0 } else { 8_388_608.0 };
+    let mut samples: Vec<f32> = Vec::with_capacity(sound.len() / frame);
+    for channel in 0..channels {
+        samples.clear();
+        for f in sound.chunks_exact(frame) {
+            let b = &f[channel * width..channel * width + width];
+            let v = if bits == 16 { i32::from(i16::from_le_bytes([b[0], b[1]])) } else { i32::from_le_bytes([0, b[0], b[1], b[2]]) >> 8 };
+            samples.push(v as f32 / full);
+        }
+        hda::voice::NoiseSuppressor::new(rate).clean(&mut samples);
+        for (f, v) in sound.chunks_exact_mut(frame).zip(&samples) {
+            let x = (v * full).clamp(-full, full - 1.0);
+            let x = if x < 0.0 { x - 0.5 } else { x + 0.5 } as i32;
+            let b = &mut f[channel * width..channel * width + width];
+            if bits == 16 {
+                b.copy_from_slice(&(x as i16).to_le_bytes());
+            } else {
+                b.copy_from_slice(&x.to_le_bytes()[..3]);
+            }
+        }
+    }
+}
+
 fn main() -> i64 {
-    let arguments = taaj::arguments();
+    let mut arguments = taaj::arguments();
+    let (mut quiet, mut echo) = (false, false);
+    while let Some(option) = arguments.first() {
+        match option.as_str() {
+            "-n" => quiet = true,
+            "-e" => echo = true,
+            _ => break,
+        }
+        arguments.remove(0);
+    }
     let (name, ms, rate, channels, bits) = match &arguments[..] {
         [name, ms] => (name, number(ms), Some(22_050), Some(1), Some(16)),
         [name, ms, rate] => (name, number(ms), number(rate), Some(1), Some(16)),
         [name, ms, rate, channels] => (name, number(ms), number(rate), number(channels), Some(16)),
         [name, ms, rate, channels, bits] => (name, number(ms), number(rate), number(channels), number(bits)),
         _ => {
-            eprintln!("usage: record FILE MS [RATE [CHANNELS [BITS]]]");
+            eprintln!("usage: record [-n] [-e] FILE MS [RATE [CHANNELS [BITS]]]");
             return 2;
         }
     };
@@ -80,14 +122,20 @@ fn main() -> i64 {
         }
     };
     // 24 bits if asked and the card's input takes them; else 16, said.
-    let started = match card.record_bits(rate, channels, bits) {
+    let flags = if echo { abi::audio::RECORD_ECHO } else { 0 };
+    let started = match card.record_flags(rate, channels, bits, flags) {
         Err(AudioError::Refused(abi::audio::UNSUPPORTED)) if bits == 24 => {
             println!("record: the card records 16 bits at most - recording 16");
             bits = 16;
-            card.record_bits(rate, channels, 16)
+            card.record_flags(rate, channels, 16, flags)
         }
         other => other,
     };
+    if let (true, Err(AudioError::Refused(abi::audio::BAD_REQUEST))) = (echo, &started) {
+        let _ = card.record_stop();
+        eprintln!("record: this card's driver does not take the echo out (-e)");
+        return 1;
+    }
     if let Err(why) = started {
         eprintln!("record: {}", why.describe());
         return 1;
@@ -144,6 +192,9 @@ fn main() -> i64 {
         eprintln!("record: the card stopped giving sound after {got} of {wanted} bytes");
         return 1;
     }
+    if quiet {
+        clean(&mut sound, rate, usize::from(channels), bits);
+    }
     let mut file = Vec::with_capacity(44 + sound.len());
     file.extend_from_slice(&header(rate, channels, bits, sound.len() as u32));
     file.extend_from_slice(&sound);
@@ -153,6 +204,8 @@ fn main() -> i64 {
     }
     // 16 bits as before; 24 said.
     let size = if bits == 16 { "" } else { ", 24-bit" };
-    println!("record: {name}: {ms} ms at {rate} Hz, {channels} channel(s){size}, {} bytes, {lost} lost", sound.len());
+    let cleaned = if quiet { ", noise taken down" } else { "" };
+    let cancelled = if echo { ", echo taken out" } else { "" };
+    println!("record: {name}: {ms} ms at {rate} Hz, {channels} channel(s){size}{cleaned}{cancelled}, {} bytes, {lost} lost", sound.len());
     0
 }

@@ -132,6 +132,14 @@ pub const CLOCK_WIDTH: u32 = 104;
 /// "100%" at the text scale (4 glyphs of 16) and a small label ("BAT",
 /// "AC", "LOW", 3 of 8) after a gap of 6 - 94.
 pub const POWER_WIDTH: u32 = 96;
+/// The panel's sticky keys indicator (K127, m8-small-1), left of the
+/// power indicator (or the clock): while sticky keys is on, a letter at
+/// the text scale for each group of modifiers latched (S, C, A, W - Shift,
+/// Control, Alt, Super), a bar under it when locked - four glyphs of 16.
+pub const LATCH_WIDTH: u32 = 64;
+/// The letters it shows, in `input::access::LATCH_NAMES`' order.
+pub const LATCH_LETTERS: [u8; 4] = *b"SCAW";
+
 /// The charge at and below which the indicator says LOW on the battery:
 /// power's own low level (abi::power::BATTERY_LOW, 10), where it tells
 /// at once rather than at the next step of 5.
@@ -757,6 +765,9 @@ pub struct Desktop {
     /// Whether the panel has room for the power indicator (K159): the
     /// task bar a POWER_WIDTH and a gap shorter.
     power_shown: bool,
+    /// Whether it has room for the sticky keys indicator (K127,
+    /// m8-small-1): the task bar a LATCH_WIDTH and a gap shorter more.
+    latches_shown: bool,
 }
 
 impl Desktop {
@@ -779,6 +790,7 @@ impl Desktop {
             task_pick: 0,
             desk: 0,
             power_shown: false,
+            latches_shown: false,
         }
     }
 
@@ -1026,7 +1038,8 @@ impl Desktop {
         let band = crate::terminal::band_end(self.screen.height);
         let x = self.screen.width * 3 / 10;
         let power = if self.power_shown { POWER_WIDTH + TASK_GAP } else { 0 };
-        Rect::new(x as i32, (band / 4) as i32, self.screen.width.saturating_sub(x + 2 * TASK_GAP + CLOCK_WIDTH + power), band / 2)
+        let latches = if self.latches_shown { LATCH_WIDTH + TASK_GAP } else { 0 };
+        Rect::new(x as i32, (band / 4) as i32, self.screen.width.saturating_sub(x + 2 * TASK_GAP + CLOCK_WIDTH + power + latches), band / 2)
     }
 
     /// The clock (K119): at the band's right end, right of the task bar
@@ -1034,14 +1047,33 @@ impl Desktop {
     pub fn clock(&self) -> Rect {
         let bar = self.task_bar();
         let power = if self.power_shown { POWER_WIDTH + TASK_GAP } else { 0 };
-        Rect::new(bar.x + (bar.width + TASK_GAP + power) as i32, bar.y, CLOCK_WIDTH, bar.height)
+        let latches = if self.latches_shown { LATCH_WIDTH + TASK_GAP } else { 0 };
+        Rect::new(bar.x + (bar.width + TASK_GAP + latches + power) as i32, bar.y, CLOCK_WIDTH, bar.height)
     }
 
     /// The power indicator (K159): between the task bar and the clock,
     /// once `set_power_shown` gave it room; None otherwise.
     pub fn power(&self) -> Option<Rect> {
         let bar = self.task_bar();
-        self.power_shown.then(|| Rect::new(bar.x + (bar.width + TASK_GAP) as i32, bar.y, POWER_WIDTH, bar.height))
+        let latches = if self.latches_shown { LATCH_WIDTH + TASK_GAP } else { 0 };
+        self.power_shown.then(|| Rect::new(bar.x + (bar.width + TASK_GAP + latches) as i32, bar.y, POWER_WIDTH, bar.height))
+    }
+
+    /// The sticky keys indicator (K127, m8-small-1): right of the task
+    /// bar, left of the power indicator and the clock, once
+    /// `set_latches_shown` gave it room; None otherwise.
+    pub fn latches(&self) -> Option<Rect> {
+        let bar = self.task_bar();
+        self.latches_shown.then(|| Rect::new(bar.x + (bar.width + TASK_GAP) as i32, bar.y, LATCH_WIDTH, bar.height))
+    }
+
+    /// Gives the sticky keys indicator room in the panel, or takes it
+    /// away: whether that changed (then the task bar, its buttons, the
+    /// power indicator and the clock have moved).
+    pub fn set_latches_shown(&mut self, shown: bool) -> bool {
+        let changed = self.latches_shown != shown;
+        self.latches_shown = shown;
+        changed
     }
 
     /// Gives the power indicator room in the panel, or takes it away:
@@ -1812,6 +1844,34 @@ mod tests {
         assert_eq!(d.clock().x, power.x + (POWER_WIDTH + TASK_GAP) as i32);
         assert!(d.set_power_shown(false));
         assert_eq!((d.task_bar(), d.clock(), d.power()), (Rect::new(307, 16, 597, 32), clock, None), "not as before once hidden");
+    }
+
+    #[test]
+    fn the_sticky_keys_indicator_has_room_beside_the_power_indicator() {
+        // m8-small-1: task bar, latches, power, clock - a gap between
+        // each, the clock where it always is, nothing overlapping; and
+        // all as before once it is taken away.
+        let mut d = Desktop::new(1024, 768);
+        let (bar, clock) = (d.task_bar(), d.clock());
+        assert_eq!(d.latches(), None);
+        assert!(d.set_latches_shown(true));
+        assert!(!d.set_latches_shown(true), "shown twice is no change");
+        let latches = d.latches().expect("no room for the indicator");
+        assert_eq!(d.clock(), clock, "the clock moved");
+        assert_eq!(d.task_bar().width, bar.width - LATCH_WIDTH - TASK_GAP);
+        assert_eq!(latches, Rect::new(bar.x + (bar.width - LATCH_WIDTH) as i32, bar.y, LATCH_WIDTH, bar.height));
+        assert!(d.set_power_shown(true));
+        let (bar, latches, power) = (d.task_bar(), d.latches().unwrap(), d.power().unwrap());
+        assert_eq!(bar.width, 597 - LATCH_WIDTH - POWER_WIDTH - 2 * TASK_GAP);
+        assert_eq!(latches.x, bar.x + (bar.width + TASK_GAP) as i32);
+        assert_eq!(power.x, latches.x + (LATCH_WIDTH + TASK_GAP) as i32);
+        assert_eq!(d.clock().x, power.x + (POWER_WIDTH + TASK_GAP) as i32);
+        assert_eq!(d.clock(), clock);
+        assert!(d.set_latches_shown(false));
+        assert_eq!(d.latches(), None);
+        assert_eq!(d.power().unwrap().x, d.task_bar().x + (d.task_bar().width + TASK_GAP) as i32, "the power indicator back by the task bar");
+        assert!(d.set_power_shown(false));
+        assert_eq!((d.task_bar(), d.clock()), (Rect::new(307, 16, 597, 32), clock));
     }
 
     #[test]

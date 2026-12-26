@@ -2866,10 +2866,15 @@ impl Drop for Sealer {
 
 The nonce is a count of pages sealed, so it never repeats. The page's offset in the file is the associated data. Each page's nonce and tag (24 bytes) stay in swapd's memory, not in the file: a page changed, moved, or put back as an older copy fails its check, and swapd gives zeros and says so, as for a block a disk cannot read. No key, no swap: swapd says so and stops rather than write pages as they are. The `Drop` wipes the key with a constant-time wipe the compiler cannot optimise away.
 
+**Discarded pages forgotten** (K291, k291-2). A swapped heap gives freed memory back with `MEMORY_DISCARD`, and the pages are zero at their next touch: the kernel never asks swapd for them again. So that swapd does not keep their copies (and write them, if they still wait), the kernel tells it with a `pager::FORGET` message: the first page's offset, then for each page side by side its STORE count when it was dropped, two bytes a page, at most 2048 pages a message (never bigger than a 4 KiB page's `STORE`). A run none of whose pages was ever stored is not sent, so a heap that never swapped sends nothing. swapd drops a copy only if it has read exactly that many `STORE`s of the page (`swapkeep::Counts::forget_wanted`): the `FORGET` is sent after the page was dropped, not under the lock that dropped it, so the page may have been written and stored again in between, that `STORE` ahead of the `FORGET` on the channel - then swapd has read one more, and keeps it. A full channel drops a `FORGET` rather than make the discard wait; the copy is then forgotten when the session ends. Its place in the file stays the object's either way: each object's stretch is its whole size. swapd says `[swapd] pages their programs discarded: N copies forgotten so far (K291)` at each new power of two.
+
+The same change closed a race k291-1 had left: a discard makes a page the pager was asked for Fresh at once, and the pager's answer comes later. If by then the page had been written, stored and asked for again, that stale answer became the page. The kernel now counts the answers owed to such pages and passes them over in order (`Pages::stale_answer`), whatever the page is when they come.
+
 ### Why this way
 
 | Decision | Chosen | Rejected, and why |
 |---|---|---|
+| A discarded page's copy at swapd | Forgotten at a kernel `FORGET`, in runs, with each page's STORE count | Kept until the object goes: written to the disk for nothing, and swapd's memory while writes fail. A `FORGET` without counts: it could drop a copy stored after the discard, and the page would come back as zeros. Sent again when the channel is full: the kernel would keep it for a pager that may never read (k291-2) |
 | Swap for whom | Memory asked of swapd | Every program's own memory backed by swap: later work (K208) (entry 307) |
 | The swap file | `/var/swap`, through the file service | A partition of its own: the file service already does the disk; a partition if speed calls for it (entry 307) |
 | swapd's writes | Gathered, a run of pages a request | A page a request: each request is a commit, about 90 KB/s, 12,000 pages in nine minutes (entry 307) |

@@ -38,10 +38,10 @@ const UNLOCK_WAIT_MOST_MS: u64 = 60_000;
 /// is a refusal, and the session is not started.
 const SESSION_PATIENCE_TICKS: u64 = 10 * abi::TICKS_PER_SECOND;
 
-/// A user's session's own door and chooser (K279, chooser-session-2):
-/// the door's sending end, to be the session's `windows`; the hold, whose
-/// closing tells the display the session ended; and the session's
-/// chooser process.
+/// A session's own door and chooser (K279, chooser-session-2; an
+/// administrator's too since k279-chooser-1): the door's sending end, to
+/// be the session's `windows`; the hold, whose closing tells the display
+/// the session ended; and the session's chooser process.
 struct SessionDoor {
     door: Handle,
     hold: Handle,
@@ -424,7 +424,26 @@ impl Shell {
                     // Their files' key (K184) given to the file service
                     // for the session, and taken back after it.
                     let keyed = if ring.is_some() { self.user_key_give(user) } else { None };
-                    self.session(user, ring);
+                    // The screen lock's check (K125, k125-lock-1): the
+                    // display passes on what is typed at its lock, and
+                    // this says whether it is the user's password - as a
+                    // log-in is checked, by the same waits (per name: a
+                    // wrong guess at the lock delays the next log-in too).
+                    // Against the list as it is then: a password changed
+                    // in the session (`passwd`) is the one that opens it.
+                    let name = user.name.clone();
+                    let mut check = |password: &[u8]| {
+                        let now = taaj::monotonic_ns() / 1_000_000;
+                        let fresh = match self.users_start() {
+                            Start::Login { users: fresh, .. } => Some(fresh),
+                            _ => None,
+                        };
+                        match logins.attempt(fresh.as_deref().unwrap_or(&users), &name, password, now) {
+                            Attempt::Welcome(_) => gui::trusted::Check::Right,
+                            Attempt::Refused { wait } | Attempt::Wait(wait) => gui::trusted::Check::Wrong { wait_ms: wait },
+                        }
+                    };
+                    self.session(user, ring, &mut check);
                     if let Some(held) = keyed {
                         self.user_key_take(user, held);
                     }
@@ -482,7 +501,11 @@ impl Shell {
     /// from this shell's keyboard, its screen a copy of this one's, and
     /// its starting directory the home. `ring`, their key ring's channel
     /// (users-4), is given to their session as "keyring", or closed.
-    fn session(&self, user: &User, ring: Option<Handle>) {
+    ///
+    /// `check` says whether a password is the user's (k125-lock-1): the
+    /// display's screen lock asks it, on a channel given to the display
+    /// for the session's life (`lock_checker`).
+    fn session(&self, user: &User, ring: Option<Handle>, check: &mut dyn FnMut(&[u8]) -> gui::trusted::Check) {
         // Who is at the keyboard (chooser-session-1), read by hibernate
         // (k245-user-1) and by the machine's file chooser - which a
         // user's windows no longer reach: since chooser-session-2 their
@@ -498,26 +521,36 @@ impl Shell {
                 return;
             }
         }
-        // A user's session's own door and file chooser (K279,
-        // chooser-session-2): its windows' choices go to a chooser that
-        // holds only its view, never the machine's. An administrator's
-        // session keeps the machine's door and chooser - it has every
-        // name and the whole disk already. Not registered by the
-        // display, the session is not started (fail closed).
-        let door = if user.admin {
-            None
-        } else {
-            match self.session_door(user) {
-                Ok(door) => door,
-                Err(why) => {
-                    println!("[login] user {}'s session: {why}", user.number);
-                    if let Some(ring) = ring {
-                        let _ = taaj::close(ring);
-                    }
-                    say!(self, "login: the session could not be made: {why}\n");
-                    let _ = self.mark_session(None);
-                    return;
+        // A session's own door and file chooser (K279,
+        // chooser-session-2): its windows' choices go to a chooser of its
+        // own, never the machine's. A user's holds only their view; not
+        // registered by the display, a user's session is not started
+        // (fail closed).
+        //
+        // An administrator's too, since k279-chooser-1 (chooser-admin-1's
+        // option (a)): its chooser holds the whole disk - what the
+        // session has already - and starts in their home, so two
+        // administrators at once each choose from their own home and
+        // their own folder last used, and their open choices end with
+        // their session. Not registered (the display full, or gone), an
+        // administrator's session is still started, on the machine's
+        // door and chooser as before: that grants nothing they do not
+        // hold, and an administrator kept out by a full display could
+        // not mend the machine.
+        let mut door = match self.session_door(user) {
+            Ok(door) => door,
+            Err(why) if user.admin => {
+                println!("[login] user {}'s session: {why}; it keeps the machine's door and file chooser", user.number);
+                None
+            }
+            Err(why) => {
+                println!("[login] user {}'s session: {why}", user.number);
+                if let Some(ring) = ring {
+                    let _ = taaj::close(ring);
                 }
+                say!(self, "login: the session could not be made: {why}\n");
+                let _ = self.mark_session(None);
+                return;
             }
         };
         let end_door = |door: Option<SessionDoor>| {
@@ -532,7 +565,23 @@ impl Shell {
             if let Some(ring) = ring {
                 let _ = taaj::close(ring);
             }
-            Grant::Shell
+            // Every name, as an extra terminal's shell - with its own
+            // door as `windows` when it has one (k279-chooser-1).
+            match door.as_ref().map(|d| self.admin_names(user, d.door)) {
+                None => Grant::Shell,
+                Some(Ok(names)) => {
+                    self.given.set(Some(names));
+                    Grant::Given
+                }
+                // Not made: the session ended at the display, and the
+                // administrator goes on with the machine's door and
+                // chooser, as when it is not registered (above).
+                Some(Err(why)) => {
+                    println!("[login] user {}'s session: {why}; it keeps the machine's door and file chooser", user.number);
+                    end_door(door.take());
+                    Grant::Shell
+                }
+            }
         } else {
             match self.user_names(user, ring, door.as_ref().map(|d| d.door)) {
                 Ok(names) => {
@@ -588,25 +637,44 @@ impl Shell {
         self.terminals.borrow_mut().push(process);
         let mut message = alloc::vec![0u8; abi::MESSAGE_MAX as usize];
         let mut handles = [0u64; abi::MESSAGE_HANDLES_MAX as usize];
-        let mut door = door;
         // The session's chooser is watched too (k279-restart-1): ended
         // while the session lives - it crashed - it is started again.
         let mut restarts = gui::choosers::ChooserRestarts::new(abi::TICKS_PER_SECOND);
         let mut watch_chooser = door.is_some();
+        // The screen lock's channel (k125-lock-1), an administrator's
+        // session's too: closed at the session's end, which tells the
+        // display the lock is no longer this user's.
+        let mut checker = self.lock_checker(user);
         loop {
             if signals::ending() {
                 self.end_children();
                 break;
             }
             let mut waits = alloc::vec![process, self.keys];
-            if let (true, Some(door)) = (watch_chooser, door.as_ref()) {
-                waits.push(door.chooser);
-            }
+            let chooser_at = match (watch_chooser, door.as_ref()) {
+                (true, Some(door)) => {
+                    waits.push(door.chooser);
+                    Some(waits.len() - 1)
+                }
+                _ => None,
+            };
+            let checker_at = checker.map(|channel| {
+                waits.push(channel);
+                waits.len() - 1
+            });
             match taaj::object_wait_until(&waits, taaj::ticks() + abi::TICKS_PER_SECOND) {
                 Ok(Some(0)) | Err(_) => break,
-                Ok(Some(2)) => {
+                Ok(Some(at)) if Some(at) == chooser_at => {
                     if let Some(door) = door.as_mut() {
                         watch_chooser = self.chooser_again(user, door, &mut restarts);
+                    }
+                }
+                Ok(Some(at)) if Some(at) == checker_at => {
+                    if !self.lock_check(checker.unwrap_or(0), check) {
+                        if let Some(channel) = checker.take() {
+                            let _ = taaj::close(channel);
+                        }
+                        println!("[login] user {}'s session: the display's lock let go of its check", user.number);
                     }
                 }
                 Ok(Some(_)) => match taaj::receive(self.keys, &mut message, &mut handles) {
@@ -621,6 +689,9 @@ impl Shell {
             }
         }
         let _ = taaj::close(keys_ours);
+        if let Some(channel) = checker {
+            let _ = taaj::close(channel);
+        }
         self.let_go_of_ended_terminals();
         // The session's hold closed: the display ends the session - its
         // open choices cancelled, its windows' later ones refused - and
@@ -633,13 +704,67 @@ impl Shell {
         self.screen_only(b"\x1b[2J\x1b[H");
     }
 
-    /// A user's session's own door and file chooser (K279,
+    /// The screen lock's check for `user`'s session (K125, k125-lock-1):
+    /// a channel, one end CHECKER'd to the display on its session door -
+    /// which only this shell holds, so no program can stand in for the
+    /// log-in - and the other kept here, answered by `lock_check`. None
+    /// with no display, or if it could not be told: the lock keeps its
+    /// own passphrase then.
+    fn lock_checker(&self, user: &User) -> Option<Handle> {
+        let have = self.services.list().unwrap_or_default();
+        if !have.iter().any(|name| name == "windows.sessions") {
+            return None;
+        }
+        let sessions = self.services.lookup("windows.sessions").ok()?;
+        let Ok((ours, theirs)) = taaj::channel_create() else {
+            let _ = taaj::close(sessions);
+            return None;
+        };
+        let told = taaj::send(sessions, &[gui::protocol::CHECKER], &[theirs]);
+        let _ = taaj::close(sessions);
+        if told.is_err() {
+            close_all([ours, theirs]);
+            println!("[login] user {}'s session: the display was not given the lock's check", user.number);
+            return None;
+        }
+        println!("[login] user {}'s session: the screen lock opens with their password", user.number);
+        Some(ours)
+    }
+
+    /// One question from the display's lock (k125-lock-1): is this the
+    /// password? Answered by `check`; what came is wiped. False when the
+    /// display let go of the channel.
+    fn lock_check(&self, checker: Handle, check: &mut dyn FnMut(&[u8]) -> gui::trusted::Check) -> bool {
+        let mut message = [0u8; abi::MESSAGE_MAX as usize];
+        let mut handles = [0u64; abi::MESSAGE_HANDLES_MAX as usize];
+        let (n, given) = match taaj::receive(checker, &mut message, &mut handles) {
+            Ok(received) => received,
+            Err(Error::PeerClosed) => return false,
+            Err(_) => return true,
+        };
+        close_all(handles[..given].iter().copied());
+        let answer = gui::protocol::CheckAsk::decode(&message[..n]).map(|ask| check(ask.password));
+        for byte in message.iter_mut() {
+            // SAFETY: bytes of ours; volatile so the wipe is not left out.
+            unsafe { core::ptr::write_volatile(byte, 0) };
+        }
+        let Some(answer) = answer else {
+            println!("[login] the display's lock sent something that is no question: dropped");
+            return true;
+        };
+        println!("[login] the screen lock's password: {}", if answer == gui::trusted::Check::Right { "right" } else { "wrong" });
+        let mut out = [0u8; 5];
+        let length = gui::protocol::check_answer_encode(answer, &mut out);
+        taaj::send(checker, &out[..length], &[]).is_ok()
+    }
+
+    /// A session's own door and file chooser (K279,
     /// chooser-session-2), registered with the display: the door (a
     /// channel whose receiving end the display waits on, and whose sending
     /// end is the session's `windows`), the chooser's requests (its
     /// receiving end the chooser's standard input, its sending end the
     /// display's), and the hold. The chooser is started through init as a
-    /// program, with the user's view of the disk as its only name. Then
+    /// program, with its session's `files` as its only name. Then
     /// SESSION goes on the display's session door (`windows.sessions`), and the answer
     /// is waited for on the hold - at most SESSION_PATIENCE_TICKS: the
     /// hold closed, a refusal or no answer refuse the session. None on a
@@ -690,8 +815,20 @@ impl Shell {
             Err(why) => return refuse(why, &[door, door_rx, requests_tx, hold, hold_theirs], None),
         };
         // Registered on the session door only.
-        if taaj::send(windows, &[gui::protocol::SESSION], &[door_rx, requests_tx, hold_theirs]).is_err() {
-            return refuse("the display did not take the session", &[door, door_rx, requests_tx, hold, hold_theirs], Some(chooser));
+        match taaj::send(windows, &[gui::protocol::SESSION], &[door_rx, requests_tx, hold_theirs]) {
+            Ok(()) => {}
+            // The door's far end closed: init closes it on a machine whose
+            // terminal is the serial port (no screen, or no keyboard for
+            // it), and keeps it while a display restarts. So no display
+            // on this machine: the session has no `windows`, as when the
+            // registry has none (k168-5: QEMU's AArch64 virt machine
+            // with no ramfb). Nothing was sent: the handles are still here.
+            Err(taaj::Error::PeerClosed) => {
+                println!("[login] user {}'s session: no display on this machine - a session without windows", user.number);
+                let _ = refuse("", &[door, door_rx, requests_tx, hold, hold_theirs], Some(chooser));
+                return Ok(None);
+            }
+            Err(_) => return refuse("the display did not take the session", &[door, door_rx, requests_tx, hold, hold_theirs], Some(chooser)),
         }
         let _ = taaj::close(windows);
         let answered = Self::session_answer(hold);
@@ -714,9 +851,10 @@ impl Shell {
         }
     }
 
-    /// A user's session's file chooser started (K279): its only name the
-    /// user's view of the disk (their home writable, the system
-    /// read-only, no other home) - what their shell has - and its
+    /// A session's file chooser started (K279): its only name `files` -
+    /// for a user, their view of the disk (their home writable, the
+    /// system read-only, no other home); for an administrator, the whole
+    /// disk (k279-chooser-1) - what their shell has - and its
     /// requests' receiving end, `requests`, as its standard input. Taken
     /// whatever happens. Used at the session's start (`session_door`) and
     /// to start it again after a crash (`chooser_again`, k279-restart-1),
@@ -727,13 +865,21 @@ impl Shell {
             let _ = taaj::close(requests);
             return Err("no file service");
         };
-        let home = alloc::format!("/{}", user.home());
-        let Ok(view) = files.open(&home, open::VIEW | open::DIRECTORY | open::READ | open::WRITE).and_then(|file| file.share()) else {
-            let _ = taaj::close(requests);
-            return Err("the view of the disk could not be opened for the file chooser");
+        // An administrator's (k279-chooser-1): this shell's own `files`,
+        // the whole disk - exactly what their session is given under that
+        // name, nothing more. A user's: their view.
+        let given = if user.admin {
+            self.services.give(&alloc::format!("chooser-{}", user.number), &[], &[("files", "files")])
+        } else {
+            let home = alloc::format!("/{}", user.home());
+            let Ok(view) = files.open(&home, open::VIEW | open::DIRECTORY | open::READ | open::WRITE).and_then(|file| file.share()) else {
+                let _ = taaj::close(requests);
+                return Err("the view of the disk could not be opened for the file chooser");
+            };
+            // Give takes the handle whatever it answers.
+            self.services.give(&alloc::format!("chooser-{}", user.number), &[("files", view)], &[])
         };
-        // Give takes the handle whatever it answers.
-        let Ok(names) = self.services.give(&alloc::format!("chooser-{}", user.number), &[("files", view)], &[]) else {
+        let Ok(names) = given else {
             let _ = taaj::close(requests);
             return Err("the registry did not make the file chooser's names");
         };
@@ -883,7 +1029,9 @@ impl Shell {
 /// (`ssh.`): settingsd refuses them on this channel, and `settings.admin`
 /// is ADMIN_ONLY. Not over SSH (logind's REMOTE_NAMES): someone away
 /// from the PC does not change how it behaves for whoever is at it (U3).
-const USER_NAMES: &[&str] = &["init", "imaged", "net", "audio", "power.watch", "settings", "settings.change", "mnt.look", "windows", "screen.text", "dev", "packages"];
+// "jit" (jit-1): a user's programs whose manifest says `uses jit` may
+// make code at run time, as the machine's shell's may.
+const USER_NAMES: &[&str] = &["init", "imaged", "net", "audio", "power.watch", "settings", "settings.change", "mnt.look", "windows", "screen.text", "dev", "packages", "jit"];
 // No name only an administrator's session has (settings-guard-1:
 // settings.admin, which changes ssh.admins): checked as it is built.
 const _: () = assert!(taaj::session::none_admin_only(USER_NAMES));
@@ -964,6 +1112,20 @@ impl Shell {
         let home = user.home();
         let who = taaj::session::Who { number: user.number, home: &home };
         taaj::session::names(files, &self.services, who, extra, &wanted, &alloc::format!("session-{}", user.number), "login")
+    }
+
+    /// An administrator's session's names (k279-chooser-1): every name
+    /// an extra terminal's shell is given (`Shell::shell_names`: all but
+    /// the keys, the screen, files.unlock and the session door), with
+    /// the session's own door as `windows` in place of the machine's -
+    /// so its programs' windows are the session's, and their choices go
+    /// to its own chooser. The registry's Give, as a user's are; it takes
+    /// the copy of the door whatever it answers.
+    fn admin_names(&self, user: &User, door: Handle) -> Result<Handle, &'static str> {
+        let copy = taaj::duplicate(door, taaj::rights::SEND | taaj::rights::DUPLICATE | taaj::rights::TRANSFER).map_err(|_| "the session's door could not be copied")?;
+        let listed = self.shell_names();
+        let names: Vec<(&str, &str)> = listed.iter().map(String::as_str).filter(|&name| name != "windows").map(|name| (name, name)).collect();
+        self.services.give(&alloc::format!("session-{}", user.number), &[("windows", copy)], &names).map_err(|_| "the registry did not make its names")
     }
 
     /// `useradd [--admin] NAME`, `userdel NAME`, `passwd NAME`, `users`:

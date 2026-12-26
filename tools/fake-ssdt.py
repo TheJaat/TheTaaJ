@@ -1,14 +1,23 @@
 #!/usr/bin/env python3
-"""fake-ssdt.py OUT [--tmp C] [--crt C] [--psv C] [--ac0 C] [--battery STATE,REMAINING,FULL,RATE] [--drain MWH,FLOOR] [--ac 0|1] [--ec 1] [--lid-closes-after N] [--cst 1] [--pss 1] [--tss 1] [--pts 1] [--touchpad 1] [--backlight 1]
+"""fake-ssdt.py OUT [--tmp C] [--crt C] [--hot C] [--psv C] [--ac0 C] [--battery STATE,REMAINING,FULL,RATE] [--drain MWH,FLOOR] [--ac 0|1] [--ec 1] [--lid-closes-after N] [--cst 1] [--pss 1] [--tss 1] [--pts 1] [--touchpad 1] [--backlight 1] [--tz-notify N,C] [--cpc 1] [--psd 1]
 
 An SSDT for tests (K243 thermal-1, K17/K246 battery-1): QEMU has no
 thermal zones, no battery and no AC adapter, so the tests give it some
 with `-acpitable file=OUT`. The values are fixed per boot - the test
 chooses them by making the table:
 
-  \\_TZ.TZ00   a thermal zone: _TMP, _CRT, _PSV, _AC0 (degrees Celsius
+  \\_TZ.TZ00   a thermal zone: _TMP, _CRT, _HOT (with --hot), _PSV, _AC0 (degrees Celsius
               given, deci-Kelvin in the table, as ACPI says), _AL0 the
               fan \\_SB.FAN0, _TSP;
+  \\_TZ.TZ00   with --tz-notify N,C (m7-power-1, K17): a zone that
+              notifies - _TMP a method returning TMPV (--tmp at the
+              start), _TZP 600 (read every 60 s), _TSP 20, _TC1 4 and
+              _TC2 3 (the passive formula); and a lid \\_SB.LID0, open,
+              whose _LID stands for the firmware's event source (an EC
+              query, say): at its Nth reading it stores C degrees in
+              TMPV and does Notify (\\_TZ.TZ00, 0x80), as firmware does
+              when a zone's temperature moves - so the zone is read
+              warmer well before its 60 s;
   \\_SB.FAN0   a fan (PNP0C0B) whose _PR0 is \\_SB.PFAN, a power resource
               with _STA/_ON/_OFF over a name (FONN) the test can see
               through the log;
@@ -43,6 +52,15 @@ chooses them by making the table:
               0x18, 0x14: bit 4 and the duty cycle in eighths; 4000,
               3000, 2000 and 1000 mW, 5 us), and _TPC a method returning
               1 (at most 75 %).
+  \\_SB.CPX0   with --cpc 1 (m7-power-1, K157) too: _CPC revision 3 -
+              performance 40 highest, 30 nominal, 12 lowest nonlinear,
+              8 lowest; desired, minimum and maximum the CPU's MSRs
+              (IA32_HWP_REQUEST 0x774, as Intel's tables say them),
+              the counters APERF/MPERF, autonomous selection 1, and
+              800 and 3000 MHz the lowest and nominal frequencies.
+  \\_SB.CPX0   with --psd 1 (m7-power-1, K157) and --pss 1: _PSD -
+              domain 0, SW_ALL, 2 processors (only CPX0 names it: a
+              count that disagrees, as firmware gets wrong).
   \\_SB.PCI0.I2C1  with --touchpad 1 (i2c-hid-1, K220): an I2C
               controller on PCI (_ADR 0x00150001: 00:15.1, as Intel's
               first Serial IO I2C is), its counts in FMCN and SSCN, and
@@ -265,6 +283,16 @@ def pct():
     return package([buffer(generic_register(fixed, 0, 0, 0, 0)), buffer(generic_register(fixed, 0, 0, 0, 0))])
 
 
+def cpc():
+    # m7-power-1 (K157): _CPC revision 3, 23 entries (ACPI 6.5, 8.4.6.1).
+    ffh = lambda msr: buffer(generic_register(0x7F, 64, 0, 4, msr))
+    none = lambda: buffer(generic_register(0, 0, 0, 0, 0))
+    i = integer
+    return package([i(23), i(3), i(40), i(30), i(12), i(8),
+                    ffh(0x771), ffh(0x774), ffh(0x774), ffh(0x774), none(), none(), i(0),
+                    ffh(0xE7), ffh(0xE8), ffh(0x777), none(), i(1), none(), ffh(0x774), i(30), i(800), i(3000)])
+
+
 def if_(predicate, body):
     return b"\xA0" + pkg_length(len(predicate) + len(body)) + predicate + body
 
@@ -330,7 +358,7 @@ def touchpads():
     return scope("\\_SB.PCI0", device("I2C1", controller))
 
 
-def build(tmp=None, crt=None, psv=None, ac0=None, battery=None, ac=None, ec=None, lid_closes_after=None, device_power=None, cst=None, pss=None, tss=None, pts=None, drain=None, touchpad=None, backlight=None):
+def build(tmp=None, crt=None, hot=None, psv=None, ac0=None, battery=None, ac=None, ec=None, lid_closes_after=None, device_power=None, cst=None, pss=None, tss=None, pts=None, drain=None, touchpad=None, backlight=None, tz_notify=None, cpc_=None, psd=None):
     sb = b""
     if backlight:
         # Device (GFX0) { Name (_ADR, 0x00020000)  Device (LCD0) {
@@ -341,7 +369,7 @@ def build(tmp=None, crt=None, psv=None, ac0=None, battery=None, ac=None, ec=None
         lcd = (name("_ADR", integer(0x400)) + name("BLVL", integer(70)) + name("_BCL", bcl)
                + method("_BCM", 1, store(ARG0, "BLVL")) + method("_BQC", 0, ret(namestring("BLVL"))))
         sb += device("GFX0", name("_ADR", integer(0x00020000)) + device("LCD0", lcd))
-    if cst or pss or tss:
+    if cst or pss or tss or cpc_:
         cpu = name("_HID", string("ACPI0007")) + name("_UID", integer(0))
         if cst:
             cpu += name("_CST", cst_states())
@@ -355,10 +383,15 @@ def build(tmp=None, crt=None, psv=None, ac0=None, battery=None, ac=None, ec=None
             # processor's _PPC (0x80) or _CST (0x81) changed; the host
             # test runs it.
             cpu += method("NTFY", 1, b"\x86" + namestring("\\_SB.CPX0") + ARG0)
+            if psd:
+                # m7-power-1: Package { Package { 5, 0, domain 0, SW_ALL, 2 } }
+                cpu += name("_PSD", package([package([integer(5), integer(0), integer(0), integer(0xFC), integer(2)])]))
         if tss:
             # tstates-apply-1: _PTC (the MSRs, as _PCT), _TSS, and _TPC
             # a method saying 1 - the full clock not allowed.
             cpu += name("_PTC", pct()) + name("_TSS", tss_states()) + method("_TPC", 0, ret(integer(1)))
+        if cpc_:
+            cpu += name("_CPC", cpc())
         sb += device("CPX0", cpu)
     if device_power:
         # devpower-2: a PCI function's ACPI companion (_ADR 5.0) with
@@ -373,6 +406,16 @@ def build(tmp=None, crt=None, psv=None, ac0=None, battery=None, ac=None, ec=None
         if lid_closes_after is None:
             sb += device("LID1", name("_HID", eisa_id("PNP0C0D")) + method("_LID", 0, ret(integer(1)))
                          + name("_PRW", package([integer(0x0D), integer(4)])))
+    if tz_notify is not None and lid_closes_after is None:
+        # m7-power-1 (K17): Method (_LID) { Increment (LCNT); If (LEqual
+        # (LCNT, N)) { Store (C, \_TZ.TZ00.TMPV) Notify (\_TZ.TZ00,
+        # 0x80) } Return (1) } - the lid stays open; its readings (every
+        # 2 s, power's general look) are the clock of the zone's change.
+        reading, warm = tz_notify
+        count = b"\x75" + namestring("LCNT")
+        warmer = store(dk(warm), "\\_TZ.TZ00.TMPV") + b"\x86" + namestring("\\_TZ.TZ00") + integer(0x80)
+        sb += device("LID0", name("_HID", eisa_id("PNP0C0D")) + name("LCNT", integer(0))
+                     + method("_LID", 0, count + if_(b"\x93" + namestring("LCNT") + integer(reading), warmer) + ret(integer(1))))
     if lid_closes_after is not None:
         # Method (_LID) { Increment (LCNT); If (LGreater (LCNT, N)) {
         # Return (0) } Return (1) }
@@ -404,11 +447,23 @@ def build(tmp=None, crt=None, psv=None, ac0=None, battery=None, ac=None, ec=None
         if ec:
             # Celsius from the EC, into tenths of a kelvin.
             temperature = method("_TMP", 0, ret(add(multiply(namestring("\\_SB.EC0.TMPC"), integer(10)), integer(2732))))
+        elif tz_notify is not None:
+            # m7-power-1: the temperature the lid's reading moves.
+            temperature = name("TMPV", dk(tmp)) + method("_TMP", 0, ret(namestring("TMPV")))
         else:
             temperature = name("_TMP", dk(tmp))
-        zone = temperature + name("_TSP", integer(100))
+        if tz_notify is not None:
+            # _TZP 600: read every 60 s unless notified; the passive
+            # formula's constants (journal 1065's proposal for this boot).
+            zone = temperature + name("_TZP", integer(600)) + name("_TSP", integer(20)) + name("_TC1", integer(4)) + name("_TC2", integer(3))
+        else:
+            zone = temperature + name("_TSP", integer(100))
         if crt is not None:
             zone += name("_CRT", dk(crt))
+        if hot is not None:
+            # _HOT (sysinfo-thermal-1): the trip at which sleeping is
+            # wise - only read and told (sysinfo), logged by power.
+            zone += name("_HOT", dk(hot))
         if psv is not None:
             zone += name("_PSV", dk(psv))
         if ac0 is not None:
@@ -478,12 +533,19 @@ def main(argv):
             kw["pss"] = int(v)
         elif k == "--tss":
             kw["tss"] = int(v)
+        elif k == "--psd":
+            kw["psd"] = int(v)
+        elif k == "--cpc":
+            kw["cpc_"] = int(v)
         elif k == "--touchpad":
             kw["touchpad"] = int(v)
         elif k == "--pts":
             kw["pts"] = int(v)
         elif k == "--backlight":
             kw["backlight"] = int(v)
+        elif k == "--tz-notify":
+            reading, warm = v.split(",")
+            kw["tz_notify"] = (int(reading), float(warm))
         elif k == "--lid-closes-after":
             kw["lid_closes_after"] = int(v)
         else:

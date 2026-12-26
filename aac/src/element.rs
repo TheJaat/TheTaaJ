@@ -1,6 +1,7 @@
 //! A raw data block (ISO/IEC 14496-3, 4.4.2.1; 13818-7, 6.3): the
 //! syntactic elements of 1024 samples, one after another until ID_END -
-//! channels (SCE, LFE), channel pairs (CPE), and fill and data elements
+//! channels (SCE, LFE), channel pairs (CPE), SBR payloads in fill
+//! elements (kept for `Stream`), and other fill and data elements
 //! passed over. A coupling channel (CCE) or a program config element
 //! (PCE) is refused for now, saying so.
 
@@ -46,6 +47,10 @@ pub enum Element {
     /// The two channels of a pair; with a common window they share
     /// `left.info`, and mid/side (applied in step 2) may join them.
     Pair { tag: u8, common_window: bool, mid_side: MidSide, left: Box<Channel>, right: Box<Channel> },
+    /// A fill element's SBR payload (HE-AAC), for the channel element
+    /// before it: its bits after the 4-bit extension type, realigned;
+    /// `crc` when it starts with SBR's 10-bit CRC.
+    Sbr { crc: bool, data: Vec<u8> },
 }
 
 /// The elements of one raw data block, and the bits after it aligned to
@@ -89,9 +94,17 @@ pub fn raw_data_block(b: &mut Bits, tools: &Tools, bands: &Bands) -> Result<Vec<
                     count += b.read(8) as usize;
                     count -= 1;
                 }
-                // Its extension payload (SBR's, among others) is passed
-                // over: this is AAC-LC.
-                b.skip(8 * count);
+                // An SBR payload is kept for `Stream` (HE-AAC); any other
+                // extension payload is passed over.
+                if count > 0 {
+                    let kind = b.read(4) as u8;
+                    if kind == crate::sbr::EXT_SBR_DATA || kind == crate::sbr::EXT_SBR_DATA_CRC {
+                        let data = b.take(8 * count - 4);
+                        elements.push(Element::Sbr { crc: kind == crate::sbr::EXT_SBR_DATA_CRC, data });
+                    } else {
+                        b.skip(8 * count - 4);
+                    }
+                }
             }
             ID_CCE => return Err(Error::Unsupported("a coupling channel element")),
             ID_PCE => return Err(Error::Unsupported("a program config element")),

@@ -3,6 +3,9 @@
 uses files from files.look
 uses tmp from tmp.look
 uses mnt from mnt.look
+# /efi (j67-taajfs-1): the EFI system partition, only to read - where the
+# machine's shell has it; a user's session has not.
+uses efi from efi.look
 uses dev
 uses proc
 # /system: the signed packages in use, read-only to everyone (users-system-1;

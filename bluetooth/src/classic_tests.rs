@@ -25,6 +25,17 @@ enum Said {
     Failed(Why),
 }
 
+std::thread_local! {
+    /// The class of device the last `Do::Paired` or `Do::Secured` said
+    /// (k219-reconnect-1), beside `Said` (whose sequences the older
+    /// tests compare whole).
+    static CLASS: core::cell::Cell<Option<u32>> = const { core::cell::Cell::new(None) };
+}
+
+fn said_class() -> Option<u32> {
+    CLASS.with(|c| c.get())
+}
+
 fn log(said: &mut Vec<Said>) -> impl FnMut(Do) + '_ {
     move |d| {
         said.push(match d {
@@ -44,8 +55,14 @@ fn log(said: &mut Vec<Said>) -> impl FnMut(Do) + '_ {
                 assert_eq!((handle, peer), (HANDLE, DEVICE));
                 Said::Back
             }
-            Do::Paired { authenticated, .. } => Said::Paired(authenticated),
-            Do::Secured { authenticated, .. } => Said::Secured(authenticated),
+            Do::Paired { authenticated, class, .. } => {
+                CLASS.with(|c| c.set(Some(class)));
+                Said::Paired(authenticated)
+            }
+            Do::Secured { authenticated, class, .. } => {
+                CLASS.with(|c| c.set(Some(class)));
+                Said::Secured(authenticated)
+            }
             Do::Failed { why, .. } => Said::Failed(why),
         })
     }
@@ -129,7 +146,7 @@ impl World {
     /// A bond for DEVICE (its key on both sides), and no link.
     fn bonded(io: u8) -> World {
         let mut world = World::new(io);
-        assert!(world.pairer.add_bond(Bond { peer: DEVICE, key: Secret(KEY), authenticated: true }));
+        assert!(world.pairer.add_bond(Bond { peer: DEVICE, key: Secret(KEY), authenticated: true, class: 0 }));
         world.device_key = Some(KEY);
         world
     }
@@ -164,6 +181,13 @@ impl World {
 
     fn connect(&mut self) -> Result<(), Why> {
         let r = self.pairer.connect(DEVICE, self.now, &mut log(&mut self.said));
+        self.settle();
+        r
+    }
+
+    /// `connect`, with the class of device a search found.
+    fn connect_with_class(&mut self, class: u32) -> Result<(), Why> {
+        let r = self.pairer.connect_with_class(DEVICE, class, self.now, &mut log(&mut self.said));
         self.settle();
         r
     }
@@ -651,7 +675,7 @@ fn a_link_lost_while_pairing_fails_it() {
 
 #[test]
 fn keys_do_not_show_in_what_is_said() {
-    let bond = Bond { peer: DEVICE, key: Secret(KEY), authenticated: true };
+    let bond = Bond { peer: DEVICE, key: Secret(KEY), authenticated: true, class: 0 };
     let shown = std::format!("{bond:?}");
     assert!(!shown.contains("76") && !shown.contains("4c"), "{shown}");
 }
@@ -787,9 +811,9 @@ fn connection_requests_not_from_a_bonded_peripheral_are_left_to_the_policy_and_c
     // A bond for another address only; then DEVICE's, but not a
     // peripheral (a phone, 0x5A020C), or not an ACL link (SCO, 0).
     let mut world = World::new(io::KEYBOARD_ONLY);
-    world.pairer.add_bond(Bond { peer: OTHER, key: Secret(KEY), authenticated: true });
+    world.pairer.add_bond(Bond { peer: OTHER, key: Secret(KEY), authenticated: true, class: 0 });
     assert!(!world.pages(KEYBOARD_CLASS, 1));
-    world.pairer.add_bond(Bond { peer: DEVICE, key: Secret(KEY), authenticated: true });
+    world.pairer.add_bond(Bond { peer: DEVICE, key: Secret(KEY), authenticated: true, class: 0 });
     assert!(!world.pages(0x5A_020C, 1));
     assert!(!world.pages(KEYBOARD_CLASS, 0));
     // Too short.
@@ -909,7 +933,7 @@ fn page_scan_while_a_classic_bond_exists_and_a_forgotten_device_waits_no_more() 
     assert!(world.pairer.forget(&DEVICE));
     assert!(!world.pairer.page_scan());
     assert_eq!(world.pairer.wait_of(&DEVICE), None);
-    assert!(world.pairer.add_bond(Bond { peer: OTHER, key: Secret(KEY), authenticated: false }));
+    assert!(world.pairer.add_bond(Bond { peer: OTHER, key: Secret(KEY), authenticated: false, class: 0 }));
     assert!(world.pairer.page_scan());
 }
 
@@ -920,7 +944,7 @@ fn waits_are_kept_for_bonded_devices_only_at_most_bonds_of_them() {
     for n in 0..BONDS as u8 + 3 {
         let peer = Address([n; 6]);
         pairer.forget(&Address([n.wrapping_sub(BONDS as u8); 6]));
-        pairer.add_bond(Bond { peer, key: Secret(KEY), authenticated: true });
+        pairer.add_bond(Bond { peer, key: Secret(KEY), authenticated: true, class: 0 });
         let bytes = event(ev::CONNECTION_REQUEST, &with_address(&peer, &[0x40, 0x25, 0, 1]));
         assert!(pairer.on_event(&Event::parse(&bytes).unwrap(), u64::from(n), &mut log(&mut said)));
         pairer.connect_failed(&peer, 0x04, &mut log(&mut said));
@@ -975,4 +999,71 @@ fn a_device_back_asked_to_authenticate_has_the_whole_timeout_to_answer_and_is_as
     assert!(!world.saw(|s| matches!(s, Said::Command(op::AUTHENTICATION_REQUESTED, _))), "asked once");
     world.wait(200);
     assert_eq!(world.failed(), Some(Why::TimedOut));
+}
+
+// k219-reconnect-1: the class of device, kept with the bond.
+
+const HEADSET_CLASS: u32 = 0x24_0404;
+
+#[test]
+fn a_pairing_keeps_the_class_given_and_says_it() {
+    let mut world = World::new(io::NO_INPUT_NO_OUTPUT);
+    world.key_type = KEY_UNAUTHENTICATED_P256;
+    world.connect_with_class(HEADSET_CLASS).unwrap();
+    assert!(world.saw(|s| *s == Said::Paired(false)), "{:?}", world.history);
+    assert_eq!(said_class(), Some(HEADSET_CLASS));
+    assert_eq!(world.pairer.bonds().next().map(|b| b.class), Some(HEADSET_CLASS));
+    // Only its 24 bits.
+    let mut world = World::new(io::KEYBOARD_ONLY);
+    world.connect_with_class(0xFF00_0000 | KEYBOARD_CLASS).unwrap();
+    assert_eq!(world.pairer.bonds().next().map(|b| b.class), Some(KEYBOARD_CLASS));
+    // None given: not known.
+    let mut world = World::new(io::KEYBOARD_ONLY);
+    world.connect().unwrap();
+    assert_eq!(said_class(), Some(0));
+    assert_eq!(world.pairer.bonds().next().map(|b| b.class), Some(0));
+}
+
+#[test]
+fn a_bonds_link_says_the_class_kept_with_it() {
+    // btd started again: the bond read back, with its class; connected
+    // to with no search (no class given).
+    let mut world = World::new(io::NO_INPUT_NO_OUTPUT);
+    assert!(world.pairer.add_bond(Bond { peer: DEVICE, key: Secret(KEY), authenticated: false, class: HEADSET_CLASS }));
+    world.device_key = Some(KEY);
+    world.connect().unwrap();
+    assert!(world.saw(|s| *s == Said::Secured(false)), "{:?}", world.history);
+    assert_eq!(said_class(), Some(HEADSET_CLASS));
+    assert_eq!(world.pairer.bonds().next().map(|b| b.class), Some(HEADSET_CLASS), "kept, not cleared by a connection that knew none");
+    // A class given now (a search since) is what is said, and kept.
+    world.link_down();
+    world.connect_with_class(KEYBOARD_CLASS).unwrap();
+    assert_eq!(said_class(), Some(KEYBOARD_CLASS));
+    assert_eq!(world.pairer.bonds().next().map(|b| b.class), Some(KEYBOARD_CLASS));
+}
+
+#[test]
+fn a_bonded_headset_back_is_taken_and_its_class_kept_once_secure() {
+    // A bond of bond format 2: its class not known.
+    let mut world = World::bonded(io::NO_INPUT_NO_OUTPUT);
+    assert!(world.pages(HEADSET_CLASS, 1), "an audio device's page is taken");
+    assert!(world.saw(|s| *s == accepted()), "{:?}", world.history);
+    assert!(world.saw(|s| *s == Said::Secured(true)), "{:?}", world.history);
+    assert_eq!(said_class(), Some(HEADSET_CLASS), "its page's class said");
+    assert_eq!(world.pairer.bonds().next().map(|b| b.class), Some(HEADSET_CLASS), "and kept with its bond");
+}
+
+#[test]
+fn a_page_does_not_change_a_bonds_class_unless_its_link_is_secure() {
+    // The page of one without the bond's key: refused, the class kept.
+    let mut world = World::new(io::NO_INPUT_NO_OUTPUT);
+    assert!(world.pairer.add_bond(Bond { peer: DEVICE, key: Secret(KEY), authenticated: true, class: KEYBOARD_CLASS }));
+    world.device_key = Some([0xEE; 16]);
+    assert!(world.pages(HEADSET_CLASS, 1));
+    assert!(world.failed().is_some());
+    assert_eq!(world.pairer.bonds().next().map(|b| b.class), Some(KEYBOARD_CLASS));
+    // A phone's page (major class 2) is still not taken, bonded or not.
+    let mut world = World::bonded(io::NO_INPUT_NO_OUTPUT);
+    assert!(!world.pages(0x5A_020C, 1));
+    assert!(world.history.is_empty());
 }

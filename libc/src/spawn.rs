@@ -31,6 +31,8 @@
 //!   - this program's services;
 //!   - this program's namespace: each directory it mounted, at the same
 //!     place (J62, namespace.rs), with the descriptors;
+//!   - this program's umask (J122), with them too - if it is not 022,
+//!     what a program told none starts with;
 //!   - the environment, `envp` (abi::init::ENVIRONMENT), which libc's
 //!     start makes `environ` (lib.rs).
 //!
@@ -72,7 +74,7 @@ const O_RDWR: c_int = 2;
 const O_APPEND: c_int = 0o2000;
 use alloc::string::String;
 use alloc::vec::Vec;
-use core::ffi::{c_char, c_int, CStr};
+use core::ffi::{c_char, c_int, c_uint, CStr};
 use core::sync::atomic::{AtomicI32, Ordering};
 use taaj::Handle;
 
@@ -91,8 +93,9 @@ pub struct FileActions {
 /// fork and exec.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Action {
-    /// `descriptor` open on `path`, with open's flags.
-    Open { descriptor: c_int, path: String, flags: c_int },
+    /// `descriptor` open on `path`, with open's flags - and its mode,
+    /// for a file it makes (J122: less the umask).
+    Open { descriptor: c_int, path: String, flags: c_int, mode: c_uint },
     Close(c_int),
     /// Every descriptor from this one up closed
     /// (posix_spawn_file_actions_addclosefrom_np, as glibc's).
@@ -179,7 +182,7 @@ fn check_attributes(attributes: &Attributes) -> c_int {
 /// attributes' priority in this process's policy - from a niced
 /// SCHED_OTHER process, its nice, as Linux; spawn-sched-2), or None. EINVAL and
 /// EPERM before anything is started.
-fn scheduling(attributes: &Attributes) -> Result<Option<u64>, c_int> {
+fn scheduling(attributes: &Attributes) -> Result<Option<crate::sched::Level>, c_int> {
     crate::sched::spawn_level(
         attributes.flags & POSIX_SPAWN_SETSCHEDULER != 0,
         attributes.flags & POSIX_SPAWN_SETSCHEDPARAM != 0,
@@ -290,8 +293,8 @@ const OPEN_MAX: c_int = crate::descriptors::OPEN_MAX as c_int;
 /// written - from the start with O_TRUNC, at the end otherwise - or
 /// read, from the start (the file service's STREAM_OUT and STREAM_IN).
 /// Above, the file, made ready here as open would (made, emptied) and
-/// handed down by name. `mode` means nothing here: files have no
-/// permissions.
+/// handed down by name. A file made gets `mode` less the umask, as
+/// open's (J122).
 ///
 /// # Safety
 /// `actions` made by posix_spawn_file_actions_init; `path` a string.
@@ -301,7 +304,7 @@ pub unsafe extern "C" fn posix_spawn_file_actions_addopen(
     descriptor: c_int,
     path: *const c_char,
     flags: c_int,
-    _mode: c_int,
+    mode: c_int,
 ) -> c_int {
     if path.is_null() {
         return EINVAL;
@@ -309,7 +312,7 @@ pub unsafe extern "C" fn posix_spawn_file_actions_addopen(
     // SAFETY: the caller's promise: a string.
     let path = unsafe { CStr::from_ptr(path) }.to_string_lossy().into_owned();
     // SAFETY: the caller's promise.
-    unsafe { add(actions, Action::Open { descriptor, path, flags }) }
+    unsafe { add(actions, Action::Open { descriptor, path, flags, mode: mode as c_uint }) }
 }
 
 /// `posix_spawn_file_actions_addclose(actions, fd)`: the new program
@@ -604,8 +607,9 @@ pub unsafe extern "C" fn posix_spawn(
 }
 
 /// `posix_spawnp(...)`: posix_spawn, but a name with no '/' in it is a
-/// command - a file in the root, as the shell runs it (TheTaaJ's PATH,
-/// such as it is).
+/// command, looked for as the shell looks for it: in PATH, or with none
+/// (TheTaaJ sets none) in the root, /bin, then /system/bin - a package's
+/// programs last (`search_path`, j99-system-2).
 ///
 /// # Safety
 /// As posix_spawn.
@@ -643,10 +647,11 @@ unsafe fn spawn(
     }
     // The priority it must start with, if any: refused here (EINVAL,
     // EPERM) before anything is read or started.
-    let level = match attributes.map(scheduling) {
-        Some(Err(refused)) => return refused,
-        Some(Ok(level)) => level,
-        None => None,
+    // No attributes: the caller's policy and priority, inherited
+    // (k45-k253-1; POSIX's default).
+    let level = match attributes.map_or_else(|| crate::sched::spawn_level(false, false, 0, 0), scheduling) {
+        Err(refused) => return refused,
+        Ok(level) => level,
     };
     // SAFETY: the caller's promise: null, or made by
     // posix_spawn_file_actions_init and added to.
@@ -688,9 +693,10 @@ unsafe fn spawn(
 /// Starts the program `path` with `words` (argv, its name first) and
 /// the file actions done: its number, for waitpid, or an error number.
 /// (posix_spawn, and system and popen, which build their own actions.)
-/// `level`: the priority it gets before its first instruction
-/// (`give_scheduling`), or None for the kernel's own, DEFAULT.
-pub(crate) fn run(path: &str, words: &[String], actions: &[Action], command: bool, environment: &[u8], level: Option<u64>) -> Result<c_int, c_int> {
+/// `level`: the priority (and FIFO flag) it gets before its first
+/// instruction (`give_scheduling`), or None for the kernel's own:
+/// DEFAULT, or its starter's nice (K190).
+pub(crate) fn run(path: &str, words: &[String], actions: &[Action], command: bool, environment: &[u8], level: Option<crate::sched::Level>) -> Result<c_int, c_int> {
     let name = words.first().cloned().unwrap_or_else(|| String::from(path));
     // The last Root action, if any: the new program's tree.
     let root = match actions.iter().rev().find_map(|action| if let Action::Root(path) = action { Some(path) } else { None }) {
@@ -790,6 +796,10 @@ pub(crate) struct Standard {
     error: Option<Handle>,
     /// Its output is this program's, and that is the screen.
     screen: bool,
+    /// Its standard error is not the screen (abi::startup::ERROR_ELSEWHERE,
+    /// j82-shell-1): this program's own errors, or its output (2>&1),
+    /// and that was sent to a file or another program.
+    error_elsewhere: bool,
     /// Its input is this program's keyboard (abi::startup::KEYBOARD): a
     /// channel to the shell, read a line at a time once asked for. Only
     /// an exec hands it on (`Exec::hand_down`, J57); never a spawn.
@@ -881,7 +891,7 @@ fn standard_for(actions: &[Action]) -> Result<Standard, c_int> {
                     };
                     set(&mut table, *to, Some(source));
                 }
-                Action::Open { descriptor, path, flags } if *descriptor > 2 => {
+                Action::Open { descriptor, path, flags, mode } if *descriptor > 2 => {
                     // Beyond 0, 1 and 2 a file stays a file: opened here,
                     // as open would, and its channel handed down.
                     let files = state.files().ok_or(EACCES)?;
@@ -889,13 +899,23 @@ fn standard_for(actions: &[Action]) -> Result<Standard, c_int> {
                     // As open: O_NOFOLLOW to the service with the rest
                     // (k264-3: it was not looked at here), and the path
                     // it was opened at, links followed, for its fstat.
-                    let (file, reached) = crate::descriptors::open_reaching(files, path, crate::descriptors::open_flags(flags)).map_err(reason)?;
+                    // Made with its mode less the umask, as open (J122).
+                    let open_as = |flags: c_int| crate::descriptors::open_reaching(files, path, crate::descriptors::open_flags(flags));
+                    let (file, reached) = crate::descriptors::open_making(flags, *mode, open_as).map_err(reason)?;
                     let from_root = alloc::format!("/{reached}");
                     let file = crate::descriptors::shared(crate::descriptors::File::new(file, from_root, 0, flags));
                     set(&mut table, *descriptor, Some(Source::File { file, offset: 0, flags }));
                 }
-                Action::Open { descriptor, path, flags } => {
+                Action::Open { descriptor, path, flags, mode } => {
                     let files = state.files().ok_or(EACCES)?;
+                    // A file this makes gets its mode less the umask, as
+                    // open's (J122) - set by its name once the stream is
+                    // made, if it was not there before: a stream has no
+                    // EXCLUSIVE to tell (`mask::plan` with no O_EXCL).
+                    let made_mode = match crate::mask::plan(flags & O_CREAT != 0, false, *mode, crate::mask::get()) {
+                        crate::mask::Plan::ExclusiveFirst(mode) if files.stat(path).is_err() => Some(mode),
+                        _ => None,
+                    };
                     // A stream goes one way: a file opened to read and
                     // write is read as standard input, written as the
                     // others.
@@ -923,6 +943,9 @@ fn standard_for(actions: &[Action]) -> Result<Standard, c_int> {
                         files.stream_out(path, flags & O_TRUNC == 0)
                     };
                     let stream = stream.map_err(reason)?;
+                    if let Some(mode) = made_mode {
+                        let _ = files.set_mode(path, mode);
+                    }
                     opened.push(stream);
                     set(&mut table, *descriptor, Some(Source::Channel { handle: stream, reads, reader: None }));
                 }
@@ -1020,7 +1043,7 @@ fn standard_for(actions: &[Action]) -> Result<Standard, c_int> {
                 Err(_) => Err(EPERM),
             }
         };
-        let mut standard = Standard { input: None, output: None, error: None, screen, keyboard: false, rest: Vec::new() };
+        let mut standard = Standard { input: None, output: None, error: None, screen, error_elsewhere: false, keyboard: false, rest: Vec::new() };
         for (fd, source, _) in &table {
             let made = match copy(*fd, source) {
                 Ok(made) => made,
@@ -1046,7 +1069,11 @@ fn standard_for(actions: &[Action]) -> Result<Standard, c_int> {
                 // (K261: cargo reads rustc's warnings from a pipe). So
                 // does this program's input as 2 (2<&0), a handle to read
                 // (spawn-stdin-1: as stderr init could not give it, EIO).
-                (2, made, Source::Error | Source::Output) => standard.error = made.map(|(handle, _)| handle),
+                (2, made, Source::Error | Source::Output) => {
+                    standard.error = made.map(|(handle, _)| handle);
+                    standard.error_elsewhere =
+                        if matches!(source, Source::Error) { !taaj::error_is_screen() } else { !taaj::output_is_screen() };
+                }
                 (2, Some((handle, reads)), _) => {
                     standard.rest.push((2, if reads { Given::Read(handle) } else { Given::Write(handle) }))
                 }
@@ -1146,14 +1173,20 @@ fn forwarded(held: Vec<u8>, channel: Handle, end: Option<crate::pipes::ReadEnd>)
 /// them; the far end closed, so that the program reads them all and
 /// does not wait. None if there are none. The handles in `rest` go
 /// with the messages, or are closed.
-fn descriptors_channel(rest: Vec<(u8, Given)>, mounts: Vec<(String, Handle)>) -> Result<Option<Handle>, c_int> {
+fn descriptors_channel(rest: Vec<(u8, Given)>, mounts: Vec<(String, Handle)>, mask: Option<u16>) -> Result<Option<Handle>, c_int> {
     use abi::descriptors::Entry;
-    if rest.is_empty() && mounts.is_empty() {
+    if rest.is_empty() && mounts.is_empty() && mask.is_none() {
         return Ok(None);
     }
     let channel = taaj::channel_create();
     let mut message = [0u8; abi::MESSAGE_MAX as usize];
     let mut failed = channel.is_err();
+    // The umask (J122), first, if it is not the default the child
+    // starts with anyway (`mask::handed_down`): no handle with it.
+    if let (Ok((tx, _)), Some(mask)) = (&channel, mask) {
+        let sent = Entry::Mask { mask }.encode(&mut message).is_some_and(|length| taaj::send(*tx, &message[..length], &[]).is_ok());
+        failed |= !sent;
+    }
     // The mounts first, in the order they were made (a later one at the
     // same place, or deeper, is seen over an earlier one): the namespace
     // (J62, namespace.rs).
@@ -1201,17 +1234,19 @@ fn start(
     root: Option<taaj::files::File>,
     chdir: &[String],
     exec: bool,
-    level: Option<u64>,
+    level: Option<crate::sched::Level>,
 ) -> Result<Handle, c_int> {
     // The file, as a path from the root ("" is the root): a command is
-    // a file in the root; anything else is a path from here.
-    let search = command && !path.contains('/');
+    // looked for in the search path (`search_path`); anything else - "."
+    // and ".." too, which must not become /bin/.. - is a path from here.
+    let search = command && crate::command::searched(path);
     // K212 step 2: with TAAJ_SPAWN_TIMES=1 in the new program's
     // environment (as init looks for it too), each step of a start is
     // timed and said on stderr. Off otherwise: one look through the
     // environment per start.
     let mut times = Times::new(environment);
     let directories = if search { search_path() } else { Vec::new() };
+    let mut unsigned = None;
     let found = with(|state| {
         let namespace = state.files().ok_or(ENOENT)?;
         IMAGES.lock().serve(namespace);
@@ -1235,21 +1270,11 @@ fn start(
             &moved
         };
         let file = if search {
-            // The first directory that has it (a file, not empty); if
-            // none does, the error the first gives.
-            let candidates: Vec<String> = directories
-                .iter()
-                .map(|directory| match directory.as_str() {
-                    "" => files.resolve(path),
-                    directory => files.resolve(&alloc::format!("{}/{path}", directory.trim_end_matches('/'))),
-                })
-                .collect();
-            candidates
-                .iter()
-                .find(|file| matches!(files.stat(&alloc::format!("/{file}")), Ok((taaj::files::Kind::File, _))))
-                .or(candidates.first())
-                .cloned()
-                .ok_or(ENOENT)?
+            // The first directory that has it (a file); if none does, the
+            // error the first gives.
+            let candidates: Vec<String> = crate::command::candidates(path, &directories).iter().map(|candidate| files.resolve(candidate)).collect();
+            let at = crate::command::first_file(&candidates, |file| matches!(files.stat(&alloc::format!("/{file}")), Ok((taaj::files::Kind::File, _))));
+            candidates.get(at.unwrap_or(0)).cloned().ok_or(ENOENT)?
         } else {
             files.resolve(path)
         };
@@ -1271,16 +1296,42 @@ fn start(
         times.mark(3);
         times.mark(4);
         match image {
-            Ok((memory, size)) => Ok((file, String::from(files.directory()), memory, size)),
+            Ok((memory, size)) => {
+                // A package's program (J99, j99-system-2): given only what
+                // its package's manifest grants, if its bytes are the ones
+                // its package signed - the shell's check, `taaj::signed::
+                // package` (it seals the image and hashes it, so the bytes
+                // checked are the bytes that run). Without this a program
+                // in /system got every name its starter had, and its bytes
+                // were never compared with anything signed. Anything not in
+                // /system is as before: its starter's names (Unix's way - a
+                // program's children act for it).
+                let grants = match taaj::signed::package(files, &file, memory, size) {
+                    taaj::signed::Packaged::NotPackage => None,
+                    taaj::signed::Packaged::Signed(uses) => Some(uses),
+                    // Said once `with` has let go (`complain` writes
+                    // through the same state).
+                    taaj::signed::Packaged::Unsigned(why) => {
+                        unsigned = Some(why);
+                        Some(Vec::new())
+                    }
+                };
+                Ok((file, String::from(files.directory()), memory, size, grants))
+            }
             Err(taaj::images::ImageError::Stat(_) | taaj::images::ImageError::NotFile) => Err(ENOENT),
             Err(taaj::images::ImageError::Size(_)) => Err(ENOEXEC),
             Err(taaj::images::ImageError::Memory) => Err(ENOMEM),
             Err(taaj::images::ImageError::Read(_)) => Err(EIO),
         }
     });
+    // As the shell says it (j99-system-2): the program still starts,
+    // with no names - why, on this program's standard error.
+    if let Some(why) = unsigned {
+        complain(&alloc::format!("{name}: not signed ({why}): started with no names\n"));
+    }
     match found {
         // In its own tree, it starts at its root.
-        Ok((file, directory, memory, size)) => {
+        Ok((file, directory, memory, size, grants)) => {
             let directory = if root.is_some() { String::new() } else { directory };
             // K216: a program linked against shared libraries is started
             // from the image imaged prepares; a static one asks nothing.
@@ -1293,7 +1344,7 @@ fn start(
                 }
             };
             times.mark(5);
-            let asked = ask_init(&file, &directory, image, name, arguments, standard, environment, root.as_ref(), exec, level.is_some());
+            let asked = ask_init(&file, &directory, image, name, arguments, standard, environment, root.as_ref(), grants.as_deref(), exec, level.is_some());
             // Started stopped (ask_init's `stopped`): its priority, then let go.
             let asked = match (asked, level) {
                 (Ok(process), Some(level)) => give_scheduling(process, level),
@@ -1329,7 +1380,7 @@ extern "C" {
 /// for before posix_spawn returns the error - nothing of it ran, and
 /// nothing is left running. POSIX: posix_spawn then returns the error
 /// and no child is reported.
-fn give_scheduling(started: Handle, level: u64) -> Result<Handle, c_int> {
+fn give_scheduling(started: Handle, level: crate::sched::Level) -> Result<Handle, c_int> {
     use abi::rights::{DUPLICATE, KILL, TRANSFER};
     let kept = match taaj::duplicate(started, DUPLICATE | TRANSFER | KILL) {
         Ok(kept) => kept,
@@ -1486,11 +1537,6 @@ fn mine(image: Handle) -> Handle {
     }
 }
 
-/// Where a command - a name with no '/' - is looked for, in order: the
-/// directories in PATH, split at ':' (an empty one is the current
-/// directory), or, with no PATH, the root and then /bin. Commands have
-/// always been files in the root here; /bin is where a Unix program
-/// expects them.
 /// K212 step 2: a start's steps timed, when TAAJ_SPAWN_TIMES=1 is in
 /// the new program's environment - the search, the size, the memory
 /// object, the read, the seal, and init's answer (whose own steps init
@@ -1534,14 +1580,22 @@ impl Times {
     }
 }
 
+/// Where a command - a name with no '/' - is looked for, in order: the
+/// directories in PATH, split at ':' (an empty one is the current
+/// directory), or, with no PATH, the shell's own list: the root, /bin,
+/// then /system/bin (`lineedit::complete::COMMAND_DIRECTORIES`, J99,
+/// j99-system-2). Commands have always been files in the root here; /bin
+/// is where a Unix program expects them; /system/bin holds the programs
+/// of the packages in use, last, so that a package adds commands but
+/// never takes one the system has. One list for the shell and C: until
+/// j99-system-2 libc stopped at /bin, and a C program could not start a
+/// package's program the shell started by the same name.
 fn search_path() -> Vec<String> {
     // SAFETY: a string ending in a zero; getenv's answer is null or one.
     let path = unsafe { getenv(c"PATH".as_ptr()).as_ref() };
-    match path {
-        // SAFETY: getenv's answer, a string.
-        Some(path) => unsafe { CStr::from_ptr(path) }.to_string_lossy().split(':').map(String::from).collect(),
-        None => alloc::vec![String::from("/"), String::from("/bin")],
-    }
+    // SAFETY: getenv's answer, a string.
+    let path = path.map(|path| unsafe { CStr::from_ptr(path) }.to_string_lossy());
+    crate::command::search_path(path.as_deref(), &lineedit::complete::COMMAND_DIRECTORIES)
 }
 
 /// Where a command - a name with no '/' - would be started from, as
@@ -1549,20 +1603,15 @@ fn search_path() -> Vec<String> {
 /// that name, from the root. For the shell's `command -v`, `type` and
 /// `hash` (J122). None if none does.
 pub(crate) fn find_command(name: &str) -> Option<String> {
-    if name.is_empty() || name.contains('/') {
+    if !crate::command::searched(name) {
         return None;
     }
     let directories = search_path();
     with(|state| {
         let files: &taaj::files::Files = state.files()?;
-        directories
-            .iter()
-            .map(|directory| match directory.as_str() {
-                "" => files.resolve(name),
-                directory => files.resolve(&alloc::format!("{}/{name}", directory.trim_end_matches('/'))),
-            })
-            .find(|file| matches!(files.stat(&alloc::format!("/{file}")), Ok((taaj::files::Kind::File, _))))
-            .map(|file| alloc::format!("/{file}"))
+        let candidates: Vec<String> = crate::command::candidates(name, &directories).iter().map(|candidate| files.resolve(candidate)).collect();
+        let at = crate::command::first_file(&candidates, |file| matches!(files.stat(&alloc::format!("/{file}")), Ok((taaj::files::Kind::File, _))))?;
+        Some(alloc::format!("/{}", candidates[at]))
     })
 }
 
@@ -1580,6 +1629,25 @@ fn sandbox_registry(services: &taaj::services::Services, name: &str) -> Result<O
         return Ok(None);
     }
     services.narrow(name, &kept).map(Some).map_err(|_| EPERM)
+}
+
+/// A registry for a package's program (J99, j99-system-2): of `uses` -
+/// its package's names, as `taaj::signed::package` checked them - those
+/// this program has (`command::granted`); in a tree of its own
+/// (`confined`), not the file services, as `sandbox_registry`. None if
+/// nothing is left: no names, no channel - an unsigned one's (`uses`
+/// empty) included.
+fn package_registry(services: &taaj::services::Services, name: &str, uses: &[(&'static str, &'static str)], confined: bool) -> Result<Option<Handle>, c_int> {
+    if uses.is_empty() {
+        return Ok(None);
+    }
+    let listed = services.list().map_err(|_| EPERM)?;
+    let has: Vec<&str> = listed.iter().map(String::as_str).filter(|name| !confined || !matches!(*name, "files" | "files.look" | "tmp" | "tmp.look" | "dev" | "proc" | "packages")).collect();
+    let given = crate::command::granted(uses, &has);
+    if given.is_empty() {
+        return Ok(None);
+    }
+    services.narrow(name, &given).map(Some).map_err(|_| EPERM)
 }
 
 /// The request to init, with the image and the handles handed down
@@ -1630,10 +1698,11 @@ fn ask_init(
     standard: Standard,
     environment: &[u8],
     root: Option<&taaj::files::File>,
+    grants: Option<&[(&'static str, &'static str)]>,
     exec: bool,
     stopped: bool,
 ) -> Result<Handle, c_int> {
-    use abi::startup::{KEYBOARD, SCREEN, SERVICES, STDERR, STDIN, STDOUT};
+    use abi::startup::{ERROR_ELSEWHERE, KEYBOARD, SCREEN, SERVICES, STDERR, STDIN, STDOUT};
     let mut given = alloc::vec![image];
     let close_given = |given: &[Handle]| {
         for &handle in given {
@@ -1655,11 +1724,21 @@ fn ask_init(
     };
     // A copy to hand down, which the new program may hand down again.
     use taaj::rights::{DUPLICATE, SEND, TRANSFER};
-    let registry = match root {
-        None => taaj::duplicate(services.handle(), SEND | DUPLICATE | TRANSFER).ok(),
+    let registry = match (root, grants) {
+        (None, None) => taaj::duplicate(services.handle(), SEND | DUPLICATE | TRANSFER).ok(),
         // In a tree of its own: every name this program has, but the
         // files. None at all if those were all.
-        Some(_) => match sandbox_registry(&services, name) {
+        (Some(_), None) => match sandbox_registry(&services, name) {
+            Ok(registry) => registry,
+            Err(code) => {
+                close_given(&given);
+                standard.close();
+                return Err(code);
+            }
+        },
+        // A package's program (j99-system-2): its package's names that
+        // this program has - in a tree of its own, but the files.
+        (root, Some(uses)) => match package_registry(&services, name, uses, root.is_some()) {
             Ok(registry) => registry,
             Err(code) => {
                 close_given(&given);
@@ -1668,7 +1747,7 @@ fn ask_init(
             }
         },
     };
-    let Standard { input, output, error, screen, keyboard, rest } = standard;
+    let Standard { input, output, error, screen, error_elsewhere, keyboard, rest } = standard;
     let mut flags = 0u16;
     // In the order of their bits: stdout, services, stdin, stderr.
     for (handle, flag) in [(output, STDOUT), (registry, SERVICES), (input, STDIN), (error, STDERR)] {
@@ -1679,6 +1758,9 @@ fn ask_init(
     }
     if output.is_some() && screen {
         flags |= SCREEN as u16;
+    }
+    if error.is_some() && error_elsewhere {
+        flags |= ERROR_ELSEWHERE as u16;
     }
     // The keyboard (an exec's, J57): the new program is told its input
     // is a person typing, so that it asks for each line (stream::WANT)
@@ -1692,6 +1774,12 @@ fn ask_init(
     let mounts = match root {
         // Its tree: the one directory, at "/".
         Some(root) => root.share().ok().map(|handle| (String::from("/"), handle)).into_iter().collect(),
+        // A package's program (j99-system-2): none of this program's. A
+        // mount is a directory's channel, a right of its own: handed
+        // down, /tmp or /mnt would reach a program its names do not give
+        // them to. It mounts what its own names give (`taaj::with_mounts`
+        // at its start), as one the shell starts does.
+        None if grants.is_some() => Vec::new(),
         None => with(|state| state.files().cloned())
             .map(|files| {
                 files
@@ -1702,9 +1790,9 @@ fn ask_init(
             })
             .unwrap_or_default(),
     };
-    // Then the descriptors from 3 on, and the mounts, if there are any:
-    // one channel.
-    let descriptors = match descriptors_channel(rest, mounts) {
+    // Then the descriptors from 3 on, the mounts and the umask (J122;
+    // only one not 022), if there are any: one channel.
+    let descriptors = match descriptors_channel(rest, mounts, crate::mask::handed_down(crate::status::mask_now())) {
         Ok(descriptors) => descriptors,
         Err(code) => {
             close_given(&given);
@@ -1843,8 +1931,8 @@ fn ask_init(
 /// whoever waits for it, its parent, sees the new program end. What the
 /// new program gets is what Unix's exec leaves: the arguments, the
 /// environment, the current directory, every descriptor not marked
-/// close-on-exec (standard input too), the signal mask and the ignored
-/// signals; caught signals are back to their default.
+/// close-on-exec (standard input too), the umask, the signal mask and
+/// the ignored signals; caught signals are back to their default.
 ///
 /// The order is abi::exec's: the descriptors handed down as copies
 /// (`standard_for`); init asked to prepare the next self with them and
@@ -2008,8 +2096,9 @@ pub unsafe extern "C" fn execv(path: *const c_char, argv: *const *const c_char) 
     unsafe { exec(path, argv, core::ptr::null(), false) }
 }
 
-/// `execvp(file, argv)`: execv, a name with no '/' looked for in PATH
-/// (`search_path`).
+/// `execvp(file, argv)`: execv, a name with no '/' looked for in PATH,
+/// or with none in the root, /bin, then /system/bin (`search_path`); a
+/// package's program becomes what its package grants (`start`).
 ///
 /// # Safety
 /// As `exec`.
@@ -2086,27 +2175,72 @@ fn news_asked(options: c_int) -> u64 {
 /// asks for (abi::wait_events). With `no_hang`, None at once if none
 /// has ended and none has news asked for: with news, call 91 with
 /// NOHANG (k45-kernel-2), whose TimedOut is `wait_events_now`'s None.
-/// Err if the kernel refuses (no such process).
-fn wait_change(handles: &[Handle], news: u64, no_hang: bool) -> Result<Option<(usize, Change)>, ()> {
-    if no_hang && news == 0 {
-        if matches!(taaj::object_wait_until(handles, 0), Ok(None)) {
-            return Ok(None);
+/// Err(ECHILD) if the kernel refuses (no such process), Err(EINTR) if a
+/// handler installed without SA_RESTART ran on this thread while it
+/// waited (eintr-1): the wait is made here, interruptible, and the
+/// look without waiting after it.
+fn wait_change(handles: &[Handle], news: u64, no_hang: bool) -> Result<Option<(usize, Change)>, c_int> {
+    if no_hang {
+        return look_change(handles, news);
+    }
+    let unless = crate::interrupt::Unless::restartable();
+    // An end is READY; with news, JOB says an end or news not yet told.
+    let what = if news == 0 { abi::wait::READY } else { abi::wait::JOB };
+    let entries: Vec<[Handle; 2]> = handles.iter().map(|&handle| [handle, what]).collect();
+    let mut woken_for_nothing = false;
+    loop {
+        if let Some(found) = look_change(handles, news)? {
+            return Ok(Some(found));
         }
-        return taaj::wait_any(handles).map(|(index, code)| Some((index, Change::Ended(code)))).map_err(|_| ());
+        // Woken with nothing asked for there - news `news` does not ask
+        // about (a continue, for WUNTRACED alone) keeps JOB ready - the
+        // next look is a tick later, not at once.
+        let waited = if woken_for_nothing {
+            unless.wait(&[], Some(taaj::monotonic_ns() + 1_000_000_000 / abi::TICKS_PER_SECOND))
+        } else {
+            unless.wait(&entries, None)
+        };
+        match waited {
+            Err(taaj::Error::Interrupted) => return Err(crate::errno::EINTR),
+            Ok(Some(_)) => woken_for_nothing = true,
+            Ok(None) => woken_for_nothing = false,
+            // More children than one wait takes (abi::WAIT_HANDLES_MAX),
+            // or a handle the wait refuses: the kernel's own wait, which
+            // restarts after every handler, as before.
+            Err(_) => return blocking_change(handles, news),
+        }
     }
+}
+
+/// `wait_change`'s wait as the kernel makes it: a handler does not end it.
+fn blocking_change(handles: &[Handle], news: u64) -> Result<Option<(usize, Change)>, c_int> {
     if news == 0 {
-        return taaj::wait_any(handles).map(|(index, code)| Some((index, Change::Ended(code)))).map_err(|_| ());
+        return taaj::wait_any(handles).map(|(index, code)| Some((index, Change::Ended(code)))).map_err(|_| ECHILD);
     }
-    let told = if no_hang { taaj::wait_events_now(handles, news) } else { taaj::wait_events(handles, news).map(Some) };
-    let Some((index, event)) = told.map_err(|_| ())? else {
-        return Ok(None);
-    };
-    let change = match event {
+    let (index, event) = taaj::wait_events(handles, news).map_err(|_| ECHILD)?;
+    Ok(Some((index, change_of(event))))
+}
+
+fn change_of(event: abi::wait_events::Event) -> Change {
+    match event {
         abi::wait_events::Event::Ended(code) => Change::Ended(code),
         abi::wait_events::Event::Stopped(signal) => Change::Stopped(signal as c_int),
         abi::wait_events::Event::Continued => Change::Continued,
+    }
+}
+
+/// `wait_change` with no wait: None if nothing asked for has happened.
+fn look_change(handles: &[Handle], news: u64) -> Result<Option<(usize, Change)>, c_int> {
+    if news == 0 {
+        if matches!(taaj::object_wait_until(handles, 0), Ok(None)) {
+            return Ok(None);
+        }
+        return taaj::wait_any(handles).map(|(index, code)| Some((index, Change::Ended(code)))).map_err(|_| ECHILD);
+    }
+    let Some((index, event)) = taaj::wait_events_now(handles, news).map_err(|_| ECHILD)? else {
+        return Ok(None);
     };
-    Ok(Some((index, change)))
+    Ok(Some((index, change_of(event))))
 }
 
 /// `waitpid(process, status, options)`: waits for the child `process`
@@ -2122,27 +2256,51 @@ fn wait_change(handles: &[Handle], news: u64, no_hang: bool) -> Result<Option<(u
 /// `status` must be null or valid for writing.
 #[no_mangle]
 pub unsafe extern "C" fn waitpid(process: c_int, status: *mut c_int, options: c_int) -> c_int {
+    // SAFETY: the caller's promise, passed on.
+    unsafe { wait_used(process, status, options) }.0
+}
+
+/// waitpid, and the processor time the child used if it ended (else 0):
+/// wait4's usage.
+///
+/// # Safety
+/// As waitpid.
+unsafe fn wait_used(process: c_int, status: *mut c_int, options: c_int) -> (c_int, u64) {
     let waiting: Vec<(c_int, Handle)> =
         children(|list| list.iter().copied().filter(|&(id, _)| process < 1 || id == process).collect());
     if waiting.is_empty() {
-        return crate::descriptors::fail(ECHILD);
+        return (crate::descriptors::fail(ECHILD), 0);
     }
     let handles: Vec<Handle> = waiting.iter().map(|&(_, handle)| handle).collect();
     let (index, change) = match wait_change(&handles, news_asked(options), options & WNOHANG != 0) {
         Ok(Some(found)) => found,
-        Ok(None) => return 0,
-        Err(()) => return crate::descriptors::fail(ECHILD),
+        Ok(None) => return (0, 0),
+        // eintr-1: wait_change says why (EINTR for a signal, ECHILD).
+        Err(code) => return (crate::descriptors::fail(code), 0),
     };
     let (id, handle) = waiting[index];
+    let mut used = 0;
     if let Change::Ended(_) = change {
         children(|list| list.retain(|&(other, _)| other != id));
-        let _ = taaj::close(handle);
+        used = reaped(handle);
     }
     if !status.is_null() {
         // SAFETY: the caller's promise.
         unsafe { status.write(change.status()) };
     }
-    id
+    (id, used)
+}
+
+/// A child waited for that has ended (J122): the processor time it used
+/// read from its handle - all of it, now it has ended - and counted to
+/// this program's children (`times`' tms_cutime, getrusage's
+/// RUSAGE_CHILDREN), then the handle let go. What it used; 0 where the
+/// kernel cannot say (one from before clock::PROCESS_CPU_OF).
+fn reaped(handle: Handle) -> u64 {
+    let used = taaj::process_cpu_ns_of(handle).unwrap_or(0);
+    crate::mask::child_used(used);
+    let _ = taaj::close(handle);
+    used
 }
 
 /// signal.h's siginfo_t, as waitid fills it.
@@ -2207,7 +2365,7 @@ pub unsafe extern "C" fn waitid(kind: c_int, id: u32, info: *mut SigInfo, option
         let (index, change) = match wait_change(&handles, news_asked(options), no_hang) {
             Ok(Some(found)) => found,
             Ok(None) => return 0,
-            Err(()) => return crate::descriptors::fail(ECHILD),
+            Err(code) => return crate::descriptors::fail(code),
         };
         let (child, handle) = waiting[index];
         if let (Change::Ended(_), false) = (change, ends) {
@@ -2223,7 +2381,7 @@ pub unsafe extern "C" fn waitid(kind: c_int, id: u32, info: *mut SigInfo, option
     if let Change::Ended(_) = change {
         if options & WNOWAIT == 0 {
             children(|list| list.retain(|&(other, _)| other != child));
-            let _ = taaj::close(handle);
+            reaped(handle);
         }
     }
     info.si_signo = abi::signal::SIGCHLD as c_int;
@@ -2304,19 +2462,20 @@ pub unsafe extern "C" fn wait3(status: *mut c_int, options: c_int, usage: *mut u
 }
 
 /// `wait4(process, status, options, usage)`: waitpid that also says how
-/// much the child used. TheTaaJ does not count that, so `*usage` is all
-/// zeros.
+/// much the child used: its processor time as ru_utime (J122) if it
+/// ended - getrusage's way, every other field 0 - all zeros for a stop
+/// or a continue.
 ///
 /// # Safety
 /// As waitpid; `usage` null or valid for writing a struct rusage.
 #[no_mangle]
 pub unsafe extern "C" fn wait4(process: c_int, status: *mut c_int, options: c_int, usage: *mut u8) -> c_int {
     // SAFETY: the caller's promise.
-    let id = unsafe { waitpid(process, status, options) };
+    let (id, used) = unsafe { wait_used(process, status, options) };
     if id > 0 && !usage.is_null() {
         // SAFETY: the caller's promise: room for a struct rusage
         // (libc/include/sys/resource.h: two timevals and 14 longs).
-        unsafe { usage.write_bytes(0, 2 * 16 + 14 * 8) };
+        unsafe { usage.cast::<crate::system::Rusage>().write_unaligned(crate::system::Rusage::of(used)) };
     }
     id
 }
@@ -2336,13 +2495,14 @@ fn complain(text: &str) {
 /// backslashes work), pipes (`a | b`) and redirections (`<`, `>`,
 /// `>>`, `2>`, `2>&1`, `>&2`) - is started from here (words.rs,
 /// `pipeline_of`), each command's first word as posix_spawnp starts a
-/// name: a bare name is the file of that name in the root. That is
+/// name: a bare name is looked for in the root, /bin, then /system/bin
+/// (`search_path`). That is
 /// what sh would do with it, without starting sh. A pipeline's status
 /// is its last command's, as in sh.
 ///
 /// A command that needs more of a shell - `;`, `&&`, `$`, a wildcard,
 /// `VAR=x cmd` - is run by `sh -c command` (sh found as a program is,
-/// in / or /bin), as POSIX says system runs every command. If there is
+/// `find_command`), as POSIX says system runs every command. If there is
 /// no sh, it is not run: -1, with ENOSYS,
 /// and a line on standard error saying why. A program that cannot be
 /// started gives status 127, as sh's "not found" does, with a line
@@ -2439,9 +2599,9 @@ fn pipeline(command: &str, input: Option<c_int>, output: Option<c_int>) -> Resul
                     .redirections
                     .iter()
                     .map(|redirection| match redirection {
-                        Redirection::In { fd, path } => Action::Open { descriptor: *fd as c_int, path: path.clone(), flags: INPUT_FLAGS },
+                        Redirection::In { fd, path } => Action::Open { descriptor: *fd as c_int, path: path.clone(), flags: INPUT_FLAGS, mode: 0o666 },
                         Redirection::Out { fd, path, append } => {
-                            Action::Open { descriptor: *fd as c_int, path: path.clone(), flags: output_flags(*append) }
+                            Action::Open { descriptor: *fd as c_int, path: path.clone(), flags: output_flags(*append), mode: 0o666 }
                         }
                         Redirection::Copy { fd, to } => Action::Dup2 { from: *to as c_int, to: *fd as c_int },
                     })
@@ -2452,11 +2612,10 @@ fn pipeline(command: &str, input: Option<c_int>, output: Option<c_int>) -> Resul
             .collect(),
         Err(why) => {
             // sh is started by name, found as any program is - in the
-            // root, then /bin (`search_path`) - so it is looked for in
-            // both (cmake-3: a disk with /bin/sh alone was refused).
-            let there = with(|state| {
-                state.files().is_some_and(|files| ["/sh", "/bin/sh"].iter().any(|name| files.size(name).is_ok_and(|size| size > 0)))
-            });
+            // root, /bin, then /system/bin (`search_path`) - so it is
+            // looked for the same way (cmake-3: a disk with /bin/sh alone
+            // was refused; j99-system-2: one list, not a copy of it).
+            let there = find_command("sh").is_some();
             if !there {
                 close_fd(input);
                 close_fd(output);
@@ -2467,7 +2626,7 @@ fn pipeline(command: &str, input: Option<c_int>, output: Option<c_int>) -> Resul
                     Unshelled::Malformed => String::from("a pipe or a redirection has nothing on one side"),
                     Unshelled::Builtin(name) => alloc::format!("{name} is a shell's"),
                 };
-                complain(&alloc::format!("system: cannot run \"{command}\": {why}, and there is no /sh or /bin/sh\n"));
+                complain(&alloc::format!("system: cannot run \"{command}\": {why}, and there is no sh\n"));
                 return Err(Failed::Refused(ENOSYS));
             }
             let words = ["sh", "-c", command].map(String::from).to_vec();
@@ -2513,7 +2672,10 @@ pub(crate) fn start_jobs(jobs: &[Job], input: Option<c_int>, mut output: Option<
                 complain(&alloc::format!("{who}: {name}: a redirection's file cannot be opened: {}\n", describe(code)));
             })
             .and_then(|standard| {
-                start(&job.path, name, &job.words[1..], true, standard, &job.environment, None, &[], false, None).inspect_err(|&code| {
+                // The caller's policy and priority, inherited (k45-k253-1),
+                // as posix_spawn's with no attributes.
+                let level = crate::sched::spawn_level(false, false, 0, 0).unwrap_or(None);
+                start(&job.path, name, &job.words[1..], true, standard, &job.environment, None, &[], false, level).inspect_err(|&code| {
                     // system says nothing of EPERM: its -1 says it.
                     if code != EPERM || who != "system" {
                         complain(&alloc::format!("{who}: {name}: {}\n", describe(code)));

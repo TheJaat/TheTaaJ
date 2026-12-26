@@ -114,6 +114,9 @@ pub struct MapTarget {
     pub cache: bool,
     /// Asked with protocol::MAP_PROGRAM: a program's image.
     pub program: bool,
+    /// Asked with protocol::MAP_PAGED (J29 part 2): a paged object is
+    /// welcome - and the length may be more than MAP_MAX.
+    pub paged: bool,
 }
 
 /// Which node a channel stands for: an index into the table.
@@ -361,6 +364,12 @@ impl Nodes {
         if matches!(request.op, protocol::CRASH | protocol::STALL | protocol::MKINDEX | protocol::RMINDEX) && self.get(id).is_some_and(|node| node.view.is_some()) {
             return Err(Status::NotPermitted);
         }
+        // A wiped removal (k184-wipe-1) writes over the whole disk's free
+        // space, as TRIM's wipe, which only the root channel may ask: not
+        // a user's view's to ask.
+        if request.op == protocol::REMOVE && request.number == protocol::REMOVE_WIPED && self.get(id).is_some_and(|node| node.view.is_some()) {
+            return Err(Status::NotPermitted);
+        }
         let changes = matches!(request.op, protocol::REMOVE | protocol::RENAME | protocol::LINK);
         if changes && access == Access::ReadOnly {
             return Err(Status::ReadOnly);
@@ -431,6 +440,7 @@ impl Nodes {
         let path = String::from(path);
         let request = *request;
         match request.op {
+            protocol::REMOVE if request.number == protocol::REMOVE_WIPED => self.remove_wiped(store, &path, out),
             protocol::REMOVE => self.remove(store, &path).map(|()| 0),
             protocol::RENAME => self.rename(store, &path, renamed_to.ok_or(Status::BadRequest)?).map(|()| 0),
             protocol::LINK => store.link(&path, renamed_to.ok_or(Status::BadRequest)?).map(|()| 0),
@@ -681,10 +691,11 @@ impl Nodes {
         let (Some(length), Some(flags)) = (length, flags) else {
             return Err(Status::BadRequest);
         };
-        if offset % protocol::MAP_ALIGN != 0 || length == 0 || flags & !protocol::MAP_PROGRAM != 0 {
+        if offset % protocol::MAP_ALIGN != 0 || length == 0 || flags & !(protocol::MAP_PROGRAM | protocol::MAP_PAGED) != 0 {
             return Err(Status::BadRequest);
         }
-        if length > protocol::MAP_MAX {
+        let paged = flags & protocol::MAP_PAGED != 0;
+        if length > if paged { protocol::PAGED_MAX } else { protocol::MAP_MAX } {
             return Err(Status::TooBig);
         }
         let (path, _) = self.resolve(id, request.name)?;
@@ -698,7 +709,7 @@ impl Nodes {
         let links = store.metadata(&path)?.links;
         let cache = crate::mapcache::cacheable(&path, links);
         let file_bytes = size.saturating_sub(offset).min(length);
-        Ok(MapTarget { key: crate::mapcache::Key { path, stamp, size, offset, length }, file_bytes, cache, program: flags & protocol::MAP_PROGRAM != 0 })
+        Ok(MapTarget { key: crate::mapcache::Key { path, stamp, size, offset, length }, file_bytes, cache, program: flags & protocol::MAP_PROGRAM != 0, paged })
     }
 
     /// The changes noted since the last time: for the service to tell
@@ -758,7 +769,13 @@ impl Nodes {
                     Kind::Directory => {}
                 }
                 let text = core::str::from_utf8(request.data).map_err(|_| Status::BadQuery)?;
-                crate::live::Live::new(store, &path, text, self.view(id))
+                // Flags (live-links-1): a bit no service knows is refused,
+                // so a later one is never taken for nothing asked.
+                if request.number & !protocol::LIVE_MOVES != 0 {
+                    return Err(Status::BadRequest);
+                }
+                let live = crate::live::Live::new(store, &path, text, self.view(id))?;
+                Ok(crate::live::Live { moves: request.number & protocol::LIVE_MOVES != 0, ..live })
             });
         match answer {
             Ok(live) => {
@@ -946,6 +963,19 @@ impl Nodes {
         store.remove(path)?;
         self.forget(path);
         Ok(())
+    }
+
+    /// REMOVE with REMOVE_WIPED `path` (k184-wipe-1): a file nobody has
+    /// open - an open one's reader keeps its bytes, which no wipe then
+    /// reaches (Busy) - removed and its bytes wiped (`Store::remove_wiped`).
+    /// The answer: WIPED, then what was done.
+    fn remove_wiped(&mut self, store: &mut impl Store, path: &str, out: &mut [u8]) -> Result<usize, Status> {
+        if store.stat(path)?.0 == Kind::File && self.file_open(path) {
+            return Err(Status::Busy);
+        }
+        let length = crate::remove_wiped(store, path, out)?;
+        self.forget(path);
+        Ok(length)
     }
 
     /// Nodes on `path`, which is not there any more, find nothing.
@@ -1271,10 +1301,27 @@ mod tests {
         assert_eq!(flagged(&nodes, &mut store, &protocol::MAP_PROGRAM.to_le_bytes()), Ok(true));
         assert_eq!(flagged(&nodes, &mut store, &0u64.to_le_bytes()), Ok(false));
         assert!(!map(&nodes, &mut store, ROOT, "d/a", 0, 4096).unwrap().program, "8 bytes: no flags");
-        assert_eq!(flagged(&nodes, &mut store, &2u64.to_le_bytes()), bad, "an unknown flag");
+        assert_eq!(flagged(&nodes, &mut store, &4u64.to_le_bytes()), bad, "an unknown flag");
         assert_eq!(flagged(&nodes, &mut store, &(1u64 << 63 | 1).to_le_bytes()), bad, "an unknown flag beside MAP_PROGRAM");
         assert_eq!(flagged(&nodes, &mut store, &[1, 0, 0, 0]), bad, "12 bytes");
         assert_eq!(flagged(&nodes, &mut store, &[0; 16]), bad, "24 bytes");
+        // MAP_PAGED (J29 part 2): said, and the length may be more than
+        // MAP_MAX - up to PAGED_MAX.
+        fn paged(nodes: &Nodes, store: &mut impl Store, length: u64, flags: u64) -> Result<(bool, bool, u64), u8> {
+            let mut data = [0u8; 16];
+            data[..8].copy_from_slice(&length.to_le_bytes());
+            data[8..].copy_from_slice(&flags.to_le_bytes());
+            let mut message = [0u8; MESSAGE_MAX];
+            let n = Request { op: protocol::MAP, name: "d/a", number: 0, data: &data }.encode(&mut message).unwrap();
+            let mut reply = [0u8; MESSAGE_MAX];
+            nodes.map_target(store, ROOT, &message[..n], &mut reply).map(|target| (target.paged, target.program, target.key.length)).map_err(|_| reply[0])
+        }
+        let both = protocol::MAP_PROGRAM | protocol::MAP_PAGED;
+        assert_eq!(paged(&nodes, &mut store, 4096, protocol::MAP_PAGED), Ok((true, false, 4096)));
+        assert_eq!(paged(&nodes, &mut store, protocol::PAGED_MAX, both), Ok((true, true, protocol::PAGED_MAX)));
+        assert_eq!(paged(&nodes, &mut store, protocol::PAGED_MAX + 1, both), Err(Status::TooBig as u8));
+        assert_eq!(paged(&nodes, &mut store, protocol::MAP_MAX + 1, protocol::MAP_PROGRAM), Err(Status::TooBig as u8), "not paged: MAP_MAX");
+        assert_eq!(paged(&nodes, &mut store, 4096, 0), Ok((false, false, 4096)));
         // Through a symbolic link: the client follows it.
         assert_eq!(ask(&mut nodes, &mut store, ROOT, protocol::SYMLINK, "l", 0, b"d/a").0, Status::Ok);
         assert_eq!(map(&nodes, &mut store, ROOT, "l", 0, 4096), Err(Status::Link));
@@ -1607,6 +1654,44 @@ mod tests {
         let mut device = MemDevice::new(512);
         format_volume(&mut device, 512).unwrap();
         DiskStore::mount(device).unwrap()
+    }
+
+    /// REMOVE with REMOVE_WIPED (k184-wipe-1): refused for a file open
+    /// (its reader keeps the bytes) and a directory; else removed, and
+    /// answered WIPED then WIPE_OWED, the wipe owed to the store's steps.
+    #[test]
+    fn a_wiped_removal_is_answered_as_one_and_refused_for_an_open_file_or_a_directory() {
+        const KEY: &[u8] = b"k184-wipe-1: a key rm --wipe takes";
+        let holds = |store: &DiskStore<MemDevice>| store.device().blocks.iter().any(|b| b.windows(KEY.len()).any(|w| w == KEY));
+        let mut store = disk();
+        let mut nodes = Nodes::new(&mut store);
+        assert_eq!(write(&mut nodes, &mut store, ROOT, "k", KEY), Status::Ok);
+        assert_eq!(write(&mut nodes, &mut store, ROOT, "k", KEY), Status::Ok);
+        assert_eq!(ask(&mut nodes, &mut store, ROOT, protocol::MKDIR, "d", 0, &[]).0, Status::Ok);
+        let reading = open_node(&mut nodes, &mut store, ROOT, "k", open::READ).unwrap();
+        assert_eq!(ask(&mut nodes, &mut store, ROOT, protocol::REMOVE, "k", protocol::REMOVE_WIPED, &[]).0, Status::Busy);
+        assert_eq!(read(&mut nodes, &mut store, reading, ""), Ok(KEY.to_vec()), "not removed");
+        nodes.close(&mut store, reading);
+        assert_eq!(ask(&mut nodes, &mut store, ROOT, protocol::REMOVE, "d", protocol::REMOVE_WIPED, &[]).0, Status::IsDirectory);
+        assert_eq!(ask(&mut nodes, &mut store, ROOT, protocol::REMOVE, "none", protocol::REMOVE_WIPED, &[]).0, Status::NotFound);
+        let (status, payload) = ask(&mut nodes, &mut store, ROOT, protocol::REMOVE, "k", protocol::REMOVE_WIPED, &[]);
+        assert_eq!(status, Status::Ok);
+        let mut said = protocol::WIPED.to_le_bytes().to_vec();
+        said.push(protocol::WIPE_OWED);
+        assert_eq!(payload, said);
+        assert_eq!(ask(&mut nodes, &mut store, ROOT, protocol::STAT, "k", 0, &[]).0, Status::NotFound);
+        assert!(holds(&store), "the wipe is owed, not done yet");
+        assert!(store.owed_wipe());
+        while store.owed_wipe() {
+            if let Some(done) = store.owed_wipe_step(64) {
+                assert!(done.unwrap() > 0);
+            }
+        }
+        assert!(!holds(&store), "no copy of the key left");
+        // A plain REMOVE still answers nothing (no WIPED).
+        assert_eq!(write(&mut nodes, &mut store, ROOT, "plain", b"x"), Status::Ok);
+        assert_eq!(ask(&mut nodes, &mut store, ROOT, protocol::REMOVE, "plain", 0, &[]), (Status::Ok, Vec::new()));
+        assert!(!store.owed_wipe());
     }
 
     #[test]
@@ -2148,6 +2233,10 @@ mod tests {
         let int32 = u64::from(taajfs::format::attribute_type::INT32);
         assert_eq!(ask(nodes, store, ann, protocol::MKINDEX, "home/ann", int32, b"rating").0, Status::NotPermitted);
         assert_eq!(ask(nodes, store, ann, protocol::RMINDEX, "home/ann/mine", int32, b"rating").0, Status::NotPermitted);
+        // Nor the whole free space written over by a wiped removal
+        // (k184-wipe-1): her file stays.
+        assert_eq!(ask(nodes, store, ann, protocol::REMOVE, "home/ann/again", protocol::REMOVE_WIPED, &[]).0, Status::NotPermitted);
+        assert_eq!(read(nodes, store, ROOT, "home/ann/again").map(|_| ()), Ok(()));
         // Bob's things are as they were.
         assert_eq!(read(nodes, store, ROOT, "home/bob/notes"), Ok(b"bob's".to_vec()));
         assert_eq!(read(nodes, store, ROOT, "etc/hosts"), Ok(b"hosts".to_vec()));
@@ -2194,6 +2283,17 @@ mod tests {
         let again = crate::live::Live::restore(store, &live.to_bytes()).unwrap().unwrap();
         assert_eq!(again.matches, live.matches, "kept in the hold with its view");
         assert_eq!(again.view.as_deref().map(View::describe), Some("home/ann"));
+        assert!(!live.moves);
+        // LIVE_MOVES (live-links-1): kept in the hold too; a bit no
+        // service knows refused.
+        let n = Request { op: protocol::LIVE, name: "", number: protocol::LIVE_MOVES, data: b"rating > 3" }.encode(&mut message).unwrap();
+        let live = nodes.live(store, ann, &message[..n], &mut reply).1.unwrap();
+        assert!(live.moves);
+        let again = crate::live::Live::restore(store, &live.to_bytes()).unwrap().unwrap();
+        assert!(again.moves && again.view.is_some());
+        let n = Request { op: protocol::LIVE, name: "", number: 2, data: b"rating > 3" }.encode(&mut message).unwrap();
+        assert!(nodes.live(store, ann, &message[..n], &mut reply).1.is_none());
+        assert_eq!(reply[0], Status::BadRequest as u8);
     }
 
     #[test]

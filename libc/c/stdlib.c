@@ -25,17 +25,18 @@ static int worth(int c)
     return 99;
 }
 
-/* The work of strtol and strtoul. Reads
+/* The work of strtol, strtoul and the long long pair. Reads
  *
  *     spaces   an optional + or -   an optional 0x or 0   digits
  *
  * and gives the digits' value in *value - without the sign, which is
  * reported in *negative, because where "too big" lies depends on the
- * sign and on which of the two functions is asking. *end is left just
+ * sign and on which of the functions is asking. *end is left just
  * after the last digit, or at the very start of the text if there were
  * no digits at all. Returns 0, or -1 if the value did not fit even an
- * unsigned long. */
-static int parse(const char *text, char **end, int base, unsigned long *value, int *negative)
+ * unsigned long long. (In unsigned long long, not long: the two are the
+ * same on the 64-bit machines, and long is 32 bits on i686, K175.) */
+static int parse(const char *text, char **end, int base, unsigned long long *value, int *negative)
 {
     const char *at = text;
     *value = 0;
@@ -60,83 +61,92 @@ static int parse(const char *text, char **end, int base, unsigned long *value, i
             break;
         any = 1;
         /* value * base + digit, unless that is more than fits. */
-        if (*value > (ULONG_MAX - (unsigned long)digit) / (unsigned long)base)
+        if (*value > (ULLONG_MAX - (unsigned long long)digit) / (unsigned long long)base)
             too_big = 1;
         else
-            *value = *value * (unsigned long)base + (unsigned long)digit;
+            *value = *value * (unsigned long long)base + (unsigned long long)digit;
     }
     if (end != NULL)
         *end = (char *)(any ? at : text);
     return too_big ? -1 : 0;
 }
 
-static int bad_base(int base)
+/* A base C does not allow: nothing read (C says end is the start),
+ * EINVAL. */
+static int bad_base(const char *text, char **end, int base)
 {
-    return base < 0 || base == 1 || base > 36;
+    if (base >= 0 && base != 1 && base <= 36)
+        return 0;
+    if (end != NULL)
+        *end = (char *)text;
+    errno = EINVAL;
+    return 1;
+}
+
+/* strtol's and strtoll's: a number from -most - 1 to most. */
+static long long signed_in(const char *text, char **end, int base, long long most)
+{
+    unsigned long long value;
+    int negative;
+    if (bad_base(text, end, base))
+        return 0;
+    int too_big = parse(text, end, base, &value, &negative);
+    /* A signed number reaches one further below zero than above it. */
+    unsigned long long limit = negative ? (unsigned long long)most + 1 : (unsigned long long)most;
+    if (too_big || value > limit) {
+        errno = ERANGE;
+        return negative ? -most - 1 : most;
+    }
+    /* Negated as an unsigned number, where it cannot overflow, and
+     * then read as a signed one. */
+    return (long long)(negative ? 0 - value : value);
+}
+
+/* strtoul's and strtoull's: a number from 0 to most, which is all ones.
+ * "-1" is allowed, and is the biggest number there is: C says the minus
+ * sign negates the result in the unsigned type. */
+static unsigned long long unsigned_in(const char *text, char **end, int base, unsigned long long most)
+{
+    unsigned long long value;
+    int negative;
+    if (bad_base(text, end, base))
+        return 0;
+    if (parse(text, end, base, &value, &negative) < 0 || value > most) {
+        errno = ERANGE;
+        return most;
+    }
+    return negative ? (0 - value) & most : value;
 }
 
 long strtol(const char *text, char **end, int base)
 {
-    unsigned long value;
-    int negative;
-    if (bad_base(base)) {
-        if (end != NULL)
-            *end = (char *)text; /* nothing read: C says end is the start */
-        errno = EINVAL;
-        return 0;
-    }
-    int too_big = parse(text, end, base, &value, &negative);
-    /* A long reaches one further below zero than above it. */
-    unsigned long most = negative ? (unsigned long)LONG_MAX + 1 : (unsigned long)LONG_MAX;
-    if (too_big || value > most) {
-        errno = ERANGE;
-        return negative ? LONG_MIN : LONG_MAX;
-    }
-    /* Negated as an unsigned number, where it cannot overflow, and
-     * then read as a signed one. */
-    return (long)(negative ? 0 - value : value);
+    return (long)signed_in(text, end, base, LONG_MAX);
 }
 
 unsigned long strtoul(const char *text, char **end, int base)
 {
-    unsigned long value;
-    int negative;
-    if (bad_base(base)) {
-        if (end != NULL)
-            *end = (char *)text; /* nothing read: C says end is the start */
-        errno = EINVAL;
-        return 0;
-    }
-    if (parse(text, end, base, &value, &negative) < 0) {
-        errno = ERANGE;
-        return ULONG_MAX;
-    }
-    /* "-1" is allowed, and is the biggest number there is: C says the
-     * minus sign negates the result in the unsigned type. */
-    return negative ? 0 - value : value;
+    return (unsigned long)unsigned_in(text, end, base, ULONG_MAX);
 }
 
-/* long long is the same size as long on both of TheTaaJ's machines,
- * so these are strtol and strtoul under the other names. */
 long long strtoll(const char *text, char **end, int base)
 {
-    return strtol(text, end, base);
+    return signed_in(text, end, base, LLONG_MAX);
 }
 
 unsigned long long strtoull(const char *text, char **end, int base)
 {
-    return strtoul(text, end, base);
+    return unsigned_in(text, end, base, ULLONG_MAX);
 }
 
-/* inttypes.h's: intmax_t is long too. */
+/* inttypes.h's: intmax_t is long long's size on every machine. */
 intmax_t strtoimax(const char *text, char **end, int base)
 {
-    return strtol(text, end, base);
+    return strtoll(text, end, base);
 }
 
 uintmax_t strtoumax(const char *text, char **end, int base)
 {
-    return strtoul(text, end, base);
+    return strtoull(text, end, base);
 }
 
 /* The two that cannot say they failed. Use strtol. */

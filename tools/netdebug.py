@@ -16,6 +16,12 @@ its kernel log, and its last words when it stops, as UDP datagrams from port
             (`target remote :TCP_PORT`), and carry its bytes to the
             kernel's UDP port 6667 at ADDRESS (--kernel), the answers back
 
+The boot's first lines - what the kernel said before its card was up, from its
+first line on - come first, once the kernel has found this host, each begun
+with "[late] " (k225-netdebug-1): they were kept in the kernel's memory and
+were not sent when said. If the kernel had more of them than it keeps, one
+late line in their middle says how many bytes were lost there.
+
 Run it on the machine named HOST, on the same network as the PC: there is no
 router in between (the kernel asks for HOST's MAC by ARP). Under QEMU's user
 network (`-netdev user`), HOST is 10.0.2.2 and the datagrams arrive here on
@@ -69,7 +75,7 @@ def main():
             ready.write(f"{options.port}\n")
     log = open(options.log, "ab") if options.log else None
     end = time.monotonic() + options.seconds if options.seconds else None
-    datagrams = gdb_in = gdb_out = 0
+    datagrams = gdb_in = gdb_out = late = 0
     try:
         while True:
             timeout = None
@@ -85,6 +91,7 @@ def main():
                 if ready is listener:
                     payload, _ = listener.recvfrom(65536)
                     datagrams += 1
+                    late += payload.count(b"\n[late] ") + payload.startswith(b"[late] ")
                     sys.stdout.buffer.write(payload)
                     sys.stdout.buffer.flush()
                     if log:
@@ -115,7 +122,7 @@ def main():
     finally:
         if log:
             log.close()
-    print(f"\nnetdebug: {datagrams} datagram(s) of log received; gdb: {gdb_out} bytes sent, {gdb_in} received", file=sys.stderr)
+    print(f"\nnetdebug: {datagrams} datagram(s) of log received, about {late} of the boot's first lines sent late; gdb: {gdb_out} bytes sent, {gdb_in} received", file=sys.stderr)
 
 
 if __name__ == "__main__":

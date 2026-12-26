@@ -163,6 +163,12 @@ impl<H: Copy + Eq> Routes<H> {
         Routes { machine, sessions: Vec::new(), ended: Vec::new(), windows: Vec::new(), pending: Vec::new(), chooserless: Vec::new(), next: 1 }
     }
 
+    /// How many windows came through `door` and are open (k125-lock-1:
+    /// a session's limit).
+    pub fn count(&self, door: Door) -> usize {
+        self.windows.iter().filter(|&&(_, came)| came == door).count()
+    }
+
     /// The sessions registered and not ended.
     pub fn sessions(&self) -> &[Session<H>] {
         &self.sessions

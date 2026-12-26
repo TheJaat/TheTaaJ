@@ -1,7 +1,17 @@
 //! sysinfo: what this system is and what it runs on (K227) - the
 //! release and the build, the CPU, the machine and its firmware, memory,
-//! uptime and the disk controllers. A program on the disk, given the
-//! system's handle to look with (as `top` is).
+//! uptime, power, temperatures and the disk controllers. A program on
+//! the disk, given the system's handle to look with (as `top` is), and
+//! power.watch to ask the power service what the firmware's ACPI
+//! thermal zones say (sysinfo-thermal-1, K243):
+//!
+//!   Temperature    package 54 °C, hottest core 56 °C (CPU 1 of 4); TjMax 100 °C
+//!     zone         \_TZ_.TZ00 70 °C; critical 100 °C, passive 60 °C
+//!
+//! The CPU's own sensors come from the kernel (THERMAL_INFO); a zone's
+//! line from power, which runs its `_TMP`, `_CRT`, `_HOT` and `_PSV`
+//! when asked; "  zones        no ACPI thermal zone" where the firmware
+//! has none (QEMU's machines, AArch64's).
 //!
 //! The commits and the date are baked in when it is built (the
 //! Makefile's TAAJ_COMMIT, TAAJ_KERNEL_COMMIT, TAAJ_BUILD_DATE): only
@@ -70,6 +80,16 @@ fn main() -> i64 {
     if let Ok((header, cpus)) = taaj::thermal_info(system) {
         println!("Temperature    {}", devices::power::temperature_line(&header, &cpus));
     }
+    // The ACPI thermal zones (K243, sysinfo-thermal-1): power holds the
+    // firmware's AML, so it is asked (THERMAL, through power.watch) and
+    // reads each zone's _TMP and trips then - a line a zone, or one
+    // saying there is none. No answer (power not running, or not given
+    // power.watch): left out, as the Power line is when its call fails.
+    if let Some(zones) = thermal_zones() {
+        for line in devices::acpi_thermal::zones_lines(&zones) {
+            println!("{line}");
+        }
+    }
     let disks: alloc::vec::Vec<_> = machine.pci().into_iter().filter(|f| f.class == 0x01).collect();
     if disks.is_empty() {
         println!("Disks          no disk controller on PCI");
@@ -81,3 +101,26 @@ fn main() -> i64 {
     0
 }
 
+/// How long power has to answer THERMAL: it runs each zone's AML, which
+/// on a laptop reads the embedded controller - a few milliseconds a
+/// zone, so 2 s is far beyond a working one and short enough that a
+/// stuck power service does not hold `sysinfo` up for long.
+const THERMAL_PATIENCE: u64 = 2 * abi::TICKS_PER_SECOND;
+
+/// power's answer to THERMAL, through power.watch: the zones, or None
+/// if it could not be asked or did not answer in time.
+fn thermal_zones() -> Option<alloc::vec::Vec<devices::acpi_thermal::Zone>> {
+    let watch = taaj::services().and_then(|s| s.lookup("power.watch").ok())?;
+    let (answer, theirs) = taaj::channel_create().ok()?;
+    if taaj::send(watch, &[abi::power::THERMAL], &[theirs]).is_err() {
+        let _ = taaj::close(theirs);
+        let _ = taaj::close(answer);
+        return None;
+    }
+    let mut message = alloc::vec![0u8; abi::MESSAGE_MAX as usize];
+    let got = taaj::receive_until(answer, &mut message, &mut [], taaj::ticks() + THERMAL_PATIENCE);
+    let _ = taaj::close(answer);
+    let (n, _) = got.ok()?;
+    let reply = protocols::power::ThermalZones::decode(&message[..n])?;
+    devices::acpi_thermal::decode_zones(reply.zones)
+}

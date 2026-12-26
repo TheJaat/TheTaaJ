@@ -2,7 +2,7 @@
 # build-cxx.sh - C++ for TheTaaJ, for one CPU: LLVM's C++ runtimes
 # (ports/llvm), cross-compiled by clang.
 #
-#   usage: build-cxx.sh ARCH OUT CXXFLAGS
+#   usage: build-cxx.sh ARCH OUT CXXFLAGS [shared C_DIR]
 #
 #   ARCH      x86_64 or aarch64
 #   OUT       the directory to build in (made if need be)
@@ -29,6 +29,31 @@
 #     libc++      the standard library: strings, containers,
 #                 algorithms, iostreams, ...
 #
+# With "shared C_DIR" (K216 step 7, k216-shared-7) the same sources are
+# compiled a second time, position-independent, in OUT/obj-pic, and
+# linked as two shared libraries in OUT/shared, against C_DIR's libc.so
+# (tools/build-libc-so.sh) - libc++.a and OUT/obj are not touched:
+#
+#   libunwind.so  libunwind alone, finding each object's tables through
+#                 libc's dl_iterate_phdr (PT_GNU_EH_FRAME of the program
+#                 and of every library imaged linked in, shlib-6), not
+#                 between cxx.ld's symbols: a throw crosses objects. Its
+#                 own library, as LLVM's build makes it, so that a
+#                 process has one unwinder - C++ programs' through
+#                 libc++.so, Rust's std's (libstd-*.so) too.
+#   libc++.so     libc++abi and libc++, needing libunwind.so and libc.so.
+#                 Not -Bsymbolic: a program's own operator new, and its
+#                 copies of inline functions and typeinfo, are what
+#                 libc++.so's references find (imaged resolves the
+#                 program first, as any ELF dynamic linker does).
+#
+# Both are linked -z now (imaged binds everything before the start),
+# -z defs (every symbol found in what they name: a missing one fails
+# here, not on TheTaaJ), with --eh-frame-hdr and the float-ABI note
+# (C_DIR/pic/library_note.o: imaged refuses a library without one); the
+# compiler's helpers come from C_DIR/libc_nonshared.a's, each library its
+# own hidden copy (libc.so does not export them, build-libc-so.sh).
+#
 # The part of libc++ that needs what TheTaaJ does not have yet - time
 # zones - is left out (see ports/llvm/taaj/__config_site). <filesystem>,
 # std::random_device and wide characters came in with J40. Upstream's own build is CMake; the
@@ -45,6 +70,28 @@ set -eu
 ARCH=$1
 OUT=$2
 CXXFLAGS=$3
+SHARED=""
+case ${4:-} in
+    "") ;;
+    shared)
+        SHARED=yes
+        C_DIR=$(cd "${5:?build-cxx: shared needs the C build directory (libc.so)}" && pwd)
+        [ -f "$C_DIR/libc.so" ] && [ -f "$C_DIR/libc_nonshared.a" ] && [ -f "$C_DIR/pic/library_note.o" ] || {
+            echo "build-cxx: no libc.so build in $C_DIR (make libc-shared64 or libc-shared-aarch64)" >&2
+            exit 2
+        }
+        # The static build's -fno-pic becomes -fPIC; -fno-plt: every call
+        # out of the library through its GOT, filled by imaged ahead of
+        # time (as libc.so's own, build-libc-so.sh).
+        CXXFLAGS=$(echo " $CXXFLAGS " | sed 's/ -fno-pic / -fPIC -fno-plt /')
+        case $CXXFLAGS in *-fPIC*) ;; *) echo "build-cxx: no -fno-pic in CXXFLAGS to replace" >&2; exit 2 ;; esac
+        ;;
+    *) echo "build-cxx: the fourth argument is \"shared\" or nothing" >&2; exit 2 ;;
+esac
+# The objects' directory: obj for libc++.a (and Rust's libunwind.a,
+# the Makefile's rust-std-libs), obj-pic for the shared libraries.
+OBJ=obj
+[ -z "$SHARED" ] || OBJ=obj-pic
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 LLVM=$ROOT/ports/llvm
 
@@ -62,8 +109,8 @@ OUT=$(cd "$OUT" && pwd)
 # git64 and git-aarch64 failed, and the four git tests never ran).
 exec 8> "$OUT/.build.lock"
 flock 8
-rm -rf "$OUT/obj" "$OUT/include.new"
-mkdir -p "$OUT/include.new/c++/v1" "$OUT/obj/unwind" "$OUT/obj/cxxabi" "$OUT/obj/cxx"
+rm -rf "${OUT:?}/$OBJ" "$OUT/include.new"
+mkdir -p "$OUT/include.new/c++/v1" "$OUT/$OBJ/unwind" "$OUT/$OBJ/cxxabi" "$OUT/$OBJ/cxx"
 
 # The headers, as a program sees them: made in include.new, then put in
 # include file by file, only where one is new or its words changed. The
@@ -130,10 +177,17 @@ compile() { # compile OUTDIR SOURCE EXTRA-FLAGS...
 # taken under a pthread_rwlock - built _LIBUNWIND_HAS_NO_THREADS, from
 # before programs had threads, two threads throwing at once could each
 # change it under the other.
+#
+# Shared, it is not _LIBUNWIND_IS_BAREMETAL: then libunwind takes the
+# ordinary ELF way (config.h: dl_iterate_phdr, and dladdr for a frame's
+# name) - the tables of whichever object holds an address.
 STD=c++17
+UNWIND_WHERE=-D_LIBUNWIND_IS_BAREMETAL
+[ -z "$SHARED" ] || UNWIND_WHERE=""
+# shellcheck disable=SC2086 # UNWIND_WHERE: one flag or none
 for src in libunwind.cpp UnwindLevel1.c UnwindLevel1-gcc-ext.c UnwindRegistersRestore.S UnwindRegistersSave.S; do
-    compile "$OUT/obj/unwind" "$LLVM/libunwind/src/$src" \
-        -I"$LLVM/libunwind/include" -D_LIBUNWIND_IS_BAREMETAL \
+    compile "$OUT/$OBJ/unwind" "$LLVM/libunwind/src/$src" \
+        -I"$LLVM/libunwind/include" $UNWIND_WHERE \
         -fno-exceptions -fno-rtti -funwind-tables
 done
 
@@ -144,7 +198,7 @@ for src in cxa_aux_runtime.cpp cxa_default_handlers.cpp cxa_demangle.cpp cxa_exc
            stdlib_stdexcept.cpp stdlib_typeinfo.cpp abort_message.cpp fallback_malloc.cpp \
            private_typeinfo.cpp stdlib_new_delete.cpp cxa_exception.cpp cxa_personality.cpp \
            cxa_thread_atexit.cpp; do
-    compile "$OUT/obj/cxxabi" "$LLVM/libcxxabi/src/$src" \
+    compile "$OUT/$OBJ/cxxabi" "$LLVM/libcxxabi/src/$src" \
         -I"$LLVM/libcxxabi/include" -I"$LLVM/libcxx/src" \
         -D_LIBCXXABI_BUILDING_LIBRARY -D_LIBCPP_BUILDING_LIBRARY \
         -DLIBCXXABI_USE_LLVM_UNWINDER
@@ -175,12 +229,60 @@ for src in algorithm.cpp any.cpp bind.cpp call_once.cpp charconv.cpp chrono.cpp 
            random.cpp \
            filesystem/directory_entry.cpp filesystem/directory_iterator.cpp filesystem/filesystem_clock.cpp \
            filesystem/filesystem_error.cpp filesystem/operations.cpp filesystem/path.cpp; do
-    compile "$OUT/obj/cxx" "$LLVM/libcxx/src/$src" \
+    compile "$OUT/$OBJ/cxx" "$LLVM/libcxx/src/$src" \
         -I"$LLVM/libcxx/src" -I"$LLVM/libcxxabi/include" -isystem "$LLVM/libc" \
         -DLIBC_NAMESPACE=__llvm_libc_common_utils \
         -D_LIBCPP_BUILDING_LIBRARY -DLIBCXX_BUILDING_LIBCXXABI \
         -Wno-user-defined-literals -Wno-pragma-clang-attribute -Wno-ignored-attributes
 done
+
+if [ -n "$SHARED" ]; then
+    case $ARCH in
+        # Segments 64 KiB apart on AArch64, as libc.so's (K205).
+        aarch64) SO_PAGES="-z max-page-size=65536" ;;
+        *) SO_PAGES="" ;;
+    esac
+    mkdir -p "$OUT/shared" "$OUT/obj-pic/builtins"
+    # The compiler's helpers: libc_nonshared.a without dynamic_start.o,
+    # which is a program's start. ld.lld takes an archive's member for a
+    # symbol a shared library on the line needs, and libc.so needs the
+    # program's __taaj_program_array - so with the whole archive each
+    # library took a program's start, and its own __dso_handle beside
+    # library_note.o's ("duplicate symbol: __dso_handle", the first link).
+    members=$("${LLVM_AR:-llvm-ar}" t "$C_DIR/libc_nonshared.a" | grep -vx dynamic_start.o)
+    rm -f "$OUT/obj-pic/builtins.a"
+    # shellcheck disable=SC2086 # one name per word
+    (cd "$OUT/obj-pic/builtins" && "${LLVM_AR:-llvm-ar}" x "$C_DIR/libc_nonshared.a" $members &&
+        "${LLVM_AR:-llvm-ar}" rcs ../builtins.a $members)
+    # shellcheck disable=SC2086 # SO_PAGES is words
+    so() { # so NAME OBJECTS...: OUT/shared/NAME, linked as said above
+        name=$1; shift
+        echo "  LD      $name ($ARCH)"
+        ld.lld -shared -z now -z defs --gc-sections -s --eh-frame-hdr $SO_PAGES -soname "$name" \
+            "$@" "$C_DIR/pic/library_note.o" "$OUT/obj-pic/builtins.a" "$C_DIR/libc.so" -o "$OUT/shared/$name.new" &&
+            mv -f "$OUT/shared/$name.new" "$OUT/shared/$name"
+    }
+    so libunwind.so "$OUT"/obj-pic/unwind/*.o
+    so libc++.so "$OUT"/obj-pic/cxxabi/*.o "$OUT"/obj-pic/cxx/*.o "$OUT/shared/libunwind.so"
+    # libc++.so's own calls of operator new must go through its GOT -
+    # a relocation imaged binds, the program's definition first - not be
+    # bound inside it (-Bsymbolic, or a hidden operator new), or a
+    # program's replacement would never see the library's allocations
+    # (cxxnew, cxx-test.sh's == new ==).
+    if ! "${LLVM_READELF:-llvm-readelf}" -r "$OUT/shared/libc++.so" | grep -q ' _Znwm'; then
+        echo "build-cxx: libc++.so binds operator new to its own: a program could not replace it" >&2
+        exit 1
+    fi
+    # Neither may hold a program's start: its __taaj_program_array would
+    # be found before the program's.
+    for name in libunwind.so libc++.so; do
+        if "${LLVM_NM:-llvm-nm}" -D --defined-only "$OUT/shared/$name" | grep -q ' __taaj_program_array$'; then
+            echo "build-cxx: $name took a program's start from libc_nonshared.a" >&2
+            exit 1
+        fi
+    done
+    exit 0
+fi
 
 echo "  AR      libc++.a ($ARCH)"
 rm -f "$OUT/libc++.a"

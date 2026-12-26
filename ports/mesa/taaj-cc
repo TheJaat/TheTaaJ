@@ -1,0 +1,112 @@
+#!/bin/sh
+# taaj-cc - the C and C++ compiler Meson is given for Mesa (ports/mesa,
+# K230): clang for every step but linking, which goes to ld.lld.
+#
+#   taaj-cc c|c++ ARGUMENTS...
+#
+#   Run by OUT/taaj-cc-c and OUT/taaj-cc-c++, which tools/build-mesa.sh
+#   writes (Meson's cross file names them) and which set what this
+#   needs: TAAJ_CLANG and TAAJ_CLANGXX (clang and clang++),
+#   TAAJ_LDFLAGS and TAAJ_CXX_LDFLAGS (ld.lld's flags for a C program
+#   and for one with C++ in it), TAAJ_LIBCXX_A and TAAJ_LIBC_A.
+#
+# Why a wrapper: the clang driver, told --target=x86_64-unknown-none-elf,
+# would link with the host's gcc, which adds the host's crt files and
+# libraries. TheTaaJ's programs are linked by ld.lld with the C library
+# (and libc++) named, as every port's are (tools/build-netsurf.sh,
+# tools/build-cmake.sh). Meson also links small programs while it
+# configures (cc.links, cc.has_function): those must fail when a
+# function is missing from libc.a, and do, because ld.lld refuses an
+# undefined symbol in a static program - so what Mesa's configuration
+# finds is what TheTaaJ's C library has.
+set -eu
+mode=$1
+shift
+case $mode in
+    c) compiler="$TAAJ_CLANG" ;;
+    c++) compiler="$TAAJ_CLANGXX" ;;
+    *) echo "taaj-cc: first argument c or c++, not $mode" >&2; exit 2 ;;
+esac
+
+# What Meson asks of the linker itself: "-Wl,--version" says which
+# linker it is (ld.lld: a GNU-like one).
+for argument; do
+    case $argument in
+        -Wl,--version | -Wl,-v) exec ld.lld --version ;;
+    esac
+done
+
+link=yes
+for argument; do
+    case $argument in
+        -c | -E | -S | -M | -MM | --version | -dumpversion | -dumpmachine | -v | -print-*) link= ;;
+    esac
+done
+[ -n "$link" ] || exec $compiler "$@"
+# A compile and link in one ("cc file.c -o file", Meson's checks): the
+# sources compiled first, each into a file of its own.
+work=
+cleanup() { [ -z "$work" ] || rm -rf "$work"; }
+trap cleanup EXIT
+output=
+files=
+dirs=
+compile_flags=
+sources=
+shared=
+while [ $# -gt 0 ]; do
+    case $1 in
+        -o) output=$2; shift ;;
+        *.c | *.cc | *.cpp | *.cxx | *.C) sources="$sources $1" ;;
+        *.o | *.obj | *.a) files="$files $1" ;;
+        -Wl,*)
+            # One -Wl, word is one or more of ld.lld's, separated by commas.
+            for word in $(echo "${1#-Wl,}" | tr , ' '); do
+                case $word in
+                    # Mesa's shared-library flags, and dynamic linking:
+                    # nothing here is linked dynamically.
+                    --as-needed | --no-as-needed | --allow-shlib-undefined | --no-allow-shlib-undefined | -Bsymbolic | -z | defs | nodelete | relro | now | noexecstack | --version-script*) ;;
+                    *) files="$files $word" ;;
+                esac
+            done ;;
+        -L) dirs="$dirs $2"; shift ;;
+        -L*) dirs="$dirs ${1#-L}" ;;
+        # In libc.a (and C++'s in libc++.a).
+        -lm | -lc | -lpthread | -ldl | -lrt | -lstdc++ | -lc++) ;;
+        -l*)
+            found=
+            for dir in $dirs; do
+                if [ -f "$dir/lib${1#-l}.a" ]; then found=$dir/lib${1#-l}.a; break; fi
+            done
+            [ -n "$found" ] || { echo "taaj-cc: no library for $1 (looked in$dirs)" >&2; exit 1; }
+            files="$files $found" ;;
+        -shared) shared=yes ;;
+        -pthread) ;;
+        # Compiler options; also clang's when a source is compiled here.
+        -g* | -O* | -std=* | -D* | -U* | -I* | -W* | -f* | -m* | --target=* | -isystem | -nostdlibinc | -nostdinc++ | -Xclang | -include)
+            case $1 in
+                -isystem | -Xclang | -include) compile_flags="$compile_flags $1 $2"; shift ;;
+                *) compile_flags="$compile_flags $1" ;;
+            esac ;;
+        *) echo "taaj-cc: a link argument it does not know: $1" >&2; exit 1 ;;
+    esac
+    shift
+done
+[ -n "$output" ] || { echo "taaj-cc: a link with no -o" >&2; exit 1; }
+# TheTaaJ has no shared libraries for Mesa: refused, not made into
+# something else (ports/mesa's patches build Mesa's libraries static).
+[ -z "$shared" ] || { echo "taaj-cc: -shared: TheTaaJ's Mesa is static (ports/mesa/README)" >&2; exit 1; }
+if [ -n "$sources" ]; then
+    work=$(mktemp -d)
+    n=0
+    for source in $sources; do
+        n=$((n + 1))
+        $compiler $compile_flags -c "$source" -o "$work/$n.o"
+        files="$files $work/$n.o"
+    done
+fi
+if [ "$mode" = c++ ]; then
+    exec ld.lld $TAAJ_CXX_LDFLAGS $files "$TAAJ_LIBCXX_A" "$TAAJ_LIBC_A" -o "$output"
+else
+    exec ld.lld $TAAJ_LDFLAGS $files "$TAAJ_LIBC_A" -o "$output"
+fi

@@ -1045,6 +1045,27 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn bgr_subpixels_draw_rgbs_red_as_blue() {
+        // m8-small-1: each pixel's red and blue swapped, drawn the same
+        // place - through `subpixel::Subpixel`, as the display's event
+        // sets it.
+        use crate::subpixel::Subpixel;
+        let draw = |way: Subpixel| -> Vec<u32> {
+            let mut glyphs = Glyphs::new(2).unwrap();
+            glyphs.set_render(way.render(glyphs.render()));
+            let mut pixels = vec![0u32; 12 * 20];
+            let mut surface = Surface::new(&mut pixels, 12, 20, 12).unwrap();
+            glyphs.draw_cluster(&mut surface, &Format::XRGB8888, &['é'], 0, 0, 12, 20, 0xFFFFFF);
+            pixels
+        };
+        let (rgb, bgr) = (draw(Subpixel::Rgb), draw(Subpixel::Bgr));
+        let swapped = |p: u32| (p & 0x00FF00) | ((p >> 16) & 0xFF) | ((p & 0xFF) << 16);
+        assert_eq!(rgb.iter().map(|&p| swapped(p)).collect::<Vec<_>>(), bgr);
+        assert_ne!(rgb, bgr, "an edge is coloured by its side");
+        assert!(draw(Subpixel::Grey).iter().all(|p| (p >> 16) & 0xFF == p & 0xFF), "grey: red and blue alike");
+    }
+
+    #[test]
     fn a_glyph_is_cut_to_the_columns_asked_for() {
         // Three columns by two rows, each column its own coverage.
         for (subpixel, across) in [(false, 1), (true, 3)] {

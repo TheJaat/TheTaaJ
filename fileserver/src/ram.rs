@@ -276,9 +276,11 @@ impl Store for RamStore {
         Ok(self.attributes.get(&key(path)).cloned().unwrap_or_default())
     }
 
+    // A directory's too, as TaajFS keeps them (version 23): /tmp must not
+    // lose what a copy through it carries. The root's under the key "".
     fn set_attribute(&mut self, path: &str, attribute: Attribute) -> Result<(), Status> {
-        use taajfs::format::{valid_attribute_name, valid_attribute_value, ATTRIBUTES_ROOM};
-        self.file(path)?;
+        use taajfs::format::{attributes_fit, valid_attribute_name, valid_attribute_value};
+        self.stat(path)?;
         if !valid_attribute_name(&attribute.name) {
             return Err(Status::BadName);
         }
@@ -290,7 +292,9 @@ impl Store for RamStore {
             Ok(at) => list[at] = attribute,
             Err(at) => list.insert(at, attribute),
         }
-        if list.iter().map(Attribute::room).sum::<usize>() > ATTRIBUTES_ROOM {
+        // As much as TaajFS keeps (version 24): what a copy from /tmp to
+        // a disk carries, or refuses there, the same.
+        if !attributes_fit(&list) {
             return Err(Status::TooBig);
         }
         self.attributes.insert(key(path), list);
@@ -298,7 +302,7 @@ impl Store for RamStore {
     }
 
     fn remove_attribute(&mut self, path: &str, name: &str) -> Result<(), Status> {
-        self.file(path)?;
+        self.stat(path)?;
         let list = self.attributes.get_mut(&key(path)).ok_or(Status::NoAttribute)?;
         let at = list.iter().position(|a| a.name == name).ok_or(Status::NoAttribute)?;
         list.remove(at);

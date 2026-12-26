@@ -51,6 +51,17 @@ rm -f "$LOG"
 sh "$HERE/on-aarch64.sh" "$S" "$WORK/shim" a-test.sh IMAGE "$WORK/d.img" "$LOG" "x !mouse_move,1,1" 2> "$WORK/err" && [ -f "$LOG" ] && fail "a PC monitor step was not refused"
 grep -q "PC monitor command" "$WORK/err" || fail "the refusal did not say why"
 
+# k168-5: a bare "-machine q35" is the virt machine here, and dropped;
+# a q35 with options, or the PC's firmware, is refused.
+rm -f "$LOG"
+sh "$HERE/on-aarch64.sh" "$S" "$WORK/shim" a-test.sh IMAGE "$WORK/d.img" "$LOG" "x" "-machine q35 -device virtio-rng-pci" || fail "a test asking for a q35 did not run"
+grep -q "^qemu_args=.*drive=d0 -device virtio-rng-pci$" "$LOG" || fail "-machine q35 was not dropped: $(grep qemu_args "$LOG")"
+for pc in "-machine q35,smm=off" "-M q35 -bios OVMF.fd"; do
+    rm -f "$LOG"
+    sh "$HERE/on-aarch64.sh" "$S" "$WORK/shim" a-test.sh IMAGE "$WORK/d.img" "$LOG" "x" "$pc" 2> "$WORK/err" && [ -f "$LOG" ] && fail "\"$pc\" was not refused"
+    grep -q "the PC's machine or firmware" "$WORK/err" || fail "the refusal of \"$pc\" did not say why"
+done
+
 sh "$HERE/on-aarch64.sh" "$S" "$WORK/shim" no-such-test.sh IMAGE 2> /dev/null && fail "a missing test was not refused"
 rm -rf "$WORK/scripts" "$WORK/shim" "$WORK/err" "$LOG" "$LOG.helper"
-echo "on-aarch64: the test run from links, AArch64's boot given the image, disk, CPUs and keys; a PC monitor step and a missing test refused"
+echo "on-aarch64: the test run from links, AArch64's boot given the image, disk, CPUs and keys; a bare q35 dropped; a PC monitor step, a q35 with options, the PC's firmware and a missing test refused"

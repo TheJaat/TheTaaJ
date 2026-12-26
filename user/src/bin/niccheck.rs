@@ -32,7 +32,9 @@
 //! `niccheck stall` is the first half of that, and needs nobody on the
 //! wire: the driver is made to hang, and this program waits until
 //! another answers. For testing what everything *else* does when the
-//! driver is replaced under it.
+//! driver is replaced under it. `niccheck stall NAME` does it to another
+//! card's service - `nic.wlan`, wlan's (k218-wifi-2: init's watchdog
+//! watching wlan).
 //!
 //! Exit code 0 if everything held, 77 if nobody answered, else the
 //! line of the failed check.
@@ -195,12 +197,20 @@ fn restart(card: &mut Nic) -> i64 {
 }
 
 fn main() -> i64 {
-    let Some(requests) = taaj::services().and_then(|services| services.lookup("nic").ok()) else {
-        println!("[niccheck] no network card to test (no service called \"nic\" for this program)");
+    let arguments = taaj::arguments();
+    // Another card's service, for `stall NAME` alone (a `nic.` name).
+    let name = match &arguments[..] {
+        [stall, name] if stall == "stall" && name.starts_with("nic.") => name.as_str(),
+        _ => "nic",
+    };
+    let Some(requests) = taaj::services().and_then(|services| services.lookup(name).ok()) else {
+        println!("[niccheck] no network card to test (no service called \"{name}\" for this program)");
         return 1;
     };
     let mut card = Nic::new(requests);
-    let arguments = taaj::arguments();
+    if name != "nic" {
+        return stall(&card);
+    }
     match arguments.first().map(|argument| &argument[..]) {
         None => {}
         Some("restart") if arguments.len() == 1 => return restart(&mut card),

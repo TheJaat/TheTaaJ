@@ -1,0 +1,11 @@
+# glspin (K230, mesa-3): Mesa's OpenGL in a window (ports/mesa) - a
+# window, and (K229, k229-virgl-1) a 3D context of its own on the
+# host's GPU when the machine's GPU offers one (Mesa's virgl; softpipe
+# without). And files for --headless's pictures: the disk only read
+# (the file service's root, which /tmp is mounted under), /tmp written -
+# virgl64-test writes softpipe's frame there and --compare reads it
+# back, the GPU's picture against softpipe's.
+uses windows
+uses gpu3d
+uses files from files.look
+uses tmp

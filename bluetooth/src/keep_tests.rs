@@ -159,7 +159,7 @@ fn le_bond(n: u8) -> Stored {
 }
 
 fn classic_bond(n: u8) -> classic::Bond {
-    classic::Bond { peer: crate::Address([n, 9, 9, 9, 9, 9]), key: Secret([0xD0 | n; 16]), authenticated: n % 2 == 0 }
+    classic::Bond { peer: crate::Address([n, 9, 9, 9, 9, 9]), key: Secret([0xD0 | n; 16]), authenticated: n % 2 == 0, class: 0x00_2540 }
 }
 
 type Le = [Option<Stored>; le::BONDS];
@@ -197,6 +197,44 @@ fn disk_with(le: &[Stored], classic: &[classic::Bond], key: u8) -> Disk {
 
 fn contains(haystack: &[u8], needle: &[u8]) -> bool {
     haystack.windows(needle.len()).any(|w| w == needle)
+}
+
+#[test]
+fn a_version_2_file_is_read_and_written_again_as_version_3() {
+    // A file of every btd's before k219-reconnect-1: bond format 2, its
+    // classic entries 24 bytes, no class of device.
+    let (a, c) = (le_bond(1), classic_bond(2));
+    let mut v3 = [0u8; ENCODED_MAX];
+    let n = bonds::encode(&[a], &[], &mut v3).unwrap();
+    let mut old = std::vec![b'T', b'B', b'B', 2, 1, 1, 0, 0];
+    old.extend_from_slice(&v3[bonds::HEADER..n]);
+    old.extend_from_slice(&c.peer.0);
+    old.extend_from_slice(&[u8::from(c.authenticated), 0]);
+    old.extend_from_slice(&c.key.0);
+    let mut ring = Ring::new(7);
+    let mut sealed = [0u8; SEALED_MAX];
+    let Sealed::Done(length) = ring.seal(&old, &mut sealed) else { panic!("sealed") };
+    let mut disk = Disk::default();
+    disk.files.insert(FILE.to_string(), sealed[..length].to_vec());
+    let mut keeper = Keeper::new();
+    let mut notes = Vec::new();
+    let (got, le, classic) = load(&mut keeper, &mut disk, &mut ring, &mut notes);
+    // Read: the class not known (0), the rest as it was.
+    let unknown = classic::Bond { class: 0, ..c };
+    assert_eq!((got, le, classic), (Load::Loaded, std::vec![a], std::vec![unknown]));
+    assert_eq!(notes, [Note::Loaded { le: 1, classic: 1 }]);
+    // The same bonds kept: written again, as version 3.
+    store(&mut keeper, &mut disk, &mut ring, &[a], &[unknown], &mut notes);
+    assert_eq!(disk.writes, 1, "a version 2 file is written again as version 3");
+    assert_eq!(ring.last_plain[..4], bonds::MAGIC);
+    assert_eq!(disk.files[FILE].len(), bonds::HEADER + bonds::ENTRY + bonds::CLASSIC_ENTRY + SEAL_EXTRA);
+    // Its class learnt (the headset's page): written with it, read back.
+    let learnt = classic::Bond { class: 0x24_0404, ..c };
+    store(&mut keeper, &mut disk, &mut ring, &[a], &[learnt], &mut notes);
+    assert_eq!(disk.writes, 2);
+    let mut again = Keeper::new();
+    let (got, _, classic) = load(&mut again, &mut disk, &mut ring, &mut Vec::new());
+    assert_eq!((got, classic), (Load::Loaded, std::vec![learnt]));
 }
 
 #[test]
@@ -370,8 +408,8 @@ fn a_bad_file_is_said_set_aside_and_never_written_over() {
     assert_set_aside(disk_sealing(&damaged), &mut Ring::new(7), Bad::Damaged);
     assert_set_aside(disk_sealing(b""), &mut Ring::new(7), Bad::Damaged);
     let mut newer = plain[..n].to_vec();
-    newer[3] = 3;
-    assert_set_aside(disk_sealing(&newer), &mut Ring::new(7), Bad::Version(3));
+    newer[3] = 4;
+    assert_set_aside(disk_sealing(&newer), &mut Ring::new(7), Bad::Version(4));
     let mut older = plain[..n].to_vec();
     older[3] = 1;
     assert_set_aside(disk_sealing(&older), &mut Ring::new(7), Bad::Version(1));

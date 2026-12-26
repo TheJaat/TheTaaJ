@@ -21,6 +21,8 @@
 #define POWER_OP_HOLD 10
 #define POWER_OP_READY 11
 #define POWER_OP_I2C_HID 14
+#define POWER_OP_THERMAL 15
+#define POWER_OP_SAVINGS 16
 
 /* The client's version of the protocol; the service answers with its own (a reply of a byte, 0, and its version as a u16), or closes the answer if it serves none older. Handles: answer. Its length, or 0 if it does not fit. */
 static inline size_t power_version_encode(unsigned char *out, size_t room, uint16_t version)
@@ -269,6 +271,42 @@ static inline size_t power_i2c_devices_encode(unsigned char *out, size_t room, c
 {
     size_t at = 0;
     if (!taaj_put_bytes(out, room, &at, devices, devices_length))
+        return 0;
+    return at;
+}
+
+/* From a program on "power.watch" (sysinfo-thermal-1, K243), passed on by init as I2cHid is: what the firmware's ACPI thermal zones say, for `sysinfo`. power runs each zone's _TMP, _CRT, _HOT and _PSV when asked - not polled for this. Answered on `answer` with ThermalZones, and the channel closed. Handles: answer. Its length, or 0 if it does not fit. */
+static inline size_t power_thermal_encode(unsigned char *out, size_t room)
+{
+    size_t at = 0;
+    if (!taaj_put_u8(out, room, &at, 15))
+        return 0;
+    return at;
+}
+
+/* Thermal's answer: devices::acpi_thermal::encode_zones's bytes - a count (at most acpi_thermal::ZONES_TOLD_MAX), then each zone's path (a length byte, then its bytes) and four u32s, little-endian: its temperature (_TMP), critical (_CRT), hot (_HOT) and passive (_PSV) trips, in tenths of a kelvin as ACPI gives them, 0xFFFFFFFF where the firmware gives none or it could not be read. A count of 0 where there are none, or no ACPI. Handles: none. Its length, or 0 if it does not fit. */
+static inline size_t power_thermal_zones_encode(unsigned char *out, size_t room, const void *zones, size_t zones_length)
+{
+    size_t at = 0;
+    if (!taaj_put_bytes(out, room, &at, zones, zones_length))
+        return 0;
+    return at;
+}
+
+/* From a program on "power.watch" (m7-power-1, K247), passed on by init as Thermal is: what each power item saves, for `energy`. power works it out when asked, from the kernel's idle-state counters and the firmware's _CST and _TSS powers (devices::savings). Answered on `answer` with SavingsLines, and the channel closed. Handles: answer. Its length, or 0 if it does not fit. */
+static inline size_t power_savings_encode(unsigned char *out, size_t room)
+{
+    size_t at = 0;
+    if (!taaj_put_u8(out, room, &at, 16))
+        return 0;
+    return at;
+}
+
+/* Savings's answer: lines of text, each ended by a newline - an item each (the idle states, throttling, the speed cap, what is drawn), with a number only where a measured time and a firmware power stand behind it; empty where power has no firmware (no ACPI). Handles: none. Its length, or 0 if it does not fit. */
+static inline size_t power_savings_lines_encode(unsigned char *out, size_t room, const void *lines, size_t lines_length)
+{
+    size_t at = 0;
+    if (!taaj_put_bytes(out, room, &at, lines, lines_length))
         return 0;
     return at;
 }

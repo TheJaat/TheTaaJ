@@ -14,7 +14,9 @@
 //! and, repairing, what was done ("fsck: repaired: ..."), then the check
 //! again. A system disk's user slot block (K109) is checked first, its
 //! lines after the superblocks' ("fsck: user slots: ..."), its problems
-//! counted with the rest; fsck does not repair it. The exit status: 0 clean; 1 problems found (repaired, if asked
+//! counted with the rest; with `--repair` on a disk opened by a user's
+//! password, it is written again at both its places (two commits of the
+//! superblock), then checked again. The exit status: 0 clean; 1 problems found (repaired, if asked
 //! and the check after is clean - the lines say); 2 the volume could not
 //! be checked, or a repair or upgrade asked for could not be done.
 
@@ -135,7 +137,8 @@ pub fn print_with<W: Write>(report: &Report, slots: Option<&SlotsReport>, out: &
 /// A system disk not opened (no `--user`): its user slot block checked
 /// with no key, the volume not - its blocks are sealed. Returns the exit
 /// status: 0 or 1 by the slot block, 2 if a repair or an upgrade was
-/// asked for (neither can be done without the key).
+/// asked for (neither can be done without the key: a copy of the slot
+/// block carries a MAC under it, and so does each superblock).
 pub fn slots_only<W: Write>(slots: &SlotsReport, repair_or_upgrade: bool, out: &mut W) -> io::Result<u8> {
     print_slots(slots, out)?;
     writeln!(out, "fsck: the volume is not checked: it is encrypted, and opened by a user's password (--user NAME --password-file FILE)")?;
@@ -144,7 +147,37 @@ pub fn slots_only<W: Write>(slots: &SlotsReport, repair_or_upgrade: bool, out: &
     } else {
         writeln!(out, "fsck: {} in the slot block", plural(slots.problems.len() as u64, "problem", "problems"))?;
     }
+    if repair_or_upgrade {
+        writeln!(out, "fsck: not repaired or upgraded: that needs the volume opened (--user NAME --password-file FILE)")?;
+    }
     Ok(if repair_or_upgrade { 2 } else { u8::from(!slots.is_clean()) })
+}
+
+/// The user slot block written again at both its places (K109's repair,
+/// `Volume::rewrite_user_slots`) on a sound volume opened by a user's
+/// password, then checked again. The device back, and the check after -
+/// or why it was not written. An error only if the device is lost: a
+/// volume that checked clean always mounts.
+fn mend_slots<D: BlockDevice, W: Write>(mut device: D, out: &mut W) -> io::Result<(D, Result<SlotsReport, String>)> {
+    // Asked before the mount, which takes the device: one opened without
+    // the key (or with no slot block) says no, and keeps it.
+    if !device.rewrite_own_slots() {
+        return Ok((device, Err(String::from("the volume is not opened by a user's password (--user NAME --password-file FILE): the copies and the superblocks carry MACs under its key"))));
+    }
+    let mut volume = match Volume::mount(device) {
+        Ok(volume) => volume,
+        Err(error) => {
+            writeln!(out, "fsck: not repaired: the user slot block: the volume does not mount: {error}")?;
+            return Err(io::Error::other("the device was lost with the mount"));
+        }
+    };
+    let written = volume.rewrite_user_slots();
+    let mut device = volume.into_device();
+    let result = match written {
+        Ok(_) => device.check_own_slots().ok_or_else(|| String::from("the slot block could not be checked again")),
+        Err(error) => Err(format!("{error}")),
+    };
+    Ok((device, result))
 }
 
 /// Checks the volume on `device`; with `mend`, repairs it; with
@@ -157,8 +190,10 @@ pub fn fsck<D: BlockDevice, W: Write>(device: D, mend: bool, upgrade: bool, out:
 /// `fsck` with what was found of the volume's user slot block (K109,
 /// `taajfs::seal::check_user_slots`, run before the volume is opened -
 /// or not at all, for a volume that cannot be). Its problems make the
-/// exit status 1; asked to repair, 2: they are not repaired here, and
-/// a volume with them is not upgraded.
+/// exit status 1. Asked to repair, the slot block is written again
+/// (`mend_slots`) once the volume is sound - on a device opened by a
+/// user's password; else 2, its problems kept. A volume whose slot block
+/// still has problems is not upgraded.
 pub fn fsck_with<D: BlockDevice, W: Write>(mut device: D, slots: Option<SlotsReport>, mend: bool, upgrade: bool, out: &mut W) -> io::Result<(D, u8)> {
     let slots_clean = slots.as_ref().is_none_or(SlotsReport::is_clean);
     let report = match check(&mut device) {
@@ -173,11 +208,8 @@ pub fn fsck_with<D: BlockDevice, W: Write>(mut device: D, slots: Option<SlotsRep
     };
     print_with(&report, slots.as_ref(), out)?;
     let mut status = if report.is_clean() && slots_clean { 0 } else { 1 };
-    let mut sound = report.is_clean() && slots_clean;
-    if mend && !slots_clean {
-        writeln!(out, "fsck: not repaired: the user slot block (fsck does not write it; its problems stay)")?;
-        status = 2;
-    }
+    let mut volume_clean = report.is_clean();
+    let mut slots_sound = slots_clean;
     if mend && !report.is_clean() {
         match repair(device) {
             Ok((back, done, after)) => {
@@ -187,7 +219,7 @@ pub fn fsck_with<D: BlockDevice, W: Write>(mut device: D, slots: Option<SlotsRep
                 }
                 writeln!(out, "fsck: checked again:")?;
                 print(&after, out)?;
-                sound = after.is_clean() && slots_clean;
+                volume_clean = after.is_clean();
                 if !after.is_clean() {
                     status = 2;
                 }
@@ -199,8 +231,39 @@ pub fn fsck_with<D: BlockDevice, W: Write>(mut device: D, slots: Option<SlotsRep
             }
         }
     }
+    // The slot block after the volume: a volume repaired to clean mounts,
+    // and its commits are what write the slot block. One the repair left
+    // with problems is not mounted for it.
+    if mend && !slots_clean {
+        if !volume_clean {
+            writeln!(out, "fsck: not repaired: the user slot block (the volume still has problems)")?;
+            status = 2;
+        } else {
+            let (back, mended) = mend_slots(device, out)?;
+            device = back;
+            match mended {
+                Ok(after) => {
+                    let generation = after.bindings[after.newest].map_or(0, |binding| binding.generation);
+                    writeln!(out, "fsck: repaired: the user slot block written again at both its places (generation {generation} the newest)")?;
+                    writeln!(out, "fsck: user slots checked again:")?;
+                    print_slots(&after, out)?;
+                    if after.is_clean() {
+                        writeln!(out, "fsck: the slot block clean")?;
+                        slots_sound = true;
+                    } else {
+                        writeln!(out, "fsck: {} in the slot block", plural(after.problems.len() as u64, "problem", "problems"))?;
+                        status = 2;
+                    }
+                }
+                Err(why) => {
+                    writeln!(out, "fsck: not repaired: the user slot block: {why}")?;
+                    status = 2;
+                }
+            }
+        }
+    }
     if upgrade {
-        if !sound {
+        if !(volume_clean && slots_sound) {
             writeln!(out, "fsck: not upgraded: the volume has problems (--repair first)")?;
             return Ok((device, 2));
         }
@@ -363,9 +426,61 @@ mod tests {
         assert_eq!(status, 1, "{text}");
         assert!(text.contains(&format!("fsck: user slots: problem - superblock {}: the copy at {} is not the one it names", ['A', 'B'][1 - newest], older.place())), "{text}");
         assert!(text.ends_with("fsck: 1 problem\n"), "{text}");
-        let (status, text) = run_with(unlocked(damaged), true);
+        // Not opened: no repair (the copies' and superblocks' MACs need
+        // the key), 2, and nothing written.
+        let mut raw = MemDevice { blocks: damaged.blocks.clone(), writes_left: None };
+        let slots = taajfs::seal::check_user_slots(&mut raw, &mut crate::sealed::HostCrypto).unwrap();
+        let mut out = Vec::new();
+        assert_eq!(slots_only(&slots, true, &mut out).unwrap(), 2);
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains("fsck: not repaired or upgraded: that needs the volume opened"), "{text}");
+        let (back, status) = fsck_with(raw, Some(slots), true, false, &mut Vec::new()).unwrap();
+        assert_eq!(status, 2, "a volume not opened is not repaired");
+        assert_eq!(back.blocks, damaged.blocks, "nothing written");
+        // Opened: written again at both places, checked again clean - 1,
+        // problems found and repaired - and clean from then on, with no key
+        // and with it.
+        let mut sealed = unlocked(MemDevice { blocks: damaged.blocks.clone(), writes_left: None });
+        let slots = sealed.check_user_slots();
+        let mut out = Vec::new();
+        let (repaired, status) = fsck_with(sealed, slots, true, false, &mut out).unwrap();
+        let text = String::from_utf8(out).unwrap();
+        assert_eq!(status, 1, "{text}");
+        assert!(text.contains("fsck: repaired: the user slot block written again at both its places"), "{text}");
+        assert!(text.contains("fsck: user slots checked again:"), "{text}");
+        assert!(text.ends_with("fsck: the slot block clean\n"), "{text}");
+        let repaired = repaired.into_inner();
+        assert_ne!(repaired.blocks, damaged.blocks);
+        let (status, text) = run_with(unlocked(MemDevice { blocks: repaired.blocks.clone(), writes_left: None }), false);
+        assert_eq!(status, 0, "{text}");
+        let mut raw = MemDevice { blocks: repaired.blocks.clone(), writes_left: None };
+        assert!(taajfs::seal::check_user_slots(&mut raw, &mut crate::sealed::HostCrypto).unwrap().is_clean());
+        // Ann opens it too, and the file is whole.
+        let ann = taajfs::seal::Sealed::open_user(raw, crate::sealed::HostCrypto, "ann", crate::sealed::NEW_COSTS, |_, _| [4; 32]).unwrap_or_else(|_| panic!("ann's key opens it"));
+        let mut v = Volume::mount(ann).unwrap();
+        let note = v.lookup("note").unwrap();
+        assert_eq!(v.read_all(&note).unwrap(), b"kept");
+        // An upgrade asked for without a repair: refused, the slot block
+        // having problems.
+        let mut sealed = unlocked(MemDevice { blocks: damaged.blocks.clone(), writes_left: None });
+        let slots = sealed.check_user_slots();
+        let mut out = Vec::new();
+        let (_, status) = fsck_with(sealed, slots, false, true, &mut out).unwrap();
+        let text = String::from_utf8(out).unwrap();
         assert_eq!(status, 2, "{text}");
-        assert!(text.contains("fsck: not repaired: the user slot block"), "{text}");
+        assert!(text.contains("fsck: not upgraded: the volume has problems"), "{text}");
+        // A repair with an upgrade: the slot block first, then the upgrade
+        // of a volume now sound.
+        let sealed = unlocked(MemDevice { blocks: damaged.blocks.clone(), writes_left: None });
+        let (status, text) = {
+            let mut sealed = sealed;
+            let slots = sealed.check_user_slots();
+            let mut out = Vec::new();
+            let (_, status) = fsck_with(sealed, slots, true, true, &mut out).unwrap();
+            (status, String::from_utf8(out).unwrap())
+        };
+        assert_eq!(status, 1, "{text}");
+        assert!(text.contains("fsck: upgraded:"), "{text}");
     }
 
     #[test]

@@ -1,9 +1,9 @@
 //! What files are, and directories: stat, fstat, lstat; mkdir, rmdir,
 //! access; opendir, readdir, closedir, rewinddir; utimensat, futimens,
 //! utime, utimes, which mark a file changed. And the calls about
-//! permissions, which TheTaaJ's files do not have (chmod, fchmod,
-//! umask): sys/stat.h says what each field of `struct stat` can and
-//! cannot say here.
+//! permissions (chmod, fchmod, umask), which TheTaaJ's files keep
+//! (J76) and nothing enforces yet: sys/stat.h says what each field of
+//! `struct stat` can and cannot say here.
 
 use alloc::boxed::Box;
 use alloc::format;
@@ -15,6 +15,7 @@ use core::ptr;
 use taaj::files::{Kind, Metadata};
 
 use crate::at::AT_FDCWD;
+use crate::system::TimeT;
 use crate::descriptors::{fail, reason, text, with, Open};
 use crate::errno::*;
 
@@ -24,12 +25,14 @@ const S_IFDIR: c_uint = 0o040000;
 const S_IFCHR: c_uint = 0o020000;
 const S_IFIFO: c_uint = 0o010000;
 const S_IFLNK: c_uint = 0o120000;
+const S_IFSOCK: c_uint = 0o140000;
 
-/// sys/stat.h's `struct timespec` fields: seconds and nanoseconds.
+/// sys/stat.h's `struct timespec` fields: seconds (a time_t, 64 bits
+/// on every machine) and nanoseconds (a long).
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
 pub struct Time {
-    seconds: c_long,
+    seconds: TimeT,
     nanoseconds: c_long,
 }
 
@@ -51,6 +54,34 @@ pub struct Stat {
     st_mtim: Time,
     st_ctim: Time,
 }
+
+// The layout sys/stat.h gives (clang's for each target, k175-6b): dev,
+// ino, nlink (8 each), mode, uid, gid (4 each), rdev, size, blksize,
+// blocks (8 each), three timespecs. On the 64-bit machines a hole of 4
+// after gid puts rdev at 40 and a timespec is 16; on i686 (ILP32) a
+// 64-bit field is 4-aligned in a structure, so there is no hole, and a
+// timespec is 12 (a 64-bit time_t and a 32-bit long). ARMv7's EABI
+// (k175-armv7-2) and RV32 (k175-rv32-2), ILP32 too, align a 64-bit
+// field to 8 as the 64-bit machines do: their offsets, and a timespec
+// of 16 (clang's for armv7a and riscv32, read from offsetof).
+#[cfg(not(target_arch = "x86"))]
+const _: () = assert!(
+    core::mem::offset_of!(Stat, st_mode) == 24
+        && core::mem::offset_of!(Stat, st_rdev) == 40
+        && core::mem::offset_of!(Stat, st_size) == 48
+        && core::mem::offset_of!(Stat, st_atim) == 72
+        && core::mem::offset_of!(Stat, st_mtim) == 88
+        && core::mem::size_of::<Stat>() == 120
+);
+#[cfg(target_arch = "x86")]
+const _: () = assert!(
+    core::mem::offset_of!(Stat, st_mode) == 24
+        && core::mem::offset_of!(Stat, st_rdev) == 36
+        && core::mem::offset_of!(Stat, st_size) == 44
+        && core::mem::offset_of!(Stat, st_atim) == 68
+        && core::mem::offset_of!(Stat, st_mtim) == 80
+        && core::mem::size_of::<Stat>() == 104
+);
 
 /// A number for the file at `path` (from the root, every symbolic link
 /// on the way followed): FNV-1a of the path, 63 bits of it. For a file
@@ -115,10 +146,10 @@ pub fn device(mount: Option<&str>) -> u64 {
 /// change an older time.
 fn time_of(stamp: u64, time: u64) -> Time {
     if time != 0 {
-        let seconds = c_long::try_from(time / 1_000_000_000).unwrap_or(c_long::MAX);
+        let seconds = TimeT::try_from(time / 1_000_000_000).unwrap_or(TimeT::MAX);
         return Time { seconds, nanoseconds: (time % 1_000_000_000) as c_long };
     }
-    Time { seconds: c_long::try_from(stamp.max(1)).unwrap_or(c_long::MAX), nanoseconds: 0 }
+    Time { seconds: TimeT::try_from(stamp.max(1)).unwrap_or(TimeT::MAX), nanoseconds: 0 }
 }
 
 /// What STAT said of the file found at `path` (J76: its owner, mode and
@@ -253,7 +284,12 @@ pub unsafe extern "C" fn fstat(fd: c_int, out: *mut Stat) -> c_int {
         Some(Open::PipeRead(_) | Open::PipeWrite(_)) => {
             Ok(Ok(Stat { st_dev: 1, st_ino: 1 + fd as u64, st_nlink: 1, st_mode: S_IFIFO | 0o600, st_blksize: 4096, ..Stat::default() }))
         }
-        Some(Open::Input | Open::Output | Open::Error | Open::Terminal | Open::Socket(_) | Open::Shm(_)) => Ok(Ok(Stat {
+        // A socket is one (k264-4: it said a character device, and
+        // S_ISSOCK was false for every socket, a socketpair's too).
+        Some(Open::Socket(_)) => {
+            Ok(Ok(Stat { st_dev: 1, st_ino: 1 + fd as u64, st_nlink: 1, st_mode: S_IFSOCK | 0o777, st_blksize: 4096, ..Stat::default() }))
+        }
+        Some(Open::Input | Open::Output | Open::Error | Open::Terminal | Open::Shm(_)) => Ok(Ok(Stat {
             st_dev: 1,
             st_ino: 1 + fd as u64,
             st_nlink: 1,
@@ -284,7 +320,8 @@ pub unsafe extern "C" fn fstat(fd: c_int, out: *mut Stat) -> c_int {
     }
 }
 
-/// `mkdir(path, mode)`: a new, empty directory. The mode is not kept.
+/// `mkdir(path, mode)`: a new, empty directory, with `mode` less the
+/// umask (`mkdirat`).
 ///
 /// # Safety
 /// `path` must be null or a string ending in a zero byte.
@@ -306,12 +343,13 @@ pub unsafe extern "C" fn mkdirat(dirfd: c_int, path: *const c_char, mode: c_uint
         Ok(name) => name,
         Err(code) => return fail(code),
     };
-    // With its mode, less umask's 022, where modes are kept (J76) - and
-    // not a second commit for the default.
+    // With its mode, less the umask (J122; a constant 022 before), where
+    // modes are kept (J76) - and not a second commit for the service's
+    // own 0755. The mask is read in `with`: a parent's is taken there,
+    // at the first use of the descriptors' state (descriptors.rs).
     let made = with(|state| crate::at::place(state, dirfd, name)).and_then(|place| {
         place.files.make_directory(&place.name).map_err(reason)?;
-        let mode = mode & 0o7777 & !0o022;
-        if mode != 0o755 {
+        if let Some(mode) = crate::mask::directory(mode, crate::mask::get()) {
             place.files.set_mode(&place.name, mode).map_err(reason)?;
         }
         Ok(())
@@ -448,11 +486,23 @@ pub extern "C" fn fchmod(fd: c_int, mode: c_uint) -> c_int {
     change_fd(fd, |file| file.set_mode(mode & 0o7777))
 }
 
-/// `umask(mask)`: the permissions new files do not get. There are none
-/// to take away; 022 is what a Unix program expects to hear.
+/// `umask(mask)`: the permissions new files and directories do not get
+/// (J122): open's and mkdir's modes lose these bits, and the programs
+/// this one starts begin with the same mask (spawn.rs hands it down).
+/// Its permission bits are kept; the mask before is returned. (Until
+/// J122's rest it was always 022, and a mask set was forgotten.)
 #[no_mangle]
-pub extern "C" fn umask(_mask: c_uint) -> c_uint {
-    0o022
+pub extern "C" fn umask(mask: c_uint) -> c_uint {
+    mask_now();
+    crate::mask::set(mask)
+}
+
+/// The umask now: the descriptors' state made first, where a parent's
+/// mask is taken (descriptors.rs) - it must not come after, and undo, a
+/// mask set here. Not for use inside `with`.
+pub(crate) fn mask_now() -> u32 {
+    with(|_| ());
+    crate::mask::get()
 }
 
 // ---- directories ----
@@ -803,10 +853,11 @@ pub unsafe extern "C" fn utime(path: *const c_char, times: *const core::ffi::c_v
             Err(code) => fail(code),
         };
     }
-    // struct utimbuf: the time read, the time changed, whole seconds.
+    // struct utimbuf: the time read, the time changed, whole seconds,
+    // each a time_t.
     // SAFETY: the caller's promise.
-    let (read, changed) = unsafe { (*times.cast::<c_long>(), *times.cast::<c_long>().add(1)) };
-    let seconds = |s: c_long| Time { seconds: s, nanoseconds: 0 };
+    let (read, changed) = unsafe { (*times.cast::<TimeT>(), *times.cast::<TimeT>().add(1)) };
+    let seconds = |s: TimeT| Time { seconds: s, nanoseconds: 0 };
     let both = [seconds(read), seconds(changed)];
     // SAFETY: `both` is two times.
     unsafe { utimensat(AT_FDCWD, path, both.as_ptr(), 0) }
@@ -824,12 +875,12 @@ pub unsafe extern "C" fn utimes(path: *const c_char, times: *const core::ffi::c_
         // SAFETY: the caller's promise, passed on.
         return unsafe { utime(path, times) };
     }
-    let words = times.cast::<c_long>();
+    let pair = times.cast::<crate::system::Timeval>();
     // SAFETY: the caller's promise: two (seconds, microseconds) pairs.
     let both = unsafe {
         [
-            Time { seconds: *words, nanoseconds: *words.add(1) * 1000 },
-            Time { seconds: *words.add(2), nanoseconds: *words.add(3) * 1000 },
+            Time { seconds: (*pair).tv_sec, nanoseconds: (*pair).tv_usec * 1000 },
+            Time { seconds: (*pair.add(1)).tv_sec, nanoseconds: (*pair.add(1)).tv_usec * 1000 },
         ]
     };
     // SAFETY: `both` is two times.

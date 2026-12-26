@@ -2047,11 +2047,17 @@ The rules a C program sees (entry 118): `rename` between two mounts fails with `
 
 Every program's own start builds its namespace this way:
 
-`user/src/lib.rs:1665-1668`
+`user/src/lib.rs:2154-2161`
 
 ```rust
-pub const MOUNTS: [(&str, &str, &str); 5] =
-    [("/tmp", "tmp", "tmp.look"), ("/mnt", "mnt", "mnt.look"), ("/dev", "dev", "dev"), ("/system", "packages", "packages"), ("/proc", "proc", "proc")];
+pub const MOUNTS: [(&str, &str, &str); 6] = [
+    ("/tmp", "tmp", "tmp.look"),
+    ("/mnt", "mnt", "mnt.look"),
+    ("/efi", "efi", "efi.look"),
+    ("/dev", "dev", "dev"),
+    ("/system", "packages", "packages"),
+    ("/proc", "proc", "proc"),
+];
 ```
 
 Each place, then the service mounted there for a program that may change files, then the one for a program that only reads. `taaj::with_mounts` mounts each of them; `file_service` uses it for every program, and the shell for its own listing, so its wildcards and `cd` reach the same places (shell-glob-1).

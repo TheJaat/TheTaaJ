@@ -31,6 +31,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "bochs"
+version = "0.1.0"
+dependencies = [
+ "edid",
+]
+
+[[package]]
 name = "console"
 version = "0.1.0"
 dependencies = [
@@ -52,7 +59,9 @@ dependencies = [
  "abi",
  "ahci",
  "aml",
+ "bochs",
  "e1000",
+ "edid",
  "hda",
  "hid",
  "nvme",
@@ -119,9 +128,12 @@ dependencies = [
  "opus",
  "pattern",
  "pkg",
+ "protocols",
  "ssh",
+ "swapkeep",
  "taajfs",
  "tls",
+ "tpm2",
  "ttf",
  "usb",
  "virtio",
@@ -219,6 +231,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "protocols"
+version = "0.1.0"
+
+[[package]]
 name = "rtl8168"
 version = "0.1.0"
 
@@ -238,11 +254,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "swapkeep"
+version = "0.1.0"
+
+[[package]]
 name = "taajfs"
 version = "0.1.0"
 
 [[package]]
 name = "tls"
+version = "0.1.0"
+dependencies = [
+ "crypto",
+]
+
+[[package]]
+name = "tpm2"
 version = "0.1.0"
 dependencies = [
  "crypto",

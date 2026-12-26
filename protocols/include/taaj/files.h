@@ -130,7 +130,7 @@ static inline size_t files_truncate_encode(unsigned char *out, size_t room, cons
     return at;
 }
 
-/* `name` removed; a directory only if empty. Handles: answer. Its length, or 0 if it does not fit. */
+/* `name` removed; a directory only if empty. `number` 1 (k184-wipe-1, `rm --wipe`, for key material): a file - not a directory (IsDirectory), not one open (Busy), not through a user's view (NotPermitted: it writes over the whole free space, as Trim's wipe) - removed and its bytes wiped: the removal and a record that a wipe of the free space is owed go to the disk in one commit, the wipe is stepped between requests, and a crash leaves it owed to the next mount. Answered 0x57495045 ("WIPE", u64 LE) then a byte: 0 the wipe under way, 1 the same but another name or a snapshot still reaches the bytes, 2 removed only (an encrypted volume's free blocks hold nothing readable). A service from before this removes and answers nothing: not wiped. NotSupported where there is no disk of TaajFS's. Handles: answer. Its length, or 0 if it does not fit. */
 static inline size_t files_remove_encode(unsigned char *out, size_t room, const void *name, size_t name_length, uint64_t number, const void *data, size_t data_length)
 {
     size_t at = 0;
@@ -445,7 +445,7 @@ static inline size_t files_map_encode(unsigned char *out, size_t room, const voi
     return at;
 }
 
-/* `name`'s attributes (J111), by name: an Answer whose payload is, for each, a text8 name, its type (u32, four letters) and its value's size (u16). None where the store keeps none, and for a directory. Handles: answer. Its length, or 0 if it does not fit. */
+/* `name`'s attributes (J111), by name: an Answer whose payload is, for each, a text8 name, its type (u32, four letters) and its value's size (u16). None where the store keeps none. A directory has them as a file does where the store keeps them (TaajFS version 23, /tmp; taajfs-attrs-2), the root's at the name "". Handles: answer. Its length, or 0 if it does not fit. */
 static inline size_t files_attrs_encode(unsigned char *out, size_t room, const void *name, size_t name_length, uint64_t number, const void *data, size_t data_length)
 {
     size_t at = 0;
@@ -565,7 +565,7 @@ static inline size_t files_rmindex_encode(unsigned char *out, size_t room, const
     return at;
 }
 
-/* A live query (J113): the files under the directory `name` that match the query in `data`, told on `events` - ENTERED (6) and the path from the directory for each, then CURRENT (8) - and after each commit that changes the answer, ENTERED and LEFT (7); ENDED (9) when it cannot be answered any more. Refused as Query is; Busy when the service keeps as many as it may. A Status alone. Handles: answer, events. Its length, or 0 if it does not fit. */
+/* A live query (J113): the files under the directory `name` that match the query in `data`, told on `events` - ENTERED (6) and the path from the directory for each, then CURRENT (8) - and after each commit that changes the answer, ENTERED and LEFT (7); ENDED (9) when it cannot be answered any more. `number` is flags: 1 (LIVE_MOVES, live-links-1, an addition to version 3) asks that a match renamed in the directory that still matches be told as MOVED (10), the old path, a 0 byte and the new - not LEFT and ENTERED; a service of before ignores it and says LEFT and ENTERED, and without it none is sent (a client of before takes an event it does not know for ENDED). Any other bit: BadRequest. Refused as Query is; Busy when the service keeps as many as it may. A Status alone. Handles: answer, events. Its length, or 0 if it does not fit. */
 static inline size_t files_live_encode(unsigned char *out, size_t room, const void *name, size_t name_length, uint64_t number, const void *data, size_t data_length)
 {
     size_t at = 0;
@@ -775,7 +775,7 @@ static inline size_t files_rollback_encode(unsigned char *out, size_t room, cons
     return at;
 }
 
-/* Per-user keys on the volume `name` is on (K184, k184-2), by `number`: 0 add - `data` a user's number (u16 LE) then their 32-byte key, from their key ring (keyring's VolumeKey) - and their files open; since k184-3 each add is a session, counted: a user's second session must bring the same key (Exists if not, nothing counted); 1 remove - `data` the number - one session fewer, and when it was the last: what waits to be written of theirs written first, then what is cached of it forgotten and the key let go; 2 set - `name` an empty directory, `data` the number (0: none) - every file and directory made in it takes that key; 3 the volume's 16-byte id, which a user's key is derived for, as the Answer's payload. A file whose user's key is not loaded is refused Locked (29). Refused as Snapshot is; NotSupported on a volume made without per-user keys. (113: 112 is snap-3's, spare.) Handles: answer. Its length, or 0 if it does not fit. */
+/* Per-user keys on the volume `name` is on (K184, k184-2), by `number`: 0 add - `data` a user's number (u16 LE) then their 32-byte key, from their key ring (keyring's VolumeKey) - and their files open; since k184-3 each add is a session, counted: a user's second session must bring the same key (Exists if not, nothing counted); 1 remove - `data` the number - one session fewer, and when it was the last: what waits to be written of theirs written first, then what is cached of it forgotten and the key let go; 2 set - `name` an empty directory, `data` the number (0: none) - every file and directory made in it takes that key; since k184-wipe-1 `name` may be a directory with files in it (a home made before per-user keys), which needs the user's key loaded (Locked if not): it takes the key at once and its files are sealed with it one by one between requests, a record on the volume keeping what is left for the user's next log-in if their last session ends first; the Answer's payload a byte, 1 if such a re-seal was begun (or is under way), 0 if not; 3 the volume's 16-byte id, which a user's key is derived for, as the Answer's payload. A file whose user's key is not loaded is refused Locked (29). Refused as Snapshot is; NotSupported on a volume made without per-user keys. (113: 112 is snap-3's, spare.) Handles: answer. Its length, or 0 if it does not fit. */
 static inline size_t files_user_key_encode(unsigned char *out, size_t room, const void *name, size_t name_length, uint64_t number, const void *data, size_t data_length)
 {
     size_t at = 0;

@@ -184,5 +184,11 @@ const _: () = {
     assert!(ttf::c::CACHE_DEFAULT == 2 << 20); // TAAJ_FONT_CACHE_DEFAULT
     assert!(ttf::c::FILE_MAX == 32 << 20); // TAAJ_FONT_FILE_MAX
     assert!(ttf::c::FONTS_MAX == 64); // TAAJ_FONT_FONTS_MAX
-    assert!(core::mem::size_of::<ttf::c::TaajGlyph>() == 32); // struct taaj_glyph
+    // struct taaj_glyph: five 32-bit fields and a pointer - 32 bytes on
+    // the 64-bit CPUs (the pointer at 24, after 4 of padding), 24 on
+    // i686 (ILP32, the pointer at 20).
+    #[cfg(target_pointer_width = "64")]
+    assert!(core::mem::size_of::<ttf::c::TaajGlyph>() == 32 && core::mem::offset_of!(ttf::c::TaajGlyph, coverage) == 24);
+    #[cfg(target_pointer_width = "32")]
+    assert!(core::mem::size_of::<ttf::c::TaajGlyph>() == 24 && core::mem::offset_of!(ttf::c::TaajGlyph, coverage) == 20);
 };

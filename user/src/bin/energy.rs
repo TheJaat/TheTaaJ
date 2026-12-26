@@ -3,10 +3,14 @@
 //! boot - and the power profile (K246). Where there are no counters
 //! (a virtual machine, a CPU without RAPL, AArch64) it says why. Each
 //! program's share is `top`'s POWER column. Then the idle states the
-//! kernel's idle loop entered, per CPU (idle-stats-1).
+//! kernel's idle loop entered, per CPU (idle-stats-1). Last (K247,
+//! m7-power-1), what each power item saves, as the power service works
+//! it out (SAVINGS, through power.watch).
 
 #![no_std]
 #![no_main]
+
+extern crate alloc;
 
 use taaj::{eprintln, println};
 
@@ -58,5 +62,37 @@ fn main() -> i64 {
         Some(stats) => taaj::print!("{}", devices::idle_stats::describe(&stats)),
         None => println!("idle: this kernel does not count its idle states"),
     }
+    match savings() {
+        Some(lines) if lines.is_empty() => println!("savings: the power service has no firmware to work them out from (no ACPI)"),
+        Some(lines) => {
+            println!("savings (the power service's):");
+            for line in lines.lines() {
+                println!("  {line}");
+            }
+        }
+        None => println!("savings: the power service did not answer"),
+    }
     0
+}
+
+/// How long power has to answer SAVINGS: a read of the kernel's
+/// counters and some arithmetic - 2 s is far beyond it.
+const SAVINGS_PATIENCE: u64 = 2 * abi::TICKS_PER_SECOND;
+
+/// power's answer to SAVINGS, through power.watch (K247): its lines, or
+/// None if it could not be asked or did not answer in time.
+fn savings() -> Option<alloc::string::String> {
+    let watch = taaj::services().and_then(|s| s.lookup("power.watch").ok())?;
+    let (answer, theirs) = taaj::channel_create().ok()?;
+    if taaj::send(watch, &[abi::power::SAVINGS], &[theirs]).is_err() {
+        let _ = taaj::close(theirs);
+        let _ = taaj::close(answer);
+        return None;
+    }
+    let mut message = alloc::vec![0u8; abi::MESSAGE_MAX as usize];
+    let got = taaj::receive_until(answer, &mut message, &mut [], taaj::ticks() + SAVINGS_PATIENCE);
+    let _ = taaj::close(answer);
+    let (n, _) = got.ok()?;
+    let reply = protocols::power::SavingsLines::decode(&message[..n])?;
+    core::str::from_utf8(reply.lines).ok().map(alloc::string::String::from)
 }

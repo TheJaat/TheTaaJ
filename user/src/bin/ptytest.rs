@@ -20,7 +20,7 @@
 //!     finds the new size by SIZE, as TIOCGWINSZ does; `stty size` says
 //!     it after;
 //!   - TERM is the client's (pty-req's "screen-256color", not the
-//!     shell's own xterm-256color): `echo $TERM`;
+//!     shell's own taaj): `echo $TERM`;
 //!   - Ctrl+C stops a program that sleeps (`forever sleep`), and the
 //!     prompt comes back;
 //!   - `exit` ends the session: the screen closes, the pastes are turned
@@ -63,7 +63,7 @@ const RESIZED: (u32, u32) = (120, 40);
 const WINCHED: (u32, u32) = (90, 25);
 
 /// The terminal's name the client says: not the shell's own default
-/// (xterm-256color), so that `echo $TERM` shows which one stood.
+/// (taaj), so that `echo $TERM` shows which one stood.
 const TERM: &[u8] = b"screen-256color";
 
 struct Test {
@@ -218,7 +218,7 @@ fn main() -> i64 {
         }
     };
     let environment = session.environment();
-    let environment: Vec<&str> = environment.as_deref().into_iter().collect();
+    let environment = [environment.as_str()];
     // As sshd-3 will start it: the shell's ends as its standard input and
     // output, not said to be the screen (it gives its programs SCREEN
     // itself), this program's names handed down, and no log right.

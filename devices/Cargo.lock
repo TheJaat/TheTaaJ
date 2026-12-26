@@ -19,6 +19,13 @@ name = "aml"
 version = "0.1.0"
 
 [[package]]
+name = "bochs"
+version = "0.1.0"
+dependencies = [
+ "edid",
+]
+
+[[package]]
 name = "devices"
 version = "0.1.0"
 dependencies = [
@@ -26,7 +33,9 @@ dependencies = [
  "acpi",
  "ahci",
  "aml",
+ "bochs",
  "e1000",
+ "edid",
  "hda",
  "hid",
  "nvme",
@@ -38,6 +47,10 @@ dependencies = [
 
 [[package]]
 name = "e1000"
+version = "0.1.0"
+
+[[package]]
+name = "edid"
 version = "0.1.0"
 
 [[package]]

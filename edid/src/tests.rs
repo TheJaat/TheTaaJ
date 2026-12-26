@@ -7,11 +7,19 @@ use super::*;
 /// byte 126). Only the base block is made: it is all that is read. Each
 /// step follows the C function of the same name.
 fn qemu_edid(prefx: u32, prefy: u32) -> [u8; 128] {
+    qemu_edid_mm(prefx, prefy, None)
+}
+
+/// As `qemu_edid`, with `qemu_edid_info`'s width_mm and height_mm: what
+/// a display that knows its monitor's size gives virtio-gpu (QEMU's GTK
+/// window, or `-display dbus`'s SetUIInfo, desktop-k232-2) - without
+/// them QEMU works the size out at 100 dpi.
+fn qemu_edid_mm(prefx: u32, prefy: u32, mm: Option<(u32, u32)>) -> [u8; 128] {
     let mut edid = [0u8; 128];
     let (prefx, prefy) = (if prefx == 0 { 1280 } else { prefx }, if prefy == 0 { 800 } else { prefy });
     let refresh_rate: u64 = 75000;
-    // dpi 100: no width_mm/height_mm properties on the VGA.
-    let (width_mm, height_mm) = (prefx * 254 / 10 / 100, prefy * 254 / 10 / 100);
+    // dpi 100 when no width_mm/height_mm were given (the VGA has none).
+    let (width_mm, height_mm) = mm.unwrap_or((prefx * 254 / 10 / 100, prefy * 254 / 10 / 100));
     // generate_timings()
     let (xfront, xsync, xblank) = (prefx * 25 / 100, prefx * 3 / 100, prefx * 35 / 100);
     let (yfront, ysync, yblank) = (prefy * 5 / 1000, prefy * 5 / 1000, prefy * 35 / 1000);
@@ -814,4 +822,64 @@ fn a_displayid_block_that_lies_loses_only_what_it_lies_about() {
     let fast = displayid_timing(1 << 24, 0x80, [65536, 1, 1, 1, 65536, 1, 1, 1]);
     let d = displayid::DisplayId::parse(&displayid_block(0x13, &[(displayid::TIMING_I, 0, &fast)])).unwrap();
     assert_eq!(d.preferred().map(|s| (s.width, s.height)), Some((65536, 65536)));
+}
+
+/// A block with its base block's size `cm` and its preferred timing's
+/// `mm` set (desktop-k232-2), the checksum made good.
+fn sized(cm: (u8, u8), mm: (u32, u32)) -> Edid {
+    let mut bytes = qemu_edid(2560, 1440);
+    (bytes[21], bytes[22]) = cm;
+    bytes[54 + 12] = mm.0 as u8;
+    bytes[54 + 13] = mm.1 as u8;
+    bytes[54 + 14] = ((mm.0 & 0xF00) >> 4 | (mm.1 & 0xF00) >> 8) as u8;
+    fix_checksum(&mut bytes);
+    Edid::parse(&bytes).unwrap()
+}
+
+#[test]
+fn the_screens_size_in_mm_from_the_timing_when_the_base_block_agrees() {
+    // QEMU at its 100 dpi: 650 x 365 mm, "65 x 36" cm.
+    let edid = Edid::parse(&qemu_edid(2560, 1440)).unwrap();
+    assert_eq!(edid.size_mm(), Some((650, 365)));
+    // Given a 13.3-inch panel's size (dbus' SetUIInfo): 294 x 165 mm,
+    // "29 x 16" cm - QEMU cuts the cm, 5 mm off: still the timing's.
+    let edid = Edid::parse(&qemu_edid_mm(2560, 1440, Some((294, 165)))).unwrap();
+    assert_eq!(edid.size_cm(), Some((29, 16)));
+    assert_eq!(edid.size_mm(), Some((294, 165)));
+    // A 27-inch monitor: 597 x 336 mm, "60 x 34" cm.
+    assert_eq!(sized((60, 34), (597, 336)).size_mm(), Some((597, 336)));
+    // 10 mm or a tenth, whichever is more: 660 against 600 agrees, 661 not.
+    assert_eq!(sized((60, 34), (660, 336)).size_mm(), Some((660, 336)));
+    assert_eq!(sized((60, 34), (661, 336)).size_mm(), Some((600, 340)));
+    assert_eq!(sized((10, 10), (110, 90)).size_mm(), Some((110, 90)));
+    assert_eq!(sized((10, 10), (111, 100)).size_mm(), Some((100, 100)));
+    assert_eq!(sized((10, 10), (100, 89)).size_mm(), Some((100, 100)));
+    // Below 100 mm the 10 mm: 60 against 50 agrees, 61 not.
+    assert_eq!(sized((5, 5), (60, 40)).size_mm(), Some((60, 40)));
+    assert_eq!(sized((5, 5), (61, 50)).size_mm(), Some((50, 50)));
+}
+
+#[test]
+fn a_size_that_is_wrong_is_the_base_blocks_or_none() {
+    // The timing's mm in cm (Linux's EDID_QUIRK_DETAILED_IN_CM).
+    assert_eq!(sized((60, 34), (60, 34)).size_mm(), Some((600, 340)));
+    // The timing's mm another picture's: the base block's.
+    assert_eq!(sized((60, 34), (1600, 900)).size_mm(), Some((600, 340)));
+    // No mm in the timing: the base block's.
+    assert_eq!(sized((60, 34), (0, 0)).size_mm(), Some((600, 340)));
+    assert_eq!(sized((60, 34), (597, 0)).size_mm(), Some((600, 340)));
+    // A side of 0 is none, even where 0 would be within 10 mm of it.
+    assert_eq!(sized((1, 1), (0, 10)).size_mm(), Some((10, 10)));
+    // A projector: no size in the base block, whatever the timing says.
+    assert_eq!(sized((0, 0), (0, 0)).size_mm(), None);
+    assert_eq!(sized((0, 0), (597, 336)).size_mm(), None);
+    // EDID 1.4's aspect ratio (one byte 0): not a size.
+    assert_eq!(sized((0, 79), (597, 336)).size_mm(), None);
+    assert_eq!(sized((60, 0), (597, 336)).size_mm(), None);
+    // No preferred timing (EDID 1.3 without feature bit 1): the base block's.
+    let mut bytes = qemu_edid(2560, 1440);
+    bytes[19] = 3;
+    bytes[24] &= !0x02;
+    fix_checksum(&mut bytes);
+    assert_eq!(Edid::parse(&bytes).unwrap().size_mm(), Some((650, 360)));
 }

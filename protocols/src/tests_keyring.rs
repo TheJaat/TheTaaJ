@@ -123,15 +123,16 @@ fn every_keyring_request_reads_back_as_itself() {
     // Version 4 (k182-3): the system ring's copy sealed to the TPM.
     // Version 10 (bt-keyring-1): keyring.bluetooth, no request new.
     // Version 11 (j102-reseal-1): keyring.kernels and TpmNext.
-    assert_eq!(VERSION, 11);
+    // Version 12 (k218-wifi-1): keyring.wifi, no request new.
+    // Version 13 (j102-kernel-1): KernelUp, KernelBack, TpmForgetNext
+    // and KernelSettle, and status 14 NOT_YET.
+    assert_eq!(VERSION, 13);
     assert_eq!((TpmNext::OP, TpmNext::HANDLES), (39, 1));
-    // j102-kernel-1, one version with it: KernelUp, KernelBack and
-    // TpmForgetNext.
     assert_eq!((KernelUp::OP, KernelBack::OP, TpmForgetNext::OP), (40, 41, 42));
     assert_eq!((KernelUp::HANDLES, KernelBack::HANDLES, TpmForgetNext::HANDLES), (1, 1, 1));
     assert_eq!(Request::decode(&[42]), Some(Request::TpmForgetNext(TpmForgetNext)));
     assert_eq!(TpmForgetNext::decode(&[42, 0]), None);
-    // The second review's KernelSettle, in the same version.
+    // The second review's KernelSettle, in version 13 too.
     assert_eq!((KernelSettle::OP, KernelSettle::HANDLES), (43, 1));
     assert_eq!((TpmSeal::OP, TpmForget::OP, TpmUnlock::OP, TpmSeal::HANDLES, TpmForget::HANDLES, TpmUnlock::HANDLES), (28, 29, 30, 1, 1, 1));
     assert_eq!(Request::decode(&[30]), Some(Request::TpmUnlock(TpmUnlock)));

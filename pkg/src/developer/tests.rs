@@ -158,3 +158,59 @@ fn the_allowed_names_are_sorted_and_administer_nothing() {
     }
     assert_eq!(allowed("init.services"), None);
 }
+
+#[test]
+fn the_grantable_names_are_allowed_and_extra_and_administer_nothing() {
+    assert!(GRANTABLE.windows(2).all(|pair| pair[0] < pair[1]), "sorted, for the binary search");
+    let mut both: Vec<&str> = ALLOWED.iter().chain(EXTRA.iter()).copied().collect();
+    both.sort_unstable();
+    assert_eq!(both, GRANTABLE, "ALLOWED and EXTRA, nothing else");
+    for name in GRANTABLE {
+        assert_eq!(grantable(name), Some(name));
+        assert!(!name.contains("admin") && !name.starts_with("mnt") && !name.starts_with("install") && name != "packages" && name != "settings.change" && name != "system");
+    }
+    for name in EXTRA {
+        assert_eq!(allowed(name), None, "{name}: not given without an administrator's set");
+    }
+    for name in ["keyring.admin", "bluetooth.admin", "settings.change", "settings.admin", "mnt", "packages", ""] {
+        assert_eq!(grantable(name), None, "{name}");
+    }
+}
+
+#[test]
+fn a_list_may_name_an_extra_name_and_parse_reads_it_back() {
+    let h = "0".repeat(64);
+    let text = alloc::format!("TheTaaJ user programs 1 bob\nprogram x 9 {h} files,keyring,settings\n");
+    let list = UserPrograms::parse(&text).unwrap();
+    assert_eq!(list.programs[0].uses, vec![("files", "files"), ("keyring", "keyring"), ("settings", "settings")]);
+    assert_eq!(list.text(), text);
+    assert_eq!(uses(&[("bt", "bluetooth")]), Err("bt"), "the program's own name for it is one of the set too");
+    assert_eq!(uses(&[("bluetooth", "bluetooth")]), Ok(vec![("bluetooth", "bluetooth")]));
+}
+
+#[test]
+fn an_administrator_s_set_is_read_strictly() {
+    assert_eq!(names(b"files\ntmp\n"), Ok(vec!["files", "tmp"]));
+    assert_eq!(names(b"# bob's\n\n  keyring  \nfiles.look\r\nnet"), Ok(vec!["files.look", "keyring", "net"]), "comments, blanks, spaces, CRLF, no last newline");
+    assert_eq!(names(b""), Ok(vec![]), "an empty set: no names");
+    assert_eq!(names(b"# nothing\n"), Ok(vec![]));
+    assert_eq!(names(b"files\nmnt\n"), Err(String::from("\"mnt\" is no name a user's program may be given")));
+    assert_eq!(names(b"keyring.admin\n"), Err(String::from("\"keyring.admin\" is no name a user's program may be given")));
+    assert_eq!(names(b"files\nfiles\n"), Err(String::from("\"files\" twice")));
+    assert_eq!(names(b"files tmp\n"), Err(String::from("\"files tmp\" is no name a user's program may be given")), "a name a line");
+    assert!(names(&[0xff, b'\n']).is_err());
+    let long = "# ".repeat(NAMES_MAX / 2 + 1);
+    assert!(names(long.as_bytes()).is_err());
+    let at_most = "#".repeat(NAMES_MAX);
+    assert_eq!(names(at_most.as_bytes()), Ok(vec![]));
+}
+
+#[test]
+fn a_program_s_names_are_cut_to_its_user_s_set_by_what_the_session_holds() {
+    let uses = [("files", "files.look"), ("tmp", "tmp"), ("keyring", "keyring")];
+    assert_eq!(cut(&uses, &ALLOWED), (vec![("files", "files.look"), ("tmp", "tmp")], vec!["keyring"]), "no set: ALLOWED");
+    assert_eq!(cut(&uses, &["files.look", "keyring"]), (vec![("files", "files.look"), ("keyring", "keyring")], vec!["tmp"]));
+    assert_eq!(cut(&uses, &["files"]), (vec![], vec!["files.look", "tmp", "keyring"]), "files is not files.look: the second half counts");
+    assert_eq!(cut(&uses, &[]), (vec![], vec!["files.look", "tmp", "keyring"]));
+    assert_eq!(cut(&[], &ALLOWED), (vec![], vec![]));
+}

@@ -153,7 +153,7 @@ impl Driver {
                             return;
                         }
                     },
-                    What::Stick(_) | What::Serial { .. } | What::Network { .. } | What::Radio { .. } | What::Speaker(_) => return,
+                    What::Stick(_) | What::Serial { .. } | What::Network { .. } | What::Radio { .. } | What::Speaker(_) | What::Microphone(_) => return,
                 };
                 // Said once it is this program's: what is typed from
                 // here on arrives (tests wait for this line, not for
@@ -269,6 +269,8 @@ impl Driver {
             | Message::Reset { .. }
             | Message::Iso { .. }
             | Message::Feedback { .. }
+            | Message::Listen { .. }
+            | Message::Heard { .. }
             | Message::Done { .. }
             | Message::SerialOut { .. }
             | Message::NetIn { .. }

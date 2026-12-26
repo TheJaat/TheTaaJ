@@ -25,6 +25,17 @@
 //! (a continuation state between them), unless it has no SDP server
 //! (`sdp: false`): then the channel is refused.
 //!
+//! **A headset** (k219-a2dp-1): `CLASSIC_HEADSET` has neither display
+//! nor keys (Just Works, a type 7 key: encrypted, not authenticated),
+//! its class of device says audio (`CLASS_HEADSET`), and it is an A2DP
+//! sink: AVDTP's channels (PSM 0x0019) are granted on an encrypted link,
+//! the first the signalling (answered by `avdtp::Acceptor`: one SBC sink
+//! SEP, what `HEADSET_TAKES` says), the one opened after OPEN the
+//! stream's. What comes on that is read as media packets and decoded
+//! (`sbc::Decoder`): the frames heard are counted, each packet's
+//! sequence number checked, and the sound's level measured - said as
+//! `Note::Heard` at the first frame and every `HEARD_EVERY` frames after.
+//!
 //! **Coming back** (bt-classic-again-1): `CLASSIC_KEYBOARD` goes away
 //! `CLASSIC_AWAY_MS` after it has typed (it drops the link, as one that
 //! sleeps), and `CLASSIC_PAGE_MS` later pages the host (a Connection
@@ -35,12 +46,19 @@
 //! `CLASSIC_OWN_CHANNELS_MS` later it opens its control channel, then
 //! its interrupt channel, itself, and types `CLASSIC_AGAIN_TYPED`. It
 //! goes away only once.
+//!
+//! **The headset back** (k219-reconnect-1): a bonded headset whose link
+//! the controller's reset took (the host restarted) pages the host
+//! `CLASSIC_PAGE_MS` later, as the keyboard does, its class of device in
+//! its Connection Request. Taken, it authenticates and encrypts with its
+//! key; it opens no channel itself (the host's A2DP source does).
 
 use super::*;
 use crate::classic::{self, io as classic_io};
 use crate::hidp;
-use crate::l2cap::{code, CID_SIGNALLING, PSM_HID_CONTROL, PSM_HID_INTERRUPT, PSM_SDP};
+use crate::l2cap::{code, CID_SIGNALLING, PSM_AVDTP, PSM_HID_CONTROL, PSM_HID_INTERRUPT, PSM_SDP};
 use crate::sdp;
+use crate::{avdtp, sbc};
 
 /// A simulated classic keyboard: who it is and how it behaves.
 #[derive(Clone, Copy, Debug)]
@@ -58,6 +76,8 @@ pub struct ClassicDevice {
     /// It goes away after typing, comes back by paging the host, and
     /// types this (bt-classic-again-1).
     pub again: Option<&'static [u8]>,
+    /// An A2DP sink, not a keyboard (k219-a2dp-1).
+    pub audio: bool,
 }
 
 /// The line the classic keyboard types.
@@ -83,6 +103,7 @@ pub const CLASSIC_KEYBOARD: ClassicDevice = ClassicDevice {
     pushy: false,
     line: CLASSIC_TYPED,
     again: Some(CLASSIC_AGAIN_TYPED),
+    audio: false,
 };
 
 /// 00:54:61:61:4A:04, NoInputNoOutput.
@@ -94,13 +115,42 @@ pub const CLASSIC_JUST_WORKS: ClassicDevice = ClassicDevice {
     pushy: true,
     line: CLASSIC_JUST_WORKS_TYPED,
     again: None,
+    audio: false,
 };
 
-pub const CLASSIC_DEVICES: usize = 2;
-pub const CLASSIC_ALL: [ClassicDevice; CLASSIC_DEVICES] = [CLASSIC_KEYBOARD, CLASSIC_JUST_WORKS];
+/// 00:54:61:61:4A:05, NoInputNoOutput: a headset (k219-a2dp-1).
+pub const CLASSIC_HEADSET: ClassicDevice = ClassicDevice {
+    address: crate::Address([0x05, 0x4A, 0x61, 0x61, 0x54, 0x00]),
+    name: "TaaJ headset",
+    io: classic_io::NO_INPUT_NO_OUTPUT,
+    sdp: false,
+    pushy: false,
+    line: b"",
+    again: None,
+    audio: true,
+};
+
+pub const CLASSIC_DEVICES: usize = 3;
+pub const CLASSIC_ALL: [ClassicDevice; CLASSIC_DEVICES] = [CLASSIC_KEYBOARD, CLASSIC_JUST_WORKS, CLASSIC_HEADSET];
 
 /// Class of device: peripheral (major class 5), a keyboard (minor bit 6).
 pub const CLASS_KEYBOARD: u32 = 0x00_2540;
+/// Class of device: rendering and audio services (bits 18, 21), audio
+/// and video (major class 4), a wearable headset (minor 1).
+pub const CLASS_HEADSET: u32 = 0x24_0404;
+/// What the headset's sink takes: 44.1 and 48 kHz, every channel mode,
+/// block length, subband count and allocation, bitpools 2 to 53.
+pub const HEADSET_TAKES: avdtp::Sbc = avdtp::Sbc { rates: 0b0011, modes: 0b1111, blocks: 0b1111, subbands: 0b11, allocations: 0b11, min_bitpool: 2, max_bitpool: 53 };
+/// The headset says what it has heard at its first frame, then every
+/// this many (a second at 48 kHz, 128 samples a frame).
+pub const HEARD_EVERY: u32 = 375;
+
+impl ClassicDevice {
+    /// Its class of device.
+    pub const fn class(&self) -> u32 {
+        if self.audio { CLASS_HEADSET } else { CLASS_KEYBOARD }
+    }
+}
 /// After the host is given the digits to show, the keyboard's user takes
 /// this long to type them.
 pub const PASSKEY_TYPING_MS: u64 = 1000;
@@ -175,6 +225,31 @@ pub(super) struct ClassicLink {
     /// opens its own channels.
     incoming: bool,
     own_at: Option<u64>,
+    /// A headset's A2DP sink (k219-a2dp-1): its AVDTP signalling and
+    /// stream channels (local CIDs), the acceptor, and what it heard.
+    sink: Option<Sink>,
+}
+
+/// A headset's sink on its link.
+pub(super) struct Sink {
+    signalling: Option<u16>,
+    stream: Option<u16>,
+    acceptor: avdtp::Acceptor,
+    decoder: sbc::Decoder,
+    next_sequence: Option<u16>,
+    heard: u32,
+    lost: u32,
+    bad: u32,
+    /// The squares of the left channel's samples since the last note,
+    /// and how many.
+    squares: u64,
+    samples: u64,
+}
+
+impl Sink {
+    fn new() -> Sink {
+        Sink { signalling: None, stream: None, acceptor: avdtp::Acceptor::new(1, HEADSET_TAKES), decoder: sbc::Decoder::new(), next_sequence: None, heard: 0, lost: 0, bad: 0, squares: 0, samples: 0 }
+    }
 }
 
 impl ClassicLink {
@@ -200,6 +275,7 @@ impl ClassicLink {
             pushed: false,
             incoming,
             own_at: None,
+            sink: None,
         }
     }
 }
@@ -222,6 +298,18 @@ pub(super) struct ClassicKeyboard {
 impl ClassicKeyboard {
     pub(super) fn new(device: ClassicDevice) -> ClassicKeyboard {
         ClassicKeyboard { device, link: None, bond: None, away_at: None, page_at: None, pages: 0, paging_host: false, back: false }
+    }
+
+    /// The controller reset (the host restarted): its link gone. A
+    /// bonded headset that had one pages the host `CLASSIC_PAGE_MS`
+    /// later, as a headset turned on does (k219-reconnect-1).
+    pub(super) fn reset(&mut self, now: u64) {
+        let linked = self.link.take().is_some();
+        self.paging_host = false;
+        if self.device.audio && linked && self.bond.is_some() {
+            self.page_at = Some(now + CLASSIC_PAGE_MS);
+            self.pages = 0;
+        }
     }
 }
 
@@ -373,7 +461,7 @@ impl Radio {
             p[0] = 1;
             p[1..7].copy_from_slice(&k.device.address.0);
             p[7] = 1;
-            p[9..12].copy_from_slice(&CLASS_KEYBOARD.to_le_bytes()[..3]);
+            p[9..12].copy_from_slice(&k.device.class().to_le_bytes()[..3]);
             p[14] = (-50i8) as u8;
             let name = k.device.name.as_bytes();
             p[15] = name.len() as u8 + 1;
@@ -416,7 +504,7 @@ impl Radio {
                 complete(opcode, 0, p.get(..6).unwrap_or(&[0; 6]), out);
                 let Some(at) = self.classic_by_address(p) else { return true };
                 let k = &mut self.classic[at];
-                let address = k.device.address;
+                let (address, audio) = (k.device.address, k.device.audio);
                 let Some(link) = k.link.as_mut().filter(|l| l.pairing == Pairing::Authenticating) else { return true };
                 let handle = link.handle;
                 let [h0, h1] = handle.to_le_bytes();
@@ -434,7 +522,9 @@ impl Radio {
                         link.authenticated = authenticated;
                         link.pairing = Pairing::None;
                         link.encrypted = true;
-                        link.own_at = Some(now + CLASSIC_OWN_CHANNELS_MS);
+                        // A keyboard opens its own channels; a headset
+                        // waits for the host's source.
+                        link.own_at = (!audio).then_some(now + CLASSIC_OWN_CHANNELS_MS);
                         event(ev::ENCRYPTION_CHANGE, &[0, h0, h1, 2], out);
                         out(Out::Note(Note::ClassicBack { device: at, handle }));
                     }
@@ -608,7 +698,9 @@ impl Radio {
     /// Coming back: away after typing, then paging the host.
     fn classic_come_back(&mut self, at: usize, now: u64, out: &mut dyn FnMut(Out)) {
         let k = &mut self.classic[at];
-        if k.device.again.is_none() || k.bond.is_none() {
+        // A keyboard that comes back, or a bonded headset (it pages the
+        // host after a reset: `reset`).
+        if (k.device.again.is_none() && !k.device.audio) || k.bond.is_none() {
             return;
         }
         if !k.back && k.away_at.is_none() && k.link.as_ref().is_some_and(|l| l.typed) {
@@ -639,7 +731,7 @@ impl Radio {
         }
         k.paging_host = true;
         // Address, class of device, link type (ACL).
-        let c = CLASS_KEYBOARD.to_le_bytes();
+        let c = k.device.class().to_le_bytes();
         let address = k.device.address;
         event_to(ev::CONNECTION_REQUEST, &address, &[c[0], c[1], c[2], 1], out);
     }
@@ -828,6 +920,7 @@ impl Radio {
         match channel.psm {
             PSM_SDP => self.serve_sdp(at, channel.remote, payload, out),
             PSM_HID_CONTROL => self.hid_control(at, channel.remote, payload, out),
+            PSM_AVDTP => self.avdtp(at, channel.local, channel.remote, payload, out),
             PSM_HID_INTERRUPT => {
                 // An output report: the LEDs.
                 if let ([0xA2, leds], Some(link)) = (payload, self.classic[at].link.as_mut()) {
@@ -841,6 +934,7 @@ impl Radio {
     fn classic_signal(&mut self, at: usize, command: u8, identifier: u8, data: &[u8], now: u64, out: &mut dyn FnMut(Out)) {
         let u16_at = |i: usize| data.get(i..i + 2).map_or(0, |b| u16::from_le_bytes([b[0], b[1]]));
         let sdp_served = self.classic[at].device.sdp;
+        let audio = self.classic[at].device.audio;
         let Some(link) = self.classic[at].link.as_mut() else { return };
         let handle = link.handle;
         let mut answer = [0u8; 16];
@@ -852,7 +946,10 @@ impl Radio {
                 let result = match psm {
                     PSM_SDP if sdp_served => 0,
                     PSM_HID_CONTROL | PSM_HID_INTERRUPT if !secure => SECURITY_BLOCK,
-                    PSM_HID_CONTROL | PSM_HID_INTERRUPT => 0,
+                    PSM_HID_CONTROL | PSM_HID_INTERRUPT if !audio => 0,
+                    // A headset's AVDTP: on an encrypted link.
+                    PSM_AVDTP if audio && !link.encrypted => SECURITY_BLOCK,
+                    PSM_AVDTP if audio => 0,
                     _ => PSM_NOT_SUPPORTED,
                 };
                 let (result, local) = match place {
@@ -915,6 +1012,15 @@ impl Radio {
                     *slot = None;
                     out(Out::Note(Note::ClassicClosed { device: at, psm }));
                 }
+                // A headset's AVDTP channel: the stream's gone, or all of it.
+                if let Some(sink) = link.sink.as_mut() {
+                    if sink.stream == Some(local) {
+                        sink.stream = None;
+                    }
+                    if sink.signalling == Some(local) {
+                        *sink = Sink::new();
+                    }
+                }
             }
             code::ECHO_REQUEST => signal(handle, code::ECHO_RESPONSE, identifier, &[], out),
             code::INFORMATION_REQUEST if data.len() == 2 => {
@@ -948,6 +1054,16 @@ impl Radio {
             return;
         }
         out(Out::Note(Note::ClassicOpen { device: at, psm: c.psm }));
+        if c.psm == PSM_AVDTP {
+            // The first is the signalling; the one opened once the stream
+            // is open (OPEN accepted), the stream's.
+            let sink = link.sink.get_or_insert_with(Sink::new);
+            if sink.signalling.is_none() {
+                sink.signalling = Some(local);
+            } else if sink.stream.is_none() && sink.acceptor.state == avdtp::StreamState::Open {
+                sink.stream = Some(local);
+            }
+        }
         if c.psm == PSM_HID_INTERRUPT && link.authenticated && link.typing_at.is_none() && !link.typed {
             link.typing_at = Some(now + TYPING_DELAY_MS);
         }
@@ -998,6 +1114,69 @@ impl Radio {
         send(handle, remote, &answer[..n], out);
     }
 
+    /// A headset's AVDTP channel: the signalling answered by its
+    /// acceptor; the stream's packets decoded and counted.
+    fn avdtp(&mut self, at: usize, local: u16, remote: u16, payload: &[u8], out: &mut dyn FnMut(Out)) {
+        let Some(link) = self.classic[at].link.as_mut() else { return };
+        let handle = link.handle;
+        let Some(sink) = link.sink.as_mut() else { return };
+        if sink.signalling == Some(local) {
+            let mut answers = [[0u8; avdtp::MESSAGE_MAX]; 2];
+            let mut lengths = [0usize; 2];
+            let mut count = 0;
+            let event = sink.acceptor.message(payload, &mut |a| {
+                if count < 2 {
+                    answers[count][..a.len()].copy_from_slice(a);
+                    lengths[count] = a.len();
+                    count += 1;
+                }
+            });
+            for n in 0..count {
+                send(handle, remote, &answers[n][..lengths[n]], out);
+            }
+            if let Some(event) = event {
+                out(Out::Note(Note::Audio { device: at, event }));
+            }
+            return;
+        }
+        if sink.stream != Some(local) || sink.acceptor.state != avdtp::StreamState::Streaming {
+            sink.bad += 1;
+            return;
+        }
+        let Some((sequence, _, frames, mut bytes)) = avdtp::media::parse(payload) else {
+            sink.bad += 1;
+            return;
+        };
+        if let Some(next) = sink.next_sequence.filter(|n| *n != sequence) {
+            sink.lost += u32::from(sequence.wrapping_sub(next));
+        }
+        sink.next_sequence = Some(sequence.wrapping_add(1));
+        for _ in 0..frames {
+            let mut pcm = [0i16; 2 * sbc::SAMPLES_MAX];
+            let Ok((config, used)) = sink.decoder.decode(bytes, &mut pcm) else {
+                sink.bad += 1;
+                return;
+            };
+            bytes = &bytes[used..];
+            if Some(config) != sink.acceptor.config {
+                sink.bad += 1;
+            }
+            let channels = config.channels();
+            for frame in pcm[..config.samples() * channels].chunks_exact(channels) {
+                let s = i64::from(frame[0]);
+                sink.squares += (s * s) as u64;
+                sink.samples += 1;
+            }
+            sink.heard += 1;
+            if sink.heard == 1 || sink.heard % HEARD_EVERY == 0 {
+                let rms = isqrt(sink.squares / sink.samples.max(1));
+                out(Out::Note(Note::Heard { device: at, frames: sink.heard, lost: sink.lost, bad: sink.bad, level: rms as u16 }));
+                sink.squares = 0;
+                sink.samples = 0;
+            }
+        }
+    }
+
     /// HIDP on the control channel: SET_PROTOCOL taken; other requests
     /// refused as unsupported.
     fn hid_control(&mut self, at: usize, remote: u16, payload: &[u8], out: &mut dyn FnMut(Out)) {
@@ -1015,4 +1194,24 @@ impl Radio {
         };
         send(handle, remote, &[answer], out);
     }
+}
+
+/// The integer square root (the sound's level, without floating point).
+fn isqrt(n: u64) -> u64 {
+    let mut x = 0u64;
+    let mut bit = 1u64 << 62;
+    let mut n = n;
+    while bit > n {
+        bit >>= 2;
+    }
+    while bit != 0 {
+        if n >= x + bit {
+            n -= x + bit;
+            x = (x >> 1) + bit;
+        } else {
+            x >>= 1;
+        }
+        bit >>= 2;
+    }
+    x
 }

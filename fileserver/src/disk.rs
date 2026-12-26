@@ -33,7 +33,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use crate::protocol::{self, Kind, Status};
-use crate::{names, valid_directory, valid_path, Store};
+use crate::{names, valid_directory, valid_path, ResealStep, Store};
 
 /// The directory a volume's writable clones are reached by, at the root
 /// (j114-rest-1): `.clones/NAME/...` is the clone NAME's tree.
@@ -92,6 +92,11 @@ pub struct DiskStore<D: BlockDevice> {
     /// logged in on two terminals who logs out of one keeps their files
     /// on the other.
     sessions: alloc::collections::BTreeMap<u16, u32>,
+    /// Homes being sealed with their user's key (k184-wipe-1), one per
+    /// user at most: stepped between requests (`reseal_step`), dropped
+    /// when the user's last session ends (the volume's record keeps it
+    /// owed for their next log-in).
+    reseals: Vec<taajfs::Reseal>,
     /// Each clone a file's identity was asked in (j114-rest-1), and the
     /// number that tells its files from the live tree's and another
     /// clone's: a clone's inode table numbers its own files from 1 too.
@@ -125,6 +130,9 @@ fn status(error: Error) -> Status {
         Error::InUse(_) => Status::Full,
         Error::Quota(_) => Status::Quota,
         Error::NoCopies | Error::Encrypted(_) | Error::InClone(_) => Status::NotSupported,
+        // Made smaller while a program runs from a file held for it (J29
+        // part 2): asked again once it ends.
+        Error::Held => Status::Busy,
         // A block that is not what was written (J74) is the disk's fault
         // too: an error, never wrong data.
         Error::Device(_) | Error::Magic | Error::NoSuper | Error::Corrupt(_) | Error::Checksum(_) => Status::DiskError,
@@ -201,7 +209,7 @@ impl<D: BlockDevice> DiskStore<D> {
         };
         // A volume with no id (volid-1) gets one at its first change, from
         // the source the service gives (`set_volume_id_source`); not now.
-        Ok(DiskStore { volume, scrub: None, trim: None, owed, owed_failed, owed_steps: 0, resting: None, sessions: alloc::collections::BTreeMap::new(), clone_ids: BTreeMap::new() })
+        Ok(DiskStore { volume, scrub: None, trim: None, owed, owed_failed, owed_steps: 0, resting: None, sessions: alloc::collections::BTreeMap::new(), reseals: Vec::new(), clone_ids: BTreeMap::new() })
     }
 
     /// Where a volume without an id gets one, at its first change
@@ -220,6 +228,12 @@ impl<D: BlockDevice> DiskStore<D> {
     /// for a disk that takes discards.
     pub fn set_discard(&mut self, on: bool) {
         self.volume.set_discard(on);
+    }
+
+    /// Whether the blocks freed are told only when the service is idle
+    /// (`Store::discard_step`, j115-commit-2), not by each commit.
+    pub fn set_discard_later(&mut self, on: bool) {
+        self.volume.set_discard_later(on);
     }
 
     /// No change is tried while `resting` says so (disk-gone-1): each is
@@ -375,6 +389,38 @@ impl<D: BlockDevice> Store for DiskStore<D> {
         true
     }
 
+    /// TaajFS keeps a held file's blocks (J29 part 2,
+    /// `Volume::hold_file`): in memory only, so nothing of a hold
+    /// outlives the service.
+    fn hold_file(&mut self, path: &str) -> Result<(u64, u64), Status> {
+        // The live tree's files only: a clone's are answered a copy.
+        let Place::Live(path) = place(check(path)?) else { return Err(Status::NotPermitted) };
+        let id = self.volume.hold_file(path).map_err(status)?;
+        Ok((id, self.volume.held_size(id).unwrap_or(0)))
+    }
+
+    fn read_held(&mut self, id: u64, offset: u64, out: &mut [u8]) -> Result<usize, Status> {
+        self.volume.read_held(id, offset, out).map_err(status)
+    }
+
+    fn release_hold(&mut self, id: u64) {
+        self.volume.release_hold(id);
+    }
+
+    fn held_version(&self, id: u64) -> Option<Vec<u8>> {
+        self.volume.held_version(id).map(|version| version.to_bytes().to_vec())
+    }
+
+    /// Only the version the live tree still has (k88-restart-1,
+    /// `Volume::hold_version`): an older one's blocks are free on the
+    /// disk, and may be another file's by now.
+    fn hold_again(&mut self, path: &str, version: &[u8]) -> Result<(u64, u64), Status> {
+        let Place::Live(path) = place(check(path)?) else { return Err(Status::NotPermitted) };
+        let version = taajfs::HeldVersion::from_bytes(version).ok_or(Status::BadRequest)?;
+        let id = self.volume.hold_version(path, version).map_err(status)?.ok_or(Status::NotFound)?;
+        Ok((id, self.volume.held_size(id).unwrap_or(0)))
+    }
+
     fn list(
         &mut self,
         directory: &str,
@@ -518,16 +564,17 @@ impl<D: BlockDevice> Store for DiskStore<D> {
         self.on_changed(check_directory(path)?, |v, path| v.set_times(path, accessed, modified))
     }
 
+    // (A directory's too, the root's among them: TaajFS version 23.)
     fn attributes(&mut self, path: &str) -> Result<alloc::vec::Vec<crate::Attribute>, Status> {
-        self.on(check(path)?, |v, path| v.attributes(path))
+        self.on(check_directory(path)?, |v, path| v.attributes(path))
     }
 
     fn set_attribute(&mut self, path: &str, attribute: crate::Attribute) -> Result<(), Status> {
-        self.on_changed(check(path)?, |v, path| v.set_attribute(path, attribute))
+        self.on_changed(check_directory(path)?, |v, path| v.set_attribute(path, attribute))
     }
 
     fn remove_attribute(&mut self, path: &str, name: &str) -> Result<(), Status> {
-        match self.on_changed(check(path)?, |v, path| v.remove_attribute(path, name))? {
+        match self.on_changed(check_directory(path)?, |v, path| v.remove_attribute(path, name))? {
             true => Ok(()),
             false => Err(Status::NoAttribute),
         }
@@ -541,6 +588,30 @@ impl<D: BlockDevice> Store for DiskStore<D> {
             return Err(Status::NotSupported);
         }
         self.on(path, |v, path| v.query(path, text))
+    }
+
+    /// As `query`: in a clone, from the clone's own indexes.
+    fn query_file(&mut self, dir: &str, path: &str, text: &str) -> Result<Option<alloc::vec::Vec<(alloc::string::String, bool)>>, Status> {
+        let dir = check_directory(dir)?;
+        if place(dir) == Place::Clones {
+            return Err(Status::NotSupported);
+        }
+        self.on(dir, |v, dir| v.query_file(dir, path, text))
+    }
+
+    /// The volume's (`Volume::other_names`); in a clone, from the
+    /// clone's own names map, given back under `.clones/NAME/`.
+    fn other_names(&mut self, path: &str) -> Result<alloc::vec::Vec<alloc::string::String>, Status> {
+        // The root too (a directory: none) - a stick's, at its mount
+        // point, is "" here.
+        let path = check_directory(path)?;
+        let prefix = match place(path) {
+            Place::Clones => return Ok(alloc::vec::Vec::new()),
+            Place::Clone { name, .. } => alloc::format!("{CLONES}/{name}/"),
+            Place::Live(_) => alloc::string::String::new(),
+        };
+        let names = self.on(path, |v, path| v.other_names(path))?;
+        Ok(names.into_iter().map(|name| alloc::format!("{prefix}{name}")).collect())
     }
 
     fn indexes(&mut self) -> Result<alloc::vec::Vec<(alloc::string::String, u32)>, Status> {
@@ -689,6 +760,34 @@ impl<D: BlockDevice> Store for DiskStore<D> {
         self.on_named(check(name)?, |v, path| v.delete(path))
     }
 
+    /// The removal and the record of the wipe owed in one commit, then
+    /// the wipe begun from the free space's first block, stepped as an
+    /// owed wipe is (`owed_wipe_step`). One under way already starts
+    /// again from the first block: the new removal freed blocks it may
+    /// have passed. In a clone: NotSupported (the record is the whole
+    /// volume's).
+    fn remove_wiped(&mut self, name: &str) -> Result<u8, Status> {
+        if self.trim.is_some() {
+            return Err(Status::Busy);
+        }
+        let begun = self.on_named(check(name)?, |v, path| v.delete_wiped_begin(path))?;
+        let still_reached = match begun {
+            taajfs::WipeBegun::Sealed => return Ok(protocol::WIPE_SEALED),
+            taajfs::WipeBegun::Owed { still_reached } => still_reached,
+        };
+        self.owed_steps = 0;
+        self.owed_failed = None;
+        match self.volume.wipe_owed_start() {
+            Ok(owed) => self.owed = owed,
+            // Said by the next step, the record kept for the next mount.
+            Err(error) => {
+                self.owed = None;
+                self.owed_failed = Some(status(error));
+            }
+        }
+        Ok(if still_reached { protocol::WIPE_STILL_REACHED } else { protocol::WIPE_OWED })
+    }
+
     fn hold(&mut self) {
         self.volume.hold();
     }
@@ -786,6 +885,18 @@ impl<D: BlockDevice> Store for DiskStore<D> {
         }
         self.trim = Some(self.changed()?.wipe_start().map_err(status)?);
         Ok(())
+    }
+
+    /// Not while changes are refused (`rest_while`), as `owed_wipe`.
+    fn discards_waiting(&self) -> bool {
+        self.volume.discards_waiting() && !self.resting.is_some_and(|resting| resting())
+    }
+
+    fn discard_step(&mut self, runs: usize) -> u32 {
+        match self.changed() {
+            Ok(volume) => volume.discard_waiting(runs),
+            Err(_) => 0,
+        }
     }
 
     /// Not while changes are refused (`rest_while`): the service would
@@ -967,22 +1078,70 @@ impl<D: BlockDevice> Store for DiskStore<D> {
                 self.sessions.remove(&user);
             }
         }
+        // Their home's re-seal stops with their key; the volume's record
+        // keeps it owed, and their next log-in begins it again.
+        self.reseals.retain(|reseal| reseal.user() != user);
         self.volume.device_mut().flush().map_err(|_| Status::DiskError)?;
         self.volume.device_mut().forget_cached();
         self.volume.device_mut().drop_user_key(user);
         Ok(true)
     }
 
-    fn user_key_set(&mut self, path: &str, user: u16) -> Result<(), Status> {
+    /// An empty directory takes the key at once (`set_key`); one that is
+    /// not (a home made before per-user keys, k184-wipe-1) is sealed with
+    /// it file by file between requests (`reseal_begin`, `reseal_step`),
+    /// which needs the user's key loaded. One already done, or under way,
+    /// begins nothing.
+    fn user_key_set(&mut self, path: &str, user: u16) -> Result<bool, Status> {
         if !self.volume.has_user_keys() {
             return Err(Status::NotSupported);
         }
         // A clone's files keep the keys they were sealed with: a key is
         // given to the live tree's directories.
-        match place(path) {
-            Place::Live(path) => self.changed()?.set_key(path, user).map_err(status),
-            Place::Clones => Err(Status::NotPermitted),
-            Place::Clone { .. } => Err(Status::NotSupported),
+        let path = match place(path) {
+            Place::Live(path) => path,
+            Place::Clones => return Err(Status::NotPermitted),
+            Place::Clone { .. } => return Err(Status::NotSupported),
+        };
+        match self.changed()?.set_key(path, user) {
+            Ok(()) => return Ok(false),
+            Err(Error::NotEmpty) if user != 0 => {}
+            Err(error) => return Err(status(error)),
+        }
+        if self.reseals.iter().any(|reseal| reseal.user() == user) {
+            return Ok(true);
+        }
+        match self.volume.reseal_begin(path, user).map_err(status)? {
+            Some(reseal) => {
+                self.reseals.push(reseal);
+                Ok(true)
+            }
+            None => Ok(false),
+        }
+    }
+
+    /// Not while changes are refused (`rest_while`), as an owed wipe.
+    fn reseal_owed(&self) -> bool {
+        !self.reseals.is_empty() && !self.resting.is_some_and(|resting| resting())
+    }
+
+    /// The first re-seal's next step; it is over when done or when a step
+    /// fails (the volume's record keeps it owed).
+    fn reseal_step(&mut self) -> Option<ResealStep> {
+        if self.resting.is_some_and(|resting| resting()) || self.reseals.is_empty() {
+            return None;
+        }
+        let mut reseal = self.reseals.remove(0);
+        let user = reseal.user();
+        match self.changed().map(|v| v.reseal_step(&mut reseal)) {
+            Ok(Ok(false)) => {
+                // By turns, if several users' homes are being sealed.
+                self.reseals.push(reseal);
+                None
+            }
+            Ok(Ok(true)) => Some(ResealStep::Done { user, files: reseal.files, others: reseal.others }),
+            Ok(Err(error)) => Some(ResealStep::Stopped { user, status: status(error) }),
+            Err(status) => Some(ResealStep::Stopped { user, status }),
         }
     }
 
@@ -2114,5 +2273,60 @@ pub(crate) mod tests {
         // The volume's own is still there, untouched, for tfstool.
         let own = s.volume.lookup(".clones/own").unwrap();
         assert_eq!(s.volume.read_all(&own).unwrap(), b"the volume's own");
+    }
+
+    /// J29 part 2: a file held for a paged object reads as it was, after
+    /// it is written, cut and removed; let go, a read of the hold fails.
+    /// Directories, links, clones and paths not there are not held.
+    #[test]
+    fn a_held_file_is_read_as_it_was() {
+        let mut s = fresh();
+        let old: Vec<u8> = (0..3 * BLOCK_SIZE as u32 + 7).map(|n| n as u8).collect();
+        s.write("p", 0, &old).unwrap();
+        let (id, size) = s.hold_file("p").unwrap();
+        assert_eq!(size, old.len() as u64);
+        s.write("p", 0, &[9; 100]).unwrap();
+        s.truncate("p", 5).unwrap();
+        s.remove("p").unwrap();
+        s.write("q", 0, &[7; 3 * BLOCK_SIZE]).unwrap();
+        let mut out = vec![0; old.len() + 10];
+        assert_eq!(s.read_held(id, 0, &mut out).unwrap(), old.len());
+        assert_eq!(out[..old.len()], old[..]);
+        assert_eq!(s.read_held(id, BLOCK_SIZE as u64 + 3, &mut out[..10]).unwrap(), 10);
+        assert_eq!(out[..10], old[BLOCK_SIZE + 3..BLOCK_SIZE + 13]);
+        s.release_hold(id);
+        assert!(s.read_held(id, 0, &mut out).is_err());
+        s.make_directory("d").unwrap();
+        assert!(s.hold_file("d").is_err());
+        assert!(s.hold_file("nothing").is_err());
+        assert_eq!(s.hold_file(".clones/x/q"), Err(Status::NotPermitted));
+    }
+
+    /// k88-restart-1: a hold's version, kept as bytes, holds the file
+    /// again in a store mounted anew - while the live tree still has that
+    /// version; NotFound once it is written over or removed.
+    #[test]
+    fn a_held_file_is_held_again_by_its_version_after_a_restart() {
+        let mut s = fresh();
+        let bytes: Vec<u8> = (0..5 * BLOCK_SIZE as u32).map(|n| (n * 7) as u8).collect();
+        s.write("kept", 0, &bytes).unwrap();
+        s.write("written", 0, &bytes).unwrap();
+        s.write("removed", 0, &bytes).unwrap();
+        let ids = ["kept", "written", "removed"].map(|path| s.hold_file(path).unwrap().0);
+        let versions = ids.map(|id| s.held_version(id).unwrap());
+        assert_eq!(s.held_version(999), None);
+        s.write("written", 0, b"new").unwrap();
+        s.remove("removed").unwrap();
+        // The service ends; a new one mounts the disk.
+        let mut s = DiskStore::mount(s.into_device()).unwrap();
+        let (id, size) = s.hold_again("kept", &versions[0]).unwrap();
+        assert_eq!(size, bytes.len() as u64);
+        let mut out = vec![0; bytes.len()];
+        assert_eq!(s.read_held(id, 0, &mut out).unwrap(), bytes.len());
+        assert_eq!(out, bytes);
+        assert_eq!(s.hold_again("written", &versions[1]), Err(Status::NotFound), "another version now");
+        assert_eq!(s.hold_again("removed", &versions[2]), Err(Status::NotFound), "not there");
+        assert_eq!(s.hold_again("kept", &versions[0][..15]), Err(Status::BadRequest));
+        assert_eq!(s.hold_again(".clones/x/kept", &versions[0]), Err(Status::NotPermitted));
     }
 }

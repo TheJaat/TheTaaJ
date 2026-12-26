@@ -138,6 +138,16 @@ pub const ENOMEDIUM: c_int = 123;
 pub const ECANCELED: c_int = 125;
 pub const EOWNERDEAD: c_int = 130;
 pub const ENOTRECOVERABLE: c_int = 131;
+/// Berkeley sockets' own (k264-4): CPython's errno module names them,
+/// and BrokenPipeError is EPIPE or ESHUTDOWN.
+pub const ENOTBLK: c_int = 15;
+pub const EREMOTE: c_int = 66;
+pub const EUSERS: c_int = 87;
+pub const ESOCKTNOSUPPORT: c_int = 94;
+pub const EPFNOSUPPORT: c_int = 96;
+pub const ESHUTDOWN: c_int = 108;
+pub const ETOOMANYREFS: c_int = 109;
+pub const EHOSTDOWN: c_int = 112;
 
 /// Every number this library sets, with what it means - each message
 /// ending in the zero byte that makes it a C string. Where the system
@@ -225,6 +235,14 @@ pub const MESSAGES: &[(c_int, &str)] = &[
     (ECANCELED, "cancelled\0"),
     (EOWNERDEAD, "its owner died holding it\0"),
     (ENOTRECOVERABLE, "broken past repair\0"),
+    (ENOTBLK, "not a block device\0"),
+    (EREMOTE, "the object is remote\0"),
+    (EUSERS, "too many users\0"),
+    (ESOCKTNOSUPPORT, "no such kind of socket\0"),
+    (EPFNOSUPPORT, "no such protocol family\0"),
+    (ESHUTDOWN, "the socket was shut down: nothing more can be sent\0"),
+    (ETOOMANYREFS, "too many references\0"),
+    (EHOSTDOWN, "the machine is down\0"),
 ];
 
 /// What `code` means, as text ending in a zero byte.
@@ -321,9 +339,34 @@ mod tests {
     }
 
     #[test]
+    fn errno_h_says_the_numbers_this_file_does() {
+        // C reads errno.h, the library sets these: one table for both
+        // (k264-4 added eight to each). Every message's number has its
+        // name in the header, with the same number, and the header names
+        // no number without a message.
+        let header = include_str!("../include/errno.h");
+        let mut defined = std::collections::BTreeMap::new();
+        for line in header.lines() {
+            let mut words = line.split_whitespace();
+            if let (Some("#define"), Some(name), Some(value)) = (words.next(), words.next(), words.next()) {
+                if let Ok(number) = value.parse::<c_int>() {
+                    if name.starts_with('E') && name != "ELAST" {
+                        defined.insert(number, name.to_string());
+                    }
+                }
+            }
+        }
+        let listed: std::collections::BTreeSet<c_int> = MESSAGES.iter().map(|(code, _)| *code).filter(|&code| code != 0).collect();
+        assert_eq!(defined.keys().copied().collect::<std::collections::BTreeSet<_>>(), listed);
+        assert_eq!(defined.get(&ESHUTDOWN).map(String::as_str), Some("ESHUTDOWN"));
+        assert_eq!(defined.get(&EHOSTDOWN).map(String::as_str), Some("EHOSTDOWN"));
+    }
+
+    #[test]
     fn the_numbers_are_the_ones_linux_uses() {
         // Spot checks against the values every errno.h on Linux has.
         assert_eq!((ENOENT, EBADF, EACCES, EEXIST, EINVAL, ENOSPC, EROFS), (2, 9, 13, 17, 22, 28, 30));
         assert_eq!((EPIPE, ENOTSOCK, EADDRINUSE, ECONNRESET, ENOTCONN, ETIMEDOUT, ECONNREFUSED, EHOSTUNREACH), (32, 88, 98, 104, 107, 110, 111, 113));
+        assert_eq!((ENOTBLK, EREMOTE, EUSERS, ESOCKTNOSUPPORT, EPFNOSUPPORT, ESHUTDOWN, ETOOMANYREFS, EHOSTDOWN), (15, 66, 87, 94, 96, 108, 109, 112));
     }
 }

@@ -24,13 +24,20 @@
 //! the caller gives, so a file that says it is a day long costs no
 //! more than the limit, and a silence of more than
 //! `SILENCE_MOST_SECONDS` before the next note ends the song (midi-2).
-//! Reading allocates at most `smf::READ_BYTES_MOST`. A SoundFont reader
-//! is the later step.
+//! Reading allocates at most `smf::READ_BYTES_MOST`.
+//!
+//! - `sf2` (audio-k239-k242-1): a SoundFont 2 bank read; given one
+//!   (`Player::with_bank`, `play -b BANK.sf2 SONG.mid`), a note its bank
+//!   has a preset and a region for is played from the bank's samples -
+//!   looped, at its pitch from the sample's root, with the region's
+//!   volume envelope (delay, attack, hold, decay, sustain, release),
+//!   attenuation and pan; any other note as before.
 
 #![cfg_attr(not(test), no_std)]
 
 extern crate alloc;
 
+pub mod sf2;
 pub mod smf;
 mod synth;
 
@@ -68,8 +75,13 @@ impl Error {
 /// A whole file played at `rate`, no more than `limit` frames: the
 /// interleaved stereo samples (the tests', the fuzzer's).
 pub fn render(bytes: &[u8], rate: u32, limit: u64) -> Result<alloc::vec::Vec<i16>, Error> {
+    render_with(bytes, rate, limit, None)
+}
+
+/// `render`, with a SoundFont (audio-k239-k242-1).
+pub fn render_with(bytes: &[u8], rate: u32, limit: u64, bank: Option<sf2::Bank>) -> Result<alloc::vec::Vec<i16>, Error> {
     let song = smf::read(bytes)?;
-    let mut player = Player::new(song, rate, limit);
+    let mut player = Player::with_bank(song, rate, limit, bank);
     let mut out = alloc::vec::Vec::new();
     let mut buffer = [0i16; 2 * 1024];
     loop {

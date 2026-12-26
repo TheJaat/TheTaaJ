@@ -83,7 +83,10 @@ typedef struct {
  * its EPERM (for anything the shell starts: every real-time one), with
  * nothing started. Given before the program's first instruction: it is
  * started stopped, given its priority, then let go. Without either flag
- * a new program starts at the default, whatever this one runs at. */
+ * the new program inherits this process's policy and priority, as POSIX
+ * says: its nice, or its real-time priority and SCHED_FIFO or SCHED_RR
+ * (then started stopped too) - within this program's ceiling, else the
+ * default. */
 #define POSIX_SPAWN_RESETIDS      0x01
 #define POSIX_SPAWN_SETPGROUP     0x02
 #define POSIX_SPAWN_SETSIGDEF     0x04

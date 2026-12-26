@@ -31,7 +31,7 @@
 //! that both suites refuse the same things - the libraries assume their
 //! callers are right.
 
-use alloc::vec;
+use alloc::vec::Vec;
 
 use crate::argon2::Params;
 use crate::suite::Suite;
@@ -586,7 +586,10 @@ impl<const B: u8> Suite for AuditedOn<B> {
             return Err(Error::Length);
         }
         // Monocypher's work area: `memory` blocks of 1 KiB, 8-byte aligned.
-        let mut work = vec![0u64; memory as usize * 128];
+        // Taken, not assumed, as ours (argon2.rs): Memory if not to be had.
+        let mut work: Vec<u64> = Vec::new();
+        work.try_reserve_exact(memory as usize * 128).map_err(|_| Error::Memory)?;
+        work.resize(memory as usize * 128, 0);
         // SAFETY: see above; `work` is `memory` KiB of u64s.
         unsafe {
             __taaj_audited_argon2id(

@@ -205,6 +205,39 @@ impl TextField {
         }
     }
 
+    /// The selected text, if anything is selected (k275-capi-2: what a
+    /// copy or cut hands the clipboard).
+    pub fn selected_text(&self) -> Option<String> {
+        let (from, to) = self.selection()?;
+        Some(self.text[from..to].iter().collect())
+    }
+
+    /// The selection taken out (a cut): whether there was one.
+    pub fn delete_selection(&mut self) -> bool {
+        let took = self.take_selection();
+        self.follow();
+        took
+    }
+
+    /// Text put in at the cursor, over the selection (a paste): one
+    /// line, so a line end or a tab is a space and other control
+    /// characters are dropped; what does not fit in `max` is left out.
+    /// Whether the text changed. Linear in the text: the field is split
+    /// at the cursor once, not shifted per character (a 64 KiB paste).
+    pub fn insert(&mut self, text: &str) -> bool {
+        let took = self.take_selection();
+        let tail = self.text.split_off(self.cursor);
+        let room = self.max.saturating_sub(self.text.len() + tail.len());
+        let before = self.text.len();
+        let typed = text.chars().filter(|&c| c != '\r').map(|c| if c == '\n' || c == '\t' { ' ' } else { c }).filter(|c| !c.is_control());
+        self.text.extend(typed.take(room));
+        self.cursor = self.text.len();
+        let added = self.cursor > before;
+        self.text.extend(tail);
+        self.follow();
+        took || added
+    }
+
     fn take_selection(&mut self) -> bool {
         match self.selection() {
             Some((from, to)) => {

@@ -362,6 +362,9 @@ fn ready<D: BlockDevice>(mut store: DiskStore<D>, sectors: u64, discards: Option
             println!("[fs] the disk takes discards: units of {granularity} sectors, up to {max} a request");
         }
         store.set_discard(true);
+        // Told while no request comes (j115-commit-2): the serve loop's
+        // `discard_step`, not each commit's.
+        store.set_discard_later(true);
     }
     Ok(store)
 }
@@ -856,7 +859,8 @@ impl Unlocking {
 
 /// One Argon2id run, whatever the name (64 MiB of this service's
 /// memory, for the time it takes), then the password wiped. The name is
-/// not logged.
+/// not logged. If the 64 MiB cannot be had then, the answer is MEMORY
+/// (k109-repair-1): the log-in says to try again, and nothing opens.
 fn unlock_with(device: DiskDevice, name: &str, mut password: Vec<u8>) -> Opened {
     let started = taaj::monotonic_ns();
     let opened = lock::unlock(device, TaajCrypto, name, &password, taaj::sealed::derive);
@@ -936,7 +940,10 @@ impl serve::Extra<DiskStore<Cache<Sealed<DiskDevice, TaajCrypto>>>> for Unlocked
 
     fn between(&mut self, store: &mut DiskStore<Cache<Sealed<DiskDevice, TaajCrypto>>>) {
         let Some((hold, kept)) = self.hold.as_mut() else { return };
-        let sealed = store.device().device();
+        // (The cache's device behind its lock, J78: held for these two
+        // looks only.)
+        let device = store.device().device();
+        let sealed = &*device;
         let now = sealed.generation();
         if now > *kept && keep_key(*hold, sealed) {
             *kept = now;

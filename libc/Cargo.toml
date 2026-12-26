@@ -17,6 +17,10 @@ taaj = { package = "user", path = "../user" }
 abi = { path = "../kernel/abi" }
 # malloc's size classes and per-thread caches (heap::pieces, J88).
 heap = { path = "../heap" }
+# The shell's order for a command - root, /bin, /system/bin - as
+# posix_spawnp and the exec family's default (j99-system-2): one list,
+# lineedit::complete::COMMAND_DIRECTORIES.
+lineedit = { path = "../lineedit" }
 # taaj/window.h (c-window-1): the window protocol's events and limits,
 # and the rectangle damage is clipped with - both already under taaj.
 gfx = { path = "../gfx" }

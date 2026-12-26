@@ -1,0 +1,17 @@
+--- a/vt/pdcscrn.c
++++ b/vt/pdcscrn.c
+@@ -8,6 +8,14 @@
+ #include <termios.h>
+ #include <sys/ioctl.h>
+ 
++/* TheTaaJ (ports/pdcurses): POSIX puts _POSIX_VDISABLE, the c_cc value
++   that turns a special key off, in unistd.h; TheTaaJ's libc has none
++   yet (its terminal keeps c_cc but acts on none of it: termios.h).
++   Linux's value, 0. */
++#ifndef _POSIX_VDISABLE
++#define _POSIX_VDISABLE 0
++#endif
++
+ static struct termios orig_term;
+ #endif
+ 

@@ -14,8 +14,12 @@
 //! slots themselves are TaajFS's (`taajfs::slots`, `seal::Sealed`).
 //!
 //! Argon2id is given, as `derive`: it runs where the caller can afford
-//! 64 MiB, and nothing here depends on how. The password is never kept:
-//! it goes to `derive`, and the caller wipes its copy.
+//! 64 MiB, and nothing here depends on how. It may find no 64 MiB to be
+//! had at that moment (None): the answer is then MEMORY, never WRONG -
+//! the log-in says to try again and the password is not counted against
+//! the user - and nothing is opened or written with a key not derived.
+//! The password is never kept: it goes to `derive`, and the caller wipes
+//! its copy.
 
 use taajfs::seal::{Crypto, OpenError, Sealed, VolumeKey};
 use taajfs::slots::{Costs, NEW_COSTS};
@@ -45,6 +49,9 @@ pub const LOCKED: u8 = 8;
 pub const DISK: u8 = 9;
 /// Not a name of 1 to 64 bytes, or a password of 1 to 1024.
 pub const BAD: u8 = 10;
+/// The password's Argon2id could not have its memory at that moment
+/// (64 MiB of the service's): nothing opened or written; try again.
+pub const MEMORY: u8 = 11;
 
 /// State's answer: what the disk is.
 pub const STATE_PLAIN: u8 = 0;
@@ -71,6 +78,7 @@ pub fn describe(status: u8) -> &'static str {
         LOCKED => "the disk is locked until someone logs in",
         DISK => "the disk failed the write",
         BAD => "a name of 1 to 64 bytes and a password of 1 to 1024",
+        MEMORY => "no memory for the password's check just now (64 MiB): try again",
         _ => "an answer this program does not know",
     }
 }
@@ -94,24 +102,40 @@ pub fn open_status(error: &OpenError) -> u8 {
 /// The locked disk opened by `name`'s `password`: the volume's device
 /// unlocked, or the status and the device again for the next try. One
 /// `derive` run whatever the name (`Sealed::try_open_user`), with a new
-/// slot's costs for a name with no slot.
+/// slot's costs for a name with no slot. A run that had no memory
+/// (`derive` None, for a real slot's run or a name's with none alike) is
+/// MEMORY whatever the open made of the key put in its place: so no
+/// disk is ever opened by anything but a password's Argon2id, and a
+/// user is not told "wrong" for the machine's want of memory.
 pub fn unlock<D: BlockDevice, C: Crypto>(
     device: D,
     crypto: C,
     name: &str,
     password: &[u8],
-    mut derive: impl FnMut(&[u8], &Costs, &[u8; 16]) -> [u8; 32],
+    mut derive: impl FnMut(&[u8], &Costs, &[u8; 16]) -> Option<[u8; 32]>,
 ) -> Result<Sealed<D, C>, (u8, Option<&'static str>, D)> {
     if !valid(name, Some(password)) {
         return Err((BAD, None, device));
     }
-    Sealed::try_open_user(device, crypto, name, NEW_COSTS, |costs, salt| derive(password, costs, salt)).map_err(|(error, device)| {
-        let why = match error {
-            OpenError::Damaged(why) => Some(why),
-            _ => None,
-        };
-        (open_status(&error), why, device)
-    })
+    let mut short = false;
+    let opened = Sealed::try_open_user(device, crypto, name, NEW_COSTS, |costs, salt| {
+        derive(password, costs, salt).unwrap_or_else(|| {
+            short = true;
+            [0; 32]
+        })
+    });
+    match opened {
+        Ok(sealed) if short => Err((MEMORY, None, sealed.into_inner())),
+        Ok(sealed) => Ok(sealed),
+        Err((_, device)) if short => Err((MEMORY, None, device)),
+        Err((error, device)) => {
+            let why = match error {
+                OpenError::Damaged(why) => Some(why),
+                _ => None,
+            };
+            Err((open_status(&error), why, device))
+        }
+    }
 }
 
 /// The name in the file service's hold (K146) under which it keeps the
@@ -165,13 +189,15 @@ pub fn key_to_keep<D: BlockDevice, C: Crypto>(sealed: &Sealed<D, C>, out: &mut [
 
 /// `name`'s slot made, or its password changed: the master key wrapped
 /// under `password`'s Argon2id with a new slot's costs and `salt` (new
-/// and random, the caller's), and committed before the answer.
+/// and random, the caller's), and committed before the answer. A run
+/// that had no memory (`derive` None) is MEMORY, and nothing is written:
+/// the master key is never wrapped under a key not derived.
 pub fn add_slot<D: BlockDevice, C: Crypto>(
     store: &mut DiskStore<Cache<Sealed<D, C>>>,
     name: &str,
     password: &[u8],
     salt: [u8; 16],
-    derive: impl FnOnce(&[u8], &Costs, &[u8; 16]) -> [u8; 32],
+    derive: impl FnOnce(&[u8], &Costs, &[u8; 16]) -> Option<[u8; 32]>,
 ) -> u8 {
     if !valid(name, Some(password)) {
         return BAD;
@@ -179,7 +205,7 @@ pub fn add_slot<D: BlockDevice, C: Crypto>(
     if !store.device().device().has_user_slots() {
         return PLAIN;
     }
-    let mut wrap_key = derive(password, &NEW_COSTS, &salt);
+    let Some(mut wrap_key) = derive(password, &NEW_COSTS, &salt) else { return MEMORY };
     let changed = store.change_device(|cache| cache.device_mut().set_user_slot(name, &wrap_key, NEW_COSTS, salt), |cache| cache.device().user_slots_pending());
     wrap_key.fill(0);
     match changed {
@@ -272,10 +298,10 @@ mod tests {
 
     /// The stand-in Argon2id: the password and salt mixed; each run
     /// counted.
-    fn derive_counting(runs: &Rc<RefCell<Vec<Costs>>>) -> impl FnMut(&[u8], &Costs, &[u8; 16]) -> [u8; 32] + '_ {
+    fn derive_counting(runs: &Rc<RefCell<Vec<Costs>>>) -> impl FnMut(&[u8], &Costs, &[u8; 16]) -> Option<[u8; 32]> + '_ {
         move |password, costs, salt| {
             runs.borrow_mut().push(*costs);
-            key(password, salt)
+            Some(key(password, salt))
         }
     }
 
@@ -283,6 +309,11 @@ mod tests {
         let mut out = [0u8; 32];
         toy().blake2b(&mut out, salt, password);
         out
+    }
+
+    /// `derive` as a caller passes it: the stand-in, always had.
+    fn had(password: &[u8], _: &Costs, salt: &[u8; 16]) -> Option<[u8; 32]> {
+        Some(key(password, salt))
     }
 
     /// A locked disk of `blocks`, its first user `name`.
@@ -323,7 +354,7 @@ mod tests {
 
     #[test]
     fn slots_are_added_changed_and_removed_through_the_store() {
-        let sealed = unlock(locked("ann", b"pw"), toy(), "ann", b"pw", |p, _, s| key(p, s)).ok().unwrap();
+        let sealed = unlock(locked("ann", b"pw"), toy(), "ann", b"pw", had).ok().unwrap();
         let mut store = mounted(sealed);
         // Held changes are committed with the slot: a file written and
         // not yet committed is there after.
@@ -332,41 +363,41 @@ mod tests {
         // Each OK is written before the answer: also a change right
         // after another, which needs a second commit (TheJat-WSL 174).
         let written = |store: &DiskStore<Cache<Sealed<MemDevice, Toy>>>| !store.device().device().user_slots_pending();
-        assert_eq!(add_slot(&mut store, "bob", b"bobs", [2; 16], |p, _, s| key(p, s)), OK);
+        assert_eq!(add_slot(&mut store, "bob", b"bobs", [2; 16], had), OK);
         assert!(written(&store));
-        assert_eq!(add_slot(&mut store, "bob", b"", [2; 16], |p, _, s| key(p, s)), BAD);
+        assert_eq!(add_slot(&mut store, "bob", b"", [2; 16], had), BAD);
         assert_eq!(remove_slot(&mut store, "zed"), NO_SUCH);
         assert_eq!(remove_slot(&mut store, "ann"), OK);
         assert!(written(&store));
         assert_eq!(remove_slot(&mut store, "bob"), LAST);
         // A changed password: the old one no longer opens it.
-        assert_eq!(add_slot(&mut store, "bob", b"new", [3; 16], |p, _, s| key(p, s)), OK);
+        assert_eq!(add_slot(&mut store, "bob", b"new", [3; 16], had), OK);
         assert!(written(&store));
         let device = store.into_device().into_device().into_inner();
-        let Err((WRONG, _, device)) = unlock(device, toy(), "bob", b"bobs", |p, _, s| key(p, s)) else { panic!("the old password") };
-        let Err((WRONG, _, device)) = unlock(device, toy(), "ann", b"pw", |p, _, s| key(p, s)) else { panic!("a removed user") };
-        let sealed = unlock(device, toy(), "bob", b"new", |p, _, s| key(p, s)).ok().expect("the new password");
+        let Err((WRONG, _, device)) = unlock(device, toy(), "bob", b"bobs", had) else { panic!("the old password") };
+        let Err((WRONG, _, device)) = unlock(device, toy(), "ann", b"pw", had) else { panic!("a removed user") };
+        let sealed = unlock(device, toy(), "bob", b"new", had).ok().expect("the new password");
         let mut store = mounted(sealed);
         let mut out = [0u8; 8];
         assert_eq!(store.read("held", 0, &mut out), Ok(4));
         // Every slot: the 33rd is refused.
         for n in 1..taajfs::slots::SLOTS_MAX {
-            assert_eq!(add_slot(&mut store, &alloc::format!("u{n}"), b"p", [n as u8; 16], |p, _, s| key(p, s)), OK);
+            assert_eq!(add_slot(&mut store, &alloc::format!("u{n}"), b"p", [n as u8; 16], had), OK);
         }
-        assert_eq!(add_slot(&mut store, "one-more", b"p", [0; 16], |p, _, s| key(p, s)), FULL);
+        assert_eq!(add_slot(&mut store, "one-more", b"p", [0; 16], had), FULL);
     }
 
     #[test]
     fn a_plain_disk_has_no_slots_and_no_lock() {
         let mut plain = MemDevice::new(256);
         taajfs::format_volume(&mut plain, 256).unwrap();
-        let Err((PLAIN, None, _)) = unlock(plain, toy(), "ann", b"pw", |p, _, s| key(p, s)) else { panic!("a plain disk unlocked") };
+        let Err((PLAIN, None, _)) = unlock(plain, toy(), "ann", b"pw", had) else { panic!("a plain disk unlocked") };
         // A key's encrypted volume, served as an encrypted one: no slots.
         let mut sealed = Sealed::create(MemDevice::new(512), toy(), 512, &[3; 32], ID, "a key", &[0; 72]).unwrap();
         let total = sealed.blocks();
         format_encrypted(&mut sealed, total, ID).unwrap();
         let mut store = mounted(sealed);
-        assert_eq!(add_slot(&mut store, "ann", b"pw", [1; 16], |p, _, s| key(p, s)), PLAIN);
+        assert_eq!(add_slot(&mut store, "ann", b"pw", [1; 16], had), PLAIN);
         assert_eq!(remove_slot(&mut store, "ann"), PLAIN);
     }
 
@@ -389,7 +420,7 @@ mod tests {
         assert_eq!(store.read("etc-note", 0, &mut out), Ok(6));
         assert_eq!(&out[..6], b"inside");
         // Its slots change as after a log-in.
-        assert_eq!(add_slot(&mut store, "bob", b"b", [2; 16], |p, _, s| key(p, s)), OK);
+        assert_eq!(add_slot(&mut store, "bob", b"b", [2; 16], had), OK);
         let device = store.into_device().into_device().into_inner();
         // Each wrong thing kept: refused, forgotten, the device back.
         let mut other_master = kept;
@@ -415,10 +446,55 @@ mod tests {
 
     #[test]
     fn every_status_has_words_of_its_own() {
-        let all: Vec<&str> = (0..=BAD).map(describe).collect();
+        let all: Vec<&str> = (0..=MEMORY).map(describe).collect();
         for (i, words) in all.iter().enumerate() {
             assert!(!all[..i].contains(words), "{i}: {words}");
         }
         assert_eq!(describe(200), "an answer this program does not know");
+    }
+
+    /// Argon2id that found no memory (k109-repair-1): MEMORY, for a real
+    /// name and an unknown one alike, the device given back, nothing
+    /// opened - not even a slot whose key is the zeros put in the run's
+    /// place - and the next try with memory opens it.
+    #[test]
+    fn a_run_with_no_memory_is_memory_never_wrong_and_opens_nothing() {
+        let short = |_: &[u8], _: &Costs, _: &[u8; 16]| None;
+        let device = locked("ann", b"pw");
+        let Err((MEMORY, None, device)) = unlock(device, toy(), "ann", b"pw", short) else { panic!("the right password, no memory") };
+        let Err((MEMORY, None, device)) = unlock(device, toy(), "zed", b"pw", short) else { panic!("an unknown name, no memory") };
+        // A slot made under the zeros (what k109-2's `derive` gave on its
+        // error path): the open it allows is still MEMORY, and the device
+        // is given back whole.
+        let sealed = unlock(device, toy(), "ann", b"pw", had).ok().unwrap();
+        let mut store = mounted(sealed);
+        let changed = store.change_device(|cache| cache.device_mut().set_user_slot("zero", &[0; 32], NEW_COSTS, [5; 16]), |cache| cache.device().user_slots_pending());
+        assert!(matches!(changed, Ok(Ok(()))));
+        let device = store.into_device().into_device().into_inner();
+        let Err((MEMORY, None, device)) = unlock(device, toy(), "zero", b"anything", short) else { panic!("a zeros slot opened by a run with no memory") };
+        let sealed = unlock(device, toy(), "ann", b"pw", had).ok().expect("with memory, the password opens it");
+        let mut store = mounted(sealed);
+        let mut out = [0u8; 16];
+        assert_eq!(store.read("etc-note", 0, &mut out), Ok(6));
+    }
+
+    /// A slot change whose run found no memory writes nothing: the master
+    /// key is never wrapped under a key not derived (k109-2's error path
+    /// would have wrapped it under the zeros, which anyone holding the
+    /// disk could unwrap).
+    #[test]
+    fn a_slot_change_with_no_memory_writes_nothing() {
+        let sealed = unlock(locked("ann", b"pw"), toy(), "ann", b"pw", had).ok().unwrap();
+        let mut store = mounted(sealed);
+        let before = store.device().device().generation();
+        assert_eq!(add_slot(&mut store, "bob", b"bobs", [2; 16], |_, _, _| None), MEMORY);
+        assert_eq!(add_slot(&mut store, "ann", b"new", [3; 16], |_, _, _| None), MEMORY);
+        assert_eq!(store.device().device().generation(), before, "nothing committed");
+        assert_eq!(store.device().device().user_slots(), 1);
+        assert!(!store.device().device().user_slots_pending());
+        let device = store.into_device().into_device().into_inner();
+        let Err((WRONG, _, device)) = unlock(device, toy(), "bob", b"bobs", had) else { panic!("bob was never added") };
+        let Err((WRONG, _, device)) = unlock(device, toy(), "ann", b"new", had) else { panic!("ann's password unchanged") };
+        unlock(device, toy(), "ann", b"pw", had).ok().expect("ann's old password");
     }
 }

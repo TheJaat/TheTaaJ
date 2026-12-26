@@ -49,7 +49,8 @@ fn what_is_wrong_is_said_with_its_line() {
         ("protocol a 1\nrequest A 1\n    x: u8\n    x: u8", 4, "a second field of that name"),
         ("protocol a 1\nrequest A 1\n    handle h\n    x: u8", 4, "fields come before handles"),
         ("protocol a 1\nrequest A 1\n    t: text\n    x: u8", 4, "nothing may follow a field that takes the rest"),
-        ("protocol a 1\nrequest A 1\n    what", 3, "NAME: TYPE, or handle NAME"),
+        ("protocol a 1\nrequest A 1\n    what", 3, "NAME: TYPE [secret], or handle NAME"),
+        ("protocol a 1\nrequest A 1\n    x: bytes hidden", 3, "NAME: TYPE [secret], or handle NAME"),
         ("protocol a 1\nsomething", 2, "protocol, request or reply"),
         ("# nothing", 0, "no protocol line"),
     ] {
@@ -112,4 +113,23 @@ fn names_the_written_out_code_uses_are_refused() {
     // A fixed-size field's C parameter has no length: that name is free.
     assert!(parse("# A.\nprotocol p 1\n# B.\nrequest R 1\n    size: u8\n    size_length: u8\n").is_ok());
     assert!(parse("# A.\nprotocol p 1\n# B.\nrequest R 1\n    data: bytes\n").is_ok());
+}
+
+#[test]
+fn a_secret_field_is_never_formatted() {
+    // k218-wifi-2: wlan's passphrases. The same layout (signature), and
+    // a Debug of the message's own that shows the length alone.
+    let text = "# A.\nprotocol p 1\n# B.\nrequest Join 1\n    ssid: bytes8\n    passphrase: bytes secret\n    handle answer\n";
+    let p = parse(text).unwrap();
+    assert!(p.messages[1].fields[1].secret && !p.messages[1].fields[0].secret);
+    assert_eq!(p.messages[1].signature(), "Join 1 ssid:bytes8 passphrase:bytes &answer");
+    let written = rust(&p);
+    assert!(written.contains("#[derive(Clone, Copy, PartialEq, Eq)]\npub struct Join<'a> {"), "{written}");
+    assert!(written.contains("impl<'a> core::fmt::Debug for Join<'a> {"));
+    assert!(written.contains(".field(\"passphrase\", &format_args!(\"<{} bytes, not shown>\", self.passphrase.len()))"));
+    assert!(written.contains(".field(\"ssid\", &self.ssid)"));
+    assert!(page(&p).contains("| passphrase | bytes (secret: never formatted) |"));
+    // Without `secret`, as before.
+    let plain = rust(&parse(&text.replace(" secret", "")).unwrap());
+    assert!(plain.contains("#[derive(Debug, Clone, Copy, PartialEq, Eq)]\npub struct Join<'a> {") && !plain.contains("not shown"));
 }

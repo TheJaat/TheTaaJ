@@ -85,10 +85,20 @@ pub struct Net {
 }
 
 const REPLY_MAX: usize = 1 + max(
-    max(max(Info::SIZE, FILTER_MAX), INFO6_MAX),
+    max(max(Info::SIZE + SHARDS_INFO, FILTER_MAX), INFO6_MAX),
     max(max(net::HOSTS_ADDRESSES_MAX * 16, ::net::dns::NAME_MAX + 2), max(net::INTERFACES_MAX * net::Interface::SIZE, net::ROUTES_LINES_MAX * net::Route::SIZE)),
 );
 const INFO6_MAX: usize = 32 + net::INFO6_ADDRESSES_MAX * net::INFO6_ADDRESS;
+/// The most shards INFO's answer tells of (K203 step 3), after the Info:
+/// a byte, how many, and each one's connections in two.
+pub const SHARDS_INFO_MAX: usize = 16;
+pub const SHARDS_INFO: usize = 1 + 2 * SHARDS_INFO_MAX;
+
+/// INFO's shards (K203 step 3), from the bytes after its Info.
+fn shards_of(tail: &[u8]) -> alloc::vec::Vec<usize> {
+    let Some((&count, loads)) = tail.split_first() else { return alloc::vec::Vec::new() };
+    loads.chunks_exact(2).take(usize::from(count)).map(|load| usize::from(u16::from_le_bytes([load[0], load[1]]))).collect()
+}
 
 const fn max(a: usize, b: usize) -> usize {
     if a > b { a } else { b }
@@ -223,7 +233,17 @@ impl Net {
     pub fn info(&self) -> Result<Info, NetError> {
         let mut reply = [0u8; REPLY_MAX];
         let length = self.call(&[net::INFO], None, 0, &mut reply)?;
-        Info::from_bytes(&reply[1..1 + length]).ok_or(NetError::Refused(net::BAD_REQUEST))
+        // (The shards after it: `shards`.)
+        Info::from_bytes(&reply[1..1 + length.min(Info::SIZE)]).ok_or(NetError::Refused(net::BAD_REQUEST))
+    }
+
+    /// The network service's shards (K203 step 3): each one's connections
+    /// now, one per thread that serves connections. Empty from a service
+    /// that does not say.
+    pub fn shards(&self) -> Result<alloc::vec::Vec<usize>, NetError> {
+        let mut reply = [0u8; REPLY_MAX];
+        let length = self.call(&[net::INFO], None, 0, &mut reply)?;
+        Ok(shards_of(&reply[1 + Info::SIZE.min(length)..1 + length]))
     }
 
     /// Asks the time server at `port` on `to`, and sets the clock (K156):

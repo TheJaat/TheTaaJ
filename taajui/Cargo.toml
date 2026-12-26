@@ -1,0 +1,23 @@
+[package]
+name = "taajui"
+version = "0.1.0"
+edition = "2021"
+description = "libtaajui: TheTaaJ's window toolkit for C programs (K275) - gui::ui's C names, include/taaj/ui.h"
+publish = false
+
+[lib]
+# libtaajui.a, linked into a C program before libc.a. The Makefile
+# (taajui64, taajui-aarch64) makes its Rust runtime private to it
+# (TAAJUI_PRIVATE): only the taaj_ui_* names are left for the program.
+name = "taajui"
+path = "src/lib.rs"
+crate-type = ["staticlib"]
+test = false
+
+[dependencies]
+# The toolkit, with its C names (gui::ui, the `c` feature). Its tests
+# run on the host: cd gui && cargo test --features c.
+gui = { path = "../gui", features = ["c"] }
+
+# The profiles are in .cargo/config.toml (repro-1), as libc's are: this
+# crate is a member of the workspace at the tree's top.

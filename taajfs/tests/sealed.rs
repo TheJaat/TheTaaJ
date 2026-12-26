@@ -1316,6 +1316,11 @@ fn a_wiped_removal_on_an_encrypted_volume_says_it_only_removed() {
     v.put("disk.key", &pattern(32, 9)).unwrap();
     assert_eq!(v.delete_wiped("disk.key").unwrap(), Wiped::Sealed);
     assert!(v.lookup("disk.key").is_err());
+    // Begun (k184-wipe-1): the same, nothing owed.
+    v.put("other.key", &pattern(32, 8)).unwrap();
+    assert_eq!(v.delete_wiped_begin("other.key").unwrap(), taajfs::WipeBegun::Sealed);
+    assert!(v.lookup("other.key").is_err());
+    assert!(v.wipe_owed_start().unwrap().is_none());
     let mut v = mounted(&crypto, disk(v)).unwrap();
     assert!(v.lookup("disk.key").is_err());
     assert_eq!(v.wipe_owed().unwrap(), None);
