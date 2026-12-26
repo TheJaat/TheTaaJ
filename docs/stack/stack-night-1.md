@@ -768,6 +768,88 @@ checkboot-leftovers-1 1f843fe1b, and k236-video-3 bceb60fa3 (in g7).
 Of the OUT branches, only j78-cache-1 is an ancestor, through
 j78-cache-2, as allowed.
 
+### Fixes found by the checks after the merges
+
+- **kernel64 did not build** (TheKernel cbd9c7df). swap-limits-1's
+  `forget` (K291's FORGET) read `self.key` and `self.pager` as plain
+  fields, but k88-restart-1 made them an AtomicU64 and an
+  IrqLock<Object>. It now uses `key.load` and `pager_end()`: the pager
+  as it is now, with no lock held while sending. An unused `MapError`
+  import in mm.rs is gone too.
+- **boot64-test's iso64: "Disk full"** (a94ebd850). The stripped kernel,
+  with its programs, is 16,799,960 bytes, past the 16 MiB x86 ESP.
+  - ESP64_KIB is now 32768, as AArch64's and El Torito's most.
+  - big64-test's ESP (the same kernel) uses ESP64_KIB, not its own 16384.
+  - The installer's ESP was 32 MiB already.
+
+### Checks (on a94ebd850)
+
+- **Builds, no warnings:** user64, kernel64 (after cbd9c7df),
+  user-aarch64, kernel-aarch64, kernel-riscv64.
+- **idl-check:** passed.
+- **journal-check:** 170 unnumbered entries, each its own, each with its
+  testing note.
+- **lanes-check: FAILS** with "K296 is open and in no lane". tpm-crb-1
+  (TheJat-WSL's) added the K296 row in era-29.md but no lane. The same
+  failure is on origin/tpm-crb-1 and origin/stack-g7-1. Not fixed here:
+  lanes are not this stack's to assign.
+- **`make -nk test64`:** the only failure is git64's known `-n` failure.
+  It now shows through vplay-run64-test, whose `+$(MAKE) run-disk` runs
+  even under -n.
+- **Duplicates:**
+  - no call number repeated (114 consts, LAST 115);
+  - no idl request number repeated (24 files);
+  - abi.lock has no repeated (protocol, version, number);
+  - gui's event kinds are all different (27);
+  - display's 32-34 are SCALE, SUBPIXEL, MOUSE_KEYS_SPEED.
+- **Host tests:** all pass.
+
+  | Crate | Tests |
+  |---|---|
+  | kernel64 lib | 1183 |
+  | abi | 140 |
+  | gui | 407 |
+  | devices | 235 |
+  | virtio | 117 |
+  | console | 110 |
+  | fileserver | 277 |
+  | swapkeep | 13 |
+  | usb | 157 |
+  | hda | 108 |
+  | bluetooth | 308 |
+  | heap | 30 |
+  | taajfs | 545 |
+  | protocols | 54 |
+  | servicefile | 62 |
+  | tpm2 | 26 |
+  | registry | 37 |
+  | net | 185 + 13 |
+
+  libc-test passed. The known test-only warnings remain: usb 2,
+  taajfs 2.
+
+### Smoke boots (under the lock, one at a time)
+
+- **boot64-test:**
+  - The first run stopped at iso64's "Disk full" (16 s).
+  - After a94ebd850, its one rerun **passed** (708 s). That also proves
+    the `services` 512-byte fix: EXPECT_NAMES matched up to
+    `efi efi.look`.
+  - checkboot-leftovers-1's rule on that log
+    (`ps-leftovers.awk`): **pass**.
+- **aarch64-test: passed** (215 s). It includes the plain boot's K91 and
+  no-thermal-zones lines.
+- **gui64-test: passed** (292 s). This run already used the 32 MiB ESP.
+- **Threads selftest churn:** "200 threads spawned and reaped, nothing
+  leaked". No NMI or stall line names `Scheduler::offer` or
+  `schedule_as`.
+- **Not run here (for the full test):**
+  - riscv64-test's `big` boot (K91 x K175) and numa64 /
+    aarch64-numa-test (K256 x K175 in frame.rs);
+  - s390x-test (nic's ccw card on k228-mq-1);
+  - pagerrestart64-test, swaplimit64-test;
+  - the video tests.
+
 ## Checks at the end (on bb8798eb3 and before it)
 
 - `make user64 kernel64 user-aarch64 kernel-aarch64`: built, no warning.
