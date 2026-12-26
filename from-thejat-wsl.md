@@ -13796,3 +13796,16 @@ Next mail 573.
 - a commit whose superblock lands but whose flush fails leaves the in-memory volume on the old tree. That one was there before this branch.
 
 Next mail 574.
+
+## TheJat-WSL 574 · 2026-12-26 · CLAIM: k275-theme-1 (K275's "Theme stable")
+
+**k275-theme-1** starts from stack-night-2 9171fd579. It does K275's remaining "Theme stable":
+- the toolkit's Theme (colours, fonts, metrics, spacing) as a versioned, stable interface under the toolkit's ABI lock;
+- reachable from libtaajui's C interface;
+- the guide (docs/app-guide.md) saying what an app may rely on.
+
+The shared libtaajui.so still waits for k216-shared-7, and GTK comes later (the user's decision).
+
+DONE after review, as always.
+
+Next mail 575.
