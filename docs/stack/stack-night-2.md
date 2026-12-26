@@ -687,3 +687,26 @@ LOG 9, GROUP 10, ERROR_ELSEWHERE 11, CODE 12, EXEC 20).
   ESRCH and the child runs on; a group of its own stopped and continued
   is ctty.c's `group` check (k45). Proof: boot64-test passed on the
   rerun (735 s).
+
+## keyd-lock-1's kernel: this merge against TheJat-WSL's (mail 532)
+
+TheJat-WSL resolved the same conflict in TheKernel 6e5d72df and b8bde49e
+(inside ecdsa-keyd-1's kernel 6dc35411): `Bytes::grow_to` and
+`Bytes::remove_range`, ipc.rs's register messages as Bytes. Compared with
+this merge's (ca3844154, kernel ec7b43c4):
+- ipc.rs: the same (send_regs and put_back reserve a Bytes and push);
+  only the import differs.
+- grow_to: the same move-and-wipe, but **this merge's is kept**: it
+  takes the new block with `Bytes::reserved` (a fallible reserve) and
+  says false when the heap has no room, and the stream's join then
+  leaves the message unjoined (`Err(message)`, queued as its own); theirs
+  uses `Vec::with_capacity`, which on a full kernel heap is an
+  allocation failure, not a refusal.
+- cut / remove_range: the same copy, volatile wipe, fence and truncate;
+  this one clamps its range where theirs asserts. Kept (its only caller
+  passes 1..capacity, within the length).
+- Their test checks that the old block's bytes were wiped (the ZEROED
+  counter) as it grows; that assertion is added to this merge's test
+  (kernel channel tests: 21 passed).
+When ecdsa-keyd-1 is merged below, its kernel's versions of these lines
+give way to these.
