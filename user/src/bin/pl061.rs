@@ -114,9 +114,7 @@ fn main() -> i64 {
         Ok(line) => line,
         Err(error) => {
             println!("[pl061] no line ({error:?}): nothing to wait for");
-            loop {
-                taaj::sleep(1000 * abi::TICKS_PER_SECOND);
-            }
+            taaj::sleep_forever()
         }
     };
     println!("[pl061] waiting on line {} for its pins", info.interrupt);

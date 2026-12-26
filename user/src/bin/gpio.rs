@@ -229,9 +229,7 @@ fn main() -> i64 {
     let mut handles = [0u64; 1];
     loop {
         let Ok((n, count)) = taaj::receive(requests, &mut message, &mut handles) else {
-            loop {
-                taaj::sleep(1000 * abi::TICKS_PER_SECOND);
-            }
+            taaj::sleep_forever()
         };
         match (acpi_pins::watch_of(&message[..n]), count) {
             (Some((pin, path)), 1) => {

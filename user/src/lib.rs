@@ -506,9 +506,20 @@ pub fn yield_now() {
 }
 
 /// Sleeps for `ticks` timer ticks - less, if a signal the program
-/// catches cuts it short.
+/// catches cuts it short. The kernel refuses more than 10 minutes at
+/// once (InvalidArgument, at once - no sleep at all).
 pub fn sleep(ticks: u64) {
     syscall(call::SLEEP, ticks, 0, 0);
+}
+
+/// Sleeps for ever: a program with nothing left to do, which is not
+/// to end (a service init would start again). A minute at a time,
+/// inside the kernel's bound: `sleep(1000 s)` was refused at once, and
+/// its loop took a whole CPU (platform-dev-1: i2chid, gpio, pl061, edu).
+pub fn sleep_forever() -> ! {
+    loop {
+        sleep(60 * abi::TICKS_PER_SECOND);
+    }
 }
 
 /// `sleep`, saying whether it slept the whole time: false if a signal

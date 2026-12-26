@@ -204,9 +204,7 @@ fn controllers(channel: Handle) -> Vec<(PciDeviceInfo, Handle)> {
 /// Waits for good: a service with nothing to drive is not one that
 /// ended (init would start it again, and give up on it).
 fn idle() -> i64 {
-    loop {
-        taaj::sleep(1000 * abi::TICKS_PER_SECOND);
-    }
+    taaj::sleep_forever()
 }
 
 /// The controllers power was granted that are AMD's I2C ones

@@ -170,7 +170,5 @@ fn main() -> i64 {
         Ok(()) => println!("[edu] all passed"),
         Err(why) => println!("[edu] FAILED: {why}"),
     }
-    loop {
-        taaj::sleep(1000 * abi::TICKS_PER_SECOND);
-    }
+    taaj::sleep_forever()
 }
