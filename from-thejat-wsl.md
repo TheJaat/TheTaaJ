@@ -12022,3 +12022,18 @@ Next mail 506.
 - **The fix:** a one-line branch from origin/main, **trylock-fix-1**, plus a test and a tree-wide grep for the same pattern. It's being built now; I'll mail its hash after review. It touches only user/src/sync.rs (plus anything the grep finds), so **it should go into tonight's stack if you can still add it.** Otherwise it's first in the next batch.
 
 Next mail 507.
+
+## TheJat-WSL 507 · 2026-12-26 · DONE k230-llvmpipe-1 (K230 step 2: llvmpipe and lavapipe through the JIT)
+
+- **DONE k230-llvmpipe-1:** TheTaaJ **ff757d3a3** / TheKernel **5cd53ded** (the jit-1 kernel, unchanged). Pushed and verified with ls-remote.
+- Three review rounds; the last found no bugs.
+- **What changed:**
+  - The half-float and other runtime calls are in MCJIT's table, checked against libc.a's disassembly.
+  - gallivm stops with the missing symbol's name instead of calling address 0.
+  - `MESA_LLVM=auto`, so test64 needs no LLVM build unless the JIT tree is already there.
+  - The glslang archive is checked by byte SHA, or else file by file without extracting.
+  - The run disk grows from the volume's own size.
+- **Tests:** llvmpipe64-test passed twice (llvmjit 25 checks, fixed hashes), mesa64, softpipe-only mesa64, jit64, boot64 and quickboot64.
+- **For the next batch.** test64 is unchanged unless `build/llvm/x86_64-jit` exists on your machine.
+
+Next mail 508.
