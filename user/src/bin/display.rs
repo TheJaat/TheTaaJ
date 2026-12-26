@@ -7833,16 +7833,36 @@ impl Server {
     fn touch(&mut self, touch: &Touch, mouse: &mut Mouse, batch: &mut Batch) {
         // In the desktop's pixels, already divided by the screens' scale:
         // the gestures' thresholds are the same under the finger at any
-        // DPI (`gesture::on_desktop`).
-        let desktop = self.screen.desktop();
+        // DPI (`gesture::on_desktop`). Across the touchscreen's own
+        // monitor only (K232, small-display-1): the first output - a
+        // laptop's own panel - when there are several.
+        let part = self.touch_part();
         let mut fingers = [(0u8, 0i32, 0i32); TOUCH_MAX];
         for (finger, contact) in fingers.iter_mut().zip(touch.contacts()) {
-            let (x, y) = gesture::on_desktop(contact.x, contact.y, desktop, ABSOLUTE_MAX);
+            let (x, y) = gesture::on_monitor(contact.x, contact.y, part, ABSOLUTE_MAX);
             *finger = (contact.id, x, y);
         }
         let mut reports = Reports::default();
         self.gestures.frame(now_ms(), &fingers[..touch.contacts().len()], &mut |p| reports.push(p));
         self.gestured(&reports, mouse, batch);
+    }
+
+    /// The touchscreen's monitor's part of the desktop (K232,
+    /// small-display-1): output 0's - the GPU's first scanout, a laptop's
+    /// built-in panel - or, with output 0 turned off, the first monitor
+    /// left. The whole desktop with one monitor, as before.
+    fn touch_part(&self) -> (i32, i32, u32, u32) {
+        let layout = &self.screen.layout;
+        match layout.output(0).or_else(|| layout.monitors().first()) {
+            Some(m) if layout.monitors().len() > 1 => {
+                let (width, height) = m.desk_size();
+                (m.desk_x as i32, 0, width, height)
+            }
+            _ => {
+                let (width, height) = self.screen.desktop();
+                (0, 0, width, height)
+            }
+        }
     }
 
     /// A finger held still long enough (`gui::gesture`'s long press):
@@ -7924,6 +7944,14 @@ impl Server {
         for p in reports.all() {
             mouse.place(p.x, p.y, p.buttons, width, height);
             self.pointed(mouse, batch, p.wheel);
+            // A pinch (K232, small-display-1): the desktop zoomed round
+            // the pointer, between the fingers - `display zoom`'s 1 to 3.
+            if p.zoom != 0 {
+                let zoom = (self.zoom as i32).saturating_add(i32::from(p.zoom)).clamp(1, 3) as u32;
+                if zoom != self.zoom {
+                    self.set_zoom(zoom, mouse);
+                }
+            }
         }
     }
 

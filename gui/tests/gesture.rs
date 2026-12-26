@@ -2,7 +2,7 @@
 //! sequences: each frame as a driver sends it, and the pointer reports
 //! that must come of it.
 
-use gui::gesture::{on_desktop, Finger, Gestures, Pointing, Thresholds, LEFT, RIGHT, THRESHOLDS};
+use gui::gesture::{on_desktop, on_monitor, Finger, Gestures, Pointing, Thresholds, LEFT, RIGHT, THRESHOLDS};
 use gui::screen;
 
 /// A recording: frames at their times (ms), and the clock looked at
@@ -26,7 +26,7 @@ fn play(steps: &[Step]) -> Vec<Pointing> {
 }
 
 fn at(x: i32, y: i32, buttons: u8) -> Pointing {
-    Pointing { x, y, buttons, wheel: 0 }
+    Pointing { x, y, buttons, wheel: 0, zoom: 0 }
 }
 
 #[test]
@@ -90,7 +90,7 @@ fn two_fingers_scroll_a_click_per_step_and_follow_the_fingers() {
         Frame(90, &[(1, 200, 0)]),
         Frame(110, &[]),
     ]);
-    let wheel = |clicks, y| Pointing { x: 150, y, buttons: 0, wheel: clicks };
+    let wheel = |clicks, y| Pointing { x: 150, y, buttons: 0, wheel: clicks, zoom: 0 };
     assert_eq!(out, [at(100, 300, 0), at(150, 300, 0), wheel(1, 300 + step + 5), wheel(1, 300 + 2 * step), wheel(-3, 300 - step)]);
 }
 
@@ -117,7 +117,7 @@ fn a_second_finger_during_a_drag_is_ignored_and_the_drag_ends_with_its_own() {
 #[test]
 fn the_thresholds_are_taken_from_one_place() {
     // Other thresholds, the same recording: the gestures follow them.
-    let mut gestures = Gestures::new(Thresholds { slop: 100, long_press_ms: 50, scroll: 1 });
+    let mut gestures = Gestures::new(Thresholds { slop: 100, long_press_ms: 50, scroll: 1, pinch: 1000 });
     let mut out = Vec::new();
     gestures.frame(0, &[(0, 0, 0)], &mut |p| out.push(p));
     gestures.frame(10, &[(0, 90, 0)], &mut |p| out.push(p));
@@ -146,4 +146,76 @@ fn the_thresholds_are_the_same_under_the_finger_at_any_dpi() {
     let step = ((THRESHOLDS.slop + 1) as i64 * i64::from(RANGE) / 1919) as u16 + 1;
     let moved = |desktop| on_desktop(step, 0, desktop, RANGE).0 - on_desktop(0, 0, desktop, RANGE).0;
     assert!(moved(full_hd) > THRESHOLDS.slop && moved(uhd) > THRESHOLDS.slop);
+}
+
+fn zoom(x: i32, y: i32, steps: i8) -> Pointing {
+    Pointing { x, y, buttons: 0, wheel: 0, zoom: steps }
+}
+
+/// A pinch (K232, small-display-1): two fingers apart, a step of zoom in
+/// for each `pinch` pixels their distance grows; together, out - at
+/// the middle between them. The bit short of a step waits for the rest.
+#[test]
+fn two_fingers_apart_zoom_in_and_together_zoom_out() {
+    let p = THRESHOLDS.pinch;
+    let out = play(&[
+        Frame(0, &[(0, 400, 300), (1, 500, 300)]),
+        // Apart by a step and a bit (each finger half of it): one in.
+        Frame(20, &[(0, 400 - p / 2 - 5, 300), (1, 500 + p / 2 + 5, 300)]),
+        // The rest of the second step: a second.
+        Frame(40, &[(0, 400 - p, 300), (1, 500 + p, 300)]),
+        // Together, 20 apart: 240 less than at the last step, three out.
+        Frame(60, &[(0, 440, 300), (1, 460, 300)]),
+        Frame(80, &[]),
+    ]);
+    assert_eq!(out, [at(450, 300, 0), zoom(450, 300, 1), zoom(450, 300, 1), zoom(450, 300, -3)]);
+}
+
+/// The distance is measured, not one axis: fingers apart on a diagonal
+/// pinch as they do across.
+#[test]
+fn a_pinch_on_a_diagonal_is_its_distance() {
+    let p = THRESHOLDS.pinch;
+    // 3-4-5: the fingers 0 apart, then (3k, 4k) apart - 5k, a step.
+    let k = p / 5 + 1;
+    let out = play(&[Frame(0, &[(0, 300, 300), (1, 300, 300)]), Frame(20, &[(0, 300, 300), (1, 300 + 3 * k, 300 + 4 * k)]), Frame(40, &[])]);
+    assert_eq!(out, [at(300, 300, 0), zoom(300 + 3 * k / 2, 300 + 2 * k, 1)]);
+}
+
+/// A touch is a scroll or a pinch, whichever came first: fingers that
+/// scrolled then drift apart do not zoom, and fingers that pinched then
+/// move down together do not scroll.
+#[test]
+fn a_scroll_never_turns_into_a_pinch_nor_a_pinch_into_a_scroll() {
+    let (s, p) = (THRESHOLDS.scroll, THRESHOLDS.pinch);
+    let scrolled = play(&[
+        Frame(0, &[(0, 100, 300), (1, 200, 300)]),
+        Frame(20, &[(0, 100, 300 + s), (1, 200, 300 + s)]),
+        Frame(40, &[(0, 100 - p, 300 + s), (1, 200 + p, 300 + s)]),
+        Frame(60, &[]),
+    ]);
+    assert_eq!(scrolled, [at(150, 300, 0), Pointing { x: 150, y: 300 + s, buttons: 0, wheel: 1, zoom: 0 }]);
+    let pinched = play(&[
+        Frame(0, &[(0, 100, 300), (1, 200, 300)]),
+        Frame(20, &[(0, 100 - p, 300), (1, 200 + p, 300)]),
+        Frame(40, &[(0, 100 - p, 300 + 3 * s), (1, 200 + p, 300 + 3 * s)]),
+        Frame(60, &[]),
+    ]);
+    assert_eq!(pinched, [at(150, 300, 0), zoom(150, 300, 2)]);
+}
+
+/// A touchscreen on one monitor of several (K232, small-display-1): its
+/// range across that monitor's part of the desktop only.
+#[test]
+fn a_touchscreen_touches_its_own_monitor() {
+    const RANGE: i32 = 0x7FFF;
+    // The second monitor, 1280x1024 from x 1920 of the desktop.
+    let part = (1920, 0, 1280, 1024);
+    assert_eq!(on_monitor(0, 0, part, RANGE), (1920, 0));
+    assert_eq!(on_monitor(0x7FFF, 0x7FFF, part, RANGE), (1920 + 1279, 1023));
+    assert_eq!(on_monitor(0xFFFF, 0xFFFF, part, RANGE), (1920 + 1279, 1023));
+    // The first monitor at the desktop's left: as on_desktop of its size.
+    for (x, y) in [(0u16, 0u16), (0x1234, 0x4321), (0x7FFF, 0)] {
+        assert_eq!(on_monitor(x, y, (0, 0, 1920, 1080), RANGE), on_desktop(x, y, (1920, 1080), RANGE));
+    }
 }

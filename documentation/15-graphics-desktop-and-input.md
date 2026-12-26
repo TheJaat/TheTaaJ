@@ -2748,10 +2748,12 @@ A conductor's baton: the orchestra does not play the baton's position, but what 
   - one finger moves the pointer; a tap is a left click where it touched;
   - a finger moved more than 12 pixels drags, the button down where it touched;
   - a finger held still 600 ms is a right click;
-  - two fingers scroll, a wheel click each 40 pixels, the content following the fingers.
+  - two fingers scroll, a wheel click each 40 pixels, the content following the fingers;
+  - two fingers apart or together pinch: a step of the display's zoom (1x to 3x, as `display zoom`) each 80 pixels their distance changes, round the point between them. A touch is a scroll or a pinch, whichever its fingers do first.
 
   The thresholds are one `Thresholds` value. They are in the desktop's pixels, which the screens' scale has already made (`gesture::on_desktop`), so they are the same under the finger on a 4K screen at scale 2 as on a full-HD one.
 - **No second pointer path:** the gestures make pointer reports, and the display takes them as it takes a mouse's. Drags, the window manager and the wheel work by touch with nothing added.
+- **One monitor of several:** with two or more monitors the touchscreen's range covers the first output's part of the desktop (a laptop's own panel), not the whole desktop (`gesture::on_monitor`).
 
 ### Why this way
 
@@ -2759,6 +2761,7 @@ A conductor's baton: the orchestra does not play the baton's position, but what 
 |---|---|---|
 | Where gestures are read | The display, once | Each driver: two touchscreens would behave differently |
 | What a long press is | A right click, after 600 ms held within the slop | Nothing: a touchscreen would have no context menu |
+| What a pinch is | The display's zoom, round the fingers | A zoom told to the window (Ctrl+wheel): no window event carries it yet, and the toolkit's applications cannot draw at another size |
 
 ### See it work
 
@@ -2767,6 +2770,7 @@ Once the drivers send frames (Track E's part of K232): QEMU's `-device virtio-mu
 ### Read more
 
 - [588 touch-1: a touchscreen's gestures](../docs/journal/588-touch-1.md)
+- small-display-1's journal entry (docs/journal): the pinch, a touchscreen on one monitor
 
 ## Measuring the desktop
 
