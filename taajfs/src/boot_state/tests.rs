@@ -18,6 +18,18 @@ fn the_state_reads_back_as_the_loaders_write_it() {
     assert_eq!(State::parse(b"xgood=a try=- left=0"), None);
 }
 
+/// A try is one start (j102-pkg-1): left 0 or 1, anything else refused -
+/// pkg::system::at_boot relies on it.
+#[test]
+fn a_try_has_one_start_left_at_most() {
+    assert_eq!(State::parse(b"good=a try=b left=1"), Some(State { good: b'a', trying: b'b', left: 1 }));
+    assert_eq!(State::parse(b"good=a try=b left=0"), Some(State { good: b'a', trying: b'b', left: 0 }));
+    for left in [b'2', b'3', b'9'] {
+        let text = [&b"good=a try=b left="[..], &[left]].concat();
+        assert_eq!(State::parse(&text), None, "left={}", left as char);
+    }
+}
+
 #[test]
 fn a_try_goes_in_the_slot_that_is_not_good() {
     assert_eq!(state("good=a try=- left=0").other(), b'b');

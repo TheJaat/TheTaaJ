@@ -920,7 +920,10 @@ pub fn at_boot<D: Disk + ?Sized>(disk: &mut D, booted: Option<u8>) -> Result<Boo
         // up: that kernel is the good one now - the loader boots the slot
         // tried again only once `kernels good` made it good (a try with
         // starts left is taken once; then boot.state names it good, or the
-        // loader goes back). `kernel.good` written if the start that came
+        // loader goes back). That relies on a try being one start: left
+        // is 0 or 1 - taajfs::boot_state refuses any other, so `kernels`
+        // never reads or writes one (a state with more, written by
+        // something else holding `efi`, is not read here). `kernel.good` written if the start that came
         // up missed it (`kernels good` past pkgboot's wait, a cut between
         // its boot.state and the RENAME, a shutdown not waiting longer):
         // otherwise the update could never be confirmed, nor rolled back

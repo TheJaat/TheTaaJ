@@ -59,9 +59,10 @@
 //!   sshd-boot-1): init lists it in `/etc/init/enabled` (`enabled`) and
 //!   starts it at each boot until `service disable NAME`.
 //! - `session`: a console session - the machine's shell, whose user
-//!   ends it (`exit`, any code) and init starts it again. Its ends do not
-//!   count against a start's grace (health::end_counts, j102-pkg-1): any
-//!   other required service's end does, whatever its code.
+//!   ends it (`exit`, any code) and init starts it again. Those ends, and
+//!   its stops, do not count against a start's grace (health::end_counts,
+//!   j102-pkg-1); its faults and its watchdog's stops do, as any end of
+//!   another required service does, whatever its code.
 //! - `weight N`: its group's weight (K100, k100-weight-1), 1 to 10000,
 //!   100 if not said - as Linux's `cpu.weight`. The services share the
 //!   services' group of processes in proportion to their weights: a

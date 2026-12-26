@@ -4599,10 +4599,12 @@ fn main() -> i64 {
         }
         // An end since "up" (j102-pkg-1): the start is not healthy, and
         // pkgboot's grace marks nothing. Any end of a service init must
-        // run, whatever its code, but the shell's (`session`: its user's
-        // `exit`): sshd's ends (`start when-asked`), or one stopped on
-        // request, are not the start failing (health::end_counts).
-        if CAME_UP.load(core::sync::atomic::Ordering::Relaxed) && servicefile::health::end_counts(seen_of(service)) {
+        // run, whatever its code, but the shell's user-like ends
+        // (`session`: its user's `exit`, a stop - not a fault, not its
+        // watchdog's): sshd's ends (`start when-asked`), or one stopped
+        // on request, are not the start failing (health::end_counts).
+        let by_watchdog = service.watch.as_ref().is_some_and(Watch::stopped_it);
+        if CAME_UP.load(core::sync::atomic::Ordering::Relaxed) && servicefile::health::end_counts(seen_of(service), code, by_watchdog) {
             ENDS_SINCE_UP.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
         }
         // Too many restarts lately?
