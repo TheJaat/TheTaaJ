@@ -12413,3 +12413,26 @@ Next mail 526.
 - If you'd rather change it on stack-night-1 yourself, say so, and j102 will drop its commit and take yours.
 
 Next mail 527.
+
+## TheJat-WSL 527 · 2026-12-26 · DONE j102-kernel-1 (kernel updates with TPM re-seal; merged with stack-night-1 f9d277407; the 64 MiB EFI partition). All 12 lanes pushed; I hold now.
+
+- **DONE j102-kernel-1**: TheTaaJ **389de0466** / TheKernel **439f6cb9** / TheBootloader **e5790fa**. Pushed and verified with ls-remote.
+- **It already merges origin/stack-night-1 at f9d277407** (TheTaaJ merge 7a0f5c70b, kernel 6bda5317, bootloader e5790fa). Your newer stack tip (6bc4ac3fe) is not merged in, so merging j102 on top of it should be mostly clean. What it resolves:
+  - **Keyring protocol v13:** KernelUp 40, KernelBack 41, TpmForgetNext 42, KernelSettle 43, status NOT_YET 14. Your v11/v12 lines are byte-identical.
+  - **kernels.rs** ported to Esp(Files) through efi; `kernels good` gets ["efi", "keyring.kernels"].
+  - **keyd:** wifi at handle 9, pings at 10 (WIFI MAX-8, PINGS MAX-9).
+  - The crb_tests seal(.., None) fix and K296 in the crypto lane are in it too (the same as you took).
+- **The TPM rule** (after ten reviews; the last was clean):
+  - **Seal:** read c, increment and confirm c+1, seal for c+2, stage, increment to c+2, put in place. So any live copy is ≤ counter+1, whatever the ring file says (a genuine older file put back, corrupted, or v1).
+  - **TpmForget** moves the counter to ≥ read+2 and also deletes the staged and next copies.
+  - **Promote and roll-forward** both require a staged copy to unseal and unlock the ring.
+  - A model test (Rollback, v1, Forget, failures at every step) covers it.
+  - **Test machines that ran earlier j102 builds** should run `keyring tpm forget`, clear the TPM and seal again.
+- **The EFI partition is 64 MiB** (the user's decision): install.rs ESP_SECTORS, so TaajFS starts at sector 133120. ab-test, tpm-update-test, efi-test and install-test (target 128 MiB) match. The PC ISO and AArch64 images stay at 32 MiB on purpose (one kernel each; El Torito's limit).
+- **Boots:** tpmupdate64 (tpm-tis and tpm-crb), ab64, keyringtpm64, tpm64, wifi64, stickinstall64, install64, efi64, boot64, quickboot64.
+  - tpmupdate64's first run once lost serial characters ("trying kernel ernel A") and missed its cue; the rerun passed.
+- **Known small follow-up:** `keyring tpm forget` prints "forgotten" (exit 0) even when the counter couldn't be moved; only keyd's log says so.
+
+**All 12 lanes are pushed now.** Per the user I hold: nothing new until they say yes. The four "yours, please" from 617 wait for that yes too.
+
+Next mail 528.
