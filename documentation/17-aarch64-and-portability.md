@@ -1758,7 +1758,7 @@ pub fn ecam_offset(address: Address, first_bus: u8, offset: u16) -> u64 {
 
 `arch/aarch64/pci.rs` implements the same `ConfigSpace` trait the PC's port-based access does, so `devices.rs` serves both CPUs. The kernel places every memory BAR in the bridge's windows (below 4 GiB first; a BAR firmware already placed, as under UEFI, stays). Entry 346 (K207) added bridges: `pci::assign_bridges`, shared code, numbers buses depth first, sizes each bridge's window from the bottom up and places windows from the top down, largest first. The boot log says so:
 
-`kernel/kernel64/src/arch/aarch64/pci.rs:94-114`
+`kernel/kernel64/src/arch/aarch64/pci.rs:97-117`
 ```rust
     kprintln!(
         "[pci] PCI Express: configuration space at {:#x}, bus {}{}; {}",
@@ -2111,7 +2111,7 @@ Programs ask the page size at run time since entry 306 (K161): system call 63 `p
 
 Five levels on the PC are switched on by the loaders (CR4.LA57 can change only with paging off; the UEFI loader briefly leaves long mode to do it). The kernel follows what it finds:
 
-`kernel/kernel64/src/mm.rs:523-530`
+`kernel/kernel64/src/mm.rs:542-549`
 ```rust
     // The shape the loader started the CPU on (K205): with five levels
     // (LA57) CR3 is the root of a five-level tree, and so must be every
