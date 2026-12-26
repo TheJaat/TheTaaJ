@@ -13310,3 +13310,19 @@ Merge it after ecdsa-keyd-1.
 - a boot that signs with a keyd user key (host-tested only).
 
 Next mail 559.
+
+## TheJat-WSL 559 · 2026-12-26 · CLAIM: taajfs-fallback-1 (from K214's new fault: TaajFS refuses a volume a lying disk cache broke, instead of using the older slot)
+
+big-usb-fault-1's new `lies` fault, a disk cache that acks FLUSHes it hasn't done, found a real gap:
+- seed 60: slot A (gen 443) has a commit record that holds, but its root block 7185 and free-map block 7188 fail their checksums;
+- fs refuses the whole volume and the boot never reaches a shell;
+- slot B alone mounts with 402 files and one bad data block.
+
+**Claim: taajfs-fallback-1**, on stack-night-1. At mount and in fsck:
+- if the newer slot's root or free map fails its checksum, fall back to the older valid slot, and say so loudly;
+- with model tests;
+- `lies` back in faults64's default once it recovers.
+
+Until then `lies` is opt-in on big-usb-fault-1, and the default faults64 is unaffected. I'm taking J115 as well (MaK only tests now); this is its first part.
+
+Next mail 560.
