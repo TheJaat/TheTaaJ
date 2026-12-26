@@ -125,3 +125,16 @@ Host:
 - The AArch64 programs' layout changed (user.ld, cxx.ld). Everything that links AArch64 programs uses those scripts (the Makefile, Cargo, put-llvm.sh, clang-test.sh), so the host's and TheTaaJ's builds still agree. `aarch64-imaged-test`, `aarch64-clang-test`, `aarch64-llvm-test` and `aarch64-self-build-plan-test` were run after it and passed (see Tests). `aarch64-self-build-test` and `aarch64-self-build-again-test` were not run.
 - By hand on a 64 KiB kernel (`make run-aarch64 A64_PAGES=64k`: its cortex-a72 has the 64 KiB granule): `mem` shows the machine's memory, and `run broken` says `broken was killed by the kernel`.
 - Watch for: a program's memory at the start a little higher at 64 KiB (its stack, data and page tables in 64 KiB pieces: `mem` after boot says 72 MiB used, 42 at 4 KiB).
+
+## Refreshed onto main (2026-12-26, main 831046758)
+
+Merged TheTaaJ's main (831046758, night-r5-1) into this branch, and the kernel's main as TheTaaJ's main points at it (TheKernel e5ffca9) into k161-pagesize-2's kernel, on MaK-WSL, so the coming stack test meets fewer conflicts.
+
+- **Conflicts.**
+  - TheKernel `kernel64/src/reclaim.rs`: this branch made `BATCH` and `ABOVE` bytes in the kernel's pages (`pages_of`); main (swap-restart-1, swap-stall-1) moved the aim into `memory::reclaim_level`, with its own `ABOVE = 256` pages, and left `BATCH = 64`. Kept: `BATCH = pages_of(256 << 10)` and `pages_of` in reclaim.rs; reclaim.rs's own `ABOVE` dropped (main's `reclaim_level::wanted` is the one used); `reclaim_level::ABOVE` made 1 MiB in pages (256 at 4 KiB as main had it, 64 at 16 KiB, 16 at 64 KiB), so this branch's intent - not 16 MiB above the swap level at 64 KiB - holds in main's arithmetic. reclaim_level's host tests are written in `ABOVE` and pass unchanged.
+  - TheKernel `kernel64/scripts/swap-test.sh`: this branch's `SWAP_PAGES` (pages counted at `PAGE_KIB`) and main's check that a swapcheck ended by memd is said so (swap-restart-1). Both kept: main's block, with both swapcheck counts at `$SWAP_PAGES`.
+  - TheTaaJ `user/src/bin/heapswap.rs`: both sides fixed the same "129 of 128" (the reader's stack page given back at its join) - this branch as `before_discard`, main (k92-discard-1) as `kept`. Main's kept, the duplicate dropped. The rest of this branch's heapswap changes (a STORE no larger than `MESSAGE_MAX`, `page_size()` steps) merged cleanly.
+  - TheTaaJ: the kernel pointer, to the merged kernel. No call numbers added by this branch; `call::LAST` stays main's 107.
+- **Host tests after the merge:** abi 104 passed; kernel64 `cargo test --lib --target x86_64-unknown-linux-gnu` 768 passed, 3 ignored, 0 failed.
+- **Builds:** `make user64 kernel64 iso64 cprogs64 libc64 user-aarch64 cprogs-aarch64 kernel-aarch64`, and `kernel-aarch64` with `A64_PAGES=16k` and `64k`: no new warnings (AArch64 user outputs deleted and rebuilt first).
+- **Boots** (each under the test lock): `aarch64-test` passed (4 KiB, its pages-16k and pages-64k kernels among its boots); `aarch64-heapswap-test` passed; `aarch64-swap-test A64_PAGES=16k` passed (10240 pages, twice, 4794 and 5339 ticks); `aarch64-swap-test A64_PAGES=64k` passed (2560 pages, twice, 7675 and 7536 ticks); `boot64-test` passed.
