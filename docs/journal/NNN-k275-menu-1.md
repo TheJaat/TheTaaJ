@@ -59,8 +59,18 @@ Built: `make user64` and `make user-aarch64`, with no new warnings (capped: a fu
 
 **Boot tests to run:** `gui64-test` and `aarch64-gui-test` (`gui-test.sh`: the menu opened by click and by Ctrl+Escape, its second row starts counter, the search's lines `menu search "": terminal, counter, calc, fileman, settings - chosen counter` and Enter starting calc - unchanged, since the system's entries keep their order and the menu with no package entries is the same five). `edit64-test` (greet, the app guide's example) does not use the menu. No boot test puts a package entry on a disk yet: a test that packs `apps/greet.entry` into a package (as `put-probe-package` does for `share/probe`), puts it in use, opens the menu and starts greet from its sixth row would prove the whole path - left for a step with a boot.
 
+## Bugs
+
+None found in this branch: the host tests passed, and the eight mutations above were made on purpose and put back. It was not booted here (above). Found later, by the first boot of a branch carrying it: gui64-test's menu-search steps waited for the empty search's whole tail, written when the menu could only hold the system's five entries, and missed it once a package's entry (Notes) was listed sixth - recorded, with its evidence, cause, fix and proof, as k275-capi-1's bug 2.
+
 ## Not done
 
 - **A package's own program by name.** The shell starts a name found in `/` or `/bin` (`program_path`); a program a package carries at `/system/bin` is neither found there nor in `/bin/signed`. That is J99's open part (the shell's view of /system, entries 357, 966), not the menu's: until it is done, a package's entry is for a program the shell can start.
 - An entry's icon and category shown (the format passes them over).
 - The boot test with a package entry (above).
+
+## Testing note
+
+Automated: `cd gui && cargo test --lib` (320 passed, 14 new: `apps`, `wm`); built `make user64` and `make user-aarch64` with no new warnings. Not booted on this branch (a full test was running on the machine). The boots that cover it ran on k275-capi-1 and k275-capi-2, which carry this branch: `make gui64-test` and `make aarch64-gui-test` passed there, with a package's entry (Notes) read from /system/apps into the menu. No boot test yet starts a package's entry from its menu row.
+
+By hand (`make run64`): open the panel menu (click, or Ctrl+Escape): terminal, counter, calc, fileman, settings, in that order; the second row starts counter. With a package that carries `apps/NAME.entry` in use, the next opening lists it after the system's five; `pkg remove` it, and the next opening no longer does.
