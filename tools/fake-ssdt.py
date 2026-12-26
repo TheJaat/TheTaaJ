@@ -65,8 +65,9 @@ chooses them by making the table:
               (_STA 0). Nothing is at those addresses: power only reads the
               namespace.
   \\_SB.GPF0  with --platform BASE (platform-dev-1, K220): controllers
-              only ACPI describes, at BASE - in the PC's place for such
-              devices (0xFEC00000 to 4 GiB), where nothing else is and no
+              only ACPI describes, at BASE - in the window the kernel gives
+              a PC's such devices in (AMD's FCH I2C controllers' pages,
+              0xFEDC2000-0xFEDC6FFF), where nothing else is and no
               E820 range covers - for the kernel to grant
               (abi::device::PLATFORM): GPF0, AMD's
               GPIO controller (AMDI0030), QWordMemory BASE+0x500, 1 KiB,

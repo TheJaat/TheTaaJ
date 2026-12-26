@@ -604,12 +604,12 @@ mod tests {
         assert_eq!(
             asks,
             [
-                ("\\_SB_.GPF0", Some((0xFEF0_0000, 0x1000, abi::device::route(5, false, false)))),
-                ("\\_SB_.GPF1", Some((0xFEF0_0000, 0x1000, abi::device::NO_ROUTE))),
+                ("\\_SB_.GPF0", Some((0xFEDC_4000, 0x1000, abi::device::route(5, false, false)))),
+                ("\\_SB_.GPF1", Some((0xFEDC_4000, 0x1000, abi::device::NO_ROUTE))),
                 ("\\_SB_.GPH0", Some((0x9000_0000, 0x1000, abi::device::NO_ROUTE))),
                 ("\\_SB_.GPK0", Some((0xFEC0_0000, 0x1000, abi::device::NO_ROUTE))),
                 ("\\_SB_.GPR0", Some((0x10_0000, 0x1000, abi::device::NO_ROUTE))),
-                ("\\_SB_.I2CF", Some((0xFEF0_2000, 0x1000, abi::device::route(3, false, false)))),
+                ("\\_SB_.I2CF", Some((0xFEDC_6000, 0x1000, abi::device::route(3, false, false)))),
             ],
             "in the namespace's order: GPF0 asked for before GPF1, in its page"
         );
