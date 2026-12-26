@@ -881,3 +881,34 @@ After office-docread-1 nothing else goes in before the full test64 (the coordina
 | office-docread-1 | b30d39bd0 | yes | cc28ac63 yes | 63a6576 yes |
 
 All 29 yes. Stack tips at the freeze: TheTaaJ 2282e54df (before this note), TheKernel stack-night-2 08de3a2d, TheBootloader stack-night-2 37781ff.
+
+## Checks and boots on the frozen stack
+
+- kernel64-test (with libc-test): passed, 578 s (inet-test 275635
+  checks, stdio 161, all passed).
+- **aarch64-conformance-test: passed** (235 s). Round 1's failure
+  (ctrun's stack fault with another space's TTBR0, then a kernel
+  instruction abort at a kernel-stack address) did not come back. The
+  planned scratch-revert boot of k94-a64-2 was not run: against a
+  passing baseline it tells nothing. The cause stays not found; it may
+  be timing-dependent (round 1 ran under test64's load). Owner for the
+  analysis: whoever has the AArch64 switch path (k94-a64-1/2).
+- **satainstall64-test: passed** (77 s), the one rerun planned. Round
+  1's step-3 stop did not come back; not found, not reproduced here.
+- keyring64-test: passed (448 s; keycheck 154 checks, and 2 from the
+  disk's ring) - tpm-forget-2's fix of j102's ring size holds.
+
+## The full test64: not run
+
+C: has 11 GB free (`df /mnt/c`), under the 30 GB this machine's rule
+asks before any long run (a full test64 writes many disks; WSL's vhdx
+grows on C:). / has 650 GB and /tmp is at 49%, but they are not the
+limit. The full test64 waits for room on C: (the user's call: freeing
+C: from Windows' side, or this machine's other trees' build disks).
+The command when it can run:
+`flock /tmp/taaj-test64.lock nice -n 19 make -k test64`.
+Watch then: tpmupdate64 (efi's 4 s watchdog under load), audio64's 4th
+sound (576480 bytes for 576000), the cmake trio, aarch64-swap/heapswap
+tick counts, hibernate64 (fs-cache-2 and hibernate-sim-1 change it),
+stickinstall64 and the coverage floors (devices at 100% with
+platform-dev-1's code).
