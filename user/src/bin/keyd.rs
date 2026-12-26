@@ -109,7 +109,7 @@ extern crate alloc;
 use alloc::string::String;
 use alloc::vec::Vec;
 use crypto::Chosen;
-use keyring::{Error, Kind, Random, Ring, Secret, Storage, Unlocked};
+use keyring::{CounterEnd, Error, Kind, Random, Ring, Secret, Storage, Unlocked};
 use protocols::keyring as protocol;
 use taaj::files::{FileError, Files, Kind as FileKind, Status};
 use taaj::{println, Handle};
@@ -568,16 +568,6 @@ struct Keyd {
     /// asked again for up to 5.55 s while the TPM rate-limits NV writes,
     /// longer than init's patience for keyd.
     pings: Option<Handle>,
-}
-
-/// What TpmForget did to the TPM's counter (`Keyd::end_every_copy`).
-enum Ended {
-    /// Moved two on: no copy keyd sealed unseals.
-    Moved,
-    /// No TPM, or no counter: no copy with an epoch unseals.
-    NoCounter,
-    /// Not moved there: why.
-    Failed(String),
 }
 
 impl Keyd {
@@ -1119,7 +1109,7 @@ impl Keyd {
                 }
             },
             Some(protocol::Request::TpmForget(_)) if admin => match self.ring.forget_tpm_copy(&mut self.disk) {
-                Ok(forgot) => {
+                Ok(removed) => {
                     self.first_unseals = false;
                     // A copy of the files kept elsewhere ends too (second
                     // review): the counter moved past every copy it could
@@ -1127,25 +1117,23 @@ impl Keyd {
                     // between its increments leaves copies one above it,
                     // and an attacker may keep and put back their staged
                     // files) - also with no copy here, as one kept
-                    // elsewhere may still be for it.
-                    let ended = self.end_every_copy();
-                    let said = match &ended {
-                        Ended::Moved => " (the TPM's counter moved on: no copy of it kept elsewhere unseals)",
-                        Ended::NoCounter => "",
-                        Ended::Failed(_) => " - but the TPM's counter could not be moved on: a copy of it kept elsewhere may still unseal",
+                    // elsewhere may still be for it. The answer says
+                    // whether it moved (tpm-forget-2): NOT_MOVED, never OK
+                    // or NO_SUCH, when it did not.
+                    let forgot = keyring::Forgot { removed, counter: self.end_every_copy() };
+                    let said = match &forgot.counter {
+                        CounterEnd::Moved => String::from(" (the TPM's counter moved on: no copy of it kept elsewhere unseals)"),
+                        CounterEnd::Uncounted => String::new(),
+                        CounterEnd::NotMoved(why) => alloc::format!(" - but the TPM's counter could not be moved on ({why}): a copy of it kept elsewhere may still unseal"),
                     };
-                    if let Ended::Failed(why) = &ended {
-                        println!("[keyd] the TPM's counter could not be moved on at TpmForget ({why})");
+                    match (removed, &forgot.counter) {
+                        (true, _) => println!("[keyd] the TPM's copy forgotten: the passphrase alone unlocks the ring{said}"),
+                        (false, CounterEnd::Uncounted) => {}
+                        (false, _) => println!("[keyd] no TPM copy to forget{said}"),
                     }
-                    if forgot {
-                        println!("[keyd] the TPM's copy forgotten: the passphrase alone unlocks the ring{said}");
-                        reply.push(OK);
-                    } else {
-                        if !matches!(ended, Ended::NoCounter) {
-                            println!("[keyd] no TPM copy to forget{said}");
-                        }
-                        reply.push(NO_SUCH);
-                    }
+                    let (status, data) = forgot.answer();
+                    reply.push(status);
+                    reply.extend_from_slice(&data);
                 }
                 Err(error) => reply.push(status(error)),
             },
@@ -1298,25 +1286,25 @@ impl Keyd {
     /// (TpmForget, ninth review): to at least two above its value read -
     /// a copy is for at most one above the counter (`keyring::seal_steps`)
     /// - each increment read back.
-    fn end_every_copy(&mut self) -> Ended {
+    fn end_every_copy(&mut self) -> CounterEnd {
         // No TPM granted: nothing to end.
-        let Ok(mut tpm) = self.tpm() else { return Ended::NoCounter };
+        let Ok(mut tpm) = self.tpm() else { return CounterEnd::Uncounted };
         let now = match tpm.epoch() {
             Ok(Some(now)) => now,
             // No copy with an epoch unseals without the counter.
-            Ok(None) => return Ended::NoCounter,
-            Err(error) if no_tpm(&error) => return Ended::NoCounter,
-            Err(error) => return Ended::Failed(error.describe()),
+            Ok(None) => return CounterEnd::Uncounted,
+            Err(error) if no_tpm(&error) => return CounterEnd::Uncounted,
+            Err(error) => return CounterEnd::NotMoved(error.describe()),
         };
-        let Some(target) = keyring::forget_target(now) else { return Ended::Failed(String::from("the counter is at its end")) };
+        let Some(target) = keyring::forget_target(now) else { return CounterEnd::NotMoved(String::from("the counter is at its end")) };
         let mut moved = now;
         while moved < target {
             match Self::bump(&mut tpm, self.pings) {
                 Ok(value) => moved = value,
-                Err(error) => return Ended::Failed(error.describe()),
+                Err(error) => return CounterEnd::NotMoved(error.describe()),
             }
         }
-        Ended::Moved
+        CounterEnd::Moved
     }
 
     /// Copies staged by a seal cut off (third, fourth and fifth reviews):

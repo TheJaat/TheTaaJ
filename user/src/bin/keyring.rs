@@ -41,7 +41,11 @@
 //!                                  (k182-3; j102-kernel-1). Refused at a
 //!                                  BIOS start: nothing measures its kernel
 //!   keyring tpm forget             that copy removed (the TPM's counter
-//!                                  moved two on: no copy of it unseals)
+//!                                  moved two on: no copy of it unseals).
+//!                                  Exit 1 if the counter could not be
+//!                                  moved (tpm-forget-2: a copy kept
+//!                                  elsewhere may still unseal), or there
+//!                                  was no copy and no counter to move
 //!   keyring tpm unlock             the ring unlocked by that copy
 //!
 //! A sign-hybrid key (keyring-pq-1) is Ed25519 and ML-DSA-65; it signs
@@ -60,7 +64,7 @@
 
 extern crate alloc;
 
-use taaj::keyring::{KeyError, Keyring, Kind, DIGEST, FORGED, NO_SUCH, PASSPHRASE_MAX};
+use taaj::keyring::{CounterEnd, Forgot, KeyError, Keyring, Kind, DIGEST, FORGED, NO_SUCH, PASSPHRASE_MAX};
 use taaj::{eprintln, print, println};
 
 taaj::program!(main);
@@ -211,6 +215,28 @@ fn sign(ring: &Keyring, name: &str, context: &str) -> i64 {
     }
 }
 
+/// `keyring tpm forget`'s answer said as it is (tpm-forget-2): 0 only
+/// where nothing keyd sealed still unseals and a copy was there to
+/// forget, or none was and the TPM's counter moved past any kept
+/// elsewhere.
+fn forgotten(forgot: &Forgot) -> i64 {
+    match (forgot.removed, &forgot.counter) {
+        (true, CounterEnd::Moved) => println!("keyring: the TPM's copy forgotten: the passphrase alone unlocks the ring (the TPM's counter moved on: no copy of it kept elsewhere unseals)"),
+        (true, CounterEnd::Uncounted) => println!("keyring: the TPM's copy forgotten: the passphrase alone unlocks the ring"),
+        (false, CounterEnd::Moved) => println!("keyring: no TPM copy here; the TPM's counter moved on: no copy kept elsewhere unseals"),
+        (false, CounterEnd::Uncounted) => eprintln!("keyring: no TPM copy (keyring tpm seal makes one)"),
+        (removed, CounterEnd::NotMoved(why)) => {
+            let what = if removed { "the TPM's copy removed from /var/keys" } else { "no TPM copy here" };
+            eprintln!("keyring: {what}, but the TPM's counter could not be moved on ({why}): a copy kept elsewhere may still unseal - ask again");
+        }
+    }
+    if forgot.done() {
+        0
+    } else {
+        1
+    }
+}
+
 fn main() -> i64 {
     let arguments = taaj::arguments();
     let words: alloc::vec::Vec<&str> = arguments.iter().map(|w| w.as_str()).collect();
@@ -250,7 +276,10 @@ fn main() -> i64 {
         ["tpm", what @ ("seal" | "forget" | "unlock")] => {
             let done = match what {
                 "seal" => ring.tpm_seal().map(|()| println!("keyring: the master key sealed to the TPM (PCRs 0, 4, 7, 9, and its counter): the ring unlocks at the start without the passphrase")),
-                "forget" => ring.tpm_forget().map(|()| println!("keyring: the TPM's copy forgotten: the passphrase alone unlocks the ring")),
+                "forget" => match ring.tpm_forget() {
+                    Ok(forgot) => return forgotten(&forgot),
+                    Err(error) => Err(error),
+                },
                 _ => ring.tpm_unlock().map(|()| println!("keyring: unlocked by the TPM")),
             };
             match done {

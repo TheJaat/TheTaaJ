@@ -8,7 +8,7 @@
 
 use alloc::string::String;
 use alloc::vec::Vec;
-pub use keyring::{Kind, AAD_MAX, CONTEXT_MAX, DATA_MAX, DIGEST, HOST_SIGNED_MAX, NAME_MAX, PASSPHRASE_MAX, SEALED_EXTRA, SIGN_MEMORY_MAX};
+pub use keyring::{CounterEnd, Forgot, Kind, NOT_MOVED, AAD_MAX, CONTEXT_MAX, DATA_MAX, DIGEST, HOST_SIGNED_MAX, NAME_MAX, PASSPHRASE_MAX, SEALED_EXTRA, SIGN_MEMORY_MAX};
 use protocols::keyring as protocol;
 
 use crate::{Error, Handle};
@@ -82,6 +82,7 @@ impl KeyError {
                 RANDOM => "no random bytes",
                 FULL => "as many kept keys as there may be",
                 NOT_YET => "keyd is still trying the TPM's copy",
+                NOT_MOVED => "the TPM's counter could not be moved on",
                 _ => "refused",
             },
             KeyError::Unreachable(Error::PeerClosed) => "keyd stopped before answering",
@@ -407,11 +408,24 @@ impl Keyring {
         ask(self.channel, &message[..length], None).map(|_| ())
     }
 
-    /// keyring.admin's (k182-3): the TPM's copy removed (NO_SUCH if none).
-    pub fn tpm_forget(&self) -> Result<(), KeyError> {
+    /// keyring.admin's (k182-3): the TPM's copy removed, and the TPM's
+    /// counter moved past every copy (tpm-forget-2): whether a copy was
+    /// removed and whether the counter moved - a copy kept elsewhere still
+    /// unseals unless it did (`Forgot::ended`).
+    pub fn tpm_forget(&self) -> Result<Forgot, KeyError> {
         let mut message = [0u8; 4];
         let length = protocol::TpmForget.encode(&mut message).unwrap_or(1);
-        ask(self.channel, &message[..length], None).map(|_| ())
+        let (status, data) = match ask(self.channel, &message[..length], None) {
+            Ok((status, data)) => (status, data),
+            Err(KeyError::Refused(status @ (NO_SUCH | NOT_MOVED), text)) => (status, text.into_bytes()),
+            Err(error) => return Err(error),
+        };
+        match Forgot::read(status, &data) {
+            Some(forgot) => Ok(forgot),
+            // A ring's error, as any request's.
+            None if status != OK => Err(KeyError::Refused(status, String::from_utf8(data).unwrap_or_default())),
+            None => Err(KeyError::Refused(DAMAGED, String::from("keyd's answer to TpmForget is not one this program reads"))),
+        }
     }
 
     /// keyring.admin's (k182-3): the system ring unlocked by the TPM's

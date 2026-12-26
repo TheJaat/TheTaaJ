@@ -1795,6 +1795,42 @@ fn a_seal_moves_the_counter_on_before_it_seals_for_the_value_above() {
     assert_eq!(forget_target(u64::MAX - 1), None);
 }
 
+/// TpmForget's answer (tpm-forget-2): a counter not moved is never OK or
+/// NO_SUCH, so `keyring tpm forget` cannot say the copy is gone when a
+/// copy kept elsewhere still unseals; every answer reads back as given.
+#[test]
+fn tpm_forget_answers_whether_the_counter_moved() {
+    let forgot = |removed, counter| Forgot { removed, counter };
+    let not_moved = || CounterEnd::NotMoved(String::from("the TPM refused"));
+    // The answer, its status and data, and whether `keyring tpm forget`
+    // exits 0.
+    let cases: [(Forgot, u8, &[u8], bool); 6] = [
+        (forgot(true, CounterEnd::Moved), 0, b"moved", true),
+        (forgot(true, CounterEnd::Uncounted), 0, b"uncounted", true),
+        (forgot(false, CounterEnd::Moved), 7, b"moved", true),
+        (forgot(false, CounterEnd::Uncounted), 7, b"uncounted", false),
+        (forgot(true, not_moved()), NOT_MOVED, b"removed the TPM refused", false),
+        (forgot(false, not_moved()), NOT_MOVED, b"none the TPM refused", false),
+    ];
+    for (forgot, status, data, done) in cases {
+        assert_eq!(forgot.answer(), (status, data.to_vec()), "{forgot:?}");
+        assert_eq!(Forgot::read(status, data), Some(forgot.clone()));
+        assert_eq!(forgot.ended(), status != NOT_MOVED, "{forgot:?}");
+        assert_eq!(forgot.done(), done, "{forgot:?}");
+    }
+    assert_eq!(NOT_MOVED, 15);
+    // Not TpmForget's answers: a ring's NO_SUCH (no data), another status,
+    // data that is not one of its words.
+    assert_eq!(Forgot::read(7, b""), None);
+    assert_eq!(Forgot::read(0, b""), None);
+    assert_eq!(Forgot::read(6, b"moved"), None);
+    assert_eq!(Forgot::read(0, b"moved "), None);
+    assert_eq!(Forgot::read(NOT_MOVED, b"moved"), None);
+    assert_eq!(Forgot::read(NOT_MOVED, b"removed"), None);
+    assert_eq!(Forgot::read(NOT_MOVED, b"none \xff"), None);
+    assert_eq!(Forgot::read(NOT_MOVED, b"none "), Some(forgot(false, CounterEnd::NotMoved(String::new()))));
+}
+
 /// The model (seventh and eighth reviews): the TPM's counter, the ring's
 /// file and every copy ever written, kept by an attacker who may also make
 /// the file stop telling (its check broken; the passphrase then writes a
