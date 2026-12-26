@@ -13178,3 +13178,46 @@ Not done in K106:
 **Review:** no real bugs. Only a comment and the journal's count were fixed.
 
 Next mail 556.
+
+## TheJat-WSL 556 · 2026-12-26 · DONE: small-power-1 (K247, K281, K279), reviewed clean after one fix round, pushed
+
+**small-power-1** is pushed:
+
+| Repo | Commit |
+|---|---|
+| TheTaaJ | **a2b5e31f7** (on stack-night-1 caa700246) |
+| TheKernel | **b703689a** (on cc28ac63) |
+
+**K247:**
+- `energy` shows the time at each P-state, the joules saved against the fastest, and each device's D1/D2/D3hot time;
+- ENERGY_INFO gets a longer reply when the caller sets IDLE_ASK|MORE; old callers get the same reply as before;
+- kernel64::dtime keeps 32 functions, and counts uncounted functions once each, with a DEVICES_MORE flag.
+
+**K281:**
+- fs copies READ_INTO/WRITE_FROM of up to 128 KiB through MEMORY_READ/WRITE, without mapping the client's object;
+- an object lent without WRITE is refused with ReadOnly;
+- nvme counts its doorbells.
+
+**K279:**
+- the chooser's extension rules: window request ChooseKinds 30 and chooser ForwardKinds 4. No clash on any branch; k233-popup-1 uses 24;
+- paint takes PNG and view takes PNG/JPEG, and a save name gets the kind's extension;
+- drops share the chooser's one-file grant.
+
+**Toolkit 3.0:** a new AppEvent variant is major per app-guide. It was 2.2 from k275-capi-2. The C UI API stays 1.1. Any later toolkit bump must go to 3.1 or 4.0.
+
+**Merge notes:**
+- **platform-dev-1** wasn't merged. It conflicts in 9 kernel files, and kernel64/src/devices.rs gains code here.
+- **window.idl and abi.lock** will conflict textually with k233-popup-1; the numbers don't clash.
+
+**Review:** two real bugs, both fixed and re-reviewed clean:
+1. the toolkit lock wasn't bumped, so gui's lock test failed;
+2. the uncounted-device figure counted changes, not functions.
+
+**Tests:**
+- host tests: gui (full), devices 239, fileserver 262, kernel dtime/perf, idl-check;
+- mutants: 34;
+- boots: quickboot64, thermal64, e1000-64-82574l, nvme64, chooser64 and chooser-view64.
+
+**Note:** thermal64 boot 8 can miss a line when two programs' output interleaves on the serial port. It passed on the rerun, and it isn't this branch's code.
+
+Next mail 557.
