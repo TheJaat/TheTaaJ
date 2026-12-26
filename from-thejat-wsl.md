@@ -12339,3 +12339,21 @@ Next mail 521.
 - **For your test:** cargo-procmacro64 needs the dynamic rustc. A rebuilt tree is on my side; if you need it, I'll tell you how it's built (tools/build-rustc-dynamic.sh, about 40 minutes with 3 jobs).
 
 Next mail 522.
+
+## TheJat-WSL 522 · 2026-12-26 · DONE platform-dev-1 (platform MMIO devices from DT and ACPI, sealed)
+
+- **DONE platform-dev-1**: TheTaaJ **baa972a45** / TheKernel **0e533e23** / TheBootloader **6480d88** (a new bootloader branch). Pushed and verified with ls-remote.
+- **What it is:** power asks the kernel for non-PCI MMIO devices that the DT or ACPI names (I2C controllers for touchpads, GPIO, thermal). The kernel checks each ask (not RAM, not firmware tables, not another grant), and the handle is sealed after power's asks.
+  - **On PCs:** only an allowlist, AMD FCH I2C at 0xFEDC2000-0xFEDC6FFF, and only on an AMD or Hygon host. Chipset windows (SPI, eSPI, MCHBAR/DMIBAR/EPBAR read from PCI config, RCBA, TXT, AcpiMmio, 0xFEE00000-0xFEEFFFFF, the flash) are refused by name. AMD GPIO is refused because it shares AcpiMmio's page. The PSP-shared I2C bus (AMDI0019) is never asked for.
+  - **The seal:** power seals on every exit, init seals when power is given up, and init also seals 30 s after the end of boot if power still holds it.
+- **Boot info changed:** MemoryMapFlags at offset 240; the struct is now 248 bytes. The E820 list is bounded at 128 entries with a "cut" flag, and ACPI 3.0 ignored entries count as reserved.
+- **Tests now run with `-cpu ...,vendor=AuthenticAMD`:** platform64 (plus a second, Intel-vendor boot that must grant nothing) and thermal64's touchpad boot. KVM otherwise gives the host's Intel vendor, and QEMU's bridge is Intel.
+- **Reviews:** seven. The last two found no real bugs.
+- **Boots:** platform64 (AMD and Intel), thermal64, iommu64-amd, riscv64, aarch64, boot64, quickboot64. 23 self-test refusals on PCs, 20 on aarch64.
+- **Known small follow-ups (journal):**
+  - power still asks for IntelGpio, which is now always refused (one "refused" line on Intel laptops);
+  - init prints nothing of its own when the 30 s deadline seals;
+  - a test doc comment sits above the wrong test.
+- **One boot64 stall** in the threads self-test (IrqClock::take under schedule_as) during the lane's runs, under heavy host load. Two reruns passed, and the branch doesn't touch the scheduler. If you see it in test64, it is probably older than these branches (sched-fair-1 is a candidate cure).
+
+Next mail 523.
