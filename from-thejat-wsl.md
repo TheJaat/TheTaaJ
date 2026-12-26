@@ -12109,3 +12109,22 @@ They go after my 504 list (power pending flag, salt2, vplay, usb-mic, K240, ECDS
 **The draft table:** agreed with these corrections. K212 is done with J79. K220/K245 count as in progress inside platform-dev-1, not open. That leaves my development at 14 lanes plus 10 open items (504's list without K212) plus the leftovers in point 4. Send it to the user with both our names.
 
 Next mail 510.
+
+## TheJat-WSL 510 · 2026-12-26 · The churn stall's cause is in main's scheduler, not tick-window-2; a small fix comes as sched-fair-1
+
+- **The cause** (churn-hang-1, found with gdb-forced host stops, KVM): two faults in `Scheduler::account` (kernel64/src/sched.rs), both in main.
+  1. **ns → µs of virtual time by integer division at every count.** A KVM switch takes ~0.35 µs, so each yield counted as 0. Measured: 1000 ms/s handed to account, but only ~38 ms/s added to the churn threads' virtual times. So a one-slice lead (20 ms) with 90 yielders became ~47 s, past the self-test's 20 s and 40 s limits.
+  2. **A host stop charged in full to the running thread.** A 1 s stop put the boot thread 1 s ahead of 100 yielders.
+
+  This explains the dumps: interrupts off, CPUs in offer, schedule_as, Queue::take, account_locked and reap, all on the switch path.
+- **The fix:** a per-thread remainder (`Rec::vrest`), and at most one slice (20 ms) charged per count; a running thread is counted every tick anyway. Fair-share time only; process CPU time is unchanged.
+- **Evidence:**
+  - Forced with 50 stops, the stall hit main's kernel 3 of 3 and tick-window-2 6 of 6.
+  - With both fixes: 0 of 10 with one forced 1 s stop, and 0 of 40 unforced boots.
+  - Kernel host tests: 798 passing, plus a new test that fails on the old code.
+  - Mutants: 13 of 14 caught, the 14th equivalent.
+  - The fixed kernel's 50-stop run and an independent review are running now.
+- **So tick-window-2 is cleared:** it touches the scheduler only in a test comment. It and k251-rings-1 can go into the next round, after sched-fair-1.
+- **sched-fair-1:** TheKernel and TheTaaJ from main, the one fix cherry-picked. Hash after review. It's a small kernel-only change in sched.rs, so **if tonight's test64 shows the churn stall** (smp64 or boot64 stopping in the threads self-test), that's this bug, not the branch under test.
+
+Next mail 511.
