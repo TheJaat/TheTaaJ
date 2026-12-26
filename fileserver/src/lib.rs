@@ -1560,6 +1560,14 @@ pub trait Store {
     fn shares_maps(&self) -> bool {
         false
     }
+    /// Whether MAP_PAGED is answered for this store even though it does
+    /// not share copies (`shares_maps` false): with paged objects only,
+    /// each read from a hold (`hold_file`), never a copy (j29-paged-2:
+    /// /system's packages, whose big libraries imaged maps paged). A
+    /// store that shares maps answers MAP_PAGED whatever this says.
+    fn holds_files(&self) -> bool {
+        false
+    }
     /// Holds the file at `path` as it is now, for objects paged from it
     /// (J29 part 2, MAP_PAGED): `read_held` reads it as it was, whatever
     /// later writes it, cuts it, removes or replaces it, until

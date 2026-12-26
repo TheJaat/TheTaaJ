@@ -8391,10 +8391,11 @@ IMAGED_A64_LOG = $(BUILD_DIR)/aarch64/imaged.log
 # a program linked with it has of its own) - and the C programs in
 # LIBC_SO_PROGRAMS linked with it, in build/c/dynamic. imaged links them
 # with /system/lib/libc.so ahead of time. tools/build-libc-so.sh says how.
-LIBC_SO_PROGRAMS = chello clib dyntls dlopentest dynwait dynnice
+LIBC_SO_PROGRAMS = chello clib dyntls dlopentest dynwait dynnice dynbig
 # Test libraries for them (shlib-3): libc/programs/libNAME.c; those only
-# dlopentest loads later (shlib-8), never linked with a program.
-export LIBC_SO_LIBRARIES = tls latedep late latetls
+# dlopentest loads later (shlib-8), never linked with a program. libbig
+# (6 MiB of constants) is dynbig's, for dynpaged-test (j29-paged-2).
+export LIBC_SO_LIBRARIES = tls latedep late latetls big
 export LIBC_SO_LATE = latedep late latetls
 libc-shared64: libc64
 ifeq ($(HAVE_CC),yes)
@@ -8509,6 +8510,36 @@ ifeq ($(HAVE_A64),yes)
 	@echo "aarch64-imaged-test passed"
 else
 	@echo "qemu-system-aarch64 or llvm-objcopy not found: the AArch64 imaged boot is not run"
+endif
+
+# Linked programs paged in from their files (j29-paged-2;
+# scripts/dynpaged-test.sh): dynbig, linked with libbig.so (6 MiB, in a
+# package of its own signed by the build's key): imaged maps the library
+# paged from packages and composes the image of its pages, which are read
+# only as dynbig touches them - started twice, timed; then libbig's second
+# version put in use by `pkg add` while one dynbig runs from the first:
+# that one keeps the old bytes, the next start has the new. packages says
+# how many of the library's pages were asked for: fewer than it has. A
+# test disk with the base libc package and pkg; 512 MiB of memory.
+DYNPAGED64_LOG   = $(BUILD_DIR)/dynpaged64.log
+DYNPAGED_A64_LOG = $(BUILD_DIR)/aarch64/dynpaged.log
+.PHONY: dynpaged64-test aarch64-dynpaged-test
+dynpaged64-test aarch64-dynpaged-test: TEST_LIBC_PACKAGE = yes
+dynpaged64-test: iso64 user64 cprogs64 libc-package64 tfstool-rs
+	$(call make-test-disk,$(DYNPAGED64_LOG).disk,$(PAGED_TEST_DISK_BLOCKS),pkg)
+	@TFSTOOL=$(TFSTOOL_RS) PKGTOOL=$(CURDIR)/$(PKGTOOL) C_DIR=$(C_BIN) SIGNING=$(CURDIR)/$(SIGNING_KEY) \
+	    $(KERNEL64_DIR)/scripts/dynpaged-test.sh x86_64 $(ISO64_IMG) $(DYNPAGED64_LOG).disk $(DYNPAGED64_LOG)
+	@echo "dynpaged64-test passed"
+
+aarch64-dynpaged-test: kernel-aarch64 user-aarch64 cprogs-aarch64 libc-package-aarch64 tfstool-rs
+ifeq ($(HAVE_A64),yes)
+	@mkdir -p $(BUILD_DIR)/aarch64
+	$(call make-test-disk-from,$(DYNPAGED_A64_LOG).disk,$(A64_USER_BIN),$(C_A64_BIN),$(PAGED_TEST_DISK_BLOCKS),pkg)
+	@TFSTOOL=$(TFSTOOL_RS) PKGTOOL=$(CURDIR)/$(PKGTOOL) C_DIR=$(C_A64_BIN) SIGNING=$(CURDIR)/$(SIGNING_KEY) \
+	    $(KERNEL64_DIR)/scripts/dynpaged-test.sh aarch64 $(KERNEL_A64_IMAGE) $(DYNPAGED_A64_LOG).disk $(DYNPAGED_A64_LOG)
+	@echo "aarch64-dynpaged-test passed"
+else
+	@echo "qemu-system-aarch64 or llvm-objcopy not found: the AArch64 dynpaged boot is not run"
 endif
 
 # imaged's restart and the libraries' upgrade (K216 step 7, shlib-13;
@@ -10301,6 +10332,8 @@ TEST64_PARTS = \
 	memmanager64-test \
 	paged64-test \
 	aarch64-paged-test \
+	dynpaged64-test \
+	aarch64-dynpaged-test \
 	keyring64-test \
 	aarch64-keyring-test \
 	tpm64-test \

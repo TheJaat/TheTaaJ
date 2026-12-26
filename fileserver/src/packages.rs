@@ -94,6 +94,86 @@ pub trait Source {
     fn read(&mut self, layer: usize, offset: u64, out: &mut [u8]) -> Result<usize, Status>;
 }
 
+/// A package file held for objects paged from one of its files
+/// (j29-paged-2): read as it is, and asked whether it is still what the
+/// service checked. The service's is an open channel to the package
+/// file, which follows it through a rename or a removal - `pkg add`
+/// writes a new package beside the old one and renames it over, so a
+/// replaced package is still read as it was - and its size and change
+/// stamp when it was checked: a package written in place since then is
+/// no longer what was signed, and nothing more is read from it.
+pub trait HeldPackage {
+    /// Bytes of the package from `offset` into `out`; how many.
+    fn read(&self, offset: u64, out: &mut [u8]) -> Result<usize, Status>;
+    /// Whether the package is still as it was checked.
+    fn unchanged(&self) -> bool;
+}
+
+/// The files of /system held for paged objects (j29-paged-2,
+/// `Store::hold_file`): each its package, where its bytes are in it,
+/// and its size. Kept by the service beside the tree, not in it: a new
+/// set of packages makes a new tree, and the objects paged from the old
+/// one's files go on reading them.
+pub struct Holds<H: HeldPackage> {
+    list: BTreeMap<u64, (H, u64, u64)>,
+    next: u64,
+}
+
+impl<H: HeldPackage> Default for Holds<H> {
+    fn default() -> Self {
+        Holds { list: BTreeMap::new(), next: 1 }
+    }
+}
+
+impl<H: HeldPackage> Holds<H> {
+    /// Holds the file of `size` bytes at `offset` in `package`, if the
+    /// package is still as it was checked (else Busy): its hold's id,
+    /// and its size.
+    pub fn hold(&mut self, package: H, offset: u64, size: u64) -> Result<(u64, u64), Status> {
+        if !package.unchanged() {
+            return Err(Status::Busy);
+        }
+        let id = self.next;
+        self.next += 1;
+        self.list.insert(id, (package, offset, size));
+        Ok((id, size))
+    }
+
+    /// Bytes of the file held as `id` from `offset` into `out`: how many,
+    /// none past its end. DiskError once its package has changed since
+    /// it was checked (or is shorter than its index said): no byte that
+    /// was not signed is read.
+    pub fn read(&self, id: u64, offset: u64, out: &mut [u8]) -> Result<usize, Status> {
+        let (package, start, size) = self.list.get(&id).ok_or(Status::NotFound)?;
+        if offset >= *size {
+            return Ok(0);
+        }
+        if !package.unchanged() {
+            return Err(Status::DiskError);
+        }
+        let n = usize::try_from(size - offset).map_or(out.len(), |left| left.min(out.len()));
+        let mut done = 0;
+        while done < n {
+            let got = package.read(start + offset + done as u64, &mut out[done..n])?;
+            if got == 0 {
+                return Err(Status::DiskError);
+            }
+            done += got;
+        }
+        Ok(n)
+    }
+
+    /// Lets the hold `id` go.
+    pub fn release(&mut self, id: u64) {
+        self.list.remove(&id);
+    }
+
+    /// How many are held.
+    pub fn count(&self) -> usize {
+        self.list.len()
+    }
+}
+
 /// Why a set of layers cannot be shown together: the path, and the two
 /// packages that both have it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -187,6 +267,18 @@ impl<S: Source> PackageStore<S> {
     /// reads from.
     pub fn source(&mut self) -> &mut S {
         &mut self.source
+    }
+
+    /// Where the file at `path` is (j29-paged-2): its package's layer,
+    /// the offset of its bytes in that package, and its size - for the
+    /// service to hold it for a paged object (`Holds`). Only a file.
+    pub fn place(&self, path: &str) -> Result<(usize, u64, u64), Status> {
+        let node = self.find(path)?;
+        match node.kind {
+            Kind::File => Ok((node.layer, node.offset, node.size)),
+            Kind::Directory => Err(Status::IsDirectory),
+            Kind::Symlink => Err(Status::Link),
+        }
     }
 
     /// The packages shown, by name, in the order they were given.
@@ -626,5 +718,59 @@ mod tests {
         let (status, listing) = ask(&mut store, protocol::LIST, "", 0, &[]);
         assert_eq!(status, Status::Ok);
         assert!(listing.windows(3).any(|w| w == b"bin"), "the root lists bin");
+    }
+
+    /// A package as the service holds it (j29-paged-2): its bytes, and a
+    /// flag the test sets when it is "written in place".
+    struct Kept {
+        bytes: alloc::rc::Rc<core::cell::RefCell<Vec<u8>>>,
+        changed: alloc::rc::Rc<core::cell::Cell<bool>>,
+    }
+
+    impl HeldPackage for Kept {
+        fn read(&self, offset: u64, out: &mut [u8]) -> Result<usize, Status> {
+            let bytes = self.bytes.borrow();
+            let start = (offset as usize).min(bytes.len());
+            let n = (bytes.len() - start).min(out.len());
+            out[..n].copy_from_slice(&bytes[start..start + n]);
+            Ok(n)
+        }
+        fn unchanged(&self) -> bool {
+            !self.changed.get()
+        }
+    }
+
+    #[test]
+    fn a_held_file_reads_from_its_place_in_its_package() {
+        let (layers, memory) = two();
+        let store = PackageStore::new(&layers, memory, 1).unwrap();
+        let (layer, offset, size) = store.place("include/stdio.h").unwrap();
+        assert_eq!((layer, offset, size), (1, 16, 5));
+        assert_eq!(store.place("lib"), Err(Status::IsDirectory));
+        assert_eq!(store.place("nothing"), Err(Status::NotFound));
+        let bytes = alloc::rc::Rc::new(core::cell::RefCell::new(b"0123456789abcdefABCDEFGH".to_vec()));
+        let changed = alloc::rc::Rc::new(core::cell::Cell::new(false));
+        let mut holds = Holds::default();
+        let (id, held) = holds.hold(Kept { bytes: bytes.clone(), changed: changed.clone() }, offset, size).unwrap();
+        assert_eq!(held, 5);
+        let mut out = [0u8; 8];
+        assert_eq!(holds.read(id, 0, &mut out), Ok(5), "the file's 5 bytes, not the package's rest");
+        assert_eq!(&out[..5], b"ABCDE");
+        assert_eq!(holds.read(id, 3, &mut out), Ok(2));
+        assert_eq!(&out[..2], b"DE");
+        assert_eq!(holds.read(id, 5, &mut out), Ok(0), "past its end");
+        // The package replaced by a rename keeps reading as it was (the
+        // service's channel follows the old file); written in place, it is
+        // no longer what was signed: nothing more is read.
+        changed.set(true);
+        assert_eq!(holds.read(id, 0, &mut out), Err(Status::DiskError));
+        assert_eq!(holds.hold(Kept { bytes: bytes.clone(), changed: changed.clone() }, 0, 4), Err(Status::Busy), "not held once changed");
+        holds.release(id);
+        assert_eq!(holds.count(), 0);
+        assert_eq!(holds.read(id, 0, &mut out), Err(Status::NotFound));
+        // A package cut short after its check: an error, never a hang.
+        changed.set(false);
+        let (short, _) = holds.hold(Kept { bytes: bytes.clone(), changed }, 20, 8).unwrap();
+        assert_eq!(holds.read(short, 0, &mut out), Err(Status::DiskError));
     }
 }

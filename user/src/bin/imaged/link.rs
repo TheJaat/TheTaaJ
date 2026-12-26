@@ -581,6 +581,69 @@ pub struct Image {
     /// image is a page of the library's file wherever no relocation
     /// changed it.
     pub from_libraries: Vec<(usize, u64, u64, u64)>,
+    /// The pages not copied into `bytes` at all (j29-paged-2,
+    /// `link_paged`): runs of whole pages of a read-only segment of an
+    /// object read from a paged file - the program, or a big library -
+    /// that no relocation imaged wrote changed. (the object: 0 the
+    /// program, n library n - 1; the offset in `bytes`; the offset in
+    /// its file; how many bytes, whole pages.) Their bytes in `bytes`
+    /// are zeroes: the image is to be composed of the file's pages
+    /// there, never a copy of `bytes`.
+    pub from_files: Vec<(usize, u64, u64, u64)>,
+}
+
+/// A read-only segment's whole pages left out of the image's bytes
+/// (j29-paged-2): object, offset in the image, offset in its file,
+/// bytes.
+#[derive(Clone, Copy)]
+struct Skipped {
+    object: usize,
+    at: u64,
+    from: u64,
+    bytes: u64,
+}
+
+/// The pages left out and never filled (j29-paged-2), in runs:
+/// `Image::from_files`.
+fn left_out(skipped: &[Skipped], filled: &alloc::collections::BTreeSet<u64>, page: u64) -> Vec<(usize, u64, u64, u64)> {
+    let mut runs: Vec<(usize, u64, u64, u64)> = Vec::new();
+    for s in skipped {
+        let mut p = s.at;
+        while p < s.at + s.bytes {
+            if !filled.contains(&p) {
+                let from = s.from + (p - s.at);
+                match runs.last_mut() {
+                    Some(last) if last.0 == s.object && last.1 + last.3 == p && last.2 + last.3 == from => last.3 += page,
+                    _ => runs.push((s.object, p, from, page)),
+                }
+            }
+            p += page;
+        }
+    }
+    runs
+}
+
+/// The pages of `[at, at + length)` that are skipped and not filled yet,
+/// filled now from their object's file (j29-paged-2): imaged is about to
+/// write (or read) bytes there. Each such page is then the image's own.
+fn unskip(bytes: &mut [u8], skipped: &[Skipped], filled: &mut alloc::collections::BTreeSet<u64>, objects: &[Object], at: u64, length: u64, page: u64) {
+    let end = at.saturating_add(length.max(1));
+    for s in skipped {
+        if at >= s.at + s.bytes || end <= s.at {
+            continue;
+        }
+        let mut p = at.max(s.at) & !(page - 1);
+        while p < end.min(s.at + s.bytes) {
+            if filled.insert(p) {
+                let from = (s.from + (p - s.at)) as usize;
+                let n = page.min(s.at + s.bytes - p) as usize;
+                if let Some(source) = objects[s.object].file.get(from..from + n) {
+                    bytes[p as usize..p as usize + n].copy_from_slice(source);
+                }
+            }
+            p += page;
+        }
+    }
 }
 
 /// The most constructors (or destructors) in one object's array.
@@ -750,9 +813,31 @@ fn combined_template(machine: u16, program: Option<TlsPart>, libraries: &[TlsPar
 pub fn link<'a>(
     path: &str,
     program: &'a [u8],
-    mut find: impl FnMut(&str) -> Option<&'a [u8]>,
+    find: impl FnMut(&str) -> Option<&'a [u8]>,
     float_check: impl Fn(&[u8]) -> Option<&'static str>,
 ) -> Result<Image, String> {
+    link_paged(path, program, find, float_check, |_| false, PAGE)
+}
+
+/// `link`, with the read-only segments of the objects `paged` says
+/// (None: the program; Some(name): a library) left out of the image's
+/// bytes where they are whole pages of `page` bytes that nothing imaged
+/// writes changes (j29-paged-2): `Image::from_files` says where. Their
+/// files are read only where the linking needs them - headers, symbols,
+/// relocations, a page a relocation writes into - so a big library read
+/// from a paged file is not read whole here; the image is composed of
+/// the file's pages, read as the program touches them.
+pub fn link_paged<'a>(
+    path: &str,
+    program: &'a [u8],
+    mut find: impl FnMut(&str) -> Option<&'a [u8]>,
+    float_check: impl Fn(&[u8]) -> Option<&'static str>,
+    paged: impl Fn(Option<&str>) -> bool,
+    page: u64,
+) -> Result<Image, String> {
+    if !page.is_power_of_two() {
+        return Err("a page size that is not a power of two".into());
+    }
     let first = Object::read(path, program, None, true)?;
     let machine = u16_at(program, 18)?;
     let movable = u16_at(program, 16)? == ET_DYN;
@@ -811,7 +896,10 @@ pub fn link<'a>(
     let mut placed: Vec<(u64, u64, u64, u64, u32, u64)> = Vec::new(); // address, offset, file, memory, flags, align
     let mut bytes = vec![0u8; offset as usize];
     let mut from_libraries = Vec::new();
+    let mut skipped: Vec<Skipped> = Vec::new();
+    let mut filled = alloc::collections::BTreeSet::new();
     for (n, object) in objects.iter().enumerate() {
+        let paged_object = paged(if n == 0 { None } else { Some(object.name.as_str()) });
         for load in &object.loads {
             let address = object.base + load.address;
             // Same place within a page as its address - within the
@@ -821,7 +909,20 @@ pub fn link<'a>(
             let align = if n == 0 { PAGE } else { load.align.clamp(PAGE, SPACING).next_power_of_two() };
             offset = offset.next_multiple_of(align) + (address & (align - 1));
             bytes.resize(offset as usize, 0);
-            bytes.extend_from_slice(&object.file[load.offset as usize..(load.offset + load.file_size) as usize]);
+            let segment = object.file.get(load.offset as usize..(load.offset + load.file_size) as usize).ok_or_else(|| format!("{}: a segment past its file", object.name))?;
+            // A paged file's read-only segment (j29-paged-2): its whole
+            // pages left as zeroes, the bytes around them copied - if its
+            // pages fall on the file's pages.
+            let (inner_start, inner_end) = (offset.next_multiple_of(page), (offset + load.file_size) & !(page - 1));
+            if paged_object && load.flags & 2 == 0 && offset.abs_diff(load.offset) % page == 0 && inner_start < inner_end {
+                let (head, tail) = ((inner_start - offset) as usize, (inner_end - offset) as usize);
+                bytes.extend_from_slice(&segment[..head]);
+                bytes.resize(inner_end as usize, 0);
+                bytes.extend_from_slice(&segment[tail..]);
+                skipped.push(Skipped { object: n, at: inner_start, from: load.offset + head as u64, bytes: inner_end - inner_start });
+            } else {
+                bytes.extend_from_slice(segment);
+            }
             placed.push((address, offset, load.file_size, load.memory_size, load.flags, load.align.max(1)));
             if n > 0 && load.file_size > 0 {
                 from_libraries.push((n - 1, offset, load.offset, load.file_size));
@@ -908,6 +1009,9 @@ pub fn link<'a>(
             // A word at `place` (or, for a descriptor's second, 8 on).
             let mut write_at = |place: u64, value: u64| -> Result<(), String> {
                 let at = file_at(&placed, place).ok_or_else(|| format!("{}: a relocation outside its file's bytes", object.name))?;
+                // Written into a page left out (j29-paged-2): the page is
+                // the image's own, the file's bytes copied first.
+                unskip(&mut bytes, &skipped, &mut filled, &objects, at as u64, 8, page);
                 bytes[at..at + 8].copy_from_slice(&value.to_le_bytes());
                 Ok(())
             };
@@ -980,6 +1084,19 @@ pub fn link<'a>(
     // one array of each for the whole image, in a read-only segment of
     // their own, named by TheTaaJ's two headers for libc's start.
     let mut arrays_header = None;
+    // The arrays' words are read from the image's bytes below: any left
+    // out (j29-paged-2, a read-only array) are filled first.
+    if !skipped.is_empty() {
+        for object in &objects {
+            for (address, size) in [object.init_array, object.fini_array] {
+                if size > 0 {
+                    if let Some(at) = file_at(&placed, object.base + address) {
+                        unskip(&mut bytes, &skipped, &mut filled, &objects, at as u64, size, page);
+                    }
+                }
+            }
+        }
+    }
     if objects.iter().skip(1).any(|o| o.init.is_some() || o.fini.is_some() || o.init_array.1 > 0 || o.fini_array.1 > 0) {
         // What a slot of an array holds once linked: the address its
         // relocation gives (kept for the kernel, or written), or the
@@ -1162,11 +1279,13 @@ pub fn link<'a>(
     for (n, h) in table.iter().enumerate() {
         bytes[64 + n * 56..64 + (n + 1) * 56].copy_from_slice(h);
     }
+    let from_files = left_out(&skipped, &filled, page);
     Ok(Image {
         bytes,
         libraries: objects.iter().skip(1).map(|o| (o.name.clone(), o.base)).collect(),
         relocations: relative.len(),
         from_libraries,
+        from_files,
     })
 }
 
@@ -1818,10 +1937,15 @@ void _start(void) { for (;;) {} }
     /// clang, linked by ld.lld itself - the bare-metal driver passes
     /// neither -shared nor -pie on.
     fn build(name: &str, triple: &str) -> Option<(PathBuf, Vec<u8>, Vec<u8>, Vec<u8>)> {
+        build_with(name, triple, "", "")
+    }
+
+    /// `build`, with more C in the library and in the program.
+    fn build_with(name: &str, triple: &str, more_library: &str, more_program: &str) -> Option<(PathBuf, Vec<u8>, Vec<u8>, Vec<u8>)> {
         let dir = scratch(name);
-        std::fs::write(dir.join("lib.c"), LIBRARY).unwrap();
+        std::fs::write(dir.join("lib.c"), format!("{LIBRARY}\n{more_library}")).unwrap();
         std::fs::write(dir.join("other.c"), OTHER).unwrap();
-        std::fs::write(dir.join("main.c"), PROGRAM).unwrap();
+        std::fs::write(dir.join("main.c"), format!("{PROGRAM}\n{more_program}")).unwrap();
         let target = format!("--target={triple}");
         for (source, model) in [("lib.c", "-fPIC"), ("other.c", "-fPIC"), ("main.c", "-fPIE")] {
             run(&dir, "clang", &[&target, "-O2", "-ffreestanding", "-fno-plt", "-funwind-tables", model, "-c", source])?;
@@ -1868,6 +1992,95 @@ void _start(void) { for (;;) {} }
 
     fn no_float_check(_: &[u8]) -> Option<&'static str> {
         None
+    }
+
+    /// j29-paged-2: linked with the program and its library both paged,
+    /// the image's bytes are link's, but for whole read-only pages left
+    /// as zeroes - each one the file's own page, at the same place within
+    /// a page - and nothing else differs.
+    fn paged_on(name: &str, triple: &str) {
+        // Constants of several pages in both, so that each has whole
+        // read-only pages.
+        let big = |name: &str| format!("__attribute__((used)) const unsigned long {name}[4096] = {{ [0 ... 4095] = 0x5a5a5a5a5a5a5a5a }};");
+        let Some((_, program, library, _)) = build_with(name, triple, &big("library_table"), &big("program_table")) else {
+            eprintln!("no clang: {name} not checked");
+            return;
+        };
+        let find = |n: &str| (n == "libtest.so").then_some(&library[..]);
+        let whole = link("/program", &program, find, no_float_check).unwrap();
+        let paged = link_paged("/program", &program, find, no_float_check, |_| true, PAGE).unwrap();
+        assert!(whole.from_files.is_empty(), "link pages nothing");
+        assert!(paged.from_files.iter().any(|f| f.0 == 0), "some of the program's pages left out: {:x?}", paged.from_files);
+        assert!(paged.from_files.iter().any(|f| f.0 == 1), "some of the library's pages left out: {:x?}", paged.from_files);
+        assert_eq!(paged.bytes.len(), whole.bytes.len());
+        let mut rebuilt = paged.bytes.clone();
+        for &(object, at, from, bytes) in &paged.from_files {
+            assert_eq!(at % PAGE, 0, "whole pages");
+            assert_eq!(bytes % PAGE, 0);
+            assert_eq!(at.abs_diff(from) % PAGE, 0, "at the same place within a page as in the file");
+            let (at, from, bytes) = (at as usize, from as usize, bytes as usize);
+            assert!(paged.bytes[at..at + bytes].iter().all(|&b| b == 0), "left as zeroes");
+            let file = if object == 0 { &program } else { &library };
+            rebuilt[at..at + bytes].copy_from_slice(&file[from..from + bytes]);
+        }
+        assert!(rebuilt == whole.bytes, "the image, with the files' pages put back, is link's");
+        assert_eq!(paged.from_libraries, whole.from_libraries);
+        assert_eq!(paged.relocations, whole.relocations);
+        // Only the library paged: none of the program's pages left out.
+        let library_only = link_paged("/program", &program, find, no_float_check, |n| n.is_some(), PAGE).unwrap();
+        assert!(library_only.from_files.iter().all(|f| f.0 == 1));
+        assert!(!library_only.from_files.is_empty());
+    }
+
+    #[test]
+    fn a_paged_link_leaves_only_the_files_pages_out_on_x86_64() {
+        paged_on("paged-x86_64", "x86_64-unknown-none-elf");
+    }
+
+    #[test]
+    fn a_paged_link_leaves_only_the_files_pages_out_on_aarch64() {
+        paged_on("paged-aarch64", "aarch64-unknown-none-elf");
+    }
+
+    #[test]
+    fn a_page_written_into_is_filled_from_its_file_first() {
+        let big = "__attribute__((used)) const unsigned long library_table[4096] = { [0 ... 4095] = 0x5a5a5a5a5a5a5a5a };";
+        let Some((_, _, library, _)) = build_with("unskip", "x86_64-unknown-none-elf", big, "") else {
+            eprintln!("no clang: unskip not checked");
+            return;
+        };
+        let objects = [Object::read("libtest.so", &library, None, false).unwrap()];
+        let length = (library.len() as u64).next_multiple_of(PAGE) as usize;
+        assert!(library.len() >= 3 * PAGE as usize, "libtest.so with its table is past 3 pages");
+        let mut bytes = vec![0u8; length];
+        // Pages 1 and 2 of the library left out, at the same place.
+        let skipped = [Skipped { object: 0, at: PAGE, from: PAGE, bytes: 2 * PAGE }];
+        let mut filled = alloc::collections::BTreeSet::new();
+        unskip(&mut bytes, &skipped, &mut filled, &objects, PAGE + 100, 8, PAGE);
+        assert_eq!(filled.iter().copied().collect::<Vec<_>>(), [PAGE], "the page written into, only");
+        assert!(library[PAGE as usize..2 * PAGE as usize].iter().any(|&b| b != 0), "a page of the library that is not all zeroes");
+        assert_eq!(&bytes[PAGE as usize..2 * PAGE as usize], &library[PAGE as usize..2 * PAGE as usize]);
+        assert!(bytes[2 * PAGE as usize..3 * PAGE as usize].iter().all(|&b| b == 0), "the next page still left out");
+        // A word across the two pages fills both; outside, nothing.
+        unskip(&mut bytes, &skipped, &mut filled, &objects, 3 * PAGE - 4, 8, PAGE);
+        assert_eq!(filled.len(), 2);
+        unskip(&mut bytes, &skipped, &mut filled, &objects, 0, 8, PAGE);
+        assert_eq!(filled.len(), 2, "page 0 was never left out");
+    }
+
+    #[test]
+    fn pages_filled_are_not_left_out() {
+        // Two segments left out: the program's pages 2-5 (its file's 2-5)
+        // and a library's at 16-17 (its file's 1-2). Page 3 was written
+        // into, so filled.
+        let skipped = [Skipped { object: 0, at: 2 * PAGE, from: 2 * PAGE, bytes: 4 * PAGE }, Skipped { object: 1, at: 16 * PAGE, from: PAGE, bytes: 2 * PAGE }];
+        let filled: alloc::collections::BTreeSet<u64> = [3 * PAGE].into_iter().collect();
+        assert_eq!(
+            left_out(&skipped, &filled, PAGE),
+            [(0, 2 * PAGE, 2 * PAGE, PAGE), (0, 4 * PAGE, 4 * PAGE, 2 * PAGE), (1, 16 * PAGE, PAGE, 2 * PAGE)],
+            "runs broken at the filled page, never joined across objects"
+        );
+        assert_eq!(left_out(&skipped, &alloc::collections::BTreeSet::new(), PAGE).len(), 2);
     }
 
     fn links_on(name: &str, triple: &str) {
