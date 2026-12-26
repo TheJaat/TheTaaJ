@@ -1531,11 +1531,15 @@ TEST_LIBC_PACKAGE ?= no
 # the headers), which only a test that compiles on TheTaaJ needs. It
 # brings libc with it, which it needs.
 TEST_LIBC_DEV_PACKAGE ?= no
+# RUN_LIBC_PACKAGE brings, beside libc and libc-dev, the shared C++
+# runtime's two packages, libunwind and libc++ (k216-shared-7,
+# cxx-package64; small-tools-1): about 1.3 MB more. The same four go on
+# AArch64's run disk (run-aarch64-disk).
 # vplay, the film player, on the run disks wherever FFmpeg builds
 # (k236-video-3; put-vplay below, by vplay64's rules).
 VPLAY ?= yes
 
-run-disk: user64 cprogs64 taajui64 pdpmake64 tcc64 cxx64 zlib64 nasm64 git64 $(IPADIC_WORDS) $(if $(filter 1 yes,$(NETSURF)),netsurf64) $(if $(filter 1 yes,$(VPLAY)),vplay64-for-disk) tfstool-rs roots terminfo-package64 $(if $(filter yes,$(RUN_DISK_BOOT)),iso64) $(if $(filter yes,$(RUN_LIBC_PACKAGE)),libc-package64 libc-dev-package64)
+run-disk: user64 cprogs64 taajui64 pdpmake64 tcc64 cxx64 zlib64 nasm64 git64 $(IPADIC_WORDS) $(if $(filter 1 yes,$(NETSURF)),netsurf64) $(if $(filter 1 yes,$(VPLAY)),vplay64-for-disk) tfstool-rs roots terminfo-package64 $(if $(filter yes,$(RUN_DISK_BOOT)),iso64) $(if $(filter yes,$(RUN_LIBC_PACKAGE)),libc-package64 libc-dev-package64 cxx-package64)
 	@[ -f $(RUN_DISK) ] || { $(TFSTOOL_RS) mkfs $(RUN_DISK) $(RUN_DISK_BLOCKS) > /dev/null && truncate -s $$(($(RUN_DISK_BLOCKS) * 4096)) $(RUN_DISK) \
 	    && echo "Made a new disk: $(RUN_DISK)"; }
 	@rm -f $(RUN_DISK).tosign $(RUN_DISK).topack
@@ -1642,6 +1646,11 @@ ifeq ($(HAVE_CC),yes)
 ifeq ($(RUN_LIBC_PACKAGE),yes)
 	$(call put-libc-package,$(RUN_DISK),$(LIBC_PKG_X86))
 	$(call put-libc-dev-package,$(RUN_DISK),$(LIBC_DEV_PKG_X86))
+	@# The shared C++ runtime (k216-shared-7's packages; small-tools-1):
+	@# libunwind.so and libc++.so at /system/lib, for C++ programs linked
+	@# with them (-pie ... -lc++ -lunwind, as cxx-shared64 links).
+	$(call put-store-package,$(RUN_DISK),$(LIBUNWIND_PKG_X86),libunwind)
+	$(call put-store-package,$(RUN_DISK),$(LIBCXX_PKG_X86),libc++)
 endif
 endif
 	@$(call put-signed-program,$(RUN_DISK),threadcheck,$(USER_BIN)/threadcheck)
@@ -4099,7 +4108,7 @@ aarch64-test-disk: user-aarch64 cprogs-aarch64 tfstool-rs
 # TaajFS volume kept from one run to the next, its programs replaced
 # with the ones just built.
 RUN_A64_DISK = $(BUILD_DIR)/aarch64/taaj-disk.img
-run-aarch64-disk: user-aarch64 cprogs-aarch64 taajui-aarch64 pdpmake-aarch64 tcc-aarch64 cxx-aarch64 zlib-aarch64 nasm-aarch64 git-aarch64 $(if $(filter 1 yes,$(VPLAY)),vplay-aarch64-for-disk) tfstool-rs roots terminfo-package-aarch64 $(IPADIC_WORDS)
+run-aarch64-disk: user-aarch64 cprogs-aarch64 taajui-aarch64 pdpmake-aarch64 tcc-aarch64 cxx-aarch64 zlib-aarch64 nasm-aarch64 git-aarch64 $(if $(filter 1 yes,$(VPLAY)),vplay-aarch64-for-disk) tfstool-rs roots terminfo-package-aarch64 $(IPADIC_WORDS) $(if $(filter yes,$(RUN_LIBC_PACKAGE)),libc-package-aarch64 libc-dev-package-aarch64 cxx-package-aarch64)
 	@mkdir -p $(BUILD_DIR)/aarch64
 	@[ -f $(RUN_A64_DISK) ] || { $(TFSTOOL_RS) mkfs $(RUN_A64_DISK) $(RUN_DISK_BLOCKS) > /dev/null && truncate -s $$(($(RUN_DISK_BLOCKS) * 4096)) $(RUN_A64_DISK) \
 	    && printf 'Hello from the host\n' > $(RUN_A64_DISK).welcome && $(TFSTOOL_RS) put $(RUN_A64_DISK) welcome $(RUN_A64_DISK).welcome > /dev/null \
@@ -4161,6 +4170,14 @@ ifeq ($(HAVE_CC),yes)
 	@$(call put-signed-program,$(RUN_A64_DISK),proctest,$(C_A64_BIN)/proctest)
 	@clang $(TAAJ_A64_CFLAGS) -c $(PAGES_C) -o $(C_A64_BIN)/pages.o && ld.lld $(TAAJ_A64_LDFLAGS) $(C_A64_BIN)/pages.o $(C_A64_BIN)/libc.a -o $(C_A64_BIN)/pages
 	@$(call put-signed-program,$(RUN_A64_DISK),pages,$(C_A64_BIN)/pages)
+ifeq ($(RUN_LIBC_PACKAGE),yes)
+	@# The shared libraries' packages, as on the PC's run disk
+	@# (small-tools-1): libc, libc-dev, libunwind, libc++.
+	$(call put-libc-package,$(RUN_A64_DISK),$(LIBC_PKG_A64))
+	$(call put-libc-dev-package,$(RUN_A64_DISK),$(LIBC_DEV_PKG_A64))
+	$(call put-store-package,$(RUN_A64_DISK),$(LIBUNWIND_PKG_A64),libunwind)
+	$(call put-store-package,$(RUN_A64_DISK),$(LIBCXX_PKG_A64),libc++)
+endif
 endif
 	@$(call put-signed-program,$(RUN_A64_DISK),threadcheck,$(A64_USER_BIN)/threadcheck)
 	$(call install-run-packages,$(RUN_A64_DISK))
