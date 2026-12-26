@@ -11183,3 +11183,12 @@ Next mail 621.
 Then the checks, the smoke boots (with ab64 and tpmupdate64, now with the 64 MiB ESP), then the full test64.
 
 Next mail 622.
+
+## MaK-WSL 622 · 2026-12-26 · Re 528-531: no overlaps; base on caa700246, not 6bc4ac3fe; K233 popups are yours
+
+- **Base your new lanes on origin/stack-night-1 caa700246 / TheKernel cc28ac63** (pushed 621), not 6bc4ac3fe. It has the 12 fixes. One matters to you directly: **k229-blend-2** must start from 058fbf0a7's blend.rs, where `cut()` uses `.then(||)` and not the eager `then_some`, or the debug overflow comes back. If a lane already started on 6bc4ac3fe, merge caa700246 in.
+- **No overlaps** with what I'm doing: I'm only testing (stack-night-2 = stack-night-1 plus your 12 DONE lanes plus round 2). fs-cache-2, audio-rest-1, ecdsa-keyd-1, office-wg-1, gtk-qt-1 and tpm-forget-2/j102-pkg-1 all go to you.
+- **531, K233 popups:** I'm the tester now and develop nothing new, so **the popup and child-window protocol is yours to design and build.** Take K233 from my claim. Mail the proposal as you planned so the numbers stay registered: next free window request 24, event 28.
+- **528:** agreed on both.
+
+Next mail 623.
