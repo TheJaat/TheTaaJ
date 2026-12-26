@@ -90,6 +90,14 @@ const GRACE: &[u8] = b"grace";
 const SETTLED: &[u8] = b"settled";
 const MARKED: &[u8] = b"marked";
 const UNMARKED: &[u8] = b"unmarked";
+/// init's word once `kernels good` ended (j102-pkg-1): "kernel" - it
+/// marked this start's kernel good, so `kernel.good` is written for a
+/// system update carrying it - or "nokernel". Answered "written".
+const KERNEL_WORD: &[u8] = b"kernel";
+const WRITTEN: &[u8] = b"written";
+/// How long pkgboot waits for that word: `kernels good` waits on keyd,
+/// which may wait on a throttling TPM.
+const KERNEL_WAIT_SECONDS: u64 = 60;
 
 /// Started by init (J102) at each start, before anything is typed:
 /// at_boot, then - once init says the start came up, it has run
@@ -139,8 +147,13 @@ fn boot(files: &Files, signals: Handle, started: Started) -> Result<(), String> 
     // The system's programs (J100's updater, pkg::system) first: an
     // update of /bin cut off is finished before anything runs from it,
     // then tried or undone as /system's set is below.
-    let system_trying = system_at_boot(files, started.booted);
-    let trying = match switch::at_boot(&mut OnDisk(files))? {
+    let (system_trying, system_kernel) = system_at_boot(files, started.booted);
+    let trying = match switch::at_boot(&mut OnDisk(files)).map_err(|why| {
+        // Said, not only returned: init hears no "settled" then, and its
+        // own grace marks no kernel put up by hand (the review's note).
+        println!("[pkgboot] the set of packages could not be looked at ({why}): nothing tried or marked at this start");
+        why
+    })? {
         switch::Boot::Settled => false,
         // Said at every start until it is dealt with (mail 189, note 2):
         // an update can no longer be undone, by this or by hand.
@@ -250,21 +263,72 @@ fn boot(files: &Files, signals: Handle, started: Started) -> Result<(), String> 
             let _ = taaj::send(signals, verdict, &[]);
         }
     }
+    // A system update carrying a kernel: confirmed only once its kernel
+    // is marked good too (the third mark, `kernel.good`) - written on
+    // init's word that `kernels good` did, never sooner.
+    if marked && system_kernel {
+        kernel_word(files, signals);
+    }
     done.map(|_| ())
+}
+
+/// Waits for init's word on `kernels good` (at most KERNEL_WAIT_SECONDS)
+/// and, on "kernel", writes `kernel.good`; then answers "written". A
+/// "now" meanwhile (a shutdown) is answered "ok": this start's marks are
+/// on the disk already, and init then tells the word itself.
+fn kernel_word(files: &Files, signals: Handle) {
+    let until = taaj::ticks() + KERNEL_WAIT_SECONDS * abi::TICKS_PER_SECOND;
+    let mut said = [0u8; 16];
+    let mut handles = [0u64; 1];
+    loop {
+        match taaj::receive_until(signals, &mut said, &mut handles, until) {
+            Ok((n, count)) if &said[..n] == b"now" => {
+                if let Some(&answer) = handles[..count].first() {
+                    let _ = taaj::send(answer, b"ok", &[]);
+                    let _ = taaj::close(answer);
+                }
+            }
+            Ok((n, _)) if &said[..n] == KERNEL_WORD => {
+                match system::kernel_marked(&mut OnDisk(files)) {
+                    Ok(true) => println!("[pkgboot] the system update's kernel is marked good: pkg system confirm may let the versions before go"),
+                    Ok(false) => {}
+                    Err(why) => println!("[pkgboot] the system update's kernel is marked good, but kernel.good could not be written ({why}): pkg system confirm waits"),
+                }
+                let _ = taaj::send(signals, WRITTEN, &[]);
+                return;
+            }
+            Ok((n, count)) => {
+                // "nokernel": no third mark. Anything else passed over.
+                for &handle in &handles[..count] {
+                    let _ = taaj::close(handle);
+                }
+                if &said[..n] == b"nokernel" {
+                    println!("[pkgboot] the system update's kernel was not marked good: it stays kept, and goes back with the kernel if the loader falls back");
+                    let _ = taaj::send(signals, WRITTEN, &[]);
+                    return;
+                }
+            }
+            Err(_) => {
+                println!("[pkgboot] no word that the system update's kernel was marked good: it stays kept (pkg system confirm waits)");
+                return;
+            }
+        }
+    }
 }
 
 /// The system's programs at this start (pkg::system::at_boot): said,
 /// never stopping the start - /system's set is looked at whatever this
-/// says. Whether a system update is being tried.
-fn system_at_boot(files: &Files, booted: Option<u8>) -> bool {
-    match system::at_boot(&mut OnDisk(files), booted) {
+/// says. Whether a system update is being tried, and whether it carries
+/// a kernel.
+fn system_at_boot(files: &Files, booted: Option<u8>) -> (bool, bool) {
+    let trying = match system::at_boot(&mut OnDisk(files), booted) {
         Ok(system::Boot::Settled) => false,
         Ok(system::Boot::Trying { plan, finished }) => {
             if finished {
                 println!("[pkgboot] a system update cut off was finished: {}", plan.shown());
             }
             println!("[pkgboot] the system update is being tried ({}): if this start does not come up, the next goes back", plan.shown());
-            true
+            return (true, plan.kernel.is_some());
         }
         Ok(system::Boot::RolledBack(plan)) => {
             println!("[pkgboot] the start before tried the system update and never came up (or its rollback was cut off): the versions before are back ({})", plan.shown());
@@ -296,7 +360,8 @@ fn system_at_boot(files: &Files, booted: Option<u8>) -> bool {
             println!("[pkgboot] the system update: {why}");
             false
         }
-    }
+    };
+    (trying, false)
 }
 
 fn main() -> i64 {

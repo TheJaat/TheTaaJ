@@ -42,6 +42,16 @@ pub fn running_all(services: impl IntoIterator<Item = Seen>) -> bool {
     services.into_iter().filter(Seen::required).all(|seen| seen.running && !seen.given_up)
 }
 
+/// Whether a service's end since "up" counts against the start
+/// (`ends_since_up`): only a service init must run (`required`), and not
+/// a clean end (code 0) - a user typing `exit` in the machine's shell,
+/// which init starts again, is no failure. A crash, a kill by init's
+/// watchdog, a refusal (any code but 0) counts. `seen` as it was when it
+/// ended.
+pub fn end_counts(seen: Seen, code: i64) -> bool {
+    seen.required() && code != 0
+}
+
 /// At the end of the grace: still `running_all`, and no service init
 /// must run ended since "up" (`ends_since_up`: each end init restarted,
 /// or gave up on, counted - a service that crashed and was started again
@@ -83,5 +93,20 @@ mod tests {
         assert!(!healthy_after_grace([running()], 1));
         assert!(!healthy_after_grace([Seen::default()], 0));
         assert!(healthy_after_grace([Seen { absent: true, ..Seen::default() }, running()], 0));
+    }
+
+    #[test]
+    fn only_a_required_service_failing_counts_as_an_end() {
+        // A required service crashing, killed, refused: counted.
+        assert!(end_counts(running(), 1));
+        assert!(end_counts(running(), -1001));
+        // A clean end (the shell's `exit`): not.
+        assert!(!end_counts(running(), 0));
+        // Services init need not run: never, whatever their code (sshd
+        // `start when-asked`, one stopped on request, not this machine's).
+        for not_required in [Seen { when_asked: true, ..running() }, Seen { stopped: true, ..running() }, Seen { absent: true, ..running() }] {
+            assert!(!end_counts(not_required, 1));
+            assert!(!end_counts(not_required, -1001));
+        }
     }
 }

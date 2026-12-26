@@ -150,7 +150,7 @@ END="$(keys 'echo == end ==') ret see:==,end,=="
 # --- 1. good. --------------------------------------------------------------
 drive "$WORK/updated" "good=a try=b left=1"
 echo "Booting the update's kernel B with its packages (log: $LOG.good)..."
-boot good "see~~:[kernels],kernel,B,came,up $END"
+boot good "see~~:[pkgboot],the,system,update's,kernel,is,marked,good $(keys 'pkg system confirm') ret see~~:pkg:,system,update,confirmed $END"
 has good 'command line   slot=b' "the loader did not try kernel B"
 has good '\[pkgboot\] the system update is being tried \(kernel 0\.1\.0 -> 0\.2\.0, pkgk 0\.1\.0 -> 0\.2\.0\)' "pkgboot did not try the update"
 has good '\[pkgboot\] the system update came up' "pkgboot did not mark the update"
@@ -163,7 +163,16 @@ kernel=$(grep -an '^\[kernels\] kernel B came up' "$LOG.good.text" | head -1 | c
 # pkgboot's mark at all.
 lacks good 'not the one this start runs|is not marked good' "a rollback or a refusal in a good start"
 [ "$(state)" = "good=b try=- left=0" ] || fail "good: boot.state is \"$(state)\", not \"good=b try=- left=0\""
-fsget var/sysupdate/boot.good > /dev/null || fail "good: no boot.good on the disk"
+# The third mark (the review's finding 1): kernel.good, written on init's
+# word that kernels good marked the kernel - after it - and only then
+# pkg system confirm lets the update go.
+has good "^\[pkgboot\] the system update's kernel is marked good: pkg system confirm may let the versions before go$" "pkgboot did not write kernel.good"
+third=$(grep -an "\[pkgboot\] the system update's kernel is marked good" "$LOG.good.text" | head -1 | cut -d: -f1)
+[ "$kernel" -lt "$third" ] || fail "good: kernel.good (line $third) before kernels marked the kernel (line $kernel)"
+lacks good '\[init\] kernels could not mark' "init said kernels good failed"
+has good '^pkg: system update confirmed \(kernel 0\.1\.0 -> 0\.2\.0, pkgk 0\.1\.0 -> 0\.2\.0\)' "pkg system confirm did not confirm the update once its kernel was marked"
+fsget var/sysupdate/kept > /dev/null && fail "good: the update is still kept after pkg system confirm"
+fsget var/sysupdate/kernel.good > /dev/null && fail "good: kernel.good left after pkg system confirm"
 [ "$(fsget etc/pkgk)" = "pkgk 0.2.0" ] || fail "good: /etc/pkgk is not 0.2.0's"
 
 # --- 2. fallback. ----------------------------------------------------------
@@ -183,11 +192,14 @@ fsget var/sysupdate/boot.good > /dev/null && fail "fallback: boot.good left"
 # --- 3. a failure within the grace. ----------------------------------------
 drive "$WORK/updated" "good=a try=b left=1"
 echo "Booting B again, the registry crashing within the grace (log: $LOG.grace)..."
-boot grace "see:[shell],ready see~~:[pkgboot],the,start,came,up $(keys 'registry crash') ret see~~:[pkgboot],a,service,init,must,run,failed $END"
+boot grace "see:[shell],ready see~~:[pkgboot],the,start,came,up $(keys 'registry crash') ret see~~:[pkgboot],a,service,init,must,run,failed \
+$(keys 'pkg system confirm') ret see:not,marked,good,yet $END"
 has grace 'command line   slot=b' "the loader did not try kernel B"
 has grace '\[init\] a service it must run is not running, or ended within pkgboot.s grace \([1-9][0-9]* ends since the start came up\)' "init did not find the start unhealthy"
 lacks grace '\[pkgboot\] the system update came up' "the update was marked in an unhealthy start"
 lacks grace '^\[kernels\]' "kernels ran in an unhealthy start"
+has grace '^pkg: the update carries a kernel, and it is not marked good yet' "pkg system confirm did not refuse an update whose kernel is not marked"
+fsget var/sysupdate/kernel.good > /dev/null && fail "grace: kernel.good written in an unhealthy start"
 [ "$(state)" = "good=a try=b left=0" ] || fail "grace: boot.state is \"$(state)\", not \"good=a try=b left=0\""
 [ "$(fsget etc/pkgk)" = "pkgk 0.2.0" ] || fail "grace: /etc/pkgk is not 0.2.0's"
 echo "Booting it again: the loader falls back, pkgboot follows (log: $LOG.after)..."

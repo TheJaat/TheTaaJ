@@ -745,15 +745,25 @@ impl KernelStage for Stager {
 }
 
 #[test]
-fn a_kernel_not_put_up_undoes_the_update() {
+fn a_kernel_not_put_up_leaves_the_update_to_the_next_start() {
     let (mut disk, installed) = disk_with_kernel();
     let plan = kernel_plan(&disk, &installed, true);
     update(&mut disk, &plan).unwrap();
     let mut stager = Stager { slots: Ok((b'a', b'b')), works: false, staged: Vec::new() };
-    assert!(put_up_kernel(&mut disk, &mut stager).unwrap_err().contains("undone"));
+    // An Err may come after boot.state tries the kernel: nothing undone
+    // here (the review's finding), the next start decides by its slot.
+    assert!(put_up_kernel(&mut disk, &mut stager).unwrap_err().contains("the next start"));
     assert_eq!(stager.staged, [KERNEL_PATH]);
-    assert_eq!(seen(&disk), Seen::Old);
-    assert_eq!(disk.get(KERNEL_PATH), Some("boot/kernel.elf 0.1.0"));
+    assert_eq!(seen(&disk), Seen::New);
+    assert!(disk.files.contains_key(KEPT));
+    let mut fell_back = disk.clone();
+    assert!(matches!(at_boot(&mut fell_back, Some(b'a')).unwrap(), Boot::KernelNotBooted { .. }));
+    assert_eq!(seen(&fell_back), Seen::Old);
+    assert_eq!(fell_back.get(KERNEL_PATH), Some("boot/kernel.elf 0.1.0"));
+    let mut tried = disk.clone();
+    assert!(matches!(at_boot(&mut tried, Some(b'b')).unwrap(), Boot::Trying { .. }));
+    assert_eq!(seen(&tried), Seen::New);
+    let (mut disk, _) = disk_with_kernel();
     // Put up: kept, said.
     update(&mut disk, &plan).unwrap();
     stager.works = true;
@@ -811,12 +821,22 @@ fn an_update_with_a_kernel_goes_back_only_through_its_kernel() {
     assert!(rollback_by_hand(&mut disk).unwrap_err().contains("kernels back"));
     assert_eq!(seen(&disk), Seen::New);
     // Not confirmed before a start of it came up.
-    assert!(confirm(&mut disk).unwrap_err().contains("no start of it has come up"));
+    assert!(confirm(&mut disk).unwrap_err().contains("not marked good yet"));
     assert!(disk.files.contains_key(KEPT));
+    // kernel.good not before boot.good.
+    assert!(!kernel_marked(&mut disk).unwrap());
+    assert!(!disk.files.contains_key(KERNEL_GOOD));
     assert!(matches!(at_boot(&mut disk, Some(b'b')).unwrap(), Boot::Trying { .. }));
     assert!(confirm(&mut disk).is_err());
     came_up(&mut disk).unwrap();
+    // Come up, but `kernels good` did not mark the kernel: still kept
+    // (the review's finding: the loader could fall back yet).
+    assert!(confirm(&mut disk).unwrap_err().contains("not marked good yet"));
+    assert!(disk.files.contains_key(KEPT));
+    assert!(kernel_marked(&mut disk).unwrap());
+    assert!(disk.files.contains_key(KERNEL_GOOD));
     assert_eq!(confirm(&mut disk).unwrap(), Some(plan));
+    assert!(!disk.files.contains_key(KERNEL_GOOD));
     // Without a kernel, by hand as before.
     let (mut plain, installed) = disk_with_kernel();
     let plain_plan = plan_for(&plain, &installed, &offered()).unwrap();
@@ -943,6 +963,54 @@ enum Goes {
     Healthy,
     /// Came up, then failed within the grace: nothing marked.
     FailsInGrace,
+    /// Healthy and `boot.good` written, but `kernels good` failed (keyd,
+    /// the TPM, the efi service, a shutdown not waiting): boot.state
+    /// unchanged, no `kernel.good` - and `confirm` refused, so the
+    /// loader's fallback still finds the update kept (the review's
+    /// finding 1).
+    KernelGoodFails,
+}
+
+/// After a healthy start's marks: the administrator confirms whenever
+/// it is allowed (`pkg system confirm`) - allowed only once the kernel
+/// is marked good, so a fallback after it is impossible.
+fn try_confirm(machine: &mut Machine) -> Result<(), String> {
+    let kept = machine.disk.files.contains_key(KEPT);
+    let marked = machine.disk.files.contains_key(KERNEL_GOOD);
+    match confirm(&mut machine.disk) {
+        Ok(_) => {
+            stopped(machine)?;
+            assert!(!kept || marked, "confirmed with the kernel unmarked");
+            Ok(())
+        }
+        Err(why) => {
+            stopped(machine)?;
+            assert!(kept && !marked, "confirm refused: {why}");
+            Ok(())
+        }
+    }
+}
+
+/// The marks of a start that came up (pkgboot, init, `kernels good`,
+/// pkgboot again): `boot.good`, then the kernel's boot.state, then
+/// `kernel.good` once init says `kernels good` marked it.
+fn model_marks(machine: &mut Machine, booted: u8, goes: Goes) -> Result<(), String> {
+    came_up(&mut machine.disk)?;
+    stopped(machine)?;
+    if goes == Goes::KernelGoodFails {
+        return try_confirm(machine);
+    }
+    match machine.state.at_start(booted, None) {
+        Start::CameUp(next) => {
+            machine.esp_step()?;
+            machine.state = next;
+        }
+        Start::Good { .. } => {}
+        _ => return try_confirm(machine),
+    }
+    kernel_marked(&mut machine.disk)?;
+    stopped(machine)?;
+    try_confirm(machine)
 }
 
 /// One start: the loader picks the slot (and takes a try off, or gives
@@ -981,12 +1049,7 @@ fn model_start(machine: &mut Machine, goes: Goes) -> Result<(), String> {
     }
     // pkgboot: the grace over and init's check passed - the packages'
     // mark first; then init has `kernels good` mark the kernel.
-    came_up(&mut machine.disk)?;
-    if let Start::CameUp(next) = machine.state.at_start(booted, None) {
-        machine.esp_step()?;
-        machine.state = next;
-    }
-    Ok(())
+    model_marks(machine, booted, goes)
 }
 
 /// After every start the pair is checked; the starts go on, healthy,
@@ -1046,6 +1109,47 @@ fn power_cut_at_every_step_leaves_one_pair() {
     // falls back, and the packages go back with it.
     let (news, befores) = cut_everywhere(true, &[Goes::FailsInGrace, Goes::Healthy], K::Before);
     assert!(befores > 0, "{news} {befores}");
+    // Come up, `boot.good` written, `kernels good` failed: not
+    // confirmed, the loader falls back, the packages go back with it.
+    let (news, befores) = cut_everywhere(true, &[Goes::KernelGoodFails, Goes::Healthy], K::Before);
+    assert!(befores > 0, "{news} {befores}");
+}
+
+/// The stager's Err after boot.state tries the kernel (the review's
+/// finding 2), and before: the update is kept either way, and the next
+/// start settles on the pair the loader boots.
+#[test]
+fn a_stage_failing_after_boot_state_keeps_the_pair() {
+    struct Failing<'a> {
+        stage: EspStage<'a>,
+        after_state: bool,
+    }
+    impl KernelStage for Failing<'_> {
+        fn slots(&mut self) -> Result<(u8, u8), String> {
+            self.stage.slots()
+        }
+        fn stage(&mut self, path: &str) -> Result<(), String> {
+            if self.after_state {
+                self.stage.stage(path)?;
+            }
+            Err(String::from("keyd sealed nothing"))
+        }
+    }
+    for (after_state, settles) in [(true, K::New), (false, K::Before)] {
+        let (disk, installed) = disk_with_kernel();
+        let plan = kernel_plan(&disk, &installed, true);
+        let mut machine = Machine { disk, state: State { good: b'a', trying: b'-', left: 0 }, slots: [K::Before, K::Older] };
+        update(&mut machine.disk, &plan).unwrap();
+        let shared = Rc::new(RefCell::new(core::mem::take(&mut machine.disk)));
+        let result = {
+            let stage = EspStage { state: &mut machine.state, slots: &mut machine.slots, disk: shared.clone() };
+            put_up_kernel(&mut Shared(shared.clone()), &mut Failing { stage, after_state })
+        };
+        machine.disk = shared.borrow().clone();
+        assert!(result.is_err());
+        assert!(machine.disk.files.contains_key(KEPT), "undone at once");
+        assert_eq!(settle(&mut machine), settles, "after_state {after_state}");
+    }
 }
 
 #[test]
@@ -1057,6 +1161,8 @@ fn power_cut_at_every_step_of_a_kernel_only_update() {
     let (news, befores) = cut_kernel_only(&plan, disk, &[Goes::Healthy], K::New);
     assert!(news > 0 && befores > 0, "{news} {befores}");
     let (_, befores) = cut_kernel_only(&plan, disk_with_kernel().0, &[Goes::FailsInGrace], K::Before);
+    assert!(befores > 0);
+    let (_, befores) = cut_kernel_only(&plan, disk_with_kernel().0, &[Goes::KernelGoodFails], K::Before);
     assert!(befores > 0);
 }
 
@@ -1083,12 +1189,8 @@ fn cut_kernel_only(plan: &Plan, disk: Memory, starts: &[Goes], uncut: K) -> (usi
         stopped(machine)?;
         let package = if machine.disk.get(KERNEL_PATH) == Some("boot/kernel.elf 0.2.0") { K::New } else { K::Before };
         assert_eq!(kernel, package, "kernel {kernel:?} booted with the package's {package:?}");
-        if goes == Goes::Healthy {
-            came_up(&mut machine.disk)?;
-            if let Start::CameUp(next) = machine.state.at_start(booted, None) {
-                machine.esp_step()?;
-                machine.state = next;
-            }
+        if goes != Goes::FailsInGrace {
+            model_marks(machine, booted, goes)?;
         }
         Ok(())
     };

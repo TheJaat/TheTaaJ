@@ -440,8 +440,9 @@ const WATCHED_MAX: usize = abi::WAIT_HANDLES_MAX as usize;
 /// init.power, the GPU's driver (desktop-8), the screens a display
 /// driver makes (K217), usbstorage's names (K78), power.watch (K159),
 /// pkgboot's channel while it runs (J102), /etc/init/enabled's reader
-/// while it reads (sshd-boot-1), and power's profile (K246).
-const WATCHED_OWN: usize = 11;
+/// while it reads (sshd-boot-1), power's profile (K246), and `kernels
+/// good` while it runs (j102-pkg-1).
+const WATCHED_OWN: usize = 12;
 /// Each service's at most: its process, its watchdog's answers, its hold.
 const WATCHED_PER_SERVICE: usize = 3;
 // Every service init can start has a file (SERVICE_FILES): checked when
@@ -1217,15 +1218,27 @@ fn pkg_boot_up() {
 /// j102-pkg-1: only a healthy start (`healthy`: every service init must
 /// run running, none ended since "up") is told; and once pkgboot answers
 /// "ok" - its marks on the disk - the kernel is marked good too, waited
-/// for, while keyd and the efi service still run.
+/// for, while keyd and the efi service still run; pkgboot is told how
+/// that went ("kernel"/"nokernel", `kernel.good` written on "kernel")
+/// and waited for ("written") at most 2 s.
 fn pkg_boot_now(came_up: bool, healthy: bool, launcher: Handle) {
+    pkg_boot_told_now(came_up, healthy, launcher);
+    // A `kernels good` started from the main loop and still running (in
+    // a start pkgboot ended in, or one it did not answer): its end waited
+    // for, while keyd and the efi service still run.
+    if KERNELS_RUNNING.load(core::sync::atomic::Ordering::Relaxed) != 0 {
+        mark_kernel_good_waiting(launcher);
+    }
+}
+
+fn pkg_boot_told_now(came_up: bool, healthy: bool, launcher: Handle) {
     let signals = PKG_BOOT.swap(0, core::sync::atomic::Ordering::Relaxed);
     // pkgboot tried nothing and has ended: init's own grace, cut short by
     // the shutdown, marks the kernel (one put up by hand) if healthy.
     if PKG_SETTLED.load(core::sync::atomic::Ordering::Relaxed) && GRACE_AT.load(core::sync::atomic::Ordering::Relaxed) != 0 {
         GRACE_AT.store(0, core::sync::atomic::Ordering::Relaxed);
         if came_up && healthy {
-            mark_kernel_good(launcher, true);
+            mark_kernel_good_waiting(launcher);
         }
     }
     if signals == 0 || !came_up || !healthy {
@@ -1248,11 +1261,31 @@ fn pkg_boot_now(came_up: bool, healthy: bool, launcher: Handle) {
         let _ = taaj::close(theirs);
     }
     let _ = taaj::close(answer);
-    let _ = taaj::close(signals);
     if marked {
-        mark_kernel_good(launcher, true);
+        // pkgboot waits for the word on its channel, then writes
+        // `kernel.good` if it is "kernel"; an update with no kernel
+        // has it end at once (the send fails, or nobody reads it).
+        // Nothing to mark (None): no word - pkgboot waits for one only
+        // for an update carrying a kernel, which always has one to mark.
+        if let Some(good) = mark_kernel_good_waiting(launcher) {
+            if taaj::send(signals, if good { KERNEL_WORD } else { NO_KERNEL_WORD }, &[]).is_ok() {
+                let mut reply = [0u8; 8];
+                let _ = taaj::receive_until(signals, &mut reply, &mut [], taaj::ticks() + 2 * TICKS_PER_SECOND);
+            }
+        }
     }
+    let _ = taaj::close(signals);
 }
+
+/// What init tells pkgboot of `kernels good` (j102-pkg-1): it marked
+/// this start's kernel good - pkgboot writes `kernel.good` then, so that
+/// a system update with a kernel can be confirmed - or it did not.
+const KERNEL_WORD: &[u8] = b"kernel";
+const NO_KERNEL_WORD: &[u8] = b"nokernel";
+
+/// `kernels good` started from the main loop (j102-pkg-1), while it
+/// runs: its end is watched, said, and told to pkgboot. 0: none.
+static KERNELS_RUNNING: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
 /// Whether init said "up" (J102): the start came up.
 static CAME_UP: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
@@ -1295,7 +1328,7 @@ fn grace_over(launcher: Handle, services: &[Service], now: u64) {
     GRACE_AT.store(0, core::sync::atomic::Ordering::Relaxed);
     let ends = ENDS_SINCE_UP.load(core::sync::atomic::Ordering::Relaxed);
     if servicefile::health::healthy_after_grace(health_seen(services), ends) {
-        mark_kernel_good(launcher, false);
+        start_marking_kernel(launcher);
     } else if KERNEL_SLOT.swap(0, core::sync::atomic::Ordering::Relaxed) != 0 {
         println!("[init] a service it must run is not running, or ended within the grace ({ends} ends since the start came up): this kernel is not marked good");
     }
@@ -1304,13 +1337,18 @@ static KERNELS_NAMES: core::sync::atomic::AtomicU64 = core::sync::atomic::Atomic
 
 /// What init knows of its services, for health's rules (j102-pkg-1).
 fn health_seen(services: &[Service]) -> impl Iterator<Item = servicefile::health::Seen> + '_ {
-    services.iter().map(|service| servicefile::health::Seen {
+    services.iter().map(seen_of)
+}
+
+/// One service, as health's rules see it.
+fn seen_of(service: &Service) -> servicefile::health::Seen {
+    servicefile::health::Seen {
         absent: service.absent,
         when_asked: service.file.when_asked,
         stopped: service.stopped,
         given_up: service.given_up,
         running: service.process != 0 && service.again_at.is_none(),
-    })
+    }
 }
 
 /// "up" said to pkgboot if it is owed and every service init must run is
@@ -1325,21 +1363,77 @@ fn pkg_boot_up_if_running(services: &[Service]) {
 }
 
 /// The kernel marked good, once (K132; j102-pkg-1: after pkgboot marked
-/// the start's updates): `kernels good SLOT`. `wait`: at a shutdown, it
-/// is waited for (at most KERNELS_GOOD_SECONDS) before the services stop.
-fn mark_kernel_good(launcher: Handle, wait: bool) {
+/// the start's updates): `kernels good SLOT` started, its end watched by
+/// the main loop (`kernels_ended`). Whether it was started: not if no
+/// kernel is to be marked (KERNEL_SLOT 0: marked already, none named,
+/// or the start not healthy), or it could not be.
+fn start_marking_kernel(launcher: Handle) -> bool {
     let slot = KERNEL_SLOT.swap(0, core::sync::atomic::Ordering::Relaxed);
     let names = KERNELS_NAMES.load(core::sync::atomic::Ordering::Relaxed);
     if slot == 0 || names == 0 {
-        return;
+        return false;
     }
-    let Some(process) = start_kernels(launcher, slot, names) else { return };
-    if wait {
-        if !matches!(taaj::object_wait_until(&[process], taaj::ticks() + KERNELS_GOOD_SECONDS * TICKS_PER_SECOND), Ok(Some(_))) {
-            println!("[init] kernels did not mark this kernel good within {KERNELS_GOOD_SECONDS} s: switching off all the same");
+    let Some(process) = start_kernels(launcher, slot, names) else { return false };
+    KERNELS_RUNNING.store(process, core::sync::atomic::Ordering::Relaxed);
+    true
+}
+
+/// At a shutdown: the kernel marked good - the `kernels good` already
+/// running, or one started now - and waited for (at most
+/// KERNELS_GOOD_SECONDS) before the services stop. Whether it marked it
+/// (None: nothing to mark).
+fn mark_kernel_good_waiting(launcher: Handle) -> Option<bool> {
+    let mut process = KERNELS_RUNNING.swap(0, core::sync::atomic::Ordering::Relaxed);
+    if process == 0 {
+        if !start_marking_kernel(launcher) {
+            return None;
+        }
+        process = KERNELS_RUNNING.swap(0, core::sync::atomic::Ordering::Relaxed);
+    }
+    if !matches!(taaj::object_wait_until(&[process], taaj::ticks() + KERNELS_GOOD_SECONDS * TICKS_PER_SECOND), Ok(Some(_))) {
+        println!("[init] kernels did not mark this kernel good within {KERNELS_GOOD_SECONDS} s: switching off all the same - the loader goes back to the kernel before at the next start");
+        let _ = taaj::close(process);
+        return Some(false);
+    }
+    let marked = match taaj::wait_any(&[process]) {
+        Ok((_, code)) => kernels_said(code),
+        Err(_) => false,
+    };
+    let _ = taaj::close(process);
+    Some(marked)
+}
+
+/// `kernels good`'s end, said (j102-pkg-1): whether it marked the kernel
+/// good - code 0. 3: it marked nothing, the kernel neither the good one
+/// nor the one tried (booted by name; kernels said so). Anything else:
+/// it failed, and the loader goes back to the kernel before at the next
+/// start - with a system update's packages, which stay kept.
+fn kernels_said(code: i64) -> bool {
+    match code {
+        0 => true,
+        3 => false,
+        code => {
+            println!("[init] kernels could not mark this kernel good (code {code}): the loader goes back to the kernel before at the next start, and a system update carrying a kernel stays kept, to go back with it");
+            false
         }
     }
+}
+
+/// The main loop's: the `kernels good` it started ended - said, and
+/// told to pkgboot if it is waiting for it (it writes `kernel.good`).
+fn kernels_ended(process: Handle) {
+    if KERNELS_RUNNING.compare_exchange(process, 0, core::sync::atomic::Ordering::Relaxed, core::sync::atomic::Ordering::Relaxed).is_err() {
+        return;
+    }
+    let marked = match taaj::wait_any(&[process]) {
+        Ok((_, code)) => kernels_said(code),
+        Err(_) => false,
+    };
     let _ = taaj::close(process);
+    let signals = PKG_BOOT.load(core::sync::atomic::Ordering::Relaxed);
+    if signals != 0 {
+        let _ = taaj::send(signals, if marked { KERNEL_WORD } else { NO_KERNEL_WORD }, &[]);
+    }
 }
 
 /// How long a shutdown waits for `kernels good` (keyd's settle moves the
@@ -1350,7 +1444,9 @@ const KERNELS_GOOD_SECONDS: u64 = 20;
 /// "grace": its grace is over - answered "good" if every service init
 /// must run is running and none ended since "up", else "bad".
 /// "marked": the start's updates are marked, so the kernel is marked
-/// good now. "unmarked": they could not be, and the kernel is not.
+/// good now - pkgboot told how that went when `kernels good` ends
+/// ("kernel"/"nokernel"). "unmarked": they could not be, and the kernel
+/// is not. "written": `kernel.good` is (nothing to do).
 /// False once it has ended: its channel is let go.
 fn pkg_boot_said(launcher: Handle, services: &[Service], signals: Handle) -> bool {
     let mut said = [0u8; 16];
@@ -1374,7 +1470,13 @@ fn pkg_boot_said(launcher: Handle, services: &[Service], signals: Handle) -> boo
             }
             let _ = taaj::send(signals, if healthy { b"good" } else { b"bad" }, &[]);
         }
-        b"marked" => mark_kernel_good(launcher, false),
+        // pkgboot waits for the word once the kernel is marked (or not):
+        // at once if `kernels good` is not started.
+        b"marked" => {
+            if !start_marking_kernel(launcher) {
+                let _ = taaj::send(signals, NO_KERNEL_WORD, &[]);
+            }
+        }
         b"settled" => {
             PKG_SETTLED.store(true, core::sync::atomic::Ordering::Relaxed);
             grace_over(launcher, services, taaj::ticks());
@@ -4152,6 +4254,16 @@ fn main() -> i64 {
         } else {
             usize::MAX
         };
+        // And `kernels good` while it runs (j102-pkg-1): its end said,
+        // and told to pkgboot.
+        let kernels = KERNELS_RUNNING.load(core::sync::atomic::Ordering::Relaxed);
+        let kernels_index = if kernels != 0 {
+            count += 1;
+            watched[count] = kernels;
+            count
+        } else {
+            usize::MAX
+        };
         // And /etc/init/enabled's reader while it reads (sshd-boot-1).
         let kept_index = match &kept_read {
             Some((told, _)) => {
@@ -4186,6 +4298,10 @@ fn main() -> i64 {
         }
         if index == names_index {
             stick_names(&keeper, &tell, admin_tx, usbstorage_names_rx);
+            continue;
+        }
+        if index == kernels_index {
+            kernels_ended(kernels);
             continue;
         }
         if index == pkg_boot_index {
@@ -4481,8 +4597,11 @@ fn main() -> i64 {
             continue;
         }
         // An end since "up" (j102-pkg-1): the start is not healthy, and
-        // pkgboot's grace marks nothing. Not one stopped on request.
-        if CAME_UP.load(core::sync::atomic::Ordering::Relaxed) && !service.stopped {
+        // pkgboot's grace marks nothing. Only a service init must run,
+        // and not a clean end (a user's `exit` in the shell): sshd's
+        // ends (`start when-asked`), or one stopped on request, are not
+        // the start failing (health::end_counts).
+        if CAME_UP.load(core::sync::atomic::Ordering::Relaxed) && servicefile::health::end_counts(seen_of(service), code) {
             ENDS_SINCE_UP.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
         }
         // Too many restarts lately?

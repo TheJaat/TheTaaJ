@@ -488,8 +488,9 @@ fn kernel_settle(slot: u8, running: &[u8; 32]) -> (Settled, String) {
 /// every TPM copy as it was) keyd settles the copies - the kernel
 /// before's, and a failed try's (`\kernel\tried` naming it), no longer
 /// unseal - and `tried` goes only once keyd says so. A kernel booted by
-/// name, or a try put up during this start, changes nothing.
-fn mark_good(slot: u8) -> Result<(), String> {
+/// name, or a try put up during this start, changes nothing. Whether the
+/// kernel running is the good one after: not if booted by name.
+fn mark_good(slot: u8) -> Result<bool, String> {
     let mut esp = esp()?;
     let state = read_state(&mut esp)?;
     let tried = read_slot_file(&mut esp, TRIED);
@@ -500,11 +501,11 @@ fn mark_good(slot: u8) -> Result<(), String> {
         // not told (review: no A/B action).
         Start::Neither => {
             println!("[kernels] kernel {} is neither the good one nor being tried: nothing changed", slot_name(slot));
-            return Ok(());
+            return Ok(false);
         }
         Start::Pending => {
             println!("[kernels] kernel {}: good (kernel {} is put up to be tried at the next start)", slot_name(slot), slot_name(state.other()));
-            return Ok(());
+            return Ok(true);
         }
         _ => {}
     }
@@ -556,9 +557,9 @@ fn mark_good(slot: u8) -> Result<(), String> {
         )),
         Start::FellBack(failed) if !tried_gone => {
             println!("[kernels] \\kernel\\tried is kept: the TPM copy for kernel {}'s start is not known to have ended", slot_name(failed));
-            Ok(())
+            Ok(true)
         }
-        _ => Ok(()),
+        _ => Ok(true),
     }
 }
 
@@ -571,8 +572,14 @@ fn main() -> i64 {
         ["try", "--sealed", file] => try_kernel(file, true),
         ["back"] => back(false),
         ["back", "--sealed"] => back(true),
-        ["good", "a"] => mark_good(b'a'),
-        ["good", "b"] => mark_good(b'b'),
+        // Exit 3 (j102-pkg-1): nothing marked - the kernel running is
+        // neither the good one nor the one tried. init tells exit 0 alone
+        // to pkgboot as the kernel marked good (`kernel.good`).
+        ["good", "a"] | ["good", "b"] => match mark_good(words[1].as_bytes()[0]) {
+            Ok(true) => Ok(()),
+            Ok(false) => return 3,
+            Err(why) => Err(why),
+        },
         _ => {
             eprintln!("usage: kernels [try [--sealed] FILE | back [--sealed] | good a|b]");
             return 2;

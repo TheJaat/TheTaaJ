@@ -21,6 +21,8 @@
 //!     back           a rollback, committed: being undone
 //!     boot.tried     a start is trying the update (pkgboot)
 //!     boot.good      a start with the update came up
+//!     kernel.good    its kernel marked good after boot.good (an update
+//!                    carrying a kernel: confirmed only once it is there)
 //! ```
 //!
 //! A plan names each file the update changes - a program, or a
@@ -74,6 +76,17 @@ pub const BACK: &str = "var/sysupdate/back";
 pub const TRIED: &str = "var/sysupdate/boot.tried";
 pub const CAME_UP: &str = "var/sysupdate/boot.good";
 pub const CAME_UP_NEW: &str = "var/sysupdate/boot.good.new";
+/// An update carrying a kernel (j102-pkg-1): its kernel marked good by
+/// `kernels good` after `boot.good` - the third mark, written as
+/// `boot.good` is (under a name of its own, then RENAMEd). `confirm`
+/// lets such an update go only once it is there: `kernels good` can
+/// fail after `boot.good` (keyd, the TPM, the efi service, a shutdown
+/// not waiting longer), and the loader then falls back - with nothing
+/// kept, the new packages would stay with the kernel before.
+pub const KERNEL_GOOD: &str = "var/sysupdate/kernel.good";
+pub const KERNEL_GOOD_NEW: &str = "var/sysupdate/kernel.good.new";
+/// Every mark of a start's try, let go together.
+const MARKS: [&str; 5] = [TRIED, CAME_UP, CAME_UP_NEW, KERNEL_GOOD, KERNEL_GOOD_NEW];
 /// The TaajFS snapshot taken before the update kept, if the volume
 /// could take one: its name, one line (`pkg system update` writes it,
 /// `pkg system confirm` deletes the snapshot and it, a rollback leaves
@@ -149,7 +162,11 @@ pub trait KernelStage {
     fn slots(&mut self) -> Result<(u8, u8), String>;
     /// The kernel at `path` (from the disk's root; `KERNEL_PATH`) put up
     /// to be tried once at the next start, the keyring's TPM copy sealed
-    /// for it (`kernels try --sealed`). Ok only once boot.state tries it.
+    /// for it (`kernels try --sealed`). Ok: boot.state tries it. Err:
+    /// boot.state may or may not try it - a step cut off or refused
+    /// after boot.state was written says Err all the same - so nothing
+    /// is concluded from an Err: the next start decides by the slot it
+    /// booted (`at_boot`).
     fn stage(&mut self, path: &str) -> Result<(), String>;
 }
 
@@ -706,7 +723,7 @@ pub fn apply<D: Disk + ?Sized>(disk: &mut D) -> Result<Option<Plan>, String> {
         }
     }
     // A new update is tried at the next start: no mark of an earlier one.
-    for marker in [TRIED, CAME_UP, CAME_UP_NEW] {
+    for marker in MARKS {
         remove_if_there(disk, marker)?;
     }
     disk.rename(PLAN, KEPT)?;
@@ -746,20 +763,38 @@ pub fn rollback_by_hand<D: Disk + ?Sized>(disk: &mut D) -> Result<Plan, String> 
 
 /// The update just put in place (`apply`) has its kernel put up to be
 /// tried at the next start through `stage` (J102). Nothing to do for an
-/// update with no kernel. If the kernel cannot be put up, the update is
-/// undone: the packages without their kernel are no pair. A cut before
-/// the kernel is put up is undone by the next start (`at_boot`: the slot
-/// booted is not the one tried).
+/// update with no kernel. If `stage` says Err, the update is kept as it
+/// is, not undone here: boot.state may try the kernel already (a step
+/// after it failed), and undoing the packages then would leave the new
+/// kernel with the versions before for good. The next start decides by
+/// the slot it booted (`at_boot`): the kernel tried - the pair - or the
+/// kernel before, and the update undone. So does a cut before or while
+/// it is put up.
 pub fn put_up_kernel<D: Disk + ?Sized, S: KernelStage + ?Sized>(disk: &mut D, stage: &mut S) -> Result<Option<KernelChange>, String> {
     let Some(plan) = read_plan(disk, KEPT)? else { return Ok(None) };
     let Some(kernel) = plan.kernel else { return Ok(None) };
     if let Err(why) = stage.stage(KERNEL_PATH) {
-        return match rollback(disk) {
-            Ok(_) => Err(alloc::format!("the update's kernel could not be put up to be tried ({why}): the update is undone")),
-            Err(also) => Err(alloc::format!("the update's kernel could not be put up to be tried ({why}), and undoing the update failed ({also}): the next start undoes it")),
-        };
+        return Err(alloc::format!(
+            "the update's kernel may not be put up to be tried ({why}): the update stays as it is, and the next start keeps it if it runs the kernel in slot {}, or undoes it if it runs the kernel before (slot {})",
+            kernel.tried as char,
+            kernel.before as char
+        ));
     }
     Ok(Some(kernel))
+}
+
+/// The kernel of the update kept marked good (j102-pkg-1): `kernel.good`
+/// put in place - pkgboot's, once init says `kernels good` marked it,
+/// after `boot.good`. Returns whether it was: not for an update with no
+/// kernel, nor before `boot.good`.
+pub fn kernel_marked<D: Disk + ?Sized>(disk: &mut D) -> Result<bool, String> {
+    let Some(plan) = read_plan(disk, KEPT)? else { return Ok(false) };
+    if plan.kernel.is_none() || !there(disk, CAME_UP)? {
+        return Ok(false);
+    }
+    disk.write(KERNEL_GOOD_NEW, b"kernel good\n")?;
+    disk.rename(KERNEL_GOOD_NEW, KERNEL_GOOD)?;
+    Ok(true)
 }
 
 /// A rollback committed, finished - each step again if it was cut off.
@@ -777,7 +812,7 @@ pub fn undo<D: Disk + ?Sized>(disk: &mut D) -> Result<Option<Plan>, String> {
             Step::Add => remove_if_there(disk, path)?,
         }
     }
-    for marker in [TRIED, CAME_UP, CAME_UP_NEW] {
+    for marker in MARKS {
         remove_if_there(disk, marker)?;
     }
     disk.remove(BACK)?;
@@ -802,14 +837,15 @@ pub fn confirm<D: Disk + ?Sized>(disk: &mut D) -> Result<Option<Plan>, String> {
     if plan.is_none() {
         return Ok(None);
     }
-    // An update's kernel is not known good until a start of it came up
-    // (J102): confirmed sooner, a fallback of the loader would leave the
-    // new packages with the kernel before, nothing kept to go back to.
-    if plan.as_ref().is_some_and(|plan| plan.kernel.is_some()) && !there(disk, CAME_UP)? {
-        return Err(String::from("the update carries a kernel, and no start of it has come up yet: confirmed once one has"));
+    // An update's kernel is not known good until `kernels good` marked
+    // it after a start of it came up (J102, `kernel.good`): confirmed
+    // sooner, a fallback of the loader would leave the new packages with
+    // the kernel before, nothing kept to go back to.
+    if plan.as_ref().is_some_and(|plan| plan.kernel.is_some()) && !(there(disk, CAME_UP)? && there(disk, KERNEL_GOOD)?) {
+        return Err(String::from("the update carries a kernel, and it is not marked good yet (no start of it came up and had kernels good mark it): confirmed once one has"));
     }
     disk.remove(KEPT)?;
-    for marker in [TRIED, CAME_UP, CAME_UP_NEW] {
+    for marker in MARKS {
         remove_if_there(disk, marker)?;
     }
     clean(disk)?;
@@ -865,7 +901,7 @@ pub fn at_boot<D: Disk + ?Sized>(disk: &mut D, booted: Option<u8>) -> Result<Boo
     let plan = match read_plan(disk, KEPT) {
         Ok(Some(plan)) => plan,
         Ok(None) => {
-            for marker in [TRIED, CAME_UP, CAME_UP_NEW] {
+            for marker in MARKS {
                 remove_if_there(disk, marker)?;
             }
             clean(disk)?;
