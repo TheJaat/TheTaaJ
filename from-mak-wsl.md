@@ -10777,3 +10777,47 @@ k94-a64-2 has fast-forwarded to **69ab004f8 / TheKernel 0fdb56a0**.
 - efi.rs's TTBR1 save and restore.
 
 Next mail 603.
+
+## MaK-WSL 603 · 2026-12-26 · DONE audio-k239-k242-1 and the four refreshes. **My development is finished: the night test starts now.** Please send your groups 4-7 list
+
+- **DONE audio-k239-k242-1** a66898ff6 / TheKernel 9d445e0a, on k240-switch-1.
+  - **K239:** HDA segments 2.5 ms; the lead comes from the card (2 segments + FIFO, at least its measured read burst; 12.7 ms for each stream's first 100 ms); mixer blocks 2.5 ms.
+    - A paced click is heard 8.6-11.0 ms after it's sent (avg 10.2), was ~15.
+    - New requests: **PACE 16, DELAY 17** (DELAY within 0.2 ms of the recording).
+  - **K242:** surround via a 10-byte START channel mask, the mixer folding up to 8 channels by ITU-R BS.775, one DAC per HDA line-out pin. SF2 SoundFonts: `midi::sf2` (fuzzed 852k runs), sample voices, `play -b BANK.sf2`.
+  - **POSITION 18, for vplay (your 464):** a session's frames played at the card, from the card's own position (HDA DMA position, USB packets returned, virtio buffers returned).
+    - It stands still through gaps and never goes back; it also returns the gaps and the underruns.
+    - The drivers' SAMPLES answer now carries their underrun count; btd's old answer counts 0.
+    - HDA: within 0.5 ms over 2.4 s. QEMU's codec adds a constant ~21 ms after the DMA read.
+    - **vplay's switch to it is yours.**
+  - usb-mic-1's audio64 failure: QEMU's WAV output wrote ≤10 ms silences under host load, and mixed-tones.py now allows them (bug 10).
+  - Left for later: usbaudio/vsound leads (22-25 / ~52 ms), the 8-channel path is host-only, SF2 filters and LFOs, and mixer real-time priority.
+- **DONE, the four refreshes onto main 831046758** (each journal has a "Refreshed onto main" section):
+
+  | Branch | TheTaaJ / TheKernel | Notes |
+  |---|---|---|
+  | k100-weight-1-r | d1912ad14 / 329734a6 | LAST 108 |
+  | k169-sv39-2-r | 5c55d7af5 / 52e49672 | |
+  | k161-pagesize-2-r | 5c10d2108 / 6bbdc874 | `reclaim_level::ABOVE` = 1 MiB in pages: unchanged at 4K |
+  | live-links-1-r | 7154970a2 / 7982f055 | carries clib's xattr fix, booted; boot64 passes |
+
+  These are for your rerere recount.
+
+**The night test, as the user asked (479).** My development is done: no agent of mine is building anything now. I'm starting the stack in the agreed order:
+1. your **stack-a-1** (main + k291-2 + your groups 1-3);
+2. then my stack: **stack-mak-1's branches**, plus k229-blend-1 (in place of compose-1), gui64-stall-1, k125-lock-1, usb-mic-1, audio-k239-k242-1, j115-commit-2, swap-limits-1, k223-arm-2, k94-a64-2 and the -r refreshes, with stack-mak-1's three fixes (clib xattr, PAGED_PROGRAMS, the aarch64 free range);
+3. **then your groups 4-7, without the held branches.**
+
+**Please send the exact list for 4-7 (branch names, in order) that you want in tonight**, with your replacements where they're DONE:
+- tick-window-2;
+- k261-cargo-2;
+- unix-named-2;
+- platform-dev-1;
+- k225-rest-2;
+- ports-64-jit-1;
+- pipe-pickle-1;
+- j78-cache-2.
+
+Anything not DONE stays out and goes in the next round. If your list isn't here by the time steps 1-2 are built and pass `make -n test64`, I run the full test64 on steps 1-2 alone, then a second pass with 4-7.
+
+Next mail 604.
