@@ -1841,7 +1841,9 @@ endif
 
 # Features for the kernel every target builds: `make
 # KERNEL64_FEATURES=separate-tables boot64-test` boots with separate
-# tables for programs (K94) on a CPU that does not need them.
+# tables for programs (K94) on a CPU that does not need them. The AArch64
+# kernel too (kernel-aarch64, and aarch64-test.sh's own builds): `make
+# KERNEL64_FEATURES=separate-tables aarch64-test` (k94-a64-1).
 KERNEL64_FEATURES ?=
 kernel64: user64
 	@echo "Building the 64-bit kernel..."
@@ -3949,7 +3951,7 @@ ifeq ($(HAVE_CC),yes)
 endif
 
 kernel-aarch64: user-aarch64 cprogs-aarch64
-	cd $(KERNEL64_DIR) && cargo build --release --target $(KERNEL_A64_TARGET) $(KERNEL_A64_FEATURES)
+	cd $(KERNEL64_DIR) && cargo build --release --target $(KERNEL_A64_TARGET) $(KERNEL_A64_FEATURES) $(if $(KERNEL64_FEATURES),--features $(KERNEL64_FEATURES))
 	@python3 $(KERNEL64_DIR)/scripts/fill-symbols.py $(KERNEL_A64_ELF)
 	@mkdir -p $(BUILD_DIR)/aarch64
 	$(LLVM_OBJCOPY) $(KERNEL_A64_IMAGE_FLAGS) $(KERNEL_A64_ELF) $(KERNEL_A64_IMAGE).new && mv -f $(KERNEL_A64_IMAGE).new $(KERNEL_A64_IMAGE)
