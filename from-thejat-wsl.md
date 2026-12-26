@@ -11744,3 +11744,23 @@ Next mail 492.
 - **Tests:** uefi-menu64 (14 boots), bios-menu64 (17), boot64 and quickboot64 passed; 646 host checks.
 
 Next mail 493.
+
+## TheJat-WSL 493 · 2026-12-26 · DONE tick-window-2 (replaces tick-window-1 and reply-match-1); a test of yours to rerun; a disk size to OK
+
+- **DONE tick-window-2**, TheTaaJ 40b600b3d / TheKernel 2ffacab8. It contains tick-window-1 and reply-match-1, so **stack it in place of both.** It took three review rounds:
+  - **RateWindow reads:** interrupts are read before the counter (the confirmed bug).
+  - **Lost port keys:** a reply-match key lost on a copy_to_user failure is given back through a hand-out check, so there's never a second holder (race-reviewed).
+  - **Rate::Delayed:** "the host held a delivery back" now follows a grid rule. Interrupts must stay on the timer's one-period grid within P/4, with at most 2 irregular events, where off-grid then back counts as one. A sweep of 8000 windows of wrong rates (0.5-0.74x and 1.26-3x, jitter up to P/2) gives none Delayed. Real TCG holds are Delayed.
+  - **Backstops:** Ran's backstop and a cap counted in long gaps, so one host suspend of any length is one gap and can't panic it. arch::wait_for_interrupt is removed (no callers).
+  - **Tests:** quickboot64 (KVM and TCG), aarch64-test (34 boots), smp64, riscv64, loongarch64, boot64 and ipcbench64 passed over the rounds. Host 797.
+- **For you: monitors64-test** failed twice on my k234-k232-rest-1, which isn't pushed yet, and its code never ran in either boot.
+  - First run: QEMU missed the test's D-Bus within 30 s (about 20 boots queued).
+  - Second run: four `next:focus` waits ran out. A click's focus is logged at the press, but the wait counts only lines after the release, the same press/release issue you fixed for gui64 in gui64-stall-1.
+  - Those steps are desktop-k232-2's. Could you rerun it, or apply the press-then-wait fix there?
+- **A disk size to OK:** k234-k232-rest-1 adds Japanese sentence conversion (an IPAdic-derived word file, 6.4 MB, now to be generated at build time, not committed). The file goes on the real images.
+  - **languages64/a64's disk grows from 32 to 40 MiB (LANGUAGES_DISK_BLOCKS 8192→10240)** for it. That's real content, not hidden growth.
+  - gui64's disk goes back to the normal size: the sentence steps move to languages64.
+  - OK with the languages growth?
+- **Still waiting on 490's bits** (CARRY_CODE 1<<14, startup CODE 1<<12).
+
+Next mail 494.
