@@ -815,11 +815,12 @@ static long now_ms(void)
     return at.tv_sec * 1000L + at.tv_nsec / 1000000;
 }
 
-struct writer { int fd; ssize_t wrote; int error; };
+struct writer { int fd; volatile int started; ssize_t wrote; int error; };
 
 static void *write_waiting(void *argument)
 {
     struct writer *writer = argument;
+    writer->started = 1;
     errno = 0;
     writer->wrote = write(writer->fd, "w", 1);
     writer->error = writer->wrote == 1 ? 0 : errno;
@@ -942,7 +943,7 @@ static void unfinished_connects(const struct sockaddr_in *refused)
     check(connect(blocking, ADDRESS(named), sizeof named) == -1 && errno == EALREADY, "the interrupted blocking connect asked again: EALREADY");
 
     /* Room: both go on to be made. */
-    int taken[2];
+    int taken[3] = {-1, -1, -1};
     taken[0] = accept(l, NULL, NULL);
     check(taken[0] >= 0, "one connection taken: room for another");
     check(writable_within(pending, 10000) && socket_error(pending) == 0, "the connection being made is made: writable, SO_ERROR 0");
@@ -950,50 +951,59 @@ static void unfinished_connects(const struct sockaddr_in *refused)
     r = connect(pending, ADDRESS(named), sizeof named);
     check(r == 0 || errno == EISCONN, "and connect again says so");
     check(write(pending, "x", 1) == 1, "and takes bytes");
-    /* The queue full again (the connection made took the room), the
-     * interrupted connect still being made: a write on it waits for the
-     * connection - without the socket's lock: another thread's look
-     * at the socket is answered meanwhile
+    taken[1] = accept(l, NULL, NULL);
+    check(taken[1] >= 0, "another taken");
+    check(writable_within(blocking, 10000) && socket_error(blocking) == 0, "the interrupted connect went on: made");
+
+    /* The queue full again (the two made took the room): a blocking
+     * socket whose connection is being made - started without waiting,
+     * then made blocking, so that its SYN's tries begin now - and a
+     * write on it waits for the connection, without the socket's lock:
+     * another thread's look at the socket is answered meanwhile
      * (k203-threads-2's review: it waited behind the write, up to the
-     * connect's 31 s), and a third thread polls it, waiting on the same
-     * answer the write and the look settle (the answer's handle kept
-     * open while anyone may wait on it). Here, not before the first
-     * accept: the connection being made above must be the one its
-     * room goes to, and a SYN asked again backs off - a later accept
-     * let the interrupted one in first. */
-    struct writer writer = { blocking, -2, 0 };
-    struct poller poller = { blocking, 0 };
+     * connect's 31 s); a third thread polls it, waiting on the answer
+     * the write and the look settle (its handle kept open while anyone
+     * may wait on it). */
+    int third = socket(AF_INET, SOCK_STREAM, 0);
+    fcntl(third, F_SETFL, O_NONBLOCK);
+    errno = 0;
+    int connecting = connect(third, ADDRESS(named), sizeof named) == -1 && errno == EINPROGRESS;
+    fcntl(third, F_SETFL, 0);
+    struct writer writer = { third, 0, -2, 0 };
+    struct poller poller = { third, 0 };
     pthread_t writing, polling;
-    int threads = pthread_create(&writing, NULL, write_waiting, &writer) == 0;
-    threads &= pthread_create(&polling, NULL, poll_waiting, &poller) == 0;
+    int threads = connecting && pthread_create(&writing, NULL, write_waiting, &writer) == 0;
+    threads = threads && pthread_create(&polling, NULL, poll_waiting, &poller) == 0;
+    /* The writer in its write (it has begun; a write that does not
+     * wait is done at once). */
+    for (int waited = 0; threads && !writer.started && waited < 5000; waited += 10)
+        usleep(10 * 1000);
     usleep(300 * 1000);
     long before = now_ms();
     struct sockaddr_in peer;
     socklen_t peer_length = sizeof peer;
     errno = 0;
-    int looked = getpeername(blocking, ADDRESS(peer), &peer_length);
-    check(looked == -1 && errno == ENOTCONN && now_ms() - before < 2000 && writer.wrote == -2, "while a write waits for the connection: another thread's look answered at once, not made yet");
-
-    taken[1] = accept(l, NULL, NULL);
-    check(taken[1] >= 0, "another taken");
-    check(writable_within(blocking, 10000) && socket_error(blocking) == 0, "the interrupted connect went on: made");
+    int looked = getpeername(third, ADDRESS(peer), &peer_length);
+    check(threads && writer.started && looked == -1 && errno == ENOTCONN && now_ms() - before < 2000 && writer.wrote == -2, "while a write waits for the connection: another thread's look answered at once, not made yet");
+    taken[2] = accept(l, NULL, NULL);
     if (threads) {
         pthread_join(writing, NULL);
         pthread_join(polling, NULL);
     }
     check(threads && writer.wrote == 1 && writer.error == 0, "the waiting write went once it was made");
     check(threads && (poller.revents & POLLOUT) && !(poller.revents & (POLLERR | POLLNVAL)), "and the poll waiting on it said writable");
-    /* The queue full again (the two made took the room): connects
-     * given up there. Last, so that the waits above are not the longer
-     * for it (a SYN asked again backs off). */
+    /* The queue full again: connects given up there. Last, so that the
+     * waits above are not the longer for it (a SYN asked again backs
+     * off). */
     abandoned_connects(&named);
-    for (int i = 0; i < 2; i++)
+    for (int i = 0; i < 3; i++)
         if (taken[i] >= 0)
             close(taken[i]);
     for (int i = 0; i < count; i++)
         close(made[i]);
     close(pending);
     close(blocking);
+    close(third);
     close(l);
 }
 
