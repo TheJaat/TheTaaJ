@@ -24,10 +24,13 @@
 - **The client** (`lib.rs`): `Config::identity` is a `Signing` - a key file's, or keyd's; `Error::KeyFailed` when a key kept elsewhere cannot sign (said to the server as BY_APPLICATION, not a protocol error).
 - **keyring.host** (keyring crate, keyd): the name fixes the kind. `host_key_kind`: a name starting `host.ecdsa-` is a P-256 key, any other `host.*` an Ed25519 one; `host_key_allowed(name, kind)` requires exactly that kind (and `host.ecdsa-` alone names nothing). keyd checks it at Make and, newly, at Open: an Ed25519 key an administrator kept as `host.ecdsa-x`, or a P-256 key kept by an Ed25519 key's name, is WRONG_KIND there. WaitUnlocked and Open pass any host key's name to that check. Sign (at most 64 bytes) and Public alone, and Fresh's record, are as for Ed25519: keyd records what any host key signed. `taaj::keyring::Keyring::host_key(name)` makes the kind the name fixes.
 - **sshd**:
-  - the machine's: `host.ssh-ed25519` and `host.ecdsa-sha2-nistp256` in keyd, each opened or made, offered in that order; the ECDSA key after the Ed25519 one (which waits for the ring), and a keyd that will not have it leaves Ed25519 alone, said. Each public key checked to be of its name's algorithm; both lines in the log for known_hosts.
+  - the machine's: `host.ssh-ed25519` and `host.ecdsa-sha2-nistp256` in keyd, each opened or made, offered in that order. On a machine that had only the Ed25519 key, the machine's sshd makes `host.ecdsa-sha2-nistp256` at its first start after this step. That is intended: the key then stays the same at every start, as the Ed25519 one does, and its line is in the log for known_hosts; the ECDSA key after the Ed25519 one (which waits for the ring), and a keyd that will not have it leaves Ed25519 alone, said. Each public key checked to be of its name's algorithm; both lines in the log for known_hosts.
   - sshd-2's: `-h` may be given once per type; by default `ssh_host_ed25519_key` and `ssh_host_ecdsa_key`, each if there, at least one. The file's text is wiped once read. authorized_keys takes both types, the line's type the blob's.
 - **logind** (`users::remote`): the key lists, `sshkey add`, `check_proof` and `may_log_in` take `PublicKey`; Check, Shell and Exec take a 32- or 65-byte key (BAD for anything else, or a point off the curve). The ECDSA proof checked with crypto's own verifier (`Ours`), as Ed25519's was. login.idl's words say so; its layout and version are unchanged (`make idl-check`).
 - **ssh** (the client): `-i` takes an ECDSA key file, or `keyring:NAME` - the kept key NAME in the session's own ring (kind Sign or SignP256), signing in keyd (`RingKey`, a `Signer`); the manifest gains `uses keyring` (never keyring.admin). `ssh -y -i KEY` prints the public line for authorized_keys.
+  - The host key types it asks for (second commit, after the review): those known_hosts already holds for the host come first, as OpenSSH orders them (`keys::known_types`, `kex::host_key_order`, `Config::host_keys`). With both known, or none, the default order applies (Ed25519 first), and accept-new adds the key shown.
+  - The ring's channel is closed as soon as `-i keyring:NAME`'s key is opened, so for the connection ssh holds only that one key's channel. Without `-i keyring:`, ssh never looks the ring up.
+- **A user's Sign key now signs SSH authentication too.** `-i keyring:NAME` takes any of the user's Sign (Ed25519) or SignP256 keys, so a key made for other signing (`keyring sign`) can now also sign an SSH USERAUTH request. The session id keeps the two domains apart. What SSH has signed begins with `string session_id` (the length 32, then the first exchange's hash, fresh for each connection), followed by `byte 50` (USERAUTH_REQUEST), the user, "ssh-connection" and "publickey" (RFC 4252 7). A signature made by `keyring sign` passes as an SSH login proof only if its message has exactly that form for a session that is being set up. A signer would have to be handed that connection's exchange hash before the login, which only the parties to the exchange have. The reverse direction, a login proof taken as a signature in another format, depends on that format; I did not check every format that signs with a user's key. Using a key of its own for SSH (`keyring make sign-p256 ssh`) avoids the question.
 
 ## Design decisions
 
@@ -54,6 +57,11 @@
    - the client's check that the host key is of the agreed type: no test server sent another type. New option in the made-up server, and new test `a_host_key_of_another_type_than_agreed_is_refused` (an ECDSA key, well signed, after a KEXINIT that offered only ssh-ed25519: BadHostKey).
    
    All three are caught now.
+
+8. **The client ignored known_hosts when it chose the host key type** (found by the independent security review of the first commit). If known_hosts held only a host's ECDSA line, ssh still asked for Ed25519 first. A server with both keys showed its Ed25519 key, and ssh refused a legitimate host as changed. Fixed in the second commit, as OpenSSH does it: before KEXINIT, the types known_hosts holds for the host go first in the list. The proof:
+   - host test `server::tests::the_host_key_type_known_is_asked_for_first`. ECDSA known alone gives ECDSA chosen and Known::Yes; Ed25519 known gives Ed25519; both known (in either line order) give the default order; none known (empty, another host's line, a revoked line) gives the default and Unknown, then the accept-new line is known.
+   - `tests/openssh.rs`: real sshd with both keys, the ECDSA key alone expected, gives ECDSA.
+   - ssh64-test: a fifth sshd with both keys, known_hosts on the disk holding its ECDSA line alone, lets the machine's ssh in without accept-new.
 
 ## Testing note
 
@@ -101,10 +109,27 @@
     - a stranger's ECDSA key was refused;
     - the sessions before and after were unchanged (ada is now session 9).
   - quickboot64-test passed: the shell in 1.830 s. This image was built from the final sources, after the tests of Bugs 7.
+- **Second commit (after the independent review), on TheJat-WSL, 2026-12-26:**
+  - ssh with `--features audited`: 68 library tests, plus ecdsa.rs, openssh.rs (2, with the known-type case against real sshd), openssh_server.rs (3) and vectors.rs (2). The library without the feature: 67. `cd fuzz && cargo check --bin ssh`.
+  - Hand mutants of the new code, each alone (ssh's library and openssh.rs):
+    1. host_key_order ignoring the known types: caught.
+    2. host_key_order putting the unknown types first: caught.
+    3. known_types counting marker lines: survived, and is equivalent. A marker line's first word is the marker, never a host name, so it is passed over anyway.
+    4. known_types counting other hosts: caught.
+    5. the client sending the default list: caught.
+    6. the client choosing by the default list: caught.
+    7. the client keeping names it does not know: survived at first; caught after the `chosen_with` cases were added.
+
+    The ring's channel closed early in ssh.rs cannot be seen from a host test, so no mutant was run on it.
+  - Boots:
+    - ssh64-test passed on its second run. The first failed at its first check: under a load average of 19, the console lost keystrokes, and "id_ed25519" arrived as "i". In that same first run, the new fifth sshd case passed: "known ecdsa", and sshd logged "Accepted publickey ... ED25519".
+    - sshusers64-test passed.
+    - quickboot64-test passed (1.632 s).
 - Reviewed (the whole `git diff --cached` of both repositories, as a reviewer): the mpint reader against RFC 4251 5 (positive, shortest form) and OpenSSH's sshbuf rules; r and s range checks before and in `verify`; a signer's key and signature checked before use on both sides; the host key type agreed, not merely known; keyring.host's least privilege (the name fixes the kind at Make and Open; Sign of 64 bytes and Public alone, as before); login.remote's lengths (32 or 65, else BAD, the point on the curve); no secret copies left (P256Identity wiped on drop, sshd's key file text wiped, sshd's per-connection copies dropped with the Server). Found: Bugs 3 before the commit, and the client's KeyFailed going out as "protocol error" (now BY_APPLICATION). No debug output.
 
 ## Not done
 
 - **A booted keyd user key against a server.** `ssh -i keyring:NAME` needs a session ring with a kept key; the machine's shell in ssh64-test has only the plain "keyring", which keeps no keys. The path is host-tested with a keyd-like signer against OpenSSH's sshd (`tests/openssh.rs`), and keyd's kind 5 Sign through a ring is keycheck's. A boot would log in as a user with per-user keys (sshkeys64-test's disk), `keyring make sign-p256 NAME`, `ssh -y`, then ssh to the host's sshd.
 - **Agent forwarding and an agent**, RSA keys, `ecdsa-sha2-nistp384/521`, certificates (`*-cert-v01@openssh.com`), `ecdh-sha2-nistp256` key exchange.
+- **A signing-only keyring scope for ssh.** The review asked for ssh to drop its keyring authority when it does not need it. ssh holds no ring channel unless `-i keyring:` is given, and once the key is open it holds that key's channel alone. But the manifest's `uses keyring` still lets the program look the user's whole ring up at any time: a program cannot drop one name from its registry namespace while it runs. Closing the whole registry channel would also cut lookups the library makes later (the allocator's), and a later lookup could then go to a reused handle number. The long-term fix is a keyd scope that gives a session's programs signing with the user's SSH keys alone (Sign and Public on keys marked for SSH), named in ssh.manifest in place of `keyring`.
 - **sshkeys64-test** (sealed homes over SSH) was not run: it uses the Ed25519 host key alone through the same paths sshusers64-test covers.

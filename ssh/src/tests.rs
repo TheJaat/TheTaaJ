@@ -19,7 +19,7 @@ fn identity() -> keys::Identity {
 }
 
 fn client(command: &str, seed: u8) -> Client<Ours> {
-    Client::new(Config { user: String::from("taaj"), command: String::from(command), identity: identity().into(), random: [seed; 32] })
+    Client::new(Config { user: String::from("taaj"), command: String::from(command), identity: identity().into(), random: [seed; 32], host_keys: String::from(kex::HOST_KEYS) })
 }
 
 /// How the made-up server behaves in its key exchange.

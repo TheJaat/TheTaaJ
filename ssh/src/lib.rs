@@ -210,6 +210,11 @@ pub struct Config {
     pub identity: Signing,
     /// The seed of every random byte the connection uses.
     pub random: [u8; 32],
+    /// The host key types asked for, in order: `kex::host_key_order` of
+    /// the types known_hosts holds for the host (`keys::known_types`;
+    /// ssh-ecdsa-1), or `kex::HOST_KEYS`. Names this ssh does not know
+    /// are dropped; none left is HOST_KEYS.
+    pub host_keys: String,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -285,8 +290,17 @@ pub struct Client<S: Suite> {
 impl<S: Suite> Client<S> {
     /// A connection, its first bytes (our version and KEXINIT) ready to send.
     pub fn new(config: Config) -> Client<S> {
+        let mut config = config;
+        // The asked types this ssh knows, each once, in the asked order.
+        let mut asked: Vec<&str> = Vec::new();
+        for name in config.host_keys.split(',') {
+            if kex::HOST_KEYS.split(',').any(|ours| ours == name) && !asked.contains(&name) {
+                asked.push(name);
+            }
+        }
+        config.host_keys = if asked.is_empty() { String::from(kex::HOST_KEYS) } else { asked.join(",") };
         let mut random = Random::new(config.random);
-        let client_init = kex::kexinit(&random.array());
+        let client_init = kex::kexinit_with(&random.array(), &config.host_keys);
         let mut client = Client {
             config,
             state: State::Version,
@@ -674,7 +688,7 @@ impl<S: Suite> Client<S> {
     }
 
     fn kexinit(&mut self, payload: &[u8]) -> Result<(), Error> {
-        let negotiated = kex::negotiate(payload)?;
+        let negotiated = kex::negotiate_with(payload, &self.config.host_keys)?;
         if negotiated.strict && self.stray {
             return Err(Error::Unexpected(IGNORE));
         }
@@ -686,11 +700,11 @@ impl<S: Suite> Client<S> {
     /// The server's KEXINIT after the first exchange: ours again, with a
     /// new cookie, then our share.
     fn rekey_init(&mut self, payload: &[u8]) -> Result<(), Error> {
-        let mut negotiated = kex::negotiate(payload)?;
+        let mut negotiated = kex::negotiate_with(payload, &self.config.host_keys)?;
         // Strict or not is the first exchange's to say (OpenSSH's
         // PROTOCOL): the marker means nothing in a later KEXINIT.
         negotiated.strict = self.strict();
-        self.client_init = kex::kexinit(&self.random.array());
+        self.client_init = kex::kexinit_with(&self.random.array(), &self.config.host_keys);
         let init = self.client_init.clone();
         self.packet(&init);
         self.share(negotiated, payload);

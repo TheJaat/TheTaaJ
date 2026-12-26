@@ -21,6 +21,7 @@
 //! message than its own (else the connection ends), and each side's
 //! sequence number goes back to 0 after its NEWKEYS.
 
+use alloc::string::String;
 use alloc::vec::Vec;
 
 use crypto::mlkem::{DecapsulationKey, CT, EK};
@@ -117,9 +118,29 @@ impl Cipher {
     }
 }
 
-/// Our KEXINIT's payload, with its 16 random bytes.
+/// Our KEXINIT's payload, with its 16 random bytes; the host key types
+/// in HOST_KEYS' order.
 pub fn kexinit(cookie: &[u8; 16]) -> Vec<u8> {
     init(cookie, STRICT_CLIENT, HOST_KEYS)
+}
+
+/// Our KEXINIT's payload with the host key types `host_keys`
+/// (`host_key_order`'s).
+pub fn kexinit_with(cookie: &[u8; 16], host_keys: &str) -> Vec<u8> {
+    init(cookie, STRICT_CLIENT, host_keys)
+}
+
+/// The client's host key types, those `known` (the types known_hosts
+/// already holds for this host: `keys::known_types`) first, as OpenSSH
+/// orders them (ssh-ecdsa-1): a host known by its ECDSA key alone is
+/// asked for that one, not an Ed25519 key it would have to refuse as
+/// changed. Each in HOST_KEYS' order within its part; with none known,
+/// HOST_KEYS itself. Names this ssh does not know are passed over.
+pub fn host_key_order(known: &[&str]) -> String {
+    let all = HOST_KEYS.split(',');
+    let first = all.clone().filter(|name| known.contains(name));
+    let rest = all.filter(|name| !known.contains(name));
+    first.chain(rest).collect::<Vec<_>>().join(",")
 }
 
 /// The server's KEXINIT (sshd-1): the same lists, the server's strict
@@ -155,10 +176,16 @@ fn init(cookie: &[u8; 16], strict: &str, host_keys: &str) -> Vec<u8> {
 /// The server's KEXINIT against ours. NoCommon names what the two
 /// have no method of in common.
 pub fn negotiate(theirs: &[u8]) -> Result<Negotiated, Error> {
+    negotiate_with(theirs, HOST_KEYS)
+}
+
+/// The same, our host key types `host_keys` (`host_key_order`'s), in
+/// their order.
+pub fn negotiate_with(theirs: &[u8], host_keys: &str) -> Result<Negotiated, Error> {
     let lists = Lists::read(theirs)?;
     // Ours are the client's: in our order.
     let choose = |ours: &str, theirs: &str| wire::choose(ours, theirs).and_then(static_name);
-    agree(&lists, choose, STRICT_SERVER, HOST_KEYS)
+    agree(&lists, choose, STRICT_SERVER, host_keys)
 }
 
 /// The client's KEXINIT against the server's (sshd-1): the same

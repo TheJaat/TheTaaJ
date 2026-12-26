@@ -569,6 +569,31 @@ pub fn host_name(host: &str, port: u16) -> String {
     }
 }
 
+/// The key types `file` (known_hosts' text) holds for `host` at `port`,
+/// in the order of their first lines: lines with a marker (`@revoked`,
+/// `@cert-authority`) are not counted. For `kex::host_key_order`
+/// (ssh-ecdsa-1).
+pub fn known_types(file: &str, host: &str, port: u16) -> Vec<&'static str> {
+    let name = host_name(host, port);
+    let mut out = Vec::new();
+    for line in file.lines() {
+        let mut words = line.split_ascii_whitespace();
+        let Some(first) = words.next() else { continue };
+        if first.starts_with('#') || first.starts_with('@') || !names(first, &name) {
+            continue;
+        }
+        let kind = match words.next() {
+            Some(ED25519) => ED25519,
+            Some(ECDSA_P256) => ECDSA_P256,
+            _ => continue,
+        };
+        if !out.contains(&kind) {
+            out.push(kind);
+        }
+    }
+    out
+}
+
 /// `host`'s key against `file`, known_hosts' text.
 pub fn known(file: &str, host: &str, port: u16, key: &PublicKey) -> Known {
     let name = host_name(host, port);

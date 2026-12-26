@@ -166,7 +166,7 @@ fn run<S: Suite>(sshd: &Sshd, key: &str, command: &str, input: &[u8]) -> Result<
 fn run_with<S: Suite>(sshd: &Sshd, identity: Signing, host: PublicKey, command: &str, input: &[u8]) -> Result<Ran, Error> {
     let mut random = [0u8; 32];
     std::fs::File::open("/dev/urandom").unwrap().read_exact(&mut random).unwrap();
-    let mut client = Client::<S>::new(Config { user: user(), command: command.to_string(), identity, random });
+    let mut client = Client::<S>::new(Config { user: user(), command: command.to_string(), identity, random, host_keys: ssh::kex::host_key_order(&[host.algorithm()]) });
     let mut stream = TcpStream::connect(("127.0.0.1", sshd.port)).unwrap();
     stream.set_read_timeout(Some(Duration::from_millis(20))).unwrap();
     let deadline = Instant::now() + Duration::from_secs(30);
@@ -251,6 +251,13 @@ fn ecdsa<S: Suite>(path: &Path) {
     let sshd = Sshd::start(path, &format!("{}-ecdsa-both", S::NAME), "");
     let ran = run::<S>(&sshd, "user", "echo ed25519", b"").unwrap();
     assert_eq!(ran.negotiated.unwrap().host_key, ssh::keys::ED25519);
+    // The same sshd, its ECDSA key alone known (run_with asks for the
+    // known type first, as ssh does from known_hosts): ECDSA, not an
+    // Ed25519 key that would have to be refused as changed.
+    let identity = read_identity(&sshd.directory.join("user"));
+    let ran = run_with::<S>(&sshd, identity, sshd.host_ecdsa, "echo known", b"").unwrap_or_else(|e| panic!("{e:?}; sshd said:\n{}", sshd.log()));
+    assert_eq!(ran.stdout, b"known\n");
+    assert_eq!(ran.negotiated.unwrap().host_key, ssh::keys::ECDSA_P256);
     // Each exchange method with an ECDSA host key, and an ECDSA user key
     // from ssh-keygen's file.
     for method in ["mlkem768x25519-sha256", "curve25519-sha256"] {

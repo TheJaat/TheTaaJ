@@ -10,7 +10,7 @@
 use crypto::Suite;
 fuzz::fuzz_target!(|data: &[u8]| {
     let identity = ssh::keys::Identity { seed: [1; 32], public: crypto::Ours::ed25519_public(&[1; 32]), comment: String::new() };
-    let config = ssh::Config { user: String::from("taaj"), command: String::from("true"), identity: identity.into(), random: [2; 32] };
+    let config = ssh::Config { user: String::from("taaj"), command: String::from("true"), identity: identity.into(), random: [2; 32], host_keys: String::from(ssh::kex::HOST_KEYS) };
     let mut client = ssh::Client::<crypto::Ours>::new(config);
     for piece in data.chunks(97) {
         if client.receive(piece).is_err() {

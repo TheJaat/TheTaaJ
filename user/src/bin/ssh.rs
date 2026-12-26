@@ -99,6 +99,11 @@ impl ssh::Signer for RingKey {
 fn ring_key(name: &str) -> Result<Signing, String> {
     let ring = Keyring::new().ok_or_else(|| String::from("keyring: no key ring for this program (a user's session has one)"))?;
     let key = ring.open(name).map_err(|error| format!("keyring:{name}: {}", error.describe()))?;
+    // The ring's channel closed now (ssh-ecdsa-1's review): for the
+    // connection, ssh holds this one key's channel, which signs and says
+    // its public key - not the user's whole ring. Without -i keyring:
+    // the ring is never looked up at all.
+    drop(ring);
     let algorithm = match key.describe().map_err(|error| format!("keyring:{name}: {}", error.describe()))? {
         (Kind::Sign, _) => keys::ED25519,
         (Kind::SignP256, _) => keys::ECDSA_P256,
@@ -274,7 +279,11 @@ fn main() -> i64 {
         eprintln!("ssh: no random numbers");
         return FAILED;
     }
-    let mut client = Client::<Chosen>::new(Config { user, command, identity, random });
+    // The host key types known_hosts holds for this host first, as
+    // OpenSSH asks (ssh-ecdsa-1): a host known by its ECDSA key alone is
+    // asked for that one, not refused as changed.
+    let host_keys = ssh::kex::host_key_order(&keys::known_types(&known_hosts, host, port));
+    let mut client = Client::<Chosen>::new(Config { user, command, identity, random, host_keys });
     crypto::ct::wipe(&mut random);
     let mut stream = match net.tcp_connect(to, port) {
         Ok(stream) => stream,

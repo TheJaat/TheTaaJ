@@ -665,7 +665,7 @@ fn talk_keys<C: Suite, S: Suite>(
     input: &[u8],
     mut run: impl FnMut(&mut Server<S>, &[u8]),
 ) -> (Client<C>, Server<S>, Vec<u8>) {
-    let mut client = Client::<C>::new(Config { user: String::from("bob"), command: String::from(command), identity: user, random: [0x61; 32] });
+    let mut client = Client::<C>::new(Config { user: String::from("bob"), command: String::from(command), identity: user, random: [0x61; 32], host_keys: String::from(crate::kex::HOST_KEYS) });
     let mut server = Server::<S>::new(ServerConfig { hosts, random: [0x62; 32] });
     client.write(input);
     client.close_input();
@@ -761,7 +761,7 @@ fn session<C: Suite, S: Suite>() {
     // A client whose signature is not its key's: refused before asking.
     let mut liar = identity(OTHER_SEED);
     liar.public = Ours::ed25519_public(&USER_SEED);
-    let mut client = Client::<C>::new(Config { user: String::from("bob"), command: String::from("x"), identity: liar.into(), random: [0x63; 32] });
+    let mut client = Client::<C>::new(Config { user: String::from("bob"), command: String::from("x"), identity: liar.into(), random: [0x63; 32], host_keys: String::from(crate::kex::HOST_KEYS) });
     let mut server = Server::<S>::new(ServerConfig { hosts: vec![identity(HOST_SEED).into()], random: [0x64; 32] });
     for _ in 0..20 {
         let _ = client.receive(&server.take_output());
@@ -1074,6 +1074,67 @@ fn ecdsa_host_and_user_keys_between_our_client_and_server() {
         ecdsa_sessions::<crypto::Audited, Ours>();
         ecdsa_sessions::<Ours, crypto::Audited>();
     }
+}
+
+/// The host key type our client gets from a server with both kinds,
+/// its list made from `known_hosts` (ssh-ecdsa-1, as OpenSSH does it:
+/// the types already known for the host first), and what known_hosts
+/// then says of the key it was shown.
+fn chosen_for(known_hosts: &str) -> (&'static str, keys::Known) {
+    chosen_with(crate::kex::host_key_order(&keys::known_types(known_hosts, "example", 22)), known_hosts)
+}
+
+/// `chosen_for`, the client's list given as is.
+fn chosen_with(order: String, known_hosts: &str) -> (&'static str, keys::Known) {
+    let host = p256(0x41);
+    let mut client = Client::<Ours>::new(Config { user: String::from("bob"), command: String::from("x"), identity: identity(USER_SEED).into(), random: [0x65; 32], host_keys: order });
+    let mut server = Server::<Ours>::new(ServerConfig { hosts: vec![identity(HOST_SEED).into(), host.into()], random: [0x66; 32] });
+    for _ in 0..100 {
+        client.receive(&server.take_output()).expect("the client goes on");
+        if let Some(key) = client.host_key() {
+            return (client.negotiated().unwrap().host_key, keys::known(known_hosts, "example", 22, &key));
+        }
+        server.receive(&client.take_output()).expect("the server goes on");
+    }
+    panic!("no host key shown");
+}
+
+/// ssh-ecdsa-1: the client asks first for the host key types known_hosts
+/// holds for the host, so a host known by its ECDSA key alone is not
+/// refused as changed.
+#[test]
+fn the_host_key_type_known_is_asked_for_first() {
+    let ed25519 = keys::known_line("example", 22, &PublicKey::Ed25519(Ours::ed25519_public(&HOST_SEED)));
+    let ecdsa = keys::known_line("example", 22, &PublicKey::P256(p256(0x41).public));
+    let elsewhere = keys::known_line("other", 22, &PublicKey::P256(p256(0x41).public));
+    // ECDSA alone known: ECDSA chosen, and it is the known one.
+    assert_eq!(chosen_for(&ecdsa), (keys::ECDSA_P256, keys::Known::Yes));
+    // Ed25519 alone known: Ed25519.
+    assert_eq!(chosen_for(&ed25519), (keys::ED25519, keys::Known::Yes));
+    // Both: the default order, Ed25519 first.
+    assert_eq!(chosen_for(&(ed25519.clone() + &ecdsa)), (keys::ED25519, keys::Known::Yes));
+    assert_eq!(chosen_for(&(ecdsa.clone() + &ed25519)), (keys::ED25519, keys::Known::Yes));
+    // None for this host (another host's ECDSA line, a revoked line):
+    // the default order, and the key unknown - accept-new adds it, and
+    // the next connection asks for that type first and knows it.
+    for none in [String::new(), elsewhere, alloc::format!("@revoked {ecdsa}")] {
+        assert_eq!(chosen_for(&none), (keys::ED25519, keys::Known::Unknown), "{none}");
+    }
+    // accept-new's line (ssh's: known_line of the key shown), then known.
+    let added = keys::known_line("example", 22, &PublicKey::Ed25519(Ours::ed25519_public(&HOST_SEED)));
+    assert_eq!(chosen_for(&added), (keys::ED25519, keys::Known::Yes));
+    // A list given with names this ssh does not know: those dropped, or
+    // the default when none is left.
+    assert_eq!(chosen_with(String::from("ssh-rsa"), ""), (keys::ED25519, keys::Known::Unknown));
+    assert_eq!(chosen_with(String::from("ssh-rsa,ecdsa-sha2-nistp256,ecdsa-sha2-nistp256"), &ecdsa), (keys::ECDSA_P256, keys::Known::Yes));
+    // The order's own rules.
+    assert_eq!(crate::kex::host_key_order(&[]), crate::kex::HOST_KEYS);
+    assert_eq!(crate::kex::host_key_order(&[keys::ECDSA_P256]), "ecdsa-sha2-nistp256,ssh-ed25519");
+    assert_eq!(crate::kex::host_key_order(&[keys::ED25519, keys::ECDSA_P256]), crate::kex::HOST_KEYS);
+    assert_eq!(crate::kex::host_key_order(&["ssh-rsa"]), crate::kex::HOST_KEYS);
+    assert_eq!(keys::known_types(&(ecdsa.clone() + &ed25519 + &ecdsa), "example", 22), vec![keys::ECDSA_P256, keys::ED25519]);
+    assert_eq!(keys::known_types("example ssh-rsa AAAA\n# example ecdsa-sha2-nistp256 AAAA\n", "example", 22), Vec::<&str>::new());
+    assert_eq!(keys::known_types(&ecdsa, "example", 2222), Vec::<&str>::new());
 }
 
 /// ssh-ecdsa-1: a USERAUTH_REQUEST whose algorithm is not its blob's
