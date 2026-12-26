@@ -24,11 +24,13 @@ Each row was read in full, its journals, and every branch named for it (`git bra
 
 ## K232: the pinch, and a touchscreen on its own monitor
 
-**The pinch.** Two fingers apart or together (`gui::gesture`): a step of zoom for each 80 pixels their distance changes (`Thresholds::pinch`), in when they move apart. The distance is measured, not one axis (an integer square root; the display has no float). `Pointing` has a `zoom` field for the steps. A touch is a scroll or a pinch, whichever its fingers do first (`Two`: undecided, scroll, pinch), so two fingers scrolling never drift apart into a zoom, nor does a pinch scroll. The display applies the steps to its zoom (K127's `display zoom`, 1x to 3x) round the pointer, which the gesture put between the fingers.
+**The pinch.** Two fingers apart or together (`gui::gesture`): a step of zoom for each 80 pixels their distance changes (`Thresholds::pinch`), in when they move apart. The distance is measured, not one axis (an integer square root; the display has no float). `Pointing` has a `zoom` field for the steps. A touch is a scroll or a pinch (`Two`: undecided, scroll, pinch): undecided until the middle has moved a scroll's step (40) or the distance a pinch's (80), then whichever moved more in pixels - so two fingers scrolling never drift apart into a zoom, nor does a pinch scroll, and a pinch with a thumb held still (the middle moving half as far as the distance) is a pinch (Bugs, 3). The two fingers that began it are followed by number (Bugs, 4). The display applies the steps to its zoom (K127's `display zoom`, 1x to 3x) round the pointer, which the gesture put between the fingers.
 
 The zoom is the display's, not the window's. A window-level zoom (Ctrl+wheel, as browsers take it) needs a window event that carries it, and the toolkit cannot draw at another size yet (Not done); the display's zoom works for every window now.
 
-**A touchscreen on its own monitor.** With two or more monitors the touchscreen's range used to cover the whole desktop, so a laptop's touchscreen beside an external monitor put the pointer across both. Now (`gesture::on_monitor`, the display's `touch_part`) it covers output 0's part of the desktop, the GPU's first scanout, a laptop's own panel; with output 0 off, the first monitor left. With one monitor nothing changes.
+**A touchscreen on its own monitor.** With two or more monitors the touchscreen's range used to cover the whole desktop, so a laptop's touchscreen beside an external monitor put the pointer across both. Now (`gesture::on_monitor`, the display's `touch_part`) it covers the first monitor's part of the desktop - output 0, the GPU's first scanout, a laptop's own panel, or with it off the first left - the same monitor the zoom magnifies. With one monitor nothing changes.
+
+**A touch while zoomed** lands on what the magnified monitor shows under the finger (`gesture::through_zoom`: the view's corner plus the place on the monitor divided by the zoom), not on the desktop's point at the finger (Bugs, 5). The view follows the pointer, as the zoom always has, so a drag while zoomed moves the view with it.
 
 ## Bugs
 
@@ -42,15 +44,30 @@ The zoom is the display's, not the window's. A window-level zoom (Ctrl+wheel, as
    - Cause: touch-1 was written for one screen; desktop-k232-1 added monitors after it.
    - Fix: `gesture::on_monitor` across output 0's part.
    - Proof: `a_touchscreen_touches_its_own_monitor` (the second monitor's part from x 1920: its first and last pixel; the first monitor at the left is `on_desktop` of its size).
+3. **A pinch with a thumb held still always scrolled (found in the independent review).**
+   - Evidence: one finger still and the other moving up or down: the middle moves half as far as the distance, so a scroll's step (40) and a pinch's (80) passed in the same frame, and the first version took a scroll whenever both did.
+   - Cause: the touch was decided by which threshold passed first, scroll first on a tie; weighing by the steps (40 against 80) ties too.
+   - Fix: undecided until either passes its step, then whichever moved more in pixels.
+   - Proof: `a_pinch_with_a_thumb_held_still_zooms_and_does_not_scroll` (zoom in, then out, no wheel; it fails on the first version).
+4. **A third finger, or a frame listing the two in another order, moved the pinch (found in the review).**
+   - Evidence: the spread and the middle were taken from the frame's first two fingers, whoever they were.
+   - Fix: the two fingers' numbers kept from the touch's start (`Scrolling::ids`); the touch ends when one of those two lifts.
+   - Proof: `a_third_finger_or_the_fingers_reordered_change_nothing`.
+5. **A tap while zoomed landed beside what was under the finger (found in the review).**
+   - Evidence: after a pinch to 2x, a touch put the pointer at the finger's place on the desktop, while the monitor showed a magnified piece of it.
+   - Fix: `gesture::through_zoom` through the zoom's view; `touch_part` now takes the first monitor, the one `zoom_view` magnifies (it had taken `output(0)` first, the same monitor whenever output 0 is on, but said another way).
+   - Proof: `a_touch_while_zoomed_lands_on_what_is_shown_under_it` (zoom 2 and 3, a monitor from x 1920, a part below the top, zoom 1 unchanged).
 
 ## Tests
 
 - `cd input && cargo test --release`: the two new keyboard tests and every other keyboard test pass. The `ime` tests that read `build/ipadic.imewords` fail in this worktree because that file is not built here (`make ipadic-words`); they do not touch this branch's code.
-- `cd gui && cargo test --release --test gesture`: 12 pass, 4 new (`two_fingers_apart_zoom_in_and_together_zoom_out`, `a_pinch_on_a_diagonal_is_its_distance`, `a_scroll_never_turns_into_a_pinch_nor_a_pinch_into_a_scroll`, `a_touchscreen_touches_its_own_monitor`).
+- `cd gui && cargo test --release --test gesture` (the `--test gesture` is needed: a plain name filter runs 0 of them): 15 pass, 7 new (`two_fingers_apart_zoom_in_and_together_zoom_out`, `a_pinch_on_a_diagonal_is_its_distance`, `a_scroll_never_turns_into_a_pinch_nor_a_pinch_into_a_scroll`, `a_touchscreen_touches_its_own_monitor`, and after the review `a_pinch_with_a_thumb_held_still_zooms_and_does_not_scroll`, `a_third_finger_or_the_fingers_reordered_change_nothing`, `a_touch_while_zoomed_lands_on_what_is_shown_under_it`).
 - `cd kernel/abi && cargo test --release`: 141 pass, 1 new.
 - **11 hand mutants**, each applied alone and restored, all caught:
   - `DriverKeys`: another driver's hold ignored on let-go; source 0 not every driver's; `is_down` as "all drivers" not "any"; let-go not forgetting; a key stored under another driver's number;
   - gestures: a scroll taken for a pinch; the pinch's base not moved after a step; the pinch's sign reversed; the distance on one axis only; `on_monitor` without the monitor's left edge; the touch's kind never kept.
+- **10 more after the review**, all caught (one, the part's top ignored, first survived: a test with a part below the top was added): the decision reversed; decided only when both pass; the pinch weighed against the steps (the old tie); the fingers by place, not number; the second finger's number lost; the kind never kept; `through_zoom`'s x not divided, zoom 2 not mapped, the part's left or top ignored.
+- `make idl` and `make idl-check` after idl/display.idl's Key described the five-byte form (Design: `Key::decode` keeps the four-byte layout).
 - `make user64`: built, no warnings.
 - Boots: in the Testing note.
 
@@ -61,6 +78,8 @@ The zoom is the display's, not the window's. A window-level zoom (Ctrl+wheel, as
 - **K232, which monitor a touchscreen is on, by hand.** It is output 0 now. A machine whose touchscreen is a second, USB monitor needs a choice (`display touch OUTPUT`, a new display message), or a match of the touchscreen's USB device to its monitor's EDID.
 - **K232, a window-level pinch** (Ctrl+wheel to the window under the fingers): needs a window event; see K232's pinch above.
 - **K285, a boot of two keyboards** (PS/2 and USB) with a key held on one while the other's driver restarts: host-tested only.
+- **K285, a modifier held across a restart with sticky keys on** comes back latched: the let-go's up goes through sticky keys as a real up does, and a modifier let go alone is latched. This was so before this branch (k285-1); the up is true to what sticky keys means, but a user who held Shift through a restart then finds it latched for one key.
+- **K285, `protocols::display::Key::decode`** takes the four-byte form only. idl/display.idl's Key says the fifth byte; growing the layout would change display's released version 1 (`idl/abi.lock`), and nothing decodes KEY through it - the display reads KEY's bytes itself.
 - **K231 and K127:** nothing of the rows. m8-small-1's own polish stays where it was: V-RGB panels and gamma for LCD text (a real panel to judge), icons for the latch letters, the latches said on demand.
 
 ## The goals
@@ -71,10 +90,13 @@ The zoom is the display's, not the window's. A window-level zoom (Ctrl+wheel, as
 ## Testing note
 
 Booted here (x86_64 under KVM, AArch64 under TCG, a loaded shared machine, each run alone in this worktree), all passed:
+- `cd gui && cargo test --release --test gesture` is how to run the gesture tests (a plain filter runs none).
 - `make gui64-test` (K285): `[kbd] F12: simulating a driver bug - reading address 0`, then `[display] a keyboard's driver started: 2 keys held let go` (Shift, held by QMP's down alone, and F12), then `[shell] line: "echo held"` - small letters, Shift no longer down. The rest of gui64-test as before (subpixel text and sticky keys' latches from m8-small-1 included).
 - `make aarch64-touch-test` (K232, and hid's five-byte keys): `[display] zoom 2`, `zoom 3` as two fingers move apart, `zoom 2`, `zoom 1` as they come together; the tap, long press, scroll and drag as before.
 - `make screen64-test`, `make monitors64-test` (two monitors, scales per monitor, unchanged by the touch mapping), `make usbtwo64-test` (usbhid's start and keys in the five-byte form).
 - `make quickboot64-test`: the boot for use reached the shell in 1.845 s.
+
+- **After the review's fixes** (Bugs 3-5, the idl and abi comments), booted again, all passed: `make aarch64-touch-test` (`[display] zoom 2`, `3`, `2`, `1` as before, now through the ids and the new decision), `make gui64-test` (`2 keys held let go`, `[shell] line: "echo held"`), `make quickboot64-test` (the shell in 1.350 s).
 
 Not booted: btd's keys (no Bluetooth keyboard boot types through btd in these tests; it shares `taaj::keys::Out` with the three above), two keyboards with a key held on one across the other's restart (host-tested), a touchscreen with two monitors (QEMU's multitouch device is on AArch64, whose ramfb is one screen; host-tested).
 
@@ -89,4 +111,4 @@ By hand:
 | A touchscreen (QEMU's `virtio-multitouch-device`, as aarch64-touch-test boots, or `virtio-multitouch-pci`): two fingers apart, then together | the desktop zooms in round them (2x, 3x), then back out; two fingers moving up or down together scroll and never zoom |
 | Two monitors and a touchscreen | a touch at the screen's right edge lands at the right edge of the first monitor, not of the second |
 
-Reviewed: the whole diff of both repositories was read as a reviewer would, before each commit - the five-byte KEY's driver number bounded before use (`key_of` refuses one past KEY_SOURCES; `DriverKeys::key` and `let_go` take `get_mut`, never index), a key held on two drivers kept down on one's restart, the four-byte KEYS_UP still letting go of every driver's keys, the early-key keeper keeping the number in order, the pinch's distance in i64 (no overflow for any i32 finger), the zoom clamped 1 to 3 and set only when it changes, `on_monitor`'s sums saturating, `touch_part` with output 0 off and with one monitor. Found: the first pinch test's expected count was mine wrong (three steps out, not two) - the code was right; nothing else. No capability or authority changes: the drivers send on the channels they had.
+Reviewed: the whole diff of both repositories was read as a reviewer would, before each commit - the five-byte KEY's driver number bounded before use (`key_of` refuses one past KEY_SOURCES; `DriverKeys::key` and `let_go` take `get_mut`, never index), a key held on two drivers kept down on one's restart, the four-byte KEYS_UP still letting go of every driver's keys, the early-key keeper keeping the number in order, the pinch's distance in i64 (no overflow for any i32 finger), the zoom clamped 1 to 3 and set only when it changes, `on_monitor`'s sums saturating, `touch_part` with output 0 off and with one monitor. Found: the first pinch test's expected count was mine wrong (three steps out, not two) - the code was right. Then an independent reviewer read the branch: no blocking bugs; Bugs 3-5 (a thumb-anchored pinch scrolling, a third finger moving the pinch, taps while zoomed), the idl's Key, the abi comment on old displays, an unused `mark=` in qemu-boot.sh, the `--test gesture` hand-over and the latched Shift note - all fixed or written here, in new commits. No capability or authority changes: the drivers send on the channels they had.
