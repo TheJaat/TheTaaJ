@@ -128,6 +128,14 @@ pub const ROOT: NodeId = 0;
 /// Its channel for reading only: the root, open to read.
 pub const ROOT_READ_ONLY: NodeId = 1;
 
+/// A bit of a client's number (`Node::client`): a twin of a root's -
+/// a program's own channel made from a root it holds (unix-named-2's
+/// third review). With the roots' own clients they are counted together
+/// as well as each alone (`sockets::from_root`, `ROOT_POOL_MAX`): a root
+/// holder may make as many of them as it likes, the service being unable
+/// to tell its holders apart. Kept through a restart with the number.
+pub const ROOT_POOL: u64 = 1 << 63;
+
 /// One open file or directory.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Node {
@@ -372,7 +380,7 @@ impl Nodes {
         if let Some(&client) = self.restored_clients.get(&old) {
             return client;
         }
-        let client = self.new_client();
+        let client = self.new_client() | (old & ROOT_POOL);
         self.restored_clients.insert(old, client);
         client
     }
@@ -700,7 +708,7 @@ impl Nodes {
         let node = Node { path: node.path.clone(), kind: Kind::Directory, access: node.access, may_touch: node.may_touch, removed: false, gone: false, view: node.view.clone(), client: node.client };
         // A twin of a root's channel is a program's private root: a
         // client of its own, as any node opened there.
-        let node = if id == ROOT || id == ROOT_READ_ONLY { Node { client: self.new_client(), ..node } } else { node };
+        let node = if id == ROOT || id == ROOT_READ_ONLY { Node { client: self.new_client() | ROOT_POOL, ..node } } else { node };
         let length = crate::answer_request(store, Access::ReadOnly, &Request { op: protocol::STAT, name: &node.path, number: 0, data: &[] }, out, None)?;
         if let Some(view) = &node.view {
             hide_size(view, &node.path, out);
@@ -1535,13 +1543,16 @@ mod tests {
         let private = twin_of(&mut nodes, &mut store, ROOT).unwrap();
         let private_client = nodes.client(private).unwrap();
         assert!(private_client > 1 && private_client != mine);
+        // Counted with the roots' (the third review): its number marked.
+        assert_eq!(private_client & ROOT_POOL, ROOT_POOL);
+        assert_eq!([mine & ROOT_POOL, nodes.client(other).unwrap() & ROOT_POOL], [0, 0], "opened, not twinned: no mark");
         let from_private = open_node(&mut nodes, &mut store, private, "d", open::DIRECTORY | open::READ).unwrap();
         assert_eq!(nodes.client(from_private), Some(private_client));
         // A number is never given again, even when a slot is.
         nodes.close(&mut store, session);
         let after = open_node(&mut nodes, &mut store, ROOT, "d", open::DIRECTORY | open::READ).unwrap();
         assert_eq!(after, session, "the slot used again");
-        assert!(nodes.client(after).unwrap() > private_client);
+        assert!(nodes.client(after).unwrap() > private_client & !ROOT_POOL);
         assert_eq!(nodes.client(999), None);
     }
 
@@ -2473,6 +2484,7 @@ mod tests {
         let first = again.client(first).unwrap();
         assert_eq!((back[0], back[1], back[2]), (back[0], back[0], back[0]), "ann's session, one client: {back:?}");
         assert_eq!(back[4], back[5], "the private root and what it opened");
+        assert_eq!((back[0] & ROOT_POOL, back[4] & ROOT_POOL), (0, ROOT_POOL), "a twin of a root's mark kept, a session's view has none");
         let mut distinct = alloc::vec![back[0], back[3], back[4], first];
         distinct.sort_unstable();
         distinct.dedup();

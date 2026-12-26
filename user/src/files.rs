@@ -220,6 +220,18 @@ pub struct Files {
     /// `requests` (`moved_to`, `mounted`, `beside`...): closed with the
     /// last of them.
     root: Arc<PrivateRoot>,
+    /// This program's own twin of `requests` for named sockets' requests
+    /// (unix-named-2's reviews): the file service counts a bind's port
+    /// against the client of the channel it came on, and `requests` - a
+    /// root's - is every program's that was given it. A bind or connect
+    /// whose way is `requests` goes on this twin, and never on
+    /// `requests` itself (`socket_way`). Opened at the first, under the
+    /// lock - a thread that finds another opening it waits for it -
+    /// and opened again, once a request, if it is gone (the service
+    /// started again) or was refused. Kept as an `Arc` so a twin found
+    /// gone is closed only once no thread asks on it any more. Shared as
+    /// `root` is.
+    socket_twin: Arc<Mutex<Option<Arc<File>>>>,
     /// The channels whose service answered a MAP NotPermitted - it keeps
     /// no copies: the memory store, ext4, FAT, packages - and until when
     /// (`monotonic_ns`) that is believed (`map`, k212-images-2): a start
@@ -377,11 +389,7 @@ fn private_root_takes(op: u8, number: u64) -> bool {
         | protocol::ATTR_REMOVE
         | protocol::WRITE_WHOLE
         | protocol::READ_INTO_AT => true,
-        // A named socket's (unix-named-2's second review): the service
-        // counts a bind against the client of the channel it came on, and
-        // the root's is every program's; the private root is this
-        // program's own client (`privately` opens it at once for these).
-        protocol::SOCK_BIND | protocol::SOCK_CONNECT => true,
+        // (A named socket's requests go on `socket_twin`, never here.)
         _ => false,
     }
 }
@@ -455,6 +463,7 @@ impl Files {
             confined: false,
             no_here: AtomicBool::new(false),
             root: PrivateRoot::new(),
+            socket_twin: Arc::new(Mutex::new(None)),
             maps_refused: Mutex::new(Vec::new()),
         }
     }
@@ -514,7 +523,7 @@ impl Files {
     /// `directory` (a name, resolved from where names are taken now):
     /// chdir.
     pub fn moved_to(&self, directory: &str) -> Files {
-        Files { directory: self.path(directory), mounts: self.mounts.clone(), patience: self.patience, confined: self.confined, root: Arc::clone(&self.root), ..Files::new(self.requests) }
+        Files { directory: self.path(directory), mounts: self.mounts.clone(), patience: self.patience, confined: self.confined, root: Arc::clone(&self.root), socket_twin: Arc::clone(&self.socket_twin), ..Files::new(self.requests) }
     }
 
     /// The same, with `directory` - an open directory - seen at `at`
@@ -609,15 +618,32 @@ impl Files {
         (self.privately(way, op, number, &sent), sent, mount)
     }
 
+    /// This program's twin of `requests` for a named socket's request
+    /// (`socket_twin`): the one open, or one opened now - once, if there
+    /// is none or the one there is gone. WouldBlock (EAGAIN) if the
+    /// service will not make one now (its table full, a timeout): never
+    /// `requests` in its place, where the bind would count against every
+    /// root holder's one client (the third review).
+    fn socket_way(&self) -> Result<Arc<File>, FileError> {
+        let mut twin = self.socket_twin.lock();
+        if let Some(file) = twin.as_ref() {
+            // Between requests nothing waits on the twin: ready means the
+            // service that made it has ended (`PrivateRoot::get`).
+            if matches!(crate::poll(&[file.channel]), Ok(None)) {
+                return Ok(Arc::clone(file));
+            }
+        }
+        // None yet, or gone: dropped here (closed once the last thread
+        // asking on it lets go), and one asked for again, once.
+        *twin = None;
+        let file = Arc::new(open_twin(self.requests, self.patience).ok_or(FileError::Refused(Status::WouldBlock))?);
+        *twin = Some(Arc::clone(&file));
+        Ok(file)
+    }
+
     /// `way`, or the private root in its place: where `route_for` says.
     fn privately<'a>(&'a self, way: Way<'a>, op: u8, number: u64, sent: &str) -> Way<'a> {
         if way.line.is_none() && way.channel == self.requests && !sent.is_empty() && private_root_takes(op, number) {
-            // A bind's port is counted against the client it is asked on
-            // for as long as it is kept: never against the shared root's
-            // for want of three requests first.
-            if matches!(op, protocol::SOCK_BIND | protocol::SOCK_CONNECT) {
-                self.root.asked.fetch_max(PRIVATE_ROOT_AFTER, Ordering::Relaxed);
-            }
             if let Some(root) = self.root.get(self.requests, self.patience) {
                 return root.way();
             }
@@ -806,9 +832,16 @@ impl Files {
     fn with_made_channel(&self, op: u8, name: &str, number: u64, data: &[u8], make: fn() -> Result<(Handle, Handle), crate::Error>) -> Result<(Handle, Vec<u8>, String), FileError> {
         let mut name = String::from(name);
         for _ in 0..=LINKS_MAX {
+            let (channel, sent, _) = self.route_for(op, number, &name);
+            // A named socket's request on `requests`: on this program's
+            // own twin, or not at all (`socket_way`).
+            let twin = match (op, channel) {
+                (protocol::SOCK_BIND | protocol::SOCK_CONNECT, way) if way.line.is_none() && way.channel == self.requests => Some(self.socket_way()?),
+                _ => None,
+            };
+            let channel = twin.as_ref().map_or(channel, |file| file.way());
             let (ours, theirs) = make().map_err(FileError::Unreachable)?;
             let mut reply = MessageBuffer::zeroed();
-            let (channel, sent, _) = self.route_for(op, number, &name);
             match exchange(channel, self.patience, Request { op, name: &sent, number, data }, &[theirs], &mut reply) {
                 Ok(n) => return Ok((ours, reply[1..=n].to_vec(), self.path(&name))),
                 Err(FileError::Refused(Status::Link)) => {
@@ -1336,7 +1369,9 @@ impl Files {
     /// connection comes on it as a SOCK_CONNECTION message bringing the
     /// connector's end. Exists for a name in use; NotSupported where the
     /// store has no socket nodes. A symbolic link as the last name is
-    /// not followed (Exists, as Linux's EADDRINUSE).
+    /// not followed (Exists, as Linux's EADDRINUSE). Asked on this
+    /// program's own twin of the root (`socket_way`): WouldBlock (EAGAIN)
+    /// if the service will not make one now. So is `sock_connect`.
     pub fn sock_bind(&self, path: &str, kind: u64, mode: u32, pid: u32) -> Result<Handle, FileError> {
         let mut data = [0u8; 8];
         data[..4].copy_from_slice(&mode.to_le_bytes());

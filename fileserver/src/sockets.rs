@@ -44,6 +44,18 @@ pub const PORTS_MAX: usize = 256;
 /// is.
 pub const CLIENT_PORTS_MAX: usize = 32;
 
+/// Most ports at once of the clients made from a root (the third
+/// review): the roots' own and every twin of one (`nodes::ROOT_POOL`),
+/// together - half the table, so that however many twins a root holder
+/// opens, sessions (a view, a /tmp directory: opened, not twinned) keep
+/// the other half.
+pub const ROOT_POOL_MAX: usize = PORTS_MAX / 2;
+
+/// Whether `client` is one of a root's holders' (`ROOT_POOL_MAX`).
+pub fn from_root(client: u64) -> bool {
+    client == crate::nodes::ROOT as u64 || client == crate::nodes::ROOT_READ_ONLY as u64 || client & crate::nodes::ROOT_POOL != 0
+}
+
 /// One listener's port.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Port {
@@ -247,7 +259,8 @@ impl Ports {
     /// asked before the node is made, so a bind refused for want of room
     /// changes nothing in the store - not even its version). A client at
     /// CLIENT_PORTS_MAX first lets go of its own ports whose listeners
-    /// are `gone`; a full table, of everyone's. The channels let go are
+    /// are `gone`; a root holder's at a full pool (`ROOT_POOL_MAX`), the
+    /// pool's; a full table, of everyone's. The channels let go are
     /// returned to be closed, whether or not that made room; Full if it
     /// did not.
     pub fn make_room(&mut self, client: u64, path: &str, gone: impl Fn(u64) -> bool) -> (Vec<u64>, Result<(), Status>) {
@@ -255,11 +268,17 @@ impl Ports {
         if self.count(client, path) >= CLIENT_PORTS_MAX {
             self.sweep(|port| port.client == client && port.path != path, &gone, &mut closing);
         }
+        let pooled = from_root(client);
+        let in_pool = |ports: &Ports| ports.ports.iter().filter(|port| from_root(port.client) && port.path != path).count();
+        if pooled && in_pool(self) >= ROOT_POOL_MAX {
+            self.sweep(|port| from_root(port.client) && port.path != path, &gone, &mut closing);
+        }
         let others = |ports: &Ports| ports.ports.iter().filter(|port| port.path != path).count();
         if others(self) >= PORTS_MAX {
             self.sweep(|port| port.path != path, &gone, &mut closing);
         }
-        let room = if self.count(client, path) >= CLIENT_PORTS_MAX || others(self) >= PORTS_MAX { Err(Status::Full) } else { Ok(()) };
+        let full = self.count(client, path) >= CLIENT_PORTS_MAX || others(self) >= PORTS_MAX || (pooled && in_pool(self) >= ROOT_POOL_MAX);
+        let room = if full { Err(Status::Full) } else { Ok(()) };
         (closing, room)
     }
 
@@ -860,6 +879,39 @@ mod tests {
         nodes.watching = false;
         bound_note(&mut nodes, "t");
         assert!(nodes.changes().is_empty(), "nobody watching: nothing noted");
+    }
+
+    /// Clients a root's holders make - the roots' own (0, 1) and every
+    /// twin of a root (`nodes::ROOT_POOL`) - share one pool, half the
+    /// table (the third review): however many twins a root holder opens,
+    /// sessions keep the other half.
+    #[test]
+    fn root_holders_share_half_the_table_and_sessions_keep_the_rest() {
+        use crate::nodes::ROOT_POOL;
+        let mut ports = Ports::new();
+        let mut at = 0u64;
+        // Private roots, each at its own share, until the pool is full;
+        // the root's own client among them.
+        let pooled: Vec<u64> = [0].into_iter().chain((10..).map(|n| ROOT_POOL | n)).take(ROOT_POOL_MAX / CLIENT_PORTS_MAX).collect();
+        for &client in &pooled {
+            for _ in 0..CLIENT_PORTS_MAX {
+                ports.bind(&alloc::format!("p{at}"), 1, 0, client, 0, at, |_| false).1.unwrap();
+                at += 1;
+            }
+        }
+        // One more private root, its own share untouched: Full - and so
+        // is the read-only root's client.
+        assert_eq!(ports.bind("more", 1, 0, ROOT_POOL | 99, 0, 900, |_| false), (alloc::vec![], Err(Status::Full)));
+        assert_eq!(ports.make_room(1, "more", |_| false), (alloc::vec![], Err(Status::Full)));
+        // A session's client (a view, a /tmp directory) binds.
+        assert_eq!(ports.bind("session", 1, 0, 5, 0, 901, |_| false), (alloc::vec![], Ok(())));
+        // A gone pooled listener is let go for a pooled bind; a session's
+        // gone one is not touched for it.
+        ports.bind("session2", 1, 0, 6, 0, 902, |_| false).1.unwrap();
+        let (closing, room) = ports.bind("more", 1, 0, ROOT_POOL | 99, 0, 900, |channel| channel == 3 || channel == 902);
+        assert_eq!((closing, room), (alloc::vec![3], Ok(())));
+        assert!(reaches(&mut ports, "session2").is_some());
+        assert!(from_root(0) && from_root(1) && from_root(ROOT_POOL | 7) && !from_root(2) && !from_root(5));
     }
 
     #[test]
