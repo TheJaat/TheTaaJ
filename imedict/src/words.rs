@@ -104,6 +104,11 @@ pub const PER_READING: usize = 24;
 /// a replaced or damaged file cannot make each key read the whole file.
 pub const LINE_WORDS_MAX: usize = 128;
 
+/// The most word classes a side of `@matrix` may have: IPAdic has 1316
+/// contexts (the file's 500 classes are them clustered), with room to
+/// spare; a replaced file cannot ask for a matrix of gigabytes.
+pub const CLASSES_MAX: usize = 2048;
+
 impl<'a> Words<'a> {
     pub fn parse(text: &'a str) -> Result<Words<'a>, Error> {
         let mut lines = text.split('\n').enumerate().map(|(n, l)| (n + 1, l.trim_end_matches('\r')));
@@ -131,10 +136,13 @@ impl<'a> Words<'a> {
             if let Some(size) = line.strip_prefix("@matrix ") {
                 let mut size = size.split(' ').map(|n| n.parse::<usize>());
                 let (Some(Ok(rights)), Some(Ok(lefts)), None) = (size.next(), size.next(), size.next()) else { return Err(Error::Malformed(number)) };
-                if matrix_rows.is_some() || rights == 0 || lefts == 0 || rights > 4096 || lefts > 4096 {
+                if matrix_rows.is_some() || rights == 0 || lefts == 0 || rights > CLASSES_MAX || lefts > CLASSES_MAX {
                     return Err(Error::Malformed(number));
                 }
                 (words.rights, words.lefts, matrix_rows) = (rights, lefts, Some(0));
+                // Its whole size once (at most 8 MiB of costs), not grown
+                // row by row.
+                words.matrix.reserve_exact(rights * lefts);
                 continue;
             }
             if let Some(unknown) = line.strip_prefix("@unknown ") {
@@ -182,7 +190,9 @@ impl<'a> Words<'a> {
     /// One word of a `@words` line, checked.
     fn word(&self, text: &'a str) -> Option<Word<'a>> {
         let mut parts = text.split(' ');
-        let surface = parts.next().filter(|s| !s.is_empty())?;
+        // No control character (C0, DEL, C1): a surface is committed as
+        // typed text, and a replaced dictionary must not type escapes.
+        let surface = parts.next().filter(|s| !s.is_empty() && !s.chars().any(char::is_control))?;
         let left: u16 = parts.next()?.parse().ok()?;
         let right: u16 = parts.next()?.parse().ok()?;
         let cost: i32 = parts.next()?.parse().ok()?;
@@ -410,6 +420,29 @@ mod tests {
         assert!(words.cut("きたが", &[0, 6, 3, 9]).is_empty());
         assert!(words.cut("きたが", &[0, 3, 3, 9]).is_empty());
         assert!(!words.cut("きたが", &[0, 3, 6, 9]).is_empty());
+    }
+
+    #[test]
+    fn a_matrix_past_classes_max_is_refused() {
+        let file = |rights: usize, lefts: usize| std::format!("imewords 1\n@matrix {rights} {lefts}\n");
+        assert_eq!(Words::parse(&file(CLASSES_MAX + 1, 2)).err(), Some(Error::Malformed(2)));
+        assert_eq!(Words::parse(&file(2, CLASSES_MAX + 1)).err(), Some(Error::Malformed(2)));
+        // At the bound the size is taken (the rows are then missing).
+        assert_eq!(Words::parse(&file(CLASSES_MAX, CLASSES_MAX)).err(), Some(Error::Missing));
+    }
+
+    #[test]
+    fn a_surface_with_a_control_character_is_refused() {
+        for bad in ["\u{1b}[2J", "a\u{7}", "\u{7f}", "x\u{9b}31m", "\u{0}"] {
+            let mut text = std::string::String::from(SMALL_HEAD);
+            text.push_str("か\t");
+            text.push_str(bad);
+            text.push_str(" 1 1 100\n");
+            assert_eq!(Words::parse(&text).err(), Some(Error::Malformed(8)), "{bad:?}");
+        }
+        let mut text = std::string::String::from(SMALL_HEAD);
+        text.push_str("か\t可 1 1 100\n");
+        assert!(Words::parse(&text).is_ok());
     }
 
     #[test]

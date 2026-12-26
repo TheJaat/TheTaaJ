@@ -1380,7 +1380,7 @@ TEST_LIBC_PACKAGE ?= no
 # brings libc with it, which it needs.
 TEST_LIBC_DEV_PACKAGE ?= no
 
-run-disk: user64 cprogs64 pdpmake64 tcc64 cxx64 zlib64 nasm64 git64 $(if $(filter 1 yes,$(NETSURF)),netsurf64) tfstool-rs roots $(if $(filter yes,$(RUN_DISK_BOOT)),iso64) $(if $(filter yes,$(RUN_LIBC_PACKAGE)),libc-package64 libc-dev-package64)
+run-disk: user64 cprogs64 pdpmake64 tcc64 cxx64 zlib64 nasm64 git64 $(IPADIC_WORDS) $(if $(filter 1 yes,$(NETSURF)),netsurf64) tfstool-rs roots $(if $(filter yes,$(RUN_DISK_BOOT)),iso64) $(if $(filter yes,$(RUN_LIBC_PACKAGE)),libc-package64 libc-dev-package64)
 	@[ -f $(RUN_DISK) ] || { $(TFSTOOL_RS) mkfs $(RUN_DISK) $(RUN_DISK_BLOCKS) > /dev/null && truncate -s $$(($(RUN_DISK_BLOCKS) * 4096)) $(RUN_DISK) \
 	    && echo "Made a new disk: $(RUN_DISK)"; }
 	@rm -f $(RUN_DISK).tosign
@@ -2861,10 +2861,11 @@ HOST_TRIPLE = $(shell PATH="$(PATH)" rustc -vV | sed -n 's/^host: //p')
 # How much of each crate's code its host tests run, and a floor per crate
 # that may only rise (J96, journal entry 137): tools/coverage-floor. In
 # make test64: about 20 s, its own build in build/coverage.
-coverage:
+# input's tests read the kana method's words ($(IPADIC_WORDS)).
+coverage: $(IPADIC_WORDS)
 	@python3 tools/coverage.py
 
-coverage-raise:
+coverage-raise: $(IPADIC_WORDS)
 	@python3 tools/coverage.py --raise
 
 # Every unsafe block, impl and public unsafe fn says why it is sound
@@ -3501,7 +3502,7 @@ aarch64-test-disk: user-aarch64 cprogs-aarch64 tfstool-rs
 # TaajFS volume kept from one run to the next, its programs replaced
 # with the ones just built.
 RUN_A64_DISK = $(BUILD_DIR)/aarch64/taaj-disk.img
-run-aarch64-disk: user-aarch64 cprogs-aarch64 pdpmake-aarch64 tcc-aarch64 cxx-aarch64 zlib-aarch64 nasm-aarch64 git-aarch64 tfstool-rs roots
+run-aarch64-disk: user-aarch64 cprogs-aarch64 pdpmake-aarch64 tcc-aarch64 cxx-aarch64 zlib-aarch64 nasm-aarch64 git-aarch64 tfstool-rs roots $(IPADIC_WORDS)
 	@mkdir -p $(BUILD_DIR)/aarch64
 	@[ -f $(RUN_A64_DISK) ] || { $(TFSTOOL_RS) mkfs $(RUN_A64_DISK) $(RUN_DISK_BLOCKS) > /dev/null && truncate -s $$(($(RUN_DISK_BLOCKS) * 4096)) $(RUN_A64_DISK) \
 	    && printf 'Hello from the host\n' > $(RUN_A64_DISK).welcome && $(TFSTOOL_RS) put $(RUN_A64_DISK) welcome $(RUN_A64_DISK).welcome > /dev/null \
@@ -3669,7 +3670,7 @@ endif
 # test boots a copy of it, so the two can run side by side.
 RV64_USER_BIN = user/target/riscv64-cc/$(USER_RV64_TARGET)/release
 RV64_DISK     = $(BUILD_DIR)/riscv64/taaj-disk.img
-riscv64-disk: user-riscv64 cprogs-riscv64 tfstool-rs
+riscv64-disk: user-riscv64 cprogs-riscv64 tfstool-rs $(IPADIC_WORDS)
 	@mkdir -p $(BUILD_DIR)/riscv64
 	$(call make-test-disk-from,$(RV64_DISK),$(RV64_USER_BIN),$(C_RV64_BIN),$(RUN_DISK_BLOCKS),$(APP_PROGRAMS))
 	@TFSTOOL=$(TFSTOOL_RS) tools/put-fonts.sh $(RV64_DISK)
@@ -5111,7 +5112,7 @@ LANGUAGES_DISK_BLOCKS = 10240
 # download pinned by its SHA-256 in tools/ipadic.sh (once into
 # host-tools/ipadic), never kept in the repository. The same bytes every
 # time; MKIMEWORDS_CLASSES (a tuning knob) is unset by the script.
-$(IPADIC_WORDS): tools/ipadic.sh tools/mkimewords/src/main.rs tools/mkimewords/Cargo.toml imedict/src/words.rs imedict/data/unihan.imedict imedict/data/LICENSE-ipadic
+$(IPADIC_WORDS): tools/ipadic.sh tools/mkimewords/src/main.rs tools/mkimewords/Cargo.toml tools/mkimewords/Cargo.lock imedict/src/lib.rs imedict/src/words.rs imedict/data/unihan.imedict imedict/data/LICENSE-ipadic fonts/disk/NotoSansCJK-Regular.ttf ttf/Cargo.toml $(wildcard ttf/src/*.rs)
 	tools/ipadic.sh $@
 .PHONY: ipadic-words
 ipadic-words: $(IPADIC_WORDS)
@@ -5122,7 +5123,7 @@ languages64-test: iso64 cprogs64 tfstool-rs $(IPADIC_WORDS)
 	@TFSTOOL=$(TFSTOOL_RS) $(KERNEL64_DIR)/scripts/languages-test.sh x86_64 $(ISO64_IMG) $(LANGUAGES64_LOG).disk $(LANGUAGES64_LOG)
 	@echo "languages64-test passed"
 
-aarch64-languages-test: kernel-aarch64 user-aarch64 cprogs-aarch64 tfstool-rs $(IPADIC_WORDS)
+aarch64-languages-test: kernel-aarch64 user-aarch64 cprogs-aarch64 tfstool-rs $(if $(filter yes,$(HAVE_A64)),$(IPADIC_WORDS))
 ifeq ($(HAVE_A64),yes)
 	@mkdir -p $(BUILD_DIR)/aarch64
 	$(call make-test-disk-from,$(LANGUAGES_A64_LOG).disk,$(A64_USER_BIN),$(C_A64_BIN),$(LANGUAGES_DISK_BLOCKS))
@@ -5732,7 +5733,7 @@ repro-a64-test-disk:
 	@mkdir -p $(REPRO_DISK_AT)
 	$(call make-test-disk-from,$(REPRO_DISK_AT)/test.disk,$(A64_USER_BIN),$(C_A64_BIN),$(BOOT_TEST_DISK_BLOCKS))
 	@rm -f $(REPRO_DISK_AT)/test.disk.tosign $(REPRO_DISK_AT)/test.disk.welcome $(REPRO_DISK_AT)/test.disk.broken $(REPRO_DISK_AT)/test.disk.long $(REPRO_DISK_AT)/test.disk.readme
-repro-disks:
+repro-disks: $(IPADIC_WORDS)
 	$(repro-test-disk)
 	@$(TFSTOOL_RS) mkfs $(REPRO_DISK_AT)/run.disk $(RUN_DISK_BLOCKS) > /dev/null && truncate -s $$(($(RUN_DISK_BLOCKS) * 4096)) $(REPRO_DISK_AT)/run.disk
 	@rm -f $(REPRO_DISK_AT)/run.disk.tosign

@@ -85,6 +85,16 @@ The branch's independent review (TheJat-WSL's reviewer, before push) found no bl
 6. **Oriya could not write ଯ after a word's first letter** (ସୂର୍ଯ୍ୟ, କାର୍ଯ୍ୟ, ଶଯ୍ୟା). **Fix:** Y is ଯ anywhere ("sUrYya", "kArYya", "shaYyA"). **Proof:** `oriya_by_itrans_spelling`, with the code points of ସୂର୍ଯ୍ୟ.
 7. **Whether the fitted terminal is sharp** was not said. It is not: the terminal does not declare `scales` (`Window::scales`), so the display asks it for the logical size and shows its pixels at the monitor's scale - at scale 2 doubled, never a buffer past 2048 (the cap is on the logical size).
 
+### The second review
+
+It found the lazy load, the bounds, the refit and Oriya's Y right, and one real bug, fixed with four small items in a new commit:
+
+8. **`make coverage` (in test64) ran input's tests without the word file.** On a fresh tree, or racing its build, six tests panicked "run `make ipadic-words` first" (seen again by hand with the file moved away). **Fix:** `coverage` and `coverage-raise` depend on `$(IPADIC_WORDS)` (the fuzz targets read no file; no make target runs mutants). **Proof:** the file moved away, `make coverage` made it again (md5 a10c7a52..., the same) and ran input's tests: 97.3 % of lines, above its floor. `make coverage` as a whole still says FAILED, for `heap` alone: 98.4 % under its floor of 99 - not this branch's (heap is unchanged here since its base; malloc-large-1's, which came with desktop-k232-2, moved it), for MaK-WSL.
+9. **The run disks** (`run-disk`, `run-aarch64-disk`, `riscv64-disk`) and `repro-disks` put the words only if made: now they depend on them, so the disk tested by hand has them, and the repro disks do not race the build. `aarch64-languages-test` depends on them only where its boot runs (HAVE_A64=yes).
+10. **The word rule's inputs** now include what mkimewords reads or is built from: fonts/disk/NotoSansCJK-Regular.ttf, imedict/src/lib.rs, the ttf crate's sources, mkimewords' Cargo.lock.
+11. **`Words::parse`:** a side of `@matrix` past 2048 classes (`CLASSES_MAX`; IPAdic has 1316 contexts) is refused and the matrix reserved once at its size; a surface with a control character (C0, DEL, C1) is refused, so a replaced dictionary cannot commit escape bytes. **Proof:** `a_matrix_past_classes_max_is_refused`, `a_surface_with_a_control_character_is_refused` (ESC [2J, BEL, DEL, CSI, NUL).
+12. **The network:** on a fresh tree `kernel64-test`, `coverage`, `languages64-test` and the run disks need deb.debian.org once (12 MB, mecab-ipadic's tarball, checked against the SHA-256 in tools/ipadic.sh, kept in host-tools/ipadic after), as the ports' downloads do.
+
 ## Tests
 
 On the host:
