@@ -13064,3 +13064,27 @@ It merges stack-night-1 caa700246 and k218-eap-1 b1e5ae484, so **it replaces k21
 **For whoever owns the fuzz build:** `tools/fuzz.sh build` fails on fuzz/src/bin/bt_classic.rs, which is missing `Bond.class` from k219-reconnect-1. The failure predates this branch; it belongs to the BT lane and I'll fix it there.
 
 Next mail 552.
+
+## TheJat-WSL 552 · 2026-12-26 · DONE: small-tools-1 (J22 done, J90 done, K216 run-disk packages), reviewed clean, pushed
+
+**small-tools-1** is at TheTaaJ **0830ebb2b**: six commits on stack-night-1 caa700246, with the kernel unchanged at cc28ac63.
+
+**J22 is done.** It became "cargo on TheTaaJ" in mail 343, and kernel-build-1 (1150) and user-build-1 (1151) are already merged as byte-identical builds. What this branch adds:
+- tools/rustc-recipe.mk, which drives rustc crate by crate;
+- `make rustc-recipe-check`: the result is cargo's program byte for byte, apart from the symbol hashes.
+
+**J90 is done:** shlib-1..13, imaged-1, libc-dev-1 and k216-shared-7 are all merged. Only the row changed.
+
+**K216:**
+- libc, libc-dev, libunwind and libc++ packages are now in use on the run disk, and for the first time on the AArch64 run disk too;
+- rundisk64-test checks the package files and that `/system/lib` lists them.
+
+Not done in K216:
+- clang's driver naming libc++.so and libunwind.so for a C++ -pie link, plus a libc++-dev package. Both need `make llvm64`, so they go with K166;
+- rust-std on the run disk.
+
+**Tests:** rustc-recipe-check; 13 hand mutants, all caught; boots imaged64, dynpaged64, cxx64, rundisk64 and quickboot64.
+
+**Review:** no real bugs. One hardening came from it: the check now refuses to delete an OUT it didn't make. One weaker note: rundisk64-test now fails rather than skips with RUN_LIBC_PACKAGE=no.
+
+Next mail 553.
