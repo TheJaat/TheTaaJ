@@ -9,6 +9,8 @@
 //!
 //! Hybrid signing keys (keyring-pq-1): their blocks' form here; that
 //! they check, by `pkg add` in keyring-test (`hybrid` says why).
+//! ECDSA P-256 keys (ecdsa-keyd-1): their signatures checked here, and
+//! RFC 6979's A.2.5 signature byte for byte through keyd (`p256`).
 
 #![no_std]
 #![no_main]
@@ -18,7 +20,7 @@ extern crate alloc;
 use alloc::vec;
 use crypto::{Chosen, Suite};
 use pkg::signature::{BLOCK, BLOCK_HYBRID, PUBLIC_HYBRID};
-use taaj::keyring::{Key, KeyError, Keyring, Kind, BAD_NAME, DATA_MAX, EXISTS, FORGED, HOST_SIGNED_MAX, LENGTH, LOCKED, NO_SUCH, REFUSED, SIGN_MEMORY_MAX, WRONG_KIND};
+use taaj::keyring::{Key, KeyError, Keyring, Kind, BAD_NAME, DATA_MAX, EXISTS, FORGED, HOST_SIGNED_MAX, LENGTH, LOCKED, NO_SUCH, P256_PUBLIC, REFUSED, SIGN_MEMORY_MAX, WRONG_KIND};
 use taaj::println;
 
 taaj::program!(main);
@@ -107,6 +109,81 @@ fn hybrid(checks: &mut Checks, ring: &Keyring, seal: &Key, signer: &Key) {
     let one = root.derive(Kind::SignHybrid, b"hybrid").expect("a derived hybrid key");
     let two = root.derive(Kind::SignHybrid, b"hybrid").expect("derived again");
     checks.check(one.public_key().ok().is_some_and(|key| key.len() == PUBLIC_HYBRID) && one.public_key().ok() == two.public_key().ok(), "a derived hybrid key is the same each time");
+}
+
+/// RFC 6979's A.2.5 P-256 key, and its signature of "sample" with SHA-256.
+const RFC6979_KEY: [u8; 32] = [
+    0xc9, 0xaf, 0xa9, 0xd8, 0x45, 0xba, 0x75, 0x16, 0x6b, 0x5c, 0x21, 0x57, 0x67, 0xb1, 0xd6, 0x93, 0x4e, 0x50, 0xc3, 0xdb, 0x36, 0xe8, 0x9b, 0x12, 0x7b, 0x8a, 0x62, 0x2b, 0x12, 0x0f, 0x67, 0x21,
+];
+const RFC6979_SAMPLE: [u8; 64] = [
+    0xef, 0xd4, 0x8b, 0x2a, 0xac, 0xb6, 0xa8, 0xfd, 0x11, 0x40, 0xdd, 0x9c, 0xd4, 0x5e, 0x81, 0xd6, 0x9d, 0x2c, 0x87, 0x7b, 0x56, 0xaa, 0xf9, 0x91, 0xc3, 0x4d, 0x0e, 0xa8, 0x4e, 0xaf, 0x37, 0x16,
+    0xf7, 0xcb, 0x1c, 0x94, 0x2d, 0x65, 0x7c, 0x41, 0xd4, 0x36, 0xc7, 0xa1, 0xb6, 0xe2, 0x9f, 0x65, 0xf3, 0xe9, 0x00, 0xdb, 0xb9, 0xaf, 0xf4, 0x06, 0x4d, 0xc4, 0xab, 0x2f, 0x84, 0x3a, 0xcd, 0xa8,
+];
+
+/// Whether `signature` (r || s) is ECDSA P-256's over SHA-256(`message`)
+/// by `public` (0x04 || x || y, as keyd gives it), by `crypto::Chosen`.
+fn p256_verifies(public: &[u8], message: &[u8], signature: &[u8; 64]) -> bool {
+    let Some(point) = public.strip_prefix(&[0x04]).and_then(|point| <&[u8; 64]>::try_from(point).ok()) else { return false };
+    Chosen::ecdsa_p256_verify(point, &Chosen::sha256(message), &crypto::ecdsa::encode_der(signature)).is_ok()
+}
+
+/// ECDSA P-256 keys (ecdsa-keyd-1) through keyd's channels: for the
+/// moment, derived, kept and imported. The ring unlocked.
+fn p256(checks: &mut Checks, ring: &Keyring, admin: &Keyring) {
+    let key = ring.make(Kind::SignP256).expect("a P-256 key");
+    checks.check(key.describe().ok() == Some((Kind::SignP256, false)), "a P-256 key describes itself, not kept");
+    let public = key.public_key().expect("its public key");
+    checks.check(public.len() == P256_PUBLIC && public[0] == 0x04, "a P-256 public key is SEC 1's uncompressed point, 65 bytes");
+    let message: &[u8] = b"a TLS CertificateVerify's bytes";
+    let signature = key.sign(message).expect("a P-256 signature");
+    checks.check(p256_verifies(&public, message, &signature), "a P-256 signature verifies with its public key");
+    checks.check(!p256_verifies(&public, b"other bytes", &signature), "and not for other bytes");
+    checks.check(key.sign(message).ok() == Some(signature), "the same message, the same signature (RFC 6979)");
+    let long = vec![0x5au8; 8 * 1024];
+    checks.check(key.sign(&long).ok().is_some_and(|signature| p256_verifies(&public, &long, &signature)), "8 KiB signed (SHA-256 of them)");
+    checks.check(key.sign(&[]).ok().is_some_and(|signature| p256_verifies(&public, &[], &signature)), "and nothing");
+    checks.check(refused(key.public(), LENGTH), "no Ed25519 public key of 32 bytes");
+    checks.check(refused(key.seal(b"", b"x"), WRONG_KIND), "a P-256 key does not seal");
+    checks.check(refused(key.sign_block(PACKAGE, &[0u8; 32]), WRONG_KIND), "nor sign a package block");
+    checks.check(refused(key.derive(Kind::Seal, b"x"), WRONG_KIND), "nor derive");
+    let other = ring.make(Kind::SignP256).expect("another P-256 key");
+    checks.check(other.public_key().ok().is_some_and(|theirs| theirs != public), "each new P-256 key its own");
+    // Derived: the same key each time for the same context.
+    let root = ring.make(Kind::Derive).expect("a deriving key");
+    let one = root.derive(Kind::SignP256, b"p256").expect("a derived P-256 key");
+    let two = root.derive(Kind::SignP256, b"p256").expect("derived again");
+    let three = root.derive(Kind::SignP256, b"p256 too").expect("for another context");
+    let derived = one.public_key().expect("its public key");
+    checks.check(derived.len() == P256_PUBLIC && two.public_key().ok().as_deref() == Some(&derived[..]), "a derived P-256 key is the same each time");
+    checks.check(three.public_key().ok().is_some_and(|theirs| theirs != derived), "and another for another context");
+    checks.check(two.sign(message).ok().is_some_and(|signature| p256_verifies(&derived, message, &signature)), "a derived P-256 key signs");
+    // Kept: opened again, the same key.
+    let _ = admin.forget("keycheck-p256");
+    let kept = admin.make_kept(Kind::SignP256, "keycheck-p256").expect("a kept P-256 key");
+    checks.check(kept.describe().ok() == Some((Kind::SignP256, true)), "a kept P-256 key describes itself as kept");
+    let kept_public = kept.public_key().expect("its public key");
+    let again = admin.open("keycheck-p256").expect("the kept P-256 key opened");
+    checks.check(again.sign(message).ok().is_some_and(|signature| p256_verifies(&kept_public, message, &signature)), "opened again, it signs as the same key");
+    // Imported: RFC 6979's key, whose signature of "sample" is fixed.
+    let _ = admin.forget("keycheck-p256-rfc");
+    admin.import(Kind::SignP256, "keycheck-p256-rfc", &RFC6979_KEY).expect("RFC 6979's key imported");
+    let rfc = admin.open("keycheck-p256-rfc").expect("opened");
+    checks.check(rfc.sign(b"sample").ok() == Some(RFC6979_SAMPLE), "RFC 6979's A.2.5 signature of \"sample\", byte for byte, through keyd");
+    let n: [u8; 32] = [
+        0xff, 0xff, 0xff, 0xff, 0x00, 0x00, 0x00, 0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xbc, 0xe6, 0xfa, 0xad, 0xa7, 0x17, 0x9e, 0x84, 0xf3, 0xb9, 0xca, 0xc2, 0xfc, 0x63, 0x25, 0x51,
+    ];
+    checks.check(refused(admin.import(Kind::SignP256, "keycheck-p256-bad", &[0u8; 32]), LENGTH), "zero is no P-256 key: LENGTH");
+    checks.check(refused(admin.import(Kind::SignP256, "keycheck-p256-bad", &n), LENGTH), "nor n");
+    checks.check(refused(admin.open("keycheck-p256-bad"), NO_SUCH), "and nothing kept for them");
+    // keyring.host keeps Ed25519 host keys alone.
+    if let Some(host) = Keyring::host() {
+        checks.check(refused(host.make_kept(Kind::SignP256, "host.keycheck-p256"), REFUSED), "keyring.host makes no P-256 key");
+    }
+    admin.forget("keycheck-p256").expect("forgotten");
+    admin.forget("keycheck-p256-rfc").expect("forgotten");
+    // Forgotten, a kept key's channel already given goes on until it is
+    // closed (the ring's rule, as for every kind).
+    checks.check(kept.sign(message).ok().is_some_and(|signature| p256_verifies(&kept_public, message, &signature)), "a forgotten kept key's channel still signs until closed");
 }
 
 fn everything(checks: &mut Checks, ring: &Keyring, admin: &Keyring) {
@@ -200,6 +277,7 @@ fn everything(checks: &mut Checks, ring: &Keyring, admin: &Keyring) {
     let slot = keyd_volume_checks(checks, admin);
     host_checks(checks, ring, admin);
     kernel_key_checks(checks, ring, admin);
+    p256(checks, ring, admin);
     admin.forget("keycheck-hybrid").expect("forgotten");
     drop((kept_hybrid, hybrid_again));
 

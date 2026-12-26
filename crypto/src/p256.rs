@@ -261,11 +261,45 @@ impl Scalar {
     /// n - 1 (SAE's PWE from PT, 802.11-2020 12.4.4.2.3). The value is
     /// below 2^256 < 2(n - 1), so one subtraction by mask reduces it.
     pub fn from_hash_nonzero(bytes: &[u8; 32]) -> Scalar {
-        let value = from_be(bytes);
+        let mut value = from_be(bytes);
         let n_minus_one = [N.m[0] - 1, N.m[1], N.m[2], N.m[3]];
-        let (less, borrow) = sub_borrow(&value, &n_minus_one);
-        let reduced = select(mask(borrow ^ 1), &less, &value);
-        Scalar(add_carry(&reduced, &[1, 0, 0, 0]).0)
+        let (mut less, borrow) = sub_borrow(&value, &n_minus_one);
+        let mut reduced = select(mask(borrow ^ 1), &less, &value);
+        let scalar = Scalar(add_carry(&reduced, &[1, 0, 0, 0]).0);
+        // Wiped (ecdsa-keyd-1's review): the copies are of a secret when
+        // the bytes are a key's.
+        ct::wipe_value(&mut value, [0; 4]);
+        ct::wipe_value(&mut less, [0; 4]);
+        ct::wipe_value(&mut reduced, [0; 4]);
+        scalar
+    }
+
+    /// For 48 bytes (n's 256 bits and 64 more) of a key derivation: their
+    /// value c mod (n - 1), plus 1 - FIPS 186-5's A.2.1, a private key in
+    /// 1 to n - 1 whose bias is below 2^-64 (ecdsa-keyd-1). In constant
+    /// time: the remainder is taken a bit at a time, 384 steps, each a
+    /// doubling, the bit added and n - 1 taken off by mask - no branch and
+    /// no memory access that depends on the value. Its copies are wiped.
+    pub fn from_wide_nonzero(bytes: &[u8; 48]) -> Scalar {
+        // r stays below n - 1 < 2^256; 2r + 1 needs a fifth limb.
+        let m = [N.m[0] - 1, N.m[1], N.m[2], N.m[3], 0];
+        let mut r = [0u64; 5];
+        for i in 0..384 {
+            let mut carry = u64::from((bytes[i / 8] >> (7 - i % 8)) & 1);
+            for limb in r.iter_mut() {
+                let out = *limb >> 63;
+                *limb = (*limb << 1) | carry;
+                carry = out;
+            }
+            let (mut less, borrow) = sub_borrow(&r, &m);
+            r = select(mask(core::hint::black_box(borrow) ^ 1), &less, &r);
+            ct::wipe_value(&mut less, [0; 5]);
+        }
+        let mut low = [r[0], r[1], r[2], r[3]];
+        let scalar = Scalar(add_carry(&low, &[1, 0, 0, 0]).0);
+        ct::wipe_value(&mut r, [0; 5]);
+        ct::wipe_value(&mut low, [0; 4]);
+        scalar
     }
 
     /// Whether two are equal, in constant time.
@@ -644,6 +678,26 @@ mod tests {
         assert!(g.multiply(&Scalar([0; 4])).is_identity());
         assert!(EcPoint::IDENTITY.to_bytes().is_none());
         assert!(EcPoint::IDENTITY.add(&g).equal(&g));
+    }
+
+    /// FIPS 186-5's A.2.1 (ecdsa-keyd-1): (c mod (n - 1)) + 1 for 48-byte
+    /// c, the answers worked out with Python's integers
+    /// (`c % (n - 1) + 1`), not with this code: zero, all ones, n - 1
+    /// (gives 1), n - 2 (gives n - 1), a multiple of n - 1 plus 5 (gives
+    /// 6), and the bytes 0 to 47.
+    #[test]
+    fn a_wide_value_maps_into_1_to_n_minus_1() {
+        for (c, d) in [
+            ("000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000", "0000000000000000000000000000000000000000000000000000000000000001"),
+            ("ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff", "431905529c0166ce652e96b7ccca0a9a679b73e29ad16947f01cf012fc632550"),
+            ("00000000000000000000000000000000ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632550", "0000000000000000000000000000000000000000000000000000000000000001"),
+            ("00000000000000000000000000000000ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc63254f", "ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632550"),
+            ("0000000000000000ffffffff0000000000000000fffffffebce6faada7179e8536d2d015554b86cb0c46353d039cdab5", "0000000000000000000000000000000000000000000000000000000000000006"),
+            ("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f", "18185bb801b6065828af9bb667d107070b661a42a64f1f66b1a71e49aa7ff400"),
+        ] {
+            let c: [u8; 48] = hex(c).try_into().unwrap();
+            assert_eq!(Scalar::from_wide_nonzero(&c).to_bytes().to_vec(), hex(d), "{}", d);
+        }
     }
 
     /// (k, x, y) of k G, from Python's `cryptography` 46.0.5

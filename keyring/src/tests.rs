@@ -186,8 +186,8 @@ fn names() {
         assert!(!valid_name(bad), "{bad:?}");
     }
     assert_eq!(Kind::from_u8(0), None);
-    assert_eq!(Kind::from_u8(5), None);
-    for kind in [Kind::Seal, Kind::Sign, Kind::Derive, Kind::SignHybrid] {
+    assert_eq!(Kind::from_u8(6), None);
+    for kind in [Kind::Seal, Kind::Sign, Kind::Derive, Kind::SignHybrid, Kind::SignP256] {
         assert_eq!(Kind::from_u8(kind as u8), Some(kind));
         assert!(!kind.name().is_empty());
     }
@@ -2716,4 +2716,257 @@ fn a_set_aside_keeps_the_ones_before_it() {
     let p = plan(&[0, 1, 2, 3]);
     assert_eq!(p.drop, Some(names[3].clone()));
     assert_eq!(p.moves, [(names[2].clone(), names[3].clone()), (names[1].clone(), names[2].clone()), (names[0].clone(), names[1].clone())]);
+}
+
+// ---- ECDSA P-256 signing keys (ecdsa-keyd-1) ----
+
+fn hex(text: &str) -> Vec<u8> {
+    (0..text.len()).step_by(2).map(|at| u8::from_str_radix(&text[at..at + 2], 16).unwrap()).collect()
+}
+
+/// P-256's order n, and n - 1.
+const N: &str = "ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551";
+const N_MINUS_1: &str = "ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632550";
+
+/// RFC 6979's A.2.5 key, and its public key.
+const RFC6979_KEY: &str = "c9afa9d845ba75166b5c215767b1d6934e50c3db36e89b127b8a622b120f6721";
+const RFC6979_PUBLIC: &str = "60fed4ba255a9d31c961eb74c6356d68c049b8923b61fa6ce669622e60f29fb67903fe1008b8bc99a41ae9e95628bc64f2f1b20c2d7e9f5177a3c294d4462299";
+
+/// The generator of P-256, x then y (SEC 2, 2.4.2).
+const P256_G: [u8; 64] = [
+    0x6b, 0x17, 0xd1, 0xf2, 0xe1, 0x2c, 0x42, 0x47, 0xf8, 0xbc, 0xe6, 0xe5, 0x63, 0xa4, 0x40, 0xf2, 0x77, 0x03, 0x7d, 0x81, 0x2d, 0xeb, 0x33, 0xa0, 0xf4, 0xa1, 0x39, 0x45, 0xd8, 0x98, 0xc2, 0x96,
+    0x4f, 0xe3, 0x42, 0xe2, 0xfe, 0x1a, 0x7f, 0x9b, 0x8e, 0xe7, 0xeb, 0x4a, 0x7c, 0x0f, 0x9e, 0x16, 0x2b, 0xce, 0x33, 0x57, 0x6b, 0x31, 0x5e, 0xce, 0xcb, 0xb6, 0x40, 0x68, 0x37, 0xbf, 0x51, 0xf5,
+];
+
+fn p256_key(text: &str) -> Secret {
+    Secret::of(&hex(text)).unwrap()
+}
+
+/// Bytes given in turn, then refused: for drawing keys out of range.
+struct Given(Vec<[u8; 32]>);
+
+impl Random for Given {
+    fn fill(&mut self, out: &mut [u8]) -> Result<(), Error> {
+        if self.0.is_empty() {
+            return Err(Error::Random);
+        }
+        let next = self.0.remove(0);
+        out.copy_from_slice(&next[..out.len()]);
+        Ok(())
+    }
+}
+
+/// `signature` (r || s) checked as ECDSA P-256 over SHA-256(`message`) by
+/// the public key keyd gave (0x04 || x || y), by `S`'s verifier.
+fn p256_checks<S: Suite>(public: &[u8], message: &[u8], signature: &[u8; 64]) -> bool {
+    assert_eq!((public.len(), public[0]), (P256_PUBLIC, 0x04));
+    let point: [u8; 64] = public[1..].try_into().unwrap();
+    S::ecdsa_p256_verify(&point, &S::sha256(message), &crypto::ecdsa::encode_der(signature)).is_ok()
+}
+
+/// RFC 6979's A.2.5 signatures with SHA-256, byte for byte: "sample" and
+/// "test" - the nonce is the RFC's, so the bytes are fixed.
+fn p256_rfc6979<S: Suite>() {
+    let key = p256_key(RFC6979_KEY);
+    let public = public_key::<S>(&key, Kind::SignP256).unwrap();
+    assert_eq!(public, [&[0x04][..], &hex(RFC6979_PUBLIC)].concat(), "{}", S::NAME);
+    for (message, rs) in [
+        ("sample", "efd48b2aacb6a8fd1140dd9cd45e81d69d2c877b56aaf991c34d0ea84eaf3716f7cb1c942d657c41d436c7a1b6e29f65f3e900dbb9aff4064dc4ab2f843acda8"),
+        ("test", "f1abb023518351cd71d881567b1ea663ed3efcf6c5132b354f28d3b0b7d38367019f4113742a2b14bd25926b49c649155f267e60d3814b4c0cc84250e46f0083"),
+    ] {
+        let signature = sign_p256::<S>(&key, Kind::SignP256, message.as_bytes()).unwrap();
+        assert_eq!(signature.to_vec(), hex(rs), "{}: RFC 6979 A.2.5, SHA-256, {message}", S::NAME);
+        assert!(p256_checks::<Ours>(&public, message.as_bytes(), &signature));
+        assert!(!p256_checks::<Ours>(&public, b"other", &signature));
+    }
+}
+
+#[test]
+fn a_p256_key_signs_as_rfc_6979_says() {
+    p256_rfc6979::<Ours>();
+    #[cfg(feature = "audited")]
+    p256_rfc6979::<Audited>();
+}
+
+/// Every message of Wycheproof's ecdsa_secp256r1_sha256 cases (the empty
+/// one, the long ones, the hashes that are zero or n mod n), signed by a
+/// key the ring made: each signature checks, by both suites' verifiers,
+/// and is the same from either suite.
+fn p256_wycheproof_messages<S: Suite>() {
+    let mut disk = Disk::default();
+    let mut random = Counter(500);
+    let mut ring = Ring::new();
+    ring.unlock::<S>(b"pass", &mut disk, &mut random).unwrap();
+    let key = ring.make_kept::<S>("tls.server", Kind::SignP256, &mut disk, &mut random).unwrap();
+    let public = public_key::<S>(&key, Kind::SignP256).unwrap();
+    let mut count = 0;
+    for line in include_str!("../../crypto/tests/vectors/wycheproof-ecdsa-p256-sha256.txt").lines() {
+        let fields: Vec<&str> = line.split(' ').collect();
+        if fields[0] != "test" {
+            continue;
+        }
+        let message = if fields[1] == "-" { Vec::new() } else { hex(fields[1]) };
+        let signature = sign_p256::<S>(&key, Kind::SignP256, &message).unwrap();
+        assert!(p256_checks::<Ours>(&public, &message, &signature), "{}: {}", S::NAME, fields[1]);
+        #[cfg(feature = "audited")]
+        {
+            assert!(p256_checks::<Audited>(&public, &message, &signature));
+            assert_eq!(sign_p256::<Audited>(&key, Kind::SignP256, &message), Ok(signature), "one nonce, either suite");
+        }
+        // Deterministic: the same message, the same signature.
+        if count % 50 == 0 {
+            assert_eq!(sign_p256::<S>(&key, Kind::SignP256, &message), Ok(signature));
+        }
+        count += 1;
+    }
+    assert!(count > 400, "{count}");
+}
+
+#[test]
+fn a_kept_p256_key_signs_every_wycheproof_message() {
+    p256_wycheproof_messages::<Ours>();
+    #[cfg(feature = "audited")]
+    p256_wycheproof_messages::<Audited>();
+}
+
+#[test]
+fn a_new_p256_key_is_drawn_again_until_it_is_in_range() {
+    let n: [u8; 32] = hex(N).try_into().unwrap();
+    let good: [u8; 32] = hex(RFC6979_KEY).try_into().unwrap();
+    // Zero, n and above: drawn again; the first in range is the key.
+    let key = make_for(Kind::SignP256, &mut Given(vec![[0; 32], n, [0xff; 32], good])).unwrap();
+    assert_eq!(key.bytes(), good);
+    // n - 1 and 1 are keys.
+    let top: [u8; 32] = hex(N_MINUS_1).try_into().unwrap();
+    assert_eq!(make_for(Kind::SignP256, &mut Given(vec![top])).unwrap().bytes(), top);
+    let mut one = [0u8; 32];
+    one[31] = 1;
+    assert_eq!(make_for(Kind::SignP256, &mut Given(vec![one])).unwrap().bytes(), one);
+    // A generator that never gives one in range: refused after 8 draws,
+    // not looped on; 7 refused then a good one is still a key.
+    assert_eq!(make_for(Kind::SignP256, &mut Given(vec![[0xff; 32]; 20])).map(|_| ()), Err(Error::Random));
+    let mut seven = vec![n; 7];
+    seven.push(good);
+    assert_eq!(make_for(Kind::SignP256, &mut Given(seven)).unwrap().bytes(), good);
+    let mut eight = vec![n; 8];
+    eight.push(good);
+    assert_eq!(make_for(Kind::SignP256, &mut Given(eight)).map(|_| ()), Err(Error::Random));
+    // No random bytes at all, or none the second time.
+    assert_eq!(make_for(Kind::SignP256, &mut Empty).map(|_| ()), Err(Error::Random));
+    assert_eq!(make_for(Kind::SignP256, &mut Given(vec![n])).map(|_| ()), Err(Error::Random));
+    // Other kinds take the bytes as they come: all ones is a seal key.
+    assert_eq!(make_for(Kind::Seal, &mut Given(vec![[0xff; 32]])).unwrap().bytes(), [0xff; 32]);
+    // Many keys from a real generator: all in range, all different.
+    let mut random = Counter(900);
+    let keys: Vec<Vec<u8>> = (0..64).map(|_| make_for(Kind::SignP256, &mut random).unwrap().bytes().to_vec()).collect();
+    for (at, key) in keys.iter().enumerate() {
+        assert!(public_key::<Ours>(&Secret::of(key).unwrap(), Kind::SignP256).is_ok());
+        assert!(!keys[..at].contains(key));
+    }
+}
+
+fn p256_imports_and_kept<S: Suite>() {
+    let mut disk = Disk::default();
+    let mut random = Counter(600);
+    let mut ring = Ring::new();
+    ring.unlock::<S>(b"pass", &mut disk, &mut random).unwrap();
+    // Out of range: refused, nothing kept.
+    let mut one = [0u8; 32];
+    one[31] = 1;
+    for bad in [[0u8; 32], hex(N).try_into().unwrap(), [0xff; 32]] {
+        assert_eq!(ring.import_kept::<S>("bad", Kind::SignP256, &Secret::new(bad), &mut disk, &mut random), Err(Error::Length));
+    }
+    // And a 64-byte secret.
+    let long = make_for(Kind::SignHybrid, &mut random).unwrap();
+    assert_eq!(ring.import_kept::<S>("bad", Kind::SignP256, &long, &mut disk, &mut random), Err(Error::Length));
+    assert_eq!(ring.names(&mut disk).unwrap(), Vec::<String>::new());
+    // In range: kept, the RFC's key as it was outside.
+    ring.import_kept::<S>("rfc", Kind::SignP256, &p256_key(RFC6979_KEY), &mut disk, &mut random).unwrap();
+    ring.import_kept::<S>("top", Kind::SignP256, &p256_key(N_MINUS_1), &mut disk, &mut random).unwrap();
+    ring.import_kept::<S>("one", Kind::SignP256, &Secret::new(one), &mut disk, &mut random).unwrap();
+    let made = ring.make_kept::<S>("host.ecdsa", Kind::SignP256, &mut disk, &mut random).unwrap();
+    // Nothing secret on the disk.
+    for file in disk.files.values() {
+        for secret in [made.bytes(), &hex(RFC6979_KEY)[..]] {
+            assert!(!file.windows(32).any(|w| w == secret));
+        }
+    }
+    // A new keyd: the same keys and kinds; the RFC's still signs its bytes.
+    let mut ring = Ring::new();
+    ring.unlock::<S>(b"pass", &mut disk, &mut random).unwrap();
+    let (kind, rfc) = ring.open_kept::<S>("rfc", &mut disk).unwrap();
+    assert_eq!((kind, rfc.bytes()), (Kind::SignP256, &hex(RFC6979_KEY)[..]));
+    assert_eq!(&sign_p256::<S>(&rfc, kind, b"sample").unwrap()[..4], [0xef, 0xd4, 0x8b, 0x2a]);
+    let (kind, again) = ring.open_kept::<S>("host.ecdsa", &mut disk).unwrap();
+    assert_eq!((kind, again.bytes()), (Kind::SignP256, made.bytes()));
+    // n - 1's public key is -G: G's x, and p - G's y.
+    let top = public_key::<S>(&ring.open_kept::<S>("top", &mut disk).unwrap().1, Kind::SignP256).unwrap();
+    assert_eq!(&top[1..33], &P256_G[..32]);
+    assert_ne!(&top[33..], &P256_G[32..]);
+    // 1's is G.
+    let g = public_key::<S>(&ring.open_kept::<S>("one", &mut disk).unwrap().1, Kind::SignP256).unwrap();
+    assert_eq!(&g[1..], &P256_G[..]);
+    // A kept P-256 key whose sealed bytes are not a private key (only a
+    // keyd with another rule could have written one): damaged, not used.
+    ring.keep::<S>("zero", Kind::SignP256, &Secret::new([0; 32]), &mut disk, &mut random).unwrap();
+    assert_eq!(ring.open_kept::<S>("zero", &mut disk).map(|_| ()), Err(Error::Damaged));
+}
+
+#[test]
+fn p256_keys_are_imported_kept_and_opened_only_in_range() {
+    p256_imports_and_kept::<Ours>();
+    #[cfg(feature = "audited")]
+    p256_imports_and_kept::<Audited>();
+}
+
+#[test]
+fn p256_keys_derived_are_in_range_and_the_same_each_time() {
+    let k = key(7);
+    let a = derive::<Ours>(&k, Kind::SignP256, b"tls").unwrap();
+    assert_eq!(a.bytes(), derive::<Ours>(&k, Kind::SignP256, b"tls").unwrap().bytes());
+    assert_ne!(a.bytes(), derive::<Ours>(&k, Kind::SignP256, b"ssh").unwrap().bytes());
+    // Not the Ed25519 key of the same context: the kind is in the info.
+    assert_ne!(a.bytes(), derive::<Ours>(&k, Kind::Sign, b"tls").unwrap().bytes());
+    // FIPS 186-5's A.2.1: 48 bytes c of HKDF's output, and the key
+    // (c mod (n - 1)) + 1. Both worked out with Python's hmac and integers,
+    // not with this code: HKDF-SHA256(DERIVE_SALT, 32 sevens, 05 "tls",
+    // 48), then `c % (n - 1) + 1`.
+    let mut wide = [0u8; 48];
+    <Ours as Suite>::hkdf_sha256(DERIVE_SALT, k.bytes(), &[&[Kind::SignP256 as u8][..], b"tls"].concat(), &mut wide).unwrap();
+    assert_eq!(wide.to_vec(), hex("20b895833d495f29f196e5b3755bf2c8151738c0f5728bf6ebceb4e3b51d96b495ad0b7d9e15e65dc117bf926e4016c3"));
+    assert_eq!(a.bytes(), hex("3504b8b1cc0f96459caad71af8b8a902ca6e649f9a7b154f40244ce20a755144"));
+    assert_eq!(a.bytes(), crypto::p256::Scalar::from_wide_nonzero(&wide).to_bytes());
+    assert_ne!(a.bytes(), &wide[..32]);
+    // HKDF's 48 bytes do not stay behind the key's 32 in its buffer.
+    assert!(a.bytes[32..].iter().all(|&byte| byte == 0), "the wide bytes wiped");
+    // Many contexts: every one a key that signs and checks.
+    for n in 0..32u8 {
+        let d = derive::<Ours>(&k, Kind::SignP256, &[n]).unwrap();
+        assert!(fits(Kind::SignP256, &d));
+        let signature = sign_p256::<Ours>(&d, Kind::SignP256, b"m").unwrap();
+        assert!(p256_checks::<Ours>(&public_key::<Ours>(&d, Kind::SignP256).unwrap(), b"m", &signature));
+    }
+    #[cfg(feature = "audited")]
+    assert_eq!(a.bytes(), derive::<Audited>(&k, Kind::SignP256, b"tls").unwrap().bytes());
+}
+
+#[test]
+fn p256_keys_sign_only_as_p256_keys() {
+    let p256 = p256_key(RFC6979_KEY);
+    // A P-256 key signs no signature block: docs/signatures.md has none.
+    assert_eq!(sign_block::<Ours>(&p256, Kind::SignP256, b"c", &[0; DIGEST], &mut Counter(1)).map(|_| ()), Err(Error::WrongKind));
+    // sign_p256 is for P-256 keys alone.
+    for kind in [Kind::Seal, Kind::Sign, Kind::Derive, Kind::SignHybrid] {
+        assert_eq!(sign_p256::<Ours>(&p256, kind, b"m"), Err(Error::WrongKind), "{kind:?}");
+    }
+    // Out of range, or the wrong length: refused, never signed with.
+    for bad in [Secret::new([0; 32]), p256_key(N), make_for(Kind::SignHybrid, &mut Counter(2)).unwrap()] {
+        assert_eq!(sign_p256::<Ours>(&bad, Kind::SignP256, b"m"), Err(Error::Length));
+        assert_eq!(public_key::<Ours>(&bad, Kind::SignP256), Err(Error::Length));
+    }
+    // Its public key is 65 bytes, unlike a Sign key's 32 of the same bytes.
+    assert_eq!(public_key::<Ours>(&p256, Kind::SignP256).unwrap().len(), P256_PUBLIC);
+    assert_eq!(public_key::<Ours>(&p256, Kind::Sign).unwrap().len(), 32);
+    assert_eq!(Kind::SignP256.secret_length(), 32);
+    assert_eq!(Kind::SignP256.name(), "sign-p256");
 }

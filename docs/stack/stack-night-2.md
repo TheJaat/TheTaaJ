@@ -720,3 +720,24 @@ not 109); keyd status 15 NOT_MOVED, keyring protocol 13 changed in place.
 Merged cleanly, kernel and TheTaaJ (only the kernel pointer to resolve).
 keyring statuses 0-15 unique; idl-check passes (protocol 13 not
 released); keyring 69 passed; kernel64 and cprogs64 built, no warnings.
+
+### 18. ecdsa-keyd-1 (f2336efb9; TheKernel 6dc35411; TheBootloader 6fbb513)
+
+ECDSA P-256 keys in keyd (kind 5, keyring protocol 14). Its kernel is
+keyd-lock-1's and j102's merged onto 6bc4ac3fe, so its kernel side was
+only channel.rs and ipc.rs: **this stack's resolution kept** (see the
+comparison above), ipc.rs taking its `Bytes` import. The bootloader
+merged cleanly.
+- idl/keyring.idl: protocol 14 (theirs), the header theirs' with
+  tpm-forget-2's sentences (statuses 14 NOT_YET and 15 NOT_MOVED are
+  version 13's; 15 NOT_MOVED in the status list). `make idl` rewrote
+  docs/protocols/keyring.md, protocols/src/keyring.rs and
+  protocols/include/taaj/keyring.h; idl-check passes.
+- idl/abi.lock: the stack's lines (the file's own conflict markers from
+  the earlier stack-night-1 merge in ecdsa-keyd-1's base gone), then
+  keyring 14's.
+- keyring/src/tests.rs: theirs, which holds the stack's tests verbatim
+  and its P-256 tests (keyring: 75 passed).
+- user/src/keyring.rs: both re-exports (CounterEnd, Forgot, NOT_MOVED;
+  P256_PUBLIC).
+- kernel64 and cprogs64 built, no warnings.

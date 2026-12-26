@@ -8,7 +8,7 @@
 
 use alloc::string::String;
 use alloc::vec::Vec;
-pub use keyring::{CounterEnd, Forgot, Kind, NOT_MOVED, AAD_MAX, CONTEXT_MAX, DATA_MAX, DIGEST, HOST_SIGNED_MAX, NAME_MAX, PASSPHRASE_MAX, SEALED_EXTRA, SIGN_MEMORY_MAX};
+pub use keyring::{CounterEnd, Forgot, Kind, NOT_MOVED, AAD_MAX, CONTEXT_MAX, DATA_MAX, DIGEST, HOST_SIGNED_MAX, NAME_MAX, P256_PUBLIC, PASSPHRASE_MAX, SEALED_EXTRA, SIGN_MEMORY_MAX};
 use protocols::keyring as protocol;
 
 use crate::{Error, Handle};
@@ -681,7 +681,9 @@ impl Key {
         self.bytes(&message[..length])
     }
 
-    /// An Ed25519 signature of `message`.
+    /// An Ed25519 signature of `message` by a `Sign` key; by a `SignP256`
+    /// one (ecdsa-keyd-1), ECDSA on P-256 over SHA-256(`message`), r || s
+    /// (`crypto::ecdsa::encode_der` for TLS and X.509).
     pub fn sign(&self, message: &[u8]) -> Result<[u8; 64], KeyError> {
         let mut request = alloc::vec![0u8; 1 + message.len()];
         let length = protocol::Sign { data: message }.encode(&mut request).ok_or(KeyError::Refused(LENGTH, String::new()))?;
@@ -714,7 +716,8 @@ impl Key {
     }
 
     /// Its public key as its `.pub` file holds it (docs/signatures.md):
-    /// 32 bytes for a `Sign` key, 1984 for a `SignHybrid` one.
+    /// 32 bytes for a `Sign` key, 1984 for a `SignHybrid` one; and for a
+    /// `SignP256` one SEC 1's uncompressed point, 65 bytes (0x04, x, y).
     pub fn public_key(&self) -> Result<Vec<u8>, KeyError> {
         let mut message = [0u8; 4];
         let length = protocol::Public.encode(&mut message).unwrap_or(1);

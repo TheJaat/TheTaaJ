@@ -1047,14 +1047,15 @@ impl Keyd {
                 }
             }
             Some(protocol::Request::Import(protocol::Import { kind, name, secret })) if keeps => {
-                let imported = match (Kind::from_u8(kind), <[u8; 32]>::try_from(secret), self.parts(scope)) {
+                // Straight from the message into a Secret (wiped when
+                // dropped), with no [u8; 32] copy left on the stack
+                // (ecdsa-keyd-1's review); the message is wiped by the loop.
+                let given = if secret.len() == 32 { Secret::of(secret) } else { None };
+                let imported = match (Kind::from_u8(kind), given, self.parts(scope)) {
                     (None, _, _) => Err(Error::WrongKind),
-                    (_, Err(_), _) => Err(Error::Length),
+                    (_, None, _) => Err(Error::Length),
                     (_, _, None) => Err(Error::Locked),
-                    (Some(kind), Ok(bytes), Some((ring, disk))) => {
-                        let secret = Secret::new(bytes);
-                        ring.import_kept::<Chosen>(name, kind, &secret, disk, &mut TaajRandom)
-                    }
+                    (Some(kind), Some(secret), Some((ring, disk))) => ring.import_kept::<Chosen>(name, kind, &secret, disk, &mut TaajRandom),
                 };
                 match imported {
                     Ok(()) => {
@@ -2493,7 +2494,9 @@ impl Keyd {
             Some(protocol::Request::Seal(protocol::Seal { aad, data })) if kind == Kind::Seal => keyring::seal::<Chosen>(&key.secret, aad, data, &mut TaajRandom),
             Some(protocol::Request::Unseal(protocol::Unseal { aad, sealed })) if kind == Kind::Seal => keyring::open::<Chosen>(&key.secret, aad, sealed),
             Some(protocol::Request::Sign(protocol::Sign { data })) if kind == Kind::Sign => Ok(keyring::sign::<Chosen>(&key.secret, data).to_vec()),
-            Some(protocol::Request::Public(_)) if matches!(kind, Kind::Sign | Kind::SignHybrid) => keyring::public_key::<Chosen>(&key.secret, kind),
+            // ecdsa-keyd-1: ECDSA on P-256 over SHA-256 of the data, r || s.
+            Some(protocol::Request::Sign(protocol::Sign { data })) if kind == Kind::SignP256 => keyring::sign_p256::<Chosen>(&key.secret, kind, data).map(|signature| signature.to_vec()),
+            Some(protocol::Request::Public(_)) if matches!(kind, Kind::Sign | Kind::SignHybrid | Kind::SignP256) => keyring::public_key::<Chosen>(&key.secret, kind),
             // keyring-pq-1: a block of docs/signatures.md, by either kind
             // of signing key - a sign-hybrid key signs only these.
             Some(protocol::Request::SignBlock(protocol::SignBlock { context, digest })) if matches!(kind, Kind::Sign | Kind::SignHybrid) => {

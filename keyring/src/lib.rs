@@ -14,6 +14,15 @@
 //!   seed ξ, as a hybrid package key's file holds them
 //!   (`docs/signatures.md`). It signs only signature blocks, by the same
 //!   rules as packages: both halves over the same message (`sign_block`);
+//! - `SignP256` (ecdsa-keyd-1): an ECDSA private key on P-256, the scalar
+//!   d itself (32 bytes, big-endian, 1 to n - 1) - what a TLS server's
+//!   key file or an SSH `ecdsa-sha2-nistp256` key holds, so that one can
+//!   be imported as it is. It signs SHA-256 of a message (RFC 6979's
+//!   deterministic nonce, constant time: `crypto::ecdsa`), and its public
+//!   key is SEC 1's uncompressed point, 65 bytes. A new one is random
+//!   bytes drawn again until they are in range; a derived one is 48 bytes
+//!   of HKDF's output c, mapped to (c mod (n - 1)) + 1 - FIPS 186-5's
+//!   A.2.1, a bias below 2^-64 (`Scalar::from_wide_nonzero`);
 //! - `Derive`: 32 bytes, only for deriving other keys from (HKDF-SHA256),
 //!   the same ones each time for the same context: a disk's key from the
 //!   machine's, say (K109), with nothing more kept.
@@ -167,6 +176,7 @@ pub enum Kind {
     Sign = 2,
     Derive = 3,
     SignHybrid = 4,
+    SignP256 = 5,
 }
 
 impl Kind {
@@ -176,6 +186,7 @@ impl Kind {
             2 => Some(Kind::Sign),
             3 => Some(Kind::Derive),
             4 => Some(Kind::SignHybrid),
+            5 => Some(Kind::SignP256),
             _ => None,
         }
     }
@@ -186,6 +197,7 @@ impl Kind {
             Kind::Sign => "sign",
             Kind::Derive => "derive",
             Kind::SignHybrid => "sign-hybrid",
+            Kind::SignP256 => "sign-p256",
         }
     }
 
@@ -193,7 +205,7 @@ impl Kind {
     pub fn secret_length(self) -> usize {
         match self {
             Kind::SignHybrid => SECRET_MAX,
-            Kind::Seal | Kind::Sign | Kind::Derive => 32,
+            Kind::Seal | Kind::Sign | Kind::Derive | Kind::SignP256 => 32,
         }
     }
 }
@@ -318,7 +330,38 @@ pub trait Storage {
 pub fn make_for(kind: Kind, random: &mut dyn Random) -> Result<Secret, Error> {
     let mut secret = Secret { bytes: [0; SECRET_MAX], length: kind.secret_length() };
     random.fill(&mut secret.bytes[..secret.length])?;
+    // A P-256 key is drawn again until it is in 1 to n - 1 (FIPS 186-5,
+    // A.2.2): 32 random bytes are not, about once in 2^32. Checked by
+    // mask; only drawing again shows. A generator that never gives one in
+    // range is a broken one: refused, not looped on for ever.
+    let mut draws = 1;
+    while kind == Kind::SignP256 && !p256_in_range(&secret) {
+        if draws == P256_DRAWS {
+            return Err(Error::Random);
+        }
+        random.fill(&mut secret.bytes[..32])?;
+        draws += 1;
+    }
     Ok(secret)
+}
+
+/// How many draws a new P-256 key may take: each is refused about once
+/// in 2^32, so 8 refused in a row is a generator that is not random.
+const P256_DRAWS: usize = 8;
+
+/// Whether a `SignP256` key's 32 bytes are a private key: 1 to n - 1.
+/// In constant time (`Scalar::from_bytes_checked`): a key's range is
+/// asked of every new, imported and opened key.
+fn p256_in_range(secret: &Secret) -> bool {
+    let (mut scalar, valid) = crypto::p256::Scalar::from_bytes_checked(secret.first());
+    scalar.wipe();
+    core::hint::black_box(valid) == u64::MAX
+}
+
+/// Whether `secret` is a key of `kind`: its length, and for `SignP256`
+/// its range.
+fn fits(kind: Kind, secret: &Secret) -> bool {
+    secret.length == kind.secret_length() && (kind != Kind::SignP256 || p256_in_range(secret))
 }
 
 /// The key one message is sealed with (see the crate's comment).
@@ -388,6 +431,22 @@ fn derive_into<S: Suite>(key: &Secret, kind: Kind, context: &[u8], out: &mut Sec
     info.extend_from_slice(context);
     crypto::ct::wipe(&mut out.bytes);
     out.length = kind.secret_length();
+    if kind == Kind::SignP256 {
+        // FIPS 186-5's A.2.1: 48 bytes c (n's 256 bits and 64 more), and
+        // the key (c mod (n - 1)) + 1, by mask - no second try, so the
+        // same key each time and no time that depends on it, and a bias
+        // below 2^-64. Fixed once and for all: a derived key is the same
+        // at every boot, so another map would be another key.
+        S::hkdf_sha256(DERIVE_SALT, key.bytes(), &info, &mut out.bytes[..P256_WIDE]).expect("48 bytes is in range");
+        let wide: &[u8; P256_WIDE] = out.bytes[..P256_WIDE].try_into().expect("48 bytes");
+        let mut scalar = crypto::p256::Scalar::from_wide_nonzero(wide);
+        let mut bytes = scalar.to_bytes();
+        crypto::ct::wipe(&mut out.bytes);
+        out.bytes[..32].copy_from_slice(&bytes);
+        crypto::ct::wipe(&mut bytes);
+        scalar.wipe();
+        return Ok(());
+    }
     S::hkdf_sha256(DERIVE_SALT, key.bytes(), &info, &mut out.bytes[..out.length]).expect("64 bytes is in range");
     Ok(())
 }
@@ -402,19 +461,67 @@ pub fn public<S: Suite>(key: &Secret) -> [u8; 32] {
     S::ed25519_public(key.first())
 }
 
+/// How many bytes of HKDF's output a derived `SignP256` key is made from
+/// (FIPS 186-5, A.2.1: n's 256 bits and 64 more).
+const P256_WIDE: usize = 48;
+
+/// The length of a `SignP256` key's public key: SEC 1's uncompressed
+/// point, 0x04 then x and y.
+pub const P256_PUBLIC: usize = 65;
+
+/// An ECDSA signature on P-256 of SHA-256(`message`) by the `SignP256`
+/// key `key`: r || s, 32 bytes each, as computed (s not made low: TLS and
+/// SSH take either, and RFC 6979's own examples are compared byte for
+/// byte). RFC 6979's nonce, so the same key and message give the same
+/// signature, and no random number can weaken it. The caller encodes it
+/// as its protocol wants (`crypto::ecdsa::encode_der` for TLS and X.509,
+/// two mpints for SSH). WrongKind for another kind of key.
+pub fn sign_p256<S: Suite>(key: &Secret, kind: Kind, message: &[u8]) -> Result<[u8; 64], Error> {
+    if kind != Kind::SignP256 {
+        return Err(Error::WrongKind);
+    }
+    if !fits(kind, key) {
+        return Err(Error::Length);
+    }
+    let hashed = S::sha256(message);
+    S::ecdsa_p256_sign(key.first(), &hashed, crypto::rsa::Digest::Sha256).map_err(|_| Error::Length)
+}
+
+/// A `SignP256` key's public key: 0x04 || x || y. By
+/// `crypto::ecdsa::public_p256` (the constant-time ladder), which wipes
+/// its copy of d - not `Suite::p256_mul`, whose scalar copy is left
+/// unwiped in both suites (ecdsa-keyd-1's review). Ours whichever suite
+/// signs: a public key is the same either way, and the tests compare it
+/// with RFC 6979's and with the audited suite's signatures checked.
+fn p256_public(key: &Secret) -> Result<Vec<u8>, Error> {
+    if !fits(Kind::SignP256, key) {
+        return Err(Error::Length);
+    }
+    let point = crypto::ecdsa::public_p256(key.first()).map_err(|_| Error::Length)?;
+    let mut public = Vec::with_capacity(P256_PUBLIC);
+    public.push(0x04);
+    public.extend_from_slice(&point);
+    Ok(public)
+}
+
 /// The signer a key of `kind` is: Ed25519 alone for `Sign`, hybrid for
-/// `SignHybrid`; WrongKind for the others.
+/// `SignHybrid`; WrongKind for the others (a `SignP256` key signs no
+/// signature block: docs/signatures.md has no ECDSA version).
 fn signer<S: Suite>(key: &Secret, kind: Kind) -> Result<Signer, Error> {
     match kind {
         Kind::Sign | Kind::SignHybrid if key.length == kind.secret_length() => Signer::from_seed::<S>(key.bytes()).ok_or(Error::Length),
         Kind::Sign | Kind::SignHybrid => Err(Error::Length),
-        Kind::Seal | Kind::Derive => Err(Error::WrongKind),
+        Kind::Seal | Kind::Derive | Kind::SignP256 => Err(Error::WrongKind),
     }
 }
 
 /// A signing key's public key, as its `.pub` file holds it
-/// (`docs/signatures.md`): 32 bytes for `Sign`, 1984 for `SignHybrid`.
+/// (`docs/signatures.md`): 32 bytes for `Sign`, 1984 for `SignHybrid`;
+/// and for `SignP256` SEC 1's uncompressed point, 65 bytes.
 pub fn public_key<S: Suite>(key: &Secret, kind: Kind) -> Result<Vec<u8>, Error> {
+    if kind == Kind::SignP256 {
+        return p256_public(key);
+    }
     Ok(signer::<S>(key, kind)?.public::<S>().to_bytes())
 }
 
@@ -1693,7 +1800,8 @@ impl Ring {
     /// that name already, and LENGTH if `secret` is not as long as its
     /// kind's secrets (a `SignHybrid` key's are 64 bytes).
     pub fn import_kept<S: Suite>(&self, name: &str, kind: Kind, secret: &Secret, storage: &mut dyn Storage, random: &mut dyn Random) -> Result<(), Error> {
-        if secret.bytes().len() != kind.secret_length() {
+        // And a P-256 key's 32 bytes must be a private key: 1 to n - 1.
+        if !fits(kind, secret) {
             return Err(Error::Length);
         }
         self.check_new(name, storage)?;
@@ -1749,7 +1857,7 @@ impl Ring {
             // a file changed, renamed or from another ring.
             Err(_) => return Err(Error::Damaged),
         };
-        let secret = Secret::of(&bytes).ok_or(Error::Damaged);
+        let secret = Secret::of(&bytes).filter(|secret| fits(kind, secret)).ok_or(Error::Damaged);
         crypto::ct::wipe(&mut bytes);
         Ok((kind, secret?))
     }

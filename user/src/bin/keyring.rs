@@ -16,8 +16,10 @@
 //!                                  session's ring locked with the screen
 //!                                  answers "locked" (keyd-lock-1)
 //!   keyring list                   the kept keys
-//!   keyring make seal|sign|sign-hybrid|derive NAME   a new key, kept
+//!   keyring make seal|sign|sign-hybrid|sign-p256|derive NAME
+//!                                  a new key, kept
 //!   keyring public NAME            a kept signing key's public key, in hex
+//!                                  (a sign-p256 key's: 04, x, y)
 //!   keyring public NAME raw        the same as its .pub file holds it
 //!                                  (keyring public k raw > k.pub)
 //!   keyring sign NAME CONTEXT... < IN > OUT
@@ -28,13 +30,13 @@
 //!                                  no quotes): a package signed with
 //!                                  `keyring sign k TheTaaJ package 1`
 //!   keyring forget NAME            a kept key removed
-//!   keyring import seal|sign|derive NAME FILE
+//!   keyring import seal|sign|sign-p256|derive NAME FILE
 //!                                  the key in FILE (32 bytes, made
 //!                                  elsewhere: an encrypted volume's, by
 //!                                  tfstool) kept as NAME (K184); FILE
 //!                                  can then go (`rm --wipe FILE`: it and
 //!                                  its older copies wiped)
-//!   keyring import seal|sign|derive NAME -
+//!   keyring import seal|sign|sign-p256|derive NAME -
 //!                                  the key from standard input instead
 //!                                  (k184-rest-1): 32 bytes, or 64 hex
 //!                                  digits on one line - piped, or typed
@@ -57,6 +59,11 @@
 //!
 //! A sign-hybrid key (keyring-pq-1) is Ed25519 and ML-DSA-65; it signs
 //! blocks only, version 2, both halves over the same message.
+//!
+//! A sign-p256 key (ecdsa-keyd-1) is an ECDSA key on P-256: its 32 bytes
+//! are the private scalar (1 to n - 1; imported as a TLS server's key
+//! file or an SSH key holds it). Programs have it sign through keyd -
+//! SHA-256 of what they send, RFC 6979's nonce - and it signs no blocks.
 //!
 //! The passphrase is never an argument: the shell writes each line it
 //! runs to the log. It is read from standard input, a line, and wiped.
@@ -81,6 +88,7 @@ fn kind(word: &str) -> Option<Kind> {
         "seal" => Some(Kind::Seal),
         "sign" => Some(Kind::Sign),
         "sign-hybrid" => Some(Kind::SignHybrid),
+        "sign-p256" => Some(Kind::SignP256),
         "derive" => Some(Kind::Derive),
         _ => None,
     }
@@ -184,7 +192,7 @@ fn decode_key(given: &[u8], more: bool, raw: bool, key: &mut [u8; 32]) -> Result
 const WAIT_MOST: u64 = 600 * abi::TICKS_PER_SECOND;
 
 fn usage() -> i64 {
-    eprintln!("usage: keyring state | unlock [shown] | lock | wait [NAME] | tpm seal|forget|unlock | list | make seal|sign|sign-hybrid|derive NAME | public NAME [raw] | sign NAME CONTEXT... < IN > OUT | forget NAME | import seal|sign|derive NAME FILE|-");
+    eprintln!("usage: keyring state | unlock [shown] | lock | wait [NAME] | tpm seal|forget|unlock | list | make seal|sign|sign-hybrid|sign-p256|derive NAME | public NAME [raw] | sign NAME CONTEXT... < IN > OUT | forget NAME | import seal|sign|sign-p256|derive NAME FILE|-");
     2
 }
 
