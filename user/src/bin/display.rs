@@ -1431,6 +1431,10 @@ struct Server {
     /// keys (K285), each driver's apart: let go of when that driver
     /// starts (`keys_up`).
     driver_keys: DriverKeys,
+    /// The touchscreen's monitor's part of the desktop at its last frame
+    /// (`touch_part`): what a gesture's report is mapped through the
+    /// zoom from.
+    touched: (i32, i32, u32, u32),
     /// Sticky keys and slow keys (K127, access-keys-1), in front of the
     /// keyboard: both off unless turned on (`display sticky on`,
     /// `display slowkeys on`, a window's Setting, five Shift presses, the
@@ -6993,6 +6997,7 @@ fn main() -> i64 {
         key_mode: false,
         keyboard: Keyboard::new(),
         driver_keys: DriverKeys::new(),
+        touched: (0, 0, 0, 0),
         access: Access::new(),
         mouse_keys: MouseKeys::new(),
         latches: [Latch::Off; input::access::LATCH_NAMES.len()],
@@ -7837,6 +7842,7 @@ impl Server {
         // monitor only (K232, small-display-1): the first output - a
         // laptop's own panel - when there are several.
         let part = self.touch_part();
+        self.touched = part;
         let mut fingers = [(0u8, 0i32, 0i32); TOUCH_MAX];
         for (finger, contact) in fingers.iter_mut().zip(touch.contacts()) {
             let (x, y) = gesture::on_monitor(contact.x, contact.y, part, ABSOLUTE_MAX);
@@ -7848,12 +7854,13 @@ impl Server {
     }
 
     /// The touchscreen's monitor's part of the desktop (K232,
-    /// small-display-1): output 0's - the GPU's first scanout, a laptop's
-    /// built-in panel - or, with output 0 turned off, the first monitor
-    /// left. The whole desktop with one monitor, as before.
+    /// small-display-1): the first monitor's - output 0, the GPU's first
+    /// scanout, a laptop's built-in panel, or with it turned off the
+    /// first left - the same monitor the zoom magnifies (`zoom_view`).
+    /// The whole desktop with one monitor, as before.
     fn touch_part(&self) -> (i32, i32, u32, u32) {
         let layout = &self.screen.layout;
-        match layout.output(0).or_else(|| layout.monitors().first()) {
+        match layout.monitors().first() {
             Some(m) if layout.monitors().len() > 1 => {
                 let (width, height) = m.desk_size();
                 (m.desk_x as i32, 0, width, height)
@@ -7942,7 +7949,14 @@ impl Server {
     fn gestured(&mut self, reports: &Reports, mouse: &mut Mouse, batch: &mut Batch) {
         let (width, height) = self.screen.desktop();
         for p in reports.all() {
-            mouse.place(p.x, p.y, p.buttons, width, height);
+            // While zoomed, what the magnified monitor shows under the
+            // finger (the review of small-display-1): the view round the
+            // pointer, as it is when the report comes.
+            let (x, y) = match self.zoom_view() {
+                Some(view) if self.zoom > 1 => gesture::through_zoom(p.x, p.y, self.touched, (view.desk.x, view.desk.y), self.zoom as i32),
+                _ => (p.x, p.y),
+            };
+            mouse.place(x, y, p.buttons, width, height);
             self.pointed(mouse, batch, p.wheel);
             // A pinch (K232, small-display-1): the desktop zoomed round
             // the pointer, between the fingers - `display zoom`'s 1 to 3.

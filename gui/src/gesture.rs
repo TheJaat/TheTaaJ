@@ -19,8 +19,11 @@
 //!   pinch - a step of zoom for each `pinch` pixels their distance
 //!   grows (in) or shrinks (out); the display zooms the desktop round
 //!   the pointer, between them (`display zoom`). A touch is a scroll or
-//!   a pinch, whichever its fingers do first, not both: two fingers
-//!   scrolling never drift apart into a zoom.
+//!   a pinch, whichever its fingers do more of by the time either has
+//!   gone a step, not both: two fingers scrolling never drift apart into
+//!   a zoom, and a pinch with a thumb held still is still a pinch. The
+//!   two fingers that began it are followed by number; a third changes
+//!   nothing.
 //! - **More fingers, or a second during a drag**: ignored; the drag goes
 //!   on with its own finger.
 //!
@@ -81,6 +84,19 @@ pub fn on_monitor(x: u16, y: u16, part: (i32, i32, u32, u32), range: i32) -> (i3
     (left.saturating_add(x), top.saturating_add(y))
 }
 
+/// Where a touch at (`x`, `y`) on the touched monitor's part lands
+/// while the display's zoom magnifies it (K232, small-display-1): the
+/// monitor then shows `view` - the desktop's piece from (`view.0`,
+/// `view.1`) - `zoom` times bigger, so what is under the finger is that
+/// piece's point, not the desktop's point at the finger. Zoom 1: as it
+/// is.
+pub fn through_zoom(x: i32, y: i32, part: (i32, i32, u32, u32), view: (i32, i32), zoom: i32) -> (i32, i32) {
+    if zoom <= 1 {
+        return (x, y);
+    }
+    (view.0.saturating_add(x.saturating_sub(part.0) / zoom), view.1.saturating_add(y.saturating_sub(part.1) / zoom))
+}
+
 /// The left and right buttons' bits, as in a pointer report.
 pub const LEFT: u8 = 1;
 pub const RIGHT: u8 = 2;
@@ -109,10 +125,12 @@ enum State {
     Pending { id: u8, start: (i32, i32), since_ms: u64 },
     /// The left button down, following finger `id`.
     Dragging { id: u8, at: (i32, i32) },
-    /// Two fingers: `y` is where their middle was at the last click,
+    /// Two fingers, `ids` the driver's numbers of the two that began it
+    /// (a third finger, or the frame listing them in another order,
+    /// changes nothing): `y` is where their middle was at the last click,
     /// `spread` their distance at the last step of zoom; `kind` which of
     /// the two this touch is, once its fingers have said.
-    Scrolling { y: i32, spread: i32, kind: Two },
+    Scrolling { ids: (u8, u8), y: i32, spread: i32, kind: Two },
     /// Done with this touch: nothing until every finger is up.
     Spent,
 }
@@ -196,7 +214,7 @@ impl Gestures {
             State::Idle | State::Pending { .. } if fingers.len() >= 2 => {
                 let (x, y) = middle(fingers);
                 out(point(x, y, 0));
-                self.state = State::Scrolling { y, spread: spread(fingers[0], fingers[1]), kind: Two::Undecided };
+                self.state = State::Scrolling { ids: (fingers[0].0, fingers[1].0), y, spread: spread(fingers[0], fingers[1]), kind: Two::Undecided };
             }
             State::Idle => {
                 let (id, x, y) = fingers[0];
@@ -235,32 +253,48 @@ impl Gestures {
                     self.state = State::Spent;
                 }
             },
-            State::Scrolling { y: last, spread: was, kind } => {
-                if fingers.len() < 2 {
+            State::Scrolling { ids, y: last, spread: was, kind } => {
+                // The two fingers that began it, by number: one of them
+                // lifted ends it, whatever else is down.
+                let find = |id: u8| fingers.iter().copied().find(|f| f.0 == id);
+                let (Some(a), Some(b)) = (find(ids.0), find(ids.1)) else {
                     self.state = State::Spent;
                     return;
-                }
-                let (x, y) = middle(fingers);
-                let clicks = (y - last) / self.thresholds.scroll.max(1);
-                let now = spread(fingers[0], fingers[1]);
-                let steps = (now - was) / self.thresholds.pinch.max(1);
-                // Whichever the fingers did first decides the touch; the
-                // same frame doing both is a scroll (the old behaviour).
+                };
+                let pair = [a, b];
+                let (x, y) = middle(&pair);
+                let now = spread(a, b);
+                let (moved, spread_by) = (y - last, now - was);
+                // Undecided until either has gone a step; then whichever
+                // moved more, in pixels, is the touch. A pinch with one
+                // finger still (a thumb) and the other going up or down
+                // moves the middle half as far as the distance, so the
+                // distance wins - weighed by the steps (40 against 80)
+                // the two would tie, and a scroll used to win the tie.
+                // Two fingers scrolling keep their distance: a scroll.
                 let kind = match kind {
-                    Two::Undecided if clicks != 0 => Two::Scroll,
-                    Two::Undecided if steps != 0 => Two::Pinch,
+                    Two::Undecided if moved.abs() >= self.thresholds.scroll || spread_by.abs() >= self.thresholds.pinch => {
+                        if spread_by.abs() > moved.abs() {
+                            Two::Pinch
+                        } else {
+                            Two::Scroll
+                        }
+                    }
                     kind => kind,
                 };
+                let clicks = moved / self.thresholds.scroll.max(1);
+                let steps = spread_by / self.thresholds.pinch.max(1);
+                let state = |y, spread| State::Scrolling { ids, y, spread, kind };
                 match kind {
                     Two::Scroll if clicks != 0 => {
                         out(Pointing { x, y, buttons: 0, wheel: clicks.clamp(-127, 127) as i8, zoom: 0 });
-                        self.state = State::Scrolling { y: last + clicks * self.thresholds.scroll, spread: was, kind };
+                        self.state = state(last + clicks * self.thresholds.scroll, was);
                     }
                     Two::Pinch if steps != 0 => {
                         out(Pointing { x, y, buttons: 0, wheel: 0, zoom: steps.clamp(-127, 127) as i8 });
-                        self.state = State::Scrolling { y: last, spread: was + steps * self.thresholds.pinch, kind };
+                        self.state = state(last, was + steps * self.thresholds.pinch);
                     }
-                    _ => self.state = State::Scrolling { y: last, spread: was, kind },
+                    _ => self.state = state(last, was),
                 }
             }
             State::Spent => {}

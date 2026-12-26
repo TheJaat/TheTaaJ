@@ -2,7 +2,7 @@
 //! sequences: each frame as a driver sends it, and the pointer reports
 //! that must come of it.
 
-use gui::gesture::{on_desktop, on_monitor, Finger, Gestures, Pointing, Thresholds, LEFT, RIGHT, THRESHOLDS};
+use gui::gesture::{on_desktop, on_monitor, through_zoom, Finger, Gestures, Pointing, Thresholds, LEFT, RIGHT, THRESHOLDS};
 use gui::screen;
 
 /// A recording: frames at their times (ms), and the clock looked at
@@ -217,5 +217,63 @@ fn a_touchscreen_touches_its_own_monitor() {
     // The first monitor at the desktop's left: as on_desktop of its size.
     for (x, y) in [(0u16, 0u16), (0x1234, 0x4321), (0x7FFF, 0)] {
         assert_eq!(on_monitor(x, y, (0, 0, 1920, 1080), RANGE), on_desktop(x, y, (1920, 1080), RANGE));
+    }
+}
+
+/// A pinch with a thumb held still (the review of small-display-1): the
+/// other finger going down moves the middle half as far as the distance
+/// grows - a pinch, not a scroll, though both pass a step in one frame.
+#[test]
+fn a_pinch_with_a_thumb_held_still_zooms_and_does_not_scroll() {
+    let p = THRESHOLDS.pinch;
+    let out = play(&[
+        Frame(0, &[(0, 300, 200), (1, 300, 260)]),
+        // The thumb (0) still, the finger 80 down: the distance 60 -> 140,
+        // the middle 40 down - a scroll's step and a pinch's at once.
+        Frame(20, &[(0, 300, 200), (1, 300, 260 + p)]),
+        // And back up: out again, still no wheel.
+        Frame(40, &[(0, 300, 200), (1, 300, 260)]),
+        Frame(60, &[]),
+    ]);
+    assert_eq!(out, [at(300, 230, 0), zoom(300, 230 + p / 2, 1), zoom(300, 230, -1)]);
+}
+
+/// The two fingers that began a touch are followed by number: a third
+/// finger, listed first, and the two listed the other way round change
+/// neither the distance nor the middle; one of the two lifted ends it.
+#[test]
+fn a_third_finger_or_the_fingers_reordered_change_nothing() {
+    let s = THRESHOLDS.scroll;
+    let out = play(&[
+        Frame(0, &[(0, 100, 300), (1, 200, 300)]),
+        // A third finger far away, first in the frame; the two swapped.
+        Frame(20, &[(7, 900, 50), (1, 200, 300), (0, 100, 300)]),
+        // The two scroll a step, the third still there.
+        Frame(40, &[(7, 900, 50), (1, 200, 300 + s), (0, 100, 300 + s)]),
+        // Finger 0 lifts: the touch is over, whatever 1 and 7 do.
+        Frame(60, &[(7, 100, 900), (1, 200, 300 + 4 * s)]),
+        Frame(80, &[(7, 100, 900), (1, 200, 300 + 8 * s)]),
+        Frame(100, &[]),
+    ]);
+    assert_eq!(out, [at(150, 300, 0), Pointing { x: 150, y: 300 + s, buttons: 0, wheel: 1, zoom: 0 }]);
+}
+
+/// Taps while zoomed (the review of small-display-1): a touch lands on
+/// what the magnified monitor shows under the finger.
+#[test]
+fn a_touch_while_zoomed_lands_on_what_is_shown_under_it() {
+    // A 1920x1080 monitor at the desktop's left, zoomed 2x, showing the
+    // desktop's 960x540 piece from (400, 300).
+    let part = (0, 0, 1920, 1080);
+    assert_eq!(through_zoom(0, 0, part, (400, 300), 2), (400, 300));
+    assert_eq!(through_zoom(1918, 1078, part, (400, 300), 2), (400 + 959, 300 + 539));
+    assert_eq!(through_zoom(960, 540, part, (400, 300), 2), (880, 570));
+    // Zoom 3; the monitor from x 1920 of the desktop.
+    assert_eq!(through_zoom(1920 + 300, 90, (1920, 0, 1280, 1024), (2000, 0), 3), (2100, 30));
+    // A part not at the desktop's top: its top taken off too.
+    assert_eq!(through_zoom(100, 400, (0, 100, 800, 600), (10, 20), 2), (60, 170));
+    // Zoom 1 (and anything below): unchanged.
+    for zoom in [1, 0, -2] {
+        assert_eq!(through_zoom(1234, 567, part, (400, 300), zoom), (1234, 567));
     }
 }
