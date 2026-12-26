@@ -623,11 +623,11 @@ fn resume(given: &Given, secret: &Secret) -> i64 {
     // since - so the image is dropped, as Linux drops an image it does
     // not resume, not put back.
     if refused == Ok(abi::hibernate::REFUSED_FOR_IOMMU) {
-        let removed = files.remove(USED).is_ok();
-        println!(
-            "hibernate: not restored - an IOMMU translates or remaps interrupts here, and the kernel cannot put it back after a restore yet; the image is invalidated: /{USED} {}",
-            if removed { "removed" } else { "could not be removed" }
-        );
+        let removed = match files.remove(USED) {
+            Ok(_) => alloc::string::String::from("removed"),
+            Err(error) => alloc::format!("could not be removed ({error:?})"),
+        };
+        println!("hibernate: not restored - an IOMMU translates or remaps interrupts here, and the kernel cannot put it back after a restore yet; the image is invalidated: /{USED} {removed}");
         return 1;
     }
     let _ = files.rename(USED, FILE);
