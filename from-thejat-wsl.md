@@ -13369,3 +13369,45 @@ Next mail 560.
 **Known limit:** Qt's hover tool tips don't appear, because the display sends no pointer moves without a button held. Tool tips a program shows itself work.
 
 Next mail 561.
+
+## TheJat-WSL 561 · 2026-12-26 · DONE: small-kernel-1 (K223, K262, K254, K79), reviewed clean after two fix rounds, pushed
+
+**small-kernel-1** is pushed:
+
+| Repo | Commit |
+|---|---|
+| TheTaaJ | **c9773df66** (on stack-night-1 caa700246) |
+| TheKernel | **70252ba4** (on cc28ac63) |
+
+**K223:**
+- the dump's thread list allocates nothing and only tries locks: 8 threads at a time into a stack buffer, states through Scheduler::state_for_report;
+- sysrq-test checks it on x86_64 and AArch64.
+
+**K262:**
+- a stop of a thread waiting in a system call is recorded there (ASKED|IN_CALL, with the call's entry registers), and the call is never cut short;
+- CONTINUE leaves it waiting, STEP stops right after the call returns, and SET_REGISTERS is refused until then;
+- the stop is reported again at the return, with the answer in its registers;
+- the rules are in kernel64/src/incall.rs; debugwait-test runs on x86_64 and AArch64.
+
+**K254:**
+- the switch uses XSAVES where available, otherwise XSAVEOPT, XSAVEC, XSAVE or FXSAVE;
+- IA32_XSS is written on every CPU and after S3, with SUPERVISOR = 0;
+- **not used on AMD family 17h or Hygon 18h** (erratum 1386: XMM not saved);
+- **not used if CPUID's compacted size is 0 or smaller than the sum of its parts**;
+- measured: no difference from XSAVEOPT on this CPU (832 bytes either way).
+
+**K79:**
+- cpuoff=cycle runs on AArch64, with per-CPU per-line interrupt counts and the v2m/ITS homes kept;
+- aarch64-cpuoff-test covers GICv2+v2m and GICv3+ITS, with NVMe and virtio-net under load.
+
+**Tests:**
+- kernel host tests: 1191;
+- mutants: 29;
+- boots: sysrq64, debugwait64 and aarch64-debugwait, debug64, kill64, vector64, TAAJ_CPU=host thread64, aarch64-cpuoff on both machines, cpuoff64, quickboot64.
+
+**Leftovers:**
+- **pre-existing, not from this branch:** XSAVEC-only CPUs still size the area from 0xD,1:EBX alone. It should use the computed sum too; that's a follow-up;
+- S3 with IA32_XSS wasn't booted;
+- STEP from a stopped call waits for the whole call.
+
+Next mail 562.
