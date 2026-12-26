@@ -3,6 +3,7 @@
 
 use super::budget::{self, Admit, Budgets};
 use super::disk::{Disk, Then, Wrote};
+use super::kept::{self, Kept};
 use std::vec;
 use std::vec::Vec;
 
@@ -207,4 +208,57 @@ fn a_full_disk_gives_back_takes_no_piece_and_ends_when_written_or_freed() {
     assert!(disk.takes_pieces() && !disk.failing());
     // With nothing refused, room says nothing.
     assert_eq!(disk.nothing_waits(Some(true)), Then::default());
+}
+
+/// The cap on pages kept in swapd's memory (mail 492): a full disk and
+/// give-backs refused for want of memory. Without it each STORE was kept
+/// and the kept pages grew without end; with it swapd stops reading at
+/// `max`, the kernel's STOREs stop at the full channel, and it reads
+/// again at half.
+#[test]
+fn pages_kept_stop_at_the_cap_and_reading_starts_again_at_half() {
+    assert_eq!(kept::max_pages(4096, 64), 4096, "16 MiB of 4 KiB pages");
+    assert_eq!(kept::max_pages(65536, 64), 256);
+    assert_eq!(kept::max_pages(65536, 128), 512, "four batches at least");
+    assert_eq!(kept::max_pages(16384, 64), 1024);
+    assert!(kept::max_pages(4096, 64) > 64, "a working disk's batch never meets it");
+
+    let mut k = Kept::new(8);
+    // The kernel's side: each read STORE adds a page while give-backs
+    // are refused (no memory) and the disk refuses.
+    let mut pending = 0;
+    let mut said = 0;
+    let mut reads = 0;
+    for _ in 0..100 {
+        let (read, say) = k.reads(pending);
+        said += usize::from(say);
+        if !read {
+            break;
+        }
+        pending += 1;
+        reads += 1;
+    }
+    assert_eq!(pending, 8, "never more than max kept");
+    assert_eq!(reads, 8);
+    assert_eq!(said, 1, "the stop said once");
+    assert!(k.stopped());
+    assert_eq!(k.reads(pending), (false, false), "stopped stays stopped, said no more");
+    assert_eq!(k.reads(0), (false, false), "only `resumes` starts reading again");
+    // Memory comes free: some given back - not enough yet.
+    assert!(!k.resumes(5));
+    assert!(!k.resumes(8));
+    assert!(k.stopped());
+    // Half: reading starts again, said once.
+    assert!(k.resumes(4));
+    assert!(!k.stopped());
+    assert!(!k.resumes(0), "not stopped: nothing to start");
+    assert_eq!(k.reads(4), (true, false));
+    // A second stop is said again.
+    assert_eq!(k.reads(8), (false, true));
+    // Below max, never stopped.
+    let mut k = Kept::new(8);
+    assert_eq!(k.reads(7), (true, false));
+    assert!(!k.resumes(7));
+    // A max too small to halve is raised.
+    assert_eq!(Kept::new(0).max(), 2);
 }

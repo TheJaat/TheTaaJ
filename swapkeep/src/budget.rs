@@ -17,6 +17,14 @@
 //!
 //! An owner lasts while it has pieces: with none, nothing of it can be
 //! asked about, and its budget is all unspent anyway.
+//!
+//! "Program" here is a process - an account (TheJat-WSL's review, mail
+//! 492): an exec keeps its account, but each process started gets one of
+//! its own, so a program that starts children gives each a budget of its
+//! own. Left open: closing it needs a group the launcher chooses and its
+//! children share, which the kernel does not have (not the parent's
+//! account as an ancestor: every program descends from init and the
+//! shell, and would share one budget).
 
 use alloc::vec::Vec;
 
