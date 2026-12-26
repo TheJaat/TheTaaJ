@@ -834,3 +834,12 @@ On fs-cache-2's first tip: the hibernate path checked in a simulation
 (kernel hibernate.rs, ipc.rs). The kernel merged cleanly onto the
 stack's ipc.rs; only the pointer to resolve. Kernel lib tests: 1316
 passed (3 ignored).
+
+### 28. office-docread-1 (b30d39bd0)
+
+On office-wg-1: docread (documents read in the office programs; expat
+and zlib), a TEST64_DOCREAD part run only where built (auto; not built
+here, so test64 skips it, said). Conflicts: TEST64_SHARED - the stack's
+line with theirs' `$(if $(TEST64_DOCREAD_X86),docread64)` at the end;
+docs/items/era-19.md - theirs' rows with the stack's edits (row merge).
+- user64, cprogs64 and kernel64 built, no warnings; lanes-, journal- and ready-check pass (208 unnumbered entries).
