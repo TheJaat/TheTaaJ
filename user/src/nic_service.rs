@@ -129,10 +129,9 @@ pub trait Card {
         true
     }
     /// The card quieted and put in a low-power state (D3hot), the
-    /// service still running: what was done, or why it could not be
-    /// (then it is not asked again, and the card stays as it was).
-    fn idle_sleep(&mut self) -> Result<alloc::string::String, alloc::string::String> {
-        Err(alloc::string::String::from("it does not sleep while running"))
+    /// service still running: what was done (`IdleSleep`).
+    fn idle_sleep(&mut self) -> IdleSleep {
+        IdleSleep::Refused(alloc::string::String::from("it does not sleep while running"))
     }
     /// The card back in D0 and set up again for a use - its interrupts
     /// as before, the groups `groups` taken (K36) - and its link waited
@@ -142,6 +141,18 @@ pub trait Card {
         let _ = groups;
         Err(alloc::string::String::from("it does not sleep while running"))
     }
+}
+
+/// What `Card::idle_sleep` did (K83, big-pm-1).
+pub enum IdleSleep {
+    /// Asleep: what was done, for the log.
+    Asleep(alloc::string::String),
+    /// It cannot sleep, and is as it was (set up again): why. It is not
+    /// asked again.
+    Refused(alloc::string::String),
+    /// It could not sleep and would not start again: why. The service
+    /// ends (DEVICE_BROKEN), as for a card that will not wake.
+    Broken(alloc::string::String),
 }
 
 /// K83 (big-pm-1): the card back from its runtime sleep, for `why` - or
@@ -612,20 +623,29 @@ pub fn serve_lines(card: &mut impl Card, name: &str, requests: Handle, lines: &[
                     seen = count;
                     idle.used(now);
                 }
-                if idle.due(now, !card.idle_now()) {
+                let busy = !card.idle_now();
+                if idle.due(now, busy) {
                     link = card.link_up();
                     match card.idle_sleep() {
-                        Ok(what) => {
+                        IdleSleep::Asleep(what) => {
                             idle.slept();
                             println!("[{name}] idle for {} s: {what} (sleep {})", card.idle_after() / abi::TICKS_PER_SECOND, idle.sleeps);
                         }
-                        Err(why) => {
+                        IdleSleep::Refused(why) => {
                             // Set up again by the driver: its groups too.
                             card.set_groups(&service.groups);
                             idle.give_up();
                             println!("[{name}] idle, but the card cannot sleep: {why} - not asked again");
                         }
+                        IdleSleep::Broken(why) => {
+                            println!("[{name}] the card could not sleep and will not start again: {why}; ending, to be started afresh");
+                            return crate::device::DEVICE_BROKEN;
+                        }
                     }
+                } else if busy {
+                    // Its time up with frames still held (a link down):
+                    // looked at again a while later, not every tick.
+                    idle.held(now, abi::TICKS_PER_SECOND);
                 }
             }
         }

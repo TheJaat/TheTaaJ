@@ -53,6 +53,9 @@ pub struct Idle {
     /// Ticks without use before it sleeps; 0: never.
     after: u64,
     last: u64,
+    /// Not before this, though its time is up: frames were still held
+    /// when it was (`held`).
+    retry: u64,
     asleep: bool,
     pub sleeps: u64,
     pub wakes: u64,
@@ -61,7 +64,7 @@ pub struct Idle {
 impl Idle {
     /// Sleeps after `after` ticks unused (0: never), counted from `now`.
     pub const fn new(after: u64, now: u64) -> Idle {
-        Idle { after, last: now, asleep: false, sleeps: 0, wakes: 0 }
+        Idle { after, last: now, retry: 0, asleep: false, sleeps: 0, wakes: 0 }
     }
 
     pub fn enabled(&self) -> bool {
@@ -83,13 +86,24 @@ impl Idle {
     /// (`busy` false: frames the card still holds), and unused for its
     /// whole idle time.
     pub fn due(&self, now: u64, busy: bool) -> bool {
-        self.enabled() && !self.asleep && !busy && now.saturating_sub(self.last) >= self.after
+        self.enabled() && !self.asleep && !busy && now.saturating_sub(self.last) >= self.after && now >= self.retry
+    }
+
+    /// Its time is up but frames are still held (a link down keeps a
+    /// card's transmit ring full, and nothing completes): looked at again
+    /// after its idle time, and `at_least` ticks (a second) whatever that
+    /// is - not on every tick (big-pm-1's review). Only once the time is
+    /// up; before that it changes nothing.
+    pub fn held(&mut self, now: u64, at_least: u64) {
+        if self.enabled() && !self.asleep && now >= self.deadline().unwrap_or(u64::MAX) {
+            self.retry = now.saturating_add(self.after.max(at_least));
+        }
     }
 
     /// When `due` may next say yes, for the driver's wait; None while
     /// asleep or off (then nothing is waited for on its account).
     pub fn deadline(&self) -> Option<u64> {
-        (self.enabled() && !self.asleep).then(|| self.last.saturating_add(self.after))
+        (self.enabled() && !self.asleep).then(|| self.last.saturating_add(self.after).max(self.retry))
     }
 
     /// It went to sleep.
@@ -199,6 +213,41 @@ mod tests {
         idle.woke(2050);
         assert!(!idle.asleep() && idle.wakes == 1);
         assert_eq!(idle.deadline(), Some(2350), "its time again from the wake");
+    }
+
+    #[test]
+    fn frames_held_past_the_idle_time_back_it_off_never_every_tick() {
+        // A card whose link is down holds its frames: `due` says no, and
+        // the deadline is put off - its idle time, a second at least.
+        let mut idle = Idle::new(300, 0);
+        idle.held(299, 100);
+        assert_eq!(idle.deadline(), Some(300), "before its time: nothing changes");
+        assert!(!idle.due(300, true));
+        idle.held(300, 100);
+        assert_eq!(idle.deadline(), Some(600), "put off by its idle time");
+        assert!(!idle.due(599, false), "not before the retry, even with nothing held");
+        assert!(idle.due(600, false));
+        // A short idle time: a second at least.
+        let mut idle = Idle::new(10, 0);
+        idle.held(50, 100);
+        assert_eq!(idle.deadline(), Some(150));
+        assert!(!idle.due(149, false) && idle.due(150, false));
+        // Still held at the retry: put off again, from then.
+        idle.held(150, 100);
+        assert_eq!(idle.deadline(), Some(250));
+        // A use meanwhile: its own time counts if later.
+        idle.used(400);
+        assert_eq!(idle.deadline(), Some(410));
+        // Asleep or off: nothing.
+        let mut idle = Idle::new(0, 0);
+        idle.held(1000, 100);
+        assert_eq!(idle.deadline(), None);
+        let mut idle = Idle::new(10, 0);
+        idle.slept();
+        idle.held(1000, 100);
+        assert_eq!(idle.deadline(), None);
+        idle.woke(1000);
+        assert_eq!(idle.deadline(), Some(1010), "the old retry does not hold a woken card back");
     }
 
     #[test]

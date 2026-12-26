@@ -95,7 +95,13 @@ QEMU's 82574L has a floor of its own: it never lets an [E]ITR interval below 500
 
 ## Bugs
 
-None found in what was there. One trap noted for whoever comes next: QEMU keeps an 82574L's MSI-X table across D3hot though its PMCSR does not say No_Soft_Reset, so a missing MSI-X restore cannot be seen in QEMU; the kernel rewrites the entries anyway (`restore_msix_of`), as a real card needs.
+Three found by the independent review of this branch, fixed in their own commits:
+
+- **A card whose frames never go out woke its driver every tick** (nic_service): with the idle time up and a transmit descriptor never completing (a link down holds the frames), `due` stayed false and the wait's deadline stayed in the past, so the service looked at the card on every tick. Now `Idle::held` puts the deadline off by the idle time, a second at least, each time it finds frames still held; `due` waits for it too. Host test `frames_held_past_the_idle_time_back_it_off_never_every_tick`; mutants: 5, 4 killed (the second-at-least floor, the only-once-the-time-is-up guard, the deadline's retry, `due`'s retry), 1 equivalent (`held`'s asleep guard - `deadline` is None while asleep anyway).
+- **A card that refused D3hot and then would not start again was kept** (e1000 `idle_sleep`): quiet and not set up, of no use. `Card::idle_sleep` now answers `IdleSleep::Asleep`, `Refused` (set up again, not asked again) or `Broken` - the service then ends with DEVICE_BROKEN and init starts the driver afresh, as when a wake fails. (Not reachable in QEMU: the 82574L takes D3hot, and a card without power management is never asked.)
+- **A function's MSI message was put back stale out of D3hot** (TheKernel, devices.rs `power`): `restore_config` writes back the configuration saved going to sleep, so a CPU taken offline meanwhile (`retarget_messages` moved the message in the configuration, which answers in D3hot) had its old destination restored. Now `restore_msi_of` writes the function's MSI message again from MSI_WRITTEN, as `restore_msix_of` does the MSI-X entries, under PLACING. Booted with cpuoff64-test (the retargeting) and idle64-test; QEMU's 82574L uses MSI-X, so the MSI path is not reached by a boot here.
+
+One trap noted for whoever comes next: QEMU keeps an 82574L's MSI-X table across D3hot though its PMCSR does not say No_Soft_Reset, so a missing MSI-X restore cannot be seen in QEMU; the kernel rewrites the entries anyway (`restore_msix_of`), as a real card needs.
 
 ## Testing note
 
@@ -103,5 +109,6 @@ None found in what was there. One trap noted for whoever comes next: QEMU keeps 
 - `make e1000-64-82574l-test`, `make e1000-64-82540em-test` (the driver reads init's `options` first; `service restart e1000` still to D3hot and back).
 - `make idle64-test IDLE_ITR=off` (K246's comparison), `make e1000-64-tcp-test` (TCP under the throttling).
 - `make nvme64-test`, `make ahci64-test`, `make usb64-test` (the disks' and USB's drivers, whose idle states are the table's other rows, unchanged), `make quickboot64-test`: **all passed** on the final tree.
+- After the review's fixes: `make idle64-test`, `make e1000-64-82574l-test`, `make cpuoff64-test`, `make quickboot64-test`.
 - Host: `cd devices && cargo test runtime_pm`; `cd e1000 && cargo test`.
 - Reviewed: the whole diff read again before each commit - the card's registers never read or written while it is in D3hot (INFO, GROUPS, a shared pin's interrupt, a stop), the wake before every send path (pieces and rings), the wait's deadline never in the past (a tick on at least), the wake's errors ending the service (init restarts it) and a failed sleep setting the card up again with its groups; the kernel's rewrite under PLACING, as the MSI-X retargeting takes it, after the configuration (memory decoding on). K246: the throttling given again after every reset (start, wake, a failed sleep), never on a polled card, the option's errors said and ignored. Found and fixed: a failed `idle_sleep` left the groups unset (now given again by the service); the journal's first claim that QEMU resets the MSI-X table (B1 showed it does not).

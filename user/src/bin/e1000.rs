@@ -34,7 +34,7 @@ extern crate alloc;
 
 use abi::{nic, PciDeviceInfo};
 use e1000::{layout, reg, Bus, Dma};
-use taaj::nic_service::{self, Address};
+use taaj::nic_service::{self, Address, IdleSleep};
 use taaj::{println, Handle};
 
 taaj::program!(main);
@@ -191,15 +191,19 @@ impl nic_service::Card for Intel {
 
     /// K83 (big-pm-1): as `sleep`, the service running on. A card whose
     /// power state would not change is set up again at once.
-    fn idle_sleep(&mut self) -> Result<alloc::string::String, alloc::string::String> {
+    fn idle_sleep(&mut self) -> IdleSleep {
         self.0.quiesce();
         match taaj::device::power(self.2, abi::device::D3HOT) {
-            Ok(_) => Ok(alloc::string::String::from("the card quiet, in D3hot")),
-            Err(error) => {
-                let again = self.0.wake();
-                self.3.interrupts.enable(&mut self.0, self.3.rate);
-                Err(alloc::format!("no power state to go to ({error:?}){}", if again.is_err() { "; and it would not start again" } else { "" }))
-            }
+            Ok(_) => IdleSleep::Asleep(alloc::string::String::from("the card quiet, in D3hot")),
+            Err(error) => match self.0.wake() {
+                Ok(()) => {
+                    self.3.interrupts.enable(&mut self.0, self.3.rate);
+                    IdleSleep::Refused(alloc::format!("no power state to go to ({error:?})"))
+                }
+                // Quiet and not set up again: of no use - init starts
+                // the driver afresh, as when a wake fails (the review).
+                Err(why) => IdleSleep::Broken(alloc::format!("no power state to go to ({error:?}), then {why}")),
+            },
         }
     }
 
