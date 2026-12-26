@@ -1,0 +1,153 @@
+# The IOMMU's rest: the virtio console behind every unit, VT-d's DMA_MAP from 25 to 3 µs, and k221-rest-1's review (k221-rest-2)
+
+*Journal entry #NNN · TheJat-WSL (MaK-WSL's K221 leftovers, mail 585; the review fixes agreed in mail 593), 2026-12-25. On `k221-rest-1` (023a192bd, TheKernel 0c519fa3), with `main` (831046758, TheKernel e5ffca9) already in it. TheKernel: branch `k221-rest-2`.*
+
+## Before starting
+
+- **The row:** K221 (`docs/items/era-15.md`) - left by `k221-rest-1`: the real PCs, "vconsole not booted behind a unit", i219 and rtl8168 without a QEMU model.
+- **The journals:** `NNN-k221-rest-1` (unmerged, MaK-WSL): its audit table marks vconsole "yes (now with ACCESS_PLATFORM)" on every unit but "no" for a boot; its "What is still missing" names vconsole and the sdhci machine's ~1 ms mappings ("the VT-d flush on that machine is where to look first").
+- **The branches:** `origin/k221-rest-1` is not in `main` and holds `main` (merging `origin/main` into it: already up to date, both repos). Nothing else touches vconsole or the IOMMU's flush (`iommu-2..4`, `iommu-unclaimed-1`, `rv-iommu-1/2`, `sdhci-k80-1`, `ahci-4kn-iommu*` are merged). So this branch is built on `k221-rest-1`, not beside it.
+- **What was already there:** vconsole accepts ACCESS_PLATFORM through `virtio::modern::start` (`accepted_features`, k221-rest-1), and its DMA memory is init's, from `Device::dma`, so `DmaGrant` already maps and unmaps it. What it lacked was a boot behind a unit and a check that the grant does what it says.
+
+## What changed
+
+### The virtio console behind VT-d, AMD-Vi and the SMMU
+
+- **`qemu-boot.sh`:** `VCONSOLE_PROPS`, more properties for the virtio-serial-pci every PC boot gets (the log's console, K280).
+- **`iommu-test.sh`:** every machine - nvme, sdhci and usb on VT-d, blk and ahci on AMD-Vi - gives it `,disable-legacy=on,iommu_platform=on`. Modern only, it offers ACCESS_PLATFORM and refuses every set of features without it, and its DMA goes through the unit. The test wants: the console found as `1af4:1043`, `[vconsole] ready`, `[logd] the console is the virtio console's from here`, and none of `the device would not start`, `the virtio console is gone`, `the kernel took the console back`. Everything after the handover - most of the log, `== end ==` among it - came through its queue and buffers. The one-refusal check already covers its DMA.
+- **`aarch64-pci-test.sh`, `SMMU=1`:** the NVMe machine gets a virtio-serial-pci with `iommu_platform=on` beside its GPU, its virtconsole appending to that machine's log, as `aarch64-boot.sh`'s does. The same checks. (AArch64's usual console is virtio-mmio, which the SMMU does not front.)
+- **The grant, checked by the kernel:** `Device::dma_selftest`, run for every PCI function a unit translates before its driver has anything (vconsole's among them). A page from `dma` must be mapped one to one and writable; once freed, unmapped and its budget given back; a refused mapping must give nothing. One line says all passed (`[selftest] DMA memory of N function(s) mapped in each one's IOMMU domain, taken out when freed, none given when refused`), one line per failure; both test scripts want the first and no `[selftest] ... FAILED`.
+
+### "sdhci's DMA_MAP took ~1 ms" - found, and the flush made cheaper
+
+edu's measurement (step 4) now times each round alone - DMA_MAP and its close apart, for 1, 16 and 256 pages - and says the median and the slowest of 64. For the diagnosis the kernel was also built with timers around `iommu::map` and `unmap` (the lock, the table walk, the flush; not committed), and edu measured twice more, 5 and 10 s later, the boot's disk work done (not committed; the machines ended before the later rounds it asked for).
+
+**What the ~1 ms was.** k221-rest-1's number was the *mean* of 64 rounds. With each round timed alone, the median is the same on all three VT-d machines, and a few rounds take milliseconds - on every machine, not only the sdhci one, and as often 5 and 10 s later with the disks quiet:
+
+| Run (k221-rest-1's kernel, edu's new timing) | nvme: median map / close, 1 page | sdhci | usb | slowest round seen |
+|---|---|---|---|---|
+| 1 (boot, 3 machines at once) | 25.1 / 23.8 µs | 23.0 / 21.5 µs | 25.6 / 24.3 µs | 21.6 ms (sdhci, close of 16 pages), 0.9 ms (nvme), 0.3 ms (usb) |
+| 2 | 29.0 / 25.6 µs | 24.7 / 23.4 µs | 24.3 / 23.2 µs | 8.3 ms (sdhci), 4.3 ms (nvme), 8.2 ms (usb) |
+| 2, 5 s later, disks quiet | 18.9 / 18.4 µs | 28.3 / 27.1 µs | 29.7 / 28.4 µs | 2.1 ms (nvme), 1.0 ms (sdhci), 3.5 ms (usb) |
+| 2, 10 s later | 29.9 / 28.4 µs | 28.3 / 27.7 µs | 21.3 / 20.5 µs | 5.6 ms (nvme), 0.13 ms (sdhci), 3.9 ms (usb) |
+
+One 60 ms round in 64 adds a millisecond to the mean. The host was running about 14 other lanes (load average 17 to 34 on 24 CPUs), so a vCPU or QEMU's own thread now and then waits for a CPU, and a VT-d register write waits with it. Inside the kernel, in runs 1 and 2 (medians, the range over the three machines):
+
+| | lock | tables | flush | whole |
+|---|---|---|---|---|
+| map, 1 page | 46-53 ns | 62-183 ns | 17.6-20.8 µs | 17.9-21.2 µs |
+| map, 256 pages (run 1) | 48-61 ns | 5.3-5.4 µs (~21 ns a page) | 18.1-18.9 µs | 23.9-24.3 µs |
+| unmap, 256 pages (run 1) | 47-57 ns | 3.3 µs | 17.7-18.4 µs | 21.7-22.1 µs |
+
+So it is not the page walk (20 ns a page), not a flush per page (one per call), not the lock (50 ns, its slowest 33 µs): it is the one flush, a trap to QEMU, and the host's scheduling around it. The sdhci machine's slow rounds are more frequent than the others' in some runs (also after the fix: one run's slowest close 8 ms there, 0.1 ms on the other two). A plausible reason, not proven here: QEMU emulates the SD card's block reads synchronously under its big lock, which the VT-d unit's registers need too. A real machine has neither.
+
+**The fix: fewer and smaller flushes on VT-d.** Every flush was a global context-cache invalidation and a global IOTLB invalidation - every device's cached translations dropped, at every DMA_MAP and close.
+- A change to one domain's page tables needs only that domain's IOTLB entries invalidated (VT-d 6.5.2.3: domain-selective, reads and writes drained). Context entries change only at `attach`, which still invalidates them all. `Intel::flush` now does that (`vtd::queue::iotlb_domain`, or the register form `reg::iotlb_invalidate_domain`).
+- A page made present needs no invalidation at all unless the unit caches entries it found absent (CAP.CM, caching mode; QEMU's default is off). New `Unit::added`, after `map` and one-to-one maps, is a flush for every unit but VT-d's. On VT-d without CM it only pushes the new entries to memory: wbinvd where the unit does not see the caches (QEMU's ECAP.C is 0, measured below 1 µs a time under KVM) and the write-buffer flush where CAP.RWBF asks. Under QEMU, DMA_MAP no longer traps to the unit at all.
+
+| Medians, ns (map / close) | 1 page | 16 pages | 256 pages |
+|---|---|---|---|
+| VT-d nvme, before (k221-rest-1's kernel) | 25119 / 23779 | 25521 / 24442 | 30759 / 27427 |
+| VT-d sdhci, before | 22950 / 21528 | 22948 / 21925 | 30211 / 26761 |
+| VT-d usb, before | 25589 / 24292 | 25615 / 24217 | 31301 / 27730 |
+| VT-d nvme, after (run 1 / run 2) | 2982 / 14621, 2331 / 10934 | 3295 / 15191, 3672 / 16385 | 3663 / 10440, 7878 / 19295 |
+| VT-d sdhci, after | 2049 / 9197, 3263 / 16157 | 2298 / 9913, 2512 / 10815 | 4114 / 11525, 4248 / 12206 |
+| VT-d usb, after | 2397 / 11647, 2351 / 11340 | 2617 / 11895, 2664 / 11670 | 4729 / 13418, 4711 / 13577 |
+| AMD-Vi blk / ahci, after (its flush unchanged) | 28474 / 28214, 28472 / 28054 | 28666 / 28309, 28563 / 28028 | 42305 / 41785, 39943 / 38211 |
+
+A DMA_MAP on VT-d is now 2-4 µs (the system call and ~20 ns a page), eight to ten times less. Its close is 9-16 µs, one domain-selective invalidation. (k221-rest-1's AMD-Vi "~110 µs" was a mean too; the median is 28 µs.) k221-rest-1's choice still holds: a network frame's copy is 25-70 ns.
+
+## The review of k221-rest-1 (agreed with MaK-WSL, mail 593)
+
+Each its own TheKernel commit: in Bugs below.
+
+## Security
+
+- **Refused DMA memory is not given** (bug 1): a driver can no longer be handed device addresses that reach a client's page lent by DMA_MAP.
+- **Freed DMA memory's addresses stay out of the window** until the device has been reset and the resetting driver has ended (bug 4). Stale DMA from a device that has not been reset reaches no client's memory: it faults.
+- **The flush change confines as before.** The pages taken away are still invalidated before the call returns, with writes in flight drained (DR/DW): the device reaches them no more. Only the invalidation of *other* domains' entries, which nothing had changed, is gone, and the invalidation after a page is *added*, which a unit without caching mode never needed (VT-d 6.1). A unit with caching mode still gets it.
+- **vconsole's DMA is now translated** on every IOMMU test machine. Before, QEMU's virtio-serial-pci bypassed the unit (no ACCESS_PLATFORM), as every legacy virtio device does.
+- No new call, right or message.
+
+## Bugs
+
+### Found by review (in k221-rest-1)
+
+1. **`Device::dma` gave DMA memory whose IOMMU mapping was refused.**
+   - Evidence: `device.rs`, `dma`: `map_own` false only logged; `Ok((memory, physical))` followed. `map_own` refuses when a page of `[physical, physical + pages)` is already mapped in the domain - a client's page lent by DMA_MAP at that address (the window is in physical memory's addresses).
+   - Effect: the driver programs the device with `physical`; the device's DMA reaches the lent client page.
+   - Fix (TheKernel 433e7384): the memory is freed (the grant gives the budget back) and the call fails with OutOfMemory; DMA_PIECES likewise, the runs mapped before the refused one taken back.
+   - Proof: the selftest asks `dma_with` with a refusing map and wants an error and nothing counted; `screens_selftest` refuses an ask's second run and wants an error, nothing counted and its first run unmapped. Boots: every machine of iommu64-test, iommu64-amd-test and aarch64-smmu-test says the selftest passed. Mutant: with the error path taken away, the boot says `FAILED: its DMA memory in the IOMMU: memory was given though its mapping was refused` (Tests).
+2. **DMA_PIECES leaked the screens' budget when its runs' list could not be had.**
+   - Evidence: `dma_pieces` did `screen_pages.fetch_add`, then `held.try_reserve_exact(...)?` - a failure returned with the pages counted, for good.
+   - Fix (a98149e0): the room (PIECES_MAX runs) asked for before the budget is counted.
+   - Proof: by reading. A heap refusal of a 64-entry Vec cannot be made to happen in a boot; the order is now: allocate, count, never return between without uncounting.
+3. **`map_own`'s `true` meant both "mapped" and "nothing translates it".**
+   - Evidence: `iommu.rs`, `map_own` returned true without a unit or without a domain; `DmaGrant` kept the function, and `take_back_own` would `give_own` a range never removed from the window.
+   - Effect: had a domain appeared later (a function enumerated late, hot-plug), the window would have held overlapping free runs and handed the same device address out twice.
+   - Fix (1d45c5e4): `iommu::Own` (Mapped, Untranslated, Refused); the grants keep only Mapped. And `Window::give_own` first takes out whatever part is already free (a guard).
+   - Proof: `memory_given_back_twice_is_free_once` (host), which fails with the guard taken away.
+4. **Freed one-to-one memory's addresses went back to the window at once** (MaK-WSL's restart race).
+   - Evidence: `take_back_own` called `give_own` right after the unmap and flush. The device may still hold those addresses (an old ring's place) until a driver resets it. Bus mastering is off between drivers (K77), but the next driver switches it on before its reset; a DMA_MAP in between could lend a client's page at exactly those addresses.
+   - Fix (98b26ecc): each device counts its drivers (`Sessions`: bus mastering on and off), and freed memory goes to the domain's `Held` list until the second driver end after the free. Memory no driver could have reached (made and freed with bus mastering never on since: the selftests) goes back at once; memory mapped one to one again on the same frames leaves the list.
+   - Why the second end, not "the next driver's reset" (MaK's suggestion): the kernel never sees a PCI driver reset its device. The end of the driver after the free is the first moment it knows a reset has happened. It costs only window addresses (at most the device's DMA budget, DMA_DEVICE_PAGES_MAX pages), never memory: the frames are freed at once.
+   - Proof: `freed_memory_is_held_until_a_whole_driver_has_run` (host); `held_selftest` in the boot (back at once without a driver; held through the next end; back at the second). Mutants in Tests.
+
+### Found here
+
+5. **edu's measurement said a mean that a few host stalls carried** (k221-rest-1's "~1 ms" on the sdhci machine).
+   - Evidence: the tables above. Medians equal on the three machines; single rounds of up to 21 ms on all of them, disks busy or not.
+   - Fix (TheTaaJ, edu.rs): each round timed alone, map and close apart; the median and the slowest said.
+   - Proof: the numbers above, two runs before and two after.
+6. **VT-d invalidated everything at every DMA_MAP and close.**
+   - Evidence: `Intel::flush` called `invalidate` (context-cache global + IOTLB global); `iommu::map` flushed after adding pages whatever the unit.
+   - Effect: most of every DMA_MAP's cost on QEMU, and every other device's translations dropped each time.
+   - Fix (0f7f5f37): above.
+   - Proof: the numbers above; the three VT-d machines' disks, e1000e, GPU, sound card, vconsole and edu all work through it (iommu64-test twice), and edu's write after its mapping closed is still refused - so the close's invalidation still reaches the unit.
+
+## Tests
+
+- **Host:**
+  - kernel `cargo test --lib --target x86_64-unknown-linux-gnu`: 772 pass, 3 ignored. New: `memory_given_back_twice_is_free_once`, `freed_memory_is_held_until_a_whole_driver_has_run`; new assertions in `queued_invalidation_descriptors` and `capabilities_read_as_qemus`.
+  - `virtio`: 73 pass.
+- **Builds, each TheKernel commit checked on its own** (`cargo check --release`, no warnings); `make iso64 cprogs64` and `make kernel-aarch64 user-aarch64 cprogs-aarch64`, no warnings of Rust's.
+- **Hand mutants, each alone, then restored:**
+  - host:
+    - ACCESS_PLATFORM left out of `accepted_features`: `access_platform_is_accepted_whenever_offered_and_never_otherwise` fails;
+    - `iotlb_domain` with global granularity, then with its DID at bit 32: `queued_invalidation_descriptors` fails;
+    - `iotlb_invalidate_domain` with IIRG 01: the same;
+    - `caching_mode` reading bit 8: `capabilities_read_as_qemus` fails;
+    - `give_own` without its `remove`: `memory_given_back_twice_is_free_once` fails;
+    - `Held::release` one end early, without its `retain`, `take_out` doing nothing, `hold` keeping empty runs: `freed_memory_is_held_until_a_whole_driver_has_run` fails, each.
+  - boots, each a build and an `iommu64-test` (three VT-d machines):
+    - ACCESS_PLATFORM refused (`accepted_features` without it): fails - `vconsole did not start behind the IOMMU` on the sdhci and usb machines, the NVMe one's steps never ending; vconsole says `the device would not start: the device did not take the features`;
+    - the DMA grant not unmapping (`DmaGrant::drop` without `unmap_own`): fails - `a kernel selftest failed` on all three, `FAILED: its DMA memory in the IOMMU: its memory was still mapped for it after it was freed`;
+    - refused DMA memory given (bug 1's error path off): fails - `memory was given though its mapping was refused`;
+    - freed memory back to the window at once (bug 4's hold off): fails - `memory a driver's device could reach was not held out of the window`.
+- **Boots** (2026-12-25, KVM for x86_64, TCG for AArch64, each through the shared boot slots), all on the final tree:
+  - `iommu64-test`, twice: passed both times (the numbers above; vconsole ready and logd's handover, the selftest line, one refusal - edu's - on each of the three machines).
+  - `iommu64-amd-test`: passed (blk and ahci machines: vconsole, selftest, e1000e/virtio-net DHCP).
+  - `aarch64-smmu-test`: passed (the NVMe machine's vconsole on PCI behind the SMMU took the log; every machine's selftest line).
+  - `sdhci64-test` (the SD card and eMMC without an IOMMU): passed; the sdhci machine of `iommu64-test` (with VT-d) passed twice.
+  - `screen64-test` (the screens' selftest's changed line, no IOMMU): passed, after the mutants, on the restored tree rebuilt.
+  - `boot64-test`: passed. `quickboot64-test`: passed, and again at the end on the restored tree (the shell in 2.1 s).
+
+## Not done
+
+- **The real PCs:** several Intel units, AMD-Vi's remapping, and a VT-d unit *with* caching mode (QEMU's `caching-mode=on`, used with VFIO, was not booted: `Unit::added` then invalidates as before, the path every boot took until this branch).
+- **AMD-Vi's flush** is unchanged: its INVALIDATE_IOMMU_PAGES is already domain-wide, and whether a page added needs it depends on the unit's NpCache bit, not read here. 28 µs a map there.
+- **The sdhci machine's occasional slow rounds** are not explained beyond the host's scheduling; the QEMU big-lock reason above is a guess.
+- **i219 and rtl8168:** still no QEMU model.
+
+## Testing note
+
+- `make iommu64-test`: each of `build/iommu64.log`, `.sdhci`, `.usb` shows `[pci] ... 1af4:1043`, `[vconsole] ready: 8 buffers of 16 KiB`, `[logd] the console is the virtio console's from here`, `[selftest] DMA memory of N function(s) mapped in each one's IOMMU domain, taken out when freed, none given when refused`, and `[edu] measured (median of 64): DMA_MAP ...` - on VT-d a few µs for the map, ~10-16 µs for the close. No `[selftest] ... FAILED`, one `[iommu] refused` (edu's).
+- `make iommu64-amd-test`: the same lines on `build/iommu64-amd.log.blk` and `.ahci`.
+- `make aarch64-smmu-test`: `build/aarch64/pci-smmu.log.nvme` shows `[vconsole] ready` and logd's handover; every machine the selftest line.
+- Reviewed: each TheKernel commit's diff and the whole branch's against k221-rest-1, as a reviewer would. Checked:
+  - the lock order (`BusMaster::drop` holds the device's master lock, then the IOMMU's state lock; nothing takes them the other way);
+  - the selftests run before init has the device, so pretending a driver by its counts races with nothing;
+  - `Held` and the window: no range both mapped and free (`take_out` when frames are mapped one to one again), none freed twice (`give_own`'s guard);
+  - the refusal paths free the memory through its grant (budget back, mapped runs unmapped) before returning;
+  - the VT-d invalidations: the domain-selective descriptor's and register's encodings against VT-d 6.5.2.3 and 10.4.8.1, host-tested; context entries still invalidated globally at `attach`.
+  Found and fixed before committing: the refusal's log line was in `dma_with`, so the selftests' deliberate refusals would have printed `could not be mapped` on every boot - moved into the real path's mapping function; blank lines left by the timing probes. The timing probes and edu's extra rounds were taken out before the commits (`git grep -n PROBE-K221R2` finds nothing, in either repo).
