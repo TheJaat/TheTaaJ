@@ -10,6 +10,7 @@
 //! | `element` | information elements: SSID, rates, the RSN element |
 //! | `llc` | data frames to Ethernet frames and back, so the network service sees a Wi-Fi card as any other |
 //! | `eapol` | EAPOL-Key frames |
+//! | `eap` | 802.1X's EAPOL-Start and EAP packets, the peer's EAP and EAP-TLS with TLS 1.3 (RFC 9190): Enterprise networks' MSK (k218-eap-1); the authenticator's EAP server for `sim` |
 //! | `keys` | WPA2's PSK, PRF and KDF, the pairwise keys, the MIC |
 //! | `sae` | WPA3-Personal's SAE (commit and confirm): the PMK from a password |
 //! | `handshake` | the 4-way and group key handshakes, as the station (supplicant) |
@@ -35,6 +36,7 @@ extern crate alloc;
 pub mod ap;
 pub mod bip;
 pub mod ccmp;
+pub mod eap;
 pub mod eapol;
 pub mod element;
 pub mod frame;
@@ -50,6 +52,8 @@ pub mod sim;
 pub mod station;
 #[cfg(test)]
 mod test_ap;
+#[cfg(test)]
+mod tests_eap;
 #[cfg(test)]
 mod tests_roam;
 #[cfg(test)]

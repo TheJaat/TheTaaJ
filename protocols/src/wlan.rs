@@ -1,11 +1,11 @@
-//! The `wlan` protocol, version 3. Wi-Fi (K218, k218-sim-1), served by wlan, the station, on "wlan": networks found, joining one, leaving, and what it is doing. Its Ethernet frames go to the network service as any card's, on "nic.wlan". Answers are text, a line each; statuses: 0 OK, 1 NOT_FOUND (no network of that name answered), 2 WRONG_KEY (the 4-way handshake failed: the passphrase is probably wrong), 3 FAILED (the reason is the text), 4 BUSY (a scan or join is already running), 5 REFUSED (no request of this protocol, or a passphrase WPA2 does not allow). The passphrase is never said back or logged, and kept only when asked (JoinKeep), sealed by the keyring. Version 2 (k218-wifi-1): WPA3-Personal (SAE) networks are joined too, and networks are kept across boots - JoinKeep, Forget and Kept - in /var/wifi/networks, sealed with keyring.wifi's key wifi.networks; wlan joins the strongest network kept that it hears when it starts, or once the ring is unlocked. Version 3 (k218-wifi-2): open networks, joined only when asked for as open (JoinOpen), and the simulated radio's tests (Simulate); a connection that ends by itself is joined again, and 802.11w's management frame protection is used where the network offers it (Status says). Still version 3 (k218-wifi-3, no message changed): a Scan while connected scans without leaving; wlan roams by itself to a stronger access point of the network joined; beacon protection (BIGTK) is used where the network offers it; Simulate's actions forge-beacon and signal.
+//! The `wlan` protocol, version 4. Wi-Fi (K218, k218-sim-1), served by wlan, the station, on "wlan": networks found, joining one, leaving, and what it is doing. Its Ethernet frames go to the network service as any card's, on "nic.wlan". Answers are text, a line each; statuses: 0 OK, 1 NOT_FOUND (no network of that name answered), 2 WRONG_KEY (the 4-way handshake failed: the passphrase is probably wrong), 3 FAILED (the reason is the text), 4 BUSY (a scan or join is already running), 5 REFUSED (no request of this protocol, or a passphrase WPA2 does not allow). The passphrase is never said back or logged, and kept only when asked (JoinKeep), sealed by the keyring. Version 2 (k218-wifi-1): WPA3-Personal (SAE) networks are joined too, and networks are kept across boots - JoinKeep, Forget and Kept - in /var/wifi/networks, sealed with keyring.wifi's key wifi.networks; wlan joins the strongest network kept that it hears when it starts, or once the ring is unlocked. Version 3 (k218-wifi-2): open networks, joined only when asked for as open (JoinOpen), and the simulated radio's tests (Simulate); a connection that ends by itself is joined again, and 802.11w's management frame protection is used where the network offers it (Status says). Still version 3 (k218-wifi-3, no message changed): a Scan while connected scans without leaving; wlan roams by itself to a stronger access point of the network joined; beacon protection (BIGTK) is used where the network offers it; Simulate's actions forge-beacon and signal. Version 4 (k218-eap-1): WPA2/WPA3-Enterprise networks with EAP-TLS (JoinEnterprise) - the network's CA and server name pinned, the station's client certificate signed for by keyd (keyring.wifi's key wifi.eap.NAME), never seen by wlan.
 //!
 //! Written by tools/idl from idl/wlan.idl: change that, not this.
 
 use crate::wire::*;
 
 pub const NAME: &str = "wlan";
-pub const VERSION: u16 = 3;
+pub const VERSION: u16 = 4;
 
 pub const OP_VERSION: u8 = 0;
 pub const OP_SCAN: u8 = 1;
@@ -17,6 +17,7 @@ pub const OP_FORGET: u8 = 6;
 pub const OP_KEPT: u8 = 7;
 pub const OP_JOIN_OPEN: u8 = 8;
 pub const OP_SIMULATE: u8 = 9;
+pub const OP_JOIN_ENTERPRISE: u8 = 10;
 
 /// The client's version of the protocol; the service answers with its own (a reply of a byte, 0, and its version as a u16), or closes the answer if it serves none older.
 ///
@@ -368,6 +369,52 @@ impl<'a> Simulate<'a> {
     }
 }
 
+/// Since version 4 (k218-eap-1): joins the Enterprise network `ssid` (802.1X, EAP-TLS with TLS 1.3) as `identity` (an NAI, user@realm). The network's server must show a certificate for `server_name` that chains to one of the CA certificates given: neither is optional - no Enterprise network is joined without both. `key`: the name of the client certificate's Ed25519 key in the keyring (wifi.eap.NAME, imported with `keyring import sign`), opened on keyring.wifi when the server asks for a certificate - empty for none. `certificates`: DER certificates one after another - the first `ca_length` bytes the CA's, the rest the client's chain (its own certificate first; none if `key` is empty). Answered Answer as Join: OK; NOT_FOUND; FAILED with why (the server not the one pinned, the client certificate refused or wanted, EAP not finished); REFUSED for settings that pin nothing. Not kept across boots, not joined again by itself.
+///
+/// Its handles, in order: answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct JoinEnterprise<'a> {
+    pub ssid: &'a [u8],
+    pub identity: &'a str,
+    pub server_name: &'a str,
+    pub key: &'a str,
+    pub ca_length: u16,
+    pub certificates: &'a [u8],
+}
+
+impl<'a> JoinEnterprise<'a> {
+    pub const OP: u8 = 10;
+    pub const HANDLES: usize = 1;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u8(out, &mut at, Self::OP)?;
+        put_bytes8(out, &mut at, self.ssid)?;
+        put_text8(out, &mut at, self.identity)?;
+        put_text8(out, &mut at, self.server_name)?;
+        put_text8(out, &mut at, self.key)?;
+        put_u16(out, &mut at, self.ca_length)?;
+        put_bytes(out, &mut at, self.certificates)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &'a [u8]) -> Option<Self> {
+        let mut at = 0;
+        if get_u8(message, &mut at)? != Self::OP {
+            return None;
+        }
+        let ssid = get_bytes8(message, &mut at)?;
+        let identity = get_text8(message, &mut at)?;
+        let server_name = get_text8(message, &mut at)?;
+        let key = get_text8(message, &mut at)?;
+        let ca_length = get_u16(message, &mut at)?;
+        let certificates = get_bytes(message, &mut at)?;
+        (at == message.len()).then_some(JoinEnterprise { ssid, identity, server_name, key, ca_length, certificates })
+    }
+}
+
 /// Any request of the protocol.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Request<'a> {
@@ -381,6 +428,7 @@ pub enum Request<'a> {
     Kept(Kept),
     JoinOpen(JoinOpen<'a>),
     Simulate(Simulate<'a>),
+    JoinEnterprise(JoinEnterprise<'a>),
 }
 
 impl<'a> Request<'a> {
@@ -397,6 +445,7 @@ impl<'a> Request<'a> {
             Kept::OP => Kept::decode(message).map(Request::Kept),
             JoinOpen::OP => JoinOpen::decode(message).map(Request::JoinOpen),
             Simulate::OP => Simulate::decode(message).map(Request::Simulate),
+            JoinEnterprise::OP => JoinEnterprise::decode(message).map(Request::JoinEnterprise),
             _ => None,
         }
     }
@@ -464,5 +513,9 @@ mod written_tests {
         let n = sent.encode(&mut out).unwrap();
         assert_eq!(Simulate::decode(&out[..n]), Some(sent));
         assert_eq!(Request::decode(&out[..n]), Some(Request::Simulate(sent)));
+        let sent = JoinEnterprise { ssid: b"x", identity: "x", server_name: "x", key: "x", ca_length: 0x1234, certificates: b"x" };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(JoinEnterprise::decode(&out[..n]), Some(sent));
+        assert_eq!(Request::decode(&out[..n]), Some(Request::JoinEnterprise(sent)));
     }
 }

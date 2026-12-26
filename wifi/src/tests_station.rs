@@ -201,7 +201,6 @@ fn security_names_and_failures_in_words() {
     // Each failure says what happened, with its code.
     for (failure, says) in [
         (Failure::NotFound, "no network"),
-        (Failure::NotSupported, "only WPA2- and WPA3-Personal"),
         (Failure::Passphrase, "8 to 63"),
         (Failure::AuthRefused(17), "authentication (status 17)"),
         (Failure::AssocRefused(72), "association (status 72)"),
@@ -213,6 +212,11 @@ fn security_names_and_failures_in_words() {
         (Failure::Open, "open - not encrypted"),
         (Failure::Encrypted, "a passphrase is needed"),
         (Failure::LinkLost, "not heard for 2 s"),
+        (Failure::NotSupported, "Enterprise with EAP-TLS"),
+        (Failure::NotPinned, "its CA certificate, its server's name"),
+        (Failure::Enterprise, "not a passphrase"),
+        (Failure::NotEnterprise, "not an Enterprise"),
+        (Failure::Eap(crate::eap::Why::ServerCa), "CA pinned"),
     ] {
         assert!(failure.describe().contains(says), "{failure:?}: {}", failure.describe());
     }
@@ -272,7 +276,8 @@ fn a_scan_skips_hidden_and_broken_beacons_and_keeps_at_most_32() {
 
 #[test]
 fn networks_it_cannot_join_are_refused_after_the_scan() {
-    // (WPA3-Personal is joined since k218-wifi-1; Enterprise is not.)
+    // (WPA3-Personal is joined since k218-wifi-1; Enterprise since
+    // k218-eap-1, but not with a passphrase.)
     let enterprise = Rsn { akm: alloc::vec![[0x00, 0x0f, 0xac, 1]], ..Rsn::wpa2_psk() }.to_element();
     let tkip = Rsn { pairwise: alloc::vec![CIPHER_TKIP], ..Rsn::wpa2_psk() }.to_element();
     for rsn in [None, Some(&enterprise[..]), Some(&tkip[..])] {
@@ -280,7 +285,11 @@ fn networks_it_cannot_join_are_refused_after_the_scan() {
         station.join(SSID, PASSPHRASE, 0).unwrap();
         scan_hearing(&mut station, &[beacon(BSSID, SSID, rsn)], 0);
         // (An open network, asked for with a passphrase: k218-wifi-2.)
-        let why = if rsn.is_none() { Failure::Open } else { Failure::NotSupported };
+        let why = match rsn {
+            None => Failure::Open,
+            Some(rsn) if rsn == &enterprise[..] => Failure::Enterprise,
+            Some(_) => Failure::NotSupported,
+        };
         assert_eq!((station.phase(), station.failure()), (Phase::Idle, Some(why)), "{rsn:?}");
         // Nothing sent to it: only the scan's probes.
         assert!(sent(&mut station).iter().all(|frame| read(frame).0 == subtype::PROBE_REQUEST));

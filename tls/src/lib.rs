@@ -22,11 +22,22 @@
 //!     one sent before 2^24 records under a key), NewSessionTicket taken
 //!     and passed over, close_notify.
 //!
+//!   - **client certificates** (k218-eap-1): a client given a
+//!     `ClientIdentity` answers a CertificateRequest with its chain and a
+//!     CertificateVerify by Ed25519 or ECDSA P-256, signed through a
+//!     `Signer` - the private key may stay with whoever keeps it (the
+//!     keyring); without one, or asked for schemes its key has none of, it
+//!     sends an empty Certificate, as the standard allows. A server made
+//!     with `server_asking_client` sends a CertificateRequest and checks
+//!     the client's chain (`Anchors::check_client`) and signature;
+//!   - **the exporter** (7.5): `export`, and RFC 9190's EAP-TLS key
+//!     material and Method-Id from it.
+//!
 //! What it does not: pre-shared keys, resumption and 0-RTT; sending a
-//! HelloRetryRequest (a server answers only a share it was sent); client
-//! certificates (asked for, it sends none, as
-//! the standard allows); a server with an RSA or ECDSA key of its own;
-//! record padding. Each, met, ends the connection with an alert that says so.
+//! HelloRetryRequest (a server answers only a share it was sent); a
+//! client key of RSA; post-handshake authentication; a server with an RSA
+//! key of its own; record padding. Each, met, ends the connection with an
+//! alert that says so.
 //!
 //! The cryptography is a `crypto::Suite`'s: ours or the audited
 //! libraries', by naming one (`Connection<crypto::Audited>`).
@@ -99,6 +110,15 @@ const HYBRID_SERVER_SHARE: usize = crypto::mlkem::CT + 32;
 /// transcript after a HelloRetryRequest (4.4.1).
 const MESSAGE_HASH: u8 = 254;
 const ED25519: u16 = 0x0807;
+/// The signature schemes a `Signer` may sign a client's CertificateVerify
+/// with (4.2.3).
+pub mod scheme {
+    pub const ED25519: u16 = super::ED25519;
+    pub const ECDSA_P256_SHA256: u16 = super::ECDSA_P256_SHA256;
+}
+/// What a server asks a client's CertificateVerify to be signed with:
+/// what it can check (k218-eap-1).
+const CLIENT_SCHEMES: [u16; 6] = [ED25519, ECDSA_P256_SHA256, ECDSA_P384_SHA384, RSA_PSS_RSAE_SHA256, RSA_PSS_RSAE_SHA384, RSA_PSS_RSAE_SHA512];
 // The other signature schemes (4.2.3): ECDSA on a curve with its hash,
 // RSA-PSS with an rsaEncryption key, and PKCS #1 v1.5 - for certificates
 // only, never a CertificateVerify.
@@ -131,6 +151,9 @@ const RETRY_RANDOM: [u8; 32] = [
     0xCF, 0x21, 0xAD, 0x74, 0xE5, 0x9A, 0x61, 0x11, 0xBE, 0x1D, 0x8C, 0x02, 0x1E, 0x65, 0xB8, 0x91, 0xC2, 0xA2, 0x11, 0x16, 0x7A, 0xBB,
     0x8C, 0x5E, 0x07, 0x9E, 0x09, 0xE2, 0xC8, 0xA8, 0x33, 0x9C,
 ];
+
+/// EAP-TLS's method type (RFC 5216), the exporter's context in RFC 9190.
+const EAP_TLS: u8 = 13;
 
 /// The most bytes of content in a record (5.1).
 pub const RECORD_MAX: usize = 1 << 14;
@@ -168,6 +191,8 @@ pub enum Alert {
     UserCanceled = 90,
     MissingExtension = 109,
     UnsupportedExtension = 110,
+    /// A server that requires a client's certificate got none (k218-eap-1).
+    CertificateRequired = 116,
 }
 
 impl Alert {
@@ -192,6 +217,7 @@ impl Alert {
             Alert::UserCanceled => "given up",
             Alert::MissingExtension => "an extension it must have is missing",
             Alert::UnsupportedExtension => "an extension it did not ask for",
+            Alert::CertificateRequired => "no certificate from a client that must have one",
         }
     }
 }
@@ -266,6 +292,78 @@ impl ServerKey {
     }
 }
 
+/// A CertificateVerify's signature (4.4.3) by `key` over `content`.
+fn sign_with<S: Suite>(key: &ServerKey, content: &[u8]) -> Option<Vec<u8>> {
+    match key {
+        ServerKey::Ed25519(seed) => Some(S::ed25519_sign(seed, content).to_vec()),
+        ServerKey::EcdsaP256(scalar) => {
+            let hashed = S::sha256(content);
+            let raw = S::ecdsa_p256_sign(scalar, &hashed, Digest::Sha256).ok()?;
+            Some(crypto::ecdsa::encode_der(&raw))
+        }
+    }
+}
+
+/// What signs a client's CertificateVerify (k218-eap-1): its private key
+/// kept wherever its keeper wants - the keyring, which signs and never
+/// hands the key over - and asked once a handshake.
+pub trait Signer {
+    /// The scheme it signs with: `scheme::ED25519` or
+    /// `scheme::ECDSA_P256_SHA256`. It must be the leaf's key's.
+    fn scheme(&self) -> u16;
+    /// The signature over `content`, the whole of what 4.4.3 signs (an
+    /// ECDSA signer hashes it with SHA-256 and gives the signature in
+    /// DER). None if its keeper refuses: the handshake ends.
+    fn sign(&mut self, content: &[u8]) -> Option<Vec<u8>>;
+}
+
+/// A `Signer` with the key in hand: for tests, and for a key its owner
+/// keeps itself.
+pub struct KeySigner<S: Suite> {
+    key: ServerKey,
+    _suite: PhantomData<S>,
+}
+
+impl<S: Suite> KeySigner<S> {
+    pub fn new(key: ServerKey) -> KeySigner<S> {
+        KeySigner { key, _suite: PhantomData }
+    }
+}
+
+impl<S: Suite> Drop for KeySigner<S> {
+    fn drop(&mut self) {
+        self.key.wipe();
+    }
+}
+
+impl<S: Suite> Signer for KeySigner<S> {
+    fn scheme(&self) -> u16 {
+        self.key.scheme()
+    }
+
+    fn sign(&mut self, content: &[u8]) -> Option<Vec<u8>> {
+        sign_with::<S>(&self.key, content)
+    }
+}
+
+/// A client's certificates and what signs for its leaf's key.
+pub struct ClientIdentity {
+    /// DER, the leaf first.
+    pub chain: Vec<Vec<u8>>,
+    pub signer: alloc::boxed::Box<dyn Signer>,
+}
+
+/// How a server that asks for a client's certificate checks it.
+pub struct ClientCheck {
+    /// Whom it trusts to say who a client is.
+    pub anchors: Anchors,
+    /// Seconds since 1970.
+    pub now: i64,
+    /// A client that sends none is refused (certificate_required); else
+    /// it goes on unauthenticated, and `client_certificate` says so.
+    pub required: bool,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum State {
     // A client's.
@@ -279,6 +377,9 @@ enum State {
     WaitServerFinished,
     // A server's.
     WaitClientHello,
+    /// After a CertificateRequest (k218-eap-1).
+    WaitClientCertificate,
+    WaitClientCertificateVerify,
     WaitClientFinished,
     // Either's.
     Connected,
@@ -309,8 +410,12 @@ struct ClientSide {
     session_id: Vec<u8>,
     /// The server's key, once its chain is checked.
     key: Option<x509::PublicKey>,
-    /// The context of a CertificateRequest, if the server sent one.
+    /// The context of a CertificateRequest, if the server sent one, and
+    /// the signature schemes it takes.
     requested: Option<Vec<u8>>,
+    schemes: Vec<u16>,
+    /// What it answers a CertificateRequest with, if it has a certificate.
+    identity: Option<ClientIdentity>,
     /// The extensions its ClientHello offered: the only ones a server
     /// may answer with (4.2).
     offered: Vec<u16>,
@@ -332,6 +437,12 @@ struct ServerSide {
     /// The client's application traffic secret, once the server's
     /// Finished is sent; its keys once the client's Finished checks.
     client_traffic: [u8; HASH],
+    /// A client's certificate asked for, and how it is checked.
+    check: Option<ClientCheck>,
+    /// The client's chain, once it checks, and its leaf's key, until its
+    /// CertificateVerify checks.
+    client_chain: Vec<Vec<u8>>,
+    client_key: Option<x509::PublicKey>,
 }
 
 enum Side {
@@ -367,6 +478,9 @@ pub struct Connection<S: Suite> {
     client_handshake: [u8; HASH],
     server_handshake: [u8; HASH],
     master: [u8; HASH],
+    /// The exporter master secret (7.1), from the transcript to the
+    /// server's Finished.
+    exporter: [u8; HASH],
     read: Option<Protection>,
     write: Option<Protection>,
     /// Bytes that came and are not yet a whole record.
@@ -389,6 +503,7 @@ impl<S: Suite> Drop for Connection<S> {
         keys::wipe(&mut self.client_handshake);
         keys::wipe(&mut self.server_handshake);
         keys::wipe(&mut self.master);
+        keys::wipe(&mut self.exporter);
     }
 }
 
@@ -474,6 +589,26 @@ fn p256_keypair<S: Suite>(seed: &[u8; 32]) -> Option<(crypto::p256::SecretKey, [
     })
 }
 
+/// A CertificateVerify's `signature` by `key` with `scheme` over
+/// `content`: the scheme must be one for CertificateVerify and of the
+/// leaf's key - an ECDSA scheme names its curve.
+fn check_signature<S: Suite>(key: &x509::PublicKey, scheme: u16, content: &[u8], signature: &[u8]) -> Result<(), Alert> {
+    use x509::{Algorithm, PublicKey};
+    let algorithm = match (scheme, key) {
+        (ED25519, PublicKey::Ed25519(_)) => Algorithm::Ed25519,
+        (ECDSA_P256_SHA256, PublicKey::P256(_)) => Algorithm::Ecdsa(Digest::Sha256),
+        (ECDSA_P384_SHA384, PublicKey::P384(_)) => Algorithm::Ecdsa(Digest::Sha384),
+        (RSA_PSS_RSAE_SHA256, PublicKey::Rsa { .. }) => Algorithm::RsaPss(Digest::Sha256),
+        (RSA_PSS_RSAE_SHA384, PublicKey::Rsa { .. }) => Algorithm::RsaPss(Digest::Sha384),
+        (RSA_PSS_RSAE_SHA512, PublicKey::Rsa { .. }) => Algorithm::RsaPss(Digest::Sha512),
+        _ => return Err(Alert::IllegalParameter),
+    };
+    if !x509::verify::<S>(key, algorithm, content, signature) {
+        return Err(Alert::DecryptError);
+    }
+    Ok(())
+}
+
 /// A handshake message: its type, its length (3) and `body`.
 fn message(kind: u8, body: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(4 + body.len());
@@ -493,6 +628,7 @@ impl<S: Suite> Connection<S> {
             client_handshake: [0; HASH],
             server_handshake: [0; HASH],
             master: [0; HASH],
+            exporter: [0; HASH],
             read: None,
             write: None,
             incoming: Vec::new(),
@@ -509,6 +645,22 @@ impl<S: Suite> Connection<S> {
     /// A client: its ClientHello is ready to send at once (`take_output`).
     /// None if the name cannot be one a certificate has.
     pub fn client(config: ClientConfig) -> Option<Connection<S>> {
+        Connection::client_with(config, None)
+    }
+
+    /// A client with a certificate (k218-eap-1), sent if the server asks
+    /// for one. None, as `client`, or if the chain is empty, its leaf does
+    /// not read, or the signer's scheme is not the leaf's key's.
+    pub fn client_with_identity(config: ClientConfig, identity: ClientIdentity) -> Option<Connection<S>> {
+        let leaf = x509::Certificate::parse(identity.chain.first()?).ok()?;
+        let fits = matches!((identity.signer.scheme(), &leaf.key), (ED25519, x509::PublicKey::Ed25519(_)) | (ECDSA_P256_SHA256, x509::PublicKey::P256(_)));
+        if !fits || identity.chain.iter().any(|der| der.is_empty() || der.len() >= 1 << 24) {
+            return None;
+        }
+        Connection::client_with(config, Some(identity))
+    }
+
+    fn client_with(config: ClientConfig, identity: Option<ClientIdentity>) -> Option<Connection<S>> {
         let name = config.name.strip_suffix('.').unwrap_or(&config.name);
         let labels_ok = name.split('.').all(|label| !label.is_empty() && label.len() <= 63);
         if name.is_empty() || name.len() > 253 || !labels_ok || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-' || b == b'_') {
@@ -534,6 +686,8 @@ impl<S: Suite> Connection<S> {
             session_id: random[32..64].to_vec(),
             key: None,
             requested: None,
+            schemes: Vec::new(),
+            identity,
             offered: OFFERED.to_vec(),
         };
         let shares = client_shares::<S>(&mut side).ok()?;
@@ -547,7 +701,17 @@ impl<S: Suite> Connection<S> {
 
     /// A server, waiting for a ClientHello. None if the chain's leaf is not
     /// a certificate whose key is `seed`'s.
-    pub fn server(mut config: ServerConfig) -> Option<Connection<S>> {
+    pub fn server(config: ServerConfig) -> Option<Connection<S>> {
+        Connection::server_with(config, None)
+    }
+
+    /// A server that asks the client for its certificate (k218-eap-1), and
+    /// checks it by `check`.
+    pub fn server_asking_client(config: ServerConfig, check: ClientCheck) -> Option<Connection<S>> {
+        Connection::server_with(config, Some(check))
+    }
+
+    fn server_with(mut config: ServerConfig, check: Option<ClientCheck>) -> Option<Connection<S>> {
         let leaf = x509::Certificate::parse(config.chain.first()?).ok()?;
         // The leaf's key must be the private key's: a server that signed
         // with another would be refused by every client.
@@ -567,6 +731,9 @@ impl<S: Suite> Connection<S> {
             secret: random[32..64].try_into().ok()?,
             mlkem_random: random[64..].try_into().ok()?,
             client_traffic: [0; HASH],
+            check,
+            client_chain: Vec::new(),
+            client_key: None,
         };
         keys::wipe(&mut random);
         config.key.wipe();
@@ -594,6 +761,45 @@ impl<S: Suite> Connection<S> {
     /// The cipher suite agreed (once it is).
     pub fn cipher(&self) -> Cipher {
         self.cipher
+    }
+
+    /// A server's: the client's certificate chain (DER, the leaf first),
+    /// once it checked; empty if none was asked for or sent.
+    pub fn client_certificate(&self) -> &[Vec<u8>] {
+        match &self.side {
+            Side::Server(server) if self.state == State::Connected => &server.client_chain,
+            _ => &[],
+        }
+    }
+
+    /// The exporter (7.5): `out.len()` bytes for `label` and `context`,
+    /// the same at both ends of this connection and at no other. Only once
+    /// connected. `label` at most 249 bytes, `out` at most 8160.
+    pub fn export(&self, label: &[u8], context: &[u8], out: &mut [u8]) -> Result<(), Error> {
+        match self.state {
+            State::Failed(error) => return Err(error),
+            State::Connected => {}
+            _ => return Err(Error::NotReady),
+        }
+        let mut secret = keys::derive_secret::<S>(&self.exporter, label, &S::sha256(&[]));
+        keys::expand_label::<S>(&secret, b"exporter", &S::sha256(context), out);
+        keys::wipe(&mut secret);
+        Ok(())
+    }
+
+    /// EAP-TLS's keys with TLS 1.3 (RFC 9190, 2.3): the 128 bytes of
+    /// Key_Material, the MSK its first 64, the EMSK the rest.
+    pub fn eap_tls_key_material(&self) -> Result<[u8; 128], Error> {
+        let mut out = [0u8; 128];
+        self.export(b"EXPORTER_EAP_TLS_Key_Material", &[EAP_TLS], &mut out)?;
+        Ok(out)
+    }
+
+    /// EAP-TLS's Method-Id with TLS 1.3 (RFC 9190, 2.3): 64 bytes.
+    pub fn eap_tls_method_id(&self) -> Result<[u8; 64], Error> {
+        let mut out = [0u8; 64];
+        self.export(b"EXPORTER_EAP_TLS_Method-Id", &[EAP_TLS], &mut out)?;
+        Ok(out)
     }
 
     /// The bytes to send, taken.
@@ -878,11 +1084,22 @@ impl<S: Suite> Connection<S> {
                 if !context.is_empty() {
                     return Err(Alert::IllegalParameter);
                 }
-                if !extensions.iter().any(|&(kind, _)| kind == SIGNATURE_ALGORITHMS) {
+                let Some(&(_, algorithms)) = extensions.iter().find(|&&(kind, _)| kind == SIGNATURE_ALGORITHMS) else {
                     return Err(Alert::MissingExtension);
+                };
+                let mut reader = Reader::new(algorithms);
+                let mut list = reader.vec16()?;
+                reader.end()?;
+                let mut schemes = Vec::new();
+                while !list.is_empty() {
+                    schemes.push(list.u16()?);
+                }
+                if schemes.is_empty() {
+                    return Err(Alert::DecodeError);
                 }
                 if let Side::Client(client) = &mut self.side {
                     client.requested = Some(context);
+                    client.schemes = schemes;
                 }
                 self.transcript.extend_from_slice(whole);
                 self.state = State::WaitCertificate;
@@ -892,6 +1109,8 @@ impl<S: Suite> Connection<S> {
             (State::WaitCertificateVerify, CERTIFICATE_VERIFY) => self.certificate_verify(whole).map(|()| false),
             (State::WaitServerFinished, FINISHED) => self.server_finished(whole).map(|()| true),
             (State::WaitClientHello, CLIENT_HELLO) => self.client_hello_came(whole).map(|()| true),
+            (State::WaitClientCertificate, CERTIFICATE) => self.client_certificate_came(whole).map(|()| false),
+            (State::WaitClientCertificateVerify, CERTIFICATE_VERIFY) => self.client_certificate_verify(whole).map(|()| false),
             (State::WaitClientFinished, FINISHED) => self.client_finished(whole).map(|()| true),
             (State::Connected, NEW_SESSION_TICKET) if matches!(self.side, Side::Client(_)) => {
                 // Resumption is not done here: read, and passed over.
@@ -1203,21 +1422,7 @@ impl<S: Suite> Connection<S> {
         match &client.trust {
             Trust::Anchors(_) => {
                 let key = client.key.as_ref().ok_or(Alert::InternalError)?;
-                // The scheme must be one we offered, for CertificateVerify,
-                // and of the leaf's key - an ECDSA scheme names its curve.
-                use x509::{Algorithm, PublicKey};
-                let algorithm = match (scheme, key) {
-                    (ED25519, PublicKey::Ed25519(_)) => Algorithm::Ed25519,
-                    (ECDSA_P256_SHA256, PublicKey::P256(_)) => Algorithm::Ecdsa(Digest::Sha256),
-                    (ECDSA_P384_SHA384, PublicKey::P384(_)) => Algorithm::Ecdsa(Digest::Sha384),
-                    (RSA_PSS_RSAE_SHA256, PublicKey::Rsa { .. }) => Algorithm::RsaPss(Digest::Sha256),
-                    (RSA_PSS_RSAE_SHA384, PublicKey::Rsa { .. }) => Algorithm::RsaPss(Digest::Sha384),
-                    (RSA_PSS_RSAE_SHA512, PublicKey::Rsa { .. }) => Algorithm::RsaPss(Digest::Sha512),
-                    _ => return Err(Alert::IllegalParameter),
-                };
-                if !x509::verify::<S>(key, algorithm, &content, signature) {
-                    return Err(Alert::DecryptError);
-                }
+                check_signature::<S>(key, scheme, &content, signature)?;
             }
             #[cfg(test)]
             Trust::Anyone => {}
@@ -1236,17 +1441,45 @@ impl<S: Suite> Connection<S> {
         let hash = self.transcript_hash();
         let mut client_traffic = keys::derive_secret::<S>(&self.master, b"c ap traffic", &hash);
         let mut server_traffic = keys::derive_secret::<S>(&self.master, b"s ap traffic", &hash);
+        self.exporter = keys::derive_secret::<S>(&self.master, b"exp master", &hash);
         self.read = Some(Protection::new::<S>(self.cipher, &server_traffic));
-        // The client's flight, under its handshake keys: a Certificate
-        // with none if one was asked for, then its Finished.
+        // The client's flight, under its handshake keys: if a certificate
+        // was asked for, its chain and CertificateVerify - or an empty
+        // Certificate, without one or a scheme the server takes - then its
+        // Finished.
         let mut flight = Vec::new();
-        if let Side::Client(ClientSide { requested: Some(context), .. }) = &self.side {
+        let asked = match &mut self.side {
+            Side::Client(client) => client.requested.take().map(|context| {
+                let identity = client.identity.take().filter(|identity| client.schemes.contains(&identity.signer.scheme()));
+                (context, identity)
+            }),
+            Side::Server(_) => None,
+        };
+        if let Some((context, mut identity)) = asked {
             let mut w = Writer::new();
-            w.vector(1, |w| w.bytes(context));
-            w.vector(3, |_| {});
+            w.vector(1, |w| w.bytes(&context));
+            w.vector(3, |w| {
+                for certificate in identity.iter().flat_map(|identity| identity.chain.iter()) {
+                    w.vector(3, |w| w.bytes(certificate));
+                    w.vector(2, |_| {});
+                }
+            });
+            if w.bytes.len() > MESSAGE_MAX {
+                return Err(Alert::InternalError);
+            }
             let certificate = message(CERTIFICATE, &w.bytes);
             self.transcript.extend_from_slice(&certificate);
             flight.extend_from_slice(&certificate);
+            if let Some(identity) = identity.as_mut() {
+                let content = verify_content(b"TLS 1.3, client CertificateVerify", &self.transcript_hash());
+                let signature = identity.signer.sign(&content).ok_or(Alert::InternalError)?;
+                let mut w = Writer::new();
+                w.u16(identity.signer.scheme());
+                w.vector(2, |w| w.bytes(&signature));
+                let verify = message(CERTIFICATE_VERIFY, &w.bytes);
+                self.transcript.extend_from_slice(&verify);
+                flight.extend_from_slice(&verify);
+            }
         }
         let finished = keys::finished::<S>(&self.client_handshake, &self.transcript_hash());
         let finished = message(FINISHED, &finished);
@@ -1400,6 +1633,25 @@ impl<S: Suite> Connection<S> {
         let mut flight = message(ENCRYPTED_EXTENSIONS, &[0, 0]);
         self.transcript.extend_from_slice(&flight);
         let Side::Server(server) = &self.side else { return Err(Alert::InternalError) };
+        // A client's certificate asked for (4.3.2): an empty context, and
+        // the schemes it can check.
+        if server.check.is_some() {
+            let mut w = Writer::new();
+            w.vector(1, |_| {});
+            w.vector(2, |w| {
+                w.u16(SIGNATURE_ALGORITHMS);
+                w.vector(2, |w| {
+                    w.vector(2, |w| {
+                        for scheme in CLIENT_SCHEMES {
+                            w.u16(scheme);
+                        }
+                    })
+                });
+            });
+            let request = message(CERTIFICATE_REQUEST, &w.bytes);
+            self.transcript.extend_from_slice(&request);
+            flight.extend_from_slice(&request);
+        }
         let mut w = Writer::new();
         w.vector(1, |_| {});
         w.vector(3, |w| {
@@ -1415,14 +1667,7 @@ impl<S: Suite> Connection<S> {
         self.transcript.extend_from_slice(&certificate);
         flight.extend_from_slice(&certificate);
         let content = verify_content(b"TLS 1.3, server CertificateVerify", &self.transcript_hash());
-        let signature = match &server.key {
-            ServerKey::Ed25519(seed) => S::ed25519_sign(seed, &content).to_vec(),
-            ServerKey::EcdsaP256(scalar) => {
-                let hashed = crypto::sha2::sha256(&content);
-                let raw = S::ecdsa_p256_sign(scalar, &hashed, Digest::Sha256).map_err(|_| Alert::InternalError)?;
-                crypto::ecdsa::encode_der(&raw)
-            }
-        };
+        let signature = sign_with::<S>(&server.key, &content).ok_or(Alert::InternalError)?;
         let mut w = Writer::new();
         w.u16(server.key.scheme());
         w.vector(2, |w| w.bytes(&signature));
@@ -1440,11 +1685,68 @@ impl<S: Suite> Connection<S> {
         let hash = self.transcript_hash();
         let mut server_traffic = keys::derive_secret::<S>(&self.master, b"s ap traffic", &hash);
         let client_traffic = keys::derive_secret::<S>(&self.master, b"c ap traffic", &hash);
+        self.exporter = keys::derive_secret::<S>(&self.master, b"exp master", &hash);
         self.write = Some(Protection::new::<S>(self.cipher, &server_traffic));
         keys::wipe(&mut server_traffic);
+        let mut asked = false;
         if let Side::Server(server) = &mut self.side {
             server.client_traffic = client_traffic;
+            asked = server.check.is_some();
         }
+        self.state = if asked { State::WaitClientCertificate } else { State::WaitClientFinished };
+        Ok(())
+    }
+
+    /// The client's Certificate, asked for: its chain checked, or none -
+    /// refused if one is required.
+    fn client_certificate_came(&mut self, whole: &[u8]) -> Result<(), Alert> {
+        let mut reader = Reader::new(&whole[4..]);
+        // Our CertificateRequest's context, empty.
+        if !reader.vec8()?.is_empty() {
+            return Err(Alert::IllegalParameter);
+        }
+        let mut list = reader.vec24()?;
+        reader.end()?;
+        let mut chain: Vec<&[u8]> = Vec::new();
+        while !list.is_empty() {
+            let certificate = list.vec24()?.rest();
+            list.vec16()?;
+            if certificate.is_empty() {
+                return Err(Alert::DecodeError);
+            }
+            chain.push(certificate);
+        }
+        let Side::Server(server) = &mut self.side else { return Err(Alert::InternalError) };
+        let check = server.check.as_ref().ok_or(Alert::InternalError)?;
+        if chain.is_empty() {
+            if check.required {
+                return Err(Alert::CertificateRequired);
+            }
+            self.transcript.extend_from_slice(whole);
+            self.state = State::WaitClientFinished;
+            return Ok(());
+        }
+        server.client_key = Some(check.anchors.check_client::<S>(&chain, check.now)?);
+        server.client_chain = chain.iter().map(|der| der.to_vec()).collect();
+        self.transcript.extend_from_slice(whole);
+        self.state = State::WaitClientCertificateVerify;
+        Ok(())
+    }
+
+    fn client_certificate_verify(&mut self, whole: &[u8]) -> Result<(), Alert> {
+        let mut reader = Reader::new(&whole[4..]);
+        let scheme = reader.u16()?;
+        let signature = reader.vec16()?.rest();
+        reader.end()?;
+        // Only what the CertificateRequest named.
+        if !CLIENT_SCHEMES.contains(&scheme) {
+            return Err(Alert::IllegalParameter);
+        }
+        let content = verify_content(b"TLS 1.3, client CertificateVerify", &self.transcript_hash());
+        let Side::Server(server) = &mut self.side else { return Err(Alert::InternalError) };
+        let key = server.client_key.take().ok_or(Alert::InternalError)?;
+        check_signature::<S>(&key, scheme, &content, signature)?;
+        self.transcript.extend_from_slice(whole);
         self.state = State::WaitClientFinished;
         Ok(())
     }
