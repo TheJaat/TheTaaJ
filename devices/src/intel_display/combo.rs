@@ -177,7 +177,7 @@ impl<R: Registers> IntelDisplay<R> {
         // 4. The PHY's lanes, and the transcoder's clock from the port.
         let dw10 = r.read(combo::port_cl_dw10(port)) & !combo::LANES_DOWN_MASK;
         r.write(combo::port_cl_dw10(port), dw10 | combo::lanes_down(lanes, output.board.lane_reversal));
-        r.write(regs::trans_clk_sel(t), self.generation.clk_sel_port(port));
+        if let Some(select) = regs::trans_clk_sel(t) { r.write(select, self.generation.clk_sel_port(port)) }
 
         let syncs = if mode.h_sync_positive { regs::ddi_func::HSYNC_HIGH } else { 0 } | if mode.v_sync_positive { regs::ddi_func::VSYNC_HIGH } else { 0 };
         let (tp_ctl, tp_status) = (self.tp_ctl(port, t), self.tp_status(port, t));
@@ -287,9 +287,7 @@ impl<R: Registers> IntelDisplay<R> {
         }
         let func = r.read(regs::trans_ddi_func_ctl(t));
         r.write(regs::trans_ddi_func_ctl(t), 0);
-        if t != Transcoder::Edp {
-            r.write(regs::trans_clk_sel(t), 0);
-        }
+        if let Some(select) = regs::trans_clk_sel(t) { r.write(select, 0) }
         if func & regs::ddi_func::ENABLE == 0 {
             return Ok(());
         }
@@ -335,7 +333,7 @@ impl<R: Registers> IntelDisplay<R> {
         r.write(regs::trans_conf(t), 0);
         let _ = wait_for(r, regs::trans_conf(t), regs::TRANS_CONF_STATE, 0, PIPE_WAIT_US);
         r.write(regs::trans_ddi_func_ctl(t), 0);
-        r.write(regs::trans_clk_sel(t), 0);
+        if let Some(select) = regs::trans_clk_sel(t) { r.write(select, 0) }
         self.combo_port_off(port, t);
         let _ = wait_for(&mut self.registers, regs::ddi_buf_ctl(port), regs::buf::IDLE, regs::buf::IDLE, u64::from(BUFFER_US) * 4);
         // The PLL this enable chose, whether or not the port's clock got

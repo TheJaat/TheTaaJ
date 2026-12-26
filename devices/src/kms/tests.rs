@@ -537,17 +537,27 @@ fn a_part_past_the_masks_is_refused() {
     let r = &mut device.resources;
     r.crtcs = (0..33).map(|_| Crtc { name: "X" }).collect();
     r.encoders = (0..33).map(|_| Encoder { crtcs: u32::MAX }).collect();
-    r.planes = (0..33).map(|_| plane(u32::MAX)).collect();
+    r.planes = (0..65).map(|_| plane(u32::MAX)).collect();
     r.connectors[0].encoders = u32::MAX;
-    let on = CrtcState { mode: Some(M1080), connector: Some(0), encoder: Some(0), plane: Some(32), framebuffer: Some(fb(0)) };
+    r.connectors = alloc::vec![r.connectors[0].clone(); 65];
     let mut kms = Kms::new(device, State::off(33));
-    // CRTC 32 (the 33rd): its bit would be past the encoders' u32 masks.
-    assert_eq!(kms.apply(State::one(33, 32, on)), Err(NotSet::Refused(Refused::NoSuchPart)));
-    // Encoder 32 on CRTC 0.
-    assert_eq!(kms.apply(State::one(33, 0, CrtcState { encoder: Some(32), plane: Some(0), ..on })), Err(NotSet::Refused(Refused::NoSuchPart)));
-    // The same on CRTC 0 with parts in range is taken.
-    assert_eq!(kms.apply(State::one(33, 0, CrtcState { plane: Some(0), ..on })), Ok(()));
-    assert!(kms.backend().commits.len() == 1);
+    // The last part of each that the masks can name is taken: CRTC 31,
+    // encoder 31, plane 63, connector 63.
+    let last = CrtcState { mode: Some(M1080), connector: Some(63), encoder: Some(31), plane: Some(63), framebuffer: Some(fb(0)) };
+    assert_eq!(kms.apply(State::one(33, 31, last)), Ok(()));
+    assert_eq!(kms.backend().commits.len(), 1);
+    // One past each is refused, never shifted into another part's bit:
+    // CRTC 32 (past the encoders' and planes' u32 masks), encoder 32
+    // (past the connectors'), plane 64 and connector 64 (past the u64s).
+    for (crtc, state) in [
+        (32, last),
+        (31, CrtcState { encoder: Some(32), ..last }),
+        (31, CrtcState { plane: Some(64), ..last }),
+        (31, CrtcState { connector: Some(64), ..last }),
+    ] {
+        assert_eq!(kms.apply(State::one(33, crtc, state)), Err(NotSet::Refused(Refused::NoSuchPart)), "CRTC {crtc}: {state:?}");
+    }
+    assert_eq!(kms.backend().commits.len(), 1);
 }
 
 /// `State::one` for a CRTC the device does not have: every CRTC off

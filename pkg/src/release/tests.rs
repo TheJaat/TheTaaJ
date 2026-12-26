@@ -181,7 +181,8 @@ fn a_revoked_list_names_at_most_its_most_keys() {
     // The same id twice is one key.
     let mut twice = most.clone();
     twice.push(id(0));
-    assert!(revoke::<Ours>(&twice, &root, &[9; 32]).is_some());
+    let once = revoke::<Ours>(&twice, &root, &[9; 32]).unwrap();
+    assert_eq!(open_revoked::<Ours>(&once, &[public(&root)], Policy::AcceptClassic).unwrap(), most);
     let mut over = most.clone();
     over.push(id(REVOKED_KEYS_MAX));
     assert_eq!(revoke::<Ours>(&over, &root, &[9; 32]), None);

@@ -44,14 +44,70 @@ pub struct Wrpll {
     pub p0: u32,
     pub p1: u32,
     pub p2: u32,
+    /// DPLLn_CFGCR2's codes for P0 (PDIV), P2 (KDIV) and the central
+    /// frequency, from the tables below.
+    pdiv: u32,
+    kdiv: u32,
+    central_code: u32,
 }
 
 /// The reference clock: 24 MHz.
 const REFERENCE_HZ: u64 = 24_000_000;
-const CENTRALS_MHZ: [u32; 3] = [8400, 9000, 9600];
-/// The dividers a WRPLL makes (P0 * P1 * P2), even then odd (Vol 12).
-const EVEN: [u32; 36] = [4, 6, 8, 10, 12, 14, 16, 18, 20, 24, 28, 30, 32, 36, 40, 42, 44, 48, 52, 54, 56, 60, 64, 66, 68, 70, 72, 76, 78, 80, 84, 88, 90, 92, 96, 98];
-const ODD: [u32; 7] = [3, 5, 7, 9, 15, 21, 35];
+/// The central frequencies (MHz) and their DPLLn_CFGCR2 codes (1:0).
+const CENTRALS: [(u32, u32); 3] = [(8400, 3), (9000, 1), (9600, 0)];
+
+/// P0 for a PDIV code (DPLLn_CFGCR2 4:2): 1, 2, 3 or 7 - there is no 5.
+/// 0 for a code the hardware does not have.
+pub const fn p0_of(pdiv: u32) -> u32 {
+    match pdiv {
+        0 => 1,
+        1 => 2,
+        2 => 3,
+        4 => 7,
+        _ => 0,
+    }
+}
+
+/// P2 for a KDIV code (DPLLn_CFGCR2 6:5): 5, 2, 3 or 1.
+pub const fn p2_of(kdiv: u32) -> u32 {
+    match kdiv {
+        0 => 5,
+        1 => 2,
+        2 => 3,
+        3 => 1,
+        _ => 0,
+    }
+}
+
+/// The dividers a WRPLL makes (Vol 12), even then odd, each as (P, PDIV
+/// code, P1, KDIV code) with P = P0 * P1 * P2 - the factoring the PRM
+/// (and Linux's skl_wrpll_get_multipliers) gives. Divider 5 is not here:
+/// the factoring gives it P0 5, which PDIV cannot say (written as PDIV 7
+/// it divided by 7: 340 MHz came out as 243), and no other factoring of
+/// 5 is one the PRM or Linux uses - so the clocks only it makes, about
+/// 323-395 MHz, are refused.
+pub const DIVIDERS: [(u32, u32, u32, u32); 42] = [
+    (4, 1, 1, 1), (6, 1, 1, 2), (8, 1, 2, 1), (10, 1, 1, 0), (12, 1, 3, 1), (14, 4, 1, 1), (16, 1, 4, 1), (18, 2, 3, 1),
+    (20, 1, 5, 1), (24, 1, 6, 1), (28, 1, 7, 1), (30, 2, 5, 1), (32, 1, 8, 1), (36, 1, 9, 1), (40, 1, 10, 1), (42, 2, 7, 1),
+    (44, 1, 11, 1), (48, 1, 12, 1), (52, 1, 13, 1), (54, 2, 9, 1), (56, 1, 14, 1), (60, 1, 15, 1), (64, 1, 16, 1), (66, 2, 11, 1),
+    (68, 1, 17, 1), (70, 4, 5, 1), (72, 1, 18, 1), (76, 1, 19, 1), (78, 2, 13, 1), (80, 1, 20, 1), (84, 1, 21, 1), (88, 1, 22, 1),
+    (90, 2, 15, 1), (92, 1, 23, 1), (96, 1, 24, 1), (98, 4, 7, 1),
+    (3, 2, 1, 3), (7, 4, 1, 3), (9, 2, 1, 2), (15, 2, 1, 0), (21, 4, 1, 2), (35, 4, 1, 0),
+];
+
+// Every row's codes are ones the hardware has, its P1 fits QDIV's 8 bits,
+// its factors make its P, and the even dividers come first.
+const _: () = {
+    let mut i = 0;
+    while i < DIVIDERS.len() {
+        let (p, pdiv, p1, kdiv) = DIVIDERS[i];
+        assert!(p0_of(pdiv) != 0 && p2_of(kdiv) != 0 && p1 >= 1 && p1 <= 0xFF);
+        assert!(p0_of(pdiv) * p1 * p2_of(kdiv) == p);
+        assert!(i == 0 || DIVIDERS[i - 1].0 % 2 == 0 || p % 2 == 1);
+        i += 1;
+    }
+};
+
 /// How far the DCO may be from its central frequency, in 0.01%.
 const ABOVE_MAX: u64 = 100;
 const BELOW_MAX: u64 = 600;
@@ -61,11 +117,12 @@ impl Wrpll {
     /// divider puts the DCO in range.
     pub fn for_hdmi(clock_khz: u32) -> Option<Wrpll> {
         let afe_hz = u64::from(clock_khz) * 1000 * 5;
-        // (deviation, divider, central): the best so far.
-        let mut best: Option<(u64, u32, u32)> = None;
-        for dividers in [&EVEN[..], &ODD[..]] {
-            for &p in dividers {
-                for &central in &CENTRALS_MHZ {
+        // (deviation, divider row, central row): the best so far.
+        let mut best: Option<(u64, usize, usize)> = None;
+        // Odd dividers only when no even one fits.
+        for odd in [0, 1] {
+            for (row, &(p, ..)) in DIVIDERS.iter().enumerate().filter(|(_, d)| d.0 % 2 == odd) {
+                for (c, &(central, _)) in CENTRALS.iter().enumerate() {
                     let dco = afe_hz * u64::from(p);
                     let central_hz = u64::from(central) * 1_000_000;
                     let (deviation, allowed) = if dco >= central_hz {
@@ -74,18 +131,18 @@ impl Wrpll {
                         (10_000 * (central_hz - dco) / central_hz, BELOW_MAX)
                     };
                     if deviation <= allowed && best.is_none_or(|(d, _, _)| deviation < d) {
-                        best = Some((deviation, p, central));
+                        best = Some((deviation, row, c));
                     }
                 }
             }
-            // Odd dividers only when no even one fits.
             if best.is_some() {
                 break;
             }
         }
-        let (_, p, central) = best?;
-        let (p0, p1, p2) = split(p)?;
-        Some(Wrpll { dco_hz: afe_hz * u64::from(p), central_mhz: central, p0, p1, p2 })
+        let (_, row, c) = best?;
+        let (p, pdiv, p1, kdiv) = DIVIDERS[row];
+        let (central_mhz, central_code) = CENTRALS[c];
+        Some(Wrpll { dco_hz: afe_hz * u64::from(p), central_mhz, p0: p0_of(pdiv), p1, p2: p2_of(kdiv), pdiv, kdiv, central_code })
     }
 
     /// DPLLn_CFGCR1: enabled (31), the DCO's fraction (23:9, 1/0x8000s
@@ -99,52 +156,12 @@ impl Wrpll {
     /// DPLLn_CFGCR2: QDIV ratio (15:8, P1) and mode (7, P1 not 1), KDIV
     /// (6:5, P2), PDIV (4:2, P0), the central frequency (1:0).
     pub fn cfgcr2(&self) -> u32 {
-        let kdiv = match self.p2 {
-            5 => 0,
-            2 => 1,
-            3 => 2,
-            _ => 3, // 1
-        };
-        let pdiv = match self.p0 {
-            1 => 0,
-            2 => 1,
-            3 => 2,
-            _ => 4, // 7
-        };
-        let central = match self.central_mhz {
-            9600 => 0,
-            9000 => 1,
-            _ => 3, // 8400
-        };
-        (self.p1 & 0xFF) << 8 | u32::from(self.p1 != 1) << 7 | kdiv << 5 | pdiv << 2 | central
+        (self.p1 & 0xFF) << 8 | u32::from(self.p1 != 1) << 7 | self.kdiv << 5 | self.pdiv << 2 | self.central_code
     }
 
     /// The pixel clock these settings make, in kHz (for checking).
     pub fn clock_khz(&self) -> u32 {
         (self.dco_hz / u64::from(self.p0 * self.p1 * self.p2) / 5 / 1000) as u32
-    }
-}
-
-/// A divider as P0 (1, 2, 3 or 7), P1 and P2 (1, 2, 3 or 5), as the
-/// PRM factors it.
-fn split(p: u32) -> Option<(u32, u32, u32)> {
-    if p % 2 == 0 {
-        let half = p / 2;
-        return match half {
-            1 | 2 | 3 | 5 => Some((2, 1, half)),
-            _ if half % 2 == 0 => Some((2, half / 2, 2)),
-            _ if half % 3 == 0 => Some((3, half / 3, 2)),
-            _ if half % 7 == 0 => Some((7, half / 7, 2)),
-            _ => None,
-        };
-    }
-    match p {
-        3 | 9 => Some((3, 1, p / 3)),
-        5 | 7 => Some((p, 1, 1)),
-        15 => Some((3, 1, 5)),
-        21 => Some((7, 1, 3)),
-        35 => Some((7, 1, 5)),
-        _ => None,
     }
 }
 

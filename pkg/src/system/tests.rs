@@ -645,7 +645,7 @@ fn a_record_keeps_its_links() {
     assert_eq!(read.entries, [(Kind::Directory, "bin".to_string()), (Kind::File, "bin/p".to_string()), (Kind::Link, "bin/q".to_string())]);
     assert_eq!(read.text(), text);
     assert!(Record::parse("package p\nversion 1.0.0\nsigner ab\nlinks bin/q\nmanifest\n").unwrap_err().contains("\"links\" is no kind"));
-    assert!(Record::parse("package p\nversion 1.0.0\nsigner ab\nlink ../q\nmanifest\n").is_err());
+    assert_eq!(Record::parse("package p\nversion 1.0.0\nsigner ab\nlink ../q\nmanifest\n").unwrap_err(), "not a record (../q is no path a package may have)");
 }
 
 /// A plan may change at most CHANGES_MAX files: one more is refused,

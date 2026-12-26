@@ -985,7 +985,7 @@ fn desktop() -> (Sim, Vec<vbt::Output>) {
     let m = mode_of(&DTD_1080P);
     sim.set(regs::trans_conf(t), regs::TRANS_CONF_ENABLE);
     sim.set(regs::trans_ddi_func_ctl(t), regs::ddi_func::ENABLE | regs::ddi_func::port(1) | regs::ddi_func::MODE_HDMI | regs::ddi_func::HSYNC_HIGH | regs::ddi_func::VSYNC_HIGH);
-    sim.set(regs::trans_clk_sel(t), regs::clk_sel_port(1));
+    sim.set(regs::trans_clk_sel(t).unwrap(), regs::clk_sel_port(1));
     firmware_timing(&mut sim, t, &m);
     sim.set(regs::ddi_buf_ctl(1), regs::buf::ENABLE | regs::buf::translation(9));
     sim.set(regs::DPLL_CTRL2, regs::dpll::select(1, 1) | regs::dpll::select_override(1) | regs::dpll::clock_off(2) | regs::dpll::clock_off(3) | regs::dpll::clock_off(4));
@@ -1118,7 +1118,7 @@ fn a_whole_hdmi_mode_set_follows_the_prms_sequences() {
         (regs::trans_conf(t), 0),
         (regs::ps_ctrl(0, 0), 0),
         (regs::trans_ddi_func_ctl(t), 0),
-        (regs::trans_clk_sel(t), 0),
+        (regs::trans_clk_sel(t).unwrap(), 0),
         (regs::ddi_buf_ctl(1), regs::buf::translation(9)),
         (regs::DPLL_CTRL2, pll1_for_b | regs::dpll::clock_off(1) | others_off),
         (regs::dpll::enable(1), 0),
@@ -1134,7 +1134,7 @@ fn a_whole_hdmi_mode_set_follows_the_prms_sequences() {
         (regs::dpll::cfgcr2(1), wrpll.cfgcr2()),
         (regs::dpll::enable(1), regs::dpll::ENABLE),
         (regs::DPLL_CTRL2, pll1_for_b | others_off),
-        (regs::trans_clk_sel(t), 2 << 29),
+        (regs::trans_clk_sel(t).unwrap(), 2 << 29),
         (regs::trans_htotal(t), 1649 << 16 | 1279),
         (regs::trans_hblank(t), 1649 << 16 | 1279),
         (regs::trans_hsync(t), 1429 << 16 | 1389),
@@ -1176,7 +1176,7 @@ fn a_whole_displayport_mode_set_trains_the_link() {
     let enable = [
         (regs::DPLL_CTRL1, (1 | 2 << 1) << 6),
         (regs::dpll::enable(1), regs::dpll::ENABLE),
-        (regs::trans_clk_sel(t), 3 << 29),
+        (regs::trans_clk_sel(t).unwrap(), 3 << 29),
         (regs::dp_tp_ctl(2), regs::tp::ENABLE | regs::tp::PATTERN_1 | regs::tp::ENHANCED_FRAMING),
         (regs::ddi_buf_ctl(2), regs::buf::ENABLE | regs::buf::width(4)),
         // Clock recovery at swing 1 (entry 4), as the sink asked.
@@ -1306,7 +1306,7 @@ fn generations_11_and_12_set_modes_on_their_combo_ports() {
         (regs::plane_ctl(0), 0),
         (regs::trans_conf(t), 0),
         (regs::trans_ddi_func_ctl(t), 0),
-        (regs::trans_clk_sel(t), 0),
+        (regs::trans_clk_sel(t).unwrap(), 0),
         (regs::ddi_buf_ctl(1), regs::buf::translation(9)),
         (regs::combo::tgl_dp_tp_ctl(0), 0),
         // DDI B's clock gated, then its PLL off: no other port uses it.
@@ -1330,7 +1330,7 @@ fn generations_11_and_12_set_modes_on_their_combo_ports() {
         (regs::combo::DPCLKA_CFGCR0, combo(regs::combo::clock_off(0) | regs::combo::clock_off(2), 0)),
         (regs::combo::port_cl_dw10(1), 0),
         // Tiger Lake's TRANS_CLK_SEL: DDI B plus one in 31:28.
-        (regs::trans_clk_sel(t), 2 << 28),
+        (regs::trans_clk_sel(t).unwrap(), 2 << 28),
         (regs::trans_htotal(t), 1649 << 16 | 1279),
         (regs::trans_vsync(t), 729 << 16 | 724),
         (regs::trans_ddi_func_ctl(t), regs::ddi_func::ENABLE | 2 << 27 | regs::ddi_func::MODE_HDMI | 3 << 16),
@@ -1374,7 +1374,7 @@ fn a_tiger_lake_displayport_link_trains_at_the_phys_own_level() {
         (regs::combo::PWR_WELL_CTL_DDI2, regs::well_request(2)),
         (regs::combo::cfgcr0(true, 0), settings.cfgcr0()),
         (regs::combo::cfgcr1(true, 0), settings.cfgcr1()),
-        (regs::trans_clk_sel(t), 3 << 28),
+        (regs::trans_clk_sel(t).unwrap(), 3 << 28),
         // The transcoder routed to DDI C (port, mode, lanes; not enabled)
         // before its DP_TP_CTL - the transcoder's on Tiger Lake - can
         // train the port.
@@ -1706,7 +1706,7 @@ fn an_hdmi_screen_comes_back_after_a_sleep() {
     let t = Transcoder::A;
     let enable = [
         (regs::dpll::enable(1), regs::dpll::ENABLE),
-        (regs::trans_clk_sel(t), 2 << 29),
+        (regs::trans_clk_sel(t).unwrap(), 2 << 29),
         (regs::trans_ddi_func_ctl(t), regs::ddi_func::ENABLE | 1 << 28 | regs::ddi_func::MODE_HDMI | 3 << 16),
         (regs::plane_surf(0), 0),
         (regs::trans_conf(t), regs::TRANS_CONF_ENABLE),
@@ -2120,18 +2120,26 @@ mod engine_failures {
 
     // --- GMBUS ---
 
-    /// A read past the EDID's 8-bit index, or of nothing, never starts a
-    /// cycle: no pins selected, no command, the buffer left as it was.
+    /// A read past the EDID's 8-bit index is refused as such - not a
+    /// success with nothing read - and touches nothing; a read of nothing
+    /// is a success that starts no cycle. The last byte the index reaches
+    /// is read.
     #[test]
     fn a_gmbus_read_past_the_8_bit_index_starts_no_cycle() {
         let mut sim = Sim::new();
-        sim.ddc.insert(5, edid_with(&[DTD_1080P], false));
+        let edid = edid_with(&[DTD_1080P], true);
+        sim.ddc.insert(5, edid.clone());
         let mut out = [0xAAu8; 100];
-        assert_eq!(gmbus::read_edid(&mut sim, 5, 200, &mut out), Ok(()));
+        assert_eq!(gmbus::read_edid(&mut sim, 5, 200, &mut out), Err(gmbus::Error::PastIndex));
         assert!(out.iter().all(|&b| b == 0xAA));
+        assert!(sim.writes.is_empty(), "{:?}", sim.writes);
         assert_eq!(gmbus::read_edid(&mut sim, 5, 0, &mut []), Ok(()));
-        // Only the pins left unselected, each time.
-        assert_eq!(sim.writes, [(regs::GMBUS0, 0), (regs::GMBUS0, 0)]);
+        // Only the pins left unselected.
+        assert_eq!(sim.writes, [(regs::GMBUS0, 0)]);
+        let mut last = [0u8; 1];
+        assert_eq!(gmbus::read_edid(&mut sim, 5, 255, &mut last), Ok(()));
+        assert_eq!(last[0], edid[255]);
+        assert_eq!(gmbus::read_edid(&mut sim, 5, 255, &mut [0u8; 2]), Err(gmbus::Error::PastIndex));
     }
 
     /// A controller whose data never comes (no NAK, no HW_RDY) times out,
@@ -2494,7 +2502,13 @@ mod engine_failures {
         let failed = |why| (Err(NotSet::Failed { why: Failed(why), restored: true }), true);
         // Well 2 is on already for the firmware's screen: DDI C's I/O well.
         assert_eq!(fails(Box::new(without(regs::PWR_WELL_CTL2, regs::well_state(regs::well_ddi_io(2)))), 1), failed("a display power well did not come on"));
-        assert_eq!(fails(Box::new(without(regs::DPLL_STATUS, regs::dpll::locked(2))), 0), failed("the display PLL did not lock"));
+        // The PLL (1, freed by the old screen) never locking at the new
+        // screen's 74.25 MHz, but at the old one's 148.5 again.
+        // (The same DCO makes both: the dividers tell them apart.)
+        let new_clock = pll::Wrpll::for_hdmi(74_250).unwrap().cfgcr2();
+        assert_ne!(new_clock, pll::Wrpll::for_hdmi(148_500).unwrap().cfgcr2());
+        let at_new_clock = move |sim: &mut Sim, o: u32| (o == regs::DPLL_STATUS && sim.get(regs::dpll::cfgcr2(1)) == new_clock).then(|| sim.read(o) & !regs::dpll::locked(1));
+        assert_eq!(fails(Box::new(at_new_clock), 0), failed("the display PLL did not lock"));
         assert_eq!(fails(Box::new(without(regs::dp_tp_status(2), regs::TP_STATUS_IDLE_DONE)), 1), failed("the DisplayPort idle patterns were not sent"));
         // The fuses block the old screen's enable too: not restored, and said so.
         assert_eq!(fails(Box::new(without(regs::FUSE_STATUS, regs::fuse_pg_done(2))), 0).0, Err(NotSet::Failed { why: Failed("power gate 2's fuses were not distributed"), restored: false }));
@@ -2575,8 +2589,22 @@ mod engine_failures {
         let sim = &kms.backend().registers;
         let disable = [(regs::trans_conf(t), 0), (regs::trans_ddi_func_ctl(t), 0), (regs::dp_tp_ctl(0), 0)];
         assert_eq!(in_order(&sim.register_writes(), &disable), Ok(()));
-        assert!(sim.writes_to(regs::trans_clk_sel(t)).is_empty(), "the eDP transcoder has no clock select");
+        assert_eq!(regs::trans_clk_sel(t), None, "the eDP transcoder has no clock select");
+        for other in [Transcoder::A, Transcoder::B, Transcoder::C] {
+            assert!(sim.writes_to(regs::trans_clk_sel(other).unwrap()).is_empty(), "{other:?}'s clock select written");
+        }
         assert!(sim.writes_to(regs::LCPLL1_CTL).is_empty(), "the core clock's PLL left running");
+        // The new mode goes back on through the eDP transcoder too (as
+        // Linux's i915 does: DDI A has no other), fed by pipe A, sending
+        // DisplayPort to DDI A; transcoder A is never turned on.
+        let func = sim.get(regs::trans_ddi_func_ctl(t));
+        assert_eq!(func & (regs::ddi_func::ENABLE | regs::ddi_func::MODE_MASK | regs::ddi_func::EDP_INPUT_MASK), regs::ddi_func::ENABLE | regs::ddi_func::MODE_DP_SST);
+        assert_eq!(Generation::Nine.func_port(func), Some(0));
+        assert_ne!(sim.get(regs::trans_conf(t)) & regs::TRANS_CONF_ENABLE, 0);
+        assert!(sim.writes_to(regs::trans_conf(Transcoder::A)).iter().all(|&v| v & regs::TRANS_CONF_ENABLE == 0), "transcoder A turned on");
+        assert!(sim.writes_to(regs::trans_ddi_func_ctl(Transcoder::A)).is_empty());
+        let read = kms.backend_mut().read_state();
+        assert_eq!((read.crtcs[0].connector, read.crtcs[0].mode.map(|m| m.width)), (Some(0), Some(1280)));
     }
 
     /// A laptop's panel lit on pipe B or C after a sleep: the eDP
@@ -2596,6 +2624,29 @@ mod engine_failures {
             assert!(!read.crtcs[0].active());
             assert!(kms.backend().registers.backlight_lit());
         }
+    }
+
+    /// A PLL that never locks is turned off again even though the port's
+    /// clock never got as far as choosing it. DDI D keeps PLL 1, so DDI
+    /// C's new screen takes PLL 2, which locks only once enabled a second
+    /// time: between the two (the failed try, the old screen set again on
+    /// it) it is let go.
+    #[test]
+    fn a_pll_that_never_locks_is_let_go_though_no_port_chose_it() {
+        let (mut sim, outputs) = desktop();
+        let ctrl2 = sim.get(regs::DPLL_CTRL2) & !regs::dpll::clock_off(3);
+        sim.set(regs::DPLL_CTRL2, ctrl2 | regs::dpll::select(3, 1) | regs::dpll::select_override(3));
+        let mut kms = faulty_device((sim, outputs), Generation::Nine);
+        let tries = |sim: &Sim| sim.writes_to(regs::dpll::enable(2)).iter().filter(|&&v| v & regs::dpll::ENABLE != 0).count();
+        kms.backend_mut().registers.hook = Box::new(move |sim, o| (o == regs::DPLL_STATUS && tries(sim) < 2).then(|| sim.read(o) & !regs::dpll::locked(2)));
+        let before = kms.current().clone();
+        let state = kms.backend().screen(1, 1, mode_of(&DTD_1080P));
+        assert_eq!(kms.apply(state), Err(NotSet::Failed { why: Failed("the display PLL did not lock"), restored: true }));
+        assert_eq!(kms.current(), &before);
+        let sim = &kms.backend().registers.sim;
+        let on: Vec<bool> = sim.writes_to(regs::dpll::enable(2)).iter().map(|&v| v & regs::dpll::ENABLE != 0).collect();
+        assert_eq!(on, [true, false, true], "PLL 2: tried, let go, then the old screen's");
+        assert!(sim.pll_enabled(1), "DDI D's PLL turned off");
     }
 }
 
@@ -2796,7 +2847,7 @@ mod port_failures {
         assert!(sim.writes_to(regs::combo::tgl_dp_tp_ctl(0)).is_empty(), "no training let go");
         assert!(sim.writes_to(regs::combo::dpll_enable(0)).iter().all(|v| v & regs::combo::POWER_ENABLE != 0), "DDI B's PLL kept");
         // The transcoder's clock is let go all the same.
-        assert_eq!(sim.writes_to(regs::trans_clk_sel(Transcoder::A)).first(), Some(&0));
+        assert_eq!(sim.writes_to(regs::trans_clk_sel(Transcoder::A).unwrap()).first(), Some(&0));
     }
 
     #[test]
@@ -3124,6 +3175,38 @@ mod port_failures {
         assert_eq!(w.cfgcr2() >> 5 & 3, 3);
     }
 
+    /// DPLLn_CFGCR2 read back as the hardware reads it - PDIV, QDIV and
+    /// KDIV decoded to P0, P1 and P2 - divides the DCO down to the clock
+    /// asked, for every clock the WRPLL makes from 20 to 700 MHz; and the
+    /// clocks only divider 5 made (P0 5, which PDIV cannot say) are refused.
+    #[test]
+    fn wrpll_cfgcr2_decodes_back_to_the_divider_for_every_clock() {
+        let mut used = alloc::collections::BTreeSet::new();
+        for clock in (20_000..=700_000u32).step_by(250) {
+            let Some(w) = pll::Wrpll::for_hdmi(clock) else { continue };
+            let cfgcr2 = w.cfgcr2();
+            let (p0, p1, p2) = (pll::p0_of(cfgcr2 >> 2 & 7), cfgcr2 >> 8 & 0xFF, pll::p2_of(cfgcr2 >> 5 & 3));
+            assert_eq!((p0, p1, p2), (w.p0, w.p1, w.p2), "{clock} kHz: {cfgcr2:#x}");
+            assert_eq!(cfgcr2 >> 7 & 1, u32::from(p1 != 1), "{clock} kHz: QDIV mode");
+            let p = p0 * p1 * p2;
+            assert!(pll::DIVIDERS.iter().any(|d| d.0 == p), "{clock} kHz: divider {p}");
+            assert_eq!(w.dco_hz / u64::from(p) / 5, u64::from(clock) * 1000, "{clock} kHz");
+            used.insert(p);
+        }
+        // The dividers 20-700 MHz needs, even ones and the odd 3, 7, 9.
+        assert!(used.len() > 30 && used.contains(&3) && used.contains(&7) && !used.contains(&5), "{used:?}");
+        assert_eq!(pll::Wrpll::for_hdmi(340_000), None);
+        assert!((323_000..=395_000).step_by(1000).any(|clock| pll::Wrpll::for_hdmi(clock).is_none()));
+        // Every row's codes decode to its own factors.
+        for (p, pdiv, p1, kdiv) in pll::DIVIDERS {
+            assert_eq!(pll::p0_of(pdiv) * p1 * pll::p2_of(kdiv), p);
+        }
+        // PDIV's and KDIV's codes as the PRM lists them; 0 for the codes
+        // it does not have (PDIV has no 5).
+        assert_eq!((0..8).map(pll::p0_of).collect::<Vec<_>>(), [1, 2, 3, 0, 7, 0, 0, 0]);
+        assert_eq!((0..5).map(pll::p2_of).collect::<Vec<_>>(), [5, 2, 3, 1, 0]);
+    }
+
     #[test]
     fn combo_dp_settings_exist_only_for_rates_that_divide_its_dco() {
         // eDP's intermediate 2.16 and 2.43 Gbps: 8100 MHz is no whole
@@ -3179,5 +3262,80 @@ mod port_failures {
         assert_eq!(Part::KabyY.hdmi(), Part::SkylakeY.hdmi());
         assert_ne!(Part::SkylakeY.hdmi(), Part::KabyHs.hdmi());
         assert_eq!(Part::SkylakeY.hdmi()[1], (0x0000_5012, 0xDF));
+    }
+}
+
+// --- Generation 9's PLL choice (coverage-floors-2) -------------------------
+
+mod pll_choice {
+    use super::*;
+
+    /// The desktop with DDI C's clock kept on PLL `id` by the firmware.
+    fn desktop_with_ddi_c_on(id: u8) -> Kms<IntelDisplay<Sim>> {
+        let (mut sim, outputs) = desktop();
+        let ctrl2 = sim.get(regs::DPLL_CTRL2) & !regs::dpll::clock_off(2);
+        sim.set(regs::DPLL_CTRL2, ctrl2 | regs::dpll::select(2, id) | regs::dpll::select_override(2));
+        sim.set(regs::dpll::enable(id), regs::dpll::ENABLE);
+        let mut kms = device((sim, outputs), Generation::Nine);
+        kms.backend_mut().registers.writes.clear();
+        kms
+    }
+
+    /// A PLL another port runs from is never taken: DDI C kept on PLL 2,
+    /// a new screen on pipe B (whose PLL was 2 by number) takes PLL 1,
+    /// freed by the old screen, and PLL 2 is not written at all.
+    #[test]
+    fn a_new_screen_takes_a_pll_no_other_port_uses() {
+        let mut kms = desktop_with_ddi_c_on(2);
+        let state = kms.backend().screen(1, 0, mode_of(&DTD_720P));
+        assert_eq!(kms.apply(state), Ok(()));
+        let sim = &kms.backend().registers;
+        for register in [regs::dpll::enable(2), regs::dpll::cfgcr1(2), regs::dpll::cfgcr2(2)] {
+            assert!(sim.writes_to(register).is_empty(), "PLL 2 written under DDI C: {register:#x}");
+        }
+        let ctrl2 = sim.get(regs::DPLL_CTRL2);
+        assert_eq!(ctrl2 & regs::dpll::select_mask(1), regs::dpll::select(1, 1), "DDI B on PLL 1");
+        assert_eq!(ctrl2 & regs::dpll::select_mask(2), regs::dpll::select(2, 2), "DDI C still on PLL 2");
+        assert!(sim.pll_enabled(1) && sim.pll_enabled(2));
+    }
+
+    /// PLL 1 kept by DDI C: the screen on pipe A takes PLL 2, the next
+    /// free one.
+    #[test]
+    fn the_first_free_pll_is_taken() {
+        let mut kms = desktop_with_ddi_c_on(1);
+        let state = kms.backend().screen(0, 0, mode_of(&DTD_720P));
+        assert_eq!(kms.apply(state), Ok(()));
+        let sim = &kms.backend().registers;
+        assert_eq!(sim.get(regs::DPLL_CTRL2) & regs::dpll::select_mask(1), regs::dpll::select(1, 2));
+        assert!(sim.writes_to(regs::dpll::cfgcr1(1)).is_empty(), "PLL 1 reprogrammed under DDI C");
+        assert!(sim.pll_enabled(1));
+    }
+
+    /// All three PLLs run other ports (C, D and E): the screen cannot be
+    /// lit, and nothing of theirs is touched.
+    #[test]
+    fn no_free_pll_fails_and_touches_none() {
+        let (mut sim, outputs) = desktop();
+        let mut ctrl2 = sim.get(regs::DPLL_CTRL2);
+        for (port, id) in [(2, 1), (3, 2), (4, 3)] {
+            ctrl2 = ctrl2 & !regs::dpll::clock_off(port) & !regs::dpll::select_mask(port) | regs::dpll::select(port, id) | regs::dpll::select_override(port);
+            sim.set(regs::dpll::enable(id), regs::dpll::ENABLE);
+        }
+        // DDI B's firmware clock is from PLL 1 as well (shared with C).
+        sim.set(regs::DPLL_CTRL2, ctrl2);
+        let mut kms = device((sim, outputs), Generation::Nine);
+        let before = kms.current().clone();
+        kms.backend_mut().registers.writes.clear();
+        let state = kms.backend().screen(1, 0, mode_of(&DTD_720P));
+        // The old screen needs a PLL of its own again too: not restored,
+        // and said so; what the driver keeps as current is the old.
+        assert_eq!(kms.apply(state), Err(NotSet::Failed { why: Failed("all three display PLLs are in use by other ports"), restored: false }));
+        assert_eq!(kms.current(), &before);
+        let sim = &kms.backend().registers;
+        for id in 1..=3 {
+            assert!(sim.writes_to(regs::dpll::cfgcr1(id)).is_empty(), "PLL {id} reprogrammed");
+            assert!(sim.writes_to(regs::dpll::enable(id)).iter().all(|&v| v & regs::dpll::ENABLE != 0), "PLL {id} turned off");
+        }
     }
 }

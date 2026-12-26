@@ -239,6 +239,36 @@ pub const IDS: &[(Generation, &[u16])] = &[
     (Generation::Twelve, &[0x9A40, 0x9A49, 0x9A59, 0x9A60, 0x9A68, 0x9A70, 0x9A78, 0x9AC0, 0x9AC9, 0x9AD9, 0x9AF8]),
 ];
 
+/// Generation 9's transcoder for DDI `port` fed by `pipe`: DDI A only
+/// ever from the eDP transcoder (a panel's or a DisplayPort socket's, as
+/// Linux's i915 has it), the others from the pipe's own.
+const fn transcoder_for(port: u8, pipe: usize) -> Transcoder {
+    if port == 0 {
+        Transcoder::Edp
+    } else {
+        Transcoder::for_pipe(pipe)
+    }
+}
+
+/// The PLL DPLL_CTRL2 chooses for `port`'s clock (its select field).
+const fn selected_pll(ctrl2: u32, port: u8) -> u8 {
+    ((ctrl2 & regs::dpll::select_mask(port)) >> (3 * port as u32 + 1)) as u8
+}
+
+/// Whether a port of `ports` other than `port` runs its clock from PLL
+/// `id` now: its clock on, chosen by software (DPLL_CTRL2).
+fn pll_used_by_others(ctrl2: u32, ports: u8, port: u8, id: u8) -> bool {
+    (0..ports).any(|other| {
+        other != port && ctrl2 & regs::dpll::clock_off(other) == 0 && ctrl2 & regs::dpll::select_override(other) != 0 && selected_pll(ctrl2, other) == id
+    })
+}
+
+/// The first of PLLs 1-3 no other port uses (PLL 0 is the core clock's);
+/// None if all three are (Vol 12; Linux's skl_ddi_pll_get likewise).
+fn free_pll(ctrl2: u32, ports: u8, port: u8) -> Option<u8> {
+    (1..=3).find(|&id| !pll_used_by_others(ctrl2, ports, port, id))
+}
+
 /// The generation of Intel display device `device`, if this driver takes it.
 pub fn generation(vendor: u16, device: u16) -> Option<Generation> {
     if vendor != VENDOR {
@@ -550,9 +580,7 @@ impl<R: Registers> IntelDisplay<R> {
                     read
                 }
             };
-            if pipe < PIPES {
-                state.crtcs[pipe] = CrtcState { mode: Some(mode), connector: Some(connector), encoder: Some(connector), plane: Some(pipe), framebuffer };
-            }
+            if let Some(slot) = state.crtcs.get_mut(pipe) { *slot = CrtcState { mode: Some(mode), connector: Some(connector), encoder: Some(connector), plane: Some(pipe), framebuffer } }
         }
         state
     }
@@ -782,9 +810,7 @@ impl<R: Registers> IntelDisplay<R> {
         }
         let func = r.read(regs::trans_ddi_func_ctl(t));
         r.write(regs::trans_ddi_func_ctl(t), 0);
-        if t != Transcoder::Edp {
-            r.write(regs::trans_clk_sel(t), 0);
-        }
+        if let Some(select) = regs::trans_clk_sel(t) { r.write(select, 0) }
         // A transcoder sending to no port (its function off) leaves no
         // port to let go: its field's 0 would be DDI A, the panel's.
         if func & regs::ddi_func::ENABLE == 0 {
@@ -804,14 +830,8 @@ impl<R: Registers> IntelDisplay<R> {
         r.write(regs::DPLL_CTRL2, ctrl2 | regs::dpll::clock_off(port));
         // Its PLL, if software chose one and it is not the core clock's.
         if ctrl2 & regs::dpll::select_override(port) != 0 {
-            let id = ((ctrl2 & regs::dpll::select_mask(port)) >> (3 * u32::from(port) + 1)) as u8;
-            let shared = (0..self.generation.ports()).any(|other| {
-                other != port
-                    && ctrl2 & regs::dpll::clock_off(other) == 0
-                    && ctrl2 & regs::dpll::select_override(other) != 0
-                    && (ctrl2 & regs::dpll::select_mask(other)) >> (3 * u32::from(other) + 1) == u32::from(id)
-            });
-            if id != 0 && !shared {
+            let id = selected_pll(ctrl2, port);
+            if id != 0 && !pll_used_by_others(ctrl2, self.generation.ports(), port, id) {
                 // Its lock bit is read only: not written back.
                 let enable = r.read(regs::dpll::enable(id));
                 r.write(regs::dpll::enable(id), enable & !(regs::dpll::ENABLE | regs::PLL_LOCK));
@@ -846,11 +866,11 @@ impl<R: Registers> IntelDisplay<R> {
 
     /// Everything `enable` may have turned on for `pipe` and DDI `port`,
     /// off: the plane, the transcoder, its function and clock, the port's
-    /// buffer and training, its clock, and its PLL - and a laptop's panel
-    /// (`edp`: the eDP transcoder, the panel's backlight and power).
+    /// buffer and training, its clock, and the PLL it chose if no other
+    /// port uses it - and a laptop's panel (`edp`: its backlight and
+    /// power).
     fn release(&mut self, pipe: usize, port: u8, edp: bool) {
-        let t = if edp { Transcoder::Edp } else { Transcoder::for_pipe(pipe) };
-        let id = pipe as u8 + 1;
+        let t = transcoder_for(port, pipe);
         // A panel: its backlight first; its power only once the transcoder
         // and the port have stopped (below).
         if edp {
@@ -863,17 +883,23 @@ impl<R: Registers> IntelDisplay<R> {
         r.write(regs::trans_conf(t), 0);
         let _ = wait_for(r, regs::trans_conf(t), regs::TRANS_CONF_STATE, 0, PIPE_WAIT_US);
         r.write(regs::trans_ddi_func_ctl(t), 0);
-        if !edp {
-            r.write(regs::trans_clk_sel(t), 0);
-        }
+        if let Some(select) = regs::trans_clk_sel(t) { r.write(select, 0) }
         let buf = r.read(regs::ddi_buf_ctl(port));
         r.write(regs::ddi_buf_ctl(port), buf & !(regs::buf::ENABLE | regs::buf::IDLE));
         r.write(regs::dp_tp_ctl(port), 0);
         let _ = wait_for(r, regs::ddi_buf_ctl(port), regs::buf::IDLE, regs::buf::IDLE, u64::from(BUFFER_US) * 4);
         let ctrl2 = r.read(regs::DPLL_CTRL2);
         r.write(regs::DPLL_CTRL2, ctrl2 | regs::dpll::clock_off(port));
-        let enable = r.read(regs::dpll::enable(id));
-        r.write(regs::dpll::enable(id), enable & !(regs::dpll::ENABLE | regs::PLL_LOCK));
+        // The PLL the enable chose, whether or not the port's clock got as
+        // far as using it: the port's own if its clock was on from one,
+        // else the first free one, as `enable_steps` took it.
+        let ports = self.generation.ports();
+        let using = ctrl2 & regs::dpll::clock_off(port) == 0 && ctrl2 & regs::dpll::select_override(port) != 0;
+        let id = if using { selected_pll(ctrl2, port) } else { free_pll(ctrl2, ports, port).unwrap_or(0) };
+        if id != 0 && !pll_used_by_others(ctrl2, ports, port, id) {
+            let enable = r.read(regs::dpll::enable(id));
+            r.write(regs::dpll::enable(id), enable & !(regs::dpll::ENABLE | regs::PLL_LOCK));
+        }
         if edp {
             panel::power_off(r);
         }
@@ -883,12 +909,13 @@ impl<R: Registers> IntelDisplay<R> {
         let (Some(mode), Some(connector), Some(fb)) = (crtc.mode, crtc.connector, crtc.framebuffer) else { return Ok(()) };
         let output = self.outputs[connector].clone();
         let port = output.port;
-        // A laptop's panel (k217-kms-2): the eDP transcoder, from DDI A's
-        // clock, fed by `pipe`.
+        // A laptop's panel (k217-kms-2): its power and backlight. DDI A,
+        // a panel's or a DisplayPort socket's, runs from the eDP
+        // transcoder, fed by `pipe` (Linux's i915 likewise).
         let edp = output.kind == ConnectorKind::Edp;
-        let t = if edp { Transcoder::Edp } else { Transcoder::for_pipe(pipe) };
-        // PLL 1-3: pipe A's 1 (PLL 0 is the core clock's).
-        let id = pipe as u8 + 1;
+        let t = transcoder_for(port, pipe);
+        // A PLL among 1-3 no other port uses (PLL 0 is the core clock's).
+        let id = free_pll(self.registers.read(regs::DPLL_CTRL2), self.generation.ports(), port).ok_or(Failed("all three display PLLs are in use by other ports"))?;
         let hdmi = matches!(output.kind, ConnectorKind::Hdmi | ConnectorKind::Dvi);
         let link = if hdmi { None } else { Some(self.link_for(&output, &mode).ok_or(Failed("more than the DisplayPort link carries"))?) };
         // The panel powered before its link is trained (Vol 12, "eDP
@@ -937,19 +964,17 @@ impl<R: Registers> IntelDisplay<R> {
         // 3. The port's clock from it, and the transcoder's from the port.
         let ctrl2 = r.read(regs::DPLL_CTRL2) & !(regs::dpll::clock_off(port) | regs::dpll::select_mask(port));
         r.write(regs::DPLL_CTRL2, ctrl2 | regs::dpll::select(port, id) | regs::dpll::select_override(port));
-        if !edp {
-            r.write(regs::trans_clk_sel(t), regs::clk_sel_port(port));
-        }
+        if let Some(select) = regs::trans_clk_sel(t) { r.write(select, regs::clk_sel_port(port)) }
         // DDI A's four lanes (DDI E then has none): what a panel of four
         // lanes needs; the firmware's strap is gone after a sleep.
         let a_lanes = if port == 0 && link.is_some_and(|(_, lanes)| lanes == 4) { regs::buf::A_4_LANES } else { 0 };
         // The port's lanes reversed, as the VBT says the board has them.
         let reversal = if output.board.lane_reversal { regs::buf::PORT_REVERSAL } else { 0 };
         // The eDP transcoder's input: pipe A always on (0), B 5, C 6.
-        let edp_input = match (edp, pipe) {
-            (false, _) | (true, 0) => 0,
-            (true, 1) => 5 << 12,
-            (true, _) => 6 << 12,
+        let edp_input = match (t, pipe) {
+            (Transcoder::Edp, 1) => 5 << 12,
+            (Transcoder::Edp, 2) => 6 << 12,
+            _ => 0,
         };
 
         let syncs = if mode.h_sync_positive { regs::ddi_func::HSYNC_HIGH } else { 0 } | if mode.v_sync_positive { regs::ddi_func::VSYNC_HIGH } else { 0 };
