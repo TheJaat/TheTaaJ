@@ -275,9 +275,13 @@ pub struct Dropping {
 
 impl Dropping {
     /// Begun if `message` is a DROP_CACHE: the service's count of memory
-    /// now (`used`). None for any other request (`used` not called).
+    /// now (`used`). None for any other request (`used` not called). Its
+    /// op read without the flag bits (protocol::HERE), as the request
+    /// is dispatched (serve.rs takes the mark off first, `take_here`):
+    /// a DROP_CACHE marked to be answered in place is still one.
     pub fn begin(message: &[u8], used: impl FnOnce() -> u64) -> Option<Dropping> {
-        (message.first() == Some(&crate::protocol::DROP_CACHE)).then(|| Dropping { before: used() })
+        let op = message.first().map(|&op| op & !crate::protocol::HERE);
+        (op == Some(crate::protocol::DROP_CACHE)).then(|| Dropping { before: used() })
     }
 
     /// The request served (the answer's first `length` bytes in
@@ -454,8 +458,22 @@ mod tests {
         let dropping = Dropping::begin(&message[..n], || 10).unwrap();
         assert_eq!(dropping.finish(&mut cache, |_| {}, || 20, &mut reply, 1), 9);
         assert_eq!(u64::from_le_bytes(reply[1..9].try_into().unwrap()), 0);
-        // Not a DROP_CACHE: nothing begun, nothing counted.
+        // With the flag bit (protocol::HERE): still a DROP_CACHE, begun,
+        // and its copies let go.
+        let n = Request::new(protocol::DROP_CACHE, "", 0).encode(&mut *message).unwrap();
+        protocol::mark_here(&mut message[..n]);
+        assert_eq!(message[0], protocol::DROP_CACHE | protocol::HERE);
+        assert!(cache.insert(key("e", 4096), 1, 9).is_empty());
+        let dropping = Dropping::begin(&message[..n], || 50).expect("a DROP_CACHE marked HERE is one");
+        let mut gone = Vec::new();
+        assert_eq!(dropping.finish(&mut cache, |handles| gone = handles, || 20, &mut reply, 9), 9);
+        assert_eq!((gone, cache.len()), (alloc::vec![9], 0));
+        assert_eq!(u64::from_le_bytes(reply[1..9].try_into().unwrap()), 30);
+        // Not a DROP_CACHE: nothing begun, nothing counted - nor with the
+        // flag bit.
         let n = Request::new(protocol::STAT, "", 0).encode(&mut *message).unwrap();
+        protocol::mark_here(&mut message[..n]);
+        assert_eq!(Dropping::begin(&message[..n], || panic!("counted for a STAT marked HERE")), None);
         assert_eq!(Dropping::begin(&message[..n], || panic!("counted for a STAT")), None);
         assert_eq!(Dropping::begin(&[], || panic!("counted for nothing")), None);
     }
