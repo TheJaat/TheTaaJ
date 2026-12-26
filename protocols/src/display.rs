@@ -276,7 +276,7 @@ impl Keys {
     }
 }
 
-/// From a keyboard's driver: a key code (Linux's numbering), and 1 down or 0 up.
+/// From a keyboard's driver: a key code (Linux's numbering), and 1 down or 0 up - or code 0 and 2 (KEYS_UP, K285): the driver has just started, every key it said was down is up. 4 bytes, or 5 (small-display-1): then a last byte, the driver's number (abi::display::KEY_FROM_PS2 1, KEY_FROM_VIRTIO 2, KEY_FROM_USB 3, KEY_FROM_BLUETOOTH 4; below KEY_SOURCES), so that a driver's start lets go of its own keys only. The drivers send the 5-byte form; the display takes both, reading KEY's bytes itself (`key_of`). The layout below is the 4-byte form: the IDL has no optional last field, and `Key::decode` refuses the 5th byte - growing the layout would change display's released version 1, for no reader (nothing decodes KEY through it).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Key {
     pub code: u16,
