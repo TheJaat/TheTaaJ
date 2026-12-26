@@ -199,6 +199,66 @@ They cover:
   - the SRAT's cut, both ways;
   - a short HPET.
 
+## Bugs found by review (the fifth review)
+
+The coordinator's fifth review of fb46ff59, 8cc283d and f2f7671be confirmed these: the seal's lock; a restarted power limited to its grants; the boot info read by Size; the MAXPHYADDR refusal; the MSR reads (safe on Intel); the fail-closed tables. It found two real problems, each fixed with a test or a boot check:
+
+1. **The PC's place gave chipset registers nothing refused.** The place was 0xFEC00000 to 4 GiB, less whatever was refused. That gave:
+   - AMD's SPI (0xFEC10000) and eSPI (0xFEC20000) controllers, which program the flash;
+   - AMD's AcpiMmio (0xFED80000-0xFED81FFF: PM, SMI, the watchdog);
+   - Intel's MCHBAR, DMIBAR and EPBAR (0xFED10000-0xFED1BFFF), RCBA (0xFED1C000-0xFED1FFFF) and TXT (0xFED20000-0xFED3FFFF);
+   - the flash's window (0xFF000000 to 4 GiB);
+   - all of the LAPIC's megabyte but its page.
+
+   Now:
+   - `PC_PLACES` is an allowlist: only AMD's FCH I2C controllers 0-4, a page each from 0xFEDC2000.
+   - Refusal::ChipsetWindow is a backstop by name, checked before the place. It covers the seven windows above and, where an Intel host bridge or LPC bridge says them, MCHBAR (00:00.0, 0x48), DMIBAR (0x68), EPBAR (0x40) and RCBA (00:1F.0, 0xF0), wherever firmware put them.
+   - Tests: `on_ovmfs_pc_...` (each named window refused as such, the rest of 0xFEC00000-4 GiB outside the place, AMD's I2C pages given) and `intels_chipset_says_where_its_own_registers_are`.
+   - The self-test now has 23 refusals on a PC: its free page is in the place, and its stand-ins are in a free stretch anywhere.
+   - platform64's fake controllers moved to 0xFEDC4000 and 0xFEDC6000.
+   - **AMD's GPIO is no longer given on any PC.** Its bank 0 (0xFED81500) is not page-aligned and shares AcpiMmio's page, so no grant can leave PM, SMI and the watchdog out. thermal64's GPO1 is refused there now, as a chipset register.
+2. **The seal failed open when power ran but never reached its asks** (AML that does not load, or a start that failed before it). init saw power hold the handle and did not seal it either. Now:
+   - power takes the handle at the top of its start into a guard that seals and closes it on every path out: an early error, a PSCI or SBI machine, AML that does not load, and after the asks.
+   - init seals (`seal_for`) wherever the holder will not: it could not be started or started again, it kept ending, or it was stopped.
+   - Sealing early harms nothing: init asks for a tree's nodes before power starts.
+
+The review's hardening, done:
+- **Stage 2's E820 loop**: stops at its page's 128 entries, and says the map was cut (MultiBoot.Flags bit 31, then TAAJ_MAP_CUT). An entry that ACPI 3.0 says to ignore is kept as reserved, never dropped into a hole. Test: longmode_test's cut flag.
+- **The FADT's tables**: DSDT and X_DSDT, FACS and X_FACS, all four refused (`acpi::fadt_tables`).
+- **TPM2**: every TPM2 table's CRB area and buffers, not only the first's.
+- **MCFG**: an entry whose last bus is below its first fails closed.
+- **Kept functions**: the kernel's own (its IOMMU, netdebug's card) have their ROMs and bridge windows noted too. Their BARs already were.
+- **The boot info's room**: the UEFI loader checks at compile time that 256 bytes hold TaajBootInfo_t.
+- **The paging test's limit** is its own thread's, so it never changes what a test beside it maps.
+
+**Mutants for the fifth review**: 19, all caught:
+- each of the seven chipset windows removed;
+- the ChipsetWindow rule removed;
+- the place widened back to 0xFEC00000-4 GiB, or a page short;
+- `intel_chipset`: any vendor read; MCHBAR's or RCBA's enable bit ignored; MCHBAR's upper half dropped; DMIBAR too small;
+- a backwards MCFG entry read;
+- X_DSDT or X_FACS dropped;
+- the stage-2 cut flag ignored.
+
+**Bugs found by the boots of the fifth review's fixes**:
+- platform64 expected the self-test's 22 refusals; there are 23 now, with ChipsetWindow.
+- iommu64-amd's self-test said FAILED: "no free page below 2^39, where platform devices are". QEMU's AMD-Vi is kept at 0xFED80000, 512 KiB, which takes in all of AMD's I2C window, the only place given. Where every page of the place is some fact's, the self-test's free page is now a stand-in place in its free stretch. The page it checks outside the place is never in that stretch.
+
+**Tests that do not fail first** (no host test can reach them):
+- the power guard and init's `seal_for`: power and init are programs, not host-tested. The boots show the guard: platform64's `sealed by power` after the asks, and the virt and RISC-V boots' `sealed by power` at its start. The path where AML does not load has no boot.
+- the stage-2 bound and the ACPI 3.0 entry: assembly.
+- the kept functions' ROMs: wiring.
+- the paging limit: a test-only change.
+
+**Boots after the fifth review's fixes** (this worktree, one test at a time, the kernel at 1eab5f41 and then at 4f799854, the bootloader at 6480d88). All passed in the end, and no log has the self-test's FAILED:
+- platform64: 23 refusals. GPF0 (0xFEDC4000) and I2CF (0xFEDC6000) are granted, GPH0 is outside the windows, and the handles are sealed by power. It failed once first, expecting 22.
+- thermal64: GPO1's page (0xFED81000) is refused as a chipset's own registers, and I2CA (0xFEDC2000) is granted.
+- boot64 (BIOS), boot64-uefi, quickboot64, tpm64, iommu64: 23 refusals.
+- iommu64-amd: failed first (see above), then passed with 23 refusals and 6 stand-ins after the fix.
+- aarch64: 20 refusals, sealed by power, then by init.
+- riscv64.
+- Host: kernel64 795 pass, 3 ignored; devices 192; servicefile 58+5; bootloader 545.
+
 ## Tests
 
 - **Host:**
@@ -260,7 +320,9 @@ They cover:
 - **One grant per `_CRS` range.** A controller whose ranges leave a page between them is not asked for at all: one grant of their hull would give that page too, and a device handle has one range. Intel's three communities are such a controller.
 - **SR-IOV's VF BARs** are not refused by name: the kernel reads no configuration space past byte 255, where the SR-IOV capability is. They lie in a bridge's window or a host's, which are refused; outside those they would be below 4 GiB only inside the place, where no PC puts them.
 - **Windows of PCI segments other than 0**: MCFG's ECAM of every segment is refused; their memory windows are known only from `_CRS` of their host bridges, which the kernel does not read. On a PC they are outside the place.
-- **A SharedPage rule on AMD's FCH** (item 9 of the third review): GPIO bank 0 is at 0xFED81500 and AOAC at 0xFED81E00, in one page, with IOMUX in the page before (coreboot's `acpimmio_map.h`, from memory: not confirmed against AMD's documents or a dump of a real board). Refusing that page would refuse every AMD GPIO controller, the one thing this lane gives on AMD; giving it gives AOAC's power gates too. Left until a real board's map is read: the AML names GPIO's range only, and power's driver touches only its own registers.
+- **AMD's GPIO controllers on a PC are not given** (the fifth review): their banks share AcpiMmio's page. A board whose GPIO had a page of its own would need its window added to `PC_PLACES`.
+- **AMD's UARTs and Intel's ACPI-only LPSS controllers are not in `PC_PLACES`**: no driver here wants them. Intel's LPSS I2C controllers are PCI functions and are handed out as such.
+- **A SharedPage rule on AMD's FCH** (item 9 of the third review; moot now that AMD's GPIO page is refused): GPIO bank 0 is at 0xFED81500 and AOAC at 0xFED81E00, in one page, with IOMUX in the page before (coreboot's `acpimmio_map.h`, from memory: not confirmed against AMD's documents or a dump of a real board). Refusing that page would refuse every AMD GPIO controller, the one thing this lane gives on AMD; giving it gives AOAC's power gates too. Left until a real board's map is read: the AML names GPIO's range only, and power's driver touches only its own registers.
 - **init keeps its platform handle on a PC.** The third review asked for init to drop its copy. init asks for nothing with it on a PC. It keeps it to hand to a power that is started again, which the seal limits to what was granted before, and to seal it itself if power is given up on. Dropping it would leave a restarted power with no GPIO controller at all.
 - **Item 5's busy loop has no host test**: it is init's receive buffer. platform64's `powerwatch platform` checks it: with the old init, the 64-byte message stayed queued and neither channel was closed.
 - **The firmware's own memory (EfiReservedMemoryType) is now refused**, as the third review asked. Some firmware marks chipset MMIO with that type (AMD FCH ranges around 0xFED80000 and 0xFEDC0000 on some boards). Where it does, that machine's AMD GPIO and I2C controllers are refused on a UEFI boot (`memory the firmware's map covers`, in power's line), while a BIOS boot (E820 type 2) would grant them. This fails closed, but it may leave the feature unused on some UEFI AMD laptops. Whether to give the firmware's kind inside the place is a decision for the user and MaK-WSL.
@@ -278,12 +340,12 @@ They cover:
 - **Reviewed:** each commit's staged diff, before committing. The bases were read again for the seven review findings above, the kernel half against MaK-WSL's rules (mail 589) one by one. The boots' logs were read line by line for the new paths, not only for the tests' greps.
 - **Host:** `cd kernel/kernel64 && cargo test --lib --target x86_64-unknown-linux-gnu` (794 pass, 3 ignored, after the third review's fixes); `cargo test --release` in devices (192), hid, servicefile (58 + 5), keyring and usb; the bootloader's `make -C tests` (544 checks).
 - **Boots:**
-  - `make platform64-test`: QEMU with a fake SSDT whose controllers are at 0xFEF00000, in the PC's place, where no E820 range is (they were on a pc-dimm at 4 GiB until the third review).
+  - `make platform64-test`: QEMU with a fake SSDT whose controllers are at 0xFEDC4000 and 0xFEDC6000, in AMD's FCH I2C window (the only one given since the fifth review), where no E820 range is. They were on a pc-dimm at 4 GiB until the third review, then at 0xFEF00000.
     - GPF0 (AMD GPIO, GSI 5 edge) and I2CF (AMD I2C, GSI 3) are granted.
     - GPF1 is refused: another platform device's pages.
     - GPK0 is refused: the IOAPIC's frame.
     - GPR0 is refused: the kernel's own pages.
-    - GPH0 is refused: outside the PC's place (the PCI hole).
+    - GPH0 is refused: outside the windows given (the PCI hole).
     - power seals the handles after its asks; `powerwatch platform` sends a 64-byte message, then its ask, and init closes both.
     - power says `platform devices: asked by gpio - 1 told` and `asked by i2chid - 1 told`; `powerwatch platform` at the shell is refused; gpio sets pin 0x9 and waits on its line; i2chid finds no working controller at I2CF (nothing is there) and says so.
   - `make aarch64-test`, job `pl061`: the lines of the virt boot above, the power button pressed over QMP.
