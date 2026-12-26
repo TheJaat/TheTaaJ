@@ -1209,6 +1209,7 @@ impl<D: BlockDevice, C: Crypto> Sealed<D, C> {
         let mut bad = Vec::new();
         let mut good: Option<(Block, Block)> = None;
         let mut last_error = None;
+        let mut unreadable = 0;
         for copy in 0..self.copies {
             if good.is_some() && !all {
                 break;
@@ -1217,6 +1218,7 @@ impl<D: BlockDevice, C: Crypto> Sealed<D, C> {
             let mut sealed = empty_block();
             if let Err(error) = self.inner.read_block(at, &mut sealed) {
                 last_error = Some(error);
+                unreadable += 1;
                 continue;
             }
             let mut bytes = sealed.clone();
@@ -1230,14 +1232,15 @@ impl<D: BlockDevice, C: Crypto> Sealed<D, C> {
         }
         let Some((sealed, bytes)) = good else {
             counts.lost = 1;
-            // A copy unreadable by the disk and none that opens: the disk's
-            // error - the unread one may be whole, so this is not known to
-            // be damage (a mount passes a slot over for damage only,
-            // taajfs-fallback-1). Every copy read and none opening: the
-            // seal's.
+            // A copy unreadable by the disk and none that opens: for a
+            // read, the disk's error - the unread one may be whole, so
+            // this is not known to be damage (a mount passes a slot over
+            // for damage only, taajfs-fallback-1). The scrub (`all`)
+            // counts it lost and goes on, as it did, unless no copy was
+            // read at all. Every copy read and none opening: the seal's.
             return match last_error {
-                Some(error) => Err(error),
-                None => Ok((None, counts)),
+                Some(error) if !all || unreadable == self.copies => Err(error),
+                _ => Ok((None, counts)),
             };
         };
         // The same sealed bytes in every copy: the bad ones written again.

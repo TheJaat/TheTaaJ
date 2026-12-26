@@ -1802,7 +1802,12 @@ impl<D: BlockDevice> Volume<D> {
         // else the one before it, which nothing since has written over.
         if wanted.is_none() {
             if let [Some(a), Some(b)] = slots_read {
-                let live = crate::check::live_slot(&mut device, &a, &b);
+                // A record the device did not give: refused with its
+                // error, never the older slot for it (taajfs-fallback-1).
+                let live = match crate::check::live_slot(&mut device, &a, &b) {
+                    Ok(live) => live,
+                    Err((number, error)) => return Err((device, sealed_error(number, error))),
+                };
                 best = Some(if live == 0 { (SUPER_A, a) } else { (SUPER_B, b) });
             }
         }
@@ -19049,6 +19054,67 @@ mod tests {
         device.blocks[older as usize][0] ^= 1;
         let mut v = Volume::mount(device).unwrap();
         assert_eq!(contents(&mut v, "third"), b"3", "neither record holds: the newest slot");
+    }
+
+    /// The newest slot's record, or a block it lists, not given by the
+    /// device (an I/O error; a user's key not loaded): no slot picked -
+    /// the mount refuses with the device's error and writes nothing, and
+    /// fsck refuses too, where the older slot taken would lose the newer
+    /// commit for good at the next commit (taajfs-fallback-1). A seal
+    /// that does not hold there is damage: the older slot, as a bad
+    /// record always gave - and the device answering again, the newest.
+    #[test]
+    fn a_record_the_device_does_not_give_is_refused_not_passed_over() {
+        struct Failing(MemDevice, u32, &'static str);
+        impl BlockDevice for Failing {
+            fn read_block(&mut self, number: u32, buffer: &mut Block) -> core::result::Result<(), DeviceError> {
+                if number == self.1 {
+                    return Err(DeviceError::new(self.2));
+                }
+                self.0.read_block(number, buffer)
+            }
+            fn write_block(&mut self, number: u32, buffer: &Block) -> core::result::Result<(), DeviceError> {
+                self.0.write_block(number, buffer)
+            }
+            fn flush(&mut self) -> core::result::Result<(), DeviceError> {
+                self.0.flush()
+            }
+        }
+        let base = recording_base(TOTAL);
+        let mut v = Volume::mount(MemDevice { blocks: base, writes_left: None }).unwrap();
+        v.put("second", b"2").unwrap();
+        v.put("third", b"3").unwrap();
+        let newest = v.superblock().record().unwrap().0;
+        let device = v.into_device();
+        let (listed, _) = CommitRecord::parse(&device.blocks[newest as usize]).unwrap().blocks[0];
+        for (block, what) in [(newest, "the record"), (listed, "a block the record lists")] {
+            for words in ["the disk did not answer", crate::seal::KEY_ABSENT] {
+                let failing = || Failing(MemDevice { blocks: device.blocks.clone(), writes_left: Some(0) }, block, words);
+                match Volume::mount(failing()) {
+                    Err(Error::Device(error)) if words != crate::seal::KEY_ABSENT => assert!(error.to_string().contains("did not answer")),
+                    Err(Error::Locked) if words == crate::seal::KEY_ABSENT => {}
+                    Err(other) => panic!("{what}, {words}: another error: {other}"),
+                    Ok(v) => panic!("{what}, {words}: mounted slot {} generation {}", v.slot, v.sb.generation),
+                }
+                assert!(Volume::mount_newest(failing()).is_err(), "{what}, {words}: mount_newest");
+                let mut f = failing();
+                let refused = crate::check::slots_why(&mut f).unwrap_err();
+                assert!(refused.contains("cannot be read"), "{refused}");
+                assert!(crate::check::check(&mut f).is_err(), "{what}, {words}: fsck checked a slot");
+                let Err((back, _)) = crate::check::repair(failing()) else { panic!("{what}, {words}: repaired") };
+                assert!(back.0.blocks == device.blocks, "{what}, {words}: written");
+            }
+            // A seal that does not hold: damage - passed over, as before.
+            let failing = Failing(MemDevice { blocks: device.blocks.clone(), writes_left: None }, block, crate::seal::SEAL_FAILED);
+            let mut v = Volume::mount(failing).unwrap();
+            assert!(v.lookup("third").is_err(), "{what}: the newest slot taken over a seal that does not hold");
+            assert_eq!(contents(&mut v, "second"), b"2");
+            let mut f = Failing(MemDevice { blocks: device.blocks.clone(), writes_left: None }, block, crate::seal::SEAL_FAILED);
+            let (slots, live, _) = crate::check::slots_why(&mut f).unwrap();
+            assert_eq!(slots[live].number, v.slot, "{what}: fsck and the mount agree");
+        }
+        let mut v = Volume::mount(device).unwrap();
+        assert_eq!(contents(&mut v, "third"), b"3");
     }
 
     // ---- taajfs-fallback-1: the older slot when the newer's root or map

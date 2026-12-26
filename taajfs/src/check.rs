@@ -1077,34 +1077,64 @@ impl Report {
 /// (`CommitRecord`) is what its pointer says, was written for its
 /// generation, and every block it lists holds what it says. A slot with
 /// no record has nothing to show: true. (A commit of a volume that keeps
-/// copies has none: see `Volume::commit_now`.)
+/// copies has none: see `Volume::commit_now`.) A block that cannot be
+/// read counts as not holding here; `record_read` tells the two apart.
 pub fn record_holds<D: BlockDevice>(device: &mut D, sb: &Superblock) -> bool {
+    record_read(device, sb).unwrap_or(false)
+}
+
+/// `record_holds`, with a block the device did not give (an I/O error, a
+/// user's key not loaded) told apart from one that does not hold: Err,
+/// the block's number and the device's error (taajfs-fallback-1). A seal
+/// that does not hold (`seal::SEAL_FAILED`) is damage: Ok(false), as a
+/// checksum that does not match is.
+pub fn record_read<D: BlockDevice>(device: &mut D, sb: &Superblock) -> core::result::Result<bool, (u32, crate::device::DeviceError)> {
     let Some((number, check)) = sb.record() else {
-        return true;
+        return Ok(true);
     };
+    if number >= sb.total_blocks {
+        return Ok(false);
+    }
     let mut block = empty_block();
-    if number >= sb.total_blocks || device.read_block(number, &mut block).is_err() || block_check(&block) != check {
-        return false;
+    let read = |device: &mut D, number: u32, block: &mut Block| match device.read_block(number, block) {
+        Ok(()) => Ok(true),
+        Err(error) if error.what == crate::seal::SEAL_FAILED => Ok(false),
+        Err(error) => Err((number, error)),
+    };
+    if !read(device, number, &mut block)? || block_check(&block) != check {
+        return Ok(false);
     }
     let Some(record) = CommitRecord::parse(&block) else {
-        return false;
+        return Ok(false);
     };
-    record.generation == sb.generation
-        && record.blocks.iter().all(|&(number, check)| {
-            number < sb.total_blocks && number != SUPER_A && number != SUPER_B && device.read_block(number, &mut block).is_ok() && block_check(&block) == check
-        })
+    if record.generation != sb.generation {
+        return Ok(false);
+    }
+    for &(number, check) in record.blocks.iter() {
+        if number >= sb.total_blocks || number == SUPER_A || number == SUPER_B {
+            return Ok(false);
+        }
+        if !read(device, number, &mut block)? || block_check(&block) != check {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 /// Which of two valid slots a mount takes: the newer whose commit landed
 /// whole (`record_holds`); on a tie, slot A. If neither did - damage, not
 /// a commit cut short, which leaves the slot before it whole - the newer.
-pub fn live_slot<D: BlockDevice>(device: &mut D, a: &Superblock, b: &Superblock) -> usize {
+/// Err: a block of a record that had to be read could not be (the block,
+/// the device's error): no slot is picked - the older taken for a disk
+/// that did not answer would lose the newer commit for good at the next
+/// commit, with no damage seen (taajfs-fallback-1).
+pub fn live_slot<D: BlockDevice>(device: &mut D, a: &Superblock, b: &Superblock) -> core::result::Result<usize, (u32, crate::device::DeviceError)> {
     let (newer, older) = if b.generation > a.generation { (1, 0) } else { (0, 1) };
     let sbs = [a, b];
-    if record_holds(device, sbs[newer]) || !record_holds(device, sbs[older]) {
-        newer
+    if record_read(device, sbs[newer])? || !record_read(device, sbs[older])? {
+        Ok(newer)
     } else {
-        older
+        Ok(older)
     }
 }
 
@@ -1211,7 +1241,7 @@ pub fn slots_why<D: BlockDevice>(device: &mut D) -> core::result::Result<([Slot;
         }
     }
     let live = match (slots[0].sb, slots[1].sb) {
-        (Some(a), Some(b)) => live_slot(device, &a, &b),
+        (Some(a), Some(b)) => live_slot(device, &a, &b).map_err(|(number, error)| format!("which slot is live cannot be told: block {number} of a commit record cannot be read ({error}) - a mount refuses the volume too"))?,
         (Some(_), None) => return Ok((slots, 0, None)),
         (None, Some(_)) => return Ok((slots, 1, None)),
         (None, None) => return Err("no valid superblock in either slot".to_string()),

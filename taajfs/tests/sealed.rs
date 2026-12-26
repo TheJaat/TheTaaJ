@@ -1265,7 +1265,17 @@ fn a_seal_tree_piece_unreadable_in_one_copy_is_read_from_the_other_and_in_both_i
     for piece in &places {
         damaged.blocks[piece[1] as usize][7] ^= 1;
     }
-    let failing = Failing { inner: damaged, bad: places.iter().map(|p| p[0]).collect() };
+    // The scrub, on the same disk: each such piece counted lost, and it
+    // goes on - it does not stop at the first (as it did before). Every
+    // copy unread: the disk's error still.
+    let unread: HashSet<u32> = places.iter().map(|p| p[0]).collect();
+    let mut sealed = Sealed::open(Failing { inner: damaged.clone_blocks(), bad: unread.clone() }, crypto.clone(), |_, _, w| unwrap(&WRAPPING, w)).unwrap();
+    let counts = sealed.scrub_seals().expect("the scrub goes on past a piece unread in one copy");
+    assert!(counts.lost >= 1, "{counts:?}");
+    let all: HashSet<u32> = places.iter().flatten().copied().collect();
+    let mut sealed = Sealed::open(Failing { inner: start.clone_blocks(), bad: all }, crypto.clone(), |_, _, w| unwrap(&WRAPPING, w)).unwrap();
+    assert!(sealed.scrub_seals().is_err(), "no copy of the root read: the disk's error");
+    let failing = Failing { inner: damaged, bad: unread };
     match Sealed::open(failing, crypto.clone(), |_, _, w| unwrap(&WRAPPING, w)).map(Volume::mount) {
         Err(_) => {}
         Ok(Err(Error::Device(error))) => assert!(error.to_string().contains("unreadable"), "{error}"),

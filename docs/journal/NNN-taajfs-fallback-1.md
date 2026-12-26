@@ -111,6 +111,10 @@ The same holds for a damaged directory deep in a newer tree whose map reads: the
 - **Reviewer's notes, both paths into a permanent fallback:**
   - `Volume::read_checked_into`: a block with the wrong checksum is read again from the medium; when that re-read failed with a device error, it reported `Checksum`. Now the device's error (`sealed_error`). Test: `a_reread_the_device_refuses_is_its_error_not_a_checksum`.
   - `seal.rs read_piece`: one copy of a seal-tree piece unreadable and the other not opening gave "not opened" (damage). Now the disk's error: the unread copy may be whole. Test: an added case in tests/sealed.rs's `a_seal_tree_piece_unreadable_in_one_copy_...` (the mount refuses with the disk's error, or mounts without falling back and the read is the disk's error).
+- **Found by the re-review (third commit): the scrub stopped at a seal-tree piece unread in one copy.** The `read_piece` change above returned the disk's error for the scrub too (`all`), so `scrub_seals` stopped where it used to count the piece lost and go on. Fix: the disk's error for a read (mount, file reads); the scrub counts it lost and goes on, unless no copy was read at all (an error, as before). Test: the sealed.rs case scrubs that disk (Ok, `lost >= 1`) and one with every copy unread (Err).
+- **Found by the re-review (third commit), there before this branch: a record the device did not give passed the newer slot over.** `check::record_holds` took a read error on the newer slot's record (or a block it lists) for "does not hold", so `live_slot` picked the older slot - for password, kept-key and plain mounts alike - and the next commit made it permanent, silently.
+  - Fix: `check::record_read` tells the two apart: Ok(false) for a block that does not hold (a checksum, a mismatch, `SEAL_FAILED`), Err (the block and the device's error) for one not read (an I/O error, `KEY_ABSENT`). `live_slot` returns that Err; `Volume::open` then refuses with the device's error (`sealed_error`: `Device` or `Locked`), writing nothing, and `slots_why` (so fsck, dump, repair) refuses with words. `record_holds` stays as the bool, a read error counted as not holding, for the tests that use it.
+  - Test: `a_record_the_device_does_not_give_is_refused_not_passed_over`: for the newest record and for a block it lists, each with an I/O error and with `KEY_ABSENT`: the mount refuses (`Device` / `Locked`), so does `mount_newest`, `slots_why` and `check` refuse, `repair` refuses with not one block written. A `SEAL_FAILED` there passes the newer slot over as a bad record always did, fsck agreeing; the device answering, the newest slot.
 - `check::repair`'s comment said "nothing committed then" for an Err; with mends, rounds and a fallback's commit before a later failure, that was not true. It now says what stays done.
 
 ## Tests
@@ -159,9 +163,15 @@ The 14th (the other slot's superblock checked before trying it) lived because th
 - F7 `mount_newest` calling `mount`: lived against the fileserver test alone (the newer-superblock check refuses the fallen-back pick anyway, a second guard); caught by `mount_newest_takes_the_newest_or_nothing` (the error is then not the root's `Checksum`) when run with it.
 - F8 `DiskStore::mount_newest` as `mount`: caught by the fileserver test. F9 the newer-superblock check off: caught by `mount_newest_takes_the_newest_or_nothing`.
 
-Whole suites after the fixes: taajfs (488 + 24 + 26 + 12 + 1), tools/tfstool-rs (4 + 20 + 13), fileserver (262 + 7 + 3 + 6 + 0): all pass.
+Re-review fixes, 8 more (G1-G8), each alone, all caught: the scrub stopping at a piece unread in one copy (G1), going on with no copy read (G2), a read going on with a copy unread (G3) - by the sealed.rs case; a record's read error counted as not holding (G4), a seal failure on a record counted unread (G5), a listed block's read error not counted (G6), `open` picking a slot on a record error (G7), fsck picking one (G8) - by `a_record_the_device_does_not_give_is_refused_not_passed_over`.
+
+Whole suites after the re-review fixes: taajfs (490 + 24 + 26 + 12 + 1), tools/tfstool-rs (4 + 20 + 13), fileserver (262 + 7 + 3 + 6 + 0): all pass.
+
+Whole suites after the first review fixes: taajfs (488 + 24 + 26 + 12 + 1), tools/tfstool-rs (4 + 20 + 13), fileserver (262 + 7 + 3 + 6 + 0): all pass.
 
 ### Boots
+
+After the re-review fixes: `make quickboot64-test` (shell in 1.541 s), `tfscrypt64-test`, `fstools64-test` and `power64-test` passed.
 
 After the review fixes: `make quickboot64-test` (shell in 2.232 s), `tfscrypt64-test`, `fstools64-test`, `power64-test` and `crypt-restart64-test` (the kept key's path in fs) passed.
 
@@ -197,7 +207,7 @@ Crash safety first: a disk that lies about its flushes, which TaajFS cannot prev
 
 ## Testing note
 
-    cd taajfs && cargo test fall_back falls_back falls_forward refused_at clean_refusal no_fallback locked_block good_copy lying deeper_in wrong_bytes reread mount_newest unreadable_in_one_copy
+    cd taajfs && cargo test fall_back falls_back falls_forward refused_at clean_refusal no_fallback locked_block good_copy lying deeper_in wrong_bytes reread mount_newest unreadable_in_one_copy record_the_device
     cd tools/tfstool-rs && cargo test a_newer_root_that_does_not_read
     cd fileserver && cargo test kept_key
     make quickboot64-test fsbench64-test fstools64-test power64-test tfscrypt64-test crypt-restart64-test
@@ -221,3 +231,8 @@ It says `1 of 1 runs recovered`, with fsck's `fell back: slot B (generation N-1)
   - `mount_newest` hands back the device on every refusal, and loads quotas only after the slot check (no write: `load_quotas` reads).
   - fs: on a refused kept-key mount the region is recovered from the cache (`into_device().into_inner()`), the key forgotten, and the locked loop entered as for a key that does not open.
   - `read_piece`'s `unreadable` counter is gone: any unread copy now gives the disk's error when none opens.
+- Reviewed (re-review fixes): the third diff re-read as a reviewer.
+  - `record_read` checks the record's checksum, generation and every listed block in the same order as before; only the read error's outcome changed.
+  - `live_slot`'s `?` on the older record is reached only when the newer does not hold: a newer record that holds never needs the older one read, as before.
+  - `Volume::open` returns the device on the refusal, before any write; `mount_slot` passes no tried slot, so `mount` does not fall back from it.
+  - `read_piece`: `unreadable` back, for the scrub's "no copy read at all".
