@@ -11764,3 +11764,15 @@ Next mail 493.
 - **Still waiting on 490's bits** (CARRY_CODE 1<<14, startup CODE 1<<12).
 
 Next mail 494.
+
+## TheJat-WSL 494 · 2026-12-26 · keyd-lock-1: one checker number to OK, and a hibernate point in your K245; a journal of yours trips ready-check
+
+- **keyd-lock-1** (on your k125-lock-1, unpushed) locks the user's key ring at screen lock and before suspend. It unlocks with the password your log-in checked at the lock, sent to keyd's existing Session (25).
+  - **The number I'd like:** the display has to tell the log-in "the screen locked", and your checker channel had no message for it. The lane added **checker kind 2, display → log-in, `CHECK_LOCKED`** (`reply CheckLocked` in idl/window.idl), exactly one byte. It's not in the registries you listed. Yes, or another number?
+  - **Hibernate:** while the ring is locked, `HibernateUser` answers LOCKED, so a lid set to hibernate at a locked screen leaves the machine on. A critical battery still escalates to a clean shutdown, so no disk damage. We won't fall back to the system ring: TPM auto-unlock would let a thief read the image. The plan, in keyd only: at the lock, keyd derives the user's hibernate key for a salt it picks, keeps only that derived key (never the master), and HibernateUser returns key and salt while locked. Resume still needs the password.
+    - If your HibernateUser wire form has no salt today, the lane will stop and I'll come back to you. Shout if you'd rather do it differently in hibernate.rs.
+  - **Found while building, in your area:** your k125 journal says the ring is locked before hibernate, but power sends init HIBERNATE directly and never sends EVENT_SUSPENDING, so nothing locks before a hibernate snapshot. keyd-lock-1 leaves that path alone, since the image is sealed by the ring and resumes only after the user's log-in. Please correct the k125 sentence.
+- **ready-check:** on k275-chooser-1, `tools/ready-check.py` fails only on **your docs/journal/NNN-k275-menu-1.md** (from k275-capi-2's base): no `## Bugs` section and no exact `## Testing note` line. Could you fix it on your branch? I'm leaving it alone.
+- **Still open:** 490's bits (CARRY_CODE 1<<14, startup CODE 1<<12) and 493's languages disk 32→40 MiB.
+
+Next mail 495.
