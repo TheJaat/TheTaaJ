@@ -31,7 +31,8 @@
 //! counts whole raw clocks (19.2 or 24 MHz, SFUSE_STRAP's bit 8), its
 //! period in 0xC8254 and its duty in 0xC8258, 32 bits each (Linux's i915:
 //! intel_pps.c's "cycle delay moved from PP_DIVISOR to PP_CONTROL",
-//! cnp_hz_to_pwm). Which PCH is chosen by the graphics' PCI id (`Pch::of`).
+//! cnp_hz_to_pwm). Which PCH: its ISA bridge's id, as init hands it to igfx
+//! (`Pch::of_isa_bridge`); the graphics' id only where that is not known.
 //!
 //! Every write to PP_CONTROL carries the unlock key in 31:16 (Vol 2c:
 //! the sequencer's registers are locked otherwise; a PCH without the lock
@@ -52,14 +53,28 @@ pub enum Pch {
 }
 
 impl Pch {
-    /// The PCH of generation 9 device `device` (its PCI id): Coffee Lake's
-    /// (0x3E9x, 0x3EAx - Whiskey Lake's too - and Amber Lake's 0x87CA) and
-    /// Comet Lake's (0x9Bxx) are Cannon Point; Skylake's and Kaby Lake's
-    /// Sunrise Point. A board pairing a Coffee Lake with a 200-series
-    /// chipset (Z370), or a Comet Lake with a 400-series H410/B460 (CMP-V,
-    /// Sunrise Point inside), is taken for Cannon Point: the PCH's own id
-    /// is not this driver's to read (i915 reads the ISA bridge's, and
-    /// falls back to this same table).
+    /// Coffee Lake's graphics (0x3E9x, 0x3EAx - Whiskey Lake's too - and
+    /// Amber Lake's 0x87CA) and Comet Lake's (0x9Bxx) guess Cannon Point;
+    /// Skylake's and Kaby Lake's Sunrise Point. Wrong for a Coffee Lake on
+    /// a Z370 (Kaby Point) or a Comet Lake on H410/B460 (Comet Point V):
+    /// `of_isa_bridge` first.
+    /// The PCH whose ISA bridge (PCI class 06, subclass 01, Intel's) has
+    /// device id `device`, as Linux's intel_pch_type reads it (the id's
+    /// top nine bits): Sunrise Point 0xA100 and 0x9D00 (LP), Kaby Point
+    /// 0xA280, and Comet Point V 0xA380 ("based on KBP") are Sunrise
+    /// Point to software; Cannon Point 0xA300 and 0x9D80 (LP), Comet
+    /// Point 0x0280 and 0x0680 are Cannon Point. None for another.
+    pub fn of_isa_bridge(device: u16) -> Option<Pch> {
+        match device & 0xFF80 {
+            0xA100 | 0x9D00 | 0xA280 | 0xA380 => Some(Pch::Spt),
+            0xA300 | 0x9D80 | 0x0280 | 0x0680 => Some(Pch::Cnp),
+            _ => None,
+        }
+    }
+
+    /// The PCH guessed from the graphics' own id, for a machine whose ISA
+    /// bridge is not known (a virtual machine's, or none said: i915's
+    /// intel_virt_detect_pch, the same table).
     pub fn of(device: u16) -> Pch {
         match device & 0xFF00 {
             0x3E00 | 0x9B00 => Pch::Cnp,

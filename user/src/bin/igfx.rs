@@ -52,6 +52,11 @@
 //!      aperture)
 //!   2  the requests
 //!   3  to init: "framebuffer", the description, and the memory
+//! before them, when init found the PCH's ISA bridge, the arguments
+//! (abi::startup::ARGUMENTS): `pch=DDDD`, its PCI device id in hex - the
+//! PCH numbers the GMBUS pins and has the panel's registers (k217-kms-2's
+//! second review: guessed from the graphics' id, Coffee and Comet Lake on
+//! a Kaby Point or Comet Point V board were taken for Cannon Point).
 
 #![no_std]
 #![no_main]
@@ -128,6 +133,14 @@ struct Started {
     aperture: Handle,
 }
 
+/// The PCH init named (`pch=DDDD`), if it did and it is one generation 9
+/// knows.
+fn pch_argument() -> Option<(u16, intel::panel::Pch)> {
+    let arguments = taaj::arguments();
+    let id = arguments.iter().find_map(|word| u16::from_str_radix(word.strip_prefix("pch=")?, 16).ok())?;
+    intel::panel::Pch::of_isa_bridge(id).map(|pch| (id, pch))
+}
+
 fn start(device: Handle) -> Result<Started, &'static str> {
     let ids = config(device, 0, 4);
     let (vendor, id) = (ids as u16, (ids >> 16) as u16);
@@ -174,7 +187,18 @@ fn start(device: Handle) -> Result<Started, &'static str> {
     // panel is left as it is (`vdd_on` writes nothing then).
     let panel_named = from_vbt.as_ref().map_or(true, |outputs| outputs.iter().any(|o| o.internal || o.port == 0));
     let vdd = generation == intel::Generation::Nine && panel_named && intel::panel::vdd_on(&mut r);
-    let outputs = intel::probe(&mut r, generation, from_vbt.as_deref());
+    // The PCH: its ISA bridge's id from init, else guessed from ours.
+    let pch = match pch_argument() {
+        Some((_, pch)) => pch,
+        None => {
+            let guess = intel::panel::Pch::of(id);
+            if generation == intel::Generation::Nine {
+                println!("[igfx] the PCH not named: taken for {guess:?} from the graphics' id");
+            }
+            guess
+        }
+    };
+    let outputs = intel::probe(&mut r, generation, pch, from_vbt.as_deref());
     let panel_found = outputs.iter().any(|o| o.kind == devices::kms::ConnectorKind::Edp);
     if vdd && !panel_found {
         intel::panel::vdd_off(&mut r);
@@ -193,7 +217,7 @@ fn start(device: Handle) -> Result<Started, &'static str> {
     let mut display = IntelDisplay::new(r, generation, outputs, memory);
     // Generation 9's drive tables and panel registers by part and PCH.
     display.part = intel::buf_trans::Part::of(id);
-    display.pch = intel::panel::Pch::of(id);
+    display.pch = pch;
     // A panel's forced VDD: let go if no mode comes to light it.
     if vdd && panel_found {
         display.vdd_forced();
@@ -257,7 +281,9 @@ fn set(kms: &mut Kms<IntelDisplay<Mapped>>, asked: &str) -> Result<FramebufferIn
 }
 
 fn main() -> i64 {
-    let (Some(device), Some(requests), Some(to_init)) = (taaj::startup_handle(0), taaj::startup_handle(1), taaj::startup_handle(2)) else {
+    // The arguments' channel, when init gives one, comes first.
+    let first = u64::from(taaj::arguments_channel().is_some());
+    let (Some(device), Some(requests), Some(to_init)) = (taaj::startup_handle(first), taaj::startup_handle(first + 1), taaj::startup_handle(first + 2)) else {
         println!("[igfx] started without its handles");
         return 1;
     };

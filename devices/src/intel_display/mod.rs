@@ -166,18 +166,36 @@ impl Generation {
     }
 
     /// The GMBUS pin pair of a port's DDC when the VBT does not say: on
-    /// generation 9's PCH (Sunrise Point and Cannon Point), DDI B on pins
-    /// 5, C on 4, D on 6 (Vol 2c GMBUS0); on Ice Point and Tiger Point,
-    /// the combo ports' 1-3 and the Type-C ports' from 9.
-    pub const fn ddc_pin(self, port: u8) -> u8 {
-        match (self, port) {
-            (Generation::Nine, 1) => 5,
-            (Generation::Nine, 2) => 4,
-            (Generation::Nine, 3) => 6,
-            (Generation::Nine, _) => 0,
-            (Generation::Eleven, 0..=1) | (Generation::Twelve, 0..=2) => port + 1,
-            (Generation::Eleven, p) => 9 + p - 2,
-            (Generation::Twelve, p) => 9 + p - 3,
+    /// Sunrise Point, DDI B on pins 5, C on 4, D on 6 (Vol 2c GMBUS0); on
+    /// Cannon Point B on 1, C on 2, D on 4 (k217-kms-2's second review:
+    /// it numbers them anew - i915's gmbus_pins_cnp); on Ice Point and
+    /// Tiger Point, the combo ports' 1-3 and the Type-C ports' from 9.
+    pub const fn ddc_pin(self, pch: panel::Pch, port: u8) -> u8 {
+        match (self, pch, port) {
+            (Generation::Nine, panel::Pch::Spt, 1) => 5,
+            (Generation::Nine, panel::Pch::Spt, 2) => 4,
+            (Generation::Nine, panel::Pch::Spt, 3) => 6,
+            (Generation::Nine, panel::Pch::Cnp, 1) => 1,
+            (Generation::Nine, panel::Pch::Cnp, 2) => 2,
+            (Generation::Nine, panel::Pch::Cnp, 3) => 4,
+            (Generation::Nine, _, _) => 0,
+            (Generation::Eleven, _, 0..=1) | (Generation::Twelve, _, 0..=2) => port + 1,
+            (Generation::Eleven, _, p) => 9 + p - 2,
+            (Generation::Twelve, _, p) => 9 + p - 3,
+        }
+    }
+
+    /// The GMBUS pin pair a VBT's DDC pin number means: the same number,
+    /// but on generation 9 with Cannon Point its 3 is pin 4 and its 4 pin
+    /// 3 (i915's cnp_ddc_pin_map, "sic" in both), and a number it does not
+    /// list is none (0: the port's own then).
+    pub const fn vbt_ddc_pin(self, pch: panel::Pch, vbt_pin: u8) -> u8 {
+        match (self, pch, vbt_pin) {
+            (Generation::Nine, panel::Pch::Cnp, 3) => 4,
+            (Generation::Nine, panel::Pch::Cnp, 4) => 3,
+            (Generation::Nine, panel::Pch::Cnp, 1..=2) => vbt_pin,
+            (Generation::Nine, panel::Pch::Cnp, _) => 0,
+            _ => vbt_pin,
         }
     }
 
@@ -314,10 +332,15 @@ pub const STOLEN_KEPT: u64 = 8 << 20;
 /// port tried - DisplayPort by asking its AUX channel for a sink, HDMI by
 /// asking GMBUS for an EDID on the port's default pins (DDI B-D, where
 /// SFUSE_STRAP says one is wired, on generation 9). Each monitor's EDID
-/// read.
-pub fn probe<R: Registers>(r: &mut R, generation: Generation, from_vbt: Option<&[vbt::Output]>) -> Vec<Output> {
+/// read. `pch` numbers the GMBUS pins (generation 9).
+pub fn probe<R: Registers>(r: &mut R, generation: Generation, pch: panel::Pch, from_vbt: Option<&[vbt::Output]>) -> Vec<Output> {
     let mut found = Vec::new();
-    let mut try_port = |r: &mut R, port: u8, dp: bool, hdmi: bool, internal: bool, pin: u8, board: Board| {
+    let mut try_port = |r: &mut R, port: u8, dp: bool, hdmi: bool, internal: bool, pin: u8, mut board: Board| {
+        // The lane reversal the firmware left set counts as the VBT's
+        // (i915's saved_port_bits): a board without a VBT, or with one
+        // older than version 184, keeps it (k217-kms-2's second review).
+        // Only at a boot: a sleep clears it, and then the VBT alone says.
+        board.lane_reversal |= r.read(regs::ddi_buf_ctl(port)) & regs::buf::PORT_REVERSAL != 0;
         // Generations 11-12: a combo port's AUX channel has its own power
         // well (k217-kms-2), requested before it is asked - a request
         // only, nothing the screen depends on.
@@ -350,7 +373,10 @@ pub fn probe<R: Registers>(r: &mut R, generation: Generation, from_vbt: Option<&
     match from_vbt {
         Some(outputs) => {
             for o in outputs {
-                let pin = if o.ddc_pin != 0 { o.ddc_pin } else { generation.ddc_pin(o.port) };
+                let pin = match generation.vbt_ddc_pin(pch, o.ddc_pin) {
+                    0 => generation.ddc_pin(pch, o.port),
+                    pin => pin,
+                };
                 let board = Board { hdmi_level: o.hdmi_level, lane_reversal: o.lane_reversal, low_vswing: o.low_vswing };
                 try_port(r, o.port, o.dp, o.hdmi, o.internal, pin, board);
             }
@@ -360,7 +386,7 @@ pub fn probe<R: Registers>(r: &mut R, generation: Generation, from_vbt: Option<&
             for port in 0..generation.ports() {
                 let wired = generation != Generation::Nine || port == 0 || straps & regs::strap_present(port) != 0;
                 if wired {
-                    try_port(r, port, true, port != 0, port == 0, generation.ddc_pin(port), Board::default());
+                    try_port(r, port, true, port != 0, port == 0, generation.ddc_pin(pch, port), Board::default());
                 }
             }
         }

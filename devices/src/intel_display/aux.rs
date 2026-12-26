@@ -28,6 +28,8 @@ pub mod dpcd {
     /// Lanes in 4:0; bit 7, enhanced framing.
     pub const MAX_LANE_COUNT: u32 = 0x002;
     pub const ENHANCED_FRAMING: u8 = 1 << 7;
+    /// MAX_LANE_COUNT's bit 6: the sink takes training pattern 3 (DP 1.2).
+    pub const TPS3_SUPPORTED: u8 = 1 << 6;
     /// TRAINING_AUX_RD_INTERVAL (6:0): how long the source waits before
     /// it reads the lanes' status in training - 0 the default (100 us in
     /// clock recovery, 400 us in equalization), else 4 ms times it (DP
@@ -42,6 +44,8 @@ pub mod dpcd {
     /// Pattern 1 or 2, scrambling off (bit 5).
     pub const PATTERN_1: u8 = 0x21;
     pub const PATTERN_2: u8 = 0x22;
+    /// Pattern 3, scrambling off (as i915 sends TPS2 and TPS3).
+    pub const PATTERN_3: u8 = 0x23;
     pub const PATTERN_OFF: u8 = 0x00;
     pub const TRAINING_LANE0_SET: u32 = 0x103;
     pub const LANE0_1_STATUS: u32 = 0x202;
@@ -214,6 +218,8 @@ pub struct Sink {
     pub enhanced_framing: bool,
     /// TRAINING_AUX_RD_INTERVAL's value (k217-kms-2's review): 0-4.
     pub aux_rd_interval: u8,
+    /// It takes training pattern 3 for equalization (DPCD 0x002 bit 6).
+    pub tps3: bool,
 }
 
 impl Sink {
@@ -259,7 +265,7 @@ pub fn sink<R: Registers>(r: &mut R, port: u8) -> Option<Sink> {
     }
     // Values above 4 are reserved: the longest defined is used.
     let aux_rd_interval = (caps[dpcd::TRAINING_AUX_RD_INTERVAL as usize] & 0x7F).min(4);
-    Some(Sink { revision: caps[0], max_bw_code: caps[1], max_lanes: lanes, enhanced_framing: caps[2] & dpcd::ENHANCED_FRAMING != 0, aux_rd_interval })
+    Some(Sink { revision: caps[0], max_bw_code: caps[1], max_lanes: lanes, enhanced_framing: caps[2] & dpcd::ENHANCED_FRAMING != 0, aux_rd_interval, tps3: caps[2] & dpcd::TPS3_SUPPORTED != 0 })
 }
 
 /// The DDI_BUF_TRANS entry for a swing and pre-emphasis level (Vol 12,
@@ -281,7 +287,7 @@ pub const MAX_SWING: u8 = 2;
 /// What link training needs of the port: pattern and level changes on the
 /// source's side, through the same registers.
 pub trait Source<R> {
-    /// Sends training pattern `pattern` (regs::tp::PATTERN_1/2).
+    /// Sends training pattern `pattern` (regs::tp::PATTERN_1/2/3).
     fn pattern(&mut self, r: &mut R, pattern: u32);
     /// Drives the lanes at DDI_BUF_TRANS entry `entry`.
     fn level(&mut self, r: &mut R, entry: u8);
@@ -350,9 +356,13 @@ pub fn train<R: Registers, S: Source<R>>(r: &mut R, source: &mut S, port: u8, si
     if !recovered {
         return Err(TrainingFailed::ClockRecovery);
     }
-    // Channel equalization: up to 5 tries.
-    source.pattern(r, regs::tp::PATTERN_2);
-    write(r, port, dpcd::TRAINING_PATTERN_SET, &[dpcd::PATTERN_2]).map_err(aux)?;
+    // Channel equalization, up to 5 tries: on pattern 3 where the sink
+    // takes it (i915's intel_dp_training_pattern: every source here can
+    // send it; DP 1.2 asks for it at HBR2, and an HBR2 sink may lock only
+    // to it - k217-kms-2's second review), else pattern 2.
+    let (pattern, told) = if sink.tps3 { (regs::tp::PATTERN_3, dpcd::PATTERN_3) } else { (regs::tp::PATTERN_2, dpcd::PATTERN_2) };
+    source.pattern(r, pattern);
+    write(r, port, dpcd::TRAINING_PATTERN_SET, &[told]).map_err(aux)?;
     for _ in 0..5 {
         r.delay_us(sink.equalization_us());
         let status = lane_status(r, port).map_err(aux)?;

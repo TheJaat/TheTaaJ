@@ -18,9 +18,12 @@
 //! them: the desktop and halo (H/S), the U (ULT) and the Y (ULX) parts of
 //! Skylake, and of Kaby Lake - whose tables Coffee Lake, Whiskey Lake,
 //! Comet Lake and Amber Lake use. The third column of i915's tables (the
-//! I/O current boost, DISPIO_CR_TX_BMU_CR0) is not written: the boost
-//! the firmware left is kept (it is not reset to anything harmful). The
-//! entries with bit 31 set in their first word are the boosted ones.
+//! I/O current boost, DISPIO_CR_TX_BMU_CR0 at 0x6C00C, three bits per
+//! port from bit 8, a disable bit per port from 23) is not written: at a
+//! boot the firmware's stays; after a sleep the register's reset value is
+//! not known here, so the entries with bit 31 set in their first word -
+//! the ones i915 gives a boost of 3 - may drive weaker than Intel meant
+//! (not done; the journal says so).
 
 /// One entry: DDI_BUF_TRANS_LO, DDI_BUF_TRANS_HI.
 pub type Entry = (u32, u32);

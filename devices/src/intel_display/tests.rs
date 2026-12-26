@@ -82,6 +82,9 @@ struct Sink {
     /// and - on Tiger Lake - the transcoder routed to the port: a sink
     /// recovers its clock only from a pattern it receives.
     wire: u8,
+    /// It says it takes training pattern 3, and at HBR2 its channels
+    /// equalize only on it (DP 1.2: a source shall use TPS3 there).
+    tps3: bool,
 }
 
 impl Sink {
@@ -90,7 +93,7 @@ impl Sink {
         dpcd.insert(0x000, 0x12);
         dpcd.insert(0x001, max_bw);
         dpcd.insert(0x002, lanes | 0x80);
-        Sink { dpcd, edid, i2c_offset: 0, wants_swing: 0, broken: false, defer: false, alternating: false, adjust_reads: 0, wire: 0 }
+        Sink { dpcd, edid, i2c_offset: 0, wants_swing: 0, broken: false, defer: false, alternating: false, adjust_reads: 0, wire: 0, tps3: false }
     }
 
     fn get(&self, address: u32) -> u8 {
@@ -104,8 +107,11 @@ impl Sink {
         let pattern = self.get(0x102) & 3;
         let swing = self.get(0x103) & 3;
         let cr = !self.broken && !self.alternating && swing >= self.wants_swing && pattern != 0 && self.wire != 0;
+        // Equalization on the pattern it was told and receives: 2, or 3
+        // if it takes 3 - the only one an HBR2 link of a TPS3 sink locks to.
+        let eq = pattern >= 2 && self.wire == pattern && (pattern == 2 || self.tps3) && !(self.tps3 && self.get(0x100) == 0x14 && pattern != 3);
         let nibble = if cr {
-            if pattern == 2 && self.wire == 2 {
+            if eq {
                 0x7
             } else {
                 0x1
@@ -122,7 +128,7 @@ impl Sink {
         match address {
             0x202 => two(0),
             0x203 => two(2),
-            0x204 => u8::from(cr && pattern == 2 && self.wire == 2),
+            0x204 => u8::from(cr && eq),
             0x206 | 0x207 => adjust | adjust << 4,
             _ => self.get(address),
         }
@@ -330,6 +336,7 @@ impl Sim {
         match tp {
             Some(ctl) if ctl & regs::tp::ENABLE != 0 && ctl & regs::tp::PATTERN_MASK == regs::tp::PATTERN_1 => 1,
             Some(ctl) if ctl & regs::tp::ENABLE != 0 && ctl & regs::tp::PATTERN_MASK == regs::tp::PATTERN_2 => 2,
+            Some(ctl) if ctl & regs::tp::ENABLE != 0 && ctl & regs::tp::PATTERN_MASK == regs::tp::PATTERN_3 => 3,
             _ => 0,
         }
     }
@@ -342,7 +349,18 @@ impl Sim {
         let ctl = self.get(regs::ddi_buf_ctl(port));
         let reversed = self.reversed & 1 << port != 0;
         let filled = self.generation != Generation::Nine || self.get(buf_trans::trans_lo(port, entry)) != 0;
-        ctl & regs::buf::ENABLE != 0 && (ctl & regs::buf::PORT_REVERSAL != 0) == reversed && filled
+        // A combo PHY's lanes (generations 11-12): each the link uses
+        // powered up in PORT_CL_DW10 - the link's lane i is the PHY's
+        // 3 - i when reversed.
+        let lanes = (ctl >> 1 & 7) as u8 + 1;
+        let down = self.get(regs::combo::port_cl_dw10(port)) >> 4 & 0xF;
+        let powered = self.generation == Generation::Nine || !self.combo_ports(port) || (0..lanes).all(|i| down & 1 << if reversed { 3 - i } else { i } == 0);
+        ctl & regs::buf::ENABLE != 0 && (ctl & regs::buf::PORT_REVERSAL != 0) == reversed && filled && powered
+    }
+
+    /// Whether DDI `port` has a combo PHY on this generation.
+    fn combo_ports(&self, port: u8) -> bool {
+        self.generation != Generation::Nine && self.generation.combo_port(port)
     }
 
     /// Whether an HDMI monitor on DDI `port` shows a picture: the port
@@ -796,7 +814,7 @@ fn a_displayport_sinks_dpcd_and_edid_are_read_over_aux() {
     sink.defer = true;
     sim.sinks.insert(2, sink);
     // Deferred once, then answered.
-    assert_eq!(aux::sink(&mut sim, 2), Some(aux::Sink { revision: 0x12, max_bw_code: 0x14, max_lanes: 4, enhanced_framing: true, aux_rd_interval: 0 }));
+    assert_eq!(aux::sink(&mut sim, 2), Some(aux::Sink { revision: 0x12, max_bw_code: 0x14, max_lanes: 4, enhanced_framing: true, aux_rd_interval: 0, tps3: false }));
     let (bytes, n) = aux::edid(&mut sim, 2).unwrap();
     assert_eq!(&bytes[..n], &edid[..]);
     // A request's bytes as the data registers hold them: a native read of
@@ -982,7 +1000,7 @@ fn firmware_plane(sim: &mut Sim, pipe: usize, width: u32, height: u32, surf: u32
 
 fn device(machine: (Sim, Vec<vbt::Output>), generation: Generation) -> Kms<IntelDisplay<Sim>> {
     let (mut sim, outputs) = machine;
-    let found = probe(&mut sim, generation, Some(&outputs));
+    let found = probe(&mut sim, generation, panel::Pch::Spt, Some(&outputs));
     let display = IntelDisplay::new(sim, generation, found, MEMORY);
     let now = display.shown().clone();
     Kms::new(display, now)
@@ -1017,12 +1035,12 @@ fn the_outputs_are_found_and_the_firmwares_mode_read() {
     // straps say it is wired (C and D are not).
     let (mut sim, _) = laptop();
     sim.set(regs::SFUSE_STRAP, regs::strap_present(1));
-    let found = probe(&mut sim, Generation::Nine, None);
+    let found = probe(&mut sim, Generation::Nine, panel::Pch::Spt, None);
     assert_eq!(found.iter().map(|o| (o.port, o.kind)).collect::<Vec<_>>(), [(0, ConnectorKind::Edp), (1, ConnectorKind::Hdmi)]);
     // A firmware timing no EDID has is added to the connector's modes.
     let (mut sim, outputs) = laptop();
     sim.sinks.get_mut(&0).unwrap().edid = edid_with(&[DTD_720P], false);
-    let found = probe(&mut sim, Generation::Nine, Some(&outputs));
+    let found = probe(&mut sim, Generation::Nine, panel::Pch::Spt, Some(&outputs));
     let display = IntelDisplay::new(sim, Generation::Nine, found, MEMORY);
     let read = display.shown().crtcs[0].mode.unwrap();
     assert_eq!((read.clock_khz, read.width, read.h_total), (0, 1920, 2200));
@@ -1221,7 +1239,7 @@ fn what_the_hardware_cannot_do_is_refused_with_nothing_written() {
     assert_eq!(refused(&mut kms, dp), "its pixel clock is over the display's core clock");
     kms.backend_mut().cdclk_khz = 675_000;
     // A one-lane RBR sink: 1080p does not fit.
-    let narrow = aux::Sink { revision: 0x12, max_bw_code: 0x06, max_lanes: 1, enhanced_framing: false, aux_rd_interval: 0 };
+    let narrow = aux::Sink { revision: 0x12, max_bw_code: 0x06, max_lanes: 1, enhanced_framing: false, aux_rd_interval: 0, tps3: false };
     kms.backend_mut().outputs[1].sink = Some(narrow);
     let dp = kms.backend().screen(0, 1, mode_of(&DTD_1080P));
     assert_eq!(refused(&mut kms, dp), "more than the DisplayPort link carries");
@@ -1540,7 +1558,7 @@ fn woken(mut sim: Sim, outputs: &[vbt::Output], generation: Generation) -> Kms<I
     assert!(!bringup::core_up(&mut sim, generation));
     bringup::start_core(&mut sim, generation).unwrap();
     let vdd = panel::vdd_on(&mut sim);
-    let found = probe(&mut sim, generation, Some(outputs));
+    let found = probe(&mut sim, generation, panel::Pch::Spt, Some(outputs));
     if vdd && !found.iter().any(|o| o.kind == ConnectorKind::Edp) {
         panel::vdd_off(&mut sim);
     }
@@ -1732,7 +1750,7 @@ fn a_laptops_panel_is_lit_again_after_a_sleep() {
     // Without VDD its AUX does not answer: no panel found.
     let mut dark = sim_clone(&sim);
     bringup::start_core(&mut dark, Generation::Nine).unwrap();
-    assert!(probe(&mut dark, Generation::Nine, Some(&outputs)).iter().all(|o| o.kind != ConnectorKind::Edp));
+    assert!(probe(&mut dark, Generation::Nine, panel::Pch::Spt, Some(&outputs)).iter().all(|o| o.kind != ConnectorKind::Edp));
     let mut kms = woken(sim, &outputs, Generation::Nine);
     assert_eq!(kms.backend().outputs[0].kind, ConnectorKind::Edp);
     assert!(kms.backend().registers.panel_vdd(), "VDD kept on for the mode set");
@@ -1874,4 +1892,90 @@ fn a_flip_waits_for_the_vertical_blank() {
     // Not aligned for a linear surface: refused before anything.
     let crooked = Framebuffer { address: (16 << 20) + 4096, ..second };
     assert_eq!(kms.flip(0, crooked), Err(crate::kms::FlipRefused::NotSameShape));
+}
+
+// --- k217-kms-2's second review ------------------------------------------------
+
+#[test]
+fn a_reversed_narrow_link_on_a_combo_phy_powers_its_own_lanes() {
+    // Tiger Lake's DDI C wired reversed (the VBT says so): a sink of one
+    // lane, then of two. The link's lane 0 is the PHY's lane 3, so the
+    // lanes left powered are 3 (one) and 3-2 (two); powering 1-3 or 2-3
+    // down, as for an unreversed port, left the link dark.
+    for (lanes, down) in [(1u8, 0x7u32), (2, 0x3)] {
+        let (mut sim, _) = tiger_lake_desktop();
+        sim.reversed = 1 << 2;
+        sim.sinks.insert(2, Sink::new(0x14, lanes, edid_with(&[DTD_1080P, DTD_720P], false)));
+        let outputs = vbt::outputs(&vbt::build(&[vbt::child(0x60D2, vbt::dvo::HDMI_B, 5, 8), vbt::reversed(vbt::child(0x68C6, vbt::dvo::DP_C, 0, 0))])).unwrap();
+        let mut kms = device((sim, outputs), Generation::Twelve);
+        assert_eq!(kms.apply(kms_screen(&kms, 0, 1, &DTD_720P)), Ok(()), "{lanes} lane(s)");
+        let sim = &kms.backend().registers;
+        assert_eq!(sim.get(regs::combo::port_cl_dw10(2)) & regs::combo::LANES_DOWN_MASK, down << 4, "{lanes} lane(s)");
+        assert!(sim.get(regs::ddi_buf_ctl(2)) & regs::buf::PORT_REVERSAL != 0);
+    }
+    // Not reversed: 1-3 and 2-3 down, as before.
+    assert_eq!((regs::combo::lanes_down(1, false), regs::combo::lanes_down(2, false), regs::combo::lanes_down(4, true)), (0xE << 4, 0xC << 4, 0));
+}
+
+#[test]
+fn the_firmwares_lane_reversal_is_kept_without_the_vbts_word() {
+    // The firmware lit nothing on DDI C but left its buffer's reversal
+    // set; the VBT (or its absence) says nothing of it: kept all the same.
+    let (mut sim, outputs) = desktop();
+    sim.reversed = 1 << 2;
+    sim.set(regs::ddi_buf_ctl(2), regs::buf::PORT_REVERSAL);
+    let mut kms = device((sim, outputs), Generation::Nine);
+    assert!(kms.backend().outputs[1].board.lane_reversal);
+    assert_eq!(kms.apply(kms_screen(&kms, 0, 1, &DTD_1080P)), Ok(()));
+    assert!(kms.backend().registers.writes_to(regs::ddi_buf_ctl(2)).iter().all(|v| v & regs::buf::PORT_REVERSAL != 0));
+}
+
+#[test]
+fn cannon_points_gmbus_pins_are_its_own() {
+    // A Coffee Lake desktop (Cannon Point): its HDMI monitor on DDI B
+    // answers on GMBUS pin 1, not Sunrise Point's 5 - without a VBT, and
+    // with one whose HDMI_D says pin 3 (Cannon Point's pin 4, i915's
+    // cnp_ddc_pin_map) and whose HDMI_B says 1.
+    let (mut sim, _) = desktop();
+    let edid = sim.ddc.remove(&5).unwrap();
+    sim.ddc.insert(1, edid.clone());
+    sim.set(regs::SFUSE_STRAP, regs::strap_present(1));
+    let found = probe(&mut sim, Generation::Nine, panel::Pch::Cnp, None);
+    assert_eq!(found.iter().map(|o| (o.port, o.kind, o.ddc_pin)).collect::<Vec<_>>(), [(1, ConnectorKind::Hdmi, 1)]);
+    let (mut sim, _) = desktop();
+    sim.ddc.remove(&5);
+    sim.ddc.insert(1, edid.clone());
+    sim.ddc.insert(4, edid);
+    let outputs = vbt::outputs(&vbt::build(&[vbt::child(0x60D2, vbt::dvo::HDMI_B, 1, 8), vbt::child(0x60D2, vbt::dvo::HDMI_D, 3, 8)])).unwrap();
+    let found = probe(&mut sim, Generation::Nine, panel::Pch::Cnp, Some(&outputs));
+    assert_eq!(found.iter().map(|o| (o.port, o.ddc_pin)).collect::<Vec<_>>(), [(1, 1), (3, 4)]);
+    // Sunrise Point's own numbers, unchanged.
+    assert_eq!((Generation::Nine.ddc_pin(panel::Pch::Spt, 1), Generation::Nine.vbt_ddc_pin(panel::Pch::Spt, 3)), (5, 3));
+    assert_eq!((Generation::Nine.vbt_ddc_pin(panel::Pch::Cnp, 4), Generation::Nine.vbt_ddc_pin(panel::Pch::Cnp, 5)), (3, 0));
+    // The PCH by its ISA bridge: a Z370 (Kaby Point) and an H410 (Comet
+    // Point V) are Sunrise Point; a Z390 and a Comet Lake U's Cannon.
+    use panel::Pch;
+    assert_eq!((Pch::of_isa_bridge(0xA2C9), Pch::of_isa_bridge(0xA3C8), Pch::of_isa_bridge(0xA305), Pch::of_isa_bridge(0x0284)), (Some(Pch::Spt), Some(Pch::Spt), Some(Pch::Cnp), Some(Pch::Cnp)));
+    assert_eq!((Pch::of_isa_bridge(0x9D4E), Pch::of_isa_bridge(0x9D84), Pch::of_isa_bridge(0x0685), Pch::of_isa_bridge(0x7000)), (Some(Pch::Spt), Some(Pch::Cnp), Some(Pch::Cnp), None));
+}
+
+#[test]
+fn an_hbr2_sink_that_takes_pattern_3_equalizes_on_it() {
+    // Two lanes: 1080p (32 bits a pixel) needs HBR2. The sink says it takes pattern 3, and
+    // at HBR2 locks only to it.
+    let (mut sim, outputs) = desktop();
+    let mut sink = Sink::new(0x14, 2, edid_with(&[DTD_1080P, DTD_720P], false));
+    sink.tps3 = true;
+    sink.dpcd.insert(0x002, 2 | 0x80 | 0x40);
+    sim.sinks.insert(2, sink);
+    let mut kms = device((sim, outputs), Generation::Nine);
+    assert_eq!(kms.backend().outputs[1].sink.map(|s| s.tps3), Some(true));
+    assert_eq!(kms.apply(kms_screen(&kms, 0, 1, &DTD_1080P)), Ok(()));
+    let sim = &kms.backend().registers;
+    assert!(sim.writes_to(regs::dp_tp_ctl(2)).iter().any(|v| v & regs::tp::PATTERN_MASK == regs::tp::PATTERN_3));
+    assert_eq!(sim.sinks[&2].get(0x100), 0x14);
+    // A sink without it: pattern 2, as before.
+    let mut kms = device(desktop(), Generation::Nine);
+    assert_eq!(kms.apply(kms_screen(&kms, 0, 1, &DTD_1080P)), Ok(()));
+    assert!(kms.backend().registers.writes_to(regs::dp_tp_ctl(2)).iter().all(|v| v & regs::tp::PATTERN_MASK != regs::tp::PATTERN_3));
 }

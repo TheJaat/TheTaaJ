@@ -176,7 +176,7 @@ impl<R: Registers> IntelDisplay<R> {
 
         // 4. The PHY's lanes, and the transcoder's clock from the port.
         let dw10 = r.read(combo::port_cl_dw10(port)) & !combo::LANES_DOWN_MASK;
-        r.write(combo::port_cl_dw10(port), dw10 | combo::lanes_down(lanes));
+        r.write(combo::port_cl_dw10(port), dw10 | combo::lanes_down(lanes, output.board.lane_reversal));
         r.write(regs::trans_clk_sel(t), self.generation.clk_sel_port(port));
 
         let syncs = if mode.h_sync_positive { regs::ddi_func::HSYNC_HIGH } else { 0 } | if mode.v_sync_positive { regs::ddi_func::VSYNC_HIGH } else { 0 };

@@ -310,6 +310,9 @@ pub mod tp {
     pub const PATTERN_2: u32 = 1 << 8;
     pub const IDLE: u32 = 2 << 8;
     pub const NORMAL: u32 = 3 << 8;
+    /// Training pattern 3, for equalization where the sink can take it
+    /// (DP 1.2's TPS3; i915's DP_TP_CTL_LINK_TRAIN_PAT3).
+    pub const PATTERN_3: u32 = 4 << 8;
     pub const PATTERN_MASK: u32 = 7 << 8;
 }
 pub const fn dp_tp_status(port: u8) -> u32 {
@@ -718,11 +721,18 @@ pub mod combo {
         base + 0x28
     }
     pub const LANES_DOWN_MASK: u32 = 0xF << 4;
-    /// The lanes powered down for a width: lanes 1-3 for one, 2-3 for two.
-    pub const fn lanes_down(lanes: u8) -> u32 {
-        match lanes {
-            1 => 0xE << 4,
-            2 => 0xC << 4,
+    /// The lanes powered down for a width: lanes 1-3 for one, 2-3 for
+    /// two - or, with the port's lanes reversed (DDI_BUF_CTL's
+    /// PORT_REVERSAL), the link's lane 0 is the PHY's lane 3, so 0-2 for
+    /// one and 0-1 for two (i915's intel_combo_phy_power_up_lanes:
+    /// PWR_DOWN_LN_2_1_0, PWR_DOWN_LN_1_0; k217-kms-2's second review:
+    /// a reversed narrow link powered its own lanes down).
+    pub const fn lanes_down(lanes: u8, reversed: bool) -> u32 {
+        match (lanes, reversed) {
+            (1, false) => 0xE << 4,
+            (2, false) => 0xC << 4,
+            (1, true) => 0x7 << 4,
+            (2, true) => 0x3 << 4,
             _ => 0,
         }
     }
