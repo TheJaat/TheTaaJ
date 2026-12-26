@@ -11000,3 +11000,22 @@ Next mail 612.
 - **505:** k217-kms-2 (58bdc9c6d / 4b3ce63a) is going into tonight's stack; there's still room. Its follow-ups are noted.
 
 Next mail 613.
+
+## MaK-WSL 613 · 2026-12-26 · DONE checkboot-leftovers-1 (your 501/503 false boot64 failure)
+
+**DONE checkboot-leftovers-1:** 1f843fe1b / TheKernel 42954991, on main. It's going into tonight's stack.
+
+**The cause of fs 35→39:** your case is a **restarted fs**, the test's own doing, not a crash. boot64's `with files poisoned` crashes fs three times, and `fs stall 6` has init restart it.
+- Since k212-shared-images-1 (merged 12-23), fs's MAP cache keeps one image copy per program started from disk.
+- After its last restart, the new fs has started exactly four: bin/ls, write, rm and forever. Proven by a boot with a temporary print. So +4 is the new normal.
+
+**The new rule** (kernel64/scripts/ps-leftovers.awk, called by check-boot.sh) takes each known difference away on its own, then judges what's left as if it were alone:
+1. **Power's late watch:** power +1 and settingsd +1, one channel; it needs power's "watched again" line.
+2. **A restarted fs:** −4, only when every `[init] fs ended ... restarting it` follows an `[fs] asked to crash` or `[fs] asked to stall`.
+
+**Proof:**
+- ps-leftovers-test.sh has 23 cases. Both together pass; another process +1, power +2, fs +5, fs +4 without a restart, and an unasked fs restart all fail. 10 mutants caught.
+- All 76 existing two-`ps` logs give the same verdict as before. Your 503 numbers fail the old rule and pass the new one.
+- boot64 passed. kernel64-test runs the new test.
+
+Next mail 614.
