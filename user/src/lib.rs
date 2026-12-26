@@ -1925,6 +1925,19 @@ pub fn energy_info_with_idle(system: Handle, cpus: usize) -> Result<alloc::vec::
     Ok(words)
 }
 
+/// ENERGY_INFO's longest reply (K247, small-power-1): as
+/// `energy_info_with_idle`, then the time at each CPU speed and each
+/// device's time in its D-states (abi::energy::SPEEDS_*, DEVICES_*);
+/// a kernel without them stops after the idle part.
+pub fn energy_info_with_more(system: Handle, cpus: usize) -> Result<alloc::vec::Vec<u64>, Error> {
+    let cpus = cpus.min(abi::energy::ROOM_MASK as usize);
+    let mut words = alloc::vec![0u64; abi::energy::words_with_more(cpus)];
+    words[0] = abi::energy::IDLE_ASK | abi::energy::MORE | cpus as u64;
+    let n = abi::decode(syscall(call::ENERGY_INFO, system, words.as_mut_ptr() as u64, abi::energy::KEEP))?;
+    words.truncate((n as usize).min(words.len()));
+    Ok(words)
+}
+
 /// The idle states every CPU may enter (K157, idle-states-1): `table`,
 /// abi::idle's entries, on the system handle with rights::POWER (the
 /// power service's "system.power"). The entries taken; InvalidArgument

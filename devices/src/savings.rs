@@ -12,8 +12,9 @@
 //!   interrupt), and needs none: it is the baseline.
 //! - **Throttling** (K157's T-states): `_TSS` gives each state's power;
 //!   the saving now is the full clock's less the state in force's.
-//! - **The speed cap** (passive cooling, `_TPC`): no residency at each
-//!   speed is told to user space yet, so its saving is not worked out.
+//! - **The speed cap** (passive cooling, `_TPC`): its saving is in the
+//!   time at each speed, which `energy` reads from the kernel itself and
+//!   says before these lines (`power_time`, small-power-1).
 //! - **What is drawn**, all items together: the battery's rate (`_BST`)
 //!   and the CPU package's power (RAPL), where either is measured.
 //!
@@ -96,7 +97,7 @@ pub fn throttling(table: Option<&[u8]>, state: u64, taken: bool, cap: u64) -> Op
 
 /// The speed cap's line, while there is one (1-99 %).
 pub fn cap(percent: u64) -> Option<String> {
-    (1..100).contains(&percent).then(|| format!("speed cap: {percent} % of the fastest - its saving not worked out (no time at each speed is told yet)"))
+    (1..100).contains(&percent).then(|| format!("speed cap: {percent} % of the fastest - its saving is in the speeds' lines (the time at each speed)"))
 }
 
 /// What is drawn now, measured: the batteries' rate while discharging
@@ -169,7 +170,7 @@ mod tests {
         assert_eq!(throttling(Some(&t), 0, false, 100).unwrap(), "throttling: not done by the kernel (it refused the T-states)");
         assert_eq!(throttling(None, 1, true, 100), None);
         assert_eq!(throttling(Some(&[]), 0, true, 100), None);
-        assert_eq!(cap(94).unwrap(), "speed cap: 94 % of the fastest - its saving not worked out (no time at each speed is told yet)");
+        assert_eq!(cap(94).unwrap(), "speed cap: 94 % of the fastest - its saving is in the speeds' lines (the time at each speed)");
         assert_eq!((cap(100), cap(0)), (None, None));
         assert_eq!(drawn(true, 10_000, None), ["drawn: 10000 mW from the battery now (the firmware's _BST) - all items together"]);
         assert_eq!(drawn(false, 10_000, Some(4_205)), ["drawn: the CPU package 4.20 W the last second (RAPL)"]);
