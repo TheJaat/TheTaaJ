@@ -113,6 +113,25 @@ The third review confirmed the second round's ordering of DATA and UNWANTED on o
 - **A lost UNWANTED stopped reads for good (REAL).** The shell gave up after 100 ticks; libc's 1 s timeout left the asking "being taken back", and since the give-back ran in `hand_down` before `prepare`, an ordinary failed exec did it too. Evidence: the model's new test `a_late_answer_and_a_reader_that_gave_up` - written first, it failed three times on the way, each a real hole: a key sent before a pending answer, a DATA for the old WANT taken as the answer to the new one, and bg's UNWANTED for the old WANT ending the new asking (the rules above came from these). A boot cannot reach a full queue or a 1 s silence reliably. `ctty failexec` (one byte read, a failed exec, the rest read, then a new line asked for and read) passes; it passed with the second round's code too, where the answer came in time - the timeout case is the model's.
 - **Weaker:** the shell blocked its loop up to a second per answer on a full queue (now pending, sent from the loop); prune's handle-number recheck (by reading; `a_handle_number_given_out_again_is_not_taken` shows the scheme - take_out is generic, so the test passes for any predicate given and the change is in spawn.rs's predicate).
 
+## The fourth review's round (fifth commits)
+
+The fourth review confirmed the injection fixed (one Feed per job, never reused, only a pipeline's first stage; the prompt never reads a give-back; the answer/DATA order; `owed` within an image; no double RefCell borrow; the marks, the caps, the serials) and asked for six more changes. Fixed in new commits:
+
+- **A second give-back goes in front of the first** instead of overwriting it (keys were lost).
+- **The record is no oracle:** a give-back is checked once against what was sent; whatever comes of it - kept, not what was sent, too long - the record is cleared. A later image cannot guess at an earlier image's keys a try at a time, and what it gives back is remembered again when it is sent again. (Of the two ways the review offered, this one: "only what was handed since the last WANT" would refuse a timed raw mode's give-back, whose program had already asked ahead.) `ctty giveback` still passes.
+- The give-back's state moved into `lineedit::typed::GiveBack` (record, give-back coming in, what was given back), host-tested; the shell's Feed holds one.
+- **Ctrl+C, Ctrl+Z, Ctrl+\** drop the foreground job's give-back too, as they drop what was typed ahead (`forget_given_back`; the shell has no NOFLSH, and drops `typed_ahead` always).
+- **The answers' resend backs off:** 1, 2, 4 ... ticks, at most a second (`ANSWER_WAIT_MAX`), and the loop wakes when the next try is due, not every tick.
+- **A give-back whose end never came** (its sender gone) is dropped at the next WANT or UNWANT on that input (`GiveBack::boundary`), instead of spoiling the next image's.
+- **An oversized piece in `type_to` is split**, the rest next, instead of closing the keyboard.
+- Comments: `owed` does not live past an exec, traced harmless (asking.rs, `reset`); keys in flight at a timeout under Not done.
+
+## Bugs found by fourth review
+
+- **A second give-back overwrote the first (REAL).** Evidence: `a_second_give_back_goes_in_front_of_the_first`, written against the third round's semantics moved unchanged into GiveBack - failed (`[[e\n]]` against `[[e\n], [c\n]]`). Fix: prepend. Proof: passes; mutant "given_back overwritten" caught.
+- **The record let a later image guess at older keys (REAL).** Evidence: `a_guess_at_older_bytes_is_refused` failed first the same way (`the right one, after a wrong one`: Kept). Fix: the record cleared at every give-back's end. Proof: passes; mutants "record kept after a give-back" and "record kept after one too long" caught.
+- **Weaker:** a half give-back spoiling the next (`a_half_give_back_is_dropped_at_the_next_want`; GiveBack had `boundary` from the start, the shell did not call it - mutant "boundary does nothing" caught); signal keys and a waiting give-back, the resend's polling, the oversized split (by reading).
+
 ## Bugs
 
 - **A raw Ctrl+Z (or Ctrl+\) without signals stopped the job anyway** - found reading the shell against the discipline, before anything was built.
@@ -164,6 +183,14 @@ Boots (x86_64 under KVM, AArch64 emulated; one at a time in this worktree, each 
 - `make aarch64-jobs-test`: passed.
 - `make quickboot64-test`: passed (the last run, on the code committed).
 - eintr64-test: not on this branch (Not done).
+
+### Tests of the fourth review's round
+
+Host: `cd lineedit && cargo test --lib`: 77 passed - new `a_second_give_back_goes_in_front_of_the_first`, `a_guess_at_older_bytes_is_refused` (both failed first), `a_half_give_back_is_dropped_at_the_next_want`. `cd input && cargo test --lib`: 244 passed. Host mutants (4, each alone): given_back overwritten; record kept after a give-back; record kept after one too long; boundary does nothing - all caught.
+
+Boots of the fourth round (on the code committed, one at a time in one boot slot): `make boot64-test` and `make aarch64-keys-test` passed, both with `[shell] job 0: 3 bytes given back before an exec, for its next read`, `ctty: giveback: yz`, the refusals for job 0 and job 1, `ctty: failexec: bc, then d`, and no `INJECTED` in build/serial64.log or build/aarch64/keys.log; `make jobs64-test`, `make jobcheck64-test`, `make quickboot64-test`: passed. Builds: iso64 cprogs64, user-aarch64 cprogs-aarch64 kernel-aarch64, no new warnings.
+
+Reviewed (fourth round): the whole diff before the commit. Checked: GiveBack keeps the third round's checks and caps; the record is cleared on every give-back's end, kept, refused or too long; a new give-back goes in front of what waits; `boundary` at WANT and UNWANT only (a give-back's pieces come between an UNWANT and the next WANT, from one thread holding the input); the answers' back-off resets when the queue empties and the loop's deadline is the earliest due try; the split in `type_to` leaves every piece within a message; the three signal keys clear only the foreground job's give-back.
 
 ### Tests of the third review's round
 
@@ -251,6 +278,8 @@ Reviewed (the second review's round): the whole diff of both repos before the th
 - **UNWANTED (0x75) and GIVE_BACK (0x47)**, like UNWANT (0x55), are numbers not yet agreed with MaK; nor is GIVE_BACK_MAX (4096).
 - **An exec while another thread of the program is reading the keyboard** gives nothing back (that thread holds the input); and with a shell that never answers UNWANT, the exec waits a second for the answer, then goes on (the asking reset) - and if that exec then fails, the program's reads wait for the answer it gave up on (`owed`) before a DATA counts again: with a shell that never answers, they would wait for ever. The shell here always answers, late at worst; the two ship together.
 - **The record a give-back is checked against is what was sent, not what is unread:** there is no confirmation of what a program read, so a program can give back bytes it already read - but only bytes typed for it, and only to itself (its own feed's next WANT). More than 4096 bytes held at an exec are not given back (lost, as before the second review).
+- **Keys in flight at a timeout:** if libc gives up waiting for its UNWANT's answer (a second) and execs, a DATA the shell sent before the answer is still on the channel: the next image reads it after what was given back - out of order - or, if the exec failed, the program reads it in order but the give-back already holds what was before it. The shell answers in a tick, so this needs a shell stalled a second.
+- **The record is cleared at every give-back:** a second give-back from the same image (none sends two) is refused.
 - **A give-back from a job that ends right after it** is not read: the shell closes an ended job's input unread (it is the job's alone anyway).
 - **MODE_TOLD comes only from a program whose standard input is the keyboard**: one that reads a pipe and sets the terminal's mode is not set again by `fg`.
 - **popen's and system()'s children** have no group entry: in this program's own group for waitpid, waitid and kill(0), each signalled by itself; getpgid of one says its own number, as before.

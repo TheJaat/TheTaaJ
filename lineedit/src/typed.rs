@@ -77,6 +77,86 @@ pub fn given_back(
     (left == 0).then_some(pieces)
 }
 
+/// One keyboard input's give-backs (abi::stream::GIVE_BACK, k45-tty-1's
+/// third and fourth reviews): what was sent it, a give-back coming in,
+/// and what it gave back, for its next WANT. The shell's Feed holds one.
+#[derive(Default, Debug)]
+pub struct GiveBack {
+    /// What was sent it, as typed, at most `max` bytes: what a give-back
+    /// must be the end of.
+    sent: VecDeque<Vec<u8>>,
+    /// A give-back coming in, and whether it already went wrong (too
+    /// long).
+    giving: Vec<u8>,
+    giving_bad: bool,
+    /// What it gave back, for its own next WANT only.
+    pub given_back: VecDeque<Vec<u8>>,
+}
+
+/// What a give-back's end came to.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum GaveBack {
+    /// Its bytes (this many) kept for the next WANT.
+    Kept(usize),
+    /// Not the end of what was sent (this many bytes): refused.
+    NotSent(usize),
+    /// More than the most: refused.
+    TooLong,
+}
+
+impl GiveBack {
+    /// A piece sent it, remembered as typed - the last `max` bytes.
+    pub fn sent(&mut self, piece: Vec<u8>, max: usize) {
+        self.sent.push_back(piece);
+        while self.sent.iter().map(Vec::len).sum::<usize>() > max {
+            self.sent.pop_front();
+        }
+    }
+
+    /// A WANT or an UNWANT came: a give-back half taken in (its sender
+    /// gone before its end) is dropped.
+    pub fn boundary(&mut self) {
+        self.giving.clear();
+        self.giving_bad = false;
+    }
+
+    /// A GIVE_BACK message's `body` taken in: None while bytes come, at
+    /// the end (no body) what became of the give-back (`given_back`).
+    pub fn take(&mut self, body: &[u8], max: usize, delivered: impl Fn(&[u8]) -> &[u8], mark: impl Fn(&[u8]) -> Vec<u8>) -> Option<GaveBack> {
+        if !body.is_empty() {
+            if self.giving.len() + body.len() > max {
+                self.giving_bad = true;
+                self.giving.clear();
+            } else if !self.giving_bad {
+                self.giving.extend_from_slice(body);
+            }
+            return None;
+        }
+        let bytes = core::mem::take(&mut self.giving);
+        if core::mem::replace(&mut self.giving_bad, false) {
+            self.sent.clear(); // as below: one try
+            return Some(GaveBack::TooLong);
+        }
+        // Checked once: whatever comes of it, nothing sent before it can
+        // be given back after it (k45-tty-1's fourth review) - else a
+        // program could guess at older keys a try at a time, and learn
+        // from what comes back. What it gives back is sent again later,
+        // and remembered again then.
+        let checked = given_back(&self.sent, &bytes, delivered, mark);
+        self.sent.clear();
+        match checked {
+            Some(mut pieces) => {
+                // In front of what still waits (the fourth review: it was
+                // overwritten, and those keys lost).
+                pieces.extend(self.given_back.drain(..));
+                self.given_back = pieces;
+                Some(GaveBack::Kept(bytes.len()))
+            }
+            None => Some(GaveBack::NotSent(bytes.len())),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -134,6 +214,60 @@ mod tests {
         // A tail that is a word alone comes marked too.
         let sent = queue(&[b"ab\x04"]);
         assert_eq!(given_back(&sent, b"\x04", delivered, mark), Some([literal].into_iter().collect()));
+    }
+
+    fn give(record: &mut GiveBack, bytes: &[u8]) -> Option<GaveBack> {
+        if !bytes.is_empty() {
+            assert_eq!(record.take(bytes, 4096, delivered, mark), None);
+        }
+        record.take(b"", 4096, delivered, mark)
+    }
+
+    /// k45-tty-1's fourth review: a second give-back while the first
+    /// still waits for a WANT goes in front of it - the first is not
+    /// lost.
+    #[test]
+    fn a_second_give_back_goes_in_front_of_the_first() {
+        let mut record = GiveBack::default();
+        record.sent(b"abc\n".to_vec(), 4096);
+        assert_eq!(give(&mut record, b"c\n"), Some(GaveBack::Kept(2)));
+        record.sent(b"de\n".to_vec(), 4096);
+        assert_eq!(give(&mut record, b"e\n"), Some(GaveBack::Kept(2)));
+        assert_eq!(record.given_back, queue(&[b"e\n", b"c\n"]));
+    }
+
+    /// The fourth review: the record is no oracle - after a give-back,
+    /// kept or refused, nothing sent before it can be given back, so a
+    /// later program cannot guess at older keys one try at a time.
+    #[test]
+    fn a_guess_at_older_bytes_is_refused() {
+        let mut record = GiveBack::default();
+        record.sent(b"secret\n".to_vec(), 4096);
+        assert_eq!(give(&mut record, b"x\n"), Some(GaveBack::NotSent(2)), "a wrong guess");
+        assert_eq!(give(&mut record, b"t\n"), Some(GaveBack::NotSent(2)), "the right one, after a wrong one");
+        let mut record = GiveBack::default();
+        record.sent(b"ls\n".to_vec(), 4096);
+        record.sent(b"xyz\n".to_vec(), 4096);
+        assert_eq!(give(&mut record, b"yz\n"), Some(GaveBack::Kept(3)));
+        assert_eq!(give(&mut record, b"s\n"), Some(GaveBack::NotSent(2)), "older than the give-back kept");
+        let mut record = GiveBack::default();
+        record.sent(b"secret\n".to_vec(), 4096);
+        assert_eq!(give(&mut record, &[b'q'; 5000]), Some(GaveBack::TooLong));
+        assert_eq!(give(&mut record, b"t\n"), Some(GaveBack::NotSent(2)), "the right one, after one too long");
+    }
+
+    /// The fourth review: a give-back whose end never came (its sender
+    /// gone) does not spoil the next program's.
+    #[test]
+    fn a_half_give_back_is_dropped_at_the_next_want() {
+        let mut record = GiveBack::default();
+        record.sent(b"xyz\n".to_vec(), 4096);
+        assert_eq!(record.take(b"zzzz", 4096, delivered, mark), None);
+        record.boundary();
+        assert_eq!(give(&mut record, b"z\n"), Some(GaveBack::Kept(2)));
+        assert_eq!(record.take(&[b'q'; 5000], 4096, delivered, mark), None);
+        record.boundary();
+        assert_eq!(give(&mut record, b""), Some(GaveBack::Kept(0)), "too long no more");
     }
 
     #[test]

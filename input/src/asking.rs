@@ -87,6 +87,14 @@ impl Asking {
     /// again rather than wait for ever; the answer, when it comes, is
     /// passed over. The shell holds no WANT of this reader's after it
     /// read the UNWANT, so a new WANT is the only one.
+    ///
+    /// `owed` lives in this program image only: after a successful exec
+    /// the next image starts with none, and the late answer comes to a
+    /// reader not settling. Before its first WANT it clears what is
+    /// clear already; after it, the reader counts that WANT answered and
+    /// asks again - and the shell's WANT is one flag, so the two WANTs
+    /// are one and the next DATA ends both. Harmless (traced in the
+    /// fourth review).
     pub fn reset(&mut self) {
         if self.unwanting {
             self.unwanting = false;
