@@ -230,8 +230,9 @@ pub struct Files {
     /// finds it held - another thread, or itself in a signal handler -
     /// opens a twin of its own for the one request. Kept as an `Arc` so
     /// a twin replaced is closed only once no thread asks on it any
-    /// more. Shared as `root` is.
-    socket_twin: Arc<Mutex<Option<Arc<File>>>>,
+    /// more. Shared as `root` is, with whether the service took
+    /// open::SOCKETS (`SocketTwin`).
+    socket_twin: Arc<SocketTwin>,
     /// The channels whose service answered a MAP NotPermitted - it keeps
     /// no copies: the memory store, ext4, FAT, packages - and until when
     /// (`monotonic_ns`) that is believed (`map`, k212-images-2): a start
@@ -327,7 +328,7 @@ impl PrivateRoot {
         if self.state.compare_exchange(ROOT_NOT_YET, ROOT_OPENING, Ordering::Acquire, Ordering::Relaxed).is_err() {
             return None;
         }
-        let Some(file) = open_twin(requests, patience, 0) else {
+        let Ok(file) = open_twin(requests, patience, 0) else {
             self.state.store(ROOT_NEVER, Ordering::Release);
             return None;
         };
@@ -342,18 +343,26 @@ impl PrivateRoot {
 
 /// A twin of the directory `requests` is (open::TWIN, with open::HERE,
 /// and `more`: open::SOCKETS or nothing), asked the old way on
-/// `requests`: answered in place from then on. None if the service
-/// refuses it or does not answer.
-fn open_twin(requests: Handle, patience: u64, more: u64) -> Option<File> {
-    let (ours, theirs) = crate::channel_create().ok()?;
+/// `requests`: answered in place from then on. The refusal if the
+/// service refuses it or does not answer.
+fn open_twin(requests: Handle, patience: u64, more: u64) -> Result<File, FileError> {
+    let (ours, theirs) = crate::channel_create().map_err(FileError::Unreachable)?;
     let mut reply = MessageBuffer::zeroed();
     match exchange(requests, patience, Request::new(protocol::OPEN, "", open::TWIN | open::HERE | more), &[theirs], &mut reply) {
-        Ok(_) => Some(File { channel: ours, kind: Kind::Directory, patience, line: Line::on() }),
-        Err(_) => {
+        Ok(_) => Ok(File { channel: ours, kind: Kind::Directory, patience, line: Line::on() }),
+        Err(error) => {
             let _ = crate::close(ours);
-            None
+            Err(error)
         }
     }
+}
+
+/// `Files::socket_twin`: the twin kept for named sockets' requests, and
+/// whether the service refused open::SOCKETS once (BadRequest: one from
+/// before the flag) - asked with plain TWIN from then on.
+struct SocketTwin {
+    slot: Mutex<Option<Arc<File>>>,
+    plain: AtomicBool,
 }
 
 /// Whether a path request `op` (with `number`) may go on the private
@@ -464,7 +473,7 @@ impl Files {
             confined: false,
             no_here: AtomicBool::new(false),
             root: PrivateRoot::new(),
-            socket_twin: Arc::new(Mutex::new(None)),
+            socket_twin: Arc::new(SocketTwin { slot: Mutex::new(None), plain: AtomicBool::new(false) }),
             maps_refused: Mutex::new(Vec::new()),
         }
     }
@@ -624,14 +633,19 @@ impl Files {
     /// channel `make` makes: this end, and how the request went. Never
     /// on `requests`, where the bind would count against every root
     /// holder's one client (the third review). The twin kept, or one
-    /// opened now; if the one kept is found gone - the request refused
-    /// PeerClosed, its channel closed - one more is opened and the
-    /// request asked once more on it. Busy if the service will not make
-    /// one (its open-files table full, a timeout): libc says ENOBUFS for
-    /// a bind, EAGAIN - not asked again - for a connect.
+    /// opened now. If the one kept is found gone - the request not sent,
+    /// PeerClosed: its channel closed - one more is opened and the
+    /// request asked once more on it. A request that was sent is never
+    /// asked again: the twin is kept in init's hold and served by the
+    /// next file service, so a PeerClosed after the send is a request a
+    /// dying one took, which may have been done (a bind's node made) -
+    /// it is returned as it failed, the twin kept (libc: EIO for a
+    /// bind, ECONNRESET for a connect). Busy if the service will not
+    /// make a twin (its open-files table full, a timeout): libc says
+    /// ENOBUFS for a bind, EAGAIN - not asked again - for a connect.
     fn socket_exchange(&self, request: Request, make: fn() -> Result<(Handle, Handle), crate::Error>, reply: &mut [u8; MESSAGE_MAX]) -> Result<(Handle, Result<usize, FileError>), FileError> {
         // Only tried, and held for a clone: never a wait (`socket_twin`).
-        let seen = self.socket_twin.try_lock().map(|slot| slot.clone());
+        let seen = self.socket_twin.slot.try_lock().map(|slot| slot.clone());
         let (mut twin, mut fresh) = match seen {
             Some(Some(file)) => (file, false),
             Some(None) => (self.socket_twin_opened(Some(None))?, true),
@@ -639,16 +653,16 @@ impl Files {
         };
         loop {
             let (ours, theirs) = make().map_err(FileError::Unreachable)?;
-            match exchange(twin.way(), self.patience, request, &[theirs], reply) {
-                // The channel closed under it: the twin is gone (`ids_past`
+            match exchange_for_noting(twin.way(), self.patience, request, &[theirs], reply, &mut []) {
+                // Not sent, the channel closed: the twin is gone (`ids_past`
                 // in serve.rs says how one was). Readiness would not say
                 // so - an answer to another thread may lie there.
-                Err(FileError::Unreachable(crate::Error::PeerClosed)) if !fresh => {
+                Err((FileError::Unreachable(crate::Error::PeerClosed), false)) if !fresh => {
                     let _ = crate::close(ours);
                     twin = self.socket_twin_opened(Some(Some(&twin)))?;
                     fresh = true;
                 }
-                done => return Ok((ours, done)),
+                done => return Ok((ours, done.map(|(n, _)| n).map_err(|(error, _)| error))),
             }
         }
     }
@@ -659,9 +673,23 @@ impl Files {
     /// this request alone, and is closed after it). What it replaces is
     /// closed after the lock is let go, once nobody asks on it.
     fn socket_twin_opened(&self, seen: Option<Option<&Arc<File>>>) -> Result<Arc<File>, FileError> {
-        let file = Arc::new(open_twin(self.requests, self.patience, open::SOCKETS).ok_or(FileError::Refused(Status::Busy))?);
+        let busy = |_| FileError::Refused(Status::Busy);
+        let plain = &self.socket_twin.plain;
+        let file = match plain.load(Ordering::Relaxed) {
+            true => open_twin(self.requests, self.patience, 0).map_err(busy)?,
+            false => match open_twin(self.requests, self.patience, open::SOCKETS) {
+                // A service from before open::SOCKETS: plain TWIN, held
+                // to its three quarters, from now on.
+                Err(FileError::Refused(Status::BadRequest)) => {
+                    plain.store(true, Ordering::Relaxed);
+                    open_twin(self.requests, self.patience, 0).map_err(busy)?
+                }
+                opened => opened.map_err(busy)?,
+            },
+        };
+        let file = Arc::new(file);
         let mut replaced = None;
-        if let (Some(seen), Some(mut slot)) = (seen, self.socket_twin.try_lock()) {
+        if let (Some(seen), Some(mut slot)) = (seen, self.socket_twin.slot.try_lock()) {
             let same = match (slot.as_ref(), seen) {
                 (None, None) => true,
                 (Some(there), Some(seen)) => Arc::ptr_eq(there, seen),
@@ -2169,6 +2197,14 @@ fn exchange<'a>(channel: impl Into<Way<'a>>, patience: u64, request: Request, mo
 /// `received.len()` of them, put there. Returns the payload's length
 /// and how many came. A refusal brings none: any that came are closed.
 fn exchange_for<'a>(way: impl Into<Way<'a>>, patience: u64, request: Request, more: &[Handle], reply: &mut [u8; MESSAGE_MAX], received: &mut [Handle]) -> Result<(usize, usize), FileError> {
+    exchange_for_noting(way, patience, request, more, reply, received).map_err(|(error, _)| error)
+}
+
+/// `exchange_for`, its failure said with whether the request was sent
+/// (unix-named-2's fifth review): false only where it surely was not -
+/// the send itself failed (`send_request`, `call_reply`'s `sent`), or it
+/// was never encoded - so that asking again cannot do it twice.
+fn exchange_for_noting<'a>(way: impl Into<Way<'a>>, patience: u64, request: Request, more: &[Handle], reply: &mut [u8; MESSAGE_MAX], received: &mut [Handle]) -> Result<(usize, usize), (FileError, bool)> {
     let way = way.into();
     if let Some(line) = way.line {
         if line.take() {
@@ -2178,16 +2214,16 @@ fn exchange_for<'a>(way: impl Into<Way<'a>>, patience: u64, request: Request, mo
         // lost: then emptied of what came late first.
         empty_lost(line, way.channel);
     }
-    let answer = send_request(way.channel, request, more)?;
+    let answer = send_request(way.channel, request, more).map_err(|error| (error, false))?;
     // (Saturating: a patience of u64::MAX is abi::wait::FOREVER - a
     // lock that waits until it can be had: locks-1.)
-    receive_answer(answer, crate::ticks().saturating_add(patience), reply, received)
+    receive_answer(answer, crate::ticks().saturating_add(patience), reply, received).map_err(|error| (error, true))
 }
 
 /// An exchange answered in place (j115-13), on `line`, taken: the
 /// request marked protocol::HERE, sent on `channel` with only its own
 /// handles, and its answer waited for on the same end - one system
-/// call. As `exchange_for` returns.
+/// call. As `exchange_for_noting` returns.
 ///
 /// `call_reply` (with the reply end the same channel) rather than
 /// `call`, for what it says when it fails: whether the request went.
@@ -2204,13 +2240,13 @@ fn exchange_for<'a>(way: impl Into<Way<'a>>, patience: u64, request: Request, mo
 ///   asked for. The line is lost (`Line::lose`): this file's requests
 ///   go the old way from now on, and what came late is let go first.
 ///   `more` went with the request: not ours to close.
-fn exchange_here(line: &Line, channel: Handle, patience: u64, request: Request, more: &[Handle], reply: &mut [u8; MESSAGE_MAX], received: &mut [Handle]) -> Result<(usize, usize), FileError> {
+fn exchange_here(line: &Line, channel: Handle, patience: u64, request: Request, more: &[Handle], reply: &mut [u8; MESSAGE_MAX], received: &mut [Handle]) -> Result<(usize, usize), (FileError, bool)> {
     // Uncleared (message_buffer.rs): encode writes every byte it sends.
     let mut message = MessageBuffer::uncleared();
     let Some(length) = request.encode(&mut message) else {
         line.give_back();
         close_all(more);
-        return Err(FileError::Refused(Status::BadName));
+        return Err((FileError::Refused(Status::BadName), false));
     };
     protocol::mark_here(&mut message[..length]);
     let deadline = crate::ticks().saturating_add(patience);
@@ -2227,16 +2263,16 @@ fn exchange_here(line: &Line, channel: Handle, patience: u64, request: Request, 
     match called {
         Ok((n, count)) => {
             line.give_back();
-            answered(n, count, reply, received)
+            answered(n, count, reply, received).map_err(|error| (error, true))
         }
         Err(CallReplyError { error, sent: false }) => {
             line.give_back();
             close_all(more);
-            Err(FileError::Unreachable(error))
+            Err((FileError::Unreachable(error), false))
         }
         Err(CallReplyError { error, sent: true }) => {
             line.lose();
-            Err(FileError::Unreachable(error))
+            Err((FileError::Unreachable(error), true))
         }
     }
 }

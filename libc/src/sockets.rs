@@ -1187,6 +1187,10 @@ unsafe fn unix_connect(socket: &mut Socket, address: *const c_void, length: c_ui
             // service's open files full): EAGAIN, as Linux's connect says
             // for no room - not asked again every 2 ms.
             Err(taaj::files::FileError::Refused(taaj::files::Status::Busy)) => return Err(EAGAIN),
+            // The file service ended with the request taken (it may have
+            // handed the connection over): never asked again by the
+            // library - ECONNRESET, as a connection lost.
+            Err(taaj::files::FileError::Unreachable(Error::PeerClosed)) => return Err(ECONNRESET),
             Err(error) => return Err(unix_reason(error)),
         }
     };
