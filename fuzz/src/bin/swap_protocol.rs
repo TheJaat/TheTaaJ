@@ -9,11 +9,14 @@
 //! What must hold: no panic; a request decoded is written back to the
 //! same bytes; no program keeps more than its budget, a piece that fits
 //! is never refused, and every owner is one program's; swap is full
-//! exactly while the disk refuses for good, and takes pieces otherwise.
+//! exactly while the disk refuses for good, and takes pieces otherwise;
+//! never more pages kept in swapd's memory than its cap, and reading
+//! stopped only while more than half the cap are kept (mail 492).
 #![no_main]
 use protocols::swap::{self, Request};
 use swapkeep::budget::{Admit, Budgets};
 use swapkeep::disk::{Disk, Wrote};
+use swapkeep::kept::Kept;
 
 fn round_trip(message: &[u8]) {
     let Some(request) = Request::decode(message) else { return };
@@ -47,7 +50,21 @@ fuzz::fuzz_target!(|data: &[u8]| {
     // Each piece held: (program, owner, bytes).
     let mut held: Vec<(u8, usize, u64)> = Vec::new();
     let mut disk = Disk::default();
+    let mut kept = Kept::new(8);
+    let mut pending = 0usize;
     for &step in rest {
+        // Pages kept (mail 492): a STORE read if swapd reads, or some of
+        // those kept gone (written, given back, dropped).
+        if step & 0x40 == 0 {
+            if kept.reads(pending).0 {
+                pending += 1;
+            }
+        } else {
+            pending = pending.saturating_sub(usize::from(step & 15));
+            kept.resumes(pending);
+            assert!(!kept.stopped() || pending > kept.max() / 2, "still stopped at half the cap");
+        }
+        assert!(pending <= kept.max(), "more kept than the cap");
         let program = step & 3;
         match step >> 2 & 3 {
             0 | 1 => {

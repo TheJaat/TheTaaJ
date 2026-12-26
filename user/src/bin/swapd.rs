@@ -23,19 +23,29 @@
 //! the kernel's messages for one page come in order on it (a STORE before
 //! the FILL that follows it), and no session keeps the others waiting.
 //!
-//! Each program has a budget of the file (K290, swap-limits-1): a share
+//! Each process has a budget of the file (K290, swap-limits-1): a share
 //! of it, and a cap (`swap.program-share`, `swap.program-max` in
-//! /etc/settings, read at swapd's start). Its pieces in every session it
-//! opens count against it together - the kernel says which pieces one
-//! program made (MEMORY_SAME_ACCOUNT), so a second session is no way
-//! past it. A piece over the budget is answered FULL: the program's heap
-//! takes reserved memory, as at any FULL, and meets the kernel's limits
-//! there.
+//! /etc/settings, read at swapd's start). "Program" in what swapd says
+//! means a process: its memory account, which an exec keeps and a child
+//! started does not share (the kernel gives each new process an account
+//! of its own). Its pieces in every session it opens count against it
+//! together - the kernel says which pieces one account made
+//! (MEMORY_SAME_ACCOUNT), so a second session is no way past it. A
+//! process that starts children is: each child has a budget of its own
+//! (left open, TheJat-WSL's review, mail 492 - closing it needs a group
+//! the launcher chooses, shared by the children it starts, which the
+//! kernel does not have). A piece over the budget is answered FULL: the
+//! process's heap takes reserved memory, as at any FULL, and meets the
+//! kernel's limits there.
 //!
 //! A disk that refuses pages for good (full, broken, read-only) makes
 //! swap full (K288): the pages waiting are given back to the memory they
 //! came from, no new piece is taken, and swap is taken again once a
-//! write succeeds or the volume has room (`swapkeep::disk`).
+//! write succeeds or the volume has room (`swapkeep::disk`). Pages that
+//! neither the disk nor their programs take (no memory for them) are
+//! kept in swapd's memory up to a cap, `swapkeep::kept`'s 16 MiB: past
+//! it no pager channel is read until half are gone, and the kernel,
+//! finding the channels full, sends no more (mail 492).
 //!
 //! Every page is encrypted before it is written (K183): ChaCha20-Poly1305,
 //! through `crypto::Chosen` (the Era's rule for real secrets, K180), with a
@@ -430,6 +440,10 @@ struct Session {
     /// Each piece: its key (the program's choice) and where it is in
     /// `objects`.
     pieces: Vec<(u64, usize)>,
+    /// Its pager channel set aside, not watched, while swapd keeps too
+    /// many pages to read more (`swapkeep::kept`, mail 492): watched
+    /// again when reading starts again.
+    parked: bool,
 }
 
 impl Session {
@@ -505,6 +519,9 @@ struct Keeper {
     /// The last give-back left pages for want of memory: more are not
     /// given back after each STORE batch, only at the second's try.
     short: bool,
+    /// Whether pager channels are read: not past `swapkeep::kept`'s cap
+    /// of pages kept in swapd's memory (mail 492).
+    kept: swapkeep::kept::Kept,
 }
 
 impl Keeper {
@@ -514,6 +531,19 @@ impl Keeper {
     fn serve(&mut self, pager: Handle, objects: &mut [Option<Object>], turn: usize, object: impl Fn(u64) -> Option<usize>) -> bool {
         let page_size = self.page_size;
         for _ in 0..turn {
+            // Too many pages kept to take another (mail 492): this
+            // channel is set aside by `main`, and fills; the kernel then
+            // sends it no STORE.
+            let (read, say) = self.kept.reads(self.pending.len());
+            if say {
+                println!(
+                    "[swapd] {} pages kept in swapd's memory, which neither the disk nor their programs take now: no pager channel read until half are gone (the kernel sends no more meanwhile)",
+                    self.pending.len()
+                );
+            }
+            if !read {
+                break;
+            }
             let Ok((n, _)) = taaj::receive(pager, &mut self.message, &mut []) else { return false };
             if let Some((kind, key, offset)) = abi::pager::decode(&self.message[..n]) {
                 // A page's place, whole and inside its object: a session's
@@ -796,6 +826,7 @@ fn main() -> i64 {
         given_back: 0,
         said_given: false,
         short: false,
+        kept: swapkeep::kept::Kept::new(swapkeep::kept::max_pages(page_size, BATCH)),
     };
     println!("[swapd] ready: memory swapped to /{FILE}, up to {} MiB, each page encrypted with a key made at boot", limit >> 20);
     println!("[swapd] each program may keep {} MiB of it ({share}% of the file, {} MiB at most), in all its sessions", budget >> 20, cap >> 20);
@@ -822,11 +853,14 @@ fn main() -> i64 {
         // While pages wait unwritten, woken each RETRY_TICKS to try again.
         // And while new swap is refused, to see whether the disk has
         // room again (K288).
-        let deadline = keeper.disk.wants_timer().then(|| taaj::ticks() + RETRY_TICKS);
+        // And while pager channels are set aside, to try what is kept
+        // again (mail 492).
+        let deadline = (keeper.disk.wants_timer() || keeper.kept.stopped()).then(|| taaj::ticks() + RETRY_TICKS);
         let count = match taaj::port_wait(port, &mut ready, deadline) {
             Ok(Some(count)) => count,
             Ok(None) => {
                 keeper.write(&mut objects);
+                unpark(&mut sessions, &mut objects, &mut space, &mut keeper, port);
                 continue;
             }
             // Never expected: said, a tick waited, and on - swapd ending
@@ -872,7 +906,13 @@ fn main() -> i64 {
                     }
                 }
                 KIND_SESSION_PAGER => {
-                    let Some(session) = sessions.get(index).and_then(Option::as_ref) else { continue };
+                    let Some(session) = sessions.get_mut(index).and_then(Option::as_mut) else { continue };
+                    // Set aside while too many pages are kept (mail 492):
+                    // not read, not watched, until `unpark`.
+                    if keeper.kept.stopped() {
+                        session.parked = true;
+                        continue;
+                    }
                     let (pager, pieces) = (session.pager, session.pieces.clone());
                     // Its program can send on it too: anything that is not
                     // a page's message (too big, with handles) ends the
@@ -881,7 +921,13 @@ fn main() -> i64 {
                     // A pager channel not watched again would never be
                     // served: its pieces' FILLs unanswered, their programs
                     // waiting for good. The session ends instead (K293).
-                    if !keeper.serve(pager, &mut objects, SESSION_TURN, |key| pieces.iter().find(|&&(k, _)| k == key).map(|&(_, object)| object)) || !watch(port, pager, key) {
+                    if !keeper.serve(pager, &mut objects, SESSION_TURN, |key| pieces.iter().find(|&&(k, _)| k == key).map(|&(_, object)| object)) {
+                        end_session(&mut sessions, index, &mut objects, &mut space, &mut keeper, port);
+                    } else if keeper.kept.stopped() {
+                        if let Some(session) = sessions.get_mut(index).and_then(Option::as_mut) {
+                            session.parked = true;
+                        }
+                    } else if !watch(port, pager, key) {
                         end_session(&mut sessions, index, &mut objects, &mut space, &mut keeper, port);
                     }
                 }
@@ -930,6 +976,27 @@ fn main() -> i64 {
                 // was unbound: nothing to do.
                 _ => {}
             }
+        }
+        // Pages kept may have gone (written, given back, a session
+        // ended): reading starts again at half the cap.
+        unpark(&mut sessions, &mut objects, &mut space, &mut keeper, port);
+    }
+}
+
+/// Reading of pager channels started again, if the pages kept are down
+/// to half `swapkeep::kept`'s cap (mail 492): each session set aside is
+/// watched again - one whose channel cannot be is ended, as anywhere
+/// (K293).
+fn unpark(sessions: &mut [Option<Session>], objects: &mut [Option<Object>], space: &mut Space, keeper: &mut Keeper, port: Handle) {
+    if !keeper.kept.resumes(keeper.pending.len()) {
+        return;
+    }
+    println!("[swapd] pager channels read again: {} pages kept in swapd's memory", keeper.pending.len());
+    for index in 0..sessions.len() {
+        let Some(session) = sessions[index].as_mut().filter(|session| session.parked) else { continue };
+        session.parked = false;
+        if !watch(port, session.pager, key(KIND_SESSION_PAGER, index)) {
+            end_session(sessions, index, objects, space, keeper, port);
         }
     }
 }
@@ -1031,7 +1098,7 @@ fn take_request(requests: Handle, request: &mut [u8], port: Handle, sessions: &m
             match made {
                 Some(((session_pager, their_pager), (channel, their_channel))) => {
                     if reply_kept(OK, Some((their_pager, their_channel))) {
-                        let session = Session { channel, pager: session_pager, pieces: Vec::new() };
+                        let session = Session { channel, pager: session_pager, pieces: Vec::new(), parked: false };
                         let at = match sessions.iter().position(Option::is_none) {
                             Some(at) => {
                                 sessions[at] = Some(session);
@@ -1123,7 +1190,7 @@ fn let_go_session(sessions: &mut [Option<Session>], at: usize, port: Handle) {
 /// made the piece has its budget of it in all its sessions (K290);
 /// REFUSED for a size under PIECE_MIN or over
 /// MEMORY_MAX, one that is not the object's (or a handle that is no
-/// memory object), a key the session has already, or more pieces than
+/// memory object, or one without WRITE), a key the session has already, or more pieces than
 /// PIECES_MAX. Whether the object is a swap object asking on this
 /// session's pager channel cannot be seen from here: if it is not, its
 /// pages are never asked of swapd, and its stretch only waits for the
@@ -1136,6 +1203,13 @@ fn add_piece(session: Option<&mut Session>, piece: swap::Piece, memory: Handle, 
     }
     let Some(bytes) = piece.size.checked_next_multiple_of(page_size) else { return REFUSED };
     if taaj::memory_size(memory).ok() != Some(bytes) || session.object(piece.key).is_some() || session.pieces.len() >= PIECES_MAX {
+        return REFUSED;
+    }
+    // WRITE on it (mail 492): MEMORY_SAME_ACCOUNT needs it, as
+    // MEMORY_SUPPLY does to answer the piece's FILLs - a piece without it
+    // is refused, not taken as a kernel without the call would make it,
+    // with a budget of its own.
+    if let Err(taaj::Error::AccessDenied) = taaj::memory_same_account(memory, memory) {
         return REFUSED;
     }
     // Whose it is (K290): the program that made it, asked of the kernel

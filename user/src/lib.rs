@@ -1890,8 +1890,9 @@ pub fn memory_size(memory: Handle) -> Result<u64, Error> {
 }
 
 /// Whether the pages of both memory objects are counted against one
-/// program's account (K290, MEMORY_SAME_ACCOUNT): swapd's budget per
-/// program. UnknownCall from a kernel older than swap-limits-1.
+/// account - one process's (K290, MEMORY_SAME_ACCOUNT): swapd's budget
+/// per process. Both handles need WRITE (AccessDenied without, mail
+/// 492). UnknownCall from a kernel older than swap-limits-1.
 pub fn memory_same_account(a: Handle, b: Handle) -> Result<bool, Error> {
     abi::decode(syscall(call::MEMORY_SAME_ACCOUNT, a, b, 0)).map(|same| same == 1)
 }
