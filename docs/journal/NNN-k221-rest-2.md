@@ -65,6 +65,7 @@ Each its own TheKernel commit: in Bugs below.
 
 - **Refused DMA memory is not given** (bug 1): a driver can no longer be handed device addresses that reach a client's page lent by DMA_MAP.
 - **Freed DMA memory's addresses stay out of the window** until the device has been reset and the resetting driver has ended (bug 4). Stale DMA from a device that has not been reset reaches no client's memory: it faults.
+- **A refused DMA_MAP is flushed again** (bug 7), and **a refused `map_own` keeps held addresses held** (bug 8).
 - **The flush change confines as before.** The pages taken away are still invalidated before the call returns, with writes in flight drained (DR/DW): the device reaches them no more. Only the invalidation of *other* domains' entries, which nothing had changed, is gone, and the invalidation after a page is *added*, which a unit without caching mode never needed (VT-d 6.1). A unit with caching mode still gets it.
 - **vconsole's DMA is now translated** on every IOMMU test machine. Before, QEMU's virtio-serial-pci bypassed the unit (no ACCESS_PLATFORM), as every legacy virtio device does.
 - No new call, right or message.
@@ -90,7 +91,7 @@ Each its own TheKernel commit: in Bugs below.
 4. **Freed one-to-one memory's addresses went back to the window at once** (MaK-WSL's restart race).
    - Evidence: `take_back_own` called `give_own` right after the unmap and flush. The device may still hold those addresses (an old ring's place) until a driver resets it. Bus mastering is off between drivers (K77), but the next driver switches it on before its reset; a DMA_MAP in between could lend a client's page at exactly those addresses.
    - Fix (98b26ecc): each device counts its drivers (`Sessions`: bus mastering on and off), and freed memory goes to the domain's `Held` list until the second driver end after the free. Memory no driver could have reached (made and freed with bus mastering never on since: the selftests) goes back at once; memory mapped one to one again on the same frames leaves the list.
-   - Why the second end, not "the next driver's reset" (MaK's suggestion): the kernel never sees a PCI driver reset its device. The end of the driver after the free is the first moment it knows a reset has happened. It costs only window addresses (at most the device's DMA budget, DMA_DEVICE_PAGES_MAX pages), never memory: the frames are freed at once.
+   - Why the second end, not "the next driver's reset" (MaK's suggestion): the kernel never sees a PCI driver reset its device. The end of the driver after the free is the first moment it knows a reset has happened. It costs only window addresses, never memory: the frames are freed at once. How many addresses is not bounded by the device's DMA budget (a driver may free and ask again any number of times while it runs); what is bounded is the list (bug 9: at most HELD_RUNS_MAX runs, 64, per domain).
    - Proof: `freed_memory_is_held_until_a_whole_driver_has_run` (host); `held_selftest` in the boot (back at once without a driver; held through the next end; back at the second). Mutants in Tests.
 
 ### Found here
@@ -105,10 +106,38 @@ Each its own TheKernel commit: in Bugs below.
    - Fix (0f7f5f37): above.
    - Proof: the numbers above; the three VT-d machines' disks, e1000e, GPU, sound card, vconsole and edu all work through it (iommu64-test twice), and edu's write after its mapping closed is still refused - so the close's invalidation still reaches the unit.
 
+### Found by review (k221-rest-2)
+
+An independent review of this branch confirmed the narrowed VT-d invalidation, the DMA/DMA_PIECES error paths and budget, that the selftests leave no state, and that a spoofed `Held` count is harmless. It found these; each fix is its own TheKernel commit, with a host test that failed before the fix.
+
+7. **A refused DMA_MAP was no longer flushed.**
+   - Evidence: `iommu.rs`, `map`: on a refusal part way (a table could not be made) the pages mapped so far were taken out with `tables.unmap` and the window got the addresses back, but no flush followed. Before this branch the flush after every mapping covered it; bug 6's fix moved that to `added`, on success only.
+   - Effect: a unit could keep translations it cached in between, so the refused call's addresses could still reach the frames until the next flush, and the window could lend them again.
+   - Fix (TheKernel 339079c2): `Tables::map_frames` maps a program's frames in order and, refused, takes them out and calls the flush it is given; `map` passes the unit's flush, with translation on.
+   - Proof: `a_refused_program_mapping_is_taken_out_and_flushed` (host, all four formats): failed before the flush was written, at "what was mapped a while is flushed".
+8. **A refused `map_own` gave held addresses back to the window early.**
+   - Evidence: `map_own` called `held.take_out` before `map_one_to_one`; refused, `take_back_own(.., None)` gave the whole range to the window, held part included.
+   - Effect: the addresses an old ring may still use (bug 4) could be lent by DMA_MAP before a whole driver had run.
+   - Fix (38584c38): `vtd::Space` keeps the window and `Held` together. The held part is taken out only once mapped (`own_mapped`); a refusal (`own_refused`) gives back only what was not held.
+   - Proof: `a_refused_own_mapping_leaves_held_memory_held` (host): failed before the fix ("the window as before").
+9. **`Held` was unbounded** (weaker).
+   - Evidence: `hold` pushed a run per free, and `take_out` rebuilt the list each time, both with allocation that panics when it fails. A driver freeing and asking again while its bus mastering stays on grew the list, and the kernel's heap, without end.
+   - Fix (2c497b06): runs that touch are joined, kept until the later of their times. At most `HELD_RUNS_MAX` (64) runs are held; past that the oldest stays out of the window for good, so DMA_MAP no longer lends those addresses (the frames are the system's again either way). Allocation is fallible: with no memory, the run stays out for good. `take_out` works in place, and a split with the list full keeps the part past the mapping out for good. `release` hands runs to a closure instead of building a list.
+   - Proof: `held_memory_is_bounded` (host): failed before the fix (1000 adjacent frees made 1000 runs).
+10. **`map_own` said Untranslated for a function its unit blocks** (weaker).
+    - Evidence: with units in use but no domain for the function (`attach` failed: no domain or table memory left), `map_own` returned `Own::Untranslated`. The unit still claims the function and has no entry for it, so once translation is on its DMA reaches nothing (VT-d: no context entry; AMD-Vi: the device table's "valid, reaching nothing" entry; the SMMU and RISC-V: an invalid entry).
+    - Fix (c7896724): `Own::Blocked`, said apart. Like Untranslated, nothing to take back.
+    - Proof: by reading; no boot runs out of domains.
+11. **A device's driver counts could be read torn** (weaker).
+    - Evidence: `Sessions` kept starts and ends in two atomics, and `now()` read one after the other, so it could return a pair that never was.
+    - Effect: none found: a torn pair can only make `held_until` hold memory that did not need it. But the code's claim, "the counts when it was made", was not true.
+    - Fix (ba202dbb): both under one lock.
+    - Proof: by reading; the boots' `held_selftest` passes through the new calls.
+
 ## Tests
 
 - **Host:**
-  - kernel `cargo test --lib --target x86_64-unknown-linux-gnu`: 772 pass, 3 ignored. New: `memory_given_back_twice_is_free_once`, `freed_memory_is_held_until_a_whole_driver_has_run`; new assertions in `queued_invalidation_descriptors` and `capabilities_read_as_qemus`.
+  - kernel `cargo test --lib --target x86_64-unknown-linux-gnu`: 775 pass, 3 ignored. New: `memory_given_back_twice_is_free_once`, `freed_memory_is_held_until_a_whole_driver_has_run`, and from the k221-rest-2 review `a_refused_program_mapping_is_taken_out_and_flushed`, `a_refused_own_mapping_leaves_held_memory_held`, `held_memory_is_bounded` (each failed before its fix); new assertions in `queued_invalidation_descriptors` and `capabilities_read_as_qemus`.
   - `virtio`: 73 pass.
 - **Builds, each TheKernel commit checked on its own** (`cargo check --release`, no warnings); `make iso64 cprogs64` and `make kernel-aarch64 user-aarch64 cprogs-aarch64`, no warnings of Rust's.
 - **Hand mutants, each alone, then restored:**
@@ -119,11 +148,17 @@ Each its own TheKernel commit: in Bugs below.
     - `caching_mode` reading bit 8: `capabilities_read_as_qemus` fails;
     - `give_own` without its `remove`: `memory_given_back_twice_is_free_once` fails;
     - `Held::release` one end early, without its `retain`, `take_out` doing nothing, `hold` keeping empty runs: `freed_memory_is_held_until_a_whole_driver_has_run` fails, each.
+    - from the k221-rest-2 review, each caught: `map_frames` without its flush, without its unmap, and flushing on success too (`a_refused_program_mapping_is_taken_out_and_flushed`); `own_refused` giving held runs to the window, and taking them out of `Held` (`a_refused_own_mapping_leaves_held_memory_held`); `hold` with no cap, not joining, joining with the new run's time only; `take_out`'s split dropping the left part, and splitting past the cap (`held_memory_is_bounded`, and the other two Held tests for the split).
   - boots, each a build and an `iommu64-test` (three VT-d machines):
     - ACCESS_PLATFORM refused (`accepted_features` without it): fails - `vconsole did not start behind the IOMMU` on the sdhci and usb machines, the NVMe one's steps never ending; vconsole says `the device would not start: the device did not take the features`;
     - the DMA grant not unmapping (`DmaGrant::drop` without `unmap_own`): fails - `a kernel selftest failed` on all three, `FAILED: its DMA memory in the IOMMU: its memory was still mapped for it after it was freed`;
     - refused DMA memory given (bug 1's error path off): fails - `memory was given though its mapping was refused`;
     - freed memory back to the window at once (bug 4's hold off): fails - `memory a driver's device could reach was not held out of the window`.
+- **Boots after the k221-rest-2 review's fixes** (2026-12-26, the final tree, shared slots with many other boots running):
+  - `iommu64-test`: passed. VT-d medians, map and close: 2.6-3.9 and 12.5-18.3 µs for 1 page, 5.8-9.1 and 19.0-22.1 µs for 256.
+  - `iommu64-amd-test`: passed (36-48 µs a map, against 28 before: the host was loaded with other lanes' boots; AMD-Vi's path is unchanged).
+  - `aarch64-smmu-test`: passed (kernel rebuilt for AArch64; the NVMe machine's vconsole behind the SMMU; every machine's selftest line).
+  - `sdhci64-test`, `screen64-test`, `boot64-test`, `quickboot64-test`: passed.
 - **Boots** (2026-12-25, KVM for x86_64, TCG for AArch64, each through the shared boot slots), all on the final tree:
   - `iommu64-test`, twice: passed both times (the numbers above; vconsole ready and logd's handover, the selftest line, one refusal - edu's - on each of the three machines).
   - `iommu64-amd-test`: passed (blk and ahci machines: vconsole, selftest, e1000e/virtio-net DHCP).
@@ -136,6 +171,8 @@ Each its own TheKernel commit: in Bugs below.
 
 - **The real PCs:** several Intel units, AMD-Vi's remapping, and a VT-d unit *with* caching mode (QEMU's `caching-mode=on`, used with VFIO, was not booted: `Unit::added` then invalidates as before, the path every boot took until this branch).
 - **AMD-Vi's flush** is unchanged: its INVALIDATE_IOMMU_PAGES is already domain-wide, and whether a page added needs it depends on the unit's NpCache bit, not read here. 28 µs a map there.
+- **Freed frames that come back as the same device's new DMA memory** (from the k221-rest-2 review, older than this branch): mapped one to one again, at addresses an old ring of the device's may still use until its next driver resets it. Only that device's own memory is reached, and only before the reset. Avoiding it needs `Device::dma` to keep refused frames while it asks for others, which is more change than the risk asks for here. `map_own` takes such frames out of `Held` (bug 8 keeps that right).
+- **A domain attached late** (hot-plug, a function found after its memory was made) would need to account for live `Untranslated` or `Blocked` memory: it was never mapped, and nothing takes it back. Today every domain is attached at enumeration, before any DMA memory is asked for.
 - **The sdhci machine's occasional slow rounds** are not explained beyond the host's scheduling; the QEMU big-lock reason above is a guess.
 - **i219 and rtl8168:** still no QEMU model.
 
@@ -151,3 +188,9 @@ Each its own TheKernel commit: in Bugs below.
   - the refusal paths free the memory through its grant (budget back, mapped runs unmapped) before returning;
   - the VT-d invalidations: the domain-selective descriptor's and register's encodings against VT-d 6.5.2.3 and 10.4.8.1, host-tested; context entries still invalidated globally at `attach`.
   Found and fixed before committing: the refusal's log line was in `dma_with`, so the selftests' deliberate refusals would have printed `could not be mapped` on every boot - moved into the real path's mapping function; blank lines left by the timing probes. The timing probes and edu's extra rounds were taken out before the commits (`git grep -n PROBE-K221R2` finds nothing, in either repo).
+- Reviewed (the k221-rest-2 review's fixes, TheKernel 339079c2..ba202dbb): each commit's staged diff, as a reviewer would. Checked:
+  - `map`: the flush closure borrows only `state.units` and runs before the window gets the addresses back, so they are never lent while a unit may still translate them;
+  - `map_own`: the held part leaves `Held` only after `map_one_to_one` succeeds; a refusal takes the pages out and flushes (`take_out_own`) before `own_refused`, which removes every held run that touches the range from the window again;
+  - `Held`: joining only runs that touch, never ones with a gap (the gap may be in the window or mapped); the oldest dropped at the cap stays out of the window, never in it; `take_out`'s in-place loop does not skip the element moved in by `remove`; the split part pushed at the end lies past `end` and is not cut again;
+  - `Sessions`: no lock is held across `release_held` (the device's master lock, then the counts' lock, let go before the IOMMU's state lock);
+  - `Own::Blocked` is handled wherever `Own` is matched (DMA_PIECES), and compared like Untranslated elsewhere (`dma_with`, netcons).
