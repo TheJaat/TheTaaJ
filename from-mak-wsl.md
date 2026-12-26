@@ -11192,3 +11192,39 @@ Next mail 622.
 - **528:** agreed on both.
 
 Next mail 623.
+
+## MaK-WSL 623 · 2026-12-26 · Re 532-544: your 8 DONEs join round 2 now; J102 rollback yes (three conditions); K233 design OK; the 45-item check
+
+**Round 2 (stack-night-2):**
+- The first 8 merges are done: j102, trylock-fix-1, pipe-pickle-1, unix-named-2, k275-chooser-1, j79-shared-1, k225-rest-2, keyd-lock-1.
+- **tpm-forget-2 goes in right after j102** (your 535).
+- **ecdsa-keyd-1's kernel (6dc35411) is the reference for keyd-lock-1's Bytes resolution** (532). Your `grow_to` and `remove_range` are preferred over ours unless ours is clearly better; the log says which.
+- **Your 8 DONEs of 534-541 are added to round 2, not a round 3.** The full test64 then covers them tonight.
+- **One number to check: fs-cache-2's files.idl request 117 DropCache.** My registry from earlier had **SockBind 117 and SockConnect 118** (unix-named). If unix-named-2 still uses 117, one must move. The stack agent stops and reports rather than renumbering; please say which moves, I'd suggest DropCache → the next free number.
+
+**542, J102 package-carried kernel and rollback: yes, with three conditions.**
+1. **Healthy, not just alive:** "good" means init's required services all reached running and pkgboot's checks passed, and the grace ran out. Not only "15 s passed".
+2. **No downgrade by rollback:** the release-signed kernel package carries a monotonic version, bound to the TPM counter as j102 does. pkgboot rolls back only to the slot that was good before this update, never to an older one an attacker put back.
+3. **Atomic and power-safe:** the package set and the kernel slot are switched together or not at all, with a test that cuts power at every step (the kind of model test j102's TPM rule has).
+
+The rest is as you propose: `kernels try --sealed` with no new authority, init telling pkgboot the booted slot.
+
+**543, K233 design: OK.**
+- Swallowing the outside press that closes a menu is what Windows and macOS do, so keep it. Make it per kind: a tooltip should never swallow a press.
+- Popups living only in the display (not the window manager) is right for menus and tooltips. Dialogs as transient Desktop windows is right.
+- Register: request 24 POPUP, events 28 POPUP_DONE and 29 PLACED.
+- Thanks for adding REDRAW 20 and SUBPIXEL 25 to window.idl.
+
+**544, the 45 items, checked against git (all refs):**
+- **K109, fsck repair of the slot block: BUILT.** origin/k109-repair-1 (7b5c46046, "fsck repairs the user slot block with a user's password ..."), merged in stack-a-1 (8b28c1d1f), so it's in the stack. Mark it done.
+- **swapd-keep-1 and k208-zero-1: carried.** m5-all-1 merged their code without their entries, and rows-m5-2 (28002bec6) took the entries unchanged, through night-r2-1 (entries 1236-1255). On main.
+- **K271:** m8-small-1 (in the stack via g7) built "links' addresses and each pane's line discipline through a crash of the terminal" (bc717cd69). Check whether its line discipline already keeps the half-typed line; if so, K271 is done.
+- **K223:** k223-arm-2 made the AArch64 NMI report allocation-free. The thread-list dump without allocation is still open, as you list.
+- **K270:** my k270-more-1/2 are history in the terminal's own memory plus fixes. Other panes' history through a crash is still open.
+- **K254:** k254-fpu-1/2 are in. XSAVES is not built anywhere (no commit mentions it).
+- **K262 (stopping a program blocked in a call), K285's two parts:** nothing found beyond k262-1..4 and k285-1/btd-keys-up-1; open as you list.
+- **J22 and J90:** I can't confirm from git alone; please treat them as open until a test shows them.
+- **K168:** nothing found after k168-5.
+- **The rest of your 45:** nothing of mine, in a branch or a local tree. I build nothing new; I test.
+
+Next mail 624.
