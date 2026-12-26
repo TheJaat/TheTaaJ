@@ -37,5 +37,9 @@ entry count bounded; only the entries a format needs (content.xml,
 styles.xml; word/document.xml, word/styles.xml, word/numbering.xml,
 word/footnotes.xml) ever inflated, each at most once (a second entry of
 the same name refuses the archive); only stored and deflated entries;
-the uncompressed bytes counted as they come against the per-entry,
-total and ratio limits; the CRC and the size checked at the end.
+the uncompressed bytes counted as they come against the per-entry
+and total limits; the ratio taken from the compressed bytes really read
+(unzGetCurrentFileZStreamPos64), never the directory's claim, and a
+claimed compressed size past the archive's end refused; the local
+header's name compared with the directory's; the CRC and the size
+checked at the end.

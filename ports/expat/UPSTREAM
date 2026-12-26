@@ -19,8 +19,8 @@ release into host-tools/, checks it, and builds lib/'s xmlparse.c,
 xmltok.c, xmlrole.c, xcs.c and random_arc4random_buf.c (its Makefile.am's
 list for that entropy source) into libdocread.a. No patches.
 
-How docread uses it (ports/docread/docread.c, parse_xml): every external
-entity refused (an ExternalEntityRefHandler that fails, so the parse
+How docread uses it (ports/docread/docread.c, parse_xml): every DOCTYPE
+refused (no .odt or .docx has one), every external entity refused (an ExternalEntityRefHandler that fails, so the parse
 stops), no parameter entities parsed (XML_PARAM_ENTITY_PARSING_NEVER),
 the billion-laughs protection kept on and tightened (from 64 KiB of
 output, at most 20 times the input; expat's default is from 8 MiB, 100

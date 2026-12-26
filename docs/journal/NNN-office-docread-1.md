@@ -47,9 +47,10 @@
   - only the six wanted entries are ever inflated (content.xml, styles.xml; word/document.xml, word/styles.xml, word/numbering.xml, word/footnotes.xml), only stored or deflated, never encrypted (no decryption is built);
   - the bytes are counted as they come out, and the CRC and the size are checked at the end.
 - **The XML** (parse_xml): expat with namespaces, so names are matched by their namespace URI, not a prefix (ODF 1.x; transitional and strict WordprocessingML).
-  - Every external entity is refused: a handler that fails stops the parse.
+  - **Every DOCTYPE is refused** (a StartDoctypeDeclHandler; no .odt or .docx has one), so no entity but XML's five is ever declared (second commit, after the review).
+  - Every external entity is refused as well: a handler that fails stops the parse.
   - No parameter entities are parsed.
-  - expat's billion-laughs protection stays on, tightened: from 64 KiB, at most 20 times the input; its allocation tracker from 16 MiB, at most 50 times.
+  - expat's billion-laughs protection stays on, tightened: from 64 KiB, at most 20 times the input; its allocation tracker from 16 MiB, at most 50 times. The four setters' answers are checked: a refusal stops the read.
 - **The limits** (struct docread_limits, defaults; each tested crossed):
 
   | Limit | Default | What it bounds |
@@ -57,7 +58,7 @@
   | archive | 64 MiB | the file |
   | total | 64 MiB | uncompressed bytes read, all entries (the directory's sizes first, then what comes out) |
   | entry | 32 MiB | one entry, likewise |
-  | ratio | 100 | uncompressed : compressed of one entry, once past ratio_grace (1 MiB): a zip bomb |
+  | ratio | 100 | uncompressed : the compressed bytes minizip has really read, of one entry, once past ratio_grace (1 MiB): a zip bomb. The directory's claimed compressed size must also fit between the entry's data and the archive's end |
   | entries | 4096 | entries in the directory (its count, then the walk) |
   | depth | 256 | XML element nesting |
   | attributes | 128 | attributes of one element |
@@ -114,7 +115,7 @@ Until then:
 
 ## Tests
 
-- **`make docread-host-test`**: 56 of 56 pass, on the build with ASan and UBSan (leak checking on, every run):
+- **`make docread-host-test`**: the first commit had 56 of 56 with WordGrinder's host build, 52 without it (the four WordGrinder checks); the first commit's message said 56. After the review: **66 of 66** with it, **62 of 62** without. All run on the build with ASan and UBSan (leak checking on, every run):
   - The sample (docs.py) as .odt and as .docx, each as Markdown and as text, equals docs.py's EXPECTED_MD / EXPECTED_TEXT byte for byte. It has:
     - two heading levels;
     - bold, italic, and both (through a named parent style);
@@ -154,9 +155,10 @@ Until then:
     - attribute (100 KB);
     - output in four places: a paragraph, Word's text, footnotes, table cells.
   - **Entities**:
-    - a billion laughs (10 levels of 10) in an .odt and in a .docx, refused by expat's amplification limit;
-    - an internal entity expanded as it should be;
-    - **an external entity** (SYSTEM file://.../secret.txt), refused;
+    - a billion laughs (10 levels of 10) in an .odt and in a .docx: refused for its DOCTYPE since the second commit (with that check taken out, expat's amplification limit still refuses it: the mutant below);
+    - an internal entity: refused for its DOCTYPE (it was expanded in the first commit); a DOCTYPE in styles.xml likewise;
+    - XML's own entities and character references (`&amp;`, `&lt;`, `&#233;`) read;
+    - **an external entity** (SYSTEM file://.../secret.txt), refused (now by its DOCTYPE);
     - an external parameter entity, never read (the secret is not in the output).
   - Real files from another program (with make wordgrinder-host):
     - ports/wordgrinder/letter.txt written as .odt by WordGrinder, read as text: every paragraph;
@@ -206,6 +208,50 @@ Until then:
   - the runs' bound could overflow with a huge output limit (now `limit / size + 1024`);
   - a break inside a footnote wrote Markdown's `\` and a new line into the one-line footnote (now a space, as in a cell);
   - Word text with a raw line end could break a heading's line (now a space).
+
+### After the security review (second commit)
+
+The review of the first commit found no memory-safety bug, but these. Each is fixed and tested:
+
+8. **The ratio limit could be bypassed.**
+   - Cause: the ratio was taken from the compressed size the central directory claims, and minizip never checks that claim against the data. The reviewer's proof: 10 MiB deflated to 10 KB, with both headers claiming 10 MiB, was accepted.
+   - Fix:
+     - the ratio is now taken from the compressed bytes minizip has really read (`unzGetCurrentFileZStreamPos64`, less where the entry's data starts);
+     - a claimed compressed size that does not fit between the entry's data and the archive's end is refused.
+   - Proof, new tests:
+     - "claimed size past the end", refused for that;
+     - "claimed size inside (ratio)": a stored 11 MiB entry after the bomb makes room for the claim, and it is refused by the ratio;
+     - the same two with a data descriptor (bit 3: no sizes in the local header, only in the directory), from a zip Python wrote to an unseekable file;
+     - a plain data-descriptor zip still reads.
+   - Mutants: the ratio from the claim again, killed by both "inside" tests; the end check removed, killed by both "past the end" tests.
+9. **Quadratic CPU in escape_line_starts.**
+   - Cause: a memmove for each escaped line start. The reviewer measured 250,000 `-<text:line-break/>` at 9.5 s.
+   - Fix: one pass into a new buffer.
+   - Proof: "many line starts" takes 0.20-0.29 s on the sanitizer build and must finish under 3 s. Mutant: the old code back takes 14.36 s there, and the test fails.
+10. **Hash flooding of the name table.**
+    - Fix: a random salt per table (arc4random, chosen before the first key), mixed into FNV-1a's start and then into the low bits the index uses.
+    - Mutant: a salt of 0 **survives**. No test here can find colliding names for an unknown table size by timing; the fix rests on reading the code.
+11. **Hardening.**
+    - The frame is set to plain before the depth and attribute checks can stop the parse.
+    - The billion-laughs setters' return values are checked.
+    - **Any DOCTYPE is refused.** Mutant: the handler not set, killed by five tests (both billion laughs, the internal entity, the DOCTYPE in styles.xml, the external entity). In that mutant expat's own limit still stopped both billion laughs, so the protection works under it.
+    - The test count above is corrected (56 with WordGrinder, 52 without, in the first commit).
+12. **The local header's name is compared with the directory's** (the review's optional point).
+    - A reader going by local headers would otherwise see other files.
+    - Also refused at that point: a zip with bytes before it, or with a Zip64 local header offset. No office document at docread's sizes is either.
+    - Proof: "local name differs". Mutant: the check skipped, killed.
+
+Second commit's runs:
+- `make docread-host-test`: 66 of 66 (62 of 62 without WordGrinder).
+- `make docread-fuzz`: 204,223 runs in 60 s, no crash.
+- `make docread64` and `docread-aarch64` rebuilt (605,032 bytes for AArch64).
+- In one boot slot, one after another: `make docread64-test` **passed**, then `make quickboot64-test` **passed**. The boot took 11.888 s this time, against 2.053 s before; the machine was busy with other lanes' work, and nothing in the boot path changed.
+- Reviewed (the second diff):
+  - escape_line_starts' copy bounds;
+  - local_name_differs' reads, each bounded by the archive's size (46 bytes of the directory's record, 30 + the name's length of the local header);
+  - the ratio's denominator never 0 (0 is refused once past the grace);
+  - the claim check's subtraction guarded;
+  - the parse loop when the setters are refused.
 
 ## What is left (the office part of K236)
 

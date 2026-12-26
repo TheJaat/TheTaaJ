@@ -17,8 +17,10 @@
 
 /* Document type declarations are parsed (an internal subset's entities),
  * which is what keeps expat's billion-laughs protection in force for
- * them; docread refuses every external entity (its handler) and parses
- * no parameter entities (XML_PARAM_ENTITY_PARSING_NEVER). */
+ * them; docread refuses every DOCTYPE outright (no .odt or .docx has
+ * one) and every external entity (its handlers), and parses no parameter
+ * entities (XML_PARAM_ENTITY_PARSING_NEVER): the protection is a second
+ * guard. */
 #define XML_DTD 1
 #define XML_GE 1
 

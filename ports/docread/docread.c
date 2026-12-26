@@ -140,12 +140,17 @@ struct entry {
 struct table {
     struct entry *e;
     size_t n, cap; /* cap a power of two, at most half full */
+    uint32_t salt; /* random per table: names chosen to collide in one
+                      run do not collide in another (hash flooding) */
 };
 
-static uint32_t hash(const char *s) {
-    uint32_t h = 2166136261u;
+static uint32_t hash(const struct table *t, const char *s) {
+    uint32_t h = 2166136261u ^ t->salt;
     while (*s)
         h = (h ^ (unsigned char)*s++) * 16777619u;
+    h ^= h >> 15; /* the salt's bits reach the low bits the index uses */
+    h *= 0x2c1b3c6du;
+    h ^= h >> 12;
     return h;
 }
 
@@ -160,7 +165,7 @@ static struct entry *table_find(struct table *t, char kind, const char *name) {
     key[0] = kind;
     memcpy(key + 1, name, len + 1);
     struct entry *found = NULL;
-    for (size_t i = hash(key) & (t->cap - 1);; i = (i + 1) & (t->cap - 1)) {
+    for (size_t i = hash(t, key) & (t->cap - 1);; i = (i + 1) & (t->cap - 1)) {
         if (!t->e[i].key)
             break;
         if (strcmp(t->e[i].key, key) == 0) {
@@ -179,6 +184,8 @@ static struct entry *table_get(struct table *t, char kind, const char *name, str
         return e;
     if ((t->n + 1) * 2 > t->cap) {
         size_t cap = t->cap ? t->cap * 2 : 64;
+        if (!t->cap)
+            t->salt = arc4random(); /* chosen before the first key */
         struct entry *grown = calloc(cap, sizeof *grown);
         if (!grown) {
             fail(w, DOCREAD_E_NOMEM, "out of memory");
@@ -186,7 +193,7 @@ static struct entry *table_get(struct table *t, char kind, const char *name, str
         }
         for (size_t i = 0; i < t->cap; i++)
             if (t->e[i].key) {
-                size_t j = hash(t->e[i].key) & (cap - 1);
+                size_t j = hash(t, t->e[i].key) & (cap - 1);
                 while (grown[j].key)
                     j = (j + 1) & (cap - 1);
                 grown[j] = t->e[i];
@@ -203,7 +210,7 @@ static struct entry *table_get(struct table *t, char kind, const char *name, str
     }
     key[0] = kind;
     memcpy(key + 1, name, len + 1);
-    size_t i = hash(key) & (t->cap - 1);
+    size_t i = hash(t, key) & (t->cap - 1);
     while (t->e[i].key)
         i = (i + 1) & (t->cap - 1);
     memset(&t->e[i], 0, sizeof t->e[i]);
@@ -477,10 +484,14 @@ static int render_runs(struct doc *d, struct buf *dst, int in_cell) {
 }
 
 /* Markdown: a line of text that would start a block (a list's mark, a
- * quote) gets a backslash before it. */
-static int escape_line_starts(struct doc *d, struct buf *b, size_t from) {
-    for (size_t i = from; i < b->n; i++) {
-        if (i != from && b->p[i - 1] != '\n')
+ * quote) gets a backslash before it. One pass into a new buffer: a
+ * paragraph of many short lines costs no more than its length. */
+static int escape_line_starts(struct doc *d, struct buf *b) {
+    struct buf out = {0};
+    size_t done = 0; /* b's bytes copied to out so far */
+    int escaped = 0;
+    for (size_t i = 0; i < b->n; i++) {
+        if (i != 0 && b->p[i - 1] != '\n')
             continue;
         size_t at = SIZE_MAX;
         if (b->p[i] == '-' || b->p[i] == '+' || b->p[i] == '=') {
@@ -493,14 +504,24 @@ static int escape_line_starts(struct doc *d, struct buf *b, size_t from) {
                 at = j;
         }
         if (at != SIZE_MAX) {
-            if (buf_room(b, 1, limit_out(d), d->why, "the text") < 0)
+            if (add(d, &out, b->p + done, at - done) < 0 || add(d, &out, "\\", 1) < 0) {
+                buf_free(&out);
                 return -1;
-            memmove(b->p + at + 1, b->p + at, b->n - at + 1);
-            b->p[at] = '\\';
-            b->n++;
-            i = at + 1;
+            }
+            done = at;
+            escaped = 1;
         }
     }
+    if (!escaped) { /* b stays as it is */
+        buf_free(&out);
+        return 0;
+    }
+    if (add(d, &out, b->p + done, b->n - done) < 0) {
+        buf_free(&out);
+        return -1;
+    }
+    buf_free(b);
+    *b = out;
     return 0;
 }
 
@@ -543,7 +564,7 @@ static int para_end(struct doc *d) {
     /* In a cell or a footnote (one line each), a break is a space. */
     int rc = render_runs(d, &line, d->in_cell || d->in_note);
     if (rc == 0 && d->format == DOCREAD_MARKDOWN && !d->in_cell && !d->in_note)
-        rc = escape_line_starts(d, &line, 0);
+        rc = escape_line_starts(d, &line);
     if (rc < 0 || line.n == 0) {
         /* An empty paragraph is no block, but it is an item's first. */
         buf_free(&line);
@@ -1369,6 +1390,11 @@ static void XMLCALL on_start(void *data, const XML_Char *name, const XML_Char **
         stop(p);
         return;
     }
+    /* The frame is plain before anything can stop the parse: an end
+     * handler expat still calls finds nothing of an earlier element. */
+    struct frame *f = &p->stack[p->depth - 1];
+    f->el = EL_OTHER;
+    f->flags = (unsigned char)p->flags;
     size_t count = 0;
     for (size_t i = 0; atts[i]; i += 2) {
         count++;
@@ -1383,9 +1409,6 @@ static void XMLCALL on_start(void *data, const XML_Char *name, const XML_Char **
         stop(p);
         return;
     }
-    struct frame *f = &p->stack[p->depth - 1];
-    f->el = EL_OTHER;
-    f->flags = (unsigned char)p->flags;
     if (p->skip) {
         p->skip++;
         return;
@@ -1447,6 +1470,17 @@ static void XMLCALL on_text(void *data, const XML_Char *s, int len) {
         stop(p);
 }
 
+/* A document type declaration is refused: no .odt or .docx has one, and
+ * with none there are no entities but XML's five (expat's billion-laughs
+ * protection stays set all the same). */
+static void XMLCALL on_doctype(void *data, const XML_Char *name, const XML_Char *system_id, const XML_Char *public_id,
+                               int internal_subset) {
+    (void)name, (void)system_id, (void)public_id, (void)internal_subset;
+    struct parse *p = data;
+    fail(p->d->why, DOCREAD_E_XML, "%s: a document type declaration (DOCTYPE), which no .odt or .docx has", p->entry);
+    stop(p);
+}
+
 /* External entities are refused: none is ever read (and expat's own
  * protection stays on for the internal ones). */
 static int XMLCALL on_external(XML_Parser parser, const XML_Char *context, const XML_Char *base,
@@ -1483,14 +1517,18 @@ static int parse_xml(struct doc *d, const char *entry, const char *xml, size_t s
     /* Billion laughs: expat's protection is on by default (an
      * amplification of 100 past 8 MiB); here past 64 KiB already, and
      * at most 20 times the input. Its allocations likewise. */
-    XML_SetBillionLaughsAttackProtectionActivationThreshold(p.parser, 64u << 10);
-    XML_SetBillionLaughsAttackProtectionMaximumAmplification(p.parser, 20.0f);
-    XML_SetAllocTrackerActivationThreshold(p.parser, 16u << 20);
-    XML_SetAllocTrackerMaximumAmplification(p.parser, 50.0f);
+    XML_SetStartDoctypeDeclHandler(p.parser, on_doctype);
     int rc = 0;
+    if (!XML_SetBillionLaughsAttackProtectionActivationThreshold(p.parser, 64u << 10)
+        || !XML_SetBillionLaughsAttackProtectionMaximumAmplification(p.parser, 20.0f)
+        || !XML_SetAllocTrackerActivationThreshold(p.parser, 16u << 20)
+        || !XML_SetAllocTrackerMaximumAmplification(p.parser, 50.0f)) {
+        fail(d->why, DOCREAD_E_XML, "%s: expat refused its protection's settings", entry);
+        rc = -1;
+    }
     /* XML_Parse takes an int's worth at a time. */
     size_t done = 0;
-    do {
+    while (rc == 0) {
         size_t n = size - done > (1u << 30) ? 1u << 30 : size - done;
         if (XML_Parse(p.parser, xml + done, (int)n, done + n == size) != XML_STATUS_OK) {
             if (d->why->status == DOCREAD_OK)
@@ -1500,7 +1538,9 @@ static int parse_xml(struct doc *d, const char *entry, const char *xml, size_t s
             break;
         }
         done += n;
-    } while (done < size);
+        if (done >= size)
+            break;
+    }
     if (rc == 0 && d->why->status != DOCREAD_OK)
         rc = -1;
     XML_ParserFree(p.parser);
@@ -1615,6 +1655,27 @@ static int name_ok(const char *name, size_t len) {
     return 1;
 }
 
+static uint32_t le16(const unsigned char *p) { return (uint32_t)p[0] | (uint32_t)p[1] << 8; }
+static uint32_t le32(const unsigned char *p) { return le16(p) | le16(p + 2) << 16; }
+
+/* The current entry's name in its local header against the directory's
+ * NAME: a zip whose two disagree is refused (a reader that went by the
+ * local headers would see other files). The directory's record is where
+ * minizip stands (unzGetOffset64); a zip with bytes before it, or whose
+ * local header offset is Zip64's, is refused here too (no office
+ * document is either at docread's sizes). */
+static int local_name_differs(struct archive *a, const char *name, size_t len) {
+    const unsigned char *m = a->mem.data;
+    size_t size = a->mem.size;
+    ZPOS64_T central = unzGetOffset64(a->zip);
+    if (central > size || size - central < 46 || le32(m + central) != 0x02014b50)
+        return 1;
+    uint32_t local = le32(m + central + 42);
+    if (local == 0xffffffffu || local > size || size - local < 30 + len || le32(m + local) != 0x04034b50)
+        return 1;
+    return le16(m + local + 26) != len || memcmp(m + local + 30, name, len) != 0;
+}
+
 static int archive_open(struct archive *a, const void *data, size_t size, const struct docread_limits *lim, struct why *w) {
     memset(a, 0, sizeof *a);
     if (size > lim->archive)
@@ -1644,6 +1705,8 @@ static int archive_open(struct archive *a, const void *data, size_t size, const 
         name[info.size_filename] = 0;
         if (!name_ok(name, info.size_filename))
             return fail(w, DOCREAD_E_ZIP, "the zip has an unsafe name (absolute, \"..\", or empty): \"%.80s\"", name);
+        if (local_name_differs(a, name, info.size_filename))
+            return fail(w, DOCREAD_E_ZIP, "the local header of \"%.80s\" names another entry", name);
         for (size_t i = 0; i < NWANTED; i++)
             if (strcmp(name, wanted[i]) == 0) {
                 if (a->present[i])
@@ -1691,6 +1754,15 @@ static int archive_read(struct archive *a, const char *name, const struct docrea
         return fail(w, DOCREAD_E_LIMIT, "limit total: the entries read come to over %zu bytes", lim->total);
     if (unzOpenCurrentFile(a->zip) != UNZ_OK)
         return fail(w, DOCREAD_E_ZIP, "%s cannot be opened", name);
+    /* Where its data starts: the compressed size the directory claims
+     * must fit between there and the archive's end. And the ratio is
+     * taken from the compressed bytes minizip has really read, never
+     * from the claim (a claim of the full size would hide a bomb). */
+    ZPOS64_T data_start = unzGetCurrentFileZStreamPos64(a->zip);
+    if (data_start > a->mem.size || info.compressed_size > a->mem.size - data_start) {
+        unzCloseCurrentFile(a->zip);
+        return fail(w, DOCREAD_E_ZIP, "%s claims %llu compressed bytes, past the archive's end", name, (unsigned long long)info.compressed_size);
+    }
     size_t got = 0;
     int rc = 0;
     for (;;) {
@@ -1713,9 +1785,10 @@ static int archive_read(struct archive *a, const char *name, const struct docrea
             rc = fail(w, DOCREAD_E_LIMIT, "limit total: the entries read come to over %zu bytes", lim->total);
             break;
         }
-        if (got > lim->ratio_grace && (info.compressed_size == 0 || got / info.compressed_size >= lim->ratio)) {
+        ZPOS64_T consumed = unzGetCurrentFileZStreamPos64(a->zip) - data_start;
+        if (got > lim->ratio_grace && (consumed == 0 || got / consumed >= lim->ratio)) {
             rc = fail(w, DOCREAD_E_LIMIT, "limit ratio: %s inflates over %zu times (%zu bytes from %llu): a zip bomb?", name, lim->ratio, got,
-                      (unsigned long long)info.compressed_size);
+                      (unsigned long long)consumed);
             break;
         }
         if (buf_add(out, chunk, (size_t)n, lim->entry, w, name) < 0) {
