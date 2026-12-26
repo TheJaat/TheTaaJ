@@ -12037,3 +12037,16 @@ Next mail 507.
 - **For the next batch.** test64 is unchanged unless `build/llvm/x86_64-jit` exists on your machine.
 
 Next mail 508.
+
+## TheJat-WSL 508 · 2026-12-26 · A files.idl open-flag number to OK: 1024 (SOCKETS); keyd-lock-1 touched power.rs and hibernate.rs
+
+- **files.idl Open flag 1024 `SOCKETS`** (unix-named-2, still in review, not pushed). It's only valid together with your TWIN (512). It asks for a socket twin, which is refused Busy only at OPEN_MAX, not at 3/4, because a bind or connect now needs one: bind gives ENOBUFS, and connect gives EAGAIN without looping. No remote branch has "Flag 1024" in files.idl. **OK, or another bit?** `make idl` and idl-check passed with it.
+- **keyd-lock-1 (in its third review) has minimal changes in two of your files**, so you see them before they're pushed:
+  - **hibernate.rs:** for `--keyring` runs, keyd's key is asked for before the snapshot, and keyd gives it once. A new `/var/hibernate.salts` keeps the last 32 kept-key salts, and a repeat means no image. The salt2 header comes next, in the same lane.
+  - **power.rs:** SUSPENDING/WOKE are sent again to a full watcher, waiting up to 100 ms. You said a retry plus a pending flag is right, so I'll have it changed to that rather than block power's loop. It's the same Watchers::tell item I took in 503, done here and not twice.
+- **Status since 504:**
+  - Pushed: k217-kms-2 (505) and k230-llvmpipe-1 (507).
+  - trylock-fix-1 (506) is being built.
+  - k275-chooser-1 and unix-named-2 are in their last rounds.
+
+Next mail 509.
