@@ -3,7 +3,8 @@
    4-byte character crosses at byte 32 (cut before it); drawn in the
    display's format and damaged; a timed wait; keys taken; resized to new,
    blank pixels when the display asks (and refused when it has not) and
-   drawn again; closed. For cwindow-test.sh, which presses g, resizes
+   drawn again; closed. And (qt-1) taaj_window_fd: poll() says when an
+   event is there, before g; the descriptor closed with the window. For cwindow-test.sh, which presses g, resizes
    the window by keys (Alt+F8) and presses q, checking the screen:
      440x240: magenta 200x100 at (10, 10), green 200x100 at (220, 10),
               the rest white;
@@ -11,12 +12,15 @@
    Each step says so ("[cwindow] ..."); the last line counts the checks. */
 
 #include <errno.h>
+#include <fcntl.h>
+#include <poll.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
 #include <taaj/window.h>
 #include <time.h>
+#include <unistd.h>
 
 _Static_assert(sizeof(struct taaj_window_event) == 40, "the event as libc's window.rs lays it out");
 _Static_assert(offsetof(struct taaj_window_event, u) == 4, "the union after the kind");
@@ -158,6 +162,8 @@ int main(void) {
     taaj_window_refused(words, sizeof words);
     CHECK(words[0] == 0, "no refusal yet: \"\"");
     taaj_window_refused(NULL, 8);
+    errno = 0;
+    CHECK(taaj_window_fd(NULL) == -1 && errno == EINVAL, "a NULL window has no descriptor");
 
     /* 8 + 23 bytes, then U+1F600 across byte 32: the title is the 31. */
     window = taaj_window_open("cwindow xxxxxxxxxxxxxxxxxxxxxxx\xf0\x9f\x98\x80tail", 440, 240);
@@ -200,6 +206,29 @@ int main(void) {
     printf("[cwindow] waited %lld ms for 300\n", took / 1000000);
     CHECK(waited == 0 && took >= 300000000LL && took < 3000000000LL, "a 300 ms wait ends at 300 ms");
 
+    /* taaj_window_fd (qt-1): a descriptor poll() watches. Nothing waits
+       now: not ready. The same one twice; never read; close-on-exec. */
+    int fd = taaj_window_fd(window);
+    CHECK(fd >= 0, "the window has a descriptor");
+    CHECK(taaj_window_fd(window) == fd, "the same descriptor each time");
+    CHECK((fcntl(fd, F_GETFD) & FD_CLOEXEC) != 0, "the descriptor is close-on-exec");
+    char byte;
+    errno = 0;
+    CHECK(read(fd, &byte, 1) == -1 && errno == EBADF, "the descriptor is not read");
+    struct pollfd p = {fd, POLLIN, 0};
+    CHECK(poll(&p, 1, 0) == 0 && p.revents == 0, "nothing waiting: not ready");
+    /* Closed by the program: the window stays, and a new one is given. */
+    close(fd);
+    fd = taaj_window_fd(window);
+    CHECK(fd >= 0, "a new descriptor after the program closed it");
+    /* Waits for g's events by poll alone (the test presses g). */
+    printf("[cwindow] waiting for g (poll)\n");
+    p.fd = fd;
+    p.revents = 0;
+    int ready = poll(&p, 1, 60000);
+    CHECK(ready == 1 && (p.revents & POLLIN) != 0, "poll says an event is there");
+    printf("[cwindow] poll said %d, revents %d\n", ready, p.revents);
+
     if (until_key('g') != 0) {
         printf("[cwindow] FAILED: the window went before g\n");
         return 1;
@@ -223,6 +252,8 @@ int main(void) {
         return 1;
     }
     taaj_window_close(window);
+    errno = 0;
+    CHECK(fcntl(fd, F_GETFD) == -1 && errno == EBADF, "the window's descriptor closed with it");
     printf("[cwindow] closed\n");
     printf("[cwindow] %d checks, %d failed\n", checks, failed);
     return failed != 0;

@@ -152,6 +152,8 @@ int getentropy(void *buffer, size_t length);
 /* The most buffers readv and writev take (sys/uio.h's IOV_MAX, 1024):
  * CPython's asyncio asks it when it is imported (k264-1). */
 #define _SC_IOV_MAX 60
+/* Symbolic links followed in one path (limits.h's SYMLOOP_MAX, 40). */
+#define _SC_SYMLOOP_MAX 173
 
 /* The least room for a program's arguments POSIX lets a system give. */
 #define _POSIX_ARG_MAX 4096

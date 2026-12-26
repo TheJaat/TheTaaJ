@@ -24,6 +24,7 @@
 //! One choice at a time per window (choice.rs).
 
 use crate::choice::Choice;
+use crate::descriptors::{with, Open};
 use crate::errno::{errno, EACCES, EAGAIN, EBUSY, EINVAL, EIO, EMFILE, ENOENT, ENOMEM, EPIPE};
 use alloc::boxed::Box;
 use alloc::vec;
@@ -235,6 +236,8 @@ pub struct CWindow {
     /// kept - else nothing was written to it, and keeping it would put
     /// an empty file in place of the one chosen (the third review).
     taken: bool,
+    /// The descriptor taaj_window_fd gave, or -1: closed with the window.
+    fd: c_int,
 }
 
 /// The display's words for the last EACCES from taaj_window_open, and
@@ -311,7 +314,7 @@ pub unsafe extern "C" fn taaj_window_open(title: *const c_char, width: u32, heig
     match Window::open(title, width, height) {
         Ok(window) => {
             let buffer = vec![0u8; MESSAGE].into_boxed_slice().try_into().expect("MESSAGE bytes");
-            Box::into_raw(Box::new(CWindow { window, buffer, key_at: 0, key_end: 0, resize_asked: false, copy_asked: false, paste: None, choice: Choice::Idle, picked: None, file: None, taken: false }))
+            Box::into_raw(Box::new(CWindow { window, buffer, key_at: 0, key_end: 0, resize_asked: false, copy_asked: false, paste: None, choice: Choice::Idle, picked: None, file: None, taken: false, fd: -1 }))
         }
         Err(error) => {
             if let WindowError::Refused(words, length) = error {
@@ -329,7 +332,70 @@ pub unsafe extern "C" fn taaj_window_close(window: *mut CWindow) {
     if !window.is_null() {
         // SAFETY: made by Box::into_raw in taaj_window_open; the caller
         // gives it back once.
-        drop(unsafe { Box::from_raw(window) });
+        let window = unsafe { Box::from_raw(window) };
+        // Its descriptor first, if the program has not closed it: the
+        // handle it names is about to be closed, and its number may be
+        // given to something else after.
+        forget_watch(window.window.handle());
+        drop(window);
+    }
+}
+
+/// Closes every descriptor that watches `handle`: the one
+/// taaj_window_fd gave and any copy dup made of it - none may name the
+/// handle once it is closed (its number could be given to another
+/// object). A descriptor the program closed, whose number now stands for
+/// something else, is not touched.
+fn forget_watch(handle: taaj::Handle) {
+    with(|state| {
+        for slot in 0..state.table.len() {
+            if matches!(state.table[slot], Some(Open::Watch(watched)) if watched == handle) {
+                state.table[slot] = None;
+                state.set_cloexec(slot, false);
+            }
+        }
+    });
+}
+
+/// A descriptor for poll and select: readable when the display has sent
+/// this window something (qt-1). The same one each time, until the
+/// program closes it (then a new one). Never read it: take the events
+/// with taaj_window_event, after taaj_window_wait(window, 0) says one is
+/// there - a KEY event given in pieces has its next piece here already,
+/// and the descriptor does not say so.
+///
+/// # Safety
+/// `window` is NULL or from taaj_window_open and not yet closed.
+#[no_mangle]
+pub unsafe extern "C" fn taaj_window_fd(window: *mut CWindow) -> c_int {
+    // SAFETY: the caller's.
+    let Some(window) = (unsafe { window.as_mut() }) else {
+        return fail(EINVAL, -1);
+    };
+    let handle = window.window.handle();
+    let fd = window.fd;
+    let made = with(|state| {
+        if let Ok(slot) = usize::try_from(fd) {
+            if matches!(state.table.get(slot), Some(Some(Open::Watch(watched))) if *watched == handle) {
+                return Ok(fd);
+            }
+        }
+        match state.free_slot() {
+            Some(slot) => {
+                state.table[slot] = Some(Open::Watch(handle));
+                // Close-on-exec: a window is this program's alone.
+                state.set_cloexec(slot, true);
+                Ok(slot as c_int)
+            }
+            None => Err(EMFILE),
+        }
+    });
+    match made {
+        Ok(fd) => {
+            window.fd = fd;
+            fd
+        }
+        Err(code) => fail(code, -1),
     }
 }
 
@@ -585,8 +651,14 @@ pub unsafe extern "C" fn taaj_window_event(window: *mut CWindow, event: *mut Win
         // nothing of the stack's old contents reaches the program.
         let mut u = Payload { key: Key { bytes: [0; KEY_MAX], length: 0 } };
         let kind = loop {
-            let next = match window.window.event(&mut window.buffer) {
-                Ok(next) => next,
+            // One message, waited for if none is there; one this library
+            // cannot read (a newer display's) is OTHER, not skipped by
+            // waiting for the next: after taaj_window_wait said 1, this
+            // call must not block (qt-1's review: Qt's loop froze until
+            // a known event came).
+            let next = match window.window.event_once(&mut window.buffer) {
+                Ok(Some(next)) => next,
+                Ok(None) => break kind::OTHER,
                 Err(Error::Interrupted) => continue,
                 Err(error) => return fail(system_errno(error), -1),
             };

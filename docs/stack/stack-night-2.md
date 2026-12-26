@@ -749,3 +749,17 @@ WordGrinder (office), a TEST64_WG part run only where it is built
 libc-shared64, libc-package64, sc64) with theirs'
 `$(if $(TEST64_WG_X86),wordgrinder64 wordgrinder-host)` at the end.
 WordGrinder is not built in this tree, so test64 skips it (said).
+
+### 20. qt-1 (114781f6f)
+
+Qt 6.8.3 static (`make qt64`), its platform plugin, qt-qpa-host-test and
+qt64-test. **Not in test64**: TEST64 names neither qt64 nor qt64-test,
+so the full test does not build Qt (~25 min at -j6, 85 MB).
+- Makefile: the stack's llvmjit64/llvmpipe64-test block and theirs' Qt
+  block, one after the other.
+- docs/items/era-19.md K275: theirs' row with the stack's additions put
+  back in their places.
+- libc/src/window.rs: the stack's file choice (k275-chooser-1: choice,
+  picked, file, taken; EBUSY) and theirs' `fd` (taaj_window_fd, EMFILE,
+  descriptors), in the imports, the struct and its constructor.
+- cprogs64 built, no warnings.

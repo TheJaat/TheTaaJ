@@ -1,0 +1,85 @@
+--- a/mkspecs/taaj-clang/qmake.conf
++++ b/mkspecs/taaj-clang/qmake.conf
+@@ -0,0 +1,16 @@
++#
++# qmake configuration for TheTaaJ with clang (ports/qt): static
++# programs, libc++ and TheTaaJ's own C library
++#
++
++MAKEFILE_GENERATOR = UNIX
++QMAKE_PLATFORM += taaj
++
++include(../common/unix.conf)
++include(../common/gcc-base-unix.conf)
++include(../common/clang.conf)
++
++QMAKE_LIBS_DYNLOAD =
++QMAKE_LIBS_THREAD =
++
++load(qt_config)
+--- a/mkspecs/taaj-clang/qplatformdefs.h
++++ b/mkspecs/taaj-clang/qplatformdefs.h
+@@ -0,0 +1,40 @@
++// Copyright (C) 2016 The Qt Company Ltd.
++// SPDX-License-Identifier: LicenseRef-Qt-Commercial OR LGPL-3.0-only OR GPL-2.0-only OR GPL-3.0-only
++//
++// TheTaaJ (ports/qt): as Haiku's, without System V IPC (TheTaaJ has
++// none: QSharedMemory and QSystemSemaphore use POSIX's shm_open and
++// sem_open there).
++
++#ifndef QPLATFORMDEFS_H
++#define QPLATFORMDEFS_H
++
++#include "qglobal.h"
++
++#include <unistd.h>
++
++#include <pthread.h>
++#include <dirent.h>
++#include <fcntl.h>
++#include <grp.h>
++#include <pwd.h>
++#include <signal.h>
++#include <dlfcn.h>
++
++#include <sys/types.h>
++#include <sys/ioctl.h>
++#include <sys/time.h>
++#include <sys/socket.h>
++#include <sys/stat.h>
++#include <sys/wait.h>
++#include <netinet/in.h>
++
++#include "../common/posix/qplatformdefs.h"
++
++#define QT_SOCKLEN_T        socklen_t
++
++#define QT_SNPRINTF         ::snprintf
++#define QT_VSNPRINTF        ::vsnprintf
++#undef QT_OPEN_LARGEFILE
++#define QT_OPEN_LARGEFILE   0
++
++#endif // QPLATFORMDEFS_H
+--- a/src/3rdparty/sha3/brg_endian.h
++++ b/src/3rdparty/sha3/brg_endian.h
+@@ -42,7 +42,7 @@
+ #elif defined( __linux__ ) || defined( __GNUC__ ) || defined( __GNU_LIBRARY__ )
+ #  if !defined( __MINGW32__ ) && !defined( _AIX ) && !defined(Q_OS_QNX)
+ #    include <endian.h>
+-#    if !defined( __BEOS__ ) && !defined(Q_OS_RTEMS) && !defined(Q_OS_VXWORKS)
++#    if !defined( __BEOS__ ) && !defined(Q_OS_RTEMS) && !defined(Q_OS_VXWORKS) && !defined(__TAAJ__)
+ #      include <byteswap.h>
+ #    endif
+ #  endif
+--- a/src/corelib/global/qsystemdetection.h
++++ b/src/corelib/global/qsystemdetection.h
+@@ -129,6 +129,9 @@
+ #  define Q_OS_VXWORKS
+ #elif defined(__HAIKU__)
+ #  define Q_OS_HAIKU
++#elif defined(__TAAJ__)
++// TheTaaJ (ports/qt): a capability microkernel with a POSIX C library
++#  define Q_OS_TAAJ
+ #elif defined(__MAKEDEPEND__)
+ #else
+ #  error "Qt has not been ported to this OS - see http://www.qt-project.org/"

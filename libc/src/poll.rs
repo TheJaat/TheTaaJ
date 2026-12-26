@@ -103,6 +103,14 @@ fn now(fd: c_int) -> Now {
         // A file, or a shared memory object (J59): always ready, as a
         // regular file is on Unix.
         Some(Open::File(_) | Open::Shm(_)) => Now { revents: READ | WRITE, wait_on: None, unknown: false },
+        // A window's channel (taaj_window_fd): a message waiting, or the
+        // display gone (the window's next event says EPIPE), is POLLIN;
+        // a handle the kernel no longer knows, POLLHUP.
+        Some(Open::Watch(handle)) => match taaj::poll(&[handle]) {
+            Ok(Some(_)) => Now { revents: READ, wait_on: None, unknown: false },
+            Ok(None) => Now { revents: 0, wait_on: Some([handle, abi::wait::READY]), unknown: false },
+            Err(_) => Now { revents: POLLHUP, wait_on: None, unknown: false },
+        },
         // K49: what the socket says. Another thread in it (accept, a
         // read): looked at again soon.
         Some(Open::Socket(socket)) => match socket.try_lock() {

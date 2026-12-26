@@ -62,6 +62,16 @@ extern "C" {
 #define CHARCLASS_NAME_MAX 14
 #define RE_DUP_MAX 255
 
+/* The most symbolic links followed in one path before ELOOP: as
+   sys/param.h's MAXSYMLINKS and sysconf(_SC_SYMLOOP_MAX) (qt-1: Qt's
+   time zones ask it). */
+#define SYMLOOP_MAX 40
+
+/* POSIX's least for PIPE_BUF (a pipe's writes this big are whole); the
+   pipe's own is pathconf(_PC_PIPE_BUF), its channel's message (qt-1:
+   QProcess's pipes check it). */
+#define _POSIX_PIPE_BUF 512
+
 #ifdef __cplusplus
 }
 #endif

@@ -1137,7 +1137,9 @@ fn standard_for(actions: &[Action]) -> Result<Standard, c_int> {
                 // its own way to the keyboard and the screen. A shared
                 // memory object (J59) neither: the child opens the name
                 // again with shm_open.
-                Some(Open::Socket(_) | Open::Terminal | Open::Shm(_)) | None => None,
+                // Nor a window's channel (taaj_window_fd): the window
+                // is this program's.
+                Some(Open::Socket(_) | Open::Terminal | Open::Shm(_) | Open::Watch(_)) | None => None,
             };
             if let Some(source) = source {
                 table.push((fd as c_int, source, state.is_cloexec(fd)));
