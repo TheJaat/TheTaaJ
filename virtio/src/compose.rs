@@ -527,6 +527,71 @@ pub fn show_of(f: [u32; 4]) -> Option<Rect> {
     (f[0] == MARK_SHOW).then_some(Rect { x: f[1], y: f[2], width: f[3] & 0xFFFF, height: f[3] >> 16 })
 }
 
+/// The most Unbinds kept for after a batch (`Unbinds`): more than a
+/// batch's windows ever are.
+pub const UNBINDS_MAX: usize = 64;
+
+/// The display's Unbinds of one batch (blend-unbind-1), done once the
+/// batch is shown: a blit of the batch from before the Unbind still
+/// finds the window's share or texture, so the window's last frame is
+/// drawn whole rather than with its piece missing. A Bind or Adopt of
+/// the same window later in the batch has its Unbind done first
+/// (`take`): the old share or texture let go, in the display's order,
+/// before the new is made.
+#[derive(Clone, Copy, Debug)]
+pub struct Unbinds {
+    windows: [u32; UNBINDS_MAX],
+    count: usize,
+}
+
+impl Default for Unbinds {
+    fn default() -> Unbinds {
+        Unbinds { windows: [0; UNBINDS_MAX], count: 0 }
+    }
+}
+
+impl Unbinds {
+    /// Window `window`'s Unbind kept for after the batch (once, however
+    /// often it comes). False if there is no room: the caller does it
+    /// now - a piece of this frame may be missing, but nothing is kept
+    /// that the display let go.
+    pub fn defer(&mut self, window: u32) -> bool {
+        if self.windows().contains(&window) {
+            return true;
+        }
+        if self.count == UNBINDS_MAX {
+            return false;
+        }
+        self.windows[self.count] = window;
+        self.count += 1;
+        true
+    }
+
+    /// Whether `window`'s Unbind was waiting; taken out if so, for the
+    /// caller to do now.
+    pub fn take(&mut self, window: u32) -> bool {
+        let Some(at) = self.windows().iter().position(|&w| w == window) else { return false };
+        self.windows.copy_within(at + 1..self.count, at);
+        self.count -= 1;
+        true
+    }
+
+    /// The first Unbind waiting, taken out: each in the order it came.
+    pub fn next(&mut self) -> Option<u32> {
+        let first = *self.windows().first()?;
+        self.take(first);
+        Some(first)
+    }
+
+    pub fn windows(&self) -> &[u32] {
+        &self.windows[..self.count]
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.count == 0
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -559,6 +624,39 @@ mod tests {
         assert!(shares.bind(a, 7, true).is_ok(), "bound again to the same window");
         assert_eq!(shares.bind(a, 8, true), Err(Refused::Taken), "one window at a time");
         assert!(shares.of_window(8).is_none());
+    }
+
+    #[test]
+    fn unbinds_wait_for_the_batch_in_their_order_and_a_bind_takes_its_own() {
+        let mut unbinds = Unbinds::default();
+        assert!(unbinds.is_empty() && unbinds.next().is_none());
+        assert!(unbinds.defer(7) && unbinds.defer(3) && unbinds.defer(9));
+        // The same window's again: kept once, where it first came.
+        assert!(unbinds.defer(7));
+        assert_eq!(unbinds.windows(), [7, 3, 9]);
+        // A Bind or Adopt of window 3 has its Unbind done first, now; the
+        // others keep their order.
+        assert!(unbinds.take(3));
+        assert!(!unbinds.take(3), "taken once");
+        assert!(!unbinds.take(4), "never there");
+        assert_eq!(unbinds.windows(), [7, 9]);
+        // The batch shown: each in turn.
+        assert_eq!(unbinds.next(), Some(7));
+        assert_eq!(unbinds.next(), Some(9));
+        assert_eq!(unbinds.next(), None);
+        assert!(unbinds.is_empty());
+        // Full: the caller is told to do it now; one more fits once one
+        // is done; the last slot is taken out right.
+        for w in 0..UNBINDS_MAX as u32 {
+            assert!(unbinds.defer(w));
+        }
+        assert!(!unbinds.defer(1000), "no room");
+        assert!(unbinds.defer(5), "already there: kept, not refused");
+        assert!(unbinds.take(UNBINDS_MAX as u32 - 1));
+        assert!(unbinds.defer(1000));
+        assert_eq!(unbinds.windows().len(), UNBINDS_MAX);
+        assert_eq!(unbinds.windows().last(), Some(&1000));
+        assert_eq!(unbinds.windows()[UNBINDS_MAX - 2], UNBINDS_MAX as u32 - 2);
     }
 
     #[test]

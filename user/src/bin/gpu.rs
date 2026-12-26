@@ -1631,7 +1631,9 @@ fn flushes_loop(mut gpu: Gpu, (mut width, mut height): (u32, u32), flushes: Hand
         // shades over the blits.
         let mut report = None;
         loop {
-            let gathered = !batch.is_empty() || !extra.is_empty();
+            // An Unbind waiting counts (blend-unbind-1): done when what
+            // came before it is shown, not left until some later flush.
+            let gathered = !batch.is_empty() || !extra.is_empty() || gpu.three.as_ref().is_some_and(|three| three.unbinds_waiting());
             // The first waited for; the rest only if already there - and
             // none after a report, which closes what came before it, nor
             // after a message that starts the next batch.
@@ -1815,8 +1817,10 @@ fn flushes_loop(mut gpu: Gpu, (mut width, mut height): (u32, u32), flushes: Hand
                         }
                         if field(0) == compose::MARK_UNBIND {
                             costs.print_composed(field(1));
+                            // Done once this batch is shown (blend-unbind-1):
+                            // its blits from before still find the window.
                             if let Some(mut three) = gpu.three.take() {
-                                three.unbind(&mut gpu, field(1));
+                                three.unbind_later(&mut gpu, field(1));
                                 gpu.three = Some(three);
                             }
                             continue;
@@ -1953,6 +1957,11 @@ fn flushes_loop(mut gpu: Gpu, (mut width, mut height): (u32, u32), flushes: Hand
                 on_pin_flushed = true;
                 println!("[gpu] a flush on its pin shown");
             }
+        }
+        // The batch's Unbinds, now that its blits are shown.
+        if let Some(mut three) = gpu.three.take() {
+            three.unbinds_due(&mut gpu);
+            gpu.three = Some(three);
         }
         if let Some(part) = report {
             costs.print(part);
