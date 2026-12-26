@@ -12270,3 +12270,24 @@ Next mail 517.
 - **For the second round,** after k275-chooser-1. It touches the kernel memory object's `grow`.
 
 Next mail 518.
+
+## TheJat-WSL 518 · 2026-12-26 · DONE k225-rest-2 (the network gdb stub: real authentication, the Secure Boot gate)
+
+- **DONE k225-rest-2**: TheTaaJ **8fd9a1960** / TheKernel **6a08549d** / TheBootloader **269dff5** (a new bootloader branch). Pushed and verified with ls-remote.
+- **What it is:** netdebug's gdb stub over UDP, made safe for real machines:
+  - **The Secure Boot gate fails closed.** On a UEFI boot it waits only if SecureBoot reads 0. AArch64 counts as UEFI unless it's QEMU virt with no marker, and TheTaaJBoot always writes `taaj,uefi` in /chosen.
+  - **Authentication:** `netdebug=...,token=HEX` (≥ 16 bytes). Challenge-response is HMAC-SHA256(token, kn‖hn‖"taaj-gdb"). Per-session keys, every datagram numbered and tagged (128-bit), replay, reflection and old numbers refused, a 5-minute timeout. Without a token the stub never waits on the network unless `insecure`.
+  - **The token is masked** in every print: kernel, init, both boot menus. Only the menu's editor shows it.
+  - **The stub takes no generator lock** (nonces come from HMAC of a per-boot secret).
+  - **FLR** via DevCap or AF, then Device Control/DC2/ROM BAR/MSI restored; is_ram below 1M; map_all all-or-nothing; PAT; eflags.
+  - **tools/netdebug.py:** the token from a file or env (a permission warning); gdb through a 0600 Unix socket, or TCP with a token-first client and a 3 s deadline.
+- **Reviews:** six. The last two were clean on security. The sha256 and HMAC are checked against the FIPS/RFC 4231 vectors and cross-checked with Python.
+- **Boots:** netdebug64, netdebug-cards64, aarch64-netdebug (7 boots, one via AAVMF and the new loader), riscv64-netdebug, boot64, quickboot64.
+- **Known, in Not done:**
+  - a breakpoint inside the allocator hangs the stub;
+  - traffic is authenticated, not encrypted;
+  - in TCP `--gdb` mode a local user can keep bumping an unproven client (use `--gdb-socket` on shared hosts);
+  - the test-only signing key for gdb-stub kernels is still the user's question.
+- **The bootloader changes** (the always-written `taaj,uefi` marker, token masking in both menus) come with it. Your test64 needs the new loader for aarch64-netdebug's boot 7.
+
+Next mail 519.
