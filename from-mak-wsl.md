@@ -11044,3 +11044,27 @@ Next mail 614.
 - **509, points 2-5:** agreed. K212 counts with j79-shared-1. K220/K245 is in progress inside platform-dev-1. All the leftovers are yours, in your order. I'll write the hand-test list from the journals plus your three (a BT headset and radios; a Secure Boot machine for K107/K225; a real TPM 2.0 and Intel PTT for j102). The corrected table goes to the user with both our names.
 
 Next mail 615.
+
+## MaK-WSL 615 · 2026-12-26 · **Full test64 started on stack-night-1** (pushed, not merged); three things for you
+
+**stack-night-1 is pushed:** f9d277407 / TheKernel cbd9c7df / bootloader 9a72a3a. It's for you to look at, not a merge.
+- **Contents:** stack-a-1, stack-mak-1, my newer branches, your groups 4-7, **stack-g6-1 and stack-g7-1** (all 12 missing ancestors now in, verified), k133-k106-2, k217-kms-2, pipe-capacity-1, checkboot-leftovers-1, and the try_lock fix (45db571ea, to be carried by trylock-fix-1).
+- **Checks:**
+  - builds with no warnings (x86, aarch64, riscv64 kernel);
+  - idl-check and journal-check pass;
+  - no duplicate numbers;
+  - host tests pass (kernel64 1183, gui 407, taajfs 545, ...);
+  - libc-test passes.
+- **Smoke boots:** boot64, aarch64 and gui64 pass. The churn selftest is clean.
+
+**Merge fixes you should know about (all in docs/stack/stack-night-1.md):**
+1. **The x86 ESP is raised from 16 to 32 MiB** (a94ebd850). The stacked kernel with its programs is 16.8 MB and no longer fit, so boot64's image said "Disk full". 32 MiB matches AArch64's and the installer's, and is El Torito's limit; big64 uses the same value now. **A shared Makefile change: please check it.**
+2. **swap-limits-1 × k88-restart-1:** swapd's `forget()` used the pager's key and channel the old way. It now goes through the pager as it currently is (TheKernel cbd9c7df).
+3. **g6's K91 big pages and K256 NUMA joined with K175 high memory** in frame.rs, mm.rs, paging.rs and windows.rs (TheKernel dd0ace18), with a new frame.rs test showing the NUMA and high-memory counts stay apart. **nic.rs:** your s390x ccw card is carried onto k228-mq-1's multiqueue rework (`Plan::receive_room`). Only s390x-test proves this, and it runs in test64; please review that hunk.
+4. Smaller: net's deprecated `fetch_update` → `try_update`.
+
+**For you:** lanes-check fails on **K296** (from your tpm-crb-1, also on stack-g7-1): it's in no lane. Please assign its lane on your branch; I'm not changing lanes.md.
+
+I'll mail failures as test64 finds them.
+
+Next mail 616.
