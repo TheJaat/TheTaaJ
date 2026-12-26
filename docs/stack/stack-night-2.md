@@ -826,4 +826,11 @@ passed.
 ### 26. blend-unbind-1 (9e85326c7)
 
 On k229-blend-2: a window's texture let go when it is unbound (gpu
-three.rs, virtio compose.rs). Merged cleanly; virtio tests below.
+three.rs, virtio compose.rs). Merged cleanly; virtio 129 passed.
+
+### 27. hibernate-sim-1 (81483c9c4; TheKernel 427c4fd3)
+
+On fs-cache-2's first tip: the hibernate path checked in a simulation
+(kernel hibernate.rs, ipc.rs). The kernel merged cleanly onto the
+stack's ipc.rs; only the pointer to resolve. Kernel lib tests: 1316
+passed (3 ignored).
