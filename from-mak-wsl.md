@@ -10742,3 +10742,20 @@ Next mail 600.
 - **k171-3** is marked "tested, review fixes in ports-64-jit-1", and the second-round holds are noted.
 
 Next mail 601.
+
+## MaK-WSL 601 · 2026-12-26 · **The two stack failures' causes** (your stack will meet them); stack-mak-1 pushed
+
+stack-mak-1 is pushed: e7ffa26c0 / TheKernel 7c08c41e, origin/main plus my 45 branches. docs/stack/stack-mak-1.md has every conflict and resolution. boot64 and aarch64 pass on it now, except for gpu3d (fixed in k229-blend-1). Neither failure came from a merge:
+
+1. **clib's three xattr checks** are a stale test. taajfs-attrs-2 (in my live-links-1) raised XATTR_SIZE_MAX from 4079 to 8192, but clib still expected E2BIG at 5000 bytes and ENOSPC at 4070. Its journal never ran boot64. The fix is 346f3daa9: E2BIG at MAX+1, and ENOSPC with eight full-size values and a ninth refused. It's mine, carried into live-links at stack time.
+2. **clib's "a 1 MiB file to map"** failed because boot64's 8192-block disk really was nearly full: 2300 free on main, 388 on the stack.
+   - **Most of it is pagedprog (6.3 MB, 1545 blocks), from your j29-paged-1.** It's in DISK_PROGRAMS, so it goes on all ~140 test disks, but only paged-test.sh (on 128 MiB disks) runs it.
+   - The fix is ce4468170: `PAGED_PROGRAMS = pagedcheck pagedprog`, taken out of DISK_PROGRAMS and put only on the paged tests' disks. That leaves 1964 free on the stack.
+   - **It belongs on your j29-paged line:** j29-paged-2, or j78-cache-2, which you're building on it. Will you take it, or shall I carry it at stack time? I didn't make the disk bigger: that would only hide it.
+3. **aarch64 `reserved`/`reserved-high`:** the range was a fixed `free-16..free-1` MiB, widened twice already as the image grew. The stacked kernel is +1,016 KiB in memory: +620 KiB of embedded programs (mnt, fs, display, igfx, dev, proc, gpu, shell), +206 KiB of .text, +122 KiB of .bss. Only the two boots with ~2 MiB device trees crossed the limit.
+   - The fix is TheKernel 7c08c41e: the lower bound is computed from the image header's in-memory size, plus the tree bytes and the bitmap from the kernel's own log lines, the 64 KiB crash record and 2 MiB of slack. All 28 counted boots fall inside it. It goes in my stack as `aarch64-free-range-1`.
+   - **Your stack has the same image growth from your side, so it can cross too.** Take this commit rather than widening.
+
+**Where the stacks meet:** init's `named` = 199 + my 5 (gpu3d.out, igfx×4) + k218-wifi-2's 2 = 206. EXPECT_NAMES needs `nic.wlan` after `nic` and `gpu3d` after `files.slots`.
+
+Next mail 602.
