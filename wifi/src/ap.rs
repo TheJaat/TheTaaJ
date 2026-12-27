@@ -98,11 +98,28 @@ impl Authenticator {
     /// that associated with `theirs`; `ours` is the beacon's RSN element,
     /// `anonce` random (the caller's), `group` the group key in use.
     pub fn new(akm: Akm, pmk: [u8; 32], aa: Mac, spa: Mac, ours: &[u8], theirs: &[u8], anonce: [u8; 32], group: &GroupKey) -> Authenticator {
-        let pmf = theirs
-            .get(2..)
-            .and_then(|body| crate::element::Rsn::parse(body).ok())
-            .is_some_and(|rsn| rsn.capabilities & crate::element::MFP_CAPABLE != 0 && rsn.group_management.is_some());
+        let pmf = crate::handshake::first_rsn(theirs).is_some_and(|rsn| rsn.capabilities & crate::element::MFP_CAPABLE != 0 && rsn.group_management.is_some());
         Authenticator { akm, pmk, aa, spa, ours: ours.to_vec(), theirs: theirs.to_vec(), anonce, replay: 0, ptk: None, group: group.clone(), state: State::Sent1, pmf, beacons: false }
+    }
+
+    /// The handshakes with a station that came by fast BSS transition
+    /// (k218-auth-1): its PTK made at the FT authentication, installed at
+    /// the reassociation - the pairwise key done, group key handshakes
+    /// from here as after a 4-way handshake.
+    #[allow(clippy::too_many_arguments)] // (as `new`, with the PTK)
+    pub fn after_fast_transition(akm: Akm, pmk: [u8; 32], aa: Mac, spa: Mac, ours: &[u8], theirs: &[u8], ptk: Ptk, group: &GroupKey) -> Authenticator {
+        let mut authenticator = Authenticator::new(akm, pmk, aa, spa, ours, theirs, [0; 32], group);
+        authenticator.ptk = Some(ptk);
+        authenticator.state = State::Done;
+        authenticator
+    }
+
+    /// A new handshake for the same station (a reauthentication's new
+    /// PMK, k218-auth-1): its replay counter goes on from `old`'s, as one
+    /// state machine's would.
+    pub fn continuing(mut self, old: &Authenticator) -> Authenticator {
+        self.replay = old.replay;
+        self
     }
 
     /// Whether management frame protection was agreed with the station.
@@ -187,6 +204,19 @@ impl Authenticator {
         }
         let anonce = self.anonce;
         Ok(self.key(info::PAIRWISE | info::ACK, anonce, 0, Vec::new()).to_bytes())
+    }
+
+    /// A PTK rekey (12.7.6.1, k218-auth-1): a new 4-way handshake with
+    /// a new ANonce from an installed pairwise key - its message 1, the
+    /// replay counter going on. The keys in use stay until message 4.
+    pub fn rekey(&mut self, anonce: [u8; 32]) -> Result<Vec<u8>, Error> {
+        if !self.is_done() {
+            return Err(Error::Unexpected);
+        }
+        crypto::ct::wipe(&mut self.anonce);
+        self.anonce = anonce;
+        self.state = State::Sent1;
+        self.message1()
     }
 
     /// Message 3 (again, if message 4 did not come): the beacon's RSN

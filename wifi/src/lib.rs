@@ -40,6 +40,7 @@ pub mod eap;
 pub mod eapol;
 pub mod element;
 pub mod frame;
+pub mod ft;
 pub mod handshake;
 pub mod keep;
 pub mod keys;
@@ -50,6 +51,7 @@ pub mod sae;
 #[cfg(any(test, feature = "sim"))]
 pub mod sim;
 pub mod station;
+pub mod tunnel;
 #[cfg(test)]
 mod test_ap;
 #[cfg(test)]
@@ -60,6 +62,10 @@ mod tests_roam;
 mod tests_sim;
 #[cfg(test)]
 mod tests_station;
+#[cfg(test)]
+mod tests_ft;
+#[cfg(test)]
+mod tests_tunnel;
 
 /// A MAC address.
 pub type Mac = [u8; 6];

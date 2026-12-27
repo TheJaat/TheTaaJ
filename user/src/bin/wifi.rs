@@ -40,6 +40,15 @@
 //!                              imported with `keyring import sign`).
 //!                              The files DER or PEM, read here, with
 //!                              this user's rights - never by wlan
+//!   wifi password SSID IDENTITY SERVER CA-FILE METHOD [shown]
+//!                              joins an Enterprise network with a
+//!                              password (k218-auth-1): METHOD peap
+//!                              (MS-CHAPv2 inside), ttls-pap or
+//!                              ttls-mschapv2; the password read from
+//!                              standard input (a line, 1 to 256 bytes)
+//!                              as a passphrase is. It goes only inside
+//!                              TLS, to a server whose certificate is
+//!                              for SERVER and chains to CA-FILE's
 //!
 //! `wifi scan` while connected scans without leaving (k218-wifi-3);
 //! wlan roams by itself to a stronger access point of the network.
@@ -62,7 +71,7 @@
 
 extern crate alloc;
 
-use protocols::wlan::{Answer, Forget, Join, JoinEnterprise, JoinKeep, JoinOpen, Kept, Leave, Scan, Simulate, Status};
+use protocols::wlan::{Answer, Forget, Join, JoinEnterprise, JoinKeep, JoinOpen, JoinPassword, Kept, Leave, Scan, Simulate, Status};
 use taaj::{eprintln, print, Handle};
 
 taaj::program!(main);
@@ -119,7 +128,7 @@ fn ask(service: Handle, request: &[u8], wait: u64) -> i64 {
 
 /// A line of standard input, without its end, into `out`; None if there
 /// is no standard input.
-fn read_line(out: &mut [u8; PASSPHRASE_MAX + 2]) -> Option<usize> {
+fn read_line(out: &mut [u8]) -> Option<usize> {
     let mut input = taaj::input();
     if !input.is_given() {
         return None;
@@ -246,6 +255,76 @@ fn enterprise(service: Handle, ssid: &str, identity: &str, server: &str, ca: &st
     }
 }
 
+/// The longest Enterprise password (k218-auth-1: wifi::tunnel's).
+const PASSWORD_MAX: usize = 256;
+
+/// `wifi password` (k218-auth-1): the CA file read, the password read
+/// from standard input as a passphrase is (the keyboard only when
+/// `shown`), and the join asked; the buffers wiped.
+fn password(service: Handle, words: [&str; 5], shown: bool) -> i64 {
+    let [ssid, identity, server, ca, method] = words;
+    let method = match method {
+        "peap" => 1,
+        "ttls-pap" => 2,
+        "ttls-mschapv2" => 3,
+        _ => {
+            eprintln!("wifi: the method is peap, ttls-pap or ttls-mschapv2");
+            return 2;
+        }
+    };
+    if ssid.is_empty() || ssid.len() > 32 || identity.is_empty() || identity.len() > 253 || server.is_empty() || server.len() > 253 {
+        eprintln!("wifi: a network's name is 1 to 32 bytes; an identity and a server name 1 to 253");
+        return 2;
+    }
+    if taaj::input_is_keyboard() && !shown {
+        eprintln!("wifi: typed here, the password would be shown, and kept in the system log with the screen's lines");
+        eprintln!("wifi: give it from a file (wifi password ... < FILE), or add `shown`");
+        return 2;
+    }
+    let Some(files) = taaj::file_service() else {
+        eprintln!("wifi: no file service: the CA file cannot be read");
+        return 1;
+    };
+    let Some(ca_bytes) = read_file(&files, ca) else { return 1 };
+    let Some(ca_certificates) = wifi::eap::certificates(&ca_bytes) else {
+        eprintln!("wifi: {ca} holds no certificate that reads (DER or PEM)");
+        return 1;
+    };
+    let mut material = ca_certificates.concat();
+    let Ok(ca_length) = u16::try_from(material.len()) else {
+        eprintln!("wifi: the CA certificates are too long");
+        return 1;
+    };
+    if taaj::input_is_keyboard() {
+        eprintln!("wifi: the password for {identity} (shown as it is typed, and kept in the system log):");
+    }
+    let mut buffer = [0u8; PASSWORD_MAX + 2];
+    let Some(length) = read_line(&mut buffer) else {
+        eprintln!("wifi: no password: it is read from standard input");
+        return 2;
+    };
+    let code = if !(1..=PASSWORD_MAX).contains(&length) {
+        eprintln!("wifi: a password is 1 to 256 bytes");
+        2
+    } else {
+        material.extend_from_slice(&buffer[..length]);
+        let mut request = alloc::vec![0u8; abi::MESSAGE_MAX as usize];
+        let code = match (JoinPassword { ssid: ssid.as_bytes(), identity, server_name: server, method, ca_length, ca_and_password: &material }).encode(&mut request) {
+            // A scan, then TLS, the method inside and the 4-way handshake.
+            Some(n) => ask(service, &request[..n], 60 * abi::TICKS_PER_SECOND),
+            None => {
+                eprintln!("wifi: the request did not fit");
+                1
+            }
+        };
+        crypto::ct::wipe(&mut request);
+        code
+    };
+    crypto::ct::wipe(&mut material);
+    crypto::ct::wipe(&mut buffer);
+    code
+}
+
 fn main() -> i64 {
     let arguments = taaj::arguments();
     let words: alloc::vec::Vec<&str> = arguments.iter().map(|w| w.as_str()).collect();
@@ -279,8 +358,10 @@ fn main() -> i64 {
         ["join", ssid, "keep", "shown"] => join(service, ssid, true, true),
         ["enterprise", ssid, identity, server, ca] => enterprise(service, ssid, identity, server, ca, None),
         ["enterprise", ssid, identity, server, ca, chain, key] => enterprise(service, ssid, identity, server, ca, Some((chain, key))),
+        ["password", ssid, identity, server, ca, method] => password(service, [ssid, identity, server, ca, method], false),
+        ["password", ssid, identity, server, ca, method, "shown"] => password(service, [ssid, identity, server, ca, method], true),
         _ => {
-            eprintln!("usage: wifi scan | join SSID [keep] [shown] (the passphrase from standard input) | join SSID open [keep] | enterprise SSID IDENTITY SERVER CA-FILE [CHAIN-FILE KEY] | forget SSID | kept | leave | status | sim forge-deauth|forge-beacon|deauth-all NAME | sim drop NAME SECONDS | sim signal NAME|ADDRESS DBM|off");
+            eprintln!("usage: wifi scan | join SSID [keep] [shown] (the passphrase from standard input) | join SSID open [keep] | enterprise SSID IDENTITY SERVER CA-FILE [CHAIN-FILE KEY] | password SSID IDENTITY SERVER CA-FILE peap|ttls-pap|ttls-mschapv2 [shown] (the password from standard input) | forget SSID | kept | leave | status | sim forge-deauth|forge-beacon|deauth-all NAME | sim drop NAME SECONDS | sim signal NAME|ADDRESS DBM|off");
             2
         }
     }

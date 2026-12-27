@@ -75,6 +75,9 @@ pub mod hmac;
 #[allow(unsafe_code)]
 pub mod hw;
 pub mod keywrap;
+// MD4, DES and MS-CHAPv2 (k218-auth-1): legacy, for PEAP and TTLS alone.
+#[cfg(feature = "legacy")]
+pub mod legacy;
 pub mod mlkem;
 pub mod mldsa;
 mod montgomery;

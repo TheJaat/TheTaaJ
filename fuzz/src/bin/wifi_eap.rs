@@ -67,9 +67,9 @@ fn own(steps: &mut std::slice::Iter<u8>) -> Vec<u8> {
 }
 
 fuzz::fuzz_target!(|data: &[u8]| {
-    let enterprise = Enterprise { identity: b"ann@taaj.test".to_vec(), ca: vec![cert!("root.der").to_vec()], server_name: String::from("taaj.test"), credentials: Box::new(Ann), connect: eap::connect::<Ours> };
+    let enterprise = Enterprise { identity: b"ann@taaj.test".to_vec(), ca: vec![cert!("root.der").to_vec()], server_name: String::from("taaj.test"), credentials: Box::new(Ann), connect: eap::connect::<Ours>, method: eap::Method::Tls };
     let mut peer = Peer::new(enterprise, dice);
-    let config = server::Config { chain: vec![cert!("leaf.der").to_vec(), cert!("intermediate.der").to_vec()], key: tls::ServerKey::Ed25519(*cert!("leaf.seed")), client_ca: vec![cert!("root.der").to_vec()], now: NOW, required: true };
+    let config = server::Config { chain: vec![cert!("leaf.der").to_vec(), cert!("intermediate.der").to_vec()], key: tls::ServerKey::Ed25519(*cert!("leaf.seed")), client_ca: vec![cert!("root.der").to_vec()], now: NOW, required: true, methods: vec![eap::TLS], users: Vec::new(), name: b"taaj.test".to_vec() };
     let mut server = Server::new(config, dice);
     let (mut to_peer, mut to_server) = (VecDeque::new(), VecDeque::new());
     if let server::Step::Send(frame) = server.start() {

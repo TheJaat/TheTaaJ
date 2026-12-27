@@ -17,6 +17,9 @@ c = []
 # hashes the builder's name into a build script's crate, and so into
 # every program - read that journal entry before adding one back.
 audited = []
+# MD4, DES and MS-CHAPv2 (k218-auth-1, `crypto::legacy`): broken, kept for
+# Enterprise Wi-Fi's PEAP and EAP-TTLS alone - only `wifi` turns it on.
+legacy = []
 
 [dependencies]
 
