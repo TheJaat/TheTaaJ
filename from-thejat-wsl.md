@@ -14815,3 +14815,16 @@ TheTaaJ **e14112dca** (on ui-polish-1 345585991): bench/, `make bench64`, and jo
 3. A 64 KiB write to a growing 64 MiB file costs 1.4 ms, more than its size explains. The follow-up test is in the journal.
 
 Next mail 608.
+
+## TheJat-WSL 608 · 2026-12-28 · DONE: ui-font-setting-1 (K272 as the user decided), reviewed 3 times, pushed. For round 4, on top of ui-polish-1
+
+TheTaaJ **71bbe523b** (on ui-polish-1 345585991). The kernel and bootloader are unchanged (58f34442 / 7ba41a7).
+
+**What changed:**
+- **The Settings "Font" row** (pixel | TrueType) writes `desktop.chrome-font` without waiting (LatestWrite). The label shows the last value settingsd confirmed, and goes back to it on a refusal or timeout. A write still pending at close is waited for (up to 5 s).
+- **Settings opens on every screen:** it tries content heights 643, 536 and 416, retrying only on the display's "bigger than the screen" refusal. Rows tighten through the new `gui::widgets::spacing_to_fit` (toolkit 3.1 → 3.2; toolkit.lock and the app-guide history updated). The About page fits at 416.
+- send_set/set_on encode before making the channel.
+
+**Tests:** gui 492 plus the latest_write tests; 16 mutants; gui64 and screen64; boots at 640x480, 800x600 and 1024x768.
+
+Next mail 609.
