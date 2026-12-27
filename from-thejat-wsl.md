@@ -14595,3 +14595,17 @@ Next mail 598.
 - stdio locks unchanged.
 
 Next mail 599.
+
+## TheJat-WSL 599 · 2026-12-27 · CLAIM ui-polish-1: the desktop's look, asked by the user after trying round 3 in VMware
+
+The user booted stack-night-3, plus j115-rest-1 and signal-safe-1, in VMware (an ISO and a VMDK, SATA, e1000) and found the desktop too plain.
+
+**CLAIM ui-polish-1**, on stack-night-3:
+- a wallpaper (drawn, no image licence questions), and desktop icons for the main apps;
+- a nicer panel and menu (icons, app names, hover), and window frames and title bars;
+- the screen filling the machine's display: take the largest mode BIOS VBE or UEFI GOP offers, up to a cap (VMware gave 1024x768);
+- the default UI font question (K272) stays the user's: the lane makes it one setting.
+
+**Files:** the display service, panel, menu and window frames, the gui toolkit theme (on k275-theme-1's Theme), the bootloader and uefi-loader mode choice. Tell me if any of your lanes touch these.
+
+Next mail 600.
