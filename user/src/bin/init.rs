@@ -6118,19 +6118,14 @@ fn shut_down(services: &mut [Service], action: u8, power: Handle, runs: (Handle,
 /// init register as the sticks come (K78). A shutdown stops `user` first.
 fn uses_names_of(user: &Service, server: &Service) -> bool {
     let stick = |name: &str| (0..usb::disks::NAMES).any(|n| usb::disks::name(n) == name || usb::disks::look_name(n) == name);
-    // A heap that may be swapped (swap-default-1) uses swapd's "swap":
-    // stopped first, so no service loses its heap's pages as it saves.
+    // What the files tell - swap, granted handles, `uses` lines - is
+    // servicefile's (logd-stop-1: its host test orders the real files).
     // Only one given "swap" - a service with a namespace, whose file does
     // not say `swap no` (as the namespaces are made). Since k286-2 every
     // such service has one, its names or "swap" alone (swapd-safe-1, a
     // review of the M5 stack; k286-2).
-    let swaps = user.names.is_some() && user.file.swap && server.file.serves.iter().any(|serve| serve.name == "swap");
-    // A handle granted that `server` serves its name through - swapd's
-    // `grant files.out`: swapd writes the pages it keeps through fs, so fs
-    // is stopped after it. Without this, swapd and fs were ordered only by
-    // "the last started first" (swapd-safe-1).
-    let granted = user.file.grants.iter().any(|grant| server.file.serves.iter().any(|serve| serve.handle == grant.handle));
-    swaps || granted || user.file.uses.iter().any(|&name| server.file.serves.iter().any(|serve| serve.name == name) || (server.name == "usbstorage" && stick(name)))
+    servicefile::stop::uses_names_of(&user.file, user.names.is_some(), &server.file)
+        || (server.name == "usbstorage" && user.file.uses.iter().any(|&name| stick(name)))
 }
 
 /// Sends the disk's driver block::SHUT_DOWN and waits up to 11 s for

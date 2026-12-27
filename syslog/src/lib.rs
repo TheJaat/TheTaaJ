@@ -299,6 +299,19 @@ impl Lines {
         }
     }
 
+    /// Every writer's open line, as it is, in the order they were opened:
+    /// logd is stopping (logd-stop-1), and nothing more will come for
+    /// any of them - a prompt, a line the stop cut, the last boot's words.
+    pub fn close_all(&mut self, out: &mut Vec<Line>) {
+        for open in core::mem::take(&mut self.open) {
+            if !open.text.is_empty() {
+                let line = self.line(open.source, open.time, &open.text);
+                self.remember(&line, open.source);
+                out.push(line);
+            }
+        }
+    }
+
     /// Lines left open for longer than `age` nanoseconds, as they are -
     /// a prompt waits for its Enter for ever, and the log must not.
     pub fn flush_older(&mut self, age: u64, out: &mut Vec<Line>) {
@@ -315,6 +328,44 @@ impl Lines {
             }
         }
     }
+}
+
+/// Whether logd writes what it holds now (K136, logd-stop-1): once the
+/// log has been `quiet` a while (a command's work and its counts over -
+/// logd's own requests to the file service make channels, which a boot
+/// test's leak check would count), or the oldest line held is `overdue`;
+/// at once for the boot's backlog (`first`) - and at once when it is
+/// `stopping`: nothing waits for a quiet moment that comes after logd.
+pub fn write_due(quiet: bool, overdue: bool, first: bool, stopping: bool) -> bool {
+    quiet || overdue || first || stopping
+}
+
+/// `text`, the log's lines, in pieces of at most `most` bytes, each
+/// ending on a line's end where one is in reach (logd-stop-2: written a
+/// request a piece at a stop, so logd ended between two requests leaves
+/// the file on a line's end). A line longer than `most` is cut.
+pub fn line_pieces(text: &[u8], most: usize) -> impl Iterator<Item = &[u8]> {
+    let most = most.max(1);
+    let mut rest = text;
+    core::iter::from_fn(move || {
+        if rest.is_empty() {
+            return None;
+        }
+        let cut = if rest.len() <= most {
+            rest.len()
+        } else {
+            rest[..most].iter().rposition(|&b| b == b'\n').map_or(most, |at| at + 1)
+        };
+        let (piece, after) = rest.split_at(cut);
+        rest = after;
+        Some(piece)
+    })
+}
+
+/// Whether a log file whose last byte is `last` (None: empty or not
+/// read) ends in the middle of a line - a writer ended inside a write.
+pub fn ends_open(last: Option<u8>) -> bool {
+    last.is_some_and(|byte| byte != b'\n')
 }
 
 /// The width of `date`'s answer.
