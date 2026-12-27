@@ -1046,6 +1046,14 @@ fn shared_follow(nodes: &Nodes, shared: &mut fileserver::shared::Shared) {
     shared.follow(shared_locate(nodes));
 }
 
+/// The paths of the files mapped shared, told to the store
+/// (`Store::pin_changes`, j115-rest-1). A detached object is written to
+/// nothing more: not among them.
+fn shared_pins(store: &mut impl Store, shared: &fileserver::shared::Shared) {
+    let paths: Vec<&str> = shared.files.iter().filter(|file| !file.detached).map(|file| file.path.as_str()).collect();
+    store.pin_changes(&paths);
+}
+
 /// Whether an object's lists may grow by `more` pages: their kernel
 /// memory is charged to this service (the fourth review), so within an
 /// eighth of what its limit leaves past MAP_HEADROOM
@@ -1137,6 +1145,10 @@ fn map_shared(
             file.strong = object;
             file.channel = channel;
             shared.files.push(file);
+            // From now on its mappings write what no request carries:
+            // clients' kept answers of it held off, before this answer
+            // goes (j115-rest-1; `serve_one` keeps it so).
+            shared_pins(store, shared);
             bind(channel, SHARED | id);
             (shared.files.len() - 1, true)
         }
@@ -1563,6 +1575,8 @@ struct Service<'a, S: Store> {
     /// The files mapped shared (j79-shared-1, MAP_SHARE), and the request
     /// being served about one of them, if it is.
     shared: fileserver::shared::Shared,
+    /// Whether paths were pinned for it (`shared_pins`) at the last look.
+    pinned: bool,
     shared_touch: Option<SharedTouch>,
     /// When the shared files that linger were last tried (`shared_lingering`).
     linger_tried: u64,
@@ -2046,6 +2060,7 @@ pub fn serve_extra<'a, S: Store>(
         maps: Maps::new(),
         pagers: Pagers::new(),
         shared: fileserver::shared::Shared::new(taaj::page_size()),
+        pinned: false,
         shared_touch: None,
         linger_tried: 0,
         // Watching starts once the port is there, below.
@@ -2803,6 +2818,15 @@ fn serve_one<S: Store>(service: &mut Service<S>, key: u64) -> Served {
     // Changes are noted only while someone watches (J69), or copies are
     // kept that they could make stale (J79).
     service.nodes.watching = !service.watchers.is_empty() || !service.lives.is_empty() || !service.maps.cache.is_empty();
+    // Clients' kept answers of a file held off while it is mapped shared -
+    // its mappings write it unseen - at the path it has now, and taken up
+    // again once it is not (objects taken back from a service before
+    // too: j115-rest-1).
+    if !service.shared.is_empty() || service.pinned {
+        shared_follow(&service.nodes, &mut service.shared);
+        shared_pins(service.store, &service.shared);
+        service.pinned = !service.shared.is_empty();
+    }
     match key & KIND {
         // A waiting lock's answer channel: closed by its client (EINTR,
         // or it ended) - the wait is dropped, never granted.
@@ -2972,7 +2996,10 @@ fn serve_request<S: Store>(service: &mut Service<S>, channel: Handle, from: usiz
     // would not. A request about the directory itself ("") still does:
     // fsync of a directory.
     let inside = from >= 2 && matches!(received, Ok((n, _)) if Request::decode(&message[..n]).is_some_and(|request| request.name.split('/').any(|part| !part.is_empty())));
-    if from >= 2 && !inside {
+    // (CHANGES, on a private root with no name, changes and asks for
+    // nothing on the disk: j115-rest-1.)
+    let changes = matches!(received, Ok((n, _)) if n > 0 && message[0] == protocol::CHANGES);
+    if from >= 2 && !inside && !changes {
         service.must_commit = true;
     }
     if let Ok((n, _)) = received {
@@ -2984,6 +3011,9 @@ fn serve_request<S: Store>(service: &mut Service<S>, channel: Handle, from: usiz
                     | protocol::SHM_OPEN | protocol::SHM_SIZE | protocol::SHM_UNLINK
                     // A connection changes nothing of the store.
                     | protocol::SOCK_CONNECT
+                    // The table of changes is handed out, nothing changed
+                    // (j115-rest-1).
+                    | protocol::CHANGES
             );
         if !reads {
             service.must_commit = true;
@@ -3077,6 +3107,32 @@ fn serve_request<S: Store>(service: &mut Service<S>, channel: Handle, from: usiz
                 let _ = taaj::close(handles[1]);
                 Served::Answer(answer(handles[0], &[status as u8]))
             }
+        };
+    }
+    // The table of changes (j115-rest-1, `fileserver::changes`): only in
+    // place, on an open directory's channel - a client's own, its private
+    // root - with no handle but this channel. Handed out read-only. Not
+    // through a user's view: the table tells of changes anywhere on the
+    // volume, and a view may not even know a name exists. (TRANSFER it
+    // must have: the kernel checks it as the answer moves it. A client
+    // with the whole root could pass it on - or what it says, which it
+    // could learn by asking: that a path it can name has changed.) Only
+    // on a twin of the root itself: the table is by paths from the root,
+    // which is what such a client sends.
+    if n > 0 && message[0] == protocol::CHANGES {
+        if count > 1 {
+            close_all(&handles[1..count]);
+        }
+        let Some(&to) = handles[..count].first() else { return Served::Nothing };
+        if !(here && from >= 2 && count == 1) {
+            return Served::Answer(answer(to, &[Status::BadRequest as u8]));
+        }
+        let node = service.opened[from - 2].1;
+        let plain_directory = nodes.get(node).is_some_and(|node| node.kind == protocol::Kind::Directory && node.path.is_empty()) && nodes.view(node).is_none();
+        let table = if plain_directory { store.changes() } else { None };
+        return match table.and_then(|table| taaj::duplicate(table, taaj::rights::READ | taaj::rights::TRANSFER).ok()) {
+            Some(memory) => Served::Answer(Answer { to, bytes: alloc::vec![Status::Ok as u8], handle: Some(memory), here }),
+            None => Served::Answer(answer(to, &[Status::NotSupported as u8])),
         };
     }
     // A request this service died serving twice is refused, unserved
@@ -3205,7 +3261,21 @@ fn serve_request<S: Store>(service: &mut Service<S>, channel: Handle, from: usiz
         // requests are answered in place; the file table's OPEN refuses
         // the flag.
         let twin = Request::decode(&message[..n]).is_some_and(|request| request.number & protocol::open::TWIN != 0);
+        // An OPEN that may make or empty its file (j115-rest-1): the
+        // change marked once, now, and the open's own changes of that path
+        // not again - so its client, seeing exactly one change since it
+        // asked, knows the answer is of the file as this open left it.
+        let ahead = Request::decode(&message[..n])
+            .filter(|request| !twin && request.number & (protocol::open::CREATE | protocol::open::TRUNCATE) != 0)
+            .and_then(|request| nodes.resolve(node, request.name).ok())
+            .map(|(path, _)| path);
+        if let Some(path) = ahead.as_deref() {
+            store.mark_ahead(Some(path));
+        }
         let (length, opened) = if twin { nodes.twin(store, node, &message[..n], reply) } else { nodes.open(store, node, &message[..n], reply) };
+        if ahead.is_some() {
+            store.mark_ahead(None);
+        }
         // A file emptied is a change to what was there: committed first.
         match nodes.last_opened {
             Opened::Emptied => service.must_commit = true,

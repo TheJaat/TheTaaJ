@@ -63,11 +63,12 @@ pub const OP_SOCK_BIND: u8 = 117;
 pub const OP_SOCK_CONNECT: u8 = 118;
 pub const OP_DROP_CACHE: u8 = 119;
 pub const OP_RING: u8 = 120;
+pub const OP_CHANGES: u8 = 121;
 
 /// No request's first byte. A listener's connection message (SockConnect) begins with 255: HERE with this byte, which no request is given.
 pub const RESERVED: &[u8] = &[127];
 /// Every request's first byte.
-pub const OPS: &[u8] = &[0, 65, 66, 67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95, 96, 97, 98, 99, 100, 101, 102, 103, 104, 105, 106, 107, 108, 109, 110, 111, 113, 114, 115, 116, 117, 118, 119, 120];
+pub const OPS: &[u8] = &[0, 65, 66, 67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95, 96, 97, 98, 99, 100, 101, 102, 103, 104, 105, 106, 107, 108, 109, 110, 111, 113, 114, 115, 116, 117, 118, 119, 120, 121];
 
 /// The client's version of the protocol; the service answers with its own (a reply of a byte, 0, and its version as a u16), or closes the answer if it serves none older.
 ///
@@ -2135,6 +2136,43 @@ impl<'a> Ring<'a> {
     }
 }
 
+/// What changed where (J115, j115-rest-1, an addition to version 3): asked only in place (HERE), on a client's private root - a twin of the root (Open with TWIN), not through a user's view - `name` "", `number` 0, no handle but the channel. Answered Ok with a memory object of at least 524320 bytes the client may only map to read: the service's table of changes (`fileserver::changes`). Word 0 is "TAAJCHG1"; word 1 the count of changes; word 2 the number of the last change that may have changed anything; then 32768 words, per hash of a path, the number of its last change or a change of a name in it; then 32768 more, the number of its last change that may change what is under it. A client keeps a STAT's answer tagged with word 1 read before it asked, and answers from it again while none of the words its path reaches is past the tag. NotSupported where the service keeps no table, or through a view; BadRequest from a service before it, or asked otherwise.
+///
+/// Its handles, in order: answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Changes<'a> {
+    pub name: &'a str,
+    pub number: u64,
+    pub data: &'a [u8],
+}
+
+impl<'a> Changes<'a> {
+    pub const OP: u8 = 121;
+    pub const HANDLES: usize = 1;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u8(out, &mut at, Self::OP)?;
+        put_text16(out, &mut at, self.name)?;
+        put_u64(out, &mut at, self.number)?;
+        put_bytes(out, &mut at, self.data)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &'a [u8]) -> Option<Self> {
+        let mut at = 0;
+        if get_u8(message, &mut at)? != Self::OP {
+            return None;
+        }
+        let name = get_text16(message, &mut at)?;
+        let number = get_u64(message, &mut at)?;
+        let data = get_bytes(message, &mut at)?;
+        (at == message.len()).then_some(Changes { name, number, data })
+    }
+}
+
 /// What most requests are answered: a Status (0 Ok ... 25 NameTooLong, 26 WouldBlock, 27 Deadlock, 28 NoMedium, 29 Locked, 30 IsLink, 31 Refused, 32 WrongType), then what the request says.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Answer<'a> {
@@ -2338,6 +2376,7 @@ pub enum Request<'a> {
     SockConnect(SockConnect<'a>),
     DropCache(DropCache<'a>),
     Ring(Ring<'a>),
+    Changes(Changes<'a>),
 }
 
 impl<'a> Request<'a> {
@@ -2400,6 +2439,7 @@ impl<'a> Request<'a> {
             SockConnect::OP => SockConnect::decode(message).map(Request::SockConnect),
             DropCache::OP => DropCache::decode(message).map(Request::DropCache),
             Ring::OP => Ring::decode(message).map(Request::Ring),
+            Changes::OP => Changes::decode(message).map(Request::Changes),
             _ => None,
         }
     }
@@ -2637,6 +2677,10 @@ mod written_tests {
         let n = sent.encode(&mut out).unwrap();
         assert_eq!(Ring::decode(&out[..n]), Some(sent));
         assert_eq!(Request::decode(&out[..n]), Some(Request::Ring(sent)));
+        let sent = Changes { name: "x", number: 0x1234_5678_9abc_def0, data: b"x" };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(Changes::decode(&out[..n]), Some(sent));
+        assert_eq!(Request::decode(&out[..n]), Some(Request::Changes(sent)));
         let sent = Answer { status: 7, payload: b"x" };
         let n = sent.encode(&mut out).unwrap();
         assert_eq!(Answer::decode(&out[..n]), Some(sent));

@@ -281,6 +281,8 @@ struct PrivateRoot {
     /// OPENING, before it says OPEN (Release); read only after OPEN is
     /// seen (Acquire); never written again until dropped.
     file: UnsafeCell<Option<File>>,
+    /// Answers kept to STATs asked on it (j115-rest-1).
+    kept: Kept,
 }
 
 // SAFETY: `file` is written by one thread only, before `state` says
@@ -290,7 +292,7 @@ unsafe impl Sync for PrivateRoot {}
 
 impl PrivateRoot {
     fn new() -> Arc<PrivateRoot> {
-        Arc::new(PrivateRoot { state: AtomicU8::new(ROOT_NOT_YET), asked: AtomicU32::new(0), file: UnsafeCell::new(None) })
+        Arc::new(PrivateRoot { state: AtomicU8::new(ROOT_NOT_YET), asked: AtomicU32::new(0), file: UnsafeCell::new(None), kept: Kept::new() })
     }
 
     /// The private root, if it is open - opened now if its time has
@@ -341,6 +343,181 @@ impl PrivateRoot {
         self.state.store(ROOT_OPEN, Ordering::Release);
         // SAFETY: as above, written and published by this thread.
         unsafe { (*self.file.get()).as_ref() }
+    }
+}
+
+/// Answers kept to STATs (J115, j115-rest-1): a lookup asked again on a
+/// private root answered from what was kept, with no message, as long
+/// as the service's table of changes (`fileserver::changes`, asked once
+/// by CHANGES) says nothing it depends on changed since. A lookup was a
+/// round trip of 12-15 us under KVM, against Linux's 1.5 from its dentry
+/// cache.
+///
+/// What is kept: an answer Ok of a directory or of a file with one name
+/// (a change through a file's other name marks that name only), and
+/// NotFound - each tagged with the table's count read before it was
+/// asked (`Table::seq`), and from an OPEN's answer, which is the file's
+/// STAT, as `fileserver::changes` says. Never kept: any other answer
+/// (Link among them - its payload's length is the reader's to work out),
+/// anything asked on another channel. KEPT_SLOTS answers at most, one a
+/// slot by the path's hash; a new one takes its slot's place.
+///
+/// The table is mapped once, read-only (the service's 512 KiB), and
+/// unmapped with the private root (the last clone of the `Files`).
+///
+/// Only on 64-bit machines: the table's numbers are 64-bit atomics,
+/// which a 32-bit one reads with a write (i686's cmpxchg8b - a fault on
+/// a page mapped to read) or behind a lock of its own process (RV32),
+/// which the service does not take.
+///
+/// The answers' lock is only tried: a STAT from a signal handler that
+/// came while its thread held it is asked, not waited for.
+struct Kept {
+    state: AtomicU8,
+    /// Written once, by the thread that moved `state` to ASKING, before
+    /// it says OPEN (Release); read only after OPEN is seen (Acquire).
+    table: UnsafeCell<Option<fileserver::changes::Table>>,
+    /// Where the table is mapped, written with it: unmapped on drop.
+    mapped: UnsafeCell<Option<*mut u8>>,
+    answers: Mutex<Vec<Option<KeptAnswer>>>,
+}
+
+/// One kept answer: the path and STAT's number (follow or not) it
+/// answers, its tag, its status byte and payload.
+struct KeptAnswer {
+    path: String,
+    number: u64,
+    tag: u64,
+    status: u8,
+    payload: Vec<u8>,
+}
+
+const KEPT_SLOTS: usize = 256;
+const KEPT_NOT_YET: u8 = 0;
+const KEPT_ASKING: u8 = 1;
+const KEPT_OPEN: u8 = 2;
+const KEPT_NEVER: u8 = 3;
+
+// SAFETY: `table` is written by one thread only, before `state` says OPEN
+// with Release, and only read after a load of OPEN with Acquire; a
+// `Table` is Sync (atomics into a mapping that is never unmapped).
+unsafe impl Sync for Kept {}
+// SAFETY: `mapped` is an address only, unmapped once, by the thread that
+// drops the last owner.
+unsafe impl Send for Kept {}
+
+impl Kept {
+    fn new() -> Kept {
+        Kept { state: AtomicU8::new(KEPT_NOT_YET), table: UnsafeCell::new(None), mapped: UnsafeCell::new(None), answers: Mutex::new(Vec::new()) }
+    }
+
+    /// The service's table, asked for on the private root `root` the
+    /// first time (by one thread; the others keep nothing meanwhile).
+    /// None if the service has none to give (a service from before, a
+    /// view's root, tmp or dev): asked once only.
+    fn table(&self, root: &File, patience: u64) -> Option<fileserver::changes::Table> {
+        match self.state.load(Ordering::Acquire) {
+            // SAFETY: OPEN seen with Acquire: written before, never again.
+            KEPT_OPEN => return unsafe { *self.table.get() },
+            KEPT_NOT_YET => {}
+            _ => return None,
+        }
+        if cfg!(not(target_pointer_width = "64")) {
+            return None;
+        }
+        if self.state.compare_exchange(KEPT_NOT_YET, KEPT_ASKING, Ordering::Acquire, Ordering::Relaxed).is_err() {
+            return None;
+        }
+        let asked = Self::ask(root, patience);
+        let table = asked.map(|(table, _)| table);
+        // SAFETY: this thread alone moved the state to ASKING; nobody
+        // reads `table` or `mapped` until OPEN or NEVER is stored.
+        unsafe {
+            *self.table.get() = table;
+            *self.mapped.get() = asked.map(|(_, at)| at);
+        }
+        self.state.store(if table.is_some() { KEPT_OPEN } else { KEPT_NEVER }, Ordering::Release);
+        table
+    }
+
+    fn ask(root: &File, patience: u64) -> Option<(fileserver::changes::Table, *mut u8)> {
+        let mut reply = MessageBuffer::zeroed();
+        let mut memory = [0 as Handle; 1];
+        let (_, count) = exchange_for(root.way(), patience, Request::new(protocol::CHANGES, "", 0), &[], &mut reply, &mut memory).ok()?;
+        if count != 1 {
+            return None;
+        }
+        let memory = memory[0];
+        let size = crate::memory_size(memory).ok();
+        let at = size.and_then(|_| crate::memory_map(memory, false).ok());
+        // The mapping stays without the handle.
+        let _ = crate::close(memory);
+        let at = at?;
+        // SAFETY: mapped to read, `size` bytes, unmapped only with this
+        // `Kept` (`Drop`) or here, if it is not a table.
+        match usize::try_from(size?).ok().and_then(|size| unsafe { fileserver::changes::Table::reader(at, size) }) {
+            Some(table) => Some((table, at)),
+            None => {
+                let _ = crate::memory_unmap(at);
+                None
+            }
+        }
+    }
+
+    fn slot(path: &str, number: u64) -> usize {
+        let mut hash = 0xcbf2_9ce4_8422_2325u64 ^ number;
+        for &byte in path.as_bytes() {
+            hash = (hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        (hash % KEPT_SLOTS as u64) as usize
+    }
+
+    /// The answer kept for STAT of `path` with `number`, if it is still
+    /// the answer: put in `reply` as the service would, and returned as
+    /// `exchange` returns it.
+    fn answer(&self, table: fileserver::changes::Table, path: &str, number: u64, reply: &mut [u8; MESSAGE_MAX]) -> Option<Result<usize, FileError>> {
+        let answers = self.answers.try_lock()?;
+        let kept = answers.get(Self::slot(path, number))?.as_ref()?;
+        if kept.number != number || kept.path != path || !table.valid(path, kept.tag) {
+            return None;
+        }
+        reply[0] = kept.status;
+        reply[1..=kept.payload.len()].copy_from_slice(&kept.payload);
+        Some(match Status::from_u8(kept.status) {
+            Status::Ok => Ok(kept.payload.len()),
+            status => Err(FileError::Refused(status)),
+        })
+    }
+
+    /// `answered` (as `exchange` returned it, with `reply`) kept for STAT
+    /// of `path` with `number`, tagged `tag` - if it is one to keep.
+    fn keep(&self, path: &str, number: u64, tag: u64, answered: &Result<usize, FileError>, reply: &[u8; MESSAGE_MAX]) {
+        let (status, payload) = match answered {
+            Ok(n) => {
+                let payload = &reply[1..=*n];
+                match Metadata::of(payload) {
+                    Ok(found) if found.kind == Kind::Directory || found.meta.links <= 1 => (Status::Ok, payload),
+                    _ => return,
+                }
+            }
+            Err(FileError::Refused(Status::NotFound)) => (Status::NotFound, &reply[1..1]),
+            _ => return,
+        };
+        let Some(mut answers) = self.answers.try_lock() else { return };
+        if answers.is_empty() {
+            answers.resize_with(KEPT_SLOTS, || None);
+        }
+        answers[Self::slot(path, number)] = Some(KeptAnswer { path: String::from(path), number, tag, status: status as u8, payload: payload.to_vec() });
+    }
+}
+
+impl Drop for Kept {
+    fn drop(&mut self) {
+        // The last of its `Files` gone (the private root's `Arc`): nobody
+        // reads the table now.
+        if let Some(at) = self.mapped.get_mut().take() {
+            let _ = crate::memory_unmap(at);
+        }
     }
 }
 
@@ -709,6 +886,21 @@ impl Files {
         Ok(file)
     }
 
+    /// The table of changes, if `way` is this `Files`' private root and
+    /// its service gives one (j115-rest-1): then STATs on it may be
+    /// answered from what was kept.
+    fn kept_on(&self, way: &Way<'_>) -> Option<fileserver::changes::Table> {
+        if self.root.state.load(Ordering::Acquire) != ROOT_OPEN {
+            return None;
+        }
+        // SAFETY: OPEN seen with Acquire: written before, never again.
+        let root = unsafe { (*self.root.file.get()).as_ref() }?;
+        if way.channel != root.channel {
+            return None;
+        }
+        self.root.kept.table(root, self.patience)
+    }
+
     /// `way`, or the private root in its place: where `route_for` says.
     fn privately<'a>(&'a self, way: Way<'a>, op: u8, number: u64, sent: &str) -> Way<'a> {
         if way.line.is_none() && way.channel == self.requests && !sent.is_empty() && private_root_takes(op, number) {
@@ -773,7 +965,24 @@ impl Files {
         let mut name = String::from(name);
         for _ in 0..=LINKS_MAX {
             let (channel, sent, _) = self.route_for(op, number, &name);
-            match exchange(channel, self.patience, Request::new(op, &sent, number), more, reply) {
+            // A STAT on the private root: answered from what was kept if
+            // it may be (j115-rest-1), else asked - and kept.
+            // (A plain STAT or STAT_FOLLOW only: STAT_SYNC, say, asks the
+            // service for more than what is there.)
+            let kept = (op == protocol::STAT && number <= protocol::STAT_FOLLOW && more.is_empty()).then(|| self.kept_on(&channel)).flatten();
+            let answered = match kept {
+                Some(table) => match self.root.kept.answer(table, &sent, number, reply) {
+                    Some(answered) => answered,
+                    None => {
+                        let tag = table.seq();
+                        let answered = exchange(channel, self.patience, Request::new(op, &sent, number), more, reply);
+                        self.root.kept.keep(&sent, number, tag, &answered, reply);
+                        answered
+                    }
+                },
+                None => exchange(channel, self.patience, Request::new(op, &sent, number), more, reply),
+            };
+            match answered {
                 Err(FileError::Refused(Status::Link)) if more.is_empty() => name = self.linked(&name, &sent, &reply[1..])?,
                 answered => return answered.map(|n| (n, self.path(&name))),
             }
@@ -910,7 +1119,26 @@ impl Files {
                 self.socket_exchange(request, make, &mut reply)?
             } else {
                 let (ours, theirs) = make().map_err(FileError::Unreachable)?;
-                (ours, exchange(channel, self.patience, request, &[theirs], &mut reply))
+                // An OPEN on the private root: its answer is the file's
+                // STAT, kept (j115-rest-1) - tagged with the count before
+                // it, or, for an open that may make or empty the file,
+                // the count after it if that is exactly one more: the
+                // service marked that open's change alone, ahead
+                // (`Store::mark_ahead`), so nothing else came between.
+                let kept = (op == protocol::OPEN && number & (open::TWIN | open::VIEW) == 0).then(|| self.kept_on(&channel)).flatten();
+                let before = kept.map(|table| table.seq());
+                let done = exchange(channel, self.patience, request, &[theirs], &mut reply);
+                if let (Some(table), Some(before), Ok(_)) = (kept, before, &done) {
+                    let after = table.seq();
+                    let changes = number & (open::CREATE | open::TRUNCATE) != 0;
+                    let tag = if !changes { Some(before) } else { (after == before.wrapping_add(1)).then_some(after) };
+                    if let Some(tag) = tag {
+                        for stat in [0, protocol::STAT_FOLLOW] {
+                            self.root.kept.keep(&sent, stat, tag, &done, &reply);
+                        }
+                    }
+                }
+                (ours, done)
             };
             match done {
                 Ok(n) => return Ok((ours, reply[1..=n].to_vec(), self.path(&name))),

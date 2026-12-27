@@ -29,6 +29,7 @@
 
 extern crate alloc;
 
+pub mod changes;
 pub mod dev;
 pub mod disk;
 pub mod exfat;
@@ -663,6 +664,16 @@ pub mod protocol {
     /// answers BadRequest too, and the client keeps to messages. (53-54
     /// are unix-named-1's socket requests, 55 left free.)
     pub const RING: u8 = LONG + 56;
+    /// What changed where (J115, j115-rest-1; `crate::changes`): asked
+    /// only in place (HERE) on an open directory's channel - a client's
+    /// private root (open::TWIN) - `name` "", no handle. Answered Ok with
+    /// the service's table of changes, a memory object of at least
+    /// `changes::BYTES` the client may only map to read: by it the client
+    /// knows when an answer to a STAT it kept is still the answer.
+    /// NotSupported where the service keeps no table (a view's channel
+    /// too: it would tell of changes the view cannot see); a service from
+    /// before answers BadRequest. The client then keeps nothing.
+    pub const CHANGES: u8 = LONG + 57;
     pub const SHM_CREATE: u64 = 1;
     pub const SHM_EXCLUSIVE: u64 = 2;
     pub const SHM_WRITE: u64 = 4;
@@ -1646,6 +1657,27 @@ pub trait Store {
     fn identity(&mut self, _path: &str) -> Option<u64> {
         None
     }
+
+    /// The memory object of this store's table of changes, if its changes
+    /// are marked in one (`changes::Marked`): for CHANGES to hand out,
+    /// read-only. None by default.
+    fn changes(&self) -> Option<u64> {
+        None
+    }
+    /// A change of `path` about to be made by the request now served
+    /// (an OPEN that may make or empty it): marked now, once, and not
+    /// again for that path until `mark_ahead(None)`, which the serve loop
+    /// says as soon as the request is served - so its client can tell its
+    /// own change from anyone else's (`changes`). Nothing by default.
+    fn mark_ahead(&mut self, _path: Option<&str>) {}
+
+    /// The paths of the files mapped shared now (j115-rest-1): their
+    /// mappings' writes reach the store only when a request names them,
+    /// so clients answer nothing about them from what they kept
+    /// meanwhile; marked afresh once not mapped. Told before every
+    /// request while any is, and once more when none is. Nothing where
+    /// no table is kept (`changes::Marked`).
+    fn pin_changes(&mut self, _paths: &[&str]) {}
 
     fn metadata(&mut self, path: &str) -> Result<protocol::FileMeta, Status> {
         Ok(protocol::FileMeta::default_for(self.stat(path)?.0))
