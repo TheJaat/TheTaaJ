@@ -51,3 +51,15 @@ passed). Merged (ed169202d), so stack-night-4 holds all of stack-night-3.
   threads.rs, pipes.rs, memory.rs and user's allocator merged by
   themselves; user/src/lib.rs exports `heap_region` and `HeapRegion`.
 
+### 3. loader-safe-1 (a31c442dc; TheKernel fc797470) -> TheKernel b7393c98
+
+- Kernel: clean merge. MEMORY_READ's fifth word (a deadline) is 0 in
+  every older caller, and 0 keeps the old meaning; user's two wrappers
+  and echoc pass it.
+- idl/abi.lock: both, in append order (j115-rest-1's `files 3 Changes
+  121`, then loader-safe-1's `imaged 5` lines). imaged goes from 4 to 5;
+  no other branch raised it. `make idl` changed nothing; idl-check passed.
+- The rest (imaged, its plan, imagedask, init's WORKING wait, libc's
+  imaged and dynamic, shell, the Makefile's loader-safe test) merged by
+  itself.
+

@@ -602,6 +602,37 @@ fn late_headers(image: taaj::Handle) -> Option<Headers> {
 /// # Safety
 /// The dlopen lock is held.
 unsafe fn load_late(name: &[u8], global: bool, unsigned: Option<(taaj::Handle, taaj::Handle)>) -> Result<(usize, Headers), &'static str> {
+    // A second handle to an unsigned library's image, for a second ask:
+    // the first one's goes to imaged.
+    let spare = unsigned.and_then(|(library, code)| Some((taaj::duplicate(library, taaj::rights::READ | taaj::rights::TRANSFER).ok()?, code)));
+    // SAFETY: the caller holds the lock.
+    match unsafe { load_late_as(name, global, unsigned, None) } {
+        // An imaged from before version 5 (loader-safe-1's second
+        // review): asked once more, as Load 3 or LoadFile 4.
+        Err(OLD_IMAGED) if unsigned.is_none() || spare.is_some() => {
+            let version = if unsigned.is_some() { crate::imaged::LOAD_FILE_OLD_VERSION } else { crate::imaged::LOAD_OLD_VERSION };
+            // SAFETY: as above.
+            unsafe { load_late_as(name, global, spare, Some(version)) }
+        }
+        done => {
+            if let Some((library, _)) = spare {
+                let _ = taaj::close(library);
+            }
+            done
+        }
+    }
+}
+
+/// What `load_late_as` says for an imaged from before version 5 - the
+/// request not known - instead of setting dlerror: asked again then.
+const OLD_IMAGED: &str = "imaged does not know version 5";
+
+/// `load_late`'s one ask, of `version` if given (else the version libc
+/// speaks). OLD_IMAGED for an imaged that does not know the version.
+///
+/// # Safety
+/// The dlopen lock is held.
+unsafe fn load_late_as(name: &[u8], global: bool, unsigned: Option<(taaj::Handle, taaj::Handle)>, version: Option<u16>) -> Result<(usize, Headers), &'static str> {
     use crate::imaged::{image as image_message, load as load_message, prepared, IMAGE, LOAD_PATIENCE_TICKS, REASON_MAX};
     let library = unsigned.map(|(library, _)| library);
     // Every handle let go of on a failure, the library's image with them
@@ -649,6 +680,9 @@ unsafe fn load_late(name: &[u8], global: bool, unsigned: Option<(taaj::Handle, t
         close(&[images_out]);
         return Err("a library name too long");
     };
+    if let Some(version) = version {
+        crate::imaged::set_version(&mut request[..length], version);
+    }
     // build-code's channel is kept by the caller; "imaged" is looked up
     // for this request and let go of after it.
     let (service, kept) = match unsigned {
@@ -683,9 +717,19 @@ unsafe fn load_late(name: &[u8], global: bool, unsigned: Option<(taaj::Handle, t
     library_held.set(None);
     let mut message = [0u8; 4 + REASON_MAX];
     let mut handles = [0 as taaj::Handle; 1];
-    let got = match taaj::object_wait_until(&[ours], taaj::ticks() + LOAD_PATIENCE_TICKS) {
-        Ok(Some(_)) => taaj::receive(ours, &mut message, &mut handles).ok(),
-        _ => None,
+    // Its patience from the last word, within ten minutes of the ask: WORKING
+    // (loader-safe-1) says imaged has got on with this load - an image or a
+    // library read from a slow disk - and the answer is still to come.
+    let mut waiting = crate::imaged::Waiting::new(taaj::ticks());
+    let got = loop {
+        let got = match taaj::object_wait_until(&[ours], waiting.until(taaj::ticks(), LOAD_PATIENCE_TICKS)) {
+            Ok(Some(_)) => taaj::receive(ours, &mut message, &mut handles).ok(),
+            _ => None,
+        };
+        match got {
+            Some((n, count)) if waiting.working(&message[..n], count, taaj::ticks()) => continue,
+            got => break got,
+        }
     };
     close(&[ours]);
     let (n, given) = got.ok_or("imaged did not answer")?;
@@ -708,9 +752,12 @@ unsafe fn load_late(name: &[u8], global: bool, unsigned: Option<(taaj::Handle, t
                 Err(_) => Err("the kernel would not map the library"),
             }
         }
-        (Some((_, why)), image) => {
+        (Some((status, why)), image) => {
             if let Some(image) = image {
                 close(&[image]);
+            }
+            if image.is_none() && crate::imaged::older_version(&request[..length], status, why).is_some() {
+                return Err(OLD_IMAGED);
             }
             // SAFETY: the caller holds the lock.
             unsafe { failed_because(why) };

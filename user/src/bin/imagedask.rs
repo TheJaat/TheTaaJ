@@ -3,6 +3,7 @@
 //! for a dynamic program, so imaged's "not dynamic" is seen only here.
 //!
 //!   usage: imagedask FILE...
+//!          imagedask --paged PATH SECONDS [load|low] (`ask_paged`)
 //!
 //! Each file is read, sealed into a memory object as posix_spawn seals
 //! it, and handed to imaged with Prepare: "imagedask: FILE: not dynamic",
@@ -26,6 +27,9 @@
 //! its own: all refused" - imaged's log says them at most once a
 //! second), and a Prepare with a file it did not seal: "imagedask:
 //! Prepare with an unsealed program file of its own: refused: WHY (N us)".
+//! Last, a Load whose image is plain memory it did not seal, and keeps
+//! mapped writable (loader-safe-1): "imagedask: Load with an unsealed
+//! image of its own: refused: WHY (N us)".
 
 #![no_std]
 #![no_main]
@@ -69,6 +73,134 @@ fn ask(imaged: Handle, message: &[u8], mut handles: Vec<Handle>) -> Option<(Vec<
     Some((answer, given[..count].to_vec()))
 }
 
+/// `imagedask --paged PATH SECONDS` (loader-safe-1): the program file
+/// at PATH as a spawner gets it - from its file service, paged if it is
+/// big (`taaj::images`), none of it read here - held for SECONDS, then
+/// handed to imaged with Prepare, and imaged's answer, or none, said
+/// with how long it took: "imagedask: PATH: held (N bytes); asking in S
+/// s", "imagedask: PATH: asked", then "imagedask: PATH: refused: WHY (N
+/// ms)" (or "an image", "not dynamic", "not now", "no answer within 20
+/// s"), then imaged's version asked again: "imagedask: then imaged
+/// speaks version V, in N ms". For loader-safe-test.sh: the disk under
+/// PATH can be made to stop answering meanwhile, and a spawner that
+/// touched the file itself would wait on it first.
+///
+/// With `load` (loader-safe-1's review): handed over instead as the one
+/// image of a Load of libnone.so - a clean object imaged reads, with a
+/// deadline, rather than maps. Asked with version 5: WORKING answers are
+/// waited past, and counted ("imagedask: PATH: N WORKING before the
+/// answer").
+///
+/// With `low`: asked with Prepare at the first tick, after SECONDS, at
+/// which the kernel says memory runs low (at most 30 s on) - the signal
+/// comes and goes with the kernel's own reclaim, and an ask typed after
+/// it was seen may find it gone; asked again so, up to LOW_TRIES times
+/// in all, until imaged says "not now" - by then imaged has been woken
+/// by the signal and remembers it (its `short`).
+fn ask_paged(files: &taaj::files::Files, imaged: Handle, path: &str, seconds: u64, load: bool, low: bool) -> i64 {
+    const LOW_TRIES: u32 = 5;
+    for _ in 1..if low { LOW_TRIES } else { 1 } {
+        match ask_paged_once(files, imaged, path, seconds, load, low) {
+            0 => return 0,
+            4 => continue,
+            other => return other,
+        }
+    }
+    match ask_paged_once(files, imaged, path, seconds, load, low) {
+        4 => 0,
+        other => other,
+    }
+}
+
+/// One ask of `ask_paged`'s: 4 for an answer that is not "not now" with
+/// `low`.
+fn ask_paged_once(files: &taaj::files::Files, imaged: Handle, path: &str, seconds: u64, load: bool, low: bool) -> i64 {
+    static IMAGES: taaj::sync::Mutex<taaj::images::Images> = taaj::sync::Mutex::new(taaj::images::Images::new());
+    let (file, size) = match taaj::images::image_with(&IMAGES, files, path, true) {
+        Ok(got) => got,
+        Err(error) => {
+            println!("imagedask: {path}: could not be had: {error:?}");
+            return 1;
+        }
+    };
+    println!("imagedask: {path}: held ({size} bytes); asking in {seconds} s");
+    taaj::sleep(seconds.saturating_mul(abi::TICKS_PER_SECOND));
+    if low {
+        let Ok(pressure) = taaj::memory_pressure() else { return 3 };
+        let until = taaj::ticks() + 30 * abi::TICKS_PER_SECOND;
+        while taaj::poll(&[pressure]).ok().flatten().is_none() && taaj::ticks() < until {
+            taaj::sleep(1);
+        }
+        let _ = taaj::close(pressure);
+    }
+    let mut request = [0u8; 7 + 4095];
+    let Ok((ours, theirs)) = taaj::channel_create() else { return 3 };
+    let started = taaj::monotonic_ns();
+    let sent = if load {
+        let Ok((images_ours, images_theirs)) = taaj::channel_create() else { return 3 };
+        let mut message = [0u8; 8];
+        let Some(image_length) = (Image { index: 0, global: 1 }).encode(&mut message) else { return 3 };
+        let Some(length) = (Load { version: VERSION, flags: 0, count: 1, length: 10, name: "libnone.so" }).encode(&mut request) else { return 3 };
+        // Version 5's Load is 3's: a Reserve after the images.
+        let mut reserve = [0u8; 32];
+        let Some(reserve_length) = (protocols::imaged::Reserve { low: 0, high: 0 }).encode(&mut reserve) else { return 3 };
+        let images_sent = taaj::send(images_ours, &message[..image_length], &[file]).is_ok() && taaj::send(images_ours, &reserve[..reserve_length], &[]).is_ok();
+        let _ = taaj::close(images_ours);
+        images_sent && taaj::send(imaged, &request[..length], &[theirs, images_theirs]).is_ok()
+    } else {
+        let Some(length) = (Prepare { version: VERSION, flags: 0, length: path.len() as u16, path }).encode(&mut request) else { return 3 };
+        taaj::send(imaged, &request[..length], &[file, theirs]).is_ok()
+    };
+    if !sent {
+        println!("imagedask: {path}: imaged could not be asked");
+        return 1;
+    }
+    println!("imagedask: {path}: asked{}", if low { " (memory low)" } else { "" });
+    let mut answer = alloc::vec![0u8; 512];
+    let mut given = [0 as Handle; 1];
+    // Each WORKING gives imaged 20 s more (libc gives 10).
+    let mut working = 0u32;
+    let answered = loop {
+        let answered = taaj::receive_until(ours, &mut answer, &mut given, taaj::ticks() + 20 * abi::TICKS_PER_SECOND);
+        match answered {
+            Ok((n, 0)) if matches!(Prepared::decode(&answer[..n]), Some(Prepared { status: 4, .. })) => working += 1,
+            other => break other,
+        }
+    };
+    let ms = (taaj::monotonic_ns() - started) / 1_000_000;
+    if working > 0 {
+        println!("imagedask: {path}: {working} WORKING before the answer");
+    }
+    let Ok((n, count)) = answered else {
+        println!("imagedask: {path}: no answer within 20 s");
+        return 1;
+    };
+    let _ = taaj::close(ours);
+    let not_now = matches!(Prepared::decode(&answer[..n]), Some(Prepared { status: 3, .. }));
+    match Prepared::decode(&answer[..n]) {
+        Some(Prepared { status: 0, .. }) => println!("imagedask: {path}: an image ({ms} ms)"),
+        Some(Prepared { status: 1, .. }) => println!("imagedask: {path}: not dynamic ({ms} ms)"),
+        Some(Prepared { status: 2, reason }) => println!("imagedask: {path}: refused: {reason} ({ms} ms)"),
+        Some(Prepared { status: 3, reason }) => println!("imagedask: {path}: not now: {reason} ({ms} ms)"),
+        _ => println!("imagedask: {path}: an answer that is not Prepared ({ms} ms)"),
+    }
+    for &handle in &given[..count] {
+        let _ = taaj::close(handle);
+    }
+    // And imaged asked again at once: its one thread is free, whatever
+    // the disk under PATH is doing now.
+    let mut request = [0u8; 3];
+    let length = (Version { version: VERSION }).encode(&mut request).unwrap_or(0);
+    let started = taaj::monotonic_ns();
+    match ask(imaged, &request[..length], Vec::new()) {
+        Some((answer, _)) if answer.len() == 3 => {
+            println!("imagedask: then imaged speaks version {}, in {} ms", u16::from_le_bytes([answer[1], answer[2]]), (taaj::monotonic_ns() - started) / 1_000_000)
+        }
+        _ => println!("imagedask: then imaged did not say its version within the second"),
+    }
+    if low && !not_now { 4 } else { 0 }
+}
+
 fn main() -> i64 {
     let Some(files) = taaj::file_service() else {
         eprintln!("imagedask: started without the file service");
@@ -78,8 +210,15 @@ fn main() -> i64 {
         eprintln!("imagedask: no imaged to ask");
         return 2;
     };
+    let arguments = taaj::arguments();
+    match &arguments[..] {
+        [flag, path, seconds] if flag == "--paged" => return ask_paged(&files, imaged, path, seconds.parse().unwrap_or(0), false, false),
+        [flag, path, seconds, load] if flag == "--paged" && load == "load" => return ask_paged(&files, imaged, path, seconds.parse().unwrap_or(0), true, false),
+        [flag, path, seconds, low] if flag == "--paged" && low == "low" => return ask_paged(&files, imaged, path, seconds.parse().unwrap_or(0), false, true),
+        _ => {}
+    }
     let mut failed = false;
-    for name in taaj::arguments() {
+    for name in arguments {
         let mut bytes = Vec::new();
         if let Err(error) = files.read(&name, |piece| bytes.extend_from_slice(piece)) {
             eprintln!("imagedask: {name}: {}", error.describe());
@@ -285,6 +424,29 @@ fn main() -> i64 {
         answer
     })();
     failed |= report("Load with a paged image", asked);
+    // Load with plain memory it did not seal as the program's image
+    // (loader-safe-1): it could write it while imaged reads it - refused.
+    let asked = (|| {
+        let bytes = alloc::vec![0x7fu8; page as usize];
+        let memory = taaj::memory_create(bytes.len() as u64).ok()?;
+        let address = taaj::memory_map(memory, true).ok()?;
+        // SAFETY: the mapping is `bytes.len()` bytes, writable, and kept:
+        // the object stays unsealed, written by this program meanwhile.
+        unsafe { core::slice::from_raw_parts_mut(address, bytes.len()) }.copy_from_slice(&bytes);
+        let (images_ours, images_theirs) = taaj::channel_create().ok()?;
+        let mut message = [0u8; 8];
+        let length = (Image { index: 0, global: 1 }).encode(&mut message)?;
+        let handle = taaj::duplicate(memory, READ | TRANSFER).ok()?;
+        taaj::send(images_ours, &message[..length], &[handle]).ok()?;
+        let mut request = [0u8; 64];
+        let length = (Load { version: 2, flags: 0, count: 1, length: 7, name: "libx.so" }).encode(&mut request)?;
+        let answer = timed(&request[..length], &|theirs| alloc::vec![theirs, images_theirs]);
+        let _ = taaj::close(images_ours);
+        let _ = taaj::memory_unmap(address);
+        let _ = taaj::close(memory);
+        answer
+    })();
+    failed |= report("Load with an unsealed image", asked);
     let _ = taaj::close(pager);
     let _ = taaj::close(imaged);
     i64::from(failed)

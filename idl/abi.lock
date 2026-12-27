@@ -1070,3 +1070,10 @@ window 1 Subpixel reply kind:u8 way:u8
 window 1 PopupDone reply kind:u8 why:u8
 window 1 Placed reply kind:u8 x:u32 y:u32
 files 3 Changes 121 name:text16 number:u64 data:bytes &answer
+imaged 5 Version 0 version:u16 &answer
+imaged 5 Prepare 1 version:u16 flags:u16 length:u16 path:text &file &answer
+imaged 5 Prepared reply status:u32 reason:text &image
+imaged 5 Load 2 version:u16 flags:u16 count:u8 length:u16 name:text &answer &images
+imaged 5 Image 3 index:u8 global:u8 &image
+imaged 5 Reserve 4 low:i64 high:i64
+imaged 5 LoadFile 5 version:u16 flags:u16 count:u8 length:u16 name:text &answer &images &library
