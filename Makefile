@@ -3201,6 +3201,17 @@ debug64-test: iso64 cprogs64 tfstool-rs
 	@$(KERNEL64_DIR)/scripts/debug-test.sh $(ISO64_IMG) $(DEBUG64_LOG).disk $(DEBUG64_LOG)
 	@echo "debug64-test passed"
 
+# A program stopped by the debugger while it waits inside a system call
+# (K262, small-kernel-1; scripts/debugwait-test.sh): a sleep and a
+# receive stopped where they wait, never cut short; a step over the
+# sleep's end. On x86_64 and on AArch64 (tools/on-aarch64.sh).
+.PHONY: debugwait64-test
+DEBUGWAIT64_LOG = $(BUILD_DIR)/debugwait64.log
+debugwait64-test: iso64 cprogs64 tfstool-rs
+	$(call make-test-disk,$(DEBUGWAIT64_LOG).disk)
+	@$(KERNEL64_DIR)/scripts/debugwait-test.sh $(ISO64_IMG) $(DEBUGWAIT64_LOG).disk $(DEBUGWAIT64_LOG)
+	@echo "debugwait64-test passed"
+
 # The host's gdb debugging a program on the machine (K262, debug-server-1;
 # kernel64/scripts/debugserver-test.sh): debugserver on the machine, gdb
 # here through a forwarded port. The program, debugee.c, is built -O0 -g
@@ -5779,6 +5790,23 @@ ifeq ($(HAVE_A64),yes)
 	$(call make-test-disk-from,$(PCI_ITS_A64_LOG).disk,$(A64_USER_BIN),$(C_A64_BIN))
 	@GIC=3 TFSTOOL=$(TFSTOOL_RS) $(KERNEL64_DIR)/scripts/aarch64-pci-test.sh $(KERNEL_A64_IMAGE) $(PCI_ITS_A64_LOG).disk $(PCI_ITS_A64_LOG)
 	@echo "aarch64-its-test passed"
+else
+	@echo "qemu-system-aarch64 or llvm-objcopy not found: the AArch64 boots are not run"
+endif
+
+# K79's move test on AArch64 (small-kernel-1, scripts/aarch64-cpuoff-test.sh):
+# NVMe on four CPUs and virtio-net, `cpuoff=cycle` - CPU 1 switched off
+# and on three times under load, its message interrupts moved off it and home again:
+# rerouted in the distributor (GICv2's v2m) and moved between the ITS's
+# collections (GICv3, MOVI).
+CPUOFF_A64_LOG = $(BUILD_DIR)/aarch64/cpuoff.log
+.PHONY: aarch64-cpuoff-test
+aarch64-cpuoff-test: kernel-aarch64 user-aarch64 cprogs-aarch64 tfstool-rs
+ifeq ($(HAVE_A64),yes)
+	@mkdir -p $(BUILD_DIR)/aarch64
+	$(call make-test-disk-from,$(CPUOFF_A64_LOG).disk,$(A64_USER_BIN),$(C_A64_BIN))
+	@$(KERNEL64_DIR)/scripts/aarch64-cpuoff-test.sh $(KERNEL_A64_IMAGE) $(CPUOFF_A64_LOG).disk $(CPUOFF_A64_LOG)
+	@echo "aarch64-cpuoff-test passed"
 else
 	@echo "qemu-system-aarch64 or llvm-objcopy not found: the AArch64 boots are not run"
 endif
@@ -10322,6 +10350,19 @@ else
 	@echo "qemu-system-aarch64 or llvm-objcopy not found: the AArch64 boots are not run"
 endif
 
+# debugwait-test.sh on AArch64 (K262, small-kernel-1; see debugwait64-test).
+.PHONY: aarch64-debugwait-test
+DEBUGWAIT_A64_LOG = $(BUILD_DIR)/aarch64/debugwait.log
+aarch64-debugwait-test: kernel-aarch64 user-aarch64 cprogs-aarch64 tfstool-rs
+ifeq ($(HAVE_A64),yes)
+	@mkdir -p $(BUILD_DIR)/aarch64
+	$(call make-test-disk-from,$(DEBUGWAIT_A64_LOG).disk,$(A64_USER_BIN),$(C_A64_BIN))
+	@sh tools/on-aarch64.sh $(KERNEL64_DIR)/scripts $(BUILD_DIR)/aarch64/shim-debugwait debugwait-test.sh $(KERNEL_A64_IMAGE) $(DEBUGWAIT_A64_LOG).disk $(DEBUGWAIT_A64_LOG)
+	@echo "aarch64-debugwait-test passed"
+else
+	@echo "qemu-system-aarch64 or llvm-objcopy not found: the AArch64 boots are not run"
+endif
+
 # aarch64-usbaudio-test: usbaudio64-test's USB speaker (QEMU's
 # usb-audio on xHCI, on the virt machine's PCIe), its sound written to
 # a WAV file and measured.
@@ -11081,6 +11122,8 @@ TEST64_PARTS = \
 	profile64-test \
 	aarch64-profile-test \
 	debug64-test \
+	debugwait64-test \
+	aarch64-debugwait-test \
 	debugserver64-test \
 	lldb64-test \
 	aarch64-lldb-test \
@@ -11188,6 +11231,7 @@ TEST64_PARTS = \
 	aarch64-pci-test \
 	aarch64-noncoherent-test \
 	aarch64-its-test \
+	aarch64-cpuoff-test \
 	aarch64-smmu-test \
 	swap64-test \
 	heapswap64-test \

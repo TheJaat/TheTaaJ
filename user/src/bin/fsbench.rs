@@ -372,6 +372,24 @@ fn through_a_ring(files: &Files, name: &impl Fn(usize) -> String) -> Result<(), 
     let remove = |n: usize| (protocol::REMOVE, other(half + n), 0, Vec::new());
     let removed_ring = ringed(&mut ring, half, &remove, |reply| reply[0] == Status::Ok as u8).map_err(|e| ("removing a name through a ring", e))?;
     files.remove("fsbench/ringed").map_err(|e| ("removing fsbench/ringed (not empty?)", e))?;
+    // DropCache (bugfix-3-1, after the timings: it empties the caches).
+    // Through the ring it is refused by this side's library
+    // (`rings::Client::submit`, `rings::takes`) before anything is put in
+    // the ring: the service never sees it, so this checks the client's
+    // refusal and that the ring still answers after it - not the
+    // service's. The service's own refusal of one put in the ring raw
+    // (`rings::Served::take`) is host-tested, `rings::tests::
+    // only_the_requests_a_ring_takes_are_served`. By a call on the same
+    // root it is answered, with the bytes given back (block cache and MAP
+    // copies, one function: serve.rs `drop_cache_begin`/`drop_cache_finish`).
+    match ring.submit(protocol::DROP_CACHE, "", 0, &[]) {
+        Err(FileError::Refused(Status::BadRequest)) => {}
+        Err(error) => return Err(("a DropCache through a ring: not refused BadRequest", error)),
+        Ok(_) => return Err(("a DropCache through a ring: taken", FileError::Refused(Status::Ok))),
+    }
+    ringed(&mut ring, 1, &stat, |reply| protocol::stat(&reply[1..]).is_some_and(|(kind, _)| kind == Kind::File)).map_err(|e| ("a lookup through the ring after a DropCache refused", e))?;
+    let given = files.drop_cache().map_err(|e| ("a DropCache by a call", e))?;
+    println!("fsbench: a DropCache through a ring refused, the ring answering after it; by a call, {given} bytes given back");
     let each = |times: &[u64]| times.iter().map(|&ns| mean(ns, NAMES)).collect::<Vec<_>>().join(", ");
     println!("fsbench: looked up by a call each {} us, through a ring {} us each (4 rounds of {NAMES}, in turn)", each(&by_calls), each(&by_ring));
     println!(
@@ -382,7 +400,7 @@ fn through_a_ring(files: &Files, name: &impl Fn(usize) -> String) -> Result<(), 
         mean(removed_ring, half)
     );
     let (rung, slept) = ring.counts();
-    println!("fsbench: the ring's {} requests cost {rung} doorbells and {slept} waits for an answer", 4 * NAMES + 2 * half);
+    println!("fsbench: the ring's {} requests cost {rung} doorbells and {slept} waits for an answer", 4 * NAMES + 2 * half + 1);
     println!("fsbench: the ring's waits for an answer that ran out and found it there: {}", ring.late_wakes());
     Ok(())
 }
