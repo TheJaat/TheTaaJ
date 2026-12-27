@@ -79,7 +79,7 @@ pub fn row(area: Rect, sizes: &[Size], gap: u32) -> Vec<Rect> {
 pub fn spacing_to_fit(height: u32, count: u32, fills: u32, fixed: u32, least: u32) -> (u32, u32) {
     const STEPS: [(u32, u32); 5] = [(16, 12), (12, 8), (8, 6), (8, 4), (4, 2)];
     let fits = |&(margin, gap): &(u32, u32)| {
-        let used = 2 * margin + gap * count.saturating_sub(1) + fixed + least * fills;
+        let used = (2 * margin).saturating_add(gap.saturating_mul(count.saturating_sub(1))).saturating_add(fixed).saturating_add(least.saturating_mul(fills));
         used <= height
     };
     STEPS.into_iter().find(fits).unwrap_or(STEPS[STEPS.len() - 1])
@@ -1549,6 +1549,14 @@ mod tests {
         }
         // Too short for any: the tightest.
         assert_eq!(fit(100), (4, 2));
+        // Huge counts and sizes: no overflow, the tightest; a huge
+        // height: the roomiest.
+        assert_eq!(spacing_to_fit(1000, u32::MAX, u32::MAX, u32::MAX, u32::MAX), (4, 2));
+        assert_eq!(spacing_to_fit(1000, 3, u32::MAX, 0, 2), (4, 2));
+        assert_eq!(spacing_to_fit(1000, 3, 1 << 16, 0, 1 << 16), (4, 2), "a product past u32 is not small");
+        assert_eq!(spacing_to_fit(1000, (1 << 30) + 1, 0, 0, 0), (4, 2), "nor a gap times rows");
+        assert_eq!(spacing_to_fit(u32::MAX, 14, 13, 24, 24), (16, 12));
+        assert_eq!(spacing_to_fit(u32::MAX - 1, u32::MAX, 0, 0, 0), (4, 2));
         // Exactly at a step's edge.
         let need = 2 * 16 + 12 * 13 + 24 + 24 * 13;
         assert_eq!(fit(need), (16, 12));

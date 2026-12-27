@@ -28,6 +28,10 @@ Hand mutants: 6 of the row's mapping (the buttons' faces, a word, the setting's 
 - **`finish`'s log said the font was kept, but the write was not waited for** (found in review): it is waited for now, bounded.
 - **`send_set` and `set_on` left a channel's two ends open if the text could not be encoded** (found in review): the text is encoded before the channel is made.
 
+- **The label could go back to an older value than settingsd keeps** (found in re-review): a write that ended kept while a newer one was held behind it was never counted, so "TrueType kept, then pixel refused" showed pixel. `LatestWrite` now remembers the last value kept, an intermediate one too (`kept`, host-tested: `the_last_value_kept_is_known_a_write_before_the_last_too`), and the label goes back to it.
+- **The About page overflowed a 416-high window** past about 15 lines (found in re-review): it is spaced with `spacing_to_fit` now, and lines that still do not fit are left out, "Back" always shown.
+- `spacing_to_fit` saturates its sums (host test with huge inputs), and Settings tries a smaller height only when the refusal is "bigger than the screen" (`Refusal::TooBig`'s words), not on any refusal.
+
 ## What is next
 
 - K272's other parts are as `docs/lanes.md` says (bold and italic beyond ASCII).

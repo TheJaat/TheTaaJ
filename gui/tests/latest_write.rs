@@ -77,3 +77,25 @@ fn an_end_with_nothing_out_changes_nothing() {
     assert_eq!(keep.ended(false, 0), None);
     assert_eq!(keep.want(1, 0), Some(1));
 }
+
+#[test]
+fn the_last_value_kept_is_known_a_write_before_the_last_too() {
+    let mut w = LatestWrite::new(100);
+    assert_eq!(w.kept(), None);
+    // TrueType sent; pixel pressed while it is out (held).
+    assert_eq!(w.want('t', 0), Some('t'));
+    assert_eq!(w.want('p', 1), None);
+    // TrueType kept: pixel goes out next - and TrueType is what is kept.
+    assert_eq!(w.ended(true, 2), Some('p'));
+    assert_eq!(w.kept(), Some('t'), "an intermediate write kept counts");
+    // Pixel refused: the service still keeps TrueType.
+    assert_eq!(w.ended(false, 3), None);
+    assert_eq!(w.kept(), Some('t'));
+    // A later write kept replaces it; one given up on does not.
+    assert_eq!(w.want('p', 4), Some('p'));
+    assert_eq!(w.ended(true, 5), None);
+    assert_eq!(w.kept(), Some('p'));
+    assert_eq!(w.want('t', 6), Some('t'));
+    assert_eq!(w.ended(false, 200), None);
+    assert_eq!(w.kept(), Some('p'));
+}

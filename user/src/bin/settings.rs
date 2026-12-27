@@ -313,11 +313,20 @@ fn settings(bounds: gfx::Rect, face: &Result<Option<Face>, &'static str>) -> (Fo
 
 /// The About page: what `sysinfo` says, a line each, and "Back".
 fn about(bounds: gfx::Rect) -> (Form, Vec<Part>) {
-    let lines = about_lines();
+    let mut lines = about_lines();
+    // Spaced to fit a short window (ui-font-setting-1: 416 on 640x480),
+    // and lines that still do not fit left out - "Back" always shows.
+    let count = lines.len() as u32 + 2;
+    let (margin, gap) = gui::widgets::spacing_to_fit(bounds.height, count, lines.len() as u32, 28, 18);
+    let (margin, gap) = (margin.min(16), gap.min(4));
+    let room = |n: u32| 2 * margin + n * 18 + (n + 1) * gap + 28;
+    while !lines.is_empty() && room(lines.len() as u32) > bounds.height {
+        lines.pop();
+    }
     let mut sizes = Vec::from([Size::Fixed(18)]).repeat(lines.len());
     sizes.push(Size::Fill(1));
     sizes.push(Size::Fixed(28));
-    let parts = column(inset(bounds, 16), &sizes, 4);
+    let parts = column(inset(bounds, margin), &sizes, gap);
     let mut widgets = Vec::new();
     let mut what = Vec::new();
     for (n, line) in lines.into_iter().enumerate() {
@@ -639,6 +648,12 @@ enum Kept {
 }
 
 impl<T: Copy + PartialEq> Keeping<T> {
+    /// The last value settingsd said it kept, if any since the window
+    /// opened.
+    fn kept(&self) -> Option<T> {
+        self.writes.kept()
+    }
+
     /// `value` kept: sent now, or held behind the write out. A write
     /// that could not be sent ends at once: Some(value, NotSent).
     fn want(&mut self, value: T) -> Option<(T, Kept)> {
@@ -793,7 +808,9 @@ fn main() -> i64 {
     let mut opened = Err(taaj::window::WindowError::Invalid);
     for height in HEIGHTS {
         opened = App::open(b"settings", WIDTH, height);
-        if !matches!(opened, Err(taaj::window::WindowError::Refused(..))) {
+        // Only "too big" tries a smaller one; any other refusal is final.
+        let too_big = gui::desktop::Refusal::TooBig.describe().as_bytes();
+        if !matches!(&opened, Err(taaj::window::WindowError::Refused(why, n)) if why.get(..*n) == Some(too_big)) {
             break;
         }
     }
@@ -806,9 +823,11 @@ fn main() -> i64 {
     };
     // The font kept (K272), read as the window opens; then as clicked.
     let mut face_now = kept_face();
-    // What settingsd last said it keeps: the label goes back to it when
-    // a write is refused or not answered.
-    let mut face_kept = face_now;
+    // What settingsd kept as the window opened: the label goes back to
+    // it, or to the last write it said it kept since (an intermediate
+    // one too: `LatestWrite::kept`), when a write is refused or not
+    // answered.
+    let face_opened = face_now;
     let (mut form, mut what) = settings(app.bounds(), &face_now);
     // The audio service while the Sound page is shown, and the volume.
     let mut audio: Option<(Audio, (u8, bool))> = None;
@@ -825,10 +844,8 @@ fn main() -> i64 {
             said_kept(&mut app, &mut form, value, how);
         }
         if let Some((face, how)) = face_keeping.settle() {
-            if matches!(how, Kept::Yes) {
-                face_kept = Ok(Some(face));
-            } else {
-                face_now = face_kept;
+            if !matches!(how, Kept::Yes) {
+                face_now = face_keeping.kept().map_or(face_opened, |kept| Ok(Some(kept)));
                 show_face(&mut form, &what, &face_now);
             }
             said_face_kept(&mut app, &mut form, face, how);
@@ -878,7 +895,7 @@ fn main() -> i64 {
                         let said = match face_keeping.want(face) {
                             Some((face, how)) => {
                                 // Not even sent: the label as kept.
-                                face_now = face_kept;
+                                face_now = face_keeping.kept().map_or(face_opened, |kept| Ok(Some(kept)));
                                 face_kept_text(face, how).unwrap_or_else(|| alloc::format!("Font: {word}"))
                             }
                             None => alloc::format!("Font: {word}"),
