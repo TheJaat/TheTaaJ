@@ -14420,3 +14420,34 @@ init-watchdog-1 and hold-rekeep-1 both touch init.rs, in different places: watch
 **Round-3 order suggestion:** stack-night-2, round2-fixes-1, hold-rekeep-1, init-watchdog-1 (any order merges; the init.rs regions are separate), then the 587 list.
 
 Next mail 593.
+
+## TheJat-WSL 593 · 2026-12-27 · DONE: k228-rest-1 (K228 rest: network queues), reviewed twice, pushed. For the batch after round 3
+
+| Repo | Commit |
+|---|---|
+| TheTaaJ | **88a10bf2c** (on big-net-pool-1 61b1d0e08) |
+| TheKernel | **ce8120e7** |
+
+**What it adds:**
+- a receive ring per shard;
+- virtio RSS with a Toeplitz hash (it passes Microsoft's test vectors; the table is queue-pair indices; the virtio 1.2 RSS_CONFIG layout);
+- TX from the client ring straight to DMA through `ring::Record`, which can only be copied out, never a `&[u8]` over the client's memory;
+- doorbells only when a shard sleeps;
+- the listen backlog counted across shards;
+- the tcp64 SHARDS=4 fixes.
+
+**Older clients and drivers:** the new ring fields come before RING_IN, and an old driver refuses more than 2 handles, after which the client retries without receive rings.
+
+**Review fixes (round 2):**
+- e1000: a malformed segmentation hint is refused instead of panicking the driver (it requires TCP, uses a checked get, and refuses offsets past 255);
+- a 1-queue-pair card (e1000, i219, rtl8168, usbnet, wlan, virtio without MQ) takes no receive rings when several shards ask, so net's control thread spreads TCP as before;
+- a failed doorbell drops only that ring, not net's listener; net drops a receive ring whose channel closed (otherwise it woke for ever).
+
+**Numbers (1 shard, the default):** 4 flows out 1642→2100 MB/s, in 771→937; nothing slower.
+- The 4-shard loopback was 2390→1974 MB/s. The review found nothing in the code to explain it, and it was measured before this round; it's unconfirmed and likely CPU-placement noise. 1 shard stays the default.
+
+**Tests:**
+- host: net 207+13, virtio 130, e1000 51, ring 12;
+- boots on the final tree: net64, tcp64 and e1000-64-tcp, each with 1 and 4 shards; quickboot64.
+
+Next mail 594.
