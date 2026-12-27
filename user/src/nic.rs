@@ -394,12 +394,12 @@ impl Nic {
         let (receives_taken, steered) = unsafe { (&*(base.add(nic::RING_RECEIVES_AT) as *const AtomicU32), &*(base.add(nic::RING_STEERED_AT) as *const AtomicU32)) };
         let took_receives = (receives_taken.load(Ordering::Acquire) as usize).min(receives);
         let steered = steered.load(Ordering::Acquire) == 1;
-        // SAFETY: each further receive ring the driver took lies at
-        // `ring_receive_at(more, j)`, 64-aligned, inside the memory made
-        // above for `receives` of them; this program is its one consumer
-        // (the `Frames` is handed to one thread).
         let mut further = Vec::new();
         for (j, &(bell, _)) in bells.iter().enumerate() {
+            // SAFETY: each further receive ring the driver took lies at
+            // `ring_receive_at(more, j)`, 64-aligned, inside the memory
+            // made above for `receives` of them; this program is its one
+            // consumer (the `Frames` is handed to one thread).
             let consumer = if j < took_receives { unsafe { Consumer::new(base.add(nic::ring_receive_at(more, j)), nic::RING_CAPACITY) } } else { None };
             match consumer {
                 Some(frames_in) => further.push(Frames { channel: bell, way: Way::Ring { frames_in, _mapping: Arc::clone(&mapping) } }),

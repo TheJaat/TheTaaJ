@@ -697,9 +697,14 @@ impl Service {
     }
 
     /// Whether a listener's ring holds a frame to send (K83: one wakes a
-    /// sleeping card).
+    /// sleeping card) - its first ring or any further one (k228-rest-1's
+    /// `sends`, a shard thread's each). With the first alone (big-pm-1
+    /// beside k228-rest-1, stack-night-3's idle64), a frame in a further
+    /// ring woke nothing, and `rings_sleep` said it was there: the loop
+    /// polled round for ever with the card asleep, one CPU kept from
+    /// every other thread, and the card never woken.
     fn rings_pending(&self) -> bool {
-        self.rings.iter().flatten().any(|rings| rings.frames_out.pending())
+        self.rings.iter().flatten().any(|rings| rings.frames_out.pending() || rings.sends.iter().any(Consumer::pending))
     }
 
     fn rings_awake(&self) {

@@ -319,7 +319,12 @@ mkdir -p "$LIB"
 cp "$LIBC" "$CXX_DIR/libc++.a" "$ROOT/user/cxx.ld" "$LIB/"
 LIBC_DIR=$(dirname "$LIBC")
 cp "$LIBC_DIR/libc.so" "$LIBC_DIR/libc_nonshared.a" "$LIBC_DIR/pic/library_note.o" "$CXX_DIR/shared/libunwind.so" "$LIB/"
-"$HOST_LLVM/bin/llvm-ar" rcs "$LIB/libunwind.a" "$CXX_DIR"/obj/unwind/*.o
+# libunwind.a from the position-independent objects (obj-pic): std's
+# unwind crate links it statically (-Bstatic -lunwind) into the target's
+# proc-macros too, shared libraries since round2-fixes-1, where the
+# non-PIC objects failed ("relocation R_X86_64_32 ... recompile with
+# -fPIC", stack-night-3's rustc64); a static program takes them as well.
+"$HOST_LLVM/bin/llvm-ar" rcs "$LIB/libunwind.a" "$CXX_DIR"/obj-pic/unwind/*.o
 for l in m rt pthread; do "$HOST_LLVM/bin/llvm-ar" rc "$LIB/lib$l.a"; done
 
 # d. rustc for TheTaaJ. Linked with other libraries than last time (or
