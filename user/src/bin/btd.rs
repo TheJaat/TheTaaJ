@@ -2120,7 +2120,7 @@ fn main() -> i64 {
     let requests = Requests { plain: taaj::startup_handle(2), admin: taaj::startup_handle(3) };
     // Keyboards' keys (bt-hogp-1, bt-classic-hid-1): bytes to the shell, codes to the
     // display, as every keyboard driver's.
-    let mut keys = taaj::startup_handle(4).map(|bytes| keys::Out::new("btd", bytes, taaj::startup_handle(5)));
+    let mut keys = taaj::startup_handle(4).map(|bytes| keys::Out::new("btd", abi::display::KEY_FROM_BLUETOOTH, bytes, taaj::startup_handle(5)));
     // What a life before this one left held down is up (K285), as kbd,
     // hid and usbhid say as they start: a btd that ended with a
     // Bluetooth keyboard's key down took that key's up with it, and the

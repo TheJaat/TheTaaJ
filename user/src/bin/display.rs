@@ -103,7 +103,7 @@ use alloc::vec::Vec;
 use core::cell::RefCell;
 use input::access::{Access, Latch, Out as AccessOut};
 use input::held::{Held, Sent};
-use input::keyboard::{Keyboard, KeysDown, Press};
+use input::keyboard::{DriverKeys, Keyboard, Press};
 use input::mousekeys::{Buttons, Event as MouseKeysEvent, MouseKeys};
 use input::pointer::Acceleration;
 use input::Layout;
@@ -1576,8 +1576,15 @@ struct Server {
     /// Caps Lock, the held key's repeat, the terminal's bytes.
     keyboard: Keyboard,
     /// The keys the drivers said are down, before sticky, slow and mouse
-    /// keys (K285): let go of when a driver starts (`keys_up`).
-    driver_keys: KeysDown,
+    /// keys (K285), each driver's apart: let go of when that driver
+    /// starts (`keys_up`).
+    driver_keys: DriverKeys,
+    /// The touchscreen's monitor's part of the desktop at its last frame
+    /// (`touch_part`): what a gesture's report is mapped through the
+    /// zoom from.
+    touched: (i32, i32, u32, u32),
+    /// The zoom's view held still while a touch lasts (`gesture::Frozen`).
+    touch_view: gesture::Frozen,
     /// Sticky keys and slow keys (K127, access-keys-1), in front of the
     /// keyboard: both off unless turned on (`display sticky on`,
     /// `display slowkeys on`, a window's Setting, five Shift presses, the
@@ -1979,8 +1986,16 @@ impl Server {
     /// A key went down or up, at tick `now` (K42, K116): through sticky
     /// and slow keys (K127: unchanged while both are off), then the
     /// keyboard (a keyboard's own repeats dropped), then told.
-    fn key_code(&mut self, code: u16, down: bool, now: u64) {
-        self.driver_keys.key(code, down);
+    /// `source` is the driver's number (`abi::display::KEY_FROM_*`, 0 if
+    /// the KEY named none).
+    fn key_code(&mut self, source: u8, code: u16, down: bool, now: u64) {
+        self.driver_keys.key(source, code, down);
+        self.key_through(code, down, now);
+    }
+
+    /// `key_code` past the drivers' record: sticky and slow keys, then
+    /// the keyboard.
+    fn key_through(&mut self, code: u16, down: bool, now: u64) {
         let outs = self.access.key(code, down, now);
         self.access_outs(outs, now);
     }
@@ -1989,14 +2004,16 @@ impl Server {
     /// K285): each key a driver said was down comes up, as if its up had
     /// come - to the window that heard its down, its repeat ended, sticky
     /// and slow keys told. The life before that driver's ended without
-    /// saying them.
-    fn keys_up(&mut self, now: u64) {
-        let mut held = core::mem::take(&mut self.driver_keys);
-        let mut count = 0;
-        held.take_all(|code| {
-            self.key_code(code, false, now);
-            count += 1;
-        });
+    /// saying them. Only that driver's keys (`source`, K285's second
+    /// half), and of those only the ones no other driver holds; source 0
+    /// (a KEYS_UP naming no driver) lets go of every driver's.
+    fn keys_up(&mut self, source: u8, now: u64) {
+        let mut ups = Vec::new();
+        self.driver_keys.let_go(source, |code| ups.push(code));
+        let count = ups.len();
+        for code in ups {
+            self.key_through(code, false, now);
+        }
         if count > 0 {
             println!("[display] a keyboard's driver started: {count} keys held let go");
         }
@@ -2090,6 +2107,9 @@ impl Server {
             };
             let (width, height) = self.screen.desktop();
             mouse.keys(x, y, buttons, width, height);
+            if (mouse.x, mouse.y) != self.pointer_at {
+                self.touch_view_release();
+            }
             if self.blanker.pointer(taaj::ticks()) == IdleInput::Wake {
                 self.pointer_at = (mouse.x, mouse.y);
                 self.wake();
@@ -3607,6 +3627,8 @@ impl Server {
         mouse.x = mouse.x.clamp(0, desk_width as i32 - 1);
         mouse.y = mouse.y.clamp(0, desk_height as i32 - 1);
         self.pointer_at = (mouse.x, mouse.y);
+        // Another desktop: a view held for touches is of the old one.
+        self.touch_view_release();
         for (id, (x, y)) in moves {
             let moved = self.desktop.place(id, x, y);
             self.apply(moved);
@@ -3980,6 +4002,9 @@ impl Server {
 
     fn set_zoom(&mut self, zoom: u32, mouse: &mut Mouse) {
         self.zoom = zoom.clamp(1, 3);
+        // A view held for touches was for the old zoom (a pinch holds the
+        // new one after this).
+        self.touch_view_release();
         self.keep_session();
         self.screen.hide_arrow(&mut mouse.arrow);
         let format = self.format;
@@ -4003,9 +4028,15 @@ impl Server {
         let (desk_width, desk_height) = self.screen.desktop();
         let zoom = self.zoom.max(1) as i32;
         let (width, height) = (m.desk_size().0 as i32 / zoom, m.desk_size().1 as i32 / zoom);
-        let (x, y) = self.pointer_at;
-        let left = (x - width / 2).clamp(0, (desk_width as i32 - width).max(0));
-        let top = (y - height / 2).clamp(0, (desk_height as i32 - height).max(0));
+        // Held still from a touch until another device moves the pointer
+        // or the zoom changes (`touch_view`), else round the pointer.
+        let (left, top) = match self.touch_view.origin(zoom) {
+            Some(origin) => origin,
+            None => {
+                let (x, y) = self.pointer_at;
+                ((x - width / 2).clamp(0, (desk_width as i32 - width).max(0)), (y - height / 2).clamp(0, (desk_height as i32 - height).max(0)))
+            }
+        };
         Some(View { desk: Rect::new(left, top, width as u32, height as u32), screen: (m.x as i32, m.y as i32), scale: m.scale * self.zoom.max(1) })
     }
 
@@ -7520,7 +7551,9 @@ fn main() -> i64 {
         modifiers: 0,
         key_mode: false,
         keyboard: Keyboard::new(),
-        driver_keys: KeysDown::new(),
+        driver_keys: DriverKeys::new(),
+        touched: (0, 0, 0, 0),
+        touch_view: gesture::Frozen::new(),
         access: Access::new(),
         mouse_keys: MouseKeys::new(),
         latches: [Latch::Off; input::access::LATCH_NAMES.len()],
@@ -7623,10 +7656,10 @@ fn main() -> i64 {
     // kept for the terminal until its window opens again (`early_keys`).
     if early.count > 0 || early.lost > 0 {
         let now = taaj::ticks();
-        for &(code, down) in &early.keys[..early.count] {
+        for &(code, down, source) in &early.keys[..early.count] {
             match down {
-                abi::display::KEYS_UP => server.keys_up(now),
-                _ => server.key_code(code, down == 1, now),
+                abi::display::KEYS_UP => server.keys_up(source, now),
+                _ => server.key_code(source, code, down == 1, now),
             }
         }
         println!("[display] {} key events from before the screen was set up taken, {} lost", early.count, early.lost);
@@ -8252,6 +8285,21 @@ fn main() -> i64 {
     }
 }
 
+/// A KEY message read (K42, K285): its code, its down byte (1 down, 0
+/// up, or KEYS_UP with code 0) and its driver's number - the four-byte
+/// form's 0, or the five-byte form's (`abi::display::KEY_FROM_*`, below
+/// KEY_SOURCES). None for anything else: another message, a down byte
+/// past 1 that is not KEYS_UP, a driver number past the last.
+fn key_of(message: &[u8]) -> Option<(u16, u8, u8)> {
+    let (low, high, down, source) = match *message {
+        [abi::display::KEY, low, high, down] => (low, high, down, 0),
+        [abi::display::KEY, low, high, down, source] if usize::from(source) < abi::display::KEY_SOURCES => (low, high, down, source),
+        _ => return None,
+    };
+    let keys_up = [low, high, down] == [0, 0, abi::display::KEYS_UP];
+    (down <= 1 || keys_up).then_some((u16::from_le_bytes([low, high]), down, source))
+}
+
 /// Key events kept before the display's INFO (`EarlyKeys`): as many as
 /// fill a display queue twice over - the queue the stalled display left,
 /// and what the keyboards' drivers held for it (K?-lost-key) and send
@@ -8261,9 +8309,10 @@ const EARLY_KEY_EVENTS: usize = 128;
 /// The keys that came before the display's INFO: those typed while the
 /// display before this one had stopped (K?-replaced-display-keys).
 struct EarlyKeys {
-    /// Each a KEY's code and last byte: 1 down, 0 up, or KEYS_UP
-    /// (K285), let go of in order with the rest.
-    keys: [(u16, u8); EARLY_KEY_EVENTS],
+    /// Each a KEY's code, its down byte: 1 down, 0 up, or KEYS_UP
+    /// (K285), let go of in order with the rest - and its driver's
+    /// number (0 for the four-byte form).
+    keys: [(u16, u8, u8); EARLY_KEY_EVENTS],
     count: usize,
     /// Past EARLY_KEY_EVENTS: counted, and said.
     lost: usize,
@@ -8271,7 +8320,7 @@ struct EarlyKeys {
 
 impl Default for EarlyKeys {
     fn default() -> Self {
-        EarlyKeys { keys: [(0, 0); EARLY_KEY_EVENTS], count: 0, lost: 0 }
+        EarlyKeys { keys: [(0, 0, 0); EARLY_KEY_EVENTS], count: 0, lost: 0 }
     }
 }
 
@@ -8279,13 +8328,9 @@ impl EarlyKeys {
     /// A message from before INFO: a KEY kept, anything else (text, the
     /// pointer, what the shell asked of the display that stopped) not.
     fn keep(&mut self, message: &[u8]) {
-        if let [abi::display::KEY, low, high, down] = *message {
-            let keys_up = [low, high, down] == [0, 0, abi::display::KEYS_UP];
-            if down > 1 && !keys_up {
-                return;
-            }
+        if let Some((code, down, source)) = key_of(message) {
             if self.count < EARLY_KEY_EVENTS {
-                self.keys[self.count] = (u16::from_le_bytes([low, high]), down);
+                self.keys[self.count] = (code, down, source);
                 self.count += 1;
             } else {
                 self.lost += 1;
@@ -8359,16 +8404,50 @@ impl Server {
     fn touch(&mut self, touch: &Touch, mouse: &mut Mouse, batch: &mut Batch) {
         // In the desktop's pixels, already divided by the screens' scale:
         // the gestures' thresholds are the same under the finger at any
-        // DPI (`gesture::on_desktop`).
-        let desktop = self.screen.desktop();
+        // DPI (`gesture::on_desktop`). Across the touchscreen's own
+        // monitor only (K232, small-display-1): the first output - a
+        // laptop's own panel - when there are several.
+        let part = self.touch_part();
+        self.touched = part;
         let mut fingers = [(0u8, 0i32, 0i32); TOUCH_MAX];
         for (finger, contact) in fingers.iter_mut().zip(touch.contacts()) {
-            let (x, y) = gesture::on_desktop(contact.x, contact.y, desktop, ABSOLUTE_MAX);
+            let (x, y) = gesture::on_monitor(contact.x, contact.y, part, ABSOLUTE_MAX);
             *finger = (contact.id, x, y);
         }
         let mut reports = Reports::default();
         self.gestures.frame(now_ms(), &fingers[..touch.contacts().len()], &mut |p| reports.push(p));
+        // The view stays held after the last lift (the re-review): let
+        // go there, the zoom would slide to the tapped point. It is let
+        // go when another device moves the pointer or the zoom changes
+        // (`touch_view_release`), so the next touch maps through what is
+        // on the screen - also after a touch whose end never came.
         self.gestured(&reports, mouse, batch);
+    }
+
+    /// The zoom's view held for touches let go (`gesture::Frozen`): a
+    /// mouse or mouse keys moved the pointer, the zoom or the monitors
+    /// changed. The zoom follows the pointer again.
+    fn touch_view_release(&mut self) {
+        self.touch_view.release();
+    }
+
+    /// The touchscreen's monitor's part of the desktop (K232,
+    /// small-display-1): the first monitor's - output 0, the GPU's first
+    /// scanout, a laptop's built-in panel, or with it turned off the
+    /// first left - the same monitor the zoom magnifies (`zoom_view`).
+    /// The whole desktop with one monitor, as before.
+    fn touch_part(&self) -> (i32, i32, u32, u32) {
+        let layout = &self.screen.layout;
+        match layout.monitors().first() {
+            Some(m) if layout.monitors().len() > 1 => {
+                let (width, height) = m.desk_size();
+                (m.desk_x as i32, 0, width, height)
+            }
+            _ => {
+                let (width, height) = self.screen.desktop();
+                (0, 0, width, height)
+            }
+        }
     }
 
     /// A finger held still long enough (`gui::gesture`'s long press):
@@ -8448,8 +8527,31 @@ impl Server {
     fn gestured(&mut self, reports: &Reports, mouse: &mut Mouse, batch: &mut Batch) {
         let (width, height) = self.screen.desktop();
         for p in reports.all() {
-            mouse.place(p.x, p.y, p.buttons, width, height);
+            // While zoomed, what the magnified monitor shows under the
+            // finger (the review of small-display-1): the view round the
+            // pointer, as it is when the report comes.
+            // Through the view held for the touch (`gesture::Frozen`):
+            // the pointer this moves must not move the view the next
+            // report is mapped through.
+            let (x, y) = match self.zoom_view() {
+                Some(view) if self.zoom > 1 => self.touch_view.map(p.x, p.y, self.touched, self.zoom as i32, (view.desk.x, view.desk.y)),
+                _ => (p.x, p.y),
+            };
+            mouse.place(x, y, p.buttons, width, height);
             self.pointed(mouse, batch, p.wheel);
+            // A pinch (K232, small-display-1): the desktop zoomed round
+            // the pointer, between the fingers - `display zoom`'s 1 to 3.
+            if p.zoom != 0 {
+                let zoom = (self.zoom as i32).saturating_add(i32::from(p.zoom)).clamp(1, 3) as u32;
+                if zoom != self.zoom {
+                    // set_zoom lets go: the new zoom's view is taken round
+                    // the pinch, then held.
+                    self.set_zoom(zoom, mouse);
+                    if let Some(view) = self.zoom_view() {
+                        self.touch_view.hold((view.desk.x, view.desk.y), self.zoom as i32);
+                    }
+                }
+            }
         }
     }
 
@@ -8465,10 +8567,17 @@ impl Server {
             // kept, so that the next report is told as from there).
             if self.blanker.pointer(taaj::ticks()) == IdleInput::Wake {
                 mouse.take(report, width, height);
+                if (mouse.x, mouse.y) != self.pointer_at {
+                    self.touch_view_release();
+                }
                 self.pointer_at = (mouse.x, mouse.y);
                 return self.wake();
             }
             mouse.take(report, width, height);
+            // A mouse that moved the pointer: the zoom follows it again.
+            if (mouse.x, mouse.y) != self.pointer_at {
+                self.touch_view_release();
+            }
             self.pointed(mouse, batch, report.wheel);
         }
         // A touchscreen's fingers (K232): what they mean is decided in
@@ -8488,13 +8597,16 @@ impl Server {
                 ticks.copy_from_slice(&message[1..9]);
                 batch.deaf = u64::from_le_bytes(ticks).min(abi::STALL_MAX);
             }
-            [abi::display::KEY, low, high, down] if down <= 1 => {
-                self.key_code(u16::from_le_bytes([low, high]), down == 1, taaj::ticks());
+            // A key, or a driver's start (K285): with its driver's number
+            // or without (`key_of`).
+            [abi::display::KEY, ..] if key_of(message).is_some() => {
+                if let Some((code, down, source)) = key_of(message) {
+                    match down {
+                        abi::display::KEYS_UP => self.keys_up(source, taaj::ticks()),
+                        _ => self.key_code(source, code, down == 1, taaj::ticks()),
+                    }
+                }
                 // The keypad's moves and clicks with mouse keys on (K127).
-                self.mouse_keys_flush(mouse, batch);
-            }
-            [abi::display::KEY, 0, 0, abi::display::KEYS_UP] => {
-                self.keys_up(taaj::ticks());
                 self.mouse_keys_flush(mouse, batch);
             }
             [abi::display::LAYOUT, ref name @ ..] if !name.is_empty() => self.layout(name),

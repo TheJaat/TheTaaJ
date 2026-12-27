@@ -360,7 +360,7 @@ fn main() -> i64 {
     let mut packets = Ps2Mouse::with_format(format);
     // Where the keys go - held, not dropped, when their reader's queue
     // is full (K?-lost-key).
-    let mut out = keys::Out::new("kbd", output, pointer_out);
+    let mut out = keys::Out::new("kbd", abi::display::KEY_FROM_PS2, output, pointer_out);
     // What a life before this one left held down is up (K285).
     out.keys_up();
     let mut early = early.bytes.into_iter().take(early.count);

@@ -440,7 +440,7 @@ fn main() -> i64 {
         return 2;
     }
 
-    let mut out = keys::Out::new("hid", keys_out, Some(pointer_out));
+    let mut out = keys::Out::new("hid", abi::display::KEY_FROM_VIRTIO, keys_out, Some(pointer_out));
     // What a life before this one left held down is up (K285).
     out.keys_up();
     // When the polled devices' status was last read (virtio-reset-2).

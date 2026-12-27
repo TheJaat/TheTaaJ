@@ -214,6 +214,62 @@ impl KeysDown {
     }
 }
 
+/// Each keyboard driver's keys apart (K285, small-display-1): a
+/// `KeysDown` per driver number (`abi::display::KEY_FROM_*`; 0 for a
+/// KEY that named none). When one driver starts again, only the keys it
+/// said are down are let go - and of those, only the ones no other
+/// driver also holds: the display has one state per code, so a key held
+/// on two keyboards stays down while the other still holds it.
+pub struct DriverKeys {
+    sources: [KeysDown; abi::display::KEY_SOURCES],
+}
+
+impl Default for DriverKeys {
+    fn default() -> DriverKeys {
+        DriverKeys::new()
+    }
+}
+
+impl DriverKeys {
+    pub const fn new() -> DriverKeys {
+        DriverKeys { sources: [const { KeysDown::new() }; abi::display::KEY_SOURCES] }
+    }
+
+    /// Driver `source`'s KEY. A number past the last is not kept (the
+    /// display refuses such a message before this).
+    pub fn key(&mut self, source: u8, code: u16, down: bool) {
+        if let Some(keys) = self.sources.get_mut(usize::from(source)) {
+            keys.key(code, down);
+        }
+    }
+
+    /// Whether any driver holds `code` down.
+    pub fn is_down(&self, code: u16) -> bool {
+        self.sources.iter().any(|keys| keys.is_down(code))
+    }
+
+    /// Driver `source` started again: its keys forgotten, and each that
+    /// no other driver holds given to `up`, lowest code first. Source 0
+    /// (a KEYS_UP that named no driver) is every driver's: all let go.
+    pub fn let_go(&mut self, source: u8, mut up: impl FnMut(u16)) {
+        if source == 0 {
+            let mut all = KeysDown::new();
+            for keys in self.sources.iter_mut() {
+                keys.take_all(|code| all.key(code, true));
+            }
+            all.take_all(up);
+            return;
+        }
+        let Some(keys) = self.sources.get_mut(usize::from(source)) else { return };
+        let mut held = core::mem::take(keys);
+        held.take_all(|code| {
+            if !self.is_down(code) {
+                up(code);
+            }
+        });
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -244,6 +300,56 @@ mod tests {
         // Taken: nothing down now, and nothing given a second time.
         assert!(!keys.is_down(30));
         assert!(all_up(&mut keys).is_empty());
+    }
+
+    fn let_go(keys: &mut DriverKeys, source: u8) -> Vec<u16> {
+        let mut out = Vec::new();
+        keys.let_go(source, |code| out.push(code));
+        out
+    }
+
+    /// K285's second half: one driver's restart lets go of its own keys,
+    /// not another's - and not a key another driver holds too.
+    #[test]
+    fn a_drivers_restart_lets_go_of_its_own_keys_only() {
+        use abi::display::{KEY_FROM_PS2 as PS2, KEY_FROM_USB as USB, KEY_SOURCES};
+        let mut keys = DriverKeys::new();
+        keys.key(PS2, 30, true);
+        keys.key(PS2, 42, true);
+        keys.key(USB, 36, true);
+        keys.key(USB, 42, true);
+        // A number past the last is not kept.
+        keys.key(KEY_SOURCES as u8, 50, true);
+        assert!(!keys.is_down(50));
+        // USB starts again: J let go; Shift stays down, PS/2 holds it.
+        assert_eq!(let_go(&mut keys, USB), [36]);
+        assert!(keys.is_down(30) && keys.is_down(42) && !keys.is_down(36));
+        assert!(let_go(&mut keys, USB).is_empty());
+        // PS/2's Shift up, then PS/2 starts again: only A is left.
+        keys.key(PS2, 42, false);
+        assert_eq!(let_go(&mut keys, PS2), [30]);
+        assert!(!keys.is_down(30));
+        // A number past the last lets go of nothing.
+        keys.key(PS2, 1, true);
+        assert!(let_go(&mut keys, KEY_SOURCES as u8).is_empty());
+        assert!(keys.is_down(1));
+    }
+
+    /// A KEYS_UP that names no driver (the four-byte form) lets go of
+    /// every driver's keys, each once, as before K285's second half.
+    #[test]
+    fn a_restart_naming_no_driver_lets_go_of_every_drivers_keys() {
+        use abi::display::{KEY_FROM_BLUETOOTH as BT, KEY_FROM_PS2 as PS2, KEY_FROM_VIRTIO as VIRTIO};
+        let mut keys = DriverKeys::new();
+        keys.key(0, 2, true);
+        keys.key(PS2, 30, true);
+        keys.key(VIRTIO, 30, true);
+        keys.key(BT, 0x2FF, true);
+        assert_eq!(let_go(&mut keys, 0), [2, 30, 0x2FF]);
+        for code in [2, 30, 0x2FF] {
+            assert!(!keys.is_down(code));
+        }
+        assert!(let_go(&mut keys, 0).is_empty());
     }
 
     /// The display's path for a driver restarted with a key held: the
