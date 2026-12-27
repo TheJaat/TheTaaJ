@@ -19,6 +19,7 @@ const SERVICE_FILES: &[(&str, &str)] = &[
     ("btsim", include_str!("btsim.service")),
     ("card", include_str!("card.service")),
     ("chooser", include_str!("chooser.service")),
+    ("cpupower", include_str!("cpupower.service")),
     ("dev", include_str!("dev.service")),
     ("disk", include_str!("disk.service")),
     ("display", include_str!("display.service")),

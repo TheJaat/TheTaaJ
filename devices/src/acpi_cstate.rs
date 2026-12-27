@@ -167,6 +167,95 @@ pub fn kernel_table(states: &[CState]) -> (Vec<u8>, Vec<String>) {
     (table, dropped)
 }
 
+/// What CPUID says of the CPU's idle states (K157, k157-cpu-power-1):
+/// leaf 1 ECX bit 3 (MONITOR/MWAIT), leaf 5 EDX (a nibble per C-state,
+/// C0's in bits 3:0: how many mwait sub-states each has), leaf 6 EAX bit
+/// 2 (ARAT: the local APIC timer runs in every C-state), 0x8000_0007 EDX
+/// bit 8 (an invariant TSC), and leaf 5 ECX bits 0 and 1 (MWAIT ends on
+/// an interrupt while they are masked - the kernel's idle loop sleeps so,
+/// and without them takes no mwait state). The kernel checks the same
+/// (kernel64::idle).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Leaf5 {
+    pub monitor: bool,
+    pub substates: u32,
+    pub arat: bool,
+    pub invariant_tsc: bool,
+    pub break_on_interrupt: bool,
+}
+
+/// A C1 sub-state's exit latency and residency (us): Linux intel_idle's
+/// C1 (1/2) and C1E (10/20); further sub-states as C1E.
+const C1_TIMES: [(u32, u32); 2] = [(1, 2), (10, 20)];
+/// A deeper C-state's first sub-state, with no `_CST` to say better:
+/// C2 100 us, C3 200 us, deeper 400 us - over what parts of that depth
+/// take (Skylake's C3 is 70, C6 85), so the idle loop takes them less
+/// often than it could, never too often.
+fn deep_latency_us(cstate: u32) -> u32 {
+    match cstate {
+        2 => 100,
+        3 => 200,
+        _ => 400,
+    }
+}
+
+/// The kernel's table (abi::idle's entries) from CPUID alone, for a
+/// machine whose firmware gives no `_CST` (K157, k157-cpu-power-1):
+/// nothing without MONITOR/MWAIT (the kernel halts, as before); each
+/// sub-state of C1 (hints 0x00, 0x01 ...), safe everywhere since the
+/// local APIC timer runs in C1; then the first sub-state of each deeper
+/// C-state (hint (n-1) << 4) only with ARAT and an invariant TSC - the
+/// kernel would refuse it otherwise, and without ARAT there is no timer
+/// to wake a CPU in it. At most abi::idle::ENTRIES_MAX, in order of
+/// depth, a residency of 3 x the latency for the deep ones. And the
+/// line saying it.
+pub fn leaf5_table(cpu: &Leaf5) -> (Vec<u8>, String) {
+    use abi::idle::{ENTRIES_MAX, KIND_MWAIT};
+    if !cpu.monitor {
+        return (Vec::new(), String::from("no MONITOR/MWAIT - halt only"));
+    }
+    if !cpu.break_on_interrupt {
+        return (Vec::new(), String::from("MWAIT does not end on a masked interrupt (leaf 5 ECX bits 0-1) - halt only"));
+    }
+    let mut entries: Vec<(u32, u32, u32)> = Vec::new();
+    let c1 = (cpu.substates >> 4) & 0xF;
+    for sub in 0..c1 {
+        let (latency, residency) = C1_TIMES[(sub as usize).min(C1_TIMES.len() - 1)];
+        entries.push((sub, latency, residency));
+    }
+    let mut left_out = None;
+    for cstate in 2..8 {
+        if (cpu.substates >> (4 * cstate)) & 0xF == 0 {
+            continue;
+        }
+        if !cpu.arat || !cpu.invariant_tsc {
+            left_out = Some(if cpu.arat { "no invariant TSC" } else { "no ARAT: the APIC timer stops there" });
+            break;
+        }
+        let latency = deep_latency_us(cstate);
+        entries.push(((cstate - 1) << 4, latency, latency * 3));
+    }
+    entries.truncate(ENTRIES_MAX);
+    let mut table = Vec::new();
+    let mut line = String::new();
+    for (n, &(hint, latency, residency)) in entries.iter().enumerate() {
+        for word in [KIND_MWAIT, hint, latency, residency] {
+            table.extend_from_slice(&word.to_le_bytes());
+        }
+        if n > 0 {
+            line.push_str("; ");
+        }
+        line.push_str(&format!("mwait {hint:#04x} ({latency} us)"));
+    }
+    if entries.is_empty() {
+        line.push_str("leaf 5 lists no C1 sub-state - halt only");
+    }
+    if let Some(why) = left_out {
+        line.push_str(&format!("; deeper ones left out ({why})"));
+    }
+    (table, line)
+}
+
 /// One line, for the log: `C1 halt, 1 us, 1000 mW; C2 mwait 0x10 ...`.
 pub fn describe(states: &[CState]) -> String {
     let mut line = String::new();
@@ -300,5 +389,39 @@ mod tests {
         assert_eq!(states[3].how, How::Unknown { space: SYSTEM_IO });
         assert_eq!(states[4], CState { kind: 1, latency_us: u32::MAX, power_mw: 0, how: How::Halt });
         assert!(describe(&states).contains("C2 unknown (space 0x7f), 80 us, 80 mW"));
+    }
+
+    /// abi::idle's words of a table, entry by entry.
+    fn words(table: &[u8]) -> Vec<[u32; 4]> {
+        table.chunks_exact(16).map(|c| core::array::from_fn(|n| u32::from_le_bytes([c[4 * n], c[4 * n + 1], c[4 * n + 2], c[4 * n + 3]]))).collect()
+    }
+
+    #[test]
+    fn leaf_5_gives_c1_everywhere_and_deeper_only_with_arat() {
+        use abi::idle::KIND_MWAIT as M;
+        // A Skylake-like leaf 5: C0 0, C1 2, C2 1, C3 1, C4 1 ... sub-states.
+        let skl = Leaf5 { monitor: true, substates: 0x1111_2120, arat: true, invariant_tsc: true, break_on_interrupt: true };
+        let (table, line) = leaf5_table(&skl);
+        assert_eq!(words(&table), vec![[M, 0x00, 1, 2], [M, 0x01, 10, 20], [M, 0x10, 100, 300], [M, 0x20, 200, 600]], "C1, C1E, then deep ones: four at most");
+        assert_eq!(line, "mwait 0x00 (1 us); mwait 0x01 (10 us); mwait 0x10 (100 us); mwait 0x20 (200 us)");
+        let (table, line) = leaf5_table(&Leaf5 { arat: false, ..skl });
+        assert_eq!(words(&table), vec![[M, 0x00, 1, 2], [M, 0x01, 10, 20]], "no ARAT: C1's alone");
+        assert!(line.ends_with("; deeper ones left out (no ARAT: the APIC timer stops there)"), "{line}");
+        let (table, line) = leaf5_table(&Leaf5 { invariant_tsc: false, ..skl });
+        assert_eq!(words(&table).len(), 2);
+        assert!(line.ends_with("(no invariant TSC)"), "{line}");
+        let (table, line) = leaf5_table(&Leaf5 { monitor: false, ..skl });
+        assert!(table.is_empty() && line == "no MONITOR/MWAIT - halt only");
+        let (table, line) = leaf5_table(&Leaf5 { break_on_interrupt: false, ..skl });
+        assert!(table.is_empty(), "the kernel's mwait passes ECX = 1: #GP without leaf 5 ECX bit 0");
+        assert_eq!(line, "MWAIT does not end on a masked interrupt (leaf 5 ECX bits 0-1) - halt only");
+        let (table, line) = leaf5_table(&Leaf5 { monitor: true, substates: 0, arat: false, invariant_tsc: false, break_on_interrupt: true });
+        assert!(table.is_empty() && line == "leaf 5 lists no C1 sub-state - halt only", "QEMU's emulated MWAIT with an empty leaf 5");
+        // One C1 sub-state and a gap before C3: C2's nibble 0 is passed over.
+        let (table, _) = leaf5_table(&Leaf5 { monitor: true, substates: 0x0000_1010, arat: true, invariant_tsc: true, break_on_interrupt: true });
+        assert_eq!(words(&table), vec![[M, 0x00, 1, 2], [M, 0x20, 200, 600]]);
+        // Many C1 sub-states: the later ones as C1E.
+        let (table, _) = leaf5_table(&Leaf5 { monitor: true, substates: 0x0000_0040, arat: false, invariant_tsc: false, break_on_interrupt: true });
+        assert_eq!(words(&table), vec![[M, 0x00, 1, 2], [M, 0x01, 10, 20], [M, 0x02, 10, 20], [M, 0x03, 10, 20]]);
     }
 }

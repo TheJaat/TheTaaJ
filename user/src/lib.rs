@@ -2126,6 +2126,26 @@ pub fn idle_states(system: Handle, table: &[u8]) -> Result<u64, Error> {
     abi::decode(syscall5(call::IDLE_STATES, system, abi::idle::ALL_CPUS, table.as_ptr() as u64, count, 0))
 }
 
+/// CPU_POWER's GET (K157, k157-cpu-power-1): abi::cpu_power's words
+/// about `cpu`, on the cpu-power handle (WrongType on any other).
+pub fn cpu_power_get(handle: Handle, cpu: u64) -> Result<[u64; abi::cpu_power::WORDS], Error> {
+    let mut words = [0u64; abi::cpu_power::WORDS];
+    abi::decode(syscall5(call::CPU_POWER, handle, abi::cpu_power::GET, cpu, 0, words.as_mut_ptr() as u64))?;
+    Ok(words)
+}
+
+/// CPU_POWER's IDLE_LIMIT: the longest exit latency an idle CPU may
+/// take, in microseconds, for every CPU.
+pub fn cpu_power_idle_limit(handle: Handle, us: u64) -> Result<(), Error> {
+    abi::decode(syscall5(call::CPU_POWER, handle, abi::cpu_power::IDLE_LIMIT, abi::cpu_power::ALL_CPUS, us, 0)).map(|_| ())
+}
+
+/// CPU_POWER's SPEED: `value` (abi::cpu_power::speed) for `cpu`, or
+/// abi::cpu_power::ALL_CPUS.
+pub fn cpu_power_speed(handle: Handle, cpu: u64, value: u64) -> Result<(), Error> {
+    abi::decode(syscall5(call::CPU_POWER, handle, abi::cpu_power::SPEED, cpu, value, 0)).map(|_| ())
+}
+
 /// PERF_STATES (K157, pss-2): the CPUs' speeds handed to the kernel -
 /// `table` abi::perf's entries, `limit` the fastest allowed. The
 /// entries taken, or abi::perf::HWP | the ratio where the CPU chooses

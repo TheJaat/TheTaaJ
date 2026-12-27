@@ -348,6 +348,20 @@ fn the_files_init_is_built_with_are_right() {
     // Nor init.conf, whose `serves` lines put init's own handles in the
     // registry (jit's way): the clean-pages handle is never one of them.
     assert!(conf.serves.iter().all(|serve| serve.handle != "clean-pages" && serve.name != "clean-pages"), "init.conf serves clean-pages");
+    // The cpu-power handle (K157, k157-cpu-power-1): cpupower's alone, at
+    // its startup handle 0; nobody serves it or uses it, so no program the
+    // shell starts can be given it.
+    for (name, text) in names.iter().zip(&texts) {
+        let read = service(name, text).unwrap();
+        for grant in read.grants.iter().filter(|grant| grant.handle == "cpu-power") {
+            assert_eq!(name, "cpupower", "{name} is granted {}: only cpupower may be", grant.handle);
+        }
+        assert!(read.serves.iter().all(|serve| serve.name != "cpu-power"), "{name} serves cpu-power");
+        assert!(!read.uses.contains(&"cpu-power"), "{name} uses cpu-power");
+    }
+    let cpupower = names.iter().position(|name| name == "cpupower").expect("cpupower.service");
+    let cpupower = service("cpupower", &texts[cpupower]).unwrap();
+    assert_eq!(cpupower.grants.iter().position(|grant| grant.handle == "cpu-power"), Some(0), "cpupower looks for cpu-power at handle 0");
     // keyd serves keyring.bluetooth, its 8th grant (startup handle 7).
     let keyd = names.iter().position(|name| name == "keyd").expect("keyd.service");
     let keyd = service("keyd", &texts[keyd]).unwrap();

@@ -1,0 +1,8 @@
+# The CPUs' power policy (K157, k157-cpu-power-1): the longest idle-state
+# exit latency an idle CPU may take, and each CPU's speed floor, ceiling
+# and EPP, from the power profile in force - looked at once a second.
+# The kernel's cpu-power handle is its startup handle 0, and only this
+# service is granted it (servicefile's test): nothing else may set the
+# CPUs' speed limits. Only where the kernel gave one.
+when cpu-power
+grant cpu-power none

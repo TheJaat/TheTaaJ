@@ -34,6 +34,7 @@ const MANIFESTS: &[(&str, &str)] = &[
     ("cnet", include_str!("cnet.manifest")),
     ("counter", include_str!("counter.manifest")),
     ("cp", include_str!("cp.manifest")),
+    ("cpupower", include_str!("cpupower.manifest")),
     ("cpus", include_str!("cpus.manifest")),
     ("cwindow", include_str!("cwindow.manifest")),
     ("debug", include_str!("debug.manifest")),

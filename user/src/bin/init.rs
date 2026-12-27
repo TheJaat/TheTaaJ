@@ -1886,6 +1886,10 @@ fn main() -> i64 {
     // clean paged objects (MEMORY_PAGED's CLEAN). Granted to the file
     // services alone (fs, mnt, packages); 0 if the kernel gave none.
     let mut clean_pages = 0;
+    // The kernel's cpu-power handle (K157, k157-cpu-power-1): the CPUs'
+    // power policy's levers. Granted to cpupower.service alone (`grant
+    // cpu-power`), never served; 0 if the kernel gave none.
+    let mut cpu_power = 0;
     // And the kernel's symbols that come with them, for the profiler
     // (K140); 0 if none.
     let mut trace_symbols = 0;
@@ -2118,6 +2122,9 @@ fn main() -> i64 {
             used = true;
         } else if (message, count) == (&b"clean-pages"[..], 1) {
             clean_pages = handles[0];
+            used = true;
+        } else if (message, count) == (&b"cpu-power"[..], 1) {
+            cpu_power = handles[0];
             used = true;
         } else if (message, count) == (&b"platform"[..], 1) {
             platform = handles[0];
@@ -2985,7 +2992,7 @@ fn main() -> i64 {
     // Should a copy fail, the narrower handle stands in, never this one.
     let system_look = taaj::duplicate(system, abi::rights::ALL & !abi::rights::DEBUG).unwrap_or(system);
     let system_debug = taaj::duplicate(system, abi::rights::ALL).unwrap_or(system_look);
-    let named: [(&str, Handle); 186] = [
+    let named: [(&str, Handle); 187] = [
         ("interrupt", interrupt),
         ("input.first", input_first),
         ("input.second", input_second),
@@ -3170,6 +3177,8 @@ fn main() -> i64 {
         ("jit", jit),
         // The clean-pages handle (clean-pager-1): the file services' alone.
         ("clean-pages", clean_pages),
+        // The cpu-power handle (k157-cpu-power-1): cpupower's alone.
+        ("cpu-power", cpu_power),
         // The platform handle (platform-dev-1): power's alone, besides
         // init's own.
         ("platform", platform),
@@ -3285,6 +3294,7 @@ fn main() -> i64 {
         "linker" => linker != 0,
         "jit" => jit != 0,
         "clean-pages" => clean_pages != 0,
+        "cpu-power" => cpu_power != 0,
         "platform" => platform != 0,
         "screen-text" => screen_text != 0,
         "recovery" => recovery,

@@ -126,8 +126,9 @@ const WAITING: [u64; 23] = [
 /// since JOB_TERMINAL (109, k45-k253-1), which is past k100-weight-1's
 /// SCHED_GROUP_WEIGHT (108) and k88-restart-1's MEMORY_ATTACH (110) too;
 /// 120 since swap-limits-1's MEMORY_SAME_ACCOUNT (115, call::LAST in
-/// stack-night-1), which is past k251-regs-1's two (112 and 113) too.
-const NUMBERS: u64 = 120;
+/// stack-night-1), which is past k251-regs-1's two (112 and 113) too;
+/// 124 since k157-cpu-power-1's CPU_POWER (116).
+const NUMBERS: u64 = 124;
 const _: () = assert!(NUMBERS > abi::call::LAST + 4, "fuzz: NUMBERS must stay past the last call (abi::call::LAST)");
 
 fn main() -> i64 {

@@ -173,6 +173,9 @@ pub const FACTS: &[&str] = &[
     // The kernel's clean-pages handle (clean-pager-1), for the file
     // services: clean paged objects.
     "clean-pages",
+    // The kernel's cpu-power handle, for cpupower (K157,
+    // k157-cpu-power-1): the CPUs' idle and speed limits.
+    "cpu-power",
     // The kernel's platform handle, for power (platform-dev-1): the
     // right to ask for a device only the firmware describes.
     "platform",
