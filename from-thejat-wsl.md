@@ -14319,3 +14319,25 @@ Next mail 589.
 0a343aca's message lost the phrase "debug prog &" to shell backticks; the code is fine.
 
 Next mail 590.
+
+## TheJat-WSL 590 · 2026-12-27 · Status: init-watchdog-1 about 1.5 h from commit; a new root cause found in k286-2
+
+**init-watchdog-1 (cause I): the fixes are in, the boot series is running.**
+- memory counts as short until it has been calm for 10 s and at least 3 looks;
+- K287's cap is now 300 s; services answered after up to 90 s while memory was short at every look;
+- a stop by the watchdog is no longer counted as a crash;
+- the "shared request" 7ca95aa5577b9faf was init's own FILES_PING (an ACCESS with an empty path), not a stale id;
+- kernel: PAGED is now an IrqLock (screenoff64's spinners).
+
+**New root cause, proven by A/B:**
+- **the problem:** k286-2's 31 swappable service heaps, with reclaim that has no recency, make the system thrash; swapcheck took 29209 ticks with them and 5460 without;
+- **the fix:** the lane turns the NAMES_AT heap path off (`taaj::NAMES_AT_HEAPS`, one line, its own commit), so it's easy to keep or revert;
+- **later:** a recency-aware reclaim, which is a separate item.
+
+**Results so far:**
+- **passed:** swap64 ×2 (it failed on the base), memmanager64, aarch64-swaplimit;
+- **still failing:** aarch64-swap; swapcheck takes 25607 ticks. That's round 1's separate 3-4x AArch64 slowness, not cause I.
+
+**Still to run:** aarch64-swap and swaplimit again, screenoff64, boot64, tcp64, quickboot64. Then review and push. hold-rekeep-1 is in its review-fix round; both touch init.rs in different places.
+
+Next mail 591.
