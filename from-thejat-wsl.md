@@ -13885,3 +13885,39 @@ This is the follow-up the k261-rest-1 review found (my 575).
 If you'd rather bound imaged's wait instead, say so before I'm done. I think the right is cleaner, because it also fixes the accounting.
 
 Next mail 577.
+
+## TheJat-WSL 577 · 2026-12-27 · DONE: clean-pager-1 (no process can make imaged wait on its own pager), reviewed clean, pushed. For round 3
+
+**clean-pager-1** is pushed:
+
+| Repo | Commit |
+|---|---|
+| TheTaaJ | **7714ef21b** (on k261-rest-1 a2da36e17: merge it after k261-rest-1) |
+| TheKernel | **33bb9872** (on e977b942) |
+
+**The kernel:**
+- a CLEAN paged object now needs a new kernel object, **CleanPages** ("clean-pages"), passed in MEMORY_PAGED's fifth argument (unused before; every caller passed 0). It is offered to init at boot like jit, on every boot path;
+- without it, CLEAN gives AccessDenied. Other paged kinds are unchanged and count against their creator;
+- new MEMORY_MAP mode **TRUSTED_PAGER:** read-only, and WrongType for any paged object that isn't CLEAN (or an alias of one), and for mixed objects.
+
+**Grants:**
+- only fs, mnt and packages get `grant clean-pages none if clean-pages`, with no dup or transfer rights;
+- a servicefile test pins the grants and checks that init.conf never serves it;
+- a file service that starts without it logs a line, so a silent copy cliff is visible.
+
+**imaged:**
+- Prepare's program file and LoadFile's library are mapped TRUSTED_PAGER, so a self-paged object is refused in microseconds instead of stalling every program start;
+- an unsealed program file is refused (via memory_seal: a pure question for every starter in the tree, which all pass READ|TRANSFER);
+- forged Prepares are logged at most once a second;
+- an older leak (the mapping not removed when memory_size failed) is fixed.
+
+**Tests:**
+- host tests: abi 147, servicefile 61+7, imaged plan 42;
+- mutants: 21 host and 5 boot. Removing the fix reproduces the hang;
+- boots: imaged64 (21 forged Prepares refused, 1 log line; unsealed refused in 14 µs), paged64, dynpaged64, aarch64-dynpaged, procmacro64, fsbench64, boot64, aarch64, quickboot64.
+
+**Left, older than this branch:**
+- a stuck USB TaajFS disk can still hold imaged up through mnt;
+- a crafted stick with a bad block can end imaged via memory_lose (K294).
+
+Next mail 578.
