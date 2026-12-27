@@ -20251,7 +20251,9 @@ mod tests {
     /// slot over for it (a device error says nothing of what was written,
     /// and the next commit would make an older tree the volume's for
     /// good). fsck says the live tree cannot be read from its root and
-    /// offers no fallback; a repair refuses and writes nothing.
+    /// offers no fallback; a repair refuses, saying the device did not
+    /// give the root (not that the other slot is unsound: it was not
+    /// tried), and writes nothing.
     #[test]
     fn a_live_root_that_never_reads_is_not_rolled_back() {
         struct Bad(MemDevice, u32);
@@ -20280,7 +20282,8 @@ mod tests {
         assert_eq!((report.fallen_back, report.fallback), (None, None));
         assert!(report.problems.iter().any(|p| p.kind == crate::check::Kind::Root), "{:?}", report.problems.iter().map(|p| &p.what).collect::<Vec<_>>());
         let Err((back, why)) = crate::check::repair(bad()) else { panic!("repaired") };
-        assert!(why.contains("cannot be read from its root"), "{why}");
+        assert!(why.starts_with("the device did not give the live root ("), "{why}");
+        assert!(why.ends_with("): not repaired") && !why.contains("not sound"), "{why}");
         assert!(back.0.blocks == device.blocks, "a refused repair wrote");
     }
 

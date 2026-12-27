@@ -1565,6 +1565,13 @@ pub fn repair<D: BlockDevice>(mut device: D) -> core::result::Result<(D, Vec<Str
         // reads whole, becomes the volume's.
         if report.problems.iter().any(|p| p.kind == Kind::Root) {
             let Some(other) = report.fallback else {
+                // A root the device did not give: the other slot was not
+                // tried (`check` gives no fallback then) - nothing is
+                // known of it, and the live tree may read next time.
+                let live = report.slots[report.live].sb.expect("the live slot is valid");
+                if let Err(Need::Unread(what)) = mount_needs(&mut device, &live) {
+                    return Err((device, format!("the device did not give the live root ({what}): not repaired")));
+                }
                 return Err((device, "the live tree cannot be read from its root, and the other slot's is not sound either: not repaired".into()));
             };
             let slot = report.slots[other];

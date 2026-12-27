@@ -34,7 +34,7 @@ The record being read was the second, which `big_records` reads in steps of 1 by
 `big_records`' alarm is 120 s for all six records: on stack-night-3 a round passed by 3 s or was killed.
 
 **Two causes.**
-1. *The kernel woke every writer on every receive.* `channel_receive` called `writable_now` after each message taken, and after each part of one: a part taken leaves the rest of the message in the inbox, and the stream has room for a writer again only once a message's worth (DATA_MAX bytes) is gone (`Channel::can_send`). So the writer, waiting for WRITABLE in `write_stream`, was woken by each byte read. It sent again, was refused QueueFull, and waited again: a million rounds of two system calls on another CPU. That is the 37.3 s of CPU in MaK's `ps`, and on a 2-CPU machine it took CPU time from the reader.
+1. *The kernel woke every writer on every receive.* `channel_receive` called `writable_now` after each message taken, and after each part of one: a part taken leaves the rest of the message in the inbox, and the stream has room for a writer again only once a message's worth (DATA_MAX bytes) is gone (`Channel::can_send`). So the writer, waiting for WRITABLE in `write_stream`, was woken by each byte read. It never got back to its program: its wait (`wait_any_until_ns`) looked at `Waitable::ready` again in the kernel, found no room, and slept again. That is a million wake-ups and trips through the scheduler on another CPU, each look taking the channel's lock the reader needs. That is the 37.3 s of CPU in MaK's `ps`, and on a 2-CPU machine it took CPU time from the reader.
 2. *The test asks for a million reads.* Even with no writer woken, 1 MB read a byte at a time is 86 s of the 120 under TCG. A busier host or a third boot would take it over.
 
 **Fix.**
@@ -69,13 +69,13 @@ The record being read was the second, which `big_records` reads in steps of 1 by
   - every short idle part, 0 to IDLE_HEADER - 1 words after the reply's words: None. The first version tried only IDLE_HEADER - 1 words and missed a mutant that compared with 1; fixed in the test.
 - taajfs:
   - `a_record_that_is_not_one_does_not_hold` (`check::record_read`): a record pointer past the volume, a block of junk with a matching check, a CommitRecord listing either superblock or a block past the end (each with its true check, so only the place refuses it), and a sound record are told apart.
-  - `a_live_root_that_never_reads_is_not_rolled_back`: a device that fails reads of the newer slot's root. The mount fails. The check names the newer slot as live, with no fallback and a Root problem, and the repair refuses ("cannot be read from its root") and writes nothing. This is check.rs's deliberate choice since fallback-1: an unread root is not a reason to roll back. The first version of the test expected a fallback and failed; the code is right.
+  - `a_live_root_that_never_reads_is_not_rolled_back`: a device that fails reads of the newer slot's root. The mount fails. The check names the newer slot as live, with no fallback and a Root problem, and the repair refuses and writes nothing. Its message says the device did not give the live root; the first version said "the other slot's is not sound either", which is untrue when the other slot was never tried (the review's L2), so that case has its own message now. This is check.rs's deliberate choice since fallback-1: an unread root is not a reason to roll back. The first version of the test expected a fallback and failed; the code is right.
   - `a_walk_reaches_what_the_map_marks`: every block the walk reaches is marked in the map, and the counts add up, as tools/tfstool-rs's dump uses them.
   - `a_check_writes_nothing`: the check through a device that refuses every write and fails reads of blocks 1000 and 2000. Nothing is written, and the unread blocks are named.
 
 **After:** taajfs 95.0% (95.02, 12016 lines), ring 100.0%, devices 100.0%; "coverage: every crate at or above its floor".
 
-**What stays uncovered in taajfs, and why.** check.rs 1526-1532 and 1553-1591 (the repair's Kind::Root fallback) are effectively unreachable since fallback-1, because `check` gives no fallback for an unread root. volume.rs 1679 is unreachable because `damage()` lets only Checksum, Magic and Corrupt through. Left as they are: removing code is not this branch's job.
+**What stays uncovered in taajfs, and why** (line numbers on stack-night-3). check.rs 1526 and 1532 are the error paths of the repair's fallen_back branch: `open_for_repair` or `finish_repair` failing, which needs a device that fails part way through a repair; not tested here. check.rs 1553-1591 is the repair's Kind::Root fallback, effectively unreachable since fallback-1, because `check` gives no fallback for an unread root. volume.rs 1679 is unreachable because `damage()` lets only Checksum, Magic and Corrupt through. Left as they are: removing code is not this branch's job.
 
 ## E3. netdebug64: the serial log stopped mid-line
 
@@ -114,12 +114,13 @@ Read only, with host checks; no rustc rebuild.
 
 ## Bugs
 
-1. **(S, kernel) A channel's receive woke every waiting writer even when it made no room.** A stream read in small parts woke its writer for each part, and the writer sent, was refused and waited again. Fixed in ipc.rs (above).
+1. **(S, kernel) A channel's receive woke every waiting writer even when it made no room.** A stream read in small parts woke its writer for each part; the writer's wait found no room and slept again, a wake-up and a trip through the scheduler for each part. Fixed in ipc.rs (above).
 2. **(S, test) clib's big_records read a 1 MB record a byte at a time, a million system calls within a 120 s alarm.** That is too many for an emulated SMP machine on a loaded host. Bounded in clib.c (above).
 3. **(S, analysis) stack-night-3's S named the wrong check.** The two children in `ps` were big_records' writers, not interrupted_calls' eintr children. The eintr-stdin read returns EINTR at the first signal.
 4. **(E3) The gdb stub stopped the CPU with the console's queue unsent.** Fixed in both gdb.rs files (above).
 5. **(V) Coverage under the floors.** Tests added above.
-6. **(N, not fixed here) rustc's taaj-lib/ARCH/libunwind.a from obj-pic** loses the static rustc its unwinding (above).
+6. **(taajfs, found by the review) The repair's refusal for a live root the device did not give said the other slot was "not sound either"** - it was never tried. Its own message now (check.rs), asserted by the test.
+7. **(N, not fixed here) rustc's taaj-lib/ARCH/libunwind.a from obj-pic** loses the static rustc its unwinding (above).
 
 ## Not done
 
