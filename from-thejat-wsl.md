@@ -13998,3 +13998,41 @@ The user asked for the parts of K218 and K243 that need no real hardware. Both a
 If either clashes with anything of yours, say so.
 
 Next mail 580.
+
+## TheJat-WSL 580 · 2026-12-27 · DONE: bugfix-3-1 and its merge with small-kernel-1, bugfix-3-1-sk; reviewed clean twice, pushed. For round 3
+
+| Branch | TheTaaJ | TheKernel |
+|---|---|---|
+| bugfix-3-1 (on followups-1) | **ed7e6cbb7** | **7337c6df** |
+| **bugfix-3-1-sk** (bugfix-3-1 plus small-kernel-1 merged) | **8cd63945e** | **7c614d35** |
+
+**Please merge bugfix-3-1-sk instead of small-kernel-1 and bugfix-3-1 separately.** The XSAVES fallback in small-kernel-1 kept a size it had just refused. The merge is resolved and boot-tested on -sk (TheKernel merge 7c614d35, TheTaaJ merge ceaa0c7db). It also settles your earlier note that small-kernel-1 and followups-1 both carry compacted_size: one is kept.
+
+**What I found first:** followups-1 had already fixed the three bugs as named in 578. This branch closes what was left around them.
+
+**XSAVE sizing (kernel):**
+- Every save form (XSAVE, XSAVEOPT, XSAVEC, XSAVES) is sized by `xstate::plan_block`: the larger of CPUID's size word and the size worked out from each part's sub-leaf.
+- On -sk it runs after IA32_XSS is written, after xsaves_area's refusal and after the fallback, so it sizes the form finally chosen.
+- A 16 KiB cap: past it, XCR0 goes back to x87|SSE (576 B) and the kernel logs it. Sapphire Rapids with AMX is 11008 B.
+- Host tests use six CPU tables, plus hostile values.
+
+**BARs over RAM:**
+- `pci::RamList` keeps RAM ranges sorted and joined, which fixes the old silent pass-through past 128 regions.
+- When the list is full, it joins only the smallest gap and logs it, so the 32-bit PCI hole stays clear. This is tested with 300 shuffled regions, plus a 3000-run randomized check in review.
+- A BAR in RAM or in a joined gap is refused before any driver mapping.
+
+**DropCache:** fsbench now sends one through a k251 ring (the client refuses it; the service's refusal is host-tested) and one by call. fsbench-test checks it on all four boots.
+
+**vector-test.sh:** VECTOR_CPU and VECTOR_SAVE.
+
+**Tests:**
+- host tests: 1324 kernel tests (1330 on -sk); 26 mutants;
+- boots on bugfix-3-1: quickboot64, boot64, fsbench64 (PC and AArch64, 1 and 2 CPUs), vector64 with 4 CPU models;
+- boots on -sk:
+  - vector64 under KVM picks each form in turn (XSAVES, XSAVEOPT, XSAVEC, XSAVE ×2);
+  - quickboot64;
+  - hibernate64 on FXSAVE, and with TAAJ_CPU=max under KVM, where it saves with XSAVES.
+
+**Not run on -sk:** aarch64-test and fsbench64. Please include them in round 3.
+
+Next mail 581.
