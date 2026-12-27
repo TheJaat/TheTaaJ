@@ -119,11 +119,14 @@ const PAIRS_MOST: u16 = 4;
 /// The queues whose notify registers are kept (a modern card): every
 /// pair's, then the control queue's.
 const NOTIFIED: usize = 2 * PAIRS_MOST as usize + 1;
-/// The control queue's memory: its queue, then the command (4 bytes)
-/// and the card's answer (1).
+/// The control queue's memory: its queue, then the command (4 bytes for
+/// VQ_PAIRS_SET, 309 for RSS_CONFIG - K228, k228-rest-1) and the card's
+/// answer (1).
 const CONTROL_COMMAND: usize = QUEUE_AREA;
-const CONTROL_ANSWER: usize = QUEUE_AREA + 64;
+const CONTROL_COMMAND_MAX: usize = 1024;
+const CONTROL_ANSWER: usize = QUEUE_AREA + CONTROL_COMMAND_MAX;
 const CONTROL_NEEDED: usize = QUEUE_AREA + 4096;
+const _: () = assert!(CONTROL_ANSWER < CONTROL_NEEDED);
 /// How long the card has to answer the control command: ticks.
 const CONTROL_WAIT: u32 = 100;
 
@@ -491,7 +494,7 @@ impl Pair {
 
     /// Puts `frame` on the wire through this pair, with a HINT for the
     /// card (K58) if there is one. False if the pair has no room.
-    fn send(&mut self, registers: Registers, accepted: u32, header: usize, frame: &[u8], hint: Option<nic::Hint>) -> bool {
+    fn send(&mut self, registers: Registers, accepted: u32, header: usize, frame: Source<'_>, hint: Option<nic::Hint>) -> bool {
         self.take_sent(accepted);
         // On the wire a frame is at least WIRE_MIN bytes: a shorter one
         // is filled up with zeroes.
@@ -505,25 +508,31 @@ impl Pair {
         // and the segment it is to cut up - TCP over IPv4, its headers
         // ending where its data begins (`checksum_start` and the TCP
         // header's length).
-        let mut note = [0u8; HEADER_SIZE_MODERN];
-        if let Some(hint) = hint {
-            note[net::HEADER_FLAGS] = net::FLAG_NEEDS_CSUM;
-            note[net::HEADER_CSUM_START..][..2].copy_from_slice(&hint.checksum_start.to_le_bytes());
-            note[net::HEADER_CSUM_OFFSET..][..2].copy_from_slice(&hint.checksum_offset.to_le_bytes());
-            if hint.segment != 0 {
-                let start = usize::from(hint.checksum_start);
-                let tcp_header = frame.get(start + 12).map_or(0, |&byte| usize::from(byte >> 4) * 4);
-                note[net::HEADER_GSO_TYPE] = net::GSO_TCPV4;
-                note[net::HEADER_HDR_LEN..][..2].copy_from_slice(&((start + tcp_header) as u16).to_le_bytes());
-                note[net::HEADER_GSO_SIZE..][..2].copy_from_slice(&hint.segment.to_le_bytes());
-            }
-        }
         // The note and the frame, across as many buffers as it takes:
         // one run of them side by side - one descriptor - when there is
         // one, else the free runs chained (K228 step 2).
         let mut runs = [Run::default(); BUFFERS_PER_FRAME];
         let Some((found, held)) = self.transmit_free.take(needed, &mut runs) else {
             return false;
+        };
+        // The note in front (K58), written into the first buffer after
+        // the frame is copied (below): what it says of the frame's TCP
+        // header is read from that copy - the frame may be the client's
+        // ring, which it could change between a look and the copy (K228
+        // step 2: frames come straight from the ring now).
+        let mut note = [0u8; HEADER_SIZE_MODERN];
+        let segment_at = match hint {
+            Some(hint) => {
+                note[net::HEADER_FLAGS] = net::FLAG_NEEDS_CSUM;
+                note[net::HEADER_CSUM_START..][..2].copy_from_slice(&hint.checksum_start.to_le_bytes());
+                note[net::HEADER_CSUM_OFFSET..][..2].copy_from_slice(&hint.checksum_offset.to_le_bytes());
+                if hint.segment != 0 {
+                    note[net::HEADER_GSO_TYPE] = net::GSO_TCPV4;
+                    note[net::HEADER_GSO_SIZE..][..2].copy_from_slice(&hint.segment.to_le_bytes());
+                }
+                (hint.segment != 0).then_some(usize::from(hint.checksum_start))
+            }
+            None => None,
         };
         let mut buffers = [Buffer { physical: 0, length: 0, device_writes: false }; BUFFERS_PER_FRAME];
         let mut from = 0;
@@ -539,20 +548,31 @@ impl Pair {
                 let at = self.area.memory.add(offset);
                 at.write_bytes(0, size);
                 let end = from + size;
-                // The note's part of this run...
-                if from < header {
-                    let count = header.min(end) - from;
-                    at.copy_from_nonoverlapping(note[from..].as_ptr(), count);
-                }
-                // ...and the frame's (what is past it is padding: zeroes).
+                // The frame's part of this run (the note's is written
+                // after, below; what is past the frame is padding: zeroes).
                 let (first, last) = (from.max(header) - header, end.saturating_sub(header).min(frame.len()));
                 if last > first {
-                    at.add(header + first - from).copy_from_nonoverlapping(frame[first..].as_ptr(), last - first);
+                    frame.copy_to_raw(first, at.add(header + first - from), last - first);
                 }
             }
             *chunk = Buffer { physical: self.area.physical + offset as u64, length: size as u32, device_writes: false };
             from += size;
         }
+        // The segment's headers end where its TCP header says, in the copy
+        // (the first run: the TCP header's length byte is within the
+        // first buffer, `checksum_start` being an IP header's end).
+        if let Some(start) = segment_at {
+            let first = TRANSMIT_AREA + runs[0].first * BUFFER;
+            let at = header + start + 12;
+            // SAFETY: inside the first run (at < BUFFER, checked), written
+            // above, not the card's until the notify below.
+            let byte = if at < (runs[0].count * BUFFER).min(total) && start + 12 < frame.len() { unsafe { self.area.memory.add(first + at).read() } } else { 0 };
+            let tcp_header = usize::from(byte >> 4) * 4;
+            note[net::HEADER_HDR_LEN..][..2].copy_from_slice(&((start + tcp_header) as u16).to_le_bytes());
+        }
+        // SAFETY: the note's bytes at the start of the first run, inside
+        // the pair's DMA memory, not the card's until the notify below.
+        unsafe { self.area.memory.add(TRANSMIT_AREA + runs[0].first * BUFFER).copy_from_nonoverlapping(note.as_ptr(), header.min(runs[0].count * BUFFER)) };
         let Some(descriptor) = self.transmit.submit(&buffers[..found]) else {
             // No descriptors for it: the buffers are not the card's.
             self.transmit_free.give(held);
@@ -563,6 +583,50 @@ impl Pair {
         }
         registers.notify(self.transmit_queue());
         true
+    }
+}
+
+/// A frame to send (K228 step 2): this driver's own bytes, or still in a
+/// client's ring - bytes the client may change meanwhile, so only ever
+/// copied (into the DMA buffers), and what is acted on read from the copy.
+#[derive(Clone, Copy)]
+enum Source<'a> {
+    Bytes(&'a [u8]),
+    Ring(ring::Record<'a>),
+}
+
+impl Source<'_> {
+    fn len(&self) -> usize {
+        match self {
+            Source::Bytes(bytes) => bytes.len(),
+            Source::Ring(record) => record.len(),
+        }
+    }
+
+    /// Its first bytes, as many as `into` holds: how many.
+    fn head(&self, into: &mut [u8]) -> usize {
+        let count = into.len().min(self.len());
+        // SAFETY: `into`, this driver's own, holds `count` bytes.
+        unsafe { self.copy_to_raw(0, into.as_mut_ptr(), count) };
+        count
+    }
+
+    /// Its bytes from `from`, `count` at most (cut at its end), to `to`.
+    ///
+    /// # Safety
+    /// `to` is valid for `count` bytes of writes, and is not the source.
+    unsafe fn copy_to_raw(&self, from: usize, to: *mut u8, count: usize) {
+        match self {
+            Source::Bytes(bytes) => {
+                let count = count.min(bytes.len().saturating_sub(from));
+                if count > 0 {
+                    // SAFETY: inside `bytes` (cut above); `to` the caller's.
+                    unsafe { to.copy_from_nonoverlapping(bytes[from..].as_ptr(), count) };
+                }
+            }
+            // SAFETY: as this function's contract.
+            Source::Ring(record) => unsafe { record.copy_to_raw(from, to, count) },
+        }
     }
 }
 
@@ -579,7 +643,15 @@ impl Control {
     /// done; false if it refused, or said nothing in CONTROL_WAIT ticks
     /// (QEMU answers at once, inside the notify).
     fn pairs_set(&mut self, registers: Registers, pairs: u16) -> bool {
-        let command = multiqueue::pairs_set_command(pairs);
+        self.command(registers, &multiqueue::pairs_set_command(pairs))
+    }
+
+    /// One command (`command`, CONTROL_COMMAND_MAX bytes at most) to the
+    /// card, waited for as `pairs_set` says.
+    fn command(&mut self, registers: Registers, command: &[u8]) -> bool {
+        if command.len() > CONTROL_COMMAND_MAX {
+            return false;
+        }
         // SAFETY: the command's and the answer's bytes, inside the control
         // memory (CONTROL_NEEDED), not the card's until submitted below.
         unsafe {
@@ -721,6 +793,13 @@ struct Card {
     /// a bit each (for a log line each).
     seen: u32,
     used: u32,
+    /// The control queue, with several pairs (kept for RSS_CONFIG).
+    control: Option<Control>,
+    /// What the card says of its RSS, if it was agreed (K228,
+    /// k228-rest-1: VIRTIO_NET_F_RSS, the modern interface only), and
+    /// over how many pairs it steers now.
+    rss: Option<multiqueue::Rss>,
+    steering: usize,
 }
 
 impl Card {
@@ -733,10 +812,11 @@ impl Card {
         queues: alloc::vec::Vec<(Queue, Queue)>,
         areas: &[Area],
         control: Option<Control>,
-        accepted: u32,
+        accepted: u64,
         header: usize,
         entries: u16,
     ) -> Card {
+        let accepted = accepted as u32;
         let mut address = [0u8; nic::ADDRESS];
         if accepted & net::FEATURE_MAC != 0 {
             for (n, byte) in address.iter_mut().enumerate() {
@@ -752,7 +832,8 @@ impl Card {
         for (number, ((receive, transmit), &area)) in queues.into_iter().zip(areas).enumerate() {
             pairs.push(Pair::new(number as u16, receive, transmit, area, header, merged));
         }
-        let mut card = Card { registers, active: 1, pairs, accepted, address, link_up: net::link_up(accepted, status), header, entries, seen: 0, used: 0 };
+        let mut card =
+            Card { registers, active: 1, pairs, accepted, address, link_up: net::link_up(accepted, status), header, entries, seen: 0, used: 0, control: None, rss: None, steering: 0 };
         for pair in card.pairs.iter_mut() {
             // Sent frames are looked for when a buffer is wanted, not
             // when the card says so: no interrupt needed for them.
@@ -770,6 +851,7 @@ impl Card {
             } else {
                 println!("[nic] the card refused {wanted} queue pairs: one");
             }
+            card.control = Some(control);
         }
         card
     }
@@ -862,7 +944,7 @@ impl Card {
             out8(register(legacy::STATUS), legacy::ACKNOWLEDGE | legacy::DRIVER | legacy::DRIVER_OK);
 
             let registers = Registers::Ports { base: ports, config };
-            Ok(Card::finish(registers, queues, &plan.areas, control, accepted, HEADER_SIZE, entries))
+            Ok(Card::finish(registers, queues, &plan.areas, control, u64::from(accepted), HEADER_SIZE, entries))
         }
     }
 
@@ -931,7 +1013,7 @@ impl Card {
             };
             status(legacy::ACKNOWLEDGE | legacy::DRIVER | legacy::DRIVER_OK);
 
-            Ok(Card::finish(Registers::Memory(registers), alloc::vec![(receive, transmit)], &[first], None, accepted, HEADER_SIZE, 0))
+            Ok(Card::finish(Registers::Memory(registers), alloc::vec![(receive, transmit)], &[first], None, u64::from(accepted), HEADER_SIZE, 0))
         }
     }
 
@@ -949,12 +1031,13 @@ impl Card {
     unsafe fn modern_queues(
         transport: &mut impl modern::Transport,
         plan: &Plan,
-        more: u32,
+        more: u64,
         vector: impl Fn(u16, bool) -> Option<u16>,
         control_queue: u16,
-    ) -> Result<(Queues, Option<Control>, u32), &'static str> {
-        // Every feature `accepted` would take (K58: checksums and TSO).
-        let wanted = u64::from(net::accepted(u32::MAX) | more);
+    ) -> Result<(Queues, Option<Control>, u64), &'static str> {
+        // Every feature `accepted` would take (K58: checksums and TSO),
+        // and `more` (multi-queue, K228's RSS).
+        let wanted = u64::from(net::accepted(u32::MAX)) | more;
         let mut queues = alloc::vec::Vec::with_capacity(NOTIFIED);
         for (number, area) in plan.areas.iter().enumerate() {
             let number = number as u16;
@@ -989,7 +1072,7 @@ impl Card {
             (Some(area), Some(given)) => Some(Control { number: control_queue, queue: unsafe { Queue::modern(area.memory, given.layout) }, area }),
             _ => None,
         };
-        Ok((pairs, control, accepted as u32))
+        Ok((pairs, control, accepted))
     }
 
     /// A modern card on a PCI bus (K81): its structures all in one BAR,
@@ -1030,9 +1113,12 @@ impl Card {
         // SAFETY: a byte of the device structure, inside it (`has_pairs`).
         let read = |at: u32| unsafe { config.add(at as usize).read_volatile() };
         let plan = Plan::make(handle, first, offered, if has_pairs { max_pairs(offered, read) } else { 1 }, interrupt, allowed);
-        let more = plan.features(offered);
+        // Steering (K228, k228-rest-1: RSS) with several pairs, if the
+        // configuration is long enough to say the card's limits.
+        let rss_readable = plan.pairs() > 1 && u64::from(device.length) >= u64::from(multiqueue::RSS_CONFIG_END);
+        let more = u64::from(plan.features(offered)) | if rss_readable { multiqueue::FEATURE_RSS } else { 0 };
         let pairs = plan.pairs();
-        let control_queue = plan.control_queue(more);
+        let control_queue = plan.control_queue(more as u32);
         let mut entries = if interrupt { more_entries(handle, lines, pairs) } else { 0 };
         // SAFETY: the caller's promise, passed on.
         let mut queues = |entries: u16| unsafe {
@@ -1076,18 +1162,33 @@ impl Card {
         // SAFETY: inside the common structure, inside the BAR.
         let status = unsafe { bar.add((u64::from(structures.common.offset) + u64::from(modern::common::DEVICE_STATUS)) as usize) };
         let registers = Registers::Modern { notify, config, isr, status };
-        Ok(Card::finish(registers, queues, &plan.areas, control, accepted, HEADER_SIZE_MODERN, entries))
+        let mut card = Card::finish(registers, queues, &plan.areas, control, accepted, HEADER_SIZE_MODERN, entries);
+        if accepted & multiqueue::FEATURE_RSS != 0 && card.control.is_some() {
+            // Each field read whole, as wide as it is (virtio 1.2's 4.1.3.1:
+            // a device may not take a 16- or 32-bit field a byte at a time).
+            // SAFETY: inside the device's configuration structure, which is
+            // at least RSS_CONFIG_END bytes (`rss_readable`); both offsets
+            // aligned to their width (18 and 20).
+            let (max_table, types) = unsafe {
+                (u16::from_le(config.add(multiqueue::CONFIG_RSS_MAX_TABLE as usize).cast::<u16>().read_volatile()), u32::from_le(config.add(multiqueue::CONFIG_RSS_HASH_TYPES as usize).cast::<u32>().read_volatile()))
+            };
+            card.rss = Some(multiqueue::Rss { max_key: read(multiqueue::CONFIG_RSS_MAX_KEY), max_table, types });
+        }
+        Ok(card)
     }
 
     /// Every frame the card has handed over, from every pair it uses.
     /// Said once, when every one of several pairs has had frames: the
     /// card steered connections to them (it answers a connection on the
     /// pair its frames went out on, so the pairs chosen in `send` work).
-    fn take_received(&mut self, pass: &mut dyn FnMut(Option<&[u8]>, bool)) {
+    /// Each frame with the pair it came in on (K228: for a listener's
+    /// further receive rings).
+    fn take_received(&mut self, pass: &mut dyn FnMut(Option<&[u8]>, bool, usize)) {
         let (registers, accepted, header) = (self.registers, self.accepted, self.header);
         let mut seen = self.seen;
         for pair in self.active() {
-            if pair.take_received(registers, accepted, header, pass) {
+            let number = usize::from(pair.number);
+            if pair.take_received(registers, accepted, header, &mut |frame, checked| pass(frame, checked, number)) {
                 seen |= 1 << pair.number;
             }
         }
@@ -1125,12 +1226,18 @@ impl Card {
     /// On pair `on` (modulo the pairs used) if one is named: a frame
     /// from a further ring of frames to send, one a thread of net's
     /// (K203 step 5).
-    fn send(&mut self, on: Option<usize>, frame: &[u8], hint: Option<nic::Hint>) -> bool {
+    fn send(&mut self, on: Option<usize>, frame: Source<'_>, hint: Option<nic::Hint>) -> bool {
         let (registers, accepted, header, active) = (self.registers, self.accepted, self.header, self.active);
         let pairs = self.active();
         let pair = match on {
             Some(on) => on % pairs.len().max(1),
-            None => usize::from(multiqueue::pair_for_frame(frame, pairs.len() as u16)),
+            // The pair from the headers' copy (Ethernet, IP up to 60
+            // bytes, the ports: 78 bytes at most).
+            None => {
+                let mut head = [0u8; 128];
+                let length = frame.head(&mut head);
+                usize::from(multiqueue::pair_for_frame(&head[..length], pairs.len() as u16))
+            }
         };
         let sent = match pairs.get_mut(pair) {
             Some(pair) => pair.send(registers, accepted, header, frame, hint),
@@ -1148,12 +1255,12 @@ impl Card {
 
     /// Whether the card was agreed to do what `hint` asks (K58): finish
     /// the checksum, and cut up a segment only with HOST_TSO4.
-    fn hint_agreed(&self, frame: &[u8], hint: nic::Hint) -> bool {
+    fn hint_agreed(&self, length: usize, hint: nic::Hint) -> bool {
         let segmenting = hint.segment != 0;
         if self.accepted & net::FEATURE_CSUM == 0 || (segmenting && self.accepted & net::FEATURE_HOST_TSO4 == 0) {
             return false;
         }
-        segmenting || frame.len() <= nic::FRAME_MAX
+        segmenting || length <= nic::FRAME_MAX
     }
 }
 
@@ -1190,22 +1297,73 @@ impl nic_service::Card for Card {
     }
 
     fn receive(&mut self, pass: &mut dyn FnMut(Option<&[u8]>, bool)) {
+        self.take_received(&mut |frame, checked, _| pass(frame, checked));
+    }
+
+    fn receive_pairs(&mut self, pass: &mut dyn FnMut(Option<&[u8]>, bool, usize)) {
         self.take_received(pass);
     }
 
+    /// RSS (K228, k228-rest-1): the card told to hash each TCP and IP
+    /// frame under `key` and put it on the pair the table says - entry i
+    /// to `toeplitz::entry(i, queues)`, as net chooses its shards - with
+    /// every pair in use still sending. Only on a card that agreed to RSS,
+    /// can hash TCP over IPv4, takes the key and the table, and uses
+    /// `queues` pairs or more.
+    fn queue_pairs(&self) -> usize {
+        usize::from(self.active).min(self.pairs.len())
+    }
+
+    fn steer(&mut self, key: &[u8; nic::RSS_KEY], queues: usize) -> bool {
+        let Some(types) = self.rss.and_then(|rss| rss.types_for(nic::RSS_KEY, nic::RSS_TABLE)) else {
+            return false;
+        };
+        let active = self.active;
+        if !(2..=usize::from(active)).contains(&queues) {
+            return false;
+        }
+        let table: [u16; nic::RSS_TABLE] = core::array::from_fn(|i| ::net::toeplitz::entry(i, queues) as u16);
+        let mut command = [0u8; CONTROL_COMMAND_MAX];
+        let Some(length) = multiqueue::rss_config_command(types, &table, 0, active, key, &mut command) else {
+            return false;
+        };
+        let registers = self.registers;
+        let Some(control) = self.control.as_mut() else { return false };
+        let done = control.command(registers, &command[..length]);
+        if done && self.steering != queues {
+            println!("[nic] the card steers each connection to one of {queues} queue pairs (RSS, hashes {types:#x})");
+        } else if !done {
+            println!("[nic] the card refused to steer connections (RSS)");
+        }
+        self.steering = if done { queues } else { 0 };
+        done
+    }
+
     fn send(&mut self, frame: &[u8]) -> bool {
-        Card::send(self, None, frame, None)
+        Card::send(self, None, Source::Bytes(frame), None)
     }
 
     /// On queue pair `pair` (K203 step 5), as far as the card was agreed
     /// to do what the hint asks - `send_hinted`'s checks.
     fn send_on_pair(&mut self, pair: usize, frame: &[u8], hint: Option<nic::Hint>) -> bool {
         if let Some(hint) = hint {
-            if !self.hint_agreed(frame, hint) {
+            if !self.hint_agreed(frame.len(), hint) {
                 return false;
             }
         }
-        Card::send(self, Some(pair), frame, hint)
+        Card::send(self, Some(pair), Source::Bytes(frame), hint)
+    }
+
+    /// Straight from the client's ring into the DMA buffers (K228 step
+    /// 2): `send_on_pair`'s and `send_hinted`'s checks, on the record's
+    /// length - the only thing of it read before the copy.
+    fn send_record(&mut self, pair: Option<usize>, frame: ring::Record<'_>, hint: Option<nic::Hint>) -> Option<bool> {
+        if let Some(hint) = hint {
+            if !self.hint_agreed(frame.len(), hint) {
+                return Some(false);
+            }
+        }
+        Some(Card::send(self, pair, Source::Ring(frame), hint))
     }
 
     fn offloads(&self) -> u8 {
@@ -1230,7 +1388,7 @@ impl nic_service::Card for Card {
 
     /// The card does it (K58) - as far as it was agreed to.
     fn send_hinted(&mut self, frame: &[u8], hint: nic::Hint) -> bool {
-        self.hint_agreed(frame, hint) && Card::send(self, None, frame, Some(hint))
+        self.hint_agreed(frame.len(), hint) && Card::send(self, None, Source::Bytes(frame), Some(hint))
     }
 
     fn take_sent(&mut self) {

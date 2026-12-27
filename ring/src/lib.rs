@@ -142,6 +142,59 @@ impl Shared {
     }
 }
 
+/// A record where it lies in a ring (`Consumer::next_in_place`): bytes
+/// the other side may still write, so only ever copied out - through a
+/// raw pointer, never made a reference.
+#[derive(Clone, Copy)]
+pub struct Record<'a> {
+    at: *const u8,
+    length: usize,
+    _ring: core::marker::PhantomData<&'a Consumer>,
+}
+
+impl Record<'_> {
+    pub fn len(&self) -> usize {
+        self.length
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.length == 0
+    }
+
+    /// The record from byte `from` on (empty past its end).
+    pub fn after(&self, from: usize) -> Self {
+        let from = from.min(self.length);
+        // SAFETY: at most to its end - inside the record.
+        Record { at: unsafe { self.at.add(from) }, length: self.length - from, _ring: core::marker::PhantomData }
+    }
+
+    /// Its bytes from `from`, as many as `into` holds or it has: how many.
+    pub fn copy_to(&self, from: usize, into: &mut [u8]) -> usize {
+        let count = into.len().min(self.length.saturating_sub(from));
+        // SAFETY: `count` bytes from `from`, inside the record (above),
+        // into memory of this side's own.
+        unsafe { self.copy_to_raw(from, into.as_mut_ptr(), count) };
+        count
+    }
+
+    /// Its bytes from `from`, `count` of them at most (cut at its end),
+    /// to `to`.
+    ///
+    /// # Safety
+    /// `to` is valid for `count` bytes of writes and is not the ring.
+    pub unsafe fn copy_to_raw(&self, from: usize, to: *mut u8, count: usize) {
+        let count = count.min(self.length.saturating_sub(from));
+        if count > 0 {
+            // SAFETY: inside the record (`count` cut above), which lies
+            // in the ring's data, checked by `next_in_place`; `to` is the
+            // caller's (this function's contract). Copied as bytes: what a
+            // writing producer leaves is garbage, never undefined
+            // behaviour of a reference.
+            unsafe { core::ptr::copy_nonoverlapping(self.at.add(from), to, count) };
+        }
+    }
+}
+
 /// The side that writes records.
 pub struct Producer {
     shared: Shared,
@@ -287,6 +340,25 @@ impl Consumer {
     /// The next record, copied to the start of `into`: its tag and its
     /// length. None if there is none now.
     pub fn next(&mut self, into: &mut [u8]) -> Result<Option<(u32, usize)>, Error> {
+        let most = into.len();
+        self.next_in_place(most, |tag, record| {
+            record.copy_to(0, &mut into[..record.len()]);
+            (tag, record.len())
+        })
+    }
+
+    /// The next record where it lies in the ring, to `look` with its tag
+    /// - for a consumer that copies it on anyway (K228 step 2, a frame
+    /// straight into a card's buffers), one copy fewer than `next`. At
+    /// most `most` bytes: a longer record is skipped (TooLong). None if
+    /// there is none now. Its bytes are the other side's memory, which a
+    /// wrong producer can change at any time: so `look` gets a `Record`,
+    /// never a `&[u8]` (a reference would promise Rust that nobody writes
+    /// them - k228-rest-1's review), and can only copy its bytes out, then
+    /// check what it acts on in its copy. (Where the record is, and how
+    /// long, are checked here first, as for `next`.) The room is given
+    /// back once `look` returns.
+    pub fn next_in_place<R>(&mut self, most: usize, look: impl FnOnce(u32, Record<'_>) -> R) -> Result<Option<R>, Error> {
         let capacity = self.shared.capacity();
         loop {
             let head = self.shared.word(HEAD).load(Ordering::Acquire);
@@ -311,15 +383,19 @@ impl Consumer {
             if length > record_max(capacity) || padded(length) > unread || padded(length) > to_end {
                 return Err(Error::Broken);
             }
-            if length > into.len() {
+            if length > most {
                 self.advance(padded(length));
                 return Err(Error::TooLong);
             }
             // SAFETY: at + 8 + length <= capacity (checked above): inside
-            // the data, and before head - written, and published.
-            unsafe { core::ptr::copy_nonoverlapping(self.shared.data().add(at + RECORD), into.as_mut_ptr(), length) };
+            // the data, and before head - written, and published; this
+            // side does not write it, and the producer does not until the
+            // room is given back (below, after `look`). A producer that
+            // breaks that changes only what `look` copies (its contract).
+            let record = Record { at: unsafe { self.shared.data().add(at + RECORD) }, length, _ring: core::marker::PhantomData };
+            let looked = look(tag, record);
             self.advance(padded(length));
-            return Ok(Some((tag, length)));
+            return Ok(Some(looked));
         }
     }
 
@@ -474,6 +550,38 @@ mod tests {
             assert_eq!(consumer.next(&mut into), Ok(Some((step, record_max(capacity)))));
             assert_eq!(&into[..record_max(capacity)], &bytes_of(step, record_max(capacity))[..]);
         }
+    }
+
+    #[test]
+    fn a_record_looked_at_in_place_is_the_one_written() {
+        let capacity = 1024;
+        let memory = Memory::new(capacity);
+        let (mut producer, mut consumer) = memory.pair(capacity);
+        for round in 0..300usize {
+            let length = round % (record_max(capacity) + 1);
+            let bytes: std::vec::Vec<u8> = (0..length).map(|n| (n * 7 + round) as u8).collect();
+            producer.push(round as u32, &[&bytes]).unwrap();
+            let seen = consumer
+                .next_in_place(record_max(capacity), |tag, record| {
+                    let mut bytes = std::vec![0u8; record.len()];
+                    assert_eq!(record.copy_to(0, &mut bytes), record.len());
+                    // A part, and past the end.
+                    let mut part = [0u8; 3];
+                    let got = record.after(1).copy_to(0, &mut part);
+                    assert_eq!(&part[..got], &bytes[1.min(bytes.len())..(1 + got).min(bytes.len())]);
+                    assert_eq!(record.after(record.len() + 5).len(), 0);
+                    (tag, bytes)
+                })
+                .unwrap();
+            assert_eq!(seen, Some((round as u32, bytes)), "round {round}");
+            assert!(!consumer.pending());
+        }
+        // Longer than asked: skipped, the next one read.
+        producer.push(1, &[&[9u8; 40]]).unwrap();
+        producer.push(2, &[&[8u8; 4]]).unwrap();
+        assert_eq!(consumer.next_in_place(39, |_, _| ()), Err(Error::TooLong));
+        assert_eq!(consumer.next_in_place(39, |tag, record| (tag, record.len())), Ok(Some((2, 4))));
+        assert_eq!(consumer.next_in_place(39, |_, _| ()), Ok(None));
     }
 
     #[test]

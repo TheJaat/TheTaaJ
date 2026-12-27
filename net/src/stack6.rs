@@ -279,7 +279,7 @@ impl Stack {
         let packet = &packet[..ipv6::HEADER + usize::from(u16::from_be_bytes([packet[4], packet[5]]))];
         // For a connection another thread serves (K203 step 3).
         if header.next == ipv6::NEXT_TCP && !to_group && !tentative {
-            if let Some(s) = self.away(Ip::V6(header.source), payload) {
+            if let Some(s) = self.away(Ip::V6(header.source), Ip::V6(header.destination), payload) {
                 return Received::Passed(s);
             }
         }
@@ -320,7 +320,7 @@ impl Stack {
                             return Received::Dropped(Why::NotForUs);
                         }
                         let refused = message.kind == icmpv6::UNREACHABLE && message.code == icmpv6::CODE_PORT;
-                        self.transport_error(next, Ip::V6(destination), first, refused)
+                        self.transport_error(next, Ip::V6(source), Ip::V6(destination), first, refused)
                     }
                     _ => Received::Dropped(Why::Unsupported),
                 }
@@ -330,7 +330,7 @@ impl Stack {
                 Ok(_) if to_group => Received::Dropped(Why::NotForUs),
                 Ok(segment) => {
                     self.counters.segments_in += 1;
-                    self.receive_tcp(Ip::V6(header.source), &segment, now, wire);
+                    self.receive_tcp(Ip::V6(header.source), Ip::V6(header.destination), &segment, now, wire);
                     Received::Handled
                 }
                 Err(Bad::Checksum) => Received::Dropped(Why::BadChecksum),
