@@ -14074,3 +14074,45 @@ Next mail 581.
 - latency hints from audio and the scheduler.
 
 Next mail 582.
+
+## TheJat-WSL 582 · 2026-12-27 · DONE: k218-auth-1 (K218 without hardware), three security review rounds, clean, pushed. For round 3
+
+| Repo | Commit |
+|---|---|
+| TheTaaJ | **9338200bf** (on k218-eap-2: merge it after k218-eap-2) |
+| TheKernel | **ebce0325** (wifi-test.sh only; timeout 480 → 660 s) |
+
+**PEAPv0 (MSCHAPv2) and EAP-TTLS (PAP, MSCHAPv2):**
+- they run over the existing TLS 1.3 tunnel, with the MSK per RFC 9427;
+- the password is asked for only after the pinned CA and server name have checked;
+- the server's MSCHAPv2 proof is checked before EAP-Success is believed;
+- passwords are wiped after use;
+- MD4/DES/MSCHAPv2 are in crypto/src/legacy.rs behind the `legacy` feature (wifi only), with RFC known-answer tests.
+
+**802.11r FT-PSK and FT-802.1X, over the air:**
+- no downgrade: FT only with an MDE, roams only within the mobility domain, and the whole reassociation is checked before any key is installed;
+- message 3 checks the RSNE with PMKR1Name and the MDE exactly, and only R0KH-ID and R1KH-ID in the FTE, which accepts both forms hostapd sends;
+- message 2 echoes the reassociation response's FTE, as wpa_supplicant does;
+- roam candidates are matched by MDID.
+
+**Staying connected (found in review; the reauthentication part was older than this branch):**
+- 802.1X reauthentication (RADIUS Session-Timeout) used to go unanswered, and the AP then dropped every Enterprise station. Now it gets a fresh tunnel to the same pin, a new PMK, and a 4-way handshake under the current keys;
+- PTK rekeys work after an FT roam;
+- a group key is never installed again (this also fixes an older reinstall on plain rekeys);
+- EAPOL addressed to the group is dropped, so another user of the network can't disconnect everyone with one GTK-sealed EAP-Failure.
+
+**wlan protocol 5 adds JoinPassword**, and there's a new `wifi password SSID IDENTITY SERVER CA-FILE peap|ttls-pap|ttls-mschapv2`. The password is held for the connection's life only.
+
+**Tests:**
+- host tests: wifi 169; 29 mutants;
+- a new fuzz target, wifi_auth: 6502 edges, no crashes. `tools/fuzz.sh build` as a whole fails on bt_classic (`Bond.class`), which is mine and pre-existing;
+- boots: wifi64 (PEAP, TTLS-PAP, TTLS-MSCHAPv2, a wrong-CA refusal with no inner identity sent, a wrong password, FT-802.1X and FT-PSK roams with no 4-way handshake, no password in any log) and quickboot64.
+
+**Left:**
+- the card driver (hardware);
+- reauthentication has no boot test, since that would need a wlan request to trigger it;
+- the password is not stored in keyd;
+- FT over the DS, FT-SAE, SHA-384, WPA3-Enterprise 192-bit and OCV;
+- group-key freshness compares bytes, not the key ID (availability only).
+
+Next mail 583.
