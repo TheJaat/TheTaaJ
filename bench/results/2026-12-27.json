@@ -1,0 +1,872 @@
+{
+ "machine": {
+  "accel": "kvm",
+  "cpu": "host",
+  "smp": 2,
+  "memory": "2G",
+  "qemu": "QEMU emulator version 10.2.1 (Debian 1:10.2.1+ds-1ubuntu3.4)"
+ },
+ "taaj_iso": "quick.iso",
+ "linux_iso": "alpine-virt-3.25.1-x86_64.iso",
+ "command_taaj": "qemu-system-x86_64 -accel kvm -cpu host -m 2G -smp 2 -display none -no-reboot -vga std -global VGA.xres=1024 -global VGA.yres=768 -cdrom WORK/system.iso -boot d -drive file=WORK/disk.img,format=raw,if=none,cache=unsafe,id=disk0 -device virtio-blk-pci,drive=disk0 -netdev user,id=n0 -device virtio-net-pci,netdev=n0 -chardev socket,id=com1,path=WORK/com1,server=on,wait=off -serial chardev:com1 -chardev file,id=vcon,path=WORK/vcon -device virtio-serial-pci,id=vserial -device virtconsole,chardev=vcon,bus=vserial.0,id=vconsole0 -qmp unix:WORK/qmp,server=on,wait=off",
+ "command_linux": "qemu-system-x86_64 -accel kvm -cpu host -m 2G -smp 2 -display none -no-reboot -vga std -global VGA.xres=1024 -global VGA.yres=768 -cdrom WORK/system.iso -boot d -drive file=WORK/disk.img,format=raw,if=none,cache=unsafe,id=disk0 -device virtio-blk-pci,drive=disk0 -netdev user,id=n0 -device virtio-net-pci,netdev=n0 -chardev socket,id=com1,path=WORK/com1,server=on,wait=off -serial chardev:com1 -chardev file,id=vcon,path=WORK/vcon -device virtio-serial-pci,id=vserial -device virtconsole,chardev=vcon,bus=vserial.0,id=vconsole0 -qmp unix:WORK/qmp,server=on,wait=off",
+ "noisy": false,
+ "rows": {
+  "boot:prompt": {
+   "what": "QEMU start to the shell's prompt (serial)",
+   "unit": "s",
+   "higher_is_better": false,
+   "taaj": {
+    "median": 2.337779078981839,
+    "min": 2.042362779000541,
+    "max": 2.449771516985493,
+    "n": 5,
+    "values": [
+     2.3480491700174753,
+     2.202898248011479,
+     2.337779078981839,
+     2.449771516985493,
+     2.042362779000541
+    ]
+   },
+   "linux": {
+    "median": 3.49103817899595,
+    "min": 3.106621189013822,
+    "max": 3.5504778220201842,
+    "n": 5,
+    "values": [
+     3.106621189013822,
+     3.49103817899595,
+     3.550240973010659,
+     3.5504778220201842,
+     3.218659750011284
+    ]
+   },
+   "factor": 0.6696515360522933
+  },
+  "boot:desktop": {
+   "what": "QEMU start to the desktop's first frame",
+   "unit": "s",
+   "higher_is_better": false,
+   "taaj": {
+    "median": 2.2856762320152484,
+    "min": 2.0115858750068583,
+    "max": 2.449771516985493,
+    "n": 5,
+    "values": [
+     2.2856762320152484,
+     2.202898248011479,
+     2.294742052006768,
+     2.449771516985493,
+     2.0115858750068583
+    ]
+   },
+   "linux": null,
+   "factor": null
+  },
+  "boot_full:prompt": {
+   "what": "the same, the default image (all self-tests at boot)",
+   "unit": "s",
+   "higher_is_better": false,
+   "taaj": {
+    "median": 7.776208419003524,
+    "min": 7.588837043003878,
+    "max": 7.792694820003817,
+    "n": 5,
+    "values": [
+     7.792694820003817,
+     7.628059287992073,
+     7.776208419003524,
+     7.588837043003878,
+     7.792366577981738
+    ]
+   },
+   "linux": null,
+   "factor": null
+  },
+  "small_create": {
+   "what": "4 KiB file: create, write, fsync, close",
+   "unit": "us",
+   "higher_is_better": false,
+   "taaj": {
+    "median": 511.29,
+    "min": 485.537,
+    "max": 579.347,
+    "n": 5,
+    "values": [
+     485.537,
+     539.913,
+     511.203,
+     579.347,
+     511.29
+    ]
+   },
+   "linux": {
+    "median": 461.12,
+    "min": 386.252,
+    "max": 561.783,
+    "n": 5,
+    "values": [
+     461.12,
+     386.252,
+     561.783,
+     544.963,
+     453.556
+    ]
+   },
+   "factor": 1.1088003122831367
+  },
+  "small_create_nosync": {
+   "what": "4 KiB file: create, write, close (no fsync)",
+   "unit": "us",
+   "higher_is_better": false,
+   "taaj": {
+    "median": 506.613,
+    "min": 488.864,
+    "max": 534.418,
+    "n": 5,
+    "values": [
+     506.613,
+     504.697,
+     488.864,
+     534.418,
+     523.151
+    ]
+   },
+   "linux": {
+    "median": 10.723,
+    "min": 8.217,
+    "max": 12.837,
+    "n": 5,
+    "values": [
+     8.797,
+     12.138,
+     12.837,
+     10.723,
+     8.217
+    ]
+   },
+   "factor": 47.24545369765924
+  },
+  "small_stat": {
+   "what": "stat of a file (500, mixed order)",
+   "unit": "us",
+   "higher_is_better": false,
+   "taaj": {
+    "median": 18.359,
+    "min": 17.108,
+    "max": 21.814,
+    "n": 5,
+    "values": [
+     17.967,
+     17.108,
+     18.359,
+     21.814,
+     20.324
+    ]
+   },
+   "linux": {
+    "median": 0.758,
+    "min": 0.574,
+    "max": 0.818,
+    "n": 5,
+    "values": [
+     0.625,
+     0.764,
+     0.758,
+     0.574,
+     0.818
+    ]
+   },
+   "factor": 24.220316622691296
+  },
+  "small_read": {
+   "what": "4 KiB file: open, read, close",
+   "unit": "us",
+   "higher_is_better": false,
+   "taaj": {
+    "median": 56.161,
+    "min": 53.552,
+    "max": 75.37,
+    "n": 5,
+    "values": [
+     75.37,
+     53.552,
+     71.62,
+     56.161,
+     55.347
+    ]
+   },
+   "linux": {
+    "median": 1.661,
+    "min": 1.289,
+    "max": 1.824,
+    "n": 5,
+    "values": [
+     1.469,
+     1.661,
+     1.824,
+     1.289,
+     1.741
+    ]
+   },
+   "factor": 33.81155930162553
+  },
+  "small_unlink": {
+   "what": "unlink of a file",
+   "unit": "us",
+   "higher_is_better": false,
+   "taaj": {
+    "median": 304.02,
+    "min": 286.767,
+    "max": 450.141,
+    "n": 5,
+    "values": [
+     310.922,
+     450.141,
+     289.402,
+     304.02,
+     286.767
+    ]
+   },
+   "linux": {
+    "median": 6.563,
+    "min": 3.773,
+    "max": 6.729,
+    "n": 5,
+    "values": [
+     5.012,
+     6.563,
+     6.642,
+     3.773,
+     6.729
+    ]
+   },
+   "factor": 46.32332774645741
+  },
+  "big_write": {
+   "what": "64 MiB file, 64 KiB writes, then fsync",
+   "unit": "MB/s",
+   "higher_is_better": true,
+   "taaj": {
+    "median": 42.128,
+    "min": 40.833,
+    "max": 44.455,
+    "n": 5,
+    "values": [
+     42.128,
+     41.32,
+     44.455,
+     40.833,
+     43.205
+    ]
+   },
+   "linux": {
+    "median": 2087.232,
+    "min": 1936.756,
+    "max": 2366.506,
+    "n": 5,
+    "values": [
+     2366.506,
+     1936.756,
+     2087.232,
+     2069.961,
+     2168.849
+    ]
+   },
+   "factor": 49.54500569692366
+  },
+  "big_write_1m": {
+   "what": "64 MiB file, 1 MiB writes, then fsync",
+   "unit": "MB/s",
+   "higher_is_better": true,
+   "taaj": {
+    "median": 286.633,
+    "min": 199.25,
+    "max": 291.761,
+    "n": 5,
+    "values": [
+     288.086,
+     199.25,
+     286.633,
+     284.463,
+     291.761
+    ]
+   },
+   "linux": {
+    "median": 2424.569,
+    "min": 1832.783,
+    "max": 2613.195,
+    "n": 5,
+    "values": [
+     2424.569,
+     1832.783,
+     2590.464,
+     2613.195,
+     2001.248
+    ]
+   },
+   "factor": 8.458792253508843
+  },
+  "big_read": {
+   "what": "64 MiB file read back, as the system caches it",
+   "unit": "MB/s",
+   "higher_is_better": true,
+   "taaj": {
+    "median": 847.598,
+    "min": 751.738,
+    "max": 994.859,
+    "n": 5,
+    "values": [
+     945.939,
+     800.803,
+     751.738,
+     994.859,
+     847.598
+    ]
+   },
+   "linux": {
+    "median": 14416.292,
+    "min": 10766.702,
+    "max": 15469.63,
+    "n": 5,
+    "values": [
+     14792.238,
+     14066.951,
+     15469.63,
+     10766.702,
+     14416.292
+    ]
+   },
+   "factor": 17.00840728741691
+  },
+  "big_read_cold": {
+   "what": "the same after dropping the page cache",
+   "unit": "MB/s",
+   "higher_is_better": true,
+   "taaj": null,
+   "linux": {
+    "median": 4348.34,
+    "min": 3990.178,
+    "max": 4904.016,
+    "n": 5,
+    "values": [
+     4778.962,
+     4348.34,
+     3990.178,
+     4149.911,
+     4904.016
+    ]
+   },
+   "factor": null
+  },
+  "spawn": {
+   "what": "posix_spawnp + waitpid of a static program that exits",
+   "unit": "us",
+   "higher_is_better": false,
+   "taaj": {
+    "median": 2010.255,
+    "min": 1843.77,
+    "max": 2093.967,
+    "n": 5,
+    "values": [
+     1843.77,
+     1889.498,
+     2010.255,
+     2093.967,
+     2015.786
+    ]
+   },
+   "linux": {
+    "median": 453.419,
+    "min": 358.347,
+    "max": 477.275,
+    "n": 5,
+    "values": [
+     477.275,
+     358.347,
+     469.395,
+     377.031,
+     453.419
+    ]
+   },
+   "factor": 4.433548219196814
+  },
+  "tcp_out": {
+   "what": "TCP guest to host, 64 MiB",
+   "unit": "MB/s",
+   "higher_is_better": true,
+   "taaj": {
+    "median": 191.741,
+    "min": 163.462,
+    "max": 196.313,
+    "n": 5,
+    "values": [
+     189.069,
+     191.741,
+     195.407,
+     163.462,
+     196.313
+    ]
+   },
+   "linux": {
+    "median": 404.176,
+    "min": 338.248,
+    "max": 416.693,
+    "n": 5,
+    "values": [
+     371.913,
+     404.176,
+     409.803,
+     416.693,
+     338.248
+    ]
+   },
+   "factor": 2.1079268388086008
+  },
+  "tcp_in": {
+   "what": "TCP host to guest, 64 MiB",
+   "unit": "MB/s",
+   "higher_is_better": true,
+   "taaj": {
+    "median": 311.822,
+    "min": 289.914,
+    "max": 321.14,
+    "n": 5,
+    "values": [
+     314.989,
+     321.14,
+     311.822,
+     289.914,
+     309.945
+    ]
+   },
+   "linux": {
+    "median": 911.801,
+    "min": 675.748,
+    "max": 959.026,
+    "n": 5,
+    "values": [
+     911.801,
+     675.748,
+     959.026,
+     943.502,
+     871.338
+    ]
+   },
+   "factor": 2.9241073432920066
+  },
+  "tcp_rtt": {
+   "what": "64-byte TCP round trip, median",
+   "unit": "us",
+   "higher_is_better": false,
+   "taaj": {
+    "median": 121.772,
+    "min": 117.221,
+    "max": 153.702,
+    "n": 5,
+    "values": [
+     117.221,
+     135.954,
+     153.702,
+     121.772,
+     120.086
+    ]
+   },
+   "linux": {
+    "median": 73.774,
+    "min": 70.548,
+    "max": 112.579,
+    "n": 5,
+    "values": [
+     73.791,
+     112.579,
+     73.281,
+     70.548,
+     73.774
+    ]
+   },
+   "factor": 1.6506086155013961
+  },
+  "tcp_rtt_p99": {
+   "what": "64-byte TCP round trip, 99th centile",
+   "unit": "us",
+   "higher_is_better": false,
+   "taaj": {
+    "median": 315.662,
+    "min": 245.999,
+    "max": 722.193,
+    "n": 5,
+    "values": [
+     245.999,
+     361.553,
+     722.193,
+     315.662,
+     259.995
+    ]
+   },
+   "linux": {
+    "median": 319.357,
+    "min": 228.192,
+    "max": 933.164,
+    "n": 5,
+    "values": [
+     325.347,
+     933.164,
+     319.357,
+     228.192,
+     244.563
+    ]
+   },
+   "factor": 0.9884298762826553
+  },
+  "tcp_connect": {
+   "what": "TCP connect + 1-byte answer + close",
+   "unit": "us",
+   "higher_is_better": false,
+   "taaj": {
+    "median": 582.432,
+    "min": 398.708,
+    "max": 1246.682,
+    "n": 5,
+    "values": [
+     614.097,
+     398.708,
+     1246.682,
+     463.914,
+     582.432
+    ]
+   },
+   "linux": {
+    "median": 443.166,
+    "min": 416.963,
+    "max": 591.691,
+    "n": 5,
+    "values": [
+     443.166,
+     591.691,
+     416.963,
+     534.001,
+     440.216
+    ]
+   },
+   "factor": 1.314252447164268
+  },
+  "mem_touch": {
+   "what": "anonymous memory, first touch of a 4 KiB page (1 MiB mappings, 4 KiB pages)",
+   "unit": "ns",
+   "higher_is_better": false,
+   "taaj": {
+    "median": 1170.197,
+    "min": 1124.477,
+    "max": 1280.758,
+    "n": 5,
+    "values": [
+     1201.597,
+     1170.197,
+     1280.758,
+     1165.299,
+     1124.477
+    ]
+   },
+   "linux": {
+    "median": 1267.126,
+    "min": 984.514,
+    "max": 1416.465,
+    "n": 5,
+    "values": [
+     1416.465,
+     1001.65,
+     1267.126,
+     1399.422,
+     984.514
+    ]
+   },
+   "factor": 0.9235048448220619
+  },
+  "mem_touch_rate": {
+   "what": "the same as faults a second",
+   "unit": "faults/s",
+   "higher_is_better": true,
+   "taaj": {
+    "median": 854556.974,
+    "min": 780787.76,
+    "max": 889302.589,
+    "n": 5,
+    "values": [
+     832225.991,
+     854556.974,
+     780787.76,
+     858149.137,
+     889302.589
+    ]
+   },
+   "linux": {
+    "median": 789187.486,
+    "min": 705982.937,
+    "max": 1015729.171,
+    "n": 5,
+    "values": [
+     705982.937,
+     998352.374,
+     789187.486,
+     714580.938,
+     1015729.171
+    ]
+   },
+   "factor": 0.9235048218095755
+  },
+  "mem_touch_big": {
+   "what": "the same per 4 KiB, one 256 MiB mapping, big pages allowed",
+   "unit": "ns",
+   "higher_is_better": false,
+   "taaj": {
+    "median": 2016.532,
+    "min": 525.457,
+    "max": 12227.523,
+    "n": 5,
+    "values": [
+     12227.523,
+     2016.532,
+     525.457,
+     2112.33,
+     1000.933
+    ]
+   },
+   "linux": {
+    "median": 1237.073,
+    "min": 357.094,
+    "max": 5574.557,
+    "n": 5,
+    "values": [
+     5574.557,
+     388.046,
+     1901.521,
+     1237.073,
+     357.094
+    ]
+   },
+   "factor": 1.6300832691360976
+  },
+  "pipe_proc": {
+   "what": "pipe ping-pong between two processes, round trip",
+   "unit": "us",
+   "higher_is_better": false,
+   "taaj": {
+    "median": 14.314,
+    "min": 13.398,
+    "max": 15.777,
+    "n": 5,
+    "values": [
+     13.398,
+     14.328,
+     14.203,
+     15.777,
+     14.314
+    ]
+   },
+   "linux": {
+    "median": 11.698,
+    "min": 10.74,
+    "max": 12.631,
+    "n": 5,
+    "values": [
+     12.631,
+     10.74,
+     11.698,
+     12.317,
+     11.361
+    ]
+   },
+   "factor": 1.2236279705932638
+  },
+  "pipe_thread": {
+   "what": "pipe ping-pong between two threads, round trip",
+   "unit": "us",
+   "higher_is_better": false,
+   "taaj": {
+    "median": 14.785,
+    "min": 14.692,
+    "max": 16.436,
+    "n": 5,
+    "values": [
+     14.735,
+     16.436,
+     14.785,
+     14.692,
+     15.465
+    ]
+   },
+   "linux": {
+    "median": 9.68,
+    "min": 9.179,
+    "max": 11.76,
+    "n": 5,
+    "values": [
+     9.68,
+     11.645,
+     9.179,
+     9.484,
+     11.76
+    ]
+   },
+   "factor": 1.5273760330578512
+  },
+  "yield": {
+   "what": "sched_yield, one thread alone",
+   "unit": "ns",
+   "higher_is_better": false,
+   "taaj": {
+    "median": 264.96,
+    "min": 231.415,
+    "max": 321.519,
+    "n": 5,
+    "values": [
+     321.519,
+     231.415,
+     255.95,
+     264.96,
+     270.573
+    ]
+   },
+   "linux": {
+    "median": 107.045,
+    "min": 103.69,
+    "max": 133.561,
+    "n": 5,
+    "values": [
+     133.561,
+     109.33,
+     103.69,
+     107.045,
+     106.456
+    ]
+   },
+   "factor": 2.475220701574104
+  },
+  "yield_2threads": {
+   "what": "sched_yield, two threads yielding",
+   "unit": "ns",
+   "higher_is_better": false,
+   "taaj": {
+    "median": 340.35,
+    "min": 335.596,
+    "max": 430.846,
+    "n": 5,
+    "values": [
+     430.846,
+     338.045,
+     381.32,
+     335.596,
+     340.35
+    ]
+   },
+   "linux": {
+    "median": 123.33,
+    "min": 104.711,
+    "max": 172.22,
+    "n": 5,
+    "values": [
+     172.22,
+     111.367,
+     104.711,
+     123.33,
+     142.687
+    ]
+   },
+   "factor": 2.7596691802481153
+  },
+  "compose": {
+   "what": "one composition of the 1024x768 screen, median",
+   "unit": "us",
+   "higher_is_better": false,
+   "taaj": {
+    "median": 4325.0,
+    "min": 4149.0,
+    "max": 5097.0,
+    "n": 5,
+    "values": [
+     4325.0,
+     4149.0,
+     5097.0,
+     4383.0,
+     4231.0
+    ]
+   },
+   "linux": null,
+   "factor": null
+  },
+  "drag_fps": {
+   "what": "a window dragged a pixel at a time",
+   "unit": "frames/s",
+   "higher_is_better": true,
+   "taaj": {
+    "median": 350.0,
+    "min": 331.0,
+    "max": 380.0,
+    "n": 5,
+    "values": [
+     331.0,
+     347.0,
+     350.0,
+     366.0,
+     380.0
+    ]
+   },
+   "linux": null,
+   "factor": null
+  },
+  "pointer_move": {
+   "what": "the display's CPU for one pointer move",
+   "unit": "ns",
+   "higher_is_better": false,
+   "taaj": {
+    "median": 18931.0,
+    "min": 14000.0,
+    "max": 45275.0,
+    "n": 5,
+    "values": [
+     15208.0,
+     14000.0,
+     45275.0,
+     18931.0,
+     18973.0
+    ]
+   },
+   "linux": null,
+   "factor": null
+  },
+  "getpid": {
+   "what": "getpid round trip",
+   "unit": "ns",
+   "higher_is_better": false,
+   "taaj": {
+    "median": 138.81,
+    "min": 128.115,
+    "max": 302.485,
+    "n": 5,
+    "values": [
+     147.197,
+     135.47,
+     138.81,
+     302.485,
+     128.115
+    ]
+   },
+   "linux": {
+    "median": 40.082,
+    "min": 38.378,
+    "max": 75.664,
+    "n": 5,
+    "values": [
+     75.664,
+     40.082,
+     51.333,
+     39.219,
+     38.378
+    ]
+   },
+   "factor": 3.46315054139015
+  }
+ }
+}

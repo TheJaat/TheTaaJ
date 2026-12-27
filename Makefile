@@ -2347,6 +2347,33 @@ fault-bench64: iso64 cprogs64 tfstool-rs
 	$(call make-test-disk,$(FAULT_BENCH64_LOG).disk)
 	@TAAJ_ACCEL=$(TAAJ_ACCEL) $(KERNEL64_DIR)/scripts/fault-bench.sh $(ISO64_IMG) $(FAULT_BENCH64_LOG).disk $(FAULT_BENCH64_LOG)
 
+# TheTaaJ against Linux (bench-1, bench/README.md): one C program,
+# bench/taajbench.c, built for both, on one QEMU machine - KVM where
+# there is one, -cpu host, 2 CPUs, 2 GiB, a virtio disk and card - with
+# Alpine Linux's virt ISO (bench/get-linux.sh, downloaded once into
+# build/bench-linux). Boots, files, program starts, the network,
+# memory, switching, system calls: the table in bench/results/DATE.md.
+# A measurement, not a test: not in test64. PERF_LOCK, a lock file the
+# host's timed runs share; BENCH_ARGS, run.py's options (--no-wait).
+BENCH_DIR       = $(BUILD_DIR)/bench
+BENCH_LINUX_DIR = $(BUILD_DIR)/bench-linux
+.PHONY: bench64
+bench64: iso64 cprogs64 tfstool-rs
+	@mkdir -p $(BENCH_DIR)/taaj $(BENCH_DIR)/linux
+	clang $(TAAJ_CFLAGS) -c bench/taajbench.c -o $(BENCH_DIR)/taaj/taajbench.o
+	ld.lld $(TAAJ_LDFLAGS) $(BENCH_DIR)/taaj/taajbench.o $(LIBC_A) -o $(BENCH_DIR)/taaj/taajbench
+	gcc -O2 -Wall -Wextra -Werror -std=c11 -static -pthread bench/taajbench.c -o $(BENCH_DIR)/linux/taajbench
+	@# The boot for use (K259): selftest=quick, for BIOS and UEFI.
+	@rm -rf $(BENCH_DIR)/quick && mkdir -p $(BENCH_DIR)/quick/iso && cp -r $(ISO64_DIR)/. $(BENCH_DIR)/quick/iso/
+	@printf '# a boot for use\ntimeout 0\nentry TheTaaJ | \\kernel\\kernel.elf | selftest=quick\n' > $(BENCH_DIR)/quick/iso/kernel/menu.cfg
+	@TZ=UTC0 mcopy -o -i $(BENCH_DIR)/quick/iso/efiboot.img $(BENCH_DIR)/quick/iso/kernel/menu.cfg ::/kernel/menu.cfg
+	@$(MKISO) --mbr $(MBR_BIN) -b stage1.bin -e efiboot.img --append 2 0xef $(BENCH_DIR)/quick/iso/efiboot.img -o $(BENCH_DIR)/quick.iso $(BENCH_DIR)/quick/iso > /dev/null
+	@rm -rf $(BENCH_DIR)/quick
+	@TFSTOOL=$(abspath $(TFSTOOL_RS)) PKGTOOL=$(abspath $(PKGTOOL)) PACKAGE_VERSION=$(PACKAGE_VERSION) \
+	    bench/make-disks.sh $(BENCH_DIR) $(BENCH_DIR)/taaj/taajbench $(BENCH_DIR)/linux/taajbench
+	@PERF_LOCK=$(PERF_LOCK) RUN_ARGS="$(BENCH_ARGS) --accel $(TAAJ_ACCEL)" bench/run.sh $(BENCH_DIR)/work $(ISO64_IMG) $(BENCH_DIR)/quick.iso \
+	    $$(bench/get-linux.sh $(BENCH_LINUX_DIR)/iso) $(BENCH_DIR)/taaj-disk.img $(BENCH_DIR)/linux-disk.img
+
 # Where a boot's time goes (K23, K259): the PC's boot to the shell, by
 # BIOS and by UEFI, three boots each, every line stamped by the host,
 # and the milestones' medians - loader, kernel, self-tests, boot done,
