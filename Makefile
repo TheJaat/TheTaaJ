@@ -11,7 +11,7 @@ export PATH := $(PATH):/usr/sbin:/sbin
         kernel64 iso64 run64 run-disk boot64-test smp64-test big64-test kernel64-test coverage coverage-raise fault64-test test64 test64-again \
         uefi-loader run64-uefi boot64-uefi-test uefi-menu64-test bios-menu64-test uefi-place64-test aarch64-esp run-aarch64-uefi aarch64-uefi-test aarch64-menu-test user64 libc64 cprogs64 cput libc-test \
         tcc64 tcc-aarch64 tcc64-test aarch64-tcc-test nasm64 nasm-aarch64 nasm-host nasm64-test aarch64-nasm-test cxx64 cxx-aarch64 cxx64-test aarch64-cxx-test \
-        pdpmake64 pdpmake-aarch64 make64-test aarch64-make-test libmake64-test aarch64-libmake-test pipe64-test aarch64-pipe-test imaged64-test aarch64-imaged-test thread64-test wake64-test aarch64-thread-test bigmem64-test aarch64-bigmem-test basics64-test aarch64-basics-test ground64-test aarch64-ground-test vector64-test ground2-64-test aarch64-ground2-test handles64-test aarch64-handles-test times64-test aarch64-times-test pages64-test aarch64-pages-test zlib64 zlib-aarch64 jobs64-test aarch64-jobs-test jobcheck64-test aarch64-jobcheck-test eintr64-test aarch64-eintr-test \
+        pdpmake64 pdpmake-aarch64 make64-test aarch64-make-test libmake64-test aarch64-libmake-test pipe64-test aarch64-pipe-test imaged64-test aarch64-imaged-test thread64-test wake64-test aarch64-thread-test bigmem64-test aarch64-bigmem-test basics64-test aarch64-basics-test ground64-test aarch64-ground-test vector64-test tlbstress64-test ground2-64-test aarch64-ground2-test handles64-test aarch64-handles-test times64-test aarch64-times-test pages64-test aarch64-pages-test zlib64 zlib-aarch64 jobs64-test aarch64-jobs-test jobcheck64-test aarch64-jobcheck-test eintr64-test aarch64-eintr-test \
         llvm64 llvm-aarch64 host-llvm clang-tblgen lldb64 lldb-aarch64 host-lldb-tblgen lldb64-native-test aarch64-lldb-native-test llvm64-test clang64-test aarch64-clang-test aarch64-llvm-test llvm-put llvm-put-aarch64 secureboot64-test crashrec64-test crashwords64-test crashstop64-test netdebug64-test netdebug-cards64-test aarch64-netdebug-test aarch64-crashrec-test kernel-key aarch64-secureboot-test aarch64-noncoherent-test aarch64-its-test aarch64-schedbench-test aarch64-sdhci-test aarch64-crypt-root-test aarch64-discard-test aarch64-kill-test aarch64-usbaudio-test aarch64-inithang-test aarch64-smp-test la57-64-test kernel-riscv64 riscv64-test user-riscv64 cprogs-riscv64 cprogs-riscv64-locked riscv64-disk riscv64-disk-test riscv64-pci-test riscv64-noncoherent-test riscv64-net-test riscv64-netdebug-test run-riscv64 run-riscv64-screen kernel-loongarch64 loongarch64-test user-ppc64le user-s390x user-mips64el user-sparc64 percpu-test libc-percpu-check host-llvm-all kernel-mips64el mips64el-test kernel-sparc64 sparc64-test kernel-s390x s390x-test s390x-disk cprogs-s390x cprogs-mips64el cprogs-sparc64 mips64el-disk sparc64-disk kernel-ppc64le ppc64le-disk ppc64le-test cprogs-ppc64le numa64-test cpuoff64-test aarch64-numa-test
 
 # Default target
@@ -10084,6 +10084,35 @@ else
 	@echo "FAIL: the vector test needs clang and lld (sudo apt install clang lld)"; exit 1
 endif
 
+# No stale translation outlives a page given back while its process was
+# off a CPU (K252, k252-rest-1; K71's tags): tlbstress.c, six processes
+# of a mapper and three readers on 4 CPUs (tlbstress-test.sh). Meant for
+# a CPU model with PCIDs: `TAAJ_ACCEL=kvm TAAJ_CPU=host make tlbstress64-test`.
+# TLBSTRESS_OPTIONS: the kernel's command line for it (`pcid=off`, K252),
+# given by a menu on a copy of the ISO, as cpuoff64-test does.
+TLBSTRESS64_LOG = $(BUILD_DIR)/tlbstress64.log
+TLBSTRESS64_DIR = $(BUILD_DIR)/tlbstress64
+TLBSTRESS_C     = $(KERNEL64_DIR)/scripts/tlbstress.c
+TLBSTRESS_OPTIONS ?=
+tlbstress64-test: iso64 user64 libc64 tfstool-rs
+ifeq ($(HAVE_CC),yes)
+	@clang $(TAAJ_CFLAGS) -c $(TLBSTRESS_C) -o $(C_BIN)/tlbstress.o && ld.lld $(TAAJ_LDFLAGS) $(C_BIN)/tlbstress.o $(LIBC_A) -o $(C_BIN)/tlbstress
+ifeq ($(TLBSTRESS_OPTIONS),)
+	@TFSTOOL=$(TFSTOOL_RS) $(KERNEL64_DIR)/scripts/tlbstress-test.sh $(ISO64_IMG) $(TLBSTRESS64_LOG).disk $(TLBSTRESS64_LOG) $(C_BIN)/tlbstress
+else
+	@rm -rf $(TLBSTRESS64_DIR) && mkdir -p $(TLBSTRESS64_DIR)/iso && cp -r $(ISO64_DIR)/. $(TLBSTRESS64_DIR)/iso/
+	@printf '# tlbstress64-test\ntimeout 0\nentry TheTaaJ | \\kernel\\kernel.elf | $(TLBSTRESS_OPTIONS)\n' > $(TLBSTRESS64_DIR)/menu.cfg
+	@cp $(TLBSTRESS64_DIR)/menu.cfg $(TLBSTRESS64_DIR)/iso/kernel/menu.cfg
+	@TZ=UTC0 mcopy -o -i $(TLBSTRESS64_DIR)/iso/efiboot.img $(TLBSTRESS64_DIR)/menu.cfg ::/kernel/menu.cfg
+	@$(MKISO) --mbr $(MBR_BIN) -b stage1.bin -e efiboot.img --append 2 0xef $(TLBSTRESS64_DIR)/iso/efiboot.img -o $(TLBSTRESS64_DIR)/tlbstress.iso $(TLBSTRESS64_DIR)/iso > /dev/null
+	@TFSTOOL=$(TFSTOOL_RS) $(KERNEL64_DIR)/scripts/tlbstress-test.sh $(TLBSTRESS64_DIR)/tlbstress.iso $(TLBSTRESS64_LOG).disk $(TLBSTRESS64_LOG) $(C_BIN)/tlbstress
+	@rm -rf $(TLBSTRESS64_DIR)
+endif
+	@echo "tlbstress64-test passed"
+else
+	@echo "FAIL: the TLB stress needs clang and lld (sudo apt install clang lld)"; exit 1
+endif
+
 ground64-test: iso64 user64 libc64 tfstool-rs
 ifeq ($(HAVE_CC),yes)
 	@clang $(TAAJ_CFLAGS) -c $(GROUND_C) -o $(C_BIN)/ground.o && ld.lld $(TAAJ_LDFLAGS) $(C_BIN)/ground.o $(LIBC_A) -o $(C_BIN)/ground
@@ -11534,6 +11563,7 @@ TEST64_PARTS = \
 	ground64-test \
 	aarch64-ground-test \
 	vector64-test \
+	tlbstress64-test \
 	ground2-64-test \
 	aarch64-ground2-test \
 	handles64-test \
