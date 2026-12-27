@@ -71,14 +71,18 @@ pub fn dump<D: BlockDevice, W: Write>(device: &mut D, out: &mut W) -> io::Result
     // generation alone: a power cut in the middle of a commit leaves its
     // superblock on the disk before its tree (one flush, written in block
     // order), and that volume is whole - mounted from the slot before.
-    let Ok((slots, live_index)) = taajfs::check::slots(device) else {
+    // And not one whose root or free map a mount cannot read, if the
+    // other reads (taajfs-fallback-1).
+    let Ok((slots, live_index, fallen_back)) = taajfs::check::slots_why(device) else {
         writeln!(out, "\nno valid superblock - the volume is unmountable")?;
         return Ok(false);
     };
     let (letter, live) = (slots[live_index].letter, slots[live_index].sb.expect("the live slot is valid"));
     writeln!(out, "\nlive: slot {letter}, generation {}", live.generation)?;
     let other = &slots[1 - live_index];
-    if let Some(sb) = other.sb.filter(|sb| sb.generation > live.generation) {
+    if let Some(why) = fallen_back {
+        writeln!(out, "fell back: {why}")?;
+    } else if let Some(sb) = other.sb.filter(|sb| sb.generation > live.generation) {
         writeln!(
             out,
             "passed over: slot {}, generation {}: its commit's record does not hold (cut short by a power cut, or a block it wrote damaged since)",
@@ -387,6 +391,16 @@ tree:
         let back = crate::format::DirEntry::new("back", root, 0, TYPE_DIR);
         device.blocks[inside as usize] = DirBlock::new(vec![back], 0).to_block();
 
+        // A mount takes the older slot (taajfs-fallback-1), and so does
+        // the dump, saying why.
+        let mut both = MemDevice { blocks: device.blocks.clone(), writes_left: None };
+        let mut out = Vec::new();
+        assert!(dump(&mut both, &mut out).unwrap(), "the older tree is healthy");
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains("fell back: slot ") && text.contains("is reached twice"), "{text}");
+        // The looping slot alone: walked once round, and said.
+        let newest = (0..2).max_by_key(|&s| crate::format::Superblock::parse(&device.blocks[s]).generation).unwrap();
+        device.blocks[1 - newest] = crate::format::empty_block();
         let mut out = Vec::new();
         assert!(!dump(&mut device, &mut out).unwrap(), "not healthy");
         assert!(String::from_utf8(out).unwrap().contains("is reached twice"));

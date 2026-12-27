@@ -1232,9 +1232,14 @@ impl<D: BlockDevice, C: Crypto> Sealed<D, C> {
         }
         let Some((sealed, bytes)) = good else {
             counts.lost = 1;
-            // Every copy unreadable by the disk: its error; else the seal's.
+            // A copy unreadable by the disk and none that opens: for a
+            // read, the disk's error - the unread one may be whole, so
+            // this is not known to be damage (a mount passes a slot over
+            // for damage only, taajfs-fallback-1). The scrub (`all`)
+            // counts it lost and goes on, as it did, unless no copy was
+            // read at all. Every copy read and none opening: the seal's.
             return match last_error {
-                Some(error) if unreadable == self.copies => Err(error),
+                Some(error) if !all || unreadable == self.copies => Err(error),
                 _ => Ok((None, counts)),
             };
         };

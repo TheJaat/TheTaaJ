@@ -272,7 +272,14 @@ impl BlockDevice for Reads {
 /// What reading the whole volume on `disk` gives: its tree, or the
 /// first error.
 fn read_whole(crypto: &Test, disk: MemDevice) -> Result<BTreeMap<String, Vec<u8>>, String> {
+    read_whole_how(crypto, disk).map(|(t, _)| t)
+}
+
+/// `read_whole`, and whether the mount took the older slot for the
+/// newer one's root or map (taajfs-fallback-1).
+fn read_whole_how(crypto: &Test, disk: MemDevice) -> Result<(BTreeMap<String, Vec<u8>>, bool), String> {
     let mut v = mounted(crypto, disk).map_err(|e| e.to_string())?;
+    let fell_back = v.fallen_back().is_some();
     let t = tree(&mut v).map_err(|e| e.to_string())?;
     // The snapshot's names too: its tree is read through its own blocks.
     let mut t = t;
@@ -281,7 +288,7 @@ fn read_whole(crypto: &Test, disk: MemDevice) -> Result<BTreeMap<String, Vec<u8>
             t.insert(format!("@before/{directory}/{}", file.name), file.size.to_le_bytes().to_vec());
         }
     }
-    Ok(t)
+    Ok((t, fell_back))
 }
 
 #[test]
@@ -340,12 +347,15 @@ fn a_flipped_bit_in_any_block_is_found_or_read_from_a_copy_and_never_read_as_dat
                 _ if live => "block in use",
                 _ => "free block",
             };
-            match read_whole(&crypto, damaged) {
-                Ok(got) => {
+            match read_whole_how(&crypto, damaged) {
+                Ok((got, fell_back)) => {
                     assert_eq!(got, expected, "copies {copies}: block {number} ({kind}) damaged: read as other data");
                     // A block in use is read only through its seal: it
-                    // passed only from its copy.
-                    if kind == "block in use" && !copies {
+                    // passed only from its copy - or the newer slot's root
+                    // or map, its seal not holding, passed the mount to the
+                    // older slot, whose tree reads the same (taajfs-
+                    // fallback-1).
+                    if kind == "block in use" && !copies && !fell_back {
                         panic!("block {number}, in use, damaged and read without an error");
                     }
                 }
@@ -1247,6 +1257,36 @@ fn a_seal_tree_piece_unreadable_in_one_copy_is_read_from_the_other_and_in_both_i
             Err(Error::Device(error)) => assert!(error.to_string().contains("unreadable"), "{error}"),
             other => panic!("read with its seal tree unreadable: {other:?}"),
         },
+    }
+    // One copy unreadable and the other not opening: still the disk's
+    // error - the unread copy may be whole, so it is not damage, and a
+    // mount must not pass a slot over for it (taajfs-fallback-1).
+    let mut damaged = start.clone_blocks();
+    for piece in &places {
+        damaged.blocks[piece[1] as usize][7] ^= 1;
+    }
+    // The scrub, on the same disk: each such piece counted lost, and it
+    // goes on - it does not stop at the first (as it did before). Every
+    // copy unread: the disk's error still.
+    let unread: HashSet<u32> = places.iter().map(|p| p[0]).collect();
+    let mut sealed = Sealed::open(Failing { inner: damaged.clone_blocks(), bad: unread.clone() }, crypto.clone(), |_, _, w| unwrap(&WRAPPING, w)).unwrap();
+    let counts = sealed.scrub_seals().expect("the scrub goes on past a piece unread in one copy");
+    assert!(counts.lost >= 1, "{counts:?}");
+    let all: HashSet<u32> = places.iter().flatten().copied().collect();
+    let mut sealed = Sealed::open(Failing { inner: start.clone_blocks(), bad: all }, crypto.clone(), |_, _, w| unwrap(&WRAPPING, w)).unwrap();
+    assert!(sealed.scrub_seals().is_err(), "no copy of the root read: the disk's error");
+    let failing = Failing { inner: damaged, bad: unread };
+    match Sealed::open(failing, crypto.clone(), |_, _, w| unwrap(&WRAPPING, w)).map(Volume::mount) {
+        Err(_) => {}
+        Ok(Err(Error::Device(error))) => assert!(error.to_string().contains("unreadable"), "{error}"),
+        Ok(Err(other)) => panic!("not the disk's error: {other}"),
+        Ok(Ok(mut v)) => {
+            assert!(v.fallen_back().is_none(), "fell back for an unread copy: {:?}", v.fallen_back());
+            match tree(&mut v) {
+                Err(Error::Device(error)) => assert!(error.to_string().contains("unreadable"), "{error}"),
+                other => panic!("read with one copy unread, the other damaged: {other:?}"),
+            }
+        }
     }
 }
 

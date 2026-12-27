@@ -203,7 +203,21 @@ impl<D: BlockDevice> DiskStore<D> {
     /// used as it is: the disk is then refusing writes anyway, and a cut
     /// partway leaves it as safe to use as before (see `raise_version`).
     pub fn mount(device: D) -> Result<DiskStore<D>, Error> {
-        let mut volume = Volume::mount(device)?;
+        Ok(Self::serving(Volume::mount(device)?))
+    }
+
+    /// `mount` with no falling back to the older superblock slot
+    /// (taajfs-fallback-1, `Volume::mount_newest`): for the system disk
+    /// opened with the key kept in fs's hold (k109key-1), which must never
+    /// open an older state than the newest - a log-in's password decides
+    /// that. Refused: the device back, nothing written.
+    pub fn mount_newest(device: D) -> Result<DiskStore<D>, (D, Error)> {
+        Volume::mount_newest(device).map(Self::serving)
+    }
+
+    /// A volume mounted, made ready to serve (`mount`).
+    fn serving(volume: Volume<D>) -> DiskStore<D> {
+        let mut volume = volume;
         let _ = volume.allow_times();
         let _ = volume.allow_free_map();
         let _ = volume.allow_checksums();
@@ -231,7 +245,7 @@ impl<D: BlockDevice> DiskStore<D> {
         };
         // A volume with no id (volid-1) gets one at its first change, from
         // the source the service gives (`set_volume_id_source`); not now.
-        Ok(DiskStore { volume, scrub: None, trim: None, owed, owed_failed, owed_steps: 0, resting: None, sessions: alloc::collections::BTreeMap::new(), reseals: Vec::new(), clone_ids: BTreeMap::new() })
+        DiskStore { volume, scrub: None, trim: None, owed, owed_failed, owed_steps: 0, resting: None, sessions: alloc::collections::BTreeMap::new(), reseals: Vec::new(), clone_ids: BTreeMap::new() }
     }
 
     /// Where a volume without an id gets one, at its first change
@@ -310,6 +324,14 @@ impl<D: BlockDevice> DiskStore<D> {
 
     pub fn total_blocks(&self) -> u32 {
         self.volume.superblock().total_blocks
+    }
+
+    /// Why the mount took the older superblock slot, if it did
+    /// (taajfs-fallback-1, `Volume::fallen_back`): the newer one's root or
+    /// free map does not read. For the service to say at once - the next
+    /// commit writes over the slot passed over.
+    pub fn fallen_back(&self) -> Option<&str> {
+        self.volume.fallen_back()
     }
 
     /// Unmounts, handing the device back.

@@ -444,6 +444,45 @@ mod tests {
         assert!(not.forget);
     }
 
+    /// The newest commit's root not what was sealed there (one byte of
+    /// its ciphertext), the older slot whole (taajfs-fallback-1). The key
+    /// kept never opens an older state (k109key-1): its mount refuses,
+    /// the device back, nothing written. A password's open decides, and
+    /// takes the older slot, saying so.
+    #[test]
+    fn a_kept_key_never_mounts_an_older_state_and_a_password_may() {
+        let sealed = unlock(locked("ann", b"pw"), toy(), "ann", b"pw", had).ok().expect("the password");
+        let mut kept = [0u8; VolumeKey::SIZE];
+        assert!(key_to_keep(&sealed, &mut kept));
+        let mut v = Volume::mount(sealed).unwrap();
+        v.put("newest", b"only in the newest commit").unwrap();
+        let (root, generation) = (v.superblock().root_dir, v.superblock().generation);
+        let mut device = v.into_device().into_inner();
+        device.blocks[root as usize][100] ^= 1;
+        let before = device.blocks.clone();
+        // The key kept: the disk opens (the newest superblock's MAC holds),
+        // the mount refuses and hands the device back.
+        let sealed = reopen(device, toy(), &kept).ok().expect("the kept key opens the seal");
+        let Err((cache, _)) = DiskStore::mount_newest(Cache::new(sealed, 64)) else { panic!("a kept key mounted an older state") };
+        let device = cache.into_device().into_inner();
+        assert!(device.blocks == before, "the refused mount wrote");
+        // The password: the older slot, said.
+        let sealed = unlock(device, toy(), "ann", b"pw", had).ok().expect("the password");
+        let mut store = mounted(sealed);
+        let said = store.fallen_back().expect("fell back").to_string();
+        assert!(said.contains(&alloc::format!("(generation {generation}): its root's first block: block {root}")), "{said}");
+        let mut out = [0u8; 16];
+        assert_eq!(store.read("etc-note", 0, &mut out), Ok(6));
+        assert!(store.read("newest", 0, &mut out).is_err());
+        // The newest slot whole: the key kept mounts it as before.
+        let sealed = unlock(locked("bob", b"pw"), toy(), "bob", b"pw", had).ok().unwrap();
+        assert!(key_to_keep(&sealed, &mut kept));
+        let device = mounted(sealed).into_device().into_device().into_inner();
+        let sealed = reopen(device, toy(), &kept).ok().expect("the kept key");
+        let store = DiskStore::mount_newest(Cache::new(sealed, 64)).ok().expect("the newest state");
+        assert!(store.fallen_back().is_none());
+    }
+
     #[test]
     fn every_status_has_words_of_its_own() {
         let all: Vec<&str> = (0..=MEMORY).map(describe).collect();
