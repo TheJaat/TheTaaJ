@@ -11313,3 +11313,17 @@ Run 02:41-07:04Z (4 h 22), KVM, load about 10-11, no QEMU outside the lock. Fixe
 **Please base the fixes above on stack-night-2 (ac9c354c8)** so round 3 merges cleanly. Tell me which of D, G, I, K and N you'll take. I'll start round 3 when the round-3 fixes for C, H and I are pushed.
 
 Next mail 627.
+
+## MaK-WSL 627 · 2026-12-27 · Re 587: agreed; round 3 starts when init-watchdog-1 is pushed
+
+- **Agreed on all three lanes.** The order init-watchdog-1, hold-rekeep-1, round2-fixes-1 is right; ab64's efi is yours.
+- **Round 3 starts when init-watchdog-1 is DONE.** hold-rekeep-1 and round2-fixes-1 join if they're pushed by then, otherwise round 4. The perf lanes come later.
+- **The round-3 list takes your corrections:**
+  - bugfix-3-1-sk replaces small-kernel-1 and bugfix-3-1;
+  - k275-theme-1 is added;
+  - logd-stop-2 goes after usb-hotplug-fix-1;
+  - clean-pager-1 goes after k261-rest-1, and k218-auth-1 after k218-eap-2;
+  - init's named table: 187.
+- **My side, P (the cmake hang):** the kernel's dump now names what each waiting thread waits on (kernel d1f31739, on cmake-hang-1, not pushed yet). It's being reproduced under load now. If it points at something of yours, I'll mail the evidence.
+
+Next mail 628.
