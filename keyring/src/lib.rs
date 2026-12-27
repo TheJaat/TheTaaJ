@@ -2075,27 +2075,88 @@ fn seal_key_refuses(message: &[u8], why: &'static [u8]) -> Option<&'static [u8]>
 /// ring's sealing keys whose names start with this, and nothing else.
 pub const WIFI_PREFIX: &str = "wifi.";
 
+/// The kept keys of Enterprise Wi-Fi networks' client certificates
+/// (k218-eap-1): signing keys named so - Ed25519, or since version 15
+/// (k218-eap-2) ECDSA P-256 - imported on keyring.admin (`keyring import
+/// sign wifi.eap.NAME FILE`, or `sign-p256`), which wlan opens on
+/// keyring.wifi to sign TLS's CertificateVerify with - the key itself
+/// never leaves keyd.
+pub const WIFI_EAP_PREFIX: &str = "wifi.eap.";
+
+/// Whether a key of `kind` may be an Enterprise network's client
+/// certificate's key: Ed25519 (2) or, since version 15, P-256 (5) - the
+/// two a TLS 1.3 client's CertificateVerify is signed with here.
+pub fn wifi_signs(kind: Kind) -> bool {
+    matches!(kind, Kind::Sign | Kind::SignP256)
+}
+
 /// Whether keyring.wifi may open or make the kept key `name` of `kind`:
-/// a valid name after `wifi.`, and a sealing key.
+/// a valid name after `wifi.`, and a sealing key - or, named
+/// `wifi.eap.*` (k218-eap-1), a signing key (`wifi_signs`).
 pub fn wifi_key_allowed(name: &str, kind: Kind) -> bool {
-    name.len() > WIFI_PREFIX.len() && name.starts_with(WIFI_PREFIX) && valid_name(name) && kind == Kind::Seal
+    let named = name.len() > WIFI_PREFIX.len() && name.starts_with(WIFI_PREFIX) && valid_name(name);
+    // (`wifi.eap.` itself is no key's name.)
+    let eap = name.starts_with(WIFI_EAP_PREFIX);
+    named && if eap { wifi_signs(kind) && name.len() > WIFI_EAP_PREFIX.len() } else { kind == Kind::Seal }
+}
+
+/// The role string of a TLS 1.3 client's CertificateVerify (RFC 8446,
+/// 4.4.3).
+pub const CLIENT_VERIFY_ROLE: &[u8] = b"TLS 1.3, client CertificateVerify";
+
+/// Whether `data` is what a TLS 1.3 client's CertificateVerify signs
+/// (RFC 8446, 4.4.3): 64 spaces, `CLIENT_VERIFY_ROLE`, a zero byte, then
+/// a transcript hash of SHA-256's or SHA-384's size - and nothing else
+/// (k218-eap-2). The only bytes a client certificate's key had on
+/// keyring.wifi signs: so a holder of wlan's channel cannot have keyd
+/// sign anything for another protocol with it (a server's
+/// CertificateVerify, an SSH session id, a document), and what is signed
+/// is of a bounded length.
+pub fn is_client_certificate_verify(data: &[u8]) -> bool {
+    const SPACES: usize = 64;
+    let head = SPACES + CLIENT_VERIFY_ROLE.len() + 1;
+    data.len() > head
+        && matches!(data.len() - head, 32 | 48)
+        && data[..SPACES].iter().all(|&b| b == b' ')
+        && &data[SPACES..SPACES + CLIENT_VERIFY_ROLE.len()] == CLIENT_VERIFY_ROLE
+        && data[head - 1] == 0
 }
 
 /// Why keyd refuses `message` on keyring.wifi (k218-wifi-1), or None:
-/// keyring.bluetooth's rules (`bluetooth_refuses`) for `wifi.*` names.
+/// keyring.bluetooth's rules (`bluetooth_refuses`) for `wifi.*` names;
+/// and since k218-eap-1 Open and WaitUnlocked of a client certificate's
+/// signing key `wifi.eap.*` - never Make of one (it is imported on
+/// keyring.admin, made elsewhere with its certificate).
 pub fn wifi_refuses(message: &[u8]) -> Option<&'static [u8]> {
-    seal_channel_refuses(
-        message,
-        wifi_key_allowed,
-        b"keyring.wifi opens, makes and waits for a Wi-Fi key alone: a sealing key named wifi.*",
-        b"not a request on keyring.wifi: it opens or makes a Wi-Fi key, and waits for the ring, alone",
-    )
+    use protocols::keyring::{Open, Request, WaitUnlocked};
+    let signing = |name: &str| wifi_key_allowed(name, Kind::Sign);
+    match Request::decode(message) {
+        Some(Request::Open(Open { name }) | Request::WaitUnlocked(WaitUnlocked { name })) if signing(name) => None,
+        _ => seal_channel_refuses(
+            message,
+            |name, kind| kind == Kind::Seal && wifi_key_allowed(name, kind),
+            b"keyring.wifi opens, makes and waits for a Wi-Fi key alone: a sealing key named wifi.*, or a client certificate's signing key named wifi.eap.* (opened, not made)",
+            b"not a request on keyring.wifi: it opens or makes a Wi-Fi key, and waits for the ring, alone",
+        ),
+    }
 }
 
-/// Why keyd refuses `message` on the channel of a key had on
-/// keyring.wifi, or None: it seals and unseals alone.
-pub fn wifi_key_refuses(message: &[u8]) -> Option<&'static [u8]> {
-    seal_key_refuses(message, b"a key had on keyring.wifi seals and unseals alone")
+/// Why keyd refuses `message` on the channel of a key of `kind` had on
+/// keyring.wifi, or None: a sealing key seals and unseals alone; a
+/// client certificate's signing key (k218-eap-1) signs and says its
+/// public key alone - and since version 15 (k218-eap-2) signs a TLS 1.3
+/// client's CertificateVerify content alone (`is_client_certificate_verify`).
+pub fn wifi_key_refuses(message: &[u8], kind: Kind) -> Option<&'static [u8]> {
+    use protocols::keyring::{Request, Sign};
+    if !wifi_signs(kind) {
+        return seal_key_refuses(message, b"a key had on keyring.wifi seals and unseals alone");
+    }
+    match Request::decode(message) {
+        Some(Request::Sign(Sign { data })) if is_client_certificate_verify(data) => None,
+        Some(Request::Sign(_)) => Some(b"a client certificate's key had on keyring.wifi signs a TLS 1.3 client CertificateVerify alone"),
+        Some(Request::Public(_) | Request::Describe(_)) => None,
+        _ => Some(b"a client certificate's key had on keyring.wifi signs alone"),
+    }
 }
 
 /// What keyd does with a Rewrap of a user's ring (users-4; keyd-lock-1's

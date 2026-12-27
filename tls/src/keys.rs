@@ -67,29 +67,38 @@ pub fn extract<S: Suite>(salt: &[u8], ikm: &[u8]) -> [u8; HASH] {
 }
 
 /// HKDF-Expand-Label (7.1): `out.len()` bytes from `secret`, for
-/// `label` (without "tls13 ") and `context`. Labels and contexts here are
-/// short: at most 12 and 32 bytes, and `out` at most 32.
+/// `label` (without "tls13 ") and `context`. The handshake's labels and
+/// contexts are short and its keys one block; an exporter's (7.5,
+/// k218-eap-1) label may be up to 249 bytes and its output up to 255
+/// blocks (8160 bytes), as HKDF allows.
 pub fn expand_label<S: Suite>(secret: &[u8; HASH], label: &[u8], context: &[u8], out: &mut [u8]) {
     const PREFIX: &[u8] = b"tls13 ";
-    assert!(label.len() <= 12 && context.len() <= HASH && out.len() <= HASH, "a label, context or length this crate never asks for");
+    assert!(PREFIX.len() + label.len() <= 255 && context.len() <= 255 && out.len() <= 255 * HASH, "a label, context or length HKDF-Expand-Label cannot take");
     // HkdfLabel: length (2), the label with its prefix (1 + n), the
-    // context (1 + n); then HKDF-Expand's counter. One block suffices.
-    let mut info = [0u8; 2 + 1 + 6 + 12 + 1 + HASH + 1];
-    let mut n = 0;
-    let mut put = |bytes: &[u8]| {
-        info[n..n + bytes.len()].copy_from_slice(bytes);
-        n += bytes.len();
-    };
-    put(&(out.len() as u16).to_be_bytes());
-    put(&[(PREFIX.len() + label.len()) as u8]);
-    put(PREFIX);
-    put(label);
-    put(&[context.len() as u8]);
-    put(context);
-    put(&[1]);
-    let mut block = S::hmac_sha256(secret, &info[..n]);
-    out.copy_from_slice(&block[..out.len()]);
-    wipe(&mut block);
+    // context (1 + n).
+    let mut info = alloc::vec::Vec::with_capacity(2 + 1 + PREFIX.len() + label.len() + 1 + context.len());
+    info.extend_from_slice(&(out.len() as u16).to_be_bytes());
+    info.push((PREFIX.len() + label.len()) as u8);
+    info.extend_from_slice(PREFIX);
+    info.extend_from_slice(label);
+    info.push(context.len() as u8);
+    info.extend_from_slice(context);
+    // HKDF-Expand (RFC 5869, 2.3): T(i) = HMAC(secret, T(i - 1) || info
+    // || i), the first without a T(0).
+    let mut previous = [0u8; HASH];
+    let mut input = alloc::vec::Vec::with_capacity(HASH + info.len() + 1);
+    for (n, piece) in out.chunks_mut(HASH).enumerate() {
+        input.clear();
+        if n > 0 {
+            input.extend_from_slice(&previous);
+        }
+        input.extend_from_slice(&info);
+        input.push(n as u8 + 1);
+        previous = S::hmac_sha256(secret, &input);
+        piece.copy_from_slice(&previous[..piece.len()]);
+    }
+    wipe(&mut previous);
+    wipe(&mut input);
 }
 
 /// Derive-Secret (7.1): a secret for `label`, given the transcript's

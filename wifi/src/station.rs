@@ -25,10 +25,20 @@
 //! (`join_open`, k218-wifi-2): a join with a passphrase never ends on an
 //! open network of that name - someone else's, perhaps - and a join as
 //! open never on an encrypted one.
+//!
+//! Enterprise networks (k218-eap-1, `join_enterprise`): 802.1X (AKM 1)
+//! or 802.1X-SHA256 (AKM 5), the latter first. Once associated the
+//! station sends EAPOL-Start and `eap::Peer` answers the network's EAP:
+//! EAP-TLS with TLS 1.3, the server's certificate checked against the
+//! network's pinned CA and name (no join without both), the station's own
+//! certificate signed for through the keyring. The MSK's first 32 bytes
+//! are the PMK; the 4-way handshake follows as for a PSK. Not roamed
+//! (that would be EAP again, or PMKSA caching: not done here).
 
 use crate::bip;
 use crate::ccmp::{self, Receiver, Sender};
-use crate::element::{Rsn, AKM_PSK, AKM_PSK_SHA256, AKM_SAE};
+use crate::eap;
+use crate::element::{Rsn, AKM_8021X, AKM_8021X_SHA256, AKM_PSK, AKM_PSK_SHA256, AKM_SAE};
 use crate::frame::{self, flag, subtype, Auth, AssocResponse, Beacon, Header, Kind};
 use crate::handshake::{Step, Supplicant};
 use crate::keys::{self, Akm};
@@ -196,13 +206,23 @@ pub enum Failure {
     Open,
     /// Joined as open, and the network of that name is encrypted.
     Encrypted,
+    /// An Enterprise join without the network's CA, server name or an
+    /// identity (k218-eap-1): refused before anything is sent - without
+    /// them any server could say it is the network's.
+    NotPinned,
+    /// An Enterprise network's 802.1X/EAP-TLS ended so (k218-eap-1).
+    Eap(eap::Why),
+    /// Joined as Enterprise, and the network of that name is not; or
+    /// with a passphrase, and it is Enterprise.
+    NotEnterprise,
+    Enterprise,
 }
 
 impl Failure {
     pub fn describe(self) -> String {
         match self {
             Failure::NotFound => String::from("no network of that name answered"),
-            Failure::NotSupported => String::from("the network asks for security this station does not do (only WPA2- and WPA3-Personal so far)"),
+            Failure::NotSupported => String::from("the network asks for security this station does not do (WPA2- and WPA3-Personal, and Enterprise with EAP-TLS, are done)"),
             Failure::Passphrase => String::from("a WPA2 passphrase is 8 to 63 printable characters"),
             Failure::AuthRefused(status) => alloc::format!("the access point refused authentication (status {status})"),
             Failure::AssocRefused(status) => alloc::format!("the access point refused association (status {status})"),
@@ -214,6 +234,10 @@ impl Failure {
             Failure::Open => String::from("the network is open - not encrypted: joined only when asked for as open (wifi join SSID open)"),
             Failure::Encrypted => String::from("the network is encrypted: a passphrase is needed"),
             Failure::LinkLost => alloc::format!("the access point was not heard for {} s: the link was lost", LINK_LOST_AFTER / 1000),
+            Failure::NotPinned => String::from("an Enterprise network is joined only with its CA certificate, its server's name and an identity: refused"),
+            Failure::Eap(why) => why.describe(),
+            Failure::NotEnterprise => String::from("the network is not an Enterprise (802.1X) network"),
+            Failure::Enterprise => String::from("the network is an Enterprise (802.1X) network: it needs an identity and certificates, not a passphrase"),
         }
     }
 }
@@ -293,6 +317,8 @@ struct Wanted {
     password: Vec<u8>,
     /// An open network asked for (`join_open`): no passphrase.
     open: bool,
+    /// An Enterprise network's settings (`join_enterprise`, k218-eap-1).
+    enterprise: Option<eap::Enterprise>,
 }
 
 impl Drop for Wanted {
@@ -348,6 +374,12 @@ struct Joined {
     /// and 7).
     beacons: bool,
     bigtk: [Option<bip::Receiver>; 2],
+    /// Enterprise (k218-eap-1): the settings until associated, then the
+    /// EAP peer; EAPOL-Starts sent, and when the next is due.
+    enterprise: Option<eap::Enterprise>,
+    eap: Option<eap::Peer>,
+    starts: u8,
+    start_next: u64,
 }
 
 impl Joined {
@@ -378,6 +410,10 @@ impl Joined {
             pmkid: None,
             beacons,
             bigtk: [None, None],
+            enterprise: None,
+            eap: None,
+            starts: 0,
+            start_next: 0,
         }
     }
 
@@ -672,6 +708,11 @@ impl Station {
             return Err(Error::Unexpected);
         }
         let joined = self.joined.as_ref().ok_or(Error::Unexpected)?;
+        // (Enterprise: EAP again with the other access point, or PMKSA
+        // caching - not done.)
+        if matches!(joined.akm, Akm::Ieee8021x | Akm::Ieee8021xSha256) {
+            return Err(Error::Unsupported);
+        }
         let current = &joined.network;
         if target.bssid == current.bssid || target.ssid != current.ssid || target.rsn != current.rsn || target.privacy != current.privacy {
             return Err(Error::Unexpected);
@@ -742,7 +783,7 @@ impl Station {
         self.pmksa.clear();
         self.connection = self.counters;
         self.failure = None;
-        self.wanted = Some(Wanted { ssid: ssid.to_vec(), pmk, password: passphrase.to_vec(), open: false });
+        self.wanted = Some(Wanted { ssid: ssid.to_vec(), pmk, password: passphrase.to_vec(), open: false, enterprise: None });
         self.start_scan(now);
         Ok(())
     }
@@ -758,9 +799,33 @@ impl Station {
         self.leave();
         self.connection = self.counters;
         self.failure = None;
-        self.wanted = Some(Wanted { ssid: ssid.to_vec(), pmk: [0; 32], password: Vec::new(), open: true });
+        self.wanted = Some(Wanted { ssid: ssid.to_vec(), pmk: [0; 32], password: Vec::new(), open: true, enterprise: None });
         self.start_scan(now);
         Ok(())
+    }
+
+    /// Joins the Enterprise network named `ssid` (k218-eap-1): 802.1X
+    /// with EAP-TLS, as `enterprise` says. Refused (`NotPinned`) without
+    /// the network's CA, server name and an identity.
+    pub fn join_enterprise(&mut self, ssid: &[u8], enterprise: eap::Enterprise, now: u64) -> Result<(), Failure> {
+        if !(1..=crate::element::SSID_MAX).contains(&ssid.len()) {
+            return Err(Failure::NotFound);
+        }
+        if !enterprise.is_pinned() {
+            return Err(Failure::NotPinned);
+        }
+        self.leave();
+        self.pmksa.clear();
+        self.connection = self.counters;
+        self.failure = None;
+        self.wanted = Some(Wanted { ssid: ssid.to_vec(), pmk: [0; 32], password: Vec::new(), open: false, enterprise: Some(enterprise) });
+        self.start_scan(now);
+        Ok(())
+    }
+
+    /// Whether the network joined, or being joined, is an Enterprise one.
+    pub fn is_enterprise(&self) -> bool {
+        self.joined.as_ref().is_some_and(|joined| matches!(joined.akm, Akm::Ieee8021x | Akm::Ieee8021xSha256))
     }
 
     /// Whether the network joined is open: nothing encrypted.
@@ -862,7 +927,12 @@ impl Station {
                 }
                 self.associate(tries + 1, now);
             }
-            Phase::Handshake { until } if now >= until => self.fail(Failure::Handshake),
+            Phase::Handshake { until } if now >= until => {
+                // Enterprise's EAP not done: why not.
+                let why = self.joined.as_ref().and_then(|joined| joined.eap.as_ref()).map(eap::Peer::unfinished);
+                self.fail(why.map_or(Failure::Handshake, Failure::Eap));
+            }
+            Phase::Handshake { .. } => self.start_again(now),
             Phase::Connected => {
                 self.scan_step(now);
                 self.watch(now);
@@ -956,9 +1026,22 @@ impl Station {
             }
             (false, false) => {}
         }
-        // (`choose` takes the strongest both have: SAE first.)
-        let chosen = network.rsn.as_ref().and_then(|rsn| Rsn::parse(rsn.get(2..)?).ok()).and_then(|rsn| rsn.choose(&[AKM_SAE, AKM_PSK_SHA256, AKM_PSK]));
-        let Some(chosen) = chosen else { return self.fail(Failure::NotSupported) };
+        // (`choose` takes the strongest both have: SAE first; for
+        // Enterprise, 802.1X-SHA256 first.)
+        let rsn = network.rsn.as_ref().and_then(|rsn| Rsn::parse(rsn.get(2..)?).ok());
+        let mut wanted = wanted;
+        let enterprise = wanted.enterprise.take();
+        let ours: &[_] = if enterprise.is_some() { &[AKM_8021X_SHA256, AKM_8021X] } else { &[AKM_SAE, AKM_PSK_SHA256, AKM_PSK] };
+        let chosen = rsn.as_ref().and_then(|rsn| rsn.choose(ours));
+        let Some(chosen) = chosen else {
+            // Asked for one kind, and the network is the other.
+            let enterprise_network = rsn.as_ref().is_some_and(|rsn| rsn.akm.iter().any(|akm| [AKM_8021X, AKM_8021X_SHA256].contains(akm)));
+            return self.fail(match (enterprise.is_some(), enterprise_network) {
+                (true, false) => Failure::NotEnterprise,
+                (false, true) => Failure::Enterprise,
+                _ => Failure::NotSupported,
+            });
+        };
         let Some(akm) = chosen.akm.first().and_then(|&suite| Akm::from_suite(suite).ok()) else {
             return self.fail(Failure::NotSupported);
         };
@@ -977,6 +1060,7 @@ impl Station {
         if akm == Akm::Sae {
             joined.password = wanted.password.clone();
         }
+        joined.enterprise = enterprise;
         self.joined = Some(joined);
         self.authenticate(1, now);
     }
@@ -1226,6 +1310,19 @@ impl Station {
                     self.failure = None;
                     return;
                 }
+                // Enterprise (k218-eap-1): 802.1X's EAP first, asked for
+                // with EAPOL-Start; the 4-way handshake once it gives the
+                // PMK.
+                if let Some(enterprise) = joined.enterprise.take() {
+                    let peer = eap::Peer::new(enterprise, nonces);
+                    let start = peer.start();
+                    joined.eap = Some(peer);
+                    joined.starts = 1;
+                    joined.start_next = now + eap::START_AGAIN;
+                    self.phase = Phase::Handshake { until: now + eap::EAP_WAIT };
+                    self.send_eapol(&start);
+                    return;
+                }
                 let theirs = joined.network.rsn.clone().unwrap_or_default();
                 let supplicant = Supplicant::new(joined.akm, joined.pmk, mac, joined.network.bssid, &joined.ours, &theirs, nonces);
                 joined.supplicant = Some(if joined.beacons { supplicant.with_beacon_protection() } else { supplicant });
@@ -1349,6 +1446,10 @@ impl Station {
         if !matches!(self.phase, Phase::Handshake { .. } | Phase::Connected) {
             return;
         }
+        // An EAP packet (k218-eap-1): the Enterprise network's 802.1X.
+        if matches!(eap::parse_eapol(body), Ok((eap::EAPOL_PACKET, _))) {
+            return self.eap(body);
+        }
         let Some(supplicant) = self.joined.as_mut().and_then(|joined| joined.supplicant.as_mut()) else { return };
         match supplicant.receive(body) {
             Ok(Step::Send(reply)) => self.send_eapol(&reply),
@@ -1399,6 +1500,54 @@ impl Station {
             // or gives up.
             Err(_) => self.counters.dropped += 1,
         }
+    }
+
+    /// An EAP packet from the network (k218-eap-1), to the peer: its
+    /// answer sent; on success the 4-way handshake made ready with the
+    /// MSK's PMK; on failure the network left, saying why.
+    fn eap(&mut self, body: &[u8]) {
+        let now = self.clock_hint;
+        let Some(peer) = self.joined.as_mut().and_then(|joined| joined.eap.as_mut()) else {
+            self.counters.dropped += 1;
+            return;
+        };
+        match peer.receive(body) {
+            Ok(eap::Step::Send(frame)) => self.send_eapol(&frame),
+            Ok(eap::Step::Success(msk)) => {
+                let (mac, nonces) = (self.mac, self.nonces);
+                let Some(joined) = self.joined.as_mut() else { return };
+                joined.eap = None;
+                let mut pmk = msk.pmk();
+                drop(msk);
+                let theirs = joined.network.rsn.clone().unwrap_or_default();
+                let supplicant = Supplicant::new(joined.akm, pmk, mac, joined.network.bssid, &joined.ours, &theirs, nonces);
+                crypto::ct::wipe(&mut pmk);
+                joined.supplicant = Some(if joined.beacons { supplicant.with_beacon_protection() } else { supplicant });
+                self.phase = Phase::Handshake { until: now + HANDSHAKE_WAIT };
+            }
+            Ok(eap::Step::Failed(why, frame)) => {
+                if let Some(frame) = frame {
+                    self.send_eapol(&frame);
+                }
+                self.leave();
+                self.fail(Failure::Eap(why));
+            }
+            Err(_) => self.counters.dropped += 1,
+        }
+    }
+
+    /// Enterprise, associated: EAPOL-Start again while the network has
+    /// said nothing (802.1X's startWhen), up to `eap::STARTS` times.
+    fn start_again(&mut self, now: u64) {
+        let Some(joined) = self.joined.as_mut() else { return };
+        let Some(peer) = joined.eap.as_ref() else { return };
+        if peer.heard() || joined.starts >= eap::STARTS || now < joined.start_next {
+            return;
+        }
+        joined.starts += 1;
+        joined.start_next = now + eap::START_AGAIN;
+        let start = peer.start();
+        self.send_eapol(&start);
     }
 
     fn send_eapol(&mut self, eapol: &[u8]) {

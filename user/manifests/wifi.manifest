@@ -1,2 +1,5 @@
 # wifi: Wi-Fi (K218) from the shell - scan, join, leave, status.
 uses wlan
+# The certificate files of `wifi enterprise` (k218-eap-1), read with
+# this user's rights - wlan never reads a path it is given. Read-only.
+uses files from files.look

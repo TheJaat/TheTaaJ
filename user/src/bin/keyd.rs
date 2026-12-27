@@ -58,7 +58,11 @@
 //!
 //! **keyring.wifi** (k218-wifi-1, K218): the same for wlan's Wi-Fi
 //! networks kept across boots (their passphrases): a sealing key named
-//! `wifi.*` (`keyring::wifi_refuses`, `keyring::wifi_key_refuses`).
+//! `wifi.*` (`keyring::wifi_refuses`, `keyring::wifi_key_refuses`); and
+//! opened, never made, an Enterprise network's client certificate's
+//! signing key named `wifi.eap.*` (k218-eap-1; Ed25519, or P-256 since
+//! version 15), which signs a TLS 1.3 client CertificateVerify's content
+//! alone (k218-eap-2) and says its public key.
 //!
 //! Kept keys are sealed under a ring's master key, which nothing keeps but
 //! keyd's memory, while unlocked. Everything but the channels is the
@@ -1109,11 +1113,15 @@ impl Keyd {
                 // keyring.volumes: a sealing key alone - a volume's slot is
                 // wrapped by one (the secret wiped by its drop). keyring.host:
                 // an Ed25519 signing key alone, whatever its name says;
-                // keyring.bluetooth and keyring.wifi: a sealing key alone.
+                // keyring.bluetooth and keyring.wifi: a sealing key alone -
+                // but keyring.wifi's `wifi.eap.*`, a client certificate's
+                // signing key (k218-eap-1): Ed25519 or, since version 15
+                // (k218-eap-2), P-256.
                 let host = scope == Scope::Host;
                 let bluetooth = scope == Scope::Bluetooth || scope == Scope::Wifi;
+                let wifi_signer = scope == Scope::Wifi && name.starts_with(keyring::WIFI_EAP_PREFIX);
                 let opened = opened.and_then(|(kind, secret, origin)| {
-                    if ((volumes || bluetooth) && kind != Kind::Seal) || (host && kind != Kind::Sign) {
+                    if wifi_signer && !keyring::wifi_signs(kind) || !wifi_signer && (((volumes || bluetooth) && kind != Kind::Seal) || (host && kind != Kind::Sign)) {
                         Err(Error::WrongKind)
                     } else {
                         Ok((kind, secret, origin))
@@ -2417,9 +2425,12 @@ impl Keyd {
         }
         // Had on keyring.bluetooth (bt-keyring-1): Seal, Unseal, and
         // Describe - its kind alone, below.
-        // Had on keyring.wifi (k218-wifi-1): the same.
+        // Had on keyring.wifi (k218-wifi-1): the same; a client
+        // certificate's signing key (k218-eap-1) Sign, Public and Describe
+        // - and since k218-eap-2 Sign of a TLS 1.3 client CertificateVerify's
+        // content alone (keyring's `is_client_certificate_verify`).
         if wifi_only {
-            if let Some(why) = keyring::wifi_key_refuses(message) {
+            if let Some(why) = keyring::wifi_key_refuses(message, kind) {
                 reply.push(REFUSED);
                 reply.extend_from_slice(why);
                 if let Some(channel) = new_channel {

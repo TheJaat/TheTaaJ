@@ -42,6 +42,15 @@
 #   ec-leaf.sec1.der      SEC 1 (openssl ec), with the curve and public key
 #   ec-leaf.sec1-nopub.der  the same without the public key
 #
+# `make-certs.sh clients` (k218-eap-1) makes client certificates, for a
+# client that answers a CertificateRequest:
+#   ec-client.der         a P-256 client under ec-intermediate (clientAuth)
+#   ec-client.pk8.der     its key, PKCS #8; ec-client-chain.pem for openssl
+#   ec-client.scalar      its private scalar, 32 bytes, as `keyring import
+#                         sign-p256` takes it (k218-eap-2)
+#   ed-client.der         an Ed25519 client under intermediate (clientAuth),
+#                         ed-client.seed its key
+#
 # Test keys, for these tests only. Run from this directory.
 set -eu
 key() {
@@ -95,6 +104,17 @@ if [ "${1:-all}" = keys ]; then
     done
     openssl ec -in ec-leaf.key.pem -outform DER -out ec-leaf.sec1.der
     openssl ec -in ec-leaf.key.pem -no_public -outform DER -out ec-leaf.sec1-nopub.der
+    rm -f ext.cnf
+    exit 0
+fi
+if [ "${1:-all}" = clients ]; then
+    ec() { openssl genpkey -algorithm ec -pkeyopt ec_paramgen_curve:"$2" -out "$1.key.pem"; }
+    ec ec-client P-256; cert ec-client "ann@taaj.test" ec-intermediate clientonly $FROM $TO sha256
+    openssl pkcs8 -topk8 -nocrypt -in ec-client.key.pem -outform DER -out ec-client.pk8.der
+    # SEC 1's ECPrivateKey: 30 77 02 01 01 04 20, then the scalar.
+    openssl ec -in ec-client.key.pem -outform DER | head -c 39 | tail -c 32 > ec-client.scalar
+    cat ec-client.pem ec-intermediate.pem > ec-client-chain.pem
+    key ed-client; cert ed-client "ann@taaj.test" intermediate clientonly $FROM $TO
     rm -f ext.cnf
     exit 0
 fi

@@ -26,9 +26,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "tls"
+version = "0.1.0"
+dependencies = [
+ "crypto",
+]
+
+[[package]]
 name = "wifi"
 version = "0.1.0"
 dependencies = [
  "crypto",
  "net",
+ "tls",
 ]

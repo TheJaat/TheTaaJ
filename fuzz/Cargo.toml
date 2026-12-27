@@ -59,6 +59,9 @@ swapkeep = { path = "../swapkeep" }
 # A TPM's CRB interface (tpm-crb-1): what a lying TPM puts in its
 # registers and buffers.
 tpm2 = { path = "../tpm2" }
+# Enterprise Wi-Fi's EAP peer and the simulated access point's EAP server
+# (k218-eap-1).
+wifi = { path = "../wifi", features = ["sim"] }
 
 [profile.release]
 # The checks host tests have: an overflow found here is one the kernel

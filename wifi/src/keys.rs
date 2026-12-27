@@ -5,7 +5,7 @@
 //! The pairwise transient key (PTK) for CCMP is 48 bytes: the KCK (the
 //! MIC's key), the KEK (wraps the group key) and the TK (CCMP's key).
 
-use crate::element::{Suite, AKM_PSK, AKM_PSK_SHA256, AKM_SAE};
+use crate::element::{Suite, AKM_8021X, AKM_8021X_SHA256, AKM_PSK, AKM_PSK_SHA256, AKM_SAE};
 use crate::{Error, Mac};
 use crypto::aes::Aes;
 use crypto::hmac::Hmac;
@@ -89,6 +89,12 @@ pub enum Akm {
     /// WPA3-Personal (00-0F-AC:8): as PSK-SHA256 but descriptor 0; its
     /// PMK comes from SAE, not a passphrase.
     Sae,
+    /// WPA2-Enterprise (00-0F-AC:1, k218-eap-1): as PSK, its PMK the
+    /// MSK's first 32 bytes, from 802.1X's EAP.
+    Ieee8021x,
+    /// 802.1X with SHA-256 (00-0F-AC:5): as PSK-SHA256, the PMK as
+    /// 802.1X's - WPA3-Enterprise's (with management frame protection).
+    Ieee8021xSha256,
 }
 
 impl Akm {
@@ -97,6 +103,8 @@ impl Akm {
             AKM_PSK => Ok(Akm::Psk),
             AKM_PSK_SHA256 => Ok(Akm::PskSha256),
             AKM_SAE => Ok(Akm::Sae),
+            AKM_8021X => Ok(Akm::Ieee8021x),
+            AKM_8021X_SHA256 => Ok(Akm::Ieee8021xSha256),
             _ => Err(Error::Unsupported),
         }
     }
@@ -104,8 +112,8 @@ impl Akm {
     /// The Key Descriptor Version its EAPOL-Key frames carry.
     pub fn descriptor_version(self) -> u16 {
         match self {
-            Akm::Psk => 2,
-            Akm::PskSha256 => 3,
+            Akm::Psk | Akm::Ieee8021x => 2,
+            Akm::PskSha256 | Akm::Ieee8021xSha256 => 3,
             Akm::Sae => 0,
         }
     }
@@ -122,8 +130,8 @@ impl Akm {
         context[44..].copy_from_slice(high);
         let mut out = [0u8; 48];
         match self {
-            Akm::Psk => prf_sha1(pmk, b"Pairwise key expansion", &context, &mut out),
-            Akm::PskSha256 | Akm::Sae => kdf_sha256(pmk, b"Pairwise key expansion", &context, &mut out),
+            Akm::Psk | Akm::Ieee8021x => prf_sha1(pmk, b"Pairwise key expansion", &context, &mut out),
+            Akm::PskSha256 | Akm::Sae | Akm::Ieee8021xSha256 => kdf_sha256(pmk, b"Pairwise key expansion", &context, &mut out),
         }
         let mut ptk = Ptk { kck: [0; 16], kek: [0; 16], tk: [0; 16] };
         ptk.kck.copy_from_slice(&out[..16]);
@@ -136,14 +144,14 @@ impl Akm {
     /// The MIC of an EAPOL-Key frame (its MIC field zeros).
     pub fn mic(self, kck: &[u8; 16], frame: &[u8]) -> [u8; 16] {
         match self {
-            Akm::Psk => {
+            Akm::Psk | Akm::Ieee8021x => {
                 let mut mac = Hmac::<Sha1>::new(kck);
                 mac.update(frame);
                 let mut out = [0u8; 16];
                 mac.finish_into(&mut out);
                 out
             }
-            Akm::PskSha256 | Akm::Sae => {
+            Akm::PskSha256 | Akm::Sae | Akm::Ieee8021xSha256 => {
                 let aes = Aes::new(kck).expect("a 16-byte key");
                 crypto::cmac::cmac(&aes, frame)
             }
@@ -208,7 +216,16 @@ mod tests {
             assert_eq!(other.tk, ptk.tk);
         }
         assert_eq!(Akm::from_suite(AKM_PSK_SHA256), Ok(Akm::PskSha256));
-        assert_eq!(Akm::from_suite([0, 0x0f, 0xac, 1]), Err(Error::Unsupported));
+        // 802.1X's (k218-eap-1): PSK's and PSK-SHA256's derivations.
+        assert_eq!(Akm::from_suite([0, 0x0f, 0xac, 1]), Ok(Akm::Ieee8021x));
+        assert_eq!(Akm::from_suite([0, 0x0f, 0xac, 5]), Ok(Akm::Ieee8021xSha256));
+        assert_eq!(Akm::from_suite([0, 0x0f, 0xac, 3]), Err(Error::Unsupported), "FT over 802.1X");
+        let (pmk, aa, spa) = ([3u8; 32], [1u8; 6], [2u8; 6]);
+        assert_eq!(Akm::Ieee8021x.ptk(&pmk, &aa, &spa, &[4; 32], &[5; 32]).tk, Akm::Psk.ptk(&pmk, &aa, &spa, &[4; 32], &[5; 32]).tk);
+        assert_eq!(Akm::Ieee8021xSha256.ptk(&pmk, &aa, &spa, &[4; 32], &[5; 32]).tk, Akm::PskSha256.ptk(&pmk, &aa, &spa, &[4; 32], &[5; 32]).tk);
+        assert_eq!((Akm::Ieee8021x.descriptor_version(), Akm::Ieee8021xSha256.descriptor_version()), (2, 3));
+        assert_eq!(Akm::Ieee8021x.mic(&[1; 16], b"frame"), Akm::Psk.mic(&[1; 16], b"frame"));
+        assert_eq!(Akm::Ieee8021xSha256.mic(&[1; 16], b"frame"), Akm::PskSha256.mic(&[1; 16], b"frame"));
         let kck = [1u8; 16];
         for akm in [Akm::Psk, Akm::PskSha256] {
             let mic = akm.mic(&kck, b"frame");
