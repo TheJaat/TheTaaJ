@@ -105,13 +105,20 @@ pub fn make_image(image: &mut [u8], interp_at: usize) {
     image[interp_at..interp_at + 4].copy_from_slice(&PT_NULL.to_le_bytes());
 }
 
-/// One log line a second for refusals an asker can send as fast as it
-/// likes (clean-pager-1: a Prepare whose program file it pages itself,
-/// or did not seal): the first said, then at most one a second, with how
-/// many like it were not said since - every one still answered, and
-/// counted. Without it, a loop of such asks fills the log.
+/// Log lines for refusals an asker can send as fast as it likes, at
+/// most `burst` a second (clean-pager-1: a Prepare whose program file
+/// it pages itself, or did not seal, one a second; loader-safe-1: any
+/// other refusal, a few a second): the first `burst` of a second said,
+/// the rest counted, and the next one said with how many like it were
+/// not said since - every one still answered, and counted. Without it,
+/// a loop of such asks fills the log.
 pub struct Quiet {
-    said_at: Option<u64>,
+    /// When the second being counted began.
+    since: Option<u64>,
+    /// Said in it.
+    said: u32,
+    /// At most this many a second; at least one.
+    burst: u32,
     unsaid: u64,
 }
 
@@ -119,24 +126,55 @@ pub struct Quiet {
 pub const QUIET_NS: u64 = 1_000_000_000;
 
 impl Quiet {
+    /// One line a second.
     pub const fn new() -> Quiet {
-        Quiet { said_at: None, unsaid: 0 }
+        Quiet::with_burst(1)
+    }
+
+    /// At most `burst` lines a second - one if 0 is asked for: a
+    /// second's first is always said.
+    pub const fn with_burst(burst: u32) -> Quiet {
+        Quiet { since: None, said: 0, burst, unsaid: 0 }
     }
 
     /// A refusal at `now` (nanoseconds): Some(n) - say it, with the n
     /// before it not said; None - counted, not said.
     pub fn say(&mut self, now: u64) -> Option<u64> {
-        match self.said_at {
+        match self.since {
             Some(at) if now.saturating_sub(at) < QUIET_NS => {
+                if self.said < self.burst {
+                    self.said += 1;
+                    return Some(core::mem::take(&mut self.unsaid));
+                }
                 self.unsaid += 1;
                 None
             }
             _ => {
-                self.said_at = Some(now);
+                self.since = Some(now);
+                self.said = 1;
                 Some(core::mem::take(&mut self.unsaid))
             }
         }
     }
+}
+
+/// How long one copy of MEMORY_COPY_MAX bytes of what an asker hands
+/// over may wait on the disk its pages come from (loader-safe-1): a
+/// disk that brings less than 128 KiB in 3 s has stopped, for this.
+pub const COPY_STALL_NS: u64 = 3_000_000_000;
+/// How long a whole copy may take, from when the request was taken:
+/// less than libc waits for imaged's answer (`decide::PATIENCE_TICKS`,
+/// 10 ms ticks), so a disk that crawls is answered with why, before the
+/// asker stops waiting - and imaged's one thread is had back by then.
+pub const COPY_WITHIN_NS: u64 = 8_000_000_000;
+const _: () = assert!(COPY_WITHIN_NS < decide::PATIENCE_TICKS * 10_000_000 && COPY_STALL_NS < COPY_WITHIN_NS);
+
+/// The deadline for the next piece of a copy begun at `started`, asked
+/// at `now` (nanoseconds of the monotonic clock): COPY_STALL_NS from
+/// now, but never past COPY_WITHIN_NS from the start. Never 0 (MEMORY_
+/// READ's "no deadline"): both sums are at least COPY_STALL_NS.
+pub fn copy_deadline(started: u64, now: u64) -> u64 {
+    now.saturating_add(COPY_STALL_NS).min(started.saturating_add(COPY_WITHIN_NS))
 }
 
 #[cfg(test)]
@@ -159,6 +197,39 @@ mod tests {
         assert_eq!(quiet.say(20 * QUIET_NS), Some(0), "none between: none said");
         // A clock read out of order never panics, and stays quiet.
         assert_eq!(quiet.say(0), None);
+    }
+
+    /// loader-safe-1: `burst` said a second, then counted; the count
+    /// said with the next second's first.
+    #[test]
+    fn refusals_said_a_few_a_second() {
+        let mut quiet = Quiet::with_burst(3);
+        assert_eq!(quiet.say(10), Some(0));
+        assert_eq!(quiet.say(11), Some(0));
+        assert_eq!(quiet.say(12), Some(0), "the third of the second is said too");
+        assert_eq!(quiet.say(13), None, "the fourth is counted");
+        assert_eq!(quiet.say(10 + QUIET_NS - 1), None);
+        assert_eq!(quiet.say(10 + QUIET_NS), Some(2), "the next second's first, with the two not said");
+        assert_eq!(quiet.say(10 + QUIET_NS + 5), Some(0));
+        assert_eq!(quiet.say(10 + QUIET_NS + 6), Some(0));
+        assert_eq!(quiet.say(10 + QUIET_NS + 7), None);
+        // 0 asked for is one a second, never none.
+        let mut one = Quiet::with_burst(0);
+        assert_eq!(one.say(1), Some(0));
+        assert_eq!(one.say(2), None);
+    }
+
+    /// loader-safe-1: each piece of a copy may wait COPY_STALL_NS, the
+    /// whole copy no more than COPY_WITHIN_NS; never 0 (no deadline).
+    #[test]
+    fn copies_end_in_time() {
+        assert_eq!(copy_deadline(100, 100), 100 + COPY_STALL_NS);
+        assert_eq!(copy_deadline(100, 100 + COPY_WITHIN_NS - COPY_STALL_NS), 100 + COPY_WITHIN_NS, "the stall's end and the copy's at once");
+        assert_eq!(copy_deadline(100, 100 + COPY_WITHIN_NS - 1), 100 + COPY_WITHIN_NS, "late in the copy: its own end");
+        assert_eq!(copy_deadline(100, 100 + 2 * COPY_WITHIN_NS), 100 + COPY_WITHIN_NS, "past it: already gone, TimedOut at the first wait");
+        assert_eq!(copy_deadline(u64::MAX - 5, u64::MAX - 1), u64::MAX, "no overflow");
+        assert_eq!(copy_deadline(0, 0), COPY_STALL_NS);
+        assert!(copy_deadline(0, 0) > 0);
     }
 
     /// An ELF header of type `kind` with these program headers (type,

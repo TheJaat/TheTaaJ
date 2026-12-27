@@ -6348,6 +6348,21 @@ mntusb64-test: iso64 user64 cprogs64 tfstool-rs
 	@sh tools/mnt-usb-test.sh $(ISO64_IMG) $(MNTUSB64_LOG).disk $(MNTUSB64_LOG) $(KERNEL64_DIR)/scripts
 	@echo "mntusb64-test passed"
 
+# imaged and disks that go bad (loader-safe-1, tools/loader-safe-test.sh):
+# a program on the system disk with a block that no longer matches its
+# checksum - refused, and imaged lives on; the disk made to stop
+# answering (QEMU's block_set_io_throttle) while imaged copies a paged
+# program - refused within imaged's deadline, and imaged free at once
+# after; a TaajFS USB stick's bad program refused, and a start from the
+# stick stalled ends in bounded time. The PC only, as usb64-test.
+LOADERSAFE64_LOG = $(BUILD_DIR)/loadersafe64.log
+.PHONY: loadersafe64-test
+loadersafe64-test: TEST_LIBC_PACKAGE = yes
+loadersafe64-test: iso64 user64 cprogs64 libc-package64 tfstool-rs
+	$(call make-test-disk,$(LOADERSAFE64_LOG).disk,$(PAGED_TEST_DISK_BLOCKS))
+	@sh tools/loader-safe-test.sh $(ISO64_IMG) $(LOADERSAFE64_LOG).disk $(LOADERSAFE64_LOG) $(KERNEL64_DIR)/scripts $(TFSTOOL_RS) $(C_BIN) $(USER_BIN)/imagedask
+	@echo "loadersafe64-test passed"
+
 # The same on AArch64 (K168).
 MNT_A64_LOG = $(BUILD_DIR)/aarch64/mnt.log
 aarch64-mnt-test: kernel-aarch64 user-aarch64 cprogs-aarch64 tfstool-rs exfatmake

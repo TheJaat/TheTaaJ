@@ -2948,6 +2948,16 @@ pub fn memory_read(memory: Handle, offset: u64, buffer: &mut [u8]) -> Result<(),
     abi::decode(syscall5(call::MEMORY_READ, memory, offset, buffer.as_mut_ptr() as u64, buffer.len() as u64, 0)).map(|_| ())
 }
 
+/// `memory_read` with a deadline (loader-safe-1): `deadline`, in
+/// nanoseconds of `monotonic_ns`, ends every wait for a page a pager
+/// gives. A file service's clean paged object (or an alias of one) is
+/// read too. TimedOut if a page has not come by then, BadAddress if its
+/// pager cannot give it (a bad block) - never a fault, as a touch of a
+/// mapping of it would be. WrongType for any other paged object.
+pub fn memory_read_until(memory: Handle, offset: u64, buffer: &mut [u8], deadline: u64) -> Result<(), Error> {
+    abi::decode(syscall5(call::MEMORY_READ, memory, offset, buffer.as_mut_ptr() as u64, buffer.len() as u64, deadline.max(1))).map(|_| ())
+}
+
 /// `bytes` copied into the memory object at `offset` (memrw-1,
 /// MEMORY_WRITE): needs WRITE, and the object not sealed; as
 /// `memory_read` otherwise.
