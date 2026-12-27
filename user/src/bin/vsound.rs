@@ -50,8 +50,8 @@ const TX_SLOTS: usize = vsound::PERIODS;
 const RX_AT: usize = TX_AT + TX_SLOTS * SLOT;
 const RX_SLOTS: usize = vsound::PERIODS_IN;
 pub const DMA_NEEDED: usize = RX_AT + RX_SLOTS * SLOT;
-// The devices table's row says 41 pages: kept in step.
-const _: () = assert!(DMA_NEEDED as u64 == 41 * abi::PAGE_SIZE_MIN);
+// The devices table's row says 57 pages: kept in step.
+const _: () = assert!(DMA_NEEDED as u64 == 57 * abi::PAGE_SIZE_MIN);
 /// The most descriptors a queue in QUEUE_AREA has.
 const DESCRIPTORS_MAX: usize = 256;
 /// How long a control request may take, in ticks: QEMU answers at once.

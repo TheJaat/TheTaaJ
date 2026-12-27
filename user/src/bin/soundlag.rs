@@ -6,6 +6,16 @@
 //!                     meanwhile, LATENCY asked twice a second as it
 //!                     plays, then once more after it
 //!
+//!     soundlag busy [MS [THREADS]]
+//!                     as `soundlag MS` (3000), with THREADS threads (1
+//!                     to 16; 4) spinning at the default priority all
+//!                     the while - a loaded machine (small-audio-1): the
+//!                     audio service and the card's driver run at a
+//!                     real-time priority (init's AUDIO_PRIORITY, -8),
+//!                     so the spinning should cost the sound nothing;
+//!                     the last line says the spins, to show the load
+//!                     was there, and the sound's underruns
+//!
 //!     soundlag click [N [PACE]]
 //!                     N clicks (1 to 100; 10), about a third of a
 //!                     second apart, in a stream of silence paced to
@@ -43,6 +53,8 @@
 
 extern crate alloc;
 
+use alloc::sync::Arc;
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use taaj::audio::{Audio, Latency, SAMPLES_MAX};
 use taaj::{eprintln, println};
 
@@ -214,8 +226,101 @@ fn position(card: &Audio, ms: u32) -> Result<(), taaj::audio::AudioError> {
     Ok(())
 }
 
+/// `ms` of the quiet tone, LATENCY said twice a second as it plays:
+/// the last sound's LATENCY after its drain.
+fn tone(card: &Audio, ms: u32) -> Result<Latency, taaj::audio::AudioError> {
+    card.start(RATE, 2)?;
+    let frames = u64::from(RATE) * u64::from(ms) / 1000;
+    // A square wave of 250 Hz: a sound, quiet.
+    let half = u64::from(RATE / 500);
+    let mut piece = [0u8; SAMPLES_MAX];
+    let mut frame = 0u64;
+    let mut next = EVERY;
+    while frame < frames {
+        let count = (SAMPLES_MAX / 4).min((frames - frame) as usize);
+        for k in 0..count {
+            let value = if ((frame + k as u64) / half) % 2 == 0 { LEVEL } else { -LEVEL };
+            let [a, b] = value.to_le_bytes();
+            piece[4 * k..4 * k + 4].copy_from_slice(&[a, b, a, b]);
+        }
+        card.samples(&piece[..4 * count])?;
+        frame += count as u64;
+        if frame >= next {
+            next += EVERY;
+            say(&card.latency()?);
+        }
+    }
+    card.drain()?;
+    card.latency()
+}
+
+/// The most spinning threads `soundlag busy` makes.
+const BUSY_MAX: u32 = 16;
+
+/// `soundlag busy`: the tone with `threads` threads spinning meanwhile
+/// (small-audio-1, K239's loaded machine). The threads are this
+/// program's, at its priority (the default: a program the shell
+/// started); each counts its rounds of spinning until told to stop.
+fn busy(card: &Audio, ms: u32, threads: u32) -> Result<(), taaj::audio::AudioError> {
+    let stop = Arc::new(AtomicBool::new(false));
+    let rounds = Arc::new(AtomicU64::new(0));
+    let mut spinning = alloc::vec::Vec::new();
+    for _ in 0..threads {
+        let (stop, rounds) = (stop.clone(), rounds.clone());
+        let work = move || {
+            while !stop.load(Ordering::Relaxed) {
+                for _ in 0..10_000 {
+                    core::hint::spin_loop();
+                }
+                rounds.fetch_add(1, Ordering::Relaxed);
+            }
+        };
+        match taaj::thread::spawn(work) {
+            Ok(thread) => spinning.push(thread),
+            Err(why) => eprintln!("soundlag: a spinning thread could not be made: {why:?}"),
+        }
+    }
+    let started = spinning.len();
+    let played = tone(card, ms);
+    stop.store(true, Ordering::Relaxed);
+    for thread in spinning {
+        thread.join();
+    }
+    let last = played?;
+    say(&last);
+    println!(
+        "soundlag: busy: {started} thread(s) spun {} round(s) at the default priority over {ms} ms; the sound's lead at most {}, {} underrun(s)",
+        rounds.load(Ordering::Relaxed),
+        Ms(last.lead_most),
+        last.underruns
+    );
+    Ok(())
+}
+
 fn main() -> i64 {
     let arguments = taaj::arguments();
+    if arguments.first().map(|a| a.as_str()) == Some("busy") {
+        let ms = arguments.get(1).map_or(Some(3000), |a| a.parse::<u32>().ok().filter(|n| (1..=60_000).contains(n)));
+        let threads = arguments.get(2).map_or(Some(4), |a| a.parse::<u32>().ok().filter(|n| (1..=BUSY_MAX).contains(n)));
+        let (Some(ms), Some(threads), None) = (ms, threads, arguments.get(3)) else {
+            eprintln!("usage: soundlag busy [MS [THREADS]] (MS 1 to 60000, THREADS 1 to {BUSY_MAX})");
+            return 2;
+        };
+        let card = match Audio::find() {
+            Ok(card) => card,
+            Err(why) => {
+                eprintln!("soundlag: {}", why.describe());
+                return 1;
+            }
+        };
+        return match busy(&card, ms, threads) {
+            Ok(()) => 0,
+            Err(why) => {
+                eprintln!("soundlag: {}", why.describe());
+                1
+            }
+        };
+    }
     if arguments.first().map(|a| a.as_str()) == Some("position") {
         let ms = arguments.get(1).map_or(Some(3000), |a| a.parse::<u32>().ok().filter(|n| (100..=60_000).contains(n)));
         let (Some(ms), None) = (ms, arguments.get(2)) else {
@@ -286,32 +391,7 @@ fn main() -> i64 {
             }
         };
     };
-    let played = (|| {
-        card.start(RATE, 2)?;
-        let frames = u64::from(RATE) * u64::from(ms) / 1000;
-        // A square wave of 250 Hz: a sound, quiet.
-        let half = u64::from(RATE / 500);
-        let mut piece = [0u8; SAMPLES_MAX];
-        let mut frame = 0u64;
-        let mut next = EVERY;
-        while frame < frames {
-            let count = (SAMPLES_MAX / 4).min((frames - frame) as usize);
-            for k in 0..count {
-                let value = if ((frame + k as u64) / half) % 2 == 0 { LEVEL } else { -LEVEL };
-                let [a, b] = value.to_le_bytes();
-                piece[4 * k..4 * k + 4].copy_from_slice(&[a, b, a, b]);
-            }
-            card.samples(&piece[..4 * count])?;
-            frame += count as u64;
-            if frame >= next {
-                next += EVERY;
-                say(&card.latency()?);
-            }
-        }
-        card.drain()?;
-        card.latency()
-    })();
-    match played {
+    match tone(&card, ms) {
         Ok(last) => {
             say(&last);
             0

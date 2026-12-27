@@ -19,9 +19,10 @@
 //! each interval, by its own clock, and answers when a batch's last has
 //! gone. That answer is this program's clock, as the HD Audio card's
 //! interrupt is `audio`'s: SAMPLES is answered once what is ahead of the
-//! speaker - queued here and in flight - is within the lead (20 ms, 10
-//! more after each underrun, at most 100: `hda::LEAD_MS`'s rule), which
-//! paces the mixer (K239).
+//! speaker - queued here and in flight - is within the lead, which paces
+//! the mixer (K239): 10 ms, 10 more after each underrun, at most 100, a
+//! step shorter again after 5 s with none (`usb::audio::Lead`, the HD
+//! Audio driver's rule; small-audio-1 - it was 20 ms, growing only).
 //!
 //! Isochronous packets are never retried: one the controller could not
 //! send in its interval is lost, and said so (a missed interval). When
@@ -68,15 +69,20 @@ use abi::audio;
 use alloc::collections::VecDeque;
 use hda::mix::{self, Format, Frame, Resampler};
 use taaj::{println, Error, Handle};
-use usb::audio::{packets_for, record_place, Kept, Pace, BATCH_PACKETS_MAX, BATCH_SPAN, BUFFER, PLAY, QUEUED_MAX};
+use usb::audio::{packets_for, record_place, Kept, Lead, Pace, BATCH_PACKETS_MAX, BATCH_SPAN, BUFFER, PLAY, QUEUED_MAX};
 use usb::class::{Message, Place, Sound, What, MESSAGE_MAX};
 
 taaj::program!(main);
 
-/// What is kept ahead of the speaker, in ms: as `hda::Player`'s lead.
-const LEAD_MS: u64 = 20;
-const LEAD_STEP_MS: u64 = 10;
-const LEAD_MOST_MS: u64 = 100;
+/// What is kept ahead of the speaker (`usb::audio::Lead`): the HD Audio
+/// driver's rule, kept the same (small-audio-1).
+const _: () = assert!(
+    usb::audio::LEAD_MS == hda::LEAD_MS
+        && usb::audio::LEAD_STEP_MS == hda::LEAD_STEP_MS
+        && usb::audio::LEAD_MOST_MS == hda::LEAD_MOST_MS
+        && usb::audio::RELAX_MS == hda::RELAX_MS
+        && usb::audio::START_GRACE_MS == hda::START_GRACE_MS
+);
 /// A batch: this long, or fewer packets if they are long (a page holds
 /// a batch) or more than a batch may have.
 const BATCH_MS: u64 = 5;
@@ -179,6 +185,10 @@ struct Stream {
     /// at the speaker's rate): least, most, sum, count - K239's measure.
     ahead: (u64, u64, u64, u64),
     underruns: u32,
+    /// The lead (small-audio-1), and the speaker's frames the bus has
+    /// answered since START - what it counts its steady time in.
+    lead: Lead,
+    played: u64,
     /// Batches the bus answered with an error (a packet not sent in
     /// its interval), and the last completion code said.
     missed: u32,
@@ -241,9 +251,7 @@ fn answer(to: Handle, reply: &[u8]) {
 
 impl Driver {
     fn lead_frames(&self) -> usize {
-        let (Some(speaker), Some(stream)) = (&self.speaker, &self.stream) else { return 0 };
-        let ms = (LEAD_MS + LEAD_STEP_MS * u64::from(stream.underruns)).min(LEAD_MOST_MS);
-        (u64::from(speaker.sound.rate) * ms / 1000) as usize
+        self.stream.as_ref().map_or(0, |stream| stream.lead.frames())
     }
 
     /// LATENCY's answer for the stream now (k239-lead-1), in
@@ -252,14 +260,12 @@ impl Driver {
         let (Some(speaker), Some(stream)) = (&self.speaker, &self.stream) else { return self.last };
         let rate = u64::from(speaker.sound.rate.max(1));
         let us = |frames: u64| u32::try_from(frames * 1_000_000 / rate).unwrap_or(u32::MAX);
-        let ms_of = |underruns: u32| (LEAD_MS + LEAD_STEP_MS * u64::from(underruns)).min(LEAD_MOST_MS) as u32 * 1000;
         let a = stream.ahead;
         let (least, most, average) = if a.3 > 0 { (us(a.0), us(a.1), us(a.2 / a.3)) } else { (0, 0, 0) };
         audio::Latency {
             playing: true,
-            // The lead only grows here (one step an underrun).
-            lead: ms_of(stream.underruns),
-            lead_most: ms_of(stream.underruns),
+            lead: stream.lead.ms() * 1000,
+            lead_most: stream.lead.most() * 1000,
             underruns: stream.underruns,
             ahead_least: least,
             ahead_most: most,
@@ -401,14 +407,20 @@ impl Driver {
         self.echo_sent += answered - stale;
         self.heard_at = taaj::ticks();
         if let Some(stream) = self.stream.as_mut() {
+            stream.played += answered - stale;
+            stream.lead.played(stream.played);
             if let Some(code) = failed {
                 stream.missed += 1;
                 stream.missed_code = code;
             }
             let draining = stream.draining.is_some();
             if self.in_flight.is_empty() && stream.flowing && !draining && stream.queue.len() < self.speaker.map_or(1, |s| s.batch().1) {
-                // Nothing left to send: the speaker hears silence.
-                stream.underruns += 1;
+                // Nothing left to send: the speaker hears silence -
+                // unless in the start grace (the device's own buffer
+                // took the first batches at once: `Lead::underrun`).
+                if stream.lead.underrun(stream.played) {
+                    stream.underruns += 1;
+                }
                 stream.flowing = false;
             }
         }
@@ -438,11 +450,11 @@ impl Driver {
         if stream.draining.is_some() && ahead == 0 {
             let rate = u64::from(self.speaker.map_or(1, |s| s.sound.rate).max(1));
             let ms = |frames: u64| frames * 1000 / rate;
-            let lead_ms = (LEAD_MS + LEAD_STEP_MS * u64::from(stream.underruns)).min(LEAD_MOST_MS);
+            let (lead_ms, lead_most) = (stream.lead.ms(), stream.lead.most());
             let a = stream.ahead;
             let delay = if a.3 > 0 {
                 let code = if stream.missed > 0 { alloc::format!(" (completion code {})", stream.missed_code) } else { alloc::string::String::new() };
-                alloc::format!("; ahead of the speaker {} to {} ms, {} on average; lead {lead_ms} ms, {} underrun(s), {} missed{code}", ms(a.0), ms(a.1), ms(a.2 / a.3), stream.underruns, stream.missed)
+                alloc::format!("; ahead of the speaker {} to {} ms, {} on average; lead {lead_ms} ms, {} underrun(s), {} missed{code}, lead at most {lead_most} ms", ms(a.0), ms(a.1), ms(a.2 / a.3), stream.underruns, stream.missed)
             } else {
                 alloc::string::String::new()
             };
@@ -543,6 +555,8 @@ impl Driver {
                     given: 0,
                     ahead: (u64::MAX, 0, 0, 0),
                     underruns: 0,
+                    lead: Lead::new(speaker.sound.rate),
+                    played: 0,
                     missed: 0,
                     missed_code: 0,
                     flowing: false,

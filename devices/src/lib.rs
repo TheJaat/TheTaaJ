@@ -279,10 +279,11 @@ pub const USB_DMA_PAGES: u64 = usb::xhci::layout::STORAGE_CBW.div_ceil(usb::xhci
 pub const AUDIO_DMA_PAGES: u64 = 2 * (1 + 16);
 
 /// vsound's, virtio-snd (K127): four queues of two pages, a page for
-/// control messages and events, four transmit and four receive slots of
-/// 16 KiB - user/src/bin/vsound.rs's `DMA_NEEDED`, which asserts it is 41
+/// control messages and events, eight transmit (small-audio-1: 40 ms of
+/// 5 ms periods in hand; four until then) and four receive slots of
+/// 16 KiB - user/src/bin/vsound.rs's `DMA_NEEDED`, which asserts it is 57
 /// pages (a binary: this crate cannot name it).
-pub const VSOUND_DMA_PAGES: u64 = 41;
+pub const VSOUND_DMA_PAGES: u64 = 57;
 
 /// The drivers' manifest (K76, k76-devmgr-1): devices/drivers.table,
 /// read when this crate is built. Its comments say what each row is.
@@ -726,7 +727,7 @@ mod tests {
         assert_eq!(USB_STICK_BUFFER_PAGES, 33);
         assert_eq!(USB_SOUND_BUFFER_PAGES, 24, "16 to play from, 8 to record into (usb-mic-1)");
         assert_eq!(dma_pages("audio"), Some(34));
-        assert_eq!(dma_pages("vsound"), Some(41));
+        assert_eq!(dma_pages("vsound"), Some(57));
         // 16 pages of queues, 128 of receive and 128 of transmit buffers.
         assert_eq!(dma_pages("nic"), Some(272));
         assert_eq!(dma_pages("shell"), None);

@@ -170,6 +170,7 @@ struct sound {
     double skip_until;
     int decoder_done; /* the decoder gave its last frame */
     int formats_dropped;
+    int took_any;     /* a decoded frame was taken (K238: its format is then the sound's) */
 };
 
 struct player {
@@ -427,11 +428,46 @@ static void sound_unpend(struct sound *s)
     pthread_mutex_unlock(&s->lock);
 }
 
+static int sound_begin(struct player *p);
+static void sound_end_thread(struct sound *s);
+
+/* The sound's real format, from its first decoded frame (K238,
+ * small-audio-1; `vplay_sound_adopts` says when): the rate, channels and
+ * sizes made its; while playing, the thread ended and the card, the
+ * ring and the thread started again in it - nothing was taken yet, so
+ * nothing is lost. -1 if it cannot play so: the frame is left out. */
+static int sound_reformat(struct player *p, int rate, int channels)
+{
+    struct sound *s = &p->sound;
+    int out = vplay_out_channels(channels);
+    if (out < 1)
+        return -1;
+    printf("[vplay] %s: sound: %d Hz, %d channel(s) as decoded (the film said %d Hz, %d)%s\n", name, rate, channels,
+           s->rate, s->in_channels, out != channels ? " (the first two played)" : "");
+    s->rate = rate;
+    s->in_channels = channels;
+    s->channels = out;
+    s->frame_bytes = 2 * (size_t)s->channels;
+    s->piece_bytes = (size_t)s->rate * PIECE_MS / 1000 * s->frame_bytes;
+    if (s->piece_bytes < s->frame_bytes)
+        s->piece_bytes = s->frame_bytes;
+    if (!s->threaded)
+        return 0; /* -c, or no card: only the sizes */
+    sound_end_thread(s);
+    if (!sound_begin(p)) {
+        p->has_sound = 0;
+        return -1;
+    }
+    return 0;
+}
+
 /* A decoded frame of sound made 16-bit: into the ring, or pending (-c:
  * hashed). Samples before an exact seek's target are left out. */
 static void sound_take(struct player *p, const AVFrame *frame)
 {
     struct sound *s = &p->sound;
+    if (!p->check && !p->has_sound)
+        return; /* the sound given up (a reformat that failed): no ring, no lock */
     enum vplay_sample kind;
     int planar = av_sample_fmt_is_planar(frame->format);
     switch (av_get_packed_sample_fmt(frame->format)) {
@@ -442,10 +478,18 @@ static void sound_take(struct player *p, const AVFrame *frame)
     case AV_SAMPLE_FMT_DBL: kind = VPLAY_DBL; break;
     default: s->formats_dropped++; return;
     }
-    if (frame->sample_rate != s->rate || frame->ch_layout.nb_channels != s->in_channels || frame->nb_samples <= 0) {
+    /* An empty frame first: it neither reformats nor counts as taken. */
+    if (frame->nb_samples <= 0) {
+        s->formats_dropped++;
+        return;
+    }
+    if ((frame->sample_rate != s->rate || frame->ch_layout.nb_channels != s->in_channels)
+        && (!vplay_sound_adopts(s->took_any, frame->sample_rate, frame->ch_layout.nb_channels)
+            || sound_reformat(p, frame->sample_rate, frame->ch_layout.nb_channels) < 0)) {
         s->formats_dropped++; /* the sound changed its format mid-film */
         return;
     }
+    s->took_any = 1;
     size_t frames = (size_t)frame->nb_samples;
     size_t bytes = frames * s->frame_bytes;
     if (bytes > s->convert_size) {
@@ -553,6 +597,26 @@ static int sound_open(struct player *p)
     return 1;
 }
 
+/* The thread ended, its ring and history let go (K238's sound_reformat:
+ * nothing was taken, so the ring is empty and the thread waits). */
+static void sound_end_thread(struct sound *s)
+{
+    pthread_mutex_lock(&s->lock);
+    s->quit = 1;
+    pthread_cond_broadcast(&s->changed);
+    pthread_mutex_unlock(&s->lock);
+    pthread_join(s->thread, NULL);
+    pthread_mutex_destroy(&s->lock);
+    pthread_cond_destroy(&s->changed);
+    s->threaded = 0;
+    s->quit = 0;
+    free(s->ring);
+    free(s->history);
+    s->ring = s->history = NULL;
+    s->ring_head = s->ring_fill = 0;
+    s->history_end = s->history_fill = 0;
+}
+
 /* The card, the ring and the thread: 1 if the film plays with sound. */
 static int sound_start(struct player *p)
 {
@@ -562,25 +626,49 @@ static int sound_start(struct player *p)
         printf("[vplay] %s: no sound card (%s): the film plays without sound\n", name, strerror(errno));
         return 0;
     }
+    return sound_begin(p);
+}
+
+/* The card started in the sound's format, the ring and the thread. */
+static int sound_begin(struct player *p)
+{
+    struct sound *s = &p->sound;
     if (taaj_audio_start(s->card, (uint32_t)s->rate, (unsigned)s->channels) < 0) {
         printf("[vplay] %s: the card would not start (%s): the film plays without sound\n", name, strerror(errno));
         return 0;
     }
+    /* From here a failure stops the card it started (small-audio-1): the
+     * service's stream is not left open with nothing to feed it. */
+    int locked = 0, signalled = 0;
     s->ring_size = (size_t)s->rate * RING_MS / 1000 * s->frame_bytes;
     s->ring = malloc(s->ring_size);
     s->history_size = (size_t)s->rate * HISTORY_MS / 1000 * s->frame_bytes;
     s->history = malloc(s->history_size);
-    if (!s->ring || !s->history || pthread_mutex_init(&s->lock, NULL) || pthread_cond_init(&s->changed, NULL)) {
+    if (s->ring && s->history)
+        locked = !pthread_mutex_init(&s->lock, NULL);
+    if (locked)
+        signalled = !pthread_cond_init(&s->changed, NULL);
+    if (!signalled) {
         printf("[vplay] %s: out of memory: the film plays without sound\n", name);
-        return 0;
+        goto failed;
     }
     clock_restart(s, 0);
     if (pthread_create(&s->thread, NULL, sound_thread, s)) {
         printf("[vplay] %s: no thread for the sound: the film plays without it\n", name);
-        return 0;
+        goto failed;
     }
     s->threaded = 1;
     return 1;
+failed:
+    taaj_audio_stop(s->card);
+    if (signalled)
+        pthread_cond_destroy(&s->changed);
+    if (locked)
+        pthread_mutex_destroy(&s->lock);
+    free(s->ring);
+    free(s->history);
+    s->ring = s->history = NULL;
+    return 0;
 }
 
 /* ---- the picture ---- */

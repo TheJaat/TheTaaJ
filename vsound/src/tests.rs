@@ -330,8 +330,8 @@ fn codes(sim: &Sim) -> Vec<u32> {
 fn a_second_of_sound_is_played_whole_in_order_a_lead_ahead() {
     let mut sound = Sound::new(Sim::qemu(), 0, 2).expect("found");
     sound.start(48000, 2, 16).expect("started");
-    // 10 ms of 48 kHz 16-bit stereo: 1920 bytes; the lead two of them.
-    assert_eq!(sound.lead(), 2 * 1920);
+    // 5 ms of 48 kHz 16-bit stereo: 960 bytes; the lead two of them (small-audio-1).
+    assert_eq!(sound.lead(), 2 * 960);
     let params = sound.transport.requests.iter().position(|r| r.0 == code::PCM_SET_PARAMS).unwrap();
     let samples = tone(192_000);
     play(&mut sound, &samples).expect("played");
@@ -347,9 +347,9 @@ fn a_second_of_sound_is_played_whole_in_order_a_lead_ahead() {
 fn nothing_starts_before_the_lead_and_a_short_sound_starts_at_its_drain() {
     let mut sound = Sound::new(Sim::qemu(), 0, 2).expect("found");
     sound.start(48000, 2, 16).unwrap();
-    assert_eq!(sound.feed(&tone(1920 + 100)), 1920 + 100);
+    assert_eq!(sound.feed(&tone(960 + 100)), 960 + 100);
     assert!(!codes(&sound.transport).contains(&code::PCM_START), "one period: under the lead");
-    assert_eq!(sound.feed(&tone(1820)), 1820);
+    assert_eq!(sound.feed(&tone(860)), 860);
     assert!(codes(&sound.transport).contains(&code::PCM_START), "two periods: started");
     // 3 ms and an odd byte of 44.1 kHz mono: padded to a whole frame,
     // played at the drain.
@@ -364,13 +364,14 @@ fn nothing_starts_before_the_lead_and_a_short_sound_starts_at_its_drain() {
 }
 
 #[test]
-fn a_device_that_never_plays_holds_at_most_four_periods_and_the_drain_gives_up_in_time() {
+fn a_device_that_never_plays_holds_at_most_eight_periods_and_the_drain_gives_up_in_time() {
     let mut sim = Sim::qemu();
     sim.plays_per_pause = 0;
     let mut sound = Sound::new(sim, 0, 2).expect("found");
     sound.start(48000, 2, 16).unwrap();
-    // Four periods with the device, and a fifth staged: no more taken.
-    assert_eq!(sound.feed(&tone(100_000)), 5 * 1920);
+    // Eight periods (40 ms) with the device, and a ninth staged: no more taken.
+    assert_eq!(PERIODS, 8);
+    assert_eq!(sound.feed(&tone(100_000)), 9 * 960);
     assert_eq!(sound.feed(&tone(10)), 0);
     assert_eq!(sound.transport.tx.len(), PERIODS);
     let before = sound.transport.time;
@@ -385,7 +386,7 @@ fn a_device_that_never_plays_holds_at_most_four_periods_and_the_drain_gives_up_i
 fn what_the_device_gives_back_is_checked_and_a_lie_never_underflows() {
     let mut sound = Sound::new(Sim::qemu(), 0, 2).expect("found");
     sound.start(48000, 2, 16).unwrap();
-    sound.feed(&tone(3 * 1920));
+    sound.feed(&tone(3 * 960));
     // A buffer back with a used length of 3, one with IO_ERR: failures.
     sound.transport.tx.pop_front();
     sound.transport.played_back.push_back((3, ok_status()));
@@ -404,7 +405,7 @@ fn what_the_device_gives_back_is_checked_and_a_lie_never_underflows() {
     let _ = sound.poll();
     assert_eq!(sound.dropped, 11);
     assert_eq!(sound.pending(), 0);
-    assert_eq!(sound.played, 3 * 1920);
+    assert_eq!(sound.played, 3 * 960);
 }
 
 #[test]
@@ -468,10 +469,11 @@ fn what_the_stream_cannot_take_is_refused_before_the_device_is_asked() {
     sound.transport.fail = std::vec![(code::PCM_PREPARE, code::S_BAD_MSG)];
     assert_eq!(sound.start(48000, 2, 16), Err(Failure::Device));
     assert!(!sound.running());
-    // 24 bits go as S32; at 192 kHz, the largest period.
+    // 24 bits go as S32; at 192 kHz, the largest played period: half
+    // PERIOD_MAX (a recording's 10 ms), and the lead two of them.
     sound.transport.fail.clear();
     sound.start(192000, 2, 24).unwrap();
-    assert_eq!(sound.lead(), 2 * PERIOD_MAX as u64);
+    assert_eq!(sound.lead(), PERIOD_MAX as u64);
     // A START while playing ends the old stream first.
     sound.feed(&tone(3 * PERIOD_MAX));
     sound.start(48000, 2, 16).unwrap();
@@ -650,7 +652,7 @@ fn a_device_that_says_it_needs_a_reset_is_found_broken_at_the_first_ask() {
     sim.plays_per_pause = 0;
     let mut sound = Sound::new(sim, 0, 2).expect("found");
     sound.start(48000, 2, 16).unwrap();
-    sound.feed(&tone(3 * 1920));
+    sound.feed(&tone(3 * 960));
     sound.transport.needs_reset = true;
     assert_eq!(sound.drain(), Err(Failure::Broken));
 }
@@ -664,7 +666,8 @@ fn a_slow_device_that_keeps_playing_is_waited_for_and_each_stretch_counts_alone(
     sim.play_every = 150;
     let mut sound = Sound::new(sim, 0, 2).expect("found");
     sound.start(48000, 2, 16).unwrap();
-    let samples = tone(8 * 1920);
+    // Twice what the device holds: the feed waits.
+    let samples = tone(2 * PERIODS * 960);
     assert_eq!(sound.feed_all(&samples), Ok(()));
     assert!(!sound.transport.asked.is_empty());
     // Each ask a second after the last progress - the buffer back at a
@@ -682,10 +685,10 @@ fn a_bad_status_ends_feed_all_at_once_and_nothing_is_fed_for_nothing() {
     let mut sound = Sound::new(Sim::qemu(), 0, 2).expect("found");
     sound.start(48000, 2, 16).unwrap();
     assert_eq!(sound.feed_all(&[]), Ok(()));
-    sound.feed(&tone(3 * 1920));
+    sound.feed(&tone(3 * 960));
     sound.transport.tx.pop_front();
     sound.transport.played_back.push_back((3, ok_status()));
     let start = sound.transport.time;
-    assert_eq!(sound.feed_all(&tone(10 * 1920)), Err(Failure::Device));
+    assert_eq!(sound.feed_all(&tone(10 * 960)), Err(Failure::Device));
     assert_eq!(sound.transport.time, start, "no wait before the failure was seen");
 }

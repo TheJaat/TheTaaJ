@@ -257,6 +257,10 @@ static void samples(void)
           && vplay_sample_size(VPLAY_FLT) == 4 && vplay_sample_size(VPLAY_DBL) == 8);
     CHECK(vplay_out_channels(1) == 1 && vplay_out_channels(2) == 2 && vplay_out_channels(6) == 6);
     CHECK(vplay_out_channels(8) == 8 && vplay_out_channels(10) == 2 && vplay_out_channels(0) == 0);
+    /* The decoded format taken before anything was taken (K238), never after; never one not played. */
+    CHECK(vplay_sound_adopts(0, 44100, 2) && vplay_sound_adopts(0, 1, 1) && vplay_sound_adopts(0, 192000, 8));
+    CHECK(!vplay_sound_adopts(1, 44100, 2) && !vplay_sound_adopts(0, 0, 2) && !vplay_sound_adopts(0, 192001, 2));
+    CHECK(!vplay_sound_adopts(0, 44100, 0) && !vplay_sound_adopts(0, -1, 2) && !vplay_sound_adopts(0, 44100, -2));
 
     /* Planar float, 2 channels, 3 frames: interleaved. */
     float left[3] = { 0.5f, -0.5f, 0 }, right[3] = { 1, -1, 0.25f };

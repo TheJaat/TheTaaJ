@@ -517,6 +517,313 @@ pub mod session {
     }
 }
 
+/// A volume per user (K237, small-audio-1). The machine has one volume,
+/// settingsd's `audio.volume`, which `volumed` puts on the audio
+/// service. The log-in, which alone knows who is at the keyboard, keeps
+/// each user's: at a session's start it keeps the machine's volume
+/// (`MACHINE`), marks the session open (`OPEN`: the user's number) and
+/// puts the user's own on (`key`); at its end it keeps what the user
+/// left as theirs, puts the machine's back and clears both. So each user
+/// hears their own volume, and the log-in screen the machine's.
+///
+/// A session that never ended - the log-in crashed, the power went - is
+/// still marked open at the next log-in, which ends it first (its user's
+/// volume kept, the machine's put back), so the machine's volume is not
+/// lost by being kept over with the user's.
+///
+/// `MACHINE`, `OPEN` and every `user.` name are guarded settings
+/// (servicefile::settings::GUARDED_PREFIXES): written only on
+/// settings.admin, which the log-in holds and a user's session does not.
+/// Every value is still read untrusted (`abi::audio::parse_kept_volume`;
+/// a number for `OPEN`): a value that is not one is never copied.
+pub mod volume {
+    use alloc::format;
+    use alloc::string::String;
+    use alloc::vec::Vec;
+    use abi::audio::{kept_volume, parse_kept_volume, KEPT_VOLUME};
+
+    /// The machine's volume while a session has its own. Not under
+    /// `audio.volume`'s name as a prefix: volumed watches that prefix and
+    /// would take this for the volume.
+    pub const MACHINE: &str = "audio.machine-volume";
+    /// The session that has its own volume now: its user's number, or
+    /// empty. Under `MACHINE`'s name, so one guarded prefix holds both.
+    pub const OPEN: &str = "audio.machine-volume-user";
+
+    /// A user's own volume, by their number: `user.NUMBER.volume`.
+    pub fn key(number: u32) -> String {
+        format!("user.{number}.volume")
+    }
+
+    /// A value read, written back in its one form; None if it is not a
+    /// volume. No value at all is the mixer's start: 100, not muted.
+    fn tidy(value: Option<&str>) -> Option<String> {
+        let (level, muted) = match value {
+            None => (100, false),
+            Some(text) => parse_kept_volume(text)?,
+        };
+        let mut out = [0u8; 10];
+        Some(String::from(kept_volume(level, muted, &mut out)))
+    }
+
+    /// `OPEN`'s value read: a user's number, digits only.
+    fn open_user(value: Option<&str>) -> Option<u32> {
+        let text = value?;
+        if text.len() > 10 || !text.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        text.parse().ok()
+    }
+
+    /// What to write as user `number`'s session starts, in order
+    /// (`name`, `value`), from the settings now: `now` (`audio.volume`),
+    /// `theirs` (`key(number)`), `machine` (`MACHINE`) and `open`
+    /// (`OPEN`), each None if unset.
+    ///
+    /// A session still open (it never ended) is ended first, as
+    /// `at_log_out`. Then the machine's volume is kept as `MACHINE`, the
+    /// session marked open, and the user's own put on - if they have one,
+    /// it is a volume, and it is not already the volume. The mark goes
+    /// before the user's volume: a crash between them leaves the
+    /// machine's volume on.
+    pub fn at_log_in(number: u32, now: Option<&str>, theirs: Option<&str>, machine: Option<&str>, open: Option<&str>) -> Vec<(String, String)> {
+        let mut writes = Vec::new();
+        let mut now = now.map(String::from);
+        let mut theirs = theirs.map(String::from);
+        if let Some(left) = open_user(open) {
+            // The volume already the machine's: the session crashed before
+            // its user's volume was put on, or after the machine's was put
+            // back - what is on is not theirs, and their own stays as kept.
+            let unchanged = tidy(now.as_deref()) == machine.and_then(|text| tidy(Some(text)));
+            let ending = at_log_out(left, now.as_deref(), machine);
+            let theirs_key = key(left);
+            writes.extend(ending.into_iter().filter(|(name, _)| !(unchanged && *name == theirs_key)));
+            // What the volume and their own are once that is done.
+            if let Some(kept) = tidy(now.as_deref()) {
+                if left == number && !unchanged {
+                    theirs = Some(kept);
+                }
+            }
+            if let Some(back) = machine.and_then(|text| tidy(Some(text))) {
+                now = Some(back);
+            }
+        }
+        let now = tidy(now.as_deref());
+        if let Some(now) = now.clone() {
+            writes.push((String::from(MACHINE), now));
+        }
+        writes.push((String::from(OPEN), format!("{number}")));
+        if let Some(theirs) = theirs.as_deref().and_then(|text| tidy(Some(text))) {
+            if now.as_deref() != Some(theirs.as_str()) {
+                writes.push((String::from(KEPT_VOLUME), theirs));
+            }
+        }
+        writes
+    }
+
+    /// What to write as user `number`'s session ends, in order: the volume
+    /// they left (`now`) kept as theirs, the machine's (`machine`,
+    /// `MACHINE`'s value) put back - if it is a volume, and not already
+    /// the volume - then the session's mark and the kept machine's volume
+    /// cleared (empty values), so an old one is never put back later.
+    pub fn at_log_out(number: u32, now: Option<&str>, machine: Option<&str>) -> Vec<(String, String)> {
+        let mut writes = Vec::new();
+        let now = tidy(now);
+        if let Some(now) = now.clone() {
+            writes.push((key(number), now));
+        }
+        if let Some(machine) = machine.and_then(|text| tidy(Some(text))) {
+            if now.as_deref() != Some(machine.as_str()) {
+                writes.push((String::from(KEPT_VOLUME), machine));
+            }
+        }
+        writes.push((String::from(OPEN), String::new()));
+        writes.push((String::from(MACHINE), String::new()));
+        writes
+    }
+}
+
+#[cfg(test)]
+mod volume_tests {
+    use super::volume::{at_log_in, at_log_out, key, MACHINE, OPEN};
+    use alloc::collections::BTreeMap;
+    use alloc::string::String;
+    use alloc::vec::Vec;
+
+    fn w(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
+        pairs.iter().map(|(a, b)| (String::from(*a), String::from(*b))).collect()
+    }
+
+    /// settingsd's table, the writes made on it.
+    #[derive(Default)]
+    struct Settings(BTreeMap<String, String>);
+
+    impl Settings {
+        fn get(&self, name: &str) -> Option<&str> {
+            self.0.get(name).map(String::as_str)
+        }
+        fn apply(&mut self, writes: Vec<(String, String)>) {
+            for (name, value) in writes {
+                self.0.insert(name, value);
+            }
+        }
+        fn log_in(&mut self, number: u32) {
+            let writes = at_log_in(number, self.get("audio.volume"), self.get(&key(number)), self.get(MACHINE), self.get(OPEN));
+            self.apply(writes);
+        }
+        fn log_out(&mut self, number: u32) {
+            let writes = at_log_out(number, self.get("audio.volume"), self.get(MACHINE));
+            self.apply(writes);
+        }
+        fn set(&mut self, name: &str, value: &str) {
+            self.0.insert(String::from(name), String::from(value));
+        }
+    }
+
+    #[test]
+    fn each_user_gets_their_own_volume_and_the_machine_its_own_back() {
+        assert_eq!(key(1001), "user.1001.volume");
+        assert!(!MACHINE.starts_with(abi::audio::KEPT_VOLUME), "volumed would take it for the volume");
+        assert!(!OPEN.starts_with(abi::audio::KEPT_VOLUME) && OPEN.starts_with(MACHINE), "one guarded prefix for both");
+        // bob, with none of his own yet: the machine's kept, the session marked, nothing put on.
+        assert_eq!(at_log_in(1001, Some("60"), None, None, None), w(&[(MACHINE, "60"), (OPEN, "1001")]));
+        // He leaves it at 30: kept as his, the machine's 60 back, the marks cleared.
+        assert_eq!(
+            at_log_out(1001, Some("30"), Some("60")),
+            w(&[("user.1001.volume", "30"), ("audio.volume", "60"), (OPEN, ""), (MACHINE, "")])
+        );
+        // Next time his 30 is put on, after the mark.
+        assert_eq!(at_log_in(1001, Some("60"), Some("30"), Some(""), Some("")), w(&[(MACHINE, "60"), (OPEN, "1001"), ("audio.volume", "30")]));
+        // Muted is a volume too.
+        assert_eq!(at_log_in(1000, Some("60"), Some("45 muted"), None, None), w(&[(MACHINE, "60"), (OPEN, "1000"), ("audio.volume", "45 muted")]));
+        // A whole day on the table: the machine's back after each.
+        let mut s = Settings::default();
+        s.set("audio.volume", "60");
+        s.log_in(1001);
+        s.set("audio.volume", "30");
+        s.log_out(1001);
+        assert_eq!((s.get("audio.volume"), s.get("user.1001.volume"), s.get(MACHINE), s.get(OPEN)), (Some("60"), Some("30"), Some(""), Some("")));
+        s.log_in(1000);
+        assert_eq!(s.get("audio.volume"), Some("60"), "ann has none of her own");
+        s.log_out(1000);
+        s.log_in(1001);
+        assert_eq!(s.get("audio.volume"), Some("30"));
+        s.log_out(1001);
+        assert_eq!(s.get("audio.volume"), Some("60"));
+    }
+
+    #[test]
+    fn a_session_that_never_ended_is_ended_at_the_next_log_in() {
+        // bob's session at 30, then the power goes: never logged out.
+        let mut s = Settings::default();
+        s.set("audio.volume", "60");
+        s.log_in(1001);
+        s.set("audio.volume", "30");
+        // ann logs in after the restart: bob's 30 kept as his, the
+        // machine's 60 back and kept again - not bob's 30 kept as the
+        // machine's - and ann's session marked.
+        s.log_in(1000);
+        assert_eq!((s.get("user.1001.volume"), s.get(MACHINE), s.get(OPEN), s.get("audio.volume")), (Some("30"), Some("60"), Some("1000"), Some("60")));
+        s.log_out(1000);
+        assert_eq!(s.get("audio.volume"), Some("60"), "the machine's volume was not lost");
+        // The same user after his own crash: his volume, as he left it.
+        let mut s = Settings::default();
+        s.set("audio.volume", "60");
+        s.set("user.1001.volume", "20");
+        s.log_in(1001);
+        s.set("audio.volume", "35");
+        s.log_in(1001);
+        assert_eq!((s.get("audio.volume"), s.get(MACHINE), s.get("user.1001.volume")), (Some("35"), Some("60"), Some("35")));
+        s.log_out(1001);
+        assert_eq!(s.get("audio.volume"), Some("60"));
+        // The writes themselves: the old session's end, then the new one's start.
+        assert_eq!(
+            at_log_in(1000, Some("30"), Some("45"), Some("60"), Some("1001")),
+            w(&[("user.1001.volume", "30"), ("audio.volume", "60"), (OPEN, ""), (MACHINE, ""), (MACHINE, "60"), (OPEN, "1000"), ("audio.volume", "45")])
+        );
+    }
+
+    /// The writes of `writes` up to `crash` only (a crash after that many).
+    fn first(writes: Vec<(String, String)>, crash: usize) -> Vec<(String, String)> {
+        writes.into_iter().take(crash).collect()
+    }
+
+    #[test]
+    fn a_crash_after_any_write_loses_neither_the_machines_volume_nor_the_users() {
+        // bob's own 20 kept, the machine's 60. A crash after each write of
+        // his log-in, then ann's log-in, then bob's own: the machine's 60
+        // and bob's 20 whatever the crash.
+        let start = |s: &mut Settings| {
+            s.set("audio.volume", "60");
+            s.set("user.1001.volume", "20");
+        };
+        let writes_in = at_log_in(1001, Some("60"), Some("20"), None, None);
+        for crash in 0..=writes_in.len() {
+            let mut s = Settings::default();
+            start(&mut s);
+            s.apply(first(writes_in.clone(), crash));
+            s.log_in(1000);
+            assert_eq!((s.get("audio.volume"), s.get(MACHINE), s.get("user.1001.volume")), (Some("60"), Some("60"), Some("20")), "log-in, crash after {crash}");
+            s.log_out(1000);
+            s.log_in(1001);
+            assert_eq!(s.get("audio.volume"), Some("20"), "log-in, crash after {crash}: bob's own again");
+            s.log_out(1001);
+            assert_eq!(s.get("audio.volume"), Some("60"), "log-in, crash after {crash}");
+        }
+        // His session whole, he sets 30; a crash after each write of his
+        // log-out: his 30 kept, the machine's 60 back.
+        let mut whole = Settings::default();
+        start(&mut whole);
+        whole.log_in(1001);
+        whole.set("audio.volume", "30");
+        let writes_out = at_log_out(1001, whole.get("audio.volume"), whole.get(MACHINE));
+        for crash in 0..=writes_out.len() {
+            for next in [1000, 1001] {
+                let mut s = Settings(whole.0.clone());
+                s.apply(first(writes_out.clone(), crash));
+                s.log_in(next);
+                let on = if next == 1001 { "30" } else { "60" };
+                assert_eq!((s.get("audio.volume"), s.get(MACHINE), s.get("user.1001.volume")), (Some(on), Some("60"), Some("30")), "log-out, crash after {crash}, then {next}");
+                s.log_out(next);
+                assert_eq!((s.get("audio.volume"), s.get("user.1001.volume")), (Some("60"), Some("30")), "log-out, crash after {crash}, then {next}");
+            }
+        }
+    }
+
+    #[test]
+    fn no_volume_set_is_the_mixers_start_and_nothing_is_written_twice() {
+        // Never set: the mixer's 100, kept and put back as such.
+        assert_eq!(at_log_in(1001, None, Some("30"), None, None), w(&[(MACHINE, "100"), (OPEN, "1001"), ("audio.volume", "30")]));
+        assert_eq!(at_log_out(1001, None, Some("40")), w(&[("user.1001.volume", "100"), ("audio.volume", "40"), (OPEN, ""), (MACHINE, "")]));
+        // Already the volume: not written again.
+        assert_eq!(at_log_in(1001, Some("30"), Some("30"), None, None), w(&[(MACHINE, "30"), (OPEN, "1001")]));
+        assert_eq!(at_log_out(1001, Some("60"), Some("60")), w(&[("user.1001.volume", "60"), (OPEN, ""), (MACHINE, "")]));
+        // The machine's cleared (or never kept): the user's stays on.
+        assert_eq!(at_log_out(1001, Some("30"), None), w(&[("user.1001.volume", "30"), (OPEN, ""), (MACHINE, "")]));
+        assert_eq!(at_log_out(1001, Some("30"), Some("")), w(&[("user.1001.volume", "30"), (OPEN, ""), (MACHINE, "")]));
+    }
+
+    #[test]
+    fn a_value_that_is_not_a_volume_is_never_copied() {
+        for bad in ["loud", "101", "-1", "50 quiet", "50  muted", "", " 50", "1000", "50\nx"] {
+            // The volume now not one: nothing kept from it; the user's own still put on.
+            assert_eq!(at_log_in(1001, Some(bad), Some("30"), None, None), w(&[(OPEN, "1001"), ("audio.volume", "30")]), "{bad:?}");
+            // Theirs not one: not put on.
+            assert_eq!(at_log_in(1001, Some("60"), Some(bad), None, None), w(&[(MACHINE, "60"), (OPEN, "1001")]), "{bad:?}");
+            // At the end: what they left not one is not kept; the machine's still back.
+            assert_eq!(at_log_out(1001, Some(bad), Some("60")), w(&[("audio.volume", "60"), (OPEN, ""), (MACHINE, "")]), "{bad:?}");
+            // The machine's not one: not put back.
+            assert_eq!(at_log_out(1001, Some("30"), Some(bad)), w(&[("user.1001.volume", "30"), (OPEN, ""), (MACHINE, "")]), "{bad:?}");
+        }
+        // A mark that is not a number ends no session.
+        for bad in ["", "bob", "-1", "+1001", " 1001", "1001 ", "99999999999", "10x"] {
+            assert_eq!(at_log_in(1000, Some("60"), None, Some("40"), Some(bad)), w(&[(MACHINE, "60"), (OPEN, "1000")]), "{bad:?}");
+        }
+        // Leading zeros are read as the level, written in one form.
+        assert_eq!(at_log_in(1001, Some("060"), Some("007"), None, None), w(&[(MACHINE, "60"), (OPEN, "1001"), ("audio.volume", "7")]));
+    }
+}
+
 #[cfg(test)]
 mod session_tests {
     use super::session::{format, parse, Session};

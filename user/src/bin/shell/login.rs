@@ -736,6 +736,8 @@ impl Shell {
             let _ = self.mark_session(None);
             return self.screen_only(b"login: the session's shell did not start\n");
         };
+        // Their own volume on (K237, small-audio-1).
+        self.session_volume(user, true);
         // Kept with the extra terminals: a SIGTERM to this shell ends it
         // too (`end_children`).
         self.terminals.borrow_mut().push(process);
@@ -837,6 +839,8 @@ impl Shell {
             let _ = taaj::close(channel);
         }
         self.let_go_of_ended_terminals();
+        // The volume they left kept as theirs, the machine's back.
+        self.session_volume(user, false);
         // The session's hold closed: the display ends the session - its
         // open choices cancelled, its windows' later ones refused - and
         // lets go of its chooser.
@@ -1353,6 +1357,52 @@ impl Shell {
         let _ = taaj::close(door.chooser);
     }
 
+    /// A volume per user (K237, small-audio-1): `users::volume`'s writes
+    /// at `user`'s session's start (`starting`) or end, on settings.admin
+    /// (the names are guarded: shell.service holds it, a user's session
+    /// does not), each waited for (`SETTINGS_PATIENCE` at most, so a
+    /// log-in never waits on the volume for long). At a start, a session
+    /// still marked open - it never ended: a crash, the power - is ended
+    /// first. Without the settings service, nothing; a write not made is
+    /// said, not fatal - the next log-in ends the session then.
+    fn session_volume(&self, user: &User, starting: bool) {
+        use abi::settings::{GET, NO_SUCH, OK, SET};
+        let Ok(settings) = self.services.lookup("settings.admin") else { return };
+        let ask = |op: u8, text: &str| -> Result<Option<String>, ()> {
+            let (answer, theirs) = taaj::channel_create().map_err(|_| ())?;
+            let mut request = alloc::vec![op];
+            request.extend_from_slice(text.as_bytes());
+            if taaj::send(settings, &request, &[theirs]).is_err() {
+                let _ = taaj::close(theirs);
+                let _ = taaj::close(answer);
+                return Err(());
+            }
+            let mut reply = [0u8; 1 + abi::settings::VALUE_MAX];
+            let got = taaj::receive_until(answer, &mut reply, &mut [], taaj::ticks() + SETTINGS_PATIENCE);
+            let _ = taaj::close(answer);
+            match got {
+                Ok((n, _)) if n >= 1 && reply[0] == OK => Ok(Some(String::from_utf8_lossy(&reply[1..n]).into_owned())),
+                Ok((n, _)) if n >= 1 && reply[0] == NO_SUCH => Ok(None),
+                _ => Err(()),
+            }
+        };
+        let get = |name: &str| ask(GET, name).ok().flatten();
+        let now = get(abi::audio::KEPT_VOLUME);
+        let writes = if starting {
+            let theirs = get(&users::volume::key(user.number));
+            let (machine, open) = (get(users::volume::MACHINE), get(users::volume::OPEN));
+            users::volume::at_log_in(user.number, now.as_deref(), theirs.as_deref(), machine.as_deref(), open.as_deref())
+        } else {
+            users::volume::at_log_out(user.number, now.as_deref(), get(users::volume::MACHINE).as_deref())
+        };
+        for (name, value) in writes {
+            if ask(SET, &alloc::format!("{name}={value}")).is_err() {
+                println!("[login] user {}'s volume: {name} could not be written", user.number);
+            }
+        }
+        let _ = taaj::close(settings);
+    }
+
     /// `users::session::FILE` written for `user`'s session, or removed
     /// (None) when it ends (chooser-session-1; read by hibernate since
     /// k245-user-1, and by the machine's file chooser).
@@ -1371,6 +1421,10 @@ impl Shell {
         }
     }
 }
+
+/// How long the log-in waits for each of settingsd's answers about the
+/// volume (`session_volume`), in ticks: 2 s.
+const SETTINGS_PATIENCE: u64 = 2 * abi::TICKS_PER_SECOND;
 
 /// What a user who is not an administrator is given besides their files
 /// (docs/design/users.md, item 2's table): a name not here is refused.

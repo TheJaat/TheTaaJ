@@ -291,6 +291,19 @@ static inline int vplay_out_channels(int channels)
     return channels <= 0 ? 0 : channels <= 8 ? channels : 2;
 }
 
+/* Whether a decoded frame of sound whose rate or channels are not what
+ * the film's stream said is taken as the sound's real format (K238,
+ * small-audio-1): only before anything of the sound was taken, and only
+ * a format vplay plays (1 to 192000 Hz, at least a channel). HE-AAC v2
+ * with its SBR and PS found in the stream (implicit signalling, as most
+ * files) is said as AAC-LC at half the rate, mono; its frames come at
+ * the full rate in stereo. A change later in the film is still left out
+ * (its samples could not join what is already queued). */
+static inline int vplay_sound_adopts(int took_any, int rate, int channels)
+{
+    return !took_any && rate >= 1 && rate <= 192000 && channels >= 1;
+}
+
 /* `frames` sample frames of `channels` channels, from `planes` (one per
  * channel if `planar`, else one) into `out`: 16-bit, interleaved, the
  * first `out_channels` channels. */

@@ -118,9 +118,9 @@ driver hid      input 3  mmio 18
 driver i2chid   input 1  pci-list lpss-i2c
 
 # Sound. audio, HD Audio (K47, K48): two rings, each a BDL page and 64 KiB.
-# vsound, virtio-snd (K127): four queues, control, 4+4 slots of 16 KiB.
+# vsound, virtio-snd (K127): four queues, control, 8+4 slots of 16 KiB (8 to play from, small-audio-1).
 driver audio    audio 34 pci-subclass 04 03
-driver vsound   audio 41 mmio 25
+driver vsound   audio 57 mmio 25
 
 # A virtio console (K280): its transmit queue and eight 16 KiB buffers.
 # Transitional or modern-only on PCI, modern in memory.
