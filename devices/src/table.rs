@@ -706,7 +706,8 @@ mod tests {
     #[test]
     fn the_real_table_reads_and_agrees_with_the_drivers() {
         let table = read(TABLE_TEXT.to_string()).unwrap();
-        assert_eq!(table.rows().len(), 22);
+        // 23: the stack's 22 and big-usb-fault-1's EHCI row (K76).
+        assert_eq!(table.rows().len(), 23);
         // It is what init was built with.
         assert_eq!(table.rows().len(), crate::DRIVERS.len());
         assert_eq!(answers(&table), answers(&crate::TABLE));
