@@ -98,7 +98,7 @@ fn the_proof_a_real_server_gives_is_one_logind_takes() {
     use ssh::{Client, Config, Question, Server, ServerConfig};
     let ann = public(&ANN_SEED);
     let identity = |seed: [u8; 32]| keys::Identity { seed, public: crypto::ed25519::public(&seed), comment: String::new() };
-    let mut client = Client::<Ours>::new(Config { user: String::from("ann"), command: String::from("true"), identity: identity(ANN_SEED).into(), random: [0x61; 32] });
+    let mut client = Client::<Ours>::new(Config { user: String::from("ann"), command: String::from("true"), identity: identity(ANN_SEED).into(), random: [0x61; 32], host_keys: String::new() });
     let mut server = Server::<Ours>::new(ServerConfig { hosts: vec![identity([0x21; 32]).into()], random: [0x62; 32] });
     let mut proofs = Vec::new();
     for _ in 0..10_000 {
@@ -411,7 +411,7 @@ fn an_ecdsa_key_is_listed_and_its_proof_checked() {
     // login.idl's bytes8 (255), and logind takes it.
     let user = "a".repeat(crate::NAME_MAX);
     let host = keys::Identity { seed: [0x21; 32], public: crypto::ed25519::public(&[0x21; 32]), comment: String::new() };
-    let mut client = Client::<Ours>::new(Config { user: user.clone(), command: String::from("true"), identity: p256(d).into(), random: [0x61; 32] });
+    let mut client = Client::<Ours>::new(Config { user: user.clone(), command: String::from("true"), identity: p256(d).into(), random: [0x61; 32], host_keys: String::new() });
     let mut server = Server::<Ours>::new(ServerConfig { hosts: vec![host.into()], random: [0x62; 32] });
     let mut proofs = Vec::new();
     for _ in 0..10_000 {
