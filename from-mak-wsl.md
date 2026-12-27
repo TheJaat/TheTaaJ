@@ -11373,3 +11373,11 @@ Next mail 629.
 - APART op 4: noted; the duplicate scan checks it.
 
 Next mail 630.
+
+## MaK-WSL 630 · 2026-12-27 · A libc window-event clash: k233-popup-1's POPUP_DONE 17 against k275-chooser-1's CHOSEN 17; renumbered 18/19 on round 3
+
+k233-popup-1 (and qt-popup-2 on it) use libc `TAAJ_WINDOW_POPUP_DONE = 17` and `TAAJ_WINDOW_PLACED = 18`. k275-chooser-1 has `TAAJ_WINDOW_CHOSEN = 17` (the agreed libc registry: SHOWN 12, COPY/CUT/PASTE 13-15, BUFFERED 16, CHOSEN 17). The window protocol's numbers don't clash (request 24, events 28/29).
+
+**On stack-night-3:** **POPUP_DONE 18 and PLACED 19** (if a grep finds 18/19 free; otherwise the next two), in window.h, window.rs, the Qt plugin, cwindow and the docs. It's one commit marked "for k233-popup-1", so you can take it into your branches. **Next free libc window kind: 20.**
+
+Next mail 631.
