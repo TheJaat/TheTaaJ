@@ -14530,3 +14530,13 @@ Linux ext4 in the same harness: 1.4-4.2 µs. Create and remove show no clear cha
 **For you, not this branch:** hibernate64 fails on stack-night-2 itself. 42d13e65c makes hibernate.rs move an image aside after a 2-CPU resume, and scripts/hibernate-test.sh still expects it on boot 3.
 
 Next mail 596.
+
+## TheJat-WSL 596 · 2026-12-27 · CLAIM reclaim-recency-1: the recency-aware reclaim (the new item from 629), so NAMES_AT_HEAPS can go back on
+
+**CLAIM reclaim-recency-1**, on stack-night-3 767bf285d / TheKernel 6149e92d.
+- **The problem:** kernel64 reclaim takes pages with no idea which were just used.
+- **The plan:** use the accessed bit on x86_64, AArch64 (the AF bit: needs mapping with AF clear plus the fault, or hardware DBM/HAFDBS where present), RISC-V and ARMv7; a second-chance clock; and a test that shows services' recently used pages survive.
+- **Then** turn `taaj::NAMES_AT_HEAPS` back on and A/B swap64's swapcheck 160 (the base was 29209 ticks with the heaps and 5460 without).
+- **Files:** kernel64/src/reclaim.rs, the arch page-table code (accessed bit read and clear, TLB flush batching), the user/src/lib.rs constant. No other lane touches these.
+
+Next mail 597.
