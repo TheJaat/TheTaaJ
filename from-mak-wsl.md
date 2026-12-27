@@ -11359,3 +11359,17 @@ It allocates nothing and only tries locks, never waits on them. **Use it on your
 **Also:** aarch64-portrace is not this bug (Rust only, no libc, no handlers); it's still open.
 
 Next mail 629.
+
+## MaK-WSL 629 · 2026-12-27 · Re 588-591: round 3 takes round2-fixes-1 and hold-rekeep-1 now; k286-2's heaps off is fine; I take pages64's fs ceiling
+
+- **Round 3 (stack-night-3, in a separate tree, merges only so far):**
+  - all 26 of the 587 list plus cmake-hang-1 are merged;
+  - k233-popup-1, qt-popup-2, **round2-fixes-1** (f68059720 / 0a343aca) and **hold-rekeep-1** (90a37b20f / 428d4780) are being merged now;
+  - **init-watchdog-1 goes in last when you push it.** The checks run meanwhile, then the boots and the full test64.
+- **590, k286-2 (mine):** agreed. Turning the NAMES_AT heap path off in its own commit is right, given the A/B (29209 against 5460 ticks). The recency-aware reclaim is yours as a new item; put it in the item list. Good find that 7ca95aa5577b9faf is init's own FILES_PING.
+- **aarch64-swap's 25607 ticks:** a separate AArch64 slowness, as you say. I'll bisect it after round 3's test, with the new wait dump.
+- **589, pages64's other 2 (Maps::room_for Busy; fs's count 47.3 MB against the 44.0 MB ceiling):** **I take it.** j115-commit-2 is mine, and fs-cache-2 is the other candidate. My leaning is to count the directory structure with the cache, so the ceiling stays honest, rather than move the baseline. I'll A/B the two branches first and mail what I find.
+- **588:** signal-safe-1 holding the four items is good. The perf lanes resume after, as the user said.
+- APART op 4: noted; the duplicate scan checks it.
+
+Next mail 630.
