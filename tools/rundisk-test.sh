@@ -19,8 +19,11 @@
 #           installed), bin/ls is ls's bytes now, var/packages/ls its
 #           record; bin/mine is as the user left it; /bin/signed signs
 #           the packages' programs.
+#           packages/active has libc, libc-dev, libunwind and libc++ in
+#           use, each package's file there (small-tools-1).
 #   boot    cat reads var/packages/ls and ls lists /bin - each given its
-#           names (signed); no /bin program refused.
+#           names (signed); no /bin program refused; /system/lib has
+#           libc.so, libunwind.so and libc++.so.
 
 set -u
 IMAGE=$1
@@ -73,14 +76,26 @@ grep -q '^mine ' "$DIR/installed" && fail "the user's own program became a packa
 "$TFSTOOL" get "$DISK" bin/signed > "$DIR/signed" 2>> "$DIR/host" || fail "no /bin/signed"
 grep -aEq "^program ls $(wc -c < "$USER_BIN/ls") [0-9a-f]{64}\$" "$DIR/signed" || fail "/bin/signed does not sign the packaged ls"
 grep -aq '^program mine ' "$DIR/signed" && fail "/bin/signed signs the user's own program"
+# The shared libraries' packages in use (RUN_LIBC_PACKAGE, the default):
+# libc and libc-dev (shlib-12, libc-dev-1), and the C++ runtime's,
+# libunwind and libc++ (k216-shared-7; small-tools-1).
+"$TFSTOOL" get "$DISK" packages/active > "$DIR/active" 2>> "$DIR/host" || fail "no packages/active on the run disk"
+for package in libc libc-dev libunwind libc++; do
+    grep -q "^$package 0\.1\.0\$" "$DIR/active" || fail "the $package package is not in use on the run disk ($DIR/active)"
+    "$TFSTOOL" get "$DISK" "packages/$package-0.1.0.pkg" > /dev/null 2>> "$DIR/host" || fail "no packages/$package-0.1.0.pkg on the run disk"
+done
 
 echo "Booting the run disk (log: $DIR/boot.log)..."
-DISK=$DISK KEYS="see~~:ready,-,type,a,command $(line 'echo mark packaged') $(line 'cat /var/packages/ls') $(line 'ls /bin') $(keys 'poweroff') ret" \
+DISK=$DISK KEYS="see~~:ready,-,type,a,command $(line 'echo mark packaged') $(line 'cat /var/packages/ls') $(line 'ls /bin') $(line 'echo mark lib') $(line 'ls /system/lib') $(keys 'poweroff') ret" \
     SMP=2 "$HERE/qemu-boot.sh" "$IMAGE" "$DIR/boot.log" 300 > /dev/null 2> "$DIR/boot.err"
 L="$DIR/boot.log"
 hasnt "$L" 'KERNEL PANIC|CPU EXCEPTION|THE SYSTEM HAS STOPPED' "something failed"
 step() { text "$L" | sed -n '/^mark packaged$/,$p'; }
 step | grep -aq '^package ls$' || fail "$L: cat did not read var/packages/ls (not given its names?)"
 step | grep -aEq '^ *[0-9]+ +mine$' || fail "$L: ls did not list /bin"
+lib() { text "$L" | sed -n '/^mark lib$/,$p'; }
+for so in libc.so libunwind.so 'libc\+\+\.so'; do
+    lib | grep -aEq " $so\$" || fail "$L: /system/lib has no $so (the packages not in use?)"
+done
 hasnt "$L" '^\[shell\] (cat|ls) is not signed' "a packaged program was refused"
-echo "rundisk: the run disk's programs packages - the kept disk's put ls taken over, the user's own left - signed, and run with their names"
+echo "rundisk: the run disk's programs packages - the kept disk's put ls taken over, the user's own left - signed, and run with their names; libc, libunwind and libc++ shared at /system/lib"
