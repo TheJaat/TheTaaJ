@@ -1395,6 +1395,49 @@ mod typed {
     }
 }
 
+/// Whether a pane's history room is to be written again at a save
+/// (small-term-1): its pane's text changed since (output, a new size, a
+/// shorter scrollback), or the room was last written for another pane
+/// (`pane`: the pane's own number, never reused) or for none.
+pub fn history_stale(changed: bool, written_for: Option<u64>, pane: u64) -> bool {
+    changed || written_for != Some(pane)
+}
+
+/// The history rooms of panes no longer there (small-term-1): those past
+/// the `kept` panes written down, of `slots`. Let go of at a save, so a
+/// closed pane's text is not left with init.
+pub fn histories_gone(kept: usize, slots: usize) -> core::ops::Range<usize> {
+    kept.min(slots)..slots
+}
+
+/// The name in the terminal's hold of the memory pane `pane`'s history
+/// is kept in (1 to the panes kept).
+pub fn history_name(pane: usize) -> alloc::string::String {
+    alloc::format!("history.{pane}")
+}
+
+#[cfg(test)]
+mod history {
+    use super::{histories_gone, history_name, history_stale};
+
+    #[test]
+    fn a_room_is_written_again_only_when_its_text_may_differ() {
+        assert!(!history_stale(false, Some(7), 7), "the same pane, nothing new: left as it is");
+        assert!(history_stale(true, Some(7), 7), "its text changed");
+        assert!(history_stale(false, Some(6), 7), "another pane's");
+        assert!(history_stale(false, None, 7), "written for none (new, or come back from a crash)");
+        assert_eq!(histories_gone(1, 3), 1..3, "one pane kept: the second and third rooms go");
+        assert_eq!(histories_gone(3, 3), 3..3);
+        assert_eq!(histories_gone(0, 3), 0..3);
+        assert_eq!(histories_gone(5, 3), 3..3, "more panes than rooms: none go");
+    }
+
+    #[test]
+    fn a_room_is_named_by_its_pane() {
+        assert_eq!(history_name(2), "history.2");
+    }
+}
+
 #[cfg(test)]
 mod shells {
     use super::{next_shell, read_shell, shell_id, shell_name, shells_back, write_shells};

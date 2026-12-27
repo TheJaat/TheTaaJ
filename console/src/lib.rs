@@ -260,8 +260,10 @@ const DIRECT_PROBES: usize = 32;
 /// (k270-more-1): the link to the terminal's own history past this one
 /// (`Deep`), at the grid's end - a blank screen, once. 16
 /// (k270-more-2): a cell's marks kept in the history (bytes 0x82-0x84,
-/// read as U+FFFD before) - a blank screen, once.
-pub const LAYOUT: u32 = 0x5447_0010;
+/// read as U+FFFD before) - a blank screen, once. 17 (small-term-1):
+/// the history's rows numbered (`Grid::history_numbers`: rows pushed
+/// ever, and an epoch), at the grid's end - a blank screen, once.
+pub const LAYOUT: u32 = 0x5447_0011;
 
 /// The cursor's shape a program asked for (DECSCUSR, `CSI Ps SP q`;
 /// term-27): what `Grid::cursor_style` gives, with whether it blinks.
@@ -1261,9 +1263,11 @@ impl History {
 /// characters compared, in order, as far as they lie inside the row. A
 /// match running past the row (across a wrap) is left to `match_at`.
 /// On the stack: the kernel's console has no heap.
-struct Quick<'a> {
-    needle: &'a [char],
+struct Quick {
+    /// The needle's first characters as compared (`Folded`, full case
+    /// folding; its marks left out), and how many.
     folded: [char; QUICK_CHARS],
+    count: usize,
     cells: [Option<char>; MAX_COLUMNS],
     /// The row's cells read (at most the screen's width); None: not a
     /// history line - every column may start a match.
@@ -1273,30 +1277,41 @@ struct Quick<'a> {
 /// How many of the needle's characters the quick look compares.
 const QUICK_CHARS: usize = 8;
 
-impl<'a> Quick<'a> {
-    fn new(needle: &'a [char]) -> Quick<'a> {
-        Quick { needle, folded: core::array::from_fn(|j| needle.get(j).map_or(' ', |&c| fold(c))), cells: [None; MAX_COLUMNS], n: None }
+impl Quick {
+    fn new(needle: &[char]) -> Quick {
+        let mut quick = Quick { folded: [' '; QUICK_CHARS], count: 0, cells: [None; MAX_COLUMNS], n: None };
+        for (base, _) in Units(needle) {
+            for c in Folded::of(base) {
+                if quick.count == QUICK_CHARS {
+                    return quick;
+                }
+                quick.folded[quick.count] = c;
+                quick.count += 1;
+            }
+        }
+        quick
     }
 
-    /// Whether the needle's `j`th character is `c`, as `match_at` asks.
-    fn same(&self, c: char, j: usize) -> bool {
-        c == self.needle[j] || fold(c) == self.folded[j]
-    }
-
-    /// Whether a match may start at `column` of the line read.
+    /// Whether a match may start at `column` of the line read. A cell
+    /// whose character folds to more than one (small-term-1: "ß" as
+    /// "ss") ends the quick look with a yes: `match_at` decides.
     fn may_start(&self, column: usize) -> bool {
         let Some(n) = self.n else { return true };
         if column >= n {
             // A blank past the row's text (a line that ends there).
-            return self.same(' ', 0);
+            return self.count == 0 || self.folded[0] == ' ';
         }
         let mut at = column;
-        for j in 0..self.needle.len().min(QUICK_CHARS) {
+        for j in 0..self.count {
             if at >= n {
                 return true;
             }
             let Some(c) = self.cells[at] else { return false };
-            if !self.same(c, j) {
+            let folded = Folded::of(c);
+            if folded.len() > 1 {
+                return true;
+            }
+            if folded.first() != Some(self.folded[j]) {
                 return false;
             }
             at += 1;
@@ -1317,9 +1332,11 @@ impl<'a> Quick<'a> {
 /// lowercase one: the Greek final sigma and symbol forms, the micro
 /// sign, the long s,
 /// the Cyrillic old forms (U+1C80-1C88), the iota subscript. A letter
-/// whose lowercase is two characters (U+0130, I with a dot) is itself;
-/// so is "ß" against "ss" (full folding, which changes a match's length)
-/// and Turkish's dotless i (a language's own rule, not Unicode's).
+/// whose lowercase is two characters (U+0130, I with a dot) is itself
+/// here, and Turkish's dotless i is left alone (a language's own rule,
+/// not Unicode's). The search folds fully since small-term-1: "ß" as
+/// "ss", U+0130 as "i" and a dot above - `Folded`, which gives
+/// `FULL_FOLD`'s two or three characters and this one's otherwise.
 pub fn fold(c: char) -> char {
     if c.is_ascii() {
         return c.to_ascii_lowercase();
@@ -1355,8 +1372,254 @@ pub fn fold(c: char) -> char {
     }
 }
 
+/// A character as the search compares it (small-term-1, K274): Unicode's
+/// full case folding - the one to three characters it folds to: "ß" and
+/// "ẞ" as "ss", "ﬁ" as "fi", "ŉ" as "ʼn" (`FULL_FOLD`); else `fold`'s
+/// one. A match may so cover fewer or more cells than the needle has
+/// characters ("STRASSE" finds "Straße").
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct Folded {
+    chars: [char; 3],
+    /// How many of `chars` are left (taken from the front by `next`).
+    count: u8,
+    at: u8,
+}
+
+impl Folded {
+    const NONE: Folded = Folded { chars: [' '; 3], count: 0, at: 0 };
+
+    fn of(c: char) -> Folded {
+        // ASCII, most text: no table to look in (the first entry is ß).
+        if c < FULL_FOLD[0].0 {
+            return Folded { chars: [fold(c), ' ', ' '], count: 1, at: 0 };
+        }
+        match FULL_FOLD.binary_search_by_key(&c, |&(from, _)| from) {
+            Ok(k) => {
+                let chars = FULL_FOLD[k].1;
+                Folded { chars, count: if chars[2] == '\0' { 2 } else { 3 }, at: 0 }
+            }
+            Err(_) => Folded { chars: [fold(c), ' ', ' '], count: 1, at: 0 },
+        }
+    }
+
+    fn len(&self) -> usize {
+        usize::from(self.count - self.at)
+    }
+
+    fn first(&self) -> Option<char> {
+        (self.at < self.count).then(|| self.chars[usize::from(self.at)])
+    }
+}
+
+impl Iterator for Folded {
+    type Item = char;
+    fn next(&mut self) -> Option<char> {
+        let c = self.first()?;
+        self.at += 1;
+        Some(c)
+    }
+}
+
+/// CaseFolding.txt's F mappings (Unicode 16.0.0, as Python's str.casefold):
+/// a character and the two or three it folds to, sorted. Written by
+/// tools/full-fold.py.
+const FULL_FOLD: [(char, [char; 3]); 104] = [
+    ('\u{DF}', ['\u{73}', '\u{73}', '\0']),
+    ('\u{130}', ['\u{69}', '\u{307}', '\0']),
+    ('\u{149}', ['\u{2BC}', '\u{6E}', '\0']),
+    ('\u{1F0}', ['\u{6A}', '\u{30C}', '\0']),
+    ('\u{390}', ['\u{3B9}', '\u{308}', '\u{301}']),
+    ('\u{3B0}', ['\u{3C5}', '\u{308}', '\u{301}']),
+    ('\u{587}', ['\u{565}', '\u{582}', '\0']),
+    ('\u{1E96}', ['\u{68}', '\u{331}', '\0']),
+    ('\u{1E97}', ['\u{74}', '\u{308}', '\0']),
+    ('\u{1E98}', ['\u{77}', '\u{30A}', '\0']),
+    ('\u{1E99}', ['\u{79}', '\u{30A}', '\0']),
+    ('\u{1E9A}', ['\u{61}', '\u{2BE}', '\0']),
+    ('\u{1E9E}', ['\u{73}', '\u{73}', '\0']),
+    ('\u{1F50}', ['\u{3C5}', '\u{313}', '\0']),
+    ('\u{1F52}', ['\u{3C5}', '\u{313}', '\u{300}']),
+    ('\u{1F54}', ['\u{3C5}', '\u{313}', '\u{301}']),
+    ('\u{1F56}', ['\u{3C5}', '\u{313}', '\u{342}']),
+    ('\u{1F80}', ['\u{1F00}', '\u{3B9}', '\0']),
+    ('\u{1F81}', ['\u{1F01}', '\u{3B9}', '\0']),
+    ('\u{1F82}', ['\u{1F02}', '\u{3B9}', '\0']),
+    ('\u{1F83}', ['\u{1F03}', '\u{3B9}', '\0']),
+    ('\u{1F84}', ['\u{1F04}', '\u{3B9}', '\0']),
+    ('\u{1F85}', ['\u{1F05}', '\u{3B9}', '\0']),
+    ('\u{1F86}', ['\u{1F06}', '\u{3B9}', '\0']),
+    ('\u{1F87}', ['\u{1F07}', '\u{3B9}', '\0']),
+    ('\u{1F88}', ['\u{1F00}', '\u{3B9}', '\0']),
+    ('\u{1F89}', ['\u{1F01}', '\u{3B9}', '\0']),
+    ('\u{1F8A}', ['\u{1F02}', '\u{3B9}', '\0']),
+    ('\u{1F8B}', ['\u{1F03}', '\u{3B9}', '\0']),
+    ('\u{1F8C}', ['\u{1F04}', '\u{3B9}', '\0']),
+    ('\u{1F8D}', ['\u{1F05}', '\u{3B9}', '\0']),
+    ('\u{1F8E}', ['\u{1F06}', '\u{3B9}', '\0']),
+    ('\u{1F8F}', ['\u{1F07}', '\u{3B9}', '\0']),
+    ('\u{1F90}', ['\u{1F20}', '\u{3B9}', '\0']),
+    ('\u{1F91}', ['\u{1F21}', '\u{3B9}', '\0']),
+    ('\u{1F92}', ['\u{1F22}', '\u{3B9}', '\0']),
+    ('\u{1F93}', ['\u{1F23}', '\u{3B9}', '\0']),
+    ('\u{1F94}', ['\u{1F24}', '\u{3B9}', '\0']),
+    ('\u{1F95}', ['\u{1F25}', '\u{3B9}', '\0']),
+    ('\u{1F96}', ['\u{1F26}', '\u{3B9}', '\0']),
+    ('\u{1F97}', ['\u{1F27}', '\u{3B9}', '\0']),
+    ('\u{1F98}', ['\u{1F20}', '\u{3B9}', '\0']),
+    ('\u{1F99}', ['\u{1F21}', '\u{3B9}', '\0']),
+    ('\u{1F9A}', ['\u{1F22}', '\u{3B9}', '\0']),
+    ('\u{1F9B}', ['\u{1F23}', '\u{3B9}', '\0']),
+    ('\u{1F9C}', ['\u{1F24}', '\u{3B9}', '\0']),
+    ('\u{1F9D}', ['\u{1F25}', '\u{3B9}', '\0']),
+    ('\u{1F9E}', ['\u{1F26}', '\u{3B9}', '\0']),
+    ('\u{1F9F}', ['\u{1F27}', '\u{3B9}', '\0']),
+    ('\u{1FA0}', ['\u{1F60}', '\u{3B9}', '\0']),
+    ('\u{1FA1}', ['\u{1F61}', '\u{3B9}', '\0']),
+    ('\u{1FA2}', ['\u{1F62}', '\u{3B9}', '\0']),
+    ('\u{1FA3}', ['\u{1F63}', '\u{3B9}', '\0']),
+    ('\u{1FA4}', ['\u{1F64}', '\u{3B9}', '\0']),
+    ('\u{1FA5}', ['\u{1F65}', '\u{3B9}', '\0']),
+    ('\u{1FA6}', ['\u{1F66}', '\u{3B9}', '\0']),
+    ('\u{1FA7}', ['\u{1F67}', '\u{3B9}', '\0']),
+    ('\u{1FA8}', ['\u{1F60}', '\u{3B9}', '\0']),
+    ('\u{1FA9}', ['\u{1F61}', '\u{3B9}', '\0']),
+    ('\u{1FAA}', ['\u{1F62}', '\u{3B9}', '\0']),
+    ('\u{1FAB}', ['\u{1F63}', '\u{3B9}', '\0']),
+    ('\u{1FAC}', ['\u{1F64}', '\u{3B9}', '\0']),
+    ('\u{1FAD}', ['\u{1F65}', '\u{3B9}', '\0']),
+    ('\u{1FAE}', ['\u{1F66}', '\u{3B9}', '\0']),
+    ('\u{1FAF}', ['\u{1F67}', '\u{3B9}', '\0']),
+    ('\u{1FB2}', ['\u{1F70}', '\u{3B9}', '\0']),
+    ('\u{1FB3}', ['\u{3B1}', '\u{3B9}', '\0']),
+    ('\u{1FB4}', ['\u{3AC}', '\u{3B9}', '\0']),
+    ('\u{1FB6}', ['\u{3B1}', '\u{342}', '\0']),
+    ('\u{1FB7}', ['\u{3B1}', '\u{342}', '\u{3B9}']),
+    ('\u{1FBC}', ['\u{3B1}', '\u{3B9}', '\0']),
+    ('\u{1FC2}', ['\u{1F74}', '\u{3B9}', '\0']),
+    ('\u{1FC3}', ['\u{3B7}', '\u{3B9}', '\0']),
+    ('\u{1FC4}', ['\u{3AE}', '\u{3B9}', '\0']),
+    ('\u{1FC6}', ['\u{3B7}', '\u{342}', '\0']),
+    ('\u{1FC7}', ['\u{3B7}', '\u{342}', '\u{3B9}']),
+    ('\u{1FCC}', ['\u{3B7}', '\u{3B9}', '\0']),
+    ('\u{1FD2}', ['\u{3B9}', '\u{308}', '\u{300}']),
+    ('\u{1FD3}', ['\u{3B9}', '\u{308}', '\u{301}']),
+    ('\u{1FD6}', ['\u{3B9}', '\u{342}', '\0']),
+    ('\u{1FD7}', ['\u{3B9}', '\u{308}', '\u{342}']),
+    ('\u{1FE2}', ['\u{3C5}', '\u{308}', '\u{300}']),
+    ('\u{1FE3}', ['\u{3C5}', '\u{308}', '\u{301}']),
+    ('\u{1FE4}', ['\u{3C1}', '\u{313}', '\0']),
+    ('\u{1FE6}', ['\u{3C5}', '\u{342}', '\0']),
+    ('\u{1FE7}', ['\u{3C5}', '\u{308}', '\u{342}']),
+    ('\u{1FF2}', ['\u{1F7C}', '\u{3B9}', '\0']),
+    ('\u{1FF3}', ['\u{3C9}', '\u{3B9}', '\0']),
+    ('\u{1FF4}', ['\u{3CE}', '\u{3B9}', '\0']),
+    ('\u{1FF6}', ['\u{3C9}', '\u{342}', '\0']),
+    ('\u{1FF7}', ['\u{3C9}', '\u{342}', '\u{3B9}']),
+    ('\u{1FFC}', ['\u{3C9}', '\u{3B9}', '\0']),
+    ('\u{FB00}', ['\u{66}', '\u{66}', '\0']),
+    ('\u{FB01}', ['\u{66}', '\u{69}', '\0']),
+    ('\u{FB02}', ['\u{66}', '\u{6C}', '\0']),
+    ('\u{FB03}', ['\u{66}', '\u{66}', '\u{69}']),
+    ('\u{FB04}', ['\u{66}', '\u{66}', '\u{6C}']),
+    ('\u{FB05}', ['\u{73}', '\u{74}', '\0']),
+    ('\u{FB06}', ['\u{73}', '\u{74}', '\0']),
+    ('\u{FB13}', ['\u{574}', '\u{576}', '\0']),
+    ('\u{FB14}', ['\u{574}', '\u{565}', '\0']),
+    ('\u{FB15}', ['\u{574}', '\u{56B}', '\0']),
+    ('\u{FB16}', ['\u{57E}', '\u{576}', '\0']),
+    ('\u{FB17}', ['\u{574}', '\u{56D}', '\0']),
+];
+
+/// Whether a needle's marks are a cell's (small-term-1): the same, in the
+/// same order. Marks have no case.
+fn same_marks(wanted: &[char], cell: &[char]) -> bool {
+    wanted == cell
+}
+
+/// A needle's characters as the search reads them (small-term-1, K274):
+/// each with the marks typed after it (`script::cells` 0, what the grid
+/// puts in a character's cell with it). A mark with nothing before it is
+/// a character of its own, as the grid gives it a cell of its own.
+struct Units<'a>(&'a [char]);
+
+impl<'a> Iterator for Units<'a> {
+    type Item = (char, &'a [char]);
+    fn next(&mut self) -> Option<(char, &'a [char])> {
+        let (&base, rest) = self.0.split_first()?;
+        let marks = rest.iter().take_while(|&&c| script::cells(c) == 0).count();
+        self.0 = &rest[marks..];
+        Some((base, &rest[..marks]))
+    }
+}
+
 /// `ESC [ row ; column R`, the answer to CSI 6 n (term-6), into `out`: its
 /// length.
+/// A history room's mark (`Grid::kept_rows`, small-term-1).
+const KEPT_ROWS_MAGIC: &[u8; 4] = b"TPH2";
+/// A history room's header: the mark, the epoch (u32), the first row's
+/// number (u64), the rows (u32); each row then its length (u32, with
+/// KEPT_GOES_ON for a row that goes on in the next) and its bytes.
+pub const KEPT_ROWS_HEADER: usize = 20;
+const KEPT_GOES_ON: u32 = 1 << 31;
+/// A slot's header (`Grid::kept_slot`): the epoch (u32), the number of
+/// its first line (u64).
+pub const KEPT_SLOT_HEADER: usize = 12;
+
+/// A pane's text after a crash (small-term-1): the history room's rows
+/// numbered below the slot's first line, then the slot's text - given
+/// to `put` in pieces, a row's end as `kept_text` ends it ("\r\n", or
+/// nothing for a row that goes on in the next), so the two meet with
+/// exactly one line break or none. The room only if it reads whole and
+/// is of the slot's epoch; a gap between them (rows the slot does not
+/// reach back to, the room written too long before) is a line's end.
+/// Both read untrusted, as memory a crashed terminal wrote: any bytes
+/// give an answer, never a panic, in one pass. Returns the bytes put,
+/// and how many of the room's rows were used.
+pub fn join_kept(room: &[u8], slot: &[u8], mut put: impl FnMut(&[u8])) -> (usize, usize) {
+    let Some(header) = slot.get(..KEPT_SLOT_HEADER) else { return (0, 0) };
+    let epoch = u32::from_le_bytes([header[0], header[1], header[2], header[3]]);
+    let first = u64::from_le_bytes(header[4..12].try_into().unwrap_or([0; 8]));
+    let text = &slot[KEPT_SLOT_HEADER..];
+    let (mut size, mut used) = (0, 0);
+    let mut put = |bytes: &[u8]| {
+        size += bytes.len();
+        put(bytes);
+    };
+    if room.get(..4) == Some(&KEPT_ROWS_MAGIC[..]) && room.len() >= KEPT_ROWS_HEADER && u32::from_le_bytes([room[4], room[5], room[6], room[7]]) == epoch {
+        let oldest = u64::from_le_bytes(room[8..16].try_into().unwrap_or([0; 8]));
+        let count = u32::from_le_bytes([room[16], room[17], room[18], room[19]]);
+        let mut at = KEPT_ROWS_HEADER;
+        // The last row put: whether it goes on, and its number.
+        let mut last: Option<(bool, u64)> = None;
+        for k in 0..u64::from(count) {
+            let number = oldest.wrapping_add(k);
+            if number >= first || number < oldest {
+                break;
+            }
+            let Some(word) = room.get(at..at + 4) else { break };
+            let word = u32::from_le_bytes([word[0], word[1], word[2], word[3]]);
+            let length = (word & !KEPT_GOES_ON) as usize;
+            let Some(row) = room.get(at + 4..(at + 4).saturating_add(length)) else { break };
+            put(row);
+            let goes_on = word & KEPT_GOES_ON != 0;
+            if !goes_on {
+                put(b"\r\n");
+            }
+            last = Some((goes_on, number));
+            used += 1;
+            at += 4 + length;
+        }
+        // A row that went on into one not put: ended here.
+        if let Some((true, number)) = last {
+            if number.wrapping_add(1) != first {
+                put(b"\r\n");
+            }
+        }
+    }
+    put(text);
+    (size, used)
+}
+
 /// `value` in decimal digits, written at the end of `buffer`: the
 /// digits' slice (term-22's colour answers).
 fn decimal(mut value: u64, buffer: &mut [u8; 20]) -> &[u8] {
@@ -1627,6 +1890,17 @@ pub struct Grid {
     /// never followed after a crash - `adopt` and `reset` forget it - so
     /// what outlives the terminal is the kept history alone.
     deep: DeepLink,
+    /// Rows pushed into the history, ever (small-term-1): with the
+    /// history's length, the number of its oldest row - so a copy of the
+    /// history written at one time and one of the newest text written at
+    /// another can be put together without a row twice
+    /// (`kept_rows`, `kept_slot`, `join_kept`). Any value is sound.
+    pushed: u64,
+    /// Bumped whenever the history's rows change other than by new ones
+    /// pushed and the oldest dropped (small-term-1): wrapped again,
+    /// cleared, its newest row ended, a smaller budget, a reset. Rows of
+    /// two epochs are not numbered alike. Any value is sound.
+    epoch: u32,
 }
 
 /// Where a grid's `Deep` is (k270-more-1): an address in the terminal's
@@ -1868,6 +2142,8 @@ impl Grid {
             scrolls: 0,
             stops: [0; STOP_WORDS],
             deep: DeepLink::NONE,
+            pushed: 0,
+            epoch: 0,
         }
     }
 
@@ -1907,6 +2183,7 @@ impl Grid {
         self.main_size = [0; 2];
         (self.wrapped, self.main_wrapped) = ([0; MAX_ROWS], [0; MAX_ROWS]);
         self.history.clear();
+        self.epoch = self.epoch.wrapping_add(1);
         // Whatever the memory held (k270-more-1): a terminal attaches its
         // own history again.
         self.deep = DeepLink::NONE;
@@ -1996,6 +2273,7 @@ impl Grid {
             }
             if !self.history.sound() {
                 self.history.clear();
+                self.epoch = self.epoch.wrapping_add(1);
             }
             for wrapped in self.wrapped.iter_mut() {
                 *wrapped = (*wrapped).min(columns as u32 + 1);
@@ -2033,6 +2311,7 @@ impl Grid {
             self.set_stop(column, DEFAULT_STOPS[column / 64] & 1 << (column % 64) != 0);
         }
         if columns != self.columns && !self.alternate() && self.reflow_fits() {
+            self.epoch = self.epoch.wrapping_add(1);
             self.reflow(columns, rows);
             (self.columns, self.rows) = (columns, rows);
             (self.top, self.bottom) = (0, (rows - 1) as u32);
@@ -2706,8 +2985,12 @@ impl Grid {
     /// smaller one, at once. Nothing without one.
     #[cfg(any(test, feature = "deep"))]
     pub fn set_scrollback(&mut self, bytes: usize) {
+        let before = self.deep_len();
         if let Some(deep) = Grid::deep_mut(self.deep) {
             deep.set_budget(bytes);
+        }
+        if self.deep_len() != before {
+            self.epoch = self.epoch.wrapping_add(1);
         }
     }
 
@@ -2811,19 +3094,27 @@ impl Grid {
     /// push`, `rewrap`): the attached `Deep`, its looks settled with this
     /// grid's colours and links; else nothing, and the row is gone.
     /// `lent`: it leaves because the text is wrapped again (a resize), not
-    /// because new text came (`Deep::take`, k270-more-2).
-    fn spill_to<'a>(link: DeepLink, direct: &'a [u32; DIRECT_COLOURS], links: &'a [LinkEntry; LINKS], lent: bool) -> impl FnMut(&[u8; HISTORY_BYTES], usize) + use<'a> {
+    /// because new text came (`Deep::take`, k270-more-2). `lost`, if
+    /// given, is set when a row could not be taken (one bigger than the
+    /// budget) while the `Deep` still holds older rows: a row gone from
+    /// the middle, so the older rows' numbers moved (small-term-1: the
+    /// caller bumps the epoch).
+    fn spill_to<'a>(link: DeepLink, direct: &'a [u32; DIRECT_COLOURS], links: &'a [LinkEntry; LINKS], lent: bool, lost: Option<&'a core::cell::Cell<bool>>) -> impl FnMut(&[u8; HISTORY_BYTES], usize) + use<'a> {
         #[cfg(any(test, feature = "deep"))]
         {
             move |ring: &[u8; HISTORY_BYTES], start: usize| {
                 if let Some(deep) = Grid::deep_mut(link) {
-                    deep.take(ring, start, |look| settled(look, direct, links), lent);
+                    if !deep.take(ring, start, |look| settled(look, direct, links), lent) && !deep.is_empty() {
+                        if let Some(lost) = lost {
+                            lost.set(true);
+                        }
+                    }
                 }
             }
         }
         #[cfg(not(any(test, feature = "deep")))]
         {
-            let _ = (link, direct, links, lent);
+            let _ = (link, direct, links, lent, lost);
             |_: &[u8; HISTORY_BYTES], _: usize| {}
         }
     }
@@ -2832,6 +3123,7 @@ impl Grid {
     /// could not take it with the screen): the kept history's newest row,
     /// or when it has none the terminal's own newest line.
     pub(crate) fn end_history_line(&mut self) {
+        self.epoch = self.epoch.wrapping_add(1);
         self.history.end_newest();
         #[cfg(any(test, feature = "deep"))]
         if self.history.len() == 0 {
@@ -2843,6 +3135,7 @@ impl Grid {
 
     /// The whole history dropped (`CSI 3 J`): the terminal's own too.
     fn clear_history(&mut self) {
+        self.epoch = self.epoch.wrapping_add(1);
         self.history.clear();
         #[cfg(any(test, feature = "deep"))]
         if let Some(deep) = Grid::deep_mut(self.deep) {
@@ -2990,6 +3283,11 @@ impl Grid {
     /// Before term-28 the terminal kept the text alone, a wide
     /// character's second cell written as a space after it.
     pub fn kept_text(&self, out: &mut [u8]) -> usize {
+        self.kept_text_from(out).0
+    }
+
+    /// `kept_text`, and the first line it wrote (of `lines`).
+    fn kept_text_from(&self, out: &mut [u8]) -> (usize, usize) {
         let mut last = self.lines();
         while last > 0 && self.kept_line(last - 1, &mut |_| {}) == 0 {
             last -= 1;
@@ -3017,7 +3315,86 @@ impl Grid {
                 at += end.len();
             }
         }
+        (at, first)
+    }
+
+    /// The history's rows as numbered (small-term-1): the epoch, and the
+    /// number of its oldest row - rows pushed ever, less those it holds.
+    /// The alternate screen shown or not.
+    pub fn history_numbers(&self) -> (u32, u64) {
+        (self.epoch, self.pushed.wrapping_sub((self.history.len() + self.deep_len()) as u64))
+    }
+
+    /// The history's newest rows that fit, written into `out` for a crash
+    /// (small-term-1: a pane's history room) - each row whole, as
+    /// `kept_text` writes it, after a header saying the epoch and the
+    /// first row's number (`history_numbers`): `join_kept` puts them
+    /// before the newest text (`kept_slot`) written at another time,
+    /// without a row twice. The screen's rows are not in it: they still
+    /// change. Its mark is cleared first and set last, so a crash in
+    /// the middle leaves nothing to read. Bytes written; 0 (and nothing
+    /// in a room too small for the header; 0 with `out` left as it was in
+    /// the alternate screen, whose history is not shown - the caller
+    /// writes it again later (its rows are still numbered alike).
+    pub fn kept_rows(&self, out: &mut [u8]) -> usize {
+        if out.len() < KEPT_ROWS_HEADER {
+            if let Some(mark) = out.get_mut(..4) {
+                mark.fill(0);
+            }
+            return 0;
+        }
+        if self.alternate() {
+            return 0;
+        }
+        out[..4].fill(0);
+        core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+        let history = self.history_len();
+        let room = out.len() - KEPT_ROWS_HEADER;
+        let (mut from, mut size) = (history, 0);
+        while from > 0 {
+            let more = 4 + self.kept_line(from - 1, &mut |_| {});
+            if size + more > room {
+                break;
+            }
+            size += more;
+            from -= 1;
+        }
+        let mut at = KEPT_ROWS_HEADER;
+        for n in from..history {
+            let word = at;
+            at += 4;
+            let length = self.kept_line(n, &mut |bytes| {
+                out[at..at + bytes.len()].copy_from_slice(bytes);
+                at += bytes.len();
+            });
+            let goes_on = if self.goes_on(n).is_some() { KEPT_GOES_ON } else { 0 };
+            out[word..word + 4].copy_from_slice(&(length as u32 | goes_on).to_le_bytes());
+        }
+        let (epoch, oldest) = self.history_numbers();
+        out[4..8].copy_from_slice(&epoch.to_le_bytes());
+        out[8..16].copy_from_slice(&oldest.wrapping_add(from as u64).to_le_bytes());
+        out[16..20].copy_from_slice(&((history - from) as u32).to_le_bytes());
+        core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+        out[..4].copy_from_slice(KEPT_ROWS_MAGIC);
         at
+    }
+
+    /// `kept_text` after a header saying the epoch and the number of its
+    /// first line (small-term-1: a pane's slot): what `join_kept` puts
+    /// after a history room's older rows. In the alternate screen its
+    /// lines are numbered after every row of the history (they are the
+    /// program's screen, not the history's). Bytes written; 0 if `out`
+    /// has no room for the header.
+    pub fn kept_slot(&self, out: &mut [u8]) -> usize {
+        if out.len() < KEPT_SLOT_HEADER {
+            return 0;
+        }
+        let (length, first) = self.kept_text_from(&mut out[KEPT_SLOT_HEADER..]);
+        let (epoch, oldest) = self.history_numbers();
+        let number = if self.alternate() { u64::MAX } else { oldest.wrapping_add(first as u64) };
+        out[..4].copy_from_slice(&epoch.to_le_bytes());
+        out[4..12].copy_from_slice(&number.to_le_bytes());
+        KEPT_SLOT_HEADER + length
     }
 
     /// What follows line `line` in `kept_text`: nothing if it goes on.
@@ -3150,21 +3527,55 @@ impl Grid {
     /// wide one - so "日本" covers four. None where it is not, and where
     /// `column` is a wide character's second cell (no match starts in
     /// the middle of a character).
+    ///
+    /// Letters are compared by Unicode's full case folding (`Folded`,
+    /// small-term-1): "ss" finds "ß", and "ß" finds "ss". A match starts
+    /// and ends on a cell's edge: "s" does not find half of "ß". A
+    /// needle's character typed with marks (small-term-1) is found only
+    /// in a cell of its own with the same marks, in order ("é" as e and
+    /// U+0301 is not "e" alone); one typed without finds the character
+    /// whatever marks its cell has, as before.
     fn match_at(&self, needle: &[char], line: usize, column: usize) -> Option<usize> {
-        let same = |a: char, b: char| a == b || fold(a) == fold(b);
         let mut cells = 0;
-        for &c in needle {
-            let (l, at) = self.walk(line, column + cells)?;
-            if !same(self.line_cell(l, at)?, c) {
+        // What is left of the last cell's folded character, and its marks.
+        let mut pending = Folded::NONE;
+        let mut marks = ([' '; MARKS_EACH], 0usize);
+        for (base, wanted) in Units(needle) {
+            if !wanted.is_empty() && pending.len() > 0 {
                 return None;
             }
-            cells += 1;
-            // A wide character's second cell, if one follows: the match's.
-            if self.walk(line, column + cells).is_some_and(|(l, at)| self.line_cell(l, at).is_none()) {
-                cells += 1;
+            for c in Folded::of(base) {
+                if pending.len() == 0 {
+                    let (l, at) = self.walk(line, column + cells)?;
+                    let (next, its_marks) = self.line_cell_marks(l, at)?;
+                    (pending, marks) = (Folded::of(next), its_marks);
+                    cells += 1;
+                    // A wide character's second cell, if one follows: the match's.
+                    if self.walk(line, column + cells).is_some_and(|(l, at)| self.line_cell(l, at).is_none()) {
+                        cells += 1;
+                    }
+                }
+                if pending.next() != Some(c) {
+                    return None;
+                }
+            }
+            if !wanted.is_empty() && (pending.len() > 0 || !same_marks(wanted, &marks.0[..marks.1])) {
+                return None;
             }
         }
-        Some(cells)
+        (pending.len() == 0 && cells > 0).then_some(cells)
+    }
+
+    /// `line_cell`, with the cell's marks (small-term-1).
+    fn line_cell_marks(&self, line: usize, column: usize) -> Option<(char, ([char; MARKS_EACH], usize))> {
+        let history = self.history_len();
+        if column >= self.columns || line >= history + self.rows {
+            return Some((' ', ([' '; MARKS_EACH], 0)));
+        }
+        match self.shown(history, column, line).0 {
+            Cell::Char { c, marks, count } => Some((c, (marks, count))),
+            Cell::WideTail => None,
+        }
     }
 
     /// The cells a match of `needle` found at `column` of line `line`
@@ -3192,7 +3603,10 @@ impl Grid {
     pub fn matches_on(&self, needle: &[char], line: usize, mut found: impl FnMut(usize, usize, bool)) {
         // A match covers at most two cells a character (term-26: wide
         // ones), so no match begun further above than that reaches here.
-        let most = needle.len().saturating_mul(2);
+        // Each of the needle's characters folds to one to three
+        // (small-term-1: "ﬃ" finds "ffi"), each matching a cell or a wide
+        // character's two (marks take none).
+        let most: usize = Units(needle).map(|(base, _)| Folded::of(base).len().saturating_mul(2)).sum();
         if most == 0 || line >= self.lines() {
             return;
         }
@@ -4553,7 +4967,14 @@ impl Grid {
             n -= 1;
         }
         let resolve = |v: u32| entry_marks(marks, v);
-        self.history.push_spilling(n, |k| (cells[k], attrs[k]), Grid::spill_to(self.deep, &self.direct, &self.links, false), &resolve);
+        let lost = core::cell::Cell::new(false);
+        self.history.push_spilling(n, |k| (cells[k], attrs[k]), Grid::spill_to(self.deep, &self.direct, &self.links, false, Some(&lost)), &resolve);
+        self.pushed = self.pushed.wrapping_add(1);
+        // A row lost between the terminal's history and the kept one:
+        // the older rows' numbers moved (small-term-1).
+        if lost.get() {
+            self.epoch = self.epoch.wrapping_add(1);
+        }
         if more {
             self.history.mark_newest();
         }
@@ -5357,14 +5778,14 @@ mod tests {
         let find = |g: &Grid, text: &str| g.find(&text.chars().collect::<Vec<_>>(), (usize::MAX, 0), true);
         assert_eq!(find(&g, "οδυσσευς"), Some((0, 0)), "Greek, the final sigma too");
         assert_eq!(find(&g, "ПРИВЕТ"), Some((0, 9)), "Cyrillic");
-        assert_eq!(find(&g, "STRASSE"), None, "ß is not ss: that would change a match's length");
+        assert_eq!(find(&g, "STRASSE"), Some((0, 16)), "ß is ss (small-term-1: full case folding)");
         assert_eq!(find(&g, "STRAẞE"), Some((0, 16)), "capital sharp s folds to ß");
         assert_eq!(find(&g, "\u{212A}ELVIN"), Some((1, 0)), "the Kelvin sign is a K");
         assert_eq!(find(&g, "SUN"), Some((1, 7)), "the long s is an s");
         assert_eq!(fold('\u{B5}'), fold('Μ'), "the micro sign is a mu");
         assert_eq!(find(&g, "ǄEMAL"), Some((1, 11)), "a titlecase digraph");
         assert_eq!(find(&g, "ꭰ"), Some((1, 17)), "Cherokee's small letters fold to its capitals");
-        assert_eq!(find(&g, "istanbul"), None, "İ folds to two characters: itself");
+        assert_eq!(find(&g, "istanbul"), None, "İ folds to i and a dot above: not i alone");
         assert_eq!(find(&g, "İSTANBUL"), Some((2, 0)));
         // Every character folds to one that folds to itself: the fold is
         // stable, so either side of a comparison may be folded first.
@@ -5373,6 +5794,75 @@ mod tests {
         }
         // The count (term-find-count-1) agrees with the search.
         assert_eq!(g.count(&"σ".chars().collect::<Vec<_>>(), None, 100).total, 3);
+    }
+
+    #[test]
+    fn a_search_folds_a_letter_to_several_and_compares_marks() {
+        // small-term-1 (K274): full case folding - a match may cover
+        // fewer or more cells than the needle's characters - and a
+        // needle's marks compared with a cell's.
+        let mut g = grid(40, 4);
+        write(&mut g, "Straße STRASSE ﬁle\r\ncafe\u{301} cafe e\u{301}\u{302} ǰ\r\nŉ x");
+        let find = |g: &Grid, text: &str| g.find(&text.chars().collect::<Vec<_>>(), (usize::MAX, 0), true);
+        let every = |g: &Grid, text: &str| {
+            let needle: Vec<char> = text.chars().collect();
+            let mut all = Vec::new();
+            let mut from = (0, usize::MAX);
+            while let Some(found) = g.find(&needle, from, false) {
+                all.push((found, g.match_cells(&needle, found.0, found.1)));
+                from = found;
+            }
+            all
+        };
+        assert_eq!(every(&g, "strasse"), [((0, 0), 6), ((0, 7), 7)], "ß and SS alike, ß one cell");
+        assert_eq!(every(&g, "straß"), [((0, 0), 5), ((0, 7), 6)], "ß finds SS: two cells");
+        assert_eq!(every(&g, "ẞ"), [((0, 4), 1), ((0, 11), 2)], "capital sharp s");
+        assert_eq!(every(&g, "s"), [((0, 0), 1), ((0, 7), 1), ((0, 11), 1), ((0, 12), 1)], "never half of ß");
+        assert_eq!(every(&g, "file"), [((0, 15), 3)], "the fi ligature is f and i");
+        assert_eq!(find(&g, "ﬁ"), Some((0, 15)));
+        assert_eq!(find(&g, "f"), Some((1, 7)), "not half of the ligature: the f of cafe");
+        assert_eq!(find(&g, "\u{2BC}N"), Some((2, 0)), "ŉ is ʼn");
+        assert_eq!(find(&g, "J\u{30C}"), None, "ǰ folds to j and a caron, but a typed caron is a mark: a cell's");
+        // Marks: a needle's character with marks finds only a cell with them.
+        assert_eq!(every(&g, "cafe\u{301}"), [((1, 0), 4)], "the marked e only");
+        assert_eq!(every(&g, "cafe"), [((1, 0), 4), ((1, 5), 4)], "unmarked: the base, as before");
+        assert_eq!(every(&g, "CAFÉ").len(), 0, "a precomposed é is not e and a mark (no normalising)");
+        assert_eq!(every(&g, "e\u{301}"), [((1, 3), 1)], "the cell with one mark, not the one with two");
+        assert_eq!(every(&g, "e\u{301}\u{302}"), [((1, 10), 1)], "both, in order");
+        assert_eq!(every(&g, "e\u{302}\u{301}").len(), 0, "the other order");
+        assert_eq!(every(&g, "\u{301}").len(), 0, "a mark alone is a character: no cell is one");
+        // The count agrees.
+        assert_eq!(g.count(&"ss".chars().collect::<Vec<_>>(), None, 100).total, 2, "ß and SS");
+        // A marked character starts and ends on a cell's edge.
+        let mut g = grid(10, 3);
+        write(&mut g, "\u{DF}\u{301}\r\nffiff\r\n");
+        assert_eq!(every(&g, "\u{DF}\u{301}"), [((0, 0), 1)]);
+        assert_eq!(every(&g, "SS\u{301}").len(), 0, "the marked S would start half way through ß");
+        assert_eq!(every(&g, "ẞ\u{301}").len(), 1, "the capital, marked");
+        assert_eq!(every(&g, "s\u{301}s").len(), 0, "the mark wanted half way through ß");
+        assert_eq!(every(&g, "s\u{301}").len(), 0);
+        // A match begun far up a wrapped line (two ligatures, six cells,
+        // five of them on the line above) is shown on the line below.
+        let mut g = grid(5, 3);
+        write(&mut g, "ffiffi");
+        let mut on = Vec::new();
+        g.matches_on(&['\u{FB03}', '\u{FB03}'], 1, |start, end, above| on.push((start, end, above)));
+        assert_eq!(on, [(0, 1, true)]);
+        // Wide characters: two cells each, so three of them begun four
+        // cells up are shown on the line below too.
+        let mut g = grid(5, 3);
+        write(&mut g, "x\u{4E2D}\u{4E2D}\u{4E2D}");
+        let mut on = Vec::new();
+        g.matches_on(&['\u{4E2D}'; 3], 1, |start, end, above| on.push((start, end, above)));
+        assert_eq!(on, [(0, 2, true)]);
+        // The table: sorted, and each folding stable.
+        assert!(FULL_FOLD.windows(2).all(|w| w[0].0 < w[1].0));
+        for (from, to) in FULL_FOLD {
+            assert_eq!(Folded::of(from).len(), if to[2] == '\0' { 2 } else { 3 });
+            for c in to.into_iter().filter(|&c| c != '\0') {
+                assert_eq!(Folded::of(c).collect::<Vec<_>>(), [c], "{from:?}: {c:?} folds to itself");
+            }
+        }
     }
 
     /// K274: a long line the width wrapped is searched as one - from the
@@ -6377,6 +6867,300 @@ mod tests {
         assert_eq!(newest[..], all[all.len() - newest.len()..]);
         // Nothing for an empty grid.
         assert_eq!(grid(12, 4).kept_text(&mut kept), 0);
+    }
+
+    /// small-term-1: a room written now (`kept_rows`) and a slot written
+    /// later (`kept_slot`, `slot_max` bytes of text at most), put together.
+    fn joined(room: &[u8], slot: &[u8]) -> (String, usize) {
+        let mut text = Vec::new();
+        let (size, used) = join_kept(room, slot, |b| text.extend_from_slice(b));
+        assert_eq!(size, text.len());
+        (String::from_utf8_lossy(&text).into_owned(), used)
+    }
+
+    /// The number after a room's newest row, and a slot's first line's.
+    fn room_end(room: &[u8]) -> u64 {
+        u64::from_le_bytes(room[8..16].try_into().unwrap()) + u64::from(u32::from_le_bytes(room[16..20].try_into().unwrap()))
+    }
+
+    fn slot_first(slot: &[u8]) -> u64 {
+        u64::from_le_bytes(slot[4..12].try_into().unwrap())
+    }
+
+    fn slot_of(g: &Grid, text_max: usize) -> Vec<u8> {
+        let mut slot = vec![0u8; KEPT_SLOT_HEADER + text_max];
+        let n = g.kept_slot(&mut slot);
+        slot.truncate(n);
+        slot
+    }
+
+    fn room_of(g: &Grid, size: usize) -> Vec<u8> {
+        let mut room = vec![0u8; size];
+        g.kept_rows(&mut room);
+        room
+    }
+
+    /// Everything the grid shows, as `kept_text` writes it.
+    fn all_of(g: &Grid) -> String {
+        let mut out = vec![0u8; 1 << 22];
+        let n = g.kept_text(&mut out);
+        String::from_utf8(out[..n].to_vec()).unwrap()
+    }
+
+    #[test]
+    fn a_room_and_a_later_slot_make_the_whole_text_once() {
+        // A prompt that changes between the two, a coloured line half
+        // written at the cursor, more output: the room holds only rows
+        // gone into the history, so none of that is in it twice.
+        let mut g = grid(20, 4);
+        for n in 0..30 {
+            write(&mut g, &format!("L{n}\r\n"));
+        }
+        write(&mut g, "$ ma\x1b[31mred par");
+        let room = room_of(&g, 1 << 16);
+        write(&mut g, "tial\x1b[m\r\nL30\r\n$ make\r\n");
+        for n in 31..40 {
+            write(&mut g, &format!("L{n}\r\n"));
+        }
+        write(&mut g, "$ ");
+        let slot = slot_of(&g, 160);
+        assert!(slot_first(&slot) <= room_end(&room), "the slot reaches back to the room");
+        let (text, used) = joined(&room, &slot);
+        assert!(used > 10, "{used} rows of the room");
+        assert_eq!(text, all_of(&g));
+        assert_eq!(text.matches("red partial").count(), 1);
+        // The prompt as it was when it scrolled off, and the later one.
+        assert_eq!(text.matches("$ ma").count(), 2, "{text:?}");
+        assert!(text.ends_with("L39\r\n$"), "the prompt now, once");
+        // Written at the same moment: the same, the room's rows the
+        // slot has not left out.
+        let (same, _) = joined(&room_of(&g, 1 << 16), &slot_of(&g, 40));
+        assert_eq!(same, all_of(&g));
+        // The slot alone big enough for everything: the room adds nothing.
+        let (alone, used) = joined(&room, &slot_of(&g, 1 << 16));
+        assert_eq!((alone, used), (all_of(&g), 0));
+        // A slot that does not reach back to the room (it was written too
+        // long before): the rows between are lost, never glued together.
+        let slot = slot_of(&g, 40);
+        assert!(slot_first(&slot) > room_end(&room));
+        let (text, _) = joined(&room, &slot);
+        assert!(text.contains("L26\r\nL33\r\n"), "{text:?}");
+    }
+
+    #[test]
+    fn a_slot_starting_in_a_wrapped_line_goes_on_from_the_room() {
+        let mut g = grid(10, 3);
+        for n in 0..5 {
+            write(&mut g, &format!("L{n}\r\n"));
+        }
+        // 35 characters: four rows, wrapped.
+        write(&mut g, "abcdefghijklmnopqrstuvwxyz012345678\r\n");
+        let room = room_of(&g, 1 << 16);
+        for n in 5..12 {
+            write(&mut g, &format!("L{n}\r\n"));
+        }
+        let all = all_of(&g);
+        // Slots of every size: each starts at another row, some inside
+        // the wrapped line; the whole comes back each time, once - every
+        // slot that reaches back to the room.
+        let mut inside = 0;
+        for max in 8..all.len() + 4 {
+            let slot = slot_of(&g, max);
+            if slot_first(&slot) <= room_end(&room) {
+                assert_eq!(joined(&room, &slot).0, all, "a slot of {max} bytes");
+                let text = &slot[KEPT_SLOT_HEADER..];
+                inside += usize::from(text.starts_with(b"klmnopqrst") || text.starts_with(b"uvwxyz") || text.starts_with(b"45678"));
+            }
+        }
+        assert!(inside >= 3, "slots starting in the wrapped line: {inside}");
+        // The room's last row went on into one the slot does not start
+        // with (a gap): a line's end between them, not glued.
+        let mut g = grid(10, 3);
+        write(&mut g, "L0\r\nabcdefghijklmnopqrstuvwxy");
+        write(&mut g, "z\r\n");
+        let room = room_of(&g, 1 << 16);
+        for n in 1..40 {
+            write(&mut g, &format!("L{n}\r\n"));
+        }
+        let (text, _) = joined(&room, &slot_of(&g, 12));
+        assert!(text.starts_with("L0\r\nabcdefghij\r\nL"), "{text:?}");
+    }
+
+    #[test]
+    fn a_room_of_another_epoch_is_not_used() {
+        let fill = |g: &mut Grid| {
+            for n in 0..20 {
+                write(g, &format!("L{n}\r\n"));
+            }
+        };
+        // Cleared (CSI 3 J): the slot alone - the cleared rows not back.
+        let mut g = grid(20, 4);
+        fill(&mut g);
+        let room = room_of(&g, 1 << 16);
+        write(&mut g, "\x1b[3Jafter\r\n");
+        let slot = slot_of(&g, 1 << 16);
+        assert_eq!(joined(&room, &slot), (all_of(&g), 0));
+        assert!(!joined(&room, &slot).0.contains("L3\r\n"));
+        // The screen cleared (CSI 2 J ends the history's newest row).
+        let mut g = grid(20, 4);
+        fill(&mut g);
+        let room = room_of(&g, 1 << 16);
+        write(&mut g, "\x1b[2Jx");
+        assert_eq!(joined(&room, &slot_of(&g, 8)).1, 0);
+        // Wrapped again at a new width.
+        let mut g = grid(20, 4);
+        fill(&mut g);
+        let room = room_of(&g, 1 << 16);
+        g.resize(12, 4);
+        let slot = slot_of(&g, 10);
+        assert_eq!(joined(&room, &slot).1, 0);
+        // A reset.
+        let mut g = grid(20, 4);
+        fill(&mut g);
+        let room = room_of(&g, 1 << 16);
+        g.reset(20, 4);
+        write(&mut g, "new");
+        assert_eq!(joined(&room, &slot_of(&g, 64)), (String::from("new"), 0));
+        // A smaller scrollback (the terminal's own history cut): another
+        // epoch; the same one again changes nothing.
+        let mut d = deeper(80, 3, DEEP_BUDGET);
+        for i in 0..40_000 {
+            write(&mut d.g, &format!("{i} of them\r\n"));
+        }
+        let room = room_of(&d.g, 1 << 16);
+        d.g.set_scrollback(64 * 1024);
+        assert_eq!(joined(&room, &slot_of(&d.g, 64)).1, 0);
+        let room = room_of(&d.g, 1 << 16);
+        d.g.set_scrollback(64 * 1024);
+        assert!(joined(&room, &slot_of(&d.g, 64)).1 > 0);
+        assert_eq!(joined(&room, &slot_of(&d.g, 64)).0, joined(&room_of(&d.g, 1 << 16), &slot_of(&d.g, 64)).0);
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)] // many lines: too slow there
+    fn a_row_lost_from_the_middle_is_another_epoch() {
+        // A row bigger than the terminal's whole budget cannot be taken
+        // there (`Deep::take` false) while it still holds older rows:
+        // gone from the middle, the older rows' numbers move - the room
+        // is not used, the slot comes back alone.
+        let fill = |g: &mut Grid, from: usize, to: usize| {
+            for i in from..to {
+                write(g, &format!("{i}\r\n"));
+            }
+        };
+        let big: String = (0..80).map(|k| format!("\x1b[38;2;{k};{};7mx", 255 - k)).collect::<String>() + "\x1b[m\r\n";
+        for with_big in [false, true] {
+            let mut d = deeper(80, 3, 512);
+            fill(&mut d.g, 0, 21_000);
+            assert!(!d.g.deep().unwrap().is_empty(), "the terminal's history holds rows");
+            let room = room_of(&d.g, 1 << 16);
+            let epoch = d.g.history_numbers().0;
+            if with_big {
+                write(&mut d.g, &big);
+            }
+            fill(&mut d.g, 21_000, 42_000);
+            assert!(!d.g.deep().unwrap().is_empty());
+            let (_, used) = joined(&room, &slot_of(&d.g, 64));
+            if with_big {
+                assert_ne!(d.g.history_numbers().0, epoch, "the big row was lost: a new epoch");
+                assert_eq!(used, 0);
+            } else {
+                assert_eq!(d.g.history_numbers().0, epoch);
+                assert!(used > 0, "the same epoch: the room's rows used");
+            }
+        }
+    }
+
+    #[test]
+    fn empty_or_damaged_rooms_and_slots() {
+        let mut g = grid(20, 4);
+        for n in 0..10 {
+            write(&mut g, &format!("L{n}\r\n"));
+        }
+        let slot = slot_of(&g, 1 << 10);
+        let room = room_of(&g, 1 << 10);
+        // No room: the slot.
+        assert_eq!(joined(&[], &slot).0, all_of(&g));
+        assert_eq!(joined(&[0u8; 64], &slot).0, all_of(&g));
+        // No slot: nothing, not the room (no number to put it before).
+        assert_eq!(joined(&room, &[]), (String::new(), 0));
+        // An empty history: a room of no rows.
+        let empty = grid(20, 4);
+        let none = room_of(&empty, 1 << 10);
+        assert_eq!(joined(&none, &slot_of(&empty, 64)), (String::new(), 0));
+        // A room too small for one row: its header alone, no row.
+        assert_eq!(joined(&room_of(&g, KEPT_ROWS_HEADER + 2), &slot).0, all_of(&g));
+        assert_eq!(g.kept_rows(&mut [0u8; 4]), 0);
+        // Every cut and every flipped byte of a room: an answer, no panic,
+        // and never more than the room's rows and the slot.
+        let small = slot_of(&g, 9);
+        for cut in 0..room.len().min(200) {
+            let _ = joined(&room[..cut], &small);
+        }
+        for k in 0..room.len().min(200) {
+            let mut bad = room.clone();
+            bad[k] ^= 0xA5;
+            let _ = joined(&bad, &small);
+            let mut bad = small.clone();
+            if k < bad.len() {
+                bad[k] ^= 0x5A;
+                let _ = joined(&room, &bad);
+            }
+        }
+        // A crash while the room was written: its mark cleared, unused.
+        let mut half = room.clone();
+        half[..4].fill(0);
+        assert_eq!(joined(&half, &small).1, 0);
+        // The alternate screen: the room is left as it was; the slot's
+        // lines come after all of the room's rows.
+        write(&mut g, "\x1b[?1049hfull screen");
+        let mut kept = room.clone();
+        assert_eq!(g.kept_rows(&mut kept), 0);
+        assert_eq!(kept, room);
+        let (text, used) = joined(&room, &slot_of(&g, 64));
+        assert!(used > 0 && text.ends_with("full screen") && text.contains("L5\r\n"), "{text:?}");
+    }
+
+    #[test]
+    fn the_rows_keep_their_numbers_as_a_full_history_drops_its_oldest() {
+        let mut g = grid(20, 4);
+        let line = |n: usize| format!("L{n}\r\n");
+        let mut n = 0;
+        while g.history_numbers().1 == 0 && n < 100_000 {
+            write(&mut g, &line(n));
+            n += 1;
+        }
+        assert!(g.history_numbers().1 > 0, "the history dropped its oldest");
+        let room = room_of(&g, 1 << 12);
+        for _ in 0..50 {
+            write(&mut g, &line(n));
+            n += 1;
+        }
+        let (text, used) = joined(&room, &slot_of(&g, 1000));
+        assert!(used > 10);
+        let numbers: Vec<usize> = text.split("\r\n").filter_map(|l| l.strip_prefix('L')?.parse().ok()).collect();
+        assert!(numbers.windows(2).all(|w| w[1] == w[0] + 1), "each line once, in order: {numbers:?}");
+        assert_eq!(*numbers.last().unwrap(), n - 1);
+    }
+
+    #[test]
+    #[ignore] // a measure, not a check: cargo test -- --ignored --nocapture
+    fn what_writing_a_full_history_down_costs() {
+        // small-term-1 (K270): the terminal writes a pane's history room
+        // (`kept_text` into 1 MiB) at most every half second while that
+        // pane has output. Its cost with a full grid history.
+        let mut g = grid(80, 24);
+        for n in 0..30_000 {
+            write(&mut g, &format!("line {n} of a build's output, plain text as most of it is, {}\r\n", n % 8));
+        }
+        let mut out = vec![0u8; 1 << 20];
+        let started = std::time::Instant::now();
+        let rounds = 20;
+        let mut length = 0;
+        for _ in 0..rounds {
+            length = g.kept_text(&mut out);
+        }
+        std::println!("{} lines of history; {length} bytes written down in {:?} each", g.history_len(), started.elapsed() / rounds);
     }
 
     #[test]
@@ -8240,7 +9024,7 @@ mod tests {
         // A row with control characters in it (only memory after a crash
         // holds one): read as blanks by a search, as on the screen.
         d.g.history.push(4, |k| ([1, u32::from(b'a'), 0x7F, u32::from(b'b')][k], 0));
-        let needles = [" a", " b", "a b", "k", "K", "\u{212A}", "kk", "s", "\u{17F}t", "ST", "\u{DF}", "e", "e ", "\u{301}", "\u{4E2D}", "\u{4E2D}q", "\u{4E2D}\u{4E2D}y", " ", "  ", "nk", "goes on", "es on past", "s, KK", "ЖЖ", "жz", "\u{FFFD}", "qz", "zq", "zz", "1", "x\u{4E2D}"];
+        let needles = [" a", " b", "a b", "k", "K", "\u{212A}", "kk", "s", "\u{17F}t", "ST", "\u{DF}", "ss", "tss", "\u{1E9E}x", "e\u{301}", "e\u{301}e", "\u{416}\u{308}", "e", "e ", "\u{301}", "\u{4E2D}", "\u{4E2D}q", "\u{4E2D}\u{4E2D}y", " ", "  ", "nk", "goes on", "es on past", "s, KK", "ЖЖ", "жz", "\u{FFFD}", "qz", "zq", "zz", "1", "x\u{4E2D}"];
         for needle in needles {
             let needle: Vec<char> = needle.chars().collect();
             let mut every = Vec::new();

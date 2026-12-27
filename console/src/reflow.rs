@@ -504,7 +504,7 @@ impl Grid {
     /// width (`Deep::set_width`: counted, not copied).
     pub(crate) fn reflow(&mut self, columns: usize, rows: usize) {
         self.hand_over_open_line();
-        let mut spill = Grid::spill_to(self.deep, &self.direct, &self.links, true);
+        let mut spill = Grid::spill_to(self.deep, &self.direct, &self.links, true, None);
         let (history, scratch, scratch_attrs) = (&mut self.history, self.main_cells.as_flattened_mut(), self.main_attrs.as_flattened_mut());
         if !history.rewrap(columns, scratch, scratch_attrs, &mut spill) {
             for i in 0..history.len() {
@@ -787,7 +787,7 @@ impl Grid {
             let marks = &self.marks;
             let resolve = |v: u32| entry_marks(marks, v);
             let (cells, attrs) = (self.main_cells.as_flattened(), self.main_attrs.as_flattened());
-            let spill = Grid::spill_to(self.deep, &self.direct, &self.links, true);
+            let spill = Grid::spill_to(self.deep, &self.direct, &self.links, true, None);
             self.history.push_spilling(keep.max(to - from), |k| if from + k < to { (cells[from + k], attrs[from + k]) } else { (BLANK, 0) }, spill, &resolve);
             if more {
                 self.history.mark_newest();

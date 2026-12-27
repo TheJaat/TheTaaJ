@@ -636,15 +636,20 @@ CRASHED_DRIVER = kbd
 # process's as the one before (check-boot.sh compares them). Since
 # m8-small-1 its line discipline too: half that line is typed before the
 # crash, at the shell's prompt (its line editor's raw mode, kept), the
-# rest after it.
-TERMINAL_KEYS   = ctrl-shift-t see:pane,1,opened e c h o spc k e p t spc i n spc a spc t a b ret ~ e c h o spc s a m ctrl-pgup see:tab,1,of,2 \
+# rest after it. Since small-term-1 (K270) the tab's history past its
+# slot in init's kept memory (about 90 KiB) is kept too, in memory of the
+# terminal's own left with init: 4000 lines (about 240 KB) written in it
+# before the crash come back whole.
+TERMINAL_KEYS   = ctrl-shift-t see:pane,1,opened e c h o spc k e p t spc i n spc a spc t a b ret ~ \
+                  i equal 0 semicolon spc w h i l e spc bracket_left spc shift-4 i spc minus l t spc 4 0 0 0 spc bracket_right semicolon spc d o spc e c h o spc h i s t o r y spc l i n e spc shift-4 i spc k e p t spc t h r o u g h spc a spc c r a s h spc o f spc t h e spc t e r m i n a l semicolon spc i equal shift-4 shift-9 shift-9 i shift-equal 1 shift-0 shift-0 semicolon spc d o n e ret ~~ \
+                  e c h o spc s a m ctrl-pgup see:tab,1,of,2 \
                   d i s p l a y spc c r a s h spc t e r m i n a l ret see:was,kept: see:pane,1,put,back \
                   ctrl-pgdn next:tab,2,of,2 e spc s h e l l ret ~ ctrl-shift-w see:pane,1,closed e c h o spc a f t e r ret ~
 # `stty size` (K44): the terminal's rows and columns - term's on the PC
 # (31 81 on 1024x768, 33 102 on 1280x800), the serial driver's 80 by 24
 # on AArch64 (aarch64-keys-test).
 EXPECT_SIZE     = ^(31 81|33 102)\s*$$
-EXPECT_TERMINAL = \[shell\] line: .echo kept in a tab.;\[term\] asked to crash;\[init\] term ended with code -2 - restarting it;\[term\] the first pane.s line discipline was kept: mode 0x[0-9a-f]+, [0-9]+ bytes typed;\[term\] the text on the screen was kept: [0-9]+ lines shown again;\[term\] 1 more panes were kept through the crash: 1 with their shells, a new shell asked for 0;\[term\] window [0-9]+: pane 1.s line discipline was kept: mode 0xc, 0 bytes typed;\[term\] window [0-9]+: pane 1 put back, its text kept \([1-9][0-9]* bytes\), its shell kept;\[shell\] line: .echo same shell.;\[term\] window [0-9]+: pane 1 closed;^after\s*$$
+EXPECT_TERMINAL = \[shell\] line: .echo kept in a tab.;\[term\] asked to crash;\[init\] term ended with code -2 - restarting it;\[term\] the first pane.s line discipline was kept: mode 0x[0-9a-f]+, [0-9]+ bytes typed;\[term\] the text on the screen was kept: [0-9]+ lines shown again;\[term\] 1 more panes were kept through the crash: 1 with their shells, a new shell asked for 0;\[term\] window [0-9]+: pane 1.s line discipline was kept: mode 0xc, 0 bytes typed;\[term\] window [0-9]+: pane 1.s history came back from init: ([2-9][0-9]{5}|[0-9]{7,}) bytes \(its slot holds [0-9]+; [1-9][0-9]{3,} older rows from its room\);\[term\] window [0-9]+: pane 1 put back, its text kept \([1-9][0-9]* bytes\), its shell kept;\[shell\] line: .echo same shell.;\[term\] window [0-9]+: pane 1 closed;^after\s*$$
 # The shell's language (J82, libc/src/sh.rs at the keyboard): $(...)
 # and variables, a for loop, $? of a command not there, a wildcard, an
 # if, and Ctrl+C stopping a loop of builtins - none of which starts the
