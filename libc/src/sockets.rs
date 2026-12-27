@@ -538,6 +538,8 @@ fn pair_write(channel: Handle, bytes: &[u8], dont_wait: bool) -> Result<usize, c
             Err((went, _)) if went > 0 => Ok(went),
             Err((_, Error::PeerClosed)) => Err(EPIPE),
             Err((_, Error::Interrupted)) => Err(EINTR),
+            // No memory for a message that must go whole (signal-safe-1).
+            Err((_, Error::OutOfMemory)) => Err(ENOMEM),
             Err(_) => Err(EIO),
         };
     }
@@ -545,7 +547,7 @@ fn pair_write(channel: Handle, bytes: &[u8], dont_wait: bool) -> Result<usize, c
     let (written, stopped) = crate::interrupt::send_now(channel, bytes);
     let code = match stopped {
         None => return Ok(written),
-        Some(Error::QueueFull) => EAGAIN,
+        Some(Error::QueueFull | Error::OutOfMemory) => EAGAIN,
         Some(Error::PeerClosed) => EPIPE,
         Some(_) => EIO,
     };

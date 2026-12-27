@@ -41,7 +41,7 @@
 //! would find room (abi::wait::WRITABLE), without waiting.
 
 use crate::descriptors::{broken_pipe, fail, with, Open};
-use crate::errno::{EAGAIN, EFAULT, EINTR, EINVAL, EMFILE, EPIPE, EIO, ENFILE};
+use crate::errno::{EAGAIN, EFAULT, EINTR, EINVAL, EMFILE, EPIPE, EIO, ENFILE, ENOMEM};
 use crate::interrupt::Unless;
 use alloc::boxed::Box;
 use alloc::sync::Arc;
@@ -89,7 +89,10 @@ pub(crate) const PAIR_SHUT: u8 = 0x53;
 /// of a pipe inside a signal handler then allocated, and a handler runs
 /// wherever its thread was, inside malloc too - nor in a message on the
 /// stack, which is 16 KiB (MESSAGE_MAX) and a signal stack may be 4
-/// (MINSIGSTKSZ). A read is async-signal-safe.
+/// (MINSIGSTKSZ). POSIX calls read async-signal-safe; here it still is
+/// not wholly: the reader's lock (`Reader::held`) is held across the
+/// wait, so a handler reading the very pipe its thread is blocked
+/// reading waits for ever (said in the journal, NNN-signal-safe-1).
 struct Held {
     room: Box<[u8]>,
     /// The bytes held: room[taken..length] (none when they are equal).
@@ -374,6 +377,9 @@ pub(crate) fn went_or(went: usize, error: Error, after_some: bool) -> isize {
         _ if went > 0 => went as isize,
         Error::Interrupted => fail(EINTR),
         Error::PeerClosed => broken_pipe(!after_some),
+        // A write that must go whole on a short stack, and no memory for
+        // its message (interrupt::with_message): nothing went.
+        Error::OutOfMemory => fail(ENOMEM),
         _ => fail(EIO),
     }
 }
@@ -388,7 +394,9 @@ fn write_now(end: &WriteEnd, bytes: &[u8], after_some: bool) -> isize {
     let (written, stopped) = crate::interrupt::send_now(end.channel.0, bytes);
     let code = match stopped {
         None => return written as isize,
-        Some(Error::QueueFull) => EAGAIN,
+        // No room in the queue, or no memory for a message that must go
+        // whole (interrupt::with_message): try again.
+        Some(Error::QueueFull | Error::OutOfMemory) => EAGAIN,
         Some(Error::PeerClosed) if written == 0 => return broken_pipe(!after_some),
         Some(Error::PeerClosed) => EPIPE,
         Some(_) => EIO,

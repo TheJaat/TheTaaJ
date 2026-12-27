@@ -797,6 +797,26 @@ pub extern "C" fn __taaj_signal_slot() -> c_int {
 
 /// The running thread's record.
 pub(crate) fn current() -> *mut Thread {
+    let pointer = record_word();
+    if pointer == 0 { MAIN.0.get() } else { pointer as *mut Thread }
+}
+
+/// The running thread's record, or null on a thread that is not the C
+/// library's (signal-safe-1): a thread of the taaj crate's
+/// (`taaj::thread::spawn_with`, as spawn.rs's `forwarded`), whose
+/// thread pointer is 0 - or, on x86 and x86-64, a zeroed block - and so
+/// names no record. Its allocations run the heap's hooks too; it has no
+/// record of its own, and `current`'s MAIN would be the main thread's,
+/// changed with plain stores from two threads. After `init` the main
+/// thread's TCB names MAIN, so a 0 here is never the main thread.
+#[inline]
+pub(crate) fn current_or_null() -> *mut Thread {
+    record_word() as *mut Thread
+}
+
+/// The record's address in the running thread's TCB; 0 if it has none.
+#[inline(always)]
+fn record_word() -> usize {
     let pointer: usize;
     // SAFETY: reads the thread pointer, which `init` and
     // `pthread_create` point at a live TCB, whose word says where the
@@ -845,7 +865,7 @@ pub(crate) fn current() -> *mut Thread {
         let tcb = tp;
         pointer = if tp == 0 { 0 } else { *(tcb as *const usize) };
     }
-    if pointer == 0 { MAIN.0.get() } else { pointer as *mut Thread }
+    pointer
 }
 
 /// Signal handlers wait on the running thread until the matching
@@ -866,10 +886,18 @@ pub(crate) fn current() -> *mut Thread {
 /// none runs while the count is above 0, so none starts inside a part
 /// it could leave by longjmp). The fences keep the compiler from moving
 /// the count past the lock taken after it.
+///
+/// On a thread that is not the C library's (`current_or_null`) nothing:
+/// no handler of the program's runs there, and it has no count of its
+/// own.
 #[inline]
 pub(crate) fn signals_wait() {
+    let thread = current_or_null();
+    if thread.is_null() {
+        return;
+    }
     // SAFETY: the running thread's own record, alive while it runs.
-    let count = unsafe { &(*current()).signals_wait };
+    let count = unsafe { &(*thread).signals_wait };
     count.store(count.load(Ordering::Relaxed) + 1, Ordering::Relaxed);
     compiler_fence(Ordering::SeqCst);
 }
@@ -891,10 +919,16 @@ pub(crate) fn signals_go() -> bool {
 /// only race with a handler run between its load and its store - which
 /// finds the count 0, so it defers nothing itself, and any part it
 /// enters sees to its own deferrals as it ends.
+///
+/// On a thread that is not the C library's, None: `signals_wait` counted
+/// nothing there, and nothing waits.
 #[inline]
 pub(crate) fn signals_go_noting() -> Option<bool> {
     compiler_fence(Ordering::SeqCst);
-    let thread = current();
+    let thread = current_or_null();
+    if thread.is_null() {
+        return None;
+    }
     // SAFETY: as above.
     let (count, deferred) = unsafe { (&(*thread).signals_wait, &(*thread).signals_deferred) };
     let left = count.load(Ordering::Relaxed) - 1;
@@ -940,7 +974,8 @@ pub(crate) fn run_waiting() {
 /// (signal-safe-1): `HEAP_REGION`, set by the program's start. A
 /// handler that calls malloc - not async-signal-safe, but common - or a
 /// libc function that allocates no longer finds the heap's lock held by
-/// its own thread.
+/// its own thread. A thread of the taaj crate's allocates here too
+/// (spawn.rs's `forwarded`): for it both do nothing (`signals_wait`).
 fn heap_enter() {
     signals_wait();
 }
@@ -1030,13 +1065,18 @@ pub extern "C" fn __taaj_signals_must_wait() -> core::ffi::c_int {
 /// pthread_create: 16 KiB at least); usize::MAX where they are not (the
 /// main thread's, megabytes). For the calls that put a message of
 /// MESSAGE_MAX (16 KiB) on the stack: a handler on a small signal stack
-/// would run past its end.
+/// would run past its end. 0 on a thread that is not the C library's
+/// (`current_or_null`): its stack's size is not known here.
 #[inline(never)]
 pub(crate) fn stack_room() -> usize {
     let probe = 0u8;
     let here = core::hint::black_box(&raw const probe) as usize;
+    let thread = current_or_null();
+    if thread.is_null() {
+        return 0;
+    }
     // SAFETY: the running thread's own record.
-    let (signal, area) = unsafe { ((*current()).signal_stack, (*current()).stack_area) };
+    let (signal, area) = unsafe { ((*thread).signal_stack, (*thread).stack_area) };
     for (low, size) in [signal, area] {
         if size != 0 && here > low && here - low <= size {
             return here - low;

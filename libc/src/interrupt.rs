@@ -266,6 +266,8 @@ mod waits {
             }
             Ok(())
         })
+        // No memory for a write that must go whole: nothing went.
+        .unwrap_or(Err((0, Error::OutOfMemory)))
     }
 
     /// Stream DATA messages of `bytes` on `channel` while it has room,
@@ -287,27 +289,27 @@ mod waits {
             }
             (written, None)
         })
+        .unwrap_or((0, Some(Error::OutOfMemory)))
     }
 
     /// Runs `f` on a message's room for a write of `bytes`: where
     /// `message_room` says (signal-safe-1). The room is at least the tag
     /// and one byte; a whole message (MESSAGE_MAX), a small one
-    /// (SMALL_MESSAGE), or the tag and `bytes` exactly (from the heap) -
-    /// a small one if the heap has none.
-    pub(crate) fn with_message<R>(bytes: usize, f: impl FnOnce(&mut [u8]) -> R) -> R {
+    /// (SMALL_MESSAGE), or the tag and `bytes` exactly (from the heap).
+    /// None if the heap has none: the write must go whole and cannot, so
+    /// nothing goes (the caller says OutOfMemory) - cut into small pieces
+    /// it would break the all-or-none promise of a write of PIPE_BUF
+    /// bytes or fewer.
+    pub(crate) fn with_message<R>(bytes: usize, f: impl FnOnce(&mut [u8]) -> R) -> Option<R> {
         const WHOLE: usize = abi::MESSAGE_MAX as usize;
         match super::message_room(crate::threads::stack_room(), bytes, WHOLE) {
-            super::Room::Stack => on_stack::<WHOLE, R>(f),
-            super::Room::Small => on_stack::<{ super::SMALL_MESSAGE }, R>(f),
+            super::Room::Stack => Some(on_stack::<WHOLE, R>(f)),
+            super::Room::Small => Some(on_stack::<{ super::SMALL_MESSAGE }, R>(f)),
             super::Room::Heap => {
                 let mut room = alloc::vec::Vec::new();
-                if room.try_reserve_exact(bytes + 1).is_err() {
-                    // No memory: in pieces, as a short stack allows - the
-                    // write is cut where it would otherwise fail.
-                    return on_stack::<{ super::SMALL_MESSAGE }, R>(f);
-                }
+                room.try_reserve_exact(bytes + 1).ok()?;
                 room.resize(bytes + 1, 0);
-                f(&mut room)
+                Some(f(&mut room))
             }
         }
     }
