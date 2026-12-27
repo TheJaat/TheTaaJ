@@ -7,3 +7,9 @@ publish = false
 
 [dependencies]
 abi = { path = "../kernel/abi" }
+
+# every_name_fits_the_registry (usb-hotplug-fix-1): the names init may
+# register, against the registry's table.
+[dev-dependencies]
+registry = { path = "../registry" }
+usb = { path = "../usb" }

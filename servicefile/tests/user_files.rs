@@ -108,6 +108,9 @@ fn the_shell_reads_every_manifest() {
 fn what_must_not_swap_says_so() {
     let services = [
         "auditd", "disk", "fs", "keyd", "logd", "logind", "memd", "mnt", "power", "registry", "settingsd", "sshd", "swapd", "tpmd", "usb", "usbstorage",
+        // logd's console, which must outlive it at a power off: a swapped
+        // heap stops a service before swapd (usb-hotplug-fix-1).
+        "vconsole",
     ];
     for name in services {
         let (_, text) = services::FILES.iter().find(|(file, _)| *file == name).unwrap_or_else(|| panic!("no {name}.service"));
@@ -190,4 +193,34 @@ fn who_may_load_unsigned_code_says_so() {
         assert_eq!(service.uses.contains(&servicefile::CARRIED_BUILD_CODE), *name == "shell", "{name}.service: only the shell uses carried.build-code, and it does");
         assert!(service.uses.iter().all(|used| !used.starts_with(servicefile::CARRIED_PREFIX) || *used == servicefile::CARRIED_BUILD_CODE), "{name}.service uses a carried name other than carried.build-code");
     }
+}
+
+/// Every name init may register fits the registry's table at once
+/// (usb-hotplug-fix-1): the names the service files serve, each of their
+/// places (K76 step 2), and init.conf's - whatever facts hold, so each
+/// name counted once however many lines may serve it - and the two names
+/// of each stick usbstorage may name (K78). One over, and the registry
+/// drops the last registered ("a registration was dropped"): on
+/// stack-night-2 the 63 names at boot left a hot-plugged stick its
+/// `usb.disk` and no `usb.disk.look`, withdrawn later "and was not
+/// registered".
+#[test]
+fn every_name_fits_the_registry() {
+    let mut names: Vec<String> = Vec::new();
+    for (file, text) in services::FILES {
+        let places = servicefile::places(file, text, table_most).unwrap_or_else(|error| panic!("user/services/{file}.service, line {}: {}", error.line, error.what));
+        for (name, text) in places {
+            let service = servicefile::service(&name, &text).unwrap_or_else(|error| panic!("user/services/{file}.service as {name}, line {}: {}", error.line, error.what));
+            names.extend(service.serves.iter().map(|serve| serve.name.to_string()));
+        }
+    }
+    let init = servicefile::init(services::CONF).unwrap_or_else(|error| panic!("user/services/init.conf, line {}: {}", error.line, error.what));
+    names.extend(init.serves.iter().map(|serve| serve.name.to_string()));
+    for n in 0..usb::disks::NAMES {
+        names.push(usb::disks::name(n).to_string());
+        names.push(usb::disks::look_name(n).to_string());
+    }
+    names.sort_unstable();
+    names.dedup();
+    assert!(names.len() <= registry::SERVICES_MAX, "{} names may be registered at once, and the registry holds {}: {names:?}", names.len(), registry::SERVICES_MAX);
 }

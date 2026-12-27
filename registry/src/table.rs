@@ -13,13 +13,19 @@ use crate::protocol::{carried, carried_service, code_named, valid_name, well_car
 /// Most services registered at once. (It was 32: the keyring's two
 /// names, K182, made 34 with init's, and the last two registered -
 /// init.services and init.power - were dropped, with one line in the
-/// log; `service` and `poweroff` then found nothing.)
-pub const SERVICES_MAX: usize = 64;
+/// log; `service` and `poweroff` then found nothing. It was 64 until
+/// usb-hotplug-fix-1: stack-night-2's build-code.carry and gpio.pins
+/// made 63 names at boot, and a stick plugged in had its `usb.disk`
+/// registered and its `usb.disk.look` dropped. 128 holds the 77 names
+/// init may register - every service file's, init.conf's, and seven
+/// sticks' two each - which servicefile's every_name_fits_the_registry
+/// counts.)
+pub const SERVICES_MAX: usize = 128;
 /// Most namespaces. It was 30 while the program waited on every client
 /// channel and the admin channel with one object_wait, which takes 32
 /// things at most; since K286 it waits on a port. 256: each namespace is
 /// a handle of the registry's, with up to two given to it (K108,
-/// GIVEN_TOTAL_MAX) - 256 + 516 + SERVICES_MAX (64), and a few of its
+/// GIVEN_TOTAL_MAX) - 256 + 516 + SERVICES_MAX (128), and a few of its
 /// own, within a process's 1024.
 pub const NAMESPACES_MAX: usize = 256;
 /// Most names in one namespace: as many as there may be services.
@@ -130,6 +136,36 @@ impl<H> Table<H> {
         }
         self.services.push(Service { name: String::from(name), handle, rights });
         Ok(None)
+    }
+
+    /// Why `register(name, ..)` was just refused, for the registry's
+    /// line (usb-hotplug-fix-1: "no room, or a bad name" said neither
+    /// which, nor the name - a stick's second name was dropped unseen).
+    /// Asked after the refusal: the table is as it was then.
+    pub fn register_refused(&self, name: &str) -> &'static str {
+        if !valid_name(name) || name.starts_with(CARRIED_PREFIX) {
+            "a bad name"
+        } else if self.services.len() >= SERVICES_MAX && !self.services.iter().any(|service| service.name == name) {
+            "no room: the table holds SERVICES_MAX services"
+        } else {
+            "refused"
+        }
+    }
+
+    /// Why `add_namespace(label, names, ..)` was just refused, as
+    /// `register_refused`.
+    pub fn namespace_refused(&self, label: &str, names: &[&str]) -> &'static str {
+        if !valid_name(label) {
+            "a bad label"
+        } else if names.len() > NAMES_MAX {
+            "more names than NAMES_MAX"
+        } else if !names.iter().all(|name| valid_name(name) && well_carried(name)) {
+            "a bad name among its names"
+        } else if self.namespaces.len() >= NAMESPACES_MAX && !self.namespaces.iter().any(|namespace| !namespace.narrowed && namespace.label == label) {
+            "no room: the table holds NAMESPACES_MAX namespaces"
+        } else {
+            "refused"
+        }
     }
 
     /// `name` means nothing from now on (WITHDRAW): its handle, which
@@ -442,6 +478,39 @@ mod tests {
         assert_eq!(table.add_namespace("shell", &["files", "files.look", "display"], 100), Ok(None));
         assert_eq!(table.add_namespace("fs", &["disk"], 101), Ok(None));
         table
+    }
+
+    /// usb-hotplug-fix-1: a refusal says which it was - a bad name or a
+    /// full table - for the line that names what was dropped.
+    #[test]
+    fn a_refusal_says_why() {
+        let mut table = filled();
+        assert_eq!(table.register("Bad", 20, 1), Err(20));
+        assert_eq!(table.register_refused("Bad"), "a bad name");
+        assert_eq!(table.register_refused("carried.build-code"), "a bad name");
+        for n in table.services.len()..SERVICES_MAX {
+            assert_eq!(table.register(&alloc::format!("s{n}"), 30, 1), Ok(None));
+        }
+        assert_eq!(table.register("one.more", 21, 1), Err(21));
+        assert_eq!(table.register_refused("one.more"), "no room: the table holds SERVICES_MAX services");
+        // A name already there is replaced, full or not: never "no room".
+        assert_eq!(table.register("files", 22, 1), Ok(Some(10)));
+        assert_eq!(table.register_refused("files"), "refused");
+        assert_eq!(table.register_refused("Bad name"), "a bad name", "a bad name before a full table");
+
+        assert_eq!(table.add_namespace("Bad", &["files"], 200), Err(200));
+        assert_eq!(table.namespace_refused("Bad", &["files"]), "a bad label");
+        let many: Vec<String> = (0..=NAMES_MAX).map(|n| alloc::format!("n{n}")).collect();
+        let many: Vec<&str> = many.iter().map(String::as_str).collect();
+        assert_eq!(table.add_namespace("big", &many, 201), Err(201));
+        assert_eq!(table.namespace_refused("big", &many), "more names than NAMES_MAX");
+        assert_eq!(table.namespace_refused("ok", &["files", "Bad"]), "a bad name among its names");
+        for n in table.namespaces.len()..NAMESPACES_MAX {
+            assert_eq!(table.add_namespace(&alloc::format!("c{n}"), &["files"], 300), Ok(None));
+        }
+        assert_eq!(table.add_namespace("late", &["files"], 202), Err(202));
+        assert_eq!(table.namespace_refused("late", &["files"]), "no room: the table holds NAMESPACES_MAX namespaces");
+        assert_eq!(table.namespace_refused("shell", &["files"]), "refused", "a label there is replaced, full or not");
     }
 
     #[test]

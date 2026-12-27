@@ -288,6 +288,56 @@ pub mod console {
             self.heads.iter().filter(|h| h.is_some()).count()
         }
     }
+
+    /// What one look at the log service's channel found (`drain`).
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum Taken {
+        /// A message of this many bytes, in the buffer.
+        Message(usize),
+        /// Nothing waiting.
+        Empty,
+        /// Nothing waiting, and its writer gone.
+        Closed,
+    }
+
+    /// What `drain` did.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct Drained {
+        /// Messages written (`put`).
+        pub written: usize,
+        /// The time ran out with messages still to look at.
+        pub cut: bool,
+    }
+
+    /// vconsole told to stop (SIGTERM), or its writer gone: every message
+    /// already waiting written before the driver ends (usb-hotplug-fix-1).
+    /// logd says a batch carried once its send is taken, so the kernel
+    /// never writes it on COM1 again: one left in the channel at the end
+    /// was lost. Each look is `take`, which receives into `buffer`; an
+    /// ASK is answered (`answer`), not written; `expired` says the stop's
+    /// time is over. A `put` that fails ends it with that error.
+    pub fn drain<E>(
+        buffer: &mut [u8],
+        mut take: impl FnMut(&mut [u8]) -> Taken,
+        mut put: impl FnMut(&[u8]) -> Result<(), E>,
+        mut answer: impl FnMut(),
+        mut expired: impl FnMut() -> bool,
+    ) -> Result<Drained, E> {
+        let mut written = 0;
+        loop {
+            if expired() {
+                return Ok(Drained { written, cut: true });
+            }
+            match take(buffer) {
+                Taken::Message(n) if &buffer[..n] == ASK => answer(),
+                Taken::Message(n) => {
+                    put(&buffer[..n])?;
+                    written += 1;
+                }
+                Taken::Empty | Taken::Closed => return Ok(Drained { written, cut: false }),
+            }
+        }
+    }
 }
 
 pub mod block {
@@ -1158,6 +1208,60 @@ mod tests {
         assert_eq!(slots.held(), SLOTS - 2);
         slots.given(0, 200);
         assert_eq!(slots.free(), Some(3));
+    }
+
+    /// usb-hotplug-fix-1: what logd sent before vconsole's stop is all
+    /// written, in order; an ASK answered instead; the stop's time bounds
+    /// it; a failed put ends it.
+    #[test]
+    fn a_console_told_to_stop_writes_what_is_waiting() {
+        use console::{drain, Drained, Taken, ASK};
+        use std::vec::Vec;
+        let run = |waiting: &[&[u8]], closed: bool, looks: usize, fail_at: Option<usize>| {
+            let mut queue: Vec<Vec<u8>> = waiting.iter().map(|m| m.to_vec()).collect();
+            queue.reverse();
+            let (mut written, mut answered, mut looked) = (Vec::new(), 0, 0);
+            let mut buffer = [0u8; 64];
+            let done = drain(
+                &mut buffer,
+                |into: &mut [u8]| match queue.pop() {
+                    Some(m) => {
+                        into[..m.len()].copy_from_slice(&m);
+                        Taken::Message(m.len())
+                    }
+                    None if closed => Taken::Closed,
+                    None => Taken::Empty,
+                },
+                |bytes: &[u8]| {
+                    if fail_at == Some(written.len()) {
+                        return Err("gone");
+                    }
+                    written.push(bytes.to_vec());
+                    Ok(())
+                },
+                || answered += 1,
+                || {
+                    looked += 1;
+                    looked > looks
+                },
+            );
+            (done, written, answered, queue.len())
+        };
+        let (done, written, answered, left) = run(&[b"one", ASK, b"two", b"three"], false, 100, None);
+        assert_eq!(done, Ok(Drained { written: 3, cut: false }));
+        assert_eq!(written, [b"one".to_vec(), b"two".to_vec(), b"three".to_vec()], "every one, in order, the ASK not written");
+        assert_eq!((answered, left), (1, 0));
+        // Its writer gone: what was left is written all the same.
+        let (done, written, _, _) = run(&[b"last"], true, 100, None);
+        assert_eq!((done, written.len()), (Ok(Drained { written: 1, cut: false }), 1));
+        // Nothing waiting: nothing written, at once.
+        assert_eq!(run(&[], false, 100, None).0, Ok(Drained { written: 0, cut: false }));
+        // The time over after two looks: two written, the rest left.
+        let (done, written, _, left) = run(&[b"a", b"b", b"c", b"d"], false, 2, None);
+        assert_eq!((done, written.len(), left), (Ok(Drained { written: 2, cut: true }), 2, 2));
+        // The device gone at the second: its error, the first written.
+        let (done, written, _, _) = run(&[b"a", b"b", b"c"], false, 100, Some(1));
+        assert_eq!((done, written.len()), (Err("gone"), 1));
     }
 
     #[test]
