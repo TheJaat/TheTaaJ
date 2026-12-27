@@ -23,6 +23,11 @@
 //! adapter (table 5.191) 0x80, its status (`_PSR`). `acpi_battery::read`
 //! reads all of them each time: the batteries read at once.
 //!
+//! For a fan (ACPI 4.0's fan device, 11.3; k243-sensors-1): 0x80 its
+//! state changed - `_FST` read again, and with `_FIF`'s low speed
+//! notification it is how the firmware says the fan runs slower than
+//! it should (`acpi_thermal::fan_notice`).
+//!
 //! Anything else is dropped (a lid's 0x80 is read by `look_at_lids`
 //! after every SCI anyway).
 
@@ -39,6 +44,8 @@ pub const ZONE_DEVICES: u64 = 0x82;
 pub const STATUS_CHANGED: u64 = 0x80;
 pub const INFORMATION_CHANGED: u64 = 0x81;
 pub const THROTTLING_CHANGED: u64 = 0x82;
+/// A fan's (k243-sensors-1).
+pub const FAN_STATE_CHANGED: u64 = 0x80;
 
 /// What the processors' Notifys asked for.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -56,6 +63,8 @@ pub struct Watched<'a> {
     pub zones: &'a [String],
     pub batteries: &'a [String],
     pub adapters: &'a [String],
+    /// The fans power drives (k243-sensors-1).
+    pub fans: &'a [String],
 }
 
 /// What all the Notifys asked for (thermal-notify-1).
@@ -68,6 +77,9 @@ pub struct Notices {
     /// A battery's status or information, or an adapter's status,
     /// changed: the batteries and adapters to be read now.
     pub batteries: bool,
+    /// The fans whose state changed (k243-sensors-1): indices into
+    /// `Watched::fans`, each once, in the order first notified.
+    pub fans: Vec<usize>,
 }
 
 /// Two namespace paths the same, whatever their segments' padding: the
@@ -106,6 +118,10 @@ pub fn sort(notified: &mut Vec<(String, u64)>, watched: &Watched) -> Notices {
             asked.batteries |= matches!(value, STATUS_CHANGED | INFORMATION_CHANGED);
         } else if find(watched.adapters, &path).is_some() {
             asked.batteries |= value == STATUS_CHANGED;
+        } else if let Some(fan) = find(watched.fans, &path) {
+            if value == FAN_STATE_CHANGED && !asked.fans.contains(&fan) {
+                asked.fans.push(fan);
+            }
         }
     }
     asked
@@ -168,7 +184,8 @@ mod tests {
         let zones = [s("\\_TZ_.TZ00"), s("\\_TZ_.TZ01")];
         let batteries = [s("\\_SB_.BAT0")];
         let adapters = [s("\\_SB_.ADP1")];
-        let watched = Watched { processors: &processors, zones: &zones, batteries: &batteries, adapters: &adapters };
+        let fans = [s("\\_SB_.FAN0"), s("\\_SB_.FAN1")];
+        let watched = Watched { processors: &processors, zones: &zones, batteries: &batteries, adapters: &adapters, fans: &fans };
         let mut notified = vec![
             (s("\\_TZ.TZ01"), ZONE_TRIPS), // padding left out in the AML
             (s("\\_TZ_.TZ00"), ZONE_TEMPERATURE),
@@ -178,7 +195,7 @@ mod tests {
         ];
         let asked = sort(&mut notified, &watched);
         assert!(notified.is_empty(), "everything taken");
-        assert_eq!(asked, Notices { processors: Processors { cstates: true, pstates: false, tstates: false }, zones: vec![1, 0], batteries: false });
+        assert_eq!(asked, Notices { processors: Processors { cstates: true, pstates: false, tstates: false }, zones: vec![1, 0], batteries: false, fans: vec![] });
         // A battery's information, an adapter's status.
         let mut notified = vec![(s("\\_SB_.BAT0"), INFORMATION_CHANGED)];
         assert!(sort(&mut notified, &watched).batteries);
@@ -188,5 +205,9 @@ mod tests {
         // a zone's devices list counts.
         let mut notified = vec![(s("\\_SB_.ADP1"), INFORMATION_CHANGED), (s("\\_SB_.LID0"), 0x80), (s("\\_TZ_.TZ00"), ZONE_DEVICES)];
         assert_eq!(sort(&mut notified, &watched), Notices { zones: vec![0], ..Notices::default() });
+        // k243-sensors-1: a fan's state change, once however often, the
+        // padding left out; a value a fan has no meaning for dropped.
+        let mut notified = vec![(s("\\_SB.FAN1"), FAN_STATE_CHANGED), (s("\\_SB_.FAN0"), 0x81), (s("\\_SB_.FAN1"), FAN_STATE_CHANGED), (s("\\_SB_.FAN0"), FAN_STATE_CHANGED)];
+        assert_eq!(sort(&mut notified, &watched), Notices { fans: vec![1, 0], ..Notices::default() });
     }
 }

@@ -278,6 +278,13 @@ pub fn temperature_line(header: &[u64; abi::thermal::HEADER_WORDS], cpus: &[u64]
         let now = if header[2] == 0 { alloc::string::String::from("not read yet") } else { alloc::format!("{} °C", header[2]) };
         return alloc::format!("package {now} (AMD's sensor); limit {} °C", header[1]);
     }
+    if header[0] == abi::thermal::SENSOR_SCMI {
+        // k243-sensors-1: a board's zone read through SCMI (ARM); its
+        // limit the zone's hot or critical trip, if it has one.
+        let now = if header[2] == 0 { alloc::string::String::from("not read yet") } else { alloc::format!("{} °C", header[2]) };
+        let limit = if header[1] == 0 { alloc::string::String::new() } else { alloc::format!("; limit {} °C", header[1]) };
+        return alloc::format!("board {now} (SCMI sensor){limit}");
+    }
     let mut parts = alloc::vec::Vec::new();
     if header[2] != 0 {
         parts.push(alloc::format!("package {} °C", header[2]));
@@ -328,6 +335,10 @@ mod tests {
         use abi::thermal::SENSOR_AMD;
         assert_eq!(temperature_line(&[SENSOR_AMD, 95, 51, 85], &[0, 0]), "package 51 °C (AMD's sensor); limit 95 °C");
         assert_eq!(temperature_line(&[SENSOR_AMD, 70, 0, 60], &[]), "package not read yet (AMD's sensor); limit 70 °C");
+        // k243-sensors-1: SCMI's board reading, with and without a limit.
+        use abi::thermal::SENSOR_SCMI;
+        assert_eq!(temperature_line(&[SENSOR_SCMI, 90, 41, 80], &[0, 0]), "board 41 °C (SCMI sensor); limit 90 °C");
+        assert_eq!(temperature_line(&[SENSOR_SCMI, 0, 0, 0], &[]), "board not read yet (SCMI sensor)");
     }
     use super::*;
     extern crate std;

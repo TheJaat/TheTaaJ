@@ -137,6 +137,10 @@ struct SharedFan {
     applied: Option<Option<u64>>,
     /// How it is driven by speed, if it is (fan-speed-1).
     speed: Option<SpeedFan>,
+    /// What its last Notify 0x80 was said as (k243-sensors-1): a
+    /// firmware that notifies at every `_FSL` or every reading says the
+    /// same thing again, and that is not said again.
+    notice_said: Option<alloc::string::String>,
 }
 
 impl SharedFan {
@@ -163,6 +167,9 @@ struct SpeedFan {
     /// powered at all (as firmware left it, unknown), so the first "none
     /// on" switches it off as an on/off fan's first step does.
     powered: bool,
+    /// Its speed as last read (`_FST`, else its `_FPS` state's), for
+    /// `sysinfo` (k243-sensors-1).
+    rpm: Option<u64>,
 }
 
 /// Reads the description and its handles, and gets ready.
@@ -769,8 +776,12 @@ impl Firmware {
         }
         let cpus = acpi_cstate::processors(&mut self.aml, &mut self.machine);
         let zones: alloc::vec::Vec<_> = self.zones.iter().map(|z| z.path.clone()).collect();
-        let watched = acpi_notify::Watched { processors: &cpus, zones: &zones, batteries: &self.batteries, adapters: &self.adapters };
+        let fans: alloc::vec::Vec<_> = self.fans.iter().map(|f| f.device.clone()).collect();
+        let watched = acpi_notify::Watched { processors: &cpus, zones: &zones, batteries: &self.batteries, adapters: &self.adapters, fans: &fans };
         let notices = acpi_notify::sort(&mut self.aml.notified, &watched);
+        for &f in &notices.fans {
+            self.fan_notified(f);
+        }
         let now = taaj::ticks();
         for &z in &notices.zones {
             let zone = &mut self.zones[z];
@@ -1403,6 +1414,48 @@ impl Firmware {
         self.zones.iter().map(|watch| acpi_thermal::read(&mut self.aml, &watch.path, &mut self.machine)).collect()
     }
 
+    /// The fans as power last drove them, for THERMAL (k243-sensors-1):
+    /// nothing is run - the speed is the one `_FST` last said (at the
+    /// last change, or the last Notify 0x80).
+    fn fans_now(&self) -> alloc::vec::Vec<acpi_thermal::FanTold> {
+        self.fans
+            .iter()
+            .map(|fan| acpi_thermal::FanTold {
+                path: fan.device.clone(),
+                // A variable fan with nothing to power it on or off
+                // (no _PR0, no _PS0) runs whenever it has a level:
+                // `driven` would call it off.
+                on: match &fan.speed {
+                    Some(speed) if speed.level.is_some() && !acpi_thermal::fan_powered(&self.aml, &fan.device) => Some(true),
+                    _ => fan.driven(),
+                },
+                variable: fan.speed.is_some(),
+                fine_grain: fan.speed.as_ref().is_some_and(|s| s.speeds.fine_grain),
+                level: fan.speed.as_ref().and_then(|s| s.level),
+                rpm: fan.speed.as_ref().and_then(|s| s.rpm),
+            })
+            .collect()
+    }
+
+    /// Fan `index`'s Notify 0x80 (k243-sensors-1): its state changed -
+    /// `_FST` read again, kept for `sysinfo`, and said when what it
+    /// says changed (`acpi_thermal::fan_notice`).
+    fn fan_notified(&mut self, index: usize) {
+        let Some(fan) = self.fans.get_mut(index) else { return };
+        let status = acpi_thermal::fan_status(&mut self.aml, &fan.device, &mut self.machine);
+        if let (Some(speed), Some((_, rpm))) = (fan.speed.as_mut(), status) {
+            speed.rpm = rpm;
+        }
+        let speeds = fan.speed.as_ref().map(|s| &s.speeds);
+        let line = acpi_thermal::fan_notice(speeds, fan.speed.as_ref().and_then(|s| s.level), status)
+            .unwrap_or_else(|| alloc::string::String::from("it has no _FST to say how"));
+        if fan.notice_said.as_deref() == Some(line.as_str()) {
+            return;
+        }
+        println!("[power] fan {}: the firmware says its state changed (Notify 0x80) - {line}", fan.device);
+        fan.notice_said = Some(line);
+    }
+
     fn look(&mut self, system: Option<Handle>) {
         self.query_ec(true);
         self.look_at_lids();
@@ -1488,17 +1541,27 @@ impl Firmware {
                         Some(Ok(speeds)) => {
                             let states: alloc::vec::Vec<alloc::string::String> = speeds.states.iter().map(|s| alloc::format!("{} RPM", s.rpm)).collect();
                             let how = if speeds.fine_grain { alloc::format!("0-100 % in steps of {}", speeds.step) } else { states.join(", ") };
-                            println!("[power] fan {fan}: variable speed ({how})");
+                            // k243-sensors-1: said only where the firmware
+                            // gives them, so the lines of before stay.
+                            let mut more = alloc::string::String::new();
+                            let named: alloc::vec::Vec<alloc::string::String> = speeds.states.iter().filter(|s| s.trip != acpi_thermal::NO_TRIP).map(|s| alloc::format!("_AC{} {} RPM", s.trip, s.rpm)).collect();
+                            if !named.is_empty() {
+                                more.push_str(&alloc::format!("; by _FPS's trip points: {}", named.join(", ")));
+                            }
+                            if speeds.low_speed_notify {
+                                more.push_str("; it notifies a low speed (_FIF)");
+                            }
+                            println!("[power] fan {fan}: variable speed ({how}){more}");
                             watch.policy.variable.push(fan.clone());
                             let powered = acpi_thermal::fan_powered(&self.aml, fan);
-                            Some(SpeedFan { speeds, level: None, powered })
+                            Some(SpeedFan { speeds, level: None, powered, rpm: None })
                         }
                         Some(Err(why)) => {
                             println!("[power] fan {fan}: its speeds cannot be used ({why}) - switched on and off");
                             None
                         }
                     };
-                    self.fans.push(SharedFan { device: fan.clone(), demands: acpi_thermal::Demands::default(), applied: None, speed });
+                    self.fans.push(SharedFan { device: fan.clone(), demands: acpi_thermal::Demands::default(), applied: None, speed, notice_said: None });
                 }
             }
             let actions = watch.policy.step(&zone);
@@ -1511,11 +1574,13 @@ impl Firmware {
                     _ => continue,
                 };
                 if !self.fans.iter().any(|f| f.device == *device) {
-                    self.fans.push(SharedFan { device: device.clone(), demands: acpi_thermal::Demands::default(), applied: None, speed: None });
+                    self.fans.push(SharedFan { device: device.clone(), demands: acpi_thermal::Demands::default(), applied: None, speed: None, notice_said: None });
                 }
                 let Some(fan) = self.fans.iter_mut().find(|f| f.device == *device) else { continue };
+                // By _FPS's trip point field where the firmware fills it
+                // in (k243-sensors-1): the active level behind the demand.
                 let want = match &fan.speed {
-                    Some(speed) => speed.speeds.speed(demand),
+                    Some(speed) => speed.speeds.speed_at(demand, acpi_thermal::level_of(&zone.active, device, demand)),
                     None => demand.map(|_| 0),
                 };
                 fan.demands.set(&path, want, t);
@@ -1532,6 +1597,18 @@ impl Firmware {
                         self.to_init.push(power::BUTTON);
                     }
                     Action::Slow(on) => {
+                        // The hook for K157's CPU-power policy (k243-
+                        // sensors-1): passive cooling asks the kernel's
+                        // profile here (THERMAL_SLOW/NORMAL), and the
+                        // passive formula's cap below goes through
+                        // `apply_cap`. When K157's policy service takes
+                        // the CPU's speed, this is where the thermal
+                        // policy asks it to throttle and to let go - one
+                        // request at each change, the cap with it - in
+                        // place of the profile; nothing else here
+                        // changes. On ARM the same request would go to
+                        // SCMI's performance protocol (kernel64::scmi's
+                        // `limits_set`), which the kernel offers.
                         self.told.push((power::EVENT_THERMAL, tenths(t), alloc::format!("thermal: {path} at {} °C - passive cooling {}", celsius(t), if on { "on" } else { "off" })));
                         let what = if on { abi::energy::THERMAL_SLOW } else { abi::energy::THERMAL_NORMAL };
                         let done = system.is_some_and(|s| taaj::energy_info(s, what).is_ok());
@@ -1662,6 +1739,7 @@ impl Firmware {
                         Some((_, rpm)) => rpm,
                         None => fan_speed.speeds.rpm(level),
                     };
+                    fan_speed.rpm = rpm;
                     let rpm = rpm.map(|r| alloc::format!("{r} RPM")).unwrap_or_else(|| alloc::string::String::from("speed not said"));
                     let unit = if fan_speed.speeds.fine_grain { " %" } else { "" };
                     println!("[power] fan {device}: level {level}{unit} ({rpm}) - {path} at {} °C", celsius(t));
@@ -3217,7 +3295,8 @@ fn main() -> i64 {
         }
         if n == 1 && message[0] == power::THERMAL && count == 1 {
             let zones = firmware.as_mut().map(Firmware::zones_now).unwrap_or_default();
-            let answer = acpi_thermal::encode_zones(&zones);
+            let fans = firmware.as_ref().map(|f| f.fans_now()).unwrap_or_default();
+            let answer = acpi_thermal::encode_thermal(&zones, &fans);
             if taaj::send(handles[0], &answer, &[]).is_err() {
                 println!("[power] thermal: asked for the zones, and the asker had gone");
             }

@@ -39,6 +39,11 @@ fn main() -> i64 {
         println!("temp: package {now} (AMD's sensor); limit {} °C (warned from {} °C)", header[1], header[3]);
         return 0;
     }
+    if header[0] == abi::thermal::SENSOR_SCMI {
+        // k243-sensors-1 (K243 on ARM): a board's zone, read through SCMI.
+        println!("temp: {}", devices::power::temperature_line(&header, &cpus));
+        return 0;
+    }
     let mut line = String::new();
     if header[2] != 0 {
         let _ = write!(line, "package {} °C; ", header[2]);

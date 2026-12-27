@@ -656,7 +656,7 @@ impl Thermal {
     }
 }
 
-/// Thermal's answer: devices::acpi_thermal::encode_zones's bytes - a count (at most acpi_thermal::ZONES_TOLD_MAX), then each zone's path (a length byte, then its bytes) and four u32s, little-endian: its temperature (_TMP), critical (_CRT), hot (_HOT) and passive (_PSV) trips, in tenths of a kelvin as ACPI gives them, 0xFFFFFFFF where the firmware gives none or it could not be read. A count of 0 where there are none, or no ACPI.
+/// Thermal's answer: devices::acpi_thermal::encode_zones's bytes - a count (at most acpi_thermal::ZONES_TOLD_MAX), then each zone's path (a length byte, then its bytes) and four u32s, little-endian: its temperature (_TMP), critical (_CRT), hot (_HOT) and passive (_PSV) trips, in tenths of a kelvin as ACPI gives them, 0xFFFFFFFF where the firmware gives none or it could not be read. A count of 0 where there are none, or no ACPI. Then, only where power drives a fan (k243-sensors-1), devices::acpi_thermal::encode_thermal adds the fans: a count (1 to acpi_thermal::FANS_TOLD_MAX), then each fan's path (a length byte, then its bytes), a flags byte (bit 0 driven, bit 1 on, bit 2 variable speed, bit 3 percent) and two u32s, little-endian: its level (_FSL) and speed in RPM (_FST), 0xFFFFFFFF where not known. The field's layout grew; the message's did not.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ThermalZones<'a> {
     pub zones: &'a [u8],

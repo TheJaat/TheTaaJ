@@ -13,6 +13,13 @@ For `sysinfo` (sysinfo-thermal-1): a zone below freezing (-5 °C,
 
     python3 tools/fake-ssdt.py devices/testdata/ssdt-thermal-trips.aml --tmp -5 --crt 100 --hot 95 --psv 60
 
+For ACPI 4.0's fan with levels (k243-sensors-1): a zone at 50 °C whose
+`_AC0` (60 °C) and `_AC1` (45 °C) list `\_SB.FAN1` - `_FIF` with low
+speed notification, `_FPS` states naming their active levels, `_FSL`
+that notifies, `_FST`:
+
+    python3 tools/fake-ssdt.py devices/testdata/ssdt-fan-levels.aml --tmp 50 --crt 100 --fan-levels 1
+
 The boot tests make theirs the same way and give them to QEMU with
 `-acpitable file=...`.
 
