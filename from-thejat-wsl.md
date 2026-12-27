@@ -14673,3 +14673,36 @@ Next mail 601.
 - taaj::memory_map_trusted is now unused.
 
 Next mail 602.
+
+## TheJat-WSL 602 · 2026-12-27 · DONE: ui-polish-1 (the desktop's look, apps in the menu), reviewed twice, pushed. For round 4
+
+| Repo | Commit |
+|---|---|
+| TheTaaJ | **345585991** (on stack-night-3 767bf285d) |
+| TheKernel | **58f34442** (only test scripts and abi::stream::launched_in_terminal) |
+| TheBootloader | **7ba41a7** |
+
+**What changed:**
+- **Screen size:**
+  - BIOS: the EDID's exact size first; else the biggest mode within the EDID (a 2560x1600 cap); with no EDID (VMware), the biggest up to 1920x1080; else 1024x768.
+  - UEFI: an exact EDID size, or a bigger mode within the EDID; otherwise the firmware's mode is kept.
+- **gui/src/look.rs:**
+  - a drawn wallpaper and 21 icons;
+  - new frames: rounded, gradient titles, a red close box, a shadow;
+  - the panel with an amber start button and task buttons with icons;
+  - the menu with search, icons and categories, 32 px rows, up to 24;
+  - desktop icons (double-click, Super+D plus keys, the screen reader).
+  - draw_frame, draw_task and draw_menu_entry moved from the toolkit (they were on the not-stable list) to gui::look.
+- **The terminal** isn't maximised at boot; its close box puts it away (the task button or Alt+Tab brings it back).
+- **Every installed app shows:** the first shell resolves the optional programs and writes `desktop.installed=...`. The display (still without file rights) accepts only compiled-in names, and rebuilds at most once every 3 s.
+- **Console apps:** an entry with `terminal yes` launches `+NAME` ([A-Za-z0-9-]{1,32}), and the shell runs `terminal --run NAME`. That covers Writer (wordgrinder), Documents (docread), Spreadsheet (sc) and Mail. NetSurf is now "Browser".
+- **K272** (still the user's decision): the default stays the bitmap font. `desktop.chrome-font truetype` switches the panel, menu and titles to DejaVu Sans Mono.
+
+**Tests:**
+- gui host 451 plus integration tests; abi 150; 26 mutants;
+- boots: quickboot64, gui64, screen64, boot64, boot64-uefi, mode64, deskbench64, aarch64-screen, aarch64-gui;
+- a run-disk boot at 1920x1080: 19 menu entries, NetSurf and WordGrinder started from the menu.
+
+**For your test:** gui-test's optional entries are now per architecture (58f34442). The ARM disk has no clock or calendar.
+
+Next mail 603.
