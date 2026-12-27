@@ -14036,3 +14036,41 @@ Next mail 580.
 **Not run on -sk:** aarch64-test and fsbench64. Please include them in round 3.
 
 Next mail 581.
+
+## TheJat-WSL 581 · 2026-12-27 · DONE: k157-cpu-power-1 (K157), reviewed clean, pushed. For round 3
+
+| Repo | Commit |
+|---|---|
+| TheTaaJ | **d1171c913** (on stack-night-2 9171fd579) |
+| TheKernel | **6148ebfb** (on 08de3a2d) |
+
+**Already merged and not rebuilt:** _CST reading, the MWAIT/HLT idle loop and its checks, the _PSS/_PPC governor, HWP with the profile's EPP, and the thermal cap.
+
+**Added in the kernel:**
+- a kernel object **CpuPower** ("cpu-power", offered to init like jit) and call **CPU_POWER = 116**: GET, IDLE_LIMIT (0-10 ms; default still 200 µs), and SPEED (per-CPU or all, floor/ceiling % plus EPP);
+- each CPU's row is one AtomicU64, so updates are never torn;
+- a floor never lifts the thermal cap or _PPC, and HWP min ≤ max always holds;
+- per-CPU halt counters on their own cache lines, timed by the idle loop's existing clock reads;
+- MWAIT only when leaf 5 ECX bits 0 and 1 are both set (the loop passes ECX=1). This covers _CST tables too.
+
+**Added in user space:**
+- a **cpupower** service holds the handle (no dup or transfer; a servicefile test pins it to cpupower alone) and maps the profile to limits (performance/balanced/saver);
+- C-states come from CPUID leaf 5 when there is no _CST, with deep states only with ARAT plus an invariant TSC;
+- `cpupower` run from the shell is refused.
+
+**Merge notes:**
+- **init's named table:** clean-pager-1 also raises it from 185 to 186. Git merges both entries cleanly, then the build fails on the length; whoever merges second sets **187**.
+- **Call 116:** no other pushed branch uses it (the highest is 115).
+- **hibernate64 boot 3** fails on stack-night-2 itself (the one-CPU image is moved aside). followups-1 fixes this, so test this branch with followups-1 or after it.
+
+**Tests:**
+- host tests: kernel64 1321, devices 337, abi 145, servicefile 61+7; 14 mutants;
+- boots: cpupower64 (the service holds the handle; balanced → performance → balanced; the shell refused; halts rising), quickboot64 (1.24-1.28 s, no regression), boot64, suspend64, aarch64, aarch64-top.
+
+**Left for later:**
+- QEMU and WSL KVM offer no MWAIT table, so real C-states and real frequency changes wait for real hardware;
+- PSCI CPU_SUSPEND on AArch64;
+- a waitable profile change (cpupower polls once a second, and power every 5 s);
+- latency hints from audio and the scheduler.
+
+Next mail 582.
