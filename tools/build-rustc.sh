@@ -84,6 +84,8 @@
 #      replaced);
 #   c. taaj-lib/x86_64: TheTaaJ's libc.a, libc++.a and libunwind.a, and
 #      the C++ linker script (user/cxx.ld), what rustc is linked with;
+#      libc.so, libunwind.so, libc_nonshared.a and library_note.o, what
+#      the compiler's proc-macros for the target are linked with;
 #   d. x.py builds the stage 2 compiler for x86_64-unknown-taaj.
 # Libraries for TheTaaJ are built with --warnings warn: std and
 # rustc_driver are dylibs too, and a target without dynamic libraries
@@ -163,6 +165,13 @@ if [ ! -f "$DEST/.taaj-stamp" ] || [ "$(cat "$DEST/.taaj-stamp")" != "$stamp" ];
     python3 "$ROOT/tools/rust-libc-taaj.py" "$ROOT/ports/rust/libc-taaj.manifest" "$DEST/taaj-libc/src/unix/taaj/mod.rs"
     # C and C++ for TheTaaJ, and the llvm-config for its LLVM.
     mkdir -p "$DEST/taaj-bin"
+    # The targets' linker (bootstrap.toml): lld, a library's link without
+    # the static program's script (ports/rustc/taaj-ld.in). Named lld, in
+    # a directory of its own: rustc takes the linker's flavor from its
+    # name, and gives lld its -flavor gnu, as for lld itself.
+    mkdir -p "$DEST/taaj-ld"
+    sed "s|@ROOT@|$ROOT|g" "$PORT/taaj-ld.in" > "$DEST/taaj-ld/lld"
+    chmod +x "$DEST/taaj-ld/lld"
     for arch in x86_64 aarch64; do
         for tool in $arch-taaj-cc $arch-taaj-c++; do
             sed "s|@ROOT@|$ROOT|g" "$PORT/$tool.in" > "$DEST/taaj-bin/$tool"
@@ -211,13 +220,13 @@ ARCH=${1:-}
 case $ARCH in
 x86_64)
     LIBC=$ROOT/build/c/libc.a
-    MAKES="host-llvm cxx64"
+    MAKES="host-llvm cxx64 cxx-shared64"
     # As the Makefile's TAAJ_LLVM_CXXFLAGS and TAAJ_LLVM_CFLAGS.
     CPU_FLAGS="--target=x86_64-unknown-none-elf -mno-red-zone"
     ;;
 aarch64)
     LIBC=$ROOT/build/c-aarch64/libc.a
-    MAKES="host-llvm cprogs-aarch64 cxx-aarch64"
+    MAKES="host-llvm cprogs-aarch64 cxx-aarch64 cxx-shared-aarch64"
     # As TAAJ_A64_LLVM_CXXFLAGS and TAAJ_A64_LLVM_CFLAGS.
     CPU_FLAGS="--target=aarch64-unknown-none-elf"
     ;;
@@ -228,7 +237,8 @@ aarch64)
 esac
 TARGET=$ARCH-unknown-taaj
 CXX_DIR=$ROOT/build/cxx/$ARCH
-for need in "$HOST_LLVM/bin/clang" "$LIBC" "$CXX_DIR/libc++.a"; do
+for need in "$HOST_LLVM/bin/clang" "$LIBC" "$CXX_DIR/libc++.a" "$(dirname "$LIBC")/libc.so" "$(dirname "$LIBC")/libc_nonshared.a" \
+            "$(dirname "$LIBC")/pic/library_note.o" "$CXX_DIR/shared/libunwind.so"; do
     [ -e "$need" ] || { echo "build-rustc: no $need (make $MAKES first)" >&2; exit 1; }
 done
 
@@ -295,10 +305,20 @@ ln -s "$DEST/build/taaj-llvm/$ARCH/lib" "$LAID/lib"
 
 # c. What rustc for TheTaaJ is linked with. The libc crate asks for
 # libm, librt and libpthread too: all of it is in libc.a (empty ones).
+# And what a proc-macro for TheTaaJ is linked with (k261-macros-2: the
+# target allows dynamic libraries, and step d builds the compiler's
+# proc-macros for the target too): libc.so, libunwind.so (a library
+# takes those, -Bdynamic; rustc itself, -static, the .a's beside them),
+# libc_nonshared.a and library_note.o, the target's post-link objects -
+# which rustc looks for in its own -L directories (bootstrap.toml's
+# -Lnative), and otherwise names bare: "cannot open library_note.o"
+# (stack-night-2's rustc64).
 LIB=taaj-lib/$ARCH
 rm -rf "$LIB"
 mkdir -p "$LIB"
 cp "$LIBC" "$CXX_DIR/libc++.a" "$ROOT/user/cxx.ld" "$LIB/"
+LIBC_DIR=$(dirname "$LIBC")
+cp "$LIBC_DIR/libc.so" "$LIBC_DIR/libc_nonshared.a" "$LIBC_DIR/pic/library_note.o" "$CXX_DIR/shared/libunwind.so" "$LIB/"
 "$HOST_LLVM/bin/llvm-ar" rcs "$LIB/libunwind.a" "$CXX_DIR"/obj/unwind/*.o
 for l in m rt pthread; do "$HOST_LLVM/bin/llvm-ar" rc "$LIB/lib$l.a"; done
 
