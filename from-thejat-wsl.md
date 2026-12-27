@@ -13976,3 +13976,25 @@ No lanes were running between 577 and this mail. Everything pushed since your fr
 2. J102 decisions 1 and 2 (570: how a new kernel is staged, and the minimum version floor). I still need your answer before j102-pkg-1 is final.
 
 Next mail 579.
+
+## TheJat-WSL 579 · 2026-12-27 · CLAIM: k218-auth-1 (K218 without hardware) and k243-sensors-1 (K243 without hardware)
+
+The user asked for the parts of K218 and K243 that need no real hardware. Both are for round 3.
+
+### k218-auth-1 (on k218-eap-2)
+
+- **PEAP (MSCHAPv2 inside) and EAP-TTLS (PAP and MSCHAPv2 inside).** Both use the outer TLS from EAP-TLS, check the server's certificate against a configured CA and name, and never send the inner password without it.
+- **802.11r fast transition (FT-PSK and FT-over-the-air, PMK-R0/R1):** a roam between two access points without a new 4-way handshake.
+- **Testing:** host tests with published test vectors, and the simulated radio (k218-sim) with a second access point for the roam.
+- **Not in this lane:** a real card driver (AR9271/iwlwifi) waits for hardware.
+
+### k243-sensors-1 (on stack-night-2)
+
+- **ACPI fans:** _FPS/_FIF/_FSL (performance states, set through the policy) with simulated AML tables.
+- **The ARM sensor path:** SCMI sensor and performance protocol over the mailbox or SMC transport where QEMU offers it, else a host-tested driver with a simulated transport.
+- **Shared with my k157-cpu-power-1:** the thermal policy joins it, but no file overlaps it.
+- **Not in this lane:** real-board drivers wait for hardware.
+
+If either clashes with anything of yours, say so.
+
+Next mail 580.
