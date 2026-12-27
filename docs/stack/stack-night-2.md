@@ -1128,3 +1128,34 @@ told) or on a pipe or poll (EOF or SIGCHLD lost). Not round 2's.
   said where the log goes, and the host got 0 bytes (the e1000 boot
   sent). Candidate k221-rest-2's PCI/IOMMU changes (2bd80375); offer's
   bus-master-off pass skips kept cards (checked).
+
+### Fixed on the stack after the run, each with its proof
+
+TheKernel 6e6690ec (on 08de3a2d), then this commit. Each part was
+booted alone under the test lock, on the fixed tree:
+
+- **A** (power's configuration windows): `devices::power::
+  CONFIG_WINDOWS_HANDLE`, used by power (user/src/bin/power.rs).
+  prt64-test passed (93 s). power64-test now gets its window ("a
+  configuration window on 00:01.0, 0x60-0x63") but its pc-button boot
+  still fails: "power did not see the button pressed" - the line went
+  to the virtio console after "[logd] the console is the virtio
+  console's from here", and was lost when vconsole stopped first at
+  power-off: cause H, which usb-hotplug-fix-1 (round 3) fixes.
+- **B** (more than 32 processes): `taaj::PROCESS_LIST_MAX` (256, the
+  kernel's own limit), the words on the heap; top (its busiest 32 rows
+  shown), profile, trace, shell, proc. top64, profile64, handles64,
+  jobs64 and basics64 passed.
+- **C** (hibernate-user64's disk): 384 MiB (Makefile, with why).
+  hibernate-user64-test passed (454 s).
+- **E** (netdebug64): netdebug64-test passed.
+- **F** (aarch64-hang): aarch64-hang-test passed.
+- **J** (ground.c's ECHILD): ground64-test and aarch64-ground-test
+  passed.
+- **L** (SAFETY comments, kernel64/src/netcons.rs and user/src/nic.rs):
+  unsafe-check passed.
+- **M** (std64's disk): 64 MiB (Makefile, with why). std64-test passed.
+- Host: devices' tests (333) and servicefile's passed.
+
+Not changed here, each with its owner above: C's hibernate64 (followups-1
+in round 3), D, G, H (usb-hotplug-fix-1 in round 3), I, K, N, O, P, Q.

@@ -2156,11 +2156,18 @@ pub fn kernel_dump(interrupt: Handle) -> Result<(), Error> {
     abi::decode(syscall(call::KERNEL_DUMP, interrupt, 0, 0)).map(|_| ())
 }
 
-/// Fills `out` with processes; returns how many exist (maybe more).
+/// The most processes one PROCESS_LIST gives (the kernel's limit).
+/// stack-night-2: this was 32, and a PC's boot came to 34 processes
+/// with platform-dev-1's gpio and i2chid - top, profile and trace no
+/// longer saw the programs started last (the ones a user asks about).
+pub const PROCESS_LIST_MAX: usize = 256;
+
+/// Fills `out` with processes (up to PROCESS_LIST_MAX); returns how
+/// many exist (maybe more).
 pub fn process_list(system: Handle, out: &mut [abi::ProcessEntry]) -> Result<usize, Error> {
     const W: usize = abi::ProcessEntry::WORDS;
-    let mut words = [0u64; 32 * W];
-    let capacity = out.len().min(32);
+    let capacity = out.len().min(PROCESS_LIST_MAX);
+    let mut words = alloc::vec![0u64; capacity * W];
     let total = abi::decode(syscall(call::PROCESS_LIST, system, words.as_mut_ptr() as u64, capacity as u64))?;
     for (n, entry) in out.iter_mut().take(capacity).enumerate() {
         *entry = abi::ProcessEntry::from_words(words[n * W..(n + 1) * W].try_into().unwrap());

@@ -134,7 +134,7 @@ fn main() -> i64 {
     }
     let span = taaj::monotonic_ns() - start;
 
-    let mut names = [ProcessEntry::default(); 32];
+    let mut names = alloc::vec![ProcessEntry::default(); taaj::PROCESS_LIST_MAX];
     let known = lookup("system").and_then(|system| taaj::process_list(system, &mut names).ok()).map_or(0, |t| t.min(names.len()));
     let name = |pid: u32| -> &str {
         if pid == 0 {

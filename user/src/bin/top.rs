@@ -44,7 +44,7 @@ fn usage() -> i64 {
 
 /// The running processes now: their entries, and how many exist.
 fn sample(system: taaj::Handle) -> Option<(Vec<ProcessEntry>, usize)> {
-    let mut entries = [ProcessEntry::default(); 32];
+    let mut entries = alloc::vec![ProcessEntry::default(); taaj::PROCESS_LIST_MAX];
     let total = taaj::process_list(system, &mut entries).ok()?;
     Some((entries[..total.min(entries.len())].iter().filter(|e| e.exit_code.is_none()).copied().collect(), total))
 }
@@ -103,6 +103,8 @@ fn main() -> i64 {
             .map(|(entry, (&(ns, wakes), &share))| (ns.saturating_mul(1000) / elapsed, *entry, wakes * 1_000_000_000 / elapsed, share))
             .collect();
         rows.sort_by(|a, b| b.0.cmp(&a.0).then(b.3.cmp(&a.3)).then(b.1.memory.cmp(&a.1.memory)));
+        // The busiest 32 shown, of all the processes sampled.
+        rows.truncate(32);
         // A clear screen first (as `clear`), then the frame.
         print!("\x0c");
         let sampled = irq_sample(system);

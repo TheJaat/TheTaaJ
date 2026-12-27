@@ -309,6 +309,8 @@ impl Nic {
         // `SendRing` is handed to one thread).
         let sends: Option<Vec<SendRing>> = (0..took)
             .map(|k| {
+                // SAFETY: as said above - ring k at `ring_send_at(k)`, inside
+                // the memory made for `more` rings, 64-aligned; one producer.
                 let producer = unsafe { Producer::new(base.add(nic::ring_send_at(k)), nic::RING_CAPACITY) }?;
                 Some(SendRing { producer, requests: self.requests, sent: Arc::clone(&self.sent_more), _mapping: Arc::clone(&mapping) })
             })

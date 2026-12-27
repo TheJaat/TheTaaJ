@@ -3069,11 +3069,14 @@ hibernate64-test: iso64 cprogs64 tfstool-rs
 # power button, sealed with its user's own ring, resumed only at that
 # user's log-in; an administrator's too, the waiting session said on the
 # log-in's screen and never written over by another's (k220-k245-1)
-# (hibernate-user-test.sh).
+# (hibernate-user-test.sh). 384 MiB of disk: a refused image is kept as
+# /var/hibernate.failed (42d13e65c, k220-k245-1's review), ~100 MiB, and
+# the sixth boot's new image must fit beside it (stack-night-2's full
+# test: "writing /var/hibernate failed at page 6688" on 256 MiB).
 HIBERNATE_USER64_LOG = $(BUILD_DIR)/hibernate-user64.log
 .PHONY: hibernate-user64-test
 hibernate-user64-test: iso64 cprogs64 tfstool-rs
-	$(call make-test-disk,$(HIBERNATE_USER64_LOG).disk,65536)
+	$(call make-test-disk,$(HIBERNATE_USER64_LOG).disk,98304)
 	@TFSTOOL=$(TFSTOOL_RS) $(KERNEL64_DIR)/scripts/hibernate-user-test.sh $(ISO64_IMG) $(HIBERNATE_USER64_LOG).disk $(HIBERNATE_USER64_LOG)
 	@echo "hibernate-user64-test passed"
 
@@ -5951,9 +5954,12 @@ rustlate-aarch64: rusthello-dyn-aarch64
 # The std test's disk has libc's, libunwind's and rust-std's packages in
 # use, and rusthello built both ways: /bin/rusthello (static, from the
 # shell) and /bin/drusthello (shared, started by sh, which asks imaged).
+# x86_64's disk is 64 MiB (16384 blocks), not BOOT_TEST_DISK_BLOCKS: its
+# 142 signed programs and the three packages no longer fit in 32 MiB
+# (stack-night-2's full test: "put: no free blocks" for rusthello).
 std64-test aarch64-std-test: TEST_LIBC_PACKAGE = yes
 std64-test: iso64 cprogs64 tfstool-rs rusthello64 rusthello-dyn64 cxx-package64 rustlate64
-	$(call make-test-disk,$(STD64_LOG).disk,$(BOOT_TEST_DISK_BLOCKS))
+	$(call make-test-disk,$(STD64_LOG).disk,16384)
 	$(call put-store-package,$(STD64_LOG).disk,$(LIBUNWIND_PKG_X86),libunwind)
 	$(call put-store-package,$(STD64_LOG).disk,$(RUST_STD_PKG_X86),rust-std)
 	$(call put-store-package,$(STD64_LOG).disk,$(RUST_LATE_PKG_X86),rust-late)

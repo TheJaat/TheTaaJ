@@ -166,7 +166,7 @@ fn main() -> i64 {
     let span = taaj::monotonic_ns() - start;
 
     // The processes' names, if the system's handle was given.
-    let mut names = [ProcessEntry::default(); 32];
+    let mut names = alloc::vec![ProcessEntry::default(); taaj::PROCESS_LIST_MAX];
     let known = services
         .as_ref()
         .and_then(|s| s.lookup("system").ok())

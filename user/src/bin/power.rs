@@ -306,9 +306,10 @@ impl aml::pci_config::Config for KernelWindows {
     }
 }
 
-/// power.service's `config.windows` (device-config-1): handle 6, after
-/// the five grants before it.
-const CONFIG_WINDOWS_HANDLE: u64 = 6;
+/// power.service's `config.windows` (device-config-1): after the USB
+/// policy's channels, wherever the device table puts their end
+/// (devices::power::CONFIG_WINDOWS_HANDLE).
+const CONFIG_WINDOWS_HANDLE: u64 = devices::power::CONFIG_WINDOWS_HANDLE;
 
 impl BytePorts {
     /// The windows init sent before this start (device-config-1: one

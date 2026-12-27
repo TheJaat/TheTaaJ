@@ -2658,7 +2658,7 @@ impl Shell {
             self.write(b"no system handle: this shell may not look\n");
             return;
         };
-        let mut entries = [ProcessEntry::default(); 32];
+        let mut entries = alloc::vec![ProcessEntry::default(); taaj::PROCESS_LIST_MAX];
         let total = match taaj::process_list(system, &mut entries) {
             Ok(total) => total,
             Err(error) => return say!(self, "cannot list processes: {error:?}\n"),

@@ -131,7 +131,15 @@ pub fn with_disk_words(profile: Option<u8>, line: &str) -> alloc::string::String
 /// controller, K76 step 2) and `config.windows` (device-config-1).
 /// Grants are handed over in their order; with no such grant the handle
 /// is not there and power sends nothing.
-pub const PROFILE_HANDLE: u64 = crate::usb_power::power_handle(crate::Kind::Usb.most()) + 1;
+pub const PROFILE_HANDLE: u64 = CONFIG_WINDOWS_HANDLE + 1;
+
+/// power's handle for `config.windows` (device-config-1): right after the
+/// USB policy's channels, one per controller the table drives (K76 step
+/// 2). stack-night-2: power had it as a fixed 6, from when there were two
+/// controllers' channels (4 and 5); with k76-devmgr-2's four it read the
+/// first USB channel instead, found no window, and the PIIX's PIRQ
+/// routing and the power button's SCI went without (power64, prt64).
+pub const CONFIG_WINDOWS_HANDLE: u64 = crate::usb_power::power_handle(crate::Kind::Usb.most());
 
 /// power's handle for the kernel's platform handle (platform-dev-1): the
 /// one after `power.profile`, granted last and only where the kernel gave
