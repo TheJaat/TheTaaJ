@@ -41,8 +41,9 @@
 //! would find room (abi::wait::WRITABLE), without waiting.
 
 use crate::descriptors::{broken_pipe, fail, with, Open};
-use crate::errno::{EAGAIN, EFAULT, EINTR, EINVAL, EMFILE, EPIPE, EIO, ENFILE};
+use crate::errno::{EAGAIN, EFAULT, EINTR, EINVAL, EMFILE, EPIPE, EIO, ENFILE, ENOMEM};
 use crate::interrupt::Unless;
+use alloc::boxed::Box;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::ffi::c_int;
@@ -81,20 +82,46 @@ pub(crate) struct Reader {
 /// (those are two bytes and more); only a pair's reader looks for it.
 pub(crate) const PAIR_SHUT: u8 = 0x53;
 
+/// What a reader took from the channel and has not handed out yet.
+///
+/// Every receive lands in `room`, a message's worth made with the reader
+/// (signal-safe-1): never in a vector grown at a read - the first read
+/// of a pipe inside a signal handler then allocated, and a handler runs
+/// wherever its thread was, inside malloc too - nor in a message on the
+/// stack, which is 16 KiB (MESSAGE_MAX) and a signal stack may be 4
+/// (MINSIGSTKSZ). POSIX calls read async-signal-safe; here it still is
+/// not wholly: the reader's lock (`Reader::held`) is held across the
+/// wait, so a handler reading the very pipe its thread is blocked
+/// reading waits for ever (said in the journal, NNN-signal-safe-1).
 struct Held {
-    bytes: Vec<u8>,
+    room: Box<[u8]>,
+    /// The bytes held: room[taken..length] (none when they are equal).
     taken: usize,
+    length: usize,
     ended: bool,
+}
+
+impl Held {
+    fn new() -> Held {
+        Held { room: alloc::vec![0u8; abi::MESSAGE_MAX as usize].into_boxed_slice(), taken: 0, length: 0, ended: false }
+    }
+
+    fn has_bytes(&self) -> bool {
+        self.taken < self.length
+    }
+
+    /// As many of the bytes held as fit in `out`, handed out: how many.
+    fn hand_out(&mut self, out: &mut [u8]) -> usize {
+        let n = out.len().min(self.length - self.taken);
+        out[..n].copy_from_slice(&self.room[self.taken..self.taken + n]);
+        self.taken += n;
+        n
+    }
 }
 
 impl Reader {
     pub(crate) fn new(channel: Handle) -> Reader {
-        Reader {
-            channel: Channel(channel),
-            held: Mutex::new(Held { bytes: Vec::new(), taken: 0, ended: false }),
-            nonblocking: AtomicBool::new(false),
-            pair: false,
-        }
+        Reader { channel: Channel(channel), held: Mutex::new(Held::new()), nonblocking: AtomicBool::new(false), pair: false }
     }
 
     /// One end of a socketpair (k264-4): read as a pipe's, and ended by
@@ -103,17 +130,30 @@ impl Reader {
         Reader { pair: true, ..Reader::new(channel) }
     }
 
-    /// What one receive on the channel brought, taken in: a DATA
+    /// One receive on the channel into `held.room`, with nothing held
+    /// (so none is lost): at most `asked` bytes (`asked_room`), or the
+    /// whole message when the channel refuses to cut it (BufferTooSmall).
+    /// `receive` makes it, waiting (interrupt::receive) or not; what it
+    /// says is handed back for `take_in`.
+    fn receive_into(held: &mut Held, asked: usize, mut receive: impl FnMut(&mut [u8]) -> Result<(usize, usize), Error>) -> Result<(usize, usize), Error> {
+        held.taken = 0;
+        held.length = 0;
+        match receive(&mut held.room[..asked]) {
+            Err(Error::BufferTooSmall) => receive(&mut held.room),
+            received => received,
+        }
+    }
+
+    /// What one receive into `held.room` brought, taken in: a DATA
     /// message's bytes held, the end (the peer gone, or a pair's
     /// PAIR_SHUT) noted; anything else is not part of the stream.
-    fn take_in(&self, held: &mut Held, received: Result<(usize, usize), Error>, message: &[u8]) {
+    fn take_in(&self, held: &mut Held, received: Result<(usize, usize), Error>) {
         match received {
-            Ok((length, _)) if length > 1 && message[0] == abi::stream::DATA => {
-                held.bytes.clear();
-                held.bytes.extend_from_slice(&message[1..length]);
-                held.taken = 0;
+            Ok((length, _)) if length > 1 && held.room[0] == abi::stream::DATA => {
+                held.taken = 1;
+                held.length = length;
             }
-            Ok((1, _)) if self.pair && message[0] == PAIR_SHUT => held.ended = true,
+            Ok((1, _)) if self.pair && held.room[0] == PAIR_SHUT => held.ended = true,
             Ok(_) => {} // empty, or not part of the stream
             Err(_) => held.ended = true,
         }
@@ -123,7 +163,7 @@ impl Reader {
     /// thread reading now holds them (and the lock): they are its, so
     /// not held for anyone else.
     pub(crate) fn has_held(&self) -> bool {
-        self.held.try_lock().is_some_and(|held| held.taken < held.bytes.len())
+        self.held.try_lock().is_some_and(|held| held.has_bytes())
     }
 
     /// The bytes taken from the channel and not yet read, taken out:
@@ -131,8 +171,8 @@ impl Reader {
     /// channel's (`forwarded`).
     pub(crate) fn take_held(&self) -> Vec<u8> {
         let Some(mut held) = self.held.try_lock() else { return Vec::new() };
-        let rest = held.bytes[held.taken..].to_vec();
-        held.taken = held.bytes.len();
+        let rest = held.room[held.taken..held.length].to_vec();
+        held.taken = held.length;
         rest
     }
 
@@ -154,11 +194,8 @@ impl Reader {
     pub(crate) fn read_now(&self, out: &mut [u8]) -> Option<usize> {
         let mut held = self.held.try_lock()?;
         loop {
-            if held.taken < held.bytes.len() {
-                let n = out.len().min(held.bytes.len() - held.taken);
-                out[..n].copy_from_slice(&held.bytes[held.taken..held.taken + n]);
-                held.taken += n;
-                return Some(n);
+            if held.has_bytes() {
+                return Some(held.hand_out(out));
             }
             if held.ended {
                 return Some(0);
@@ -168,12 +205,8 @@ impl Reader {
             if !matches!(taaj::poll(&[self.channel.0]), Ok(Some(_))) {
                 return None;
             }
-            let mut message = [0u8; abi::MESSAGE_MAX as usize];
-            let received = match taaj::receive(self.channel.0, &mut message[..asked_room(out.len())], &mut []) {
-                Err(Error::BufferTooSmall) => taaj::receive(self.channel.0, &mut message, &mut []),
-                received => received,
-            };
-            self.take_in(&mut held, received, &message);
+            let received = Self::receive_into(&mut held, asked_room(out.len()), |room| taaj::receive(self.channel.0, room, &mut []));
+            self.take_in(&mut held, received);
         }
     }
 
@@ -185,11 +218,8 @@ impl Reader {
         let unless = Unless::restartable();
         let mut held = self.held.lock();
         loop {
-            if held.taken < held.bytes.len() {
-                let n = out.len().min(held.bytes.len() - held.taken);
-                out[..n].copy_from_slice(&held.bytes[held.taken..held.taken + n]);
-                held.taken += n;
-                return n as isize;
+            if held.has_bytes() {
+                return held.hand_out(out) as isize;
             }
             if held.ended {
                 return 0;
@@ -197,15 +227,11 @@ impl Reader {
             // A message or the end, or the handler's EINTR - waited for
             // in the receive (k264-6: interrupt::receive says why). No
             // more than was asked for (`asked_room`).
-            let mut message = [0u8; abi::MESSAGE_MAX as usize];
-            let received = match crate::interrupt::receive(self.channel.0, &mut message[..asked_room(out.len())], &unless) {
-                Err(Error::BufferTooSmall) => crate::interrupt::receive(self.channel.0, &mut message, &unless),
-                received => received,
-            };
+            let received = Self::receive_into(&mut held, asked_room(out.len()), |room| crate::interrupt::receive(self.channel.0, room, &unless));
             if received == Err(Error::Interrupted) {
                 return fail(EINTR);
             }
-            self.take_in(&mut held, received, &message);
+            self.take_in(&mut held, received);
         }
     }
 }
@@ -217,11 +243,20 @@ impl Reader {
     /// SOCK_SEQPACKET read has no room for - or 0 at the end (the peer
     /// gone, or its PAIR_SHUT). `dont_wait`: EAGAIN if nothing is there
     /// now, or another thread is reading. Waiting, a handler without
-    /// SA_RESTART ends it: EINTR. Never uses `Held`: records are not
-    /// read in parts.
+    /// SA_RESTART ends it: EINTR. Records are not read in parts: the
+    /// message lands in `Held`'s room (not on the stack, signal-safe-1)
+    /// and is never held there.
     pub(crate) fn read_record(&self, out: &mut [u8], dont_wait: bool) -> Result<usize, c_int> {
         let unless = Unless::restartable();
-        let mut held = if dont_wait { self.held.try_lock().ok_or(EAGAIN)? } else { self.held.lock() };
+        let mut guard = if dont_wait { self.held.try_lock().ok_or(EAGAIN)? } else { self.held.lock() };
+        let held = &mut *guard;
+        // Bytes a read of the stream left (a record end read as a
+        // stream, then as records): theirs first, as one record.
+        if held.has_bytes() {
+            let n = held.hand_out(out);
+            held.taken = held.length;
+            return Ok(n);
+        }
         loop {
             if held.ended {
                 return Ok(0);
@@ -229,8 +264,8 @@ impl Reader {
             if dont_wait && !matches!(taaj::poll(&[self.channel.0]), Ok(Some(_))) {
                 return Err(EAGAIN);
             }
-            let mut message = [0u8; abi::MESSAGE_MAX as usize];
-            match crate::interrupt::receive(self.channel.0, &mut message, &unless) {
+            let message = &mut held.room;
+            match crate::interrupt::receive(self.channel.0, message, &unless) {
                 Ok((length, _)) if length >= 1 && message[0] == abi::stream::DATA => {
                     let n = out.len().min(length - 1);
                     out[..n].copy_from_slice(&message[1..1 + n]);
@@ -259,7 +294,7 @@ impl Reader {
     pub(crate) fn ready(&self) -> Option<(bool, bool)> {
         let mut held = self.held.try_lock()?;
         loop {
-            if held.taken < held.bytes.len() {
+            if held.has_bytes() {
                 return Some((true, false));
             }
             if held.ended {
@@ -268,10 +303,12 @@ impl Reader {
             if !matches!(taaj::poll(&[self.channel.0]), Ok(Some(_))) {
                 return Some((false, false));
             }
-            let mut message = [0u8; 1];
-            match taaj::receive(self.channel.0, &mut message, &mut []) {
+            // One byte: a message with bytes is refused, and stays.
+            held.taken = 0;
+            held.length = 0;
+            match taaj::receive(self.channel.0, &mut held.room[..1], &mut []) {
                 Err(Error::BufferTooSmall) => return Some((true, false)),
-                received => self.take_in(&mut held, received, &message),
+                received => self.take_in(&mut held, received),
             }
         }
     }
@@ -340,6 +377,9 @@ pub(crate) fn went_or(went: usize, error: Error, after_some: bool) -> isize {
         _ if went > 0 => went as isize,
         Error::Interrupted => fail(EINTR),
         Error::PeerClosed => broken_pipe(!after_some),
+        // A write that must go whole on a short stack, and no memory for
+        // its message (interrupt::with_message): nothing went.
+        Error::OutOfMemory => fail(ENOMEM),
         _ => fail(EIO),
     }
 }
@@ -351,24 +391,17 @@ pub(crate) fn went_or(went: usize, error: Error, after_some: bool) -> isize {
 /// any write (SIGPIPE too, as Linux's non-blocking write), unless some
 /// went first: then the count, and the next write meets it.
 fn write_now(end: &WriteEnd, bytes: &[u8], after_some: bool) -> isize {
-    let mut message = [0u8; abi::MESSAGE_MAX as usize];
-    message[0] = abi::stream::DATA;
-    let mut written = 0;
-    for chunk in bytes.chunks(abi::stream::DATA_MAX) {
-        message[1..=chunk.len()].copy_from_slice(chunk);
-        let code = match taaj::send(end.channel.0, &message[..=chunk.len()], &[]) {
-            Ok(()) => {
-                written += chunk.len();
-                continue;
-            }
-            Err(Error::QueueFull) => EAGAIN,
-            Err(Error::PeerClosed) if written == 0 => return broken_pipe(!after_some),
-            Err(Error::PeerClosed) => EPIPE,
-            Err(_) => EIO,
-        };
-        return if written > 0 { written as isize } else { fail(code) };
-    }
-    written as isize
+    let (written, stopped) = crate::interrupt::send_now(end.channel.0, bytes);
+    let code = match stopped {
+        None => return written as isize,
+        // No room in the queue, or no memory for a message that must go
+        // whole (interrupt::with_message): try again.
+        Some(Error::QueueFull | Error::OutOfMemory) => EAGAIN,
+        Some(Error::PeerClosed) if written == 0 => return broken_pipe(!after_some),
+        Some(Error::PeerClosed) => EPIPE,
+        Some(_) => EIO,
+    };
+    if written > 0 { written as isize } else { fail(code) }
 }
 
 /// Whether a write on `end` would not wait now: room in the queue, or a

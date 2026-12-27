@@ -497,17 +497,31 @@ pub(crate) fn with<R>(f: impl FnOnce(&mut State) -> R) -> R {
     STATE.locked.lock();
     // SAFETY: the lock is held, so this is the only reference.
     let state = unsafe { &mut *STATE.state.get() };
-    let result = f(state.get_or_insert_with(State::new));
+    if state.is_none() {
+        make(state);
+    }
+    let Some(table) = state.as_mut() else { unreachable!("the table was just made") };
+    let result = f(table);
     MADE.store(true, Ordering::Release);
     STATE.locked.unlock();
     if crate::threads::signals_go() {
-        extern "C" {
-            fn __taaj_signal_run_waiting();
-        }
-        // SAFETY: signal.c's; delivers what came while this ran.
-        unsafe { __taaj_signal_run_waiting() };
+        // Delivers what came while this ran.
+        crate::threads::run_waiting();
     }
     result
+}
+
+/// The table made, once (`with`'s first call). Apart, never inlined
+/// (signal-safe-1): State::new reads the inherited descriptors into a
+/// message's room on the stack, 16 KiB, and `get_or_insert_with(State::new)`
+/// in `with` gave every call - every read, write and close, a handler's
+/// on a 4 KiB signal stack too - that frame, touched page by page as it
+/// was entered, whether the table was made or not: a handler's write()
+/// on a MINSIGSTKSZ signal stack ran 13 KiB past its end.
+#[cold]
+#[inline(never)]
+fn make(state: &mut Option<State>) {
+    *state = Some(State::new());
 }
 
 /// Leaves the reason in errno and gives the -1 that says "look there".

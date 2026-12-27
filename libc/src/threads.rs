@@ -72,7 +72,7 @@ use core::alloc::Layout;
 use core::cell::UnsafeCell;
 use core::ffi::{c_int, c_long, c_void};
 use core::ptr;
-use core::sync::atomic::{AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{compiler_fence, AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 use taaj::sync::Mutex;
 
@@ -184,10 +184,19 @@ pub struct Thread {
     /// given before).
     signal_target: i64,
     /// How deep it is in parts where no signal handler may run on it
-    /// (`signals_wait`): the descriptor table's lock (descriptors.rs).
-    /// A signal that comes then waits in signal.c's `pending` until the
-    /// part is left (wake-lost-1).
+    /// (`signals_wait`): the descriptor table's lock (descriptors.rs),
+    /// the heap's and malloc's (signal-safe-1), spawn.rs's lists of
+    /// children, the timers'. A signal that comes then waits in
+    /// signal.c's `deferred` until the part is left (wake-lost-1).
+    /// Only this thread touches it - and signal.c's dispatch, which runs
+    /// on this thread, between two of its instructions - so a plain load
+    /// and store change it (`signals_wait`), no locked instruction.
     signals_wait: AtomicU32,
+    /// 1 once a signal was deferred while `signals_wait` was above 0
+    /// (`__taaj_signals_must_wait`), until the part's end sees to it
+    /// (`signals_go_noting`): a part that is left with nothing deferred -
+    /// nearly every malloc - calls nothing of signal.c's.
+    signals_deferred: AtomicU32,
     /// Whether it may run its start function yet (threads-sched-1): 0
     /// (no wait), GATE_WAIT while pthread_create gives it the policy its
     /// attributes ask, GATE_GO once given, GATE_DROP if the kernel would
@@ -243,6 +252,7 @@ impl Thread {
             signal_slot: 0,
             signal_target: 0,
             signals_wait: AtomicU32::new(0),
+            signals_deferred: AtomicU32::new(0),
             gate: AtomicU32::new(0),
             creator: AtomicU32::new(0),
             start_mask: 0,
@@ -787,6 +797,26 @@ pub extern "C" fn __taaj_signal_slot() -> c_int {
 
 /// The running thread's record.
 pub(crate) fn current() -> *mut Thread {
+    let pointer = record_word();
+    if pointer == 0 { MAIN.0.get() } else { pointer as *mut Thread }
+}
+
+/// The running thread's record, or null on a thread that is not the C
+/// library's (signal-safe-1): a thread of the taaj crate's
+/// (`taaj::thread::spawn_with`, as spawn.rs's `forwarded`), whose
+/// thread pointer is 0 - or, on x86 and x86-64, a zeroed block - and so
+/// names no record. Its allocations run the heap's hooks too; it has no
+/// record of its own, and `current`'s MAIN would be the main thread's,
+/// changed with plain stores from two threads. After `init` the main
+/// thread's TCB names MAIN, so a 0 here is never the main thread.
+#[inline]
+pub(crate) fn current_or_null() -> *mut Thread {
+    record_word() as *mut Thread
+}
+
+/// The record's address in the running thread's TCB; 0 if it has none.
+#[inline(always)]
+fn record_word() -> usize {
     let pointer: usize;
     // SAFETY: reads the thread pointer, which `init` and
     // `pthread_create` point at a live TCB, whose word says where the
@@ -835,7 +865,7 @@ pub(crate) fn current() -> *mut Thread {
         let tcb = tp;
         pointer = if tp == 0 { 0 } else { *(tcb as *const usize) };
     }
-    if pointer == 0 { MAIN.0.get() } else { pointer as *mut Thread }
+    pointer
 }
 
 /// Signal handlers wait on the running thread until the matching
@@ -847,24 +877,212 @@ pub(crate) fn current() -> *mut Thread {
 /// wait for a lock its own thread holds, for ever. ctest did, about once
 /// in 247 children, its only thread in FUTEX_WAIT on the descriptor
 /// table's lock and both CPUs idle.
+///
+/// A plain load and store, not a locked add (signal-safe-1): every
+/// malloc and free comes here now, and a locked instruction costs as
+/// much as the rest of a small malloc. Nothing else changes the count
+/// between the two but a handler run on this thread, and a handler
+/// leaves the count as it found it (its own parts end before it does;
+/// none runs while the count is above 0, so none starts inside a part
+/// it could leave by longjmp). The fences keep the compiler from moving
+/// the count past the lock taken after it.
+///
+/// On a thread that is not the C library's (`current_or_null`) nothing:
+/// no handler of the program's runs there, and it has no count of its
+/// own.
+#[inline]
 pub(crate) fn signals_wait() {
+    let thread = current_or_null();
+    if thread.is_null() {
+        return;
+    }
     // SAFETY: the running thread's own record, alive while it runs.
-    unsafe { (*current()).signals_wait.fetch_add(1, Ordering::SeqCst) };
+    let count = unsafe { &(*thread).signals_wait };
+    count.store(count.load(Ordering::Relaxed) + 1, Ordering::Relaxed);
+    compiler_fence(Ordering::SeqCst);
 }
 
 /// Ends a `signals_wait`; whether the thread is out of every such part
 /// (the caller then delivers what came meanwhile).
 pub(crate) fn signals_go() -> bool {
+    signals_go_noting().is_some()
+}
+
+/// Ends a `signals_wait`: None while still inside another such part;
+/// out of the last, Some(whether a signal was deferred meanwhile) - and
+/// the note of it taken back, so the caller must see to it then
+/// (`__taaj_signal_run_waiting`).
+///
+/// A signal that comes before the count is down to 0 is deferred and
+/// noted, and the note is read after: seen. One that comes after finds
+/// the count 0 and is delivered there and then. The note's clearing can
+/// only race with a handler run between its load and its store - which
+/// finds the count 0, so it defers nothing itself, and any part it
+/// enters sees to its own deferrals as it ends.
+///
+/// On a thread that is not the C library's, None: `signals_wait` counted
+/// nothing there, and nothing waits.
+#[inline]
+pub(crate) fn signals_go_noting() -> Option<bool> {
+    compiler_fence(Ordering::SeqCst);
+    let thread = current_or_null();
+    if thread.is_null() {
+        return None;
+    }
     // SAFETY: as above.
-    unsafe { (*current()).signals_wait.fetch_sub(1, Ordering::SeqCst) == 1 }
+    let (count, deferred) = unsafe { (&(*thread).signals_wait, &(*thread).signals_deferred) };
+    let left = count.load(Ordering::Relaxed) - 1;
+    count.store(left, Ordering::Relaxed);
+    compiler_fence(Ordering::SeqCst);
+    if left != 0 {
+        return None;
+    }
+    let noted = deferred.load(Ordering::Relaxed) != 0;
+    if noted {
+        deferred.store(0, Ordering::Relaxed);
+    }
+    Some(noted)
+}
+
+/// Runs `f` where no signal handler runs on this thread (`signals_wait`),
+/// and then sees to any signal that came meanwhile - delivered as the
+/// part ends, not lost (signal-safe-1). For short parts that hold a lock
+/// a handler could want too; never for one that waits for something a
+/// handler might bring about.
+#[inline]
+pub(crate) fn without_handlers<R>(f: impl FnOnce() -> R) -> R {
+    signals_wait();
+    let result = f();
+    if signals_go_noting() == Some(true) {
+        run_waiting();
+    }
+    result
+}
+
+/// Delivers what was deferred (signal.c).
+#[cold]
+#[inline(never)]
+pub(crate) fn run_waiting() {
+    extern "C" {
+        fn __taaj_signal_run_waiting();
+    }
+    // SAFETY: signal.c's; delivers what came while handlers waited.
+    unsafe { __taaj_signal_run_waiting() };
+}
+
+/// The heap's lock (taaj's allocator) as a part where no handler runs
+/// (signal-safe-1): `HEAP_REGION`, set by the program's start. A
+/// handler that calls malloc - not async-signal-safe, but common - or a
+/// libc function that allocates no longer finds the heap's lock held by
+/// its own thread. A thread of the taaj crate's allocates here too
+/// (spawn.rs's `forwarded`): for it both do nothing (`signals_wait`).
+fn heap_enter() {
+    signals_wait();
+}
+
+fn heap_leave() {
+    if signals_go_noting() == Some(true) {
+        run_waiting();
+    }
+}
+
+static HEAP_REGION: taaj::HeapRegion = taaj::HeapRegion { enter: heap_enter, leave: heap_leave };
+
+/// Tells taaj's allocator to hold handlers off while it holds the heap's
+/// lock: from the program's start, once the thread pointer is set
+/// (`init`) - `current` needs it.
+pub(crate) fn hold_handlers_in_heap() {
+    taaj::heap_region(&HEAP_REGION);
+}
+
+/// A lock whose holder runs no signal handler (signal-safe-1): a
+/// taaj::sync::Mutex taken in a `signals_wait` part, which ends when the
+/// guard goes - and what came meanwhile is delivered then. For the
+/// lists async-signal-safe calls need (waitpid's, timer_settime's), so a
+/// handler that makes one never waits for its own thread. Held only to
+/// look or change, never over a wait.
+pub(crate) struct QuietMutex<T> {
+    inner: Mutex<T>,
+}
+
+impl<T> QuietMutex<T> {
+    pub(crate) const fn new(value: T) -> QuietMutex<T> {
+        QuietMutex { inner: Mutex::new(value) }
+    }
+
+    pub(crate) fn lock(&self) -> QuietGuard<'_, T> {
+        signals_wait();
+        QuietGuard { guard: core::mem::ManuallyDrop::new(self.inner.lock()) }
+    }
+}
+
+pub(crate) struct QuietGuard<'a, T> {
+    guard: core::mem::ManuallyDrop<taaj::sync::MutexGuard<'a, T>>,
+}
+
+impl<T> core::ops::Deref for QuietGuard<'_, T> {
+    type Target = T;
+    fn deref(&self) -> &T {
+        &self.guard
+    }
+}
+
+impl<T> core::ops::DerefMut for QuietGuard<'_, T> {
+    fn deref_mut(&mut self) -> &mut T {
+        &mut self.guard
+    }
+}
+
+impl<T> Drop for QuietGuard<'_, T> {
+    fn drop(&mut self) {
+        // SAFETY: dropped once, here; the lock let go before handlers may
+        // run again.
+        unsafe { core::mem::ManuallyDrop::drop(&mut self.guard) };
+        if signals_go_noting() == Some(true) {
+            run_waiting();
+        }
+    }
 }
 
 /// For signal.c's dispatch: whether a signal must wait now, the running
-/// thread in a part where no handler may run (1) or not (0).
+/// thread in a part where no handler may run (1) or not (0). It will be
+/// deferred then: noted, so that the part's end sees to it.
 #[no_mangle]
 pub extern "C" fn __taaj_signals_must_wait() -> core::ffi::c_int {
-    // SAFETY: as above.
-    (unsafe { (*current()).signals_wait.load(Ordering::SeqCst) } != 0) as core::ffi::c_int
+    let thread = current();
+    // SAFETY: the running thread's own record, alive while it runs.
+    let (count, deferred) = unsafe { (&(*thread).signals_wait, &(*thread).signals_deferred) };
+    if count.load(Ordering::Relaxed) == 0 {
+        return 0;
+    }
+    deferred.store(1, Ordering::Relaxed);
+    1
+}
+
+/// How many bytes of stack are left below the caller (signal-safe-1):
+/// on the signal stack (sigaltstack) when it runs there - MINSIGSTKSZ is
+/// 4 KiB - or on a thread's stack whose bounds are known (a thread's of
+/// pthread_create: 16 KiB at least); usize::MAX where they are not (the
+/// main thread's, megabytes). For the calls that put a message of
+/// MESSAGE_MAX (16 KiB) on the stack: a handler on a small signal stack
+/// would run past its end. 0 on a thread that is not the C library's
+/// (`current_or_null`): its stack's size is not known here.
+#[inline(never)]
+pub(crate) fn stack_room() -> usize {
+    let probe = 0u8;
+    let here = core::hint::black_box(&raw const probe) as usize;
+    let thread = current_or_null();
+    if thread.is_null() {
+        return 0;
+    }
+    // SAFETY: the running thread's own record.
+    let (signal, area) = unsafe { ((*thread).signal_stack, (*thread).stack_area) };
+    for (low, size) in [signal, area] {
+        if size != 0 && here > low && here - low <= size {
+            return here - low;
+        }
+    }
+    usize::MAX
 }
 
 /// `__taaj_signals_wait_test(on)`, for clib's checks only (sigqueue-1,
@@ -879,17 +1097,13 @@ pub extern "C" fn __taaj_signals_wait_test(on: core::ffi::c_int) {
     if on != 0 {
         signals_wait();
     } else if signals_go() {
-        extern "C" {
-            fn __taaj_signal_run_waiting();
-        }
-        // SAFETY: signal.c's; delivers what came meanwhile.
-        unsafe { __taaj_signal_run_waiting() };
+        run_waiting();
     }
 }
 
 /// The running thread's malloc cache (memory.rs): its own, so used
-/// with no lock - by this thread alone, and never from a signal handler
-/// (malloc is not async-signal-safe).
+/// with no lock - by this thread alone, and with no signal handler
+/// running on it meanwhile (memory.rs's `without_handlers`).
 pub(crate) fn malloc_cache() -> *mut heap::pieces::Cache {
     // SAFETY: the running thread's own record, alive while it runs.
     unsafe { &raw mut (*current()).cache }

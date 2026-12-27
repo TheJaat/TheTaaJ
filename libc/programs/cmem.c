@@ -7,6 +7,9 @@
  *   cmem bench [THREADS] malloc and free at random, sizes mostly
  *                        small, on THREADS threads at once (default
  *                        1): how long it took (J88)
+ *   cmem pair SIZE [N]   malloc(SIZE) and its free, N times (default
+ *                        10 000 000): nanoseconds a pair, the best of
+ *                        five runs (signal-safe-1's cost)
  *   cmem twice           frees a block twice: malloc sees it and ends
  *                        the program (J88)
  *   cmem past            writes one byte past a block: seen when it is
@@ -485,8 +488,44 @@ static int bench(int threads)
     return bad;
 }
 
+/* One malloc and its free, `rounds` times: nanoseconds a pair, the best
+ * of five runs - the cost of malloc's own path, nothing else (64 bytes:
+ * the thread's cache; 16 KiB: the heap under its lock). */
+static int pair(size_t size, long rounds)
+{
+    unsigned long best = 0;
+    for (int run = 0; run < 5; run++) {
+        struct timespec start, end;
+        clock_gettime(CLOCK_MONOTONIC, &start);
+        for (long round = 0; round < rounds; round++) {
+            unsigned char *volatile block = malloc(size);
+            if (block == NULL) {
+                complain("cmem: pair: no memory\n");
+                return 1;
+            }
+            block[0] = 1;
+            free(block);
+        }
+        clock_gettime(CLOCK_MONOTONIC, &end);
+        unsigned long ns = (unsigned long)((end.tv_sec - start.tv_sec) * 1000000000L + (end.tv_nsec - start.tv_nsec));
+        unsigned long tenths = ns * 10 / (unsigned long)rounds;
+        if (run == 0 || tenths < best)
+            best = tenths;
+    }
+    print("pair: ");
+    print_number((unsigned long)size);
+    print(" bytes, ");
+    print_number(best / 10);
+    print(".");
+    print_number(best % 10);
+    print(" ns\n");
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
+    if (argc > 2 && strcmp(argv[1], "pair") == 0)
+        return pair((size_t)atol(argv[2]), argc > 3 ? atol(argv[3]) : 10000000L);
     if (argc > 1 && strcmp(argv[1], "bench") == 0)
         return bench(argc > 2 ? atoi(argv[2]) : 1);
     if (argc > 1 && strcmp(argv[1], "twice") == 0) {
@@ -525,7 +564,7 @@ int main(int argc, char **argv)
         return 0;
     }
     if (argc > 1) {
-        complain("usage: cmem [sort WORD... | huge | bench [THREADS] | twice | past]\n");
+        complain("usage: cmem [sort WORD... | huge | bench [THREADS] | pair SIZE [N] | twice | past]\n");
         return 2;
     }
     int bad = check_strings();

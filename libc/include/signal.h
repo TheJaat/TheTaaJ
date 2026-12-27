@@ -157,8 +157,9 @@ typedef struct {
 #define SS_DISABLE 2
 #define MINSIGSTKSZ 4096
 /* Room for a handler that does I/O: one message is up to 16 KiB (K63),
- * and a write or a printf in a handler keeps one on the stack, with the
- * kernel's frame on top. */
+ * and a printf in a handler keeps one on the stack, with the kernel's
+ * frame on top. (read and write do not: on a short stack they use a
+ * small message, or one from the heap - signal-safe-1.) */
 #define SIGSTKSZ 65536
 
 int sigaltstack(const stack_t *stack, stack_t *old);

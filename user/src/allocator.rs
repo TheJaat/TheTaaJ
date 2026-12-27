@@ -64,7 +64,7 @@
 
 use core::alloc::{GlobalAlloc, Layout};
 use core::ptr;
-use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, Ordering};
 
 use crate::sync::Lock;
 
@@ -274,12 +274,45 @@ unsafe fn to_list(heap: &mut Heap, pointer: *mut u8, layout: Layout) {
 
 impl UserHeap {
     fn with_all<R>(&self, f: impl FnOnce(&mut Heap, &mut SwapSession, &mut Pieces, &mut Small, &mut Fresh) -> R) -> R {
+        // Read once: the same hooks end the part as began it.
+        // SAFETY: null, or a `&'static HeapRegion` (`heap_region`).
+        let region = unsafe { REGION.load(Ordering::Acquire).as_ref() };
+        if let Some(region) = region {
+            (region.enter)();
+        }
         self.locked.lock();
         // SAFETY: the lock is held, so these are the only references.
         let result = unsafe { f(&mut *self.heap.get(), &mut *self.swap.get(), &mut *self.pieces.get(), &mut *self.small.get(), &mut *self.fresh.get()) };
         self.locked.unlock();
+        if let Some(region) = region {
+            (region.leave)();
+        }
         result
     }
+}
+
+/// What a program with signal handlers runs around the heap's lock
+/// (signal-safe-1; libc's threads.rs): `enter` before it is taken, so
+/// that no handler runs on the thread while it is held, and `leave`
+/// after it is let go - which delivers what came meanwhile. A handler
+/// runs wherever its thread was, inside alloc or dealloc too: one that
+/// allocated (a write() once did, cmake-hang-1; malloc in a handler is
+/// common) waited for the lock its own thread held, for ever. Nothing
+/// else here knows of signals - a program of this crate's alone has no
+/// handlers, and pays one load and a branch.
+pub struct HeapRegion {
+    pub enter: fn(),
+    pub leave: fn(),
+}
+
+static REGION: AtomicPtr<HeapRegion> = AtomicPtr::new(ptr::null_mut());
+
+/// Sets the heap's `HeapRegion`: from a program's start (libc's), before
+/// any handler is installed and once whatever `enter` and `leave` need
+/// is there (libc's thread pointer). The heap's lock is not held then,
+/// so no part began with other hooks or none.
+pub fn heap_region(region: &'static HeapRegion) {
+    REGION.store(ptr::from_ref(region).cast_mut(), Ordering::Release);
 }
 
 /// Makes a new region of at least `bytes` and gives it to `heap`: a

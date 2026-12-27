@@ -61,6 +61,51 @@ pub fn cut_short(moved: usize) -> Option<usize> {
     (moved > 0).then_some(moved)
 }
 
+/// Where a write builds the messages it sends (signal-safe-1): each is
+/// the stream's tag and up to the message's room of data, and the room
+/// must be somewhere.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Room {
+    /// A whole message's room on the stack - as it always was - when the
+    /// stack has it to spare.
+    Stack,
+    /// SMALL_MESSAGE bytes on the stack, the write sent in pieces that
+    /// size: when it fits in one, or is longer than any one message (and
+    /// so never whole anyway - POSIX's PIPE_BUF rule is for writes of
+    /// one message or less).
+    Small,
+    /// One message of just the write's size, from the heap: a write of
+    /// more than a small message and at most one whole one (PIPE_BUF,
+    /// fpathconf's _PC_PIPE_BUF = DATA_MAX), on a stack too short for
+    /// it, so that it still goes whole - all of it or none. Never a
+    /// handler waiting for its own thread's heap lock: no handler runs
+    /// while the heap's lock is held (threads::hold_handlers_in_heap).
+    Heap,
+}
+
+/// A small message: the tag and 511 bytes - room on a 4 KiB signal
+/// stack (MINSIGSTKSZ) beside the handler and the calls below it.
+pub const SMALL_MESSAGE: usize = 512;
+
+/// Stack kept free below a whole message on the stack, for the calls the
+/// write makes there (the send, the wait for room).
+pub const STACK_SPARE: usize = 8 << 10;
+
+/// Where a write of `bytes` builds its messages of at most `message`
+/// bytes (MESSAGE_MAX), `stack_room` bytes of stack left below the
+/// caller (threads::stack_room). A handler on a signal stack of
+/// MINSIGSTKSZ (4 KiB) ran past its end with a 16 KiB message there, and
+/// a thread of PTHREAD_STACK_MIN (16 KiB) would have too.
+pub fn message_room(stack_room: usize, bytes: usize, message: usize) -> Room {
+    if stack_room >= message.saturating_add(STACK_SPARE) {
+        Room::Stack
+    } else if bytes < SMALL_MESSAGE || bytes >= message {
+        Room::Small
+    } else {
+        Room::Heap
+    }
+}
+
 #[cfg(not(test))]
 pub(crate) use waits::*;
 
@@ -194,27 +239,87 @@ mod waits {
     /// every CPU idle (stack-night-1 and -2; `wakestress busy`,
     /// wake-test.sh, hung at its first child before this). As
     /// `pipes::write_now` and the reads, which never allocated.
+    ///
+    /// Where on the stack depends on how much is left (signal-safe-1,
+    /// `message_room`): a whole message's room, or on a short stack - a
+    /// handler's on a 4 KiB signal stack - a small one, or one message
+    /// from the heap for a write that must go whole (PIPE_BUF).
     pub(crate) fn write_stream(channel: Handle, bytes: &[u8], unless: &Unless) -> Result<(), (usize, Error)> {
-        let mut message = [0u8; abi::MESSAGE_MAX as usize];
-        message[0] = abi::stream::DATA;
-        let mut went = 0;
-        for chunk in bytes.chunks(abi::stream::DATA_MAX) {
-            message[1..=chunk.len()].copy_from_slice(chunk);
-            loop {
-                match taaj::send(channel, &message[..=chunk.len()], &[]) {
-                    Ok(()) => break,
-                    Err(Error::QueueFull) => match unless.wait(&[[channel, abi::wait::WRITABLE]], None) {
-                        Ok(_) => {}
-                        // The channel's end gone: the next send says so.
-                        Err(error) if error != Error::Interrupted => {}
+        with_message(bytes.len(), |message| {
+            message[0] = abi::stream::DATA;
+            let mut went = 0;
+            for chunk in bytes.chunks(message.len() - 1) {
+                message[1..=chunk.len()].copy_from_slice(chunk);
+                loop {
+                    match taaj::send(channel, &message[..=chunk.len()], &[]) {
+                        Ok(()) => break,
+                        Err(Error::QueueFull) => match unless.wait(&[[channel, abi::wait::WRITABLE]], None) {
+                            Ok(_) => {}
+                            // The channel's end gone: the next send says so.
+                            Err(error) if error != Error::Interrupted => {}
+                            Err(error) => return Err((went, error)),
+                        },
                         Err(error) => return Err((went, error)),
-                    },
-                    Err(error) => return Err((went, error)),
+                    }
                 }
+                went += chunk.len();
             }
-            went += chunk.len();
+            Ok(())
+        })
+        // No memory for a write that must go whole: nothing went.
+        .unwrap_or(Err((0, Error::OutOfMemory)))
+    }
+
+    /// Stream DATA messages of `bytes` on `channel` while it has room,
+    /// never waiting (a pipe's write end with O_NONBLOCK, a socketpair's
+    /// MSG_DONTWAIT): (the bytes sent, the error that stopped it - None
+    /// when all went). A message is all or none, so a write of DATA_MAX
+    /// bytes or fewer goes whole or not at all (POSIX's PIPE_BUF rule):
+    /// `with_message` keeps it one message even on a short stack.
+    pub(crate) fn send_now(channel: Handle, bytes: &[u8]) -> (usize, Option<Error>) {
+        with_message(bytes.len(), |message| {
+            message[0] = abi::stream::DATA;
+            let mut written = 0;
+            for chunk in bytes.chunks(message.len() - 1) {
+                message[1..=chunk.len()].copy_from_slice(chunk);
+                if let Err(error) = taaj::send(channel, &message[..=chunk.len()], &[]) {
+                    return (written, Some(error));
+                }
+                written += chunk.len();
+            }
+            (written, None)
+        })
+        .unwrap_or((0, Some(Error::OutOfMemory)))
+    }
+
+    /// Runs `f` on a message's room for a write of `bytes`: where
+    /// `message_room` says (signal-safe-1). The room is at least the tag
+    /// and one byte; a whole message (MESSAGE_MAX), a small one
+    /// (SMALL_MESSAGE), or the tag and `bytes` exactly (from the heap).
+    /// None if the heap has none: the write must go whole and cannot, so
+    /// nothing goes (the caller says OutOfMemory) - cut into small pieces
+    /// it would break the all-or-none promise of a write of PIPE_BUF
+    /// bytes or fewer.
+    pub(crate) fn with_message<R>(bytes: usize, f: impl FnOnce(&mut [u8]) -> R) -> Option<R> {
+        const WHOLE: usize = abi::MESSAGE_MAX as usize;
+        match super::message_room(crate::threads::stack_room(), bytes, WHOLE) {
+            super::Room::Stack => Some(on_stack::<WHOLE, R>(f)),
+            super::Room::Small => Some(on_stack::<{ super::SMALL_MESSAGE }, R>(f)),
+            super::Room::Heap => {
+                let mut room = alloc::vec::Vec::new();
+                room.try_reserve_exact(bytes + 1).ok()?;
+                room.resize(bytes + 1, 0);
+                Some(f(&mut room))
+            }
         }
-        Ok(())
+    }
+
+    /// `f` on N bytes of this frame: never inlined, so that a caller
+    /// that takes the small room never has a whole message's frame.
+    #[inline(never)]
+    fn on_stack<const N: usize, R>(f: impl FnOnce(&mut [u8]) -> R) -> R {
+        let mut room = [0u8; N];
+        f(&mut room)
     }
 }
 
@@ -251,6 +356,47 @@ mod tests {
         let now = Counts { all: 0, restartless: 0 };
         assert!(interrupted(Rule::Restartable, before, now));
         assert!(interrupted(Rule::Always, before, now));
+    }
+
+    const MESSAGE: usize = 16 << 10;
+
+    #[test]
+    fn a_stack_with_room_takes_a_whole_message() {
+        for bytes in [0, 1, 511, 512, 4096, MESSAGE - 1, MESSAGE, 1 << 20] {
+            assert_eq!(message_room(usize::MAX, bytes, MESSAGE), Room::Stack);
+            assert_eq!(message_room(MESSAGE + STACK_SPARE, bytes, MESSAGE), Room::Stack);
+        }
+    }
+
+    #[test]
+    fn a_short_stack_sends_what_fits_a_small_message_from_the_stack() {
+        // A handler's 4 KiB signal stack, a thread's 16 KiB one.
+        for room in [0, 2048, 4096, 16 << 10, MESSAGE + STACK_SPARE - 1] {
+            assert_eq!(message_room(room, 0, MESSAGE), Room::Small);
+            assert_eq!(message_room(room, 1, MESSAGE), Room::Small);
+            assert_eq!(message_room(room, SMALL_MESSAGE - 1, MESSAGE), Room::Small);
+        }
+    }
+
+    #[test]
+    fn a_short_stack_keeps_a_write_of_one_message_whole() {
+        // More than a small message, at most DATA_MAX (PIPE_BUF): one
+        // message from the heap, so it goes all or none.
+        for bytes in [SMALL_MESSAGE, 4096, MESSAGE - 1] {
+            assert_eq!(message_room(4096, bytes, MESSAGE), Room::Heap);
+        }
+    }
+
+    #[test]
+    fn a_short_stack_sends_more_than_a_message_in_small_pieces() {
+        // Never whole anyway: past PIPE_BUF, POSIX lets it be cut.
+        assert_eq!(message_room(4096, MESSAGE, MESSAGE), Room::Small);
+        assert_eq!(message_room(4096, 1 << 20, MESSAGE), Room::Small);
+    }
+
+    #[test]
+    fn the_room_needed_does_not_wrap() {
+        assert_eq!(message_room(usize::MAX - 1, 10, usize::MAX), Room::Small);
     }
 
     #[test]

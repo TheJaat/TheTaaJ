@@ -38,7 +38,8 @@ pub fn spawn_with(stack_size: usize, work: impl FnOnce() + Send + 'static) -> Re
     let stack = crate::memory_reserve(size, true)?;
     let start = Box::into_raw(Box::new(Start { running: AtomicU32::new(1), work: Some(Box::new(work)) }));
     let top = stack as u64 + size; // a whole number of pages: 16-byte aligned
-    match crate::thread_create(trampoline as *const () as u64, top, start as u64, 0) {
+    let (top, pointer) = thread_block(top);
+    match crate::thread_create(trampoline as *const () as u64, top, start as u64, pointer) {
         Ok(_) => Ok(JoinHandle { start, stack }),
         Err(error) => {
             // SAFETY: never handed to a thread.
@@ -46,6 +47,30 @@ pub fn spawn_with(stack_size: usize, work: impl FnOnce() + Send + 'static) -> Re
             let _ = crate::memory_unmap(stack);
             Err(error)
         }
+    }
+}
+
+/// Bytes at the stack's top kept as the thread's thread-pointer block
+/// (x86 and x86-64): all zero.
+const THREAD_BLOCK: u64 = 64;
+
+/// The stack's top and the thread pointer a thread starts with. On x86
+/// and x86-64 a zeroed block at the top of its stack (signal-safe-1):
+/// the C library reads its thread's record through FS (GS on x86) - in
+/// the heap's hooks too, which every allocation of a thread of this
+/// crate's runs in a C program - and with a base of 0 that read faults.
+/// A zeroed block says "no record": not a thread of the C library's.
+/// Elsewhere 0, which the C library reads the same way (a thread
+/// pointer of 0 is never read through).
+fn thread_block(top: u64) -> (u64, u64) {
+    if cfg!(any(target_arch = "x86_64", target_arch = "x86")) {
+        let block = top - THREAD_BLOCK;
+        // The middle: the record's word is just above the pointer on
+        // x86 (fs:8, gs:4); the stack's room is below the block. A new
+        // reservation is zero already.
+        (block, block + THREAD_BLOCK / 2)
+    } else {
+        (top, 0)
     }
 }
 

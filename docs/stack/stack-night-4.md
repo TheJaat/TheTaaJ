@@ -38,3 +38,16 @@ libunwind; bff5e53d: the test-side fixes) the stack's fix is kept.
 - The rest (fileserver's changes table, fs, init, hold, files) merged by
   itself.
 
+### (stack-night-3's last doc commit, 8cb9289b6)
+
+origin/stack-night-3 moved after round 4 began: one commit on
+d040cd63d, two lines in stack-night-3.md (aarch64-rustc's proof of R,
+passed). Merged (ed169202d), so stack-night-4 holds all of stack-night-3.
+
+### 2. signal-safe-1 (ca5c85c17; TheKernel d524d052) -> TheKernel 17448fc5
+
+- Kernel: clean merge (wakestress and wake-test.sh).
+- TheTaaJ: clean but for the kernel pointer. libc's interrupt.rs,
+  threads.rs, pipes.rs, memory.rs and user's allocator merged by
+  themselves; user/src/lib.rs exports `heap_region` and `HeapRegion`.
+
