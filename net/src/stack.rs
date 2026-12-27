@@ -815,7 +815,7 @@ impl Shard {
         };
         let source = way.tables.source_for(from, None);
         let length = tcp::write(&mut self.frame.out[inner_at(from)..], source, from, &answer, 0);
-        let queue = shard_of(way.secret, way.shards, segment.source_port, source, segment.destination_port);
+        let queue = shard_of(&way.shard_key, way.shards, segment.source_port, source, segment.destination_port);
         way.dispatch(&mut self.frame, &mut self.counters, queue, from, ipv4::PROTOCOL_TCP, length, now, wire);
         true
     }
@@ -1073,6 +1073,8 @@ struct Way<'a> {
     pinned: Option<usize>,
     common: &'a Common,
     secret: &'a [u8; SECRET],
+    /// Which shard a connection is on (`shard_of`): SipHash's key.
+    shard_key: [u64; 2],
     /// How many shards there are (`shard_of`).
     shards: usize,
 }
@@ -1106,9 +1108,12 @@ pub struct Stack {
     /// While a datagram is sent out of one interface whatever the routes
     /// say (`send_udp_on`: DHCP, asking a card's network for an address).
     pinned: Option<usize>,
-    /// What the connections' first numbers are made from (`seed`), and
-    /// which shard each is on (`shard_of`): a BLAKE2s key.
+    /// What the connections' first numbers are made from (`seed`): a
+    /// BLAKE2s key.
     secret: [u8; SECRET],
+    /// Which shard each connection is on (`shard_of`): a SipHash key
+    /// made from `secret` when it is given (`seed`).
+    shard_key: [u64; 2],
     /// Packets being put together from their pieces (K34): rare, so the
     /// control path's.
     wholes: Vec<Option<Whole>>,
@@ -1328,6 +1333,7 @@ impl Stack {
             counters: Counters::default(),
             pinned: None,
             secret: [0; SECRET],
+            shard_key: shard_key(&[0; SECRET]),
             wholes: (0..WHOLES).map(|_| None).collect(),
             batching: false,
         }
@@ -1366,6 +1372,7 @@ impl Stack {
             counters: Counters::default(),
             pinned: None,
             secret: self.secret,
+            shard_key: self.shard_key,
             wholes: Vec::new(),
             batching: false,
         })
@@ -1411,14 +1418,14 @@ impl Stack {
 
     /// The control path's way out, its frame and its counters.
     fn control(&mut self) -> (Way<'_>, &mut Frame, &mut Counters) {
-        let way = Way { tables: &self.tables, pinned: self.pinned, common: &self.common, secret: &self.secret, shards: self.shards.len() };
+        let way = Way { tables: &self.tables, pinned: self.pinned, common: &self.common, secret: &self.secret, shard_key: self.shard_key, shards: self.shards.len() };
         (way, &mut self.frame, &mut self.counters)
     }
 
     /// Shard `s`, and the way out its frames take - None if another
     /// stack serves it.
     fn shard(&mut self, s: usize) -> Option<(&mut Shard, Way<'_>)> {
-        let way = Way { tables: &self.tables, pinned: None, common: &self.common, secret: &self.secret, shards: self.shards.len() };
+        let way = Way { tables: &self.tables, pinned: None, common: &self.common, secret: &self.secret, shard_key: self.shard_key, shards: self.shards.len() };
         Some((self.shards.get_mut(s)?.as_mut()?, way))
     }
 
@@ -1461,7 +1468,7 @@ impl Stack {
 
     /// The shard the connection between `local_port` here and
     /// `remote_port` on `remote` is on (K203): a keyed hash of the ends
-    /// (BLAKE2s with `secret`, as for `first_number`), so that nobody
+    /// (SipHash-2-4 under `shard_key`, made from `secret`), so that nobody
     /// outside can choose ports that all land on one shard. This
     /// machine's own address is left out: it follows from `remote` by the
     /// routes, and the hash must not change while a connection lasts.
@@ -1471,7 +1478,7 @@ impl Stack {
     /// (127.0.0.2 from 127.0.0.1) may still cross. With one shard, 0
     /// without a hash.
     pub fn shard_of(&self, local_port: u16, remote: Ip, remote_port: u16) -> usize {
-        shard_of(&self.secret, self.shards.len(), local_port, remote, remote_port)
+        shard_of(&self.shard_key, self.shards.len(), local_port, remote, remote_port)
     }
 
     /// Whether shard `s` is served by this stack.
@@ -1591,6 +1598,7 @@ impl Stack {
     /// the first connection, and not changed after.
     pub fn seed(&mut self, secret: [u8; SECRET]) {
         self.secret = secret;
+        self.shard_key = shard_key(&secret);
     }
 
     /// What the first card does itself, from now on (K58): what it
@@ -2787,20 +2795,24 @@ fn next_identification(common: &Common) -> u16 {
 
 /// Which of `shards` shards the connection between `local_port` here
 /// and `remote_port` on `remote` is on (`Stack::shard_of`).
-fn shard_of(secret: &[u8; SECRET], shards: usize, local_port: u16, remote: Ip, remote_port: u16) -> usize {
+///
+/// Keyed (`shard_key`, from the service's secret), so that nobody
+/// outside can choose ports that land on one shard; SipHash-2-4, not
+/// BLAKE2s as at first - this is worked out for every segment, and
+/// there BLAKE2s cost about as much as the rest of the segment's work
+/// (big-net-pool-1, `siphash`).
+fn shard_of(key: &[u64; 2], shards: usize, local_port: u16, remote: Ip, remote_port: u16) -> usize {
     if shards <= 1 {
         return 0;
     }
-    // "shard", so that this hash is never `first_number`'s, then the
-    // remote address and the two ports.
-    let mut ends = [0u8; 5 + 16 + 4];
-    ends[..5].copy_from_slice(b"shard");
+    // The remote address, then the two ports.
+    let mut ends = [0u8; 16 + 4];
     let bytes: &[u8] = match &remote {
         Ip::V4(v4) => &v4.0,
         Ip::V6(v6) => &v6.0,
     };
-    let at = 5 + bytes.len();
-    ends[5..at].copy_from_slice(bytes);
+    let at = bytes.len();
+    ends[..at].copy_from_slice(bytes);
     // The two ports in order, the lower first (K203 step 4): a loopback
     // connection's two ends - each with this machine as `remote`, and
     // the other's port as `remote_port` - hash alike and are on one
@@ -2808,10 +2820,19 @@ fn shard_of(secret: &[u8; SECRET], shards: usize, local_port: u16, remote: Ip, r
     let (low, high) = (local_port.min(remote_port), local_port.max(remote_port));
     ends[at..at + 2].copy_from_slice(&low.to_be_bytes());
     ends[at + 2..at + 4].copy_from_slice(&high.to_be_bytes());
-    let mut hash = [0u8; 4];
+    // (The length tells an IPv4 address from an IPv6 one.)
+    (crate::siphash::siphash24(key, &ends[..at + 4]) % shards as u64) as usize
+}
+
+/// The shards' SipHash key, from the service's secret: BLAKE2s of the
+/// word "shard" under it, once (`Stack::seed`) - the secret itself is
+/// BLAKE2s's key for the first numbers (`first_number`), and one key is
+/// not given to two hashes.
+fn shard_key(secret: &[u8; SECRET]) -> [u64; 2] {
+    let mut bytes = [0u8; 16];
     // (Only fails for a key or an output of a size BLAKE2s has not.)
-    let _ = crypto::blake2::blake2s(&mut hash, secret, &ends[..at + 4]);
-    (u32::from_le_bytes(hash) % shards as u32) as usize
+    let _ = crypto::blake2::blake2s(&mut bytes, secret, b"shard");
+    crate::siphash::key(&bytes)
 }
 
 /// Where a new connection's numbering starts: different for every pair
@@ -2963,8 +2984,14 @@ impl Shard {
                 self.frame.hint = Some(Hint { checksum_start: INNER_AT as u16, checksum_offset: tcp::CHECKSUM_AT as u16, segment });
             }
             // Back in to this machine: onto the queue of the shard of
-            // the connection at the other end (K203).
-            let queue = if local { shard_of(way.secret, way.shards, described.destination_port, source, local_port) } else { 0 };
+            // the connection at the other end (K203) - this one's, with
+            // no hash, when that end's remote is this end's (both ends
+            // of a loopback connection hash alike, `shard_of`).
+            let queue = match local {
+                false => 0,
+                true if source == remote => self.index,
+                true => shard_of(&way.shard_key, way.shards, described.destination_port, source, local_port),
+            };
             // Not sent - held back for an address, or dropped for want
             // of room - is the same as lost on the way: the connection
             // sends it again.
@@ -3088,7 +3115,7 @@ impl Shard {
         let source = way.tables.source_for(from, None);
         let length = tcp::write(&mut self.frame.out[inner_at(from)..], source, from, &answer, 0);
         self.counters.refused += 1;
-        let queue = shard_of(way.secret, way.shards, segment.source_port, source, segment.destination_port);
+        let queue = shard_of(&way.shard_key, way.shards, segment.source_port, source, segment.destination_port);
         way.dispatch(&mut self.frame, &mut self.counters, queue, from, ipv4::PROTOCOL_TCP, length, now, wire);
     }
 }
@@ -5490,6 +5517,45 @@ mod tests {
         // for an address the ends differ on, they may not agree.
         let to = Ip::V4(PEER);
         assert!((1..2000u16).all(|port| stack.shard_of(port, to, 80) == stack.shard_of(80, to, port)));
+    }
+
+    /// The shards' key is made from the secret when it is given, the
+    /// same for the same secret - and is not the secret's own bytes,
+    /// which are BLAKE2s's key for the first numbers.
+    #[test]
+    fn the_shards_key_comes_from_the_secret_and_is_not_it() {
+        let (one, two) = (sharded(4, 1), sharded(4, 2));
+        assert_ne!(one.shard_key, two.shard_key);
+        assert_eq!(one.shard_key, sharded(4, 1).shard_key);
+        assert_ne!(one.shard_key, crate::siphash::key(&[1; 16]));
+        assert_ne!(one.shard_key, Stack::with_shards(Config { mac: OUR_MAC, address: OURS, prefix: 24, gateway: Ipv4::NONE }, 4).shard_key, "and not the unseeded one");
+    }
+
+    /// A segment to this machine goes onto the queue of the shard of the
+    /// connection at the other end. For a loopback connection that is
+    /// its own (both ends hash alike: above), taken without a hash
+    /// (big-net-pool-1); to another of this machine's addresses, whose
+    /// answer comes from the first (127.0.0.2's from 127.0.0.1), the
+    /// other end's remote is not this end's, and the hash says where.
+    #[test]
+    fn a_segment_to_itself_goes_to_the_other_ends_shard() {
+        let mut stack = sharded(4, 0x3C);
+        let mut cards = Cards::default();
+        let to = Ip::V4(Ipv4([127, 0, 0, 2]));
+        let source = stack.source_for(to);
+        assert_ne!(source, to, "answered from another address");
+        let mut crossed = 0;
+        for port in 42000..42040u16 {
+            let n = stack.tcp_connect(port, to, 9000, 0, &mut cards).unwrap();
+            let own = stack.locate(n).unwrap().0;
+            let theirs = stack.shard_of(9000, source, port);
+            let looped = &stack.common.looped;
+            assert_eq!((looped.total(), looped.len(theirs)), (1, 1), "the SYN from port {port} on shard {theirs}'s queue");
+            crossed += usize::from(own != theirs);
+            stack.tcp_abort(n, 0, &mut cards);
+            settle(&mut stack, 0, &mut cards);
+        }
+        assert!(crossed > 0, "some cross to another shard");
     }
 
     #[test]

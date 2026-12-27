@@ -81,7 +81,7 @@ The stack's functions take what they need: `tcp_flush(&Tables, &Neighbours, &mut
 
 ### 2. Which shard a connection is on
 
-- `shard_of(local_port, remote, remote_port) = hash(four-tuple, secret) % shards`. The key is the `secret` the stack already keeps for initial sequence numbers (BLAKE2s), so a peer cannot pick its ports to load one shard.
+- `shard_of(local_port, remote, remote_port) = hash(four-tuple, secret) % shards`. The key is made from the `secret` the stack already keeps for initial sequence numbers, so a peer cannot pick its ports to load one shard. (The hash was BLAKE2s at first; big-net-pool-1 made it SipHash-2-4 under a key made from the secret once: computed for every segment, BLAKE2s cost about as much as the rest of a segment's work with more than one shard.)
 - An incoming SYN to a listener is answered by the shard of its four-tuple. That shard keeps the connection until it is gone, including TIME_WAIT.
 - An outgoing connect picks a local port so that its four-tuple lands on the caller's least-loaded shard: try ports from `free_tcp_port` until one hashes there, a few tries at most. If none does, any shard is taken.
 - Through loopback, both ends of one connection are two connections, each with its own four-tuple and so its own shard. A segment from one goes on the *other's* shard queue (step 4's cross-shard queue). Order within a connection is kept, because all of one connection's segments come from one shard and go to one shard.
