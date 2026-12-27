@@ -10,6 +10,7 @@
 #define CHOOSER_OP_FORWARD 1
 #define CHOOSER_OP_DONE 2
 #define CHOOSER_OP_ABANDONED 3
+#define CHOOSER_OP_FORWARD_KINDS 4
 
 /* The client's version of the protocol; the service answers with its own (a reply of a byte, 0, and its version as a u16), or closes the answer if it serves none older. Handles: answer. Its length, or 0 if it does not fit. */
 static inline size_t chooser_version_encode(unsigned char *out, size_t room, uint16_t version)
@@ -55,6 +56,25 @@ static inline size_t chooser_abandoned_encode(unsigned char *out, size_t room)
 {
     size_t at = 0;
     if (!taaj_put_u8(out, room, &at, 3))
+        return 0;
+    return at;
+}
+
+/* Display to chooser, on "chooser.in" (K279's extension rules, small-power-1): Forward for a window's ChooseKinds - the same, and the kinds of file it takes (window protocol ChooseKinds; never empty). The handle: the choice's channel, the chooser's end. Handles: choice. Its length, or 0 if it does not fit. */
+static inline size_t chooser_forward_kinds_encode(unsigned char *out, size_t room, uint32_t window, uint8_t save, const void *title, size_t title_length, const void *name, size_t name_length, const void *kinds, size_t kinds_length)
+{
+    size_t at = 0;
+    if (!taaj_put_u8(out, room, &at, 4))
+        return 0;
+    if (!taaj_put_u32(out, room, &at, window))
+        return 0;
+    if (!taaj_put_u8(out, room, &at, save))
+        return 0;
+    if (!taaj_put_text8(out, room, &at, title, title_length))
+        return 0;
+    if (!taaj_put_text8(out, room, &at, name, name_length))
+        return 0;
+    if (!taaj_put_text(out, room, &at, kinds, kinds_length))
         return 0;
     return at;
 }

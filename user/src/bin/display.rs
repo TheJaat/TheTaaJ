@@ -4553,7 +4553,7 @@ impl Server {
                 println!("[display] window {id} {} dropped files", if on { "takes" } else { "no longer takes" });
             }
             // A file asked for (K279): passed to the chooser.
-            Some(Request::Choose { save, title, name }) => self.choose(id, save, title, name),
+            Some(Request::Choose { save, title, name, kinds }) => self.choose(id, save, title, name, kinds),
             Some(Request::Done(kept)) => self.choice_done(id, kept),
             // Tell the program when what it has damaged so far is shown
             // (window-frames-1): answered after the batch that draws it
@@ -5704,8 +5704,9 @@ impl Server {
     /// chooser with a channel of its own for this choice. Refused - the
     /// window told `Refused` - when it has one open already, too many
     /// are open, or there is no chooser. The title and name were checked
-    /// as the request was read (`Request::decode`: a plain name only).
-    fn choose(&mut self, id: Id, save: bool, title: &str, name: &str) {
+    /// as the request was read (`Request::decode`: a plain name only),
+    /// and so were the kinds of file it takes (K279, small-power-1).
+    fn choose(&mut self, id: Id, save: bool, title: &str, name: &str, kinds: &str) {
         let refuse = |server: &Self, why: &str| {
             if let Some(client) = server.client(id) {
                 client.send(Event::Chosen { status: gui::chooser::Status::Refused, name: "" });
@@ -5740,10 +5741,10 @@ impl Server {
             refuse(server, why);
         };
         let Ok((ours, theirs)) = taaj::channel_create() else { return given_up(self, "no channel for it") };
-        let mut message = [0u8; 8 + gui::chooser::TITLE_MAX + gui::chooser::NAME_MAX];
+        let mut message = [0u8; 9 + gui::chooser::TITLE_MAX + gui::chooser::NAME_MAX + gui::chooser::KINDS_TEXT_MAX];
         // The window it names is the one asking - this server's number
         // for it, never anything the program said (review point 2).
-        let Some(n) = (gui::chooser::Forward { window: id, save, title, name }).encode(&mut message) else {
+        let Some(n) = (gui::chooser::Forward { window: id, save, title, name, kinds }).encode(&mut message) else {
             let _ = taaj::close(ours);
             let _ = taaj::close(theirs);
             return given_up(self, "the request does not fit");
@@ -5757,7 +5758,8 @@ impl Server {
             return given_up(self, "the file chooser's channel did not take it");
         }
         self.choices.push(Choice { app: id, channel: ours, window: None, save, answered: false, door });
-        println!("[display] window {id} asks for a file to {}: passed to the file chooser{whose}", if save { "save" } else { "open" });
+        let of = if kinds.is_empty() { String::new() } else { format!(" (kinds {kinds})") };
+        println!("[display] window {id} asks for a file to {}{of}: passed to the file chooser{whose}", if save { "save" } else { "open" });
     }
 
     /// A message on choice `at`'s channel, from the chooser: the OPEN of

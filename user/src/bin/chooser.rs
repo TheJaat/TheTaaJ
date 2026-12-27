@@ -176,7 +176,8 @@ fn draw(app: &mut App, browser: &Browser, heading: &str) {
     };
     text(&mut surface, y, heading, theme.text);
     y += line as i32;
-    text(&mut surface, y, &format!("Folder: {}", shown(&browser.folder)), theme.text);
+    let kinds = if browser.kinds.is_empty() { String::new() } else { format!("  (only {})", browser.kinds.replace(',', ", ")) };
+    text(&mut surface, y, &format!("Folder: {}{kinds}", shown(&browser.folder)), theme.text);
     y += line as i32 + 4;
     // The rows that fit, the selected one among them.
     let bottom = HEIGHT as i32 - 3 * line as i32 - 8;
@@ -230,7 +231,9 @@ fn answer(channel: Handle, status: Status, name: &str, file: Option<Handle>) {
 /// One choice, shown until the user picks or cancels. A save picked is
 /// returned, to wait for the application's DONE.
 fn serve(files: &Files, forward: &Forward, channel: Handle, last: &mut String, number: u64) -> Option<Saving> {
-    let mut browser = Browser::new(forward.save, last, forward.name);
+    // Only files of the kinds the application takes (K279's extension
+    // rules, small-power-1), if it named any.
+    let mut browser = Browser::new(forward.save, last, forward.name).of_kinds(forward.kinds);
     // Where it was left - or, gone or no longer readable, the top.
     let start = browser.folder.clone();
     if !browser.go(&mut Walk(files), &start) && !browser.go(&mut Walk(files), "") {
@@ -255,7 +258,8 @@ fn serve(files: &Files, forward: &Forward, channel: Handle, last: &mut String, n
             return None;
         }
     };
-    log!("choice {number} for window {}: {} \"{}\", starting in {}", forward.window, if forward.save { "save" } else { "open" }, forward.title, shown(&browser.folder));
+    let of = if forward.kinds.is_empty() { String::new() } else { format!(", kinds {}", forward.kinds) };
+    log!("choice {number} for window {}: {} \"{}\"{of}, starting in {}", forward.window, if forward.save { "save" } else { "open" }, forward.title, shown(&browser.folder));
     draw(&mut app, &browser, &heading);
     loop {
         let key = match app.next() {

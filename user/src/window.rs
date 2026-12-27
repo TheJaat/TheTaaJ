@@ -663,8 +663,17 @@ impl Window {
     /// False if the request is not one the server takes (a name with a
     /// `/`, too long a title).
     pub fn choose(&self, save: bool, title: &str, name: &str) -> bool {
-        let mut message = [0u8; 4 + gui::chooser::TITLE_MAX + gui::chooser::NAME_MAX];
-        match (Request::Choose { save, title, name }).encode(&mut message) {
+        self.choose_kinds(save, title, name, "")
+    }
+
+    /// As `choose`, taking only files of `kinds` (K279's extension
+    /// rules, small-power-1): `png` or `png,jpg,jpeg` - extensions
+    /// without their dot (`gui::chooser::kinds_valid`). The chooser shows
+    /// only files of those kinds, and a save's name gets the first one's
+    /// extension when it has none of them. False for kinds not valid.
+    pub fn choose_kinds(&self, save: bool, title: &str, name: &str, kinds: &str) -> bool {
+        let mut message = [0u8; 5 + gui::chooser::TITLE_MAX + gui::chooser::NAME_MAX + gui::chooser::KINDS_TEXT_MAX];
+        match (Request::Choose { save, title, name, kinds }).encode(&mut message) {
             Some(n) => crate::send(self.channel, &message[..n], &[]).is_ok(),
             None => false,
         }

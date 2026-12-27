@@ -30,6 +30,7 @@
 #define WINDOW_OP_DROPS 21
 #define WINDOW_OP_BUFFER 22
 #define WINDOW_OP_FULLSCREEN 23
+#define WINDOW_OP_CHOOSE_KINDS 30
 
 /* The client's version of the protocol; the service answers with its own (a reply of a byte, 0, and its version as a u16), or closes the answer if it serves none older. Handles: answer. Its length, or 0 if it does not fit. */
 static inline size_t window_version_encode(unsigned char *out, size_t room, uint16_t version)
@@ -309,6 +310,23 @@ static inline size_t window_fullscreen_encode(unsigned char *out, size_t room, u
     if (!taaj_put_u8(out, room, &at, 23))
         return 0;
     if (!taaj_put_u8(out, room, &at, on))
+        return 0;
+    return at;
+}
+
+/* Program to server (K279's extension rules, small-power-1; 30, leaving 24-29 for K233's popups): Choose, taking only files of `kinds` - extensions without their dot, comma-separated, each 1 to 8 lower-case ASCII letters and digits, at most 8 (gui::chooser::kinds_valid), never empty (that is Choose). The chooser lists only files of those kinds, and a save's name gets the first kind's extension when it has none of them. As Choose otherwise; answered by Chosen. Handles: none. Its length, or 0 if it does not fit. */
+static inline size_t window_choose_kinds_encode(unsigned char *out, size_t room, uint8_t save, const void *title, size_t title_length, const void *name, size_t name_length, const void *kinds, size_t kinds_length)
+{
+    size_t at = 0;
+    if (!taaj_put_u8(out, room, &at, 30))
+        return 0;
+    if (!taaj_put_u8(out, room, &at, save))
+        return 0;
+    if (!taaj_put_text8(out, room, &at, title, title_length))
+        return 0;
+    if (!taaj_put_text8(out, room, &at, name, name_length))
+        return 0;
+    if (!taaj_put_text(out, room, &at, kinds, kinds_length))
         return 0;
     return at;
 }

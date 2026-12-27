@@ -11,6 +11,7 @@ pub const OP_VERSION: u8 = 0;
 pub const OP_FORWARD: u8 = 1;
 pub const OP_DONE: u8 = 2;
 pub const OP_ABANDONED: u8 = 3;
+pub const OP_FORWARD_KINDS: u8 = 4;
 
 /// The client's version of the protocol; the service answers with its own (a reply of a byte, 0, and its version as a u16), or closes the answer if it serves none older.
 ///
@@ -137,6 +138,49 @@ impl Abandoned {
     }
 }
 
+/// Display to chooser, on "chooser.in" (K279's extension rules, small-power-1): Forward for a window's ChooseKinds - the same, and the kinds of file it takes (window protocol ChooseKinds; never empty). The handle: the choice's channel, the chooser's end.
+///
+/// Its handles, in order: choice.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ForwardKinds<'a> {
+    pub window: u32,
+    pub save: u8,
+    pub title: &'a str,
+    pub name: &'a str,
+    pub kinds: &'a str,
+}
+
+impl<'a> ForwardKinds<'a> {
+    pub const OP: u8 = 4;
+    pub const HANDLES: usize = 1;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u8(out, &mut at, Self::OP)?;
+        put_u32(out, &mut at, self.window)?;
+        put_u8(out, &mut at, self.save)?;
+        put_text8(out, &mut at, self.title)?;
+        put_text8(out, &mut at, self.name)?;
+        put_text(out, &mut at, self.kinds)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &'a [u8]) -> Option<Self> {
+        let mut at = 0;
+        if get_u8(message, &mut at)? != Self::OP {
+            return None;
+        }
+        let window = get_u32(message, &mut at)?;
+        let save = get_u8(message, &mut at)?;
+        let title = get_text8(message, &mut at)?;
+        let name = get_text8(message, &mut at)?;
+        let kinds = get_text(message, &mut at)?;
+        (at == message.len()).then_some(ForwardKinds { window, save, title, name, kinds })
+    }
+}
+
 /// Any request of the protocol.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Request<'a> {
@@ -144,6 +188,7 @@ pub enum Request<'a> {
     Forward(Forward<'a>),
     Done(Done),
     Abandoned(Abandoned),
+    ForwardKinds(ForwardKinds<'a>),
 }
 
 impl<'a> Request<'a> {
@@ -154,6 +199,7 @@ impl<'a> Request<'a> {
             Forward::OP => Forward::decode(message).map(Request::Forward),
             Done::OP => Done::decode(message).map(Request::Done),
             Abandoned::OP => Abandoned::decode(message).map(Request::Abandoned),
+            ForwardKinds::OP => ForwardKinds::decode(message).map(Request::ForwardKinds),
             _ => None,
         }
     }
@@ -185,5 +231,9 @@ mod written_tests {
         assert_eq!(Abandoned::decode(&out[..n]), Some(sent));
         assert_eq!(Request::decode(&out[..n]), Some(Request::Abandoned(sent)));
         assert_eq!(Abandoned::decode(&out[..n + 1]), None);
+        let sent = ForwardKinds { window: 0x1234_5678, save: 7, title: "x", name: "x", kinds: "x" };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(ForwardKinds::decode(&out[..n]), Some(sent));
+        assert_eq!(Request::decode(&out[..n]), Some(Request::ForwardKinds(sent)));
     }
 }

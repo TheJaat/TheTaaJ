@@ -4,6 +4,8 @@
 //! (a virtual machine, a CPU without RAPL, AArch64) it says why. Each
 //! program's share is `top`'s POWER column. Then the idle states the
 //! kernel's idle loop entered, per CPU (idle-stats-1). Last (K247,
+//! small-power-1) the time at each CPU speed and what the slower ones
+//! saved, and each device's time in its D-states; last (K247,
 //! m7-power-1), what each power item saves, as the power service works
 //! it out (SAVINGS, through power.watch).
 
@@ -23,7 +25,7 @@ fn main() -> i64 {
     };
     // With the idle states' counters (idle-stats-1), for as many CPUs
     // as the kernel may have.
-    let w = match taaj::energy_info_with_idle(system, 256) {
+    let w = match taaj::energy_info_with_more(system, 256) {
         Ok(words) => words,
         Err(error) => {
             eprintln!("energy: the kernel did not say ({error:?})");
@@ -61,6 +63,17 @@ fn main() -> i64 {
     match devices::idle_stats::parse(&w) {
         Some(stats) => taaj::print!("{}", devices::idle_stats::describe(&stats)),
         None => println!("idle: this kernel does not count its idle states"),
+    }
+    // The time at each speed and the devices' D-states (K247,
+    // small-power-1), before the power service's savings, whose speed
+    // cap line points to them.
+    match devices::power_time::parse(&w) {
+        Some((speeds, devices)) => {
+            for line in devices::power_time::describe_speeds(&speeds).iter().chain(&devices::power_time::describe_devices(&devices)) {
+                println!("{line}");
+            }
+        }
+        None => println!("speeds and devices: this kernel does not count them"),
     }
     match savings() {
         Some(lines) if lines.is_empty() => println!("savings: the power service has no firmware to work them out from (no ACPI)"),

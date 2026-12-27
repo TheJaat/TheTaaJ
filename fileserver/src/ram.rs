@@ -567,6 +567,80 @@ mod tests {
         }
     }
 
+    /// A client's object reached by copies, as fs's `Lent` reaches one
+    /// (K281, small-power-1): its bytes, and each copy asked of it.
+    struct Copied {
+        bytes: Vec<u8>,
+        buffer: Vec<u8>,
+        copies: Vec<(usize, usize)>,
+    }
+
+    impl crate::IntoMemory for Copied {
+        fn size(&self) -> usize {
+            self.bytes.len()
+        }
+
+        fn read_into(&mut self, store: &mut impl Store, name: &str, offset: u64, start: usize, end: usize) -> Result<usize, Status> {
+            // Through a buffer of the server's own, then copied in: only
+            // the bytes read.
+            self.buffer = vec![0; end - start];
+            let n = store.read(name, offset, &mut self.buffer)?;
+            self.bytes[start..start + n].copy_from_slice(&self.buffer[..n]);
+            self.copies.push((start, start + n));
+            Ok(n)
+        }
+    }
+
+    impl crate::FromMemory for Copied {
+        fn bytes(&mut self, start: usize, end: usize) -> Option<&[u8]> {
+            self.buffer = self.bytes.get(start..end)?.to_vec();
+            self.copies.push((start, end));
+            Some(&self.buffer)
+        }
+    }
+
+    #[test]
+    fn read_into_and_write_from_through_copies() {
+        let mut files = RamStore::new();
+        let data: Vec<u8> = (0..3_000u32).map(|i| (i % 251) as u8).collect();
+        for (i, piece) in data.chunks(write_max("f")).enumerate() {
+            assert_eq!(write(&mut files, "f", (i * write_max("f")) as u64, piece).0, Status::Ok);
+        }
+        let mut message = [0u8; MESSAGE_MAX];
+        let mut reply = [0u8; MESSAGE_MAX];
+        // READ_INTO from 1000 into an object of 5000: the file's last
+        // 2000 bytes copied to 1000..3000, and nothing else touched.
+        let mut memory = Copied { bytes: vec![0xAA; 5_000], buffer: Vec::new(), copies: Vec::new() };
+        let length = Request::new(READ_INTO, "f", 1_000).encode(&mut message).unwrap();
+        serve_into(&mut files, &message[..length], &mut memory, &mut reply).unwrap();
+        assert_eq!((reply[0], u64::from_le_bytes(reply[1..9].try_into().unwrap())), (Status::Ok as u8, 2_000));
+        assert_eq!(memory.copies, [(1_000, 3_000)]);
+        assert_eq!(&memory.bytes[1_000..3_000], &data[1_000..]);
+        assert!(memory.bytes[..1_000].iter().chain(&memory.bytes[3_000..]).all(|&b| b == 0xAA));
+        // READ_INTO_AT past the object's size: refused, nothing copied.
+        let place = [4_000u64.to_le_bytes(), 2_000u64.to_le_bytes()].concat();
+        let length = Request { op: READ_INTO_AT, name: "f", number: 0, data: &place }.encode(&mut message).unwrap();
+        serve_into(&mut files, &message[..length], &mut memory, &mut reply).unwrap();
+        assert_eq!(reply[0], Status::BadRequest as u8);
+        assert_eq!(memory.copies.len(), 1);
+        // WRITE_FROM 500 bytes from 100 of the object, at the file's 10.
+        let mut from = Copied { bytes: (0..1_000u32).map(|i| (i % 7) as u8).collect(), buffer: Vec::new(), copies: Vec::new() };
+        let place = [100u64.to_le_bytes(), 500u64.to_le_bytes()].concat();
+        let length = Request { op: WRITE_FROM, name: "g", number: 10, data: &place }.encode(&mut message).unwrap();
+        crate::serve_from(&mut files, Access::ReadWrite, &message[..length], &mut from, &mut reply).unwrap();
+        assert_eq!(reply[0], Status::Ok as u8);
+        assert_eq!(from.copies, [(100, 600)]);
+        let mut back = vec![0u8; 510];
+        assert_eq!(files.read("g", 0, &mut back), Ok(510));
+        assert_eq!(&back[10..], &from.bytes[100..600]);
+        // Past the object's end: refused, the file not changed.
+        let place = [900u64.to_le_bytes(), 500u64.to_le_bytes()].concat();
+        let length = Request { op: WRITE_FROM, name: "g", number: 0, data: &place }.encode(&mut message).unwrap();
+        crate::serve_from(&mut files, Access::ReadWrite, &message[..length], &mut from, &mut reply).unwrap();
+        assert_eq!(reply[0], Status::BadRequest as u8);
+        assert_eq!(files.read("g", 0, &mut back), Ok(510));
+    }
+
     #[test]
     fn one_read_into_reads_no_more_than_its_limit() {
         let size = READ_INTO_MAX + 100_000;

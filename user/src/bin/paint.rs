@@ -197,7 +197,9 @@ impl Paint {
         if self.asked.is_some() {
             return; // one at a time: the chooser's window is open
         }
-        let asked = if save { self.app.choose_save("Save the picture", &self.name) } else { self.app.choose_open("Open a picture") };
+        // PNG files only, both ways (K279's extension rules): a name
+        // without .png is saved with it.
+        let asked = if save { self.app.choose_save_of("Save the picture", &self.name, "png") } else { self.app.choose_open_of("Open a picture", "png") };
         if asked {
             self.asked = Some(save);
             log!("asked for a file to {}", if save { "save" } else { "open" });

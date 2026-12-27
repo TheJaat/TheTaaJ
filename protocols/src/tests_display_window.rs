@@ -137,7 +137,7 @@ fn display_messages_the_shell_writes() {
 
 #[test]
 fn window_requests_are_gui_s() {
-    let cases: [(gp::Request, window::Request); 38] = [
+    let cases: [(gp::Request, window::Request); 40] = [
         (gp::Request::Damage(Rect::new(4, 5, 100, 30)), window::Request::Damage(window::Damage { x: 4, y: 5, width: 100, height: 30 })),
         (gp::Request::Damage(Rect::new(0, 2048, 2048, 0)), window::Request::Damage(window::Damage { x: 0, y: 2048, width: 2048, height: 0 })),
         (gp::Request::Title(b"counter: 3"), window::Request::Title(window::Title { title: b"counter: 3" })),
@@ -160,8 +160,11 @@ fn window_requests_are_gui_s() {
         (gp::Request::Drag(65536), window::Request::Drag(window::Drag { length: 65536 })),
         (gp::Request::Opacity(200), window::Request::Opacity(window::Opacity { opacity: 200 })),
         (gp::Request::Opacity(255), window::Request::Opacity(window::Opacity { opacity: 255 })),
-        (gp::Request::Choose { save: true, title: "Save the picture", name: "picture.png" }, window::Request::Choose(window::Choose { save: 1, title: "Save the picture", name: "picture.png" })),
-        (gp::Request::Choose { save: false, title: "Open", name: "" }, window::Request::Choose(window::Choose { save: 0, title: "Open", name: "" })),
+        (gp::Request::Choose { save: true, title: "Save the picture", name: "picture.png", kinds: "" }, window::Request::Choose(window::Choose { save: 1, title: "Save the picture", name: "picture.png" })),
+        (gp::Request::Choose { save: false, title: "Open", name: "", kinds: "" }, window::Request::Choose(window::Choose { save: 0, title: "Open", name: "" })),
+        // K279's extension rules (small-power-1).
+        (gp::Request::Choose { save: true, title: "Save the picture", name: "picture", kinds: "png" }, window::Request::ChooseKinds(window::ChooseKinds { save: 1, title: "Save the picture", name: "picture", kinds: "png" })),
+        (gp::Request::Choose { save: false, title: "Open", name: "", kinds: "png,jpg,jpeg" }, window::Request::ChooseKinds(window::ChooseKinds { save: 0, title: "Open", name: "", kinds: "png,jpg,jpeg" })),
         (gp::Request::Done(true), window::Request::Done(window::Done { kept: 1 })),
         (gp::Request::Done(false), window::Request::Done(window::Done { kept: 0 })),
         (gp::Request::Frame(1), window::Request::Frame(window::Frame { serial: 1 })),
@@ -204,6 +207,7 @@ fn window_requests_are_gui_s() {
             window::Request::Drops(m) => m.encode(out),
             window::Request::Buffer(m) => m.encode(out),
             window::Request::Fullscreen(m) => m.encode(out),
+            window::Request::ChooseKinds(m) => m.encode(out),
             window::Request::Version(m) => m.encode(out),
         });
         assert_eq!(described_bytes, real_bytes, "{real:?}");
@@ -288,11 +292,17 @@ fn chooser_messages_are_gui_s() {
     lock_and_program_doors_are_gui_s();
     use crate::chooser;
     use gui::chooser as gc;
-    let real = generated(|out| gc::Forward { window: 7, save: true, title: "Save the picture", name: "picture.png" }.encode(out));
+    let real = generated(|out| gc::Forward { window: 7, save: true, title: "Save the picture", name: "picture.png", kinds: "" }.encode(out));
     let described = chooser::Forward { window: 7, save: 1, title: "Save the picture", name: "picture.png" };
     assert_eq!(generated(|out| described.encode(out)), real);
     assert_eq!(chooser::Forward::decode(&real), Some(described));
     assert_eq!(chooser::Forward::HANDLES, 1);
+    // With kinds (K279's extension rules, small-power-1): ForwardKinds.
+    let real = generated(|out| gc::Forward { window: 7, save: true, title: "Save the picture", name: "picture", kinds: "png,jpg" }.encode(out));
+    let described = chooser::ForwardKinds { window: 7, save: 1, title: "Save the picture", name: "picture", kinds: "png,jpg" };
+    assert_eq!(generated(|out| described.encode(out)), real);
+    assert_eq!(chooser::ForwardKinds::decode(&real), Some(described));
+    assert_eq!(chooser::ForwardKinds::HANDLES, 1);
     let real = generated(|out| gc::Chosen { status: gc::Status::Picked, name: "picture.png" }.encode(out));
     let described = display::Chosen { status: 0, name: "picture.png" };
     assert_eq!(generated(|out| described.encode(out)), real);

@@ -40,6 +40,7 @@ pub mod acpi_pstate;
 pub mod acpi_cppc;
 pub mod acpi_notify;
 pub mod idle_stats;
+pub mod power_time;
 pub mod savings;
 pub mod acpi_ec;
 pub mod acpi_gpe;

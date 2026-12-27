@@ -993,6 +993,31 @@ pub struct Disk<B: Bus> {
     /// How the I/O queues' doorbells are rung, as the last start or
     /// reset left it.
     pub doorbells: Doorbells,
+    /// The I/O queues' doorbells since the start (K281, small-power-1):
+    /// how many times a tail or a head moved, and how many of those
+    /// wrote the register - the shadow doorbells' saving, seen without
+    /// a stopwatch. A reset keeps counting.
+    pub rings: Rings,
+}
+
+/// The I/O queues' doorbell counts (K281, small-power-1).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Rings {
+    /// Tails and heads moved.
+    pub moved: u64,
+    /// Registers written for them.
+    pub rung: u64,
+}
+
+impl core::fmt::Display for Rings {
+    /// "the I/O doorbells: 120 of 400 tail and head moves rung (30%)".
+    fn fmt(&self, f: &mut core::fmt::Formatter) -> core::fmt::Result {
+        write!(f, "the I/O doorbells: {} of {} tail and head moves rung", self.rung, self.moved)?;
+        if self.moved > 0 {
+            write!(f, " ({}%)", self.rung.saturating_mul(100) / self.moved)?;
+        }
+        Ok(())
+    }
 }
 
 impl<B: Bus> Disk<B> {
@@ -1095,6 +1120,7 @@ impl<B: Bus> Disk<B> {
             shadow_room,
             shadow: None,
             doorbells: Doorbells::NoRoom,
+            rings: Rings::default(),
         };
         disk.enable()?;
 
@@ -1247,6 +1273,9 @@ impl<B: Bus> Disk<B> {
     /// - the standard leaves room to - finds what the register says.
     fn ring(&mut self, queue: usize, head: bool, old: u32, new: u32, entries: u32) {
         let register = if head { reg::cq_head(queue, self.stride) } else { reg::sq_tail(queue, self.stride) };
+        if queue != 0 {
+            self.rings.moved = self.rings.moved.saturating_add(1);
+        }
         if let Some(shadow) = self.shadow {
             let at = if head { dbbuf::cq_head(queue, self.stride) } else { dbbuf::sq_tail(queue, self.stride) };
             self.dma.write_words(shadow + at, &[new]);
@@ -1259,6 +1288,9 @@ impl<B: Bus> Disk<B> {
             if !dbbuf::need_event(event, new, old, entries) {
                 return;
             }
+        }
+        if queue != 0 {
+            self.rings.rung = self.rings.rung.saturating_add(1);
         }
         self.bus.write(register, new);
     }

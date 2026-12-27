@@ -48,6 +48,21 @@ pub enum AppEvent {
     /// for an open, to write (empty) for a save. After a save is written,
     /// `App::saved` says so; until then the file chosen is not touched.
     Chosen { status: gui::chooser::Status, name: String, file: Option<crate::files::File> },
+    /// A file dropped on the window (K233's drops, desktop-k232-1), once
+    /// `App::take_drops` turned them on: the same one-file grant as
+    /// `Chosen` (K279, small-power-1) - that file alone, a channel the
+    /// program it was dragged from opened, able to write only if
+    /// `writable` (the file service decides); its plain name, never a
+    /// path. Only files of the kinds `take_drops` named: another is let
+    /// go unseen.
+    Dropped { name: String, writable: bool, file: crate::files::File },
+}
+
+/// The one file a choice or a drop grants (K279's `Chosen`, K233's
+/// `Dropped`; small-power-1): the handle the event brought, as a file -
+/// None if none came, or it is not a file (the handle is then closed).
+fn granted(handle: Option<crate::Handle>) -> Option<crate::files::File> {
+    handle.and_then(|handle| crate::files::File::from_handle(handle).ok())
 }
 
 /// What `App::next_or` found (app-wait-1).
@@ -85,13 +100,16 @@ pub struct App {
     /// glyphs before each draw, as they may be made (by the widgets, or
     /// the program's own with the disk's fonts) after the display said.
     subpixel: gui::subpixel::Subpixel,
+    /// Drops taken (K233, small-power-1: `take_drops`), and of which
+    /// kinds (empty: any file); None, not taken.
+    drops: Option<String>,
 }
 
 impl App {
     pub fn open(title: &[u8], width: u32, height: u32) -> Result<App, WindowError> {
         let window = Window::open(title, width, height)?;
         let format = window.format();
-        Ok(App { window, theme: Theme::new(format), looks: Looks::default(), format, glyphs: None, keys: Keys::new(), shift: false, reader: false, read_last: None, pending: Vec::new(), subpixel: gui::subpixel::Subpixel::Grey })
+        Ok(App { window, theme: Theme::new(format), looks: Looks::default(), format, glyphs: None, keys: Keys::new(), shift: false, reader: false, read_last: None, pending: Vec::new(), subpixel: gui::subpixel::Subpixel::Grey, drops: None })
     }
 
     /// Asks the user for a file to open (K279), under `title`: the
@@ -109,6 +127,31 @@ impl App {
         self.window.choose(true, title, name)
     }
 
+    /// As `choose_open`, showing only files of `kinds` (K279's extension
+    /// rules, small-power-1: `png,jpg`, extensions without their dot).
+    pub fn choose_open_of(&self, title: &str, kinds: &str) -> bool {
+        self.window.choose_kinds(false, title, "", kinds)
+    }
+
+    /// As `choose_save`, for a file of `kinds`: the name the user gives
+    /// gets the first kind's extension when it has none of them.
+    pub fn choose_save_of(&self, title: &str, name: &str, kinds: &str) -> bool {
+        self.window.choose_kinds(true, title, name, kinds)
+    }
+
+    /// Files may be dropped on the window (K233, small-power-1), each
+    /// coming as `AppEvent::Dropped` - only of `kinds` (K279's extension
+    /// rules, `gui::chooser::kinds_valid`; "" any file); None: no longer.
+    /// False for kinds that are not valid (nothing changed).
+    pub fn take_drops(&mut self, kinds: Option<&str>) -> bool {
+        if kinds.is_some_and(|kinds| !gui::chooser::kinds_valid(kinds)) {
+            return false;
+        }
+        self.drops = kinds.map(String::from);
+        self.window.drops(kinds.is_some());
+        true
+    }
+
     /// A save's file written (`kept`), or given up.
     pub fn saved(&self, kept: bool) {
         self.window.done(kept);
@@ -121,7 +164,7 @@ impl App {
     pub fn open_on(server: crate::Handle, title: &[u8], width: u32, height: u32) -> Result<App, WindowError> {
         let window = Window::open_on(server, title, width, height, crate::window::OPEN_WAIT)?;
         let format = window.format();
-        Ok(App { window, theme: Theme::new(format), looks: Looks::default(), format, glyphs: None, keys: Keys::new(), shift: false, reader: false, read_last: None, pending: Vec::new(), subpixel: gui::subpixel::Subpixel::Grey })
+        Ok(App { window, theme: Theme::new(format), looks: Looks::default(), format, glyphs: None, keys: Keys::new(), shift: false, reader: false, read_last: None, pending: Vec::new(), subpixel: gui::subpixel::Subpixel::Grey, drops: None })
     }
 
     /// The glyphs as subpixel text was last told (K231, m8-small-1):
@@ -330,14 +373,32 @@ impl App {
                 return Some(AppEvent::Theme);
             }
             Event::Chosen { status, name } => {
-                let file = self.window.chosen().and_then(|handle| crate::files::File::from_handle(handle).ok());
+                let file = granted(self.window.chosen());
                 // Picked, but the file not there to use: failed.
                 let status = if status == gui::chooser::Status::Picked && file.is_none() { gui::chooser::Status::Failed } else { status };
                 return Some(AppEvent::Chosen { status, name: String::from(name), file });
             }
+            // A drop (K233): the file granted as a choice's is - only
+            // while drops are taken, and only of their kinds.
+            Event::Dropped { writable, name } => {
+                let handle = self.window.dropped();
+                match self.drops.as_deref() {
+                    Some(kinds) if gui::chooser::of_kind(name, kinds) => {
+                        if let Some(file) = granted(handle) {
+                            return Some(AppEvent::Dropped { name: String::from(name), writable, file });
+                        }
+                    }
+                    _ => {
+                        if let Some(handle) = handle {
+                            let _ = crate::close(handle);
+                        }
+                        let _ = crate::debug_write(alloc::format!("[app] a dropped file not taken: {name}\n").as_bytes());
+                    }
+                }
+            }
             // A frame's answer (window-frames-1): the window's pacer has it
             // already; the toolkit's applications draw on events, not frames.
-            Event::Opened { .. } | Event::Refused(_) | Event::Resize { .. } | Event::Launch(_) | Event::Speak(_) | Event::SpeakAfter(_) | Event::InputMethod(_) | Event::Shown { .. } | Event::Buffered(_) | Event::Scale(_) | Event::Dropped { .. } | Event::Fullscreen(_) => {}
+            Event::Opened { .. } | Event::Refused(_) | Event::Resize { .. } | Event::Launch(_) | Event::Speak(_) | Event::SpeakAfter(_) | Event::InputMethod(_) | Event::Shown { .. } | Event::Buffered(_) | Event::Scale(_) | Event::Fullscreen(_) => {}
         }
         None
     }

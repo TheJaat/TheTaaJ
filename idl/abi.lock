@@ -998,3 +998,5 @@ keyring 14 Answer reply status:u8 data:bytes
 gpu 1 Adopt reply mark:u32 window:u32 size:u32 stride:u32
 gpu 1 Upload reply mark:u32 window:u32 place:u32 size:u32
 files 3 DropCache 119 name:text16 number:u64 data:bytes &answer
+chooser 1 ForwardKinds 4 window:u32 save:u8 title:text8 name:text8 kinds:text &choice
+window 1 ChooseKinds 30 save:u8 title:text8 name:text8 kinds:text

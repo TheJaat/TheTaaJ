@@ -31,6 +31,7 @@ pub const OP_DRAG_FILE: u8 = 20;
 pub const OP_DROPS: u8 = 21;
 pub const OP_BUFFER: u8 = 22;
 pub const OP_FULLSCREEN: u8 = 23;
+pub const OP_CHOOSE_KINDS: u8 = 30;
 
 /// The client's version of the protocol; the service answers with its own (a reply of a byte, 0, and its version as a u16), or closes the answer if it serves none older.
 ///
@@ -764,6 +765,44 @@ impl Fullscreen {
         }
         let on = get_u8(message, &mut at)?;
         (at == message.len()).then_some(Fullscreen { on })
+    }
+}
+
+/// Program to server (K279's extension rules, small-power-1; 30, leaving 24-29 for K233's popups): Choose, taking only files of `kinds` - extensions without their dot, comma-separated, each 1 to 8 lower-case ASCII letters and digits, at most 8 (gui::chooser::kinds_valid), never empty (that is Choose). The chooser lists only files of those kinds, and a save's name gets the first kind's extension when it has none of them. As Choose otherwise; answered by Chosen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ChooseKinds<'a> {
+    pub save: u8,
+    pub title: &'a str,
+    pub name: &'a str,
+    pub kinds: &'a str,
+}
+
+impl<'a> ChooseKinds<'a> {
+    pub const OP: u8 = 30;
+    pub const HANDLES: usize = 0;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u8(out, &mut at, Self::OP)?;
+        put_u8(out, &mut at, self.save)?;
+        put_text8(out, &mut at, self.title)?;
+        put_text8(out, &mut at, self.name)?;
+        put_text(out, &mut at, self.kinds)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &'a [u8]) -> Option<Self> {
+        let mut at = 0;
+        if get_u8(message, &mut at)? != Self::OP {
+            return None;
+        }
+        let save = get_u8(message, &mut at)?;
+        let title = get_text8(message, &mut at)?;
+        let name = get_text8(message, &mut at)?;
+        let kinds = get_text(message, &mut at)?;
+        (at == message.len()).then_some(ChooseKinds { save, title, name, kinds })
     }
 }
 
@@ -1845,6 +1884,7 @@ pub enum Request<'a> {
     Drops(Drops),
     Buffer(Buffer),
     Fullscreen(Fullscreen),
+    ChooseKinds(ChooseKinds<'a>),
 }
 
 impl<'a> Request<'a> {
@@ -1875,6 +1915,7 @@ impl<'a> Request<'a> {
             Drops::OP => Drops::decode(message).map(Request::Drops),
             Buffer::OP => Buffer::decode(message).map(Request::Buffer),
             Fullscreen::OP => Fullscreen::decode(message).map(Request::Fullscreen),
+            ChooseKinds::OP => ChooseKinds::decode(message).map(Request::ChooseKinds),
             _ => None,
         }
     }
@@ -2002,6 +2043,10 @@ mod written_tests {
         assert_eq!(Fullscreen::decode(&out[..n]), Some(sent));
         assert_eq!(Request::decode(&out[..n]), Some(Request::Fullscreen(sent)));
         assert_eq!(Fullscreen::decode(&out[..n + 1]), None);
+        let sent = ChooseKinds { save: 7, title: "x", name: "x", kinds: "x" };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(ChooseKinds::decode(&out[..n]), Some(sent));
+        assert_eq!(Request::decode(&out[..n]), Some(Request::ChooseKinds(sent)));
         let sent = Open { kind: 7, width: 0x1234, height: 0x1234, title: b"x" };
         let n = sent.encode(&mut out).unwrap();
         assert_eq!(Open::decode(&out[..n]), Some(sent));

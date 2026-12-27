@@ -20,38 +20,142 @@ use fileserver::watch::{Change, Sent, WatchChannels, Watcher, Watchers, What};
 use fileserver::{Access, Nodes, Opened, Store, Stream};
 use taaj::{println, Error, Handle};
 
-/// A READ_INTO: the file's bytes, straight into the memory object the
-/// client sent. The reply, or None if the message was not a READ_INTO
-/// or the object cannot be mapped for writing (then there is no answer
-/// worth sending: the client sees its reply channel closed).
-fn read_into(store: &mut impl Store, nodes: &Nodes, node: NodeId, message: &[u8], memory: Handle, reply: &mut [u8; MESSAGE_MAX]) -> Option<usize> {
-    let size = usize::try_from(taaj::memory_size(memory).ok()?).ok()?;
-    let base = match taaj::memory_map(memory, true) {
-        Ok(base) => base,
-        Err(error) => {
-            println!("[fs] a READ_INTO's {size} bytes could not be mapped: {error:?}");
-            return None;
-        }
-    };
-    // SAFETY: the mapping is `size` bytes long, writable, and ours until
-    // it is unmapped below; nothing else in this program touches it.
-    let into = unsafe { core::slice::from_raw_parts_mut(base, size) };
-    let length = nodes.serve_into(store, node, message, into, reply);
-    let _ = taaj::memory_unmap(base);
-    length
+/// The most bytes a READ_INTO or WRITE_FROM moves by copies, with no
+/// mapping (K281, small-power-1): one MEMORY_READ or MEMORY_WRITE's
+/// worth. A larger one maps the client's object, as before - its one
+/// unmap is small beside a transfer that size.
+const COPY_MAX: usize = abi::MEMORY_COPY_MAX as usize;
+
+/// A client's memory object, lent with a READ_INTO or a WRITE_FROM
+/// (K281, small-power-1): reached by copies - MEMORY_WRITE or
+/// MEMORY_READ through a buffer of this service's - for a transfer of up
+/// to COPY_MAX bytes, mapped whole for a larger one. Before, every
+/// request mapped the whole object, however little it moved, and the
+/// unmap flushed each of its pages from the TLB: memrw-1 measured that
+/// on a disk write (a 128 KiB window unmapped for 4.8 KB, 9.6 us, six
+/// times the copy). memrw-2 named this, fs's, as the largest of the
+/// remaining cases: every file read and write through a window comes
+/// here.
+struct Lent {
+    memory: Handle,
+    size: usize,
+    buffer: Vec<u8>,
+    /// A WRITE_FROM's mapping, while its bytes are being written; taken
+    /// away when this is dropped.
+    mapped: Option<*mut u8>,
 }
 
-/// A WRITE_FROM: the bytes, straight from the memory object the client
-/// sent. The reply, or None if the object cannot be mapped.
+impl Lent {
+    /// The object `memory`, or None if its size cannot be had.
+    fn new(memory: Handle) -> Option<Lent> {
+        let size = usize::try_from(taaj::memory_size(memory).ok()?).ok()?;
+        Some(Lent { memory, size, buffer: Vec::new(), mapped: None })
+    }
+}
+
+impl Drop for Lent {
+    fn drop(&mut self) {
+        if let Some(base) = self.mapped.take() {
+            let _ = taaj::memory_unmap(base);
+        }
+    }
+}
+
+impl fileserver::IntoMemory for Lent {
+    fn size(&self) -> usize {
+        self.size
+    }
+
+    fn read_into(&mut self, store: &mut impl Store, name: &str, offset: u64, start: usize, end: usize) -> Result<usize, Status> {
+        let length = end.checked_sub(start).filter(|_| end <= self.size).ok_or(Status::BadRequest)?;
+        if length > COPY_MAX {
+            let base = match taaj::memory_map(self.memory, true) {
+                Ok(base) => base,
+                Err(error) => {
+                    println!("[fs] a READ_INTO's {} bytes could not be mapped: {error:?}", self.size);
+                    return Err(not_written(error));
+                }
+            };
+            // SAFETY: the mapping is `size` bytes long, writable, and
+            // ours until it is unmapped below; nothing else in this
+            // program touches it; `start..end` is within it (checked).
+            let into = unsafe { core::slice::from_raw_parts_mut(base, self.size) };
+            let read = store.read(name, offset, &mut into[start..end]);
+            let _ = taaj::memory_unmap(base);
+            return read;
+        }
+        self.buffer.clear();
+        self.buffer.resize(length, 0);
+        let n = store.read(name, offset, &mut self.buffer)?.min(length);
+        // Nothing read (the end of the file, or a window of nothing at
+        // the object's end): nothing to copy - MEMORY_WRITE takes no
+        // empty copy (InvalidArgument), which fscheck's read at the
+        // window's very edge showed.
+        if n == 0 {
+            return Ok(0);
+        }
+        // A client's object the call does not take (a paged one) is
+        // mapped by memory_write_or_map; one it may not write (lent
+        // without WRITE) is refused - the file's bytes never reach it.
+        taaj::memory_write_or_map(self.memory, start as u64, &self.buffer[..n]).map_err(|error| {
+            println!("[fs] a READ_INTO's {n} bytes could not be copied: {error:?}");
+            not_written(error)
+        })?;
+        Ok(n)
+    }
+}
+
+/// Why a READ_INTO's bytes could not reach the client's object: one
+/// lent without WRITE (or sealed) is ReadOnly - read-only to the
+/// service - anything else, as before, BadRequest.
+fn not_written(error: Error) -> Status {
+    match error {
+        Error::AccessDenied => Status::ReadOnly,
+        _ => Status::BadRequest,
+    }
+}
+
+impl fileserver::FromMemory for Lent {
+    fn bytes(&mut self, start: usize, end: usize) -> Option<&[u8]> {
+        let length = end.checked_sub(start).filter(|_| end <= self.size)?;
+        if length > COPY_MAX {
+            let base = match self.mapped {
+                Some(base) => base,
+                None => {
+                    let base = taaj::memory_map(self.memory, false).ok()?;
+                    self.mapped = Some(base);
+                    base
+                }
+            };
+            // SAFETY: the mapping is `size` bytes long and ours until
+            // `self` is dropped (after the write); `start..end` is
+            // within it (checked); it is only read.
+            return Some(unsafe { &core::slice::from_raw_parts(base, self.size)[start..end] });
+        }
+        self.buffer.clear();
+        self.buffer.resize(length, 0);
+        // An empty write copies nothing (MEMORY_READ takes no empty copy).
+        if length > 0 {
+            taaj::memory_read_or_map(self.memory, start as u64, &mut self.buffer).ok()?;
+        }
+        Some(&self.buffer)
+    }
+}
+
+/// A READ_INTO: the file's bytes, into the memory object the client
+/// sent (`Lent`). The reply, or None if the message was not a READ_INTO
+/// or the object's size cannot be had (then there is no answer worth
+/// sending: the client sees its reply channel closed).
+fn read_into(store: &mut impl Store, nodes: &Nodes, node: NodeId, message: &[u8], memory: Handle, reply: &mut [u8; MESSAGE_MAX]) -> Option<usize> {
+    let mut into = Lent::new(memory)?;
+    nodes.serve_into(store, node, message, &mut into, reply)
+}
+
+/// A WRITE_FROM: the bytes, from the memory object the client sent
+/// (`Lent`). The reply, or None if the object's size cannot be had.
 fn write_from(store: &mut impl Store, nodes: &mut Nodes, node: NodeId, message: &[u8], memory: Handle, reply: &mut [u8; MESSAGE_MAX]) -> Option<usize> {
-    let size = usize::try_from(taaj::memory_size(memory).ok()?).ok()?;
-    let base = taaj::memory_map(memory, false).ok()?;
-    // SAFETY: the mapping is `size` bytes long and ours until it is
-    // unmapped below; it is only read.
-    let from = unsafe { core::slice::from_raw_parts(base, size) };
-    let length = nodes.serve_from(store, node, message, from, reply);
-    let _ = taaj::memory_unmap(base);
-    length
+    let mut from = Lent::new(memory)?;
+    nodes.serve_from(store, node, message, &mut from, reply)
 }
 
 /// A stream this service keeps: the channel it travels on, and what it

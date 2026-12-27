@@ -2240,19 +2240,59 @@ pub fn serve(store: &mut impl Store, access: Access, message: &[u8], reply: &mut
     1 + length
 }
 
+/// Where a READ_INTO's bytes go (K281, small-power-1): the client's
+/// memory object - mapped whole, as a slice (`[u8]`), or reached by
+/// copies with no mapping (fs's `Lent`, common/serve.rs: a mapping of
+/// the whole object for a few kilobytes cost an unmap's TLB flush of
+/// every page of it, memrw-1's measure).
+pub trait IntoMemory {
+    /// The object's size in bytes.
+    fn size(&self) -> usize;
+    /// `name`'s bytes from `offset` read from `store` into the object's
+    /// bytes `start..end` (within `size`, checked by the caller): how
+    /// many, or why not.
+    fn read_into(&mut self, store: &mut impl Store, name: &str, offset: u64, start: usize, end: usize) -> Result<usize, Status>;
+}
+
+impl IntoMemory for [u8] {
+    fn size(&self) -> usize {
+        self.len()
+    }
+
+    fn read_into(&mut self, store: &mut impl Store, name: &str, offset: u64, start: usize, end: usize) -> Result<usize, Status> {
+        store.read(name, offset, self.get_mut(start..end).ok_or(Status::BadRequest)?)
+    }
+}
+
+/// Where a WRITE_FROM's bytes come from (K281): as `IntoMemory`, the
+/// other way.
+pub trait FromMemory {
+    /// The object's bytes `start..end`, or None past its end (or when
+    /// they cannot be had).
+    fn bytes(&mut self, start: usize, end: usize) -> Option<&[u8]>;
+}
+
+impl FromMemory for [u8] {
+    fn bytes(&mut self, start: usize, end: usize) -> Option<&[u8]> {
+        self.get(start..end)
+    }
+}
+
 /// The answer to a READ_INTO request, whose memory object the service
-/// has mapped as `into` (all of it): the file's bytes, into the part
+/// has mapped as `into` (all of it) or reaches by copies (`IntoMemory`):
+/// the file's bytes, into the part
 /// the request names, and the reply, into `reply`. Returns the reply's length; None if the message is not a
 /// READ_INTO (and so is no business of this function). Reading needs
 /// no permission beyond either channel's.
-pub fn serve_into(store: &mut impl Store, message: &[u8], into: &mut [u8], reply: &mut [u8; MESSAGE_MAX]) -> Option<usize> {
+pub fn serve_into(store: &mut impl Store, message: &[u8], into: &mut (impl IntoMemory + ?Sized), reply: &mut [u8; MESSAGE_MAX]) -> Option<usize> {
     let request = Request::decode(message).filter(|request| matches!(request.op, protocol::READ_INTO | protocol::READ_INTO_AT))?;
     Some(serve_into_request(store, &request, into, reply))
 }
 
 /// `serve_into`, for a request already read, whose name is a path from
 /// the root (`nodes` works it out).
-pub(crate) fn serve_into_request(store: &mut impl Store, request: &Request, into: &mut [u8], reply: &mut [u8; MESSAGE_MAX]) -> usize {
+pub(crate) fn serve_into_request(store: &mut impl Store, request: &Request, into: &mut (impl IntoMemory + ?Sized), reply: &mut [u8; MESSAGE_MAX]) -> usize {
+    let size = into.size();
     // The window. READ_INTO: from the offset, at most READ_INTO_MAX,
     // and none of it past the object's end. READ_INTO_AT: the place the
     // request names, whole within the object and READ_INTO_MAX.
@@ -2265,18 +2305,18 @@ pub(crate) fn serve_into_request(store: &mut impl Store, request: &Request, into
         place.and_then(|(start, length)| {
             let start = usize::try_from(start).ok()?;
             let length = usize::try_from(length).ok().filter(|&length| length <= protocol::READ_INTO_MAX)?;
-            let end = start.checked_add(length).filter(|&end| end <= into.len())?;
+            let end = start.checked_add(length).filter(|&end| end <= size)?;
             Some((start, end))
         })
     } else {
-        let start = usize::try_from(request.number).unwrap_or(usize::MAX).min(into.len());
-        Some((start, start + (into.len() - start).min(protocol::READ_INTO_MAX)))
+        let start = usize::try_from(request.number).unwrap_or(usize::MAX).min(size);
+        Some((start, start + (size - start).min(protocol::READ_INTO_MAX)))
     };
     let Some((start, end)) = window else {
         reply[0] = Status::BadRequest as u8;
         return 1;
     };
-    match store.read(request.name, request.number, &mut into[start..end]) {
+    match into.read_into(store, request.name, request.number, start, end) {
         Ok(n) => {
             reply[0] = Status::Ok as u8;
             reply[1..9].copy_from_slice(&(n as u64).to_le_bytes());
@@ -2294,14 +2334,14 @@ pub(crate) fn serve_into_request(store: &mut impl Store, request: &Request, into
 /// names, written into the file, and the reply into `reply`. Returns
 /// the reply's length; None if the message is not a WRITE_FROM. A
 /// change: refused on the read-only channel.
-pub fn serve_from(store: &mut impl Store, access: Access, message: &[u8], from: &[u8], reply: &mut [u8; MESSAGE_MAX]) -> Option<usize> {
+pub fn serve_from(store: &mut impl Store, access: Access, message: &[u8], from: &mut (impl FromMemory + ?Sized), reply: &mut [u8; MESSAGE_MAX]) -> Option<usize> {
     let request = Request::decode(message).filter(|request| request.op == protocol::WRITE_FROM)?;
     Some(serve_from_request(store, access, &request, from, reply))
 }
 
 /// `serve_from`, for a request already read, its name a path from the
 /// root.
-pub(crate) fn serve_from_request(store: &mut impl Store, access: Access, request: &Request, from: &[u8], reply: &mut [u8; MESSAGE_MAX]) -> usize {
+pub(crate) fn serve_from_request(store: &mut impl Store, access: Access, request: &Request, from: &mut (impl FromMemory + ?Sized), reply: &mut [u8; MESSAGE_MAX]) -> usize {
     let written = (|| {
         if access == Access::ReadOnly {
             return Err(Status::ReadOnly);
@@ -2313,7 +2353,7 @@ pub(crate) fn serve_from_request(store: &mut impl Store, access: Access, request
         if length > protocol::WRITE_FROM_MAX {
             return Err(Status::BadRequest);
         }
-        let bytes = start.checked_add(length).and_then(|end| from.get(start..end)).ok_or(Status::BadRequest)?;
+        let bytes = start.checked_add(length).and_then(|end| from.bytes(start, end)).ok_or(Status::BadRequest)?;
         store.write(request.name, request.number, bytes)
     })();
     match written {
@@ -3003,7 +3043,7 @@ mod tests {
         let data = [start.to_le_bytes(), length.to_le_bytes()].concat();
         let n = Request { op: protocol::WRITE_FROM, name, number, data: &data }.encode(&mut message).expect("fits");
         let mut reply = [0u8; MESSAGE_MAX];
-        let length = serve_from(store, access, &message[..n], object, &mut reply).expect("a WRITE_FROM");
+        let length = serve_from(store, access, &message[..n], &mut object.to_vec()[..], &mut reply).expect("a WRITE_FROM");
         (Status::from_u8(reply[0]), protocol::number(&reply[1..length]))
     }
 
@@ -3032,7 +3072,7 @@ mod tests {
         assert_eq!(ask(store, Access::ReadOnly, STAT, "g", &[]).0, Status::NotFound);
         let mut message = [0u8; MESSAGE_MAX];
         let n = Request::new(protocol::READ, "f", 0).encode(&mut message).unwrap();
-        assert!(serve_from(store, Access::ReadWrite, &message[..n], &object, &mut [0u8; MESSAGE_MAX]).is_none(), "not a WRITE_FROM");
+        assert!(serve_from(store, Access::ReadWrite, &message[..n], &mut object.clone()[..], &mut [0u8; MESSAGE_MAX]).is_none(), "not a WRITE_FROM");
     }
 
     fn contents_all(store: &mut impl Store, name: &str) -> Vec<u8> {
