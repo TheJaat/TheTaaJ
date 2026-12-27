@@ -159,10 +159,12 @@ enum taaj_window_kind {
     /* 13-15 are the clipboard's (clipboard-libc-1: COPY, CUT, PASTE); k229-blend-1
      * moved BUFFERED from 13, where it clashed with them. */
     TAAJ_WINDOW_BUFFERED = 16, /* u.on: taaj_window_buffer's answer, or the GPU's pixels gone (TAAJ_WINDOW_ON_GPU...) */
-    /* Popups (K233, k233-popup-1) - see "Popups and dialogs" below. */
-    TAAJ_WINDOW_POPUP_DONE = 17, /* u.on: why the popup ended (TAAJ_POPUP_OUTSIDE...): off the screen
+    /* Popups (K233, k233-popup-1) - see "Popups and dialogs" below. 18 and 19:
+     * 17 is TAAJ_WINDOW_CHOSEN, the file chooser's (k275-chooser-1), which
+     * reached the combined branch first (stack-night-3). */
+    TAAJ_WINDOW_POPUP_DONE = 18, /* u.on: why the popup ended (TAAJ_POPUP_OUTSIDE...): off the screen
                                   * already - close it with taaj_window_close */
-    TAAJ_WINDOW_PLACED = 18,     /* u.pointer.x, y: where a menu or tool tip went, in its parent's
+    TAAJ_WINDOW_PLACED = 19,     /* u.pointer.x, y: where a menu or tool tip went, in its parent's
                                   * pixels from the parent's top-left (after flipping and sliding) */
 };
 

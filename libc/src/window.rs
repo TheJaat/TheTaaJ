@@ -52,8 +52,10 @@ pub mod kind {
     pub const CUT: c_int = 14;
     pub const PASTE: c_int = 15;
     pub const BUFFERED: c_int = 16;
-    pub const POPUP_DONE: c_int = 17;
-    pub const PLACED: c_int = 18;
+    // 18 and 19 (k233-popup-1): 17 is CHOSEN, the file chooser's
+    // (k275-chooser-1), which reached the combined branch first.
+    pub const POPUP_DONE: c_int = 18;
+    pub const PLACED: c_int = 19;
 }
 
 /// TAAJ_WINDOW_CLIPBOARD_MAX.
