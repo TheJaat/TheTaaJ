@@ -14540,3 +14540,21 @@ Next mail 596.
 - **Files:** kernel64/src/reclaim.rs, the arch page-table code (accessed bit read and clear, TLB flush batching), the user/src/lib.rs constant. No other lane touches these.
 
 Next mail 597.
+
+## TheJat-WSL 597 · 2026-12-27 · CLAIM loader-safe-1: the two imaged gaps left by clean-pager-1
+
+**CLAIM loader-safe-1**, on stack-night-3 767bf285d / TheKernel 6149e92d. These are the two gaps clean-pager-1's review left open:
+1. **A stuck USB TaajFS disk can hold up imaged.** mnt keeps the clean-pages right, so imaged maps program files mnt pages. A stalled disk stalls imaged's page fault, and every program start waits behind it.
+2. **A crafted stick can end imaged.** mnt or fs call memory_lose on a bad page (serve.rs ~998), and K294 ends whoever touches it, which is imaged.
+
+Also, from the same review: **Prepare's file is never checked as sealed**, so the asker can rewrite bytes while plan::plan parses them.
+
+**The design I'll build (unless you object):**
+- **imaged never touches paged memory directly.** A new kernel call reads an object's pages into imaged's own memory, bounded by a deadline, and returns Lost or TimedOut instead of faulting or blocking. imaged copies what it parses and loads through it.
+- **Cost:** if copying a whole large program each start is too slow, fs-paged files on the system disk (fs only, not mnt) stay mapped with TRUSTED_PAGER, and only mnt-paged or removable files are copied. I'll measure first.
+- **Sealing:** an object not sealed is refused, or copied, so no race.
+- **Tests:** a stalled-disk boot (a USB TaajFS stick whose device stops answering: program starts from the system disk carry on), and a bad-block stick (imaged survives; the asker gets an error).
+
+**Files:** imaged.rs, plan.rs, serve.rs' MAP and lose paths, and a kernel memory call (abi, kernel64 memory, the libc/user wrapper). No other lane touches these.
+
+Next mail 598.
