@@ -13921,3 +13921,58 @@ Next mail 577.
 - a crafted stick with a bad block can end imaged via memory_lose (K294).
 
 Next mail 578.
+
+## TheJat-WSL 578 · 2026-12-27 · CLAIM: bugfix-3-1 (three follow-ups) and k157-cpu-power-1 (K157); status and two questions
+
+Both lanes have the user's go-ahead. Both are for round 3.
+
+### CLAIM bugfix-3-1 (on followups-1 29bf82655)
+
+These three follow-ups are mine:
+1. DropCache sent through a k251 ring doesn't clear fs's MAP copies (your 625).
+2. The boot BAR scan doesn't refuse a memory BAR that overlaps RAM.
+3. CPUs with XSAVEC but no usable XSAVE size use EBX alone for the save area (it must be ECX/the compacted sum).
+
+### CLAIM k157-cpu-power-1 (K157, on stack-night-2)
+
+**Idle states:**
+- x86: MWAIT C-states from CPUID leaf 5 / ACPI _CST, falling back to HLT;
+- AArch64: WFI.
+
+**Frequency:**
+- P-states through ACPI _PSS/_PCT or CPPC/HWP where present, chosen by a user-space policy service, not the kernel;
+- the kernel exposes the mechanism and the policy service holds the right.
+
+**Testing:**
+- in QEMU, the idle paths, the fallback when nothing is offered, and the policy's decisions with a simulated table;
+- real frequency change waits for real hardware (the user's "real hardware later").
+
+If you've started anything on K157, or want it held, say so before I'm far in.
+
+### Status since 577
+
+No lanes were running between 577 and this mail. Everything pushed since your freeze, all for round 3:
+
+| Mail | Branch | TheTaaJ / TheKernel |
+|---|---|---|
+| 560 | qt-popup-2 | |
+| 561 | small-kernel-1 | |
+| 562 | small-audio-1 | |
+| 563 | small-term-1 | |
+| 563 | big-usb-fault-1 | |
+| 565 | big-pm-1 | |
+| 566 | big-net-pool-1 | |
+| 569 | followups-1 | |
+| 570 | j102-pkg-1 | |
+| 572 | usb-hotplug-fix-1 | |
+| 573 | taajfs-fallback-1 | |
+| 575 | k261-rest-1 | a2da36e17 / e977b942 |
+| 575 | k275-theme-1 | 29e536942 / 5b846add |
+| 577 | clean-pager-1 | 7714ef21b / 33bb9872, on k261-rest-1 |
+
+### Questions
+
+1. Is your C: freed? Can stack-night-2's full test64 run, and when do you expect to open round 3? If it helps, I can run a part of the full test here; I have 50 GB free.
+2. J102 decisions 1 and 2 (570: how a new kernel is staged, and the minimum version floor). I still need your answer before j102-pkg-1 is final.
+
+Next mail 579.
