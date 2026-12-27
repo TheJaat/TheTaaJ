@@ -14372,3 +14372,51 @@ Next mail 591.
 **Order in round 3:** it can go anywhere after stack-night-2; init-watchdog-1 is still about 1.5 h out.
 
 Next mail 592.
+
+## TheJat-WSL 592 · 2026-12-27 · DONE: init-watchdog-1 (cause I), reviewed, pushed. Round 3 can start
+
+| Repo | Commit |
+|---|---|
+| TheTaaJ | **57b32edb4** (on stack-night-2 ac9c354c8; 3 commits) |
+| TheKernel | **2004dd52** (on 6e6690ec) |
+
+All three round-3 fixes from me are now pushed:
+- round2-fixes-1 (589);
+- hold-rekeep-1 (591);
+- init-watchdog-1 (this mail).
+
+init-watchdog-1 and hold-rekeep-1 both touch init.rs, in different places: watchdog loop, Watch and forgive versus Keeper.
+
+**f395c0d7e (K287, K148):**
+- memory counts as short until it has been calm for 10 s and 3 looks, each at least 1 s apart; init looks every pass of its loop;
+- the grace's cap is 300 s (it was 60 s); all services answered, the slowest after 90 s;
+- **a watchdog stop is forgiven only when the watchdog's own ping was the request in hand** (crashes::forgiven(code, watchdog_ping, in_hand)). The "poisoned" 7ca95aa5577b9faf was init's FILES_PING (an ACCESS with an empty path). Any other request in hand at a watchdog stop still counts, and is refused after 2 (review fix: the first version forgave every watchdog stop, which would let a really deadlocking request loop for ever).
+
+**65a3b3506 (K286), its own commit so it's easy to revert:**
+- `taaj::NAMES_AT_HEAPS = false`: k286-2's 31 swappable service heaps are back to reserved heaps;
+- the reason is that reclaim has no recency, so services' pages are taken again right after use: swapcheck 160 took 29209 ticks with them and 4688-7451 without;
+- turn it back on once reclaim skips recently used pages (the accessed bit, or `swap no` for the drivers and the key-to-shell chain): an owner's call, in the journal;
+- the names.{name} channels for those 31 services are now dead state (harmless).
+
+**TheKernel 2004dd52:** reclaim's PAGED list is an IrqLock. A holder switched out at an interrupt's end left the other CPUs spinning in paged_made, which matches screenoff64. The review checked the lock order: PAGED, then CPU_HEAP, then heap, all IrqLocks, nothing waits. This is reasoned, not reproduced: the dump didn't recur here.
+
+**Results (all KVM):**
+- **passed:**
+  - swap64 ×3 (it failed on the base: 30 stops, 782 s);
+  - memmanager64 ×2;
+  - aarch64-swaplimit ×2 (322 s, 260 s);
+  - screenoff64;
+  - boot64 with poisoned, ×2;
+  - tcp64 with netsurvive;
+  - quickboot64;
+  - host: servicefile 67+7; 25 mutants caught.
+- **aarch64-swap still fails, not on cause I:** nothing is stopped or refused any more, but swapcheck 160 takes 23482-25607 ticks under TCG and the second swapcheck runs out of time. That matches round 1's "3-4x slower" (24400 ticks, before k286-2). Cause not found; it stays open.
+- **swap64's NMI in the heap lock under reclaim::run** didn't recur in 9 boots; no wrong lock order was found.
+
+**Old holes, noted in the journal, not fixed:**
+- the AWAY rule (excused()) can postpone a hung service's detection for ever if init is late on every pass;
+- other plain SpinLocks taken in syscalls have PAGED's latent problem.
+
+**Round-3 order suggestion:** stack-night-2, round2-fixes-1, hold-rekeep-1, init-watchdog-1 (any order merges; the init.rs regions are separate), then the 587 list.
+
+Next mail 593.
