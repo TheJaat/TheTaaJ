@@ -81,7 +81,8 @@ extern "C" {
  * is taken away or changed, MINOR when something is added. The library
  * says its own with taaj_ui_version(). */
 #define TAAJ_UI_VERSION_MAJOR 1
-#define TAAJ_UI_VERSION_MINOR 2 /* 1.1: copy and paste (k275-capi-2); 1.2: the file chooser (k275-chooser-1) */
+#define TAAJ_UI_VERSION_MINOR 3 /* 1.1: copy and paste (k275-capi-2); 1.2: the file chooser (k275-chooser-1);
+                                 * 1.3: the theme (k275-theme-1) */
 
 typedef struct taaj_ui_app taaj_ui_app;
 typedef struct taaj_ui_widget taaj_ui_widget;
@@ -144,6 +145,8 @@ enum taaj_ui_signal {
     TAAJ_UI_SIGNAL_COPY = 11,    /* Ctrl+Shift+C, no entry or text view focused: answer, or not */
     TAAJ_UI_SIGNAL_CUT = 12,     /* Ctrl+Shift+X, the same; the program takes the text out itself */
     TAAJ_UI_SIGNAL_PASTE = 13,   /* Ctrl+Shift+V or a drop, no entry or text view focused: read it */
+    /* Window only, 1.3 - see "The theme" below: */
+    TAAJ_UI_SIGNAL_THEME = 14,   /* the theme changed (light, dark, high contrast): read it again */
 };
 
 /* Special keys, in event->key (else a Unicode character). */
@@ -367,6 +370,78 @@ int taaj_ui_choose_save(taaj_ui_widget *window, const char *title, const char *s
  * TAAJ_UI_EINVAL, TAAJ_UI_ESTALE, TAAJ_UI_ENOWINDOW. */
 int taaj_ui_choose_done(taaj_ui_widget *window, int kept);
 
+/* ---- The theme (1.3, k275-theme-1) -----------------------------------------
+ *
+ * The user picks dark, light or high contrast, and may switch while a
+ * program runs; libtaajui's own widgets follow by themselves. A program
+ * that draws (a drawing area) or keeps colours of its own asks the theme
+ * by *role* - what a colour is for - never by value:
+ *
+ * - A role's number never changes and is never reused; new roles are
+ *   added after the last. What colour a role is changes with the theme
+ *   and may change between versions; what it is for does not.
+ * - In every theme each of these is at least 4.5:1 (WCAG AA): TEXT on
+ *   WINDOW and on TEXT_SELECTION, BUTTON_TEXT on BUTTON and
+ *   BUTTON_PRESSED, SELECTION_TEXT on SELECTION and SELECTION_UNFOCUSED.
+ * - A library older than the header (a shared libtaajui.so.1 of an
+ *   earlier 1.x) answers TAAJ_UI_ERANGE for a role it does not know:
+ *   roles below taaj_ui_theme_colors() are always there. Each role added
+ *   after 1.3 names here the older role to ask instead (its fallback).
+ * - An unknown role is TAAJ_UI_ERANGE here but TAAJ_UI_EINVAL from
+ *   taaj_ui_canvas_set_theme_color, which answered so since 1.0 and
+ *   keeps it (changing it would change the ABI): test for "< 0".
+ * - The theme is the window's: a call takes the window or any widget in
+ *   it. A widget in no window yet is TAAJ_UI_EINVAL.
+ * - When the theme changes, the window's TAAJ_UI_SIGNAL_THEME handlers
+ *   run, once per change, after its widgets were redrawn and its drawing
+ *   areas' DRAW handlers asked again: a handler is for what the program
+ *   keeps itself (a colour it read, a picture it made). A window starts
+ *   dark; when the user's theme is another, the display says so at once,
+ *   so the first THEME may come in the first turns of the loop. */
+
+#define TAAJ_UI_COLOR_WINDOW 0              /* a window's background, behind what is drawn */
+#define TAAJ_UI_COLOR_PANEL 0               /* the same (1.0's name) */
+#define TAAJ_UI_COLOR_TEXT 1                /* text on WINDOW */
+#define TAAJ_UI_COLOR_ACCENT 2              /* the system's colour: a cursor, a mark, a highlight */
+#define TAAJ_UI_COLOR_BUTTON 3              /* a button's face (1.3, as every role below) */
+#define TAAJ_UI_COLOR_BUTTON_PRESSED 4      /* a button's face while pressed */
+#define TAAJ_UI_COLOR_BUTTON_TEXT 5         /* text on BUTTON and BUTTON_PRESSED */
+#define TAAJ_UI_COLOR_EDGE 6                /* the edge of a field, button, check box without the focus */
+#define TAAJ_UI_COLOR_FOCUS 7               /* the edge of what has the keyboard's focus */
+#define TAAJ_UI_COLOR_SELECTION 8           /* a selected row of a list with the focus */
+#define TAAJ_UI_COLOR_SELECTION_TEXT 9      /* text on SELECTION and SELECTION_UNFOCUSED */
+#define TAAJ_UI_COLOR_SELECTION_UNFOCUSED 10 /* a selected row of a list without the focus */
+#define TAAJ_UI_COLOR_TEXT_SELECTION 11     /* behind selected text in an entry or text view (text stays TEXT) */
+#define TAAJ_UI_COLOR_BORDER 12             /* a line between parts; a scroll bar's track */
+#define TAAJ_UI_COLOR_ALERT 13              /* something wrong or dangerous: a close box, an attention mark */
+#define TAAJ_UI_COLOR_COUNT 14              /* roles in this header */
+
+/* The role's colour in the theme of `widget`'s window, as 0xRRGGBB in
+ * *rgb. 0, or TAAJ_UI_EINVAL (a NULL; a widget in no window), _ESTALE,
+ * _EKIND (a canvas), _ERANGE (a role this library does not know). */
+int taaj_ui_theme_color(taaj_ui_widget *widget, int role, uint32_t *rgb);
+/* How many roles the library linked knows (TAAJ_UI_COLOR_COUNT of the
+ * header it was built with; 14 in 1.3). */
+int taaj_ui_theme_colors(void);
+
+#define TAAJ_UI_METRIC_TEXT_HEIGHT 0 /* a line of text's height */
+#define TAAJ_UI_METRIC_CELL_WIDTH 1  /* one character's advance */
+#define TAAJ_UI_METRIC_LINE_HEIGHT 2 /* a text view's line, top to top */
+#define TAAJ_UI_METRIC_LIST_ROW 3    /* a list's row */
+#define TAAJ_UI_METRIC_SCROLL_BAR 4  /* a scroll bar's width */
+#define TAAJ_UI_METRIC_COUNT 5       /* metrics in this header */
+
+/* A size in pixels in the theme of `widget`'s window (positive; the same
+ * in every theme today, but asked so that a theme with larger text can
+ * change it), or an error as taaj_ui_theme_color's. */
+int taaj_ui_theme_metric(taaj_ui_widget *widget, int metric);
+
+#define TAAJ_UI_THEME_LIGHT 1    /* light rather than dark */
+#define TAAJ_UI_THEME_CONTRAST 2 /* high contrast (it wins over light or dark) */
+/* Which theme `widget`'s window is in: TAAJ_UI_THEME_* or'ed (0: dark),
+ * or an error as taaj_ui_theme_color's. */
+int taaj_ui_theme_flags(taaj_ui_widget *widget);
+
 /* ---- A drawing area and its canvas ---------------------------------------- */
 
 /* A rectangle the program draws in (TAAJ_UI_SIGNAL_DRAW), `width` x
@@ -379,10 +454,9 @@ int taaj_ui_drawing_queue_draw(taaj_ui_widget *drawing);
 /* Colours are 0xRRGGBB. Coordinates are the area's own, (0, 0) its
  * top-left; whatever falls outside it is cut off. */
 int taaj_ui_canvas_set_color(taaj_ui_canvas *canvas, uint32_t rgb);
-/* The theme's colours, for a drawing that fits in: TAAJ_UI_COLOR_*. */
-#define TAAJ_UI_COLOR_PANEL 0
-#define TAAJ_UI_COLOR_TEXT 1
-#define TAAJ_UI_COLOR_ACCENT 2
+/* A colour of the window's theme, for a drawing that fits in: a
+ * TAAJ_UI_COLOR_* role ("The theme" below). TAAJ_UI_EINVAL for a role
+ * the library does not know. */
 int taaj_ui_canvas_set_theme_color(taaj_ui_canvas *canvas, int which);
 int taaj_ui_canvas_fill_rect(taaj_ui_canvas *canvas, int32_t x, int32_t y, uint32_t width, uint32_t height);
 /* The rectangle's edge, `line_width` pixels thick (1 to 64). */

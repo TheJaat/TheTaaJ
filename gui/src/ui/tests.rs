@@ -124,8 +124,9 @@ fn the_event_is_laid_out_as_c_says() {
     assert_eq!(core::mem::offset_of!(CEvent, canvas), 48);
     assert_eq!(core::mem::size_of::<CEvent>(), 56);
     // 1.1 since k275-capi-2 (the clipboard: an addition), 1.2 since
-    // k275-chooser-1 (the file chooser: another).
-    assert_eq!(taaj_ui_version(), 1 << 16 | 2);
+    // k275-chooser-1 (the file chooser: another), 1.3 since
+    // k275-theme-1 (the theme: another).
+    assert_eq!(taaj_ui_version(), 1 << 16 | 3);
 }
 
 #[test]
@@ -170,6 +171,11 @@ fn nulls_are_refused_everywhere() {
         assert_eq!(taaj_ui_drawing_queue_draw(n), e);
         assert_eq!(taaj_ui_canvas_set_color(n, 0), e);
         assert_eq!(taaj_ui_canvas_set_theme_color(n, 0), e);
+        let mut rgb = 7u32;
+        assert_eq!(taaj_ui_theme_color(n, 0, &mut rgb), e);
+        assert_eq!(rgb, 7, "nothing written on an error");
+        assert_eq!(taaj_ui_theme_metric(n, 0), e);
+        assert_eq!(taaj_ui_theme_flags(n), e);
         assert_eq!(taaj_ui_canvas_fill_rect(n, 0, 0, 1, 1), e);
         assert_eq!(taaj_ui_canvas_stroke_rect(n, 0, 0, 1, 1, 1), e);
         assert_eq!(taaj_ui_canvas_line(n, 0, 0, 1, 1), e);
@@ -271,7 +277,8 @@ fn kinds_are_checked() {
         assert_eq!(taaj_ui_signal_connect(button, Signal::Toggled as c_int, Some(record), null_mut()), k);
         assert_eq!(taaj_ui_signal_connect(button, Signal::Close as c_int, Some(record), null_mut()), k);
         assert_eq!(taaj_ui_signal_connect(button, 0, Some(record), null_mut()), Error::Invalid.code());
-        assert_eq!(taaj_ui_signal_connect(button, 14, Some(record), null_mut()), Error::Invalid.code());
+        assert_eq!(taaj_ui_signal_connect(button, Signal::Theme as c_int, Some(record), null_mut()), k);
+        assert_eq!(taaj_ui_signal_connect(button, 15, Some(record), null_mut()), Error::Invalid.code());
         // A window is no child; a label takes no focus.
         let b = taaj_ui_box_new(t.app, 1, 0, 0);
         assert_eq!(taaj_ui_box_add(b, w, 0), k);
@@ -712,7 +719,13 @@ extern "C" fn paint(_widget: *mut c_void, event: *const CEvent, data: *mut c_voi
         assert_eq!(taaj_ui_canvas_fill_rect(canvas, i32::MAX, i32::MIN, u32::MAX, u32::MAX), 0);
         assert_eq!(taaj_ui_canvas_stroke_rect(canvas, 20, 20, 10, 10, 0), Error::Invalid.code());
         assert_eq!(taaj_ui_canvas_stroke_rect(canvas, 20, 20, 10, 10, 2), 0);
-        assert_eq!(taaj_ui_canvas_set_theme_color(canvas, 9), Error::Invalid.code());
+        // Every role (k275-theme-1); one past them, or below, refused.
+        assert_eq!(taaj_ui_canvas_set_theme_color(canvas, 14), Error::Invalid.code());
+        assert_eq!(taaj_ui_canvas_set_theme_color(canvas, -1), Error::Invalid.code());
+        assert_eq!(taaj_ui_canvas_set_theme_color(canvas, 13), 0);
+        // A canvas is no widget: its theme is asked of the drawing area.
+        let mut rgb = 0;
+        assert_eq!(taaj_ui_theme_color(canvas.cast(), 1, &mut rgb), Error::Kind.code());
         assert_eq!(taaj_ui_canvas_set_theme_color(canvas, 1), 0);
         assert!(taaj_ui_canvas_text(canvas, 30, 2, c"Hi".as_ptr()) > 0);
         // A picture: one green pixel, opaque; one transparent.
@@ -1388,8 +1401,9 @@ fn the_clipboard_signals_and_version() {
     assert_eq!(Signal::from_code(11), Some(Signal::Copy));
     assert_eq!(Signal::from_code(12), Some(Signal::Cut));
     assert_eq!(Signal::from_code(13), Some(Signal::Paste));
-    assert_eq!(Signal::from_code(14), None);
-    assert_eq!(taaj_ui_version(), 1 << 16 | 2);
+    assert_eq!(Signal::from_code(14), Some(Signal::Theme));
+    assert_eq!(Signal::from_code(15), None);
+    assert_eq!(taaj_ui_version(), 1 << 16 | 3);
     let words = unsafe { std::ffi::CStr::from_ptr(taaj_ui_strerror(Error::Nothing.code())) };
     assert!(words.to_str().unwrap().starts_with("nothing to answer"));
 }
@@ -1632,4 +1646,187 @@ fn the_header_s_version_is_the_library_s() {
     assert_eq!(number("#define TAAJ_UI_VERSION_MAJOR "), Some(VERSION.0));
     assert_eq!(number("#define TAAJ_UI_VERSION_MINOR "), Some(VERSION.1));
     assert_eq!(taaj_ui_version(), (u32::from(VERSION.0) << 16) | u32::from(VERSION.1));
+}
+
+// ---- the theme (k275-theme-1) --------------------------------------------------------
+
+fn colour(widget: *mut c_void, role: c_int) -> Result<u32, c_int> {
+    let mut rgb = 0;
+    match unsafe { taaj_ui_theme_color(widget, role, &mut rgb) } {
+        0 => Ok(rgb),
+        error => Err(error),
+    }
+}
+
+#[test]
+fn the_theme_is_read_by_role_from_any_widget_in_the_window() {
+    use crate::toolkit::{Looks, Metric, Role, Theme};
+    let t = start();
+    let w = window(t.app, 200, 100);
+    let column = taaj_ui_box_new(t.app, 1, 0, 0);
+    let label = unsafe { taaj_ui_label_new(t.app, c"x".as_ptr()) };
+    let alone = unsafe { taaj_ui_label_new(t.app, c"y".as_ptr()) };
+    assert_eq!(taaj_ui_box_add(column, label, 0), 0);
+    assert_eq!(taaj_ui_window_set_child(w, column), 0);
+    let f = Format::XRGB8888;
+    let check = |theme: Theme, flags: c_int| {
+        for role in Role::ALL {
+            let want = theme.role(role);
+            assert_eq!(colour(w, role.code() as c_int), Ok(want), "{role:?} of the window");
+            assert_eq!(colour(label, role.code() as c_int), Ok(want), "{role:?} of a widget in it");
+        }
+        assert_eq!(taaj_ui_theme_flags(w), flags);
+        assert_eq!(taaj_ui_theme_flags(label), flags);
+    };
+    check(Theme::new(f), 0);
+    // The named fields behind a few roles, so a role cannot drift.
+    let dark = Theme::new(f);
+    assert_eq!(colour(w, 0), Ok(dark.panel));
+    assert_eq!(colour(w, 1), Ok(dark.text));
+    assert_eq!(colour(w, 7), Ok(dark.title_focused));
+    assert_eq!(colour(w, 13), Ok(dark.close));
+    // Roles this library does not know: ERANGE, nothing written.
+    for role in [-1, 14, 99, c_int::MIN, c_int::MAX] {
+        let mut rgb = 7;
+        assert_eq!(unsafe { taaj_ui_theme_color(w, role, &mut rgb) }, Error::Range.code(), "{role}");
+        assert_eq!(rgb, 7);
+    }
+    assert_eq!(taaj_ui_theme_colors(), 14);
+    // A NULL out pointer; a widget in no window; a stale one.
+    assert_eq!(unsafe { taaj_ui_theme_color(w, 0, null_mut()) }, Error::Invalid.code());
+    assert_eq!(colour(alone, 0), Err(Error::Invalid.code()));
+    assert_eq!(taaj_ui_theme_metric(alone, 0), Error::Invalid.code());
+    assert_eq!(taaj_ui_theme_flags(alone), Error::Invalid.code());
+    assert_eq!(taaj_ui_widget_destroy(alone), 0);
+    assert_eq!(colour(alone, 0), Err(Error::Stale.code()));
+    assert_eq!(taaj_ui_theme_flags(alone), Error::Stale.code());
+    assert_eq!(colour(0x1234 as *mut c_void, 0), Err(Error::Stale.code()), "never one of ours");
+    // Metrics: the theme's, and what the widgets really use.
+    for metric in Metric::ALL {
+        assert_eq!(taaj_ui_theme_metric(label, metric.code() as c_int), Theme::new(f).metric(metric) as c_int);
+    }
+    assert_eq!(taaj_ui_theme_metric(w, 2), textview::ROW_HEIGHT as c_int);
+    assert_eq!(taaj_ui_theme_metric(w, 3), List::new(Rect::new(0, 0, 10, 10)).row_height as c_int);
+    assert_eq!(taaj_ui_theme_metric(w, 4), SCROLL_BAR as c_int);
+    assert_eq!(taaj_ui_theme_metric(w, 1), CELL_WIDTH as c_int);
+    assert_eq!(taaj_ui_theme_metric(w, 0), text_height() as c_int);
+    for metric in [-1, 5, c_int::MAX] {
+        assert_eq!(taaj_ui_theme_metric(w, metric), Error::Range.code());
+    }
+    // The user switches: light, then high contrast over it, then off.
+    push(w, RawEvent::Light(true));
+    settle(t.app);
+    check(Theme::light(f), 1);
+    push(w, RawEvent::Contrast(true));
+    settle(t.app);
+    check(Theme::high_contrast(f), 3);
+    push(w, RawEvent::Contrast(false));
+    settle(t.app);
+    check(Theme::of(f, Looks { contrast: false, light: true }), 1);
+}
+
+/// What THEME handlers saw: the flags read from inside the handler.
+static THEME_SEEN: Mutex<Vec<c_int>> = Mutex::new(Vec::new());
+
+extern "C" fn theme_changed(widget: *mut c_void, event: *const CEvent, _data: *mut c_void) {
+    let event = unsafe { &*event };
+    assert_eq!(event.signal, Signal::Theme as i32);
+    // The theme may be read from the handler: nothing is held.
+    let flags = taaj_ui_theme_flags(widget);
+    let mut rgb = 0;
+    assert_eq!(unsafe { taaj_ui_theme_color(widget, 1, &mut rgb) }, 0);
+    THEME_SEEN.lock().unwrap().push(flags);
+}
+
+#[test]
+fn the_theme_signal_comes_once_per_real_change() {
+    let t = start();
+    THEME_SEEN.lock().unwrap().clear();
+    let w = window(t.app, 100, 60);
+    let other = window(t.app, 100, 60);
+    let mut seen: Seen = Vec::new();
+    let data = &mut seen as *mut Seen as *mut c_void;
+    assert!(taaj_ui_signal_connect(w, Signal::Theme as c_int, Some(theme_changed), null_mut()) > 0);
+    assert!(taaj_ui_signal_connect(other, Signal::Theme as c_int, Some(record), data) > 0);
+    settle(t.app);
+    assert!(THEME_SEEN.lock().unwrap().is_empty(), "not at the start");
+    // The display's repeats of the state it is in: nothing.
+    push(w, RawEvent::Light(false));
+    push(w, RawEvent::Contrast(false));
+    settle(t.app);
+    assert!(THEME_SEEN.lock().unwrap().is_empty());
+    push(w, RawEvent::Light(true));
+    settle(t.app);
+    push(w, RawEvent::Light(true));
+    settle(t.app);
+    assert_eq!(*THEME_SEEN.lock().unwrap(), vec![1]);
+    push(w, RawEvent::Contrast(true));
+    push(w, RawEvent::Light(false));
+    settle(t.app);
+    assert_eq!(*THEME_SEEN.lock().unwrap(), vec![1, 3, 2], "each change, in order");
+    // Each window its own: the other was told nothing.
+    assert!(seen.is_empty());
+    push(other, RawEvent::Contrast(true));
+    settle(t.app);
+    assert_eq!(seen.len(), 1);
+    assert_eq!(seen[0].0, Signal::Theme as i32);
+    assert_eq!(THEME_SEEN.lock().unwrap().len(), 3);
+}
+
+/// taaj/ui.h's role and metric numbers are the toolkit's (k275-theme-1):
+/// a role renumbered in Rust fails the toolkit's lock
+/// (gui/tests/toolkit_api.rs), one renumbered or missing in the header
+/// fails here.
+#[test]
+fn the_header_s_theme_numbers_are_the_toolkit_s() {
+    use crate::toolkit::{Metric, Role};
+    let header = include_str!("../../../libc/include/taaj/ui.h");
+    let defines = |prefix: &str| -> Vec<(String, u32)> {
+        header
+            .lines()
+            .filter_map(|line| line.strip_prefix("#define ")?.strip_prefix(prefix))
+            .filter_map(|rest| {
+                let mut words = rest.split_whitespace();
+                Some((words.next()?.to_owned(), words.next()?.parse().ok()?))
+            })
+            .collect()
+    };
+    // CamelCase to the header's NAME: SelectionUnfocused -> SELECTION_UNFOCUSED.
+    let upper = |name: String| {
+        let mut out = String::new();
+        for (i, c) in name.chars().enumerate() {
+            if c.is_ascii_uppercase() && i > 0 {
+                out.push('_');
+            }
+            out.push(c.to_ascii_uppercase());
+        }
+        out
+    };
+    let colours = defines("TAAJ_UI_COLOR_");
+    for (name, number) in &colours {
+        match name.as_str() {
+            "COUNT" => assert_eq!(*number as usize, THEME_COLORS),
+            "PANEL" => assert_eq!(*number, Role::Window.code(), "1.0's name for WINDOW"),
+            _ => {
+                let role = Role::from_code(*number).unwrap_or_else(|| panic!("TAAJ_UI_COLOR_{name} {number}: no such role"));
+                assert_eq!(upper(format!("{role:?}")), *name, "TAAJ_UI_COLOR_{name} is {number}, the toolkit's {role:?}");
+            }
+        }
+    }
+    for role in Role::ALL {
+        assert!(colours.iter().any(|(name, number)| *number == role.code() && *name == upper(format!("{role:?}"))), "{role:?} has no TAAJ_UI_COLOR_ in the header");
+    }
+    let metrics = defines("TAAJ_UI_METRIC_");
+    for (name, number) in &metrics {
+        if name == "COUNT" {
+            assert_eq!(*number as usize, THEME_METRICS);
+            continue;
+        }
+        let metric = Metric::from_code(*number).unwrap_or_else(|| panic!("TAAJ_UI_METRIC_{name} {number}: no such metric"));
+        assert_eq!(upper(format!("{metric:?}")), *name);
+    }
+    assert_eq!(metrics.len(), Metric::ALL.len() + 1);
+    let flags = defines("TAAJ_UI_THEME_");
+    assert!(flags.contains(&("LIGHT".to_owned(), THEME_LIGHT as u32)) && flags.contains(&("CONTRAST".to_owned(), THEME_CONTRAST as u32)));
+    assert!(header.contains(&format!("TAAJ_UI_SIGNAL_THEME = {},", Signal::Theme as i32)));
 }

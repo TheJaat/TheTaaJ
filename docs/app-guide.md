@@ -13,7 +13,7 @@ This guide makes a small application step by step: `greet`, a window with a fiel
 |---|---|---|
 | `taaj::app::App` | Your window: opened on the window server, its events turned into keys, pointer reports, Escape, the close box; the theme, the fonts and the screen reader | `user/src/app.rs` |
 | `gui::widgets` | What a window is made of: `Form` (the widgets and the keyboard's focus), `TextField`, `List`, `Menu`, `MenuBar`, `Dialog`, `Tree`, labels; the layout helpers `column`, `row`, `inset` | `gui/src/widgets.rs` |
-| `gui::toolkit` | `Button`, `Label` (and `draw_large`, 1.1), `Theme` (the colours), text sizes | `gui/src/toolkit.rs` |
+| `gui::toolkit` | `Button`, `Label` (and `draw_large`, 1.1), `Theme` (the colours, asked by `Role`; sizes by `Metric`, 3.1), text sizes | `gui/src/toolkit.rs` |
 | `gui::text::Key` | A key: a character, Enter, the arrows, Ctrl with a letter | `gui/src/text.rs` |
 | The window protocol | What `App` speaks with the window server; you need not speak it yourself | `idl/window.idl`, `docs/protocols/` |
 
@@ -29,7 +29,7 @@ The whole program is `user/src/bin/greet.rs`; its comments are numbered as the s
 6. **The events.** `app.next()` waits for the next one. Give keys and the pointer to the form (`form.key`, `form.pointer`): it moves the focus with Tab, types into the field, presses the button, and says what happened as a `FormEvent`. Then do the application's work:
    - `FormEvent::Submitted(NAME)` (Enter in the field) or `FormEvent::Clicked(GREET)`: read `form.field(NAME)`'s text, change the label's text, `app.say` it for the screen reader, `app.draw(&form)`.
    - `AppEvent::Escape` or `AppEvent::Close`: end. `AppEvent::Gone`: the window server is gone; end.
-   - `AppEvent::Theme`: high contrast was turned on or off and `app.theme` is the new one: draw everything again.
+   - `AppEvent::Theme`: the user switched light, dark or high contrast and `app.theme` is the new one: draw everything again.
    - Anything else that the form says changed (`Redraw`, `Changed`): draw again.
 7. **Keep the work apart from the window**: `greeting(name)` is a plain function. Anything worth testing belongs in such functions, or in a crate of its own that `cargo test` runs on the host (as `gui::calc` is for `calc`).
 
@@ -42,6 +42,31 @@ The whole program is `user/src/bin/greet.rs`; its comments are numbered as the s
 **Sharp on a high-DPI monitor (desktop-k232-1).** A monitor may be doubled or tripled (a 4K panel, or `display scale 2` in the shell): your window then shows twice as big, each of its pixels a square of four. To be sharp, draw at the monitor's scale. Outside the toolkit, on `taaj::window::Window`: `window.scales()` once, after opening, says you can. The display then sends `Event::Scale(s)` - answer `window.scaled(s)` at once - and a `Resize` to `s` times your size: draw everything `s` times bigger in it (`window.scale()` says the scale). Moved to a monitor of another scale, you are told again; the window's size on the screen does not change. Every position the display gives you (the pointer, the wheel) is in your own pixels, and so is everything you send (damage, the caret). A program that never calls `scales` is drawn at 1 and enlarged, as before. `sharp` (`user/src/bin/sharp.rs`) is the example. Applications on `App` do not ask yet.
 
 **Files dropped on your window (desktop-k232-1, K233).** `window.drops(true)` says your window takes dropped files. A file dragged from the file manager and let go over your window then comes as `Event::Dropped { writable, name }` with the file itself: `window.dropped()` gives its handle, and `taaj::files::File::from_handle` reads it - no `uses files` in your manifest is needed, and you get exactly that file, never a path. `writable` false (what the file manager gives) means it is open only to read: a write is refused. A window that does not call `drops` gets the file's path as text, as a paste, and no file. To drag a file yourself, while the user's press in your window is held: `window.drag(text)` and `window.drag_file(handle, writable, name)` - a handle you opened (open it read-only unless the user's action means writing) and its plain name.
+
+**The theme: colours by role (3.1, `k275-theme-1`).** The user picks dark, light or high contrast in Settings, and may switch while your program runs. Draw anything of your own in the theme's colours, asked by what they are for - `app.theme.role(Role::Text)`, never `app.theme.text` - and draw again on `AppEvent::Theme`:
+
+```rust
+use gui::toolkit::{Metric, Role};
+
+fn draw_chart(surface: &mut Surface, theme: &Theme, bars: &[u32]) {
+    surface.fill(surface.bounds(), theme.role(Role::Window));
+    let row = theme.metric(Metric::ListRow);
+    for (n, &length) in bars.iter().enumerate() {
+        let colour = if n == 0 { theme.role(Role::Accent) } else { theme.role(Role::Edge) };
+        surface.fill(Rect::new(8, (n as u32 * row) as i32 + 4, length, row - 8), colour);
+    }
+}
+// in the loop: AppEvent::Theme => app.draw_with(&form, |s, theme, _, _| draw_chart(s, theme, &bars)),
+```
+
+What you may rely on, within one major version:
+
+- **The roles** (`gui::toolkit::Role`) and what each is for: `Window` (a window's background), `Text` (text on it), `Accent` (the system's colour: a cursor, a mark), `Button`, `ButtonPressed`, `ButtonText`, `Edge` (a field's or button's edge without the focus), `Focus` (the edge of what has the focus), `Selection` and `SelectionUnfocused` (a list's selected row, with and without the focus), `SelectionText` (text on either), `TextSelection` (behind selected text; the text on it stays `Text`), `Border` (a line between parts, a scroll bar's track), `Alert` (something wrong or dangerous). Each has a number (`Role::code`, `Role::from_code`) that never changes and is never reused: libtaajui's `TAAJ_UI_COLOR_*` are the same numbers.
+- **Readable pairs**: in every theme `Text` on `Window` and on `TextSelection`, `ButtonText` on `Button` and `ButtonPressed`, and `SelectionText` on `Selection` and `SelectionUnfocused` are at least 4.5:1 (WCAG AA; a host test holds every theme to it).
+- **The sizes** (`Theme::metric`): `TextHeight`, `CellWidth` (one character's advance), `LineHeight` (an editor's line), `ListRow`, `ScrollBar`. The same in every theme today; asked of the theme so that a theme with larger text can change them.
+- **`Theme::of(format, looks)`**: the theme for given looks, to draw outside `App` (a picture saved to a file in the user's colours).
+
+What you may **not** rely on: what colour a role is (it changes with the theme, and may change between versions: a palette was made more readable in 3.1), `Theme`'s fields (the window server's own names, e.g. `title_focused`), and its other constructors. New roles and sizes come at the end in a minor version: both enums are `#[non_exhaustive]`, so a `match` on a `Role` has a `_` arm.
 
 Write to the kernel's log with a `[name]` prefix (`taaj::debug_write`), as greet's `log!` does: it is what the boot tests read, and what you read when something goes wrong.
 
@@ -134,7 +159,29 @@ int main(void) {
 
 Build it as any C program, with libtaajui before libc (the Makefile's `TAAJUI_LDLIBS`): `clang $(TAAJ_CFLAGS) -c hello.c` and `ld.lld $(TAAJ_LDFLAGS) hello.o build/c/libtaajui.a build/c/libc.a -o hello`. Its manifest needs `uses windows`; the rest of "Putting it on the disk" and the menu entry above are the same for a C program.
 
-**What there is:** the app and its loop (`taaj_ui_app_run`, or `taaj_ui_app_iterate` one turn at a time, `taaj_ui_app_quit`); windows (up to 8); vertical and horizontal boxes; a scroll area; label, button, one-line entry, check box, list, multi-line text view, and a drawing area with a small 2D canvas (a colour or the theme's, rectangles filled and stroked, lines, text, RGBA images); signals with a user-data pointer (clicked, toggled, changed, activate, selected, draw, pointer, key, close, destroy; copy, cut, paste); timers; the keyboard focus (Tab, `taaj_ui_widget_grab_focus`); copy and paste (1.1, below); files the user picks (1.2, below).
+**The theme (1.3, `k275-theme-1`).** libtaajui's widgets follow the user's theme by themselves; a drawing area's DRAW handler is called again when it changes. What a C program draws or keeps itself it takes from the theme by role, the same roles and numbers as the Rust toolkit's (`TAAJ_UI_COLOR_WINDOW`, `_TEXT`, `_ACCENT`, `_BUTTON`, ... `_ALERT`; `TAAJ_UI_COLOR_PANEL` is 1.0's name for `WINDOW`):
+
+```c
+/* Inside a DRAW handler: the theme's colours straight onto the canvas. */
+taaj_ui_canvas_set_theme_color(event->canvas, TAAJ_UI_COLOR_WINDOW);
+taaj_ui_canvas_fill_rect(event->canvas, 0, 0, event->width, event->height);
+
+/* Anywhere: a colour as 0xRRGGBB, from the window or any widget in it. */
+static uint32_t ink;
+static void theme_changed(taaj_ui_widget *window, const struct taaj_ui_event *event, void *data) {
+    (void)event; (void)data;
+    if (taaj_ui_theme_color(window, TAAJ_UI_COLOR_TEXT, &ink) != 0)
+        ink = 0xFFFFFF;
+    /* taaj_ui_theme_flags(window): TAAJ_UI_THEME_LIGHT, _CONTRAST, or 0 (dark) */
+}
+...
+theme_changed(window, NULL, NULL);
+taaj_ui_signal_connect(window, TAAJ_UI_SIGNAL_THEME, theme_changed, NULL);
+```
+
+`taaj_ui_theme_metric(widget, TAAJ_UI_METRIC_*)` gives the sizes. A role the library does not know - a newer header than the shared `libtaajui.so.1` it runs with - is `TAAJ_UI_ERANGE`: the roles below `taaj_ui_theme_colors()` are always there, and the header names, for each role added after 1.3, the older role to ask instead. `TAAJ_UI_SIGNAL_THEME` comes once per real change, after the window's widgets were redrawn. `notes` draws its sketch's edge in `TAAJ_UI_COLOR_EDGE` and says the theme it is in.
+
+**What there is:** the app and its loop (`taaj_ui_app_run`, or `taaj_ui_app_iterate` one turn at a time, `taaj_ui_app_quit`); windows (up to 8); vertical and horizontal boxes; a scroll area; label, button, one-line entry, check box, list, multi-line text view, and a drawing area with a small 2D canvas (a colour or the theme's, rectangles filled and stroked, lines, text, RGBA images); signals with a user-data pointer (clicked, toggled, changed, activate, selected, draw, pointer, key, close, destroy; copy, cut, paste; theme); timers; the keyboard focus (Tab, `taaj_ui_widget_grab_focus`); the theme by role (1.3, above); copy and paste (1.1, below); files the user picks (1.2, below).
 
 **Copy and paste (1.1, `k275-capi-2`).** The display holds the clipboard, and text moves only on the user's keys, Ctrl+Shift+C, X and V - a program cannot fill or read it when it likes. An entry or a text view with the focus answers by itself: its selection (Shift with the arrows, or Ctrl+A) is copied or cut, and a paste goes in at the cursor, over the selection (an entry takes one line: a line end is a space). With any other focus, the window's `TAAJ_UI_SIGNAL_COPY`, `_CUT` and `_PASTE` handlers are called: answer a copy or cut with `taaj_ui_clipboard_offer_text(window, text)` from inside the handler (once; or not at all when nothing is selected), and read a paste with `taaj_ui_clipboard_paste_text(window, buffer, size)` (`snprintf`'s way) from inside its handler. Outside them both are `TAAJ_UI_ENONE`: there is no "read the clipboard now". `notes` copies, cuts and pastes whole notes so with its list's focus.
 
@@ -155,21 +202,21 @@ Build it as any C program, with libtaajui before libc (the Makefile's `TAAJUI_LD
 `gui::toolkit::VERSION` is (major, minor). **Stable** - an application may rely on it within one major version:
 
 - `gui::widgets`: every public item;
-- `gui::toolkit`: `Button`, `Label`, `Press`, `text_width`, `text_height`, `GLYPH_WIDTH`, `TEXT_SCALE`, `VERSION`, and the type `Theme`;
+- `gui::toolkit`: `Button`, `Label`, `Press`, `text_width`, `text_height`, `GLYPH_WIDTH`, `TEXT_SCALE`, `VERSION`, the type `Theme` with `Theme::role`, `Theme::metric` and `Theme::of`, and `Role` and `Metric` with their numbers (3.1);
 - `gui::text::Key`;
 - `taaj::app`: `App`, its public fields and methods, `AppEvent`, `draw_picture`, `icon`.
 
-**Not stable yet**: `Theme`'s fields and constructors (the themes being made tonight, `desktop-4` and `desktop-5`, change them); the window server's own drawing in `gui::toolkit` (`draw_frame`, `draw_grip`, `draw_task`, `draw_menu_entry`, `draw_notice_box`); everything else in `gui` (the window server's bookkeeping). The window protocol itself is versioned as every protocol is (`idl/window.idl`, `idl/abi.lock`).
+**Not stable**: `Theme`'s fields and its constructors but `of` (`new`, `light`, `high_contrast`, `chosen`) - ask a `Role` instead (3.1); the window server's own drawing in `gui::toolkit` (`draw_frame`, `draw_grip`, `draw_task`, `draw_menu_entry`, `draw_notice_box`); everything else in `gui` (the window server's bookkeeping). The window protocol itself is versioned as every protocol is (`idl/window.idl`, `idl/abi.lock`).
 
 **How it is kept.** `gui/toolkit.lock` lists every stable item's signature under the version. `gui/tests/toolkit_api.rs` reads the sources and fails when they differ from the lock:
 
 | Change | Version | Then |
 |---|---|---|
 | Something added | minor + 1 | `TOOLKIT_LOCK=write cargo test --test toolkit_api` in `gui/` writes the lock |
-| Something taken away, renamed, or its signature changed (an enum's variant added counts: a `match` on it no longer covers it) | major + 1, minor 0 | the same, and a line in the history below |
+| Something taken away, renamed, or its signature changed; a variant added to an enum without `#[non_exhaustive]` (a `match` on it no longer covers it); `#[non_exhaustive]` taken away; a numbered variant renumbered | major + 1, minor 0 | the same, and a line in the history below |
 | Nothing | the same | - |
 
-Writing the lock refuses a version that does not fit the change.
+Writing the lock refuses a version that does not fit the change. Since 3.1 the check itself refuses a variant added to an exhaustive enum under a minor version (before, only the table said so, and 2.0 was raised by hand), and reads `#[non_exhaustive]` and a variant's number as part of the interface. libtaajui's `TAAJ_UI_COLOR_*` and `TAAJ_UI_METRIC_*` are held to `Role`'s and `Metric`'s numbers by a host test in `gui::ui` (`the_header_s_theme_numbers_are_the_toolkit_s`).
 
 ## History
 
@@ -182,9 +229,11 @@ Writing the lock refuses a version that does not fit the change.
 | 2.1 | Added (app-wait-1, for the settings window's Sound page): `App::next_or(extra, until)` - an event, one of the program's own handles ready, or a deadline, in one wait - and its answer `taaj::app::Next { Event, Ready, Timeout, Failed }`. `App::next_until` keeps its signature (app-wait-2 builds it on `next_or`). Written late: app-wait-1 added the method without the lock, found by the trial merge of 2026-12-19 (`the_toolkit_is_as_its_lock_says` failed). |
 | 2.2 | Added (k275-capi-2, for libtaajui's clipboard): `widgets::TextField::selected_text`, `delete_selection` and `insert` (a paste: one line, over the selection, within `max`). |
 | 3.0 | Added (small-power-1, K279: the chooser's extension rules and K233's drops): `App::choose_open_of(title, kinds)` and `App::choose_save_of(title, name, kinds)` (a choice shown only the kinds of file named, `"png,jpg"`; a save's name given the first kind's extension when it has none), `App::take_drops(kinds)` (files dropped on the window taken, of those kinds or any) and `AppEvent::Dropped { name, writable, file }` (one dropped file, its one-file grant). A variant added to `AppEvent` is a change by the table above, as in 2.0, so the major goes up: a program written for 2.x needs only `AppEvent::Dropped { .. }` in an arm it ignores. First pushed without the lock (the independent review found `the_toolkit_is_as_its_lock_says` failing). |
+| 3.1 | Added (k275-theme-1, the theme stable; 2.3 on its branch, made 3.1 at stack-night-3's merge, after small-power-1's 3.0): `toolkit::Role` and `toolkit::Metric` (`#[non_exhaustive]`, numbered; `code`, `from_code`), `Theme::role`, `Theme::metric`, and `Theme::of` made stable. The dark theme's pressed button made darker (its text was 3.94:1). **At merge with small-power-1 (3.0):** whichever is second takes the next minor - these additions are then 3.1. |
 
 ## Later
 
 - GTK or Qt on the display (K275's last part, after K216 and K230).
 - An entry's icon and category, shown in the menu (the format passes them over today).
-- libtaajui (the C interface, above): the clipboard came in 1.1 (`k275-capi-2`), the file chooser and the shared `libtaajui.so.1` in 1.2 (`k275-chooser-1`). Left: a dynamic `notes` on a disk with the `taajui` package, booted (built and linked by imaged's linker on the host only).
+- Themes beyond dark, light and high contrast (accent colours, K231), and a theme with larger text: the roles and metrics are ready for them.
+- libtaajui (the C interface, above): the theme by role in 1.3 (`k275-theme-1`); the clipboard came in 1.1 (`k275-capi-2`), the file chooser and the shared `libtaajui.so.1` in 1.2 (`k275-chooser-1`). Left: a dynamic `notes` on a disk with the `taajui` package, booted (built and linked by imaged's linker on the host only).

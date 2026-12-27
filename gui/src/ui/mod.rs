@@ -33,7 +33,7 @@ use gfx::{Format, Image, Rect, Surface};
 
 use crate::glyphs::Glyphs;
 use crate::text::{Key, Keys};
-use crate::toolkit::{text_height, Button, Looks, Press, Theme};
+use crate::toolkit::{text_height, Button, Looks, Metric, Press, Role, Theme};
 use crate::widgets::{inset, text_line, List, ListOutcome, TextField, FieldOutcome, CELL_WIDTH, SCROLL_BAR};
 
 pub mod backend;
@@ -58,7 +58,7 @@ pub const SIDE_MAX: u32 = 2048;
 /// A picture's side given to a canvas.
 pub const IMAGE_SIDE_MAX: u32 = 8192;
 /// The interface's version, (major, minor): TAAJ_UI_VERSION_*.
-pub const VERSION: (u16, u16) = (1, 2);
+pub const VERSION: (u16, u16) = (1, 3);
 /// How long the loop waits on one window at a time when more than one
 /// is open: libc's taaj_window_wait takes one window, so the others are
 /// looked at this often.
@@ -105,6 +105,10 @@ pub enum Signal {
     Copy = 11,
     Cut = 12,
     Paste = 13,
+    /// The window's theme changed (k275-theme-1): sent once per real
+    /// change of light, dark or high contrast, after the window's
+    /// widgets were redrawn and its drawing areas asked again.
+    Theme = 14,
 }
 
 impl Signal {
@@ -123,6 +127,7 @@ impl Signal {
             11 => Signal::Copy,
             12 => Signal::Cut,
             13 => Signal::Paste,
+            14 => Signal::Theme,
             _ => return None,
         })
     }
@@ -354,7 +359,7 @@ impl Kind {
             Selected => matches!(self, Kind::List(_)),
             Draw | Pointer => matches!(self, Kind::Drawing(_)),
             Key => matches!(self, Kind::Drawing(_) | Kind::Window(_)),
-            Close | Copy | Cut | Paste => matches!(self, Kind::Window(_)),
+            Close | Copy | Cut | Paste | Theme => matches!(self, Kind::Window(_)),
         }
     }
 
@@ -624,6 +629,21 @@ impl State {
             at = object.parent?;
         }
         None
+    }
+
+    /// The looks of the window `handle` is in - a window, or a widget
+    /// inside one (k275-theme-1): the theme taaj_ui_theme_* answer from.
+    /// A widget in no window yet is `Error::Invalid` (as grab_focus's), a
+    /// canvas `Error::Kind` (it is no widget).
+    pub fn looks_of(&self, handle: Handle) -> Result<Looks, Error> {
+        if matches!(self.objects.get(handle)?.kind, Kind::Canvas(_)) {
+            return Err(Error::Kind);
+        }
+        let window = self.window_of(handle).ok_or(Error::Invalid)?;
+        match &self.objects.get(window)?.kind {
+            Kind::Window(data) => Ok(data.looks),
+            _ => Err(Error::Kind),
+        }
     }
 
     /// The window marked to be drawn again.
@@ -1200,13 +1220,20 @@ impl State {
             RawEvent::Redraw => self.redraw_all(window),
             RawEvent::Contrast(on) | RawEvent::Light(on) => {
                 let Ok(data) = self.window_mut(window) else { return };
+                let was = data.looks;
                 if matches!(event, RawEvent::Contrast(_)) {
                     data.looks.contrast = on;
                 } else {
                     data.looks.light = on;
                 }
                 data.theme = Theme::of(data.format, data.looks);
+                let changed = data.looks != was;
                 self.redraw_all(window);
+                // The program told only of a real change (k275-theme-1):
+                // the display repeats its state (a restart, a new reader).
+                if changed {
+                    self.emit(window, CEvent::new(Signal::Theme));
+                }
             }
             RawEvent::Copy | RawEvent::Cut => self.copy(window, matches!(event, RawEvent::Cut)),
             RawEvent::Paste(bytes) => self.paste(window, &bytes),
@@ -2069,15 +2096,41 @@ pub fn text_size(text: &str) -> (u32, u32) {
     (cells(text) * CELL_WIDTH, text_height())
 }
 
-/// The canvas's colours by theme (TAAJ_UI_COLOR_*).
+/// The canvas's colours by theme (TAAJ_UI_COLOR_*: the toolkit's
+/// `Role` numbers), as pixels of `theme`'s format.
 pub fn theme_colour(theme: &Theme, which: i32) -> Option<u32> {
-    Some(match which {
-        0 => theme.panel,
-        1 => theme.text,
-        2 => theme.title_focused,
-        _ => return None,
-    })
+    Some(theme.role(Role::from_code(u32::try_from(which).ok()?)?))
 }
+
+/// A role's colour in `looks`' theme as 0xRRGGBB (taaj_ui_theme_color,
+/// k275-theme-1): the theme made in XRGB8888, so exact whatever the
+/// screen's format. `Error::Range` for a role this library does not
+/// know (a later header's).
+pub fn theme_rgb(looks: Looks, which: i32) -> Result<u32, Error> {
+    let role = u32::try_from(which).ok().and_then(Role::from_code).ok_or(Error::Range)?;
+    Ok(Theme::of(Format::XRGB8888, looks).role(role))
+}
+
+/// A size in `looks`' theme (taaj_ui_theme_metric): positive, or
+/// `Error::Range` for a metric this library does not know.
+pub fn theme_metric(looks: Looks, which: i32) -> Result<u32, Error> {
+    let metric = u32::try_from(which).ok().and_then(Metric::from_code).ok_or(Error::Range)?;
+    Ok(Theme::of(Format::XRGB8888, looks).metric(metric))
+}
+
+/// TAAJ_UI_THEME_LIGHT and _CONTRAST.
+pub const THEME_LIGHT: i32 = 1;
+pub const THEME_CONTRAST: i32 = 2;
+
+/// Which theme `looks` is (taaj_ui_theme_flags): 0 dark.
+pub fn theme_flags(looks: Looks) -> i32 {
+    (if looks.light { THEME_LIGHT } else { 0 }) | (if looks.contrast { THEME_CONTRAST } else { 0 })
+}
+
+/// How many colour roles and metrics this library knows
+/// (taaj_ui_theme_colors; the header's TAAJ_UI_*_COUNT).
+pub const THEME_COLORS: usize = Role::ALL.len();
+pub const THEME_METRICS: usize = Metric::ALL.len();
 
 /// A picture mixed onto a canvas (taaj_ui_canvas_image): `rgba` is
 /// `height` rows of `stride` bytes, checked by the caller to be that
