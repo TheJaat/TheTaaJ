@@ -20,6 +20,13 @@
 
 **Proof.** debug64-test passed (see the Testing note): "the debugger: stop, registers, memory, a breakpoint caught and gone past; ... detached", and "the second forever, detached, ... exit code 0". Host test `sched::tests::a_group_made_apart_is_not_reached_by_the_jobs_signal`.
 
+**The review's find, fixed.** The kernel stops a whole job with SIGTTOU (`signal_group`), apart groups included, but the first version let only SIGCONT through to apart groups. The shell's `kill_job` sends SIGKILL to the job's group for exactly a program stopped so (k45-2). So `debug prog &` under `stty tostop`, then `kill %1`, ended debug and left its debuggee stopped for ever: detached, and nobody left to continue or end it.
+- The fix: `sched::Group::job_signal_reaches_apart`. SIGCONT and SIGKILL reach apart groups; every other signal, and signal 0's count, stop there, as POSIX's killpg stops at another process group.
+- Host test `a_jobs_continue_and_kill_reach_its_apart_groups_and_nothing_else_does`.
+- debug-test.sh gains the case: `stty tostop`, `debug yes &`, then `"yes": stopped by SIGTTOU`, `kill %1`, then `"yes" ended by signal 9 (SIGKILL)`.
+- The job accounting, checked as asked: the shell counts a job done by its own processes' ends (`wait_any` on `job.processes`), never by signal 0. So an apart debuggee still stopped cannot make a job look finished early. If debug ends first, the job is reported done while the debuggee lives on, as a gdb inferior outlives a killed gdb. That can only happen in the running state: a debuggee stopped with the job is now ended by `kill %1`.
+- Signal 0 is used by libc's `prune` (spawn.rs) only, for a process group it made with POSIX_SPAWN_SETPGROUP. There not counting an apart group inside is right: that group is a process group of its own.
+
 ## K. pages64 and aarch64-pages: "not in the file before msync"
 
 **Evidence** (stack-night-2.md, K): `pages: failed: not in the file before msync (errno 22)`; the read had returned 'X', the mapping's byte, and errno 22 was the negative-offset check's, earlier.
@@ -94,7 +101,25 @@ Any change to build-rustc.sh or bootstrap.toml makes the tree again (its stamp).
    - "the file service's copy: not counted against this program";
    - "another program mapping the same bytes is given the same copy".
 
-   The errno 13 printed beside them is stale, from the mprotect EACCES check. With the fixed pages.c only the two remain: "the first mapping cost 256 KiB" for a 64-page private mapping of p.copy, so `__taaj_file_map` got no copy from the service and libc read the file itself. The cwd's service is the in-memory one ("files in memory, up to 256 of 1024 KiB each, 8 MiB in all"). Candidates: its MAP refusals (`Maps::room_for` against `store.cache_bytes()`, fs-cache-2 merged in the same round), or j79-shared-1's shared objects still counted. MaK said pages64 passed on j79-shared-1's own tip. Not this lane's fix: for MaK-WSL's next look, with this evidence.
+   With the fixed pages.c only the last two remain: "the first mapping cost 256 KiB" for a 64-page private mapping of p.copy.
+
+   Traced with temporary prints in the file service (not committed). The cwd is the root's TaajFS (`[fs] ready: TaajFS on the disk`), which shares maps. Every MAP of p.copy is answered **Busy (13)** by `Maps::room_for`:
+   - fs's count is 47.3 MB, its block cache only 1.7 MB, and the ceiling 44.0 MB.
+   - The map cache is empty, so the `clear()` retry frees nothing.
+   - The ceiling is MAP_BUDGET (32 MiB) over fs's count when `Maps::new` ran, at mount: 10.5 MB. The limit (483 MB) is far away.
+
+   The growth is fs's own memory, not copies. Tracing each request that grew it:
+   - two MKDIRs at boot on the root channel (+15.1 MB, +6.3 MB);
+   - WRITE_WHOLEs (+2.1 MB each);
+   - after "with programs pages", the pages image's MAP (+2.8 MB) and pages' writes (+2.1 MB each).
+
+   So about 30 MB of fs's non-cache memory, counted by `room_for`, is gone before any copy is asked for. The client is not at fault: the spawned child, a fresh process with no `maps_refused` memo, is refused the same way, and the refusal is Busy, not NotPermitted, so the memo is never set.
+
+   Left for MaK-WSL, because the fix is a choice of what room_for counts:
+   - which structure takes 15 MB at fs's first change, its commit's or the cache's index (not found);
+   - and either that it be counted with `cache_bytes`, or that the budget be measured from fs's count after its first commit rather than at mount.
+
+   pages64 passed on j79-shared-1's own tip, so something merged since makes fs's first changes cost more. fs-cache-2 and j115-commit-2 are the first to look at.
 3. **(K) a test expecting the old, non-coherent behaviour, and a stale errno.** Fixed in pages.c (above).
 4. **(N) the static rustc's build could not link the compiler's proc-macros for the target,** and would have made them unloadable once it could. Fixed above.
 5. **(Q) the FAT store said it held changes it never held,** so a long copy made one group whose answers - init's ping among them - waited for all of it. Fixed above.
@@ -127,10 +152,10 @@ make boot64-test
 ```
 
 Results:
-- kernel64's host tests: 1317 passed, with the new `a_group_made_apart_is_not_reached_by_the_jobs_signal`. kernel/abi passed.
+- kernel64's host tests: 1318 passed after the review's fix, with the new `a_group_made_apart_is_not_reached_by_the_jobs_signal` and `a_jobs_continue_and_kill_reach_its_apart_groups_and_nothing_else_does`. kernel/abi passed.
 - keyring 78 passed, ring 12, devices 335, fileserver 351.
 - coverage: `keyring 100.0%`, `ring 100.0%`, `devices 100.0%`, "every crate at or above its floor".
-- debug64-test passed, twice (after D, and on the final tree): "... detached", the second forever's exit code 0.
+- debug64-test passed three times: after D; on the tree before the review; and after the review's fix, with the new step ("... detached; a background debuggee stopped with its job, ended by kill %1").
 - ab64-test passed three times in a row under KVM, on the final tree, at a host load of about 7 (five other lanes building).
 - pages64-test: K's checks pass; it ends `pages: 2 of 119 checks failed` on Bugs 2, which was there before this branch (3 of 118 with stack-night-2's pages.c).
 - quickboot64-test passed (the shell in 1.741 s).
@@ -138,7 +163,7 @@ Results:
 - N, by the link steps in N above (no full rustc64 build).
 
 Mutants, each run alone with its crate's tests:
-- D: 4 of reached_by and set_apart, all caught by the kernel64 host test.
+- D: 4 of reached_by and set_apart, and 2 of job_signal_reaches_apart (SIGKILL left out; SIGTERM let in), all caught by the kernel64 host tests.
 - O and Q: 12, all caught, though the first round missed one (see Bugs):
   - keyring: stage_tpm_copies' system check removed (caught once the test was fixed); hibernate_image_key's length check removed; rebind's errors swallowed; FORGED turned into DAMAGED; passwd's NoRing outcome changed; the version 2 check written with no random bytes;
   - ring: asleep_word naming WAITING;
