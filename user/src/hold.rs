@@ -94,6 +94,40 @@ impl Hold {
         let _ = self.request(FORGET, name, &[], &[]);
     }
 
+    /// `forget`, saying why not (QueueFull: init's queue had no room),
+    /// for a caller that sends it again later (hold-rekeep-1).
+    pub fn try_forget(&self, name: &str) -> Result<(), Error> {
+        self.request(FORGET, name, &[], &[])
+    }
+
+    /// `keep`, quietly, saying why not: the error if a handle could not
+    /// be copied or init refused the request (QueueFull: its queue had no
+    /// room) - nothing is kept then, every copy closed. For a caller that
+    /// sends it again later and says so once (hold-rekeep-1: the file
+    /// service's open nodes, `fileserver::held`).
+    pub fn try_keep(&self, name: &str, data: &[u8], handles: &[Handle]) -> Result<(), Error> {
+        let mut copies: Vec<Handle> = Vec::with_capacity(handles.len());
+        let mut sent = Ok(());
+        for &handle in handles {
+            match crate::duplicate(handle, crate::rights_of(handle)) {
+                Ok(copy) => copies.push(copy),
+                Err(error) => {
+                    sent = Err(error);
+                    break;
+                }
+            }
+        }
+        if sent.is_ok() {
+            sent = self.request(KEEP, name, data, &copies);
+        }
+        if sent.is_err() {
+            for copy in copies {
+                let _ = crate::close(copy);
+            }
+        }
+        sent
+    }
+
     /// Answers left from an earlier TAKE or LIST read and dropped (their
     /// handles closed), before a new one is asked: the protocol has no
     /// request ids, and an answer that came after its wait gave up - or

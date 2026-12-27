@@ -1768,6 +1768,9 @@ struct Service<'a, S: Store> {
     /// their group's commit as `Answer`s are: the ring's number, the
     /// request's tag, the answer.
     ring_answers: Vec<(u64, u32, Vec<u8>)>,
+    /// The open nodes' keeps init's queue had no room for (K146,
+    /// hold-rekeep-1): sent again from the loop, never dropped.
+    owed: fileserver::held::Owed,
 }
 
 /// A ring for one open node's requests (K251 step 3, k251-rings-1;
@@ -2225,7 +2228,13 @@ pub fn serve_extra<'a, S: Store>(
         rings: Vec::new(),
         turns: fileserver::rings::Turns::new(),
         ring_answers: Vec::new(),
+        owed: fileserver::held::Owed::new(),
     };
+    // With a hold, the nodes a rename or remove moves are noted, and only
+    // those kept again (hold-rekeep-1).
+    if service.hold.is_some() {
+        service.nodes.track_moves();
+    }
     // The record of requests that crashed this service (K148): whether
     // the last process died serving one.
     if let Some((crashes, died)) = taaj::crash_record() {
@@ -2264,12 +2273,12 @@ pub fn serve_extra<'a, S: Store>(
         }
         for name in nodes_held {
             let taken = hold.take(&name);
-            hold.forget(&name);
+            forget_held(hold, &mut service.owed, &name);
             let Some((bytes, handles)) = taken else { continue };
             match (service.nodes.restore(service.store, &bytes), &handles[..]) {
                 (Some(node), &[channel]) => {
                     let id = next_id();
-                    hold.keep(&alloc::format!("node.{id}"), &bytes, &[channel]);
+                    keep_node(hold, &mut service.owed, id, &bytes, channel);
                     service.opened.push((channel, node, id));
                     bind(channel, NODE | id);
                     nodes_back += 1;
@@ -2287,7 +2296,7 @@ pub fn serve_extra<'a, S: Store>(
         }
         for name in watches_held {
             let taken = hold.take(&name);
-            hold.forget(&name);
+            forget_held(hold, &mut service.owed, &name);
             let Some((bytes, handles)) = taken else { continue };
             let key = next_id();
             // A watch through a view (K108) comes back with it.
@@ -2310,7 +2319,7 @@ pub fn serve_extra<'a, S: Store>(
         let mut lives_back = 0;
         for name in lives_held {
             let taken = hold.take(&name);
-            hold.forget(&name);
+            forget_held(hold, &mut service.owed, &name);
             let Some((bytes, handles)) = taken else { continue };
             let live = Live::restore(service.store, &bytes);
             // The disk cannot say what it finds now (disk-gone-1): left
@@ -2438,6 +2447,11 @@ pub fn serve_extra<'a, S: Store>(
                 };
             }
         }
+        // Keeps init's queue had no room for, sent again when their time
+        // comes - here, whatever the port has (hold-rekeep-1).
+        if service.owed.due(taaj::ticks()) {
+            flush_keeps(&mut service);
+        }
         if service.store.over() {
             println!("[{name}] the disk answers again: ending, for the next one to use it");
             return 4;
@@ -2501,7 +2515,7 @@ pub fn serve_extra<'a, S: Store>(
             return CANNOT_WRITE;
         }
         let rings_ready = any_ready.then(taaj::ticks);
-        let until = wait.into_iter().chain(deferred).chain(power_try.map(|(when, _)| when)).chain(service.keep.look_at).chain(linger).chain(idle).chain(rings_ready).min();
+        let until = wait.into_iter().chain(deferred).chain(power_try.map(|(when, _)| when)).chain(service.keep.look_at).chain(linger).chain(idle).chain(rings_ready).chain(service.owed.deadline()).min();
         // A ready ring's turn, once the port has had EVENTS_PER_RING
         // while it waited (the review: served only when the port had
         // nothing, a ring starved while other clients kept it busy).
@@ -2910,18 +2924,107 @@ fn serve_ring_request<S: Store>(service: &mut Service<S>, node: NodeId, open_id:
         shared_retry(name, &mut *service.store, &service.nodes, &mut service.shared);
         shared_lingering(name, &mut *service.store, &mut service.nodes, &mut service.shared, &mut service.linger_tried);
     }
-    // A rename or a remove may have moved open nodes (K146).
-    if let (Some(hold), Some(Request { op: protocol::RENAME | protocol::REMOVE, .. })) = (service.hold.as_ref(), Request::decode(&service.message[..length])) {
-        for &(channel, opened, id) in &service.opened {
-            if let Some(bytes) = service.nodes.describe(opened) {
-                hold.keep(&alloc::format!("node.{id}"), &bytes, &[channel]);
-            }
-        }
-    }
+    // A rename or a remove may have moved open nodes (K146): those it
+    // moved are kept again (hold-rekeep-1).
+    rekeep_moved(service.hold.as_ref(), &mut service.owed, &mut service.nodes, &service.opened);
     if let Some(crashes) = service.crashes.as_mut() {
         crashes.end();
     }
     service.reply[..answered].to_vec()
+}
+
+/// Open node `id`'s record (`Nodes::describe`'s `bytes`) and `channel`
+/// kept in the hold as `node.ID` (K146) - or, init's queue having no
+/// room, owed and sent again later (`flush_keeps`); while keeps are owed,
+/// owed at once. Nothing printed here (hold-rekeep-1: a burst of these
+/// printed a line each).
+fn keep_node(hold: &taaj::hold::Hold, owed: &mut fileserver::held::Owed, id: u64, bytes: &[u8], channel: Handle) {
+    if !owed.is_empty() {
+        owed.owe(id, taaj::ticks());
+        return;
+    }
+    match hold.try_keep(&fileserver::held::node_name(id), bytes, &[channel]) {
+        Ok(()) => {}
+        Err(error) if fileserver::held::for_room(error) => owed.owe(id, taaj::ticks()),
+        Err(_) => owed.refused(taaj::ticks()),
+    }
+}
+
+/// What is kept under `name` let go - or, init's queue having no room,
+/// owed and sent later (`flush_keeps`), in place of any keep owed under
+/// it: a FORGET dropped left the record in init, and the next restart
+/// took it back (a node whose file was gone: cfile's 300 opens and
+/// closes in boot64, hold-rekeep-1).
+fn forget_held(hold: &taaj::hold::Hold, owed: &mut fileserver::held::Owed, name: &str) {
+    if !owed.is_empty() {
+        owed.owe_forget(String::from(name), taaj::ticks());
+        return;
+    }
+    match hold.try_forget(name) {
+        Ok(()) => {}
+        Err(error) if fileserver::held::for_room(error) => owed.owe_forget(String::from(name), taaj::ticks()),
+        Err(_) => owed.refused(taaj::ticks()),
+    }
+}
+
+/// The open nodes the last request moved (`Nodes::take_moved`) kept
+/// again in the hold - only those (hold-rekeep-1: a rename or remove
+/// kept every open node again, and a burst of removes filled init's
+/// queue). Nothing moved, nothing done; else one pass over `opened` in
+/// memory, and a keep for each moved.
+fn rekeep_moved(hold: Option<&taaj::hold::Hold>, owed: &mut fileserver::held::Owed, nodes: &mut Nodes, opened: &[(Handle, NodeId, u64)]) {
+    let moved = nodes.take_moved();
+    let Some(hold) = hold.filter(|_| !moved.is_empty()) else { return };
+    for &(channel, node, id) in opened {
+        if moved.binary_search(&node).is_ok() {
+            if let Some(bytes) = nodes.describe(node) {
+                keep_node(hold, owed, id, &bytes, channel);
+            }
+        }
+    }
+}
+
+/// The owed keeps (`keep_node`, each as its node is now) and forgets
+/// (`forget_held`) sent, until init's queue has no room again; one line
+/// when the last is sent.
+fn flush_keeps<S: Store>(service: &mut Service<S>) {
+    let Some(hold) = service.hold.as_ref() else { return };
+    let now = taaj::ticks();
+    // The owed among the open nodes, found in one pass: the owed keeps'
+    // numbers first (no name made for each open node), then `opened`.
+    let mut owed_open: alloc::collections::BTreeMap<u64, Option<(Handle, NodeId)>> = service.owed.keep_ids().map(|id| (id, None)).collect();
+    if !owed_open.is_empty() {
+        for &(channel, node, id) in &service.opened {
+            if let Some(slot) = owed_open.get_mut(&id) {
+                *slot = Some((channel, node));
+            }
+        }
+    }
+    let nodes = &service.nodes;
+    let burst = service.owed.flush(now, |name, owe| {
+        use fileserver::held::{Attempt, Owe};
+        let sent = match owe {
+            Owe::Forget => hold.try_forget(name),
+            Owe::Keep(id) => {
+                let Some(&Some((channel, node))) = owed_open.get(&id) else { return Attempt::Gone };
+                let Some(bytes) = nodes.describe(node) else { return Attempt::Gone };
+                hold.try_keep(name, &bytes, &[channel])
+            }
+        };
+        match sent {
+            Ok(()) => Attempt::Kept,
+            Err(error) if fileserver::held::for_room(error) => Attempt::NoRoom,
+            Err(_) => Attempt::Refused,
+        }
+    });
+    // One line for the whole burst (never one a keep).
+    if let Some(burst) = burst {
+        let name = service.name;
+        let ms = burst.ticks * 1000 / abi::TICKS_PER_SECOND;
+        let waited = if burst.waited > 0 { alloc::format!("{} keeps and forgets waited for room in init's queue, up to {ms} ms, and are sent now", burst.waited) } else { String::new() };
+        let lost = if burst.lost > 0 { alloc::format!("{}{} open files and directories could not be kept: a restart of {name} loses them", if waited.is_empty() { "" } else { "; " }, burst.lost) } else { String::new() };
+        println!("[{name}] hold: {waited}{lost}");
+    }
 }
 
 /// The ring answers kept for the group, written to their rings - or, the
@@ -3172,7 +3275,7 @@ fn serve_request<S: Store>(service: &mut Service<S>, channel: Handle, from: usiz
             // and let go if nobody else holds them.
             let lingers = !service.shared.is_empty() && shared_released(name, store, nodes, &mut service.shared, id, node);
             if let Some(hold) = service.hold.as_ref() {
-                hold.forget(&alloc::format!("node.{id}"));
+                forget_held(hold, &mut service.owed, &fileserver::held::node_name(id));
             }
             // A ring asked on it goes with it (K251 step 3).
             service.rings.retain(|ring| ring.node != id);
@@ -3382,7 +3485,7 @@ fn serve_request<S: Store>(service: &mut Service<S>, channel: Handle, from: usiz
             Some(opened) => {
                 let id = next_id();
                 if let (Some(hold), Some(bytes)) = (service.hold.as_ref(), nodes.describe(opened)) {
-                    hold.keep(&alloc::format!("node.{id}"), &bytes, &[handles[1]]);
+                    keep_node(hold, &mut service.owed, id, &bytes, handles[1]);
                 }
                 service.opened.push((handles[1], opened, id));
                 bind(handles[1], NODE | id);
@@ -3714,14 +3817,9 @@ fn serve_request<S: Store>(service: &mut Service<S>, channel: Handle, from: usiz
     }
     length = drop_cache_finish(dropping, &mut service.maps, reply, length);
     // A rename or a remove may have moved open nodes (K146): what the hold
-    // says of each is said again.
-    if let (Some(hold), Some(Request { op: protocol::RENAME | protocol::REMOVE, .. })) = (service.hold.as_ref(), Request::decode(&message[..n])) {
-        for &(channel, opened, id) in &service.opened {
-            if let Some(bytes) = nodes.describe(opened) {
-                hold.keep(&alloc::format!("node.{id}"), &bytes, &[channel]);
-            }
-        }
-    }
+    // says of each it moved is said again (hold-rekeep-1) - not of every
+    // open node.
+    rekeep_moved(service.hold.as_ref(), &mut service.owed, nodes, &service.opened);
     // K148's test: a request that kills the service, unanswered - only
     // on a channel that may change files (`serve` checked it).
     if reply[0] == Status::Ok as u8 && matches!(Request::decode(&message[..n]), Some(Request { op: protocol::CRASH, .. })) {
