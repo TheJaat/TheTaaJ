@@ -259,6 +259,48 @@ fn stales(change: &Change, path: &str) -> bool {
     at(&change.path) || change.to.as_deref().is_some_and(at)
 }
 
+/// DROP_CACHE (fs-cache-2) around its serving, the same wherever the
+/// request came from - a channel (serve.rs `serve_request`) or a ring
+/// (`serve_ring_request`; followups-1: only the channel's let the copies
+/// go, though a ring refuses DROP_CACHE today, `rings::takes`). The
+/// store lets its block cache go; once it has allowed it, the copies
+/// kept for MAP go too - a copy nobody else holds goes back to the
+/// machine - and the answer says what the service gave back in all, as
+/// its own count of memory fell.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Dropping {
+    /// The service's count of memory before (`begin`'s `used`).
+    before: u64,
+}
+
+impl Dropping {
+    /// Begun if `message` is a DROP_CACHE: the service's count of memory
+    /// now (`used`). None for any other request (`used` not called). Its
+    /// op read without the flag bits (protocol::HERE), as the request
+    /// is dispatched (serve.rs takes the mark off first, `take_here`):
+    /// a DROP_CACHE marked to be answered in place is still one.
+    pub fn begin(message: &[u8], used: impl FnOnce() -> u64) -> Option<Dropping> {
+        let op = message.first().map(|&op| op & !crate::protocol::HERE);
+        (op == Some(crate::protocol::DROP_CACHE)).then(|| Dropping { before: used() })
+    }
+
+    /// The request served (the answer's first `length` bytes in
+    /// `reply`): if it was allowed (Ok), every copy in `cache` handed to
+    /// `let_go`, and the answer's number made the memory given back in
+    /// all - the count before less the count after (`used`, read once
+    /// the copies are let go). The answer's length: 9 then; `length`
+    /// unchanged for a refusal, the copies kept.
+    pub fn finish<H: Copy>(self, cache: &mut MapCache<H>, let_go: impl FnOnce(Vec<H>), used: impl FnOnce() -> u64, reply: &mut [u8], length: usize) -> usize {
+        if reply.len() < 9 || reply[0] != crate::protocol::Status::Ok as u8 {
+            return length;
+        }
+        let_go(cache.clear());
+        let given = self.before.saturating_sub(used());
+        reply[1..9].copy_from_slice(&given.to_le_bytes());
+        9
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -369,6 +411,71 @@ mod tests {
         assert_eq!(ceilings(10 * M, 8 * M), (0, 0), "a limit under the headroom: no room at all");
         // Nothing overflows.
         assert_eq!(ceilings(u64::MAX - M, u64::MAX), (u64::MAX - MAP_HEADROOM, u64::MAX - MAP_HEADROOM));
+    }
+
+    /// DROP_CACHE (fs-cache-2, followups-1): allowed, every copy let go
+    /// and the bytes given back answered; refused, every copy kept and
+    /// the answer as served; any other request not begun at all.
+    #[test]
+    fn a_drop_cache_lets_every_copy_go_once_allowed() {
+        use crate::protocol::{self, Request, Status, MESSAGE_MAX};
+        let mut message = alloc::boxed::Box::new([0u8; MESSAGE_MAX]);
+        let n = Request::new(protocol::DROP_CACHE, "", 0).encode(&mut *message).unwrap();
+        let mut cache = MapCache::new();
+        for (n, path) in ["a", "b", "d/c"].iter().enumerate() {
+            assert!(cache.insert(key(path, 4096), 1, n as u32 + 1).is_empty());
+        }
+        // Refused (a channel that may not change files): kept.
+        let dropping = Dropping::begin(&message[..n], || 1000).unwrap();
+        let mut reply = [0u8; 16];
+        reply[0] = Status::ReadOnly as u8;
+        let length = dropping.finish(&mut cache, |_| panic!("let go though refused"), || panic!("counted though refused"), &mut reply, 1);
+        assert_eq!((length, cache.len()), (1, 3));
+        // Allowed: the store's own bytes in the answer replaced by the
+        // service's count's fall, read after the copies are let go.
+        let dropping = Dropping::begin(&message[..n], || 10_000).unwrap();
+        reply[0] = Status::Ok as u8;
+        reply[1..9].copy_from_slice(&7u64.to_le_bytes());
+        let order = core::cell::RefCell::new(Vec::new());
+        let length = dropping.finish(
+            &mut cache,
+            |mut handles| {
+                handles.sort_unstable();
+                order.borrow_mut().push(handles);
+            },
+            || {
+                order.borrow_mut().push(Vec::new());
+                4000
+            },
+            &mut reply,
+            9,
+        );
+        assert_eq!(order.into_inner(), [alloc::vec![1, 2, 3], Vec::new()], "every copy let go, and only then counted");
+        assert_eq!((length, cache.len(), cache.bytes()), (9, 0, 0));
+        assert_eq!(u64::from_le_bytes(reply[1..9].try_into().unwrap()), 6000);
+        // A count that rose meanwhile gives 0, not a wrapped number.
+        // (The answer is 9 bytes, whatever length the store's had.)
+        let dropping = Dropping::begin(&message[..n], || 10).unwrap();
+        assert_eq!(dropping.finish(&mut cache, |_| {}, || 20, &mut reply, 1), 9);
+        assert_eq!(u64::from_le_bytes(reply[1..9].try_into().unwrap()), 0);
+        // With the flag bit (protocol::HERE): still a DROP_CACHE, begun,
+        // and its copies let go.
+        let n = Request::new(protocol::DROP_CACHE, "", 0).encode(&mut *message).unwrap();
+        protocol::mark_here(&mut message[..n]);
+        assert_eq!(message[0], protocol::DROP_CACHE | protocol::HERE);
+        assert!(cache.insert(key("e", 4096), 1, 9).is_empty());
+        let dropping = Dropping::begin(&message[..n], || 50).expect("a DROP_CACHE marked HERE is one");
+        let mut gone = Vec::new();
+        assert_eq!(dropping.finish(&mut cache, |handles| gone = handles, || 20, &mut reply, 9), 9);
+        assert_eq!((gone, cache.len()), (alloc::vec![9], 0));
+        assert_eq!(u64::from_le_bytes(reply[1..9].try_into().unwrap()), 30);
+        // Not a DROP_CACHE: nothing begun, nothing counted - nor with the
+        // flag bit.
+        let n = Request::new(protocol::STAT, "", 0).encode(&mut *message).unwrap();
+        protocol::mark_here(&mut message[..n]);
+        assert_eq!(Dropping::begin(&message[..n], || panic!("counted for a STAT marked HERE")), None);
+        assert_eq!(Dropping::begin(&message[..n], || panic!("counted for a STAT")), None);
+        assert_eq!(Dropping::begin(&[], || panic!("counted for nothing")), None);
     }
 
     #[test]

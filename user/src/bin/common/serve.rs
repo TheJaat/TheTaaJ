@@ -403,6 +403,25 @@ fn let_go(handles: Vec<Handle>) {
     }
 }
 
+/// DROP_CACHE (fs-cache-2) begun, wherever it came from - a channel
+/// (`serve_request`) or a ring (`serve_ring_request`): this service's
+/// count of memory before it is served (`fileserver::mapcache::Dropping`).
+/// None for any other request.
+fn drop_cache_begin(message: &[u8]) -> Option<fileserver::mapcache::Dropping> {
+    fileserver::mapcache::Dropping::begin(message, taaj::memory_used)
+}
+
+/// The request served (`length` bytes of `reply`): a DROP_CACHE the
+/// store allowed lets every copy kept for MAP go too - a copy nobody
+/// else holds goes back to the machine - and answers what this service
+/// gave back in all. The answer's length.
+fn drop_cache_finish(dropping: Option<fileserver::mapcache::Dropping>, maps: &mut Maps, reply: &mut [u8], length: usize) -> usize {
+    match dropping {
+        Some(dropping) => dropping.finish(&mut maps.cache, let_go, taaj::memory_used, reply, length),
+        None => length,
+    }
+}
+
 /// SHM_OPEN, SHM_SIZE and SHM_UNLINK (J59) answered: the reply's
 /// length, and the object to give with it. Only on a root channel (an
 /// opened file's own is NotPermitted), and only in a service that keeps
@@ -2724,7 +2743,12 @@ fn serve_ring_request<S: Store>(service: &mut Service<S>, node: NodeId, open_id:
         }
         _ => None,
     };
+    // DROP_CACHE as on a channel (followups-1): the copies kept for MAP
+    // go with the block cache. (A ring refuses it today, `rings::takes`;
+    // this keeps the two paths one should it ever take it.)
+    let dropping = drop_cache_begin(&service.message[..length]);
     let answered = service.nodes.serve(&mut *service.store, node, &service.message[..length], &mut service.reply);
+    let answered = drop_cache_finish(dropping, &mut service.maps, &mut service.reply, answered);
     if let (Some((from, to)), true) = (moving, service.reply[0] == Status::Ok as u8) {
         let closing = match to {
             Some(to) => service.ports.renamed(&from, &to),
@@ -3532,12 +3556,9 @@ fn serve_request<S: Store>(service: &mut Service<S>, channel: Handle, from: usiz
         }
         _ => None,
     };
-    // DROP_CACHE (fs-cache-2): `serve` lets the block cache go; once it
-    // has allowed it, the copies kept for MAP go too - a copy nobody else
-    // holds goes back to the machine - and the answer says what this
-    // service gave back in all, as its own count of memory fell.
-    let dropping = message[0] == protocol::DROP_CACHE;
-    let before = if dropping { taaj::memory_used() } else { 0 };
+    // DROP_CACHE (fs-cache-2): `serve` lets the block cache go, and the
+    // copies kept for MAP go after (`drop_cache_finish`).
+    let dropping = drop_cache_begin(&message[..n]);
     let mut length = nodes.serve(store, node, &message[..n], reply);
     if let (Some((from, to)), true) = (moving, reply[0] == Status::Ok as u8) {
         let closing = match to {
@@ -3549,12 +3570,7 @@ fn serve_request<S: Store>(service: &mut Service<S>, channel: Handle, from: usiz
         }
         hold_ports(&mut service.ports, service.hold.as_ref());
     }
-    if dropping && reply[0] == Status::Ok as u8 {
-        let_go(service.maps.cache.clear());
-        let given = before.saturating_sub(taaj::memory_used());
-        reply[1..9].copy_from_slice(&given.to_le_bytes());
-        length = 9;
-    }
+    length = drop_cache_finish(dropping, &mut service.maps, reply, length);
     // A rename or a remove may have moved open nodes (K146): what the hold
     // says of each is said again.
     if let (Some(hold), Some(Request { op: protocol::RENAME | protocol::REMOVE, .. })) = (service.hold.as_ref(), Request::decode(&message[..n])) {
