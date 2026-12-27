@@ -44,11 +44,29 @@ pub fn hash(bytes: &[u8]) -> u64 {
 
 /// Whether a service that ended with `code` was stopped by someone -
 /// killed, or told to end by SIGTERM - and did not fall over the request
-/// it was serving (crash-count-1). One its watchdog stopped is not for
-/// this: the request in hand may be what hung it.
+/// it was serving (crash-count-1).
 pub fn stopped(code: i64) -> bool {
     use abi::signal::{exit_code, SIGKILL, SIGTERM};
     [abi::STOPPED, exit_code(SIGKILL), exit_code(SIGTERM)].contains(&code)
+}
+
+/// Whether the request in a service's record is to be forgiven when its
+/// process ended with `code`: it was stopped (`stopped`), or init itself
+/// ended it - its watchdog (`by_init`), whatever the code says. Only a
+/// fault, a panic, an abort or an exit in the middle of a request is a
+/// death of that request.
+///
+/// A watchdog's stop counted once (crash-count-1: "the request in hand
+/// may be what hung it"). Under memory pressure it was nearly always the
+/// watchdog's own ping in hand - FILES_PING, the same bytes for every
+/// file service - while the service waited for its pages: tmp, dev, proc
+/// and packages each stopped twice, and then each refused that request
+/// for good (stack-night-2's swap tests, init-watchdog-1). A request
+/// that hangs a service is still bounded: the watchdog stops it, and
+/// init gives up on a service that ends too often (its file's
+/// `restarts`).
+pub fn forgiven(code: i64, by_init: bool) -> bool {
+    by_init || stopped(code)
 }
 
 /// The request in the record, if any, taken out of it: the process that

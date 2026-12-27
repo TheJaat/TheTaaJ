@@ -119,6 +119,7 @@ pub mod alive;
 pub mod crashes;
 pub mod enabled;
 pub mod memory;
+pub mod pressure;
 pub mod quick;
 pub mod settings;
 pub mod stop;

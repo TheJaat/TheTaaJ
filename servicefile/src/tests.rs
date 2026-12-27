@@ -461,6 +461,33 @@ fn a_service_stopped_with_a_request_in_hand_did_not_die_of_it() {
 }
 
 #[test]
+fn a_service_its_watchdog_stopped_did_not_die_of_its_request() {
+    use crate::crashes::{forgive, forgiven, hash, Crashes, REFUSED_AFTER, WORDS};
+    // init-watchdog-1: the watchdog's own ping in hand, stopped by the
+    // watchdog again and again while memory was short - never refused.
+    let ping = [72u8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    assert_eq!(hash(&ping), 0x7ca9_5aa5_577b_9faf, "the request stack-night-2's services named");
+    let mut memory = [0u64; WORDS];
+    let _ = Crashes::open(&mut memory);
+    let signal = abi::signal::exit_code;
+    for code in [abi::STOPPED, signal(abi::signal::SIGKILL), abi::KILLED, -2] {
+        for _ in 0..REFUSED_AFTER + 1 {
+            let (mut record, died) = Crashes::open(&mut memory);
+            assert_eq!(died, None, "{code}");
+            assert_eq!(record.begin(&ping), Ok(()));
+            if forgiven(code, true) {
+                forgive(&mut memory);
+            }
+        }
+    }
+    // What init did not stop: a fault, a panic, an exit, an abort - a
+    // death of the request; a stop by someone else is not.
+    for (code, counted) in [(abi::KILLED, true), (-2, true), (0, true), (1, true), (signal(abi::signal::SIGABRT), true), (abi::STOPPED, false), (signal(abi::signal::SIGTERM), false)] {
+        assert_eq!(!forgiven(code, false), counted, "{code}");
+    }
+}
+
+#[test]
 fn a_manifest_says_what_a_program_is_given() {
     assert_eq!(manifest("# ls\nuses files from files.look\nuses dev\n").unwrap(), vec![("files", "files.look"), ("dev", "dev")]);
     assert_eq!(manifest("").unwrap(), vec![]);
