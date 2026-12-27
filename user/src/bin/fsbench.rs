@@ -435,6 +435,9 @@ fn ringed(ring: &mut taaj::files::FileRing, count: usize, request: &impl Fn(usiz
     Ok(taaj::monotonic_ns() - start)
 }
 
+/// How many names `small_sized` looks up again and again.
+const AGAIN_NAMES: usize = 64;
+
 /// J115: what a C program's small files cost - `open(O_CREAT|O_TRUNC)`,
 /// `write`, `close` - then `stat`, a whole read, `unlink`, each a mean
 /// over `count` files of `size` bytes in one directory. The same steps
@@ -456,6 +459,11 @@ fn small_sized(files: &Files, size: usize, count: usize) -> Result<(), (&'static
     .map_err(|e| ("making a small file", e))?;
     let mut sizes = 0u64;
     let looked = timed(count, |n| files.stat(&name(n * 7919 % count)).map(|(_, size)| sizes += size)).map_err(|e| ("looking a small file up", e))?;
+    // The same few names looked up again and again, none changed between
+    // (a compiler's headers, a shell's PATH): answered from what the
+    // client kept, where its service tells it of changes (j115-rest-1).
+    let few = count.min(AGAIN_NAMES);
+    let again = timed(count, |n| files.stat(&name(n % few)).map(|_| ())).map_err(|e| ("looking a small file up again", e))?;
     let mut total = 0u64;
     let read = timed(count, |n| files.read(&name(n), |piece| total += piece.len() as u64).map(|_| ())).map_err(|e| ("reading a small file", e))?;
     if total != (count * size) as u64 || sizes != total {
@@ -489,6 +497,7 @@ fn small_sized(files: &Files, size: usize, count: usize) -> Result<(), (&'static
         mean(on_open, count)
     );
     println!("fsbench: small {size} B x {count}: a read's parts - {parts}");
+    println!("fsbench: small {size} B x {count}: {few} names looked up again {} us each", mean(again, count));
     Ok(())
 }
 

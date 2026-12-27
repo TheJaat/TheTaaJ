@@ -73,6 +73,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 use fileserver::unlock as lock;
+use fileserver::changes::{Marked, Table};
 use fileserver::{DiskStore, LostStore, RamStore};
 use protocols::files_unlock as wire;
 use taaj::disk::{Disk, DiskError, Region, Window};
@@ -245,6 +246,101 @@ const SERVED: &str = "served";
 /// The name under which it says that the disk refused a write: until
 /// which tick no other is tried, and for how long that was (u64 LE each).
 const REFUSED: &str = "refused";
+
+/// Where fs's table of changes is kept (j115-rest-1): its clients' kept
+/// answers go on being told of changes by the next fs, which serves
+/// their private roots again from the hold.
+const CHANGES: &str = "changes";
+
+/// How many times the table kept in the hold is asked for.
+const TAKE_TRIES: usize = 3;
+
+/// The table of changes this fs marks its store's changes in, and its
+/// memory object (`fileserver::changes`; the files protocol's CHANGES):
+/// with a hold, the one the fs before kept there, or a new one kept
+/// there now - and handed out only if the hold says it has it, because a
+/// client's private root outlives this process only through the hold,
+/// and a table it maps must outlive it too, or nobody would mark changes
+/// in it again. Without a hold a private root goes with this process
+/// (the client sees its channel closed and keeps nothing more), so a
+/// new table is safe. None if no memory could be had.
+///
+/// One for the whole process, made at the first ask: the store served
+/// changes (locked, then unlocked; K109), the table must not - a client
+/// given it while one store was served keeps it after.
+fn changes_table(hold: Option<&taaj::hold::Hold>) -> Option<(Table, Handle)> {
+    static TABLE: Mutex<Option<Option<(Table, Handle)>>> = Mutex::new(None);
+    let mut kept = TABLE.lock();
+    *kept.get_or_insert_with(|| first_changes_table(hold))
+}
+
+fn first_changes_table(hold: Option<&taaj::hold::Hold>) -> Option<(Table, Handle)> {
+    let bytes = fileserver::changes::BYTES as u64;
+    let map = |memory: Handle| -> Option<*mut u64> {
+        if taaj::memory_size(memory).ok()? < bytes {
+            return None;
+        }
+        taaj::memory_map(memory, true).ok().map(|at| at.cast::<u64>())
+    };
+    if let Some(hold) = hold {
+        // A table kept by an fs before: its clients' private roots are
+        // kept too, and served again by this one - so it must be this
+        // table that is marked, or they would answer from what they kept
+        // forever. A new one only once the hold has said, in so many
+        // words, that it keeps none (`take_answered`): an answer that did
+        // not come (init's queue full, a wait cut short) is asked again,
+        // and if none comes, or the table kept cannot be had, this fs
+        // ends, to be started again, rather than serve private roots
+        // whose kept answers nobody marks.
+        let mut none_kept = false;
+        for _ in 0..TAKE_TRIES {
+            match hold.take_answered(CHANGES) {
+                Ok(Some((_, handles))) => {
+                    let mut handles = handles.into_iter();
+                    let memory = handles.next();
+                    for other in handles {
+                        let _ = taaj::close(other);
+                    }
+                    let Some(memory) = memory else { continue };
+                    // SAFETY: mapped writable, BYTES at least, kept as long
+                    // as this process lives; only tables touch it.
+                    if let Some(table) = map(memory).and_then(|at| unsafe { Table::adopt(at) }) {
+                        return Some((table, memory));
+                    }
+                    let _ = taaj::close(memory);
+                }
+                Ok(None) => {
+                    none_kept = true;
+                    break;
+                }
+                Err(_) => {}
+            }
+        }
+        if !none_kept {
+            println!("[fs] the table of changes kept in the hold cannot be taken back: ending, to be started again");
+            taaj::exit(3);
+        }
+    }
+    let memory = taaj::memory_create(bytes).ok()?;
+    // SAFETY: a new object, mapped writable, zeros, BYTES at least, kept
+    // as long as this process lives.
+    let Some(table) = map(memory).and_then(|at| unsafe { Table::fresh(at, true) }) else {
+        let _ = taaj::close(memory);
+        return None;
+    };
+    if let Some(hold) = hold {
+        hold.keep(CHANGES, &[], &[memory]);
+        // Handed out only if the hold says it has it. (If it has, and did
+        // not say so, the next fs takes it back and marks it: no client
+        // holds it.)
+        if !hold.list_answered(CHANGES).is_ok_and(|names| names.iter().any(|name| name == CHANGES)) {
+            println!("[fs] the table of changes could not be kept in the hold: none handed out");
+            return None;
+        }
+    }
+    Some((table, memory))
+}
+
 /// How long a disk that refused a write is left alone, in ticks: 10 s,
 /// twice as long each time it goes on refusing, a minute at most. Less
 /// than 5 ends in 30 s, after which init would give up on this service.
@@ -572,7 +668,7 @@ fn main() -> i64 {
             // Locked: every request refused, the watchdog's ping answered,
             // and files.unlock heard on the same loop. (No suspends held:
             // nothing is written.)
-            let code = serve::serve_extra("fs", &mut LostStore::locked(|| false), requests, look, None, Some(&mut unlocking), test_requests());
+            let code = serve::serve_extra("fs", &mut Marked::new(LostStore::locked(|| false), changes_table(hold.as_ref())), requests, look, None, Some(&mut unlocking), test_requests());
             if code != serve::EXTRA_END {
                 return code;
             }
@@ -618,7 +714,7 @@ fn main() -> i64 {
                 fileserver::ram::FILE_MAX / 1024,
                 fileserver::ram::BYTES_MAX >> 20
             );
-            serve::serve_extra("fs", &mut RamStore::new(), requests, look, None, Some(&mut plain), test_requests())
+            serve::serve_extra("fs", &mut Marked::new(RamStore::new(), changes_table(hold.as_ref())), requests, look, None, Some(&mut plain), test_requests())
         }
         // Not knowing is not the same as there being no disk: to go on
         // with files in memory would hide every file there is, and say
@@ -635,7 +731,7 @@ fn main() -> i64 {
                 found
             };
             // (With power: a suspend is not kept waiting for an answer.)
-            serve::serve_extra("fs", &mut LostStore::new(back), requests, look, Some(hold_suspends), Some(&mut plain), test_requests())
+            serve::serve_extra("fs", &mut Marked::new(LostStore::new(back), changes_table(hold.as_ref())), requests, look, Some(hold_suspends), Some(&mut plain), test_requests())
         }
     }
 }
@@ -647,7 +743,7 @@ fn serve_disk<D: BlockDevice>(
     hold: Option<&taaj::hold::Hold>,
     requests: Handle,
     look: Option<Handle>,
-    extra: &mut dyn serve::Extra<DiskStore<Cache<D>>>,
+    extra: &mut dyn serve::Extra<Marked<DiskStore<Cache<D>>>>,
 ) -> i64 {
     let took = taaj::monotonic_ns() - started;
     if let Some(hold) = hold {
@@ -670,6 +766,8 @@ fn serve_disk<D: BlockDevice>(
         store.rest_while(resting);
         println!("[fs] the disk refused a write: files are only read for {} s, then a write is tried again", (until - taaj::ticks()).div_ceil(100));
     }
+    // Every change marked for clients' kept answers (j115-rest-1).
+    let mut store = Marked::new(store, changes_table(hold));
     let code = serve::serve_extra("fs", &mut store, requests, look, Some(hold_suspends), Some(extra), test_requests());
     if code == serve::CANNOT_WRITE && taaj::disk::driver_stopped() {
         // The driver died under the write (killed, crashed): init starts
@@ -969,16 +1067,16 @@ impl Unlocked {
     }
 }
 
-impl serve::Extra<DiskStore<Cache<Sealed<DiskDevice, TaajCrypto>>>> for Unlocked {
+impl serve::Extra<Marked<DiskStore<Cache<Sealed<DiskDevice, TaajCrypto>>>>> for Unlocked {
     fn channels(&self) -> &[Handle] {
         &self.names.list
     }
 
-    fn between(&mut self, store: &mut DiskStore<Cache<Sealed<DiskDevice, TaajCrypto>>>) {
+    fn between(&mut self, store: &mut Marked<DiskStore<Cache<Sealed<DiskDevice, TaajCrypto>>>>) {
         let Some((hold, kept)) = self.hold.as_mut() else { return };
         // (The cache's device behind its lock, J78: held for these two
         // looks only.)
-        let device = store.device().device();
+        let device = store.inner().device().device();
         let sealed = &*device;
         let now = sealed.generation();
         if now > *kept && keep_key(*hold, sealed) {
@@ -986,7 +1084,12 @@ impl serve::Extra<DiskStore<Cache<Sealed<DiskDevice, TaajCrypto>>>> for Unlocked
         }
     }
 
-    fn served(&mut self, store: &mut DiskStore<Cache<Sealed<DiskDevice, TaajCrypto>>>, index: usize, message: &[u8], handles: &[Handle]) -> bool {
+    fn served(&mut self, store: &mut Marked<DiskStore<Cache<Sealed<DiskDevice, TaajCrypto>>>>, index: usize, message: &[u8], handles: &[Handle]) -> bool {
+        // A user slot added or taken changes no path's answer (the
+        // volume's key is the same, k109); one that failed is marked
+        // below.
+        let marked = store;
+        let store = marked.inner_mut();
         let request = wire::Request::decode(message);
         if common(&request, handles, lock::STATE_UNLOCKED) {
             return false;
@@ -1003,6 +1106,9 @@ impl serve::Extra<DiskStore<Cache<Sealed<DiskDevice, TaajCrypto>>>> for Unlocked
             _ => lock::REFUSED,
         };
         if status != lock::OK && status != lock::REFUSED {
+            // A slot not changed may have failed in its commit, and the
+            // changes held with it lost (j115-rest-1).
+            marked.changed_all();
             println!("[fs] a user slot was not changed: {}", lock::describe(status));
         }
         answer(handles, status, &[]);

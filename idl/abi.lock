@@ -1069,3 +1069,4 @@ window 1 Redraw reply kind:u8
 window 1 Subpixel reply kind:u8 way:u8
 window 1 PopupDone reply kind:u8 why:u8
 window 1 Placed reply kind:u8 x:u32 y:u32
+files 3 Changes 121 name:text16 number:u64 data:bytes &answer

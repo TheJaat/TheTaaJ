@@ -734,6 +734,19 @@ A ring for this channel's requests (K251 step 3, k251-rings-1): asked only in pl
 
 Handles, in order: answer, doorbell.
 
+## Changes (request 121)
+
+What changed where (J115, j115-rest-1, an addition to version 3): asked only in place (HERE), on a client's private root - a twin of the root (Open with TWIN), not through a user's view - `name` "", `number` 0, no handle but the channel. Answered Ok with a memory object of at least 524320 bytes the client may only map to read: the service's table of changes (`fileserver::changes`). Word 0 is "TAAJCHG1"; word 1 the count of changes; word 2 the number of the last change that may have changed anything; then 32768 words, per hash of a path, the number of its last change or a change of a name in it; then 32768 more, the number of its last change that may change what is under it. A client keeps a STAT's answer tagged with word 1 read before it asked, and answers from it again while none of the words its path reaches is past the tag. NotSupported where the service keeps no table, or through a view; BadRequest from a service before it, or asked otherwise.
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | (what it is) | u8 = 121 |
+| 1 | name | text16 |
+| after | number | u64 |
+| after | data | bytes |
+
+Handles, in order: answer.
+
 ## Answer (a reply)
 
 What most requests are answered: a Status (0 Ok ... 25 NameTooLong, 26 WouldBlock, 27 Deadlock, 28 NoMedium, 29 Locked, 30 IsLink, 31 Refused, 32 WrongType), then what the request says.

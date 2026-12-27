@@ -412,6 +412,17 @@ impl Nodes {
         self.get(id).and_then(|node| node.view.clone())
     }
 
+    /// Whether node `id`'s channel may be given the table of changes (the
+    /// files protocol's CHANGES, j115-rest-1, `crate::changes`): the root
+    /// itself, opened as a directory - a client's private root, a twin of
+    /// it - and not through a user's view. The table tells of changes
+    /// anywhere on the volume by paths from the root: a view may not even
+    /// know that a name exists, and a client of a directory below sends
+    /// paths from there.
+    pub fn hands_changes(&self, id: NodeId) -> bool {
+        self.get(id).is_some_and(|node| node.kind == Kind::Directory && node.path.is_empty() && node.view.is_none())
+    }
+
     /// The client node `id`'s channel is (`Node::client`), if it is open.
     pub fn client(&self, id: NodeId) -> Option<u64> {
         self.get(id).map(|node| node.client)
@@ -2641,6 +2652,26 @@ mod tests {
         let made = open_node(&mut nodes, &mut store, ROOT, "d/z.saving", saving).unwrap();
         assert_eq!(read(&mut nodes, &mut store, made, ""), Err(Status::NotPermitted), "made written only");
         assert_eq!(read(&mut nodes, &mut store, ROOT, "d/target"), Ok(b"xew".to_vec()), "not emptied: as the restored node wrote it");
+    }
+
+    #[test]
+    fn the_table_of_changes_goes_only_to_the_whole_root() {
+        let (mut store, mut nodes) = homes();
+        let twin = twin_of(&mut nodes, &mut store, ROOT).unwrap();
+        assert!(nodes.hands_changes(twin), "a private root: a twin of the root");
+        let opened = open_node(&mut nodes, &mut store, ROOT, "", open::DIRECTORY | open::READ).unwrap();
+        assert!(nodes.hands_changes(opened), "the root opened as a directory");
+        let home = open_node(&mut nodes, &mut store, ROOT, "home", open::DIRECTORY | open::READ).unwrap();
+        assert!(!nodes.hands_changes(home), "a directory below: its client's paths are from there");
+        let home_twin = twin_of(&mut nodes, &mut store, home).unwrap();
+        assert!(!nodes.hands_changes(home_twin), "nor a twin of it");
+        let view = view_of(&mut nodes, &mut store, "home/ann", false);
+        assert!(!nodes.hands_changes(view), "a user's view");
+        let view_twin = twin_of(&mut nodes, &mut store, view).unwrap();
+        assert!(!nodes.hands_changes(view_twin), "a twin of a view, though its path is the root's");
+        let file = open_node(&mut nodes, &mut store, ROOT, "etc/hosts", open::READ).unwrap();
+        assert!(!nodes.hands_changes(file), "a file");
+        assert!(!nodes.hands_changes(NodeId::MAX), "no node");
     }
 
     // K108, users-1: a user's view. Two homes, a private file, the system.

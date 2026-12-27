@@ -910,14 +910,30 @@ impl Keeper {
 
     /// What was kept under `name`: its bytes and copies of its handles.
     fn take(&self, name: &str) -> Option<(alloc::vec::Vec<u8>, alloc::vec::Vec<Handle>)> {
-        let channel = self.channel?;
-        let mut request = alloc::vec![abi::keeper::TAKE, u8::try_from(name.len()).ok()?];
+        self.take_answered(name).ok().flatten()
+    }
+
+    /// `take`, with keeper's "nothing kept under it" (Ok(None)) told apart
+    /// from a request keeper did not answer (Err) - for a service's hold,
+    /// whose TAKE is answered NONE only when nothing is kept (j115-rest-1).
+    /// Without a keeper nothing was ever kept: Ok(None).
+    fn take_answered(&self, name: &str) -> Result<Option<(alloc::vec::Vec<u8>, alloc::vec::Vec<Handle>)>, ()> {
+        let Some(channel) = self.channel else { return Ok(None) };
+        let mut request = alloc::vec![abi::keeper::TAKE, u8::try_from(name.len()).map_err(|_| ())?];
         request.extend_from_slice(name.as_bytes());
-        taaj::send(channel, &request, &[]).ok()?;
+        taaj::send(channel, &request, &[]).map_err(|_| ())?;
         let mut reply = [0u8; 1 + abi::keeper::DATA_MAX];
         let mut handles = [0u64; abi::MESSAGE_HANDLES_MAX as usize];
-        let (n, count) = taaj::receive(channel, &mut reply, &mut handles).ok()?;
-        (n >= 1 && reply[0] == abi::keeper::OK).then(|| (reply[1..n].to_vec(), handles[..count].to_vec()))
+        let (n, count) = taaj::receive(channel, &mut reply, &mut handles).map_err(|_| ())?;
+        match abi::keeper::taken(reply.get(..n).and_then(|reply| reply.first()).copied()) {
+            Some(true) => Ok(Some((reply[1..n].to_vec(), handles[..count].to_vec()))),
+            known => {
+                for &handle in &handles[..count] {
+                    let _ = taaj::close(handle);
+                }
+                known.map(|_| None).ok_or(())
+            }
+        }
     }
 
     /// Keeps copies of `handles`, and `data`, under `name`.
@@ -937,19 +953,23 @@ impl Keeper {
 
     /// The names kept that begin with `prefix`.
     fn list(&self, prefix: &str) -> alloc::vec::Vec<alloc::string::String> {
-        let Some(channel) = self.channel else { return alloc::vec::Vec::new() };
-        let Ok(length) = u8::try_from(prefix.len()) else { return alloc::vec::Vec::new() };
+        self.list_answered(prefix).unwrap_or_default()
+    }
+
+    /// `list`, with a request keeper did not answer an Err (as
+    /// `take_answered`). Without a keeper nothing was kept: none.
+    fn list_answered(&self, prefix: &str) -> Result<alloc::vec::Vec<alloc::string::String>, ()> {
+        let Some(channel) = self.channel else { return Ok(alloc::vec::Vec::new()) };
+        let length = u8::try_from(prefix.len()).map_err(|_| ())?;
         let mut request = alloc::vec![abi::keeper::LIST, length];
         request.extend_from_slice(prefix.as_bytes());
-        if taaj::send(channel, &request, &[]).is_err() {
-            return alloc::vec::Vec::new();
-        }
+        taaj::send(channel, &request, &[]).map_err(|_| ())?;
         let mut reply = alloc::vec![0u8; abi::MESSAGE_MAX as usize];
         match taaj::receive(channel, &mut reply, &mut []) {
             Ok((n, _)) if n >= 1 && reply[0] == abi::keeper::OK => {
-                core::str::from_utf8(&reply[1..n]).unwrap_or("").lines().map(alloc::string::String::from).collect()
+                Ok(core::str::from_utf8(&reply[1..n]).unwrap_or("").lines().map(alloc::string::String::from).collect())
             }
-            _ => alloc::vec::Vec::new(),
+            _ => Err(()),
         }
     }
 
@@ -5743,24 +5763,38 @@ fn serve_hold(keeper: &Keeper, service: &str, hold: Handle) -> bool {
         }
         Some(abi::keeper::TAKE) => {
             close(&handles[..count]);
-            match keeper.take(&kept) {
-                Some((data, handles)) => {
+            match keeper.take_answered(&kept) {
+                Ok(Some((data, handles))) => {
                     let mut reply = alloc::vec![abi::keeper::OK];
                     reply.extend_from_slice(&data);
                     if taaj::send(hold, &reply, &handles).is_err() {
                         close(&handles);
                     }
                 }
-                None => {
+                Ok(None) => {
                     let _ = taaj::send(hold, &[abi::keeper::NONE], &[]);
+                }
+                // keeper did not answer: FAILED - not NONE, which the
+                // service would take for "nothing kept" (j115-rest-1), and
+                // not silence, which a service pairing each answer with
+                // its oldest request (the registry) would mis-pair.
+                Err(()) => {
+                    let _ = taaj::send(hold, &[abi::keeper::FAILED], &[]);
                 }
             }
         }
         Some(abi::keeper::LIST) => {
             close(&handles[..count]);
             let prefix = alloc::format!("held.{service}.");
+            // keeper did not answer: FAILED, as for a TAKE - not OK, so
+            // the service does not take it for "no names"
+            // (`Hold::list_answered`, j115-rest-1).
+            let Ok(names) = keeper.list_answered(&kept) else {
+                let _ = taaj::send(hold, &[abi::keeper::FAILED], &[]);
+                return true;
+            };
             let mut reply = alloc::vec![abi::keeper::OK];
-            for full in keeper.list(&kept) {
+            for full in names {
                 if let Some(short) = full.strip_prefix(&prefix) {
                     reply.extend_from_slice(short.as_bytes());
                     reply.push(b'\n');

@@ -1,0 +1,40 @@
+# stack-night-4: round 4 of the combined test branch
+
+2026-12-27, MaK-WSL, in ~/projects/TheTaaJ-wt-vk. Round 4 on top of
+stack-night-3 (TheTaaJ d040cd63d, TheKernel d9f17fd3, TheBootloader
+c53ed6e; see stack-night-3.md for round 3's merges, its full test64 -
+15 of 333 failed - and the fixes since: B3, E3, W, R). Merges and checks
+only, no boots (the test lock was in use by another agent). Not pushed,
+nothing mailed.
+
+How each merge was made, as in rounds 1-3: the branch's kernel (and
+bootloader) commit merged with `--no-ff` into the submodule's local
+`stack-night-4` branch first, then `git merge --no-ff --no-commit
+origin/BRANCH` in TheTaaJ, the submodules added at those merges.
+Generated files (docs/protocols, protocols/include, protocols/src) are
+never resolved by hand: `make idl` writes them from the resolved idl/.
+rerere is not on, so every resolution is written here.
+
+After each merge kernel64 (which builds user64 first) was built with
+no warnings before the next.
+
+The four branches are TheJat-WSL's, done after round 3's freeze, each
+reviewed clean. Where a branch predates round 3's fixes on the stack
+(79163f7ec: idle64's `rings_pending` and nic.rs's SAFETY; e112591e3:
+block_service's `drain` and `wait_for_news`; TheKernel 40f9c3ca: the gdb
+stub's console drain; d9f17fd3: swap-test's waits; build-rustc.sh's PIC
+libunwind; bff5e53d: the test-side fixes) the stack's fix is kept.
+
+## Merges
+
+### 1. j115-rest-1 (8fb09b8e4; TheKernel 3c7fc2f8) -> TheKernel 33facd59
+
+- Kernel: clean merge (abi::keeper::FAILED 2, beside OK 0 and NONE 1;
+  `keeper::taken`).
+- idl/abi.lock: both, in append order (the stack's chooser, window, wlan
+  4, keyring 15 and window popup lines, then j115-rest-1's `files 3
+  Changes 121`). files' 121 is unique (the stack's last is Ring 120).
+  `make idl` changed nothing; idl-check passed.
+- The rest (fileserver's changes table, fs, init, hold, files) merged by
+  itself.
+
