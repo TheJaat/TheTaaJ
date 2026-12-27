@@ -656,15 +656,57 @@ pub fn load_file(name: &[u8], global: bool, count: u8, out: &mut [u8]) -> Option
     Some(length)
 }
 
+/// What an imaged answers, NOT_NOW, to a request of a version it does
+/// not know - every imaged before version 5 to every request libc now
+/// sends.
+pub const UNKNOWN_VERSION: &str = "a version or flags this imaged does not know";
+/// What each request was sent as before version 5 (loader-safe-1's
+/// second review): Prepare 1, Load 3, LoadFile 4 - the same bytes but
+/// the version, and no WORKING answers.
+pub const PREPARE_OLD_VERSION: u16 = 1;
+pub const LOAD_OLD_VERSION: u16 = 3;
+pub const LOAD_FILE_OLD_VERSION: u16 = 4;
+
+/// The version to ask `request` again with, once, after an answer of
+/// `status` and `reason`: an imaged from before version 5 (a new
+/// program, an old system) refuses version 5 as not known - then the
+/// request's old version. None for any other answer, for a request
+/// already of an old version, or one that is none of the three.
+pub fn older_version(request: &[u8], status: u32, reason: &str) -> Option<u16> {
+    if status != NOT_NOW || reason != UNKNOWN_VERSION {
+        return None;
+    }
+    if u16::from_le_bytes(request.get(1..3)?.try_into().ok()?) < WORKING_VERSION {
+        return None;
+    }
+    match *request.first()? {
+        OP_PREPARE => Some(PREPARE_OLD_VERSION),
+        OP_LOAD => Some(LOAD_OLD_VERSION),
+        OP_LOAD_FILE => Some(LOAD_FILE_OLD_VERSION),
+        _ => None,
+    }
+}
+
+/// `request` (Prepare, Load or LoadFile) made one of `version`.
+pub fn set_version(request: &mut [u8], version: u16) {
+    if let Some(at) = request.get_mut(1..3) {
+        at.copy_from_slice(&version.to_le_bytes());
+    }
+}
+
 /// WORKING (version 5, loader-safe-1): not an answer - imaged is still
 /// at this request and has got on with it since it last said so (a
 /// program's file copied from a slow disk, a big link). The asker waits
 /// its patience again from this; the answer still comes on the same
 /// channel. Sent only for a request of WORKING_VERSION or later, at most
 /// every `WORKING_EVERY_NS`, never while it waits on a disk that stopped
-/// answering (that copy is refused within 3 s). An asker queued behind
-/// another's slow request hears nothing until imaged takes its own: one
-/// asker at a time, as always.
+/// answering (that copy is refused within 3 s), nor once a copy has gone
+/// on 10 s and reads under 1 MiB between two (it is refused then), and
+/// no copy goes on past a minute (loader-safe-1's second review). An
+/// asker queued behind another's slow request hears nothing until imaged
+/// takes its own, so its start fails after its 10 s - one asker at a
+/// time, as always; the minute is the most a slow disk holds the others
+/// up.
 pub const WORKING: u32 = 4;
 /// The first version whose requests take WORKING answers.
 pub const WORKING_VERSION: u16 = 5;
@@ -672,20 +714,48 @@ pub const WORKING_VERSION: u16 = 5;
 /// inside the asker's patience (PATIENCE_TICKS, 10 s).
 pub const WORKING_EVERY_NS: u64 = 2_000_000_000;
 /// The most WORKING answers an asker waits past for one request: a
-/// bound for an imaged gone wrong, not for any real start - 10 minutes
-/// of them, one every 2 s.
+/// bound for an imaged gone wrong, not for any real start.
 pub const WORKING_MOST: u32 = 300;
+/// The longest an asker waits for one request, WORKING or not, from
+/// when it was sent: 10 minutes, in 10 ms ticks. Each WORKING gives the
+/// asker its patience again, so WORKING_MOST alone would be 300 times
+/// 10 s - 50 minutes - from an imaged that says WORKING just before each
+/// patience runs out (loader-safe-1's second review).
+pub const WAIT_MOST_TICKS: u64 = 60_000;
 
-/// Whether a message on the answer's channel (`message`, with `handles`
-/// handles) is a WORKING to wait past - true while `taken`, counted
-/// here, is under WORKING_MOST. A WORKING with a handle is not one: that
-/// is an answer gone wrong, and is the asker's to close.
-pub fn working(message: &[u8], handles: usize, taken: &mut u32) -> bool {
-    if handles != 0 || *taken >= WORKING_MOST || !matches!(prepared(message), Some((WORKING, _))) {
-        return false;
+/// An asker's wait for one answer (posix_spawn, dlopen, the shell's and
+/// init's starts): its patience from the last word imaged said, the
+/// WORKINGs counted, all within WAIT_MOST_TICKS of the ask.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Waiting {
+    since: u64,
+    taken: u32,
+}
+
+impl Waiting {
+    /// Asked at tick `now`.
+    pub fn new(now: u64) -> Waiting {
+        Waiting { since: now, taken: 0 }
     }
-    *taken += 1;
-    true
+
+    /// The tick to wait until, at tick `now`: `patience` on, but never
+    /// past WAIT_MOST_TICKS from the ask.
+    pub fn until(&self, now: u64, patience: u64) -> u64 {
+        now.saturating_add(patience).min(self.since.saturating_add(WAIT_MOST_TICKS))
+    }
+
+    /// Whether a message on the answer's channel (`message`, with
+    /// `handles` handles), had at tick `now`, is a WORKING to wait past:
+    /// under WORKING_MOST of them, and inside WAIT_MOST_TICKS. A WORKING
+    /// with a handle is not one: that is an answer gone wrong, and is the
+    /// asker's to close.
+    pub fn working(&mut self, message: &[u8], handles: usize, now: u64) -> bool {
+        if handles != 0 || self.taken >= WORKING_MOST || now >= self.since.saturating_add(WAIT_MOST_TICKS) || !matches!(prepared(message), Some((WORKING, _))) {
+            return false;
+        }
+        self.taken += 1;
+        true
+    }
 }
 
 /// An answer read: its status and reason. None if it is not one.
@@ -752,20 +822,22 @@ pub fn decide<'a, A: Ask>(asker: &mut A, file: &[u8], path: &str, reason: &'a mu
     let Some(length) = prepare(path, &mut request) else {
         return Start::File;
     };
-    // Asked once more if imaged went down with the request (K216 step 7:
-    // init starts it again, and requests sent meanwhile wait on its
-    // channel for the next one) - only once: a program whose request
-    // itself ends imaged would end each new one too. The first answer's
-    // reason is copied into `reason` - the second ask needs it free.
+    // An imaged from before version 5 does not know it: asked once more
+    // as Prepare 1 (loader-safe-1's second review).
     let mut first_reason = [0u8; REASON_MAX];
-    let answer = match asker.ask(&request[..length], &mut first_reason) {
-        Answer::Gone => asker.ask(&request[..length], reason),
+    let answer = match ask_again_if_gone(asker, &request[..length], &mut first_reason) {
+        Answer::Given { status, reason: text, image: None } if older_version(&request[..length], status, text).is_some() => {
+            let version = older_version(&request[..length], status, text).unwrap_or(PREPARE_OLD_VERSION);
+            set_version(&mut request[..length], version);
+            ask_again_if_gone(asker, &request[..length], reason)
+        }
         Answer::Given { status, reason: text, image } => {
             let length = text.len();
             reason[..length].copy_from_slice(text.as_bytes());
             Answer::Given { status, reason: core::str::from_utf8(&reason[..length]).unwrap_or(""), image }
         }
         Answer::None => Answer::None,
+        Answer::Gone => Answer::Gone,
     };
     match answer {
         Answer::Given { status: IMAGE, image: Some(image), .. } => Start::Image(image),
@@ -785,6 +857,24 @@ pub fn decide<'a, A: Ask>(asker: &mut A, file: &[u8], path: &str, reason: &'a mu
             Start::File
         }
         Answer::None | Answer::Gone => Start::File,
+    }
+}
+
+/// One ask, and once more if imaged went down with the request (K216
+/// step 7: init starts it again, and requests sent meanwhile wait on its
+/// channel for the next one) - only once: a program whose request itself
+/// ends imaged would end each new one too. The answer's reason is in
+/// `reason`.
+fn ask_again_if_gone<'a, A: Ask>(asker: &mut A, request: &[u8], reason: &'a mut [u8; REASON_MAX]) -> Answer<'a, A::Handle> {
+    let mut first_reason = [0u8; REASON_MAX];
+    match asker.ask(request, &mut first_reason) {
+        Answer::Gone => asker.ask(request, reason),
+        Answer::Given { status, reason: text, image } => {
+            let length = text.len();
+            reason[..length].copy_from_slice(text.as_bytes());
+            Answer::Given { status, reason: core::str::from_utf8(&reason[..length]).unwrap_or(""), image }
+        }
+        Answer::None => Answer::None,
     }
 }
 
@@ -896,22 +986,54 @@ mod tests {
     #[test]
     fn working_is_waited_past_a_bounded_number_of_times() {
         let working_message = WORKING.to_le_bytes();
-        let mut taken = 0;
-        assert!(working(&working_message, 0, &mut taken));
-        assert_eq!(taken, 1);
-        assert!(!working(&working_message, 1, &mut taken), "with a handle: not a WORKING");
-        assert!(!working(&IMAGE.to_le_bytes(), 1, &mut taken), "the answer");
-        assert!(!working(&REFUSED.to_le_bytes(), 0, &mut taken));
-        assert!(!working(&NOT_NOW.to_le_bytes(), 0, &mut taken));
-        assert!(!working(&[4, 0], 0, &mut taken), "not an answer");
-        assert_eq!(taken, 1, "only a WORKING is counted");
-        let mut taken = WORKING_MOST - 1;
-        assert!(working(&working_message, 0, &mut taken));
-        assert!(!working(&working_message, 0, &mut taken), "past WORKING_MOST: the asker stops waiting");
+        let mut waiting = Waiting::new(100);
+        assert!(waiting.working(&working_message, 0, 100));
+        assert_eq!(waiting.taken, 1);
+        assert!(!waiting.working(&working_message, 1, 100), "with a handle: not a WORKING");
+        assert!(!waiting.working(&IMAGE.to_le_bytes(), 1, 100), "the answer");
+        assert!(!waiting.working(&REFUSED.to_le_bytes(), 0, 100));
+        assert!(!waiting.working(&NOT_NOW.to_le_bytes(), 0, 100));
+        assert!(!waiting.working(&[4, 0], 0, 100), "not an answer");
+        assert_eq!(waiting.taken, 1, "only a WORKING is counted");
+        let mut waiting = Waiting { since: 100, taken: WORKING_MOST - 1 };
+        assert!(waiting.working(&working_message, 0, 100));
+        assert!(!waiting.working(&working_message, 0, 100), "past WORKING_MOST: the asker stops waiting");
         // Every request libc sends takes WORKING answers; imaged says it
         // often enough that an asker never runs out of patience between.
         assert!(VERSION >= WORKING_VERSION && LOAD_VERSION >= WORKING_VERSION && LOAD_FILE_VERSION >= WORKING_VERSION);
         assert!(WORKING_EVERY_NS * 2 <= PATIENCE_TICKS * 10_000_000);
+    }
+
+    /// loader-safe-1's second review: the whole wait is bounded by the
+    /// clock, not only by the count - each WORKING gives the patience
+    /// again, and 300 of them just before it ran out would be 50 minutes.
+    #[test]
+    fn a_wait_ends_ten_minutes_after_the_ask_whatever_imaged_says() {
+        let working_message = WORKING.to_le_bytes();
+        let mut waiting = Waiting::new(1000);
+        assert_eq!(waiting.until(1000, PATIENCE_TICKS), 1000 + PATIENCE_TICKS);
+        // Just before each patience runs out: told WORKING, waits again -
+        // until the ten minutes, then not, however few WORKINGs came.
+        let mut now = 1000;
+        let mut told = 0;
+        loop {
+            let until = waiting.until(now, PATIENCE_TICKS);
+            assert!(until <= 1000 + WAIT_MOST_TICKS, "never waited past the ten minutes");
+            // The next WORKING a tick before the patience runs out - or
+            // none, the wait's end reached.
+            if until <= now + 1 || !waiting.working(&working_message, 0, until - 1) {
+                now = until;
+                break;
+            }
+            told += 1;
+            now = until - 1;
+        }
+        assert_eq!(now, 1000 + WAIT_MOST_TICKS, "the wait ended at the ten minutes");
+        assert!(told < WORKING_MOST, "the clock ended it, not the count");
+        assert_eq!(waiting.until(1000 + WAIT_MOST_TICKS - 5, PATIENCE_TICKS), 1000 + WAIT_MOST_TICKS, "the last patience cut to the ten minutes");
+        assert!(!waiting.working(&working_message, 0, 1000 + WAIT_MOST_TICKS), "at ten minutes: no more");
+        assert_eq!(waiting.until(u64::MAX - 1, PATIENCE_TICKS), 1000 + WAIT_MOST_TICKS, "no overflow");
+        assert_eq!(WAIT_MOST_TICKS, 10 * 60 * 100, "ten minutes of 10 ms ticks");
     }
 
     /// An ELF header and program headers of the given types and sizes.
@@ -938,6 +1060,9 @@ mod tests {
         answer: Option<(u32, &'static str, Option<u32>)>,
         /// How many asks, first, end with imaged gone (K216 step 7).
         gone: usize,
+        /// An imaged from before version 5: NOT_NOW, UNKNOWN_VERSION, to
+        /// any request of version 5 or later.
+        old: bool,
         asked: Vec<Vec<u8>>,
         closed: Vec<u32>,
     }
@@ -948,6 +1073,10 @@ mod tests {
             self.asked.push(request.to_vec());
             if self.asked.len() <= self.gone {
                 return Answer::Gone;
+            }
+            if self.old && u16::from_le_bytes([request[1], request[2]]) >= WORKING_VERSION {
+                reason[..UNKNOWN_VERSION.len()].copy_from_slice(UNKNOWN_VERSION.as_bytes());
+                return Answer::Given { status: NOT_NOW, reason: core::str::from_utf8(&reason[..UNKNOWN_VERSION.len()]).unwrap(), image: None };
             }
             match self.answer {
                 Some((status, text, image)) => {
@@ -965,6 +1094,50 @@ mod tests {
     /// A program linked with libc.so (its PT_DYNAMIC names a library).
     fn needing_a_library() -> Vec<u8> {
         with_dynamic(&[(1, 1), (0, 0)])
+    }
+
+    /// loader-safe-1's second review: a new program on a system whose
+    /// imaged is from before version 5 - refused NOT_NOW as a version
+    /// not known - asks once more as Prepare 1, the same bytes else.
+    #[test]
+    fn an_old_imaged_is_asked_again_with_the_old_version() {
+        let mut imaged = Pretend { answer: Some((IMAGE, "", Some(7))), old: true, ..Default::default() };
+        let mut reason = [0; REASON_MAX];
+        assert_eq!(decide(&mut imaged, &needing_a_library(), "/dchello", &mut reason), Start::Image(7));
+        assert_eq!(imaged.asked.len(), 2);
+        assert_eq!(imaged.asked[0][1..3], WORKING_VERSION.to_le_bytes());
+        assert_eq!(imaged.asked[1][1..3], PREPARE_OLD_VERSION.to_le_bytes());
+        assert_eq!(imaged.asked[0][3..], imaged.asked[1][3..], "only the version changed");
+        // Gone, then old: init's new imaged is old too - asked as 1 then.
+        let mut imaged = Pretend { answer: Some((REFUSED, "no", None)), old: true, gone: 1, ..Default::default() };
+        assert_eq!(decide(&mut imaged, &needing_a_library(), "/dchello", &mut reason), Start::Refused("no"));
+        assert_eq!(imaged.asked.len(), 3);
+        // A new imaged's NOT_NOW for anything else: not asked again.
+        let mut imaged = Pretend { answer: Some((NOT_NOW, "memory runs low", None)), ..Default::default() };
+        assert_eq!(decide(&mut imaged, &needing_a_library(), "/dchello", &mut reason), Start::File);
+        assert_eq!(imaged.asked.len(), 1);
+    }
+
+    /// The decision itself: only NOT_NOW with UNKNOWN_VERSION, only for a
+    /// request of version 5 or later, each to its own old version.
+    #[test]
+    fn the_old_version_is_each_requests_own() {
+        let mut prepare_request = [0u8; 16];
+        let n = prepare("x", &mut prepare_request).unwrap();
+        let mut load_request = [0u8; 16];
+        let l = load(b"libm.so", false, 1, &mut load_request).unwrap();
+        let mut file_request = [0u8; 16];
+        let f = load_file(b"libm.so", false, 1, &mut file_request).unwrap();
+        assert_eq!(older_version(&prepare_request[..n], NOT_NOW, UNKNOWN_VERSION), Some(1));
+        assert_eq!(older_version(&load_request[..l], NOT_NOW, UNKNOWN_VERSION), Some(3));
+        assert_eq!(older_version(&file_request[..f], NOT_NOW, UNKNOWN_VERSION), Some(4));
+        assert_eq!(older_version(&prepare_request[..n], REFUSED, UNKNOWN_VERSION), None);
+        assert_eq!(older_version(&prepare_request[..n], NOT_NOW, "busy"), None);
+        set_version(&mut prepare_request[..n], 1);
+        assert_eq!(older_version(&prepare_request[..n], NOT_NOW, UNKNOWN_VERSION), None, "already old: not again");
+        assert_eq!(&prepare_request[1..3], &[1, 0]);
+        assert_eq!(older_version(&[9, 5, 0], NOT_NOW, UNKNOWN_VERSION), None, "not a request of the three");
+        assert_eq!(older_version(&[1], NOT_NOW, UNKNOWN_VERSION), None, "too short");
     }
 
     #[test]

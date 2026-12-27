@@ -1777,17 +1777,18 @@ fn prepared(file: &str, memory: Handle, size: u64) -> Result<Handle, c_int> {
             close(&[service]);
             let mut message = [0u8; 4 + REASON_MAX];
             let mut handles = [0 as Handle; 1];
-            // Its patience from the last word: WORKING (loader-safe-1)
-            // says imaged has got on with this request - a big file from
-            // a slow disk - and the answer is still to come.
-            let mut working = 0;
+            // Its patience from the last word, within ten minutes of the ask:
+            // WORKING (loader-safe-1) says imaged has got on with this
+            // request - a big file from a slow disk - and the answer is still
+            // to come.
+            let mut waiting = crate::imaged::Waiting::new(taaj::ticks());
             let got = loop {
-                let got = match taaj::object_wait_until(&[ours], taaj::ticks() + PATIENCE_TICKS) {
+                let got = match taaj::object_wait_until(&[ours], waiting.until(taaj::ticks(), PATIENCE_TICKS)) {
                     Ok(Some(_)) => taaj::receive(ours, &mut message, &mut handles),
                     _ => Err(taaj::Error::TimedOut),
                 };
                 match got {
-                    Ok((n, count)) if crate::imaged::working(&message[..n], count, &mut working) => continue,
+                    Ok((n, count)) if waiting.working(&message[..n], count, taaj::ticks()) => continue,
                     got => break got,
                 }
             };

@@ -625,8 +625,9 @@ impl State {
         // the bytes linked were checked against it, read_library).
         let signed: Option<Vec<(String, Hash)>> = found.iter().map(|library| library.signed.map(|hash| (library.name.clone(), hash))).collect();
         // The key it is kept by, hashed now if it is to be kept: the copy
-        // goes next. Only a link that may have to be done again whole
-        // (paged, below) keeps it.
+        // goes next. Only a paged link keeps it, through the composing:
+        // if that cannot be done, the program is linked again whole from
+        // it (below); let go of as soon as the composing is done.
         let program = match program {
             Some(hash) => Some(hash),
             None if signed.is_some() && !program_paged && keep => Some(key()),
@@ -644,6 +645,9 @@ impl State {
             // where the files' pages were to be - linked again whole.
             None if paged_link => {
                 let find = |name: &str| found.iter().find(|have| have.name == name).map(|have| have.bytes());
+                if progress.say(taaj::monotonic_ns(), true).is_err() {
+                    return Err(String::from("its asker has gone"));
+                }
                 let image = link::link(path, bytes, find, plan::float_abi_refusal)?;
                 let made = match self.composed(&image, &found, None) {
                     Some(made) => made,
@@ -656,6 +660,7 @@ impl State {
                 (image, made)
             }
         };
+        drop(copy);
         let line = alloc::format!(
             "[imaged] linked /{path} with {} ahead of time: {} bytes, {} relocations for the kernel, in {} us{shared}{}",
             image.libraries.iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>().join(", "),
@@ -779,7 +784,7 @@ fn prepare(request: &Prepare, file: Handle, to: Handle, counts: &mut [u64; 3], s
     // Prepare is the same in versions 1, 2, 3, 4 and 5 - 5's asker takes
     // WORKING answers (loader-safe-1).
     if !(1..=VERSION).contains(&request.version) || request.flags != 0 {
-        answer(to, plan::NOT_NOW, "a version or flags this imaged does not know", None);
+        answer(to, plan::NOT_NOW, plan::UNKNOWN_VERSION, None);
         return;
     }
     // Copied into imaged's own memory, never mapped (loader-safe-1): a
@@ -932,8 +937,11 @@ fn program_copy(file: Handle, progress: &mut Progress, short: bool) -> Result<Ea
 
 /// Whether memory for the image of a program of `length` bytes can be
 /// had now: for a big one (past SHORT_MOST), a memory object that size
-/// made - its pages had at once, or OutOfMemory - and let go of. The
-/// link then finds them free; a small one is not asked.
+/// made - its pages had at once, or OutOfMemory - and let go of; a small
+/// one is not asked. A guess, not a reservation: the pages go back at
+/// once, and another program may take them before the link does - the
+/// link can still meet a machine out of memory. It catches the common
+/// case (a machine that has nowhere near the room), not a race.
 fn room_for_image(length: usize) -> bool {
     if length as u64 <= SHORT_MOST {
         return true;
@@ -975,6 +983,12 @@ enum Copy {
     Lost,
     /// Not sealed (Prepare's file only).
     Unsealed,
+    /// Its copy went on past COPY_MOST_NS (loader-safe-1's second
+    /// review): one asker at a time, and the others wait.
+    TooLong,
+    /// Its copy crawled: under COPY_PACE_BYTES between two WORKINGs,
+    /// after COPY_PACE_AFTER_NS.
+    TooSlow,
     /// The asker has gone (its end of the answer's channel closed, seen
     /// when WORKING was sent): nobody to answer.
     AskerGone,
@@ -989,6 +1003,8 @@ impl Copy {
             Copy::PagedByAProgram => "the program's file is paged by a program, not a file service",
             Copy::Unsealed => "the program's file is not sealed: it could change while imaged reads it",
             Copy::TimedOut => "the program's file did not come from its disk in time: the disk stopped answering",
+            Copy::TooLong => "the program's file took more than a minute to read from its disk: imaged serves one start at a time, and others wait",
+            Copy::TooSlow => "the program's file came from its disk at under 0.5 MiB a second: too slow to read while other starts wait",
             Copy::Lost => "a page of the program's file could not be read from its disk (a bad block, or a damaged disk)",
             Copy::TooBig => "the program's file is empty, or bigger than a program may be",
             Copy::NoMemory | Copy::Short | Copy::AskerGone | Copy::Unreadable => "the program's file could not be read",
@@ -1003,12 +1019,34 @@ impl Copy {
 struct Progress {
     to: Handle,
     takes: bool,
+    /// When the request was taken.
+    started: u64,
+    /// When WORKING was last due (said, if the asker takes it).
     said: u64,
+    /// Bytes copied since then.
+    since_said: u64,
 }
 
 impl Progress {
     fn new(to: Handle, version: u16, started: u64) -> Progress {
-        Progress { to, takes: version >= plan::WORKING_VERSION, said: started }
+        Progress { to, takes: version >= plan::WORKING_VERSION, started, said: started, since_said: 0 }
+    }
+
+    /// Before the next piece of a copy, at `now`: ended (TooLong,
+    /// TooSlow) if it has gone on too long or crawls (`plan::copy_over`,
+    /// loader-safe-1's second review); else WORKING if due.
+    fn copying(&mut self, now: u64) -> Result<(), Copy> {
+        let due = plan::working_due(self.said, now, false);
+        match plan::copy_over(self.started, now, self.since_said, due) {
+            Some(plan::Slow::TooLong) => Err(Copy::TooLong),
+            Some(plan::Slow::TooSlow) => Err(Copy::TooSlow),
+            None => self.say(now, false),
+        }
+    }
+
+    /// `n` more bytes copied.
+    fn copied(&mut self, n: usize) {
+        self.since_said = self.since_said.saturating_add(n as u64);
     }
 
     /// WORKING now, if it is due at `now` (`before_long`: a link is
@@ -1017,10 +1055,15 @@ impl Progress {
     /// nobody; a full channel is not an error (the asker has WORKINGs
     /// enough to read).
     fn say(&mut self, now: u64, before_long: bool) -> Result<(), Copy> {
-        if !self.takes || !plan::working_due(self.said, now, before_long) {
+        if !plan::working_due(self.said, now, before_long) {
             return Ok(());
         }
+        // Due: the pace counted afresh from here, said or not.
         self.said = now;
+        self.since_said = 0;
+        if !self.takes {
+            return Ok(());
+        }
         let mut out = [0u8; 8];
         let Some(length) = (Prepared { status: plan::WORKING, reason: "" }).encode(&mut out) else { return Ok(()) };
         match taaj::send(self.to, &out[..length], &[]) {
@@ -1119,7 +1162,7 @@ fn read_into(object: Handle, offset: u64, out: &mut [u8], progress: &mut Progres
     while at < out.len() {
         let n = (out.len() - at).min(abi::MEMORY_COPY_MAX as usize);
         let now = taaj::monotonic_ns();
-        progress.say(now, false)?;
+        progress.copying(now)?;
         taaj::memory_read_until(object, offset + at as u64, &mut out[at..at + n], plan::copy_deadline(now)).map_err(|error| match error {
             taaj::Error::WrongType => Copy::PagedByAProgram,
             taaj::Error::TimedOut => Copy::TimedOut,
@@ -1127,6 +1170,7 @@ fn read_into(object: Handle, offset: u64, out: &mut [u8], progress: &mut Progres
             taaj::Error::OutOfMemory => Copy::NoMemory,
             _ => Copy::Unreadable,
         })?;
+        progress.copied(n);
         at += n;
     }
     Ok(())
@@ -1218,6 +1262,7 @@ fn read_image(handle: Handle, size: u64, budget: &mut u64, progress: &mut Progre
     copy_of(handle, size, size, progress).map_err(|why| match why {
         Copy::NoMemory => "no memory to read an image now",
         Copy::TimedOut => "an image whose pages did not come from their disk in time",
+        Copy::TooLong | Copy::TooSlow => "an image too slow to read from its disk (more than a minute, or under 0.5 MiB a second)",
         Copy::Lost => "an image a page of which could not be read from its disk (a bad block, or a damaged disk)",
         Copy::AskerGone => "its asker has gone",
         _ => "an image that could not be read",
@@ -1309,6 +1354,7 @@ fn unsigned_bytes(library: Handle, progress: &mut Progress) -> Result<Vec<u8>, &
         Copy::TooBig => "an unsigned library empty, or bigger than imaged takes (128 MiB)",
         Copy::PagedByAProgram => "a library file paged by a program, not a file service",
         Copy::TimedOut => "a library file that did not come from its disk in time: the disk stopped answering",
+        Copy::TooLong | Copy::TooSlow => "a library file too slow to read from its disk (more than a minute, or under 0.5 MiB a second)",
         Copy::Lost => "a library file a page of which could not be read from its disk (a bad block, or a damaged disk)",
         Copy::NoMemory | Copy::Short => "no memory to read the library file now",
         Copy::AskerGone => "its asker has gone",
@@ -1321,7 +1367,7 @@ fn unsigned_bytes(library: Handle, progress: &mut Progress) -> Result<Vec<u8>, &
 fn load(request: &Load, to: Handle, images: Handle, state: &mut State) {
     // Version 5 (loader-safe-1) is 3's, its asker taking WORKING.
     if !matches!(request.version, 2 | 3 | plan::WORKING_VERSION) || request.flags & !1 != 0 {
-        answer(to, plan::NOT_NOW, "a version or flags this imaged does not know", None);
+        answer(to, plan::NOT_NOW, plan::UNKNOWN_VERSION, None);
         return;
     }
     load_late(request.name, request.version, request.count, to, images, None, state);
@@ -1333,7 +1379,7 @@ fn load(request: &Load, to: Handle, images: Handle, state: &mut State) {
 fn load_file(request: &LoadFile, to: Handle, images: Handle, library: Handle, state: &mut State) {
     // Version 5 (loader-safe-1) is 4's, its asker taking WORKING.
     if !matches!(request.version, 4 | plan::WORKING_VERSION) || request.flags & !1 != 0 {
-        answer(to, plan::NOT_NOW, "a version or flags this imaged does not know", None);
+        answer(to, plan::NOT_NOW, plan::UNKNOWN_VERSION, None);
         return;
     }
     load_late(request.name, request.version, request.count, to, images, Some(library), state);

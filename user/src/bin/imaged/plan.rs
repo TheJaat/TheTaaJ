@@ -27,7 +27,7 @@ use alloc::vec::Vec;
 #[path = "../../../../libc/src/imaged.rs"]
 mod decide;
 
-pub use decide::{unsigned_refusal, IMAGE, NOT_DYNAMIC, NOT_NOW, REFUSED, UNSIGNED_MAX, WORKING, WORKING_VERSION};
+pub use decide::{unsigned_refusal, IMAGE, NOT_DYNAMIC, NOT_NOW, REFUSED, UNKNOWN_VERSION, UNSIGNED_MAX, WORKING, WORKING_VERSION};
 
 const PT_NULL: u32 = 0;
 const PT_DYNAMIC: u32 = 2;
@@ -179,6 +179,47 @@ pub fn copy_deadline(now: u64) -> u64 {
     now.saturating_add(COPY_STALL_NS)
 }
 
+/// The longest a request's copying may go on (loader-safe-1's second
+/// review): imaged serves one asker at a time, and a disk that crawls
+/// but never stalls held every other start behind it - each failing
+/// after its own 10 s - for as long as the copy took (rustc from a
+/// 0.2 MB/s disk: 10 minutes). 60 s still reads a 32 MiB program from a
+/// 2 MB/s disk (16 s) and rustc's 135 MB from one of about 3 MB/s. A
+/// piece asked just before the cap may still take COPY_STALL_NS.
+pub const COPY_MOST_NS: u64 = 60_000_000_000;
+/// How long a copy goes on before it must keep up COPY_PACE_BYTES in
+/// each WORKING_EVERY_NS for its asker to be told WORKING again.
+pub const COPY_PACE_AFTER_NS: u64 = 10_000_000_000;
+/// The least a copy must read between two WORKINGs, after
+/// COPY_PACE_AFTER_NS, to be told on: 1 MiB in 2 s, 0.5 MiB/s.
+pub const COPY_PACE_BYTES: u64 = 1 << 20;
+
+/// Why a copy at `now` of a request taken at `started` is to end, with
+/// `since_said` bytes read since the last WORKING (or since it was
+/// taken) and a WORKING due (`due`) - or None while it goes on: past
+/// COPY_MOST_NS; or, after COPY_PACE_AFTER_NS, a WORKING due with less
+/// than COPY_PACE_BYTES read since the last - its asker is not told on,
+/// and would stop waiting anyway.
+pub fn copy_over(started: u64, now: u64, since_said: u64, due: bool) -> Option<Slow> {
+    let gone = now.saturating_sub(started);
+    if gone >= COPY_MOST_NS {
+        Some(Slow::TooLong)
+    } else if due && gone >= COPY_PACE_AFTER_NS && since_said < COPY_PACE_BYTES {
+        Some(Slow::TooSlow)
+    } else {
+        None
+    }
+}
+
+/// How a copy that went on too long ended (`copy_over`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Slow {
+    /// COPY_MOST_NS gone.
+    TooLong,
+    /// Under COPY_PACE_BYTES between two WORKINGs.
+    TooSlow,
+}
+
 /// Whether WORKING is to be said at `now`, last said (or the request
 /// taken) at `said`: every WORKING_EVERY_NS - and before a long piece of
 /// work that says nothing until it is done (`before_long`: a link) once
@@ -307,6 +348,27 @@ mod tests {
         assert_eq!(copy_deadline(100 + 60 * COPY_STALL_NS), 100 + 61 * COPY_STALL_NS, "a minute on: still a stall's wait");
         assert_eq!(copy_deadline(u64::MAX - 1), u64::MAX, "no overflow");
         assert!(copy_deadline(0) > 0);
+    }
+
+    /// loader-safe-1's second review: a copy ends at COPY_MOST_NS
+    /// whatever its pace, and after COPY_PACE_AFTER_NS at a WORKING due
+    /// with under COPY_PACE_BYTES read since the last one.
+    #[test]
+    fn copies_end_at_a_minute_or_when_they_crawl() {
+        let s = 1_000_000_000u64;
+        let start = 5 * s;
+        assert_eq!(copy_over(start, start, 0, true), None, "at once: nothing read yet is fine");
+        assert_eq!(copy_over(start, start + 9 * s, 0, true), None, "the first 10 s: no pace asked");
+        assert_eq!(copy_over(start, start + COPY_PACE_AFTER_NS, COPY_PACE_BYTES - 1, true), Some(Slow::TooSlow));
+        assert_eq!(copy_over(start, start + COPY_PACE_AFTER_NS, COPY_PACE_BYTES, true), None, "1 MiB in the interval: on");
+        assert_eq!(copy_over(start, start + 30 * s, 0, false), None, "the pace looked at only when a WORKING is due");
+        assert_eq!(copy_over(start, start + COPY_MOST_NS - 1, u64::MAX, true), None);
+        assert_eq!(copy_over(start, start + COPY_MOST_NS, u64::MAX, false), Some(Slow::TooLong), "a minute: over, however fast");
+        assert_eq!(copy_over(start, 0, 0, true), None, "a clock before the start: not over");
+        // 32 MiB from a 2 MB/s disk (loader-safe-test's slow step) and
+        // rustc's 135 MB from a 3 MB/s one keep the pace and the cap.
+        assert!(32 << 20 <= 2_000_000 * (COPY_MOST_NS / s) && 2_000_000 * 2 >= COPY_PACE_BYTES);
+        assert!(135_000_000 <= 3_000_000 * (COPY_MOST_NS / s) - 3_000_000 * 10);
     }
 
     /// loader-safe-1: WORKING every WORKING_EVERY_NS, or before a link

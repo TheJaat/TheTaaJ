@@ -56,6 +56,11 @@
 #   time /bigslow                    cold, 32 MiB: copied with no stall,
 #                                    imaged saying WORKING to the shell
 #                                    past its 10 s; it starts
+#   (the disk reads 256 KB/s)
+#   time /bigcrawl                   cold, 16 MiB: under 1 MiB between two
+#                                    WORKINGs after 10 s - refused as too
+#                                    slow, the queue not held (60 s at most
+#                                    in any case); /dynchello starts after
 #   ls /mnt; /mnt/usb/bad            the stick's bad program: the shell's
 #                                    read fails, said
 #   (the stick reads 512 bytes a second)
@@ -108,7 +113,7 @@ segment_at = 1 << 20
 marker_at = 3 << 20
 assert len(program) < segment_at
 PT_LOAD, PT_TLS, PT_GNU_STACK = 1, 7, 0x6474E551
-for name, size in (("bigok", 6 << 20), ("bigbad", 6 << 20), ("bigload", 6 << 20), ("bigslow", 32 << 20), ("bad", 6 << 20), ("slow", 6 << 20)):
+for name, size in (("bigok", 6 << 20), ("bigbad", 6 << 20), ("bigload", 6 << 20), ("bigslow", 32 << 20), ("bigcrawl", 16 << 20), ("bad", 6 << 20), ("slow", 6 << 20)):
     data = bytearray(program + os.urandom(size - len(program)))
     phoff, = struct.unpack_from("<Q", data, 32)
     entry, count = struct.unpack_from("<HH", data, 54)
@@ -156,6 +161,7 @@ put "$DISK" bigok "$WORK/bigok"
 put "$DISK" bigbad "$WORK/bigbad"
 put "$DISK" bigload "$WORK/bigload"
 put "$DISK" bigslow "$WORK/bigslow"
+put "$DISK" bigcrawl "$WORK/bigcrawl"
 break_block "$DISK" bigbad
 
 STICK=$WORK/stick.img
@@ -175,6 +181,7 @@ steps="$steps next:held !block_set_io_throttle,disk0,0,512,0,0,0,0 next~~:then,i
 steps="$steps $(keys 'echo == load-clean ==') ret ~ $(keys 'with programs imagedask --paged /bigload 0 load') ret next~~:then,imaged ~"
 steps="$steps $(keys 'echo == bigok ==') ret ~ $(keys '/bigok whole') ret ~~"
 steps="$steps $(keys 'echo == slow ==') ret ~ !block_set_io_throttle,disk0,0,2097152,0,0,0,0 $(keys 'time /bigslow slow') ret next~~:took ~ !block_set_io_throttle,disk0,0,0,0,0,0,0 ~"
+steps="$steps $(keys 'echo == crawl ==') ret ~ !block_set_io_throttle,disk0,0,262144,0,0,0,0 $(keys 'time /bigcrawl crawl') ret next~~:took !block_set_io_throttle,disk0,0,0,0,0,0,0 ~ $(keys '/dynchello after crawl') ret ~~"
 steps="$steps $(keys 'echo == stick-bad ==') ret ~ $(keys 'ls /mnt') ret see:TaajFS,at ~ $(keys '/mnt/usb/bad') ret ~~"
 steps="$steps $(keys 'echo == stick-stalled ==') ret ~ !block_set_io_throttle,stick,0,512,0,0,0,0 $(keys 'time /mnt/usb/slow') ret ~~ ~~"
 steps="$steps !block_set_io_throttle,stick,0,0,0,0,0,0 $(keys 'echo == again ==') ret ~ $(keys '/dynchello again') ret ~~"
@@ -243,6 +250,16 @@ SLOW=$(part slow | sed -n 's/^took \([0-9]*\)\.[0-9]* s.*/\1/p' | head -1)
 [ "$SLOW" -ge 10 ] || fail "/bigslow took $SLOW s: the disk was not slow enough to need WORKING"
 part slow | grep -aq 'imaged refused /bigslow\|\[imaged\] refused //*bigslow' && fail "imaged refused /bigslow"
 
+# 2c. A cold 16 MiB program on a disk that reads 256 KB/s - crawling:
+# after 10 s, under 1 MiB between two WORKINGs, so imaged refuses it as
+# too slow rather than hold every other start behind it; one starts
+# after.
+has crawl 'under 0\.5 MiB a second: too slow to read while other starts wait' "imaged did not refuse /bigcrawl as too slow"
+CRAWL=$(part crawl | sed -n 's/^took \([0-9]*\)\.[0-9]* s.*/\1/p' | head -1)
+[ -n "$CRAWL" ] || fail "time did not say how long /bigcrawl took"
+[ "$CRAWL" -ge 9 ] && [ "$CRAWL" -le 20 ] || fail "/bigcrawl was refused in $CRAWL s, not after its first 10 s"
+part crawl | grep -aq '^Hello from C' || fail "dynchello did not start after /bigcrawl was refused"
+
 # 3. The stick: its bad program refused by the read; its slow one fails
 # in bounded time; the system's programs start after.
 grep -aEq "\[mnt\] ready: usb\.disk's TaajFS at sectors 0 to [0-9]+, at /mnt/usb" "$WORK/log" || fail "mnt did not mount the stick's TaajFS at /mnt/usb"
@@ -255,8 +272,8 @@ TOOK=$(part stick-stalled | sed -n 's/^took \([0-9]*\)\.[0-9]* s.*/\1/p' | head 
 has again '^Hello from C' "dynchello did not start after the stick stalled"
 
 grep -aE '"(dynchello|bigok|imagedask|sh)" killed' "$WORK/log" && fail "a program was killed"
-rm -f "$STICK" "$WORK/bigok" "$WORK/bigbad" "$WORK/bigload" "$WORK/bigslow" "$WORK/bad" "$WORK/slow"
+rm -f "$STICK" "$WORK/bigok" "$WORK/bigbad" "$WORK/bigload" "$WORK/bigslow" "$WORK/bigcrawl" "$WORK/bad" "$WORK/slow"
 part stalled | grep -a 'imagedask\|\[imaged\]' | sed 's/^/loader-safe-test: /'
 part stick-stalled | grep -av '^\[net\]\|^\[term\]' | sed 's/^/loader-safe-test (stick): /'
-echo "loader-safe-test: a program with a bad block in a segment refused and imaged alive; a big file NOT_NOW while memory ran low; the system disk stalled: imaged refused a Prepare in $MS ms and a Load in time, and answered at once after; a Load's clean image read; a cold 32 MiB program from a 2 MB/s disk started in $SLOW s; a stick's bad program refused, its stalled one failed in $TOOK s, and programs started after"
+echo "loader-safe-test: a program with a bad block in a segment refused and imaged alive; a big file NOT_NOW while memory ran low; the system disk stalled: imaged refused a Prepare in $MS ms and a Load in time, and answered at once after; a Load's clean image read; a cold 32 MiB program from a 2 MB/s disk started in $SLOW s; a 16 MiB one from a 256 KB/s disk refused as too slow in $CRAWL s; a stick's bad program refused, its stalled one failed in $TOOK s, and programs started after"
 exit 0
