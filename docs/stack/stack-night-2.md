@@ -898,17 +898,233 @@ All 29 yes. Stack tips at the freeze: TheTaaJ 2282e54df (before this note), TheK
 - keyring64-test: passed (448 s; keycheck 154 checks, and 2 from the
   disk's ring) - tpm-forget-2's fix of j102's ring size holds.
 
-## The full test64: not run
+## The full test64 (2026-12-27, 02:41:55Z - 07:04:32Z)
 
-C: has 11 GB free (`df /mnt/c`), under the 30 GB this machine's rule
-asks before any long run (a full test64 writes many disks; WSL's vhdx
-grows on C:). / has 650 GB and /tmp is at 49%, but they are not the
-limit. The full test64 waits for room on C: (the user's call: freeing
-C: from Windows' side, or this machine's other trees' build disks).
-The command when it can run:
-`flock /tmp/taaj-test64.lock nice -n 19 make -k test64`.
-Watch then: tpmupdate64 (efi's 4 s watchdog under load), audio64's 4th
-sound (576480 bytes for 576000), the cmake trio, aarch64-swap/heapswap
-tick counts, hibernate64 (fs-cache-2 and hibernate-sim-1 change it),
-stickinstall64 and the coverage floors (devices at 100% with
-platform-dev-1's code).
+It waited for room on C: (11 GB free on 2026-12-26). The vhdx was then
+given room (348 GB allocated, 264 GB used in `df /`), and the run was
+started: `flock /tmp/taaj-test64.lock nice -n 19 make -k test64`, on
+9171fd579 (TheKernel 08de3a2d, TheBootloader 37781ff), KVM, TEST_JOBS=12.
+`df /` stayed at 267 GB, /tmp at 49-53%. No QEMU ran outside the lock
+(checked during the run: every boot was test64's own, from this tree).
+Load ~10-11 while twelve boots ran.
+
+- **4 h 22 min 37 s. 329 parts: 284 passed, 45 failed** (make's exit 2;
+  the logs kept in build/test64-failed-logs, the times in
+  build/test64-times).
+- Ended by hand, 05:47Z: the three hung cmake boots (below) held boot
+  slots, and the leftover serial typer of one of them (its QEMU ended)
+  held three more; the 20-CPU intremap boot held twelve and waited for
+  three, so every other boot waited on boot-slots' gate (load 0.3).
+  Ending those QEMUs and the typer let the run go on. Their dumps and
+  registers were taken first.
+- About a minute during the run, power.rs and devices/power.rs were
+  edited in the tree and put back (`git checkout`): a part that built
+  user programs in that minute could have taken the edit. None of the
+  failures below depends on it.
+
+### The 45 failed parts (seconds; the cause's letter below)
+
+| part | s | cause |
+|---|---|---|
+| aarch64-cmake-cxx-test | 2355 | P |
+| aarch64-cmake-test | 1664 | P |
+| aarch64-ground-test | 101 | J |
+| aarch64-hang-test | 418 | F |
+| aarch64-heapswap-test | 656 | Q |
+| aarch64-imaged-test | 331 | G |
+| aarch64-netdebug-test | 1219 | Q |
+| aarch64-pages-test | 45 | K |
+| aarch64-portrace-test | 448 | Q |
+| aarch64-swap-test | 1077 | I |
+| aarch64-swaplimit-test | 1894 | I |
+| aarch64-tcc-test | 833 | G |
+| aarch64-test | 1488 | Q |
+| ab64-test | 134 | Q |
+| basics64-test | 126 | B |
+| cmake-cxx64-test | 1732 | P |
+| cmake64-test | 1833 | P |
+| coverage | 2331 | O |
+| debug64-test | 179 | D |
+| fsbench64-test | 331 | G |
+| ground64-test | 115 | J |
+| handles64-test | 80 | B |
+| handtest64-test | 160 | H |
+| hibernate-user64-test | 1050 | C |
+| hibernate64-test | 259 | C |
+| hibernate64-uefi-test | 264 | C |
+| jobs64-test | 80 | B |
+| memmanager64-test | 605 | I |
+| mesa64-test | 761 | Q |
+| mntusb64-test | 65 | H |
+| netdebug64-test | 490 | E |
+| pages64-test | 47 | K |
+| power64-test | 93 | A |
+| profile64-test | 53 | B |
+| prt64-test | 96 | A |
+| rustc64-test | 62 | N |
+| satainstall64-test | 175 | Q |
+| screenoff64-test | 207 | Q (I) |
+| std64-test | 4 | M |
+| swap64-test | 1064 | I |
+| thermal64-test | 850 | A?/small-power-1 |
+| top64-test | 33 | B |
+| unsafe-check | 80 | L |
+| usb64-test | 75 | H |
+| watch64-test | 232 | Q |
+
+### The failures, by cause
+
+**A. power's configuration windows: a merge combination (fixed here).**
+k76-devmgr-2 (in through platform-dev-1) moved init's `config.windows`
+grant to handle `4 + Usb.most()`; power still read a fixed 6.
+power64 (pc-button: "no configuration window from init"), prt64.
+thermal64's boot 8 (power had no window, then switched off without its
+escalate line) may be the same, or small-power-1's "two writers ran
+together" (mail 556). Fix: `devices::power::CONFIG_WINDOWS_HANDLE`, the
+one number both sides use; `PROFILE_HANDLE` after it.
+
+**B. More than 32 processes: taaj::process_list's cap (fixed here).**
+platform-dev-1's gpio and i2chid run on every PC boot: 34 processes.
+process_list read 32 entries, so the last processes started were in no
+list: top64 (forever never shown), profile64 (pid 83 named "?" with 52%
+of the time), handles64 (proc.c: "this process is listed in /proc",
+"/proc/self is /proc/PID"), basics64 (handles_now() reads
+/proc/self/status: not there), jobs64 ("/proc did not list the running
+job"). Fix: `taaj::PROCESS_LIST_MAX` (256), the list on the heap; top,
+profile, trace, shell and proc ask for that many; top shows its first 32
+rows after sorting.
+
+**C. hibernate: an image that can never resume is put aside.**
+k220-k245-1's review (bug 5, 42d13e65c, via platform-dev-1): boot 2's
+CPU mismatch puts the passphrase image aside as /var/hibernate.failed,
+so boot 3 has no image (hibernate64, hibernate64-uefi). TheJat-WSL's
+followups-1 (mail 569) changes the test to that behaviour (a boot 2b
+makes the image again); it is for round 3, and this stack does not
+change hibernate.rs. hibernate-user64's sixth boot: bob's refused image
+(~99 MiB) is kept as .failed and ann's ~100 MiB image failed at page
+6688 of a 256 MiB disk - the test disk is 384 MiB now (fixed here).
+
+**D. debug64: the detached debuggee got the Ctrl+C.** forever (86),
+started by `debug forever for 500` and detached, "ended by signal 2
+(SIGINT)" when the test's Ctrl+C stopped debug: since k45-tty-1 the
+terminal's SIGINT goes to the foreground process group, and debug
+starts its debuggee in its own. Owner k45-tty-1: debug starts the
+debuggee in a group of its own (as a job control shell does).
+
+**E. netdebug64: gdb's name for `devices::offer`.** k221-rest-2 gave
+offer a closure, so `kernel64::devices::offer` is also a DWARF scope and
+gdb's `break *'...'` read it as a type. Test side (fixed here):
+netdebug-test.sh breaks at the address of the mangled symbol, from nm.
+
+**F. aarch64-hang: watchdog::beat inlined.** The test reads `beat` in
+the hung CPU's record; it is inlined into timer::on_interrupt now.
+Fixed here: `#[inline(never)]`, as hang_here has.
+
+**G. "[hold] node.N could not be kept: init's queue is full".** Every
+REMOVE or RENAME a file service serves keeps every open node with init
+again (K146); a burst of them (fsbench's 1000 removes through a ring,
+k251-rings-1; the C library built on TheTaaJ by tcc) floods init's
+queue: 16100 such lines in fsbench64 (its last line lost: "1138199
+bytes of program output are missing here"), 122 in aarch64-tcc (the
+second clib's "library:" line never came before the time ran out), 253
+in aarch64-imaged (dclib's line likewise). Owner k251-rings-1 / K146:
+keep again only the nodes the rename or remove moved. small-term-1
+(round 3) adds `hold.keep_checked`, asked again later.
+
+**H. USB names: the registry's 63 services.** usb64's hotstick ("the
+registry was not told usb.disk.look went": "withdrawn, and was not
+registered"), handtest64 (the ext4 stick on usb.disk.4 not mounted),
+mntusb64 (the power-off log lost before usbstorage's "stopping" line).
+TheJat-WSL's usb-hotplug-fix-1 (mail 572, round 3) found both: the
+registry held 63 names and stack-night-2 registers more at boot; and
+vconsole stopped before logd at power-off (k286-2), losing the log.
+
+**I. init's watchdog under memory pressure, and K148's record.** In
+aarch64-swap, aarch64-swaplimit, swap64 and memmanager64, init stopped
+tmp, dev, proc or packages "has not answered for 2 s" one look after
+"slow to answer ... while memory is short - given up to 60 s more"
+(K287's grace holds only while `memory_short()` is true at that look).
+Each restarted service then said "the last one died serving a request
+(7ca95aa5577b9faf)" - the same request in every one: the one they were
+killed while serving. After the second, "a request it died serving 2
+times: refused" (K148): swapcheck then got "no swap memory". Both rules
+are on main (K287, K148), shown here by load. Owner K287/K148: a stop
+by init is not a crash, and the grace should not end on one look.
+swap64 also took an NMI on CPU 0 in the heap's magazine lock, from
+Paged::mappings (a Vec built under the object's lock) <- reclaim::run;
+screenoff64's dump had CPUs 1-3 spinning in reclaim::paged_made on
+PAGED. Allocating under reclaim's locks: owner j79-shared-1 (the
+memory_object and reclaim changes of round 2), not proven.
+
+**J. ground64, aarch64-ground: waitid(P_PGID, 0).** k45-tty-1 made
+process groups real: a group with no child left is ECHILD, as POSIX
+says; ground.c expected EINVAL. Fixed here (test side).
+
+**K. pages64, aarch64-pages: "not in the file before msync".** The
+errno 22 printed is stale (from the negative-offset check): the read
+returned 'X', the mapping's byte. j79-shared-1's file service writes a
+shared mapping's pages back before serving a request on that file
+(shared_before), as Linux shows a MAP_SHARED write to read() at once.
+On j79-shared-1's own tip it passed. Owner j79-shared-1: which is
+meant; if Linux's, the check changes.
+
+**L. unsafe-check.** "unsafe block missing a safety comment":
+kernel64/src/netcons.rs (the RTL8168 Bus impl, k225-rest-1's: one
+comment over the impl) and user/src/nic.rs:312 (k203-threads-2's
+SendRing: the comment above the `let`, the block in a closure). Fixed
+here: a SAFETY comment on each block.
+
+**M. std64: the disk full.** "put: no free blocks" for rusthello: the
+32 MiB disk holds 142 signed programs and k261-macros-1's three
+packages. 64 MiB now (fixed here).
+
+**N. rustc64 (and rustc64-test, not remade).** The rustc tree's inputs
+changed, so x.py's build was made again (steps a and b, 05:53-07:00);
+step d failed: "lld: error: cannot open library_note.o" linking the
+proc-macro zerovec-derive for x86_64-unknown-taaj. k261-macros-2 part 2
+(e2133f8f1, in with k261-cargo-2) makes a taaj proc-macro a dylib with
+library_note.o after it (ports/rustc/rustc-taaj.patch); build-rustc.sh's
+step d links with taaj-lib/x86_64 only (libc.a, libc++.a, libunwind.a).
+Owner k261-macros-2: library_note.o (and libc.so, libunwind.so) where
+step d links.
+
+**O. coverage.** keyring 99.4% (floor 100), devices 99.8% (100), ring
+96.3% (100): round 2's code in those crates without tests that reach it
+(keyring: tpm-forget-2, ecdsa-keyd-1; devices: platform-dev-1, under
+coverage-floors-2's 100%; ring: keyd-lock-1's grow_to/cut). Owners
+those branches; the floor is not lowered here.
+
+**P. The cmake trio: stack-night-1's open hang.** cmake64,
+cmake-cxx64, aarch64-cmake-cxx, and aarch64-cmake (after ctest's
+"Start 1: runs"): each silent from ~05:18 right after
+"[process] N "/bin/ninja" exited with code 0". The x86 dumps
+(Ctrl+Alt+SysRq through each QEMU monitor, 05:28): cmake's one thread
+"blocked (waiting)", every service blocked or sleeping, both CPUs idle;
+the AArch64 ones: both CPUs in halt_masked. **The dump says a thread is
+blocked, not on what**: the next step is a kernel dump that names each
+blocked thread's wait (its handles and what it waits for), so the next
+hang says whether cmake waits on the child's process handle (an end not
+told) or on a pipe or poll (EOF or SIGCHLD lost). Not round 2's.
+
+**Q. Not found, or load.**
+- ab64: init's 4 s watchdog stopped efi during `kernels try`'s 17.6 MB
+  copy at load ~11 (tpmupdate64's watch item).
+- satainstall64: ahci panicked "a discard with others in flight"
+  (ahci/src/lib.rs:1452) and was restarted; init did not offer
+  install.disk to it again. Neither file changed in round 2. It passed
+  alone on the frozen stack.
+- screenoff64: the display's settings lookups failed at its start; the
+  dump above (I).
+- mesa64: osmesa's second context took 334 s, the 13 MB program's pages
+  read 11 times over (37977 of 3282), e1000 and net watchdog-stopped.
+- aarch64-portrace: every CPU idle, a lost wake-up in the port/binder
+  path (tick-window-2's port-key give_back is the candidate).
+- aarch64-test (smp20): "CPU 19 did not switch itself off within 200
+  ticks: it idles offline (K256)" - 20 emulated CPUs under twelve boots.
+- aarch64-heapswap: `heapswap pressure 160` did not end in time.
+- watch64 (aarch64): 249 channels after the first closed watch, 248
+  after the second: let go late, not kept.
+- aarch64-netdebug (virtio): the kernel kept the virtio-net card and
+  said where the log goes, and the host got 0 bytes (the e1000 boot
+  sent). Candidate k221-rest-2's PCI/IOMMU changes (2bd80375); offer's
+  bus-master-off pass skips kept cards (checked).
