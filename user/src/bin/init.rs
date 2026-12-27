@@ -853,31 +853,53 @@ fn prioritize(name: &str, priority: servicefile::Priority, process: Handle) {
 /// keeper (a test may start init alone) it only makes.
 struct Keeper {
     channel: Option<Handle>,
-    /// keeper's queue stayed full through a wait (`send_kept`): later
-    /// sends do not wait again until one goes through, and the loss was
-    /// said once (hold-rekeep-1).
+    /// Ticks this pass of init's loop has waited for room in keeper's
+    /// queue (`send_kept`, `new_pass`): one budget for all of a pass's
+    /// sends, not one wait each (hold-rekeep-1's review). Counted as
+    /// spent, not as a deadline: the pass's own wait for its services
+    /// must not use it up.
+    room_spent: core::cell::Cell<u64>,
+    /// A send was refused for want of room and said; said again only
+    /// after one has gone through.
     stalled: core::cell::Cell<bool>,
 }
 
-/// How long a KEEP or FORGET waits for room in keeper's queue: keeper
-/// only files what it is sent, so a full queue is a burst, emptied in a
-/// tick or two (a service's hold's 32 at once, forwarded here).
+/// How long, in all, a pass of init's loop lets its KEEPs and FORGETs
+/// wait for room in keeper's queue: keeper only files what it is sent, so
+/// a full queue is a burst, emptied in a tick or two (a service's hold's
+/// 32 at once, forwarded here). Past it, they fail at once for the rest
+/// of the pass: a pass serves up to 32 of each hold's requests, and a
+/// wait each could hold init for seconds.
 const KEEPER_ROOM_WAIT: u64 = 10;
 
 impl Keeper {
-    /// A KEEP or FORGET sent to keeper, waiting for room once if its
-    /// queue is full - a burst of a service's keeps forwarded here used
-    /// to be dropped without a word (hold-rekeep-1). Refused still (keeper
-    /// stuck): said once, not waited for again until a send goes through.
+    /// A new pass of init's loop: its sends to keeper may wait for room,
+    /// KEEPER_ROOM_WAIT ticks in all.
+    fn new_pass(&self) {
+        self.room_spent.set(0);
+    }
+
+    /// A KEEP or FORGET sent to keeper, waiting for room if its queue is
+    /// full, within the pass's budget (`new_pass`) - a burst of a
+    /// service's keeps forwarded here used to be dropped without a word
+    /// (hold-rekeep-1). Refused still: said once, until a send goes
+    /// through again.
     fn send_kept(&self, channel: Handle, request: &[u8], handles: &[Handle]) -> Result<(), Error> {
         let mut sent = taaj::send(channel, request, handles);
-        if sent == Err(Error::QueueFull) && !self.stalled.get() {
-            if taaj::wait_writable(channel, Some(taaj::ticks() + KEEPER_ROOM_WAIT)).unwrap_or(false) {
-                sent = taaj::send(channel, request, handles);
+        if sent == Err(Error::QueueFull) {
+            let left = KEEPER_ROOM_WAIT.saturating_sub(self.room_spent.get());
+            if left > 0 {
+                let start = taaj::ticks();
+                let room = taaj::wait_writable(channel, Some(start + left)).unwrap_or(false);
+                // The time it took: a wait that finds room at once costs
+                // nothing, and is the burst going through.
+                self.room_spent.set(self.room_spent.get() + (taaj::ticks() - start));
+                if room {
+                    sent = taaj::send(channel, request, handles);
+                }
             }
-            if sent.is_err() {
-                self.stalled.set(true);
-                println!("[init] keeper's queue stayed full: what was kept or let go just now is not, and will not be waited for until keeper takes requests again");
+            if sent.is_err() && !self.stalled.replace(true) {
+                println!("[init] keeper's queue stayed full: what was kept or let go just now is not");
             }
         }
         if sent.is_ok() {
@@ -1872,7 +1894,8 @@ fn main() -> i64 {
     const KEEPER_AT: u64 = 6;
     #[cfg(not(target_arch = "x86_64"))]
     const KEEPER_AT: u64 = 5;
-    let keeper = Keeper { channel: taaj::startup_handle(KEEPER_AT), stalled: core::cell::Cell::new(false) };
+    // Its start is one pass: its sends share one budget (`new_pass`).
+    let keeper = Keeper { channel: taaj::startup_handle(KEEPER_AT), room_spent: core::cell::Cell::new(0), stalled: core::cell::Cell::new(false) };
     // An init ran before this one: its services are adopted, not started.
     let recovering = keeper.take(abi::keeper::STARTED).is_some();
     if recovering {
@@ -4121,6 +4144,8 @@ fn main() -> i64 {
     let mut due = u64::MAX;
     let mut alive_at = 0;
     loop {
+        // This pass's sends to keeper share one wait for room (hold-rekeep-1).
+        keeper.new_pass();
         // keeper's watchdog, for init itself.
         if taaj::ticks() >= alive_at {
             keeper.alive(ALIVE_LIMIT);

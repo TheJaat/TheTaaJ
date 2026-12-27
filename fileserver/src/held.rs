@@ -67,9 +67,18 @@ pub struct Burst {
     pub ticks: u64,
 }
 
+/// The most keeps and forgets owed at once (hold-rekeep-1's review): past
+/// it, a new one is counted lost - said in the burst's line - rather than
+/// the list growing without limit while init takes nothing.
+pub const OWED_MAX: usize = 4096;
+
 #[derive(Debug, Default)]
 pub struct Owed {
-    owed: BTreeMap<String, Owe>,
+    /// What is owed under each name, and its place in the order owed.
+    owed: BTreeMap<String, (u64, Owe)>,
+    /// The names by their place: sent in the order they were owed.
+    order: BTreeMap<u64, String>,
+    next_place: u64,
     /// When to try again, while anything is owed or a loss is unsaid.
     next_try: u64,
     wait: u64,
@@ -91,7 +100,15 @@ impl Owed {
 
     /// Whether open node `id`'s keep is owed.
     pub fn owes_keep(&self, id: u64) -> bool {
-        self.owed.get(&node_name(id)) == Some(&Owe::Keep(id))
+        self.owed.get(&node_name(id)).is_some_and(|&(_, owe)| owe == Owe::Keep(id))
+    }
+
+    /// The open nodes whose keeps are owed, by number.
+    pub fn keep_ids(&self) -> impl Iterator<Item = u64> + '_ {
+        self.owed.values().filter_map(|&(_, owe)| match owe {
+            Owe::Keep(id) => Some(id),
+            Owe::Forget => None,
+        })
     }
 
     pub fn len(&self) -> usize {
@@ -106,18 +123,34 @@ impl Owed {
         }
     }
 
+    /// `owe` under `name`: in its place if something is owed there
+    /// already (coalesced), else last - or, with OWED_MAX owed, lost.
+    fn put(&mut self, name: String, owe: Owe, now: u64) {
+        self.begin(now);
+        if let Some(slot) = self.owed.get_mut(&name) {
+            slot.1 = owe;
+            return;
+        }
+        if self.owed.len() >= OWED_MAX {
+            self.lost += 1;
+            return;
+        }
+        let place = self.next_place;
+        self.next_place += 1;
+        self.order.insert(place, name.clone());
+        self.owed.insert(name, (place, owe));
+    }
+
     /// Open node `id`'s keep is owed: init had no room for it (or others
     /// wait before it).
     pub fn owe(&mut self, id: u64, now: u64) {
-        self.begin(now);
-        self.owed.insert(node_name(id), Owe::Keep(id));
+        self.put(node_name(id), Owe::Keep(id), now);
     }
 
     /// The forget of `name` is owed: in place of a keep owed under it,
     /// which is then never sent.
     pub fn owe_forget(&mut self, name: String, now: u64) {
-        self.begin(now);
-        self.owed.insert(name, Owe::Forget);
+        self.put(name, Owe::Forget, now);
     }
 
     /// A keep refused for good, said with the burst's line.
@@ -135,24 +168,32 @@ impl Owed {
         self.deadline().is_some_and(|when| now >= when)
     }
 
-    /// Tries each owed keep or forget in turn with `attempt` (by name), until one finds no
-    /// room - then the rest wait, twice as long as before (at most
-    /// MOST_WAIT). The burst, once nothing is owed any more: None while
-    /// some still wait, or if none ever waited or was lost.
+    /// Tries each owed keep or forget in the order owed with `attempt`
+    /// (by name), until one finds no room. Then the rest wait: FIRST_WAIT
+    /// if this flush sent any (init is taking them: drained as fast as it
+    /// takes), else twice as long as before, at most MOST_WAIT. The
+    /// burst, once nothing is owed any more: None while some still wait,
+    /// or if none ever waited or was lost.
     pub fn flush(&mut self, now: u64, mut attempt: impl FnMut(&str, Owe) -> Attempt) -> Option<Burst> {
         self.since?;
-        while let Some((name, &owe)) = self.owed.first_key_value() {
+        let mut sent_any = false;
+        while let Some((&place, name)) = self.order.first_key_value() {
             let name = name.clone();
+            let owe = self.owed[&name].1;
             match attempt(&name, owe) {
                 Attempt::NoRoom => {
-                    self.wait = (self.wait * 2).clamp(FIRST_WAIT, MOST_WAIT);
+                    self.wait = if sent_any { FIRST_WAIT } else { (self.wait * 2).clamp(FIRST_WAIT, MOST_WAIT) };
                     self.next_try = now + self.wait;
                     return None;
                 }
-                Attempt::Kept => self.waited += 1,
+                Attempt::Kept => {
+                    self.waited += 1;
+                    sent_any = true;
+                }
                 Attempt::Gone => {}
                 Attempt::Refused => self.lost += 1,
             }
+            self.order.remove(&place);
             self.owed.remove(&name);
         }
         let since = self.since.take()?;
@@ -199,24 +240,28 @@ mod tests {
         // Still full: nothing sent, the next try twice as far.
         let mut tried = Vec::new();
         assert_eq!(owed.flush(101, |name, owe| { tried.push((String::from(name), id(owe))); Attempt::NoRoom }), None);
-        assert_eq!(tried, [(String::from("node.3"), 3)]);
+        assert_eq!(tried, [(String::from("node.7"), 7)], "the first owed first");
         assert_eq!(owed.deadline(), Some(103));
         assert_eq!(owed.flush(103, |_, _| Attempt::NoRoom), None);
         assert_eq!(owed.deadline(), Some(107));
-        // Room for one, then full again: the first is kept, in order.
+        // Room for one, then full again: the first is kept, in order -
+        // and init taking them, the next try at once, not later.
         let mut tried = Vec::new();
-        assert_eq!(owed.flush(107, |_, owe| { tried.push(id(owe)); if id(owe) == 3 { Attempt::Kept } else { Attempt::NoRoom } }), None);
-        assert_eq!(tried, [3, 5]);
-        assert!(!owed.owes_keep(3) && owed.owes_keep(5) && owed.owes_keep(7));
-        assert_eq!(owed.deadline(), Some(107 + 8));
-        // A node owed meanwhile joins the burst, its time unchanged.
-        owed.owe(9, 110);
-        assert_eq!(owed.deadline(), Some(115));
+        assert_eq!(owed.flush(107, |_, owe| { tried.push(id(owe)); if id(owe) == 7 { Attempt::Kept } else { Attempt::NoRoom } }), None);
+        assert_eq!(tried, [7, 3]);
+        assert!(!owed.owes_keep(7) && owed.owes_keep(3) && owed.owes_keep(5));
+        assert_eq!(owed.deadline(), Some(107 + FIRST_WAIT));
+        // Full again with nothing sent: doubling from the first wait.
+        assert_eq!(owed.flush(108, |_, _| Attempt::NoRoom), None);
+        assert_eq!(owed.deadline(), Some(110));
+        // A node owed meanwhile joins the burst at its end, its time unchanged.
+        owed.owe(9, 109);
+        assert_eq!(owed.deadline(), Some(110));
         // The rest: one closed meanwhile, two kept; one line for all.
         let mut tried = Vec::new();
-        let burst = owed.flush(115, |_, owe| { tried.push(id(owe)); if id(owe) == 7 { Attempt::Gone } else { Attempt::Kept } });
-        assert_eq!(tried, [5, 7, 9]);
-        assert_eq!(burst, Some(Burst { waited: 3, lost: 0, ticks: 15 }));
+        let burst = owed.flush(110, |_, owe| { tried.push(id(owe)); if id(owe) == 3 { Attempt::Gone } else { Attempt::Kept } });
+        assert_eq!(tried, [3, 5, 9]);
+        assert_eq!(burst, Some(Burst { waited: 3, lost: 0, ticks: 10 }));
         assert!(owed.is_empty());
         assert_eq!(owed.deadline(), None);
         // A new burst starts afresh: the first wait again, counts at 0.
@@ -241,7 +286,7 @@ mod tests {
             sent.push((String::from(name), owe));
             Attempt::Kept
         });
-        assert_eq!(sent, [(String::from("node.4"), Owe::Forget), (String::from("node.6"), Owe::Keep(6)), (String::from("node.900"), Owe::Forget)]);
+        assert_eq!(sent, [(String::from("node.4"), Owe::Forget), (String::from("node.6"), Owe::Keep(6)), (String::from("node.900"), Owe::Forget)], "in the order owed, the forget in its keep's place");
         assert_eq!(burst, Some(Burst { waited: 3, lost: 0, ticks: 1 }));
         // A forget alone, nothing else owed: a burst of its own, its time
         // set - never left owed with nothing to send it.
@@ -249,6 +294,47 @@ mod tests {
         assert!(!owed.is_empty());
         assert_eq!(owed.deadline(), Some(21));
         assert_eq!(owed.flush(21, |name, owe| { assert_eq!((name, owe), ("node.8", Owe::Forget)); Attempt::Kept }), Some(Burst { waited: 1, lost: 0, ticks: 1 }));
+    }
+
+    /// The review's case: a big rename's keeps are drained as fast as init
+    /// takes them - a queue's worth a tick - not one queue's worth per
+    /// longest wait.
+    #[test]
+    fn a_long_burst_drains_at_inits_pace() {
+        let mut owed = Owed::new();
+        for n in 0..1000 {
+            owed.owe(n, 0);
+        }
+        assert_eq!(owed.keep_ids().count(), 1000);
+        let mut now = 0;
+        let mut flushes = 0;
+        let burst = loop {
+            now = owed.deadline().unwrap();
+            flushes += 1;
+            // init has room for 32 a try.
+            let mut room = 32;
+            let got = owed.flush(now, |_, _| if room > 0 { room -= 1; Attempt::Kept } else { Attempt::NoRoom });
+            if let Some(burst) = got {
+                break burst;
+            }
+        };
+        assert_eq!(burst.waited, 1000);
+        assert_eq!(flushes, 32);
+        assert_eq!(now, 32, "a tick a flush: about 1000/32 ticks in all");
+    }
+
+    #[test]
+    fn past_the_most_owed_a_keep_is_counted_lost() {
+        let mut owed = Owed::new();
+        for n in 0..OWED_MAX as u64 {
+            owed.owe(n, 0);
+        }
+        owed.owe(5, 0); // already owed: coalesced, not lost
+        owed.owe(OWED_MAX as u64, 0);
+        owed.owe_forget(String::from("watch.1"), 0);
+        assert_eq!(owed.len(), OWED_MAX);
+        let burst = owed.flush(1, |_, _| Attempt::Kept).unwrap();
+        assert_eq!(burst, Burst { waited: OWED_MAX as u32, lost: 2, ticks: 1 });
     }
 
     #[test]

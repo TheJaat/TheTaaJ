@@ -2824,12 +2824,13 @@ fn rekeep_moved(hold: Option<&taaj::hold::Hold>, owed: &mut fileserver::held::Ow
 fn flush_keeps<S: Store>(service: &mut Service<S>) {
     let Some(hold) = service.hold.as_ref() else { return };
     let now = taaj::ticks();
-    // The owed among the open nodes, found in one pass.
-    let mut owed_open: alloc::collections::BTreeMap<u64, (Handle, NodeId)> = alloc::collections::BTreeMap::new();
-    if service.owed.len() > 0 {
+    // The owed among the open nodes, found in one pass: the owed keeps'
+    // numbers first (no name made for each open node), then `opened`.
+    let mut owed_open: alloc::collections::BTreeMap<u64, Option<(Handle, NodeId)>> = service.owed.keep_ids().map(|id| (id, None)).collect();
+    if !owed_open.is_empty() {
         for &(channel, node, id) in &service.opened {
-            if service.owed.owes_keep(id) {
-                owed_open.insert(id, (channel, node));
+            if let Some(slot) = owed_open.get_mut(&id) {
+                *slot = Some((channel, node));
             }
         }
     }
@@ -2839,7 +2840,7 @@ fn flush_keeps<S: Store>(service: &mut Service<S>) {
         let sent = match owe {
             Owe::Forget => hold.try_forget(name),
             Owe::Keep(id) => {
-                let Some(&(channel, node)) = owed_open.get(&id) else { return Attempt::Gone };
+                let Some(&Some((channel, node))) = owed_open.get(&id) else { return Attempt::Gone };
                 let Some(bytes) = nodes.describe(node) else { return Attempt::Gone };
                 hold.try_keep(name, &bytes, &[channel])
             }
