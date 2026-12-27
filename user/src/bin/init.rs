@@ -891,9 +891,9 @@ impl Keeper {
             if left > 0 {
                 let start = taaj::ticks();
                 let room = taaj::wait_writable(channel, Some(start + left)).unwrap_or(false);
-                // The time it took: a wait that finds room at once costs
-                // nothing, and is the burst going through.
-                self.room_spent.set(self.room_spent.get() + (taaj::ticks() - start));
+                // At least a tick a wait, so the bound is exact: at most
+                // KEEPER_ROOM_WAIT waits, and ticks, a pass.
+                self.room_spent.set(self.room_spent.get() + (taaj::ticks() - start).max(1));
                 if room {
                     sent = taaj::send(channel, request, handles);
                 }

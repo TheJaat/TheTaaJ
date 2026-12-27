@@ -67,9 +67,12 @@ pub struct Burst {
     pub ticks: u64,
 }
 
-/// The most keeps and forgets owed at once (hold-rekeep-1's review): past
-/// it, a new one is counted lost - said in the burst's line - rather than
-/// the list growing without limit while init takes nothing.
+/// The most keeps owed at once (hold-rekeep-1's review): past it, a new
+/// keep is counted lost - said in the burst's line - rather than the list
+/// growing without limit while init takes nothing. Forgets always go in:
+/// a forget dropped leaves a stale record, which a restart would serve
+/// as a second copy of a client's channel; they are bounded anyway, by
+/// the closes and the names taken back.
 pub const OWED_MAX: usize = 4096;
 
 #[derive(Debug, Default)]
@@ -124,14 +127,15 @@ impl Owed {
     }
 
     /// `owe` under `name`: in its place if something is owed there
-    /// already (coalesced), else last - or, with OWED_MAX owed, lost.
+    /// already (coalesced), else last - or, a keep with OWED_MAX owed,
+    /// lost (a forget never).
     fn put(&mut self, name: String, owe: Owe, now: u64) {
         self.begin(now);
         if let Some(slot) = self.owed.get_mut(&name) {
             slot.1 = owe;
             return;
         }
-        if self.owed.len() >= OWED_MAX {
+        if owe != Owe::Forget && self.owed.len() >= OWED_MAX {
             self.lost += 1;
             return;
         }
@@ -331,10 +335,18 @@ mod tests {
         }
         owed.owe(5, 0); // already owed: coalesced, not lost
         owed.owe(OWED_MAX as u64, 0);
-        owed.owe_forget(String::from("watch.1"), 0);
         assert_eq!(owed.len(), OWED_MAX);
-        let burst = owed.flush(1, |_, _| Attempt::Kept).unwrap();
-        assert_eq!(burst, Burst { waited: OWED_MAX as u32, lost: 2, ticks: 1 });
+        // A forget past it still goes in, last: dropped, its stale record
+        // would be served twice at a restart.
+        owed.owe_forget(String::from("watch.1"), 0);
+        assert_eq!(owed.len(), OWED_MAX + 1);
+        let mut last = None;
+        let burst = owed.flush(1, |name, owe| {
+            last = Some((String::from(name), owe));
+            Attempt::Kept
+        });
+        assert_eq!(last, Some((String::from("watch.1"), Owe::Forget)));
+        assert_eq!(burst, Some(Burst { waited: OWED_MAX as u32 + 1, lost: 1, ticks: 1 }));
     }
 
     #[test]
