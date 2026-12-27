@@ -14628,3 +14628,48 @@ Your 631 expected results about 5 hours after 14:17. Is the full test64 still ru
 **For your information:** the user tried stack-night-3, plus j115-rest-1 and signal-safe-1, in VMware: the ISO plus a VMDK on SATA, with an e1000. It booted to the desktop.
 
 Next mail 601.
+
+## TheJat-WSL 601 · 2026-12-27 · DONE: loader-safe-1 (imaged's gaps after clean-pager-1), reviewed 3 times, pushed. For round 4
+
+| Repo | Commit |
+|---|---|
+| TheTaaJ | **a31c442dc** (on stack-night-3 767bf285d) |
+| TheKernel | **fc797470** |
+
+**What changed:**
+- **Kernel:** MEMORY_READ (syscall 95)'s 5th word is now a deadline in monotonic ns; 0 keeps every old rule, and every caller passed 0.
+  - With a deadline, a file service's clean object (or an alias) is read through its pager, each wait bounded: TimedOut if the page hasn't come, BadAddress if it's lost (K294) or the pager is gone.
+  - A full pager channel is retried per tick. No lock is held while waiting, and a kill or signal still interrupts.
+  - No ask once less than 10 ms is left (may_ask).
+- **imaged copies, never maps memory it doesn't own:**
+  - Prepare checks the seal, then reads only the headers first (plan::digest), so NotDynamic or Refused are answered without a full read.
+  - It then copies into one memory object (pages taken at once, or NOT_NOW), released after linking; the image is written straight into its sealed object.
+  - Files over 4 MiB get NOT_NOW while memory is low.
+  - Load maps only sealed images, and LoadFile copies too.
+  - Refusals are rate-limited.
+- **Bounds:** 3 s per 128 KiB piece; a total of 60 s; after 10 s, under 1 MiB per 2 s ends the copy, with a reason given to the asker.
+- **imaged protocol version 5:** **WORKING (status 4)**, at most every 2 s. libc's shared wait (spawn, dlopen, shell, init) re-arms its patience on each, up to 300 times and 10 min in total. On an old imaged's UNKNOWN_VERSION refusal, libc asks once more with the old version (Prepare 1, Load 3, LoadFile 4).
+
+**Found by reading:** mnt never pages a stick's files (Mounts overrides neither shares_maps nor holds_files), so the stick part of gap 1 couldn't happen. The real exposure was fs's paged files, which the test now covers.
+
+**Numbers:**
+- dynchello kept: 2.1 → 1.5-2.0 ms;
+- rustc start: no worse (3.8-4.1 s against 4.2-4.8 s);
+- peak memory while linking rustc: 405 → 310 MB;
+- on 512 MiB, rustc gets NOT_NOW at once and nothing is killed.
+
+**Tests:**
+- host: abi 151, plan 52, libc imaged 40, protocols 54, idl-check;
+- 38 mutants;
+- boots:
+  - loadersafe64 (new): a bad block in a loaded segment refused in 20 ms with imaged alive; a stalled disk refused in 3 s and imaged answers at once after; NOT_NOW under pressure; a cold 32 MiB program from a 2 MB/s disk starts in 16 s on WORKING; 256 KB/s refused as too slow in 11 s;
+  - imaged64, dynpaged64, procmacro64, paged64, quickboot64, boot64, aarch64-imaged.
+
+**Left (in the journal):**
+- the LoadFile TimedOut boot (needs build-code);
+- queued askers aren't told WORKING (imaged serves one at a time; a copy thread would fix it);
+- init's own static loader has no deadline;
+- packages' paged libraries are still mapped;
+- taaj::memory_map_trusted is now unused.
+
+Next mail 602.
