@@ -657,6 +657,54 @@ mod tests {
         assert!(describe_pin(&falling, &found).ends_with("edge, falling"));
         let high = PinInterrupt { trigger: Some(Trigger { level: true, polarity: Polarity::High }), ..pins[1].clone() };
         assert!(describe_pin(&high, &found).ends_with("level, active high"));
+        // A pin named on a controller that is no GPIO controller (the
+        // firmware's mistake): said as what it is, no pin count to check
+        // (round2-fixes-1: coverage).
+        assert!(describe_pin(&at(1, "\\_SB_.I2CA"), &found).contains("pin 0x1 of \\_SB_.I2CA (AMD's I2C controller, 150 MHz), level, active low"));
+    }
+
+    /// An HID-over-I2C device whose resources name no interrupt pin - a
+    /// GpioIo only, a GpioInt with no pin - is not told to the gpio
+    /// driver (round2-fixes-1: coverage of platform-dev-1).
+    #[test]
+    fn a_touchpad_with_no_interrupt_pin_is_not_watched() {
+        let mut aml = loaded();
+        let devices = aml.devices(&mut Nothing);
+        let mut touchpad = devices.iter().find(|d| d.path == "\\_SB_.I2CA.TPD2").expect("TPD2").clone();
+        assert_eq!(pin_interrupts(core::slice::from_ref(&touchpad)).len(), 1, "its pin, as found");
+        touchpad.resources.retain(|r| !matches!(r, Resource::Gpio { interrupt: true, .. }));
+        touchpad.resources.push(Resource::Gpio { interrupt: false, pins: alloc::vec![3], controller: "\\_SB_.GPO1".into(), level: true, polarity: 0 });
+        touchpad.resources.push(Resource::Gpio { interrupt: true, pins: Vec::new(), controller: "\\_SB_.GPO1".into(), level: true, polarity: 0 });
+        assert_eq!(pin_interrupts(&[touchpad]), []);
+    }
+
+    /// What a driver is told carries each polarity as the firmware's
+    /// number (0 high, 1 low, 2 both) and reads back the same; a
+    /// controller no driver here drives is told as no kind, which a
+    /// driver refuses (round2-fixes-1: coverage of platform-dev-1).
+    #[test]
+    fn each_polarity_is_told_and_a_controller_no_driver_drives_is_not() {
+        let trigger = |level, polarity| Trigger { level, polarity };
+        let granted = Granted {
+            kind: KIND_INTEL_GPIO,
+            clock_khz: 0,
+            hid: "INT344B".into(),
+            path: "\\_SB_.GPO0".into(),
+            ranges: alloc::vec![(0, 0x1000)],
+            pins: alloc::vec![(1, trigger(true, Polarity::High)), (2, trigger(false, Polarity::Low)), (3, trigger(false, Polarity::Both))],
+        };
+        let bytes = granted.encode();
+        // kind, clock (4), 1 range (1 + 8), 3 pins (1 + 3 x 4).
+        let pins_at = 1 + 4 + 1 + 8 + 1;
+        assert_eq!(&bytes[pins_at..pins_at + 12], &[1, 0, 1, 0, 2, 0, 0, 1, 3, 0, 0, 2]);
+        assert_eq!(Granted::decode(&bytes), Some(granted));
+        let ask = Ask { start: 0x1000, size: 0x1000, route: abi::device::NO_ROUTE, ranges: alloc::vec![(0, 0x100)] };
+        for kind in [Kind::PspI2c, Kind::IntelGpioUnknown] {
+            let c = Controller { path: "\\X".into(), hid: "H".into(), kind, memory: alloc::vec![(0x1000, 0x100)], interrupt: None };
+            let told = Granted::of(&c, &ask, &[]);
+            assert_eq!((told.kind, told.clock_khz), (0, 0));
+            assert_eq!(Granted::decode(&told.encode()), None, "no driver takes it");
+        }
     }
 
     #[test]

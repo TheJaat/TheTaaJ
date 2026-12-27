@@ -460,6 +460,9 @@ mod tests {
         for kind in 0..8 {
             assert!(!platform_told(0, kind) && !platform_told(3, kind));
         }
+        // Power's log names each asker (round2-fixes-1: coverage).
+        assert_eq!((platform_asker_name(PLATFORM_FOR_GPIO), platform_asker_name(PLATFORM_FOR_I2C)), ("gpio", "i2chid"));
+        assert_eq!((platform_asker_name(0), platform_asker_name(3)), ("nobody known", "nobody known"));
     }
 
     #[test]

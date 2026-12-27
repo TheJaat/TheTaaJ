@@ -571,6 +571,25 @@ mod tests {
     }
 
     #[test]
+    fn both_sides_name_the_one_sleep_word_a_futex_waits_on() {
+        // K251's futex doorbell (round2-fixes-1: coverage): the word is
+        // the ring's own ASLEEP, the same on both sides - 1 while the
+        // consumer waits, 0 once the producer that rings has cleared it.
+        let memory = Memory::new(256);
+        let (mut producer, mut consumer) = memory.pair(256);
+        assert!(core::ptr::eq(producer.asleep_word(), consumer.asleep_word()));
+        assert!(core::ptr::eq(consumer.asleep_word(), memory.word(ASLEEP)));
+        assert_eq!(consumer.asleep_word().load(Ordering::Acquire), 0);
+        assert!(consumer.sleep());
+        assert_eq!(producer.asleep_word().load(Ordering::Acquire), 1, "the waiter's futex value");
+        producer.push(1, &[]).unwrap();
+        assert!(producer.wake_needed());
+        assert_eq!(consumer.asleep_word().load(Ordering::Acquire), 0, "cleared before the wake");
+        let mut into = [0u8; 8];
+        assert_eq!(consumer.next(&mut into), Ok(Some((1, 0))));
+    }
+
+    #[test]
     fn room_is_told_once_a_wait_and_only_when_waited_for() {
         let capacity = 256;
         let memory = Memory::new(capacity);
