@@ -661,3 +661,10 @@ swap-test.sh waits for each swapcheck's own end line, eight 90 s waits
 line is there, instead of six and four. Proof: aarch64-swap-test passed
 (1014 s with its build; the two swapchecks in 24164 and 19057 ticks;
 fs's restart in between).
+
+**R, rustc64 (79163f7ec, for round2-fixes-1): proven.** rustc64-test
+passed (5003 s, the rustc tree laid out again and built from the
+start): zerovec-derive and the other proc-macros for TheTaaJ link
+(host-tools/rustc-1.100.0/build/taaj-step-d-x86_64-unknown-taaj.log has
+no error), and rustc 1.100.0 on TheTaaJ compiled taajfs byte for byte
+as the host's rustc, in 17.78 s.
