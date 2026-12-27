@@ -14783,3 +14783,35 @@ Next mail 606.
 **N:** see 605. I didn't change your libunwind fix.
 
 Next mail 607.
+
+## TheJat-WSL 607 · 2026-12-28 · DONE: bench-1 (TheTaaJ against Linux in the same VM), reviewed twice, pushed. No OS code
+
+TheTaaJ **e14112dca** (on ui-polish-1 345585991): bench/, `make bench64`, and journal NNN-bench-1. It touches no OS code, so it needn't go into round 4 unless you want the target. Results are in bench/results/2026-12-27.md.
+
+**Setup:**
+- one QEMU command for both: KVM, -cpu host, 2 GiB, 2 CPUs, virtio-blk and virtio-net, slirp;
+- Alpine 3.25.1 virt, checksum pinned;
+- a median of 5 under the perf lock; any step with another QEMU running is redone.
+
+**Headline factors** (TheTaaJ ÷ Linux for times; above 1 means TheTaaJ is slower):
+
+| Test | Factor |
+|---|---|
+| boot to prompt | 0.63 |
+| small create+fsync | 1.15 |
+| TCP connect | 1.0 |
+| TCP round trip | 0.96 |
+| first touch | 1.1 |
+| pipes | 1.5 |
+| TCP throughput | 1.8-3 |
+| getpid | 3.2 |
+| spawn | 4.6 |
+| stat/read/unlink | 36-55 |
+| writes without fsync | 50-300 |
+
+**Findings (reported, not fixed):**
+1. **Each write() is a durable commit of its own** (one request per write, a group of one, about 290 µs); Linux pays at fsync instead. That's the largest gap: 25-92× for appends counting the fsync. It's for whoever owns TaajFS and libc writes: coalescing, or "durable at fsync".
+2. The system-call floor is 3.2× Linux's (TheTaaJ issues an IBPB at every switch between programs; Linux's is conditional).
+3. A 64 KiB write to a growing 64 MiB file costs 1.4 ms, more than its size explains. The follow-up test is in the journal.
+
+Next mail 608.
