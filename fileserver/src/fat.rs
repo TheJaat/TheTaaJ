@@ -122,6 +122,20 @@ impl<D: Sectors> Store for FatStore<D> {
         })
     }
 
+    /// Nothing is held for a commit: each change is on the device when
+    /// its request returns (no journal, no cache of this store's to put
+    /// there later - `hold` and `commit_held` are the defaults). So the
+    /// request loop answers each request at once instead of gathering
+    /// the ones waiting into a group: a long copy through it - `kernels
+    /// try`'s 17.6 MB to the EFI system partition, 1 MiB a request, 8 in
+    /// flight - made groups of 8 MiB whose answers, init's watchdog ping
+    /// among them, waited for all of it; at load 11 that passed the 4 s
+    /// efi is given (round2-fixes-1, stack-night-2's ab64). Now a ping
+    /// waits for one request at most.
+    fn holds_changes(&self) -> bool {
+        false
+    }
+
     fn list(&mut self, directory: &str, from: usize, each: &mut dyn FnMut(&str, Kind, u64) -> bool) -> Result<(), Status> {
         let mut entries = self.volume.list(check_directory(directory)?).map_err(status)?;
         entries.sort_by(|a, b| a.name.cmp(&b.name));
@@ -300,6 +314,22 @@ mod tests {
             let data = alloc::vec![1u8; 3 * before.block_size as usize];
             s.write("three", 0, &data).unwrap();
             assert_eq!(s.space().unwrap().free, before.free - 3, "three clusters taken");
+        }
+    }
+
+    /// What `holds_changes` says (round2-fixes-1): nothing waits for a
+    /// commit - a write is on the device when it returns, read back by a
+    /// volume mounted again from the device with no commit between.
+    #[test]
+    fn a_change_is_on_the_device_when_its_write_returns() {
+        for mut s in all() {
+            assert!(!s.holds_changes());
+            s.hold();
+            s.make_directory("EFI").unwrap();
+            let data: Vec<u8> = (0..70_000u32).map(|n| (n % 251) as u8).collect();
+            assert_eq!(s.write("EFI/kernel.new", 0, &data), Ok(data.len() as u64));
+            let mut again = FatStore::mount(s.into_device()).unwrap();
+            assert_eq!(contents(&mut again, "EFI/kernel.new"), data);
         }
     }
 
