@@ -3106,9 +3106,27 @@ pub fn build_code() -> Option<Handle> {
 /// grants - the one its starter said where (abi::startup NAMES_AT,
 /// k286-2). Only the heap reads the second: what `services` gives a
 /// service's own code is unchanged.
+///
+/// The second is read only while NAMES_AT_HEAPS is on, and it is off
+/// for now (init-watchdog-1).
 pub(crate) fn heap_names() -> Option<services::Services> {
-    services().or_else(|| names_at().and_then(startup_handle).map(services::Services::new))
+    services().or_else(|| names_at().filter(|_| NAMES_AT_HEAPS).and_then(startup_handle).map(services::Services::new))
 }
+
+/// Whether a service given its names by NAMES_AT (k286-2: the services
+/// with no `uses`) swaps its heap. Off until reclaim tells a page just
+/// used from one long idle (init-watchdog-1). It takes a hand per paged
+/// object round its pages and no accessed bit, so with these 31 heaps
+/// in swap every service, and the shell's chain, had its pages taken
+/// again soon after each use, each coming back through swapd's queue
+/// behind the swapping program's STOREs. Measured in swap64-test under
+/// KVM, on stack-night-2 with init-watchdog-1's watchdog fix:
+/// swapcheck 160 in 29209 ticks, services 10-90 s to answer a ping, and
+/// the shell reading no keys for over 6 minutes (failed); with this off,
+/// 5460 ticks, no service slow, passed in 174 s. init still gives them
+/// their names and says where (NAMES_AT), so turning this on again is
+/// this line.
+const NAMES_AT_HEAPS: bool = false;
 
 /// The startup handle NAMES_AT names (k286-2), if any: a service's
 /// channel to the registry, perhaps after the handles its file grants.
