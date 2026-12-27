@@ -332,6 +332,9 @@ struct State {
     /// while the machine's memory runs low. None if the kernel gave none:
     /// then the cache is only bounded, as before.
     pressure: Option<Handle>,
+    /// When the signal was last seen ready (monotonic ns; 0: never), for
+    /// `short`.
+    low_at: core::cell::Cell<u64>,
     /// Prepares refused for a program file an asker pages itself or did
     /// not seal (clean-pager-1), or that could not be copied in time or
     /// at all (loader-safe-1): said at most once a second.
@@ -498,9 +501,20 @@ impl System {
 
 impl State {
     /// Whether the machine's memory runs low now (the kernel's signal,
-    /// looked at without waiting).
+    /// looked at without waiting) - or did within SHORT_LASTS_NS. The
+    /// signal has no hysteresis: the kernel's own reclaim, or a cache
+    /// giving back, ends it within a tick, and a big copy asked for just
+    /// then would go ahead into a machine at its low line (seen in
+    /// loader-safe-test's pressure step: the signal over when the ask
+    /// came, a moment after memuser saw it).
     fn short(&self) -> bool {
-        self.pressure.is_some_and(|pressure| matches!(taaj::poll(&[pressure]), Ok(Some(_))))
+        let now = taaj::monotonic_ns();
+        if self.pressure.is_some_and(|pressure| matches!(taaj::poll(&[pressure]), Ok(Some(_)))) {
+            self.low_at.set(now);
+            return true;
+        }
+        let low_at = self.low_at.get();
+        low_at != 0 && now.saturating_sub(low_at) < SHORT_LASTS_NS
     }
 
     /// Whether anything is kept that could be given back.
@@ -513,6 +527,8 @@ impl State {
     /// from them map stays theirs - the kernel holds those pages - so
     /// only what nobody else holds goes back to the machine.
     fn give_back(&mut self) {
+        // Woken by the signal: low now, whatever the next look says.
+        self.low_at.set(taaj::monotonic_ns());
         let (images, image_bytes) = self.images.held();
         let libraries = self.system.checked.len();
         let library_bytes: usize = self.system.checked.iter().map(|kept| kept.counted()).sum();
@@ -541,7 +557,7 @@ impl State {
     /// soon as the link is done - before the image is composed - so that
     /// it and the image's own pages are never all held at once. WORKING
     /// is said through `progress` before the link, which is the long part.
-    fn image(&mut self, path: &str, copy: Vec<u8>, file: Handle, progress: &mut Progress) -> Result<(Handle, String), String> {
+    fn image(&mut self, path: &str, copy: Copied, file: Handle, progress: &mut Progress) -> Result<(Handle, String), String> {
         let started = taaj::monotonic_ns();
         let mut copy = Some(copy);
         let bytes: &[u8] = copy.as_deref().unwrap_or(&[]);
@@ -845,6 +861,12 @@ fn prepare(request: &Prepare, file: Handle, to: Handle, counts: &mut [u64; 3], s
             }
             None => answer(to, plan::NOT_NOW, "no memory for the image now", None),
         },
+        // Room for its image asked of the kernel first, as a big copy's
+        // was (`Copied`): the link takes it page by page as it writes,
+        // and a machine out of memory ends a program that waits for one
+        // (loader-safe-1's review: imaged, and fs, linking rustc on 512
+        // MiB) - refused now instead, NOT_NOW.
+        Plan::Link if !room_for_image(bytes.len()) => answer(to, plan::NOT_NOW, "no memory to link it now", None),
         Plan::Link => match state.image(path, bytes, file, &mut progress) {
             Ok((handle, line)) => {
                 counts[1] += 1;
@@ -866,7 +888,7 @@ fn prepare(request: &Prepare, file: Handle, to: Handle, counts: &mut [u64; 3], s
 /// What Prepare's file gave before any work on it: its copy, whole, or
 /// already the answer, from its headers.
 enum Early {
-    Copy(Vec<u8>),
+    Copy(Copied),
     Plan(Plan),
 }
 
@@ -889,7 +911,7 @@ fn program_copy(file: Handle, progress: &mut Progress, short: bool) -> Result<Ea
         });
     }
     if size > plan::HEAD_BYTES {
-        let head = copy_of(file, plan::HEAD_BYTES, plan::HEAD_BYTES, progress)?;
+        let head = copy_vec(file, plan::HEAD_BYTES, plan::HEAD_BYTES, progress)?;
         let digest = plan::digest(&head, size, |offset, out| read_into(file, offset, out, progress))?;
         if let Some(early) = digest.map(|digest| plan::plan(&digest)).filter(|early| matches!(early, Plan::NotDynamic | Plan::Refused(_))) {
             return Ok(Early::Plan(early));
@@ -898,16 +920,35 @@ fn program_copy(file: Handle, progress: &mut Progress, short: bool) -> Result<Ea
             return Err(Copy::Short);
         }
         // The rest after the head, which is not read again.
-        let length = usize::try_from(size).map_err(|_| Copy::TooBig)?;
-        let mut bytes = head;
-        bytes.try_reserve_exact(length - bytes.len()).map_err(|_| Copy::NoMemory)?;
-        let from = bytes.len();
-        bytes.resize(length, 0);
+        let mut bytes = Copied::new(usize::try_from(size).map_err(|_| Copy::TooBig)?)?;
+        let from = head.len();
+        bytes[..from].copy_from_slice(&head);
+        drop(head);
         read_into(file, from as u64, &mut bytes[from..], progress)?;
         return Ok(Early::Copy(bytes));
     }
     copy_of(file, size, abi::PROGRAM_IMAGE_MAX, progress).map(Early::Copy)
 }
+
+/// Whether memory for the image of a program of `length` bytes can be
+/// had now: for a big one (past SHORT_MOST), a memory object that size
+/// made - its pages had at once, or OutOfMemory - and let go of. The
+/// link then finds them free; a small one is not asked.
+fn room_for_image(length: usize) -> bool {
+    if length as u64 <= SHORT_MOST {
+        return true;
+    }
+    match taaj::memory_create(length as u64) {
+        Ok(room) => {
+            close(&[room]);
+            true
+        }
+        Err(_) => false,
+    }
+}
+
+/// How long `short` goes on saying so after the signal was last seen.
+const SHORT_LASTS_NS: u64 = 2_000_000_000;
 
 /// While memory runs low, no program file bigger than this is copied
 /// (loader-safe-1's review): its copy, and its image, would take what the
@@ -989,13 +1030,24 @@ impl Progress {
     }
 }
 
-/// `size` bytes of `object`, handed over by an asker, copied into
-/// imaged's own memory (`read_into`): never mapped, so neither a disk
-/// that stopped answering nor a page that cannot be had reaches imaged
-/// as a fault - each is an error here. Plain memory, a file service's
-/// paged object (or an alias of one); nothing else. At most `most`
-/// bytes, and never an empty file.
-fn copy_of(object: Handle, size: u64, most: u64, progress: &mut Progress) -> Result<Vec<u8>, Copy> {
+/// `size` bytes of `object`, handed over by an asker, copied into a
+/// memory object of imaged's own (`Copied`, `read_into`): never mapped,
+/// so neither a disk that stopped answering nor a page that cannot be
+/// had reaches imaged as a fault - each is an error here. Plain memory,
+/// a file service's paged object (or an alias of one); nothing else. At
+/// most `most` bytes, and never an empty file.
+fn copy_of(object: Handle, size: u64, most: u64, progress: &mut Progress) -> Result<Copied, Copy> {
+    if size == 0 || size > most {
+        return Err(Copy::TooBig);
+    }
+    let mut bytes = Copied::new(usize::try_from(size).map_err(|_| Copy::TooBig)?)?;
+    read_into(object, 0, &mut bytes, progress)?;
+    Ok(bytes)
+}
+
+/// `copy_of` into imaged's heap: for what is small (a head) or kept as
+/// bytes (an unsigned library, a `Library`'s).
+fn copy_vec(object: Handle, size: u64, most: u64, progress: &mut Progress) -> Result<Vec<u8>, Copy> {
     if size == 0 || size > most {
         return Err(Copy::TooBig);
     }
@@ -1005,6 +1057,55 @@ fn copy_of(object: Handle, size: u64, most: u64, progress: &mut Progress) -> Res
     bytes.resize(length, 0);
     read_into(object, 0, &mut bytes, progress)?;
     Ok(bytes)
+}
+
+/// A copy imaged made of what an asker handed over, in a memory object
+/// of imaged's own (loader-safe-1's review): its pages are had when it
+/// is made - none to be had, and the copy is refused (NOT_NOW) - never
+/// one by one as they are first written, which a machine out of memory
+/// answers by ending the program (imaged, and fs with it, linking rustc
+/// on a 512 MiB machine). Read and written where it is mapped; unmapped
+/// and let go of when dropped.
+struct Copied {
+    object: Handle,
+    at: *mut u8,
+    length: usize,
+}
+
+impl Copied {
+    fn new(length: usize) -> Result<Copied, Copy> {
+        let object = taaj::memory_create(length.max(1) as u64).map_err(|_| Copy::NoMemory)?;
+        match taaj::memory_map(object, true) {
+            Ok(at) => Ok(Copied { object, at, length }),
+            Err(_) => {
+                close(&[object]);
+                Err(Copy::NoMemory)
+            }
+        }
+    }
+}
+
+impl core::ops::Deref for Copied {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        // SAFETY: a writable mapping of at least `length` bytes of an
+        // object only this holds, unmapped only when this is dropped.
+        unsafe { core::slice::from_raw_parts(self.at, self.length) }
+    }
+}
+
+impl core::ops::DerefMut for Copied {
+    fn deref_mut(&mut self) -> &mut [u8] {
+        // SAFETY: as `deref`; `&mut self` makes this the only view.
+        unsafe { core::slice::from_raw_parts_mut(self.at, self.length) }
+    }
+}
+
+impl Drop for Copied {
+    fn drop(&mut self) {
+        let _ = taaj::memory_unmap(self.at);
+        close(&[self.object]);
+    }
 }
 
 /// `out.len()` bytes of `object` from `offset`, by MEMORY_READ with a
@@ -1057,7 +1158,7 @@ struct Mapped {
     handle: Handle,
     at: *const u8,
     length: usize,
-    copy: Option<Vec<u8>>,
+    copy: Option<Copied>,
     index: u8,
     global: bool,
 }
@@ -1099,7 +1200,7 @@ const READ_LOAD_MAX: u64 = 256 << 20;
 /// had is an error here, not imaged's end. At most `budget` bytes, taken
 /// from it; then one byte is read - READ, and whose the object is,
 /// checked - before anything is allocated.
-fn read_image(handle: Handle, size: u64, budget: &mut u64, progress: &mut Progress) -> Result<Vec<u8>, &'static str> {
+fn read_image(handle: Handle, size: u64, budget: &mut u64, progress: &mut Progress) -> Result<Copied, &'static str> {
     if size == 0 || size > *budget {
         return Err("images bigger in all than imaged reads for one load, or memory short now");
     }
@@ -1204,7 +1305,7 @@ fn reserve_of(images: Handle) -> Result<(i64, i64), &'static str> {
 /// Or why not.
 fn unsigned_bytes(library: Handle, progress: &mut Progress) -> Result<Vec<u8>, &'static str> {
     let size = taaj::memory_size(library).map_err(|_| "a library file that could not be read")?;
-    copy_of(library, size, plan::UNSIGNED_MAX, progress).map_err(|why| match why {
+    copy_vec(library, size, plan::UNSIGNED_MAX, progress).map_err(|why| match why {
         Copy::TooBig => "an unsigned library empty, or bigger than imaged takes (128 MiB)",
         Copy::PagedByAProgram => "a library file paged by a program, not a file service",
         Copy::TimedOut => "a library file that did not come from its disk in time: the disk stopped answering",
@@ -1353,6 +1454,7 @@ fn main() -> i64 {
         zero: None,
         linker,
         pressure,
+        low_at: core::cell::Cell::new(0),
         forged: plan::Quiet::new(),
         refusals: plan::Quiet::with_burst(REFUSALS_SAID),
     };

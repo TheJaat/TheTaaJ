@@ -34,7 +34,10 @@
 #                                    could not be read - and imaged lives
 #   /dynchello                       linked: imaged still serves
 #   memuser hold &, then             memory low: a big file is NOT_NOW,
-#   imagedask --paged /bigok 0       not copied
+#   imagedask --paged /bigok 0 low   not copied (asked at a tick the
+#                                    signal is on: the kernel's reclaim
+#                                    turns it off and on - and again, up
+#                                    to 5 times, until it is not now)
 #   imagedask --paged /bigok 5       holds /bigok's file, paged, none of
 #                                    it read; asks imaged 5 s on
 #   (block_set_io_throttle: the system disk reads 512 bytes a second -
@@ -164,7 +167,7 @@ break_block "$STICK" bad
 
 steps="see~~:in,use,at,/system: $(keys 'echo == bad ==') ret ~ $(keys '/bigbad') ret ~~"
 steps="$steps $(keys 'echo == after-bad ==') ret ~ $(keys '/dynchello after bad') ret ~~"
-steps="$steps $(keys 'echo == pressure ==') ret ~ $(keys 'memuser hold &') ret ~ next~~:memory,low $(keys 'with programs imagedask --paged /bigok 0') ret next~~:then,imaged $(keys 'kill %1') ret ~~"
+steps="$steps $(keys 'echo == pressure ==') ret ~ $(keys 'memuser hold &') ret ~ next~~:memory,low $(keys 'with programs imagedask --paged /bigok 0 low') ret next~~:then,imaged $(keys 'kill %1') ret ~~"
 steps="$steps $(keys 'echo == stalled ==') ret ~ $(keys 'with programs imagedask --paged /bigok 5') ret"
 steps="$steps next:held !block_set_io_throttle,disk0,0,512,0,0,0,0 next~~:then,imaged !block_set_io_throttle,disk0,0,0,0,0,0,0 ~~"
 steps="$steps $(keys 'echo == stalled-load ==') ret ~ $(keys 'with programs imagedask --paged /bigload 5 load') ret"

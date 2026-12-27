@@ -3,7 +3,7 @@
 //! for a dynamic program, so imaged's "not dynamic" is seen only here.
 //!
 //!   usage: imagedask FILE...
-//!          imagedask --paged PATH SECONDS [load]     (`ask_paged`)
+//!          imagedask --paged PATH SECONDS [load|low] (`ask_paged`)
 //!
 //! Each file is read, sealed into a memory object as posix_spawn seals
 //! it, and handed to imaged with Prepare: "imagedask: FILE: not dynamic",
@@ -90,7 +90,31 @@ fn ask(imaged: Handle, message: &[u8], mut handles: Vec<Handle>) -> Option<(Vec<
 /// deadline, rather than maps. Asked with version 5: WORKING answers are
 /// waited past, and counted ("imagedask: PATH: N WORKING before the
 /// answer").
-fn ask_paged(files: &taaj::files::Files, imaged: Handle, path: &str, seconds: u64, load: bool) -> i64 {
+///
+/// With `low`: asked with Prepare at the first tick, after SECONDS, at
+/// which the kernel says memory runs low (at most 30 s on) - the signal
+/// comes and goes with the kernel's own reclaim, and an ask typed after
+/// it was seen may find it gone; asked again so, up to LOW_TRIES times
+/// in all, until imaged says "not now" - by then imaged has been woken
+/// by the signal and remembers it (its `short`).
+fn ask_paged(files: &taaj::files::Files, imaged: Handle, path: &str, seconds: u64, load: bool, low: bool) -> i64 {
+    const LOW_TRIES: u32 = 5;
+    for _ in 1..if low { LOW_TRIES } else { 1 } {
+        match ask_paged_once(files, imaged, path, seconds, load, low) {
+            0 => return 0,
+            4 => continue,
+            other => return other,
+        }
+    }
+    match ask_paged_once(files, imaged, path, seconds, load, low) {
+        4 => 0,
+        other => other,
+    }
+}
+
+/// One ask of `ask_paged`'s: 4 for an answer that is not "not now" with
+/// `low`.
+fn ask_paged_once(files: &taaj::files::Files, imaged: Handle, path: &str, seconds: u64, load: bool, low: bool) -> i64 {
     static IMAGES: taaj::sync::Mutex<taaj::images::Images> = taaj::sync::Mutex::new(taaj::images::Images::new());
     let (file, size) = match taaj::images::image_with(&IMAGES, files, path, true) {
         Ok(got) => got,
@@ -101,6 +125,14 @@ fn ask_paged(files: &taaj::files::Files, imaged: Handle, path: &str, seconds: u6
     };
     println!("imagedask: {path}: held ({size} bytes); asking in {seconds} s");
     taaj::sleep(seconds.saturating_mul(abi::TICKS_PER_SECOND));
+    if low {
+        let Ok(pressure) = taaj::memory_pressure() else { return 3 };
+        let until = taaj::ticks() + 30 * abi::TICKS_PER_SECOND;
+        while taaj::poll(&[pressure]).ok().flatten().is_none() && taaj::ticks() < until {
+            taaj::sleep(1);
+        }
+        let _ = taaj::close(pressure);
+    }
     let mut request = [0u8; 7 + 4095];
     let Ok((ours, theirs)) = taaj::channel_create() else { return 3 };
     let started = taaj::monotonic_ns();
@@ -123,7 +155,7 @@ fn ask_paged(files: &taaj::files::Files, imaged: Handle, path: &str, seconds: u6
         println!("imagedask: {path}: imaged could not be asked");
         return 1;
     }
-    println!("imagedask: {path}: asked");
+    println!("imagedask: {path}: asked{}", if low { " (memory low)" } else { "" });
     let mut answer = alloc::vec![0u8; 512];
     let mut given = [0 as Handle; 1];
     // Each WORKING gives imaged 20 s more (libc gives 10).
@@ -144,6 +176,7 @@ fn ask_paged(files: &taaj::files::Files, imaged: Handle, path: &str, seconds: u6
         return 1;
     };
     let _ = taaj::close(ours);
+    let not_now = matches!(Prepared::decode(&answer[..n]), Some(Prepared { status: 3, .. }));
     match Prepared::decode(&answer[..n]) {
         Some(Prepared { status: 0, .. }) => println!("imagedask: {path}: an image ({ms} ms)"),
         Some(Prepared { status: 1, .. }) => println!("imagedask: {path}: not dynamic ({ms} ms)"),
@@ -165,7 +198,7 @@ fn ask_paged(files: &taaj::files::Files, imaged: Handle, path: &str, seconds: u6
         }
         _ => println!("imagedask: then imaged did not say its version within the second"),
     }
-    0
+    if low && !not_now { 4 } else { 0 }
 }
 
 fn main() -> i64 {
@@ -179,8 +212,9 @@ fn main() -> i64 {
     };
     let arguments = taaj::arguments();
     match &arguments[..] {
-        [flag, path, seconds] if flag == "--paged" => return ask_paged(&files, imaged, path, seconds.parse().unwrap_or(0), false),
-        [flag, path, seconds, load] if flag == "--paged" && load == "load" => return ask_paged(&files, imaged, path, seconds.parse().unwrap_or(0), true),
+        [flag, path, seconds] if flag == "--paged" => return ask_paged(&files, imaged, path, seconds.parse().unwrap_or(0), false, false),
+        [flag, path, seconds, load] if flag == "--paged" && load == "load" => return ask_paged(&files, imaged, path, seconds.parse().unwrap_or(0), true, false),
+        [flag, path, seconds, low] if flag == "--paged" && low == "low" => return ask_paged(&files, imaged, path, seconds.parse().unwrap_or(0), false, true),
         _ => {}
     }
     let mut failed = false;
