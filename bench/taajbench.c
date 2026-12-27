@@ -31,10 +31,12 @@
  *   small_unlink     unlink of each - us a file
  *   big_write        BIG MiB in 64 KiB writes, then fsync - MB/s
  *   big_write_1m     the same in 1 MiB writes - MB/s
- *   append_4k        4 MiB in 4 KiB writes to a new file, then fsync -
- *                    us a write (what one write costs, apart from bytes)
- *   append_12k, append_20k  256 writes of 12 KiB and of 20 KiB the same
- *                    way: either side of TheTaaJ's one-message write
+ *   append_4k        4 MiB in 4 KiB writes to a new file - us a write,
+ *                    the writes alone (what one write costs, apart from
+ *                    bytes); append_4k_fsync, the fsync after them, in us
+ *   append_12k, append_20k  256 writes of 12 KiB (3 MiB) and of 20 KiB
+ *                    (5 MiB) the same way: either side of TheTaaJ's
+ *                    one-message write; and each one's _fsync
  *   big_read         the same file read back in 64 KiB reads - MB/s;
  *                    whatever the system kept of it is used (Linux's page
  *                    cache holds all of it): see big_read_cold
@@ -260,9 +262,10 @@ static int read_all(const char *name, const char *what)
     return 0;
 }
 
-/* BIG MiB written to `name` in writes of `chunk` bytes, then fsync. */
 /* TOTAL bytes written to `name` in writes of `chunk` bytes, then
- * fsync: MB/s, or with `per_write` microseconds a write. */
+ * fsync: MB/s, writes and fsync together. With `per_write`, the writes
+ * alone in microseconds a write (the clock stopped before the fsync),
+ * and the fsync on its own as WHAT_fsync, in microseconds. */
 static int big_write(const char *name, int chunk, long total, const char *what, int per_write)
 {
     int fd = open(name, O_WRONLY | O_CREAT | O_TRUNC, 0644);
@@ -277,17 +280,22 @@ static int big_write(const char *name, int chunk, long total, const char *what, 
             close(fd);
             return 1;
         }
+    double written = now_us();
     if (fsync(fd) != 0) {
         failed("big fsync");
         close(fd);
         return 1;
     }
-    double took = now_us() - start;
+    double synced = now_us();
     close(fd);
-    if (per_write)
-        result(what, took / (double)(total / chunk), "us");
-    else
-        result(what, (double)total / took, "MB/s");
+    if (per_write) {
+        char name_fsync[64];
+        snprintf(name_fsync, sizeof name_fsync, "%s_fsync", what);
+        result(what, (written - start) / (double)(total / chunk), "us");
+        result(name_fsync, synced - written, "us");
+    } else {
+        result(what, (double)total / (synced - start), "MB/s");
+    }
     return 0;
 }
 

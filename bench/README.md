@@ -49,8 +49,8 @@ qemu-system-x86_64 -accel kvm -cpu host -m 2G -smp 2 -display none -no-reboot
 
 - **Boots.** 1 + BOOTS boots of each system. The first is not counted, because it warms the host's cache of the image. A boot is timed from QEMU's start to the shell's prompt, read from the serial line as it arrives (within a few ms).
   - TheTaaJ's prompt is `[shell] ready`, and its desktop is `[display] painted`.
-  - Linux's prompt is root's `:~#` after the login. The harness's own time at syslinux's prompt and the login (from each prompt's arrival to its last key sent, about 20-50 ms) is taken out of Linux's marks and shown as `typed`.
-  - Every byte from COM1 and the virtio console is stamped as it is read. The two are merged a whole line at a time (a line cut short, such as a prompt, after 20 ms of quiet), keeping each line's arrival time.
+  - Linux's prompt is root's `:~#` after the login. The harness's own time at syslinux's prompt and the login (from each prompt's arrival to its last key sent, about 20-50 ms) is taken out of Linux's marks and shown as `typed`. This can favour Linux by up to that time, as OpenRC's work may finish during the wait.
+  - Every byte from COM1 and the virtio console is stamped as it is read. The two are merged a whole line at a time (a line cut short, such as a prompt, after 20 ms of quiet), keeping each line's arrival time. If the other console writes a line before such a cut line ends, its end comes after that line: the cut is kept, not mended. The harness looks only for prompts in cut lines, each by text before any cut.
   - TheTaaJ is booted twice over: with the boot for use (`selftest=quick`, as `make boot-timeline`'s quick ISO) and with the default image, which runs every kernel self-test at boot.
 - **Benchmarks.** One boot, then `taajbench all` 1 + RUNS times. The first run is not counted, because it pays the VM's first touch of its memory. taajbench keeps its result lines and prints them all at the end, so drawing them (TheTaaJ's terminal and display) overlaps no measurement. Each table cell is the median of RUNS runs, with the lowest and highest in brackets and n, the values counted; the results file warns of any n under 5 and lists every `FAILED` line.
 - **Quiet host.** Before every timed boot and run, `run.py` waits until no other QEMU runs on the host. A thread then polls for one every 0.2 s through the whole step, and a step another QEMU overlapped is done again. `run.sh` holds `PERF_LOCK` (flock) for the whole run when it is given.
@@ -65,8 +65,9 @@ qemu-system-x86_64 -accel kvm -cpu host -m 2G -smp 2 -display none -no-reboot
 | small_read | open, read 4 KiB, close |
 | small_unlink | unlink of each |
 | big_write, big_write_1m | 64 MiB in 64 KiB (or 1 MiB) writes, then fsync |
-| append_4k | 4 MiB in 4 KiB writes to a new file, then fsync: microseconds a write |
-| append_12k, append_20k | 256 writes of 12 KiB, of 20 KiB, the same way: on TheTaaJ, either side of a one-message write |
+| append_4k | 4 MiB in 4 KiB writes to a new file: microseconds a write, the writes alone (the clock stops before the fsync) |
+| append_12k, append_20k | 256 writes of 12 KiB (3 MiB), of 20 KiB (5 MiB), the same way: on TheTaaJ, either side of a one-message write |
+| append_4k_fsync, append_12k_fsync, append_20k_fsync | the fsync after each of those, on its own: microseconds |
 | big_read | the file read back in 64 KiB reads, as the system cached it |
 | big_read_cold | Linux only: the same after `drop_caches` |
 | spawn | posix_spawnp of `taajbench exit`, and waitpid |

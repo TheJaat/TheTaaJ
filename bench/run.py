@@ -29,7 +29,11 @@ the host's perf lock.
 The disk is copied (sparse) and flushed to the host's disk before each
 boot, so the copy's writeback does not overlap the timing. The serial
 line and the virtio console are merged a whole line at a time (a line
-cut short is let out once its console is quiet for 20 ms: a prompt).
+cut short is let out once its console is quiet for 20 ms: a prompt). If
+the other console then writes a line before that one's end comes, the
+end follows it: the cut is kept, not mended. The harness reads cut
+lines only as prompts (Linux's `boot:`, `login:`, `:~# `), each by text
+that comes before any cut.
 On error, what was measured so far is still written to the JSON, with
 the error.
 """
@@ -74,11 +78,9 @@ IGNORED = set()
 
 
 def others_running(own):
-    """How many QEMUs run that are not ours (nor --ignore-pid's)."""
-    try:
-        out = subprocess.run(["pgrep", "qemu-system"], capture_output=True, text=True).stdout.split()
-    except OSError:
-        return 0
+    """How many QEMUs run that are not ours (nor --ignore-pid's).
+    Raises if pgrep fails or takes over 5 s: the caller decides."""
+    out = subprocess.run(["pgrep", "qemu-system"], capture_output=True, text=True, timeout=5).stdout.split()
     return len([pid for pid in out if int(pid) not in own and int(pid) not in IGNORED])
 
 
@@ -89,7 +91,12 @@ def wait_quiet_host(own):
     if NO_WAIT:
         return
     waited = 0
-    while others_running(own):
+    while True:
+        try:
+            if not others_running(own):
+                break
+        except (OSError, subprocess.SubprocessError):
+            pass  # could not look: wait and look again
         if waited % 300 == 0:
             print("run: another QEMU runs on the host - waiting before a timed step", flush=True)
         time.sleep(10)
@@ -110,14 +117,21 @@ class Watch:
 
     def _poll(self):
         while not self.stopped.is_set():
-            if not NO_WAIT and others_running(self.own):
+            try:
+                if not NO_WAIT and others_running(self.own):
+                    self.seen = True
+            except Exception:
+                # A look that failed (pgrep hung or missing) proves
+                # nothing: the step is done again.
                 self.seen = True
             self.stopped.wait(0.2)
 
     def stop(self):
+        """Whether another QEMU was seen - or the watch could not tell:
+        a thread that does not end within 10 s counts as one seen."""
         self.stopped.set()
-        self.thread.join()
-        return self.seen
+        self.thread.join(10)
+        return self.seen or self.thread.is_alive()
 
 
 def quiet(own, step):

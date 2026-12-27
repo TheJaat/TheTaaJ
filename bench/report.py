@@ -16,11 +16,11 @@ import math
 import statistics
 import sys
 
-# (key, what it is, unit, higher is better)
+# (key, what it is, unit, higher is better; None: a count, no factor)
 ROWS = [
     ("Boot", None, None, None),
     ("boot:prompt", "QEMU start to the shell's prompt (serial)", "s", False),
-    ("boot:com1_bytes", "bytes the boot wrote to COM1 (an 8250: a VM exit a byte)", "bytes", False),
+    ("boot:com1_bytes", "bytes the boot wrote to COM1 (an 8250: a VM exit a byte)", "bytes", None),
     ("boot:desktop", "QEMU start to the desktop's first frame", "s", False),
     ("boot_full:prompt", "the same, the default image (all self-tests at boot)", "s", False),
     ("File operations", None, None, None),
@@ -31,9 +31,12 @@ ROWS = [
     ("small_unlink", "unlink of a file", "us", False),
     ("big_write", "64 MiB file, 64 KiB writes, then fsync", "MB/s", True),
     ("big_write_1m", "64 MiB file, 1 MiB writes, then fsync", "MB/s", True),
-    ("append_4k", "4 MiB file in 4 KiB writes, then fsync: one write", "us", False),
-    ("append_12k", "the same, 12 KiB writes (TheTaaJ: in the message)", "us", False),
-    ("append_20k", "the same, 20 KiB writes (TheTaaJ: through a memory object)", "us", False),
+    ("append_4k", "4 KiB appends to a new 4 MiB file: one write (fsync not in it)", "us", False),
+    ("append_12k", "the same, 12 KiB appends, 3 MiB (TheTaaJ: in the message)", "us", False),
+    ("append_20k", "the same, 20 KiB appends, 5 MiB (TheTaaJ: through a memory object)", "us", False),
+    ("append_4k_fsync", "the fsync after the 4 KiB appends (4 MiB)", "us", False),
+    ("append_12k_fsync", "the fsync after the 12 KiB appends (3 MiB)", "us", False),
+    ("append_20k_fsync", "the fsync after the 20 KiB appends (5 MiB)", "us", False),
     ("big_read", "64 MiB file read back, as the system caches it", "MB/s", True),
     ("big_read_cold", "the same after dropping the page cache", "MB/s", True),
     ("Program start", None, None, None),
@@ -126,7 +129,7 @@ def main():
         else:
             t, l = summary(series(taaj, key)), summary(series(linux, key))
         factor = None
-        if t and l and t["median"] and l["median"]:
+        if higher is not None and t and l and t["median"] and l["median"]:
             factor = l["median"] / t["median"] if higher else t["median"] / l["median"]
         want = expected["boot" if key.startswith("boot") else "run"]
         for side, got in (("TheTaaJ", t), ("Linux", l)):
