@@ -92,7 +92,8 @@ use gui::glyphs::Glyphs;
 use gui::screen::Layout as Monitors;
 use gui::idle::{Blanker, Input as IdleInput};
 use gui::choosers::{Door, Refusal, Route, Routes, SessionId, SESSIONS_MAX};
-use gui::protocol::{Event, Notice, Open, Request, SessionAnswer};
+use gui::popup::{Kind as PopupKind, Popup, Popups};
+use gui::protocol::{Event, Notice, Open, PopupAsk, Request, SessionAnswer};
 use gui::limits::{Asked, Programs};
 use gui::trusted::{Check, Outcome as Trusted_, Screen as TrustedScreen, Trusted};
 use gui::wm::{Decision, Report as WmReport, Shortcut, MESSAGE_MAX as WM_MESSAGE_MAX};
@@ -1057,6 +1058,9 @@ struct Client {
     /// again for this memory).
     upload: Option<Rect>,
     texture_refused: bool,
+    /// A popup's (k233-popup-1, `gui::popup`): where its content is on
+    /// the desktop - drawn again there when it goes. None for a window.
+    placed: Option<Rect>,
 }
 
 /// A window the GPU draws in an area (k229-compose-1): its content's
@@ -1157,9 +1161,10 @@ const CHOICES_MAX: usize = 4;
 /// and the new manager's copy of the windows lacked some (with WINDOWS_MAX
 /// 32, many-windows-1 raised it to 128). Sized so the whole Hello fits
 /// here even with the channel already full, and a few reports besides:
-/// 272 of 32 bytes, about 11 KiB.
-const WM_HELD: usize = 2 * WINDOWS_MAX + 16;
-const _: () = assert!(WM_HELD >= 2 * WINDOWS_MAX + 2 + 8);
+/// 272 of 32 bytes, about 11 KiB. And one Transient a dialog
+/// (k233-popup-1): 400, about 12.5 KiB.
+const WM_HELD: usize = 3 * WINDOWS_MAX + 16;
+const _: () = assert!(WM_HELD >= 3 * WINDOWS_MAX + 2 + 8);
 
 /// The waits before the windows': messages, keys, windows, the link,
 /// the manager's decisions, pings (6), two each for the five settings
@@ -1456,6 +1461,10 @@ struct Server {
     theme: Theme,
     desktop: Desktop,
     clients: [Option<Client>; WINDOWS_MAX],
+    /// The menus and tool tip open (K233, k233-popup-1): clients, not in
+    /// `desktop` - drawn over the windows, the pointer and the keys
+    /// routed to them here, before the window manager hears of them.
+    popups: Popups,
     /// The terminal's window (K115), while it has one.
     terminal: Option<Id>,
     /// Where the terminal is (`gui::terminal`): its window goes there.
@@ -2296,6 +2305,12 @@ impl Server {
         if bytes.is_some() && self.ime_on && focus.is_some() && focus == self.ime {
             self.ime_credit.earn(gui::ime_credit::PER_KEY, taaj::ticks());
         }
+        // A chain of menus open on it (k233-popup-1): what the window
+        // would hear goes to its top menu.
+        // The chain's root is the window with the desktop's focus, even
+        // with an input method on (k233-popup-1's review): a menu takes
+        // the keys before the input method's window would.
+        let focus = self.popups.keys_to(self.desktop.focus()).or(focus);
         let index = usize::from(code);
         let to = if index >= KEY_CODES {
             0
@@ -3904,6 +3919,7 @@ impl Server {
         if let Some(drag) = &self.drag {
             over.push(self.drag_rect(drag.label.len(), self.pointer_at));
         }
+        over.extend(self.popup_rects());
         let Server { screen, clients, desktop, animations, contrast, .. } = self;
         let windows: Vec<&gui::desktop::Window> = desktop.stack().filter(|w| !w.hidden()).collect();
         let layout = screen.layout;
@@ -4330,7 +4346,7 @@ impl Server {
 
     /// An OPEN request, with the handles it brought: a program's, on
     /// "windows", or the terminal's, on the link (`terminal`).
-    fn open(&mut self, message: &[u8], handles: &[Handle], terminal: bool, door: Door, program: Option<u32>) {
+    fn open(&mut self, message: &[u8], handles: &[Handle], terminal: bool, door: Door, program: Option<u32>, dialog: Option<(Id, (i32, i32))>) {
         let (request, &[channel, memory]) = (Open::decode(message), handles) else {
             for &handle in handles {
                 let _ = taaj::close(handle);
@@ -4371,7 +4387,13 @@ impl Server {
         // The terminal's window goes where the terminal goes, and has no
         // close box: it is closed by its program ending, not by a click.
         // With several monitors, on the pointer's (desktop-k232-1).
-        let at = if terminal { Some(self.terminal_at) } else { self.place_new(request.width, request.height) };
+        // A dialog (k233-popup-1): centred on its parent, worked out by
+        // `popup_request`.
+        let at = match dialog {
+            _ if terminal => Some(self.terminal_at),
+            Some((_, at)) => Some(at),
+            None => self.place_new(request.width, request.height),
+        };
         let (id, mut response) = match self.desktop.open(request.title, request.width, request.height, !terminal, at) {
             Ok(opened) => opened,
             Err(refusal) => {
@@ -4379,7 +4401,7 @@ impl Server {
                 return refuse(refusal.describe());
             }
         };
-        let client = Client { id, channel, memory, pixels, width: request.width, height: request.height, held: RefCell::new(Held::new()), resize_asked: false, attention: false, caret: None, chooser: false, frame: None, gpu: OnGpu::No, frame_held: None, scales: false, scale: 1, scale_next: 1, scale_told: 1, shrunk: None, drops: false, upload: None, texture_refused: false };
+        let client = Client { id, channel, memory, pixels, width: request.width, height: request.height, held: RefCell::new(Held::new()), resize_asked: false, attention: false, caret: None, chooser: false, frame: None, gpu: OnGpu::No, frame_held: None, scales: false, scale: 1, scale_next: 1, scale_told: 1, shrunk: None, drops: false, upload: None, texture_refused: false, placed: None };
         client.send(Event::Opened { id, format: self.screen.format });
         // High contrast already on: the new window's program draws in it
         // from the start (K127).
@@ -4435,6 +4457,20 @@ impl Server {
         // (it has it here already): told it opened, and where the
         // terminal's goes - none of the rest go anywhere in particular.
         self.tell_wm(WmReport::Opened { id, width: request.width, height: request.height, closable: !terminal, at });
+        // A dialog (k233-popup-1): kept above its parent, on both copies.
+        if let Some((parent, _)) = dialog {
+            if self.desktop.set_parent(id, parent) {
+                self.tell_wm(WmReport::Transient { id, parent });
+                let family = self.desktop.bring_to_top(id);
+                response.damage.extend(family.damage.rects().iter().copied());
+                let (child, mother) = (self.desktop.window(id).map(|w| w.frame()), self.desktop.window(parent).map(|w| w.frame()));
+                if let (Some(child), Some(mother)) = (child, mother) {
+                    let centre = |r: Rect| (r.x + r.width as i32 / 2, r.y + r.height as i32 / 2);
+                    let (c, m) = (centre(child), centre(mother));
+                    println!("[display] window {id} is a dialog of window {parent}: centred at ({}, {}), its parent's centre ({}, {})", c.0, c.1, m.0, m.1);
+                }
+            }
+        }
         if !terminal {
             self.keep_window(id);
             if let Some(hold) = &self.hold {
@@ -4505,29 +4541,61 @@ impl Server {
                 self.resized(slot, width, height, handles);
                 return true;
             }
-            Some(Request::Wallpaper { width, height }) => {
+            Some(Request::Wallpaper { width, height }) if self.popups.get(id).is_none() => {
                 self.set_wallpaper(id, width, height, handles);
                 return true;
             }
-            Some(Request::Drag(length)) => {
+            Some(Request::Drag(length)) if self.popups.get(id).is_none() => {
                 self.dragged(id, length, handles);
                 return true;
             }
             // Its pixels a GPU resource (k229-compose-1): its proof comes
             // with it.
-            Some(Request::Buffer(share)) => {
+            Some(Request::Buffer(share)) if self.popups.get(id).is_none() => {
                 self.buffer(slot, share, handles);
                 return true;
             }
             // A file to drag (desktop-k232-1, K233): its one handle.
-            Some(Request::DragFile { writable, name }) => {
+            Some(Request::DragFile { writable, name }) if self.popups.get(id).is_none() => {
                 self.drag_file(id, writable, name, handles);
+                return true;
+            }
+            // A popup or dialog of this window (k233-popup-1): the new
+            // window's channel and memory.
+            Some(Request::Popup(ask)) => {
+                self.popup_request(slot, ask, handles);
                 return true;
             }
             _ => {}
         }
         for &handle in handles {
             let _ = taaj::close(handle);
+        }
+        // A popup's own requests (k233-popup-1): its pixels and its
+        // frames; nothing of a window's - no title bar, no place, no
+        // focus to say anything with.
+        if let Some(rect) = self.popups.get(id).map(|popup| popup.rect) {
+            match Request::decode(&message[..n]) {
+                Some(Request::Damage(rect_in)) => {
+                    let part = match self.clients[slot].as_mut() {
+                        Some(client) => client.shrink(rect_in),
+                        None => rect_in,
+                    };
+                    let part = part.clip(&Rect::new(0, 0, rect.width, rect.height));
+                    self.damage.add(part.offset(rect.x, rect.y));
+                }
+                Some(Request::Frame(serial)) => {
+                    let now = taaj::ticks();
+                    if let Some(client) = self.clients[slot].as_mut() {
+                        if let Some(old) = frames::ask(&mut client.frame, serial, now) {
+                            client.send(Event::Shown { serial: old.serial, outcome: Outcome::Discarded, time: taaj::monotonic_ns(), refresh: frames::REFRESH_NS });
+                            self.frames_answered[Outcome::Discarded as usize] += 1;
+                        }
+                    }
+                }
+                _ => {}
+            }
+            return true;
         }
         let Some(window) = self.desktop.window(id) else { return true };
         let content = window.content;
@@ -4562,7 +4630,7 @@ impl Server {
                     self.key_times.wrote(count);
                 }
             }
-            Some(Request::Copied(_) | Request::Resized { .. } | Request::Wallpaper { .. } | Request::Drag(_) | Request::Buffer(_) | Request::DragFile { .. }) => {} // above
+            Some(Request::Copied(_) | Request::Resized { .. } | Request::Wallpaper { .. } | Request::Drag(_) | Request::Buffer(_) | Request::DragFile { .. } | Request::Popup(_)) => {} // above
             // The scale its next pixels are drawn at (desktop-k232-1).
             // The first says it can draw at any: told its monitor's now.
             Some(Request::Scaled(scale)) => {
@@ -4939,6 +5007,7 @@ impl Server {
             above.push(self.drag_rect(drag.label.len(), self.pointer_at));
         }
         above.extend(self.animations.outlines(self.animated_at));
+        above.extend(self.popup_rects());
         if let Some(arrow) = self.screen.arrow_rect() {
             above.push(arrow);
         }
@@ -5677,7 +5746,7 @@ impl Server {
             self.desktop.set_motion(id, motion);
             self.desktop.set_opacity(id, opacity);
             let s = scale.unwrap_or(1);
-            let mut client = Client { id, channel, memory, pixels, width: pixels_width, height: pixels_height, held: RefCell::new(Held::new()), resize_asked: false, attention: false, caret: None, chooser: false, frame: None, gpu: OnGpu::No, frame_held: None, scales: scale.is_some(), scale: s, scale_next: s, scale_told: s, shrunk, drops: false, upload: None, texture_refused: false };
+            let mut client = Client { id, channel, memory, pixels, width: pixels_width, height: pixels_height, held: RefCell::new(Held::new()), resize_asked: false, attention: false, caret: None, chooser: false, frame: None, gpu: OnGpu::No, frame_held: None, scales: scale.is_some(), scale: s, scale_next: s, scale_told: s, shrunk, drops: false, upload: None, texture_refused: false, placed: None };
             client.shrink(Rect::new(0, 0, pixels_width, pixels_height));
             // Told the display's state, as a new window is after
             // `Opened` - every one, on or off: the program may have had
@@ -5822,7 +5891,7 @@ impl Server {
         let handles = &handles[..given];
         if Open::decode(&message[..n]).is_some() && self.choices[at].window.is_none() && !self.choices[at].answered {
             let before: Vec<Id> = self.clients.iter().flatten().map(|c| c.id).collect();
-            self.open(&message[..n], handles, false, Door::Machine, None);
+            self.open(&message[..n], handles, false, Door::Machine, None, None);
             let opened = self.clients.iter_mut().flatten().find(|c| !before.contains(&c.id)).map(|client| {
                 client.chooser = true;
                 client.id
@@ -6132,7 +6201,8 @@ impl Server {
             println!("[display] drag from window {}: its window closed, nothing dropped", drag.from);
             drag.let_go();
         }
-        if let Some(hold) = &self.hold {
+        // (A popup was never kept.)
+        if let Some(hold) = self.hold.as_ref().filter(|_| client.placed.is_none()) {
             hold.forget(&kept_name(client.id));
             hold.forget(&door_name(client.id));
             hold.forget(&scale_name(client.id));
@@ -6147,9 +6217,25 @@ impl Server {
         if let Some(outline) = self.animations.stop(client.id) {
             self.damage.add(outline);
         }
-        let response = self.desktop.close(client.id);
-        self.tell_wm(WmReport::Closed { id: client.id });
-        self.apply(response);
+        // A popup (k233-popup-1): not the window manager's, nor in the
+        // desktop - only what it covered is drawn again.
+        if let Some(rect) = client.placed {
+            self.damage.add(gui::desktop::with_shadow(rect));
+        } else {
+            let response = self.desktop.close(client.id);
+            self.tell_wm(WmReport::Closed { id: client.id });
+            self.apply(response);
+        }
+        // The popups and dialogs that end with it (k233-popup-1).
+        let ended = self.popups.closed(client.id);
+        self.end_popups(ended);
+        let dialogs: Vec<Id> = self.desktop.stack().filter(|window| window.parent == Some(client.id)).map(|window| window.id).collect();
+        for dialog in dialogs {
+            if let Some(slot) = self.clients.iter().position(|c| c.as_ref().is_some_and(|c| c.id == dialog)) {
+                println!("[display] window {dialog} ends with window {}, its parent", client.id);
+                self.close(slot);
+            }
+        }
     }
 
     /// A report to the window manager (K?-window-manager) - after the
@@ -6176,6 +6262,10 @@ impl Server {
             // A new manager: told the screen as it is - its size, every
             // window bottom first, where it is, and the focus.
             Decision::Hello => {
+                // A new manager, or the screens changed (use_layout says
+                // Hello): the popups end, as the design says.
+                let ended = self.popups.end_all(gui::popup::PARENT);
+                self.end_popups(ended);
                 let screen = self.desktop.screen();
                 self.tell_wm(WmReport::Reset { width: screen.width, height: screen.height, cascaded: self.desktop.cascaded(), menu: self.menu_rows(), desk: self.desktop.desk() });
                 let mut windows = [None; WINDOWS_MAX];
@@ -6203,6 +6293,14 @@ impl Server {
                 }
                 for id in motion.into_iter().flatten() {
                     self.tell_wm(WmReport::Motion { id, on: true });
+                }
+                // Which are dialogs, and whose (k233-popup-1).
+                let mut dialogs = [None; WINDOWS_MAX];
+                for (slot, window) in dialogs.iter_mut().zip(self.desktop.stack().filter(|window| window.parent.is_some())) {
+                    *slot = window.parent.map(|parent| (window.id, parent));
+                }
+                for (id, parent) in dialogs.into_iter().flatten() {
+                    self.tell_wm(WmReport::Transient { id, parent });
                 }
                 if let Some(id) = self.desktop.focus() {
                     self.tell_wm(WmReport::Focused { id });
@@ -6253,6 +6351,11 @@ impl Server {
             Decision::TaskList { open } => self.show_task_list(open),
             Decision::Menu { open } => {
                 println!("[display] menu {}", if open { "opened" } else { "closed" });
+                // Over the windows: their popups end (k233-popup-1).
+                if open {
+                    let ended = self.popups.end_all(gui::popup::PARENT);
+                    self.end_popups(ended);
+                }
                 if open {
                     self.search.clear();
                     // What is installed now (K275): a package put in use
@@ -6741,7 +6844,8 @@ impl Server {
             || (self.desktop.menu_open() && !self.desktop.menu_area().clip(&area).is_empty())
             || (self.desktop.task_list_open() && !self.desktop.task_list_area().clip(&area).is_empty())
             || (!self.notices.is_empty() && !self.notice_area().clip(&area).is_empty())
-            || drag_label.as_ref().is_some_and(|(rect, _)| !rect.clip(&area).is_empty());
+            || drag_label.as_ref().is_some_and(|(rect, _)| !rect.clip(&area).is_empty())
+            || self.popup_rects().any(|rect| !rect.clip(&area).is_empty());
         // By frame and shadow (K231): a window whose shadow alone falls
         // in the area is the top one there too, and its content does
         // not cover the area - so it is all drawn, the shadow with it.
@@ -6761,7 +6865,7 @@ impl Server {
         // when the chosen one is not US (`Keyboard::shown_layout`).
         let shown_layout = self.keyboard.shown_layout();
         {
-            let Server { back, backdrop, theme, desktop, clients, notices, glyphs, format, clock_minute, contrast, search, animations, power, menu, subpixel, latches, .. } = self;
+            let Server { back, backdrop, theme, desktop, clients, notices, glyphs, format, clock_minute, contrast, search, animations, power, menu, subpixel, latches, popups, .. } = self;
             let mut back = back.surface();
             let (mut region, area) = back.region(area);
             let content_of = |id: Id| content(clients, id);
@@ -6852,6 +6956,19 @@ impl Server {
                                 }
                             }
                             None => draw_grip(&mut region, window, theme, -area.x, -area.y),
+                        }
+                    }
+                    // The popups (k233-popup-1), over every window: their
+                    // shadow, no frame, solid.
+                    for popup in popups.drawn() {
+                        if gui::desktop::with_shadow(popup.rect).clip(&area).is_empty() {
+                            continue;
+                        }
+                        if !*contrast {
+                            draw_shadow(&mut region, popup.rect, format, -area.x, -area.y);
+                        }
+                        if let Some(image) = content_of(popup.id) {
+                            region.copy(&image, image.bounds(), popup.rect.x - area.x, popup.rect.y - area.y);
                         }
                     }
                     // The animations' outlines (K231): over the windows,
@@ -7327,12 +7444,18 @@ impl Server {
     fn compose_fullscreen(&mut self, id: Id, area: Rect) {
         let notice_rects: [Rect; NOTICES] = core::array::from_fn(|n| self.notice_rect(n));
         {
-            let Server { back, theme, clients, notices, glyphs, format, .. } = self;
+            let Server { back, theme, clients, notices, glyphs, format, popups, .. } = self;
             let mut back = back.surface();
             let (mut region, area) = back.region(area);
             region.fill(Rect::new(0, 0, area.width, area.height), format.pixel(0, 0, 0));
             if let Some(image) = content(clients, id) {
                 region.copy(&image, image.bounds(), -area.x, -area.y);
+            }
+            // Its popups over it (k233-popup-1): only its can be open.
+            for popup in popups.drawn() {
+                if let Some(image) = content(clients, popup.id).filter(|_| !popup.rect.clip(&area).is_empty()) {
+                    region.copy(&image, image.bounds(), popup.rect.x - area.x, popup.rect.y - area.y);
+                }
             }
             for ((text, _), rect) in notices.iter().zip(notice_rects) {
                 if rect.clip(&area).is_empty() {
@@ -7368,6 +7491,250 @@ impl Server {
         if let Some(client) = self.client(id) {
             client.send(Event::Pointer { x, y, buttons });
         }
+    }
+}
+
+/// Popups and dialogs (K233, k233-popup-1, docs/design/k233-popups.md).
+impl Server {
+    /// Where a popup may go for an anchor at the desktop's column `x`:
+    /// the desk part of its monitor, below the panel's band - or, over a
+    /// window covering the screen, what that window covers (its own
+    /// monitor's screen, k233-popup-1's review).
+    fn popup_room(&self, x: i32, fullscreen: Option<Id>) -> Rect {
+        let screen = self.desktop.screen();
+        if let Some(root) = fullscreen {
+            return self.popup_content(root).unwrap_or(screen);
+        }
+        let top = self.desktop.panel_foot();
+        let (left, width, height) = if self.screen.layout.monitors().len() < 2 {
+            (screen.x, screen.width, screen.height)
+        } else {
+            let monitor = self.screen.layout.at(x);
+            let (width, height) = monitor.desk_size();
+            (monitor.desk_x as i32, width, height)
+        };
+        Rect::new(left, top as i32, width, height.saturating_sub(top))
+    }
+
+    /// Where `id`'s content is, as its popups see it: a popup's place; a
+    /// window covering the screen, at the corner (k125-lock-1); a window
+    /// shown, its content. None put away, on another desk, or gone.
+    fn popup_content(&self, id: Id) -> Option<Rect> {
+        if let Some(popup) = self.popups.get(id) {
+            return Some(popup.rect);
+        }
+        if self.fullscreen.is_some_and(|(on, _, _)| on == id) {
+            let client = self.client(id)?;
+            let (width, height) = gui::screen::logical_of((client.width, client.height), client.scale);
+            return Some(Rect::new(0, 0, width, height));
+        }
+        self.desktop.window(id).filter(|window| !window.hidden()).map(|window| window.content)
+    }
+
+    /// The popups' places with their shadows: what lies over the windows.
+    fn popup_rects(&self) -> impl Iterator<Item = Rect> + '_ {
+        self.popups.drawn().map(|popup| gui::desktop::with_shadow(popup.rect))
+    }
+
+    /// Popups that ended: each told why (POPUP_DONE), then closed - off
+    /// the screen, its channel closed.
+    fn end_popups(&mut self, ended: gui::popup::Ended) {
+        for (id, why) in ended {
+            let Some(slot) = self.clients.iter().position(|c| c.as_ref().is_some_and(|c| c.id == id)) else { continue };
+            if let Some(client) = &self.clients[slot] {
+                client.send(Event::PopupDone(why));
+            }
+            let said = match why {
+                gui::popup::OUTSIDE => "a press outside",
+                gui::popup::PARENT => "its parent changed",
+                _ => "replaced",
+            };
+            println!("[display] popup {id} ended ({said})");
+            self.close(slot);
+        }
+    }
+
+    /// After each batch: the popups' root as it was - focused, where it
+    /// was, as big, shown, covering the screen or not - and no system
+    /// screen up; else every popup ends.
+    fn check_popups(&mut self) {
+        if self.popups.is_empty() {
+            return;
+        }
+        let ended = if self.trusted.active() {
+            self.popups.end_all(gui::popup::PARENT)
+        } else {
+            let root = self.popups.root();
+            let content = root.and_then(|root| self.popup_content(root));
+            let full = root.is_some_and(|root| self.fullscreen.is_some_and(|(on, _, _)| on == root));
+            self.popups.check(self.desktop.focus(), content, full)
+        };
+        self.end_popups(ended);
+    }
+
+    /// `Request::Popup` on window `slot`'s channel, with its handles: a
+    /// menu, tool tip or dialog of that window - answered on the new
+    /// channel (Opened or Refused), as OPEN is.
+    fn popup_request(&mut self, slot: usize, ask: PopupAsk, handles: &[Handle]) {
+        let (Some(parent), &[channel, memory]) = (self.clients[slot].as_ref().map(|client| client.id), handles) else {
+            for &handle in handles {
+                let _ = taaj::close(handle);
+            }
+            return;
+        };
+        let refuse = |why: &str| {
+            let mut answer = [0u8; 80];
+            if let Some(n) = (Event::Refused(why.as_bytes())).encode(&mut answer) {
+                let _ = taaj::send(channel, &answer[..n], &[]);
+            }
+            let _ = taaj::close(channel);
+            let _ = taaj::close(memory);
+            println!("[display] window {parent}: a {} refused - {why}", ask.kind.name());
+        };
+        if !taaj::memory_size(memory).is_ok_and(|size| size >= ask.bytes()) {
+            return refuse("the memory is smaller than the window");
+        }
+        if self.trusted.active() {
+            return refuse("the system's screen is up");
+        }
+        // Counted as its parent's: the same door, program and limits.
+        let door = self.routes.door(parent).unwrap_or(Door::Machine);
+        let program = self.programs.of(parent);
+        if let Err(why) = self.may_open(door, program) {
+            return refuse(&why);
+        }
+        if ask.kind == PopupKind::Dialog {
+            // An ordinary window, through the window manager, centred on
+            // its parent - which must be a window, not a popup.
+            let Some(frame) = self.desktop.window(parent).filter(|_| self.popups.get(parent).is_none()).map(|window| window.frame()) else {
+                return refuse(gui::popup::Refusal::BadParent.describe());
+            };
+            // Never born apart from its family: its parent shown on this
+            // desk (k233-popup-1's review).
+            if !self.desktop.may_take_dialog(parent) {
+                return refuse("its window is put away or on another desk");
+            }
+            // Nor under a window covering the screen, which the dialog
+            // could not be seen over: refused, the simpler rule.
+            if self.fullscreen.is_some_and(|(on, _, _)| on == parent) {
+                return refuse("its window covers the screen");
+            }
+            let (width, height) = (ask.width + 2 * BORDER, ask.height + TITLE_HEIGHT + 2 * BORDER);
+            let room = self.popup_room(frame.x + frame.width as i32 / 2, None);
+            let at = gui::popup::centred(frame, width, height, room);
+            let mut message = [0u8; 64];
+            let Some(n) = (Open { width: ask.width, height: ask.height, title: ask.title }).encode(&mut message) else {
+                return refuse("not a window it can open");
+            };
+            self.open(&message[..n], &[channel, memory], false, door, program, Some((parent, at)));
+            return;
+        }
+        // A menu or tool tip: for the window with the focus, or a menu of
+        // its; never a tool tip's.
+        let root = self.popups.root_of(parent);
+        if self.popups.get(parent).is_some_and(|popup| popup.kind == PopupKind::Tooltip) {
+            return refuse(gui::popup::Refusal::BadParent.describe());
+        }
+        if self.desktop.focus() != Some(root) {
+            return refuse(gui::popup::Refusal::NotFocused.describe());
+        }
+        let (Some(content), Some(root_content)) = (self.popup_content(parent), self.popup_content(root)) else {
+            return refuse(gui::popup::Refusal::NotFocused.describe());
+        };
+        // In its parent's pixels: the desktop's, at its scale.
+        let scale = self.clients[slot].as_ref().map_or(1, |client| client.scale.max(1));
+        let s = scale as i32;
+        let anchor = Rect::new(content.x.saturating_add(ask.x.div_euclid(s)), content.y.saturating_add(ask.y.div_euclid(s)), ask.anchor_width / scale, ask.anchor_height / scale);
+        let Some(anchor) = gui::popup::anchor_in(anchor, content) else {
+            return refuse(gui::popup::Refusal::Outside.describe());
+        };
+        let fullscreen = self.fullscreen.is_some_and(|(on, _, _)| on == root);
+        let room = self.popup_room(anchor.x + anchor.width as i32 / 2, fullscreen.then_some(root));
+        let (width, height) = gui::screen::logical_of((ask.width, ask.height), scale);
+        // Never able to pass for a screen, nor - a tool tip, which a press
+        // goes through - to lay a fake button over another window.
+        if let Err(refusal) = gui::popup::size_allowed(ask.kind, width, height, room) {
+            return refuse(refusal.describe());
+        }
+        let Some(rect) = gui::popup::place(anchor, ask.edge, width, height, room) else {
+            return refuse(gui::popup::Refusal::TooBig.describe());
+        };
+        let Some(free) = self.clients.iter().position(Option::is_none) else { return refuse("no room for another window") };
+        let shrunk = if scale > 1 { Pixels::new(width, height) } else { None };
+        if scale > 1 && shrunk.is_none() {
+            return refuse("no room for another window");
+        }
+        let pixels = match taaj::memory_map(memory, false) {
+            Ok(pixels) => pixels.cast::<u32>().cast_const(),
+            Err(_) => return refuse("the window's memory cannot be read"),
+        };
+        let id = self.desktop.reserve_id();
+        let (ended, release) = match self.popups.open(Popup { id, kind: ask.kind, parent, rect }, root, root_content, fullscreen) {
+            Ok(opened) => opened,
+            Err(refusal) => {
+                let _ = taaj::memory_unmap(pixels.cast_mut().cast());
+                return refuse(refusal.describe());
+            }
+        };
+        let told = self.clients[slot].as_ref().map_or(1, |client| client.scale_told);
+        let scales = self.clients[slot].as_ref().is_some_and(|client| client.scales);
+        let mut client = Client { id, channel, memory, pixels, width: ask.width, height: ask.height, held: RefCell::new(Held::new()), resize_asked: false, attention: false, caret: None, chooser: false, frame: None, gpu: OnGpu::No, frame_held: None, scales, scale, scale_next: scale, scale_told: told, shrunk, drops: false, upload: None, texture_refused: false, placed: Some(rect) };
+        client.shrink(Rect::new(0, 0, ask.width, ask.height));
+        client.send(Event::Opened { id, format: self.screen.format });
+        // Where it went, first: before anything is drawn in it.
+        client.send(Event::Placed { x: (rect.x - content.x).saturating_mul(s), y: (rect.y - content.y).saturating_mul(s) });
+        if self.contrast {
+            client.send(Event::Contrast(true));
+        }
+        if self.light {
+            client.send(Event::Light(true));
+        }
+        if self.subpixel != gui::subpixel::Subpixel::Grey {
+            client.send(Event::Subpixel(self.subpixel));
+        }
+        if self.reader {
+            client.send(Event::Reader(true));
+        }
+        self.clients[free] = Some(client);
+        self.routes.opened(id, door);
+        if let Some(program) = program {
+            self.programs.opened(program, id);
+        }
+        println!("[display] popup {id} ({}) of window {parent} opened, {width}x{height} at ({}, {})", ask.kind.name(), rect.x, rect.y);
+        self.damage.add(gui::desktop::with_shadow(rect));
+        self.end_popups(ended);
+        // A press held when the first menu opened: the manager hears it
+        // let go (its copy and the parent see the release); the rest of
+        // it is the chain's.
+        // A window covering the screen hears the pointer itself, not
+        // through the manager: it is told (k233-popup-1's review: its
+        // button stuck down). The rest of the press is the chain's, so
+        // last_buttons stays as it is - the chain sees the release.
+        let (x, y) = self.pointer_at;
+        match release {
+            Some(gui::popup::Release::Manager) => self.tell_wm(WmReport::Pointer { x, y, buttons: 0 }),
+            Some(gui::popup::Release::Fullscreen(id)) => self.fullscreen_pointer(id, x, y, 0, true),
+            None => {}
+        }
+    }
+
+    /// The pointer while popups are open: true if they took it - the
+    /// window manager is not told.
+    /// Every report goes through `Popups::pointer`, which keeps the
+    /// buttons held - a menu opened under a held press needs them.
+    fn popup_pointer(&mut self, x: i32, y: i32, buttons: u8, wheel: i8) -> bool {
+        let pointed = self.popups.pointer(x, y, buttons);
+        self.end_popups(pointed.ended);
+        if let Some((id, x, y)) = pointed.to {
+            if let Some(client) = self.client(id) {
+                let (x, y) = client.to_pixels(x, y);
+                match wheel {
+                    0 => client.send(Event::Pointer { x, y, buttons }),
+                    clicks => client.send(Event::Wheel { x, y, clicks }),
+                }
+            }
+        }
+        pointed.taken
     }
 }
 
@@ -7565,6 +7932,7 @@ fn main() -> i64 {
         trusted: Trusted::new(salt(), |input| crypto::sha2::sha256(input)),
         checker: None,
         programs: Programs::default(),
+        popups: Popups::new(),
         window_limit: gui::limits::PROGRAM_DEFAULT,
         limit_setting: None,
         fullscreen: None,
@@ -7904,7 +8272,7 @@ fn main() -> i64 {
                             server.refuse_session(&handles[..given], gui::protocol::SESSION_NOT_REGISTRATION);
                         }
                         Ok((n, given)) => {
-                            server.open(&message[..n], &handles[..given], on_link, Door::Machine, None);
+                            server.open(&message[..n], &handles[..given], on_link, Door::Machine, None, None);
                             // A new window: wait again with its channel.
                             break;
                         }
@@ -8017,7 +8385,7 @@ fn main() -> i64 {
                         Ok((n, 0)) => server.notice(&message[..n]),
                         Ok((n, given)) if gui::protocol::is_session(&message[..n]) => server.register_session(Door::Session(id), &handles[..given]),
                         Ok((n, given)) => {
-                            server.open(&message[..n], &handles[..given], false, Door::Session(id), None);
+                            server.open(&message[..n], &handles[..given], false, Door::Session(id), None, None);
                             break;
                         }
                         // Every program that had it let go of it: not
@@ -8051,7 +8419,7 @@ fn main() -> i64 {
                             server.refuse_session(&handles[..given], gui::protocol::SESSION_NOT_REGISTRATION);
                         }
                         Ok((n, given)) => {
-                            server.open(&message[..n], &handles[..given], false, Door::Machine, Some(id));
+                            server.open(&message[..n], &handles[..given], false, Door::Machine, Some(id), None);
                             break;
                         }
                         // Every program that had it let go of it.
@@ -8111,6 +8479,9 @@ fn main() -> i64 {
         // The animations' frame (K231), after the batch: what they draw
         // at this moment, whatever moments were missed (`gui::animation`:
         // skipped, never caught up) - and the input was all taken first.
+        // The popups' root looked at first (k233-popup-1): whatever this
+        // batch did to it ends them.
+        server.check_popups();
         let animated = (!server.animations.is_empty()).then(|| {
             let now = taaj::monotonic_ns();
             server.animated_at = now;
@@ -8373,6 +8744,11 @@ impl Server {
         if self.trusted.active() {
             return;
         }
+        // A chain of menus open (k233-popup-1): theirs, or nobody's.
+        if self.popup_pointer(mouse.x, mouse.y, mouse.buttons(), wheel) {
+            self.last_buttons = mouse.buttons();
+            return;
+        }
         // A window covering the screen (k125-lock-1): its, directly.
         if let Some((id, _, _)) = self.fullscreen {
             let changed = mouse.buttons() != self.last_buttons;
@@ -8482,7 +8858,7 @@ impl Server {
         self.release_frames(None, false);
         for client in self.clients.iter_mut().flatten() {
             let Some(asked) = client.frame else { continue };
-            let seen = !blank && self.desktop.window(client.id).is_some_and(|window| !window.hidden());
+            let seen = !blank && (self.desktop.window(client.id).is_some_and(|window| !window.hidden()) || self.popups.get(client.id).is_some());
             if let Some(outcome) = frames::answer(asked, now, drew, seen, damage_waiting) {
                 client.frame = None;
                 if let (Outcome::Shown, Some(serial), true) = (outcome, presented, blitted.contains(&client.id)) {
@@ -8511,7 +8887,7 @@ impl Server {
                 // A held answer (k229-compose-1): by its time at the latest.
                 let held = client.frame_held.map(|held| held.since + gui::compose::HELD_TICKS);
                 let Some(asked) = client.frame else { return held };
-                let seen = !blank && self.desktop.window(client.id).is_some_and(|window| !window.hidden());
+                let seen = !blank && (self.desktop.window(client.id).is_some_and(|window| !window.hidden()) || self.popups.get(client.id).is_some());
                 Some(held.map_or(frames::due(asked, seen), |held| held.min(frames::due(asked, seen))))
             })
             .min()

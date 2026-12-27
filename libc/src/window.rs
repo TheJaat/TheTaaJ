@@ -32,7 +32,7 @@ use core::ffi::{c_char, c_int, CStr};
 use core::ptr;
 use core::sync::atomic::Ordering;
 use gfx::Rect;
-use gui::protocol::{Event, CLIPBOARD_MAX, SIZE_MAX, TITLE_MAX};
+use gui::protocol::{Event, PopupAsk, Request, CLIPBOARD_MAX, SIZE_MAX, TITLE_MAX};
 use taaj::sync::Mutex;
 use taaj::window::{Window, WindowError, MESSAGE};
 use taaj::Error;
@@ -63,6 +63,10 @@ pub mod kind {
     // 17, after BUFFERED's 16 (k229-blend-1), said in the header as an
     // explicit `= 17` (k275-chooser-1).
     pub const CHOSEN: c_int = 17;
+    // 18 and 19 (k233-popup-1): 17 is CHOSEN, the file chooser's
+    // (k275-chooser-1), which reached the combined branch first.
+    pub const POPUP_DONE: c_int = 18;
+    pub const PLACED: c_int = 19;
 }
 
 /// TAAJ_WINDOW_CHOOSER_TITLE_MAX and _NAME_MAX.
@@ -312,10 +316,49 @@ pub unsafe extern "C" fn taaj_window_open(title: *const c_char, width: u32, heig
     // SAFETY: the caller's.
     let title = unsafe { title_bytes(title) };
     match Window::open(title, width, height) {
-        Ok(window) => {
-            let buffer = vec![0u8; MESSAGE].into_boxed_slice().try_into().expect("MESSAGE bytes");
-            Box::into_raw(Box::new(CWindow { window, buffer, key_at: 0, key_end: 0, resize_asked: false, copy_asked: false, paste: None, choice: Choice::Idle, picked: None, file: None, taken: false, fd: -1 }))
+        Ok(window) => made(window),
+        Err(error) => {
+            if let WindowError::Refused(words, length) = error {
+                *REFUSED.lock() = (words, length.min(words.len()));
+            }
+            fail(window_errno(&error), ptr::null_mut())
         }
+    }
+}
+
+/// A CWindow around a window just opened.
+fn made(window: Window) -> *mut CWindow {
+    let buffer = vec![0u8; MESSAGE].into_boxed_slice().try_into().expect("MESSAGE bytes");
+    Box::into_raw(Box::new(CWindow { window, buffer, key_at: 0, key_end: 0, resize_asked: false, copy_asked: false, paste: None, choice: Choice::Idle, picked: None, file: None, taken: false, fd: -1 }))
+}
+
+/// taaj_window_popup's arguments as the request they make (k233-popup-1):
+/// None if out of range - a kind or edge not known, a size of 0 or past
+/// SIZE_MAX, an anchor side past SIZE_MAX, a dialog with an edge.
+pub fn popup_ask(kind: c_int, edge: c_int, x: i32, y: i32, anchor: (u32, u32), size: (u32, u32), title: &[u8]) -> Option<PopupAsk<'_>> {
+    let kind = gui::popup::Kind::from_byte(u8::try_from(kind).ok()?)?;
+    let edge = gui::popup::Edge::from_byte(u8::try_from(edge).ok()?)?;
+    let ask = PopupAsk { kind, edge, x, y, anchor_width: anchor.0, anchor_height: anchor.1, width: size.0, height: size.1, title };
+    // The request's own checks: what it can say is what is taken.
+    Request::Popup(ask).encode(&mut [0u8; 64]).map(|_| ask)
+}
+
+/// # Safety
+/// `parent` is NULL or from taaj_window_open or taaj_window_popup, not
+/// closed before; `title` is NULL or a string ended with a 0.
+#[no_mangle]
+pub unsafe extern "C" fn taaj_window_popup(parent: *mut CWindow, kind: c_int, edge: c_int, x: i32, y: i32, anchor_width: u32, anchor_height: u32, width: u32, height: u32, title: *const c_char) -> *mut CWindow {
+    // SAFETY: the caller's.
+    let Some(parent) = (unsafe { parent.as_ref() }) else {
+        return fail(EINVAL, ptr::null_mut());
+    };
+    // SAFETY: the caller's.
+    let title = unsafe { title_bytes(title) };
+    let Some(ask) = popup_ask(kind, edge, x, y, (anchor_width, anchor_height), (width, height), title) else {
+        return fail(EINVAL, ptr::null_mut());
+    };
+    match parent.window.popup(&ask) {
+        Ok(window) => made(window),
         Err(error) => {
             if let WindowError::Refused(words, length) = error {
                 *REFUSED.lock() = (words, length.min(words.len()));
@@ -774,6 +817,15 @@ pub unsafe extern "C" fn taaj_window_event(window: *mut CWindow, event: *mut Win
                         kind::CHOSEN
                     }
                 },
+                // k233-popup-1: a popup's end, and where it went.
+                Event::PopupDone(why) => {
+                    u.on = c_int::from(why);
+                    kind::POPUP_DONE
+                }
+                Event::Placed { x, y } => {
+                    u.pointer = Pointer { x, y, buttons: 0 };
+                    kind::PLACED
+                }
                 _ => kind::OTHER,
             };
         };

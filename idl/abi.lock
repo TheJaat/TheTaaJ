@@ -1064,3 +1064,8 @@ wlan 5 JoinOpen 8 ssid:bytes8 keep:u8 &answer
 wlan 5 Simulate 9 action:text &answer
 wlan 5 JoinEnterprise 10 ssid:bytes8 identity:text8 server_name:text8 key:text8 ca_length:u16 certificates:bytes &answer
 wlan 5 JoinPassword 11 ssid:bytes8 identity:text8 server_name:text8 method:u8 ca_length:u16 ca_and_password:bytes &answer
+window 1 Popup 24 kind:u8 edge:u8 x:u32 y:u32 anchor_width:u16 anchor_height:u16 width:u16 height:u16 title:bytes &channel &memory
+window 1 Redraw reply kind:u8
+window 1 Subpixel reply kind:u8 way:u8
+window 1 PopupDone reply kind:u8 why:u8
+window 1 Placed reply kind:u8 x:u32 y:u32
