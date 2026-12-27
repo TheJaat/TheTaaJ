@@ -14,7 +14,7 @@
 //!     As Run, with no command - on a terminal if one was given, else
 //!     reading its input.
 //!
-//! The host key (`HostKey`) is a seed held here - sshd-2's personal
+//! A host key (`HostKey`) is a key held here - sshd-2's personal
 //! sshd, its key file - or a signer that holds the key elsewhere and
 //! signs each exchange hash on request: the machine's sshd, whose key
 //! keyd keeps (K185 step 7, T3; `keyring.host`). A signer that cannot
@@ -38,12 +38,12 @@
 //! What it speaks is the client's (lib.rs): the same key exchange
 //! methods, the strict one against Terrapin, ciphers and host key type;
 //! a new key exchange whenever the client asks; publickey with
-//! ssh-ed25519. What it does not: asking for a new exchange itself;
+//! ssh-ed25519 or ecdsa-sha2-nistp256 (ssh-ecdsa-1), whose host keys
+//! may be both: `ServerConfig::hosts`. What it does not: asking for a new exchange itself;
 //! other methods (password, keyboard-interactive); subsystems (sftp);
 //! forwarding; signals and breaks; the client's environment (env, as
 //! OpenSSH's default AcceptEnv); more than one channel.
 
-use alloc::boxed::Box;
 use alloc::collections::VecDeque;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -51,7 +51,7 @@ use alloc::vec::Vec;
 use crypto::{ct, Suite};
 
 use crate::kex::{self, Cipher, Negotiated, KEXINIT, KEX_ECDH_INIT, KEX_ECDH_REPLY, NEWKEYS};
-use crate::keys::{self, Identity};
+use crate::keys::PublicKey;
 use crate::packet::{Direction, Keys, Random};
 use crate::wire::{self, Reader};
 use crate::*;
@@ -78,58 +78,37 @@ pub const AUTH_TRIES_MAX: u32 = 6;
 
 /// What signs a key exchange for a host key kept somewhere else
 /// (sshd-k7, T3): keyd, through `keyring.host`. The key never comes
-/// here; only H goes out, and its signature comes back.
-pub trait HostSigner: Send {
-    /// The host key's Ed25519 public key. Asked at each exchange, just
-    /// before `sign`: a signer that had to reach its key again may find
-    /// another key, and the reply must name the key that signed.
-    fn public(&mut self) -> Option<[u8; 32]>;
-    /// The Ed25519 signature of `h`, the exchange hash (32 bytes for
-    /// curve25519-sha256 and mlkem768x25519-sha256), or None if it could
-    /// not be made: the exchange then ends, said to the client.
-    fn sign(&mut self, h: &[u8]) -> Option<[u8; 64]>;
-}
+/// here; only H goes out, and its signature comes back. The same trait
+/// as a user's key kept elsewhere (ssh-ecdsa-1: `keys::Signer`).
+pub use crate::keys::Signer as HostSigner;
 
-/// The host key: held here, or signing elsewhere.
-pub enum HostKey {
-    /// A key held in this process (sshd-2's `-h FILE`, the tests).
-    Seed(Identity),
-    /// A key kept by another program, asked to sign (the machine's sshd).
-    Signer(Box<dyn HostSigner>),
-}
-
-impl From<Identity> for HostKey {
-    fn from(identity: Identity) -> HostKey {
-        HostKey::Seed(identity)
-    }
-}
-
-impl HostKey {
-    /// The public key: a seed's, or the signer's now.
-    fn public(&mut self) -> Option<[u8; 32]> {
-        match self {
-            HostKey::Seed(identity) => Some(identity.public),
-            HostKey::Signer(signer) => signer.public(),
-        }
-    }
-
-    /// `h` signed by the key whose public key is `public`. A signer's
-    /// signature is checked against it before it is sent: one made by
-    /// another key (reached again in between), or not a signature at
-    /// all, is None - a reply no client would take is not sent.
-    fn sign<S: Suite>(&mut self, public: &[u8; 32], h: &[u8]) -> Option<[u8; 64]> {
-        match self {
-            HostKey::Seed(identity) => Some(S::ed25519_sign(&identity.seed, h)),
-            HostKey::Signer(signer) => signer.sign(h).filter(|signature| S::ed25519_verify(public, h, signature).is_ok()),
-        }
-    }
-}
+/// A host key: held here (an Ed25519 or a P-256 key file, the tests), or
+/// signing elsewhere (the machine's sshd: keyd). Signing's checks are a
+/// host key's: a signer's signature is checked against its public key
+/// before it is sent, so a reply no client would take is not sent.
+pub type HostKey = crate::keys::Signing;
 
 pub struct ServerConfig {
-    /// The host key, which signs each key exchange.
-    pub host: HostKey,
+    /// The host keys, in the order the server prefers them, which sign
+    /// each key exchange: the one whose type the client's KEXINIT
+    /// chooses (ssh-ecdsa-1). A second key of a type already listed is
+    /// never used.
+    pub hosts: Vec<HostKey>,
     /// The seed of every random byte the connection uses.
     pub random: [u8; 32],
+}
+
+impl ServerConfig {
+    /// The host key types the server's KEXINIT names, in its order.
+    fn host_key_types(&self) -> String {
+        let mut types: Vec<&'static str> = Vec::new();
+        for host in &self.hosts {
+            if !types.contains(&host.algorithm()) {
+                types.push(host.algorithm());
+            }
+        }
+        types.join(",")
+    }
 }
 
 /// What the server waits for its caller to answer (`Server::answer`).
@@ -140,7 +119,7 @@ pub enum Question {
     /// for a caller that has someone else decide (sshd-4: logind checks
     /// them again itself); None: it only asks whether the key would do,
     /// and signs next if told yes.
-    Login { user: String, key: [u8; 32], proof: Option<Proof> },
+    Login { user: String, key: PublicKey, proof: Option<Proof> },
     /// Run `command` (bytes, as the client sent them) for the user who
     /// logged in?
     Run { command: Vec<u8> },
@@ -159,7 +138,8 @@ pub enum Question {
 /// to log in with it (RFC 4252 7; TheJat-WSL's T8 b in k185-design):
 /// `signed` is exactly the bytes the client signed - string(session id),
 /// then the USERAUTH_REQUEST's payload up to its signature - and
-/// `signature` the Ed25519 signature over them, already checked here.
+/// `signature` the key's signature over them, already checked here: 64
+/// raw bytes, Ed25519's or ECDSA's r || s over SHA-256 (ssh-ecdsa-1).
 /// Passed on whole so that a program that does not trust the one holding
 /// the connection (logind, against sshd) can check every field and the
 /// signature itself: `users::remote::check_proof` takes these bytes.
@@ -210,6 +190,8 @@ enum Rekey {
 
 pub struct Server<S: Suite> {
     config: ServerConfig,
+    /// The host key types our KEXINIT names (ssh-ecdsa-1).
+    host_keys: String,
     state: State,
     error: Option<Error>,
     random: Random<S>,
@@ -266,8 +248,10 @@ impl<S: Suite> Server<S> {
     /// A connection, its first bytes (our version and KEXINIT) ready.
     pub fn new(config: ServerConfig) -> Server<S> {
         let mut random = Random::new(config.random);
-        let server_init = kex::server_kexinit(&random.array());
+        let host_keys = config.host_key_types();
+        let server_init = kex::server_kexinit(&random.array(), &host_keys);
         let mut server = Server {
+            host_keys,
             config,
             state: State::Version,
             error: None,
@@ -591,7 +575,7 @@ impl<S: Suite> Server<S> {
         }
         match (self.state, kind) {
             (State::KexInit, KEXINIT) => {
-                let negotiated = kex::negotiate_server(payload)?;
+                let negotiated = kex::negotiate_server(payload, &self.host_keys)?;
                 if negotiated.strict && self.stray {
                     return Err(Error::Unexpected(IGNORE));
                 }
@@ -659,9 +643,9 @@ impl<S: Suite> Server<S> {
     /// The client's KEXINIT after the first exchange: ours again, with a
     /// new cookie. Strict or not stays the first exchange's.
     fn rekey_init(&mut self, payload: &[u8]) -> Result<(), Error> {
-        let mut negotiated = kex::negotiate_server(payload)?;
+        let mut negotiated = kex::negotiate_server(payload, &self.host_keys)?;
         negotiated.strict = self.strict();
-        self.server_init = kex::server_kexinit(&self.random.array());
+        self.server_init = kex::server_kexinit(&self.random.array(), &self.host_keys);
         let init = self.server_init.clone();
         self.packet(&init);
         self.agreed(negotiated, payload);
@@ -684,20 +668,21 @@ impl<S: Suite> Server<S> {
         let (server_share, mut k) = shared?;
         // H covers the host key's blob, so the key is asked for first,
         // then H signed with it (a signer: checked to be that key's).
-        let Some(public) = self.config.host.public() else {
+        // The key of the type agreed (ssh-ecdsa-1): the first so listed.
+        let host = self.config.hosts.iter_mut().find(|host| host.algorithm() == negotiated.host_key).expect("agreed from our own list");
+        let Some(public) = host.public() else {
             ct::wipe(&mut k);
             return Err(Error::HostKeyFailed);
         };
-        let host_blob = keys::blob(&public);
+        let host_blob = public.blob();
         let h = kex::exchange_hash::<S>(self.client_version.as_bytes(), VERSION.as_bytes(), &self.client_init, &self.server_init, &host_blob, client_share, &server_share, &k);
-        let Some(host_signature) = self.config.host.sign::<S>(&public, &h) else {
+        // RFC 5656 6.2.1: ECDSA signs SHA-256(H) - the signer hashes.
+        let Some(host_signature) = host.sign::<S>(&public, &h) else {
             ct::wipe(&mut k);
             return Err(Error::HostKeyFailed);
         };
         let session_id = *self.session_id.get_or_insert(h);
-        let mut signature = Vec::new();
-        wire::string(&mut signature, keys::ED25519.as_bytes());
-        wire::string(&mut signature, &host_signature);
+        let signature = public.signature_blob(&host_signature);
         let mut reply = alloc::vec![KEX_ECDH_REPLY];
         wire::string(&mut reply, &host_blob);
         wire::string(&mut reply, &server_share);
@@ -736,7 +721,8 @@ impl<S: Suite> Server<S> {
         }
     }
 
-    /// USERAUTH_REQUEST (RFC 4252): publickey with an Ed25519 key, its
+    /// USERAUTH_REQUEST (RFC 4252): publickey with an Ed25519 or an ECDSA
+    /// P-256 key (ssh-ecdsa-1), the name of its algorithm the blob's, its
     /// signature checked here, the key's worth asked of the caller; any
     /// other method refused.
     fn authenticate(&mut self, payload: &[u8]) -> Result<(), Error> {
@@ -763,7 +749,8 @@ impl<S: Suite> Server<S> {
                 let signed = r.boolean()?;
                 let algorithm = r.string()?;
                 let blob = r.string()?;
-                let key = if algorithm == keys::ED25519.as_bytes() { keys::from_blob(blob) } else { None };
+                // The algorithm named must be the blob's own type.
+                let key = PublicKey::from_blob(blob).filter(|key| key.algorithm().as_bytes() == algorithm);
                 let Some(key) = key else { return self.refuse() };
                 let proof = if signed {
                     // The reader started after the message's kind.
@@ -775,11 +762,7 @@ impl<S: Suite> Server<S> {
                     let mut data = Vec::new();
                     wire::string(&mut data, &self.session_id.expect("the exchange made it"));
                     data.extend_from_slice(&payload[..before]);
-                    let mut s = Reader::new(signature);
-                    let good = (s.string().ok() == Some(keys::ED25519.as_bytes()))
-                        .then(|| s.fixed::<64>().ok())
-                        .flatten()
-                        .filter(|signature| s.end().is_ok() && S::ed25519_verify(&key, &data, signature).is_ok());
+                    let good = key.read_signature(signature).filter(|signature| key.verify::<S>(&data, signature));
                     let Some(signature) = good else { return self.refuse() };
                     // Kept whole for the caller (sshd-4 hands it to
                     // logind): the bytes as signed, not rebuilt later.
@@ -796,13 +779,13 @@ impl<S: Suite> Server<S> {
     }
 
     /// The caller's answer about a key.
-    fn login(&mut self, key: [u8; 32], signed: bool, yes: bool) -> Result<(), Error> {
+    fn login(&mut self, key: PublicKey, signed: bool, yes: bool) -> Result<(), Error> {
         match (yes, signed) {
             (false, _) => self.refuse(),
             (true, false) => {
                 let mut out = alloc::vec![USERAUTH_PK_OK];
-                wire::string(&mut out, keys::ED25519.as_bytes());
-                wire::string(&mut out, &keys::blob(&key));
+                wire::string(&mut out, key.algorithm().as_bytes());
+                wire::string(&mut out, &key.blob());
                 self.packet(&out);
                 Ok(())
             }

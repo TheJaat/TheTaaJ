@@ -5,7 +5,10 @@
 //! method and cipher by turn (the server's configuration names one);
 //! a command's output, its errors and its exit status; output larger
 //! than the window (the room given back as it is read), input larger
-//! than the server's; a key the server does not know, refused.
+//! than the server's; a key the server does not know, refused. ECDSA on
+//! P-256 (ssh-ecdsa-1): sshd's ecdsa-sha2-nistp256 host key, when it is
+//! the only type sshd offers, checked here; an ECDSA user key from a
+//! file and one signing elsewhere (as keyd's does) let in by sshd.
 //!
 //! Passed over, and said so, where there is no sshd: `SSHD` names one,
 //! else /usr/sbin/sshd.
@@ -17,6 +20,7 @@ use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use crypto::{Ours, Suite};
+use ssh::keys::{PublicKey, Signing};
 use ssh::{Client, Config, Error, Exit};
 
 fn sshd() -> Option<PathBuf> {
@@ -38,7 +42,8 @@ struct Sshd {
     child: Child,
     port: u16,
     directory: PathBuf,
-    host_public: [u8; 32],
+    host_public: PublicKey,
+    host_ecdsa: PublicKey,
 }
 
 impl Drop for Sshd {
@@ -50,12 +55,57 @@ impl Drop for Sshd {
 }
 
 fn keygen(path: &Path) {
-    let status = Command::new("ssh-keygen").args(["-q", "-t", "ed25519", "-N", "", "-C", "ssh-1 test", "-f"]).arg(path).status().expect("ssh-keygen");
+    keygen_type(path, &["-t", "ed25519"]);
+}
+
+/// A key of the type `kind` gives (ssh-keygen's -t and -b).
+fn keygen_type(path: &Path, kind: &[&str]) {
+    let status = Command::new("ssh-keygen").arg("-q").args(kind).args(["-N", "", "-C", "ssh-1 test", "-f"]).arg(path).status().expect("ssh-keygen");
     assert!(status.success());
 }
 
-fn read_identity(path: &Path) -> ssh::keys::Identity {
-    ssh::keys::private_key::<Ours>(&std::fs::read_to_string(path).unwrap()).unwrap()
+fn read_identity(path: &Path) -> Signing {
+    ssh::keys::any_private_key::<Ours>(&std::fs::read_to_string(path).unwrap()).unwrap().into()
+}
+
+/// A public key file's key, as ssh-keygen wrote it.
+fn read_public(path: &Path) -> PublicKey {
+    let text = std::fs::read_to_string(path).unwrap();
+    let data = text.split_whitespace().nth(1).unwrap();
+    PublicKey::from_blob(&ssh::keys::unbase64(data).unwrap()).unwrap()
+}
+
+/// A P-256 key kept elsewhere (as keyd keeps it): asked for its point
+/// and to sign, the scalar never handed over. `wrong`: it signs with
+/// another key than the one it names.
+struct Kept {
+    private: [u8; 32],
+    public: PublicKey,
+    wrong: bool,
+}
+
+impl ssh::Signer for Kept {
+    fn algorithm(&self) -> &'static str {
+        ssh::keys::ECDSA_P256
+    }
+
+    fn public(&mut self) -> Option<PublicKey> {
+        Some(self.public)
+    }
+
+    fn sign(&mut self, data: &[u8]) -> Option<[u8; 64]> {
+        let mut private = self.private;
+        private[31] ^= u8::from(self.wrong);
+        Ours::ecdsa_p256_sign(&private, &Ours::sha256(data), crypto::rsa::Digest::Sha256).ok()
+    }
+}
+
+/// The P-256 scalar of an ECDSA key file, for `Kept`.
+fn kept(path: &Path, wrong: bool) -> Signing {
+    match ssh::keys::any_private_key::<Ours>(&std::fs::read_to_string(path).unwrap()).unwrap() {
+        ssh::keys::PrivateKey::P256(identity) => Signing::Signer(Box::new(Kept { private: identity.private, public: PublicKey::P256(identity.public), wrong })),
+        other => panic!("not an ECDSA key: {other:?}"),
+    }
 }
 
 impl Sshd {
@@ -67,23 +117,28 @@ impl Sshd {
         keygen(&directory.join("host"));
         keygen(&directory.join("user"));
         keygen(&directory.join("stranger"));
-        std::fs::copy(directory.join("user.pub"), directory.join("authorized_keys")).unwrap();
+        keygen_type(&directory.join("host_ecdsa"), &["-t", "ecdsa", "-b", "256"]);
+        keygen_type(&directory.join("user_ecdsa"), &["-t", "ecdsa", "-b", "256"]);
+        keygen_type(&directory.join("stranger_ecdsa"), &["-t", "ecdsa", "-b", "256"]);
+        let authorized = std::fs::read_to_string(directory.join("user.pub")).unwrap() + &std::fs::read_to_string(directory.join("user_ecdsa.pub")).unwrap();
+        std::fs::write(directory.join("authorized_keys"), authorized).unwrap();
         let port = free_port();
         let config = format!(
-            "Port {port}\nListenAddress 127.0.0.1\nHostKey {d}/host\nAuthorizedKeysFile {d}/authorized_keys\nPidFile {d}/sshd.pid\n\
+            "Port {port}\nListenAddress 127.0.0.1\nHostKey {d}/host\nHostKey {d}/host_ecdsa\nAuthorizedKeysFile {d}/authorized_keys\nPidFile {d}/sshd.pid\n\
              PasswordAuthentication no\nKbdInteractiveAuthentication no\nUsePAM no\nStrictModes no\nLogLevel VERBOSE\n{options}\n",
             d = directory.display()
         );
         std::fs::write(directory.join("sshd_config"), config).unwrap();
         let log = std::fs::File::create(directory.join("sshd.log")).unwrap();
         let child = Command::new(sshd).arg("-D").arg("-e").arg("-f").arg(directory.join("sshd_config")).stdin(Stdio::null()).stdout(log.try_clone().unwrap()).stderr(log).spawn().expect("sshd");
-        let host_public = read_identity(&directory.join("host")).public;
+        let host_public = read_public(&directory.join("host.pub"));
+        let host_ecdsa = read_public(&directory.join("host_ecdsa.pub"));
         let deadline = Instant::now() + Duration::from_secs(10);
         while TcpStream::connect(("127.0.0.1", port)).is_err() {
             assert!(Instant::now() < deadline, "sshd did not listen: {}", std::fs::read_to_string(directory.join("sshd.log")).unwrap_or_default());
             std::thread::sleep(Duration::from_millis(50));
         }
-        Sshd { child, port, directory, host_public }
+        Sshd { child, port, directory, host_public, host_ecdsa }
     }
 
     fn log(&self) -> String {
@@ -104,10 +159,14 @@ fn user() -> String {
 
 /// `command` on `sshd` with `key`, `input` written to it.
 fn run<S: Suite>(sshd: &Sshd, key: &str, command: &str, input: &[u8]) -> Result<Ran, Error> {
-    let identity = read_identity(&sshd.directory.join(key));
+    run_with::<S>(sshd, read_identity(&sshd.directory.join(key)), sshd.host_public, command, input)
+}
+
+/// `run` with our key given, and the host key sshd is to show.
+fn run_with<S: Suite>(sshd: &Sshd, identity: Signing, host: PublicKey, command: &str, input: &[u8]) -> Result<Ran, Error> {
     let mut random = [0u8; 32];
     std::fs::File::open("/dev/urandom").unwrap().read_exact(&mut random).unwrap();
-    let mut client = Client::<S>::new(Config { user: user(), command: command.to_string(), identity, random });
+    let mut client = Client::<S>::new(Config { user: user(), command: command.to_string(), identity, random, host_keys: ssh::kex::host_key_order(&[host.algorithm()]) });
     let mut stream = TcpStream::connect(("127.0.0.1", sshd.port)).unwrap();
     stream.set_read_timeout(Some(Duration::from_millis(20))).unwrap();
     let deadline = Instant::now() + Duration::from_secs(30);
@@ -117,7 +176,7 @@ fn run<S: Suite>(sshd: &Sshd, key: &str, command: &str, input: &[u8]) -> Result<
     loop {
         assert!(Instant::now() < deadline, "no end in 30 seconds; sshd said:\n{}", sshd.log());
         if let Some(key) = client.host_key() {
-            assert_eq!(key, sshd.host_public, "the host key is the one in the file");
+            assert_eq!(key, host, "the host key is the one in the file");
             client.trust_host_key()?;
         }
         if client.is_running() && !written {
@@ -184,4 +243,50 @@ fn against_sshd() {
         Err(Error::Refused(methods)) => assert!(methods.contains("publickey"), "{methods}"),
         other => panic!("a stranger's key: {:?}", other.map(|r| r.stdout)),
     }
+}
+
+/// ssh-ecdsa-1: ECDSA P-256 host and user keys against OpenSSH's sshd.
+fn ecdsa<S: Suite>(path: &Path) {
+    // sshd has both host keys: we take Ed25519, our first.
+    let sshd = Sshd::start(path, &format!("{}-ecdsa-both", S::NAME), "");
+    let ran = run::<S>(&sshd, "user", "echo ed25519", b"").unwrap();
+    assert_eq!(ran.negotiated.unwrap().host_key, ssh::keys::ED25519);
+    // The same sshd, its ECDSA key alone known (run_with asks for the
+    // known type first, as ssh does from known_hosts): ECDSA, not an
+    // Ed25519 key that would have to be refused as changed.
+    let identity = read_identity(&sshd.directory.join("user"));
+    let ran = run_with::<S>(&sshd, identity, sshd.host_ecdsa, "echo known", b"").unwrap_or_else(|e| panic!("{e:?}; sshd said:\n{}", sshd.log()));
+    assert_eq!(ran.stdout, b"known\n");
+    assert_eq!(ran.negotiated.unwrap().host_key, ssh::keys::ECDSA_P256);
+    // Each exchange method with an ECDSA host key, and an ECDSA user key
+    // from ssh-keygen's file.
+    for method in ["mlkem768x25519-sha256", "curve25519-sha256"] {
+        let sshd = Sshd::start(path, &format!("{}-ecdsa-{method}", S::NAME), &format!("HostKeyAlgorithms ecdsa-sha2-nistp256\nKexAlgorithms {method}"));
+        let identity = read_identity(&sshd.directory.join("user_ecdsa"));
+        let ran = run_with::<S>(&sshd, identity, sshd.host_ecdsa, "echo ecdsa; exit 4", b"").unwrap_or_else(|e| panic!("{method}: {e:?}; sshd said:\n{}", sshd.log()));
+        assert_eq!(ran.stdout, b"ecdsa\n");
+        assert_eq!(ran.exit, Some(Exit::Status(4)));
+        assert_eq!(ran.negotiated.unwrap().host_key, ssh::keys::ECDSA_P256);
+        assert!(sshd.log().contains("Accepted publickey") && sshd.log().contains("ECDSA SHA256:"), "sshd said:\n{}", sshd.log());
+        eprintln!("{}: an ECDSA host key and user key with {method}: ran", S::NAME);
+    }
+    let sshd = Sshd::start(path, &format!("{}-ecdsa-kept", S::NAME), "HostKeyAlgorithms ecdsa-sha2-nistp256");
+    // A user key kept elsewhere, as keyd's: let in.
+    let ran = run_with::<S>(&sshd, kept(&sshd.directory.join("user_ecdsa"), false), sshd.host_ecdsa, "echo kept", b"").unwrap();
+    assert_eq!(ran.stdout, b"kept\n");
+    // One that signs with another key than it names: nothing is sent.
+    assert_eq!(run_with::<S>(&sshd, kept(&sshd.directory.join("user_ecdsa"), true), sshd.host_ecdsa, "echo kept", b"").err(), Some(Error::KeyFailed));
+    // An ECDSA key sshd does not know.
+    match run_with::<S>(&sshd, read_identity(&sshd.directory.join("stranger_ecdsa")), sshd.host_ecdsa, "echo hello", b"") {
+        Err(Error::Refused(methods)) => assert!(methods.contains("publickey"), "{methods}"),
+        other => panic!("a stranger's key: {:?}", other.map(|r| r.stdout)),
+    }
+}
+
+#[test]
+fn ecdsa_against_sshd() {
+    let Some(path) = sshd() else { return };
+    ecdsa::<Ours>(&path);
+    #[cfg(feature = "audited")]
+    ecdsa::<crypto::Audited>(&path);
 }

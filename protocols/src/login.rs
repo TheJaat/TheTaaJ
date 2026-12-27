@@ -43,7 +43,7 @@ impl Version {
     }
 }
 
-/// Would `key` (an Ed25519 public key, 32 bytes) let `user` in? For the client's question before it signs (USERAUTH_PK_OK). Answered Answer: OK or REFUSED. Limited per name in a minute (users::remote::CHECKS_PER_MINUTE): more are refused.
+/// Would `key` (an Ed25519 public key, 32 bytes, or an ECDSA P-256 point in SEC 1's uncompressed form, 65 bytes: ssh-ecdsa-1) let `user` in? For the client's question before it signs (USERAUTH_PK_OK). Answered Answer: OK or REFUSED. Limited per name in a minute (users::remote::CHECKS_PER_MINUTE): more are refused.
 ///
 /// Its handles, in order: answer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -77,7 +77,7 @@ impl<'a> Check<'a> {
     }
 }
 
-/// `user`'s shell on a terminal: `keys` is its standard input (receive), `screen` its standard output (send) - the pty's shell ends - with TERM `term`. `peer` is the client's address, for logind's log. `proof` (the bytes the client signed) and `signature` (64 bytes) are the proof, by `key`. Answered Answer; the handles are taken whatever it answers.
+/// `user`'s shell on a terminal: `keys` is its standard input (receive), `screen` its standard output (send) - the pty's shell ends - with TERM `term`. `peer` is the client's address, for logind's log. `proof` (the bytes the client signed) and `signature` (64 bytes: Ed25519's, or ECDSA's r || s over SHA-256 for a P-256 `key`) are the proof, by `key` (32 or 65 bytes, as Check's). Answered Answer; the handles are taken whatever it answers.
 ///
 /// Its handles, in order: answer, keys, screen, session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

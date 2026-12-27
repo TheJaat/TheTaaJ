@@ -9,14 +9,19 @@
 //!
 //! **Who may log in.** A client whose key is in AUTHORIZED_KEYS
 //! ($HOME/.ssh/authorized_keys, read again for each connection): lines
-//! `ssh-ed25519 AAAA... [comment]`. A line with options before its key
+//! `ssh-ed25519 AAAA... [comment]` or `ecdsa-sha2-nistp256 AAAA...
+//! [comment]` (ssh-ecdsa-1). A line with options before its key
 //! (OpenSSH's `command=`, `from=`, `restrict`...) is passed over, since
 //! honouring the key without its options would let it do more than it
 //! may. Whatever user name the client gives, it logs in as the user who
 //! started sshd: OpenSSH's sshd run unprivileged does the same.
 //!
-//! **The host key** is HOST_KEY ($HOME/.ssh/ssh_host_ed25519_key): an
-//! Ed25519 key as `ssh-keygen -t ed25519 -N ''` writes it.
+//! **The host keys** are each HOST_KEY (`-h`, which may be given more
+//! than once): an Ed25519 key as `ssh-keygen -t ed25519 -N ''` writes
+//! it, or an ECDSA P-256 one (`-t ecdsa -b 256`; ssh-ecdsa-1). With no
+//! `-h`, $HOME/.ssh/ssh_host_ed25519_key and ssh_host_ecdsa_key, each if
+//! it is there, at least one. Offered in that order: the client chooses
+//! among them in its own.
 //!
 //! **The command** is `sh -c COMMAND`, with the session's input, output
 //! and errors, and sshd's names (its manifest). Its exit status is the
@@ -63,10 +68,13 @@
 //!   - **Port 22** (sshd-k7, K185 step 7) unless `-p` says another:
 //!     "net.ssh" is the network's "net" with a listener on port 22
 //!     allowed (`net::ports`) - not net.admin.
-//!   - **The host key is the machine's, kept by keyd** (sshd-k7; T3):
-//!     HOST_KEY_NAME in the system ring, through "keyring.host" - opened,
+//!   - **The host keys are the machine's, kept by keyd** (sshd-k7; T3):
+//!     HOST_KEY_NAME (Ed25519) and HOST_KEY_ECDSA (P-256, keyd's kind 5;
+//!     ssh-ecdsa-1) in the system ring, through "keyring.host" - opened,
 //!     or made at the first start; while the ring is locked, sshd waits
-//!     for it before it listens. The key never comes here: each key
+//!     for it before it listens. Both are offered, Ed25519 first; a keyd
+//!     that will not have the ECDSA key leaves the Ed25519 one alone.
+//!     The keys never come here: each key
 //!     exchange's hash H is signed in keyd (`KeptHost`, the ssh crate's
 //!     `HostSigner`), which remembers it for logind's Fresh - so a
 //!     session id keyd did not sign just now is refused (keyhost-1).
@@ -95,7 +103,7 @@ use core::sync::atomic::{AtomicUsize, Ordering};
 use crypto::{ct, Chosen};
 use fileserver::protocol::Status;
 use protocols::login as wire;
-use ssh::keys::{self, Identity};
+use ssh::keys::{self, Identity, P256Identity, PrivateKey, PublicKey};
 use ssh::{HostKey, HostSigner, Proof, Question, Server, ServerConfig};
 use taaj::files::{FileError, Files};
 use taaj::keyring::{Key, KeyError, Keyring};
@@ -107,7 +115,7 @@ use taaj::{eprintln, println, Handle};
 
 taaj::program!(main);
 
-const USAGE: &str = "usage: sshd [-p PORT] [-h HOST_KEY] [-a AUTHORIZED_KEYS] [-n COUNT]";
+const USAGE: &str = "usage: sshd [-p PORT] [-h HOST_KEY]... [-a AUTHORIZED_KEYS] [-n COUNT]";
 
 /// Connections served at once; the next waits.
 const WORKERS: usize = 4;
@@ -153,39 +161,40 @@ enum Mode {
 const PORT_PERSONAL: u16 = 2222;
 const PORT_MACHINE: u16 = 22;
 
-/// The machine's host key's name in the system ring (sshd-k7; keyd lets
-/// keyring.host reach only `host.*` Ed25519 keys).
+/// The machine's host keys' names in the system ring (sshd-k7;
+/// ssh-ecdsa-1). keyd lets keyring.host reach only `host.*` keys, each of
+/// the kind its name fixes: Ed25519, and P-256 for `host.ecdsa-*`.
 const HOST_KEY_NAME: &str = "host.ssh-ed25519";
+const HOST_KEY_ECDSA: &str = "host.ecdsa-sha2-nistp256";
 
-/// The host key, as every connection's thread finds it.
+/// A host key, as every connection's thread finds it.
 enum Host {
-    /// sshd-2's: read from HOST_KEY, held here.
-    Seed { seed: [u8; 32], public: [u8; 32] },
+    /// sshd-2's: read from a HOST_KEY file, held here.
+    Held(PrivateKey),
     /// The machine's (sshd-k7): kept by keyd, signing there.
     Kept(Arc<KeptHost>),
 }
 
 /// What every connection's thread shares.
 struct Shared {
-    host: Host,
+    /// In the order they are offered.
+    hosts: Vec<Host>,
     mode: Mode,
 }
 
 impl Shared {
-    /// This connection's host key, for its `Server`.
-    fn host(&self) -> HostKey {
-        match &self.host {
-            Host::Seed { seed, public } => HostKey::Seed(Identity { seed: *seed, public: *public, comment: String::new() }),
-            Host::Kept(kept) => HostKey::Signer(alloc::boxed::Box::new(Signer(Arc::clone(kept)))),
-        }
-    }
-}
-
-impl Drop for Shared {
-    fn drop(&mut self) {
-        if let Host::Seed { seed, .. } = &mut self.host {
-            ct::wipe(seed);
-        }
+    /// This connection's host keys, for its `Server`: a copy of each key
+    /// held here (wiped with the connection's Server), a signer for each
+    /// kept by keyd.
+    fn hosts(&self) -> Vec<HostKey> {
+        self.hosts
+            .iter()
+            .map(|host| match host {
+                Host::Held(PrivateKey::Ed25519(identity)) => HostKey::Seed(Identity { seed: identity.seed, public: identity.public, comment: String::new() }),
+                Host::Held(PrivateKey::P256(identity)) => HostKey::P256(P256Identity { private: identity.private, public: identity.public, comment: String::new() }),
+                Host::Kept(kept) => HostKey::Signer(alloc::boxed::Box::new(Signer(Arc::clone(kept)))),
+            })
+            .collect()
     }
 }
 
@@ -194,11 +203,13 @@ impl Drop for Shared {
 /// again), opened again by the next exchange. One lock: the connections'
 /// threads sign one at a time (keyd answers one at a time anyway).
 struct KeptHost {
-    ring: Keyring,
+    ring: Arc<Keyring>,
+    /// Its name in the system ring: HOST_KEY_NAME or HOST_KEY_ECDSA.
+    name: &'static str,
     key: Mutex<Option<Key>>,
     /// The public key last said in the log: a key found changed when
     /// opened again is said too.
-    said: Mutex<[u8; 32]>,
+    said: Mutex<PublicKey>,
 }
 
 impl KeptHost {
@@ -210,9 +221,9 @@ impl KeptHost {
         let mut key = self.key.lock();
         for _ in 0..2 {
             if key.is_none() {
-                match self.ring.host_key(HOST_KEY_NAME) {
+                match self.ring.host_key(self.name) {
                     Ok(opened) => {
-                        println!("sshd: the host key opened again in keyd");
+                        println!("sshd: the host key {} opened again in keyd", self.name);
                         *key = Some(opened);
                     }
                     Err(error) => {
@@ -240,13 +251,20 @@ impl KeptHost {
 struct Signer(Arc<KeptHost>);
 
 impl HostSigner for Signer {
-    fn public(&mut self) -> Option<[u8; 32]> {
-        let public = self.0.with_key(Key::public)?;
+    fn algorithm(&self) -> &'static str {
+        algorithm_of(self.0.name)
+    }
+
+    fn public(&mut self) -> Option<PublicKey> {
+        // keyd's Public: 32 bytes for Ed25519, the 65-byte point for P-256
+        // (checked on the curve, and of the name's algorithm).
+        let raw = self.0.with_key(Key::public_key)?;
+        let public = PublicKey::from_raw(&raw).filter(|key| key.algorithm() == self.algorithm())?;
         let mut said = self.0.said.lock();
         if *said != public {
             // Made again (forgotten by an administrator since): clients
             // will see a changed host key, so the new line is said.
-            println!("sshd: the host key is now {}", keys::public_line(&public));
+            println!("sshd: the host key is now {}", public.line());
             *said = public;
         }
         Some(public)
@@ -257,16 +275,26 @@ impl HostSigner for Signer {
     }
 }
 
-/// The machine's host key (sshd-k7): opened in keyd, or made the first
-/// time. While the system ring is locked (keyd says LOCKED), sshd waits
-/// for it - keyd answers a WaitUnlocked once it is - and says so once;
-/// while keyd cannot be reached (starting, or started again), it looks
-/// again each second. Any other refusal ends sshd.
-fn kept_host_key(ring: &Keyring) -> Result<Key, String> {
+/// The SSH algorithm of the machine's host key named `name`.
+fn algorithm_of(name: &str) -> &'static str {
+    if name == HOST_KEY_ECDSA {
+        keys::ECDSA_P256
+    } else {
+        keys::ED25519
+    }
+}
+
+/// The machine's host key `name` (sshd-k7): opened in keyd, or made the
+/// first time. While the system ring is locked (keyd says LOCKED), sshd
+/// waits for it - keyd answers a WaitUnlocked once it is - and says so
+/// once; while keyd cannot be reached (starting, or started again), it
+/// looks again each second. Any other refusal is returned. The key and
+/// its public key, checked to be of the name's algorithm.
+fn kept_host_key(ring: &Keyring, name: &'static str) -> Result<(Key, PublicKey), String> {
     let mut said = false;
-    loop {
-        match ring.host_key(HOST_KEY_NAME) {
-            Ok(key) => return Ok(key),
+    let key = loop {
+        match ring.host_key(name) {
+            Ok(key) => break key,
             Err(KeyError::Refused(taaj::keyring::LOCKED, _)) => {
                 if !said {
                     println!("sshd: the system key ring is locked: waiting for it, to have the host key");
@@ -281,8 +309,13 @@ fn kept_host_key(ring: &Keyring) -> Result<Key, String> {
                 taaj::sleep(10);
             }
             Err(KeyError::Unreachable(_)) => taaj::sleep(100),
-            Err(error) => return Err(format!("the host key {HOST_KEY_NAME}: {}", error.describe())),
+            Err(error) => return Err(format!("the host key {name}: {}", error.describe())),
         }
+    };
+    let raw = key.public_key().map_err(|error| format!("the host key {name}: {}", error.describe()))?;
+    match PublicKey::from_raw(&raw) {
+        Some(public) if public.algorithm() == algorithm_of(name) => Ok((key, public)),
+        _ => Err(format!("the host key {name}: keyd gave a public key of another kind")),
     }
 }
 
@@ -304,14 +337,15 @@ fn read(files: &Files, path: &str, most: usize) -> Result<Option<Vec<u8>>, Strin
     }
 }
 
-/// The Ed25519 keys an authorized_keys file lets in: lines that begin
-/// with the key's type. A line with options first is passed over.
-fn authorized(text: &str) -> Vec<[u8; 32]> {
+/// The keys an authorized_keys file lets in: lines that begin with the
+/// key's type, ssh-ed25519 or ecdsa-sha2-nistp256 (ssh-ecdsa-1), the blob
+/// of the type its line names. A line with options first is passed over.
+fn authorized(text: &str) -> Vec<PublicKey> {
     text.lines()
         .filter_map(|line| {
             let mut words = line.split_ascii_whitespace();
-            (words.next()? == keys::ED25519).then_some(())?;
-            keys::from_blob(&keys::unbase64(words.next()?)?)
+            let kind = words.next()?;
+            PublicKey::from_blob(&keys::unbase64(words.next()?)?).filter(|key| key.algorithm() == kind)
         })
         .collect()
 }
@@ -323,7 +357,7 @@ fn main() -> i64 {
         Some(home) => format!("{}/.ssh/{name}", home.trim_end_matches('/')),
         None => format!(".ssh/{name}"),
     };
-    let mut host_path = None;
+    let mut host_paths: Vec<String> = Vec::new();
     let mut authorized_path = None;
     let mut port = None;
     let mut count = u64::MAX;
@@ -332,7 +366,7 @@ fn main() -> i64 {
         let value = words.next();
         match (word.as_str(), value) {
             ("-p", Some(p)) if p.parse::<u16>().is_ok_and(|p| p != 0) => port = p.parse().ok(),
-            ("-h", Some(path)) => host_path = Some(path.clone()),
+            ("-h", Some(path)) => host_paths.push(path.clone()),
             ("-a", Some(path)) => authorized_path = Some(path.clone()),
             ("-n", Some(n)) if n.parse::<u64>().is_ok_and(|n| n > 0) => count = n.parse().unwrap_or(count),
             _ => {
@@ -352,66 +386,97 @@ fn main() -> i64 {
     // service has it: a user's shell has not, so a user's sshd is always
     // sshd-2's).
     let login = names.as_ref().and_then(|services| services.lookup("login.remote").ok());
-    let (host, public, mode) = match login {
+    let (hosts, publics, mode) = match login {
         Some(login) => {
-            if host_path.is_some() || authorized_path.is_some() {
-                eprintln!("sshd: the machine's sshd reads no files: logind keeps the users' keys, and keyd the host key (no -h, no -a)");
+            if !host_paths.is_empty() || authorized_path.is_some() {
+                eprintln!("sshd: the machine's sshd reads no files: logind keeps the users' keys, and keyd the host keys (no -h, no -a)");
                 return 2;
             }
-            // The machine's host key, kept by keyd (sshd-k7; T3): no file,
-            // and no copy here - keyd signs each exchange.
+            // The machine's host keys, kept by keyd (sshd-k7; T3): no
+            // file, and no copy here - keyd signs each exchange.
             let Some(ring) = names.as_ref().and_then(|services| services.lookup("keyring.host").ok()).map(Keyring::on) else {
                 eprintln!("sshd: no keyring.host: the machine's sshd has its host key from keyd (sshd.service)");
                 return 1;
             };
-            let key = match kept_host_key(&ring) {
-                Ok(key) => key,
-                Err(why) => {
-                    eprintln!("sshd: {why}");
-                    return 1;
+            let ring = Arc::new(ring);
+            let mut hosts = Vec::new();
+            let mut publics = Vec::new();
+            // Ed25519 first, and needed: waited for while the ring is
+            // locked. ECDSA (ssh-ecdsa-1) once the ring is open: a keyd
+            // that will not have it leaves Ed25519 alone, said.
+            for name in [HOST_KEY_NAME, HOST_KEY_ECDSA] {
+                match kept_host_key(&ring, name) {
+                    Ok((key, public)) => {
+                        let kept = KeptHost { ring: Arc::clone(&ring), name, key: Mutex::new(Some(key)), said: Mutex::new(public) };
+                        hosts.push(Host::Kept(Arc::new(kept)));
+                        publics.push(public);
+                    }
+                    Err(why) if name == HOST_KEY_NAME => {
+                        eprintln!("sshd: {why}");
+                        return 1;
+                    }
+                    Err(why) => println!("sshd: {why}: offering the Ed25519 host key alone"),
                 }
-            };
-            let public = match key.public() {
-                Ok(public) => public,
-                Err(error) => {
-                    eprintln!("sshd: the host key {HOST_KEY_NAME}: {}", error.describe());
-                    return 1;
-                }
-            };
-            let kept = KeptHost { ring, key: Mutex::new(Some(key)), said: Mutex::new(public) };
-            (Host::Kept(Arc::new(kept)), public, Mode::Machine { login })
+            }
+            (hosts, publics, Mode::Machine { login })
         }
         None => {
-            let host_path = host_path.unwrap_or_else(|| in_home("ssh_host_ed25519_key"));
+            // -h's files, or the two default ones that are there.
+            let given = !host_paths.is_empty();
+            if !given {
+                host_paths = alloc::vec![in_home("ssh_host_ed25519_key"), in_home("ssh_host_ecdsa_key")];
+            }
             let authorized_path = authorized_path.unwrap_or_else(|| in_home("authorized_keys"));
             let Some(files) = taaj::file_service() else {
                 eprintln!("sshd: no files for this program");
                 return 1;
             };
-            let host = match read(&files, &host_path, 64 * 1024) {
-                Ok(Some(text)) => match core::str::from_utf8(&text).map_err(|_| keys::KeyError::NotAKey).and_then(keys::private_key::<Chosen>) {
-                    Ok(identity) => identity,
-                    Err(error) => {
-                        eprintln!("sshd: {host_path}: {}", error.describe());
+            let mut hosts = Vec::new();
+            let mut publics: Vec<PublicKey> = Vec::new();
+            for host_path in &host_paths {
+                let key = match read(&files, host_path, 64 * 1024) {
+                    Ok(Some(mut text)) => {
+                        let key = core::str::from_utf8(&text).map_err(|_| keys::KeyError::NotAKey).and_then(keys::any_private_key::<Chosen>);
+                        ct::wipe(&mut text);
+                        match key {
+                            Ok(key) => key,
+                            Err(error) => {
+                                eprintln!("sshd: {host_path}: {}", error.describe());
+                                return 1;
+                            }
+                        }
+                    }
+                    Ok(None) if !given => continue,
+                    Ok(None) => {
+                        eprintln!("sshd: {host_path}: no host key (ssh-keygen -t ed25519 -N '' makes one)");
                         return 1;
                     }
-                },
-                Ok(None) => {
-                    eprintln!("sshd: {host_path}: no host key (-h names one; ssh-keygen -t ed25519 -N '' makes one)");
-                    return 1;
+                    Err(why) => {
+                        eprintln!("sshd: {why}");
+                        return 1;
+                    }
+                };
+                let public = match &key {
+                    PrivateKey::Ed25519(identity) => PublicKey::Ed25519(identity.public),
+                    PrivateKey::P256(identity) => PublicKey::P256(identity.public),
+                };
+                if publics.iter().any(|have| have.algorithm() == public.algorithm()) {
+                    eprintln!("sshd: {host_path}: a second {} host key: one of each type", public.algorithm());
+                    return 2;
                 }
-                Err(why) => {
-                    eprintln!("sshd: {why}");
-                    return 1;
-                }
-            };
+                publics.push(public);
+                hosts.push(Host::Held(key));
+            }
+            if hosts.is_empty() {
+                eprintln!("sshd: no host key: {} and {} are not there (-h names one; ssh-keygen -t ed25519 -N '' makes one)", host_paths[0], host_paths[1]);
+                return 1;
+            }
             match read(&files, &authorized_path, AUTHORIZED_MAX) {
                 Ok(Some(text)) if !authorized(&String::from_utf8_lossy(&text)).is_empty() => {}
-                Ok(_) => eprintln!("sshd: {authorized_path}: no ssh-ed25519 key in it yet: nobody can log in until there is"),
+                Ok(_) => eprintln!("sshd: {authorized_path}: no ssh-ed25519 or ecdsa-sha2-nistp256 key in it yet: nobody can log in until there is"),
                 Err(why) => eprintln!("sshd: {why}"),
             }
-            let held = Host::Seed { seed: host.seed, public: host.public };
-            (held, host.public, Mode::Personal { files, authorized_path, environment: line.environment.clone() })
+            (hosts, publics, Mode::Personal { files, authorized_path, environment: line.environment.clone() })
         }
     };
     // The machine's sshd listens on "net.ssh" (sshd-k7: port 22 allowed,
@@ -431,16 +496,19 @@ fn main() -> i64 {
             return 1;
         }
     };
+    let prints: Vec<String> = publics.iter().map(PublicKey::fingerprint).collect();
     match mode {
-        Mode::Personal { .. } => println!("sshd: listening on port {port}; host key {}", keys::fingerprint(&public)),
+        Mode::Personal { .. } => println!("sshd: listening on port {port}; host key {}", prints.join(", ")),
         Mode::Machine { .. } => {
-            println!("sshd: listening on port {port} for the machine's users, through logind; host key {}", keys::fingerprint(&public));
-            // The whole public key, for a client's known_hosts: the
+            println!("sshd: listening on port {port} for the machine's users, through logind; host key {}", prints.join(", "));
+            // The whole public keys, for a client's known_hosts: the
             // machine's, kept by keyd, the same at every start.
-            println!("sshd: the machine's host key: {}", keys::public_line(&public));
+            for public in &publics {
+                println!("sshd: the machine's host key: {}", public.line());
+            }
         }
     }
-    let shared = Arc::new(Shared { host, mode });
+    let shared = Arc::new(Shared { hosts, mode });
     let busy = Arc::new(AtomicUsize::new(0));
     let mut workers = Vec::new();
     for _ in 0..count {
@@ -486,7 +554,7 @@ fn serve(mut stream: TcpStream, shared: &Shared) {
         eprintln!("sshd: {from}: no random numbers");
         return;
     }
-    let mut server = Server::<Chosen>::new(ServerConfig { host: shared.host(), random: seed });
+    let mut server = Server::<Chosen>::new(ServerConfig { hosts: shared.hosts(), random: seed });
     ct::wipe(&mut seed);
     // sshd-2's: the keys AUTHORIZED_KEYS lets in, read for each
     // connection. The machine's sshd reads none: logind does.
@@ -549,7 +617,7 @@ fn serve(mut stream: TcpStream, shared: &Shared) {
                     if signed || !yes {
                         // The name as the client gave it, escaped: it is
                         // anyone's text, for the log.
-                        println!("sshd: {from}: {user:?} {} with {}", if yes { "logged in" } else { "refused" }, keys::fingerprint(&key));
+                        println!("sshd: {from}: {user:?} {} with {}", if yes { "logged in" } else { "refused" }, key.fingerprint());
                     }
                     if let (true, Some(proof)) = (yes, proof) {
                         logged_in = Some(LoggedIn { user, key, proof });
@@ -689,7 +757,7 @@ fn serve(mut stream: TcpStream, shared: &Shared) {
 /// its key, and the proof logind checks again at each start.
 struct LoggedIn {
     user: String,
-    key: [u8; 32],
+    key: PublicKey,
     proof: Proof,
 }
 
@@ -775,10 +843,11 @@ fn refused(status: u8) -> String {
 }
 
 /// Whether logind would let `user` in with `key` (Check).
-fn check(login: Handle, user: &str, key: &[u8; 32]) -> Result<bool, String> {
+fn check(login: Handle, user: &str, key: &PublicKey) -> Result<bool, String> {
     let mut message = [0u8; 2 * 256 + 8];
-    // A name longer than login.idl's text8 is nobody's.
-    let Some(n) = (wire::Check { user, key: &key[..] }).encode(&mut message) else { return Ok(false) };
+    // A name longer than login.idl's text8 is nobody's. The key's raw
+    // bytes: 32 for Ed25519, 65 for a P-256 point (ssh-ecdsa-1).
+    let Some(n) = (wire::Check { user, key: key.raw() }).encode(&mut message) else { return Ok(false) };
     ask(login, &message[..n], &[]).map(|status| status == LOGIN_OK)
 }
 
@@ -945,7 +1014,7 @@ impl Command {
             return Err((None, String::from("no channel")));
         }
         let mut message = vec![0u8; abi::MESSAGE_MAX as usize];
-        let request = wire::Exec { user: &who.user, peer, key: &who.key, signature: &who.proof.signature, proof: &who.proof.signed, command: text.as_bytes() };
+        let request = wire::Exec { user: &who.user, peer, key: who.key.raw(), signature: &who.proof.signature, proof: &who.proof.signed, command: text.as_bytes() };
         let theirs: Vec<Handle> = pairs.iter().map(|&(_, theirs)| theirs).collect();
         let Some(n) = request.encode(&mut message) else {
             for &handle in &theirs {
@@ -1204,7 +1273,7 @@ impl ShellSession {
             return Err(String::from("no channel"));
         };
         let mut message = vec![0u8; abi::MESSAGE_MAX as usize];
-        let request = wire::Shell { user: &who.user, peer, key: &who.key, signature: &who.proof.signature, proof: &who.proof.signed, term };
+        let request = wire::Shell { user: &who.user, peer, key: who.key.raw(), signature: &who.proof.signature, proof: &who.proof.signed, term };
         let handles = [ends.keys, ends.screen, theirs];
         let Some(n) = request.encode(&mut message) else {
             for handle in handles.into_iter().chain([ours]) {

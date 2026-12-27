@@ -34,8 +34,10 @@
 //! **keyring.host** (keyhost-1, K185 step 7, TheJat-WSL's T3 and T4):
 //! the machine's host keys, for the machine's sshd - which must sign with
 //! one and hold no other key, nor keyring.admin. On it a kept key of the
-//! system ring is opened or made only if it is named `host.*` and is an
-//! Ed25519 signing key (`keyring::host_key_allowed`), and the key so had
+//! system ring is opened or made only if it is named `host.*` and is a
+//! signing key of the kind its name fixes - P-256 (kind 5) for
+//! `host.ecdsa-*` (ssh-ecdsa-1), Ed25519 for every other
+//! (`keyring::host_key_allowed`) - and the key so had
 //! answers only Sign, of at most 64 bytes, and Public. WaitUnlocked (for a
 //! host key's name, or none) and State are answered as on keyring.admin,
 //! so sshd can wait for the ring. Every message such a key signs - SSH's
@@ -962,11 +964,14 @@ impl Keyd {
                 Some(protocol::Request::Ping(_) | protocol::Request::Version(_) | protocol::Request::State(_)) => None,
                 // Waiting for another key by name would say which keys
                 // are kept: keyring.admin's to know.
-                Some(protocol::Request::WaitUnlocked(protocol::WaitUnlocked { name })) if name.is_empty() || keyring::host_key_allowed(name, Kind::Sign) => None,
-                Some(protocol::Request::Open(protocol::Open { name })) if keyring::host_key_allowed(name, Kind::Sign) => None,
+                Some(protocol::Request::WaitUnlocked(protocol::WaitUnlocked { name })) if name.is_empty() || keyring::host_key_name(name) => None,
+                // The kind the name fixes is checked once the key is
+                // opened (below, in Open): host.ecdsa-* P-256, the rest
+                // Ed25519 (ssh-ecdsa-1).
+                Some(protocol::Request::Open(protocol::Open { name })) if keyring::host_key_name(name) => None,
                 Some(protocol::Request::Make(protocol::Make { kind, name })) if Kind::from_u8(kind).is_some_and(|kind| keyring::host_key_allowed(name, kind)) => None,
                 Some(protocol::Request::WaitUnlocked(_) | protocol::Request::Open(_) | protocol::Request::Make(_)) => {
-                    Some(b"keyring.host opens, makes and waits for a host key alone: an Ed25519 signing key named host.*")
+                    Some(b"keyring.host opens, makes and waits for a host key alone: an Ed25519 signing key named host.*, or a P-256 one named host.ecdsa-*")
                 }
                 _ => Some(b"not a request on keyring.host: it opens or makes a host key, and waits for the ring, alone"),
             };
@@ -1112,7 +1117,8 @@ impl Keyd {
                 };
                 // keyring.volumes: a sealing key alone - a volume's slot is
                 // wrapped by one (the secret wiped by its drop). keyring.host:
-                // an Ed25519 signing key alone, whatever its name says;
+                // a signing key of the kind its name fixes alone - P-256
+                // for host.ecdsa-*, else Ed25519 (ssh-ecdsa-1);
                 // keyring.bluetooth and keyring.wifi: a sealing key alone -
                 // but keyring.wifi's `wifi.eap.*`, a client certificate's
                 // signing key (k218-eap-1): Ed25519 or, since version 15
@@ -1121,7 +1127,7 @@ impl Keyd {
                 let bluetooth = scope == Scope::Bluetooth || scope == Scope::Wifi;
                 let wifi_signer = scope == Scope::Wifi && name.starts_with(keyring::WIFI_EAP_PREFIX);
                 let opened = opened.and_then(|(kind, secret, origin)| {
-                    if wifi_signer && !keyring::wifi_signs(kind) || !wifi_signer && (((volumes || bluetooth) && kind != Kind::Seal) || (host && kind != Kind::Sign)) {
+                    if wifi_signer && !keyring::wifi_signs(kind) || !wifi_signer && (((volumes || bluetooth) && kind != Kind::Seal) || (host && !keyring::host_key_allowed(name, kind))) {
                         Err(Error::WrongKind)
                     } else {
                         Ok((kind, secret, origin))

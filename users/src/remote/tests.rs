@@ -12,12 +12,12 @@ use ssh::wire;
 const ANN_SEED: [u8; 32] = [1; 32];
 const BOB_SEED: [u8; 32] = [2; 32];
 
-fn public(seed: &[u8; 32]) -> [u8; 32] {
-    crypto::ed25519::public(seed)
+fn public(seed: &[u8; 32]) -> PublicKey {
+    PublicKey::Ed25519(crypto::ed25519::public(seed))
 }
 
 fn line(seed: &[u8; 32], comment: &str) -> String {
-    format!("{} {}", keys::public_line(&public(seed)), comment)
+    format!("{} {}", public(seed).line(), comment)
 }
 
 /// What a client signs (RFC 4252 7), field by field, so each can be made
@@ -34,8 +34,8 @@ struct Request<'a> {
 }
 
 impl<'a> Request<'a> {
-    fn new(session: &'a [u8], user: &'a str, key: &[u8; 32]) -> Request<'a> {
-        Request { session, kind: 50, user, service: "ssh-connection", method: "publickey", signed: true, algorithm: keys::ED25519, blob: keys::blob(key) }
+    fn new(session: &'a [u8], user: &'a str, key: &PublicKey) -> Request<'a> {
+        Request { session, kind: 50, user, service: "ssh-connection", method: "publickey", signed: true, algorithm: key.algorithm(), blob: key.blob() }
     }
 
     fn bytes(&self) -> Vec<u8> {
@@ -78,7 +78,7 @@ fn the_bytes_the_server_checks_are_the_bytes_logind_checks() {
     wire::string(&mut payload, b"publickey");
     wire::boolean(&mut payload, true);
     wire::string(&mut payload, keys::ED25519.as_bytes());
-    wire::string(&mut payload, &keys::blob(&ann));
+    wire::string(&mut payload, &ann.blob());
     let mut signed = Vec::new();
     wire::string(&mut signed, &session);
     signed.extend_from_slice(&payload);
@@ -97,9 +97,9 @@ fn the_proof_a_real_server_gives_is_one_logind_takes() {
     use crypto::Ours;
     use ssh::{Client, Config, Question, Server, ServerConfig};
     let ann = public(&ANN_SEED);
-    let identity = |seed: [u8; 32]| keys::Identity { seed, public: public(&seed), comment: String::new() };
-    let mut client = Client::<Ours>::new(Config { user: String::from("ann"), command: String::from("true"), identity: identity(ANN_SEED), random: [0x61; 32] });
-    let mut server = Server::<Ours>::new(ServerConfig { host: identity([0x21; 32]).into(), random: [0x62; 32] });
+    let identity = |seed: [u8; 32]| keys::Identity { seed, public: crypto::ed25519::public(&seed), comment: String::new() };
+    let mut client = Client::<Ours>::new(Config { user: String::from("ann"), command: String::from("true"), identity: identity(ANN_SEED).into(), random: [0x61; 32] });
+    let mut server = Server::<Ours>::new(ServerConfig { hosts: vec![identity([0x21; 32]).into()], random: [0x62; 32] });
     let mut proofs = Vec::new();
     for _ in 0..10_000 {
         if client.receive(&server.take_output()).is_err() || client.is_finished() || client.error().is_some() {
@@ -144,7 +144,7 @@ fn a_proof_for_another_name_key_or_request_is_refused_however_good_its_signature
     let ann = public(&ANN_SEED);
     let bob = public(&BOB_SEED);
     let session = [7u8; 32];
-    let check = |request: &Request, user: &str, key: &[u8; 32], seed: &[u8; 32]| {
+    let check = |request: &Request, user: &str, key: &PublicKey, seed: &[u8; 32]| {
         let bytes = request.bytes();
         check_proof(user, key, &bytes, &signed_by(seed, &bytes))
     };
@@ -227,24 +227,24 @@ fn key_lists_take_only_plain_ed25519_lines() {
     let text = format!(
         "# ann's keys\n\n{}\nfrom=\"10.0.0.1\" {}\nssh-rsa AAAAB3NzaC1yc2E ann@old\n   {}   \nssh-ed25519 not-base64\nssh-ed25519\n",
         line(&ANN_SEED, "ann@laptop"),
-        keys::public_line(&bob),
-        keys::public_line(&bob)
+        bob.line(),
+        bob.line()
     );
     assert_eq!(listed(&text), vec![ann, bob]);
     let shown = describe(&text);
     assert_eq!(shown.len(), 2);
-    assert_eq!(shown[0], (1, keys::fingerprint(&ann), "ann@laptop".to_string()));
-    assert_eq!(shown[1], (2, keys::fingerprint(&bob), String::new()));
+    assert_eq!(shown[0], (1, ann.fingerprint(), "ann@laptop".to_string()));
+    assert_eq!(shown[1], (2, bob.fingerprint(), String::new()));
     // A blob of another type under the ed25519 word is not a key either.
     let mut rsa_blob = Vec::new();
     wire::string(&mut rsa_blob, b"ssh-rsa");
     wire::string(&mut rsa_blob, &[0u8; 32]);
-    assert_eq!(listed(&format!("ssh-ed25519 {}\n", keys::base64(&rsa_blob))), Vec::<[u8; 32]>::new());
+    assert_eq!(listed(&format!("ssh-ed25519 {}\n", keys::base64(&rsa_blob))), Vec::<PublicKey>::new());
     // Nor an Ed25519 blob under another type's word: the line says what
     // it is, and a line that says two things is neither.
-    let blob = keys::base64(&keys::blob(&ann));
+    let blob = keys::base64(&ann.blob());
     for word in ["ssh-rsa", "ecdsa-sha2-nistp256", "sk-ssh-ed25519@openssh.com", "SSH-ED25519"] {
-        assert_eq!(listed(&format!("{word} {blob} ann\n")), Vec::<[u8; 32]>::new(), "{word}");
+        assert_eq!(listed(&format!("{word} {blob} ann\n")), Vec::<PublicKey>::new(), "{word}");
     }
 }
 
@@ -383,4 +383,75 @@ fn only_a_session_id_keyd_signed_just_now_goes_on() {
     // Each says why in the log, and none as another's words.
     assert_ne!(Refusal::NotSigned.describe(), Refusal::Unconfirmed.describe());
     assert_ne!(Refusal::NotSigned.describe(), Refusal::Replayed.describe());
+}
+
+/// ssh-ecdsa-1: an ECDSA P-256 key in a user's list, and its proof - from
+/// the ssh crate's real client and server - checked field by field and
+/// signature, as an Ed25519 key's is.
+#[test]
+fn an_ecdsa_key_is_listed_and_its_proof_checked() {
+    use crypto::Ours;
+    use ssh::keys::P256Identity;
+    use ssh::{Client, Config, Question, Server, ServerConfig};
+    let mut d = [0u8; 32];
+    d[31] = 0x2a;
+    let p256 = |d: [u8; 32]| P256Identity::new(d, String::new()).unwrap();
+    let ann = PublicKey::P256(p256(d).public);
+    // In the list, and in sshkey's: a line of its own type alone.
+    let text = format!("{} ann@laptop\n{}\n", ann.line(), line(&BOB_SEED, ""));
+    assert_eq!(listed(&text), vec![ann, public(&BOB_SEED)]);
+    assert_eq!(describe(&text)[0], (1, ann.fingerprint(), "ann@laptop".to_string()));
+    assert_eq!(add_key("", &ann.line()), Ok(format!("{}\n", ann.line())));
+    assert_eq!(add_key(&text, &ann.line()), Err(AddKeyError::Again));
+    let blob = keys::base64(&ann.blob());
+    for word in ["ssh-ed25519", "ecdsa-sha2-nistp384", "ECDSA-SHA2-NISTP256"] {
+        assert_eq!(listed(&format!("{word} {blob} ann\n")), Vec::<PublicKey>::new(), "{word}");
+    }
+    // The proof the real server hands sshd, for a 32-letter name: it fits
+    // login.idl's bytes8 (255), and logind takes it.
+    let user = "a".repeat(crate::NAME_MAX);
+    let host = keys::Identity { seed: [0x21; 32], public: crypto::ed25519::public(&[0x21; 32]), comment: String::new() };
+    let mut client = Client::<Ours>::new(Config { user: user.clone(), command: String::from("true"), identity: p256(d).into(), random: [0x61; 32] });
+    let mut server = Server::<Ours>::new(ServerConfig { hosts: vec![host.into()], random: [0x62; 32] });
+    let mut proofs = Vec::new();
+    for _ in 0..10_000 {
+        if client.receive(&server.take_output()).is_err() || client.is_finished() || client.error().is_some() {
+            break;
+        }
+        if client.host_key().is_some() {
+            let _ = client.trust_host_key();
+        }
+        let _ = server.receive(&client.take_output());
+        if let Some(Question::Login { key, proof, .. }) = server.question().cloned() {
+            assert_eq!(key, ann);
+            proofs.extend(proof);
+            let _ = server.answer(true);
+        }
+        if server.user().is_some() {
+            break;
+        }
+    }
+    assert_eq!(proofs.len(), 1);
+    let proof = &proofs[0];
+    assert!(proof.signed.len() <= 255, "an ECDSA proof fits login.idl's bytes8: {} bytes", proof.signed.len());
+    let id = check_proof(&user, &ann, &proof.signed, &proof.signature).expect("logind takes the ECDSA proof");
+    assert_eq!(&proof.signed[4..36], &id);
+    // Another key, of either type; another name; the signature changed,
+    // r or s out of range.
+    assert_eq!(check_proof(&user, &PublicKey::P256(p256([0x11; 32]).public), &proof.signed, &proof.signature), Err(ProofError::OtherKey));
+    assert_eq!(check_proof(&user, &public(&ANN_SEED), &proof.signed, &proof.signature), Err(ProofError::OtherKey));
+    assert_eq!(check_proof("ann", &ann, &proof.signed, &proof.signature), Err(ProofError::OtherUser));
+    let mut changed = proof.signature;
+    changed[63] ^= 1;
+    assert_eq!(check_proof(&user, &ann, &proof.signed, &changed), Err(ProofError::BadSignature));
+    let mut zero_r = proof.signature;
+    zero_r[..32].fill(0);
+    assert_eq!(check_proof(&user, &ann, &proof.signed, &zero_r), Err(ProofError::BadSignature));
+    // An Ed25519 key's proof over the same request bytes names the
+    // Ed25519 key: never one for the ECDSA key.
+    let session = [7u8; 32];
+    let bytes = Request::new(&session, "ann", &public(&ANN_SEED)).bytes();
+    assert_eq!(check_proof("ann", &ann, &bytes, &signed_by(&ANN_SEED, &bytes)), Err(ProofError::OtherKey));
+    // may_log_in finds the ECDSA key in a list by its whole point.
+    assert!(listed(&text).iter().any(|have| crypto::ct::equal(have.raw(), ann.raw())));
 }

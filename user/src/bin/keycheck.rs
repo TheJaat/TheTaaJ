@@ -175,9 +175,10 @@ fn p256(checks: &mut Checks, ring: &Keyring, admin: &Keyring) {
     checks.check(refused(admin.import(Kind::SignP256, "keycheck-p256-bad", &[0u8; 32]), LENGTH), "zero is no P-256 key: LENGTH");
     checks.check(refused(admin.import(Kind::SignP256, "keycheck-p256-bad", &n), LENGTH), "nor n");
     checks.check(refused(admin.open("keycheck-p256-bad"), NO_SUCH), "and nothing kept for them");
-    // keyring.host keeps Ed25519 host keys alone.
+    // keyring.host makes a P-256 key only by a host.ecdsa-* name
+    // (ssh-ecdsa-1; host_checks has the rest).
     if let Some(host) = Keyring::host() {
-        checks.check(refused(host.make_kept(Kind::SignP256, "host.keycheck-p256"), REFUSED), "keyring.host makes no P-256 key");
+        checks.check(refused(host.make_kept(Kind::SignP256, "host.keycheck-p256"), REFUSED), "keyring.host makes no P-256 key by another host. name");
     }
     admin.forget("keycheck-p256").expect("forgotten");
     admin.forget("keycheck-p256-rfc").expect("forgotten");
@@ -519,6 +520,43 @@ fn host_checks(checks: &mut Checks, ring: &Keyring, admin: &Keyring) {
     checks.check(refused(ring.fresh(&hash), REFUSED), "nor keyring's");
     drop((key, again, opened, other));
     admin.forget("host.keycheck").expect("the host key forgotten");
+    host_p256_checks(checks, &host, admin);
+}
+
+/// keyring.host's P-256 host keys (ssh-ecdsa-1): made and opened only by
+/// a `host.ecdsa-*` name, which fixes the kind both ways; Sign gives
+/// ECDSA's r || s over SHA-256 of the exchange hash, and Fresh knows it
+/// as it knows an Ed25519 key's.
+fn host_p256_checks(checks: &mut Checks, host: &Keyring, admin: &Keyring) {
+    checks.check(refused(host.make_kept(Kind::Sign, "host.ecdsa-keycheck"), REFUSED), "keyring.host makes no Ed25519 key by a host.ecdsa- name");
+    checks.check(refused(host.make_kept(Kind::SignP256, "host.ecdsa-"), REFUSED), "nor a key named host.ecdsa- alone");
+    let key = host.host_key("host.ecdsa-keycheck").expect("a P-256 host key, made on keyring.host");
+    checks.check(admin.open("host.ecdsa-keycheck").and_then(|opened| opened.describe()).ok() == Some((Kind::SignP256, true)), "kept in the system ring, a P-256 key");
+    let public = key.public_key().expect("its public key");
+    checks.check(public.len() == P256_PUBLIC && public[0] == 4, "its public key SEC 1's 65-byte point");
+    let again = host.host_key("host.ecdsa-keycheck").expect("had again");
+    checks.check(again.public_key().ok().as_deref() == Some(&public[..]), "had again, the same key");
+    let hash = [0x58u8; 32];
+    let signature = key.sign(&hash).expect("it signs an exchange hash");
+    checks.check(p256_verifies(&public, &hash, &signature), "ECDSA over SHA-256 of the hash, by its public key");
+    checks.check(refused(key.sign(&[0x57u8; HOST_SIGNED_MAX + 1]), LENGTH), "not 65 bytes: no exchange hash");
+    checks.check(refused(key.seal(b"x", b"y"), REFUSED), "it seals nothing");
+    checks.check(refused(key.describe(), REFUSED), "and does not describe itself there");
+    checks.check(matches!(admin.fresh(&hash), Ok(true)), "Fresh: what the P-256 host key signed is fresh");
+    checks.check(matches!(admin.fresh(&hash), Ok(false)), "once");
+    // The name fixes the kind when a key is opened, too: an Ed25519 key
+    // an administrator kept as host.ecdsa-*, or a P-256 one kept by an
+    // Ed25519 host key's name, is not handed to keyring.host.
+    let _ = admin.forget("host.ecdsa-keycheck-ed");
+    admin.make_kept(Kind::Sign, "host.ecdsa-keycheck-ed").expect("an Ed25519 key named host.ecdsa-, made on keyring.admin");
+    checks.check(refused(host.open("host.ecdsa-keycheck-ed"), WRONG_KIND), "an Ed25519 key named host.ecdsa- is not opened on keyring.host");
+    let _ = admin.forget("host.keycheck-p256-as-ed");
+    admin.make_kept(Kind::SignP256, "host.keycheck-p256-as-ed").expect("a P-256 key named as an Ed25519 host key, made on keyring.admin");
+    checks.check(refused(host.open("host.keycheck-p256-as-ed"), WRONG_KIND), "nor a P-256 key by an Ed25519 host key's name");
+    drop((key, again));
+    for name in ["host.ecdsa-keycheck", "host.ecdsa-keycheck-ed", "host.keycheck-p256-as-ed"] {
+        admin.forget(name).expect("forgotten");
+    }
 }
 
 fn keyd_volume_checks(checks: &mut Checks, admin: &Keyring) -> Option<([u8; 16], [u8; taaj::keyring::WRAPPED])> {

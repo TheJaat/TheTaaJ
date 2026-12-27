@@ -14,12 +14,12 @@ use kex::Method;
 const HOST_SEED: [u8; 32] = [0x11; 32];
 const USER_SEED: [u8; 32] = [0x22; 32];
 
-fn identity() -> Identity {
-    Identity { seed: USER_SEED, public: Ours::ed25519_public(&USER_SEED), comment: String::from("test") }
+fn identity() -> keys::Identity {
+    keys::Identity { seed: USER_SEED, public: Ours::ed25519_public(&USER_SEED), comment: String::from("test") }
 }
 
 fn client(command: &str, seed: u8) -> Client<Ours> {
-    Client::new(Config { user: String::from("taaj"), command: String::from(command), identity: identity(), random: [seed; 32] })
+    Client::new(Config { user: String::from("taaj"), command: String::from(command), identity: identity().into(), random: [seed; 32], host_keys: String::from(kex::HOST_KEYS) })
 }
 
 /// How the made-up server behaves in its key exchange.
@@ -35,13 +35,16 @@ struct Options {
     wrong_reset: bool,
     /// Signs something other than H.
     bad_signature: bool,
+    /// Sends an ECDSA host key (and its good signature) though its
+    /// KEXINIT offers only ssh-ed25519 (ssh-ecdsa-1).
+    other_host_key_type: bool,
     /// Lines before its version line.
     preamble: &'static str,
 }
 
 impl Default for Options {
     fn default() -> Self {
-        Options { methods: "mlkem768x25519-sha256,curve25519-sha256", ciphers: "chacha20-poly1305@openssh.com,aes256-gcm@openssh.com", strict: true, stray: false, wrong_reset: false, bad_signature: false, preamble: "" }
+        Options { methods: "mlkem768x25519-sha256,curve25519-sha256", ciphers: "chacha20-poly1305@openssh.com,aes256-gcm@openssh.com", strict: true, stray: false, wrong_reset: false, bad_signature: false, other_host_key_type: false, preamble: "" }
     }
 }
 
@@ -166,7 +169,9 @@ impl Server {
             (x25519_public.to_vec(), k)
         };
         let host_public = Ours::ed25519_public(&self.host_seed);
-        let host_blob = keys::blob(&host_public);
+        let ecdsa_host = keys::P256Identity::new([0x21; 32], String::new()).expect("a P-256 key");
+        let ecdsa_public = keys::PublicKey::P256(ecdsa_host.public);
+        let host_blob = if self.options.other_host_key_type { ecdsa_public.blob() } else { keys::blob(&host_public) };
         let h = kex::exchange_hash::<Ours>(&self.client_version, SERVER_VERSION.as_bytes(), client_init, &self.server_init, &host_blob, &share, &server_share, &k);
         // The first exchange's H is the session id, for good (4253 7.2).
         if self.session_id == [0; 32] {
@@ -177,10 +182,16 @@ impl Server {
         if self.options.bad_signature {
             signed[0] ^= 1;
         }
-        let signature = Ours::ed25519_sign(&self.host_seed, &signed);
-        let mut blob = Vec::new();
-        wire::string(&mut blob, b"ssh-ed25519");
-        wire::string(&mut blob, &signature);
+        let blob = if self.options.other_host_key_type {
+            let raw = keys::Signing::from(ecdsa_host).sign::<Ours>(&ecdsa_public, &signed).expect("signed");
+            ecdsa_public.signature_blob(&raw)
+        } else {
+            let signature = Ours::ed25519_sign(&self.host_seed, &signed);
+            let mut blob = Vec::new();
+            wire::string(&mut blob, b"ssh-ed25519");
+            wire::string(&mut blob, &signature);
+            blob
+        };
         let mut reply = alloc::vec![KEX_ECDH_REPLY];
         wire::string(&mut reply, &host_blob);
         wire::string(&mut reply, &server_share);
@@ -236,7 +247,7 @@ fn connect(options: Options, command: &str) -> Result<(Client<Ours>, Server), Er
     let (out, into) = server.reply(&packets[0], &packets[1]);
     server.newkeys_out(out);
     client.receive(&server.take())?;
-    assert_eq!(client.host_key(), Some(Ours::ed25519_public(&HOST_SEED)));
+    assert_eq!(client.host_key(), Some(PublicKey::Ed25519(Ours::ed25519_public(&HOST_SEED))));
     assert!(client.take_output().is_empty(), "nothing sent before the host key is trusted");
     client.trust_host_key()?;
     let bytes = client.take_output();
@@ -462,6 +473,15 @@ fn refusals_end_it() {
 fn a_bad_host_signature_is_refused() {
     let error = connect(Options { bad_signature: true, ..Options::default() }, "echo hello").err();
     assert_eq!(error, Some(Error::BadSignature));
+}
+
+#[test]
+fn a_host_key_of_another_type_than_agreed_is_refused() {
+    // ssh-ecdsa-1: the agreed type is ssh-ed25519 (all the server
+    // offered); an ECDSA key, though well signed, is not what was agreed
+    // (RFC 4253 7.1).
+    let error = connect(Options { other_host_key_type: true, ..Options::default() }, "echo hello").err();
+    assert_eq!(error, Some(Error::BadHostKey));
 }
 
 #[test]
@@ -776,10 +796,11 @@ fn every_error_says_what_it_is() {
         Error::Window,
         Error::HostKeyChanged,
         Error::Ended,
+        Error::KeyFailed,
     ];
     let said: std::collections::HashSet<String> = errors.iter().map(Error::describe).collect();
     assert_eq!(said.len(), errors.len());
-    for error in [KeyError::NotAKey, KeyError::Encrypted, KeyError::NotEd25519, KeyError::Damaged] {
+    for error in [KeyError::NotAKey, KeyError::Encrypted, KeyError::NotEd25519, KeyError::OtherType, KeyError::Damaged] {
         assert!(!error.describe().is_empty());
     }
     // ssh-keygen -l's form: SHA256: and 43 base64 characters.

@@ -18,8 +18,11 @@
 //!     host key required;
 //!   - **ciphers**: chacha20-poly1305@openssh.com and
 //!     aes256-gcm@openssh.com (packet.rs);
-//!   - **host keys**: ssh-ed25519;
-//!   - **authentication**: publickey with an ssh-ed25519 key;
+//!   - **host keys**: ssh-ed25519 and ecdsa-sha2-nistp256 (RFC 5656;
+//!     ssh-ecdsa-1), in that order;
+//!   - **authentication**: publickey with an ssh-ed25519 or an
+//!     ecdsa-sha2-nistp256 key - held here, or kept by keyd and signing
+//!     there (`keys::Signing`);
 //!   - **a session channel**: `exec` of one command, its output and
 //!     its errors, its exit status, with the window both ways: the
 //!     server sends no more than this side has room for (the room comes
@@ -27,7 +30,7 @@
 //!     the server's.
 //!
 //! What it does not: terminals (pty-req) and shells;
-//! forwarding of agents, ports or X11; other key types, keys under a
+//! forwarding of agents, ports or X11; RSA and other curves, keys under a
 //! passphrase; passwords and keyboard-interactive; asking for a new key
 //! exchange itself (the server asks: OpenSSH's RekeyLimit); more than one
 //! channel. The cryptography is a `crypto::Suite`'s.
@@ -47,12 +50,14 @@ use alloc::vec::Vec;
 
 use crypto::{ct, Suite};
 use kex::{Cipher, Ephemeral, Negotiated, KEXINIT, KEX_ECDH_INIT, KEX_ECDH_REPLY, NEWKEYS};
-use keys::Identity;
+use keys::{PublicKey, Signing};
 use packet::{Direction, Keys, Random};
 use wire::Reader;
 
 pub use keys::{Known, KeyError};
 pub use server::{HostKey, HostSigner, Proof, Question, Server, ServerConfig};
+/// The signer of a key kept elsewhere, host's or user's (ssh-ecdsa-1).
+pub use keys::Signer;
 
 /// The terminal's name this client is to give another machine (pty-req's
 /// TERM, term-taaj-1), once it asks for a terminal - it does not yet (see
@@ -119,7 +124,8 @@ pub enum Error {
     NoCommon(&'static str),
     /// The server's key exchange share is not one.
     BadShare,
-    /// The host key is not an Ed25519 key.
+    /// The host key is not one of the type agreed (Ed25519 or ECDSA
+    /// P-256), or not a key at all.
     BadHostKey,
     /// The host key's signature on the exchange is wrong.
     BadSignature,
@@ -149,6 +155,9 @@ pub enum Error {
     /// To a server: its host key's signer could not sign the exchange
     /// (sshd-k7: keyd stopped, or its key gone).
     HostKeyFailed,
+    /// Our own key could not sign (ssh-ecdsa-1: kept by keyd, which
+    /// refused or stopped).
+    KeyFailed,
 }
 
 impl Error {
@@ -160,7 +169,7 @@ impl Error {
             Error::Version => String::from("not an SSH 2 server"),
             Error::NoCommon(what) => format!("no {what} in common with the server"),
             Error::BadShare => String::from("the server's key exchange share is not one"),
-            Error::BadHostKey => String::from("the server's host key is not an Ed25519 key"),
+            Error::BadHostKey => String::from("the server's host key is not a key of the type agreed (ssh-ed25519 or ecdsa-sha2-nistp256)"),
             Error::BadSignature => String::from("the host key's signature on the exchange is wrong"),
             Error::Unexpected(kind) => format!("message {kind} out of place"),
             Error::Disconnected { reason, text } => format!("the server disconnected: {text} (reason {reason})"),
@@ -174,6 +183,7 @@ impl Error {
             Error::TooManyAttempts => String::from("too many refused attempts to log in"),
             Error::ServiceRefused => String::from("a service other than ssh-userauth asked for"),
             Error::HostKeyFailed => String::from("the host key could not sign the key exchange"),
+            Error::KeyFailed => String::from("our key could not sign the request to log in"),
         }
     }
 }
@@ -195,9 +205,16 @@ pub enum Exit {
 pub struct Config {
     pub user: String,
     pub command: String,
-    pub identity: Identity,
+    /// Our key: a key file's (`keys::any_private_key`, then `.into()`),
+    /// or one kept by keyd (`Signing::Signer`).
+    pub identity: Signing,
     /// The seed of every random byte the connection uses.
     pub random: [u8; 32],
+    /// The host key types asked for, in order: `kex::host_key_order` of
+    /// the types known_hosts holds for the host (`keys::known_types`;
+    /// ssh-ecdsa-1), or `kex::HOST_KEYS`. Names this ssh does not know
+    /// are dropped; none left is HOST_KEYS.
+    pub host_keys: String,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -247,7 +264,7 @@ pub struct Client<S: Suite> {
     ephemeral: Option<Ephemeral>,
     next_keys: Option<(Keys, Keys)>,
     session_id: Option<[u8; 32]>,
-    host_key: Option<[u8; 32]>,
+    host_key: Option<PublicKey>,
     rekey: Rekey,
     /// What was to go out while `Rekey::Reply`, in order, for the new keys.
     held: Vec<Vec<u8>>,
@@ -273,8 +290,17 @@ pub struct Client<S: Suite> {
 impl<S: Suite> Client<S> {
     /// A connection, its first bytes (our version and KEXINIT) ready to send.
     pub fn new(config: Config) -> Client<S> {
+        let mut config = config;
+        // The asked types this ssh knows, each once, in the asked order.
+        let mut asked: Vec<&str> = Vec::new();
+        for name in config.host_keys.split(',') {
+            if kex::HOST_KEYS.split(',').any(|ours| ours == name) && !asked.contains(&name) {
+                asked.push(name);
+            }
+        }
+        config.host_keys = if asked.is_empty() { String::from(kex::HOST_KEYS) } else { asked.join(",") };
         let mut random = Random::new(config.random);
-        let client_init = kex::kexinit(&random.array());
+        let client_init = kex::kexinit_with(&random.array(), &config.host_keys);
         let mut client = Client {
             config,
             state: State::Version,
@@ -324,7 +350,7 @@ impl<S: Suite> Client<S> {
 
     /// The server's host key, once its signature on the exchange is
     /// checked; until `trust_host_key` nothing more is sent or read.
-    pub fn host_key(&self) -> Option<[u8; 32]> {
+    pub fn host_key(&self) -> Option<PublicKey> {
         if self.state == State::Trust {
             self.host_key
         } else {
@@ -446,6 +472,9 @@ impl<S: Suite> Client<S> {
                     Error::Forged => (MAC_ERROR, "MAC error"),
                     Error::NoCommon(_) | Error::BadShare | Error::BadHostKey | Error::BadSignature => (KEY_EXCHANGE_FAILED, "key exchange failed"),
                     Error::Refused(_) | Error::ChannelRefused { .. } | Error::ExecRefused => (BY_APPLICATION, "done"),
+                    // Our own key could not sign (keyd refused or went):
+                    // not the server's fault.
+                    Error::KeyFailed => (BY_APPLICATION, "our key could not sign"),
                     _ => (PROTOCOL_ERROR, "protocol error"),
                 };
                 if reason != 0 {
@@ -591,7 +620,7 @@ impl<S: Suite> Client<S> {
                 if r.string()? != b"ssh-userauth" {
                     return Err(Error::Malformed);
                 }
-                self.authenticate();
+                self.authenticate()?;
                 self.state = State::Auth;
                 Ok(())
             }
@@ -659,7 +688,7 @@ impl<S: Suite> Client<S> {
     }
 
     fn kexinit(&mut self, payload: &[u8]) -> Result<(), Error> {
-        let negotiated = kex::negotiate(payload)?;
+        let negotiated = kex::negotiate_with(payload, &self.config.host_keys)?;
         if negotiated.strict && self.stray {
             return Err(Error::Unexpected(IGNORE));
         }
@@ -671,11 +700,11 @@ impl<S: Suite> Client<S> {
     /// The server's KEXINIT after the first exchange: ours again, with a
     /// new cookie, then our share.
     fn rekey_init(&mut self, payload: &[u8]) -> Result<(), Error> {
-        let mut negotiated = kex::negotiate(payload)?;
+        let mut negotiated = kex::negotiate_with(payload, &self.config.host_keys)?;
         // Strict or not is the first exchange's to say (OpenSSH's
         // PROTOCOL): the marker means nothing in a later KEXINIT.
         negotiated.strict = self.strict();
-        self.client_init = kex::kexinit(&self.random.array());
+        self.client_init = kex::kexinit_with(&self.random.array(), &self.config.host_keys);
         let init = self.client_init.clone();
         self.packet(&init);
         self.share(negotiated, payload);
@@ -734,30 +763,28 @@ impl<S: Suite> Client<S> {
     /// The exchange's reply checked - the host key's signature on H - and
     /// the next keys made (`next_keys`), the session id kept from the
     /// first; the host key.
-    fn exchange(&mut self, r: &mut Reader) -> Result<[u8; 32], Error> {
+    fn exchange(&mut self, r: &mut Reader) -> Result<PublicKey, Error> {
         let host_blob = r.string()?;
         let server_share = r.string()?;
         let signature = r.string()?;
         r.end()?;
-        let host_key = keys::from_blob(host_blob).ok_or(Error::BadHostKey)?;
+        let negotiated = self.negotiated.expect("negotiated with KEXINIT");
+        // The key must be of the type agreed (RFC 4253 7.1), not merely
+        // one this side also knows.
+        let host_key = PublicKey::from_blob(host_blob).filter(|key| key.algorithm() == negotiated.host_key).ok_or(Error::BadHostKey)?;
         let ephemeral = self.ephemeral.take().expect("made with our KEXINIT's answer");
         let mut k = ephemeral.shared::<S>(server_share)?;
         let client_share = ephemeral.share();
         drop(ephemeral);
         let h = kex::exchange_hash::<S>(VERSION.as_bytes(), self.server_version.as_bytes(), &self.client_init, &self.server_init, host_blob, &client_share, server_share, &k);
-        let mut s = Reader::new(signature);
-        if s.string().map_err(|_| Error::BadSignature)? != keys::ED25519.as_bytes() {
+        // RFC 5656 6.2.1: an ECDSA host key signs H with SHA-256, as
+        // its name says; Ed25519 signs H itself.
+        let verified = host_key.read_signature(signature).is_some_and(|signature| host_key.verify::<S>(&h, &signature));
+        if !verified {
             ct::wipe(&mut k);
             return Err(Error::BadSignature);
         }
-        let signature = s.fixed::<64>().map_err(|_| Error::BadSignature);
-        let verified = signature.and_then(|signature| S::ed25519_verify(&host_key, &h, &signature).map_err(|_| Error::BadSignature));
-        if let Err(error) = verified {
-            ct::wipe(&mut k);
-            return Err(error);
-        }
         let session_id = *self.session_id.get_or_insert(h);
-        let negotiated = self.negotiated.expect("negotiated with KEXINIT");
         let keys = |letters: [u8; 2], cipher: Cipher| {
             let mut iv = [0u8; 12];
             let mut key = [0u8; 64];
@@ -776,25 +803,27 @@ impl<S: Suite> Client<S> {
         Ok(host_key)
     }
 
-    /// publickey with our Ed25519 key, signed at once (no query first).
-    fn authenticate(&mut self) {
+    /// publickey with our key (Ed25519 or ECDSA P-256), signed at once
+    /// (no query first). KeyFailed if a key kept elsewhere cannot be
+    /// reached or does not sign: a signature checked against its public
+    /// key first (`Signing::sign`).
+    fn authenticate(&mut self) -> Result<(), Error> {
         let session_id = self.session_id.expect("the exchange made it");
+        let public = self.config.identity.public().ok_or(Error::KeyFailed)?;
         let mut request = alloc::vec![USERAUTH_REQUEST];
         wire::string(&mut request, self.config.user.as_bytes());
         wire::string(&mut request, b"ssh-connection");
         wire::string(&mut request, b"publickey");
         wire::boolean(&mut request, true);
-        wire::string(&mut request, keys::ED25519.as_bytes());
-        wire::string(&mut request, &keys::blob(&self.config.identity.public));
+        wire::string(&mut request, public.algorithm().as_bytes());
+        wire::string(&mut request, &public.blob());
         let mut signed = Vec::new();
         wire::string(&mut signed, &session_id);
         signed.extend_from_slice(&request);
-        let signature = S::ed25519_sign(&self.config.identity.seed, &signed);
-        let mut blob = Vec::new();
-        wire::string(&mut blob, keys::ED25519.as_bytes());
-        wire::string(&mut blob, &signature);
-        wire::string(&mut request, &blob);
+        let signature = self.config.identity.sign::<S>(&public, &signed).ok_or(Error::KeyFailed)?;
+        wire::string(&mut request, &public.signature_blob(&signature));
         self.packet(&request);
+        Ok(())
     }
 
     fn channel_message(&mut self, kind: u8, r: &mut Reader) -> Result<(), Error> {

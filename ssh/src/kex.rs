@@ -21,6 +21,7 @@
 //! message than its own (else the connection ends), and each side's
 //! sequence number goes back to 0 after its NEWKEYS.
 
+use alloc::string::String;
 use alloc::vec::Vec;
 
 use crypto::mlkem::{DecapsulationKey, CT, EK};
@@ -44,7 +45,9 @@ pub const GCM: &str = "aes256-gcm@openssh.com";
 
 /// In order of preference.
 const KEX_METHODS: &str = "mlkem768x25519-sha256,curve25519-sha256,curve25519-sha256@libssh.org";
-const HOST_KEYS: &str = "ssh-ed25519";
+/// The host key types a client takes, in its order (ssh-ecdsa-1: ECDSA
+/// on P-256 after Ed25519, as OpenSSH's own order has them).
+pub const HOST_KEYS: &str = "ssh-ed25519,ecdsa-sha2-nistp256";
 const CIPHERS: &str = "chacha20-poly1305@openssh.com,aes256-gcm@openssh.com";
 /// Never used: both ciphers are AEAD, which have no separate MAC (RFC
 /// 5647 5.1; OpenSSH chooses none). Named only so that a server which
@@ -59,6 +62,10 @@ pub struct Negotiated {
     pub out: Cipher,
     pub into: Cipher,
     pub strict: bool,
+    /// The host key type agreed (`keys::ED25519` or `keys::ECDSA_P256`):
+    /// the server signs with its key of this type, and the client takes
+    /// no other (RFC 4253 7.1).
+    pub host_key: &'static str,
     /// The server sent a guess of its first key exchange packet after
     /// its KEXINIT, and guessed wrong: the next packet is passed over
     /// (7). (Never, from OpenSSH: in these methods the client speaks
@@ -111,18 +118,45 @@ impl Cipher {
     }
 }
 
-/// Our KEXINIT's payload, with its 16 random bytes.
+/// Our KEXINIT's payload, with its 16 random bytes; the host key types
+/// in HOST_KEYS' order.
 pub fn kexinit(cookie: &[u8; 16]) -> Vec<u8> {
-    init(cookie, STRICT_CLIENT)
+    init(cookie, STRICT_CLIENT, HOST_KEYS)
+}
+
+/// Our KEXINIT's payload with the host key types `host_keys`
+/// (`host_key_order`'s).
+pub fn kexinit_with(cookie: &[u8; 16], host_keys: &str) -> Vec<u8> {
+    init(cookie, STRICT_CLIENT, host_keys)
+}
+
+/// The client's host key types, those `known` (the types known_hosts
+/// already holds for this host: `keys::known_types`) first, as OpenSSH
+/// orders them (ssh-ecdsa-1): a host known by its ECDSA key alone is
+/// asked for that one, not an Ed25519 key it would have to refuse as
+/// changed. Each in HOST_KEYS' order within its part; with none known,
+/// HOST_KEYS itself. Names this ssh does not know are passed over.
+pub fn host_key_order(known: &[&str]) -> String {
+    let all = HOST_KEYS.split(',');
+    let first = all.clone().filter(|name| known.contains(name));
+    let rest = all.filter(|name| !known.contains(name));
+    first.chain(rest).collect::<Vec<_>>().join(",")
 }
 
 /// The server's KEXINIT (sshd-1): the same lists, the server's strict
-/// marker.
-pub fn server_kexinit(cookie: &[u8; 16]) -> Vec<u8> {
-    init(cookie, STRICT_SERVER)
+/// marker, and the types of the host keys it has (`host_keys`, its order
+/// of preference: ssh-ecdsa-1).
+pub fn server_kexinit(cookie: &[u8; 16], host_keys: &str) -> Vec<u8> {
+    init(cookie, STRICT_SERVER, host_keys)
 }
 
-fn init(cookie: &[u8; 16], strict: &str) -> Vec<u8> {
+/// A host key type's name as this crate's own constant: None for one it
+/// does not speak.
+fn host_key_type(name: &str) -> Option<&'static str> {
+    [crate::keys::ED25519, crate::keys::ECDSA_P256].into_iter().find(|ours| *ours == name)
+}
+
+fn init(cookie: &[u8; 16], strict: &str, host_keys: &str) -> Vec<u8> {
     let mut out = Vec::new();
     wire::byte(&mut out, KEXINIT);
     out.extend_from_slice(cookie);
@@ -130,7 +164,7 @@ fn init(cookie: &[u8; 16], strict: &str) -> Vec<u8> {
     methods.push(b',');
     methods.extend_from_slice(strict.as_bytes());
     wire::string(&mut out, &methods);
-    wire::string(&mut out, HOST_KEYS.as_bytes());
+    wire::string(&mut out, host_keys.as_bytes());
     for list in [CIPHERS, CIPHERS, MACS, MACS, "none", "none", "", ""] {
         wire::string(&mut out, list.as_bytes());
     }
@@ -142,19 +176,31 @@ fn init(cookie: &[u8; 16], strict: &str) -> Vec<u8> {
 /// The server's KEXINIT against ours. NoCommon names what the two
 /// have no method of in common.
 pub fn negotiate(theirs: &[u8]) -> Result<Negotiated, Error> {
+    negotiate_with(theirs, HOST_KEYS)
+}
+
+/// The same, our host key types `host_keys` (`host_key_order`'s), in
+/// their order.
+pub fn negotiate_with(theirs: &[u8], host_keys: &str) -> Result<Negotiated, Error> {
     let lists = Lists::read(theirs)?;
     // Ours are the client's: in our order.
-    let choose = |ours: &'static str, theirs: &str| wire::choose(ours, theirs);
-    agree(&lists, choose, STRICT_SERVER)
+    let choose = |ours: &str, theirs: &str| wire::choose(ours, theirs).and_then(static_name);
+    agree(&lists, choose, STRICT_SERVER, host_keys)
 }
 
 /// The client's KEXINIT against the server's (sshd-1): the same
 /// methods, but in the client's order of preference - the first of its
 /// list that the server has (RFC 4253 7.1).
-pub fn negotiate_server(theirs: &[u8]) -> Result<Negotiated, Error> {
+/// `host_keys` are the types of the server's own host keys.
+pub fn negotiate_server(theirs: &[u8], host_keys: &str) -> Result<Negotiated, Error> {
     let lists = Lists::read(theirs)?;
-    let choose = |ours: &'static str, theirs: &str| theirs.split(',').find_map(|name| ours.split(',').find(|our| *our == name));
-    agree(&lists, choose, STRICT_CLIENT)
+    let choose = |ours: &str, theirs: &str| theirs.split(',').find(|name| ours.split(',').any(|our| our == *name)).and_then(static_name);
+    agree(&lists, choose, STRICT_CLIENT, host_keys)
+}
+
+/// A name of one of our lists as the list's own `&'static str`.
+fn static_name(name: &str) -> Option<&'static str> {
+    [KEX_METHODS, CIPHERS, "none", HOST_KEYS].into_iter().flat_map(|list| list.split(',')).find(|ours| *ours == name)
 }
 
 /// The lists of a KEXINIT, as the other side sent them.
@@ -195,13 +241,13 @@ impl<'a> Lists<'a> {
 /// What two KEXINITs agree on, `choose` picking from one of our lists
 /// and theirs in the client's order; strict if theirs has `strict`, the
 /// other side's marker.
-fn agree(lists: &Lists, choose: impl Fn(&'static str, &str) -> Option<&'static str>, strict: &str) -> Result<Negotiated, Error> {
+fn agree(lists: &Lists, choose: impl Fn(&str, &str) -> Option<&'static str>, strict: &str, our_host_keys: &str) -> Result<Negotiated, Error> {
     let Lists { methods, host_keys, ciphers_out, ciphers_in, compression_out, compression_in, follows } = *lists;
     let method = match choose(KEX_METHODS, methods).ok_or(Error::NoCommon("key exchange method"))? {
         MLKEM768X25519 => Method::MlKem768X25519,
         _ => Method::Curve25519,
     };
-    let host_key = choose(HOST_KEYS, host_keys).ok_or(Error::NoCommon("host key type (this ssh knows ssh-ed25519 only)"))?;
+    let host_key = choose(our_host_keys, host_keys).and_then(host_key_type).ok_or(Error::NoCommon("host key type (this ssh knows ssh-ed25519 and ecdsa-sha2-nistp256)"))?;
     let cipher = |list| match choose(CIPHERS, list) {
         Some(CHACHA) => Ok(Cipher::ChaCha),
         Some(_) => Ok(Cipher::Gcm),
@@ -218,7 +264,7 @@ fn agree(lists: &Lists, choose: impl Fn(&'static str, &str) -> Option<&'static s
     let guessed = first(methods) == method.name() || (method == Method::Curve25519 && first(methods) == CURVE25519_LIBSSH);
     let skip_guess = follows && !(guessed && first(host_keys) == host_key);
     let strict = methods.split(',').any(|name| name == strict);
-    Ok(Negotiated { method, out, into, strict, skip_guess })
+    Ok(Negotiated { method, out, into, strict, host_key, skip_guess })
 }
 
 /// The server's half of the exchange (sshd-1), from the client's Q_C:
@@ -390,9 +436,9 @@ mod tests {
     #[test]
     fn the_clients_order_wins() {
         let n = negotiate(&server_init("curve25519-sha256,mlkem768x25519-sha256,kex-strict-s-v00@openssh.com", "aes256-gcm@openssh.com,chacha20-poly1305@openssh.com", false)).unwrap();
-        assert_eq!(n, Negotiated { method: Method::MlKem768X25519, out: Cipher::ChaCha, into: Cipher::ChaCha, strict: true, skip_guess: false });
+        assert_eq!(n, Negotiated { method: Method::MlKem768X25519, out: Cipher::ChaCha, into: Cipher::ChaCha, strict: true, host_key: crate::keys::ED25519, skip_guess: false });
         let n = negotiate(&server_init("curve25519-sha256@libssh.org", "aes256-gcm@openssh.com", false)).unwrap();
-        assert_eq!(n, Negotiated { method: Method::Curve25519, out: Cipher::Gcm, into: Cipher::Gcm, strict: false, skip_guess: false });
+        assert_eq!(n, Negotiated { method: Method::Curve25519, out: Cipher::Gcm, into: Cipher::Gcm, strict: false, host_key: crate::keys::ED25519, skip_guess: false });
         // A guess of the wrong method, and of the right one.
         assert!(negotiate(&server_init("diffie-hellman-group14-sha256,curve25519-sha256", CHACHA, true)).unwrap().skip_guess);
         assert!(negotiate(&server_init("ecdh-sha2-nistp256", CHACHA, false)) == Err(Error::NoCommon("key exchange method")));
@@ -413,16 +459,46 @@ mod tests {
             wire::u32(&mut out, 0);
             out
         };
-        let n = negotiate_server(&client("curve25519-sha256,mlkem768x25519-sha256,ext-info-c,kex-strict-c-v00@openssh.com", "aes256-gcm@openssh.com,chacha20-poly1305@openssh.com")).unwrap();
-        assert_eq!(n, Negotiated { method: Method::Curve25519, out: Cipher::Gcm, into: Cipher::Gcm, strict: true, skip_guess: false });
+        let n = negotiate_server(&client("curve25519-sha256,mlkem768x25519-sha256,ext-info-c,kex-strict-c-v00@openssh.com", "aes256-gcm@openssh.com,chacha20-poly1305@openssh.com"), HOST_KEYS).unwrap();
+        assert_eq!(n, Negotiated { method: Method::Curve25519, out: Cipher::Gcm, into: Cipher::Gcm, strict: true, host_key: crate::keys::ED25519, skip_guess: false });
         // The server's marker from a client means nothing.
-        let n = negotiate_server(&client("mlkem768x25519-sha256,kex-strict-s-v00@openssh.com", CHACHA)).unwrap();
+        let n = negotiate_server(&client("mlkem768x25519-sha256,kex-strict-s-v00@openssh.com", CHACHA), HOST_KEYS).unwrap();
         assert_eq!((n.method, n.strict), (Method::MlKem768X25519, false));
-        assert_eq!(negotiate_server(&client("ecdh-sha2-nistp256", CHACHA)), Err(Error::NoCommon("key exchange method")));
+        assert_eq!(negotiate_server(&client("ecdh-sha2-nistp256", CHACHA), HOST_KEYS), Err(Error::NoCommon("key exchange method")));
         // Our own KEXINITs agree with each other, strict both ways.
-        let n = negotiate_server(&kexinit(&[1; 16])).unwrap();
+        let n = negotiate_server(&kexinit(&[1; 16]), HOST_KEYS).unwrap();
         assert!(n.strict);
-        assert!(negotiate(&server_kexinit(&[1; 16])).unwrap().strict);
+        assert!(negotiate(&server_kexinit(&[1; 16], HOST_KEYS)).unwrap().strict);
+    }
+
+    /// ssh-ecdsa-1: the host key type, in the client's order, among the
+    /// server's own keys alone; a client needs one it knows.
+    #[test]
+    fn host_key_types_are_agreed() {
+        let with = |host_keys: &str| {
+            let mut out = alloc::vec![KEXINIT];
+            out.extend_from_slice(&[0; 16]);
+            for list in [CURVE25519, host_keys, CHACHA, CHACHA, "", "", "none", "none", "", ""] {
+                wire::string(&mut out, list.as_bytes());
+            }
+            wire::boolean(&mut out, false);
+            wire::u32(&mut out, 0);
+            out
+        };
+        use crate::keys::{ECDSA_P256, ED25519};
+        // The client: its own order, whatever the server's.
+        assert_eq!(negotiate(&with("ecdsa-sha2-nistp256,ssh-ed25519")).unwrap().host_key, ED25519);
+        assert_eq!(negotiate(&with("rsa-sha2-512,ecdsa-sha2-nistp256")).unwrap().host_key, ECDSA_P256);
+        assert_eq!(negotiate(&with("rsa-sha2-512,ecdsa-sha2-nistp384")), Err(Error::NoCommon("host key type (this ssh knows ssh-ed25519 and ecdsa-sha2-nistp256)")));
+        // The server: the client's order, among the keys it has.
+        assert_eq!(negotiate_server(&with("ecdsa-sha2-nistp256,ssh-ed25519"), "ssh-ed25519,ecdsa-sha2-nistp256").unwrap().host_key, ECDSA_P256);
+        assert_eq!(negotiate_server(&with("ecdsa-sha2-nistp256,ssh-ed25519"), "ssh-ed25519").unwrap().host_key, ED25519);
+        assert_eq!(negotiate_server(&with("ssh-ed25519"), "ecdsa-sha2-nistp256").map(|n| n.host_key), Err(Error::NoCommon("host key type (this ssh knows ssh-ed25519 and ecdsa-sha2-nistp256)")));
+        // A name that merely starts like ours is not ours.
+        assert!(negotiate_server(&with("ecdsa-sha2-nistp256-cert-v01@openssh.com"), HOST_KEYS).is_err());
+        assert!(negotiate_server(&with("ssh-ed25519"), "").is_err());
+        // Our KEXINITs list what they are given.
+        assert_eq!(negotiate(&server_kexinit(&[1; 16], "ecdsa-sha2-nistp256")).unwrap().host_key, ECDSA_P256);
     }
 
     #[test]
