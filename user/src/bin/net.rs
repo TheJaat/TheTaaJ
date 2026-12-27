@@ -1673,6 +1673,15 @@ fn take_from_cards(receives: &mut [Option<Frames>], rung: &mut [bool; CARDS_MAX]
             if !frames.pending() && !(core::mem::take(&mut rung[on]) && frames.ready()) {
                 break;
             }
+            // Ready with nothing in the ring: its doorbell channel closed -
+            // the driver let this ring go (a failed doorbell) or is gone.
+            // The ring let go here too, or its closed channel would wake
+            // this thread for ever; its frames come through the control
+            // thread now.
+            if !frames.pending() {
+                *slot = None;
+                break;
+            }
             match frames.next_checked_until(frame, 0) {
                 Ok(Some((length, checked))) => {
                     any = true;

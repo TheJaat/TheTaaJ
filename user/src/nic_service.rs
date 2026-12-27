@@ -82,6 +82,11 @@ pub trait Card {
         let _ = (key, queues);
         false
     }
+    /// How many queue pairs the card receives on (K228): with one, no
+    /// listener is given further receive rings.
+    fn queue_pairs(&self) -> usize {
+        1
+    }
     /// Puts `frame` (FRAME_MIN to FRAME_MAX bytes: checked before this
     /// is called) on the wire, filled up to WIRE_MIN. False if the card
     /// has no room.
@@ -114,6 +119,16 @@ pub trait Card {
             Some(hint) => self.send_hinted(frame, hint),
             None => self.send(frame),
         }
+    }
+    /// As `send_on_pair` (or as `send`/`send_hinted` with no pair), the
+    /// frame still in a client's ring (K228 step 2): copied once, straight
+    /// into the card's buffers, by a card that can - Some(sent). None: a
+    /// card that cannot, and the caller copies it out first. The bytes are
+    /// the client's to change meanwhile (`ring::Record`): copy, then read
+    /// only the copy.
+    fn send_record(&mut self, pair: Option<usize>, frame: ring::Record<'_>, hint: Option<Hint>) -> Option<bool> {
+        let _ = (pair, frame, hint);
+        None
     }
     /// Takes back what the card has finished sending.
     fn take_sent(&mut self);
@@ -173,8 +188,9 @@ struct Rings {
     sends: alloc::vec::Vec<Consumer>,
     /// The further rings of frames received (K228), each with its
     /// doorbell channel: TCP segments from queue pair p in the p mod
-    /// len-th.
-    receives: alloc::vec::Vec<(Producer, Handle)>,
+    /// len-th. None: let go (its doorbell failed) - its frames to
+    /// RING_IN, as the others' stay where they were.
+    receives: alloc::vec::Vec<Option<(Producer, Handle)>>,
 }
 
 impl Rings {
@@ -182,8 +198,14 @@ impl Rings {
     /// None, and the memory and `bells` let go, if it is not RING_MEMORY
     /// bytes of fresh rings. `bells`: a doorbell channel for each further
     /// ring of frames received the client asked for (K228); the card
-    /// asked to steer over them if the client said so (`steer`).
-    fn take(who: Handle, memory: Handle, bells: &[Handle], steer: &mut dyn FnMut(&[u8; nic::RSS_KEY], usize) -> bool) -> Option<Rings> {
+    /// asked to steer over them if the client said so (`steer`). Only the
+    /// first `receiving` taken (k228-rest-1's review: `receivable`) - the
+    /// memory laid out as asked, the other bells closed, RING_RECEIVES_AT
+    /// saying how many - so that a card with one queue pair hands every
+    /// frame to RING_IN, and the client's control thread hands each
+    /// segment to its shard, rather than one shard's thread doing that
+    /// for all.
+    fn take(who: Handle, memory: Handle, bells: &[Handle], receiving: usize, steer: &mut dyn FnMut(&[u8; nic::RSS_KEY], usize) -> bool) -> Option<Rings> {
         let size = crate::memory_size(memory).unwrap_or(0);
         let big_enough = size >= nic::RING_MEMORY as u64 && bells.len() <= nic::RING_RECEIVES_MAX;
         // The further rings (K203 step 5, K228): as many as fit whole -
@@ -217,7 +239,7 @@ impl Rings {
         // for j below the bells' count (`whole` counted them in, above);
         // this driver is its one producer.
         let receives: Option<alloc::vec::Vec<Producer>> =
-            (0..bells.len()).map(|j| unsafe { Producer::new(base.add(nic::ring_receive_at(asked, j)), nic::RING_CAPACITY) }).collect();
+            (0..receiving.min(bells.len())).map(|j| unsafe { Producer::new(base.add(nic::ring_receive_at(asked, j)), nic::RING_CAPACITY) }).collect();
         // SAFETY: as RING_TAKEN_AT's: 4-aligned words inside the header,
         // only atomic.
         let (receives_taken, steer_asked, steered) = unsafe {
@@ -240,7 +262,11 @@ impl Rings {
             // Fresh: never taken before (a client's mistake, or a test).
             Some((frames_in, frames_out)) if taken.load(Ordering::Acquire) == 0 && sends.is_some() && receives.is_some() => {
                 let sends = sends.unwrap_or_default();
-                let receives: alloc::vec::Vec<(Producer, Handle)> = receives.unwrap_or_default().into_iter().zip(bells.iter().copied()).collect();
+                let receives: alloc::vec::Vec<Option<(Producer, Handle)>> = receives.unwrap_or_default().into_iter().zip(bells.iter().copied()).map(Some).collect();
+                // The bells of rings not taken (past `receiving`).
+                for &bell in &bells[receives.len()..] {
+                    let _ = crate::close(bell);
+                }
                 // Steering over the receive rings, if asked - over two or
                 // more, and no more than there are. The key is copied out
                 // of the shared memory before the card is given it.
@@ -274,7 +300,7 @@ impl Rings {
     fn release(self) {
         let _ = crate::memory_unmap(self.base);
         let _ = crate::close(self.memory);
-        for (_, bell) in self.receives {
+        for (_, bell) in self.receives.into_iter().flatten() {
             let _ = crate::close(bell);
         }
     }
@@ -289,9 +315,11 @@ struct Service {
     rings: [Option<Rings>; nic::LISTENERS_MAX],
     /// The frame a client is sending, as its pieces arrive.
     outgoing: Assembler,
-    /// The longest record a ring of frames to send may hold: a hint's
-    /// bytes and the longest frame the card takes.
-    ring_most: usize,
+    /// A frame to send, copied out of a ring for a card that cannot take
+    /// it from there (`Card::send_record`): a hint's bytes and the
+    /// longest frame the card takes - the longest record a ring of frames
+    /// to send may hold.
+    from_ring: alloc::vec::Vec<u8>,
     /// Frames to send until the driver dies in one (K82), 0 for never.
     crash_in: u64,
     /// The groups whose frames are taken (K36).
@@ -351,23 +379,51 @@ enum Drained {
 /// Sends the frames in `ring` while the card has room: on queue pair
 /// `pair` (a further ring, K203 step 5), or None for the pair each
 /// frame's connection hashes to (RING_OUT). Each straight from the ring
-/// into the card's buffers (K228 step 2, k228-rest-1: it was copied out
-/// to a buffer of this service's first): the hint's bytes copied before
-/// they are read, and the frame's only copied by the card's `send` - a
+/// into the card's buffers by a card that can (K228 step 2,
+/// `Card::send_record`), else copied into `from_ring` first: the hint's
+/// bytes copied before they are read, the frame's only ever copied - a
 /// client that changes them meanwhile sends a garbled frame of its own,
 /// never makes this service read out of bounds (every length is the
 /// ring's, checked).
-fn drain(ring: &mut Consumer, pair: Option<usize>, most: usize, stats: &mut Stats, crash_in: &mut u64, card: &mut impl Card) -> Drained {
+fn drain(ring: &mut Consumer, pair: Option<usize>, from_ring: &mut [u8], stats: &mut Stats, crash_in: &mut u64, card: &mut impl Card) -> Drained {
     while !card.transmit_full() {
-        let sent = ring.next_in_place(most, |tag, record| {
+        let sent = ring.next_in_place(from_ring.len(), |tag, record| {
             let (hint, frame) = if tag & nic::RING_HINTED != 0 && record.len() >= Hint::SIZE {
                 let mut message = [nic::HINT; 1 + Hint::SIZE];
-                message[1..].copy_from_slice(&record[..Hint::SIZE]);
-                (Hint::from_message(&message), &record[Hint::SIZE..])
+                record.copy_to(0, &mut message[1..]);
+                (Hint::from_message(&message), record.after(Hint::SIZE))
             } else {
                 (None, record)
             };
-            send_frame_on(stats, crash_in, card, pair, frame, hint)
+            if *crash_in == 1 {
+                *crash_in = 0;
+                return true;
+            }
+            *crash_in = crash_in.saturating_sub(1);
+            let fits = match hint {
+                Some(_) => frame.len() >= nic::FRAME_MIN,
+                None => (nic::FRAME_MIN..=nic::FRAME_MAX).contains(&frame.len()),
+            };
+            let sent = fits
+                && match card.send_record(pair, frame, hint) {
+                    Some(sent) => sent,
+                    None => {
+                        // (`frame.len()` <= the record's <= from_ring's.)
+                        let length = frame.copy_to(0, from_ring);
+                        let frame = &from_ring[..length];
+                        match (pair, hint) {
+                            (Some(pair), hint) => card.send_on_pair(pair, frame, hint),
+                            (None, Some(hint)) => card.send_hinted(frame, hint),
+                            (None, None) => card.send(frame),
+                        }
+                    }
+                };
+            if sent {
+                stats.sent += 1;
+            } else {
+                stats.refused += 1;
+            }
+            false
         });
         match sent {
             Ok(Some(true)) => return Drained::Die,
@@ -378,6 +434,21 @@ fn drain(ring: &mut Consumer, pair: Option<usize>, most: usize, stats: &mut Stat
         }
     }
     Drained::Done
+}
+
+/// How many of `asked` further receive rings a card with `pairs` queue
+/// pairs takes (k228-rest-1's review): one asked, that one - every TCP
+/// segment to the client's one receiving thread, the right one; several,
+/// no more than the card has pairs - a ring a pair, so that each ring's
+/// thread gets its own pair's frames, and with one pair none (every
+/// segment would land on the first thread, to be handed on to the others
+/// by it: the client's control thread does that, as before).
+pub fn receivable(asked: usize, pairs: usize) -> usize {
+    match asked {
+        0 | 1 => asked,
+        _ if pairs > 1 => asked.min(pairs),
+        _ => 0,
+    }
 }
 
 /// Lets go of `who`'s rings, if it had any.
@@ -429,7 +500,8 @@ impl Service {
         if let Some(rings) = rings {
             let tag = if checked { nic::RING_CHECKED } else { 0 };
             let further = if rings.receives.is_empty() || !nic::is_tcp_segment(frame) { None } else { Some(pair % rings.receives.len()) };
-            let (ring, bell) = match further.and_then(|j| rings.receives.get_mut(j)) {
+            let further = further.filter(|&j| rings.receives[j].is_some());
+            let (ring, bell) = match further.and_then(|j| rings.receives[j].as_mut()) {
                 Some((ring, bell)) => (ring, *bell),
                 None => (&mut rings.frames_in, to),
             };
@@ -449,6 +521,17 @@ impl Service {
             match outcome {
                 Ok(()) => self.stats.delivered += 1,
                 Err(Error::QueueFull) => self.stats.dropped += 1,
+                // A further ring's doorbell or ring failed (k228-rest-1's
+                // review): that ring let go, not the listener - its
+                // frames to RING_IN from now on, which the listener's
+                // control thread hands on.
+                Err(error) if further.is_some() => {
+                    self.stats.dropped += 1;
+                    if let Some((_, bell)) = further.and_then(|j| rings.receives.get_mut(j)).and_then(Option::take) {
+                        let _ = crate::close(bell);
+                    }
+                    println!("[nic] a listener's ring of frames received let go ({error:?}): its frames to its first ring");
+                }
                 Err(_) => {
                     self.stats.dropped += 1;
                     self.listeners.remove(to);
@@ -518,12 +601,12 @@ impl Service {
     fn send_from_rings(&mut self, card: &mut impl Card) -> bool {
         for slot in &mut self.rings {
             let Some(rings) = slot else { continue };
-            let mut drained = drain(&mut rings.frames_out, None, self.ring_most, &mut self.stats, &mut self.crash_in, card);
+            let mut drained = drain(&mut rings.frames_out, None, &mut self.from_ring, &mut self.stats, &mut self.crash_in, card);
             for (k, ring) in rings.sends.iter_mut().enumerate() {
                 if drained != Drained::Done {
                     break;
                 }
-                drained = drain(ring, Some(k), self.ring_most, &mut self.stats, &mut self.crash_in, card);
+                drained = drain(ring, Some(k), &mut self.from_ring, &mut self.stats, &mut self.crash_in, card);
             }
             match drained {
                 Drained::Done => {}
@@ -671,7 +754,7 @@ pub fn serve_lines(card: &mut impl Card, name: &str, requests: Handle, lines: &[
         // A card that takes segments of SEGMENTED_LARGE through the
         // rings (K228 step 2) reads them whole; others SEGMENTED_MAX (a
         // longer record is refused, as ring::Error::TooLong).
-        ring_most: Hint::SIZE + if card.offloads() & nic::OFFLOAD_SEGMENT_LARGE != 0 { nic::SEGMENTED_LARGE } else { nic::SEGMENTED_MAX },
+        from_ring: alloc::vec![0; Hint::SIZE + if card.offloads() & nic::OFFLOAD_SEGMENT_LARGE != 0 { nic::SEGMENTED_LARGE } else { nic::SEGMENTED_MAX }],
         crash_in: 0,
         groups: alloc::vec::Vec::new(),
         longest: if card.offloads() & nic::OFFLOAD_JOINED != 0 { nic::JOINED_MAX } else { nic::FRAME_MAX },
@@ -799,7 +882,10 @@ pub fn serve_lines(card: &mut impl Card, name: &str, requests: Handle, lines: &[
             (Some(nic::LISTEN_RING), count) if (2..=2 + nic::RING_RECEIVES_MAX).contains(&count) => {
                 let bells = &handles[2..count];
                 let taken = match nic::listen_types(&request[1..]) {
-                    Some(types) => Rings::take(handles[0], handles[1], bells, &mut |key, queues| card.steer(key, queues)).map(|rings| (types, rings)),
+                    Some(types) => {
+                        let receiving = receivable(bells.len(), card.queue_pairs());
+                        Rings::take(handles[0], handles[1], bells, receiving, &mut |key, queues| card.steer(key, queues)).map(|rings| (types, rings))
+                    }
                     None => {
                         let _ = crate::close(handles[1]);
                         for &bell in bells {

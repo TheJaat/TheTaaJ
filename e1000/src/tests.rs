@@ -690,6 +690,43 @@ fn the_card_cuts_a_segment_into_frames() {
 }
 
 #[test]
+fn a_hint_that_does_not_fit_its_frame_is_refused_not_a_panic() {
+    let sim = sim();
+    let mut card = start(&sim).unwrap();
+    card.allow_segments();
+    let tcp = |data: usize| {
+        let mut tcp = std::vec![0xC0, 0x00, 0, 80, 0, 0, 0x10, 0, 0, 0, 0, 1, 0x50, 0x10, 0x20, 0, 0, 0, 0, 0];
+        tcp.extend((0..data).map(|n| n as u8));
+        ip_frame(6, &tcp)
+    };
+    // A segment hinted as UDP's sum (at 6) on a frame that ends 8 bytes
+    // past `checksum_start`: its TCP header's length byte (start + 12) is
+    // past the end.
+    let short = &tcp(0)[..34 + 8];
+    assert!(!card.send_offloaded(short, Offload { checksum_start: 34, checksum_offset: 6, segment: 1460 }));
+    // A segment whose sum is not TCP's: refused, whatever its length.
+    assert!(!card.send_offloaded(&tcp(3000), Offload { checksum_start: 34, checksum_offset: 6, segment: 1460 }));
+    // A TCP header that says it is longer than the frame.
+    let mut long = tcp(0);
+    long[46] = 0xF0;
+    assert!(!card.send_offloaded(&long, Offload { checksum_start: 34, checksum_offset: 16, segment: 1460 }));
+    // Headers past 255 bytes (HDRLEN is a byte): `checksum_start` 220 and
+    // a 60-byte TCP header.
+    let mut far = std::vec![0u8; 220 + 60 + 2000];
+    far[12..14].copy_from_slice(&[0x08, 0x00]);
+    far[14] = 0x45;
+    far[220 + 12] = 0xF0;
+    assert!(!card.send_offloaded(&far, Offload { checksum_start: 220, checksum_offset: 16, segment: 1460 }));
+    // A sum's place past 255 (TUCSO is a byte), not segmenting.
+    assert!(!card.send_offloaded(&far[..1000], Offload { checksum_start: 250, checksum_offset: 16, segment: 0 }));
+    // Nothing went to the card.
+    sim.0.borrow_mut().transmit();
+    assert!(sim.0.borrow().wire.is_empty());
+    // And a right one still goes.
+    assert!(card.send_offloaded(&tcp(3000), Offload { checksum_start: 34, checksum_offset: 16, segment: 1460 }));
+}
+
+#[test]
 fn what_the_card_checked_is_said() {
     let sim = sim();
     let mut card = start(&sim).unwrap();

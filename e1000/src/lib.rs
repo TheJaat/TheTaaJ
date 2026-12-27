@@ -678,6 +678,12 @@ impl<B: Bus> Card<B> {
             || (segmenting && !self.segmenting)
             || start < 34
             || start + offload.checksum_offset + 2 > frame.len()
+            // The context's offsets are bytes (TUCSS, TUCSO): past 255,
+            // refused, not cut (k228-rest-1's review).
+            || start + offload.checksum_offset > 255
+            // A segment is TCP's (its sum at 16): its header's length byte
+            // (start + 12) then inside the frame, checked above.
+            || (segmenting && !tcp)
             || 1 + buffers > MOST_PER_FRAME
             || self.free() < 1 + buffers
         {
@@ -685,12 +691,19 @@ impl<B: Bus> Card<B> {
         }
         // The context: IP's sum from 14 to its end (the frame's start is
         // the Ethernet header), TCP's or UDP's from `start` to the end.
-        let headers = if segmenting { start + usize::from(frame[start + 12] >> 4) * 4 } else { 0 };
-        // (A TCP header said longer than the frame: refused - the frame
-        // may be a client's ring, k228-rest-1.)
+        let headers = match frame.get(start + 12) {
+            Some(&byte) if segmenting => start + usize::from(byte >> 4) * 4,
+            _ => 0,
+        };
+        // A TCP header said longer than the frame, or headers past what
+        // the context's byte holds (HDRLEN): refused - the frame may come
+        // from a client's ring (k228-rest-1).
         let Some(payload) = (if segmenting { frame.len().checked_sub(headers) } else { Some(0) }) else {
             return false;
         };
+        if headers > 255 {
+            return false;
+        }
         let mut context = [0u8; 16];
         context[0] = 14;
         context[1] = 14 + 10;

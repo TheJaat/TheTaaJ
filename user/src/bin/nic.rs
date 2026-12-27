@@ -494,7 +494,7 @@ impl Pair {
 
     /// Puts `frame` on the wire through this pair, with a HINT for the
     /// card (K58) if there is one. False if the pair has no room.
-    fn send(&mut self, registers: Registers, accepted: u32, header: usize, frame: &[u8], hint: Option<nic::Hint>) -> bool {
+    fn send(&mut self, registers: Registers, accepted: u32, header: usize, frame: Source<'_>, hint: Option<nic::Hint>) -> bool {
         self.take_sent(accepted);
         // On the wire a frame is at least WIRE_MIN bytes: a shorter one
         // is filled up with zeroes.
@@ -552,7 +552,7 @@ impl Pair {
                 // after, below; what is past the frame is padding: zeroes).
                 let (first, last) = (from.max(header) - header, end.saturating_sub(header).min(frame.len()));
                 if last > first {
-                    at.add(header + first - from).copy_from_nonoverlapping(frame[first..].as_ptr(), last - first);
+                    frame.copy_to_raw(first, at.add(header + first - from), last - first);
                 }
             }
             *chunk = Buffer { physical: self.area.physical + offset as u64, length: size as u32, device_writes: false };
@@ -583,6 +583,50 @@ impl Pair {
         }
         registers.notify(self.transmit_queue());
         true
+    }
+}
+
+/// A frame to send (K228 step 2): this driver's own bytes, or still in a
+/// client's ring - bytes the client may change meanwhile, so only ever
+/// copied (into the DMA buffers), and what is acted on read from the copy.
+#[derive(Clone, Copy)]
+enum Source<'a> {
+    Bytes(&'a [u8]),
+    Ring(ring::Record<'a>),
+}
+
+impl Source<'_> {
+    fn len(&self) -> usize {
+        match self {
+            Source::Bytes(bytes) => bytes.len(),
+            Source::Ring(record) => record.len(),
+        }
+    }
+
+    /// Its first bytes, as many as `into` holds: how many.
+    fn head(&self, into: &mut [u8]) -> usize {
+        let count = into.len().min(self.len());
+        // SAFETY: `into`, this driver's own, holds `count` bytes.
+        unsafe { self.copy_to_raw(0, into.as_mut_ptr(), count) };
+        count
+    }
+
+    /// Its bytes from `from`, `count` at most (cut at its end), to `to`.
+    ///
+    /// # Safety
+    /// `to` is valid for `count` bytes of writes, and is not the source.
+    unsafe fn copy_to_raw(&self, from: usize, to: *mut u8, count: usize) {
+        match self {
+            Source::Bytes(bytes) => {
+                let count = count.min(bytes.len().saturating_sub(from));
+                if count > 0 {
+                    // SAFETY: inside `bytes` (cut above); `to` the caller's.
+                    unsafe { to.copy_from_nonoverlapping(bytes[from..].as_ptr(), count) };
+                }
+            }
+            // SAFETY: as this function's contract.
+            Source::Ring(record) => unsafe { record.copy_to_raw(from, to, count) },
+        }
     }
 }
 
@@ -1182,12 +1226,18 @@ impl Card {
     /// On pair `on` (modulo the pairs used) if one is named: a frame
     /// from a further ring of frames to send, one a thread of net's
     /// (K203 step 5).
-    fn send(&mut self, on: Option<usize>, frame: &[u8], hint: Option<nic::Hint>) -> bool {
+    fn send(&mut self, on: Option<usize>, frame: Source<'_>, hint: Option<nic::Hint>) -> bool {
         let (registers, accepted, header, active) = (self.registers, self.accepted, self.header, self.active);
         let pairs = self.active();
         let pair = match on {
             Some(on) => on % pairs.len().max(1),
-            None => usize::from(multiqueue::pair_for_frame(frame, pairs.len() as u16)),
+            // The pair from the headers' copy (Ethernet, IP up to 60
+            // bytes, the ports: 78 bytes at most).
+            None => {
+                let mut head = [0u8; 128];
+                let length = frame.head(&mut head);
+                usize::from(multiqueue::pair_for_frame(&head[..length], pairs.len() as u16))
+            }
         };
         let sent = match pairs.get_mut(pair) {
             Some(pair) => pair.send(registers, accepted, header, frame, hint),
@@ -1205,12 +1255,12 @@ impl Card {
 
     /// Whether the card was agreed to do what `hint` asks (K58): finish
     /// the checksum, and cut up a segment only with HOST_TSO4.
-    fn hint_agreed(&self, frame: &[u8], hint: nic::Hint) -> bool {
+    fn hint_agreed(&self, length: usize, hint: nic::Hint) -> bool {
         let segmenting = hint.segment != 0;
         if self.accepted & net::FEATURE_CSUM == 0 || (segmenting && self.accepted & net::FEATURE_HOST_TSO4 == 0) {
             return false;
         }
-        segmenting || frame.len() <= nic::FRAME_MAX
+        segmenting || length <= nic::FRAME_MAX
     }
 }
 
@@ -1260,6 +1310,10 @@ impl nic_service::Card for Card {
     /// every pair in use still sending. Only on a card that agreed to RSS,
     /// can hash TCP over IPv4, takes the key and the table, and uses
     /// `queues` pairs or more.
+    fn queue_pairs(&self) -> usize {
+        usize::from(self.active).min(self.pairs.len())
+    }
+
     fn steer(&mut self, key: &[u8; nic::RSS_KEY], queues: usize) -> bool {
         let Some(types) = self.rss.and_then(|rss| rss.types_for(nic::RSS_KEY, nic::RSS_TABLE)) else {
             return false;
@@ -1286,18 +1340,30 @@ impl nic_service::Card for Card {
     }
 
     fn send(&mut self, frame: &[u8]) -> bool {
-        Card::send(self, None, frame, None)
+        Card::send(self, None, Source::Bytes(frame), None)
     }
 
     /// On queue pair `pair` (K203 step 5), as far as the card was agreed
     /// to do what the hint asks - `send_hinted`'s checks.
     fn send_on_pair(&mut self, pair: usize, frame: &[u8], hint: Option<nic::Hint>) -> bool {
         if let Some(hint) = hint {
-            if !self.hint_agreed(frame, hint) {
+            if !self.hint_agreed(frame.len(), hint) {
                 return false;
             }
         }
-        Card::send(self, Some(pair), frame, hint)
+        Card::send(self, Some(pair), Source::Bytes(frame), hint)
+    }
+
+    /// Straight from the client's ring into the DMA buffers (K228 step
+    /// 2): `send_on_pair`'s and `send_hinted`'s checks, on the record's
+    /// length - the only thing of it read before the copy.
+    fn send_record(&mut self, pair: Option<usize>, frame: ring::Record<'_>, hint: Option<nic::Hint>) -> Option<bool> {
+        if let Some(hint) = hint {
+            if !self.hint_agreed(frame.len(), hint) {
+                return Some(false);
+            }
+        }
+        Some(Card::send(self, pair, Source::Ring(frame), hint))
     }
 
     fn offloads(&self) -> u8 {
@@ -1322,7 +1388,7 @@ impl nic_service::Card for Card {
 
     /// The card does it (K58) - as far as it was agreed to.
     fn send_hinted(&mut self, frame: &[u8], hint: nic::Hint) -> bool {
-        self.hint_agreed(frame, hint) && Card::send(self, None, frame, Some(hint))
+        self.hint_agreed(frame.len(), hint) && Card::send(self, None, Source::Bytes(frame), Some(hint))
     }
 
     fn take_sent(&mut self) {
