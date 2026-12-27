@@ -11,4 +11,9 @@ name = "pkg"
 version = "0.1.0"
 dependencies = [
  "crypto",
+ "taajfs",
 ]
+
+[[package]]
+name = "taajfs"
+version = "0.1.0"

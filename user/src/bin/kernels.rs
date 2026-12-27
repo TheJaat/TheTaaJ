@@ -9,7 +9,8 @@
 //!   kernels back [--sealed]
 //!                        the kernel before, still in the other slot, tried once
 //!                        again at the next start (j102-kernel-1)
-//!   kernels good a|b     that kernel came up: it is the good one now (init runs this)
+//!   kernels good a|b     that kernel came up: it is the good one now (init runs this,
+//!                        after the start's grace)
 //! ```
 //!
 //! An update's kernel (J102, j102-kernel-1), in this order: the file is
@@ -41,7 +42,11 @@
 //! on it - back to the good one - when none are left. So a new kernel
 //! that does not come up costs one failed start, and nothing more.
 //!
-//! "Came up" is init's to say: once it has started the shell, it starts
+//! "Came up" is init's to say: once every service it must run is
+//! running, the start has run pkgboot's grace (15 s) with none of them
+//! ending, and pkgboot has marked what the start tries (j102-pkg-1: the
+//! packages' mark first, so a cut before this one leaves the kernel
+//! unmarked and the loader goes back, the packages with it), it starts
 //! this program with `good` and the slot the loader named, the command
 //! line's last word ("slot=b"). Not in a recovery start: that is not
 //! the system working.
@@ -483,8 +488,9 @@ fn kernel_settle(slot: u8, running: &[u8; 32]) -> (Settled, String) {
 /// every TPM copy as it was) keyd settles the copies - the kernel
 /// before's, and a failed try's (`\kernel\tried` naming it), no longer
 /// unseal - and `tried` goes only once keyd says so. A kernel booted by
-/// name, or a try put up during this start, changes nothing.
-fn mark_good(slot: u8) -> Result<(), String> {
+/// name, or a try put up during this start, changes nothing. Whether the
+/// kernel running is the good one after: not if booted by name.
+fn mark_good(slot: u8) -> Result<bool, String> {
     let mut esp = esp()?;
     let state = read_state(&mut esp)?;
     let tried = read_slot_file(&mut esp, TRIED);
@@ -495,11 +501,11 @@ fn mark_good(slot: u8) -> Result<(), String> {
         // not told (review: no A/B action).
         Start::Neither => {
             println!("[kernels] kernel {} is neither the good one nor being tried: nothing changed", slot_name(slot));
-            return Ok(());
+            return Ok(false);
         }
         Start::Pending => {
             println!("[kernels] kernel {}: good (kernel {} is put up to be tried at the next start)", slot_name(slot), slot_name(state.other()));
-            return Ok(());
+            return Ok(true);
         }
         _ => {}
     }
@@ -551,9 +557,9 @@ fn mark_good(slot: u8) -> Result<(), String> {
         )),
         Start::FellBack(failed) if !tried_gone => {
             println!("[kernels] \\kernel\\tried is kept: the TPM copy for kernel {}'s start is not known to have ended", slot_name(failed));
-            Ok(())
+            Ok(true)
         }
-        _ => Ok(()),
+        _ => Ok(true),
     }
 }
 
@@ -566,8 +572,14 @@ fn main() -> i64 {
         ["try", "--sealed", file] => try_kernel(file, true),
         ["back"] => back(false),
         ["back", "--sealed"] => back(true),
-        ["good", "a"] => mark_good(b'a'),
-        ["good", "b"] => mark_good(b'b'),
+        // Exit 3 (j102-pkg-1): nothing marked - the kernel running is
+        // neither the good one nor the one tried. init tells exit 0 alone
+        // to pkgboot as the kernel marked good (`kernel.good`).
+        ["good", "a"] | ["good", "b"] => match mark_good(words[1].as_bytes()[0]) {
+            Ok(true) => Ok(()),
+            Ok(false) => return 3,
+            Err(why) => Err(why),
+        },
         _ => {
             eprintln!("usage: kernels [try [--sealed] FILE | back [--sealed] | good a|b]");
             return 2;

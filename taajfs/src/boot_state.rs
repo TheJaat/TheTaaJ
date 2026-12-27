@@ -191,7 +191,12 @@ impl State {
                 .map(|at| text[at + key.len()])
         };
         let (good, trying, left) = (field(b"good=")?, field(b"try=")?, field(b"left=")?);
-        (matches!(good, b'a' | b'b') && matches!(trying, b'a' | b'b' | b'-') && left.is_ascii_digit())
+        // `left` 0 or 1 only (j102-pkg-1): a try is one start. The loader
+        // reads 0-9, but nothing here writes more than 1, and a state that
+        // says more is refused - pkg::system::at_boot marks an update's
+        // kernel good at a second start of the slot tried, which holds
+        // only if the loader boots that slot again once it is good.
+        (matches!(good, b'a' | b'b') && matches!(trying, b'a' | b'b' | b'-') && matches!(left, b'0' | b'1'))
             // `then`, not `then_some`: the State is built only once
             // `left` is known to be a digit; eagerly, a corrupt
             // boot.state's non-digit below b'0' underflows `left - b'0'`

@@ -66,7 +66,7 @@ mcopy -i "$LOG.esp" "$LOG.state" ::/kernel/boot.state || fail "mcopy boot.state"
 rm -f "$LOG.esp" "$LOG.state"
 
 MACHINE="-machine q35 -bios $OVMF -drive file=$DRIVE,format=raw,if=none,id=d0 -device nvme,serial=taajefi,drive=d0"
-KEYS="see:[kernels],kernel,B,came,up $(typed 'ls /efi' 'cat /efi/kernel/boot.state' 'echo written from the shell > /efi/kernel/note.txt' \
+KEYS="see~~:[kernels],kernel,B,came,up $(typed 'ls /efi' 'cat /efi/kernel/boot.state' 'echo written from the shell > /efi/kernel/note.txt' \
     'cat /efi/kernel/note.txt' 'write /efi/kernel/w.txt by write' 'cp /efi/kernel/note.txt /efi/kernel/copy.txt' 'rm /efi/kernel/note.txt' \
     'kernels' 'echo == end ==')"
 echo "Booting x86_64 by UEFI from an installed disk, its EFI system partition at /efi (log: $LOG.boot)..."

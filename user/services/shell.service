@@ -52,3 +52,6 @@ uses windows.sessions
 # no user's session: logind's lists do not name them.
 uses efi efi.look
 priority interactive
+# A console session (j102-pkg-1): its user ends it (`exit`, any code) and
+# init starts it again - not a start failing in an update's grace.
+session

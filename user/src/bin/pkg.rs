@@ -968,7 +968,17 @@ fn fetch_check_and_put(
     check_list(fetched, &programs)?;
     let entries: Vec<Vec<(pkg::Kind, String)>> = fetched.iter().map(|one| one.package.files.iter().map(|file| (file.kind, file.path.clone())).collect()).collect();
     let offered: Vec<system::Offered> = fetched.iter().zip(&entries).map(|(one, entries)| system::Offered { header: &one.package.header, entries }).collect();
-    let plan = system::plan(records, &offered, &programs, &mut |path| what_is(files, path))?;
+    let mut plan = system::plan(records, &offered, &programs, &mut |path| what_is(files, path))?;
+    // The release's kernel, if the update carries it (J102, j102-pkg-1):
+    // the slots asked of the staging step before anything is written,
+    // and recorded in the plan - the slot it is tried in, the slot good
+    // before - with its bytes' SHA-256.
+    let mut stage = Staging;
+    if let Some(kernel) = fetched.iter().find(|one| one.package.header.name == system::KERNEL_PACKAGE) {
+        let file = kernel.package.files.iter().find(|file| file.path == system::KERNEL_PATH).ok_or_else(|| alloc::format!("{} has no /{}", system::KERNEL_PACKAGE, system::KERNEL_PATH))?;
+        let slots = system::KernelStage::slots(&mut stage)?;
+        plan.kernel = system::kernel_change(&plan, slots, file.hash);
+    }
     // Every new file written under new/, whole, before the plan.
     let mut disk = OnDisk(files);
     system::clean(&mut disk)?;
@@ -986,8 +996,34 @@ fn fetch_check_and_put(
     println!("pkg: system update committed: {}", plan.shown());
     system::apply(&mut disk)?;
     println!("pkg: system update in place: {}", plan.shown());
+    // Its kernel put up to be tried at the next start; if it cannot be,
+    // the update is undone (the packages without their kernel are no
+    // pair), and a cut before is undone by the next start.
+    if let Some(kernel) = system::put_up_kernel(&mut disk, &mut stage)? {
+        println!("pkg: the update's kernel {} is put up in slot {}: the next start tries it, and goes back to slot {} with the versions before if it does not come up healthy", kernel.version, kernel.tried as char, kernel.before as char);
+    }
     println!("pkg: the versions before are kept: pkg system confirm once this has run, pkg system rollback to go back (the next start goes back by itself if it does not come up)");
     Ok(())
+}
+
+/// How an update's kernel is put up to be tried (J102, j102-pkg-1): not
+/// decided yet - pkg holds no `efi` and no `keyring.kernels`, and gets
+/// neither; who starts `kernels try --sealed` for it is the open choice
+/// (TheJat-WSL's mail 548: init on pkg's asking, init at a clean
+/// shutdown, or the administrator). Until then an update carrying a
+/// kernel is refused before anything is written.
+struct Staging;
+
+impl system::KernelStage for Staging {
+    fn slots(&mut self) -> Result<(u8, u8), String> {
+        Err(alloc::format!(
+            "the update carries a kernel ({}), and putting a kernel up from a system update is not built yet: nothing changed",
+            system::KERNEL_PACKAGE
+        ))
+    }
+    fn stage(&mut self, _: &str) -> Result<(), String> {
+        Err(String::from("putting a kernel up from a system update is not built yet"))
+    }
 }
 
 /// Every new file of `plan` written under new/, whole, then the plan
@@ -1065,7 +1101,7 @@ fn leave_snapshot(files: &Files) {
 
 fn system_rollback(files: &Files) -> Result<(), String> {
     finish_cut(files)?;
-    let plan = system::rollback(&mut OnDisk(files))?;
+    let plan = system::rollback_by_hand(&mut OnDisk(files))?;
     println!("pkg: system update undone, the versions before back: {}", plan.shown());
     leave_snapshot(files);
     Ok(())
