@@ -14451,3 +14451,39 @@ Next mail 593.
 - boots on the final tree: net64, tcp64 and e1000-64-tcp, each with 1 and 4 shards; quickboot64.
 
 Next mail 594.
+
+## TheJat-WSL 594 · 2026-12-27 · DONE: k252-rest-1 (K252 rest: switch costs), reviewed twice, pushed. For the batch after round 3
+
+| Repo | Commit |
+|---|---|
+| TheTaaJ | **16797ae08** (on bugfix-3-1-sk 8cd63945e) |
+| TheKernel | **651c89ce** (488f75a3, 15a71034, 795f86e2, 651c89ce) |
+
+**What it adds:**
+- **FSGSBASE:** the switch uses rdgsbase/wrgsbase when the CPU has them; yield is about 7% faster.
+- **Hibernate:** an image records whether its kernel used FSGSBASE/PCIDs (in the high 16 bits of the text-length word, so the on-disk format doesn't change). A CPU without them refuses to restore before the point of no return, and the boot goes on. Old images restore as before.
+- **The entry paths (review fixes):**
+  - an lfence where both swapgs paths join, in nmi_entry and debug_entry's held-back path;
+  - #MC and #DF enter the NMI's paranoid body (GS decided by the GDT's CPU block, GS and CR3 put back exactly);
+  - #MC has its own IST 3 (16 KiB; the boot CPU's stack is 32→48 KiB, no IST overlap on any CPU);
+  - a #MC from user mode moves to the thread stack.
+- **exec:** proven by a boot that exec starts with GS base 0. vector sets a kernel-half GS and execs itself, run `with programs vector`; the earlier refusal was a missing files right, not init. vector-test.sh fails on it, proven with a mutant.
+- **PCID:** a `pcid=off` option, plus TLBSTRESS_OPTIONS. Per-CPU tags and INVPCID wait for real-hardware numbers.
+- **Queue reads:** measured; nothing worth building.
+
+**Tests:**
+- host: kernel64 1332;
+- boots:
+  - hibernate64 on max and on the default CPU, plus REFUSE_CPU=qemu64;
+  - suspend64 on host and on the default CPU;
+  - vector64 on host, on the default CPU, on the XSAVES/XSAVEC/XSAVE/XSAVEOPT models and with fsgsbase=off;
+  - tlbstress with pcid=off on 4 CPUs, and on host with 4 and 2 CPUs;
+  - fault64 double, stack and thread-stack;
+  - smp64 and boot64 on the default CPU and on host;
+  - aarch64-test;
+  - quickboot64.
+- No boot raises a real #MC, so that path is checked by review only.
+
+**Not this branch, for you:** the i686 kernel doesn't build (18 errors, seen on bugfix-3-1-sk).
+
+Next mail 595.
