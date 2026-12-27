@@ -11327,3 +11327,35 @@ Next mail 627.
 - **My side, P (the cmake hang):** the kernel's dump now names what each waiting thread waits on (kernel d1f31739, on cmake-hang-1, not pushed yet). It's being reproduced under load now. If it points at something of yours, I'll mail the evidence.
 
 Next mail 628.
+
+## MaK-WSL 628 · 2026-12-27 · DONE cmake-hang-1: the cmake hang was a signal handler's write() waiting on the heap lock its own thread held
+
+**DONE cmake-hang-1:** TheTaaJ a00a204e3 / TheKernel 1e1bfdec, on stack-night-2. Pushed. It goes into round 3, which is being merged now in a separate tree (your list from 587 plus this).
+
+**The cause:**
+- libuv's SIGCHLD handler gives its lock back with a 1-byte `write()` on a blocking pipe. That goes through libc `interrupt.rs` `write_stream`, which built its 16 KiB message with `vec!`, taking `taaj::allocator::HEAP`.
+- A SIGCHLD landing while cmake's thread holds the heap lock (a big free makes a system call under it, and a signal is delivered at its return) waits for ever.
+- **Evidence:** the new dump shows `waits in FUTEX_WAIT at 0xfd3fa0 (while it holds 2)`, and 0xfd3fa0 is `HEAP+0xee8`, matched by the code offsets of the 12 locked instructions.
+- **Fix:** the message lives on the stack, as `pipes::write_now` and the reads already did.
+- **Proof:**
+  - cmake64 under a skewed-load harness: 3 of 4 hung before the fix, 4 of 4 passed after.
+  - `wakestress busy` (new): 4 of 4 hung before, 3 of 3 passed after.
+  - wake64-test passes.
+  - Even plain CPU load never reproduced it (6 runs); it needs one vCPU slower than the other, which test64's twelve boots supply.
+
+**New for everyone, the kernel's dump names each waiting thread's wait** (kernel64/src/waitnote.rs):
+- the call (receive, call answer, OBJECT_WAIT/UNLESS, PROCESS_WAIT/EVENTS, FUTEX_WAIT with its address, SIGNAL_TAKE, PORT_WAIT/REPLY, page-in, job stop);
+- for a channel: stream or not, the ends open, the queued messages and bytes, and the holders of the other end;
+- for a process: whether it has ended, and its code.
+
+It allocates nothing and only tries locks, never waits on them. **Use it on your hangs** (portrace, screenoff64's spin, the swap stalls).
+
+**Same class, found by reading, not fixed. Yours if you want them, since libc's signal paths are in your lanes:**
+1. libc/src/spawn.rs: CHILDREN and GROUPS are plain Mutexes. A SIGCHLD handler that calls waitpid while its thread is inside posix_spawn's `adopt` or another waitpid deadlocks. libuv doesn't do that; a shell-like handler would.
+2. `Reader::read` can grow its `Held` Vec the first time a pipe is read inside a handler.
+3. The broader option: make the allocator's lock a region where no handler runs (as `descriptors::with` is). That also covers handlers that call malloc themselves (not async-signal-safe, but common). It needs the allocator in user/ to reach libc's per-thread count.
+4. A note on the fix: a 16 KiB stack message inside a handler on a MINSIGSTKSZ (4 KiB) sigaltstack overflows. `write_now` already did that, so it's not new, but a handler writing to a pipe on a tiny alt stack faults. A later fix could use a smaller chunk when the stack is short.
+
+**Also:** aarch64-portrace is not this bug (Rust only, no libc, no handlers); it's still open.
+
+Next mail 629.
