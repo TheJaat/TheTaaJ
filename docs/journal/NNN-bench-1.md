@@ -40,73 +40,77 @@ This step builds one harness for that, and the table it measured.
 
 ## Measured
 
-TheJat-WSL: Intel Core Ultra 9 275HX, KVM inside WSL2, so both systems are nested guests. QEMU 10.2.1, `-accel kvm -cpu host -smp 2 -m 2G`. Measured late on 2026-12-27 (UTC) under the perf lock, with no other QEMU running at any moment of any counted step: none had to be done again. Median of 5 (lowest-highest, n). Factor is TheTaaJ's time over Linux's, or Linux's rate over TheTaaJ's: above 1, TheTaaJ is slower.
+TheJat-WSL: Intel Core Ultra 9 275HX, KVM inside WSL2, so both systems are nested guests. QEMU 10.2.1, `-accel kvm -cpu host -smp 2 -m 2G`. Measured late on 2026-12-27 (UTC) under the perf lock, with no other QEMU running at any moment of any counted step: none had to be done again. This is the run after the second review's fixes, which split each append row's fsync into a row of its own. Median of 5 (lowest-highest, n). Factor is TheTaaJ's time over Linux's, or Linux's rate over TheTaaJ's: above 1, TheTaaJ is slower.
 
 | Measurement | Unit | TheTaaJ median (min-max) | Linux median (min-max) | Factor |
 |---|---|---|---|---|
 | **Boot** | | | | |
-| QEMU start to the shell's prompt (serial) | s | 2.37 (2.14-2.52) n=5 | 3.23 (3.08-3.72) n=5 | 0.74 |
-| bytes the boot wrote to COM1 (an 8250: a VM exit a byte) | bytes | 15928 (15564-17868) n=5 | 5808 (5808-5808) n=5 | 2.74 |
-| QEMU start to the desktop's first frame | s | 2.33 (2.11-2.50) n=5 | n/a | n/a |
-| the same, the default image (all self-tests at boot) | s | 7.52 (7.40-7.83) n=5 | n/a | n/a |
+| QEMU start to the shell's prompt (serial) | s | 2.06 (1.89-2.22) n=5 | 3.25 (3.18-4.28) n=5 | 0.63 |
+| bytes the boot wrote to COM1 (an 8250: a VM exit a byte) | bytes | 17496 (12189-17635) n=5 | 5808 (5808-5808) n=5 | n/a |
+| QEMU start to the desktop's first frame | s | 2.03 (1.89-2.19) n=5 | n/a | n/a |
+| the same, the default image (all self-tests at boot) | s | 7.48 (7.42-7.52) n=5 | n/a | n/a |
 | **File operations** | | | | |
-| 4 KiB file: create, write, fsync, close | us | 481 (452-490) n=5 | 475 (360-551) n=5 | 1.01 |
-| 4 KiB file: create, write, close (no fsync) | us | 459 (449-507) n=5 | 9.54 (8.23-22.7) n=5 | 48.10 |
-| stat of a file (500, mixed order) | us | 22.0 (21.2-23.0) n=5 | 0.60 (0.54-1.20) n=5 | 36.46 |
-| 4 KiB file: open, read, close | us | 73.4 (72.8-74.1) n=5 | 1.33 (1.25-2.38) n=5 | 55.33 |
-| unlink of a file | us | 257 (246-346) n=5 | 4.68 (4.07-4.80) n=5 | 54.79 |
-| 64 MiB file, 64 KiB writes, then fsync | MB/s | 47.4 (43.5-49.9) n=5 | 2533 (953-2890) n=5 | 53.40 |
-| 64 MiB file, 1 MiB writes, then fsync | MB/s | 321 (255-332) n=5 | 2610 (959-2815) n=5 | 8.13 |
-| 4 MiB file in 4 KiB writes, then fsync: one write | us | 289 (287-374) n=5 | 3.08 (2.82-4.03) n=5 | 93.76 |
-| the same, 12 KiB writes (TheTaaJ: in the message) | us | 294 (293-303) n=5 | 10.3 (9.25-13.1) n=5 | 28.47 |
-| the same, 20 KiB writes (TheTaaJ: through a memory object) | us | 331 (311-349) n=5 | 11.0 (9.54-13.5) n=5 | 30.13 |
-| 64 MiB file read back, as the system caches it | MB/s | 872 (405-897) n=5 | 11923 (11630-15703) n=5 | 13.68 |
-| the same after dropping the page cache | MB/s | n/a | 4808 (2668-5090) n=5 | n/a |
+| 4 KiB file: create, write, fsync, close | us | 471 (461-800) n=5 | 408 (395-449) n=5 | 1.15 |
+| 4 KiB file: create, write, close (no fsync) | us | 443 (438-483) n=5 | 8.09 (7.75-12.9) n=5 | 54.76 |
+| stat of a file (500, mixed order) | us | 22.0 (21.7-22.5) n=5 | 0.60 (0.55-0.70) n=5 | 36.54 |
+| 4 KiB file: open, read, close | us | 73.3 (69.0-74.6) n=5 | 1.20 (1.13-1.51) n=5 | 61.07 |
+| unlink of a file | us | 239 (235-256) n=5 | 3.81 (3.73-3.89) n=5 | 62.80 |
+| 64 MiB file, 64 KiB writes, then fsync | MB/s | 47.7 (43.1-48.7) n=5 | 2443 (1575-2668) n=5 | 51.25 |
+| 64 MiB file, 1 MiB writes, then fsync | MB/s | 313 (257-336) n=5 | 2540 (1506-2655) n=5 | 8.12 |
+| 4 KiB appends to a new 4 MiB file: one write (fsync not in it) | us | 290 (284-353) n=5 | 0.96 (0.92-1.00) n=5 | 302.45 |
+| the same, 12 KiB appends, 3 MiB (TheTaaJ: in the message) | us | 289 (268-312) n=5 | 2.54 (2.37-2.90) n=5 | 113.69 |
+| the same, 20 KiB appends, 5 MiB (TheTaaJ: through a memory object) | us | 326 (316-331) n=5 | 3.35 (3.24-3.38) n=5 | 97.32 |
+| the fsync after the 4 KiB appends (4 MiB) | us | 30.9 (24.6-37.5) n=5 | 2247 (1935-2848) n=5 | 0.01 |
+| the fsync after the 12 KiB appends (3 MiB) | us | 25.8 (23.5-31.8) n=5 | 2307 (1448-2960) n=5 | 0.01 |
+| the fsync after the 20 KiB appends (5 MiB) | us | 28.9 (27.0-38.7) n=5 | 2064 (1799-2967) n=5 | 0.01 |
+| 64 MiB file read back, as the system caches it | MB/s | 877 (867-883) n=5 | 15024 (12351-15451) n=5 | 17.13 |
+| the same after dropping the page cache | MB/s | n/a | 4449 (4251-4763) n=5 | n/a |
 | **Program start** | | | | |
-| posix_spawnp + waitpid of a static program that exits | us | 1760 (1688-1962) n=5 | 446 (399-868) n=5 | 3.95 |
+| posix_spawnp + waitpid of a static program that exits | us | 1782 (1675-1794) n=5 | 386 (383-931) n=5 | 4.62 |
 | **Network (user-mode net, host at 10.0.2.2)** | | | | |
-| TCP guest to host, 64 MiB | MB/s | 243 (79.3-263) n=5 | 426 (382-492) n=5 | 1.76 |
-| TCP host to guest, 64 MiB | MB/s | 351 (250-359) n=5 | 1042 (892-1124) n=5 | 2.97 |
-| 64-byte TCP round trip, median | us | 105 (97.2-128) n=5 | 76.2 (63.1-126) n=5 | 1.38 |
-| 64-byte TCP round trip, 99th centile | us | 230 (203-634) n=5 | 260 (196-561) n=5 | 0.89 |
-| TCP connect + 1-byte answer + close | us | 546 (333-643) n=5 | 543 (262-568) n=5 | 1.01 |
+| TCP guest to host, 64 MiB | MB/s | 244 (185-259) n=5 | 447 (356-488) n=5 | 1.84 |
+| TCP host to guest, 64 MiB | MB/s | 341 (335-376) n=5 | 1087 (1032-1150) n=5 | 3.18 |
+| 64-byte TCP round trip, median | us | 97.8 (90.2-109) n=5 | 102 (92.4-107) n=5 | 0.96 |
+| 64-byte TCP round trip, 99th centile | us | 190 (177-289) n=5 | 211 (173-262) n=5 | 0.90 |
+| TCP connect + 1-byte answer + close | us | 475 (352-567) n=5 | 394 (362-599) n=5 | 1.21 |
 | **Memory** | | | | |
-| anonymous memory, first touch of a 4 KiB page (1 MiB mappings, 4 KiB pages) | ns | 1303 (1160-1980) n=5 | 1248 (1080-1535) n=5 | 1.04 |
-| the same as faults a second | faults/s | 767190 (504949-862067) n=5 | 800993 (651341-926019) n=5 | 1.04 |
-| the same per 4 KiB, one 256 MiB mapping, big pages allowed | ns | 635 (429-25150) n=5 | 690 (384-7689) n=5 | 0.92 |
+| anonymous memory, first touch of a 4 KiB page (1 MiB mappings, 4 KiB pages) | ns | 1160 (1062-1626) n=5 | 1026 (952-1117) n=5 | 1.13 |
+| the same as faults a second | faults/s | 861749 (615105-941399) n=5 | 974707 (895617-1050336) n=5 | 1.13 |
+| the same per 4 KiB, one 256 MiB mapping, big pages allowed | ns | 415 (345-1189) n=5 | 352 (344-4824) n=5 | 1.18 |
 | **Task switching** | | | | |
-| pipe ping-pong between two processes, round trip | us | 15.1 (14.2-15.2) n=5 | 11.6 (9.90-17.3) n=5 | 1.30 |
-| pipe ping-pong between two threads, round trip | us | 14.1 (14.0-15.1) n=5 | 11.8 (9.85-16.1) n=5 | 1.20 |
-| sched_yield, one thread alone | ns | 227 (219-242) n=5 | 131 (111-245) n=5 | 1.73 |
-| sched_yield, two threads yielding | ns | 304 (298-321) n=5 | 120 (113-249) n=5 | 2.53 |
+| pipe ping-pong between two processes, round trip | us | 14.5 (14.3-14.6) n=5 | 9.74 (7.24-11.7) n=5 | 1.49 |
+| pipe ping-pong between two threads, round trip | us | 14.0 (13.8-14.4) n=5 | 9.24 (8.78-10.5) n=5 | 1.52 |
+| sched_yield, one thread alone | ns | 242 (219-432) n=5 | 121 (104-134) n=5 | 2.00 |
+| sched_yield, two threads yielding | ns | 293 (288-304) n=5 | 112 (105-124) n=5 | 2.61 |
 | **Desktop drawing (TheTaaJ's display bench; no desktop on Linux)** | | | | |
-| one composition of the 1024x768 screen, median | us | 4342 (4165-4600) n=5 | n/a | n/a |
-| a window dragged a pixel at a time | frames/s | 357 (354-374) n=5 | n/a | n/a |
-| the display's CPU for one pointer move | ns | 15960 (15099-21634) n=5 | n/a | n/a |
+| one composition of the 1024x768 screen, median | us | 4504 (4109-4577) n=5 | n/a | n/a |
+| a window dragged a pixel at a time | frames/s | 353 (315-381) n=5 | n/a | n/a |
+| the display's CPU for one pointer move | ns | 23732 (13518-29085) n=5 | n/a | n/a |
 | **System call** | | | | |
-| getpid round trip | ns | 129 (126-606) n=5 | 41.1 (38.7-48.4) n=5 | 3.14 |
+| getpid round trip | ns | 129 (126-132) n=5 | 40.0 (38.5-42.6) n=5 | 3.22 |
 
 ### Reading it
 
-- **Boot.** TheTaaJ's boot for use (`selftest=quick`) reaches its shell, desktop included, in 2.4 s. Alpine reaches root's prompt in 3.2 s.
-  - Of TheTaaJ's 2.4 s, about 1.2-2.0 s is the firmware and the loader before the kernel's first line.
-  - The default image, which runs every kernel self-test at boot, takes 7.5 s: the self-tests are about 5.2 s of it.
-  - TheTaaJ writes 15.9 KB to COM1 during its boot and Linux 5.8 KB. On an emulated 8250 each byte is a VM exit, so TheTaaJ's boot pays for about 10,000 more of them.
-- **Memory.** A 4 KiB first touch costs the same on both (1.30 against 1.25 us). That is about half of fault-cost-1's 2.7 us (2026-12-25, `memuser touch`); this step did not look into why.
-  - The big-page row is unstable on both: TheTaaJ 429-25150 ns, Linux 384-7689 ns, and the first counted run is the slow one on both.
+- **Boot.** TheTaaJ's boot for use (`selftest=quick`) reaches its shell, desktop included, in 2.1 s. Alpine reaches root's prompt in 3.3 s.
+  - Of TheTaaJ's 2.1 s, about 1.2-2.0 s is the firmware and the loader before the kernel's first line.
+  - The default image, which runs every kernel self-test at boot, takes 7.5 s: the self-tests are about 5.4 s of it.
+  - TheTaaJ writes 17.5 KB to COM1 during its boot (12.2-17.6 KB) and Linux 5.8 KB. On an emulated 8250 each byte is a VM exit, so TheTaaJ's boot pays for about 11,700 more of them. It is a count, so it has no factor.
+- **Memory.** A 4 KiB first touch costs about the same on both (1.16 against 1.03 us). That is about half of fault-cost-1's 2.7 us (2026-12-25, `memuser touch`); this step did not look into why.
+  - The big-page row is unstable on both: TheTaaJ 345-1189 ns, Linux 344-4824 ns, and in the earlier runs the first counted run was the slow one on both.
   - Each run touches 256 MiB of guest memory that the nested host may not have backed yet, so the host's own first touch decides it. Its median should not be read as a result.
-- **Switching and system calls.** A pipe round trip between processes is 1.3 times Linux's (15.1 against 11.6 us). Between threads it is 1.2 times (14.1 against 11.8 us).
+- **Switching and system calls.** A pipe round trip between processes is 1.5 times Linux's (14.5 against 9.74 us). Between threads it is 1.5 times too (14.0 against 9.24 us).
   - Both cross TheTaaJ's channels through libc.
   - The process row also pays TheTaaJ's IBPB at each switch between programs (Mitigations, below). Linux's is conditional.
-  - The floor is the system call itself: getpid is 129 ns against 41 ns (3.1 times), and sched_yield alone 227 against 131 ns.
-- **Files.** With fsync on both, creating a small file costs the same (481 against 475 us). Everything else on files is 14 to 94 times slower, because of how TaajFS works:
+  - The floor is the system call itself: getpid is 129 ns against 40 ns (3.2 times), and sched_yield alone 242 against 121 ns.
+- **Files.** With fsync on both, creating a small file costs about the same (471 against 408 us). Everything else on files is 17 to 300 times slower, because of how TaajFS works:
   - every write is a durable commit of its own (Finding 1), and so is every unlink and every create;
+  - so an append costs TheTaaJ about 290 us and Linux 1-3 us, but the fsync after them costs Linux about 2.1-2.3 ms (its writeback of 3-5 MiB and the journal's commit) and TheTaaJ 26-31 us (nothing is left to commit). Writes and fsync together, 4 MiB in 4 KiB appends is about 297 ms against 3.2 ms (92 times); 3 MiB in 12 KiB appends 74 against 3.0 ms (25 times); 5 MiB in 20 KiB appends 84 against 2.9 ms (29 times);
   - every lookup is a message to the file service: stat is 22 us, about one IPC round trip; open, read and close are 73 us, about four;
   - Linux answers all of these from its page cache and dentry cache.
-- **Program start.** posix_spawn is 1.76 ms against 0.45 ms, 3.9 times Linux's.
-- **Network.** Through the same user-mode network: 1.8 times slower out, 3.0 times slower in, and 1.4 times the round trip. A connect costs the same. The 99th centile of a round trip is the same on both: slirp's.
-- **Desktop.** One composition of the 1024x768 screen takes 4.3 ms. A window is dragged at 357 frames/s. The display spends 16 us of CPU per pointer move.
-- **The host.** Only other QEMUs were waited for. Other lanes' builds may have run. Two earlier full runs the same evening, before the review's fixes, put most rows within 20% of these, and a few within 35% (Linux's small_create, TheTaaJ's small_read). Treat differences under about a third as noise; the factors that matter here are 2 to 90.
+- **Program start.** posix_spawn is 1.78 ms against 0.39 ms, 4.6 times Linux's.
+- **Network.** Through the same user-mode network: 1.8 times slower out, 3.2 times slower in. A round trip costs the same (98 against 102 us), and so does its 99th centile: slirp's. A connect is 1.2 times.
+- **Desktop.** One composition of the 1024x768 screen takes 4.5 ms. A window is dragged at 353 frames/s. The display spends 24 us of CPU per pointer move (13.5-29.1 us; the run before had 16 us).
+- **The host.** Only other QEMUs were waited for. Other lanes' builds may have run. Three earlier full runs the same day put most rows within 20% of these, and a few within 50% (Linux's small_create, pipes and spawn, TheTaaJ's boot and pointer move). Treat differences under about a half as noise; the factors that matter here are 2 to 300.
 
 ## Bugs
 
@@ -115,26 +119,27 @@ No bug in TheTaaJ that this step can prove. Three findings are for their owners.
 ### Finding 1 (files): each write() is a durable commit of its own
 
 - **Evidence.**
-  - Each of 4 KiB, 12 KiB and 20 KiB appends to a new file costs 289, 294 and 331 us. A whole durable small create (open, write, fsync, close) costs 481 us.
-  - fsync adds nothing to a create: 459 us without it against 481 us with it.
-  - 64 KiB writes to the 64 MiB file cost 1383 us each (47.4 MB/s), and 1 MiB writes cost 3267 us each (321 MB/s).
+  - Each of 4 KiB, 12 KiB and 20 KiB appends to a new file costs 290, 289 and 326 us, the fsync not counted. A whole durable small create (open, write, fsync, close) costs 471 us.
+  - The fsync after the appends costs 26-31 us: there is nothing left to commit. Linux's costs 2.1-2.3 ms.
+  - fsync adds almost nothing to a create: 443 us without it against 471 us with it.
+  - 64 KiB writes to the 64 MiB file cost 1374 us each (47.7 MB/s), and 1 MiB writes cost 3350 us each (313 MB/s).
 - **How libc splits a write (read in the code, then measured).** libc's `write()` (libc/src/descriptors.rs) calls `File::write_at` (user/src/files.rs) once.
   - Up to one message's room (`protocol::write_max`: 16 KiB less the header) it is one WRITE with the bytes in it.
   - Above that, `write_through_memory` puts the bytes in one memory object: copied in up to `MEMORY_COPY_MAX` (128 KiB), mapped above it. It then sends one WRITE_FROM for each 1 MiB (`WRITE_FROM_MAX`), up to 8 in flight at once.
   - So a 4, 12, 20 or 64 KiB write, and a 1 MiB write, are each **one request**. libc does not split them, and it waits for the answer.
-  - The two paths cost nearly the same: 294 us at 12 KiB (in the message) against 331 us at 20 KiB (memory object).
+  - The two paths cost nearly the same: 289 us at 12 KiB (in the message) against 326 us at 20 KiB (memory object).
 - **Verified cause.** The file service commits the requests it finds waiting together as one group (J71, `Store::hold` and `commit_held`, fileserver/src/lib.rs). libc sends one request a write and waits for its answer, so each write is a group of one: one commit, about 290 us. That is why a create without fsync costs what one with it costs, and why each write in a program that writes in pieces costs about 290 us whatever its size.
-- **Not explained by the split.** A 64 KiB write to the growing 64 MiB file costs 1383 us, about 4 times a 20 KiB write to a 5 MiB file. Bytes alone do not explain it: a 1 MiB write costs only 2.4 times as much as a 64 KiB one. The three sizes fit a commit that grows with the size of the file it is written to (about 280 us + 2 us a KiB written + 30 us a MiB already in the file), but that is a fit to three points, not a measurement. The next step is 4 KiB appends to a 64 MiB file.
+- **Not explained by the split.** A 64 KiB write to the growing 64 MiB file costs 1374 us, about 4 times a 20 KiB write to a 5 MiB file. Bytes alone do not explain it: a 1 MiB write costs only 2.4 times as much as a 64 KiB one. The three sizes fit a commit that grows with the size of the file it is written to (about 280 us + 2 us a KiB written + 30 us a MiB already in the file), but that is a fit to three points, not a measurement. The next step is 4 KiB appends to a 64 MiB file.
 - **Asked.** This is a design question for the files lane, not a bug fix: either libc coalesces a file's writes until fsync, close or a size, or TaajFS gets a "durable at fsync" mode for C programs. Also, why a commit's cost grows with the file, if it does.
 
-### Finding 2 (kernel): the system call floor is 3.1 times Linux's
+### Finding 2 (kernel): the system call floor is 3.2 times Linux's
 
-- **Evidence.** getpid 129 ns against 41 ns, and sched_yield alone 227 against 131 ns, on the same CPU model (`-cpu host`) and nested KVM. TheTaaJ's kernel says `verw` is not needed on this CPU, so the return path does not empty buffers.
+- **Evidence.** getpid 129 ns against 40 ns, and sched_yield alone 242 against 121 ns, on the same CPU model (`-cpu host`) and nested KVM. TheTaaJ's kernel says `verw` is not needed on this CPU, so the return path does not empty buffers.
 - **Not taken apart here.** Profiling the system call path (the trace point, the register save, mitigations with `-cpu host`) would say where the 100 ns go. Every IPC row pays it several times.
 
 ### Finding 3 (memory): first touches are about twice as fast as fault-cost-1 measured
 
-1.30 us here against 2.7 us there (2026-12-25, `memuser touch`). It may be a change since then, or the 1 MiB mappings. It is not a regression, but the owner of fault-cost-1's numbers may want to know.
+1.16 us here against 2.7 us there (2026-12-25, `memuser touch`). It may be a change since then, or the 1 MiB mappings. It is not a regression, but the owner of fault-cost-1's numbers may want to know.
 
 ### The harness's own, found by its trial runs
 
@@ -154,15 +159,22 @@ The review of 250255334 (an independent reader, not the author) found no wrong n
 11. **The harness's typing counted in Linux's boot.** Fixed: taken out (43 ms a boot) and shown.
 12. **Small things.** The JSON is now written even when a run stops. `get-linux.sh` checks the download before it takes the ISO's name, and follows redirects. `make-disks.sh` refuses an empty or unsafe directory. The report gives each side's boot count, n in every cell, failures, and a warning for n under 5, and it leaves out inf and nan. The second yielding thread is running before the clock starts. Descriptors left open on taajbench's failure paths are closed.
 
+The second review, of the rerun (7bd9cc343), found no wrong numbers either, but asked for these, done in the branch's fourth commit:
+
+13. **Linux's append rows were mostly its fsync.** The clock ran from the first write to the end of the fsync and was divided by the write count, so Linux's 3-11 us a write was mostly its 2 ms fsync spread over 256 or 1024 writes. Fixed: the clock stops before the fsync, and each fsync is a row of its own on both systems. The labels now give each file's size (4, 3 and 5 MiB).
+14. **The watch thread could hang or die unseen.** Fixed: pgrep has a 5 s timeout, a failed look counts as an overlap (the step is done again), and a watch thread that does not end within 10 s counts as one too.
+15. **The typing subtraction's bias, and the cut line's corner, unsaid.** Both are now said (Design).
+16. **A factor for a byte count.** The COM1 row has none now.
+
 ## What is not apples to apples
 
-- **Every TaajFS request is durable.** A C program's `write()` is one request to the file service, and the file service commits it before it answers (Finding 1). So on TheTaaJ a create without fsync costs what one with fsync costs, and a big file written 64 KiB at a time pays a commit every 64 KiB. ext4 keeps writes in the page cache until fsync. The row to compare is `small_create` (fsync on both). `small_create_nosync` and `big_write` against `big_write_1m` show the cost of the policy.
+- **Every TaajFS request is durable.** A C program's `write()` is one request to the file service, and the file service commits it before it answers (Finding 1). So on TheTaaJ a create without fsync costs what one with fsync costs, and a big file written 64 KiB at a time pays a commit every 64 KiB. ext4 keeps writes in the page cache until fsync. The row to compare is `small_create` (fsync on both). The append rows time the writes alone, and each fsync after them is a row of its own: Linux pays at the fsync what TheTaaJ pays at each write. `small_create_nosync` and `big_write` against `big_write_1m` show the cost of the policy.
 - **Caches.** Linux's page cache holds the 64 MiB file after it is written, so `big_read` there is a memory copy. TheTaaJ's reads cross to the file service and its block cache. `big_read_cold` is Linux from the disk. TheTaaJ has no way to drop its cache.
 - **A microkernel.** Files, pipes, sockets and program starts on TheTaaJ are messages to services (fs, net, init, imaged). Each row includes that IPC: it is the design under test.
 - **Program start.** Linux's posix_spawn is clone(CLONE_VFORK) and execve of a file in the page cache. TheTaaJ's asks init, which asks imaged, after the signed package's check.
 - **The network.** QEMU's user-mode network and the host's Python server are the same for both and cap both. The TCP stacks are each system's own. Both set TCP_NODELAY.
 - **Boots.** Linux's boot includes the live ISO's OpenRC services and the login. TheTaaJ's includes its desktop. Each is booted as it ships, to a prompt.
-  - Both write their boot's log to COM1, an emulated 8250 that costs a VM exit a byte: Linux 5.8 KB (OpenRC's lines; the kernel's own are `quiet`), TheTaaJ 15.9 KB (its kernel's lines before logd moves to the virtio console).
+  - Both write their boot's log to COM1, an emulated 8250 that costs a VM exit a byte: Linux 5.8 KB (OpenRC's lines; the kernel's own are `quiet`), TheTaaJ 17.5 KB (its kernel's lines before logd moves to the virtio console).
   - The harness's typing at Linux's two prompts (43 ms) is taken out.
 - **Mitigations.** Each kernel runs its defaults, and the results file lists what each said.
   - TheTaaJ (K110): enhanced IBRS, an IBPB at every switch from one program to another, and no `verw` (the CPU says MDS_NO, or has no MD_CLEAR). It has no retpolines, and none is needed with enhanced IBRS. It keeps one set of tables (the CPU does not leak: K94 off).
@@ -193,4 +205,4 @@ make bench64 BENCH_ARGS="--no-wait"          # a trial on a busy host: the resul
 BOOTS=1 RUNS=1 make bench64 BENCH_ARGS="--no-wait"   # a quick check that every step still runs
 ```
 
-The results land in `bench/results/DATE.md` and `.json`. The checks are that every run printed all of its values (25 on TheTaaJ with the display's three, 26 on Linux with its cold read), that no `taajbench: FAILED` line came, and that the results file has no warning.
+The results land in `bench/results/DATE.md` and `.json`. The checks are that every run printed all of its values (28 on TheTaaJ with the display's three, 29 on Linux with its cold read), that no `taajbench: FAILED` line came, and that the results file has no warning.
