@@ -7130,6 +7130,13 @@ static void shared_readers(void)
 #define RECORD_WRITERS 2
 #define RECORDS_EACH 3
 #define RECORD_BYTES (1024 * 1024 + 77)
+/* A step of a few bytes reads only this much of a record so, and the
+ * rest at once: about four of the stream's 16 KiB messages, so the small
+ * reads still cross from one message into the next several times. The
+ * whole record a byte at a time was a million reads, 86 to 115 s of the
+ * alarm's 120 on AArch64 under TCG with two CPUs, and the alarm ended
+ * clib (stack-night-3's S). */
+#define RECORD_STEPPED (4 * 16384 + 77)
 
 static unsigned char record_byte(int writer, int record, size_t at)
 {
@@ -7258,7 +7265,8 @@ static void big_records(void)
             break;
         }
         size_t step = steps[n % (sizeof steps / sizeof steps[0])];
-        if (!read_all(ends[0], record, RECORD_BYTES, step)) {
+        size_t stepped = step != 0 && step < 64 ? RECORD_STEPPED : RECORD_BYTES;
+        if (!read_all(ends[0], record, stepped, step) || !read_all(ends[0], record + stepped, RECORD_BYTES - stepped, 0)) {
             printf("clib: 1 MB records: record %d cut short\n", n);
             bad++;
             break;
