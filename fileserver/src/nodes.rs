@@ -2568,11 +2568,11 @@ mod tests {
             let mut reply = [0u8; MESSAGE_MAX];
             let mut into = [0u8; 8];
             let length = Request { op: protocol::READ_INTO, name: "", number: 0, data: &[] }.encode(&mut message).unwrap();
-            assert!(nodes.serve_into(store, id, &message[..length], &mut into, &mut reply).is_some());
+            assert!(nodes.serve_into(store, id, &message[..length], &mut into[..], &mut reply).is_some());
             assert_eq!(Status::from_u8(reply[0]), Status::NotPermitted, "READ_INTO");
             let place = [0u64.to_le_bytes(), 8u64.to_le_bytes()].concat();
             let length = Request { op: protocol::READ_INTO_AT, name: "", number: 0, data: &place }.encode(&mut message).unwrap();
-            assert!(nodes.serve_into(store, id, &message[..length], &mut into, &mut reply).is_some());
+            assert!(nodes.serve_into(store, id, &message[..length], &mut into[..], &mut reply).is_some());
             assert_eq!(Status::from_u8(reply[0]), Status::NotPermitted, "READ_INTO_AT");
             assert_eq!(into, [0; 8], "nothing of it came");
             assert_eq!(map(nodes, store, id, "", 0, 4096).err(), Some(Status::NotPermitted), "MAP");
