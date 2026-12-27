@@ -534,8 +534,10 @@ const START_PATIENCE: u64 = 500;
 /// stopping it frees nothing: it only delays the writes that would free
 /// memory (TheJat-WSL's evict-race-1 mutant: fs stopped six times, init
 /// gave up on it, swapd lost pages). One hung while memory is short is
-/// still stopped, this much later.
-const SHORT_PATIENCE: u64 = 60 * abi::TICKS_PER_SECOND;
+/// still stopped, this much later. "Short" holds until memory has been
+/// seen not short for a while (servicefile::pressure, init-watchdog-1).
+const SHORT_PATIENCE: u64 = servicefile::pressure::SHORT_PATIENCE;
+const _: () = assert!(servicefile::pressure::TICKS_PER_SECOND == abi::TICKS_PER_SECOND);
 /// How much later than it asked to be woken init may look at the
 /// watchdog before it holds that time against itself, not the services:
 /// a machine that stood still (a virtual one its host gave no time, one
@@ -681,12 +683,9 @@ impl Watch {
     /// first ran out. Some(first) if given - `first` true the first time
     /// in this stretch, to be said once; None if its extra time is over.
     fn short_of_memory(&mut self, now: u64) -> Option<bool> {
-        let since = *self.short_since.get_or_insert(now);
-        if now.saturating_sub(since) >= SHORT_PATIENCE {
-            return None;
-        }
+        let first = servicefile::pressure::more_time(&mut self.short_since, now)?;
         self.deadline = Some(now + self.limit());
-        Some(since == now)
+        Some(first)
     }
 
     /// A new process serves this now: give it time to start, and forget
@@ -4357,6 +4356,8 @@ fn main() -> i64 {
     // `ps` - when an init started again met fs's stall - and that `ps`
     // counted it as one handle left behind in init (m5-all-1).
     let _ = memory_short();
+    // What the watchdog has seen of memory being short (init-watchdog-1).
+    let mut pressure = servicefile::pressure::Pressure::new();
     // One line, written at once: other services are already printing.
     // Room for every service there is: at 128 bytes, the two USB class
     // drivers (K78) cut the line short on a machine with USB, before the
@@ -4511,6 +4512,9 @@ fn main() -> i64 {
         if away > AWAY {
             println!("[init] looks {away} ticks late at its services: each has its time to answer again");
         }
+        // Memory short or not, looked at each time round (K287,
+        // init-watchdog-1): what the watchdog holds it to below.
+        pressure.look(now, memory_short());
         let again = services.iter().filter_map(|service| service.again_at).min().unwrap_or(u64::MAX);
         let mut wake = routes.wake().min(alive_at).min(again).min(seal_at.unwrap_or(u64::MAX));
         // "up" owed to pkgboot (j102-pkg-1): said once every service init
@@ -4534,9 +4538,12 @@ fn main() -> i64 {
             }
             watch.ask(now);
             // Silent while memory is short: slow, not hung (K287) - more
-            // time, said once, up to SHORT_PATIENCE.
+            // time, said once, up to SHORT_PATIENCE. Short until it has
+            // been seen not short for a while (init-watchdog-1): one look
+            // that found it not short stopped tmp in stack-night-2's
+            // swap64, the pages it waited for no nearer.
             let silent = watch.silent(now);
-            let more = if silent && memory_short() { watch.short_of_memory(now) } else { None };
+            let more = if silent && pressure.short(now) { watch.short_of_memory(now) } else { None };
             if let Some(first) = more {
                 if first {
                     // Not "has not answered for": the tests read that as a
@@ -4976,11 +4983,11 @@ fn main() -> i64 {
         let Ok((_, code)) = taaj::wait_any(&watched[index..=index]) else { return 3 };
         let service = &mut services[which[index]];
         let _ = taaj::close(service.process);
-        // Stopped, and not by its watchdog: no death of the request it
-        // was serving (crash-count-1).
-        if servicefile::crashes::stopped(code) && !service.watch.as_ref().is_some_and(Watch::stopped_it) {
-            forgive(service);
-        }
+        // Stopped by someone: no death of the request it was serving
+        // (crash-count-1). Stopped by its watchdog: none only if that
+        // request was the watchdog's own ping (init-watchdog-1).
+        let watchdog_ping = service.watch.as_ref().filter(|watch| watch.stopped_it()).map(|watch| servicefile::crashes::hash(&watch.ping[..watch.ping_length]));
+        forgive_if(service, |in_hand| servicefile::crashes::forgiven(code, watchdog_ping, in_hand));
 
         // Stopped for a new screen (K217): started again at once, not
         // counted - a user trying modes is not a display that crashes.
@@ -6051,11 +6058,20 @@ fn stop_service(service: &mut Service) -> bool {
 /// time with someone reading the same file, and that read was refused
 /// until the next boot.
 fn forgive(service: &Service) {
+    forgive_if(service, |_| true);
+}
+
+/// `forgive`, if `decide` says so of the request the record has in hand
+/// (None: none).
+fn forgive_if(service: &Service, decide: impl FnOnce(Option<u64>) -> bool) {
     let Some(base) = service.crashes.and_then(|record| taaj::memory_map(record, true).ok()) else { return };
     // SAFETY: the record is a page (`keeper.memory` made it), mapped
     // writable just now and until the unmap below; its one other user,
     // the service's process, has ended.
-    servicefile::crashes::forgive(unsafe { &mut *base.cast::<[u64; servicefile::crashes::WORDS]>() });
+    let words = unsafe { &mut *base.cast::<[u64; servicefile::crashes::WORDS]>() };
+    if decide(servicefile::crashes::in_hand(words)) {
+        servicefile::crashes::forgive(words);
+    }
     let _ = taaj::memory_unmap(base);
 }
 

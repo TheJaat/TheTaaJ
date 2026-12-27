@@ -44,11 +44,43 @@ pub fn hash(bytes: &[u8]) -> u64 {
 
 /// Whether a service that ended with `code` was stopped by someone -
 /// killed, or told to end by SIGTERM - and did not fall over the request
-/// it was serving (crash-count-1). One its watchdog stopped is not for
-/// this: the request in hand may be what hung it.
+/// it was serving (crash-count-1).
 pub fn stopped(code: i64) -> bool {
     use abi::signal::{exit_code, SIGKILL, SIGTERM};
     [abi::STOPPED, exit_code(SIGKILL), exit_code(SIGTERM)].contains(&code)
+}
+
+/// Whether the request in a service's record is to be forgiven when its
+/// process ended with `code`, `in_hand` being that request (`in_hand`).
+///
+/// - Stopped by someone (`stopped`), not by its watchdog: forgiven, as
+///   crash-count-1 made it.
+/// - Stopped by its watchdog (`watchdog_ping`, the hash of the ping that
+///   watchdog sends): forgiven only if the request in hand was that ping
+///   (init-watchdog-1). A service stopped while serving its own watchdog
+///   is slow - its pages coming back from swap, as in stack-night-2's
+///   swap tests, where tmp, dev, proc and packages each died twice of
+///   FILES_PING and then refused it for good - not hung by a request.
+///   Any other request in hand still counts (crash-count-1: the request
+///   may be what hung it): a request that deadlocks the service is
+///   refused after REFUSED_AFTER stops, where the restart limit alone
+///   would not end a cycle as slow as the watchdog's.
+/// - Anything else - a fault, a panic, an abort, an exit in the middle
+///   of a request - is a death of that request.
+///
+/// Not forgiven for memory being short when the watchdog stopped it:
+/// by then the grace (K287, up to 300 s) has run out, and in every stop
+/// seen under pressure the request in hand was the ping anyway.
+pub fn forgiven(code: i64, watchdog_ping: Option<u64>, in_hand: Option<u64>) -> bool {
+    match watchdog_ping {
+        Some(ping) => in_hand.is_none_or(|hash| hash == ping),
+        None => stopped(code),
+    }
+}
+
+/// The request a record says its process had in hand, if any.
+pub fn in_hand(words: &[u64; WORDS]) -> Option<u64> {
+    (words[0] == MARK && words[1] != 0).then_some(words[1])
 }
 
 /// The request in the record, if any, taken out of it: the process that
