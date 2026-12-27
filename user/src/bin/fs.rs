@@ -515,7 +515,7 @@ fn main() -> i64 {
     // The kernel's clean-pages handle (clean-pager-1), fs's last grant
     // (startup handle 7): big files paged (MAP_PAGED). /tmp's fs and a
     // test's have none, and copy.
-    serve::clean_right(registry.and(taaj::startup_handle(7)));
+    serve::clean_right("fs", registry.and(taaj::startup_handle(7)), registry.is_some());
     // How long mounting took: what a full volume costs at every boot
     // (TheTaaJ J70, the file-system benchmark, measures it).
     let started = taaj::monotonic_ns();

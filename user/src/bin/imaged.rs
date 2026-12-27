@@ -323,6 +323,9 @@ struct State {
     /// while the machine's memory runs low. None if the kernel gave none:
     /// then the cache is only bounded, as before.
     pressure: Option<Handle>,
+    /// Prepares refused for a program file an asker pages itself or did
+    /// not seal (clean-pager-1): said at most once a second.
+    forged: plan::Quiet,
 }
 
 /// /system, where the libraries are; None if init gave none.
@@ -723,18 +726,42 @@ fn prepare(request: &Prepare, file: Handle, to: Handle, counts: &mut [u64; 3], s
     // service can make. Anything else a pager gives - a swap object, say,
     // the asker its pager - is refused here, before any page is read, so
     // nothing here waits on the asker.
+    //
+    // And only if it is sealed (clean-pager-1's review): nobody, the
+    // asker included, writes it while imaged reads and links it. Every
+    // starter hands it READ | TRANSFER, sealed (taaj::images); MEMORY_SEAL
+    // is the kernel's one way to ask - Ok through any handle for an
+    // object already sealed, AccessDenied without WRITE for one that is
+    // not. (A handle with WRITE seals the asker's own object, if nothing
+    // maps it writable - sealed then, as Prepare needs.)
     let mapped = taaj::memory_map_trusted(file).map(|at| at as *mut u8);
-    let (Ok(size), Ok(address)) = (taaj::memory_size(file), mapped) else {
-        if let Ok(address) = mapped {
+    let refused = match (taaj::memory_size(file), mapped) {
+        (Ok(size), Ok(address)) if taaj::memory_seal(file).is_ok() => Ok((size, address)),
+        (Ok(_), Ok(address)) => {
             let _ = taaj::memory_unmap(address);
+            Err("the program's file is not sealed: it could change while imaged reads it")
         }
-        counts[2] += 1;
-        let why = match mapped {
-            Err(taaj::Error::WrongType) => "the program's file is paged by a program, not a file service",
-            _ => "the program's file could not be read",
-        };
-        refuse(to, &alloc::format!("/{}", request.path), why);
-        return;
+        (_, Err(taaj::Error::WrongType)) => Err("the program's file is paged by a program, not a file service"),
+        (_, mapped) => {
+            if let Ok(address) = mapped {
+                let _ = taaj::memory_unmap(address);
+            }
+            Err("the program's file could not be read")
+        }
+    };
+    let (size, address) = match refused {
+        Ok(mapped) => mapped,
+        Err(why) => {
+            // Answered every time; said at most once a second - an asker
+            // may send these as fast as it likes.
+            counts[2] += 1;
+            answer(to, plan::REFUSED, why, None);
+            if let Some(unsaid) = state.forged.say(taaj::monotonic_ns()) {
+                let more = if unsaid > 0 { alloc::format!(" ({unsaid} more such refusals not said in the second before)") } else { String::new() };
+                println!("[imaged] refused /{}: {why}{more}", request.path);
+            }
+            return;
+        }
     };
     let Ok(length) = usize::try_from(size) else {
         let _ = taaj::memory_unmap(address);
@@ -742,7 +769,8 @@ fn prepare(request: &Prepare, file: Handle, to: Handle, counts: &mut [u64; 3], s
         return;
     };
     // SAFETY: the mapping is `size` bytes, read-only, and unmapped below,
-    // after its last use. The file is sealed: nobody writes it meanwhile.
+    // after its last use. The file is sealed (checked above): nobody
+    // writes it meanwhile.
     let bytes = unsafe { core::slice::from_raw_parts(address, length) };
     let path = request.path;
     match plan::plan(bytes) {
@@ -1088,6 +1116,7 @@ fn main() -> i64 {
         zero: None,
         linker,
         pressure,
+        forged: plan::Quiet::new(),
     };
     // Not dynamic, imaged, refused.
     let mut counts = [0u64; 3];

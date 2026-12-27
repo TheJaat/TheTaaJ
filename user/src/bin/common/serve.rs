@@ -740,10 +740,16 @@ static CLEAN_RIGHT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU6
 /// (clean-pager-1: fs, mnt and packages, `grant clean-pages none if
 /// clean-pages`). Without it no MAP is answered with a paged object: a
 /// big file's MAP is a copy, or TooBig past MAP_MAX, as for a store that
-/// cannot hold its files.
+/// cannot hold its files. `expected`: this service should have been
+/// granted one (the system's fs, mnt, packages) - started without it,
+/// it says so once, so that big programs copied whole, or refused
+/// TooBig past one MAP, are not a silent change.
 // dev and proc, which share this loop, hold none and never call it.
 #[allow(dead_code)]
-pub fn clean_right(handle: Option<Handle>) {
+pub fn clean_right(name: &str, handle: Option<Handle>, expected: bool) {
+    if expected && handle.is_none() {
+        println!("[{name}] started without the clean-pages handle (clean-pager-1): its big files are copied whole, or TooBig past one MAP - never paged");
+    }
     CLEAN_RIGHT.store(handle.unwrap_or(0), core::sync::atomic::Ordering::Relaxed);
 }
 

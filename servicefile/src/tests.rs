@@ -345,6 +345,9 @@ fn the_files_init_is_built_with_are_right() {
         assert!(read.serves.iter().all(|serve| serve.handle != "clean-pages" && serve.name != "clean-pages"), "{name} serves clean-pages");
         assert!(!read.uses.contains(&"clean-pages"), "{name} uses clean-pages");
     }
+    // Nor init.conf, whose `serves` lines put init's own handles in the
+    // registry (jit's way): the clean-pages handle is never one of them.
+    assert!(conf.serves.iter().all(|serve| serve.handle != "clean-pages" && serve.name != "clean-pages"), "init.conf serves clean-pages");
     // keyd serves keyring.bluetooth, its 8th grant (startup handle 7).
     let keyd = names.iter().position(|name| name == "keyd").expect("keyd.service");
     let keyd = service("keyd", &texts[keyd]).unwrap();

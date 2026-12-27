@@ -448,7 +448,7 @@ fn main() -> i64 {
     }
     // The kernel's clean-pages handle (clean-pager-1), the fifth, after
     // the hold: big files - rustc's libraries - paged (MAP_PAGED).
-    serve::clean_right(taaj::startup_handle(4));
+    serve::clean_right("packages", taaj::startup_handle(4), true);
     println!("[packages] ready: /system, read-only");
     serve::serve("packages", &mut Live(live, Holds::default()), requests, None)
 }

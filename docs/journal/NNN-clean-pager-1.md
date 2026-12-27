@@ -1,6 +1,6 @@
 # clean-pager-1: a clean paged object is a right - only the file services make one, and imaged never waits on an asker's pager
 
-*Journal entry · TheJat-WSL, 2026-12-26. On `k261-rest-1` (TheTaaJ a2da36e17, TheKernel e977b942), which builds on stack-night-2; TheKernel clean-pager-1 8d4ef37d. Files: TheKernel's `abi` (`pager::clean_refused`, `memory_map::TRUSTED_PAGER`), `ipc.rs` (the clean-pages handle, MEMORY_PAGED, MEMORY_MAP), `syscall.rs`, the boot files that offer the kernel's handles; TheTaaJ's `user/src/lib.rs`, `common/serve.rs`, `fs.rs`, `mnt.rs`, `packages.rs`, `init.rs`, `imaged.rs`, `imagedask.rs`, `servicefile`, `fs.service`, `mnt.service`, `packages.service`, TheKernel's `imaged-test.sh`.*
+*Journal entry · TheJat-WSL, 2026-12-26. On `k261-rest-1` (TheTaaJ a2da36e17, TheKernel e977b942), which builds on stack-night-2; TheKernel clean-pager-1 8d4ef37d, then 33bb9872 after the security review. Files: TheKernel's `abi` (`pager::clean_refused`, `memory_map::TRUSTED_PAGER`), `ipc.rs` (the clean-pages handle, MEMORY_PAGED, MEMORY_MAP), `syscall.rs`, the boot files that offer the kernel's handles; TheTaaJ's `user/src/lib.rs`, `common/serve.rs`, `fs.rs`, `mnt.rs`, `packages.rs`, `init.rs`, `imaged.rs`, `imagedask.rs`, `servicefile`, `fs.service`, `mnt.service`, `packages.service`, TheKernel's `imaged-test.sh`.*
 
 ## What was there (searched first)
 
@@ -103,9 +103,20 @@
   - B3: fs does not pass on its handle. paged64-test failed: fs copied pagedrun, so there was no paged object to let go.
 - After the mutants, rebuilt as committed: `make imaged64-test` passed (Prepare refused in 59 us, Load in 18 us), and `make quickboot64-test` passed (1.244 s).
 
+## After the security review (second commit)
+
+The review found no hole and asked for four small fixes, in one more commit:
+
+1. **A service that should page but cannot now says so.** Before, `clean_right(None)` was silent, so a service file that lost its grant would turn every big program into a whole copy (or TooBig past one MAP) without a word. `serve::clean_right(name, handle, expected)` now says "[NAME] started without the clean-pages handle (clean-pager-1): its big files are copied whole, or TooBig past one MAP - never paged" once at the start, when a handle was expected and is missing. `expected` is true for the system's fs and mnt (both have a registry) and for packages. /tmp's fs and a test's fs have no registry and stay quiet.
+2. **init.conf is checked too**: the service-file test now also asserts that no `serves` line of init.conf names clean-pages (that is how jit is served).
+3. **Prepare refuses an unsealed program file.** The kernel has no call that only asks whether an object is sealed. MEMORY_SEAL is the one way to ask: it answers Ok through any handle for an object already sealed, and AccessDenied without WRITE for one that is not. Every starter in the tree hands the file READ | TRANSFER (libc's spawn.rs, init, the shell), so for them it is a pure question. An asker that hands a handle with WRITE gets its own object sealed, if nothing maps it writable, and then the file is sealed as Prepare needs. If it is mapped writable, the seal is refused and so is the Prepare. The check comes after the TRUSTED_PAGER mapping (a swap object is still refused as paged, before any read) and unmaps on refusal. The comment that said "the file is sealed" is now true, and points to the check.
+4. **Forged Prepares are logged at most once a second.** Prepares refused for a paged, unsealed or unreadable program file are answered every time and counted, but logged at most once a second, with how many were left unsaid in between (`plan::Quiet`, pure and host-tested in `make libc-test`'s imaged-plan-test). An asker looping on them can no longer fill the log.
+
+imagedask now also sends 20 more paged Prepares at once (all must be refused, and imaged-test.sh checks that imaged said at most 2 of the 21), and a Prepare with an unsealed file, which must be refused: "the program's file is not sealed: it could change while imaged reads it".
+
 ## Not done
 
-- **Prepare does not check that the program's file is sealed.** An asker can hand plain memory it still writes. imaged then reads bytes that may change under it: a wrong answer for that asker, but no wait. LoadFile already copies its library first for this reason. Not changed here.
+- ~~Prepare does not check that the program's file is sealed~~: done after the review (below).
 - **No kernel boot test of MEMORY_PAGED alone.** imagedask is the attacker in imaged64-test. Its two refusals (no handle, and a channel in the handle's place) and abi's `clean_refused` test cover the rule.
 - **LoadFile's refusal of a self-paged library is not booted.** Only a program given build-code reaches LoadFile, and only the signed /bin/rustc gets build-code, so imagedask cannot ask. The path maps with the same mode as Prepare (shown by B2's hang and the fix's refusal), and procmacro64-test shows a real library still loads through it.
 - **mnt keeps the right.** A program on a USB TaajFS disk is paged through mnt, so a wait on it is a wait on mnt and that disk. That is a system service, not the asker, but a stuck disk can still hold imaged. That was already the case.
@@ -118,6 +129,16 @@ tested on TheJat-WSL, 2026-12-26 (x86_64 with KVM; AArch64 under TCG), one boot 
 - Host: kernel/abi `cargo test --release` 147 passed; kernel64 `cargo test --release --lib` 1316 passed; `cd servicefile && cargo test --release` 61 + 7 passed (run before the .service changes were committed). 10 host mutants (H1-H10) each applied alone and restored: all caught.
 - Boots: `make imaged64-test`, `make dynpaged64-test`, `make paged64-test`, `make procmacro64-test` (`RUSTC_DYN_DIR` and `PROCMACRO_LLD` pointed at builds made elsewhere, read-only), `make fsbench64-test`, `make boot64-test`, `make aarch64-test`, `make aarch64-dynpaged-test`, `make quickboot64-test` - all passed. The first procmacro64-test run stopped before booting ("no build/llvm/x86_64/bin/lld"), and passed with the read-only lld.
 - Boot mutants B1 (any handle is the right), B2 (imaged's Prepare without TRUSTED_PAGER), B3 (fs's handle not passed on): all caught. Then `make imaged64-test` and `make quickboot64-test` passed again on the committed code.
+- After the security review (the second commit):
+  - Host: kernel/abi `cargo test --release` 147 passed; `cd servicefile && cargo test --release` 61 + 7 passed; imaged-plan-test (`rustc --test user/src/bin/imaged/plan.rs`) 42 passed, with `refusals_said_once_a_second`.
+  - Host mutants, each alone and restored, all 5 caught: Q1 every refusal said; Q2 the second's boundary `<=`; Q3 the unsaid count not reset; Q4 nothing counted; S1 init.conf `serves clean-pages`.
+  - Boot mutants, each alone, rebuilt and restored:
+    - B4, the seal not checked: imaged64-test failed ("imaged did not refuse a Prepare whose program file is not sealed"). Caught.
+    - B5, every refusal said: imaged64-test failed ("imaged said 21 of 21 refusals"). Caught.
+  - The start's line, by experiment:
+    - E1, fs.service without its grant: quickboot64-test still passed (big files copied), and fs said "[fs] started without the clean-pages handle".
+    - B6, E1 with the line's condition false: the line was not said. So the line comes from the new code.
+  - Boots on the committed code: `make imaged64-test` passed (one "[imaged] refused /paged" line for 21 refusals; the unsealed Prepare refused in 14 us), then `make paged64-test`, `make dynpaged64-test` and `make quickboot64-test` (1.532 s). No boot log says "started without the clean-pages handle".
 - Reviewed: the whole diff of both repos before committing, as a reviewer would.
   - The right is checked only after the flags, and only for CLEAN. An invalid handle, 0, or a handle of any other kind is AccessDenied, never a lookup error that tells something apart. No right is asked of the handle, as for jit.
   - Other kinds of paged object are unchanged, and so is their accounting.

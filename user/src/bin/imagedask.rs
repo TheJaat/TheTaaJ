@@ -21,7 +21,11 @@
 //! each refused within the second - imaged neither waits on that pager
 //! nor reads the object: "imagedask: Prepare with a paged program file of
 //! its own: refused: WHY (N us)", "imagedask: Load with a paged image of
-//! its own: refused: WHY (N us)".
+//! its own: refused: WHY (N us)". Between the two, BURST more such Prepares, all
+//! refused ("imagedask: 20 more Prepares with a paged program file of
+//! its own: all refused" - imaged's log says them at most once a
+//! second), and a Prepare with a file it did not seal: "imagedask:
+//! Prepare with an unsealed program file of its own: refused: WHY (N us)".
 
 #![no_std]
 #![no_main]
@@ -34,6 +38,9 @@ use taaj::rights::{READ, TRANSFER};
 use taaj::{eprintln, println, Handle};
 
 taaj::program!(main);
+
+/// Prepares with a paged program file sent after the first, at once.
+const BURST: usize = 20;
 
 /// The file's bytes in a new memory object, sealed.
 fn sealed(bytes: &[u8]) -> Option<Handle> {
@@ -227,6 +234,41 @@ fn main() -> i64 {
         timed(&request[..length], &|theirs| alloc::vec![file, theirs])
     })();
     failed |= report("Prepare with a paged program file", asked);
+    // The same, again and again (clean-pager-1's review): every one
+    // refused, and imaged's log says it at most once a second.
+    let again = (0..BURST)
+        .filter(|_| {
+            let name = "paged";
+            let mut request = [0u8; 64];
+            let Some(length) = (Prepare { version: VERSION, flags: 0, length: name.len() as u16, path: name }).encode(&mut request) else { return false };
+            let Ok(file) = taaj::duplicate(paged, READ | TRANSFER) else { return false };
+            let asked = timed(&request[..length], &|theirs| alloc::vec![file, theirs]);
+            matches!(asked.as_ref().and_then(|(answer, _)| Prepared::decode(answer)), Some(Prepared { status: 2, .. }))
+        })
+        .count();
+    if again == BURST {
+        println!("imagedask: {BURST} more Prepares with a paged program file of its own: all refused");
+    } else {
+        println!("imagedask: {BURST} more Prepares with a paged program file of its own: only {again} refused");
+        failed = true;
+    }
+    // Prepare with a file it did not seal (clean-pager-1's review):
+    // plain memory it could still write while imaged reads it.
+    let asked = (|| {
+        let bytes = b"\x7fELF not sealed";
+        let memory = taaj::memory_create(bytes.len() as u64).ok()?;
+        let address = taaj::memory_map(memory, true).ok()?;
+        // SAFETY: the mapping is at least `bytes.len()` bytes, writable,
+        // and unmapped at once - the object is left unsealed.
+        unsafe { core::slice::from_raw_parts_mut(address, bytes.len()) }.copy_from_slice(bytes);
+        let _ = taaj::memory_unmap(address);
+        let file = taaj::duplicate(memory, READ | TRANSFER).ok()?;
+        let name = "unsealed";
+        let mut request = [0u8; 64];
+        let length = (Prepare { version: VERSION, flags: 0, length: name.len() as u16, path: name }).encode(&mut request)?;
+        timed(&request[..length], &|theirs| alloc::vec![file, theirs])
+    })();
+    failed |= report("Prepare with an unsealed program file", asked);
     // Load with it as the program's image (k261-rest-1): refused at once.
     let asked = (|| {
         let (images_ours, images_theirs) = taaj::channel_create().ok()?;
