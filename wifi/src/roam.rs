@@ -42,7 +42,7 @@ pub fn candidate<'a>(current: &Network, signal: i8, networks: &'a [Network]) -> 
     let enough = i16::from(signal) + i16::from(HYSTERESIS);
     networks
         .iter()
-        .filter(|network| network.bssid != current.bssid && network.ssid == current.ssid && network.rsn == current.rsn && network.privacy == current.privacy && network.mde == current.mde)
+        .filter(|network| network.bssid != current.bssid && network.ssid == current.ssid && network.rsn == current.rsn && network.privacy == current.privacy && same_domain(network.mde, current.mde))
         .filter(|network| i16::from(network.signal) >= enough)
         .max_by_key(|network| network.signal)
 }
@@ -99,12 +99,31 @@ impl Roamer {
     }
 }
 
+/// The same mobility domain (k218-auth-1): the MDID alone - access
+/// points of one domain may differ in the MDE's capability bits (FT over
+/// the DS), and are still roamed to by FT; no MDE on either side is the
+/// same too (no FT).
+fn same_domain(a: Option<[u8; 3]>, b: Option<[u8; 3]>) -> bool {
+    a.map(|mde| [mde[0], mde[1]]) == b.map(|mde| [mde[0], mde[1]])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn network(last: u8, ssid: &[u8], signal: i8, rsn: Option<&[u8]>) -> Network {
         Network { bssid: [2, 0, 0, 0, 0, last], ssid: ssid.to_vec(), channel: last, signal, rsn: rsn.map(<[u8]>::to_vec), privacy: rsn.is_some(), h2e: false, beacon_protection: false, mde: None }
+    }
+
+    #[test]
+    fn one_mobility_domain_by_its_mdid() {
+        // k218-auth-1: the MDE's capability bits (FT over the DS) may
+        // differ between access points of one domain; the MDID may not.
+        let rsn: &[u8] = &[48, 2, 1, 0];
+        let current = Network { mde: Some([0x54, 0x61, 0x00]), ..network(1, b"home", -75, Some(rsn)) };
+        let heard = [Network { mde: Some([0x54, 0x62, 0x00]), ..network(2, b"home", -30, Some(rsn)) }, network(3, b"home", -31, Some(rsn)), Network { mde: Some([0x54, 0x61, 0x01]), ..network(4, b"home", -40, Some(rsn)) }];
+        assert_eq!(candidate(&current, -75, &heard).map(|n| n.bssid[5]), Some(4));
+        assert_eq!(candidate(&current, -75, &heard[..2]), None);
     }
 
     #[test]

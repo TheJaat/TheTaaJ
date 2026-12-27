@@ -664,6 +664,12 @@ impl Peer {
                 msk.copy_from_slice(&material[..MSK]);
                 crypto::ct::wipe(&mut material);
                 self.tls = None;
+                // Ready for the network's reauthentication (k218-auth-1):
+                // a new exchange from its Request/Identity or Start (each
+                // forgets this one), the same pinned CA and name; no
+                // answer of this one sent again for a new request that
+                // happens to have its identifier.
+                self.last = None;
                 return Ok(Step::Success(Msk(msk)));
             }
             FAILURE => {

@@ -603,6 +603,20 @@ whole = bytes([7]) + bytes([0, 4]) * 40
 open(sys.argv[1] + "/whole", "wb").write(whole)
 open(sys.argv[1] + "/changed", "wb").write(bytes([0, 4]) * 4 + bytes([1, 40, 2]) + bytes([0, 4]) * 30)' "$2"
         ;;
+    wifi_auth)
+        # k218-auth-1: a whole exchange for each method (first byte 0, 1,
+        # 2: PEAP, TTLS-PAP, TTLS-MSCHAPv2), as wifi_eap's; and the
+        # parsers (first byte 0x80) given an FTE with every subelement.
+        python3 -I -c '
+import sys
+d = sys.argv[1]
+for m in range(3):
+    open(d + "/whole%d" % m, "wb").write(bytes([m, 7]) + bytes([0, 4]) * 60)
+    open(d + "/changed%d" % m, "wb").write(bytes([m]) + bytes([0, 4]) * 8 + bytes([1, 60, 2]) + bytes([0, 4]) * 40)
+fte = bytes([0, 3]) + bytes(16) + bytes(range(32)) + bytes(range(32, 64)) + bytes([1, 6]) + bytes(6) + bytes([3, 4]) + b"r0kh"
+open(d + "/fte", "wb").write(bytes([0x80]) + fte)
+open(d + "/avps", "wb").write(bytes([0x80, 0, 0, 0, 26, 0xc0, 0, 0, 13, 0, 0, 1, 0x37, 1]) + bytes(3))' "$2"
+        ;;
     tls)
         # fuzz-more-1: a first byte to choose (fuzz/src/bin/tls.rs), then
         # a ServerHello and a HelloRetryRequest for its client (0); a

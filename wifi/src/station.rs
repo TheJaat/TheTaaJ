@@ -319,6 +319,10 @@ pub struct Counters {
     /// the reassociation, no handshake (k218-auth-1).
     pub handshakes: u64,
     pub fast_roams: u64,
+    /// The network's 802.1X reauthentications answered while connected
+    /// (k218-auth-1): EAP again, then a 4-way handshake under the new
+    /// PMK.
+    pub reauthentications: u64,
 }
 
 impl Counters {
@@ -335,6 +339,7 @@ impl Counters {
             unreadable: self.unreadable.saturating_sub(base.unreadable),
             handshakes: self.handshakes.saturating_sub(base.handshakes),
             fast_roams: self.fast_roams.saturating_sub(base.fast_roams),
+            reauthentications: self.reauthentications.saturating_sub(base.reauthentications),
         }
     }
 }
@@ -809,9 +814,15 @@ impl Station {
         let mut next = Joined::new(target.clone(), old.akm, old.ours.clone(), old.open, old.pmk, None, old.pmf, now);
         next.password = core::mem::take(&mut old.password);
         next.roamed_from = Some(from);
+        // FT-802.1X: the EAP peer goes along, for the network's
+        // reauthentication at the next access point (k218-auth-1).
+        next.eap = old.eap.take();
         if let Some(mut state) = old.ft.take() {
             let r0 = state.r0.take();
-            let mut fresh = FtState::new(state.mde);
+            // The target's own MDE (its beacon's): the same MDID, its
+            // capability bits perhaps other - what its answers must carry.
+            let mde = target.mde.map_or(state.mde, |mde| Mde { mdid: [mde[0], mde[1]], capability: mde[2] });
+            let mut fresh = FtState::new(mde);
             fresh.r0kh_id = core::mem::take(&mut state.r0kh_id);
             fresh.snonce = (self.nonces)();
             let auth = r0.as_ref().map(|r0| self.ft_auth(&old.ours, &fresh, r0));
@@ -924,8 +935,13 @@ impl Station {
             return Err(Failure::FastTransition);
         }
         let group = ft_group(&ptk.kek, &fte, pmf.then(|| crate::handshake::first_rsn(&theirs).and_then(|rsn| rsn.group_management).and_then(bip::Cipher::from_suite).unwrap_or(bip::Cipher::Cmac128)), beacons)?;
-        let ours = [with_pmkid(&joined.ours, Some(r1.name)), mde].concat();
-        let supplicant = Supplicant::new(akm, r1.key, mac, bssid, &ours, &theirs, nonces).after_fast_transition(ptk.clone(), state.anonce, &group);
+        // A 4-way handshake later (a PTK rekey, 12.7.6.4): message 2 sends
+        // the RSN element with PMKR1Name, the MDE and this response's FTE,
+        // and message 3 must carry them - else a downgrade.
+        state.fte = [&[ft::FTE, fte_body.len() as u8][..], fte_body].concat();
+        let ours = [with_pmkid(&joined.ours, Some(r1.name)), mde.clone(), state.fte.clone()].concat();
+        let expected = FtExpected { rsn: rsn.clone(), mde, fte: state.fte.clone() };
+        let supplicant = Supplicant::new(akm, r1.key, mac, bssid, &ours, &theirs, nonces).with_ft(expected).after_fast_transition(ptk.clone(), state.anonce, &group);
         joined.supplicant = Some(if beacons { supplicant.with_beacon_protection() } else { supplicant });
         joined.tx = Some(Sender::new(&ptk.tk, 0));
         joined.rx = Some(Receiver::new(&ptk.tk));
@@ -1728,7 +1744,16 @@ impl Station {
             return;
         }
         if kind == eapol::ETHERTYPE {
-            return self.eapol(&ethernet[llc::ETHERNET_HEADER..]);
+            // EAP once the pairwise key is in: under it only - a
+            // reauthentication comes from the access point under the keys
+            // in use; one in the clear is anyone's (k218-auth-1).
+            let body = &ethernet[llc::ETHERNET_HEADER..];
+            let keyed = self.joined.as_ref().is_some_and(|joined| joined.rx.is_some());
+            if keyed && !control.has(flag::PROTECTED) && matches!(eap::parse_eapol(body), Ok((eap::EAPOL_PACKET, _))) {
+                self.counters.dropped += 1;
+                return;
+            }
+            return self.eapol(body);
         }
         // Data only under the keys: unprotected data is not taken from a
         // network that has them. An open network has none: its data comes
@@ -1805,8 +1830,18 @@ impl Station {
             Ok(eap::Step::Send(frame)) => self.send_eapol(&frame),
             Ok(eap::Step::Success(msk)) => {
                 let (mac, nonces) = (self.mac, self.nonces);
+                // A reauthentication (the network's EAP again while
+                // connected, k218-auth-1): the new PMK's 4-way handshake
+                // comes under the keys in use, which stay until it ends.
+                let reauthenticated = self.phase == Phase::Connected;
+                let next = if reauthenticated { Phase::Connected } else { Phase::Handshake { until: now + HANDSHAKE_WAIT } };
+                if reauthenticated {
+                    self.counters.reauthentications += 1;
+                }
                 let Some(joined) = self.joined.as_mut() else { return };
-                joined.eap = None;
+                // (The peer stays, its pinned CA, name and credentials
+                // with it, for the next reauthentication; dropped with the
+                // connection.)
                 // FT-802.1X (k218-auth-1): XXKey is the MSK's second half.
                 if joined.ft.is_some() {
                     let mut xxkey = msk.xxkey();
@@ -1817,7 +1852,7 @@ impl Station {
                         self.leave();
                         return self.fail(why);
                     }
-                    self.phase = Phase::Handshake { until: now + HANDSHAKE_WAIT };
+                    self.phase = next;
                     return;
                 }
                 let mut pmk = msk.pmk();
@@ -1826,7 +1861,7 @@ impl Station {
                 let supplicant = Supplicant::new(joined.akm, pmk, mac, joined.network.bssid, &joined.ours, &theirs, nonces);
                 crypto::ct::wipe(&mut pmk);
                 joined.supplicant = Some(if joined.beacons { supplicant.with_beacon_protection() } else { supplicant });
-                self.phase = Phase::Handshake { until: now + HANDSHAKE_WAIT };
+                self.phase = next;
             }
             Ok(eap::Step::Failed(why, frame)) => {
                 if let Some(frame) = frame {

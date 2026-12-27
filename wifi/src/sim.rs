@@ -215,6 +215,12 @@ struct Client {
     /// its FT authentication started.
     ft_fte: Option<Vec<u8>>,
     ft_roam: Option<FtRoam>,
+    /// The AKM and the RSN element it associated with, kept for a
+    /// reauthentication's 4-way handshake; and a 4-way handshake under
+    /// way while its keys are in use (a reauthentication's or a PTK
+    /// rekey's, k218-auth-1).
+    assoc: Option<(Akm, Vec<u8>)>,
+    rekeying: bool,
 }
 
 /// A station's FT roam to this access point, from its FT authentication
@@ -228,7 +234,7 @@ struct FtRoam {
 
 impl Client {
     fn new(mac: Mac, phase: Phase, sae: Option<Sae>) -> Client {
-        Client { mac, phase, aid: 0, pmf: false, sa_query: None, sae, sae_pmk: None, authenticator: None, tx: None, rx: None, dozing: false, kept: VecDeque::new(), eap: None, eap_akm: None, ft_fte: None, ft_roam: None }
+        Client { mac, phase, aid: 0, pmf: false, sa_query: None, sae, sae_pmk: None, authenticator: None, tx: None, rx: None, dozing: false, kept: VecDeque::new(), eap: None, eap_akm: None, ft_fte: None, ft_roam: None, assoc: None, rekeying: false }
     }
 }
 
@@ -311,6 +317,11 @@ pub struct Counters {
     pub ft_authentications: u64,
     pub fast_transitions: u64,
     pub ft_refused: u64,
+    /// 802.1X reauthentications whose EAP succeeded (their 4-way
+    /// handshake under way), and 4-way handshakes that ended while keys
+    /// were in use - a reauthentication's or a PTK rekey's (k218-auth-1).
+    pub reauthenticated: u64,
+    pub ptk_rekeyed: u64,
 }
 
 pub struct AccessPoint {
@@ -1178,7 +1189,9 @@ impl AccessPoint {
             client.rx = None;
             client.authenticator = None;
             client.eap = server;
+            client.assoc = Some((akm, theirs.clone()));
             client.eap_akm = Some((akm, theirs));
+            client.rekeying = false;
             client.ft_roam = None;
             client.phase = Phase::Eap;
             if let Some(eap::server::Step::Send(frame)) = client.eap.as_mut().map(eap::server::Server::start) {
@@ -1265,7 +1278,8 @@ impl AccessPoint {
 
     fn eapol_in(&mut self, at: usize, body: &[u8], now: u64) {
         let mac = self.clients[at].mac;
-        if self.clients[at].phase == Phase::Eap {
+        // (EAP again while connected: a reauthentication.)
+        if self.clients[at].phase == Phase::Eap || self.clients[at].eap.is_some() {
             return self.eap_in(at, body, now);
         }
         let (ipn, bipn) = (self.bip_tx.ipn(), self.bigtk_tx.ipn());
@@ -1279,12 +1293,24 @@ impl AccessPoint {
                 // (Message 3 itself, and any again, go in the clear.)
                 let pending = authenticator.pending_tk();
                 let client = &mut self.clients[at];
-                if let (Some(tk), None) = (pending, client.rx.as_ref()) {
+                // (A rekey's message 4 comes under the keys in use.)
+                if let (Some(tk), None, false) = (pending, client.rx.as_ref(), client.rekeying) {
                     client.rx = Some(Receiver::new(&tk));
                 }
-                // Sent again if message 4 does not come in time.
-                client.phase = Phase::Handshake { sends: 1, next: now + RESEND_AFTER };
+                // Sent again if message 4 does not come in time. (A
+                // rekey's: connected throughout, its data going on under
+                // the keys in use - not sent again here.)
+                if !client.rekeying {
+                    client.phase = Phase::Handshake { sends: 1, next: now + RESEND_AFTER };
+                }
                 self.send_eapol(mac, &message3);
+            }
+            Ok(ap::Step::Install(tk)) if self.clients[at].rekeying => {
+                let client = &mut self.clients[at];
+                client.tx = Some(Sender::new(&tk, 0));
+                client.rx = Some(Receiver::new(&tk));
+                client.rekeying = false;
+                self.counters.ptk_rekeyed += 1;
             }
             Ok(ap::Step::Install(tk)) => {
                 let client = &mut self.clients[at];
@@ -1324,7 +1350,12 @@ impl AccessPoint {
                 self.last_eap = Some((identity, certificate));
                 self.eap_log.extend(log);
                 self.send_eapol(mac, &frame);
-                let Some((akm, theirs)) = self.clients[at].eap_akm.take() else { return };
+                // A reauthentication (connected): the RSN element it
+                // associated with, and its keys in use until the new
+                // PMK's handshake ends.
+                let reauthentication = self.clients[at].phase == Phase::Connected;
+                let kept = if reauthentication { self.clients[at].assoc.clone() } else { self.clients[at].eap_akm.take() };
+                let Some((akm, theirs)) = kept else { return };
                 self.last_akm = Some(akm);
                 // FT-802.1X (k218-auth-1): XXKey the MSK's second half.
                 let ft_fte = self.clients[at].ft_fte.clone().filter(|_| akm.is_ft());
@@ -1356,7 +1387,12 @@ impl AccessPoint {
                     let client = &mut self.clients[at];
                     client.eap = None;
                     client.authenticator = Some(authenticator);
-                    client.phase = Phase::Handshake { sends: 1, next: now + RESEND_AFTER };
+                    if reauthentication {
+                        client.rekeying = true;
+                        self.counters.reauthenticated += 1;
+                    } else {
+                        client.phase = Phase::Handshake { sends: 1, next: now + RESEND_AFTER };
+                    }
                     client.authenticator.as_mut().map(Authenticator::message1)
                 };
                 if let Some(Ok(message1)) = message1 {
@@ -1464,6 +1500,15 @@ impl AccessPoint {
         ap
     }
 
+    /// Its MDE's capability bits (bit 0: FT over the DS) - access points
+    /// of one domain may say other ones (k218-auth-1).
+    pub fn with_mde_capability(mut self, capability: u8) -> AccessPoint {
+        if let Some(domain) = self.ft.as_mut() {
+            domain.mde.capability = capability;
+        }
+        self
+    }
+
     /// The tests' access point that leaves the IGTK out of an FT
     /// reassociation response, its MIC right: a station with 802.11w
     /// agreed must not take the roam (k218-auth-1).
@@ -1499,6 +1544,33 @@ impl AccessPoint {
         for (mac, message) in sends {
             self.send_eapol(mac, &message);
         }
+    }
+
+    /// The RADIUS server's Session-Timeout (k218-auth-1): EAP again with
+    /// the connected station `sta` - Request/Identity under its keys -
+    /// and then a 4-way handshake under the new PMK. False if it is not
+    /// connected to an Enterprise network here.
+    pub fn reauthenticate(&mut self, sta: Mac) -> bool {
+        let Some(config) = self.eap.clone() else { return false };
+        let Some(at) = self.clients.iter().position(|client| client.mac == sta && client.phase == Phase::Connected && client.assoc.is_some()) else { return false };
+        let mut server = eap::server::Server::new(config, self.random);
+        let start = server.start();
+        self.clients[at].eap = Some(server);
+        if let eap::server::Step::Send(frame) = start {
+            self.send_eapol(sta, &frame);
+        }
+        true
+    }
+
+    /// A PTK rekey with the connected station `sta` (k218-auth-1): a new
+    /// 4-way handshake under the same PMK, its keys in use until it ends.
+    pub fn rekey_pairwise(&mut self, sta: Mac) -> bool {
+        let anonce = (self.random)();
+        let Some(client) = self.clients.iter_mut().find(|client| client.mac == sta && client.phase == Phase::Connected) else { return false };
+        let Some(Ok(message1)) = client.authenticator.as_mut().map(|authenticator| authenticator.rekey(anonce)) else { return false };
+        client.rekeying = true;
+        self.send_eapol(sta, &message1);
+        true
     }
 
     /// What its EAP servers said, in order (k218-auth-1): the RADIUS-like
@@ -1646,8 +1718,10 @@ impl AccessPoint {
         answer.extend_from_slice(&mde_element);
         answer.extend_from_slice(&reply);
         self.air.push_back(answer);
-        let theirs = [rsne, mde_element.clone()].concat();
-        let ours = [ours_rsne, mde_element].concat();
+        // A later 4-way handshake (a PTK rekey, a reauthentication):
+        // message 2 and 3 carry this response's FTE (12.7.6.4).
+        let theirs = [rsne.clone(), mde_element.clone(), reply.clone()].concat();
+        let ours = [ours_rsne, mde_element, reply.clone()].concat();
         let mut authenticator = Authenticator::after_fast_transition(akm, roam.r1.key, self.bssid, from, &ours, &theirs, roam.ptk.clone(), &self.group);
         if beacons {
             authenticator = authenticator.with_beacon_protection();
@@ -1659,6 +1733,9 @@ impl AccessPoint {
         client.rx = Some(Receiver::new(&roam.ptk.tk));
         client.authenticator = Some(authenticator);
         client.phase = Phase::Connected;
+        client.ft_fte = Some(reply);
+        client.assoc = Some((akm, rsne));
+        client.rekeying = false;
         self.counters.reassociations += 1;
         self.counters.fast_transitions += 1;
     }

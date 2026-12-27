@@ -433,3 +433,139 @@ fn a_fast_roam_without_the_igtk_is_left() {
     assert_eq!(station.failure(), Some(Failure::FastTransition));
     assert!(!station.is_connected());
 }
+
+fn peap(credentials: Box<dyn Credentials>) -> Enterprise {
+    Enterprise { identity: eap_test::USER.to_vec(), ca: alloc::vec![eap_test::CA.to_vec()], server_name: String::from(eap_test::SERVER_NAME), credentials, connect: eap::connect::<Ours>, method: Method::Peap }
+}
+
+/// Bob's password, counting how often it was asked for.
+struct Counted(std::rc::Rc<Cell<u32>>);
+
+impl Credentials for Counted {
+    fn identity(&mut self) -> Option<tls::ClientIdentity> {
+        None
+    }
+
+    fn now(&self) -> i64 {
+        crate::tests_eap::WALL
+    }
+
+    fn password(&mut self) -> Option<Password> {
+        self.0.set(self.0.get() + 1);
+        Some(Password::new(eap_test::PASSWORD.to_vec()))
+    }
+}
+
+/// The network's 802.1X reauthentication at `at` (a RADIUS
+/// Session-Timeout): EAP again under the keys in use, then the new PMK's
+/// 4-way handshake - the station stays joined, with new keys.
+fn reauthenticated(station: &mut Station, radio: &mut SimRadio, at: usize) {
+    let before = radio.access_points()[at].counters();
+    let reauthentications = station.counters().reauthentications;
+    assert!(radio.access_point_mut(at).reauthenticate(STA));
+    for _ in 0..300 {
+        station.run(radio, clock());
+        tick(10);
+    }
+    assert!(station.is_connected(), "{:?}", station.failure());
+    let after = radio.access_points()[at].counters();
+    assert_eq!(after.eap_succeeded - before.eap_succeeded, 1, "EAP again");
+    assert_eq!((after.reauthenticated - before.reauthenticated, after.ptk_rekeyed - before.ptk_rekeyed), (1, 1), "the new PMK's keys installed");
+    assert_eq!(station.counters().reauthentications, reauthentications + 1);
+    assert!(ping(station, radio), "data under the new keys");
+}
+
+/// k218-auth-1: the network's reauthentication is answered - EAP-TLS and
+/// PEAP (the password kept for the join, asked for again inside the new
+/// tunnel), TTLS - and twice; before this, a joined station dropped it
+/// and the access point sent it away.
+#[test]
+fn a_reauthentication_keeps_the_connection_with_new_keys() {
+    let asked = std::rc::Rc::new(Cell::new(0));
+    let cases: [(Enterprise, eap::server::Config); 3] = [
+        (crate::tests_eap::good(), eap_test::server(crate::tests_eap::WALL)),
+        (peap(Box::new(Counted(asked.clone()))), eap_test::password_server(crate::tests_eap::WALL)),
+        (Enterprise { method: Method::TtlsMschapv2, ..peap(Box::new(Bob)) }, eap_test::password_server(crate::tests_eap::WALL)),
+    ];
+    for (n, (settings, server)) in cases.into_iter().enumerate() {
+        let a = AccessPoint::enterprise(b"TheTaaJ-eap", server, 4, A, random).unwrap();
+        let mut radio = SimRadio::new(STA, a, clock);
+        radio.set_signal(0, Some(-45));
+        let mut station = Station::new(STA, random);
+        station.join_enterprise(b"TheTaaJ-eap", settings, clock()).unwrap();
+        run_until(&mut station, &mut radio, 30_000, Station::is_settled);
+        assert!(station.is_connected(), "case {n}: {:?}", station.failure());
+        reauthenticated(&mut station, &mut radio, 0);
+        reauthenticated(&mut station, &mut radio, 0);
+    }
+    assert_eq!(asked.get(), 3, "PEAP: the password once in each tunnel");
+}
+
+/// FT-802.1X: a reauthentication after a fast roam - a new PMK-R0 from
+/// the new MSK, the 4-way handshake with the reassociation's FTE - and a
+/// fast roam back under that new PMK-R0.
+#[test]
+fn a_reauthentication_after_a_fast_roam() {
+    let server = || eap_test::password_server(crate::tests_eap::WALL);
+    let a = AccessPoint::enterprise(b"TheTaaJ-peap", server(), 4, A, random).unwrap().with_ft([0x54, 0x62], b"radius.taaj.test");
+    let b = AccessPoint::enterprise(b"TheTaaJ-peap", server(), 8, B, random).unwrap().sharing_lan_with(&a).in_mobility_domain_of(&a);
+    let mut radio = pair(a, b);
+    let mut station = Station::new(STA, random);
+    station.join_enterprise(b"TheTaaJ-peap", peap(Box::new(Bob)), clock()).unwrap();
+    run_until(&mut station, &mut radio, 30_000, Station::is_settled);
+    assert_eq!(station.akm(), Some(Akm::Ft8021x));
+    reauthenticated(&mut station, &mut radio, 0);
+    station.roam(&network(&station, B), clock()).unwrap();
+    run_until(&mut station, &mut radio, 2000, Station::is_settled);
+    assert_eq!(station.counters().fast_roams, 1);
+    reauthenticated(&mut station, &mut radio, 1);
+    station.roam(&network(&station, A), clock()).unwrap();
+    run_until(&mut station, &mut radio, 2000, Station::is_settled);
+    assert!(station.is_connected(), "{:?}", station.failure());
+    assert_eq!((station.network().map(|n| n.bssid), station.counters().fast_roams), (Some(A), 2));
+    assert!(ping(&mut station, &mut radio));
+}
+
+/// A PTK rekey (a new 4-way handshake, the same PMK-R1) after FT's first
+/// association and after a fast roam: message 2 and 3 carry the FT
+/// elements, and the connection stays (k218-auth-1).
+#[test]
+fn a_ptk_rekey_after_a_fast_roam_keeps_the_connection() {
+    for pmf in [Pmf::Off, Pmf::Capable] {
+        let mut radio = psk_pair(pmf);
+        let mut station = joined_psk(&mut radio);
+        for (at, bssid) in [(0, A), (1, B), (0, A)] {
+            if station.network().map(|n| n.bssid) != Some(bssid) {
+                station.roam(&network(&station, bssid), clock()).unwrap();
+                run_until(&mut station, &mut radio, 2000, Station::is_settled);
+            }
+            assert!(radio.access_point_mut(at).rekey_pairwise(STA));
+            for _ in 0..100 {
+                station.run(&mut radio, clock());
+                tick(10);
+            }
+            assert!(station.is_connected(), "{pmf:?} at {at}: {:?}", station.failure());
+            assert!(ping(&mut station, &mut radio), "{pmf:?} at {at}");
+        }
+        assert_eq!(radio.access_points()[0].counters().ptk_rekeyed + radio.access_points()[1].counters().ptk_rekeyed, 3);
+        assert_eq!(station.counters().fast_roams, 2);
+    }
+}
+
+/// Two access points of one mobility domain whose MDEs differ in the
+/// capability bits (B says FT over the DS): roamed by FT, B's own MDE in
+/// the FT authentication and checked in its answers (k218-auth-1).
+#[test]
+fn a_fast_roam_to_an_mde_with_other_capability_bits() {
+    let a = AccessPoint::with_security(SSID, PASSPHRASE, Security::Wpa2, 2, A, random).unwrap().with_ft(MDID, b"r0kh.taaj.test");
+    let b = AccessPoint::with_security(SSID, PASSPHRASE, Security::Wpa2, 10, B, random).unwrap().sharing_lan_with(&a).in_mobility_domain_of(&a).with_mde_capability(1);
+    let mut radio = pair(a, b);
+    let mut station = joined_psk(&mut radio);
+    let target = network(&station, B);
+    assert_eq!(target.mde, Some([MDID[0], MDID[1], 1]));
+    station.roam(&target, clock()).unwrap();
+    run_until(&mut station, &mut radio, 2000, Station::is_settled);
+    assert!(station.is_connected(), "{:?}", station.failure());
+    assert_eq!((station.network().map(|n| n.bssid), station.counters().fast_roams), (Some(B), 1));
+}
+

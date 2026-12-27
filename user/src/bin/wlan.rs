@@ -77,10 +77,12 @@
 //! Enterprise networks with a password (k218-auth-1, JoinPassword):
 //! PEAP (MS-CHAPv2 inside) or EAP-TTLS (PAP or MS-CHAPv2 inside), the
 //! CA and server name pinned as for EAP-TLS. The password comes in the
-//! request, is held for that join alone (`PasswordCredentials`) and
-//! handed to the EAP peer only once TLS has checked the server's
-//! certificate - then sent inside the tunnel - and wiped; never printed,
-//! logged or answered. The simulated card has "TheTaaJ-peap" (two
+//! request, is held for that connection alone (`PasswordCredentials`,
+//! wiped when it ends) and handed to the EAP peer only once TLS has
+//! checked the server's certificate - then sent inside the tunnel, the
+//! peer's copy wiped once used; again at each of the network's
+//! reauthentications, in a new tunnel to the same pinned server; never
+//! printed, logged or answered. The simulated card has "TheTaaJ-peap" (two
 //! access points, channels 4 and 8: PEAP and TTLS against a RADIUS-like
 //! server whose log wlan prints as `[wlan] sim radius:` lines - never a
 //! password - and FT-802.1X) and "TheTaaJ-ft" (FT-PSK, channels 2 and
@@ -259,9 +261,11 @@ impl EapCredentials for KeyCredentials {
 }
 
 /// A password Enterprise network's credentials (k218-auth-1): the
-/// password of the JoinPassword request, given to the EAP peer once -
-/// when the tunnel to the pinned server is up - and wiped when given or
-/// dropped. No client certificate.
+/// password of the JoinPassword request, a copy given to the EAP peer
+/// each time a tunnel to the pinned server is up - the join's, and each
+/// reauthentication's (the network's RADIUS server asks again every few
+/// hours, and the user who typed it is long gone) - and wiped when the
+/// connection ends. No client certificate.
 struct PasswordCredentials {
     password: Vec<u8>,
 }
@@ -285,7 +289,9 @@ impl EapCredentials for PasswordCredentials {
         if self.password.is_empty() {
             return None;
         }
-        Some(wifi::eap::Password::new(core::mem::take(&mut self.password)))
+        // (A copy of its exact size: nothing grown, left behind; the
+        // peer wipes it once used.)
+        Some(wifi::eap::Password::new(self.password.clone()))
     }
 }
 

@@ -324,6 +324,11 @@ impl PeerInner {
     /// The server's AVPs inside TTLS: MS-CHAP2-Success checked.
     pub fn ttls(&mut self, message: &[u8]) -> Inner {
         let Ok(found) = avps(message) else { return Inner::Failed(Why::Method) };
+        // An AVP not known here with its M flag set ends the exchange
+        // (RFC 5281 10.1): what it asks cannot be done.
+        if found.iter().any(|avp| avp.mandatory && !(avp.code == MS_CHAP2_SUCCESS && avp.vendor == Some(MICROSOFT))) {
+            return Inner::Failed(Why::Method);
+        }
         for avp in found {
             if avp.code == MS_CHAP2_SUCCESS && avp.vendor == Some(MICROSOFT) {
                 let good = match self.proof.take() {
@@ -679,5 +684,12 @@ mod tests {
         let _ = peer.ttls_start(true, b"ann", &Password::new(b"secret-word".to_vec()), &challenge, [3; 32]);
         let forged = avp(MS_CHAP2_SUCCESS, Some(MICROSOFT), &[&[16u8][..], b"S=0000000000000000000000000000000000000000"].concat());
         assert_eq!(peer.ttls(&forged), Inner::Failed(Why::ServerProof));
+        // An AVP not known with the M flag ends it (RFC 5281 10.1); one
+        // without the flag is passed over.
+        let mut peer = PeerInner::default();
+        assert_eq!(peer.ttls(&avp(79, None, b"?")), Inner::Failed(Why::Method));
+        let mut optional = avp(79, None, b"?");
+        optional[4] &= !AVP_MANDATORY;
+        assert_eq!(peer.ttls(&optional), Inner::Nothing);
     }
 }

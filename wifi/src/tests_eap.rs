@@ -67,7 +67,7 @@ fn enterprise(ca: &[u8], name: &str, certificate: bool) -> Enterprise {
     Enterprise { identity: IDENTITY.to_vec(), ca: alloc::vec![ca.to_vec()], server_name: String::from(name), credentials: Box::new(Ann { certificate, asked: 0 }), connect: eap::connect::<Ours>, method: eap::Method::Tls }
 }
 
-fn good() -> Enterprise {
+pub(crate) fn good() -> Enterprise {
     enterprise(eap_test::CA, eap_test::SERVER_NAME, true)
 }
 
@@ -786,4 +786,34 @@ fn a_p256_client_certificate_joins() {
     let Some(server::Step::Success(server_msk, _)) = server_end else { panic!("{server_end:?}") };
     assert_eq!(peer_msk, server_msk);
     assert_eq!(server.client_certificate.as_deref(), Some(&certs("ec-client.der")[..]));
+}
+
+/// k218-auth-1: after EAP-Success the peer is ready for the network's
+/// reauthentication - a new Request/Identity is answered with the
+/// identity, even with the identifier of the last request answered (not
+/// that answer sent again), and a second EAP-Success is not believed.
+#[test]
+fn after_success_a_new_exchange_is_answered_afresh() {
+    let mut peer = Peer::new(good(), random);
+    let mut server = Server::new(eap_test::server(WALL), random);
+    let server::Step::Send(mut to_peer) = server.start() else { panic!() };
+    let mut last_id;
+    let success = loop {
+        last_id = Packet::parse(eap::parse_eapol(&to_peer).unwrap().1).unwrap().id;
+        let Ok(Step::Send(answer)) = peer.receive(&to_peer) else { panic!() };
+        match server.receive(&answer) {
+            Ok(server::Step::Send(frame)) => to_peer = frame,
+            Ok(server::Step::Success(_, frame)) => break frame,
+            other => panic!("{other:?}"),
+        }
+    };
+    assert!(matches!(peer.receive(&success), Ok(Step::Success(_))));
+    assert!(peer.receive(&success).is_err(), "a second success");
+    let (code, id, kind, data) = response(peer.receive(&request(last_id, eap::IDENTITY, b"")));
+    assert_eq!((code, id, kind, data.as_slice()), (eap::RESPONSE, last_id, Some(eap::IDENTITY), IDENTITY));
+    // And the whole exchange again, to a second MSK.
+    let mut server = Server::new(eap_test::server(WALL), random);
+    let (peer_end, server_end, _) = run(&mut peer, &mut server);
+    let (Some(Step::Success(one)), Some(server::Step::Success(two, _))) = (peer_end, server_end) else { panic!() };
+    assert_eq!(one, two);
 }

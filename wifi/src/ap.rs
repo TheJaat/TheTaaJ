@@ -198,6 +198,19 @@ impl Authenticator {
         Ok(self.key(info::PAIRWISE | info::ACK, anonce, 0, Vec::new()).to_bytes())
     }
 
+    /// A PTK rekey (12.7.6.1, k218-auth-1): a new 4-way handshake with
+    /// a new ANonce from an installed pairwise key - its message 1, the
+    /// replay counter going on. The keys in use stay until message 4.
+    pub fn rekey(&mut self, anonce: [u8; 32]) -> Result<Vec<u8>, Error> {
+        if !self.is_done() {
+            return Err(Error::Unexpected);
+        }
+        crypto::ct::wipe(&mut self.anonce);
+        self.anonce = anonce;
+        self.state = State::Sent1;
+        self.message1()
+    }
+
     /// Message 3 (again, if message 4 did not come): the beacon's RSN
     /// element and the group key, wrapped, under a MIC.
     pub fn message3(&mut self) -> Result<Vec<u8>, Error> {

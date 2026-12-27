@@ -135,13 +135,56 @@ Boots (the image built with `make iso64 cprogs64 tfstool-rs`, KVM):
   - Every earlier EAP-TLS, WPA2/WPA3 and roaming step was as before.
 - `make quickboot64-test`: passed (the shell in 1.9 s).
 
+## Round 2: staying connected
+
+After the first commit, a review for real networks' availability found that a connection did not last. These are fixed in a second commit:
+
+- **802.1X reauthentication** (the main fix). The station dropped the EAP peer once EAP succeeded. Every EAP-Request after that was dropped too. So on every Enterprise network (EAP-TLS, PEAP, TTLS, with FT or not), the RADIUS server's Session-Timeout reauthentication went unanswered, and the access point sent the station away (eduroam: every 1 to 12 hours).
+  - Now the peer stays for the life of the connection. It keeps its pinned CA, server name and credentials, and it is dropped with the connection.
+  - A new Request/Identity or Start begins a new exchange: a new TLS tunnel to the same pinned server, the same checks. After EAP-Success the peer forgets the last answer, so a new request with the old identifier is answered afresh. A second Success is not believed.
+  - The new MSK gives a new PMK and its 4-way handshake. It runs under the keys in use, the station connected throughout. For FT-802.1X there is a new PMK-R0 and PMK-R1, and the handshake carries the FT elements.
+  - Once the pairwise key is installed, EAP packets are taken only under it. An EAP request in the clear is anyone's, and it is dropped and counted (`eap_frames_the_station_drops` again).
+  - **The password, for PEAP and TTLS**: wlan's `PasswordCredentials` keeps it for the life of the connection and gives the peer a copy (allocated at its exact size) each time a tunnel to the pinned server is up. The peer wipes its copy once used. The holder wipes the password when the connection ends (`Drop`). It is never printed, logged, put in Debug, or kept at rest.
+  - Why keep it rather than ask the wlan client again: the client is `wifi password`, a command that has exited by the first reauthentication hours later, and the user who typed the password is gone. Asking would mean a prompt nobody answers and a dropped connection, or a new IPC path that hands the password across processes again. Keeping it in the one process that already had it, in a holder wiped on drop, is the smaller exposure. keyd keeping it (the item's TWN version 2) is the next step, and stays in Not done.
+- **A PTK rekey after an FT roam**: the supplicant made at the reassociation now has `FtExpected` (the RSN element with the current PMKR1Name, the MDE, and the reassociation response's FTE). Its message 2 carries the same three, as 12.7.6.4 and hostapd have them. The simulated access point keeps that FTE for the station, and its message 2 check and message 3 use it.
+- **Roam candidates by MDID**: access points of one domain may differ in the MDE's capability bits (FT over the DS). `roam::candidate` now compares the MDID alone. The roam takes the target's own beacon MDE: it goes in the FT authentication and is compared exactly in the target's answers.
+- **TTLS**: an AVP not known to the peer with its M flag set ends the exchange (RFC 5281 10.1).
+- **An EAP restart within one join** (point 6 of the review): a new Request/Identity or Start while an exchange is under way already began a new one (k218-eap-2's `forget`). With the peer kept, the same holds after success. Nothing more was needed; it is tested by `after_success_a_new_exchange_is_answered_afresh` and the reauthentication tests.
+- **The simulation**:
+  - `AccessPoint::reauthenticate(sta)`: EAP again under the station's keys, then the new PMK's handshake, its data going on under the old keys until message 4.
+  - `rekey_pairwise(sta)`, using `Authenticator::rekey(anonce)`.
+  - `with_mde_capability`.
+  - Counters `reauthenticated` and `ptk_rekeyed`.
+- **Fuzzing**: a new target `wifi_auth` (`tools/fuzz.sh` seeds it).
+  - Its first byte picks a whole PEAP, TTLS-PAP or TTLS-MSCHAPv2 exchange between the peer and the server, with `wifi_eap`'s steps between them.
+  - With bit 7 set, it feeds the rest to `tunnel::avps`, `result_of`, `ft::Mde::parse`, `Fte::parse` (written again and read back), `read_gtk`/`read_igtk`, and `PeerInner`'s TTLS and PEAP sides.
+  - Built with libFuzzer as `tools/fuzz.sh build` does, and run 120 s each with 2 jobs: `wifi_auth` reached 4881 edges, `wifi_eap` 1926, no crashes. (`tools/fuzz.sh build` itself stops at `bt_classic`, another lane's target that no longer compiles against its crate; not touched here.)
+
+Tests added: `a_reauthentication_keeps_the_connection_with_new_keys` (EAP-TLS, PEAP and TTLS-MSCHAPv2, each reauthenticated twice: EAP again, the new PMK's keys installed at both ends, a ping under them; PEAP's password asked for once per tunnel), `a_reauthentication_after_a_fast_roam` (FT-802.1X reauthenticated at A, roamed to B, reauthenticated at B, roamed back to A under the new PMK-R0), `a_ptk_rekey_after_a_fast_roam_keeps_the_connection` (FT-PSK, with and without 802.11w, rekeyed after the first association and after each roam), `a_fast_roam_to_an_mde_with_other_capability_bits`, `roam::tests::one_mobility_domain_by_its_mdid`, `after_success_a_new_exchange_is_answered_afresh`, and the TTLS M-flag case in `ttls_inner_pap_and_mschapv2`. `cd wifi && cargo test --release`: 167 passed.
+
+Mutants of round 2, each applied alone then restored. All 9 were caught; the one that survived at first now has a test:
+
+| # | Mutant | Caught by |
+|---|---|---|
+| 1 | The EAP peer dropped after success (no reauthentication) | `a_reauthentication_keeps_the_connection_with_new_keys`, `a_reauthentication_after_a_fast_roam` |
+| 2 | The rekey supplicant after an FT roam without `FtExpected` | `a_ptk_rekey_after_a_fast_roam_keeps_the_connection` |
+| 3 | Message 2 after an FT roam without the FTE | the same |
+| 4 | Candidates by the whole MDE | `one_mobility_domain_by_its_mdid` |
+| 5 | The FT state keeping the old access point's MDE | `a_fast_roam_to_an_mde_with_other_capability_bits` |
+| 6 | An unknown mandatory TTLS AVP passed over | `ttls_inner_pap_and_mschapv2` |
+| 7 | EAP in the clear taken once keyed | `eap_frames_the_station_drops` |
+| 8 | The last answer kept across a success | `after_success_a_new_exchange_is_answered_afresh` (added; it survived before) |
+| 9 | The peer not moved along on an FT roam | `a_reauthentication_after_a_fast_roam` |
+
+Boots after round 2, on the image rebuilt with it: `make wifi64-test` passed (every step above as before: PEAP, TTLS-PAP and TTLS-MSCHAPv2, the wrong-CA and wrong-password refusals, both fast roams, no password in the logs); `make quickboot64-test` passed (shell in 1.3 s).
+
 ## Not done
 
 - **The card's driver** (AR9271, then Intel's iwlwifi): needs the hardware. Everything here runs against the simulated radio.
 - **Enterprise networks kept and joined again**, with the password kept by keyd. Today the password is given with each `wifi password` and is not kept at rest; TWN version 2 is still to come.
-- **A PTK rekey after an FT roam**: the supplicant made at the reassociation has no `FtExpected`. A later 4-way handshake from an access point that puts the FT elements in message 3 would be taken as a downgrade and left. It fails closed, but it drops the connection. The simulated access point never rekeys the PTK. Next: give it the reassociation's RSNE, MDE and FTE (12.7.6.4).
+- **A reauthentication in the boot test**: the host tests drive it, and wlan has nothing to ask the simulated access point for one (a `wifi sim` request would need a new wlan protocol version).
 - **A bad FT answer from someone in between** ends the roam (and the connection) instead of being dropped while the real answer may still come: a denial of service only, as for other pre-association frames.
-- **PEAP's inner framing**: two inner messages in one round, and a header-less Identity that looks like an Extensions packet, are not read. Both fail closed. Also left: the anonymous outer identity (the outer identity is the user's), PEAP's crypto binding (cryptobinding TLV), PEAP version 1, TTLS's unknown mandatory AVPs failing (they are ignored, after the server was checked).
+- **PEAP's inner framing**: two inner messages in one round, and a header-less Identity that looks like an Extensions packet, are not read. Both fail closed. Also left: the anonymous outer identity (the outer identity is the user's), PEAP's crypto binding (cryptobinding TLV), PEAP version 1.
 - **FT over the DS, FT-SAE, the SHA-384 AKMs**, WPA3-Enterprise 192-bit, operating channel validation, the R0KH/R1KH protocol between real access points (the simulation shares the R0 key holder).
 
 ## Testing note
@@ -152,6 +195,6 @@ Boots (the image built with `make iso64 cprogs64 tfstool-rs`, KVM):
 | In a boot, `wifi sim signal TheTaaJ-peap -45`, then `wifi password TheTaaJ-peap bob@taaj.test taaj.test /etc/wifi/eap-ca.pem peap` and the password `taaj-radius-test` | `[wlan] sim radius (TheTaaJ-peap): MS-CHAPv2 answer checked for bob@taaj.test`, then "joined TheTaaJ-peap ... with fast transition (802.11r)" |
 | The same with another CA file | "refused: the network's server certificate is not signed by the CA pinned for it", and the server's log has no "inner identity" line |
 | `wifi sim signal` to make the second access point stronger, then `wifi status` | "roamed to ... fast transition (802.11r): keys in the reassociation, no 4-way handshake"; Status "1 roam with no 4-way handshake" |
-| `cd wifi && cargo test --release` | 161 passed |
+| `cd wifi && cargo test --release` | 167 passed |
 
-Reviewed: the whole diff (`git diff --cached`) by me, and by an independent read-only reviewer looking for certificate gating, FT downgrade, credentials leaked, panics on input and the key derivations. It found the TTLS-PAP buffers that left a copy of the password (fixed), the failed roam start left as Connected (fixed), `is_enterprise` without FT-802.1X (fixed), and the PTK rekey after an FT roam and the inner framing points (in Not done). It found nothing in the certificate checks: the password is asked for only once TLS is connected to the pinned CA and name, and EAP-Success is believed only after the inner method. It also found nothing in the FT downgrade paths: no plain roam or handshake instead of FT, and every reassociation field and the MIC are checked before a key is installed.
+Reviewed: the whole diff (`git diff --cached`) by me, and by an independent read-only reviewer looking for certificate gating, FT downgrade, credentials leaked, panics on input and the key derivations. It found the TTLS-PAP buffers that left a copy of the password (fixed), the failed roam start left as Connected (fixed), `is_enterprise` without FT-802.1X (fixed), and the PTK rekey after an FT roam and the inner framing points (in Not done). It found nothing in the certificate checks: the password is asked for only once TLS is connected to the pinned CA and name, and EAP-Success is believed only after the inner method. It also found nothing in the FT downgrade paths: no plain roam or handshake instead of FT, and every reassociation field and the MIC are checked before a key is installed. Round 2 (the coordinator's availability review of the first commit) was then reviewed by me over its whole diff: the kept peer is dropped with the connection; the password holder is wiped on drop, and each copy given is wiped by the peer; EAP in the clear is not taken once keyed; a reauthentication's handshake keeps the old keys until message 4 at both ends.
