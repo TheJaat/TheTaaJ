@@ -9960,12 +9960,26 @@ endif
 # off a CPU (K252, k252-rest-1; K71's tags): tlbstress.c, six processes
 # of a mapper and three readers on 4 CPUs (tlbstress-test.sh). Meant for
 # a CPU model with PCIDs: `TAAJ_ACCEL=kvm TAAJ_CPU=host make tlbstress64-test`.
+# TLBSTRESS_OPTIONS: the kernel's command line for it (`pcid=off`, K252),
+# given by a menu on a copy of the ISO, as cpuoff64-test does.
 TLBSTRESS64_LOG = $(BUILD_DIR)/tlbstress64.log
+TLBSTRESS64_DIR = $(BUILD_DIR)/tlbstress64
 TLBSTRESS_C     = $(KERNEL64_DIR)/scripts/tlbstress.c
+TLBSTRESS_OPTIONS ?=
 tlbstress64-test: iso64 user64 libc64 tfstool-rs
 ifeq ($(HAVE_CC),yes)
 	@clang $(TAAJ_CFLAGS) -c $(TLBSTRESS_C) -o $(C_BIN)/tlbstress.o && ld.lld $(TAAJ_LDFLAGS) $(C_BIN)/tlbstress.o $(LIBC_A) -o $(C_BIN)/tlbstress
+ifeq ($(TLBSTRESS_OPTIONS),)
 	@TFSTOOL=$(TFSTOOL_RS) $(KERNEL64_DIR)/scripts/tlbstress-test.sh $(ISO64_IMG) $(TLBSTRESS64_LOG).disk $(TLBSTRESS64_LOG) $(C_BIN)/tlbstress
+else
+	@rm -rf $(TLBSTRESS64_DIR) && mkdir -p $(TLBSTRESS64_DIR)/iso && cp -r $(ISO64_DIR)/. $(TLBSTRESS64_DIR)/iso/
+	@printf '# tlbstress64-test\ntimeout 0\nentry TheTaaJ | \\kernel\\kernel.elf | $(TLBSTRESS_OPTIONS)\n' > $(TLBSTRESS64_DIR)/menu.cfg
+	@cp $(TLBSTRESS64_DIR)/menu.cfg $(TLBSTRESS64_DIR)/iso/kernel/menu.cfg
+	@TZ=UTC0 mcopy -o -i $(TLBSTRESS64_DIR)/iso/efiboot.img $(TLBSTRESS64_DIR)/menu.cfg ::/kernel/menu.cfg
+	@$(MKISO) --mbr $(MBR_BIN) -b stage1.bin -e efiboot.img --append 2 0xef $(TLBSTRESS64_DIR)/iso/efiboot.img -o $(TLBSTRESS64_DIR)/tlbstress.iso $(TLBSTRESS64_DIR)/iso > /dev/null
+	@TFSTOOL=$(TFSTOOL_RS) $(KERNEL64_DIR)/scripts/tlbstress-test.sh $(TLBSTRESS64_DIR)/tlbstress.iso $(TLBSTRESS64_LOG).disk $(TLBSTRESS64_LOG) $(C_BIN)/tlbstress
+	@rm -rf $(TLBSTRESS64_DIR)
+endif
 	@echo "tlbstress64-test passed"
 else
 	@echo "FAIL: the TLB stress needs clang and lld (sudo apt install clang lld)"; exit 1

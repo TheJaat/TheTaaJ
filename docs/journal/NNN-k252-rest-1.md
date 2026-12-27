@@ -1,4 +1,4 @@
-# K252's rest: FSGSBASE built, the choice's reads of other queues measured, PCIDs found built - their rest designed and a stress test for them
+# K252's rest: FSGSBASE built, the choice's reads of other queues measured, PCIDs found built - `pcid=off` added, the rest left for real hardware - and a stress test for them
 
 *Journal entry · TheJat-WSL, 2026-12-27. On `bugfix-3-1-sk` (8cd63945e, TheKernel 7c614d35). TheTaaJ: `user/src/bin/heldback.rs`, `Makefile` (`tlbstress64-test`). TheKernel: `kernel64/src/arch/x86_64/context.rs` (`enable_fsgsbase`, `save_user_gs`, `load_user_gs`, `canonical_or_0`), `percpu.rs` (`user_gs`), `gdt.rs` (`CpuTables::block`, `BLOCK`), `idt.rs` (`debug_entry`, `nmi_entry`, `isr_common`), `hibernate.rs` (`Context::cr4`, `CR4_KEPT`), `kernel64/src/hwdebug.rs` (`debug_entry`), `threads.rs`, `hwcap.rs`, `main.rs`, `kernel64/scripts/vector.c`, `vector-test.sh`, `tlbstress.c`, `tlbstress-test.sh`.*
 
@@ -33,7 +33,7 @@ With FSGSBASE, CR4's bit enables the instructions in every ring: there is no "ke
 1. **The NMI's and #DB's ways in** (`nmi_entry`, `debug_entry`) cannot trust the saved CS: in ring 0 they may arrive in the one or two instructions after `syscall` and before `swapgs` (or on the way out after it), with the program's GS loaded. Until now `hwdebug::debug_entry` decided "the GS base in the kernel's half is the kernel's". With a program's GS base in the kernel's half, an NMI just after its `syscall` would have run the handler on the program's GS - per-CPU data at an address the program chose. **Now the block is never guessed:** each CPU's GDT carries its block's address right after the descriptors (`CpuTables::block`, at `gdt::BLOCK`, outside the GDT's limit, written by `percpu::install` once GS_BASE is it); the stub reads the GDT's base with `sgdt` and the block from there, and `debug_entry(gs_base, kernel_gs_base, block, cr3, user_cr3, flags)` decides: GS_BASE equal to the block - the kernel's, no swap (also when the program set its base to the block's address and both are it: either is right); else KERNEL_GS_BASE equal to it - swap; neither (cannot happen in ring 0 once installed) or no block yet - nothing done, as before. Linux finds the per-CPU base without GS too (from the CPU number in the GDT's per-CPU segment limit, or RDPID); `sgdt` needs no feature and is not affected by UMIP in ring 0. The GDT's page is mapped in the program's tables with separate tables (K94), as before.
 2. **Every other way in** goes by the ring it came from (`isr_common`'s test of the saved CS): from ring 3 swap, from ring 0 not - right whatever the program's base is, as long as the CPU does not run past the test on a wrong guess. An `lfence` now follows the choice on both ways (as Linux's FENCE_SWAPGS_USER_ENTRY/KERNEL_ENTRY, the SWAPGS variant of Spectre v1): a CPU that guessed the test wrong would otherwise load through the other GS base - since FSGSBASE, one the program chose - before the guess is undone. `syscall`'s entry swaps unconditionally: no guess there.
 3. **The switch's own `swapgs` pair** (to read or write the inactive base) is two instructions in ring 0 with the program's base in GS_BASE: only an NMI or #DB can come there (interrupts are off), and their ways in now compare with the block (1).
-4. **A #MC or a double fault** in the `syscall` window was already fatal (RSP is the program's there) and is unchanged.
+4. **A #MC or a double fault** take the NMI's way in now (after the security review, below): neither is held back, so either may come in the entry code with the program's GS. #MC has a stack of its own (IST 3), so it never pushes onto a program's RSP.
 
 ### Hibernation's CR4
 
@@ -73,7 +73,7 @@ sched-31 asked first how often the look at the other queues finds something. A t
 
 **Reading it.** In 87-99% of choices no other queue has anything, and the look is one load of `queued` - already the one-word summary sched-31 had in mind (K258 put it there). When another queue has something, the look takes from it in 60-75% of cases (a thread more important than this CPU's own: the global order working), and a better one is seen in 70-85%. A summary that says "nothing better anywhere" could skip only the remaining ~25-40% of the 1-13% - and to say it for fair threads it must compare deadlines, that is read the keys it was meant to save. The cost that grows with CPUs (sched-31's 384 → 480 cycles) is the take itself - another CPU's lock, its queue, the thread's record - which is the migration the global order exists for. So no design change is made: a cheaper summary would trade exactness for a saving the numbers do not show. What would change the picture is giving up the global order for fair threads (each CPU choosing from its own queue, with periodic balancing, as Linux does) - a scheduler design decision for the user, not a K252 detail.
 
-## PCIDs: what is there, and the design for what is left (not built - for review first)
+## PCIDs: what is there, and what is left (decided: wait for real hardware)
 
 ### What is there
 
@@ -103,6 +103,8 @@ Within the boot-to-boot spread but for one IPC case: the benchmarks touch a few 
 
 ### The design for what is left
 
+**Decided after review:** items 1 and 2 are not built now. They wait for numbers from real hardware, since on this PC PCIDs themselves are within the spread (above). Item 3, `pcid=off`, is built here (below, "After the security review"). The design is kept for when they are built.
+
 1. **The 255-tag pool → per-CPU tags (x86 only; the riskiest part).** As Linux's `TLB_NR_DYN_ASIDS`:
    - each CPU keeps a small table of `SLOTS` entries (proposed 32; Linux has 6): (space id, generation, last used). PCID = slot + 1 for the kernel side, | bit 11 for the user side with separate tables;
    - at a switch to a space: its slot if this CPU has one - loaded with bit 63 if the generation matches, without if not; if it has none, the least recently used slot is taken and loaded without bit 63, dropping its old owner's entries;
@@ -112,9 +114,20 @@ Within the boot-to-boot spread but for one IPC case: the benchmarks touch a few 
    - the claim to check in review: a PCID's entries on a CPU belong to the space its slot names, at that slot's recorded generation or an earlier one; every reuse of a slot and every generation mismatch loads without bit 63 first; a shootdown that did not interrupt this CPU moved the generation before this CPU could read the old one;
    - the risk: a CPU alternating among more than `SLOTS` processes forgets more often than today (up to 255 kept). The boot's kept/forgot counts (`spaces::kept`, `forgot`) show it.
 2. **INVPCID with separate tables.** Where CPUID 7 EBX bit 10 says so, `mmu::flush(page)` also invalidates that address in the user-side PCID (`invpcid` type 0) instead of setting `user_flush` - today every single-page unmap drops the whole user side at the next return to the program. Only for CPUs that leak (separate tables on); this PC is not one. Without INVPCID: as today.
-3. **`pcid=off`**, to test the fallback on a CPU that has PCIDs (today only `-cpu ...,-pcid` reaches it).
+3. **`pcid=off`**, to test the fallback on a CPU that has PCIDs (until now only `-cpu ...,-pcid` reached it). Built here.
 4. **Hibernation's CR4.PCIDE:** done here (above).
 5. **The stress test, built here and run on the code as it is** (`tlbstress64-test`): it must pass before and after 1 and 2, with and without PCIDs, on 2 and 4 CPUs.
+
+## After the security review
+
+An independent security review of the branch found no exploitable GS or FS bug, and asked for six changes, made in a second kernel commit:
+
+1. **`lfence` after the NMI's and #DB's conditional `swapgs`** (CVE-2019-1125's class, as Linux's FENCE_SWAPGS_KERNEL_ENTRY): one at the point where both ways join, in `nmi_entry` (label 3) and in `debug_entry`'s held-back path (label 4). Since a program can choose its GS base, a wrong guess there could load through an address it chose.
+2. **#MC and #DF by the NMI's way** (`paranoid_entry`, idt.rs): their stubs push the vector and jump to the NMI's body. In ring 0 it decides by the CPU block in the GDT, not by the saved CS, loads the kernel's GS and tables for the handler, and puts back exactly what it found before `iretq`. #DF already had an IST stack (the NMI's). #MC gets its own, IST 3 (`MACHINE_CHECK_IST`): 16 KiB under #DB's part of the same stack. The boot CPU's stack grew from 32 to 48 KiB; the other CPUs' are 60 KiB kernel stacks. A #MC from user mode moves to the thread's own stack, as a #DB does, because it may end the thread.
+3. **A hibernation image needs what its kernel turned on.** The image's header now carries `cpu_needs` (FSGSBASE, PCIDs: `kernel64::hibernate::cpu`), in the high 16 bits of the word with the text's length. Only the kernel reads that word, and the count of resume words is sealed into the image's file format, so no format changed. Before the point of no return, `restore` compares it with CPUID (`arch::hibernate::cpu_offers`) and refuses an image that needs more: "[hibernate] not restored: the image's kernel used FSGSBASE PCIDs, which this CPU does not have - this boot goes on". This is the same way out as an image of another CPU count. `hibernate-test.sh` gained `REFUSE_CPU`: the image made on `max` and the resume tried on `qemu64`.
+4. **exec:** the new program runs on a new thread made at `prepare`, whose GS base (`user_gs`) is 0 and whose FS pointer is its own; the switch writes both. So exec already reset them, as Linux does. Now a boot shows it: vector sets a GS base in the kernel's half, execs itself, and the new image reads 0 ("vector: exec: the GS base 0 after an exec"). vector-test.sh now runs it as `with programs vector`: started by its bare name, a program has no files, so libc's exec found nothing to run (ENOENT for both `execv` and `execvp`, the first try of this check).
+5. **PCIDs:** decided as above. `pcid=off` on the command line keeps them off on a CPU that has them ("[memory] PCIDs off (pcid=off): ..."). `TLBSTRESS_OPTIONS=pcid=off make tlbstress64-test` boots the stress test with it, from a menu on a copy of the ISO, as cpuoff64-test does.
+6. **GS base equal to the CPU's own block** (the equality edge): not reachable from a program. The kernel is placed by KASLR, and the other CPUs' blocks are on the heap, so a program cannot know its block's address without a leak, which would itself be a bug. The host tests cover it: `debug_entry(BLOCK, BLOCK, BLOCK, ...)` is the kernel's GS, with no swap, with and without the program's tables.
 
 ## The stress test: tlbstress
 
@@ -142,11 +155,19 @@ The first version (readers sleeping, no decoy) passed with the generation check 
   - `hibernate64-test` with `TAAJ_CPU=max` and on the usual CPU; `suspend64-test` with `TAAJ_CPU=host` and on the usual CPU;
   - `tlbstress64-test`: the 28 boots above, a 2-CPU boot on `host`, and one on the usual CPU (no PCIDs);
   - `aarch64-test`; the kernels for AArch64, RISC-V and LoongArch built with no warnings. i686's (`make kernel-i686`) does not build: 18 errors, none in code this branch changed (`FpArea::new`, `devices::offer`'s arguments, AArch64's watchdog compiled in) - another lane's.
+- **After the security review** (the second kernel commit; KVM), all passed:
+  - host: 1332 passed, 3 ignored; new `hibernate::what_the_cpu_needs_rides_with_the_texts_length`. `ends::each_old_order_breaks_one_rule` failed once under load and passed alone: it needs a race to show in 2000 tries, and nothing here touches it;
+  - hand mutants, host: `lacking` always 0, and `cpu_needs` not written into the header word - both caught; on a boot, the refusal itself (`REFUSE_CPU`);
+  - `REFUSE_CPU=qemu64 TAAJ_CPU=max make hibernate64-test`: "[hibernate] not restored: the image's kernel used FSGSBASE PCIDs, which this CPU does not have - this boot goes on", then the shell went on; `hibernate64-test` on `max` and on the usual CPU; `suspend64-test` on `host` and on the usual CPU;
+  - `vector64-test` on `VECTOR_CPU=host` ("vector: exec: the GS base 0 after an exec (0xffff800000007000 before)"), on the usual CPU, and the models `max` XSAVES, XSAVEC, XSAVE, XSAVEOPT, `max,fsgsbase=off`;
+  - `TLBSTRESS_OPTIONS=pcid=off TAAJ_CPU=host make tlbstress64-test` ("the TLB stress (PCIDs off by pcid=off, 4 CPUs) ... no stale read"); `tlbstress64-test` on `host` with 4 and 2 CPUs;
+  - `fault64-double-test`, `fault64-stack-test`, `fault64-thread-stack-test` (a double fault, now by the NMI's way in, still reported);
+  - `smp64-test` and `boot64-test`, each on the usual CPU and on `host` (heldback's kernel-half GS line); `aarch64-test`; `quickboot64-test`.
 - **What no boot here reaches:** the NMI/#DB way in with a program's kernel-half GS base. `heldback` now sets one before its `mov ss; syscall` where FSGSBASE is on, and passes - but under this nested KVM the #DB is not held back into the kernel at all ("0 debug exceptions dropped in the kernel's entry"), so the decision is covered by the host tests only. On a PC it is reached.
 
 ## What is left for K252
 
-- **PCIDs:** items 1-3 of the design above, after review.
+- **PCIDs:** items 1 and 2 of the design above (per-CPU tags, INVPCID), once real hardware has numbers.
 - **From k252-wake-2's list, not this branch's:** the requeue's offer, the interrupt's entry; and IBPB between programs, which this host's boots run (several hundred ns a switch between programs).
 - **The choice's reads of other queues:** nothing, unless the user wants the global order given up for fair threads.
 - **A quiet host:** every number above moved by more between boots than most of the changes; the real PC (K1-K4) is where to measure next.
@@ -157,4 +178,5 @@ The first version (readers sleeping, no decoy) passed with the generation check 
 - Boots: `TAAJ_ACCEL=kvm TAAJ_CPU=host make tlbstress64-test vector64-test boot64-test` (the boot says `[cpu] FSGSBASE on`; vector's "bases" line; heldback's "GS base in the kernel's half" line); `make vector64-test` on QEMU's usual CPU says `vector: FSGSBASE off (AT_HWCAP2 0x0)`; `TAAJ_CPU=max TAAJ_ACCEL=kvm make hibernate64-test`, `TAAJ_CPU=host make suspend64-test` (CR4 back after the resume).
 - To compare kernels: the A/B method above, `-cpu host`, second passes, interleaved boots, under the perf lock.
 - A hand mutant put back by `mv` of a copy keeps the copy's older time: cargo then does not build again, and the next boots run the mutant. One run of the boot list here did (its one stale read above was the mutant's); every boot in Tests was run again on a kernel built after the last source change. `touch` the file put back.
-- Reviewed: the whole diff of both repositories read before each commit - the switch's FS/GS (each place a base is read or written, with interrupts off), the NMI/#DB stubs against `debug_entry`'s flags and the GDT offset, `isr_common`'s two fenced ways, hibernation's save and resume offsets, tlbstress's park protocol (no reader holds the page while it goes). Found there: Bugs 1 and 4; Bugs 2 and 3 by the boots.
+- The machine check's way in is not reached by any boot: no fault here raises a #MC. QEMU's monitor can inject one (`mce`), not tried.
+- Reviewed: the security review's six points, each checked in the second commit's diff (both `lfence`s at the join; the three stubs' frames the same as the NMI's: vector at [rsp], CS at [rsp + 24], RIP at [rsp + 136] after the pushes; the IST slot's range inside the mapped stack on every CPU; the header word's mask both ways). Before that: the whole diff of both repositories read before each commit - the switch's FS/GS (each place a base is read or written, with interrupts off), the NMI/#DB stubs against `debug_entry`'s flags and the GDT offset, `isr_common`'s two fenced ways, hibernation's save and resume offsets, tlbstress's park protocol (no reader holds the page while it goes). Found there: Bugs 1 and 4; Bugs 2 and 3 by the boots.
