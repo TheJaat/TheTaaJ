@@ -353,17 +353,25 @@ fn release_piece(piece: *mut u8) {
 
 /// A block of `class`: from this thread's cache, or a batch from the
 /// pieces into it.
+///
+/// No signal handler runs on the thread meanwhile (signal-safe-1,
+/// `threads::without_handlers`): one that called malloc or free - not
+/// async-signal-safe, but common - would find the cache half changed,
+/// or wait for the pieces' lock its own thread held. A signal that
+/// comes meanwhile is delivered as this ends.
 fn take_small(class: usize) -> *mut u8 {
-    let cache = crate::threads::malloc_cache();
-    // SAFETY: this thread's own cache: nothing else uses it while this
-    // runs.
-    unsafe {
-        let block = (*cache).pop(class);
-        if !block.is_null() {
-            return block;
+    crate::threads::without_handlers(|| {
+        let cache = crate::threads::malloc_cache();
+        // SAFETY: this thread's own cache: nothing else uses it while
+        // this runs - no other thread, and no handler on this one.
+        unsafe {
+            let block = (*cache).pop(class);
+            if !block.is_null() {
+                return block;
+            }
+            with_pieces(|pieces| (*cache).refill(pieces, class, new_piece))
         }
-        with_pieces(|pieces| (*cache).refill(pieces, class, new_piece))
-    }
+    })
 }
 
 /// Gives a block of `class` back: to this thread's cache, and half of
@@ -371,22 +379,26 @@ fn take_small(class: usize) -> *mut u8 {
 ///
 /// # Safety
 /// `block` is a block of `class` that take_small gave, not in use.
+///
+/// As take_small, with no handler running meanwhile.
 unsafe fn give_small(block: *mut u8, class: usize) {
-    let cache = crate::threads::malloc_cache();
-    // SAFETY: this thread's own cache; the caller's promise for the
-    // block.
-    unsafe {
-        if !(*cache).push(class, block) {
-            with_pieces(|pieces| (*cache).drain(pieces, class, pieces::cache_limit(class) / 2, release_piece));
-            (*cache).push(class, block);
+    crate::threads::without_handlers(|| {
+        let cache = crate::threads::malloc_cache();
+        // SAFETY: this thread's own cache, as take_small's; the caller's
+        // promise for the block.
+        unsafe {
+            if !(*cache).push(class, block) {
+                with_pieces(|pieces| (*cache).drain(pieces, class, pieces::cache_limit(class) / 2, release_piece));
+                (*cache).push(class, block);
+            }
         }
-    }
+    })
 }
 
 /// A thread's last: its cache back to the pieces (threads.rs, from
-/// pthread_exit).
+/// pthread_exit) - with no handler running meanwhile, as take_small.
 pub(crate) fn thread_ends(cache: &mut Cache) {
-    with_pieces(|pieces| cache.drain_all(pieces, release_piece));
+    crate::threads::without_handlers(|| with_pieces(|pieces| cache.drain_all(pieces, release_piece)));
 }
 
 /// Whether blocks get a guard and are filled (TAAJ_MALLOC_CHECK=1): set

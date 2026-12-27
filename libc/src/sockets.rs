@@ -541,23 +541,15 @@ fn pair_write(channel: Handle, bytes: &[u8], dont_wait: bool) -> Result<usize, c
             Err(_) => Err(EIO),
         };
     }
-    let mut message = [0u8; abi::MESSAGE_MAX as usize];
-    message[0] = abi::stream::DATA;
-    let mut written = 0;
-    for chunk in bytes.chunks(abi::stream::DATA_MAX) {
-        message[1..=chunk.len()].copy_from_slice(chunk);
-        let code = match taaj::send(channel, &message[..=chunk.len()], &[]) {
-            Ok(()) => {
-                written += chunk.len();
-                continue;
-            }
-            Err(Error::QueueFull) => EAGAIN,
-            Err(Error::PeerClosed) => EPIPE,
-            Err(_) => EIO,
-        };
-        return if written > 0 { Ok(written) } else { Err(code) };
-    }
-    Ok(written)
+    // On the stack's room as a pipe's (signal-safe-1, interrupt::send_now).
+    let (written, stopped) = crate::interrupt::send_now(channel, bytes);
+    let code = match stopped {
+        None => return Ok(written),
+        Some(Error::QueueFull) => EAGAIN,
+        Some(Error::PeerClosed) => EPIPE,
+        Some(_) => EIO,
+    };
+    if written > 0 { Ok(written) } else { Err(code) }
 }
 
 /// A read from a SOCK_SEQPACKET pair's end (unix-named-1): one record,

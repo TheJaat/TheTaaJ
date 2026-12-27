@@ -225,7 +225,11 @@ const OWN: c_int = 0;
 /// never this program's pid (getpid, getpgrp) or each other's.
 pub(crate) const CHILD_FIRST: c_int = 1 << 30;
 
-static GROUPS: taaj::sync::Mutex<Vec<Member>> = taaj::sync::Mutex::new(Vec::new());
+/// A lock whose holder runs no signal handler (signal-safe-1,
+/// threads::QuietMutex), as CHILDREN's: waitpid, async-signal-safe,
+/// reaches it (`forget_member`, `in_group`), and a SIGCHLD handler that
+/// calls waitpid while its thread held it waited for itself for ever.
+static GROUPS: crate::threads::QuietMutex<Vec<Member>> = crate::threads::QuietMutex::new(Vec::new());
 
 /// The number `group_id` stands for.
 fn group_number(group_id: c_int) -> c_int {
@@ -416,8 +420,13 @@ fn scheduling(attributes: &Attributes) -> Result<Option<crate::sched::Level>, c_
 
 /// The children not yet waited for: their numbers, and their processes.
 /// Behind a lock, which is held only to look or change, never while
-/// waiting for a child: any thread may start or wait for one.
-static CHILDREN: taaj::sync::Mutex<Vec<(c_int, Handle)>> = taaj::sync::Mutex::new(Vec::new());
+/// waiting for a child: any thread may start or wait for one. No signal
+/// handler runs on the thread that holds it (signal-safe-1,
+/// threads::QuietMutex): a SIGCHLD handler that calls waitpid - a shell's
+/// does - while its thread was in posix_spawn's `adopt`, or in another
+/// waitpid, waited for the lock its own thread held, for ever. A signal
+/// that comes meanwhile is delivered as the lock is let go.
+static CHILDREN: crate::threads::QuietMutex<Vec<(c_int, Handle)>> = crate::threads::QuietMutex::new(Vec::new());
 static NEXT_ID: AtomicI32 = AtomicI32::new(CHILD_FIRST);
 
 /// Children's numbers kept back from c_int's top (k45-tty-1's second

@@ -582,6 +582,9 @@ pub extern "C" fn __taaj_c_start(startup_handles: u64, argument: u64, entry_stac
     // First: the main thread's record and thread pointer, which errno
     // and the locks need (threads.rs).
     threads::init();
+    // The heap's lock a part where no signal handler runs (signal-safe-1),
+    // now that `current` works - before any handler can be installed.
+    threads::hold_handlers_in_heap();
     taaj::set_startup(startup_handles, argument);
     // A write to the terminal, or a change of its settings, asks first
     // whether a job in the background may (K45's SIGTTOU) - unless this

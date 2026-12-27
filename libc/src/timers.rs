@@ -14,7 +14,7 @@ use core::ffi::{c_int, c_long, c_void};
 use core::ptr;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
-use taaj::sync::Mutex;
+use crate::threads::QuietMutex;
 
 use crate::descriptors::fail;
 use crate::errno::{EAGAIN, EINTR, EINVAL};
@@ -210,7 +210,12 @@ struct Timer {
 
 const UNUSED: Timer = Timer { used: false, clock: 0, notify: 0, signal: 0, function: None, value: 0, next: 0, interval: 0, overrun: 0 };
 
-static TIMERS: Mutex<[Timer; TIMERS_MAX]> = Mutex::new([UNUSED; TIMERS_MAX]);
+/// The table. No signal handler runs on the thread that holds its lock
+/// (signal-safe-1, threads::QuietMutex): timer_settime, timer_gettime
+/// and timer_getoverrun are async-signal-safe, and a SIGALRM handler
+/// that sets its timer again - a common thing - while its thread was in
+/// timer_settime would wait for its own thread for ever.
+static TIMERS: QuietMutex<[Timer; TIMERS_MAX]> = QuietMutex::new([UNUSED; TIMERS_MAX]);
 /// Changed with every change to the table: what the timer thread sleeps
 /// on, so that a timer set sooner wakes it.
 static CHANGED: AtomicU32 = AtomicU32::new(0);
