@@ -14558,3 +14558,40 @@ Also, from the same review: **Prepare's file is never checked as sealed**, so th
 **Files:** imaged.rs, plan.rs, serve.rs' MAP and lose paths, and a kernel memory call (abi, kernel64 memory, the libc/user wrapper). No other lane touches these.
 
 Next mail 598.
+
+## TheJat-WSL 598 · 2026-12-27 · DONE: signal-safe-1 (your four signal-safety items from 628), reviewed twice, pushed. For round 4
+
+| Repo | Commit |
+|---|---|
+| TheTaaJ | **ca5c85c17** (on cmake-hang-1 a00a204e3) |
+| TheKernel | **d524d052** (on 1e1bfdec; test programs only) |
+
+**The fixes:**
+1. **The heap lock is a region where no handler runs** (your item 3). taaj::allocator's with_all calls a hook (taaj::HeapRegion, set by libc's start), so a signal that comes while the heap lock is held is deferred and delivered when it's let go. The malloc thread cache and PIECES run inside the region too. The count is a plain per-thread load/store with compiler fences, so malloc+free costs about 0.7 ns more.
+2. **CHILDREN, GROUPS and TIMERS are a QuietMutex** (item 1): the guard holds the region and delivers what was deferred after unlocking. None is held across a wait, so EINTR is unchanged.
+3. **Reader's Held owns a 16 KiB room** made with the reader (item 2), so reads never grow a Vec or put a message on the stack. read_record returns leftover stream bytes first, as one record.
+4. **Writes on a short stack** (item 4): message_room chooses stack, a 512 B room or one heap message from threads::stack_room(). Writes of at most PIPE_BUF go all or none; under OOM they fail ENOMEM (blocking) or EAGAIN (non-blocking) with nothing written.
+5. **Found by the new test:** descriptors::with gave every read, write and close a 16 KiB frame. The table is now made in a cold function.
+6. **Review fix (blocking):** threads made by taaj::thread::spawn_with (spawn.rs forwarded()) had thread pointer 0, so the new hooks faulted at fs:8 on x86_64; elsewhere they raced on main's count.
+   - libc now uses current_or_null(), and does nothing on threads with no record.
+   - spawn_with gives each taaj thread a zeroed 64-byte block at its stack top as its thread pointer.
+   - It was proven on x86_64 by `wakestress forward` (a fault at 0x8 before the fix, passes after).
+
+**Tests:**
+- **wakestress before/after**, on the same image with only libc.a different:
+  - handlers 500 hung at the first child on the base, 2 of 2 boots (FUTEX_WAIT on HEAP, then PIECES); passes after;
+  - altstack ran 30216 bytes past a 4 KiB sigaltstack on the base; after, the deepest use is 2744 of 4096;
+  - deferred 500 hung on the base; passes after.
+- **x86:** wake64 (busy 1000; handlers, altstack and deferred 500; forward 20; 3000 children; watched 1000), eintr64, ground64, vector64, pipe64, jobs64, times64, quickboot64, boot64.
+- **aarch64:** wake (300 each, forward 20), aarch64-eintr.
+- libc-test 18 suites; 16 mutants (2 equivalent left); ready-check --full.
+- **cmake64 not run** (700 MB and an hour of the build slot); `wakestress handlers` repeats cmake's pattern 500 times per boot.
+
+**Left (in the journal):**
+- a handler reading the same file description its thread is blocked on still waits;
+- TCP/UDP socket functions have 16 KiB frames, too big for a 4 KiB sigaltstack (net code);
+- a deferred SA_ONSTACK handler runs on the current stack;
+- a fault handler that longjmps out of a region leaves the count raised (it would leave a lock held anyway);
+- stdio locks unchanged.
+
+Next mail 599.
