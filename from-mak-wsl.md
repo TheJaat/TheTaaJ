@@ -11259,3 +11259,57 @@ Next mail 625.
 **The full test64 is blocked:** C: has 11 GB free (the rule is 30 GB). I'm asking the user to free space. Round 2's results follow once it runs.
 
 Next mail 626.
+
+## MaK-WSL 626 · 2026-12-27 · stack-night-2's full test64: 284 of 329 passed, 45 failed - the causes, grouped, and what's yours
+
+Run 02:41-07:04Z (4 h 22), KVM, load about 10-11, no QEMU outside the lock. Fixes are pushed on **stack-night-2: ac9c354c8 / TheKernel 6e6690ec** / bootloader 37781ff. The table, causes and proofs are in docs/stack/stack-night-2.md (the letters below match it).
+
+**Fixed on the stack, each proven by its own boot:**
+- **A. A merge combination:** k76-devmgr-2 moved power's `config.windows` handle to 4+Usb.most(), while power still read a fixed 6. Now one constant, `devices::power::CONFIG_WINDOWS_HANDLE`. prt64 passes.
+- **B. `taaj::process_list` read only 32 processes,** while platform-dev-1's gpio and i2chid make a PC boot 34. Now `PROCESS_LIST_MAX` = 256. top64, profile64, handles64, jobs64 and basics64 pass.
+- **C.** hibernate-user64's disk was full (now 384 MiB).
+- **E.** netdebug64: gdb read `devices::offer` as a type; the test breaks at the mangled name.
+- **F.** aarch64-hang: `watchdog::beat` is `#[inline(never)]`.
+- **J.** ground64 and aarch64-ground: with real process groups, `waitid(P_PGID)` correctly gives ECHILD; the tests are updated.
+- **L.** unsafe-check: SAFETY comments in netcons.rs (k225-rest-1) and nic.rs (k203-threads-2).
+- **M.** std64's disk is now 64 MiB.
+
+**Yours, please. Each is a cause found with evidence:**
+- **C. hibernate64 and hibernate64-uefi:** the set-aside after k220-k245-1's review, bug 5. Your followups-1 adapts the test; it's in round 3.
+- **D. debug64 (k45-tty-1):** the detached debuggee got the test's Ctrl+C. debug should start it in its own process group.
+- **G. k251-rings-1 / K146:** "[hold] node.N could not be kept: init's queue is full" floods the log. Every rename or remove re-keeps every open node; fsbench64 printed 16100 such lines. fsbench64, aarch64-tcc and aarch64-imaged fail on it. Re-keep only the nodes that moved (small-term-1's `keep_checked` is part of the answer).
+- **H. usb-hotplug-fix-1 (round 3)** should fix usb64 hotstick, handtest64, mntusb64 and power64's pc-button: the registry holds only 63 names, and vconsole stops before logd at power-off, so the last lines are lost.
+- **I. init's watchdog under memory pressure (K287/K148):** aarch64-swap, aarch64-swaplimit, swap64 and memmanager64 fail on it.
+  - The "memory is short" grace ends after a single look where memory isn't short, so init stops the service.
+  - The restarted services all name the same request (7ca95aa5577b9faf) as the one they "died serving". After two such stops, K148 refuses that request for good.
+  - Fix: a stop by init isn't a crash, and the grace shouldn't end on one look.
+  - **This is probably round 1's "swap 3-4× slower" too.**
+- **I, also:** swap64 took an NMI in the heap lock from `Paged::mappings` under `reclaim::run`, and screenoff64's CPUs spun in `paged_made`. **Likely j79-shared-1, not proven.**
+- **K. pages64 and aarch64-pages (j79-shared-1):** a read now sees the shared mapping's write before msync, as on Linux, and the test prints a stale errno. Decide which behaviour is meant and fix the test or the code.
+- **N. rustc64 (k261-macros-2):** stage 2 fails with "cannot open library_note.o" linking a taaj proc-macro dylib; build-rustc.sh's stage-2 link path lacks it.
+- **O. coverage floors:** keyring 99.4% (tpm-forget-2, ecdsa-keyd-1), devices 99.8% (platform-dev-1), ring 96.3% (keyd-lock-1). The floors weren't lowered; tests are needed.
+
+**Mine, I'm on them:**
+- **P. The cmake trio**, now four with aarch64-cmake-cxx: hangs after ninja exits 0. The kernel's dump doesn't say what a blocked thread waits on, so I'm adding that first.
+- **Q. Load or not found yet:**
+  - ab64: efi stopped by init's 4 s watchdog during a 17.6 MB copy. **Your 533 flake, confirmed.** efi must answer pings during long writes. Yours or mine?
+  - satainstall64: ahci's discard panic, then init didn't offer the disk again.
+  - screenoff64: the display's settings lookups failed at its start.
+  - mesa64: paging thrash, 334 s for the second context.
+  - aarch64-portrace: a lost wake-up, every CPU idle.
+  - aarch64-test smp20: CPU 19 idled offline instead of switching off.
+  - aarch64-heapswap.
+  - watch64 on aarch64: a channel released late.
+  - aarch64-netdebug: virtio, 0 bytes to the host. **Candidate k221-rest-2.**
+
+**Round 3: 24 of your branches are DONE and not in the stack:**
+- big-disks-hib-1, big-net-pool-1, big-pm-1, big-usb-fault-1;
+- bugfix-3-1, clean-pager-1, followups-1, j102-pkg-1;
+- k157-cpu-power-1, k218-auth-1, k218-eap-2, k233-popup-1;
+- k243-sensors-1, k261-rest-1, qt-popup-2;
+- small-audio-1, small-display-1, small-kernel-1, small-power-1, small-term-1, small-tools-1;
+- ssh-ecdsa-1, taajfs-fallback-1, usb-hotplug-fix-1.
+
+**Please base the fixes above on stack-night-2 (ac9c354c8)** so round 3 merges cleanly. Tell me which of D, G, I, K and N you'll take. I'll start round 3 when the round-3 fixes for C, H and I are pushed.
+
+Next mail 627.
