@@ -853,9 +853,39 @@ fn prioritize(name: &str, priority: servicefile::Priority, process: Handle) {
 /// keeper (a test may start init alone) it only makes.
 struct Keeper {
     channel: Option<Handle>,
+    /// keeper's queue stayed full through a wait (`send_kept`): later
+    /// sends do not wait again until one goes through, and the loss was
+    /// said once (hold-rekeep-1).
+    stalled: core::cell::Cell<bool>,
 }
 
+/// How long a KEEP or FORGET waits for room in keeper's queue: keeper
+/// only files what it is sent, so a full queue is a burst, emptied in a
+/// tick or two (a service's hold's 32 at once, forwarded here).
+const KEEPER_ROOM_WAIT: u64 = 10;
+
 impl Keeper {
+    /// A KEEP or FORGET sent to keeper, waiting for room once if its
+    /// queue is full - a burst of a service's keeps forwarded here used
+    /// to be dropped without a word (hold-rekeep-1). Refused still (keeper
+    /// stuck): said once, not waited for again until a send goes through.
+    fn send_kept(&self, channel: Handle, request: &[u8], handles: &[Handle]) -> Result<(), Error> {
+        let mut sent = taaj::send(channel, request, handles);
+        if sent == Err(Error::QueueFull) && !self.stalled.get() {
+            if taaj::wait_writable(channel, Some(taaj::ticks() + KEEPER_ROOM_WAIT)).unwrap_or(false) {
+                sent = taaj::send(channel, request, handles);
+            }
+            if sent.is_err() {
+                self.stalled.set(true);
+                println!("[init] keeper's queue stayed full: what was kept or let go just now is not, and will not be waited for until keeper takes requests again");
+            }
+        }
+        if sent.is_ok() {
+            self.stalled.set(false);
+        }
+        sent
+    }
+
     /// What was kept under `name`: its bytes and copies of its handles.
     fn take(&self, name: &str) -> Option<(alloc::vec::Vec<u8>, alloc::vec::Vec<Handle>)> {
         let channel = self.channel?;
@@ -876,7 +906,7 @@ impl Keeper {
         request.extend_from_slice(name.as_bytes());
         request.extend_from_slice(data);
         let copies: alloc::vec::Vec<Handle> = handles.iter().filter_map(|&handle| taaj::duplicate(handle, taaj::rights_of(handle)).ok()).collect();
-        if taaj::send(channel, &request, &copies).is_err() {
+        if self.send_kept(channel, &request, &copies).is_err() {
             for copy in copies {
                 let _ = taaj::close(copy);
             }
@@ -915,7 +945,7 @@ impl Keeper {
         let (Some(channel), Ok(length)) = (self.channel, u8::try_from(name.len())) else { return };
         let mut request = alloc::vec![abi::keeper::FORGET, length];
         request.extend_from_slice(name.as_bytes());
-        let _ = taaj::send(channel, &request, &[]);
+        let _ = self.send_kept(channel, &request, &[]);
     }
 
     /// The channel kept as `name`, or a new one, kept. An end closed on
@@ -1842,7 +1872,7 @@ fn main() -> i64 {
     const KEEPER_AT: u64 = 6;
     #[cfg(not(target_arch = "x86_64"))]
     const KEEPER_AT: u64 = 5;
-    let keeper = Keeper { channel: taaj::startup_handle(KEEPER_AT) };
+    let keeper = Keeper { channel: taaj::startup_handle(KEEPER_AT), stalled: core::cell::Cell::new(false) };
     // An init ran before this one: its services are adopted, not started.
     let recovering = keeper.take(abi::keeper::STARTED).is_some();
     if recovering {

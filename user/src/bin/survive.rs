@@ -9,6 +9,19 @@
 //! and started again by init. The new service takes back the open file
 //! and the watch it left in its hold: the file is read through the same
 //! handle, and a file made afterwards is heard of on the same watch.
+//!
+//! Before the crash, two open files are moved (hold-rekeep-1: only the
+//! nodes a request moves are kept again): one inside a directory then
+//! renamed - read through its same handle after the restart, the new
+//! service having taken back where it went; and one removed while open,
+//! a new file then written at its name - its handle must never read the
+//! new file (a removed file waiting in REMOVED is let go at a restart,
+//! as an orphan at a mount, so its client is told it is gone).
+//!
+//! And a burst: MANY files open in one directory, renamed at once - each
+//! kept again, more than init's queue holds (CHANNEL_QUEUE_MAX), so some
+//! wait in the file service and are sent again (`fileserver::held`); a
+//! moment later, after the restart, every one is read through its handle.
 
 #![no_std]
 #![no_main]
@@ -18,6 +31,9 @@ use taaj::files::Event;
 use taaj::{eprintln, println};
 
 taaj::program!(main);
+
+/// Open files renamed at once: more than init's queue holds.
+const MANY: usize = 100;
 
 fn fail(why: &str) -> i64 {
     eprintln!("survive: FAILED - {why}");
@@ -32,6 +48,40 @@ fn main() -> i64 {
     }
     let Ok(file) = files.open("survive/kept", open::READ) else { return fail("opening survive/kept") };
     let Ok(watch) = files.watch("survive") else { return fail("watching survive") };
+    // Moved while open: under a directory renamed, and removed.
+    let _ = files.make_directory("survive/dir");
+    if files.write("survive/dir/inner", b"moved with its directory").is_err() || files.write("survive/gone", b"removed while open").is_err() {
+        return fail("writing survive/dir/inner and survive/gone");
+    }
+    let Ok(inner) = files.open("survive/dir/inner", open::READ) else { return fail("opening survive/dir/inner") };
+    let Ok(gone) = files.open("survive/gone", open::READ) else { return fail("opening survive/gone") };
+    if files.rename("survive/dir", "survive/moved").is_err() {
+        return fail("renaming survive/dir");
+    }
+    if files.remove("survive/gone").is_err() {
+        return fail("removing survive/gone");
+    }
+    if files.write("survive/gone", b"another file").is_err() {
+        return fail("writing survive/gone again");
+    }
+    let _ = files.make_directory("survive/many");
+    let mut many = alloc::vec::Vec::new();
+    for n in 0..MANY {
+        let name = alloc::format!("survive/many/{n}");
+        if files.write(&name, name.as_bytes()).is_err() {
+            return fail(&alloc::format!("writing {name}"));
+        }
+        match files.open(&name, open::READ) {
+            Ok(file) => many.push(file),
+            Err(_) => return fail(&alloc::format!("opening {name}")),
+        }
+    }
+    if files.rename("survive/many", "survive/burst").is_err() {
+        return fail("renaming survive/many");
+    }
+    // The keeps that waited for room in init's queue go within a few
+    // tries (at most 32 ticks apart): given time, before the crash.
+    taaj::sleep(abi::TICKS_PER_SECOND / 2);
     // The file service dies serving this: init starts it again.
     let mut message = [0u8; MESSAGE_MAX];
     let Some(length) = Request::new(protocol::CRASH, "survive", 0).encode(&mut message) else { return fail("CRASH") };
@@ -51,6 +101,32 @@ fn main() -> i64 {
         Ok(n) => return fail(&alloc::format!("the open file read {n} other bytes")),
         Err(error) => return fail(&alloc::format!("the open file: {}", error.describe())),
     }
+    // The moved ones, through their same handles: kept as they became.
+    match inner.read_at(0, &mut got) {
+        Ok(n) if &got[..n] == b"moved with its directory" => {}
+        Ok(n) => return fail(&alloc::format!("the file in the renamed directory read {n} other bytes")),
+        Err(error) => return fail(&alloc::format!("the file in the renamed directory: {}", error.describe())),
+    }
+    if gone.read_at(0, &mut got).is_ok_and(|n| &got[..n] == b"another file") {
+        return fail("the file removed while open came back as the new file at its name");
+    }
+    for (n, file) in many.iter().enumerate() {
+        let want = alloc::format!("survive/many/{n}");
+        match file.read_at(0, &mut got) {
+            Ok(length) if &got[..length] == want.as_bytes() => {}
+            Ok(_) => return fail(&alloc::format!("open file {n} of the renamed burst read other bytes")),
+            Err(error) => return fail(&alloc::format!("open file {n} of the renamed burst: {}", error.describe())),
+        }
+    }
+    drop(many);
+    for n in 0..MANY {
+        let _ = files.remove(&alloc::format!("survive/burst/{n}"));
+    }
+    let _ = files.remove("survive/burst");
+    println!("survive: {MANY} open files renamed at once were kept as they became: kept");
+    drop((inner, gone));
+    let _ = (files.remove("survive/moved/inner"), files.remove("survive/moved"), files.remove("survive/gone"));
+    println!("survive: the open files moved before it were kept as they became: kept");
     // The same watch, hearing of a file made now.
     if files.write("survive/new", b"x").is_err() {
         return fail("writing survive/new");

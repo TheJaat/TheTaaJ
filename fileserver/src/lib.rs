@@ -38,6 +38,7 @@ mod long_names;
 pub mod ntfs;
 pub mod fat;
 pub mod here;
+pub mod held;
 pub mod live;
 pub mod locks;
 pub mod mapcache;

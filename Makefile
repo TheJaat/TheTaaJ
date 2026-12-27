@@ -903,7 +903,7 @@ EXPECT_ASKOFF = ^askoff: init said: error: switching off is not asked on this ch
 EXPECT_KEEPER = ^init is starting again;\[init\] asked to start again: ending;\[keeper\] init ended \(code 0\) - starting it again;\[init\] started again: taking back what the last one kept;\[init\] adopted, still running: registry .*shell;^shell running
 # An open file and a watch outlive the file service (K146): it dies, is
 # started again, takes them back from its hold, and serves them.
-EXPECT_SURVIVE = ^survive: the file service died, and was started again;\[fs\] taken back from the last one: [1-9][0-9]* open files and directories, [1-9][0-9]* watches;^survive: the open file was read through the same handle: kept;^survive: the watch heard of survive/new
+EXPECT_SURVIVE = ^survive: the file service died, and was started again;\[fs\] taken back from the last one: [1-9][0-9]* open files and directories, [1-9][0-9]* watches;^survive: the open file was read through the same handle: kept;^survive: 100 open files renamed at once were kept as they became: kept;^survive: the open files moved before it were kept as they became: kept;^survive: the watch heard of survive/new
 # The machine's settings (K150), set, read and listed; and the audit log
 # (K113): init's stopping dev when asked, and the names setting was given.
 EXPECT_SETTINGS = \[settings\] ready;^setting: time.zone=utc;\[settings\] time.zone=utc;^utc\s*$$;^time.zone=utc;\[audit\] ready;^[0-9]+ [0-9]+ init: stopped dev, when asked;^[0-9]+ [0-9]+ registry: shell gave setting: settings=settings.change settings.admin swap\s*$$

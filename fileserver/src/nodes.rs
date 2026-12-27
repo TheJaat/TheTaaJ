@@ -218,6 +218,12 @@ pub struct Nodes {
     /// them, and one program must not stop or hold what all wait on
     /// (k275-chooser-1, the last check).
     pub test_requests: bool,
+    /// The open nodes whose description (`describe`) a request changed -
+    /// renamed, or under a directory renamed; set aside in REMOVED, or
+    /// put back - for the service to keep again with its hold (K146,
+    /// hold-rekeep-1): only those, not every open node. None until
+    /// `track_moves`: a table no service empties notes nothing.
+    moved: Option<Vec<NodeId>>,
 }
 
 /// What an OPEN changed in the store (`Nodes::last_opened`).
@@ -247,6 +253,7 @@ impl Nodes {
             next_client: ROOT_READ_ONLY as u64 + 1,
             restored_clients: BTreeMap::new(),
             restored_homes: BTreeMap::new(),
+            moved: None,
         };
         // The live tree's REMOVED, and each writable clone's (j114-rest-1).
         let mut clones: Vec<String> = Vec::new();
@@ -304,6 +311,29 @@ impl Nodes {
     /// The node `id` stands for, if it is open.
     pub fn get(&self, id: NodeId) -> Option<&Node> {
         self.slots.get(id).and_then(Option::as_ref)
+    }
+
+    /// From now on, the nodes a request moves are noted, for
+    /// `take_moved` (a service with a hold, K146).
+    pub fn track_moves(&mut self) {
+        self.moved.get_or_insert_with(Vec::new);
+    }
+
+    /// The open nodes moved since the last call - those whose
+    /// description changed - sorted, each once; and the list emptied.
+    pub fn take_moved(&mut self) -> Vec<NodeId> {
+        let Some(moved) = self.moved.as_mut() else { return Vec::new() };
+        let mut moved = core::mem::take(moved);
+        moved.sort_unstable();
+        moved.dedup();
+        moved
+    }
+
+    /// Notes node `id` as moved, if moves are tracked.
+    fn note_moved(moved: &mut Option<Vec<NodeId>>, id: NodeId) {
+        if let Some(moved) = moved {
+            moved.push(id);
+        }
     }
 
     /// How many files and directories are open, the root's two not
@@ -1131,10 +1161,12 @@ impl Nodes {
             let _ = store.remove(&dir); // made for nothing, if empty
             return Err(status);
         }
-        for node in self.slots.iter_mut().flatten() {
+        for (id, slot) in self.slots.iter_mut().enumerate() {
+            let Some(node) = slot else { continue };
             if node.kind == Kind::File && !node.removed && node.path == path {
                 node.path = aside.clone();
                 node.removed = true;
+                Self::note_moved(&mut self.moved, id);
             }
         }
         Ok(())
@@ -1206,14 +1238,17 @@ impl Nodes {
             return Ok(());
         }
         let inside = format!("{from}/");
-        for node in self.slots.iter_mut().flatten() {
+        for (id, slot) in self.slots.iter_mut().enumerate() {
+            let Some(node) = slot else { continue };
             if node.removed || node.gone {
                 continue;
             }
             if node.path == from {
                 node.path = String::from(to);
+                Self::note_moved(&mut self.moved, id);
             } else if let Some(rest) = node.path.strip_prefix(&inside) {
                 node.path = format!("{to}/{rest}");
+                Self::note_moved(&mut self.moved, id);
             }
         }
         Ok(())
@@ -1225,10 +1260,12 @@ impl Nodes {
         let dir = removed_dir(path);
         let aside = format!("{dir}/{}", self.next_removed - 1);
         if store.rename(&aside, path).is_ok() {
-            for node in self.slots.iter_mut().flatten() {
+            for (id, slot) in self.slots.iter_mut().enumerate() {
+                let Some(node) = slot else { continue };
                 if node.removed && node.path == aside {
                     node.path = String::from(path);
                     node.removed = false;
+                    Self::note_moved(&mut self.moved, id);
                 }
             }
             let _ = store.remove(&dir);
@@ -3062,5 +3099,64 @@ mod tests {
         // Its own home's, and the files', it is told.
         let (_, mine) = ask(nodes, store, ann, protocol::STAT, "home/ann/mine", 0, &[]);
         assert_eq!(size(&mine), 5);
+    }
+
+    /// hold-rekeep-1: what a request moved is noted - a file renamed, the
+    /// nodes under a directory renamed, an open file removed or replaced -
+    /// and nothing else: not a node elsewhere, not a remove of a file
+    /// nobody has open, not a refused rename; and only once tracked.
+    #[test]
+    fn only_the_nodes_a_request_moves_are_noted() {
+        let mut store = RamStore::new();
+        let store = &mut store;
+        let mut nodes = Nodes::new(store);
+        let nodes = &mut nodes;
+        for dir in ["d", "d/sub", "other"] {
+            assert_eq!(ask(nodes, store, ROOT, protocol::MKDIR, dir, 0, &[]).0, Status::Ok);
+        }
+        for file in ["d/a", "d/sub/b", "other/c", "other/closed", "dx"] {
+            assert_eq!(write(nodes, store, ROOT, file, b"x"), Status::Ok);
+        }
+        let d = open_node(nodes, store, ROOT, "d", open::READ | open::DIRECTORY).unwrap();
+        let a = open_node(nodes, store, ROOT, "d/a", open::READ).unwrap();
+        let b = open_node(nodes, store, ROOT, "d/sub/b", open::READ).unwrap();
+        let c = open_node(nodes, store, ROOT, "other/c", open::READ).unwrap();
+        let dx = open_node(nodes, store, ROOT, "dx", open::READ).unwrap();
+        // Not tracked: nothing noted, nothing kept to grow.
+        assert_eq!(ask(nodes, store, ROOT, protocol::RENAME, "other/c", 0, b"other/c2").0, Status::Ok);
+        assert!(nodes.take_moved().is_empty());
+        assert!(nodes.moved.is_none());
+        nodes.track_moves();
+        // A directory renamed: it and what is open under it, not "dx"
+        // (a name that begins the same) nor "other".
+        assert_eq!(ask(nodes, store, ROOT, protocol::RENAME, "d", 0, b"e").0, Status::Ok);
+        let mut want = vec![d, a, b];
+        want.sort_unstable();
+        assert_eq!(nodes.take_moved(), want);
+        assert!(nodes.take_moved().is_empty(), "taken once");
+        // A remove of a file nobody has open, a read, a refused rename:
+        // nothing moved.
+        assert_eq!(ask(nodes, store, ROOT, protocol::REMOVE, "other/closed", 0, &[]).0, Status::Ok);
+        assert_eq!(read(nodes, store, ROOT, "e/a"), Ok(b"x".to_vec()));
+        assert_ne!(ask(nodes, store, ROOT, protocol::RENAME, "nothing", 0, b"e/n").0, Status::Ok);
+        assert!(nodes.take_moved().is_empty());
+        // An open file removed: set aside, its node moved.
+        assert_eq!(ask(nodes, store, ROOT, protocol::REMOVE, "e/sub/b", 0, &[]).0, Status::Ok);
+        assert_eq!(nodes.take_moved(), vec![b]);
+        assert!(nodes.get(b).unwrap().removed);
+        // An open file replaced by a rename: the replaced one set aside,
+        // the renamed one moved - both noted.
+        assert_eq!(ask(nodes, store, ROOT, protocol::RENAME, "dx", 0, b"other/c2").0, Status::Ok);
+        let mut want = vec![c, dx];
+        want.sort_unstable();
+        assert_eq!(nodes.take_moved(), want);
+        assert!(nodes.get(c).unwrap().removed);
+        assert_eq!(nodes.get(dx).unwrap().path, "other/c2");
+        // Several requests before one take: each node once.
+        assert_eq!(ask(nodes, store, ROOT, protocol::RENAME, "e/a", 0, b"e/a2").0, Status::Ok);
+        assert_eq!(ask(nodes, store, ROOT, protocol::RENAME, "e/a2", 0, b"e/a3").0, Status::Ok);
+        assert_eq!(nodes.take_moved(), vec![a]);
+        // What is noted is what describe now says.
+        assert!(nodes.describe(a).unwrap().ends_with(b"e/a3"));
     }
 }
