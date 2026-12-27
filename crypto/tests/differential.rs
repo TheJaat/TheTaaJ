@@ -662,3 +662,55 @@ fn chosen_takes_each_algorithm_from_its_table() {
         assert_eq!(Chosen::ed25519_sign(&key, &data), Audited::ed25519_sign(&key, &data));
     }
 }
+
+/// K180's hibernate.rs part: hibernate seals its image through `Chosen`
+/// now, where it used `Audited`. An image made by either must open with
+/// the other - one made before the change opens after, and one made
+/// after opens on a system that has not moved - so the key from the
+/// passphrase and each record's seal must be the same bytes. Exactly
+/// hibernate's calls: Argon2id at its cost (8 MiB, one pass, one lane),
+/// a 16-byte salt, no secret, its label; ChaCha20-Poly1305 over a page.
+#[test]
+fn hibernate_images_open_with_either_suite() {
+    use crypto::Chosen;
+    knob();
+    let seed = seed();
+    let mut r = Random(seed);
+    let params = Params { passes: 1, memory: 8 * 1024, lanes: 1 };
+    for round in 0..3 {
+        let passphrase: Vec<u8> = (0..(r.next() % 40)).map(|_| r.next() as u8).collect();
+        let salt: [u8; 16] = core::array::from_fn(|_| r.next() as u8);
+        let (mut chosen, mut audited) = ([0u8; 32], [0u8; 32]);
+        assert_eq!(Chosen::argon2id(params, &passphrase, &salt, &[], b"TheTaaJ hibernate", &mut chosen), Ok(()));
+        assert_eq!(Audited::argon2id(params, &passphrase, &salt, &[], b"TheTaaJ hibernate", &mut audited), Ok(()));
+        assert_eq!(chosen, audited, "seed {seed} round {round}: the image's key differs");
+        let key = chosen;
+        let nonce: [u8; 12] = core::array::from_fn(|_| r.next() as u8);
+        let aad: [u8; 24] = core::array::from_fn(|_| r.next() as u8);
+        let page: Vec<u8> = (0..4096).map(|_| r.next() as u8).collect();
+        // Sealed by one, opened by the other, both ways.
+        let (mut by_chosen, mut by_audited) = (page.clone(), page.clone());
+        let tag_chosen = Chosen::chacha20poly1305_seal(&key, &nonce, &aad, &mut by_chosen);
+        let tag_audited = Audited::chacha20poly1305_seal(&key, &nonce, &aad, &mut by_audited);
+        assert_eq!(tag_chosen, tag_audited, "seed {seed} round {round}: the tags differ");
+        assert_eq!(by_chosen, by_audited, "seed {seed} round {round}: the sealed pages differ");
+        let mut opened = by_audited.clone();
+        assert_eq!(Chosen::chacha20poly1305_open(&key, &nonce, &aad, &mut opened, &tag_audited), Ok(()));
+        assert_eq!(opened, page);
+        let mut opened = by_chosen.clone();
+        assert_eq!(Audited::chacha20poly1305_open(&key, &nonce, &aad, &mut opened, &tag_chosen), Ok(()));
+        assert_eq!(opened, page);
+        // A changed bit is refused by both: of the page, the tag, the aad.
+        let at = (r.next() % 4096) as usize;
+        let mut changed = by_chosen.clone();
+        changed[at] ^= 1 << (r.next() % 8);
+        assert!(Chosen::chacha20poly1305_open(&key, &nonce, &aad, &mut changed.clone(), &tag_chosen).is_err());
+        assert!(Audited::chacha20poly1305_open(&key, &nonce, &aad, &mut changed, &tag_chosen).is_err());
+        let mut tag = tag_chosen;
+        tag[(r.next() % 16) as usize] ^= 1;
+        assert!(Chosen::chacha20poly1305_open(&key, &nonce, &aad, &mut by_chosen.clone(), &tag).is_err());
+        let mut other_aad = aad;
+        other_aad[(r.next() % 24) as usize] ^= 1;
+        assert!(Chosen::chacha20poly1305_open(&key, &nonce, &other_aad, &mut by_chosen.clone(), &tag_chosen).is_err());
+    }
+}

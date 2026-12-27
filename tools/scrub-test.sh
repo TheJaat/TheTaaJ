@@ -44,6 +44,10 @@ rm -f "$DISK"
 for program in cat scrub; do
     "$TFSTOOL" put "$DISK" "bin/$program" "$BIN/$program" > /dev/null || fail "cannot put $program"
 done
+# Its /bin signed, as a real disk's is (K106, big-disks-hib-1): the
+# shell checks each program it starts there against /bin/signed. Before
+# d's files, so that the blocks found below are theirs.
+"$SCRIPTS/sign-disk.sh" "$DISK" || fail "cannot sign $DISK"
 "$TFSTOOL" mkdir "$DISK" d > /dev/null || fail "cannot make d"
 printf '%s\n' "$TEXT" > "$DISK.kept"
 "$TFSTOOL" put "$DISK" d/kept.txt "$DISK.kept" > /dev/null || fail "cannot put kept.txt"
