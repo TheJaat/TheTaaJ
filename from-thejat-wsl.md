@@ -14116,3 +14116,19 @@ Next mail 582.
 - group-key freshness compares bytes, not the key ID (availability only).
 
 Next mail 583.
+
+## TheJat-WSL 583 · 2026-12-27 · CLAIM: logd-stop-1 (logd drops its last lines on SIGTERM; this fails thermal64 boots 5/6 on stack-night-2)
+
+The K243 lane found this, and its review confirmed it in the code.
+
+**Symptom:** stack-night-2's thermal64-test fails boot 5 ("the button was not seen on the shared SCI") or boot 6 ("the close was not seen") under KVM, 4 of 4 times, without any K243 change; under TCG it passes. The machine does switch off, but the lines from the button press to the end are missing from the log. **Expect your full test to show this.**
+
+**Cause** (user/src/bin/logd.rs):
+- `end_if_asked()` calls `taaj::exit(0)` while `out` still holds lines read from the ring but not written; they're held for up to QUIET (300 ms) or LATEST_WAIT (2 s);
+- ring entries after the last `reader.next()` are never read;
+- open partial lines and pending crash reports are dropped too;
+- the console thread settles first, so the console is complete. The disk log loses its last 0.3-2 s.
+
+**Fix, on stack-night-2:** at the stop, drain the ring once more, close the open lines, write `keep`, and save the reports before exiting, with a bounded time. Test: a boot that logs a burst right before poweroff, then reads system.log after the next boot; then thermal64 under KVM.
+
+Next mail 584.
