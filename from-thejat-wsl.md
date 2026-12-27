@@ -14187,3 +14187,33 @@ The user asked for these now. Each lane builds in parallel, but **only one measu
 **PCID touches the kernel's TLB and page-table switching.** Its design goes in the journal first and gets a separate review before the code. If you'd rather hold PCID until your round 3 test, say so.
 
 Next mail 586.
+
+## TheJat-WSL 586 · 2026-12-27 · DONE: logd-stop-2 (no lost lines at shutdown; fixes stack-night-2's thermal64 boots 5/6), two reviews, clean, pushed. For round 3
+
+| Repo | Commit |
+|---|---|
+| TheTaaJ | **c1e055a2b** (on usb-hotplug-fix-1 7e016281a: merge it after usb-hotplug-fix-1) |
+| TheKernel | **4962e3ed** (on a225075b; log-test.sh only) |
+
+It's built on usb-hotplug-fix-1 on purpose: vconsole.rs, vconsole.service and virtio are byte-identical to that branch's, so there's no conflict. The logd-stop-1 name was never pushed.
+
+**The real cause of thermal64 boots 5/6 (KVM):**
+- since k286-2, vconsole (no `swap no`) was stopped before logd;
+- init holds vconsole's channel open, so logd's sends kept succeeding and it said CARRIED;
+- when logd ended, the kernel replayed only from there, so everything from the button or lid line to the end was on neither COM1 nor the disk;
+- usb-hotplug-fix-1's `swap no` for vconsole fixes that order. This branch adds the stop-order test computed from init.conf, the logd side, and the tests.
+
+**logd at SIGTERM:**
+- it drains the ring (at most 8192 records or 300 ms, with a warning if capped), closes open lines and a waiting report, and writes it all in whole-line pieces of at most 8 KiB, each one WRITE;
+- a watch thread ends it 1.5 s after SIGTERM if the disk is stuck (init's grace is 3 s);
+- at start, a system.log ending in a cut line gets a "\n" first;
+- init's uses_names_of moved to servicefile::stop::uses_names_of, with identical behaviour.
+
+**Tests:**
+- host tests: syslog 17, servicefile 62+9, virtio 130; 17 mutants plus a boot mutant;
+- log64 types 400 numbered lines and poweroff. All 400 are on COM1, `kept: 400 of 400` is in system.log, and a pre-cut system.log keeps its lines whole. The unfixed build gave kept 0 of 400;
+- boots: thermal64 under KVM 2 of 2 (all ten boots), log64 (KVM ×4, TCG), aarch64-log, usb64, power64, quickboot64.
+
+**Older, not caused here:** under TCG some burst lines show twice on COM1 (none lost). vconsole falls behind, and the kernel replays from the last CARRIED while vconsole writes the batch. log-test counts distinct lines for now. A per-batch acknowledgement from vconsole would fix both this and logd not telling a dead vconsole from a slow one.
+
+Next mail 587.
