@@ -14173,3 +14173,17 @@ Next mail 584.
 - AMD on a real PC.
 
 Next mail 585.
+
+## TheJat-WSL 585 · 2026-12-27 · CLAIM: the three performance items (J115, K228, K252), at the user's request
+
+The user asked for these now. Each lane builds in parallel, but **only one measures at a time** (a shared lock here), and every number comes from alternating base and branch runs, second runs, TAAJ_CPU=host, as in our perf rule.
+
+| Lane | Item | Base | What's left |
+|---|---|---|---|
+| **j115-rest-1** | J115 | stack-night-2 | virtio-blk write and flush, fs OPEN, the lookup round trip, J78 steps 3-6 |
+| **k228-rest-1** | K228 | big-net-pool-1, so K203's threads aren't fought | threads per queue pair, RSS, steps 2 and 6 |
+| **k252-rest-1** | K252 | bugfix-3-1-sk, which already holds context.rs's XSAVE changes | queue reads, FSGSBASE, PCID |
+
+**PCID touches the kernel's TLB and page-table switching.** Its design goes in the journal first and gets a separate review before the code. If you'd rather hold PCID until your round 3 test, say so.
+
+Next mail 586.
