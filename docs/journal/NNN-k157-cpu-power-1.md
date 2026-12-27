@@ -193,3 +193,32 @@ On QEMU's own CPU: `no _CST - from CPUID leaf 5: no MONITOR/MWAIT - halt only`. 
 - **AArch64:** PSCI CPU_SUSPEND, which needs the firmware's idle-state description. CPPC's desired level is not written on either architecture.
 - **Per-CPU tables, `_CSD`, and leaf-5 latencies per CPU model** (Linux's intel_idle tables); the conservative guesses stand in for now.
 - **A real PC:** the `[power] C-states: the kernel took N states from CPUID` line and `energy`'s mwait counters; with HWP, the floor and EPP in IA32_HWP_REQUEST under `profile performance`.
+
+## After the independent review
+
+The review was clean on security and correctness. It raised four points, fixed in later commits:
+
+1. **CPUID leaf 5 ECX bits 0 and 1 were never checked.**
+   - The idle loop's `mwait_masked` passes ECX = 1. That raises #GP where leaf 5 ECX bit 0 (the extensions are listed) is clear. Without bit 1 (an interrupt ends MWAIT while interrupts are masked), a CPU would sleep through its wake-up.
+   - `kernel64::idle::Features` now has `break_on_interrupt` (ECX & 3 == 3, read in `arch::energy::idle_features`). `idle::check` refuses any mwait entry without it (`Refusal::NoBreakOnInterrupt`), so a `_CST`'s table is covered too, not only CPUID's.
+   - `devices::acpi_cstate::leaf5_table` gives halt only without it, and power reads the bits.
+   - Host tests are added for both. Two hand mutants (each check dropped) are killed.
+2. **The halt counters shared cache lines.**
+   - Before, every CPU added to two words packed beside its neighbours' at every idle. Now they sit in one `#[repr(align(64))]` row per CPU, as the governor's rows are (k252-wake-2).
+   - The two extra `now_ns()` reads per halt are gone. `IdleHere::halt` already reads the clock before and after the sleep for `IDLE_LAST_NS` (tick-keep-1), and `sleep` now returns whether it halted, so the counters take that same length.
+   - The time counted therefore also includes the state choice before the halt: a few loads.
+3. **cpupower still looks once a second.**
+   - Nothing signals a profile change. `profile` and Settings set it in the kernel through ENERGY_INFO, which wakes nobody; power polls it as well (`PROFILE_LOOK_TICKS`, 5 s, "nothing tells power").
+   - Passive cooling's saver comes from power's own THERMAL_SLOW, but the kernel folds the profile in force from four sources (the choice, `auto`, the power source, passive cooling), and none of them can be waited on.
+   - So the poll stays: one CPU_POWER GET a second, with up to 1 s of lag after a change.
+   - A waitable profile is the fix, either a kernel event on ENERGY_INFO's `SET` or a message from power on each change it makes. It would serve power's disk profile as well, and is left for a later step.
+4. **Merge note: init's named-handle table length.**
+   - clean-pager-1 also raises `let named: [(&str, Handle); 185]` to 186 (it adds clean-pages), as this branch does (it adds cpu-power).
+   - git merges both entries without a conflict, and then the build fails on the length. Whoever merges second sets it to 187.
+
+**Tests after the review's fixes:**
+- Host: kernel64 1321 passed, 3 ignored; devices 337 passed. The refusal, the halt-only line and its message are asserted inside the existing idle and leaf-5 tests.
+- `cpupower64-test`: passed (halts 2164, then 3305). QEMU's `-cpu max` lists ECX bits 0-1, so its line is still "leaf 5 lists no C1 sub-state"; the test also accepts the new halt-only reason.
+- `quickboot64-test`: 1.276 and 1.236 s (KVM).
+- `boot64-test`: passed.
+- `aarch64-test`: all passed.

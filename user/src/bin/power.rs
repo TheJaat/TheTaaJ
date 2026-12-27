@@ -2853,6 +2853,7 @@ fn leaf5_cstates(system: Option<Handle>) {
         let cpu = acpi_cstate::Leaf5 {
             monitor: leaf(1, max).is_some_and(|l| l.ecx & (1 << 3) != 0),
             substates: leaf(5, max).map_or(0, |l| l.edx),
+            break_on_interrupt: leaf(5, max).is_some_and(|l| l.ecx & 3 == 3),
             arat: leaf(6, max).is_some_and(|l| l.eax & (1 << 2) != 0),
             invariant_tsc: leaf(0x8000_0007, max_ext).is_some_and(|l| l.edx & (1 << 8) != 0),
         };

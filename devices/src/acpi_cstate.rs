@@ -171,13 +171,17 @@ pub fn kernel_table(states: &[CState]) -> (Vec<u8>, Vec<String>) {
 /// leaf 1 ECX bit 3 (MONITOR/MWAIT), leaf 5 EDX (a nibble per C-state,
 /// C0's in bits 3:0: how many mwait sub-states each has), leaf 6 EAX bit
 /// 2 (ARAT: the local APIC timer runs in every C-state), 0x8000_0007 EDX
-/// bit 8 (an invariant TSC). The kernel checks the same (kernel64::idle).
+/// bit 8 (an invariant TSC), and leaf 5 ECX bits 0 and 1 (MWAIT ends on
+/// an interrupt while they are masked - the kernel's idle loop sleeps so,
+/// and without them takes no mwait state). The kernel checks the same
+/// (kernel64::idle).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Leaf5 {
     pub monitor: bool,
     pub substates: u32,
     pub arat: bool,
     pub invariant_tsc: bool,
+    pub break_on_interrupt: bool,
 }
 
 /// A C1 sub-state's exit latency and residency (us): Linux intel_idle's
@@ -209,6 +213,9 @@ pub fn leaf5_table(cpu: &Leaf5) -> (Vec<u8>, String) {
     use abi::idle::{ENTRIES_MAX, KIND_MWAIT};
     if !cpu.monitor {
         return (Vec::new(), String::from("no MONITOR/MWAIT - halt only"));
+    }
+    if !cpu.break_on_interrupt {
+        return (Vec::new(), String::from("MWAIT does not end on a masked interrupt (leaf 5 ECX bits 0-1) - halt only"));
     }
     let mut entries: Vec<(u32, u32, u32)> = Vec::new();
     let c1 = (cpu.substates >> 4) & 0xF;
@@ -393,7 +400,7 @@ mod tests {
     fn leaf_5_gives_c1_everywhere_and_deeper_only_with_arat() {
         use abi::idle::KIND_MWAIT as M;
         // A Skylake-like leaf 5: C0 0, C1 2, C2 1, C3 1, C4 1 ... sub-states.
-        let skl = Leaf5 { monitor: true, substates: 0x1111_2120, arat: true, invariant_tsc: true };
+        let skl = Leaf5 { monitor: true, substates: 0x1111_2120, arat: true, invariant_tsc: true, break_on_interrupt: true };
         let (table, line) = leaf5_table(&skl);
         assert_eq!(words(&table), vec![[M, 0x00, 1, 2], [M, 0x01, 10, 20], [M, 0x10, 100, 300], [M, 0x20, 200, 600]], "C1, C1E, then deep ones: four at most");
         assert_eq!(line, "mwait 0x00 (1 us); mwait 0x01 (10 us); mwait 0x10 (100 us); mwait 0x20 (200 us)");
@@ -405,13 +412,16 @@ mod tests {
         assert!(line.ends_with("(no invariant TSC)"), "{line}");
         let (table, line) = leaf5_table(&Leaf5 { monitor: false, ..skl });
         assert!(table.is_empty() && line == "no MONITOR/MWAIT - halt only");
-        let (table, line) = leaf5_table(&Leaf5 { monitor: true, substates: 0, arat: false, invariant_tsc: false });
+        let (table, line) = leaf5_table(&Leaf5 { break_on_interrupt: false, ..skl });
+        assert!(table.is_empty(), "the kernel's mwait passes ECX = 1: #GP without leaf 5 ECX bit 0");
+        assert_eq!(line, "MWAIT does not end on a masked interrupt (leaf 5 ECX bits 0-1) - halt only");
+        let (table, line) = leaf5_table(&Leaf5 { monitor: true, substates: 0, arat: false, invariant_tsc: false, break_on_interrupt: true });
         assert!(table.is_empty() && line == "leaf 5 lists no C1 sub-state - halt only", "QEMU's emulated MWAIT with an empty leaf 5");
         // One C1 sub-state and a gap before C3: C2's nibble 0 is passed over.
-        let (table, _) = leaf5_table(&Leaf5 { monitor: true, substates: 0x0000_1010, arat: true, invariant_tsc: true });
+        let (table, _) = leaf5_table(&Leaf5 { monitor: true, substates: 0x0000_1010, arat: true, invariant_tsc: true, break_on_interrupt: true });
         assert_eq!(words(&table), vec![[M, 0x00, 1, 2], [M, 0x20, 200, 600]]);
         // Many C1 sub-states: the later ones as C1E.
-        let (table, _) = leaf5_table(&Leaf5 { monitor: true, substates: 0x0000_0040, arat: false, invariant_tsc: false });
+        let (table, _) = leaf5_table(&Leaf5 { monitor: true, substates: 0x0000_0040, arat: false, invariant_tsc: false, break_on_interrupt: true });
         assert_eq!(words(&table), vec![[M, 0x00, 1, 2], [M, 0x01, 10, 20], [M, 0x02, 10, 20], [M, 0x03, 10, 20]]);
     }
 }
