@@ -270,13 +270,17 @@ make boot64-test
 make hibernate64-test
 TAAJ_ACCEL=kvm make fsbench64-test
 make vector64-test
+# on bugfix-3-1 alone (with no XSAVES form; on bugfix-3-1-sk add xsaves=off, as below):
 TAAJ_ACCEL=kvm VECTOR_CPU=max,xsaveopt=off VECTOR_SAVE=XSAVEC make vector64-test
 TAAJ_ACCEL=kvm VECTOR_CPU=max,xsaveopt=off,xsavec=off VECTOR_SAVE=XSAVE make vector64-test
 # on bugfix-3-1-sk (XSAVES first, where the host has it):
 TAAJ_ACCEL=kvm VECTOR_CPU=max VECTOR_SAVE=XSAVES make vector64-test
 TAAJ_ACCEL=kvm VECTOR_CPU=max,xsaves=off,xsaveopt=off VECTOR_SAVE=XSAVEC make vector64-test
+TAAJ_ACCEL=kvm VECTOR_CPU=max,xsaves=off,xsaveopt=off,xsavec=off VECTOR_SAVE=XSAVE make vector64-test
 TAAJ_CPU=max TAAJ_ACCEL=kvm make hibernate64-test
 make aarch64-test
 ```
 
 The kernel's tests end with 1324 passed. fsbench64-test prints "fsbench: a DropCache through a ring refused, the ring answering after it; by a call, N bytes given back" on all four boots. The two vector64-test runs say "by XSAVEC (832 bytes)" and "by XSAVE (832 bytes)" in build/vector64.log.max. No boot log has "not believed", "more RAM regions" or "CPUID gives its block".
+
+**After the re-review (bugfix-3-1-sk):** when XSAVES is refused, the boot CPU keeps IA32_XSS at SUPERVISOR, while the other CPUs leave it alone. This is harmless while SUPERVISOR is 0, because only XSAVES and XRSTORS read IA32_XSS. Before any supervisor part is turned on, write IA32_XSS back to 0 after the fallback, so every CPU agrees.
