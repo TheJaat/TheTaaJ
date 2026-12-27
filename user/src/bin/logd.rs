@@ -19,6 +19,15 @@
 //! how much is free - df-1's SPACE request, not in this tree yet - would
 //! let it keep 10% free before any write is refused.)
 //!
+//! At a stop (SIGTERM: init stopping it, at a switch-off or a reset),
+//! nothing waits for the log's quiet moment (logd-stop-1): the ring is
+//! read once more, every open line and a report waiting are closed, and
+//! all of it is written before logd ends - within `STOP_MOST`, well
+//! under init's grace, so a disk that does not answer does not hold the
+//! shutdown. init stops logd after the services whose last lines are
+//! wanted, and before what it writes through: the virtio console's
+//! driver, fs and the disk (servicefile::stop).
+//!
 //! Startup handles: 1, the ring (to map, reading only); 2, the file
 //! service; 3, the virtio console's channel (K280, `vconsole`).
 //!
@@ -86,22 +95,93 @@ const CONSOLE_PERIOD: u64 = 1;
 /// a SIGTERM (or at once, if it has no console): logd may end then.
 static CONSOLE_SETTLED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
-/// After a SIGTERM (init stopping logd, as at a power off): ends logd
-/// once its console's thread has said CARRIED for everything it gave
-/// vconsole - a second at most. Ended at once, as before m4-all-1's bug
-/// 36, logd could die between sending a batch and saying it carried;
-/// the kernel then wrote that batch on COM1 again (`holder_ended`
-/// replays from the place last said), and usb64-test saw every service
-/// stopped twice.
-fn end_if_asked() {
-    if !taaj::stop::asked() {
-        return;
+/// The stopping pass reads at most this many records from the ring, for
+/// at most this many ticks (logd-stop-2): a ring kept full by a flood
+/// would otherwise take all of STOP_MOST, and nothing be written. 256
+/// KiB of ring is under 8192 records; reading it takes milliseconds.
+const STOP_READ_MOST: usize = 8192;
+const STOP_READ_TICKS: u64 = 30;
+
+/// At a stop, what is written goes a piece of whole lines at a time, each
+/// in one WRITE request (logd-stop-2): at most this many bytes, under a
+/// message's room for data (`write_max`: 16 KiB less the header and the
+/// name). A piece bigger than that goes in several requests, and logd
+/// ended between two of them left half a line at the file's end.
+const STOP_PIECE: usize = 8 * 1024;
+const _: () = assert!(STOP_PIECE + 256 <= fileserver::protocol::write_max(FILE));
+
+/// Whether the system log ends in the middle of a line (logd-stop-2):
+/// its last byte read, and not a newline. No file, or an empty one, or
+/// one that cannot be read: no.
+fn ends_open(files: &Files) -> bool {
+    let Ok(size) = files.size(FILE) else { return false };
+    if size == 0 {
+        return false;
     }
+    let mut last = None;
+    let _ = files.read_from(FILE, size - 1, |piece| last = piece.first().copied());
+    syslog::ends_open(last)
+}
+
+/// The longest logd's stop takes, in ticks from the SIGTERM (logd-stop-1):
+/// the ring read once more, its open lines and a report waiting closed,
+/// all of it written to the disk, and the console's thread settled.
+/// Well under init's grace (`stop after`'s default, 3 s), so a file
+/// service or disk that does not answer never holds a shutdown up to
+/// the SIGKILL; past it logd ends without what the disk did not take -
+/// those lines are on the serial line all the same.
+const STOP_MOST: u64 = 150;
+
+/// After a SIGTERM (init stopping logd, as at a power off), once the
+/// last lines are written: ends logd once its console's thread has said
+/// CARRIED for everything it gave vconsole - a second at most. Ended at
+/// once, as before m4-all-1's bug 36, logd could die between sending a
+/// batch and saying it carried; the kernel then wrote that batch on COM1
+/// again (`holder_ended` replays from the place last said), and
+/// usb64-test saw every service stopped twice.
+fn end() -> ! {
     let until = taaj::ticks() + abi::TICKS_PER_SECOND;
     while !CONSOLE_SETTLED.load(core::sync::atomic::Ordering::Acquire) && taaj::ticks() < until {
         taaj::sleep(1);
     }
     taaj::exit(0);
+}
+
+/// The stop's bound (logd-stop-1): a thread that waits for the SIGTERM,
+/// then `STOP_MOST`, and ends logd if its main thread has not - a write
+/// the file service never answers cannot be cut short from the thread
+/// that waits on it. Without a thread (none could be made) the bound is
+/// init's SIGKILL, as before.
+fn start_stop_watch() {
+    let started = taaj::thread::spawn(|| {
+        // A channel nobody writes on: waited on until the TERM. `_writer`
+        // is kept open, so the wait never ends for a closed peer.
+        let Ok((_writer, never)) = taaj::channel_create() else { return };
+        if !taaj::stop::serve_here() {
+            return;
+        }
+        loop {
+            match taaj::stop::wait(&[never]) {
+                Ok(taaj::stop::Waited::Stop) => break,
+                Ok(_) => taaj::sleep(PERIOD),
+                Err(_) => return,
+            }
+        }
+        let until = taaj::ticks() + STOP_MOST;
+        // Read once: the tick may pass `until` between two reads.
+        loop {
+            let left = until.saturating_sub(taaj::ticks());
+            if left == 0 {
+                break;
+            }
+            taaj::sleep(left);
+        }
+        println!("[logd] stopping: the disk did not take the log's last lines within {} ms - ending without them (the serial line has them)", STOP_MOST * 1000 / abi::TICKS_PER_SECOND);
+        taaj::exit(0);
+    });
+    if started.is_err() {
+        println!("[logd] no thread to bound its stop: init's SIGKILL does");
+    }
 }
 
 /// The virtio console, as logd sees it (K280).
@@ -323,6 +403,7 @@ fn main() -> i64 {
     taaj::stop::catch();
     let files = Files::new(requests);
     start_console(taaj::startup_handle(2), memory, ring);
+    start_stop_watch();
     let mut reader = Reader::new(ring);
     let mut lines = Lines::new();
     let mut out: Vec<Line> = Vec::new();
@@ -346,7 +427,30 @@ fn main() -> i64 {
     // disk - crash64-test waits for that before `log -s crash`.
     let (mut crash_open, mut crash_to_say) = (false, false);
     loop {
+        // A SIGTERM (logd-stop-1) seen before the ring is read: this pass
+        // then reads every line written before it, closes what is open,
+        // writes it all, and ends logd. Ended where it slept instead, it
+        // lost what was read and still held for the quiet moment (QUIET,
+        // LATEST_WAIT), what came after the last read, the open lines,
+        // and a report waiting - up to two seconds of the system log, the
+        // last before a switch-off.
+        let stopping = taaj::stop::asked();
+        // The stopping pass's read is bounded (STOP_READ_*): a flood that
+        // keeps the ring full would otherwise spend all of STOP_MOST
+        // reading, and nothing would be written.
+        let read_until = taaj::ticks() + STOP_READ_TICKS;
+        let mut read = 0usize;
         loop {
+            if stopping && (read >= STOP_READ_MOST || taaj::ticks() >= read_until) {
+                out.push(Line {
+                    time: taaj::realtime_ns(),
+                    source: "logd".into(),
+                    level: Level::Warn,
+                    text: alloc::format!("stopping: the log's last lines not read after {read} records - a flood; the serial line has them"),
+                });
+                break;
+            }
+            read += 1;
             let next = reader.next();
             if !matches!(next, Next::Empty) {
                 last_new = taaj::monotonic_ns();
@@ -395,11 +499,19 @@ fn main() -> i64 {
             }
         }
         lines.flush_older(OPEN_FOR, &mut out);
+        if stopping {
+            // Nothing more will come: a report waiting is whole, and each
+            // writer's open line - a prompt, a line cut by the stop, the
+            // last boot's words - is kept as it is.
+            if let Some(done) = pieces.finish() {
+                keep_report(&mut lines, &mut out, &mut reports, done);
+            }
+            lines.close_all(&mut out);
+        }
         let now = taaj::monotonic_ns();
         let quiet = now.saturating_sub(last_new) >= QUIET;
         let overdue = waiting_since.is_some_and(|since| now.saturating_sub(since) >= LATEST_WAIT);
-        if !(quiet || overdue || first) {
-            end_if_asked();
+        if !syslog::write_due(quiet, overdue, first, stopping) {
             taaj::sleep(PERIOD);
             continue;
         }
@@ -432,8 +544,21 @@ fn main() -> i64 {
             for line in out.drain(..) {
                 text.extend_from_slice(syslog::format(&line).as_bytes());
             }
+            // The file ends mid-line (logd-stop-2): a logd before this one
+            // was ended inside a write, or the machine went off. A newline
+            // first, so this boot's first line is not glued to that half.
+            if !kept_once && ends_open(&files) {
+                text.insert(0, b'\n');
+            }
             let limit = budget.limit;
-            let result = keep(&files, &text, &mut budget);
+            // At a stop, whole lines a request (logd-stop-2): the stop's
+            // watch may end logd between two requests, never inside one,
+            // so the file is left ending on a line.
+            let result = if stopping {
+                syslog::line_pieces(&text, STOP_PIECE).try_for_each(|piece| keep(&files, piece, &mut budget))
+            } else {
+                keep(&files, &text, &mut budget)
+            };
             if budget.limit != limit {
                 // Said each time the log shrinks: rare, and the reason a
                 // log is shorter than it was.
@@ -468,7 +593,9 @@ fn main() -> i64 {
                 }
             }
         }
-        end_if_asked();
+        if stopping {
+            end();
+        }
         taaj::sleep(PERIOD);
     }
 }

@@ -224,3 +224,37 @@ fn every_name_fits_the_registry() {
     names.dedup();
     assert!(names.len() <= registry::SERVICES_MAX, "{} names may be registered at once, and the registry holds {}: {names:?}", names.len(), registry::SERVICES_MAX);
 }
+
+/// The order a shutdown stops the services in (stop-order-1), from the
+/// real files and init.conf, as init works it out (servicefile::stop).
+/// logd-stop-1: logd is stopped late - after every service whose last
+/// lines matter - and before what it writes the log through: vconsole,
+/// the virtio console (stopped before logd since k286-2, it took nothing
+/// more, and logd's last lines reached neither the host's log nor COM1),
+/// and fs and the disk under it. What is stopped after logd is listed
+/// here: a service added to it is a choice made in this list.
+#[test]
+fn logd_is_stopped_late_and_before_what_it_writes_through() {
+    let init = servicefile::init(services::CONF).expect("init.conf");
+    let started = init.order(|_| true);
+    let texts: Vec<(&str, String)> = started
+        .iter()
+        .map(|name| {
+            let (_, text) = services::FILES.iter().find(|(file, _)| file == name).unwrap_or_else(|| panic!("init.conf starts {name}, and there is no {name}.service"));
+            (*name, servicefile::expand(text, 1, table_most).unwrap_or_else(|error| panic!("{name}.service: {error:?}")))
+        })
+        .collect();
+    let files: Vec<servicefile::Service> = texts.iter().map(|(name, text)| servicefile::service(name, text).unwrap_or_else(|error| panic!("{name}.service: {error:?}"))).collect();
+    // As init gives the registry's channel: a `uses` line, or a heap
+    // that may be swapped.
+    let has_names = |service: &servicefile::Service| !service.uses.is_empty() || service.swap;
+    let order = servicefile::stop::stop_order(files.len(), |a, b| servicefile::stop::uses_names_of(&files[a], has_names(&files[a]), &files[b]));
+    let names: Vec<&str> = order.iter().map(|&n| started[n]).collect();
+    let at = |name: &str| names.iter().position(|n| *n == name).unwrap_or_else(|| panic!("{name} is not stopped ({names:?})"));
+    for after in ["vconsole", "fs", "disk", "registry"] {
+        assert!(at("logd") < at(after), "logd must be stopped before {after}: {names:?}");
+    }
+    // power stays (it switches off), and is not stopped at all.
+    let after_logd: Vec<&str> = names[at("logd") + 1..].iter().copied().filter(|name| *name != "power").collect();
+    assert_eq!(after_logd, ["vconsole", "fs", "usbstorage", "usb", "disk", "registry"], "what is stopped after logd: {names:?}");
+}
