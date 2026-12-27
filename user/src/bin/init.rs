@@ -5614,9 +5614,18 @@ fn carried_code(run: &abi::init::Run, file: Handle, carry: Carry, on_carried: bo
             }
             let mut message = [0u8; 4 + REASON_MAX];
             let mut handles = [0 as Handle; 1];
-            let got = match taaj::object_wait_until(&[ours], taaj::ticks() + PATIENCE_TICKS) {
-                Ok(Some(_)) => taaj::receive(ours, &mut message, &mut handles),
-                _ => Err(Error::TimedOut),
+            // Its patience from the last word: WORKING (loader-safe-1) says
+            // imaged has got on with this request, the answer still to come.
+            let mut working = 0;
+            let got = loop {
+                let got = match taaj::object_wait_until(&[ours], taaj::ticks() + PATIENCE_TICKS) {
+                    Ok(Some(_)) => taaj::receive(ours, &mut message, &mut handles),
+                    _ => Err(Error::TimedOut),
+                };
+                match got {
+                    Ok((n, count)) if imaged_decide::working(&message[..n], count, &mut working) => continue,
+                    got => break got,
+                }
             };
             let _ = taaj::close(ours);
             let (n, count) = match got {

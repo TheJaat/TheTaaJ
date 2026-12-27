@@ -1,11 +1,11 @@
-//! The `imaged` protocol, version 4. Prepared images (K216, docs/shared-libraries.md): imaged links a dynamic program ahead of time with its libraries, all from the package store's sealed objects, into a sealed image init can start as it starts any program. Asked for on "imaged", only by libc's posix_spawn and only for a program with PT_DYNAMIC: a static program never asks. The request as TheJat-WSL decided it (mailbox, TheJat-WSL 7).
+//! The `imaged` protocol, version 5. Prepared images (K216, docs/shared-libraries.md): imaged links a dynamic program ahead of time with its libraries, all from the package store's sealed objects, into a sealed image init can start as it starts any program. Asked for on "imaged", only by libc's posix_spawn and only for a program with PT_DYNAMIC: a static program never asks. The request as TheJat-WSL decided it (mailbox, TheJat-WSL 7).
 //!
 //! Written by tools/idl from idl/imaged.idl: change that, not this.
 
 use crate::wire::*;
 
 pub const NAME: &str = "imaged";
-pub const VERSION: u16 = 4;
+pub const VERSION: u16 = 5;
 
 pub const OP_VERSION: u8 = 0;
 pub const OP_PREPARE: u8 = 1;

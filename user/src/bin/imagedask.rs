@@ -3,7 +3,7 @@
 //! for a dynamic program, so imaged's "not dynamic" is seen only here.
 //!
 //!   usage: imagedask FILE...
-//!          imagedask --paged PATH SECONDS     (`ask_paged`)
+//!          imagedask --paged PATH SECONDS [load]     (`ask_paged`)
 //!
 //! Each file is read, sealed into a memory object as posix_spawn seals
 //! it, and handed to imaged with Prepare: "imagedask: FILE: not dynamic",
@@ -84,7 +84,13 @@ fn ask(imaged: Handle, message: &[u8], mut handles: Vec<Handle>) -> Option<(Vec<
 /// speaks version V, in N ms". For loader-safe-test.sh: the disk under
 /// PATH can be made to stop answering meanwhile, and a spawner that
 /// touched the file itself would wait on it first.
-fn ask_paged(files: &taaj::files::Files, imaged: Handle, path: &str, seconds: u64) -> i64 {
+///
+/// With `load` (loader-safe-1's review): handed over instead as the one
+/// image of a Load of libnone.so - a clean object imaged reads, with a
+/// deadline, rather than maps. Asked with version 5: WORKING answers are
+/// waited past, and counted ("imagedask: PATH: N WORKING before the
+/// answer").
+fn ask_paged(files: &taaj::files::Files, imaged: Handle, path: &str, seconds: u64, load: bool) -> i64 {
     static IMAGES: taaj::sync::Mutex<taaj::images::Images> = taaj::sync::Mutex::new(taaj::images::Images::new());
     let (file, size) = match taaj::images::image_with(&IMAGES, files, path, true) {
         Ok(got) => got,
@@ -96,18 +102,43 @@ fn ask_paged(files: &taaj::files::Files, imaged: Handle, path: &str, seconds: u6
     println!("imagedask: {path}: held ({size} bytes); asking in {seconds} s");
     taaj::sleep(seconds.saturating_mul(abi::TICKS_PER_SECOND));
     let mut request = [0u8; 7 + 4095];
-    let Some(length) = (Prepare { version: VERSION, flags: 0, length: path.len() as u16, path }).encode(&mut request) else { return 3 };
     let Ok((ours, theirs)) = taaj::channel_create() else { return 3 };
     let started = taaj::monotonic_ns();
-    if taaj::send(imaged, &request[..length], &[file, theirs]).is_err() {
+    let sent = if load {
+        let Ok((images_ours, images_theirs)) = taaj::channel_create() else { return 3 };
+        let mut message = [0u8; 8];
+        let Some(image_length) = (Image { index: 0, global: 1 }).encode(&mut message) else { return 3 };
+        let Some(length) = (Load { version: VERSION, flags: 0, count: 1, length: 10, name: "libnone.so" }).encode(&mut request) else { return 3 };
+        // Version 5's Load is 3's: a Reserve after the images.
+        let mut reserve = [0u8; 32];
+        let Some(reserve_length) = (protocols::imaged::Reserve { low: 0, high: 0 }).encode(&mut reserve) else { return 3 };
+        let images_sent = taaj::send(images_ours, &message[..image_length], &[file]).is_ok() && taaj::send(images_ours, &reserve[..reserve_length], &[]).is_ok();
+        let _ = taaj::close(images_ours);
+        images_sent && taaj::send(imaged, &request[..length], &[theirs, images_theirs]).is_ok()
+    } else {
+        let Some(length) = (Prepare { version: VERSION, flags: 0, length: path.len() as u16, path }).encode(&mut request) else { return 3 };
+        taaj::send(imaged, &request[..length], &[file, theirs]).is_ok()
+    };
+    if !sent {
         println!("imagedask: {path}: imaged could not be asked");
         return 1;
     }
     println!("imagedask: {path}: asked");
     let mut answer = alloc::vec![0u8; 512];
     let mut given = [0 as Handle; 1];
-    let answered = taaj::receive_until(ours, &mut answer, &mut given, taaj::ticks() + 20 * abi::TICKS_PER_SECOND);
+    // Each WORKING gives imaged 20 s more (libc gives 10).
+    let mut working = 0u32;
+    let answered = loop {
+        let answered = taaj::receive_until(ours, &mut answer, &mut given, taaj::ticks() + 20 * abi::TICKS_PER_SECOND);
+        match answered {
+            Ok((n, 0)) if matches!(Prepared::decode(&answer[..n]), Some(Prepared { status: 4, .. })) => working += 1,
+            other => break other,
+        }
+    };
     let ms = (taaj::monotonic_ns() - started) / 1_000_000;
+    if working > 0 {
+        println!("imagedask: {path}: {working} WORKING before the answer");
+    }
     let Ok((n, count)) = answered else {
         println!("imagedask: {path}: no answer within 20 s");
         return 1;
@@ -147,10 +178,10 @@ fn main() -> i64 {
         return 2;
     };
     let arguments = taaj::arguments();
-    if let [flag, path, seconds] = &arguments[..] {
-        if flag == "--paged" {
-            return ask_paged(&files, imaged, path, seconds.parse().unwrap_or(0));
-        }
+    match &arguments[..] {
+        [flag, path, seconds] if flag == "--paged" => return ask_paged(&files, imaged, path, seconds.parse().unwrap_or(0), false),
+        [flag, path, seconds, load] if flag == "--paged" && load == "load" => return ask_paged(&files, imaged, path, seconds.parse().unwrap_or(0), true),
+        _ => {}
     }
     let mut failed = false;
     for name in arguments {

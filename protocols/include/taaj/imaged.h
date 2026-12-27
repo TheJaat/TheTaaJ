@@ -1,11 +1,11 @@
-/* The `imaged` protocol, version 4. Prepared images (K216, docs/shared-libraries.md): imaged links a dynamic program ahead of time with its libraries, all from the package store's sealed objects, into a sealed image init can start as it starts any program. Asked for on "imaged", only by libc's posix_spawn and only for a program with PT_DYNAMIC: a static program never asks. The request as TheJat-WSL decided it (mailbox, TheJat-WSL 7).
+/* The `imaged` protocol, version 5. Prepared images (K216, docs/shared-libraries.md): imaged links a dynamic program ahead of time with its libraries, all from the package store's sealed objects, into a sealed image init can start as it starts any program. Asked for on "imaged", only by libc's posix_spawn and only for a program with PT_DYNAMIC: a static program never asks. The request as TheJat-WSL decided it (mailbox, TheJat-WSL 7).
  * Written by tools/idl from idl/imaged.idl: change that, not this. */
 #ifndef TAAJ_PROTOCOL_IMAGED_H
 #define TAAJ_PROTOCOL_IMAGED_H
 
 #include <taaj/wire.h>
 
-#define IMAGED_VERSION 4
+#define IMAGED_VERSION 5
 #define IMAGED_OP_VERSION 0
 #define IMAGED_OP_PREPARE 1
 #define IMAGED_OP_LOAD 2

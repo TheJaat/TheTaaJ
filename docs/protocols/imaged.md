@@ -1,6 +1,6 @@
 # The `imaged` protocol
 
-*Version 4. Written by `tools/idl` from `idl/imaged.idl`.*
+*Version 5. Written by `tools/idl` from `idl/imaged.idl`.*
 
 Prepared images (K216, docs/shared-libraries.md): imaged links a dynamic program ahead of time with its libraries, all from the package store's sealed objects, into a sealed image init can start as it starts any program. Asked for on "imaged", only by libc's posix_spawn and only for a program with PT_DYNAMIC: a static program never asks. The request as TheJat-WSL decided it (mailbox, TheJat-WSL 7).
 

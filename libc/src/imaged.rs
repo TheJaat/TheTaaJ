@@ -11,16 +11,18 @@
 //! tested on the host (`make libc-test` compiles this file alone); the
 //! asking itself is spawn.rs's, through `Ask`.
 
-/// The protocol's version libc speaks (idl/imaged.idl).
-pub const VERSION: u16 = 1;
+/// The protocol's version libc speaks (idl/imaged.idl): Prepare's, and
+/// Load's and LoadFile's below. 5 (loader-safe-1) is 1's Prepare, 3's
+/// Load and 4's LoadFile, each taking WORKING answers.
+pub const VERSION: u16 = WORKING_VERSION;
 /// Prepare's operation number (idl/imaged.idl).
 pub const OP_PREPARE: u8 = 1;
 /// Version 2's (shlib-8): Load, a library for this running process, and
 /// Image, one of its images, sent before it on a channel of its own.
 /// Version 3 (shlib-9): Reserve after the images, the free part of this
 /// process's thread-local reserve - a library with thread-locals goes in
-/// it. Load says 3.
-pub const LOAD_VERSION: u16 = 3;
+/// it. Load says 5: 3's, taking WORKING answers (loader-safe-1).
+pub const LOAD_VERSION: u16 = WORKING_VERSION;
 pub const OP_LOAD: u8 = 2;
 pub const OP_IMAGE: u8 = 3;
 pub const OP_RESERVE: u8 = 4;
@@ -187,8 +189,9 @@ pub fn library_name(asked: &[u8]) -> Option<&[u8]> {
 /// The right's name in a program's names (`uses build-code`), and the
 /// channel imaged serves LoadFile on.
 pub const CODE_NAME: &str = "build-code";
-/// LoadFile (idl/imaged.idl, version 4).
-pub const LOAD_FILE_VERSION: u16 = 4;
+/// LoadFile (idl/imaged.idl, version 4; sent as 5, taking WORKING
+/// answers, loader-safe-1).
+pub const LOAD_FILE_VERSION: u16 = WORKING_VERSION;
 pub const OP_LOAD_FILE: u8 = 5;
 /// The biggest unsigned library imaged takes: it copies the file before
 /// reading it (the asker could change an object it handed over). A
@@ -653,6 +656,38 @@ pub fn load_file(name: &[u8], global: bool, count: u8, out: &mut [u8]) -> Option
     Some(length)
 }
 
+/// WORKING (version 5, loader-safe-1): not an answer - imaged is still
+/// at this request and has got on with it since it last said so (a
+/// program's file copied from a slow disk, a big link). The asker waits
+/// its patience again from this; the answer still comes on the same
+/// channel. Sent only for a request of WORKING_VERSION or later, at most
+/// every `WORKING_EVERY_NS`, never while it waits on a disk that stopped
+/// answering (that copy is refused within 3 s). An asker queued behind
+/// another's slow request hears nothing until imaged takes its own: one
+/// asker at a time, as always.
+pub const WORKING: u32 = 4;
+/// The first version whose requests take WORKING answers.
+pub const WORKING_VERSION: u16 = 5;
+/// How often imaged says WORKING while it gets on with a request: well
+/// inside the asker's patience (PATIENCE_TICKS, 10 s).
+pub const WORKING_EVERY_NS: u64 = 2_000_000_000;
+/// The most WORKING answers an asker waits past for one request: a
+/// bound for an imaged gone wrong, not for any real start - 10 minutes
+/// of them, one every 2 s.
+pub const WORKING_MOST: u32 = 300;
+
+/// Whether a message on the answer's channel (`message`, with `handles`
+/// handles) is a WORKING to wait past - true while `taken`, counted
+/// here, is under WORKING_MOST. A WORKING with a handle is not one: that
+/// is an answer gone wrong, and is the asker's to close.
+pub fn working(message: &[u8], handles: usize, taken: &mut u32) -> bool {
+    if handles != 0 || *taken >= WORKING_MOST || !matches!(prepared(message), Some((WORKING, _))) {
+        return false;
+    }
+    *taken += 1;
+    true
+}
+
 /// An answer read: its status and reason. None if it is not one.
 pub fn prepared(message: &[u8]) -> Option<(u32, &str)> {
     let status = u32::from_le_bytes(message.get(..4)?.try_into().ok()?);
@@ -855,6 +890,30 @@ mod tests {
 
     use super::*;
 
+    /// loader-safe-1: WORKING is waited past, at most WORKING_MOST times
+    /// for one request; nothing else is - an answer, one with a handle,
+    /// or a message that is no answer.
+    #[test]
+    fn working_is_waited_past_a_bounded_number_of_times() {
+        let working_message = WORKING.to_le_bytes();
+        let mut taken = 0;
+        assert!(working(&working_message, 0, &mut taken));
+        assert_eq!(taken, 1);
+        assert!(!working(&working_message, 1, &mut taken), "with a handle: not a WORKING");
+        assert!(!working(&IMAGE.to_le_bytes(), 1, &mut taken), "the answer");
+        assert!(!working(&REFUSED.to_le_bytes(), 0, &mut taken));
+        assert!(!working(&NOT_NOW.to_le_bytes(), 0, &mut taken));
+        assert!(!working(&[4, 0], 0, &mut taken), "not an answer");
+        assert_eq!(taken, 1, "only a WORKING is counted");
+        let mut taken = WORKING_MOST - 1;
+        assert!(working(&working_message, 0, &mut taken));
+        assert!(!working(&working_message, 0, &mut taken), "past WORKING_MOST: the asker stops waiting");
+        // Every request libc sends takes WORKING answers; imaged says it
+        // often enough that an asker never runs out of patience between.
+        assert!(VERSION >= WORKING_VERSION && LOAD_VERSION >= WORKING_VERSION && LOAD_FILE_VERSION >= WORKING_VERSION);
+        assert!(WORKING_EVERY_NS * 2 <= PATIENCE_TICKS * 10_000_000);
+    }
+
     /// An ELF header and program headers of the given types and sizes.
     fn elf(headers: &[(u32, u64)]) -> Vec<u8> {
         let mut file = vec![0u8; 64 + 56 * headers.len()];
@@ -1032,7 +1091,7 @@ mod tests {
         let mut imaged = Pretend { answer: Some((IMAGE, "", Some(7))), ..Default::default() };
         let mut reason = [0; REASON_MAX];
         assert_eq!(decide(&mut imaged, &file, "/bin/hello", &mut reason), Start::Image(7));
-        let mut wanted = vec![OP_PREPARE, 1, 0, 0, 0, 10, 0];
+        let mut wanted = vec![OP_PREPARE, 5, 0, 0, 0, 10, 0]; // version 5: takes WORKING
         wanted.extend_from_slice(b"/bin/hello");
         assert_eq!(imaged.asked, vec![wanted]);
         // PT_INTERP alone is enough.
@@ -1121,7 +1180,7 @@ mod tests {
         // "Load 2 version:u16 flags:u16 count:u8 length:u16 name:text").
         let mut out = [0u8; 64];
         let n = load(b"libm.so", true, 3, &mut out).unwrap();
-        assert_eq!(&out[..n], b"\x02\x03\x00\x01\x00\x03\x07\x00libm.so");
+        assert_eq!(&out[..n], b"\x02\x05\x00\x01\x00\x03\x07\x00libm.so", "version 5: 3's, taking WORKING");
         assert_eq!(load(b"libm.so", false, 1, &mut out).map(|_| out[3]), Some(0));
         assert_eq!(load(&[b'a'; NAME_MAX + 1], false, 1, &mut out), None);
         assert_eq!(load(b"libm.so", false, 1, &mut [0u8; 8]), None);
@@ -1492,7 +1551,7 @@ mod tests {
     fn load_file_is_written_as_the_protocol_says() {
         let mut out = [0u8; 64];
         let n = load_file(b"libd.so", true, 3, &mut out).unwrap();
-        assert_eq!(&out[..n], &[5, 4, 0, 1, 0, 3, 7, 0, b'l', b'i', b'b', b'd', b'.', b's', b'o']);
+        assert_eq!(&out[..n], &[5, 5, 0, 1, 0, 3, 7, 0, b'l', b'i', b'b', b'd', b'.', b's', b'o']);
         assert_eq!(load_file(&[b'a'; NAME_MAX + 1], false, 1, &mut out), None);
         assert_eq!(load_file(b"libd.so", false, 1, &mut out[..10]), None);
     }

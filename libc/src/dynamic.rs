@@ -683,9 +683,19 @@ unsafe fn load_late(name: &[u8], global: bool, unsigned: Option<(taaj::Handle, t
     library_held.set(None);
     let mut message = [0u8; 4 + REASON_MAX];
     let mut handles = [0 as taaj::Handle; 1];
-    let got = match taaj::object_wait_until(&[ours], taaj::ticks() + LOAD_PATIENCE_TICKS) {
-        Ok(Some(_)) => taaj::receive(ours, &mut message, &mut handles).ok(),
-        _ => None,
+    // Its patience from the last word: WORKING (loader-safe-1) says
+    // imaged has got on with this load - an image or a library read from
+    // a slow disk - and the answer is still to come.
+    let mut working = 0;
+    let got = loop {
+        let got = match taaj::object_wait_until(&[ours], taaj::ticks() + LOAD_PATIENCE_TICKS) {
+            Ok(Some(_)) => taaj::receive(ours, &mut message, &mut handles).ok(),
+            _ => None,
+        };
+        match got {
+            Some((n, count)) if crate::imaged::working(&message[..n], count, &mut working) => continue,
+            got => break got,
+        }
     };
     close(&[ours]);
     let (n, given) = got.ok_or("imaged did not answer")?;
