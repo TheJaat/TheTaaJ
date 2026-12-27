@@ -1,0 +1,6 @@
+# calendar: the calendar - one of the system's optional menu entries (ui-polish-1):
+# shown when /system/bin lists calendar (gui::apps, OPTIONAL).
+name Calendar
+program calendar
+icon calendar
+category accessories

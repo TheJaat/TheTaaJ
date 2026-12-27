@@ -1,0 +1,6 @@
+# paint: drawing - one of the system's optional menu entries (ui-polish-1):
+# shown when /system/bin lists paint (gui::apps, OPTIONAL).
+name Paint
+program paint
+icon paint
+category graphics

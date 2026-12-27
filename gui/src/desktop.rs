@@ -108,24 +108,35 @@ pub const KEEP_VISIBLE: u32 = 48;
 pub const CASCADE: (i32, i32) = (200, 150);
 pub const CASCADE_STEP: i32 = 32;
 
-/// The task bar's buttons (K40): at most this wide, this far apart.
+/// The task bar's buttons (K40): at most this wide, this far apart -
+/// as tall as the panel (ui-polish-1).
 pub const TASK_WIDTH: u32 = 180;
-pub const TASK_GAP: u32 = 8;
-/// The narrowest a task bar button gets (many-windows-1): its number and
-/// a few letters of its title (12 pixels a letter, 6 each side). With
+pub const TASK_GAP: u32 = 4;
+/// The start button (ui-polish-1; K119's menu button): at the panel's
+/// left end, TheTaaJ's mark and name.
+pub const START_WIDTH: u32 = 136;
+/// The narrowest a task bar button gets (many-windows-1): its icon and a
+/// few letters of its title (ui-polish-1; 60 before the icons). With
 /// more windows than buttons this wide fit, the bar's last place shows
 /// "+N" - the windows that did not fit - instead.
-pub const TASK_MIN: u32 = 60;
+pub const TASK_MIN: u32 = 88;
 /// The panel's menu of programs to start (K119): its entries, under the
-/// system's name, each this big.
-pub const MENU_WIDTH: u32 = 200;
-pub const MENU_ENTRY_HEIGHT: u32 = 28;
-/// The most entries the menu has.
-pub const MENU_MAX: usize = 9;
-/// The list behind the task bar's "+N" (many-windows-2): each row as
-/// wide and as high as the menu's.
-pub const TASK_LIST_WIDTH: u32 = MENU_WIDTH;
-pub const TASK_LIST_ROW: u32 = MENU_ENTRY_HEIGHT;
+/// start button, each this big (ui-polish-1: an icon and a name).
+pub const MENU_WIDTH: u32 = 300;
+pub const MENU_ENTRY_HEIGHT: u32 = 36;
+/// The menu's search line, above its entries (ui-polish-1), and the room
+/// left under the last.
+pub const MENU_SEARCH: u32 = 44;
+pub const MENU_FOOT: u32 = 6;
+/// Where the menu's left edge is: under the start button.
+pub const MENU_X: i32 = 4;
+/// The most entries the menu shows (fewer on a screen too low for them;
+/// its search reaches the rest). Digits choose the first nine.
+pub const MENU_MAX: usize = 16;
+/// The list behind the task bar's "+N" (many-windows-2): each row this
+/// wide and high (the menu's size before ui-polish-1).
+pub const TASK_LIST_WIDTH: u32 = 200;
+pub const TASK_LIST_ROW: u32 = 28;
 /// The panel's clock (K119): at the band's right end, this wide.
 pub const CLOCK_WIDTH: u32 = 104;
 /// The panel's power indicator (K159), left of the clock, this wide:
@@ -965,7 +976,7 @@ impl Desktop {
     /// end - as far as the task bar.
     pub fn menu_button(&self) -> Rect {
         let bar = self.task_bar();
-        Rect::new(TASK_GAP as i32, bar.y, (bar.x as u32).saturating_sub(2 * TASK_GAP), bar.height)
+        Rect::new(0, bar.y, START_WIDTH.min(self.screen.width), bar.height)
     }
 
     /// How many entries the menu has: the server's list (K119), at most
@@ -978,19 +989,43 @@ impl Desktop {
         self.menu_open
     }
 
-    /// The menu's entries, when it is open: under its button, over every
-    /// window, one under the other.
-    pub fn menu(&self) -> impl Iterator<Item = (usize, Rect)> + '_ {
-        let button = self.menu_button();
-        let top = self.panel_foot() as i32;
-        let count = if self.menu_open { self.menu_entries } else { 0 };
-        (0..count).map(move |n| (n, Rect::new(button.x, top + (n as u32 * MENU_ENTRY_HEIGHT) as i32, MENU_WIDTH, MENU_ENTRY_HEIGHT)))
+    /// How many of the menu's entries it shows: all it has, MENU_MAX at
+    /// most, and only as many as fit under the panel.
+    pub fn menu_rows(&self) -> usize {
+        let room = self.screen.height.saturating_sub(self.panel_foot() + MENU_SEARCH + MENU_FOOT) / MENU_ENTRY_HEIGHT;
+        self.menu_entries.min(room as usize)
     }
 
-    /// Everything the open menu covers: its entries.
+    /// The menu's width: MENU_WIDTH, or the screen's on a narrow one.
+    fn menu_width(&self) -> u32 {
+        MENU_WIDTH.min(self.screen.width.saturating_sub(2 * MENU_X as u32))
+    }
+
+    /// The menu's entries, when it is open: under its button and its
+    /// search line, over every window, one under the other.
+    pub fn menu(&self) -> impl Iterator<Item = (usize, Rect)> + '_ {
+        let top = (self.panel_foot() + MENU_SEARCH) as i32;
+        let count = if self.menu_open { self.menu_rows() } else { 0 };
+        let width = self.menu_width();
+        (0..count).map(move |n| (n, Rect::new(MENU_X, top + (n as u32 * MENU_ENTRY_HEIGHT) as i32, width, MENU_ENTRY_HEIGHT)))
+    }
+
+    /// The desk (ui-polish-1): the screen under the panel, where the
+    /// desktop's icons are.
+    pub fn desk_area(&self) -> Rect {
+        let foot = self.panel_foot();
+        Rect::new(0, foot as i32, self.screen.width, self.screen.height.saturating_sub(foot))
+    }
+
+    /// The menu's search line (ui-polish-1): above its entries.
+    pub fn menu_search(&self) -> Rect {
+        Rect::new(MENU_X, self.panel_foot() as i32, self.menu_width(), MENU_SEARCH)
+    }
+
+    /// Everything the open menu covers: its search line, its entries and
+    /// the room under them.
     pub fn menu_area(&self) -> Rect {
-        let button = self.menu_button();
-        Rect::new(button.x, self.panel_foot() as i32, MENU_WIDTH, self.menu_entries as u32 * MENU_ENTRY_HEIGHT)
+        Rect::new(MENU_X, self.panel_foot() as i32, self.menu_width(), MENU_SEARCH + self.menu_rows() as u32 * MENU_ENTRY_HEIGHT + MENU_FOOT)
     }
 
     /// Opens or closes the menu (K119): what the window manager decided,
@@ -1050,14 +1085,14 @@ impl Desktop {
         ids.get(after % ids.len().max(1)).copied()
     }
 
-    /// The task bar (K40): in the band at the top of the screen, right of
-    /// the system's name.
+    /// The task bar (K40): the panel's height (ui-polish-1), right of the
+    /// start button.
     pub fn task_bar(&self) -> Rect {
         let band = crate::terminal::band_end(self.screen.height);
-        let x = self.screen.width * 3 / 10;
+        let x = START_WIDTH + TASK_GAP;
         let power = if self.power_shown { POWER_WIDTH + TASK_GAP } else { 0 };
         let latches = if self.latches_shown { LATCH_WIDTH + TASK_GAP } else { 0 };
-        Rect::new(x as i32, (band / 4) as i32, self.screen.width.saturating_sub(x + 2 * TASK_GAP + CLOCK_WIDTH + power + latches), band / 2)
+        Rect::new(x as i32, 0, self.screen.width.saturating_sub(x + TASK_GAP + CLOCK_WIDTH + power + latches), band)
     }
 
     /// The clock (K119): at the band's right end, right of the task bar
@@ -1547,9 +1582,14 @@ impl Desktop {
             };
         }
         // The menu (K119): open, any press closes it - on an entry,
-        // having chosen it. Its button opens it.
+        // having chosen it - but one on the rest of the menu (its search
+        // line, its foot: ui-polish-1), which does nothing. Its button
+        // opens it.
         if self.menu_open {
             let chosen = self.menu().find(|(_, entry)| entry.contains(x, y)).map(|(n, _)| n);
+            if chosen.is_none() && self.menu_area().contains(x, y) {
+                return response;
+            }
             response = self.set_menu(false);
             response.launch = chosen.filter(|_| pressed & LEFT != 0);
             return response;
@@ -2087,7 +2127,7 @@ mod tests {
         assert_eq!(power.x, bar.x + (bar.width + TASK_GAP) as i32);
         assert_eq!(d.clock().x, power.x + (POWER_WIDTH + TASK_GAP) as i32);
         assert!(d.set_power_shown(false));
-        assert_eq!((d.task_bar(), d.clock(), d.power()), (Rect::new(307, 16, 597, 32), clock, None), "not as before once hidden");
+        assert_eq!((d.task_bar(), d.clock(), d.power()), (Rect::new(140, 0, 776, 40), clock, None), "not as before once hidden");
     }
 
     #[test]
@@ -2106,7 +2146,7 @@ mod tests {
         assert_eq!(latches, Rect::new(bar.x + (bar.width - LATCH_WIDTH) as i32, bar.y, LATCH_WIDTH, bar.height));
         assert!(d.set_power_shown(true));
         let (bar, latches, power) = (d.task_bar(), d.latches().unwrap(), d.power().unwrap());
-        assert_eq!(bar.width, 597 - LATCH_WIDTH - POWER_WIDTH - 2 * TASK_GAP);
+        assert_eq!(bar.width, 776 - LATCH_WIDTH - POWER_WIDTH - 2 * TASK_GAP);
         assert_eq!(latches.x, bar.x + (bar.width + TASK_GAP) as i32);
         assert_eq!(power.x, latches.x + (LATCH_WIDTH + TASK_GAP) as i32);
         assert_eq!(d.clock().x, power.x + (POWER_WIDTH + TASK_GAP) as i32);
@@ -2115,21 +2155,22 @@ mod tests {
         assert_eq!(d.latches(), None);
         assert_eq!(d.power().unwrap().x, d.task_bar().x + (d.task_bar().width + TASK_GAP) as i32, "the power indicator back by the task bar");
         assert!(d.set_power_shown(false));
-        assert_eq!((d.task_bar(), d.clock()), (Rect::new(307, 16, 597, 32), clock));
+        assert_eq!((d.task_bar(), d.clock()), (Rect::new(140, 0, 776, 40), clock));
     }
 
     #[test]
     fn the_task_bar_has_a_button_for_every_window_in_their_order() {
         let (d, terminal, counter) = terminal_and_counter();
-        // The band ends at 64: the bar from 16, 32 high, from x 307 - to
-        // the clock's left (K119), which ends 8 from the screen's edge.
-        assert_eq!(d.task_bar(), Rect::new(307, 16, 597, 32));
-        assert_eq!(d.clock(), Rect::new(912, 16, CLOCK_WIDTH, 32));
+        // The panel (ui-polish-1): 40 rows, the start button at its left
+        // end, the bar its height right of it - to the clock's left
+        // (K119), which ends at the screen's edge.
+        assert_eq!(d.task_bar(), Rect::new(140, 0, 776, 40));
+        assert_eq!(d.clock(), Rect::new(920, 0, CLOCK_WIDTH, 40));
         assert_eq!(d.power(), None, "a power indicator without a battery");
-        assert_eq!(d.menu_button(), Rect::new(8, 16, 291, 32));
-        assert_eq!(d.panel_foot(), 48);
+        assert_eq!(d.menu_button(), Rect::new(0, 0, START_WIDTH, 40));
+        assert_eq!(d.panel_foot(), 40);
         let tasks: Vec<(Id, Rect)> = d.tasks().collect();
-        assert_eq!(tasks, vec![(terminal, Rect::new(307, 16, 180, 32)), (counter, Rect::new(495, 16, 180, 32))]);
+        assert_eq!(tasks, vec![(terminal, Rect::new(140, 0, 180, 40)), (counter, Rect::new(324, 0, 180, 40))]);
     }
 
     #[test]
@@ -2190,6 +2231,21 @@ mod tests {
         // Turned off: nothing.
         d.set_motion(hover, false);
         assert_eq!(d.pointer(content.x + 6, content.y + 2, 0).hover, None);
+    }
+
+    #[test]
+    fn the_menu_shows_the_rows_its_screen_holds_under_its_search_line() {
+        // 1024x768: 768 - 40 (panel) - 44 (search) - 6 = 678, 18 rows of
+        // 36 - more than MENU_MAX, so all 16 asked.
+        let mut d = Desktop::new(1024, 768);
+        d.set_menu_entries(MENU_MAX);
+        assert_eq!(d.menu_rows(), MENU_MAX);
+        // 320x240: the panel a twelfth, 20; 240 - 20 - 44 - 6 = 170, four
+        // whole rows - not five, as it would be without the search line.
+        let mut small = Desktop::new(320, 240);
+        small.set_menu_entries(MENU_MAX);
+        assert_eq!(small.menu_rows(), 4);
+        assert!(small.menu_area().y as u32 + small.menu_area().height <= 240);
     }
 
     #[test]
@@ -2511,21 +2567,21 @@ mod tests {
 
     #[test]
     fn a_narrow_screen_overflows_sooner_and_stays_inside_its_bar() {
-        // 400 pixels: a 160-pixel bar - two places, the focused window's
+        // 500 pixels: a 252-pixel bar - two places, the focused window's
         // button and "+2".
-        let mut d = Desktop::new(400, 300);
+        let mut d = Desktop::new(500, 300);
         for _ in 0..3 {
             d.open(b"w", 50, 50, true, Some((10, 60))).unwrap();
         }
         let bar = d.task_bar();
-        assert_eq!(bar.width, 160);
+        assert_eq!(bar.width, 252);
         let tasks: Vec<(Id, Rect)> = d.tasks().collect();
         let (button, hidden) = d.task_overflow().unwrap();
         assert_eq!((tasks.len(), hidden), (1, 2));
         assert_eq!(tasks[0].0, d.focus().unwrap());
         assert!(button.x + button.width as i32 <= bar.x + bar.width as i32, "{button:?} in {bar:?}");
         assert!(tasks[0].1.x + tasks[0].1.width as i32 <= button.x);
-        // 320: a 104-pixel bar, room for one place only - "+3" alone,
+        // 320: a 72-pixel bar, room for one place only - "+3" alone,
         // inside it (the focused window, too, is behind it: Alt+Tab and
         // "+N" still reach every one).
         let mut d = Desktop::new(320, 240);
@@ -2556,8 +2612,8 @@ mod tests {
         // Not under the pointer any more: the terminal is.
         assert_eq!(d.at(300, 200).map(|(id, _)| id), Some(terminal));
         // Its task bar button: back, on top, with the focus.
-        let r = d.pointer(585, 32, LEFT);
-        d.pointer(585, 32, 0);
+        let r = d.pointer(414, 20, LEFT);
+        d.pointer(414, 20, 0);
         assert_eq!(r.restored, Some(counter));
         assert!(!d.window(counter).unwrap().minimised);
         assert_eq!(d.focus(), Some(counter));
@@ -2568,13 +2624,13 @@ mod tests {
     fn a_task_button_raises_focuses_or_puts_away() {
         let (mut d, terminal, counter) = terminal_and_counter();
         // The terminal's button: raised and focused.
-        let r = d.pointer(400, 32, LEFT);
-        d.pointer(400, 32, 0);
+        let r = d.pointer(230, 20, LEFT);
+        d.pointer(230, 20, 0);
         assert_eq!(r.focus, Some((Some(counter), terminal)));
         assert_eq!(d.stack().last().unwrap().id, terminal);
         // Again, now that it is on top with the focus: put away.
-        let r = d.pointer(400, 32, LEFT);
-        d.pointer(400, 32, 0);
+        let r = d.pointer(230, 20, LEFT);
+        d.pointer(230, 20, 0);
         assert_eq!(r.minimised, Some(terminal));
         assert_eq!(d.focus(), Some(counter));
     }
@@ -2626,8 +2682,8 @@ mod tests {
         d.pointer(495, 317, LEFT);
         assert_eq!(d.pointer(0, 0, 0).resize, Some((counter, MIN_WIDTH, MIN_HEIGHT)));
         d.pointer(495, 317, LEFT);
-        // (Below the panel, K125: 48 rows of the 768 are its.)
-        assert_eq!(d.pointer(5000, 5000, 0).resize, Some((counter, 1024 - 2, 768 - 48 - TITLE_HEIGHT - 2)));
+        // (Below the panel, K125: 40 rows of the 768 are its.)
+        assert_eq!(d.pointer(5000, 5000, 0).resize, Some((counter, 1024 - 2, 768 - 40 - TITLE_HEIGHT - 2)));
         // Let go where it went down: nothing asked.
         d.pointer(495, 317, LEFT);
         assert_eq!(d.pointer(495, 317, 0).resize, None);
@@ -2732,10 +2788,10 @@ mod tests {
         assert_eq!((d.window(a).unwrap().frame().x, d.window(a).unwrap().frame().y), CASCADE);
         assert_eq!(d.window(b).unwrap().frame().x, CASCADE.0 + CASCADE_STEP);
         // A big one is pushed back so it fits - below the panel (K125):
-        // 720 of the 768 rows are below the task bar's foot.
+        // 728 of the 768 rows are below the task bar's foot.
         let (big, _) = d.open(b"big", 1000, 690, true, None).unwrap();
         assert_eq!(d.window(big).unwrap().frame(), Rect::new(1024 - 1002, 768 - 714, 1002, 714));
-        assert_eq!(d.open(b"taller", 1000, 700, true, None).err(), Some(Refusal::TooBig));
+        assert_eq!(d.open(b"taller", 1000, 705, true, None).err(), Some(Refusal::TooBig));
         // Bigger than the screen, or nothing at all: refused.
         assert_eq!(d.open(b"huge", 1023, 100, true, None).err(), Some(Refusal::TooBig));
         assert_eq!(d.open(b"none", 0, 100, true, None).err(), Some(Refusal::TooBig));
@@ -2837,8 +2893,8 @@ mod tests {
         d.pointer(105, 105, LEFT);
         d.pointer(-5000, -5000, LEFT);
         let frame = d.window(id).unwrap().frame();
-        // Not over the panel (K125): its foot, the task bar's, at 48.
-        assert_eq!((frame.x, frame.y), (KEEP_VISIBLE as i32 - 202, 48));
+        // Not over the panel (K125): its foot, the task bar's, at 40.
+        assert_eq!((frame.x, frame.y), (KEEP_VISIBLE as i32 - 202, 40));
         d.pointer(5000, 5000, LEFT);
         let frame = d.window(id).unwrap().frame();
         assert_eq!((frame.x, frame.y), (1024 - KEEP_VISIBLE as i32, 768 - 23));

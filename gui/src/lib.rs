@@ -27,6 +27,10 @@
 //!   (taaj/ui.h, K275): widgets in a tree of checked handles.
 //!   lock (K125) - its passphrase the session's user's, checked by the
 //!   log-in (k125-lock-1).
+//! - `look`: the desktop's looks (ui-polish-1) - the generated
+//!   wallpaper, the icons, the panel's start and task buttons, the
+//!   menu's rows, the window frames, the desktop's icons and the face of
+//!   the system's own text.
 //! - `limits`: how many windows a program may open, and whether it may
 //!   cover the screen (K125, k125-lock-1).
 //! - `text`: text being edited - lines, a cursor, the view onto them,
@@ -55,6 +59,7 @@ pub mod gesture;
 pub mod glyphs;
 pub mod launcher;
 pub mod limits;
+pub mod look;
 pub mod popup;
 pub mod idle;
 pub mod ime_credit;

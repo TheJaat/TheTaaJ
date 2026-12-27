@@ -36,15 +36,17 @@
 //!      whether it may cover the screen), and CHECKER, the log-in's
 //!      channel that checks the session's password at the screen lock.
 //!
-//! What is on the screen, bottom to top: the desktop (the amber band
-//! with the system's name, and the navy-to-teal gradient), then the
+//! What is on the screen, bottom to top: the desktop (the panel - the
+//! start button, the task bar, the clock - and the wallpaper with the
+//! desktop's icons, `gui::look`), then the
 //! windows in their stacking order, each in a frame with a title bar,
 //! then the pointer's arrow. Every window is a program's, whose pixels
 //! are memory the program shares - the terminal's too, since K115: the
 //! text console is a program of its own (`term`), so a crash in it
 //! closes one window and leaves the screen. Its window is the one
 //! opened on the link: put where the terminal goes (`gui::terminal`),
-//! below the band, with no close box. The shell's text, and every
+//! beside the desktop's icons; its close box puts it away (it is the
+//! system's shell, not ended by a click). The shell's text, and every
 //! program's, goes straight to the terminal (K44): none comes here.
 //!
 //! The screen is *composed*: a damaged rectangle is drawn again, bottom
@@ -97,7 +99,8 @@ use gui::protocol::{Event, Notice, Open, PopupAsk, Request, SessionAnswer};
 use gui::limits::{Asked, Programs};
 use gui::trusted::{Check, Outcome as Trusted_, Screen as TrustedScreen, Trusted};
 use gui::wm::{Decision, Report as WmReport, Shortcut, MESSAGE_MAX as WM_MESSAGE_MAX};
-use gui::toolkit::{draw_frame, draw_grip, draw_menu_entry, draw_notice_box, draw_task, Theme, GLYPH_WIDTH, TEXT_SCALE};
+use gui::look;
+use gui::toolkit::{draw_grip, draw_notice_box, Theme, GLYPH_WIDTH, TEXT_SCALE};
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -898,17 +901,25 @@ fn cursor_record(x: u32, y: u32, shown: bool) -> Option<[u8; virtio::gpu::RECORD
     cursor.encode(&mut record).map(|_| record)
 }
 
-/// The desktop behind the windows: a function of y alone (and the name
-/// in the band), so any part of it can be drawn again on its own.
+/// The desktop behind the windows: the panel's band, and under it the
+/// generated wallpaper (ui-polish-1, `look::Wallpaper`) or the user's
+/// picture - any part of it can be drawn again on its own.
 struct Backdrop {
     height: u32,
     band_end: u32,
+    /// The panel's colour, its bottom line's, and its text's (the
+    /// system's name on the system's own screen, K125).
     band: u32,
-    /// The system's name in the band: where, how big, in what colour.
+    band_line: u32,
+    band_text: u32,
+    /// The system's name on the system's own screen: where, how big.
     title_x: i32,
     title_y: i32,
     title_scale: u32,
     navy: u32,
+    /// The desk's picture when no program gave one (ui-polish-1): made
+    /// in code for the desk's size and the theme, dark or light.
+    wallpaper: look::Wallpaper,
     format: Format,
     /// High contrast (K127): the desktop black, not a gradient.
     contrast: bool,
@@ -950,25 +961,29 @@ impl Drop for Wall {
 }
 
 impl Backdrop {
-    fn colour(&self, y: u32) -> u32 {
-        if y < self.band_end {
-            self.band
-        } else if self.contrast {
-            self.navy
-        } else if self.light {
-            let t = (y * 255 / self.height) as u8;
-            self.format.pixel(0xE8 - t / 8, 0xEC - t / 10, 0xF2 - t / 12)
+    /// The panel's band, a row of it: its last row the line along its
+    /// foot.
+    fn band_colour(&self, y: u32) -> u32 {
+        if y + 1 == self.band_end {
+            self.band_line
         } else {
-            let t = (y * 255 / self.height) as u8;
-            self.format.pixel(0x10, 0x18 + t / 6, 0x30 + t / 4)
+            self.band
         }
+    }
+
+    /// The generated wallpaper again, for the desk's size and the theme
+    /// now (ui-polish-1).
+    fn make_wallpaper(&mut self) {
+        let shade = if self.light { look::Shade::Light } else { look::Shade::Dark };
+        self.wallpaper = look::Wallpaper::new(self.width, self.height, shade);
     }
 
     /// Draws the part of the desktop inside `area` (screen coordinates)
     /// on `region`, whose (0, 0) is `area`'s corner.
     fn draw(&self, region: &mut Surface, area: Rect) {
-        // The wallpaper from the band's end down; the band, and all of it
-        // in high contrast, as ever.
+        // The wallpaper from the band's end down - the user's picture, or
+        // the generated one; the band, and the plain black desk in high
+        // contrast, as ever.
         let desk = (self.width, self.height.saturating_sub(self.band_end));
         let wall = self.wall.as_ref().filter(|_| !self.contrast).and_then(|wall| Some((wall, gui::wallpaper::cover((wall.width, wall.height), desk)?)));
         // Each column's picture column, worked out once, not each row.
@@ -976,6 +991,8 @@ impl Backdrop {
             Some((_, (sx, _, sw, _))) if area.y as u32 + area.height > self.band_end => (0..area.width).map(|column| gui::wallpaper::source(area.x as u32 + column, desk.0, (sx, sw)) as usize).collect(),
             _ => Vec::new(),
         };
+        // A row of the generated wallpaper, made then copied.
+        let mut line: Vec<u32> = Vec::new();
         for row in 0..area.height {
             let y = area.y as u32 + row;
             match wall {
@@ -989,11 +1006,16 @@ impl Backdrop {
                         region.put(column as i32, row as i32, pixel);
                     }
                 }
-                _ => region.fill(Rect::new(0, row as i32, area.width, 1), self.colour(y)),
+                _ if y < self.band_end => region.fill(Rect::new(0, row as i32, area.width, 1), self.band_colour(y)),
+                _ if self.contrast => region.fill(Rect::new(0, row as i32, area.width, 1), self.navy),
+                _ => {
+                    line.resize(area.width as usize, 0);
+                    self.wallpaper.row(area.x as u32, y, &mut line, &self.format);
+                    if let Some(image) = Image::new(&line, area.width, 1, area.width as usize) {
+                        region.copy(&image, image.bounds(), 0, row as i32);
+                    }
+                }
             }
-        }
-        if (area.y as u32) < self.band_end {
-            region.text(self.title_x - area.x, self.title_y - area.y, b"TheTaaJ", self.title_scale, self.navy);
         }
     }
 }
@@ -1182,8 +1204,9 @@ const _: () = assert!(WM_HELD >= 3 * WINDOWS_MAX + 2 + 8);
 /// answer about its cursor plane (k229-1): 16. Keyboard access's: 18.
 /// The session door (k279-door-1): 19. The log-in's checker
 /// (k125-lock-1): 20; the window limit's setting, two more: 22;
-/// subpixel text's (m8-small-1, `desktop.text`), two more: 24.
-const FIXED: usize = 6 + 2 * 7 + 1 + 1 + 1 + 1;
+/// subpixel text's (m8-small-1, `desktop.text`), two more: 24. The
+/// system's text's face (ui-polish-1, `desktop.chrome-font`): 26.
+const FIXED: usize = 6 + 2 * 8 + 1 + 1 + 1 + 1;
 /// Each user's session's waits (K279, chooser-session-2): its door, its
 /// hold (closed: the session ended) and its chooser's requests (closed:
 /// its chooser ended, review point 3).
@@ -1696,6 +1719,33 @@ struct Server {
     /// The entries last left out, each with why (`gui::apps::Menu`):
     /// said in the log when they change.
     menu_skipped: Vec<String>,
+    /// Whether /system's entries were read once (ui-polish-1): until
+    /// then asked for soon again, MENU_FIRST_TRIES times, so the desk's
+    /// icons for what is installed come a moment after the start.
+    menu_read: bool,
+    menu_tries: u32,
+    /// How many programs /system/bin listed last: said when it changes.
+    programs_seen: usize,
+    /// /system/bin could not be listed at the last read.
+    programs_unlisted: bool,
+    /// The system's own text (ui-polish-1, `look::Chrome`): the panel's,
+    /// the menu's, the title bars', the desk's icons' - in the face
+    /// `desktop.chrome-font` says; and the icons, drawn once a size.
+    chrome: look::Chrome,
+    icons: look::Icons,
+    /// The face setting in settingsd (`look::CHROME_SETTING`), watched.
+    chrome_setting: Option<taaj::settings::Watched>,
+    /// The desktop's icons (ui-polish-1): which menu entries they are
+    /// (`DESK_PROGRAMS` that the menu has), and which is chosen.
+    desk_items: Vec<usize>,
+    desk: look::DeskIcons,
+    /// What the pointer is over in the panel (the start button, a task
+    /// button, the clock), drawn lit; the menu's row under it.
+    panel_hover: Option<Rect>,
+    menu_hover: Option<usize>,
+    /// The date under the clock (ui-polish-1): shown while the pointer
+    /// is over the clock, or after a click on it until the next.
+    clock_date: bool,
     /// The screen reader (K127): on or off. What it says goes to the
     /// terminal, which has the voice (`Event::Speak`).
     reader: bool,
@@ -1842,6 +1892,45 @@ const MENU_PATIENCE: u64 = abi::TICKS_PER_SECOND / 5;
 /// After /system did not answer, or answered badly: not asked again for
 /// this long, so that a menu opened often never waits each time.
 const MENU_RETRY: u64 = 30 * abi::TICKS_PER_SECOND;
+/// Until /system's entries are first read (ui-polish-1): asked again
+/// this soon, this many times - the packages service starts a moment
+/// after the display, and the desk's icons wait on it.
+const MENU_FIRST_RETRY: u64 = 2 * abi::TICKS_PER_SECOND;
+/// The date's box under the clock (ui-polish-1).
+const DATE_WIDTH: u32 = 320;
+const DATE_HEIGHT: u32 = 36;
+const MENU_FIRST_TRIES: u32 = 15;
+/// The most program names taken from /system/bin's listing: what the
+/// optional entries are looked for among.
+const PROGRAMS_LISTED: usize = 1024;
+
+/// The programs the desktop has icons for (ui-polish-1), in their order
+/// down the screen: each whose entry the menu has (the system's, a
+/// package's, or an optional one /system/bin lists).
+const DESK_PROGRAMS: [&str; 8] = ["terminal", "fileman", "edit", "calc", "settings", "netsurf", "view", "paint"];
+
+/// The menu entries the desktop's icons are: DESK_PROGRAMS that the
+/// menu has, by their place in it.
+fn desk_items(menu: &[gui::apps::Entry]) -> Vec<usize> {
+    DESK_PROGRAMS.iter().filter_map(|program| menu.iter().position(|entry| entry.program == *program)).collect()
+}
+
+/// An entry's icon (ui-polish-1): the one it names if this display has
+/// it, else its program's.
+fn entry_icon(entry: &gui::apps::Entry) -> look::Icon {
+    entry.icon.as_deref().and_then(look::Icon::named).unwrap_or_else(|| look::Icon::of_program(&entry.program))
+}
+
+/// A window's icon in the task bar (ui-polish-1): by its title's first
+/// word - its program's name for the system's own ("terminal",
+/// "counter"), or an icon's ("Files").
+fn title_icon(title: &[u8]) -> look::Icon {
+    let word: String = title.iter().take_while(|b| b.is_ascii_alphanumeric() || **b == b'-').map(|b| char::from(b.to_ascii_lowercase())).collect();
+    match look::Icon::of_program(&word) {
+        look::Icon::App => look::Icon::named(&word).filter(|icon| *icon != look::Icon::Logo).unwrap_or(look::Icon::App),
+        icon => icon,
+    }
+}
 
 /// A notification shows this many ticks (K126), at most NOTICES at once.
 const NOTICE_TICKS: u64 = 500;
@@ -1885,6 +1974,9 @@ const KEY_CODES: usize = 0x300;
 /// The C and V keys' codes (Linux's): with Ctrl and Shift, copy and
 /// paste (K120).
 const KEY_C: u16 = 46;
+const KEY_D: u16 = 32;
+const KEY_HOME: u16 = 102;
+const KEY_END: u16 = 107;
 const KEY_V: u16 = 47;
 const KEY_X: u16 = 45;
 
@@ -2553,6 +2645,63 @@ impl Server {
                 return true;
             }
         }
+        // Super+D (ui-polish-1): the desktop's icons take the keys, the
+        // first chosen - arrows, Home, End and a letter move, Enter opens,
+        // Escape gives the keys back. While one is chosen no key reaches a
+        // window.
+        if pressed && self.modifiers & (CONTROL | ALT | gui::protocol::SUPER) == gui::protocol::SUPER && code == KEY_D {
+            // Only when the first is on the screen and bare: keys taken
+            // by an icon no one sees would look like typing gone dead.
+            let bare = self.desk_cell(0).is_some_and(|cell| self.desktop.at(cell.x + cell.width as i32 / 2, cell.y + cell.height as i32 / 2).is_none());
+            if bare && !self.desktop.menu_open() {
+                let before = self.desk.chosen();
+                self.desk.choose(0);
+                self.desk_chosen(before, 0);
+                self.say("Desktop icons: arrows choose, Enter opens, Escape leaves");
+            }
+            return true;
+        }
+        if self.desk.chosen().is_some() && !self.desktop.menu_open() && self.modifiers & (CONTROL | ALT | gui::protocol::SUPER) == 0 {
+            if !down {
+                // The up of a key that went down in a window goes there.
+                let index = usize::from(code);
+                return index < KEY_CODES && self.key_window[index] == 0;
+            }
+            let key = match code {
+                KEY_UP => Some(look::Key::Up),
+                KEY_DOWN => Some(look::Key::Down),
+                KEY_LEFT => Some(look::Key::Left),
+                KEY_RIGHT => Some(look::Key::Right),
+                KEY_HOME => Some(look::Key::Home),
+                KEY_END => Some(look::Key::End),
+                KEY_ENTER | KEY_KEYPAD_ENTER | KEY_SPACE => Some(look::Key::Open),
+                KEY_ESCAPE => Some(look::Key::Leave),
+                _ => match bytes {
+                    Some(&[byte]) if byte.is_ascii_alphanumeric() => Some(look::Key::Letter(byte)),
+                    _ => None,
+                },
+            };
+            let before = self.desk.chosen();
+            let rows = look::desk_rows(self.desktop.desk_area());
+            let labels: Vec<String> = self.desk_items.iter().map(|&n| self.menu.get(n).map(|e| e.name.clone()).unwrap_or_default()).collect();
+            // The icons that fit on the desk, not those cut off.
+            let shown = self.desk_shown();
+            match key.map(|key| self.desk.key(key, shown, rows, &labels)) {
+                Some(look::Keyed::Chosen(n)) => self.desk_chosen(before, n),
+                Some(look::Keyed::Open(n)) if pressed => self.desk_open(n),
+                Some(look::Keyed::Left) => {
+                    if let Some(cell) = before.and_then(|n| self.desk_cell(n)) {
+                        self.damage.add(cell);
+                    }
+                    println!("[display] desktop icons: the keys given back");
+                    self.say("Desktop icons left");
+                }
+                _ => {}
+            }
+            // A modifier alone (Shift before a letter) passes.
+            let modifier = matches!(code, 42 | 54 | 29 | 97 | 56 | 100 | 125 | 126);
+            return !modifier;
+        }
         let shortcut = match code {
             KEY_TAB if held(ALT) => Some(Shortcut::Cycle),
             KEY_F7 if held(ALT) => Some(Shortcut::KeyMove),
@@ -3130,6 +3279,51 @@ impl Server {
         }
     }
 
+    /// Asks settingsd for the face of the system's own text as kept
+    /// (ui-polish-1, `desktop.chrome-font`), and to be told when it
+    /// changes: the answers come in the loop.
+    fn ask_chrome(&mut self, names: Option<Handle>) {
+        let settings = names.and_then(|names| taaj::services::Services::new(names).lookup("settings.change").ok());
+        let Some(settings) = settings else {
+            println!("[display] the system's text: no settings to keep its face in");
+            return;
+        };
+        let name = look::CHROME_SETTING;
+        let watched = taaj::settings::Watched::start(settings, name, name);
+        if watched.reading() {
+            println!("[display] the system's text: asked settingsd ({name})");
+        }
+        self.chrome_setting = Some(watched);
+    }
+
+    /// Something from settingsd for the system's text's face: kept,
+    /// changed, none kept (the bitmap font stays), or refused as
+    /// untrusted text - left as it is, and said.
+    fn chrome_setting_event(&mut self, channel: Handle) {
+        let Some(watched) = self.chrome_setting.as_mut() else { return };
+        let read = match watched.event(channel) {
+            taaj::settings::Event::Value(Some(text)) => Some((look::read_face(&text), text)),
+            taaj::settings::Event::Value(None) => None,
+            taaj::settings::Event::Changed(text) => look::face_changed(&text).map(|read| (read, text)),
+            taaj::settings::Event::Gone | taaj::settings::Event::Nothing => None,
+        };
+        match read {
+            Some((Some(face), _)) => self.set_chrome_face(face),
+            Some((None, text)) => println!("[display] the system's text: {text:?} refused (bitmap or truetype): kept as it is"),
+            None => {}
+        }
+    }
+
+    /// The system's own text in `face` (ui-polish-1): all of it drawn
+    /// again.
+    fn set_chrome_face(&mut self, face: look::Face) {
+        if self.chrome.set_face(face) {
+            println!("[display] the system's text: {}", face.value());
+            let screen = self.desktop.screen();
+            self.damage.add(screen);
+        }
+    }
+
     /// Asks settingsd for the theme as kept (theme-2), and to be told
     /// when it changes: the answers come in the loop.
     fn ask_theme(&mut self, names: Option<Handle>) {
@@ -3387,6 +3581,14 @@ impl Server {
                 println!("[display] subpixel text: settingsd asked again ({} watched, read back)", gui::subpixel::SETTING);
             }
         }
+        if let Some(watched) = self.chrome_setting.as_mut() {
+            watched.retry(now);
+        }
+        // /system's entries, until read once (ui-polish-1): the desk's
+        // icons for what is installed.
+        if !self.menu_read && now >= self.menu_rest_until {
+            self.read_menu();
+        }
         let Some(watched) = self.reduce_setting.as_mut() else { return };
         if watched.retry(now) {
             println!("[display] reduce motion: settingsd asked again ({} watched, read back)", animation::REDUCE_MOTION_SETTING);
@@ -3498,6 +3700,8 @@ impl Server {
         self.keep_session();
         self.theme = Theme::chosen(self.format, self.contrast, on);
         self.backdrop.light = on;
+        self.backdrop.make_wallpaper();
+        self.band_colours();
         println!("[display] light theme {}", if on { "on" } else { "off" });
         let mut told = 0;
         for client in self.clients.iter().flatten() {
@@ -3514,8 +3718,9 @@ impl Server {
         self.keep_session();
         let format = self.format;
         self.theme = Theme::chosen(format, on, self.light);
-        (self.backdrop.band, self.backdrop.navy) = if on { (format.pixel(0xFF, 0xFF, 0), format.pixel(0, 0, 0)) } else { (format.pixel(0xE8, 0xA8, 0x38), format.pixel(0x10, 0x18, 0x30)) };
+        self.backdrop.navy = if on { format.pixel(0, 0, 0) } else { format.pixel(0x10, 0x18, 0x30) };
         self.backdrop.contrast = on;
+        self.band_colours();
         if on {
             self.stop_animations();
         }
@@ -3639,6 +3844,7 @@ impl Server {
         self.backdrop.height = desk_height;
         self.backdrop.width = desk_width;
         self.backdrop.band_end = gui::terminal::band_end(desk_height);
+        self.backdrop.make_wallpaper();
         mouse.x = mouse.x.clamp(0, desk_width as i32 - 1);
         mouse.y = mouse.y.clamp(0, desk_height as i32 - 1);
         self.pointer_at = (mouse.x, mouse.y);
@@ -4073,6 +4279,164 @@ impl Server {
         self.screen.touch(whole);
     }
 
+    /// The panel's colours from the theme (ui-polish-1): high contrast's
+    /// yellow, or the dark band.
+    fn band_colours(&mut self) {
+        self.backdrop.band = self.theme.band;
+        self.backdrop.band_line = self.theme.band_line;
+        self.backdrop.band_text = self.theme.band_text;
+    }
+
+    /// None of the desktop's icons chosen any more (a window took the
+    /// keys, the icons changed): the one that was drawn again.
+    fn desk_clear(&mut self) {
+        let was = self.desk.chosen();
+        if self.desk.clear() {
+            if let Some(cell) = was.and_then(|n| self.desk_cell(n)) {
+                self.damage.add(cell);
+            }
+        }
+    }
+
+    /// How many of the desktop's icons fit on the desk.
+    fn desk_shown(&self) -> usize {
+        look::desk_cells(self.desktop.desk_area(), self.desk_items.len()).len()
+    }
+
+    /// Where desktop icon `n` is.
+    fn desk_cell(&self, n: usize) -> Option<Rect> {
+        look::desk_cells(self.desktop.desk_area(), self.desk_items.len()).get(n).copied()
+    }
+
+    /// Which desktop icon is at (x, y), if any - only on the bare desk:
+    /// not under a window, the menu or the list behind "+N".
+    fn desk_at(&self, x: i32, y: i32) -> Option<usize> {
+        if self.desktop.menu_open() || self.desktop.task_list_open() || self.desktop.at(x, y).is_some() {
+            return None;
+        }
+        look::desk_cells(self.desktop.desk_area(), self.desk_items.len()).iter().position(|cell| cell.contains(x, y))
+    }
+
+    /// Desktop icon `n` chosen (by a press, or the keys): drawn lit, the
+    /// one before not, and said.
+    fn desk_chosen(&mut self, before: Option<usize>, n: usize) {
+        let cells: Vec<Rect> = [before, Some(n)].into_iter().flatten().filter_map(|n| self.desk_cell(n)).collect();
+        for cell in cells {
+            self.damage.add(cell);
+        }
+        let Some(name) = self.desk_items.get(n).and_then(|&entry| self.menu.get(entry)).map(|entry| entry.name.clone()) else { return };
+        println!("[display] desktop icon: {name} chosen ({} of {})", n + 1, self.desk_shown());
+        self.say(&format!("{name}, icon {} of {}", n + 1, self.desk_shown()));
+    }
+
+    /// Desktop icon `n` opened (a double press, Enter): its program
+    /// started, as the menu starts it.
+    fn desk_open(&mut self, n: usize) {
+        let Some(&entry) = self.desk_items.get(n) else { return };
+        if let Some(name) = self.menu.get(entry).map(|entry| entry.name.clone()) {
+            println!("[display] desktop icon: {name} opened");
+            self.say(&format!("{name}, starting"));
+        }
+        self.launch(entry as u8);
+    }
+
+    /// A left press at (x, y) (ui-polish-1), before the window manager
+    /// is told it: on the desk's icons, chosen or opened; anywhere else,
+    /// none chosen. On the clock, the date shown or hidden.
+    fn desk_press(&mut self, x: i32, y: i32) {
+        let before = self.desk.chosen();
+        match self.desk.press(self.desk_at(x, y), now_ms()) {
+            look::Press::Chosen(n) => self.desk_chosen(before, n),
+            look::Press::Open(n) => self.desk_open(n),
+            look::Press::Cleared => {
+                if let Some(cell) = before.and_then(|n| self.desk_cell(n)) {
+                    self.damage.add(cell);
+                }
+            }
+            look::Press::Nothing => {}
+        }
+        let on_clock = self.desktop.clock().contains(x, y) && self.desktop.at(x, y).is_none();
+        if on_clock || self.clock_date {
+            let was = self.date_rect();
+            self.clock_date = on_clock && !self.clock_date;
+            self.date_changed(was);
+        }
+    }
+
+    /// What the pointer is over, with no button held (ui-polish-1): the
+    /// panel's start button, task buttons and clock lit under it, the
+    /// menu's row; drawn again only when that changed.
+    fn hover_at(&mut self, x: i32, y: i32) {
+        let over_window = self.desktop.at(x, y).is_some();
+        let mut spot = None;
+        if !over_window && y >= 0 && y < self.desktop.panel_foot() as i32 {
+            let start = self.desktop.menu_button();
+            let clock = self.desktop.clock();
+            spot = if start.contains(x, y) {
+                Some(start)
+            } else if clock.contains(x, y) {
+                Some(clock)
+            } else {
+                self.desktop.tasks().map(|(_, button)| button).chain(self.desktop.task_overflow().map(|(button, _)| button)).find(|button| button.contains(x, y))
+            };
+        }
+        if spot != self.panel_hover {
+            let was = self.date_rect();
+            for rect in [self.panel_hover, spot].into_iter().flatten() {
+                self.damage.add(rect);
+            }
+            self.panel_hover = spot;
+            self.date_changed(was);
+        }
+        let row = if self.desktop.menu_open() { self.desktop.menu().find(|(_, rect)| rect.contains(x, y)).map(|(n, _)| n) } else { None };
+        if row != self.menu_hover {
+            let rows: Vec<Rect> = [self.menu_hover, row].into_iter().flatten().filter_map(|n| self.desktop.menu().nth(n).map(|(_, rect)| rect)).collect();
+            for rect in rows {
+                self.damage.add(rect);
+            }
+            self.menu_hover = row;
+        }
+    }
+
+    /// Where the date under the clock is, while it is shown: under the
+    /// pointer's clock, or clicked.
+    fn date_rect(&self) -> Option<Rect> {
+        let clock = self.desktop.clock();
+        if !(self.clock_date || self.panel_hover == Some(clock)) || clock.is_empty() {
+            return None;
+        }
+        let screen = self.desktop.screen();
+        let width = DATE_WIDTH.min(screen.width);
+        let x = (clock.x + clock.width as i32 - width as i32).clamp(0, (screen.width - width) as i32);
+        Some(Rect::new(x, self.desktop.panel_foot() as i32 + 6, width, DATE_HEIGHT))
+    }
+
+    /// The date shown under the clock: the weekday, the day, the month
+    /// and the year, UTC - as the clock is.
+    fn date_text() -> String {
+        let (date, _, _, _) = gui::clock::civil(taaj::realtime_ns());
+        let weekday = gui::clock::WEEKDAYS[date.weekday() % 7];
+        let month = gui::clock::MONTHS[(date.month as usize).saturating_sub(1) % 12];
+        format!("{weekday} {} {month} {}", date.day, date.year)
+    }
+
+    /// The date shown or hidden: where it was and is drawn again; said
+    /// when it appears.
+    fn date_changed(&mut self, was: Option<Rect>) {
+        let now = self.date_rect();
+        if was == now {
+            return;
+        }
+        for rect in [was, now].into_iter().flatten() {
+            self.damage.add(rect);
+        }
+        if now.is_some() && was.is_none() {
+            let text = Self::date_text();
+            println!("[display] the date: {text}");
+            self.say(&text);
+        }
+    }
+
     /// The panel's menu chose entry `entry` (K119): its program, started
     /// by the first terminal's shell.
     fn launch(&mut self, entry: u8) {
@@ -4098,9 +4462,33 @@ impl Server {
     /// asked, the menu stays as it was. The window manager is told a new
     /// count of rows, which decides what a click or a digit chooses.
     fn read_menu(&mut self) {
-        let Some(packaged) = self.system_entries() else { return };
+        let resting = taaj::ticks() < self.menu_rest_until;
+        let Some((packaged, programs)) = self.system_entries() else {
+            // Not read yet: asked again soon, a few times (ui-polish-1),
+            // then only as the menu opens. A call in a rest is no try.
+            if !self.menu_read && !resting {
+                if self.menu_tries < MENU_FIRST_TRIES {
+                    self.menu_tries += 1;
+                    self.menu_rest_until = self.menu_rest_until.max(taaj::ticks() + MENU_FIRST_RETRY);
+                } else {
+                    self.menu_read = true;
+                }
+            }
+            return;
+        };
+        // /system/bin not there yet: the packages service answers before
+        // the packages in use are mounted at boot. The menu is made of
+        // what was read, and read again soon, a few times, for the desk's
+        // icons (ui-polish-1).
+        if self.programs_unlisted && self.menu_tries < MENU_FIRST_TRIES {
+            self.menu_tries += 1;
+            self.menu_rest_until = taaj::ticks() + MENU_FIRST_RETRY;
+        } else {
+            self.menu_read = true;
+        }
         let files: Vec<(&str, &[u8])> = packaged.iter().map(|(name, text)| (name.as_str(), text.as_slice())).collect();
-        let built = gui::apps::menu(gui::apps::BUILTIN, &files);
+        // The optional entries whose programs /system/bin lists.
+        let built = gui::apps::menu_with(gui::apps::BUILTIN, &files, gui::apps::OPTIONAL, |program| programs.iter().any(|listed| listed == program));
         // What was left out, said once - not at every opening.
         if built.skipped != self.menu_skipped {
             for why in &built.skipped {
@@ -4114,8 +4502,18 @@ impl Server {
         let rows = self.menu_rows();
         self.menu = built.entries;
         // The system's own come first, all of them (a host test).
-        let from_system = self.menu.len().saturating_sub(gui::apps::BUILTIN.len());
-        println!("[display] menu: {} entries, {from_system} from /system/{}", self.menu.len(), gui::apps::DIRECTORY);
+        let optional = self.menu.iter().filter(|entry| entry.optional).count();
+        let from_system = self.menu.len().saturating_sub(gui::apps::BUILTIN.len() + optional);
+        println!("[display] menu: {} entries, {from_system} from /system/{}, {optional} of the system's optional ones", self.menu.len(), gui::apps::DIRECTORY);
+        // The desk's icons follow (ui-polish-1).
+        let items = desk_items(&self.menu);
+        if items != self.desk_items {
+            let names: Vec<&str> = items.iter().map(|&n| self.menu[n].name.as_str()).collect();
+            println!("[display] desktop icons: {}", names.join(", "));
+            self.desk_items = items;
+            self.desk_clear();
+            self.damage.add(self.desktop.desk_area());
+        }
         if self.menu_rows() != rows {
             self.damage.add(self.desktop.menu_area());
             self.desktop.set_menu_entries(self.menu.len());
@@ -4130,7 +4528,7 @@ impl Server {
     /// not answer in MENU_PATIENCE: then not asked again for MENU_RETRY);
     /// an empty list when no package has an entry. Read only, through
     /// the packages service, which shows signed packages alone.
-    fn system_entries(&mut self) -> Option<Vec<(String, Vec<u8>)>> {
+    fn system_entries(&mut self) -> Option<(Vec<(String, Vec<u8>)>, Vec<String>)> {
         let now = taaj::ticks();
         if now < self.menu_rest_until {
             return None;
@@ -4191,8 +4589,36 @@ impl Server {
                 (!cut).then_some(found)
             }
         };
+        // The programs installed (ui-polish-1): the optional entries'
+        // are looked for among them. None listed if /system/bin could not
+        // be read - no optional entry then, the rest as read.
+        let mut programs: Vec<String> = Vec::new();
+        if found.is_some() {
+            let listed = files.list(gui::apps::PROGRAMS, |name, kind, _| {
+                if kind == taaj::files::Kind::File && programs.len() < PROGRAMS_LISTED {
+                    programs.push(String::from(name));
+                }
+            });
+            match listed {
+                Err(why) => {
+                    // Said once: the first reads, before the packages in
+                    // use are mounted, are tried again (read_menu).
+                    if !self.programs_unlisted {
+                        println!("[display] menu: /system/{} not listed ({}): no optional entries", gui::apps::PROGRAMS, why.describe());
+                    }
+                    self.programs_unlisted = true;
+                    programs.clear();
+                }
+                Ok(_) if programs.len() != self.programs_seen || self.programs_unlisted => {
+                    self.programs_unlisted = false;
+                    println!("[display] menu: {} programs in /system/{}", programs.len(), gui::apps::PROGRAMS);
+                    self.programs_seen = programs.len();
+                }
+                Ok(_) => {}
+            }
+        }
         let _ = taaj::close(packages);
-        found
+        found.map(|found| (found, programs))
     }
 
     /// The menu's search changed (K233): its rows and the search line
@@ -4384,8 +4810,9 @@ impl Server {
             Ok(pixels) => pixels.cast::<u32>().cast_const(),
             Err(_) => return refuse("the window's memory cannot be read"),
         };
-        // The terminal's window goes where the terminal goes, and has no
-        // close box: it is closed by its program ending, not by a click.
+        // The terminal's window goes where the terminal goes. Its close
+        // box puts it away (ui-polish-1): it is closed by its program
+        // ending, not by a click.
         // With several monitors, on the pointer's (desktop-k232-1).
         // A dialog (k233-popup-1): centred on its parent, worked out by
         // `popup_request`.
@@ -4394,7 +4821,7 @@ impl Server {
             Some((_, at)) => Some(at),
             None => self.place_new(request.width, request.height),
         };
-        let (id, mut response) = match self.desktop.open(request.title, request.width, request.height, !terminal, at) {
+        let (id, mut response) = match self.desktop.open(request.title, request.width, request.height, true, at) {
             Ok(opened) => opened,
             Err(refusal) => {
                 let _ = taaj::memory_unmap(pixels.cast_mut().cast());
@@ -4456,7 +4883,10 @@ impl Server {
         // The window manager says where it goes, and gives it the focus
         // (it has it here already): told it opened, and where the
         // terminal's goes - none of the rest go anywhere in particular.
-        self.tell_wm(WmReport::Opened { id, width: request.width, height: request.height, closable: !terminal, at });
+        // The system's terminal has a close box too (ui-polish-1): it
+        // puts it away, as its minimise box does (`decided`) - the
+        // terminal is the shell everything starts from, never closed.
+        self.tell_wm(WmReport::Opened { id, width: request.width, height: request.height, closable: true, at });
         // A dialog (k233-popup-1): kept above its parent, on both copies.
         if let Some((parent, _)) = dialog {
             if self.desktop.set_parent(id, parent) {
@@ -6320,11 +6750,28 @@ impl Server {
                 response
             }
             Decision::Raise { id } => self.desktop.bring_to_top(id),
-            Decision::Focus { id } => self.desktop.focus_on(id),
+            Decision::Focus { id } => {
+                // A window has the keys: the desk's icons not.
+                self.desk_clear();
+                self.desktop.focus_on(id)
+            }
             Decision::Deliver { id, x, y, buttons } => Response { deliver: Some((id, x, y, buttons)), ..Response::default() },
             // Held: only the batch's last is sent (`send_hover`).
             Decision::Hover { id, x, y } => {
                 self.hover = Some((id, x, y));
+                return;
+            }
+            // The system's terminal's close box, or Alt+F4 on it
+            // (ui-polish-1): put away, not closed - its task button or
+            // Alt+Tab brings it back (the Terminal icon opens another).
+            Decision::Close { id } if Some(id) == self.terminal => {
+                println!("[display] the terminal's close: put away, not closed");
+                if self.desktop.focus() != Some(id) {
+                    let focused = self.desktop.focus_on(id);
+                    self.apply(focused);
+                    self.tell_wm(WmReport::Focused { id });
+                }
+                self.tell_wm(WmReport::Shortcut(Shortcut::Minimise));
                 return;
             }
             Decision::Close { id } => Response { close: Some(id), ..Response::default() },
@@ -6357,6 +6804,8 @@ impl Server {
                     self.end_popups(ended);
                 }
                 if open {
+                    self.desk_clear();
+                    self.menu_hover = None;
                     self.search.clear();
                     // What is installed now (K275): a package put in use
                     // since the last time is in it.
@@ -6364,8 +6813,19 @@ impl Server {
                     // Its entries with the digit that starts each - the
                     // rows shown; the search reaches the rest.
                     let mut said = String::from("Menu.");
-                    for (n, entry) in self.menu.iter().take(gui::desktop::MENU_MAX).enumerate() {
-                        said.push_str(&format!(" {}, {}.", n + 1, entry.name));
+                    // As many as the screen shows (ui-polish-1), a digit
+                    // for the first nine only - the digits that choose.
+                    let shown = self.desktop.menu_rows().min(self.menu.len());
+                    for (n, entry) in self.menu.iter().take(shown).enumerate() {
+                        // A group's name before its first (ui-polish-1).
+                        if gui::apps::starts_group(&self.menu, n) {
+                            said.push_str(&format!(" {}:", entry.category.label()));
+                        }
+                        if n < 9 {
+                            said.push_str(&format!(" {}, {}.", n + 1, entry.name));
+                        } else {
+                            said.push_str(&format!(" {}.", entry.name));
+                        }
                     }
                     self.say(&said);
                 } else {
@@ -6844,6 +7304,7 @@ impl Server {
             || (self.desktop.menu_open() && !self.desktop.menu_area().clip(&area).is_empty())
             || (self.desktop.task_list_open() && !self.desktop.task_list_area().clip(&area).is_empty())
             || (!self.notices.is_empty() && !self.notice_area().clip(&area).is_empty())
+            || self.date_rect().is_some_and(|rect| !rect.clip(&area).is_empty())
             || drag_label.as_ref().is_some_and(|(rect, _)| !rect.clip(&area).is_empty())
             || self.popup_rects().any(|rect| !rect.clip(&area).is_empty());
         // By frame and shadow (K231): a window whose shadow alone falls
@@ -6864,8 +7325,9 @@ impl Server {
         // The keyboard layout in use, by the clock (layout-shown-1): only
         // when the chosen one is not US (`Keyboard::shown_layout`).
         let shown_layout = self.keyboard.shown_layout();
+        let date = self.date_rect().map(|rect| (rect, Self::date_text()));
         {
-            let Server { back, backdrop, theme, desktop, clients, notices, glyphs, format, clock_minute, contrast, search, animations, power, menu, subpixel, latches, popups, .. } = self;
+            let Server { back, backdrop, theme, desktop, clients, notices, glyphs, format, clock_minute, contrast, search, animations, power, menu, subpixel, latches, popups, chrome, icons, desk_items, desk, panel_hover, menu_hover, .. } = self;
             let mut back = back.surface();
             let (mut region, area) = back.region(area);
             let content_of = |id: Id| content(clients, id);
@@ -6887,12 +7349,22 @@ impl Server {
                 }
                 _ => {
                     backdrop.draw(&mut region, area);
-                    // The task bar (K40), in the band: under the windows.
+                    // The start button (ui-polish-1; K119's menu button):
+                    // TheTaaJ's mark and name, at the panel's left end.
+                    let start = desktop.menu_button();
+                    if !start.clip(&area).is_empty() {
+                        let logo = icons.get(look::Icon::Logo, look::PANEL_ICON);
+                        look::draw_start(&mut region, format, start, logo, desktop.menu_open(), *panel_hover == Some(start), theme, chrome, -area.x, -area.y);
+                    }
+                    // The task bar (K40), in the band: under the windows -
+                    // each window's icon and title (ui-polish-1).
                     if !desktop.task_bar().clip(&area).is_empty() {
                         for (id, button) in desktop.tasks() {
                             if let Some(window) = desktop.window(id).filter(|_| !button.clip(&area).is_empty()) {
                                 let attention = clients.iter().flatten().any(|client| client.id == id && client.attention);
-                                draw_task(&mut region, button, window.title(), focus == Some(id), window.minimised, attention, theme, -area.x, -area.y);
+                                let task = look::Task { focused: focus == Some(id), minimised: window.minimised, attention, hover: *panel_hover == Some(button) };
+                                let icon = icons.get(title_icon(window.title()), look::PANEL_ICON);
+                                look::draw_task(&mut region, format, button, &String::from_utf8_lossy(window.title()), Some(icon), task, theme, chrome, -area.x, -area.y);
                             }
                         }
                         // The windows with no button (many-windows-1):
@@ -6901,8 +7373,17 @@ impl Server {
                         if let Some((button, hidden)) = desktop.task_overflow().filter(|(button, _)| !button.clip(&area).is_empty()) {
                             let attention = desktop.task_hidden().any(|id| clients.iter().flatten().any(|client| client.id == id && client.attention));
                             let label = format!("+{hidden}");
-                            draw_task(&mut region, button, label.as_bytes(), false, false, attention, theme, -area.x, -area.y);
+                            let task = look::Task { focused: false, minimised: false, attention, hover: *panel_hover == Some(button) };
+                            look::draw_task(&mut region, format, button, &label, None, task, theme, chrome, -area.x, -area.y);
                         }
+                    }
+                    // The desktop's icons (ui-polish-1), on the desk under
+                    // the windows.
+                    let cells = look::desk_cells(desktop.desk_area(), desk_items.len());
+                    for (n, (cell, &entry)) in cells.iter().zip(desk_items.iter()).enumerate() {
+                        let Some(entry) = menu.get(entry).filter(|_| !cell.clip(&area).is_empty()) else { continue };
+                        let icon = icons.get(entry_icon(entry), look::DESK_ICON);
+                        look::draw_desk_icon(&mut region, format, *cell, &entry.name, icon, desk.chosen() == Some(n), theme, chrome, -area.x, -area.y);
                     }
                     for window in desktop.stack() {
                         // Put away (K40): not drawn.
@@ -6924,7 +7405,7 @@ impl Server {
                                 None => draw_shadow(&mut region, window.frame(), format, -area.x, -area.y),
                             }
                         }
-                        draw_frame(&mut region, window, focus == Some(window.id), theme, -area.x, -area.y);
+                        look::draw_frame(&mut region, window, focus == Some(window.id), theme, chrome, format, -area.x, -area.y);
                         // Translucent (K231): mixed over what is drawn
                         // below it by now - solid in high contrast, where
                         // nothing may be faint.
@@ -6979,20 +7460,27 @@ impl Server {
                         }
                     }
                     // The clock (K119), in the band: the hour and minute,
-                    // then "UTC" smaller.
+                    // then "UTC" smaller - lit under the pointer, which
+                    // shows the date (ui-polish-1).
                     let clock = desktop.clock();
                     if !clock.clip(&area).is_empty() {
+                        if *panel_hover == Some(clock) {
+                            look::fill_round(&mut region, format, Rect::new(clock.x - area.x, clock.y + 4 - area.y, clock.width, clock.height.saturating_sub(8)), 4, theme.band_hover);
+                        }
                         let text = Server::clock_text(*clock_minute);
-                        let y = clock.y + (clock.height as i32 - 8 * TEXT_SCALE as i32) / 2;
-                        let width = region.text(clock.x - area.x, y - area.y, &text, TEXT_SCALE, backdrop.navy);
-                        region.text(clock.x + width as i32 + 6 - area.x, y + 8 - area.y, b"UTC", 1, backdrop.navy);
+                        let shown = core::str::from_utf8(&text).unwrap_or("");
+                        let y = clock.y + (clock.height as i32 - chrome.height() as i32) / 2;
+                        let x = clock.x + 6;
+                        let width = chrome.draw(&mut region, format, x - area.x, y - area.y, shown, backdrop.band_text);
+                        let small_y = clock.y + clock.height as i32 / 2;
+                        region.text(x + width as i32 + 6 - area.x, small_y - area.y, b"UTC", 1, theme.band_muted);
                         // The layout's short name above "UTC", small
                         // (layout-shown-1): `ru`, or `us` after Alt+Shift.
                         // Six letters at most fit before the clock's end
                         // (`Layout::short`). Nothing with US chosen, so the
                         // band is drawn as it always was.
                         if let Some(layout) = shown_layout {
-                            region.text(clock.x + width as i32 + 6 - area.x, y - area.y, layout.short().as_bytes(), 1, backdrop.navy);
+                            region.text(x + width as i32 + 6 - area.x, small_y - 9 - area.y, layout.short().as_bytes(), 1, backdrop.band_text);
                         }
                     }
                     // The power indicator (K159), left of the clock, as
@@ -7001,8 +7489,8 @@ impl Server {
                     if let (Some(rect), Some((digits, n, label))) = (desktop.power(), power.text()) {
                         if !rect.clip(&area).is_empty() {
                             let y = rect.y + (rect.height as i32 - 8 * TEXT_SCALE as i32) / 2;
-                            let width = region.text(rect.x - area.x, y - area.y, &digits[..n], TEXT_SCALE, backdrop.navy);
-                            region.text(rect.x + width as i32 + 6 - area.x, y + 8 - area.y, label, 1, backdrop.navy);
+                            let width = region.text(rect.x - area.x, y - area.y, &digits[..n], TEXT_SCALE, backdrop.band_text);
+                            region.text(rect.x + width as i32 + 6 - area.x, y + 8 - area.y, label, 1, backdrop.band_text);
                         }
                     }
                     // The sticky keys indicator (K127, m8-small-1), while
@@ -7015,10 +7503,10 @@ impl Server {
                             for (at, (latch, letter)) in latches.iter().zip(gui::desktop::LATCH_LETTERS).enumerate() {
                                 let x = rect.x + at as i32 * cell;
                                 if *latch != Latch::Off {
-                                    region.text(x - area.x, y - area.y, &[letter], TEXT_SCALE, backdrop.navy);
+                                    region.text(x - area.x, y - area.y, &[letter], TEXT_SCALE, backdrop.band_text);
                                 }
                                 if *latch == Latch::Locked {
-                                    region.fill(Rect::new(x - area.x, y + 8 * TEXT_SCALE as i32 + 1 - area.y, cell as u32 - 4, 2), backdrop.navy);
+                                    region.fill(Rect::new(x - area.x, y + 8 * TEXT_SCALE as i32 + 1 - area.y, cell as u32 - 4, 2), backdrop.band_text);
                                 }
                             }
                         }
@@ -7027,41 +7515,44 @@ impl Server {
                     // program the search found there (K233), all of them
                     // in order when nothing is typed; the chosen row
                     // outlined, a row that shows nothing left empty.
-                    if desktop.menu_open() {
+                    // ui-polish-1: under the start button, its search line
+                    // on top; each row the program's icon, its name, the
+                    // digit that starts it; the chosen row (or the one
+                    // under the pointer) lit; a line and the group's name
+                    // above each group's first when nothing is typed.
+                    if desktop.menu_open() && !desktop.menu_area().clip(&area).is_empty() {
+                        let whole = desktop.menu_area().offset(-area.x, -area.y);
+                        region.fill(whole, theme.menu);
+                        look::outline(&mut region, whole, 1, theme.menu_line);
                         let found = search.results(menu);
                         let chosen = search.selected(found.len());
+                        let query = search.query();
                         for (n, entry) in desktop.menu() {
                             if entry.clip(&area).is_empty() {
                                 continue;
                             }
-                            match found.get(n) {
-                                Some(&program) => {
-                                    draw_menu_entry(&mut region, entry, n, menu[program].name.as_bytes(), theme, -area.x, -area.y);
-                                    if n == chosen {
-                                        let r = entry.offset(-area.x, -area.y);
-                                        for edge in [Rect::new(r.x, r.y, r.width, 2), Rect::new(r.x, r.y + r.height as i32 - 2, r.width, 2), Rect::new(r.x, r.y, 2, r.height), Rect::new(r.x + r.width as i32 - 2, r.y, 2, r.height)] {
-                                            region.fill(edge, theme.title_focused);
-                                        }
-                                    }
-                                }
-                                None => region.fill(entry.offset(-area.x, -area.y), theme.title_text),
+                            if let Some(&program) = found.get(n) {
+                                let item = &menu[program];
+                                let icon = icons.get(entry_icon(item), look::MENU_ICON);
+                                let group = (query.is_empty() && gui::apps::starts_group(menu, program)).then(|| item.category.label());
+                                let row = look::Row { label: &item.name, icon: Some(icon), digit: (n < 9).then_some(n as u8 + 1), lit: n == chosen || *menu_hover == Some(n), group };
+                                look::draw_menu_row(&mut region, format, entry, &row, theme, chrome, -area.x, -area.y);
                             }
                         }
-                        // The search line, where the menu's button is: what
-                        // was typed, or that typing searches.
-                        let button = desktop.menu_button();
-                        if !button.clip(&area).is_empty() {
-                            let b = button.offset(-area.x, -area.y);
-                            region.fill(b, theme.title_text);
-                            let query = search.query();
-                            let mut line = alloc::vec::Vec::with_capacity(8 + query.len() + 1);
-                            line.extend_from_slice(if query.is_empty() { b"Type to search" } else { b"Search: " });
-                            line.extend_from_slice(query);
-                            if !query.is_empty() {
-                                line.push(b'_');
-                            }
-                            let y = b.y + (b.height as i32 - 8 * TEXT_SCALE as i32) / 2;
-                            region.text(b.x + 8, y, &line, TEXT_SCALE, theme.title_focused);
+                        // The search line: what was typed, or that typing
+                        // searches.
+                        let line = desktop.menu_search();
+                        if !line.clip(&area).is_empty() {
+                            let field = Rect::new(line.x + 8, line.y + 8, line.width.saturating_sub(16), line.height.saturating_sub(14)).offset(-area.x, -area.y);
+                            look::fill_round(&mut region, format, field, 4, theme.menu_lit);
+                            let (text, ink) = if query.is_empty() {
+                                (String::from("Type to search"), theme.menu_muted)
+                            } else {
+                                (format!("{}_", String::from_utf8_lossy(query)), theme.menu_lit_text)
+                            };
+                            let shown = chrome.fit(&text, field.width.saturating_sub(16));
+                            let y = field.y + (field.height as i32 - chrome.height() as i32) / 2;
+                            chrome.draw(&mut region, format, field.x + 8, y, &shown, ink);
                         }
                     }
                     // The list behind "+N" (many-windows-2), over the
@@ -7073,7 +7564,10 @@ impl Server {
                         for (id, row) in desktop.task_list() {
                             if let Some(window) = desktop.window(id).filter(|_| !row.clip(&area).is_empty()) {
                                 let attention = clients.iter().flatten().any(|client| client.id == id && client.attention);
-                                draw_task(&mut region, row, window.title(), chosen == Some(id), window.minimised, attention, theme, -area.x, -area.y);
+                                region.fill(row.offset(-area.x, -area.y), backdrop.band);
+                                let task = look::Task { focused: chosen == Some(id), minimised: window.minimised, attention, hover: false };
+                                let icon = icons.get(title_icon(window.title()), look::PANEL_ICON);
+                                look::draw_task(&mut region, format, row, &String::from_utf8_lossy(window.title()), Some(icon), task, theme, chrome, -area.x, -area.y);
                             }
                         }
                     }
@@ -7099,6 +7593,12 @@ impl Server {
                         // waits for the disk while it draws - a notice in
                         // Chinese or an Indian script shows boxes.
                         gui::widgets::text_line(&mut region, x, y, text, fits, theme.title_focused, glyphs, format);
+                    }
+                    // The date under the clock (ui-polish-1).
+                    if let Some((rect, text)) = date.as_ref().filter(|(rect, _)| !rect.clip(&area).is_empty()) {
+                        draw_notice_box(&mut region, *rect, theme, -area.x, -area.y);
+                        let y = rect.y + (rect.height as i32 - chrome.height() as i32) / 2;
+                        chrome.draw(&mut region, format, rect.x + 10 - area.x, y - area.y, text, theme.title_focused);
                     }
                     if let Some((rect, label)) = drag_label.as_ref().filter(|(rect, _)| !rect.clip(&area).is_empty()) {
                         draw_notice_box(&mut region, *rect, theme, -area.x, -area.y);
@@ -7176,7 +7676,7 @@ impl Server {
             let band = Rect::new(0, 0, screen.width, backdrop.band_end);
             if !band.clip(&area).is_empty() {
                 region.fill(band.offset(-area.x, -area.y), backdrop.band);
-                region.text(backdrop.title_x - area.x, backdrop.title_y - area.y, b"TheTaaJ", backdrop.title_scale, backdrop.navy);
+                region.text(backdrop.title_x - area.x, backdrop.title_y - area.y, b"TheTaaJ", backdrop.title_scale, backdrop.band_text);
             }
             let cell = ((GLYPH_WIDTH + 1) * TEXT_SCALE) as i32;
             let middle = (screen.height / 2) as i32;
@@ -7849,14 +8349,18 @@ fn main() -> i64 {
     let scale = if width >= 800 { 2 } else { 1 };
     let band_end = gui::terminal::band_end(height);
     let title_scale = 2 * scale;
+    let theme = Theme::new(format);
     let backdrop = Backdrop {
         height,
         band_end,
-        band: format.pixel(0xE8, 0xA8, 0x38),
+        band: theme.band,
+        band_line: theme.band_line,
+        band_text: theme.band_text,
         title_x: 16 * scale as i32,
         title_y: (band_end.saturating_sub(font::HEIGHT as u32 * title_scale) / 2) as i32,
         title_scale,
         navy: format.pixel(0x10, 0x18, 0x30),
+        wallpaper: look::Wallpaper::new(width, height, look::Shade::Dark),
         format,
         contrast: false,
         light: false,
@@ -7880,7 +8384,7 @@ fn main() -> i64 {
         screen: Screen { fb, base, bytes, format, layout, arrow_scale: screen_scale, gpu, changed: virtio::gpu::Batch::default(), plane: Plane::None, plane_shape: None, plane_at: None, plane_record: None, blits: Vec::new(), shows: Vec::new(), present: false, serial: 0, shades: Vec::new(), shades_dropped: 0, answers: Vec::new(), driver_ended: false, arrow_at: None, arrow_touched: Vec::new(), outputs: None, uploads: Vec::new(), textures: true, textures_all: false, textures_refused: false, redo: Vec::new(), drawn: Vec::new(), unbinds: Vec::new() },
         back,
         backdrop,
-        theme: Theme::new(format),
+        theme,
         desktop: Desktop::new(width, height),
         clients: [const { None }; WINDOWS_MAX],
         terminal: None,
@@ -7957,6 +8461,18 @@ fn main() -> i64 {
         menu: menu_built(gui::apps::builtin()),
         menu_rest_until: 0,
         menu_skipped: Vec::new(),
+        menu_read: false,
+        menu_tries: 0,
+        programs_seen: 0,
+        programs_unlisted: false,
+        chrome: look::Chrome::new(look::Face::Bitmap),
+        icons: look::Icons::new(),
+        chrome_setting: None,
+        desk_items: Vec::new(),
+        desk: look::DeskIcons::new(),
+        panel_hover: None,
+        menu_hover: None,
+        clock_date: false,
         reader: false,
         acceleration: Acceleration::DEFAULT,
         ime: None,
@@ -7975,6 +8491,7 @@ fn main() -> i64 {
         hold: taaj::hold::Hold::find(),
     };
     server.desktop.set_menu_entries(server.menu.len());
+    server.desk_items = desk_items(&server.menu);
     server.compose(server.desktop.screen());
     println!("[display] the screen goes off after {} minutes without a key or the pointer", gui::idle::DEFAULT_MINUTES);
     // A new screen, with no windows: the manager forgets those it knew.
@@ -7996,6 +8513,7 @@ fn main() -> i64 {
     // The theme as kept (theme-2): after the session's restore, so that
     // what settingsd keeps - the user's last choice, across boots - wins.
     server.ask_theme(taaj::startup_handle(10).filter(|&names| taaj::memory_size(names).is_err()));
+    server.ask_chrome(taaj::startup_handle(10).filter(|&names| taaj::memory_size(names).is_err()));
     server.ask_access(taaj::startup_handle(10).filter(|&names| taaj::memory_size(names).is_err()));
     server.ask_subpixel(taaj::startup_handle(10).filter(|&names| taaj::memory_size(names).is_err()));
     // The batteries' charge and the source, for the panel (K159): asked
@@ -8067,6 +8585,7 @@ fn main() -> i64 {
         ThemeSetting,
         AccessSetting,
         SubpixelSetting,
+        ChromeSetting,
         Plane,
         Client(usize),
         Choice(usize),
@@ -8144,6 +8663,11 @@ fn main() -> i64 {
                 wait_on(channel, From::SubpixelSetting);
             }
         }
+        if let Some(watched) = &server.chrome_setting {
+            for channel in watched.waits() {
+                wait_on(channel, From::ChromeSetting);
+            }
+        }
         for (slot, client) in server.clients.iter().enumerate() {
             if let Some(client) = client {
                 wait_on(client.channel, From::Client(slot));
@@ -8205,6 +8729,9 @@ fn main() -> i64 {
         let due = server.theme_setting.as_ref().and_then(|watched| watched.retry_at()).map_or(due, |at| due.min(at));
         let due = server.access_setting.as_ref().and_then(|watched| watched.retry_at()).map_or(due, |at| due.min(at));
         let due = server.subpixel_setting.as_ref().and_then(|watched| watched.retry_at()).map_or(due, |at| due.min(at));
+        let due = server.chrome_setting.as_ref().and_then(|watched| watched.retry_at()).map_or(due, |at| due.min(at));
+        // And /system's entries asked for again, until read once.
+        let due = if server.menu_read { due } else { due.min(server.menu_rest_until.max(taaj::ticks() + 1)) };
         // And a finger held still, for its long press (K232).
         let due = server.touch_due().map_or(due, |at| due.min(at));
         // And a window's frame request with nothing left to draw for it,
@@ -8351,6 +8878,7 @@ fn main() -> i64 {
                 From::AccessSetting => server.access_setting_event(waited[ready]),
                 // Subpixel text, as kept or as changed (K231, m8-small-1).
                 From::SubpixelSetting => server.subpixel_setting_event(waited[ready]),
+                From::ChromeSetting => server.chrome_setting_event(waited[ready]),
                 // The GPU's driver about its cursor plane (k229-1).
                 From::Plane => {
                     let same = server.screen.plane_event(&mut mouse.arrow, mouse.x, mouse.y);
@@ -8764,6 +9292,16 @@ impl Server {
         // brings that window forward by its own copy as ever.
         let pressed = mouse.buttons() & !self.last_buttons;
         self.last_buttons = mouse.buttons();
+        // The desk's icons, the clock's date (ui-polish-1): a left press -
+        // before the list closes, so a press that only closes it does not
+        // also choose an icon under it - and, with no button held, what
+        // the pointer is over lit.
+        if pressed & LEFT != 0 && !self.desktop.task_list_open() {
+            self.desk_press(mouse.x, mouse.y);
+        }
+        if mouse.buttons() == 0 {
+            self.hover_at(mouse.x, mouse.y);
+        }
         if pressed != 0 && self.desktop.task_list_open() {
             let closed = self.show_task_list(false);
             self.apply(closed);
