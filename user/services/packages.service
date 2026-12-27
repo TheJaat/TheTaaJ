@@ -8,6 +8,9 @@ grant crashes read write
 # Where it leaves its clients' channels - open files, watches - to
 # take back when it is started again (K146). Right after `crashes`.
 grant hold send receive
+# The kernel's clean-pages handle (clean-pager-1): big files - rustc's
+# libraries - paged for imaged. Startup handle 4, after the hold.
+grant clean-pages none if clean-pages
 serves packages packages.out send delegable
 # Watched (K145): "what does this channel allow?"
 watch packages.out files-access 200

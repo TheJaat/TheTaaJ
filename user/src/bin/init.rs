@@ -1882,6 +1882,10 @@ fn main() -> i64 {
     // which the shell gives only to programs whose manifest says `uses
     // jit`; 0 if the kernel gave none.
     let mut jit = 0;
+    // The kernel's clean-pages handle (clean-pager-1): the right to make
+    // clean paged objects (MEMORY_PAGED's CLEAN). Granted to the file
+    // services alone (fs, mnt, packages); 0 if the kernel gave none.
+    let mut clean_pages = 0;
     // And the kernel's symbols that come with them, for the profiler
     // (K140); 0 if none.
     let mut trace_symbols = 0;
@@ -2111,6 +2115,9 @@ fn main() -> i64 {
             used = true;
         } else if (message, count) == (&b"jit"[..], 1) {
             jit = handles[0];
+            used = true;
+        } else if (message, count) == (&b"clean-pages"[..], 1) {
+            clean_pages = handles[0];
             used = true;
         } else if (message, count) == (&b"platform"[..], 1) {
             platform = handles[0];
@@ -2978,7 +2985,7 @@ fn main() -> i64 {
     // Should a copy fail, the narrower handle stands in, never this one.
     let system_look = taaj::duplicate(system, abi::rights::ALL & !abi::rights::DEBUG).unwrap_or(system);
     let system_debug = taaj::duplicate(system, abi::rights::ALL).unwrap_or(system_look);
-    let named: [(&str, Handle); 185] = [
+    let named: [(&str, Handle); 186] = [
         ("interrupt", interrupt),
         ("input.first", input_first),
         ("input.second", input_second),
@@ -3161,6 +3168,8 @@ fn main() -> i64 {
         ("linker", linker),
         // The jit handle (jit-1): served, for `uses jit` only.
         ("jit", jit),
+        // The clean-pages handle (clean-pager-1): the file services' alone.
+        ("clean-pages", clean_pages),
         // The platform handle (platform-dev-1): power's alone, besides
         // init's own.
         ("platform", platform),
@@ -3275,6 +3284,7 @@ fn main() -> i64 {
         "vconsole" => console_device.is_some(),
         "linker" => linker != 0,
         "jit" => jit != 0,
+        "clean-pages" => clean_pages != 0,
         "platform" => platform != 0,
         "screen-text" => screen_text != 0,
         "recovery" => recovery,

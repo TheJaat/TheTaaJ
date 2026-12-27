@@ -105,9 +105,61 @@ pub fn make_image(image: &mut [u8], interp_at: usize) {
     image[interp_at..interp_at + 4].copy_from_slice(&PT_NULL.to_le_bytes());
 }
 
+/// One log line a second for refusals an asker can send as fast as it
+/// likes (clean-pager-1: a Prepare whose program file it pages itself,
+/// or did not seal): the first said, then at most one a second, with how
+/// many like it were not said since - every one still answered, and
+/// counted. Without it, a loop of such asks fills the log.
+pub struct Quiet {
+    said_at: Option<u64>,
+    unsaid: u64,
+}
+
+/// A second, in the nanoseconds `Quiet::say` is given.
+pub const QUIET_NS: u64 = 1_000_000_000;
+
+impl Quiet {
+    pub const fn new() -> Quiet {
+        Quiet { said_at: None, unsaid: 0 }
+    }
+
+    /// A refusal at `now` (nanoseconds): Some(n) - say it, with the n
+    /// before it not said; None - counted, not said.
+    pub fn say(&mut self, now: u64) -> Option<u64> {
+        match self.said_at {
+            Some(at) if now.saturating_sub(at) < QUIET_NS => {
+                self.unsaid += 1;
+                None
+            }
+            _ => {
+                self.said_at = Some(now);
+                Some(core::mem::take(&mut self.unsaid))
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// clean-pager-1: the first refusal said, the rest of its second
+    /// counted, the next second's first said with that count.
+    #[test]
+    fn refusals_said_once_a_second() {
+        let mut quiet = Quiet::new();
+        assert_eq!(quiet.say(5), Some(0), "the first is said");
+        for k in 1..=99 {
+            assert_eq!(quiet.say(5 + k), None, "within its second: counted");
+        }
+        assert_eq!(quiet.say(5 + QUIET_NS - 1), None);
+        assert_eq!(quiet.say(5 + QUIET_NS), Some(100), "a second on: said, with the 100 not said");
+        assert_eq!(quiet.say(5 + QUIET_NS + 1), None);
+        assert_eq!(quiet.say(9 * QUIET_NS), Some(1));
+        assert_eq!(quiet.say(20 * QUIET_NS), Some(0), "none between: none said");
+        // A clock read out of order never panics, and stays quiet.
+        assert_eq!(quiet.say(0), None);
+    }
 
     /// An ELF header of type `kind` with these program headers (type,
     /// file size).

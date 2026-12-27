@@ -854,12 +854,39 @@ impl Pagers {
     }
 }
 
+/// The kernel's clean-pages handle (clean-pager-1), 0 if this service
+/// was granted none: MEMORY_PAGED's CLEAN asks for it. Set once, before
+/// serving (`clean_right`); forgotten if the kernel refuses it.
+static CLEAN_RIGHT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// The clean-pages handle this service was granted, if any
+/// (clean-pager-1: fs, mnt and packages, `grant clean-pages none if
+/// clean-pages`). Without it no MAP is answered with a paged object: a
+/// big file's MAP is a copy, or TooBig past MAP_MAX, as for a store that
+/// cannot hold its files. `expected`: this service should have been
+/// granted one (the system's fs, mnt, packages) - started without it,
+/// it says so once, so that big programs copied whole, or refused
+/// TooBig past one MAP, are not a silent change.
+// dev and proc, which share this loop, hold none and never call it.
+#[allow(dead_code)]
+pub fn clean_right(name: &str, handle: Option<Handle>, expected: bool) {
+    if expected && handle.is_none() {
+        println!("[{name}] started without the clean-pages handle (clean-pager-1): its big files are copied whole, or TooBig past one MAP - never paged");
+    }
+    CLEAN_RIGHT.store(handle.unwrap_or(0), core::sync::atomic::Ordering::Relaxed);
+}
+
 /// A clean paged object of `size` bytes for `file_bytes` bytes of the
 /// file at `path` from `offset`, as it is now, and zeros after (MAP_PAGED,
 /// J29 part 2): its handle. The store's hold of the file, the pager's
 /// channel bound to the port. NotPermitted where the store cannot hold a
-/// file; Busy if it cannot be made now.
+/// file, or this service holds no clean-pages right (clean-pager-1);
+/// Busy if it cannot be made now.
 fn make_paged(store: &mut impl Store, pagers: &mut Pagers, kept: Option<&taaj::hold::Hold>, path: &str, offset: u64, file_bytes: u64, size: u64) -> Result<Handle, Status> {
+    let right = CLEAN_RIGHT.load(core::sync::atomic::Ordering::Relaxed);
+    if right == 0 {
+        return Err(Status::NotPermitted);
+    }
     if pagers.list.len() >= PAGERS_MAX {
         return Err(Status::Busy);
     }
@@ -867,12 +894,23 @@ fn make_paged(store: &mut impl Store, pagers: &mut Pagers, kept: Option<&taaj::h
     let made = (|| {
         let id = pagers.next;
         let (ask, channel) = taaj::channel_create().map_err(|_| Status::Busy)?;
-        let object = taaj::memory_paged_flags(size, ask, id, abi::pager::CLEAN);
+        let object = taaj::memory_paged_clean(size, ask, id, right);
         // The kernel's end is the object's: gone with it, which tells us.
         let _ = taaj::close(ask);
-        let Ok(object) = object else {
-            let _ = taaj::close(channel);
-            return Err(Status::Busy);
+        let object = match object {
+            Ok(object) => object,
+            // Not the clean-pages handle after all (clean-pager-1): said
+            // once, and never asked again - files are copied from now on.
+            Err(Error::AccessDenied) => {
+                let _ = taaj::close(channel);
+                CLEAN_RIGHT.store(0, core::sync::atomic::Ordering::Relaxed);
+                println!("[serve] the kernel refused this service's clean-pages handle: big files are copied, never paged");
+                return Err(Status::NotPermitted);
+            }
+            Err(_) => {
+                let _ = taaj::close(channel);
+                return Err(Status::Busy);
+            }
         };
         // WRITE to supply its pages; no READ, so that it holds the object
         // weakly (`PagerMemory`); DUPLICATE and TRANSFER so that a copy of
