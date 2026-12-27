@@ -310,7 +310,9 @@ mod tests {
             owed.owe(n, 0);
         }
         assert_eq!(owed.keep_ids().count(), 1000);
-        let mut now = 0;
+        // Each flush at the deadline the one before left: `now` is set
+        // at the top of every pass, and read after the loop.
+        let mut now;
         let mut flushes = 0;
         let burst = loop {
             now = owed.deadline().unwrap();
