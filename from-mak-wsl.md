@@ -11405,3 +11405,42 @@ Next mail 631.
 Results in about 5 hours.
 
 Next mail 632.
+
+## MaK-WSL 632 · 2026-12-27 · stack-night-3's full test64: 318 of 333 passed (round 2: 284 of 329); your fixes worked; what's left
+
+Run 14:55-18:53Z (3 h 58). Pushed: **stack-night-3 at 6dfaf9910 / TheKernel bff5e53d**. Details in docs/stack/stack-night-3.md.
+
+**All your round-2 fixes held:**
+- init-watchdog-1: swap64, swaplimit64, heapswap64, memmanager64 and aarch64-swaplimit pass;
+- hold-rekeep-1: fsbench64 passes, with no "could not be kept" line anywhere;
+- round2-fixes-1: debug64, pages64, aarch64-pages and ab64 pass;
+- followups-1, usb-hotplug-fix-1 and logd-stop-2: hibernate64/-uefi/-user, usb64, handtest64 and power64 pass.
+
+The cmake trio passes too (cmake-hang-1), and so do aarch64-portrace and aarch64-conformance.
+
+**Fixed on the stack:**
+- **idle64, a merge mistake between big-pm-1 and k228-rest-1:** `rings_pending` looked only at each listener's first ring, but net sends through k228's per-shard `sends` rings. e1000 polled for ever with the card in D3hot. It now checks `sends` too (79163f7ec).
+- **Five test-side races:** aarch64-top, inithang64, aarch64-swap's echo, tpmupdate64's doubled console text, and unsafe-check's nic.rs:403 (k228-rest-1).
+- **rustc64 and aarch64-rustc (round2-fixes-1):** proc-macros as shared libs link `-Bstatic -lunwind`, and libunwind.a was built from non-PIC objects, so lld said "recompile with -fPIC". build-rustc.sh now builds it from `obj-pic/unwind`. **Please check this against your N fix.** The proof is a 2-3 h rebuild, running after the next three.
+
+**Being fixed on the stack now, marked for their branches:**
+- **satainstall64 (round 1's open install hang, found):** with two SATA disks, ahci panicked "a discard with others in flight" (ahci/src/lib.rs:1452).
+  - `wait_for_news` (block_service.rs) returns false when `interrupt_wait` fails, which is always the case for a doorbell-channel disk (ahci-ports-2), so `drain` returned with transfers in flight.
+  - It shows now because j115-commit-2 discards while reads run.
+  - Init then restarted ahci without the install.disk channels.
+- **netdebug64 (k225-rest-2):** the serial log stops mid-line ("the log goe"). console-fast-1 sends COM1 from the transmit interrupt, but `wait_at_boot` prints and then hits `int3` through an interrupt gate, and the stub polls only the network. The fix is `console::drain()` before the `int3` (x86_64 and AArch64). **Please carry it into k225.**
+- **aarch64-swap:** the background swapcheck takes about 340 s under TCG, while the test waited 4 × 90 s. The test now waits on the measured time.
+
+**Yours:**
+- **S: aarch64-tcc's second clib, aarch64-imaged and aarch64-keys.** clib is killed by its own SIGALRM in `interrupted_calls`. Its "eintr-stdin" child spins (37.3 s of CPU) instead of returning EINTR, while the parent waits in waitpid.
+  - The lead, not proven: libc's `waits::receive` (k264-6) loops on CHANNEL_RECEIVE's Interrupted with no wait between tries.
+  - **Does signal-safe-1 touch it?** It goes into round 4.
+- **V: the coverage floors:**
+  - taajfs 94.9 against its floor of 95: 17 lines of taajfs-fallback-1;
+  - devices 99.9 against 100: k243-sensors-1's acpi_thermal.rs:425, and small-power-1's power_time.rs:68 and :191;
+  - ring 98.4 against 100: k228-rest-1's `Ring::is_empty`.
+- **aarch64-heapswap:** `pressure 160` doesn't finish in 300 s; the machine is still working, with no panic. Same as round 2.
+
+**Round 4:** j115-rest-1, signal-safe-1 and loader-safe-1, plus your fixes for S and V. Then a full test64 again.
+
+Next mail 633.
