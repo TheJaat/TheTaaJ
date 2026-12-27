@@ -171,7 +171,13 @@ On QEMU's own CPU: `no _CST - from CPUID leaf 5: no MONITOR/MWAIT - halt only`. 
   - `suspend64-test`: passed (S3 from the shell and the lid, 1 and 4 CPUs, the watchdog boot).
   - `aarch64-test`: all passed. `aarch64-top-test`: passed, with cpupower's lines.
   - `hibernate64-test`: boots 1-2 passed. Boot 3 fails on the stack's own mismatch (Bugs, the last item), not on this branch.
-- **quickboot64 (KVM),** this branch on a loaded host: 1.750, 1.724, then 2.316, 1.892, 2.016 s.
+- **quickboot64 (KVM), alternating builds of the same tree on a host shared with other lanes:**
+  - this branch: 1.750, 1.724; 2.316, 1.892, 2.016;
+  - the base (stack-night-2, 9171fd579 / 08de3a2d), right after: 3.159, 2.732, 2.548 (load around 9);
+  - this branch again, right after that: 1.440, 1.443, 1.458 (load 5-6).
+
+  The spread is the host's, and no regression shows. cpupower is started after the shell (init.conf), so it is not on the way to it.
+- `cpupower64-test` passed again on the final build (halts 2390, then 3508).
 - **Reviewed:** the whole diff was read again before each commit.
   - Capability rules: CPU_POWER takes only `Object::CpuPower`. init never serves it, so no manifest or shell can reach it; servicefile's test pins it to cpupower at handle 0. GET needs it too, so even reading the limits is the handle's.
   - Bounds: CPUs past the last are refused, and the idle limit is capped at LATENCY_MAX_US. The percent fields and the EPP flag are refused whole, and HWP ratios are masked to 8 bits.
