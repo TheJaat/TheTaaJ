@@ -631,3 +631,33 @@ coverage floors), W (swap-test's waits on AArch64), Q1.
 j115-rest-1 (8fb09b8e4, mail 595), signal-safe-1 (ca5c85c17, mail
 598), loader-safe-1 (a31c442dc, mail 601): TheJat-WSL's, done after the
 freeze, not in this stack.
+
+## After the push of 6dfaf9910 / bff5e53d: B3, E3, W and R on the stack
+
+The coordinator's yes for these four, each in its own commit with one
+proof boot, in this order.
+
+**B3, satainstall64 (TheTaaJ e112591e3, for block_service /
+ahci-ports-2).** `wait_for_news` ignores `interrupt_wait`'s WrongType,
+as `serve_queued`'s loop does. It cannot spin: the `object_wait` before
+it is the real wait (a doorbell channel waits for a ring), and
+`interrupt_seen` takes the bell's rings, so the next wait waits again;
+any other `interrupt_wait` failure gives the turn away. `drain` never
+returns with a transfer in flight: a failed wait is polled instead
+(`finished` says when each ends; the driver's own deadline fails one
+that never does), so ahci's discard assert cannot fire through another
+path. Proof: satainstall64-test passed (207 s); no panic in any of its
+boots, and the second boot's installer saw "disk 1: 64 MiB".
+
+**E3, netdebug64 (TheKernel 40f9c3ca, for k225-rest-2).**
+`console::drain()` before the stop in `wait_at_boot`, on x86_64 and
+AArch64. Proof: netdebug64-test passed (89 s; gdb.log.text has
+"[gdb] Secure Boot: the firmware has none", "[gdb] waiting for gdb ..."
+and "[gdb] going on"), aarch64-netdebug-test passed (248 s).
+
+**W, aarch64-swap (TheKernel d9f17fd3, for swapd-keep-1's test).**
+swap-test.sh waits for each swapcheck's own end line, eight 90 s waits
+(720 s, about twice the measured 338 s), each ending at once when the
+line is there, instead of six and four. Proof: aarch64-swap-test passed
+(1014 s with its build; the two swapchecks in 24164 and 19057 ticks;
+fs's restart in between).
