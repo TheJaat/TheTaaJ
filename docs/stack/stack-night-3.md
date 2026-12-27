@@ -330,3 +330,84 @@ Clean merge.
 - not-in-stack.sh: three DONE branches not in - init-watchdog-1
   (57b32edb4, mail 592; to come later), k228-rest-1 (88a10bf2c, mail
   593) and k252-rest-1 (16797ae08, mail 594), both new since the list.
+
+## The last three (the coordinator), then the freeze
+
+### 30. init-watchdog-1 (57b32edb4; TheKernel 2004dd52)
+
+Clean merge. It keeps both things the coordinator named: `taaj::NAMES_AT_HEAPS`
+off (user/src/lib.rs - k286-2's swappable service heaps), and `Paged`'s
+pages as an IrqLock (kernel64/src/memory_object.rs).
+
+### 31. k228-rest-1 (88a10bf2c; TheKernel ce8120e7)
+
+- user/src/nic_service.rs, the driver's loop: the stack's idle sleep
+  (big-net-pool-1: woken for a ring's frame, nothing looked at while
+  asleep, the idle accounting), with k228-rest-1's
+  `card.receive_pairs(.., pair ..)` in place of `card.receive`.
+
+### 32. k252-rest-1 (16797ae08; TheKernel 651c89ce) -> TheKernel 6149e92d
+
+- kernel64/src/threads.rs `Thread::new`: the stack's fields (`call`,
+  cmake-hang-1's `note`) and k252-rest-1's `user_gs` (x86_64).
+
+### For hold-rekeep-1 (9192fde7c)
+
+fileserver/src/held.rs's long-burst test: `let mut now;` - the 0 it was
+given was never read (the test-only warning of the checks above).
+
+## The freeze
+
+After k252-rest-1 nothing else goes in (the coordinator). Each branch's tip, and its kernel and bootloader, checked as ancestors of the stack's TheTaaJ, TheKernel and TheBootloader:
+
+| Branch | TheTaaJ | TheKernel | TheBootloader | In |
+|---|---|---|---|---|
+| followups-1 | 29bf82655 | 8e1dc7c0 | 37781ff | yes |
+| usb-hotplug-fix-1 | 7e016281a | a225075b | 37781ff | yes |
+| logd-stop-2 | c1e055a2b | 4962e3ed | 37781ff | yes |
+| bugfix-3-1-sk | 8cd63945e | 7c614d35 | 37781ff | yes |
+| small-kernel-1 | c9773df66 | 70252ba4 | 63a6576 | yes |
+| bugfix-3-1 | ed7e6cbb7 | 7337c6df | 37781ff | yes |
+| small-tools-1 | 0830ebb2b | cc28ac63 | 63a6576 | yes |
+| small-power-1 | a2b5e31f7 | b703689a | 63a6576 | yes |
+| small-display-1 | e0e9a382d | 31deea54 | 63a6576 | yes |
+| small-audio-1 | b8fe24071 | 89710c9a | 63a6576 | yes |
+| small-term-1 | 191914128 | cc28ac63 | 63a6576 | yes |
+| big-disks-hib-1 | 855a32bc1 | bbd02a28 | 63a6576 | yes |
+| big-usb-fault-1 | ec5b4ae26 | 77e9392c | 63a6576 | yes |
+| big-pm-1 | 9fa20a621 | 205ba0d1 | 63a6576 | yes |
+| big-net-pool-1 | 61b1d0e08 | 08de3a2d | 37781ff | yes |
+| k218-eap-2 | 51703f518 | 82963402 | 6fbb513 | yes |
+| k218-auth-1 | 9338200bf | ebce0325 | 6fbb513 | yes |
+| ssh-ecdsa-1 | 2ffc65541 | 3ec6f728 | 6fbb513 | yes |
+| k261-rest-1 | a2da36e17 | e977b942 | 37781ff | yes |
+| clean-pager-1 | 7714ef21b | 33bb9872 | 37781ff | yes |
+| k157-cpu-power-1 | d1171c913 | 6148ebfb | 37781ff | yes |
+| k243-sensors-1 | d55d8acea | 032283a2 | 37781ff | yes |
+| taajfs-fallback-1 | c34c39af7 | cc28ac63 | 63a6576 | yes |
+| j102-pkg-1 | b5613394f | 4505321c | 87ff4ce | yes |
+| k275-theme-1 | 29e536942 | 5b846add | 37781ff | yes |
+| cmake-hang-1 | a00a204e3 | 1e1bfdec | 37781ff | yes |
+| k233-popup-1 | ea0ebee14 | 09851c0c | 63a6576 | yes |
+| qt-popup-2 | 4f4460df7 | 09851c0c | 63a6576 | yes |
+| round2-fixes-1 | f68059720 | 0a343aca | 37781ff | yes |
+| hold-rekeep-1 | 90a37b20f | 428d4780 | 37781ff | yes |
+| init-watchdog-1 | 57b32edb4 | 2004dd52 | 37781ff | yes |
+| k228-rest-1 | 88a10bf2c | ce8120e7 | 37781ff | yes |
+| k252-rest-1 | 16797ae08 | 651c89ce | 37781ff | yes |
+
+k233-popup-1 came in through 748de513d (its kinds 18 and 19), which
+holds its tip.
+
+## Checks on the frozen stack
+
+- Builds, no warnings: user64, cprogs64, kernel64, user-aarch64,
+  kernel-aarch64, kernel-riscv64.
+- idl-check passes; lanes-check, journal-check (241 unnumbered entries,
+  each its own, each with its testing note), ready-check pass.
+- kernel64-test passes, libc-test in it; its test builds' warnings are
+  the branches' own test code, as above, without hold-rekeep-1's.
+- Duplicate scan: 115 kernel calls (116 the highest), none repeated;
+  abi::stream's 8 tags unique; no idl request number repeated; abi.lock
+  has no (protocol, version, number) with two names; the window events
+  unique; libc's 20 window kinds unique; init's named table 187.
