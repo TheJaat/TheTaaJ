@@ -181,8 +181,21 @@ mod waits {
     /// does - but a handler that ends the call (`unless`) ends the wait:
     /// Err((went, Interrupted)), `went` the bytes already sent. Other
     /// errors as write_to_stream_counted's, with the count.
+    ///
+    /// The message is built on the stack, never in the heap (cmake-hang-1):
+    /// write() is async-signal-safe, and a handler's write lands wherever
+    /// its thread was - inside malloc or free too, with the heap's lock
+    /// held (a free of 64 KiB or more gives pages back to the kernel under
+    /// it: a system call, at whose return a signal is delivered). A
+    /// buffer allocated here then waited for that lock, which its own
+    /// thread held, for ever: libuv's SIGCHLD handler unlocks its lock
+    /// pipe with a write (a blocking pipe), and cmake hung so after a
+    /// ninja ended - its one thread in FUTEX_WAIT on the heap's lock,
+    /// every CPU idle (stack-night-1 and -2; `wakestress busy`,
+    /// wake-test.sh, hung at its first child before this). As
+    /// `pipes::write_now` and the reads, which never allocated.
     pub(crate) fn write_stream(channel: Handle, bytes: &[u8], unless: &Unless) -> Result<(), (usize, Error)> {
-        let mut message = alloc::vec![0u8; abi::MESSAGE_MAX as usize];
+        let mut message = [0u8; abi::MESSAGE_MAX as usize];
         message[0] = abi::stream::DATA;
         let mut went = 0;
         for chunk in bytes.chunks(abi::stream::DATA_MAX) {
