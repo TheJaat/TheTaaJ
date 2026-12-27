@@ -129,7 +129,7 @@ Text is UTF-8 everywhere, in every language (K117): the terminal, the editor and
 
 **The desktop's icons**, down its left side: Terminal, Files, Editor, Calculator, Settings, the web browser, the word processor and Pictures - those installed. Double-click one to start it. With the keys: **Super+D** chooses the first; the arrows (or Home and End) move between them, Enter or Space starts the chosen one, a letter goes to the next whose name starts with it, Escape lets go. The terminal opens beside them, 80 by 24 characters at most, not over the whole desk; its close box puts it away (to the task bar) rather than ending the system's shell.
 
-**The windows' and the panel's lettering** is the setting `desktop.chrome-font`: `bitmap` (the default, the system's own 8x8 letters, doubled) or `truetype` (the built-in DejaVu Sans Mono, smooth) - `setting set desktop.chrome-font truetype`, seen at once. The terminal's own text is not changed by it (Ctrl+= above).
+**The windows' and the panel's lettering** is the setting `desktop.chrome-font`: `bitmap` (the default, the system's own 5x8 letters, doubled) or `truetype` (the built-in DejaVu Sans Mono, smooth) - `setting set desktop.chrome-font truetype`, seen at once. The terminal's own text is not changed by it (Ctrl+= above).
 
 | Keys | What they do |
 |---|---|

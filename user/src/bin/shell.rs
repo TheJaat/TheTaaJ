@@ -2266,16 +2266,6 @@ impl Shell {
         }
     }
 
-    /// `terminal` (K?-more-terminals): another terminal and a shell for
-    /// it, joined by two new channels - the keys, from the terminal to
-    /// the shell, and the screen, from the shell (and what it runs) to
-    /// the terminal. Both are programs, started through init like any
-    /// other: `term`, whose standard input is the text it shows and whose
-    /// output the keys it sends, and which opens an ordinary window; and
-    /// `shell`, whose standard input is the keys and whose output is its
-    /// screen. Neither is waited for: the window's close box ends the
-    /// terminal, and its shell with it; `exit` ends the shell, and the
-    /// terminal with it.
     /// The optional programs the menu may offer (ui-polish-1), as found
     /// where this shell would find them - /, /bin, /system/bin - told to
     /// the display through settingsd (`gui::apps::INSTALLED_SETTING`):
@@ -2294,6 +2284,16 @@ impl Shell {
         println!("[shell] the menu's optional programs: {} ({})", if found.is_empty() { String::from("none") } else { found.join(", ") }, if told { "told" } else { "no settings service" });
     }
 
+    /// `terminal` (K?-more-terminals): another terminal and a shell for
+    /// it, joined by two new channels - the keys, from the terminal to
+    /// the shell, and the screen, from the shell (and what it runs) to
+    /// the terminal. Both are programs, started through init like any
+    /// other: `term`, whose standard input is the text it shows and whose
+    /// output the keys it sends, and which opens an ordinary window; and
+    /// `shell`, whose standard input is the keys and whose output is its
+    /// screen. Neither is waited for: the window's close box ends the
+    /// terminal, and its shell with it; `exit` ends the shell, and the
+    /// terminal with it.
     fn open_terminal(&self, run: Option<&str>) {
         let (Ok((keys_out, keys_in)), Ok((screen_out, screen_in))) = (taaj::channel_create(), taaj::channel_create()) else {
             return self.write(b"terminal: no channels for it\n");

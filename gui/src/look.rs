@@ -1262,6 +1262,15 @@ pub fn desk_cells(desk: Rect, count: usize) -> Vec<Rect> {
         .collect()
 }
 
+/// Whether Super+D gives the keys to the desk's icons (ui-polish-1):
+/// not over a window covering the screen (a game, the lock), nor with
+/// the menu open, and only when the first icon is on the screen and
+/// bare - keys taken by an icon no one sees would look like typing gone
+/// dead. Refused, the key is the window's.
+pub fn desk_takes_keys(fullscreen: bool, menu_open: bool, first_bare: bool) -> bool {
+    !fullscreen && !menu_open && first_bare
+}
+
 /// How many cells a column holds on `desk`.
 pub fn desk_rows(desk: Rect) -> usize {
     (desk.height.saturating_sub(2 * DESK_MARGIN) / DESK_CELL_HEIGHT) as usize
@@ -1960,5 +1969,14 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn super_d_is_the_desks_only_over_a_bare_desk_with_nothing_covering_the_screen() {
+        assert!(desk_takes_keys(false, false, true));
+        assert!(!desk_takes_keys(true, false, true), "a window covers the screen: its key");
+        assert!(!desk_takes_keys(false, true, true), "the menu open");
+        assert!(!desk_takes_keys(false, false, false), "the first icon under a window");
+        assert!(!desk_takes_keys(true, true, false));
     }
 }

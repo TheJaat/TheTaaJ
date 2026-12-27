@@ -168,6 +168,55 @@ pub fn installed_setting(programs: &[String]) -> String {
     format!("{INSTALLED_SETTING}={}", programs.join(","))
 }
 
+/// How often the menu is made again for `desktop.installed`
+/// (ui-polish-1): any holder of settings.change may write it, so a
+/// writer that keeps changing it gets at most one rebuild a `gap` - the
+/// changes between are taken together, the last one applied when the
+/// gap ends.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Rebuilds {
+    gap: u64,
+    last: Option<u64>,
+    pending: bool,
+}
+
+impl Rebuilds {
+    pub const fn new(gap: u64) -> Rebuilds {
+        Rebuilds { gap, last: None, pending: false }
+    }
+
+    /// The setting changed at `now`: whether the menu is made again now.
+    /// If not, it is when `due` says.
+    pub fn changed(&mut self, now: u64) -> bool {
+        match self.last {
+            Some(last) if now < last.saturating_add(self.gap) => {
+                self.pending = true;
+                false
+            }
+            _ => {
+                self.last = Some(now);
+                self.pending = false;
+                true
+            }
+        }
+    }
+
+    /// When a rebuild held back is due, if one is.
+    pub fn due(&self) -> Option<u64> {
+        self.pending.then(|| self.last.map_or(0, |last| last.saturating_add(self.gap)))
+    }
+
+    /// At `now`: whether the rebuild held back is to be done now.
+    pub fn tick(&mut self, now: u64) -> bool {
+        if self.due().is_some_and(|at| now >= at) {
+            self.last = Some(now);
+            self.pending = false;
+            return true;
+        }
+        false
+    }
+}
+
 /// Where the programs are listed, under /system: the optional entries'
 /// programs are looked for there.
 pub const PROGRAMS: &str = "bin";
@@ -752,6 +801,30 @@ mod tests {
         let found = search.results(&menu.entries);
         assert_eq!(found.iter().map(|&n| menu.entries[n].program.as_str()).collect::<Vec<_>>(), ["greet"]);
         assert_eq!(search.program(&menu.entries, 0), Some(5));
+    }
+
+    #[test]
+    fn installed_changes_rebuild_the_menu_at_most_once_a_gap_the_last_applied() {
+        let mut r = Rebuilds::new(300);
+        assert_eq!(r.due(), None);
+        assert!(r.changed(1000), "the first change: at once");
+        assert_eq!(r.due(), None);
+        // A storm: none at once, one held back.
+        for now in [1001, 1050, 1200, 1299] {
+            assert!(!r.changed(now), "at {now}: inside the gap");
+        }
+        assert_eq!(r.due(), Some(1300));
+        assert!(!r.tick(1299), "not before the gap ends");
+        assert!(r.tick(1300), "the held one at the gap's end");
+        assert!(!r.tick(1301), "once");
+        assert_eq!(r.due(), None);
+        // The held rebuild started a new gap.
+        assert!(!r.changed(1500));
+        assert_eq!(r.due(), Some(1600));
+        assert!(r.tick(5000));
+        // Quiet for a gap: at once again.
+        assert!(r.changed(5300));
+        assert!(!r.tick(9999), "nothing held");
     }
 
     #[test]

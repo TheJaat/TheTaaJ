@@ -1716,6 +1716,12 @@ struct Server {
     /// Until when /system's entries are not asked for (MENU_RETRY): a
     /// packages service that was too slow, or not there.
     menu_rest_until: u64,
+    /// /system's entry files and programs as last read (`read_menu`):
+    /// what the menu is made again from when only the installed
+    /// programs changed (`rebuild_menu`).
+    menu_source: Option<(Vec<(String, Vec<u8>)>, Vec<String>)>,
+    /// `desktop.installed`'s rebuilds of the menu, at most one a gap.
+    installed_rebuilds: gui::apps::Rebuilds,
     /// The entries last left out, each with why (`gui::apps::Menu`):
     /// said in the log when they change.
     menu_skipped: Vec<String>,
@@ -1905,6 +1911,9 @@ const MENU_FIRST_RETRY: u64 = 2 * abi::TICKS_PER_SECOND;
 const DATE_WIDTH: u32 = 320;
 const DATE_HEIGHT: u32 = 36;
 const MENU_FIRST_TRIES: u32 = 15;
+/// The least time between two rebuilds of the menu for
+/// `desktop.installed` (`gui::apps::Rebuilds`).
+const INSTALLED_GAP: u64 = 3 * abi::TICKS_PER_SECOND;
 /// The most program names taken from /system/bin's listing: what the
 /// optional entries are looked for among.
 const PROGRAMS_LISTED: usize = 1024;
@@ -2655,18 +2664,22 @@ impl Server {
         // Escape gives the keys back. While one is chosen no key reaches a
         // window.
         if pressed && self.modifiers & (CONTROL | ALT | gui::protocol::SUPER) == gui::protocol::SUPER && code == KEY_D {
-            // Only when the first is on the screen and bare: keys taken
-            // by an icon no one sees would look like typing gone dead.
+            // Not over a window covering the screen: refused, the key
+            // is that window's (`look::desk_takes_keys`).
             let bare = self.desk_cell(0).is_some_and(|cell| self.desktop.at(cell.x + cell.width as i32 / 2, cell.y + cell.height as i32 / 2).is_none());
-            if bare && !self.desktop.menu_open() {
-                let before = self.desk.chosen();
-                self.desk.choose(0);
-                self.desk_chosen(before, 0);
-                self.say("Desktop icons: arrows choose, Enter opens, Escape leaves");
+            if !look::desk_takes_keys(self.fullscreen.is_some(), self.desktop.menu_open(), bare) {
+                // (With the menu open no key reaches a window, as below.)
+                return self.desktop.menu_open();
             }
+            let before = self.desk.chosen();
+            self.desk.choose(0);
+            self.desk_chosen(before, 0);
+            self.say("Desktop icons: arrows choose, Enter opens, Escape leaves");
             return true;
         }
-        if self.desk.chosen().is_some() && !self.desktop.menu_open() && self.modifiers & (CONTROL | ALT | gui::protocol::SUPER) == 0 {
+        // An icon chosen before a window came to cover the screen keeps
+        // no keys from it.
+        if self.desk.chosen().is_some() && self.fullscreen.is_none() && !self.desktop.menu_open() && self.modifiers & (CONTROL | ALT | gui::protocol::SUPER) == 0 {
             if !down {
                 // The up of a key that went down in a window goes there.
                 let index = usize::from(code);
@@ -3324,9 +3337,20 @@ impl Server {
         let Some(programs) = read.filter(|programs| *programs != self.installed) else { return };
         println!("[display] installed programs (from the shell): {}", if programs.is_empty() { String::from("none") } else { programs.join(", ") });
         self.installed = programs;
-        // Read again now: the rest between reads is for /system's.
-        self.menu_rest_until = 0;
-        self.read_menu();
+        // The menu made again from /system as last read - not read again,
+        // and no rest between reads cut short - at most once a gap: any
+        // holder of settings.change may write this (`Rebuilds`).
+        if self.installed_rebuilds.changed(taaj::ticks()) {
+            self.rebuild_menu();
+        }
+    }
+
+    /// The menu made again from /system's entries as last read
+    /// (`menu_source`), with the installed programs as they are now.
+    fn rebuild_menu(&mut self) {
+        let (packaged, programs) = self.menu_source.take().unwrap_or_default();
+        self.build_menu(&packaged, &programs);
+        self.menu_source = Some((packaged, programs));
     }
 
     /// Something from settingsd for the system's text's face: kept,
@@ -3619,6 +3643,10 @@ impl Server {
         }
         if let Some(watched) = self.installed_setting.as_mut() {
             watched.retry(now);
+        }
+        // A rebuild for desktop.installed held back, at its gap's end.
+        if self.installed_rebuilds.tick(now) {
+            self.rebuild_menu();
         }
         // /system's entries, until read once (ui-polish-1): the desk's
         // icons for what is installed.
@@ -4529,6 +4557,13 @@ impl Server {
         } else {
             self.menu_read = true;
         }
+        self.build_menu(&packaged, &programs);
+        self.menu_source = Some((packaged, programs));
+    }
+
+    /// The menu made of /system's entry files and programs (`read_menu`),
+    /// the installed programs and the system's own.
+    fn build_menu(&mut self, packaged: &[(String, Vec<u8>)], programs: &[String]) {
         let files: Vec<(&str, &[u8])> = packaged.iter().map(|(name, text)| (name.as_str(), text.as_slice())).collect();
         // The optional entries whose programs are installed: /system/bin
         // lists them, or the first shell found them (`installed`).
@@ -8505,6 +8540,8 @@ fn main() -> i64 {
         // opens - /system may not be there yet.
         menu: menu_built(gui::apps::builtin()),
         menu_rest_until: 0,
+        menu_source: None,
+        installed_rebuilds: gui::apps::Rebuilds::new(INSTALLED_GAP),
         menu_skipped: Vec::new(),
         menu_read: false,
         menu_tries: 0,
@@ -8785,6 +8822,7 @@ fn main() -> i64 {
         let due = server.subpixel_setting.as_ref().and_then(|watched| watched.retry_at()).map_or(due, |at| due.min(at));
         let due = server.chrome_setting.as_ref().and_then(|watched| watched.retry_at()).map_or(due, |at| due.min(at));
         let due = server.installed_setting.as_ref().and_then(|watched| watched.retry_at()).map_or(due, |at| due.min(at));
+        let due = server.installed_rebuilds.due().map_or(due, |at| due.min(at));
         // And /system's entries asked for again, until read once.
         let due = if server.menu_read { due } else { due.min(server.menu_rest_until.max(taaj::ticks() + 1)) };
         // And a finger held still, for its long press (K232).

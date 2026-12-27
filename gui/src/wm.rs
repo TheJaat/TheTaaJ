@@ -1103,10 +1103,11 @@ mod tests {
         // A press on its search line: nothing (the server's).
         assert!(manager.report(Report::Pointer { x: 40, y: 40 + 20, buttons: 1 }).is_empty());
         manager.report(Report::Pointer { x: 40, y: 60, buttons: 0 });
-        // Its second entry: 36 high each, under the search line (44)
-        // under the panel's foot (40).
-        assert_eq!(manager.report(Report::Pointer { x: 40, y: 84 + 36 + 10, buttons: 1 }), vec![Decision::Menu { open: false }, Decision::Launch { entry: 1 }]);
-        manager.report(Report::Pointer { x: 40, y: 130, buttons: 0 });
+        // Its second entry: MENU_ENTRY_HEIGHT each, under the search
+        // line (44) under the panel's foot (40).
+        let row = crate::desktop::MENU_ENTRY_HEIGHT as i32;
+        assert_eq!(manager.report(Report::Pointer { x: 40, y: 84 + row + 10, buttons: 1 }), vec![Decision::Menu { open: false }, Decision::Launch { entry: 1 }]);
+        manager.report(Report::Pointer { x: 40, y: 84 + row + 10, buttons: 0 });
         // Open again, a press elsewhere only closes it - nothing raised.
         manager.report(Report::Pointer { x: 40, y: 30, buttons: 1 });
         manager.report(Report::Pointer { x: 40, y: 30, buttons: 0 });
@@ -1139,11 +1140,13 @@ mod tests {
         assert!(manager.report(Report::MenuEntries { count: 3 }).is_empty());
         assert_eq!(manager.desktop().stack().count(), windows);
         assert_eq!(manager.report(Report::Shortcut(Shortcut::Choose(2))), vec![Decision::Menu { open: false }, Decision::Launch { entry: 2 }]);
-        // Its third row by the pointer too: 36 high each, from 84.
+        // Its third row by the pointer too: MENU_ENTRY_HEIGHT each, from
+        // 84 - a pointer near a row's far edge, so a wrong height misses.
+        let row = crate::desktop::MENU_ENTRY_HEIGHT as i32;
         manager.report(Report::Pointer { x: 40, y: 30, buttons: 1 });
         manager.report(Report::Pointer { x: 40, y: 30, buttons: 0 });
-        assert_eq!(manager.report(Report::Pointer { x: 40, y: 84 + 2 * 36 + 10, buttons: 1 }), vec![Decision::Menu { open: false }, Decision::Launch { entry: 2 }]);
-        manager.report(Report::Pointer { x: 40, y: 84 + 2 * 36 + 10, buttons: 0 });
+        assert_eq!(manager.report(Report::Pointer { x: 40, y: 84 + 3 * row - 2, buttons: 1 }), vec![Decision::Menu { open: false }, Decision::Launch { entry: 2 }]);
+        manager.report(Report::Pointer { x: 40, y: 84 + 3 * row - 2, buttons: 0 });
         // More than the menu shows: MENU_MAX rows.
         manager.report(Report::MenuEntries { count: 200 });
         manager.report(Report::Shortcut(Shortcut::Menu));
