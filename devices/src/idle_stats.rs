@@ -68,7 +68,7 @@ pub fn describe(stats: &Stats) -> String {
         let _ = writeln!(out, "idle: halt only - no idle-state table from the power service");
         return out;
     }
-    let _ = writeln!(out, "idle states (the firmware's, chosen by the kernel), {} CPU(s):", stats.cpus);
+    let _ = writeln!(out, "idle states (the firmware's or CPUID's, chosen by the kernel), {} CPU(s):", stats.cpus);
     for (n, state) in stats.states.iter().enumerate() {
         let entered: u64 = stats.per_cpu.iter().map(|c| c[n].0).sum();
         let us: u64 = stats.per_cpu.iter().map(|c| c[n].1).sum();
@@ -157,7 +157,7 @@ mod tests {
         assert_eq!(stats.per_cpu, vec![vec![(10, 0), (5, 1_234_567)], vec![(3, 0), (7, 2_000_000)]]);
         assert_eq!(
             describe(&stats),
-            "idle states (the firmware's, chosen by the kernel), 2 CPU(s):\n  C1 halt, exit 1 us: entered 13 (time not measured)\n  C3 mwait 0x20, exit 150 us: entered 12, 3.24 s\n  cpu0: C1 10 C3 5 (1.24 s)\n  cpu1: C1 3 C3 7 (2.00 s)\n"
+            "idle states (the firmware's or CPUID's, chosen by the kernel), 2 CPU(s):\n  C1 halt, exit 1 us: entered 13 (time not measured)\n  C3 mwait 0x20, exit 150 us: entered 12, 3.24 s\n  cpu0: C1 10 C3 5 (1.24 s)\n  cpu1: C1 3 C3 7 (2.00 s)\n"
         );
     }
 

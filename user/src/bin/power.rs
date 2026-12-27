@@ -2818,7 +2818,13 @@ fn say_cstates(f: &mut Firmware, system: Option<Handle>) {
     if without > 0 {
         println!("[power] C-states: {without} of {} processors have no _CST", cpus.len());
     }
-    let Some(first) = tables.first() else { return };
+    let Some(first) = tables.first() else {
+        // No _CST at all (QEMU's firmware, and many PCs that leave the
+        // C-states to the OS): the states CPUID leaf 5 lists (K157,
+        // k157-cpu-power-1) - C1's always, deeper ones only with ARAT.
+        leaf5_cstates(system);
+        return;
+    };
     if tables.iter().any(|t| t != first) {
         println!("[power] C-states: the processors' _CST differ - none handed to the kernel (one table per CPU is a later step)");
         return;
@@ -2832,6 +2838,38 @@ fn say_cstates(f: &mut Firmware, system: Option<Handle>) {
         Err(taaj::Error::AccessDenied) => println!("[power] C-states: not handed over - power's system handle has no POWER right (power.service's grant)"),
         Err(error) => println!("[power] C-states: the kernel refused them ({error:?})"),
     }
+}
+
+/// The idle states from CPUID leaf 5, where no processor has a `_CST`
+/// (K157, k157-cpu-power-1): devices::acpi_cstate::leaf5_table, handed
+/// to the kernel as a `_CST`'s table is - and checked by it as any.
+fn leaf5_cstates(system: Option<Handle>) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        use core::arch::x86_64::__cpuid;
+        // A leaf past the highest is never asked.
+        let (max, max_ext) = (__cpuid(0).eax, __cpuid(0x8000_0000).eax);
+        let leaf = |n: u32, highest: u32| if n <= highest { Some(__cpuid(n)) } else { None };
+        let cpu = acpi_cstate::Leaf5 {
+            monitor: leaf(1, max).is_some_and(|l| l.ecx & (1 << 3) != 0),
+            substates: leaf(5, max).map_or(0, |l| l.edx),
+            arat: leaf(6, max).is_some_and(|l| l.eax & (1 << 2) != 0),
+            invariant_tsc: leaf(0x8000_0007, max_ext).is_some_and(|l| l.edx & (1 << 8) != 0),
+        };
+        let (table, line) = acpi_cstate::leaf5_table(&cpu);
+        println!("[power] C-states: no _CST - from CPUID leaf 5: {line}");
+        let Some(system) = system else { return };
+        if table.is_empty() {
+            return;
+        }
+        match taaj::idle_states(system, &table) {
+            Ok(n) => println!("[power] C-states: the kernel took {n} states from CPUID for every CPU"),
+            Err(taaj::Error::AccessDenied) => println!("[power] C-states: not handed over - power's system handle has no POWER right (power.service's grant)"),
+            Err(error) => println!("[power] C-states: the kernel refused CPUID's states ({error:?})"),
+        }
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = system;
 }
 
 fn main() -> i64 {

@@ -1157,6 +1157,9 @@ DISK_PROGRAMS += soundlag
 DISK_PROGRAMS += powerwatch
 # The CPU's temperature (K243), on a line of its own.
 DISK_PROGRAMS += temp energy
+# The CPUs' power policy from the shell (K157, k157-cpu-power-1): it says
+# the policy's levers are the cpupower service's alone (the same program).
+DISK_PROGRAMS += cpupower
 # Hibernation's first step (K245): an image of memory, on test disks.
 DISK_PROGRAMS += hibernate
 # The volume (K237), on a line of its own.
@@ -3090,6 +3093,17 @@ endif
 	$(call make-test-disk,$(HIBERNATE64_UEFI_LOG).disk,65536)
 	@QEMU_ARGS="-bios $(OVMF)" UEFI=1 TFSTOOL=$(TFSTOOL_RS) $(KERNEL64_DIR)/scripts/hibernate-test.sh $(ISO64_IMG) $(HIBERNATE64_UEFI_LOG).disk $(HIBERNATE64_UEFI_LOG)
 	@echo "hibernate64-uefi-test passed"
+
+# The CPUs' power policy (K157, k157-cpu-power-1): cpupower holds the
+# kernel's cpu-power handle and sets the idle and speed limits from the
+# profile; CPUID leaf 5's states where there is no _CST (TCG's -cpu max),
+# halt only without MONITOR; the counters rise; the shell's cpupower is
+# refused (scripts/cpupower-test.sh). Two boots, emulated.
+CPUPOWER64_LOG = $(BUILD_DIR)/cpupower64.log
+cpupower64-test: iso64 cprogs64 tfstool-rs
+	$(call make-test-disk,$(CPUPOWER64_LOG).disk)
+	@$(KERNEL64_DIR)/scripts/cpupower-test.sh $(ISO64_IMG) $(CPUPOWER64_LOG).disk $(CPUPOWER64_LOG)
+	@echo "cpupower64-test passed"
 
 TOP64_LOG = $(BUILD_DIR)/top64.log
 top64-test: iso64 cprogs64 tfstool-rs
@@ -11058,6 +11072,7 @@ TEST64_PARTS = \
 	aarch64-fstools-test \
 	aarch64-wakeparts-test \
 	top64-test \
+	cpupower64-test \
 	hibernate64-test \
 	hibernate-user64-test \
 	hibernate64-uefi-test \

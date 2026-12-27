@@ -322,6 +322,20 @@ fn the_files_init_is_built_with_are_right() {
     for handle in ["platform", "platform.gpio.out", "platform.i2c.out", "platform.gpio.in", "platform.i2c.in"] {
         assert!(!granted("shell", handle), "the shell is granted {handle}");
     }
+    // The cpu-power handle (K157, k157-cpu-power-1): cpupower's alone, at
+    // its startup handle 0; nobody serves it or uses it, so no program the
+    // shell starts can be given it.
+    for (name, text) in names.iter().zip(&texts) {
+        let read = service(name, text).unwrap();
+        for grant in read.grants.iter().filter(|grant| grant.handle == "cpu-power") {
+            assert_eq!(name, "cpupower", "{name} is granted {}: only cpupower may be", grant.handle);
+        }
+        assert!(read.serves.iter().all(|serve| serve.name != "cpu-power"), "{name} serves cpu-power");
+        assert!(!read.uses.contains(&"cpu-power"), "{name} uses cpu-power");
+    }
+    let cpupower = names.iter().position(|name| name == "cpupower").expect("cpupower.service");
+    let cpupower = service("cpupower", &texts[cpupower]).unwrap();
+    assert_eq!(cpupower.grants.iter().position(|grant| grant.handle == "cpu-power"), Some(0), "cpupower looks for cpu-power at handle 0");
     // keyd serves keyring.bluetooth, its 8th grant (startup handle 7).
     let keyd = names.iter().position(|name| name == "keyd").expect("keyd.service");
     let keyd = service("keyd", &texts[keyd]).unwrap();

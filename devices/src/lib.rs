@@ -36,6 +36,7 @@ pub mod kms;
 pub mod intel_display;
 pub mod acpi_battery;
 pub mod acpi_cstate;
+pub mod cpu_policy;
 pub mod acpi_pstate;
 pub mod acpi_cppc;
 pub mod acpi_notify;

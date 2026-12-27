@@ -170,6 +170,9 @@ pub const FACTS: &[&str] = &[
     "linker",
     // The kernel's jit handle (jit-1): code made at run time.
     "jit",
+    // The kernel's cpu-power handle, for cpupower (K157,
+    // k157-cpu-power-1): the CPUs' idle and speed limits.
+    "cpu-power",
     // The kernel's platform handle, for power (platform-dev-1): the
     // right to ask for a device only the firmware describes.
     "platform",
