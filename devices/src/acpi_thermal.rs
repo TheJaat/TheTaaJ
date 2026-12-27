@@ -824,8 +824,11 @@ impl FanSpeeds {
             // Rounded up to _FIF's step, as `speed` rounds its percent:
             // the firmware takes only multiples of it.
             Some(i) if self.fine_grain => {
-                let step = self.step.max(1);
-                Some((self.states[i].control.div_ceil(step) * step).min(100))
+                // Both from the firmware, any u64: capped first, so the
+                // multiply never overflows (at most 100 * 100).
+                let step = self.step.clamp(1, 100);
+                let control = self.states[i].control.min(100);
+                Some((control.div_ceil(step) * step).min(100))
             }
             Some(i) => Some(i as u64),
             None => Some(fallback),
@@ -846,7 +849,7 @@ impl FanSpeeds {
         }
         if self.fine_grain {
             let percent = (100 * (n - r) as u64).div_ceil(n as u64);
-            let step = self.step.max(1);
+            let step = self.step.clamp(1, 100);
             return Some((percent.div_ceil(step) * step).min(100));
         }
         let s = (self.states.len() as u64).saturating_sub(1);
@@ -1068,7 +1071,7 @@ pub fn fan_notice_due(last: Option<FanSaid>, status: Option<(u64, Option<u64>)>,
         (Some((level, rpm)), Some((now_level, now_rpm))) => {
             level != now_level
                 || match (rpm, now_rpm) {
-                    (Some(a), Some(b)) => 10 * a.abs_diff(b) > a.max(1),
+                    (Some(a), Some(b)) => u128::from(a.abs_diff(b)) * 10 > u128::from(a.max(1)),
                     (a, b) => a.is_some() != b.is_some(),
                 }
         }
@@ -1476,6 +1479,11 @@ mod tests {
         assert_eq!(odd.speed_at(Some((0, 2)), Some(0)), Some(100), "97 % up to 100, never past it");
         assert_eq!(fine.speed_at(Some((0, 2)), Some(0)), Some(100), "250 % is 100 %");
         assert_eq!(fine.speed_at(Some((1, 2)), Some(7)), Some(50), "not named: 100 x 1/2 to the step");
+        // Any u64 from the firmware: no overflow, never past 100 (k243-sensors-1's re-review).
+        let huge = FanSpeeds { step: u64::MAX, states: alloc::vec![state(u64::MAX, 1, 1000), state(3, 0, 5000)], ..fine.clone() };
+        assert_eq!(huge.speed_at(Some((1, 2)), Some(1)), Some(100), "a control and a step of u64::MAX: 100 %");
+        assert_eq!(huge.speed_at(Some((0, 2)), Some(0)), Some(100), "3 % to a step capped at 100");
+        assert_eq!(huge.speed(Some((1, 2))), Some(100), "speed caps the step too");
     }
 
     #[test]
@@ -1572,6 +1580,8 @@ mod tests {
         assert!(fan_notice_due(said, Some((3, Some(4750))), 1500, gap), "news, the gap past");
         assert!(!fan_notice_due(Some((None, 0)), None, 9000, gap), "no _FST again");
         assert!(fan_notice_due(Some((Some((0, Some(0))), 0)), Some((0, Some(1))), 9000, gap), "from stopped to turning");
+        assert!(fan_notice_due(Some((Some((0, Some(u64::MAX))), 0)), Some((0, Some(0))), 9000, gap), "an RPM of u64::MAX: no overflow");
+        assert!(!fan_notice_due(Some((Some((0, Some(u64::MAX))), 0)), Some((0, Some(u64::MAX - 1))), 9000, gap), "nor a change of one");
     }
 
     #[test]
