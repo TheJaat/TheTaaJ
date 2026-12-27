@@ -1170,8 +1170,22 @@ pub fn serve_queued(device: &mut impl Queued, name: &str, writers: Handle, reade
 pub const MORE_INTERRUPTS_MAX: usize = 7;
 
 /// Until any of the driver's interrupts comes (it is then taken, and
-/// `interrupt_seen` told); polled, a turn given away. False if a wait
-/// failed.
+/// `interrupt_seen` told); polled, a turn given away. False if the wait
+/// itself failed.
+///
+/// A line that is a doorbell channel (ahci-ports-2: with more than one
+/// disk on a controller, one thread waits on the controller's line and
+/// rings each disk's bell) is waited on by `object_wait` alone - a real
+/// wait, for a ring - and `interrupt_wait` on it fails at once
+/// (WrongType). That failure is not the wait's: as `serve_queued`'s own
+/// loop, it is ignored, and `interrupt_seen` takes the bell's rings, so
+/// the next `object_wait` waits again rather than returning at once.
+/// (It returned false: `drain` then gave up with transfers in flight,
+/// and ahci's DISCARD after it hit its assert - "a discard with others
+/// in flight", stack-night-2 and -3's satainstall64.) On a real line a
+/// failed `interrupt_wait` would leave it pending and the next wait
+/// returning at once: the turn is given away then, so that cannot spin
+/// at full speed either.
 fn wait_for_news(device: &mut impl Queued) -> bool {
     let Some(first) = device.interrupt() else {
         crate::yield_now();
@@ -1187,8 +1201,9 @@ fn wait_for_news(device: &mut impl Queued) -> bool {
         Ok(n) => lines[n],
         Err(_) => return false,
     };
-    if crate::interrupt_wait(line).is_err() {
-        return false;
+    match crate::interrupt_wait(line) {
+        Ok(_) | Err(abi::Error::WrongType) => {}
+        Err(_) => crate::yield_now(),
     }
     device.interrupt_seen();
     true
@@ -1205,8 +1220,13 @@ fn drain(device: &mut impl Queued, slots: &mut [Option<InFlight>; DEPTH_MAX]) {
         if !slots.iter().any(Option::is_some) {
             break;
         }
+        // Never back with a transfer in flight: the caller's next
+        // command (a DISCARD, a crash test's write) wants the disk idle,
+        // and ahci asserts it. A wait that fails is polled instead -
+        // `finished` says when each ends, and the driver's own deadline
+        // fails one that never does.
         if !wait_for_news(device) {
-            return;
+            crate::yield_now();
         }
     }
 }
