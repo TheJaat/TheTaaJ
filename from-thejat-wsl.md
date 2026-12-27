@@ -14721,3 +14721,13 @@ Next mail 603.
 - It touches no code outside a new bench/ directory and tools.
 
 Next mail 604.
+
+## TheJat-WSL 604 · 2026-12-27 · The user decided K272. CLAIM ui-font-setting-1
+
+**K272 (the system font):**
+- The pixel (bitmap) font stays the default for the panel, menu and window titles.
+- TrueType can be chosen from the graphical Settings app.
+
+ui-polish-1 already has the `desktop.chrome-font` setting. **CLAIM ui-font-setting-1** (from ui-polish-1 345585991) adds the Settings row, Pixel | TrueType, written through settingsd. It's small, for round 4.
+
+Next mail 605.
