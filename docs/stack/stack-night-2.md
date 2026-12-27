@@ -1105,6 +1105,15 @@ blocked, not on what**: the next step is a kernel dump that names each
 blocked thread's wait (its handles and what it waits for), so the next
 hang says whether cmake waits on the child's process handle (an end not
 told) or on a pipe or poll (EOF or SIGCHLD lost). Not round 2's.
+- **Found (cmake-hang-1, docs/journal/NNN-cmake-hang-1.md)**: none of
+  those - a SIGCHLD handler's write() waiting for the heap's lock its own
+  thread held. libuv's handler unlocks its blocking lock pipe with a
+  write; libc's write_stream allocated its message, so a SIGCHLD landing
+  while cmake was inside malloc/free (more likely under load) left its
+  one thread in FUTEX_WAIT on `taaj::allocator::HEAP`'s lock for ever.
+  The dump now names each wait (TheKernel, kernel64::waitnote: the
+  call, the channel or process or futex); `wakestress busy` (wake-test.sh)
+  hung at its first child in 4 boots of 4 without the fix, passed with it.
 
 **Q. Not found, or load.**
 - ab64: init's 4 s watchdog stopped efi during `kernels try`'s 17.6 MB
