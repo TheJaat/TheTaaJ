@@ -23,10 +23,13 @@
 // The logic that needs no window is in taajlogic.cpp, tested on the
 // host (logic-test.cpp).
 //
-// Not done (qt-1's journal): popup windows placed by their parent
-// (menus, combo boxes' lists, tool tips open as windows of their own,
-// where the display puts them: the window protocol has no child or
-// popup windows yet - K233, to agree with MaK-WSL), the pointer's shape,
+// Popups and dialogs (qt-popup-2, K233): a Qt::Popup window (QMenu,
+// QComboBox's list) opens as the display's MENU of the window Qt shows it
+// for, a Qt::ToolTip as its TOOLTIP, a dialog with a transient parent as
+// its DIALOG (taaj_window_popup) - placed by the display, which says where
+// (PLACED) and ends them (POPUP_DONE: Qt is told the popup closed).
+//
+// Not done (qt-1's journal): the pointer's shape,
 // moves with no button held (the display sends none), input methods
 // beyond committed text, OpenGL, the display's themes and high contrast,
 // native child windows (a widget's own QWindow inside a top-level).
@@ -36,6 +39,7 @@
 #include "taajlogic.h"
 
 #include <QtCore/QObject>
+#include <QtCore/QPointer>
 #include <QtCore/QScopedPointer>
 #include <QtCore/QTimer>
 #include <QtGui/QImage>
@@ -86,6 +90,11 @@ public:
 
 private:
     void openWindow();
+    // A popup or dialog (qt-popup-2): true if this window is one and was
+    // answered - m_window open, or refused and Qt told; false to open an
+    // ordinary window (none of them, or a dialog the display refused).
+    bool openPopup(const QByteArray &title);
+    QTaajWindow *popupParent() const;
     void closeWindow();
     void drain();
     void handle(const struct taaj_window_event &event);
@@ -96,6 +105,24 @@ private:
 
     taaj_window *m_window = nullptr;
     QSocketNotifier *m_notifier = nullptr;
+    // What it is to the display (qt-popup-2), and - a menu or tool tip -
+    // the window it is placed against: PLACED is from its top-left.
+    taajlogic::Popup m_popup = taajlogic::Popup::None;
+    QPointer<QWindow> m_parent;
+    // The window it was first opened for, while shown: a move or resize
+    // opens it again for the same one (qt-popup-2's third review: not
+    // its own submenu, found beside it).
+    QPointer<QWindow> m_shownFor;
+    bool m_reopening = false;
+    // Where and how big Qt last asked it to be, and what it was opened
+    // for: a menu or tool tip Qt moves or resizes once open is opened
+    // again there, once for a resize and a move together (the display has
+    // no move or resize for popups; QToolTip reuses its label).
+    QRect m_asked;
+    QRect m_openedFor;
+    bool m_reopenDue = false;
+    // Its attempts to open: a refusal's queued close is for its own.
+    taajlogic::Attempts m_attempts;
     QSize m_size;
     WId m_id;
     bool m_exposed = false;

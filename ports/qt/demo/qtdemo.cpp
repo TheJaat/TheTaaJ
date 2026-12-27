@@ -11,8 +11,25 @@
 //   [qtdemo] wheel: N                   the wheel over the list
 //   [qtdemo] closed                     the window closed; exit 0
 //
+// And its popups (qt-popup-2, K233), each a window of the display's:
+//
+//   [qtdemo] menu: ITEM                 an item of the File menu (Alt+F)
+//                                       or its Recent or More submenu
+//                                       chosen
+//   [qtdemo] menu closed                the File menu closed
+//   [qtdemo] combo: TEXT                the colour list (F5 opens it)
+//   [qtdemo] tool tip shown             F2: a tool tip below the field
+//   [qtdemo] dialog WxH                 F3: a dialog of the window
+//   [qtdemo] dialog closed              it closed (Escape)
+//   [qtdemo] painted: NAME              a popup drawn, once each time it
+//                                       is shown (file, recent, more,
+//                                       colours, qtooltip_label): what qt-test.sh
+//                                       waits for before a picture
+//
 // It starts with sixteen rows, "one" to "sixteen", so that the middle of
 // the window - where the pointer starts, in qt-test.sh - is on a row.
+#include <QtCore/QSet>
+#include <QtCore/QTimer>
 #include <QtCore/QtPlugin>
 #include <QtGui/QFontInfo>
 #include <QtGui/QGuiApplication>
@@ -20,6 +37,13 @@
 #include <QtGui/QMouseEvent>
 #include <QtGui/QWheelEvent>
 #include <QtWidgets/QApplication>
+#include <QtWidgets/QComboBox>
+#include <QtWidgets/QDialog>
+#include <QtWidgets/QLabel>
+#include <QtWidgets/QMenu>
+#include <QtWidgets/QMenuBar>
+#include <QtGui/QShortcut>
+#include <QtWidgets/QToolTip>
 #include <QtWidgets/QHBoxLayout>
 #include <QtWidgets/QLineEdit>
 #include <QtWidgets/QListWidget>
@@ -73,6 +97,33 @@ private:
     QListWidget *m_list;
 };
 
+// A popup window's first paint after it is shown, said once the event
+// that painted it is done - its backing store flushed to the display.
+class Painted : public QObject
+{
+protected:
+    bool eventFilter(QObject *object, QEvent *event) override
+    {
+        auto *w = qobject_cast<QWidget *>(object);
+        if (!w || !w->isWindow() || w->objectName().isEmpty())
+            return false;
+        const Qt::WindowType type = w->windowType();
+        if (type != Qt::Popup && type != Qt::ToolTip)
+            return false;
+        if (event->type() == QEvent::Hide) {
+            m_said.remove(w);
+        } else if (event->type() == QEvent::Paint && !m_said.contains(w)) {
+            m_said.insert(w);
+            const QString name = w->objectName();
+            QTimer::singleShot(0, [name] { say(QStringLiteral("painted: %1").arg(name)); });
+        }
+        return false;
+    }
+
+private:
+    QSet<QWidget *> m_said;
+};
+
 } // namespace
 
 int main(int argc, char **argv)
@@ -99,6 +150,61 @@ int main(int argc, char **argv)
     layout->addWidget(list);
     layout->addLayout(buttons);
 
+    // The popups (qt-popup-2): a menu bar's File menu - Open first, for
+    // the mouse; Recent, a submenu as addMenu makes it; More, a submenu
+    // made as many programs do, a child of the window (so Qt gives it the
+    // window as its transient parent, not the menu); Save. A colour list;
+    // a tool tip and a dialog on keys.
+    auto *bar = new QMenuBar;
+    QMenu *file = bar->addMenu(QStringLiteral("&File"));
+    file->setObjectName(QStringLiteral("file"));
+    file->addAction(QStringLiteral("&Open"));
+    QMenu *recent = file->addMenu(QStringLiteral("&Recent"));
+    recent->setObjectName(QStringLiteral("recent"));
+    for (const char *name : {"first", "second"})
+        recent->addAction(QString::fromLatin1(name));
+    auto *more = new QMenu(QStringLiteral("&More"), &window);
+    more->setObjectName(QStringLiteral("more"));
+    more->addAction(QStringLiteral("third"));
+    file->addMenu(more);
+    file->addAction(QStringLiteral("&Save"));
+    layout->setMenuBar(bar);
+    // (A submenu's choice is its parent menu's triggered too.)
+    QObject::connect(file, &QMenu::triggered, [](QAction *action) {
+        if (!action->menu())
+            say(QStringLiteral("menu: %1").arg(action->text().remove(QLatin1Char('&'))));
+    });
+    QObject::connect(file, &QMenu::aboutToHide, [] { say(QStringLiteral("menu closed")); });
+    auto *colours = new QComboBox;
+    colours->addItems({QStringLiteral("red"), QStringLiteral("green"), QStringLiteral("blue")});
+    buttons->addWidget(colours);
+    colours->view()->window()->setObjectName(QStringLiteral("colours"));
+    QObject::connect(colours, &QComboBox::currentTextChanged, [](const QString &text) { say(QStringLiteral("combo: %1").arg(text)); });
+    auto *openList = new QShortcut(QKeySequence(Qt::Key_F5), &window);
+    QObject::connect(openList, &QShortcut::activated, [colours] {
+        colours->setFocus();
+        colours->showPopup();
+    });
+    auto *tip = new QShortcut(QKeySequence(Qt::Key_F2), &window);
+    QObject::connect(tip, &QShortcut::activated, [field] {
+        QToolTip::showText(field->mapToGlobal(QPoint(20, field->height())), QStringLiteral("A tool tip from Qt"), field);
+        say(QStringLiteral("tool tip shown"));
+    });
+    auto *dialog = new QDialog(&window);
+    dialog->setWindowTitle(QStringLiteral("Qt dialog"));
+    auto *dialogLayout = new QVBoxLayout(dialog);
+    dialogLayout->addWidget(new QLabel(QStringLiteral("A dialog of qtdemo's window")));
+    auto *ok = new QPushButton(QStringLiteral("OK"));
+    dialogLayout->addWidget(ok);
+    QObject::connect(ok, &QPushButton::clicked, dialog, &QDialog::accept);
+    QObject::connect(dialog, &QDialog::finished, [] { say(QStringLiteral("dialog closed")); });
+    auto *ask = new QShortcut(QKeySequence(Qt::Key_F3), &window);
+    QObject::connect(ask, &QShortcut::activated, [dialog] {
+        dialog->resize(260, 120);
+        dialog->show();
+        say(QStringLiteral("dialog %1x%2").arg(dialog->width()).arg(dialog->height()));
+    });
+
     auto addRow = [&] {
         const QString text = field->text();
         if (text.isEmpty())
@@ -117,6 +223,8 @@ int main(int argc, char **argv)
         if (row >= 0)
             say(QStringLiteral("selected: %1 %2").arg(row).arg(list->item(row)->text()));
     });
+    Painted painted;
+    app.installEventFilter(&painted);
     Watch watch(list);
     list->viewport()->installEventFilter(&watch);
     list->installEventFilter(&watch);

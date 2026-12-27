@@ -12,6 +12,7 @@
 #include <QtGui/QGuiApplication>
 #include <QtGui/QWindow>
 #include <QtGui/private/qfreetypefontdatabase_p.h>
+#include <QtGui/private/qguiapplication_p.h>
 #include <QtGui/private/qgenericunixeventdispatcher_p.h>
 #include <qpa/qwindowsysteminterface.h>
 
@@ -63,7 +64,7 @@ QSizeF QTaajScreen::physicalSize() const
 // ---- windows ----------------------------------------------------------------
 
 QTaajWindow::QTaajWindow(QWindow *window)
-    : QPlatformWindow(window), m_size(sides(window->geometry().size())), m_id(nextId++)
+    : QPlatformWindow(window), m_asked(window->geometry()), m_size(sides(window->geometry().size())), m_id(nextId++)
 {
     m_answerLate.setSingleShot(true);
     m_answerLate.setInterval(250);
@@ -98,7 +99,12 @@ void QTaajWindow::openWindow()
     QByteArray title = window()->title().toUtf8();
     if (title.isEmpty())
         title = QCoreApplication::applicationName().toUtf8();
-    m_window = taaj_window_open(title.constData(), m_size.width(), m_size.height());
+    if (openPopup(title)) {
+        if (!m_window)
+            return;
+    } else {
+        m_window = taaj_window_open(title.constData(), m_size.width(), m_size.height());
+    }
     if (!m_window) {
         char words[65] = {};
         taaj_window_refused(words, sizeof words);
@@ -124,6 +130,109 @@ void QTaajWindow::openWindow()
     drain();
 }
 
+// The window a popup is shown for: its transient parent's (Qt gives
+// QMenu's, QComboBox's list's and a tool tip's of a widget), else the one
+// with the focus - open, and not this one.
+QTaajWindow *QTaajWindow::popupParent() const
+{
+    QWindow *parent = window()->transientParent();
+    if (!parent && QGuiApplication::focusWindow() != window())
+        parent = QGuiApplication::focusWindow();
+    // Opened again (a move or resize): for the window it was shown for.
+    if (m_reopening && m_shownFor) {
+        auto *first = static_cast<QTaajWindow *>(m_shownFor->handle());
+        return first && first->m_window ? first : nullptr;
+    }
+    auto *w = parent ? static_cast<QTaajWindow *>(parent->handle()) : nullptr;
+    if (!w || !w->m_window)
+        return nullptr;
+    // A menu whose transient parent is a window may be a submenu all the
+    // same (`new QMenu(title, mainWindow)` added to a menu): its menu is
+    // the open one of ours Qt put it beside (taajlogic::submenuAmong).
+    // Qt's popups, top last - this one not among them on a first show
+    // (QWidget shows it, then makes it the active popup); listed, only
+    // those below it count.
+    if (m_popup == taajlogic::Popup::Menu && w->m_popup != taajlogic::Popup::Menu) {
+        std::vector<taajlogic::Rect> rects;
+        std::vector<QTaajWindow *> menus;
+        int self = -1;
+        for (QWindow *each : QGuiApplicationPrivate::popup_list) {
+            if (each == window()) {
+                self = int(rects.size());
+                continue;
+            }
+            auto *m = each ? static_cast<QTaajWindow *>(each->handle()) : nullptr;
+            if (m && m->m_window && m->m_popup == taajlogic::Popup::Menu) {
+                const QRect g = m->geometry();
+                rects.push_back(taajlogic::Rect{g.x(), g.y(), g.width(), g.height()});
+                menus.push_back(m);
+            }
+        }
+        const QRect g = geometry();
+        const int at = taajlogic::submenuAmong(rects, self, taajlogic::Rect{g.x(), g.y(), g.width(), g.height()});
+        if (at >= 0)
+            return menus[size_t(at)];
+    }
+    return w;
+}
+
+bool QTaajWindow::openPopup(const QByteArray &title)
+{
+    using taajlogic::Popup;
+    m_popup = taajlogic::popupOf(window()->flags(), window()->transientParent() != nullptr);
+    if (m_popup == Popup::None)
+        return false;
+    const unsigned attempt = m_attempts.next();
+    m_openedFor = m_asked;
+    QTaajWindow *parent = popupParent();
+    const char *what = m_popup == Popup::Menu ? "menu" : m_popup == Popup::Tooltip ? "tool tip" : "dialog";
+    if (parent && m_popup == Popup::Dialog) {
+        m_window = taaj_window_popup(parent->m_window, TAAJ_POPUP_DIALOG, TAAJ_POPUP_BELOW, 0, 0, 0, 0,
+                                     uint32_t(m_size.width()), uint32_t(m_size.height()), title.constData());
+    } else if (parent) {
+        // Qt placed it in its own idea of the screen: its place from the
+        // parent's top-left there is the anchor.
+        const QPoint at = geometry().topLeft() - parent->geometry().topLeft();
+        const taajlogic::PopupAsk ask = taajlogic::popupAsk(at.x(), at.y(), parent->m_size.width(), parent->m_size.height(),
+                                                            m_popup == Popup::Menu && parent->m_popup == Popup::Menu);
+        m_window = taaj_window_popup(parent->m_window, m_popup == Popup::Menu ? TAAJ_POPUP_MENU : TAAJ_POPUP_TOOLTIP,
+                                     ask.edge, ask.x, ask.y, uint32_t(ask.width), 0, uint32_t(m_size.width()),
+                                     uint32_t(m_size.height()), title.constData());
+        m_parent = parent->window();
+        if (!m_reopening)
+            m_shownFor = parent->window();
+    }
+    if (m_window)
+        return true;
+    char words[65] = {};
+    if (parent)
+        taaj_window_refused(words, sizeof words);
+    else
+        std::strcpy(words, "no window of the program's to show it for");
+    // A dialog refused (its window put away, covering the screen): an
+    // ordinary window after all - Qt's dialog is still seen and answered
+    // (a modal one would otherwise hold its program with nothing shown).
+    if (m_popup == Popup::Dialog) {
+        qCDebug(lcTaaj, "the dialog \"%s\" opens as a window of its own (%s)", title.constData(), words);
+        m_popup = Popup::None;
+        return false;
+    }
+    // A menu or tool tip refused (its window not focused, too big): not
+    // shown - Qt is told it closed, later (this is inside its show).
+    qCDebug(lcTaaj, "the %s \"%s\" was not shown (%s)", what, title.constData(), words);
+    m_parent = nullptr;
+    // Only if this attempt is still the last and nothing opened since:
+    // Qt may show the window again before this runs, and it may open.
+    QMetaObject::invokeMethod(
+        this,
+        [this, attempt] {
+            if (m_attempts.current(attempt) && !m_window)
+                QWindowSystemInterface::handleCloseEvent(window());
+        },
+        Qt::QueuedConnection);
+    return true;
+}
+
 void QTaajWindow::closeWindow()
 {
     if (!m_window)
@@ -147,6 +256,7 @@ void QTaajWindow::closeWindow()
     m_keys.reset();
     m_buttons = 0;
     m_modifiers = 0;
+    m_parent = nullptr;
 }
 
 void QTaajWindow::setVisible(bool visible)
@@ -155,6 +265,7 @@ void QTaajWindow::setVisible(bool visible)
         openWindow();
     } else {
         closeWindow();
+        m_shownFor = nullptr;
         QWindowSystemInterface::handleExposeEvent(window(), QRegion());
         if (QGuiApplication::focusWindow() == window())
             QWindowSystemInterface::handleFocusWindowChanged(nullptr, Qt::ActiveWindowFocusReason);
@@ -163,6 +274,35 @@ void QTaajWindow::setVisible(bool visible)
 
 void QTaajWindow::setGeometry(const QRect &rect)
 {
+    // A menu or tool tip Qt moves or resizes while open (QToolTip's label
+    // given new text, a completer's list): opened again where Qt asks -
+    // the display has no move or resize for popups - on the next turn of
+    // the event loop, so that a resize and the move after it (QToolTip's
+    // reuse) open it again once. Qt's own rect asked again (after PLACED
+    // corrected it), or the placed one, changes nothing.
+    const bool placed = m_popup == taajlogic::Popup::Menu || m_popup == taajlogic::Popup::Tooltip;
+    if (m_window && placed) {
+        m_asked = rect;
+        if (m_reopenDue)
+            return;
+        m_reopenDue = true;
+        QMetaObject::invokeMethod(
+            this,
+            [this] {
+                m_reopenDue = false;
+                if (!m_window || m_asked == m_openedFor || m_asked == geometry())
+                    return;
+                closeWindow();
+                m_size = sides(m_asked.size());
+                QPlatformWindow::setGeometry(QRect(m_asked.topLeft(), m_size));
+                m_reopening = true;
+                openWindow();
+                m_reopening = false;
+            },
+            Qt::QueuedConnection);
+        return;
+    }
+    m_asked = rect;
     if (!m_window) {
         // Not open yet: opened at this size.
         m_size = sides(rect.size());
@@ -238,6 +378,15 @@ void QTaajWindow::drain()
             break;
         struct taaj_window_event event;
         if (waiting < 0 || taaj_window_event(m_window, &event) < 0) {
+            // A dialog ends with its window: the display closes its
+            // channel, saying nothing (k233-popups.md) - not a fault. Any
+            // other error still is.
+            if (m_popup == taajlogic::Popup::Dialog && errno == EPIPE) {
+                qCDebug(lcTaaj) << "the dialog ended with its window";
+                closeWindow();
+                QWindowSystemInterface::handleCloseEvent(window());
+                return;
+            }
             qWarning("qt.qpa.taaj: the display has gone: the window \"%s\" closed",
                      qPrintable(window()->title()));
             closeWindow();
@@ -313,6 +462,26 @@ void QTaajWindow::handle(const struct taaj_window_event &event)
         }
         break;
     }
+    case TAAJ_WINDOW_PLACED:
+        // Where the display put the popup, from its parent's top-left:
+        // Qt's idea of its place corrected - its pointer's positions on
+        // the screen, a submenu's from it, follow.
+        if (m_parent) {
+            // The parent's platform geometry, as openPopup took it.
+            const QRect parentAt = m_parent->handle() ? m_parent->handle()->geometry() : m_parent->geometry();
+            const QRect placed(parentAt.topLeft() + QPoint(event.u.pointer.x, event.u.pointer.y), m_size);
+            QPlatformWindow::setGeometry(placed);
+            QWindowSystemInterface::handleGeometryChange(window(), placed);
+        }
+        break;
+    case TAAJ_WINDOW_POPUP_DONE:
+        // The display ended it (a press outside, its window changed,
+        // replaced) and closes its channel: Qt closes the popup, as on
+        // its own press outside - a menu chain, menu by menu.
+        qCDebug(lcTaaj) << "the popup ended:" << event.u.on;
+        closeWindow();
+        QWindowSystemInterface::handleCloseEvent(window());
+        return;
     case TAAJ_WINDOW_REDRAW:
         m_pacer.reset();
         QWindowSystemInterface::handleExposeEvent(window(), QRegion(full()));

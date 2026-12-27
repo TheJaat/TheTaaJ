@@ -7614,10 +7614,11 @@ impl Server {
             if !self.desktop.may_take_dialog(parent) {
                 return refuse("its window is put away or on another desk");
             }
-            // Nor under a window covering the screen, which the dialog
-            // could not be seen over: refused, the simpler rule.
+            // A window covering the screen leaves it first: else the
+            // dialog - modal, often - would be hidden under it, its
+            // program waiting on it unseen (qt-popup-2's review).
             if self.fullscreen.is_some_and(|(on, _, _)| on == parent) {
-                return refuse("its window covers the screen");
+                self.leave_fullscreen("a dialog of it opened");
             }
             let (width, height) = (ask.width + 2 * BORDER, ask.height + TITLE_HEIGHT + 2 * BORDER);
             let room = self.popup_room(frame.x + frame.width as i32 / 2, None);

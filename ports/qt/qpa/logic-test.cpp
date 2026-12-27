@@ -270,9 +270,89 @@ static void pacing()
     CHECK(!p.answered());           // a late answer: nothing
 }
 
+static void popups()
+{
+    // Qt's window types: ToolTip holds Popup's bits, and is not a menu.
+    CHECK(popupOf(Qt::Popup, true) == Popup::Menu);
+    CHECK(popupOf(Qt::Popup, false) == Popup::Menu);
+    CHECK(popupOf(Qt::ToolTip, false) == Popup::Tooltip);
+    CHECK(popupOf(Qt::ToolTip | Qt::BypassGraphicsProxyWidget, true) == Popup::Tooltip);
+    CHECK(popupOf(Qt::Popup | Qt::FramelessWindowHint | Qt::NoDropShadowWindowHint, true) == Popup::Menu);
+    CHECK(popupOf(Qt::Dialog, true) == Popup::Dialog);
+    CHECK(popupOf(Qt::Sheet, true) == Popup::Dialog);
+    CHECK(popupOf(Qt::Dialog, false) == Popup::None);
+    CHECK(popupOf(Qt::Window, true) == Popup::None);
+    CHECK(popupOf(Qt::Tool, true) == Popup::None);
+    CHECK(popupOf(Qt::SplashScreen, false) == Popup::None);
+    // A menu bar's menu below its item, at a point.
+    PopupAsk a = popupAsk(10, 25, 480, 360, false);
+    CHECK(a.edge == 0 && a.x == 10 && a.y == 25 && a.width == 0);
+    // A submenu right of a line across its parent to where Qt put it
+    // (Fusion overlaps the parent by a few pixels): a flip goes left of
+    // the whole parent.
+    a = popupAsk(88, 4, 94, 69, true);
+    CHECK(a.edge == 1 && a.x == 0 && a.y == 4 && a.width == 88);
+    // Qt flipped it left itself (x negative): the parent's width - the
+    // display chooses the side.
+    a = popupAsk(-84, 4, 94, 69, true);
+    CHECK(a.edge == 1 && a.x == 0 && a.width == 94);
+    a = popupAsk(500, 10, 94, 69, true);
+    CHECK(a.edge == 1 && a.width == 94 && a.y == 10);
+    // Past the parent: clipped into it (a tool tip below the pointer at
+    // the window's foot; a menu Qt slid left of the window).
+    a = popupAsk(30, 380, 480, 360, false);
+    CHECK(a.x == 30 && a.y == 360);
+    a = popupAsk(-15, -3, 480, 360, false);
+    CHECK(a.x == 0 && a.y == 0);
+}
+
+static void submenus()
+{
+    // The File menu at (201, 193), 94x69.
+    const std::vector<Rect> one{{201, 193, 94, 69}};
+    CHECK(submenuOf(one, Rect{289, 193, 84, 48}) == 0);  // Fusion's overlap, right
+    CHECK(submenuOf(one, Rect{295, 230, 84, 48}) == 0);  // exactly beside, lower item
+    CHECK(submenuOf(one, Rect{123, 193, 84, 48}) == 0);  // flipped left (right at 207)
+    CHECK(submenuOf(one, Rect{201, 193, 84, 48}) == -1); // over it: a menu bar's next menu at the same place
+    CHECK(submenuOf(one, Rect{260, 193, 94, 69}) == -1); // the menu bar's Edit menu, beside File's item
+    CHECK(submenuOf(one, Rect{289, 262, 84, 48}) == -1); // below the menu's foot
+    CHECK(submenuOf(one, Rect{289, 170, 84, 48}) == -1); // above its top
+    CHECK(submenuOf({}, Rect{289, 193, 84, 48}) == -1);
+    // Two open, top first: the submenu's own submenu goes with the top.
+    const std::vector<Rect> two{{289, 193, 84, 48}, {201, 193, 94, 69}};
+    CHECK(submenuOf(two, Rect{367, 200, 60, 40}) == 0);
+    CHECK(submenuOf(two, Rect{289, 210, 84, 48}) == 1);
+    // Over Qt's list, bottom first, without the asking window itself;
+    // `self`: how many of the list were below it. File opened again (a move or resize)
+    // while its Recent is open beside it at the first item's height:
+    // File's own rect, against Recent, passes the flipped side and the
+    // level test - only the popups below File count, and there are none.
+    const Rect file{201, 193, 94, 69}, recentOpen{289, 193, 84, 48};
+    CHECK(submenuOf({recentOpen}, file) == 0); // the trap, unguarded
+    CHECK(submenuAmong({recentOpen}, 0, file) == -1);
+    // Not listed yet (a first show): all count, the top first.
+    CHECK(submenuAmong({file}, -1, recentOpen) == 0);
+    CHECK(submenuAmong({file, recentOpen}, -1, Rect{367, 200, 60, 40}) == 1);
+    CHECK(submenuAmong({file, recentOpen}, -1, Rect{289, 210, 84, 48}) == 0);
+    // Recent opened again, listed above File: File still its menu.
+    CHECK(submenuAmong({file}, 1, Rect{289, 214, 84, 48}) == 0);
+    // A third menu above Recent, Recent opened again: still File.
+    CHECK(submenuAmong({file, Rect{367, 200, 60, 40}}, 1, Rect{289, 193, 84, 48}) == 0);
+    CHECK(submenuAmong({}, -1, recentOpen) == -1);
+    CHECK(submenuAmong({file}, 5, recentOpen) == 0); // past the end: all
+    // Attempts: a queued close of an old one is stale.
+    Attempts attempts;
+    const unsigned first = attempts.next();
+    CHECK(attempts.current(first));
+    const unsigned second = attempts.next();
+    CHECK(!attempts.current(first) && attempts.current(second));
+}
+
 int main()
 {
     keys();
+    popups();
+    submenus();
     assembler();
     mouse();
     pixels();

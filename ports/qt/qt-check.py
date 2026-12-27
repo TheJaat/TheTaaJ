@@ -3,6 +3,7 @@
 the screen, drawn by Qt.
 
     usage: qt-check.py SCREEN.ppm WIDTHxHEIGHT
+           qt-check.py popup SCREEN.ppm X Y WIDTH HEIGHT
 
 The window is found by the Fusion style's window colour, (239, 239, 239),
 which nothing else on TheTaaJ's desktop is: every pixel of it must lie in
@@ -12,6 +13,12 @@ the list and the buttons. Inside the box there must be Qt's text: dark
 pixels (each channel under 96) where the rows' names, the placeholder and
 the buttons' words are, and the list's white base. Exits 0 with what it
 found, or 1 with the first thing wrong.
+
+popup (qt-popup-2): a popup of Qt's - a menu, a list, a tool tip - is
+drawn where the display said it put it: in that box, at least half the
+pixels light (each channel 200 or more: Qt's menu and list base, the
+window colour, the tool tip's pale yellow) and at least 20 dark ones
+(its words).
 """
 import sys
 
@@ -48,7 +55,34 @@ def read_ppm(path):
     return width, height, pixels
 
 
+def popup(path, x, y, w, h):
+    width, height, pixels = read_ppm(path)
+    if w < 1 or h < 1 or x < 0 or y < 0 or x + w > width or y + h > height:
+        fail(f"the box {w}x{h} at ({x}, {y}) is not on the {width}x{height} screen")
+    light = dark = 0
+    for row in range(y, y + h):
+        for column in range(x, x + w):
+            i = (row * width + column) * 3
+            r, g, b = pixels[i], pixels[i + 1], pixels[i + 2]
+            if r >= 200 and g >= 200 and b >= 200:
+                light += 1
+            elif r < 96 and g < 96 and b < 96:
+                dark += 1
+    if light * 2 < w * h:
+        fail(f"only {light} of the {w * h} pixels of the popup at ({x}, {y}) are light: not Qt's popup")
+    if dark < 20:
+        fail(f"only {dark} dark pixels in the popup at ({x}, {y}): no words drawn")
+    print(f"qt-check: a popup of Qt's at ({x}, {y}), {w}x{h}: {light} light pixels, {dark} of words")
+
+
 def main():
+    if len(sys.argv) == 7 and sys.argv[1] == "popup":
+        try:
+            x, y, w, h = (int(n) for n in sys.argv[3:])
+        except ValueError:
+            fail(f"not a box: {' '.join(sys.argv[3:])}")
+        popup(sys.argv[2], x, y, w, h)
+        return
     if len(sys.argv) != 3:
         fail("usage: qt-check.py SCREEN.ppm WIDTHxHEIGHT")
     width, height, pixels = read_ppm(sys.argv[1])

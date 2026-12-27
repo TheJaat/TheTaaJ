@@ -168,6 +168,72 @@ private:
     bool wanted_ = false;
 };
 
+// Popups and dialogs (qt-popup-2, K233, docs/design/k233-popups.md):
+// what a Qt window is to the display, and how it is asked for.
+enum class Popup {
+    None = 0,    // an ordinary window
+    Menu = 1,    // Qt::Popup: QMenu, QComboBox's list (TAAJ_POPUP_MENU)
+    Tooltip = 2, // Qt::ToolTip: QToolTip (TAAJ_POPUP_TOOLTIP)
+    Dialog = 3,  // Qt::Dialog or Qt::Sheet with a parent (TAAJ_POPUP_DIALOG)
+};
+
+// What a window of `flags` is; `parented`: it has a transient parent.
+// A dialog with none is an ordinary window; a menu or tool tip is one
+// whatever its parent (one is found for it, or it is not shown).
+Popup popupOf(Qt::WindowFlags flags, bool parented);
+
+// A menu or tool tip asked for: TAAJ_POPUP_BELOW (0) or _RIGHT (1), and
+// the anchor, in the parent's pixels from its top-left: (x, y), `width`
+// wide (0: a point).
+struct PopupAsk {
+    int edge;
+    int x;
+    int y;
+    int width;
+};
+
+// Qt put the popup's top-left at (`x`, `y`) of its parent, which is
+// `width` x `height`; `submenu`: a menu of a menu. Clipped into the parent
+// (the display refuses an anchor outside it; Qt's tool tips go below the
+// pointer, past the window's foot near it):
+//   - a submenu: RIGHT of a line from the parent's left edge to Qt's x -
+//     Qt's place, and flipped by the display it goes left of the whole
+//     parent menu, not over it; Qt's own flip (x at or left of 0) taken
+//     as the parent's width, so the display chooses the side;
+//   - else BELOW the point - a menu flipped by the display goes above it.
+PopupAsk popupAsk(int x, int y, int width, int height, bool submenu);
+
+// A menu whose transient parent is a window, not a menu, may still be a
+// submenu (qt-popup-2's review): QMenu takes its native parent widget's
+// window as the transient parent, so `new QMenu(title, mainWindow)` added
+// to a menu has the main window. Its parent menu is found by place:
+// Qt put a submenu beside its menu's item - its left at the menu's right
+// edge, or its right at the menu's left edge (flipped), a few pixels
+// either way, its top within the menu's height. `menus`: the open menus,
+// top first; `popup`: where Qt put the new one. The first that fits, or
+// -1: not a submenu (a menu bar's next menu, a combo box's list).
+int submenuOf(const std::vector<Rect> &menus, Rect popup);
+
+// The same over Qt's popup list, `open` bottom first as Qt keeps it,
+// without the window asking; `self`: how many of `open` were below it in
+// Qt's list (-1: not listed yet, as a popup being shown for the first
+// time): only the popups below it count - never one
+// opened from it, such as its own submenu when it is opened again (a
+// move or resize: qt-popup-2's third review). The index in `open`, or -1.
+int submenuAmong(const std::vector<Rect> &open, int self, Rect popup);
+
+// The attempts to open a window, numbered (qt-popup-2's review): a
+// refusal's close, queued for later, is for its own attempt only - not
+// for the same window shown again and opened since.
+class Attempts {
+public:
+    unsigned next() { return ++count_; }
+    bool current(unsigned attempt) const { return attempt == count_; }
+
+private:
+    unsigned count_ = 0;
+};
+
 } // namespace taajlogic
 
 #endif

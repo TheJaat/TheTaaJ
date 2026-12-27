@@ -353,4 +353,54 @@ void FramePacer::reset()
     outstanding_ = 0;
 }
 
+Popup popupOf(Qt::WindowFlags flags, bool parented)
+{
+    // ToolTip's bits hold Popup's: the type compared whole.
+    switch (flags & Qt::WindowType_Mask) {
+    case Qt::ToolTip:
+        return Popup::Tooltip;
+    case Qt::Popup:
+        return Popup::Menu;
+    case Qt::Dialog:
+    case Qt::Sheet:
+        return parented ? Popup::Dialog : Popup::None;
+    default:
+        return Popup::None;
+    }
+}
+
+int submenuOf(const std::vector<Rect> &menus, Rect popup)
+{
+    // Fusion overlaps a submenu with its menu by a few pixels; a little
+    // more either way still counts as beside it.
+    const int slack = 12;
+    for (size_t i = 0; i < menus.size(); i++) {
+        const Rect &m = menus[i];
+        const int right = m.x + m.width;
+        const bool beside = (popup.x >= right - slack && popup.x <= right + slack)
+                            || (popup.x + popup.width >= m.x - slack && popup.x + popup.width <= m.x + slack);
+        const bool level = popup.y >= m.y - slack && popup.y < m.y + m.height;
+        if (beside && level)
+            return int(i);
+    }
+    return -1;
+}
+
+int submenuAmong(const std::vector<Rect> &open, int self, Rect popup)
+{
+    const size_t end = self < 0 ? open.size() : size_t(self) < open.size() ? size_t(self) : open.size();
+    std::vector<Rect> below(open.rbegin() + std::ptrdiff_t(open.size() - end), open.rend());
+    const int at = submenuOf(below, popup);
+    return at < 0 ? -1 : int(end) - 1 - at;
+}
+
+PopupAsk popupAsk(int x, int y, int width, int height, bool submenu)
+{
+    const int cx = x < 0 ? 0 : (x > width ? width : x);
+    const int cy = y < 0 ? 0 : (y > height ? height : y);
+    if (submenu)
+        return PopupAsk{1, 0, cy, cx > 0 ? cx : width};
+    return PopupAsk{0, cx, cy, 0};
+}
+
 } // namespace taajlogic
