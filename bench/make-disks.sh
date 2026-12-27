@@ -10,9 +10,17 @@
 #     TAAJ_SIGN_KEY   the tree's signing key, without .seed and .pub
 #     PACKAGE_VERSION the package's version (0.1.0)
 set -eu
+[ $# -eq 3 ] || { echo "usage: make-disks.sh OUTDIR TAAJ_TAAJBENCH LINUX_TAAJBENCH" >&2; exit 2; }
 OUT=$1
 TAAJ_BIN=$2
 LINUX_BIN=$3
+# OUTDIR has files removed in it: never empty, the root, or a name with
+# spaces or a leading dash.
+case $OUT in
+    '' | / | -* | *' '* | *'
+'*) echo "make-disks: refusing OUTDIR '$OUT'" >&2; exit 2 ;;
+esac
+[ -f "$TAAJ_BIN" ] && [ -f "$LINUX_BIN" ] || { echo "make-disks: no $TAAJ_BIN or $LINUX_BIN" >&2; exit 2; }
 HERE=$(cd "$(dirname "$0")" && pwd)
 : "${TFSTOOL:?}" "${PKGTOOL:?}" "${TAAJ_SIGN_KEY:?}"
 VERSION=${PACKAGE_VERSION:-0.1.0}

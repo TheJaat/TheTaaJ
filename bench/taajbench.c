@@ -6,7 +6,9 @@
  *
  *     taajbench: NAME VALUE UNIT
  *
- * which bench/run.py collects. It measures; it does not judge.
+ * which bench/run.py collects. It measures; it does not judge. The
+ * lines are kept and printed together at the end, so that drawing them
+ * (TheTaaJ's terminal and display) overlaps no measurement.
  *
  *   taajbench all DIR HOST PORT   every measurement below, in order
  *   taajbench files DIR           small files and one big file in DIR
@@ -29,6 +31,10 @@
  *   small_unlink     unlink of each - us a file
  *   big_write        BIG MiB in 64 KiB writes, then fsync - MB/s
  *   big_write_1m     the same in 1 MiB writes - MB/s
+ *   append_4k        4 MiB in 4 KiB writes to a new file, then fsync -
+ *                    us a write (what one write costs, apart from bytes)
+ *   append_12k, append_20k  256 writes of 12 KiB and of 20 KiB the same
+ *                    way: either side of TheTaaJ's one-message write
  *   big_read         the same file read back in 64 KiB reads - MB/s;
  *                    whatever the system kept of it is used (Linux's page
  *                    cache holds all of it): see big_read_cold
@@ -55,11 +61,15 @@
 #include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <math.h>
 #include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <pthread.h>
+#include <stdatomic.h>
 #include <sched.h>
 #include <spawn.h>
 #include <stdint.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -97,16 +107,45 @@ static double now_us(void)
     return (double)t.tv_sec * 1e6 + (double)t.tv_nsec / 1e3;
 }
 
+/* Every line is kept here and printed at the end (said): on TheTaaJ
+ * the terminal and the display draw each printed line, work that would
+ * otherwise overlap the next measurement on the other CPU. */
+static char said[16384];
+static size_t said_length;
+
+static void say(const char *format, ...) __attribute__((format(printf, 1, 2)));
+static void say(const char *format, ...)
+{
+    va_list args;
+    va_start(args, format);
+    int n = vsnprintf(said + said_length, sizeof said - said_length, format, args);
+    va_end(args);
+    if (n > 0)
+        said_length = said_length + (size_t)n < sizeof said ? said_length + (size_t)n : sizeof said - 1;
+}
+
+static void said_out(void)
+{
+    fwrite(said, 1, said_length, stdout);
+    fflush(stdout);
+    said_length = 0;
+}
+
+static int bad_values;
+
 static void result(const char *name, double value, const char *unit)
 {
-    printf("taajbench: %s %.3f %s\n", name, value, unit);
-    fflush(stdout);
+    if (!isfinite(value) || value < 0) {
+        bad_values++;
+        say("taajbench: FAILED %s: not a number (%f)\n", name, value);
+        return;
+    }
+    say("taajbench: %s %.3f %s\n", name, value, unit);
 }
 
 static void failed(const char *what)
 {
-    printf("taajbench: FAILED %s: %s\n", what, strerror(errno));
-    fflush(stdout);
+    say("taajbench: FAILED %s: %s\n", what, strerror(errno));
 }
 
 static int compare(const void *a, const void *b)
@@ -137,6 +176,8 @@ static int small_files(const char *dir, int durable, const char *create_name)
         int fd = open(name, O_WRONLY | O_CREAT | O_TRUNC, 0644);
         if (fd < 0 || write(fd, buffer, SMALL_SIZE) != SMALL_SIZE || (durable && fsync(fd) != 0)) {
             failed("small create");
+            if (fd >= 0)
+                close(fd);
             return 1;
         }
         close(fd);
@@ -160,6 +201,8 @@ static int small_files(const char *dir, int durable, const char *create_name)
         int fd = open(name, O_RDONLY);
         if (fd < 0 || read(fd, buffer, SMALL_SIZE) != SMALL_SIZE) {
             failed("small read");
+            if (fd >= 0)
+                close(fd);
             return 1;
         }
         close(fd);
@@ -218,7 +261,9 @@ static int read_all(const char *name, const char *what)
 }
 
 /* BIG MiB written to `name` in writes of `chunk` bytes, then fsync. */
-static int big_write(const char *name, int chunk, const char *what)
+/* TOTAL bytes written to `name` in writes of `chunk` bytes, then
+ * fsync: MB/s, or with `per_write` microseconds a write. */
+static int big_write(const char *name, int chunk, long total, const char *what, int per_write)
 {
     int fd = open(name, O_WRONLY | O_CREAT | O_TRUNC, 0644);
     if (fd < 0) {
@@ -226,7 +271,7 @@ static int big_write(const char *name, int chunk, const char *what)
         return 1;
     }
     double start = now_us();
-    for (long n = 0; n < ((long)BIG_MIB << 20) / chunk; n++)
+    for (long n = 0; n < total / chunk; n++)
         if (write(fd, big, (size_t)chunk) != chunk) {
             failed("big write");
             close(fd);
@@ -239,7 +284,10 @@ static int big_write(const char *name, int chunk, const char *what)
     }
     double took = now_us() - start;
     close(fd);
-    result(what, (double)((long)BIG_MIB << 20) / took, "MB/s");
+    if (per_write)
+        result(what, took / (double)(total / chunk), "us");
+    else
+        result(what, (double)total / took, "MB/s");
     return 0;
 }
 
@@ -249,9 +297,18 @@ static int big_file(const char *dir)
     snprintf(name, sizeof name, "%s/tb-big", dir);
     for (int i = 0; i < BIG_CHUNK; i++)
         big[i] = (char)(i * 31 + 7);
-    /* 1 MiB writes first (fsbench's request size), then 64 KiB writes:
-     * the file read back is the second's. */
-    if (big_write(name, BIG_CHUNK, "big_write_1m") || unlink(name) != 0 || big_write(name, CHUNK, "big_write"))
+    /* 4 KiB writes (4 MiB of them: a write's own cost), 1 MiB writes
+     * (fsbench's request size), then 64 KiB writes: the file read back
+     * is the last's. */
+    long total = (long)BIG_MIB << 20;
+    /* 12 KiB and 20 KiB writes: on TheTaaJ the first goes in the
+     * request's message (WRITE), the second through a memory object
+     * (WRITE_FROM), as libc sends a write over one message (16 KiB). */
+    if (big_write(name, 4096, 4L << 20, "append_4k", 1) || unlink(name) != 0
+        || big_write(name, 12 << 10, 12L << 18, "append_12k", 1) || unlink(name) != 0
+        || big_write(name, 20 << 10, 20L << 18, "append_20k", 1) || unlink(name) != 0
+        || big_write(name, BIG_CHUNK, total, "big_write_1m", 0) || unlink(name) != 0
+        || big_write(name, CHUNK, total, "big_write", 0))
         return 1;
     if (read_all(name, "big_read"))
         return 1;
@@ -390,20 +447,39 @@ static void *pong_thread(void *arg)
     return NULL;
 }
 
+/* The second yielding thread: says it runs (`started`), then yields
+ * until told to stop. */
+static atomic_int yielder_started, yielder_stop;
+
 static void *yielder(void *arg)
 {
-    volatile int *stop = arg;
-    while (!*stop)
+    (void)arg;
+    atomic_store(&yielder_started, 1);
+    while (!atomic_load(&yielder_stop))
         sched_yield();
     return NULL;
+}
+
+static void close_pipes(int down[2], int up[2])
+{
+    close(down[0]);
+    close(down[1]);
+    close(up[0]);
+    close(up[1]);
 }
 
 static int switching(void)
 {
     int down[2], up[2];
     /* Two processes: the child's stdin and stdout are the pipes. */
-    if (pipe(down) != 0 || pipe(up) != 0) {
+    if (pipe(down) != 0) {
         failed("pipe");
+        return 1;
+    }
+    if (pipe(up) != 0) {
+        failed("pipe");
+        close(down[0]);
+        close(down[1]);
         return 1;
     }
     posix_spawn_file_actions_t actions;
@@ -415,12 +491,13 @@ static int switching(void)
     char *args[] = {"taajbench", "pong", NULL};
     pid_t pid;
     int error = posix_spawnp(&pid, "taajbench", &actions, NULL, args, environ);
+    posix_spawn_file_actions_destroy(&actions);
     if (error != 0) {
         errno = error;
         failed("posix_spawnp pong");
+        close_pipes(down, up);
         return 1;
     }
-    posix_spawn_file_actions_destroy(&actions);
     close(down[0]);
     close(up[1]);
     ping(down[1], up[0], 100);
@@ -435,14 +512,21 @@ static int switching(void)
     result("pipe_proc", rt, "us");
 
     /* Two threads of this process. */
-    if (pipe(down) != 0 || pipe(up) != 0) {
+    if (pipe(down) != 0) {
         failed("pipe");
+        return 1;
+    }
+    if (pipe(up) != 0) {
+        failed("pipe");
+        close(down[0]);
+        close(down[1]);
         return 1;
     }
     struct pipes p = {down[0], up[1]};
     pthread_t thread;
     if (pthread_create(&thread, NULL, pong_thread, &p) != 0) {
         failed("pthread_create");
+        close_pipes(down, up);
         return 1;
     }
     ping(down[1], up[0], 100);
@@ -463,16 +547,20 @@ static int switching(void)
     for (int n = 0; n < YIELDS; n++)
         sched_yield();
     result("yield", (now_us() - start) * 1e3 / YIELDS, "ns");
-    volatile int stop = 0;
-    if (pthread_create(&thread, NULL, yielder, (void *)&stop) != 0) {
+    atomic_store(&yielder_started, 0);
+    atomic_store(&yielder_stop, 0);
+    if (pthread_create(&thread, NULL, yielder, NULL) != 0) {
         failed("pthread_create");
         return 1;
     }
+    /* Timed only once the second thread runs. */
+    while (!atomic_load(&yielder_started))
+        sched_yield();
     start = now_us();
     for (int n = 0; n < YIELDS; n++)
         sched_yield();
     double took = now_us() - start;
-    stop = 1;
+    atomic_store(&yielder_stop, 1);
     pthread_join(thread, NULL);
     result("yield_2threads", took * 1e3 / YIELDS, "ns");
     return 0;
@@ -499,7 +587,11 @@ static int dial(const char *host, int port)
     memset(&to, 0, sizeof to);
     to.sin_family = AF_INET;
     to.sin_port = htons((uint16_t)port);
-    if (inet_pton(AF_INET, host, &to.sin_addr) != 1 || connect(s, (struct sockaddr *)&to, sizeof to) != 0) {
+    /* Small writes sent at once on both (TheTaaJ's TCP never holds
+     * them back; Linux's Nagle would). */
+    int one = 1;
+    if (setsockopt(s, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one) != 0 || inet_pton(AF_INET, host, &to.sin_addr) != 1
+        || connect(s, (struct sockaddr *)&to, sizeof to) != 0) {
         close(s);
         return -1;
     }
@@ -666,7 +758,8 @@ int main(int argc, char **argv)
         printf("usage: taajbench all DIR HOST PORT | files DIR | spawn | mem | switch | syscall | net HOST PORT\n");
         return 2;
     }
-    printf("taajbench: done %s in %.0f ms%s\n", what, (now_us() - start) / 1e3, bad ? " (with failures)" : "");
-    fflush(stdout);
+    bad |= bad_values != 0;
+    say("taajbench: done %s in %.0f ms%s\n", what, (now_us() - start) / 1e3, bad ? " (with failures)" : "");
+    said_out();
     return bad;
 }

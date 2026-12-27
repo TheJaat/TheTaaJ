@@ -12,6 +12,7 @@ above 1, TheTaaJ is slower; below 1, faster.
 """
 
 import json
+import math
 import statistics
 import sys
 
@@ -19,6 +20,7 @@ import sys
 ROWS = [
     ("Boot", None, None, None),
     ("boot:prompt", "QEMU start to the shell's prompt (serial)", "s", False),
+    ("boot:com1_bytes", "bytes the boot wrote to COM1 (an 8250: a VM exit a byte)", "bytes", False),
     ("boot:desktop", "QEMU start to the desktop's first frame", "s", False),
     ("boot_full:prompt", "the same, the default image (all self-tests at boot)", "s", False),
     ("File operations", None, None, None),
@@ -29,6 +31,9 @@ ROWS = [
     ("small_unlink", "unlink of a file", "us", False),
     ("big_write", "64 MiB file, 64 KiB writes, then fsync", "MB/s", True),
     ("big_write_1m", "64 MiB file, 1 MiB writes, then fsync", "MB/s", True),
+    ("append_4k", "4 MiB file in 4 KiB writes, then fsync: one write", "us", False),
+    ("append_12k", "the same, 12 KiB writes (TheTaaJ: in the message)", "us", False),
+    ("append_20k", "the same, 20 KiB writes (TheTaaJ: through a memory object)", "us", False),
     ("big_read", "64 MiB file read back, as the system caches it", "MB/s", True),
     ("big_read_cold", "the same after dropping the page cache", "MB/s", True),
     ("Program start", None, None, None),
@@ -64,6 +69,12 @@ def series(data, key):
     return [run[key] for run in data.get("runs", []) if key in run]
 
 
+def finite(values):
+    """The values that are numbers: inf and nan left out (and so counted
+    as missing in n)."""
+    return [v for v in values if isinstance(v, (int, float)) and math.isfinite(v)]
+
+
 def fmt(value):
     if value is None:
         return "n/a"
@@ -77,6 +88,7 @@ def fmt(value):
 
 
 def summary(values):
+    values = finite(values)
     if not values:
         return None
     return {"median": statistics.median(values), "min": min(values), "max": max(values), "n": len(values),
@@ -86,7 +98,7 @@ def summary(values):
 def cell(s):
     if s is None:
         return "n/a"
-    return "%s (%s-%s)" % (fmt(s["median"]), fmt(s["min"]), fmt(s["max"]))
+    return "%s (%s-%s) n=%d" % (fmt(s["median"]), fmt(s["min"]), fmt(s["max"]), s["n"])
 
 
 def main():
@@ -99,6 +111,9 @@ def main():
                "taaj_iso": taaj.get("iso"), "linux_iso": linux.get("iso"),
                "command_taaj": taaj.get("command"), "command_linux": linux.get("command"),
                "noisy": bool(taaj.get("noisy") or linux.get("noisy")), "rows": {}}
+    expected = {"boot": max(len(taaj.get("boots", [])), len(linux.get("boots", [])), len(full.get("boots", []))),
+                "run": max(len(taaj.get("runs", [])), len(linux.get("runs", [])))}
+    short = []
     lines = []
     lines.append("| Measurement | Unit | TheTaaJ median (min-max) | Linux median (min-max) | Factor |")
     lines.append("|---|---|---|---|---|")
@@ -113,11 +128,18 @@ def main():
         factor = None
         if t and l and t["median"] and l["median"]:
             factor = l["median"] / t["median"] if higher else t["median"] / l["median"]
+        want = expected["boot" if key.startswith("boot") else "run"]
+        for side, got in (("TheTaaJ", t), ("Linux", l)):
+            if got and got["n"] < max(want, 5):
+                short.append("%s, %s: n=%d" % (what, side, got["n"]))
         results["rows"][key] = {"what": what, "unit": unit, "higher_is_better": higher,
                                 "taaj": t, "linux": l, "factor": factor}
         lines.append("| %s | %s | %s | %s | %s |" % (what, unit, cell(t), cell(l),
                                                      "%.2f" % factor if factor else "n/a"))
     table = "\n".join(lines)
+    results["failures"] = {"taaj": taaj.get("failures", []), "linux": linux.get("failures", [])}
+    results["short"] = short
+    results["guest"] = {"taaj": taaj.get("guest"), "linux": linux.get("guest")}
     with open(out_json, "w") as f:
         json.dump(results, f, indent=1)
     machine = results["machine"]
@@ -133,12 +155,36 @@ def main():
         f.write("- Machine: %s, -accel %s, -cpu %s, %s CPUs, %s of memory\n" % (
             machine["qemu"], machine["accel"], machine["cpu"], machine["smp"], machine["memory"]))
         f.write("- TheTaaJ: %s; Linux: %s\n" % (results["taaj_iso"], results["linux_iso"]))
-        if linux.get("guest"):
-            f.write("- Linux guest: %s\n" % linux["guest"])
-        f.write("- Boots: %d each, after one not counted; runs: %d each, after one not counted, in one boot\n" % (
-            len(taaj.get("boots", [])), len(taaj.get("runs", []))))
+        f.write("- Boots counted: TheTaaJ %d (quick image), %d (default image); Linux %d - each after one not counted\n" % (
+            len(taaj.get("boots", [])), len(full.get("boots", [])), len(linux.get("boots", []))))
+        f.write("- Runs counted, in one boot each after one not counted: TheTaaJ %d, Linux %d\n" % (
+            len(taaj.get("runs", [])), len(linux.get("runs", []))))
+        typed = finite([b.get("typed") for b in linux.get("boots", [])])
+        if typed:
+            f.write("- Linux's boot marks have the harness's typing at syslinux's prompt and the login taken out"
+                    " (median %.0f ms)\n" % (statistics.median(typed) * 1000))
         f.write("- Factor: TheTaaJ's time / Linux's (or Linux's rate / TheTaaJ's): above 1, TheTaaJ is slower\n\n")
         f.write(table + "\n\n")
+        for side, data in (("TheTaaJ", taaj), ("Linux", linux), ("TheTaaJ, default image", full)):
+            if data.get("error"):
+                f.write("**%s's run stopped: %s**\n\n" % (side, data["error"]))
+        failures = [("TheTaaJ", line) for line in taaj.get("failures", [])] + \
+                   [("Linux", line) for line in linux.get("failures", [])]
+        if failures:
+            f.write("Failures (each run's FAILED lines):\n\n")
+            for side, line in failures:
+                f.write("- %s: `%s`\n" % (side, line))
+            f.write("\n")
+        if short:
+            f.write("**Warning: fewer values than runs or boots (or under 5):**\n\n")
+            for line in short:
+                f.write("- %s\n" % line)
+            f.write("\n")
+        f.write("Mitigations and the guests, as each kernel said:\n\n")
+        for side, data in (("TheTaaJ", taaj), ("Linux", linux)):
+            for line in data.get("guest") or []:
+                f.write("- %s: `%s`\n" % (side, line))
+        f.write("\n")
         f.write("Desktop drawing: n/a on Linux - Alpine's virt image has no desktop, and a framebuffer blit\n"
                 "is not the same work as TheTaaJ's composition of windows.\n\n")
         f.write("QEMU command lines (WORK: the run's directory):\n\n```\n%s\n\n%s\n```\n" % (

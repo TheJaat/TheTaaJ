@@ -20,9 +20,18 @@ Two phases:
           counted (it pays the VM's first touch of its memory): each
           measurement's N values.
 
-A timed boot waits until no other QEMU runs on the host: other work's
-VMs would be measured too. Run it under bench/run.sh, which holds the
-host's perf lock.
+A timed step - a boot, a run - starts only when no other QEMU runs on
+the host (other work's VMs would be measured too), and a thread watches
+for one through the whole step: a step another QEMU overlapped, even
+for a moment, is done again. Run it under bench/run.sh, which holds
+the host's perf lock.
+
+The disk is copied (sparse) and flushed to the host's disk before each
+boot, so the copy's writeback does not overlap the timing. The serial
+line and the virtio console are merged a whole line at a time (a line
+cut short is let out once its console is quiet for 20 ms: a prompt).
+On error, what was measured so far is still written to the JSON, with
+the error.
 """
 
 import argparse
@@ -30,7 +39,6 @@ import bisect
 import json
 import os
 import re
-import shutil
 import socket
 import subprocess
 import sys
@@ -88,15 +96,55 @@ def wait_quiet_host(own):
         waited += 10
 
 
+class Watch:
+    """Polls for other QEMUs every 0.2 s from start to stop, in a thread
+    of its own: `seen` says one ran at any moment in between. `own`, a
+    set, may grow (a machine's pid once it is started)."""
+
+    def __init__(self, own):
+        self.own = own
+        self.seen = False
+        self.stopped = threading.Event()
+        self.thread = threading.Thread(target=self._poll, daemon=True)
+        self.thread.start()
+
+    def _poll(self):
+        while not self.stopped.is_set():
+            if not NO_WAIT and others_running(self.own):
+                self.seen = True
+            self.stopped.wait(0.2)
+
+    def stop(self):
+        self.stopped.set()
+        self.thread.join()
+        return self.seen
+
+
 def quiet(own, step):
     """STEP's answer, from a run with no other QEMU on the host from its
-    start to its end: one that another QEMU overlapped is done again."""
+    start to its end (watched throughout): one that another QEMU
+    overlapped is done again."""
     while True:
         wait_quiet_host(own)
-        answer = step()
-        if NO_WAIT or not others_running(own):
+        watch = Watch(set(own))
+        try:
+            answer = step()
+        finally:
+            seen = watch.stop()
+        if not seen:
             return answer
         print("run: another QEMU ran during the step: doing it again", flush=True)
+
+
+def copy_disk(source, target):
+    """A sparse copy of the disk, written out to the host's disk before
+    the timing starts."""
+    subprocess.run(["cp", "--sparse=always", source, target], check=True)
+    fd = os.open(target, os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
 
 
 class Machine:
@@ -106,9 +154,12 @@ class Machine:
     def __init__(self, args, work, log):
         self.work = work
         self.text = ""
-        # (the text's length after a chunk, seconds since QEMU started
-        # when it was read): when each byte came.
-        self.stamps = []
+        # The text's length after each piece added, and the seconds since
+        # QEMU started when the piece's last byte was read.
+        self.ends = []
+        self.times = []
+        # Bytes each console gave, by name.
+        self.bytes = {"com1": 0, "vcon": 0}
         self.lock = threading.Lock()
         self.logfile = open(log, "w")
         for name in ("com1", "qmp", "vcon"):
@@ -140,34 +191,59 @@ class Machine:
     def now(self):
         return time.monotonic() - self.started
 
-    def _add(self, data):
-        text = data.decode("utf-8", "replace").replace("\r", "")
-        stamp = self.now()
+    def _add(self, text, stamp):
         with self.lock:
             self.text += text
-            self.stamps.append((len(self.text), stamp))
+            self.ends.append(len(self.text))
+            self.times.append(stamp)
             self.logfile.write(text)
             self.logfile.flush()
 
-    def _read_serial(self):
+    def _source(self, name, read):
+        """One console: READ() gives bytes (b"" for none yet, None at its
+        end). Whole lines go into the text at once; a line cut short
+        waits for its end, or 20 ms of quiet."""
+        pending = ""
+        pending_at = 0.0
         while not self.done:
+            data = read()
+            if data is None:
+                break
+            if data:
+                self.bytes[name] += len(data)
+                pending += data.decode("utf-8", "replace").replace("\r", "")
+                pending_at = self.now()
+                cut = pending.rfind("\n")
+                if cut >= 0:
+                    self._add(pending[:cut + 1], pending_at)
+                    pending = pending[cut + 1:]
+            elif pending and self.now() - pending_at > 0.02:
+                self._add(pending, pending_at)
+                pending = ""
+        if pending:
+            self._add(pending, pending_at)
+
+    def _read_serial(self):
+        self.serial.settimeout(0.005)
+
+        def read():
             try:
                 data = self.serial.recv(65536)
+            except socket.timeout:
+                return b""
             except OSError:
-                return
-            if not data:
-                return
-            self._add(data)
+                return None
+            return data or None
+        self._source("com1", read)
 
     def _read_console(self):
-        path = os.path.join(self.work, "vcon")
-        with open(path, "rb") as f:
-            while not self.done:
+        with open(os.path.join(self.work, "vcon"), "rb") as f:
+            def read():
                 data = f.read()
-                if data:
-                    self._add(data)
-                else:
+                if not data:
                     time.sleep(0.002)
+                return data
+            self._source("vcon", read)
 
     def wait_for(self, pattern, timeout, start=0):
         """Seconds since QEMU started when PATTERN came (its last byte read)
@@ -179,8 +255,8 @@ class Machine:
             with self.lock:
                 found = regex.search(self.text, start)
                 if found:
-                    at = bisect.bisect_left(self.stamps, (found.end(), -1.0))
-                    return self.stamps[at][1], found.end()
+                    at = bisect.bisect_left(self.ends, found.end())
+                    return self.times[at], found.end()
             if self.qemu.poll() is not None:
                 return None
             time.sleep(0.002)
@@ -190,10 +266,16 @@ class Machine:
         with self.lock:
             return len(self.text)
 
-    def send_serial(self, line):
-        for ch in line:
-            self.serial.sendall(ch.encode())
-            time.sleep(0.002)
+    def send_serial(self, line, pace=0.002):
+        """Types LINE on COM1; returns the seconds it took."""
+        start = time.monotonic()
+        if pace:
+            for ch in line:
+                self.serial.sendall(ch.encode())
+                time.sleep(pace)
+        else:
+            self.serial.sendall(line.encode())
+        return time.monotonic() - start
 
     def _qmp(self, command):
         if self.qmp is None:
@@ -266,7 +348,8 @@ class Taaj:
     @staticmethod
     def setup(machine):
         time.sleep(2)
-        return None
+        # What the kernel does against speculation (K110, K94), as it says.
+        return re.findall(r"^\[(?:cpu\] speculation|memory\] separate tables)[^\n]*", machine.text, re.M)
 
     @staticmethod
     def run(machine, command, done, timeout):
@@ -321,17 +404,23 @@ class Linux:
         if found is None:
             raise RuntimeError("Linux: no syslinux prompt")
         marks["loader"] = found[0]
-        machine.send_serial("virt console=ttyS0,115200\r")
+        # Typed at once (QEMU holds what the UART cannot take yet); the
+        # harness's own time - from the prompt's arrival to the last key
+        # sent - is taken out of every mark after it.
+        typed = machine.now() - found[0]
+        typed += machine.send_serial("virt console=ttyS0,115200\r", pace=0)
         found = machine.wait_for(r"login: ?$", timeout, found[1])
         if found is None:
             raise RuntimeError("Linux: no login prompt")
-        marks["login"] = found[0]
-        machine.send_serial("root\r")
+        marks["login"] = found[0] - typed
+        typed += machine.now() - found[0]
+        typed += machine.send_serial("root\r", pace=0)
         found = machine.wait_for(r":~# ", timeout, found[1])
         if found is None:
             raise RuntimeError("Linux: no shell prompt after the login")
-        marks["prompt"] = found[0]
-        marks["shell"] = found[0]
+        marks["prompt"] = found[0] - typed
+        marks["shell"] = marks["prompt"]
+        marks["typed"] = typed
         return marks
 
     @staticmethod
@@ -339,12 +428,14 @@ class Linux:
         for line in ("mount /dev/vda /mnt", "ip link set eth0 up", "ip addr add 10.0.2.15/24 dev eth0",
                      "ip route add default via 10.0.2.2", "export PATH=/mnt/bin:$PATH", "cd /mnt"):
             Linux.run(machine, line, None, 60)
-        # What the guest is: its kernel, and its transparent huge pages
-        # (mem_touch_big asks for them).
-        text = Linux.run(machine, "echo GUEST $(uname -r) thp=$(cat /sys/kernel/mm/transparent_hugepage/enabled)",
-                         None, 60)
-        found = re.search(r"^GUEST (.*)$", text, re.M)
-        return "kernel " + found.group(1) if found else None
+        # What the guest is: its kernel and command line, its transparent
+        # huge pages (mem_touch_big asks for them), and its default
+        # mitigations, as the kernel reports them.
+        text = Linux.run(machine, "{ echo kernel $(uname -r); echo cmdline $(cat /proc/cmdline); "
+                         "echo thp $(cat /sys/kernel/mm/transparent_hugepage/enabled); "
+                         "grep . /sys/devices/system/cpu/vulnerabilities/*; } | sed 's/^/GUEST /'", None, 60)
+        return [line.replace("/sys/devices/system/cpu/vulnerabilities/", "")
+                for line in re.findall(r"^GUEST (.*)$", text, re.M)]
 
     @staticmethod
     def run(machine, command, done, timeout):
@@ -359,6 +450,7 @@ class Linux:
 
 
 RESULT = re.compile(r"^taajbench: ([a-z_0-9]+) ([0-9.]+) (\S+)$", re.M)
+FAILED = re.compile(r"^taajbench: FAILED .*$", re.M)
 
 
 def main():
@@ -408,81 +500,83 @@ def main():
            "qemu": subprocess.run(["qemu-system-x86_64", "--version"], capture_output=True,
                                   text=True).stdout.splitlines()[0]}
     try:
-        # Boots: the first warms the host's cache of the image.
-        for n in range(args.boots + 1):
-            def one_boot():
-                shutil.copyfile(args.disk, disk)
-                machine = Machine(args, work, os.path.join(work, "boot-%d.log" % n))
-                # The work directory as WORK: no host path in a result.
-                out["command"] = " ".join(machine.command).replace(work, "WORK")
-                try:
-                    marks = system.boot(machine, args.timeout)
-                    # Checked while this QEMU still runs, so its own pid is
-                    # known: one that started during the boot is noise.
-                    if not NO_WAIT and others_running({server.pid, machine.qemu.pid}):
-                        marks = None
-                finally:
-                    machine.stop()
-                return marks
-
-            while True:
-                wait_quiet_host({server.pid})
-                marks = one_boot()
-                if marks is not None:
-                    break
-                print("run: another QEMU ran during the boot: booting again", flush=True)
-            print("run: %s boot %d: %s" % (system.name, n, ", ".join("%s %.2f s" % kv for kv in marks.items())),
-                  flush=True)
-            if n:
-                out["boots"].append(marks)
-        if args.boots_only:
-            args.runs = -1
-        # The benchmark: one boot, 1 + runs times.
-        shutil.copyfile(args.disk, disk)
-        wait_quiet_host({server.pid})
-        machine = Machine(args, work, os.path.join(work, "bench.log")) if args.runs >= 0 else None
-        try:
-            if machine is None:
-                raise StopIteration
-            system.boot(machine, args.timeout)
-            guest = system.setup(machine)
-            if guest:
-                out["guest"] = guest
-            command = "taajbench all %s 10.0.2.2 %d" % (system.bench_dir, port)
-            own = {server.pid, machine.qemu.pid}
-            for n in range(args.runs + 1):
-                text = quiet(own, lambda: system.run(machine, command, r"^taajbench: done all", args.timeout))
-                values = {name: float(value) for name, value, unit in RESULT.findall(text)}
-                units = {name: unit for name, value, unit in RESULT.findall(text)}
-                failed = re.findall(r"^taajbench: FAILED .*$", text, re.M)
-                print("run: %s run %d: %d values%s" % (system.name, n, len(values),
-                                                       ", " + "; ".join(failed) if failed else ""), flush=True)
-                out["units"] = units
-                if failed:
-                    out.setdefault("failures", []).extend(failed)
-                if n:
-                    out["runs"].append(values)
-            if hasattr(system, "desktop"):
-                for n in range(args.runs + 1):
-                    values = quiet(own, lambda: system.desktop(machine, args.timeout))
-                    print("run: %s desktop %d: %s" % (system.name, n, values), flush=True)
-                    if n:
-                        out["runs"][n - 1].update(values)
-                for name, _pattern, unit in system.DESKTOP:
-                    out["units"][name] = unit
-        except StopIteration:
-            pass
-        finally:
-            if machine is not None:
-                machine.stop()
+        measure(args, system, work, disk, server, port, out)
+    except BaseException as error:
+        # What was measured so far, kept, with what stopped it.
+        out["error"] = "%s: %s" % (type(error).__name__, error)
+        raise
     finally:
         server.terminate()
         server.wait()
         if os.path.exists(disk):
             os.unlink(disk)
-    with open(args.out, "w") as f:
-        json.dump(out, f, indent=1)
-    print("run: %s: written %s" % (system.name, args.out))
+        with open(args.out, "w") as f:
+            json.dump(out, f, indent=1)
+        print("run: %s: written %s%s" % (system.name, args.out, " (with an error)" if "error" in out else ""))
+
+
+def measure(args, system, work, disk, server, port, out):
+    # Boots: the first warms the host's cache of the image.
+    for n in range(args.boots + 1):
+        def one_boot():
+            """One boot's marks, or None if another QEMU ran during it
+            (watched from QEMU's start to the prompt)."""
+            machine = Machine(args, work, os.path.join(work, "boot-%d.log" % n))
+            watch = Watch({server.pid, machine.qemu.pid})
+            # The work directory as WORK: no host path in a result.
+            out["command"] = " ".join(machine.command).replace(work, "WORK")
+            try:
+                marks = system.boot(machine, args.timeout)
+                marks["com1_bytes"] = machine.bytes["com1"]
+                marks["vcon_bytes"] = machine.bytes["vcon"]
+            finally:
+                seen = watch.stop()
+                machine.stop()
+            return None if seen else marks
+
+        while True:
+            copy_disk(args.disk, disk)
+            wait_quiet_host({server.pid})
+            marks = one_boot()
+            if marks is not None:
+                break
+            print("run: another QEMU ran during the boot: booting again", flush=True)
+        print("run: %s boot %d: %s" % (system.name, n, ", ".join(
+            "%s %s" % (k, ("%.2f s" % v) if isinstance(v, float) else v) for k, v in marks.items())), flush=True)
+        if n:
+            out["boots"].append(marks)
+    if args.boots_only:
+        return
+    # The benchmark: one boot, 1 + runs times.
+    copy_disk(args.disk, disk)
+    wait_quiet_host({server.pid})
+    machine = Machine(args, work, os.path.join(work, "bench.log"))
+    try:
+        system.boot(machine, args.timeout)
+        out["guest"] = system.setup(machine)
+        command = "taajbench all %s 10.0.2.2 %d" % (system.bench_dir, port)
+        own = {server.pid, machine.qemu.pid}
+        for n in range(args.runs + 1):
+            text = quiet(own, lambda: system.run(machine, command, r"^taajbench: done all", args.timeout))
+            values = {name: float(value) for name, value, unit in RESULT.findall(text)}
+            failed = FAILED.findall(text)
+            print("run: %s run %d: %d values%s" % (system.name, n, len(values),
+                                                   ", " + "; ".join(failed) if failed else ""), flush=True)
+            out.setdefault("units", {}).update({name: unit for name, value, unit in RESULT.findall(text)})
+            if failed:
+                out.setdefault("failures", []).extend("run %d: %s" % (n, line) for line in failed)
+            if n:
+                out["runs"].append(values)
+        if hasattr(system, "desktop"):
+            for n in range(args.runs + 1):
+                values = quiet(own, lambda: system.desktop(machine, args.timeout))
+                print("run: %s desktop %d: %s" % (system.name, n, values), flush=True)
+                if n:
+                    out["runs"][n - 1].update(values)
+            for name, _pattern, unit in system.DESKTOP:
+                out["units"][name] = unit
+    finally:
+        machine.stop()
 
 
 if __name__ == "__main__":
