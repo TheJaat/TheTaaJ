@@ -4,7 +4,7 @@ crates.io serves its sparse index and crates (K261, k261-tls-1): what
 tools/cargo-https-test.sh's cargo fetches from, on the host or on
 TheTaaJ, without the internet.
 
-    usage: cargo-https-host.py PORTFILE LOG CERT KEY REGISTRY
+    usage: cargo-https-host.py PORTFILE LOG CERT KEY REGISTRY [GITROOT]
 
 REGISTRY is a local registry tools/cargo-mirror.py made (REGISTRY/index/
 and REGISTRY/NAME-VERSION.crate). Listens on 127.0.0.1 (QEMU's user
@@ -29,20 +29,33 @@ connections open as HTTP/1.1 does, as crates.io does. Runs until killed.
     /until-close, /cut-short  a body with no length, ended by closing the
                               connection: with close_notify first, or
                               without it
+    /git/REPO.git/...         with GITROOT (k261-rest-1): the bare
+                              repositories under it, by the host's own
+                              `git http-backend` (smart HTTP, fetching
+                              only) - cargo's git dependencies
+    /gitredir/REST            with GITROOT: 301 to http://HOST:PLAIN/git/
+                              REST - clear text, which an https fetch
+                              must refuse to follow; PLAIN is a second,
+                              unencrypted server of the same
+                              repositories (its port in PORTFILE.plain),
+                              which logs each request as "PLAIN ..."
 """
 
 import json
 import os
 import re
 import ssl
+import subprocess
 import sys
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 PORTFILE, LOG, CERT, KEY, REGISTRY = sys.argv[1:6]
+GITROOT = sys.argv[6] if len(sys.argv) > 6 else None
 lock = threading.Lock()
 port = 0
+plain_port = 0
 
 
 def log(line):
@@ -64,9 +77,61 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    def git(self, mark=""):
+        """A request under /git/, answered by `git http-backend` (a CGI
+        program) over GITROOT; pushes are not served (http.receivepack
+        unset)."""
+        path, _, query = self.path[len("/git"):].partition("?")
+        length = int(self.headers.get("Content-Length") or 0)
+        body = self.rfile.read(length) if length else b""
+        env = {
+            "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+            "GIT_PROJECT_ROOT": GITROOT,
+            "GIT_HTTP_EXPORT_ALL": "1",
+            "REQUEST_METHOD": self.command,
+            "PATH_INFO": path,
+            "QUERY_STRING": query,
+            "CONTENT_TYPE": self.headers.get("Content-Type", ""),
+            "CONTENT_LENGTH": str(len(body)),
+            "REMOTE_ADDR": self.client_address[0],
+            "SERVER_PROTOCOL": "HTTP/1.1",
+            "GATEWAY_INTERFACE": "CGI/1.1",
+        }
+        if self.headers.get("Git-Protocol"):
+            env["GIT_PROTOCOL"] = self.headers["Git-Protocol"]
+        done = subprocess.run(["git", "http-backend"], input=body, env=env, capture_output=True)
+        head, sep, out = done.stdout.partition(b"\r\n\r\n")
+        if not sep:
+            head, sep, out = done.stdout.partition(b"\n\n")
+        status = 200
+        headers = []
+        for line in head.decode("latin-1").splitlines():
+            name, _, value = line.partition(":")
+            if name.lower() == "status":
+                status = int(value.split()[0])
+            elif name:
+                headers.append((name, value.strip()))
+        log(f"{mark}{self.command} {self.path} {self.headers.get('Host', '-')} {status}")
+        self.send_response(status)
+        for name, value in headers:
+            self.send_header(name, value)
+        self.send_header("Content-Length", str(len(out)))
+        self.end_headers()
+        self.wfile.write(out)
+
     def do_GET(self):
         self.connection.served = True
         path = self.path.split("?", 1)[0]
+        if GITROOT and path.startswith("/git/") and ".." not in path:
+            return self.git()
+        if GITROOT and path.startswith("/gitredir/"):
+            host = self.headers.get("Host", "127.0.0.1").rsplit(":", 1)[0]
+            log(f"{self.command} {self.path} {self.headers.get('Host', '-')} 301")
+            self.send_response(301)
+            self.send_header("Location", f"http://{host}:{plain_port}/git/{self.path[len('/gitredir/'):]}")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
         try:
             if path == "/config.json":
                 # The downloads from static.NAME for an index at
@@ -118,6 +183,8 @@ class Handler(BaseHTTPRequestHandler):
         # /echo (tools/curl-taaj-tls-test.sh): the body's length and
         # sha256, so that a client's sending is checked too.
         self.connection.served = True
+        if GITROOT and self.path.startswith("/git/") and ".." not in self.path:
+            return self.git()
         import hashlib
         length = int(self.headers.get("Content-Length") or 0)
         if self.path == "/echo-slow":
@@ -132,6 +199,26 @@ class Handler(BaseHTTPRequestHandler):
         else:
             body = self.rfile.read(length)
         self.send(200, f"{len(body)} {hashlib.sha256(body).hexdigest()}\n".encode(), "text/plain")
+
+
+class Plain(BaseHTTPRequestHandler):
+    """The unencrypted server of /git/ (GITROOT): what an https fetch
+    redirected to clear text would reach."""
+    protocol_version = "HTTP/1.1"
+    git = Handler.git
+
+    def log_message(self, *args):
+        pass
+
+    def do_GET(self):
+        if self.path.startswith("/git/") and ".." not in self.path:
+            return self.git("PLAIN ")
+        log(f"PLAIN {self.command} {self.path} 404")
+        self.send_response(404)
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
+    do_POST = do_GET
 
 
 class Secure(ThreadingHTTPServer):
@@ -171,6 +258,13 @@ context.minimum_version = ssl.TLSVersion.TLSv1_3
 context.load_cert_chain(CERT, KEY)
 secure = Secure(("127.0.0.1", 0), Handler, context)
 port = secure.server_address[1]
+if GITROOT:
+    plain = ThreadingHTTPServer(("127.0.0.1", 0), Plain)
+    plain.daemon_threads = True
+    plain_port = plain.server_address[1]
+    threading.Thread(target=plain.serve_forever, daemon=True).start()
+    with open(PORTFILE + ".plain", "w") as f:
+        f.write(f"{plain_port}\n")
 with open(PORTFILE + ".part", "w") as f:
     f.write(f"{port}\n")
 os.replace(PORTFILE + ".part", PORTFILE)

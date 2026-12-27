@@ -40,7 +40,7 @@ RELEASE=$ROOT/host-tools/rustc-1.100.0
 STAGE1=$RELEASE/build/x86_64-unknown-linux-gnu/stage1
 TARGET=$ARCH-unknown-taaj
 LLVM=$ROOT/host-tools/llvm-23.1.5/bin
-CRATES="tempfile-3.27.0 gix-index-0.53.0 getrandom-0.3.4 getrandom-0.2.17 filetime-0.2.29 curl-sys-0.4.90+curl-8.21.0 socket2-0.6.4 gix-prompt-0.15.1 jobserver-0.1.34"
+CRATES="tempfile-3.27.0 gix-index-0.53.0 getrandom-0.3.4 getrandom-0.2.17 filetime-0.2.29 curl-sys-0.4.90+curl-8.21.0 socket2-0.6.4 gix-prompt-0.15.1 jobserver-0.1.34 git2-curl-0.22.0"
 
 # std for TARGET as build-rustc.sh keeps it (not x.py's stage 1 sysroot,
 # which loses one target's std when another is built), given to the

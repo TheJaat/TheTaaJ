@@ -55,11 +55,15 @@
 //! Big files are paged (j29-paged-2): a library in /system/lib past one
 //! MAP (fileserver's PAGED_MIN, 4 MiB) is mapped from a clean paged
 //! object packages makes of it (MAP_PAGED, read from the package as it
-//! was checked), and a program past it is composed from the file object
-//! it was handed. Their read-only segments are left out of what the
-//! linker copies (link.rs's `link_paged`): imaged reads only headers,
-//! symbols and relocations, and the image is composed of the files'
-//! pages there (share.rs's `File`, a mixed object in the kernel), each
+//! was checked) - and a program past it could be composed from the file
+//! object it was handed, but is not (`PAGE_BIG_PROGRAMS`, k261-rest-1: a
+//! late library is linked against the running program's images, and
+//! such an image, which cannot be mapped, would be read whole for each
+//! one - `read_image` does that for one with a big library's pages).
+//! Their read-only segments are left
+//! out of what the linker copies (link.rs's `link_paged`): imaged reads
+//! only headers, symbols and relocations, and the image is composed of
+//! the files' pages there (share.rs's `File`, a mixed object in the kernel), each
 //! read only when the program first touches it. Pages a relocation
 //! writes are the image's own, as before; smaller files as before.
 //!
@@ -96,6 +100,13 @@ use fileserver::protocol::{MAP_PAGED, PAGED_MIN};
 use taaj::files::Files;
 use taaj::services::Services;
 use taaj::{println, Handle};
+
+/// Whether a program past PAGED_MIN is composed from its own file
+/// (j29-paged-2). Off (k261-rest-1): see `image`. Turned on, such an
+/// image is never marked as imaged's (`share::markable`), so no library
+/// can be loaded into it later - MEMORY_READ reads only marked mixed
+/// images, and the program's file is the asker's, its pager perhaps too.
+const PAGE_BIG_PROGRAMS: bool = false;
 
 taaj::program!(main);
 
@@ -516,8 +527,16 @@ impl State {
         let key = || sha256(&[link::VERSION.as_bytes(), bytes]);
         // A big program (j29-paged-2): its read-only pages composed from
         // its file, not read here - so not hashed either, and its image
-        // neither looked for nor kept.
-        let program_paged = bytes.len() as u64 > PAGED_MIN;
+        // neither looked for nor kept. Not now (k261-rest-1): that image
+        // is a mixed object, which cannot be mapped, and a library loaded
+        // later (dlopen; rustc's proc-macros) is linked against the
+        // running program's images (`images_of`): a mixed one is read
+        // whole into imaged's memory - for rustc 135 MB, read through
+        // the pager again at every proc-macro. So a big program is read
+        // and composed whole, as before j29-paged-2, and its image kept;
+        // big libraries are still paged (their images read on a late
+        // load, `read_image`).
+        let program_paged = PAGE_BIG_PROGRAMS && bytes.len() as u64 > PAGED_MIN;
         let mut program = None;
         if self.images.held().0 > 0 && !program_paged {
             let hash = key();
@@ -675,6 +694,18 @@ impl State {
         let mut line = alloc::format!(", {from_libraries} of {} pages the libraries' own, {own} its own", pages.len());
         if from_files > 0 {
             line.push_str(&alloc::format!(", {from_files} paged from their files"));
+            // A mixed object (k261-rest-1): marked as imaged's, so that
+            // MEMORY_READ reads it when a library is loaded into its
+            // program later - and reads no mixed object anyone else made.
+            // Unmarked (no linker handle), such a load is refused. Never
+            // marked with pages of the program's own file, which the asker
+            // handed in (`share::markable`): MEMORY_READ would wait on
+            // whatever pager that file has.
+            if !share::markable(&runs) {
+                line.push_str(", not marked: pages of the program's own file (no library can be loaded into it later)");
+            } else if !self.linker.is_some_and(|linker| taaj::memory_mark_linked(linker, handle).is_ok()) {
+                line.push_str(", not marked (no library can be loaded into it later)");
+            }
         }
         Some((handle, own * page, line))
     }
@@ -755,18 +786,24 @@ fn refuse(to: Handle, what: &str, why: &str) {
     answer(to, plan::REFUSED, &why[..cut], None);
 }
 
-/// A process's image, mapped read-only for Load; unmapped and closed
-/// when dropped.
+/// A process's image for Load: mapped read-only, or - an image composed
+/// of a big library's file pages (a mixed object, j29-paged-2), which
+/// cannot be mapped - read into imaged's memory (`copy`, k261-rest-1).
+/// Unmapped and closed when dropped.
 struct Mapped {
     handle: Handle,
     at: *const u8,
     length: usize,
+    copy: Option<Vec<u8>>,
     index: u8,
     global: bool,
 }
 
 impl Mapped {
     fn bytes(&self) -> &[u8] {
+        if let Some(copy) = &self.copy {
+            return copy;
+        }
         // SAFETY: a read-only mapping of `length` bytes, unmapped only
         // when this is dropped.
         unsafe { core::slice::from_raw_parts(self.at, self.length) }
@@ -775,16 +812,62 @@ impl Mapped {
 
 impl Drop for Mapped {
     fn drop(&mut self) {
-        let _ = taaj::memory_unmap(self.at as *mut u8);
+        if self.copy.is_none() {
+            let _ = taaj::memory_unmap(self.at as *mut u8);
+        }
         close(&[self.handle]);
     }
 }
 
+/// The most imaged reads into its memory for one Load (k261-rest-1):
+/// images that cannot be mapped, all of them together - the program and
+/// the libraries it was linked with, a big library's file pages among
+/// them. One budget for the Load, not one an image: a Load carries up
+/// to IMAGES_MAX images.
+const READ_LOAD_MAX: u64 = 256 << 20;
+
+/// An image that cannot be mapped (RESIDENT refused it), read whole, or
+/// why not. Only a mixed object imaged composed and marked can be read
+/// (MEMORY_READ: AccessDenied for anyone else's, WrongType for a paged
+/// object): its file pages come from packages, never from a pager the
+/// asker runs. One byte is read first - READ, and whose the object is,
+/// checked - before anything is allocated; then at most `budget` bytes,
+/// taken from it.
+fn read_image(handle: Handle, size: u64, budget: &mut u64) -> Result<Vec<u8>, &'static str> {
+    let mut first = [0u8; 1];
+    match taaj::memory_read(handle, 0, &mut first) {
+        Ok(()) => {}
+        Err(taaj::Error::AccessDenied) | Err(taaj::Error::WrongType) => {
+            return Err("an image imaged did not make, or one another program pages");
+        }
+        Err(_) => return Err("an image that could not be read"),
+    }
+    if size == 0 || size > *budget {
+        return Err("images bigger in all than imaged reads for one load, or memory short now");
+    }
+    *budget -= size;
+    let mut bytes = Vec::new();
+    bytes.try_reserve_exact(size as usize).map_err(|_| "no memory to read an image now")?;
+    bytes.resize(size as usize, 0);
+    let mut at = 0u64;
+    while at < size {
+        let n = (size - at).min(abi::MEMORY_COPY_MAX);
+        taaj::memory_read(handle, at, &mut bytes[at as usize..(at + n) as usize]).map_err(|_| "an image that could not be read")?;
+        at += n;
+    }
+    Ok(bytes)
+}
+
 /// The asker's images, as Load said they come: `count` Image messages
 /// already waiting on `images` (they were sent before the request, so
-/// none is waited for). Each mapped read-only; their numbers distinct.
-fn images_of(images: Handle, count: usize) -> Result<Vec<Mapped>, &'static str> {
+/// none is waited for). Each mapped read-only, and only if no page of it
+/// comes from a pager (RESIDENT, k261-rest-1: no touch waits on a
+/// program the asker runs) - or else, one imaged composed of a library's
+/// file pages, read (`read_image`), unless memory is `short`; their
+/// numbers distinct.
+fn images_of(images: Handle, count: usize, short: bool) -> Result<Vec<Mapped>, &'static str> {
     let mut mapped: Vec<Mapped> = Vec::new();
+    let mut budget = if short { 0 } else { READ_LOAD_MAX };
     let mut message = [0u8; 16];
     for _ in 0..count {
         let mut given = [0 as Handle; HANDLES_MAX];
@@ -797,11 +880,21 @@ fn images_of(images: Handle, count: usize) -> Result<Vec<Mapped>, &'static str> 
             }
         };
         let handle = given[0];
-        let (Ok(size), Ok(at)) = (taaj::memory_size(handle), taaj::memory_map(handle, false)) else {
+        let Ok(size) = taaj::memory_size(handle) else {
             close(&[handle]);
             return Err("an image that could not be read");
         };
-        let entry = Mapped { handle, at, length: size as usize, index: image.index, global: image.global != 0 };
+        let (at, copy) = match taaj::memory_map_resident(handle) {
+            Ok(at) => (at, None),
+            Err(_) => match read_image(handle, size, &mut budget) {
+                Ok(copy) => (core::ptr::null(), Some(copy)),
+                Err(why) => {
+                    close(&[handle]);
+                    return Err(why);
+                }
+            },
+        };
+        let entry = Mapped { handle, at, length: size as usize, copy, index: image.index, global: image.global != 0 };
         if usize::from(image.index) >= IMAGES_MAX || mapped.iter().any(|m| m.index == image.index) {
             return Err("images numbered wrongly");
         }
@@ -880,7 +973,7 @@ fn load_late(name: &str, version: u16, count: u8, to: Handle, images: Handle, un
         return refuse(to, &what, "no images, or more than a process has");
     }
     let started = taaj::monotonic_ns();
-    let mapped = match images_of(images, count) {
+    let mapped = match images_of(images, count, state.short()) {
         Ok(mapped) => mapped,
         Err(why) => return refuse(to, &what, why),
     };

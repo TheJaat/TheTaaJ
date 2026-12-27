@@ -49,6 +49,26 @@
 #                               http.cainfo names a PEM file with the
 #                               test CA: resolved over HTTPS (the roots
 #                               from the file, not /etc/tls)
+#
+# Git dependencies over HTTPS (k261-rest-1): the same server serves a
+# bare repository, taaj-gitdep.git, by the host's `git http-backend`
+# under /git/, at git.taaj.test (on the host 127.0.0.1); cargo fetches
+# it through libgit2 and git2-curl - curl with TheTaaJ's TLS, cargo's
+# http.cainfo and /etc/tls as for the registry:
+#
+#   in /gitapp: cargo fetch     the repository fetched over HTTPS
+#   cargo build --offline       taaj-gitdep compiled from it, linked
+#   target/debug/gitapp         what it says
+#   in /gitwrong: cargo generate-lockfile
+#                               the repository at wrong.taaj.test: its
+#                               certificate not for that name - refused
+#   in /gitother: cargo generate-lockfile
+#                               http.cainfo names another CA only -
+#                               refused
+#   in /gitredir: cargo generate-lockfile
+#                               the repository's https address answers
+#                               301 to http:// (a clear-text server of
+#                               the same repository): not followed
 
 set -u
 MODE=$1
@@ -109,7 +129,7 @@ keyUsage = critical, keyCertSign, cRLSign
 basicConstraints = critical, CA:FALSE
 keyUsage = critical, digitalSignature
 extendedKeyUsage = serverAuth
-subjectAltName = DNS:index.taaj.test, DNS:static.taaj.test, IP:127.0.0.1
+subjectAltName = DNS:index.taaj.test, DNS:static.taaj.test, DNS:git.taaj.test, IP:127.0.0.1
 EOF
 (
     cd "$WORK" &&
@@ -170,10 +190,24 @@ for p in wrong other pem; do
     echo 'fn main() {}' > "$WORK/$p/src/main.rs"
 done
 
+# The git dependency: a bare repository with one commit, taaj-gitdep.
+command -v git > /dev/null || fail "no git on this host: it serves the git dependency"
+GITH="git -c user.name=Host -c user.email=host@thetaaj.invalid -c init.defaultBranch=main"
+mkdir -p "$WORK/gitdep/src" "$WORK/git"
+printf '[package]\nname = "taaj-gitdep"\nversion = "0.1.0"\nedition = "2021"\n' > "$WORK/gitdep/Cargo.toml"
+printf 'pub fn line() -> &%sstatic str {\n    "fetched by git over HTTPS"\n}\n' "'" > "$WORK/gitdep/src/lib.rs"
+{
+    $GITH init -q "$WORK/gitdep" &&
+    $GITH -C "$WORK/gitdep" add Cargo.toml src/lib.rs &&
+    $GITH -C "$WORK/gitdep" commit -q -m "taaj-gitdep 0.1.0" &&
+    $GITH clone -q --bare "$WORK/gitdep" "$WORK/git/taaj-gitdep.git"
+} > "$WORK/git.log" 2>&1 || fail "cannot make the git dependency's repository ($WORK/git.log)"
+GIT_COMMIT=$(git -C "$WORK/git/taaj-gitdep.git" rev-parse main)
+
 # The server.
-rm -f "$LOG.port" "$LOG.host"
+rm -f "$LOG.port" "$LOG.port.plain" "$LOG.host"
 : > "$LOG.host"
-python3 -I "$HERE/cargo-https-host.py" "$LOG.port" "$LOG.host" "$WORK/leaf.pem" "$WORK/leaf.key.pem" "$WORK/registry" 2> "$LOG.host.err" &
+python3 -I "$HERE/cargo-https-host.py" "$LOG.port" "$LOG.host" "$WORK/leaf.pem" "$WORK/leaf.key.pem" "$WORK/registry" "$WORK/git" 2> "$LOG.host.err" &
 peer=$!
 ticks=0
 until [ -s "$LOG.port" ] || [ $ticks -ge 50 ]; do
@@ -186,10 +220,20 @@ read -r port < "$LOG.port"
 if [ "$MODE" = host ]; then
     INDEX=127.0.0.1
     WRONG=localhost
+    GITHOST=127.0.0.1
 else
     INDEX=index.taaj.test
     WRONG=wrong.taaj.test
+    GITHOST=git.taaj.test
 fi
+# The projects with the git dependency, now that the port is known.
+for p in gitapp gitwrong gitother gitredir; do
+    mkdir -p "$WORK/$p/src" "$WORK/$p/.cargo"
+    case $p in gitwrong) at=$WRONG ;; *) at=$GITHOST ;; esac
+    case $p in gitredir) under=gitredir ;; *) under=git ;; esac
+    printf '[package]\nname = "%s"\nversion = "0.1.0"\nedition = "2021"\n\n[dependencies]\ntaaj-gitdep = { git = "https://%s:%s/%s/taaj-gitdep.git" }\n' "$p" "$at" "$port" "$under" > "$WORK/$p/Cargo.toml"
+    echo 'fn main() { println!("gitdep: {}", taaj_gitdep::line()); }' > "$WORK/$p/src/main.rs"
+done
 # What cargo is told: crates.io is the registry over HTTPS. On TheTaaJ,
 # also the linker and what Rust programs are linked with (as
 # cargo-mirror-test.sh says it).
@@ -218,6 +262,8 @@ printf '[http]\ncainfo = "%s/other.pem"\n' "${PEMS:-/other}" > "$WORK/other/.car
 printf '[http]\ncainfo = "%s/ca.pem"\n' "${PEMS:-/pem}" > "$WORK/pem/.cargo/config.toml"
 cp "$WORK/other.pem" "$WORK/other/other.pem"
 cp "$WORK/ca.pem" "$WORK/pem/ca.pem"
+printf '[http]\ncainfo = "%s/other.pem"\n' "${PEMS:-/gitother}" > "$WORK/gitother/.cargo/config.toml"
+cp "$WORK/other.pem" "$WORK/gitother/other.pem"
 
 out() { # out NAME: the lines of one step's output
     if [ "$MODE" = host ]; then
@@ -247,7 +293,13 @@ if [ "$MODE" = host ]; then
     # (The project's http.cainfo is below CARGO_HTTP_CAINFO: unset it.)
     run other other env -u CARGO_HTTP_CAINFO rustup run 1.100.0 cargo generate-lockfile
     run pem pem env -u CARGO_HTTP_CAINFO rustup run 1.100.0 cargo generate-lockfile
+    run git-fetch gitapp rustup run 1.100.0 cargo fetch
+    run git-build gitapp sh -c 'rustup run 1.100.0 cargo build --offline && target/debug/gitapp'
+    run git-wrong gitwrong rustup run 1.100.0 cargo generate-lockfile
+    run git-other gitother env -u CARGO_HTTP_CAINFO rustup run 1.100.0 cargo generate-lockfile
+    run git-redir gitredir rustup run 1.100.0 cargo generate-lockfile
     cp "$WORK/app/Cargo.lock" "$WORK/Cargo.lock" 2> /dev/null || fail "cargo wrote no Cargo.lock"
+    cp "$WORK/gitapp/Cargo.lock" "$WORK/git-Cargo.lock" 2> /dev/null || fail "cargo wrote no Cargo.lock for gitapp"
 else
     keys() {
         python3 -I "$SCRIPTS/key-names.py" "$1" || fail "no keys for: $1"
@@ -288,10 +340,10 @@ else
     done
     config > "$WORK/config.toml"
     put .cargo/config.toml "$WORK/config.toml"
-    printf '# cargo-https-test: this host, as the machine sees it\n10.0.2.2 index.taaj.test static.taaj.test wrong.taaj.test\n' > "$WORK/hosts"
+    printf '# cargo-https-test: this host, as the machine sees it\n10.0.2.2 index.taaj.test static.taaj.test git.taaj.test wrong.taaj.test\n' > "$WORK/hosts"
     put etc/hosts "$WORK/hosts"
     put etc/tls/cargo-https-test-ca.der "$WORK/ca.der"
-    for p in app wrong other pem; do put_tree "$WORK/$p" "$p"; done
+    for p in app wrong other pem gitapp gitwrong gitother gitredir; do put_tree "$WORK/$p" "$p"; done
 
     steps=
     step() { # step NAME COMMAND...
@@ -310,6 +362,15 @@ else
     step other 'cargo generate-lockfile'
     steps="$steps $(keys 'cd /pem') ret ~"
     step pem 'cargo generate-lockfile'
+    steps="$steps $(keys 'cd /gitapp') ret ~"
+    step git-fetch 'cargo fetch'
+    step git-build 'cargo build --offline' 'target/debug/gitapp'
+    steps="$steps $(keys 'cd /gitwrong') ret ~"
+    step git-wrong 'cargo generate-lockfile'
+    steps="$steps $(keys 'cd /gitother') ret ~"
+    step git-other 'cargo generate-lockfile'
+    steps="$steps $(keys 'cd /gitredir') ret ~"
+    step git-redir 'cargo generate-lockfile'
     steps="$steps $(keys 'echo == end ==') ret ~"
 
     echo "Booting $ARCH: cargo fetches crates over HTTPS from this host (log: $LOG)..."
@@ -317,7 +378,7 @@ else
         # The disk and the network card in memory (virtio-mmio), as
         # cargo-mirror-test.sh's disk and lldb-native-test.sh's card.
         KEYS="$steps" SLOTS=3 MEMORY=2G QEMU_ARGS="-smp 2 -drive file=$DISK,if=none,format=raw,id=d0 -device virtio-blk-device,drive=d0 -netdev user,id=n0 -device virtio-net-device,netdev=n0" \
-            "$SCRIPTS/aarch64-boot.sh" "$IMAGE" "$LOG" 1500 > /dev/null 2> "$LOG.err"
+            "$SCRIPTS/aarch64-boot.sh" "$IMAGE" "$LOG" 2400 > /dev/null 2> "$LOG.err"
     else
         DISK=$DISK KEYS="$steps" SMP=2 MEMORY=2G QEMU_ARGS="-netdev user,id=n0 -device virtio-net-pci,netdev=n0" \
             "$SCRIPTS/qemu-boot.sh" "$IMAGE" "$LOG" 600 > /dev/null 2> "$LOG.err"
@@ -326,9 +387,10 @@ else
     grep -aq '^== end ==$' "$WORK/log" || fail "the steps did not all run"
     grep -aEq 'KERNEL PANIC|CPU EXCEPTION|THE SYSTEM HAS STOPPED' "$WORK/log" && fail "the kernel stopped"
     grep -aq 'panicked at' "$WORK/log" && fail "a program panicked: $(grep -a -A1 'panicked at' "$WORK/log" | tail -1)"
-    grep -aE '"(cargo|rustc|rust-lld|app)" killed' "$WORK/log" && fail "a program was killed"
+    grep -aE '"(cargo|rustc|rust-lld|app|gitapp)" killed' "$WORK/log" && fail "a program was killed"
     grep -aq 'asked for "net"' "$WORK/log" && fail "cargo was not given the network: $(grep -a 'asked for "net"' "$WORK/log" | head -1)"
     "$TFSTOOL" get "$DISK" app/Cargo.lock > "$WORK/Cargo.lock" 2> /dev/null || fail "cargo wrote no Cargo.lock"
+    "$TFSTOOL" get "$DISK" gitapp/Cargo.lock > "$WORK/git-Cargo.lock" 2> /dev/null || fail "cargo wrote no Cargo.lock for gitapp"
 fi
 kill "$peer" 2> /dev/null
 wait "$peer" 2> /dev/null
@@ -336,7 +398,7 @@ peer=
 
 echo "  the registry was asked:"
 sed 's/^/    /' "$LOG.host"
-for name in fetch build wrong other pem; do
+for name in fetch build wrong other pem git-fetch git-build git-wrong git-other git-redir; do
     echo "  $name:"
     out $name | grep -av '^\[' | head -12 | sed 's/^/    /'
 done
@@ -373,5 +435,34 @@ if [ "$MODE" != host ]; then
 fi
 grep -q '^TLS-FAILED' "$LOG.host" || fail "the server was not told of a refused certificate (no TLS failure in its log)"
 has pem '^said 0$' "cargo did not resolve with the test CA from http.cainfo's PEM file"
+# The git dependency (k261-rest-1).
+GITURL="https://$GITHOST:$port/git/taaj-gitdep.git"
+has git-fetch "Updating git repository \`$GITURL\`" "cargo did not go for the git dependency"
+has git-fetch '^said 0$' "cargo fetch of the git dependency failed"
+# (libgit2 names the host without the port in its requests.)
+grep -Eq "^GET /git/taaj-gitdep.git/info/refs\\?service=git-upload-pack $GITHOST(:$port)? 200\$" "$LOG.host" || fail "the git dependency's refs were not asked for over HTTPS"
+grep -Eq "^POST /git/taaj-gitdep.git/git-upload-pack $GITHOST(:$port)? 200\$" "$LOG.host" || fail "the git dependency was not fetched over HTTPS"
+has git-build "Compiling taaj-gitdep v0\\.1\\.0 \\($GITURL#" "cargo did not compile taaj-gitdep from the repository"
+has git-build '^gitdep: fetched by git over HTTPS$' "taaj-gitdep did not say its line"
+has git-build '^said 0$' "cargo build of the git dependency or gitapp failed"
+grep -q "^source = \"git+$GITURL#$GIT_COMMIT\"" "$WORK/git-Cargo.lock" || fail "gitapp's Cargo.lock has not the repository's commit $GIT_COMMIT"
+has git-wrong '^said 101$' "cargo did not fail on a git repository whose certificate is for another name"
+grep -Eq "^[A-Z]+ /git/[^ ]* $WRONG(:| )" "$LOG.host" && fail "a git request was made under $WRONG, whose certificate was refused"
+has git-other '^said 101$' "cargo did not fail on the git repository with only another CA trusted"
+grep -Eq "^GET /gitredir/taaj-gitdep.git/info/refs\\?service=git-upload-pack [^ ]* 301\$" "$LOG.host" || fail "the redirecting address was not asked for"
+if [ "$MODE" = host ]; then
+    # The host's cargo (libgit2's own HTTPS) follows https to http: what
+    # TheTaaJ's must not do, and the proof that this test sees it.
+    grep -q '^PLAIN GET /git/taaj-gitdep.git/info/refs' "$LOG.host" || fail "the host's cargo did not follow the redirect to http (so the test could not see one followed)"
+else
+    has git-redir '^said 101$' "cargo did not fail on a git repository whose https address redirects to http"
+    grep -q '^PLAIN ' "$LOG.host" && fail "cargo followed an https address's redirect to http: $(grep '^PLAIN ' "$LOG.host" | head -1)"
+fi
+if [ "$MODE" != host ]; then
+    has git-wrong 'not for this name' "cargo did not say the git repository's certificate is not for $WRONG"
+    has git-other 'signed by no one trusted' "cargo did not say the git repository's certificate was refused with only another CA trusted"
+    has git-redir 'Protocol "http" is disabled \(in redirect\)' "cargo did not say the redirect to http was refused"
+fi
 
 echo "${ARCH:-host}: cargo fetched 2 crates over HTTPS (TLS 1.3, sparse index on $INDEX, downloads from $DL), built app from them, and refused a certificate for another name and one from a CA not trusted"
+echo "${ARCH:-host}: cargo fetched a git dependency over HTTPS ($GITURL, libgit2 through curl), built gitapp with it, and refused the repository under another name and with another CA alone trusted; $([ "$MODE" = host ] && echo "the host's cargo followed https to http (seen)" || echo "a redirect from https to http refused")"

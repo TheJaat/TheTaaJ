@@ -167,6 +167,60 @@
          use libc::__errno_location as errno_location;
      } else if #[cfg(any(target_os = "solaris", target_os = "illumos"))] {
          use libc::___errno as errno_location;
+--- a/patched/git2-curl-0.22.0/Cargo.toml
++++ b/patched/git2-curl-0.22.0/Cargo.toml
+@@ -50,6 +50,15 @@
+ 
+ [dependencies.curl]
+ version = "0.4.33"
++# TheTaaJ (ports/cargo, k261-rest-1): not curl's default `ssl` (OpenSSL):
++# cargo's own curl says which TLS (TheTaaJ's there, OpenSSL elsewhere).
++default-features = false
++
++[dependencies.curl-sys]
++version = "0.4.90"
++# TheTaaJ (ports/cargo, k261-rest-1): curl's options the curl crate has
++# no method for (CURLOPT_REDIR_PROTOCOLS_STR); its TLS as `curl` above.
++default-features = false
+ 
+ [dependencies.git2]
+ version = "0.21"
+--- a/patched/git2-curl-0.22.0/src/lib.rs
++++ b/patched/git2-curl-0.22.0/src/lib.rs
+@@ -150,6 +150,17 @@
+         h.url(&url)?;
+         h.useragent(&agent)?;
+         h.follow_location(true)?;
++        // TheTaaJ (ports/cargo, k261-rest-1): a redirect from https only
++        // to https, as libgit2's own transport (never to clear text);
++        // from http to either. Said on every request: the handle is
++        // cargo's, shared by every repository it fetches.
++        let secure = parsed.scheme() == "https";
++        let protocols: &[u8] = if secure { b"https\0" } else { b"http,https\0" };
++        // CURLOPT_REDIR_PROTOCOLS_STR (curl 7.85): a string option, 319.
++        let set = unsafe { curl_sys::curl_easy_setopt(h.raw(), curl_sys::CURLOPTTYPE_OBJECTPOINT + 319, protocols.as_ptr()) };
++        if set != curl_sys::CURLE_OK {
++            return Err(self.err("curl cannot keep redirects to https"));
++        }
+         match self.method {
+             "GET" => h.get(true)?,
+             "PUT" => h.put(true)?,
+@@ -210,6 +221,15 @@
+             h.perform()?;
+         }
+ 
++        // TheTaaJ (k261-rest-1): what came from anywhere but https, for an
++        // https request, is not used - whatever curl followed.
++        if secure {
++            match h.effective_url() {
++                Ok(Some(effective)) if effective.get(..8).map_or(false, |s| s.eq_ignore_ascii_case("https://")) => {}
++                _ => return Err(self.err("redirected off https: refused")),
++            }
++        }
++
+         let code = h.response_code()?;
+         if code != 200 {
+             return Err(self.err(
 --- a/patched/gix-index-0.53.0/Cargo.toml
 +++ b/patched/gix-index-0.53.0/Cargo.toml
 @@ -134,7 +134,7 @@
@@ -873,7 +927,19 @@
  dependencies = [
   "cfg-if",
   "libc",
-@@ -1842,8 +1834,6 @@
+@@ -1457,10 +1449,9 @@
+ [[package]]
+ name = "git2-curl"
+ version = "0.22.0"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "1f1f6fe01327a2f7a1d6ee519c14651f79530aa4d64e870f4cf672efe697bea5"
+ dependencies = [
+  "curl",
++ "curl-sys",
+  "git2",
+  "log",
+  "url",
+@@ -1842,8 +1833,6 @@
  [[package]]
  name = "gix-index"
  version = "0.53.0"
@@ -882,7 +948,7 @@
  dependencies = [
   "bitflags 2.13.0",
   "bstr",
-@@ -1995,8 +1985,6 @@
+@@ -1995,8 +1984,6 @@
  [[package]]
  name = "gix-prompt"
  version = "0.15.1"
@@ -891,7 +957,7 @@
  dependencies = [
   "gix-command",
   "gix-config-value",
-@@ -2826,8 +2814,6 @@
+@@ -2826,8 +2813,6 @@
  [[package]]
  name = "jobserver"
  version = "0.1.34"
@@ -900,7 +966,7 @@
  dependencies = [
   "getrandom 0.3.4",
   "libc",
-@@ -2867,9 +2853,7 @@
+@@ -2867,9 +2852,7 @@
  
  [[package]]
  name = "libc"
@@ -911,7 +977,7 @@
  
  [[package]]
  name = "libgit2-sys"
-@@ -4382,8 +4366,6 @@
+@@ -4382,8 +4365,6 @@
  [[package]]
  name = "socket2"
  version = "0.6.4"
@@ -920,7 +986,7 @@
  dependencies = [
   "libc",
   "windows-sys 0.61.2",
-@@ -4504,14 +4486,12 @@
+@@ -4504,14 +4485,12 @@
  [[package]]
  name = "tempfile"
  version = "3.27.0"
@@ -955,7 +1021,7 @@
  git2-curl = "0.22.0"
  # When updating this, also see if `gix-transport` further down needs updating or some auth-related tests will fail.
  gix = { version = "0.85.0", default-features = false, features = ["sha1", "progress-tree", "parallel", "dirwalk", "status"] }
-@@ -169,18 +169,17 @@
+@@ -169,18 +169,18 @@
  cargo-util-schemas.workspace = true
  cargo-util-terminal.workspace = true
  cargo-util.workspace = true
@@ -972,12 +1038,12 @@
  futures.workspace = true
  futures-timer.workspace = true
 -git2.workspace = true
--git2-curl.workspace = true
 +git2 = { workspace = true, features = ["cred"] }
+ git2-curl.workspace = true
  gix.workspace = true
  glob.workspace = true
  heck.workspace = true
-@@ -242,6 +241,17 @@
+@@ -242,6 +242,16 @@
  [target.'cfg(target_os = "macos")'.dependencies]
  cargo-credential-macos-keychain.workspace = true
  
@@ -990,17 +1056,17 @@
 +# (Wrapping help to the terminal's width asks rustix for it.)
 +clap = { workspace = true, features = ["wrap_help"] }
 +git2 = { workspace = true, features = ["https", "ssh"] }
-+git2-curl.workspace = true
 +
  [target.'cfg(not(windows))'.dependencies]
  openssl = { workspace = true, optional = true }
  openssl-src = { workspace = true, optional = true }
-@@ -293,6 +303,30 @@
+@@ -293,6 +303,34 @@
  # when using Cargo as a library. By default, it is 'http-transport-curl'.
  http-transport-curl = ["gix/blocking-http-transport-curl"]
  http-transport-reqwest = ["gix/blocking-http-transport-reqwest"]
-+# TheTaaJ (ports/cargo): gix's client without an HTTP transport (git
-+# registries and git dependencies over HTTPS not yet; sparse ones are).
++# TheTaaJ (ports/cargo): gix's client without an HTTP transport. Git
++# over HTTP and HTTPS is libgit2's through git2-curl there - curl with
++# TheTaaJ's TLS (k261-rest-1); gix fetches only under -Zgitoxide.
 +http-transport-none = ["gix/blocking-network-client"]
  
  [lints]
@@ -1026,6 +1092,9 @@
 +gix-prompt = { path = "../patched/gix-prompt-0.15.1" }
 +# jobserver: its pipe made inheritable without pre_exec (no fork on TheTaaJ).
 +jobserver = { path = "../patched/jobserver-0.1.34" }
++# git2-curl: curl without its default `ssl` (OpenSSL) feature, so that it
++# takes cargo's curl as it is - TheTaaJ's TLS there (k261-rest-1).
++git2-curl = { path = "../patched/git2-curl-0.22.0" }
 --- a/src/src/compiler/build_context/target_info.rs
 +++ b/src/src/compiler/build_context/target_info.rs
 @@ -703,6 +703,18 @@
@@ -1080,17 +1149,16 @@
          // isn't incorrectly seen as distinct.
 --- a/src/src/sources/git/utils.rs
 +++ b/src/src/sources/git/utils.rs
-@@ -1587,9 +1587,13 @@
-         Err(..) => return,
-     };
- 
-+    // TheTaaJ (ports/cargo): no git over HTTP there (no git2-curl).
-+    #[cfg(not(target_os = "taaj"))]
-     unsafe {
-         git2_curl::register(handle);
+@@ -1579,6 +1579,12 @@
+ unsafe fn init_git_transports(gctx: &GlobalContext) {
+     match needs_custom_http_transport(gctx) {
+         Ok(true) => {}
++        // TheTaaJ (ports/cargo, k261-rest-1): its libgit2 has no HTTPS of
++        // its own (git2 without `https`), so git over HTTP and HTTPS is
++        // always libcurl's - TheTaaJ's TLS (curl-taaj-tls.c), the server's
++        // certificate checked against /etc/tls or cargo's http.cainfo, with
++        // the rest of cargo's [http] settings, as for a registry.
++        _ if cfg!(target_os = "taaj") => {}
+         _ => return,
      }
-+    #[cfg(target_os = "taaj")]
-+    drop(handle);
- }
  
- /// Attempts to `git gc` a repository.

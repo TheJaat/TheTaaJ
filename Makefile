@@ -7659,8 +7659,17 @@ mail64-test: iso64 cprogs64 tfstool-rs
 # githttp64-test (K260): git on TheTaaJ clones, pushes and fetches over
 # HTTP and HTTPS through git-remote-http, TheTaaJ's own remote helper
 # (user/src/bin/common/git_remote.rs, the gitwire crate), from the
-# host's `git http-backend` (kernel64/scripts/git-http-test.sh).
-.PHONY: githttp64-test
+# host's `git http-backend` (kernel64/scripts/git-http-test.sh); since
+# k261-rest-1 it also refuses a certificate for another name, one from a
+# CA http.sslCAInfo does not name, and http.sslVerify false, and trusts
+# http.sslCAInfo's file alone. git-trust-host-test: what the helper
+# trusts, decided and read on the host (user/src/bin/common/git_trust.rs).
+.PHONY: githttp64-test git-trust-host-test
+git-trust-host-test:
+	@mkdir -p $(BUILD_DIR)
+	@rustc --edition 2021 --test user/src/bin/common/git_trust.rs -o $(BUILD_DIR)/git-trust-host-test
+	@$(BUILD_DIR)/git-trust-host-test -q
+	@echo "git-trust-host-test passed"
 GITHTTP64_LOG = $(BUILD_DIR)/githttp64.log
 githttp64-test: iso64 git64 cprogs64 tfstool-rs
 ifeq ($(HAVE_CC),yes)
@@ -9104,6 +9113,10 @@ endif
 # was not told to trust. cargo-https-host-test: the same registry with
 # the host's cargo, no boot. cargo is signed on the disk, so that the
 # shell gives it its manifest's names.
+# Git dependencies too (k261-rest-1): the same server serves a bare
+# repository by the host's `git http-backend`; cargo fetches it through
+# libgit2 and git2-curl - the same curl, TLS and roots - builds with it,
+# and refuses it under another name and with another CA alone trusted.
 # curl-taaj-tls-host-test: the TLS backend itself, compiled into a host
 # build of the same curl over the tls crate's C names, driven through
 # libcurl (21 cases: roots from CAPATH, CAINFO and a blob; 2 MiB twice on
@@ -11109,6 +11122,62 @@ cargo-procmacro64-test: procmacro-files cargo64
 	    $(KERNEL64_DIR)/scripts/procmacro-test.sh $(ISO64_IMG) $(CARGO_PROCMACRO64_LOG).disk $(CARGO_PROCMACRO64_LOG) \
 	    $(RUSTC_DYN) $(RUSTC_DYN_STD) $(PROCMACRO_LLD) $(PROCMACRO_LIB)
 	@echo "cargo-procmacro64-test passed"
+
+# The same on AArch64 TheTaaJ, under TCG (k261-rest-1): rustc for
+# aarch64-unknown-taaj as a dynamic program (`make rustc-dynamic-aarch64`:
+# tools/build-rustc-dynamic.sh aarch64, beside x86_64's in build-dyn and
+# sharing its host stage 1), the same init-enforced rule - init hands
+# abi::startup::CODE, on a start asked with CARRY_CODE on
+# carried.build-code's channel, only to the signed, dynamic /bin/rustc.
+# aarch64-procmacro-test is procmacro64-test's steps there, and
+# aarch64-cargo-procmacro-test cargo-procmacro64-test's (a derive crate,
+# serde with serde_derive from the mirror); lld for AArch64 TheTaaJ from
+# `make llvm-aarch64`, or PROCMACRO_A64_LLD from another tree.
+RUSTC_DYN_A64       = $(RUSTC_DYN_DIR)/aarch64-unknown-taaj/stage2/bin/rustc
+RUSTC_DYN_A64_STAMP = $(RUSTC_DYN_DIR)/x86_64-unknown-linux-gnu/stage1-std/aarch64-unknown-taaj/dist/.libstd-stamp
+RUSTC_DYN_A64_STD   = $(BUILD_DIR)/procmacro-aarch64/std
+PROCMACRO_A64_LIB   = $(BUILD_DIR)/procmacro-aarch64/lib
+PROCMACRO_A64_LLD  ?= $(LLVM_A64_DIR)/bin/lld
+PROCMACRO_A64_LOG   = $(BUILD_DIR)/aarch64/procmacro.log
+CARGO_PROCMACRO_A64_LOG = $(BUILD_DIR)/aarch64/cargo-procmacro.log
+.PHONY: rustc-dynamic-aarch64 procmacro-files-aarch64 aarch64-procmacro-test aarch64-cargo-procmacro-test
+rustc-dynamic-aarch64: libc-shared-aarch64 cxx-package-aarch64
+	@sh tools/build-rustc.sh
+	@tools/build-rustc-dynamic.sh aarch64
+procmacro-files-aarch64: kernel-aarch64 user-aarch64 cprogs-aarch64 libc-shared-aarch64 tfstool-rs cxx-package-aarch64
+	@[ -x $(RUSTC_DYN_A64) ] || { echo "FAIL: no $(RUSTC_DYN_A64) (make rustc-dynamic-aarch64)" >&2; exit 1; }
+	@mkdir -p $(BUILD_DIR)/aarch64
+	@rm -rf $(RUSTC_DYN_A64_STD) && mkdir -p $(PROCMACRO_A64_LIB) $(RUSTC_DYN_A64_STD)
+	@tr '\0' '\n' < $(RUSTC_DYN_A64_STAMP) | sed 's/^[a-z]//' | xargs cp -f -t $(RUSTC_DYN_A64_STD)
+	@cp -f $(C_A64_BIN)/libc.a user/cxx.ld $(C_A64_BIN)/libc.so $(C_A64_BIN)/libc_nonshared.a $(C_A64_BIN)/pic/library_note.o $(CXX_A64_DIR)/shared/libunwind.so $(PROCMACRO_A64_LIB)/
+	@$(LLVM_AR) rcs $(PROCMACRO_A64_LIB)/libunwind.a.new $(CXX_A64_DIR)/obj/unwind/*.o && mv -f $(PROCMACRO_A64_LIB)/libunwind.a.new $(PROCMACRO_A64_LIB)/libunwind.a
+	@for l in m rt pthread util dl; do [ -f $(PROCMACRO_A64_LIB)/lib$$l.a ] || $(LLVM_AR) rc $(PROCMACRO_A64_LIB)/lib$$l.a; done
+aarch64-procmacro-test aarch64-cargo-procmacro-test: TEST_LIBC_PACKAGE = yes
+aarch64-procmacro-test: procmacro-files-aarch64
+ifeq ($(HAVE_A64),yes)
+	$(call make-test-disk-from,$(PROCMACRO_A64_LOG).disk,$(A64_USER_BIN),$(C_A64_BIN),147456)
+	$(call put-store-package,$(PROCMACRO_A64_LOG).disk,$(LIBUNWIND_PKG_A64),libunwind)
+	$(call put-store-package,$(PROCMACRO_A64_LOG).disk,$(LIBCXX_PKG_A64),libc++)
+	$(call sign-disk-for,$(PROCMACRO_A64_LOG).disk,rustc=$(RUSTC_DYN_A64))
+	@ARCH=aarch64 TFSTOOL=$(TFSTOOL_RS) $(KERNEL64_DIR)/scripts/procmacro-test.sh $(KERNEL_A64_IMAGE) $(PROCMACRO_A64_LOG).disk $(PROCMACRO_A64_LOG) \
+	    $(RUSTC_DYN_A64) $(RUSTC_DYN_A64_STD) $(PROCMACRO_A64_LLD) $(PROCMACRO_A64_LIB)
+	@echo "aarch64-procmacro-test passed"
+else
+	@echo "qemu-system-aarch64 or llvm-objcopy not found: the AArch64 proc-macro boot is not run"
+endif
+aarch64-cargo-procmacro-test: procmacro-files-aarch64 cargo-aarch64
+ifeq ($(HAVE_A64),yes)
+	$(call make-test-disk-from,$(CARGO_PROCMACRO_A64_LOG).disk,$(A64_USER_BIN),$(C_A64_BIN),196608)
+	$(call put-store-package,$(CARGO_PROCMACRO_A64_LOG).disk,$(LIBUNWIND_PKG_A64),libunwind)
+	$(call put-store-package,$(CARGO_PROCMACRO_A64_LOG).disk,$(LIBCXX_PKG_A64),libc++)
+	$(call sign-disk-for,$(CARGO_PROCMACRO_A64_LOG).disk,rustc=$(RUSTC_DYN_A64) cargo=$(CARGO_A64_DIR)/cargo)
+	@ARCH=aarch64 TFSTOOL=$(TFSTOOL_RS) CARGO=$(CARGO_A64_DIR)/cargo MIRROR_FROM=$(abspath $(CARGO_MIRROR_VENDOR)) \
+	    $(KERNEL64_DIR)/scripts/procmacro-test.sh $(KERNEL_A64_IMAGE) $(CARGO_PROCMACRO_A64_LOG).disk $(CARGO_PROCMACRO_A64_LOG) \
+	    $(RUSTC_DYN_A64) $(RUSTC_DYN_A64_STD) $(PROCMACRO_A64_LLD) $(PROCMACRO_A64_LIB)
+	@echo "aarch64-cargo-procmacro-test passed"
+else
+	@echo "qemu-system-aarch64 or llvm-objcopy not found: the AArch64 cargo proc-macro boot is not run"
+endif
 
 # Every layer: host unit tests, a normal boot (BIOS and UEFI) with its
 # self-tests, the fault boots, and the AArch64 kernel.
