@@ -668,3 +668,5 @@ start): zerovec-derive and the other proc-macros for TheTaaJ link
 (host-tools/rustc-1.100.0/build/taaj-step-d-x86_64-unknown-taaj.log has
 no error), and rustc 1.100.0 on TheTaaJ compiled taajfs byte for byte
 as the host's rustc, in 17.78 s.
+aarch64-rustc-test passed too (2952 s): rustc 1.100.0 on AArch64 TheTaaJ
+compiled taajfs in 140.04 s, the same 9470322 bytes as the host's rustc.
