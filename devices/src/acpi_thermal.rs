@@ -1496,6 +1496,8 @@ mod tests {
             FanTold { path: "\\_SB_.FAN3".into(), on: None, variable: true, ..FanTold::default() },
             FanTold { path: "\\_SB_.FAN4".into(), on: Some(true), ..FanTold::default() },
             FanTold { path: "\\_SB_.FAN5".into(), on: Some(false), variable: true, level: Some(0), rpm: Some(0), ..FanTold::default() },
+            // A variable fan whose level _FST did not give: its speed only.
+            FanTold { path: "\\_SB_.FAN6".into(), on: Some(true), variable: true, level: None, rpm: Some(900), ..FanTold::default() },
         ];
         let bytes = encode_thermal(core::slice::from_ref(&zone), &fans);
         assert_eq!(&bytes[..encode_zones(core::slice::from_ref(&zone)).len()], &encode_zones(core::slice::from_ref(&zone))[..], "the zones first, as before");
@@ -1513,6 +1515,7 @@ mod tests {
                 "  fan          \\_SB_.FAN3 as the firmware left it",
                 "  fan          \\_SB_.FAN4 on",
                 "  fan          \\_SB_.FAN5 off",
+                "  fan          \\_SB_.FAN6 on (900 RPM)",
             ]
         );
         // No fan: the bytes of before, and no fan line.
