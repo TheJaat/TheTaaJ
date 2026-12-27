@@ -198,7 +198,7 @@ The independent review found the code correct, one real risk, and gaps. Fixed in
    - The client library refuses DropCache (`rings::Client::submit`, `rings::takes`) before anything is put in the ring. The service never sees it.
    - So fsbench checks the client's refusal and that the ring still answers. The comment now says exactly that.
    - The service's own refusal of a DropCache pushed into the ring raw (`Served::take`) is already host-tested: `rings::tests::only_the_requests_a_ring_takes_are_served` pushes raw records with DROP_CACHE among them through a `ring::Producer`.
-4. **The merge with small-kernel-1** was done on a branch of its own, bugfix-3-1-sk (its own section there).
+4. **The merge with small-kernel-1** was done on a branch of its own, bugfix-3-1-sk (its section below, on that branch).
 5. **Nits**: vector-test.sh's failure message uses `${VECTOR_CPU:-max}`. The design section's lines on `ranges()` now name what was built (`kept`, `cut`, `lie`, the kernel's image checked as `also`).
 
 **Tests after the review** (TheKernel 7337c6df):
@@ -218,6 +218,44 @@ The independent review found the code correct, one real risk, and gaps. Fixed in
 - Boots, built afresh: `make quickboot64-test`, `make boot64-test` and `TAAJ_ACCEL=kvm make fsbench64-test` all passed. fsbench passed on the PC and AArch64, 1 and 2 CPUs, with the DropCache line.
 
 
+## The merge with small-kernel-1 (bugfix-3-1-sk)
+
+At the review's request, the merge is done here rather than left as a note: branch bugfix-3-1-sk in both repos, bugfix-3-1 plus small-kernel-1 (TheKernel 70252ba4, TheTaaJ c9773df66). Conflicts, both repos:
+- **TheTaaJ**: only the kernel submodule, set to the kernel's merge (7c614d35).
+- **`xstate.rs`**:
+  - `compacted_size` was in both, word for word: one copy kept.
+  - `area`'s doc: small-kernel-1's (XSAVES) plus this branch's last sentence.
+  - `block_size` gets `How::Xsaves` in its compacted arm. `parts` is XCR0 | IA32_XSS for it.
+  - The tests' Cpuid literals get small-kernel-1's fields (`amd`, `hygon`, `family`). The Zen 2 table is now AMD family 17h, so `how` gives XSAVEOPT (erratum 1386).
+  - Every form loop includes XSAVES. New checks: `xsaves_area` accepts the supervisor-parts table's 1000 (1024) and refuses a compacted word that is only the standard size.
+- **`context.rs`**, in this order:
+  1. `how`.
+  2. For XSAVES: IA32_XSS is written first. Then 0xD,1:EBX is read, and `xsaves_area`'s refusal is checked against `compacted_size(xcr0 | SUPERVISOR)`. If refused, `how_without_xsaves`, said "XSAVES not used".
+  3. Then `plan_block` for the form finally chosen. Parts are XCR0, or XCR0 | SUPERVISOR for XSAVES. Both EBX words are read again here, after IA32_XSS. So a fallback to XSAVEC gets XCR0's sum, not the word just refused.
+  4. Past 16 KiB, XSAVES is dropped too (its supervisor parts would not fit 576 bytes), and XCR0 goes back to x87|SSE.
+- **`vector-test.sh`**: small-kernel-1's regex (`XSAVE(C|OPT|S)?`) with `VECTOR_CPU`/`VECTOR_SAVE`. It also prints an "XSAVES not used" line if there is one. The doc's cases gain `xsaves=off`.
+- **`arch/mod.rs`**: the AArch64 export list keeps this branch's names (`shared_line_exists`; `wait_for_interrupt` already gone) and adds small-kernel-1's `home_of_line, platform`.
+
+**Tests on bugfix-3-1-sk** (TheTaaJ ceaa0c7db, TheKernel 7c614d35):
+- `cargo test --lib`: **1330 passed**, 3 ignored (bugfix-3-1's 1324 and small-kernel-1's).
+- Built with `make iso64 cprogs64 tfstool-rs user64 libc64 kernel-aarch64`, no warnings.
+- vector64-test under KVM, one CPU model each. All passed: 8 threads kept every YMM register, and 20 AVX signal handlers left the interrupted code's alone.
+
+  | `VECTOR_CPU` | the kernel's line |
+  |---|---|
+  | `max` (this host has XSAVES) | by XSAVES (832 bytes) |
+  | `max,xsaves=off` | by XSAVEOPT (832 bytes) |
+  | `max,xsaves=off,xsaveopt=off` | by XSAVEC (832 bytes) |
+  | `max,xsaves=off,xsaveopt=off,xsavec=off` | by XSAVE (832 bytes) |
+  | `SandyBridge,xsaveopt=off` | by XSAVE (832 bytes) |
+
+  - No run said "XSAVES not used" or "CPUID gives its block".
+  - The guest's IA32_XSS is 0 (SUPERVISOR), so 0xD,1:EBX is XCR0's 832. On the host, with its own IA32_XSS, it is 848.
+- `make vector64-test` (QEMU's usual CPU, then -cpu max): passed.
+- `make quickboot64-test`: passed.
+- `make hibernate64-test`: passed, all six boots, on FXSAVE (QEMU's usual CPU). "the file service gave back 27 MiB of its caches before the restore".
+- `TAAJ_CPU=max TAAJ_ACCEL=kvm make hibernate64-test`: passed, all six boots, with XSAVES ("by XSAVES (832 bytes)" in boots 1 and 3). So hibernate_save's XSAVES path and the resume work after the merge.
+
 ## The goals
 
 - Secure: no save form writes past a thread's block, whatever CPUID says, and no CPUID makes a block past 16 KiB. No BAR over RAM is believed, however long the firmware's map, and a long map no longer costs the PCI hole's BARs.
@@ -234,6 +272,10 @@ TAAJ_ACCEL=kvm make fsbench64-test
 make vector64-test
 TAAJ_ACCEL=kvm VECTOR_CPU=max,xsaveopt=off VECTOR_SAVE=XSAVEC make vector64-test
 TAAJ_ACCEL=kvm VECTOR_CPU=max,xsaveopt=off,xsavec=off VECTOR_SAVE=XSAVE make vector64-test
+# on bugfix-3-1-sk (XSAVES first, where the host has it):
+TAAJ_ACCEL=kvm VECTOR_CPU=max VECTOR_SAVE=XSAVES make vector64-test
+TAAJ_ACCEL=kvm VECTOR_CPU=max,xsaves=off,xsaveopt=off VECTOR_SAVE=XSAVEC make vector64-test
+TAAJ_CPU=max TAAJ_ACCEL=kvm make hibernate64-test
 make aarch64-test
 ```
 
