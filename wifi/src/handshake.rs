@@ -55,6 +55,11 @@ pub struct Keys {
     /// CCMP's pairwise key.
     pub tk: [u8; 16],
     pub group: GroupKey,
+    /// Which of the group keys (GTK, IGTK, BIGTK) are not the ones in use
+    /// (k218-auth-1): only those are installed - a rekey's or a
+    /// reauthentication's message 3 carries the keys in use, and
+    /// installing them again would reset their replay counters.
+    pub fresh: [bool; 3],
 }
 
 impl Drop for Keys {
@@ -125,9 +130,10 @@ pub struct Supplicant {
     /// The IGTK and BIGTK installed, compared as the GTK is.
     igtk: Option<Vec<u8>>,
     bigtk: Option<Vec<u8>>,
-    /// FT's initial mobility domain association (k218-auth-1): what
-    /// message 3 must carry - the beacon's RSN element with PMKR1Name,
-    /// the MDE and the FTE of the association response, byte for byte.
+    /// FT (k218-auth-1): what message 3 must carry - the beacon's RSN
+    /// element with PMKR1Name and the MDE of the (re)association
+    /// response, byte for byte, and an FTE naming the same R0KH-ID and
+    /// R1KH-ID.
     ft: Option<FtExpected>,
 }
 
@@ -192,6 +198,19 @@ impl Supplicant {
     /// checked for these instead of the beacon's RSN element alone.
     pub fn with_ft(mut self, expected: FtExpected) -> Supplicant {
         self.ft = Some(expected);
+        self
+    }
+
+    /// A new handshake's supplicant for the same connection (a
+    /// reauthentication's new PMK, k218-auth-1): the group keys in use
+    /// and the replay counter carried over, so that its message 3 does
+    /// not install the group keys again (their replay counters reset) and
+    /// an old frame is still a replay.
+    pub fn carrying(mut self, old: &Supplicant) -> Supplicant {
+        self.gtk = old.gtk.clone();
+        self.igtk = old.igtk.clone();
+        self.bigtk = old.bigtk.clone();
+        self.replay = old.replay;
         self
     }
 
@@ -303,8 +322,17 @@ impl Supplicant {
         match self.ft.as_ref() {
             // FT (k218-auth-1): the beacon's element with PMKR1Name, and the
             // association response's MDE and FTE (12.7.6.4).
+            // The FTE's key holders only (k218-auth-1): an access point may
+            // copy its (re)association response's FTE, MIC, nonces and
+            // wrapped keys and all (hostapd, when it kept it), or write
+            // one with the R0KH-ID and R1KH-ID alone (hostapd otherwise);
+            // the rest means nothing here, and this message's MIC under
+            // the new KCK covers what is in it.
             Some(ft) => {
-                let same = rsn.and_then(|body| Rsn::parse(body).ok()).as_ref() == Some(&ft.rsn) && element(crate::ft::MDE) == ft.mde.get(2..) && element(crate::ft::FTE) == ft.fte.get(2..);
+                let holders = |body: &[u8]| crate::ft::Fte::parse(body).ok().map(|fte| (fte.r0kh_id, fte.r1kh_id));
+                let expected = ft.fte.get(2..).and_then(holders);
+                let fte_same = expected.is_some() && element(crate::ft::FTE).and_then(holders) == expected;
+                let same = rsn.and_then(|body| Rsn::parse(body).ok()).as_ref() == Some(&ft.rsn) && element(crate::ft::MDE) == ft.mde.get(2..) && fte_same;
                 if !same {
                     return Err(Error::Downgrade);
                 }
@@ -334,10 +362,15 @@ impl Supplicant {
         }
         self.ptk = self.temporary.take();
         self.state = State::Done;
+        let other = |new: &Option<Igtk>, old: &Option<Vec<u8>>| match (new, old) {
+            (Some(new), Some(old)) => !crypto::ct::equal(&new.key, old),
+            (new, _) => new.is_some(),
+        };
+        let fresh = [!crypto::ct::equal(&group.key, &self.gtk), other(&group.igtk, &self.igtk), other(&group.bigtk, &self.bigtk)];
         self.gtk = group.key.clone();
         self.igtk = group.igtk.as_ref().map(|igtk| igtk.key.clone());
         self.bigtk = group.bigtk.as_ref().map(|bigtk| bigtk.key.clone());
-        Ok(Step::Install(reply, Keys { tk: ptk.tk, group }))
+        Ok(Step::Install(reply, Keys { tk: ptk.tk, group, fresh }))
     }
 
     fn group1(&mut self, key: &Key) -> Result<Step, Error> {

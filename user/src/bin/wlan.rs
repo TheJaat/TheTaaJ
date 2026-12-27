@@ -644,6 +644,10 @@ impl Wlan {
     /// The simulated access points' EAP servers' logs (k218-auth-1), as
     /// they come: what a RADIUS server would log - never a password.
     fn say_radius(&mut self) {
+        // (And what the station dropped for how it came, once - k218-auth-1.)
+        if let Some(notice) = self.station.take_notice() {
+            println!("[wlan] {notice}");
+        }
         for at in 0..self.radio.access_points().len() {
             let name = wifi::station::printable(self.radio.access_points()[at].ssid());
             for line in self.radio.access_point_mut(at).take_eap_log() {

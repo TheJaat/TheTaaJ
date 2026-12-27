@@ -542,6 +542,10 @@ pub struct Station {
     wanted: Option<Wanted>,
     joined: Option<Joined>,
     failure: Option<Failure>,
+    /// The first EAPOL frame dropped for how it came (k218-auth-1): said
+    /// once, so that an access point that sends one so is seen.
+    notice: Option<&'static str>,
+    noticed: bool,
     /// Whether a scan has ended since `scan` or `join` asked for one.
     scanned: bool,
     sequence: u16,
@@ -577,6 +581,8 @@ impl Station {
             wanted: None,
             joined: None,
             failure: None,
+            notice: None,
+            noticed: false,
             scanned: false,
             sequence: 0,
             nonces,
@@ -639,6 +645,19 @@ impl Station {
     /// How many scans have ended since the station started.
     pub fn scans(&self) -> u64 {
         self.scans
+    }
+
+    /// What the station dropped that an access point should not have
+    /// sent so, once (k218-auth-1): for the log. Taken.
+    pub fn take_notice(&mut self) -> Option<&'static str> {
+        self.notice.take()
+    }
+
+    fn notice_once(&mut self, what: &'static str) {
+        if !self.noticed {
+            self.noticed = true;
+            self.notice = Some(what);
+        }
     }
 
     /// Why the last join or connection ended; None if it has not.
@@ -999,7 +1018,11 @@ impl Station {
         let mde = state.mde.to_element();
         let ours = [with_pmkid(&joined.ours, Some(r1.name)), mde.clone(), state.fte.clone()].concat();
         let expected = FtExpected { rsn: Rsn { pmkids: alloc::vec![r1.name], ..beacon }, mde, fte: state.fte.clone() };
-        let supplicant = Supplicant::new(joined.akm, r1.key, mac, joined.network.bssid, &ours, &theirs, nonces).with_ft(expected);
+        let mut supplicant = Supplicant::new(joined.akm, r1.key, mac, joined.network.bssid, &ours, &theirs, nonces).with_ft(expected);
+        // (A reauthentication's: what the connection's handshake had.)
+        if let Some(old) = joined.supplicant.as_ref() {
+            supplicant = supplicant.carrying(old);
+        }
         joined.supplicant = Some(if joined.beacons { supplicant.with_beacon_protection() } else { supplicant });
         state.r0 = Some(r0);
         Ok(())
@@ -1744,13 +1767,25 @@ impl Station {
             return;
         }
         if kind == eapol::ETHERTYPE {
-            // EAP once the pairwise key is in: under it only - a
-            // reauthentication comes from the access point under the keys
-            // in use; one in the clear is anyone's (k218-auth-1).
+            // EAPOL only to this station (k218-auth-1): a group-addressed
+            // one - under the GTK every station of the network has, or in
+            // the clear - may be any of them in the access point's name
+            // (an EAP-Failure for everyone, reauthentications forced).
+            // And EAP once the pairwise key is in: under it only - a
+            // reauthentication comes under the keys in use; one in the
+            // clear is anyone's. (EAPOL-Key frames carry their own MIC: a
+            // message 3 sent again in the clear, its message 4 lost, is
+            // the handshake's to judge.)
             let body = &ethernet[llc::ETHERNET_HEADER..];
+            if group {
+                self.counters.dropped += 1;
+                self.notice_once("an EAPOL frame to the group was dropped: EAPOL is taken only unicast to this station");
+                return;
+            }
             let keyed = self.joined.as_ref().is_some_and(|joined| joined.rx.is_some());
             if keyed && !control.has(flag::PROTECTED) && matches!(eap::parse_eapol(body), Ok((eap::EAPOL_PACKET, _))) {
                 self.counters.dropped += 1;
+                self.notice_once("an EAP packet in the clear after the keys were installed was dropped: taken only under the pairwise key");
                 return;
             }
             return self.eapol(body);
@@ -1789,7 +1824,20 @@ impl Station {
                 let Some(joined) = self.joined.as_mut() else { return };
                 joined.tx = Some(Sender::new(&keys.tk, 0));
                 joined.rx = Some(Receiver::new(&keys.tk));
-                install_group(joined, &keys.group);
+                // (Only group keys not already in use: a rekey's message 3
+                // carries those, and their replay counters stay.)
+                let mut group = keys.group.clone();
+                if !keys.fresh[1] {
+                    group.igtk = None;
+                }
+                if !keys.fresh[2] {
+                    group.bigtk = None;
+                }
+                if keys.fresh[0] {
+                    install_group(joined, &group);
+                } else {
+                    install_group_keys(joined, &group);
+                }
                 joined.heard = self.clock_hint;
                 if self.phase != Phase::Connected {
                     self.counters.handshakes += 1;
@@ -1858,8 +1906,13 @@ impl Station {
                 let mut pmk = msk.pmk();
                 drop(msk);
                 let theirs = joined.network.rsn.clone().unwrap_or_default();
-                let supplicant = Supplicant::new(joined.akm, pmk, mac, joined.network.bssid, &joined.ours, &theirs, nonces);
+                let mut supplicant = Supplicant::new(joined.akm, pmk, mac, joined.network.bssid, &joined.ours, &theirs, nonces);
                 crypto::ct::wipe(&mut pmk);
+                // A reauthentication: the group keys in use, and the replay
+                // counter, carried into the new handshake.
+                if let (true, Some(old)) = (reauthenticated, joined.supplicant.as_ref()) {
+                    supplicant = supplicant.carrying(old);
+                }
                 joined.supplicant = Some(if joined.beacons { supplicant.with_beacon_protection() } else { supplicant });
                 self.phase = next;
             }
@@ -1960,6 +2013,11 @@ fn install_group(joined: &mut Joined, group: &GroupKey) {
     if let Ok(gtk) = <[u8; 16]>::try_from(&group.key[..]) {
         joined.group[usize::from(group.id & 3)] = Some(Receiver::with_start(&gtk, group.rsc));
     }
+    install_group_keys(joined, group);
+}
+
+/// The IGTK and BIGTK of `group` (those it has), not its GTK.
+fn install_group_keys(joined: &mut Joined, group: &GroupKey) {
     if let Some(igtk) = group.igtk.as_ref() {
         joined.igtk[usize::from(igtk.id & 1)] = bip::Receiver::new(igtk).ok();
     }

@@ -359,8 +359,8 @@ fn the_access_point_refuses_what_does_not_check() {
 }
 
 /// Message 3 of FT's first association (12.7.6.4): the RSN element must
-/// be the beacon's with PMKR1Name, and the MDE and FTE the association
-/// response's, byte for byte - an access point that gives others (or
+/// be the beacon's with PMKR1Name, the MDE the association response's,
+/// and the FTE name its key holders - an access point that gives others (or
 /// someone who made the response say others) is a downgrade, and no key
 /// is installed.
 #[test]
@@ -506,9 +506,18 @@ fn a_reauthentication_keeps_the_connection_with_new_keys() {
 /// fast roam back under that new PMK-R0.
 #[test]
 fn a_reauthentication_after_a_fast_roam() {
+    for holders_only in [false, true] {
+        reauthentication_after_a_fast_roam(holders_only);
+    }
+}
+
+fn reauthentication_after_a_fast_roam(holders_only: bool) {
     let server = || eap_test::password_server(crate::tests_eap::WALL);
-    let a = AccessPoint::enterprise(b"TheTaaJ-peap", server(), 4, A, random).unwrap().with_ft([0x54, 0x62], b"radius.taaj.test");
-    let b = AccessPoint::enterprise(b"TheTaaJ-peap", server(), 8, B, random).unwrap().sharing_lan_with(&a).in_mobility_domain_of(&a);
+    let mut a = AccessPoint::enterprise(b"TheTaaJ-peap", server(), 4, A, random).unwrap().with_ft([0x54, 0x62], b"radius.taaj.test");
+    let mut b = AccessPoint::enterprise(b"TheTaaJ-peap", server(), 8, B, random).unwrap().sharing_lan_with(&a).in_mobility_domain_of(&a);
+    if holders_only {
+        (a, b) = (a.with_ft_holders_only(), b.with_ft_holders_only());
+    }
     let mut radio = pair(a, b);
     let mut station = Station::new(STA, random);
     station.join_enterprise(b"TheTaaJ-peap", peap(Box::new(Bob)), clock()).unwrap();
@@ -531,8 +540,16 @@ fn a_reauthentication_after_a_fast_roam() {
 /// elements, and the connection stays (k218-auth-1).
 #[test]
 fn a_ptk_rekey_after_a_fast_roam_keeps_the_connection() {
-    for pmf in [Pmf::Off, Pmf::Capable] {
+    // Message 3's FTE both ways hostapd writes it: its (re)association
+    // response's copied, or the key holders alone.
+    for (pmf, holders_only) in [(Pmf::Off, false), (Pmf::Capable, false), (Pmf::Off, true), (Pmf::Capable, true)] {
         let mut radio = psk_pair(pmf);
+        if holders_only {
+            for at in 0..2 {
+                let ap = core::mem::replace(radio.access_point_mut(at), AccessPoint::with_security(SSID, PASSPHRASE, Security::Wpa2, 1, [2, 0, 0, 0, 0, 0], random).unwrap());
+                *radio.access_point_mut(at) = ap.with_ft_holders_only();
+            }
+        }
         let mut station = joined_psk(&mut radio);
         for (at, bssid) in [(0, A), (1, B), (0, A)] {
             if station.network().map(|n| n.bssid) != Some(bssid) {
@@ -569,3 +586,77 @@ fn a_fast_roam_to_an_mde_with_other_capability_bits() {
     assert_eq!((station.network().map(|n| n.bssid), station.counters().fast_roams), (Some(B), 1));
 }
 
+
+const BROADCAST: Mac = [0xff; 6];
+
+/// k218-auth-1: EAPOL to the group - under the GTK, which every station
+/// of the network has, so anyone's in the access point's name - is
+/// dropped: an EAP-Failure or a Request/Identity for everyone does
+/// nothing, and the first is noticed once.
+#[test]
+fn eapol_to_the_group_is_dropped() {
+    let a = AccessPoint::enterprise(b"TheTaaJ-eap", eap_test::server(crate::tests_eap::WALL), 4, A, random).unwrap();
+    let mut radio = SimRadio::new(STA, a, clock);
+    radio.set_signal(0, Some(-45));
+    let mut station = Station::new(STA, random);
+    station.join_enterprise(b"TheTaaJ-eap", crate::tests_eap::good(), clock()).unwrap();
+    run_until(&mut station, &mut radio, 30_000, Station::is_settled);
+    assert!(station.is_connected());
+    assert_eq!(station.take_notice(), None);
+    let before = (station.counters().dropped, radio.access_points()[0].counters().eap_succeeded);
+    for (code, kind) in [(eap::FAILURE, None), (eap::REQUEST, Some(eap::IDENTITY))] {
+        let eapol = eap::eapol(eap::EAPOL_PACKET, &eap::packet(code, 7, kind, &[]));
+        let ethernet = [&BROADCAST[..], &A, &crate::eapol::ETHERTYPE.to_be_bytes(), &eapol].concat();
+        let frame = radio.access_point_mut(0).group_frame(&ethernet).unwrap();
+        radio.inject(frame);
+        for _ in 0..50 {
+            station.run(&mut radio, clock());
+            tick(10);
+        }
+        assert!(station.is_connected(), "{:?}", station.failure());
+    }
+    assert_eq!(station.counters().dropped, before.0 + 2);
+    assert_eq!(radio.access_points()[0].counters().eap_succeeded, before.1, "no reauthentication forced");
+    assert!(station.take_notice().is_some_and(|notice| notice.contains("group")));
+    assert_eq!(station.take_notice(), None, "said once");
+    assert!(ping(&mut station, &mut radio));
+}
+
+/// k218-auth-1: a reauthentication's handshake and a PTK rekey carry the
+/// group keys in use; they are not installed again, so a group frame
+/// heard before is still a replay after (KRACK's group form).
+#[test]
+fn group_keys_are_not_installed_again() {
+    let a = AccessPoint::enterprise(b"TheTaaJ-eap", eap_test::server(crate::tests_eap::WALL), 4, A, random).unwrap();
+    let mut radio = SimRadio::new(STA, a, clock);
+    radio.set_signal(0, Some(-45));
+    let mut station = Station::new(STA, random);
+    station.join_enterprise(b"TheTaaJ-eap", crate::tests_eap::good(), clock()).unwrap();
+    run_until(&mut station, &mut radio, 30_000, Station::is_settled);
+    let ethernet = [&BROADCAST[..], &sim::ROUTER_MAC[..], &0x88b5u16.to_be_bytes(), b"to everyone"].concat();
+    let heard = radio.access_point_mut(0).group_frame(&ethernet).unwrap();
+    let delivered = |station: &mut Station, radio: &mut SimRadio, frame: &[u8]| {
+        radio.inject(frame.to_vec());
+        let mut got = 0;
+        for _ in 0..20 {
+            station.run(radio, clock());
+            while let Some(frame) = station.take_ethernet() {
+                got += usize::from(frame[12..14] == [0x88, 0xb5]);
+            }
+            tick(10);
+        }
+        got
+    };
+    assert_eq!(delivered(&mut station, &mut radio, &heard), 1);
+    reauthenticated(&mut station, &mut radio, 0);
+    assert_eq!(delivered(&mut station, &mut radio, &heard), 0, "a replay after the reauthentication");
+    assert!(radio.access_point_mut(0).rekey_pairwise(STA));
+    for _ in 0..100 {
+        station.run(&mut radio, clock());
+        tick(10);
+    }
+    assert!(station.is_connected());
+    assert_eq!(delivered(&mut station, &mut radio, &heard), 0, "a replay after the rekey");
+    let next = radio.access_point_mut(0).group_frame(&ethernet).unwrap();
+    assert_eq!(delivered(&mut station, &mut radio, &next), 1, "a new one taken");
+}

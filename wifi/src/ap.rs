@@ -114,6 +114,14 @@ impl Authenticator {
         authenticator
     }
 
+    /// A new handshake for the same station (a reauthentication's new
+    /// PMK, k218-auth-1): its replay counter goes on from `old`'s, as one
+    /// state machine's would.
+    pub fn continuing(mut self, old: &Authenticator) -> Authenticator {
+        self.replay = old.replay;
+        self
+    }
+
     /// Whether management frame protection was agreed with the station.
     pub fn pmf(&self) -> bool {
         self.pmf

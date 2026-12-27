@@ -10,6 +10,8 @@
 //!     them with the steps of `wifi_eap` (0 to the peer, 1 changed, 2 the
 //!     fuzzer's own to the peer, 3 to the server, 4 the peer's to the
 //!     server, 5 changed, 6 dropped, 7 EAPOL-Start).
+//! After both ends succeed, the server starts again (the network's
+//! reauthentication) with the same peer, once.
 //! Nothing may panic. The peer's frames are EAP responses no longer than
 //! a fragment; it ends once at most; a success's MSK is the server's.
 #![no_main]
@@ -104,16 +106,17 @@ fn one(data: &[u8]) {
     let mut peer = Peer::new(enterprise, dice);
     let users = vec![tunnel::User { identity: b"bob@taaj.test".to_vec(), password: b"taaj-radius-test".to_vec() }];
     let config = server::Config { chain: vec![cert!("leaf.der").to_vec(), cert!("intermediate.der").to_vec()], key: tls::ServerKey::Ed25519(*cert!("leaf.seed")), client_ca: vec![cert!("root.der").to_vec()], now: NOW, required: false, methods: vec![tunnel::PEAP, tunnel::TTLS], users, name: b"taaj.test".to_vec() };
-    let mut server = Server::new(config, dice);
+    let mut server = Server::new(config.clone(), dice);
     let (mut to_peer, mut to_server) = (VecDeque::new(), VecDeque::new());
     if let server::Step::Send(frame) = server.start() {
         to_peer.push_back(frame);
     }
-    let (mut peer_ended, mut server_msk) = (false, None::<eap::Msk>);
+    let (peer_ended, mut server_msk) = (std::cell::Cell::new(false), None::<eap::Msk>);
     let peer_msk = std::cell::RefCell::new(None::<eap::Msk>);
+    let mut reauthenticated = false;
     let mut steps = data.iter();
-    let mut to_the_peer = |frame: Vec<u8>, peer: &mut Peer, to_server: &mut VecDeque<Vec<u8>>, server_msk: &Option<eap::Msk>| {
-        if peer_ended {
+    let to_the_peer = |frame: Vec<u8>, peer: &mut Peer, to_server: &mut VecDeque<Vec<u8>>, server_msk: &Option<eap::Msk>| {
+        if peer_ended.get() {
             return;
         }
         match peer.receive(&frame) {
@@ -126,7 +129,7 @@ fn one(data: &[u8]) {
                 to_server.push_back(answer);
             }
             Ok(Step::Success(msk)) => {
-                peer_ended = true;
+                peer_ended.set(true);
                 assert_ne!(msk.pmk(), [0; 32]);
                 if let Some(theirs) = server_msk {
                     assert_eq!(&msk, theirs, "the peer's MSK is not the server's");
@@ -134,13 +137,26 @@ fn one(data: &[u8]) {
                 *peer_msk.borrow_mut() = Some(msk);
             }
             Ok(Step::Failed(_, frame)) => {
-                peer_ended = true;
+                peer_ended.set(true);
                 to_server.extend(frame);
             }
             Err(_) => {}
         }
     };
     while let Some(&step) = steps.next() {
+        // Both ends succeeded: the network's reauthentication, once - a
+        // new server's exchange with the same peer (k218-auth-1).
+        if !reauthenticated && server_msk.is_some() && peer_msk.borrow().is_some() {
+            reauthenticated = true;
+            server = Server::new(config.clone(), dice);
+            (server_msk, *peer_msk.borrow_mut()) = (None, None);
+            peer_ended.set(false);
+            to_peer.clear();
+            to_server.clear();
+            if let server::Step::Send(frame) = server.start() {
+                to_peer.push_back(frame);
+            }
+        }
         match step & 7 {
             0 | 1 => {
                 let Some(frame) = to_peer.pop_front() else { continue };

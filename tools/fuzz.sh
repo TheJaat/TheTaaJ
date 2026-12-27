@@ -605,13 +605,15 @@ open(sys.argv[1] + "/changed", "wb").write(bytes([0, 4]) * 4 + bytes([1, 40, 2])
         ;;
     wifi_auth)
         # k218-auth-1: a whole exchange for each method (first byte 0, 1,
-        # 2: PEAP, TTLS-PAP, TTLS-MSCHAPv2), as wifi_eap's; and the
+        # 2: PEAP, TTLS-PAP, TTLS-MSCHAPv2), as wifi_eap's, and one long
+        # enough for the reauthentication after it; and the
         # parsers (first byte 0x80) given an FTE with every subelement.
         python3 -I -c '
 import sys
 d = sys.argv[1]
 for m in range(3):
     open(d + "/whole%d" % m, "wb").write(bytes([m, 7]) + bytes([0, 4]) * 60)
+    open(d + "/again%d" % m, "wb").write(bytes([m, 7]) + bytes([0, 4]) * 140)
     open(d + "/changed%d" % m, "wb").write(bytes([m]) + bytes([0, 4]) * 8 + bytes([1, 60, 2]) + bytes([0, 4]) * 40)
 fte = bytes([0, 3]) + bytes(16) + bytes(range(32)) + bytes(range(32, 64)) + bytes([1, 6]) + bytes(6) + bytes([3, 4]) + b"r0kh"
 open(d + "/fte", "wb").write(bytes([0x80]) + fte)

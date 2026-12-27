@@ -374,6 +374,11 @@ pub struct AccessPoint {
     /// point that leaves the IGTK out of its reassociation response.
     ft: Option<MobilityDomain>,
     ft_without_igtk: bool,
+    /// Message 3's FTE as hostapd writes it when it kept no copy of its
+    /// (re)association response's: the R0KH-ID and R1KH-ID alone, no
+    /// nonces, MIC or keys (k218-auth-1). Otherwise that copy (hostapd's
+    /// usual way).
+    ft_holders_only: bool,
 }
 
 impl Drop for AccessPoint {
@@ -446,6 +451,7 @@ impl AccessPoint {
             eap_log: Vec::new(),
             ft: None,
             ft_without_igtk: false,
+            ft_holders_only: false,
         })
     }
 
@@ -1381,8 +1387,13 @@ impl AccessPoint {
                     bigtk.ipn = self.bigtk_tx.ipn();
                 }
                 let anonce = (self.random)();
-                let authenticator = Authenticator::new(akm, pmk, self.bssid, mac, &ours, &theirs, anonce, &self.group);
+                let mut authenticator = Authenticator::new(akm, pmk, self.bssid, mac, &ours, &theirs, anonce, &self.group);
                 crypto::ct::wipe(&mut pmk);
+                // A reauthentication: one state machine, its replay counter
+                // going on (hostapd's).
+                if let (true, Some(old)) = (reauthentication, self.clients[at].authenticator.as_ref()) {
+                    authenticator = authenticator.continuing(old);
+                }
                 let message1 = {
                     let client = &mut self.clients[at];
                     client.eap = None;
@@ -1500,6 +1511,31 @@ impl AccessPoint {
         ap
     }
 
+    /// The tests' frame to the group under the GTK (k218-auth-1): what
+    /// any station of the network can make in the access point's name.
+    pub fn group_frame(&mut self, ethernet: &[u8]) -> Option<Vec<u8>> {
+        let sequence = self.next_sequence();
+        let plain = llc::to_station(ethernet, self.bssid, None, sequence).ok()?;
+        self.group_tx.seal(&plain).ok()
+    }
+
+    /// Its message 3 FTE with the key holders alone (hostapd's other way,
+    /// k218-auth-1).
+    pub fn with_ft_holders_only(mut self) -> AccessPoint {
+        self.ft_holders_only = true;
+        self
+    }
+
+    /// Message 3's FTE: the (re)association response's `fte`, or the
+    /// key holders alone.
+    fn message3_fte(&self, fte: &[u8], r1kh_id: Mac) -> Vec<u8> {
+        if !self.ft_holders_only {
+            return fte.to_vec();
+        }
+        let r0kh_id = self.ft.as_ref().map(|domain| domain.r0kh.borrow().id.clone());
+        Fte { r1kh_id: Some(r1kh_id), r0kh_id, ..Fte::default() }.to_element().unwrap_or_default()
+    }
+
     /// Its MDE's capability bits (bit 0: FT over the DS) - access points
     /// of one domain may say other ones (k218-auth-1).
     pub fn with_mde_capability(mut self, capability: u8) -> AccessPoint {
@@ -1595,7 +1631,8 @@ impl AccessPoint {
         }
         r0kh.keys.push((sta, r0));
         let mde = domain.mde.to_element();
-        let ours = [named(&self.rsn, r1.name), mde.clone(), fte.to_vec()].concat();
+        drop(r0kh);
+        let ours = [named(&self.rsn, r1.name), mde.clone(), self.message3_fte(fte, self.bssid)].concat();
         let theirs = [named(theirs, r1.name), mde, fte.to_vec()].concat();
         Some((r1.key, ours, theirs))
     }
@@ -1721,7 +1758,7 @@ impl AccessPoint {
         // A later 4-way handshake (a PTK rekey, a reauthentication):
         // message 2 and 3 carry this response's FTE (12.7.6.4).
         let theirs = [rsne.clone(), mde_element.clone(), reply.clone()].concat();
-        let ours = [ours_rsne, mde_element, reply.clone()].concat();
+        let ours = [ours_rsne, mde_element, self.message3_fte(&reply, self.bssid)].concat();
         let mut authenticator = Authenticator::after_fast_transition(akm, roam.r1.key, self.bssid, from, &ours, &theirs, roam.ptk.clone(), &self.group);
         if beacons {
             authenticator = authenticator.with_beacon_protection();

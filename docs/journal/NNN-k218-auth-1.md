@@ -178,6 +178,46 @@ Mutants of round 2, each applied alone then restored. All 9 were caught; the one
 
 Boots after round 2, on the image rebuilt with it: `make wifi64-test` passed (every step above as before: PEAP, TTLS-PAP and TTLS-MSCHAPv2, the wrong-CA and wrong-password refusals, both fast roams, no password in the logs); `make quickboot64-test` passed (shell in 1.3 s).
 
+## Round 3: what a re-review of round 2 found
+
+A third commit fixes these:
+
+- **EAPOL in a group frame (a real bug)**: round 2's check counted a frame as protected when it was opened under the GTK, and every station of the network has the GTK. Another station could send a group frame in the access point's name (addr2 the BSSID, FROM_DS) with an EAP-Failure, and every station would leave. A Request/Identity or Start would force reauthentications.
+  - Now EAPOL is taken only unicast to this station: a group-addressed EAPOL frame of any type is dropped, and an EAP packet once keyed must come under the pairwise key.
+  - EAPOL-Key frames in the clear stay as they were: a message 3 sent again in the clear when message 4 was lost, which their own MIC judges.
+  - The first drop is said once: `Station::take_notice`, printed by wlan as a `[wlan]` line. If a real access point sends one this way, it shows.
+  - Test: `eapol_to_the_group_is_dropped`.
+- **Message 3's FTE after FT**: the station compared the whole FTE with its (re)association response's. hostapd writes it one of two ways:
+  - it copies the response's FTE when it kept it (`sm->assoc_resp_ftie`);
+  - otherwise it writes one with the R0KH-ID and R1KH-ID alone (`wpa_write_ftie` with no nonces, a zero MIC, no subelements).
+  - The station now checks only what means something there: the RSN element with PMKR1Name and the MDE byte for byte (as wpa_supplicant does), and the FTE's R0KH-ID and R1KH-ID. Message 3's MIC under the new KCK covers the rest.
+  - The simulated access point writes it either way (`with_ft_holders_only`), and the PTK rekey and FT reauthentication tests run both.
+- **Message 2's FTE**: kept as the (re)association response's FTE. This departs from the re-review's suggestion, on the evidence:
+  - wpa_supplicant's `wpa_supplicant_send_2_of_4` appends "MDIE and FTIE from (Re)Association Response" (`sm->assoc_resp_ies`).
+  - hostapd's `ft_check_msg_2_of_4` compares message 2's FTE byte for byte with the FTE it sent in that response, when it kept it.
+  - An FTE written afresh would be refused by such an AP.
+  - The wrapped group keys in it are the ones the response already carried, under the KEK, now inside an EAPOL frame under the pairwise key.
+  - Read from a GitHub mirror of hostap (michael-dev/hostapd, about 2019; the official cgit refused automated reads). Partly from summaries of the long files, so worth checking against current hostap.git when a real AP is at hand.
+- **No group key installed again**: a 4-way handshake's message 3 carries the group keys in use. A PTK rekey or a reauthentication installed them again, resetting their replay counters (KRACK's group form).
+  - `Keys::fresh` now says which of the GTK, IGTK and BIGTK are new, and only those are installed.
+  - A reauthentication's new supplicant carries the old one's group keys and replay counter (`Supplicant::carrying`).
+  - The simulated access point's reauthentication goes on with its replay counter (`Authenticator::continuing`), as hostapd's one state machine does.
+  - Test: `group_keys_are_not_installed_again`. A group frame heard before is still a replay after a reauthentication and after a PTK rekey, and a new one is taken. The simulation's `group_frame` makes such frames.
+- **Fuzzing**: after both ends succeed, `wifi_auth` starts a new server's exchange with the same peer once (the reauthentication), and has a seed long enough for it. A run of 180 s with 2 jobs reached 6502 edges (round 2: 4881), no crashes. Not done: fuzzing the station's FT authentication answer and reassociation response handlers (they are reached only through a whole station; the host tests tamper each field instead).
+
+Tests: `cd wifi && cargo test --release` gives 169 passed. Mutants of round 3, each applied alone then restored. All 6 were caught:
+
+| # | Mutant | Caught by |
+|---|---|---|
+| 1 | EAPOL to the group taken | `eapol_to_the_group_is_dropped` |
+| 2 | Group keys in use installed again | `group_keys_are_not_installed_again` |
+| 3 | A reauthentication's supplicant not carrying the group keys | the same |
+| 4 | Message 3's FTE not checked at all | `message_3_must_carry_the_association_responses_ft_elements` |
+| 5 | Message 3's FTE byte for byte again | `a_ptk_rekey_after_a_fast_roam_keeps_the_connection`, `a_reauthentication_after_a_fast_roam` |
+| 6 | The access point's reauthentication not going on with its replay counter | three reauthentication tests |
+
+Boots after round 3, on the image rebuilt with it: `make wifi64-test` passed (every step as before, and no `[wlan]` drop notice in its log: nothing in the simulated networks came in a way now dropped); `make quickboot64-test` passed (shell in 1.2 s).
+
 ## Not done
 
 - **The card's driver** (AR9271, then Intel's iwlwifi): needs the hardware. Everything here runs against the simulated radio.
@@ -195,6 +235,6 @@ Boots after round 2, on the image rebuilt with it: `make wifi64-test` passed (ev
 | In a boot, `wifi sim signal TheTaaJ-peap -45`, then `wifi password TheTaaJ-peap bob@taaj.test taaj.test /etc/wifi/eap-ca.pem peap` and the password `taaj-radius-test` | `[wlan] sim radius (TheTaaJ-peap): MS-CHAPv2 answer checked for bob@taaj.test`, then "joined TheTaaJ-peap ... with fast transition (802.11r)" |
 | The same with another CA file | "refused: the network's server certificate is not signed by the CA pinned for it", and the server's log has no "inner identity" line |
 | `wifi sim signal` to make the second access point stronger, then `wifi status` | "roamed to ... fast transition (802.11r): keys in the reassociation, no 4-way handshake"; Status "1 roam with no 4-way handshake" |
-| `cd wifi && cargo test --release` | 167 passed |
+| `cd wifi && cargo test --release` | 169 passed |
 
-Reviewed: the whole diff (`git diff --cached`) by me, and by an independent read-only reviewer looking for certificate gating, FT downgrade, credentials leaked, panics on input and the key derivations. It found the TTLS-PAP buffers that left a copy of the password (fixed), the failed roam start left as Connected (fixed), `is_enterprise` without FT-802.1X (fixed), and the PTK rekey after an FT roam and the inner framing points (in Not done). It found nothing in the certificate checks: the password is asked for only once TLS is connected to the pinned CA and name, and EAP-Success is believed only after the inner method. It also found nothing in the FT downgrade paths: no plain roam or handshake instead of FT, and every reassociation field and the MIC are checked before a key is installed. Round 2 (the coordinator's availability review of the first commit) was then reviewed by me over its whole diff: the kept peer is dropped with the connection; the password holder is wiped on drop, and each copy given is wiped by the peer; EAP in the clear is not taken once keyed; a reauthentication's handshake keeps the old keys until message 4 at both ends.
+Reviewed: the whole diff (`git diff --cached`) by me, and by an independent read-only reviewer looking for certificate gating, FT downgrade, credentials leaked, panics on input and the key derivations. It found the TTLS-PAP buffers that left a copy of the password (fixed), the failed roam start left as Connected (fixed), `is_enterprise` without FT-802.1X (fixed), and the PTK rekey after an FT roam and the inner framing points (in Not done). It found nothing in the certificate checks: the password is asked for only once TLS is connected to the pinned CA and name, and EAP-Success is believed only after the inner method. It also found nothing in the FT downgrade paths: no plain roam or handshake instead of FT, and every reassociation field and the MIC are checked before a key is installed. Round 2 (the coordinator's availability review of the first commit) was then reviewed by me over its whole diff: the kept peer is dropped with the connection; the password holder is wiped on drop, and each copy given is wiped by the peer; EAP in the clear is not taken once keyed; a reauthentication's handshake keeps the old keys until message 4 at both ends. Round 3 (the coordinator's re-review of round 2) was reviewed by me over its whole diff too: EAPOL is taken only unicast to this station; message 3's FTE is checked for its key holders, the RSN element and MDE still exactly; group keys in use are never installed again; message 2's FTE was kept as wpa_supplicant sends it, against the re-review's suggestion, with the evidence above.
