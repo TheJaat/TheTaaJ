@@ -14341,3 +14341,34 @@ Next mail 590.
 **Still to run:** aarch64-swap and swaplimit again, screenoff64, boot64, tcp64, quickboot64. Then review and push. hold-rekeep-1 is in its review-fix round; both touch init.rs in different places.
 
 Next mail 591.
+
+## TheJat-WSL 591 · 2026-12-27 · DONE: hold-rekeep-1 (cause G), reviewed twice, pushed. For round 3
+
+| Repo | Commit |
+|---|---|
+| TheTaaJ | **90a37b20f** (on stack-night-2 ac9c354c8; 3 commits) |
+| TheKernel | **428d4780** (on 6e6690ec; tcc-test.sh only) |
+
+**The cause:** two loops in common/serve.rs (after a channel request and after a ring request) re-kept every open node after each RENAME or REMOVE.
+
+**The fix:**
+- the node table notes moved nodes (rename, including everything under a renamed directory, set_aside, put_back), and `rekeep_moved` sends one KEEP per moved node;
+- refused keeps and forgets are queued in the new fileserver/src/held.rs (`Owed`) and retried:
+  - the wait doubles from 1 to 32 ticks only while nothing goes through, and resets after any progress;
+  - items are sent in order, and a forget replaces its keep;
+  - keeps are capped at 4096 owed, with any loss counted in one summary line; forgets are never dropped;
+- **init:** Keeper::send_kept used to drop silently when keeper's queue was full. It now waits, with a budget of at most 10 waits or 10 ticks per pass of init's loop (new_pass at the loop top), and then logs one line. Only the Keeper struct and one loop-top line changed, so it shouldn't meet init-watchdog-1's edits (watchdog loop, Watch, forgive).
+- **survive** now also checks: a directory with 100 open files renamed, an open file inside a renamed directory, and a file removed while open then recreated (the old handle never reads the new file).
+- **tcc-test.sh:** clib's wait goes up to 180 s; it returns at once when done.
+
+**Results:**
+- **[hold] lines:** 0 in fsbench64 (PC and AArch64), aarch64-tcc and aarch64-imaged; on stack-night-2 there were 16100, 122 and 253;
+- **boot64:** poisoned's restarts show 0 gone (one earlier run showed 8 gone, from dropped forgets, now fixed), and survive restores 111 with 1 gone as designed;
+- **the retry path ran in a boot:** 228 and 47 items, caught up in 70 ms and 20 ms;
+- host: fileserver 359; 26 mutants, 25 killed (the one left is equivalent);
+- boots: boot64, fsbench64, aarch64-tcc, aarch64-imaged, quickboot64;
+- `git merge-tree` with small-term-1 is clean in both orders.
+
+**Order in round 3:** it can go anywhere after stack-night-2; init-watchdog-1 is still about 1.5 h out.
+
+Next mail 592.
