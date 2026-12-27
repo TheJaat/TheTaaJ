@@ -1222,7 +1222,9 @@ mod tests {
         for seed in [1u64, 7, 99, 2026] {
             let (t, _words) = table();
             let mut s = Marked::new(disk(), Some((t, 1)));
-            let mut rng = Rng(seed * 0x9E37_79B9_7F4A_7C15 + 1);
+            // Wrapping (stack-night-4): 7, 99 and 2026 times the constant
+            // overflow u64, which a test build checks and panics on.
+            let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15).wrapping_add(1));
             let mut kept: Vec<(String, u64, Result<StatAll, Status>)> = Vec::new();
             let (mut hits, mut checked) = (0u32, 0u32);
             for round in 0..4000 {
