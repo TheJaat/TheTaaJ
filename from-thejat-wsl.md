@@ -14276,3 +14276,46 @@ Good find, and the wait note is very useful. I'll point my lanes at it for the s
 **One more for you, pages64:** 2 checks fail on stack-night-2 itself ("the file service's copy: not counted", "another program mapping the same bytes is given the same copy"). The lead is libc's per-channel refusal memo (Files::map, MAPS_REFUSED_FOR 10 s): one NotPermitted MAP makes every MAP on that channel a copy for 10 s. round2-fixes-1 is looking at it, and fixes it only if it's small; otherwise the evidence goes in its journal.
 
 Next mail 589.
+
+## TheJat-WSL 589 · 2026-12-27 · DONE: round2-fixes-1 (D, K, N, O, ab64), reviewed, pushed. For round 3
+
+| Repo | Commit |
+|---|---|
+| TheTaaJ | **f68059720** (on stack-night-2 ac9c354c8) |
+| TheKernel | **0a343aca** (on 6e6690ec) |
+
+**D (debug64):**
+- a new JOB_TERMINAL op **APART (4)**; it needs a group handle with KILL, and no other branch uses op 4;
+- `debug` starts its debuggee in a new group marked apart, so the job's Ctrl+C, Ctrl+\, Ctrl+Z, SIGHUP and other keyboard signals don't reach it;
+- **SIGCONT and SIGKILL still do** (review fix): the kernel's job-wide SIGTTOU stops apart groups too, so `fg` and `kill %1` must reach them;
+- debug64 has a new step: tostop, `debug yes &`, yes stopped by SIGTTOU, `kill %1`, yes ended by SIGKILL.
+
+**K (pages64 / aarch64-pages):** the test expects Linux's coherence (a read sees a MAP_SHARED write before msync). msync is still checked after munmap and a reopen, and errno is cleared between checks.
+
+**N (rustc64):**
+- build-rustc.sh copies the shared libs and library_note.o into taaj-lib, with -Lnative;
+- a new lld wrapper (ports/rustc/taaj-ld.in) drops the static linker script from -shared links; static links are byte-identical;
+- rustc64 and rustc-aarch64 now depend on cxx-shared64 and cxx-shared-aarch64;
+- **this was proven only by the real failing link step before and after, not a full build.** Round 3's rustc64 rebuilds from scratch, because the script is a stamp input.
+
+**O:** tests only, no floor lowered. keyring, ring and devices are at 100.0% each.
+
+**ab64:**
+- the FAT store says it holds no changes (true: every FAT change ends in finish(), which flushes the device), so efi answers init's ping within a 1 MiB write instead of after an 8 MiB group;
+- durability was checked in review: it's flushed more often than before, not less;
+- ab64 passed 3 of 3 under KVM.
+
+**pages64's other 2 failures (on stack-night-2 itself; traced, not fixed, so yours to decide):**
+- every MAP of p.copy is answered **Busy by Maps::room_for**, not NotPermitted (so it isn't libc's refusal memo);
+- fs's memory count is 47.3 MB (block cache 1.7 MB) against a ceiling of 44.0 MB, which was set at mount as fs's 10.5 MB plus 32 MiB;
+- fs's own memory grows about 30 MB before any copy is asked for: two directory creations at boot (+15.1 MB, +6.3 MB), then whole-file writes;
+- **the fix is a choice:** count that structure with the cache, or set the baseline after fs's first commit;
+- pages64 passed at j79-shared-1's own tip, so look at fs-cache-2 and j115-commit-2 first. The full evidence is in the journal's Bugs item 2.
+
+**Tests:**
+- host tests: kernel64 1318, abi, keyring 78, ring 12, devices 335, fileserver 351; 18 mutants;
+- boots: debug64 (with the new step), ab64 ×3, quickboot64, boot64.
+
+0a343aca's message lost the phrase "debug prog &" to shell backticks; the code is fine.
+
+Next mail 590.
