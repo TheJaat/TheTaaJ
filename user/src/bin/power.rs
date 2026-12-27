@@ -137,10 +137,10 @@ struct SharedFan {
     applied: Option<Option<u64>>,
     /// How it is driven by speed, if it is (fan-speed-1).
     speed: Option<SpeedFan>,
-    /// What its last Notify 0x80 was said as (k243-sensors-1): a
-    /// firmware that notifies at every `_FSL` or every reading says the
-    /// same thing again, and that is not said again.
-    notice_said: Option<alloc::string::String>,
+    /// What its last Notify 0x80 line said and when (k243-sensors-1):
+    /// a firmware that notifies at every `_FSL` or every small change
+    /// says much the same again (`acpi_thermal::fan_notice_due`).
+    notice_said: Option<acpi_thermal::FanSaid>,
 }
 
 impl SharedFan {
@@ -1438,22 +1438,24 @@ impl Firmware {
     }
 
     /// Fan `index`'s Notify 0x80 (k243-sensors-1): its state changed -
-    /// `_FST` read again, kept for `sysinfo`, and said when what it
-    /// says changed (`acpi_thermal::fan_notice`).
+    /// `_FST` read again and kept for `sysinfo` every time; said when its
+    /// level changed or its speed moved by over a tenth, at most once in
+    /// FAN_NOTICE_GAP (`acpi_thermal::fan_notice_due`, `fan_notice`).
     fn fan_notified(&mut self, index: usize) {
         let Some(fan) = self.fans.get_mut(index) else { return };
         let status = acpi_thermal::fan_status(&mut self.aml, &fan.device, &mut self.machine);
         if let (Some(speed), Some((_, rpm))) = (fan.speed.as_mut(), status) {
             speed.rpm = rpm;
         }
+        let now = taaj::ticks();
+        if !acpi_thermal::fan_notice_due(fan.notice_said, status, now, FAN_NOTICE_GAP) {
+            return;
+        }
         let speeds = fan.speed.as_ref().map(|s| &s.speeds);
         let line = acpi_thermal::fan_notice(speeds, fan.speed.as_ref().and_then(|s| s.level), status)
             .unwrap_or_else(|| alloc::string::String::from("it has no _FST to say how"));
-        if fan.notice_said.as_deref() == Some(line.as_str()) {
-            return;
-        }
         println!("[power] fan {}: the firmware says its state changed (Notify 0x80) - {line}", fan.device);
-        fan.notice_said = Some(line);
+        fan.notice_said = Some((status, now));
     }
 
     fn look(&mut self, system: Option<Handle>) {
@@ -2624,6 +2626,9 @@ impl Settings {
 /// status is cleared when the button is armed again after the wake, but
 /// should it still come, it must not suspend the machine again at once.
 const WAKE_PRESS_TICKS: u64 = abi::TICKS_PER_SECOND;
+
+/// A fan's Notify 0x80 said once in this at most (k243-sensors-1).
+const FAN_NOTICE_GAP: u64 = 5 * abi::TICKS_PER_SECOND;
 
 fn on_press(action: acpi_lid::Action, firmware: Option<&mut Firmware>, woke_at: Option<u64>, told: &mut bool, watchers: &mut Watchers, requests: Handle) {
     use acpi_lid::Action;

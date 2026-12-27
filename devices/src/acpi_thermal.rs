@@ -821,7 +821,12 @@ impl FanSpeeds {
         let fallback = self.speed(demand)?;
         let Some(x) = level else { return Some(fallback) };
         match self.states.iter().rposition(|s| s.trip == x as u64) {
-            Some(i) if self.fine_grain => Some(self.states[i].control.min(100)),
+            // Rounded up to _FIF's step, as `speed` rounds its percent:
+            // the firmware takes only multiples of it.
+            Some(i) if self.fine_grain => {
+                let step = self.step.max(1);
+                Some((self.states[i].control.div_ceil(step) * step).min(100))
+            }
             Some(i) => Some(i as u64),
             None => Some(fallback),
         }
@@ -1045,6 +1050,31 @@ pub fn fan_status(aml: &mut Interpreter, device: &str, host: &mut dyn Host) -> O
     let object = aml.evaluate(&alloc::format!("{device}._FST"), &[], host).ok()?;
     let words = integers(&object, 3)?;
     Some((words[1], (words[2] != 0xFFFF_FFFF).then_some(words[2])))
+}
+
+/// What a fan's Notify 0x80 was last said for: `_FST`'s level and RPM
+/// (None: no `_FST`), and when (in ticks).
+pub type FanSaid = (Option<(u64, Option<u64>)>, u64);
+
+/// Whether a fan's Notify 0x80 is worth a line (k243-sensors-1): the
+/// first one, and after that a level other than the one last said, or
+/// a speed more than a tenth away from it - and then not within `gap`
+/// ticks of the last line. A firmware that notifies at every `_FSL`,
+/// or at every small change in a fan's speed, would fill the log with
+/// lines that say nothing new.
+pub fn fan_notice_due(last: Option<FanSaid>, status: Option<(u64, Option<u64>)>, now: u64, gap: u64) -> bool {
+    let Some((said, at)) = last else { return true };
+    let changed = match (said, status) {
+        (Some((level, rpm)), Some((now_level, now_rpm))) => {
+            level != now_level
+                || match (rpm, now_rpm) {
+                    (Some(a), Some(b)) => 10 * a.abs_diff(b) > a.max(1),
+                    (a, b) => a.is_some() != b.is_some(),
+                }
+        }
+        (a, b) => a.is_some() != b.is_some(),
+    };
+    changed && now.saturating_sub(at) >= gap
 }
 
 /// What a fan's Notify 0x80 (its state changed; k243-sensors-1) is said
@@ -1441,6 +1471,9 @@ mod tests {
         // Fine grain: the state's control is a percent, at most 100.
         let fine = FanSpeeds { fine_grain: true, step: 5, states: alloc::vec![state(40, 1, 1000), state(250, 0, 5000)], low_speed_notify: false };
         assert_eq!(fine.speed_at(Some((1, 2)), Some(1)), Some(40));
+        let odd = FanSpeeds { states: alloc::vec![state(42, 1, 1000), state(97, 0, 5000)], ..fine.clone() };
+        assert_eq!(odd.speed_at(Some((1, 2)), Some(1)), Some(45), "42 % up to the step of 5");
+        assert_eq!(odd.speed_at(Some((0, 2)), Some(0)), Some(100), "97 % up to 100, never past it");
         assert_eq!(fine.speed_at(Some((0, 2)), Some(0)), Some(100), "250 % is 100 %");
         assert_eq!(fine.speed_at(Some((1, 2)), Some(7)), Some(50), "not named: 100 x 1/2 to the step");
     }
@@ -1519,6 +1552,26 @@ mod tests {
         let big = FanTold { level: Some(1 << 40), rpm: Some(u64::from(NOT_GIVEN)), ..fan };
         let (_, told) = decode_thermal(&encode_thermal(&[], &[big])).unwrap();
         assert_eq!((told[0].level, told[0].rpm), (None, None));
+    }
+
+    #[test]
+    fn a_fans_notices_are_said_when_they_say_something_new() {
+        let gap = 500;
+        assert!(fan_notice_due(None, Some((1, Some(1150))), 0, gap), "the first");
+        assert!(fan_notice_due(None, None, 0, gap), "the first, even with no _FST");
+        let said = Some((Some((1, Some(1150))), 1000));
+        assert!(!fan_notice_due(said, Some((1, Some(1150))), 9000, gap), "the same again");
+        assert!(!fan_notice_due(said, Some((1, Some(1200))), 9000, gap), "4 % faster: not news");
+        assert!(!fan_notice_due(said, Some((1, Some(1265))), 9000, gap), "exactly a tenth: not news");
+        assert!(fan_notice_due(said, Some((1, Some(1266))), 9000, gap), "over a tenth faster");
+        assert!(fan_notice_due(said, Some((1, Some(1000))), 9000, gap), "over a tenth slower");
+        assert!(fan_notice_due(said, Some((3, Some(1150))), 9000, gap), "another level");
+        assert!(fan_notice_due(said, Some((1, None)), 9000, gap), "the speed no longer said");
+        assert!(fan_notice_due(said, None, 9000, gap), "_FST gone");
+        assert!(!fan_notice_due(said, Some((3, Some(4750))), 1499, gap), "news, but too soon after the last");
+        assert!(fan_notice_due(said, Some((3, Some(4750))), 1500, gap), "news, the gap past");
+        assert!(!fan_notice_due(Some((None, 0)), None, 9000, gap), "no _FST again");
+        assert!(fan_notice_due(Some((Some((0, Some(0))), 0)), Some((0, Some(1))), 9000, gap), "from stopped to turning");
     }
 
     #[test]
