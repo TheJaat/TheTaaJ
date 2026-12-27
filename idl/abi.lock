@@ -1034,3 +1034,16 @@ keyring 15 TpmForgetNext 42 &answer
 keyring 15 KernelSettle 43 slot:u8 kernel:bytes &answer
 keyring 15 WaitUnlocked 24 name:text8 &answer
 keyring 15 Answer reply status:u8 data:bytes
+wlan 5 Version 0 version:u16 &answer
+wlan 5 Scan 1 &answer
+wlan 5 Join 2 ssid:bytes8 passphrase:bytes &answer
+wlan 5 Leave 3 &answer
+wlan 5 Status 4 &answer
+wlan 5 Answer reply status:u8 text:text
+wlan 5 JoinKeep 5 ssid:bytes8 passphrase:bytes &answer
+wlan 5 Forget 6 ssid:bytes8 &answer
+wlan 5 Kept 7 &answer
+wlan 5 JoinOpen 8 ssid:bytes8 keep:u8 &answer
+wlan 5 Simulate 9 action:text &answer
+wlan 5 JoinEnterprise 10 ssid:bytes8 identity:text8 server_name:text8 key:text8 ca_length:u16 certificates:bytes &answer
+wlan 5 JoinPassword 11 ssid:bytes8 identity:text8 server_name:text8 method:u8 ca_length:u16 ca_and_password:bytes &answer

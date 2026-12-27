@@ -125,6 +125,26 @@ pub struct Supplicant {
     /// The IGTK and BIGTK installed, compared as the GTK is.
     igtk: Option<Vec<u8>>,
     bigtk: Option<Vec<u8>>,
+    /// FT's initial mobility domain association (k218-auth-1): what
+    /// message 3 must carry - the beacon's RSN element with PMKR1Name,
+    /// the MDE and the FTE of the association response, byte for byte.
+    ft: Option<FtExpected>,
+}
+
+/// What an FT network's message 3 must carry (12.7.6.4).
+#[derive(Clone)]
+pub struct FtExpected {
+    pub rsn: Rsn,
+    pub mde: Vec<u8>,
+    pub fte: Vec<u8>,
+}
+
+/// The RSN element at the start of `elements` (an RSN element alone, or
+/// followed by an MDE and FTE for FT), read.
+pub fn first_rsn(elements: &[u8]) -> Option<Rsn> {
+    let length = usize::from(*elements.get(1)?);
+    (elements.first() == Some(&crate::element::RSN)).then_some(())?;
+    Rsn::parse(elements.get(2..2 + length)?).ok()
 }
 
 impl Drop for Supplicant {
@@ -161,10 +181,30 @@ impl Supplicant {
             gtk: Vec::new(),
             igtk: None,
             bigtk: None,
-            pmf: ours.get(2..).and_then(|body| Rsn::parse(body).ok()).is_some_and(|rsn| rsn.capabilities & MFP_CAPABLE != 0 && rsn.group_management.is_some()),
-            cipher: ours.get(2..).and_then(|body| Rsn::parse(body).ok()).and_then(|rsn| rsn.group_management).and_then(crate::bip::Cipher::from_suite).unwrap_or(crate::bip::Cipher::Cmac128),
+            pmf: first_rsn(ours).is_some_and(|rsn| rsn.capabilities & MFP_CAPABLE != 0 && rsn.group_management.is_some()),
+            cipher: first_rsn(ours).and_then(|rsn| rsn.group_management).and_then(crate::bip::Cipher::from_suite).unwrap_or(crate::bip::Cipher::Cmac128),
             beacons: false,
+            ft: None,
         }
+    }
+
+    /// FT's initial mobility domain association (k218-auth-1): message 3
+    /// checked for these instead of the beacon's RSN element alone.
+    pub fn with_ft(mut self, expected: FtExpected) -> Supplicant {
+        self.ft = Some(expected);
+        self
+    }
+
+    /// The keys a fast BSS transition installed (k218-auth-1): the
+    /// handshake done, so that the access point's group key handshakes
+    /// are taken under this PTK.
+    pub fn after_fast_transition(mut self, ptk: Ptk, anonce: [u8; 32], group: &GroupKey) -> Supplicant {
+        self.ptk = Some((ptk, anonce));
+        self.state = State::Done;
+        self.gtk = group.key.clone();
+        self.igtk = group.igtk.as_ref().map(|igtk| igtk.key.clone());
+        self.bigtk = group.bigtk.as_ref().map(|bigtk| bigtk.key.clone());
+        self
     }
 
     /// Beacon protection agreed (k218-wifi-3: the station said Beacon
@@ -253,12 +293,24 @@ impl Supplicant {
         }
         let data = unwrap(&ptk.kek, &key.data)?;
         let found = eapol::kdes(&data)?;
-        let rsn = found.iter().find_map(|kde| match kde {
-            Kde::Element(crate::element::RSN, body) => Some(*body),
-            _ => None,
-        });
-        if rsn != self.theirs.get(2..) {
-            return Err(Error::Downgrade);
+        let element = |id: u8| {
+            found.iter().find_map(|kde| match kde {
+                Kde::Element(found, body) if *found == id => Some(*body),
+                _ => None,
+            })
+        };
+        let rsn = element(crate::element::RSN);
+        match self.ft.as_ref() {
+            // FT (k218-auth-1): the beacon's element with PMKR1Name, and the
+            // association response's MDE and FTE (12.7.6.4).
+            Some(ft) => {
+                let same = rsn.and_then(|body| Rsn::parse(body).ok()).as_ref() == Some(&ft.rsn) && element(crate::ft::MDE) == ft.mde.get(2..) && element(crate::ft::FTE) == ft.fte.get(2..);
+                if !same {
+                    return Err(Error::Downgrade);
+                }
+            }
+            None if rsn != self.theirs.get(2..) => return Err(Error::Downgrade),
+            None => {}
         }
         let group = group_key(&found, key, self.pmf.then_some(self.cipher), self.beacons)?;
         self.replay = Some(key.replay);

@@ -17,15 +17,15 @@ use crypto::Ours;
 use std::cell::Cell;
 
 std::thread_local! {
-    static NOW: Cell<u64> = const { Cell::new(0) };
+    pub(crate) static NOW: Cell<u64> = const { Cell::new(0) };
     static DICE: Cell<u8> = const { Cell::new(0) };
 }
 
-fn clock() -> u64 {
+pub(crate) fn clock() -> u64 {
     NOW.with(Cell::get)
 }
 
-fn random() -> [u8; 32] {
+pub(crate) fn random() -> [u8; 32] {
     DICE.with(|dice| {
         dice.set(dice.get().wrapping_add(1));
         [dice.get(); 32]
@@ -33,7 +33,7 @@ fn random() -> [u8; 32] {
 }
 
 /// 2030-01-01, in the test certificates' years.
-const WALL: i64 = 1_893_456_000;
+pub(crate) const WALL: i64 = 1_893_456_000;
 const IDENTITY: &[u8] = b"ann@taaj.test";
 
 fn certs(name: &str) -> Vec<u8> {
@@ -64,7 +64,7 @@ impl Credentials for Ann {
 }
 
 fn enterprise(ca: &[u8], name: &str, certificate: bool) -> Enterprise {
-    Enterprise { identity: IDENTITY.to_vec(), ca: alloc::vec![ca.to_vec()], server_name: String::from(name), credentials: Box::new(Ann { certificate, asked: 0 }), connect: eap::connect::<Ours> }
+    Enterprise { identity: IDENTITY.to_vec(), ca: alloc::vec![ca.to_vec()], server_name: String::from(name), credentials: Box::new(Ann { certificate, asked: 0 }), connect: eap::connect::<Ours>, method: eap::Method::Tls }
 }
 
 fn good() -> Enterprise {
@@ -73,7 +73,7 @@ fn good() -> Enterprise {
 
 /// The peer and the server, frames between them until one ends: what
 /// each ended with.
-fn run(peer: &mut Peer, server: &mut Server) -> (Option<Step>, Option<server::Step>, usize) {
+pub(crate) fn run(peer: &mut Peer, server: &mut Server) -> (Option<Step>, Option<server::Step>, usize) {
     let mut to_peer = match server.start() {
         server::Step::Send(frame) => frame,
         other => return (None, Some(other), 0),
@@ -722,6 +722,15 @@ impl eap::Tls for FakeTls {
 
     fn signer_refused(&self) -> bool {
         FAKE.with(Cell::get) == 1
+    }
+
+    fn write(&mut self, _: &[u8]) -> Result<(), tls::Error> {
+        Ok(())
+    }
+
+    fn export(&self, _: &[u8], _: &[u8], out: &mut [u8]) -> Result<(), tls::Error> {
+        out.fill(9);
+        Ok(())
     }
 }
 

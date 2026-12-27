@@ -143,6 +143,9 @@ pub const AKM_SAE: Suite = [0x00, 0x0f, 0xac, 8];
 /// 802.1X (WPA2-Enterprise) and 802.1X with SHA-256 (k218-eap-1).
 pub const AKM_8021X: Suite = [0x00, 0x0f, 0xac, 1];
 pub const AKM_8021X_SHA256: Suite = [0x00, 0x0f, 0xac, 5];
+/// Fast BSS transition (802.11r, k218-auth-1): over 802.1X, and with a PSK.
+pub const AKM_FT_8021X: Suite = [0x00, 0x0f, 0xac, 3];
+pub const AKM_FT_PSK: Suite = [0x00, 0x0f, 0xac, 4];
 
 /// RSN Capabilities: management frame protection required and capable.
 pub const MFP_REQUIRED: u16 = 0x0040;
@@ -281,7 +284,9 @@ impl Rsn {
         if required && !pmf {
             return None;
         }
-        let akm = [AKM_SAE, AKM_8021X_SHA256, AKM_PSK_SHA256, AKM_8021X, AKM_PSK].into_iter().find(|&akm| ours.contains(&akm) && self.akm.contains(&akm) && (akm != AKM_SAE || pmf))?;
+        // (FT after SAE: WPA3's protection of the password before a faster
+        // roam - k218-auth-1.)
+        let akm = [AKM_SAE, AKM_FT_8021X, AKM_8021X_SHA256, AKM_FT_PSK, AKM_PSK_SHA256, AKM_8021X, AKM_PSK].into_iter().find(|&akm| ours.contains(&akm) && self.akm.contains(&akm) && (akm != AKM_SAE || pmf))?;
         let capabilities = match (pmf, required || akm == AKM_SAE) {
             (false, _) => 0,
             (true, false) => MFP_CAPABLE,

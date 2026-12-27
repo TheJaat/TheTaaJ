@@ -5,7 +5,7 @@
 //! The pairwise transient key (PTK) for CCMP is 48 bytes: the KCK (the
 //! MIC's key), the KEK (wraps the group key) and the TK (CCMP's key).
 
-use crate::element::{Suite, AKM_8021X, AKM_8021X_SHA256, AKM_PSK, AKM_PSK_SHA256, AKM_SAE};
+use crate::element::{Suite, AKM_8021X, AKM_8021X_SHA256, AKM_FT_8021X, AKM_FT_PSK, AKM_PSK, AKM_PSK_SHA256, AKM_SAE};
 use crate::{Error, Mac};
 use crypto::aes::Aes;
 use crypto::hmac::Hmac;
@@ -95,6 +95,11 @@ pub enum Akm {
     /// 802.1X with SHA-256 (00-0F-AC:5): as PSK-SHA256, the PMK as
     /// 802.1X's - WPA3-Enterprise's (with management frame protection).
     Ieee8021xSha256,
+    /// Fast BSS transition (k218-auth-1): FT-PSK (00-0F-AC:4) and
+    /// FT-802.1X (00-0F-AC:3) - KDF-SHA256, AES-CMAC, descriptor 3; their
+    /// PMK is PMK-R1 (`ft`), their PTK FT's.
+    FtPsk,
+    Ft8021x,
 }
 
 impl Akm {
@@ -105,15 +110,22 @@ impl Akm {
             AKM_SAE => Ok(Akm::Sae),
             AKM_8021X => Ok(Akm::Ieee8021x),
             AKM_8021X_SHA256 => Ok(Akm::Ieee8021xSha256),
+            AKM_FT_PSK => Ok(Akm::FtPsk),
+            AKM_FT_8021X => Ok(Akm::Ft8021x),
             _ => Err(Error::Unsupported),
         }
+    }
+
+    /// Whether it is fast BSS transition's (k218-auth-1).
+    pub fn is_ft(self) -> bool {
+        matches!(self, Akm::FtPsk | Akm::Ft8021x)
     }
 
     /// The Key Descriptor Version its EAPOL-Key frames carry.
     pub fn descriptor_version(self) -> u16 {
         match self {
             Akm::Psk | Akm::Ieee8021x => 2,
-            Akm::PskSha256 | Akm::Ieee8021xSha256 => 3,
+            Akm::PskSha256 | Akm::Ieee8021xSha256 | Akm::FtPsk | Akm::Ft8021x => 3,
             Akm::Sae => 0,
         }
     }
@@ -132,6 +144,11 @@ impl Akm {
         match self {
             Akm::Psk | Akm::Ieee8021x => prf_sha1(pmk, b"Pairwise key expansion", &context, &mut out),
             Akm::PskSha256 | Akm::Sae | Akm::Ieee8021xSha256 => kdf_sha256(pmk, b"Pairwise key expansion", &context, &mut out),
+            // FT's PTK (12.7.1.7.5): from PMK-R1, SNonce first, unsorted.
+            Akm::FtPsk | Akm::Ft8021x => {
+                crypto::ct::wipe(&mut context);
+                return crate::ft::ptk(pmk, snonce, anonce, aa, spa);
+            }
         }
         let mut ptk = Ptk { kck: [0; 16], kek: [0; 16], tk: [0; 16] };
         ptk.kck.copy_from_slice(&out[..16]);
@@ -151,7 +168,7 @@ impl Akm {
                 mac.finish_into(&mut out);
                 out
             }
-            Akm::PskSha256 | Akm::Sae | Akm::Ieee8021xSha256 => {
+            Akm::PskSha256 | Akm::Sae | Akm::Ieee8021xSha256 | Akm::FtPsk | Akm::Ft8021x => {
                 let aes = Aes::new(kck).expect("a 16-byte key");
                 crypto::cmac::cmac(&aes, frame)
             }
@@ -219,7 +236,9 @@ mod tests {
         // 802.1X's (k218-eap-1): PSK's and PSK-SHA256's derivations.
         assert_eq!(Akm::from_suite([0, 0x0f, 0xac, 1]), Ok(Akm::Ieee8021x));
         assert_eq!(Akm::from_suite([0, 0x0f, 0xac, 5]), Ok(Akm::Ieee8021xSha256));
-        assert_eq!(Akm::from_suite([0, 0x0f, 0xac, 3]), Err(Error::Unsupported), "FT over 802.1X");
+        assert_eq!(Akm::from_suite([0, 0x0f, 0xac, 3]), Ok(Akm::Ft8021x));
+        assert_eq!(Akm::from_suite([0, 0x0f, 0xac, 4]), Ok(Akm::FtPsk));
+        assert_eq!(Akm::from_suite([0, 0x0f, 0xac, 7]), Err(Error::Unsupported), "TDLS");
         let (pmk, aa, spa) = ([3u8; 32], [1u8; 6], [2u8; 6]);
         assert_eq!(Akm::Ieee8021x.ptk(&pmk, &aa, &spa, &[4; 32], &[5; 32]).tk, Akm::Psk.ptk(&pmk, &aa, &spa, &[4; 32], &[5; 32]).tk);
         assert_eq!(Akm::Ieee8021xSha256.ptk(&pmk, &aa, &spa, &[4; 32], &[5; 32]).tk, Akm::PskSha256.ptk(&pmk, &aa, &spa, &[4; 32], &[5; 32]).tk);

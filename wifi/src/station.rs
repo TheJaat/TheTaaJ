@@ -33,15 +33,28 @@
 //! network's pinned CA and name (no join without both), the station's own
 //! certificate signed for through the keyring. The MSK's first 32 bytes
 //! are the PMK; the 4-way handshake follows as for a PSK. Not roamed
-//! (that would be EAP again, or PMKSA caching: not done here).
+//! (that would be EAP again, or PMKSA caching: not done here). PEAP and
+//! EAP-TTLS (k218-auth-1) the same way, the password asked for only once
+//! the server's certificate has been checked.
+//!
+//! Fast BSS transition (802.11r, k218-auth-1): a network whose beacons
+//! carry a Mobility Domain element and offer FT-PSK or FT-802.1X is
+//! joined with FT - its first association names the mobility domain,
+//! the PMK is PMK-R1 (`ft`), message 3 must carry the MDE and FTE of the
+//! association's response. A roam to another access point of the same
+//! mobility domain is then an FT authentication and reassociation, keys
+//! in them, no 4-way handshake. Never a plain roam instead: an FT
+//! connection that cannot roam with FT does not roam.
 
 use crate::bip;
 use crate::ccmp::{self, Receiver, Sender};
 use crate::eap;
-use crate::element::{Rsn, AKM_8021X, AKM_8021X_SHA256, AKM_PSK, AKM_PSK_SHA256, AKM_SAE};
+use crate::element::{Rsn, AKM_8021X, AKM_8021X_SHA256, AKM_FT_8021X, AKM_FT_PSK, AKM_PSK, AKM_PSK_SHA256, AKM_SAE};
+use crate::ft::{self, Fte, Mde};
 use crate::frame::{self, flag, subtype, Auth, AssocResponse, Beacon, Header, Kind};
-use crate::handshake::{Step, Supplicant};
-use crate::keys::{self, Akm};
+use crate::bip::Igtk;
+use crate::handshake::{FtExpected, GroupKey, Step, Supplicant};
+use crate::keys::{self, Akm, Ptk};
 use crate::sae::{self, Pt, Sae};
 use crate::{eapol, llc, Error, Mac};
 use alloc::collections::VecDeque;
@@ -141,6 +154,10 @@ pub struct Network {
     /// Whether its Extended Capabilities say Beacon Protection Enabled
     /// (k218-wifi-3): its beacons come under a BIGTK.
     pub beacon_protection: bool,
+    /// Its Mobility Domain element's body (k218-auth-1): MDID and FT
+    /// capability - fast BSS transition among the access points with the
+    /// same.
+    pub mde: Option<[u8; 3]>,
 }
 
 impl Network {
@@ -148,9 +165,9 @@ impl Network {
     pub fn security(&self) -> &'static str {
         let akm = self.rsn.as_ref().and_then(|rsn| Rsn::parse(rsn.get(2..)?).ok()).map(|rsn| rsn.akm);
         match akm {
-            Some(akm) if akm.contains(&AKM_SAE) && (akm.contains(&AKM_PSK) || akm.contains(&AKM_PSK_SHA256)) => "WPA2/WPA3-Personal",
+            Some(akm) if akm.contains(&AKM_SAE) && (akm.contains(&AKM_PSK) || akm.contains(&AKM_PSK_SHA256) || akm.contains(&AKM_FT_PSK)) => "WPA2/WPA3-Personal",
             Some(akm) if akm.contains(&AKM_SAE) => "WPA3-Personal",
-            Some(akm) if akm.contains(&AKM_PSK) || akm.contains(&AKM_PSK_SHA256) => "WPA2-Personal",
+            Some(akm) if akm.contains(&AKM_PSK) || akm.contains(&AKM_PSK_SHA256) || akm.contains(&AKM_FT_PSK) => "WPA2-Personal",
             Some(_) => "WPA2-Enterprise",
             None if self.privacy => "WEP or WPA",
             None => "open",
@@ -216,13 +233,19 @@ pub enum Failure {
     /// with a passphrase, and it is Enterprise.
     NotEnterprise,
     Enterprise,
+    /// Fast BSS transition (k218-auth-1) did not check: an access point
+    /// of an FT network whose association response lacked the mobility
+    /// domain or the key holders' IDs, or a roam's answer with another
+    /// mobility domain, nonce, key holder or a MIC that does not check.
+    /// Left - never joined or roamed without FT instead.
+    FastTransition,
 }
 
 impl Failure {
     pub fn describe(self) -> String {
         match self {
             Failure::NotFound => String::from("no network of that name answered"),
-            Failure::NotSupported => String::from("the network asks for security this station does not do (WPA2- and WPA3-Personal, and Enterprise with EAP-TLS, are done)"),
+            Failure::NotSupported => String::from("the network asks for security this station does not do (WPA2- and WPA3-Personal, and Enterprise with EAP-TLS, PEAP and EAP-TTLS, are done)"),
             Failure::Passphrase => String::from("a WPA2 passphrase is 8 to 63 printable characters"),
             Failure::AuthRefused(status) => alloc::format!("the access point refused authentication (status {status})"),
             Failure::AssocRefused(status) => alloc::format!("the access point refused association (status {status})"),
@@ -238,6 +261,7 @@ impl Failure {
             Failure::Eap(why) => why.describe(),
             Failure::NotEnterprise => String::from("the network is not an Enterprise (802.1X) network"),
             Failure::Enterprise => String::from("the network is an Enterprise (802.1X) network: it needs an identity and certificates, not a passphrase"),
+            Failure::FastTransition => String::from("the access point's fast transition (802.11r) did not check: left"),
         }
     }
 }
@@ -290,6 +314,11 @@ pub struct Counters {
     /// had before a lost link, while it joins again. Not forged: not
     /// readable.
     pub unreadable: u64,
+    /// 4-way handshakes that ended with keys installed (a rekey's message
+    /// 3 again not counted), and roams by fast BSS transition - keys from
+    /// the reassociation, no handshake (k218-auth-1).
+    pub handshakes: u64,
+    pub fast_roams: u64,
 }
 
 impl Counters {
@@ -304,6 +333,8 @@ impl Counters {
             roams: self.roams.saturating_sub(base.roams),
             beacons_forged: self.beacons_forged.saturating_sub(base.beacons_forged),
             unreadable: self.unreadable.saturating_sub(base.unreadable),
+            handshakes: self.handshakes.saturating_sub(base.handshakes),
+            fast_roams: self.fast_roams.saturating_sub(base.fast_roams),
         }
     }
 }
@@ -380,6 +411,41 @@ struct Joined {
     eap: Option<eap::Peer>,
     starts: u8,
     start_next: u64,
+    /// Fast BSS transition (k218-auth-1), when the AKM is FT's.
+    ft: Option<FtState>,
+}
+
+/// An FT connection's state (k218-auth-1).
+struct FtState {
+    mde: Mde,
+    /// From the first association's response: the R0KH's ID and the
+    /// FTE whole (message 2 sends it, message 3 must carry it).
+    r0kh_id: Vec<u8>,
+    fte: Vec<u8>,
+    /// PMK-R0 once made: at association with a PSK, after EAP for
+    /// 802.1X. Kept for the mobility domain's other access points.
+    r0: Option<ft::PmkR0>,
+    /// A roam under way: our SNonce and the FT authentication sent; then
+    /// the access point's ANonce and R1KH-ID, PMK-R1, the PTK and the
+    /// reassociation request's elements.
+    snonce: [u8; 32],
+    auth: Vec<u8>,
+    anonce: [u8; 32],
+    r1kh_id: Mac,
+    r1: Option<ft::PmkR1>,
+    ptk: Option<Ptk>,
+    request: Vec<u8>,
+}
+
+impl FtState {
+    fn new(mde: Mde) -> FtState {
+        FtState { mde, r0kh_id: Vec::new(), fte: Vec::new(), r0: None, snonce: [0; 32], auth: Vec::new(), anonce: [0; 32], r1kh_id: [0; 6], r1: None, ptk: None, request: Vec::new() }
+    }
+
+    /// A roam by FT under way (its authentication sent, or answered).
+    fn roaming(&self) -> bool {
+        !self.auth.is_empty()
+    }
 }
 
 impl Joined {
@@ -414,6 +480,7 @@ impl Joined {
             eap: None,
             starts: 0,
             start_next: 0,
+            ft: None,
         }
     }
 
@@ -701,21 +768,31 @@ impl Station {
     /// PMK it keeps; for SAE a new exchange with the password kept, or
     /// none if the PMKSA cache has a PMK for it (its PMKID in the
     /// Reassociation Request) - reassociates and makes new keys with the
-    /// 4-way handshake. No fast transition (802.11r). If it fails, the
-    /// connection has ended, as any other (`failure`).
+    /// 4-way handshake. An FT connection (k218-auth-1) roams by fast
+    /// transition only, and only within its mobility domain: an FT
+    /// authentication and reassociation, no handshake (`Unsupported` for
+    /// an access point of another domain). If it fails, the connection
+    /// has ended, as any other (`failure`).
     pub fn roam(&mut self, target: &Network, now: u64) -> Result<(), Error> {
         if self.phase != Phase::Connected || self.background.is_some() {
             return Err(Error::Unexpected);
         }
         let joined = self.joined.as_ref().ok_or(Error::Unexpected)?;
-        // (Enterprise: EAP again with the other access point, or PMKSA
-        // caching - not done.)
+        // (Enterprise without FT: EAP again with the other access point,
+        // or PMKSA caching - not done.)
         if matches!(joined.akm, Akm::Ieee8021x | Akm::Ieee8021xSha256) {
             return Err(Error::Unsupported);
         }
         let current = &joined.network;
         if target.bssid == current.bssid || target.ssid != current.ssid || target.rsn != current.rsn || target.privacy != current.privacy {
             return Err(Error::Unexpected);
+        }
+        // FT: within the mobility domain, with PMK-R0 made - never a plain
+        // roam instead.
+        if let Some(state) = joined.ft.as_ref() {
+            if target.mde.map(|mde| mde[..2] == state.mde.mdid) != Some(true) || state.r0.is_none() {
+                return Err(Error::Unsupported);
+            }
         }
         let Some(mut old) = self.joined.take() else { return Err(Error::Unexpected) };
         let from = old.network.bssid;
@@ -732,6 +809,24 @@ impl Station {
         let mut next = Joined::new(target.clone(), old.akm, old.ours.clone(), old.open, old.pmk, None, old.pmf, now);
         next.password = core::mem::take(&mut old.password);
         next.roamed_from = Some(from);
+        if let Some(mut state) = old.ft.take() {
+            let r0 = state.r0.take();
+            let mut fresh = FtState::new(state.mde);
+            fresh.r0kh_id = core::mem::take(&mut state.r0kh_id);
+            fresh.snonce = (self.nonces)();
+            let auth = r0.as_ref().map(|r0| self.ft_auth(&old.ours, &fresh, r0));
+            fresh.r0 = r0;
+            match auth {
+                Some(Ok(auth)) => fresh.auth = auth,
+                // (The old connection is already left: ended, said so -
+                // the review's finding.)
+                _ => {
+                    self.fail(Failure::FastTransition);
+                    return Err(Error::Failed);
+                }
+            }
+            next.ft = Some(fresh);
+        }
         if old.akm == Akm::Sae {
             match self.pmksa.iter().find(|cached| cached.bssid == target.bssid) {
                 Some(cached) => {
@@ -746,6 +841,151 @@ impl Station {
         self.out.push_back(Out::Tune(target.channel));
         self.joined = Some(next);
         self.authenticate(1, now);
+        Ok(())
+    }
+
+    /// The body of FT's authentication request (13.8.2): the RSN element
+    /// naming PMKR0Name, the MDE, an FTE with our SNonce and the R0KH-ID.
+    fn ft_auth(&self, ours: &[u8], state: &FtState, r0: &ft::PmkR0) -> Result<Vec<u8>, Error> {
+        let mut body = Vec::with_capacity(200);
+        body.extend_from_slice(&ft::AUTH_FT.to_le_bytes());
+        body.extend_from_slice(&1u16.to_le_bytes());
+        body.extend_from_slice(&0u16.to_le_bytes());
+        body.extend_from_slice(&with_pmkid(ours, Some(r0.name)));
+        body.extend_from_slice(&state.mde.to_element());
+        body.extend_from_slice(&Fte { snonce: state.snonce, r0kh_id: Some(state.r0kh_id.clone()), ..Fte::default() }.to_element()?);
+        Ok(body)
+    }
+
+    /// The access point's FT authentication answer (13.8.3): the same
+    /// mobility domain, our SNonce and R0KH-ID back, PMKR0Name named;
+    /// PMK-R1 for its R1KH-ID and the PTK made, and the reassociation's
+    /// elements under the MIC. Anything else is `FastTransition`.
+    fn ft_answer(&mut self, rest: &[u8]) -> Result<(), Failure> {
+        let mac = self.mac;
+        let joined = self.joined.as_mut().ok_or(Failure::FastTransition)?;
+        let bssid = joined.network.bssid;
+        let state = joined.ft.as_mut().ok_or(Failure::FastTransition)?;
+        let elements = crate::element::Elements::new(rest).map_err(|_| Failure::FastTransition)?;
+        let r0 = state.r0.as_ref().ok_or(Failure::FastTransition)?;
+        let rsn = elements.get(crate::element::RSN).and_then(|body| Rsn::parse(body).ok()).ok_or(Failure::FastTransition)?;
+        let fte = elements.get(ft::FTE).and_then(|body| Fte::parse(body).ok()).ok_or(Failure::FastTransition)?;
+        let same_domain = elements.get(ft::MDE) == Some(&state.mde.body()[..]);
+        let r1kh_id = fte.r1kh_id.ok_or(Failure::FastTransition)?;
+        if !same_domain || rsn.pmkids != [r0.name] || fte.snonce != state.snonce || fte.r0kh_id.as_deref() != Some(&state.r0kh_id[..]) {
+            return Err(Failure::FastTransition);
+        }
+        let r1 = ft::pmk_r1(r0, r1kh_id, mac);
+        let ptk = ft::ptk(&r1.key, &state.snonce, &fte.anonce, &bssid, &mac);
+        let rsne = with_pmkid(&joined.ours, Some(r1.name));
+        let mde = state.mde.to_element();
+        let mut request = Fte { element_count: 3, anonce: fte.anonce, snonce: state.snonce, r1kh_id: Some(r1kh_id), r0kh_id: Some(state.r0kh_id.clone()), ..Fte::default() }.to_element().map_err(|_| Failure::FastTransition)?;
+        let mic = ft::mic(&ptk.kck, &mac, &bssid, ft::SEQUENCE_REQUEST, &rsne, &mde, &request);
+        request[4..20].copy_from_slice(&mic);
+        state.request = [rsne, mde, request].concat();
+        state.anonce = fte.anonce;
+        state.r1kh_id = r1kh_id;
+        state.r1 = Some(r1);
+        state.ptk = Some(ptk);
+        Ok(())
+    }
+
+    /// The reassociation response of an FT roam (13.8.5): the access
+    /// point's RSN element (its beacon's, naming PMKR1Name), the MDE, and
+    /// an FTE with the nonces and key holders sent, under the MIC with
+    /// the KCK, carrying the group keys under the KEK. The keys installed:
+    /// connected, no 4-way handshake.
+    fn ft_reassociated(&mut self, elements: &crate::element::Elements<'_>, rsne: &[u8], now: u64) -> Result<(), Failure> {
+        let (mac, nonces) = (self.mac, self.nonces);
+        let joined = self.joined.as_mut().ok_or(Failure::FastTransition)?;
+        let bssid = joined.network.bssid;
+        let (akm, pmf, beacons) = (joined.akm, joined.pmf, joined.beacons);
+        let theirs = joined.network.rsn.clone().unwrap_or_default();
+        let state = joined.ft.as_mut().ok_or(Failure::FastTransition)?;
+        let (Some(ptk), Some(r1)) = (state.ptk.as_ref(), state.r1.as_ref()) else { return Err(Failure::FastTransition) };
+        let fte_body = elements.get(ft::FTE).ok_or(Failure::FastTransition)?;
+        let fte = Fte::parse(fte_body).map_err(|_| Failure::FastTransition)?;
+        let rsn = Rsn::parse(rsne.get(2..).unwrap_or_default()).map_err(|_| Failure::FastTransition)?;
+        let beacon = crate::handshake::first_rsn(&theirs).ok_or(Failure::FastTransition)?;
+        // The beacon's element with PMKR1Name: nothing else offered now.
+        if rsn != (Rsn { pmkids: alloc::vec![r1.name], ..beacon }) {
+            return Err(Failure::FastTransition);
+        }
+        let mde = state.mde.to_element();
+        let same = elements.get(ft::MDE) == Some(&mde[2..]) && fte.element_count == 3 && fte.anonce == state.anonce && fte.snonce == state.snonce && fte.r1kh_id == Some(state.r1kh_id) && fte.r0kh_id.as_deref() == Some(&state.r0kh_id[..]);
+        if !same {
+            return Err(Failure::FastTransition);
+        }
+        // The MIC over the FTE as it came, its MIC zero.
+        let mut zeroed = [&[ft::FTE, fte_body.len() as u8][..], fte_body].concat();
+        zeroed[4..20].fill(0);
+        let mic = ft::mic(&ptk.kck, &mac, &bssid, ft::SEQUENCE_RESPONSE, rsne, &mde, &zeroed);
+        if !crypto::ct::equal(&mic, &fte.mic) {
+            return Err(Failure::FastTransition);
+        }
+        let group = ft_group(&ptk.kek, &fte, pmf.then(|| crate::handshake::first_rsn(&theirs).and_then(|rsn| rsn.group_management).and_then(bip::Cipher::from_suite).unwrap_or(bip::Cipher::Cmac128)), beacons)?;
+        let ours = [with_pmkid(&joined.ours, Some(r1.name)), mde].concat();
+        let supplicant = Supplicant::new(akm, r1.key, mac, bssid, &ours, &theirs, nonces).after_fast_transition(ptk.clone(), state.anonce, &group);
+        joined.supplicant = Some(if beacons { supplicant.with_beacon_protection() } else { supplicant });
+        joined.tx = Some(Sender::new(&ptk.tk, 0));
+        joined.rx = Some(Receiver::new(&ptk.tk));
+        // What is left of the roam: PMK-R0 stays, the rest goes.
+        state.auth.clear();
+        state.request.clear();
+        state.ptk = None;
+        state.r1 = None;
+        install_group(joined, &group);
+        joined.heard = now;
+        self.counters.roams += 1;
+        self.counters.fast_roams += 1;
+        self.phase = Phase::Connected;
+        self.failure = None;
+        Ok(())
+    }
+
+    /// FT's first association (12.4.2): the response's MDE ours and an
+    /// FTE naming the R0KH and R1KH; for FT-PSK, PMK-R0 and PMK-R1 made
+    /// now and the 4-way handshake made ready (802.1X: after EAP).
+    fn ft_associated(&mut self, elements: &crate::element::Elements<'_>) -> Result<(), Failure> {
+        let joined = self.joined.as_mut().ok_or(Failure::FastTransition)?;
+        let state = joined.ft.as_mut().ok_or(Failure::FastTransition)?;
+        let fte_body = elements.get(ft::FTE).ok_or(Failure::FastTransition)?;
+        let fte = Fte::parse(fte_body).map_err(|_| Failure::FastTransition)?;
+        if elements.get(ft::MDE) != Some(&state.mde.body()[..]) {
+            return Err(Failure::FastTransition);
+        }
+        let (Some(r0kh_id), Some(r1kh_id)) = (fte.r0kh_id, fte.r1kh_id) else { return Err(Failure::FastTransition) };
+        state.r0kh_id = r0kh_id;
+        state.r1kh_id = r1kh_id;
+        state.fte = [&[ft::FTE, fte_body.len() as u8][..], fte_body].concat();
+        if joined.akm == Akm::FtPsk {
+            let mut xxkey = joined.pmk;
+            crypto::ct::wipe(&mut joined.pmk);
+            let made = self.ft_handshake(&xxkey);
+            crypto::ct::wipe(&mut xxkey);
+            return made;
+        }
+        Ok(())
+    }
+
+    /// FT's key hierarchy from XXKey (the PSK, or the MSK's second half),
+    /// and the 4-way handshake that ends the first association: PMK-R1 its
+    /// PMK, message 2 carrying the RSN element with PMKR1Name, the MDE and
+    /// the association response's FTE, message 3 checked for the same.
+    fn ft_handshake(&mut self, xxkey: &[u8; 32]) -> Result<(), Failure> {
+        let (mac, nonces) = (self.mac, self.nonces);
+        let joined = self.joined.as_mut().ok_or(Failure::FastTransition)?;
+        let state = joined.ft.as_mut().ok_or(Failure::FastTransition)?;
+        let r0 = ft::pmk_r0(xxkey, &joined.network.ssid, state.mde.mdid, &state.r0kh_id, mac).map_err(|_| Failure::FastTransition)?;
+        let r1 = ft::pmk_r1(&r0, state.r1kh_id, mac);
+        let theirs = joined.network.rsn.clone().unwrap_or_default();
+        let beacon = crate::handshake::first_rsn(&theirs).ok_or(Failure::FastTransition)?;
+        let mde = state.mde.to_element();
+        let ours = [with_pmkid(&joined.ours, Some(r1.name)), mde.clone(), state.fte.clone()].concat();
+        let expected = FtExpected { rsn: Rsn { pmkids: alloc::vec![r1.name], ..beacon }, mde, fte: state.fte.clone() };
+        let supplicant = Supplicant::new(joined.akm, r1.key, mac, joined.network.bssid, &ours, &theirs, nonces).with_ft(expected);
+        joined.supplicant = Some(if joined.beacons { supplicant.with_beacon_protection() } else { supplicant });
+        state.r0 = Some(r0);
         Ok(())
     }
 
@@ -825,7 +1065,13 @@ impl Station {
 
     /// Whether the network joined, or being joined, is an Enterprise one.
     pub fn is_enterprise(&self) -> bool {
-        self.joined.as_ref().is_some_and(|joined| matches!(joined.akm, Akm::Ieee8021x | Akm::Ieee8021xSha256))
+        self.joined.as_ref().is_some_and(|joined| matches!(joined.akm, Akm::Ieee8021x | Akm::Ieee8021xSha256 | Akm::Ft8021x))
+    }
+
+    /// The AKM of the network joined, or being joined (k218-auth-1: FT's
+    /// shown).
+    pub fn akm(&self) -> Option<Akm> {
+        self.joined.as_ref().filter(|joined| !joined.open).map(|joined| joined.akm)
     }
 
     /// Whether the network joined is open: nothing encrypted.
@@ -1031,11 +1277,17 @@ impl Station {
         let rsn = network.rsn.as_ref().and_then(|rsn| Rsn::parse(rsn.get(2..)?).ok());
         let mut wanted = wanted;
         let enterprise = wanted.enterprise.take();
-        let ours: &[_] = if enterprise.is_some() { &[AKM_8021X_SHA256, AKM_8021X] } else { &[AKM_SAE, AKM_PSK_SHA256, AKM_PSK] };
+        // FT (k218-auth-1) only where the beacon names a mobility domain.
+        let ours: &[_] = match (enterprise.is_some(), network.mde.is_some()) {
+            (true, true) => &[AKM_FT_8021X, AKM_8021X_SHA256, AKM_8021X],
+            (true, false) => &[AKM_8021X_SHA256, AKM_8021X],
+            (false, true) => &[AKM_SAE, AKM_FT_PSK, AKM_PSK_SHA256, AKM_PSK],
+            (false, false) => &[AKM_SAE, AKM_PSK_SHA256, AKM_PSK],
+        };
         let chosen = rsn.as_ref().and_then(|rsn| rsn.choose(ours));
         let Some(chosen) = chosen else {
             // Asked for one kind, and the network is the other.
-            let enterprise_network = rsn.as_ref().is_some_and(|rsn| rsn.akm.iter().any(|akm| [AKM_8021X, AKM_8021X_SHA256].contains(akm)));
+            let enterprise_network = rsn.as_ref().is_some_and(|rsn| rsn.akm.iter().any(|akm| [AKM_8021X, AKM_8021X_SHA256, AKM_FT_8021X].contains(akm)));
             return self.fail(match (enterprise.is_some(), enterprise_network) {
                 (true, false) => Failure::NotEnterprise,
                 (false, true) => Failure::Enterprise,
@@ -1055,7 +1307,11 @@ impl Station {
         };
         self.out.push_back(Out::Tune(network.channel));
         let pmf = chosen.pmf();
+        let mde = network.mde;
         let mut joined = Joined::new(network, akm, chosen.to_element(), false, wanted.pmk, sae, pmf, now);
+        if akm.is_ft() {
+            joined.ft = mde.map(|mde| FtState::new(Mde { mdid: [mde[0], mde[1]], capability: mde[2] }));
+        }
         // SAE's password, for another exchange when roaming (k218-wifi-3).
         if akm == Akm::Sae {
             joined.password = wanted.password.clone();
@@ -1071,7 +1327,10 @@ impl Station {
     fn authenticate(&mut self, tries: u8, now: u64) {
         let Some(joined) = self.joined.as_mut() else { return };
         let bssid = joined.network.bssid;
+        let ft_auth = joined.ft.as_ref().filter(|state| state.roaming()).map(|state| state.auth.clone());
         let body = match joined.sae.as_mut() {
+            // FT's authentication (k218-auth-1), sent again as it was.
+            None if ft_auth.is_some() => ft_auth.map(Ok),
             None => None,
             Some(sae) if sae.state() == sae::State::Nothing => Some(sae.commit()),
             Some(sae) => Some(sae.timeout()),
@@ -1132,7 +1391,17 @@ impl Station {
     }
 
     fn associate(&mut self, tries: u8, now: u64) {
-        let Some((bssid, ssid, ours, from, beacons)) = self.joined.as_ref().map(|joined| (joined.network.bssid, joined.network.ssid.clone(), joined.ours.clone(), joined.roamed_from, joined.beacons)) else { return };
+        let Some((bssid, ssid, mut ours, from, beacons)) = self.joined.as_ref().map(|joined| (joined.network.bssid, joined.network.ssid.clone(), joined.ours.clone(), joined.roamed_from, joined.beacons)) else { return };
+        // FT (k218-auth-1): the first association names the mobility
+        // domain; a roam's reassociation carries its elements under the
+        // MIC instead.
+        if let Some(state) = self.joined.as_ref().and_then(|joined| joined.ft.as_ref()) {
+            if state.roaming() {
+                ours = state.request.clone();
+            } else {
+                ours.extend_from_slice(&state.mde.to_element());
+            }
+        }
         let sequence = self.next_sequence();
         // Roaming, a Reassociation Request naming the access point left.
         let request = match from {
@@ -1254,6 +1523,22 @@ impl Station {
         match (subtype, self.phase) {
             (subtype::AUTH, Phase::Authenticating { .. }) => {
                 let Ok(auth) = Auth::parse(body) else { return };
+                // FT's answer (k218-auth-1): only that, for an FT roam.
+                if self.joined.as_ref().and_then(|joined| joined.ft.as_ref()).is_some_and(|state| state.roaming()) {
+                    if auth.algorithm != ft::AUTH_FT || auth.sequence != 2 {
+                        return;
+                    }
+                    if auth.status != 0 {
+                        return self.fail(Failure::AuthRefused(auth.status));
+                    }
+                    return match self.ft_answer(auth.rest) {
+                        Ok(()) => self.associate(1, now),
+                        Err(why) => {
+                            self.leave();
+                            self.fail(why);
+                        }
+                    };
+                }
                 let with_sae = self.joined.as_ref().is_some_and(|joined| joined.sae.is_some());
                 if with_sae {
                     if auth.algorithm == frame::AUTH_SAE {
@@ -1298,6 +1583,20 @@ impl Station {
                 if response.status != 0 {
                     return self.fail(Failure::AssocRefused(response.status));
                 }
+                // FT (k218-auth-1): a roam ends here, keys in the answer; a
+                // first association takes the key holders' IDs.
+                if self.joined.as_ref().is_some_and(|joined| joined.ft.is_some()) {
+                    let roaming = self.joined.as_ref().and_then(|joined| joined.ft.as_ref()).is_some_and(FtState::roaming);
+                    let rsne = response.elements.rsn_bytes().unwrap_or_default().to_vec();
+                    let done = if roaming { self.ft_reassociated(&response.elements, &rsne, now) } else { self.ft_associated(&response.elements) };
+                    if let Err(why) = done {
+                        self.leave();
+                        return self.fail(why);
+                    }
+                    if roaming {
+                        return;
+                    }
+                }
                 let (mac, nonces) = (self.mac, self.nonces);
                 let Some(joined) = self.joined.as_mut() else { return };
                 // Open: connected now, with no keys (k218-wifi-2).
@@ -1323,9 +1622,12 @@ impl Station {
                     self.send_eapol(&start);
                     return;
                 }
-                let theirs = joined.network.rsn.clone().unwrap_or_default();
-                let supplicant = Supplicant::new(joined.akm, joined.pmk, mac, joined.network.bssid, &joined.ours, &theirs, nonces);
-                joined.supplicant = Some(if joined.beacons { supplicant.with_beacon_protection() } else { supplicant });
+                // (FT-PSK: made ready by `ft_associated`.)
+                if joined.ft.is_none() {
+                    let theirs = joined.network.rsn.clone().unwrap_or_default();
+                    let supplicant = Supplicant::new(joined.akm, joined.pmk, mac, joined.network.bssid, &joined.ours, &theirs, nonces);
+                    joined.supplicant = Some(if joined.beacons { supplicant.with_beacon_protection() } else { supplicant });
+                }
                 // (The supplicant has its copy; this one stays for PSK's
                 // roaming - the same PMK at every access point - and is
                 // wiped with the connection. SAE's goes: the PMKSA cache
@@ -1376,6 +1678,7 @@ impl Station {
             privacy: beacon.capability & frame::CAPABILITY_PRIVACY != 0,
             h2e: beacon.elements.sae_h2e(),
             beacon_protection: beacon.elements.beacon_protection(),
+            mde: beacon.elements.get(ft::MDE).and_then(|body| body.try_into().ok()),
         };
         // (Heard on a neighbouring channel: listed with its own.)
         match self.networks.iter().position(|known| known.bssid == network.bssid) {
@@ -1461,16 +1764,11 @@ impl Station {
                 let Some(joined) = self.joined.as_mut() else { return };
                 joined.tx = Some(Sender::new(&keys.tk, 0));
                 joined.rx = Some(Receiver::new(&keys.tk));
-                if let Ok(gtk) = <[u8; 16]>::try_from(&keys.group.key[..]) {
-                    joined.group[usize::from(keys.group.id & 3)] = Some(Receiver::with_start(&gtk, keys.group.rsc));
-                }
-                if let Some(igtk) = keys.group.igtk.as_ref() {
-                    joined.igtk[usize::from(igtk.id & 1)] = bip::Receiver::new(igtk).ok();
-                }
-                if let Some(bigtk) = keys.group.bigtk.as_ref() {
-                    joined.bigtk[usize::from(bigtk.id & 1)] = bip::Receiver::new(bigtk).ok();
-                }
+                install_group(joined, &keys.group);
                 joined.heard = self.clock_hint;
+                if self.phase != Phase::Connected {
+                    self.counters.handshakes += 1;
+                }
                 // (Message 3 again on a rekey installs again: a roam is
                 // counted once, when its handshake first ends.)
                 if joined.roamed_from.is_some() && self.phase != Phase::Connected {
@@ -1482,15 +1780,7 @@ impl Station {
             Ok(Step::Group(reply, group)) => {
                 self.send_eapol(&reply);
                 let Some(joined) = self.joined.as_mut() else { return };
-                if let Ok(gtk) = <[u8; 16]>::try_from(&group.key[..]) {
-                    joined.group[usize::from(group.id & 3)] = Some(Receiver::with_start(&gtk, group.rsc));
-                }
-                if let Some(igtk) = group.igtk.as_ref() {
-                    joined.igtk[usize::from(igtk.id & 1)] = bip::Receiver::new(igtk).ok();
-                }
-                if let Some(bigtk) = group.bigtk.as_ref() {
-                    joined.bigtk[usize::from(bigtk.id & 1)] = bip::Receiver::new(bigtk).ok();
-                }
+                install_group(joined, &group);
             }
             Err(Error::Downgrade) => {
                 self.leave();
@@ -1517,6 +1807,19 @@ impl Station {
                 let (mac, nonces) = (self.mac, self.nonces);
                 let Some(joined) = self.joined.as_mut() else { return };
                 joined.eap = None;
+                // FT-802.1X (k218-auth-1): XXKey is the MSK's second half.
+                if joined.ft.is_some() {
+                    let mut xxkey = msk.xxkey();
+                    drop(msk);
+                    let made = self.ft_handshake(&xxkey);
+                    crypto::ct::wipe(&mut xxkey);
+                    if let Err(why) = made {
+                        self.leave();
+                        return self.fail(why);
+                    }
+                    self.phase = Phase::Handshake { until: now + HANDSHAKE_WAIT };
+                    return;
+                }
                 let mut pmk = msk.pmk();
                 drop(msk);
                 let theirs = joined.network.rsn.clone().unwrap_or_default();
@@ -1615,6 +1918,43 @@ impl Station {
         self.out.push_back(Out::Send(frame));
         Ok(())
     }
+}
+
+/// Group keys installed: the GTK by its key ID, the IGTK and BIGTK.
+fn install_group(joined: &mut Joined, group: &GroupKey) {
+    if let Ok(gtk) = <[u8; 16]>::try_from(&group.key[..]) {
+        joined.group[usize::from(group.id & 3)] = Some(Receiver::with_start(&gtk, group.rsc));
+    }
+    if let Some(igtk) = group.igtk.as_ref() {
+        joined.igtk[usize::from(igtk.id & 1)] = bip::Receiver::new(igtk).ok();
+    }
+    if let Some(bigtk) = group.bigtk.as_ref() {
+        joined.bigtk[usize::from(bigtk.id & 1)] = bip::Receiver::new(bigtk).ok();
+    }
+}
+
+/// The group keys of an FT reassociation response's FTE (13.8.5),
+/// unwrapped with the KEK: the GTK always; the IGTK (key ID 4 or 5) with
+/// management frame protection, the BIGTK (6 or 7) with beacon
+/// protection - each missing one a failure, as in message 3.
+fn ft_group(kek: &[u8; 16], fte: &Fte, pmf: Option<bip::Cipher>, beacons: bool) -> Result<GroupKey, Failure> {
+    let bad = |_| Failure::FastTransition;
+    let (id, rsc, key) = ft::read_gtk(kek, fte.gtk.as_deref().ok_or(Failure::FastTransition)?).map_err(bad)?;
+    if key.len() != 16 {
+        return Err(Failure::FastTransition);
+    }
+    let igtk = |body: Option<&Vec<u8>>, ids: [u16; 2], cipher: bip::Cipher| -> Result<Igtk, Failure> {
+        let (id, ipn, key) = ft::read_igtk(kek, body.ok_or(Failure::FastTransition)?).map_err(bad)?;
+        if !ids.contains(&id) || key.len() != cipher.key_length() {
+            return Err(Failure::FastTransition);
+        }
+        Ok(Igtk { key, id, ipn, cipher })
+    };
+    let (igtk, bigtk) = match pmf {
+        Some(cipher) => (Some(igtk(fte.igtk.as_ref(), [4, 5], cipher)?), if beacons { Some(igtk(fte.bigtk.as_ref(), [6, 7], cipher)?) } else { None }),
+        None => (None, None),
+    };
+    Ok(GroupKey { key, id, rsc, igtk, bigtk })
 }
 
 /// An RSN element with its PMKID list set to `pmkid` (or emptied): the

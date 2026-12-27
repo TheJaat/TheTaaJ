@@ -32,8 +32,9 @@ pub const HYSTERESIS: i8 = 8;
 pub const SCAN_EVERY: u64 = 10_000;
 
 /// The access point to roam to from `current`, heard at `signal`: of
-/// `networks` (a scan's), the strongest of the same SSID and RSN element
-/// - another one - at least `HYSTERESIS` dB stronger. Only while weak.
+/// `networks` (a scan's), the strongest of the same SSID, RSN element and
+/// mobility domain (k218-auth-1: FT moves only within one) - another one
+/// - at least `HYSTERESIS` dB stronger. Only while weak.
 pub fn candidate<'a>(current: &Network, signal: i8, networks: &'a [Network]) -> Option<&'a Network> {
     if signal >= ROAM_BELOW {
         return None;
@@ -41,7 +42,7 @@ pub fn candidate<'a>(current: &Network, signal: i8, networks: &'a [Network]) -> 
     let enough = i16::from(signal) + i16::from(HYSTERESIS);
     networks
         .iter()
-        .filter(|network| network.bssid != current.bssid && network.ssid == current.ssid && network.rsn == current.rsn && network.privacy == current.privacy)
+        .filter(|network| network.bssid != current.bssid && network.ssid == current.ssid && network.rsn == current.rsn && network.privacy == current.privacy && network.mde == current.mde)
         .filter(|network| i16::from(network.signal) >= enough)
         .max_by_key(|network| network.signal)
 }
@@ -103,7 +104,7 @@ mod tests {
     use super::*;
 
     fn network(last: u8, ssid: &[u8], signal: i8, rsn: Option<&[u8]>) -> Network {
-        Network { bssid: [2, 0, 0, 0, 0, last], ssid: ssid.to_vec(), channel: last, signal, rsn: rsn.map(<[u8]>::to_vec), privacy: rsn.is_some(), h2e: false, beacon_protection: false }
+        Network { bssid: [2, 0, 0, 0, 0, last], ssid: ssid.to_vec(), channel: last, signal, rsn: rsn.map(<[u8]>::to_vec), privacy: rsn.is_some(), h2e: false, beacon_protection: false, mde: None }
     }
 
     #[test]

@@ -118,6 +118,16 @@ pub enum Why {
     /// internal_error alert sent that its certificate's signer did not
     /// cause, k218-eap-2).
     Internal,
+    /// PEAP or TTLS (k218-auth-1): the server said the password is wrong
+    /// (MS-CHAPv2's failure), or refused it with EAP-Failure after it was
+    /// sent.
+    Password,
+    /// The server's MS-CHAPv2 proof (its "S=") did not check: it does not
+    /// know the password - not the network's server, though its
+    /// certificate is from the CA pinned.
+    ServerProof,
+    /// No password was given to send.
+    NoPassword,
 }
 
 impl Why {
@@ -135,6 +145,9 @@ impl Why {
             Why::Refused => String::from("the network refused this identity (EAP-Failure)"),
             Why::Certificate => String::from("the client certificate's key could not be used (is the keyring unlocked?)"),
             Why::Internal => String::from("this station's TLS failed with a fault of its own (alert 80)"),
+            Why::Password => String::from("the network refused the identity or password (PEAP/TTLS)"),
+            Why::ServerProof => String::from("refused: the network's server did not prove it knows the password (MS-CHAPv2's authenticator response): not the network's"),
+            Why::NoPassword => String::from("the network asked for a password, and none was given"),
         }
     }
 }
@@ -150,6 +163,12 @@ pub trait Tls {
     /// Whether the handshake ended because the certificate's signer
     /// refused (`tls::Connection::signer_refused`).
     fn signer_refused(&self) -> bool;
+    /// Application data sent (PEAP's and TTLS's inner messages,
+    /// k218-auth-1).
+    fn write(&mut self, data: &[u8]) -> Result<(), tls::Error>;
+    /// TLS's exporter (RFC 8446 7.5): PEAP's and TTLS's keys and TTLS's
+    /// challenge (RFC 9427).
+    fn export(&self, label: &[u8], context: &[u8], out: &mut [u8]) -> Result<(), tls::Error>;
 }
 
 impl<S: crypto::Suite> Tls for tls::Connection<S> {
@@ -176,6 +195,14 @@ impl<S: crypto::Suite> Tls for tls::Connection<S> {
     fn signer_refused(&self) -> bool {
         tls::Connection::signer_refused(self)
     }
+
+    fn write(&mut self, data: &[u8]) -> Result<(), tls::Error> {
+        tls::Connection::write(self, data)
+    }
+
+    fn export(&self, label: &[u8], context: &[u8], out: &mut [u8]) -> Result<(), tls::Error> {
+        tls::Connection::export(self, label, context, out)
+    }
 }
 
 /// Makes a TLS client: `connect::<crypto::Chosen>` on the machine.
@@ -200,6 +227,92 @@ pub trait Credentials {
     fn identity(&mut self) -> Option<tls::ClientIdentity>;
     /// Seconds since 1970, for certificates' validity.
     fn now(&self) -> i64;
+    /// The password, for PEAP and TTLS (k218-auth-1): asked for once,
+    /// only after the server's certificate, CertificateVerify and
+    /// Finished checked - never for a server that is not the one pinned.
+    /// None if there is none.
+    fn password(&mut self) -> Option<Password> {
+        None
+    }
+}
+
+/// A password, for PEAP's and TTLS's inner methods (k218-auth-1): wiped
+/// when dropped, never formatted.
+pub struct Password(Vec<u8>);
+
+impl Password {
+    pub fn new(bytes: Vec<u8>) -> Password {
+        Password(bytes)
+    }
+
+    pub fn bytes(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+impl Drop for Password {
+    fn drop(&mut self) {
+        crypto::ct::wipe(&mut self.0);
+    }
+}
+
+impl core::fmt::Debug for Password {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("Password(not shown)")
+    }
+}
+
+/// The EAP method an Enterprise network is joined with (k218-auth-1):
+/// one, set with the network's settings - any other the server asks for,
+/// in the clear or inside a tunnel, is answered Nak.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Method {
+    /// EAP-TLS: the station's client certificate (k218-eap-1).
+    Tls,
+    /// PEAP version 0 with EAP-MSCHAPv2 inside.
+    Peap,
+    /// EAP-TTLS version 0 with PAP inside: the password itself goes
+    /// through the tunnel.
+    TtlsPap,
+    /// EAP-TTLS version 0 with MS-CHAPv2 inside.
+    TtlsMschapv2,
+}
+
+impl Method {
+    /// Its EAP type.
+    pub fn eap_type(self) -> u8 {
+        match self {
+            Method::Tls => TLS,
+            Method::Peap => crate::tunnel::PEAP,
+            Method::TtlsPap | Method::TtlsMschapv2 => crate::tunnel::TTLS,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Method::Tls => "EAP-TLS",
+            Method::Peap => "PEAP-MSCHAPv2",
+            Method::TtlsPap => "TTLS-PAP",
+            Method::TtlsMschapv2 => "TTLS-MSCHAPv2",
+        }
+    }
+
+    /// Whether it carries a password inside a tunnel.
+    pub fn tunnels(self) -> bool {
+        self != Method::Tls
+    }
+}
+
+/// TLS's key material for `method` (RFC 9190 2.3, RFC 9427 2.1): the
+/// exporter's 128 bytes with the method's type as its context; the MSK is
+/// the first 64.
+fn key_material(tls: &dyn Tls, method: u8) -> Result<[u8; 128], tls::Error> {
+    if method == TLS {
+        return tls.eap_tls_key_material();
+    }
+    let mut out = [0u8; 128];
+    tls.export(crate::tunnel::KEY_MATERIAL, &[method], &mut out)?;
+    Ok(out)
 }
 
 /// An Enterprise network's settings: who the station is, and who the
@@ -214,6 +327,8 @@ pub struct Enterprise {
     pub server_name: String,
     pub credentials: Box<dyn Credentials>,
     pub connect: Connect,
+    /// The method (k218-auth-1): EAP-TLS, PEAP or TTLS.
+    pub method: Method,
 }
 
 impl Enterprise {
@@ -434,6 +549,14 @@ impl Msk {
         pmk.copy_from_slice(&self.0[..32]);
         pmk
     }
+
+    /// FT-802.1X's XXKey (k218-auth-1): the MSK's second 256 bits
+    /// (12.7.1.7.3).
+    pub fn xxkey(&self) -> [u8; 32] {
+        let mut xxkey = [0u8; 32];
+        xxkey.copy_from_slice(&self.0[32..64]);
+        xxkey
+    }
 }
 
 impl Drop for Msk {
@@ -449,7 +572,8 @@ impl core::fmt::Debug for Msk {
 }
 
 /// The station's side of EAP (the peer, RFC 3748): Identity, a Nak to
-/// anything but EAP-TLS, EAP-TLS with TLS 1.3 per RFC 9190.
+/// anything but the method set, EAP-TLS with TLS 1.3 per RFC 9190, or
+/// PEAP or TTLS per RFC 9427 with their inner methods (k218-auth-1).
 pub struct Peer {
     enterprise: Enterprise,
     nonces: fn() -> [u8; 32],
@@ -463,11 +587,13 @@ pub struct Peer {
     committed: bool,
     /// Whether any EAP request has come.
     heard: bool,
+    /// PEAP's or TTLS's inner side (k218-auth-1).
+    inner: crate::tunnel::PeerInner,
 }
 
 impl Peer {
     pub fn new(enterprise: Enterprise, nonces: fn() -> [u8; 32]) -> Peer {
-        Peer { enterprise, nonces, tls: None, fragments: Fragments::default(), last: None, committed: false, heard: false }
+        Peer { enterprise, nonces, tls: None, fragments: Fragments::default(), last: None, committed: false, heard: false, inner: Default::default() }
     }
 
     /// EAPOL-Start: what the station sends once associated.
@@ -478,6 +604,17 @@ impl Peer {
     /// Whether the network has said anything yet.
     pub fn heard(&self) -> bool {
         self.heard
+    }
+
+    /// The method set (k218-auth-1).
+    pub fn method(&self) -> Method {
+        self.enterprise.method
+    }
+
+    /// Whether a password went into the tunnel (PEAP's MS-CHAPv2 answer,
+    /// TTLS's AVPs): never before the server was checked.
+    pub fn password_sent(&self) -> bool {
+        self.inner.sent
     }
 
     /// Why a join that ran out of time failed.
@@ -495,6 +632,14 @@ impl Peer {
         Step::Send(frame)
     }
 
+    /// Whether EAP-Success may be believed now: TLS connected, and the
+    /// server's commitment (EAP-TLS) or the inner method done (PEAP,
+    /// TTLS).
+    fn may_succeed(&self) -> bool {
+        let method = self.enterprise.method;
+        self.tls.as_ref().is_some_and(|tls| tls.is_connected()) && if method.tunnels() { self.inner.done(method) } else { self.committed }
+    }
+
     /// An EAPOL frame of type EAP-Packet's body, or any EAPOL frame: what
     /// to do. Errors are frames dropped (counted by the station).
     pub fn receive(&mut self, frame: &[u8]) -> Result<Step, Error> {
@@ -503,15 +648,18 @@ impl Peer {
             return Err(Error::Unexpected);
         }
         let packet = Packet::parse(body)?;
+        let method = self.enterprise.method;
         match packet.code {
             REQUEST => {}
             SUCCESS => {
-                // Only after TLS and the server's commitment, under its
-                // keys (RFC 9190, 2.5): before that anyone's.
-                let Some(tls) = self.tls.as_ref().filter(|tls| tls.is_connected() && self.committed) else {
+                // Only after TLS and the server's commitment, or the inner
+                // method's end, under TLS's keys (RFC 9190 2.5, RFC 9427):
+                // before that anyone's.
+                if !self.may_succeed() {
                     return Err(Error::Unexpected);
-                };
-                let mut material = tls.eap_tls_key_material().map_err(|_| Error::Unexpected)?;
+                }
+                let tls = self.tls.as_ref().ok_or(Error::Unexpected)?;
+                let mut material = key_material(tls.as_ref(), method.eap_type()).map_err(|_| Error::Unexpected)?;
                 let mut msk = [0u8; MSK];
                 msk.copy_from_slice(&material[..MSK]);
                 crypto::ct::wipe(&mut material);
@@ -519,7 +667,13 @@ impl Peer {
                 return Ok(Step::Success(Msk(msk)));
             }
             FAILURE => {
-                let why = if self.tls.is_some() { Why::Refused } else { Why::Method };
+                let why = if self.inner.refused || self.inner.sent && !self.inner.verified {
+                    Why::Password
+                } else if self.tls.is_some() {
+                    Why::Refused
+                } else {
+                    Why::Method
+                };
                 return Ok(Step::Failed(why, None));
             }
             _ => return Err(Error::Unexpected),
@@ -534,24 +688,32 @@ impl Peer {
         match packet.kind {
             Some(IDENTITY) => {
                 // (A new exchange: whatever TLS there was is over.)
-                self.tls = None;
-                self.committed = false;
-                self.fragments = Fragments::default();
+                self.forget();
                 let identity = self.enterprise.identity.clone();
                 Ok(self.respond(packet.id, IDENTITY, &identity))
             }
             Some(NOTIFICATION) => Ok(self.respond(packet.id, NOTIFICATION, &[])),
-            Some(TLS) => self.eap_tls(packet.id, packet.data),
-            // Any other method: a Nak, asking for EAP-TLS.
-            _ => Ok(self.respond(packet.id, NAK, &[TLS])),
+            Some(kind) if kind == method.eap_type() => self.tls_method(packet.id, kind, packet.data),
+            // Any other method - MS-CHAPv2 or MD5 in the clear included: a
+            // Nak, asking for the one set.
+            _ => Ok(self.respond(packet.id, NAK, &[method.eap_type()])),
         }
     }
 
-    /// An EAP-TLS request.
-    fn eap_tls(&mut self, id: u8, data: &[u8]) -> Result<Step, Error> {
+    /// Whatever TLS, pieces and inner state there were, forgotten.
+    fn forget(&mut self) {
+        self.tls = None;
+        self.committed = false;
+        self.fragments = Fragments::default();
+        self.inner = Default::default();
+    }
+
+    /// A request of the method's type: EAP-TLS's, PEAP's or TTLS's - the
+    /// same framing (their flags' low three bits a version: 0 answered).
+    fn tls_method(&mut self, id: u8, kind: u8, data: &[u8]) -> Result<Step, Error> {
         let (flags, length, bytes) = tls_data(data)?;
         if flags & FLAG_START != 0 {
-            return self.begin(id);
+            return self.begin(id, kind);
         }
         if self.tls.is_none() {
             return Err(Error::Unexpected);
@@ -559,15 +721,15 @@ impl Peer {
         // An empty request while ours goes in pieces: the next piece.
         if bytes.is_empty() && length.is_none() && self.fragments.sending() {
             let piece = self.fragments.next().ok_or(Error::Unexpected)?;
-            return Ok(self.respond(id, TLS, &piece));
+            return Ok(self.respond(id, kind, &piece));
         }
         let Some(message) = self.fragments.came(flags, length, bytes)? else {
             // More to come: acknowledged.
-            return Ok(self.respond(id, TLS, &[0]));
+            return Ok(self.respond(id, kind, &[0]));
         };
-        let tls = self.tls.as_mut().ok_or(Error::Unexpected)?;
+        let mut tls = self.tls.take().ok_or(Error::Unexpected)?;
         let received = tls.receive(&message);
-        let out = tls.take_output();
+        let mut out = tls.take_output();
         if let Err(error) = received {
             let why = match error {
                 tls::Error::Sent(tls::Alert::UnknownCa) => Why::ServerCa,
@@ -583,51 +745,109 @@ impl Peer {
             // Our alert goes to the server; or the server's is
             // acknowledged. Then the network is left.
             let data = if out.is_empty() { alloc::vec![0] } else { [&[0u8][..], &out].concat() };
-            let frame = eapol(EAPOL_PACKET, &packet(RESPONSE, id, Some(TLS), &data));
-            self.tls = None;
+            let frame = eapol(EAPOL_PACKET, &packet(RESPONSE, id, Some(kind), &data));
             return Ok(Step::Failed(why, Some(frame)));
         }
         if tls.is_connected() {
-            let mut commitment = [0u8; 2];
-            let n = tls.read(&mut commitment);
-            match &commitment[..n] {
-                [] => {}
-                [0] => self.committed = true,
-                // Anything else is not EAP-TLS 1.3's.
-                _ => {
-                    let frame = eapol(EAPOL_PACKET, &packet(RESPONSE, id, Some(TLS), &[0]));
-                    self.tls = None;
-                    self.committed = false;
-                    return Ok(Step::Failed(Why::Tls(10), Some(frame)));
-                }
+            let done = if self.enterprise.method.tunnels() { self.tunnel(tls.as_mut()) } else { self.commitment(tls.as_mut()) };
+            out.extend_from_slice(&tls.take_output());
+            if let Err(why) = done {
+                self.committed = false;
+                let frame = eapol(EAPOL_PACKET, &packet(RESPONSE, id, Some(kind), &[0]));
+                return Ok(Step::Failed(why, Some(frame)));
             }
         }
+        self.tls = Some(tls);
         if out.is_empty() {
             // Nothing to say: acknowledged (the server's last message,
-            // its commitment).
-            return Ok(self.respond(id, TLS, &[0]));
+            // its commitment; TTLS's MS-CHAP2-Success).
+            return Ok(self.respond(id, kind, &[0]));
         }
         self.fragments.send(out);
         let piece = self.fragments.next().ok_or(Error::Unexpected)?;
-        Ok(self.respond(id, TLS, &piece))
+        Ok(self.respond(id, kind, &piece))
     }
 
-    /// EAP-TLS's start: a TLS client, pinned to the network's CA and
-    /// server name, its ClientHello sent.
-    fn begin(&mut self, id: u8) -> Result<Step, Error> {
+    /// EAP-TLS, connected: the server's commitment (RFC 9190 2.5), one
+    /// byte 0x00; anything else is not EAP-TLS 1.3's.
+    fn commitment(&mut self, tls: &mut dyn Tls) -> Result<(), Why> {
+        let mut commitment = [0u8; 2];
+        let n = tls.read(&mut commitment);
+        match &commitment[..n] {
+            [] => Ok(()),
+            [0] => {
+                self.committed = true;
+                Ok(())
+            }
+            _ => Err(Why::Tls(10)),
+        }
+    }
+
+    /// PEAP or TTLS, connected - the server checked: TTLS's AVPs sent
+    /// once (the password asked for now, and wiped once used); then
+    /// whatever the server said inside, answered.
+    fn tunnel(&mut self, tls: &mut dyn Tls) -> Result<(), Why> {
+        let method = self.enterprise.method;
+        let identity = self.enterprise.identity.clone();
+        if matches!(method, Method::TtlsPap | Method::TtlsMschapv2) && !self.inner.sent {
+            let password = self.enterprise.credentials.password().filter(|p| (1..=crate::tunnel::PASSWORD_MAX).contains(&p.bytes().len())).ok_or(Why::NoPassword)?;
+            let mschapv2 = method == Method::TtlsMschapv2;
+            let mut challenge = [0u8; 17];
+            if mschapv2 {
+                tls.export(crate::tunnel::TTLS_CHALLENGE, &[], &mut challenge).map_err(|_| Why::Internal)?;
+            }
+            let mut avps = self.inner.ttls_start(mschapv2, &identity, &password, &challenge, (self.nonces)());
+            drop(password);
+            let written = tls.write(&avps);
+            crypto::ct::wipe(&mut avps);
+            written.map_err(|_| Why::Internal)?;
+        }
+        let mut message = Vec::new();
+        let mut piece = [0u8; 1024];
+        loop {
+            let n = tls.read(&mut piece);
+            if n == 0 || message.len() + n > MESSAGE_MAX {
+                break;
+            }
+            message.extend_from_slice(&piece[..n]);
+        }
+        if message.is_empty() {
+            return Ok(());
+        }
+        let nonce = (self.nonces)();
+        let credentials = &mut self.enterprise.credentials;
+        let inner = match method {
+            Method::Peap => self.inner.peap(&message, &identity, &mut || credentials.password(), nonce),
+            _ => self.inner.ttls(&message),
+        };
+        crypto::ct::wipe(&mut message);
+        match inner {
+            crate::tunnel::Inner::Send(mut bytes) => {
+                let written = tls.write(&bytes);
+                crypto::ct::wipe(&mut bytes);
+                written.map_err(|_| Why::Internal)
+            }
+            crate::tunnel::Inner::Nothing => Ok(()),
+            crate::tunnel::Inner::Failed(why) => Err(why),
+        }
+    }
+
+    /// The method's start: a TLS client, pinned to the network's CA and
+    /// server name, its ClientHello sent. PEAP and TTLS send no client
+    /// certificate: the password inside is who the station is.
+    fn begin(&mut self, id: u8, kind: u8) -> Result<Step, Error> {
         // A new start: whatever TLS and pieces there were are over, even
         // if no new client can be made (k218-eap-2).
-        self.tls = None;
-        self.committed = false;
-        self.fragments = Fragments::default();
+        self.forget();
         let mut random = [0u8; tls::CLIENT_RANDOM];
         for piece in random.chunks_mut(32) {
             piece.copy_from_slice(&(self.nonces)()[..piece.len()]);
         }
         let anchors = tls::Anchors::new(self.enterprise.ca.clone()).map_err(|_| Error::Malformed);
+        let tunnels = self.enterprise.method.tunnels();
         let made = anchors.ok().and_then(|anchors| {
             let config = tls::ClientConfig { name: self.enterprise.server_name.clone(), trust: tls::Trust::Anchors(anchors), now: self.enterprise.credentials.now(), random };
-            let identity = self.enterprise.credentials.identity();
+            let identity = if tunnels { None } else { self.enterprise.credentials.identity() };
             (self.enterprise.connect)(config, identity)
         });
         crypto::ct::wipe(&mut random);
@@ -638,7 +858,7 @@ impl Peer {
         self.fragments.send(tls.take_output());
         self.tls = Some(tls);
         let piece = self.fragments.next().ok_or(Error::Unexpected)?;
-        Ok(self.respond(id, TLS, &piece))
+        Ok(self.respond(id, kind, &piece))
     }
 }
 
@@ -730,9 +950,12 @@ fn base64(text: &[u8]) -> Option<Vec<u8>> {
 #[cfg(any(test, feature = "sim"))]
 pub mod server {
     use super::*;
+    use alloc::format;
+    use crate::tunnel::{Decided, ServerInner, User};
 
-    /// What the server needs: its chain and key, and whom it trusts for
-    /// clients' certificates.
+    /// What the server needs: its chain and key, whom it trusts for
+    /// clients' certificates, the methods it takes and, for PEAP and TTLS,
+    /// its users (k218-auth-1).
     #[derive(Clone)]
     pub struct Config {
         pub chain: Vec<Vec<u8>>,
@@ -743,6 +966,13 @@ pub mod server {
         /// Whether a client certificate is required (it is, for EAP-TLS;
         /// false only to test a network that lets anyone in).
         pub required: bool,
+        /// The EAP types it takes, the first proposed: `TLS`, and since
+        /// k218-auth-1 `tunnel::PEAP` and `tunnel::TTLS`.
+        pub methods: Vec<u8>,
+        /// The users PEAP and TTLS check passwords against.
+        pub users: Vec<User>,
+        /// Its name in MS-CHAPv2's challenge.
+        pub name: Vec<u8>,
     }
 
     /// What the server has for the authenticator.
@@ -762,6 +992,8 @@ pub mod server {
         Tls,
         /// The commitment sent: the client's acknowledgement awaited.
         Committed,
+        /// PEAP or TTLS: the tunnel up, the inner method running.
+        Tunnel,
         /// TLS failed here: the alert sent, the acknowledgement awaited.
         Failing,
         Done,
@@ -772,19 +1004,33 @@ pub mod server {
         random: fn() -> [u8; 32],
         id: u8,
         state: State,
+        /// The method under way (its EAP type).
+        method: u8,
         tls: Option<tls::Connection<crypto::Ours>>,
         fragments: Fragments,
+        inner: Option<ServerInner>,
         /// The last request sent.
         last: Vec<u8>,
         /// The identity the client gave, and its certificate's leaf once
         /// it checked.
         pub identity: Vec<u8>,
         pub client_certificate: Option<Vec<u8>>,
+        /// What it saw, a line each (k218-auth-1): the method, TLS refused
+        /// by the peer or by it, the tunnel up, inner identities and
+        /// passwords checked or not - never a password.
+        pub log: Vec<String>,
     }
 
     impl Server {
         pub fn new(config: Config, random: fn() -> [u8; 32]) -> Server {
-            Server { config, random, id: 0, state: State::Identity, tls: None, fragments: Fragments::default(), last: Vec::new(), identity: Vec::new(), client_certificate: None }
+            let method = config.methods.first().copied().unwrap_or(TLS);
+            Server { config, random, id: 0, state: State::Identity, method, tls: None, fragments: Fragments::default(), inner: None, last: Vec::new(), identity: Vec::new(), client_certificate: None, log: Vec::new() }
+        }
+
+        fn say(&mut self, text: String) {
+            if self.log.len() < 32 {
+                self.log.push(text);
+            }
         }
 
         fn request(&mut self, kind: u8, data: &[u8]) -> Step {
@@ -796,7 +1042,21 @@ pub mod server {
         fn failure(&mut self) -> Step {
             self.state = State::Done;
             self.tls = None;
+            self.inner = None;
             Step::Failure(eapol(EAPOL_PACKET, &packet(FAILURE, self.id, None, &[])))
+        }
+
+        fn success(&mut self) -> Result<Step, Error> {
+            let tls = self.tls.as_ref().ok_or(Error::Unexpected)?;
+            let mut material = key_material(tls, self.method).map_err(|_| Error::Unexpected)?;
+            let mut msk = [0u8; MSK];
+            msk.copy_from_slice(&material[..MSK]);
+            crypto::ct::wipe(&mut material);
+            self.client_certificate = tls.client_certificate().first().cloned();
+            self.state = State::Done;
+            self.tls = None;
+            self.inner = None;
+            Ok(Step::Success(Msk(msk), eapol(EAPOL_PACKET, &packet(SUCCESS, self.id, None, &[]))))
         }
 
         /// Request/Identity: the first message, on EAPOL-Start or the
@@ -804,8 +1064,31 @@ pub mod server {
         pub fn start(&mut self) -> Step {
             self.state = State::Identity;
             self.tls = None;
+            self.inner = None;
             self.fragments = Fragments::default();
+            self.method = self.config.methods.first().copied().unwrap_or(TLS);
             self.request(IDENTITY, &[])
+        }
+
+        /// The method's start: TLS's server made (asking for a client
+        /// certificate with EAP-TLS alone), Start sent.
+        fn begin(&mut self, method: u8) -> Result<Step, Error> {
+            self.method = method;
+            let mut random = [0u8; tls::SERVER_RANDOM];
+            for piece in random.chunks_mut(32) {
+                piece.copy_from_slice(&(self.random)()[..piece.len()]);
+            }
+            let config = tls::ServerConfig { chain: self.config.chain.clone(), key: self.config.key.clone(), random };
+            let made = if method == TLS {
+                let check = tls::ClientCheck { anchors: tls::Anchors::new(self.config.client_ca.clone()).map_err(|_| Error::Malformed)?, now: self.config.now, required: self.config.required };
+                tls::Connection::server_asking_client(config, check)
+            } else {
+                tls::Connection::server(config)
+            };
+            self.tls = Some(made.ok_or(Error::Malformed)?);
+            self.state = State::Tls;
+            self.say(format!("{} started for {}", method_name(method), crate::station::printable(&self.identity)));
+            Ok(self.request(method, &[FLAG_START]))
         }
 
         /// An EAPOL frame from the station.
@@ -829,73 +1112,140 @@ pub mod server {
             match (self.state, packet.kind) {
                 (State::Identity, Some(IDENTITY)) => {
                     self.identity = packet.data.to_vec();
-                    let mut random = [0u8; tls::SERVER_RANDOM];
-                    for piece in random.chunks_mut(32) {
-                        piece.copy_from_slice(&(self.random)()[..piece.len()]);
-                    }
-                    let config = tls::ServerConfig { chain: self.config.chain.clone(), key: self.config.key.clone(), random };
-                    let check = tls::ClientCheck { anchors: tls::Anchors::new(self.config.client_ca.clone()).map_err(|_| Error::Malformed)?, now: self.config.now, required: self.config.required };
-                    self.tls = Some(tls::Connection::server_asking_client(config, check).ok_or(Error::Malformed)?);
-                    self.state = State::Tls;
-                    Ok(self.request(TLS, &[FLAG_START]))
+                    let method = self.method;
+                    self.begin(method)
                 }
-                // The client does not do EAP-TLS.
-                (State::Identity | State::Tls, Some(NAK)) => Ok(self.failure()),
-                (State::Tls | State::Committed | State::Failing, Some(TLS)) => self.eap_tls(packet.data),
+                // The client wants another method: one this server takes,
+                // before TLS began; else it does not do ours.
+                (State::Tls, Some(NAK)) if self.fragments.sending() || self.tls.as_ref().is_some_and(|tls| tls.is_connected()) => Ok(self.failure()),
+                (State::Identity | State::Tls, Some(NAK)) => match packet.data.iter().copied().find(|wanted| self.config.methods.contains(wanted) && *wanted != self.method) {
+                    Some(wanted) => self.begin(wanted),
+                    None => {
+                        self.say(String::from("the peer refused every method offered (Nak)"));
+                        Ok(self.failure())
+                    }
+                },
+                (State::Tls | State::Committed | State::Tunnel | State::Failing, Some(kind)) if kind == self.method => self.tls_method(packet.data),
                 _ => Err(Error::Unexpected),
             }
         }
 
-        fn eap_tls(&mut self, data: &[u8]) -> Result<Step, Error> {
+        fn send_tls(&mut self, out: Vec<u8>) -> Result<Step, Error> {
+            if out.is_empty() {
+                return Err(Error::Unexpected);
+            }
+            self.fragments.send(out);
+            let piece = self.fragments.next().ok_or(Error::Unexpected)?;
+            let method = self.method;
+            Ok(self.request(method, &piece))
+        }
+
+        fn tls_method(&mut self, data: &[u8]) -> Result<Step, Error> {
             let (flags, length, bytes) = tls_data(data)?;
             let ack = bytes.is_empty() && length.is_none() && flags & FLAG_MORE == 0;
             if ack {
                 match self.state {
                     _ if self.fragments.sending() => {
                         let piece = self.fragments.next().ok_or(Error::Unexpected)?;
-                        return Ok(self.request(TLS, &piece));
+                        let method = self.method;
+                        return Ok(self.request(method, &piece));
                     }
-                    State::Committed => {
-                        let material = self.tls.as_ref().ok_or(Error::Unexpected)?.eap_tls_key_material().map_err(|_| Error::Unexpected)?;
-                        let mut msk = [0u8; MSK];
-                        msk.copy_from_slice(&material[..MSK]);
-                        self.client_certificate = self.tls.as_ref().and_then(|tls| tls.client_certificate().first().cloned());
-                        self.state = State::Done;
-                        self.tls = None;
-                        return Ok(Step::Success(Msk(msk), eapol(EAPOL_PACKET, &packet(SUCCESS, self.id, None, &[]))));
-                    }
+                    State::Committed => return self.success(),
+                    // TTLS: the empty answer to MS-CHAP2-Success.
+                    State::Tunnel if self.method == crate::tunnel::TTLS => return self.inner_said(&[]),
                     State::Failing => return Ok(self.failure()),
                     _ => {}
                 }
             }
             let Some(message) = self.fragments.came(flags, length, bytes)? else {
-                return Ok(self.request(TLS, &[0]));
+                let method = self.method;
+                return Ok(self.request(method, &[0]));
             };
             let tls = self.tls.as_mut().ok_or(Error::Unexpected)?;
             let received = tls.receive(&message);
-            if received.is_err() {
+            if let Err(error) = received {
                 let out = tls.take_output();
+                self.say(match error {
+                    tls::Error::Received(alert) => format!("TLS refused by the peer (alert {alert}): nothing more came"),
+                    other => format!("TLS refused here ({other:?})"),
+                });
                 // The client's alert: done. Ours: sent, then Failure.
                 if out.is_empty() {
                     return Ok(self.failure());
                 }
                 self.state = State::Failing;
-                self.fragments.send(out);
-                let piece = self.fragments.next().ok_or(Error::Unexpected)?;
-                return Ok(self.request(TLS, &piece));
+                return self.send_tls(out);
             }
             if tls.is_connected() && self.state == State::Tls {
-                // RFC 9190's commitment: no more handshake messages.
-                tls.write(&[0]).map_err(|_| Error::Unexpected)?;
-                self.state = State::Committed;
+                if self.method == TLS {
+                    // RFC 9190's commitment: no more handshake messages.
+                    tls.write(&[0]).map_err(|_| Error::Unexpected)?;
+                    self.state = State::Committed;
+                } else {
+                    self.state = State::Tunnel;
+                    let challenge = (self.random)();
+                    let mut inner = ServerInner::new(self.config.users.clone(), challenge[..16].try_into().map_err(|_| Error::Length)?);
+                    if self.method == crate::tunnel::PEAP {
+                        let first = inner.peap_start();
+                        tls.write(&first).map_err(|_| Error::Unexpected)?;
+                    }
+                    self.inner = Some(inner);
+                    self.say(format!("{}: the tunnel is up", method_name(self.method)));
+                }
             }
-            let out = tls.take_output();
-            if out.is_empty() {
-                return Err(Error::Unexpected);
+            if self.state == State::Tunnel {
+                let mut inner = Vec::new();
+                let mut piece = [0u8; 1024];
+                loop {
+                    let n = self.tls.as_mut().map_or(0, |tls| tls.read(&mut piece));
+                    if n == 0 || inner.len() + n > MESSAGE_MAX {
+                        break;
+                    }
+                    inner.extend_from_slice(&piece[..n]);
+                }
+                if !inner.is_empty() {
+                    let said = self.inner_said(&inner);
+                    crypto::ct::wipe(&mut inner);
+                    return said;
+                }
             }
-            self.fragments.send(out);
-            let piece = self.fragments.next().ok_or(Error::Unexpected)?;
-            Ok(self.request(TLS, &piece))
+            let out = self.tls.as_mut().map(|tls| tls.take_output()).unwrap_or_default();
+            self.send_tls(out)
+        }
+
+        /// What the peer said inside the tunnel: the inner side's answer
+        /// sent in it, or Success, or Failure.
+        fn inner_said(&mut self, message: &[u8]) -> Result<Step, Error> {
+            let next = self.id.wrapping_add(1);
+            let mut challenge = [0u8; 17];
+            if self.method == crate::tunnel::TTLS {
+                self.tls.as_ref().ok_or(Error::Unexpected)?.export(crate::tunnel::TTLS_CHALLENGE, &[], &mut challenge).map_err(|_| Error::Unexpected)?;
+            }
+            let name = self.config.name.clone();
+            let inner = self.inner.as_mut().ok_or(Error::Unexpected)?;
+            let decided = if self.method == crate::tunnel::PEAP { inner.peap(message, next, &name) } else { inner.ttls(message, &challenge) };
+            let seen = core::mem::take(&mut inner.seen);
+            for line in seen {
+                self.say(line);
+            }
+            match decided {
+                Decided::Send(bytes) => {
+                    let tls = self.tls.as_mut().ok_or(Error::Unexpected)?;
+                    tls.write(&bytes).map_err(|_| Error::Unexpected)?;
+                    let out = tls.take_output();
+                    self.send_tls(out)
+                }
+                Decided::Accept => self.success(),
+                Decided::Reject => Ok(self.failure()),
+            }
+        }
+    }
+
+    fn method_name(method: u8) -> &'static str {
+        match method {
+            crate::tunnel::PEAP => "PEAP",
+            crate::tunnel::TTLS => "TTLS",
+            _ => "EAP-TLS",
         }
     }
 }

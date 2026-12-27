@@ -25,6 +25,16 @@
 //!   client certificate required; on EAP-Success the MSK's PMK goes to
 //!   the 4-way handshake, on EAP-Failure the station is sent away
 //!   (reason 23).
+//! - PEAP and EAP-TTLS (k218-auth-1, `eap_test::password_server`): the
+//!   same server with a users table, as a RADIUS server would hold -
+//!   its log (`AccessPoint::eap_log`) says what it saw, never a
+//!   password.
+//! - Fast BSS transition (k218-auth-1, `AccessPoint::with_ft`,
+//!   `in_mobility_domain_of`): FT-PSK or FT-802.1X offered, a Mobility
+//!   Domain element in its beacons; the access points of one domain
+//!   share an R0 key holder (`R0kh`), so that a station that joined one
+//!   moves to another by FT authentication and reassociation - keys in
+//!   the reassociation response, no 4-way handshake.
 //! - `Lan`: what is behind it - a router at 192.168.50.1 that answers
 //!   ARP and pings, and gives addresses by DHCP (192.168.50.20 on).
 //! - `SimRadio`: a `station::Radio` tuned to channels, with the access
@@ -35,9 +45,10 @@ use crate::bip::{self, Igtk};
 use crate::ccmp::{Receiver, Sender};
 use crate::eap;
 use crate::element::{self, Rsn};
+use crate::ft::{self, Fte, Mde};
 use crate::frame::{self, flag, subtype, Header, Kind};
 use crate::handshake::GroupKey;
-use crate::keys::{self, Akm};
+use crate::keys::{self, Akm, Ptk};
 use crate::sae::{self, Pt, Sae};
 use crate::station::{Radio, Rx};
 use crate::{eapol, llc, Error, Mac};
@@ -68,6 +79,10 @@ pub const REFUSED_TEMPORARILY: u16 = 30;
 /// protection policy (it requires it; the station does not offer it).
 pub const ROBUST_POLICY_VIOLATION: u16 = 31;
 const INVALID_RSNE: u16 = 72;
+/// Fast BSS transition (k218-auth-1): the MDE, or the FTE (its MIC, its
+/// nonces, its key holders), not the access point's.
+pub const INVALID_MDE: u16 = 54;
+pub const INVALID_FTE: u16 = 55;
 /// The PMKID of a reassociation (or association) is not in its PMKSA
 /// cache (k218-wifi-3): SAE first.
 pub const INVALID_PMKID: u16 = 53;
@@ -195,12 +210,40 @@ struct Client {
     /// RSN element it associated with, for the 4-way handshake after.
     eap: Option<eap::server::Server>,
     eap_akm: Option<(Akm, Vec<u8>)>,
+    /// Fast BSS transition (k218-auth-1): the FTE of its first
+    /// association's response (FT-802.1X: until EAP ends), or the roam
+    /// its FT authentication started.
+    ft_fte: Option<Vec<u8>>,
+    ft_roam: Option<FtRoam>,
+}
+
+/// A station's FT roam to this access point, from its FT authentication
+/// to its reassociation: the nonces, PMK-R1 and the PTK made.
+struct FtRoam {
+    snonce: [u8; 32],
+    anonce: [u8; 32],
+    r1: ft::PmkR1,
+    ptk: Ptk,
 }
 
 impl Client {
     fn new(mac: Mac, phase: Phase, sae: Option<Sae>) -> Client {
-        Client { mac, phase, aid: 0, pmf: false, sa_query: None, sae, sae_pmk: None, authenticator: None, tx: None, rx: None, dozing: false, kept: VecDeque::new(), eap: None, eap_akm: None }
+        Client { mac, phase, aid: 0, pmf: false, sa_query: None, sae, sae_pmk: None, authenticator: None, tx: None, rx: None, dozing: false, kept: VecDeque::new(), eap: None, eap_akm: None, ft_fte: None, ft_roam: None }
     }
+}
+
+/// The R0 key holder of a mobility domain (k218-auth-1): its ID, and
+/// PMK-R0 for each station that joined one of its access points - from
+/// which each makes PMK-R1 for itself (as the R0KH would send it).
+pub struct R0kh {
+    id: Vec<u8>,
+    keys: Vec<(Mac, ft::PmkR0)>,
+}
+
+/// An access point's part in a mobility domain.
+struct MobilityDomain {
+    mde: Mde,
+    r0kh: Rc<RefCell<R0kh>>,
 }
 
 /// A PMK an SAE exchange with a station gave, and its PMKID: a station
@@ -261,6 +304,13 @@ pub struct Counters {
     pub eap_succeeded: u64,
     pub eap_failed: u64,
     pub eap_starts: u64,
+    /// Fast BSS transition (k218-auth-1): FT authentications answered,
+    /// reassociations that ended connected by FT (no handshake), and FT
+    /// requests refused (another domain, an unknown PMKR0Name, a nonce
+    /// or MIC that does not check).
+    pub ft_authentications: u64,
+    pub fast_transitions: u64,
+    pub ft_refused: u64,
 }
 
 pub struct AccessPoint {
@@ -305,6 +355,14 @@ pub struct AccessPoint {
     last_eap: Option<(Vec<u8>, Vec<u8>)>,
     /// The AKM of the last station EAP let in (1 or 5).
     last_akm: Option<Akm>,
+    /// What its EAP servers said, in order (k218-auth-1): the RADIUS-like
+    /// server's log - methods, identities, TLS refused, passwords checked
+    /// or wrong; never a password.
+    eap_log: Vec<alloc::string::String>,
+    /// Fast BSS transition (k218-auth-1), and the tests' lying access
+    /// point that leaves the IGTK out of its reassociation response.
+    ft: Option<MobilityDomain>,
+    ft_without_igtk: bool,
 }
 
 impl Drop for AccessPoint {
@@ -374,6 +432,9 @@ impl AccessPoint {
             eap: None,
             last_eap: None,
             last_akm: None,
+            eap_log: Vec::new(),
+            ft: None,
+            ft_without_igtk: false,
         })
     }
 
@@ -623,6 +684,10 @@ impl AccessPoint {
         let _ = element::push(&mut frame, element::RATES, &crate::station::RATES);
         let _ = element::push(&mut frame, element::DS_PARAMETERS, &[self.channel]);
         frame.extend_from_slice(&self.rsn);
+        // Its mobility domain (k218-auth-1).
+        if let Some(domain) = self.ft.as_ref() {
+            frame.extend_from_slice(&domain.mde.to_element());
+        }
         // SAE's PWE by hash-to-element (what WPA3 asks of new devices).
         if self.h2e {
             let _ = element::push(&mut frame, element::RSNX, &[element::RSNX_SAE_H2E]);
@@ -823,6 +888,11 @@ impl AccessPoint {
         match subtype {
             subtype::AUTH => {
                 let Ok(auth) = frame::Auth::parse(body) else { return };
+                // FT (k218-auth-1): a station of the mobility domain moving
+                // here.
+                if auth.algorithm == ft::AUTH_FT && auth.sequence == 1 && self.ft.is_some() {
+                    return self.ft_auth_in(from, auth.rest);
+                }
                 // Held with protection: an authentication in its name is
                 // checked with the station first (11.13). Open system is
                 // answered (association then waits: 30); SAE's commit is
@@ -991,6 +1061,10 @@ impl AccessPoint {
             // Not authenticated: told so (reason 6, class 2 frame).
             return self.deauthenticate(from, 6);
         };
+        // A roam by FT (k218-auth-1): its keys are in the answer.
+        if reassociation && self.clients[at].ft_roam.is_some() {
+            return self.ft_reassociate(at, body);
+        }
         // An open network: no RSN element, connected at once, no keys.
         if self.security == Security::Open {
             let ours = frame::request_elements(body, reassociation).ok().is_some_and(|elements| elements.ssid() == Some(self.ssid.as_slice()) && elements.rsn_bytes().is_none());
@@ -1037,18 +1111,26 @@ impl AccessPoint {
         }
         // Enterprise (k218-eap-1): either of its AKMs, the PMK from EAP
         // after association.
+        let ft_offered = self.ft.is_some();
         let enterprise_akm = parsed.as_ref().and_then(|(rsn, ..)| match rsn.akm[..] {
             [element::AKM_8021X] => Some((Akm::Ieee8021x, element::AKM_8021X)),
             [element::AKM_8021X_SHA256] => Some((Akm::Ieee8021xSha256, element::AKM_8021X_SHA256)),
+            [element::AKM_FT_8021X] if ft_offered => Some((Akm::Ft8021x, element::AKM_FT_8021X)),
             _ => None,
         });
+        // FT-PSK (k218-auth-1), with open system.
+        let ft_psk = ft_offered && self.security.psk() && parsed.as_ref().is_some_and(|(rsn, ..)| rsn.akm == [element::AKM_FT_PSK]) && self.clients[at].sae_pmk.is_none();
         let (akm, suite, pmk) = match (self.security, enterprise_akm, self.clients[at].sae_pmk, cached.flatten()) {
             (Security::Enterprise, Some((akm, suite)), ..) => (akm, suite, [0; 32]),
             // (An AKM it does not offer: refused below.)
             (Security::Enterprise, None, ..) => (Akm::Ieee8021x, element::AKM_8021X, [0; 32]),
             (_, _, Some(pmk), _) | (_, _, None, Some(pmk)) => (Akm::Sae, element::AKM_SAE, pmk),
+            (_, _, None, None) if ft_psk => (Akm::FtPsk, element::AKM_FT_PSK, self.pmk),
             (_, _, None, None) => (Akm::Psk, element::AKM_PSK, self.pmk),
         };
+        // FT's first association names this mobility domain (else 54).
+        let mde_named = elements.and_then(|elements| elements.get(ft::MDE)).and_then(|body| Mde::parse(body).ok());
+        let mde_wrong = akm.is_ft() && mde_named != self.ft.as_ref().map(|domain| domain.mde);
         let from_cache = self.clients[at].sae_pmk.is_none() && akm == Akm::Sae;
         let theirs = parsed.and_then(|(parsed, rsn, ours)| (ours && parsed.pairwise == [element::CIPHER_CCMP] && parsed.akm == [suite] && (!parsed.pmf() || parsed.group_management == Some(self.cipher.suite()))).then_some((rsn, parsed.pmf())));
         // Management frame protection (k218-wifi-2): required here and
@@ -1061,6 +1143,7 @@ impl AccessPoint {
         let status = match (theirs.is_some(), policy) {
             (false, _) => INVALID_RSNE,
             (true, true) => ROBUST_POLICY_VIOLATION,
+            (true, false) if mde_wrong => INVALID_MDE,
             (true, false) => 0,
         };
         let theirs = if status == 0 { theirs } else { None };
@@ -1070,9 +1153,20 @@ impl AccessPoint {
         answer.extend_from_slice(&status.to_le_bytes());
         answer.extend_from_slice(&(aid | 0xc000).to_le_bytes());
         let _ = element::push(&mut answer, element::RATES, &crate::station::RATES);
+        // FT: the mobility domain, and the key holders' IDs (12.4.2).
+        let ft_fte = match (theirs.is_some() && akm.is_ft(), self.ft.as_ref()) {
+            (true, Some(domain)) => {
+                let fte = Fte { r1kh_id: Some(self.bssid), r0kh_id: Some(domain.r0kh.borrow().id.clone()), ..Fte::default() }.to_element().ok();
+                answer.extend_from_slice(&domain.mde.to_element());
+                answer.extend_from_slice(fte.as_deref().unwrap_or_default());
+                fte
+            }
+            _ => None,
+        };
         self.air.push_back(answer);
         let Some((theirs, pmf)) = theirs else { return };
         self.counters.reassociations += u64::from(reassociation);
+        self.clients[at].ft_fte = ft_fte.clone();
         // Enterprise: its EAP first - Request/Identity at once (k218-eap-1).
         // (With no EAP server - the tests' silent network - nothing.)
         if self.security == Security::Enterprise {
@@ -1085,6 +1179,7 @@ impl AccessPoint {
             client.authenticator = None;
             client.eap = server;
             client.eap_akm = Some((akm, theirs));
+            client.ft_roam = None;
             client.phase = Phase::Eap;
             if let Some(eap::server::Step::Send(frame)) = client.eap.as_mut().map(eap::server::Server::start) {
                 self.send_eapol(from, &frame);
@@ -1099,7 +1194,14 @@ impl AccessPoint {
         if let Some(bigtk) = self.group.bigtk.as_mut() {
             bigtk.ipn = self.bigtk_tx.ipn();
         }
-        let mut authenticator = Authenticator::new(akm, pmk, self.bssid, from, &self.rsn, &theirs, anonce, &self.group);
+        // FT-PSK: PMK-R1 the PMK, the elements of FT's message 2 and 3.
+        let made = match ft_fte.as_ref() {
+            Some(fte) => self.ft_first(from, &pmk, &theirs, fte),
+            None => Some((pmk, self.rsn.clone(), theirs.clone())),
+        };
+        let Some((mut pmk, ours, theirs)) = made else { return };
+        let mut authenticator = Authenticator::new(akm, pmk, self.bssid, from, &ours, &theirs, anonce, &self.group);
+        crypto::ct::wipe(&mut pmk);
         // The BIGTK to a station that asked for beacon protection.
         if asked_beacons && self.protects_beacons() {
             authenticator = authenticator.with_beacon_protection();
@@ -1218,12 +1320,29 @@ impl AccessPoint {
                 self.counters.eap_succeeded += 1;
                 let identity = server.identity.clone();
                 let certificate = server.client_certificate.clone().unwrap_or_default();
+                let log = core::mem::take(&mut server.log);
                 self.last_eap = Some((identity, certificate));
+                self.eap_log.extend(log);
                 self.send_eapol(mac, &frame);
                 let Some((akm, theirs)) = self.clients[at].eap_akm.take() else { return };
                 self.last_akm = Some(akm);
-                let mut pmk = msk.pmk();
-                drop(msk);
+                // FT-802.1X (k218-auth-1): XXKey the MSK's second half.
+                let ft_fte = self.clients[at].ft_fte.clone().filter(|_| akm.is_ft());
+                let (mut pmk, ours, theirs) = match ft_fte {
+                    Some(fte) => {
+                        let mut xxkey = msk.xxkey();
+                        drop(msk);
+                        let made = self.ft_first(mac, &xxkey, &theirs, &fte);
+                        crypto::ct::wipe(&mut xxkey);
+                        let Some(made) = made else { return };
+                        made
+                    }
+                    None => {
+                        let pmk = msk.pmk();
+                        drop(msk);
+                        (pmk, self.rsn.clone(), theirs)
+                    }
+                };
                 if let Some(igtk) = self.group.igtk.as_mut() {
                     igtk.ipn = self.bip_tx.ipn();
                 }
@@ -1231,7 +1350,7 @@ impl AccessPoint {
                     bigtk.ipn = self.bigtk_tx.ipn();
                 }
                 let anonce = (self.random)();
-                let authenticator = Authenticator::new(akm, pmk, self.bssid, mac, &self.rsn, &theirs, anonce, &self.group);
+                let authenticator = Authenticator::new(akm, pmk, self.bssid, mac, &ours, &theirs, anonce, &self.group);
                 crypto::ct::wipe(&mut pmk);
                 let message1 = {
                     let client = &mut self.clients[at];
@@ -1246,6 +1365,7 @@ impl AccessPoint {
             }
             Ok(eap::server::Step::Failure(frame)) => {
                 self.counters.eap_failed += 1;
+                self.eap_log.append(&mut server.log);
                 self.send_eapol(mac, &frame);
                 // Reason 23: IEEE 802.1X authentication failed.
                 self.deauthenticate(mac, 23);
@@ -1314,6 +1434,245 @@ impl AccessPoint {
     }
 }
 
+/// Fast BSS transition (k218-auth-1): the access point's side.
+impl AccessPoint {
+    /// FT offered in the mobility domain `mdid`, its R0 key holder
+    /// `r0kh_id`: FT-PSK beside PSK, or FT-802.1X beside 802.1X - in its
+    /// RSN element, a Mobility Domain element in its beacons. After any
+    /// `with_pmf` or `with_management_cipher` (they write the element
+    /// again).
+    pub fn with_ft(mut self, mdid: [u8; 2], r0kh_id: &[u8]) -> AccessPoint {
+        let suite = if self.security == Security::Enterprise { element::AKM_FT_8021X } else { element::AKM_FT_PSK };
+        if let Some(mut rsn) = self.rsn.get(2..).and_then(|body| Rsn::parse(body).ok()) {
+            rsn.akm.push(suite);
+            self.rsn = rsn.to_element();
+        }
+        let r0kh = R0kh { id: r0kh_id.to_vec(), keys: Vec::new() };
+        self.ft = Some(MobilityDomain { mde: Mde { mdid, capability: 0 }, r0kh: Rc::new(RefCell::new(r0kh)) });
+        self
+    }
+
+    /// FT offered in `other`'s mobility domain, its R0 key holder shared:
+    /// a station that joined `other` moves here by FT.
+    pub fn in_mobility_domain_of(self, other: &AccessPoint) -> AccessPoint {
+        let Some(domain) = other.ft.as_ref() else { return self };
+        let (mdid, r0kh) = (domain.mde.mdid, domain.r0kh.clone());
+        let mut ap = self.with_ft(mdid, b"-");
+        if let Some(own) = ap.ft.as_mut() {
+            own.r0kh = r0kh;
+        }
+        ap
+    }
+
+    /// The tests' access point that leaves the IGTK out of an FT
+    /// reassociation response, its MIC right: a station with 802.11w
+    /// agreed must not take the roam (k218-auth-1).
+    pub fn without_ft_igtk(mut self) -> AccessPoint {
+        self.ft_without_igtk = true;
+        self
+    }
+
+    /// Its RSN element, whole.
+    pub fn rsn_element(&self) -> Vec<u8> {
+        self.rsn.clone()
+    }
+
+    /// A new group key (the other key ID) sent to every connected station
+    /// with the group key handshake, under each one's PTK - one that came
+    /// by FT included (k218-auth-1).
+    pub fn rekey_group(&mut self) {
+        let mut key = (self.random)();
+        let id = if self.group.id == 1 { 2 } else { 1 };
+        if let Ok(gtk) = <[u8; 16]>::try_from(&key[..16]) {
+            self.group_tx = Sender::new(&gtk, id);
+            self.group.key = gtk.to_vec();
+            self.group.id = id;
+            self.group.rsc = 0;
+        }
+        crypto::ct::wipe(&mut key);
+        let mut sends = Vec::new();
+        for client in self.clients.iter_mut().filter(|client| client.phase == Phase::Connected) {
+            if let Some(Ok(message)) = client.authenticator.as_mut().map(|authenticator| authenticator.group_message(&self.group)) {
+                sends.push((client.mac, message));
+            }
+        }
+        for (mac, message) in sends {
+            self.send_eapol(mac, &message);
+        }
+    }
+
+    /// What its EAP servers said, in order (k218-auth-1): the RADIUS-like
+    /// server's log. Taken.
+    pub fn take_eap_log(&mut self) -> Vec<alloc::string::String> {
+        core::mem::take(&mut self.eap_log)
+    }
+
+    /// FT's first association with `sta` (12.7.1.7): PMK-R0 from XXKey
+    /// (the PSK, or the MSK's second half) kept by the R0KH, PMK-R1 for
+    /// this access point; the 4-way handshake's elements - ours, the RSN
+    /// element with PMKR1Name, the MDE and the association response's
+    /// FTE; the station's the same with its RSN element.
+    fn ft_first(&mut self, sta: Mac, xxkey: &[u8; 32], theirs: &[u8], fte: &[u8]) -> Option<([u8; 32], Vec<u8>, Vec<u8>)> {
+        let domain = self.ft.as_ref()?;
+        let mut r0kh = domain.r0kh.borrow_mut();
+        let r0 = ft::pmk_r0(xxkey, &self.ssid, domain.mde.mdid, &r0kh.id, sta).ok()?;
+        let r1 = ft::pmk_r1(&r0, self.bssid, sta);
+        r0kh.keys.retain(|(station, _)| *station != sta);
+        if r0kh.keys.len() >= STATIONS_MAX * 4 {
+            r0kh.keys.remove(0);
+        }
+        r0kh.keys.push((sta, r0));
+        let mde = domain.mde.to_element();
+        let ours = [named(&self.rsn, r1.name), mde.clone(), fte.to_vec()].concat();
+        let theirs = [named(theirs, r1.name), mde, fte.to_vec()].concat();
+        Some((r1.key, ours, theirs))
+    }
+
+    /// A station's FT authentication (13.8.2): its PMKR0Name one the
+    /// R0KH has for it (else 53), this mobility domain (else 54), its
+    /// R0KH-ID the domain's (else 55). Answered with our ANonce and
+    /// R1KH-ID; PMK-R1 and the PTK made for its reassociation.
+    fn ft_auth_in(&mut self, from: Mac, rest: &[u8]) {
+        let Some(domain) = self.ft.as_ref() else { return };
+        let (mde, r0kh) = (domain.mde, domain.r0kh.clone());
+        let elements = element::Elements::new(rest).ok();
+        let rsn = elements.and_then(|elements| elements.get(element::RSN)).and_then(|body| Rsn::parse(body).ok());
+        let fte = elements.and_then(|elements| elements.get(ft::FTE)).and_then(|body| Fte::parse(body).ok());
+        let mde_ok = elements.and_then(|elements| elements.get(ft::MDE)) == Some(&mde.body()[..]);
+        let r0kh = r0kh.borrow();
+        let r0 = rsn.as_ref().and_then(|rsn| r0kh.keys.iter().find(|(station, r0)| *station == from && rsn.pmkids == [r0.name]).map(|(_, r0)| r0));
+        let status = match (&rsn, &fte, r0) {
+            (Some(rsn), _, _) if !rsn.akm.iter().all(|suite| [element::AKM_FT_PSK, element::AKM_FT_8021X].contains(suite)) || rsn.akm.len() != 1 => INVALID_RSNE,
+            _ if !mde_ok => INVALID_MDE,
+            (Some(_), Some(fte), Some(_)) if fte.r0kh_id.as_deref() == Some(&r0kh.id[..]) => 0,
+            (Some(_), Some(_), None) => INVALID_PMKID,
+            _ => INVALID_FTE,
+        };
+        let mut answer = Vec::from(ft::AUTH_FT.to_le_bytes());
+        answer.extend_from_slice(&2u16.to_le_bytes());
+        answer.extend_from_slice(&status.to_le_bytes());
+        let (Some(rsn), Some(fte), Some(r0), 0) = (rsn, fte, r0, status) else {
+            drop(r0kh);
+            self.counters.ft_refused += 1;
+            return self.send_auth(from, &answer);
+        };
+        let anonce = (self.random)();
+        let r1 = ft::pmk_r1(r0, self.bssid, from);
+        let ptk = ft::ptk(&r1.key, &fte.snonce, &anonce, &self.bssid, &from);
+        answer.extend_from_slice(&named(&self.rsn, rsn.pmkids[0]));
+        answer.extend_from_slice(&mde.to_element());
+        let reply = Fte { anonce, snonce: fte.snonce, r1kh_id: Some(self.bssid), r0kh_id: Some(r0kh.id.clone()), ..Fte::default() };
+        answer.extend_from_slice(&reply.to_element().unwrap_or_default());
+        drop(r0kh);
+        // Authenticated again: whatever it had here is dropped.
+        self.clients.retain(|client| client.mac != from);
+        let mut client = Client::new(from, Phase::Authenticated, None);
+        client.ft_roam = Some(FtRoam { snonce: fte.snonce, anonce, r1, ptk });
+        self.clients.push(client);
+        self.counters.ft_authentications += 1;
+        self.send_auth(from, &answer);
+    }
+
+    /// The reassociation of an FT roam (13.8.4): the RSN element naming
+    /// PMKR1Name, this domain's MDE, an FTE with the nonces and key
+    /// holders of the authentication under the MIC (sequence 5). Answered
+    /// (13.8.5) with the RSN element with PMKR1Name, the MDE and an FTE
+    /// under the MIC (sequence 6) carrying the GTK, IGTK and BIGTK wrapped
+    /// with the KEK - connected, no 4-way handshake. Anything that does
+    /// not check is refused (55) and the station forgotten.
+    fn ft_reassociate(&mut self, at: usize, body: &[u8]) {
+        let Some(domain) = self.ft.as_ref() else { return };
+        let (mde, r0kh_id) = (domain.mde, domain.r0kh.borrow().id.clone());
+        let Some(roam) = self.clients[at].ft_roam.take() else { return };
+        let from = self.clients[at].mac;
+        let elements = frame::request_elements(body, true).ok();
+        let rsne = elements.and_then(|elements| elements.rsn_bytes()).map(<[u8]>::to_vec).unwrap_or_default();
+        let rsn = rsne.get(2..).and_then(|body| Rsn::parse(body).ok());
+        let fte_body = elements.and_then(|elements| elements.get(ft::FTE)).unwrap_or_default();
+        let fte = Fte::parse(fte_body).ok();
+        let mde_element = mde.to_element();
+        let checked = match (&rsn, &fte) {
+            (Some(rsn), Some(fte)) => {
+                let mut zeroed = [&[ft::FTE, fte_body.len() as u8][..], fte_body].concat();
+                zeroed[4..20].fill(0);
+                let mic = ft::mic(&roam.ptk.kck, &from, &self.bssid, ft::SEQUENCE_REQUEST, &rsne, &mde_element, &zeroed);
+                let suite_ok = rsn.akm.len() == 1 && self.rsn.get(2..).and_then(|body| Rsn::parse(body).ok()).is_some_and(|ours| ours.akm.contains(&rsn.akm[0])) && [element::AKM_FT_PSK, element::AKM_FT_8021X].contains(&rsn.akm[0]);
+                suite_ok
+                    && rsn.pmkids == [roam.r1.name]
+                    && elements.and_then(|elements| elements.get(ft::MDE)) == Some(&mde.body()[..])
+                    && fte.element_count == 3
+                    && fte.anonce == roam.anonce
+                    && fte.snonce == roam.snonce
+                    && fte.r1kh_id == Some(self.bssid)
+                    && fte.r0kh_id.as_deref() == Some(&r0kh_id[..])
+                    && crypto::ct::equal(&mic, &fte.mic)
+            }
+            _ => false,
+        };
+        let aid = at as u16 + 1;
+        let mut answer = self.management(subtype::REASSOC_RESPONSE, from);
+        answer.extend_from_slice(&(frame::CAPABILITY_ESS | frame::CAPABILITY_PRIVACY).to_le_bytes());
+        let (Some(rsn), true) = (rsn, checked) else {
+            answer.extend_from_slice(&INVALID_FTE.to_le_bytes());
+            answer.extend_from_slice(&0u16.to_le_bytes());
+            self.air.push_back(answer);
+            self.counters.ft_refused += 1;
+            self.clients.retain(|client| client.mac != from);
+            return;
+        };
+        let akm = if rsn.akm[0] == element::AKM_FT_PSK { Akm::FtPsk } else { Akm::Ft8021x };
+        let pmf = rsn.pmf() && self.pmf != Pmf::Off;
+        let beacons = elements.is_some_and(|elements| elements.beacon_protection()) && self.protects_beacons();
+        if let Some(igtk) = self.group.igtk.as_mut() {
+            igtk.ipn = self.bip_tx.ipn();
+        }
+        if let Some(bigtk) = self.group.bigtk.as_mut() {
+            bigtk.ipn = self.bigtk_tx.ipn();
+        }
+        let kek = roam.ptk.kek;
+        let gtk = ft::gtk_subelement(&kek, self.group.id, self.group.rsc, &self.group.key).ok();
+        let igtk = self.group.igtk.as_ref().filter(|_| pmf && !self.ft_without_igtk).and_then(|igtk| ft::igtk_subelement(&kek, igtk.id, igtk.ipn, &igtk.key).ok());
+        let bigtk = self.group.bigtk.as_ref().filter(|_| pmf && beacons).and_then(|bigtk| ft::igtk_subelement(&kek, bigtk.id, bigtk.ipn, &bigtk.key).ok());
+        let ours_rsne = named(&self.rsn, roam.r1.name);
+        let mut reply = Fte { element_count: 3, anonce: roam.anonce, snonce: roam.snonce, r1kh_id: Some(self.bssid), r0kh_id: Some(r0kh_id), gtk, igtk, bigtk, ..Fte::default() }.to_element().unwrap_or_default();
+        let mic = ft::mic(&roam.ptk.kck, &from, &self.bssid, ft::SEQUENCE_RESPONSE, &ours_rsne, &mde_element, &reply);
+        if let Some(field) = reply.get_mut(4..20) {
+            field.copy_from_slice(&mic);
+        }
+        answer.extend_from_slice(&0u16.to_le_bytes());
+        answer.extend_from_slice(&(aid | 0xc000).to_le_bytes());
+        let _ = element::push(&mut answer, element::RATES, &crate::station::RATES);
+        answer.extend_from_slice(&ours_rsne);
+        answer.extend_from_slice(&mde_element);
+        answer.extend_from_slice(&reply);
+        self.air.push_back(answer);
+        let theirs = [rsne, mde_element.clone()].concat();
+        let ours = [ours_rsne, mde_element].concat();
+        let mut authenticator = Authenticator::after_fast_transition(akm, roam.r1.key, self.bssid, from, &ours, &theirs, roam.ptk.clone(), &self.group);
+        if beacons {
+            authenticator = authenticator.with_beacon_protection();
+        }
+        let client = &mut self.clients[at];
+        client.aid = aid;
+        client.pmf = pmf;
+        client.tx = Some(Sender::new(&roam.ptk.tk, 0));
+        client.rx = Some(Receiver::new(&roam.ptk.tk));
+        client.authenticator = Some(authenticator);
+        client.phase = Phase::Connected;
+        self.counters.reassociations += 1;
+        self.counters.fast_transitions += 1;
+    }
+}
+
+/// An RSN element with its PMKID list `name` alone (FT's PMKR0Name or
+/// PMKR1Name).
+fn named(element: &[u8], name: [u8; 16]) -> Vec<u8> {
+    match element.get(2..).and_then(|body| Rsn::parse(body).ok()) {
+        Some(rsn) => Rsn { pmkids: alloc::vec![name], ..rsn }.to_element(),
+        None => element.to_vec(),
+    }
+}
+
 /// The simulated Enterprise network's certificates (k218-eap-1): the
 /// `tls` crate's test certificates (tls/tests/certs, made by its
 /// make-certs.sh) - test keys, guarding nothing. The server is
@@ -1339,8 +1698,25 @@ pub mod eap_test {
     /// The EAP server's settings at `now` (seconds since 1970), a client
     /// certificate required: Ed25519 ones under `CA`, or P-256 ones under
     /// `CLIENT_EC_CA` (k218-eap-2).
+    /// The RADIUS-like server's user for PEAP and TTLS (k218-auth-1): a
+    /// test account, written here and in the boot test - it guards
+    /// nothing.
+    pub const USER: &[u8] = b"bob@taaj.test";
+    pub const PASSWORD: &[u8] = b"taaj-radius-test";
+
+    /// The settings of the server for password networks (k218-auth-1):
+    /// PEAP first, TTLS on a Nak; its one user `USER`. No client
+    /// certificate asked for.
+    pub fn password_server(now: i64) -> eap::server::Config {
+        let mut config = server(now);
+        config.methods = alloc::vec![crate::tunnel::PEAP, crate::tunnel::TTLS];
+        config.users = alloc::vec![crate::tunnel::User { identity: USER.to_vec(), password: PASSWORD.to_vec() }];
+        config.required = false;
+        config
+    }
+
     pub fn server(now: i64) -> eap::server::Config {
-        eap::server::Config { chain: alloc::vec![SERVER.to_vec(), INTERMEDIATE.to_vec()], key: tls::ServerKey::Ed25519(*SERVER_SEED), client_ca: alloc::vec![CA.to_vec(), CLIENT_EC_CA.to_vec()], now, required: true }
+        eap::server::Config { chain: alloc::vec![SERVER.to_vec(), INTERMEDIATE.to_vec()], key: tls::ServerKey::Ed25519(*SERVER_SEED), client_ca: alloc::vec![CA.to_vec(), CLIENT_EC_CA.to_vec()], now, required: true, methods: alloc::vec![eap::TLS], users: Vec::new(), name: SERVER_NAME.as_bytes().to_vec() }
     }
 }
 
@@ -1744,11 +2120,16 @@ pub struct SimRadio {
     /// (k218-wifi-3: a station moving between two of one network); else
     /// `signal`, 6 dB weaker for each further one.
     signals: Vec<Option<i8>>,
+    /// The tests' attacker in between (k218-auth-1): each access point's
+    /// frame changed by it before the station hears it.
+    pub tamper: Option<fn(&mut Vec<u8>)>,
+    /// And each of the station's frames before the access points hear it.
+    pub tamper_sent: Option<fn(&mut Vec<u8>)>,
 }
 
 impl SimRadio {
     pub fn new(mac: Mac, ap: AccessPoint, clock: fn() -> u64) -> SimRadio {
-        SimRadio { mac, channel: 0, aps: alloc::vec![ap], clock, signal: -42, lose: Vec::new(), data_sent: 0, silent: Vec::new(), injected: VecDeque::new(), record: false, recorded: Vec::new(), signals: Vec::new() }
+        SimRadio { mac, channel: 0, aps: alloc::vec![ap], clock, signal: -42, lose: Vec::new(), data_sent: 0, silent: Vec::new(), injected: VecDeque::new(), record: false, recorded: Vec::new(), signals: Vec::new(), tamper: None, tamper_sent: None }
     }
 
     /// The access point at `index` heard with `signal` dBm from now on, or
@@ -1817,6 +2198,15 @@ impl Radio for SimRadio {
     }
 
     fn send(&mut self, frame: &[u8]) -> bool {
+        let mut changed;
+        let frame = match self.tamper_sent {
+            Some(tamper) => {
+                changed = frame.to_vec();
+                tamper(&mut changed);
+                &changed[..]
+            }
+            None => frame,
+        };
         if Header::parse(frame).is_ok_and(|header| header.control.kind() == Kind::Data) {
             self.data_sent += 1;
             if self.lose.contains(&self.data_sent) {
@@ -1843,7 +2233,10 @@ impl Radio for SimRadio {
             // Off its channel, or silenced, an access point is not heard.
             let heard = self.channel == ap.channel() && !silent[n];
             let rx = Rx { channel: self.channel, signal: signals[n] };
-            while let Some(frame) = ap.take_air() {
+            while let Some(mut frame) = ap.take_air() {
+                if let Some(tamper) = self.tamper {
+                    tamper(&mut frame);
+                }
                 if heard {
                     if record {
                         recorded.push(frame.clone());

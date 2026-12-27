@@ -183,7 +183,7 @@ fn from_network(to: Mac, from: Mac, payload: &[u8]) -> (Vec<u8>, Vec<u8>) {
 
 #[test]
 fn security_names_and_failures_in_words() {
-    let network = |rsn: Option<Vec<u8>>, privacy| Network { bssid: BSSID, ssid: b"caf\xc3\xa9\n".to_vec(), channel: 6, signal: -50, rsn, privacy, h2e: false, beacon_protection: false };
+    let network = |rsn: Option<Vec<u8>>, privacy| Network { bssid: BSSID, ssid: b"caf\xc3\xa9\n".to_vec(), channel: 6, signal: -50, rsn, privacy, h2e: false, beacon_protection: false, mde: None };
     let with = |akm: &[[u8; 4]]| Some(Rsn { akm: akm.to_vec(), ..Rsn::wpa2_psk() }.to_element());
     assert_eq!(network(with(&[AKM_SAE, AKM_PSK]), true).security(), "WPA2/WPA3-Personal");
     assert_eq!(network(with(&[AKM_SAE]), true).security(), "WPA3-Personal");

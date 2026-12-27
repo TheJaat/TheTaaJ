@@ -1,8 +1,8 @@
 # The `wlan` protocol
 
-*Version 4. Written by `tools/idl` from `idl/wlan.idl`.*
+*Version 5. Written by `tools/idl` from `idl/wlan.idl`.*
 
-Wi-Fi (K218, k218-sim-1), served by wlan, the station, on "wlan": networks found, joining one, leaving, and what it is doing. Its Ethernet frames go to the network service as any card's, on "nic.wlan". Answers are text, a line each; statuses: 0 OK, 1 NOT_FOUND (no network of that name answered), 2 WRONG_KEY (the 4-way handshake failed: the passphrase is probably wrong), 3 FAILED (the reason is the text), 4 BUSY (a scan or join is already running), 5 REFUSED (no request of this protocol, or a passphrase WPA2 does not allow). The passphrase is never said back or logged, and kept only when asked (JoinKeep), sealed by the keyring. Version 2 (k218-wifi-1): WPA3-Personal (SAE) networks are joined too, and networks are kept across boots - JoinKeep, Forget and Kept - in /var/wifi/networks, sealed with keyring.wifi's key wifi.networks; wlan joins the strongest network kept that it hears when it starts, or once the ring is unlocked. Version 3 (k218-wifi-2): open networks, joined only when asked for as open (JoinOpen), and the simulated radio's tests (Simulate); a connection that ends by itself is joined again, and 802.11w's management frame protection is used where the network offers it (Status says). Still version 3 (k218-wifi-3, no message changed): a Scan while connected scans without leaving; wlan roams by itself to a stronger access point of the network joined; beacon protection (BIGTK) is used where the network offers it; Simulate's actions forge-beacon and signal. Version 4 (k218-eap-1): WPA2/WPA3-Enterprise networks with EAP-TLS (JoinEnterprise) - the network's CA and server name pinned, the station's client certificate signed for by keyd (keyring.wifi's key wifi.eap.NAME), never seen by wlan.
+Wi-Fi (K218, k218-sim-1), served by wlan, the station, on "wlan": networks found, joining one, leaving, and what it is doing. Its Ethernet frames go to the network service as any card's, on "nic.wlan". Answers are text, a line each; statuses: 0 OK, 1 NOT_FOUND (no network of that name answered), 2 WRONG_KEY (the 4-way handshake failed: the passphrase is probably wrong), 3 FAILED (the reason is the text), 4 BUSY (a scan or join is already running), 5 REFUSED (no request of this protocol, or a passphrase WPA2 does not allow). The passphrase is never said back or logged, and kept only when asked (JoinKeep), sealed by the keyring. Version 2 (k218-wifi-1): WPA3-Personal (SAE) networks are joined too, and networks are kept across boots - JoinKeep, Forget and Kept - in /var/wifi/networks, sealed with keyring.wifi's key wifi.networks; wlan joins the strongest network kept that it hears when it starts, or once the ring is unlocked. Version 3 (k218-wifi-2): open networks, joined only when asked for as open (JoinOpen), and the simulated radio's tests (Simulate); a connection that ends by itself is joined again, and 802.11w's management frame protection is used where the network offers it (Status says). Still version 3 (k218-wifi-3, no message changed): a Scan while connected scans without leaving; wlan roams by itself to a stronger access point of the network joined; beacon protection (BIGTK) is used where the network offers it; Simulate's actions forge-beacon and signal. Version 4 (k218-eap-1): WPA2/WPA3-Enterprise networks with EAP-TLS (JoinEnterprise) - the network's CA and server name pinned, the station's client certificate signed for by keyd (keyring.wifi's key wifi.eap.NAME), never seen by wlan. Version 5 (k218-auth-1): Enterprise networks with a password (JoinPassword) - PEAP with MS-CHAPv2 inside, or EAP-TTLS with PAP or MS-CHAPv2 inside - the password sent only inside TLS to the server pinned; and 802.11r fast transition (FT-PSK, FT-802.1X) used where the network offers it, roams within its mobility domain made without a 4-way handshake (Status says).
 
 Numbers are little-endian. A `text8` or `bytes8` is a length in one byte, then that many bytes; a `text16` a length in two bytes, then that many; a `text` or `bytes` is the rest of the message; `words` the rest too, texts each ending in a zero byte.
 
@@ -137,6 +137,22 @@ Since version 4 (k218-eap-1): joins the Enterprise network `ssid` (802.1X, EAP-T
 | after | key | text8 |
 | after | ca_length | u16 |
 | after | certificates | bytes |
+
+Handles, in order: answer.
+
+## JoinPassword (request 11)
+
+Since version 5 (k218-auth-1): joins the Enterprise network `ssid` (802.1X) as `identity` with a password: `method` 1 PEAP (version 0, EAP-MS-CHAPv2 inside), 2 EAP-TTLS with PAP inside, 3 EAP-TTLS with MS-CHAPv2 inside. The network's server must show a certificate for `server_name` that chains to one of the CA certificates given: neither is optional, and the password goes nowhere until that certificate has been checked - then only inside TLS. `ca_and_password`: the CA certificates (DER, one after another) in its first `ca_length` bytes, the password (1 to 256 bytes) after them - never formatted, held by wlan for this join alone and wiped when the join ends, never said back or logged. Answered Answer as JoinEnterprise: OK; NOT_FOUND; FAILED with why (the server not the one pinned, the password refused, the server's MS-CHAPv2 proof wrong); REFUSED for settings that pin nothing, no password, or a method not 1-3. Not kept across boots, not joined again by itself.
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | (what it is) | u8 = 11 |
+| 1 | ssid | bytes8 |
+| after | identity | text8 |
+| after | server_name | text8 |
+| after | method | u8 |
+| after | ca_length | u16 |
+| after | ca_and_password | bytes (secret: never formatted) |
 
 Handles, in order: answer.
 

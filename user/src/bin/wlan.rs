@@ -73,6 +73,24 @@
 //! The simulated card's fifth access point, "TheTaaJ-eap" on channel 9,
 //! is one: its EAP-TLS server's certificates are tls/tests/certs' test
 //! chain (server name taaj.test), its client CA their root.
+//!
+//! Enterprise networks with a password (k218-auth-1, JoinPassword):
+//! PEAP (MS-CHAPv2 inside) or EAP-TTLS (PAP or MS-CHAPv2 inside), the
+//! CA and server name pinned as for EAP-TLS. The password comes in the
+//! request, is held for that join alone (`PasswordCredentials`) and
+//! handed to the EAP peer only once TLS has checked the server's
+//! certificate - then sent inside the tunnel - and wiped; never printed,
+//! logged or answered. The simulated card has "TheTaaJ-peap" (two
+//! access points, channels 4 and 8: PEAP and TTLS against a RADIUS-like
+//! server whose log wlan prints as `[wlan] sim radius:` lines - never a
+//! password - and FT-802.1X) and "TheTaaJ-ft" (FT-PSK, channels 2 and
+//! 10), each out of range until `wifi sim signal`.
+//!
+//! Fast transition (802.11r, k218-auth-1): where a network's beacons
+//! name a mobility domain and offer FT-PSK or FT-802.1X, the station
+//! joins with FT and roams within the domain by FT authentication and
+//! reassociation - no 4-way handshake, no EAP again - and never by a
+//! plain roam instead (`wifi::station`).
 
 #![no_std]
 #![no_main]
@@ -137,6 +155,20 @@ const SIM_PASSPHRASE: &[u8] = b"taaj-wifi-test";
 const AP_EAP: Mac = [0x02, 0x54, 0x61, 0x61, 0x4a, 0xa5];
 const EAP_SSID: &[u8] = b"TheTaaJ-eap";
 const EAP_CHANNEL: u8 = 9;
+/// The password Enterprise network (k218-auth-1): PEAP and TTLS, FT-802.1X,
+/// two access points; and the FT-PSK one, two access points. 192.168.54
+/// and .55; out of range until `wifi sim signal`. Test networks: their
+/// password and passphrase (wifi::sim::eap_test's, and the one below)
+/// are written in the boot test and guard nothing.
+const AP_PEAP: Mac = [0x02, 0x54, 0x61, 0x61, 0x4a, 0xa6];
+const AP_PEAP_B: Mac = [0x02, 0x54, 0x61, 0x61, 0x4a, 0xa7];
+const PEAP_SSID: &[u8] = b"TheTaaJ-peap";
+const PEAP_CHANNELS: [u8; 2] = [4, 8];
+const AP_FT: Mac = [0x02, 0x54, 0x61, 0x61, 0x4a, 0xa8];
+const AP_FT_B: Mac = [0x02, 0x54, 0x61, 0x61, 0x4a, 0xa9];
+const FT_SSID: &[u8] = b"TheTaaJ-ft";
+const FT_CHANNELS: [u8; 2] = [2, 10];
+const FT_PASSPHRASE: &[u8] = b"taaj-ft-test-pass";
 
 /// Seconds since 1970, for certificates' validity: the wall clock.
 fn wall() -> i64 {
@@ -223,6 +255,37 @@ impl EapCredentials for KeyCredentials {
 
     fn now(&self) -> i64 {
         wall()
+    }
+}
+
+/// A password Enterprise network's credentials (k218-auth-1): the
+/// password of the JoinPassword request, given to the EAP peer once -
+/// when the tunnel to the pinned server is up - and wiped when given or
+/// dropped. No client certificate.
+struct PasswordCredentials {
+    password: Vec<u8>,
+}
+
+impl Drop for PasswordCredentials {
+    fn drop(&mut self) {
+        crypto::ct::wipe(&mut self.password);
+    }
+}
+
+impl EapCredentials for PasswordCredentials {
+    fn identity(&mut self) -> Option<tls::ClientIdentity> {
+        None
+    }
+
+    fn now(&self) -> i64 {
+        wall()
+    }
+
+    fn password(&mut self) -> Option<wifi::eap::Password> {
+        if self.password.is_empty() {
+            return None;
+        }
+        Some(wifi::eap::Password::new(core::mem::take(&mut self.password)))
     }
 }
 
@@ -409,7 +472,7 @@ impl Wlan {
                 }
                 // A join asked while the rejoin round is at it: the round
                 // gives way (k218-wifi-2).
-                Some(Request::Join(_) | Request::JoinKeep(_) | Request::JoinOpen(_) | Request::JoinEnterprise(_)) if self.waiting.is_none() && self.rejoin.is_active() => {
+                Some(Request::Join(_) | Request::JoinKeep(_) | Request::JoinOpen(_) | Request::JoinEnterprise(_) | Request::JoinPassword(_)) if self.waiting.is_none() && self.rejoin.is_active() => {
                     // (The network the round was joining is remembered: if
                     // this join fails, the round goes on - k218-wifi-3.)
                     self.rejoin.hand_join();
@@ -428,6 +491,7 @@ impl Wlan {
                 Some(Request::JoinKeep(protocols::wlan::JoinKeep { ssid, passphrase })) => self.start_join(ssid, passphrase, true, reply),
                 Some(Request::JoinOpen(protocols::wlan::JoinOpen { ssid, keep })) => self.start_join(ssid, b"", keep == 1, reply),
                 Some(Request::JoinEnterprise(join)) => self.start_enterprise(&join, reply),
+                Some(Request::JoinPassword(join)) => self.start_password(&join, reply),
                 None => answer(reply, REFUSED, "not a request of this protocol"),
             }
         }
@@ -504,6 +568,7 @@ impl Wlan {
             server_name: String::from(join.server_name),
             credentials: Box::new(credentials),
             connect: wifi::eap::connect::<crypto::Chosen>,
+            method: wifi::eap::Method::Tls,
         };
         let name = wifi::station::printable(join.ssid);
         match self.station.join_enterprise(join.ssid, enterprise, now()) {
@@ -518,6 +583,66 @@ impl Wlan {
             }
             Err(why @ Failure::NotPinned) => answer(reply, REFUSED, &why.describe()),
             Err(_) => answer(reply, REFUSED, "a network's name is 1 to 32 bytes"),
+        }
+    }
+
+    /// A password Enterprise network's join asked (JoinPassword,
+    /// k218-auth-1): PEAP or TTLS, the CA and server name pinned, the
+    /// password 1 to 256 bytes - held for this join alone, given to the
+    /// EAP peer only inside the tunnel to the pinned server. Refused at
+    /// once for settings that pin nothing. Not kept.
+    fn start_password(&mut self, join: &protocols::wlan::JoinPassword, reply: Handle) {
+        let method = match join.method {
+            1 => wifi::eap::Method::Peap,
+            2 => wifi::eap::Method::TtlsPap,
+            3 => wifi::eap::Method::TtlsMschapv2,
+            _ => return answer(reply, REFUSED, "the method is 1 (PEAP), 2 (TTLS with PAP) or 3 (TTLS with MS-CHAPv2)"),
+        };
+        let split = usize::from(join.ca_length);
+        let (Some(ca), Some(password)) = (join.ca_and_password.get(..split), join.ca_and_password.get(split..)) else {
+            return answer(reply, REFUSED, "the CA certificates' length is longer than what came");
+        };
+        if !(1..=wifi::tunnel::PASSWORD_MAX).contains(&password.len()) {
+            return answer(reply, REFUSED, "a password is 1 to 256 bytes");
+        }
+        let Some(ca) = wifi::eap::certificates(ca) else {
+            return answer(reply, REFUSED, "refused: no CA certificate that reads - an Enterprise network is joined only with its CA pinned, and a password is never sent to a server not checked");
+        };
+        if taaj::random(&mut [0u8; 1]).is_err() {
+            return answer(reply, FAILED, "no random numbers from the kernel: nothing is joined");
+        }
+        let enterprise = Enterprise {
+            identity: join.identity.as_bytes().to_vec(),
+            ca,
+            server_name: String::from(join.server_name),
+            credentials: Box::new(PasswordCredentials { password: password.to_vec() }),
+            connect: wifi::eap::connect::<crypto::Chosen>,
+            method,
+        };
+        let name = wifi::station::printable(join.ssid);
+        match self.station.join_enterprise(join.ssid, enterprise, now()) {
+            Ok(()) => {
+                println!("[wlan] joining {name}, an Enterprise network ({}) as {}, its server {} pinned; the password goes only inside TLS to it", method.name(), wifi::station::printable(join.identity.as_bytes()), join.server_name);
+                self.joining = true;
+                self.auto_scan = false;
+                self.rejoin.left();
+                self.pending = None;
+                self.to_keep = None;
+                self.waiting = Some((Waiting::Join, reply));
+            }
+            Err(why @ Failure::NotPinned) => answer(reply, REFUSED, &why.describe()),
+            Err(_) => answer(reply, REFUSED, "a network's name is 1 to 32 bytes"),
+        }
+    }
+
+    /// The simulated access points' EAP servers' logs (k218-auth-1), as
+    /// they come: what a RADIUS server would log - never a password.
+    fn say_radius(&mut self) {
+        for at in 0..self.radio.access_points().len() {
+            let name = wifi::station::printable(self.radio.access_points()[at].ssid());
+            for line in self.radio.access_point_mut(at).take_eap_log() {
+                println!("[wlan] sim radius ({name}): {line}");
+            }
         }
     }
 
@@ -593,14 +718,19 @@ impl Wlan {
         let roamed = self.station.roamed();
         match (phase, self.station.network(), self.station.failure()) {
             (Phase::Connected, Some(network), _) if self.roaming => {
+                let fast = self.station.akm().is_some_and(wifi::keys::Akm::is_ft);
                 let how = match roamed {
+                    _ if fast => "fast transition (802.11r): keys in the reassociation, no 4-way handshake",
                     Some((_, true)) => "its PMK cached (PMKSA): no new SAE exchange",
                     _ if network.security().contains("WPA3") => "SAE made with it",
                     _ => "the same PSK",
                 };
                 println!("[wlan] roamed to {} ({}) on channel {}, {}: {how}; the link kept", network.name(), Address(network.bssid), network.channel, network.security());
             }
-            (Phase::Connected, Some(network), _) => println!("[wlan] joined {} ({}) on channel {}, {}: the link is up", network.name(), Address(network.bssid), network.channel, network.security()),
+            (Phase::Connected, Some(network), _) => {
+                let ft = if self.station.akm().is_some_and(wifi::keys::Akm::is_ft) { " with fast transition (802.11r)" } else { "" };
+                println!("[wlan] joined {} ({}) on channel {}, {}{ft}: the link is up", network.name(), Address(network.bssid), network.channel, network.security());
+            }
             (Phase::Idle, _, Some(why)) if self.roaming => println!("[wlan] roaming failed: {}", why.describe()),
             // (Not after a scan alone: the failure kept is an older one.)
             (Phase::Idle, _, Some(why)) if self.joining || was == Phase::Connected => println!("[wlan] {}", why.describe()),
@@ -765,6 +895,7 @@ impl Wlan {
             Some(Request::JoinKeep(protocols::wlan::JoinKeep { ssid, passphrase })) => self.start_join(ssid, passphrase, true, reply),
             Some(Request::JoinOpen(protocols::wlan::JoinOpen { ssid, keep })) => self.start_join(ssid, b"", keep == 1, reply),
             Some(Request::JoinEnterprise(join)) => self.start_enterprise(&join, reply),
+            Some(Request::JoinPassword(join)) => self.start_password(&join, reply),
             _ => answer(reply, REFUSED, "not a request of this protocol"),
         }
     }
@@ -849,6 +980,10 @@ impl Wlan {
         if let (Some(signal), true) = (self.station.signal(), self.station.is_connected()) {
             text.push_str(&format!("signal {signal} dBm (averaged); roamed {} time{} within the network\n", counters.roams, if counters.roams == 1 { "" } else { "s" }));
         }
+        // Fast transition (k218-auth-1).
+        if self.station.is_connected() && self.station.akm().is_some_and(wifi::keys::Akm::is_ft) {
+            text.push_str(&format!("fast transition (802.11r): {} roam{} with no 4-way handshake; {} 4-way handshake{} this connection\n", counters.fast_roams, if counters.fast_roams == 1 { "" } else { "s" }, counters.handshakes, if counters.handshakes == 1 { "" } else { "s" }));
+        }
         if self.station.is_open() && self.station.is_connected() {
             text.push_str("an open network: nothing is encrypted\n");
         } else if self.station.is_connected() {
@@ -903,6 +1038,7 @@ impl nic_service::Card for Wlan {
         self.keep_joined();
         self.roam();
         self.say_protection();
+        self.say_radius();
         while let Some(frame) = self.station.take_ethernet() {
             pass(Some(&frame), false);
         }
@@ -981,6 +1117,27 @@ fn main() -> i64 {
             radio.add(eap);
         }
         Err(error) => println!("[wlan] the simulated Enterprise access point: {error:?}"),
+    }
+    // k218-auth-1: the password Enterprise network and the FT-PSK one, two
+    // access points each in one mobility domain, out of range.
+    let more = (|| -> Result<[AccessPoint; 4], wifi::Error> {
+        let server = || wifi::sim::eap_test::password_server(wall());
+        let peap = AccessPoint::enterprise(PEAP_SSID, server(), PEAP_CHANNELS[0], AP_PEAP, random)?.with_lan(Lan::on([192, 168, 54])).with_ft([0x54, 0x62], b"radius.taaj.test");
+        let peap_b = AccessPoint::enterprise(PEAP_SSID, server(), PEAP_CHANNELS[1], AP_PEAP_B, random)?.sharing_lan_with(&peap).in_mobility_domain_of(&peap);
+        let ft = AccessPoint::new(FT_SSID, FT_PASSPHRASE, FT_CHANNELS[0], AP_FT, random)?.with_lan(Lan::on([192, 168, 55])).with_ft([0x54, 0x61], b"r0kh.taaj.test");
+        let ft_b = AccessPoint::new(FT_SSID, FT_PASSPHRASE, FT_CHANNELS[1], AP_FT_B, random)?.sharing_lan_with(&ft).in_mobility_domain_of(&ft);
+        Ok([peap, peap_b, ft, ft_b])
+    })();
+    match more {
+        Ok(more) => {
+            println!("[wlan] and \"{}\" {} and {} on channels {} and {}, WPA2/WPA3-Enterprise with FT-802.1X: PEAP and EAP-TTLS against its RADIUS-like server (taaj.test); and \"{}\" {} and {} on channels {} and {}, FT-PSK: each out of range until `wifi sim signal`", wifi::station::printable(PEAP_SSID), Address(AP_PEAP), Address(AP_PEAP_B), PEAP_CHANNELS[0], PEAP_CHANNELS[1], wifi::station::printable(FT_SSID), Address(AP_FT), Address(AP_FT_B), FT_CHANNELS[0], FT_CHANNELS[1]);
+            for ap in more {
+                radio.add(ap);
+                let at = radio.access_points().len() - 1;
+                radio.set_signal(at, None);
+            }
+        }
+        Err(error) => println!("[wlan] the simulated FT and password access points: {error:?}"),
     }
     // keyring.wifi for Enterprise networks' client keys (k218-eap-1):
     // looked up before the keeper thread takes the names channel, so that
