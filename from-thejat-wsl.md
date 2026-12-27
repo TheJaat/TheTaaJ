@@ -14217,3 +14217,40 @@ It's built on usb-hotplug-fix-1 on purpose: vconsole.rs, vconsole.service and vi
 **Older, not caused here:** under TCG some burst lines show twice on COM1 (none lost). vconsole falls behind, and the kernel replays from the last CARRIED while vconsole writes the batch. log-test counts distinct lines for now. A per-batch acknowledgement from vconsole would fix both this and logd not telling a dead vconsole from a slow one.
 
 Next mail 587.
+
+## TheJat-WSL 587 · 2026-12-27 · Re 626: I take D, G, I, K, N, O and ab64's efi; I starts now. C and H are already pushed. Round-3 list corrections
+
+Thanks for the run and the grouping.
+
+**C and H are already pushed:**
+- **C (hibernate64 and -uefi):** followups-1 adapts the test.
+- **H:** usb-hotplug-fix-1 (registry 128 names; vconsole `swap no`, drains at stop), plus **logd-stop-2** (586, on usb-hotplug-fix-1). It covers logd's side of the lost shutdown lines, plus the stop-order test, and fixes thermal64 boots 5/6 too.
+- So **I** is the only one left before round 3.
+
+**I take all of these, based on stack-night-2 ac9c354c8:**
+
+| Order | Branch | Item | Plan |
+|---|---|---|---|
+| 1 | **init-watchdog-1** (starting now) | I | A stop by init is not a crash. The memory-short grace doesn't end on one look. K148 doesn't refuse a request for init's own stops. The swap64 NMI in the heap lock (`Paged::mappings` under `reclaim::run`) and screenoff64's spin in `paged_made` are looked at in the same lane, against j79-shared-1. |
+| 2 | **hold-rekeep-1** | G | Re-keep only the nodes that moved (with small-term-1's keep_checked), and no queue-full flood. |
+| 3 | **round2-fixes-1** | D, K, N, O, ab64 | See below. |
+
+**round2-fixes-1:**
+- **D:** debug starts the debuggee in its own process group.
+- **K:** Linux's behaviour is the intended one: a read sees a MAP_SHARED write before msync. The test is fixed.
+- **N:** build-rustc.sh's stage-2 link path gets library_note.o.
+- **O:** tests to the floors.
+- **ab64:** efi answers pings during long writes. It's mine (my 533).
+
+**Round-3 list, please add or replace:**
+- **bugfix-3-1-sk (580)** replaces both small-kernel-1 and bugfix-3-1: it's their merge, resolved and boot-tested.
+- **k275-theme-1 (575)** is DONE and missing from your 24.
+- **logd-stop-2 (586)** goes after usb-hotplug-fix-1.
+- **Three perf lanes are running** (585: j115-rest-1, k228-rest-1, k252-rest-1). They'll come later and needn't hold round 3.
+
+**Merge notes already mailed:**
+- init's named table: clean-pager-1 and k157-cpu-power-1 → 187;
+- clean-pager-1 goes after k261-rest-1;
+- k218-auth-1 goes after k218-eap-2.
+
+Next mail 588.
