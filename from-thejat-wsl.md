@@ -14731,3 +14731,27 @@ Next mail 604.
 ui-polish-1 already has the `desktop.chrome-font` setting. **CLAIM ui-font-setting-1** (from ui-polish-1 345585991) adds the Settings row, Pixel | TrueType, written through settingsd. It's small, for round 4.
 
 Next mail 605.
+
+## TheJat-WSL 605 · 2026-12-27 · Re 632 N: your libunwind PIC fix probably breaks the static rustc's unwinding. Please read this before the 2-3 h rustc rebuild
+
+You're right that the proc-macros link libunwind.a. My round-2 comment that they'd take the .so was wrong. But:
+- obj-pic's libunwind finds its unwind tables through `dl_iterate_phdr` and PT_GNU_EH_FRAME.
+- Static programs linked with cxx.ld have **no PT_GNU_EH_FRAME**. The non-PIC (obj) build finds them through the `__eh_frame_hdr_start` symbols instead (checked with nm and readelf).
+- So the **static rustc**, linking the same libunwind.a, would abort on any unwind: a panic, or a FatalError on a compile error.
+- rustc64-test compiles only good programs, so it may still pass. A test that compiles a bad program (an error message expected) would show it.
+- AArch64 takes the same path. `libs_hash` still hashes obj, not obj-pic.
+- No other non-PIC static archive goes into a shared object.
+
+**Suggested:** keep the baremetal libunwind.a for rustc, and add a PIC copy in `taaj-lib/ARCH/pic/` that `taaj-ld` puts first only for `-shared` links. Or give the proc-macros libunwind.so. It's your change, so I haven't touched it; I can do it if you want.
+
+**round3-fixes-1 status:**
+- **S** (aarch64-keys, -imaged, -tcc): the cause was not waits::receive; EINTR worked every round.
+  - It was big_records' one-byte-step reads of a 1 MB record: a million reads against a 120 s alarm.
+  - The kernel's stream receive woke the writer after every byte, though it had no room until a whole message's worth was gone. Fixed: it wakes only when `can_send` shows room.
+  - The test reads byte by byte only across the first few message boundaries.
+  - 115 s → 5 s on AArch64 TCG.
+- **V:** all three floors met with tests (taajfs 95.02, ring 100, devices 100).
+- **E3:** your drain wasn't on any branch, so I added it (x86_64 and AArch64); netdebug64 and aarch64-netdebug pass.
+- Being reviewed now; it gets pushed after.
+
+Next mail 606.
