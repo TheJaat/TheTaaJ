@@ -333,9 +333,9 @@ fn one_zone_alone_is_driven_as_before() {
     }
     let state = |control: u64, rpm: u64| acpi_thermal::FanState { control, trip: 0xFFFF_FFFF, rpm, noise: 0, milliwatts: 0 };
     for speeds in [
-        acpi_thermal::FanSpeeds { fine_grain: false, step: 1, states: std::vec![state(5, 0), state(7, 900), state(6, 1800), state(9, 2700)] },
-        acpi_thermal::FanSpeeds { fine_grain: false, step: 1, states: std::vec![state(4, 1000)] },
-        acpi_thermal::FanSpeeds { fine_grain: true, step: 3, states: Vec::new() },
+        acpi_thermal::FanSpeeds { fine_grain: false, step: 1, states: std::vec![state(5, 0), state(7, 900), state(6, 1800), state(9, 2700)], low_speed_notify: false },
+        acpi_thermal::FanSpeeds { fine_grain: false, step: 1, states: std::vec![state(4, 1000)], low_speed_notify: false },
+        acpi_thermal::FanSpeeds { fine_grain: true, step: 3, states: Vec::new(), low_speed_notify: false },
     ] {
         for n in 1..=4 {
             for r in 0..=n {
@@ -345,7 +345,7 @@ fn one_zone_alone_is_driven_as_before() {
         }
         assert_eq!(speeds.level(None), speeds.control(speeds.speed(None)));
     }
-    assert_eq!([None, Some((2, 3)), Some((1, 3)), Some((0, 3))].map(|d| acpi_thermal::FanSpeeds { fine_grain: false, step: 1, states: std::vec![state(5, 0), state(7, 900), state(6, 1800), state(9, 2700)] }.level(d)), [5, 7, 6, 9], "states by speed, not by control");
+    assert_eq!([None, Some((2, 3)), Some((1, 3)), Some((0, 3))].map(|d| acpi_thermal::FanSpeeds { fine_grain: false, step: 1, states: std::vec![state(5, 0), state(7, 900), state(6, 1800), state(9, 2700)], low_speed_notify: false }.level(d)), [5, 7, 6, 9], "states by speed, not by control");
 }
 
 /// `Method (NAME) { Store (One/Zero, _STA) }`: a power resource that
@@ -1043,8 +1043,69 @@ fn four_fan_states_across_three_active_levels() {
     }
     assert_eq!(levels, [(0, Some(0)), (1, Some(1800)), (2, Some(3600)), (3, Some(5400)), (2, Some(3600)), (1, Some(1800)), (0, Some(0))]);
     // Fine grain over the same three levels: 100 x (levels - index) / levels.
-    let fine = acpi_thermal::FanSpeeds { fine_grain: true, step: 1, states: Vec::new() };
+    let fine = acpi_thermal::FanSpeeds { fine_grain: true, step: 1, states: Vec::new(), low_speed_notify: false };
     assert_eq!([None, Some((2, 3)), Some((1, 3)), Some((0, 3))].map(|d| fine.level(d)), [0, 34, 67, 100]);
+}
+
+/// `Method (_FSL, 1) { Store (Arg0, LVL_) Notify (\_SB_.FAN1, 0x80) }`:
+/// a fan whose firmware says each change of state (k243-sensors-1).
+fn fsl_notifying() -> Vec<u8> {
+    let mut out = std::vec![0x14];
+    out.extend(sized([&b"_FSL"[..], &[0x01, 0x70, 0x68], b"LVL_", &[0x86, b'\\', 0x2E], b"_SB_FAN1", &[0x0A, 0x80]].concat()));
+    out
+}
+
+#[test]
+fn a_fan_whose_fps_names_its_levels_and_that_notifies() {
+    // k243-sensors-1: _FPS's trip point field and _FIF's low speed
+    // notification, end to end - the zone's _AC1 on runs the fan at the
+    // state naming _AC1 (1200 RPM), not the proportional guess (2400);
+    // _FSL's Notify 0x80 is sorted to the fan, _FST read again, and a
+    // speed under the state's said.
+    let state = |control: u64, trip: u64, rpm: u64| package(&[int(control), int(trip), int(rpm), int(300), int(rpm / 2)]);
+    let mut aml = firmware(&[device(
+        "FAN1",
+        &[
+            name("_HID", string("PNP0C0B")),
+            name("_FIF", package(&[int(0), int(0), int(1), int(1)])),
+            name("_FPS", package(&[int(0), state(3, 0, 4800), state(0, 0xFFFF_FFFF, 0), state(2, 0xFFFF_FFFF, 2400), state(1, 1, 1200)])),
+            name("LVL_", int(0)),
+            fsl_notifying(),
+            name("_FST", package(&[int(0), int(1), int(600)])),
+        ],
+    )]);
+    let host = &mut Nothing;
+    let speeds = acpi_thermal::read_fan_speeds(&mut aml, "\\_SB_.FAN1", host).unwrap().unwrap();
+    assert!(speeds.low_speed_notify && !speeds.fine_grain);
+    assert_eq!(speeds.states.iter().map(|s| s.trip).collect::<Vec<_>>(), [acpi_thermal::NO_TRIP, 1, acpi_thermal::NO_TRIP, 0], "the trips kept with their states, slowest first");
+    let fan = || String::from("\\_SB_.FAN1");
+    let zone = |t| acpi_thermal::Zone { path: "\\_TZ_.TZ00".into(), temperature: Some(t), active: std::vec![(3332, std::vec![fan()]), (3182, std::vec![fan()])], ..Default::default() };
+    let mut p = acpi_thermal::Policy { variable: std::vec![fan()], ..Default::default() };
+    let mut set = Vec::new();
+    for t in [3000, 3232, 3432, 3232, 3000] {
+        let z = zone(t);
+        for action in p.step(&z) {
+            let acpi_thermal::Action::FanSpeed(device, demand) = action else { panic!("{action:?}") };
+            let level = speeds.control(speeds.speed_at(demand, acpi_thermal::level_of(&z.active, &device, demand)));
+            acpi_thermal::set_fan_level(&mut aml, &device, level, host).unwrap();
+            set.push(level);
+        }
+    }
+    // 27 °C none on: the slowest; 50 °C _AC1: control 1 (the guess, rank
+    // 1 of 2 over four states, would be control 2); 70 °C _AC0: 3; back.
+    assert_eq!(set, [0, 1, 3, 1, 0]);
+    // Each _FSL notified the fan; sorted to it once.
+    assert_eq!(aml.notified.len(), 5);
+    let fans = [fan()];
+    let notices = crate::acpi_notify::sort(&mut aml.notified, &crate::acpi_notify::Watched { fans: &fans, ..Default::default() });
+    assert_eq!(notices.fans, [0]);
+    assert!(aml.notified.is_empty());
+    let status = acpi_thermal::fan_status(&mut aml, "\\_SB_.FAN1", host);
+    assert_eq!(status, Some((1, Some(600))));
+    assert_eq!(
+        acpi_thermal::fan_notice(Some(&speeds), Some(1), status).as_deref(),
+        Some("level 1, 600 RPM - slower than its state's 1200 RPM (the firmware's low speed notification, _FIF)")
+    );
 }
 
 fn buffer(bytes: &[u8]) -> Vec<u8> {

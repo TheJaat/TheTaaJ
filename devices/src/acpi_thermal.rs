@@ -24,7 +24,12 @@
 //! and below the coolest it runs at its slowest state (or 0 % with fine
 //! grain control) - `FanSpeeds::level` says how. `_FST` is read after
 //! each change, for the speed it really runs at. A fan without them is
-//! switched on and off as before.
+//! switched on and off as before. Where `_FPS`'s states name the active
+//! level they go with (their trip point field), that level runs the fan
+//! at the state that names it, not at the proportional guess
+//! (`FanSpeeds::speed_at`, k243-sensors-1); a fan's Notify 0x80 has
+//! `_FST` read again and said (`fan_notice`), and `sysinfo` shows each
+//! fan power drives (`encode_thermal`).
 //!
 //! A fan listed by several zones (fan-shared-1): each zone's policy says
 //! what it wants of the fan, with its own hysteresis; the fan runs as
@@ -309,7 +314,134 @@ pub fn encode_zones(zones: &[Zone]) -> Vec<u8> {
 /// `encode_zones`'s bytes read back: each zone's path, temperature and
 /// trips (the rest of `Zone` left empty). None if they are not exactly
 /// that - short, long, a count over ZONES_TOLD_MAX, a path not UTF-8.
+/// The fans' part `encode_thermal` may add after them is read and
+/// checked too (k243-sensors-1), and left out.
 pub fn decode_zones(bytes: &[u8]) -> Option<Vec<Zone>> {
+    decode_thermal(bytes).map(|(zones, _)| zones)
+}
+
+/// The most fans one answer to power's Thermal carries: 16 of the
+/// longest paths (255 bytes) after ZONES_TOLD_MAX of them still fit a
+/// message (16 KiB): 8705 + 1 + 16 x 265 = 12946 bytes.
+pub const FANS_TOLD_MAX: usize = 16;
+
+/// A fan as `sysinfo` shows it (k243-sensors-1): what power last did
+/// with it and what it last said of itself.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FanTold {
+    pub path: String,
+    /// On or off as power last set it; None before power drove it (as
+    /// the firmware left it).
+    pub on: Option<bool>,
+    /// Driven by speed (fan-speed-1), and then in percent (`_FIF`'s fine
+    /// grain control) or by `_FPS` state.
+    pub variable: bool,
+    pub fine_grain: bool,
+    /// The level `_FSL` was last given.
+    pub level: Option<u64>,
+    /// Its speed in RPM, as `_FST` last said (or its `_FPS` state's).
+    pub rpm: Option<u64>,
+}
+
+/// `encode_zones`'s bytes, then - only where power drives a fan - the
+/// fans (k243-sensors-1): a count (1 to FANS_TOLD_MAX), then each fan's
+/// path (a length byte, then its bytes; cut at 255), a byte of flags
+/// (bit 0 driven, bit 1 on, bit 2 variable, bit 3 fine grain) and two
+/// little-endian u32s, its level and its RPM, NOT_GIVEN for None. With
+/// no fan the bytes are `encode_zones`'s alone, as before, so a reader
+/// of before still reads every answer of a machine without fans.
+pub fn encode_thermal(zones: &[Zone], fans: &[FanTold]) -> Vec<u8> {
+    let mut out = encode_zones(zones);
+    let told = &fans[..fans.len().min(FANS_TOLD_MAX)];
+    if told.is_empty() {
+        return out;
+    }
+    out.push(told.len() as u8);
+    let field = |v: Option<u64>| v.and_then(|v| u32::try_from(v).ok()).unwrap_or(NOT_GIVEN);
+    for fan in told {
+        let path = &fan.path.as_bytes()[..fan.path.len().min(255)];
+        out.push(path.len() as u8);
+        out.extend_from_slice(path);
+        let flags = u8::from(fan.on.is_some()) | u8::from(fan.on == Some(true)) << 1 | u8::from(fan.variable) << 2 | u8::from(fan.fine_grain) << 3;
+        out.push(flags);
+        out.extend_from_slice(&field(fan.level).to_le_bytes());
+        out.extend_from_slice(&field(fan.rpm).to_le_bytes());
+    }
+    out
+}
+
+/// `encode_thermal`'s bytes read back: the zones, and the fans (none
+/// where the bytes end after the zones). None if they are not exactly
+/// that: a fan count of 0 or over FANS_TOLD_MAX, a fan cut short, a
+/// flag not known, a path not UTF-8, a byte left over.
+pub fn decode_thermal(bytes: &[u8]) -> Option<(Vec<Zone>, Vec<FanTold>)> {
+    let (zones, rest) = zones_from(bytes)?;
+    let Some((&count, mut rest)) = rest.split_first() else { return Some((zones, Vec::new())) };
+    if count == 0 || usize::from(count) > FANS_TOLD_MAX {
+        return None;
+    }
+    let mut fans = Vec::new();
+    for _ in 0..count {
+        let (&length, after) = rest.split_first()?;
+        let length = usize::from(length);
+        if after.len() < length + 9 {
+            return None;
+        }
+        let path = core::str::from_utf8(&after[..length]).ok()?;
+        let flags = after[length];
+        if flags & !0x0F != 0 || (flags & 1 == 0 && flags & 2 != 0) {
+            return None;
+        }
+        let value = |at: usize| {
+            let v = u32::from_le_bytes([after[at], after[at + 1], after[at + 2], after[at + 3]]);
+            (v != NOT_GIVEN).then_some(u64::from(v))
+        };
+        fans.push(FanTold {
+            path: path.into(),
+            on: (flags & 1 != 0).then_some(flags & 2 != 0),
+            variable: flags & 4 != 0,
+            fine_grain: flags & 8 != 0,
+            level: value(length + 1),
+            rpm: value(length + 5),
+        });
+        rest = &after[length + 9..];
+    }
+    rest.is_empty().then_some((zones, fans))
+}
+
+/// What `sysinfo` says of one fan (k243-sensors-1): "\_SB_.FAN1 on,
+/// level 1 (1150 RPM)", "\_SB_.FAN0 off", "\_SB_.FAN2 on, 70 %",
+/// "\_SB_.FAN3 as the firmware left it".
+pub fn fan_line(fan: &FanTold) -> String {
+    let mut line = match fan.on {
+        None => return alloc::format!("{} as the firmware left it", fan.path),
+        Some(true) => alloc::format!("{} on", fan.path),
+        Some(false) => alloc::format!("{} off", fan.path),
+    };
+    if fan.on == Some(true) && fan.variable {
+        match (fan.level, fan.fine_grain) {
+            (Some(level), true) => line.push_str(&alloc::format!(", {level} %")),
+            (Some(level), false) => line.push_str(&alloc::format!(", level {level}")),
+            (None, _) => {}
+        }
+        if let Some(rpm) = fan.rpm {
+            line.push_str(&alloc::format!(" ({rpm} RPM)"));
+        }
+    }
+    line
+}
+
+/// `sysinfo`'s lines under its Temperature line: the zones
+/// (`zones_lines`), then a line a fan power drives - none where it
+/// drives none, as before.
+pub fn thermal_lines(zones: &[Zone], fans: &[FanTold]) -> Vec<String> {
+    let mut lines = zones_lines(zones);
+    lines.extend(fans.iter().map(|fan| alloc::format!("  fan          {}", fan_line(fan))));
+    lines
+}
+
+/// The zones at the start of `bytes`, and what follows them.
+fn zones_from(bytes: &[u8]) -> Option<(Vec<Zone>, &[u8])> {
     let (&count, mut rest) = bytes.split_first()?;
     if usize::from(count) > ZONES_TOLD_MAX {
         return None;
@@ -331,7 +463,7 @@ pub fn decode_zones(bytes: &[u8]) -> Option<Vec<Zone>> {
         zones.push(Zone { path: path.into(), temperature, critical, hot, passive, ..Zone::default() });
         rest = &after[length + 16..];
     }
-    rest.is_empty().then_some(zones)
+    Some((zones, rest))
 }
 
 /// What `sysinfo` says of one zone (sysinfo-thermal-1): its path and
@@ -644,6 +776,22 @@ pub struct FanSpeeds {
     /// `_FPS`'s states, slowest first (sorted: firmware lists them in
     /// any order).
     pub states: Vec<FanState>,
+    /// `_FIF`'s low speed notification support (k243-sensors-1): the
+    /// firmware notifies the fan (0x80) when it runs slower than it
+    /// should - a blocked or worn fan.
+    pub low_speed_notify: bool,
+}
+
+/// `_FPS`'s trip point field where a state goes with no active level.
+pub const NO_TRIP: u64 = 0xFFFF_FFFF;
+
+/// The active level (`_ACx`'s x) behind `demand` (`Action::FanSpeed`'s
+/// rank among the levels listing `fan`, hottest first) - what `_FPS`'s
+/// trip point field names (k243-sensors-1). None for no demand, or a
+/// rank no level listing the fan has.
+pub fn level_of(active: &[(u64, Vec<String>)], fan: &str, demand: Option<(usize, usize)>) -> Option<usize> {
+    let (rank, _) = demand?;
+    active.iter().enumerate().filter(|(_, (_, fans))| fans.iter().any(|f| f == fan)).map(|(x, _)| x).nth(rank)
 }
 
 impl FanSpeeds {
@@ -661,6 +809,32 @@ impl FanSpeeds {
         self.control(self.speed(demand))
     }
 
+    /// `speed`, but by `_FPS`'s trip point field where the firmware
+    /// fills it in (k243-sensors-1; fan-speed-1 left the field read but
+    /// unused): with active level `level` (`level_of`) on, the state
+    /// that names it - the fastest of them, if several do - rather than
+    /// the proportional guess. A level no state names, or a firmware
+    /// that leaves every field at NO_TRIP, falls back to `speed`. With
+    /// fine grain control the state's control is a percent (ACPI 6.5
+    /// 11.3.3), and the speed is that percent, at most 100.
+    pub fn speed_at(&self, demand: Option<(usize, usize)>, level: Option<usize>) -> Option<u64> {
+        let fallback = self.speed(demand)?;
+        let Some(x) = level else { return Some(fallback) };
+        match self.states.iter().rposition(|s| s.trip == x as u64) {
+            // Rounded up to _FIF's step, as `speed` rounds its percent:
+            // the firmware takes only multiples of it.
+            Some(i) if self.fine_grain => {
+                // Both from the firmware, any u64: capped first, so the
+                // multiply never overflows (at most 100 * 100).
+                let step = self.step.clamp(1, 100);
+                let control = self.states[i].control.min(100);
+                Some((control.div_ceil(step) * step).min(100))
+            }
+            Some(i) => Some(i as u64),
+            None => Some(fallback),
+        }
+    }
+
     /// How fast `demand` runs the fan, comparable across zones
     /// (fan-shared-1: two zones with different numbers of levels listing
     /// the same fan): None for no level on; else, with fine grain
@@ -675,7 +849,7 @@ impl FanSpeeds {
         }
         if self.fine_grain {
             let percent = (100 * (n - r) as u64).div_ceil(n as u64);
-            let step = self.step.max(1);
+            let step = self.step.clamp(1, 100);
             return Some((percent.div_ceil(step) * step).min(100));
         }
         let s = (self.states.len() as u64).saturating_sub(1);
@@ -824,18 +998,18 @@ pub fn read_fan_speeds(aml: &mut Interpreter, device: &str, host: &mut dyn Host)
     }
     let present = |aml: &Interpreter, name: &str| aml.get(&alloc::format!("{device}.{name}")).is_some();
     // _FIF: Package { Revision, FineGrainControl, StepSize, LowSpeedNotificationSupport }.
-    let (fine_grain, step) = if present(aml, "_FIF") {
+    let (fine_grain, step, low_speed_notify) = if present(aml, "_FIF") {
         match aml.evaluate(&alloc::format!("{device}._FIF"), &[], host) {
             Ok(object) => match integers(&object, 4) {
                 // Revision 0 is the only one there is (ACPI 6.5 11.3.1).
                 Some(words) if words[0] != 0 => return Some(Err(alloc::format!("_FIF revision {} unknown", words[0]))),
-                Some(words) => (words[1] != 0, words[2].clamp(1, 9)),
+                Some(words) => (words[1] != 0, words[2].clamp(1, 9), words[3] != 0),
                 None => return Some(Err("_FIF is not a package of four integers".into())),
             },
             Err(error) => return Some(Err(alloc::format!("_FIF: {error:?}"))),
         }
     } else {
-        (false, 1)
+        (false, 1, false)
     };
     // _FPS: Package { Revision, Package { Control, TripPoint, Speed, NoiseLevel, Power }, ... }.
     let mut states = Vec::new();
@@ -862,7 +1036,7 @@ pub fn read_fan_speeds(aml: &mut Interpreter, device: &str, host: &mut dyn Host)
     if !fine_grain && states.is_empty() {
         return Some(Err("_FSL without _FPS's states or _FIF's fine grain control".into()));
     }
-    Some(Ok(FanSpeeds { fine_grain, step, states }))
+    Some(Ok(FanSpeeds { fine_grain, step, states, low_speed_notify }))
 }
 
 /// Sets fan `device`'s speed: `_FSL (level)`.
@@ -879,6 +1053,64 @@ pub fn fan_status(aml: &mut Interpreter, device: &str, host: &mut dyn Host) -> O
     let object = aml.evaluate(&alloc::format!("{device}._FST"), &[], host).ok()?;
     let words = integers(&object, 3)?;
     Some((words[1], (words[2] != 0xFFFF_FFFF).then_some(words[2])))
+}
+
+/// What a fan's Notify 0x80 was last said for: `_FST`'s level and RPM
+/// (None: no `_FST`), and when (in ticks).
+pub type FanSaid = (Option<(u64, Option<u64>)>, u64);
+
+/// Whether a fan's Notify 0x80 is worth a line (k243-sensors-1): the
+/// first one, and after that a level other than the one last said, or
+/// a speed more than a tenth away from it - and then not within `gap`
+/// ticks of the last line. A firmware that notifies at every `_FSL`,
+/// or at every small change in a fan's speed, would fill the log with
+/// lines that say nothing new.
+pub fn fan_notice_due(last: Option<FanSaid>, status: Option<(u64, Option<u64>)>, now: u64, gap: u64) -> bool {
+    let Some((said, at)) = last else { return true };
+    let changed = match (said, status) {
+        (Some((level, rpm)), Some((now_level, now_rpm))) => {
+            level != now_level
+                || match (rpm, now_rpm) {
+                    (Some(a), Some(b)) => u128::from(a.abs_diff(b)) * 10 > u128::from(a.max(1)),
+                    (a, b) => a.is_some() != b.is_some(),
+                }
+        }
+        (a, b) => a.is_some() != b.is_some(),
+    };
+    changed && now.saturating_sub(at) >= gap
+}
+
+/// What a fan's Notify 0x80 (its state changed; k243-sensors-1) is said
+/// as, after `_FST` is read again (`status`, `fan_status`'s): the level
+/// and speed it says it runs at - and, against what power set
+/// (`level_set`, with `speeds` for a variable fan), a level other than
+/// the one set, or a speed under its `_FPS` state's. That is what
+/// `_FIF`'s low speed notification is for (a blocked or worn fan), and
+/// the line says the firmware offers it. Nothing is set again: a
+/// firmware that notifies from `_FSL` would otherwise loop, and a fan
+/// that cannot turn is not helped by being asked again. None where the
+/// fan has no `_FST` (nothing more to say than that it notified).
+pub fn fan_notice(speeds: Option<&FanSpeeds>, level_set: Option<u64>, status: Option<(u64, Option<u64>)>) -> Option<String> {
+    let (control, rpm) = status?;
+    let unit = if speeds.is_some_and(|s| s.fine_grain) { " %" } else { "" };
+    let mut line = match rpm {
+        Some(rpm) => alloc::format!("level {control}{unit}, {rpm} RPM"),
+        None => alloc::format!("level {control}{unit}, speed not said"),
+    };
+    if let (Some(speeds), Some(set)) = (speeds, level_set) {
+        if control != set {
+            line.push_str(&alloc::format!(" - not the level {set}{unit} set"));
+        }
+        if let (Some(rpm), Some(state)) = (rpm, speeds.rpm(set)) {
+            if rpm < state {
+                line.push_str(&alloc::format!(" - slower than its state's {state} RPM"));
+                if speeds.low_speed_notify {
+                    line.push_str(" (the firmware's low speed notification, _FIF)");
+                }
+            }
+        }
+    }
+    Some(line)
 }
 
 /// Whether `device` can be powered on at all (`_PR0` or `_PS0`): a
@@ -913,6 +1145,7 @@ mod tests {
     const WARM: &[u8] = include_bytes!("../testdata/ssdt-thermal-warm.aml");
     const HOT: &[u8] = include_bytes!("../testdata/ssdt-thermal-critical.aml");
     const TRIPS: &[u8] = include_bytes!("../testdata/ssdt-thermal-trips.aml");
+    const FAN_LEVELS: &[u8] = include_bytes!("../testdata/ssdt-fan-levels.aml");
 
     /// m7-power-1 (K17): thermal-test's boot 10's table through the real
     /// interpreter - a zone read every 60 s (`_TZP` 600) whose firmware
@@ -1197,5 +1430,210 @@ mod tests {
         let zone = read(&mut aml, "\\_TZ_.TZ00", &mut Nothing);
         assert!(zone.temperature.unwrap() >= zone.critical.unwrap());
         assert_eq!(Policy::default().step(&zone), [Action::SwitchOff]);
+    }
+
+    fn state(control: u64, trip: u64, rpm: u64) -> FanState {
+        FanState { control, trip, rpm, noise: 0, milliwatts: 0 }
+    }
+
+    #[test]
+    fn fps_trip_points_choose_the_state_of_the_level_on() {
+        // k243-sensors-1: _AC0 names the fastest state, _AC1 the one
+        // above the slowest; the 2400 RPM state names no level. Two
+        // levels list the fan, so the proportional guess for _AC1 (rank
+        // 1 of 2) is state 2 (2400 RPM): the trip field gives state 1.
+        let speeds = FanSpeeds { fine_grain: false, step: 1, states: alloc::vec![state(0, NO_TRIP, 0), state(1, 1, 1200), state(2, NO_TRIP, 2400), state(3, 0, 4800)], low_speed_notify: false };
+        let fan = String::from("\\_SB_.FAN1");
+        let other = String::from("\\_SB_.FAN9");
+        let active = alloc::vec![(3330, alloc::vec![fan.clone()]), (3230, alloc::vec![other.clone()]), (3180, alloc::vec![other.clone(), fan.clone()])];
+        // The levels listing FAN1 are _AC0 and _AC2: rank 1 is _AC2.
+        assert_eq!(level_of(&active, &fan, Some((0, 2))), Some(0));
+        assert_eq!(level_of(&active, &fan, Some((1, 2))), Some(2));
+        assert_eq!(level_of(&active, &fan, Some((2, 2))), None, "no such rank");
+        assert_eq!(level_of(&active, &fan, None), None);
+        assert_eq!(level_of(&active, &other, Some((0, 2))), Some(1));
+        assert_eq!(speeds.speed(Some((1, 2))), Some(2), "the proportional guess");
+        assert_eq!(speeds.speed_at(Some((1, 2)), Some(1)), Some(1), "_AC1 named by state 1");
+        assert_eq!(speeds.speed_at(Some((0, 2)), Some(0)), Some(3), "_AC0 named by the fastest");
+        assert_eq!(speeds.speed_at(Some((1, 2)), Some(2)), Some(2), "a level no state names: the guess");
+        assert_eq!(speeds.speed_at(Some((1, 2)), None), Some(2), "no level known: the guess");
+        assert_eq!(speeds.speed_at(None, Some(0)), None, "nothing on is nothing on, whatever the level");
+        assert_eq!(speeds.control(speeds.speed_at(Some((1, 2)), Some(1))), 1);
+        // Two states naming one level: the faster.
+        let twice = FanSpeeds { states: alloc::vec![state(0, NO_TRIP, 0), state(5, 0, 2000), state(6, 0, 3000), state(7, NO_TRIP, 4000)], ..speeds.clone() };
+        assert_eq!(twice.speed_at(Some((0, 1)), Some(0)), Some(2));
+        // Every field NO_TRIP (QEMU's tables, most laptops): as before.
+        let none = FanSpeeds { states: alloc::vec![state(0, NO_TRIP, 0), state(1, NO_TRIP, 1200), state(2, NO_TRIP, 2400)], ..speeds.clone() };
+        for n in 1..=3 {
+            for r in 0..=n {
+                for x in 0..4 {
+                    assert_eq!(none.speed_at(Some((r, n)), Some(x)), none.speed(Some((r, n))));
+                }
+            }
+        }
+        // Fine grain: the state's control is a percent, at most 100.
+        let fine = FanSpeeds { fine_grain: true, step: 5, states: alloc::vec![state(40, 1, 1000), state(250, 0, 5000)], low_speed_notify: false };
+        assert_eq!(fine.speed_at(Some((1, 2)), Some(1)), Some(40));
+        let odd = FanSpeeds { states: alloc::vec![state(42, 1, 1000), state(97, 0, 5000)], ..fine.clone() };
+        assert_eq!(odd.speed_at(Some((1, 2)), Some(1)), Some(45), "42 % up to the step of 5");
+        assert_eq!(odd.speed_at(Some((0, 2)), Some(0)), Some(100), "97 % up to 100, never past it");
+        assert_eq!(fine.speed_at(Some((0, 2)), Some(0)), Some(100), "250 % is 100 %");
+        assert_eq!(fine.speed_at(Some((1, 2)), Some(7)), Some(50), "not named: 100 x 1/2 to the step");
+        // Any u64 from the firmware: no overflow, never past 100 (k243-sensors-1's re-review).
+        let huge = FanSpeeds { step: u64::MAX, states: alloc::vec![state(u64::MAX, 1, 1000), state(3, 0, 5000)], ..fine.clone() };
+        assert_eq!(huge.speed_at(Some((1, 2)), Some(1)), Some(100), "a control and a step of u64::MAX: 100 %");
+        assert_eq!(huge.speed_at(Some((0, 2)), Some(0)), Some(100), "3 % to a step capped at 100");
+        assert_eq!(huge.speed(Some((1, 2))), Some(100), "speed caps the step too");
+    }
+
+    #[test]
+    fn the_fans_go_with_the_zones_to_sysinfo() {
+        let zone = Zone { path: "\\_TZ_.TZ00".into(), temperature: Some(3232), critical: Some(3732), ..Zone::default() };
+        let fans = alloc::vec![
+            FanTold { path: "\\_SB_.FAN1".into(), on: Some(true), variable: true, fine_grain: false, level: Some(1), rpm: Some(1150) },
+            FanTold { path: "\\_SB_.FAN0".into(), on: Some(false), ..FanTold::default() },
+            FanTold { path: "\\_SB_.FAN2".into(), on: Some(true), variable: true, fine_grain: true, level: Some(70), rpm: None },
+            FanTold { path: "\\_SB_.FAN3".into(), on: None, variable: true, ..FanTold::default() },
+            FanTold { path: "\\_SB_.FAN4".into(), on: Some(true), ..FanTold::default() },
+            FanTold { path: "\\_SB_.FAN5".into(), on: Some(false), variable: true, level: Some(0), rpm: Some(0), ..FanTold::default() },
+        ];
+        let bytes = encode_thermal(core::slice::from_ref(&zone), &fans);
+        assert_eq!(&bytes[..encode_zones(core::slice::from_ref(&zone)).len()], &encode_zones(core::slice::from_ref(&zone))[..], "the zones first, as before");
+        let (zones, told) = decode_thermal(&bytes).expect("decoded");
+        assert_eq!(zones.len(), 1);
+        assert_eq!(told, fans);
+        assert_eq!(decode_zones(&bytes).map(|z| z.len()), Some(1), "decode_zones reads past the fans");
+        assert_eq!(
+            thermal_lines(&zones, &told),
+            [
+                "  zone         \\_TZ_.TZ00 50 °C; critical 100 °C",
+                "  fan          \\_SB_.FAN1 on, level 1 (1150 RPM)",
+                "  fan          \\_SB_.FAN0 off",
+                "  fan          \\_SB_.FAN2 on, 70 %",
+                "  fan          \\_SB_.FAN3 as the firmware left it",
+                "  fan          \\_SB_.FAN4 on",
+                "  fan          \\_SB_.FAN5 off",
+            ]
+        );
+        // No fan: the bytes of before, and no fan line.
+        assert_eq!(encode_thermal(core::slice::from_ref(&zone), &[]), encode_zones(core::slice::from_ref(&zone)));
+        assert_eq!(decode_thermal(&encode_zones(&[])), Some((Vec::new(), Vec::new())));
+        assert_eq!(thermal_lines(&[], &[]), ["  zones        no ACPI thermal zone"]);
+    }
+
+    #[test]
+    fn fans_that_are_not_one_answer_are_refused() {
+        let fan = FanTold { path: "\\_SB_.FAN1".into(), on: Some(true), variable: true, level: Some(2), rpm: Some(4750), ..FanTold::default() };
+        let good = encode_thermal(&[], core::slice::from_ref(&fan));
+        assert!(decode_thermal(&good).is_some());
+        assert_eq!(decode_thermal(&good[..good.len() - 1]), None, "short");
+        let mut long = good.clone();
+        long.push(0);
+        assert_eq!(decode_thermal(&long), None, "a byte too many");
+        let mut zero = encode_zones(&[]);
+        zero.push(0);
+        assert_eq!(decode_thermal(&zero), None, "a fan count of 0");
+        let mut flags = good.clone();
+        let at = 2 + 1 + fan.path.len();
+        flags[at] = 0x10;
+        assert_eq!(decode_thermal(&flags), None, "a flag not known");
+        flags[at] = 0x02;
+        assert_eq!(decode_thermal(&flags), None, "on but not driven");
+        let mut path = good.clone();
+        path[3] = 0xFF;
+        assert_eq!(decode_thermal(&path), None, "a path not UTF-8");
+        // Too many: the first FANS_TOLD_MAX told; a count over it refused.
+        let many: Vec<FanTold> = (0..FANS_TOLD_MAX + 2).map(|n| FanTold { path: alloc::format!("F{n}"), ..FanTold::default() }).collect();
+        let bytes = encode_thermal(&[], &many);
+        assert_eq!(decode_thermal(&bytes).map(|(_, f)| f.len()), Some(FANS_TOLD_MAX));
+        let mut over = bytes.clone();
+        over[1] = FANS_TOLD_MAX as u8 + 1;
+        over.extend_from_slice(&encode_thermal(&[], &many[..1])[2..]);
+        assert_eq!(decode_thermal(&over), None, "a fan count over the most");
+        // The longest answer fits a message.
+        let zones: Vec<Zone> = (0..ZONES_TOLD_MAX).map(|_| Zone { path: "Z".repeat(300), ..Zone::default() }).collect();
+        let fans: Vec<FanTold> = (0..FANS_TOLD_MAX).map(|_| FanTold { path: "F".repeat(300), ..FanTold::default() }).collect();
+        let longest = encode_thermal(&zones, &fans);
+        assert_eq!(longest.len(), 12946);
+        assert!(longest.len() + 64 < 16 << 10);
+        // A level or speed over u32 told as not known.
+        let big = FanTold { level: Some(1 << 40), rpm: Some(u64::from(NOT_GIVEN)), ..fan };
+        let (_, told) = decode_thermal(&encode_thermal(&[], &[big])).unwrap();
+        assert_eq!((told[0].level, told[0].rpm), (None, None));
+    }
+
+    #[test]
+    fn a_fans_notices_are_said_when_they_say_something_new() {
+        let gap = 500;
+        assert!(fan_notice_due(None, Some((1, Some(1150))), 0, gap), "the first");
+        assert!(fan_notice_due(None, None, 0, gap), "the first, even with no _FST");
+        let said = Some((Some((1, Some(1150))), 1000));
+        assert!(!fan_notice_due(said, Some((1, Some(1150))), 9000, gap), "the same again");
+        assert!(!fan_notice_due(said, Some((1, Some(1200))), 9000, gap), "4 % faster: not news");
+        assert!(!fan_notice_due(said, Some((1, Some(1265))), 9000, gap), "exactly a tenth: not news");
+        assert!(fan_notice_due(said, Some((1, Some(1266))), 9000, gap), "over a tenth faster");
+        assert!(fan_notice_due(said, Some((1, Some(1000))), 9000, gap), "over a tenth slower");
+        assert!(fan_notice_due(said, Some((3, Some(1150))), 9000, gap), "another level");
+        assert!(fan_notice_due(said, Some((1, None)), 9000, gap), "the speed no longer said");
+        assert!(fan_notice_due(said, None, 9000, gap), "_FST gone");
+        assert!(!fan_notice_due(said, Some((3, Some(4750))), 1499, gap), "news, but too soon after the last");
+        assert!(fan_notice_due(said, Some((3, Some(4750))), 1500, gap), "news, the gap past");
+        assert!(!fan_notice_due(Some((None, 0)), None, 9000, gap), "no _FST again");
+        assert!(fan_notice_due(Some((Some((0, Some(0))), 0)), Some((0, Some(1))), 9000, gap), "from stopped to turning");
+        assert!(fan_notice_due(Some((Some((0, Some(u64::MAX))), 0)), Some((0, Some(0))), 9000, gap), "an RPM of u64::MAX: no overflow");
+        assert!(!fan_notice_due(Some((Some((0, Some(u64::MAX))), 0)), Some((0, Some(u64::MAX - 1))), 9000, gap), "nor a change of one");
+    }
+
+    #[test]
+    fn a_fans_notice_says_what_fst_says_against_what_was_set() {
+        let speeds = FanSpeeds { fine_grain: false, step: 1, states: alloc::vec![state(0, NO_TRIP, 0), state(1, 1, 1200), state(3, 0, 4800)], low_speed_notify: true };
+        assert_eq!(fan_notice(Some(&speeds), Some(1), Some((1, Some(1200)))).as_deref(), Some("level 1, 1200 RPM"));
+        assert_eq!(fan_notice(Some(&speeds), Some(1), Some((1, Some(1300)))).as_deref(), Some("level 1, 1300 RPM"), "faster is no complaint");
+        assert_eq!(
+            fan_notice(Some(&speeds), Some(1), Some((1, Some(600)))).as_deref(),
+            Some("level 1, 600 RPM - slower than its state's 1200 RPM (the firmware's low speed notification, _FIF)")
+        );
+        let quiet = FanSpeeds { low_speed_notify: false, ..speeds.clone() };
+        assert_eq!(fan_notice(Some(&quiet), Some(1), Some((1, Some(600)))).as_deref(), Some("level 1, 600 RPM - slower than its state's 1200 RPM"));
+        assert_eq!(fan_notice(Some(&speeds), Some(3), Some((1, Some(1200)))).as_deref(), Some("level 1, 1200 RPM - not the level 3 set - slower than its state's 4800 RPM (the firmware's low speed notification, _FIF)"));
+        assert_eq!(fan_notice(Some(&speeds), Some(1), Some((1, None))).as_deref(), Some("level 1, speed not said"));
+        assert_eq!(fan_notice(Some(&speeds), None, Some((0, Some(0)))).as_deref(), Some("level 0, 0 RPM"), "nothing set yet: nothing to compare");
+        let fine = FanSpeeds { fine_grain: true, step: 5, states: Vec::new(), low_speed_notify: false };
+        assert_eq!(fan_notice(Some(&fine), Some(70), Some((60, Some(2000)))).as_deref(), Some("level 60 %, 2000 RPM - not the level 70 % set"));
+        assert_eq!(fan_notice(None, None, Some((0, Some(900)))).as_deref(), Some("level 0, 900 RPM"), "an on/off fan with _FST");
+        assert_eq!(fan_notice(Some(&speeds), Some(1), None), None, "no _FST");
+    }
+
+    #[test]
+    fn the_boots_fan_with_levels_is_driven_by_its_trip_points() {
+        // k243-sensors-1: thermal-test's boot 11 table, through the real
+        // interpreter, as power drives it: the zone at 50 °C, _AC1 on;
+        // FAN1's _FPS names _AC1 at 1200 RPM; _FSL notifies; _FST says
+        // 1150 RPM; the D-state through _PS0.
+        let mut aml = loaded(FAN_LEVELS);
+        assert_eq!(zones(&aml), ["\\_TZ_.TZ00"]);
+        let zone = read(&mut aml, "\\_TZ_.TZ00", &mut Nothing);
+        let fan = String::from("\\_SB_.FAN1");
+        assert_eq!(zone.active, [(3332, alloc::vec![fan.clone()]), (3182, alloc::vec![fan.clone()])]);
+        let speeds = read_fan_speeds(&mut aml, &fan, &mut Nothing).unwrap().unwrap();
+        assert!(speeds.low_speed_notify);
+        assert_eq!(speeds.states.iter().map(|s| (s.control, s.trip, s.rpm)).collect::<Vec<_>>(), [(0, NO_TRIP, 0), (1, 1, 1200), (2, NO_TRIP, 2400), (3, 0, 4800)]);
+        assert!(fan_powered(&aml, &fan));
+        let mut policy = Policy { variable: alloc::vec![fan.clone()], ..Policy::default() };
+        let actions = policy.step(&zone);
+        assert_eq!(actions, [Action::FanSpeed(fan.clone(), Some((1, 2)))]);
+        let want = speeds.speed_at(Some((1, 2)), level_of(&zone.active, &fan, Some((1, 2))));
+        assert_eq!(speeds.control(want), 1, "the state naming _AC1, not the guess (2)");
+        set_fan_level(&mut aml, &fan, 1, &mut Nothing).unwrap();
+        assert_eq!(aml.notified.iter().map(|(p, v)| (crate::acpi_notify::same_path(p, &fan), *v)).collect::<Vec<_>>(), [(true, 0x80)]);
+        assert_eq!(fan_status(&mut aml, &fan, &mut Nothing), Some((1, Some(1150))));
+        assert_eq!(
+            fan_notice(Some(&speeds), Some(1), Some((1, Some(1150)))).as_deref(),
+            Some("level 1, 1150 RPM - slower than its state's 1200 RPM (the firmware's low speed notification, _FIF)")
+        );
+        set_fan_level(&mut aml, &fan, 3, &mut Nothing).unwrap();
+        assert_eq!(fan_status(&mut aml, &fan, &mut Nothing), Some((3, Some(4750))));
+        set_fan_level(&mut aml, &fan, 0, &mut Nothing).unwrap();
+        assert_eq!(fan_status(&mut aml, &fan, &mut Nothing), Some((0, Some(0))));
     }
 }

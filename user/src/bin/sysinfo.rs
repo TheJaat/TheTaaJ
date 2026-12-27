@@ -85,8 +85,10 @@ fn main() -> i64 {
     // reads each zone's _TMP and trips then - a line a zone, or one
     // saying there is none. No answer (power not running, or not given
     // power.watch): left out, as the Power line is when its call fails.
-    if let Some(zones) = thermal_zones() {
-        for line in devices::acpi_thermal::zones_lines(&zones) {
+    // Then a line a fan power drives, with its level and speed
+    // (k243-sensors-1) - none where it drives none.
+    if let Some((zones, fans)) = thermal_zones() {
+        for line in devices::acpi_thermal::thermal_lines(&zones, &fans) {
             println!("{line}");
         }
     }
@@ -107,9 +109,10 @@ fn main() -> i64 {
 /// stuck power service does not hold `sysinfo` up for long.
 const THERMAL_PATIENCE: u64 = 2 * abi::TICKS_PER_SECOND;
 
-/// power's answer to THERMAL, through power.watch: the zones, or None
-/// if it could not be asked or did not answer in time.
-fn thermal_zones() -> Option<alloc::vec::Vec<devices::acpi_thermal::Zone>> {
+/// power's answer to THERMAL, through power.watch: the zones and the
+/// fans it drives, or None if it could not be asked or did not answer
+/// in time.
+fn thermal_zones() -> Option<(alloc::vec::Vec<devices::acpi_thermal::Zone>, alloc::vec::Vec<devices::acpi_thermal::FanTold>)> {
     let watch = taaj::services().and_then(|s| s.lookup("power.watch").ok())?;
     let (answer, theirs) = taaj::channel_create().ok()?;
     if taaj::send(watch, &[abi::power::THERMAL], &[theirs]).is_err() {
@@ -122,5 +125,5 @@ fn thermal_zones() -> Option<alloc::vec::Vec<devices::acpi_thermal::Zone>> {
     let _ = taaj::close(answer);
     let (n, _) = got.ok()?;
     let reply = protocols::power::ThermalZones::decode(&message[..n])?;
-    devices::acpi_thermal::decode_zones(reply.zones)
+    devices::acpi_thermal::decode_thermal(reply.zones)
 }

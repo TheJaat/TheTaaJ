@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""fake-ssdt.py OUT [--tmp C] [--crt C] [--hot C] [--psv C] [--ac0 C] [--battery STATE,REMAINING,FULL,RATE] [--drain MWH,FLOOR] [--ac 0|1] [--ec 1] [--lid-closes-after N] [--cst 1] [--pss 1] [--tss 1] [--pts 1] [--touchpad 1] [--pins 1] [--backlight 1] [--platform BASE] [--tz-notify N,C] [--cpc 1] [--psd 1]
+"""fake-ssdt.py OUT [--tmp C] [--crt C] [--hot C] [--psv C] [--ac0 C] [--battery STATE,REMAINING,FULL,RATE] [--drain MWH,FLOOR] [--ac 0|1] [--ec 1] [--lid-closes-after N] [--cst 1] [--pss 1] [--tss 1] [--pts 1] [--touchpad 1] [--pins 1] [--backlight 1] [--platform BASE] [--tz-notify N,C] [--cpc 1] [--psd 1] [--fan-levels 1]
 
 An SSDT for tests (K243 thermal-1, K17/K246 battery-1): QEMU has no
 thermal zones, no battery and no AC adapter, so the tests give it some
@@ -21,6 +21,16 @@ chooses them by making the table:
   \\_SB.FAN0   a fan (PNP0C0B) whose _PR0 is \\_SB.PFAN, a power resource
               with _STA/_ON/_OFF over a name (FONN) the test can see
               through the log;
+  \\_SB.FAN1   with --fan-levels 1 (k243-sensors-1): ACPI 4.0's fan with
+              levels, listed by the zone's _AC0 (60 °C) and _AC1 (45 °C)
+              in place of --ac0's FAN0: _FIF (revision 0, no fine grain,
+              step 1, low speed notification), _FPS with four states -
+              0 RPM, 1200 RPM named by _AC1's trip point, 2400 RPM named
+              by none, 4800 RPM named by _AC0 - so _AC1 alone gives 1200
+              RPM where the proportional guess would give 2400; _FSL
+              storing its level in LVL_ and doing Notify (FAN1, 0x80);
+              _FST saying 1150 RPM at level 1 (a little slow) and 4750
+              at level 3; _PS0/_PS3 keeping its D-state in PSTA;
   \\_SB.BAT0   a battery (PNP0C0A): _STA, _BIF, _BST (mWh, mW);
   \\_SB.BAT0   with --drain MWH,FLOOR (battery-trip-1, K17): a battery
               that notifies - _BST a method whose remaining capacity
@@ -438,7 +448,32 @@ def touchpads():
     return scope("\\_SB.PCI0", device("I2C1", controller))
 
 
-def build(tmp=None, crt=None, hot=None, psv=None, ac0=None, battery=None, ac=None, ec=None, lid_closes_after=None, device_power=None, cst=None, pss=None, tss=None, pts=None, drain=None, touchpad=None, pins=None, backlight=None, platform=None, tz_notify=None, cpc_=None, psd=None):
+def variable_fan():
+    # k243-sensors-1: Device (FAN1) { Name (_HID, EisaId ("PNP0C0B"))
+    # Name (_FIF, Package { 0, 0, 1, 1 }) Name (_FPS, Package { 0,
+    # Package { 0, 0xFFFFFFFF, 0, 0, 0 }, Package { 1, 1, 1200, 250,
+    # 1000 }, Package { 2, 0xFFFFFFFF, 2400, 350, 2000 }, Package { 3, 0,
+    # 4800, 450, 4000 } }) Name (LVL_, 0) Name (PSTA, 3)
+    # Method (_FSL, 1) { Store (Arg0, LVL_) Notify (\_SB.FAN1, 0x80) }
+    # Method (_FST) { If (LEqual (LVL_, 1)) { Return (Package { 0, 1,
+    # 1150 }) } If (LEqual (LVL_, 3)) { Return (Package { 0, 3, 4750 }) }
+    # Return (Package { 0, 0, 0 }) }
+    # Method (_PS0) { Store (0, PSTA) } Method (_PS3) { Store (3, PSTA) } }
+    none = 0xFFFFFFFF
+    state = lambda control, trip, rpm, noise, mw: package([integer(control), integer(trip), integer(rpm), integer(noise), integer(mw)])
+    fps = package([integer(0), state(0, none, 0, 0, 0), state(1, 1, 1200, 250, 1000), state(2, none, 2400, 350, 2000), state(3, 0, 4800, 450, 4000)])
+    fsl = store(ARG0, "LVL_") + b"\x86" + namestring("\\_SB.FAN1") + integer(0x80)
+    level_is = lambda n: b"\x93" + namestring("LVL_") + integer(n)
+    fst = (if_(level_is(1), ret(package([integer(0), integer(1), integer(1150)])))
+           + if_(level_is(3), ret(package([integer(0), integer(3), integer(4750)])))
+           + ret(package([integer(0), integer(0), integer(0)])))
+    return device("FAN1", name("_HID", eisa_id("PNP0C0B")) + name("_FIF", package([integer(0), integer(0), integer(1), integer(1)]))
+                  + name("_FPS", fps) + name("LVL_", integer(0)) + name("PSTA", integer(3))
+                  + method("_FSL", 1, fsl) + method("_FST", 0, fst)
+                  + method("_PS0", 0, store(integer(0), "PSTA")) + method("_PS3", 0, store(integer(3), "PSTA")))
+
+
+def build(tmp=None, crt=None, hot=None, psv=None, ac0=None, battery=None, ac=None, ec=None, lid_closes_after=None, device_power=None, cst=None, pss=None, tss=None, pts=None, drain=None, touchpad=None, pins=None, backlight=None, platform=None, tz_notify=None, cpc_=None, psd=None, fan_levels=None):
     sb = b""
     if backlight:
         # Device (GFX0) { Name (_ADR, 0x00020000)  Device (LCD0) {
@@ -546,7 +581,11 @@ def build(tmp=None, crt=None, hot=None, psv=None, ac0=None, battery=None, ac=Non
             zone += name("_HOT", dk(hot))
         if psv is not None:
             zone += name("_PSV", dk(psv))
-        if ac0 is not None:
+        if fan_levels:
+            sb += variable_fan()
+            zone += (name("_AC0", dk(60)) + name("_AL0", package([namestring("\\_SB.FAN1")]))
+                     + name("_AC1", dk(45)) + name("_AL1", package([namestring("\\_SB.FAN1")])))
+        elif ac0 is not None:
             zone += name("_AC0", dk(ac0)) + name("_AL0", package([namestring("\\_SB.FAN0")]))
         tz = scope("\\_TZ", thermal_zone("TZ00", zone))
     if battery is not None:
@@ -634,6 +673,8 @@ def main(argv):
         elif k == "--tz-notify":
             reading, warm = v.split(",")
             kw["tz_notify"] = (int(reading), float(warm))
+        elif k == "--fan-levels":
+            kw["fan_levels"] = int(v)
         elif k == "--lid-closes-after":
             kw["lid_closes_after"] = int(v)
         else:
