@@ -1,6 +1,6 @@
 # The toolkit's stable interface (K275): gui/tests/toolkit_api.rs. Written by
 # TOOLKIT_LOCK=write cargo test --test toolkit_api - never by hand.
-version 3.1
+version 3.2
 app: App.pub format: Format
 app: App.pub glyphs: Option<Glyphs>
 app: App.pub looks: Looks
@@ -263,6 +263,7 @@ widgets: pub enum Widget
 widgets: pub fn column(area: Rect, sizes: &[Size], gap: u32) -> Vec<Rect>
 widgets: pub fn inset(area: Rect, margin: u32) -> Rect
 widgets: pub fn row(area: Rect, sizes: &[Size], gap: u32) -> Vec<Rect>
+widgets: pub fn spacing_to_fit(height: u32, count: u32, fills: u32, fixed: u32, least: u32) -> (u32, u32)
 widgets: pub fn text_laid_out(surface: &mut Surface, x: i32, y: i32, line: &crate::glyphs::Line, cells: usize, colour: &impl Fn(&crate::glyphs::Item) -> u32, glyphs: &mut Option<Glyphs>, format: &Format) -> u32
 widgets: pub fn text_line(surface: &mut Surface, x: i32, y: i32, text: &str, cells: usize, colour: u32, glyphs: &mut Option<Glyphs>, format: &Format) -> u32
 widgets: pub struct Dialog

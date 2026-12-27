@@ -71,6 +71,20 @@ pub fn row(area: Rect, sizes: &[Size], gap: u32) -> Vec<Rect> {
     split(area.width, sizes, gap).into_iter().map(|(at, w)| Rect::new(area.x + at as i32, area.y, w, area.height)).collect()
 }
 
+/// The margin round a column and the gap between its rows that let
+/// `fills` rows of at least `least` pixels and `fixed` pixels more, in
+/// `count` rows in all, fit `height` (ui-font-setting-1: the Settings
+/// window on a short screen): the roomiest of a few steps that fits, or
+/// the tightest when none does.
+pub fn spacing_to_fit(height: u32, count: u32, fills: u32, fixed: u32, least: u32) -> (u32, u32) {
+    const STEPS: [(u32, u32); 5] = [(16, 12), (12, 8), (8, 6), (8, 4), (4, 2)];
+    let fits = |&(margin, gap): &(u32, u32)| {
+        let used = 2 * margin + gap * count.saturating_sub(1) + fixed + least * fills;
+        used <= height
+    };
+    STEPS.into_iter().find(fits).unwrap_or(STEPS[STEPS.len() - 1])
+}
+
 /// A rectangle `margin` in from each side of `area`.
 pub fn inset(area: Rect, margin: u32) -> Rect {
     Rect::new(area.x + margin as i32, area.y + margin as i32, area.width.saturating_sub(2 * margin), area.height.saturating_sub(2 * margin))
@@ -1515,6 +1529,31 @@ impl Grid {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_column_s_spacing_tightens_to_fit_its_rows_and_never_more_than_it_must() {
+        // The Settings window: 13 rows of buttons (at least 24 high) and
+        // its 24-pixel status line, 14 rows in all.
+        let fit = |height| spacing_to_fit(height, 14, 13, 24, 24);
+        assert_eq!(fit(643), (16, 12), "room: as before");
+        assert_eq!(fit(536), (16, 12), "800x600: rows of 24");
+        assert_eq!(fit(480), (12, 8));
+        assert_eq!(fit(416), (8, 4), "640x480");
+        for height in [643, 536, 416] {
+            let (margin, gap) = fit(height);
+            let sizes: Vec<Size> = [Size::Fill(1)].repeat(13).into_iter().chain([Size::Fixed(24)]).collect();
+            let rows = column(inset(Rect::new(0, 0, 520, height), margin), &sizes, gap);
+            assert!(rows[..13].iter().all(|r| r.height >= 24), "{height}: {rows:?}");
+            let last = rows[13];
+            assert!(last.y as u32 + last.height <= height, "{height}: inside");
+        }
+        // Too short for any: the tightest.
+        assert_eq!(fit(100), (4, 2));
+        // Exactly at a step's edge.
+        let need = 2 * 16 + 12 * 13 + 24 + 24 * 13;
+        assert_eq!(fit(need), (16, 12));
+        assert_eq!(fit(need - 1), (12, 8));
+    }
     use alloc::vec;
 
     fn theme() -> Theme {

@@ -206,7 +206,9 @@ impl Watched {
 /// without watching it (the shell's `profile NAME`, k246-kept-1).
 pub fn set_on(settings: crate::Handle, text: &str) -> bool {
     let mut message = [0u8; 1 + 2 + abi::settings::NAME_MAX + 1 + abi::settings::VALUE_MAX];
-    let (Some(n), Ok((ours, theirs))) = (protocols::settings::Set { text }.encode(&mut message), crate::channel_create()) else { return false };
+    // Encoded first: no channel made for a text that cannot be sent.
+    let Some(n) = protocols::settings::Set { text }.encode(&mut message) else { return false };
+    let Ok((ours, theirs)) = crate::channel_create() else { return false };
     let sent = crate::send(settings, &message[..n], &[theirs]).is_ok();
     if !sent {
         let _ = crate::close(theirs);
@@ -224,8 +226,12 @@ pub fn set_on(settings: crate::Handle, text: &str) -> bool {
 pub fn send_set(text: &str) -> Option<crate::Handle> {
     let settings = crate::services().and_then(|services| services.lookup("settings").ok())?;
     let mut message = [0u8; 1 + 2 + abi::settings::NAME_MAX + 1 + abi::settings::VALUE_MAX];
-    let encoded = protocols::settings::Set { text }.encode(&mut message);
-    let (Some(n), Ok((ours, theirs))) = (encoded, crate::channel_create()) else {
+    // Encoded first: no channel made for a text that cannot be sent.
+    let Some(n) = protocols::settings::Set { text }.encode(&mut message) else {
+        let _ = crate::close(settings);
+        return None;
+    };
+    let Ok((ours, theirs)) = crate::channel_create() else {
         let _ = crate::close(settings);
         return None;
     };
