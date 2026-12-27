@@ -793,3 +793,85 @@ fn a_card_quiesced_takes_no_frame_and_raises_nothing() {
     assert_eq!(s.register(reg::RCTL), rctl & !reg::RCTL_EN, "receiving off, the rest kept");
     assert_eq!(s.register(reg::TCTL), tctl & !reg::TCTL_EN, "sending off, the rest kept");
 }
+
+#[test]
+fn a_card_woken_from_d3hot_is_set_up_again_with_the_same_memory() {
+    // K83 (big-pm-1): runtime power management. The driver lets the card
+    // sleep only with nothing left to send; out of D3hot it was reset (the
+    // simulator's reset stands for it), and `wake` sets it up again.
+    let sim = sim();
+    let mut card = start(&sim).unwrap();
+    card.allow_segments();
+    sim.0.borrow_mut().hold_transmit = true;
+    assert!(card.send(&frame([0xFF; 6], 60, 1)));
+    assert!(!card.idle(), "a frame still held by the card: not idle");
+    sim.0.borrow_mut().hold_transmit = false;
+    sim.0.borrow_mut().transmit();
+    assert!(card.idle(), "all sent: idle");
+    for n in 0..3u8 {
+        sim.0.borrow_mut().arrive(&frame(MAC, 60, n));
+    }
+    assert_eq!(received(&mut card).len(), 3);
+    card.enable_interrupts();
+    card.quiesce();
+    sim.0.borrow_mut().reset();
+    sim.0.borrow_mut().reset_until = None;
+    card.wake().unwrap();
+    {
+        let s = sim.0.borrow();
+        assert_eq!(s.resets, 3, "start's reset, D3hot's, and wake's own");
+        assert!(s.register(reg::RCTL) & reg::RCTL_EN != 0 && s.register(reg::TCTL) & reg::TCTL_EN != 0, "receiving and sending again");
+        assert_eq!(s.register(reg::IMS), 0, "interrupts off until the driver gives them");
+        assert_eq!(s.register(reg::RDT), (RX_DESCRIPTORS - 1) as u32, "the receive ring the card's again");
+    }
+    // Frames both ways, from the rings' starts.
+    sim.0.borrow_mut().arrive(&frame(MAC, 60, 42));
+    assert_eq!(received(&mut card), std::vec![Some(frame(MAC, 60, 42))]);
+    assert!(card.send(&frame([0xFF; 6], 60, 43)));
+    assert_eq!(sim.0.borrow().wire.last().unwrap()[14], 43);
+    assert_eq!(sim.0.borrow().register(reg::TDT), 1, "the transmit ring from its start");
+    assert!(card.idle());
+}
+
+#[test]
+fn a_card_that_wakes_as_another_is_refused() {
+    let sim = sim();
+    let mut card = start(&sim).unwrap();
+    card.quiesce();
+    sim.0.borrow_mut().eeprom = Some([0x52, 0x54, 0, 0x12, 0x34, 0x99]);
+    assert_eq!(card.wake(), Err("the card woke with another Ethernet address"));
+    sim.0.borrow_mut().eeprom = None;
+    assert!(card.wake().is_err(), "no address at all");
+}
+
+#[test]
+fn interrupts_are_throttled_as_linux_does_and_by_the_option() {
+    // K246 (big-pm-1): ITR in 256 ns units, Linux's 1000000000 / (rate * 256).
+    assert_eq!(throttle_interval(0), 0, "no limit");
+    assert_eq!(throttle_interval(THROTTLE_DEFAULT), 195);
+    assert_eq!(throttle_interval(8000), 488);
+    assert_eq!(throttle_interval(1), 0xFFFF, "the register's 16 bits at most");
+    assert_eq!(throttle_interval(3_906_250), 1);
+    assert_eq!(throttle_interval(u32::MAX), 1, "never 0 (which is no limit) for a limit");
+    assert_eq!(throttle_option(""), Ok(None));
+    assert_eq!(throttle_option("e1000.itr=8000"), Ok(Some(8000)));
+    assert_eq!(throttle_option("e1000.itr=8000 e1000.itr=off"), Ok(Some(0)), "the last counts");
+    assert_eq!(throttle_option("e1000.itr=0 e1000.itr=3000"), Ok(Some(3000)));
+    assert_eq!(throttle_option("e1000.itr=4000000"), Ok(Some(0)), "past what the register can say: no limit");
+    assert_eq!(throttle_option("e1000.itr=fast"), Err("fast"));
+    assert_eq!(throttle_option("nvme.itr=5 e1000.idle=3"), Ok(None));
+
+    let sim = sim();
+    let mut card = start(&sim).unwrap();
+    assert_eq!(card.moderate(THROTTLE_DEFAULT), 195);
+    assert_eq!(sim.0.borrow().register(reg::ITR), 195);
+    assert_eq!(sim.0.borrow().register(reg::msix::eitr(0)), 0, "no EITR without MSI-X");
+    card.enable_msix(0, 1, 2);
+    card.moderate(8000);
+    let s = sim.0.borrow();
+    assert_eq!(s.register(reg::ITR), 488);
+    for entry in 0..reg::msix::ENTRIES {
+        assert_eq!(s.register(reg::msix::eitr(entry)), 488, "entry {entry}'s EITR");
+    }
+    assert_eq!(reg::msix::eitr(4), 0x00F8);
+}

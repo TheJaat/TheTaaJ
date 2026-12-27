@@ -27,6 +27,8 @@ pub mod usb_power;
 
 pub mod hibernate;
 pub mod power;
+/// Runtime D3hot of idle devices, its policy and its table (K83, big-pm-1).
+pub mod runtime_pm;
 pub mod acpi_backlight;
 pub mod acpi_regions;
 pub mod igd_opregion;

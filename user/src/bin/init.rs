@@ -1473,7 +1473,8 @@ fn start_dt_drivers(launcher: Handle, platform: Handle, nodes: &[(DtNodeInfo, Ve
 /// since dmi-quirks-1) before their description (nvme-apst-1). Another
 /// driver would take it for its description. `nic` (K228 step 4):
 /// `nic.queues=N`, how many queue pairs it may take (1 if not said).
-const DRIVERS_WITH_OPTIONS: [&str; 3] = ["nvme", "ahci", "nic"];
+/// `e1000` (K83, big-pm-1): `e1000.idle=SECONDS`, runtime power.
+const DRIVERS_WITH_OPTIONS: [&str; 4] = ["nvme", "ahci", "nic", "e1000"];
 
 /// Sends driver `name` its options, on its device channel `to`, if it
 /// reads them and has any. `first`: which of a SATA controller's disks

@@ -73,6 +73,9 @@ pub mod reg {
     pub const ICR: usize = 0x00C0;
     pub const IMS: usize = 0x00D0;
     pub const IMC: usize = 0x00D8;
+    /// Interrupt throttling (K246): the shortest time between two
+    /// interrupts, in 256 ns units; 0 for none.
+    pub const ITR: usize = 0x00C4;
     /// Receive control.
     pub const RCTL: usize = 0x0100;
     /// Transmit control, and the gaps between frames.
@@ -178,6 +181,11 @@ pub mod reg {
         pub const OTHER_CAUSES: u32 = 0x0000_0004 | 0x0000_0040 | 0x0000_0200 | 0x0001_0000 | 0x0002_0000 | 0x0004_0000;
         /// The 82574L has five MSI-X entries.
         pub const ENTRIES: u8 = 5;
+        /// Each MSI-X vector's own throttling (K246), as ITR: the
+        /// 82574's EITR registers, one per entry.
+        pub const fn eitr(entry: u8) -> usize {
+            0x00E8 + 4 * entry as usize
+        }
 
         /// IVAR for receive, transmit and other causes on these vectors
         /// (each below ENTRIES).
@@ -352,6 +360,39 @@ impl Dma {
     }
 }
 
+/// ITR's value for at most `per_second` interrupts a second: the
+/// interval in 256 ns units (Linux's `1000000000 / (itr * 256)`), from 1
+/// to the register's 16 bits; 0 for no limit.
+pub fn throttle_interval(per_second: u32) -> u32 {
+    if per_second == 0 {
+        return 0;
+    }
+    (1_000_000_000 / (u64::from(per_second) * 256)).clamp(1, 0xFFFF) as u32
+}
+
+/// Linux's e1000e starting rate (InterruptThrottleRate's dynamic modes
+/// begin at it): 20000 interrupts a second at most.
+pub const THROTTLE_DEFAULT: u32 = 20_000;
+
+/// `e1000.itr=` from an `options` message's words (K246): interrupts a
+/// second at most, `off` or 0 for no limit; None when not said, the last
+/// word counting; Err with a word not understood. More than 1/256 ns
+/// allows is the same as no limit, and taken as 0.
+pub fn throttle_option(words: &str) -> Result<Option<u32>, &str> {
+    let mut chosen = Ok(None);
+    for value in words.split(' ').filter_map(|word| word.strip_prefix("e1000.itr=")) {
+        chosen = match value {
+            "off" => Ok(Some(0)),
+            _ => match value.parse::<u32>() {
+                Ok(rate) if u64::from(rate) * 256 > 1_000_000_000 => Ok(Some(0)),
+                Ok(rate) => Ok(Some(rate)),
+                Err(_) => Err(value),
+            },
+        };
+    }
+    chosen
+}
+
 /// An Ethernet card of the e1000 family, set up and running.
 pub struct Card<B: Bus> {
     bus: B,
@@ -389,6 +430,37 @@ impl<B: Bus> Card<B> {
             return Err("too little DMA memory, or not page-aligned");
         }
         let mut card = Card { bus, dma, rx_next: 0, rx_discarding: false, tx_tail: 0, tx_clean: 0, segmenting: false, msix_mask: 0, address: [0; 6] };
+        card.address = card.set_up()?;
+        Ok(card)
+    }
+
+    /// Sets the card up again after D3hot (K83, big-pm-1: runtime power
+    /// management), with the same memory: out of D3hot it was reset, so
+    /// everything `start` did is done again - its rings start empty, and
+    /// what it held when it was quieted is gone (the driver lets it sleep
+    /// only with nothing left to send: `idle`). Its interrupts stay off
+    /// and its groups empty until the driver gives them again, as after
+    /// `start`; frames may still be cut up if they could. An address that
+    /// is not the one it had: refused (another card, or a broken one).
+    pub fn wake(&mut self) -> Result<(), &'static str> {
+        (self.rx_next, self.rx_discarding, self.tx_tail, self.tx_clean, self.msix_mask) = (0, false, 0, 0, 0);
+        match self.set_up()? {
+            address if address == self.address => Ok(()),
+            _ => Err("the card woke with another Ethernet address"),
+        }
+    }
+
+    /// Whether the card holds nothing of the driver's to send: what it
+    /// was given has all gone out. (It may then be quieted and put to
+    /// sleep without losing a frame a client sent.)
+    pub fn idle(&mut self) -> bool {
+        self.take_sent();
+        self.tx_clean == self.tx_tail
+    }
+
+    /// `start`'s and `wake`'s work: the reset, the address, the rings.
+    fn set_up(&mut self) -> Result<[u8; 6], &'static str> {
+        let card = self;
         let bus = &mut card.bus;
 
         let control = bus.read(reg::CTRL);
@@ -409,7 +481,7 @@ impl<B: Bus> Card<B> {
         }
         let low = low.to_le_bytes();
         let high = high.to_le_bytes();
-        card.address = [low[0], low[1], low[2], low[3], high[0], high[1]];
+        let address = [low[0], low[1], low[2], low[3], high[0], high[1]];
 
         let control = bus.read(reg::CTRL);
         let clear = reg::CTRL_LRST | reg::CTRL_ILOS | reg::CTRL_VME | reg::CTRL_PHY_RST;
@@ -450,7 +522,7 @@ impl<B: Bus> Card<B> {
         bus.write(reg::TDT, 0);
         bus.write(reg::TIPG, reg::TIPG_COPPER);
         bus.write(reg::TCTL, reg::TCTL_EN | reg::TCTL_PSP | reg::TCTL_CT | reg::TCTL_COLD);
-        Ok(card)
+        Ok(address)
     }
 
     /// Lets the card interrupt, for the causes the driver handles.
@@ -486,6 +558,23 @@ impl<B: Bus> Card<B> {
             self.bus.write(reg::IMS, self.msix_mask);
         }
         why
+    }
+
+    /// Interrupt moderation (K246, big-pm-1): at most `per_second`
+    /// interrupts a second (0: no limit), as Linux's
+    /// InterruptThrottleRate - frames that arrive meanwhile wait for the
+    /// next one, so a busy card wakes the CPUs fewer times. In MSI-X mode
+    /// each vector's EITR as well. Given again after `wake` and after
+    /// `enable_msix`, which a reset clears. The interval written.
+    pub fn moderate(&mut self, per_second: u32) -> u32 {
+        let interval = throttle_interval(per_second);
+        self.bus.write(reg::ITR, interval);
+        if self.msix_mask != 0 {
+            for entry in 0..reg::msix::ENTRIES {
+                self.bus.write(reg::msix::eitr(entry), interval);
+            }
+        }
+        interval
     }
 
     pub fn link_up(&mut self) -> bool {

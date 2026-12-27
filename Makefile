@@ -5763,6 +5763,32 @@ e1000-64-ipv6-test: e1000-64-disk
 e1000-64-test: $(E1000_64_PARTS)
 	@echo "e1000-64-test passed"
 
+# Runtime power management (K83, big-pm-1): the 82574L put in D3hot when
+# no frame went in or out for 3 s, woken by the next frame to send, the
+# traffic whole (tools/idle-test.sh). On a copy of the tests' ISO whose
+# menu gives the kernel `e1000.idle=3` (init passes `e1000.` words on as
+# the driver's options), as nettap-iso64's.
+# K246: and `e1000.itr=IDLE_ITR` (4000 interrupts a second at most, past
+# QEMU's own floor of about 7800 (an interval of 500); `off`
+# to compare: the test then requires no throttling and says how many
+# interrupts the transfer took, from QEMU's trace).
+IDLE64_LOG = $(BUILD_DIR)/idle64.log
+IDLE64_DIR = $(BUILD_DIR)/idle64
+IDLE_ITR ?= 4000
+.PHONY: idle-iso64 idle64-test
+idle-iso64: iso64
+	@# (Made every time: IDLE_ITR may differ from the last.)
+	@rm -rf $(IDLE64_DIR) && mkdir -p $(IDLE64_DIR) && cp -r $(ISO64_DIR) $(IDLE64_DIR)/iso
+	@printf '%s\n' '# idle64-test (K83): every self-test, and e1000.idle' \
+	    'timeout 0' 'entry TheTaaJ | default | e1000.idle=3 e1000.itr=$(IDLE_ITR)' > $(IDLE64_DIR)/iso/kernel/menu.cfg
+	@TZ=UTC0 mcopy -o -i $(IDLE64_DIR)/iso/efiboot.img $(IDLE64_DIR)/iso/kernel/menu.cfg ::/kernel/menu.cfg
+	@$(MKISO) --mbr $(MBR_BIN) -b stage1.bin -e efiboot.img --append 2 0xef $(IDLE64_DIR)/iso/efiboot.img -o $(IDLE64_DIR)/idle.iso $(IDLE64_DIR)/iso > /dev/null
+	@rm -rf $(IDLE64_DIR)/iso
+idle64-test: idle-iso64 cprogs64 tfstool-rs
+	$(call make-test-disk,$(IDLE64_LOG).disk)
+	@ITR=$(IDLE_ITR) sh tools/idle-test.sh $(IDLE64_DIR)/idle.iso $(IDLE64_LOG).disk $(IDLE64_LOG) $(KERNEL64_DIR)/scripts
+	@echo "idle64-test passed"
+
 aarch64-net-test: kernel-aarch64 user-aarch64 cprogs-aarch64 tfstool-rs
 ifeq ($(HAVE_A64),yes)
 	@mkdir -p $(BUILD_DIR)/aarch64
@@ -11261,6 +11287,7 @@ TEST64_PARTS = \
 	net64-test \
 	virtio-modern64-test \
 	$(E1000_64_PARTS) \
+	idle64-test \
 	usb64-test \
 	ehci64-test \
 	net-usb64-test \

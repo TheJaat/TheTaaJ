@@ -16,6 +16,13 @@
 //!      82540EM has only the old interrupt pin, which needs ACPI's
 //!      routing tables to find: it is polled, a tick at a time.
 //!
+//! Before its description, init may send an `options` message: the
+//! command line's `e1000.` words (K83, big-pm-1: `e1000.idle=SECONDS`,
+//! runtime power management - the card in D3hot after that long without
+//! a frame in or out, woken by the next frame a client sends; K246:
+//! `e1000.itr=N`, at most N interrupts a second, Linux's 20000 if not
+//! said, `off` for no limit).
+//!
 //! On a restart init gives the new driver the same memory and
 //! registers. The crate's `Card::start` resets the card, which forgets
 //! the old driver's rings.
@@ -27,7 +34,7 @@ extern crate alloc;
 
 use abi::{nic, PciDeviceInfo};
 use e1000::{layout, reg, Bus, Dma};
-use taaj::nic_service::{self, Address};
+use taaj::nic_service::{self, Address, IdleSleep};
 use taaj::{println, Handle};
 
 taaj::program!(main);
@@ -68,9 +75,45 @@ impl Bus for Registers {
 }
 
 /// The card, and whether it cuts segments up (K58: every model here
-/// but the 82543GC, which is older than TSO); and its device handle,
-/// for its power state (K83).
-struct Intel(e1000::Card<Registers>, bool, Handle);
+/// but the 82543GC, which is older than TSO); its device handle, for its
+/// power state (K83); and what its runtime sleep needs (big-pm-1).
+struct Intel(e1000::Card<Registers>, bool, Handle, Runtime);
+
+/// How the card's interrupts were set up: done again after a wake.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Interrupts {
+    Polled,
+    Msi,
+    /// The 82574L's vectors for receive, transmit and the rest (K79).
+    Msix(u8, u8, u8),
+}
+
+impl Interrupts {
+    /// On, and throttled to `rate` a second at most (K246: 0 for no
+    /// limit) - again after every reset, which clears both.
+    fn enable(self, card: &mut e1000::Card<Registers>, rate: u32) {
+        match self {
+            Interrupts::Polled => return,
+            Interrupts::Msi => card.enable_interrupts(),
+            Interrupts::Msix(receive, transmit, other) => card.enable_msix(receive, transmit, other),
+        }
+        card.moderate(rate);
+    }
+}
+
+/// K83 (big-pm-1): runtime power management's part of the driver.
+struct Runtime {
+    /// Ticks without a frame before D3hot (`e1000.idle=`); 0: never.
+    idle_after: u64,
+    interrupts: Interrupts,
+    /// K246: interrupts a second at most (`e1000.itr=`); 0, no limit.
+    rate: u32,
+}
+
+/// How long a woken card's link is waited for before frames go out:
+/// a real PHY negotiates again after the reset (about 2-3 s); QEMU's is
+/// up at once. Past this the frames go anyway, as at a cable pulled.
+const LINK_WAIT: u64 = 4 * abi::TICKS_PER_SECOND;
 
 impl nic_service::Card for Intel {
     fn address(&self) -> [u8; nic::ADDRESS] {
@@ -137,6 +180,51 @@ impl nic_service::Card for Intel {
             Err(error) => alloc::format!("the card quiet; it has no power state to go to ({error:?}) - left in D0"),
         }
     }
+
+    fn idle_after(&self) -> u64 {
+        self.3.idle_after
+    }
+
+    fn idle_now(&mut self) -> bool {
+        self.0.idle()
+    }
+
+    /// K83 (big-pm-1): as `sleep`, the service running on. A card whose
+    /// power state would not change is set up again at once.
+    fn idle_sleep(&mut self) -> IdleSleep {
+        self.0.quiesce();
+        match taaj::device::power(self.2, abi::device::D3HOT) {
+            Ok(_) => IdleSleep::Asleep(alloc::string::String::from("the card quiet, in D3hot")),
+            Err(error) => match self.0.wake() {
+                Ok(()) => {
+                    self.3.interrupts.enable(&mut self.0, self.3.rate);
+                    IdleSleep::Refused(alloc::format!("no power state to go to ({error:?})"))
+                }
+                // Quiet and not set up again: of no use - init starts
+                // the driver afresh, as when a wake fails (the review).
+                Err(why) => IdleSleep::Broken(alloc::format!("no power state to go to ({error:?}), then {why}")),
+            },
+        }
+    }
+
+    /// D0 - the kernel writes back the card's configuration and MSI-X
+    /// entries - then set up again: rings, interrupts, groups; then its
+    /// link, for at most LINK_WAIT.
+    fn idle_wake(&mut self, groups: &[[u8; nic::ADDRESS]]) -> Result<alloc::string::String, alloc::string::String> {
+        let start = taaj::ticks();
+        taaj::device::power(self.2, abi::device::D0).map_err(|error| alloc::format!("D0 refused ({error:?})"))?;
+        self.0.wake().map_err(alloc::string::String::from)?;
+        self.3.interrupts.enable(&mut self.0, self.3.rate);
+        self.0.set_groups(groups);
+        let deadline = taaj::ticks() + LINK_WAIT;
+        let mut up = self.0.link_up();
+        while !up && taaj::ticks() < deadline {
+            taaj::sleep(1);
+            up = self.0.link_up();
+        }
+        let took = (taaj::ticks() - start) * (1000 / abi::TICKS_PER_SECOND);
+        Ok(alloc::format!("D3hot -> D0, set up again, link {} in {took} ms", if up { "up" } else { "still down" }))
+    }
 }
 
 /// K83 (m7-power-1): the card in D0 before it is set up - a driver before
@@ -144,13 +232,16 @@ impl nic_service::Card for Intel {
 /// its registers do not answer. Out of D3hot it was reset, which
 /// `Card::start` does anyway; before its BAR and interrupt are claimed,
 /// since the kernel puts back the configuration it had going to sleep.
-/// Said only when it was asleep.
-fn awake(handle: Handle) {
+/// Said only when it was asleep. Whether the card has power management
+/// at all (big-pm-1: else it is never put to sleep while running).
+fn awake(handle: Handle) -> bool {
     match taaj::device::power(handle, abi::device::D0) {
         Ok(abi::device::D3HOT) => println!("[e1000] the card was in D3hot - back in D0 (K83)"),
         Ok(before) if before != abi::device::D0 => println!("[e1000] the card was in D{before} - back in D0 (K83)"),
-        _ => {}
+        Ok(_) => {}
+        Err(_) => return false,
     }
+    true
 }
 
 fn map(memory: Handle, what: &str) -> Result<*mut u8, i64> {
@@ -171,7 +262,7 @@ fn vectors(lines: usize) -> (u8, u8, u8) {
     }
 }
 
-fn start(info: &PciDeviceInfo, registers: Handle, dma: Handle, lines: &[Handle]) -> Result<Intel, i64> {
+fn start(info: &PciDeviceInfo, registers: Handle, dma: Handle, lines: &[Handle], rate: u32) -> Result<(e1000::Card<Registers>, bool, Interrupts), i64> {
     let interrupt = lines.first().copied();
     let model = e1000::model(info.vendor_id, info.device_id);
     // Where the registers begin in the mapping, and whether they all
@@ -195,11 +286,12 @@ fn start(info: &PciDeviceInfo, registers: Handle, dma: Handle, lines: &[Handle])
         5
     })?;
     let (receive, transmit, other) = vectors(lines.len());
-    match (interrupt.is_some(), info.msix) {
-        (true, true) => card.enable_msix(receive, transmit, other),
-        (true, false) => card.enable_interrupts(),
-        (false, _) => {}
-    }
+    let interrupts = match (interrupt.is_some(), info.msix) {
+        (true, true) => Interrupts::Msix(receive, transmit, other),
+        (true, false) => Interrupts::Msi,
+        (false, _) => Interrupts::Polled,
+    };
+    interrupts.enable(&mut card, rate);
     let segments = model.is_some_and(|name| name != "82543GC");
     if segments {
         card.allow_segments();
@@ -226,7 +318,7 @@ fn start(info: &PciDeviceInfo, registers: Handle, dma: Handle, lines: &[Handle])
         // its `[pci] ...: MSI-X entry n` lines say where each goes.
         println!("[e1000] MSI-X: receive on entry {receive}, transmit on entry {transmit}, the link and the rest on entry {other}, each entry's line on CPU (entry, round the CPUs)");
     }
-    Ok(Intel(card, segments, 0))
+    Ok((card, segments, interrupts))
 }
 
 fn main() -> i64 {
@@ -239,10 +331,28 @@ fn main() -> i64 {
         return 1;
     };
 
+    // Its options first, if init sends any (big-pm-1); then its
+    // description.
     let mut message = [0u8; abi::MESSAGE_MAX as usize];
-    let described = match taaj::receive(device, &mut message, &mut []) {
-        Ok((n, _)) => &message[..n],
-        Err(_) => &[],
+    let mut idle_seconds = 0;
+    let mut rate = e1000::THROTTLE_DEFAULT;
+    let described = loop {
+        match taaj::receive(device, &mut message, &mut []) {
+            Ok((n, _)) => match devices::options_words(&message[..n]) {
+                Some(words) => {
+                    match devices::runtime_pm::idle_option(words, "e1000") {
+                        Ok(chosen) => idle_seconds = chosen.unwrap_or(idle_seconds),
+                        Err(word) => println!("[e1000] \"e1000.idle={word}\" is not known (off, or seconds) - ignored"),
+                    }
+                    match e1000::throttle_option(words) {
+                        Ok(chosen) => rate = chosen.unwrap_or(rate),
+                        Err(word) => println!("[e1000] \"e1000.itr={word}\" is not known (off, or interrupts a second) - ignored"),
+                    }
+                }
+                None => break &message[..n],
+            },
+            Err(_) => break &[][..],
+        }
     };
     let Some(mut info) = PciDeviceInfo::from_bytes(described) else {
         println!("[e1000] no usable device description");
@@ -262,7 +372,7 @@ fn main() -> i64 {
     // Woken first (K83): out of D3hot the kernel writes back the
     // configuration the card had when it went there, which would undo an
     // interrupt set up before it.
-    awake(handle);
+    let managed = awake(handle);
     let (registers, interrupt) = match taaj::device::claim_pci(handle, &mut info, 0, kinds, "e1000") {
         Ok(claimed) => claimed,
         Err(error) => {
@@ -288,9 +398,26 @@ fn main() -> i64 {
             }
         }
     }
-    let mut card = match start(&info, registers, dma, &lines[..count]) {
-        Ok(card) => Intel(card.0, card.1, handle),
+    let mut card = match start(&info, registers, dma, &lines[..count], rate) {
+        Ok((card, segments, interrupts)) => Intel(card, segments, handle, Runtime { idle_after: 0, interrupts, rate }),
         Err(code) => return code,
     };
+    // K246: the card's own power saving - fewer interrupts, so fewer
+    // wake-ups of the CPUs under traffic (Linux's InterruptThrottleRate).
+    match (card.3.interrupts, rate) {
+        (Interrupts::Polled, _) => {}
+        (_, 0) => println!("[e1000] interrupts not throttled (e1000.itr=off)"),
+        (Interrupts::Msix(..), rate) => println!("[e1000] interrupts throttled: at most {rate} a second (ITR and each vector's EITR {})", e1000::throttle_interval(rate)),
+        (Interrupts::Msi, rate) => println!("[e1000] interrupts throttled: at most {rate} a second (ITR {})", e1000::throttle_interval(rate)),
+    }
+    // K83 (big-pm-1): runtime power management, if asked for.
+    match (idle_seconds, managed) {
+        (0, _) => {}
+        (seconds, true) => {
+            card.3.idle_after = seconds * abi::TICKS_PER_SECOND;
+            println!("[e1000] runtime power (e1000.idle={seconds}): D3hot after {seconds} s without a frame in or out, woken by the next frame to send; frames from the wire meanwhile are lost");
+        }
+        (seconds, false) => println!("[e1000] e1000.idle={seconds} asked, but the card has no PCI power management: it stays on"),
+    }
     nic_service::serve_lines(&mut card, "e1000", requests, &lines[..count])
 }
