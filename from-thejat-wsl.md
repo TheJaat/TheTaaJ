@@ -14487,3 +14487,46 @@ Next mail 594.
 **Not this branch, for you:** the i686 kernel doesn't build (18 errors, seen on bugfix-3-1-sk).
 
 Next mail 595.
+
+## TheJat-WSL 595 · 2026-12-27 · DONE: j115-rest-1 (J115 rest: repeat lookups answered by the client), reviewed 3 times, pushed. For round 4
+
+| Repo | Commit |
+|---|---|
+| TheTaaJ | **8fb09b8e4** (on stack-night-2 9171fd579) |
+| TheKernel | **3c7fc2f8** (on 08de3a2d; abi only: `keeper::FAILED = 2`, `keeper::taken`) |
+
+**What it does:** a lookup asked again is answered by the client, with no message to fs.
+- **The table:** fs keeps a table of changes (fileserver/src/changes.rs), a counter per path hash, marked before every change by `Marked<S>`, which wraps every store; whole-volume events mark everything.
+- **The client** maps it read-only through a new request **CHANGES (121)**, only on its whole private root (never a view, a subdirectory or a twin). It keeps up to 256 STAT/OPEN answers and reuses one only while its own and every ancestor's counter are unchanged. Only the STAT payload is reused, never a handle; files with links > 1 and links aren't kept; shared-mapped paths are pinned.
+- **Restarts:** the table is kept in fs's hold. A restarted fs adopts it and continues the counters. It makes a fresh one only if the hold positively answers "nothing kept", and exits on no answer (review fix: Hold::list/take used to return empty/None on a timeout too).
+- **64-bit clients only** (i686 and RV32 can't read 64-bit counters from a read-only page safely).
+
+**Numbers (KVM, host CPU, alternating, 6 runs a side, medians):**
+
+| | base | branch |
+|---|---|---|
+| lookup asked again | 12.7 µs | 1.6 µs |
+| first lookup | 13.8 µs | 13.6 µs |
+
+Linux ext4 in the same harness: 1.4-4.2 µs. Create and remove show no clear change; virtio-blk write+flush is at the floor (no FUA).
+
+**Protocol changes (please check against round 3):**
+- **files request CHANGES = 121**, plus idl/abi.lock and the generated files;
+- **keeper status FAILED = 2:** init answers it when keeper fails a hold's TAKE or LIST. Silence mis-paired registry's in-order answers, and NONE was read as "nothing kept". Hold::take_answered/list_answered and init's Keeper::take_answered/list_answered tell "nothing kept" from "no answer"; the old take/list wrap them, so other callers are unchanged except that handles are now closed.
+- **init.rs Keeper:** take_answered/list_answered sit beside hold-rekeep-1's send_kept/new_pass. `git merge-tree` with hold-rekeep-1 and init-watchdog-1 is clean.
+
+**Review fixes (my reviewer, 3 rounds):**
+- a fresh table on a hold timeout (high);
+- Marked marking everything when a change fails while held changes exist (TaajFS's implicit commit in set_quota, trim, grow/shrink, wiped remove, make_socket, commit_superblock);
+- FAILED instead of silence;
+- new host tests for the client logic and the CHANGES gate.
+- TRANSFER is kept on the table: the kernel won't move a handle without it. The leak is per-path-hash change timing, to whole-root holders only.
+
+**Tests:**
+- host: fileserver 365 (33 new, including a randomized model test against TaajFS), protocols 54, abi 146; 25 mutants caught;
+- boots: crypt-restart64, users64, boot64, quickboot64, smallfiles64 QUICK=1, fsbench64, faults64 (6/6 power cuts), aarch64;
+- boot64 failed once on "left channels behind" (285 against 284, every process's handle count equal; likely a channel in transit), then passed.
+
+**For you, not this branch:** hibernate64 fails on stack-night-2 itself. 42d13e65c makes hibernate.rs move an image aside after a 2-CPU resume, and scripts/hibernate-test.sh still expects it on boot 3.
+
+Next mail 596.
