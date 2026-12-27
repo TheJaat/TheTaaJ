@@ -873,19 +873,13 @@ impl Keeper {
         let mut reply = [0u8; 1 + abi::keeper::DATA_MAX];
         let mut handles = [0u64; abi::MESSAGE_HANDLES_MAX as usize];
         let (n, count) = taaj::receive(channel, &mut reply, &mut handles).map_err(|_| ())?;
-        match reply.get(..n).and_then(|reply| reply.first()) {
-            Some(&abi::keeper::OK) => Ok(Some((reply[1..n].to_vec(), handles[..count].to_vec()))),
-            Some(&abi::keeper::NONE) => {
+        match abi::keeper::taken(reply.get(..n).and_then(|reply| reply.first()).copied()) {
+            Some(true) => Ok(Some((reply[1..n].to_vec(), handles[..count].to_vec()))),
+            known => {
                 for &handle in &handles[..count] {
                     let _ = taaj::close(handle);
                 }
-                Ok(None)
-            }
-            _ => {
-                for &handle in &handles[..count] {
-                    let _ = taaj::close(handle);
-                }
-                Err(())
+                known.map(|_| None).ok_or(())
             }
         }
     }
@@ -5367,20 +5361,23 @@ fn serve_hold(keeper: &Keeper, service: &str, hold: Handle) -> bool {
                 Ok(None) => {
                     let _ = taaj::send(hold, &[abi::keeper::NONE], &[]);
                 }
-                // keeper did not answer: no answer either, so the service
-                // does not take "not asked" for "nothing kept" (its wait
-                // ends without one: j115-rest-1).
-                Err(()) => {}
+                // keeper did not answer: FAILED - not NONE, which the
+                // service would take for "nothing kept" (j115-rest-1), and
+                // not silence, which a service pairing each answer with
+                // its oldest request (the registry) would mis-pair.
+                Err(()) => {
+                    let _ = taaj::send(hold, &[abi::keeper::FAILED], &[]);
+                }
             }
         }
         Some(abi::keeper::LIST) => {
             close(&handles[..count]);
             let prefix = alloc::format!("held.{service}.");
-            // keeper did not answer: NONE, which a hold's LIST never is
-            // otherwise - so the service does not take it for "no names"
+            // keeper did not answer: FAILED, as for a TAKE - not OK, so
+            // the service does not take it for "no names"
             // (`Hold::list_answered`, j115-rest-1).
             let Ok(names) = keeper.list_answered(&kept) else {
-                let _ = taaj::send(hold, &[abi::keeper::NONE], &[]);
+                let _ = taaj::send(hold, &[abi::keeper::FAILED], &[]);
                 return true;
             };
             let mut reply = alloc::vec![abi::keeper::OK];

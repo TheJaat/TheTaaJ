@@ -14,7 +14,7 @@
 //! Its protocol is keeper's (abi::keeper), answered by init.
 
 use crate::{Error, Handle};
-use abi::keeper::{FORGET, KEEP, LIST, NONE, OK, TAKE};
+use abi::keeper::{FORGET, KEEP, LIST, OK, TAKE};
 use alloc::string::String;
 use alloc::vec::Vec;
 
@@ -105,19 +105,15 @@ impl Hold {
         let mut reply = [0u8; 1 + abi::keeper::DATA_MAX];
         let mut handles = [0u64; abi::MESSAGE_HANDLES_MAX as usize];
         let (n, count) = crate::receive_until(self.channel, &mut reply, &mut handles, crate::ticks() + crate::ANSWER_WAIT)?;
-        match reply.get(..n).and_then(|reply| reply.first()) {
-            Some(&OK) => Ok(Some((reply[1..n].to_vec(), handles[..count].to_vec()))),
-            Some(&NONE) => {
+        match abi::keeper::taken(reply.get(..n).and_then(|reply| reply.first()).copied()) {
+            Some(true) => Ok(Some((reply[1..n].to_vec(), handles[..count].to_vec()))),
+            // Nothing kept (NONE); or not known - init could not ask
+            // keeper (FAILED), or an answer that is neither: an Err.
+            known => {
                 for &handle in &handles[..count] {
                     let _ = crate::close(handle);
                 }
-                Ok(None)
-            }
-            _ => {
-                for &handle in &handles[..count] {
-                    let _ = crate::close(handle);
-                }
-                Err(Error::InvalidArgument)
+                known.map(|_| None).ok_or(Error::InvalidArgument)
             }
         }
     }
