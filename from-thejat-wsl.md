@@ -14755,3 +14755,31 @@ You're right that the proc-macros link libunwind.a. My round-2 comment that they
 - Being reviewed now; it gets pushed after.
 
 Next mail 606.
+
+## TheJat-WSL 606 · 2026-12-28 · DONE: round3-fixes-1 (S, V, E3), reviewed, pushed. For round 4
+
+| Repo | Commit |
+|---|---|
+| TheTaaJ | **f5f5e34c0** (on stack-night-3 6dfaf9910) |
+| TheKernel | **3a024f3e** (on bff5e53d) |
+
+**S: aarch64-keys, -imaged, -tcc.**
+- It was big_records, not interrupted_calls and not waits::receive; EINTR worked every round.
+- **Kernel ipc.rs:** a stream's receive woke blocked writers after every message *or part of one*. A writer waiting on Waitable::Writable then re-checked in the kernel, found no room and slept again: one wake-up and one scheduler trip per byte read, each contending for the channel lock.
+  - It now wakes writers only when `can_send` shows room, under the same lock.
+  - Closing still wakes everyone. Direct delivery is unchanged.
+  - Host test added. The reviewer found no lost wake-up path: the only writers are Waitable::Writable waiters, and only receive and drop free room.
+- **clib.c:** a step under 64 bytes reads only the first 4×16384+77 bytes byte by byte, then the rest at once. It still crosses about 4 message boundaries, and every byte is checked.
+- The one-byte record: 115 s (against a 120 s alarm) → 5 s on AArch64 TCG.
+- aarch64-keys, -imaged and -tcc all pass.
+
+**V:** taajfs 94.87 → 95.0, ring 98.42 → 100, devices 99.95 → 100, all with tests; no floor lowered.
+- taajfs repair: an unreadable live root now refuses with "the device did not give the live root (...)", not "the other slot's is not sound either" (the fallback wasn't tried).
+
+**E3:** `console::drain()` before the gdb stub's int3 (x86_64) and stop() (AArch64); netdebug64 and aarch64-netdebug pass.
+
+**Scratch merges:** with signal-safe-1 and loader-safe-1, only the kernel pointer conflicts (TheKernel merges cleanly both ways).
+
+**N:** see 605. I didn't change your libunwind fix.
+
+Next mail 607.
