@@ -4587,11 +4587,11 @@ fn main() -> i64 {
         let Ok((_, code)) = taaj::wait_any(&watched[index..=index]) else { return 3 };
         let service = &mut services[which[index]];
         let _ = taaj::close(service.process);
-        // Stopped - by someone, or by its watchdog: no death of the
-        // request it was serving (crash-count-1, init-watchdog-1).
-        if servicefile::crashes::forgiven(code, service.watch.as_ref().is_some_and(Watch::stopped_it)) {
-            forgive(service);
-        }
+        // Stopped by someone: no death of the request it was serving
+        // (crash-count-1). Stopped by its watchdog: none only if that
+        // request was the watchdog's own ping (init-watchdog-1).
+        let watchdog_ping = service.watch.as_ref().filter(|watch| watch.stopped_it()).map(|watch| servicefile::crashes::hash(&watch.ping[..watch.ping_length]));
+        forgive_if(service, |in_hand| servicefile::crashes::forgiven(code, watchdog_ping, in_hand));
 
         // Stopped for a new screen (K217): started again at once, not
         // counted - a user trying modes is not a display that crashes.
@@ -5652,11 +5652,20 @@ fn stop_service(service: &mut Service) -> bool {
 /// time with someone reading the same file, and that read was refused
 /// until the next boot.
 fn forgive(service: &Service) {
+    forgive_if(service, |_| true);
+}
+
+/// `forgive`, if `decide` says so of the request the record has in hand
+/// (None: none).
+fn forgive_if(service: &Service, decide: impl FnOnce(Option<u64>) -> bool) {
     let Some(base) = service.crashes.and_then(|record| taaj::memory_map(record, true).ok()) else { return };
     // SAFETY: the record is a page (`keeper.memory` made it), mapped
     // writable just now and until the unmap below; its one other user,
     // the service's process, has ended.
-    servicefile::crashes::forgive(unsafe { &mut *base.cast::<[u64; servicefile::crashes::WORDS]>() });
+    let words = unsafe { &mut *base.cast::<[u64; servicefile::crashes::WORDS]>() };
+    if decide(servicefile::crashes::in_hand(words)) {
+        servicefile::crashes::forgive(words);
+    }
     let _ = taaj::memory_unmap(base);
 }
 

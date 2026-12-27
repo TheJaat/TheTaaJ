@@ -460,30 +460,67 @@ fn a_service_stopped_with_a_request_in_hand_did_not_die_of_it() {
     }
 }
 
+/// What init does when a service's process ends (init.rs): the record's
+/// request in hand looked at, forgiven or not by `forgiven`.
+fn ended(memory: &mut [u64; crate::crashes::WORDS], code: i64, watchdog_ping: Option<u64>) {
+    use crate::crashes::{forgive, forgiven, in_hand};
+    if forgiven(code, watchdog_ping, in_hand(memory)) {
+        forgive(memory);
+    }
+}
+
 #[test]
-fn a_service_its_watchdog_stopped_did_not_die_of_its_request() {
-    use crate::crashes::{forgive, forgiven, hash, Crashes, REFUSED_AFTER, WORDS};
+fn a_service_its_watchdog_stopped_on_its_ping_did_not_die_of_it() {
+    use crate::crashes::{hash, in_hand, Crashes, REFUSED_AFTER, WORDS};
     // init-watchdog-1: the watchdog's own ping in hand, stopped by the
     // watchdog again and again while memory was short - never refused.
     let ping = [72u8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
-    assert_eq!(hash(&ping), 0x7ca9_5aa5_577b_9faf, "the request stack-night-2's services named");
+    let ping_hash = hash(&ping);
+    assert_eq!(ping_hash, 0x7ca9_5aa5_577b_9faf, "the request stack-night-2's services named");
     let mut memory = [0u64; WORDS];
+    assert_eq!(in_hand(&memory), None, "a page no service has used");
     let _ = Crashes::open(&mut memory);
-    let signal = abi::signal::exit_code;
-    for code in [abi::STOPPED, signal(abi::signal::SIGKILL), abi::KILLED, -2] {
+    assert_eq!(in_hand(&memory), None, "a record with nothing in hand");
+    for code in [abi::STOPPED, abi::signal::exit_code(abi::signal::SIGKILL), abi::KILLED] {
         for _ in 0..REFUSED_AFTER + 1 {
             let (mut record, died) = Crashes::open(&mut memory);
             assert_eq!(died, None, "{code}");
             assert_eq!(record.begin(&ping), Ok(()));
-            if forgiven(code, true) {
-                forgive(&mut memory);
-            }
+            assert_eq!(in_hand(&memory), Some(ping_hash));
+            ended(&mut memory, code, Some(ping_hash));
         }
     }
-    // What init did not stop: a fault, a panic, an exit, an abort - a
-    // death of the request; a stop by someone else is not.
-    for (code, counted) in [(abi::KILLED, true), (-2, true), (0, true), (1, true), (signal(abi::signal::SIGABRT), true), (abi::STOPPED, false), (signal(abi::signal::SIGTERM), false)] {
-        assert_eq!(!forgiven(code, false), counted, "{code}");
+    let (mut record, _) = Crashes::open(&mut memory);
+    assert_eq!(record.begin(&ping), Ok(()), "the ping is served");
+}
+
+#[test]
+fn a_request_its_watchdog_stopped_it_on_still_counts_and_is_refused() {
+    use crate::crashes::{hash, Crashes, REFUSED_AFTER, WORDS};
+    // crash-count-1's protection kept: a request that hangs the service
+    // (here "deadlock"), the watchdog stopping it each time.
+    let ping_hash = hash(&[72u8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+    let mut memory = [0u64; WORDS];
+    let _ = Crashes::open(&mut memory);
+    for deaths in 0..REFUSED_AFTER {
+        let (mut record, died) = Crashes::open(&mut memory);
+        assert_eq!(died.map(|(_, n)| n), (deaths > 0).then_some(deaths));
+        assert_eq!(record.begin(b"deadlock"), Ok(()));
+        ended(&mut memory, abi::STOPPED, Some(ping_hash));
+    }
+    let (mut record, died) = Crashes::open(&mut memory);
+    assert_eq!(died, Some((hash(b"deadlock"), REFUSED_AFTER)));
+    assert_eq!(record.begin(b"deadlock"), Err(REFUSED_AFTER), "refused after REFUSED_AFTER watchdog stops");
+    // Stopped by someone else (not its watchdog) with a request in hand:
+    // forgiven; a fault, a panic, an exit, an abort: counted.
+    let signal = abi::signal::exit_code;
+    for (code, counted) in [(abi::KILLED, true), (-2, true), (0, true), (1, true), (signal(abi::signal::SIGABRT), true), (abi::STOPPED, false), (signal(abi::signal::SIGTERM), false), (signal(abi::signal::SIGKILL), false)] {
+        let mut memory = [0u64; WORDS];
+        let (mut record, _) = Crashes::open(&mut memory);
+        assert_eq!(record.begin(b"read a"), Ok(()));
+        ended(&mut memory, code, None);
+        let (record, _) = Crashes::open(&mut memory);
+        assert_eq!(record.deaths(hash(b"read a")) == 1, counted, "{code}");
     }
 }
 

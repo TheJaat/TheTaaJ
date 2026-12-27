@@ -15,9 +15,10 @@
 //!
 //! So memory counts as short until it has been seen not short for a
 //! while: CALM_FOR ticks since it was last seen short, and at least
-//! CALM_LOOKS looks in that time that each found it not short (a single
-//! look after init was away would not do). Init looks once each time
-//! round its loop, whether or not a service is silent.
+//! CALM_LOOKS looks in that time that each found it not short, each
+//! CALM_SPACING or more after the last one counted - init looks once
+//! each time round its loop, and passes come in bursts, so a burst of
+//! looks right after init was away would otherwise count as calm.
 
 /// Ticks of the clock init counts in, a second.
 pub const TICKS_PER_SECOND: u64 = 100;
@@ -28,6 +29,9 @@ pub const CALM_FOR: u64 = 10 * TICKS_PER_SECOND;
 
 /// Looks in that time that found memory not short, at least.
 pub const CALM_LOOKS: u32 = 3;
+
+/// The least time between two calm looks that both count: 1 s.
+pub const CALM_SPACING: u64 = TICKS_PER_SECOND;
 
 /// How long past its time a service may go unanswering while memory is
 /// short, in ticks: its patience again and again, up to this. One hung
@@ -43,13 +47,16 @@ pub const SHORT_PATIENCE: u64 = 300 * TICKS_PER_SECOND;
 pub struct Pressure {
     /// The tick memory was last seen short; None if never.
     last_short: Option<u64>,
-    /// Looks since then that found it not short.
+    /// Looks since then that found it not short, CALM_SPACING apart.
     calm_looks: u32,
+    /// The tick of the last look counted in `calm_looks` (or of the
+    /// last short one).
+    counted_at: u64,
 }
 
 impl Pressure {
     pub const fn new() -> Pressure {
-        Pressure { last_short: None, calm_looks: 0 }
+        Pressure { last_short: None, calm_looks: 0, counted_at: 0 }
     }
 
     /// A look at tick `now`: whether memory was short.
@@ -57,8 +64,10 @@ impl Pressure {
         if short {
             self.last_short = Some(now);
             self.calm_looks = 0;
-        } else if self.last_short.is_some() {
+            self.counted_at = now;
+        } else if self.last_short.is_some() && now.saturating_sub(self.counted_at) >= CALM_SPACING {
             self.calm_looks = self.calm_looks.saturating_add(1);
+            self.counted_at = now;
         }
     }
 
@@ -124,16 +133,22 @@ mod tests {
     }
 
     #[test]
-    fn long_enough_but_one_look_is_not_calm() {
-        // init away for a minute, then one look not short.
+    fn long_enough_but_one_burst_of_looks_is_not_calm() {
+        // init away for a minute, then a burst of looks not short: one
+        // counts.
         let mut pressure = Pressure::new();
         pressure.look(0, true);
-        pressure.look(6000, false);
-        assert!(pressure.short(6000));
-        pressure.look(6001, false);
-        assert!(pressure.short(6001));
-        pressure.look(6002, false);
-        assert!(!pressure.short(6002));
+        for now in 6000..6010 {
+            pressure.look(now, false);
+            assert!(pressure.short(now), "{now}");
+        }
+        // A second look a second after the first counted, then a third.
+        pressure.look(6000 + CALM_SPACING - 1, false);
+        assert!(pressure.short(6000 + CALM_SPACING - 1));
+        pressure.look(6000 + CALM_SPACING, false);
+        assert!(pressure.short(6000 + CALM_SPACING));
+        pressure.look(6000 + 2 * CALM_SPACING, false);
+        assert!(!pressure.short(6000 + 2 * CALM_SPACING));
     }
 
     #[test]

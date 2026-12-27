@@ -51,22 +51,36 @@ pub fn stopped(code: i64) -> bool {
 }
 
 /// Whether the request in a service's record is to be forgiven when its
-/// process ended with `code`: it was stopped (`stopped`), or init itself
-/// ended it - its watchdog (`by_init`), whatever the code says. Only a
-/// fault, a panic, an abort or an exit in the middle of a request is a
-/// death of that request.
+/// process ended with `code`, `in_hand` being that request (`in_hand`).
 ///
-/// A watchdog's stop counted once (crash-count-1: "the request in hand
-/// may be what hung it"). Under memory pressure it was nearly always the
-/// watchdog's own ping in hand - FILES_PING, the same bytes for every
-/// file service - while the service waited for its pages: tmp, dev, proc
-/// and packages each stopped twice, and then each refused that request
-/// for good (stack-night-2's swap tests, init-watchdog-1). A request
-/// that hangs a service is still bounded: the watchdog stops it, and
-/// init gives up on a service that ends too often (its file's
-/// `restarts`).
-pub fn forgiven(code: i64, by_init: bool) -> bool {
-    by_init || stopped(code)
+/// - Stopped by someone (`stopped`), not by its watchdog: forgiven, as
+///   crash-count-1 made it.
+/// - Stopped by its watchdog (`watchdog_ping`, the hash of the ping that
+///   watchdog sends): forgiven only if the request in hand was that ping
+///   (init-watchdog-1). A service stopped while serving its own watchdog
+///   is slow - its pages coming back from swap, as in stack-night-2's
+///   swap tests, where tmp, dev, proc and packages each died twice of
+///   FILES_PING and then refused it for good - not hung by a request.
+///   Any other request in hand still counts (crash-count-1: the request
+///   may be what hung it): a request that deadlocks the service is
+///   refused after REFUSED_AFTER stops, where the restart limit alone
+///   would not end a cycle as slow as the watchdog's.
+/// - Anything else - a fault, a panic, an abort, an exit in the middle
+///   of a request - is a death of that request.
+///
+/// Not forgiven for memory being short when the watchdog stopped it:
+/// by then the grace (K287, up to 300 s) has run out, and in every stop
+/// seen under pressure the request in hand was the ping anyway.
+pub fn forgiven(code: i64, watchdog_ping: Option<u64>, in_hand: Option<u64>) -> bool {
+    match watchdog_ping {
+        Some(ping) => in_hand.is_none_or(|hash| hash == ping),
+        None => stopped(code),
+    }
+}
+
+/// The request a record says its process had in hand, if any.
+pub fn in_hand(words: &[u64; WORDS]) -> Option<u64> {
+    (words[0] == MARK && words[1] != 0).then_some(words[1])
 }
 
 /// The request in the record, if any, taken out of it: the process that

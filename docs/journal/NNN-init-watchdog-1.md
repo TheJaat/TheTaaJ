@@ -40,8 +40,8 @@ Under KVM, on stack-night-2 as it is:
 - `Pressure::look(now, short)` is called once each time round init's loop, not only when a service is silent. It notes when memory was last seen short and how many looks since found it not short.
 - `Pressure::short(now)` holds until both are true:
   - CALM_FOR (10 s) has passed since memory was last seen short;
-  - and at least CALM_LOOKS (3) looks since found it not short.
-- So a single look after init was away cannot end it.
+  - and at least CALM_LOOKS (3) looks since found it not short, each at least CALM_SPACING (1 s) after the last one counted.
+- So neither a single look nor a burst of passes after init was away can end it. (The first version counted every look, so three passes within 20 ms after init was away for a minute counted as calm. Found in review and fixed in a later commit on this branch.)
 - Before, the grace held only while the kernel's pressure handle was ready at the very look that found the service silent. Memory hovers at the swap level: fs's own log flips between "memory runs low" and "memory is no longer short" many times a second.
 
 **2. The grace's cap is 5 minutes, not 60 s** (`SHORT_PATIENCE`):
@@ -50,10 +50,12 @@ Under KVM, on stack-night-2 as it is:
 - They are slow, not hung, so 300 s. One hung while memory stays short is still stopped, 5 minutes later.
 - The stretch still ends with any answer, and with a restart.
 
-**3. A stop by init is no death of the request in hand** (`crashes::forgiven(code, by_init)`):
-- The record's request is forgiven if the process was stopped (SIGKILL, SIGTERM, STOPPED, as before), or if init's watchdog stopped it, whatever its end code.
-- Only a fault, a panic, an abort, or an exit in the middle of a request counts a death.
-- This goes back on crash-count-1's "a watchdog's stop still counts". In practice the request in hand at a watchdog stop under memory pressure is the watchdog's own ping. A request that hangs a service is still bounded: the watchdog stops it each time, and init gives up on a service that ends too often (its file's `restarts`). It is only no longer refused.
+**3. A watchdog's stop on its own ping is no death of the ping** (`crashes::forgiven(code, watchdog_ping, in_hand)`):
+- Stopped by someone other than its watchdog (SIGKILL, SIGTERM, STOPPED): forgiven, as crash-count-1 made it.
+- Stopped by its watchdog: forgiven only if the request in the record (`crashes::in_hand`) is the hash of that watchdog's own ping. init reads it in `forgive_if`, with the record mapped as `forgive` mapped it.
+- Any other request in hand at a watchdog stop still counts (crash-count-1: "the request may be what hung it"), and so does a fault, a panic, an abort or an exit mid-request.
+- **Why not every watchdog stop**, as the first commit had it: the review found a regression. A request that deadlocks a service would never be refused, and the restart limit (5 in 30 s) does not trip when each cycle takes the watchdog's 6 s, let alone 300 s under pressure. That service would hang and restart for ever.
+- **Not forgiven for memory being short at the stop**: by then the grace (up to 300 s) has run out, and in every stop seen under pressure (stack-night-2's, and the base here) the request in hand was the ping anyway. A client's request that the watchdog stops twice under pressure is refused only after two stops, each up to 300 s.
 
 **4. The services k286-2 gave a swapped heap keep a reserved one for now** (`taaj::NAMES_AT_HEAPS`, off; a commit of its own):
 - With (1)-(3), nothing was stopped or refused, but swap64 still failed, and every service took 10-90 s to answer its ping all through the swap (below, "What made swap slow").
@@ -78,9 +80,9 @@ Under KVM, on stack-night-2 as it is:
    - Evidence: a temporary build's log ("[init] net: short true since 12860 now 18860"): memory short at every look, the service stopped at exactly 60 s. Given longer, the services answered after up to 90 s.
    - Fix: SHORT_PATIENCE 300 s.
 3. **A watchdog stop counted a death of the request in hand, which was the watchdog's own ping.**
-   - Evidence: "died serving a request (7ca95aa5577b9faf)" in packages, fs and proc on the base, and packages' "refused from now on". The hash is FILES_PING's (host test `a_service_its_watchdog_stopped_did_not_die_of_its_request` checks it).
-   - Fix: `crashes::forgiven`; init forgives when its watchdog stopped the process.
-   - Proof: that host test; in every boot after the fix, no "died serving" line follows a watchdog stop.
+   - Evidence: "died serving a request (7ca95aa5577b9faf)" in packages, fs and proc on the base, and packages' "refused from now on". The hash is FILES_PING's (a host test checks it).
+   - Fix: `crashes::forgiven`; init forgives a watchdog stop when the ping was in hand.
+   - Proof: the host tests `a_service_its_watchdog_stopped_on_its_ping_did_not_die_of_it` and `a_request_its_watchdog_stopped_it_on_still_counts_and_is_refused` (refused after REFUSED_AFTER watchdog stops). In every boot after the fix, no "died serving" line follows a watchdog stop.
 4. **Swap ran 5-6 times slower with the services' heaps in swap, and swap64's second half could not be typed.**
    - Evidence: swap64 with (1)-(3) and (5): swapcheck 160 in 29209 ticks, 145 "slow to answer" lines, and the shell reading no line after `swapcheck 160 &` for over 6 minutes (failed). aarch64-swap: no stop, no refusal, 350 "slow to answer" lines, and swapcheck 160 not done in the test's time (failed, as on the base).
    - Cause: k286-2 made 31 more services' heaps swappable. Reclaim takes swap pages with no regard for whether they were just used: a hand per paged object, no accessed bit, and AArch64 maps with the access flag already set. So each service, and the shell's chain (kbd, vconsole, term, shell), had its pages taken again soon after each use, and each page came back through swapd's queue behind swapcheck's STOREs.
@@ -93,10 +95,10 @@ Under KVM, on stack-night-2 as it is:
 
 ## Tests
 
-- **Host:** servicefile 66 + 7 passed. The new tests: four in `pressure` and `a_service_its_watchdog_stopped_did_not_die_of_its_request`.
-- **Mutants:** 12 hand mutants, each applied alone to a copy of servicefile, all caught.
-  - pressure.rs: `||` to `&&`, `<` to `<=` (twice), the count not reset when short, `is_some` to `is_none`, never-short to short, `>=` to `>` on the cap, `first` always true, the stretch's start not kept;
-  - crashes.rs: `forgiven` as `stopped` alone, as `&&`, and as always.
+- **Host:** servicefile 67 + 7 passed. The new tests: four in `pressure` (one of them on a burst of looks after init was away) and the two named under bug 3. These go through the decision init makes (`in_hand`, `forgiven`, `forgive`) on a real record.
+- **Mutants:** 12 hand mutants on the first commit, all caught; then 13 on the review's fixes, each applied alone to a copy of servicefile, all caught:
+  - crashes.rs: a watchdog stop always forgiven, never forgiven, forgiven on another request, or by `stopped`; a stop by others always or never forgiven; `in_hand` without the mark check, or without the zero check;
+  - pressure.rs: the spacing `>=` to `>`; no spacing at all; `counted_at` not set when short; not set when counted; CALM_LOOKS `<` to `<=`.
 - **Builds:** x86_64 and AArch64, no warnings.
 - **Boots** (KVM), in the Testing note's table.
 
@@ -129,6 +131,12 @@ A global clock for reclaim was tried: each reclaim going on from the object the 
   - j79-shared-1 did not change reclaim.rs.
   - No cause found beyond design point 5. With the services' heaps no longer in swap, far fewer paged objects come and go under pressure: the same load that made those dumps is gone.
 
+## Notes for later (from the review)
+
+- **K287's AWAY rule** (`Watch::excused`) gives every service its whole time again when init looks more than AWAY late. If init is late on every pass, a hung service is never found. This is an old hole, not this branch's.
+- **With NAMES_AT_HEAPS off**, the 31 services' `names.{name}` registry channels that init makes for their heaps are dead state until it is on again.
+- **The other plain SpinLocks taken in system calls** (devices.rs's lists, platform_devices.rs's, the IOMMU maps) can leave other threads spinning on a switched-out holder, as PAGED could. They are hardly contended, so this was not seen; each should become an IrqLock, or its holder should not be switched out.
+
 ## Testing note
 
 Start: `make run64` with `MEMORY=192M` and a test disk (`make swap64-test` makes one).
@@ -136,7 +144,7 @@ Start: `make run64` with `MEMORY=192M` and a test disk (`make swap64-test` makes
 | Type | You should see |
 |---|---|
 | `swapcheck 160` | `swapcheck: 160 MiB of swap memory: 40960 pages written and read back in N ticks; every page as written`, N about 5000 under KVM; no `[init] ... has not answered` while it runs (a `slow to answer ... given up to 300 s more` line is allowed) |
-| (after any `[init] NAME has not answered ... - stopping it`) | no `[NAME] the last one died serving a request` |
+| (after any `[init] NAME has not answered ... - stopping it`) | no `[NAME] the last one died serving a request (7ca95aa5577b9faf)` (the watchdog's ping); another request named there was in hand at the stop, and counts |
 
 Boots of this branch (KVM, under the shared boot slots):
 
@@ -150,6 +158,7 @@ Boots of this branch (KVM, under the shared boot slots):
 | boot64-test (K148's poisoned, the watchdog's checks) | Passed (848 s). |
 | tcp64-test (netsurvive, K148 in net) | Passed (96 s). |
 | quickboot64-test | Passed. |
+| After the review's fixes: swap64-test, boot64-test (poisoned), quickboot64-test | Passed (128 s, 590 s, 7 s). |
 
 Reviewed: the whole diff, read as a reviewer would.
 - `Pressure` saturates its count, and `short` is false before any short look, so the watchdog is as before on a machine that is never short.
