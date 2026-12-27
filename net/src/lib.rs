@@ -35,6 +35,7 @@ pub mod hotplug;
 pub mod ntp;
 pub mod ports;
 pub mod siphash;
+pub mod toeplitz;
 pub mod http;
 pub mod stack;
 pub mod sync;

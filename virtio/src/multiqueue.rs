@@ -221,9 +221,98 @@ pub fn pair_for_frame(frame: &[u8], pairs: u16) -> u16 {
     flow_of(frame).map_or(0, |(a, b)| pair_for_flow(a, b, pairs))
 }
 
+/// Feature bit (of the high 32, so the modern interface only): the card
+/// steers received frames by a hash (RSS, virtio 1.2's 5.1.6.5.7) -
+/// K228, k228-rest-1. Needs CTRL_VQ.
+pub const FEATURE_RSS: u64 = 1 << 60;
+/// The control command that sets steering up
+/// (VIRTIO_NET_CTRL_MQ_RSS_CONFIG), in class CTRL_MQ.
+pub const CTRL_MQ_RSS_CONFIG: u8 = 1;
+/// In the configuration (with RSS): the longest key the card takes (u8),
+/// the longest table (u16), and the hashes it computes (u32), all
+/// little-endian; the configuration is RSS_CONFIG_END bytes long then.
+pub const CONFIG_RSS_MAX_KEY: u32 = 17;
+pub const CONFIG_RSS_MAX_TABLE: u32 = 18;
+pub const CONFIG_RSS_HASH_TYPES: u32 = 20;
+pub const RSS_CONFIG_END: u32 = 24;
+/// The hashes (VIRTIO_NET_RSS_HASH_TYPE_*): of an IPv4 packet's
+/// addresses, of a TCP segment's addresses and ports, the same for IPv6.
+pub const HASH_IPV4: u32 = 1 << 0;
+pub const HASH_TCPV4: u32 = 1 << 1;
+pub const HASH_IPV6: u32 = 1 << 3;
+pub const HASH_TCPV6: u32 = 1 << 4;
+
+/// What a card's configuration says of its RSS.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Rss {
+    pub max_key: u8,
+    pub max_table: u16,
+    pub types: u32,
+}
+
+impl Rss {
+    /// The hashes to ask of a card that computes `self.types`: TCP over
+    /// IPv4 at least (a connection's frames on one queue), and with it
+    /// IPv4's, IPv6's and TCP over IPv6's where it has them - None if it
+    /// cannot hash TCP over IPv4, or takes no key of `key` bytes or no
+    /// table of `table` entries.
+    pub fn types_for(&self, key: usize, table: usize) -> Option<u32> {
+        if self.types & HASH_TCPV4 == 0 || usize::from(self.max_key) < key || usize::from(self.max_table) < table {
+            return None;
+        }
+        Some(self.types & (HASH_IPV4 | HASH_TCPV4 | HASH_IPV6 | HASH_TCPV6))
+    }
+}
+
+/// The RSS_CONFIG command, into `into`: class and command, then
+/// `virtio_net_rss_config` - the hashes, the table's mask, the queue for
+/// frames no hash takes (`unclassified`), the table (each entry a queue
+/// pair's number; a power of two of them), the transmit queues to use,
+/// the key's length and the key. Its length; None if `into` is too
+/// short, the table not a power of two or a key longer than 255.
+pub fn rss_config_command(types: u32, table: &[u16], unclassified: u16, transmit_queues: u16, key: &[u8], into: &mut [u8]) -> Option<usize> {
+    if !table.len().is_power_of_two() || table.len() > usize::from(u16::MAX) + 1 || key.len() > 255 {
+        return None;
+    }
+    let length = 2 + 4 + 2 + 2 + 2 * table.len() + 2 + 1 + key.len();
+    let into = into.get_mut(..length)?;
+    into[0] = CTRL_MQ;
+    into[1] = CTRL_MQ_RSS_CONFIG;
+    into[2..6].copy_from_slice(&types.to_le_bytes());
+    into[6..8].copy_from_slice(&((table.len() - 1) as u16).to_le_bytes());
+    into[8..10].copy_from_slice(&unclassified.to_le_bytes());
+    let mut at = 10;
+    for entry in table {
+        into[at..at + 2].copy_from_slice(&entry.to_le_bytes());
+        at += 2;
+    }
+    into[at..at + 2].copy_from_slice(&transmit_queues.to_le_bytes());
+    into[at + 2] = key.len() as u8;
+    into[at + 3..].copy_from_slice(key);
+    Some(length)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_rss_command_as_the_specification_lays_it_out() {
+        let mut into = [0u8; 64];
+        let key = [0xA0, 0xA1, 0xA2];
+        let n = rss_config_command(HASH_TCPV4 | HASH_IPV4, &[0, 1, 1, 0], 0, 2, &key, &mut into).unwrap();
+        assert_eq!(n, 2 + 4 + 2 + 2 + 8 + 2 + 1 + 3);
+        assert_eq!(&into[..n], &[4, 1, 3, 0, 0, 0, 3, 0, 0, 0, 0, 0, 1, 0, 1, 0, 0, 0, 2, 0, 3, 0xA0, 0xA1, 0xA2]);
+        assert_eq!(rss_config_command(0, &[0, 1, 2], 0, 2, &key, &mut into), None, "a table of 3");
+        assert_eq!(rss_config_command(0, &[0; 128], 0, 2, &key, &mut into), None, "no room");
+        assert_eq!(rss_config_command(0, &[0; 4], 0, 2, &[0; 256], &mut [0u8; 400]), None, "a key past 255");
+        let rss = Rss { max_key: 40, max_table: 128, types: 0x1FF };
+        assert_eq!(rss.types_for(40, 128), Some(HASH_IPV4 | HASH_TCPV4 | HASH_IPV6 | HASH_TCPV6));
+        assert_eq!(Rss { types: HASH_TCPV4, ..rss }.types_for(40, 128), Some(HASH_TCPV4));
+        assert_eq!(Rss { types: HASH_IPV4 | HASH_TCPV6, ..rss }.types_for(40, 128), None, "no TCP over IPv4");
+        assert_eq!(rss.types_for(41, 128), None, "the key too long");
+        assert_eq!(rss.types_for(40, 256), None, "the table too long");
+    }
 
     #[test]
     fn mq_needs_the_control_queue() {

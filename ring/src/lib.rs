@@ -287,6 +287,24 @@ impl Consumer {
     /// The next record, copied to the start of `into`: its tag and its
     /// length. None if there is none now.
     pub fn next(&mut self, into: &mut [u8]) -> Result<Option<(u32, usize)>, Error> {
+        let most = into.len();
+        self.next_in_place(most, |tag, record| {
+            into[..record.len()].copy_from_slice(record);
+            (tag, record.len())
+        })
+    }
+
+    /// The next record where it lies in the ring, to `look` with its tag
+    /// - for a consumer that copies it on anyway (K228 step 2, a frame
+    /// straight into a card's buffers), one copy fewer than `next`. At
+    /// most `most` bytes: a longer record is skipped (TooLong). None if
+    /// there is none now. Its bytes are the other side's memory: a wrong
+    /// producer can change them while `look` reads, so `look` must only
+    /// copy them, and check what it acts on in its copy - never read the
+    /// same byte twice and trust both to agree. (Where the record is,
+    /// and how long, are checked here first, as for `next`.) The room is
+    /// given back once `look` returns.
+    pub fn next_in_place<R>(&mut self, most: usize, look: impl FnOnce(u32, &[u8]) -> R) -> Result<Option<R>, Error> {
         let capacity = self.shared.capacity();
         loop {
             let head = self.shared.word(HEAD).load(Ordering::Acquire);
@@ -311,15 +329,19 @@ impl Consumer {
             if length > record_max(capacity) || padded(length) > unread || padded(length) > to_end {
                 return Err(Error::Broken);
             }
-            if length > into.len() {
+            if length > most {
                 self.advance(padded(length));
                 return Err(Error::TooLong);
             }
             // SAFETY: at + 8 + length <= capacity (checked above): inside
-            // the data, and before head - written, and published.
-            unsafe { core::ptr::copy_nonoverlapping(self.shared.data().add(at + RECORD), into.as_mut_ptr(), length) };
+            // the data, and before head - written, and published; this
+            // side does not write it, and the producer does not until the
+            // room is given back (below, after `look`). A producer that
+            // breaks that changes only what `look` copies (its contract).
+            let record = unsafe { core::slice::from_raw_parts(self.shared.data().add(at + RECORD), length) };
+            let looked = look(tag, record);
             self.advance(padded(length));
-            return Ok(Some((tag, length)));
+            return Ok(Some(looked));
         }
     }
 
@@ -474,6 +496,27 @@ mod tests {
             assert_eq!(consumer.next(&mut into), Ok(Some((step, record_max(capacity)))));
             assert_eq!(&into[..record_max(capacity)], &bytes_of(step, record_max(capacity))[..]);
         }
+    }
+
+    #[test]
+    fn a_record_looked_at_in_place_is_the_one_written() {
+        let capacity = 1024;
+        let memory = Memory::new(capacity);
+        let (mut producer, mut consumer) = memory.pair(capacity);
+        for round in 0..300usize {
+            let length = round % (record_max(capacity) + 1);
+            let bytes: std::vec::Vec<u8> = (0..length).map(|n| (n * 7 + round) as u8).collect();
+            producer.push(round as u32, &[&bytes]).unwrap();
+            let seen = consumer.next_in_place(record_max(capacity), |tag, record| (tag, record.to_vec())).unwrap();
+            assert_eq!(seen, Some((round as u32, bytes)), "round {round}");
+            assert!(!consumer.pending());
+        }
+        // Longer than asked: skipped, the next one read.
+        producer.push(1, &[&[9u8; 40]]).unwrap();
+        producer.push(2, &[&[8u8; 4]]).unwrap();
+        assert_eq!(consumer.next_in_place(39, |_, _| ()), Err(Error::TooLong));
+        assert_eq!(consumer.next_in_place(39, |tag, record| (tag, record.len())), Ok(Some((2, 4))));
+        assert_eq!(consumer.next_in_place(39, |_, _| ()), Ok(None));
     }
 
     #[test]

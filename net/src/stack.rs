@@ -815,7 +815,7 @@ impl Shard {
         };
         let source = way.tables.source_for(from, None);
         let length = tcp::write(&mut self.frame.out[inner_at(from)..], source, from, &answer, 0);
-        let queue = shard_of(&way.shard_key, way.shards, segment.source_port, source, segment.destination_port);
+        let queue = shard_of(way.keys, way.shards, from, segment.source_port, source, segment.destination_port);
         way.dispatch(&mut self.frame, &mut self.counters, queue, from, ipv4::PROTOCOL_TCP, length, now, wire);
         true
     }
@@ -836,10 +836,36 @@ impl Shard {
     /// Place `place` free again.
     fn empty(&mut self, common: &Common, place: usize) {
         if let Some(slot) = self.slots[place].take() {
+            if slot.waiting {
+                give_backlog(common, slot.local_port);
+            }
             release_port(common, slot.local_port);
             common.loads[self.index].fetch_sub(1, Ordering::Relaxed);
         }
         self.ends[place] = None;
+    }
+}
+
+/// A place in `port`'s backlog (`Common::backlog`), if it has one free:
+/// fewer than TCP_BACKLOG connections to it waiting on every shard.
+fn take_backlog(common: &Common, port: u16) -> bool {
+    let mut backlog = common.backlog.lock();
+    let waiting = backlog.entry(port).or_insert(0);
+    if *waiting >= TCP_BACKLOG {
+        return false;
+    }
+    *waiting += 1;
+    true
+}
+
+/// A connection to `port` waits no longer: taken, or ended.
+fn give_backlog(common: &Common, port: u16) {
+    let mut backlog = common.backlog.lock();
+    if let Some(waiting) = backlog.get_mut(&port) {
+        *waiting = waiting.saturating_sub(1);
+        if *waiting == 0 {
+            backlog.remove(&port);
+        }
     }
 }
 
@@ -1048,6 +1074,13 @@ pub struct Common {
     held: AtomicUsize,
     /// Each shard's connections, kept by whoever serves it.
     loads: [AtomicUsize; SHARDS_MAX],
+    /// The connections to each listened port that are waiting - half
+    /// made, or made and not taken by its program - on every shard
+    /// together: TCP_BACKLOG at most (k228-rest-1: each shard counted its
+    /// own, so four shards took four times a listener's backlog, and
+    /// cnet's "until nobody takes more" never found the one left over).
+    /// Taken at a SYN, given back when the connection is taken or ends.
+    backlog: Mutex<BTreeMap<u16, usize>>,
     /// Places promised on each shard (k203-threads-1, bug 5): a
     /// connection from here to a port of its own that is listened on
     /// counts the place its SYN will take at the other end from the
@@ -1073,8 +1106,9 @@ struct Way<'a> {
     pinned: Option<usize>,
     common: &'a Common,
     secret: &'a [u8; SECRET],
-    /// Which shard a connection is on (`shard_of`): SipHash's key.
-    shard_key: [u64; 2],
+    /// Which shard a connection is on (`shard_of`): SipHash's key and
+    /// the card's (Toeplitz's, K228).
+    keys: &'a ShardKeys,
     /// How many shards there are (`shard_of`).
     shards: usize,
 }
@@ -1111,9 +1145,9 @@ pub struct Stack {
     /// What the connections' first numbers are made from (`seed`): a
     /// BLAKE2s key.
     secret: [u8; SECRET],
-    /// Which shard each connection is on (`shard_of`): a SipHash key
-    /// made from `secret` when it is given (`seed`).
-    shard_key: [u64; 2],
+    /// Which shard each connection is on (`shard_of`): keys made from
+    /// `secret` when it is given (`seed`).
+    keys: ShardKeys,
     /// Packets being put together from their pieces (K34): rare, so the
     /// control path's.
     wholes: Vec<Option<Whole>>,
@@ -1316,6 +1350,7 @@ impl Stack {
             ports: Mutex::new(BTreeMap::new()),
             held: AtomicUsize::new(0),
             loads: core::array::from_fn(|_| AtomicUsize::new(0)),
+            backlog: Mutex::new(BTreeMap::new()),
             promised: core::array::from_fn(|_| AtomicUsize::new(0)),
             tables: Mutex::new(Arc::clone(&tables)),
             generation: AtomicU64::new(0),
@@ -1333,7 +1368,7 @@ impl Stack {
             counters: Counters::default(),
             pinned: None,
             secret: [0; SECRET],
-            shard_key: shard_key(&[0; SECRET]),
+            keys: ShardKeys::new(&[0; SECRET]),
             wholes: (0..WHOLES).map(|_| None).collect(),
             batching: false,
         }
@@ -1372,7 +1407,7 @@ impl Stack {
             counters: Counters::default(),
             pinned: None,
             secret: self.secret,
-            shard_key: self.shard_key,
+            keys: self.keys.clone(),
             wholes: Vec::new(),
             batching: false,
         })
@@ -1418,14 +1453,14 @@ impl Stack {
 
     /// The control path's way out, its frame and its counters.
     fn control(&mut self) -> (Way<'_>, &mut Frame, &mut Counters) {
-        let way = Way { tables: &self.tables, pinned: self.pinned, common: &self.common, secret: &self.secret, shard_key: self.shard_key, shards: self.shards.len() };
+        let way = Way { tables: &self.tables, pinned: self.pinned, common: &self.common, secret: &self.secret, keys: &self.keys, shards: self.shards.len() };
         (way, &mut self.frame, &mut self.counters)
     }
 
     /// Shard `s`, and the way out its frames take - None if another
     /// stack serves it.
     fn shard(&mut self, s: usize) -> Option<(&mut Shard, Way<'_>)> {
-        let way = Way { tables: &self.tables, pinned: None, common: &self.common, secret: &self.secret, shard_key: self.shard_key, shards: self.shards.len() };
+        let way = Way { tables: &self.tables, pinned: None, common: &self.common, secret: &self.secret, keys: &self.keys, shards: self.shards.len() };
         Some((self.shards.get_mut(s)?.as_mut()?, way))
     }
 
@@ -1467,18 +1502,32 @@ impl Stack {
     }
 
     /// The shard the connection between `local_port` here and
-    /// `remote_port` on `remote` is on (K203): a keyed hash of the ends
-    /// (SipHash-2-4 under `shard_key`, made from `secret`), so that nobody
-    /// outside can choose ports that all land on one shard. This
-    /// machine's own address is left out: it follows from `remote` by the
-    /// routes, and the hash must not change while a connection lasts.
-    /// The two ports are taken in order (step 4), so a loopback
-    /// connection's two ends - the same address as `remote` on both -
-    /// are on one shard; one between two of this machine's addresses
-    /// (127.0.0.2 from 127.0.0.1) may still cross. With one shard, 0
-    /// without a hash.
+    /// `remote_port` on `remote` is on (K203, K228): `shard_of_ends`,
+    /// with this machine's end the address the routes send from to
+    /// `remote` - which is what `remote` sends to, and so what a card
+    /// steering by RSS hashes.
     pub fn shard_of(&self, local_port: u16, remote: Ip, remote_port: u16) -> usize {
-        shard_of(&self.shard_key, self.shards.len(), local_port, remote, remote_port)
+        self.shard_of_ends(self.source_for(remote), local_port, remote, remote_port)
+    }
+
+    /// The shard of the connection between `local`:`local_port` here
+    /// and `remote`:`remote_port` (K203, K228; the free `shard_of`): a
+    /// keyed hash of the ends, so that nobody outside can choose ports
+    /// that all land on one shard. Between two ends of this machine
+    /// (`local` is `remote`), SipHash-2-4 with the ports in order, so
+    /// that both ends are on one shard; with another machine, the
+    /// card's RSS hash (Toeplitz) and table, so that the connection is
+    /// on the shard whose queue its frames arrive on. With one shard, 0
+    /// without a hash.
+    pub fn shard_of_ends(&self, local: Ip, local_port: u16, remote: Ip, remote_port: u16) -> usize {
+        shard_of(&self.keys, self.shards.len(), local, local_port, remote, remote_port)
+    }
+
+    /// The key the card is to steer by (K228: VIRTIO_NET_F_RSS), for the
+    /// driver: the one `shard_of` hashes a connection with another
+    /// machine by, so that its frames come in on its shard's queue.
+    pub fn rss_key(&self) -> [u8; RSS_KEY] {
+        self.keys.rss
     }
 
     /// Whether shard `s` is served by this stack.
@@ -1598,7 +1647,7 @@ impl Stack {
     /// the first connection, and not changed after.
     pub fn seed(&mut self, secret: [u8; SECRET]) {
         self.secret = secret;
-        self.shard_key = shard_key(&secret);
+        self.keys = ShardKeys::new(&secret);
     }
 
     /// What the first card does itself, from now on (K58): what it
@@ -2179,7 +2228,7 @@ impl Stack {
         // 3): handed on before its sum is checked - that is the shard's
         // work.
         if header.protocol == ipv4::PROTOCOL_TCP && !to_everyone {
-            if let Some(s) = self.away(Ip::V4(header.source), payload) {
+            if let Some(s) = self.away(Ip::V4(header.source), Ip::V4(header.destination), payload) {
                 return Received::Passed(s);
             }
         }
@@ -2217,7 +2266,7 @@ impl Stack {
                 Ok(_) if to_everyone => Received::Dropped(Why::NotForUs),
                 Ok(segment) => {
                     self.counters.segments_in += 1;
-                    self.receive_tcp(Ip::V4(header.source), &segment, now, wire);
+                    self.receive_tcp(Ip::V4(header.source), Ip::V4(header.destination), &segment, now, wire);
                     Received::Handled
                 }
                 Err(Bad::Checksum) => Received::Dropped(Why::BadChecksum),
@@ -2448,12 +2497,15 @@ impl Stack {
             return Received::Dropped(Why::Unsupported);
         }
         let refused = message.kind == icmp::UNREACHABLE && matches!(message.code, icmp::CODE_PORT | icmp::CODE_PROTOCOL);
-        self.transport_error(protocol, Ip::V4(destination), first, refused)
+        self.transport_error(protocol, Ip::V4(source), Ip::V4(destination), first, refused)
     }
 
-    /// An ICMP or ICMPv6 error about a packet from here to `destination`
-    /// of `protocol`, whose first eight bytes are `first` (K34, K36).
-    fn transport_error<'a>(&mut self, protocol: u8, destination: Ip, first: &[u8], refused: bool) -> Received<'a> {
+    /// An ICMP or ICMPv6 error about a packet from `source` here to
+    /// `destination` of `protocol`, whose first eight bytes are `first`
+    /// (K34, K36). (The shard by the packet's own ends: the local address
+    /// is in the hash since k228-rest-1, and the one quoted is the
+    /// connection's, which may not be the routes' source.)
+    fn transport_error<'a>(&mut self, protocol: u8, source: Ip, destination: Ip, first: &[u8], refused: bool) -> Received<'a> {
         let from_port = u16::from_be_bytes([first[0], first[1]]);
         let to_port = u16::from_be_bytes([first[2], first[3]]);
         match protocol {
@@ -2464,13 +2516,13 @@ impl Stack {
             ipv4::PROTOCOL_TCP => {
                 // (About a connection another thread serves: the whole
                 // message handed on, K203 step 3.)
-                let s = self.shard_of(from_port, destination, to_port);
+                let s = self.shard_of_ends(source, from_port, destination, to_port);
                 if !self.serves(s) {
                     return Received::Passed(s);
                 }
                 let sequence = u32::from_be_bytes([first[4], first[5], first[6], first[7]]);
                 let ended = self
-                    .tcp_find(from_port, destination, to_port)
+                    .tcp_find(source, from_port, destination, to_port)
                     .and_then(|n| self.slot_mut(n))
                     .is_some_and(|slot| slot.connection.icmp_error(sequence, refused));
                 if ended {
@@ -2583,8 +2635,8 @@ impl Stack {
     /// The connection between `local_port` here and `remote_port` on
     /// `remote`, if there is one (and it has not ended): on the shard
     /// the ends hash to, and nowhere else.
-    fn tcp_find(&self, local_port: u16, remote: Ip, remote_port: u16) -> Option<usize> {
-        let s = self.shard_of(local_port, remote, remote_port);
+    fn tcp_find(&self, local: Ip, local_port: u16, remote: Ip, remote_port: u16) -> Option<usize> {
+        let s = self.shard_of_ends(local, local_port, remote, remote_port);
         self.shards[s].as_ref()?.find(local_port, remote, remote_port).map(|place| s * self.places + place)
     }
 
@@ -2631,8 +2683,10 @@ impl Stack {
         let n = self.numbers().find(|&n| {
             self.slot(n).is_some_and(|slot| slot.waiting && slot.local_port == port && !matches!(slot.connection.state(), State::SynReceived | State::Closed))
         })?;
+        let common = Arc::clone(&self.common);
         let slot = self.slot_mut(n)?;
         slot.waiting = false;
+        give_backlog(&common, port);
         Some((n, slot.remote, slot.remote_port))
     }
 
@@ -2654,7 +2708,7 @@ impl Stack {
         if self.is_mine_ip(remote) && self.is_listening(remote_port) {
             // (Its load as its thread last counted it, if another
             // serves it: a SYN that still finds no place is refused, K203.)
-            let other = self.shard_of(remote_port, self.source_for(remote), local_port);
+            let other = self.shard_of_ends(remote, remote_port, self.source_for(remote), local_port);
             // (And the places other connects to itself are owed there
             // until their SYNs come.)
             let promised = self.common.promised[other].load(Ordering::Acquire);
@@ -2756,25 +2810,27 @@ impl Stack {
     }
 
     /// The shard another thread serves that the TCP segment `segment`
-    /// (unparsed) from `from` is for (K203 step 3), if it is for one.
-    fn away(&self, from: Ip, segment: &[u8]) -> Option<usize> {
+    /// (unparsed) from `from` to `to` is for (K203 step 3), if it is for
+    /// one.
+    fn away(&self, from: Ip, to: Ip, segment: &[u8]) -> Option<usize> {
         if !self.split || segment.len() < 4 {
             return None;
         }
         let from_port = u16::from_be_bytes([segment[0], segment[1]]);
         let to_port = u16::from_be_bytes([segment[2], segment[3]]);
-        let s = self.shard_of(to_port, from, from_port);
+        let s = self.shard_of_ends(to, to_port, from, from_port);
         (!self.serves(s)).then_some(s)
     }
 
-    /// A segment from `from`: to the shard its ends hash to (K203).
-    fn receive_tcp(&mut self, from: Ip, segment: &tcp::Segment<'_>, now: u64, wire: &mut dyn Wire) {
+    /// A segment from `from` to `to`: to the shard its ends hash to
+    /// (K203).
+    fn receive_tcp(&mut self, from: Ip, to: Ip, segment: &tcp::Segment<'_>, now: u64, wire: &mut dyn Wire) {
         // (Nothing held back outlives its batch, K228 - even if a batch
         // was never ended.)
         if !self.batching && self.here().any(|shard| !shard.deferred.is_empty()) {
             self.end_of_batch(now, wire);
         }
-        let s = self.shard_of(segment.destination_port, from, segment.source_port);
+        let s = self.shard_of_ends(to, segment.destination_port, from, segment.source_port);
         let batching = self.batching;
         // (Never another thread's: `away` handed those on.)
         if let Some((shard, mut way)) = self.shard(s) {
@@ -2793,18 +2849,46 @@ fn next_identification(common: &Common) -> u16 {
     common.identification.fetch_add(1, Ordering::Relaxed).wrapping_add(1) as u16
 }
 
-/// Which of `shards` shards the connection between `local_port` here
-/// and `remote_port` on `remote` is on (`Stack::shard_of`).
+/// Which of `shards` shards the connection between `local`:`local_port`
+/// here and `remote`:`remote_port` is on (`Stack::shard_of_ends`).
 ///
-/// Keyed (`shard_key`, from the service's secret), so that nobody
-/// outside can choose ports that land on one shard; SipHash-2-4, not
-/// BLAKE2s as at first - this is worked out for every segment, and
-/// there BLAKE2s cost about as much as the rest of the segment's work
-/// (big-net-pool-1, `siphash`).
-fn shard_of(key: &[u64; 2], shards: usize, local_port: u16, remote: Ip, remote_port: u16) -> usize {
+/// Keyed (`ShardKeys`, from the service's secret), so that nobody
+/// outside can choose ports that land on one shard.
+///
+/// - Between two ends of this machine (`local` is `remote`): SipHash-2-4
+///   of the address and the two ports in order, not BLAKE2s as at first
+///   - this is worked out for every segment, and there BLAKE2s cost
+///   about as much as the rest of the segment's work (big-net-pool-1,
+///   `siphash`). No card sees such a connection.
+/// - With another machine (K228, k228-rest-1): what a card steering by
+///   RSS does with the connection's incoming frames - the Toeplitz hash
+///   of the remote end then this one (a received frame's source, then
+///   its destination), its low bits an entry of a table of RSS_TABLE
+///   whose entry i is queue `toeplitz::entry(i, shards)` (`abi::nic`'s
+///   steering: the driver sets the card's table so). So the connection is on the shard whose queue
+///   its frames arrive on, and a shard sends on its own queue pair -
+///   both ways on one CPU's thread.
+fn shard_of(keys: &ShardKeys, shards: usize, local: Ip, local_port: u16, remote: Ip, remote_port: u16) -> usize {
     if shards <= 1 {
         return 0;
     }
+    if local != remote {
+        let address = |ip: &Ip| -> ([u8; 16], usize) {
+            let mut bytes = [0u8; 16];
+            match ip {
+                Ip::V4(v4) => {
+                    bytes[..4].copy_from_slice(&v4.0);
+                    (bytes, 4)
+                }
+                Ip::V6(v6) => (v6.0, 16),
+            }
+        };
+        let ((from, a), (to, b)) = (address(&remote), address(&local));
+        let mut input = [0u8; crate::toeplitz::INPUT_MAX];
+        let n = crate::toeplitz::input(&from[..a], &to[..b], remote_port, local_port, &mut input);
+        return crate::toeplitz::queue(keys.toeplitz.hash(&input[..n]), shards);
+    }
+    let key = &keys.sip;
     // The remote address, then the two ports.
     let mut ends = [0u8; 16 + 4];
     let bytes: &[u8] = match &remote {
@@ -2833,6 +2917,40 @@ fn shard_key(secret: &[u8; SECRET]) -> [u64; 2] {
     // (Only fails for a key or an output of a size BLAKE2s has not.)
     let _ = crypto::blake2::blake2s(&mut bytes, secret, b"shard");
     crate::siphash::key(&bytes)
+}
+
+/// The key a card steers by (K228): RSS_KEY bytes of BLAKE2s under the
+/// secret - of "rss", then of "rss, more" for the 8 past BLAKE2s's 32 -
+/// once (`Stack::seed`), as `shard_key`.
+pub fn rss_key(secret: &[u8; SECRET]) -> [u8; RSS_KEY] {
+    let mut key = [0u8; RSS_KEY];
+    let (first, more) = key.split_at_mut(32);
+    let _ = crypto::blake2::blake2s(first, secret, b"rss");
+    let _ = crypto::blake2::blake2s(more, secret, b"rss, more");
+    key
+}
+
+/// The bytes of a card's steering key (K228; `abi::nic::RSS_KEY`).
+pub const RSS_KEY: usize = crate::toeplitz::KEY;
+/// The entries of a card's steering table (K228; `abi::nic::RSS_TABLE`):
+/// a connection with another machine is on shard (its hash mod this) mod
+/// the shards.
+pub const RSS_TABLE: usize = crate::toeplitz::TABLE;
+
+/// What the shards are chosen by (`shard_of`), all from the secret:
+/// SipHash's key, and the card's - with its tables, built once.
+#[derive(Clone)]
+struct ShardKeys {
+    sip: [u64; 2],
+    rss: [u8; RSS_KEY],
+    toeplitz: Arc<crate::toeplitz::Toeplitz>,
+}
+
+impl ShardKeys {
+    fn new(secret: &[u8; SECRET]) -> ShardKeys {
+        let rss = rss_key(secret);
+        ShardKeys { sip: shard_key(secret), rss, toeplitz: Arc::new(crate::toeplitz::Toeplitz::new(&rss)) }
+    }
 }
 
 /// Where a new connection's numbering starts: different for every pair
@@ -2990,7 +3108,7 @@ impl Shard {
             let queue = match local {
                 false => 0,
                 true if source == remote => self.index,
-                true => shard_of(&way.shard_key, way.shards, described.destination_port, source, local_port),
+                true => shard_of(way.keys, way.shards, remote, described.destination_port, source, local_port),
             };
             // Not sent - held back for an address, or dropped for want
             // of room - is the same as lost on the way: the connection
@@ -3053,8 +3171,8 @@ impl Shard {
                 // toolchain user64 builds with; stack-night-1).
                 let _ = way.common.promised[self.index].try_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1));
             }
-            let waiting = self.slots.iter().flatten().filter(|slot| slot.waiting && slot.local_port == segment.destination_port).count();
-            match (self.free_place_leaving(way.common), waiting < TCP_BACKLOG) {
+            let place = self.free_place_leaving(way.common);
+            match (place, place.is_some() && take_backlog(way.common, segment.destination_port)) {
                 (Some(place), true) => {
                     let first = first_number(way.tables, way.secret, segment.destination_port, from, segment.source_port, now);
                     let mut connection = Connection::accept(first, segment, TCP_BUFFERS);
@@ -3115,7 +3233,7 @@ impl Shard {
         let source = way.tables.source_for(from, None);
         let length = tcp::write(&mut self.frame.out[inner_at(from)..], source, from, &answer, 0);
         self.counters.refused += 1;
-        let queue = shard_of(&way.shard_key, way.shards, segment.source_port, source, segment.destination_port);
+        let queue = shard_of(way.keys, way.shards, from, segment.source_port, source, segment.destination_port);
         way.dispatch(&mut self.frame, &mut self.counters, queue, from, ipv4::PROTOCOL_TCP, length, now, wire);
     }
 }
@@ -5513,10 +5631,44 @@ mod tests {
         // And still spread over every shard.
         assert!(shards_used.iter().all(|&count| count >= 5), "{shards_used:?}");
         assert!(cards.0.is_empty(), "nothing through loopback goes to a card");
-        // The hash takes the ports in either order, and only the ports:
-        // for an address the ends differ on, they may not agree.
-        let to = Ip::V4(PEER);
+        // The hash takes the ports in either order between two ends of
+        // this machine; with another machine it is the card's (below).
+        let to = Ip::V4(LOOPBACK);
         assert!((1..2000u16).all(|port| stack.shard_of(port, to, 80) == stack.shard_of(80, to, port)));
+    }
+
+    /// A connection with another machine is on the shard whose queue a
+    /// card steering by RSS puts its frames in (K228, k228-rest-1): the
+    /// Toeplitz hash, under the key the driver is given (`rss_key`), of
+    /// the frame's source then destination, through the steering table.
+    #[test]
+    fn a_connection_with_another_machine_is_on_its_queues_shard() {
+        let stack = sharded(4, 0x3D);
+        let key = stack.rss_key();
+        assert_eq!(key, sharded(4, 0x3D).rss_key(), "the same secret, the same key");
+        assert_ne!(key, sharded(4, 0x3E).rss_key());
+        assert_ne!(key[..32], key[8..], "not one hash twice");
+        let mut counts = [0usize; 4];
+        for port in 1000..3000u16 {
+            for (remote, local) in [(Ip::V4(PEER), Ip::V4(OURS)), (Ip::V6(Ipv6([0x20, 1, 0xd, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2])), Ip::V6(Ipv6([0x20, 1, 0xd, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x15])))] {
+                let mut input = [0u8; crate::toeplitz::INPUT_MAX];
+                let bytes = |ip: &Ip| -> Vec<u8> {
+                    match ip {
+                        Ip::V4(v4) => v4.0.to_vec(),
+                        Ip::V6(v6) => v6.0.to_vec(),
+                    }
+                };
+                let n = crate::toeplitz::input(&bytes(&remote), &bytes(&local), port, 80, &mut input);
+                let card = crate::toeplitz::queue(crate::toeplitz::hash_bits(&key, &input[..n]), 4);
+                let s = stack.shard_of_ends(local, 80, remote, port);
+                assert_eq!(s, card, "{remote:?}:{port}");
+                counts[s] += 1;
+            }
+        }
+        // Spread: within a quarter of even (1000 each).
+        assert!(counts.iter().all(|&c| (750..1250).contains(&c)), "{counts:?}");
+        // The routes' address for `shard_of`.
+        assert_eq!(stack.shard_of(80, Ip::V4(PEER), 1234), stack.shard_of_ends(Ip::V4(OURS), 80, Ip::V4(PEER), 1234));
     }
 
     /// The shards' key is made from the secret when it is given, the
@@ -5525,10 +5677,10 @@ mod tests {
     #[test]
     fn the_shards_key_comes_from_the_secret_and_is_not_it() {
         let (one, two) = (sharded(4, 1), sharded(4, 2));
-        assert_ne!(one.shard_key, two.shard_key);
-        assert_eq!(one.shard_key, sharded(4, 1).shard_key);
-        assert_ne!(one.shard_key, crate::siphash::key(&[1; 16]));
-        assert_ne!(one.shard_key, Stack::with_shards(Config { mac: OUR_MAC, address: OURS, prefix: 24, gateway: Ipv4::NONE }, 4).shard_key, "and not the unseeded one");
+        assert_ne!(one.keys.sip, two.keys.sip);
+        assert_eq!(one.keys.sip, sharded(4, 1).keys.sip);
+        assert_ne!(one.keys.sip, crate::siphash::key(&[1; 16]));
+        assert_ne!(one.keys.sip, Stack::with_shards(Config { mac: OUR_MAC, address: OURS, prefix: 24, gateway: Ipv4::NONE }, 4).keys.sip, "and not the unseeded one");
     }
 
     /// A segment to this machine goes onto the queue of the shard of the
@@ -5548,7 +5700,9 @@ mod tests {
         for port in 42000..42040u16 {
             let n = stack.tcp_connect(port, to, 9000, 0, &mut cards).unwrap();
             let own = stack.locate(n).unwrap().0;
-            let theirs = stack.shard_of(9000, source, port);
+            // (The other end: 127.0.0.2's port 9000, its remote the
+            // address this one is answered from.)
+            let theirs = stack.shard_of_ends(to, 9000, source, port);
             let looped = &stack.common.looped;
             assert_eq!((looped.total(), looped.len(theirs)), (1, 1), "the SYN from port {port} on shard {theirs}'s queue");
             crossed += usize::from(own != theirs);
@@ -5674,6 +5828,52 @@ mod tests {
     fn from_peer_tcp(stack: &mut Stack, wire: &mut Sink, now: u64, from_port: u16, to_port: u16, sequence: u32, acknowledgment: u32, flags: u8, data: &[u8]) {
         let bytes = segment(from_port, to_port, sequence, acknowledgment, flags, data);
         from_peer(stack, wire, now, &bytes);
+    }
+
+    /// A listener's backlog is the listener's, on every shard together
+    /// (k228-rest-1): with four shards, TCP_BACKLOG connections wait and
+    /// the next SYN is not answered - as with one (above) - and taking
+    /// one makes room for one more, whichever shard it lands on.
+    #[test]
+    fn a_listeners_backlog_counts_every_shard() {
+        let (mut stack, mut wire) = (sharded(4, 0x31), Sink::default());
+        stack.receive(&arp_frame(arp::REQUEST, PEER_MAC, PEER, [0; 6], OURS), 0, &mut wire);
+        wire.0.clear();
+        assert!(stack.tcp_listen(7));
+        let mut answered = Vec::new();
+        for port in 5000..5000 + 3 * TCP_BACKLOG as u16 {
+            from_peer_tcp(&mut stack, &mut wire, 0, port, 7, 100, 0, tcp::SYN, &[]);
+            if let Some(answer) = segments(&mut wire).pop() {
+                assert_eq!(answer.4, tcp::SYN | tcp::ACK);
+                answered.push((port, answer.2));
+            }
+        }
+        assert_eq!(answered.len(), TCP_BACKLOG, "the rest get no answer, and will ask again");
+        let shards: alloc::collections::BTreeSet<usize> = answered.iter().map(|&(port, _)| stack.shard_of(7, Ip::V4(PEER), port)).collect();
+        assert!(shards.len() > 1, "spread over shards: {shards:?}");
+        // One made and taken: room for one more, and only one.
+        let (port, number) = answered[0];
+        from_peer_tcp(&mut stack, &mut wire, 0, port, 7, 101, number.wrapping_add(1), tcp::ACK, &[]);
+        assert!(stack.tcp_accept(7).is_some());
+        let more: Vec<u16> = (6000..6000 + TCP_BACKLOG as u16)
+            .filter(|&port| {
+                from_peer_tcp(&mut stack, &mut wire, 0, port, 7, 100, 0, tcp::SYN, &[]);
+                !segments(&mut wire).is_empty()
+            })
+            .collect();
+        assert_eq!(more.len(), 1, "{more:?}");
+        // One that waited and ended (its peer said RST) gives its place
+        // back too.
+        let (port, number) = answered[1];
+        from_peer_tcp(&mut stack, &mut wire, 0, port, 7, 101, number.wrapping_add(1), tcp::RST, &[]);
+        let again = (7000..7000 + TCP_BACKLOG as u16).filter(|&port| {
+            from_peer_tcp(&mut stack, &mut wire, 0, port, 7, 100, 0, tcp::SYN, &[]);
+            !segments(&mut wire).is_empty()
+        });
+        assert_eq!(again.count(), 1);
+        // And a port no longer listened on forgets its count.
+        stack.tcp_unlisten(7, 0, &mut wire);
+        assert!(stack.common.backlog.lock().is_empty(), "every waiting connection cut off, its place given back");
     }
 
     #[test]

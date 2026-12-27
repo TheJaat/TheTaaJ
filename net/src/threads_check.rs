@@ -1061,7 +1061,13 @@ fn a_segment_goes_to_the_queue_of_its_shard() {
     let mut a = Stack::with_shards(stack::Config { mac: A_MAC, address: A_IP, prefix: 24, gateway: Ipv4([10, 0, 2, 2]) }, 4);
     a.seed([7; 32]);
     let mut shards: Vec<Stack> = (0..4).map(|s| a.split(s).unwrap()).collect();
-    assert!(a.tcp_listen(A_SERVER));
+    // Three ports listened on, none of whose connections is taken: each
+    // takes TCP_BACKLOG waiting, on every shard together (k228-rest-1),
+    // and the 40 connections below are 14 a port at most.
+    let server = |port: u16| A_SERVER + port % 3;
+    for k in 0..3 {
+        assert!(a.tcp_listen(A_SERVER + k));
+    }
     let mut b = Stack::new(stack::Config { mac: B_MAC, address: B_IP, prefix: 24, gateway: Ipv4([10, 0, 2, 2]) });
     b.seed([9; 32]);
     let mut wire = Rec::default();
@@ -1078,7 +1084,7 @@ fn a_segment_goes_to_the_queue_of_its_shard() {
     }
     for port in 41000..41040u16 {
         let mut out = Rec::default();
-        let _ = b.tcp_connect(port, Ip::V4(A_IP), A_SERVER, 0, &mut out);
+        let _ = b.tcp_connect(port, Ip::V4(A_IP), server(port), 0, &mut out);
         // (B's first question - who has A's address - answered, and its
         // SYN with it.)
         let mut frames: Vec<Vec<u8>> = out.whole.drain(..).collect();
@@ -1096,7 +1102,7 @@ fn a_segment_goes_to_the_queue_of_its_shard() {
             let said = a.receive_on(0, &frame, false, 0, &mut Waker(&mut wire, &mut woken));
             given += 1;
             assert_eq!(said, stack::Received::Handled);
-            let s = a.shard_of(A_SERVER, Ip::V4(B_IP), port);
+            let s = a.shard_of(server(port), Ip::V4(B_IP), port);
             assert_eq!(woken.pop(), Some(s), "from port {port}");
             // Taken by that shard's stack alone, which answers it.
             for (t, shard) in shards.iter_mut().enumerate() {

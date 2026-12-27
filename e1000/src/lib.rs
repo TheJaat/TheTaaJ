@@ -686,7 +686,11 @@ impl<B: Bus> Card<B> {
         // The context: IP's sum from 14 to its end (the frame's start is
         // the Ethernet header), TCP's or UDP's from `start` to the end.
         let headers = if segmenting { start + usize::from(frame[start + 12] >> 4) * 4 } else { 0 };
-        let payload = if segmenting { frame.len() - headers } else { 0 };
+        // (A TCP header said longer than the frame: refused - the frame
+        // may be a client's ring, k228-rest-1.)
+        let Some(payload) = (if segmenting { frame.len().checked_sub(headers) } else { Some(0) }) else {
+            return false;
+        };
         let mut context = [0u8; 16];
         context[0] = 14;
         context[1] = 14 + 10;
