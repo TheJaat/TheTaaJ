@@ -149,13 +149,48 @@ Mutants of the round's new logic (each applied alone, then restored; host tests 
 
 On a 512 MiB machine the stack's imaged refused rustc ("no memory for the image now", at its last allocation). This round's, before `Copied` and `room_for_image`, was killed - "out of memory - the machine has none left", four times, and fs once - because the heap's pages are had one by one. With them, rustc's start is NOT_NOW at once and nothing is killed ("rustc is not a program"); rustc does not fit in 512 MiB either way.
 
+## The second review's round
+
+The re-review found no blocking bug (the digest's bounds, `Copied`'s Drop, `may_ask` and the 2 s memory of the signal were checked), and three design points and two nits, fixed in a new commit:
+
+1. **A slow disk that never stalls held imaged's one queue** for as long as its copy took - rustc from a 0.2 MB/s disk, about 10 minutes - and every other dynamic start behind it failed after its own 10 s. Now (`plan::copy_over`, host-tested):
+   - no copy goes on past 60 s (COPY_MOST_NS): "the program's file took more than a minute to read from its disk: imaged serves one start at a time, and others wait";
+   - after its first 10 s, a copy that reads under 1 MiB between two WORKINGs (0.5 MiB/s) ends then, its asker not told WORKING again: "... came from its disk at under 0.5 MiB a second: too slow to read while other starts wait". The pace is counted for an asker of an older version too (no WORKING sent to it).
+   - That still reads a 32 MiB program from a 2 MB/s disk (16 s, the slow step) and rustc's 135 MB from one of about 3 MB/s (45 s). A piece asked just before the minute may still wait its 3 s: 63 s at most. The serial queue is so bounded, not removed: a start queued behind a slow one still fails after its 10 s, for at most a minute (written with the cap in idl/imaged.idl and libc's WORKING doc). A new test step: a cold 16 MiB program from a 256 KB/s disk is refused as too slow at about 10 s, and /dynchello starts after.
+2. **A new program on an old system.** libc sends version 5 always, and an imaged from before this branch answers it NOT_NOW, "a version or flags this imaged does not know" (now `UNKNOWN_VERSION`, the one text both sides use): every dynamic start would have failed. On exactly that answer, to a request of version 5, libc asks once more with the request's old version - Prepare 1, Load 3, LoadFile 4 (`older_version`, `set_version`; posix_spawn, the shell and init through `decide`, dlopen in `load_late`, which keeps a second handle to an unsigned library's image for the second ask). Host tests: `an_old_imaged_is_asked_again_with_the_old_version` (with a pretend old imaged: the second ask is Prepare 1, the same bytes else; gone then old: asked three times; a new imaged's other NOT_NOW is not asked again) and `the_old_version_is_each_requests_own`.
+3. **The WORKING bound was 50 minutes, not 10.** Each WORKING gave the asker its 10 s again, so 300 of them, each just before the patience ran out, were 300 × 10 s. Now `Waiting` (libc's imaged.rs, used by posix_spawn, dlopen, the shell and init) bounds the whole wait by the clock: WAIT_MOST_TICKS, 10 minutes from the ask - each patience cut to it, and no WORKING waited past after it - as well as by the count. Host test `a_wait_ends_ten_minutes_after_the_ask_whatever_imaged_says`. (The first review round above says "at most 300 times"; with this the bound is ten minutes, whichever comes first.)
+4. **Nit: the copy through a paged link's composing.** It is needed there - if the composing cannot be done, the program is linked again whole from it - so it is kept through it, said so in the comment, and let go of as soon as the composing is done (it was held to the function's end).
+5. **Nit:** WORKING is said, if due, before the second, whole link of the paged-link fallback too.
+6. **Note:** `room_for_image` says it is a guess, not a reservation: the pages go back at once, and the link can still meet a machine out of memory.
+
+Mutants of this round (each alone, then restored; plan.rs and libc's imaged.rs host tests):
+
+| # | Mutant | Result |
+|---|---|---|
+| 1 | `copy_over`: `>` for `>=` at the minute | killed |
+| 2 | `copy_over`: the pace looked at with no WORKING due | killed |
+| 3 | `copy_over`: `>` for `>=` at 10 s | killed |
+| 4 | `copy_over`: `<=` for `<` at 1 MiB | killed |
+| 5 | `copy_over`: a wrapping subtraction (a clock before the start) | killed (after the test asked it: it survived the first test) |
+| 6 | `Waiting::until`: no ten-minute cut | killed |
+| 7 | `Waiting::working`: no ten-minute bound | killed |
+| 8 | `Waiting::working`: the count not kept | killed |
+| 9 | `older_version`: any NOT_NOW | killed |
+| 10 | `older_version`: the reason alone, any status | killed |
+| 11 | `older_version`: asked again whatever the request's version | killed |
+| 12 | `older_version`: Load's old version as LoadFile's | killed |
+| 13 | `decide`: asked again without the version set | killed |
+| 14 | `ask_again_if_gone`: not asked again when gone | killed |
+
+Boots of this round, on its code: `loadersafe64-test` (the crawl refused as too slow in 11 s, `[imaged] refused /bigcrawl: ... under 0.5 MiB a second ... (in 11734 ms)`, /dynchello after it; /bigslow still 16 s), `imaged64-test`, `dynpaged64-test`, `procmacro64-test` (dlopen's LoadFile through the new `load_late`), `paged64-test`, `quickboot64-test`, `boot64-test`, `aarch64-imaged-test` all pass. The old-imaged second ask is host-tested only: no boot here has an imaged from before version 5.
+
 ## What is next
 
 - init's own loader (a static program started from a file) still reads the file through the kernel's loader without a deadline: a static program on a stalled disk holds init's spawn, not imaged. Its own lane.
 - packages' paged libraries (signed, in /system/lib) are still composed and mapped as before: their file service is packages, on the system disk.
 - mnt paging its stores' files (`Mounts` forwarding the holds) would make big programs on sticks start without a whole read; imaged is ready for it.
 - `taaj::memory_map_trusted` has no caller left in imaged.
-- imaged's serial queue: an asker queued behind a slow copy is not told WORKING (design note above); a thread for copies would fix it.
+- imaged's serial queue: an asker queued behind a slow copy is not told WORKING (design note above); the copy is bounded to a minute, and a thread for copies would end the wait.
 - LoadFile under a stalled disk has no boot test (build-code only).
 - rustc's image, "kept" by imaged, was not found at its next start in the perf boots (linked again each time, before and after this lane): worth a look - a kept rustc start would make the copy's 0.2 s the larger part of its start.
 
@@ -168,7 +203,7 @@ On a 512 MiB machine the stack's imaged refused rustc ("no memory for the image 
     make loadersafe64-test imaged64-test paged64-test dynpaged64-test quickboot64-test boot64-test mnt64-test mntusb64-test aarch64-imaged-test
     make procmacro64-test RUSTC_DYN_DIR=... PROCMACRO_LLD=...
 
-`make loadersafe64-test` says `loader-safe-test: a program with a bad block in a segment refused and imaged alive; a big file NOT_NOW while memory ran low; the system disk stalled: imaged refused a Prepare in N ms and a Load in time ...; a cold 32 MiB program from a 2 MB/s disk started in S s ...` with N near 3000 and S over 10.
+`make loadersafe64-test` says `loader-safe-test: a program with a bad block in a segment refused and imaged alive; a big file NOT_NOW while memory ran low; the system disk stalled: imaged refused a Prepare in N ms and a Load in time ...; a cold 32 MiB program from a 2 MB/s disk started in S s; a 16 MiB one from a 256 KB/s disk refused as too slow in C s ...` with N near 3000, S over 10 and C near 10.
 
 - Reviewed: the whole diff re-read as a reviewer.
   - Kernel: every new wait is the old one with a deadline (`wait_any_until_ns`), no lock held; 0 keeps the old path exactly (`wait_while` for no queue and no deadline). TimedOut leaves a page Asked, so a later reader waits for the same ask rather than asking again. `found_gone` still runs only on Done. A deadline already past still returns a page that is there (no wait needed). The clean path charges pages to the clean object's account, as a touch of a mapping did. Anyone with READ on a clean object could already map it: reading it with a deadline gives nothing more.
@@ -179,3 +214,7 @@ On a 512 MiB machine the stack's imaged refused rustc ("no memory for the image 
   - WORKING: sent only for version 5; never with a handle (an asker treats one with a handle as an answer gone wrong); the askers' loops count them and stop at WORKING_MOST; a WORKING to an asker gone ends the work. The version checks: Load 2, 3, 5 (a Reserve for 3 to 5), LoadFile 4, 5.
   - Memory: `Copied` unmaps before it closes, on every path (Drop); the head (64 KiB) is copied into the full copy, not read again; `room_for_image`'s object is closed at once; `State::image` keeps the copy only when a paged link may have to be done again whole, and hashes the key before letting it go.
   - Found: the first fix's copy in the heap had imaged and fs killed at 512 MiB (above), fixed with `Copied` and `room_for_image`; `see:` in the test matched an earlier step's line and set the throttle free at once (the stall step then passed by luck of the cache) - `next:` now.
+- Reviewed (the second review's round): the new diff re-read as a reviewer.
+  - `copy_over` is asked before every piece, with the WORKING due computed once and used for both the pace and the WORKING; the pace counted afresh whenever a WORKING falls due, said or not; a refusal for the cap or the pace goes to the asker with its reason, through the same paths as TimedOut (Prepare, Load's images, LoadFile's library).
+  - The second ask for an old imaged: only on NOT_NOW with the exact text, only once (the old version is under 5, so `older_version` says None for its answer), with no handle given (an answer with an image is never asked again). dlopen's second handle is closed on every path that does not use it.
+  - `Waiting`: `until` never past the ten minutes (past them, a wait ends at once); each caller's loop otherwise as it was.
