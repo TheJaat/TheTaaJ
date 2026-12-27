@@ -11054,7 +11054,10 @@ endif
 RUSTC_TAAJ    = host-tools/rustc-1.100.0/build/x86_64-unknown-taaj/stage2/bin/rustc
 RUSTC64_LOG   = $(BUILD_DIR)/rustc64.log
 .PHONY: rustc64 rustc64-test
-rustc64: cxx64 host-llvm
+# cxx-shared64 (libc.so, libunwind.so; libc-shared64's library_note.o and
+# libc_nonshared.a): what x.py links the compiler's proc-macros for the
+# target with (k261-macros-2; build-rustc.sh's step c).
+rustc64: cxx64 cxx-shared64 host-llvm
 ifeq ($(HAVE_CC),yes)
 	@nice -n 19 tools/build-rustc.sh x86_64
 else
@@ -11067,7 +11070,7 @@ endif
 RUSTC_TAAJ_A64 = host-tools/rustc-1.100.0/build/aarch64-unknown-taaj/stage2/bin/rustc
 RUSTC_A64_LOG  = $(BUILD_DIR)/aarch64/rustc.log
 .PHONY: rustc-aarch64 aarch64-rustc-test
-rustc-aarch64: cprogs-aarch64 cxx-aarch64 host-llvm
+rustc-aarch64: cprogs-aarch64 cxx-aarch64 cxx-shared-aarch64 host-llvm
 ifeq ($(HAVE_CC),yes)
 	@nice -n 19 tools/build-rustc.sh aarch64
 else

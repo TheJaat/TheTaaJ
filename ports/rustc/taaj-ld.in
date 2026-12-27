@@ -1,0 +1,26 @@
+#!/bin/sh
+# taaj-ld/lld - the linker x.py's rustc gives TheTaaJ's targets (both CPUs):
+# LLVM 23's lld, as given, except that a shared library's link (-shared:
+# a proc-macro, which x.py builds for the target too while it builds
+# the stage 2 compiler, k261-macros-2) drops the linker script. The
+# script (user/cxx.ld, bootstrap.toml's rustflags) is a static program's
+# layout: its fixed address and PHDRS, which have no PT_DYNAMIC, would
+# make the library one nothing could load. A library is laid out by lld,
+# as build-rustc-dynamic.sh links its proc-macros (no script there).
+ROOT=@ROOT@
+shared=
+for a in "$@"; do
+    [ "$a" = -shared ] && shared=1
+done
+if [ -n "$shared" ]; then
+    for a in "$@"; do
+        shift
+        if [ -n "${skip_next:-}" ]; then skip_next=; continue; fi
+        case $a in
+        -T|--script) skip_next=1; continue ;;
+        -T*|--script=*) continue ;;
+        esac
+        set -- "$@" "$a"
+    done
+fi
+exec "$ROOT/host-tools/llvm-23.1.5/bin/lld" "$@"

@@ -1104,6 +1104,74 @@ fn a_ring_with_no_kept_keys_is_unlocked_by_its_copy_alone() {
     assert_eq!(Ring::new().tpm_copy_matches::<Ours>(&key(0x71), &copy, &mut disk), Err(Error::Locked));
 }
 
+/// A version 2 ring unlocked when no random bytes can be had: its check
+/// cannot be sealed, so the ring opens and its file stays version 2 -
+/// nothing half-written - and the next unlock that has random bytes
+/// gives it its check (round2-fixes-1: coverage of tpm-forget-2's
+/// unlock).
+#[test]
+fn a_version_2_ring_is_checked_at_the_next_unlock_that_has_random_bytes() {
+    let mut disk = Disk::default();
+    let mut random = Counter(970);
+    let mut ring = Ring::new();
+    ring.unlock::<Ours>(b"pass", &mut disk, &mut random).unwrap();
+    as_version_2(&mut disk);
+    let before = disk.files[RING_FILE].clone();
+    let mut later = Ring::new();
+    assert_eq!(later.unlock::<Ours>(b"pass", &mut disk, &mut Empty), Ok(Unlocked::Opened));
+    assert!(later.is_unlocked());
+    assert_eq!(disk.files[RING_FILE], before, "left at version 2");
+    let mut again = Ring::new();
+    assert_eq!(again.unlock::<Ours>(b"pass", &mut disk, &mut random), Ok(Unlocked::Opened));
+    assert_eq!((disk.files[RING_FILE][8], disk.files[RING_FILE].len()), (3, RING3_LENGTH));
+}
+
+/// A version 2 ring with a kept key of its own, and a copy someone
+/// planted - their master key under a key the TPM gives them: their
+/// master key does not open the ring's kept key (DAMAGED there), so the
+/// copy is FORGED; the ring's own copy is taken (round2-fixes-1:
+/// coverage of tpm-forget-2's master_of_copy).
+#[test]
+fn a_planted_copy_does_not_open_a_version_2_rings_kept_key() {
+    let mut disk = Disk::default();
+    let mut random = Counter(980);
+    let mut ring = Ring::new();
+    ring.unlock::<Ours>(b"pass", &mut disk, &mut random).unwrap();
+    ring.make_kept::<Ours>("disk", Kind::Seal, &mut disk, &mut random).unwrap();
+    ring.keep_tpm_copy::<Ours>(&key(0x73), &[0x3C; 300], &mut disk, &mut random).unwrap();
+    let genuine = ring.tpm_copy(&mut disk).unwrap().unwrap();
+    let mut their_disk = Disk::default();
+    let mut theirs = Ring::new();
+    theirs.unlock::<Ours>(b"mine", &mut their_disk, &mut random).unwrap();
+    theirs.keep_tpm_copy::<Ours>(&key(0x74), &[0x3C; 300], &mut their_disk, &mut random).unwrap();
+    let planted = theirs.tpm_copy(&mut their_disk).unwrap().unwrap();
+    as_version_2(&mut disk);
+    let mut later = Ring::new();
+    assert_eq!(later.unlock_by_tpm::<Ours>(&key(0x74), &planted, &mut disk), Err(Error::Forged));
+    assert!(!later.is_unlocked());
+    later.unlock_by_tpm::<Ours>(&key(0x73), &genuine, &mut disk).unwrap();
+    assert!(later.is_unlocked());
+}
+
+/// Staged copies are the system ring's alone: a user's ring, unlocked,
+/// is refused and touches nothing - not the system ring's staged copies
+/// either (round2-fixes-1: coverage of tpm-forget-2's
+/// stage_tpm_copies).
+#[test]
+fn a_users_ring_stages_no_copies() {
+    let mut disk = Disk::default();
+    let mut random = Counter(990);
+    let mut system = Ring::new();
+    system.unlock::<Ours>(b"pass", &mut disk, &mut random).unwrap();
+    system.stage_tpm_copies::<Ours>((&key(0x61), &[0x61; 300]), Some((&key(0x62), &[0x62; 300])), &mut disk, &mut random).unwrap();
+    assert!(disk.files.contains_key(TPM_STAGED_FILE) && disk.files.contains_key(TPM_NEXT_STAGED_FILE));
+    let mut user = Ring::of_user(1000);
+    user.unlock::<Ours>(b"password", &mut disk, &mut random).unwrap();
+    let files = disk.files.clone();
+    assert_eq!(user.stage_tpm_copies::<Ours>((&key(1), &[1; 300]), Some((&key(2), &[2; 300])), &mut disk, &mut random), Err(Error::WrongKind));
+    assert_eq!(disk.files, files);
+}
+
 /// j102-kernel-1, second review: a copy someone wrote - their own master
 /// key wrapped under a key the TPM gives them - for a ring with no kept
 /// key was taken for the ring's (nothing to try it on). The version 3
@@ -1505,6 +1573,12 @@ fn the_kernels_that_came_up_are_recorded_per_slot_under_the_master_key() {
     assert!(!disk.files.contains_key(KERNELS_FILE));
     assert_eq!(ring.rebind_kernels::<Ours>(&BOUND, &later, &mut disk, &mut random), Ok(false), "none: nothing to carry");
     assert_eq!(ring.rebind_kernels::<Ours>(&later, &later, &mut disk, &mut random), Ok(true), "the same binding: nothing to do");
+    // Locked: refused, and the record neither carried nor removed - it
+    // opens nobody's way now, but it may be the ring's.
+    ring.record_kernel::<Ours>(b'a', &a, &BOUND, &mut disk, &mut random).unwrap();
+    let record = disk.files[KERNELS_FILE].clone();
+    assert_eq!(Ring::new().rebind_kernels::<Ours>(&BOUND, &later, &mut disk, &mut random), Err(Error::Locked));
+    assert_eq!(disk.files[KERNELS_FILE], record);
     drop(kept);
     // A user's ring keeps none.
     let mut user = Ring::of_user(1000);
@@ -2653,6 +2727,12 @@ fn an_image_key_comes_from_k_and_its_own_salt2() {
     let mut expect = [0u8; 32];
     Ours::hkdf_sha256(&[1; 16], &k, b"taaj hibernate image v7", &mut expect).unwrap();
     assert_eq!(a, expect);
+    // K is 32 bytes: anything else is refused, the output untouched.
+    for short in [&k[..31], &[0x42u8; 33][..], &[][..]] {
+        let mut out = [7u8; 32];
+        assert_eq!(hibernate_image_key::<Ours>(short, &[1; 16], b"taaj hibernate image v7", &mut out), Err(Error::Length));
+        assert_eq!(out, [7u8; 32]);
+    }
 }
 
 /// A keyd for `passwd`'s order: the user's ring, `unlocked` and held by
@@ -2753,6 +2833,16 @@ fn passwd_keeps_a_logged_out_ring_the_new_password_opens() {
     k.answer = Some(RewrapSaid::Failed);
     assert_eq!(passwd_with(&mut k, true), PasswdDone::NothingChanged(RewrapSaid::Failed));
     assert!(!k.steps.contains(&"write"));
+    // No ring at all (NO_SUCH): only the list is written - nothing to
+    // try or set aside; the list not written, nothing changed.
+    let mut k = keyd(false, 0);
+    k.answer = Some(RewrapSaid::NoRing);
+    assert_eq!(passwd_with(&mut k, true), PasswdDone::Changed(RingAfter::None));
+    assert_eq!(k.steps, ["rewrap", "write"]);
+    let mut k = keyd(false, 0);
+    k.answer = Some(RewrapSaid::NoRing);
+    assert_eq!(passwd_with(&mut k, false), PasswdDone::NothingChanged(RewrapSaid::NoRing));
+    assert_eq!(k.steps, ["rewrap", "write"]);
 }
 
 /// keyd-lock-1's fifth review: a logged-out ring keyd says is DAMAGED

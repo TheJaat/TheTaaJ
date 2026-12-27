@@ -2410,6 +2410,17 @@ pub fn job_terminal_signal(group: Handle, signal: u64) -> Result<(), Error> {
     abi::decode(syscall(call::JOB_TERMINAL, group, abi::job_terminal::SIGNAL, signal)).map(|_| ())
 }
 
+/// Makes the group `group` (this program's handle from
+/// sched_group_create, with KILL) a process group of its own
+/// (abi::job_terminal::APART, round2-fixes-1): a signal to its job - the
+/// terminal's Ctrl+C, Ctrl+\ and Ctrl+Z - no longer reaches the programs
+/// started in it, as POSIX's setpgid to a new group. SIGCONT and SIGKILL
+/// to the job still do (`fg`, `bg`, `kill`). An error from a kernel
+/// before it.
+pub fn job_terminal_apart(group: Handle) -> Result<(), Error> {
+    abi::decode(syscall(call::JOB_TERMINAL, group, abi::job_terminal::APART, 0)).map(|_| ())
+}
+
 /// How many processes of the group `group` (a handle with KILL) have not
 /// ended (k45-tty-1's review: JOB_TERMINAL's SIGNAL with signal 0). An
 /// error from a kernel before it, which refused signal 0: the caller

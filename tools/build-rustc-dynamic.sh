@@ -115,9 +115,9 @@ done
 # build-dyn, the host's LLVM named, and TheTaaJ's targets dynamic. Both
 # TheTaaJ sections are made dynamic (each its own taaj-lib-dyn/ARCH),
 # whichever is built: the host's stage 1 does not depend on them.
-python3 -I - "$DEST/bootstrap.toml" "$BUILD/bootstrap-dynamic.toml" "$BUILD" "$HOST_CONFIG" "$DEST" "$TARGET" <<'PY'
+python3 -I - "$DEST/bootstrap.toml" "$BUILD/bootstrap-dynamic.toml" "$BUILD" "$HOST_CONFIG" "$DEST" "$TARGET" "$HOST_LLVM" <<'PY'
 import re, sys
-source, out, build, host_config, dest, target = sys.argv[1:]
+source, out, build, host_config, dest, target, hostllvm = sys.argv[1:]
 text = open(source).read()
 # Only this TheTaaJ target, and this build's own directory.
 text = text.replace('target = ["x86_64-unknown-linux-gnu", "x86_64-unknown-taaj", "aarch64-unknown-taaj"]',
@@ -134,6 +134,13 @@ for arch in ("x86_64", "aarch64"):
     end = text.find('\n[', start + 1)
     end = len(text) if end < 0 else end + 1
     section = text[start:end]
+    # The linker (round2-fixes-1): lld itself (build-rustc.sh's
+    # taaj-ld/lld only drops its static rustflags' linker script from a
+    # library's link; there is none here), then the position-independent
+    # C and C++ - in each TheTaaJ section (k261-rest-1's loop).
+    host_lld = '"%s/bin/lld"' % hostllvm
+    assert ('linker = "%s/taaj-ld/lld"' % dest) in section, "bootstrap.toml's linker line changed: " + head
+    section = section.replace('linker = "%s/taaj-ld/lld"' % dest, 'linker = ' + host_lld)
     section = section.replace(dest + '/taaj-bin/', dest + '/taaj-bin-dyn/')
     lib = '%s/taaj-lib-dyn/%s' % (dest, arch)
     section, n = re.subn(r'rustflags = \[.*\]', 'rustflags = ["-Lnative=%s", "-Clink-arg=-lunwind"]\n# std a shared library too, and rustc a dynamic program\n# (k261-macros-2): -crt-static for everything of this target.\ncrt-static = false' % lib, section)

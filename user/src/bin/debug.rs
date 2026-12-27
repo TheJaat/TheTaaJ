@@ -21,7 +21,9 @@
 //!
 //!   usage: debug PROGRAM [ARGUMENTS]
 //!
-//! The shell gives it init's name, to start programs with.
+//! The shell gives it init's name, to start programs with. The program
+//! is started in a process group of its own (round2-fixes-1): the
+//! terminal's Ctrl+C ends debug, never the program it debugs.
 
 #![no_std]
 #![no_main]
@@ -89,7 +91,23 @@ fn start(name: &str, arguments: &[String]) -> Result<Handle, String> {
         return Err(String::from("no output to give it"));
     }
     let words: Vec<&str> = arguments.iter().map(String::as_str).collect();
-    taaj::start::start(name, &words, given)
+    // A process group of its own (round2-fixes-1), as a Unix debugger
+    // starts its inferior: the terminal's Ctrl+C signals this program's
+    // job, and must not reach the debuggee - stopped here, or detached
+    // and going on to its end. Made beside this program, as start's own
+    // group would be; this program keeps no handle to it. On a kernel
+    // without APART the debuggee is in the job, as it was before.
+    let mut given = given;
+    let group = taaj::sched_group_create(None).ok();
+    if let Some(group) = group {
+        let _ = taaj::job_terminal_apart(group);
+        given.group = Some(group);
+    }
+    let started = taaj::start::start(name, &words, given);
+    if let Some(group) = group {
+        let _ = taaj::close(group);
+    }
+    started
 }
 
 fn number(word: &str) -> Option<u64> {
