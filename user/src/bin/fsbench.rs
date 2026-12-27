@@ -372,12 +372,16 @@ fn through_a_ring(files: &Files, name: &impl Fn(usize) -> String) -> Result<(), 
     let remove = |n: usize| (protocol::REMOVE, other(half + n), 0, Vec::new());
     let removed_ring = ringed(&mut ring, half, &remove, |reply| reply[0] == Status::Ok as u8).map_err(|e| ("removing a name through a ring", e))?;
     files.remove("fsbench/ringed").map_err(|e| ("removing fsbench/ringed (not empty?)", e))?;
-    // DropCache (bugfix-3-1, after the timings: it empties the caches) -
-    // refused through the ring (an admin request, `rings::takes`: never
-    // taken and left half done, the MAP copies kept), the ring still
-    // answering after it; by a call on the same root it is answered, with
-    // the bytes given back (block cache and MAP copies, one function on
-    // both paths: serve.rs `drop_cache_begin`/`drop_cache_finish`).
+    // DropCache (bugfix-3-1, after the timings: it empties the caches).
+    // Through the ring it is refused by this side's library
+    // (`rings::Client::submit`, `rings::takes`) before anything is put in
+    // the ring: the service never sees it, so this checks the client's
+    // refusal and that the ring still answers after it - not the
+    // service's. The service's own refusal of one put in the ring raw
+    // (`rings::Served::take`) is host-tested, `rings::tests::
+    // only_the_requests_a_ring_takes_are_served`. By a call on the same
+    // root it is answered, with the bytes given back (block cache and MAP
+    // copies, one function: serve.rs `drop_cache_begin`/`drop_cache_finish`).
     match ring.submit(protocol::DROP_CACHE, "", 0, &[]) {
         Err(FileError::Refused(Status::BadRequest)) => {}
         Err(error) => return Err(("a DropCache through a ring: not refused BadRequest", error)),

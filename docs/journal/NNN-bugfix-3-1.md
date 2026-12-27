@@ -37,8 +37,8 @@
 `kernel64::pci::RamList` (lib, host-tested) holds the RAM ranges `believed` checks:
 
 - `add(range)`: an empty range is skipped. A range that touches or overlaps one kept is joined to it. Firmware maps list RAM in order, in runs of regions of different RAM kinds side by side (loader, usable, ACPI reclaimable), so joining keeps a long map to a few ranges.
-- When the list is full, the range is not dropped: `rest` grows to cover it (the smallest range holding every range not kept).
-- `ranges()`: the kept ranges, then `rest`. `bar_lie` refuses a BAR overlapping any, so a BAR past the list is refused (fail closed) rather than believed. The cost on such a machine: a BAR inside `rest` but between two RAM regions is refused too, and said ("past the RAM regions kept").
+- When the list is full, the range is not dropped: `rest` grows to cover it (the smallest range holding every range not kept); `cut()` gives it.
+- `lie(range, also, limit)`: `bar_lie` against the kept ranges (`kept()`), then against `also` (the kernel's image, which `platform_devices` passes), then against `rest`. So a BAR past the list is refused (fail closed) rather than believed. The cost on such a machine: a BAR inside `rest` but between two RAM regions is refused too, and said ("past the RAM regions kept"). (The review replaced `rest`: see "After the review", 1.)
 - `platform_devices::note_memory` feeds every RAM region (`is_ram`) and the kernel's image through it, replacing the array and `ram_cut`.
 - Host test with a crafted firmware map: every kind of region, RAM runs side by side joined into one range, BARs at each edge; and a map of 300 regions (more than MEMORY_MAX) where a BAR over the last RAM region is refused.
 
@@ -72,7 +72,7 @@ fsbench (the k251 ring boot test, `fsbench64-test`) asks for a DropCache through
 ### 2. small-kernel-1's XSAVES fallback would keep a refused size (merge note)
 
 - **Evidence**: small-kernel-1 (TheKernel 70252ba4, round 3, not on this branch) reads 0xD,1:EBX into `compacted`. When `xsaves_area` does not trust it, it picks `how_without_xsaves`, then sizes with `area(how, standard, compacted)`. If that fallback is XSAVEC (a CPU with XSAVEC and no XSAVEOPT), the block is the EBX it has just refused as short of the parts.
-- **Fix, at the merge** (by hand, as followups-1 already noted for `context.rs`'s size block):
+- **Fix, at the merge** (done on bugfix-3-1-sk after the review; as followups-1 already noted for `context.rs`'s size block):
   - keep small-kernel-1's XSAVES check (`xsaves_area` on `compacted_size(xcr0 | SUPERVISOR)`);
   - size whatever form is finally chosen with `block_size(how, xcr0, ...)`, after the fallback. A fallback to XSAVEC then gets XCR0's sum.
   - `block_size` takes the parts as an argument, so XSAVES can pass `xcr0 | SUPERVISOR` through its compacted rule once `How::Xsaves` exists (one more arm: `How::Xsaves` with `How::Xsavec`).
@@ -100,7 +100,7 @@ fsbench (the k251 ring boot test, `fsbench64-test`) asks for a DropCache through
 
 ### 4. DropCache through a ring: tested at boot
 
-- **Evidence**: no code bug. Both paths share `drop_cache_begin`/`drop_cache_finish` (followups-1), and a ring refuses DropCache (`rings::takes`). But only host tests sent one through a ring.
+- **Evidence**: no code bug. Both paths share `drop_cache_begin`/`drop_cache_finish` (followups-1), and a ring refuses DropCache (`rings::takes`). But only host tests sent one through a ring. (At boot, the client's library refuses it before the ring: see "After the review", 3.)
 - **Fix**: `fsbench` sends a DropCache through its ring once its timings are done, and checks:
   - it is refused BadRequest;
   - the ring answers the next lookup;
@@ -167,19 +167,60 @@ Reviewed: the whole diff of both repos read as a reviewer would. Checked:
 
 Found: R7's survival (fixed in the test, above). Nothing else.
 
-## Merge note (small-kernel-1)
+## After the review
 
-small-kernel-1 and this branch both change `context.rs`'s size block and `xstate.rs`. Keep:
-- small-kernel-1's XSAVES choice and its `xsaves_area` check;
-- then size the form finally chosen, after any fallback, with `block_size(how, parts, ...)`:
-  - `How::Xsaves` takes the compacted arm, with `parts = xcr0 | SUPERVISOR`;
-  - every other form takes `parts = xcr0`.
+The independent review found the code correct, one real risk, and gaps. Fixed in new commits (TheKernel 7337c6df):
 
-`compacted_size` is the same in both: keep one copy.
+1. **The RAM list's `rest` could span a PC's 32-bit PCI hole** (real risk).
+   - One range over every RAM range past 128 spans whatever lies between them. With a long or unsorted map, that can be the 3-4 GiB hole, and then every 32-bit BAR is refused: no disk, no NIC.
+   - The full firmware map is not kept to check against exactly: `mm::init` is its last reader.
+   - Now `RamList` keeps its ranges in address order, whatever order the map is in. A new range is joined to every kept range it touches.
+   - With N kept and a new one apart from all, the two neighbours with the smallest gap between them are joined, gap and all (`joined()` gives the largest gap joined). So the list covers the fewest non-RAM bytes, and a big hole is joined only after every smaller gap.
+   - A BAR in a joined gap is refused, said "in RAM the firmware's map names, or between two of its RAM ranges joined (the map is longer than kept)". `believed` says once how large a gap was joined.
+   - Host test `a_long_maps_ram_is_joined_where_the_gaps_are_smallest`: 300 RAM regions with reserved gaps (1 or 2 MiB), shuffled, around a hole from about 2.2 to 4 GiB.
+     - 128 ranges kept, in order. The largest gap joined is under 256 MiB.
+     - Every RAM region and its last byte refused.
+     - BARs at the hole's start, middle and top, below all RAM and above it: believed.
+     - Some reserved gaps refused, not all.
+     - Each joining case by hand: with the one before, with the one after, two kept ones with a place made, touching from below, overlapping and out of order.
+   - The joining is online, in the map's order, so it is not always the globally smallest gaps, but it never joins a gap larger than every kept one.
+2. **A hostile sub-leaf (near 2^32) inflated every form's block** now that the parts' sizes are believed. The heap would panic at the first thread, and hibernate_save's block on its stack would be as big.
+   - `xstate::BLOCK_MAX` is 16 KiB. The largest real block is Sapphire Rapids' with AMX on (11008 standard, 10752 compacted). The kernel turns on at most AVX-512 (2688; 2696 with PKRU), and supervisor parts add a few hundred bytes. So 16 KiB holds every real CPU with room.
+   - `plan_block`: past BLOCK_MAX, only x87 and SSE are kept. That block is 576 bytes in either form (the legacy area and the header), a size that needs no CPUID.
+   - `context.rs` sets XCR0 back to x87|SSE and says "[cpu] XSAVE...: CPUID gives its block N bytes, its parts M: past 16384 - only x87 and SSE kept (576 bytes)". Programs then see AVX off (XGETBV), so none uses the registers the kernel no longer saves.
+   - Host test `a_block_past_16_kib_keeps_x87_and_sse_only`:
+     - every table passes unchanged;
+     - a sub-leaf of 0xFFFF_FF00 bytes, or an offset of 0xFFFF_0000, gives x87|SSE and 576 in every form;
+     - so does CPUID's own word at u32::MAX;
+     - exactly 16 KiB is kept, one byte more is not;
+     - FXSAVE reads no CPUID.
+3. **fsbench's comment claimed more than it tests.**
+   - The client library refuses DropCache (`rings::Client::submit`, `rings::takes`) before anything is put in the ring. The service never sees it.
+   - So fsbench checks the client's refusal and that the ring still answers. The comment now says exactly that.
+   - The service's own refusal of a DropCache pushed into the ring raw (`Served::take`) is already host-tested: `rings::tests::only_the_requests_a_ring_takes_are_served` pushes raw records with DROP_CACHE among them through a `ring::Producer`.
+4. **The merge with small-kernel-1** was done on a branch of its own, bugfix-3-1-sk (its own section there).
+5. **Nits**: vector-test.sh's failure message uses `${VECTOR_CPU:-max}`. The design section's lines on `ranges()` now name what was built (`kept`, `cut`, `lie`, the kernel's image checked as `also`).
+
+**Tests after the review** (TheKernel 7337c6df):
+- `cargo test --lib`: **1324 passed**, 3 ignored. The old "past the list" test was replaced by the long map's; the bound's test was added.
+- **11 more hand mutants**, all caught:
+  - J1: join the first pair, not the closest;
+  - J2: join the largest gap;
+  - J3: drop the new range when full;
+  - J4: merge only the first overlapping range;
+  - J5: don't keep the joined gap;
+  - J6: no check of the kernel's image;
+  - J7: a join with the one before keeps the new range's start;
+  - X1: no bound;
+  - X2: the bound with `<`;
+  - X3: the parts kept when too big;
+  - X4: the claimed block made.
+- Boots, built afresh: `make quickboot64-test`, `make boot64-test` and `TAAJ_ACCEL=kvm make fsbench64-test` all passed. fsbench passed on the PC and AArch64, 1 and 2 CPUs, with the DropCache line.
+
 
 ## The goals
 
-- Secure: no save form writes past a thread's block, whatever CPUID says. No BAR over RAM is believed, however long the firmware's map.
+- Secure: no save form writes past a thread's block, whatever CPUID says, and no CPUID makes a block past 16 KiB. No BAR over RAM is believed, however long the firmware's map, and a long map no longer costs the PCI hole's BARs.
 - Reliable: DropCache through a ring is refused at boot as on the host, and the ring keeps serving.
 
 ## Testing note
@@ -196,4 +237,4 @@ TAAJ_ACCEL=kvm VECTOR_CPU=max,xsaveopt=off,xsavec=off VECTOR_SAVE=XSAVE make vec
 make aarch64-test
 ```
 
-The kernel's tests end with 1323 passed. fsbench64-test prints "fsbench: a DropCache through a ring refused, the ring answering after it; by a call, N bytes given back" on all four boots. The two vector64-test runs say "by XSAVEC (832 bytes)" and "by XSAVE (832 bytes)" in build/vector64.log.max. No boot log has "not believed", "more RAM regions" or "CPUID gives its block".
+The kernel's tests end with 1324 passed. fsbench64-test prints "fsbench: a DropCache through a ring refused, the ring answering after it; by a call, N bytes given back" on all four boots. The two vector64-test runs say "by XSAVEC (832 bytes)" and "by XSAVE (832 bytes)" in build/vector64.log.max. No boot log has "not believed", "more RAM regions" or "CPUID gives its block".
