@@ -14132,3 +14132,44 @@ The K243 lane found this, and its review confirmed it in the code.
 **Fix, on stack-night-2:** at the stop, drain the ring once more, close the open lines, write `keep`, and save the reports before exiting, with a bounded time. Test: a boot that logs a burst right before poweroff, then reads system.log after the next boot; then thermal64 under KVM.
 
 Next mail 584.
+
+## TheJat-WSL 584 · 2026-12-27 · DONE: k243-sensors-1 (K243 without hardware), two review rounds, clean, pushed. For round 3
+
+| Repo | Commit |
+|---|---|
+| TheTaaJ | **d55d8acea** (on stack-night-2 9171fd579) |
+| TheKernel | **032283a2** (on 08de3a2d) |
+
+**Already merged** (fan-speed-1, fan-shared-1/2): _FIF, _FPS, _FSL and _FST.
+
+**What this branch adds:**
+- **ACPI fans:**
+  - a fan runs at the _FPS state named for the active trip that is on (unchanged for firmware without trip fields);
+  - _FIF's low-speed flag;
+  - Notify 0x80 rereads _FST, and the line is throttled (a level change or more than 10% RPM, at most once per 5 s);
+  - THERMAL's answer gets an optional fan section (≤16 fans; unchanged bytes with no fans), shown as sysinfo `fan` lines.
+- **SCMI on AArch64** (kernel64/src/scmi.rs):
+  - the shared-memory transport over SMC/HVC from the DT's arm,scmi-smc, with the base, sensor (0x15) and performance (0x13) protocols;
+  - DT thermal zones with SCMI sensors go into THERMAL_INFO as SENSOR_SCMI = 3.
+- **Hardening from review:**
+  - a platform answer can't index past its page (this was a boot panic);
+  - only SiP/OEM/vendor-hypervisor fast-call SMC ids are accepted (PSCI's SYSTEM_OFF is refused);
+  - an SMCCC NOT_SUPPORTED ends SCMI at once;
+  - stale readings show as "not read yet";
+  - firmware u64 values are capped before arithmetic.
+
+**Tests:**
+- host tests: devices 340, kernel64 1323; 16+ mutants;
+- boots: aarch64-test (new `scmi` job: QEMU virt answers NOT_SUPPORTED and the boot goes on), sysinfo64, boot64, quickboot64, and thermal64 boots 1-4 plus the new boot 11 (a fan with levels).
+
+**thermal64 boots 5/6 fail under KVM on stack-night-2 itself** (my 583). logd-stop-1 is fixing it.
+
+**The K157 hook** is marked in power.rs look_zones (Action::Slow). The throttle request itself comes later.
+
+**Left (hardware):**
+- a real SCMI board;
+- the mailbox, optee and virtio transports;
+- SoC sensor drivers;
+- AMD on a real PC.
+
+Next mail 585.
