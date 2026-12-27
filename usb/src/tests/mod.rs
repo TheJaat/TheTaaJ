@@ -1,6 +1,7 @@
 //! The xHCI driver and enumeration, against `sim`.
 
 mod dbc;
+mod ehci;
 mod sim;
 mod net;
 mod ncm;

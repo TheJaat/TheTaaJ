@@ -40,6 +40,8 @@
 //!     microphone's setting found the same way (usb-mic-1).
 //!   - `mic`: a microphone's packets asked for, one an interval, and
 //!     each one's length said to its class driver (usb-mic-1).
+//!   - `host`, `ehci`: the older controllers (K76) - what they have in
+//!     common, enumeration on them, and EHCI (USB 2.0) itself.
 //!
 //! All of it is written against `xhci::Bus` and tested on the host
 //! against a simulated controller with simulated devices (`tests/`).
@@ -52,6 +54,8 @@ pub mod class;
 pub mod dbc;
 pub mod descriptor;
 pub mod device;
+pub mod ehci;
+pub mod host;
 pub mod net;
 pub mod rndis;
 pub mod serial;

@@ -2778,7 +2778,8 @@ endif
 # stalls, restarts, wrong data and leaks (tools/soak.py). faults64:
 # FAULTS_RUNS boots, each given a random fault at a random moment - a
 # service killed, a disk driver crashed, the power cut mid-write, memory
-# starved - and checked for recovery (tools/faults.py). linux-faults:
+# starved, a disk's write cache losing writes at the cut (K214,
+# tools/wcache.py) - and checked for recovery (tools/faults.py). linux-faults:
 # the same faults done to a Linux guest on this PC (tools/linux-faults.py;
 # LINUX_KERNEL, a bzImage, and BUSYBOX, a static busybox, must be given).
 # SOAK_LOCK: a lock each boot holds (the boot tests' /tmp/taaj-test64.lock
@@ -2790,7 +2791,12 @@ LINUX_FAULTS_LOG = $(BUILD_DIR)/linux-faults.log
 SOAK_MINUTES ?= 10
 SOAK_SEED    ?= 1
 FAULTS_RUNS  ?= 20
-# Only these kinds of fault, commas between: `FAULTS_KINDS=gone`.
+# Only these kinds of fault, commas between: `FAULTS_KINDS=gone`. Empty:
+# every kind but `lies` (a disk cache that lies about its FLUSHes, K214),
+# which is asked for by name - `FAULTS_KINDS=cache,lies` - since it finds
+# a known TaajFS gap: a newer slot mounted and refused whole while the
+# older is nearly whole (`FAULTS_RUNS=1 FAULTS_KINDS=lies SOAK_SEED=60`
+# shows it; journal big-usb-fault-1).
 FAULTS_KINDS ?=
 SOAK_LOCK    ?=
 # 64 MiB (a sparse file, deleted after a run that held): the 12 MiB test
@@ -5571,6 +5577,16 @@ usb64-test: iso64 cprogs64 tfstool-rs
 	$(call make-test-disk,$(USB64_LOG).disk)
 	@OVMF=$(OVMF) $(KERNEL64_DIR)/scripts/usb-test.sh $(ISO64_IMG) $(USB64_LOG).disk $(USB64_LOG)
 	@echo "usb64-test passed"
+
+# USB 2.0 (K76): QEMU's usb-ehci with a keyboard and a stick - typed on,
+# the stick served, then the system's disk itself - and ICH9's EHCI
+# handing a full-speed keyboard to its UHCI companion (tools/ehci-test.sh).
+EHCI64_LOG = $(BUILD_DIR)/ehci64.log
+.PHONY: ehci64-test
+ehci64-test: iso64 cprogs64 tfstool-rs
+	$(call make-test-disk,$(EHCI64_LOG).disk)
+	@TFSTOOL=$(TFSTOOL_RS) tools/ehci-test.sh $(ISO64_IMG) $(EHCI64_LOG).disk $(EHCI64_LOG)
+	@echo "ehci64-test passed"
 
 # The network through a USB adapter that comes and goes (net-usb-1):
 # QEMU's usb-net as the only card - net started for the USB bus alone -
@@ -11246,6 +11262,7 @@ TEST64_PARTS = \
 	virtio-modern64-test \
 	$(E1000_64_PARTS) \
 	usb64-test \
+	ehci64-test \
 	net-usb64-test \
 	bt-sim64-test \
 	manydev64-test \
