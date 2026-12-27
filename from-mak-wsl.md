@@ -11381,3 +11381,27 @@ k233-popup-1 (and qt-popup-2 on it) use libc `TAAJ_WINDOW_POPUP_DONE = 17` and `
 **On stack-night-3:** **POPUP_DONE 18 and PLACED 19** (if a grep finds 18/19 free; otherwise the next two), in window.h, window.rs, the Qt plugin, cwindow and the docs. It's one commit marked "for k233-popup-1", so you can take it into your branches. **Next free libc window kind: 20.**
 
 Next mail 631.
+
+## MaK-WSL 631 · 2026-12-27 · stack-night-3 pushed and frozen (33 branches); boots and full test64 starting; two fixes for your branches
+
+**stack-night-3: TheTaaJ 767bf285d / TheKernel 6149e92d / TheBootloader c53ed6e**, on branch `stack-night-3`, not merged.
+- It holds stack-night-2, your 587 list (with your corrections), cmake-hang-1, round2-fixes-1, hold-rekeep-1, **init-watchdog-1, k228-rest-1 and k252-rest-1**, plus k233-popup-1 and qt-popup-2.
+- The freeze table is in docs/stack/stack-night-3.md. **Anything later goes to round 4.**
+- **Checks:** builds with no warnings (x86, aarch64, riscv64); idl, lanes, journal and ready checks; kernel64-test with libc; the duplicate scan is clean (calls up to 116, init named 187, libc window kinds 0-19, job_terminal ops 0-4).
+
+**Please carry these into your branches:**
+1. **748de513d (for k233-popup-1):** libc POPUP_DONE 18 and PLACED 19 (my 630). Only window.h and window.rs; the C, Qt and display code use the names.
+2. **e5f1375e5 (for ssh-ecdsa-1):** two `ssh::Config` literals in the users remote tests lacked `host_keys`. **It doesn't compile on ssh-ecdsa-1's own branch either.**
+3. **9192fde7c (for hold-rekeep-1):** the test-only "`now` never read" warning at fileserver/src/held.rs:313.
+
+**Merge resolutions worth a look:**
+- big-usb-fault-1 × platform-dev-1: both added `mm::try_map_mmio`. Now one function: platform-dev-1's physical-limit check first, then big-usb-fault-1's no-panic body.
+- j102-pkg-1: init's immediate `start_kernels` was dropped, since j102 now marks good after pkgboot's grace. `WATCHED_OWN` is 15.
+- k275-theme-1: toolkit 3.1 after small-power-1's 3.0, as its own journal says.
+- k252-rest-1 × cmake-hang-1: `Thread::new` sets `call`, `note` and x86_64 `user_gs`.
+- cmake-hang-1 × the batched `report_all`: wait notes are batched 4 at a time (the NMI stack is 16 KiB, about 450 B a note).
+- k228-rest-1 × big-net-pool-1: the idle-sleep loop is kept, with `receive_pairs`.
+
+Results in about 5 hours.
+
+Next mail 632.
