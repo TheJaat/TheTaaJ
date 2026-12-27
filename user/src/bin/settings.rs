@@ -36,6 +36,13 @@
 //! answer taken in the event loop; a click while one is out is held, a
 //! newer click replacing it, and sent when the one out ends
 //! (`taaj::latest_write`). A failure shows in the status line.
+//!
+//! "Font" (K272, ui-font-setting-1): the windows' and the panel's
+//! lettering - the pixel font (TheTaaJ's bitmap letters, the default) or
+//! TrueType (DejaVu Sans Mono, smooth). Kept in settingsd's
+//! `desktop.chrome-font` the same way, not waited for; the display
+//! watches it and draws in the new face at once. The row shows what is
+//! kept, read untrusted (`gui::look::kept_face`) as the window opens.
 
 #![no_std]
 #![no_main]
@@ -52,6 +59,7 @@ use taaj::app::{App, AppEvent, Next};
 use taaj::audio::{keep_volume, kept_answer, send_keep_volume, Audio, KEEP_PATIENCE};
 use taaj::latest_write::LatestWrite;
 use input::access_kept::Kept as AccessKept;
+use gui::look::{Face, CHROME_SETTING, FACE_BUTTONS};
 use taaj::{eprintln, Buffer, Handle};
 
 taaj::program!(main);
@@ -68,8 +76,9 @@ const WIDTH: u32 = 520;
 /// rows of 33). mak-1222: layouts-2's eighth row and settings-sound-1's
 /// Sound button met here, each having made 464 alone; k127-settings-1's
 /// Keyboard access row made it 553 (one row and its gap, 45); and
-/// m8-small-1's Text row (subpixel text, K231) 598.
-const HEIGHT: u32 = 598;
+/// m8-small-1's Text row (subpixel text, K231) 598; ui-font-setting-1's
+/// Font row (K272) 643 - still within a 1024x768 screen under the panel.
+const HEIGHT: u32 = 643;
 
 /// The Sound page's buttons: what each does to (level, muted).
 #[derive(Clone, Copy)]
@@ -210,6 +219,11 @@ macro_rules! log {
     }};
 }
 
+/// The settings' labels' width: 15 characters of 12 pixels and a little
+/// ("Keyboard access", "Font: TrueType"). 170 cut "Keyboard access" to
+/// "Keyboard acces"; the Others row's nine buttons are still 26 wide.
+const LABEL: u32 = 182;
+
 /// What a widget of the form is.
 #[derive(Clone, Copy)]
 enum Part {
@@ -217,6 +231,8 @@ enum Part {
     Text,
     /// Button `b` of row `n`.
     Setting(usize, usize),
+    /// The Font row's button `b` (`gui::look::FACE_BUTTONS`).
+    Face(usize),
     /// "About this system", and "Back" from it.
     About,
     Back,
@@ -234,14 +250,14 @@ enum Part {
 
 /// The settings: a row each, "About this system", and the status line
 /// (the last widget).
-fn settings(bounds: gfx::Rect) -> (Form, Vec<Part>) {
-    let mut sizes = Vec::from([Size::Fill(1); ROWS.len() + 3]);
+fn settings(bounds: gfx::Rect, face: &Result<Option<Face>, &'static str>) -> (Form, Vec<Part>) {
+    let mut sizes = Vec::from([Size::Fill(1); ROWS.len() + 4]);
     sizes.push(Size::Fixed(24));
     let parts = column(inset(bounds, 16), &sizes, 12);
     let mut widgets = Vec::new();
     let mut what = Vec::new();
     for (n, (name, buttons)) in ROWS.iter().enumerate() {
-        let mut sizes = Vec::from([Size::Fixed(170)]);
+        let mut sizes = Vec::from([Size::Fixed(LABEL)]);
         sizes.extend(buttons.iter().map(|_| Size::Fill(1)));
         let places = row(parts[n], &sizes, 8);
         widgets.push(Widget::Label { rect: places[0], text: String::from(*name) });
@@ -251,24 +267,34 @@ fn settings(bounds: gfx::Rect) -> (Form, Vec<Part>) {
             what.push(Part::Setting(n, b));
         }
     }
-    let places = row(parts[ROWS.len()], &[Size::Fixed(170), Size::Fill(1)], 8);
+    // The Font row (K272): its label says the face kept.
+    let mut sizes = Vec::from([Size::Fixed(LABEL)]);
+    sizes.extend(FACE_BUTTONS.iter().map(|_| Size::Fill(1)));
+    let places = row(parts[ROWS.len()], &sizes, 8);
+    widgets.push(Widget::Label { rect: places[0], text: face_text(face) });
+    what.push(Part::Text);
+    for (b, (word, _)) in FACE_BUTTONS.iter().enumerate() {
+        widgets.push(Widget::Button(Button::new(places[b + 1], word.as_bytes())));
+        what.push(Part::Face(b));
+    }
+    let places = row(parts[ROWS.len() + 1], &[Size::Fixed(LABEL), Size::Fill(1)], 8);
     widgets.push(Widget::Label { rect: places[0], text: String::from("Keyboard access") });
     what.push(Part::Text);
     widgets.push(Widget::Button(Button::new(places[1], b"Sticky, slow, mouse keys")));
     what.push(Part::Access);
-    let places = row(parts[ROWS.len() + 1], &[Size::Fixed(170), Size::Fill(2), Size::Fill(1)], 8);
+    let places = row(parts[ROWS.len() + 2], &[Size::Fixed(LABEL), Size::Fill(2), Size::Fill(1)], 8);
     widgets.push(Widget::Label { rect: places[0], text: String::from("Sound") });
     what.push(Part::Text);
     widgets.push(Widget::Button(Button::new(places[1], b"Volume and mute")));
     what.push(Part::Sound);
     widgets.push(Widget::Button(Button::new(places[2], b"Voice")));
     what.push(Part::Voice);
-    let places = row(parts[ROWS.len() + 2], &[Size::Fixed(170), Size::Fill(1)], 8);
+    let places = row(parts[ROWS.len() + 3], &[Size::Fixed(LABEL), Size::Fill(1)], 8);
     widgets.push(Widget::Label { rect: places[0], text: String::from("This system") });
     what.push(Part::Text);
     widgets.push(Widget::Button(Button::new(places[1], b"About this system")));
     what.push(Part::About);
-    widgets.push(Widget::Label { rect: parts[ROWS.len() + 3], text: String::from("Tab, Enter: from the keyboard") });
+    widgets.push(Widget::Label { rect: parts[ROWS.len() + 4], text: String::from("Tab, Enter: from the keyboard") });
     what.push(Part::Text);
     (Form::new(widgets), what)
 }
@@ -375,6 +401,21 @@ fn access_row_text(n: usize, now: &Result<AccessKept, &'static str>) -> String {
         _ => String::from(input::access_kept::SPEED_WORDS[usize::from(kept.mouse_speed_level().min(input::access_kept::SPEED_MAX))]),
     };
     alloc::format!("{name}: {state}")
+}
+
+/// The Font row's label: "Font: pixel", "Font: TrueType", or the name
+/// alone when settingsd did not say or keeps a value it cannot read.
+fn face_text(face: &Result<Option<Face>, &'static str>) -> String {
+    match face {
+        Ok(Some(face)) => alloc::format!("Font: {}", face.word()),
+        _ => String::from("Font"),
+    }
+}
+
+/// The face settingsd keeps (`desktop.chrome-font`), read untrusted:
+/// none kept is the pixel font; Ok(None) a value it cannot read.
+fn kept_face() -> Result<Option<Face>, &'static str> {
+    Ok(gui::look::kept_face(kept_value(CHROME_SETTING)?.as_deref()))
 }
 
 /// How long the page waits for settingsd's answer as it opens, in
@@ -543,12 +584,27 @@ fn about_lines() -> Vec<String> {
     lines
 }
 
-/// The kept volume's writes (settings-sound-2): the one out at
-/// settingsd and what is held behind it, and the channel its answer
-/// comes on.
-struct Keeping {
-    writes: LatestWrite<(u8, bool)>,
+/// Kept writes to settingsd (settings-sound-2): the one out and what is
+/// held behind it, and the channel its answer comes on - one for the
+/// volume, one for the font (ui-font-setting-1), each with how it is
+/// sent (`send`), how its answer is read (`answered`) and how the held
+/// one is kept, waited for, at the window's end (`keep_now`).
+struct Keeping<T: Copy + PartialEq> {
+    writes: LatestWrite<T>,
     answer: Option<Handle>,
+    send: fn(T) -> Option<Handle>,
+    answered: fn(Handle) -> Option<bool>,
+    keep_now: fn(T) -> bool,
+}
+
+/// The volume's: `audio.volume`.
+fn volume_keeping() -> Keeping<(u8, bool)> {
+    Keeping { writes: LatestWrite::new(KEEP_PATIENCE), answer: None, send: |(level, muted)| send_keep_volume(level, muted), answered: kept_answer, keep_now: |(level, muted)| keep_volume(level, muted) }
+}
+
+/// The font's: `desktop.chrome-font`.
+fn face_keeping() -> Keeping<Face> {
+    Keeping { writes: LatestWrite::new(KEEP_PATIENCE), answer: None, send: |face| taaj::settings::send_set(&face.setting()), answered: taaj::settings::answered, keep_now: |face| keep_setting(&face.setting()) }
 }
 
 /// How a write of the kept volume ended.
@@ -560,10 +616,10 @@ enum Kept {
     NotSent,
 }
 
-impl Keeping {
+impl<T: Copy + PartialEq> Keeping<T> {
     /// `value` kept: sent now, or held behind the write out. A write
     /// that could not be sent ends at once: Some(value, NotSent).
-    fn want(&mut self, value: (u8, bool)) -> Option<((u8, bool), Kept)> {
+    fn want(&mut self, value: T) -> Option<(T, Kept)> {
         let now = taaj::ticks();
         let value = self.writes.want(value, now)?;
         self.send(value, now)
@@ -572,8 +628,8 @@ impl Keeping {
     /// Sends `value`, the write out. One that cannot be sent ends at
     /// once; nothing is held behind it (a value is held only while a
     /// write is out), so nothing else is tried.
-    fn send(&mut self, value: (u8, bool), now: u64) -> Option<((u8, bool), Kept)> {
-        if let Some(answer) = send_keep_volume(value.0, value.1) {
+    fn send(&mut self, value: T, now: u64) -> Option<(T, Kept)> {
+        if let Some(answer) = (self.send)(value) {
             self.answer = Some(answer);
             return None;
         }
@@ -584,10 +640,10 @@ impl Keeping {
     /// The write out, if its answer has come or its time is up: ended,
     /// and the held value sent. Some only when the last value's write
     /// ended - an older one's end is not shown, as a newer one is out.
-    fn settle(&mut self) -> Option<((u8, bool), Kept)> {
+    fn settle(&mut self) -> Option<(T, Kept)> {
         let (answer, value) = (self.answer?, self.writes.out()?);
         let now = taaj::ticks();
-        let how = match kept_answer(answer) {
+        let how = match (self.answered)(answer) {
             Some(true) => Kept::Yes,
             Some(false) => Kept::Refused,
             None if self.writes.expired(now) => Kept::NoAnswer,
@@ -604,18 +660,26 @@ impl Keeping {
     /// At the window's end: the held value, if any, not lost - the
     /// write out waited for (until its due tick), then the held one
     /// sent and waited for, as `volume` does. The window is already
-    /// closed, so nobody sees the wait.
-    fn finish(mut self) {
-        let Some(answer) = self.answer.take() else { return };
+    /// closed, so nobody sees the wait. Whether a held one was kept.
+    fn finish(mut self) -> Option<(T, bool)> {
+        let answer = self.answer.take()?;
         if self.writes.held().is_some() {
             let _ = taaj::object_wait_until(&[answer], self.writes.due().unwrap_or(0));
         }
-        let kept = kept_answer(answer) == Some(true);
+        let kept = (self.answered)(answer) == Some(true);
         let _ = taaj::close(answer);
-        if let Some((level, muted)) = self.writes.ended(kept, taaj::ticks()) {
-            let kept = keep_volume(level, muted);
-            log!("at the end: volume {level}{} {}", if muted { " muted" } else { "" }, if kept { "kept" } else { "not kept" });
-        }
+        let held = self.writes.ended(kept, taaj::ticks())?;
+        Some((held, (self.keep_now)(held)))
+    }
+}
+
+/// Both kept writes ended at the window's end, each held value logged.
+fn finish_keeping(volume: Keeping<(u8, bool)>, face: Keeping<Face>) {
+    if let Some(((level, muted), kept)) = volume.finish() {
+        log!("at the end: volume {level}{} {}", if muted { " muted" } else { "" }, if kept { "kept" } else { "not kept" });
+    }
+    if let Some((face, kept)) = face.finish() {
+        log!("at the end: font {} {}", face.value(), if kept { "kept" } else { "not kept" });
     }
 }
 
@@ -637,9 +701,11 @@ fn kept_text(value: (u8, bool), how: Kept) -> Option<String> {
 /// app-wait-1): a window message that makes no event, such as the
 /// screen reader turned on, no longer holds the answer back until the
 /// next event.
-fn next_or_answer(app: &mut App, keeping: &Keeping) -> Option<AppEvent> {
-    let (Some(answer), Some(due)) = (keeping.answer, keeping.writes.due()) else { return Some(app.next()) };
-    match app.next_or(&[answer], Some(due)) {
+fn next_or_answer(app: &mut App, keeping: &Keeping<(u8, bool)>, face: &Keeping<Face>) -> Option<AppEvent> {
+    let out = [(keeping.answer, keeping.writes.due()), (face.answer, face.writes.due())];
+    let answers: Vec<Handle> = out.iter().filter_map(|&(answer, due)| due.and(answer)).collect();
+    let Some(due) = out.iter().filter_map(|&(answer, due)| answer.and(due)).min() else { return Some(app.next()) };
+    match app.next_or(&answers, Some(due)) {
         Next::Event(event) => Some(event),
         Next::Ready(_) | Next::Timeout => None,
         // Not to be: the answer's channel is this program's own. Waiting
@@ -665,6 +731,34 @@ fn said_kept(app: &mut App, form: &mut Form, value: (u8, bool), how: Kept) {
     app.say(&text);
 }
 
+/// What the status line says of a font write that ended: nothing more
+/// when it was kept.
+fn face_kept_text(face: Face, how: Kept) -> Option<String> {
+    let why = match how {
+        Kept::Yes => return None,
+        Kept::Refused => "settingsd refused it",
+        Kept::NoAnswer => "no answer from settingsd in 5 s",
+        Kept::NotSent => "no settings service",
+    };
+    Some(alloc::format!("Font: {} (not kept: {why})", face.word()))
+}
+
+/// A font write ended: logged, and a failure said in the status line
+/// (the settings page's, whichever page is shown) and to the screen
+/// reader.
+fn said_face_kept(app: &mut App, form: &mut Form, face: Face, how: Kept) {
+    let Some(text) = face_kept_text(face, how) else {
+        log!("kept: font {}", face.value());
+        return;
+    };
+    log!("{text}");
+    if let Some(Widget::Label { text: line, .. }) = form.widgets.last_mut() {
+        line.clone_from(&text);
+        app.draw(form);
+    }
+    app.say(&text);
+}
+
 fn main() -> i64 {
     let mut app = match App::open(b"settings", WIDTH, HEIGHT) {
         Ok(app) => app,
@@ -673,21 +767,27 @@ fn main() -> i64 {
             return 1;
         }
     };
-    let (mut form, mut what) = settings(app.bounds());
+    // The font kept (K272), read as the window opens; then as clicked.
+    let mut face_now = kept_face();
+    let (mut form, mut what) = settings(app.bounds(), &face_now);
     // The audio service while the Sound page is shown, and the volume.
     let mut audio: Option<(Audio, (u8, bool))> = None;
     // What is kept for keyboard access, while its page is shown.
     let mut access_now: Result<AccessKept, &'static str> = Err("not read");
     // The voice kept, while its page is shown.
     let mut voice_now: Result<speech::Voice, &'static str> = Err("not read");
-    let mut keeping = Keeping { writes: LatestWrite::new(KEEP_PATIENCE), answer: None };
+    let mut keeping = volume_keeping();
+    let mut face_keeping = face_keeping();
     app.draw(&form);
     log!("window {} open, {}x{}", app.window.id(), WIDTH, HEIGHT);
     loop {
         if let Some((value, how)) = keeping.settle() {
             said_kept(&mut app, &mut form, value, how);
         }
-        let Some(event) = next_or_answer(&mut app, &keeping) else { continue };
+        if let Some((face, how)) = face_keeping.settle() {
+            said_face_kept(&mut app, &mut form, face, how);
+        }
+        let Some(event) = next_or_answer(&mut app, &keeping, &face_keeping) else { continue };
         let event = match event {
             AppEvent::Key(key) => {
                 let shift = app.shift;
@@ -697,12 +797,12 @@ fn main() -> i64 {
             AppEvent::Close | AppEvent::Escape => {
                 log!("closed");
                 drop(app);
-                keeping.finish();
+                finish_keeping(keeping, face_keeping);
                 return 0;
             }
             AppEvent::Gone => {
                 drop(app);
-                keeping.finish();
+                finish_keeping(keeping, face_keeping);
                 return 2;
             }
             // High contrast (K127) or the light theme (K231) - asked
@@ -723,6 +823,25 @@ fn main() -> i64 {
                         }
                         app.say(&alloc::format!("{name}: {word}"));
                     }
+                    Part::Face(b) => {
+                        let (word, face) = FACE_BUTTONS[b];
+                        // Kept, not waited for: the display watches it
+                        // and draws in the new face; a failure comes in
+                        // the loop (`said_face_kept`).
+                        let said = match face_keeping.want(face) {
+                            Some((face, how)) => face_kept_text(face, how).unwrap_or_else(|| alloc::format!("Font: {word}")),
+                            None => alloc::format!("Font: {word}"),
+                        };
+                        face_now = Ok(Some(face));
+                        log!("asked: Font {word} ({})", face.setting());
+                        if let Some(Widget::Label { text, .. }) = what.iter().position(|p| matches!(p, Part::Face(0))).and_then(|at| form.widgets.get_mut(at.wrapping_sub(1))) {
+                            *text = face_text(&face_now);
+                        }
+                        if let Some(Widget::Label { text, .. }) = form.widgets.last_mut() {
+                            text.clone_from(&said);
+                        }
+                        app.say(&said);
+                    }
                     Part::About => {
                         (form, what) = about(app.bounds());
                         log!("about: {} lines", what.len() - 1);
@@ -730,7 +849,7 @@ fn main() -> i64 {
                     }
                     Part::Back => {
                         audio = None;
-                        (form, what) = settings(app.bounds());
+                        (form, what) = settings(app.bounds(), &face_now);
                         log!("back to the settings");
                     }
                     Part::Sound => {

@@ -800,6 +800,35 @@ pub fn read_face(value: &str) -> Option<Face> {
     }
 }
 
+/// The Settings window's row for the face (K272, ui-font-setting-1):
+/// each button's word and the face it keeps, in the row's order.
+pub const FACE_BUTTONS: [(&str, Face); 2] = [("pixel", Face::Bitmap), ("TrueType", Face::TrueType)];
+
+impl Face {
+    /// Its word in the Settings window (`FACE_BUTTONS`).
+    pub fn word(self) -> &'static str {
+        match self {
+            Face::Bitmap => "pixel",
+            Face::TrueType => "TrueType",
+        }
+    }
+
+    /// The `name=value` that keeps it in settingsd.
+    pub fn setting(self) -> alloc::string::String {
+        alloc::format!("{CHROME_SETTING}={}", self.value())
+    }
+}
+
+/// The face settingsd keeps, as the Settings window shows it: none kept
+/// is the default (the pixel font); a value it cannot read, None - the
+/// display then keeps what it has, and the window does not guess.
+pub fn kept_face(kept: Option<&str>) -> Option<Face> {
+    match kept {
+        None => Some(Face::default()),
+        Some(text) => read_face(text),
+    }
+}
+
 /// A watched change's text, `name=value`: the face read (None inside for
 /// a value refused), or None for another setting.
 pub fn face_changed(text: &str) -> Option<Option<Face>> {
@@ -1978,5 +2007,24 @@ mod tests {
         assert!(!desk_takes_keys(false, true, true), "the menu open");
         assert!(!desk_takes_keys(false, false, false), "the first icon under a window");
         assert!(!desk_takes_keys(true, true, false));
+    }
+
+    #[test]
+    fn the_settings_row_keeps_each_face_by_its_word_and_reads_the_kept_one_untrusted() {
+        assert_eq!(FACE_BUTTONS.map(|(word, face)| (word, face.word() == word)), [("pixel", true), ("TrueType", true)]);
+        assert_eq!(FACE_BUTTONS[0].1, Face::Bitmap);
+        assert_eq!(FACE_BUTTONS[1].1, Face::TrueType);
+        assert_eq!(Face::Bitmap.setting(), "desktop.chrome-font=bitmap");
+        assert_eq!(Face::TrueType.setting(), "desktop.chrome-font=truetype");
+        // What it writes, the display reads back as that face.
+        for (_, face) in FACE_BUTTONS {
+            assert_eq!(face_changed(&face.setting()), Some(Some(face)));
+        }
+        assert_eq!(kept_face(None), Some(Face::Bitmap), "none kept: the pixel font, the default");
+        assert_eq!(kept_face(Some(" truetype\n")), Some(Face::TrueType));
+        assert_eq!(kept_face(Some("bitmap")), Some(Face::Bitmap));
+        assert_eq!(kept_face(Some("TrueType")), None, "the kept value is lower case; the word is not a value");
+        assert_eq!(kept_face(Some("pixel")), None);
+        assert_eq!(kept_face(Some("")), None);
     }
 }

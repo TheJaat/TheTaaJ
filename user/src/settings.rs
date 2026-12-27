@@ -214,3 +214,37 @@ pub fn set_on(settings: crate::Handle, text: &str) -> bool {
     let _ = crate::close(ours);
     sent
 }
+
+/// Sets `name=value` through the "settings" name this program was given
+/// (settings.change where its manifest says so), not waited for: the
+/// channel settingsd's answer comes on, for `answered` - so a window can
+/// keep a choice without freezing on a slow settingsd (ui-font-setting-1,
+/// as the settings window's volume, `audio::send_keep_volume`). None if
+/// it could not be sent.
+pub fn send_set(text: &str) -> Option<crate::Handle> {
+    let settings = crate::services().and_then(|services| services.lookup("settings").ok())?;
+    let mut message = [0u8; 1 + 2 + abi::settings::NAME_MAX + 1 + abi::settings::VALUE_MAX];
+    let encoded = protocols::settings::Set { text }.encode(&mut message);
+    let (Some(n), Ok((ours, theirs))) = (encoded, crate::channel_create()) else {
+        let _ = crate::close(settings);
+        return None;
+    };
+    let sent = crate::send(settings, &message[..n], &[theirs]).is_ok();
+    if !sent {
+        let _ = crate::close(theirs);
+        let _ = crate::close(ours);
+    }
+    let _ = crate::close(settings);
+    sent.then_some(ours)
+}
+
+/// settingsd's answer to `send_set`, without waiting: Some(true) kept,
+/// Some(false) refused (or settingsd gone without an answer), None not
+/// yet.
+pub fn answered(answer: crate::Handle) -> Option<bool> {
+    if !matches!(crate::poll(&[answer]), Ok(Some(_))) {
+        return None;
+    }
+    let mut reply = [0u8; 8];
+    Some(matches!(crate::receive(answer, &mut reply, &mut []), Ok((1.., _)) if reply[0] == abi::settings::OK))
+}
