@@ -39,28 +39,55 @@ pub struct Place {
 /// Where the band at the top of the screen ends: the desktop's, with
 /// the system's name in it.
 pub fn band_end(screen_height: u32) -> u32 {
-    screen_height / 12
+    (screen_height / 12).min(PANEL_HEIGHT)
 }
+
+/// The panel's height on a screen tall enough (ui-polish-1): was a
+/// twelfth of the screen (64 rows on 768, 90 on 1080) - a slim band now,
+/// as other desktops' panels are.
+pub const PANEL_HEIGHT: u32 = 40;
+
+/// The terminal's size at most, in cells, on a screen with room for
+/// more (ui-polish-1): the classic 80 x 24, so that the desktop shows
+/// round it - it was as big as the screen, and the screen read as a
+/// terminal, not a desktop. Maximised (its box, Super+Up) it fills the
+/// screen as any window does.
+pub const DEFAULT_COLUMNS: usize = 80;
+pub const DEFAULT_ROWS: usize = 24;
 
 /// The terminal's place on a `width` x `height` screen, for a font of
 /// `glyph_width` x `glyph_height` and at most `max_columns` x `max_rows`
-/// cells. None if not even one cell fits.
+/// cells (and DEFAULT_COLUMNS x DEFAULT_ROWS). None if not even one cell
+/// fits.
+///
+/// On a screen 800 pixels wide or more (ui-polish-1), right of the
+/// desktop's column of icons (`look::DESK_COLUMN`), centred in the room
+/// there and under the panel; on a smaller one, as much of the screen as
+/// it can have, as before - there is no room for both.
 pub fn place(width: u32, height: u32, glyph_width: usize, glyph_height: usize, max_columns: usize, max_rows: usize) -> Option<Place> {
     let scale = if width >= 800 { 2 } else { 1 };
     let (cell_width, cell_height) = ((glyph_width + 1) * scale, (glyph_height + 2) * scale);
     let margin = 8 * scale as u32;
     let pad = 3 * scale;
     let frame_top = band_end(height) + margin;
-    let room_x = (width.checked_sub(2 * margin + 2 * BORDER)? as usize).checked_sub(2 * pad)?;
+    // The icons' column, left clear where there is room for it.
+    let left = if scale == 2 { crate::look::DESK_COLUMN } else { margin };
+    let room_x = (width.checked_sub(left + margin + 2 * BORDER)? as usize).checked_sub(2 * pad)?;
     let room_y = (height.checked_sub(frame_top + margin + TITLE_HEIGHT + 2 * BORDER)? as usize).checked_sub(2 * pad)?;
     let (columns, rows) = (room_x / cell_width, room_y / cell_height);
     if columns == 0 || rows == 0 {
         return None;
     }
-    let (columns, rows) = (columns.min(max_columns), rows.min(max_rows));
+    let (most_columns, most_rows) = if scale == 2 { (DEFAULT_COLUMNS, DEFAULT_ROWS) } else { (usize::MAX, usize::MAX) };
+    let (columns, rows) = (columns.min(max_columns).min(most_columns), rows.min(max_rows).min(most_rows));
     let (content_width, content_height) = ((columns * cell_width + 2 * pad) as u32, (rows * cell_height + 2 * pad) as u32);
-    let frame_x = ((width - (content_width + 2 * BORDER)) / 2) as i32;
-    Some(Place { scale, cell_width, cell_height, pad, columns, rows, content_width, content_height, frame_x, frame_y: frame_top as i32, face: Face::Bitmap, baseline: glyph_height.saturating_sub(1) * scale })
+    let (frame_width, frame_height) = (content_width + 2 * BORDER, content_height + TITLE_HEIGHT + 2 * BORDER);
+    let frame_x = (left + (width - left - margin - frame_width) / 2) as i32;
+    // Centred down the room under the panel - a third of the spare room
+    // above it, two thirds below, as a window placed by eye sits.
+    let spare = height - frame_top - margin - frame_height;
+    let frame_y = (frame_top + spare / 3) as i32;
+    Some(Place { scale, cell_width, cell_height, pad, columns, rows, content_width, content_height, frame_x, frame_y, face: Face::Bitmap, baseline: glyph_height.saturating_sub(1) * scale })
 }
 
 /// An extra terminal's window (K?-more-terminals): `columns` x `rows`
@@ -1779,18 +1806,18 @@ mod tests {
         let place = place_on(1024, 768).unwrap();
         let arranged = arrange(&place, 1, &Node::Pane(0));
         assert_eq!(arranged.bar, None);
-        assert_eq!(arranged.panes, [(0, gfx::Rect::new(0, 0, 984, 632))]);
+        assert_eq!(arranged.panes, [(0, gfx::Rect::new(0, 0, 864, 492))]);
         let mut two = Node::Pane(0);
         two.split(0, 1, false);
         let arranged = arrange(&place, 2, &two);
-        assert_eq!(arranged.bar, Some(gfx::Rect::new(0, 0, 984, 26)));
-        assert_eq!(arranged.panes, [(0, gfx::Rect::new(0, 26, 492, 606)), (1, gfx::Rect::new(492, 26, 492, 606))]);
+        assert_eq!(arranged.bar, Some(gfx::Rect::new(0, 0, 864, 26)));
+        assert_eq!(arranged.panes, [(0, gfx::Rect::new(0, 26, 432, 466)), (1, gfx::Rect::new(432, 26, 432, 466))]);
         let mut three = two.clone();
         three.split(1, 2, false);
-        assert_eq!(arrange(&place, 1, &three).panes.iter().map(|(_, r)| r.width).sum::<u32>(), 984, "nothing lost to rounding");
+        assert_eq!(arrange(&place, 1, &three).panes.iter().map(|(_, r)| r.width).sum::<u32>(), 864, "nothing lost to rounding");
         // A pane's cells: as many as fit in it with its pad.
-        let half = pane(&place, 492, 606, 320, 120);
-        assert_eq!((half.columns, half.rows), ((492 - 12) / 12, (606 - 12) / 20));
+        let half = pane(&place, 432, 466, 320, 120);
+        assert_eq!((half.columns, half.rows), ((432 - 12) / 12, (466 - 12) / 20));
         assert_eq!(pane(&place, 1, 1, 320, 120).columns, 1);
     }
 
@@ -1812,24 +1839,24 @@ mod tests {
         let arranged = arrange(&place, 1, &tab);
         assert_eq!(arranged.splits.len(), 2);
         let outer = arranged.splits[0];
-        assert_eq!((outer.split, outer.below, outer.size(), outer.least, outer.most), (0, false, 492, least_w, 984 - least_w));
+        assert_eq!((outer.split, outer.below, outer.size(), outer.least, outer.most), (0, false, 432, least_w, 864 - least_w));
         // A share a quarter of the way: the first half a quarter wide.
         assert!(tab.set_share(0, 25));
-        assert_eq!(arrange(&place, 1, &tab).panes[0].1.width, 246);
+        assert_eq!(arrange(&place, 1, &tab).panes[0].1.width, 216);
         // Moved too far either way, by a drag: kept to the least, never 0.
         let (share, size) = outer.share_for(-500).unwrap();
-        assert_eq!(size, least_w);
+        assert!(size >= least_w && size <= least_w + 864 / 100, "{size}: the least, as near as a whole per cent goes");
         assert!(tab.set_share(0, share));
         let arranged = arrange(&place, 1, &tab);
         assert!(arranged.panes.iter().all(|(_, r)| r.width >= least_w && r.height >= least_h), "{:?}", arranged.panes);
         assert_eq!(pane(&place, arranged.panes[0].1.width, arranged.panes[0].1.height, 320, 120).columns, PANE_COLUMNS_MIN);
         let (share, size) = outer.share_for(5000).unwrap();
-        assert!(size <= 984 - least_w && size + 984 / 100 >= 984 - least_w, "{size}: as far as a whole per cent goes");
+        assert!(size <= 864 - least_w && size + 864 / 100 >= 864 - least_w, "{size}: as far as a whole per cent goes");
         assert!(tab.set_share(0, share));
         let arranged = arrange(&place, 1, &tab);
         assert_eq!(arranged.panes[0].1.width, size, "the size it said");
         assert!(arranged.panes.iter().all(|(_, r)| r.width >= least_w), "{:?}", arranged.panes);
-        assert_eq!(arranged.panes.iter().filter(|(p, _)| *p != 2).map(|(_, r)| r.width).sum::<u32>(), 984, "nothing lost");
+        assert_eq!(arranged.panes.iter().filter(|(p, _)| *p != 2).map(|(_, r)| r.width).sum::<u32>(), 864, "nothing lost");
         // A share stored past the least (as a crash's kept shape, or a
         // window made smaller since) is still kept to it by `arrange`.
         assert!(tab.set_share(1, SHARE_MAX));
@@ -1839,7 +1866,7 @@ mod tests {
         let mut row = Node::Pane(0);
         row.split(0, 1, false);
         row.split(1, 2, false);
-        assert_eq!(arrange(&place, 1, &row).splits[0].most, 984 - 2 * least_w);
+        assert_eq!(arrange(&place, 1, &row).splits[0].most, 864 - 2 * least_w);
         // A part too small for both halves: the line does not move.
         let tiny = Place { content_width: 150, ..place };
         let d = arrange(&tiny, 1, &row).splits[0];
@@ -1869,8 +1896,8 @@ mod tests {
         let mut tab = Node::Pane(0);
         tab.split(0, 1, false);
         let d = arrange(&place, 1, &tab).splits[0];
-        assert!(d.near(492, 100, 4) && d.near(488, 100, 4) && d.near(496, 0, 4));
-        assert!(!d.near(487, 100, 4) && !d.near(492, 632, 4));
+        assert!(d.near(432, 100, 4) && d.near(428, 100, 4) && d.near(436, 0, 4));
+        assert!(!d.near(427, 100, 4) && !d.near(432, 492, 4));
     }
 
     #[test]
@@ -2052,8 +2079,8 @@ mod tests {
         let (w, h, _) = mono_cell(28);
         let refitted = refit(&place, w, h, 160, 60);
         assert_eq!((refitted.content_width, refitted.content_height, refitted.pad), (place.content_width, place.content_height, place.pad));
-        assert_eq!(refitted.columns, (984 - 12) / w);
-        assert_eq!(refitted.rows, (632 - 12) / h);
+        assert_eq!(refitted.columns, (864 - 12) / w);
+        assert_eq!(refitted.rows, (492 - 12) / h);
         // `zoomed` picks the face's cells; back to the bitmap font is where
         // it started.
         let vector = zoomed(&place, Face::Vector(28), (5, 8), 160, 60);
@@ -2071,10 +2098,11 @@ mod tests {
             let at = zoomed(place, face, glyph, 160, 60);
             (at.columns, at.rows)
         };
-        // A big screen: every size fits, kept as it was.
-        let big = place_on(1920, 1080).unwrap();
+        // A big window (the terminal maximised on 1920x1080): every size
+        // fits, kept as it was.
+        let big = window(156, 48, 5, 8, 2);
         for size in ZOOM_SIZES {
-            assert_eq!(fitting(&big, Face::Vector(size), glyph, 160, 60), Face::Vector(size), "{size} on 1920x1080");
+            assert_eq!(fitting(&big, Face::Vector(size), glyph, 160, 60), Face::Vector(size), "{size} in 1884x972");
         }
         assert_eq!(fitting(&big, Face::Bitmap, glyph, 160, 60), Face::Bitmap);
         // A small screen: 48 leaves too little; the largest that fits is
@@ -2212,21 +2240,39 @@ mod tests {
     }
 
     #[test]
-    fn the_terminal_on_qemus_screens_is_where_it_always_was() {
-        // The numbers the display worked out itself before K115, as its
-        // boot logs say ("console 81x31", "window 1 "terminal" opened,
-        // 984x632 at (19, 80)"): the gui tests click and drag the
-        // terminal by them. 1024x768 is the PC's screen in the tests;
-        // 1280x800 is the other one the logs show.
+    fn the_terminal_on_qemus_screens_is_where_the_tests_look() {
+        // The numbers the boot logs say (ui-polish-1: "console 71x24",
+        // "window 1 "terminal" opened, 864x492 at (141, 116)"): the gui
+        // tests click and drag the terminal by them. 1024x768 is the
+        // PC's screen in the tests; 1280x800 is the other one the logs
+        // show. (Before ui-polish-1: 81x31 at (19, 80) and 102x33 at
+        // (21, 82) - the whole screen.)
         let place = place_on(1024, 768).unwrap();
         assert_eq!((place.scale, place.cell_width, place.cell_height, place.pad), (2, 12, 20, 6));
-        assert_eq!((place.columns, place.rows), (81, 31));
-        assert_eq!((place.content_width, place.content_height), (984, 632));
-        assert_eq!((place.frame_x, place.frame_y), (19, 80));
+        assert_eq!((place.columns, place.rows), (71, 24));
+        assert_eq!((place.content_width, place.content_height), (864, 492));
+        assert_eq!((place.frame_x, place.frame_y), (141, 116));
         let place = place_on(1280, 800).unwrap();
-        assert_eq!((place.columns, place.rows), (102, 33));
-        assert_eq!((place.content_width, place.content_height), (1236, 672));
-        assert_eq!((place.frame_x, place.frame_y), (21, 82));
+        assert_eq!((place.columns, place.rows), (80, 24));
+        assert_eq!((place.content_width, place.content_height), (972, 492));
+        assert_eq!((place.frame_x, place.frame_y), (215, 126));
+        // Right of the desktop's icons, under the panel, on the screen.
+        for (width, height) in [(800, 600), (1024, 768), (1280, 800), (1920, 1080), (2560, 1440)] {
+            let place = place_on(width, height).unwrap();
+            assert!(place.frame_x as u32 >= crate::look::DESK_COLUMN, "{width}x{height}");
+            assert!(place.frame_y as u32 > band_end(height), "{width}x{height}");
+            assert!(place.frame_x as u32 + place.content_width + 2 * BORDER <= width, "{width}x{height}");
+            assert!(place.frame_y as u32 + TITLE_HEIGHT + place.content_height + 2 * BORDER <= height, "{width}x{height}");
+            assert!(place.columns <= DEFAULT_COLUMNS && place.rows <= DEFAULT_ROWS);
+        }
+    }
+
+    #[test]
+    fn the_panel_is_slim_on_a_tall_screen() {
+        assert_eq!(band_end(768), 40);
+        assert_eq!(band_end(1080), 40);
+        assert_eq!(band_end(480), 40);
+        assert_eq!(band_end(360), 30, "a twelfth of a low screen");
     }
 
     #[test]
@@ -2242,8 +2288,13 @@ mod tests {
 
     #[test]
     fn the_grid_limits_cap_the_cells() {
-        let place = place_on(2048, 2048).unwrap();
-        assert_eq!((place.columns, place.rows), (160, 60));
+        let capped = place_on(2048, 2048).unwrap();
+        assert_eq!((capped.columns, capped.rows), (DEFAULT_COLUMNS, DEFAULT_ROWS));
+        let limited = place(2048, 2048, 5, 8, 40, 10).unwrap();
+        assert_eq!((limited.columns, limited.rows), (40, 10));
+        // A small screen (scale 1) has no 80 x 24 cap: as much as fits.
+        let small = place(799, 2000, 5, 8, 320, 120).unwrap();
+        assert!(small.columns > DEFAULT_COLUMNS && small.rows > DEFAULT_ROWS);
     }
 
     #[test]

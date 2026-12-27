@@ -1,0 +1,8 @@
+# mail: email from the shell - one of the system's optional menu entries (ui-polish-1):
+# a console program, started in a terminal of its own (it says its commands, and the
+# terminal's shell stays for them); shown when it is installed (gui::apps, OPTIONAL).
+name Mail
+program mail
+icon mail
+category internet
+terminal yes

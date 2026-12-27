@@ -63,3 +63,15 @@ passed). Merged (ed169202d), so stack-night-4 holds all of stack-night-3.
   imaged and dynamic, shell, the Makefile's loader-safe test) merged by
   itself.
 
+### 4. ui-polish-1 (345585991; TheKernel 58f34442, TheBootloader 7ba41a7) -> TheKernel 1282d99b, TheBootloader 2e78afb
+
+- Kernel: clean merge (gui-test.sh and screen-test.sh at the new
+  geometry, the menu's optional entries per architecture).
+- Bootloader: 7ba41a7 (the biggest screen mode that fits when the EDID's
+  own has none, VESA and UEFI) holds the stack's c53ed6e; merged with
+  `--no-ff` as in the earlier rounds (2e78afb).
+- TheTaaJ: clean but for the pointers. Makefile's EXPECT_SIZE is
+  ui-polish-1's (24 71 / 24 80 - the terminal 80x24 at most);
+  shell.rs's hunks (loader-safe-1's and ui-polish-1's) are apart; the
+  toolkit stays 3.1 (ui-polish-1 is on stack-night-3).
+

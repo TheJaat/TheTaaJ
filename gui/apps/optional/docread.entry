@@ -1,0 +1,8 @@
+# docread: reads an .odt or .docx as text - one of the system's optional menu entries (ui-polish-1):
+# a console program, started in a terminal of its own (it says how to name a file, and
+# the terminal's shell stays for `docread FILE`); shown when it is installed (gui::apps, OPTIONAL).
+name Documents
+program docread
+icon document
+category office
+terminal yes

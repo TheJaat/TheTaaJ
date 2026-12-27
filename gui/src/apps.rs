@@ -14,6 +14,24 @@
 //!   program greet        the program started: what the panel's LAUNCH
 //!                        carries (abi::stream::launched) - letters,
 //!                        digits and '-', at most PROGRAM_MAX
+//!   icon notes           optional (ui-polish-1): one of the display's
+//!                        own icons, by name (`look::Icon::named`:
+//!                        terminal, files, editor, calculator, settings,
+//!                        browser, document, pictures, spreadsheet,
+//!                        video, music, cube, clock, calendar, counter,
+//!                        notes, paint, search, mail, app); an icon this
+//!                        display does not know is the program's own or
+//!                        the plain one - never a refusal
+//!   category office      optional (ui-polish-1): the menu's group -
+//!                        system, accessories, office, graphics, media,
+//!                        internet, games, development; any other word
+//!                        is "other"
+//!   terminal yes         optional (ui-polish-1): a console program,
+//!                        started in a new terminal of its own - the
+//!                        LAUNCH's name after '+'
+//!                        (abi::stream::launched_in_terminal), which
+//!                        the shell runs as `terminal --run NAME`; any
+//!                        other value, or none, is a window program
 //! ```
 //!
 //! Where they are: the system's own (`BUILTIN`, the files in `gui/apps/`,
@@ -35,18 +53,30 @@
 //! Reading is strict on what it knows and lenient on what it does not:
 //! a known key twice, a bad name or program, or no program refuses the
 //! entry (it is skipped, and the display's log says why); a key it does
-//! not know - `icon` or `category`, say, written for a later display -
-//! is passed over, so that an entry written for a newer display still
-//! shows in an older one.
+//! not know, written for a later display, is passed over, so that an
+//! entry written for a newer display still shows in an older one. (The
+//! displays before ui-polish-1 passed `icon` and `category` over so.)
+//!
+//! The optional entries (`OPTIONAL`, `gui/apps/optional/`, ui-polish-1):
+//! the system's programs that a disk may or may not have - the editor,
+//! the picture viewer, NetSurf, WordGrinder, ... - each listed only when
+//! its program is installed, and only if no package's entry starts it
+//! already. Installed: /system/bin lists it (a package in use), or the
+//! setting INSTALLED_SETTING names it - written by the first shell as
+//! it starts, from where it would find each optional program (/, /bin,
+//! /system/bin): the display has no file service of its own to look
+//! in /bin with. The setting only makes entries show; a forged one
+//! shows an entry whose program the shell then does not find.
 //!
 //! The list (`menu`): the system's entries first, in their order - the
 //! order the menu has always had, which people and the boot tests know
-//! by row - then the packages', sorted by name (case ignored), so that
+//! by row - then the packages' and the optional ones, by group
+//! (`Category`'s order) and in a group by name (case ignored), so that
 //! where one lands does not hang on its file's name. An entry whose
 //! name or program is already listed is a duplicate, skipped: a package
 //! cannot put a second "terminal" in the menu, nor take the system's
 //! place. At most ENTRIES_MAX in all; the menu shows MENU_MAX rows of
-//! them, and its search reaches the rest.
+//! them, and its search - by name or program - reaches the rest.
 
 use alloc::format;
 use alloc::string::String;
@@ -63,7 +93,7 @@ pub const FILE_MAX: usize = 1024;
 /// The most entries the menu holds, the system's included.
 pub const ENTRIES_MAX: usize = 64;
 /// The longest name: as long as the longest program, which is the name
-/// when an entry gives none. A row shows what fits (`draw_menu_entry`);
+/// when an entry gives none. A row shows what fits (`look::draw_menu_row`);
 /// the search matches the whole name.
 pub const NAME_MAX: usize = PROGRAM_MAX;
 /// The longest program: abi::stream::LAUNCH_NAME_MAX (gui does not
@@ -81,6 +111,166 @@ pub const BUILTIN: &[(&str, &str)] = &[
     ("settings.entry", include_str!("../apps/settings.entry")),
 ];
 
+/// The system's optional entries (ui-polish-1): each file of
+/// `gui/apps/optional/`, listed when its program is installed.
+/// A test (`the_optional_list_is_the_directory`) holds them together.
+pub const OPTIONAL: &[(&str, &str)] = &[
+    ("edit.entry", include_str!("../apps/optional/edit.entry")),
+    ("view.entry", include_str!("../apps/optional/view.entry")),
+    ("paint.entry", include_str!("../apps/optional/paint.entry")),
+    ("clock.entry", include_str!("../apps/optional/clock.entry")),
+    ("calendar.entry", include_str!("../apps/optional/calendar.entry")),
+    ("search.entry", include_str!("../apps/optional/search.entry")),
+    ("player.entry", include_str!("../apps/optional/player.entry")),
+    ("video.entry", include_str!("../apps/optional/video.entry")),
+    ("netsurf.entry", include_str!("../apps/optional/netsurf.entry")),
+    ("glspin.entry", include_str!("../apps/optional/glspin.entry")),
+    ("wordgrinder.entry", include_str!("../apps/optional/wordgrinder.entry")),
+    ("docread.entry", include_str!("../apps/optional/docread.entry")),
+    ("sc.entry", include_str!("../apps/optional/sc.entry")),
+    ("mail.entry", include_str!("../apps/optional/mail.entry")),
+];
+
+/// The setting that names the optional programs installed where the
+/// display cannot look (ui-polish-1): `desktop.installed`, their names
+/// with ',' between, written by the first shell as it starts.
+pub const INSTALLED_SETTING: &str = "desktop.installed";
+
+/// The optional entries' programs, in OPTIONAL's order: what the shell
+/// looks for to write INSTALLED_SETTING.
+pub fn optional_programs() -> Vec<String> {
+    OPTIONAL.iter().filter_map(|(_, text)| parse(text.as_bytes()).ok()).map(|entry| entry.program).collect()
+}
+
+/// INSTALLED_SETTING's value read: the names of OPTIONAL's programs in
+/// it, each once - anything else in it (untrusted text: the settings
+/// are the user's) passed over.
+pub fn read_installed(value: &str) -> Vec<String> {
+    let known = optional_programs();
+    let mut found: Vec<String> = Vec::new();
+    for name in value.split(',').map(str::trim) {
+        if known.iter().any(|program| program == name) && !found.iter().any(|f| f == name) {
+            found.push(String::from(name));
+        }
+    }
+    found
+}
+
+/// A settings change (`NAME=VALUE`) read: the programs, if it is
+/// INSTALLED_SETTING's; None for any other setting.
+pub fn installed_changed(text: &str) -> Option<Vec<String>> {
+    let (name, value) = text.split_once('=')?;
+    (name == INSTALLED_SETTING).then(|| read_installed(value))
+}
+
+/// INSTALLED_SETTING's text for `programs`: `NAME=a,b,c`.
+pub fn installed_setting(programs: &[String]) -> String {
+    format!("{INSTALLED_SETTING}={}", programs.join(","))
+}
+
+/// How often the menu is made again for `desktop.installed`
+/// (ui-polish-1): any holder of settings.change may write it, so a
+/// writer that keeps changing it gets at most one rebuild a `gap` - the
+/// changes between are taken together, the last one applied when the
+/// gap ends.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Rebuilds {
+    gap: u64,
+    last: Option<u64>,
+    pending: bool,
+}
+
+impl Rebuilds {
+    pub const fn new(gap: u64) -> Rebuilds {
+        Rebuilds { gap, last: None, pending: false }
+    }
+
+    /// The setting changed at `now`: whether the menu is made again now.
+    /// If not, it is when `due` says.
+    pub fn changed(&mut self, now: u64) -> bool {
+        match self.last {
+            Some(last) if now < last.saturating_add(self.gap) => {
+                self.pending = true;
+                false
+            }
+            _ => {
+                self.last = Some(now);
+                self.pending = false;
+                true
+            }
+        }
+    }
+
+    /// When a rebuild held back is due, if one is.
+    pub fn due(&self) -> Option<u64> {
+        self.pending.then(|| self.last.map_or(0, |last| last.saturating_add(self.gap)))
+    }
+
+    /// At `now`: whether the rebuild held back is to be done now.
+    pub fn tick(&mut self, now: u64) -> bool {
+        if self.due().is_some_and(|at| now >= at) {
+            self.last = Some(now);
+            self.pending = false;
+            return true;
+        }
+        false
+    }
+}
+
+/// Where the programs are listed, under /system: the optional entries'
+/// programs are looked for there.
+pub const PROGRAMS: &str = "bin";
+
+/// The longest icon name an entry gives.
+pub const ICON_NAME_MAX: usize = 24;
+
+/// The menu's groups (ui-polish-1), in the menu's order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Default)]
+pub enum Category {
+    System,
+    Accessories,
+    Office,
+    Graphics,
+    Media,
+    Internet,
+    Games,
+    Development,
+    #[default]
+    Other,
+}
+
+impl Category {
+    /// The word an entry gives; any other is `Other`.
+    pub fn read(word: &str) -> Category {
+        match word {
+            "system" => Category::System,
+            "accessories" => Category::Accessories,
+            "office" => Category::Office,
+            "graphics" => Category::Graphics,
+            "media" => Category::Media,
+            "internet" => Category::Internet,
+            "games" => Category::Games,
+            "development" => Category::Development,
+            _ => Category::Other,
+        }
+    }
+
+    /// Its name, for the screen reader.
+    pub fn label(self) -> &'static str {
+        match self {
+            Category::System => "System",
+            Category::Accessories => "Accessories",
+            Category::Office => "Office",
+            Category::Graphics => "Graphics",
+            Category::Media => "Sound and video",
+            Category::Internet => "Internet",
+            Category::Games => "Games and demos",
+            Category::Development => "Development",
+            Category::Other => "Other",
+        }
+    }
+}
+
 /// One entry of the menu.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Entry {
@@ -88,12 +278,43 @@ pub struct Entry {
     pub name: String,
     /// The program started.
     pub program: String,
+    /// The icon it named (ui-polish-1): checked for its shape only - the
+    /// display takes it if it knows it.
+    pub icon: Option<String>,
+    /// Its group.
+    pub category: Category,
+    /// One of the system's own (`BUILTIN`): listed first, in its order.
+    pub system: bool,
+    /// One of the system's optional entries (`OPTIONAL`).
+    pub optional: bool,
+    /// A console program, started in a new terminal (`terminal yes`).
+    pub terminal: bool,
+    /// What the menu's search matches: the name, and the program when
+    /// the name does not hold it ("Files fileman").
+    search: String,
 }
 
-/// The menu's search matches an entry by its name.
+impl Entry {
+    /// An entry of `name` starting `program`, in no group, no icon given.
+    pub fn new(name: &str, program: &str) -> Entry {
+        let mut entry = Entry { name: String::from(name), program: String::from(program), icon: None, category: Category::Other, system: false, optional: false, terminal: false, search: String::new() };
+        entry.set_search();
+        entry
+    }
+
+    fn set_search(&mut self) {
+        self.search = if self.name.to_ascii_lowercase().contains(&self.program.to_ascii_lowercase()) {
+            self.name.clone()
+        } else {
+            format!("{} {}", self.name, self.program)
+        };
+    }
+}
+
+/// The menu's search matches an entry by its name, or its program.
 impl AsRef<str> for Entry {
     fn as_ref(&self) -> &str {
-        &self.name
+        &self.search
     }
 }
 
@@ -106,7 +327,7 @@ pub enum Refused {
     NotText,
     /// A line with a key and no value.
     NoValue,
-    /// `name` or `program` given twice.
+    /// `name`, `program`, `icon` or `category` given twice.
     Twice(&'static str),
     /// No `program` line.
     NoProgram,
@@ -158,6 +379,9 @@ pub fn parse(text: &[u8]) -> Result<Entry, Refused> {
     let text = core::str::from_utf8(text).map_err(|_| Refused::NotText)?;
     let mut name = None;
     let mut program = None;
+    let mut icon = None;
+    let mut category = None;
+    let mut terminal = None;
     for line in text.lines() {
         // A control character - an escape, say - is never shown, and
         // never let into the log through a value.
@@ -172,9 +396,12 @@ pub fn parse(text: &[u8]) -> Result<Entry, Refused> {
             Some((key, value)) => (key, value.trim()),
             None => (line, ""),
         };
-        let slot = match key {
-            "name" => &mut name,
-            "program" => &mut program,
+        let (slot, key) = match key {
+            "name" => (&mut name, "name"),
+            "program" => (&mut program, "program"),
+            "icon" => (&mut icon, "icon"),
+            "category" => (&mut category, "category"),
+            "terminal" => (&mut terminal, "terminal"),
             // A key for a later display: passed over (see the top).
             _ => continue,
         };
@@ -182,10 +409,13 @@ pub fn parse(text: &[u8]) -> Result<Entry, Refused> {
             return Err(Refused::NoValue);
         }
         if slot.is_some() {
-            return Err(Refused::Twice(if key == "name" { "name" } else { "program" }));
+            return Err(Refused::Twice(key));
         }
         *slot = Some(value);
     }
+    // An icon that is not a name (a path, a picture written for a later
+    // display): passed over, as an unknown key is - the entry stays.
+    let icon = icon.filter(|icon| !icon.is_empty() && icon.len() <= ICON_NAME_MAX && icon.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-'));
     let program = program.ok_or(Refused::NoProgram)?;
     if !program_is_valid(program) {
         return Err(Refused::BadProgram);
@@ -194,7 +424,11 @@ pub fn parse(text: &[u8]) -> Result<Entry, Refused> {
     if !name_is_valid(name) {
         return Err(Refused::BadName);
     }
-    Ok(Entry { name: String::from(name), program: String::from(program) })
+    let mut entry = Entry::new(name, program);
+    entry.icon = icon.map(String::from);
+    entry.category = category.map_or(Category::Other, Category::read);
+    entry.terminal = terminal == Some("yes");
+    Ok(entry)
 }
 
 /// The menu as built: its entries, and a line for the log for each
@@ -211,9 +445,22 @@ impl Menu {
         self.entries.len()
     }
 
+    /// Whether entry `n` begins a group (ui-polish-1): the first after
+    /// the system's own, or the first of another category after them -
+    /// a line drawn above it.
+    pub fn starts_group(&self, n: usize) -> bool {
+        starts_group(&self.entries, n)
+    }
+
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
     }
+}
+
+/// Whether `entries[n]` begins a group (`Menu::starts_group`).
+pub fn starts_group(entries: &[Entry], n: usize) -> bool {
+    let (Some(before), Some(entry)) = (n.checked_sub(1).and_then(|b| entries.get(b)), entries.get(n)) else { return false };
+    before.system != entry.system || (!entry.system && before.category != entry.category)
 }
 
 /// The menu: `builtin`'s entries (each `(file, text)`), in their order,
@@ -224,6 +471,15 @@ impl Menu {
 /// in the menu, is skipped with a line saying why; so is every one past
 /// ENTRIES_MAX.
 pub fn menu(builtin: &[(&str, &str)], packaged: &[(&str, &[u8])]) -> Menu {
+    menu_with(builtin, packaged, &[], |_| false)
+}
+
+/// `menu`, with the optional entries (each `(file, text)`) whose
+/// program `present` says /system/bin lists (ui-polish-1): among the
+/// packages' by group and name; one whose program a package's entry
+/// starts already is left out without a line (the package's is the one
+/// kept), as is one whose program is not there.
+pub fn menu_with(builtin: &[(&str, &str)], packaged: &[(&str, &[u8])], optional: &[(&str, &str)], present: impl Fn(&str) -> bool) -> Menu {
     let mut built = Menu::default();
     let add = |built: &mut Menu, place: String, entry: Entry| {
         let clash = built.entries.iter().find(|e| e.program == entry.program || e.name.eq_ignore_ascii_case(&entry.name));
@@ -237,23 +493,38 @@ pub fn menu(builtin: &[(&str, &str)], packaged: &[(&str, &[u8])]) -> Menu {
     };
     for &(file, text) in builtin {
         match parse(text.as_bytes()) {
-            Ok(entry) => add(&mut built, format!("the system's {file}"), entry),
+            Ok(mut entry) => {
+                entry.system = true;
+                add(&mut built, format!("the system's {file}"), entry)
+            }
             Err(why) => built.skipped.push(format!("the system's {file}: {why}")),
         }
     }
-    let mut read: Vec<(&str, Entry)> = Vec::new();
+    let mut read: Vec<(String, Entry)> = Vec::new();
     for &(file, text) in packaged {
         match parse(text) {
-            Ok(entry) => read.push((file, entry)),
+            Ok(entry) => read.push((format!("/system/{DIRECTORY}/{file}"), entry)),
             Err(why) => built.skipped.push(format!("/system/{DIRECTORY}/{file}: {why}")),
+        }
+    }
+    for &(file, text) in optional {
+        match parse(text.as_bytes()) {
+            Ok(mut entry) => {
+                entry.optional = true;
+                let started = built.entries.iter().chain(read.iter().map(|(_, e)| e)).any(|e| e.program == entry.program);
+                if present(&entry.program) && !started {
+                    read.push((format!("the system's optional {file}"), entry));
+                }
+            }
+            Err(why) => built.skipped.push(format!("the system's optional {file}: {why}")),
         }
     }
     read.sort_by(|(a_file, a), (b_file, b)| {
         let lower = |s: &str| s.to_ascii_lowercase();
-        lower(&a.name).cmp(&lower(&b.name)).then_with(|| a.name.cmp(&b.name)).then_with(|| a_file.cmp(b_file))
+        a.category.cmp(&b.category).then_with(|| lower(&a.name).cmp(&lower(&b.name))).then_with(|| a.name.cmp(&b.name)).then_with(|| a_file.cmp(b_file))
     });
-    for (file, entry) in read {
-        add(&mut built, format!("/system/{DIRECTORY}/{file}"), entry);
+    for (place, entry) in read {
+        add(&mut built, place, entry);
     }
     built
 }
@@ -269,7 +540,7 @@ mod tests {
     use super::*;
 
     fn entry(name: &str, program: &str) -> Entry {
-        Entry { name: String::from(name), program: String::from(program) }
+        Entry::new(name, program)
     }
 
     fn names(menu: &Menu) -> Vec<&str> {
@@ -285,7 +556,38 @@ mod tests {
         // No name: the program's.
         assert_eq!(parse(b"program greet"), Ok(entry("greet", "greet")));
         // A key for a later display is passed over.
-        assert_eq!(parse(b"program greet\nicon greet.png\ncategory Accessories\n"), Ok(entry("greet", "greet")));
+        assert_eq!(parse(b"program greet\nshortcut Ctrl+G\n"), Ok(entry("greet", "greet")));
+        // An icon and a group (ui-polish-1).
+        let read = parse(b"program greet\nicon notes\ncategory office\n").unwrap();
+        assert_eq!((read.icon.as_deref(), read.category), (Some("notes"), Category::Office));
+        // A group this display does not know: "other", not refused; an
+        // icon it does not know: kept, for the display to pass over.
+        let read = parse(b"program greet\nicon hologram\ncategory Accessories\n").unwrap();
+        assert_eq!((read.icon.as_deref(), read.category), (Some("hologram"), Category::Other));
+        // An icon that is not a name: passed over, the entry kept.
+        for bad in ["greet.png", "/icons/a", "Notes", &"a".repeat(ICON_NAME_MAX + 1)] {
+            let read = parse(format!("program greet\nicon {bad}\n").as_bytes()).unwrap();
+            assert_eq!(read.icon, None, "{bad}");
+        }
+        // A console program (ui-polish-1): `terminal yes`, nothing else.
+        assert!(parse(b"program sc\nterminal yes\n").unwrap().terminal);
+        assert!(!parse(b"program sc\nterminal no\n").unwrap().terminal);
+        assert!(!parse(b"program sc\n").unwrap().terminal);
+        assert_eq!(parse(b"program sc\nterminal yes\nterminal yes\n"), Err(Refused::Twice("terminal")));
+        assert_eq!(parse(b"program greet\nicon a\nicon b\n"), Err(Refused::Twice("icon")));
+        assert_eq!(parse(b"program greet\ncategory a\ncategory b\n"), Err(Refused::Twice("category")));
+    }
+
+    #[test]
+    fn the_search_matches_the_name_or_the_program() {
+        assert_eq!(entry("Files", "fileman").as_ref(), "Files fileman");
+        assert_eq!(entry("Notes", "notes").as_ref(), "Notes");
+        assert_eq!(entry("Package counter", "pcounter").as_ref(), "Package counter pcounter");
+        let menu = builtin();
+        let found = crate::launcher::ranked(&menu.entries, b"fm");
+        assert_eq!(found.iter().map(|&n| menu.entries[n].program.as_str()).collect::<Vec<_>>(), ["fileman"]);
+        let found = crate::launcher::ranked(&menu.entries, b"calc");
+        assert_eq!(found.iter().map(|&n| menu.entries[n].program.as_str()).collect::<Vec<_>>(), ["calc"]);
     }
 
     #[test]
@@ -350,14 +652,70 @@ mod tests {
     fn the_system_s_entries_are_the_menu_it_always_had() {
         let menu = builtin();
         assert!(menu.skipped.is_empty(), "{:?}", menu.skipped);
-        assert_eq!(names(&menu), ["terminal", "counter", "calc", "fileman", "settings"]);
-        assert!(menu.entries.iter().all(|e| e.name == e.program));
+        // In the order it always had; named as people say them
+        // (ui-polish-1), each with an icon this display has.
+        assert_eq!(names(&menu), ["Terminal", "Counter", "Calculator", "Files", "Settings"]);
+        let programs: Vec<&str> = menu.entries.iter().map(|e| e.program.as_str()).collect();
+        assert_eq!(programs, ["terminal", "counter", "calc", "fileman", "settings"]);
+        assert!(menu.entries.iter().all(|e| e.system && e.icon.as_deref().and_then(crate::look::Icon::named).is_some()));
+        assert!((1..menu.len()).all(|n| !menu.starts_group(n)), "the system's entries are one group");
+    }
+
+    #[test]
+    fn the_optional_entries_show_when_their_program_is_there() {
+        let all = menu_with(BUILTIN, &[], OPTIONAL, |_| true);
+        assert!(all.skipped.is_empty(), "{:?}", all.skipped);
+        assert_eq!(all.len(), BUILTIN.len() + OPTIONAL.len());
+        // Every one an icon this display has and a group of its own.
+        for e in &all.entries[BUILTIN.len()..] {
+            assert!(!e.system && e.optional, "{}", e.program);
+            assert!(e.icon.as_deref().and_then(crate::look::Icon::named).is_some(), "{}", e.program);
+            assert_ne!(e.category, Category::Other, "{}", e.program);
+        }
+        // By group, then name: the groups in Category's order.
+        let groups: Vec<Category> = all.entries[BUILTIN.len()..].iter().map(|e| e.category).collect();
+        assert!(groups.windows(2).all(|w| w[0] <= w[1]), "{groups:?}");
+        assert!(all.starts_group(BUILTIN.len()));
+        assert!(!all.starts_group(0) && !all.starts_group(1));
+        // A package's entry in the system's category is still a group of
+        // its own after the system's entries.
+        let package: &[(&str, &[u8])] = &[("pk.entry", b"program pk\ncategory system\n")];
+        let mixed = menu_with(BUILTIN, package, &[], |_| false);
+        assert_eq!(mixed.entries[BUILTIN.len()].program, "pk");
+        assert!(mixed.starts_group(BUILTIN.len()), "after the system's own");
+        // Only those /system/bin lists.
+        let some = menu_with(BUILTIN, &[], OPTIONAL, |program| program == "edit" || program == "netsurf");
+        assert_eq!(names(&some)[BUILTIN.len()..], ["Editor", "Browser"]);
+        assert_eq!(names(&menu_with(BUILTIN, &[], OPTIONAL, |_| false)), names(&builtin()));
+        // A package's entry for the program wins, with no line said.
+        let packaged: [(&str, &[u8]); 1] = [("ed.entry", b"name My editor\nprogram edit\n")];
+        let with = menu_with(BUILTIN, &packaged, OPTIONAL, |program| program == "edit");
+        assert!(with.skipped.is_empty(), "{:?}", with.skipped);
+        assert_eq!(names(&with)[BUILTIN.len()..], ["My editor"]);
+        assert!(!with.entries[BUILTIN.len()].optional);
+        // An optional entry with a system's program: never a second.
+        let clash = menu_with(BUILTIN, &[], &[("t.entry", "name Shell\nprogram terminal\n")], |_| true);
+        assert_eq!(names(&clash), names(&builtin()));
+    }
+
+    #[test]
+    fn the_optional_list_is_the_directory() {
+        let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/apps/optional");
+        let mut on_disk: Vec<String> = std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+        on_disk.sort();
+        let mut listed: Vec<String> = OPTIONAL.iter().map(|(file, _)| String::from(*file)).collect();
+        listed.sort();
+        assert_eq!(on_disk, listed, "gui/apps/optional/ and OPTIONAL differ");
+        for (file, text) in OPTIONAL {
+            assert_eq!(std::fs::read_to_string(format!("{dir}/{file}")).unwrap(), *text);
+            assert_eq!(parse(text.as_bytes()).map(|e| format!("{}.entry", e.program)).as_deref(), Ok(*file));
+        }
     }
 
     #[test]
     fn the_builtin_list_is_the_directory() {
         let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/apps");
-        let mut on_disk: Vec<String> = std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+        let mut on_disk: Vec<String> = std::fs::read_dir(dir).unwrap().map(|e| e.unwrap()).filter(|e| e.file_type().unwrap().is_file()).map(|e| e.file_name().into_string().unwrap()).collect();
         on_disk.sort();
         let mut listed: Vec<String> = BUILTIN.iter().map(|(file, _)| String::from(*file)).collect();
         listed.sort();
@@ -378,7 +736,7 @@ mod tests {
         ];
         let menu = menu(BUILTIN, &packaged);
         assert!(menu.skipped.is_empty(), "{:?}", menu.skipped);
-        assert_eq!(names(&menu), ["terminal", "counter", "calc", "fileman", "settings", "Browse", "clock", "paint", "zed"]);
+        assert_eq!(names(&menu), ["Terminal", "Counter", "Calculator", "Files", "Settings", "Browse", "clock", "paint", "zed"]);
         // However the directory listed them.
         let mut reversed = packaged;
         reversed.reverse();
@@ -391,12 +749,12 @@ mod tests {
             // The system's terminal, by program: a package cannot take it.
             ("myterm.entry", b"name My terminal\nprogram terminal\n"),
             // The system's name, case ignored, another program.
-            ("calc2.entry", b"name Calc\nprogram evilcalc\n"),
+            ("calc2.entry", b"name CALCULATOR\nprogram evilcalc\n"),
             ("greet.entry", b"program greet\n"),
             ("greet2.entry", b"name Greeter\nprogram greet\n"),
         ];
         let menu = menu(BUILTIN, &packaged);
-        assert_eq!(names(&menu), ["terminal", "counter", "calc", "fileman", "settings", "greet"]);
+        assert_eq!(names(&menu), ["Terminal", "Counter", "Calculator", "Files", "Settings", "greet"]);
         assert_eq!(menu.skipped.len(), 3, "{:?}", menu.skipped);
         assert!(menu.skipped.iter().any(|s| s.starts_with("/system/apps/myterm.entry: ") && s.contains("listed already")));
         assert!(menu.skipped.iter().any(|s| s.starts_with("/system/apps/calc2.entry: ")));
@@ -443,5 +801,51 @@ mod tests {
         let found = search.results(&menu.entries);
         assert_eq!(found.iter().map(|&n| menu.entries[n].program.as_str()).collect::<Vec<_>>(), ["greet"]);
         assert_eq!(search.program(&menu.entries, 0), Some(5));
+    }
+
+    #[test]
+    fn installed_changes_rebuild_the_menu_at_most_once_a_gap_the_last_applied() {
+        let mut r = Rebuilds::new(300);
+        assert_eq!(r.due(), None);
+        assert!(r.changed(1000), "the first change: at once");
+        assert_eq!(r.due(), None);
+        // A storm: none at once, one held back.
+        for now in [1001, 1050, 1200, 1299] {
+            assert!(!r.changed(now), "at {now}: inside the gap");
+        }
+        assert_eq!(r.due(), Some(1300));
+        assert!(!r.tick(1299), "not before the gap ends");
+        assert!(r.tick(1300), "the held one at the gap's end");
+        assert!(!r.tick(1301), "once");
+        assert_eq!(r.due(), None);
+        // The held rebuild started a new gap.
+        assert!(!r.changed(1500));
+        assert_eq!(r.due(), Some(1600));
+        assert!(r.tick(5000));
+        // Quiet for a gap: at once again.
+        assert!(r.changed(5300));
+        assert!(!r.tick(9999), "nothing held");
+    }
+
+    #[test]
+    fn the_installed_setting_names_optional_programs_only() {
+        let programs = optional_programs();
+        assert!(["edit", "netsurf", "wordgrinder", "docread", "sc", "glspin"].iter().all(|p| programs.iter().any(|q| q == p)), "{programs:?}");
+        // Untrusted text: only OPTIONAL's programs, each once.
+        assert_eq!(read_installed("netsurf, wordgrinder,ls,netsurf,,rm -rf /"), ["netsurf", "wordgrinder"]);
+        assert_eq!(read_installed(""), Vec::<String>::new());
+        assert_eq!(installed_changed("desktop.installed=sc"), Some(alloc::vec![String::from("sc")]));
+        assert_eq!(installed_changed("desktop.chrome-font=sc"), None, "another setting");
+        assert_eq!(installed_changed("desktop.installed"), None, "no value");
+        let text = installed_setting(&[String::from("edit"), String::from("sc")]);
+        assert_eq!(text, "desktop.installed=edit,sc");
+        assert_eq!(installed_changed(&text).unwrap(), ["edit", "sc"]);
+        // Every program's name fits the setting's value at once.
+        assert!(installed_setting(&programs).len() <= 64 + 1 + 256);
+        // The console ones say so; the window ones do not.
+        let all = menu_with(BUILTIN, &[], OPTIONAL, |_| true);
+        let terminal: Vec<&str> = all.entries.iter().filter(|e| e.terminal).map(|e| e.program.as_str()).collect();
+        assert!(["wordgrinder", "docread", "sc", "mail"].iter().all(|p| terminal.contains(p)), "{terminal:?}");
+        assert!(!terminal.contains(&"netsurf") && !terminal.contains(&"edit"));
     }
 }

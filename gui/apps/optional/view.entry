@@ -1,0 +1,6 @@
+# view: pictures, opened from the file chooser - one of the system's optional menu entries (ui-polish-1):
+# shown when view is installed (gui::apps, OPTIONAL).
+name Pictures
+program view
+icon pictures
+category graphics

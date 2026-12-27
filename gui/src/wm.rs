@@ -996,7 +996,7 @@ mod tests {
         assert_eq!(decisions, vec![Decision::Minimise { id: 2 }, Decision::Focus { id: 1 }]);
         manager.report(Report::Pointer { x: 394, y: 162, buttons: 0 });
         // Its task bar button.
-        let decisions = manager.report(Report::Pointer { x: 585, y: 32, buttons: 1 });
+        let decisions = manager.report(Report::Pointer { x: 414, y: 20, buttons: 1 });
         assert_eq!(decisions, vec![Decision::Restore { id: 2 }, Decision::Focus { id: 2 }]);
     }
 
@@ -1080,10 +1080,10 @@ mod tests {
         let mut manager = terminal_and_counter();
         // counter's maximise box at (405, 155).
         let decisions = manager.report(Report::Pointer { x: 412, y: 162, buttons: 1 });
-        // Below the panel (48 rows), the whole width: 1022 x 696.
-        assert_eq!(decisions, vec![Decision::Place { id: 2, x: 0, y: 48 }, Decision::Resize { id: 2, width: 1022, height: 696 }]);
+        // Below the panel (40 rows), the whole width: 1022 x 704.
+        assert_eq!(decisions, vec![Decision::Place { id: 2, x: 0, y: 40 }, Decision::Resize { id: 2, width: 1022, height: 704 }]);
         manager.report(Report::Pointer { x: 412, y: 162, buttons: 0 });
-        manager.report(Report::Sized { id: 2, width: 1022, height: 696 });
+        manager.report(Report::Sized { id: 2, width: 1022, height: 704 });
         // Its box is now at the right end of the screen's width.
         let box_now = manager.desktop().window(2).unwrap().maximise_box().unwrap();
         let decisions = manager.report(Report::Pointer { x: box_now.x + 3, y: box_now.y + 3, buttons: 1 });
@@ -1091,18 +1091,23 @@ mod tests {
         // By key, the window with the focus.
         manager.report(Report::Pointer { x: 0, y: 0, buttons: 0 });
         let decisions = manager.report(Report::Shortcut(Shortcut::Maximise));
-        assert_eq!(decisions[0], Decision::Place { id: 2, x: 0, y: 48 });
+        assert_eq!(decisions[0], Decision::Place { id: 2, x: 0, y: 40 });
     }
 
     #[test]
     fn the_menu_opens_under_the_name_and_an_entry_is_launched() {
         let mut manager = terminal_and_counter();
-        // The system's name, at the band's left end.
+        // The start button, at the panel's left end.
         assert_eq!(manager.report(Report::Pointer { x: 40, y: 30, buttons: 1 }), vec![Decision::Menu { open: true }]);
         manager.report(Report::Pointer { x: 40, y: 30, buttons: 0 });
-        // Its second entry: 28 high each, from the panel's foot.
-        assert_eq!(manager.report(Report::Pointer { x: 40, y: 48 + 28 + 10, buttons: 1 }), vec![Decision::Menu { open: false }, Decision::Launch { entry: 1 }]);
-        manager.report(Report::Pointer { x: 40, y: 86, buttons: 0 });
+        // A press on its search line: nothing (the server's).
+        assert!(manager.report(Report::Pointer { x: 40, y: 40 + 20, buttons: 1 }).is_empty());
+        manager.report(Report::Pointer { x: 40, y: 60, buttons: 0 });
+        // Its second entry: MENU_ENTRY_HEIGHT each, under the search
+        // line (44) under the panel's foot (40).
+        let row = crate::desktop::MENU_ENTRY_HEIGHT as i32;
+        assert_eq!(manager.report(Report::Pointer { x: 40, y: 84 + row + 10, buttons: 1 }), vec![Decision::Menu { open: false }, Decision::Launch { entry: 1 }]);
+        manager.report(Report::Pointer { x: 40, y: 84 + row + 10, buttons: 0 });
         // Open again, a press elsewhere only closes it - nothing raised.
         manager.report(Report::Pointer { x: 40, y: 30, buttons: 1 });
         manager.report(Report::Pointer { x: 40, y: 30, buttons: 0 });
@@ -1135,11 +1140,13 @@ mod tests {
         assert!(manager.report(Report::MenuEntries { count: 3 }).is_empty());
         assert_eq!(manager.desktop().stack().count(), windows);
         assert_eq!(manager.report(Report::Shortcut(Shortcut::Choose(2))), vec![Decision::Menu { open: false }, Decision::Launch { entry: 2 }]);
-        // Its third row by the pointer too: 28 high each, from 48.
+        // Its third row by the pointer too: MENU_ENTRY_HEIGHT each, from
+        // 84 - a pointer near a row's far edge, so a wrong height misses.
+        let row = crate::desktop::MENU_ENTRY_HEIGHT as i32;
         manager.report(Report::Pointer { x: 40, y: 30, buttons: 1 });
         manager.report(Report::Pointer { x: 40, y: 30, buttons: 0 });
-        assert_eq!(manager.report(Report::Pointer { x: 40, y: 48 + 2 * 28 + 10, buttons: 1 }), vec![Decision::Menu { open: false }, Decision::Launch { entry: 2 }]);
-        manager.report(Report::Pointer { x: 40, y: 48 + 2 * 28 + 10, buttons: 0 });
+        assert_eq!(manager.report(Report::Pointer { x: 40, y: 84 + 3 * row - 2, buttons: 1 }), vec![Decision::Menu { open: false }, Decision::Launch { entry: 2 }]);
+        manager.report(Report::Pointer { x: 40, y: 84 + 3 * row - 2, buttons: 0 });
         // More than the menu shows: MENU_MAX rows.
         manager.report(Report::MenuEntries { count: 200 });
         manager.report(Report::Shortcut(Shortcut::Menu));
@@ -1183,7 +1190,7 @@ mod tests {
         manager.report(Report::Sized { id: 2, width, height });
         // Super+Up: all the room below the panel, the screen's width.
         let (x, y, width, height) = manager.desktop().snap_place(Snap::Full);
-        assert_eq!((x, y, width, height), (0, 48, 1022, 696));
+        assert_eq!((x, y, width, height), (0, 40, 1022, 704));
         assert_eq!(manager.report(Report::Shortcut(Shortcut::Snap(Snap::Full))), vec![Decision::Place { id: 2, x, y }, Decision::Resize { id: 2, width, height }]);
         manager.report(Report::Sized { id: 2, width, height });
         // Super+Down: back where it was before the first snap, its size.

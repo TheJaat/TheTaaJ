@@ -97,18 +97,24 @@ The panel's menu (top left, Super or Ctrl+Escape) is read from files (K275, `k27
 # greet: the app guide's example
 name Greeter
 program greet
+icon app
+category accessories
 ```
 
 - `program` (needed): the program started - letters, digits and `-`, at most 32. It is all the menu sends: the terminal's shell starts it as it starts a typed name, with its manifest's grants and its signature checked as for any program. There are no arguments, no paths and no command line in an entry.
 - `name`: what the menu shows and its search matches - printable ASCII, at most 32 characters (a row shows what fits). The program's name if left out.
-- Any other key is passed over, so an entry written for a later display (an `icon`, a `category`) still shows in this one.
+- `icon` (ui-polish-1): one of the desktop's own icons, drawn by the display - `terminal`, `files`, `editor`, `calculator`, `settings`, `browser`, `document`, `pictures`, `spreadsheet`, `video`, `music`, `cube`, `clock`, `calendar`, `counter`, `notes`, `paint`, `search`, `mail`, `app`. Lowercase letters, digits and `-`, at most 24 (anything else, a path or a picture's name, is passed over and the entry kept); a name this display does not know is taken as left out, so an entry may name an icon a later display adds. Left out: the system's programs have theirs, any other `app`. A package cannot carry a picture of its own as its icon yet.
+- `category`: the menu's group - `system`, `accessories`, `office`, `graphics`, `media`, `internet`, `games`, `development`; any other word, or none, is `other`. The menu shows the system's own entries first, then each group in that order, a line between groups (the screen reader says each group's name).
+- `terminal yes`: a console program (one that draws in a terminal, as WordGrinder does). The menu asks the shell to start it in a new terminal of its own, as `terminal --run NAME` typed would; that terminal's shell stays when the program ends. Any other value, or none, is a program that opens its own window.
+- Any other key is passed over, so an entry written for a later display still shows in this one. A key given twice is refused.
 
 Where entries come from:
 
 - **A package**: the file `apps/NAME.entry` in it, which the packages service shows as `/system/apps/NAME.entry`. With `pkgtool`: `--dir apps --file apps/greet.entry=greet.entry`. A path has one owner among the packages in use, so name it after your program. The menu reads `/system/apps` each time it opens: `pkg add` and the next opening shows it, `pkg remove` and it is gone.
-- **The system's own** (terminal, counter, calc, fileman, settings): `gui/apps/*.entry`, built into the display and listed in `gui::apps::BUILTIN` - a CD boot has no /system, and its menu must still start a terminal. A host test fails on a file there that the list does not name.
+- **The system's own** (Terminal, Counter, Calculator, Files, Settings): `gui/apps/*.entry`, built into the display and listed in `gui::apps::BUILTIN` - a CD boot has no /system, and its menu must still start a terminal. A host test fails on a file there that the list does not name.
+- **The system's optional ones** (Editor, Pictures, Paint, Clock, Calendar, Search, the music and video players, the web browser, the 3D demo, and in a terminal the word processor, Documents, the spreadsheet and Mail): `gui/apps/optional/*.entry`, listed in `gui::apps::OPTIONAL`, each shown only when its program is installed. The display has no file service: it sees `/system/bin` through the packages service, and for `/bin` the first shell, as it starts, writes the setting `desktop.installed` - the optional programs it would find when typed. The setting only makes entries show; starting one is still the shell's own lookup and signature check, so a forged setting gives nothing but an entry that does not start. `vplay` has no entry: it needs a file, and the video player (`video`) opens the file chooser itself.
 
-The menu lists the system's entries first, in their order, then the packages', sorted by name. An entry whose name (case ignored) or program is already listed is left out - a package cannot add a second `terminal` or take the system's place - and so is one that does not parse. Each is said once in the log: `[display] menu: an entry left out - /system/apps/NAME.entry: WHY`. The menu shows nine rows, chosen by digit, and its search reaches the rest (64 entries at most).
+The menu lists the system's entries first, in their order, then the rest by group and, in a group, by name. An entry whose name (case ignored) or program is already listed is left out - a package cannot add a second `terminal` or take the system's place - and so is one that does not parse. Each is said once in the log: `[display] menu: an entry left out - /system/apps/NAME.entry: WHY`. The menu shows up to 24 rows (as many as the screen holds: 21 at 1024x768), the first nine chosen by digit, and its search reaches the rest (64 entries at most).
 
 An entry's program may be one its own package carries in `bin/`: the shell finds it in `/system/bin` (above), after `/` and `/bin`. `gui64-test` starts one so: the package `pcounter`, with `bin/pcounter` and `apps/pcounter.entry`, from its row in the menu.
 
@@ -206,7 +212,7 @@ taaj_ui_signal_connect(window, TAAJ_UI_SIGNAL_THEME, theme_changed, NULL);
 - `gui::text::Key`;
 - `taaj::app`: `App`, its public fields and methods, `AppEvent`, `draw_picture`, `icon`.
 
-**Not stable**: `Theme`'s fields and its constructors but `of` (`new`, `light`, `high_contrast`, `chosen`) - ask a `Role` instead (3.1); the window server's own drawing in `gui::toolkit` (`draw_frame`, `draw_grip`, `draw_task`, `draw_menu_entry`, `draw_notice_box`); everything else in `gui` (the window server's bookkeeping). The window protocol itself is versioned as every protocol is (`idl/window.idl`, `idl/abi.lock`).
+**Not stable**: `Theme`'s fields and its constructors but `of` (`new`, `light`, `high_contrast`, `chosen`) - ask a `Role` instead (3.1); the window server's own drawing in `gui::toolkit` (`draw_grip`, `draw_notice_box`) and `gui::look` (the frames, the panel, the menu, the desktop's icons and wallpaper); everything else in `gui` (the window server's bookkeeping). The window protocol itself is versioned as every protocol is (`idl/window.idl`, `idl/abi.lock`).
 
 **How it is kept.** `gui/toolkit.lock` lists every stable item's signature under the version. `gui/tests/toolkit_api.rs` reads the sources and fails when they differ from the lock:
 
