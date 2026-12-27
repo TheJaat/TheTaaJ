@@ -65,3 +65,26 @@ fn the_bare_lock_says_whether_it_took_it() {
     assert!(lock.try_lock());
     lock.unlock();
 }
+
+/// A client's kept answers (j115-rest-1, `fileserver::changes::Answers`)
+/// sit behind this lock, and are only tried: a STAT from a signal
+/// handler that came while its own thread held the lock asks fs instead
+/// of spinning on a lock nobody will give back. Here: the lock held, the
+/// try refused at once, the answers untouched; free again, answered.
+#[test]
+fn kept_answers_held_are_asked_for_not_waited_for() {
+    use fileserver::changes::{Answers, Table, BYTES};
+    use fileserver::protocol::{Kind, Status};
+    let mut words = vec![0u64; BYTES / 8];
+    // SAFETY: BYTES of aligned words, kept beside the table.
+    let table = unsafe { Table::fresh(words.as_mut_ptr(), false) }.expect("not null");
+    let mut payload = vec![0u8; fileserver::protocol::STAT_SIZE];
+    payload[8] = Kind::Directory as u8;
+    let kept = Mutex::new(Answers::new());
+    kept.try_lock().expect("free").keep("d", 0, table.seq(), Status::Ok, &payload);
+    let held = kept.try_lock().expect("its own thread, between two STATs");
+    assert!(kept.try_lock().is_none(), "the handler's STAT: refused at once, so it asks");
+    drop(held);
+    let answers = kept.try_lock().expect("free again");
+    assert_eq!(answers.answer(table, "d", 0).map(|(status, _)| status), Some(Status::Ok), "untouched by the refused try");
+}

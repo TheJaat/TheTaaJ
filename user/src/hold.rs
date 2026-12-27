@@ -14,7 +14,7 @@
 //! Its protocol is keeper's (abi::keeper), answered by init.
 
 use crate::{Error, Handle};
-use abi::keeper::{FORGET, KEEP, LIST, OK, TAKE};
+use abi::keeper::{FORGET, KEEP, LIST, NONE, OK, TAKE};
 use alloc::string::String;
 use alloc::vec::Vec;
 
@@ -87,27 +87,58 @@ impl Hold {
     }
 
     /// What is kept under `name`: its bytes and copies of its handles.
+    /// None both when nothing is and when init did not answer: for
+    /// callers to whom the two are the same (`take_answered` tells them
+    /// apart).
     pub fn take(&self, name: &str) -> Option<(Vec<u8>, Vec<Handle>)> {
-        self.drain();
-        self.request(TAKE, name, &[], &[]).ok()?;
-        let mut reply = [0u8; 1 + abi::keeper::DATA_MAX];
-        let mut handles = [0u64; abi::MESSAGE_HANDLES_MAX as usize];
-        let (n, count) = crate::receive_until(self.channel, &mut reply, &mut handles, crate::ticks() + crate::ANSWER_WAIT).ok()?;
-        (n >= 1 && reply[0] == OK).then(|| (reply[1..n].to_vec(), handles[..count].to_vec()))
+        self.take_answered(name).ok().flatten()
     }
 
-    /// The names kept that begin with `prefix`.
-    pub fn list(&self, prefix: &str) -> Vec<String> {
+    /// `take`, with init's "nothing is kept under it" (Ok(None)) told
+    /// apart from no answer: the request not sent (init's queue full), no
+    /// answer within ANSWER_WAIT, or one that is neither (Err) - for a
+    /// caller that must not take "not asked" for "not there" (fs's table
+    /// of changes, j115-rest-1).
+    pub fn take_answered(&self, name: &str) -> Result<Option<(Vec<u8>, Vec<Handle>)>, Error> {
         self.drain();
-        if self.request(LIST, prefix, &[], &[]).is_err() {
-            return Vec::new();
-        }
-        let mut reply = alloc::vec![0u8; abi::MESSAGE_MAX as usize];
-        match crate::receive_until(self.channel, &mut reply, &mut [], crate::ticks() + crate::ANSWER_WAIT) {
-            Ok((n, _)) if n >= 1 && reply[0] == OK => {
-                core::str::from_utf8(&reply[1..n]).unwrap_or("").lines().map(String::from).collect()
+        self.request(TAKE, name, &[], &[])?;
+        let mut reply = [0u8; 1 + abi::keeper::DATA_MAX];
+        let mut handles = [0u64; abi::MESSAGE_HANDLES_MAX as usize];
+        let (n, count) = crate::receive_until(self.channel, &mut reply, &mut handles, crate::ticks() + crate::ANSWER_WAIT)?;
+        match reply.get(..n).and_then(|reply| reply.first()) {
+            Some(&OK) => Ok(Some((reply[1..n].to_vec(), handles[..count].to_vec()))),
+            Some(&NONE) => {
+                for &handle in &handles[..count] {
+                    let _ = crate::close(handle);
+                }
+                Ok(None)
             }
-            _ => Vec::new(),
+            _ => {
+                for &handle in &handles[..count] {
+                    let _ = crate::close(handle);
+                }
+                Err(Error::InvalidArgument)
+            }
+        }
+    }
+
+    /// The names kept that begin with `prefix`. Empty both when there
+    /// are none and when init did not answer (`list_answered` tells them
+    /// apart).
+    pub fn list(&self, prefix: &str) -> Vec<String> {
+        self.list_answered(prefix).unwrap_or_default()
+    }
+
+    /// `list`, with no answer (as `take_answered` says it) an Err.
+    pub fn list_answered(&self, prefix: &str) -> Result<Vec<String>, Error> {
+        self.drain();
+        self.request(LIST, prefix, &[], &[])?;
+        let mut reply = alloc::vec![0u8; abi::MESSAGE_MAX as usize];
+        match crate::receive_until(self.channel, &mut reply, &mut [], crate::ticks() + crate::ANSWER_WAIT)? {
+            (n, _) if n >= 1 && reply[0] == OK => {
+                Ok(core::str::from_utf8(&reply[1..n]).unwrap_or("").lines().map(String::from).collect())
+            }
+            _ => Err(Error::InvalidArgument),
         }
     }
 }

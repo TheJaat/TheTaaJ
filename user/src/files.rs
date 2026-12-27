@@ -358,9 +358,10 @@ impl PrivateRoot {
 /// NotFound - each tagged with the table's count read before it was
 /// asked (`Table::seq`), and from an OPEN's answer, which is the file's
 /// STAT, as `fileserver::changes` says. Never kept: any other answer
-/// (Link among them - its payload's length is the reader's to work out),
-/// anything asked on another channel. KEPT_SLOTS answers at most, one a
-/// slot by the path's hash; a new one takes its slot's place.
+/// (Link among them), anything asked on another channel. At most
+/// `fileserver::changes::ANSWERS`, one a slot by the path's hash; a new
+/// one takes its slot's place (`fileserver::changes::Answers`, tested
+/// there with the OPEN's tag, `open_tag`).
 ///
 /// The table is mapped once, read-only (the service's 512 KiB), and
 /// unmapped with the private root (the last clone of the `Files`).
@@ -379,20 +380,9 @@ struct Kept {
     table: UnsafeCell<Option<fileserver::changes::Table>>,
     /// Where the table is mapped, written with it: unmapped on drop.
     mapped: UnsafeCell<Option<*mut u8>>,
-    answers: Mutex<Vec<Option<KeptAnswer>>>,
+    answers: Mutex<fileserver::changes::Answers>,
 }
 
-/// One kept answer: the path and STAT's number (follow or not) it
-/// answers, its tag, its status byte and payload.
-struct KeptAnswer {
-    path: String,
-    number: u64,
-    tag: u64,
-    status: u8,
-    payload: Vec<u8>,
-}
-
-const KEPT_SLOTS: usize = 256;
 const KEPT_NOT_YET: u8 = 0;
 const KEPT_ASKING: u8 = 1;
 const KEPT_OPEN: u8 = 2;
@@ -408,7 +398,7 @@ unsafe impl Send for Kept {}
 
 impl Kept {
     fn new() -> Kept {
-        Kept { state: AtomicU8::new(KEPT_NOT_YET), table: UnsafeCell::new(None), mapped: UnsafeCell::new(None), answers: Mutex::new(Vec::new()) }
+        Kept { state: AtomicU8::new(KEPT_NOT_YET), table: UnsafeCell::new(None), mapped: UnsafeCell::new(None), answers: Mutex::new(fileserver::changes::Answers::new()) }
     }
 
     /// The service's table, asked for on the private root `root` the
@@ -464,50 +454,32 @@ impl Kept {
         }
     }
 
-    fn slot(path: &str, number: u64) -> usize {
-        let mut hash = 0xcbf2_9ce4_8422_2325u64 ^ number;
-        for &byte in path.as_bytes() {
-            hash = (hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3);
-        }
-        (hash % KEPT_SLOTS as u64) as usize
-    }
-
     /// The answer kept for STAT of `path` with `number`, if it is still
     /// the answer: put in `reply` as the service would, and returned as
     /// `exchange` returns it.
     fn answer(&self, table: fileserver::changes::Table, path: &str, number: u64, reply: &mut [u8; MESSAGE_MAX]) -> Option<Result<usize, FileError>> {
         let answers = self.answers.try_lock()?;
-        let kept = answers.get(Self::slot(path, number))?.as_ref()?;
-        if kept.number != number || kept.path != path || !table.valid(path, kept.tag) {
-            return None;
-        }
-        reply[0] = kept.status;
-        reply[1..=kept.payload.len()].copy_from_slice(&kept.payload);
-        Some(match Status::from_u8(kept.status) {
-            Status::Ok => Ok(kept.payload.len()),
+        let (status, payload) = answers.answer(table, path, number)?;
+        reply[0] = status as u8;
+        reply[1..=payload.len()].copy_from_slice(payload);
+        Some(match status {
+            Status::Ok => Ok(payload.len()),
             status => Err(FileError::Refused(status)),
         })
     }
 
     /// `answered` (as `exchange` returned it, with `reply`) kept for STAT
-    /// of `path` with `number`, tagged `tag` - if it is one to keep.
+    /// of `path` with `number`, tagged `tag` - if it is one to keep
+    /// (`Answers::keep`).
     fn keep(&self, path: &str, number: u64, tag: u64, answered: &Result<usize, FileError>, reply: &[u8; MESSAGE_MAX]) {
         let (status, payload) = match answered {
-            Ok(n) => {
-                let payload = &reply[1..=*n];
-                match Metadata::of(payload) {
-                    Ok(found) if found.kind == Kind::Directory || found.meta.links <= 1 => (Status::Ok, payload),
-                    _ => return,
-                }
-            }
-            Err(FileError::Refused(Status::NotFound)) => (Status::NotFound, &reply[1..1]),
-            _ => return,
+            Ok(n) => (Status::Ok, &reply[1..=*n]),
+            Err(FileError::Refused(status)) => (*status, &reply[1..1]),
+            Err(_) => return,
         };
-        let Some(mut answers) = self.answers.try_lock() else { return };
-        if answers.is_empty() {
-            answers.resize_with(KEPT_SLOTS, || None);
+        if let Some(mut answers) = self.answers.try_lock() {
+            answers.keep(path, number, tag, status, payload);
         }
-        answers[Self::slot(path, number)] = Some(KeptAnswer { path: String::from(path), number, tag, status: status as u8, payload: payload.to_vec() });
     }
 }
 
@@ -1129,10 +1101,8 @@ impl Files {
                 let before = kept.map(|table| table.seq());
                 let done = exchange(channel, self.patience, request, &[theirs], &mut reply);
                 if let (Some(table), Some(before), Ok(_)) = (kept, before, &done) {
-                    let after = table.seq();
                     let changes = number & (open::CREATE | open::TRUNCATE) != 0;
-                    let tag = if !changes { Some(before) } else { (after == before.wrapping_add(1)).then_some(after) };
-                    if let Some(tag) = tag {
+                    if let Some(tag) = fileserver::changes::open_tag(before, table.seq(), changes) {
                         for stat in [0, protocol::STAT_FOLLOW] {
                             self.root.kept.keep(&sent, stat, tag, &done, &reply);
                         }

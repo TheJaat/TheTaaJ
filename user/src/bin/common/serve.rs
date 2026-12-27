@@ -3128,8 +3128,7 @@ fn serve_request<S: Store>(service: &mut Service<S>, channel: Handle, from: usiz
             return Served::Answer(answer(to, &[Status::BadRequest as u8]));
         }
         let node = service.opened[from - 2].1;
-        let plain_directory = nodes.get(node).is_some_and(|node| node.kind == protocol::Kind::Directory && node.path.is_empty()) && nodes.view(node).is_none();
-        let table = if plain_directory { store.changes() } else { None };
+        let table = if nodes.hands_changes(node) { store.changes() } else { None };
         return match table.and_then(|table| taaj::duplicate(table, taaj::rights::READ | taaj::rights::TRANSFER).ok()) {
             Some(memory) => Served::Answer(Answer { to, bytes: alloc::vec![Status::Ok as u8], handle: Some(memory), here }),
             None => Served::Answer(answer(to, &[Status::NotSupported as u8])),

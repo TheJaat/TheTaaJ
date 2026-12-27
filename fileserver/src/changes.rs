@@ -275,6 +275,95 @@ impl Table {
     }
 }
 
+/// How many answers a client keeps (`Answers`): one a slot, by hash.
+pub const ANSWERS: usize = 256;
+
+/// The answers a client keeps to its STATs (the client's side, above):
+/// at most `ANSWERS`, one a slot by the hash of the path and the STAT's
+/// number; a new one takes its slot's place. Kept: Ok for a directory or
+/// a file with one name, and NotFound. Never anything else.
+pub struct Answers {
+    slots: Vec<Option<Answer>>,
+}
+
+struct Answer {
+    path: String,
+    number: u64,
+    tag: u64,
+    status: Status,
+    payload: Vec<u8>,
+}
+
+impl Default for Answers {
+    fn default() -> Answers {
+        Answers::new()
+    }
+}
+
+impl Answers {
+    pub const fn new() -> Answers {
+        Answers { slots: Vec::new() }
+    }
+
+    fn slot(path: &str, number: u64) -> usize {
+        let mut hash = OFFSET ^ number;
+        for &byte in path.as_bytes() {
+            hash = step(hash, byte);
+        }
+        (hash % ANSWERS as u64) as usize
+    }
+
+    /// The answer kept to STAT `number` of `path` (its status and
+    /// payload), if `table` says it is still the answer.
+    pub fn answer(&self, table: Table, path: &str, number: u64) -> Option<(Status, &[u8])> {
+        let kept = self.slots.get(Answers::slot(path, number))?.as_ref()?;
+        (kept.number == number && kept.path == path && table.valid(path, kept.tag)).then_some((kept.status, kept.payload.as_slice()))
+    }
+
+    /// The answer `status` with `payload` to STAT `number` of `path`,
+    /// asked with `tag`: kept if it is one to keep; else whatever was kept
+    /// in its slot for that same path and number let go (it is older).
+    pub fn keep(&mut self, path: &str, number: u64, tag: u64, status: Status, payload: &[u8]) {
+        let keeps = match status {
+            Status::Ok if payload.len() < crate::protocol::STAT_SIZE_META => false,
+            Status::Ok => match crate::protocol::stat(payload) {
+                Some((Kind::Directory, _)) => true,
+                Some(_) => crate::protocol::meta(payload).links <= 1,
+                None => false,
+            },
+            Status::NotFound => true,
+            _ => false,
+        };
+        let slot = Answers::slot(path, number);
+        if !keeps {
+            if let Some(kept) = self.slots.get_mut(slot) {
+                if kept.as_ref().is_some_and(|kept| kept.number == number && kept.path == path) {
+                    *kept = None;
+                }
+            }
+            return;
+        }
+        if self.slots.is_empty() {
+            self.slots.resize_with(ANSWERS, || None);
+        }
+        let payload = if status == Status::Ok { payload.to_vec() } else { Vec::new() };
+        self.slots[slot] = Some(Answer { path: String::from(path), number, tag, status, payload });
+    }
+}
+
+/// The tag of an OPEN's answer, read `before` it was sent and `after` it
+/// came: `before` for one that changes nothing; for one that may make or
+/// empty its file (`changes`: CREATE or TRUNCATE), `after` - if it is
+/// exactly one more, the service's mark of that open alone
+/// (`Store::mark_ahead`) - and else none: another change came between.
+pub fn open_tag(before: u64, after: u64, changes: bool) -> Option<u64> {
+    if !changes {
+        Some(before)
+    } else {
+        (after == before.wrapping_add(1)).then_some(after)
+    }
+}
+
 /// A store whose changes are marked in a table before they are made (the
 /// service's side, above). Without a table it is the store as it is.
 pub struct Marked<S> {
@@ -340,9 +429,18 @@ impl<S: Store> Marked<S> {
     }
 
     /// `result`, with `all` marked if it failed: a commit that fails loses
-    /// what it held - changes already answered.
-    fn all_if_failed<T>(&mut self, result: Result<T, Status>) -> Result<T, Status> {
-        if result.is_err() {
+    /// what it held - changes already answered. Every changing method's
+    /// result goes through it, not only the commit's: TaajFS commits
+    /// what is held first inside many of them (`commit_held_first`: a
+    /// quota set, a trim or wipe started, the volume grown or shrunk, a
+    /// socket made, a wiped file removed, the superblock written), and a
+    /// failure there drops changes made to any path. Only with changes
+    /// held before it (`holds_changes`, asked before the call): without,
+    /// there is nothing a failure could drop but its own change, of the
+    /// path it marked. (So a failure for an ordinary reason - a name not
+    /// there - while changes are held marks all too: never wrong.)
+    fn all_if_failed<T>(&mut self, held: bool, result: Result<T, Status>) -> Result<T, Status> {
+        if held && result.is_err() {
             self.mark_all();
         }
         result
@@ -373,14 +471,18 @@ impl<S: Store> Store for Marked<S> {
     }
     fn touch(&mut self, name: &str) -> Result<(), Status> {
         self.mark(name);
-        self.inner.touch(name)
+        let held = self.inner.holds_changes();
+        let result = self.inner.touch(name);
+        self.all_if_failed(held, result)
     }
     fn size(&mut self, path: &str) -> Result<u64, Status> {
         self.inner.size(path)
     }
     fn make_directory(&mut self, path: &str) -> Result<(), Status> {
         self.mark(path);
-        self.inner.make_directory(path)
+        let held = self.inner.holds_changes();
+        let result = self.inner.make_directory(path);
+        self.all_if_failed(held, result)
     }
     fn identity(&mut self, path: &str) -> Option<u64> {
         self.inner.identity(path)
@@ -393,15 +495,21 @@ impl<S: Store> Store for Marked<S> {
     }
     fn set_mode(&mut self, path: &str, mode: u16) -> Result<(), Status> {
         self.mark(path);
-        self.inner.set_mode(path, mode)
+        let held = self.inner.holds_changes();
+        let result = self.inner.set_mode(path, mode);
+        self.all_if_failed(held, result)
     }
     fn set_owner(&mut self, path: &str, owner: u32, group: u32) -> Result<(), Status> {
         self.mark(path);
-        self.inner.set_owner(path, owner, group)
+        let held = self.inner.holds_changes();
+        let result = self.inner.set_owner(path, owner, group);
+        self.all_if_failed(held, result)
     }
     fn set_times(&mut self, path: &str, accessed: Option<u64>, modified: Option<u64>) -> Result<(), Status> {
         self.mark(path);
-        self.inner.set_times(path, accessed, modified)
+        let held = self.inner.holds_changes();
+        let result = self.inner.set_times(path, accessed, modified);
+        self.all_if_failed(held, result)
     }
     fn shares_maps(&self) -> bool {
         self.inner.shares_maps()
@@ -427,15 +535,21 @@ impl<S: Store> Store for Marked<S> {
     fn link(&mut self, from: &str, to: &str) -> Result<(), Status> {
         self.mark(from);
         self.mark(to);
-        self.inner.link(from, to)
+        let held = self.inner.holds_changes();
+        let result = self.inner.link(from, to);
+        self.all_if_failed(held, result)
     }
     fn symlink(&mut self, path: &str, target: &[u8]) -> Result<(), Status> {
         self.mark(path);
-        self.inner.symlink(path, target)
+        let held = self.inner.holds_changes();
+        let result = self.inner.symlink(path, target);
+        self.all_if_failed(held, result)
     }
     fn make_socket(&mut self, path: &str, mode: u16) -> Result<(), Status> {
         self.mark(path);
-        self.inner.make_socket(path, mode)
+        let held = self.inner.holds_changes();
+        let result = self.inner.make_socket(path, mode);
+        self.all_if_failed(held, result)
     }
     fn socket_identity(&mut self, path: &str) -> Result<u64, Status> {
         self.inner.socket_identity(path)
@@ -451,35 +565,45 @@ impl<S: Store> Store for Marked<S> {
     }
     fn write(&mut self, name: &str, offset: u64, data: &[u8]) -> Result<u64, Status> {
         self.mark(name);
-        self.inner.write(name, offset, data)
+        let held = self.inner.holds_changes();
+        let result = self.inner.write(name, offset, data);
+        self.all_if_failed(held, result)
     }
     fn write_whole(&mut self, name: &str, data: &[u8]) -> Result<u64, Status> {
         self.mark(name);
-        self.inner.write_whole(name, data)
+        let held = self.inner.holds_changes();
+        let result = self.inner.write_whole(name, data);
+        self.all_if_failed(held, result)
     }
     fn truncate(&mut self, name: &str, length: u64) -> Result<(), Status> {
         self.mark(name);
-        self.inner.truncate(name, length)
+        let held = self.inner.holds_changes();
+        let result = self.inner.truncate(name, length);
+        self.all_if_failed(held, result)
     }
     fn remove(&mut self, name: &str) -> Result<(), Status> {
         self.mark(name);
-        self.inner.remove(name)
+        let held = self.inner.holds_changes();
+        let result = self.inner.remove(name);
+        self.all_if_failed(held, result)
     }
     fn rename(&mut self, from: &str, to: &str) -> Result<(), Status> {
         self.mark(from);
         self.mark(to);
-        self.inner.rename(from, to)
+        let held = self.inner.holds_changes();
+        let result = self.inner.rename(from, to);
+        self.all_if_failed(held, result)
     }
     fn hold(&mut self) {
         self.inner.hold()
     }
     fn commit_held(&mut self) -> Result<(), Status> {
         let result = self.inner.commit_held();
-        self.all_if_failed(result)
+        self.all_if_failed(true, result)
     }
     fn sync(&mut self) -> Result<(), Status> {
         let result = self.inner.sync();
-        self.all_if_failed(result)
+        self.all_if_failed(true, result)
     }
     fn over(&mut self) -> bool {
         self.inner.over()
@@ -504,11 +628,15 @@ impl<S: Store> Store for Marked<S> {
     }
     fn set_attribute(&mut self, path: &str, attribute: Attribute) -> Result<(), Status> {
         self.mark(path);
-        self.inner.set_attribute(path, attribute)
+        let held = self.inner.holds_changes();
+        let result = self.inner.set_attribute(path, attribute);
+        self.all_if_failed(held, result)
     }
     fn remove_attribute(&mut self, path: &str, name: &str) -> Result<(), Status> {
         self.mark(path);
-        self.inner.remove_attribute(path, name)
+        let held = self.inner.holds_changes();
+        let result = self.inner.remove_attribute(path, name);
+        self.all_if_failed(held, result)
     }
     fn query(&mut self, path: &str, text: &str) -> Result<alloc::vec::Vec<String>, Status> {
         self.inner.query(path, text)
@@ -523,16 +651,22 @@ impl<S: Store> Store for Marked<S> {
         self.inner.indexes()
     }
     fn make_index(&mut self, name: &str, kind: u32) -> Result<(), Status> {
-        self.inner.make_index(name, kind)
+        let held = self.inner.holds_changes();
+        let result = self.inner.make_index(name, kind);
+        self.all_if_failed(held, result)
     }
     fn remove_index(&mut self, name: &str) -> Result<(), Status> {
-        self.inner.remove_index(name)
+        let held = self.inner.holds_changes();
+        let result = self.inner.remove_index(name);
+        self.all_if_failed(held, result)
     }
     fn space(&mut self) -> Result<crate::protocol::Space, Status> {
         self.inner.space()
     }
     fn scrub_start(&mut self) -> Result<(), Status> {
-        self.inner.scrub_start()
+        let held = self.inner.holds_changes();
+        let result = self.inner.scrub_start();
+        self.all_if_failed(held, result)
     }
     // A scrub mends blocks from their copies: the same bytes, nothing a
     // path is answered changes.
@@ -543,13 +677,17 @@ impl<S: Store> Store for Marked<S> {
         self.inner.mended_on_reads()
     }
     fn trim_start(&mut self) -> Result<(), Status> {
-        self.inner.trim_start()
+        let held = self.inner.holds_changes();
+        let result = self.inner.trim_start();
+        self.all_if_failed(held, result)
     }
     fn trim_step(&mut self, budget: u32) -> Result<Option<u64>, Status> {
         self.inner.trim_step(budget)
     }
     fn wipe_start(&mut self) -> Result<(), Status> {
-        self.inner.wipe_start()
+        let held = self.inner.holds_changes();
+        let result = self.inner.wipe_start();
+        self.all_if_failed(held, result)
     }
     fn discards_waiting(&self) -> bool {
         self.inner.discards_waiting()
@@ -561,11 +699,17 @@ impl<S: Store> Store for Marked<S> {
         self.inner.owed_wipe()
     }
     fn owed_wipe_step(&mut self, budget: u32) -> Option<Result<u32, Status>> {
-        self.inner.owed_wipe_step(budget)
+        let step = self.inner.owed_wipe_step(budget);
+        if matches!(step, Some(Err(_))) {
+            self.mark_all();
+        }
+        step
     }
     fn remove_wiped(&mut self, name: &str) -> Result<u8, Status> {
         self.mark(name);
-        self.inner.remove_wiped(name)
+        let held = self.inner.holds_changes();
+        let result = self.inner.remove_wiped(name);
+        self.all_if_failed(held, result)
     }
     fn reseal_owed(&self) -> bool {
         self.inner.reseal_owed()
@@ -583,52 +727,74 @@ impl<S: Store> Store for Marked<S> {
         self.inner.quotas(owner)
     }
     fn set_quota(&mut self, owner: u32, blocks: u64, files: u64) -> Result<(), Status> {
-        self.inner.set_quota(owner, blocks, files)
+        let held = self.inner.holds_changes();
+        let result = self.inner.set_quota(owner, blocks, files);
+        self.all_if_failed(held, result)
     }
     fn grow(&mut self, blocks: Option<u32>) -> Result<(u32, u32), Status> {
-        self.inner.grow(blocks)
+        let held = self.inner.holds_changes();
+        let result = self.inner.grow(blocks);
+        self.all_if_failed(held, result)
     }
     fn shrink(&mut self, blocks: u32) -> Result<(u32, u32), Status> {
-        self.inner.shrink(blocks)
+        let held = self.inner.holds_changes();
+        let result = self.inner.shrink(blocks);
+        self.all_if_failed(held, result)
     }
     fn snapshot_take(&mut self, name: &str) -> Result<(), Status> {
         self.mark_all();
-        self.inner.snapshot_take(name)
+        let held = self.inner.holds_changes();
+        let result = self.inner.snapshot_take(name);
+        self.all_if_failed(held, result)
     }
     fn snapshot_list(&mut self) -> Result<alloc::vec::Vec<(String, u64)>, Status> {
         self.inner.snapshot_list()
     }
     fn snapshot_delete(&mut self, name: &str) -> Result<(), Status> {
         self.mark_all();
-        self.inner.snapshot_delete(name)
+        let held = self.inner.holds_changes();
+        let result = self.inner.snapshot_delete(name);
+        self.all_if_failed(held, result)
     }
     fn clone_make(&mut self, snapshot: &str, name: &str) -> Result<(), Status> {
         self.mark_all();
-        self.inner.clone_make(snapshot, name)
+        let held = self.inner.holds_changes();
+        let result = self.inner.clone_make(snapshot, name);
+        self.all_if_failed(held, result)
     }
     fn clone_list(&mut self) -> Result<alloc::vec::Vec<(String, u64)>, Status> {
         self.inner.clone_list()
     }
     fn clone_delete(&mut self, name: &str) -> Result<(), Status> {
         self.mark_all();
-        self.inner.clone_delete(name)
+        let held = self.inner.holds_changes();
+        let result = self.inner.clone_delete(name);
+        self.all_if_failed(held, result)
     }
     fn roll_back(&mut self, name: &str, keep: Option<&str>) -> Result<Option<String>, Status> {
         self.mark_all();
-        self.inner.roll_back(name, keep)
+        let held = self.inner.holds_changes();
+        let result = self.inner.roll_back(name, keep);
+        self.all_if_failed(held, result)
     }
     // A user's key given or taken: their files' names readable, or not.
     fn user_key_add(&mut self, user: u16, key: &[u8; 32]) -> Result<(), Status> {
         self.mark_all();
-        self.inner.user_key_add(user, key)
+        let held = self.inner.holds_changes();
+        let result = self.inner.user_key_add(user, key);
+        self.all_if_failed(held, result)
     }
     fn user_key_remove(&mut self, user: u16) -> Result<bool, Status> {
         self.mark_all();
-        self.inner.user_key_remove(user)
+        let held = self.inner.holds_changes();
+        let result = self.inner.user_key_remove(user);
+        self.all_if_failed(held, result)
     }
     fn user_key_set(&mut self, path: &str, user: u16) -> Result<bool, Status> {
         self.mark_all();
-        self.inner.user_key_set(path, user)
+        let held = self.inner.holds_changes();
+        let result = self.inner.user_key_set(path, user);
+        self.all_if_failed(held, result)
     }
     fn user_key_volume(&mut self) -> Result<[u8; 16], Status> {
         self.inner.user_key_volume()
@@ -857,6 +1023,26 @@ mod tests {
             fn sync(&mut self) -> Result<(), Status> {
                 Err(Status::Full)
             }
+            // TaajFS commits what is held first inside these (its
+            // `commit_held_first`): failing there, they lose it too.
+            fn set_quota(&mut self, _owner: u32, _blocks: u64, _files: u64) -> Result<(), Status> {
+                Err(Status::Full)
+            }
+            fn make_socket(&mut self, _path: &str, _mode: u16) -> Result<(), Status> {
+                Err(Status::Full)
+            }
+            fn trim_start(&mut self) -> Result<(), Status> {
+                Err(Status::Full)
+            }
+            fn grow(&mut self, _blocks: Option<u32>) -> Result<(u32, u32), Status> {
+                Err(Status::Full)
+            }
+            fn remove_wiped(&mut self, _name: &str) -> Result<u8, Status> {
+                Err(Status::Full)
+            }
+            fn owed_wipe_step(&mut self, _budget: u32) -> Option<Result<u32, Status>> {
+                Some(Err(Status::Full))
+            }
         }
         let (t, _words) = table();
         let mut s = Marked::new(Failing(disk()), Some((t, 1)));
@@ -866,6 +1052,22 @@ mod tests {
         let tag = t.seq();
         assert!(s.sync().is_err());
         assert!(!t.valid("anything", tag), "sync");
+        type Change = fn(&mut Marked<Failing>) -> bool;
+        let others: [(&str, Change); 5] = [
+            ("a quota set", |s| s.set_quota(1, 2, 3).is_err()),
+            ("a socket made", |s| s.make_socket("d/sock", 0o600).is_err()),
+            ("a trim started", |s| s.trim_start().is_err()),
+            ("the volume grown", |s| s.grow(None).is_err()),
+            ("a wiped file removed", |s| s.remove_wiped("d/w").is_err()),
+        ];
+        for (what, change) in others {
+            let tag = t.seq();
+            assert!(change(&mut s), "{what}");
+            assert!(!t.valid("other/path", tag), "{what} failed: held changes to any path lost");
+        }
+        let tag = t.seq();
+        assert!(matches!(s.owed_wipe_step(1), Some(Err(_))));
+        assert!(!t.valid("other/path", tag), "an owed wipe's step failed");
     }
 
     #[test]
@@ -925,6 +1127,73 @@ mod tests {
         assert!(t.valid("d/h", after), "asked after: kept again");
     }
 
+    /// A STAT payload: `kind`, `links` names.
+    fn stat_payload(kind: Kind, links: u32) -> Vec<u8> {
+        let mut out = vec![0u8; crate::protocol::STAT_SIZE];
+        out[8] = kind as u8;
+        let meta = crate::protocol::FileMeta { owner: 0, group: 0, mode: 0o644, changed: 0, accessed: 0, links };
+        meta.write(&mut out[25..crate::protocol::STAT_SIZE_META]);
+        out
+    }
+
+    #[test]
+    fn a_client_keeps_what_it_may_and_answers_only_while_valid() {
+        let (t, _words) = table();
+        let mut kept = Answers::new();
+        assert!(kept.answer(t, "a", 0).is_none(), "nothing kept yet");
+        let tag = t.seq();
+        let file = stat_payload(Kind::File, 1);
+        kept.keep("d/a", 0, tag, Status::Ok, &file);
+        assert_eq!(kept.answer(t, "d/a", 0), Some((Status::Ok, file.as_slice())));
+        assert!(kept.answer(t, "d/a", 1).is_none(), "another STAT's number: another answer");
+        assert!(kept.answer(t, "d/b", 0).is_none(), "another path");
+        t.mark("d/a");
+        assert!(kept.answer(t, "d/a", 0).is_none(), "changed since");
+        // NotFound kept, with no payload.
+        let tag = t.seq();
+        kept.keep("d/gone", 0, tag, Status::NotFound, &file);
+        assert_eq!(kept.answer(t, "d/gone", 0), Some((Status::NotFound, &[][..])));
+        // A directory kept whatever its links; a file with two names not.
+        kept.keep("d", 0, tag, Status::Ok, &stat_payload(Kind::Directory, 5));
+        assert!(kept.answer(t, "d", 0).is_some());
+        kept.keep("d/two", 0, tag, Status::Ok, &stat_payload(Kind::File, 2));
+        assert!(kept.answer(t, "d/two", 0).is_none(), "a change through its other name marks that name only");
+        // Link, and any other refusal, never kept; and one asked again
+        // that is not to keep lets the older answer go.
+        kept.keep("d/l", 1, tag, Status::Link, b"target");
+        assert!(kept.answer(t, "d/l", 1).is_none());
+        kept.keep("d/c", 0, tag, Status::Ok, &file);
+        kept.keep("d/c", 0, tag, Status::Ok, &stat_payload(Kind::File, 2));
+        assert!(kept.answer(t, "d/c", 0).is_none(), "the later answer said two names: the older one let go");
+        kept.keep("d/e", 0, tag, Status::Ok, &file);
+        kept.keep("d/e", 0, tag, Status::DiskError, &[]);
+        assert!(kept.answer(t, "d/e", 0).is_none(), "a later refusal lets it go");
+        kept.keep("d/bad", 0, tag, Status::Ok, &[1, 2]);
+        assert!(kept.answer(t, "d/bad", 0).is_none(), "a payload that is no STAT's");
+    }
+
+    #[test]
+    fn a_client_keeps_at_most_its_slots() {
+        let (t, _words) = table();
+        let mut kept = Answers::new();
+        let tag = t.seq();
+        let file = stat_payload(Kind::File, 1);
+        for n in 0..ANSWERS * 4 {
+            kept.keep(&format!("f{n}"), 0, tag, Status::Ok, &file);
+        }
+        let answered = (0..ANSWERS * 4).filter(|n| kept.answer(t, &format!("f{n}"), 0).is_some()).count();
+        assert!(answered <= ANSWERS && answered > ANSWERS / 2, "{answered}");
+    }
+
+    #[test]
+    fn an_open_is_tagged_as_its_changes_allow() {
+        assert_eq!(open_tag(7, 9, false), Some(7), "an open that changes nothing: the count before it");
+        assert_eq!(open_tag(7, 8, true), Some(8), "one change between, its own (marked ahead): the count after");
+        assert_eq!(open_tag(7, 9, true), None, "another change came between: nothing kept");
+        assert_eq!(open_tag(7, 7, true), None, "none: not the service that marks ahead");
+        assert_eq!(open_tag(u64::MAX, 0, true), Some(0), "the count wrapping");
+    }
+
     /// A small xorshift, so the model test runs the same way each time.
     struct Rng(u64);
     impl Rng {
@@ -959,7 +1228,7 @@ mod tests {
             for round in 0..4000 {
                 let path = rng.pick(&NAMES);
                 let other = rng.pick(&NAMES);
-                match rng.next() % 30 {
+                match rng.next() % 34 {
                     0 => drop(s.make_directory(path)),
                     1 => drop(s.write(path, APPEND, b"")),
                     2 => drop(s.write(path, 0, &vec![1u8; (rng.next() % 9000) as usize])),
@@ -968,8 +1237,14 @@ mod tests {
                     5 => drop(s.rename(path, other)),
                     6 => drop(s.symlink(path, other.as_bytes())),
                     7 => drop(s.set_mode(path, (rng.next() % 0o777) as u16)),
+                    // Changes held for one commit (J71), then committed.
+                    8 if rng.next() % 2 == 0 => s.hold(),
                     8 => drop(s.commit_held()),
                     9 => drop(s.link(path, other)),
+                    10 => drop(s.set_owner(path, (rng.next() % 3) as u32, (rng.next() % 3) as u32)),
+                    11 => drop(s.set_attribute(path, crate::Attribute::new("user.tag", 0, &[rng.next() as u8]))),
+                    12 => drop(s.remove_attribute(path, "user.tag")),
+                    13 => drop(if rng.next() % 2 == 0 { s.snapshot_take("snap") } else { s.snapshot_delete("snap") }),
                     _ => {
                         // A lookup: from what was kept if valid, else asked.
                         let now = s.stat_all(path, false);
@@ -994,7 +1269,7 @@ mod tests {
                     }
                 }
             }
-            assert!(hits > checked / 10, "seed {seed}: the model kept answers often enough to test something ({hits} of {checked})");
+            assert!(hits > checked / 20, "seed {seed}: the model kept answers often enough to test something ({hits} of {checked})");
         }
     }
 }

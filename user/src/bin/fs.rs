@@ -286,15 +286,22 @@ fn first_changes_table(hold: Option<&taaj::hold::Hold>) -> Option<(Table, Handle
         // A table kept by an fs before: its clients' private roots are
         // kept too, and served again by this one - so it must be this
         // table that is marked, or they would answer from what they kept
-        // forever. Asked again if the hold's answer did not come.
+        // forever. A new one only once the hold has said, in so many
+        // words, that it keeps none (`take_answered`): an answer that did
+        // not come (init's queue full, a wait cut short) is asked again,
+        // and if none comes, or the table kept cannot be had, this fs
+        // ends, to be started again, rather than serve private roots
+        // whose kept answers nobody marks.
+        let mut none_kept = false;
         for _ in 0..TAKE_TRIES {
-            match hold.take(CHANGES) {
-                Some((_, handles)) => {
+            match hold.take_answered(CHANGES) {
+                Ok(Some((_, handles))) => {
                     let mut handles = handles.into_iter();
-                    let Some(memory) = handles.next() else { break };
+                    let memory = handles.next();
                     for other in handles {
                         let _ = taaj::close(other);
                     }
+                    let Some(memory) = memory else { continue };
                     // SAFETY: mapped writable, BYTES at least, kept as long
                     // as this process lives; only tables touch it.
                     if let Some(table) = map(memory).and_then(|at| unsafe { Table::adopt(at) }) {
@@ -302,14 +309,14 @@ fn first_changes_table(hold: Option<&taaj::hold::Hold>) -> Option<(Table, Handle
                     }
                     let _ = taaj::close(memory);
                 }
-                None if !hold.list(CHANGES).iter().any(|name| name == CHANGES) => break,
-                None => {}
+                Ok(None) => {
+                    none_kept = true;
+                    break;
+                }
+                Err(_) => {}
             }
         }
-        if hold.list(CHANGES).iter().any(|name| name == CHANGES) {
-            // Kept, and not to be had: ended rather than serve private
-            // roots whose kept answers nobody marks (started again by
-            // init, the hold as it is).
+        if !none_kept {
             println!("[fs] the table of changes kept in the hold cannot be taken back: ending, to be started again");
             taaj::exit(3);
         }
@@ -323,7 +330,10 @@ fn first_changes_table(hold: Option<&taaj::hold::Hold>) -> Option<(Table, Handle
     };
     if let Some(hold) = hold {
         hold.keep(CHANGES, &[], &[memory]);
-        if !hold.list(CHANGES).iter().any(|name| name == CHANGES) {
+        // Handed out only if the hold says it has it. (If it has, and did
+        // not say so, the next fs takes it back and marks it: no client
+        // holds it.)
+        if !hold.list_answered(CHANGES).is_ok_and(|names| names.iter().any(|name| name == CHANGES)) {
             println!("[fs] the table of changes could not be kept in the hold: none handed out");
             return None;
         }
