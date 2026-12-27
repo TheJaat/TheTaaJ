@@ -123,7 +123,7 @@ pub const TASK_MIN: u32 = 88;
 /// The panel's menu of programs to start (K119): its entries, under the
 /// start button, each this big (ui-polish-1: an icon and a name).
 pub const MENU_WIDTH: u32 = 300;
-pub const MENU_ENTRY_HEIGHT: u32 = 36;
+pub const MENU_ENTRY_HEIGHT: u32 = 32;
 /// The menu's search line, above its entries (ui-polish-1), and the room
 /// left under the last.
 pub const MENU_SEARCH: u32 = 44;
@@ -132,7 +132,7 @@ pub const MENU_FOOT: u32 = 6;
 pub const MENU_X: i32 = 4;
 /// The most entries the menu shows (fewer on a screen too low for them;
 /// its search reaches the rest). Digits choose the first nine.
-pub const MENU_MAX: usize = 16;
+pub const MENU_MAX: usize = 24;
 /// The list behind the task bar's "+N" (many-windows-2): each row this
 /// wide and high (the menu's size before ui-polish-1).
 pub const TASK_LIST_WIDTH: u32 = 200;
@@ -2235,16 +2235,20 @@ mod tests {
 
     #[test]
     fn the_menu_shows_the_rows_its_screen_holds_under_its_search_line() {
-        // 1024x768: 768 - 40 (panel) - 44 (search) - 6 = 678, 18 rows of
-        // 36 - more than MENU_MAX, so all 16 asked.
+        // 1024x768: 768 - 40 (panel) - 44 (search) - 6 = 678, 21 rows of
+        // 32 - fewer than MENU_MAX.
         let mut d = Desktop::new(1024, 768);
         d.set_menu_entries(MENU_MAX);
-        assert_eq!(d.menu_rows(), MENU_MAX);
-        // 320x240: the panel a twelfth, 20; 240 - 20 - 44 - 6 = 170, four
-        // whole rows - not five, as it would be without the search line.
+        assert_eq!(d.menu_rows(), 21);
+        // 1920x1080: room for 31, MENU_MAX shown.
+        let mut big = Desktop::new(1920, 1080);
+        big.set_menu_entries(MENU_MAX + 5);
+        assert_eq!(big.menu_rows(), MENU_MAX);
+        // 320x240: the panel a twelfth, 20; 240 - 20 - 44 - 6 = 170, five
+        // whole rows - not six, as it would be without the search line.
         let mut small = Desktop::new(320, 240);
         small.set_menu_entries(MENU_MAX);
-        assert_eq!(small.menu_rows(), 4);
+        assert_eq!(small.menu_rows(), 5);
         assert!(small.menu_area().y as u32 + small.menu_area().height <= 240);
     }
 

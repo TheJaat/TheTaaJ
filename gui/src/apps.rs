@@ -26,6 +26,12 @@
 //!                        system, accessories, office, graphics, media,
 //!                        internet, games, development; any other word
 //!                        is "other"
+//!   terminal yes         optional (ui-polish-1): a console program,
+//!                        started in a new terminal of its own - the
+//!                        LAUNCH's name after '+'
+//!                        (abi::stream::launched_in_terminal), which
+//!                        the shell runs as `terminal --run NAME`; any
+//!                        other value, or none, is a window program
 //! ```
 //!
 //! Where they are: the system's own (`BUILTIN`, the files in `gui/apps/`,
@@ -53,9 +59,14 @@
 //!
 //! The optional entries (`OPTIONAL`, `gui/apps/optional/`, ui-polish-1):
 //! the system's programs that a disk may or may not have - the editor,
-//! the picture viewer, NetSurf, ... - each listed only when /system/bin
-//! lists its program (the test and run disks install their programs as
-//! packages), and only if no package's entry starts it already.
+//! the picture viewer, NetSurf, WordGrinder, ... - each listed only when
+//! its program is installed, and only if no package's entry starts it
+//! already. Installed: /system/bin lists it (a package in use), or the
+//! setting INSTALLED_SETTING names it - written by the first shell as
+//! it starts, from where it would find each optional program (/, /bin,
+//! /system/bin): the display has no file service of its own to look
+//! in /bin with. The setting only makes entries show; a forged one
+//! shows an entry whose program the shell then does not find.
 //!
 //! The list (`menu`): the system's entries first, in their order - the
 //! order the menu has always had, which people and the boot tests know
@@ -101,7 +112,7 @@ pub const BUILTIN: &[(&str, &str)] = &[
 ];
 
 /// The system's optional entries (ui-polish-1): each file of
-/// `gui/apps/optional/`, listed when /system/bin lists its program.
+/// `gui/apps/optional/`, listed when its program is installed.
 /// A test (`the_optional_list_is_the_directory`) holds them together.
 pub const OPTIONAL: &[(&str, &str)] = &[
     ("edit.entry", include_str!("../apps/optional/edit.entry")),
@@ -114,7 +125,48 @@ pub const OPTIONAL: &[(&str, &str)] = &[
     ("video.entry", include_str!("../apps/optional/video.entry")),
     ("netsurf.entry", include_str!("../apps/optional/netsurf.entry")),
     ("glspin.entry", include_str!("../apps/optional/glspin.entry")),
+    ("wordgrinder.entry", include_str!("../apps/optional/wordgrinder.entry")),
+    ("docread.entry", include_str!("../apps/optional/docread.entry")),
+    ("sc.entry", include_str!("../apps/optional/sc.entry")),
+    ("mail.entry", include_str!("../apps/optional/mail.entry")),
 ];
+
+/// The setting that names the optional programs installed where the
+/// display cannot look (ui-polish-1): `desktop.installed`, their names
+/// with ',' between, written by the first shell as it starts.
+pub const INSTALLED_SETTING: &str = "desktop.installed";
+
+/// The optional entries' programs, in OPTIONAL's order: what the shell
+/// looks for to write INSTALLED_SETTING.
+pub fn optional_programs() -> Vec<String> {
+    OPTIONAL.iter().filter_map(|(_, text)| parse(text.as_bytes()).ok()).map(|entry| entry.program).collect()
+}
+
+/// INSTALLED_SETTING's value read: the names of OPTIONAL's programs in
+/// it, each once - anything else in it (untrusted text: the settings
+/// are the user's) passed over.
+pub fn read_installed(value: &str) -> Vec<String> {
+    let known = optional_programs();
+    let mut found: Vec<String> = Vec::new();
+    for name in value.split(',').map(str::trim) {
+        if known.iter().any(|program| program == name) && !found.iter().any(|f| f == name) {
+            found.push(String::from(name));
+        }
+    }
+    found
+}
+
+/// A settings change (`NAME=VALUE`) read: the programs, if it is
+/// INSTALLED_SETTING's; None for any other setting.
+pub fn installed_changed(text: &str) -> Option<Vec<String>> {
+    let (name, value) = text.split_once('=')?;
+    (name == INSTALLED_SETTING).then(|| read_installed(value))
+}
+
+/// INSTALLED_SETTING's text for `programs`: `NAME=a,b,c`.
+pub fn installed_setting(programs: &[String]) -> String {
+    format!("{INSTALLED_SETTING}={}", programs.join(","))
+}
 
 /// Where the programs are listed, under /system: the optional entries'
 /// programs are looked for there.
@@ -186,6 +238,8 @@ pub struct Entry {
     pub system: bool,
     /// One of the system's optional entries (`OPTIONAL`).
     pub optional: bool,
+    /// A console program, started in a new terminal (`terminal yes`).
+    pub terminal: bool,
     /// What the menu's search matches: the name, and the program when
     /// the name does not hold it ("Files fileman").
     search: String,
@@ -194,7 +248,7 @@ pub struct Entry {
 impl Entry {
     /// An entry of `name` starting `program`, in no group, no icon given.
     pub fn new(name: &str, program: &str) -> Entry {
-        let mut entry = Entry { name: String::from(name), program: String::from(program), icon: None, category: Category::Other, system: false, optional: false, search: String::new() };
+        let mut entry = Entry { name: String::from(name), program: String::from(program), icon: None, category: Category::Other, system: false, optional: false, terminal: false, search: String::new() };
         entry.set_search();
         entry
     }
@@ -278,6 +332,7 @@ pub fn parse(text: &[u8]) -> Result<Entry, Refused> {
     let mut program = None;
     let mut icon = None;
     let mut category = None;
+    let mut terminal = None;
     for line in text.lines() {
         // A control character - an escape, say - is never shown, and
         // never let into the log through a value.
@@ -297,6 +352,7 @@ pub fn parse(text: &[u8]) -> Result<Entry, Refused> {
             "program" => (&mut program, "program"),
             "icon" => (&mut icon, "icon"),
             "category" => (&mut category, "category"),
+            "terminal" => (&mut terminal, "terminal"),
             // A key for a later display: passed over (see the top).
             _ => continue,
         };
@@ -322,6 +378,7 @@ pub fn parse(text: &[u8]) -> Result<Entry, Refused> {
     let mut entry = Entry::new(name, program);
     entry.icon = icon.map(String::from);
     entry.category = category.map_or(Category::Other, Category::read);
+    entry.terminal = terminal == Some("yes");
     Ok(entry)
 }
 
@@ -463,6 +520,11 @@ mod tests {
             let read = parse(format!("program greet\nicon {bad}\n").as_bytes()).unwrap();
             assert_eq!(read.icon, None, "{bad}");
         }
+        // A console program (ui-polish-1): `terminal yes`, nothing else.
+        assert!(parse(b"program sc\nterminal yes\n").unwrap().terminal);
+        assert!(!parse(b"program sc\nterminal no\n").unwrap().terminal);
+        assert!(!parse(b"program sc\n").unwrap().terminal);
+        assert_eq!(parse(b"program sc\nterminal yes\nterminal yes\n"), Err(Refused::Twice("terminal")));
         assert_eq!(parse(b"program greet\nicon a\nicon b\n"), Err(Refused::Twice("icon")));
         assert_eq!(parse(b"program greet\ncategory a\ncategory b\n"), Err(Refused::Twice("category")));
     }
@@ -574,7 +636,7 @@ mod tests {
         assert!(mixed.starts_group(BUILTIN.len()), "after the system's own");
         // Only those /system/bin lists.
         let some = menu_with(BUILTIN, &[], OPTIONAL, |program| program == "edit" || program == "netsurf");
-        assert_eq!(names(&some)[BUILTIN.len()..], ["Editor", "Web browser"]);
+        assert_eq!(names(&some)[BUILTIN.len()..], ["Editor", "Browser"]);
         assert_eq!(names(&menu_with(BUILTIN, &[], OPTIONAL, |_| false)), names(&builtin()));
         // A package's entry for the program wins, with no line said.
         let packaged: [(&str, &[u8]); 1] = [("ed.entry", b"name My editor\nprogram edit\n")];
@@ -690,5 +752,27 @@ mod tests {
         let found = search.results(&menu.entries);
         assert_eq!(found.iter().map(|&n| menu.entries[n].program.as_str()).collect::<Vec<_>>(), ["greet"]);
         assert_eq!(search.program(&menu.entries, 0), Some(5));
+    }
+
+    #[test]
+    fn the_installed_setting_names_optional_programs_only() {
+        let programs = optional_programs();
+        assert!(["edit", "netsurf", "wordgrinder", "docread", "sc", "glspin"].iter().all(|p| programs.iter().any(|q| q == p)), "{programs:?}");
+        // Untrusted text: only OPTIONAL's programs, each once.
+        assert_eq!(read_installed("netsurf, wordgrinder,ls,netsurf,,rm -rf /"), ["netsurf", "wordgrinder"]);
+        assert_eq!(read_installed(""), Vec::<String>::new());
+        assert_eq!(installed_changed("desktop.installed=sc"), Some(alloc::vec![String::from("sc")]));
+        assert_eq!(installed_changed("desktop.chrome-font=sc"), None, "another setting");
+        assert_eq!(installed_changed("desktop.installed"), None, "no value");
+        let text = installed_setting(&[String::from("edit"), String::from("sc")]);
+        assert_eq!(text, "desktop.installed=edit,sc");
+        assert_eq!(installed_changed(&text).unwrap(), ["edit", "sc"]);
+        // Every program's name fits the setting's value at once.
+        assert!(installed_setting(&programs).len() <= 64 + 1 + 256);
+        // The console ones say so; the window ones do not.
+        let all = menu_with(BUILTIN, &[], OPTIONAL, |_| true);
+        let terminal: Vec<&str> = all.entries.iter().filter(|e| e.terminal).map(|e| e.program.as_str()).collect();
+        assert!(["wordgrinder", "docread", "sc", "mail"].iter().all(|p| terminal.contains(p)), "{terminal:?}");
+        assert!(!terminal.contains(&"netsurf") && !terminal.contains(&"edit"));
     }
 }

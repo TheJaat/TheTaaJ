@@ -1872,7 +1872,14 @@ impl Shell {
             "lid" => self.lid(rest.trim()),
             "suspend" => self.ask_power(abi::power::ASK_SUSPEND),
             "battery" => self.battery(),
-            "terminal" => self.open_terminal(),
+            // `terminal --run NAME` (ui-polish-1): the new terminal's
+            // shell runs NAME first - a console program from the panel's
+            // menu, started as typed there, then the shell stays.
+            "terminal" => match arguments {
+                [] => self.open_terminal(None),
+                [run, name] if run == "--run" && abi::stream::launched_in_terminal(alloc::format!("\0launch\0+{name}").as_bytes()).is_some() => self.open_terminal(Some(name)),
+                _ => self.write(b"usage: terminal [--run PROGRAM]\n"),
+            },
             // K108's users (users-3): only where the whole disk is held.
             "useradd" | "userdel" | "passwd" | "users" | "sshkey" => self.user_command(command, arguments),
             "stty" => match arguments {
@@ -2269,7 +2276,25 @@ impl Shell {
     /// screen. Neither is waited for: the window's close box ends the
     /// terminal, and its shell with it; `exit` ends the shell, and the
     /// terminal with it.
-    fn open_terminal(&self) {
+    /// The optional programs the menu may offer (ui-polish-1), as found
+    /// where this shell would find them - /, /bin, /system/bin - told to
+    /// the display through settingsd (`gui::apps::INSTALLED_SETTING`):
+    /// the display has no file service to look in /bin with. Only what
+    /// the menu shows comes of it; starting one is still this shell's
+    /// lookup and signature check.
+    fn tell_installed(&self) {
+        let Some(files) = self.look.as_ref().or(self.files.as_ref()) else { return };
+        let found: Vec<String> = gui::apps::optional_programs().into_iter().filter(|program| matches!(files.stat(&self.program_path(program)), Ok((Kind::File, _)))).collect();
+        let text = gui::apps::installed_setting(&found);
+        let told = self.services.lookup("settings.change").is_ok_and(|settings| {
+            let sent = taaj::settings::set_on(settings, &text);
+            let _ = taaj::close(settings);
+            sent
+        });
+        println!("[shell] the menu's optional programs: {} ({})", if found.is_empty() { String::from("none") } else { found.join(", ") }, if told { "told" } else { "no settings service" });
+    }
+
+    fn open_terminal(&self, run: Option<&str>) {
         let (Ok((keys_out, keys_in)), Ok((screen_out, screen_in))) = (taaj::channel_create(), taaj::channel_create()) else {
             return self.write(b"terminal: no channels for it\n");
         };
@@ -2278,7 +2303,8 @@ impl Shell {
             close_all([keys_in, screen_out]);
             return;
         };
-        let Some(shell) = self.start("shell", &[], None, Grant::Shell, Output::Channel(screen_out), Stdin { channel: Some(keys_in), keyboard: false })
+        let arguments: Vec<String> = run.map(|name| alloc::vec![String::from("--run"), String::from(name)]).unwrap_or_default();
+        let Some(shell) = self.start("shell", &arguments, None, Grant::Shell, Output::Channel(screen_out), Stdin { channel: Some(keys_in), keyboard: false })
         else {
             // A terminal with no shell: its screen's other end is gone,
             // and it ends by itself.
@@ -6206,6 +6232,13 @@ impl Shell {
             self.open_pane(directory, piece.len() > abi::stream::PANE.len());
             return None;
         }
+        // A console program (ui-polish-1): in a terminal of its own, as
+        // `terminal --run NAME` typed.
+        if let Some(name) = abi::stream::launched_in_terminal(piece) {
+            let line = alloc::format!("terminal --run {name}\n");
+            println!("[shell] the panel asked for {name} in a new terminal: \"{}\"", line.trim_end());
+            return Some(line);
+        }
         if let Some(name) = abi::stream::launched(piece) {
             let line = if name == "terminal" { alloc::format!("{name}\n") } else { alloc::format!("{name} &\n") };
             println!("[shell] the panel asked for {name}: \"{}\"", line.trim_end());
@@ -6472,7 +6505,11 @@ fn main() -> i64 {
     // `echo $USER` said nothing over SSH (sshkeys64). The console's
     // shell is given none, so its `cd` alone still goes to the root. The
     // rest of the environment is not read, as before.
-    let given_environment = taaj::command_line().environment;
+    // Read once (the arguments come in one message): its arguments too,
+    // for `terminal --run NAME`'s shell (ui-polish-1).
+    let given_line = taaj::command_line();
+    let given_arguments = given_line.arguments;
+    let given_environment = given_line.environment;
     let term_given: Option<String> = given_environment
         .iter()
         .filter_map(|entry| entry.strip_prefix("TERM="))
@@ -6552,8 +6589,20 @@ fn main() -> i64 {
     shell.begin_line(&mut language, false);
     if extra {
         println!("[shell] ready in another terminal (process {})", taaj::process_id());
+        // `terminal --run NAME` (ui-polish-1): NAME run first, as if
+        // typed - its own manifest's grants, its signature checked - and
+        // the shell stays when it ends, for its next command.
+        if let [run, name] = &given_arguments[..] {
+            if run == "--run" && abi::stream::launched_in_terminal(alloc::format!("\0launch\0+{name}").as_bytes()).is_some() {
+                println!("[shell] running {name}, as the terminal was asked");
+                shell.write(alloc::format!("{name}\n").as_bytes());
+                run_line(&shell, &mut language, name);
+                shell.begin_line(&mut language, false);
+            }
+        }
     } else {
         println!("[shell] ready - type a command (try help)");
+        shell.tell_installed();
     }
 
     // What the terminal sends at the prompt: keys, one at a time, for
@@ -6817,7 +6866,7 @@ fn run_line(shell: &Shell, language: &mut sh::Shell<Keyboard>, text: &str) {
 /// Whether a piece of keys is a terminal's mark, not typing: the panel's
 /// LAUNCH (K119), a path to OPEN (K274), a PANE asked for (K271).
 fn is_marked(piece: &[u8]) -> bool {
-    abi::stream::launched(piece).is_some() || abi::stream::opened(piece).is_some() || abi::stream::pane_asked(piece).is_some() || piece.starts_with(abi::stream::START_IN)
+    abi::stream::launched(piece).is_some() || abi::stream::launched_in_terminal(piece).is_some() || abi::stream::opened(piece).is_some() || abi::stream::pane_asked(piece).is_some() || piece.starts_with(abi::stream::START_IN)
 }
 
 /// Where Tab's words come from (K267): this shell's files, commands and

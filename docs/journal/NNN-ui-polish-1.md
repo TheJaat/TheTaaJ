@@ -35,7 +35,17 @@ The tests' screens keep their sizes: `qemu-boot.sh` gives every BIOS boot an EDI
 - The panel is a slim navy band (40 rows at most, a twelfth of a smaller screen), not amber: the amber is now the accent - the start button, the focused window's title bar, the lit task button's underline.
 - **The start button** (TheTaaJ's mark and name, an amber pill) opens the menu, as the name did.
 - **The menu**: a search line at its top (what is typed shows there; it searches names and programs, so "fm" finds Files), then each program with its icon and name, the first nine with their digits, the row under the pointer lit, the chosen row amber-edged. Grouped: the system's own first, then by category (accessories, office, graphics, sound and video, internet, games, development, others), a line between groups; the screen reader says each group's name. Up to 16 rows, as many as the screen holds.
-- **The entries**: the system's are named as people say them (Terminal, Counter, Calculator, Files, Settings; the program is still what the menu starts). Two new keys, `icon` and `category` (docs/app-guide.md). The system's optional entries (`gui/apps/optional/`: Editor, Pictures, Paint, Clock, Calendar, Search, Music player, Video player, Web browser, OpenGL demo) are shown only when `/system/bin` lists their program.
+- **The entries**: the system's are named as people say them (Terminal, Counter, Calculator, Files, Settings; the program is still what the menu starts). Three new keys, `icon`, `category` and `terminal` (docs/app-guide.md). The system's optional entries (`gui/apps/optional/`: Editor, Pictures, Paint, Clock, Calendar, Search, Music player, Video player, Browser, 3D demo, and the console programs Writer - WordGrinder -, Documents - docread -, Spreadsheet - sc - and Mail) are shown only when their program is installed (below). `vplay` has none: it needs a file, and the video player opens the file chooser itself.
+
+### Every installed program, with no file rights for the display
+
+The run disk (`make run64`, what the user boots in VMware) puts its programs in `/bin`; the display has no file service, by design, and sees only `/system/bin` through the packages service. So the first shell, as it starts, looks for each optional entry's program where it would find it when typed (/, /bin, /system/bin - `program_path`, as `command -v`) and writes the setting `desktop.installed` (`edit,view,...,wordgrinder,sc`). The display watches it as it watches its other settings, and lists those entries. The setting only makes entries show: `read_installed` keeps only names of the optional entries' programs, and starting one is still the shell's lookup, signature check and manifest grants - a forged setting gives an entry whose program the shell does not find, nothing more.
+
+### Console programs in a terminal of their own
+
+An entry with `terminal yes` is a console program. The display sends its LAUNCH with the name after '+' (`abi::stream::launched_in_terminal`; '+' is never in a name, so a LAUNCH is one kind or the other), and the shell turns it into the line `terminal --run NAME`, run as if typed. `terminal` takes `--run NAME` now: the new terminal's shell is started with those arguments, and once ready runs NAME as a typed line (so its manifest's grants and signature check are as when typed), then stays at its prompt - `docread` and `mail` print how to use them, and the shell is there for `docread FILE`. `exit` closes the terminal, as before.
+
+Measured on the run disk at 1920x1080: `[shell] the menu's optional programs: edit, view, paint, clock, calendar, search, player, video, netsurf, wordgrinder, docread, sc, mail (told)`, the menu 19 entries, the desktop's icons Terminal, Files, Editor, Calculator, Settings, Browser, Writer, Pictures; Browser from the menu opened NetSurf's window on its welcome page, Writer opened a terminal running WordGrinder ("Welcome to WordGrinder! Press ESC to show the menu."). The menu's rows are 32 pixels now, and up to 24 of them (21 at 1024x768), so all 19 show at 1920x1080 without a search.
 - **The task bar**: a button per window with its program's icon and title; the window with the keys lit, with an amber underline; the pointer over a button lights it.
 - **The clock** says the date (`Saturday 27 December 2026`) in a box under it while the pointer is on it, or after a click (another click hides it).
 
@@ -84,13 +94,13 @@ Every new element works by keys (the start button: Ctrl+Escape as before; the ic
   - Fix: that click, and the mouse report's click, at (800, 500). Also the menu's names in its search checks ("Calculator - chosen Calculator").
   - Proof: gui64-test passed.
 
-Hand mutants: 11 in the new logic (the double press's time, the third press, Left, End, a key that changes nothing, the cells' order, the chrome setting's name, the menu's groups, the optional entries' check, the terminal's place, the menu's rows under its search line), each alone: all 11 killed by the host tests, 3 of them after tests were added for them.
+Hand mutants: 18 in the new logic - 11 in the first round, then the installed setting's filter, its once-each, its name, its separator, the `terminal` key's value, the menu's row count, and the ABI's in-terminal LAUNCH, all killed. The first 11 (the double press's time, the third press, Left, End, a key that changes nothing, the cells' order, the chrome setting's name, the menu's groups, the optional entries' check, the terminal's place, the menu's rows under its search line), each alone, were killed by the host tests, 3 of them after tests were added for them.
 
 ## What is next
 
-- **Programs installed the run disk's way are not seen by the menu.** `make run64`'s disk installs its programs as classic packages into `/bin` (`install-run-packages`), and the display, which has no file service by design, sees only `/system/bin` (packages in use). So on that disk the menu and the icons show the system's own, and Editor, Pictures, Paint and the browser appear only when installed as packages in use. A fix: the shell, which can see `/bin`, tells the display which optional programs it would start.
-- **Console programs** (WordGrinder, `docread`, `sc`, mail) cannot be started from the menu: it asks the terminal's shell for `NAME &`, with no terminal of its own for them. They need "open in a new terminal", then entries.
-- `vplay` needs a file and has no entry; the video player (`video`) does.
+- `desktop.installed` is written as the first shell starts: a program installed later (`pkg add` into /bin) shows after the next boot, or at once if its package is in use (/system/bin).
+- `docread` has no file chooser: its entry opens a terminal where it says how to name a file.
+- The 3D demo (glspin) needs Mesa built (`make mesa64`); not on the run disk measured.
 - Packages cannot ship their own icon picture; `icon` names one of the display's.
 - K272: when the system font lands, `desktop.chrome-font` could default to it.
 - A UEFI firmware that gives no EDID and a mode of 1024x768 or more keeps that mode.
@@ -100,6 +110,8 @@ Hand mutants: 11 in the new logic (the double press's time, the third press, Lef
 
 ```
 cd gui && cargo test --release        # look's, apps', desktop's, terminal's, wm's tests; the toolkit's lock
+cd kernel/abi && cargo test --release # the in-terminal LAUNCH
+make netsurf64 wordgrinder64 sc64 docread64 run-disk run-iso64   # then boot the run disk: every app in the menu
 make gui64-test                       # the desktop at its new geometry (clicks, menu, frames, pixels)
 make screen64-test                    # 2560x1600, the virtio GPU, two monitors: the panel's colours
 make boot64-test quickboot64-test     # the terminal's 71x24, the screen check

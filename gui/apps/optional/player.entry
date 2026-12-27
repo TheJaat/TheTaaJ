@@ -1,5 +1,5 @@
 # player: sound files, opened from the file chooser - one of the system's optional menu entries (ui-polish-1):
-# shown when /system/bin lists player (gui::apps, OPTIONAL).
+# shown when player is installed (gui::apps, OPTIONAL).
 name Music player
 program player
 icon music

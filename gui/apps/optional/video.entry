@@ -1,5 +1,5 @@
 # video: films, opened from the file chooser - one of the system's optional menu entries (ui-polish-1):
-# shown when /system/bin lists video (gui::apps, OPTIONAL).
+# shown when video is installed (gui::apps, OPTIONAL).
 name Video player
 program video
 icon video

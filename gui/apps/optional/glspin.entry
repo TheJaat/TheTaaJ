@@ -1,6 +1,6 @@
 # glspin: Mesa's OpenGL, a spinning cube - one of the system's optional menu entries (ui-polish-1):
-# shown when /system/bin lists glspin (gui::apps, OPTIONAL).
-name OpenGL demo
+# shown when glspin is installed (gui::apps, OPTIONAL).
+name 3D demo
 program glspin
 icon cube
 category games

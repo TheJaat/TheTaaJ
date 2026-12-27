@@ -1735,6 +1735,11 @@ struct Server {
     icons: look::Icons,
     /// The face setting in settingsd (`look::CHROME_SETTING`), watched.
     chrome_setting: Option<taaj::settings::Watched>,
+    /// `desktop.installed` (ui-polish-1): the optional programs the first
+    /// shell found where the display cannot look (/bin), and what they
+    /// are, as last read.
+    installed_setting: Option<taaj::settings::Watched>,
+    installed: Vec<String>,
     /// The desktop's icons (ui-polish-1): which menu entries they are
     /// (`DESK_PROGRAMS` that the menu has), and which is chosen.
     desk_items: Vec<usize>,
@@ -1907,7 +1912,7 @@ const PROGRAMS_LISTED: usize = 1024;
 /// The programs the desktop has icons for (ui-polish-1), in their order
 /// down the screen: each whose entry the menu has (the system's, a
 /// package's, or an optional one /system/bin lists).
-const DESK_PROGRAMS: [&str; 8] = ["terminal", "fileman", "edit", "calc", "settings", "netsurf", "view", "paint"];
+const DESK_PROGRAMS: [&str; 8] = ["terminal", "fileman", "edit", "calc", "settings", "netsurf", "wordgrinder", "view"];
 
 /// The menu entries the desktop's icons are: DESK_PROGRAMS that the
 /// menu has, by their place in it.
@@ -3296,6 +3301,34 @@ impl Server {
         self.chrome_setting = Some(watched);
     }
 
+    /// Asks settingsd for the optional programs installed in /bin
+    /// (ui-polish-1, `gui::apps::INSTALLED_SETTING`), and to be told when
+    /// the first shell writes them: the menu's optional entries and the
+    /// desk's icons follow.
+    fn ask_installed(&mut self, names: Option<Handle>) {
+        let settings = names.and_then(|names| taaj::services::Services::new(names).lookup("settings.change").ok());
+        let Some(settings) = settings else { return };
+        let name = gui::apps::INSTALLED_SETTING;
+        self.installed_setting = Some(taaj::settings::Watched::start(settings, name, name));
+    }
+
+    /// Something from settingsd for the installed programs: the menu
+    /// made again with them, if they changed.
+    fn installed_setting_event(&mut self, channel: Handle) {
+        let Some(watched) = self.installed_setting.as_mut() else { return };
+        let read = match watched.event(channel) {
+            taaj::settings::Event::Value(Some(text)) => Some(gui::apps::read_installed(&text)),
+            taaj::settings::Event::Changed(text) => gui::apps::installed_changed(&text),
+            _ => None,
+        };
+        let Some(programs) = read.filter(|programs| *programs != self.installed) else { return };
+        println!("[display] installed programs (from the shell): {}", if programs.is_empty() { String::from("none") } else { programs.join(", ") });
+        self.installed = programs;
+        // Read again now: the rest between reads is for /system's.
+        self.menu_rest_until = 0;
+        self.read_menu();
+    }
+
     /// Something from settingsd for the system's text's face: kept,
     /// changed, none kept (the bitmap font stays), or refused as
     /// untrusted text - left as it is, and said.
@@ -3582,6 +3615,9 @@ impl Server {
             }
         }
         if let Some(watched) = self.chrome_setting.as_mut() {
+            watched.retry(now);
+        }
+        if let Some(watched) = self.installed_setting.as_mut() {
             watched.retry(now);
         }
         // /system's entries, until read once (ui-polish-1): the desk's
@@ -4440,11 +4476,18 @@ impl Server {
     /// The panel's menu chose entry `entry` (K119): its program, started
     /// by the first terminal's shell.
     fn launch(&mut self, entry: u8) {
-        let Some(name) = self.menu.get(usize::from(entry)).map(|entry| entry.program.clone()) else { return };
+        let Some((name, in_terminal)) = self.menu.get(usize::from(entry)).map(|entry| (entry.program.clone(), entry.terminal)) else { return };
+        // A console program (ui-polish-1): its name after '+', which the
+        // shell starts in a new terminal (abi::stream::launched_in_terminal).
+        let asked = if in_terminal { format!("+{name}") } else { name.clone() };
         match self.terminal.and_then(|id| self.client(id)) {
             Some(terminal) => {
-                terminal.send(Event::Launch(name.as_bytes()));
-                println!("[display] menu: start {name}, asked of the terminal's shell");
+                terminal.send(Event::Launch(asked.as_bytes()));
+                if in_terminal {
+                    println!("[display] menu: start {name} in a new terminal, asked of the terminal's shell");
+                } else {
+                    println!("[display] menu: start {name}, asked of the terminal's shell");
+                }
             }
             None => println!("[display] menu: start {name} - but there is no terminal to ask"),
         }
@@ -4487,8 +4530,10 @@ impl Server {
             self.menu_read = true;
         }
         let files: Vec<(&str, &[u8])> = packaged.iter().map(|(name, text)| (name.as_str(), text.as_slice())).collect();
-        // The optional entries whose programs /system/bin lists.
-        let built = gui::apps::menu_with(gui::apps::BUILTIN, &files, gui::apps::OPTIONAL, |program| programs.iter().any(|listed| listed == program));
+        // The optional entries whose programs are installed: /system/bin
+        // lists them, or the first shell found them (`installed`).
+        let installed = &self.installed;
+        let built = gui::apps::menu_with(gui::apps::BUILTIN, &files, gui::apps::OPTIONAL, |program| programs.iter().chain(installed.iter()).any(|listed| listed == program));
         // What was left out, said once - not at every opening.
         if built.skipped != self.menu_skipped {
             for why in &built.skipped {
@@ -8468,6 +8513,8 @@ fn main() -> i64 {
         chrome: look::Chrome::new(look::Face::Bitmap),
         icons: look::Icons::new(),
         chrome_setting: None,
+        installed_setting: None,
+        installed: Vec::new(),
         desk_items: Vec::new(),
         desk: look::DeskIcons::new(),
         panel_hover: None,
@@ -8514,6 +8561,7 @@ fn main() -> i64 {
     // what settingsd keeps - the user's last choice, across boots - wins.
     server.ask_theme(taaj::startup_handle(10).filter(|&names| taaj::memory_size(names).is_err()));
     server.ask_chrome(taaj::startup_handle(10).filter(|&names| taaj::memory_size(names).is_err()));
+    server.ask_installed(taaj::startup_handle(10).filter(|&names| taaj::memory_size(names).is_err()));
     server.ask_access(taaj::startup_handle(10).filter(|&names| taaj::memory_size(names).is_err()));
     server.ask_subpixel(taaj::startup_handle(10).filter(|&names| taaj::memory_size(names).is_err()));
     // The batteries' charge and the source, for the panel (K159): asked
@@ -8586,6 +8634,7 @@ fn main() -> i64 {
         AccessSetting,
         SubpixelSetting,
         ChromeSetting,
+        InstalledSetting,
         Plane,
         Client(usize),
         Choice(usize),
@@ -8668,6 +8717,11 @@ fn main() -> i64 {
                 wait_on(channel, From::ChromeSetting);
             }
         }
+        if let Some(watched) = &server.installed_setting {
+            for channel in watched.waits() {
+                wait_on(channel, From::InstalledSetting);
+            }
+        }
         for (slot, client) in server.clients.iter().enumerate() {
             if let Some(client) = client {
                 wait_on(client.channel, From::Client(slot));
@@ -8730,6 +8784,7 @@ fn main() -> i64 {
         let due = server.access_setting.as_ref().and_then(|watched| watched.retry_at()).map_or(due, |at| due.min(at));
         let due = server.subpixel_setting.as_ref().and_then(|watched| watched.retry_at()).map_or(due, |at| due.min(at));
         let due = server.chrome_setting.as_ref().and_then(|watched| watched.retry_at()).map_or(due, |at| due.min(at));
+        let due = server.installed_setting.as_ref().and_then(|watched| watched.retry_at()).map_or(due, |at| due.min(at));
         // And /system's entries asked for again, until read once.
         let due = if server.menu_read { due } else { due.min(server.menu_rest_until.max(taaj::ticks() + 1)) };
         // And a finger held still, for its long press (K232).
@@ -8879,6 +8934,7 @@ fn main() -> i64 {
                 // Subpixel text, as kept or as changed (K231, m8-small-1).
                 From::SubpixelSetting => server.subpixel_setting_event(waited[ready]),
                 From::ChromeSetting => server.chrome_setting_event(waited[ready]),
+                From::InstalledSetting => server.installed_setting_event(waited[ready]),
                 // The GPU's driver about its cursor plane (k229-1).
                 From::Plane => {
                     let same = server.screen.plane_event(&mut mouse.arrow, mouse.x, mouse.y);

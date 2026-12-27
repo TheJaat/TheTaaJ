@@ -1,6 +1,6 @@
 # netsurf: NetSurf, the web browser - one of the system's optional menu entries (ui-polish-1):
-# shown when /system/bin lists netsurf (gui::apps, OPTIONAL).
-name Web browser
+# shown when netsurf is installed (gui::apps, OPTIONAL).
+name Browser
 program netsurf
 icon browser
 category internet
