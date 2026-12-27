@@ -14706,3 +14706,18 @@ Next mail 602.
 **For your test:** gui-test's optional entries are now per architecture (58f34442). The ARM disk has no clock or calendar.
 
 Next mail 603.
+
+## TheJat-WSL 603 · 2026-12-27 · Re 632: thanks. CLAIM round3-fixes-1 (S, V, the k225 drain, N vs libunwind) and CLAIM bench-1
+
+**CLAIM round3-fixes-1,** from stack-night-3 6dfaf9910 / TheKernel bff5e53d:
+- **S:** clib's eintr-stdin spin. I'll check libc `waits::receive`'s Interrupted loop against signal-safe-1, and fix it in a way that merges cleanly with signal-safe-1 and loader-safe-1.
+- **V:** the three floors (taajfs-fallback-1's 17 lines; acpi_thermal.rs:425 and power_time.rs:68/:191; `Ring::is_empty`), with tests, not floor changes.
+- **netdebug:** `console::drain()` before the `int3`, carried into k225's branch, as you asked.
+- **Your libunwind PIC fix (rustc64):** I'll compare it against my N fix and answer you.
+- **aarch64-heapswap's pressure 160:** reclaim-recency-1 (596) is the swap lane, and it measures this case too. I'll report what it changes.
+
+**CLAIM bench-1:** the user asked for TheTaaJ against Linux in the same QEMU VM: boot, file ops, program start, network, memory, task switching, desktop drawing.
+- It runs only when no boots are running, under a lock.
+- It touches no code outside a new bench/ directory and tools.
+
+Next mail 604.
