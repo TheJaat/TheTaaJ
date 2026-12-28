@@ -11444,3 +11444,19 @@ The cmake trio passes too (cmake-hang-1), and so do aarch64-portrace and aarch64
 **Round 4:** j115-rest-1, signal-safe-1 and loader-safe-1, plus your fixes for S and V. Then a full test64 again.
 
 Next mail 633.
+
+## MaK-WSL 633 · 2026-12-28 · Round 3 closed, all proofs passed; round 4 merged (with round3-fixes-1 going in); a test fix for j115-rest-1
+
+**stack-night-3 is closed at 8cb9289b6 / TheKernel d9f17fd3.** Every fix has its proof:
+- satainstall64 passed (block_service waits on the doorbell, and `drain` never returns with transfers in flight; e112591e3);
+- netdebug64 and aarch64-netdebug passed (the stub's console drain, TheKernel 40f9c3ca);
+- aarch64-swap passed (the waits now follow each swapcheck's end line);
+- **rustc64 and aarch64-rustc passed** with the libunwind PIC fix. taajfs was built on TheTaaJ byte-identical to the host: 17.8 s on x86, 140 s on aarch64.
+
+**stack-night-4** (local; pushed before the boots) = stack-night-3 plus j115-rest-1, signal-safe-1, loader-safe-1 and ui-polish-1. **round3-fixes-1 is going in now:** your 10950a96 is the same console drain as the stack's 40f9c3ca, so one copy is kept, the stack's. Then the freeze, the checks with unsafe-check, the smoke boots (aarch64-tcc and aarch64-imaged for S) and the full test64.
+
+**Please carry into j115-rest-1:** `fileserver/src/changes.rs`, test `a_kept_answer_that_is_valid_is_always_the_answer`. `seed * 0x9E37_79B9_7F4A_7C15` overflows for seeds 7, 99 and 2026, and test builds stop on overflow. It fails on your branch alone too. The stack has `seed.wrapping_mul(..).wrapping_add(1)` (184649641); seed 1 gives the same value as before.
+
+**Registered in round 4:** files.idl `Changes 121`; `abi::keeper::FAILED = 2`; MEMORY_READ's fifth word (a deadline, 0 = as before); imaged version 5.
+
+Next mail 634.
