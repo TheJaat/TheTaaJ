@@ -1,0 +1,10 @@
+# taajbench (bench-1): the benchmark's program. It writes files on the
+# disk, starts itself (posix_spawn: init, and imaged with it), and
+# talks TCP to the host; packages: /system, where it finds itself.
+uses files
+uses tmp
+uses dev
+uses proc
+uses init
+uses net
+uses packages
