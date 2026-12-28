@@ -53,7 +53,12 @@
  *                    processes - us a round trip (two switches)
  *   pipe_thread      the same between two threads of one process
  *   yield            sched_yield in a loop, alone - ns a call
- *   getpid           getpid in a loop - ns a call
+ *   getpid           getpid in a loop - ns a call (the library's answer:
+ *                    TheTaaJ's libc keeps the number after the first
+ *                    ask, as glibc did before 2.25; musl asks each time)
+ *   getpid_syscall   the same as the system call itself, never a
+ *                    library's copy: the floor of every call - ns a call
+ *   clock_gettime    clock_gettime(CLOCK_MONOTONIC) in a loop - ns a call
  *   tcp_out          BIG MiB to the host, until it says it has all - MB/s
  *   tcp_in           BIG MiB from the host - MB/s
  *   tcp_rtt          64 bytes to the host's echo and back - median us
@@ -82,6 +87,9 @@
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
+#ifdef __linux__
+#include <sys/syscall.h>
+#endif
 
 extern char **environ;
 
@@ -574,13 +582,40 @@ static int switching(void)
     return 0;
 }
 
+/* getpid as the system call itself (spawn-fast-1), whatever the
+ * library keeps: Linux's syscall(2); TheTaaJ's PROCESS_ID (abi::call, 4)
+ * by the instruction, as its runtime makes it (user/src/lib.rs). */
+static long raw_getpid(void)
+{
+#if defined(__linux__)
+    return syscall(SYS_getpid);
+#elif defined(__x86_64__)
+    long result;
+    __asm__ volatile("syscall" : "=a"(result) : "a"(4L) : "rcx", "r11", "memory");
+    return result;
+#else
+    return getpid();
+#endif
+}
+
 static int syscall_cost(void)
 {
-    volatile pid_t sink = 0;
+    volatile long sink = 0;
     double start = now_us();
     for (int n = 0; n < GETPIDS; n++)
         sink += getpid();
     result("getpid", (now_us() - start) * 1e3 / GETPIDS, "ns");
+    start = now_us();
+    for (int n = 0; n < GETPIDS; n++)
+        sink += raw_getpid();
+    result("getpid_syscall", (now_us() - start) * 1e3 / GETPIDS, "ns");
+    struct timespec t;
+    start = now_us();
+    for (int n = 0; n < GETPIDS; n++) {
+        clock_gettime(CLOCK_MONOTONIC, &t);
+        sink += t.tv_nsec;
+    }
+    result("clock_gettime", (now_us() - start) * 1e3 / GETPIDS, "ns");
     return sink == 0;
 }
 

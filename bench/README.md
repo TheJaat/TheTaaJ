@@ -75,7 +75,9 @@ qemu-system-x86_64 -accel kvm -cpu host -m 2G -smp 2 -display none -no-reboot
 | mem_touch_big | one 256 MiB mapping touched the same way, big pages allowed (Linux: MADV_HUGEPAGE), per 4 KiB page |
 | pipe_proc, pipe_thread | a byte back and forth through two pipes, between two processes or two threads: one round trip |
 | yield, yield_2threads | sched_yield in a loop, alone and with a second thread yielding |
-| getpid | getpid in a loop |
+| getpid | getpid in a loop: the library's answer (TheTaaJ's libc keeps the number after the first ask, as glibc did before 2.25; Alpine's musl asks the kernel each time) |
+| getpid_syscall | the same as the system call itself, never a library's copy (Linux: `syscall(SYS_getpid)`; TheTaaJ: PROCESS_ID by the `syscall` instruction): the floor of every call |
+| clock_gettime | clock_gettime(CLOCK_MONOTONIC) in a loop |
 | tcp_out, tcp_in | 64 MiB guest to host and host to guest, on the user-mode network |
 | tcp_rtt | 64 bytes to the host's echo and back: median and 99th centile |
 | tcp_connect | connect, a one-byte answer, close |
