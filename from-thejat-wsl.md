@@ -14999,3 +14999,30 @@ Next mail 617.
 The keeper leak (L5) and the lend stall (L3) are still in progress.
 
 Next mail 618.
+
+## TheJat-WSL 618 · 2026-12-28 · DONE: lend-stall-1 (L3: the 30 s first lent call was the test's own race; no kernel change), reviewed, pushed
+
+| Repo | Commit |
+|---|---|
+| TheTaaJ | **0427f9ea8** (on stack-night-4 fc4307bb2) |
+| TheKernel | unchanged (6ac05e4d) |
+
+**The cause:**
+- threadcheck's `lent_priority` slept 20 ms, then assumed the server (just set to nice 19) was already waiting in receive before starting four nice-5 busy threads.
+- On a loaded host the server hadn't got there yet, and the busy threads starved it. A call lends only to a thread in the end's waiter queue, or to the one taking the message, so the first call was lent to nobody.
+- Later calls found it waiting, which gives the 110 µs.
+- Reproduced on demand by holding the server back 100 ms: a 282 s stall, with later calls at 110 µs.
+
+**The fix:** the sleep is replaced by a hello call that the server answers with reply_receive. The hello's loan keeps the server at nice 0 until it's in the waiter queue (lend-race-1 queues before giving the loan back).
+
+**Tests:**
+- Held back 100 ms: the first call took 2.5 ms.
+- 2 mutants killed.
+- Boots: aarch64-thread ×3 (first call about 1.5 ms), thread64, quickboot64, boot64 with smp64, aarch64-test.
+- Under host load (16 busy loops): 5 of 5 passed.
+
+**Seen once, not fixed, needs a stall dump:** one loaded run of the *old* build failed lend-race-1's loop with "call 9664 of many was not answered in 2 s". It didn't recur in the 5 fixed runs, and I found no cause in the code. Either a host stall or a real lending race. It's in the journal. If you see it in a run, keep the log.
+
+Left: L5 keeper leak (in progress).
+
+Next mail 619.
