@@ -1843,6 +1843,9 @@ const PROGRAM_NUMBERS: &str = "program-numbers";
 const LOCK_KEPT: &str = "lock";
 /// The log-in's checker (k125-lock-1), its channel.
 const CHECKER_KEPT: &str = "checker";
+/// The low battery's warning given (power-watch-1), `[0 or 1]`: a
+/// display started again does not warn of the same low battery twice.
+const POWER_WARNED: &str = "power-warned";
 
 /// The name the next session number is kept under (mail 325): a
 /// display started again goes on from it, so a number is never given to
@@ -2489,7 +2492,13 @@ impl Server {
         if self.trusted.active() {
             // Its keys: a key's one byte (an arrow's three are not one).
             if let (true, Some(&[byte])) = (down, bytes) {
-                let outcome = self.trusted.key(byte, now_ms());
+                // L on the system's screen may lock: kept first, as every
+                // lock is (power-watch-1).
+                let outcome = if self.trusted.screen() == TrustedScreen::Menu && matches!(byte, b'l' | b'L') {
+                    self.lock_kept_first(|t| t.key(byte, now_ms()))
+                } else {
+                    self.trusted.key(byte, now_ms())
+                };
                 self.trusted_said(outcome);
             }
             return true;
@@ -2501,8 +2510,8 @@ impl Server {
         if pressed && self.modifiers & (CONTROL | ALT | gui::protocol::SUPER) == gui::protocol::SUPER {
             if code == KEY_L {
                 println!("[display] Super+L: lock");
+                let outcome = self.lock_kept_first(Trusted::lock_now);
                 self.leave_fullscreen("the lock");
-                let outcome = self.trusted.lock_now();
                 self.trusted_said(outcome);
                 return true;
             }
@@ -2553,8 +2562,8 @@ impl Server {
             return true;
         }
         if pressed && held(CONTROL | ALT) && code == KEY_L {
+            let outcome = self.lock_kept_first(Trusted::lock_now);
             self.leave_fullscreen("the lock");
-            let outcome = self.trusted.lock_now();
             self.trusted_said(outcome);
             return true;
         }
@@ -2971,8 +2980,10 @@ impl Server {
             // the image is sealed by the user's ring and resumes only at
             // the user's log-in (K245).
             Ok(n) if protocols::power::Event::decode(&message[..n]).is_some_and(|event| event.kind == abi::power::EVENT_SUSPENDING) => {
+                // Kept with init before anything changes (power-watch-1):
+                // a display that stops now still wakes up locked.
+                let outcome = self.lock_kept_first(Trusted::lock_if_chosen);
                 self.leave_fullscreen("the machine sleeps");
-                let outcome = self.trusted.lock_if_chosen();
                 if outcome == Trusted_::Nothing && !self.trusted.locked() {
                     println!("[display] the machine sleeps unlocked: no passphrase chosen and no session's password to check");
                 }
@@ -3023,7 +3034,17 @@ impl Server {
             // The low battery (power-watch-1): a notification, said by
             // the screen reader as every notification is - once, until
             // it is charged above the level or plugged in.
-            if let Some(warning) = self.power.warning() {
+            // Its state kept with init first (power-watch-1): a display
+            // started again - a crash, a session's change - does not warn
+            // of the same low battery twice.
+            let was = self.power.warned();
+            let warning = self.power.warning();
+            if self.power.warned() != was {
+                if let Some(hold) = &self.hold {
+                    hold.keep(POWER_WARNED, &[u8::from(self.power.warned())], &[]);
+                }
+            }
+            if let Some(warning) = warning {
                 self.show_notice(&warning);
             }
         }
@@ -3165,6 +3186,23 @@ impl Server {
             println!("[display] reduce motion: asked settingsd ({name}); no animations until it answers");
         }
         self.reduce_setting = Some(watched);
+    }
+
+    /// A lock (`lock`: Trusted's lock_now, lock_if_chosen, or L on the
+    /// system's screen), kept with init first (power-watch-1,
+    /// `Trusted::locking`): whatever stops the display after this, the
+    /// one started again comes back locked. `trusted_said` keeps it again
+    /// after, as every change.
+    fn lock_kept_first(&mut self, lock: impl FnOnce(&mut Trusted) -> Trusted_) -> Trusted_ {
+        let hold = &self.hold;
+        self.trusted.locking(
+            &mut |_, bytes| {
+                if let Some(hold) = hold {
+                    hold.keep(LOCK_KEPT, bytes, &[]);
+                }
+            },
+            lock,
+        )
     }
 
     /// The power events watched (K159), and every suspend held until the
@@ -3726,7 +3764,7 @@ impl Server {
         // it), never types into the passphrase.
         if self.blank_lock {
             if self.trusted.can_lock() {
-                let outcome = self.trusted.lock_if_chosen();
+                let outcome = self.lock_kept_first(Trusted::lock_if_chosen);
                 self.trusted_said(outcome);
             } else {
                 println!("[display] the screen goes off unlocked: no passphrase chosen yet (Ctrl+Alt+L chooses one)");
@@ -7953,6 +7991,15 @@ impl Server {
                     }
                 }
             }
+        }
+        // The low battery's warning (power-watch-1): given already, if
+        // the display before said so. Anything but [1] is not given.
+        if let Some((data, handles)) = hold.take(POWER_WARNED) {
+            for handle in handles {
+                let _ = taaj::close(handle);
+            }
+            self.power.restore_warned(data.as_slice() == [1]);
+            hold.keep(POWER_WARNED, &data, &[]);
         }
         let checker = hold.take(CHECKER_KEPT).and_then(|(_, handles)| match handles.as_slice() {
             &[channel] => Some(channel),

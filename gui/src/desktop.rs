@@ -296,6 +296,18 @@ impl Power {
         })
     }
 
+    /// Whether the low battery's warning was given (and not re-armed):
+    /// what a display started again takes back (`restore_warned`), so
+    /// that it does not warn of the same low battery twice.
+    pub fn warned(&self) -> bool {
+        self.warned
+    }
+
+    /// The warning's state as a display before this one kept it.
+    pub fn restore_warned(&mut self, warned: bool) {
+        self.warned = warned;
+    }
+
     /// The low battery's warning (power-watch-1), to show as a
     /// notification: once when the charge is first at or below POWER_LOW
     /// on the battery; again only after it has been above it, or the
@@ -2294,6 +2306,18 @@ mod tests {
         p.apply(PowerEvent::Charge(u32::from(POWER_LOW)));
         assert!(p.low(), "at the level is low");
         assert!(p.warning().is_some(), "after being above: warned again");
+        // A display started again with the warning kept: not warned
+        // twice; with none kept: warned.
+        let mut kept = Power::default();
+        kept.restore_warned(p.warned());
+        kept.apply(PowerEvent::Source(true));
+        kept.apply(PowerEvent::Charge(9));
+        assert_eq!(kept.warning(), None, "warned again after a restart");
+        let mut fresh = Power::default();
+        fresh.restore_warned(false);
+        fresh.apply(PowerEvent::Source(true));
+        fresh.apply(PowerEvent::Charge(9));
+        assert!(fresh.warning().is_some());
         // Forgotten (power's watch closed) and told again: the warning
         // is kept, not given twice for the same low battery.
         p.forget();
