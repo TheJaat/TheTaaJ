@@ -153,17 +153,19 @@ struct Held {
     /// and keeper its channel and the handles given to it - for ever; a
     /// KEEP dropped, the namespace was lost at the next restart.
     owed: servicefile::backlog::Owed<(Vec<u8>, Vec<Handle>)>,
+    /// A keep refused for the owed list's bounds was said.
+    refused_said: bool,
 }
 
 impl Held {
     fn new(channel: Option<Handle>) -> Held {
-        let mut held = Held { channel, asked: Default::default(), known: Vec::new(), next: (taaj::ticks() << 16) | 1, owed: servicefile::backlog::Owed::new() };
+        let mut held = Held { channel, asked: Default::default(), known: Vec::new(), next: (taaj::ticks() << 16) | 1, owed: servicefile::backlog::Owed::new(), refused_said: false };
         held.ask(abi::keeper::LIST, "ns.", Asked::List);
         held
     }
 
     fn send(&self, op: u8, name: &str, data: &[u8], handles: &[Handle]) -> bool {
-        self.try_send(op, name, data, handles).is_ok()
+        Held::send_on(self.channel, op, name, data, handles).is_ok()
     }
 
     /// What is kept under `name` let go: now, or once init's queue has
@@ -190,11 +192,19 @@ impl Held {
                 Try::Full => {}
             }
         }
-        match self.owed.owe(name, op, taaj::ticks()) {
+        let handles = match &op {
+            Op::Keep((_, copies)) => copies.len(),
+            Op::Forget => 0,
+        };
+        match self.owed.owe(name, op, handles, taaj::ticks()) {
             Ok(Some((_, copies))) => close_all(&copies),
             Ok(None) => {}
             Err((_, copies)) => {
-                println!("[registry] {name} could not be kept: init's queue stayed full");
+                // Once until the owed list has emptied.
+                if !self.refused_said {
+                    self.refused_said = true;
+                    println!("[registry] {name} could not be kept: init's queue stayed full, and as many keeps as may wait wait already");
+                }
                 close_all(&copies);
             }
         }
@@ -224,10 +234,9 @@ impl Held {
                 close_all(&copies);
             }
         }
-    }
-
-    fn try_send(&self, op: u8, name: &str, data: &[u8], handles: &[Handle]) -> Result<(), Error> {
-        Held::send_on(self.channel, op, name, data, handles)
+        if self.owed.is_empty() {
+            self.refused_said = false;
+        }
     }
 
     fn send_on(channel: Option<Handle>, op: u8, name: &str, data: &[u8], handles: &[Handle]) -> Result<(), Error> {

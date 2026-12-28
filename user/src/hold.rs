@@ -31,6 +31,10 @@ type Payload = (Vec<u8>, Vec<Handle>);
 /// finds it twice: its lock's keeps and the served tree's).
 static OWED: crate::sync::Mutex<Owed<Payload>> = crate::sync::Mutex::new(Owed::new());
 
+/// A keep refused for the owed list's bounds was said; said again once
+/// the list has emptied.
+static REFUSED_SAID: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
 /// Overwrites `bytes` (a disk's key may be among what is kept).
 fn wipe(bytes: &mut [u8]) {
     for byte in bytes.iter_mut() {
@@ -105,6 +109,9 @@ impl Hold {
         for (sent, payload) in owed.flush(crate::ticks(), |name, op| self.send_op(name, op)) {
             let_go(payload, sent);
         }
+        if owed.is_empty() {
+            REFUSED_SAID.store(false, core::sync::atomic::Ordering::Relaxed);
+        }
     }
 
     /// The keeps and forgets owed, sent as far as init's queue has room:
@@ -144,7 +151,11 @@ impl Hold {
                 Try::Full => {}
             }
         }
-        match owed.owe(name, op, crate::ticks()) {
+        let handles = match &op {
+            Op::Keep((_, copies)) => copies.len(),
+            Op::Forget => 0,
+        };
+        match owed.owe(name, op, handles, crate::ticks()) {
             Ok(replaced) => {
                 if let Some(payload) = replaced {
                     let_go(payload, false);
@@ -204,7 +215,11 @@ impl Hold {
             return false;
         };
         if self.put(name, Op::Keep((data.to_vec(), copies))) == Put::Refused {
-            crate::println!("[hold] {name} could not be kept: init's queue stayed full");
+            // Once until the owed list is empty again: a burst refused is
+            // one line, not one a keep.
+            if !REFUSED_SAID.swap(true, core::sync::atomic::Ordering::Relaxed) {
+                crate::println!("[hold] {name} could not be kept: init's queue stayed full, and as many keeps as may wait wait already (and any more refused until they are sent)");
+            }
             return false;
         }
         true
@@ -301,9 +316,21 @@ impl Hold {
             self.flush_locked(&mut owed);
             match owed.owed(name) {
                 Some(Op::Forget) => return Ok(None),
-                // (A copy of its bytes: the caller's to wipe, as an
-                // answer's would be.)
-                Some(Op::Keep((data, copies))) => return Hold::copies(copies).map(|handles| Some((data.clone(), handles))),
+                // A copy of its bytes, the caller's - as init's answer's
+                // would be; not wiped here, as an answer is not. (The one
+                // secret kept, fs's disk key, is never taken here:
+                // `reopen_kept` asks for a log-in while it is owed.)
+                Some(Op::Keep((data, copies))) => {
+                    return match Hold::copies(copies) {
+                        Ok(handles) => Ok(Some((data.clone(), handles))),
+                        // Not "nothing kept": said, and an Err for
+                        // `take_answered`'s callers.
+                        Err(error) => {
+                            crate::println!("[hold] {name} is owed, but its handles could not be copied for its take ({error:?})");
+                            Err(error)
+                        }
+                    };
+                }
                 None => {}
             }
         }

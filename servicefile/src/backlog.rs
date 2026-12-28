@@ -152,10 +152,17 @@ pub const FIRST_WAIT: u64 = 1;
 /// The longest wait between two tries.
 pub const MOST_WAIT: u64 = 32;
 /// The most keeps owed at once: past it a keep is refused (and said),
-/// rather than handle copies piling up while init takes nothing. Forgets
-/// always go in - a forget dropped is a channel kept for ever - and are
-/// bounded by the names, one owed a name.
-pub const KEEPS_MAX: usize = 1024;
+/// rather than piling up while init takes nothing. Forgets always go in -
+/// a forget dropped is a channel kept for ever - and are bounded by the
+/// names, one owed a name.
+pub const KEEPS_MAX: usize = 256;
+/// The most handle copies the owed keeps hold in all: well below the
+/// kernel's HANDLES_MAX (1024 a process), so a service whose keeps wait
+/// still has room to make channels and copies (keeper-leak-1's third
+/// review: 128 keeps of 8 handles would have filled its table). Past it a
+/// keep is refused, as past KEEPS_MAX.
+pub const HANDLES_OWED_MAX: usize = 192;
+const _: () = assert!(HANDLES_OWED_MAX * 4 <= abi::HANDLES_MAX, "well below a process's handle table");
 
 /// What is owed under a name.
 #[derive(Debug, PartialEq, Eq)]
@@ -171,9 +178,13 @@ pub enum Op<P> {
 pub struct Owed<P> {
     /// Each name's place in `order`.
     places: BTreeMap<String, u64>,
-    order: BTreeMap<u64, (String, Op<P>)>,
+    /// Each owed op, by its place: its name, and the handle copies a
+    /// keep holds.
+    order: BTreeMap<u64, (String, Op<P>, usize)>,
     next_place: u64,
     keeps: usize,
+    /// The handle copies the owed keeps hold.
+    handles: usize,
     next_try: u64,
     wait: u64,
 }
@@ -186,7 +197,7 @@ impl<P> Default for Owed<P> {
 
 impl<P> Owed<P> {
     pub const fn new() -> Self {
-        Owed { places: BTreeMap::new(), order: BTreeMap::new(), next_place: 0, keeps: 0, next_try: 0, wait: 0 }
+        Owed { places: BTreeMap::new(), order: BTreeMap::new(), next_place: 0, keeps: 0, handles: 0, next_try: 0, wait: 0 }
     }
 
     pub fn is_empty(&self) -> bool {
@@ -199,39 +210,54 @@ impl<P> Owed<P> {
 
     /// What is owed under `name`, if anything.
     pub fn owed(&self, name: &str) -> Option<&Op<P>> {
-        self.places.get(name).and_then(|place| self.order.get(place)).map(|(_, op)| op)
+        self.places.get(name).and_then(|place| self.order.get(place)).map(|(_, op, _)| op)
     }
 
     /// The names owed, with what.
     pub fn iter(&self) -> impl Iterator<Item = (&str, &Op<P>)> {
-        self.order.values().map(|(name, op)| (name.as_str(), op))
+        self.order.values().map(|(name, op, _)| (name.as_str(), op))
+    }
+
+    /// The handle copies the owed keeps hold, in all.
+    pub fn handles(&self) -> usize {
+        self.handles
+    }
+
+    fn uncount(&mut self, op: &Op<P>, handles: usize) {
+        if matches!(op, Op::Keep(_)) {
+            self.keeps -= 1;
+            self.handles -= handles;
+        }
     }
 
     fn take(&mut self, name: &str) -> Option<Op<P>> {
         let place = self.places.remove(name)?;
-        let (_, op) = self.order.remove(&place)?;
-        if matches!(op, Op::Keep(_)) {
-            self.keeps -= 1;
-        }
+        let (_, op, handles) = self.order.remove(&place)?;
+        self.uncount(&op, handles);
         Some(op)
     }
 
     /// `op` owed under `name`, last, in place of whatever was owed under
     /// it - whose keep's payload is given back (Ok(Some)), for the caller
-    /// to let go. A keep with KEEPS_MAX owed is refused: Err(its payload),
-    /// and what was owed under the name stays.
-    pub fn owe(&mut self, name: &str, op: Op<P>, now: u64) -> Result<Option<P>, P> {
+    /// to let go. `handles`: the handle copies a keep holds. A keep past
+    /// KEEPS_MAX keeps or HANDLES_OWED_MAX handles (counting out a keep it
+    /// replaces) is refused: Err(its payload), and what was owed under
+    /// the name stays.
+    pub fn owe(&mut self, name: &str, op: Op<P>, handles: usize, now: u64) -> Result<Option<P>, P> {
         if let Op::Keep(payload) = op {
-            let replaces_keep = matches!(self.owed(name), Some(Op::Keep(_)));
-            if self.keeps >= KEEPS_MAX && !replaces_keep {
+            let (keeps, held) = match self.places.get(name).and_then(|place| self.order.get(place)) {
+                Some((_, Op::Keep(_), old)) => (self.keeps - 1, self.handles - old),
+                _ => (self.keeps, self.handles),
+            };
+            if keeps >= KEEPS_MAX || held + handles > HANDLES_OWED_MAX {
                 return Err(payload);
             }
-            return Ok(self.put(name, Op::Keep(payload), now));
+            return Ok(self.put(name, Op::Keep(payload), handles, now));
         }
-        Ok(self.put(name, op, now))
+        Ok(self.put(name, op, 0, now))
     }
 
-    fn put(&mut self, name: &str, op: Op<P>, now: u64) -> Option<P> {
+    fn put(&mut self, name: &str, op: Op<P>, handles: usize, now: u64) -> Option<P> {
         if self.order.is_empty() {
             self.wait = FIRST_WAIT;
             self.next_try = now + FIRST_WAIT;
@@ -242,11 +268,12 @@ impl<P> Owed<P> {
         };
         if matches!(op, Op::Keep(_)) {
             self.keeps += 1;
+            self.handles += handles;
         }
         let place = self.next_place;
         self.next_place += 1;
         self.places.insert(String::from(name), place);
-        self.order.insert(place, (String::from(name), op));
+        self.order.insert(place, (String::from(name), op, handles));
         old
     }
 
@@ -263,7 +290,7 @@ impl<P> Owed<P> {
     pub fn flush(&mut self, now: u64, mut send: impl FnMut(&str, &Op<P>) -> Try) -> Vec<(bool, P)> {
         let mut done = Vec::new();
         let mut sent_any = false;
-        while let Some((&place, (name, op))) = self.order.first_key_value() {
+        while let Some((&place, (name, op, _))) = self.order.first_key_value() {
             let tried = send(name, op);
             if tried == Try::Full {
                 self.wait = if sent_any { FIRST_WAIT } else { (self.wait * 2).clamp(FIRST_WAIT, MOST_WAIT) };
@@ -271,10 +298,10 @@ impl<P> Owed<P> {
                 break;
             }
             sent_any |= tried == Try::Sent;
-            let (name, op) = self.order.remove(&place).expect("first");
+            let (name, op, handles) = self.order.remove(&place).expect("first");
             self.places.remove(&name);
+            self.uncount(&op, handles);
             if let Op::Keep(payload) = op {
-                self.keeps -= 1;
                 done.push((tried == Try::Sent, payload));
             }
         }
@@ -484,9 +511,9 @@ mod tests {
     fn owed_wait_in_order_once_a_name_and_back_off() {
         let mut owed: Owed<u32> = Owed::new();
         assert_eq!(owed.deadline(), None);
-        assert_eq!(owed.owe("watch.1", Op::Forget, 100), Ok(None));
-        assert_eq!(owed.owe("live.2", Op::Forget, 101), Ok(None));
-        assert_eq!(owed.owe("watch.1", Op::Forget, 102), Ok(None));
+        assert_eq!(owed.owe("watch.1", Op::Forget, 0, 100), Ok(None));
+        assert_eq!(owed.owe("live.2", Op::Forget, 0, 101), Ok(None));
+        assert_eq!(owed.owe("watch.1", Op::Forget, 0, 102), Ok(None));
         assert_eq!(owed.len(), 2);
         assert_eq!(owed.owed("watch.1"), Some(&Op::Forget));
         assert_eq!(owed.owed("live.3"), None);
@@ -516,7 +543,7 @@ mod tests {
         assert!(owed.is_empty());
         assert_eq!(owed.deadline(), None);
         // A new burst starts at FIRST_WAIT again; refused for good: gone.
-        owed.owe("port.4", Op::Forget, 400).unwrap();
+        owed.owe("port.4", Op::Forget, 0, 400).unwrap();
         assert_eq!(owed.deadline(), Some(401));
         assert!(owed.flush(401, |_, _| Try::Failed).is_empty());
         assert!(owed.is_empty());
@@ -529,13 +556,13 @@ mod tests {
     #[test]
     fn the_newest_under_a_name_takes_the_place_of_the_older() {
         let mut owed: Owed<u32> = Owed::new();
-        assert_eq!(owed.owe("key", Op::Forget, 1), Ok(None));
-        assert_eq!(owed.owe("watch.9", Op::Forget, 1), Ok(None));
-        assert_eq!(owed.owe("key", Op::Keep(7), 1), Ok(None));
-        assert_eq!(owed.owe("node", Op::Keep(8), 1), Ok(None));
-        assert_eq!(owed.owe("node", Op::Forget, 1), Ok(Some(8)), "the keep's payload given back");
-        assert_eq!(owed.owe("sock", Op::Keep(1), 1), Ok(None));
-        assert_eq!(owed.owe("sock", Op::Keep(2), 1), Ok(Some(1)));
+        assert_eq!(owed.owe("key", Op::Forget, 0, 1), Ok(None));
+        assert_eq!(owed.owe("watch.9", Op::Forget, 0, 1), Ok(None));
+        assert_eq!(owed.owe("key", Op::Keep(7), 0, 1), Ok(None));
+        assert_eq!(owed.owe("node", Op::Keep(8), 0, 1), Ok(None));
+        assert_eq!(owed.owe("node", Op::Forget, 0, 1), Ok(Some(8)), "the keep's payload given back");
+        assert_eq!(owed.owe("sock", Op::Keep(1), 0, 1), Ok(None));
+        assert_eq!(owed.owe("sock", Op::Keep(2), 0, 1), Ok(Some(1)));
         let mut sent = vec![];
         let done = owed.flush(2, |name, op| {
             sent.push((String::from(name), matches!(op, Op::Keep(_))));
@@ -549,18 +576,18 @@ mod tests {
     fn keeps_are_bounded_forgets_are_not() {
         let mut owed: Owed<usize> = Owed::new();
         for n in 0..KEEPS_MAX {
-            assert_eq!(owed.owe(&format!("k.{n}"), Op::Keep(n), 0), Ok(None));
+            assert_eq!(owed.owe(&format!("k.{n}"), Op::Keep(n), 0, 0), Ok(None));
         }
-        assert_eq!(owed.owe("one.more", Op::Keep(9), 0), Err(9));
-        assert_eq!(owed.owe("k.3", Op::Keep(99), 0), Ok(Some(3)), "in place of one owed: no more owed");
-        assert_eq!(owed.owe("k.4", Op::Forget, 0), Ok(Some(4)));
-        assert_eq!(owed.owe("one.more", Op::Keep(9), 0), Ok(None), "a place freed");
+        assert_eq!(owed.owe("one.more", Op::Keep(9), 0, 0), Err(9));
+        assert_eq!(owed.owe("k.3", Op::Keep(99), 0, 0), Ok(Some(3)), "in place of one owed: no more owed");
+        assert_eq!(owed.owe("k.4", Op::Forget, 0, 0), Ok(Some(4)));
+        assert_eq!(owed.owe("one.more", Op::Keep(9), 0, 0), Ok(None), "a place freed");
         // At the bound, a keep where a forget is owed: refused, and the
         // forget stays owed (keeper must still let the old record go).
-        assert_eq!(owed.owe("k.4", Op::Keep(44), 0), Err(44));
+        assert_eq!(owed.owe("k.4", Op::Keep(44), 0, 0), Err(44));
         assert_eq!(owed.owed("k.4"), Some(&Op::Forget));
         for n in 0..5000 {
-            assert_eq!(owed.owe(&format!("f.{n}"), Op::Forget, 0), Ok(None));
+            assert_eq!(owed.owe(&format!("f.{n}"), Op::Forget, 0, 0), Ok(None));
         }
         assert_eq!(owed.len(), KEEPS_MAX + 5001);
         // Refused for good: the payload given back, not sent.
@@ -570,8 +597,31 @@ mod tests {
         assert!(owed.is_empty());
         // Sent, they no longer count: the bound is whole again.
         for n in 0..KEEPS_MAX {
-            assert_eq!(owed.owe(&format!("again.{n}"), Op::Keep(n), 2), Ok(None));
+            assert_eq!(owed.owe(&format!("again.{n}"), Op::Keep(n), 0, 2), Ok(None));
         }
+    }
+
+    /// The handle copies owed keeps hold are bounded well below a
+    /// process's handle table: 8-handle keeps stop at 24, not 128.
+    #[test]
+    fn the_handles_owed_keeps_hold_are_bounded() {
+        let mut owed: Owed<usize> = Owed::new();
+        let fit = HANDLES_OWED_MAX / 8;
+        for n in 0..fit {
+            assert_eq!(owed.owe(&format!("w.{n}"), Op::Keep(n), 8, 0), Ok(None));
+        }
+        assert_eq!(owed.handles(), fit * 8);
+        assert_eq!(owed.owe("one.more", Op::Keep(1), 1, 0), Err(1), "one handle past the bound");
+        assert_eq!(owed.owe("bytes.only", Op::Keep(2), 0, 0), Ok(None), "a keep with no handles still fits");
+        // In place of an owed keep: its handles counted out first.
+        assert_eq!(owed.owe("w.0", Op::Keep(100), 8, 0), Ok(Some(0)));
+        assert_eq!(owed.owe("w.1", Op::Keep(101), 9, 0), Err(101), "one more than the keep it replaces");
+        assert_eq!(owed.owe("w.1", Op::Forget, 0, 0), Ok(Some(1)));
+        assert_eq!(owed.handles(), fit * 8 - 8);
+        assert_eq!(owed.owe("one.more", Op::Keep(3), 8, 0), Ok(None), "the forget's place freed its handles");
+        // Sent or refused, their handles no longer count.
+        owed.flush(1, |name, _| if name == "w.2" { Try::Failed } else { Try::Sent });
+        assert_eq!(owed.handles(), 0);
     }
 
     #[test]
