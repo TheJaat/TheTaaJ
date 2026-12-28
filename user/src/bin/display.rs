@@ -8831,6 +8831,11 @@ fn main() -> i64 {
         // or one not seen (window-frames-1): only while one waits, so a
         // display with no request waiting is not woken by them.
         let due = server.frames_due().map_or(due, |at| due.min(at));
+        // And the hold's forgets init had no room for (keeper-leak-1).
+        if let Some(hold) = server.hold.as_ref().filter(|hold| hold.forgets_deadline().is_some_and(|when| taaj::ticks() >= when)) {
+            hold.flush_forgets();
+        }
+        let due = server.hold.as_ref().and_then(taaj::hold::Hold::forgets_deadline).map_or(due, |at| due.min(at));
         let next = Some(next.map_or(due, |at| at.min(due)));
         // Until something comes - or a held key's next repeat (K116).
         match next {

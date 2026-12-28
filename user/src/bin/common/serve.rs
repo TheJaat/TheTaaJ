@@ -2467,6 +2467,11 @@ pub fn serve_extra<'a, S: Store>(
         if service.owed.due(taaj::ticks()) {
             flush_keeps(&mut service);
         }
+        // And the watches', live queries', ports' and paged objects'
+        // forgets it had no room for (keeper-leak-1: `Hold::forget`).
+        if let Some(hold) = service.hold.as_ref().filter(|hold| hold.forgets_deadline().is_some_and(|when| taaj::ticks() >= when)) {
+            hold.flush_forgets();
+        }
         if service.store.over() {
             println!("[{name}] the disk answers again: ending, for the next one to use it");
             return 4;
@@ -2530,7 +2535,7 @@ pub fn serve_extra<'a, S: Store>(
             return CANNOT_WRITE;
         }
         let rings_ready = any_ready.then(taaj::ticks);
-        let until = wait.into_iter().chain(deferred).chain(power_try.map(|(when, _)| when)).chain(service.keep.look_at).chain(linger).chain(idle).chain(rings_ready).chain(service.owed.deadline()).min();
+        let until = wait.into_iter().chain(deferred).chain(power_try.map(|(when, _)| when)).chain(service.keep.look_at).chain(linger).chain(idle).chain(rings_ready).chain(service.owed.deadline()).chain(service.hold.as_ref().and_then(|hold| hold.forgets_deadline())).min();
         // A ready ring's turn, once the port has had EVENTS_PER_RING
         // while it waited (the review: served only when the port had
         // nothing, a ring starved while other clients kept it busy).

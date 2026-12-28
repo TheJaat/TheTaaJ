@@ -2416,6 +2416,12 @@ fn run(link: Option<Handle>, shell_keys: Handle, text: Handle, mut place: Place,
             held |= !pane.keys.is_empty();
         }
         let deadline = if held { taaj::ticks() + 1 } else { u64::MAX };
+        // And the hold's forgets init had no room for (keeper-leak-1).
+        let hold = shells.as_ref().map(|shells| &shells.hold);
+        if let Some(hold) = hold.filter(|hold| hold.forgets_deadline().is_some_and(|when| taaj::ticks() >= when)) {
+            hold.flush_forgets();
+        }
+        let deadline = deadline.min(hold.and_then(taaj::hold::Hold::forgets_deadline).unwrap_or(u64::MAX));
         // Or when the screen reader's text is due.
         let deadline = deadline.min(spoken.as_ref().and_then(Spoken::due).unwrap_or(u64::MAX));
         // The other panes' text written down (term-4), when it is due -
