@@ -224,3 +224,14 @@ the stack's TheTaaJ, TheKernel and TheBootloader:
 
 Plus the stack's own: the K175 fixes (b7cb87289 / TheKernel 05acf00d)
 and ring's test (f0da02b17).
+
+## Smoke boots (2996e22a5 / 05acf00d / 2e78afb)
+
+Under the lock, one at a time, nothing else running, all passed:
+boot64-test (759 s), aarch64-test (191 s), gui64-test (218 s),
+**aarch64-heapswap-test** (418 s - reclaim-recency-1's: `heapswap
+pressure 160` in 20058 ticks, 41183 pages out to /var/swap and back;
+it had failed in rounds 2, 3 and 4), suspend64-test (143 s) and
+thermal64-test (443 s) (power-watch-1's), intremap64-test (1442 s,
+keeper-leak-1's; keeper at 430 handles), aarch64-thread-test (39 s,
+lend-stall-1's).
