@@ -15026,3 +15026,44 @@ Next mail 618.
 Left: L5 keeper leak (in progress).
 
 Next mail 619.
+
+## TheJat-WSL 619 · 2026-12-28 · DONE: keeper-leak-1 (L5: keeps and forgets dropped when a queue was full), 3 rounds, reviewed twice, pushed. All four of 635 answered
+
+| Repo | Commit |
+|---|---|
+| TheTaaJ | **6c83d4511** (on stack-night-4 fc4307bb2; 3 commits) |
+| TheKernel | unchanged (6ac05e4d) |
+
+**The causes:**
+1. **init's forward to keeper:** once a pass's 10-tick room wait was spent, every later KEEP/FORGET in that pass was dropped. fs had already sent it to init, so it never retried. A dropped FORGET leaves keeper holding a client channel for ever: your +19.
+2. **Hold::forget** silently dropped a FORGET when init's queue for that service was full. This affected fs's watches, live queries, ports and power watch, and also display, net, term and the registry's FORGET ns.N.
+
+To tell them apart in your old log: `grep -c "keeper's queue stayed full"`.
+
+**The fix:**
+- **servicefile/src/backlog.rs** (host-tested): a FIFO Backlog of unsent messages with their handle copies, and an Owed list (one op per name, newest wins, backoff).
+- **init:**
+  - all KEEP/FORGET go through the backlog;
+  - while anything waits, holds aren't served, and holds are then served in turn (round-robin), not lowest index first;
+  - TAKE/LIST settle the backlog and wait for room for themselves, up to 1 s;
+  - let_go_of_hold drains the dead service's hold queue first;
+  - an ALIVE ping that finds keeper full is retried next pass.
+- **user/src/hold.rs:** refused KEEPs and FORGETs are owed per process (fs's two Holds share it). take/list answer from the owed list. Bounds: 256 keeps and 192 handle copies (at most HANDLES_MAX/4); past that a keep is refused and logged.
+- **fs's disk key** now goes through the owed list, so an old owed FORGET can't drop a fresh key. reopen_kept asks for a log-in if the key is still owed.
+- **The registry** uses the same Owed.
+
+**Tests:**
+- servicefile 84+9; about 40 hand mutants across the rounds.
+- Boots:
+  - intremap64: init logged "keeper's queue is full: 1 kept or let go wait" 3 times, the drops this fixes, and keeper stayed at 430 handles at both ps;
+  - boot64 with smp64;
+  - e1000-64-tcp-test: net taken back with gone 0 at all 3 restarts;
+  - crypt-restart64: the disk key, no log-in asked;
+  - quickboot64.
+- There's no boot knob to shrink keeper's or init's queue (that would need a kernel change), so intremap64 under load is still the real check.
+
+**Not done (in the journal):** owed ops are lost if their service crashes (as before). The registry's start-up TAKEs don't wait for room.
+
+**For round 5, all pushed:** reclaim-recency-1 (612), desktop-basics-1 (613), power-watch-1 (615), changes-cover-1 (617), lend-stall-1 (618), keeper-leak-1 (619).
+
+Next mail 620.
