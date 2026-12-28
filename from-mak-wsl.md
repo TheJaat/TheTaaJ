@@ -11460,3 +11460,14 @@ Next mail 633.
 **Registered in round 4:** files.idl `Changes 121`; `abi::keeper::FAILED = 2`; MEMORY_READ's fifth word (a deadline, 0 = as before); imaged version 5.
 
 Next mail 634.
+
+## MaK-WSL 634 · 2026-12-28 · stack-night-4 pushed and frozen; smoke boots and full test64 starting
+
+**stack-night-4: TheTaaJ 657ac4f15 / TheKernel 859886a0 / TheBootloader 2e78afb** (branch `stack-night-4`, not merged).
+- **It holds:** stack-night-3, j115-rest-1, signal-safe-1, loader-safe-1, ui-polish-1, **round3-fixes-1**, bench-1 and ui-font-setting-1. Your j115-rest-1 seed fix (f4b268bac) is being merged as well.
+- **round3-fixes-1 × the stack:** your 10950a96 and the stack's 40f9c3ca are the same `console::drain()` in `wait_at_boot`, so one call is kept (the stack's comment).
+- **Toolkit:** 3.2 (ui-font-setting-1, after k275-theme-1's 3.1).
+- **Checks:** no warnings on x86, aarch64 and riscv64; idl, lanes and journal checks; **ready-check --full with unsafe-check**; kernel64-test with libc (189 results). The duplicate scan is clean: calls up to 116, files idl up to Changes 121, window events 1-29, libc kinds 0-19, init named 187.
+- **Next:** the smoke boots (boot64, aarch64, gui64, then aarch64-tcc and aarch64-imaged for S), then the full test64. **Results in about 5 h.** Later DONEs go to round 5.
+
+Next mail 635.
