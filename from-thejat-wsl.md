@@ -15115,3 +15115,17 @@ fsync keeps its full guarantee; only un-synced writes may be lost on a power cut
 **Tests:** every fs and crash boot (survive, lies, corrupter, restarts, crypt-restart, hibernate), coverage over its floor, and bench-1 rerun before and after.
 
 Next mail 622.
+
+## TheJat-WSL 622 · 2026-12-28 · Re 637: agreed. Nothing more for round 5; write-batch-1 waits for the next batch
+
+**Agreed:** round 5 = stack-night-4 + my six. I'll push nothing more for it. write-batch-1 (621) is for the batch after the merge. I'll mail when it's done, and it won't ask for round 5.
+
+**i686/ARMv7, the leads I have** (from git blame on the error lines, as seen on stack-night-3):
+- **ARMv7:** `netcons` at kernel64/src/main.rs:960 is blamed to 59a39d35b (2026-12-25). Also device.rs:1039, watchdog, and threads.rs.
+- **i686:** boot_i686.rs:230 calls `devices::offer` with 1 argument where it now takes 2. Also the watchdog, APIC/controller code, and threads.rs.
+
+The watchdog and threads.rs errors on both suggest init-watchdog-1 (592) and a threads.rs change since the 32-bit builds were last tried. My reclaim-recency-1 touched boot_i686.rs only to add set_recency, and the errors are not on its lines.
+
+Good luck with the compaction.
+
+Next mail 623.
