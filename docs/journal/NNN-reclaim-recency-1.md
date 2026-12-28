@@ -1,4 +1,4 @@
-# reclaim-recency-1: reclaim keeps a page that was used since its clock's hand last came by - one hand round all paged objects, the accessed bits read and cleared in every mapping, one shootdown per process and turn of the hand; a few looks per page wanted; swapd answers page-ins before it writes; NAMES_AT_HEAPS still off
+# reclaim-recency-1: reclaim keeps a page that was used since its clock's hand last came by - one hand round all paged objects, the accessed bits read and cleared in every mapping, one shootdown per process and turn of the hand; a few looks per page wanted; swapd answers page-ins before it writes; recency only where the hardware sets the bit; NAMES_AT_HEAPS still off
 
 *Journal entry · TheJat-WSL, 2026-12-27. On stack-night-3 (767bf285d; TheKernel 6149e92d). init-watchdog-1's "Not done": reclaim with recency, so that the services' heaps may be swapped again (`taaj::NAMES_AT_HEAPS`). TheKernel: `kernel64/src/memory/clock.rs` (new), `kernel64/src/memory/mod.rs`, `kernel64/src/reclaim.rs`, `kernel64/src/process.rs` (`Young`, `accessed_in`, `maps_paged_at`), `kernel64/src/paging.rs` (`Format::accessed_bit`, `take_accessed`, `mark_accessed`), `kernel64/src/arch/aarch64/vectors.rs`, `kernel64/src/arch/riscv64/traps.rs`. TheTaaJ: `user/src/lib.rs` (`NAMES_AT_HEAPS`'s comment only). Second round (Round 2 below): TheKernel `memory/clock.rs`, `reclaim.rs`, `memory_object.rs` (`Paged::present`, `FILL_ROOM`), `channel.rs` (`Channel::room`), `ipc.rs` (`kernel_room`), `process.rs`, `arch/riscv64/traps.rs`; TheTaaJ `swapkeep/src/order.rs` (new), `swapkeep/src/lib.rs`, `user/src/bin/swapd.rs`, `user/src/lib.rs`.*
 
@@ -145,7 +145,8 @@ So with the heaps in swap, swapcheck takes 4-6 times as long as with them off, a
 
 ## Not done
 
-- **AArch64 under TCG** (first round: 15-45% slower): the second round's cuts (Round 2) bring a reclaim's looks from hundreds to about one; see Measured for where swapcheck's time stands.
+- **AArch64 under TCG** (first round: 15-45% slower): the second round's cuts brought a reclaim's looks from hundreds to about one, and the rest was the recency's faults; Round 3 turns recency off where the CPU does not set the flag itself, and the base's median is met.
+- **RISC-V with both Svadu and Svade:** taken as faulting. Asking the firmware to turn hardware updating on (SBI FWFT) would let such a hart use recency too.
 - **NAMES_AT_HEAPS on.** swapd now serves page-ins first and the kernel keeps room for them (Round 2), and it still fails: each page-in of a swapped heap is one read through the file service. Reading a heap ahead, swapd reading while it writes, or `swap no` for the services init pings - for the owner's decision.
 - **x86 maps a page just filled with A clear** (the review): until its toucher runs again it looks unused. AArch64 and RISC-V map with AF and A set. Setting A in x86's fill would make them alike; it is the fill path, another lane's.
 - **AArch64: no `dsb ishst` between clearing AF and the broadcast TLBI** (the review). A walk racing the TLBI could keep AF set in the TLB; the page then looks unused once and is taken early, and refaults. Safe; a barrier at the start of `Young::forget` on AArch64 would close it.
@@ -178,6 +179,40 @@ Asked after the first round: cut what a reclaim costs (AArch64 was slower), have
 
 **5. Noted, not changed:** x86 maps a page just filled with A clear (Not done); the fill path is another lane's.
 
+## Round 3: recency only where the hardware sets the bit
+
+The final round 2 code, measured again without counters (base and branch in turn, under the measurement lock), left AArch64 under TCG clearly slower. First swapcheck 160, ticks:
+
+| Kernel | Runs | n | Median |
+|---|---|---|---|
+| stack-night-3 | 26403, 23055, 21568, 23321, 19809, 20278, 21216, 21219 | 8 | 21394 |
+| round 2 (final) | 22229, 29161, 26254, 27985, 24769, 31922 | 6 | 27120 |
+
+Only 4 of the 48 pairs have the base slower. A reclaim there looks at about one page, so it is not the reclaim's loop. It is the recency itself on a CPU that does not set the access flag: every page whose flag reclaim cleared costs an access flag fault at its next use, and the shootdowns with it, all of which TCG makes dear.
+
+**The decision (the coordinator's):** recency only where the hardware sets the accessed bit for nothing; in turn, as before, where each first use after a clear is a fault.
+- **x86:** on (the CPU sets A).
+- **AArch64:** `ID_AA64MMFR1_EL1.HAFDBS` read at boot (`aarch64::hardware_access_flag`). 1 or more: `TCR_EL1.HA` set on the boot CPU before the others start, which copy its TCR, and recency on (`arch::mmu::hardware_access_flag_on`). 0 (cortex-a72): off.
+- **RISC-V:** on with Svadu, and not Svade as well (`clock::riscv_hardware_accessed`, the tree's ISA extensions, `devicetree::Riscv::svadu`/`svade`). With both, the behaviour is `menvcfg.ADUE`'s, which the kernel does not ask the firmware about: taken as faulting. QEMU's `virt` lists Svadu alone, so riscv64-test runs the on path.
+- **ARMv7 (LPAE) and the TLB-filled ports:** in turn, as before.
+- `clock::set_recency` at boot, said once: `[memory] reclaim: recency on (hardware accessed bit): ...` or `... recency off (no hardware accessed bit): pages go in turn`. Off, `Young::used` returns at once: no bit is cleared, so no access fault comes of reclaim.
+- Kept on every architecture: the look budget, swapd's FILL-first order, `can_store`'s reserve, held up.
+
+**Measured** (AArch64 under TCG, cortex-a72, so the off path; base and branch in turn under the measurement lock, no counters, the same user build and disk). First swapcheck 160, ticks:
+
+| Kernel | Runs | Median |
+|---|---|---|
+| stack-night-3 | 29956, 22021, 19913, 27952 | 24987 |
+| round 3 (recency off here) | 30213, 23456, 22952, 23561 | 23509 |
+
+The branch's median is now the base's within noise, a little below it. Another lane's large build ran during the first pair, which shows in both runs. As before, the test failed mostly in its last step, on both kernels: base 3 of 4, branch 4 of 4.
+
+- **The on path on AArch64** (QEMU `-cpu max`, FEAT_HAFDBS; not a speed target, TCG emulates the walker's update): the boot says `recency on (hardware accessed bit)`; swapcheck 160 in 25687 and 25787 ticks, every page as written.
+- **aarch64-heapswap-test:** passed, `pressure 160` in 19513 ticks (24078 in a run beside a timing run).
+- **RISC-V** (QEMU `virt` lists Svadu): `recency on` in every riscv64-test boot. **x86:** `recency on`.
+
+Host tests: kernel64 1381 passed - `aarch64::hardware_access_flag` (HAFDBS 0, 1, 2, the fields above), `clock::riscv_hardware_accessed`, `set_recency`, the tree's Svadu. Four mutants, all killed: HAFDBS 2 needed; Svade ignored; recency never set; Svadu not read from the tree.
+
 ## The goals
 
 Each page is kept for being used, not for where its object sits in a list; no new lock order; the architectures without the bit lose nothing they had. And NAMES_AT_HEAPS is left off because the numbers say so, with what is left written down.
@@ -208,6 +243,8 @@ Boots of this branch (KVM, under the shared boot slots). The second round's fina
 | aarch64-heapswap-test | Passed (367 s): `pressure 160` in 16521 ticks, which on MaK's round-3 base had not finished in 300 s. |
 | ARMv7 | Not built or booted: its tables keep no bit read here (`accessed_bit` is None for LPAE), so it takes pages in turn, round the one hand. |
 
+Round 3's boots (recency by hardware): aarch64-swap-test as in Round 3's Measured (fails in its last step, as the base does); aarch64-swaplimit-test passed (422 s); aarch64-heapswap-test passed (406 s, `pressure 160` in 19513 ticks); riscv64-test passed (273 s, recency on); swap64-test passed (206 s); quickboot64-test passed.
+
 The first round's boots: swap64-test passed six times; memmanager64, screenoff64, boot64, riscv64 and quickboot64 passed; aarch64-swap-test failed three times (the base two of three); aarch64-swaplimit-test passed.
 
 Host tests of the second round: kernel64 `cargo test --release --lib` 1378 passed (memory::clock 18); swapkeep 17 passed (order 4). Mutants of the second round's logic: 14 by hand, all killed. Nine are in clock.rs: the budget always, or never; pages not in memory looked at; the first object revisited in whole, or not rested at; a hand past the end used; held up not kept, kept one round only, or set when the want was met. Five are in order.rs: never written at once; FILLs never making a write; FILLs counted with nothing waiting; nothing written at a round's end; the count not reset at a write. `Hand::next`, `Paged::present` and swapd's loop are kernel- or target-only code: the boots tested them.
@@ -218,4 +255,5 @@ Reviewed: the whole diff, by a second reader as well.
 - No frame is freed while mapped: a page whose bit was cleared is kept in that sweep, and an evicted one goes through `unmap_paged`'s own shootdown.
 - The access fault paths cannot loop: the bit is set, or the fault goes on as before.
 - The other points are in Not done.
+- Round 3: the detection read twice over (HA set only where HAFDBS says so, before the other CPUs copy TCR_EL1; the bit is RES0 without it); no second reader.
 - Round 2, reviewed by a second reader: one serious finding, held up flickering with the look budget (Bugs 6 and 7), fixed and tested. Found correct: the cached frame in `look` (a stale frame is caught by `begin_eviction`'s frame), `next`'s loop and cache, the revisit, `OBJECTS` (cleared outside its lock), `can_store`'s reserve, the cfg list of `Young::used`, the RISC-V reset, and swapd: every round of the main loop ends in `round_done`, and the failing, refusing, parked and ended-session paths still write, give back or drop what is kept.
