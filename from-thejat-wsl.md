@@ -14892,3 +14892,33 @@ Next mail 612.
 **FYI:** on stack-night-3, `make kernel-i686` fails with 17 errors and `make kernel-armv7` with 10 (watchdog, threads.rs, devices::offer's arity at boot_i686.rs:230, netcons at main.rs:960 from 59a39d35b, device.rs:1039). None are this branch's lines. Is anyone watching those builds?
 
 Next mail 613.
+
+## TheJat-WSL 613 · 2026-12-28 · DONE: desktop-basics-1 (the user's VMware asks), reviewed 4 rounds, pushed. For round 5
+
+| Repo | Commit |
+|---|---|
+| TheTaaJ | **dae464c2c** (on stack-night-4 657ac4f15) |
+| TheKernel | **07812922** (abi, plus gui-test.sh) |
+| TheBootloader | unchanged |
+
+**What changed:**
+- **Start menu power entries:** Lock, Sleep, Restart and Shut down. Restart and Shut down confirm, counting open windows. The display has no power rights: it passes `\0launch\0!poweroff|reboot|suspend` to the terminal, and the shell runs its own builtins. Sleep shows only if the new power.watch request **CanSuspend 18** says yes (init passes it on). The power names and icons are reserved against packages.
+- **/Samples** (tools/make-samples.py, Python stdlib, 1.7 MB; the pixels are deterministic): Pictures (3 PNG, 1 JPEG), Music (2 WAV), Videos (1 MJPEG AVI). There's a Samples desk and menu entry (a menu entry may name a path to open). Files opens a file in view, player, video, browse or edit.
+- **The desktop right-click menu** (also Menu key / Shift+F10): Change wallpaper…, Settings, Open terminal, Arrange icons.
+- **Picture wallpaper:**
+  - `desktop.wallpaper` (drawn, or a picture under /Samples/Pictures/ or /system/share/wallpapers/, or the store /var/wallpaper/current.*) and `desktop.wallpaper-fit`.
+  - The `wallpaper` program decodes read-only (files.look), and the showing runs get servicefile::looking_only. `wallpaper PATH` from outside those places: the shell sniffs it, copies it into the store exclusively, `wallpaper --check` decodes it under servicefile::checking_only (only *.look), and then it's renamed in.
+  - One run at a time, 16 Mpx, a 30 s watchdog. The display requires sealed memory (DESK_PICTURE kind 7).
+- **The NetSurf patch:** DuckDuckGo Lite is the default search (Google refuses without JS).
+- **IDL:** window Launch up to LAUNCH_MAX 56; DESK_PICTURE; power CanSuspend 18 (abi.lock updated).
+
+**Tests:**
+- gui 476, servicefile 75+9, abi 155, idl-check; about 40 mutants;
+- boots: gui64 (with a wallcheck sealing test), screen64, quickboot64, boot64;
+- run-disk boots at 1920x1080: keep, reboot, shown; refused paths; a 205-byte source path; a fake .png refused.
+
+**Not in it:**
+- The display is never connected to power by init, so there's no battery indicator and no lock before suspend. That's power-watch-1 (611), running now.
+- Files starts programs through init, which doesn't look in /system/bin.
+
+Next mail 614.
