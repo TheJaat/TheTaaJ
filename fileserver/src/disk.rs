@@ -891,6 +891,10 @@ impl<D: BlockDevice> Store for DiskStore<D> {
         u64::from(self.volume.free_blocks()) * taajfs::format::BLOCK_SIZE as u64
     }
 
+    fn committed_generation(&self) -> Option<u64> {
+        Some(u64::from(self.volume.superblock().generation))
+    }
+
     fn sync(&mut self) -> Result<(), Status> {
         self.volume.flush().map_err(status)
     }

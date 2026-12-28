@@ -1886,6 +1886,13 @@ pub trait Store {
     fn free_for_writes(&self) -> u64 {
         u64::MAX
     }
+    /// The number of the last commit on the disk, for a store that has
+    /// one (TaajFS's superblock generation): a mark of held writes
+    /// carries it, so a later commit - by anyone - makes the mark stale
+    /// (write-batch-1, `writeback::HELD_MARK`).
+    fn committed_generation(&self) -> Option<u64> {
+        None
+    }
     /// Reads of the store's block cache so far, if it has one: from
     /// memory, and from the disk (the file service's times).
     fn cache_counts(&self) -> Option<(u64, u64)> {

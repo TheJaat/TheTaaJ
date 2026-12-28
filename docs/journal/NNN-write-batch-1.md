@@ -1,6 +1,6 @@
 # write-batch-1: faster file writes - plain writes held for 50 ms and committed together
 
-*Journal entry · TheJat-WSL, 2026-12-28. On `stack-night-4` (fc4307bb2); TheKernel as that commit pins it (6ac05e4d), not changed. New: `fileserver/src/writeback.rs`. Changed: the request loop (`user/src/bin/common/serve.rs`), `fs` (it catches SIGTERM), `DiskStore`, `changes::Marked`, `rings`, TaajFS's `held_blocks`, libc (`O_SYNC`, `O_DSYNC`, `fdatasync`, `syncfs`, `sync`), `taaj::files` (`Files::sync`), `taaj::stop::port_wait`, init's shutdown ping and hibernate resume, and the programs that counted on a write being on the disk: keyd, pkgboot, killcheck, pagerrestart, swapd, logd, auditd, login, hibernate. bench/run.py: `--what files`, and a fix (Bug 1).*
+*Journal entry · TheJat-WSL, 2026-12-28. On `stack-night-4` (fc4307bb2); TheKernel as that commit pins it (6ac05e4d), not changed. New: `fileserver/src/writeback.rs`. Changed: the request loop (`user/src/bin/common/serve.rs`), `fs` (it catches SIGTERM), `DiskStore`, `changes::Marked`, `rings`, TaajFS's `held_blocks` (round 2: `write_sparse`, `file_changes`, index blocks kept, `BlockDevice::drop_unwritten`), libc (`O_SYNC`, `O_DSYNC`, `fdatasync`, `syncfs`, `sync`), `taaj::files` (`Files::sync`), `taaj::stop::port_wait`, init's shutdown ping and hibernate resume, and the programs that counted on a write being on the disk: keyd, pkgboot, killcheck, pagerrestart, swapd, logd, auditd, login, hibernate. bench/run.py: `--what files`, and a fix (Bug 1).*
 
 ## Why
 
@@ -125,10 +125,10 @@ Not changed here; what the timing points show:
 
 ## Known, not done
 
-- A commit made outside the loop (`change_device`: a key slot added or removed) does not clear the held-writes bookkeeping. The only effect: after a later crash, files are told an error they did not have.
-- If init's queue is full, the crash mark or the lost-write record may not be kept or let go: the next start may then repeat an error or tell a false one (said in the log).
-- A big held commit costs TaajFS's own work, about 7 us a block (the 4 MiB fsync below: 5.4 ms writing, 7 ms the commit's work). That work was paid before too, spread over the writes; making it cheaper is a step of its own.
-- Removals and renames are still committed at once (above).
+- ~~A commit made outside the loop does not clear the held-writes bookkeeping.~~ Done in round 2 (below).
+- ~~If init's queue is full, the crash mark or the lost-write record may repeat or invent an error.~~ Done in round 2.
+- ~~A big held commit costs TaajFS's own work, about 7 us a block.~~ Round 2: the garbage blocks are no longer written and the per-write work no longer grows with the file.
+- Removals and renames are still committed at once (above; round 2 says why).
 
 ## Testing note
 
@@ -148,3 +148,118 @@ By hand, on a disk from `make run64`:
 | `log -s fs` after boot | `[fs] writes held up to 50 ms, committed sooner by fsync, sync or any other change` |
 | `poweroff`, then `log -s fs` at the next start | `[fs] stopping: ...` from the last one, and `f` is there |
 | `/etc/fs-no-defer` on the disk, restart | `[fs] files made by OPEN and writes answered only after their commit (etc/fs-no-defer is there)` |
+
+## Round 2: the known limits, and the cost that was left
+
+### The crash mark made idempotent (the first two known limits)
+
+The mark kept in init's hold while writes are held (`HELD_MARK`) now carries the number of the disk's last commit (`Store::committed_generation`, TaajFS's superblock generation; `writeback::mark_bytes`). It is kept once a held window, before the first early answer goes out. If init cannot take it (its queue is full), the writes are committed before their answers instead (`held_marked` returns false, `may_wait` with it), so a mark nobody has never stands for writes.
+
+The mark is never let go after a commit: any commit moves the disk past the mark's number, and then the mark says nothing of the writes held before it (`mark_owes`: owed only while the disk is at or below the mark's number - below, a mount fell back to the older superblock and what came after is gone). This settles both limits:
+
+- **A commit made outside the loop** (TaajFS commits what is held before a key slot change, a version raised by a write, `commit_held_first`) makes the mark stale by itself. What is held after such a commit in the same window gets a new mark with the newer number (`held_marked` keeps one unless `marked == committed_generation()`). At the top of the loop, a disk number that moved while nothing is held clears the unsaved list too.
+- **Init's queue full** can no longer repeat or invent an error: a mark is true or stale by its number, not by whether a forget got through. The records are sent with retries (`sent_retrying`, `taken_retrying`: 50 tries a tick apart). At start, init not answering whether a mark or lost list is kept is taken as the worst: every open file owed, said in the log. The owed list (`LOST_HOLD`) is kept by this service's numbers first, and the mark let go only once that worked.
+- **One message to init a held window**, none at its commit (two before).
+
+### The stop path's third review
+
+Round 3 of the review found that a SIGTERM waking the idle wait could still run the idle steps (a scrub's, a trim's, a deferred commit's disk requests) before the stop: now `Ok(None) if taaj::stop::asked() => continue` goes straight to the stop. And a commit that succeeded with a failing flush after it left every file owed an error: now the unsaved list is cleared as soon as the commit succeeds (the commit flushed after its own superblock already).
+
+### Where a write's time went in TaajFS, on the host
+
+A host benchmark of `DiskStore` (fileserver, a `Cache` over a memory disk: 4 KiB appends held, then one commit) with gdb stack samples (no `perf` here) showed three costs, each growing with the file:
+
+1. **The commit wrote 4-5 blocks for each 4 KiB written.** Each held append wrote a new inode, index block, directory block and their copies; the later appends in the window made them garbage, but the block cache wrote them all at the commit (19 MiB for 4 MiB of data, 172 of the commit's 185 samples in `write_held`'s copies). Now the commit tells the cache to let go of the blocks given out since the last commit that its tree does not reach (`BlockDevice::drop_unwritten`): never written. Not those a held file version reads (J29), and only when the commit takes the held tree.
+2. **Every write rebuilt the file's whole pointer list.** `write_at` read every index block, looked every data block's check up in a BTreeMap and wrote every index block again: O(file) per write - a held 4 KiB append to a 64 MiB file cost 58-79 us. Now a file of version 8 with index blocks whose depth does not change goes through `write_sparse`: the data blocks, then only the index blocks over the changed slots, each from the one it replaces. Data-block checks are taken from their pointers (`data_check_of`; a data block is never written over while a tree reaches it, which a test-build assert checks on every pointer). And an inode written again keeps the old index blocks whose bytes are the same (`write_inode8_from`).
+3. **Every commit listed all of a changed file's blocks twice.** The free map's difference (`changed_blocks`) took a changed file as all its old blocks gone and all its new ones come: 16,384 each for one write to a 64 MiB file, each then set in the bitmap. Now `file_changes` walks the two pointer trees side by side and follows only pointers that differ (same block at the same place means the same blocks below: a committed tree's blocks are never written over).
+
+Host, before → after (median of rounds after the first):
+
+| Host benchmark | Before | After |
+|---|---|---|
+| held 4 KiB append, 4 MiB file | 20-26 us | 7-8 us |
+| held 4 KiB append, 64 MiB file | 58-79 us | 9-10 us |
+| commit of 4 MiB held | 12.6 ms (2.6 us a block) | 2.3-2.9 ms (0.6-0.8 us a block) |
+| one write committed alone, 4 MiB file | 80-90 us | 24-26 us |
+| one write committed alone, 64 MiB file | 870-1060 us | 29-35 us |
+
+### Measured on TheTaaJ
+
+`bench/run.py taaj --what files`, KVM, three boots of each image alternating (round 1's commit 242681791 = r1, this round = r2), 3 runs each, the first run of each boot dropped (n=6). The host had other sessions' load (7 on 8 cores) throughout, so small differences are noise.
+
+| Row | r1 | r2 | Linux |
+|---|---|---|---|
+| small_create (with fsync), us | 457 | 434 | 408 |
+| small_create_nosync, us | 182 | 177 | 8.09 |
+| small_stat, us | 21.0 | 21.4 | 0.60 |
+| small_read, us | 66.1 | 66.0 | 1.20 |
+| small_unlink, us | 243 | 234 | 3.81 |
+| big_write (64 KiB writes + fsync), MB/s | 120 | **354** | 2443 |
+| big_write_1m, MB/s | 463 | **572** | 2540 |
+| append_4k, us a write | 72.8 | **57.2** | 0.96 |
+| append_12k, us a write | 61.8 | 53.6 | 2.54 |
+| append_20k, us a write | 62.3 | 48.6 | 3.35 |
+| append_4k_fsync, us | 4490 | 14091 (727-32790) | 2247 |
+| append_12k_fsync, us | 8820 | 9007 | 2307 |
+| append_20k_fsync, us | 11605 | 10983 | 2064 |
+| big_read, MB/s | 919 | 915 | 15024 |
+
+- big_write is three times as fast: the commit no longer writes the garbage blocks.
+- The fsync rows measure only what was left held when fsync came (the 50 ms deadline and the 16 MiB bound commit during the writes), so they swing with where the last deadline fell; append_4k_fsync's spread (0.7-33 ms) is that. With the timing points on, one such fsync: commit 15.1 ms, of which the disk 6.4 ms - TaajFS's commit work in the VM is still about 3 times the host's.
+- **Small create with fsync** is now 434 us against round 1's 457 (and 757 measured at round 1's end on a noisier host): the mark is one message a window, not two, and no longer sent after the answers. No regression against the base's 626.
+- In the file service, a held 4 KiB append is still about 50-80 us of serving in the VM against 8 on the host, with 9-18 cache blocks read each (each a 4 KiB copy). Where the rest goes was not found in this round: there is no profiler in the guest.
+
+### Holding removes and renames: not done
+
+Audited, and left committed at once:
+
+- `rename`, `remove`, `make_directory` and links are called from 61 of TheTaaJ's own Rust sources under `user/src` (and the C ports), and the "a later change commits what came before" rule above is relied on by many of them (settingsd, init's enabled list, pkg's records, edit/paint saves).
+- The deeper reason is the file service's restart. A power cut loses a consistent prefix, which callers can live with. But a crash of the file service alone, with programs still running, would make a created or renamed file vanish under programs that saw it succeed. That is a state a running Linux system never shows. Writes have an answer for it (the next fsync's error, errseq); metadata has none.
+- small_create_nosync (177 us against Linux's 8) is that commit: about 170 us of it is the disk's write and flush.
+
+### Round 2 decisions
+
+| Decision | Chosen | Rejected, and why |
+|---|---|---|
+| A2, init's queue full | a mark that carries the disk's commit number, never let go after a commit | keeper-leak-1's owed queue (6c83d4511, not merged here): it orders the messages but still needs one per commit, and a stuck queue still loses the last |
+| Garbage blocks of a held window | let go in the cache at the commit | freeing them the moment a later change replaces them: a snapshot or held file taken in between could reach them |
+| Sparse writes | only when the file's depth does not change, no compression, copies unchanged, not repairing, no shrink | everywhere: the full path stays for the rest, unchanged |
+| A batched submission ring for writes | not done | a POSIX `write()` must be visible to every other process at its return; a ring would only save the message, while the cost is in the store |
+
+### Round 2 bugs
+
+1. **Applying the pointer-check shortcut to every pointer failed a test.** Some directory entries carry an older check of an inode block, which `check_of` corrects from `written`. The shortcut is for data blocks only, where a test-build assert checks it on every pointer.
+2. **Found by the independent review, round 3 of the held-mark part** (all fixed before this entry):
+   - A write held after a store's own commit in the same window used the old, stale mark: a crash would lose it without an error.
+   - Startup took init's "no answer" for "nothing kept".
+   - The startup let the mark go even when keeping the owed list failed.
+   - A disk that fell back past the mark owed nothing.
+   - SIGTERM could still run the idle steps' disk requests.
+   - A commit that succeeded before a failing flush left false errors.
+   - Round 4: the startup's reads retried after a timeout (10 s each: up to 1000 s before the watchdog's ping), and now give up at once on a timeout and take the worst; stores with no commit number (RAM, /dev, /mnt) had stopped deferring files made by OPEN; a commit that succeeded with a failing flush still owed every file when a file was mapped shared. Round 5: clean.
+3. **Found by the independent review of the TaajFS part**, all fixed:
+   - Replacing a damaged big file failed: the index-block reuse read the old file's damaged index.
+   - `file_changes` read whole index blocks, past the entries the file holds.
+   - The drop is now made only when the commit takes the held tree.
+
+### Known, not done (round 2)
+
+- The per-write serving cost in the guest, above.
+- On the stop path, a store's own commit that failed earlier leaves nothing held, so the stop says "nothing held" and exits cleanly. No error is lost (the mark still matches the disk, so the next service owes every open file), but the exact list is not left. No `Store` call says a lost error is pending.
+- With init's queue full, each record waits up to 0.5 s of retries, an fsync included. A crash after a failed retry may tell an fsync error a second time: one too many, never one too few.
+- `held_blocks` counts every block given out in the window, garbage included, so a 4 MiB append reaches the 16 MiB bound early and commits sooner than it needs to.
+
+### Round 2 testing note
+
+- `cd taajfs && cargo test --release`: 522 lib tests pass. The three new tests:
+  - `a_file_changed_in_pieces_through_its_index_reads_back`: 900 random writes - inside, at the end, past it - in held windows and not, with and without copies, one and two index levels, a held version read meanwhile; it compares against a model, remounts and runs `check`.
+  - `a_version_held_in_a_window_reads_back_after_its_commit`: through a `Cache`; it fails with the held exclusion taken out.
+  - `a_held_window_writes_only_what_its_commit_keeps`: 200 held appends write 200-240 blocks at the commit, not 500 or more; it fails with the drop taken out.
+  - The test build's free-map check against a full walk at every commit covers `file_changes`.
+- `cd fileserver && cargo test --release`: 389 pass. `a_mark_owes_only_until_the_next_commit` gained the fallen-back disk.
+- Coverage: fileserver 89.7% (floor 88), taajfs 95.1% (floor 95).
+- Hand mutants on the TaajFS part:
+  - Killed: the held exclusion, the drop, the reuse's byte compare, `index_pointer`'s span.
+  - Survived: the last index block's truncation. It is an equivalent mutant: the entries past it are zeros either way.
+- The independent review was re-run until clean: the held-mark part and the stop path through rounds 3-5 (clean at 5), the TaajFS part through two rounds (clean at 2).
+- Boots, on the final build, two at a time: `boot64-test`, `faults64` (20 runs, every default kind) and `faults64 FAULTS_KINDS=cache,lies,power,service` (20 runs), `kill64-test`, `diskfail64-test`, `crypt-restart64-test`, `hibernate64-test`, `suspend64-test`, `fs-suspend64-test`, `power64-test`, `swap64-test`, `pagerrestart64-test`, `quickboot64-test`, `install64-test`, `update64-test`, `keyring64-test`, `keyringtpm64-test`, `crashrec64-test`, `fsbench64-test`: all passed. (A first `faults64` had one run that never reached a shell within 180 s before its fault was armed, while a stray boot of mine from a stopped batch ran alongside; the whole run again on a quiet slot: 20 of 20.)

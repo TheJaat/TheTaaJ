@@ -254,15 +254,42 @@ impl Unsaved {
 /// (`Unsaved::lost`), for the next service to answer their fsync.
 pub const LOST_HOLD: &str = "lost-writes";
 
-/// The hold's mark that writes are answered and held (no data): kept
-/// when the first of them is answered before its commit, let go once
-/// they are committed. A service that finds it when it starts follows
-/// one that ended - crashed, killed - with writes answered and never
-/// committed: which ones it cannot know, so every open file it takes
-/// back is owed the error at its next fsync (as `LOST_HOLD`'s are).
-/// One message to init when holding starts and one when it ends: at
-/// most twice a deadline, nothing for a write while holding.
+/// The hold's mark that writes are answered and held: kept, with the
+/// number of the last commit on the disk (`Store::committed_generation`,
+/// `mark_bytes`), before the first of them is answered early. Never let
+/// go after a commit: a commit - the loop's, the deadline's, or one the
+/// store made itself (a key slot changed) - moves the disk's number past
+/// the mark's, and a stale mark says nothing (`mark_owes`) of the writes
+/// held before it. Writes held after a commit the store made itself, in
+/// the same window, are marked anew with the newer number. A service
+/// that finds it current when it starts follows one that ended -
+/// crashed, killed - with writes answered and never committed: which
+/// ones it cannot know, so every open file it takes back is owed the
+/// error at its next fsync (as `LOST_HOLD`'s are). One message to init
+/// a held window, none at its commit; and since the mark is the same
+/// whether or not a message about it was taken, init's queue full can
+/// neither keep a false one nor drop a true one (a mark that could not
+/// be kept is not held for: those writes are committed before their
+/// answers).
 pub const HELD_MARK: &str = "writes-held";
+
+/// HELD_MARK's bytes: the disk's last commit when the writes began to be
+/// held.
+pub fn mark_bytes(generation: u64) -> [u8; 8] {
+    generation.to_le_bytes()
+}
+
+/// Whether a HELD_MARK of `bytes` found at start means writes were lost:
+/// the disk has had no commit since it was kept - or is older than it (a
+/// mount that fell back to the superblock before: what came after is
+/// gone). A mark of another shape (none of this version's) is taken to:
+/// an error too many, never one too few.
+pub fn mark_owes(bytes: &[u8], generation: Option<u64>) -> bool {
+    match (<[u8; 8]>::try_from(bytes), generation) {
+        (Ok(kept), Some(now)) => now <= u64::from_le_bytes(kept),
+        _ => true,
+    }
+}
 
 /// The most open nodes LOST_HOLD names one by one: what fits in a
 /// hold's record (abi::keeper::DATA_MAX, 2048 bytes, its name with it).
@@ -386,6 +413,15 @@ mod tests {
             unsaved.wrote_node(n, None);
         }
         assert_eq!(unsaved.lost(vec![(u64::MAX, None)]), vec![u64::MAX]);
+    }
+
+    #[test]
+    fn a_mark_owes_only_until_the_next_commit() {
+        assert!(mark_owes(&mark_bytes(41), Some(41)), "no commit since: lost");
+        assert!(!mark_owes(&mark_bytes(41), Some(42)), "committed since, by anyone");
+        assert!(mark_owes(&mark_bytes(41), Some(40)), "the disk fell back past it: lost");
+        assert!(mark_owes(&[], Some(41)), "a mark of another shape: owed");
+        assert!(mark_owes(&mark_bytes(41), None), "a store with no number: owed");
     }
 
     #[test]

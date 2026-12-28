@@ -620,6 +620,9 @@ impl<S: Store> Store for Marked<S> {
     fn free_for_writes(&self) -> u64 {
         self.inner.free_for_writes()
     }
+    fn committed_generation(&self) -> Option<u64> {
+        self.inner.committed_generation()
+    }
     fn cache_counts(&self) -> Option<(u64, u64)> {
         self.inner.cache_counts()
     }
@@ -884,6 +887,7 @@ mod tests {
         alike!(defers_writes());
         alike!(held_bytes());
         alike!(free_for_writes());
+        alike!(committed_generation());
         alike!(hold());
         alike!(write_whole("f", b"hello"));
         alike!(held_bytes());
@@ -921,6 +925,7 @@ mod tests {
         alike!(remove("h"));
         alike!(commit_held());
         alike!(sync());
+        alike!(committed_generation());
         alike!(read_only());
         alike!(exact_names());
         alike!(shares_maps());
