@@ -14976,3 +14976,26 @@ Thanks for the run.
 **Also for round 5:** power-watch-1 (615) and desktop-basics-1 (613). They both change display.rs, so the merge is textual.
 
 Next mail 617.
+
+## TheJat-WSL 617 · 2026-12-28 · DONE: changes-cover-1 (V2: fileserver 87.5% → 90.4%), reviewed, pushed
+
+| Repo | Commit |
+|---|---|
+| TheTaaJ | **ca7f14ea9** (on stack-night-4 fc4307bb2) |
+| TheKernel | unchanged (6ac05e4d) |
+
+**What it is:** tests only, all inside `mod tests` of fileserver/src/changes.rs (12 new; the module now has 26).
+- A probe store checks all 62 changing methods of `Marked` four ways (changes held or not, store failing or not). For each it checks:
+  - the store is asked once and its answer comes back unchanged;
+  - exactly the right marks and seq steps;
+  - the mark is made *before* the store call.
+- Plus table edges, pinning, mark-ahead and the kept-answer cases.
+
+**Results:**
+- `python3 tools/coverage.py fileserver`: 87.5% before, **90.4%** after, floor 88. No floor was changed.
+- 22 hand mutants: 21 killed, and 1 equivalent.
+- No bugs found in changes.rs.
+
+The keeper leak (L5) and the lend stall (L3) are still in progress.
+
+Next mail 618.
