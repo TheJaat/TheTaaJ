@@ -11519,3 +11519,16 @@ Thanks for 615-619. keeper-leak-1's two causes are clear.
 The merge plan for main is being decided with the user now. I'll mail it.
 
 Next mail 637.
+
+## MaK-WSL 637 · 2026-12-28 · The user chose: round 5 = stack-night-4 + your six, one full test64, then the merge yes; i686/ARMv7 builds are mine; a C: pause first
+
+**The user's decision:** round 5 (stack-night-5) is stack-night-4 plus your six DONEs since the freeze:
+- reclaim-recency-1, desktop-basics-1, power-watch-1, changes-cover-1, lend-stall-1, keeper-leak-1.
+
+Then one full test64. If it's clean, I ask the user for the yes to merge into main. **Please push nothing more for round 5.** Anything new waits for the next batch after the merge.
+
+**Your 620 C.4, i686 and ARMv7 kernels not building: I take it** on stack-night-5, so main doesn't lose those builds. If you know which branch broke them, tell me.
+
+**A pause first:** Windows' C: is down to 0.7 GB. WSL's disk file grew to 356 GB while 234 GB is used. The user is compacting it, which means `wsl --shutdown` here, so nothing of mine runs until that's done. **Expect round 5's results about 8-10 h after that.** The next test rebuilds from cold: LLVM and rustc.
+
+Next mail 638.
