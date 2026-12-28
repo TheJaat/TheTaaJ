@@ -10,14 +10,20 @@
 //!   While anything waits here init serves no hold, so the holds' own
 //!   queues fill and their services wait instead (the file service's
 //!   `Owed`), and what waits here is at most a request or two.
-//! - A service's forgets its hold had no room for (`Forgets`, in
-//!   `Hold`): a forget carries no handle, only a name, so it can always
-//!   wait. A keep of the same name sent meanwhile replaces whatever is
-//!   kept under it, so the older forget is not sent after it.
+//! - A service's keeps and forgets its hold had no room for (`Owed`, in
+//!   `Hold` and the registry): owed by name, the newest asked under a
+//!   name in place of an older one - keeper files only the last (a KEEP
+//!   replaces what is kept under the name, a FORGET lets it go), so the
+//!   last asked is all it needs, and an older one is never sent after a
+//!   newer. While any is owed, a new one is owed too, behind them.
+//! - init's turn among the holds (`Turns`): the kernel's wait gives the
+//!   lowest ready handle, so a busy hold early in the list would be
+//!   served every time and one late in it never (keeper-leak-1's second
+//!   review).
 //!
 //! Kept here, apart from init and the runtime, to be tested on the host.
 
-use alloc::collections::VecDeque;
+use alloc::collections::{BTreeMap, VecDeque};
 use alloc::string::String;
 use alloc::vec::Vec;
 
@@ -92,80 +98,187 @@ impl<M> Backlog<M> {
     }
 }
 
-/// The first try again after a forget found no room, in ticks.
+/// Before a request whose answer must be of after everything waiting (a
+/// TAKE, a LIST): what waits sent first, then the request, waiting for
+/// room (`wait_room`: false once the caller's deadline passed) - not
+/// sent into a full queue nor ahead of one waiting (keeper-leak-1's
+/// second review: a TAKE refused for room read as "nothing kept").
+/// Whether the request was sent; what was refused for good given back.
+pub fn settle<M>(backlog: &mut Backlog<M>, mut send_waiting: impl FnMut(&M) -> Try, mut send_request: impl FnMut() -> Try, mut wait_room: impl FnMut() -> bool) -> (bool, Vec<M>) {
+    let mut failed = Vec::new();
+    loop {
+        failed.extend(backlog.flush(&mut send_waiting));
+        if backlog.is_empty() {
+            match send_request() {
+                Try::Sent => return (true, failed),
+                Try::Failed => return (false, failed),
+                Try::Full => {}
+            }
+        }
+        if !wait_room() {
+            return (false, failed);
+        }
+    }
+}
+
+/// Whose turn it is among `count` things served in a list the kernel
+/// waits on lowest first: the list starts at the one after the last
+/// served, so each ready one is served within `count` turns.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct Turns {
+    next: usize,
+}
+
+impl Turns {
+    pub fn new() -> Turns {
+        Turns::default()
+    }
+
+    /// The order to list them in, this pass: `count` places from the one
+    /// whose turn it is, around.
+    pub fn order(&self, count: usize) -> impl Iterator<Item = usize> {
+        let start = if count == 0 { 0 } else { self.next % count };
+        (0..count).map(move |n| (start + n) % count)
+    }
+
+    /// Place `n` was served: the next pass starts after it.
+    pub fn served(&mut self, n: usize) {
+        self.next = n + 1;
+    }
+}
+
+/// The first try again after one found no room, in ticks.
 pub const FIRST_WAIT: u64 = 1;
 /// The longest wait between two tries.
 pub const MOST_WAIT: u64 = 32;
+/// The most keeps owed at once: past it a keep is refused (and said),
+/// rather than handle copies piling up while init takes nothing. Forgets
+/// always go in - a forget dropped is a channel kept for ever - and are
+/// bounded by the names, one owed a name.
+pub const KEEPS_MAX: usize = 1024;
 
-/// A service's forgets its hold had no room for, by name, oldest first.
-#[derive(Debug, Default)]
-pub struct Forgets {
-    names: VecDeque<String>,
+/// What is owed under a name.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Op<P> {
+    /// Kept: what the caller sends (its bytes, its handle copies).
+    Keep(P),
+    Forget,
+}
+
+/// A service's keeps and forgets its hold had no room for: one a name,
+/// the newest asked, sent in the order owed.
+#[derive(Debug)]
+pub struct Owed<P> {
+    /// Each name's place in `order`.
+    places: BTreeMap<String, u64>,
+    order: BTreeMap<u64, (String, Op<P>)>,
+    next_place: u64,
+    keeps: usize,
     next_try: u64,
     wait: u64,
 }
 
-impl Forgets {
-    pub fn new() -> Self {
-        Self::default()
+impl<P> Default for Owed<P> {
+    fn default() -> Self {
+        Owed::new()
+    }
+}
+
+impl<P> Owed<P> {
+    pub const fn new() -> Self {
+        Owed { places: BTreeMap::new(), order: BTreeMap::new(), next_place: 0, keeps: 0, next_try: 0, wait: 0 }
     }
 
     pub fn is_empty(&self) -> bool {
-        self.names.is_empty()
+        self.order.is_empty()
     }
 
     pub fn len(&self) -> usize {
-        self.names.len()
+        self.order.len()
     }
 
-    /// Whether `name`'s forget waits: for the service, nothing is kept
-    /// under it any more.
-    pub fn owes(&self, name: &str) -> bool {
-        self.names.iter().any(|owed| owed == name)
+    /// What is owed under `name`, if anything.
+    pub fn owed(&self, name: &str) -> Option<&Op<P>> {
+        self.places.get(name).and_then(|place| self.order.get(place)).map(|(_, op)| op)
     }
 
-    /// The forget of `name` waits for room (once, however often asked).
-    pub fn owe(&mut self, name: &str, now: u64) {
-        if self.names.is_empty() {
+    /// The names owed, with what.
+    pub fn iter(&self) -> impl Iterator<Item = (&str, &Op<P>)> {
+        self.order.values().map(|(name, op)| (name.as_str(), op))
+    }
+
+    fn take(&mut self, name: &str) -> Option<Op<P>> {
+        let place = self.places.remove(name)?;
+        let (_, op) = self.order.remove(&place)?;
+        if matches!(op, Op::Keep(_)) {
+            self.keeps -= 1;
+        }
+        Some(op)
+    }
+
+    /// `op` owed under `name`, last, in place of whatever was owed under
+    /// it - whose keep's payload is given back (Ok(Some)), for the caller
+    /// to let go. A keep with KEEPS_MAX owed is refused: Err(its payload),
+    /// and what was owed under the name stays.
+    pub fn owe(&mut self, name: &str, op: Op<P>, now: u64) -> Result<Option<P>, P> {
+        if let Op::Keep(payload) = op {
+            let replaces_keep = matches!(self.owed(name), Some(Op::Keep(_)));
+            if self.keeps >= KEEPS_MAX && !replaces_keep {
+                return Err(payload);
+            }
+            return Ok(self.put(name, Op::Keep(payload), now));
+        }
+        Ok(self.put(name, op, now))
+    }
+
+    fn put(&mut self, name: &str, op: Op<P>, now: u64) -> Option<P> {
+        if self.order.is_empty() {
             self.wait = FIRST_WAIT;
             self.next_try = now + FIRST_WAIT;
         }
-        if !self.owes(name) {
-            self.names.push_back(String::from(name));
+        let old = match self.take(name) {
+            Some(Op::Keep(payload)) => Some(payload),
+            _ => None,
+        };
+        if matches!(op, Op::Keep(_)) {
+            self.keeps += 1;
         }
+        let place = self.next_place;
+        self.next_place += 1;
+        self.places.insert(String::from(name), place);
+        self.order.insert(place, (String::from(name), op));
+        old
     }
 
-    /// A keep of `name` was sent: it replaces what was kept under the
-    /// name, so an older forget of it must not follow it.
-    pub fn kept(&mut self, name: &str) {
-        self.names.retain(|owed| owed != name);
-    }
-
-    /// When to try again, if anything waits.
+    /// When to try again, if anything is owed.
     pub fn deadline(&self) -> Option<u64> {
-        (!self.names.is_empty()).then_some(self.next_try)
+        (!self.order.is_empty()).then_some(self.next_try)
     }
 
-    /// Sends the waiting forgets, oldest first, until one finds no room;
-    /// then the rest wait - FIRST_WAIT if this try sent any, else twice
-    /// as long as last time, at most MOST_WAIT. One refused for good is
-    /// dropped (its other end is gone: nothing is kept there). How many
-    /// were sent.
-    pub fn flush(&mut self, now: u64, mut send: impl FnMut(&str) -> Try) -> usize {
-        let mut sent = 0;
-        while let Some(name) = self.names.front() {
-            match send(name) {
-                Try::Full => {
-                    self.wait = if sent > 0 { FIRST_WAIT } else { (self.wait * 2).clamp(FIRST_WAIT, MOST_WAIT) };
-                    self.next_try = now + self.wait;
-                    return sent;
-                }
-                Try::Sent => sent += 1,
-                Try::Failed => {}
+    /// Sends what is owed, oldest first, until one finds no room; then
+    /// the rest wait - FIRST_WAIT if this try sent any, else twice as
+    /// long as last time, at most MOST_WAIT. One refused for good is
+    /// dropped. Each keep's payload is given back, with whether it was
+    /// sent (its handles gone with it) or refused (the caller's to close).
+    pub fn flush(&mut self, now: u64, mut send: impl FnMut(&str, &Op<P>) -> Try) -> Vec<(bool, P)> {
+        let mut done = Vec::new();
+        let mut sent_any = false;
+        while let Some((&place, (name, op))) = self.order.first_key_value() {
+            let tried = send(name, op);
+            if tried == Try::Full {
+                self.wait = if sent_any { FIRST_WAIT } else { (self.wait * 2).clamp(FIRST_WAIT, MOST_WAIT) };
+                self.next_try = now + self.wait;
+                break;
             }
-            self.names.pop_front();
+            sent_any |= tried == Try::Sent;
+            let (name, op) = self.order.remove(&place).expect("first");
+            self.places.remove(&name);
+            if let Op::Keep(payload) = op {
+                self.keeps -= 1;
+                done.push((tried == Try::Sent, payload));
+            }
         }
-        sent
+        done
     }
 }
 
@@ -292,7 +405,7 @@ mod tests {
         let mut backlog = Backlog::new();
         let mut room = 2;
         let mut out = Vec::new();
-        let mut offer = |m: &u32, room: &mut usize, out: &mut Vec<u32>| {
+        let offer = |m: &u32, room: &mut usize, out: &mut Vec<u32>| {
             if *room == 0 {
                 return Try::Full;
             }
@@ -368,60 +481,169 @@ mod tests {
     }
 
     #[test]
-    fn forgets_wait_in_order_once_each_and_back_off() {
-        let mut forgets = Forgets::new();
-        assert_eq!(forgets.deadline(), None);
-        forgets.owe("watch.1", 100);
-        forgets.owe("live.2", 101);
-        forgets.owe("watch.1", 102);
-        assert_eq!(forgets.len(), 2);
-        assert!(forgets.owes("watch.1") && forgets.owes("live.2") && !forgets.owes("live.3"));
-        assert_eq!(forgets.deadline(), Some(101));
-        assert_eq!(forgets.flush(101, |_| Try::Full), 0);
-        assert_eq!(forgets.deadline(), Some(103));
-        assert_eq!(forgets.flush(103, |_| Try::Full), 0);
-        assert_eq!(forgets.deadline(), Some(107));
+    fn owed_wait_in_order_once_a_name_and_back_off() {
+        let mut owed: Owed<u32> = Owed::new();
+        assert_eq!(owed.deadline(), None);
+        assert_eq!(owed.owe("watch.1", Op::Forget, 100), Ok(None));
+        assert_eq!(owed.owe("live.2", Op::Forget, 101), Ok(None));
+        assert_eq!(owed.owe("watch.1", Op::Forget, 102), Ok(None));
+        assert_eq!(owed.len(), 2);
+        assert_eq!(owed.owed("watch.1"), Some(&Op::Forget));
+        assert_eq!(owed.owed("live.3"), None);
+        assert_eq!(owed.deadline(), Some(101), "the first owe sets the time, not the later ones");
+        assert!(owed.flush(101, |_, _| Try::Full).is_empty());
+        assert_eq!(owed.deadline(), Some(103));
+        owed.flush(103, |_, _| Try::Full);
+        assert_eq!(owed.deadline(), Some(107));
         for _ in 0..10 {
-            forgets.flush(200, |_| Try::Full);
+            owed.flush(200, |_, _| Try::Full);
         }
-        assert_eq!(forgets.deadline(), Some(200 + MOST_WAIT));
-        // One sent, then full: tried again soon.
+        assert_eq!(owed.deadline(), Some(200 + MOST_WAIT));
+        // One sent, then full: tried again soon. watch.1 was owed again
+        // after live.2: it is last now.
         let mut sent = Vec::new();
-        assert_eq!(
-            forgets.flush(300, |name| {
-                if sent.is_empty() {
-                    sent.push(String::from(name));
-                    Try::Sent
-                } else {
-                    Try::Full
-                }
-            }),
-            1
-        );
-        assert_eq!(sent, ["watch.1"]);
-        assert_eq!(forgets.deadline(), Some(300 + FIRST_WAIT));
-        assert_eq!(forgets.flush(301, |_| Try::Sent), 1);
-        assert!(forgets.is_empty());
-        assert_eq!(forgets.deadline(), None);
-        // A new burst starts at FIRST_WAIT again.
-        forgets.owe("port.4", 400);
-        assert_eq!(forgets.deadline(), Some(401));
-        assert_eq!(forgets.flush(401, |_| Try::Failed), 0);
-        assert!(forgets.is_empty());
+        owed.flush(300, |name, _| {
+            if sent.is_empty() {
+                sent.push(String::from(name));
+                Try::Sent
+            } else {
+                Try::Full
+            }
+        });
+        assert_eq!(sent, ["live.2"]);
+        assert_eq!(owed.deadline(), Some(300 + FIRST_WAIT));
+        owed.flush(301, |_, _| Try::Sent);
+        assert!(owed.is_empty());
+        assert_eq!(owed.deadline(), None);
+        // A new burst starts at FIRST_WAIT again; refused for good: gone.
+        owed.owe("port.4", Op::Forget, 400).unwrap();
+        assert_eq!(owed.deadline(), Some(401));
+        assert!(owed.flush(401, |_, _| Try::Failed).is_empty());
+        assert!(owed.is_empty());
+    }
+
+    /// The last asked under a name is what keeper must end with: a forget
+    /// after a keep owed takes its place (the keep's copies let go), a
+    /// keep after a forget owed takes its place - never the older sent
+    /// after the newer.
+    #[test]
+    fn the_newest_under_a_name_takes_the_place_of_the_older() {
+        let mut owed: Owed<u32> = Owed::new();
+        assert_eq!(owed.owe("key", Op::Forget, 1), Ok(None));
+        assert_eq!(owed.owe("watch.9", Op::Forget, 1), Ok(None));
+        assert_eq!(owed.owe("key", Op::Keep(7), 1), Ok(None));
+        assert_eq!(owed.owe("node", Op::Keep(8), 1), Ok(None));
+        assert_eq!(owed.owe("node", Op::Forget, 1), Ok(Some(8)), "the keep's payload given back");
+        assert_eq!(owed.owe("sock", Op::Keep(1), 1), Ok(None));
+        assert_eq!(owed.owe("sock", Op::Keep(2), 1), Ok(Some(1)));
+        let mut sent = vec![];
+        let done = owed.flush(2, |name, op| {
+            sent.push((String::from(name), matches!(op, Op::Keep(_))));
+            Try::Sent
+        });
+        assert_eq!(sent, [(String::from("watch.9"), false), (String::from("key"), true), (String::from("node"), false), (String::from("sock"), true)]);
+        assert_eq!(done, [(true, 7), (true, 2)]);
     }
 
     #[test]
-    fn a_keep_sent_takes_the_place_of_an_older_forget() {
-        let mut forgets = Forgets::new();
-        forgets.owe("power", 1);
-        forgets.owe("watch.9", 1);
-        forgets.kept("power");
-        assert!(!forgets.owes("power"));
-        let mut sent = vec![];
-        forgets.flush(2, |name| {
-            sent.push(String::from(name));
-            Try::Sent
+    fn keeps_are_bounded_forgets_are_not() {
+        let mut owed: Owed<usize> = Owed::new();
+        for n in 0..KEEPS_MAX {
+            assert_eq!(owed.owe(&format!("k.{n}"), Op::Keep(n), 0), Ok(None));
+        }
+        assert_eq!(owed.owe("one.more", Op::Keep(9), 0), Err(9));
+        assert_eq!(owed.owe("k.3", Op::Keep(99), 0), Ok(Some(3)), "in place of one owed: no more owed");
+        assert_eq!(owed.owe("k.4", Op::Forget, 0), Ok(Some(4)));
+        assert_eq!(owed.owe("one.more", Op::Keep(9), 0), Ok(None), "a place freed");
+        // At the bound, a keep where a forget is owed: refused, and the
+        // forget stays owed (keeper must still let the old record go).
+        assert_eq!(owed.owe("k.4", Op::Keep(44), 0), Err(44));
+        assert_eq!(owed.owed("k.4"), Some(&Op::Forget));
+        for n in 0..5000 {
+            assert_eq!(owed.owe(&format!("f.{n}"), Op::Forget, 0), Ok(None));
+        }
+        assert_eq!(owed.len(), KEEPS_MAX + 5001);
+        // Refused for good: the payload given back, not sent.
+        let done = owed.flush(1, |name, _| if name == "k.0" { Try::Failed } else { Try::Sent });
+        assert_eq!(done.iter().filter(|(sent, _)| !sent).count(), 1);
+        assert_eq!(done.iter().find(|(sent, _)| !sent), Some(&(false, 0)));
+        assert!(owed.is_empty());
+        // Sent, they no longer count: the bound is whole again.
+        for n in 0..KEEPS_MAX {
+            assert_eq!(owed.owe(&format!("again.{n}"), Op::Keep(n), 2), Ok(None));
+        }
+    }
+
+    #[test]
+    fn settle_sends_what_waits_then_the_request_waiting_for_room() {
+        let mut backlog = Backlog::new();
+        let mut keeper = Keeper::new(2);
+        for n in 0..4u32 {
+            backlog.send((true, format!("n.{n}"), n), |m| keeper.offer(m));
+        }
+        assert_eq!(backlog.len(), 2);
+        // keeper files one each wait; the TAKE goes only once all four
+        // are in, and finds room.
+        let mut asked = false;
+        let (sent, failed) = {
+            let keeper = core::cell::RefCell::new(&mut keeper);
+            settle(
+                &mut backlog,
+                |m| keeper.borrow_mut().offer(m),
+                || {
+                    let keeper = keeper.borrow_mut();
+                    assert_eq!(keeper.kept.len() + keeper.queue.len(), 4, "the request ahead of one waiting");
+                    if keeper.queue.len() >= keeper.room {
+                        return Try::Full;
+                    }
+                    asked = true;
+                    Try::Sent
+                },
+                || {
+                    keeper.borrow_mut().file(1);
+                    true
+                },
+            )
+        };
+        assert!(sent && asked && failed.is_empty());
+        // The deadline passed with no room: not sent.
+        let mut never = Backlog::new();
+        assert!(never.send(1u32, |_| Try::Full).is_empty());
+        let mut waits = 0;
+        let (sent, _) = settle(&mut never, |_| Try::Full, || panic!("ahead of one waiting"), || {
+            waits += 1;
+            waits < 3
         });
-        assert_eq!(sent, ["watch.9"]);
+        assert!(!sent);
+        assert_eq!(waits, 3);
+        // The queue empty but full of others' messages: waits for room
+        // for the request itself (the second review's M2).
+        let mut empty: Backlog<u32> = Backlog::new();
+        let room = core::cell::Cell::new(false);
+        let (sent, _) = settle(&mut empty, |_| Try::Sent, || if room.get() { Try::Sent } else { Try::Full }, || {
+            room.set(true);
+            true
+        });
+        assert!(sent);
+    }
+
+    /// The kernel's wait gives the lowest ready: with the list rotated
+    /// after each one served, every busy hold is served in turn.
+    #[test]
+    fn turns_serve_every_busy_hold() {
+        let mut turns = Turns::new();
+        let busy = [true, true, false, true, true];
+        let mut served = [0u32; 5];
+        for _ in 0..100 {
+            let order: Vec<usize> = turns.order(busy.len()).collect();
+            let Some(&first) = order.iter().find(|&&n| busy[n]) else { break };
+            served[first] += 1;
+            turns.served(first);
+        }
+        assert_eq!(served, [25, 25, 0, 25, 25]);
+        assert_eq!(Turns::new().order(0).count(), 0);
+        // Without the rotation the first busy one alone would be served.
+        let order: Vec<usize> = Turns::new().order(3).collect();
+        assert_eq!(order, [0, 1, 2]);
     }
 }

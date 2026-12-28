@@ -148,15 +148,16 @@ struct Held {
     /// The next number: of this life's own, as the last one's may still
     /// be in the hold.
     next: u64,
-    /// The FORGETs init's queue had no room for, sent again in order
-    /// (keeper-leak-1): dropped, init kept the namespace - and keeper its
-    /// channel and the handles given to it - for ever.
-    owed: servicefile::backlog::Forgets,
+    /// The KEEPs and FORGETs init's queue had no room for, sent again in
+    /// order (keeper-leak-1): a FORGET dropped, init kept the namespace -
+    /// and keeper its channel and the handles given to it - for ever; a
+    /// KEEP dropped, the namespace was lost at the next restart.
+    owed: servicefile::backlog::Owed<(Vec<u8>, Vec<Handle>)>,
 }
 
 impl Held {
     fn new(channel: Option<Handle>) -> Held {
-        let mut held = Held { channel, asked: Default::default(), known: Vec::new(), next: (taaj::ticks() << 16) | 1, owed: servicefile::backlog::Forgets::new() };
+        let mut held = Held { channel, asked: Default::default(), known: Vec::new(), next: (taaj::ticks() << 16) | 1, owed: servicefile::backlog::Owed::new() };
         held.ask(abi::keeper::LIST, "ns.", Asked::List);
         held
     }
@@ -168,25 +169,61 @@ impl Held {
     /// What is kept under `name` let go: now, or once init's queue has
     /// room - in order, never dropped.
     fn forget(&mut self, name: &str) {
-        self.flush_forgets();
-        if self.owed.is_empty() && self.try_send(abi::keeper::FORGET, name, &[], &[]) != Err(Error::QueueFull) {
-            return;
-        }
-        self.owed.owe(name, taaj::ticks());
+        self.put(name, servicefile::backlog::Op::Forget);
     }
 
-    /// The owed forgets sent, as far as init's queue has room.
-    fn flush_forgets(&mut self) {
-        use servicefile::backlog::Try;
+    /// `op` sent now if nothing is owed and init has room, else owed in
+    /// place of anything owed under `name` (the last asked is what keeper
+    /// must end with). A keep's copies are closed if refused.
+    fn put(&mut self, name: &str, op: servicefile::backlog::Op<(Vec<u8>, Vec<Handle>)>) {
+        use servicefile::backlog::{Op, Try};
+        self.flush_owed();
+        if self.owed.is_empty() {
+            match Held::send_op(self.channel, name, &op) {
+                Try::Sent => return,
+                Try::Failed => {
+                    if let Op::Keep((_, copies)) = op {
+                        close_all(&copies);
+                    }
+                    return;
+                }
+                Try::Full => {}
+            }
+        }
+        match self.owed.owe(name, op, taaj::ticks()) {
+            Ok(Some((_, copies))) => close_all(&copies),
+            Ok(None) => {}
+            Err((_, copies)) => {
+                println!("[registry] {name} could not be kept: init's queue stayed full");
+                close_all(&copies);
+            }
+        }
+    }
+
+    fn send_op(channel: Option<Handle>, name: &str, op: &servicefile::backlog::Op<(Vec<u8>, Vec<Handle>)>) -> servicefile::backlog::Try {
+        use servicefile::backlog::{Op, Try};
+        let sent = match op {
+            Op::Keep((data, copies)) => Held::send_on(channel, abi::keeper::KEEP, name, data, copies),
+            Op::Forget => Held::send_on(channel, abi::keeper::FORGET, name, &[], &[]),
+        };
+        match sent {
+            Ok(()) => Try::Sent,
+            Err(Error::QueueFull) => Try::Full,
+            Err(_) => Try::Failed,
+        }
+    }
+
+    /// What is owed sent, as far as init's queue has room.
+    fn flush_owed(&mut self) {
         if self.owed.is_empty() {
             return;
         }
         let channel = self.channel;
-        self.owed.flush(taaj::ticks(), |name| match Held::send_on(channel, abi::keeper::FORGET, name, &[], &[]) {
-            Ok(()) => Try::Sent,
-            Err(Error::QueueFull) => Try::Full,
-            Err(_) => Try::Failed,
-        });
+        for (sent, (_, copies)) in self.owed.flush(taaj::ticks(), |name, op| Held::send_op(channel, name, op)) {
+            if !sent {
+                close_all(&copies);
+            }
+        }
     }
 
     fn try_send(&self, op: u8, name: &str, data: &[u8], handles: &[Handle]) -> Result<(), Error> {
@@ -229,9 +266,9 @@ impl Held {
 
     /// Those whose time has come, kept.
     fn keep(&mut self, table: &Table<Handle>) {
-        // What was let go first, so no keep goes ahead of an older forget.
+        // What is owed first, at its time.
         if self.owed.deadline().is_some_and(|when| taaj::ticks() >= when) {
-            self.flush_forgets();
+            self.flush_owed();
         }
         let now = taaj::ticks();
         for at in 0..self.known.len() {
@@ -255,12 +292,7 @@ impl Held {
                 close_all(&copies);
                 continue;
             }
-            let name = alloc::format!("ns.{number}");
-            if self.send(abi::keeper::KEEP, &name, &described, &copies) {
-                self.owed.kept(&name);
-            } else {
-                close_all(&copies);
-            }
+            self.put(&alloc::format!("ns.{number}"), servicefile::backlog::Op::Keep((described, copies)));
         }
     }
 

@@ -867,6 +867,9 @@ struct Keeper {
     /// never dropped - a FORGET dropped left keeper holding a channel
     /// for ever. While any waits, init serves no hold (`backlogged`).
     waiting: core::cell::RefCell<servicefile::backlog::Backlog<(alloc::vec::Vec<u8>, alloc::vec::Vec<Handle>)>>,
+    /// keeper's refusal for good was said; said again only after a KEEP
+    /// or FORGET has gone through (`try_kept`).
+    refused_said: core::cell::Cell<bool>,
 }
 
 /// How long, in all, a pass of init's loop lets its KEEPs and FORGETs
@@ -894,6 +897,9 @@ impl Keeper {
     fn try_kept(&self, channel: Handle, request: &[u8], handles: &[Handle]) -> servicefile::backlog::Try {
         use servicefile::backlog::Try;
         let mut sent = taaj::send(channel, request, handles);
+        if sent.is_ok() {
+            self.refused_said.set(false);
+        }
         if sent == Err(Error::QueueFull) {
             let left = KEEPER_ROOM_WAIT.saturating_sub(self.room_spent.get());
             if left > 0 {
@@ -911,7 +917,10 @@ impl Keeper {
             Ok(()) => Try::Sent,
             Err(Error::QueueFull) => Try::Full,
             Err(error) => {
-                println!("[init] keeper refused what was kept or let go ({error:?})");
+                // Once, until a send goes through (`after_send`).
+                if !self.refused_said.replace(true) {
+                    println!("[init] keeper refused what was kept or let go ({error:?})");
+                }
                 Try::Failed
             }
         }
@@ -952,23 +961,26 @@ impl Keeper {
         }
     }
 
-    /// Everything waiting sent, before a TAKE or LIST, waiting for room
-    /// up to KEEPER_ANSWER_WAIT whatever the pass's budget (the review of
-    /// keeper-leak-1): its callers take "no answer" much as "nothing
-    /// kept" - a new channel made for a kept one, a given-up service's
-    /// held channels never let go. Whether nothing waits now.
-    fn settle(&self) -> bool {
-        let Some(channel) = self.channel else { return true };
+    /// A TAKE or LIST sent after everything waiting, waiting for room up
+    /// to KEEPER_ANSWER_WAIT whatever the pass's budget - for what waits,
+    /// and then for the request itself (keeper-leak-1's reviews): its
+    /// callers take "no answer" much as "nothing kept" - a new channel
+    /// made for a kept one, a given-up service's held channels never let
+    /// go. Whether it was sent.
+    fn ask(&self, channel: Handle, request: &[u8]) -> bool {
         let until = taaj::ticks() + KEEPER_ANSWER_WAIT;
-        loop {
-            self.flush();
-            if !self.backlogged() {
-                return true;
-            }
-            if taaj::ticks() >= until || !taaj::wait_writable(channel, Some(until)).unwrap_or(false) {
-                return false;
-            }
-        }
+        let (sent, failed) = servicefile::backlog::settle(
+            &mut self.waiting.borrow_mut(),
+            |(request, handles)| self.try_kept(channel, request, handles),
+            || match taaj::send(channel, request, &[]) {
+                Ok(()) => servicefile::backlog::Try::Sent,
+                Err(Error::QueueFull) => servicefile::backlog::Try::Full,
+                Err(_) => servicefile::backlog::Try::Failed,
+            },
+            || taaj::ticks() < until && taaj::wait_writable(channel, Some(until)).unwrap_or(false),
+        );
+        self.after_send(failed);
+        sent
     }
 
     /// Whether a KEEP or FORGET waits for room in keeper's queue: then no
@@ -989,14 +1001,13 @@ impl Keeper {
     /// Without a keeper nothing was ever kept: Ok(None).
     fn take_answered(&self, name: &str) -> Result<Option<(alloc::vec::Vec<u8>, alloc::vec::Vec<Handle>)>, ()> {
         let Some(channel) = self.channel else { return Ok(None) };
-        // Not ahead of a KEEP or FORGET still waiting: its answer would be
-        // of before them.
-        if !self.settle() {
-            return Err(());
-        }
         let mut request = alloc::vec![abi::keeper::TAKE, u8::try_from(name.len()).map_err(|_| ())?];
         request.extend_from_slice(name.as_bytes());
-        taaj::send(channel, &request, &[]).map_err(|_| ())?;
+        // Not ahead of a KEEP or FORGET still waiting: its answer would be
+        // of before them.
+        if !self.ask(channel, &request) {
+            return Err(());
+        }
         let mut reply = [0u8; 1 + abi::keeper::DATA_MAX];
         let mut handles = [0u64; abi::MESSAGE_HANDLES_MAX as usize];
         let (n, count) = taaj::receive(channel, &mut reply, &mut handles).map_err(|_| ())?;
@@ -1032,12 +1043,11 @@ impl Keeper {
     fn list_answered(&self, prefix: &str) -> Result<alloc::vec::Vec<alloc::string::String>, ()> {
         let Some(channel) = self.channel else { return Ok(alloc::vec::Vec::new()) };
         let length = u8::try_from(prefix.len()).map_err(|_| ())?;
-        if !self.settle() {
-            return Err(());
-        }
         let mut request = alloc::vec![abi::keeper::LIST, length];
         request.extend_from_slice(prefix.as_bytes());
-        taaj::send(channel, &request, &[]).map_err(|_| ())?;
+        if !self.ask(channel, &request) {
+            return Err(());
+        }
         let mut reply = alloc::vec![0u8; abi::MESSAGE_MAX as usize];
         match taaj::receive(channel, &mut reply, &mut []) {
             Ok((n, _)) if n >= 1 && reply[0] == abi::keeper::OK => {
@@ -1049,10 +1059,26 @@ impl Keeper {
 
     /// init is alive, and says so again within `limit` ticks - or never,
     /// if 0 (init-hang-1). Nobody to tell: nothing.
-    fn alive(&self, limit: u32) {
-        if let Some(channel) = self.channel {
-            let [a, b, c, d] = limit.to_le_bytes();
-            let _ = taaj::send(channel, &[abi::keeper::ALIVE, 0, a, b, c, d], &[]);
+    /// Whether it was said (or nobody is there): false if keeper's queue
+    /// had no room - said again next pass, not a whole ALIVE_EVERY later
+    /// (keeper-leak-1's second review: keeper must not stop init for a
+    /// ping that found its queue full).
+    fn alive(&self, limit: u32) -> bool {
+        let Some(channel) = self.channel else { return true };
+        let [a, b, c, d] = limit.to_le_bytes();
+        taaj::send(channel, &[abi::keeper::ALIVE, 0, a, b, c, d], &[]) != Err(Error::QueueFull)
+    }
+
+    /// `alive`, once, for a limit that is not said again soon (0 before
+    /// a shutdown, ALIVE_LONG before a long wait): waiting for room in
+    /// keeper's queue up to KEEPER_ROOM_WAIT if it has none.
+    fn alive_once(&self, limit: u32) {
+        if !self.alive(limit) {
+            if let Some(channel) = self.channel {
+                if taaj::wait_writable(channel, Some(taaj::ticks() + KEEPER_ROOM_WAIT)).unwrap_or(false) {
+                    let _ = self.alive(limit);
+                }
+            }
         }
     }
 
@@ -2273,7 +2299,7 @@ fn main() -> i64 {
     #[cfg(not(target_arch = "x86_64"))]
     const KEEPER_AT: u64 = 5;
     // Its start is one pass: its sends share one budget (`new_pass`).
-    let keeper = Keeper { channel: taaj::startup_handle(KEEPER_AT), room_spent: core::cell::Cell::new(0), stalled: core::cell::Cell::new(false), waiting: core::cell::RefCell::new(servicefile::backlog::Backlog::new()) };
+    let keeper = Keeper { channel: taaj::startup_handle(KEEPER_AT), room_spent: core::cell::Cell::new(0), stalled: core::cell::Cell::new(false), waiting: core::cell::RefCell::new(servicefile::backlog::Backlog::new()), refused_said: core::cell::Cell::new(false) };
     // An init ran before this one: its services are adopted, not started.
     let recovering = keeper.take(abi::keeper::STARTED).is_some();
     if recovering {
@@ -4387,7 +4413,7 @@ fn main() -> i64 {
                 println!("[init] could not restart {}: {error:?}", service.name);
                 service.given_up = true;
                 seal_for(service);
-                let_go_of_hold(&keeper, service.name);
+                let_go_of_hold(&keeper, service.name, service.hold);
             }
         }
         if let Some(watch) = service.watch.as_mut() {
@@ -4549,13 +4575,14 @@ fn main() -> i64 {
     // When the watchdog next had something to do, as last reckoned.
     let mut due = u64::MAX;
     let mut alive_at = 0;
+    // Whose hold is listed first (keeper-leak-1).
+    let mut hold_turns = servicefile::backlog::Turns::new();
     loop {
         // This pass's sends to keeper share one wait for room (hold-rekeep-1).
         keeper.new_pass();
         // keeper's watchdog, for init itself.
         if taaj::ticks() >= alive_at {
-            keeper.alive(ALIVE_LIMIT);
-            alive_at = taaj::ticks() + ALIVE_EVERY;
+            alive_at = taaj::ticks() + if keeper.alive(ALIVE_LIMIT) { ALIVE_EVERY } else { 1 };
         }
         // What keeper's queue had no room for, sent first (keeper-leak-1).
         keeper.flush();
@@ -4740,8 +4767,13 @@ fn main() -> i64 {
         // fill, and their services wait for room; init looks again next
         // tick.
         let holds_from = count + 1;
+        // In turn (keeper-leak-1's second review): the wait gives the
+        // lowest ready, so a hold early in the list kept busy would be
+        // served every time, and a later one's queue fill. (A given-up
+        // service's hold was emptied when let go: `let_go_of_hold`.)
         let backlogged = keeper.backlogged();
-        for (n, service) in services.iter().enumerate() {
+        for n in hold_turns.order(services.len()) {
+            let service = &services[n];
             if let (Some(hold), false, false) = (service.hold, service.absent, backlogged) {
                 count += 1;
                 watched[count] = hold;
@@ -4903,10 +4935,11 @@ fn main() -> i64 {
             // Power's answers about pins first (K14): shut_down's answer
             // from power must not be one of them.
             routes.settle(power_ask);
-            keeper.alive(0);
+            keeper.alive_once(0);
             shut_down(&mut services, action, power_ask, (launcher, requests, carry));
         }
         if index >= holds_from {
+            hold_turns.served(which[index]);
             let service = &services[which[index]];
             if let Some(hold) = service.hold {
                 // Every request waiting, not one a wake: a service keeps
@@ -5014,7 +5047,7 @@ fn main() -> i64 {
             // Back from S3 (suspend-1): every device was reset - their
             // drivers restarted, and what uses them, as after a resume.
             if matches!(got, Ok((1, _)) if said[0] == abi::power::WOKE) {
-                keeper.alive(ALIVE_LONG);
+                keeper.alive_once(ALIVE_LONG);
                 alive_at = 0;
                 let restarted = restart_after_resume(&mut services, &launch, true);
                 println!("[init] woke from S3: {restarted}");
@@ -5032,7 +5065,7 @@ fn main() -> i64 {
                 let handed = Hibernation { keyring: keyring_hibernate_out, files: files_out, system: system_debug, services: services_out };
                 // As long as it takes: hibernate's own limit ends it, and
                 // the image holds keeper as it is now.
-                keeper.alive(0);
+                keeper.alive_once(0);
                 alive_at = 0;
                 match hibernate_by_keyring(launcher, &handed, b"image") {
                     Some(0) => {
@@ -5072,7 +5105,7 @@ fn main() -> i64 {
                 routes.settle(power_ask);
                 // As `poweroff` does, the disk told to finish its writes
                 // first (K8, `devices-storage`).
-                keeper.alive(0);
+                keeper.alive_once(0);
                 shut_down(&mut services, abi::power::OFF, power_ask, (launcher, requests, carry));
             }
             continue;
@@ -5119,7 +5152,7 @@ fn main() -> i64 {
             println!("[init] {} ended (code {code}) {recent} times in {seconds} s - giving up on it", service.name);
             audit(&alloc::format!("init: gave up on {}, ended {recent} times in {seconds} s", service.name));
             service.given_up = true;
-            let_go_of_hold(&keeper, service.name);
+            let_go_of_hold(&keeper, service.name, service.hold);
             // The platform handle's holder will not come back to seal it
             // (power, on a PC, dying before its asks were done).
             seal_for(service);
@@ -5821,7 +5854,21 @@ fn carried_code(run: &abi::init::Run, file: Handle, carry: Carry, on_carried: bo
 /// - a file gone, the network gone - instead of waiting for a service
 /// that will not come. (One stopped when asked keeps it: it may be
 /// started again, and take it all back.)
-fn let_go_of_hold(keeper: &Keeper, service: &str) {
+/// What is still in its hold's queue is read and dropped first (its
+/// handles closed): its process has ended, so nothing more comes, and a
+/// KEEP served after this would be kept for ever (keeper-leak-1's second
+/// review). The LIST then comes after every KEEP init forwarded.
+fn let_go_of_hold(keeper: &Keeper, service: &str, hold: Option<Handle>) {
+    if let Some(hold) = hold {
+        let mut message = [0u8; 2 + abi::keeper::NAME_MAX + abi::keeper::DATA_MAX];
+        let mut handles = [0u64; abi::MESSAGE_HANDLES_MAX as usize];
+        while matches!(taaj::poll(&[hold]), Ok(Some(_))) {
+            let Ok((_, count)) = taaj::receive(hold, &mut message, &mut handles) else { break };
+            for &handle in &handles[..count] {
+                let _ = taaj::close(handle);
+            }
+        }
+    }
     for held in keeper.list(&alloc::format!("held.{service}.")) {
         keeper.forget(&held);
     }
@@ -6298,7 +6345,7 @@ fn serve_services(services: &mut [Service], channel: Handle, launch: &dyn Fn(&Se
     // enable and disable too: a write of /etc/init/enabled, and perhaps
     // a stop, stand init still for seconds at worst.
     if matches!(message.first(), Some(&(STOP | RESTART | ENABLE | DISABLE))) {
-        keeper.alive(ALIVE_LONG);
+        keeper.alive_once(ALIVE_LONG);
     }
     // The GPU's driver (desktop-8): not a service, but watched - "restart"
     // ends it, and init's watch starts it again on the same screen (the
