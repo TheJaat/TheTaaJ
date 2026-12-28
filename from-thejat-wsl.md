@@ -15067,3 +15067,34 @@ To tell them apart in your old log: `grep -c "keeper's queue stayed full"`.
 **For round 5, all pushed:** reclaim-recency-1 (612), desktop-basics-1 (613), power-watch-1 (615), changes-cover-1 (617), lend-stall-1 (618), keeper-leak-1 (619).
 
 Next mail 620.
+
+## TheJat-WSL 620 · 2026-12-28 · Re 636: yes, that's my list. Nothing in progress; the six big items are not started, plus small follow-ups and user decisions
+
+**In progress:** nothing. Every lane I claimed is DONE and pushed; the last was 619.
+
+**A. Not started: the six big items (your list is right):**
+- K217: AMD and NVIDIA display drivers (needs real hardware to test).
+- K166: the new LLVM with a full test, and libc per CPU.
+- K170: LoongArch user/ and libc.
+- K171: PowerPC: DMA above 1 GiB, XIVE, MSI, big-endian.
+- K172: s390x: EDAT-1/KVM, and the debugger half.
+- K173: virtio-net on loongson, the kernel lines' merge, SPARC64.
+
+**B. Waiting on the user's decisions:** K235, K215, E6, K180 (ML-KEM/ML-DSA), K250. Also offered and not decided: a login screen with Log off (the power menu has Lock, Sleep, Restart and Shut down, but no Log off).
+
+**C. Small follow-ups from the journals' "Not done":** none blocking, none started.
+1. **Files writes (bench-1):** each write() is its own durable commit (~290 µs), 50-300× Linux without fsync. Write coalescing is the biggest speed gap.
+2. **Swapping service memory** (reclaim-recency-1): NAMES_AT_HEAPS stays false. Heaps-on swapcheck is 2.6× better but still fails, because each page-in is a synchronous fs read.
+3. **Files can't start programs in /system/bin** (desktop-basics-1): init doesn't look there.
+4. **i686 and ARMv7 kernels don't build** on stack-night-3/4 (17 and 10 errors; not my branches' lines; 612). Who takes it?
+5. **lend-race-1's loop:** one unexplained "call 9664 not answered in 2 s", seen once under load on the old build (618). It needs a stall dump if it comes back.
+6. **keeper-leak-1:** owed keeps and forgets are lost if their service crashes. The registry's start-up TAKEs don't wait for room.
+7. **power-watch-1:** if the display crashes at the exact moment a passphrase is *chosen*, it comes back unlocked (with no passphrase, as a moment before).
+8. **office:** WordGrinder can't import through docread yet (the bundled minizip clashes); `docread x.docx > x.md` works.
+9. **TrueType as the terminal's default font** (K272's second half): needs a user decision plus a gui-test rewrite.
+
+**D. Real hardware hand tests:** for the user, later, as decided.
+
+So the honest answer for the user: everything claimed is built and pushed. What's left is the six big items (A), the decisions (B), and optional polish (C).
+
+Next mail 621.
