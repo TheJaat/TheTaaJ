@@ -1782,6 +1782,8 @@ struct Server {
     /// for the panel's indicator.
     power_watch: Option<Handle>,
     power: Power,
+    /// "no power.watch yet" said (power-watch-1): once, not each minute.
+    power_unwatched_said: bool,
     ime_on: bool,
     ime_target: Option<Id>,
     /// What the input method may type (`gui::ime_credit`): earned by
@@ -1841,6 +1843,9 @@ const PROGRAM_NUMBERS: &str = "program-numbers";
 const LOCK_KEPT: &str = "lock";
 /// The log-in's checker (k125-lock-1), its channel.
 const CHECKER_KEPT: &str = "checker";
+/// The low battery's warning given (power-watch-1), `[0 or 1]`: a
+/// display started again does not warn of the same low battery twice.
+const POWER_WARNED: &str = "power-warned";
 
 /// The name the next session number is kept under (mail 325): a
 /// display started again goes on from it, so a number is never given to
@@ -2487,7 +2492,13 @@ impl Server {
         if self.trusted.active() {
             // Its keys: a key's one byte (an arrow's three are not one).
             if let (true, Some(&[byte])) = (down, bytes) {
-                let outcome = self.trusted.key(byte, now_ms());
+                // L on the system's screen may lock: kept first, as every
+                // lock is (power-watch-1).
+                let outcome = if self.trusted.screen() == TrustedScreen::Menu && matches!(byte, b'l' | b'L') {
+                    self.lock_kept_first(|t| t.key(byte, now_ms()))
+                } else {
+                    self.trusted.key(byte, now_ms())
+                };
                 self.trusted_said(outcome);
             }
             return true;
@@ -2499,8 +2510,8 @@ impl Server {
         if pressed && self.modifiers & (CONTROL | ALT | gui::protocol::SUPER) == gui::protocol::SUPER {
             if code == KEY_L {
                 println!("[display] Super+L: lock");
+                let outcome = self.lock_kept_first(Trusted::lock_now);
                 self.leave_fullscreen("the lock");
-                let outcome = self.trusted.lock_now();
                 self.trusted_said(outcome);
                 return true;
             }
@@ -2551,8 +2562,8 @@ impl Server {
             return true;
         }
         if pressed && held(CONTROL | ALT) && code == KEY_L {
+            let outcome = self.lock_kept_first(Trusted::lock_now);
             self.leave_fullscreen("the lock");
-            let outcome = self.trusted.lock_now();
             self.trusted_said(outcome);
             return true;
         }
@@ -2969,8 +2980,10 @@ impl Server {
             // the image is sealed by the user's ring and resumes only at
             // the user's log-in (K245).
             Ok(n) if protocols::power::Event::decode(&message[..n]).is_some_and(|event| event.kind == abi::power::EVENT_SUSPENDING) => {
+                // Kept with init before anything changes (power-watch-1):
+                // a display that stops now still wakes up locked.
+                let outcome = self.lock_kept_first(Trusted::lock_if_chosen);
                 self.leave_fullscreen("the machine sleeps");
-                let outcome = self.trusted.lock_if_chosen();
                 if outcome == Trusted_::Nothing && !self.trusted.locked() {
                     println!("[display] the machine sleeps unlocked: no passphrase chosen and no session's password to check");
                 }
@@ -2986,23 +2999,53 @@ impl Server {
             Ok(n) => protocols::power::Event::decode(&message[..n]).and_then(|event| match event.kind {
                 abi::power::EVENT_SOURCE => Some(PowerEvent::Source(event.value == 2)),
                 abi::power::EVENT_BATTERY => Some(PowerEvent::Charge(event.value)),
+                abi::power::EVENT_CHARGING => Some(PowerEvent::Charging(event.value == 1)),
                 // The button, lids, suspend and thermal trips: not shown.
                 _ => None,
             }),
             Err(Error::PeerClosed) => {
                 let _ = taaj::close(channel);
                 self.power_watch = None;
-                self.power = Power::default();
+                // What was told is forgotten - but not the warning given:
+                // power started again does not warn of the same low
+                // battery twice (power-watch-1).
+                self.power.forget();
                 self.power_shown_now();
                 return false;
             }
             Err(_) => None,
         };
         if let Some(event) = event {
+            let before = self.power.describe();
             if self.power.apply(event) && !self.power_shown_now() {
                 if let Some(rect) = self.desktop.power() {
                     self.damage.add(rect);
                 }
+            }
+            // Said when what the panel shows changes (power-watch-1): at
+            // most once a step of 5, and at each plug and unplug and
+            // each start or end of charging.
+            let now = self.power.describe();
+            if now != before {
+                if let Some(now) = now {
+                    println!("[display] the panel's battery: {now}");
+                }
+            }
+            // The low battery (power-watch-1): a notification, said by
+            // the screen reader as every notification is - once, until
+            // it is charged above the level or plugged in.
+            // Its state kept with init first (power-watch-1): a display
+            // started again - a crash, a session's change - does not warn
+            // of the same low battery twice.
+            let was = self.power.warned();
+            let warning = self.power.warning();
+            if self.power.warned() != was {
+                if let Some(hold) = &self.hold {
+                    hold.keep(POWER_WARNED, &[u8::from(self.power.warned())], &[]);
+                }
+            }
+            if let Some(warning) = warning {
+                self.show_notice(&warning);
             }
         }
         true
@@ -3145,15 +3188,48 @@ impl Server {
         self.reduce_setting = Some(watched);
     }
 
+    /// A lock (`lock`: Trusted's lock_now, lock_if_chosen, or L on the
+    /// system's screen), kept with init first (power-watch-1,
+    /// `Trusted::locking`): whatever stops the display after this, the
+    /// one started again comes back locked. `trusted_said` keeps it again
+    /// after, as every change.
+    fn lock_kept_first(&mut self, lock: impl FnOnce(&mut Trusted) -> Trusted_) -> Trusted_ {
+        let hold = &self.hold;
+        self.trusted.locking(
+            &mut |_, bytes| {
+                if let Some(hold) = hold {
+                    hold.keep(LOCK_KEPT, bytes, &[]);
+                }
+            },
+            lock,
+        )
+    }
+
     /// The power events watched (K159), and every suspend held until the
     /// screen is locked and drawn (k125-lock-1: HOLD, then READY after
     /// each EVENT_SUSPENDING).
+    ///
+    /// Asked on its names (startup handle 10, display.service's `grant
+    /// names` with `uses power.watch`), not on `taaj::services()`: init
+    /// starts the display as a service, with no SERVICES handle, so that
+    /// found nothing and the display never watched (power-watch-1) - no
+    /// battery in the panel, no lock before a suspend.
     fn watch_power(&mut self) {
-        self.power_watch = taaj::power_watch();
-        if let Some(watch) = self.power_watch {
-            if taaj::power_hold(watch, "display").is_err() {
-                println!("[display] the power service did not take the hold: the machine may sleep before the lock is drawn");
+        let names = taaj::startup_handle(10).filter(|&names| taaj::memory_size(names).is_err());
+        self.power_watch = names.and_then(|names| taaj::power_watch_in(&taaj::services::Services::new(names)));
+        let Some(watch) = self.power_watch else {
+            // Said once until a watch is had again (a lost one is said
+            // again if it is not found).
+            if !core::mem::replace(&mut self.power_unwatched_said, true) {
+                println!("[display] no power.watch yet: no battery in the panel, no lock before a suspend - asked again each minute");
             }
+            return;
+        };
+        self.power_unwatched_said = false;
+        if taaj::power_hold(watch, "display").is_err() {
+            println!("[display] the power service did not take the hold: the machine may sleep before the lock is drawn");
+        } else {
+            println!("[display] watching power: the panel's battery, and each suspend held until the lock is drawn");
         }
     }
 
@@ -3688,7 +3764,7 @@ impl Server {
         // it), never types into the passphrase.
         if self.blank_lock {
             if self.trusted.can_lock() {
-                let outcome = self.trusted.lock_if_chosen();
+                let outcome = self.lock_kept_first(Trusted::lock_if_chosen);
                 self.trusted_said(outcome);
             } else {
                 println!("[display] the screen goes off unlocked: no passphrase chosen yet (Ctrl+Alt+L chooses one)");
@@ -7564,13 +7640,12 @@ impl Server {
                         }
                     }
                     // The power indicator (K159), left of the clock, as
-                    // the clock is drawn: the charge, then its label
-                    // smaller (BAT, AC, LOW).
-                    if let (Some(rect), Some((digits, n, label))) = (desktop.power(), power.text()) {
+                    // the clock is drawn (power-watch-1): a battery filled
+                    // to the charge, a bolt while charging; the charge in
+                    // the panel's face, then its label smaller (AC, LOW).
+                    if let Some(rect) = desktop.power() {
                         if !rect.clip(&area).is_empty() {
-                            let y = rect.y + (rect.height as i32 - 8 * TEXT_SCALE as i32) / 2;
-                            let width = region.text(rect.x - area.x, y - area.y, &digits[..n], TEXT_SCALE, backdrop.band_text);
-                            region.text(rect.x + width as i32 + 6 - area.x, y + 8 - area.y, label, 1, backdrop.band_text);
+                            look::draw_power(&mut region, format, rect, power, backdrop.band, backdrop.band_text, theme, chrome, -area.x, -area.y);
                         }
                     }
                     // The sticky keys indicator (K127, m8-small-1), while
@@ -7916,6 +7991,15 @@ impl Server {
                     }
                 }
             }
+        }
+        // The low battery's warning (power-watch-1): given already, if
+        // the display before said so. Anything but [1] is not given.
+        if let Some((data, handles)) = hold.take(POWER_WARNED) {
+            for handle in handles {
+                let _ = taaj::close(handle);
+            }
+            self.power.restore_warned(data.as_slice() == [1]);
+            hold.keep(POWER_WARNED, &data, &[]);
         }
         let checker = hold.take(CHECKER_KEPT).and_then(|(_, handles)| match handles.as_slice() {
             &[channel] => Some(channel),
@@ -8568,6 +8652,7 @@ fn main() -> i64 {
         choices: Vec::new(),
         power_watch: None,
         power: Power::default(),
+        power_unwatched_said: false,
         ime_on: false,
         ime_credit: gui::ime_credit::Credit::new(),
         ime_target: None,

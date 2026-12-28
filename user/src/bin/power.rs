@@ -1370,6 +1370,10 @@ impl Firmware {
             if summary.percent != 255 {
                 state.push((power::EVENT_BATTERY, u32::from(summary.percent), event_text(power::EVENT_BATTERY, u32::from(summary.percent), summary)));
             }
+            // power-watch-1: whether they charge, for the panel.
+            if let Some(charging) = summary.charging() {
+                state.push((power::EVENT_CHARGING, u32::from(charging), event_text(power::EVENT_CHARGING, u32::from(charging), summary)));
+            }
         }
         state
     }
@@ -1784,6 +1788,8 @@ fn event_text(kind: u8, value: u32, summary: &acpi_battery::Summary) -> alloc::s
     match kind {
         power::EVENT_SOURCE if value == 2 => alloc::string::String::from("power: on battery"),
         power::EVENT_SOURCE => alloc::string::String::from("power: on mains"),
+        power::EVENT_CHARGING if value == 1 => alloc::string::String::from("battery: charging"),
+        power::EVENT_CHARGING => alloc::string::String::from("battery: not charging"),
         _ => {
             let on_battery = summary.source == 2;
             let level = if !on_battery {

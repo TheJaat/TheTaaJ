@@ -246,6 +246,13 @@ pub struct Summary {
 
 impl Summary {
     pub const NOT_KNOWN: u32 = u32::MAX;
+
+    /// Whether the batteries charge (power-watch-1, EVENT_CHARGING): any
+    /// of them says so in `_BST`. None while no charge is known - no
+    /// battery, or none read yet.
+    pub fn charging(&self) -> Option<bool> {
+        (self.percent != 255).then_some(u64::from(self.state) & CHARGING != 0)
+    }
 }
 
 pub fn summary(batteries: &[Battery], on_battery: Option<bool>) -> Summary {
@@ -287,9 +294,11 @@ pub fn summary(batteries: &[Battery], on_battery: Option<bool>) -> Summary {
 ///   is not an event every 2 s - power reads every 2 s), or at once when
 ///   it falls to BATTERY_LOW or BATTERY_CRITICAL on battery: a desktop
 ///   warns at the first and should save at the second, and 10% is not a
-///   step of 5 away from 11%.
+///   step of 5 away from 11%;
+/// - whether they charge (power-watch-1), after the charge, when it
+///   changes - known only with a charge (`Summary::charging`).
 pub fn changes(before: Option<&Summary>, now: &Summary) -> Vec<(u8, u32)> {
-    use abi::power::{BATTERY_CRITICAL, BATTERY_LOW, EVENT_BATTERY, EVENT_SOURCE};
+    use abi::power::{BATTERY_CRITICAL, BATTERY_LOW, EVENT_BATTERY, EVENT_CHARGING, EVENT_SOURCE};
     let mut told = Vec::new();
     let Some(before) = before else {
         if now.source != 0 {
@@ -297,6 +306,9 @@ pub fn changes(before: Option<&Summary>, now: &Summary) -> Vec<(u8, u32)> {
         }
         if now.percent != 255 {
             told.push((EVENT_BATTERY, u32::from(now.percent)));
+        }
+        if let Some(charging) = now.charging() {
+            told.push((EVENT_CHARGING, u32::from(charging)));
         }
         return told;
     };
@@ -309,6 +321,9 @@ pub fn changes(before: Option<&Summary>, now: &Summary) -> Vec<(u8, u32)> {
         if step || fell_to(BATTERY_LOW) || fell_to(BATTERY_CRITICAL) {
             told.push((EVENT_BATTERY, u32::from(now.percent)));
         }
+    }
+    if let Some(charging) = now.charging().filter(|&c| before.charging() != Some(c)) {
+        told.push((EVENT_CHARGING, u32::from(charging)));
     }
     told
 }
@@ -615,7 +630,7 @@ mod tests {
     #[test]
     fn changes_are_told_by_steps_and_at_the_low_levels() {
         use abi::power::{EVENT_BATTERY as B, EVENT_SOURCE as S};
-        assert_eq!(changes(None, &at(2, 50)), [(S, 2), (B, 50)], "the first reading: what is known of it");
+        assert_eq!(changes(None, &at(2, 50)), [(S, 2), (B, 50), (abi::power::EVENT_CHARGING, 0)], "the first reading: what is known of it");
         assert_eq!(changes(None, &at(0, 255)), [], "nothing known: nothing");
         assert_eq!(changes(Some(&at(2, 50)), &at(2, 49)), [(B, 49)], "50 to 49 is another step of 5");
         assert_eq!(changes(Some(&at(2, 49)), &at(2, 46)), [], "within a step: nothing");
@@ -628,7 +643,28 @@ mod tests {
         assert_eq!(changes(Some(&at(1, 80)), &at(2, 80)), [(S, 2)], "unplugged");
         assert_eq!(changes(Some(&at(2, 80)), &at(1, 81)), [(S, 1)], "plugged in, and charging within the step");
         assert_eq!(changes(Some(&at(2, 80)), &at(0, 80)), [], "a source not known is not a change");
-        assert_eq!(changes(Some(&at(2, 255)), &at(2, 40)), [(B, 40)], "known at last");
+        assert_eq!(changes(Some(&at(2, 255)), &at(2, 40)), [(B, 40), (abi::power::EVENT_CHARGING, 0)], "known at last");
         assert_eq!(changes(Some(&at(2, 40)), &at(2, 255)), [], "not known now: nothing to tell");
+    }
+
+    /// power-watch-1: whether the batteries charge, told with the first
+    /// charge known and then at each change - never without a charge.
+    #[test]
+    fn charging_is_told_with_the_charge_and_at_each_change() {
+        use abi::power::{EVENT_BATTERY as B, EVENT_CHARGING as C, EVENT_SOURCE as S};
+        let with = |source: u8, percent: u8, state: u64| Summary { state: state as u8, ..at(source, percent) };
+        assert_eq!(at(2, 50).charging(), Some(false));
+        assert_eq!(with(1, 50, CHARGING).charging(), Some(true));
+        assert_eq!(with(1, 50, DISCHARGING | CRITICAL).charging(), Some(false), "only the charging bit");
+        assert_eq!(with(1, 255, CHARGING).charging(), None, "no charge known: not known");
+        assert_eq!(changes(None, &with(1, 60, CHARGING)), [(S, 1), (B, 60), (C, 1)], "the first reading: charging, last");
+        assert_eq!(changes(None, &at(2, 50)), [(S, 2), (B, 50), (C, 0)]);
+        assert_eq!(changes(None, &with(1, 255, CHARGING)), [(S, 1)], "no charge: nothing about charging");
+        assert_eq!(changes(Some(&with(1, 60, CHARGING)), &with(1, 61, CHARGING)), [], "still charging, within a step");
+        assert_eq!(changes(Some(&with(1, 74, CHARGING)), &with(1, 75, 0)), [(B, 75), (C, 0)], "held at a limit: no longer charging");
+        assert_eq!(changes(Some(&with(1, 75, 0)), &with(2, 75, DISCHARGING)), [(S, 2)], "unplugged: it was not charging already");
+        assert_eq!(changes(Some(&with(2, 75, DISCHARGING)), &with(1, 75, CHARGING)), [(S, 1), (C, 1)], "plugged in: charging");
+        assert_eq!(changes(Some(&with(1, 255, CHARGING)), &with(1, 40, CHARGING)), [(B, 40), (C, 1)], "known at last: told");
+        assert_eq!(changes(Some(&with(1, 40, CHARGING)), &with(1, 255, 0)), [], "not known now: nothing");
     }
 }

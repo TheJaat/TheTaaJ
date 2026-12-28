@@ -2887,9 +2887,17 @@ pub fn suspend(handle: Handle, types: (u8, u8)) -> Result<u64, Error> {
 /// a lid, the source, the charge by steps of 5 and at the low levels,
 /// suspend and wake, a thermal trip. Asked on "power.watch", which the
 /// program's manifest must use; None without it. Closing the handle
-/// ends the watch.
+/// ends the watch. A program's: on its SERVICES handle - a service,
+/// which init starts with its names among its file's grants, asks on
+/// those (`power_watch_in`).
 pub fn power_watch() -> Option<Handle> {
-    let watch = services()?.lookup("power.watch").ok()?;
+    power_watch_in(&services()?)
+}
+
+/// `power_watch` on the registry channel `names` (power-watch-1): the
+/// display's, which display.service grants as its startup handle 10.
+pub fn power_watch_in(names: &services::Services) -> Option<Handle> {
+    let watch = names.lookup("power.watch").ok()?;
     // The service's handle is only for this one request: closed on
     // every path (battery-panel-1: the display asks again each minute
     // while it has no watch, and each ask kept one more handle).

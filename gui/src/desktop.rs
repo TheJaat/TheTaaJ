@@ -140,9 +140,11 @@ pub const TASK_LIST_ROW: u32 = 28;
 /// The panel's clock (K119): at the band's right end, this wide.
 pub const CLOCK_WIDTH: u32 = 104;
 /// The panel's power indicator (K159), left of the clock, this wide:
-/// "100%" at the text scale (4 glyphs of 16) and a small label ("BAT",
-/// "AC", "LOW", 3 of 8) after a gap of 6 - 94.
-pub const POWER_WIDTH: u32 = 96;
+/// a battery drawn (look::BATTERY_WIDTH, 24, after a margin of 2), a
+/// gap of 6, the charge as the clock's text ("100%": 4 glyphs of 12 in
+/// the pixel face, less in TrueType's), a gap of 6 and a small label
+/// ("AC", "LOW": 3 of 6) - 104, and 2 to spare (power-watch-1).
+pub const POWER_WIDTH: u32 = 106;
 /// The panel's sticky keys indicator (K127, m8-small-1), left of the
 /// power indicator (or the clock): while sticky keys is on, a letter at
 /// the text scale for each group of modifiers latched (S, C, A, W - Shift,
@@ -157,8 +159,9 @@ pub const LATCH_LETTERS: [u8; 4] = *b"SCAW";
 pub const POWER_LOW: u8 = 10;
 
 /// What the power service told (K159's `power.watch`), as the panel's
-/// indicator needs it: the batteries' charge and where the power comes
-/// from. Lids, the button, suspend and thermal trips are not shown.
+/// indicator needs it: the batteries' charge, where the power comes
+/// from, and whether they charge. Lids, the button, suspend and thermal
+/// trips are not shown.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Power {
     /// All the batteries together, in percent; None until told - and
@@ -168,17 +171,39 @@ pub struct Power {
     /// Running on the battery (true) or the mains (false); None until
     /// told.
     pub on_battery: Option<bool>,
+    /// The batteries charge (power-watch-1, EVENT_CHARGING); None until
+    /// told - an older power service never tells it.
+    pub charging: Option<bool>,
+    /// The low battery's warning was given (power-watch-1): it is given
+    /// again only after the charge was above POWER_LOW, or the mains in.
+    warned: bool,
 }
 
 /// One power event, as the indicator reads it - display turns
-/// `abi::power`'s EVENT_SOURCE and EVENT_BATTERY into these (gui does
-/// not depend on `abi`).
+/// `abi::power`'s EVENT_SOURCE, EVENT_BATTERY and EVENT_CHARGING into
+/// these (gui does not depend on `abi`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PowerEvent {
     /// The source: on the battery (true) or the mains.
     Source(bool),
     /// The charge, in percent (above 100 taken as 100).
     Charge(u32),
+    /// Whether the batteries charge (power-watch-1).
+    Charging(bool),
+}
+
+/// Where the power comes from, as the indicator shows it (power-watch-1).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Supply {
+    /// Not told yet: the charge alone.
+    Unknown,
+    /// On the battery, discharging.
+    Battery,
+    /// On the mains, the batteries charging: a bolt in the battery.
+    Charging,
+    /// On the mains, not charging - full, or held below full by a charge
+    /// limit (or a power service too old to say).
+    Mains,
 }
 
 impl Power {
@@ -188,6 +213,7 @@ impl Power {
         match event {
             PowerEvent::Source(on_battery) => self.on_battery = Some(on_battery),
             PowerEvent::Charge(percent) => self.charge = Some(percent.min(100) as u8),
+            PowerEvent::Charging(charging) => self.charging = Some(charging),
         }
         *self != before
     }
@@ -197,10 +223,28 @@ impl Power {
         self.charge.is_some()
     }
 
+    /// Where the power comes from. Charging counts only on the mains: a
+    /// battery that says it charges while the source says battery is
+    /// shown discharging - the source is what the user acts on.
+    pub fn supply(&self) -> Supply {
+        match (self.on_battery, self.charging) {
+            (None, _) => Supply::Unknown,
+            (Some(true), _) => Supply::Battery,
+            (Some(false), Some(true)) => Supply::Charging,
+            (Some(false), _) => Supply::Mains,
+        }
+    }
+
+    /// Low: on the battery, at or below POWER_LOW.
+    pub fn low(&self) -> bool {
+        self.supply() == Supply::Battery && self.charge.is_some_and(|charge| charge <= POWER_LOW)
+    }
+
     /// The indicator's text: the charge ("87%", up to 4 bytes, the
     /// length with it) and a small label after it - LOW on the battery
-    /// at or below POWER_LOW, BAT on the battery, AC on the mains, and
-    /// nothing while the source is not yet known. None when not shown.
+    /// at or below POWER_LOW, AC on the mains (charging or not: the
+    /// battery drawn has the bolt), nothing otherwise - the battery drawn
+    /// says the rest. None when not shown.
     pub fn text(&self) -> Option<([u8; 4], usize, &'static [u8])> {
         let charge = self.charge?;
         let mut digits = [0u8; 4];
@@ -215,13 +259,72 @@ impl Power {
         }
         digits[n] = b'0' + charge % 10;
         digits[n + 1] = b'%';
-        let label: &'static [u8] = match self.on_battery {
-            Some(true) if charge <= POWER_LOW => b"LOW",
-            Some(true) => b"BAT",
-            Some(false) => b"AC",
-            None => b"",
+        let label: &'static [u8] = match self.supply() {
+            Supply::Battery if self.low() => b"LOW",
+            Supply::Charging | Supply::Mains => b"AC",
+            Supply::Battery | Supply::Unknown => b"",
         };
         Some((digits, n + 2, label))
+    }
+
+    /// How much of a battery `inner` pixels wide is filled: the charge's
+    /// share, to the nearest pixel - so that only 100% (and 98, 99 of
+    /// 18) looks full - but a pixel at least above 0%; 0 at 0% or before
+    /// a charge is told.
+    pub fn filled(&self, inner: u32) -> u32 {
+        let charge = u32::from(self.charge.unwrap_or(0));
+        ((charge * inner + 50) / 100).max(u32::from(charge > 0)).min(inner)
+    }
+
+    /// What power told forgotten, as when its watch closes - the charge,
+    /// the source, charging - but the low battery's warning kept, so a
+    /// power service started again does not warn of the same low
+    /// battery twice.
+    pub fn forget(&mut self) {
+        *self = Power { warned: self.warned, ..Power::default() };
+    }
+
+    /// The indicator in words, for the log and the screen reader:
+    /// "66%, on battery", "88%, charging", "100%, on mains", "42%".
+    pub fn describe(&self) -> Option<alloc::string::String> {
+        let charge = self.charge?;
+        Some(match self.supply() {
+            Supply::Unknown => alloc::format!("{charge}%"),
+            Supply::Battery => alloc::format!("{charge}%, on battery"),
+            Supply::Charging => alloc::format!("{charge}%, charging"),
+            Supply::Mains => alloc::format!("{charge}%, on mains"),
+        })
+    }
+
+    /// Whether the low battery's warning was given (and not re-armed):
+    /// what a display started again takes back (`restore_warned`), so
+    /// that it does not warn of the same low battery twice.
+    pub fn warned(&self) -> bool {
+        self.warned
+    }
+
+    /// The warning's state as a display before this one kept it.
+    pub fn restore_warned(&mut self, warned: bool) {
+        self.warned = warned;
+    }
+
+    /// The low battery's warning (power-watch-1), to show as a
+    /// notification: once when the charge is first at or below POWER_LOW
+    /// on the battery; again only after it has been above it, or the
+    /// mains were in (then unplugged with the battery still low: warned
+    /// again). Neither the charge nor the source known: nothing changes.
+    pub fn warning(&mut self) -> Option<alloc::string::String> {
+        if self.low() {
+            if core::mem::replace(&mut self.warned, true) {
+                return None;
+            }
+            return Some(alloc::format!("Battery low: {}% left. Plug in the charger.", self.charge.unwrap_or(0)));
+        }
+        let recovered = matches!(self.supply(), Supply::Charging | Supply::Mains) || self.charge.is_some_and(|charge| charge > POWER_LOW);
+        if recovered {
+            self.warned = false;
+        }
+        None
     }
 }
 
@@ -2090,7 +2193,7 @@ mod tests {
         assert_eq!(text(&p), Some((String::from("87%"), &b"AC"[..])));
         assert!(!p.apply(PowerEvent::Charge(87)), "the same charge again is no change");
         assert!(p.apply(PowerEvent::Source(true)));
-        assert_eq!(text(&p), Some((String::from("87%"), &b"BAT"[..])));
+        assert_eq!(text(&p), Some((String::from("87%"), &b""[..])), "on the battery: the battery drawn says it");
         // At power's low level on the battery: LOW; on the mains: AC.
         p.apply(PowerEvent::Charge(u32::from(POWER_LOW)));
         assert_eq!(text(&p), Some((String::from("10%"), &b"LOW"[..])));
@@ -2100,7 +2203,7 @@ mod tests {
         assert_eq!(text(&p), Some((String::from("5%"), &b"AC"[..])));
         p.apply(PowerEvent::Charge(11));
         p.apply(PowerEvent::Source(true));
-        assert_eq!(text(&p), Some((String::from("11%"), &b"BAT"[..])));
+        assert_eq!(text(&p), Some((String::from("11%"), &b""[..])));
         // Full, and past full (a battery that says 101): 100%.
         p.apply(PowerEvent::Charge(100));
         assert_eq!(text(&p).unwrap().0, "100%");
@@ -2128,6 +2231,110 @@ mod tests {
         assert_eq!(d.clock().x, power.x + (POWER_WIDTH + TASK_GAP) as i32);
         assert!(d.set_power_shown(false));
         assert_eq!((d.task_bar(), d.clock(), d.power()), (Rect::new(140, 0, 776, 40), clock, None), "not as before once hidden");
+    }
+
+    /// power-watch-1: charging, on the mains, on the battery - from the
+    /// source and EVENT_CHARGING together; how much of the battery drawn
+    /// is filled; the words said and logged.
+    #[test]
+    fn the_power_indicator_tells_charging_from_the_mains_and_the_battery() {
+        let mut p = Power::default();
+        assert_eq!(p.supply(), Supply::Unknown);
+        assert!(p.apply(PowerEvent::Charging(true)));
+        assert_eq!(p.supply(), Supply::Unknown, "charging, but no source told");
+        p.apply(PowerEvent::Source(false));
+        assert_eq!(p.supply(), Supply::Charging);
+        assert!(!p.apply(PowerEvent::Charging(true)), "told again: no change");
+        assert!(p.apply(PowerEvent::Charging(false)));
+        assert_eq!(p.supply(), Supply::Mains, "full, or held at a limit");
+        p.apply(PowerEvent::Charging(true));
+        p.apply(PowerEvent::Source(true));
+        assert_eq!(p.supply(), Supply::Battery, "the source wins over a stale charging");
+        let mut q = Power::default();
+        q.apply(PowerEvent::Source(false));
+        q.apply(PowerEvent::Charge(60));
+        assert_eq!(q.supply(), Supply::Mains, "a power service that never tells charging: on mains");
+        assert_eq!(q.text().unwrap().2, b"AC");
+        q.apply(PowerEvent::Charging(true));
+        assert_eq!(q.text().unwrap().2, b"AC", "charging is the bolt, the label stays AC");
+        assert_eq!(q.describe().as_deref(), Some("60%, charging"));
+        q.apply(PowerEvent::Charging(false));
+        assert_eq!(q.describe().as_deref(), Some("60%, on mains"));
+        q.apply(PowerEvent::Source(true));
+        assert_eq!(q.describe().as_deref(), Some("60%, on battery"));
+        assert_eq!(Power::default().describe(), None);
+        let mut r = Power::default();
+        r.apply(PowerEvent::Charge(42));
+        assert_eq!(r.describe().as_deref(), Some("42%"));
+
+        // The fill, of an inside 18 pixels wide.
+        let at = |charge: u32| {
+            let mut p = Power::default();
+            p.apply(PowerEvent::Charge(charge));
+            p.filled(18)
+        };
+        assert_eq!(Power::default().filled(18), 0, "no charge told: empty");
+        assert_eq!((at(0), at(1), at(5), at(50), at(94), at(95), at(97), at(98), at(100), at(250)), (0, 1, 1, 9, 17, 17, 17, 18, 18, 18));
+    }
+
+    /// power-watch-1: the low battery warned of once - at POWER_LOW on
+    /// the battery, not above it, not on the mains; again only after it
+    /// was above, or plugged in.
+    #[test]
+    fn the_low_battery_is_warned_of_once() {
+        let mut p = Power::default();
+        p.apply(PowerEvent::Charge(9));
+        assert_eq!(p.warning(), None, "no source told: not known to be on the battery");
+        p.apply(PowerEvent::Source(false));
+        assert_eq!(p.warning(), None, "on the mains: no warning");
+        p.apply(PowerEvent::Source(true));
+        assert_eq!(p.warning().as_deref(), Some("Battery low: 9% left. Plug in the charger."));
+        assert_eq!(p.warning(), None, "once");
+        p.apply(PowerEvent::Charge(5));
+        assert_eq!(p.warning(), None, "lower still: still once");
+        assert!(p.low());
+        // Plugged in, then out again while low: warned again.
+        p.apply(PowerEvent::Source(false));
+        assert!(!p.low());
+        assert_eq!(p.warning(), None);
+        p.apply(PowerEvent::Source(true));
+        assert_eq!(p.warning().as_deref(), Some("Battery low: 5% left. Plug in the charger."));
+        // Above the level (charged elsewhere, a new battery), then down.
+        p.apply(PowerEvent::Charge(11));
+        assert!(!p.low());
+        assert_eq!(p.warning(), None);
+        p.apply(PowerEvent::Charge(u32::from(POWER_LOW)));
+        assert!(p.low(), "at the level is low");
+        assert!(p.warning().is_some(), "after being above: warned again");
+        // A display started again with the warning kept: not warned
+        // twice; with none kept: warned.
+        let mut kept = Power::default();
+        kept.restore_warned(p.warned());
+        kept.apply(PowerEvent::Source(true));
+        kept.apply(PowerEvent::Charge(9));
+        assert_eq!(kept.warning(), None, "warned again after a restart");
+        let mut fresh = Power::default();
+        fresh.restore_warned(false);
+        fresh.apply(PowerEvent::Source(true));
+        fresh.apply(PowerEvent::Charge(9));
+        assert!(fresh.warning().is_some());
+        // Forgotten (power's watch closed) and told again: the warning
+        // is kept, not given twice for the same low battery.
+        p.forget();
+        assert_eq!((p.charge, p.on_battery, p.charging), (None, None, None));
+        p.apply(PowerEvent::Source(true));
+        p.apply(PowerEvent::Charge(9));
+        assert_eq!(p.warning(), None, "power started again: not warned twice");
+        // A first charge already low, on the battery: warned at once.
+        let mut q = Power::default();
+        q.apply(PowerEvent::Source(true));
+        q.apply(PowerEvent::Charge(3));
+        assert!(q.warning().is_some());
+        // Just above: never.
+        let mut r = Power::default();
+        r.apply(PowerEvent::Source(true));
+        r.apply(PowerEvent::Charge(u32::from(POWER_LOW) + 1));
+        assert_eq!(r.warning(), None);
     }
 
     #[test]
