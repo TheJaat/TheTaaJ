@@ -4,14 +4,15 @@
 # its own is opened for it); and it reads and keeps the choice in the
 # machine's settings (desktop.wallpaper, as the Settings window does).
 # The display, which has no files, never reads the picture.
-# The files to change (round 2): `wallpaper PATH`, run by a person,
-# copies a picture from outside the public places into the wallpaper's
-# store, /var/wallpaper, with that person's rights - the kept setting
-# then names the store, never their file. Showing the kept one (at boot,
-# after a change) the shell gives it the files to read only, whatever
-# this says (its Grant::UsualLooking).
+# The files only to read (round 2b): it decodes pictures, and a bug in
+# a decoder must not be able to change a file. A picture from outside
+# the public places is copied into the wallpaper's store, /var/wallpaper,
+# by the shell (`wallpaper PATH`), which has the person's files to
+# change anyway. Showing the kept one (at boot, after a change) the shell
+# gives it only names to look with (its Grant::UsualLooking: the
+# settings read-only too).
 uses windows
-uses files
+uses files from files.look
 uses tmp from tmp.look
 uses mnt from mnt.look
 # /system: the signed packages in use, read-only to everyone - a picture

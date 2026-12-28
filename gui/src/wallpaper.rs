@@ -73,8 +73,25 @@ pub const SAMPLES: [(&str, &str); 3] = [("Hills", "/Samples/Pictures/hills.png")
 /// (so it reads only what they may), and the setting then names the
 /// store.
 pub const PUBLIC_ROOTS: [&str; 2] = ["/Samples/Pictures/", "/system/share/wallpapers/"];
-/// The wallpaper's store: the directory `wallpaper PATH` copies a
-/// person's picture into.
+/// The biggest picture file `wallpaper` reads, and the shell copies into
+/// the store: a camera's JPEG is a few MiB.
+pub const FILE_MAX: u64 = 16 << 20;
+
+/// What a picture file is, by its first bytes - PNG's signature or
+/// JPEG's start of image - and so the store's file it goes in: no
+/// decoding, only the kind (the shell's copy, which never decodes).
+pub fn store_file(first: &[u8]) -> Option<&'static str> {
+    if first.starts_with(&[0x89, b'P', b'N', b'G', b'\r', b'\n', 0x1A, b'\n']) {
+        Some(STORE_FILES[0])
+    } else if first.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        Some(STORE_FILES[1])
+    } else {
+        None
+    }
+}
+
+/// The wallpaper's store: the directory the shell's `wallpaper PATH`
+/// copies a person's picture into.
 pub const STORE: &str = "/var/wallpaper";
 /// The store's pictures, one for each kind `wallpaper` copies: the
 /// setting names one of them, nothing else in the store.
@@ -491,6 +508,17 @@ mod tests {
         for file in STORE_FILES {
             assert!(file.starts_with(STORE) && file[STORE.len()..].starts_with('/'));
         }
+    }
+
+    #[test]
+    fn the_store_file_is_chosen_by_the_first_bytes_only() {
+        assert_eq!(store_file(&[0x89, b'P', b'N', b'G', b'\r', b'\n', 0x1A, b'\n', 0, 0]), Some(STORE_FILES[0]));
+        assert_eq!(store_file(&[0xFF, 0xD8, 0xFF, 0xE0]), Some(STORE_FILES[1]));
+        for other in [&b"GIF89a"[..], b"\x89PNG\r\n", b"", b"\xFF\xD8", b"<svg", b"\x89PNG\r\n\x1a\x0b"] {
+            assert_eq!(store_file(other), None, "{other:?}");
+        }
+        // As the image crate tells them apart.
+        assert_eq!(STORE_FILES.map(|file| file.rsplit('.').next().unwrap()), ["png", "jpg"]);
     }
 
     #[test]

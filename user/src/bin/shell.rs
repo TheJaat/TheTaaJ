@@ -289,14 +289,24 @@ const KEPT_MAX: usize = 1 << 20;
 /// decision. The shell holds the authority, so the shell decides who
 /// shares it; a list in a file would let any program that can write
 /// files grant itself more.
+/// What the shell did with a `wallpaper PATH` line (round 2b).
+enum Stored {
+    /// Nothing: `wallpaper` takes the line as it is.
+    NotAsked,
+    /// The picture is in the store, in this file: `wallpaper` is given it.
+    Into(&'static str),
+    /// It could not be put there; said why.
+    Failed,
+}
+
 #[derive(Clone, Copy, PartialEq)]
 enum Grant {
     /// What the lists say.
     Usual,
-    /// What the lists say, but the files (and /tmp) to read only, whatever
-    /// the manifest asks: `wallpaper` showing the kept picture, which may
-    /// change files only when a person keeps one (desktop-basics-1
-    /// round 2). Signed programs only, as Usual.
+    /// What the lists say, but only the names a program that looks may
+    /// have, each its read-only one (`servicefile::looking_only`, an
+    /// allow-list): `wallpaper` showing the kept picture or checking one
+    /// (desktop-basics-1 round 2). Signed programs only, as Usual.
     UsualLooking,
     /// The files, to read and to change.
     Files,
@@ -3539,6 +3549,21 @@ impl Shell {
     /// `run NAME` says how the program ended; a program run by its name
     /// alone is a command, and says nothing unless it failed.
     fn run_program(&self, name: &str, arguments: &[String], explicit: bool, grant: Grant, environment: &[String]) {
+        // `wallpaper PATH` for a picture outside the public places: put
+        // in the store here first, and `wallpaper` given the store's name.
+        let stored: Vec<String>;
+        let arguments = match self.wallpaper_into_store(name, arguments) {
+            Stored::NotAsked => arguments,
+            Stored::Into(kept) => {
+                stored = core::iter::once(String::from(kept)).chain(arguments[1..].iter().cloned()).collect();
+                &stored
+            }
+            Stored::Failed => {
+                self.failed.set(true);
+                self.status.set(1);
+                return;
+            }
+        };
         let image = match self.program_image(name) {
             Ok(None) if !explicit => {
                 self.failed.set(true);
@@ -3602,6 +3627,126 @@ impl Shell {
         };
         self.report(name, code, explicit);
         self.let_go(process);
+    }
+
+    /// `wallpaper PATH [FIT]` (desktop-basics-1 round 2b) where PATH is a
+    /// picture outside the places a wallpaper is shown from
+    /// (`gui::wallpaper::may_show`): the shell, which has this person's
+    /// files to change anyway, copies it into the store, so `wallpaper` -
+    /// which decodes, a parser's work - never holds a right to change a
+    /// file. The bytes are copied as they are (only the first ones looked
+    /// at, for the kind: `gui::wallpaper::store_file`) into a new file of
+    /// a name of its own in /var/wallpaper, made exclusively - never one
+    /// that is there already, a symbolic link put there among them; that
+    /// copy is decoded by `wallpaper --check`, started to look only
+    /// (`Grant::UsualLooking`); and only a copy that decodes is renamed
+    /// over the store's picture. Anything else - another `wallpaper`
+    /// line, a public picture, a path the setting could not hold - is
+    /// `wallpaper`'s own business (NotAsked).
+    fn wallpaper_into_store(&self, name: &str, arguments: &[String]) -> Stored {
+        use gui::wallpaper::{may_show, read, Choice, Fit, DRAWN};
+        let path = match arguments {
+            [path] | [path, _] if name == "wallpaper" && !path.starts_with('-') && path != DRAWN => path,
+            _ => return Stored::NotAsked,
+        };
+        if arguments.get(1).is_some_and(|word| Fit::read(word).is_none()) {
+            return Stored::NotAsked;
+        }
+        let absolute = path::display(&path::resolve(&self.directory.borrow(), path));
+        let absolute = match read(&absolute) {
+            Some(Choice::Picture(absolute)) if !may_show(&absolute) => absolute,
+            _ => return Stored::NotAsked,
+        };
+        let Some(files) = self.files.as_ref() else {
+            tell!(self, "wallpaper: {path}: this shell cannot change files, so it cannot put the picture in the store\n");
+            return Stored::Failed;
+        };
+        match self.store_wallpaper(files, &absolute) {
+            Ok(kept) => {
+                println!("[shell] wallpaper: {absolute} copied to {kept}, the store");
+                Stored::Into(kept)
+            }
+            Err(why) => {
+                println!("[shell] wallpaper: {absolute}: {why} - not kept");
+                tell!(self, "wallpaper: {path}: {why} - not kept\n");
+                Stored::Failed
+            }
+        }
+    }
+
+    /// The copy `wallpaper_into_store` makes: which store file now holds
+    /// `absolute`'s picture, or why none does.
+    fn store_wallpaper(&self, files: &Files, absolute: &str) -> Result<&'static str, String> {
+        use gui::wallpaper::{store_file, FILE_MAX, STORE, STORE_FILES};
+        let describe = |error: FileError| String::from(error.describe());
+        let size = match files.stat(absolute) {
+            Ok((Kind::Directory, _)) => return Err(String::from("it is a directory")),
+            Ok((_, size)) if size > FILE_MAX => return Err(String::from("the file is too big (16 MB at most)")),
+            Ok((_, size)) => size,
+            Err(error) => return Err(describe(error)),
+        };
+        let from = files.open(absolute, taaj::files::open::READ).map_err(describe)?;
+        let mut first = [0u8; 8];
+        let got = from.read_at(0, &mut first).map_err(describe)?;
+        let Some(kept) = store_file(&first[..got]) else { return Err(String::from("not a PNG or JPEG picture")) };
+        // The store: plain directories (no symbolic link put there by
+        // someone who may write /var), made if they are not there.
+        let parent = &STORE[..STORE.rfind('/').unwrap_or(0)];
+        for directory in [parent, STORE] {
+            match files.lstat(directory) {
+                Ok((Kind::Directory, _)) => {}
+                Ok(_) => return Err(alloc::format!("{directory} is not a directory")),
+                Err(_) => files.make_directory(directory).map_err(describe)?,
+            }
+        }
+        // A name of its own, made only if nothing has it (EXCLUSIVE, the
+        // last name not followed): no file nor link someone else put
+        // there is ever written through.
+        let new = alloc::format!("{STORE}/new-{}-{}.saving", taaj::process_id(), taaj::ticks());
+        use taaj::files::open::{CREATE, EXCLUSIVE, NOFOLLOW, WRITE};
+        let to = files.open(&new, WRITE | CREATE | EXCLUSIVE | NOFOLLOW).map_err(describe)?;
+        let copied = (|| -> Result<(), String> {
+            let mut piece = alloc::vec![0u8; 64 * 1024];
+            let mut at = 0u64;
+            while at < size {
+                let n = from.read_at(at, &mut piece).map_err(describe)?;
+                if n == 0 {
+                    break;
+                }
+                to.write_at(at, &piece[..n]).map_err(describe)?;
+                at += n as u64;
+                if at > FILE_MAX {
+                    return Err(String::from("the file grew too big"));
+                }
+            }
+            drop(to);
+            drop(from);
+            // What was written is a plain file of those bytes.
+            match files.lstat(&new) {
+                Ok((Kind::File, written)) if written == at => {}
+                _ => return Err(String::from("the copy in the store is not what was written")),
+            }
+            // Decoded by `wallpaper --check`, started to look only.
+            let image = self.program_image("wallpaper").ok().flatten().ok_or_else(|| String::from("there is no wallpaper program"))?;
+            let process = self
+                .start("wallpaper", &[String::from("--check"), new.clone()], Some(image), Grant::UsualLooking, Output::Screen, Stdin { channel: None, keyboard: false })
+                .ok_or_else(|| String::from("wallpaper --check could not be started"))?;
+            let code = taaj::wait_any(&[process]).map_or(-1, |(_, code)| code);
+            let _ = taaj::close(process);
+            if code != 0 {
+                return Err(String::from("not a picture it can show"));
+            }
+            files.rename(&new, kept).map_err(describe)
+        })();
+        if let Err(why) = copied {
+            let _ = files.remove(&new);
+            return Err(why);
+        }
+        // The other kind's picture, if there was one, is not kept.
+        if let Some(other) = STORE_FILES.iter().find(|&&file| file != kept) {
+            let _ = files.remove(other);
+        }
+        Ok(kept)
     }
 
     /// Says how a program ended, if that needs saying. It is the
@@ -3760,7 +3905,7 @@ impl Shell {
             _ => (Vec::new(), false),
         };
         let looking: Vec<(&str, &str)> = match grant {
-            Grant::UsualLooking => looking_only(&from_manifest),
+            Grant::UsualLooking => servicefile::looking_only(&from_manifest),
             _ => Vec::new(),
         };
         // An extra terminal's shell gets every name this one has but the
@@ -6483,20 +6628,6 @@ fn mask_channel(mask: u32) -> Option<Handle> {
         let _ = taaj::close(theirs);
         None
     }
-}
-
-/// A manifest's names for `Grant::UsualLooking`: as they are, but the
-/// files and /tmp from their read-only names - whatever the manifest
-/// said, "files" is never more than "files.look".
-fn looking_only(names: &[(&'static str, &'static str)]) -> Vec<(&'static str, &'static str)> {
-    names
-        .iter()
-        .map(|&(given, from)| match from {
-            "files" => (given, "files.look"),
-            "tmp" => (given, "tmp.look"),
-            _ => (given, from),
-        })
-        .collect()
 }
 
 fn close_all(handles: impl IntoIterator<Item = Handle>) {

@@ -9,6 +9,7 @@
 //!                                   never kept
 //!   wallpaper drawn                 the drawn wallpaper kept
 //!   wallpaper --fit fill|fit|centre how it is laid, kept
+//!   wallpaper --check PATH          exit 0 if PATH decodes (the shell's)
 //!
 //! What is kept is two settings (`gui::wallpaper::SETTING`, `FIT_SETTING`),
 //! in the machine's settings, so it lasts across boots. The display has no
@@ -25,12 +26,17 @@
 //! the path a plain directory and the picture a plain file - no symbolic
 //! link followed. Anyone with `settings.change` may set the setting, and
 //! the boot's run reads with the first shell's rights: any other path
-//! would let them show what they may not read. `wallpaper PATH` reads
-//! PATH with the rights of whoever runs it, and a picture from anywhere
-//! else is copied into the store (`gui::wallpaper::STORE_FILES`) - its
-//! bytes as they were, once they decode - and the setting names the store.
-//! Showing the kept one, the shell gives it its files to read only
-//! (`Grant::UsualLooking`); only keeping one changes a file.
+//! would let them show what they may not read.
+//!
+//! This program never changes a file (its manifest: the files to read;
+//! round 2b), so a bug in a decoder can read, not write. A picture from
+//! anywhere else is put in the store by the shell, which has the
+//! person's files to change anyway: on `wallpaper PATH` it copies the
+//! bytes into a new file in /var/wallpaper, has `wallpaper --check`
+//! (read-only) decode that copy, renames it over the store's picture
+//! (`gui::wallpaper::STORE_FILES`), and only then runs this with the
+//! store's name. Showing the kept one, the shell gives it only names to
+//! look with (`Grant::UsualLooking`: the files and settings read-only).
 //!
 //! Who runs it: the first shell at boot (`--boot`), and the shell again
 //! when the display sees the setting change (the Settings window's
@@ -44,7 +50,7 @@
 //! The log, for the tests: `[wallpaper] PATH: WxH, sent WxH, FIT`,
 //! `[wallpaper] the drawn wallpaper`, `[wallpaper] PATH: WHY - the drawn
 //! wallpaper instead`, `[wallpaper] kept PATH (FIT)`, `[wallpaper] PATH:
-//! copied to STORE-FILE, the store`, `[wallpaper] desktop.wallpaper=...
+//! WxH, a picture it shows` (`--check`), `[wallpaper] desktop.wallpaper=...
 //! is not a picture a wallpaper is shown from ...`.
 
 #![no_std]
@@ -66,7 +72,7 @@ use taaj::{eprintln, println, Buffer};
 taaj::program!(main);
 
 /// The biggest file read: a camera's JPEG is a few MiB.
-const FILE_MAX: u64 = 16 << 20;
+const FILE_MAX: u64 = gui::wallpaper::FILE_MAX;
 /// The biggest picture decoded: 8192 a side, 16 megapixels - a camera's,
 /// not a poster's (round 2: was 32).
 const LIMITS: Limits = Limits { side: 8192, pixels: 16 * 1024 * 1024 };
@@ -155,11 +161,6 @@ fn no_links(files: &Files, path: &str) -> Result<(), &'static str> {
 
 /// The picture in `path`, read whole and decoded.
 fn decode(files: &Files, path: &str) -> Result<Picture, &'static str> {
-    read_and_decode(files, path).map(|(_, picture)| picture)
-}
-
-/// The file in `path`, read whole, and the picture it decodes to.
-fn read_and_decode(files: &Files, path: &str) -> Result<(Vec<u8>, Picture), &'static str> {
     match files.stat(path) {
         Ok((Kind::Directory, _)) => return Err("it is a directory"),
         Ok((_, size)) if size > FILE_MAX => return Err("the file is too big"),
@@ -171,8 +172,28 @@ fn read_and_decode(files: &Files, path: &str) -> Result<(Vec<u8>, Picture), &'st
     if bytes.len() as u64 > FILE_MAX {
         return Err("the file is too big");
     }
-    let picture = image::decode(&bytes, LIMITS).map_err(|e| e.describe())?;
-    Ok((bytes, picture))
+    image::decode(&bytes, LIMITS).map_err(|e| e.describe())
+}
+
+/// `--check PATH`: whether PATH decodes as a picture this program would
+/// show - the shell's test of a file it has just put in the store, before
+/// it is given the store's name (round 2b). Only the exit code: 0 it
+/// does; why not, said.
+fn check(path: &str) -> i64 {
+    let Some(files) = taaj::file_service() else {
+        eprintln!("wallpaper: there are no files for it");
+        return 1;
+    };
+    match decode(&files, path) {
+        Ok(picture) => {
+            log!("{path}: {}x{}, a picture it shows", picture.width, picture.height);
+            0
+        }
+        Err(why) => {
+            eprintln!("wallpaper: {path}: {why}");
+            1
+        }
+    }
 }
 
 /// What is sent of `picture` for `fit` (`gui::wallpaper::to_send`), in
@@ -311,21 +332,17 @@ fn keep(path: &str, fit: Option<Fit>) -> i64 {
         eprintln!("wallpaper: {path}: not a path a wallpaper can be kept as (absolute, at most {} bytes, no `..`)", gui::wallpaper::PATH_MAX);
         return 1;
     };
-    let read = read_and_decode(&files, &absolute).and_then(|(bytes, picture)| {
-        // Shown from where it is: a public picture (or the store's
-        // own). Else copied into the store, with this person's rights.
-        if gui::wallpaper::may_show(&absolute) {
-            no_links(&files, &absolute).map(|()| (absolute.clone(), picture))
-        } else {
-            store(&files, &bytes).map(|kept| (String::from(kept), picture))
-        }
-    });
+    // Kept only where it is shown from: a public picture or the store's.
+    // A picture from anywhere else the shell's `wallpaper PATH` copies
+    // into the store first - this program, which decodes, may change no
+    // file (round 2b).
+    if !gui::wallpaper::may_show(&absolute) {
+        eprintln!("wallpaper: {path}: only a picture in /Samples/Pictures, /system/share/wallpapers or the store is kept as it is - the shell's `wallpaper PATH` copies one from elsewhere into the store");
+        return 1;
+    }
+    let read = no_links(&files, &absolute).and_then(|()| decode(&files, &absolute));
     match read {
-        Ok((kept, picture)) => {
-            if kept != absolute {
-                log!("{absolute}: copied to {kept}, the store");
-            }
-            let absolute = kept;
+        Ok(picture) => {
             // The fit first: the display gives the picture once both are
             // changed (it waits a moment after a change for the next).
             if let Some(fit) = fit {
@@ -352,38 +369,6 @@ fn keep(path: &str, fit: Option<Fit>) -> i64 {
             1
         }
     }
-}
-
-/// `bytes` - a picture that decodes - as the store's picture: written
-/// beside it and renamed over it, so the boot never reads half of one;
-/// the store's picture of the other kind removed. Which file it is.
-fn store(files: &Files, bytes: &[u8]) -> Result<&'static str, &'static str> {
-    use gui::wallpaper::{STORE, STORE_FILES};
-    let (kept, other) = match image::kind(bytes) {
-        Some(image::Kind::Png) => (STORE_FILES[0], STORE_FILES[1]),
-        Some(image::Kind::Jpeg) => (STORE_FILES[1], STORE_FILES[0]),
-        None => return Err("not a picture"),
-    };
-    let parent = &STORE[..STORE.rfind('/').unwrap_or(0)];
-    for directory in [parent, STORE] {
-        match files.lstat(directory) {
-            Ok((Kind::Directory, _)) => {}
-            Ok(_) => return Err("the wallpaper's store is not a directory"),
-            Err(_) => files.make_directory(directory).map_err(|e| e.describe())?,
-        }
-    }
-    let saving = alloc::format!("{kept}.saving");
-    // Whatever has the name already removed first - a symbolic link put
-    // there would have the write follow it, into a file of this person's
-    // that someone else chose. `remove` takes the link, not its target.
-    let _ = files.remove(&saving);
-    files.write(&saving, bytes).map_err(|e| e.describe())?;
-    if let Err(error) = files.rename(&saving, kept) {
-        let _ = files.remove(&saving);
-        return Err(error.describe());
-    }
-    let _ = files.remove(other);
-    Ok(kept)
 }
 
 fn keep_fit(fit: Fit) -> i64 {
@@ -420,6 +405,7 @@ fn main() -> i64 {
     match words[..] {
         [] => apply(false),
         ["--boot"] => apply(true),
+        ["--check", path] => check(path),
         [DRAWN] => match set(SETTING, DRAWN) {
             Ok(()) => {
                 log!("kept {DRAWN}");
