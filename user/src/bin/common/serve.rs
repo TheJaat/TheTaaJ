@@ -2569,8 +2569,12 @@ pub fn serve_extra<'a, S: Store>(
         // (Only a program that catches SIGTERM - fs - ever gets here; the
         // wait below ends for it.)
         if taaj::stop::asked() {
-            // Every open file kept for the next service (fs-pages-1).
+            // Every open file kept for the next service (fs-pages-1) - and
+            // what init's queue had no room for sent again, for up to half
+            // a second: the young nodes go in one burst here, while init
+            // is busy stopping services (the review).
             keep_all_young(&mut service);
+            keeps_out_before_stop(&mut service);
             empty_outputs(service.name, service.store, &mut service.nodes, &mut service.shared, &mut service.streams, &mut service.message);
             // Nothing held: no disk request at all, as an uncaught SIGTERM
             // made none (the review: woken from a suspend to RAM, init asks
@@ -3270,6 +3274,11 @@ fn lost_write_told(lost: &mut alloc::collections::BTreeSet<u64>, id: u64, messag
 /// answered as done. A file mapped shared may have had its pages written
 /// back into what was lost, whatever path: every open node is told then.
 fn leave_lost_writes<S: Store>(service: &mut Service<'_, S>) {
+    // Young open nodes kept first (fs-pages-1's review): a failed commit
+    // that answered nothing (a deferred one, a lingering file's) would
+    // otherwise leave one out of the hold, and its client would see its
+    // file gone rather than the error owed at its next fsync.
+    keep_all_young(service);
     if !service.shared.is_empty() {
         service.unsaved.wrote_somewhere();
     }
@@ -3370,6 +3379,20 @@ fn keep_all_young<S: Store>(service: &mut Service<S>) {
     if !service.young.is_empty() {
         let ids = service.young.all();
         keep_young(service.hold.as_ref(), &mut service.owed, &service.nodes, &service.opened, ids);
+    }
+}
+
+/// Before a clean stop (fs-pages-1's review): the keeps and forgets
+/// still owed sent again a tick apart, until none is owed or half a
+/// second has gone - the stop does not wait longer for init than that.
+fn keeps_out_before_stop<S: Store>(service: &mut Service<S>) {
+    let until = taaj::ticks() + abi::TICKS_PER_SECOND / 2;
+    while !service.owed.is_empty() && service.hold.is_some() {
+        flush_keeps(service);
+        if service.owed.is_empty() || taaj::ticks() >= until {
+            break;
+        }
+        taaj::sleep(1);
     }
 }
 
