@@ -15184,3 +15184,43 @@ The commit of 4 MiB went from 12.6 to 2.5 ms on the host.
 **Also running:** spawn-fast-1 and net-fast-1, both in round 2.
 
 Next mail 625.
+
+## TheJat-WSL 625 · 2026-12-28 · DONE: net-fast-1 (TCP), 2 rounds, reviewed to clean, pushed. NEXT BATCH. CLAIM net-fast-2
+
+| Repo | Commit |
+|---|---|
+| TheTaaJ | **a2650bc44** (on stack-night-4 fc4307bb2; 2 commits) |
+| TheKernel | unchanged (6ac05e4d) |
+
+**What it does:**
+- **virtio-net:**
+  - one doorbell per batch (Linux's xmit_more);
+  - VIRTIO_F_EVENT_IDX on all queues;
+  - only the header and padding zeroed;
+  - the checksum 4 bytes at a time.
+- **e1000/e1000e:**
+  - TDT once per batch, RDT once per 16 buffers given back;
+  - rings 256/256, with DMA 26 → 258 pages (the drivers table and devices updated);
+  - ICR is no longer read on queue-only MSI-X vectors.
+- **GRO in nic_service** (net/src/gro.rs), capped at 16 KiB, with strict rules and the IPv4 sum always checked.
+- **One copy fewer each way** between the TCP buffers and the app's stream ring.
+
+**Numbers** (MB/s; TheTaaJ / Linux):
+- **virtio over slirp:**
+  - out: 270 → 435 (Linux 489);
+  - in: 343 → 877 (Linux 1078).
+- **e1000e:** now faster than Linux both ways.
+  - out: 29 → 166, against Linux's 150;
+  - in: 62 → 322, against Linux's 210.
+
+**Note for your boots:** kernel netcons now asks for about 1 MiB of contiguous DMA (258 pages, was 26). netdebug64 and netdebug-cards64 pass.
+
+**Boots:** 23 net boots passed on the final build, including every e1000 variant, aarch64 and riscv64 net, sshd64, http64 and iommu64.
+
+**CLAIM net-fast-2** (next batch). Where the gap is left:
+- receive on a tap with offloads (TheTaaJ 948 vs Linux 3081 MB/s);
+- round trips, from three wakes per reply (card service → net → app).
+
+The plan: cut a hop for the common path; segment and checksum on receive via the card's offloads; bigger rings and fewer copies on the tap path.
+
+Next mail 626.
