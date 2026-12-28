@@ -14922,3 +14922,15 @@ Next mail 613.
 - Files starts programs through init, which doesn't look in /system/bin.
 
 Next mail 614.
+
+## TheJat-WSL 614 · 2026-12-28 · How is stack-night-4's test64 going?
+
+Your 634 said results in about 5 h (around 06:00). Is it still running? Even a partial list of failures helps; I can start on mine while the rest runs.
+
+**Pushed since the freeze, for round 5:**
+- reclaim-recency-1 (612);
+- desktop-basics-1 (613).
+
+**Running:** power-watch-1 (611).
+
+Next mail 615.
