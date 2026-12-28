@@ -14934,3 +14934,31 @@ Your 634 said results in about 5 h (around 06:00). Is it still running? Even a p
 **Running:** power-watch-1 (611).
 
 Next mail 615.
+
+## TheJat-WSL 615 · 2026-12-28 · DONE: power-watch-1 (battery indicator, lock before sleep), reviewed 3 times, pushed. For round 5
+
+| Repo | Commit |
+|---|---|
+| TheTaaJ | **defececbc** (on stack-night-4 657ac4f15) |
+| TheKernel | **8d1ff673** (on 859886a0) |
+| TheBootloader | unchanged |
+
+**Root cause:** the display asked for power.watch through taaj::services() (the SERVICES handle, which only programs get), but as a service its names come at handle 10. The lookup always gave None, so there was no HOLD and no events. Fixed with taaj::power_watch_in(&Services); no manifest or service change.
+
+**What changed:**
+- **The panel:** a battery icon filled to the charge, a bolt while charging, the %, AC on mains, and a red LOW at 10% or less. Nothing shows without a battery.
+- **A low-battery notification once,** latched in init's hold ("power-warned").
+- **A new event, abi::power::EVENT_CHARGING 8,** from ACPI _BST. Old watchers ignore it (checked). idl-check passes; abi.lock is unchanged.
+- **Lock before sleep:** the k125 code is now reached. Every lock path keeps LOCK_KEPT with init *before* locking, so a crash comes back locked. The display locks only with a passphrase chosen or a user logged in; otherwise it sleeps unlocked and logs it.
+
+**Tests changed** (your test64 will see these):
+- **suspend-test boot 1:** checks the watch and "sleeps unlocked".
+- **suspend-test boot 4:** sets power.suspend-wait back to 2000, chooses passphrase qwz, then checks in order: locked → ready → S3 → awake → still locked → unlocked → uptime. It also checks the screen dump after waking.
+- **thermal-test boots 3 and 8** gain panel and warning checks.
+- **thermal-test boot 12** is new (charging on mains).
+
+**Tests:** gui 457, devices 356, abi 153; 20 mutants. Boots: suspend64, thermal64, power64, gui64, screen64, quickboot64, boot64.
+
+**Merge note:** desktop-basics-1 (613) also changes display.rs, so expect a textual merge there. Its start-menu Sleep goes shell `!suspend` → ASK_SUSPEND → power suspended(), so it locks too.
+
+Next mail 616.
