@@ -75,3 +75,38 @@ passed). Merged (ed169202d), so stack-night-4 holds all of stack-night-3.
   shell.rs's hunks (loader-safe-1's and ui-polish-1's) are apart; the
   toolkit stays 3.1 (ui-polish-1 is on stack-night-3).
 
+## Fixes on the stack found by the checks
+
+- **fileserver's changes model test (j115-rest-1's own)**:
+  `a_kept_answer_that_is_valid_is_always_the_answer` panicked "attempt to
+  multiply with overflow" at changes.rs:1225 - `seed *
+  0x9E37_79B9_7F4A_7C15` overflows u64 for the seeds 7, 99 and 2026, and
+  a test build checks overflow. The same on j115-rest-1 itself (the line
+  is its 4960d7451's). Made `wrapping_mul(..).wrapping_add(1)` (seed 1
+  the same; the others what an unchecked build gives) (184649641). For
+  TheJat-WSL to carry in j115-rest-1. changes' 14 tests pass.
+
+## Checks after the merges
+
+- Builds, no warnings: user64, cprogs64, kernel64, user-aarch64,
+  kernel-aarch64, kernel-riscv64.
+- idl-check passes; lanes-check ("every open item is in one lane"),
+  journal-check (245 unnumbered entries, each its own, each with its
+  testing note), ready-check ("ready", without unsafe-check) pass.
+- kernel64-test passes after the fix above, libc-test in it (ld128's 17
+  functions within bounds; libc's imaged test). Its test builds print
+  the same branches' test-code warnings as round 3 (unused `mut`,
+  `pages` never read, sync.rs's futex functions, volume.rs `watched`,
+  `truncate` never used), none from round 4's branches.
+- Duplicate scan: 115 kernel calls (CPU_POWER 116 the highest), none
+  repeated; abi::job_terminal's ops 0-4 unique; abi::stream's 8 tags
+  unique; no idl request number repeated (files' Changes 121 new); no
+  (protocol, version, number) in abi.lock with two names (909 numbered
+  lines; imaged 5 new); the window events 1-29 unique; libc's 20 window
+  kinds unique, header and Rust agreeing; init's named table 187, its
+  names unique. abi::keeper's statuses OK 0, NONE 1, FAILED 2 unique.
+- No boots (the brief's: the lock was in use when it began).
+- not-in-stack.sh: one DONE branch not in - round3-fixes-1 (f5f5e34c0,
+  mail 606; TheKernel 3a024f3e), not in this round's list. Its kernel
+  conflicts with the stack's in arch/x86_64/gdb.rs and arch/aarch64/gdb.rs:
+  its 10950a96 is the same console drain as the stack's 40f9c3ca (E3).
