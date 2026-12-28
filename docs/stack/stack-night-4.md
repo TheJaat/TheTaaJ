@@ -338,3 +338,9 @@ Not fixed here (the owners'): V2 (fileserver's coverage, j115-rest-1),
 L3 (the 30 s loan on AArch64, not found), L5 (keeper's +19 under load,
 a lead for hold-rekeep-1), L2 (fs's slow take-back under memory
 shortage and load, a lead for j115-rest-1), Q1.
+
+### Branches done since (not-in-stack.sh, after the run)
+
+desktop-basics-1 (dae464c2c, mail 613) and reclaim-recency-1
+(54b0548e5, mail 612): TheJat-WSL's, done after this stack's freeze, not
+in it.
