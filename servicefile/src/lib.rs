@@ -119,6 +119,7 @@ use alloc::vec::Vec;
 use abi::rights::{DEBUG, DUPLICATE, KILL, POWER, READ, RECEIVE, SEND, TRANSFER, WRITE};
 
 pub mod audit;
+pub mod backlog;
 pub mod config;
 pub mod alive;
 pub mod crashes;
