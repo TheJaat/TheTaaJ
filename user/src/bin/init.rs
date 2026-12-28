@@ -4932,7 +4932,7 @@ fn main() -> i64 {
             if matches!(got, Ok((1, _)) if said[0] == abi::power::WOKE) {
                 keeper.alive(ALIVE_LONG);
                 alive_at = 0;
-                let restarted = restart_after_resume(&mut services, &launch, true);
+                let restarted = restart_after_resume(&mut services, &launch, true, false);
                 println!("[init] woke from S3: {restarted}");
                 ask_screen_back(&services, screen_now.get(), screen_driver, bochs_requests_out);
                 continue;
@@ -4959,7 +4959,7 @@ fn main() -> i64 {
                     // the drivers restarted here, as `hibernate` asks
                     // when the shell started it.
                     Some(taaj::HIBERNATE_RESUMED_EXIT) => {
-                        let restarted = restart_after_resume(&mut services, &launch, false);
+                        let restarted = restart_after_resume(&mut services, &launch, false, true);
                         println!("[init] resumed from the hibernation image: {restarted}");
                     }
                     Some(code) => println!("[init] power asks to hibernate: hibernate ended with code {code} - no image, staying on"),
@@ -5725,10 +5725,10 @@ fn carried_code(run: &abi::init::Run, file: Handle, carry: Carry, on_carried: bo
 ///
 /// The order: first whoever could ask for more work - the shell (and,
 /// with it, nobody types any more), the input drivers, the network.
-/// Then the file service, but only once it has answered a request: it
-/// serves one at a time, and answering means it is between two, with
-/// every change it has answered for on the disk (fs.rs: each request
-/// is one copy-on-write commit). Even if a program it was not told to
+/// Then the file service, but only once it has answered a sync: it
+/// serves one group at a time, and answering a sync means every change
+/// it has answered for is on the disk (write-batch-1: plain writes are
+/// held for a commit of their own; a sync commits them first). Even if a program it was not told to
 /// stop slips a request in after that, TaajFS's commits are whole or
 /// not at all. Then the disk driver, with nothing left to do; then the
 /// rest. `power` last: it is the one that does the switching.
@@ -6236,7 +6236,7 @@ fn serve_services(services: &mut [Service], channel: Handle, launch: &dyn Fn(&Se
     // what uses it. (No new request in the protocol: a name no service
     // has, as "init" is above.)
     if name == RESUMED && message.first() == Some(&RESTART) && found.is_none() {
-        let restarted = restart_after_resume(services, launch, false);
+        let restarted = restart_after_resume(services, launch, false, true);
         let mut reply = alloc::vec![OK];
         reply.extend_from_slice(restarted.as_bytes());
         reply.truncate(abi::MESSAGE_MAX as usize);
@@ -6423,7 +6423,10 @@ const RESUMED: &str = "resumed";
 /// buffer or an interrupt line of its own is restarted (the PS/2
 /// keyboard's too), and what uses them. Not power: it is the one that
 /// suspended, and puts its own registers back.
-fn restart_after_resume(services: &mut [Service], launch: &dyn Fn(&Service) -> Result<Handle, Error>, every_device: bool) -> alloc::string::String {
+/// `from_image`: resumed from a hibernation's image, whose memory - the
+/// file service's too - is older than the disk (write-batch-1); not
+/// after a suspend to RAM, where memory and disk went on together.
+fn restart_after_resume(services: &mut [Service], launch: &dyn Fn(&Service) -> Result<Handle, Error>, every_device: bool, from_image: bool) -> alloc::string::String {
     let keep = |s: &Service| matches!(s.file.name, "registry" | "shell" | "power") || s.file.stays || state(s) != "running";
     let drives = |s: &Service| {
         s.file.grants.iter().any(|g| g.handle.ends_with(".dma") || (every_device && (g.handle.ends_with(".device") || g.handle == "interrupt")))
@@ -6443,6 +6446,17 @@ fn restart_after_resume(services: &mut [Service], launch: &dyn Fn(&Service) -> R
         }
     }
     for (service, _) in services.iter_mut().zip(&chosen).rev().filter(|(_, &c)| c) {
+        // From an image, the file service ended at once, not asked
+        // (write-batch-1): asked, it commits what it holds before it ends,
+        // and its memory is the image's - the disk has moved on since,
+        // by the boot that restored and the one that made the image. It
+        // held nothing at the snapshot (a DROP_CACHE before it stops its
+        // holding for a while), and what it holds now is no one's.
+        // After a suspend to RAM it is asked, as before: what it held
+        // since the suspend's commit is committed, on the same disk.
+        if from_image && service.finish.iter().any(|&(step, _)| matches!(step, servicefile::Finish::BetweenRequests(_))) && service.process != 0 {
+            let _ = taaj::kill(service.process);
+        }
         let ended = stop_service(service);
         println!("[init] resumed: stopped {}{}", service.name, if ended { "" } else { " (it did not end within 2 s)" });
     }
@@ -6554,7 +6568,11 @@ fn shut_down(services: &mut [Service], action: u8, power: Handle, runs: (Handle,
         // Its grace, within what is left of the whole shutdown's (stop-1):
         // none once that is spent, so SIGKILL at once.
         let left = deadline.saturating_sub(taaj::ticks());
-        let ended = end_gently(service.process, service.name, (service.file.stop_grace * TICKS_PER_SECOND).min(left), Some(runs));
+        // But the file service always gets a second (write-batch-1): it
+        // holds writes answered since the sync above, and commits them at
+        // its SIGTERM - a SIGKILL would lose them.
+        let least = if service.finish.iter().any(|&(step, _)| matches!(step, servicefile::Finish::BetweenRequests(_))) { TICKS_PER_SECOND } else { 0 };
+        let ended = end_gently(service.process, service.name, (service.file.stop_grace * TICKS_PER_SECOND).min(left).max(least), Some(runs));
         let _ = taaj::close(service.process);
         service.given_up = true; // never restarted: nothing watches any more
         println!(
@@ -6619,10 +6637,18 @@ fn disk_shut_down(disk: Handle) -> &'static str {
 
 /// Asks the file service something any client may, and waits up to
 /// 4 s for its answer: true once it has answered - it is then between
-/// two requests.
+/// two requests. What it asks is a sync (write-batch-1: a STAT with
+/// STAT_SYNC): the service holds plain writes for their commit, and
+/// answers this only once all of them are on the disk - so a switch-off
+/// loses nothing answered, whatever grace is left for the SIGTERM after.
 fn between_requests(files_look: Handle) -> bool {
     let Ok((answers_tx, answers_rx)) = taaj::channel_create() else { return false };
-    let asked = taaj::send(files_look, &FILES_PING, &[answers_tx]).is_ok();
+    let mut sync = alloc::vec![0u8; fileserver::protocol::MESSAGE_MAX];
+    let room: &mut [u8; fileserver::protocol::MESSAGE_MAX] = (&mut sync[..]).try_into().expect("MESSAGE_MAX bytes");
+    let asked = match fileserver::protocol::Request::new(fileserver::protocol::STAT, "", fileserver::protocol::STAT_SYNC).encode(room) {
+        Some(n) => taaj::send(files_look, &sync[..n], &[answers_tx]).is_ok(),
+        None => taaj::send(files_look, &FILES_PING, &[answers_tx]).is_ok(),
+    };
     if !asked {
         let _ = taaj::close(answers_tx);
     }

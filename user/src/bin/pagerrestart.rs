@@ -248,6 +248,10 @@ fn files_restart(files: &Files) -> Result<(), String> {
     // file service's memory alone.
     let file = files.open("pagergone", open::READ | open::WRITE).map_err(|e| alloc::format!("/pagergone not opened: {e:?}"))?;
     file.write_at(marker as u64, b"PGDVER:2").map_err(|e| alloc::format!("/pagergone not written: {e:?}"))?;
+    // On the disk before fs is killed (write-batch-1: a write is answered
+    // before its commit, and a kill loses what is held) - the three
+    // copies with it: the versions the programs were started from.
+    file.sync().map_err(|e| alloc::format!("/pagergone not synced: {e:?}"))?;
     drop(file);
     println!("pagerrestart: three paged programs waiting, /pagergone's file written over; fs killed");
     kill_fs()?;

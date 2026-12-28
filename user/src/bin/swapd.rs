@@ -250,6 +250,13 @@ fn write_pending(files: &Files, pending: &mut Vec<Pending>, data: &mut Vec<u8>, 
         }
         first = last + 1;
     }
+    // On the disk before the bytes are let go (write-batch-1): the file
+    // service answers a write before its commit, and a file service killed
+    // or crashed then would lose these only copies. A sync that fails
+    // keeps every page of the round, written again next time.
+    if failed.is_none() && !pending.is_empty() {
+        files.sync(FILE)?;
+    }
     *pending = left;
     *data = left_data;
     failed.map_or(Ok(()), Err)

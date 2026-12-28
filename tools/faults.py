@@ -29,8 +29,8 @@ write, armed before the writes:
   cache     the disk has a write cache (wcache.py, an NBD disk): it
             answers writes before they are on the medium; the power cut
             at a random moment of the writes loses a random part of what
-            was not flushed. Every acked file must still be there: TaajFS
-            acks only after its commit's flushes
+            was not flushed. Every acked file must still be there: killcheck
+            acks only after a sync, answered after its commit's flushes
   lies      (only when asked for: --kinds ...,lies; not in the default
             list) the same, and the cache also lies about its last two FLUSHes:
             what it acked then is lost at the cut as unflushed writes are.

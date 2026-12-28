@@ -600,6 +600,15 @@ fn main() -> i64 {
         println!("[fs] started without a request channel");
         return 1;
     };
+    // SIGTERM caught (write-batch-1): init stops this service so - at a
+    // switch-off, a reset, `service stop` or `restart` - and writes are
+    // answered before their commit now, so the request loop commits what
+    // it holds and flushes the disk before it ends, instead of the TERM
+    // ending it wherever it is (`serve::STOPPED`). Its waits end for the
+    // TERM (`taaj::stop::port_wait`); every other wait goes on as before.
+    if !(taaj::stop::catch() && taaj::stop::serve_here()) {
+        println!("[fs] SIGTERM cannot be caught here: a stop ends this service at once, and writes held for their commit are lost with it");
+    }
     let look = taaj::startup_handle(1);
     // The disk driver is asked for by name, on the channel to the
     // registry - if there is one: a test may start this with none, and

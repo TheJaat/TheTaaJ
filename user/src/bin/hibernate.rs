@@ -95,7 +95,7 @@ fn usage() -> i64 {
     2
 }
 
-/// The image's file, for hibernate::Writing: each call one commit.
+/// The image's file, for hibernate::Writing: each call answered at once, on the disk by the sync after the header.
 struct ImageFile<'a>(&'a taaj::files::Files);
 
 impl hibernate::Out for ImageFile<'_> {
@@ -450,6 +450,13 @@ fn image(given: &Given, secret: &Secret) -> i64 {
     let _ = taaj::close(snapshot);
     if !writing.finish(&mut out, &header.encode_resume(&key, &resume)) {
         eprintln!("hibernate: writing /{FILE}'s header failed: no image");
+        return 1;
+    }
+    // On the disk before anything switches the machine off (write-batch-1:
+    // the file service answers a write before its commit). The header
+    // went last, so a commit before this one holds no torn image either.
+    if files.sync(FILE).is_err() {
+        eprintln!("hibernate: /{FILE} could not be put on the disk: no image");
         return 1;
     }
     println!(

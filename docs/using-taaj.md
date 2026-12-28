@@ -73,6 +73,8 @@ The disk `make run64` attaches, `build/taaj-disk.img`, is kept from one run to t
 
 A name is a path from where you are (`notes`, `../plan`) or from the root (`/docs/readme`).
 
+**What a power cut can lose.** A write is kept in the file service's memory and put on the disk together with the writes around it, at most 50 ms later (as Linux keeps writes in its page cache, for up to 5 to 30 seconds). Every program sees a write at once; only a power cut, a reset, or the file service crashing in those 50 ms loses it. What is lost is always the last writes whole, never part of one, and the disk is never left damaged: after the cut each file is as it was at one moment, so a file replaced by writing a new one and renaming it over the old is the old one or the new one, never empty. To be sure a write is on the disk, a program calls `fsync` (or `fdatasync`) on the file, `syncfs`, or `sync`, or opens the file with `O_SYNC`; each returns once it is there. A rename, a removal, a new directory or any other change to names puts everything written before it on the disk with it. Switching off with `poweroff`, `reboot`, a suspend or a hibernation puts everything on the disk first. A disk that cannot take a write is told at the next `fsync` of that file. With a file `/etc/fs-no-defer` on the disk when TheTaaJ starts, every write is on the disk when it returns, as before (slower: about 300 µs a write).
+
 **From your own machine**, with QEMU closed:
 
 ```

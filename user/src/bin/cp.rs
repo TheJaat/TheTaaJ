@@ -61,11 +61,10 @@ fn copy_file(files: &Files, from: &str, to: &str) -> bool {
     // `read` hands over the file piece by piece; the pieces are gathered
     // and written when GATHER bytes are held, and at the end. The first
     // write makes the copy, whole (Files::write), so a file that fits a
-    // message - most do - is copied in one request and one commit
-    // (write-whole-1); the rest are appended. A write of GATHER bytes is
-    // WRITES_IN_FLIGHT requests of a megabyte, sent together, and the
-    // file service commits them together (cp-big-1): a commit for every
-    // 8 MiB, not every megabyte. After a failed write the rest is still
+    // message - most do - is copied in one request (write-whole-1); the
+    // rest are appended. A write of GATHER bytes is WRITES_IN_FLIGHT
+    // requests of a megabyte, sent together (cp-big-1); the file service
+    // holds them all for its next commit (write-batch-1). After a failed write the rest is still
     // read, and dropped.
     let mut held: Vec<u8> = Vec::new();
     let mut copied: Option<Result<u64, FileError>> = None;

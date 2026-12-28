@@ -58,6 +58,11 @@ const O_CREAT: c_int = 0o100;
 const O_EXCL: c_int = 0o200;
 const O_TRUNC: c_int = 0o1000;
 const O_APPEND: c_int = 0o2000;
+/// fcntl.h's O_DSYNC and O_SYNC (Linux's numbers; O_SYNC includes
+/// O_DSYNC's bit): each write returns once it is on the disk
+/// (write-batch-1, `synced_write`).
+const O_DSYNC: c_int = 0o10000;
+const O_SYNC: c_int = 0o4010000;
 pub(crate) const O_DIRECTORY: c_int = 0o200000;
 /// fcntl.h's: open no name that is itself a symbolic link (ELOOP).
 pub(crate) const O_NOFOLLOW: c_int = 0o400000;
@@ -947,7 +952,7 @@ unsafe fn write_part(fd: c_int, buffer: *const c_void, count: usize, after_some:
                 file.file.write_at(at, bytes).map(|_| file.offset += count as u64)
             };
             match written {
-                Ok(()) => count as isize,
+                Ok(()) => synced_write(&file, count),
                 Err(error) => fail(reason(error)),
             }
         }
@@ -1243,9 +1248,21 @@ pub unsafe extern "C" fn pwrite(fd: c_int, buffer: *const c_void, count: usize, 
         return fail(EBADF);
     }
     match file.file.write_at(offset, bytes) {
-        Ok(_) => count as isize,
+        Ok(_) => synced_write(&file, count),
         Err(error) => fail(reason(error)),
     }
+}
+
+/// A write of `count` bytes to `file` done: with O_SYNC or O_DSYNC, it
+/// returns only once the bytes are on the disk (write-batch-1: the file
+/// service answers a plain write before its commit) - the file's fsync
+/// asked, and EIO if it fails, as Linux says of a synchronous write the
+/// disk did not take. The count otherwise.
+fn synced_write(file: &File, count: usize) -> isize {
+    if file.flags & (O_SYNC | O_DSYNC) != 0 && file.file.sync().is_err() {
+        return fail(EIO);
+    }
+    count as isize
 }
 
 /// `lseek(fd, offset, whence)`: moves where the next read or write
@@ -1587,17 +1604,18 @@ pub extern "C" fn dup2(fd: c_int, to: c_int) -> c_int {
     })
 }
 
-/// `fsync(fd)`: every write is committed by the file service before it
-/// is answered - and a commit flushes the disk's cache, before and after
-/// its superblock (TaajFS's Volume::commit). What it may still hold is a
-/// file made by `open` and not yet written to (smallfiles-3): the
-/// service answers that OPEN at once, and commits it with the next
-/// change. Any request on an open file's own channel is answered only
-/// after everything held is on the disk - so a file asks its status
-/// (`fstat`'s request), and when the answer comes, the file and the
-/// directory entry that names it are on the medium. 0 then; EIO if the
-/// service could not say so; EBADF for no such descriptor. A pipe, a
-/// socket or the console has nothing to put on a disk: 0.
+/// `fsync(fd)`: the file service answers a plain write - and an open
+/// that makes or empties a file - before its commit, and holds it for up
+/// to 50 ms (write-batch-1, `fileserver::writeback`); fsync is what
+/// puts it on the disk. Its request (a STAT with STAT_SYNC, on the
+/// file's own channel) is answered only once everything the service
+/// holds is committed - and a commit flushes the disk's cache (TaajFS's
+/// Volume::commit) - so when it returns the file's bytes, its size and
+/// the directory entry that names it are on the medium. 0 then; EIO if
+/// the commit failed, or a commit of this file's writes failed since it
+/// was last asked (the service tells that once, as Linux's errseq);
+/// EBADF for no such descriptor. A pipe, a socket or the console has
+/// nothing to put on a disk: 0.
 #[no_mangle]
 pub extern "C" fn fsync(fd: c_int) -> c_int {
     let found = with(|state| match usize::try_from(fd).ok().and_then(|fd| state.table.get(fd)).and_then(Option::as_ref) {
@@ -1618,12 +1636,16 @@ pub extern "C" fn fsync(fd: c_int) -> c_int {
 }
 
 /// `sync()`: what was written put on the disk (mesa-1: Mesa's ddebug
-/// driver calls it after writing a dump). What this program wrote is
-/// at the file services already but for what a service holds of a file
-/// still open (smallfiles-3, above), so every file open here is asked
-/// as fsync asks one; other programs' files are theirs to fsync. POSIX
-/// lets sync return before the writing is done, and gives it no
-/// failure to report: a file that cannot say is passed over.
+/// driver calls it after writing a dump). The file services hold plain
+/// writes - anyone's - for their commit (write-batch-1, fsync above):
+/// the root's service is asked to commit everything it holds
+/// (`Files::sync`), and every file open here is asked its status, as
+/// before - not fsync's question: that would take the one error a later
+/// fsync of the file is owed (a lost write, a shared mapping's), which
+/// Linux's sync leaves to it. (The services that hold no writes - FAT,
+/// /tmp - have nothing to commit.) Linux's sync, too, writes out every
+/// program's. POSIX gives it no failure to report: a service that
+/// cannot say is passed over.
 #[no_mangle]
 pub extern "C" fn sync() {
     let files: Vec<_> = with(|state| {
@@ -1631,6 +1653,35 @@ pub extern "C" fn sync() {
     });
     for file in files {
         let _ = file.lock().file.stat();
+    }
+    if let Some(root) = taaj::file_service() {
+        let _ = root.sync("");
+    }
+}
+
+/// `fdatasync(fd)`: as fsync - a commit puts the file's bytes and what
+/// it says of them on the disk together (write-batch-1).
+#[no_mangle]
+pub extern "C" fn fdatasync(fd: c_int) -> c_int {
+    fsync(fd)
+}
+
+/// `syncfs(fd)`: everything the file service holds for its commit put
+/// on the disk (write-batch-1): the root's service asked, as `sync`
+/// asks it - not fsync of `fd`, which would take the error owed to the
+/// file's own next fsync (Linux's syncfs leaves it too). The only file
+/// service that holds writes is the root's (TaajFS); the others commit
+/// each change as they answer it. EBADF for a descriptor not open; EIO
+/// if the commit failed.
+#[no_mangle]
+pub extern "C" fn syncfs(fd: c_int) -> c_int {
+    let open = with(|state| usize::try_from(fd).ok().and_then(|fd| state.table.get(fd)).is_some_and(Option::is_some));
+    if !open {
+        return fail(EBADF);
+    }
+    match taaj::file_service().map(|root| root.sync("")) {
+        Some(Err(_)) => fail(EIO),
+        _ => 0,
     }
 }
 

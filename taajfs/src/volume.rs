@@ -4726,6 +4726,20 @@ impl<D: BlockDevice> Volume<D> {
         self.pending.is_some()
     }
 
+    /// How many blocks the changes held since `hold` were given
+    /// (write-batch-1): every block handed out since the last commit,
+    /// those a later held change dropped again included - so a measure
+    /// both of what a commit will write and of the space held back from
+    /// the tree before it, whose blocks the held changes replace. 0 with
+    /// nothing held.
+    pub fn held_blocks(&self) -> usize {
+        if self.pending.is_some() {
+            self.fresh.len()
+        } else {
+            0
+        }
+    }
+
     /// The same, saying which version of the format the volume now is.
     ///
     /// Discarding (J117): the blocks this commit frees are remembered,
@@ -11705,17 +11719,22 @@ mod tests {
     fn held_changes_are_one_commit_and_the_same_tree() {
         let mut held = holding_volume();
         let generation = held.superblock().generation;
+        assert_eq!(held.held_blocks(), 0, "nothing held");
         held.hold();
         some_changes(&mut held);
         // Nothing committed, and every change read back as made.
         assert_eq!(held.superblock().generation, generation);
         assert!(held.has_held_changes());
+        // The blocks the held changes were given, counted (write-batch-1's
+        // back-pressure), and out of what is free.
+        assert!(held.held_blocks() > 0);
         assert_eq!(read(&mut held, "new"), b"written");
         assert_eq!(read(&mut held, "old"), b"before and after");
         assert!(matches!(held.lookup("gone"), Err(Error::NotFound)));
         held.commit_held().unwrap();
         assert_eq!(held.superblock().generation, generation + 1, "one commit for all of them");
         assert!(!held.has_held_changes());
+        assert_eq!(held.held_blocks(), 0, "committed: none held");
         // Every change in it carries that commit's stamp.
         assert_eq!(stamp_of(&mut held, "new"), u64::from(generation) + 1);
         assert_eq!(stamp_of(&mut held, "moved"), u64::from(generation) + 1);

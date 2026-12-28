@@ -11,7 +11,8 @@
 //!   - two stores: `RamStore`, files in memory that vanish with the
 //!     service, and `DiskStore`, a TaajFS volume on a block device,
 //!     where every change is committed - copy-on-write - before the
-//!     reply goes out.
+//!     reply goes out, but plain writes, which the service holds for a
+//!     commit of their own within 50 ms (`writeback`, write-batch-1).
 //!
 //! The service itself (user/src/bin/fs.rs) only moves messages between
 //! a channel and `serve`.
@@ -60,6 +61,7 @@ pub mod rings;
 pub mod save;
 pub mod unlock;
 pub mod watch;
+pub mod writeback;
 
 pub use dev::DevStore;
 pub use disk::DiskStore;
@@ -1863,6 +1865,26 @@ pub trait Store {
     /// is answered at once. By default yes - it always looks, as before.
     fn holds_changes(&self) -> bool {
         true
+    }
+    /// Whether plain writes may be answered before their commit and held
+    /// for a later one (write-batch-1, `writeback`): a store that commits
+    /// - TaajFS's - and can say what it holds (`holds_changes`,
+    /// `held_bytes`). By default no: every change is committed before it
+    /// is answered, as before.
+    fn defers_writes(&self) -> bool {
+        false
+    }
+    /// The bytes of blocks given to the changes held since `hold`
+    /// (write-batch-1): what the next commit writes, about. 0 for a
+    /// store that holds nothing.
+    fn held_bytes(&self) -> u64 {
+        0
+    }
+    /// The bytes free on the store now, the held changes' blocks counted
+    /// as used (write-batch-1). As many as can be for a store that does
+    /// not say.
+    fn free_for_writes(&self) -> u64 {
+        u64::MAX
     }
     /// Reads of the store's block cache so far, if it has one: from
     /// memory, and from the disk (the file service's times).
