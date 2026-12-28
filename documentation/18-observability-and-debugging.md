@@ -1030,7 +1030,18 @@ profile: 1.99 s on 2 CPUs: 846 samples (0 lost)
 | Where the table lives | `abi::symbols`, shared by kernel and profiler | A second copy of the parser: the backtraces did not change with the move (entry 169) |
 | What a sample counts | The time since its CPU's last sample, at most 20 ms | One per sample: idle CPUs are sampled more often, so idle was overstated (entry 169) |
 
-Still missing (entry 169): names for program addresses, a faster sample than the 100 Hz tick, and call stacks.
+Still missing (entry 169): a faster sample than the 100 Hz tick, and call stacks.
+
+Added by fs-pages-1:
+
+| Option | What it does |
+|---|---|
+| (always) | Only the samples are recorded: the trace header's `only` word (offset 32) says which kinds the kernel writes. With every kind on, a file request was 55 us without the profile and 200 us under it, and the rings lost most events. |
+| (always) | A second table under "by program", "in the kernel, for": the kernel's time by the process the CPU was running then. |
+| `-p NAME` | Only the places of the processes named NAME: their own addresses, and the kernel's functions while one of them ran. |
+| `-r` | Every place counted, one `raw` line each (its time and its samples), for `tools/profile-names.py` on the host. |
+
+`tools/profile-names.py LOG --map fs=fs.map` names a program's addresses from the linker's map of the same build (`-C link-arg=-Map=...`, the binary checked to be identical; a build with `strip = false` lays the code out differently), with the kernel's `aslr=off`. With `--samples` it ranks by samples counted plainly. Use that for busy code. A CPU idle with its ticks stopped is sampled once as it wakes, often just inside the woken thread's wait in the kernel, and that one sample stands for the whole idle span.
 
 ### See it work
 

@@ -347,6 +347,75 @@ static int files(const char *dir)
     return big_file(dir);
 }
 
+/* One file operation again and again for SECONDS, for a profiler to
+ * watch (fs-pages-1): `taajbench loop WHAT DIR SECONDS`, WHAT one of
+ * append (4 KiB writes to one file, cut back to nothing every 4 MiB),
+ * create (create, write 4 KiB, close, no fsync; then unlink), stat,
+ * read (open, read 4 KiB, close), unlink (create and close, then
+ * unlink: both timed). Prints how many and the microseconds each: not
+ * a result of the table. */
+static int loop(const char *what, const char *dir, int seconds)
+{
+    char name[480], file[512];
+    snprintf(name, sizeof name, "%s/tb-loop", dir);
+    memset(buffer, 'x', SMALL_SIZE);
+    int fd = -1;
+    if (!strcmp(what, "append")) {
+        fd = open(name, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        if (fd < 0) {
+            failed("loop open");
+            return 1;
+        }
+    } else if (!strcmp(what, "stat") || !strcmp(what, "read")) {
+        int made = open(name, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        if (made < 0 || write(made, buffer, SMALL_SIZE) != SMALL_SIZE || fsync(made) != 0) {
+            failed("loop make");
+            return 1;
+        }
+        close(made);
+    } else if (strcmp(what, "create") && strcmp(what, "unlink")) {
+        printf("taajbench loop: WHAT is append, create, stat, read or unlink\n");
+        return 1;
+    }
+    long count = 0;
+    double start = now_us(), end = start + seconds * 1e6, at = start;
+    struct stat st;
+    while (at < end) {
+        for (int i = 0; i < 64; i++, count++) {
+            int ok = 1;
+            if (fd >= 0) {
+                ok = write(fd, buffer, SMALL_SIZE) == SMALL_SIZE;
+                if (ok && (count + 1) % 1024 == 0)
+                    ok = ftruncate(fd, 0) == 0 && lseek(fd, 0, SEEK_SET) == 0;
+            } else if (!strcmp(what, "stat")) {
+                ok = stat(name, &st) == 0 && st.st_size == SMALL_SIZE;
+            } else if (!strcmp(what, "read")) {
+                int r = open(name, O_RDONLY);
+                ok = r >= 0 && read(r, buffer, SMALL_SIZE) == SMALL_SIZE;
+                if (r >= 0)
+                    close(r);
+            } else {
+                snprintf(file, sizeof file, "%s-%d", name, i);
+                int c = open(file, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+                ok = c >= 0 && (what[0] == 'u' || write(c, buffer, SMALL_SIZE) == SMALL_SIZE);
+                if (c >= 0)
+                    close(c);
+                ok = ok && unlink(file) == 0;
+            }
+            if (!ok) {
+                failed("loop");
+                return 1;
+            }
+        }
+        at = now_us();
+    }
+    if (fd >= 0)
+        close(fd);
+    unlink(name);
+    printf("taajbench: loop %s %ld in %.0f ms: %.2f us each\n", what, count, (at - start) / 1e3, (at - start) / (double)count);
+    return 0;
+}
+
 /* --- programs --- */
 
 static int spawn(void)
@@ -741,6 +810,8 @@ int main(int argc, char **argv)
         return 0;
     if (!strcmp(what, "pong"))
         return pong();
+    if (!strcmp(what, "loop") && argc > 4)
+        return loop(argv[2], argv[3], atoi(argv[4]));
     int bad = 0;
     double start = now_us();
     if (!strcmp(what, "files") && argc > 2)
@@ -763,7 +834,7 @@ int main(int argc, char **argv)
         bad |= files(argv[2]);
         bad |= net(argv[3], atoi(argv[4]));
     } else {
-        printf("usage: taajbench all DIR HOST PORT | files DIR | spawn | mem | switch | syscall | net HOST PORT\n");
+        printf("usage: taajbench all DIR HOST PORT | files DIR | spawn | mem | switch | syscall | net HOST PORT | loop WHAT DIR SECONDS\n");
         return 2;
     }
     bad |= bad_values != 0;
