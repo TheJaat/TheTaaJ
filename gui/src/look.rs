@@ -502,6 +502,40 @@ const APP: &[Paint] = &[
     p(Shape::Round(34.0, 34.0, 48.0, 48.0, 3.0), CREAM),
 ];
 
+// The menu's power group (desktop-basics-1): a padlock, a moon, a
+// round arrow, the power sign.
+const LOCK: &[Paint] = &[
+    cut(Shape::Ring(32.0, 26.0, 12.0, 6.0), STEEL, (0.0, 0.0, 64.0, 30.0)),
+    p(Shape::Line(20.0, 25.0, 20.0, 32.0, 6.0), STEEL),
+    p(Shape::Line(44.0, 25.0, 44.0, 32.0, 6.0), STEEL),
+    p(Shape::Round(12.0, 28.0, 52.0, 60.0, 6.0), AMBER),
+    p(Shape::Disc(32.0, 40.0, 4.5), NAVY),
+    p(Shape::Line(32.0, 41.0, 32.0, 51.0, 3.6), NAVY),
+];
+
+const SLEEP: &[Paint] = &[
+    p(Shape::Disc(32.0, 32.0, 27.0), NAVY2),
+    p(Shape::Disc(29.0, 33.0, 17.0), YELLOW),
+    p(Shape::Disc(39.0, 26.0, 14.0), NAVY2),
+    p(Shape::Disc(46.0, 44.0, 2.2), CREAM),
+    p(Shape::Disc(18.0, 16.0, 1.8), CREAM),
+];
+
+const RESTART: &[Paint] = &[
+    p(Shape::Disc(32.0, 32.0, 27.0), GREEN),
+    cut(Shape::Ring(32.0, 32.0, 15.0, 5.0), CREAM, (0.0, 0.0, 32.0, 64.0)),
+    cut(Shape::Ring(32.0, 32.0, 15.0, 5.0), CREAM, (32.0, 32.0, 64.0, 64.0)),
+    p(Shape::Poly(&[(38.5, 33.0), (55.5, 33.0), (47.0, 21.0)]), CREAM),
+];
+
+const POWER: &[Paint] = &[
+    p(Shape::Disc(32.0, 32.0, 27.0), RED),
+    cut(Shape::Ring(32.0, 34.0, 14.0, 5.0), CREAM, (0.0, 0.0, 26.0, 64.0)),
+    cut(Shape::Ring(32.0, 34.0, 14.0, 5.0), CREAM, (38.0, 0.0, 64.0, 64.0)),
+    cut(Shape::Ring(32.0, 34.0, 14.0, 5.0), CREAM, (0.0, 30.0, 64.0, 64.0)),
+    p(Shape::Line(32.0, 13.0, 32.0, 32.0, 5.0), CREAM),
+];
+
 /// The icons there are.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Icon {
@@ -526,13 +560,18 @@ pub enum Icon {
     Paint,
     Search,
     Mail,
+    /// The menu's power group (desktop-basics-1).
+    Lock,
+    Sleep,
+    Restart,
+    Power,
     /// Any other program.
     App,
 }
 
 impl Icon {
     /// Every icon, `App` last.
-    pub const ALL: [Icon; 21] = [
+    pub const ALL: [Icon; 25] = [
         Icon::Logo,
         Icon::Terminal,
         Icon::Files,
@@ -553,6 +592,10 @@ impl Icon {
         Icon::Paint,
         Icon::Search,
         Icon::Mail,
+        Icon::Lock,
+        Icon::Sleep,
+        Icon::Restart,
+        Icon::Power,
         Icon::App,
     ];
 
@@ -579,6 +622,10 @@ impl Icon {
             Icon::Paint => "paint",
             Icon::Search => "search",
             Icon::Mail => "mail",
+            Icon::Lock => "lock",
+            Icon::Sleep => "sleep",
+            Icon::Restart => "restart",
+            Icon::Power => "power",
             Icon::App => "app",
         }
     }
@@ -637,6 +684,10 @@ impl Icon {
             Icon::Paint => PAINT,
             Icon::Search => SEARCH,
             Icon::Mail => MAIL,
+            Icon::Lock => LOCK,
+            Icon::Sleep => SLEEP,
+            Icon::Restart => RESTART,
+            Icon::Power => POWER,
             Icon::App => APP,
         }
     }
@@ -1309,6 +1360,61 @@ pub fn draw_menu_row(surface: &mut Surface, format: &Format, rect: Rect, row: &R
         let text = [b'0' + digit % 10];
         surface.text(rect.x + rect.width as i32 - 18, rect.y + (rect.height.saturating_sub(16) / 2) as i32, &text, TEXT_SCALE, theme.menu_muted);
     }
+}
+
+/// The desk's own menu (desktop-basics-1) as the panel's menu is drawn:
+/// its rows, the chosen one lit. `by_name`: how the icons are now
+/// (Arrange's label).
+pub fn draw_desk_menu(surface: &mut Surface, format: &Format, menu: &crate::deskmenu::DeskMenu, by_name: bool, theme: &Theme, chrome: &mut Chrome, dx: i32, dy: i32) {
+    let whole = menu.area().offset(dx, dy);
+    surface.fill(whole, theme.menu);
+    outline(surface, whole, 1, theme.menu_line);
+    let chosen = menu.chosen();
+    for (item, rect) in menu.rows() {
+        let row = Row { label: item.label(by_name), icon: None, digit: None, lit: chosen == Some(item), group: None };
+        draw_menu_row(surface, format, rect, &row, theme, chrome, dx, dy);
+    }
+}
+
+/// A button of the power group's question: rounded, its label in the
+/// middle; the focused one in the focus colour, with a ring.
+fn draw_question_button(surface: &mut Surface, format: &Format, rect: Rect, label: &str, focused: bool, theme: &Theme, chrome: &mut Chrome) {
+    fill_round(surface, format, rect, 4, if focused { theme.title_focused } else { theme.button });
+    if focused {
+        outline(surface, Rect::new(rect.x - 2, rect.y - 2, rect.width + 4, rect.height + 4), 1, theme.title_focused);
+    } else {
+        outline(surface, rect, 1, theme.button_edge);
+    }
+    let shown = chrome.fit(label, rect.width.saturating_sub(12));
+    let width = chrome.width(&shown);
+    let x = rect.x + (rect.width.saturating_sub(width) / 2) as i32;
+    let y = rect.y + (rect.height.saturating_sub(chrome.height()) / 2) as i32;
+    chrome.draw(surface, format, x, y, &shown, if focused { theme.menu_lit_text } else { theme.button_text });
+}
+
+/// The power group's question (desktop-basics-1) at `layout`: a box in
+/// the menu's colours, its heading, what is lost, and the two buttons.
+pub fn draw_question(surface: &mut Surface, format: &Format, ask: &crate::deskmenu::Confirm, layout: &crate::deskmenu::Layout, theme: &Theme, chrome: &mut Chrome, dx: i32, dy: i32) {
+    let panel = layout.panel.offset(dx, dy);
+    surface.fill(panel, theme.menu);
+    outline(surface, panel, 1, theme.menu_line);
+    surface.fill(Rect::new(panel.x, panel.y, panel.width, 3), theme.title_focused);
+    let margin = crate::deskmenu::MARGIN as i32;
+    let room = panel.width.saturating_sub(2 * crate::deskmenu::MARGIN);
+    let line = chrome.height() as i32 + 8;
+    let heading = chrome.fit(ask.title(), room);
+    chrome.draw(surface, format, panel.x + margin, panel.y + margin + 4, &heading, theme.menu_text);
+    let (first, second) = ask.detail_lines();
+    let first = chrome.fit(&first, room);
+    chrome.draw(surface, format, panel.x + margin, panel.y + margin + 4 + line + 6, &first, theme.menu_muted);
+    if let Some(second) = second {
+        let second = chrome.fit(&second, room);
+        chrome.draw(surface, format, panel.x + margin, panel.y + margin + 4 + 2 * line + 6, &second, theme.menu_muted);
+    }
+    let yes = layout.yes.offset(dx, dy);
+    let no = layout.no.offset(dx, dy);
+    draw_question_button(surface, format, yes, ask.action(), ask.yes_focused(), theme, chrome);
+    draw_question_button(surface, format, no, "Cancel", !ask.yes_focused(), theme, chrome);
 }
 
 // ---------------------------------------------------------------------
@@ -2133,5 +2239,36 @@ mod tests {
         assert_eq!(kept_face(Some("TrueType")), None, "the kept value is lower case; the word is not a value");
         assert_eq!(kept_face(Some("pixel")), None);
         assert_eq!(kept_face(Some("")), None);
+    }
+    #[test]
+    fn the_desk_menu_and_the_question_are_drawn_where_they_say() {
+        use crate::deskmenu::{Confirm, DeskMenu};
+        let theme = theme();
+        let mut chrome = Chrome::new(Face::Bitmap);
+        let mut pixels = vec![0x010203u32; 800 * 600];
+        let mut surface = Surface::new(&mut pixels, 800, 600, 800).unwrap();
+        let mut menu = DeskMenu::open(100, 100, Rect::new(0, 40, 800, 560), true);
+        menu.key(Key::Down, false);
+        draw_desk_menu(&mut surface, &F, &menu, false, &theme, &mut chrome, 0, 0);
+        let area = menu.area();
+        // Its edge, its background, the chosen row lit; outside untouched.
+        assert_eq!(surface.get(area.x, area.y), Some(theme.menu_line));
+        let rows: Vec<Rect> = menu.rows().map(|(_, r)| r).collect();
+        assert_eq!(surface.get(rows[0].x + rows[0].width as i32 - 6, rows[0].y + 6), Some(theme.menu), "not chosen");
+        assert_eq!(surface.get(rows[1].x + rows[1].width as i32 - 8, rows[1].y + 6), Some(theme.menu_lit), "chosen");
+        assert_eq!(surface.get(area.x - 1, area.y), Some(0x010203));
+        // The question: its parts, the focused button in the focus colour.
+        let ask = Confirm::new(crate::apps::Power::ShutDown, 2);
+        let layout = ask.layout(Rect::new(0, 0, 800, 600));
+        draw_question(&mut surface, &F, &ask, &layout, &theme, &mut chrome, 0, 0);
+        assert_eq!(surface.get(layout.panel.x + 1, layout.panel.y + 1), Some(theme.title_focused), "the top band");
+        assert_eq!(surface.get(layout.yes.x + 4, layout.yes.y + layout.yes.height as i32 / 2), Some(theme.title_focused));
+        assert_eq!(surface.get(layout.no.x + 4, layout.no.y + layout.no.height as i32 / 2), Some(theme.button));
+        assert_eq!(surface.get(layout.panel.x - 3, layout.panel.y), Some(0x010203));
+        // Drawn offset (a region of the screen): the same, moved.
+        let mut moved = vec![0x010203u32; 800 * 600];
+        let mut surface = Surface::new(&mut moved, 800, 600, 800).unwrap();
+        draw_question(&mut surface, &F, &ask, &layout, &theme, &mut chrome, -10, -20);
+        assert_eq!(surface.get(layout.yes.x - 10 + 4, layout.yes.y - 20 + layout.yes.height as i32 / 2), Some(theme.title_focused));
     }
 }

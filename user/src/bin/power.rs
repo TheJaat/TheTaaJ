@@ -51,6 +51,8 @@ const _: () = assert!(power::THERMAL == protocols::power::OP_THERMAL);
 // m7-power-1's Savings (K247), sent on power.watch as Thermal is.
 const _: () = assert!(power::SAVINGS == protocols::power::OP_SAVINGS);
 const _: () = assert!(power::PLATFORM_DEVICES == protocols::power::OP_PLATFORM_DEVICES);
+// desktop-basics-1's CanSuspend, sent on power.watch as Thermal is.
+const _: () = assert!(power::CAN_SUSPEND == protocols::power::OP_CAN_SUSPEND);
 
 extern crate alloc;
 
@@ -3340,6 +3342,19 @@ fn main() -> i64 {
             let sent = protocols::power::SavingsLines { lines: lines.as_bytes() }.encode(&mut out);
             if sent.is_none_or(|n| taaj::send(handles[0], &out[..n], &[]).is_err()) {
                 println!("[power] savings: asked, and the answer could not be sent");
+            }
+            let _ = taaj::close(handles[0]);
+            continue;
+        }
+        // CAN_SUSPEND (desktop-basics-1): the display asks, through
+        // power.watch, whether this machine can suspend - its menu shows
+        // Sleep only where it can. One byte on the asker's channel, which
+        // is then closed. Not logged: asked once a display start.
+        if n == 1 && message[0] == power::CAN_SUSPEND && count == 1 {
+            let can = firmware.as_ref().is_some_and(|f| f.can_suspend);
+            let mut out = [0u8; 1];
+            if let Some(n) = (protocols::power::SuspendAbility { can: u8::from(can) }).encode(&mut out) {
+                let _ = taaj::send(handles[0], &out[..n], &[]);
             }
             let _ = taaj::close(handles[0]);
             continue;

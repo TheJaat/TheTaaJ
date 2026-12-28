@@ -25,6 +25,7 @@ pub const OP_I2C_HID: u8 = 14;
 pub const OP_THERMAL: u8 = 15;
 pub const OP_SAVINGS: u8 = 16;
 pub const OP_PLATFORM_DEVICES: u8 = 17;
+pub const OP_CAN_SUSPEND: u8 = 18;
 
 /// The client's version of the protocol; the service answers with its own (a reply of a byte, 0, and its version as a u16), or closes the answer if it serves none older.
 ///
@@ -788,6 +789,57 @@ impl<'a> PlatformDevice<'a> {
     }
 }
 
+/// From a program on "power.watch" (desktop-basics-1), passed on by init as Thermal is: can this machine suspend to RAM? For the desktop menu's Sleep, shown only where it can. Answered on `answer` with SuspendAbility, and the channel closed. 18: 17 is platform-dev-1's PlatformDevices.
+///
+/// Its handles, in order: answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CanSuspend;
+
+impl CanSuspend {
+    pub const OP: u8 = 18;
+    pub const HANDLES: usize = 1;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u8(out, &mut at, Self::OP)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &[u8]) -> Option<Self> {
+        let mut at = 0;
+        if get_u8(message, &mut at)? != Self::OP {
+            return None;
+        }
+        (at == message.len()).then_some(CanSuspend)
+    }
+}
+
+/// CanSuspend's answer: 1 if S3 is there (the DSDT's \_S3 and the kernel's FACS), else 0 - 0 too where power has no firmware (no ACPI).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SuspendAbility {
+    pub can: u8,
+}
+
+impl SuspendAbility {
+    pub const HANDLES: usize = 0;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u8(out, &mut at, self.can)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &[u8]) -> Option<Self> {
+        let mut at = 0;
+        let can = get_u8(message, &mut at)?;
+        (at == message.len()).then_some(SuspendAbility { can })
+    }
+}
+
 /// Any request of the protocol.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Request<'a> {
@@ -809,6 +861,7 @@ pub enum Request<'a> {
     Thermal(Thermal),
     Savings(Savings),
     PlatformDevices(PlatformDevices),
+    CanSuspend(CanSuspend),
 }
 
 impl<'a> Request<'a> {
@@ -833,6 +886,7 @@ impl<'a> Request<'a> {
             Thermal::OP => Thermal::decode(message).map(Request::Thermal),
             Savings::OP => Savings::decode(message).map(Request::Savings),
             PlatformDevices::OP => PlatformDevices::decode(message).map(Request::PlatformDevices),
+            CanSuspend::OP => CanSuspend::decode(message).map(Request::CanSuspend),
             _ => None,
         }
     }
@@ -956,5 +1010,14 @@ mod written_tests {
         let sent = PlatformDevice { controller: b"x" };
         let n = sent.encode(&mut out).unwrap();
         assert_eq!(PlatformDevice::decode(&out[..n]), Some(sent));
+        let sent = CanSuspend;
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(CanSuspend::decode(&out[..n]), Some(sent));
+        assert_eq!(Request::decode(&out[..n]), Some(Request::CanSuspend(sent)));
+        assert_eq!(CanSuspend::decode(&out[..n + 1]), None);
+        let sent = SuspendAbility { can: 7 };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(SuspendAbility::decode(&out[..n]), Some(sent));
+        assert_eq!(SuspendAbility::decode(&out[..n + 1]), None);
     }
 }

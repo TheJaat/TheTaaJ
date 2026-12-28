@@ -149,13 +149,14 @@ pub const PLATFORM_HANDLE: u64 = PROFILE_HANDLE + 1;
 
 /// Whether init passes request `op`, asked on "power.watch" with one
 /// handle, on to power: WATCH (K159), I2C_HID (i2c-hid-1), THERMAL
-/// (sysinfo-thermal-1) and SAVINGS (m7-power-1). Anything else has its
+/// (sysinfo-thermal-1), SAVINGS (m7-power-1) and CAN_SUSPEND
+/// (desktop-basics-1). Anything else has its
 /// handle closed, and the asker sees its channel close -
 /// PLATFORM_DEVICES among them: any program may be given power.watch
 /// (the shell holds it), and the platform devices are their drivers'
 /// alone (the review of platform-dev-1; `platform_request`).
 pub fn passed_from_watch(op: u8) -> bool {
-    matches!(op, abi::power::WATCH | abi::power::I2C_HID | abi::power::THERMAL | abi::power::SAVINGS)
+    matches!(op, abi::power::WATCH | abi::power::I2C_HID | abi::power::THERMAL | abi::power::SAVINGS | abi::power::CAN_SUSPEND)
 }
 
 /// PLATFORM_DEVICES' askers (platform-dev-1), as init writes them from
@@ -442,10 +443,11 @@ mod tests {
 
     #[test]
     fn init_passes_power_watchs_requests_to_power() {
-        for op in [abi::power::WATCH, abi::power::I2C_HID, abi::power::THERMAL, abi::power::SAVINGS] {
+        // CAN_SUSPEND too (desktop-basics-1): the menu's Sleep.
+        for op in [abi::power::WATCH, abi::power::I2C_HID, abi::power::THERMAL, abi::power::SAVINGS, abi::power::CAN_SUSPEND] {
             assert!(passed_from_watch(op), "op {op}");
         }
-        assert!(!passed_from_watch(0) && !passed_from_watch(abi::power::PLATFORM_DEVICES + 1));
+        assert!(!passed_from_watch(0) && !passed_from_watch(abi::power::CAN_SUSPEND + 1));
         // The review of platform-dev-1: anyone holding power.watch - the
         // shell, any program given it - got every platform device.
         assert!(!passed_from_watch(abi::power::PLATFORM_DEVICES), "PLATFORM_DEVICES on power.watch");

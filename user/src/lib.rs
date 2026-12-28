@@ -2935,6 +2935,46 @@ pub fn power_ready(watch: Handle) -> Result<(), Error> {
     send(watch, &[abi::power::READY], &[])
 }
 
+/// Asks power, on "power.watch" (desktop-basics-1), whether this machine
+/// can suspend: the channel the answer comes on, for
+/// `power_can_suspend_answer` - never waited for here. `names` is where
+/// "power.watch" is looked up: the program's own services, or - for a
+/// service such as the display, whose names init gives among its file's
+/// grants - those. None if there is no power.watch or it did not take
+/// the ask.
+pub fn power_can_suspend_ask(names: &services::Services) -> Option<Handle> {
+    let watch = names.lookup("power.watch").ok()?;
+    let Ok((ours, theirs)) = channel_create() else {
+        let _ = close(watch);
+        return None;
+    };
+    let sent = send(watch, &[abi::power::CAN_SUSPEND], &[theirs]);
+    let _ = close(watch);
+    if sent.is_err() {
+        let _ = close(ours);
+        let _ = close(theirs);
+        return None;
+    }
+    Some(ours)
+}
+
+/// power's answer to `power_can_suspend_ask`, without waiting: None not
+/// yet; Some(Some(can)) its answer; Some(None) the channel closed with no
+/// answer (power not running yet, and init passed nothing on), to be
+/// asked again later. The channel is closed once this is Some.
+pub fn power_can_suspend_answer(answer: Handle) -> Option<Option<bool>> {
+    if !matches!(poll(&[answer]), Ok(Some(_))) {
+        return None;
+    }
+    let mut reply = [0u8; 8];
+    let can = match receive(answer, &mut reply, &mut []) {
+        Ok((n, _)) => Some(protocols::power::SuspendAbility::decode(&reply[..n]).is_some_and(|answer| answer.can == 1)),
+        Err(_) => None,
+    };
+    let _ = close(answer);
+    Some(can)
+}
+
 /// The size of a memory object, in bytes.
 pub fn memory_size(memory: Handle) -> Result<u64, Error> {
     abi::decode(syscall(call::MEMORY_SIZE, memory, 0, 0))

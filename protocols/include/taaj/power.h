@@ -24,6 +24,7 @@
 #define POWER_OP_THERMAL 15
 #define POWER_OP_SAVINGS 16
 #define POWER_OP_PLATFORM_DEVICES 17
+#define POWER_OP_CAN_SUSPEND 18
 
 /* The client's version of the protocol; the service answers with its own (a reply of a byte, 0, and its version as a u16), or closes the answer if it serves none older. Handles: answer. Its length, or 0 if it does not fit. */
 static inline size_t power_version_encode(unsigned char *out, size_t room, uint16_t version)
@@ -328,6 +329,24 @@ static inline size_t power_platform_device_encode(unsigned char *out, size_t roo
 {
     size_t at = 0;
     if (!taaj_put_bytes(out, room, &at, controller, controller_length))
+        return 0;
+    return at;
+}
+
+/* From a program on "power.watch" (desktop-basics-1), passed on by init as Thermal is: can this machine suspend to RAM? For the desktop menu's Sleep, shown only where it can. Answered on `answer` with SuspendAbility, and the channel closed. 18: 17 is platform-dev-1's PlatformDevices. Handles: answer. Its length, or 0 if it does not fit. */
+static inline size_t power_can_suspend_encode(unsigned char *out, size_t room)
+{
+    size_t at = 0;
+    if (!taaj_put_u8(out, room, &at, 18))
+        return 0;
+    return at;
+}
+
+/* CanSuspend's answer: 1 if S3 is there (the DSDT's \_S3 and the kernel's FACS), else 0 - 0 too where power has no firmware (no ACPI). Handles: none. Its length, or 0 if it does not fit. */
+static inline size_t power_suspend_ability_encode(unsigned char *out, size_t room, uint8_t can)
+{
+    size_t at = 0;
+    if (!taaj_put_u8(out, room, &at, can))
         return 0;
     return at;
 }
