@@ -1155,6 +1155,9 @@ endef
 # The desktop's programs (K126: notify), on a line of their own: the
 # list above is shared with the libc lane's tools (J47, J48).
 DISK_PROGRAMS += notify calc settings view fileman
+# The desktop's kept picture (desktop-basics-1): read, decoded and given
+# to the display by `wallpaper`, which the first shell starts at boot.
+DISK_PROGRAMS += wallpaper
 # The sound card's test tone (K47), and WAV files played (K48).
 DISK_PROGRAMS += beep play record
 # The sound's delay (K239, k239-lead-1): the driver's lead and underruns.
@@ -1273,6 +1276,18 @@ $(TEST_CLIP): tools/make-test-avi.py
 	python3 -I tools/make-test-avi.py $@
 .PHONY: test-clip
 test-clip: $(TEST_CLIP)
+# The run disks' samples (desktop-basics-1): pictures, music and a film in
+# /Samples, made here by tools/make-samples.py (about 1.7 MB, never
+# downloaded) and put by tools/put-samples.sh - what view, player, video
+# and the wallpaper have to show on a machine just installed.
+SAMPLES_DIR = $(BUILD_DIR)/samples
+SAMPLES_MADE = $(SAMPLES_DIR)/.made
+$(SAMPLES_MADE): tools/make-samples.py tools/make-test-avi.py
+	@mkdir -p $(SAMPLES_DIR)
+	@python3 -I -B tools/make-samples.py $(SAMPLES_DIR) | tail -1
+	@touch $@
+.PHONY: samples
+samples: $(SAMPLES_MADE)
 # Bluetooth (K219, bt-4): the radios, a search, what was found.
 DISK_PROGRAMS += bt
 # Wi-Fi (K218, k218-sim-1): scan, join, leave, status - asked of wlan.
@@ -1590,7 +1605,7 @@ TEST_LIBC_DEV_PACKAGE ?= no
 # (k236-video-3; put-vplay below, by vplay64's rules).
 VPLAY ?= yes
 
-run-disk: user64 cprogs64 taajui64 pdpmake64 tcc64 cxx64 zlib64 nasm64 git64 $(IPADIC_WORDS) $(if $(filter 1 yes,$(NETSURF)),netsurf64) $(if $(filter 1 yes,$(VPLAY)),vplay64-for-disk) tfstool-rs roots terminfo-package64 $(if $(filter yes,$(RUN_DISK_BOOT)),iso64) $(if $(filter yes,$(RUN_LIBC_PACKAGE)),libc-package64 libc-dev-package64 cxx-package64)
+run-disk: $(SAMPLES_MADE) user64 cprogs64 taajui64 pdpmake64 tcc64 cxx64 zlib64 nasm64 git64 $(IPADIC_WORDS) $(if $(filter 1 yes,$(NETSURF)),netsurf64) $(if $(filter 1 yes,$(VPLAY)),vplay64-for-disk) tfstool-rs roots terminfo-package64 $(if $(filter yes,$(RUN_DISK_BOOT)),iso64) $(if $(filter yes,$(RUN_LIBC_PACKAGE)),libc-package64 libc-dev-package64 cxx-package64)
 	@[ -f $(RUN_DISK) ] || { $(TFSTOOL_RS) mkfs $(RUN_DISK) $(RUN_DISK_BLOCKS) > /dev/null && truncate -s $$(($(RUN_DISK_BLOCKS) * 4096)) $(RUN_DISK) \
 	    && echo "Made a new disk: $(RUN_DISK)"; }
 	@# The volume's own size (fsck's "N of TOTAL blocks in use"), not the
@@ -1619,6 +1634,7 @@ ifneq ($(RUN_DISK_BOOT),yes)
 endif
 	@TFSTOOL=$(TFSTOOL_RS) tools/put-roots.sh $(RUN_DISK) $(ROOTS_DIR)
 	@TFSTOOL=$(TFSTOOL_RS) tools/put-fonts.sh $(RUN_DISK)
+	@TFSTOOL=$(TFSTOOL_RS) tools/put-samples.sh $(RUN_DISK) $(SAMPLES_DIR)
 	@# TERM=taaj's entry, at /system/share/terminfo (term-taaj-1).
 	$(call put-terminfo-package,$(RUN_DISK))
 	$(call put-site,$(RUN_DISK))

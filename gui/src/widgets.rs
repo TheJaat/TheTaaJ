@@ -1539,12 +1539,17 @@ mod tests {
         assert_eq!(fit(536), (16, 12), "800x600: rows of 24");
         assert_eq!(fit(480), (12, 8));
         assert_eq!(fit(416), (8, 4), "640x480");
-        for height in [643, 536, 416] {
-            let (margin, gap) = fit(height);
-            let sizes: Vec<Size> = [Size::Fill(1)].repeat(13).into_iter().chain([Size::Fixed(24)]).collect();
+        // desktop-basics-1's Desktop row: 14 and the status line.
+        let fit15 = |height| spacing_to_fit(height, 15, 14, 24, 24);
+        assert_eq!(fit15(688), (16, 12), "1024x768: as roomy as before");
+        assert_eq!(fit15(536), (12, 8), "800x600");
+        assert_eq!(fit15(416), (4, 2), "640x480: the tightest, still fits");
+        for (rows_of, height) in [(13, 643), (13, 536), (13, 416), (14, 688), (14, 536), (14, 416)] {
+            let (margin, gap) = spacing_to_fit(height, rows_of + 1, rows_of, 24, 24);
+            let sizes: Vec<Size> = [Size::Fill(1)].repeat(rows_of as usize).into_iter().chain([Size::Fixed(24)]).collect();
             let rows = column(inset(Rect::new(0, 0, 520, height), margin), &sizes, gap);
-            assert!(rows[..13].iter().all(|r| r.height >= 24), "{height}: {rows:?}");
-            let last = rows[13];
+            assert!(rows[..rows_of as usize].iter().all(|r| r.height >= 24), "{height}: {rows:?}");
+            let last = rows[rows_of as usize];
             assert!(last.y as u32 + last.height <= height, "{height}: inside");
         }
         // Too short for any: the tightest.

@@ -1,0 +1,144 @@
+# desktop-basics-1: switching off from the menu, the desk's own menu, a picture as the wallpaper, samples to open
+
+*Journal entry · TheJat-WSL/desktop, 2026-12-28. On `stack-night-4` (657ac4f15; TheKernel 859886a0). The menu's power group and its question (`gui::apps::Power`, `gui::deskmenu::Confirm`), the desk's menu (`gui::deskmenu::DeskMenu`), the kept wallpaper (`gui::wallpaper`'s `Fit`, `Choice`, `place`, `to_send`; `gui::protocol::DeskPicture`; the new program `wallpaper`), an entry that opens a path (`open`, `gui/apps/optional/samples.entry`), the display (`user/src/bin/display.rs`), the shell (`!` words and paths from the terminal, `wallpaper --boot`), power's `CanSuspend` (`idl/power.idl`, `idl/abi.lock`, `devices::power::passed_from_watch`), Settings' Wallpaper page, Files opening a file, `gui::launcher::opener` (.avi), `tools/make-samples.py` and `tools/put-samples.sh` (the run disk's /Samples), NetSurf's default search (ports/netsurf/netsurf-taaj.patch); TheKernel's `abi::stream` (`LAUNCH_DESKTOP`, `desktop_asked`, `launched_path`), `abi::power::CAN_SUSPEND` and `kernel64/scripts/gui-test.sh` (the menu's rows); docs/using-taaj.md, docs/app-guide.md.*
+
+## Why
+
+The user tried the run disk in VMware and asked six things. Five are this step:
+
+1. Where are switching off, restarting and logging off? Only `poweroff` and `reboot` typed in a terminal did it.
+2. How are the players and the viewer tried, with no files on the disk?
+3. Is there no menu on the desk's right button?
+4. Can a picture be the wallpaper? Only `view`'s `w` set one, for the session.
+5. NetSurf's search went to Google, which answers a browser without JavaScript with "turn on JavaScript to keep searching".
+
+## Design
+
+### The power group (gui/src/apps.rs, gui/src/deskmenu.rs, display.rs)
+
+- **Ordinary menu rows.** Lock, Sleep, Restart and Shut down are entries (`Entry.power`) put at the foot of the rows the menu shows (`with_power`, from `Desktop::menu_room`). The window manager's rows, the search (`shut`, `off`, `restart`), the digits and the screen reader need nothing new. An entry file cannot name one: `parse` never sets `power`, and the group is made again each time the menu is built.
+- **No power in the display.** Lock is the display's own lock (as Ctrl+Alt+L). Sleep, Restart and Shut down are asked of the terminal's shell: `Event::Launch("!suspend")` (`"!reboot"`, `"!poweroff"`), which the terminal sends on as its LAUNCH. The shell reads `!` and one of `abi::stream::DESKTOP_COMMANDS` (`desktop_asked`) and runs that line as if it were typed: the same path, rights and service stopping as the commands. Any other word after `!` is not one: it falls to the usual program lookup, which finds no program named `!x`.
+- **The question.** Restart and Shut down ask first (`Confirm`): the action, how many windows are open and that what they have not saved is lost, the action's button focused. Enter or the button goes ahead; Escape, Cancel or a press outside keeps working. Tab and the arrows move. Every key goes to it while it is up, its release too, so the Enter that answered never reaches a window. A window covering the screen is left first. The screen reader says the question and each button.
+- **Sleep only where it can.** A new power.watch request, `CanSuspend 18`, answered by power from the firmware's `can_suspend` (`SuspendAbility`). Init passes it like THERMAL (`passed_from_watch`). The display asks on its names, as it looks up settingsd: init gives a service its names among its file's grants, not as SERVICES. Asked again every 30 s, ten times at most, while power is not yet there to answer.
+- **No logging off.** The run disk has one user. A machine with log-ins has its own session ending (K279), which this step does not touch.
+
+### The desk's menu (gui/src/deskmenu.rs, display.rs, look.rs)
+
+- **Where.** A right press on the bare desk: not a window, an icon or the panel's menus. Or the Menu key, or Shift+F10, when no window has the keys or the desk's icons do (Super+D). By a key it opens at the chosen icon or the desk's top-left corner, its first row chosen. It flips left or up near an edge, and stays on the desk.
+- **Rows.** Change wallpaper... (Settings), Settings, Open terminal (each a LAUNCH, as the menu sends) and Arrange icons by name / as installed. The order is kept in `desktop.icon-order` and read back at the next start.
+- **Closing.** Escape, a press outside it (which goes no further), or a row chosen. While it is open the pointer and the keys are its own.
+- **Drawn** with the panel menu's row (`look::draw_menu_row`). It and the question are among the rectangles that windows' content is never put over (`popup_rects`, used by both of those paths).
+
+### The kept wallpaper (gui/src/wallpaper.rs, protocol.rs, user/src/bin/wallpaper.rs, display.rs, settings.rs)
+
+- **Two settings.** `desktop.wallpaper` is `drawn` (or nothing kept: the default) or an absolute path. `desktop.wallpaper-fit` is `fill` (the default, as other desktops: no bars), `fit` or `centre`. Both are read as untrusted text (`Choice::read`, `Fit::read`).
+- **Decoded outside the display.** The display has no file service, and a picture is a parser's input. `wallpaper` reads the file (16 MiB at most), decodes it (8192 a side, 32 Mpx), crops or scales it to at most 2048 a side (`to_send`), and gives the display XRGB8888 pixels in a sealed memory object with `DeskPicture` (10 bytes: sides and fit). No window is opened. The display takes the message on any door a window may be opened through, checks that the memory holds the pixels, and draws with `place`. Any window can already send `Request::Wallpaper`, so this is no new right. Anything wrong (gone, not a picture, too big) and `wallpaper` gives the drawn one again, and says why in its log.
+- **Who runs it.** The first shell at boot (`wallpaper --boot`: nothing for the drawn one). And the shell again when the display sees either setting change: `!wallpaper`, half a second after the last change, so that a picture and its fit set together are one run. So setting it is enough: the Settings page, `setting set`, or `wallpaper PATH [fit]`, which decodes the file first so a file that is not a picture is never kept.
+- **Kept across a display restart.** The hold now keeps 10 bytes (sides, fit, XRGB). A display before this kept 8, still read as a filled window picture.
+- **Settings.** A row Desktop / Wallpaper opens a page: Drawn or the three sample pictures (`gui::wallpaper::SAMPLES`), and Fill, Fit, Centre. Each is written to settingsd as the Voice page writes. The window grew 45 pixels (688, within 1024x768 under the panel). The shorter heights tighten, host-tested at 688, 536 and 416.
+
+### Samples (tools/make-samples.py, tools/put-samples.sh, apps.rs, shell.rs, fileman.rs)
+
+- **Made, not downloaded.** Standard-library Python: two 1920x1080 PNGs (green hills and a sun; dusk over the sea), TheTaaJ's mark (512x512 PNG), a 640x360 JPEG mosaic (make-test-avi's DC-only encoder), two WAV tunes (16-bit mono 22050 Hz: 20 s and 8 s), and a 6 s 320x240 Motion JPEG AVI with sound. 1,722,402 bytes in all. The script fails if the total passes 5 MB. The same bytes on every host: no time, and a fixed seed.
+- **On the run disk** in `/Samples/{Pictures,Music,Videos}` (`make samples`, a run-disk prerequisite).
+- **Opened from the desk.** An entry may `open` a path instead of starting a program: absolute, at most 56 characters (`abi::stream::LAUNCH_PATH_MAX`, what the terminal's 64-byte LAUNCH carries), with no blank, quote, backslash or dot part. `name` must be given, and both `program` and `open` is refused. The display sends the path as a LAUNCH, and the shell opens it as a Ctrl+clicked path (`open_clicked`): a folder in Files. The optional Samples entry shows where the first shell finds `/Samples` (`desktop.installed`, which now carries that path too). It is also a desk icon.
+- **Files opens files.** Enter, a click on the chosen row, or the right button's Open on a file starts its kind's program through init (`uses init`), as `search` does, with that program's own rights: a picture in `view`, a WAV in `player`, an AVI in `video` (new in `opener`), a page in `browse`, anything else in `edit`. Before this, Files only went into folders.
+
+### NetSurf (ports/netsurf/netsurf-taaj.patch)
+
+- **The default provider** is DuckDuckGo Lite (`desktop/searchweb.c`'s built-in list): `https://lite.duckduckgo.com/lite/?q=`, a page with no JavaScript.
+- **The URL bar** (`fb_url_enter`): text that is not an address (a blank in it, or no `.`, `:` or `/`, and not `localhost`) is searched there. It is percent-encoded, with blanks as `+`.
+- **The welcome page** has a DuckDuckGo Lite form and link instead of Google's.
+
+## Bugs
+
+### 1. The display has never watched power when init starts it (found, not fixed here)
+
+- **Evidence.** In gui64-test's log, power says `a watcher added (1 now)` once: the file service's hold. The display's `watch_power` never got a watch. My first CanSuspend ask, sent next to it, was never answered, and Sleep never showed.
+- **Cause.** `taaj::power_watch` looks power.watch up on `taaj::services()`, the SERVICES startup flag. Init gives the display its names as startup handle 10 (`grant names send`), not as that flag. So the panel's battery and source, and the lock drawn before a suspend (k125-lock-1), never happen in a display init starts.
+- **Here.** CanSuspend is asked on the names handle, as settingsd is (`ask_can_suspend`). gui64-test then said `menu: Sleep shown - this machine can suspend`.
+- **Not fixed.** Giving the display its watch would make it a suspend holder and lock the screen at each suspend. suspend-test types into the shell after the wake, which would then type into the lock. That needs its own step, with suspend-test changed with it. Told in the hand-over.
+
+### 2. gui64-test's menu line
+
+- **Evidence.** The first gui64-test: `FAIL: Down did not choose the next program in the menu`.
+- **Cause.** The search line lists every row, and the power group is now among them.
+- **Fix.** The check now expects `, Lock(, Sleep)?, Restart, Shut down` after the entries (`gui-test.sh`). The "menu: N entries" count leaves the group out, as before.
+
+### 3. The window wallpaper's log line
+
+- **Evidence.** The second gui64-test: `FAIL: view's w did not give the display a wallpaper`.
+- **Cause.** The display's line had become `wallpaper 64x32, fill, from window 10`.
+- **Fix.** The fit is said only for `wallpaper`'s picture: `wallpaper WxH (fit), from wallpaper`. A window's line is as it was.
+
+### 4. The desk menu's right-edge clamp was untested
+
+A hand mutant that removed it survived. A press past the desk (a second monitor, a desk that shrank) is now tested to leave the menu wholly on the desk.
+
+### 5. Found by the independent review, before any commit
+
+- **A path of 33 to 56 characters was dropped without a word.** `Event::Launch` took at most 32 bytes (the title's limit), and `ask_shell` said "asked" anyway. It now takes `protocol::LAUNCH_MAX` (56: the terminal's 64-byte LAUNCH less its 8-byte mark), tested and held equal to `apps::OPEN_MAX` and `abi::stream::LAUNCH_PATH_MAX`. A longer one is refused and said.
+- **The power group's commands came back as a line.** At the prompt it would be joined to what was half typed (`ls` and `reboot` make `lsreboot`). Behind a running program it would wait, and switch the machine off minutes after the question. The shell now calls its builtins (`power`, `ask_power`) at once, as `open_clicked` is called for a path.
+- **A setting changed again and again started `wallpaper` again and again.** Each run decodes up to 32 Mpx, and the half-second wait only moved with each change. Now at most one run every 3 s (`WALLPAPER_EVERY`).
+- **The question or the desk's menu could be left taking the keys out of sight**, under a window covering the screen (Super+F) or after the lock. A Shut down still focused after the passphrase would take the next Enter. Both are now closed when a window covers the screen and when the system's screen or the lock comes up (`drop_overlays`).
+- **Smaller.** "Cannot suspend" was asked again at each of the next menu openings; once answered it is never asked again. `DeskPicture`'s doc said "the screen's format"; it is XRGB8888, converted by the display. `make samples` runs Python with `-B`, so no `__pycache__` is left in tools/.
+- **Noted, not changed.** Files' `uses init` lets it start any program with that program's own rights, as `search` does. `taaj::start` looks in `/` before `/bin`, as for search, and does not look in `/system/bin`: a package's player is opened by the shell's Ctrl+click but not by Files. Anything that may write `desktop.wallpaper` makes `wallpaper` show a picture it can read; it only shows it.
+
+### 6. Found by the run-disk boot at 1920x1080
+
+- **`wallpaper /Samples/Pictures/hills.png` refused its own path.** The program said `not a path a wallpaper can be kept as`. `Files::resolve` gives a path without its leading `/` ("Samples/Pictures/hills.png"), which the setting refuses. It is now made whole with `path::display`, as Files does for its start.
+- **Cut words in the pixel font.** The desk's menu showed "Change wallpape..." and "Arrange icons b...". The question showed "work not save..." and a "Shut ..." button. The host tests had measured labels at 8 pixels a character; the pixel font is 12. The menu is now 344 wide and the buttons 128. The question's detail goes on two lines, split after its colon (`Confirm::detail_lines`). The tests now measure every label, line and button with `look::Chrome` in both faces, for 0 to 999 windows.
+- **The log said "1 windows open".** Now "1 window open".
+
+## Tests
+
+- **gui** (`cargo test --release`): 471 lib tests and the toolkit API lock. New tests:
+  - the power group's place, names, search words and Sleep;
+  - an entry that opens a path, and its refusals;
+  - `samples.entry` in the optional list;
+  - the desk menu's placement, presses and keys;
+  - the question's keys, presses, layout and words;
+  - `Fit`/`Choice` parsing, `place` for fill/fit/centre and a bounds sweep, `to_send`;
+  - `DeskPicture` encode and decode;
+  - `wallpaper::shown`;
+  - `.avi` to video;
+  - drawing the desk menu and the question;
+  - the Settings column at 688/536/416.
+- **TheKernel's abi**: 155, with `desktop_asked` and `launched_path`. **devices**: 355. **servicefile**: 73 + 9 (the wallpaper manifest, fileman's `uses init`).
+- **Hand mutants**: 12 on the new logic (the group's place, its removal, `open`'s `..`, `program`+`open`, the fit code, both menu clamps, the drawn name, the .avi opener, the menu's lit row, the question's focus, `desktop_asked`'s exact match). 11 were killed at once; the twelfth after the test above.
+- **Boots** (KVM). gui64-test, screen64-test, quickboot64-test and boot64-test all passed on the version before the review. gui64-test, screen64-test and quickboot64-test passed again after the review's and the run disk's fixes.
+- **NetSurf**: `make netsurf64` built with the patch (3,861,592 bytes). The binary carries the DuckDuckGo Lite address, and the welcome page has its form.
+- **The run disk at 1920x1080** (KVM, intel-hda), keyed by a script. Each step was seen in the log and screendumped:
+  - the desk with the Samples icon;
+  - the menu's foot (Lock, Sleep, Restart, Shut down);
+  - Shut down's question, cancelled with Escape;
+  - the desk's menu from a right press;
+  - `wallpaper /Samples/Pictures/hills.png` (`1920x1080, sent 1920x1080, fill`), the desk showing it;
+  - view on taaj.png;
+  - player on steps.wav (`7720 ms at 22050 Hz`, playing);
+  - video on bounce.avi (`played to the end: 71 frames shown, 0 passed over`);
+  - Samples from the menu, Files in /Samples (`4 entries`);
+  - Files going into Pictures and opening hills.png (`opened /Samples/Pictures/hills.png with view`);
+  - NetSurf's welcome page with "Search with DuckDuckGo Lite".
+  
+  Not tried: a search sent to DuckDuckGo over the network.
+
+## Testing note
+
+```
+cd gui && cargo test --release
+cd kernel/abi && cargo test --release
+cd devices && cargo test --release
+cd servicefile && cargo test --release
+make gui64-test screen64-test quickboot64-test boot64-test
+make netsurf64            # the patch applies and builds
+make run-iso64 run-disk   # /Samples, wallpaper, NetSurf with DuckDuckGo Lite
+```
+
+By hand on the run disk:
+
+- The menu's foot has Lock, Sleep (QEMU and most PCs), Restart and Shut down. Shut down asks, and Escape keeps working.
+- A right click on the desk opens its menu.
+- Settings, Desktop, Wallpaper, Hills: the desk shows the picture at once, and again after a reboot.
+- The Samples icon opens /Samples in Files; Enter on a file opens it in its player.
+- NetSurf's welcome page searches DuckDuckGo Lite.

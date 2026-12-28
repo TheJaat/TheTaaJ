@@ -992,8 +992,15 @@ impl Desktop {
     /// How many of the menu's entries it shows: all it has, MENU_MAX at
     /// most, and only as many as fit under the panel.
     pub fn menu_rows(&self) -> usize {
+        self.menu_entries.min(self.menu_room())
+    }
+
+    /// How many rows the menu has room for under the panel, MENU_MAX at
+    /// most, however many entries it has (desktop-basics-1): the power
+    /// group goes in the last of them (`apps::with_power`).
+    pub fn menu_room(&self) -> usize {
         let room = self.screen.height.saturating_sub(self.panel_foot() + MENU_SEARCH + MENU_FOOT) / MENU_ENTRY_HEIGHT;
-        self.menu_entries.min(room as usize)
+        (room as usize).min(MENU_MAX)
     }
 
     /// The menu's width: MENU_WIDTH, or the screen's on a narrow one.
@@ -2250,6 +2257,13 @@ mod tests {
         small.set_menu_entries(MENU_MAX);
         assert_eq!(small.menu_rows(), 5);
         assert!(small.menu_area().y as u32 + small.menu_area().height <= 240);
+        // The room, whatever the entries (desktop-basics-1): where the
+        // power group goes.
+        small.set_menu_entries(2);
+        assert_eq!((small.menu_rows(), small.menu_room()), (2, 5));
+        assert_eq!(Desktop::new(1024, 768).menu_room(), 21);
+        assert_eq!(big.menu_room(), MENU_MAX);
+        assert_eq!(Desktop::new(320, 60).menu_room(), 0);
     }
 
     #[test]

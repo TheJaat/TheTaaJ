@@ -2274,7 +2274,12 @@ impl Shell {
     /// lookup and signature check.
     fn tell_installed(&self) {
         let Some(files) = self.look.as_ref().or(self.files.as_ref()) else { return };
-        let found: Vec<String> = gui::apps::optional_programs().into_iter().filter(|program| matches!(files.stat(&self.program_path(program)), Ok((Kind::File, _)))).collect();
+        // A program in /bin; or, for an entry that opens a path (the
+        // samples' folder, desktop-basics-1), that path.
+        let found: Vec<String> = gui::apps::optional_programs()
+            .into_iter()
+            .filter(|key| if key.starts_with('/') { files.stat(key).is_ok() } else { matches!(files.stat(&self.program_path(key)), Ok((Kind::File, _))) })
+            .collect();
         let text = gui::apps::installed_setting(&found);
         let told = self.services.lookup("settings.change").is_ok_and(|settings| {
             let sent = taaj::settings::set_on(settings, &text);
@@ -2282,6 +2287,24 @@ impl Shell {
             sent
         });
         println!("[shell] the menu's optional programs: {} ({})", if found.is_empty() { String::from("none") } else { found.join(", ") }, if told { "told" } else { "no settings service" });
+    }
+
+    /// The kept wallpaper (desktop-basics-1): `wallpaper` started, which
+    /// reads `desktop.wallpaper` and, if it names a picture, reads and
+    /// decodes it - in its own process, with its own manifest's rights -
+    /// and gives the display the pixels. At boot (`boot`) it does nothing
+    /// for the drawn wallpaper, which the display shows anyway. Only with
+    /// a display and where `wallpaper` is installed; never waited for.
+    fn start_wallpaper(&self, boot: bool) {
+        if self.screen.is_none() {
+            return;
+        }
+        let Ok(Some(image)) = self.program_image("wallpaper") else { return };
+        let arguments: Vec<String> = if boot { alloc::vec![String::from("--boot")] } else { Vec::new() };
+        if let Some(process) = self.start("wallpaper", &arguments, Some(image), Grant::Usual, Output::Screen, Stdin { channel: None, keyboard: false }) {
+            let _ = taaj::close(process);
+            println!("[shell] the kept wallpaper: wallpaper{} started", if boot { " --boot" } else { "" });
+        }
     }
 
     /// `terminal` (K?-more-terminals): another terminal and a shell for
@@ -6242,6 +6265,37 @@ impl Shell {
             self.open_pane(directory, piece.len() > abi::stream::PANE.len());
             return None;
         }
+        // The desktop's own (desktop-basics-1). The menu's power group:
+        // `poweroff`, `reboot` or `suspend`, the shell's own builtins at
+        // once, even while a program has the keys - the same path to
+        // init, the shell's rights, nothing of the display's (Restart and
+        // Shut down were asked about in the display first).
+        // The kept wallpaper's setting changed: `wallpaper` started, as
+        // at boot, without a line.
+        if let Some(command) = abi::stream::desktop_asked(piece) {
+            println!("[shell] the panel asked for {command}");
+            // Done here, not given back as a line: a line would be
+            // joined to whatever was half typed at the prompt (`ls` and
+            // `reboot` make `lsreboot`), or wait behind a program still
+            // running and switch the machine off minutes after the
+            // question (the review of desktop-basics-1). The builtins
+            // themselves: the same path and rights as typed.
+            match command {
+                "wallpaper" => self.start_wallpaper(false),
+                "suspend" => self.ask_power(abi::power::ASK_SUSPEND),
+                "poweroff" | "reboot" => self.power(command == "poweroff"),
+                _ => {}
+            }
+            return None;
+        }
+        // A menu entry or desktop icon that opens a path (desktop-basics-1,
+        // the samples' folder): opened as a Ctrl+clicked path is - its
+        // program chosen by what it is, the path an argument of its own.
+        if let Some(path) = abi::stream::launched_path(piece) {
+            println!("[shell] the panel asked to open {}", path.escape_debug());
+            self.open_clicked(path);
+            return None;
+        }
         // A console program (ui-polish-1): in a terminal of its own, as
         // `terminal --run NAME` typed.
         if let Some(name) = abi::stream::launched_in_terminal(piece) {
@@ -6613,6 +6667,7 @@ fn main() -> i64 {
     } else {
         println!("[shell] ready - type a command (try help)");
         shell.tell_installed();
+        shell.start_wallpaper(true);
     }
 
     // What the terminal sends at the prompt: keys, one at a time, for
@@ -6874,9 +6929,10 @@ fn run_line(shell: &Shell, language: &mut sh::Shell<Keyboard>, text: &str) {
 }
 
 /// Whether a piece of keys is a terminal's mark, not typing: the panel's
-/// LAUNCH (K119), a path to OPEN (K274), a PANE asked for (K271).
+/// LAUNCH (K119) - a program, the desktop's own word or a path (desktop-basics-1)
+/// - a path to OPEN (K274), a PANE asked for (K271).
 fn is_marked(piece: &[u8]) -> bool {
-    abi::stream::launched(piece).is_some() || abi::stream::launched_in_terminal(piece).is_some() || abi::stream::opened(piece).is_some() || abi::stream::pane_asked(piece).is_some() || piece.starts_with(abi::stream::START_IN)
+    abi::stream::launched(piece).is_some() || abi::stream::launched_in_terminal(piece).is_some() || abi::stream::desktop_asked(piece).is_some() || abi::stream::launched_path(piece).is_some() || abi::stream::opened(piece).is_some() || abi::stream::pane_asked(piece).is_some() || piece.starts_with(abi::stream::START_IN)
 }
 
 /// Where Tab's words come from (K267): this shell's files, commands and

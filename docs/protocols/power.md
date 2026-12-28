@@ -261,3 +261,21 @@ PlatformDevices' answer, one per controller: devices::acpi_pins::Granted's bytes
 
 Handles, in order: device.
 
+## CanSuspend (request 18)
+
+From a program on "power.watch" (desktop-basics-1), passed on by init as Thermal is: can this machine suspend to RAM? For the desktop menu's Sleep, shown only where it can. Answered on `answer` with SuspendAbility, and the channel closed. 18: 17 is platform-dev-1's PlatformDevices.
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | (what it is) | u8 = 18 |
+
+Handles, in order: answer.
+
+## SuspendAbility (a reply)
+
+CanSuspend's answer: 1 if S3 is there (the DSDT's \_S3 and the kernel's FACS), else 0 - 0 too where power has no firmware (no ACPI).
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | can | u8 |
+

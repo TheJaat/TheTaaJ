@@ -1,0 +1,14 @@
+# wallpaper (desktop-basics-1): the desktop's kept picture. It reads the
+# picture's file - only reads it - and decodes it in its own process,
+# then gives the display the pixels on "windows" (what any window may do:
+# no window of its own is opened for it); and it reads and keeps the
+# choice in the machine's settings (desktop.wallpaper, as the Settings
+# window does). The display, which has no files, never reads the picture.
+uses windows
+uses files from files.look
+uses tmp from tmp.look
+uses mnt from mnt.look
+# /system: the signed packages in use, read-only to everyone - a picture
+# a package carries can be the wallpaper too.
+uses packages
+uses settings from settings.change

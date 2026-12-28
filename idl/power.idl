@@ -125,3 +125,11 @@ request PlatformDevices 17
 reply PlatformDevice
     controller: bytes
     handle device
+
+# From a program on "power.watch" (desktop-basics-1), passed on by init as Thermal is: can this machine suspend to RAM? For the desktop menu's Sleep, shown only where it can. Answered on `answer` with SuspendAbility, and the channel closed. 18: 17 is platform-dev-1's PlatformDevices.
+request CanSuspend 18
+    handle answer
+
+# CanSuspend's answer: 1 if S3 is there (the DSDT's \_S3 and the kernel's FACS), else 0 - 0 too where power has no firmware (no ACPI).
+reply SuspendAbility
+    can: u8

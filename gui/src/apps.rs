@@ -19,13 +19,21 @@
 //!                        terminal, files, editor, calculator, settings,
 //!                        browser, document, pictures, spreadsheet,
 //!                        video, music, cube, clock, calendar, counter,
-//!                        notes, paint, search, mail, app); an icon this
+//!                        notes, paint, search, mail, lock, sleep,
+//!                        restart, power, app); an icon this
 //!                        display does not know is the program's own or
 //!                        the plain one - never a refusal
 //!   category office      optional (ui-polish-1): the menu's group -
 //!                        system, accessories, office, graphics, media,
 //!                        internet, games, development; any other word
 //!                        is "other"
+//!   open /Samples        in place of `program` (desktop-basics-1): a
+//!                        folder or file the entry opens, as a path
+//!                        Ctrl+clicked in the terminal is - its program
+//!                        chosen by what it is (a folder in Files). An
+//!                        absolute path of at most OPEN_MAX characters
+//!                        a LAUNCH carries (no blank, no quote, no `.`
+//!                        or `..` part); `name` must then be given
 //!   terminal yes         optional (ui-polish-1): a console program,
 //!                        started in a new terminal of its own - the
 //!                        LAUNCH's name after '+'
@@ -99,6 +107,9 @@ pub const NAME_MAX: usize = PROGRAM_MAX;
 /// The longest program: abi::stream::LAUNCH_NAME_MAX (gui does not
 /// depend on abi; `program_is_what_launch_carries` holds them together).
 pub const PROGRAM_MAX: usize = 32;
+/// The longest path an entry opens: abi::stream::LAUNCH_PATH_MAX (the
+/// display holds them together).
+pub const OPEN_MAX: usize = 56;
 
 /// The system's own entries: each file of `gui/apps/`, its name and its
 /// text, in the menu's order. A test (`the_builtin_list_is_the_directory`)
@@ -129,6 +140,7 @@ pub const OPTIONAL: &[(&str, &str)] = &[
     ("docread.entry", include_str!("../apps/optional/docread.entry")),
     ("sc.entry", include_str!("../apps/optional/sc.entry")),
     ("mail.entry", include_str!("../apps/optional/mail.entry")),
+    ("samples.entry", include_str!("../apps/optional/samples.entry")),
 ];
 
 /// The setting that names the optional programs installed where the
@@ -136,10 +148,11 @@ pub const OPTIONAL: &[(&str, &str)] = &[
 /// with ',' between, written by the first shell as it starts.
 pub const INSTALLED_SETTING: &str = "desktop.installed";
 
-/// The optional entries' programs, in OPTIONAL's order: what the shell
-/// looks for to write INSTALLED_SETTING.
+/// The optional entries' programs - or, for one that opens a path, the
+/// path (desktop-basics-1) - in OPTIONAL's order: what the shell looks
+/// for to write INSTALLED_SETTING.
 pub fn optional_programs() -> Vec<String> {
-    OPTIONAL.iter().filter_map(|(_, text)| parse(text.as_bytes()).ok()).map(|entry| entry.program).collect()
+    OPTIONAL.iter().filter_map(|(_, text)| parse(text.as_bytes()).ok()).map(|entry| String::from(entry.key())).collect()
 }
 
 /// INSTALLED_SETTING's value read: the names of OPTIONAL's programs in
@@ -237,6 +250,10 @@ pub enum Category {
     Development,
     #[default]
     Other,
+    /// The power group (desktop-basics-1): the display's own entries -
+    /// lock, sleep, restart, shut down - never an entry file's (`read`
+    /// gives `Other` for "power").
+    Power,
 }
 
 impl Category {
@@ -267,6 +284,7 @@ impl Category {
             Category::Games => "Games and demos",
             Category::Development => "Development",
             Category::Other => "Other",
+            Category::Power => "Power",
         }
     }
 }
@@ -289,6 +307,12 @@ pub struct Entry {
     pub optional: bool,
     /// A console program, started in a new terminal (`terminal yes`).
     pub terminal: bool,
+    /// One of the power group's (desktop-basics-1): not a program - the
+    /// display does it (`Power`). Never an entry file's.
+    pub power: Option<Power>,
+    /// The path it opens instead of starting a program (`open`,
+    /// desktop-basics-1); `program` is then empty.
+    pub open: Option<String>,
     /// What the menu's search matches: the name, and the program when
     /// the name does not hold it ("Files fileman").
     search: String,
@@ -297,9 +321,15 @@ pub struct Entry {
 impl Entry {
     /// An entry of `name` starting `program`, in no group, no icon given.
     pub fn new(name: &str, program: &str) -> Entry {
-        let mut entry = Entry { name: String::from(name), program: String::from(program), icon: None, category: Category::Other, system: false, optional: false, terminal: false, search: String::new() };
+        let mut entry = Entry { name: String::from(name), program: String::from(program), icon: None, category: Category::Other, system: false, optional: false, terminal: false, power: None, open: None, search: String::new() };
         entry.set_search();
         entry
+    }
+
+    /// What it is known by besides its name: its program, or the path it
+    /// opens - what the optional entries are looked for by.
+    pub fn key(&self) -> &str {
+        self.open.as_deref().unwrap_or(&self.program)
     }
 
     fn set_search(&mut self) {
@@ -309,6 +339,104 @@ impl Entry {
             format!("{} {}", self.name, self.program)
         };
     }
+}
+
+/// The power group's entries (desktop-basics-1), at the foot of the menu:
+/// what the shell's `poweroff`, `reboot` and `suspend` do, and the
+/// display's own lock (Ctrl+Alt+L). The display does each - Lock itself,
+/// the rest by asking its terminal's shell, as the menu's programs are
+/// asked for (abi::stream::LAUNCH_POWER) - so the menu has no right of
+/// its own to switch the machine off. Restart and Shut down ask first
+/// (`confirms`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Power {
+    Lock,
+    Sleep,
+    Restart,
+    ShutDown,
+}
+
+impl Power {
+    /// In the menu's order, top to foot: Shut down last, at the foot.
+    pub const ALL: [Power; 4] = [Power::Lock, Power::Sleep, Power::Restart, Power::ShutDown];
+
+    /// What the menu shows and the screen reader says.
+    pub fn name(self) -> &'static str {
+        match self {
+            Power::Lock => "Lock",
+            Power::Sleep => "Sleep",
+            Power::Restart => "Restart",
+            Power::ShutDown => "Shut down",
+        }
+    }
+
+    /// Its icon's name (`look::Icon::named`).
+    pub fn icon(self) -> &'static str {
+        match self {
+            Power::Lock => "lock",
+            Power::Sleep => "sleep",
+            Power::Restart => "restart",
+            Power::ShutDown => "power",
+        }
+    }
+
+    /// What the menu's search matches besides the name: the other words
+    /// for it ("reboot", "power off", "suspend").
+    fn search(self) -> &'static str {
+        match self {
+            Power::Lock => "Lock screen",
+            Power::Sleep => "Sleep suspend",
+            Power::Restart => "Restart reboot",
+            Power::ShutDown => "Shut down power off",
+        }
+    }
+
+    /// Whether it asks "are you sure?" first: what ends the session.
+    pub fn confirms(self) -> bool {
+        matches!(self, Power::Restart | Power::ShutDown)
+    }
+
+    /// The shell's command that does it - the word after
+    /// abi::stream::LAUNCH_POWER; None for Lock, the display's own.
+    pub fn command(self) -> Option<&'static str> {
+        match self {
+            Power::Lock => None,
+            Power::Sleep => Some("suspend"),
+            Power::Restart => Some("reboot"),
+            Power::ShutDown => Some("poweroff"),
+        }
+    }
+}
+
+/// The power group's entries: all four, or without Sleep where the
+/// machine cannot suspend (`sleep` false).
+pub fn power_entries(sleep: bool) -> Vec<Entry> {
+    Power::ALL
+        .into_iter()
+        .filter(|&power| sleep || power != Power::Sleep)
+        .map(|power| {
+            let mut entry = Entry::new(power.name(), "");
+            entry.icon = Some(String::from(power.icon()));
+            entry.category = Category::Power;
+            entry.power = Some(power);
+            entry.search = String::from(power.search());
+            entry
+        })
+        .collect()
+}
+
+/// `entries` with the power group (`power_entries`) in them, at the foot
+/// of what the menu shows: after the programs if all of them fit in
+/// `rows` (the rows the menu has room for), else in its last rows, the
+/// programs past them reached by the search. Any power entries already
+/// in `entries` are taken out first, so it can be done again as the
+/// room or `sleep` change.
+pub fn with_power(mut entries: Vec<Entry>, rows: usize, sleep: bool) -> Vec<Entry> {
+    entries.retain(|entry| entry.power.is_none());
+    let power = power_entries(sleep);
+    let at = entries.len().min(rows.saturating_sub(power.len()));
+    entries.splice(at..at, power);
+    entries
 }
 
 /// The menu's search matches an entry by its name, or its program.
@@ -329,8 +457,12 @@ pub enum Refused {
     NoValue,
     /// `name`, `program`, `icon` or `category` given twice.
     Twice(&'static str),
-    /// No `program` line.
+    /// No `program` line (nor `open`).
     NoProgram,
+    /// Both `program` and `open`: an entry does one or the other.
+    Both,
+    /// The path to open is not one a LAUNCH carries (`open_is_valid`).
+    BadOpen,
     /// The name is empty, too long, or not printable ASCII.
     BadName,
     /// The program is not what LAUNCH carries.
@@ -345,6 +477,8 @@ impl fmt::Display for Refused {
             Refused::NoValue => write!(f, "a key with no value"),
             Refused::Twice(key) => write!(f, "`{key}` given twice"),
             Refused::NoProgram => write!(f, "no `program` line"),
+            Refused::Both => write!(f, "both `program` and `open`"),
+            Refused::BadOpen => write!(f, "an `open` path not absolute, longer than {OPEN_MAX}, or with a blank, a quote or a `.` or `..` part"),
             Refused::BadName => write!(f, "a name not of 1 to {NAME_MAX} printable characters"),
             Refused::BadProgram => write!(f, "a program not of 1 to {PROGRAM_MAX} letters, digits or '-'"),
         }
@@ -356,6 +490,17 @@ impl fmt::Display for Refused {
 /// rule, so the shell never refuses what the menu shows.
 pub fn program_is_valid(program: &str) -> bool {
     !program.is_empty() && program.len() <= PROGRAM_MAX && program.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+}
+
+/// Whether `path` is one an entry may open: absolute, at most OPEN_MAX
+/// bytes, printable ASCII with no blank, quote or backslash (what
+/// abi::stream::launched_path takes), and no empty, `.` or `..` part.
+pub fn open_is_valid(path: &str) -> bool {
+    path.len() > 1
+        && path.len() <= OPEN_MAX
+        && path.starts_with('/')
+        && path.bytes().all(|b| b.is_ascii_graphic() && b != b'\'' && b != b'"' && b != b'\\')
+        && path.split('/').skip(1).all(|part| !part.is_empty() && part != "." && part != "..")
 }
 
 /// Whether `name` can be shown: 1 to NAME_MAX printable ASCII
@@ -382,6 +527,7 @@ pub fn parse(text: &[u8]) -> Result<Entry, Refused> {
     let mut icon = None;
     let mut category = None;
     let mut terminal = None;
+    let mut open = None;
     for line in text.lines() {
         // A control character - an escape, say - is never shown, and
         // never let into the log through a value.
@@ -402,6 +548,7 @@ pub fn parse(text: &[u8]) -> Result<Entry, Refused> {
             "icon" => (&mut icon, "icon"),
             "category" => (&mut category, "category"),
             "terminal" => (&mut terminal, "terminal"),
+            "open" => (&mut open, "open"),
             // A key for a later display: passed over (see the top).
             _ => continue,
         };
@@ -416,6 +563,24 @@ pub fn parse(text: &[u8]) -> Result<Entry, Refused> {
     // An icon that is not a name (a path, a picture written for a later
     // display): passed over, as an unknown key is - the entry stays.
     let icon = icon.filter(|icon| !icon.is_empty() && icon.len() <= ICON_NAME_MAX && icon.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-'));
+    // A path to open, in place of a program (desktop-basics-1): named.
+    if let Some(path) = open {
+        if program.is_some() {
+            return Err(Refused::Both);
+        }
+        if !open_is_valid(path) {
+            return Err(Refused::BadOpen);
+        }
+        let name = name.ok_or(Refused::BadName)?;
+        if !name_is_valid(name) {
+            return Err(Refused::BadName);
+        }
+        let mut entry = Entry::new(name, "");
+        entry.open = Some(String::from(path));
+        entry.icon = icon.map(String::from);
+        entry.category = category.map_or(Category::Other, Category::read);
+        return Ok(entry);
+    }
     let program = program.ok_or(Refused::NoProgram)?;
     if !program_is_valid(program) {
         return Err(Refused::BadProgram);
@@ -460,7 +625,7 @@ impl Menu {
 /// Whether `entries[n]` begins a group (`Menu::starts_group`).
 pub fn starts_group(entries: &[Entry], n: usize) -> bool {
     let (Some(before), Some(entry)) = (n.checked_sub(1).and_then(|b| entries.get(b)), entries.get(n)) else { return false };
-    before.system != entry.system || (!entry.system && before.category != entry.category)
+    before.system != entry.system || (!entry.system && before.category != entry.category) || before.power.is_some() != entry.power.is_some()
 }
 
 /// The menu: `builtin`'s entries (each `(file, text)`), in their order,
@@ -482,7 +647,7 @@ pub fn menu(builtin: &[(&str, &str)], packaged: &[(&str, &[u8])]) -> Menu {
 pub fn menu_with(builtin: &[(&str, &str)], packaged: &[(&str, &[u8])], optional: &[(&str, &str)], present: impl Fn(&str) -> bool) -> Menu {
     let mut built = Menu::default();
     let add = |built: &mut Menu, place: String, entry: Entry| {
-        let clash = built.entries.iter().find(|e| e.program == entry.program || e.name.eq_ignore_ascii_case(&entry.name));
+        let clash = built.entries.iter().find(|e| e.key() == entry.key() || e.name.eq_ignore_ascii_case(&entry.name));
         if let Some(earlier) = clash {
             built.skipped.push(format!("{place}: \"{}\" ({}) is listed already, as \"{}\" ({})", entry.name, entry.program, earlier.name, earlier.program));
         } else if built.entries.len() == ENTRIES_MAX {
@@ -511,8 +676,8 @@ pub fn menu_with(builtin: &[(&str, &str)], packaged: &[(&str, &[u8])], optional:
         match parse(text.as_bytes()) {
             Ok(mut entry) => {
                 entry.optional = true;
-                let started = built.entries.iter().chain(read.iter().map(|(_, e)| e)).any(|e| e.program == entry.program);
-                if present(&entry.program) && !started {
+                let started = built.entries.iter().chain(read.iter().map(|(_, e)| e)).any(|e| e.key() == entry.key());
+                if present(entry.key()) && !started {
                     read.push((format!("the system's optional {file}"), entry));
                 }
             }
@@ -708,7 +873,11 @@ mod tests {
         assert_eq!(on_disk, listed, "gui/apps/optional/ and OPTIONAL differ");
         for (file, text) in OPTIONAL {
             assert_eq!(std::fs::read_to_string(format!("{dir}/{file}")).unwrap(), *text);
-            assert_eq!(parse(text.as_bytes()).map(|e| format!("{}.entry", e.program)).as_deref(), Ok(*file));
+            // Named for its program - or, for one that opens a path, for
+            // its name (samples.entry, desktop-basics-1).
+            let entry = parse(text.as_bytes()).unwrap();
+            let stem = if entry.open.is_some() { entry.name.to_ascii_lowercase() } else { entry.program };
+            assert_eq!(format!("{stem}.entry"), *file);
         }
     }
 
@@ -847,5 +1016,92 @@ mod tests {
         let terminal: Vec<&str> = all.entries.iter().filter(|e| e.terminal).map(|e| e.program.as_str()).collect();
         assert!(["wordgrinder", "docread", "sc", "mail"].iter().all(|p| terminal.contains(p)), "{terminal:?}");
         assert!(!terminal.contains(&"netsurf") && !terminal.contains(&"edit"));
+    }
+    #[test]
+    fn the_power_group_is_at_the_foot_of_what_the_menu_shows() {
+        let apps = menu_with(BUILTIN, &[], OPTIONAL, |_| true).entries;
+        let n = apps.len();
+        // Room for all: after the programs, in the menu's order, Shut
+        // down last.
+        let menu = with_power(apps.clone(), 40, true);
+        assert_eq!(menu.len(), n + 4);
+        let names: Vec<&str> = menu[n..].iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(names, ["Lock", "Sleep", "Restart", "Shut down"]);
+        assert!(menu[..n] == apps[..], "the programs as they were");
+        assert!(starts_group(&menu, n), "a line above the group");
+        assert!(!starts_group(&menu, n + 1));
+        assert_eq!(menu[n].category.label(), "Power");
+        // No suspend on this machine: no Sleep.
+        let menu = with_power(apps.clone(), 40, false);
+        assert_eq!(menu[n..].iter().map(|e| e.power.unwrap()).collect::<Vec<_>>(), [Power::Lock, Power::Restart, Power::ShutDown]);
+        // Not room for all: the group in the last rows shown, the
+        // programs past it after it (the search reaches them).
+        let menu = with_power(apps.clone(), 10, true);
+        assert_eq!(menu.len(), n + 4);
+        assert!(menu[6..10].iter().all(|e| e.power.is_some()), "rows 7-10");
+        assert!(menu[..6] == apps[..6] && menu[10..] == apps[6..]);
+        assert!(starts_group(&menu, 10), "a line after the group too");
+        // Fewer rows than the group: the group first.
+        let menu = with_power(apps.clone(), 2, true);
+        assert!(menu[..4].iter().all(|e| e.power.is_some()));
+        // Done again (the room or Sleep changed): one group, not two.
+        let again = with_power(with_power(apps.clone(), 10, true), 40, false);
+        assert_eq!(again.iter().filter(|e| e.power.is_some()).count(), 3);
+        assert_eq!(again.len(), n + 3);
+        assert!(again[..n] == apps[..]);
+        // An empty menu: the group alone.
+        assert_eq!(with_power(Vec::new(), 24, true).len(), 4);
+    }
+
+    #[test]
+    fn the_power_entries_are_the_displays_not_a_files() {
+        for entry in power_entries(true) {
+            let power = entry.power.unwrap();
+            assert_eq!(entry.name, power.name());
+            assert_eq!(entry.program, "", "nothing a LAUNCH carries");
+            assert_eq!(entry.icon.as_deref(), Some(power.icon()));
+            assert!(!entry.system && !entry.optional && !entry.terminal);
+            // The search finds them by their other words too.
+            assert!(entry.as_ref().starts_with(power.name()));
+        }
+        assert!(power_entries(true)[3].as_ref().contains("power off"));
+        assert!(power_entries(true)[2].as_ref().contains("reboot"));
+        assert!(power_entries(true)[1].as_ref().contains("suspend"));
+        // Only what ends the session asks first; Lock is the display's.
+        assert_eq!(Power::ALL.map(Power::confirms), [false, false, true, true]);
+        assert_eq!(Power::ALL.map(Power::command), [None, Some("suspend"), Some("reboot"), Some("poweroff")]);
+        // An entry file cannot make one: no key for it, and "power" is
+        // no category of a file's.
+        assert_eq!(Category::read("power"), Category::Other);
+        let entry = parse(b"name Shut down\nprogram poweroff\ncategory power\npower yes\n").unwrap();
+        assert_eq!((entry.power, entry.category), (None, Category::Other));
+    }
+    #[test]
+    fn an_entry_may_open_a_path_in_place_of_a_program() {
+        let entry = parse(b"name Samples\nopen /Samples\nicon files\ncategory accessories\n").unwrap();
+        assert_eq!((entry.name.as_str(), entry.program.as_str(), entry.open.as_deref()), ("Samples", "", Some("/Samples")));
+        assert_eq!(entry.key(), "/Samples");
+        assert_eq!(entry.category, Category::Accessories);
+        assert!(!entry.terminal);
+        // One or the other; named; a path a LAUNCH carries.
+        assert_eq!(parse(b"name S\nopen /Samples\nprogram fileman\n"), Err(Refused::Both));
+        assert_eq!(parse(b"open /Samples\n"), Err(Refused::BadName));
+        for bad in ["Samples", "/", "/a b", "/a'b", "/a/../etc", "/a/./b", "/a//b", "/a\\b"] {
+            assert_eq!(parse(alloc::format!("name S\nopen {bad}\n").as_bytes()), Err(Refused::BadOpen), "{bad:?}");
+        }
+        let long = alloc::format!("/{}", "a".repeat(OPEN_MAX));
+        assert!(!open_is_valid(&long) && open_is_valid(&long[..OPEN_MAX]));
+        assert_eq!(parse(b"name S\nopen /a\nopen /b\n"), Err(Refused::Twice("open")));
+        // The optional Samples: listed where the folder is, by its path;
+        // a second entry opening the same path is a duplicate.
+        assert!(optional_programs().iter().any(|key| key == "/Samples"));
+        assert_eq!(read_installed("/Samples,netsurf,/etc"), ["/Samples", "netsurf"]);
+        let with = menu_with(BUILTIN, &[("dup.entry", b"name More samples\nopen /Samples\n")], OPTIONAL, |key| key == "/Samples");
+        assert_eq!(with.entries.iter().filter(|e| e.open.is_some()).count(), 1);
+        assert_eq!(with.entries.iter().find(|e| e.open.is_some()).unwrap().name, "More samples", "the package's is kept");
+        let without = menu_with(BUILTIN, &[], OPTIONAL, |_| false);
+        assert!(without.entries.iter().all(|e| e.open.is_none()), "no folder, no entry");
+        let shown = menu_with(BUILTIN, &[], OPTIONAL, |key| key == "/Samples");
+        assert!(shown.entries.iter().any(|e| e.name == "Samples"));
     }
 }

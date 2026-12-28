@@ -99,7 +99,10 @@ use gui::protocol::{Event, Notice, Open, PopupAsk, Request, SessionAnswer};
 use gui::limits::{Asked, Programs};
 use gui::trusted::{Check, Outcome as Trusted_, Screen as TrustedScreen, Trusted};
 use gui::wm::{Decision, Report as WmReport, Shortcut, MESSAGE_MAX as WM_MESSAGE_MAX};
+use gui::apps::Power as MenuPower;
+use gui::deskmenu::{Answer as MenuAnswer, Confirm, DeskItem, DeskMenu};
 use gui::look;
+use gui::wallpaper::Fit;
 use gui::toolkit::{draw_grip, draw_notice_box, Theme, GLYPH_WIDTH, TEXT_SCALE};
 use alloc::format;
 use alloc::string::String;
@@ -951,6 +954,12 @@ struct Wall {
     pixels: *const u32,
     width: u32,
     height: u32,
+    /// How it is laid on the desk (desktop-basics-1): a window's is
+    /// always filled; `wallpaper`'s as kept.
+    fit: Fit,
+    /// Its pixels are XRGB8888 whatever the screen's format
+    /// (`DeskPicture`'s), not the screen's own (a window's).
+    xrgb: bool,
 }
 
 impl Drop for Wall {
@@ -985,24 +994,40 @@ impl Backdrop {
         // the generated one; the band, and the plain black desk in high
         // contrast, as ever.
         let desk = (self.width, self.height.saturating_sub(self.band_end));
-        let wall = self.wall.as_ref().filter(|_| !self.contrast).and_then(|wall| Some((wall, gui::wallpaper::cover((wall.width, wall.height), desk)?)));
-        // Each column's picture column, worked out once, not each row.
-        let columns: Vec<usize> = match wall {
-            Some((_, (sx, _, sw, _))) if area.y as u32 + area.height > self.band_end => (0..area.width).map(|column| gui::wallpaper::source(area.x as u32 + column, desk.0, (sx, sw)) as usize).collect(),
+        let wall = self.wall.as_ref().filter(|_| !self.contrast).and_then(|wall| Some((wall, gui::wallpaper::place((wall.width, wall.height), desk, wall.fit)?)));
+        // Each column's picture column, worked out once, not each row:
+        // None where the picture is not (fitted or centred, the drawn
+        // wallpaper round it, desktop-basics-1).
+        let columns: Vec<Option<usize>> = match wall {
+            Some((_, placed)) if area.y as u32 + area.height > self.band_end => (0..area.width).map(|column| placed.column(area.x as u32 + column).map(|x| x as usize)).collect(),
             _ => Vec::new(),
         };
+        let gaps = columns.iter().any(Option::is_none);
+        // `wallpaper`'s pixels are XRGB8888: made the screen's own where
+        // that differs.
+        let convert = wall.is_some_and(|(wall, _)| wall.xrgb) && self.format != Format::XRGB8888;
         // A row of the generated wallpaper, made then copied.
         let mut line: Vec<u32> = Vec::new();
         for row in 0..area.height {
             let y = area.y as u32 + row;
             match wall {
-                Some((wall, (_, sy, _, sh))) if y >= self.band_end => {
-                    let from = gui::wallpaper::source(y - self.band_end, desk.1, (sy, sh)) as usize * wall.width as usize;
-                    for (column, &x) in columns.iter().enumerate() {
-                        // SAFETY: `cover` and `source` keep (x, y) inside
-                        // the picture, whose memory was checked to hold
-                        // width x height pixels when it was taken.
+                Some((wall, placed)) if y >= self.band_end => {
+                    let from = placed.row(y - self.band_end);
+                    if from.is_none() || gaps {
+                        line.resize(area.width as usize, 0);
+                        self.wallpaper.row(area.x as u32, y, &mut line, &self.format);
+                        if let Some(image) = Image::new(&line, area.width, 1, area.width as usize) {
+                            region.copy(&image, image.bounds(), 0, row as i32);
+                        }
+                    }
+                    let Some(from) = from.map(|sy| sy as usize * wall.width as usize) else { continue };
+                    for (column, x) in columns.iter().enumerate() {
+                        let Some(x) = *x else { continue };
+                        // SAFETY: `place` keeps (x, y) inside the picture,
+                        // whose memory was checked to hold width x height
+                        // pixels when it was taken.
                         let pixel = unsafe { *wall.pixels.add(from + x) };
+                        let pixel = if convert { self.format.pixel((pixel >> 16) as u8, (pixel >> 8) as u8, pixel as u8) } else { pixel };
                         region.put(column as i32, row as i32, pixel);
                     }
                 }
@@ -1206,7 +1231,9 @@ const _: () = assert!(WM_HELD >= 3 * WINDOWS_MAX + 2 + 8);
 /// (k125-lock-1): 20; the window limit's setting, two more: 22;
 /// subpixel text's (m8-small-1, `desktop.text`), two more: 24. The
 /// system's text's face (ui-polish-1, `desktop.chrome-font`): 26.
-const FIXED: usize = 6 + 2 * 8 + 1 + 1 + 1 + 1;
+/// `desktop.*` (desktop-basics-1: the icons' order, the kept
+/// wallpaper): 28.
+const FIXED: usize = 6 + 2 * 9 + 1 + 1 + 1 + 1;
 /// Each user's session's waits (K279, chooser-session-2): its door, its
 /// hold (closed: the session ended) and its chooser's requests (closed:
 /// its chooser ended, review point 3).
@@ -1754,6 +1781,34 @@ struct Server {
     /// button, the clock), drawn lit; the menu's row under it.
     panel_hover: Option<Rect>,
     menu_hover: Option<usize>,
+    /// Whether the machine can suspend (desktop-basics-1): the menu's
+    /// Sleep is shown only then. power's answer to CAN_SUSPEND, asked as
+    /// the power events are watched, waits in `suspend_answer` until the
+    /// menu is next made.
+    can_sleep: bool,
+    suspend_answer: Option<Handle>,
+    /// Until when power is not asked again (SUSPEND_RETRY), after it
+    /// was not there to answer; how many times it was asked.
+    suspend_rest_until: u64,
+    suspend_asks: u32,
+    /// The desk's own menu, open (desktop-basics-1).
+    desk_menu: Option<DeskMenu>,
+    /// The question before Restart or Shut down, up (desktop-basics-1).
+    confirm: Option<Confirm>,
+    /// The desk's icons by name (`deskmenu::ORDER_SETTING`), not as the
+    /// menu lists them.
+    icons_by_name: bool,
+    /// `desktop.*` in settingsd, watched (desktop-basics-1): the icons'
+    /// order read and followed; and the kept wallpaper's two settings,
+    /// each change of which sets `wallpaper_due` - when the terminal's
+    /// shell is asked to run `wallpaper`, a moment after the last change
+    /// (a picture and its fit set together are one run).
+    desk_setting: Option<taaj::settings::Watched>,
+    wallpaper_due: Option<u64>,
+    /// When `wallpaper` was last asked for: never again within
+    /// WALLPAPER_EVERY, however often the setting changes (each run
+    /// decodes a picture of up to 32 Mpx).
+    wallpaper_asked: Option<u64>,
     /// The date under the clock (ui-polish-1): shown while the pointer
     /// is over the clock, or after a click on it until the next.
     clock_date: bool,
@@ -1924,9 +1979,59 @@ const PROGRAMS_LISTED: usize = 1024;
 const DESK_PROGRAMS: [&str; 8] = ["terminal", "fileman", "edit", "calc", "settings", "netsurf", "wordgrinder", "view"];
 
 /// The menu entries the desktop's icons are: DESK_PROGRAMS that the
-/// menu has, by their place in it.
-fn desk_items(menu: &[gui::apps::Entry]) -> Vec<usize> {
-    DESK_PROGRAMS.iter().filter_map(|program| menu.iter().position(|entry| entry.program == *program)).collect()
+/// menu has, by their place in it, then each entry that opens a path
+/// (the samples' folder, desktop-basics-1) - or all of them by name
+/// (`by_name`, the desk menu's Arrange).
+fn desk_items(menu: &[gui::apps::Entry], by_name: bool) -> Vec<usize> {
+    let mut items: Vec<usize> = DESK_PROGRAMS.iter().filter_map(|program| menu.iter().position(|entry| entry.program == *program)).collect();
+    items.extend(menu.iter().enumerate().filter(|(_, entry)| entry.open.is_some()).map(|(n, _)| n));
+    if by_name {
+        items.sort_by_key(|&n| menu[n].name.to_ascii_lowercase());
+    }
+    items
+}
+
+/// What the display asks of its terminal's shell is at most this long:
+/// the terminal's LAUNCH message is 64 bytes (`term`).
+const _: () = assert!(gui::apps::OPEN_MAX == abi::stream::LAUNCH_PATH_MAX && gui::protocol::LAUNCH_MAX == gui::apps::OPEN_MAX && abi::stream::LAUNCH.len() + gui::protocol::LAUNCH_MAX <= 64);
+
+/// After a change to the kept wallpaper's settings, how long the display
+/// waits for another before asking for `wallpaper` (desktop-basics-1).
+const WALLPAPER_GAP: u64 = abi::TICKS_PER_SECOND / 2;
+/// And at most once this often, however often it changes.
+const WALLPAPER_EVERY: u64 = 3 * abi::TICKS_PER_SECOND;
+
+/// After power was not there to say whether the machine can suspend:
+/// not asked again for this long (desktop-basics-1), and at most
+/// SUSPEND_ASKS times in all - a machine with no power service has no
+/// Sleep.
+const SUSPEND_RETRY: u64 = 30 * abi::TICKS_PER_SECOND;
+const SUSPEND_ASKS: u32 = 10;
+
+/// The Menu key (Linux's KEY_COMPOSE): the desk's own menu, as
+/// Shift+F10 (desktop-basics-1).
+const KEY_MENU: u16 = 127;
+
+/// A key as the desk's menu and the power group's question take it
+/// (desktop-basics-1). Tab moves on - down the menu (`tab_down`), to
+/// the other button in the question; Shift+Tab back.
+fn overlay_key(code: u16, bytes: Option<&[u8]>, shift: bool, tab_down: bool) -> Option<look::Key> {
+    Some(match code {
+        KEY_UP => look::Key::Up,
+        KEY_DOWN => look::Key::Down,
+        KEY_LEFT => look::Key::Left,
+        KEY_RIGHT => look::Key::Right,
+        KEY_TAB if tab_down => if shift { look::Key::Up } else { look::Key::Down },
+        KEY_TAB => if shift { look::Key::Left } else { look::Key::Right },
+        KEY_HOME => look::Key::Home,
+        KEY_END => look::Key::End,
+        KEY_ENTER | KEY_KEYPAD_ENTER | KEY_SPACE => look::Key::Open,
+        KEY_ESCAPE => look::Key::Leave,
+        _ => match bytes {
+            Some(&[byte]) if byte.is_ascii_alphabetic() => look::Key::Letter(byte),
+            _ => return None,
+        },
+    })
 }
 
 /// An entry's icon (ui-polish-1): the one it names if this display has
@@ -2585,6 +2690,39 @@ impl Server {
         // release is the list's too, open or closed since - an Enter let
         // go after a Pick must not reach the window it brought forward,
         // which never saw that Enter pressed.
+        // The power group's question, or the desk's own menu
+        // (desktop-basics-1): every key theirs while up - its release too
+        // (`list_took`), so that the Enter that answered never reaches a
+        // window.
+        if down && (self.confirm.is_some() || self.desk_menu.is_some()) {
+            Self::list_took(&mut self.list_took, code, true);
+            let shift = self.modifiers & gui::protocol::SHIFT != 0;
+            let menu = self.confirm.is_none();
+            let moves = matches!(code, KEY_UP | KEY_DOWN | KEY_LEFT | KEY_RIGHT | KEY_TAB);
+            if let Some(key) = overlay_key(code, bytes, shift, menu).filter(|_| pressed || moves) {
+                if let Some(mut ask) = self.confirm {
+                    let answer = ask.key(key);
+                    self.confirm = Some(ask);
+                    self.confirm_answer(answer);
+                } else if let Some(mut desk_menu) = self.desk_menu {
+                    let answer = desk_menu.key(key, self.icons_by_name);
+                    self.desk_menu = Some(desk_menu);
+                    self.desk_menu_answer(answer);
+                }
+            }
+            return true;
+        }
+        // The Menu key, or Shift+F10, on the desk (desktop-basics-1): the
+        // desk's own menu - at the chosen icon, or the desk's corner.
+        let shift_only = self.modifiers & (CONTROL | ALT | gui::protocol::SUPER | gui::protocol::SHIFT) == gui::protocol::SHIFT;
+        if pressed && (code == KEY_MENU || (code == KEY_F10 && shift_only)) && self.desk_has_keys() {
+            Self::list_took(&mut self.list_took, code, true);
+            let at = self.desk.chosen().and_then(|n| self.desk_cell(n)).map(|cell| (cell.x + cell.width as i32 / 2, cell.y + cell.height as i32 / 2));
+            let desk = self.desktop.desk_area();
+            let (x, y) = at.unwrap_or((desk.x + look::DESK_COLUMN as i32, desk.y + look::DESK_MARGIN as i32));
+            self.open_desk_menu(x, y, true);
+            return true;
+        }
         if !down && Self::list_took(&mut self.list_took, code, false) {
             return true;
         }
@@ -2753,6 +2891,13 @@ impl Server {
 
     /// What a key did to the system's screen: drawn again, and said.
     fn trusted_said(&mut self, outcome: Trusted_) {
+        // The system's screen or the lock up: the desk's menu and the
+        // power group's question closed (desktop-basics-1's review) - a
+        // Shut down still focused after the passphrase would take the
+        // next Enter.
+        if outcome != Trusted_::Nothing && (self.trusted.active() || self.trusted.locked()) {
+            self.drop_overlays("the system's screen");
+        }
         let said = match outcome {
             Trusted_::Nothing => return,
             Trusted_::Changed => match self.trusted.screen() {
@@ -3028,6 +3173,7 @@ impl Server {
         if self.blanker.check(now) {
             self.blank();
         }
+        self.wallpaper_tick(now);
         // The lock (k125-lock-1): an answer given up on; a wait over, its
         // line taken away - and said, so that a test types the next guess
         // when it will be checked, not after a guessed pause (a Shift held
@@ -3639,6 +3785,9 @@ impl Server {
             }
         }
         if let Some(watched) = self.chrome_setting.as_mut() {
+            watched.retry(now);
+        }
+        if let Some(watched) = self.desk_setting.as_mut() {
             watched.retry(now);
         }
         if let Some(watched) = self.installed_setting.as_mut() {
@@ -4504,6 +4653,18 @@ impl Server {
     /// The panel's menu chose entry `entry` (K119): its program, started
     /// by the first terminal's shell.
     fn launch(&mut self, entry: u8) {
+        // The power group (desktop-basics-1): the display's own.
+        if let Some(power) = self.menu.get(usize::from(entry)).and_then(|entry| entry.power) {
+            return self.power_chosen(power);
+        }
+        // A path to open (the samples' folder): asked of the shell, which
+        // opens it as a Ctrl+clicked path.
+        if let Some(path) = self.menu.get(usize::from(entry)).and_then(|entry| entry.open.clone()) {
+            if self.ask_shell(&path) {
+                println!("[display] menu: open {path}, asked of the terminal's shell");
+            }
+            return;
+        }
         let Some((name, in_terminal)) = self.menu.get(usize::from(entry)).map(|entry| (entry.program.clone(), entry.terminal)) else { return };
         // A console program (ui-polish-1): its name after '+', which the
         // shell starts in a new terminal (abi::stream::launched_in_terminal).
@@ -4518,6 +4679,300 @@ impl Server {
                 }
             }
             None => println!("[display] menu: start {name} - but there is no terminal to ask"),
+        }
+    }
+
+    /// Asks the terminal's shell for `asked` as the menu asks for a
+    /// program (`Event::Launch`): a program's name, '!' and the desktop's
+    /// own word, or a path (desktop-basics-1). False, and said, with no
+    /// terminal to ask.
+    fn ask_shell(&self, asked: &str) -> bool {
+        match self.terminal.and_then(|id| self.client(id)) {
+            Some(_) if asked.is_empty() || asked.len() > gui::protocol::LAUNCH_MAX => {
+                println!("[display] {asked} - too long to ask of the terminal's shell");
+                false
+            }
+            Some(terminal) => {
+                terminal.send(Event::Launch(asked.as_bytes()));
+                true
+            }
+            None => {
+                println!("[display] {asked} - but there is no terminal to ask");
+                false
+            }
+        }
+    }
+
+    /// `entries` with the power group at the foot of what the menu shows
+    /// (desktop-basics-1): Sleep if power has said the machine can
+    /// suspend - its answer taken here if it has come.
+    fn with_power(&mut self, entries: Vec<gui::apps::Entry>) -> Vec<gui::apps::Entry> {
+        if let Some(answer) = self.suspend_answer {
+            match taaj::power_can_suspend_answer(answer) {
+                None => {}
+                Some(Some(can)) => {
+                    self.suspend_answer = None;
+                    self.can_sleep = can;
+                    // Answered: never asked again.
+                    self.suspend_asks = SUSPEND_ASKS;
+                    println!("[display] menu: Sleep {}", if can { "shown - this machine can suspend" } else { "left out - this machine cannot suspend" });
+                }
+                // power not running yet: asked again a while later.
+                Some(None) => {
+                    self.suspend_answer = None;
+                    self.suspend_rest_until = taaj::ticks() + SUSPEND_RETRY;
+                }
+            }
+        } else {
+            self.ask_can_suspend();
+        }
+        gui::apps::with_power(entries, self.desktop.menu_room(), self.can_sleep)
+    }
+
+    /// Asks power whether this machine can suspend (desktop-basics-1), for
+    /// the menu's Sleep - on the display's names (startup handle 10, as
+    /// settingsd is looked up), not its services, which init does not
+    /// give a service. Not while an ask is out, once answered, within
+    /// SUSPEND_RETRY of a power that was not there, nor past SUSPEND_ASKS.
+    fn ask_can_suspend(&mut self) {
+        if self.suspend_answer.is_some() || self.can_sleep || self.suspend_asks >= SUSPEND_ASKS || taaj::ticks() < self.suspend_rest_until {
+            return;
+        }
+        let names = taaj::startup_handle(10).filter(|&names| taaj::memory_size(names).is_err()).map(taaj::services::Services::new).or_else(taaj::services);
+        self.suspend_asks += 1;
+        self.suspend_answer = names.as_ref().and_then(taaj::power_can_suspend_ask);
+        if self.suspend_answer.is_none() {
+            self.suspend_rest_until = taaj::ticks() + SUSPEND_RETRY;
+        }
+    }
+
+    /// The power group made again for the menu as it is (Sleep known
+    /// since, or the screen's rows changed).
+    fn refresh_power(&mut self) {
+        let entries = self.with_power(self.menu.clone());
+        if entries != self.menu {
+            self.menu = entries;
+            self.desk_items = desk_items(&self.menu, self.icons_by_name);
+            self.damage.add(self.desktop.menu_area());
+            self.desktop.set_menu_entries(self.menu.len());
+            self.tell_wm(WmReport::MenuEntries { count: self.menu_rows() });
+        }
+    }
+
+    /// A row of the power group chosen (desktop-basics-1): Lock at once,
+    /// as Ctrl+Alt+L; Sleep asked of the shell; Restart and Shut down
+    /// asked about first.
+    fn power_chosen(&mut self, power: MenuPower) {
+        match power {
+            MenuPower::Lock => {
+                println!("[display] menu: Lock");
+                self.leave_fullscreen("the lock");
+                let outcome = self.trusted.lock_now();
+                self.trusted_said(outcome);
+            }
+            power if power.confirms() => self.open_confirm(power),
+            power => self.do_power(power),
+        }
+    }
+
+    /// The shell asked to do `power` (`poweroff`, `reboot`, `suspend`):
+    /// the same path and rights as the command typed.
+    fn do_power(&mut self, power: MenuPower) {
+        let Some(command) = power.command() else { return };
+        if self.ask_shell(&format!("!{command}")) {
+            println!("[display] menu: {} - {command} asked of the terminal's shell", power.name());
+            self.say(power.name());
+        } else {
+            self.say("there is no shell to ask");
+        }
+    }
+
+    /// The question before `power` (desktop-basics-1), over everything:
+    /// how many windows are open, the action's button focused.
+    fn open_confirm(&mut self, power: MenuPower) {
+        self.leave_fullscreen("the power group's question");
+        let ended = self.popups.end_all(gui::popup::PARENT);
+        self.end_popups(ended);
+        self.close_desk_menu();
+        let windows = self.desktop.stack().count();
+        let ask = Confirm::new(power, windows);
+        println!("[display] the question: {} ({windows} window{} open)", ask.title(), if windows == 1 { "" } else { "s" });
+        self.damage.add(ask.layout(self.desktop.screen()).panel);
+        self.say(&ask.spoken());
+        self.confirm = Some(ask);
+    }
+
+    /// What a key or a press did to the question.
+    fn confirm_answer(&mut self, answer: MenuAnswer<MenuPower>) {
+        let Some(ask) = self.confirm else { return };
+        let panel = ask.layout(self.desktop.screen()).panel;
+        match answer {
+            MenuAnswer::Nothing => {}
+            MenuAnswer::Moved => {
+                self.damage.add(panel);
+                self.say(ask.focused_label());
+            }
+            MenuAnswer::Chosen(power) => {
+                self.confirm = None;
+                self.damage.add(panel);
+                println!("[display] the question: {} - yes", ask.title());
+                self.do_power(power);
+            }
+            MenuAnswer::Closed => {
+                self.confirm = None;
+                self.damage.add(panel);
+                println!("[display] the question: {} - cancelled", ask.title());
+                self.say("cancelled");
+            }
+        }
+    }
+
+    /// Whether the desk has the keys (desktop-basics-1): no window has
+    /// the focus, or its icons were given them (Super+D) - and nothing
+    /// else is over it.
+    fn desk_has_keys(&self) -> bool {
+        self.fullscreen.is_none() && !self.desktop.menu_open() && !self.desktop.task_list_open() && (self.desktop.focus().is_none() || self.desk.chosen().is_some())
+    }
+
+    /// Whether (x, y) is the bare desk: under the panel, no window, no
+    /// icon, no menu.
+    fn desk_bare(&self, x: i32, y: i32) -> bool {
+        self.desktop.desk_area().contains(x, y) && self.desktop.at(x, y).is_none() && !self.desktop.menu_open() && self.desk_at(x, y).is_none()
+    }
+
+    /// The desk's own menu opened at (x, y) (desktop-basics-1) - by a
+    /// key (`keys`): its first row chosen.
+    fn open_desk_menu(&mut self, x: i32, y: i32, keys: bool) {
+        let ended = self.popups.end_all(gui::popup::PARENT);
+        self.end_popups(ended);
+        let menu = DeskMenu::open(x, y, self.desktop.desk_area(), keys);
+        self.damage.add(menu.area());
+        println!("[display] desk menu opened at ({}, {}){}", menu.area().x, menu.area().y, if keys { " by a key" } else { "" });
+        let items: Vec<&str> = DeskItem::ALL.iter().map(|item| item.label(self.icons_by_name)).collect();
+        let first = if keys { format!(" {} chosen.", DeskItem::ALL[0].label(self.icons_by_name)) } else { String::new() };
+        self.say(&format!("Desktop menu: {}.{first}", items.join(", ")));
+        self.desk_menu = Some(menu);
+    }
+
+    /// The desk's menu and the power group's question closed, if up, and
+    /// said why.
+    fn drop_overlays(&mut self, why: &str) {
+        if let Some(ask) = self.confirm.take() {
+            self.damage.add(ask.layout(self.desktop.screen()).panel);
+            println!("[display] the question: {} - closed for {why}", ask.title());
+        }
+        if self.desk_menu.is_some() {
+            println!("[display] desk menu closed for {why}");
+            self.close_desk_menu();
+        }
+    }
+
+    fn close_desk_menu(&mut self) {
+        if let Some(menu) = self.desk_menu.take() {
+            self.damage.add(menu.area());
+        }
+    }
+
+    /// What a key or a press did to the desk's menu.
+    fn desk_menu_answer(&mut self, answer: MenuAnswer<DeskItem>) {
+        let Some(menu) = self.desk_menu else { return };
+        match answer {
+            MenuAnswer::Nothing => {}
+            MenuAnswer::Moved => {
+                self.damage.add(menu.area());
+                if let Some(item) = menu.chosen() {
+                    self.say(item.label(self.icons_by_name));
+                }
+            }
+            MenuAnswer::Closed => {
+                println!("[display] desk menu closed");
+                self.close_desk_menu();
+                self.hush();
+            }
+            MenuAnswer::Chosen(item) => {
+                println!("[display] desk menu: {}", item.label(self.icons_by_name));
+                self.close_desk_menu();
+                match item.program() {
+                    Some(program) => {
+                        if self.ask_shell(program) {
+                            self.say(&format!("{}, starting", item.label(self.icons_by_name)));
+                        }
+                    }
+                    None => {
+                        let by_name = !self.icons_by_name;
+                        self.set_icon_order(by_name);
+                        if let Some(watched) = &self.desk_setting {
+                            watched.set(&gui::deskmenu::order_setting(by_name));
+                        }
+                        self.say(if by_name { "icons arranged by name" } else { "icons arranged as installed" });
+                    }
+                }
+            }
+        }
+    }
+
+    /// The desk's icons by name, or as the menu lists them.
+    fn set_icon_order(&mut self, by_name: bool) {
+        if by_name == self.icons_by_name {
+            return;
+        }
+        self.icons_by_name = by_name;
+        println!("[display] desktop icons {}", if by_name { "by name" } else { "as installed" });
+        self.desk_items = desk_items(&self.menu, by_name);
+        self.desk_clear();
+        self.damage.add(self.desktop.desk_area());
+    }
+
+    /// Asks settingsd for `desktop.*` (desktop-basics-1): the icons'
+    /// order read, and the icons' order and the kept wallpaper watched.
+    fn ask_desk_settings(&mut self, names: Option<Handle>) {
+        let settings = names.and_then(|names| taaj::services::Services::new(names).lookup("settings.change").ok());
+        let Some(settings) = settings else { return };
+        self.desk_setting = Some(taaj::settings::Watched::start(settings, "desktop.", gui::deskmenu::ORDER_SETTING));
+    }
+
+    /// Something from settingsd for `desktop.*`: the icons' order kept or
+    /// changed; the kept wallpaper changed - given again in a moment.
+    fn desk_setting_event(&mut self, channel: Handle) {
+        let Some(watched) = self.desk_setting.as_mut() else { return };
+        match watched.event(channel) {
+            taaj::settings::Event::Value(Some(text)) => {
+                if let Some(by_name) = gui::deskmenu::read_order(&text) {
+                    self.set_icon_order(by_name);
+                }
+            }
+            taaj::settings::Event::Changed(text) => {
+                let Some((name, value)) = text.split_once('=') else { return };
+                if name == gui::deskmenu::ORDER_SETTING {
+                    if let Some(by_name) = gui::deskmenu::read_order(value) {
+                        self.set_icon_order(by_name);
+                    }
+                } else if name == gui::wallpaper::SETTING || name == gui::wallpaper::FIT_SETTING {
+                    if self.wallpaper_due.is_none() {
+                        println!("[display] {name} changed: the wallpaper asked for in a moment");
+                    }
+                    self.wallpaper_due = Some(taaj::ticks() + WALLPAPER_GAP);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// The kept wallpaper changed a moment ago: the terminal's shell
+    /// asked to run `wallpaper`, which reads it and gives the picture.
+    fn wallpaper_tick(&mut self, now: u64) {
+        if self.wallpaper_due.is_some_and(|at| now >= at) {
+            // At most one run each WALLPAPER_EVERY: a setting changed
+            // again and again waits for the gap's end.
+            if let Some(next) = self.wallpaper_asked.map(|at| at + WALLPAPER_EVERY).filter(|&next| now < next) {
+                self.wallpaper_due = Some(next);
+                return;
+            }
+            self.wallpaper_due = None;
+            self.wallpaper_asked = Some(now);
+            if self.ask_shell("!wallpaper") {
+                println!("[display] the kept wallpaper: wallpaper asked of the terminal's shell");
+            }
         }
     }
 
@@ -4576,17 +5031,21 @@ impl Server {
             }
             self.menu_skipped = built.skipped;
         }
-        if built.entries == self.menu {
+        // The power group at its foot (desktop-basics-1).
+        let entries = self.with_power(built.entries);
+        if entries == self.menu {
             return;
         }
         let rows = self.menu_rows();
-        self.menu = built.entries;
-        // The system's own come first, all of them (a host test).
+        self.menu = entries;
+        // The system's own come first, all of them (a host test). The
+        // power group is the display's own: not counted.
         let optional = self.menu.iter().filter(|entry| entry.optional).count();
-        let from_system = self.menu.len().saturating_sub(gui::apps::BUILTIN.len() + optional);
-        println!("[display] menu: {} entries, {from_system} from /system/{}, {optional} of the system's optional ones", self.menu.len(), gui::apps::DIRECTORY);
+        let programs = self.menu.iter().filter(|entry| entry.power.is_none()).count();
+        let from_system = programs.saturating_sub(gui::apps::BUILTIN.len() + optional);
+        println!("[display] menu: {programs} entries, {from_system} from /system/{}, {optional} of the system's optional ones", gui::apps::DIRECTORY);
         // The desk's icons follow (ui-polish-1).
-        let items = desk_items(&self.menu);
+        let items = desk_items(&self.menu, self.icons_by_name);
         if items != self.desk_items {
             let names: Vec<&str> = items.iter().map(|&n| self.menu[n].name.as_str()).collect();
             println!("[display] desktop icons: {}", names.join(", "));
@@ -5972,23 +6431,48 @@ impl Server {
                 return;
             }
         };
+        self.take_wall(memory, width, height, Fit::Fill, false, &format!("window {id}"));
+    }
+
+    /// DESK_PICTURE (desktop-basics-1): the desktop's picture without a
+    /// window - `wallpaper`'s, on any door a window may be opened
+    /// through - checked as a window's is.
+    fn desk_picture(&mut self, message: &[u8], handles: &[Handle]) {
+        let (Some(picture), &[memory]) = (gui::protocol::DeskPicture::decode(message), handles) else {
+            for &handle in handles {
+                let _ = taaj::close(handle);
+            }
+            println!("[display] a desktop picture without its pixels, refused");
+            return;
+        };
+        self.take_wall(memory, picture.width, picture.height, picture.fit, true, "wallpaper");
+    }
+
+    /// `memory`, `width` x `height` pixels - or, (0, 0), none: the drawn
+    /// wallpaper - as the desktop's picture, laid as `fit` says; `from`
+    /// for the log. Refused if the memory holds fewer pixels or cannot be
+    /// mapped; kept in the hold across a restart.
+    fn take_wall(&mut self, memory: Handle, width: u32, height: u32, fit: Fit, xrgb: bool, from: &str) {
         if (width, height) == (0, 0) {
             let _ = taaj::close(memory);
             self.backdrop.wall = None;
             if let Some(hold) = &self.hold {
                 hold.forget(WALLPAPER_KEPT);
             }
-            println!("[display] wallpaper: none, from window {id}");
+            println!("[display] wallpaper: none, from {from}");
         } else {
             let big_enough = taaj::memory_size(memory).is_ok_and(|size| size >= u64::from(width) * u64::from(height) * 4);
             let Some(pixels) = big_enough.then(|| taaj::memory_map(memory, false).ok()).flatten() else {
                 let _ = taaj::close(memory);
-                println!("[display] window {id}: its wallpaper's pixels cannot be used");
+                println!("[display] {from}: its wallpaper's pixels cannot be used");
                 return;
             };
             // The old one unmapped and closed (Wall's drop).
-            self.backdrop.wall = Some(Wall { memory, pixels: pixels.cast::<u32>().cast_const(), width, height });
-            println!("[display] wallpaper {width}x{height}, from window {id}");
+            self.backdrop.wall = Some(Wall { memory, pixels: pixels.cast::<u32>().cast_const(), width, height, fit, xrgb });
+            // The fit said for `wallpaper`'s only: a window's is always
+            // filled, and its line is as it was (gui64-test reads it).
+            let fit = if xrgb { format!(" ({})", fit.word()) } else { String::new() };
+            println!("[display] wallpaper {width}x{height}{fit}, from {from}");
         }
         self.keep_wallpaper();
         let screen = self.desktop.screen();
@@ -6061,9 +6545,13 @@ impl Server {
     /// that gave it may have ended long before.
     fn keep_wallpaper(&self) {
         let (Some(hold), Some(wall)) = (&self.hold, &self.backdrop.wall) else { return };
-        let mut data = [0u8; 8];
+        // Its sides, then (desktop-basics-1) its fit and whether it is
+        // XRGB8888: ten bytes - a display before it kept eight.
+        let mut data = [0u8; 10];
         data[..4].copy_from_slice(&wall.width.to_le_bytes());
-        data[4..].copy_from_slice(&wall.height.to_le_bytes());
+        data[4..8].copy_from_slice(&wall.height.to_le_bytes());
+        data[8] = wall.fit.code();
+        data[9] = u8::from(wall.xrgb);
         hold.keep(WALLPAPER_KEPT, &data, &[wall.memory]);
     }
 
@@ -6074,20 +6562,21 @@ impl Server {
         let Some(hold) = &self.hold else { return };
         let Some((data, handles)) = hold.take(WALLPAPER_KEPT) else { return };
         let sides = match data.as_slice() {
-            &[a, b, c, d, e, f, g, h] => Some((u32::from_le_bytes([a, b, c, d]), u32::from_le_bytes([e, f, g, h]))),
+            &[a, b, c, d, e, f, g, h] => Some((u32::from_le_bytes([a, b, c, d]), u32::from_le_bytes([e, f, g, h]), Fit::Fill, false)),
+            &[a, b, c, d, e, f, g, h, fit, xrgb @ (0 | 1)] => Fit::from_code(fit).map(|fit| (u32::from_le_bytes([a, b, c, d]), u32::from_le_bytes([e, f, g, h]), fit, xrgb == 1)),
             _ => None,
         };
         let pixels = match (sides, handles.as_slice()) {
-            (Some((width, height)), &[memory])
+            (Some((width, height, fit, xrgb)), &[memory])
                 if (1..=gui::protocol::SIZE_MAX).contains(&width)
                     && (1..=gui::protocol::SIZE_MAX).contains(&height)
                     && taaj::memory_size(memory).is_ok_and(|size| size >= u64::from(width) * u64::from(height) * 4) =>
             {
-                taaj::memory_map(memory, false).ok().map(|pixels| (width, height, memory, pixels))
+                taaj::memory_map(memory, false).ok().map(|pixels| (width, height, memory, pixels, fit, xrgb))
             }
             _ => None,
         };
-        let Some((width, height, memory, pixels)) = pixels else {
+        let Some((width, height, memory, pixels, fit, xrgb)) = pixels else {
             hold.forget(WALLPAPER_KEPT);
             for handle in handles {
                 let _ = taaj::close(handle);
@@ -6095,8 +6584,8 @@ impl Server {
             println!("[display] the kept wallpaper cannot be used: let go");
             return;
         };
-        self.backdrop.wall = Some(Wall { memory, pixels: pixels.cast::<u32>().cast_const(), width, height });
-        println!("[display] wallpaper {width}x{height} kept across the restart");
+        self.backdrop.wall = Some(Wall { memory, pixels: pixels.cast::<u32>().cast_const(), width, height, fit, xrgb });
+        println!("[display] wallpaper {width}x{height}, {}, kept across the restart", fit.word());
         let screen = self.desktop.screen();
         self.damage.add(screen);
     }
@@ -6890,6 +7379,10 @@ impl Server {
                     // What is installed now (K275): a package put in use
                     // since the last time is in it.
                     self.read_menu();
+                    // And the power group as it is now (desktop-basics-1):
+                    // Sleep once power has said, the rows the screen has.
+                    self.refresh_power();
+                    self.close_desk_menu();
                     // Its entries with the digit that starts each - the
                     // rows shown; the search reaches the rest.
                     let mut said = String::from("Menu.");
@@ -7407,7 +7900,7 @@ impl Server {
         let shown_layout = self.keyboard.shown_layout();
         let date = self.date_rect().map(|rect| (rect, Self::date_text()));
         {
-            let Server { back, backdrop, theme, desktop, clients, notices, glyphs, format, clock_minute, contrast, search, animations, power, menu, subpixel, latches, popups, chrome, icons, desk_items, desk, panel_hover, menu_hover, .. } = self;
+            let Server { back, backdrop, theme, desktop, clients, notices, glyphs, format, clock_minute, contrast, search, animations, power, menu, subpixel, latches, popups, chrome, icons, desk_items, desk, panel_hover, menu_hover, desk_menu, confirm, icons_by_name, .. } = self;
             let mut back = back.surface();
             let (mut region, area) = back.region(area);
             let content_of = |id: Id| content(clients, id);
@@ -7649,6 +8142,17 @@ impl Server {
                                 let icon = icons.get(title_icon(window.title()), look::PANEL_ICON);
                                 look::draw_task(&mut region, format, row, &String::from_utf8_lossy(window.title()), Some(icon), task, theme, chrome, -area.x, -area.y);
                             }
+                        }
+                    }
+                    // The desk's own menu and the power group's question
+                    // (desktop-basics-1), over the windows and the menus.
+                    if let Some(desk_menu) = desk_menu.as_ref().filter(|m| !m.area().clip(&area).is_empty()) {
+                        look::draw_desk_menu(&mut region, format, desk_menu, *icons_by_name, theme, chrome, -area.x, -area.y);
+                    }
+                    if let Some(ask) = confirm.as_ref() {
+                        let layout = ask.layout(desktop.screen());
+                        if !layout.panel.clip(&area).is_empty() {
+                            look::draw_question(&mut region, format, ask, &layout, theme, chrome, -area.x, -area.y);
                         }
                     }
                     // The notifications (K126), over everything, newest
@@ -7970,6 +8474,10 @@ impl Server {
     /// Its program is asked for the screen's size; a notice over it says
     /// whose it is and how to leave.
     fn enter_fullscreen(&mut self, id: Id, asked: Asked) {
+        // The desk's menu and the power group's question go first
+        // (desktop-basics-1's review): never left taking the keys under
+        // a window covering the screen.
+        self.drop_overlays("a window covering the screen");
         let title = self.title(id);
         let title = String::from(core::str::from_utf8(title.as_bytes()).unwrap_or("?"));
         let permitted = self.programs.may_fullscreen(id) && self.desktop.focus() == Some(id);
@@ -8113,7 +8621,11 @@ impl Server {
 
     /// The popups' places with their shadows: what lies over the windows.
     fn popup_rects(&self) -> impl Iterator<Item = Rect> + '_ {
-        self.popups.drawn().map(|popup| gui::desktop::with_shadow(popup.rect))
+        // And the display's own over the windows (desktop-basics-1): the
+        // desk's menu and the power group's question - wherever the
+        // windows' content must not be put over what is drawn.
+        let screen = self.desktop.screen();
+        self.popups.drawn().map(|popup| gui::desktop::with_shadow(popup.rect)).chain(self.desk_menu.map(|menu| menu.area())).chain(self.confirm.map(move |ask| ask.layout(screen).panel))
     }
 
     /// Popups that ended: each told why (POPUP_DONE), then closed - off
@@ -8556,6 +9068,16 @@ fn main() -> i64 {
         desk: look::DeskIcons::new(),
         panel_hover: None,
         menu_hover: None,
+        can_sleep: false,
+        suspend_answer: None,
+        suspend_rest_until: 0,
+        suspend_asks: 0,
+        desk_menu: None,
+        confirm: None,
+        icons_by_name: false,
+        desk_setting: None,
+        wallpaper_due: None,
+        wallpaper_asked: None,
         clock_date: false,
         reader: false,
         acceleration: Acceleration::DEFAULT,
@@ -8574,8 +9096,12 @@ fn main() -> i64 {
         trusted_last: ("", 0),
         hold: taaj::hold::Hold::find(),
     };
+    // The power group at the menu's foot (desktop-basics-1): Sleep only
+    // once power says the machine can suspend.
+    let entries = core::mem::take(&mut server.menu);
+    server.menu = server.with_power(entries);
     server.desktop.set_menu_entries(server.menu.len());
-    server.desk_items = desk_items(&server.menu);
+    server.desk_items = desk_items(&server.menu, server.icons_by_name);
     server.compose(server.desktop.screen());
     println!("[display] the screen goes off after {} minutes without a key or the pointer", gui::idle::DEFAULT_MINUTES);
     // A new screen, with no windows: the manager forgets those it knew.
@@ -8598,6 +9124,8 @@ fn main() -> i64 {
     // what settingsd keeps - the user's last choice, across boots - wins.
     server.ask_theme(taaj::startup_handle(10).filter(|&names| taaj::memory_size(names).is_err()));
     server.ask_chrome(taaj::startup_handle(10).filter(|&names| taaj::memory_size(names).is_err()));
+    server.ask_desk_settings(taaj::startup_handle(10).filter(|&names| taaj::memory_size(names).is_err()));
+    server.ask_can_suspend();
     server.ask_installed(taaj::startup_handle(10).filter(|&names| taaj::memory_size(names).is_err()));
     server.ask_access(taaj::startup_handle(10).filter(|&names| taaj::memory_size(names).is_err()));
     server.ask_subpixel(taaj::startup_handle(10).filter(|&names| taaj::memory_size(names).is_err()));
@@ -8672,6 +9200,7 @@ fn main() -> i64 {
         SubpixelSetting,
         ChromeSetting,
         InstalledSetting,
+        DeskSetting,
         Plane,
         Client(usize),
         Choice(usize),
@@ -8759,6 +9288,11 @@ fn main() -> i64 {
                 wait_on(channel, From::InstalledSetting);
             }
         }
+        if let Some(watched) = &server.desk_setting {
+            for channel in watched.waits() {
+                wait_on(channel, From::DeskSetting);
+            }
+        }
         for (slot, client) in server.clients.iter().enumerate() {
             if let Some(client) = client {
                 wait_on(client.channel, From::Client(slot));
@@ -8822,6 +9356,9 @@ fn main() -> i64 {
         let due = server.subpixel_setting.as_ref().and_then(|watched| watched.retry_at()).map_or(due, |at| due.min(at));
         let due = server.chrome_setting.as_ref().and_then(|watched| watched.retry_at()).map_or(due, |at| due.min(at));
         let due = server.installed_setting.as_ref().and_then(|watched| watched.retry_at()).map_or(due, |at| due.min(at));
+        let due = server.desk_setting.as_ref().and_then(|watched| watched.retry_at()).map_or(due, |at| due.min(at));
+        // And the kept wallpaper asked for, a moment after it changed.
+        let due = server.wallpaper_due.map_or(due, |at| due.min(at));
         let due = server.installed_rebuilds.due().map_or(due, |at| due.min(at));
         // And /system's entries asked for again, until read once.
         let due = if server.menu_read { due } else { due.min(server.menu_rest_until.max(taaj::ticks() + 1)) };
@@ -8891,6 +9428,11 @@ fn main() -> i64 {
                         // session door, which no other program has.
                         Ok((n, given)) if !on_link && gui::protocol::is_session(&message[..n]) => {
                             server.refuse_session(&handles[..given], gui::protocol::SESSION_NOT_REGISTRATION);
+                        }
+                        // The desktop's picture without a window
+                        // (desktop-basics-1): `wallpaper`'s.
+                        Ok((n, given)) if !on_link && gui::protocol::DeskPicture::decode(&message[..n]).is_some() => {
+                            server.desk_picture(&message[..n], &handles[..given]);
                         }
                         Ok((n, given)) => {
                             server.open(&message[..n], &handles[..given], on_link, Door::Machine, None, None);
@@ -8972,6 +9514,7 @@ fn main() -> i64 {
                 // Subpixel text, as kept or as changed (K231, m8-small-1).
                 From::SubpixelSetting => server.subpixel_setting_event(waited[ready]),
                 From::ChromeSetting => server.chrome_setting_event(waited[ready]),
+                From::DeskSetting => server.desk_setting_event(waited[ready]),
                 From::InstalledSetting => server.installed_setting_event(waited[ready]),
                 // The GPU's driver about its cursor plane (k229-1).
                 From::Plane => {
@@ -9007,6 +9550,7 @@ fn main() -> i64 {
                     match taaj::receive(door, &mut message, &mut handles) {
                         Ok((n, 0)) => server.notice(&message[..n]),
                         Ok((n, given)) if gui::protocol::is_session(&message[..n]) => server.register_session(Door::Session(id), &handles[..given]),
+                        Ok((n, given)) if gui::protocol::DeskPicture::decode(&message[..n]).is_some() => server.desk_picture(&message[..n], &handles[..given]),
                         Ok((n, given)) => {
                             server.open(&message[..n], &handles[..given], false, Door::Session(id), None, None);
                             break;
@@ -9041,6 +9585,7 @@ fn main() -> i64 {
                         Ok((n, given)) if gui::protocol::is_session(&message[..n]) => {
                             server.refuse_session(&handles[..given], gui::protocol::SESSION_NOT_REGISTRATION);
                         }
+                        Ok((n, given)) if gui::protocol::DeskPicture::decode(&message[..n]).is_some() => server.desk_picture(&message[..n], &handles[..given]),
                         Ok((n, given)) => {
                             server.open(&message[..n], &handles[..given], false, Door::Machine, Some(id), None);
                             break;
@@ -9386,6 +9931,36 @@ impl Server {
         // brings that window forward by its own copy as ever.
         let pressed = mouse.buttons() & !self.last_buttons;
         self.last_buttons = mouse.buttons();
+        // The power group's question, or the desk's own menu, up
+        // (desktop-basics-1): the pointer theirs - a press on the question
+        // answers it or (outside it) cancels it; on the menu a row is
+        // chosen, a press outside closes it and goes no further.
+        if let Some(ask) = self.confirm {
+            if pressed != 0 {
+                let answer = ask.press(mouse.x, mouse.y, self.desktop.screen());
+                self.confirm_answer(answer);
+            }
+            return;
+        }
+        if let Some(mut desk_menu) = self.desk_menu {
+            let answer = if pressed != 0 {
+                desk_menu.press(mouse.x, mouse.y)
+            } else if mouse.buttons() == 0 {
+                let moved = desk_menu.hover(mouse.x, mouse.y);
+                self.desk_menu = Some(desk_menu);
+                moved
+            } else {
+                MenuAnswer::Nothing
+            };
+            self.desk_menu_answer(answer);
+            return;
+        }
+        // A right press on the bare desk: its own menu, there. The press
+        // goes no further.
+        if pressed & gui::gesture::RIGHT != 0 && pressed & LEFT == 0 && !self.desktop.task_list_open() && self.desk_bare(mouse.x, mouse.y) {
+            self.open_desk_menu(mouse.x, mouse.y, false);
+            return;
+        }
         // The desk's icons, the clock's date (ui-polish-1): a left press -
         // before the list closes, so a press that only closes it does not
         // also choose an icon under it - and, with no button held, what
