@@ -1,6 +1,6 @@
-# reclaim-recency-1: reclaim keeps a page that was used since its clock's hand last came by - one hand round all paged objects, the accessed bits read and cleared in every mapping, one shootdown per process and turn of the hand; NAMES_AT_HEAPS still off
+# reclaim-recency-1: reclaim keeps a page that was used since its clock's hand last came by - one hand round all paged objects, the accessed bits read and cleared in every mapping, one shootdown per process and turn of the hand; a few looks per page wanted; swapd answers page-ins before it writes; NAMES_AT_HEAPS still off
 
-*Journal entry · TheJat-WSL, 2026-12-27. On stack-night-3 (767bf285d; TheKernel 6149e92d). init-watchdog-1's "Not done": reclaim with recency, so that the services' heaps may be swapped again (`taaj::NAMES_AT_HEAPS`). TheKernel: `kernel64/src/memory/clock.rs` (new), `kernel64/src/memory/mod.rs`, `kernel64/src/reclaim.rs`, `kernel64/src/process.rs` (`Young`, `accessed_in`, `maps_paged_at`), `kernel64/src/paging.rs` (`Format::accessed_bit`, `take_accessed`, `mark_accessed`), `kernel64/src/arch/aarch64/vectors.rs`, `kernel64/src/arch/riscv64/traps.rs`. TheTaaJ: `user/src/lib.rs` (`NAMES_AT_HEAPS`'s comment only).*
+*Journal entry · TheJat-WSL, 2026-12-27. On stack-night-3 (767bf285d; TheKernel 6149e92d). init-watchdog-1's "Not done": reclaim with recency, so that the services' heaps may be swapped again (`taaj::NAMES_AT_HEAPS`). TheKernel: `kernel64/src/memory/clock.rs` (new), `kernel64/src/memory/mod.rs`, `kernel64/src/reclaim.rs`, `kernel64/src/process.rs` (`Young`, `accessed_in`, `maps_paged_at`), `kernel64/src/paging.rs` (`Format::accessed_bit`, `take_accessed`, `mark_accessed`), `kernel64/src/arch/aarch64/vectors.rs`, `kernel64/src/arch/riscv64/traps.rs`. TheTaaJ: `user/src/lib.rs` (`NAMES_AT_HEAPS`'s comment only). Second round (Round 2 below): TheKernel `memory/clock.rs`, `reclaim.rs`, `memory_object.rs` (`Paged::present`, `FILL_ROOM`), `channel.rs` (`Channel::room`), `ipc.rs` (`kernel_room`), `process.rs`, `arch/riscv64/traps.rs`; TheTaaJ `swapkeep/src/order.rs` (new), `swapkeep/src/lib.rs`, `user/src/bin/swapd.rs`, `user/src/lib.rs`.*
 
 ## Before starting
 
@@ -48,6 +48,7 @@ Reclaim took each paged object's pages from its own hand, beginning every reclai
 - TheKernel `kernel64/src/paging.rs`: `Format::accessed_bit`, `Format::is_user_leaf`, `Table::update_bits`, `PageTables::last_level`, `take_accessed`, `mark_accessed`, and two tests over eight formats.
 - TheKernel `kernel64/src/arch/aarch64/vectors.rs`, `kernel64/src/arch/riscv64/traps.rs`: the access fault set right.
 - TheTaaJ `user/src/lib.rs`: why NAMES_AT_HEAPS is still off.
+- Round 2: TheKernel `memory/clock.rs` (the look budget, `Ring::next`, `held_up`; 18 tests), `reclaim.rs` (`Hand` without vectors, `OBJECTS`, plain locks for what only the running reclaim takes), `memory_object.rs` (`Paged::present`, `FILL_ROOM`), `channel.rs` (`Channel::room`), `ipc.rs` (`kernel_room` for `kernel_can_send`), `process.rs` (`Young::used` returns at once without a bit), `arch/riscv64/traps.rs` (the judge's record reset). TheTaaJ `swapkeep/src/order.rs` (new, 4 tests), `user/src/bin/swapd.rs` (`Keeper::round_done`, `order`), `user/src/lib.rs` (the comment).
 
 ## Bugs
 
@@ -56,6 +57,9 @@ Reclaim took each paged object's pages from its own hand, beginning every reclai
 3. **A test of the sequential reader was wrong:** it expected pages in turn to serve a program reading more than memory in order. In the simulation, as in LRU, they do not (a cyclic scan longer than memory misses every time). Taken out; the in-turn rule is kept for its cost, which the boots measured, not for a hit rate.
 4. **A hand mutant that counted a used page as taken survived**, because the match's first arm caught `Used` already (an equivalent mutant). Rewritten, it is killed. **One that started past the ring's end at its last object survived**: a test of a start that wraps round was added.
 5. **Going on past a full channel, the sweep went round the small objects again and again** (found by the next swap64 boot: swapcheck 160 in 16124 ticks, and the second not read back). An object left for the sweep took its pages out of the count, while the budget still counted them: the hand went round the shell's heap until the big object's pages were made up, taking every page of it - and with no other object, it would have gone round for ever, RUNNING held. Fixed: each object comes once in a sweep (and the first again, up to its hand), whatever the budget; two tests, one killed by taking that out.
+6. **The look budget made a reclaim give nothing while pages were there** (the second round's review). A sweep stopping after its budget with none taken could give nothing for many reclaims running, while the bits of a large ring were cleared 512 at a time. Ten reclaims with nothing given, and a first touch calls reclaim stalled and takes the last frames. Fixed: the budget counts only once a page was taken. A test checks it, and a mutant counting it always is killed.
+7. **Held up flickered** (the same review). Set from one reclaim's result alone, it went false in every sweep that stopped before the object whose channel was full. A first touch waiting with its 60 s patience fell back to 10 ticks and called reclaim stalled; memd then ended swapcheck "for fs waiting" (seen once with heaps on, on2 in Measured). Fixed: `clock::held_up`, with a test; three mutants killed.
+8. **A hand past its object's end was used for the revisit** (a surviving mutant). The first object would then have been swept twice in one sweep, had it been made shorter. A test was added, and the mutant is killed.
 
 ## Tests
 
@@ -103,15 +107,76 @@ aarch64-swaplimit-test: passed on this branch (the version flushed after each sw
 
 An earlier series ran by mistake under TCG on x86; there the base with the heaps in swap never finished its swapcheck, and the base's reclaim was CPU-bound: 2.42 billion pages looked at in 430000 reclaims by 12356 STOREs (counters in a throwaway build).
 
+**Round 2** (Round 2 above). The same tests, `MEMORY=192M`, under the measurement lock, base and branch in turn. Throwaway builds with two counters each (reclaims, looks), on the base as well. p1 is the look budget alone; p2 adds swapd's order, with four batches kept; p3 has one batch; p4 is the final code. The base is stack-night-3's kernel, with this tree's user programs at the time.
+
+AArch64 under TCG, heaps not in swap. First swapcheck in ticks; looks a reclaim from the counters:
+
+| Kernel | First swapcheck | Looks a reclaim | Result |
+|---|---|---|---|
+| stack-night-3 | 26403, 23055, 21568, 23321, 19809 (mean 22831) | 258, 258, 258, 258, 263 | passed twice, failed three times (the second swapcheck not done in time once, ended by memd "for fs waiting" twice) |
+| p1 | 27901 | 1.05 | passed |
+| p2 | 27598 | 1.08 | failed (memd, as the base) |
+| p3 | 31600 | 1.06 | passed |
+| p4 (final) | 22229, 29161, 26254 (mean 25881) | 1.08, 1.10, 1.09 | failed three times (memd, as the base) |
+
+A reclaim now looks at about one page, not 250. Even so, on AArch64 swapcheck's first pass is still about 13% slower than the base on average, though the runs overlap (19809-26403 against 22229-29161). The cause is not found: a reclaim's own frame was 0.4% of the guest's samples in the first round's profile, and the access flag faults were 11743 in a run. The test fails on the base as on the branch, mostly in its last step (the file service restarted while swapcheck runs).
+
+x86-64 under KVM, heaps not in swap. swapcheck 160, first and second pass, in ticks:
+
+| Kernel | Runs |
+|---|---|
+| stack-night-3 | 4221/5620, 3720/3678, 3186/3150 |
+| p2 | 7909/5982 |
+| p3 | 4318/3887 |
+| p4 (final) | 3720/3083, 4365/3645 |
+
+All passed; the final code is within the base's spread (round 1: 3262-6732).
+
+x86-64 under KVM, **the services' heaps in swap** (NAMES_AT_HEAPS on):
+
+| Kernel | First swapcheck | Slow to answer | Result |
+|---|---|---|---|
+| p2 without the held-up fix (on2) | 25162 | 77 | failed: memd ended the second swapcheck "for fs waiting" (Bugs 7) |
+| p2 (on3) | 22946 | 347 | failed: the second swapcheck not done in the script's time |
+| p2 with page-in counters (on4) | 22454 | 367, one service stopped | failed; 49291 page-ins supplied, none short of a frame, 561 asked again |
+| p3, one batch kept (on5) | 15369 | 348 | failed, as on3 |
+
+So with the heaps in swap, swapcheck takes 4-6 times as long as with them off, and the services answer init's pings late hundreds of times. NAMES_AT_HEAPS stays off (Round 2, point 3).
+
 ## Not done
 
-- **AArch64 under TCG is slower with this branch** (Measured): 15-45% on swapcheck's first pass, though the access flag faults and shootdowns are few. Next to look at: the per-reclaim cost (`Hand::new` builds two vectors over every paged object, twice a reclaim, and each look takes the object's pages lock), and a profile of a run (K168's `profile` on AArch64).
-- **NAMES_AT_HEAPS on.** Needs the services' idle heaps not to wait behind a swapping program's STOREs: swapd serving page-ins before STOREs, or `swap no` for the interactive chain (term, kbd, the drivers), or a limit on one program's STOREs in flight. For the owner's decision.
+- **AArch64 under TCG** (first round: 15-45% slower): the second round's cuts (Round 2) bring a reclaim's looks from hundreds to about one; see Measured for where swapcheck's time stands.
+- **NAMES_AT_HEAPS on.** swapd now serves page-ins first and the kernel keeps room for them (Round 2), and it still fails: each page-in of a swapped heap is one read through the file service. Reading a heap ahead, swapd reading while it writes, or `swap no` for the services init pings - for the owner's decision.
 - **x86 maps a page just filled with A clear** (the review): until its toucher runs again it looks unused. AArch64 and RISC-V map with AF and A set. Setting A in x86's fill would make them alike; it is the fill path, another lane's.
 - **AArch64: no `dsb ishst` between clearing AF and the broadcast TLBI** (the review). A walk racing the TLBI could keep AF set in the TLB; the page then looks unused once and is taken early, and refaults. Safe; a barrier at the start of `Young::forget` on AArch64 would close it.
-- **A look takes each mapping's locks even where the tables keep no bit** (ARMv7, the TLB-filled ports), only to answer "not used" (the review). A check of the format once per sweep would skip it.
 - **The kernel's own uses of a page** (through the direct map: system call buffers, futex words) set no bit, so such a page counts as unused.
-- **RISC-V:** an A-bit fault set right leaves the spurious-fault judge's last fault in place; a later fault at the same pc and page may be logged as recurring. The fault itself is still served.
+
+## Round 2
+
+Asked after the first round: cut what a reclaim costs (AArch64 was slower), have page-ins not wait behind STOREs, measure NAMES_AT_HEAPS on again, and reset RISC-V's spurious-fault record.
+
+**1. A reclaim's cost** (`clock::sweep`, `reclaim::Hand`):
+- **Looks bounded by the pages wanted:** a sweep looks at `LOOKS_PER_PAGE` (8) pages for each page wanted, `LOOKS_MIN` (64) at least, and the next reclaim goes on from where it stopped. The first round's sweep went once round the whole ring: 386 looks a reclaim on AArch64. The budget counts only once a page was taken: a sweep that has taken nothing goes on, round at most, as before (Bugs 6).
+- **Pages not in memory cost no look** (`Ring::next`): the hand passes over them.
+- **No vectors built per reclaim:** `Hand::new` built two over every paged object, twice a reclaim. Now what the clock asks of an object is worked out when the hand comes to it. A small list keeps the objects whose channel refused a page in this pass. The objects' vector is kept between reclaims (`OBJECTS`), and the machine's frame count is read once.
+- **The pages lock once per batch, not per look:** `Paged::present` finds up to 32 pages there (of 512 scanned) under one hold. `look` uses the frame found; after `begin_eviction`, a page whose frame changed meanwhile is put back and left.
+- **No IrqLock for what only the running reclaim takes:** `At::young` and `OBJECTS` are plain locks, never waited for (`RUNNING`). Unmasking interrupts is not cheap on AArch64 under TCG: the first round's profile had `restore_interrupts` and `gic::enable` at 19% and 17% of the guest (16% and 15% on the base).
+- **`Young::used` returns at once where the tables keep no bit** (ARMv7, the TLB-filled ports): it no longer takes each mapping's locks only to answer "not used".
+- **Held up stays held up** (`clock::held_up`, Bugs 7): set by a full channel, it lasts until a reclaim gives all it wanted, or the swap hand has passed the list's end twice with no channel full.
+
+**2. Page-ins before STOREs:**
+- **swapd** (`swapkeep::order`, host-tested): a FILL is answered when it is read. The STOREs read are kept and written once every ready channel has been read, not at the end of each channel's turn. So a page-in read after a writer's channel waits for no write of that writer's pages. STOREs still go on:
+  - they are written at once when one batch (64 pages) waits;
+  - and after 16 FILLs answered while any waits.
+  With four batches kept (the first version), heaps-on swapcheck took 22454-22946 ticks; with one, 15369 (Measured).
+- **One program's STOREs are bounded** by its pager channel, as before (32 messages a channel). The kernel now leaves `FILL_ROOM` (4) places in it to FILLs: `can_store` asks for more than that free (`Channel::room`, `ipc::kernel_room`). A toucher's page-in no longer finds its program's channel full of STOREs and sleeps a tick at a time.
+- **The kernel's queue:** each program's FILLs and STOREs share one channel, read in order. With the reserve, a FILL always finds room; it is not moved ahead of STOREs already queued (at most 28).
+
+**3. NAMES_AT_HEAPS stays off** (Measured): swap64-test still fails with it on. The counters of one run: of 49291 page-ins, none waited for a frame (`supply` found one every time), and 561 asked again after a refusal. The page-ins wait in swapd and the file service: each is one read through the file service, made while swapd writes, and a service touching its swapped heap waits that once for each page. What is left: reading a swapped heap ahead (more pages per FILL), swapd reading while it writes, or `swap no` for the services init pings. For the owner.
+
+**4. RISC-V:** an A-bit fault set right (`accessed_in`) now clears the spurious-fault judge's last fault. A later fault at the same pc and page is no longer taken for a recurrence.
+
+**5. Noted, not changed:** x86 maps a page just filled with A clear (Not done); the fill path is another lane's.
 
 ## The goals
 
@@ -126,19 +191,26 @@ Start: `make run64` with `MEMORY=192M` and a test disk (`make swap64-test` makes
 | `swapcheck 160` | `swapcheck: 160 MiB of swap memory: 40960 pages written and read back in N ticks; every page as written`, N about 4000-6000 under KVM; no `[init] ... has not answered` while it runs |
 | `swapcheck 160` again | the same, every page as written |
 
-Boots of this branch (KVM, under the shared boot slots):
+Boots of this branch (KVM, under the shared boot slots). The second round's final code:
 
 | Boot | Result |
 |---|---|
-| swap64-test | Passed, twice with the final version and four times with earlier ones (see Measured). |
-| memmanager64-test | Passed (76 s). |
-| screenoff64-test | Passed (52 s). |
-| boot64-test | Passed (600 s). |
-| riscv64-test | Passed, the fault boots too. |
-| aarch64-swap-test | Failed three times, as the base did twice of three; slower than the base (see Measured). |
-| aarch64-swaplimit-test | Passed, with the version flushed after each sweep (the base passed too). |
-| quickboot64-test | Passed. |
+| swap64-test | Passed: p4 twice and p3 once (Measured, builds with counters). |
+| swaplimit64-test | Passed (161 s). |
+| heapswap64-test | Passed (110 s). |
+| memmanager64-test | Passed (62 s). |
+| screenoff64-test | Passed (51 s). |
+| boot64-test | Passed (594 s). |
+| quickboot64-test | Passed: the shell in 1.7 s. |
+| riscv64-test | Passed (268 s), the fault boots too. |
+| aarch64-swap-test | Failed three times in its last step (memd ended the second swapcheck "for fs waiting" across the file service's restart), as the base did in three of five runs (Measured). The p1 and p3 builds passed once each. |
+| aarch64-swaplimit-test | Passed (378 s). |
+| aarch64-heapswap-test | Passed (367 s): `pressure 160` in 16521 ticks, which on MaK's round-3 base had not finished in 300 s. |
 | ARMv7 | Not built or booted: its tables keep no bit read here (`accessed_bit` is None for LPAE), so it takes pages in turn, round the one hand. |
+
+The first round's boots: swap64-test passed six times; memmanager64, screenoff64, boot64, riscv64 and quickboot64 passed; aarch64-swap-test failed three times (the base two of three); aarch64-swaplimit-test passed.
+
+Host tests of the second round: kernel64 `cargo test --release --lib` 1378 passed (memory::clock 18); swapkeep 17 passed (order 4). Mutants of the second round's logic: 14 by hand, all killed. Nine are in clock.rs: the budget always, or never; pages not in memory looked at; the first object revisited in whole, or not rested at; a hand past the end used; held up not kept, kept one round only, or set when the want was met. Five are in order.rs: never written at once; FILLs never making a write; FILLs counted with nothing waiting; nothing written at a round's end; the count not reset at a write. `Hand::next`, `Paged::present` and swapd's loop are kernel- or target-only code: the boots tested them.
 
 Reviewed: the whole diff, by a second reader as well.
 - One real bug found: the sweep stopping at a full channel (Bugs 2); fixed and tested. Its fix had a bug of its own (Bugs 5), found by a boot and fixed.
@@ -146,3 +218,4 @@ Reviewed: the whole diff, by a second reader as well.
 - No frame is freed while mapped: a page whose bit was cleared is kept in that sweep, and an evicted one goes through `unmap_paged`'s own shootdown.
 - The access fault paths cannot loop: the bit is set, or the fault goes on as before.
 - The other points are in Not done.
+- Round 2, reviewed by a second reader: one serious finding, held up flickering with the look budget (Bugs 6 and 7), fixed and tested. Found correct: the cached frame in `look` (a stale frame is caught by `begin_eviction`'s frame), `next`'s loop and cache, the revisit, `OBJECTS` (cleared outside its lock), `can_store`'s reserve, the cfg list of `Young::used`, the RISC-V reset, and swapd: every round of the main loop ends in `round_done`, and the failing, refusing, parked and ended-session paths still write, give back or drop what is kept.
