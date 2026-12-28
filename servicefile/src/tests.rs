@@ -1022,3 +1022,39 @@ fn a_places_fact_is_its_kind_and_number() {
     assert_eq!(service("x", "when usb3\ngrant a none if card2\n").unwrap().when, [Condition { fact: "usb3", holds: true }]);
     assert_eq!(fails("when usb1\n").what, "no such fact");
 }
+
+/// fs-pages-1: a long request is hashed a word at a time past its first
+/// bytes; the hash still tells requests apart by every byte and by their
+/// length, and short ones are hashed as before.
+#[test]
+fn a_long_request_hashes_by_every_byte_and_its_length() {
+    use crate::crashes::{hash, BYTEWISE};
+    // Short: FNV-1a as before (the watchdog's ping's pinned value is
+    // checked above).
+    let fnv = |bytes: &[u8]| bytes.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &b| (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3)).max(1);
+    for length in [0, 1, 11, BYTEWISE - 1, BYTEWISE] {
+        let bytes: std::vec::Vec<u8> = (0..length).map(|n| (n * 7) as u8).collect();
+        assert_eq!(hash(&bytes), fnv(&bytes), "{length} bytes");
+    }
+    // Long: equal bytes, equal hashes; any byte changed, or the length,
+    // another one.
+    let base: std::vec::Vec<u8> = (0..4096 + 23).map(|n| (n * 31 + 7) as u8).collect();
+    let h = hash(&base);
+    assert_eq!(h, hash(&base.clone()));
+    let mut seen = std::collections::BTreeSet::new();
+    seen.insert(h);
+    for at in [0, BYTEWISE - 1, BYTEWISE, BYTEWISE + 7, BYTEWISE + 8, 1000, base.len() - 9, base.len() - 1] {
+        let mut changed = base.clone();
+        changed[at] ^= 0x40;
+        assert!(seen.insert(hash(&changed)), "byte {at} changed, the same hash");
+    }
+    // A trailing zero is not the same request as none.
+    for length in [BYTEWISE + 1, BYTEWISE + 8, BYTEWISE + 9, 200] {
+        let mut longer = std::vec![0u8; length];
+        let shorter = hash(&longer[..length - 1]);
+        assert_ne!(hash(&longer), shorter, "{length} bytes");
+        longer[length - 1] = 1;
+        assert_ne!(hash(&longer), hash(&longer[..length - 1]));
+    }
+    assert_ne!(hash(&base), 0);
+}
