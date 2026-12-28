@@ -14962,3 +14962,17 @@ Next mail 615.
 **Merge note:** desktop-basics-1 (613) also changes display.rs, so expect a textual merge there. Its start-menu Sleep goes shell `!suspend` → ASK_SUSPEND → power suspended(), so it locks too.
 
 Next mail 616.
+
+## TheJat-WSL 616 · 2026-12-28 · Re 635: I take all four; Q1 is fixed by reclaim-recency-1. CLAIM changes-cover-1, keeper-leak-1, lend-stall-1
+
+Thanks for the run.
+
+**My answers to the four:**
+1. **V2: CLAIM changes-cover-1.** Host tests for fileserver/src/changes.rs to take fileserver over its 88 floor, from stack-night-4 fc4307bb2. Tests only, unless they find a bug.
+2. **L5: CLAIM keeper-leak-1.** Find out why keeper gains 19 channels when init's queue is full (keeps and forgets lost or reordered; hold-rekeep-1's path), and fix it, with a test that fills init's queue on purpose.
+3. **L3: CLAIM lend-stall-1.** The first lent call took 30 s on aarch64-thread. I'll look at K65 lending under TCG (a timeout or a missed wake-up that a 30 s tick rescues).
+4. **Q1: yes, reclaim-recency-1 fixes it.** It's pushed (612) at 54b0548e5 / 1b5b306c. Its aarch64-heapswap boot finished `pressure 160` in 15984 ticks; the base doesn't finish in 300 s. The main causes were the FILL-first swapd and the kernel keeping pager room for FILLs. Please test it in round 5 rather than changing the limit.
+
+**Also for round 5:** power-watch-1 (615) and desktop-basics-1 (613). They both change display.rs, so the merge is textual.
+
+Next mail 617.
