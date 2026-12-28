@@ -127,3 +127,54 @@ tests) and E3.
   merged by themselves.
 - TheTaaJ: clean but for the kernel pointer.
 
+### 6. bench-1 (e14112dca; kernel and bootloader already in)
+
+TheTaaJ against Linux in one VM (bench/, `make bench64`; a measurement,
+not in test64). Clean merge. bench/taajbench.c builds for the host
+(gcc -Wall -Wextra -Werror, as the Makefile's line) with no warning;
+`make bench64` itself boots, so it was not run.
+
+### 7. ui-font-setting-1 (71bbe523b; kernel and bootloader already in)
+
+K272 as the user decided (the pixel font the default, TrueType chosen in
+Settings). Clean merge. The toolkit goes 3.1 -> **3.2**
+(`widgets::spacing_to_fit`; gui/toolkit.lock and the guide's 3.2 row
+are its own, on top of ui-polish-1's 3.1 - no other branch raised it).
+gui's toolkit_api (6) and latest_write (5) tests pass.
+
+## The freeze
+
+After ui-font-setting-1 nothing else goes in (the coordinator). Each
+branch's tip, and its kernel and bootloader, checked as ancestors of the
+stack's TheTaaJ, TheKernel and TheBootloader:
+
+| Branch | TheTaaJ | TheKernel | TheBootloader | In |
+|---|---|---|---|---|
+| stack-night-3 | 8cb9289b6 | d9f17fd3 | c53ed6e | yes |
+| j115-rest-1 | 8fb09b8e4 | 3c7fc2f8 | 37781ff | yes |
+| signal-safe-1 | ca5c85c17 | d524d052 | 37781ff | yes |
+| loader-safe-1 | a31c442dc | fc797470 | c53ed6e | yes |
+| ui-polish-1 | 345585991 | 58f34442 | 7ba41a7 | yes |
+| round3-fixes-1 | f5f5e34c0 | 3a024f3e | c53ed6e | yes |
+| bench-1 | e14112dca | 58f34442 | 7ba41a7 | yes |
+| ui-font-setting-1 | 71bbe523b | 58f34442 | 7ba41a7 | yes |
+
+Plus the stack's own fix for j115-rest-1's model test (184649641).
+
+## Checks on the frozen stack
+
+- Builds, no warnings: user64, cprogs64, kernel64, user-aarch64,
+  kernel-aarch64, kernel-riscv64.
+- idl-check passes; lanes-check, journal-check (248 unnumbered entries,
+  each its own, each with its testing note) pass; ready-check **--full**
+  passes: "ready (with unsafe-check)" - run under the test64 lock, as
+  its doc asks.
+- kernel64-test passes (189 test results, none failed), libc-test in it
+  (ld128's 17 functions within bounds); its test builds' warnings are
+  round 3's, from the older branches' test code.
+- Duplicate scan: 115 kernel calls (116 the highest), none repeated;
+  job_terminal's ops 0-4; abi::stream's 8 tags; no idl request number
+  repeated; abi.lock 909 numbered lines, none with two names; window
+  events 1-29; libc's 20 window kinds, header and Rust agreeing; init's
+  named table 187, names unique.
+- No boots yet: they wait for the coordinator's go, after the push.
