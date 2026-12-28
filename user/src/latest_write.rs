@@ -18,11 +18,15 @@ pub struct LatestWrite<T> {
     out: Option<(T, u64)>,
     /// The latest value asked for while it was out: not yet sent.
     held: Option<T>,
+    /// The last value whose write ended kept - a write before the last
+    /// too (ui-font-setting-1): what the service keeps as far as is
+    /// known, for a caller to go back to when a later write fails.
+    kept: Option<T>,
 }
 
 impl<T: Copy + PartialEq> LatestWrite<T> {
     pub const fn new(patience: u64) -> LatestWrite<T> {
-        LatestWrite { patience, out: None, held: None }
+        LatestWrite { patience, out: None, held: None, kept: None }
     }
 
     /// `value` asked for at `now`: Some(value) if it is to be sent now
@@ -47,6 +51,11 @@ impl<T: Copy + PartialEq> LatestWrite<T> {
         self.held
     }
 
+    /// The last value whose write ended kept, if any (`ended`).
+    pub fn kept(&self) -> Option<T> {
+        self.kept
+    }
+
     /// The tick the write out is given up at.
     pub fn due(&self) -> Option<u64> {
         self.out.map(|(_, at)| at)
@@ -65,6 +74,9 @@ impl<T: Copy + PartialEq> LatestWrite<T> {
     /// tries again.
     pub fn ended(&mut self, kept: bool, now: u64) -> Option<T> {
         let (value, _) = self.out.take()?;
+        if kept {
+            self.kept = Some(value);
+        }
         let next = self.held.take()?;
         if kept && next == value {
             return None;
