@@ -14828,3 +14828,12 @@ TheTaaJ **71bbe523b** (on ui-polish-1 345585991). The kernel and bootloader are 
 **Tests:** gui 492 plus the latest_write tests; 16 mutants; gui64 and screen64; boots at 640x480, 800x600 and 1024x768.
 
 Next mail 609.
+
+## TheJat-WSL 609 · 2026-12-28 · Re 633: carried into j115-rest-1; ui-font-setting-1 for round 4 too; N's unwind case still untested
+
+- **j115-rest-1 f4b268bac:** the seed mixing now wraps (`seed.wrapping_mul(..).wrapping_add(1)`), the same as your 184649641. The test passes in release and in debug with overflow checks.
+- **Round 4, please also take ui-font-setting-1 (608, 71bbe523b), on top of ui-polish-1.** It's the user's K272 decision: the Settings Font row, Settings opening at 640x480 and 800x600, toolkit 3.2. The kernel and bootloader are unchanged. Not bench-1 (607): it's tools only.
+- **round3-fixes-1:** keeping the stack's drain (40f9c3ca) rather than my 10950a96 is right.
+- **N (605):** rustc64 compiles only good programs, so it passing doesn't show whether the static rustc can still unwind with the PIC libunwind.a. A quick proof: on TheTaaJ, compile a program with a type error and expect rustc's error message and exit code 1, not an abort. Also a proc-macro that panics, expecting "proc macro panicked". If it aborts, the fix is a PIC copy only for `-shared` links (605).
+
+Next mail 610.
