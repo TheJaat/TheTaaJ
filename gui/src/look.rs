@@ -1213,6 +1213,59 @@ pub fn draw_start(surface: &mut Surface, format: &Format, rect: Rect, logo: &Ren
     chrome.draw(surface, format, text_x, y, &shown, theme.start_text);
 }
 
+/// The battery the panel's power indicator draws (power-watch-1): this
+/// wide with its nub, this tall - the body 22 by 12, its outline 1
+/// pixel, then a gap of 1, the inside 18 by 8; the nub 2 by 6 at its
+/// right, mid-height.
+pub const BATTERY_WIDTH: u32 = 24;
+pub const BATTERY_HEIGHT: u32 = 12;
+/// The inside's width: what `Power::filled` shares out.
+pub const BATTERY_INSIDE: u32 = 18;
+/// The bolt over a charging battery's inside, 6 pixels a row (bit 5 the
+/// left), 8 rows: the inside's height, centred across.
+const BOLT: [u8; 8] = [0b000011, 0b000110, 0b001100, 0b011111, 0b111110, 0b001100, 0b011000, 0b110000];
+
+/// The panel's power indicator (K159, power-watch-1) at `rect`, drawn as
+/// the clock beside it is (ui-polish-1): a battery, filled to the charge
+/// - in the alert colour when low on the battery - with a bolt through
+/// it while charging (`band`'s colour over the fill, `ink`'s over the
+/// rest, so that it shows across both); then the charge in the panel's
+/// face, and the label (AC, LOW) small after it, muted as "UTC" is -
+/// LOW in the alert colour. Nothing before a charge is told.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_power(surface: &mut Surface, format: &Format, rect: Rect, power: &crate::desktop::Power, band: u32, ink: u32, theme: &Theme, chrome: &mut Chrome, dx: i32, dy: i32) {
+    let Some((digits, n, label)) = power.text() else { return };
+    let rect = rect.offset(dx, dy);
+    let (x, y) = (rect.x + 2, rect.y + (rect.height.saturating_sub(BATTERY_HEIGHT) / 2) as i32);
+    let body = Rect::new(x, y, BATTERY_WIDTH - 2, BATTERY_HEIGHT);
+    outline(surface, body, 1, ink);
+    surface.fill(Rect::new(body.x + body.width as i32, y + 3, 2, BATTERY_HEIGHT - 6), ink);
+    let inside = Rect::new(x + 2, y + 2, BATTERY_INSIDE, BATTERY_HEIGHT - 4);
+    let filled = power.filled(BATTERY_INSIDE);
+    let fill = if power.low() { theme.close } else { ink };
+    surface.fill(Rect::new(inside.x, inside.y, filled, inside.height), fill);
+    if power.supply() == crate::desktop::Supply::Charging {
+        let left = inside.x + (BATTERY_INSIDE as i32 - 6) / 2;
+        for (row, bits) in BOLT.iter().enumerate() {
+            for column in 0..6 {
+                if bits & (0b100000 >> column) != 0 {
+                    let at = left + column;
+                    let over_fill = at < inside.x + filled as i32;
+                    surface.fill(Rect::new(at, inside.y + row as i32, 1, 1), if over_fill { band } else { ink });
+                }
+            }
+        }
+    }
+    let text_x = x + (BATTERY_WIDTH + 6) as i32;
+    let text_y = rect.y + (rect.height.saturating_sub(chrome.height()) / 2) as i32;
+    let shown = core::str::from_utf8(&digits[..n]).unwrap_or("");
+    let width = chrome.draw(surface, format, text_x, text_y, shown, ink);
+    if !label.is_empty() {
+        let colour = if power.low() { theme.close } else { theme.band_muted };
+        surface.text(text_x + width as i32 + 6, rect.y + rect.height as i32 / 2, label, 1, colour);
+    }
+}
+
 /// What a row of the menu shows.
 pub struct Row<'a> {
     pub label: &'a str,
@@ -1826,6 +1879,60 @@ mod tests {
         // A long title is cut to the button.
         draw_task(&mut surface, &F, Rect::new(0, 50, 60, 40), "a title far too long", None, Task { focused: false, ..task }, &t, &mut chrome, 0, 0);
         assert!((60..400).all(|x| (50..90).all(|y| surface.get(x, y) == Some(0))));
+    }
+
+    /// power-watch-1: the panel's battery - its outline and nub, filled
+    /// to the charge, red when low on the battery, a bolt across fill and
+    /// empty while charging, the charge and its label beside it; nothing
+    /// before a charge is told.
+    #[test]
+    fn the_panel_battery_is_filled_to_the_charge_with_a_bolt_while_charging() {
+        use crate::desktop::{Power, PowerEvent, POWER_WIDTH};
+        let t = theme();
+        let (band, ink) = (0x0010_2030, t.band_text);
+        let rect = Rect::new(0, 0, POWER_WIDTH, 40);
+        let drawn = |events: &[PowerEvent], face: Face| {
+            let mut p = Power::default();
+            for &event in events {
+                p.apply(event);
+            }
+            let mut pixels = vec![band; (POWER_WIDTH * 40) as usize];
+            let mut surface = Surface::new(&mut pixels, POWER_WIDTH, 40, POWER_WIDTH as usize).unwrap();
+            draw_power(&mut surface, &F, rect, &p, band, ink, &t, &mut Chrome::new(face), 0, 0);
+            pixels
+        };
+        let at = |pixels: &[u32], x: u32, y: u32| pixels[(y * POWER_WIDTH + x) as usize];
+        // The battery's place: x 2..26, y 14..26; the inside x 4..22, y 16..24.
+        let nothing = drawn(&[PowerEvent::Source(true)], Face::Bitmap);
+        assert!(nothing.iter().all(|&p| p == band), "drawn before a charge was told");
+        let half = drawn(&[PowerEvent::Source(true), PowerEvent::Charge(50)], Face::Bitmap);
+        assert_eq!((at(&half, 2, 14), at(&half, 23, 25), at(&half, 24, 20), at(&half, 25, 17)), (ink, ink, ink, ink), "the outline and the nub");
+        assert_eq!(at(&half, 24, 14), band, "the nub is shorter than the body");
+        assert_eq!(at(&half, 3, 15), band, "a gap inside the outline");
+        assert_eq!((at(&half, 4, 16), at(&half, 12, 23)), (ink, ink), "filled: 9 of 18");
+        assert_eq!((at(&half, 13, 16), at(&half, 21, 23)), (band, band), "the rest empty");
+        assert!((26..POWER_WIDTH).flat_map(|x| (0..40).map(move |y| (x, y))).filter(|&(x, y)| at(&half, x, y) == ink).count() > 40, "the charge beside it");
+        assert!(!half.contains(&t.close) && !half.contains(&t.band_muted), "on the battery above the low level: no label");
+        // Low on the battery: the fill and LOW in the alert colour.
+        let low = drawn(&[PowerEvent::Source(true), PowerEvent::Charge(8)], Face::Bitmap);
+        assert_eq!((at(&low, 4, 16), at(&low, 4, 23)), (t.close, t.close), "8% of 18: 1 pixel, red");
+        assert_eq!(at(&low, 5, 16), band);
+        assert!((60..POWER_WIDTH).flat_map(|x| (20..30).map(move |y| (x, y))).any(|(x, y)| at(&low, x, y) == t.close), "LOW, red");
+        // On the mains, not charging: AC, muted; no bolt.
+        let mains = drawn(&[PowerEvent::Source(false), PowerEvent::Charge(75), PowerEvent::Charging(false)], Face::Bitmap);
+        assert!(mains.contains(&t.band_muted), "AC");
+        assert!((4..22).all(|x| (16..24).all(|y| at(&mains, x, y) == if x < 18 { ink } else { band })), "75% of 18 is 14 (13.5 to the nearest): solid, no bolt");
+        // Charging: the bolt's pixels in the band's colour over the fill,
+        // in the ink over the empty part.
+        let charging = drawn(&[PowerEvent::Source(false), PowerEvent::Charge(50), PowerEvent::Charging(true)], Face::Bitmap);
+        // The bolt's columns 10..16; its row 3 (y 19) is 0b011111: x 11..16.
+        assert_eq!(at(&charging, 10, 19), ink, "left of the bolt's row: the fill");
+        assert_eq!((at(&charging, 11, 19), at(&charging, 12, 19)), (band, band), "the bolt over the fill: cut out");
+        assert_eq!((at(&charging, 13, 19), at(&charging, 15, 19)), (ink, ink), "the bolt over the empty part: drawn");
+        assert_eq!(at(&charging, 17, 19), band, "right of the bolt: empty");
+        // The TrueType face draws the charge too, within the indicator.
+        let sans = drawn(&[PowerEvent::Source(false), PowerEvent::Charge(100), PowerEvent::Charging(false)], Face::TrueType);
+        assert!(sans.iter().filter(|&&p| p != band).count() > 100);
     }
 
     #[test]

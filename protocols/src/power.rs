@@ -489,7 +489,7 @@ impl Watch {
     }
 }
 
-/// From power to a watcher (K159). `kind`: 1 the power button pressed, 2 a lid (value 1 open, 0 closed), 3 the power source (value 1 mains, 2 the battery), 4 the batteries' charge (value the percent: at each step of 5, and at once at 10 and 5 on battery), 5 about to suspend, 6 back from suspend (value 1) or a suspend that did not happen (value 0), 7 a thermal zone at a trip point (value tenths of a degree Celsius). `text`: a line to show.
+/// From power to a watcher (K159). `kind`: 1 the power button pressed, 2 a lid (value 1 open, 0 closed), 3 the power source (value 1 mains, 2 the battery), 4 the batteries' charge (value the percent: at each step of 5, and at once at 10 and 5 on battery), 5 about to suspend, 6 back from suspend (value 1) or a suspend that did not happen (value 0), 7 a thermal zone at a trip point (value tenths of a degree Celsius), 8 whether the batteries charge (power-watch-1: value 1 charging, 0 not - on the battery, or on the mains and full or held below full; told after the charge, where one is known). `text`: a line to show.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Event<'a> {
     pub kind: u8,

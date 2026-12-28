@@ -1782,6 +1782,8 @@ struct Server {
     /// for the panel's indicator.
     power_watch: Option<Handle>,
     power: Power,
+    /// "no power.watch yet" said (power-watch-1): once, not each minute.
+    power_unwatched_said: bool,
     ime_on: bool,
     ime_target: Option<Id>,
     /// What the input method may type (`gui::ime_credit`): earned by
@@ -2986,23 +2988,43 @@ impl Server {
             Ok(n) => protocols::power::Event::decode(&message[..n]).and_then(|event| match event.kind {
                 abi::power::EVENT_SOURCE => Some(PowerEvent::Source(event.value == 2)),
                 abi::power::EVENT_BATTERY => Some(PowerEvent::Charge(event.value)),
+                abi::power::EVENT_CHARGING => Some(PowerEvent::Charging(event.value == 1)),
                 // The button, lids, suspend and thermal trips: not shown.
                 _ => None,
             }),
             Err(Error::PeerClosed) => {
                 let _ = taaj::close(channel);
                 self.power_watch = None;
-                self.power = Power::default();
+                // What was told is forgotten - but not the warning given:
+                // power started again does not warn of the same low
+                // battery twice (power-watch-1).
+                self.power.forget();
                 self.power_shown_now();
                 return false;
             }
             Err(_) => None,
         };
         if let Some(event) = event {
+            let before = self.power.describe();
             if self.power.apply(event) && !self.power_shown_now() {
                 if let Some(rect) = self.desktop.power() {
                     self.damage.add(rect);
                 }
+            }
+            // Said when what the panel shows changes (power-watch-1): at
+            // most once a step of 5, and at each plug and unplug and
+            // each start or end of charging.
+            let now = self.power.describe();
+            if now != before {
+                if let Some(now) = now {
+                    println!("[display] the panel's battery: {now}");
+                }
+            }
+            // The low battery (power-watch-1): a notification, said by
+            // the screen reader as every notification is - once, until
+            // it is charged above the level or plugged in.
+            if let Some(warning) = self.power.warning() {
+                self.show_notice(&warning);
             }
         }
         true
@@ -3148,12 +3170,28 @@ impl Server {
     /// The power events watched (K159), and every suspend held until the
     /// screen is locked and drawn (k125-lock-1: HOLD, then READY after
     /// each EVENT_SUSPENDING).
+    ///
+    /// Asked on its names (startup handle 10, display.service's `grant
+    /// names` with `uses power.watch`), not on `taaj::services()`: init
+    /// starts the display as a service, with no SERVICES handle, so that
+    /// found nothing and the display never watched (power-watch-1) - no
+    /// battery in the panel, no lock before a suspend.
     fn watch_power(&mut self) {
-        self.power_watch = taaj::power_watch();
-        if let Some(watch) = self.power_watch {
-            if taaj::power_hold(watch, "display").is_err() {
-                println!("[display] the power service did not take the hold: the machine may sleep before the lock is drawn");
+        let names = taaj::startup_handle(10).filter(|&names| taaj::memory_size(names).is_err());
+        self.power_watch = names.and_then(|names| taaj::power_watch_in(&taaj::services::Services::new(names)));
+        let Some(watch) = self.power_watch else {
+            // Said once until a watch is had again (a lost one is said
+            // again if it is not found).
+            if !core::mem::replace(&mut self.power_unwatched_said, true) {
+                println!("[display] no power.watch yet: no battery in the panel, no lock before a suspend - asked again each minute");
             }
+            return;
+        };
+        self.power_unwatched_said = false;
+        if taaj::power_hold(watch, "display").is_err() {
+            println!("[display] the power service did not take the hold: the machine may sleep before the lock is drawn");
+        } else {
+            println!("[display] watching power: the panel's battery, and each suspend held until the lock is drawn");
         }
     }
 
@@ -7564,13 +7602,12 @@ impl Server {
                         }
                     }
                     // The power indicator (K159), left of the clock, as
-                    // the clock is drawn: the charge, then its label
-                    // smaller (BAT, AC, LOW).
-                    if let (Some(rect), Some((digits, n, label))) = (desktop.power(), power.text()) {
+                    // the clock is drawn (power-watch-1): a battery filled
+                    // to the charge, a bolt while charging; the charge in
+                    // the panel's face, then its label smaller (AC, LOW).
+                    if let Some(rect) = desktop.power() {
                         if !rect.clip(&area).is_empty() {
-                            let y = rect.y + (rect.height as i32 - 8 * TEXT_SCALE as i32) / 2;
-                            let width = region.text(rect.x - area.x, y - area.y, &digits[..n], TEXT_SCALE, backdrop.band_text);
-                            region.text(rect.x + width as i32 + 6 - area.x, y + 8 - area.y, label, 1, backdrop.band_text);
+                            look::draw_power(&mut region, format, rect, power, backdrop.band, backdrop.band_text, theme, chrome, -area.x, -area.y);
                         }
                     }
                     // The sticky keys indicator (K127, m8-small-1), while
@@ -8568,6 +8605,7 @@ fn main() -> i64 {
         choices: Vec::new(),
         power_watch: None,
         power: Power::default(),
+        power_unwatched_said: false,
         ime_on: false,
         ime_credit: gui::ime_credit::Credit::new(),
         ime_target: None,
