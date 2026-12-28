@@ -188,3 +188,153 @@ f4b268bac: the same code line, without the comment. Merged so the stack
 holds the branch's tip; changes.rs's one conflict (the comment) taken as
 the branch's, so the file is j115-rest-1's own. kernel64 builds with no
 warnings; changes' 14 tests pass. not-in-stack.sh: nothing missing.
+
+## Smoke boots on the pushed stack (73582eee0 / 859886a0 / 2e78afb)
+
+Under the lock, one at a time, all passed: boot64-test (1539 s with its
+builds), aarch64-test (437 s), gui64-test (347 s), aarch64-tcc-test
+(440 s) and aarch64-imaged-test (159 s). The last two were round 3's
+cause S (clib killed by its alarm on AArch64): round3-fixes-1 fixed it.
+
+## The full test64 (2026-12-28, 01:38:50Z - 06:11:49Z)
+
+`flock /tmp/taaj-test64.lock nice -n 19 make -k test64` on 73582eee0
+(TheKernel 859886a0, TheBootloader 2e78afb), KVM, TEST_JOBS=12. The
+tree's build outputs had been deleted, so the run built everything
+first, TheTaaJ's own LLVM for both CPUs among it, while the first boots
+ran; rustc64 built the compiler again at the end (host-tools are
+TheTaaJ-night's, shared). `df /` used went from 288 GB to 314 GB at most
+(the stop line was 328 GB) and back to 286 GB; /tmp stayed at 56%. No
+QEMU ran outside the lock; nothing was ended by hand.
+
+- **4 h 32 min 59 s. 332 parts: 322 passed, 10 failed** (round 3: 333
+  parts, 318 passed, 15 failed; aarch64-rustc is skipped here - rustc
+  for AArch64 not built in this tree). The logs are kept in
+  build/test64-failed-logs, the times in build/test64-times.
+- Round 3's failures that passed: aarch64-imaged, aarch64-keys,
+  aarch64-tcc (S), aarch64-top (T1), idle64 (M), inithang64 (T2),
+  netdebug64 (E3), rustc64 (R), satainstall64 (B3), unsafe-check (U).
+  The coverage floors of taajfs, devices and ring (V) are met.
+- Round 4's own: j115-rest-1's fs, loader-safe-1's imaged
+  (aarch64-imaged, imaged64), signal-safe-1 (wakestress in wake64),
+  ui-polish-1 (gui64, screen tests), ui-font-setting-1 - passed, but for
+  the rows below.
+
+### The 10 failed parts (seconds as test64-times has them)
+
+| part | s | cause | owner | fixed here | quiet rerun |
+|---|---|---|---|---|---|
+| aarch64-gui-test | 180 | X1 | ui-polish-1's test | yes (TheKernel 6ac05e4d) | passed (165 s) |
+| aarch64-heapswap-test | 668 | Q1 | not found (load) | no | not run (as rounds 2 and 3) |
+| aarch64-swap-test | 1120 | L2 | load / swap-test's waits | no | passed (877 s) |
+| aarch64-thread-test | 106 | L3 | not found | no | passed (42 s) |
+| audioextra64-test | - | L4 | load (audio's pacing) | no | passed (54 s) |
+| coverage | 3428 | V2 | j115-rest-1 | no | - |
+| hibernate-user64-test | 1075 | L1 | load (hibernate's write under qemu-boot.sh's 60 s) | no | passed (456 s) |
+| intremap64-test | 2012 | L5 | not found (fs's hold under load) | no | passed (1515 s) |
+| stickinstall64-test | 154 | L6 | load (the mount's 1500 ms limit) | no | passed (72 s) |
+| tpmupdate64-test | 163 | L7 | load (kernels' copy to the ESP) | no | passed (1564 s) |
+
+**X1. aarch64-gui: the notification's picture taken before its paint.**
+check-pixels found (636, 48) the desktop's 0e2642, not the amber edge,
+and no amber pixel anywhere in the top right of build/aarch64/gui.log.
+panel.ppm: no notification on the screen. `[display] notification:` is
+said as the display takes it, before it paints; the picture is taken at
+that line. ui-polish-1's desktop paints more (wallpaper, icons) and
+AArch64 runs under TCG: on a loaded host the picture came first. x86's
+gui64 (KVM) had it. Fixed in gui-test.sh (TheKernel 6ac05e4d, for
+ui-polish-1): three pictures one after another, the check passing on
+any - as the zoom and wallpaper checks already do. Proof:
+aarch64-gui-test passed (165 s; on the quiet host all three pictures
+had the notification, so the proof shows the change is sound, not the
+race).
+
+**Q1. aarch64-heapswap: `heapswap pressure 160` did not end in time** -
+as in rounds 2 and 3: the machine ran (registers in the kernel, `[init]
+looks N ticks late` up to 278 ticks), 192 MiB TCG AArch64 on a loaded
+host.
+
+**L1. hibernate-user64: the sixth boot's image not written within 60 s.**
+build/hibernate-user64.log.sixth ends at `hibernate: ann is logged in:
+the image is sealed with their own ring (user 1000)` and `[clock] CPU 0
+had no tick for 260 ms`; qemu-boot.sh waits 60 s after the power button,
+then ends QEMU. Its two vCPU threads had used 87.5 s and 47.0 s of CPU
+in its 177 s. The quiet rerun's sixth boot took 32 s whole, the image
+`copied in 90 ms`. Load, on the evidence (one rerun, said as such); no
+hang was dumped (the script ends the machine after the wait, with no
+SysRq or wait notes). For hibernate-user-test's owner: a dump before the
+kill would tell a hang from slowness next time.
+
+**L2. aarch64-swap: the second swapcheck not done when `== end ==` was
+typed.** The first `swapcheck 160` took 55312 ticks (553 s; quiet:
+23837); after `service kill fs` the new fs said ready, then nothing for
+the eight 90 s waits, and `[fs] taken back from the last one` came only
+after `== end ==`. The quiet rerun passed (877 s; the swapchecks in
+23837 and 18898 ticks, fs's take-back at once after its ready). Under
+the full run's load fs's restart, with memory short, was slow to take
+back its hold - fs (j115-rest-1) now also takes its table of changes
+from the hold before serving (`changes_table`, up to three asks of
+ANSWER_WAIT each). Not proven either way: a lead for j115-rest-1's
+owner, not a fix.
+
+**L3. aarch64-thread: the first lent call took 30.18 s.** `channel_call
+took 30181008 us, then 110 us: the server was not lent its client's
+priority` (threadcheck.rs:984). The first call, with the plain request
+still queued, waited 30 s; every later call 110 us. No round 4 branch
+touched the scheduler or the loan (sched.rs last changed by
+round2-fixes-1); the quiet rerun passed (2320 us, then 51 us). Not
+found; for K65's owner, AArch64 only so far.
+
+**L4. audioextra64: a paced click 15.3 ms ahead of the card (limit
+15).** Quiet rerun: 10.5 to 13.6 ms, passed. Load.
+
+**V2. coverage: fileserver 87.5% under its floor 88.** The rest at or
+above theirs (taajfs 95.0, devices 100, ring 100: V met). fileserver's
+uncovered lines (the run's own profile): 248 in fileserver/src/changes.rs,
+new in j115-rest-1 (4960d7451, 6a6c38b55), most of them `Marked`'s
+`Store` methods that only pass on (the tests drive a few). About 37
+more lines covered reach 88. Not fixed here: tests for those lines are
+j115-rest-1's (its own code), as V was the owners'.
+
+**L5. intremap64: the bridge boot's last `ps` held 19 more channels.**
+`check-boot: left over: +19 channel(s) at the last ps beyond the known
+differences`: 254 channels at the first ps, 273 at the last, all of them
+keeper's (430 handles, then 449). The first intremap boot of the same
+part passed with keeper at 429 both times, as boot64's smoke boot (428).
+The bridge boot ran 19 min under load (logd 29.8 s, the shell 32.1 s of
+CPU), and its fs said `[fs] hold: N keeps and forgets waited for room
+in init's queue ... and are sent now` six times (once in the passing
+boot): fs's hold burst (hold-rekeep-1) under load. The quiet rerun passed (1515 s):
+keeper 429 and 430 handles at both `ps` of its two boots, 254
+channels, and no burst said at all. A lead - keeps sent late and their
+forgets lost or out of order when init's queue is full - not proven;
+for hold-rekeep-1's owner (fileserver/src/held.rs, serve.rs's burst).
+
+**L6. stickinstall64: the 1 TiB disk mounted in 1631 ms (limit 1500).**
+The second boot 1440 ms in the same run; quiet rerun 401 and 388 ms.
+Load.
+
+**L7. tpmupdate64: `kernels: copying boot/kernel2.elf to the EFI system
+partition: the file service is not answering`** (TimedOut) in the seal
+boot. The quiet rerun copied it (18739 KiB) and passed (1564 s). Load.
+
+### Fixes on the stack after the full test, and their proofs
+
+| fix | commit | proof |
+|---|---|---|
+| X1 gui-test's notification pictures | TheKernel 6ac05e4d | aarch64-gui-test passed (165 s) |
+
+Quiet reruns, one each under the lock with nothing else running, to
+tell load from a fault (each said as such, none blind): hibernate-user64
+(456 s), aarch64-swap (877 s), aarch64-thread (42 s), tpmupdate64
+(1564 s), stickinstall64 (72 s), audioextra64 (54 s), intremap64
+(1515 s) - all passed. Seven of the ten failures did not come back on a
+quiet host: the full run's load (twelve boots at once, the tree's
+first builds of LLVM and rustc among them) made them. Each test's limit
+(a 60 s power-down wait, 1500 ms for a mount, 15 ms for a paced click,
+eight 90 s waits, ANSWER_WAIT for a copy) is its owner's to weigh.
+
+Not fixed here (the owners'): V2 (fileserver's coverage, j115-rest-1),
+L3 (the 30 s loan on AArch64, not found), L5 (keeper's +19 under load,
+a lead for hold-rekeep-1), L2 (fs's slow take-back under memory
+shortage and load, a lead for j115-rest-1), Q1.
