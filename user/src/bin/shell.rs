@@ -303,6 +303,10 @@ enum Stored {
 enum Grant {
     /// What the lists say.
     Usual,
+    /// Only the files, /tmp and /mnt to read, from what the lists say
+    /// (`servicefile::checking_only`): `wallpaper --check`, which decodes
+    /// a picture and needs nothing else - no window, no settings.
+    Checking,
     /// What the lists say, but only the names a program that looks may
     /// have, each its read-only one (`servicefile::looking_only`, an
     /// allow-list): `wallpaper` showing the kept picture or checking one
@@ -3552,9 +3556,11 @@ impl Shell {
         // `wallpaper PATH` for a picture outside the public places: put
         // in the store here first, and `wallpaper` given the store's name.
         let stored: Vec<String>;
+        let mut kept_wallpaper = None;
         let arguments = match self.wallpaper_into_store(name, arguments) {
             Stored::NotAsked => arguments,
             Stored::Into(kept) => {
+                kept_wallpaper = Some(kept);
                 stored = core::iter::once(String::from(kept)).chain(arguments[1..].iter().cloned()).collect();
                 &stored
             }
@@ -3625,6 +3631,9 @@ impl Shell {
             Ok(Waited::Ended(codes)) => Ok(codes[0]),
             Err(error) => Err(error),
         };
+        if let (Ok(0), Some(kept)) = (code, kept_wallpaper) {
+            self.forget_other_wallpaper(kept);
+        }
         self.report(name, code, explicit);
         self.let_go(process);
     }
@@ -3652,11 +3661,13 @@ impl Shell {
         if arguments.get(1).is_some_and(|word| Fit::read(word).is_none()) {
             return Stored::NotAsked;
         }
+        // The source's path as long as it is (it never goes in the
+        // setting: only the store's name does): a public picture is
+        // `wallpaper`'s, kept where it is; anything else is copied.
         let absolute = path::display(&path::resolve(&self.directory.borrow(), path));
-        let absolute = match read(&absolute) {
-            Some(Choice::Picture(absolute)) if !may_show(&absolute) => absolute,
-            _ => return Stored::NotAsked,
-        };
+        if matches!(read(&absolute), Some(Choice::Picture(public)) if may_show(&public)) || absolute.chars().any(char::is_control) {
+            return Stored::NotAsked;
+        }
         let Some(files) = self.files.as_ref() else {
             tell!(self, "wallpaper: {path}: this shell cannot change files, so it cannot put the picture in the store\n");
             return Stored::Failed;
@@ -3674,10 +3685,20 @@ impl Shell {
         }
     }
 
+    /// Once `wallpaper` has kept `kept` (exit 0): the store's picture of
+    /// the other kind, which the setting no longer names, removed. Not
+    /// before - until then the setting may still name it.
+    fn forget_other_wallpaper(&self, kept: &str) {
+        let Some(files) = self.files.as_ref() else { return };
+        for other in gui::wallpaper::STORE_FILES.iter().filter(|&&file| file != kept) {
+            let _ = files.remove(other);
+        }
+    }
+
     /// The copy `wallpaper_into_store` makes: which store file now holds
     /// `absolute`'s picture, or why none does.
     fn store_wallpaper(&self, files: &Files, absolute: &str) -> Result<&'static str, String> {
-        use gui::wallpaper::{store_file, FILE_MAX, STORE, STORE_FILES};
+        use gui::wallpaper::{store_file, FILE_MAX, STORE};
         let describe = |error: FileError| String::from(error.describe());
         let size = match files.stat(absolute) {
             Ok((Kind::Directory, _)) => return Err(String::from("it is a directory")),
@@ -3702,7 +3723,20 @@ impl Shell {
         // A name of its own, made only if nothing has it (EXCLUSIVE, the
         // last name not followed): no file nor link someone else put
         // there is ever written through.
-        let new = alloc::format!("{STORE}/new-{}-{}.saving", taaj::process_id(), taaj::ticks());
+        // Copies an earlier shell left (it ended between the copy and the
+        // rename): only names of exactly that shape, files or links -
+        // `remove` takes a link itself, never what it names - never a
+        // directory.
+        let mut stale = Vec::new();
+        let _ = files.list(STORE, |entry, kind, _| {
+            if matches!(kind, Kind::File | Kind::Symlink) && gui::wallpaper::is_store_copy(entry) {
+                stale.push(alloc::format!("{STORE}/{entry}"));
+            }
+        });
+        for old in stale {
+            let _ = files.remove(&old);
+        }
+        let new = alloc::format!("{STORE}/{}", gui::wallpaper::store_copy_name(taaj::process_id(), taaj::ticks()));
         use taaj::files::open::{CREATE, EXCLUSIVE, NOFOLLOW, WRITE};
         let to = files.open(&new, WRITE | CREATE | EXCLUSIVE | NOFOLLOW).map_err(describe)?;
         let copied = (|| -> Result<(), String> {
@@ -3729,12 +3763,18 @@ impl Shell {
             // Decoded by `wallpaper --check`, started to look only.
             let image = self.program_image("wallpaper").ok().flatten().ok_or_else(|| String::from("there is no wallpaper program"))?;
             let process = self
-                .start("wallpaper", &[String::from("--check"), new.clone()], Some(image), Grant::UsualLooking, Output::Screen, Stdin { channel: None, keyboard: false })
+                .start("wallpaper", &[String::from("--check"), new.clone()], Some(image), Grant::Checking, Output::Screen, Stdin { channel: None, keyboard: false })
                 .ok_or_else(|| String::from("wallpaper --check could not be started"))?;
             let code = taaj::wait_any(&[process]).map_or(-1, |(_, code)| code);
             let _ = taaj::close(process);
             if code != 0 {
                 return Err(String::from("not a picture it can show"));
+            }
+            // Still the plain file of those bytes that was checked, just
+            // before it is renamed: nothing put in its place meanwhile.
+            match files.lstat(&new) {
+                Ok((Kind::File, now)) if now == at => {}
+                _ => return Err(String::from("the copy in the store changed while it was checked")),
             }
             files.rename(&new, kept).map_err(describe)
         })();
@@ -3742,10 +3782,9 @@ impl Shell {
             let _ = files.remove(&new);
             return Err(why);
         }
-        // The other kind's picture, if there was one, is not kept.
-        if let Some(other) = STORE_FILES.iter().find(|&&file| file != kept) {
-            let _ = files.remove(other);
-        }
+        // The other kind's picture stays until `wallpaper` has kept this
+        // one (`run_program`, `forget_other_wallpaper`): the setting may
+        // still name it.
         Ok(kept)
     }
 
@@ -3901,11 +3940,12 @@ impl Shell {
         // (clang-manifest-1) - and said "started with no names" of a
         // program started with names.
         let (from_manifest, may_cover) = match image {
-            Some(image) if matches!(grant, Grant::Usual | Grant::UsualLooking) => self.signed_manifest(name, image),
+            Some(image) if matches!(grant, Grant::Usual | Grant::UsualLooking | Grant::Checking) => self.signed_manifest(name, image),
             _ => (Vec::new(), false),
         };
         let looking: Vec<(&str, &str)> = match grant {
             Grant::UsualLooking => servicefile::looking_only(&from_manifest),
+            Grant::Checking => servicefile::checking_only(&from_manifest),
             _ => Vec::new(),
         };
         // An extra terminal's shell gets every name this one has but the
@@ -3931,7 +3971,7 @@ impl Shell {
             Grant::ReadOnly => &[("files", "files.look"), ("tmp", "tmp.look"), ("dev", "dev"), ("proc", "proc"), ("packages", "packages"), servicefile::SWAP_NAME],
             // A program run by name, from the disk: what its manifest says.
             Grant::Usual => &from_manifest,
-            Grant::UsualLooking => &looking,
+            Grant::UsualLooking | Grant::Checking => &looking,
         };
         // Who may start programs (has "init") may ask for their images
         // too (K216): libc's posix_spawn asks imaged for a dynamic one.

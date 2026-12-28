@@ -1063,8 +1063,22 @@ fn looking_only_gives_read_only_names_and_nothing_else() {
     );
     // Read-only already: as it was.
     assert_eq!(looking_only(&[("files", "files.look"), ("settings", "settings")]), [("files", "files.look"), ("settings", "settings")]);
+    assert_eq!(looking_only(&[("tmp", "tmp.look"), ("mnt", "mnt.look"), ("files", "files.look")]), [("tmp", "tmp.look"), ("mnt", "mnt.look"), ("files", "files.look")]);
     // Every name LOOKING gives is a read-only one.
     for (_, look) in LOOKING {
         assert!(look.ends_with(".look") || ["settings", "windows", "packages", "swap"].contains(&look), "{look}");
+    }
+}
+
+#[test]
+fn checking_only_gives_the_files_to_read_and_nothing_else() {
+    let wallpaper = manifest(include_str!("../../user/manifests/wallpaper.manifest")).unwrap();
+    let names: Vec<(&'static str, &'static str)> = wallpaper.iter().map(|&(given, from)| (given, from)).collect();
+    assert_eq!(checking_only(&names), [("files", "files.look"), ("tmp", "tmp.look"), ("mnt", "mnt.look")]);
+    let asked: [(&'static str, &'static str); 9] =
+        [("files", "files"), ("tmp", "tmp"), ("mnt", "mnt.look"), ("windows", "windows"), ("settings", "settings.change"), ("settings", "settings"), ("packages", "packages"), SWAP_NAME, ("disk", "disk")];
+    assert_eq!(checking_only(&asked), [("files", "files.look"), ("tmp", "tmp.look"), ("mnt", "mnt.look")]);
+    for (_, look) in CHECKING {
+        assert!(look.ends_with(".look"), "{look}");
     }
 }

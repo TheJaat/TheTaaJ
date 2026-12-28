@@ -106,6 +106,13 @@ A hand mutant that removed it survived. A press past the desk (a second monitor,
 - **Round 2b: the store in a person's view (low).** The shell's files are its root with a private channel opened early (`open_private_root`: the same root, a twin channel), so /var/wallpaper is the same directory for the first shell and the boot's run. In a K108 user's session the view shows the system read-only (`open::VIEW`). There `wallpaper PATH` cannot make the store's file and says so; the user may still choose a public picture. The wallpaper is the machine's, kept in the machine's settings, so one store is intended.
 - **Round 2b: the store's symlink race (low).** Round 2 removed `current.png.saving` and then wrote it. Something could be put there in between. The copy now goes into a new name of its own (`new-PID-TICKS.saving`), opened `WRITE | CREATE | EXCLUSIVE | NOFOLLOW`. A file or link already there is refused, never written through. After the copy, `lstat` checks the result is a plain file of the bytes written. The rename replaces whatever `current.*` is, a link included, without following it.
   - **Left.** /var and /var/wallpaper are `lstat`ed as plain directories before the open. A writer of /var could swap one for a link between that check and the open: the new file would then land in a directory of their choosing that the person may write. The bytes would be only the person's own picture.
+- **Round 2c (the third review's small points).**
+  - **The old picture went before the setting moved.** The store's picture of the other kind was removed as soon as the copy was renamed, while the setting still named it. Now it is removed only after `wallpaper` has kept the new one and exited 0 (`Shell::forget_other_wallpaper`). A copy kept in the background (`&`) leaves the other file in place.
+  - **`--check` had more names than it needs.** It now gets only the files, /tmp and /mnt to read (`servicefile::checking_only`, table `CHECKING`, through a new `Grant::Checking`). It gets no windows, settings, packages or swap, so a decoder bug there can open no window. The showing run keeps windows and packages.
+  - **Rename by path after a check by path.** `--check` now also checks each part of the path (`no_links`), and the shell `lstat`s the copy again, its kind and size, just before the rename. /var and /var/wallpaper must be writable by their owner only (said in `gui::wallpaper::STORE` and using-taaj.md).
+  - **Stale copies.** Before each copy the shell sweeps the store of earlier shells' copies: files or links named exactly `new-DIGITS-DIGITS.saving` (`gui::wallpaper::is_store_copy`), removed without following them, and never a directory.
+  - **Long source paths.** The source path went through the setting's checks, so a path over the setting's limit was refused. Only the store's name goes in the setting now; the source may be as long as the file system allows.
+  - using-taaj.md says `wallpaper PATH` waits for the check (up to 30 s).
 - **Memory (low-medium).** Each setting change started another `wallpaper`, and several could decode 32 Mpx pictures at once. Now the shell keeps the one it started last. Starting the next kills it if it still runs, and waits up to a second for it to end. The newest wins. The limits are lower (16 Mpx, with `DECODED_MAX` 64 MiB checked against them when compiled). A thread ends the process after 30 s (`TIME_MAX`).
 - **Packages could pose as the power group (low).** A package's entry named "Lock" sat above the real one and started its own program. `menu_with` now refuses any entry named Lock, Sleep, Restart or Shut down (any case, trimmed). An entry using one of their icons (lock, sleep, restart, power) loses the icon and is kept.
 - **Sealing was promised, not checked (low).** The display now calls MEMORY_SEAL on a wallpaper's memory before mapping it, both `Request::Wallpaper`'s and DESK_PICTURE's, and on the one restored from the hold. MEMORY_SEAL answers Ok for an object that is already sealed, through any handle. One that is not sealed is sealed only if the handle has WRITE and nobody maps it writable. Otherwise the wallpaper is refused (`its wallpaper's memory is not sealed, refused`). Both senders (`Window::wallpaper`, `wallpaper`) already sealed.
@@ -165,6 +172,16 @@ A hand mutant that removed it survived. A press past the desk (a second monitor,
     - `echo hello > /bad.png`, `wallpaper /bad.png`: `not a PNG or JPEG picture - not kept`.
     - `setting set desktop.wallpaper /dusk.png` was refused.
     - No `wallpaper` run was given `files` to change: every run had `files=files.look`, and only the keeping run had `settings=settings.change`.
+- **Round 2c.**
+  - **gui**: 476 lib tests, with the new `only_the_shells_copies_are_swept`. **servicefile**: 75 + 9, with the new `checking_only_gives_the_files_to_read_and_nothing_else` and tmp.look/mnt.look rows in the looking test.
+  - **Hand mutants**: 4 (CHECKING's files made writable, checking given LOOKING, the sweep pattern taking any middle, empty numbers taken). All 4 killed.
+  - **Boots**: gui64-test and quickboot64-test passed.
+  - **The run disk**, two boots:
+    - Hills was kept from Settings and shown after the reboot; `/etc/passwd` was refused.
+    - `wallpaper /m.jpg` (the JPEG mosaic) went to current.jpg. `--check` was given only `files=files.look tmp=tmp.look mnt=mnt.look`.
+    - A 205-byte source path (three 60-letter directories) was copied to current.png, kept and shown.
+    - After that keep, current.jpg was gone: a setting naming it showed `no such file or directory - the drawn wallpaper instead`.
+    - `/bad.png` (text) was refused before any copy, and a setting naming it was refused.
 
 ## Testing note
 

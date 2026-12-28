@@ -91,11 +91,29 @@ pub fn store_file(first: &[u8]) -> Option<&'static str> {
 }
 
 /// The wallpaper's store: the directory the shell's `wallpaper PATH`
-/// copies a person's picture into.
+/// copies a person's picture into. It, and /var above it, must be
+/// writable by their owner only: the checks of what is in it are by
+/// path, and a writer of either could swap a link in between.
 pub const STORE: &str = "/var/wallpaper";
 /// The store's pictures, one for each kind `wallpaper` copies: the
 /// setting names one of them, nothing else in the store.
 pub const STORE_FILES: [&str; 2] = ["/var/wallpaper/current.png", "/var/wallpaper/current.jpg"];
+
+/// The name of the shell's copy in the store while it is checked:
+/// `new-PID-TICKS.saving`, a name of its own.
+pub fn store_copy_name(process: u64, ticks: u64) -> String {
+    alloc::format!("new-{process}-{ticks}.saving")
+}
+
+/// Whether `name` (in the store) has exactly `store_copy_name`'s shape -
+/// a copy an earlier shell left there, to be swept; nothing else is.
+pub fn is_store_copy(name: &str) -> bool {
+    let number = |part: &str| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit());
+    match name.strip_prefix("new-").and_then(|rest| rest.strip_suffix(".saving")) {
+        Some(middle) => matches!(middle.split_once('-'), Some((process, ticks)) if number(process) && number(ticks)),
+        None => false,
+    }
+}
 
 /// Whether a picture at `path` (a `read` path) may be shown from where it
 /// is: inside a public root, or one of the store's files. Every other
@@ -519,6 +537,16 @@ mod tests {
         }
         // As the image crate tells them apart.
         assert_eq!(STORE_FILES.map(|file| file.rsplit('.').next().unwrap()), ["png", "jpg"]);
+    }
+
+    #[test]
+    fn only_the_shells_copies_are_swept() {
+        assert_eq!(store_copy_name(27, 3928), "new-27-3928.saving");
+        assert!(is_store_copy(&store_copy_name(27, 3928)));
+        assert!(is_store_copy(&store_copy_name(0, u64::MAX)));
+        for other in ["current.png", "current.jpg", "new-27-3928.saving.png", "new-27.saving", "new--3.saving", "new-2-.saving", "new-a-1.saving", "xnew-1-2.saving", "new-1-2-3.saving", "new-1-2.savingx", ".saving", "new-1-2", "NEW-1-2.saving"] {
+            assert!(!is_store_copy(other), "{other:?}");
+        }
     }
 
     #[test]

@@ -184,7 +184,9 @@ fn check(path: &str) -> i64 {
         eprintln!("wallpaper: there are no files for it");
         return 1;
     };
-    match decode(&files, path) {
+    // Each part a plain directory, the file a plain file, as the shell
+    // checks again just before it renames it.
+    match no_links(&files, path).and_then(|()| decode(&files, path)) {
         Ok(picture) => {
             log!("{path}: {}x{}, a picture it shows", picture.width, picture.height);
             0

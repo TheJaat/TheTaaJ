@@ -992,9 +992,32 @@ pub const LOOKING: [(&str, &str); 11] = [
     SWAP_NAME,
 ];
 
+/// What `wallpaper --check` - a decoder's run and nothing more - is given
+/// of its manifest's names (round 2c, the shell's `Grant::Checking`): the
+/// files, /tmp and /mnt, to read. No windows, settings, packages or swap:
+/// a bug in the decoder can read what the person may, and do nothing
+/// else.
+pub const CHECKING: [(&str, &str); 6] = [
+    ("files", "files.look"),
+    ("files.look", "files.look"),
+    ("tmp", "tmp.look"),
+    ("tmp.look", "tmp.look"),
+    ("mnt", "mnt.look"),
+    ("mnt.look", "mnt.look"),
+];
+
+/// A manifest's names as `CHECKING` allows them (as `looking_only`).
+pub fn checking_only(names: &[(&'static str, &'static str)]) -> Vec<(&'static str, &'static str)> {
+    allowed(names, &CHECKING)
+}
+
+fn allowed(names: &[(&'static str, &'static str)], table: &[(&'static str, &'static str)]) -> Vec<(&'static str, &'static str)> {
+    names.iter().filter_map(|&(given, from)| table.iter().find(|&&(asked, _)| asked == from).map(|&(_, look)| (given, look))).collect()
+}
+
 /// A manifest's names (each the program's name and the registry's it is
 /// given from) as `LOOKING` allows them: the registry's name made its
 /// read-only one, or the name left out.
 pub fn looking_only(names: &[(&'static str, &'static str)]) -> Vec<(&'static str, &'static str)> {
-    names.iter().filter_map(|&(given, from)| LOOKING.iter().find(|&&(asked, _)| asked == from).map(|&(_, look)| (given, look))).collect()
+    allowed(names, &LOOKING)
 }
