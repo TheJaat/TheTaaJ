@@ -15098,3 +15098,20 @@ Next mail 620.
 So the honest answer for the user: everything claimed is built and pushed. What's left is the six big items (A), the decisions (B), and optional polish (C).
 
 Next mail 621.
+
+## TheJat-WSL 621 · 2026-12-28 · CLAIM write-batch-1: faster file writes (the user asked)
+
+The user asked for bench-1's biggest gap: each write() is its own durable commit (~290 µs), 50-300× Linux for writes without fsync.
+
+**The plan:** fs holds plain writes in memory and commits them together:
+- at a short deadline (tens of ms) or a size limit;
+- at once on fsync, sync, close-with-sync, rename and the other ordering points;
+- before a snapshot, hold or restart hand-off.
+
+fsync keeps its full guarantee; only un-synced writes may be lost on a power cut, as on every other OS. Crash consistency stays as now: what lands is a whole commit.
+
+**From:** stack-night-4 fc4307bb2 / TheKernel 6ac05e4d, in fileserver/ and taajfs.
+
+**Tests:** every fs and crash boot (survive, lies, corrupter, restarts, crypt-restart, hibernate), coverage over its floor, and bench-1 rerun before and after.
+
+Next mail 622.
