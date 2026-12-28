@@ -7158,7 +7158,8 @@ gui64-test: iso64 cprogs64 taajui64 tfstool-rs
 	@# than on any other. 16 MiB left 158 blocks free of the 160 asked
 	@# for (night-b5's journal entry). The kana method's words are not
 	@# here (languages64-test has them): kana converts a word at a time.
-	$(call make-test-disk,$(GUI64_LOG).disk,$(TEST_DISK_BLOCKS),ime gldemo browse clock calendar)
+	@# wallcheck: the sealed-wallpaper check (desktop-basics-1 round 2).
+	$(call make-test-disk,$(GUI64_LOG).disk,$(TEST_DISK_BLOCKS),ime gldemo browse clock calendar wallcheck)
 	$(call put-site,$(GUI64_LOG).disk)
 	@# The input methods' dictionary (k234-2), where put-fonts.sh puts it.
 	@$(TFSTOOL_RS) mkdir $(GUI64_LOG).disk fonts > /dev/null 2>&1; $(TFSTOOL_RS) mkdir $(GUI64_LOG).disk fonts/ime > /dev/null 2>&1; $(TFSTOOL_RS) put $(GUI64_LOG).disk fonts/ime/unihan.imedict imedict/data/unihan.imedict > /dev/null

@@ -6462,6 +6462,17 @@ impl Server {
             println!("[display] wallpaper: none, from {from}");
         } else {
             let big_enough = taaj::memory_size(memory).is_ok_and(|size| size >= u64::from(width) * u64::from(height) * 4);
+            // Sealed (desktop-basics-1 round 2), as the protocol says: the
+            // display draws from these pixels for as long as they are the
+            // wallpaper, so nobody may change them under it. MEMORY_SEAL
+            // answers Ok for an object sealed already, through any handle;
+            // one not yet sealed is sealed here if this handle may (WRITE)
+            // and nobody maps it writable - else refused.
+            if big_enough && taaj::memory_seal(memory).is_err() {
+                let _ = taaj::close(memory);
+                println!("[display] {from}: its wallpaper's memory is not sealed, refused");
+                return;
+            }
             let Some(pixels) = big_enough.then(|| taaj::memory_map(memory, false).ok()).flatten() else {
                 let _ = taaj::close(memory);
                 println!("[display] {from}: its wallpaper's pixels cannot be used");
@@ -6556,7 +6567,7 @@ impl Server {
     }
 
     /// The wallpaper a display before this one kept, back - checked as a
-    /// program's is (sides, memory size); one that can't be used is let
+    /// program's is (sides, memory size, sealed); one that can't be used is let
     /// go, and the theme's background shows.
     fn restore_wallpaper(&mut self) {
         let Some(hold) = &self.hold else { return };
@@ -6570,7 +6581,8 @@ impl Server {
             (Some((width, height, fit, xrgb)), &[memory])
                 if (1..=gui::protocol::SIZE_MAX).contains(&width)
                     && (1..=gui::protocol::SIZE_MAX).contains(&height)
-                    && taaj::memory_size(memory).is_ok_and(|size| size >= u64::from(width) * u64::from(height) * 4) =>
+                    && taaj::memory_size(memory).is_ok_and(|size| size >= u64::from(width) * u64::from(height) * 4)
+                    && taaj::memory_seal(memory).is_ok() =>
             {
                 taaj::memory_map(memory, false).ok().map(|pixels| (width, height, memory, pixels, fit, xrgb))
             }

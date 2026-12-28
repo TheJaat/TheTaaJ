@@ -293,6 +293,11 @@ const KEPT_MAX: usize = 1 << 20;
 enum Grant {
     /// What the lists say.
     Usual,
+    /// What the lists say, but the files (and /tmp) to read only, whatever
+    /// the manifest asks: `wallpaper` showing the kept picture, which may
+    /// change files only when a person keeps one (desktop-basics-1
+    /// round 2). Signed programs only, as Usual.
+    UsualLooking,
     /// The files, to read and to change.
     Files,
     /// The files, to read.
@@ -407,6 +412,10 @@ struct Shell {
     /// loaded at the first program from a file and again whenever
     /// /bin/signed's change stamp moves.
     signed: RefCell<Option<(u64, taaj::signed::Trust)>>,
+    /// The `wallpaper` this shell started last (desktop-basics-1 round
+    /// 2): ended when another is started - the newest wins - so changes
+    /// in a row never leave many decoding at once.
+    wallpaper: Cell<Option<Handle>>,
     disk: Option<Disk>,
     /// The current directory: a resolved path from the root, "" for the
     /// root. Only a name - whether it is still there is found out when
@@ -2300,9 +2309,22 @@ impl Shell {
             return;
         }
         let Ok(Some(image)) = self.program_image("wallpaper") else { return };
+        // The newest wins: one still decoding is ended first (KILL; one
+        // that ended already is only let go).
+        if let Some(previous) = self.wallpaper.take() {
+            let ended = matches!(taaj::object_wait_until(&[previous], 0), Ok(Some(_)));
+            if !ended && taaj::kill(previous).is_ok() {
+                // Waited for, so that two never decode at once.
+                let _ = taaj::object_wait_until(&[previous], taaj::ticks() + abi::TICKS_PER_SECOND);
+                println!("[shell] the kept wallpaper: the one still running ended, the newest wins");
+            }
+            let _ = taaj::close(previous);
+        }
         let arguments: Vec<String> = if boot { alloc::vec![String::from("--boot")] } else { Vec::new() };
-        if let Some(process) = self.start("wallpaper", &arguments, Some(image), Grant::Usual, Output::Screen, Stdin { channel: None, keyboard: false }) {
-            let _ = taaj::close(process);
+        // Its files to read only: it shows what is kept, never changes
+        // a file (`Grant::UsualLooking`).
+        if let Some(process) = self.start("wallpaper", &arguments, Some(image), Grant::UsualLooking, Output::Screen, Stdin { channel: None, keyboard: false }) {
+            self.wallpaper.set(Some(process));
             println!("[shell] the kept wallpaper: wallpaper{} started", if boot { " --boot" } else { "" });
         }
     }
@@ -3734,8 +3756,12 @@ impl Shell {
         // (clang-manifest-1) - and said "started with no names" of a
         // program started with names.
         let (from_manifest, may_cover) = match image {
-            Some(image) if matches!(grant, Grant::Usual) => self.signed_manifest(name, image),
+            Some(image) if matches!(grant, Grant::Usual | Grant::UsualLooking) => self.signed_manifest(name, image),
             _ => (Vec::new(), false),
+        };
+        let looking: Vec<(&str, &str)> = match grant {
+            Grant::UsualLooking => looking_only(&from_manifest),
+            _ => Vec::new(),
         };
         // An extra terminal's shell gets every name this one has but the
         // keys and the screen: its own come as its standard input and
@@ -3760,6 +3786,7 @@ impl Shell {
             Grant::ReadOnly => &[("files", "files.look"), ("tmp", "tmp.look"), ("dev", "dev"), ("proc", "proc"), ("packages", "packages"), servicefile::SWAP_NAME],
             // A program run by name, from the disk: what its manifest says.
             Grant::Usual => &from_manifest,
+            Grant::UsualLooking => &looking,
         };
         // Who may start programs (has "init") may ask for their images
         // too (K216): libc's posix_spawn asks imaged for a dynamic one.
@@ -3823,7 +3850,7 @@ impl Shell {
             // its own limit, and whether it may cover the screen told
             // with it, from its manifest. Not made (no display, the
             // display's table full): the shared `windows`, as before.
-            names if names.contains(&("windows", "windows")) && matches!(grant, Grant::Usual) && self.program_door_maker() => {
+            names if names.contains(&("windows", "windows")) && matches!(grant, Grant::Usual | Grant::UsualLooking) && self.program_door_maker() => {
                 let others: Vec<(&str, &str)> = names.iter().copied().filter(|&given| given != ("windows", "windows")).collect();
                 let given = |names: &[(&str, &str)]| match self.program_door(may_cover) {
                     Some(door) => self.services.give(&label(name), &[("windows", door)], names),
@@ -6458,6 +6485,20 @@ fn mask_channel(mask: u32) -> Option<Handle> {
     }
 }
 
+/// A manifest's names for `Grant::UsualLooking`: as they are, but the
+/// files and /tmp from their read-only names - whatever the manifest
+/// said, "files" is never more than "files.look".
+fn looking_only(names: &[(&'static str, &'static str)]) -> Vec<(&'static str, &'static str)> {
+    names
+        .iter()
+        .map(|&(given, from)| match from {
+            "files" => (given, "files.look"),
+            "tmp" => (given, "tmp.look"),
+            _ => (given, from),
+        })
+        .collect()
+}
+
 fn close_all(handles: impl IntoIterator<Item = Handle>) {
     for handle in handles {
         let _ = taaj::close(handle);
@@ -6524,6 +6565,7 @@ fn main() -> i64 {
         disk: service("disk.look").map(Disk::new),
         look: service("files.look").map(|look| private_root_now(taaj::with_mounts(Files::new(look), mount, true))),
         signed: RefCell::new(None),
+        wallpaper: Cell::new(None),
         directory: RefCell::new(String::new()),
         redirection: RefCell::new(Redirection::default()),
         jobs: RefCell::new(Vec::new()),

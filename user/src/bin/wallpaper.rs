@@ -15,10 +15,22 @@
 //! file service, so it never reads the picture: this program does - the
 //! file read only, at most FILE_MAX bytes; decoded here, in a process of
 //! its own, at most LIMITS' pixels (a picture that says it is bigger is
-//! refused before any of it is decoded) - and gives the display the
-//! pixels in a sealed memory object (`gui::protocol::DeskPicture`), at
-//! most `wallpaper::SENT_MOST` a side. Nothing a window could not do: it
-//! opens no window for it.
+//! refused before any of it is decoded), the whole of it within TIME_MAX
+//! - and gives the display the pixels in a sealed memory object
+//! (`gui::protocol::DeskPicture`), at most `wallpaper::SENT_MOST` a side.
+//! Nothing a window could not do: it opens no window for it.
+//!
+//! Where a kept picture is shown from (round 2): only the public pictures
+//! and the wallpaper's store (`gui::wallpaper::read_shown`), each part of
+//! the path a plain directory and the picture a plain file - no symbolic
+//! link followed. Anyone with `settings.change` may set the setting, and
+//! the boot's run reads with the first shell's rights: any other path
+//! would let them show what they may not read. `wallpaper PATH` reads
+//! PATH with the rights of whoever runs it, and a picture from anywhere
+//! else is copied into the store (`gui::wallpaper::STORE_FILES`) - its
+//! bytes as they were, once they decode - and the setting names the store.
+//! Showing the kept one, the shell gives it its files to read only
+//! (`Grant::UsualLooking`); only keeping one changes a file.
 //!
 //! Who runs it: the first shell at boot (`--boot`), and the shell again
 //! when the display sees the setting change (the Settings window's
@@ -31,7 +43,9 @@
 //!
 //! The log, for the tests: `[wallpaper] PATH: WxH, sent WxH, FIT`,
 //! `[wallpaper] the drawn wallpaper`, `[wallpaper] PATH: WHY - the drawn
-//! wallpaper instead`, `[wallpaper] kept PATH (FIT)`.
+//! wallpaper instead`, `[wallpaper] kept PATH (FIT)`, `[wallpaper] PATH:
+//! copied to STORE-FILE, the store`, `[wallpaper] desktop.wallpaper=...
+//! is not a picture a wallpaper is shown from ...`.
 
 #![no_std]
 #![no_main]
@@ -53,9 +67,19 @@ taaj::program!(main);
 
 /// The biggest file read: a camera's JPEG is a few MiB.
 const FILE_MAX: u64 = 16 << 20;
-/// The biggest picture decoded: 8192 a side, 32 megapixels (128 MiB of
-/// RGBA) - a camera's, not a poster's.
-const LIMITS: Limits = Limits { side: 8192, pixels: 32 * 1024 * 1024 };
+/// The biggest picture decoded: 8192 a side, 16 megapixels - a camera's,
+/// not a poster's (round 2: was 32).
+const LIMITS: Limits = Limits { side: 8192, pixels: 16 * 1024 * 1024 };
+/// The most the decoded picture takes: RGBA, 4 bytes a pixel - 64 MiB.
+/// With the file (FILE_MAX) and the pixels sent (16 MiB at most), the
+/// most this program holds is about 100 MiB, whoever named the picture.
+const DECODED_MAX: u64 = 64 << 20;
+const _: () = assert!(LIMITS.pixels * 4 <= DECODED_MAX);
+/// How long the whole of it may take - the read, the decode, the copy -
+/// before it ends itself: a picture that is slow to decode never keeps a
+/// CPU (and its memory) for long. The shell also ends one still running
+/// when it starts the next.
+const TIME_MAX: u64 = 30 * abi::TICKS_PER_SECOND;
 /// How long settingsd is waited for: it may be busy with its disk.
 const SETTINGS_PATIENCE: u64 = 3 * abi::TICKS_PER_SECOND;
 
@@ -107,8 +131,35 @@ fn set(name: &str, value: &str) -> Result<(), &'static str> {
     ask(abi::settings::SET, &alloc::format!("{name}={value}")).map(|_| ())
 }
 
+/// Whether every part of `path` (absolute) is a plain directory and its
+/// last a plain file, not looked through symbolic links (lstat each): a
+/// link in a public root or the store, made by someone who may write
+/// there, must not lead the boot's run to a file they cannot read.
+fn no_links(files: &Files, path: &str) -> Result<(), &'static str> {
+    let mut at = 0;
+    while let Some(next) = path[at + 1..].find('/').map(|n| n + at + 1) {
+        match files.lstat(&path[..next]) {
+            Ok((Kind::Directory, _)) => {}
+            Ok(_) => return Err("a part of its path is not a directory (a symbolic link?)"),
+            Err(error) => return Err(error.describe()),
+        }
+        at = next;
+    }
+    match files.lstat(path) {
+        Ok((Kind::File, _)) => Ok(()),
+        Ok((Kind::Directory, _)) => Err("it is a directory"),
+        Ok(_) => Err("it is not a plain file (a symbolic link?)"),
+        Err(error) => Err(error.describe()),
+    }
+}
+
 /// The picture in `path`, read whole and decoded.
 fn decode(files: &Files, path: &str) -> Result<Picture, &'static str> {
+    read_and_decode(files, path).map(|(_, picture)| picture)
+}
+
+/// The file in `path`, read whole, and the picture it decodes to.
+fn read_and_decode(files: &Files, path: &str) -> Result<(Vec<u8>, Picture), &'static str> {
     match files.stat(path) {
         Ok((Kind::Directory, _)) => return Err("it is a directory"),
         Ok((_, size)) if size > FILE_MAX => return Err("the file is too big"),
@@ -120,7 +171,8 @@ fn decode(files: &Files, path: &str) -> Result<Picture, &'static str> {
     if bytes.len() as u64 > FILE_MAX {
         return Err("the file is too big");
     }
-    image::decode(&bytes, LIMITS).map_err(|e| e.describe())
+    let picture = image::decode(&bytes, LIMITS).map_err(|e| e.describe())?;
+    Ok((bytes, picture))
 }
 
 /// What is sent of `picture` for `fit` (`gui::wallpaper::to_send`), in
@@ -185,10 +237,11 @@ fn give(picture: Option<(u32, u32, &[u32])>, fit: Fit) -> Result<(), &'static st
 /// drawn one (the display shows it anyway).
 fn apply(boot: bool) -> i64 {
     let choice = match get(SETTING) {
-        Ok(Some(value)) => match gui::wallpaper::read(&value) {
-            Some(choice) => choice,
-            None => {
-                log!("{SETTING}={value:?} is not a picture's path: the drawn wallpaper");
+        Ok(Some(value)) => match gui::wallpaper::read_shown(&value) {
+            Ok(choice) => choice,
+            Err(()) => {
+                // Said once, and the drawn one shown: never read.
+                log!("{SETTING}={value:?} is not a picture a wallpaper is shown from (the samples, /system/share/wallpapers or the store): the drawn wallpaper");
                 Choice::Drawn
             }
         },
@@ -223,7 +276,7 @@ fn apply(boot: bool) -> i64 {
         log!("{path}: there are no files for it");
         return 1;
     };
-    let shown = decode(&files, &path).and_then(|picture| pixels(&picture, fit).map(|sent| (picture.width, picture.height, sent)).ok_or("a picture of no pixels"));
+    let shown = no_links(&files, &path).and_then(|()| decode(&files, &path)).and_then(|picture| pixels(&picture, fit).map(|sent| (picture.width, picture.height, sent)).ok_or("a picture of no pixels"));
     match shown {
         Ok((width, height, (sw, sh, sent))) => match give(Some((sw, sh, &sent)), fit) {
             Ok(()) => {
@@ -258,8 +311,21 @@ fn keep(path: &str, fit: Option<Fit>) -> i64 {
         eprintln!("wallpaper: {path}: not a path a wallpaper can be kept as (absolute, at most {} bytes, no `..`)", gui::wallpaper::PATH_MAX);
         return 1;
     };
-    match decode(&files, &absolute) {
-        Ok(picture) => {
+    let read = read_and_decode(&files, &absolute).and_then(|(bytes, picture)| {
+        // Shown from where it is: a public picture (or the store's
+        // own). Else copied into the store, with this person's rights.
+        if gui::wallpaper::may_show(&absolute) {
+            no_links(&files, &absolute).map(|()| (absolute.clone(), picture))
+        } else {
+            store(&files, &bytes).map(|kept| (String::from(kept), picture))
+        }
+    });
+    match read {
+        Ok((kept, picture)) => {
+            if kept != absolute {
+                log!("{absolute}: copied to {kept}, the store");
+            }
+            let absolute = kept;
             // The fit first: the display gives the picture once both are
             // changed (it waits a moment after a change for the next).
             if let Some(fit) = fit {
@@ -288,6 +354,38 @@ fn keep(path: &str, fit: Option<Fit>) -> i64 {
     }
 }
 
+/// `bytes` - a picture that decodes - as the store's picture: written
+/// beside it and renamed over it, so the boot never reads half of one;
+/// the store's picture of the other kind removed. Which file it is.
+fn store(files: &Files, bytes: &[u8]) -> Result<&'static str, &'static str> {
+    use gui::wallpaper::{STORE, STORE_FILES};
+    let (kept, other) = match image::kind(bytes) {
+        Some(image::Kind::Png) => (STORE_FILES[0], STORE_FILES[1]),
+        Some(image::Kind::Jpeg) => (STORE_FILES[1], STORE_FILES[0]),
+        None => return Err("not a picture"),
+    };
+    let parent = &STORE[..STORE.rfind('/').unwrap_or(0)];
+    for directory in [parent, STORE] {
+        match files.lstat(directory) {
+            Ok((Kind::Directory, _)) => {}
+            Ok(_) => return Err("the wallpaper's store is not a directory"),
+            Err(_) => files.make_directory(directory).map_err(|e| e.describe())?,
+        }
+    }
+    let saving = alloc::format!("{kept}.saving");
+    // Whatever has the name already removed first - a symbolic link put
+    // there would have the write follow it, into a file of this person's
+    // that someone else chose. `remove` takes the link, not its target.
+    let _ = files.remove(&saving);
+    files.write(&saving, bytes).map_err(|e| e.describe())?;
+    if let Err(error) = files.rename(&saving, kept) {
+        let _ = files.remove(&saving);
+        return Err(error.describe());
+    }
+    let _ = files.remove(other);
+    Ok(kept)
+}
+
 fn keep_fit(fit: Fit) -> i64 {
     match set(FIT_SETTING, fit.word()) {
         Ok(()) => {
@@ -307,6 +405,16 @@ fn usage() -> i64 {
 }
 
 fn main() -> i64 {
+    // TIME_MAX, kept by a thread of its own: the process ended, whatever
+    // the decode is doing.
+    let _watch = taaj::thread::spawn(|| {
+        let end = taaj::ticks() + TIME_MAX;
+        while taaj::ticks() < end {
+            taaj::sleep(end - taaj::ticks());
+        }
+        log!("still at work after {} s: ended", TIME_MAX / abi::TICKS_PER_SECOND);
+        taaj::exit(3);
+    });
     let arguments = taaj::arguments();
     let words: Vec<&str> = arguments.iter().map(String::as_str).collect();
     match words[..] {

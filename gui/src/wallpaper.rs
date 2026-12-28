@@ -10,7 +10,9 @@
 //! The kept wallpaper (desktop-basics-1) may also be fitted - all of it
 //! shown, as big as fits, the drawn wallpaper round it - or centred at
 //! its own size (`Fit`, `place`). Which picture and how are two
-//! settings, `SETTING` and `FIT_SETTING`, read here as untrusted text:
+//! settings, `SETTING` and `FIT_SETTING`, read here as untrusted text
+//! - and the picture shown only from `PUBLIC_ROOTS` or the `STORE`
+//! (`read_shown`, round 2):
 //! `wallpaper` (the program) reads the file, decodes it - in its own
 //! process, never the display's - and gives the display the pixels
 //! (`protocol::DeskPicture`).
@@ -56,13 +58,55 @@ pub const PATH_MAX: usize = 200;
 /// other picture is kept with `wallpaper PATH` (the shell's).
 pub const SAMPLES: [(&str, &str); 3] = [("Hills", "/Samples/Pictures/hills.png"), ("Dusk", "/Samples/Pictures/dusk.png"), ("TheTaaJ", "/Samples/Pictures/taaj.png")];
 
-/// What Settings shows for `value` (`SETTING`'s, read untrusted): "drawn",
-/// a sample's word, or the picture's file name.
+/// The places a kept wallpaper is shown from (desktop-basics-1 round
+/// 2): public pictures anyone may see - the samples, and pictures the
+/// signed packages carry in /system - and the wallpaper's store.
+///
+/// Why: `SETTING` may be changed by anyone with `settings.change`, and
+/// the picture is read at every boot by `wallpaper` started from the
+/// first shell, which may read the whole disk. Were any path taken, a
+/// program allowed to change settings but not to read
+/// /home/ann/secret.png could name it and have the first shell's rights
+/// put it on the screen - a confused deputy. So the boot and every
+/// change read only from these; a person's own picture is copied into
+/// the store first by `wallpaper PATH`, run with that person's rights
+/// (so it reads only what they may), and the setting then names the
+/// store.
+pub const PUBLIC_ROOTS: [&str; 2] = ["/Samples/Pictures/", "/system/share/wallpapers/"];
+/// The wallpaper's store: the directory `wallpaper PATH` copies a
+/// person's picture into.
+pub const STORE: &str = "/var/wallpaper";
+/// The store's pictures, one for each kind `wallpaper` copies: the
+/// setting names one of them, nothing else in the store.
+pub const STORE_FILES: [&str; 2] = ["/var/wallpaper/current.png", "/var/wallpaper/current.jpg"];
+
+/// Whether a picture at `path` (a `read` path) may be shown from where it
+/// is: inside a public root, or one of the store's files. Every other
+/// path is refused, and the drawn wallpaper shown.
+pub fn may_show(path: &str) -> bool {
+    STORE_FILES.contains(&path) || PUBLIC_ROOTS.iter().any(|root| path.len() > root.len() && path.starts_with(root))
+}
+
+/// `SETTING`'s value as the boot and the display's changes take it:
+/// `read`, then only a picture that `may_show`. Err(()) for a value that
+/// is no picture's path, or one outside those places.
+pub fn read_shown(value: &str) -> Result<Choice, ()> {
+    match read(value) {
+        Some(Choice::Drawn) => Ok(Choice::Drawn),
+        Some(Choice::Picture(path)) if may_show(&path) => Ok(Choice::Picture(path)),
+        _ => Err(()),
+    }
+}
+
+/// What Settings shows for `value` (`SETTING`'s, read untrusted): "drawn"
+/// - for a value that is not shown too (`read_shown`) - a sample's word,
+/// "your picture" for the store's, or the picture's file name.
 pub fn shown(value: Option<&str>) -> String {
-    match value.map_or(Some(Choice::Drawn), read) {
-        Some(Choice::Drawn) | None => String::from("drawn"),
-        Some(Choice::Picture(path)) => match SAMPLES.iter().find(|(_, sample)| *sample == path) {
+    match value.map_or(Ok(Choice::Drawn), read_shown) {
+        Ok(Choice::Drawn) | Err(()) => String::from("drawn"),
+        Ok(Choice::Picture(path)) => match SAMPLES.iter().find(|(_, sample)| *sample == path) {
             Some((word, _)) => String::from(*word),
+            None if STORE_FILES.contains(&path.as_str()) => String::from("your picture"),
             None => String::from(path.rsplit('/').next().unwrap_or(&path)),
         },
     }
@@ -413,14 +457,55 @@ mod tests {
         }
     }
     #[test]
+    fn only_public_pictures_and_the_store_are_shown() {
+        for good in ["/Samples/Pictures/hills.png", "/Samples/Pictures/more/sea.jpg", "/system/share/wallpapers/sea.jpg", "/var/wallpaper/current.png", "/var/wallpaper/current.jpg"] {
+            assert!(may_show(good), "{good:?}");
+            assert_eq!(read_shown(good), Ok(Choice::Picture(String::from(good))), "{good:?}");
+        }
+        // A person's file, the whole disk's, something else in the store
+        // or beside it, a root alone, a root's look-alike: refused.
+        for bad in [
+            "/home/ann/secret.png",
+            "/etc/shadow",
+            "/var/wallpaper/other.png",
+            "/var/wallpaper/current.png.saving",
+            "/var/wallpaper",
+            "/var/wallpaperx/current.png",
+            "/Samples/Pictures/",
+            "/Samples/Pictures",
+            "/Samples/Picturesx/a.png",
+            "/Samples/a.png",
+            "/system/share/wallpapers/",
+            "/system/share/wallpapersx/a.png",
+            "/samples/pictures/hills.png",
+        ] {
+            assert!(!may_show(bad), "{bad:?}");
+            assert_eq!(read_shown(bad), Err(()), "{bad:?}");
+        }
+        // A `..` out of a root is refused by `read` before the root is
+        // looked at.
+        assert_eq!(read_shown("/Samples/Pictures/../../home/ann/secret.png"), Err(()));
+        assert_eq!(read_shown("drawn"), Ok(Choice::Drawn));
+        assert_eq!(read_shown(""), Ok(Choice::Drawn));
+        assert_eq!(read_shown("not a path"), Err(()));
+        for file in STORE_FILES {
+            assert!(file.starts_with(STORE) && file[STORE.len()..].starts_with('/'));
+        }
+    }
+
+    #[test]
     fn settings_names_the_kept_wallpaper_shortly() {
         assert_eq!(shown(None), "drawn");
         assert_eq!(shown(Some("drawn")), "drawn");
         assert_eq!(shown(Some("../etc")), "drawn", "a value that cannot be read is the drawn one");
         assert_eq!(shown(Some(SAMPLES[1].1)), SAMPLES[1].0);
-        assert_eq!(shown(Some("/home/ann/sea.jpg")), "sea.jpg");
+        assert_eq!(shown(Some("/home/ann/sea.jpg")), "drawn", "not shown from there");
+        assert_eq!(shown(Some("/system/share/wallpapers/sea.jpg")), "sea.jpg");
+        assert_eq!(shown(Some(STORE_FILES[0])), "your picture");
+        assert_eq!(shown(Some(STORE_FILES[1])), "your picture");
         for (word, path) in SAMPLES {
             assert_eq!(read(path), Some(Choice::Picture(String::from(path))), "{word}");
+            assert!(may_show(path), "{word}");
             assert!(word.len() <= 8, "fits its button");
         }
     }

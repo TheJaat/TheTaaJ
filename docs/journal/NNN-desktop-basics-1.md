@@ -31,15 +31,15 @@ The user tried the run disk in VMware and asked six things. Five are this step:
 
 ### The kept wallpaper (gui/src/wallpaper.rs, protocol.rs, user/src/bin/wallpaper.rs, display.rs, settings.rs)
 
-- **Two settings.** `desktop.wallpaper` is `drawn` (or nothing kept: the default) or an absolute path. `desktop.wallpaper-fit` is `fill` (the default, as other desktops: no bars), `fit` or `centre`. Both are read as untrusted text (`Choice::read`, `Fit::read`).
-- **Decoded outside the display.** The display has no file service, and a picture is a parser's input. `wallpaper` reads the file (16 MiB at most), decodes it (8192 a side, 32 Mpx), crops or scales it to at most 2048 a side (`to_send`), and gives the display XRGB8888 pixels in a sealed memory object with `DeskPicture` (10 bytes: sides and fit). No window is opened. The display takes the message on any door a window may be opened through, checks that the memory holds the pixels, and draws with `place`. Any window can already send `Request::Wallpaper`, so this is no new right. Anything wrong (gone, not a picture, too big) and `wallpaper` gives the drawn one again, and says why in its log.
+- **Two settings.** `desktop.wallpaper` is `drawn` (or nothing kept: the default) or an absolute path - since the second review only one in a public place or the store (Bugs, 7). `desktop.wallpaper-fit` is `fill` (the default, as other desktops: no bars), `fit` or `centre`. Both are read as untrusted text (`Choice::read`, `Fit::read`).
+- **Decoded outside the display.** The display has no file service, and a picture is a parser's input. `wallpaper` reads the file (16 MiB at most), decodes it (8192 a side, 16 Mpx since the second review; 30 s at most), crops or scales it to at most 2048 a side (`to_send`), and gives the display XRGB8888 pixels in a sealed memory object with `DeskPicture` (10 bytes: sides and fit). No window is opened. The display takes the message on any door a window may be opened through, checks that the memory holds the pixels and is sealed, and draws with `place`. Any window can already send `Request::Wallpaper`, so this is no new right. Anything wrong (gone, not a picture, too big) and `wallpaper` gives the drawn one again, and says why in its log.
 - **Who runs it.** The first shell at boot (`wallpaper --boot`: nothing for the drawn one). And the shell again when the display sees either setting change: `!wallpaper`, half a second after the last change, so that a picture and its fit set together are one run. So setting it is enough: the Settings page, `setting set`, or `wallpaper PATH [fit]`, which decodes the file first so a file that is not a picture is never kept.
 - **Kept across a display restart.** The hold now keeps 10 bytes (sides, fit, XRGB). A display before this kept 8, still read as a filled window picture.
 - **Settings.** A row Desktop / Wallpaper opens a page: Drawn or the three sample pictures (`gui::wallpaper::SAMPLES`), and Fill, Fit, Centre. Each is written to settingsd as the Voice page writes. The window grew 45 pixels (688, within 1024x768 under the panel). The shorter heights tighten, host-tested at 688, 536 and 416.
 
 ### Samples (tools/make-samples.py, tools/put-samples.sh, apps.rs, shell.rs, fileman.rs)
 
-- **Made, not downloaded.** Standard-library Python: two 1920x1080 PNGs (green hills and a sun; dusk over the sea), TheTaaJ's mark (512x512 PNG), a 640x360 JPEG mosaic (make-test-avi's DC-only encoder), two WAV tunes (16-bit mono 22050 Hz: 20 s and 8 s), and a 6 s 320x240 Motion JPEG AVI with sound. 1,722,402 bytes in all. The script fails if the total passes 5 MB. The same bytes on every host: no time, and a fixed seed.
+- **Made, not downloaded.** Standard-library Python: two 1920x1080 PNGs (green hills and a sun; dusk over the sea), TheTaaJ's mark (512x512 PNG), a 640x360 JPEG mosaic (make-test-avi's DC-only encoder), two WAV tunes (16-bit mono 22050 Hz: 20 s and 8 s), and a 6 s 320x240 Motion JPEG AVI with sound. 1,722,402 bytes in all. The script fails if the total passes 5 MB. Every pixel, sample and frame is the same on every host: no time, and a fixed seed. The PNGs' compressed bytes are the host zlib's, so another zlib may give other bytes for the same pictures; the WAVs, the AVI and the JPEG are written byte by byte.
 - **On the run disk** in `/Samples/{Pictures,Music,Videos}` (`make samples`, a run-disk prerequisite).
 - **Opened from the desk.** An entry may `open` a path instead of starting a program: absolute, at most 56 characters (`abi::stream::LAUNCH_PATH_MAX`, what the terminal's 64-byte LAUNCH carries), with no blank, quote, backslash or dot part. `name` must be given, and both `program` and `open` is refused. The display sends the path as a LAUNCH, and the shell opens it as a Ctrl+clicked path (`open_clicked`): a folder in Files. The optional Samples entry shows where the first shell finds `/Samples` (`desktop.installed`, which now carries that path too). It is also a desk icon.
 - **Files opens files.** Enter, a click on the chosen row, or the right button's Open on a file starts its kind's program through init (`uses init`), as `search` does, with that program's own rights: a picture in `view`, a WAV in `player`, an AVI in `video` (new in `opener`), a page in `browse`, anything else in `edit`. Before this, Files only went into folders.
@@ -82,13 +82,26 @@ A hand mutant that removed it survived. A press past the desk (a second monitor,
 - **A setting changed again and again started `wallpaper` again and again.** Each run decodes up to 32 Mpx, and the half-second wait only moved with each change. Now at most one run every 3 s (`WALLPAPER_EVERY`).
 - **The question or the desk's menu could be left taking the keys out of sight**, under a window covering the screen (Super+F) or after the lock. A Shut down still focused after the passphrase would take the next Enter. Both are now closed when a window covers the screen and when the system's screen or the lock comes up (`drop_overlays`).
 - **Smaller.** "Cannot suspend" was asked again at each of the next menu openings; once answered it is never asked again. `DeskPicture`'s doc said "the screen's format"; it is XRGB8888, converted by the display. `make samples` runs Python with `-B`, so no `__pycache__` is left in tools/.
-- **Noted, not changed.** Files' `uses init` lets it start any program with that program's own rights, as `search` does. `taaj::start` looks in `/` before `/bin`, as for search, and does not look in `/system/bin`: a package's player is opened by the shell's Ctrl+click but not by Files. Anything that may write `desktop.wallpaper` makes `wallpaper` show a picture it can read; it only shows it.
+- **Noted, not changed.** Files' `uses init` lets it start any program with that program's own rights, as `search` does. `taaj::start` looks in `/` before `/bin`, as for search, and does not look in `/system/bin`: a package's player is opened by the shell's Ctrl+click but not by Files. What may write `desktop.wallpaper` was a confused deputy at first: Bugs, 7.
 
 ### 6. Found by the run-disk boot at 1920x1080
 
 - **`wallpaper /Samples/Pictures/hills.png` refused its own path.** The program said `not a path a wallpaper can be kept as`. `Files::resolve` gives a path without its leading `/` ("Samples/Pictures/hills.png"), which the setting refuses. It is now made whole with `path::display`, as Files does for its start.
 - **Cut words in the pixel font.** The desk's menu showed "Change wallpape..." and "Arrange icons b...". The question showed "work not save..." and a "Shut ..." button. The host tests had measured labels at 8 pixels a character; the pixel font is 12. The menu is now 344 wide and the buttons 128. The question's detail goes on two lines, split after its colon (`Confirm::detail_lines`). The tests now measure every label, line and button with `look::Chrome` in both faces, for 0 to 999 windows.
 - **The log said "1 windows open".** Now "1 window open".
+
+### 7. Found by the second review (round 2)
+
+- **The wallpaper's path was a confused deputy (medium).** Anyone given `settings.change` - a package's program among them - could set `desktop.wallpaper` to any absolute path. At every boot the first shell, which may read the whole disk, started `wallpaper`, which read that file with the shell's rights and put it on the screen. So a program allowed to change settings but not to read `/home/ann/secret.png` could have it shown (and screenshotted, or read back by anything that may look at the screen).
+  - **The threat model now.** The setting is untrusted text from anyone with `settings.change`. The boot's run and the display's re-runs read only what everyone may see anyway: the public pictures (`/Samples/Pictures/`, `/system/share/wallpapers/`) and the wallpaper's store (`/var/wallpaper/current.png` or `.jpg`, nothing else in it) - `gui::wallpaper::may_show`/`read_shown`. Any other value is refused, logged, and the drawn wallpaper shown. Each part of the path is `lstat`ed: a plain directory, then a plain file. So a symbolic link put in a public place or the store by someone who may write there does not lead the boot's run to a file they cannot read.
+  - **A picture of one's own** is copied into the store by `wallpaper PATH`, run by that person. It reads PATH with their rights only, so it reads what they may. It decodes the file first, writes the bytes beside the store's file, renames them over it, and removes the other kind's file. The setting then names the store. Settings offers only the samples, which are public.
+  - **Rights.** The manifest now asks for the files to change (`uses files`), for the copy. When the shell starts it to show the kept picture (at boot, and on the display's LAUNCH_DESKTOP "wallpaper"), it uses a new grant, `Grant::UsualLooking`: the manifest's names (signed programs only, as `Usual`), with `files` and `tmp` from their read-only names. The process that decodes at boot can change no file.
+  - **Left.** A person who may write the store or a public place may show their own picture to whoever is at the screen. That is no more than any window's `Request::Wallpaper`. Between the `lstat`s and the read a writer of those places could swap in a link: a race window of one file read, at boot. Hard links made by such a writer to a file they cannot read are the file system's question (TaajFS's link rules), not this program's.
+- **Memory (low-medium).** Each setting change started another `wallpaper`, and several could decode 32 Mpx pictures at once. Now the shell keeps the one it started last. Starting the next kills it if it still runs, and waits up to a second for it to end. The newest wins. The limits are lower (16 Mpx, with `DECODED_MAX` 64 MiB checked against them when compiled). A thread ends the process after 30 s (`TIME_MAX`).
+- **Packages could pose as the power group (low).** A package's entry named "Lock" sat above the real one and started its own program. `menu_with` now refuses any entry named Lock, Sleep, Restart or Shut down (any case, trimmed). An entry using one of their icons (lock, sleep, restart, power) loses the icon and is kept.
+- **Sealing was promised, not checked (low).** The display now calls MEMORY_SEAL on a wallpaper's memory before mapping it, both `Request::Wallpaper`'s and DESK_PICTURE's, and on the one restored from the hold. MEMORY_SEAL answers Ok for an object that is already sealed, through any handle. One that is not sealed is sealed only if the handle has WRITE and nobody maps it writable. Otherwise the wallpaper is refused (`its wallpaper's memory is not sealed, refused`). Both senders (`Window::wallpaper`, `wallpaper`) already sealed.
+- **The IDL.** `idl/window.idl`'s Launch said 1 to TITLE_MAX bytes: it is LAUNCH_MAX (56) since round 1. DESK_PICTURE (kind 7) was missing: it is a reply on "windows" now, and `idl/abi.lock` gained its line under window 1. A new message is no changed layout, so the version stays. `make idl-check` passes.
+- **Docs.** apps.rs named `abi::stream::LAUNCH_POWER`, which does not exist: it is LAUNCH_DESKTOP. make-samples.py claimed the same bytes on every host: the PNGs depend on zlib, so it now says the pixels are the same.
 
 ## Tests
 
@@ -122,6 +135,17 @@ A hand mutant that removed it survived. A press past the desk (a second monitor,
   - NetSurf's welcome page with "Search with DuckDuckGo Lite".
   
   Not tried: a search sent to DuckDuckGo over the network.
+- **Round 2 (the second review's fixes).**
+  - **gui**: 474 lib tests. New: `only_public_pictures_and_the_store_are_shown` (`may_show`/`read_shown`: the samples, a package's, both store files; refused: a home file, /etc, other names in or beside the store, a root alone, look-alike roots, case, `..` out of a root); `shown` for refused and store values; `no_entry_file_may_pose_as_the_power_group` (every power name in any case refused; power icons let go; the group's names and icons once each after `with_power`).
+  - **servicefile**: 73 + 9 (the manifests, with `wallcheck` and the wallpaper's `uses files`). `make idl-check` passes.
+  - **Hand mutants**: 12 on the new logic (`may_show` always true, without its length check, the whole store directory, roots without their `/`; `read_shown` without `may_show`, Drawn refused; `shown` not using `read_shown`, without "your picture"; the power-name match exact-case or never; the icon check never, the icon kept). All 12 killed.
+  - **Boots** (KVM): gui64-test, screen64-test and quickboot64-test passed. gui64-test now also runs `wallcheck`: `[display] wallpaper: its wallpaper's memory is not sealed, refused`, then `wallpaper 2x2 (fill), from wallpaper` and `wallpaper: none, from wallpaper`. Its log shows the boot's run given `files=files.look`.
+  - **The run disk at 1920x1080**, two boots of one disk:
+    - Settings, Desktop, Wallpaper, Hills (`asked: wallpaper Hills`), then `[wallpaper] /Samples/Pictures/hills.png: 1920x1080, sent 1920x1080, fill`, then poweroff.
+    - The second boot showed Hills from `--boot`.
+    - `setting set desktop.wallpaper /etc/passwd` was refused (`is not a picture a wallpaper is shown from`), and the drawn wallpaper shown.
+    - `cp` of dusk.png to `/dusk.png`, then `wallpaper /dusk.png`: `copied to /var/wallpaper/current.png, the store`, then shown from the store. That run was given `files` (a person's run); every showing run was given `files=files.look`.
+    - `setting set desktop.wallpaper /dusk.png` was refused.
 
 ## Testing note
 
@@ -130,7 +154,8 @@ cd gui && cargo test --release
 cd kernel/abi && cargo test --release
 cd devices && cargo test --release
 cd servicefile && cargo test --release
-make gui64-test screen64-test quickboot64-test boot64-test
+make idl-check
+make gui64-test screen64-test quickboot64-test boot64-test   # gui64 runs wallcheck: an unsealed wallpaper refused
 make netsurf64            # the patch applies and builds
 make run-iso64 run-disk   # /Samples, wallpaper, NetSurf with DuckDuckGo Lite
 ```
@@ -140,5 +165,7 @@ By hand on the run disk:
 - The menu's foot has Lock, Sleep (QEMU and most PCs), Restart and Shut down. Shut down asks, and Escape keeps working.
 - A right click on the desk opens its menu.
 - Settings, Desktop, Wallpaper, Hills: the desk shows the picture at once, and again after a reboot.
+- `setting set desktop.wallpaper /etc/passwd`: refused, the drawn wallpaper shown (`log -s wallpaper` says why).
+- `cp /Samples/Pictures/dusk.png /dusk.png`, `wallpaper /dusk.png`: copied to /var/wallpaper/current.png and shown; `setting set desktop.wallpaper /dusk.png`: refused.
 - The Samples icon opens /Samples in Files; Enter on a file opens it in its player.
 - NetSurf's welcome page searches DuckDuckGo Lite.

@@ -8,8 +8,12 @@ and its wallpaper to show.
 
 Writes OUT_DIR/Pictures/{hills,dusk,taaj}.png and mosaic.jpg,
 OUT_DIR/Music/{chimes,steps}.wav and OUT_DIR/Videos/bounce.avi - under
-5 MB in all (checked). Every byte is computed: the same files on every
-host (no time, no randomness but a fixed seed).
+5 MB in all (checked). Every pixel, sample and frame is computed - no
+time, no randomness but a fixed seed - so what they show and play is the
+same on every host. The PNGs' compressed bytes are what the host's zlib
+makes of those pixels: another zlib may pack them differently (the
+pictures the same); the WAVs, the AVI and the JPEG are written byte by
+byte here, the same everywhere.
 
 The pictures are PNGs (zlib, each row filtered "Up" so a smooth sky
 packs small) at 1920x1080 and 512x512; the JPEG is the DC-only kind

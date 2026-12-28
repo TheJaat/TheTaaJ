@@ -345,7 +345,7 @@ impl Entry {
 /// what the shell's `poweroff`, `reboot` and `suspend` do, and the
 /// display's own lock (Ctrl+Alt+L). The display does each - Lock itself,
 /// the rest by asking its terminal's shell, as the menu's programs are
-/// asked for (abi::stream::LAUNCH_POWER) - so the menu has no right of
+/// asked for (abi::stream::LAUNCH_DESKTOP) - so the menu has no right of
 /// its own to switch the machine off. Restart and Shut down ask first
 /// (`confirms`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -397,7 +397,7 @@ impl Power {
     }
 
     /// The shell's command that does it - the word after
-    /// abi::stream::LAUNCH_POWER; None for Lock, the display's own.
+    /// abi::stream::LAUNCH_DESKTOP; None for Lock, the display's own.
     pub fn command(self) -> Option<&'static str> {
         match self {
             Power::Lock => None,
@@ -646,7 +646,20 @@ pub fn menu(builtin: &[(&str, &str)], packaged: &[(&str, &[u8])]) -> Menu {
 /// kept), as is one whose program is not there.
 pub fn menu_with(builtin: &[(&str, &str)], packaged: &[(&str, &[u8])], optional: &[(&str, &str)], present: impl Fn(&str) -> bool) -> Menu {
     let mut built = Menu::default();
-    let add = |built: &mut Menu, place: String, entry: Entry| {
+    let add = |built: &mut Menu, place: String, mut entry: Entry| {
+        // The power group's names and icons are its own (round 2): they
+        // are added at the foot (`with_power`), after this, so no entry
+        // file - a package's above all - may pose as Lock or Shut down
+        // and start its own program where the person meant to lock the
+        // screen. The name is refused; a power icon is let go.
+        if let Some(power) = Power::ALL.into_iter().find(|power| power.name().eq_ignore_ascii_case(entry.name.trim())) {
+            built.skipped.push(format!("{place}: \"{}\" ({}) is the power group's own name, as {}", entry.name, entry.program, power.name()));
+            return;
+        }
+        if entry.icon.as_deref().is_some_and(|icon| Power::ALL.iter().any(|power| power.icon() == icon)) {
+            built.skipped.push(format!("{place}: the icon \"{}\" of \"{}\" is the power group's own: not shown", entry.icon.as_deref().unwrap_or_default(), entry.name));
+            entry.icon = None;
+        }
         let clash = built.entries.iter().find(|e| e.key() == entry.key() || e.name.eq_ignore_ascii_case(&entry.name));
         if let Some(earlier) = clash {
             built.skipped.push(format!("{place}: \"{}\" ({}) is listed already, as \"{}\" ({})", entry.name, entry.program, earlier.name, earlier.program));
@@ -1076,6 +1089,30 @@ mod tests {
         let entry = parse(b"name Shut down\nprogram poweroff\ncategory power\npower yes\n").unwrap();
         assert_eq!((entry.power, entry.category), (None, Category::Other));
     }
+    #[test]
+    fn no_entry_file_may_pose_as_the_power_group() {
+        let names = ["Lock", "lock", "SLEEP", "Restart", "shut down", "Shut Down", " Lock"];
+        let files: Vec<(String, String)> = names.iter().enumerate().map(|(n, name)| (alloc::format!("fake{n}.entry"), alloc::format!("name {name}\nprogram fake{n}\n"))).collect();
+        let packaged: Vec<(&str, &[u8])> = files.iter().map(|(file, text)| (file.as_str(), text.as_bytes())).collect();
+        let built = menu(&[("notes.entry", "name Notes\nprogram notes\n")], &packaged);
+        assert!(built.entries.iter().all(|e| e.program == "notes"), "{:?}", built.entries);
+        let refused = built.skipped.iter().filter(|why| why.contains("the power group's own name")).count();
+        // " Lock" is trimmed by the parser or here: either way refused.
+        assert_eq!(refused + usize::from(built.entries.iter().any(|e| e.name.trim() == "Lock")), names.len(), "{:?}", built.skipped);
+        // Its icons are let go, the entry kept; another word is fine.
+        let built = menu(&[], &[("bat.entry", b"name Battery\nprogram battery\nicon power\n"), ("dim.entry", b"name Dim\nprogram dim\nicon sleep\n"), ("locker.entry", b"name Locker\nprogram locker\nicon notes\n")]);
+        let icons: Vec<(&str, Option<&str>)> = built.entries.iter().map(|e| (e.name.as_str(), e.icon.as_deref())).collect();
+        assert_eq!(icons, [("Battery", None), ("Dim", None), ("Locker", Some("notes"))]);
+        assert_eq!(built.skipped.iter().filter(|why| why.contains("the power group's own: not shown")).count(), 2);
+        // And with the group added, each power name is there once - the
+        // group's.
+        let rows = with_power(built.entries, 15, true);
+        for power in Power::ALL {
+            assert_eq!(rows.iter().filter(|e| e.name.eq_ignore_ascii_case(power.name())).count(), 1, "{power:?}");
+            assert_eq!(rows.iter().filter(|e| e.icon.as_deref() == Some(power.icon())).count(), 1, "{power:?}");
+        }
+    }
+
     #[test]
     fn an_entry_may_open_a_path_in_place_of_a_program() {
         let entry = parse(b"name Samples\nopen /Samples\nicon files\ncategory accessories\n").unwrap();
