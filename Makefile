@@ -4902,7 +4902,11 @@ user-armv7: $(CRYPTO_C_DIR)/armv7/libtaaj_audited.a user-files-check
 C_ARMV7_BIN       = $(BUILD_DIR)/c-armv7
 LIBC_ARMV7_RUST   = $(LIBC_DIR)/target/$(USER_ARMV7_TARGET)/release/libc.a
 LIBC_C_ARMV7      = $(LIBC_C_X86)
-TAAJ_ARMV7_CFLAGS = --target=armv7a-none-eabihf -march=armv7-a -mfpu=vfpv3-d16 -mfloat-abi=hard -marm \
+# -mtp=cp15 said, not left to clang (K175, stack-night-5): clang 21 and
+# later read TPIDRURO by `mrc` for ARMv7 by themselves, but clang 18 -
+# MaK-WSL's 18.1.3 and Ubuntu 24.04's - calls __aeabi_read_tp, which
+# nothing here defines, and ctls's link failed.
+TAAJ_ARMV7_CFLAGS = --target=armv7a-none-eabihf -march=armv7-a -mfpu=vfpv3-d16 -mfloat-abi=hard -marm -mtp=cp15 \
                     -std=c11 -O2 -Wall -Wextra -Werror -ffreestanding -fno-ident \
                     $(TAAJ_STACK_FLAGS) -fPIE \
                     -nostdlibinc -isystem $(LIBC_DIR)/include

@@ -25,7 +25,9 @@
 //!
 //! Run by itself it just does all that and exits with 0. On RISC-V,
 //! where the kernel cannot step a program or set its slots, it only
-//! exits with 0.
+//! exits with 0 - and so on the 32-bit CPUs (K175: i686 and ARMv7, whose
+//! user builds take every program; with no `_start` of its own there,
+//! the link warned that it had none and made a program with no entry).
 
 #![no_std]
 #![no_main]
@@ -189,6 +191,49 @@ stepee_watched:
     .global stepee_ss
 stepee_ss:
     .quad   0
+"#
+);
+
+// i686 (K175): exit(0) - the call's number (EXIT, 0) in eax, its six
+// arguments a block of zeros on the stack whose address is in ebx
+// (user's syscall6 says the convention).
+#[cfg(target_arch = "x86")]
+core::arch::global_asm!(
+    r#"
+    .section .text._start, "ax"
+    .balign 16
+    .global _start
+_start:
+    xor     eax, eax
+    .rept   12
+    push    eax
+    .endr
+    mov     ebx, esp
+    int     0x80
+    ud2
+"#
+);
+
+// ARMv7 (K175): exit(0) - the number (EXIT, 0) in r7, r0 the address of
+// the six arguments, a block of zeros on the stack.
+#[cfg(target_arch = "arm")]
+core::arch::global_asm!(
+    r#"
+    .section .text._start, "ax"
+    .balign 16
+    .global _start
+_start:
+    mov     r0, #0
+    mov     r1, #0
+    mov     r2, #0
+    mov     r3, #0
+    push    {{r0-r3}}
+    push    {{r0-r3}}
+    push    {{r0-r3}}
+    mov     r0, sp
+    mov     r7, #0
+    svc     #0
+    udf     #0
 "#
 );
 
