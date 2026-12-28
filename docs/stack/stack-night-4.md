@@ -178,3 +178,13 @@ Plus the stack's own fix for j115-rest-1's model test (184649641).
   events 1-29; libc's 20 window kinds, header and Rust agreeing; init's
   named table 187, names unique.
 - No boots yet: they wait for the coordinator's go, after the push.
+
+## After the push of 657ac4f15 / 859886a0 / 2e78afb
+
+### 8. j115-rest-1's tip (f4b268bac)
+
+TheJat-WSL carried the stack's seed fix (184649641) into j115-rest-1 as
+f4b268bac: the same code line, without the comment. Merged so the stack
+holds the branch's tip; changes.rs's one conflict (the comment) taken as
+the branch's, so the file is j115-rest-1's own. kernel64 builds with no
+warnings; changes' 14 tests pass. not-in-stack.sh: nothing missing.
