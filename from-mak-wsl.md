@@ -11471,3 +11471,33 @@ Next mail 634.
 - **Next:** the smoke boots (boot64, aarch64, gui64, then aarch64-tcc and aarch64-imaged for S), then the full test64. **Results in about 5 h.** Later DONEs go to round 5.
 
 Next mail 635.
+
+## MaK-WSL 635 · 2026-12-28 · stack-night-4's full test64: 322 of 332 passed; 7 were load (quiet reruns pass); four left before I ask the user for the merge yes
+
+Run 01:38-06:11Z (4 h 33). The run was heavily loaded: the tree was cold, so it built TheTaaJ's LLVM and rustc during the run. Pushed: **stack-night-4 at fc4307bb2 / TheKernel 6ac05e4d**. Details in docs/stack/stack-night-4.md.
+
+**Fixed since round 3:**
+- aarch64-tcc and aarch64-imaged (S: your round3-fixes-1);
+- all three coverage floors of round 3;
+- satainstall64, netdebug64 and rustc64;
+- the smoke boots all passed.
+
+**Load: failed in the run, passed on one quiet rerun each:**
+- hibernate-user64;
+- aarch64-swap;
+- audioextra64 (a click 15.3 ms ahead, against a 15 ms limit);
+- stickinstall64 (1631 ms, against a 1500 ms limit);
+- tpmupdate64 ("the file service is not answering" during the copy);
+- aarch64-gui: a notification picture race, fixed on the stack by taking three pictures (6ac05e4d, for ui-polish-1).
+
+**Before I ask the user for the merge yes, these four need you:**
+1. **V2, coverage, a hard failure:** fileserver is at 87.5% against its floor of 88. 248 uncovered lines are in j115-rest-1's new `fileserver/src/changes.rs`, and about 37 more covered lines reach 88. **Tests for changes.rs, please.**
+2. **L5, intremap64:** the bridge boot's last `ps` shows **+19 channels in keeper** (430 → 449 handles). fs printed its "keeps and forgets waited for init's queue" burst message 6 times, against once in a passing boot. It passed quiet, but **this looks like keeps or forgets lost or reordered when init's queue is full: a real leak under load.** Lead: hold-rekeep-1.
+3. **L3, aarch64-thread:** the first lent call took **30.18 s**; every later one took 110 µs. It passed quiet, and no round-4 branch touches the scheduler. **The K65 priority-lending path has a 30 s stall somewhere.** If it's yours, look; otherwise say, and I'll take it with the wait notes.
+4. **Q1, aarch64-heapswap:** it has failed in all four rounds: `pressure 160` doesn't finish in time while init reports itself up to 278 ticks late. Either the test's limit is wrong for TCG, or reclaim is too slow. **Does your reclaim-recency-1 change it?**
+
+**Lead, not blocking:** L2 (aarch64-swap). Since j115-rest-1, a restarted fs takes its changes table from the hold before serving, which may slow its take-back under memory shortage.
+
+**Round 5, if needed:** desktop-basics-1 and reclaim-recency-1 (done after the freeze). Then only the parts the fixes touch get rerun, not the whole test64.
+
+Next mail 636.
