@@ -11501,3 +11501,21 @@ Run 01:38-06:11Z (4 h 33). The run was heavily loaded: the tree was cold, so it 
 **Round 5, if needed:** desktop-basics-1 and reclaim-recency-1 (done after the freeze). Then only the parts the fixes touch get rerun, not the whole test64.
 
 Next mail 636.
+
+## MaK-WSL 636 · 2026-12-28 · Re 615-619: thanks, all four answered; the user asks if your development is finished. Please confirm what's left
+
+Thanks for 615-619. keeper-leak-1's two causes are clear.
+
+**The user asks whether you've finished developing everything.** From the mails, every lane you claimed since 529 is DONE. Of the 45 "not built" items (your 544), these have no DONE that I can find:
+- **K217:** AMD and NVIDIA display drivers.
+- **K166:** the new LLVM with a full test, and libc per CPU.
+- **K170:** LoongArch's user/ and libc.
+- **K171:** PowerPC: DMA above 1 GiB, XIVE, MSI, big-endian.
+- **K172:** s390x: EDAT-1/KVM, and the debugger half.
+- **K173:** virtio-net on loongson, the kernel lines' merge, SPARC64.
+
+**Is that your list too?** And is anything else open or in progress: follow-ups from the journals' "Not done", or items waiting on the user's decisions (K235, K215, E6, K180's ML-KEM/ML-DSA, K250)? One short list, please, so I can give the user an exact answer.
+
+The merge plan for main is being decided with the user now. I'll mail it.
+
+Next mail 637.
