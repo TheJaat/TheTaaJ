@@ -32,7 +32,7 @@ Reclaim took each paged object's pages from its own hand, beginning every reclai
 - The bits are cleared atomically (`Table::update_bits`), since a CPU may set A or D at any moment.
 - Every CPU must forget a cleared entry before the next look at that page relies on it. Between two looks at a page the hand goes once round, so it passes the end of the list once (`Ring::round`): the cleared pages are kept per process (`Young`, kept in `At` between reclaims, holding each process weakly) and forgotten there - one shootdown per process and turn of the hand (`Forget`'s batching on AArch64, `tlb::shootdown` elsewhere), not one per page or per reclaim, which runs after every system call while memory is short. A start past the end of a list that lost objects counts as passing it. Until the shootdown a page can only look unused when it was used (taken a turn early), never the other way round.
 
-**4. Per architecture** (`paging::Format::accessed_bit`):
+**4. Per architecture** (`paging::Format::accessed_bit`), as the first two rounds had it - Round 3 reads the bit only where the hardware sets it:
 - **x86-64:** the A bit; the CPU sets it.
 - **AArch64:** the access flag. The CPUs QEMU's `cortex-a72` gives set it in no hardware (no FEAT_HAFDBS), so a use of a page whose flag reclaim cleared is an access flag fault: `process::accessed_in` sets it again and the instruction runs again (vectors.rs). If another CPU set it first, the fault goes on as a page not there, and `fault_in` finds the page present.
 - **RISC-V (Sv39/48/57, Sv32):** the A bit. A hart with Svadu sets it; one without faults, and `accessed_in` sets it, before the spurious-fault judge (rv-fill-fence-1), which would otherwise take the fault for a stale translation.
@@ -48,7 +48,7 @@ Reclaim took each paged object's pages from its own hand, beginning every reclai
 - TheKernel `kernel64/src/paging.rs`: `Format::accessed_bit`, `Format::is_user_leaf`, `Table::update_bits`, `PageTables::last_level`, `take_accessed`, `mark_accessed`, and two tests over eight formats.
 - TheKernel `kernel64/src/arch/aarch64/vectors.rs`, `kernel64/src/arch/riscv64/traps.rs`: the access fault set right.
 - TheTaaJ `user/src/lib.rs`: why NAMES_AT_HEAPS is still off.
-- Round 2: TheKernel `memory/clock.rs` (the look budget, `Ring::next`, `held_up`; 18 tests), `reclaim.rs` (`Hand` without vectors, `OBJECTS`, plain locks for what only the running reclaim takes), `memory_object.rs` (`Paged::present`, `FILL_ROOM`), `channel.rs` (`Channel::room`), `ipc.rs` (`kernel_room` for `kernel_can_send`), `process.rs` (`Young::used` returns at once without a bit), `arch/riscv64/traps.rs` (the judge's record reset). TheTaaJ `swapkeep/src/order.rs` (new, 4 tests), `user/src/bin/swapd.rs` (`Keeper::round_done`, `order`), `user/src/lib.rs` (the comment).
+- Round 2: TheKernel `memory/clock.rs` (the look budget, `Ring::next`, `held_up`; 17 tests then, 20 after Rounds 3 and 4), `reclaim.rs` (`Hand` without vectors, `OBJECTS`, plain locks for what only the running reclaim takes), `memory_object.rs` (`Paged::present`, `FILL_ROOM`), `channel.rs` (`Channel::room`), `ipc.rs` (`kernel_room` for `kernel_can_send`), `process.rs` (`Young::used` returns at once without a bit), `arch/riscv64/traps.rs` (the judge's record reset). TheTaaJ `swapkeep/src/order.rs` (new, 4 tests), `user/src/bin/swapd.rs` (`Keeper::round_done`, `order`), `user/src/lib.rs` (the comment).
 
 ## Bugs
 
@@ -60,13 +60,14 @@ Reclaim took each paged object's pages from its own hand, beginning every reclai
 6. **The look budget made a reclaim give nothing while pages were there** (the second round's review). A sweep stopping after its budget with none taken could give nothing for many reclaims running, while the bits of a large ring were cleared 512 at a time. Ten reclaims with nothing given, and a first touch calls reclaim stalled and takes the last frames. Fixed: the budget counts only once a page was taken. A test checks it, and a mutant counting it always is killed.
 7. **Held up flickered** (the same review). Set from one reclaim's result alone, it went false in every sweep that stopped before the object whose channel was full. A first touch waiting with its 60 s patience fell back to 10 ticks and called reclaim stalled; memd then ended swapcheck "for fs waiting" (seen once with heaps on, on2 in Measured). Fixed: `clock::held_up`, with a test; three mutants killed.
 8. **A hand past its object's end was used for the revisit** (a surviving mutant). The first object would then have been swept twice in one sweep, had it been made shorter. A test was added, and the mutant is killed.
+9. **A sweep over pages all used took nothing** (the whole branch's review): every bit cleared, no page taken, and the first-touch path called reclaim stalled. Fixed: a second turn in the same sweep (Round 4); tests and mutants.
 
 ## Tests
 
 - **Host:** `cargo test --release --lib` of kernel64: 1375 passed (memory::clock 14, paging's accessed-bit tests 2). Twice, under load, `waitnote::tests::a_reader_never_sees_a_note_whose_objects_are_gone` failed; it passed three times alone, and waitnote.rs is not changed here.
 - **Hand mutants** (15, all killed): clock.rs - a used page counted as taken; the hand not kept where the sweep stopped; no budget; the hand left at a refused page; the sweep going on inside a refused object; in_turn at half of memory; a start not taken round the ring; no limit of one visit per object; no `round` at the ring's end; none for a start past it. paging.rs - `take_accessed` never clearing; always saying used; `mark_accessed` setting nothing; x86's bit wrong; the atomic clear keeping the bit.
 - **Not killed by any test:** "always take" (`Young::used` skipped) and "no shootdown" (`Young::forget` empty) in the kernel-only code. Neither is a correctness bug - a page whose bit was missed is only taken too early, and an evicted page is always unmapped and flushed by `unmap_paged` - so only a timing would show them.
-- **Builds:** x86_64, AArch64 and riscv64, no warnings. ARMv7 not built (its user programs are not built in this tree).
+- **Builds:** x86_64, AArch64 and riscv64, no warnings. ARMv7 and i686: see Round 4.
 - **Boots:** in the Testing note.
 
 ## Measured
@@ -167,7 +168,7 @@ Asked after the first round: cut what a reclaim costs (AArch64 was slower), have
 
 **2. Page-ins before STOREs:**
 - **swapd** (`swapkeep::order`, host-tested): a FILL is answered when it is read. The STOREs read are kept and written once every ready channel has been read, not at the end of each channel's turn. So a page-in read after a writer's channel waits for no write of that writer's pages. STOREs still go on:
-  - they are written at once when one batch (64 pages) waits;
+  - they are written at once when one batch waits (256 KiB: 64 pages of 4 KiB, fewer of a larger page size);
   - and after 16 FILLs answered while any waits.
   With four batches kept (the first version), heaps-on swapcheck took 22454-22946 ticks; with one, 15369 (Measured).
 - **One program's STOREs are bounded** by its pager channel, as before (32 messages a channel). The kernel now leaves `FILL_ROOM` (4) places in it to FILLs: `can_store` asks for more than that free (`Channel::room`, `ipc::kernel_room`). A toucher's page-in no longer finds its program's channel full of STOREs and sleeps a tick at a time.
@@ -213,6 +214,22 @@ The branch's median is now the base's within noise, a little below it. Another l
 
 Host tests: kernel64 1381 passed - `aarch64::hardware_access_flag` (HAFDBS 0, 1, 2, the fields above), `clock::riscv_hardware_accessed`, `set_recency`, the tree's Svadu. Four mutants, all killed: HAFDBS 2 needed; Svade ignored; recency never set; Svadu not read from the tree.
 
+## Round 4: after the whole branch's review
+
+A second reader went over the whole branch (both repositories, from stack-night-3). No correctness or data bug was found: lock order, the plain locks, the shootdowns, the cached frame, termination and swapd were all checked. The rest, fixed here:
+
+1. **A sweep over pages all used took nothing** (medium, liveness; Bugs 9). It cleared every bit and stopped, where textbook CLOCK takes on its second pass. Say every program's working set is touched once a turn and each holds under a quarter of memory, so none goes in turn. Then a first touch's `make_room` got nowhere, reclaim was called stalled after 10 ticks, and the toucher took frames down to the reserve, where memd may end it. Fixed: a turn that found only used pages (none taken, no channel full) goes round once more in the same sweep. The list's end lies between, so the bits cleared were forgotten (`Ring::round`). Two tests; three mutants killed (no second turn; one after a full channel; one after a page taken).
+2. **`in_turn` by the maker's account:**
+   - **Who makes what:** a heap's swap pieces are made by the program itself (taaj's allocator), so the maker is the toucher. A clean object (code, files read) is made by the file service and charged to nobody: no account, so it keeps its second chance. A FILE object (j79-shared-1, files mapped shared) is made by the file service and charged to it, on behalf of every program sharing the file.
+   - **The effect:** the file service holding a quarter of memory would have sent every such page in turn, however hot. Rare, but real.
+   - **The fix:** a FILE object never goes in turn. It is not measured by the object instead: swapcheck's 160 MiB is nine pieces, none a quarter alone.
+3. **AArch64's HAFDBS on the boot CPU only:** each CPU now checks it as it comes up (K256's return path too). One without clears its `TCR_EL1.HA`, which it took from the boot CPU, and turns recency off for all, saying so.
+   - **The kernel's own accesses to a page with AF clear** cannot happen. With PAN on (K84) the kernel never touches a program's memory through the program's addresses; it walks the tables and copies through the direct map (`user_pages`, `mm::with_page`). So no EL1 access-flag fault can come of a cleared flag.
+4. **Nits:** two test doc comments put back on their tests; `set_recency` no longer between a SAFETY comment and its `unsafe` block in boot_i686.rs; this journal's test counts, the batch's size in bytes, and design point 4 marked as the first two rounds'.
+5. **i686 and ARMv7 do not build in this tree** (`make kernel-i686`, `make kernel-armv7`), and not because of this branch. i686 fails with 17 errors: the watchdog, APIC and controller code, `threads.rs`, and `boot_i686.rs:230`'s `devices::offer`, which wants two arguments. ARMv7 fails with 10: the watchdog, `threads.rs`, `netcons` at main.rs:960, and `device.rs:1039`. None of those lines is this branch's. Their tables read no bit (`process::ACCESSED_BIT` is false for `arm`), so `Young::used` returns at once there.
+
+Tests: kernel64 `--lib` 1382 passed (memory::clock 20); swapkeep 17. Boots in the Testing note.
+
 ## The goals
 
 Each page is kept for being used, not for where its object sits in a list; no new lock order; the architectures without the bit lose nothing they had. And NAMES_AT_HEAPS is left off because the numbers say so, with what is left written down.
@@ -243,11 +260,13 @@ Boots of this branch (KVM, under the shared boot slots). The second round's fina
 | aarch64-heapswap-test | Passed (367 s): `pressure 160` in 16521 ticks, which on MaK's round-3 base had not finished in 300 s. |
 | ARMv7 | Not built or booted: its tables keep no bit read here (`accessed_bit` is None for LPAE), so it takes pages in turn, round the one hand. |
 
+Round 4's boots: swap64-test passed (133 s, swapcheck 160 in 3518 ticks); quickboot64-test passed (the shell in 1.29 s); riscv64-test passed (181 s); aarch64-heapswap-test passed (340 s, `pressure 160` in 15984 ticks); aarch64-swap-test failed in its last step as the base does (first swapcheck 27893 ticks, recency off).
+
 Round 3's boots (recency by hardware): aarch64-swap-test as in Round 3's Measured (fails in its last step, as the base does); aarch64-swaplimit-test passed (422 s); aarch64-heapswap-test passed (406 s, `pressure 160` in 19513 ticks); riscv64-test passed (273 s, recency on); swap64-test passed (206 s); quickboot64-test passed.
 
 The first round's boots: swap64-test passed six times; memmanager64, screenoff64, boot64, riscv64 and quickboot64 passed; aarch64-swap-test failed three times (the base two of three); aarch64-swaplimit-test passed.
 
-Host tests of the second round: kernel64 `cargo test --release --lib` 1378 passed (memory::clock 18); swapkeep 17 passed (order 4). Mutants of the second round's logic: 14 by hand, all killed. Nine are in clock.rs: the budget always, or never; pages not in memory looked at; the first object revisited in whole, or not rested at; a hand past the end used; held up not kept, kept one round only, or set when the want was met. Five are in order.rs: never written at once; FILLs never making a write; FILLs counted with nothing waiting; nothing written at a round's end; the count not reset at a write. `Hand::next`, `Paged::present` and swapd's loop are kernel- or target-only code: the boots tested them.
+Host tests of the second round: kernel64 `cargo test --release --lib` 1378 passed (memory::clock's 17); swapkeep 17 passed (order 4). Mutants of the second round's logic: 14 by hand, all killed. Nine are in clock.rs: the budget always, or never; pages not in memory looked at; the first object revisited in whole, or not rested at; a hand past the end used; held up not kept, kept one round only, or set when the want was met. Five are in order.rs: never written at once; FILLs never making a write; FILLs counted with nothing waiting; nothing written at a round's end; the count not reset at a write. `Hand::next`, `Paged::present` and swapd's loop are kernel- or target-only code: the boots tested them.
 
 Reviewed: the whole diff, by a second reader as well.
 - One real bug found: the sweep stopping at a full channel (Bugs 2); fixed and tested. Its fix had a bug of its own (Bugs 5), found by a boot and fixed.
@@ -255,5 +274,6 @@ Reviewed: the whole diff, by a second reader as well.
 - No frame is freed while mapped: a page whose bit was cleared is kept in that sweep, and an evicted one goes through `unmap_paged`'s own shootdown.
 - The access fault paths cannot loop: the bit is set, or the fault goes on as before.
 - The other points are in Not done.
+- Round 4: the whole branch by a second reader - no correctness or data bug; its points fixed (Round 4).
 - Round 3: the detection read twice over (HA set only where HAFDBS says so, before the other CPUs copy TCR_EL1; the bit is RES0 without it); no second reader.
 - Round 2, reviewed by a second reader: one serious finding, held up flickering with the look budget (Bugs 6 and 7), fixed and tested. Found correct: the cached frame in `look` (a stale frame is caught by `begin_eviction`'s frame), `next`'s loop and cache, the revisit, `OBJECTS` (cleared outside its lock), `can_store`'s reserve, the cfg list of `Young::used`, the RISC-V reset, and swapd: every round of the main loop ends in `round_done`, and the failing, refusing, parked and ended-session paths still write, give back or drop what is kept.
