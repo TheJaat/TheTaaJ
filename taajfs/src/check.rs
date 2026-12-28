@@ -1565,6 +1565,13 @@ pub fn repair<D: BlockDevice>(mut device: D) -> core::result::Result<(D, Vec<Str
         // reads whole, becomes the volume's.
         if report.problems.iter().any(|p| p.kind == Kind::Root) {
             let Some(other) = report.fallback else {
+                // A root the device did not give: the other slot was not
+                // tried (`check` gives no fallback then) - nothing is
+                // known of it, and the live tree may read next time.
+                let live = report.slots[report.live].sb.expect("the live slot is valid");
+                if let Err(Need::Unread(what)) = mount_needs(&mut device, &live) {
+                    return Err((device, format!("the device did not give the live root ({what}): not repaired")));
+                }
                 return Err((device, "the live tree cannot be read from its root, and the other slot's is not sound either: not repaired".into()));
             };
             let slot = report.slots[other];
@@ -1979,6 +1986,46 @@ mod tests {
         assert_eq!(v.read_link("link").unwrap(), b"d/e/deep");
         assert_eq!(v.metadata("d").unwrap().mode, 0o700, "a directory written again keeps its metadata");
         assert!(v.lookup("d/e").is_ok());
+    }
+
+    /// What tfstool's dump reads off a walk (tools/tfstool-rs, dump.rs):
+    /// on a volume just written, each block from 2 on that the map marks
+    /// is one the walk reached or one of the map's own, and back; and the
+    /// blocks it says are reachable - the walk's, the two superblocks and
+    /// the map's - are the blocks the map marks.
+    #[test]
+    fn a_walk_reaches_what_the_map_marks() {
+        let v = populated(14);
+        let sb = *v.superblock();
+        let mut device = v.into_device();
+        let mut walker = Walker::new(&mut device, sb);
+        assert!(walker.walk((sb.root_dir, sb.root_check), &mut |_| {}));
+        let map = read_map(walker.device(), &sb).unwrap();
+        let mut marked = 2;
+        for n in 2..sb.total_blocks {
+            assert_eq!(walker.is_reached(n) || map.blocks.contains(&n), map.is_marked(n), "block {n}");
+            marked += u64::from(map.is_marked(n));
+        }
+        assert!(!map.is_marked(sb.total_blocks), "past the end");
+        assert_eq!(walker.reached_count() + 2 + map.blocks.len() as u64, marked);
+    }
+
+    /// The check's own device (`Watched`, under `mount_needs`) writes
+    /// nothing - a write is refused, the disk left as it was - and has
+    /// nothing to flush; a read the device does not give is noted, once,
+    /// as not damage.
+    #[test]
+    fn a_check_writes_nothing() {
+        let mut device = MemDevice::new(64);
+        let before = device.blocks.clone();
+        let mut watched = Watched { inner: &mut device, unread: None };
+        assert!(watched.write_block(3, &[0xAA; BLOCK_SIZE]).is_err());
+        assert!(watched.flush().is_ok());
+        let mut block = empty_block();
+        assert!(watched.read_block(1000, &mut block).is_err());
+        assert!(watched.read_block(2000, &mut block).is_err());
+        assert!(watched.unread.as_deref().is_some_and(|why| why.starts_with("block 1000 cannot be read")), "{:?}", watched.unread);
+        assert!(device.blocks == before, "a check wrote to the disk");
     }
 
     #[test]

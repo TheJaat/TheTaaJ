@@ -288,6 +288,13 @@ mod tests {
         let (_, devices) = parse(&reply(0, &s, &d)).unwrap();
         assert_eq!((devices.changed, devices.more), (3, true));
         assert_eq!(describe_devices(&devices).last().unwrap(), "  (at least 2 more not counted: the kernel keeps 1)");
+        // Every one kept: no line of those not counted.
+        let d = vec![DEVICES_VERSION, 1, 1, 0x20, 0, 1, 0, 0, 0];
+        let (_, devices) = parse(&reply(0, &s, &d)).unwrap();
+        assert_eq!(describe_devices(&devices), vec![
+            "devices' power states (D-states set by their drivers; time only - a D-state gives no power figure):",
+            "  00:04.0 now D0: left D0 1 time(s)",
+        ]);
     }
 
     #[test]
@@ -307,6 +314,11 @@ mod tests {
         cut.truncate(cut.len() - 5);
         assert_eq!(parse(&cut), None);
         assert_eq!(parse(&[0; 3]), None);
+        // The reply's words, then less than the idle part's header: none
+        // of its words read.
+        for short in 0..IDLE_HEADER {
+            assert_eq!(parse(&vec![0; WORDS + short]), None, "{short} words of the idle part");
+        }
         let mut huge = reply(1, &s, &[DEVICES_VERSION, 0, 0]);
         huge[WORDS + 2] = u64::MAX;
         assert_eq!(parse(&huge), None);

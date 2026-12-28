@@ -570,6 +570,10 @@ mod tests {
                     let got = record.after(1).copy_to(0, &mut part);
                     assert_eq!(&part[..got], &bytes[1.min(bytes.len())..(1 + got).min(bytes.len())]);
                     assert_eq!(record.after(record.len() + 5).len(), 0);
+                    // Empty only for a record of no bytes, and past its end
+                    // (k228-rest-1's `is_empty`, beside `len`).
+                    assert_eq!(record.is_empty(), length == 0, "round {round}");
+                    assert!(record.after(record.len()).is_empty());
                     (tag, bytes)
                 })
                 .unwrap();

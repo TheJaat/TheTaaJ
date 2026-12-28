@@ -110,3 +110,20 @@ passed). Merged (ed169202d), so stack-night-4 holds all of stack-night-3.
   mail 606; TheKernel 3a024f3e), not in this round's list. Its kernel
   conflicts with the stack's in arch/x86_64/gdb.rs and arch/aarch64/gdb.rs:
   its 10950a96 is the same console drain as the stack's 40f9c3ca (E3).
+
+## The coordinator's additions, then the freeze
+
+### 5. round3-fixes-1 (f5f5e34c0; TheKernel 3a024f3e) -> TheKernel 859886a0
+
+TheJat-WSL's fixes for round 3's S (clib's 1 MB record read, the
+receive waking writers only with room made), V (the coverage floors'
+tests) and E3.
+- Kernel: kernel64/src/arch/x86_64/gdb.rs and arch/aarch64/gdb.rs - its
+  10950a96 and the stack's 40f9c3ca (E3) are the same fix: one
+  `crate::console::drain()` right after `ATTACHED.store(..)` and before
+  the stop (`int3` / `stop()`), in `wait_at_boot`, on both CPUs. Only
+  the comments above it differ. Kept the stack's 40f9c3ca (its comments),
+  one call in each file. channel.rs and ipc.rs (36cdb7a9, 3a024f3e)
+  merged by themselves.
+- TheTaaJ: clean but for the kernel pointer.
+

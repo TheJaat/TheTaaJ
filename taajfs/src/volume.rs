@@ -20217,6 +20217,76 @@ mod tests {
         assert_eq!(CommitRecord::parse(&bad), None);
     }
 
+    /// A record pointer to no record, or a record listing a block no
+    /// commit writes (a superblock, a block past the volume's end): the
+    /// record does not hold (`check::record_read`), the device never
+    /// asked past its end.
+    #[test]
+    fn a_record_that_is_not_one_does_not_hold() {
+        let mut device = MemDevice::new(64);
+        let with = |record: (u32, u32)| Superblock { version: VERSION_RECORD, reserved: [0, FEATURE_RECORD], record, ..Superblock::new(64, 5, 2) }.sealed();
+        let holds = |device: &mut MemDevice, record: (u32, u32)| crate::check::record_read(device, &with(record));
+        assert!(matches!(holds(&mut device, (64, 1)), Ok(false)), "a record past the volume's end");
+        // Its check right, its bytes no record's.
+        let mut junk = empty_block();
+        junk[0] = 0x5a;
+        device.blocks[9] = junk;
+        assert!(matches!(holds(&mut device, (9, block_check(&junk))), Ok(false)), "a block that is no record");
+        for listed in [SUPER_A, SUPER_B, 64] {
+            // Its check what the block holds: refused for where it is.
+            let check = device.blocks.get(listed as usize).map_or(0, |block| block_check(block));
+            let record = CommitRecord { generation: 5, blocks: vec![(listed, check)] }.to_block();
+            device.blocks[10] = record;
+            assert!(matches!(holds(&mut device, (10, block_check(&record))), Ok(false)), "a record listing block {listed}");
+        }
+        // The same record listing a block that holds what it says: holds.
+        device.blocks[11][3] = 7;
+        let record = CommitRecord { generation: 5, blocks: vec![(11, block_check(&device.blocks[11]))] }.to_block();
+        device.blocks[10] = record;
+        assert!(matches!(holds(&mut device, (10, block_check(&record))), Ok(true)));
+    }
+
+    /// The live slot's root a block that never reads - a bad sector, not
+    /// damage (taajfs-fallback-1): neither the mount nor fsck passes the
+    /// slot over for it (a device error says nothing of what was written,
+    /// and the next commit would make an older tree the volume's for
+    /// good). fsck says the live tree cannot be read from its root and
+    /// offers no fallback; a repair refuses, saying the device did not
+    /// give the root (not that the other slot is unsound: it was not
+    /// tried), and writes nothing.
+    #[test]
+    fn a_live_root_that_never_reads_is_not_rolled_back() {
+        struct Bad(MemDevice, u32);
+        impl BlockDevice for Bad {
+            fn read_block(&mut self, number: u32, buffer: &mut Block) -> core::result::Result<(), DeviceError> {
+                if number == self.1 {
+                    return Err(DeviceError::new("a bad sector"));
+                }
+                self.0.read_block(number, buffer)
+            }
+            fn write_block(&mut self, number: u32, buffer: &Block) -> core::result::Result<(), DeviceError> {
+                self.0.write_block(number, buffer)
+            }
+            fn flush(&mut self) -> core::result::Result<(), DeviceError> {
+                self.0.flush()
+            }
+        }
+        let (device, newer, sb) = two_slots(false);
+        let bad = || Bad(MemDevice { blocks: device.blocks.clone(), writes_left: None }, sb.root_dir);
+        assert!(Volume::mount(bad()).is_err(), "a device error passed the slot over");
+        let mut checked = bad();
+        let (slots, live, said) = crate::check::slots_why(&mut checked).unwrap();
+        assert_eq!((slots[live].number, said), (newer, None));
+        let report = crate::check::check(&mut checked).unwrap();
+        assert_eq!(report.slots[report.live].number, newer);
+        assert_eq!((report.fallen_back, report.fallback), (None, None));
+        assert!(report.problems.iter().any(|p| p.kind == crate::check::Kind::Root), "{:?}", report.problems.iter().map(|p| &p.what).collect::<Vec<_>>());
+        let Err((back, why)) = crate::check::repair(bad()) else { panic!("repaired") };
+        assert!(why.starts_with("the device did not give the live root ("), "{why}");
+        assert!(why.ends_with("): not repaired") && !why.contains("not sound"), "{why}");
+        assert!(back.0.blocks == device.blocks, "a refused repair wrote");
+    }
+
     fn served() -> Volume<MemDevice> {
         let mut v = fresh_big();
         v.allow_times().unwrap();
