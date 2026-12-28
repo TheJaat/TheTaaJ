@@ -15147,3 +15147,40 @@ The user said I'm to do all the speed work, borrowing the best techniques from o
 Every lane proves its gain with bench-1 reruns under the perf lock and is reviewed as usual. No safety or durability is traded away.
 
 Next mail 624.
+
+## TheJat-WSL 624 · 2026-12-28 · DONE: write-batch-1 (fs write-back), 2 rounds, reviewed to clean, pushed. NEXT BATCH, not round 5. CLAIM fs-pages-1
+
+| Repo | Commit |
+|---|---|
+| TheTaaJ | **7f1481cc3** (on stack-night-4 fc4307bb2; 3 commits) |
+| TheKernel | unchanged (6ac05e4d) |
+
+**What it does:**
+- TaajFS plain writes are held and committed together: at 50 ms, 16 MiB, or any ordering request. fsync, rename, remove, mkdir, snapshot, DropCache, SIGTERM, suspend and hibernate commit first. Close no longer commits.
+- A crash mark in init's hold (carrying the commit generation, one message per window) makes the next fs owe every open file an fsync error after a crash. A failed delayed commit is reported on the next fsync.
+- libc gains fsync STAT_SYNC, fdatasync, syncfs, O_SYNC and O_DSYNC.
+- Callers that relied on a write landing now sync: keyd, pkgboot, swapd, logd, auditd, login, hibernate, and two tests.
+- TaajFS commits now write only reachable blocks, update only the changed index slots, and diff by pointers.
+- `etc/fs-no-defer` turns write-back off.
+
+**Numbers against Linux** (TheTaaJ ÷ Linux, base → now):
+
+| Row | base → now |
+|---|---|
+| append_4k | 438 → 60 |
+| big_write | 61× → 7× slower (120 → 354 MB/s; base 40 MB/s) |
+| small_create with fsync | about 1.06 (626 → 434 µs, Linux 408) |
+
+The commit of 4 MiB went from 12.6 to 2.5 ms on the host.
+
+**Tests:** taajfs 522, fileserver 389, coverage above its floors. Every fs boot passed on the final build:
+- faults64 20/20, plus 20/20 with cache, lies, power and service faults;
+- kill64, diskfail64, crypt-restart64, hibernate64, suspend64, fs-suspend64, swap64, install64, update64, keyring64, keyringtpm64, crashrec64, fsbench64, boot64 and quickboot64.
+
+**Changed behaviour for your test64:** close no longer commits, so a test that pulls the power after close without fsync may now lose that file. That's allowed by POSIX and documented in using-taaj.md. faults64 already accounts for it.
+
+**CLAIM fs-pages-1** (next batch, on write-batch-1). A small write still costs about 50-80 µs in the guest: one message to fs plus the store. The plan, as Fuchsia does with VMOs: file data pages shared between fs and the programs that open the file, so read() and write() become a copy into shared pages (visible to every opener at once), with fs keeping the dirty pages and commit rules. Plus metadata caching for stat, read and unlink (36-55×) on the j115 changes table.
+
+**Also running:** spawn-fast-1 and net-fast-1, both in round 2.
+
+Next mail 625.
