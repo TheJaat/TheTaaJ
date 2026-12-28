@@ -536,11 +536,15 @@ struct Keeper {
     /// Whether pager channels are read: not past `swapkeep::kept`'s cap
     /// of pages kept in swapd's memory (mail 492).
     kept: swapkeep::kept::Kept,
+    /// When the STOREs kept are written: page-ins first
+    /// (`swapkeep::order`, reclaim-recency-1).
+    order: swapkeep::order::Order,
 }
 
 impl Keeper {
-    /// Everything waiting on `pager`, in order: STOREs gathered, a FILL
-    /// answered after them. `object` says which object a message's key
+    /// Everything waiting on `pager`, in order: STOREs gathered - written
+    /// once every ready channel is read (`round_done`), or sooner if too
+    /// many wait (`swapkeep::order`) - and a FILL answered as it is read. `object` says which object a message's key
     /// is (its place in `objects`). False if `pager` cannot be read.
     fn serve(&mut self, pager: Handle, objects: &mut [Option<Object>], turn: usize, object: impl Fn(u64) -> Option<usize>) -> bool {
         let page_size = self.page_size;
@@ -583,8 +587,11 @@ impl Keeper {
                             }
                         }
                         // Not while writes fail: then only `main`'s timer
-                        // tries again (swapd-safe-1).
-                        if self.pending.len() >= batch(page_size) && self.disk.writes_now() {
+                        // tries again (swapd-safe-1). Kept otherwise until
+                        // every ready channel is read, so that a FILL read
+                        // after them waits for no write (`swapkeep::order`) -
+                        // unless too many wait.
+                        if self.order.stored(self.pending.len()) && self.disk.writes_now() {
                             self.write(objects);
                         }
                     }
@@ -628,6 +635,11 @@ impl Keeper {
                             let bytes = waiting.map(|from| &self.data[from..from + page_size as usize]);
                             fill(&self.files, &self.sealer, object, offset, &mut self.page, bytes);
                         }
+                        // The STOREs kept are not left waiting for ever
+                        // behind page-ins (`swapkeep::order`).
+                        if self.order.filled(self.pending.len()) && self.disk.writes_now() {
+                            self.write(objects);
+                        }
                     }
                     _ => {}
                 }
@@ -637,14 +649,23 @@ impl Keeper {
                 break;
             }
         }
+        true
+    }
+
+    /// Every channel that was ready read (reclaim-recency-1): the STOREs
+    /// kept written now, after the page-ins of the round were answered
+    /// (`swapkeep::order`).
+    fn round_done(&mut self, objects: &mut [Option<Object>]) {
+        if !self.order.round_done(self.pending.len()) {
+            return;
+        }
         if self.disk.writes_now() {
             self.write(objects);
-        } else if self.disk.give_back_after_stores(self.short) && !self.pending.is_empty() {
-            // Swap is full: what this turn brought goes back now, not at
+        } else if self.disk.give_back_after_stores(self.short) {
+            // Swap is full: what this round brought goes back now, not at
             // the second's try (K288, swap-limits-1).
             self.give_back(objects);
         }
-        true
     }
 
     /// Writes the pages waiting, once (swapd-safe-1). What the file
@@ -676,6 +697,7 @@ impl Keeper {
             }
             return;
         }
+        self.order.wrote();
         let refusing = self.disk.refusing();
         let (wrote, error) = match write_pending(&self.files, &mut self.pending, &mut self.data, self.page_size) {
             Ok(()) => (swapkeep::disk::Wrote::All, None),
@@ -889,6 +911,7 @@ fn main() -> i64 {
         // (k161-pagesize-2's BATCH_BYTES) where swap-limits-1 had
         // the fixed BATCH of 64 (stack-night-1).
         kept: swapkeep::kept::Kept::new(swapkeep::kept::max_pages(page_size, batch(page_size))),
+        order: swapkeep::order::Order::new(swapkeep::order::BATCHES_WAITING * batch(page_size), swapkeep::order::FILLS_PER_WRITE),
     };
     println!("[swapd] ready: memory swapped to /{FILE}, up to {} MiB, each page encrypted with a key made at boot", limit >> 20);
     println!("[swapd] each program may keep {} MiB of it ({share}% of the file, {} MiB at most), in all its sessions", budget >> 20, cap >> 20);
@@ -1039,6 +1062,9 @@ fn main() -> i64 {
                 _ => {}
             }
         }
+        // Every ready channel read: the STOREs kept written now, after
+        // the round's page-ins (`swapkeep::order`).
+        keeper.round_done(&mut objects);
         // Pages kept may have gone (written, given back, a session
         // ended): reading starts again at half the cap.
         unpark(&mut sessions, &mut objects, &mut space, &mut keeper, port);

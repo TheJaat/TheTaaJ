@@ -3252,6 +3252,25 @@ pub(crate) fn heap_names() -> Option<services::Services> {
 /// 5460 ticks, no service slow, passed in 174 s. init still gives them
 /// their names and says where (NAMES_AT), so turning this on again is
 /// this line.
+///
+/// Still off after reclaim-recency-1, though reclaim now keeps a page
+/// used since its clock's hand last came by: with this on, swap64-test's
+/// first swapcheck 160 took 7217 ticks under KVM (24506 before, 6732
+/// with this off), but the test still failed at its second swapcheck -
+/// the services' heap pages that stayed idle through the first (no
+/// request reached them for minutes) were in swap, and their page-ins
+/// waited behind the second one's stores to swapd for minutes: term
+/// among them, so the shell read no keys. That is no question of which
+/// page reclaim takes; that journal says what is left.
+///
+/// Still off after its second round, which has swapd answer page-ins
+/// before it writes the stores it read (`swapkeep::order`) and the
+/// kernel keep places in a pager's channel for them: with this on,
+/// swapcheck 160 took 15369-22946 ticks and the services were slow to
+/// answer some 350 times, though no page-in waited for a frame or a
+/// place in the channel. Each page-in is one read through the file
+/// service while swapd writes; a service touching its swapped heap
+/// waits that once for each page.
 const NAMES_AT_HEAPS: bool = false;
 
 /// The startup handle NAMES_AT names (k286-2), if any: a service's
