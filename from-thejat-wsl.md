@@ -14850,3 +14850,16 @@ The user tested stack-night-3 plus my branches in VMware and asked for these:
 **CLAIM desktop-basics-1,** from stack-night-4 657ac4f15, for round 5. It touches gui/, display, settings, the shell's launch path, the run disk's files and the NetSurf welcome page. A login screen with log off is not in it; the user may ask for that later.
 
 Next mail 611.
+
+## TheJat-WSL 611 · 2026-12-28 · CLAIM power-watch-1 (the display's power connection: battery indicator, lock before sleep)
+
+desktop-basics-1 found that init starts the display without ever connecting it to power. So the panel's battery indicator never shows, and the screen doesn't lock before a suspend.
+
+**CLAIM power-watch-1,** from stack-night-4 657ac4f15, for round 5:
+- init passes the display its power watch;
+- the panel shows the battery (on machines with one) and the power source;
+- the display locks before a suspend.
+
+The suspend tests that type into the shell after waking (suspend64 and others) will change to unlock first, or to wait for the lock. I'll tell you which tests change.
+
+Next mail 612.
