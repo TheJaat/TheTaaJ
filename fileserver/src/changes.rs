@@ -1277,18 +1277,25 @@ mod tests {
     /// `log`, every answer `fail` if set (else a made-up one), and
     /// `held` as whether it holds changes. For what `Marked` marks around
     /// each method - whatever the store underneath does.
+    /// With `table`, each call's `seq` at the moment it reached the
+    /// store goes in `seen`: what was marked before it.
     struct Probe {
         log: core::cell::RefCell<Vec<&'static str>>,
         held: bool,
         fail: Option<Status>,
+        table: Option<Table>,
+        seen: core::cell::RefCell<Vec<u64>>,
     }
 
     impl Probe {
         fn new(held: bool, fail: Option<Status>) -> Probe {
-            Probe { log: core::cell::RefCell::new(Vec::new()), held, fail }
+            Probe { log: core::cell::RefCell::new(Vec::new()), held, fail, table: None, seen: core::cell::RefCell::new(Vec::new()) }
         }
         fn go(&self, name: &'static str) -> Result<(), Status> {
             self.log.borrow_mut().push(name);
+            if let Some(table) = self.table {
+                self.seen.borrow_mut().push(table.seq());
+            }
             self.fail.map_or(Ok(()), Err)
         }
         fn some(&self, name: &'static str) -> bool {
@@ -1646,7 +1653,7 @@ mod tests {
             for held in [false, true] {
                 for fail in [None, Some(Status::DiskError)] {
                     let (t, _words) = table();
-                    let mut s = Marked::new(Probe::new(held, fail), Some((t, 1)));
+                    let mut s = Marked::new(Probe { table: Some(t), ..Probe::new(held, fail) }, Some((t, 1)));
                     let tag = t.seq();
                     let result = call(&mut s);
                     let case = format!("{what}, held {held}, fail {fail:?}");
@@ -1655,6 +1662,13 @@ mod tests {
                     let failed_held = held && fail.is_some();
                     let all = !t.valid(ELSEWHERE, tag);
                     let numbers = t.seq() - tag;
+                    // What the store saw: every mark that goes before the call.
+                    let before = match marks {
+                        Marks::Paths(paths) => paths.len() as u64,
+                        Marks::All => 1,
+                        _ => 0,
+                    };
+                    assert_eq!(*s.inner().seen.borrow(), [tag + before], "{case}: marked before the store was asked");
                     match marks {
                         Marks::Nothing => assert_eq!(numbers, 0, "{case}: nothing marked"),
                         Marks::Paths(paths) => {
@@ -1672,7 +1686,10 @@ mod tests {
                             assert!(all, "{case}: all");
                             assert_eq!(numbers, 1 + u64::from(failed_held), "{case}: numbers taken");
                         }
-                        Marks::AllIfFailed => assert_eq!(all, fail.is_some(), "{case}: all"),
+                        Marks::AllIfFailed => {
+                            assert_eq!(all, fail.is_some(), "{case}: all");
+                            assert_eq!(numbers, u64::from(fail.is_some()), "{case}: numbers taken");
+                        }
                     }
                 }
             }
@@ -1724,7 +1741,18 @@ mod tests {
         assert_eq!(s.reseal_step(), None);
         assert_eq!(t.seq(), tag, "no reseal step: nothing");
         assert_eq!(s.owed_wipe_step(1), Some(Err(Status::Full)));
-        assert!(!t.valid("any", tag), "a wipe step that failed, held or not");
+        assert!(!t.valid("any", tag), "a wipe step that failed, nothing held");
+        for held in [false, true] {
+            let mut s = Marked::new(Probe::new(held, Some(Status::Full)), Some((t, 1)));
+            let tag = t.seq();
+            assert_eq!(s.owed_wipe_step(1), Some(Err(Status::Full)));
+            assert_eq!(t.seq(), tag + 1, "held {held}: a failed wipe step marks all, once");
+            assert!(!t.valid("any", tag), "held {held}");
+            let mut s = Marked::new(Probe::new(held, None), Some((t, 1)));
+            let tag = t.seq();
+            assert_eq!(s.owed_wipe_step(1), Some(Ok(36)));
+            assert_eq!(t.seq(), tag, "held {held}: a wipe step that went marks nothing");
+        }
     }
 
     #[test]
@@ -1800,7 +1828,7 @@ mod tests {
     }
 
     #[test]
-    fn marking_ahead_moves_to_the_latest_path_and_needs_a_table() {
+    fn marking_ahead_moves_to_the_latest_path() {
         let (t, _words) = table();
         let mut s = Marked::new(Probe::new(false, None), Some((t, 1)));
         s.mark_ahead(Some("a"));
