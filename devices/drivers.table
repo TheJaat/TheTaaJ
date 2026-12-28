@@ -89,9 +89,10 @@ driver sdhci    disk 33  pci-subclass 08 05
 driver nic      card 272 pci-ids 1af4 1000 1041
 driver nic      card 272 mmio 1
 # e1000 and the I219 (K5, e1000's `Card` set up by e1000::pch): two
-# descriptor rings, 32 receive and 16 transmit buffers of 2 KiB.
-driver e1000    card 26  pci-list intel-card
-driver i219     card 26  pci-list intel-i219
+# descriptor rings, 256 receive and 256 transmit buffers of 2 KiB
+# (net-fast-1).
+driver e1000    card 258 pci-list intel-card
+driver i219     card 258 pci-list intel-i219
 # Realtek's RTL8111/8168 (K6), as rtl8168::DEVICES (checked): its rings
 # and buffers, used only without an IOMMU.
 driver rtl8168  card 26  pci-ids 10ec 8168 8161

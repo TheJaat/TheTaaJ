@@ -153,6 +153,13 @@ pub trait Card {
     fn kick(&mut self) {}
     /// After an interrupt: tells the card it was seen.
     fn interrupt_seen(&mut self);
+    /// After an interrupt on line `line` (its place among the lines the
+    /// service was given): as `interrupt_seen`, unless the card can do
+    /// with less for that line (net-fast-1: e1000's queue vectors).
+    fn interrupt_seen_on(&mut self, line: usize) {
+        let _ = line;
+        self.interrupt_seen();
+    }
     /// Why the card will send nothing more, if it will not
     /// (virtio-reset-1): asked only once it has kept every transmit
     /// buffer for GONE_WRONG_AFTER, and then at most that often - a
@@ -1038,7 +1045,7 @@ pub fn serve_lines(card: &mut impl Card, name: &str, requests: Handle, lines: &[
                 }
                 // (Asleep: another device's, on a shared pin.)
                 if !idle.asleep() {
-                    card.interrupt_seen();
+                    card.interrupt_seen_on(n);
                 }
                 continue;
             }

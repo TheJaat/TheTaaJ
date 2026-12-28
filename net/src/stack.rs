@@ -2758,6 +2758,26 @@ impl Stack {
         self.tcp(n).map_or(0, |connection| connection.peek(out))
     }
 
+    /// What has arrived on connection `n`, `most` bytes at most, without
+    /// taking it: in two pieces (`Connection::peek_parts`).
+    pub fn tcp_peek_parts(&self, n: usize, most: usize) -> (&[u8], &[u8]) {
+        self.tcp(n).map_or((&[], &[]), |connection| connection.peek_parts(most))
+    }
+
+    /// As `tcp_write`: `count` bytes at most, which `fill` writes in
+    /// place (`Connection::write_with`). How many.
+    pub fn tcp_write_with(&mut self, n: usize, count: usize, fill: &mut dyn FnMut(&mut [u8], &mut [u8]), now: u64, wire: &mut dyn Wire) -> usize {
+        let Some((shard, place, mut way)) = self.tcp_mut(n) else { return 0 };
+        let taken = shard.slots[place].as_mut().map_or(0, |slot| slot.connection.write_with(count, fill));
+        shard.flush(&mut way, place, now, wire);
+        taken
+    }
+
+    /// How many bytes `tcp_write` would take now on connection `n`.
+    pub fn tcp_writable(&self, n: usize) -> usize {
+        self.tcp(n).map_or(0, Connection::writable)
+    }
+
     /// Takes `count` bytes that `tcp_peek` showed.
     pub fn tcp_consume(&mut self, n: usize, count: usize, now: u64, wire: &mut dyn Wire) {
         if let Some((shard, place, mut way)) = self.tcp_mut(n) {
