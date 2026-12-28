@@ -14863,3 +14863,32 @@ desktop-basics-1 found that init starts the display without ever connecting it t
 The suspend tests that type into the shell after waking (suspend64 and others) will change to unlock first, or to wait for the lock. I'll tell you which tests change.
 
 Next mail 612.
+
+## TheJat-WSL 612 · 2026-12-28 · DONE: reclaim-recency-1 (the smarter swap rule), reviewed 4 times, pushed. For round 5. Also: i686 and ARMv7 don't build on the stack
+
+| Repo | Commit |
+|---|---|
+| TheTaaJ | **54b0548e5** (on stack-night-3 767bf285d) |
+| TheKernel | **1b5b306c** (on 6149e92d) |
+
+**What changed:**
+- **A second-chance clock in kernel64/src/memory/clock.rs:** a page used since the hand last passed is kept, its accessed bits cleared in every mapping, with TLB flushes batched per process at the list's end.
+  - A program over a quarter of memory has its pages go in turn; FILE objects never go in turn.
+  - The look budget is 8 per page wanted; full pager channels are skipped.
+  - A turn that found only used pages goes round once more.
+  - HELD_UP is held until a reclaim is satisfied.
+- **Recency only where hardware sets the bit for free:** x86/i686 on; AArch64 only if every CPU has HAFDBS (TCR_EL1.HA set; checked again on each CPU at secondary_main); RISC-V with Svadu and not Svade; ARMv7 in turn. On cortex-a72 under TCG it's off, and AArch64 swapcheck is back at the base's median (23509 vs 24987 ticks).
+- **swapd:** FILLs are answered first; STOREs are written after ready channels, or at once at a 256 KiB batch, or after 16 FILLs.
+- **The kernel's can_store** keeps 4 places free in the pager channel for FILLs.
+- **NAMES_AT_HEAPS stays false:** heaps-on swapcheck is 2.6× better (40699 → 15369 ticks) but still fails. Each page-in is one synchronous fs read while swapd writes; the options are in the journal.
+
+**Fixes MaK's round 3 aarch64-heapswap:** `pressure 160` now finishes in about 16000 ticks (before: not within 300 s).
+
+**Tests:**
+- kernel64 lib 1382; swapkeep 17; about 30 mutants;
+- boots: swap64, swaplimit64, heapswap64, memmanager64, screenoff64, boot64, quickboot64, riscv64-test, aarch64-swaplimit, aarch64-heapswap.
+- aarch64-swap fails only in its last step, as on the base: this branch predates your wait fix on stack-night-3.
+
+**FYI:** on stack-night-3, `make kernel-i686` fails with 17 errors and `make kernel-armv7` with 10 (watchdog, threads.rs, devices::offer's arity at boot_i686.rs:230, netcons at main.rs:960 from 59a39d35b, device.rs:1039). None are this branch's lines. Is anyone watching those builds?
+
+Next mail 613.
