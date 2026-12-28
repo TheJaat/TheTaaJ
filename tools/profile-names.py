@@ -28,7 +28,11 @@ import collections
 import re
 import sys
 
-RAW = re.compile(r"^raw (\d+|-) ([uk]) (\S+) (\d+) (\d+)\s*$")
+# A program's place, then a kernel function's: its name last, as it may
+# hold spaces ("<A as B>::f").
+RAW_USER = re.compile(r"^raw (\d+) u (0x[0-9a-f]+) (\d+) (\d+)\s*$")
+RAW_KERNEL = re.compile(r"^raw - k (.+) (\d+) (\d+)\s*$")
+RAW_NAME = re.compile(r"^raw name (\d+) (\S+)\s*$")
 END = re.compile(r"^raw end (\d+) (\d+)\s*$")
 # The process list `profile` prints names pids by ("    12.3%  45 ms  57 fs").
 BY_PROGRAM = re.compile(r"^ +[0-9.]+% +[0-9]+ ms +(\d+) (\S+)\s*$")
@@ -89,10 +93,20 @@ def main():
         got = BY_PROGRAM.match(line)
         if got:
             pids[got.group(1)] = got.group(2)
-        got = RAW.match(line)
+        got = RAW_NAME.match(line)
         if got:
-            pid, kind, where, ns, samples = got.groups()
-            into = kernel[where] if kind == "k" else user[(pid, where)]
+            pids[got.group(1)] = got.group(2)
+        got = RAW_USER.match(line)
+        into = None
+        if got:
+            pid, where, ns, samples = got.groups()
+            into = user[(pid, where)]
+        else:
+            got = RAW_KERNEL.match(line)
+            if got:
+                where, ns, samples = got.groups()
+                into = kernel[where]
+        if into is not None:
             into[0] += int(ns)
             into[1] += int(samples)
         got = END.match(line)

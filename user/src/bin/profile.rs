@@ -233,7 +233,8 @@ fn main() -> i64 {
     }
     // Every place, its time in ns and its samples, for the host
     // (tools/profile-names.py): `raw PID u ADDRESS NS SAMPLES` for a
-    // program's, `raw - k FUNCTION NS SAMPLES` for the kernel's. The
+    // program's, `raw - k FUNCTION NS SAMPLES` for the kernel's, then
+    // `raw name PID NAME` for each program with a place. The
     // samples counted plainly rank busy code best: a CPU idle with its
     // ticks stopped is sampled once as it wakes - often just after it
     // switched to the thread it woke, inside that thread's wait in the
@@ -244,6 +245,17 @@ fn main() -> i64 {
                 Place::Kernel(function) => println!("raw - k {} {} {}", function, n, c),
                 Place::Program(pid, address) => println!("raw {} u {:#x} {} {}", pid, address, n, c),
             }
+        }
+        // Each program's name, for every process with a place: the
+        // lists above show only the top eight.
+        let mut pids: Vec<u32> = shown.iter().filter_map(|(place, _, _)| match place {
+            Place::Program(pid, _) => Some(*pid),
+            Place::Kernel(_) => None,
+        }).collect();
+        pids.sort_unstable();
+        pids.dedup();
+        for pid in pids {
+            println!("raw name {} {}", pid, name(pid));
         }
         println!("raw end {} {}", total, samples);
     }

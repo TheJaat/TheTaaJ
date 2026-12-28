@@ -357,7 +357,12 @@ static int files(const char *dir)
 static int loop(const char *what, const char *dir, int seconds)
 {
     char name[480], file[512];
+    if (seconds < 1) {
+        printf("taajbench loop: SECONDS is 1 or more\n");
+        return 2;
+    }
     snprintf(name, sizeof name, "%s/tb-loop", dir);
+    file[0] = 0;
     memset(buffer, 'x', SMALL_SIZE);
     int fd = -1;
     if (!strcmp(what, "append")) {
@@ -370,6 +375,9 @@ static int loop(const char *what, const char *dir, int seconds)
         int made = open(name, O_WRONLY | O_CREAT | O_TRUNC, 0644);
         if (made < 0 || write(made, buffer, SMALL_SIZE) != SMALL_SIZE || fsync(made) != 0) {
             failed("loop make");
+            if (made >= 0)
+                close(made);
+            unlink(name);
             return 1;
         }
         close(made);
@@ -404,6 +412,10 @@ static int loop(const char *what, const char *dir, int seconds)
             }
             if (!ok) {
                 failed("loop");
+                if (fd >= 0)
+                    close(fd);
+                unlink(file);
+                unlink(name);
                 return 1;
             }
         }
