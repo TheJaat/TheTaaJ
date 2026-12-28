@@ -1272,4 +1272,665 @@ mod tests {
             assert!(hits > checked / 20, "seed {seed}: the model kept answers often enough to test something ({hits} of {checked})");
         }
     }
+
+    /// A store that only says what was asked of it: each call's name in
+    /// `log`, every answer `fail` if set (else a made-up one), and
+    /// `held` as whether it holds changes. For what `Marked` marks around
+    /// each method - whatever the store underneath does.
+    /// With `table`, each call's `seq` at the moment it reached the
+    /// store goes in `seen`: what was marked before it.
+    struct Probe {
+        log: core::cell::RefCell<Vec<&'static str>>,
+        held: bool,
+        fail: Option<Status>,
+        table: Option<Table>,
+        seen: core::cell::RefCell<Vec<u64>>,
+    }
+
+    impl Probe {
+        fn new(held: bool, fail: Option<Status>) -> Probe {
+            Probe { log: core::cell::RefCell::new(Vec::new()), held, fail, table: None, seen: core::cell::RefCell::new(Vec::new()) }
+        }
+        fn go(&self, name: &'static str) -> Result<(), Status> {
+            self.log.borrow_mut().push(name);
+            if let Some(table) = self.table {
+                self.seen.borrow_mut().push(table.seq());
+            }
+            self.fail.map_or(Ok(()), Err)
+        }
+        fn some(&self, name: &'static str) -> bool {
+            self.go(name).is_ok()
+        }
+    }
+
+    const META: crate::protocol::FileMeta = crate::protocol::FileMeta::default_for(Kind::File);
+
+    impl Store for Probe {
+        fn list(&mut self, _: &str, _: usize, _: &mut dyn FnMut(&str, Kind, u64) -> bool) -> Result<(), Status> {
+            self.go("list")
+        }
+        fn list_identified(&mut self, _: &str, _: usize, _: &mut dyn FnMut(&str, Kind, u64, u64) -> bool) -> Result<(), Status> {
+            self.go("list_identified")
+        }
+        fn stat(&mut self, _: &str) -> Result<(Kind, u64), Status> {
+            self.go("stat").map(|_| (Kind::File, 3))
+        }
+        fn read_only(&self) -> bool {
+            self.some("read_only")
+        }
+        fn exact_names(&self) -> bool {
+            self.some("exact_names")
+        }
+        fn stamp(&mut self, _: &str) -> Result<u64, Status> {
+            self.go("stamp").map(|_| 11)
+        }
+        fn time(&mut self, _: &str) -> Result<u64, Status> {
+            self.go("time").map(|_| 12)
+        }
+        fn touch(&mut self, _: &str) -> Result<(), Status> {
+            self.go("touch")
+        }
+        fn size(&mut self, _: &str) -> Result<u64, Status> {
+            self.go("size").map(|_| 13)
+        }
+        fn make_directory(&mut self, _: &str) -> Result<(), Status> {
+            self.go("make_directory")
+        }
+        fn identity(&mut self, _: &str) -> Option<u64> {
+            self.go("identity").ok().map(|_| 14)
+        }
+        fn metadata(&mut self, _: &str) -> Result<crate::protocol::FileMeta, Status> {
+            self.go("metadata").map(|_| META)
+        }
+        fn stat_all(&mut self, _: &str, _: bool) -> Result<StatAll, Status> {
+            self.go("stat_all").map(|_| StatAll { kind: Kind::File, size: 1, stamp: 2, time: 3, meta: META, file: 4 })
+        }
+        fn set_mode(&mut self, _: &str, _: u16) -> Result<(), Status> {
+            self.go("set_mode")
+        }
+        fn set_owner(&mut self, _: &str, _: u32, _: u32) -> Result<(), Status> {
+            self.go("set_owner")
+        }
+        fn set_times(&mut self, _: &str, _: Option<u64>, _: Option<u64>) -> Result<(), Status> {
+            self.go("set_times")
+        }
+        fn shares_maps(&self) -> bool {
+            self.some("shares_maps")
+        }
+        fn holds_files(&self) -> bool {
+            self.some("holds_files")
+        }
+        fn hold_file(&mut self, _: &str) -> Result<(u64, u64), Status> {
+            self.go("hold_file").map(|_| (15, 16))
+        }
+        fn read_held(&mut self, _: u64, _: u64, _: &mut [u8]) -> Result<usize, Status> {
+            self.go("read_held").map(|_| 17)
+        }
+        fn release_hold(&mut self, _: u64) {
+            let _ = self.go("release_hold");
+        }
+        fn held_version(&self, _: u64) -> Option<Vec<u8>> {
+            self.go("held_version").ok().map(|_| vec![18])
+        }
+        fn hold_again(&mut self, _: &str, _: &[u8]) -> Result<(u64, u64), Status> {
+            self.go("hold_again").map(|_| (19, 20))
+        }
+        fn link(&mut self, _: &str, _: &str) -> Result<(), Status> {
+            self.go("link")
+        }
+        fn symlink(&mut self, _: &str, _: &[u8]) -> Result<(), Status> {
+            self.go("symlink")
+        }
+        fn make_socket(&mut self, _: &str, _: u16) -> Result<(), Status> {
+            self.go("make_socket")
+        }
+        fn socket_identity(&mut self, _: &str) -> Result<u64, Status> {
+            self.go("socket_identity").map(|_| 21)
+        }
+        fn read_link(&mut self, _: &str) -> Result<Vec<u8>, Status> {
+            self.go("read_link").map(|_| vec![22])
+        }
+        fn find_link(&mut self, _: &str, _: bool) -> Option<(usize, Vec<u8>)> {
+            self.go("find_link").ok().map(|_| (23, vec![24]))
+        }
+        fn read(&mut self, _: &str, _: u64, _: &mut [u8]) -> Result<usize, Status> {
+            self.go("read").map(|_| 25)
+        }
+        fn write(&mut self, _: &str, _: u64, _: &[u8]) -> Result<u64, Status> {
+            self.go("write").map(|_| 26)
+        }
+        fn write_whole(&mut self, _: &str, _: &[u8]) -> Result<u64, Status> {
+            self.go("write_whole").map(|_| 27)
+        }
+        fn truncate(&mut self, _: &str, _: u64) -> Result<(), Status> {
+            self.go("truncate")
+        }
+        fn remove(&mut self, _: &str) -> Result<(), Status> {
+            self.go("remove")
+        }
+        fn rename(&mut self, _: &str, _: &str) -> Result<(), Status> {
+            self.go("rename")
+        }
+        fn hold(&mut self) {
+            let _ = self.go("hold");
+        }
+        fn commit_held(&mut self) -> Result<(), Status> {
+            self.go("commit_held")
+        }
+        fn sync(&mut self) -> Result<(), Status> {
+            self.go("sync")
+        }
+        fn over(&mut self) -> bool {
+            self.some("over")
+        }
+        fn holds_changes(&self) -> bool {
+            self.held
+        }
+        fn cache_counts(&self) -> Option<(u64, u64)> {
+            self.go("cache_counts").ok().map(|_| (28, 29))
+        }
+        fn cache_bytes(&self) -> u64 {
+            self.go("cache_bytes").map_or(0, |_| 30)
+        }
+        fn cache_limit(&mut self, _: Option<u64>) -> u64 {
+            self.go("cache_limit").map_or(0, |_| 31)
+        }
+        fn cache_drop(&mut self) -> u64 {
+            self.go("cache_drop").map_or(0, |_| 32)
+        }
+        fn attributes(&mut self, _: &str) -> Result<Vec<Attribute>, Status> {
+            self.go("attributes").map(|_| Vec::new())
+        }
+        fn set_attribute(&mut self, _: &str, _: Attribute) -> Result<(), Status> {
+            self.go("set_attribute")
+        }
+        fn remove_attribute(&mut self, _: &str, _: &str) -> Result<(), Status> {
+            self.go("remove_attribute")
+        }
+        fn query(&mut self, _: &str, _: &str) -> Result<Vec<String>, Status> {
+            self.go("query").map(|_| vec![String::from("q")])
+        }
+        fn query_file(&mut self, _: &str, _: &str, _: &str) -> Result<Option<Vec<(String, bool)>>, Status> {
+            self.go("query_file").map(|_| Some(Vec::new()))
+        }
+        fn other_names(&mut self, _: &str) -> Result<Vec<String>, Status> {
+            self.go("other_names").map(|_| Vec::new())
+        }
+        fn indexes(&mut self) -> Result<Vec<(String, u32)>, Status> {
+            self.go("indexes").map(|_| Vec::new())
+        }
+        fn make_index(&mut self, _: &str, _: u32) -> Result<(), Status> {
+            self.go("make_index")
+        }
+        fn remove_index(&mut self, _: &str) -> Result<(), Status> {
+            self.go("remove_index")
+        }
+        fn space(&mut self) -> Result<crate::protocol::Space, Status> {
+            self.go("space").map(|_| crate::protocol::Space::default())
+        }
+        fn scrub_start(&mut self) -> Result<(), Status> {
+            self.go("scrub_start")
+        }
+        fn scrub_step(&mut self, _: usize) -> Result<Option<[u64; 4]>, Status> {
+            self.go("scrub_step").map(|_| Some([1, 2, 3, 4]))
+        }
+        fn mended_on_reads(&self) -> u64 {
+            self.go("mended_on_reads").map_or(0, |_| 33)
+        }
+        fn trim_start(&mut self) -> Result<(), Status> {
+            self.go("trim_start")
+        }
+        fn trim_step(&mut self, _: u32) -> Result<Option<u64>, Status> {
+            self.go("trim_step").map(|_| Some(34))
+        }
+        fn wipe_start(&mut self) -> Result<(), Status> {
+            self.go("wipe_start")
+        }
+        fn discards_waiting(&self) -> bool {
+            self.some("discards_waiting")
+        }
+        fn discard_step(&mut self, _: usize) -> u32 {
+            self.go("discard_step").map_or(0, |_| 35)
+        }
+        fn owed_wipe(&self) -> bool {
+            self.some("owed_wipe")
+        }
+        fn owed_wipe_step(&mut self, _: u32) -> Option<Result<u32, Status>> {
+            Some(self.go("owed_wipe_step").map(|_| 36))
+        }
+        fn remove_wiped(&mut self, _: &str) -> Result<u8, Status> {
+            self.go("remove_wiped").map(|_| 37)
+        }
+        fn reseal_owed(&self) -> bool {
+            self.some("reseal_owed")
+        }
+        fn reseal_step(&mut self) -> Option<ResealStep> {
+            self.go("reseal_step").ok().map(|_| ResealStep::Done { user: 1, files: 2, others: 3 })
+        }
+        fn quotas(&mut self, _: Option<u32>) -> Result<Vec<(u32, [u64; 4])>, Status> {
+            self.go("quotas").map(|_| Vec::new())
+        }
+        fn set_quota(&mut self, _: u32, _: u64, _: u64) -> Result<(), Status> {
+            self.go("set_quota")
+        }
+        fn grow(&mut self, _: Option<u32>) -> Result<(u32, u32), Status> {
+            self.go("grow").map(|_| (38, 39))
+        }
+        fn shrink(&mut self, _: u32) -> Result<(u32, u32), Status> {
+            self.go("shrink").map(|_| (40, 41))
+        }
+        fn snapshot_take(&mut self, _: &str) -> Result<(), Status> {
+            self.go("snapshot_take")
+        }
+        fn snapshot_list(&mut self) -> Result<Vec<(String, u64)>, Status> {
+            self.go("snapshot_list").map(|_| Vec::new())
+        }
+        fn snapshot_delete(&mut self, _: &str) -> Result<(), Status> {
+            self.go("snapshot_delete")
+        }
+        fn clone_make(&mut self, _: &str, _: &str) -> Result<(), Status> {
+            self.go("clone_make")
+        }
+        fn clone_list(&mut self) -> Result<Vec<(String, u64)>, Status> {
+            self.go("clone_list").map(|_| Vec::new())
+        }
+        fn clone_delete(&mut self, _: &str) -> Result<(), Status> {
+            self.go("clone_delete")
+        }
+        fn roll_back(&mut self, _: &str, _: Option<&str>) -> Result<Option<String>, Status> {
+            self.go("roll_back").map(|_| None)
+        }
+        fn user_key_add(&mut self, _: u16, _: &[u8; 32]) -> Result<(), Status> {
+            self.go("user_key_add")
+        }
+        fn user_key_remove(&mut self, _: u16) -> Result<bool, Status> {
+            self.go("user_key_remove").map(|_| true)
+        }
+        fn user_key_set(&mut self, _: &str, _: u16) -> Result<bool, Status> {
+            self.go("user_key_set").map(|_| true)
+        }
+        fn user_key_volume(&mut self) -> Result<[u8; 16], Status> {
+            self.go("user_key_volume").map(|_| [42; 16])
+        }
+        fn changes(&self) -> Option<u64> {
+            Some(99)
+        }
+    }
+
+    /// What `Marked` marks around a method.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Marks {
+        /// Nothing: it changes nothing a path is answered.
+        Nothing,
+        /// These paths, before the call; `all` only if it failed while
+        /// changes were held (they may be lost).
+        Paths(&'static [&'static str]),
+        /// Nothing, but `all` if it failed while changes were held: a
+        /// commit of what is held first inside it.
+        AllIfHeldFailed,
+        /// `all`, before the call, whatever comes of it.
+        All,
+        /// `all` if it failed, held or not: a commit.
+        AllIfFailed,
+    }
+
+    type Call = fn(&mut Marked<Probe>) -> Result<(), Status>;
+
+    fn opt<T>(answer: Option<T>) -> Result<(), Status> {
+        answer.map(|_| ()).ok_or(Status::DiskError)
+    }
+
+    const CALLS: &[(&str, Marks, Call)] = &[
+        ("list", Marks::Nothing, |s| s.list("d", 0, &mut |_, _, _| true)),
+        ("list_identified", Marks::Nothing, |s| s.list_identified("d", 0, &mut |_, _, _, _| true)),
+        ("stat", Marks::Nothing, |s| s.stat("d/p").map(|answer| assert_eq!(answer, (Kind::File, 3)))),
+        ("stamp", Marks::Nothing, |s| s.stamp("d/p").map(|n| assert_eq!(n, 11))),
+        ("time", Marks::Nothing, |s| s.time("d/p").map(|n| assert_eq!(n, 12))),
+        ("size", Marks::Nothing, |s| s.size("d/p").map(|n| assert_eq!(n, 13))),
+        ("identity", Marks::Nothing, |s| opt(s.identity("d/p").inspect(|n| assert_eq!(*n, 14)))),
+        ("metadata", Marks::Nothing, |s| s.metadata("d/p").map(|meta| assert_eq!(meta, META))),
+        ("stat_all", Marks::Nothing, |s| s.stat_all("d/p", true).map(|all| assert_eq!((all.size, all.file), (1, 4)))),
+        ("hold_file", Marks::Nothing, |s| s.hold_file("d/p").map(|held| assert_eq!(held, (15, 16)))),
+        ("read_held", Marks::Nothing, |s| s.read_held(1, 0, &mut [0; 4]).map(|n| assert_eq!(n, 17))),
+        ("hold_again", Marks::Nothing, |s| s.hold_again("d/p", b"v").map(|held| assert_eq!(held, (19, 20)))),
+        ("socket_identity", Marks::Nothing, |s| s.socket_identity("d/p").map(|n| assert_eq!(n, 21))),
+        ("read_link", Marks::Nothing, |s| s.read_link("d/p").map(|target| assert_eq!(target, [22]))),
+        ("find_link", Marks::Nothing, |s| opt(s.find_link("d/p", true).inspect(|found| assert_eq!(found.0, 23)))),
+        ("read", Marks::Nothing, |s| s.read("d/p", 0, &mut [0; 4]).map(|n| assert_eq!(n, 25))),
+        ("attributes", Marks::Nothing, |s| s.attributes("d/p").map(drop)),
+        ("query", Marks::Nothing, |s| s.query("d", "x").map(|found| assert_eq!(found, ["q"]))),
+        ("query_file", Marks::Nothing, |s| s.query_file("d", "d/p", "x").map(drop)),
+        ("other_names", Marks::Nothing, |s| s.other_names("d/p").map(drop)),
+        ("indexes", Marks::Nothing, |s| s.indexes().map(drop)),
+        ("space", Marks::Nothing, |s| s.space().map(drop)),
+        ("scrub_step", Marks::Nothing, |s| s.scrub_step(1).map(|step| assert_eq!(step, Some([1, 2, 3, 4])))),
+        ("trim_step", Marks::Nothing, |s| s.trim_step(1).map(|step| assert_eq!(step, Some(34)))),
+        ("quotas", Marks::Nothing, |s| s.quotas(None).map(drop)),
+        ("snapshot_list", Marks::Nothing, |s| s.snapshot_list().map(drop)),
+        ("clone_list", Marks::Nothing, |s| s.clone_list().map(drop)),
+        ("user_key_volume", Marks::Nothing, |s| s.user_key_volume().map(|key| assert_eq!(key, [42; 16]))),
+        ("touch", Marks::Paths(&["d/p"]), |s| s.touch("d/p")),
+        ("make_directory", Marks::Paths(&["d/p"]), |s| s.make_directory("d/p")),
+        ("set_mode", Marks::Paths(&["d/p"]), |s| s.set_mode("d/p", 0o600)),
+        ("set_owner", Marks::Paths(&["d/p"]), |s| s.set_owner("d/p", 1, 2)),
+        ("set_times", Marks::Paths(&["d/p"]), |s| s.set_times("d/p", Some(1), None)),
+        ("link", Marks::Paths(&["d/p", "e/q"]), |s| s.link("d/p", "e/q")),
+        ("symlink", Marks::Paths(&["d/p"]), |s| s.symlink("d/p", b"e")),
+        ("make_socket", Marks::Paths(&["d/p"]), |s| s.make_socket("d/p", 0o600)),
+        ("write", Marks::Paths(&["d/p"]), |s| s.write("d/p", 0, b"x").map(|n| assert_eq!(n, 26))),
+        ("write_whole", Marks::Paths(&["d/p"]), |s| s.write_whole("d/p", b"x").map(|n| assert_eq!(n, 27))),
+        ("truncate", Marks::Paths(&["d/p"]), |s| s.truncate("d/p", 0)),
+        ("remove", Marks::Paths(&["d/p"]), |s| s.remove("d/p")),
+        ("rename", Marks::Paths(&["d/p", "e/q"]), |s| s.rename("d/p", "e/q")),
+        ("set_attribute", Marks::Paths(&["d/p"]), |s| s.set_attribute("d/p", Attribute::new("user.a", 0, b"v"))),
+        ("remove_attribute", Marks::Paths(&["d/p"]), |s| s.remove_attribute("d/p", "user.a")),
+        ("remove_wiped", Marks::Paths(&["d/p"]), |s| s.remove_wiped("d/p").map(|n| assert_eq!(n, 37))),
+        ("make_index", Marks::AllIfHeldFailed, |s| s.make_index("user.a", 1)),
+        ("remove_index", Marks::AllIfHeldFailed, |s| s.remove_index("user.a")),
+        ("scrub_start", Marks::AllIfHeldFailed, |s| s.scrub_start()),
+        ("trim_start", Marks::AllIfHeldFailed, |s| s.trim_start()),
+        ("wipe_start", Marks::AllIfHeldFailed, |s| s.wipe_start()),
+        ("set_quota", Marks::AllIfHeldFailed, |s| s.set_quota(1, 2, 3)),
+        ("grow", Marks::AllIfHeldFailed, |s| s.grow(Some(4)).map(|sizes| assert_eq!(sizes, (38, 39)))),
+        ("shrink", Marks::AllIfHeldFailed, |s| s.shrink(4).map(|sizes| assert_eq!(sizes, (40, 41)))),
+        ("snapshot_take", Marks::All, |s| s.snapshot_take("s")),
+        ("snapshot_delete", Marks::All, |s| s.snapshot_delete("s")),
+        ("clone_make", Marks::All, |s| s.clone_make("s", "c")),
+        ("clone_delete", Marks::All, |s| s.clone_delete("c")),
+        ("roll_back", Marks::All, |s| s.roll_back("s", Some("k")).map(drop)),
+        ("user_key_add", Marks::All, |s| s.user_key_add(1, &[0; 32])),
+        ("user_key_remove", Marks::All, |s| s.user_key_remove(1).map(|had| assert!(had))),
+        ("user_key_set", Marks::All, |s| s.user_key_set("d/p", 1).map(|had| assert!(had))),
+        ("commit_held", Marks::AllIfFailed, |s| s.commit_held()),
+        ("sync", Marks::AllIfFailed, |s| s.sync()),
+    ];
+
+    #[test]
+    fn each_method_marks_what_it_may_change_and_nothing_else() {
+        // A path in no slot the calls mark: invalid only through `all`.
+        const ELSEWHERE: &str = "elsewhere/x";
+        for (what, marks, call) in CALLS {
+            for held in [false, true] {
+                for fail in [None, Some(Status::DiskError)] {
+                    let (t, _words) = table();
+                    let mut s = Marked::new(Probe { table: Some(t), ..Probe::new(held, fail) }, Some((t, 1)));
+                    let tag = t.seq();
+                    let result = call(&mut s);
+                    let case = format!("{what}, held {held}, fail {fail:?}");
+                    assert_eq!(result, fail.map_or(Ok(()), Err), "{case}: the store's answer, as it was");
+                    assert_eq!(*s.inner().log.borrow(), [*what], "{case}: the store asked once");
+                    let failed_held = held && fail.is_some();
+                    let all = !t.valid(ELSEWHERE, tag);
+                    let numbers = t.seq() - tag;
+                    // What the store saw: every mark that goes before the call.
+                    let before = match marks {
+                        Marks::Paths(paths) => paths.len() as u64,
+                        Marks::All => 1,
+                        _ => 0,
+                    };
+                    assert_eq!(*s.inner().seen.borrow(), [tag + before], "{case}: marked before the store was asked");
+                    match marks {
+                        Marks::Nothing => assert_eq!(numbers, 0, "{case}: nothing marked"),
+                        Marks::Paths(paths) => {
+                            for path in *paths {
+                                assert!(!t.valid(path, tag), "{case}: {path} marked");
+                            }
+                            assert_eq!(all, failed_held, "{case}: all");
+                            assert_eq!(numbers, paths.len() as u64 + u64::from(failed_held), "{case}: numbers taken");
+                        }
+                        Marks::AllIfHeldFailed => {
+                            assert_eq!(all, failed_held, "{case}: all");
+                            assert_eq!(numbers, u64::from(failed_held), "{case}: numbers taken");
+                        }
+                        Marks::All => {
+                            assert!(all, "{case}: all");
+                            assert_eq!(numbers, 1 + u64::from(failed_held), "{case}: numbers taken");
+                        }
+                        Marks::AllIfFailed => {
+                            assert_eq!(all, fail.is_some(), "{case}: all");
+                            assert_eq!(numbers, u64::from(fail.is_some()), "{case}: numbers taken");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn what_only_asks_passes_through_unmarked() {
+        let (t, _words) = table();
+        let mut s = Marked::new(Probe::new(true, None), Some((t, 1)));
+        let tag = t.seq();
+        assert!(s.read_only() && s.exact_names() && s.shares_maps() && s.holds_files());
+        assert!(s.over() && s.discards_waiting() && s.owed_wipe() && s.reseal_owed());
+        assert!(s.holds_changes(), "the store's own");
+        assert_eq!(s.held_version(1), Some(vec![18]));
+        s.release_hold(1);
+        s.hold();
+        assert_eq!(s.cache_counts(), Some((28, 29)));
+        assert_eq!(s.cache_bytes(), 30);
+        assert_eq!(s.cache_limit(Some(1)), 31);
+        assert_eq!(s.cache_drop(), 32);
+        assert_eq!(s.mended_on_reads(), 33);
+        assert_eq!(s.discard_step(1), 35);
+        assert_eq!(t.seq(), tag, "none of them marks");
+        assert_eq!(
+            *s.inner().log.borrow(),
+            [
+                "read_only", "exact_names", "shares_maps", "holds_files", "over", "discards_waiting", "owed_wipe", "reseal_owed", "held_version",
+                "release_hold", "hold", "cache_counts", "cache_bytes", "cache_limit", "cache_drop", "mended_on_reads", "discard_step",
+            ]
+        );
+        // The table's object is Marked's, not the store's.
+        assert_eq!(s.changes(), Some(1));
+        s.inner_mut().held = false;
+        assert!(!s.into_inner().held);
+    }
+
+    #[test]
+    fn an_owed_wipe_or_a_reseal_marks_all_only_when_it_may_have_changed_files() {
+        let (t, _words) = table();
+        let mut s = Marked::new(Probe::new(false, None), Some((t, 1)));
+        let tag = t.seq();
+        assert_eq!(s.owed_wipe_step(1), Some(Ok(36)));
+        assert_eq!(t.seq(), tag, "a wipe step that went: the same bytes answered");
+        assert_eq!(s.reseal_step(), Some(ResealStep::Done { user: 1, files: 2, others: 3 }));
+        assert!(!t.valid("any", tag), "a reseal step: any file may be rewritten");
+        let mut s = Marked::new(Probe::new(false, Some(Status::Full)), Some((t, 1)));
+        let tag = t.seq();
+        assert_eq!(s.reseal_step(), None);
+        assert_eq!(t.seq(), tag, "no reseal step: nothing");
+        assert_eq!(s.owed_wipe_step(1), Some(Err(Status::Full)));
+        assert!(!t.valid("any", tag), "a wipe step that failed, nothing held");
+        for held in [false, true] {
+            let mut s = Marked::new(Probe::new(held, Some(Status::Full)), Some((t, 1)));
+            let tag = t.seq();
+            assert_eq!(s.owed_wipe_step(1), Some(Err(Status::Full)));
+            assert_eq!(t.seq(), tag + 1, "held {held}: a failed wipe step marks all, once");
+            assert!(!t.valid("any", tag), "held {held}");
+            let mut s = Marked::new(Probe::new(held, None), Some((t, 1)));
+            let tag = t.seq();
+            assert_eq!(s.owed_wipe_step(1), Some(Ok(36)));
+            assert_eq!(t.seq(), tag, "held {held}: a wipe step that went marks nothing");
+        }
+    }
+
+    #[test]
+    fn without_a_table_every_method_is_the_stores_alone() {
+        for (what, _, call) in CALLS {
+            let mut s = Marked::new(Probe::new(true, Some(Status::DiskError)), None);
+            assert_eq!(call(&mut s), Err(Status::DiskError), "{what}");
+            assert_eq!(*s.inner().log.borrow(), [*what]);
+        }
+        let mut s = Marked::new(Probe::new(true, None), None);
+        s.changed_all();
+        s.mark_ahead(Some("d/p"));
+        s.pin_changes(&["d/p"]);
+        assert_eq!(s.owed_wipe_step(1), Some(Ok(36)));
+        assert!(s.reseal_step().is_some());
+        assert_eq!(s.changes(), None, "no table: none handed out, whatever the store says");
+        // And the store's own default: none.
+        assert_eq!(disk().changes(), None);
+    }
+
+    #[test]
+    fn a_refusal_with_nothing_held_marks_only_its_path() {
+        let (t, _words) = table();
+        let mut s = Marked::new(disk(), Some((t, 1)));
+        s.make_directory("d").unwrap();
+        s.commit_held().unwrap();
+        let tag = t.seq();
+        assert_eq!(s.remove("d/missing"), Err(Status::NotFound));
+        assert!(!t.valid("d/missing", tag), "marked before it was tried");
+        assert!(t.valid("other", tag), "nothing held: nothing else lost");
+        // With a change held, any refusal marks all: it may have dropped it.
+        s.hold();
+        s.write("d/f", APPEND, b"held").unwrap();
+        assert!(s.holds_changes());
+        let tag = t.seq();
+        assert_eq!(s.remove("d/missing"), Err(Status::NotFound));
+        assert!(!t.valid("other", tag), "a change held: all marked");
+        s.commit_held().unwrap();
+    }
+
+    #[test]
+    fn changed_all_reaches_every_path() {
+        let (t, _words) = table();
+        let mut s = Marked::new(disk(), Some((t, 1)));
+        let tag = t.seq();
+        s.inner_mut().make_directory("quiet").unwrap();
+        assert!(t.valid("quiet", tag), "a change through the store itself: nobody marks it");
+        s.changed_all();
+        assert!(!t.valid("quiet", tag) && !t.valid("", tag), "until changed_all");
+        assert_eq!(t.seq(), tag + 1);
+    }
+
+    #[test]
+    fn pinning_the_same_paths_again_takes_no_number_and_a_changed_set_marks_what_left() {
+        let (t, _words) = table();
+        let mut s = Marked::new(Probe::new(false, None), Some((t, 1)));
+        s.pin_changes(&["a", "b"]);
+        let tag = t.seq();
+        s.pin_changes(&["a", "b"]);
+        assert_eq!(t.seq(), tag, "the same set: nothing to do");
+        assert!(!t.valid("a", u64::MAX - 1) && !t.valid("b", u64::MAX - 1), "both held past any tag");
+        // "b" let go, "c" taken, "a" stays: only "b" marked afresh.
+        s.pin_changes(&["a", "c"]);
+        assert_eq!(t.seq(), tag + 1, "one mark: the path let go");
+        assert!(t.valid("b", t.seq()), "b answered again");
+        assert!(!t.valid("b", tag), "but not from before");
+        assert!(!t.valid("a", t.seq()) && !t.valid("c", t.seq()), "a and c pinned");
+        // Another spelling of a pinned path is that path: not let go.
+        let tag = t.seq();
+        s.pin_changes(&["/a/", "c"]);
+        assert_eq!(t.seq(), tag, "a written another way is still pinned: nothing marked");
+        assert!(!t.valid("a", t.seq()));
+    }
+
+    #[test]
+    fn marking_ahead_moves_to_the_latest_path() {
+        let (t, _words) = table();
+        let mut s = Marked::new(Probe::new(false, None), Some((t, 1)));
+        s.mark_ahead(Some("a"));
+        s.mark_ahead(Some("b"));
+        let tag = t.seq();
+        s.touch("b").unwrap();
+        assert_eq!(t.seq(), tag, "b is marked ahead");
+        s.touch("a").unwrap();
+        assert_eq!(t.seq(), tag + 1, "a no longer is");
+        s.mark_ahead(None);
+        s.touch("b").unwrap();
+        assert_eq!(t.seq(), tag + 2, "let go");
+    }
+
+    #[test]
+    fn a_fresh_table_on_known_zeros_writes_only_its_magic_and_refuses_null() {
+        let mut words = vec![0u64; WORDS].into_boxed_slice();
+        // SAFETY: WORDS aligned words, zeros, kept.
+        let t = unsafe { Table::fresh(words.as_mut_ptr(), true) }.expect("a table");
+        assert_eq!(t.seq(), 0);
+        assert_eq!(words[0], MAGIC);
+        assert!(words[1..].iter().all(|&w| w == 0));
+        // Over an old table, not zeroed: every number back to 0.
+        let (old, mut old_words) = table();
+        old.mark("x");
+        old.mark_all();
+        // SAFETY: as above.
+        let t = unsafe { Table::fresh(old_words.as_mut_ptr(), false) }.expect("a table");
+        assert_eq!(t.seq(), 0);
+        assert!(old_words[1..].iter().all(|&w| w == 0), "all numbers 0 again");
+        assert!(t.valid("x", 0));
+        // SAFETY: null is refused before it is used.
+        assert!(unsafe { Table::fresh(core::ptr::null_mut(), true) }.is_none());
+        // SAFETY: as above.
+        assert!(unsafe { Table::adopt(core::ptr::null_mut()) }.is_none());
+        // SAFETY: as above.
+        assert!(unsafe { Table::reader(core::ptr::null(), BYTES) }.is_none());
+        // SAFETY: refused for its alignment before it is read.
+        assert!(unsafe { Table::reader(words.as_ptr().cast::<u8>().add(4), BYTES) }.is_none(), "not 8-byte aligned");
+    }
+
+    #[test]
+    fn a_pin_holds_only_its_own_answer_and_a_mark_takes_it_back() {
+        let (t, _words) = table();
+        t.pin("a/b");
+        let now = t.seq();
+        assert_eq!(now, 0, "a pin takes no number");
+        assert!(!t.valid("a/b", now));
+        assert!(t.valid("a/b/c", now), "under it: its under is not pinned");
+        assert!(t.valid("a", now), "its parent");
+        let number = t.mark("a/b");
+        assert_eq!(number, t.seq());
+        assert!(t.valid("a/b", number), "marked: an answer asked now is kept again");
+        assert_eq!(t.mark_all(), number + 1, "numbers go on");
+    }
+
+    #[test]
+    fn each_prefix_is_hashed_root_first() {
+        let mut seen = Vec::new();
+        let (own, parent) = prefixes("/a//b/c/", |hash| seen.push(hash));
+        assert_eq!(seen.len(), 4, "the root, a, a/b, a/b/c");
+        assert_eq!(seen[0], OFFSET, "the root's");
+        assert_eq!((own, parent), (seen[3], seen[2]));
+        let (root, root_parent) = prefixes("", |_| {});
+        assert_eq!((root, root_parent), (OFFSET, OFFSET), "the root is its own parent");
+        let (a, a_parent) = prefixes("a", |_| {});
+        assert_eq!((a, a_parent), (seen[1], OFFSET));
+        assert_ne!(prefixes("ab", |_| {}).0, prefixes("a/b", |_| {}).0, "the separator counts");
+        assert!(slot(own) < SLOTS);
+        assert_ne!(slot(prefixes("a1", |_| {}).0), slot(prefixes("a2", |_| {}).0), "a last byte apart: other slots");
+    }
+
+    #[test]
+    fn a_client_keeps_nothing_until_asked_and_keeps_payloads_only_for_ok() {
+        let (t, _words) = table();
+        let mut kept = Answers::default();
+        // A refusal before anything was kept: nothing to let go, no slots made.
+        kept.keep("x", 0, 0, Status::DiskError, &[]);
+        assert!(kept.slots.is_empty(), "no table of slots for nothing");
+        assert!(kept.answer(t, "x", 0).is_none());
+        // A refusal for another path in the same slot leaves the kept one.
+        let file = stat_payload(Kind::File, 1);
+        kept.keep("p", 3, 0, Status::Ok, &file);
+        let slot = Answers::slot("p", 3);
+        // Another path, asked by the same STAT number, in the same slot.
+        let number = 3;
+        let other = (0..).map(|n| format!("q{n}")).find(|path| Answers::slot(path, number) == slot).expect("a path in its slot");
+        kept.keep(&other, number, 0, Status::DiskError, &[]);
+        assert!(kept.answer(t, "p", 3).is_some(), "another's refusal: what is kept stays");
+        // A newer answer for another path in the slot takes its place.
+        kept.keep(&other, number, 0, Status::NotFound, &[]);
+        assert!(kept.answer(t, "p", 3).is_none());
+        assert_eq!(kept.answer(t, &other, number), Some((Status::NotFound, &[][..])));
+        // A file with no name (unlinked, still open) is kept: nothing else can change it.
+        kept.keep("z", 0, 0, Status::Ok, &stat_payload(Kind::File, 0));
+        assert!(kept.answer(t, "z", 0).is_some());
+        // A version 2 answer, with metadata but not the file's number: kept.
+        let short = &file[..crate::protocol::STAT_SIZE_META];
+        kept.keep("v2", 0, 0, Status::Ok, short);
+        assert_eq!(kept.answer(t, "v2", 0), Some((Status::Ok, short)));
+        // A byte short of metadata: never.
+        kept.keep("v1", 0, 0, Status::Ok, &file[..crate::protocol::STAT_SIZE_META - 1]);
+        assert!(kept.answer(t, "v1", 0).is_none());
+    }
 }
