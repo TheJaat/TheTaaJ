@@ -267,17 +267,29 @@ The stack is a clerk at a sorting desk who is handed one parcel at a time and a 
 
 The checksum is one function, used for IPv4, ICMP, UDP and TCP:
 
-`net/src/checksum.rs:16-34`
+`net/src/checksum.rs:28-75`
 ```rust
-pub fn add(mut sum: u32, data: &[u8]) -> u32 {
-    let (words, rest) = data.as_chunks::<2>();
-    for word in words {
-        sum += u32::from(u16::from_be_bytes(*word));
-    }
-    if let [last] = rest {
-        sum += u32::from(*last) << 8;
+pub fn add(sum: u32, data: &[u8]) -> u32 {
+    let even = data.len() & !1;
+    let mut sum = sum + u32::from(sum_even(&data[..even]));
+    if let Some(&last) = data.get(even) {
+        sum += u32::from(last) << 8;
     }
     sum
+}
+// ...
+fn sum_even(data: &[u8]) -> u16 {
+    let (blocks, rest) = data.as_chunks::<32>();
+    let (mut a, mut b) = (0u64, 0u64);
+    for block in blocks {
+        let (words, _) = block.as_chunks::<4>();
+        a += u64::from(u32::from_le_bytes(words[0])) + u64::from(u32::from_le_bytes(words[1]));
+// ...
+    let mut s = (a & 0xFFFF_FFFF) + (a >> 32) + (b & 0xFFFF_FFFF) + (b >> 32);
+    while s >> 16 != 0 {
+        s = (s & 0xFFFF) + (s >> 16);
+    }
+    (s as u16).swap_bytes()
 }
 
 /// Folds the carries back in and inverts: the checksum to put in a
@@ -290,7 +302,7 @@ pub fn finish(mut sum: u32) -> u16 {
 }
 ```
 
-`as_chunks::<2>()` splits a slice into two-byte arrays plus a leftover; the sizes are known to the compiler, so no index can be out of range. `if let [last] = rest` is a *slice pattern*: it matches only when exactly one byte is left over.
+`as_chunks::<32>()` splits a slice into 32-byte arrays plus a leftover; the sizes are known to the compiler, so no index can be out of range. The words are added eight 32-bit little-endian numbers at a time into two 64-bit sums, not one 16-bit big-endian word at a time (net-fast-1): the ones' complement sum is the same whichever order each word's two bytes are read in, with the result's two bytes swapped (RFC 1071 2(B)), and since 2^16 is 1 modulo 0xFFFF a 32-bit number counts as its two halves. Two bytes a step had made the sums a large part of the network service's time. The result is not the plain sum of the words but one equal to it modulo 0xFFFF, and zero only when every word is - all that `finish` reads. `if let Some(&last) = data.get(even)` takes the odd byte left over, if there is one.
 
 Reading an IPv4 header follows the rule "never believe a length": every stated length is checked against the bytes really there before anything is sliced.
 
@@ -1673,6 +1685,8 @@ pub fn answer(reply: &[u8], sent: u64) -> Option<Answer> {
 ```
 
 (`i128` is used so that the subtraction of two 64-bit nanosecond counts can never overflow.)
+
+When the card does none of this - QEMU's virtio card on its own network offers no offloads at all - two things still cut the work a frame costs (net-fast-1). The driver rings the card's doorbell once a batch, not once a frame, and agrees on virtio's **event index** (`VIRTIO_F_EVENT_IDX`): the card asks for a doorbell only when it has stopped looking at a queue, and is asked for an interrupt only when the driver has stopped looking at one. Each doorbell and each interrupt is an exit to the hypervisor; one a frame had been almost half of the CPUs' time sending. And the network card service joins one connection's TCP segments that arrive together into one (`net/src/gro.rs`, what Linux calls GRO): only data after data in order, with the same headers but the lengths, checksums checked first, at most 16 KiB of data, let go at the end of each batch from the card. The stack then sees one segment and acknowledges it once, as Linux does with its own.
 
 Who may *set* the clock is the real question. The kernel's new system call `CLOCK_SET` needs a handle to the system with WRITE rights; init has one, and gives one to the network service (its manifest says `grant system write`, `user/services/net.service`). The service asks a time server at boot if DHCP named one (option 42), or when a `net.admin` program asks (`timesync`). The kernel also writes the new time to the real-time clock, so it survives a power-off.
 

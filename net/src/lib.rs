@@ -30,6 +30,7 @@ extern crate alloc;
 pub mod checksum;
 pub mod dhcp;
 pub mod dns;
+pub mod gro;
 pub mod hosts;
 pub mod hotplug;
 pub mod ntp;
