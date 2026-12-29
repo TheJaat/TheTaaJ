@@ -1,6 +1,6 @@
 # ipc-direct-1: pipes, ports and yields - a woken reader or server kept on its waker's CPU, a yield with nothing else to run returned at once
 
-*Journal entry · TheJat-WSL, 2026-12-29. On `spawn-fast-1` (55b91641f; TheKernel 2e343627). TheKernel: kernel64 (ipc.rs, threads.rs, sched.rs, process.rs). TheTaaJ: bench (taajbench.c, report.py, README.md). No IDL protocol or system call changed: idl/abi.lock is as it was.*
+*Journal entry · TheJat-WSL, 2026-12-29. On `spawn-fast-1` (55b91641f; TheKernel 2e343627). TheKernel: kernel64 (ipc.rs, threads.rs, sched.rs, process.rs; second round also irqtime.rs, interrupts.rs, lib.rs and the new synchold.rs). TheTaaJ: bench (taajbench.c, report.py, README.md). No IDL protocol or system call changed: idl/abi.lock is as it was.*
 
 ## Why
 
@@ -178,9 +178,120 @@ None found in the code that was there before. In this branch's own work:
 - After the round-4 nits (threads.rs's cheap check, sched.rs's comment and test): thread64, quickboot64, smp64 (20, 2, 1 CPUs), aarch64-thread-test, riscv64-test, and the kernel64 library's 1366 tests.
 - Not run: the full test64.
 
+## Second round: the hold bounded, every program's send held, the file service's requests kept on their CPU
+
+Base: this branch's first round (f91347973, TheKernel f6dbab5e). The coordinator's four points: the pipe hold's cost behind a writer that computes (pipe_latency_slow 518-780 us against about 100 with no hold) must not ship; find the wake-up that still crosses CPUs in ipcbench's 2-CPU round trip (13.4 us against 5.1 on 1 CPU); measure the file rows again; and write down what IBPB costs and what Linux does.
+
+### 1. A pipe's hold bounded by the timer, for writers that go on working (`kernel64::synchold`)
+
+A held reader was let go at its writer's first system call made 10 us after the write, or at the tick. A writer that computes in its program makes no system call, so its reader waited up to a slice (10 ms) while another CPU idled.
+
+Now a pipe's hold still waiting when its writer returns to its program sets the CPU's early timer for when the hold is due (`preempt_if_asked`, `arch::timer_wake_by`). That interrupt lets it go (`on_timer_early` → `release_hold_if_due`), or sets the timer again for a hold made since. A timer that comes after the writer's wait took the hold finds the reader already run: nothing to cancel, nothing offered, no miss counted. The choice (keep, let go, set the timer) is a pure function, `synchold::step`, host-tested.
+
+Setting the timer at every write cost a ping-pong dearly, because a ping-pong's writer does return to its program between its write and its read. Every round paid a timer write and, a round trip being about as long as the hold, an early interrupt: each a VM exit under KVM. pipe_proc went to 19.5 us against 13.8 with no hold at all. So:
+- **Only a writer that does not wait soon sets the timer.** A thread that waits (`announce`) while its own pipe hold is younger than 10 us is a writer that waits soon (`note_quick_wait`, `synchold::quick_after_wait`). Its holds set no timer for 1 ms after that (`still_quick`, QUICK_NS). The lapse is so that a producer that once waited on a full pipe, then computes between writes, sets the timer again. A miss clears it.
+- **Only the writer that made the hold sets the timer for it** (`synchold::writer_runs`). Before this check, a reader's own system call ends set timers for its writer's hold, which pipe_proc paid for (found by counting arms in a throwaway build: the arms came from the wrong thread).
+- **A hit resets the backoff.** A writer that waits soon after its own hold starts its count of misses over. Misses close in time but rare among a ping-pong's writes (a late round let go by the timer) used to climb to 255 plain writes. pipe_twowrite was 11-13 us against 7.5-8.5 with the timer off.
+- **The timer's slack.** At the timer, a hold due within 1 us is let go: the APIC counts its own clock, rounded down, and may come a hair early. Set again for the same time, it would interrupt once more at once.
+
+### 2. Every plain send a program makes held for its sender, not only a pipe's (Linux: pipes and unix sockets alike)
+
+ipcbench's two-program round trip is not a call. The request goes as a plain send on one channel and the reply as a plain send on another, so both wake-ups were plain and each crossed CPUs on 2 CPUs. Now a plain send by a program's thread, made in its system call, wakes its reader as a pipe's write does: the same hold, timer and backoff. Linux's unix sockets wake their reader WF_SYNC too.
+
+Sends by kernel threads, and sends from an interrupt handler (`threads::sends_from_program`, `IrqClock::inside`), stay plain: neither passes through a system call's end, where the bound is set. The kernel's own sends (`readable_now`) were plain and still are. i686 keeps no interrupt clock, so `in_handler` is false there; no handler sends on a channel. The flag is read once per send.
+
+### 3. A call to a more important server kept on its caller's CPU (`sync_fits`)
+
+The first round's file numbers (small_stat 22.3 to 14.8 us) came from the build before its review. The review's `sync_fits` refused a sync wake-up to a waiter more important than the running thread. fs runs at -3 ("watched"), its programs at 0, so every request to fs, and to every watched or interactive service, went across CPUs again. This round's first A/B found small_stat back at 21.
+
+For a call's request (RELEASE_NOW) that rule is wrong. Its caller waits within this very call, a few microseconds, and this CPU then chooses the more important server first. It is kept for held wake-ups, which wait behind a waker that goes on. A test covers it.
+
+### 4. IBPB: not changed
+
+A throwaway build without IBPB at switches between programs gave pipe_proc 8.0-11.1 us against 9.9-11.4 (round one, a noisy host): about 2-3 us per round trip when the two processes share a CPU, the IBPB itself under KVM being an MSR write that exits.
+
+What Linux does by default (`spectre_v2_user=auto`, which has meant `prctl` since Linux 5.16; it meant `seccomp` before):
+- IBPB is conditional. It is issued only at a switch between address spaces where a task asked for it with `prctl(PR_SET_SPECULATION_CTRL, PR_SPEC_INDIRECT_BRANCH, PR_SPEC_DISABLE)`, or, in `seccomp` mode, where a task runs under seccomp.
+- Every switch between processes pays it only with `spectre_v2_user=on`.
+- Most processes on a Linux desktop ask for nothing and pay nothing. TheTaaJ issues it at every switch between address spaces. Whether to follow Linux is the user's decision.
+
+### Measured
+
+KVM guest, 2 CPUs, bench-1's harness, under the perf lock, second runs, builds alternated, no other QEMU of mine running; us unless said. The base and Linux columns are this round's first A/B (spawn-fast-1's kernel with this tree's programs against Linux, 3 rounds × 3 runs, medians; Linux n=3). The final column is the committed kernel, from its alternations with a throwaway build whose hold timer was off (3 boots × 2 runs for the pipe rows, 3 × 2 for the file rows), all on the same day.
+
+| row | base (spawn-fast-1) | round 1 (f6dbab5e) | final | Linux |
+|---|---|---|---|---|
+| pipe_proc | 13.8 | 9.1 | **8.4-8.6** | 9.5 |
+| pipe_thread | 13.2 | 4.3 | **4.2-4.3** | 9.0 |
+| pipe_twowrite | 15.5 | 12.0 | **6.5-6.6** | 10.5 |
+| pipe_latency (writer 200 us) | 15.2 | 18.4 | 15-25 | 10.3 |
+| pipe_latency_slow (writer 5 ms) | 124.7 | 518-780 | **108-132** | 141.4 |
+| pipe_compute (both ends compute) | 52.7 | 53.3 | 53.2-53.7 | 51.5 |
+| yield (ns) | 154 | 57 | 56-61 | 103 |
+| yield_2threads (ns) | 185 | 58 | 57-60 | 103 |
+| small_stat | 21.0 | 21.3 | **12.2-12.9** | 0.53 |
+| small_read | 66.5 | 66.4 | **51.8-55.0** | 1.30 |
+| append_4k | 272 | 270 | 231-262 | 0.92 |
+
+The round 1 column comes from that A/B's "new" build: f6dbab5e's kernel. Its pipe_latency_slow is the first round's own figure. Note that round 1's small_stat was 21, not the 14.8 its journal gives: that figure was from the build before its review (section 3 above).
+
+The timer's cost, the final kernel against the same kernel with the timer off (3 alternations × 2 runs):
+- pipe_proc 8.4-8.6 against 8.7-9.3;
+- pipe_twowrite 6.5-6.6 against 7.5-8.5;
+- pipe_latency 15-25 against 19-29;
+- pipe_latency_slow 108-132 against 273-696.
+On the way there:
+- a timer at every write: pipe_proc 19.5;
+- the reader's call ends setting timers: pipe_proc 10.4-11.9;
+- misses counted with no reset on a hit: pipe_twowrite 10.9-12.7.
+
+ipcbench64-test (medians, then 99%):
+
+| CPUs | round trip, two programs | two threads | 1 KiB messages | 4 clients, server of 1 and 4 threads (requests/s) |
+|---|---|---|---|---|
+| 1, round 1 | 5069 ns, 9190 | 5036, 8310 | 252 MB/s | 15843, 16307 |
+| 2, round 1 | 13410 ns, 48967 | 14088, 48341 | 483 MB/s | 16180, 30460 |
+| 1, final | 5109 ns, 11808 | 5442, 15799 | 299 MB/s | 16895, 14663 |
+| 2, final | **5047 ns, 9239** | **5364, 7262** | **549 MB/s** | 17288, 31524 |
+
+On 2 CPUs a round trip between two programs now costs what it costs on one. A run right after the change in section 2 alone gave 4892 ns, 6716 on 2 CPUs.
+
+### Bugs (second round)
+
+None found in the code that was there before. In this round's own work:
+- The first round's `sync_fits` refused a call's request to a more important server (section 3). It cost the file rows the first round's gain, and its journal's small_stat came from the build before that fix. Found by this round's A/B.
+- A timer at every write's return made pipe_proc 19.5 us. A writer that waits soon now sets none (section 1). Found by measuring.
+- The quick test used the running thread's mark, not the writer's: a reader's call ends set timers for its writer's hold. Found by counting arms in a throwaway build: they came from the wrong thread.
+- Misses close in time climbed the backoff in a ping-pong, which turned its hold off for up to 255 writes (pipe_twowrite 11-13 us). A hit now resets it. Found by an A/B with the timer off and then with no miss counted at the timer.
+- The independent review, round 1: no bug. Its risks and nits were all taken:
+  - `stream_quick` was set by any wait, so a producer that blocked on a full pipe once kept it. It lapses now (1 ms).
+  - The writer, quick and quick-after-wait decisions are now pure functions with tests.
+  - The timer's slack.
+  - The i686 note.
+  - `sends_from_program` read once per send.
+- Round 2: no bug. Two nits: a test's name and a line that held only for held wake-ups, and a comment where `quick` is read but not used.
+- Kernel host tests flaked twice under the host's load from other lanes: waitnote's reader thread and ends' order test, a different one each time, neither touched here. The next run passed all of them.
+
+### Tests (second round)
+
+- Host: kernel64 library 1378 passed. New:
+  - synchold: 12 tests, covering the call's request, the held hold and its time, the pipe's timer, a quick writer, the re-arm, the slack, `writer_runs`, `quick_after_wait`, `still_quick` and the clock read early;
+  - irqtime: `inside` through nesting and a stray leave;
+  - sched: a watched server called by a fair program fits a call's request, not a held one.
+  The test `a_sync_wake_up_lending_nothing_fits_only_behind_no_more_important_thread` is renamed `..._fits_where_nothing_more_important_is_kept_waiting`.
+- Hand mutants: 18 in synchold.rs (each arm of `step`, the slack on either side, `writer_runs`, `quick_after_wait`, `still_quick`) and 2 in sched.rs (the strict rule): all 20 killed.
+- Coverage: kernel/abi 91.5% (floor 87), kernel/kernel64 93.7% (floor 91).
+- `make idl-check` passes (no protocol changed); `tools/ready-check.py` ready.
+- Boots, on the kernel before the review's two nits (a comment and a test's name):
+  - x86-64 (KVM): boot64-test (with smp64 at 20, 2 and 1 CPUs), smp64-test again alone, thread64, suspend64, hibernate64, quickboot64, faults64 (FAULTS_RUNS=5: 5 of 5 recovered), ipcbench64-test;
+  - emulated: aarch64-test, aarch64-thread-test, aarch64-smp-test, riscv64-test.
+- Not run: the full test64.
+
 ## Testing note
 
 To see the change by hand, on a 2-CPU machine (`make run64 RUN_CPUS=2`):
-- `taajbench switch` prints pipe_proc, pipe_thread and pipe_twowrite (about 10, 5 and 12 us here; 14-16, 13-15 and 19 before), and yield and yield_2threads (about 60 ns; 160 and 190 before).
-- pipe_latency_slow shows the backoff's cost: a few hundred us where no hold gives about 100.
-- Anything that waits on a pipe or a port is affected: the shell's pipelines, `|` between two programs that both compute, and the file service. A pipeline that seems to run on one CPU while the other idles, or a reader that lags its writer by a slice (10 ms), is this branch's to look at first.
+- `taajbench switch` prints pipe_proc, pipe_thread and pipe_twowrite (about 8.5, 4.3 and 6.5 us here; 14, 13 and 15.5 before), and yield and yield_2threads (about 60 ns; 154 and 185 before).
+- pipe_latency_slow (a writer computing 5 ms between writes) should stay near 100-130 us. A few hundred, or ms, means a held reader is waiting for its writer's next system call or the tick: the hold's timer (`kernel64::synchold`) is not doing its work.
+- `taajbench files .` prints small_stat at about 12.5 us (21 before): a request to fs stays on its caller's CPU.
+- `with programs ipcbench all` gives the same round trip on 2 CPUs as on 1, about 5 us.
+- Anything that waits on a pipe or a port is affected: the shell's pipelines, `|` between two programs that both compute, and the file service. A pipeline that seems to run on one CPU while the other idles, or a reader that lags its writer by a slice (10 ms), is this branch's to look at first, and so is a program whose messages to another arrive late by up to 10 us while it computes.
