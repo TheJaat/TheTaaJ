@@ -212,6 +212,12 @@ impl Table {
     }
 
     /// How many changes there have been: a kept answer's tag.
+    /// `all`: the number of the last change that may have changed
+    /// anything.
+    pub fn all(&self) -> u64 {
+        self.word(W_ALL).load(Ordering::Acquire)
+    }
+
     pub fn seq(&self) -> u64 {
         self.word(W_SEQ).load(Ordering::Acquire)
     }
@@ -362,6 +368,31 @@ pub fn open_tag(before: u64, after: u64, changes: bool) -> Option<u64> {
     } else {
         (after == before.wrapping_add(1)).then_some(after)
     }
+}
+
+/// Whether reads of a file opened as `kind` with `links` names may be
+/// answered from its OPEN's answer and the service's shared object of it
+/// while `valid(path, tag)` holds (fs-pages-2, the client's
+/// `files::File::read_shared`): a plain file with one name - a change
+/// through another name marks only that name.
+pub fn shares_reads(kind: crate::protocol::Kind, links: u32) -> bool {
+    kind == crate::protocol::Kind::File && links <= 1
+}
+
+/// The read (counted from 1) from which a descriptor's reads come from
+/// the file's shared object (fs-pages-2): one read is answered by the
+/// service as before - a file read once costs no MAP.
+pub const SHARE_AFTER_READS: u32 = 2;
+
+/// Whether the descriptor's `reads`-th read asks for the shared object.
+pub fn maps_at(reads: u32) -> bool {
+    reads >= SHARE_AFTER_READS
+}
+
+/// How many bytes a read of `wanted` at `offset` gets from a file of
+/// `size` bytes: 0 at or past its end.
+pub fn share_span(size: u64, offset: u64, wanted: usize) -> usize {
+    usize::try_from(size.saturating_sub(offset).min(wanted as u64)).unwrap_or(wanted)
 }
 
 /// A store whose changes are marked in a table before they are made (the
@@ -813,6 +844,9 @@ impl<S: Store> Store for Marked<S> {
     }
     fn changes(&self) -> Option<u64> {
         self.handle.filter(|_| self.table.is_some())
+    }
+    fn all_changed_at(&self) -> u64 {
+        self.table.map_or(0, |table| table.all())
     }
     fn pin_changes(&mut self, paths: &[&str]) {
         let Some(table) = self.table else { return };
@@ -2054,4 +2088,26 @@ mod tests {
         kept.keep("v1", 0, 0, Status::Ok, &file[..crate::protocol::STAT_SIZE_META - 1]);
         assert!(kept.answer(t, "v1", 0).is_none());
     }
+
+    /// fs-pages-2: which opened files' reads are answered from the
+    /// object, from which read on, and how much a read gets.
+    #[test]
+    fn reads_shared_rules_fs_pages_2() {
+        use crate::protocol::Kind;
+        assert!(shares_reads(Kind::File, 1));
+        assert!(shares_reads(Kind::File, 0), "a file removed while open: one name or none");
+        assert!(!shares_reads(Kind::File, 2), "a second name: its changes mark that name only");
+        assert!(!shares_reads(Kind::Directory, 1));
+        assert!(!maps_at(0));
+        assert!(!maps_at(1), "one read costs no MAP");
+        assert!(maps_at(2));
+        assert!(maps_at(u32::MAX));
+        assert_eq!(share_span(10, 0, 4), 4);
+        assert_eq!(share_span(10, 8, 4), 2, "short at the end");
+        assert_eq!(share_span(10, 10, 4), 0, "the end");
+        assert_eq!(share_span(10, 11, 4), 0, "past it");
+        assert_eq!(share_span(0, 0, 4), 0);
+        assert_eq!(share_span(u64::MAX, 0, usize::MAX), usize::MAX);
+    }
+
 }

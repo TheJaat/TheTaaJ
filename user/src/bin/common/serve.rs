@@ -1222,8 +1222,7 @@ fn shared_follow(nodes: &Nodes, shared: &mut fileserver::shared::Shared) {
 /// (`Store::pin_changes`, j115-rest-1). A detached object is written to
 /// nothing more: not among them.
 fn shared_pins(store: &mut impl Store, shared: &fileserver::shared::Shared) {
-    let paths: Vec<&str> = shared.files.iter().filter(|file| !file.detached).map(|file| file.path.as_str()).collect();
-    store.pin_changes(&paths);
+    store.pin_changes(&shared.pinned());
 }
 
 /// Whether an object's lists may grow by `more` pages: their kernel
@@ -1292,7 +1291,7 @@ fn map_shared(
             // nothing until touched, and its pages make room for
             // themselves (`Shared::fill`). Past SHARED_MAX objects of files
             // (or OBJECTS_MAX in all) the client copies, as before.
-            if !shared.room_for_object() {
+            if !shared.room_for_object() || (target.reads && !shared.room_for_read_only_object()) {
                 return refused(reply, Status::Busy);
             }
             let id = shared.next_id();
@@ -1317,10 +1316,8 @@ fn map_shared(
             file.strong = object;
             file.channel = channel;
             shared.files.push(file);
-            // From now on its mappings write what no request carries:
-            // clients' kept answers of it held off, before this answer
-            // goes (j115-rest-1; `serve_one` keeps it so).
-            shared_pins(store, shared);
+            // Pinned below if a writable handle is asked (j115-rest-1,
+            // fs-pages-2).
             bind(channel, SHARED | id);
             (shared.files.len() - 1, true)
         }
@@ -1333,6 +1330,12 @@ fn map_shared(
     // away on the way, so the program may still give its one handle away
     // (and close its hold) - the receiver then maps a detached object
     // (journal: Not done).
+    // The first writable handle: from now on its mappings write what no
+    // request carries - pinned before this answer goes (fs-pages-2: one
+    // only ever read through is not; `SharedFile::writable`).
+    if shared.give_writable(index, target.write) {
+        shared_pins(store, shared);
+    }
     let rights = taaj::rights::READ | taaj::rights::TRANSFER | if target.write { taaj::rights::WRITE } else { 0 };
     match taaj::duplicate(shared.files[index].strong, rights) {
         Ok(copy) => {
@@ -1765,6 +1768,9 @@ struct Service<'a, S: Store> {
     shared: fileserver::shared::Shared,
     /// Whether paths were pinned for it (`shared_pins`) at the last look.
     pinned: bool,
+    /// The store's `all` as it was at the last request (fs-pages-2):
+    /// when it moves, what read-only shared objects hold is dropped.
+    all_seen: u64,
     shared_touch: Option<SharedTouch>,
     /// When the shared files that linger were last tried (`shared_lingering`).
     linger_tried: u64,
@@ -2274,6 +2280,7 @@ pub fn serve_extra<'a, S: Store>(
         pagers: Pagers::new(),
         shared: fileserver::shared::Shared::new(taaj::page_size()),
         pinned: false,
+        all_seen: 0,
         shared_touch: None,
         linger_tried: 0,
         // Watching starts once the port is there, below.
@@ -3496,6 +3503,16 @@ fn serve_one<S: Store>(service: &mut Service<S>, key: u64) -> Served {
         shared_follow(&service.nodes, &mut service.shared);
         shared_pins(service.store, &service.shared);
         service.pinned = !service.shared.is_empty();
+    }
+    // Anything may have changed since the last request (`all` marked: a
+    // failed commit that lost held writes, a roll back): what read-only
+    // shared objects hold is dropped before this one is served, and
+    // read from the store again (fs-pages-2). A reader holding a tag from
+    // before sees the mark and asks.
+    let all = service.store.all_changed_at();
+    if all != service.all_seen {
+        service.all_seen = all;
+        service.shared.drop_read_only_pages(&mut KernelCalls);
     }
     match key & KIND {
         // A waiting lock's answer channel: closed by its client (EINTR,

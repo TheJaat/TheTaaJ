@@ -54,6 +54,7 @@
 //! threads with small stacks ran past their ends (message_buffer.rs).
 
 use alloc::string::String;
+use alloc::boxed::Box;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::cell::UnsafeCell;
@@ -502,7 +503,7 @@ fn open_twin(requests: Handle, patience: u64, more: u64) -> Result<File, FileErr
     let (ours, theirs) = crate::channel_create().map_err(FileError::Unreachable)?;
     let mut reply = MessageBuffer::zeroed();
     match exchange(requests, patience, Request::new(protocol::OPEN, "", open::TWIN | open::HERE | more), &[theirs], &mut reply) {
-        Ok(_) => Ok(File { channel: ours, kind: Kind::Directory, patience, line: Line::on() }),
+        Ok(_) => Ok(File { channel: ours, kind: Kind::Directory, patience, line: Line::on(), opened: None }),
         Err(error) => {
             let _ = crate::close(ours);
             Err(error)
@@ -1042,9 +1043,9 @@ impl Files {
     /// asked again without; this `Files` asks so from then on.
     pub fn open_reached(&self, name: &str, flags: u64) -> Result<(File, String), FileError> {
         let asked = !self.no_here.load(Ordering::Relaxed) && flags & open::HERE == 0;
-        let opened = match self.with_channel_reaching(protocol::OPEN, name, flags | if asked { open::HERE } else { 0 }, &[]) {
+        let opened = match self.with_made_channel_tagged(protocol::OPEN, name, flags | if asked { open::HERE } else { 0 }, &[], crate::channel_create) {
             Err(FileError::Refused(Status::BadRequest)) if asked => {
-                let again = self.with_channel_reaching(protocol::OPEN, name, flags, &[]);
+                let again = self.with_made_channel_tagged(protocol::OPEN, name, flags, &[], crate::channel_create);
                 // Only if it was the flag: a request bad for another
                 // reason is refused again.
                 if again.is_ok() {
@@ -1054,10 +1055,10 @@ impl Files {
             }
             opened => opened.map(|opened| (opened, asked)),
         };
-        let ((channel, reply, reached), here) = opened?;
+        let ((channel, reply, reached, opened), here) = opened?;
         let (kind, _) = protocol::stat(&reply).unwrap_or((Kind::File, 0));
         let line = if here { Line::on() } else { Line::off() };
-        Ok((File { channel, kind, patience: self.patience, line }, reached))
+        Ok((File { channel, kind, patience: self.patience, line, opened }, reached))
     }
 
     /// A request that sends one end of a new channel: our end, and the
@@ -1080,6 +1081,13 @@ impl Files {
     /// `with_channel_reaching`, the channel made by `make` (unix-named-1:
     /// a stream channel for a SOCK_STREAM connection).
     fn with_made_channel(&self, op: u8, name: &str, number: u64, data: &[u8], make: fn() -> Result<(Handle, Handle), crate::Error>) -> Result<(Handle, Vec<u8>, String), FileError> {
+        self.with_made_channel_tagged(op, name, number, data, make).map(|(ours, reply, reached, _)| (ours, reply, reached))
+    }
+
+    /// `with_made_channel`, and for an OPEN of a file with one name on
+    /// the private root, kept (j115-rest-1), what it was answered at its
+    /// tag (fs-pages-2, `Opened`).
+    fn with_made_channel_tagged(&self, op: u8, name: &str, number: u64, data: &[u8], make: fn() -> Result<(Handle, Handle), crate::Error>) -> Result<(Handle, Vec<u8>, String, Option<Box<Opened>>), FileError> {
         let mut name = String::from(name);
         for _ in 0..=LINKS_MAX {
             let (channel, sent, _) = self.route_for(op, number, &name);
@@ -1088,6 +1096,7 @@ impl Files {
             // A named socket's request on `requests`: on this program's
             // own twin, or not at all (`socket_exchange`).
             let socket = matches!(op, protocol::SOCK_BIND | protocol::SOCK_CONNECT) && channel.line.is_none() && channel.channel == self.requests;
+            let mut opened = None;
             let (ours, done) = if socket {
                 self.socket_exchange(request, make, &mut reply)?
             } else {
@@ -1107,12 +1116,15 @@ impl Files {
                         for stat in [0, protocol::STAT_FOLLOW] {
                             self.root.kept.keep(&sent, stat, tag, &done, &reply);
                         }
+                        if let Ok(n) = done {
+                            opened = Opened::of(&self.root, table, &sent, tag, &reply[1..=n]);
+                        }
                     }
                 }
                 (ours, done)
             };
             match done {
-                Ok(n) => return Ok((ours, reply[1..=n].to_vec(), self.path(&name))),
+                Ok(n) => return Ok((ours, reply[1..=n].to_vec(), self.path(&name), opened)),
                 Err(FileError::Refused(Status::Link)) => {
                     let _ = crate::close(ours);
                     name = self.linked(&name, &sent, &reply[1..])?;
@@ -2260,6 +2272,90 @@ impl Drop for ReadWindow {
     }
 }
 
+/// What a file's OPEN was answered (fs-pages-2): its size, at a tag of
+/// the changes table (j115-rest-1) - the file as it was at that number
+/// or later. While `valid(path, tag)` holds, nothing that changes the
+/// file has been made since: no write, truncate, rename of it or of a
+/// directory above, no link to it, no writable shared mapping of it
+/// (the service pins those), nothing marked `all` - every one marks a
+/// slot this checks, before it is made. So the file is the one opened,
+/// at `path` still, `size` bytes, and its shared object's pages are its
+/// bytes. Only for a file with one name, opened on the private root:
+/// a change through another name marks that name only.
+struct Opened {
+    /// Holds the table mapped for as long as this is kept.
+    _root: Arc<PrivateRoot>,
+    table: fileserver::changes::Table,
+    path: String,
+    tag: u64,
+    size: u64,
+}
+
+impl Opened {
+    /// From an OPEN's answer (`payload`, a STAT's), kept at `tag` for
+    /// `path`: a plain file with one name, or nothing.
+    fn of(root: &Arc<PrivateRoot>, table: fileserver::changes::Table, path: &str, tag: u64, payload: &[u8]) -> Option<Box<Opened>> {
+        let (kind, size) = protocol::stat(payload)?;
+        // Without its metadata the answer says nothing of its names
+        // (`meta` would say one): not kept, as `Answers::keep` keeps none.
+        if payload.len() < protocol::STAT_SIZE_META || !fileserver::changes::shares_reads(kind, protocol::meta(payload).links) {
+            return None;
+        }
+        Some(Box::new(Opened { _root: Arc::clone(root), table, path: String::from(path), tag, size }))
+    }
+
+    /// Nothing about the file changed since its OPEN was answered.
+    fn still(&self) -> bool {
+        self.table.valid(&self.path, self.tag)
+    }
+}
+
+/// How long a read from a file's shared object waits for a page its
+/// pager is asked for, before the read is asked of the service instead.
+pub const SHARE_READ_WAIT_NS: u64 = 1_000_000_000;
+
+/// A descriptor's reads through its file's shared object (fs-pages-2):
+/// how many it has asked, the object once it has it, or off for good -
+/// the file changed since it was opened, or the service keeps no such
+/// objects. The object is let go when this is dropped.
+pub struct ReadShare {
+    reads: u32,
+    object: Handle,
+    off: bool,
+}
+
+impl ReadShare {
+    pub const fn new() -> ReadShare {
+        ReadShare { reads: 0, object: 0, off: false }
+    }
+
+    /// Off for good, the object let go.
+    fn turn_off(&mut self) {
+        self.off = true;
+        if self.object != 0 {
+            let _ = crate::close(core::mem::replace(&mut self.object, 0));
+        }
+    }
+
+    /// Whether reads come from an object now (for the tests and fstat).
+    pub fn on(&self) -> bool {
+        self.object != 0
+    }
+}
+
+impl Default for ReadShare {
+    fn default() -> ReadShare {
+        ReadShare::new()
+    }
+}
+
+impl Drop for ReadShare {
+    fn drop(&mut self) {
+        self.turn_off();
+    }
+}
+
+
 /// How a read past one message went on (j115-10): to the end of the
 /// file, its size; or to be gone on with READs from an offset - the
 /// service does not know READ_INTO_AT, and nothing past that offset
@@ -2842,6 +2938,10 @@ pub struct File {
     /// on for one this program opened, and whose service took
     /// open::HERE, until a copy of the handle goes elsewhere.
     line: Line,
+    /// What its OPEN was answered, at a tag (fs-pages-2): reads answered
+    /// from its size and its shared object while nothing about it has
+    /// changed (`read_shared`).
+    opened: Option<Box<Opened>>,
 }
 
 impl File {
@@ -2850,7 +2950,7 @@ impl File {
     /// only: whoever handed it on may hold the channel too, and an
     /// answer in place could be taken by either (j115-13).
     pub fn from_handle(channel: Handle) -> Result<File, FileError> {
-        let mut file = File { channel, kind: Kind::File, patience: crate::ANSWER_WAIT, line: Line::off() };
+        let mut file = File { channel, kind: Kind::File, patience: crate::ANSWER_WAIT, line: Line::off(), opened: None };
         file.kind = file.stat()?.0;
         Ok(file)
     }
@@ -2958,6 +3058,82 @@ impl File {
         let taken = n.min(out.len());
         out[..taken].copy_from_slice(&reply[1..=taken]);
         Ok(taken)
+    }
+
+    /// A read answered with no message (fs-pages-2), or None: ask the
+    /// service. While nothing about the file changed since its OPEN was
+    /// answered (`Opened::still`), a read at or past the size it was
+    /// answered is the end, and from the second read on (`changes::maps_at`)
+    /// the bytes are copied from the file's shared object (MAP_SHARE,
+    /// read-only, asked once) by MEMORY_READ - a page not there asked of
+    /// the service as a touch would, but a page it cannot give, or not
+    /// within SHARE_READ_WAIT_NS, is None here, never the end of the
+    /// program. The table is looked at again after the copy: a change
+    /// marked meanwhile may have torn it, and the read is asked instead,
+    /// as from then on (seqlock-style; the service marks before it
+    /// changes). Asked too, as from then on, once the file's channel is
+    /// found closed or a copy failed.
+    pub fn read_shared(&self, offset: u64, out: &mut [u8], share: &mut ReadShare) -> Option<usize> {
+        if share.off || out.is_empty() {
+            return None;
+        }
+        let Some(opened) = self.opened.as_deref() else {
+            share.off = true;
+            return None;
+        };
+        // The table, and the file's channel: a service that ended takes
+        // its table's marks with it, and one started again with no hold
+        // makes a new table this one never hears of - its channel closed
+        // says so (between requests nothing waits on it: ready means the
+        // service that made it ended, or a late answer came - asked
+        // either way, as `PrivateRoot::get` does for the root).
+        if !opened.still() || !matches!(crate::poll(&[self.channel]), Ok(None)) {
+            share.turn_off();
+            return None;
+        }
+        let n = fileserver::changes::share_span(opened.size, offset, out.len());
+        if n == 0 {
+            return Some(0);
+        }
+        if share.object == 0 {
+            share.reads = share.reads.saturating_add(1);
+            if !fileserver::changes::maps_at(share.reads) {
+                return None;
+            }
+            let length = opened.size.checked_next_multiple_of(crate::page_size())?;
+            match self.map_flags(0, length, protocol::MAP_SHARE | protocol::MAP_SHARE_READS) {
+                Ok((object, bytes)) if bytes == opened.size => share.object = object,
+                Ok((object, _)) => {
+                    let _ = crate::close(object);
+                    share.turn_off();
+                    return None;
+                }
+                Err(_) => {
+                    share.turn_off();
+                    return None;
+                }
+            }
+        }
+        let deadline = crate::monotonic_ns().saturating_add(SHARE_READ_WAIT_NS);
+        let mut done = 0;
+        while done < n {
+            let piece = (n - done).min(abi::MEMORY_COPY_MAX as usize);
+            // A page the service cannot give, or not in time: this read
+            // and every later one asked of it (the review: a busy service
+            // or a lost page would make each read wait first).
+            if crate::memory_read_until(share.object, offset + done as u64, &mut out[done..done + piece], deadline).is_err() {
+                share.turn_off();
+                return None;
+            }
+            done += piece;
+        }
+        // Both again (the review): a change, or the service's end and a
+        // new one's change, while the copy was made.
+        if !opened.still() || !matches!(crate::poll(&[self.channel]), Ok(None)) {
+            share.turn_off();
+            return None;
+        }
+        Some(n)
     }
 
     /// `read_at`, a big read through `window` (fread-big-1): up to a
