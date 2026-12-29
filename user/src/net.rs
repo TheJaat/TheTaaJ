@@ -955,8 +955,10 @@ pub struct TcpStream {
     local_port: u16,
     peer: (Ip, u16),
     /// Bytes that arrived in one message or record and were not all
-    /// asked for yet: `held[start..end]`.
-    held: alloc::boxed::Box<[u8]>,
+    /// asked for yet: `held[start..end]`. Made at its first use
+    /// (net-fast-3): a connection whose records are read whole into
+    /// room enough (or that carries none) never makes it.
+    held: alloc::vec::Vec<u8>,
     start: usize,
     end: usize,
     /// The other side has said it has no more to send.
@@ -975,10 +977,25 @@ pub struct TcpStream {
     in_moved: bool,
     /// Grown rings came: no second ones.
     grew: bool,
+    /// Within one write (net-fast-3, `write_pieces`): the service's
+    /// doorbell is rung after every few records, and the write's last,
+    /// not after each - fewer wakes of the service, which then sends
+    /// several records as one segment - and before any wait for room.
+    /// `bell_owed`: a record went in while it slept.
+    hold_bell: bool,
+    bell_owed: bool,
 }
 
 /// The longest a message or a record brings.
 const HELD_MAX: usize = max(net::STREAM_DATA_MAX, net::STREAM_RECORD_MAX);
+
+/// `held`, made HELD_MAX long if it is not yet.
+fn held_room(held: &mut alloc::vec::Vec<u8>) -> &mut [u8] {
+    if held.len() < HELD_MAX {
+        held.resize(HELD_MAX, 0);
+    }
+    held
+}
 
 const _: () = assert!(net::STREAM_RING_HEADER == ring::HEADER);
 const _: () = assert!(net::STREAM_RING_OUT + ring::size(net::STREAM_RING_CAPACITY) == net::STREAM_RING_MEMORY);
@@ -1049,7 +1066,7 @@ impl TcpStream {
             channel,
             local_port,
             peer: (to, port),
-            held: alloc::vec![0u8; HELD_MAX].into_boxed_slice(),
+            held: alloc::vec::Vec::new(),
             start: 0,
             end: 0,
             ended: false,
@@ -1059,6 +1076,8 @@ impl TcpStream {
             out_moved: false,
             in_moved: false,
             grew: false,
+            hold_bell: false,
+            bell_owed: false,
         };
         // Already there, if at all: no wait.
         let _ = stream.receive_one(0);
@@ -1132,7 +1151,7 @@ impl TcpStream {
         let direct = out.is_some();
         let into: &mut [u8] = match out {
             Some(out) => out,
-            None => &mut self.held,
+            None => held_room(&mut self.held),
         };
         let taken = rings.arrived.next(into);
         if rings.arrived.room_needed_half() {
@@ -1288,7 +1307,7 @@ impl TcpStream {
                         }
                     }
                     ([net::STREAM_DATA, data @ ..], 0) => {
-                        self.held[..data.len()].copy_from_slice(data);
+                        held_room(&mut self.held)[..data.len()].copy_from_slice(data);
                         (self.start, self.end) = (0, data.len());
                     }
                     ([net::STREAM_END], 0) => self.ended = true,
@@ -1379,15 +1398,46 @@ impl TcpStream {
     /// sockets): whole messages or records while there is room for
     /// them. How many bytes; 0 if none could be.
     pub fn try_write(&mut self, data: &[u8]) -> Result<usize, NetError> {
+        let (written, sent) = self.write_pieces(data, false);
+        sent.map(|()| written).map_err(|(_, error)| error)
+    }
+
+    /// `data` to the service in pieces, waiting for room if `wait`
+    /// (else up to the first that finds none): how many bytes went in
+    /// whole pieces, and the failure if one came. The service's
+    /// doorbell is held (net-fast-3, `hold_bell`): a bell owed is rung
+    /// after every BELL_AFTER records, and after the last -
+    /// so a write of several records wakes it once or twice, not once
+    /// a record, and a long one still starts it early.
+    fn write_pieces(&mut self, data: &[u8], wait: bool) -> (usize, Result<(), (usize, NetError)>) {
+        const BELL_AFTER: usize = 2;
         let piece_max = if self.rings.is_some() { net::STREAM_RECORD_MAX } else { net::STREAM_DATA_MAX };
-        let mut written = 0;
-        for piece in data.chunks(piece_max) {
-            if !self.send(net::STREAM_RECORD_DATA, piece, false)? {
-                break;
+        let mut went = 0;
+        let mut sent = Ok(());
+        self.hold_bell = true;
+        for (n, piece) in data.chunks(piece_max).enumerate() {
+            match self.send(net::STREAM_RECORD_DATA, piece, wait) {
+                Ok(true) => went += piece.len(),
+                Ok(false) => break,
+                Err(error) => {
+                    sent = Err((went, error));
+                    break;
+                }
             }
-            written += piece.len();
+            if (n + 1) % BELL_AFTER == 0 {
+                if let Err(error) = self.ring_owed() {
+                    sent = Err((went, error));
+                    break;
+                }
+            }
         }
-        Ok(written)
+        self.hold_bell = false;
+        let rung = self.ring_owed();
+        match (sent, rung) {
+            (Err(failed), _) => (went, Err(failed)),
+            (Ok(()), Err(error)) => (went, Err((went, error))),
+            (Ok(()), Ok(())) => (went, Ok(())),
+        }
     }
 
     /// As `read_until`, for as long as it takes. 0 is the end.
@@ -1433,11 +1483,28 @@ impl TcpStream {
         }
     }
 
+    /// The doorbell a held write owes the service (`hold_bell`), rung.
+    fn ring_owed(&mut self) -> Result<(), NetError> {
+        if !core::mem::take(&mut self.bell_owed) {
+            return Ok(());
+        }
+        match crate::send(self.channel, &[net::STREAM_READY], &[]) {
+            Ok(()) | Err(Error::QueueFull) => Ok(()),
+            Err(Error::PeerClosed) => Err(self.closed()),
+            Err(error) => Err(NetError::Unreachable(error)),
+        }
+    }
+
     /// As `send`, through the ring of what is to be sent.
     fn send_to_ring(&mut self, tag: u32, piece: &[u8], wait: bool) -> Result<bool, NetError> {
         loop {
             if let Some(status) = self.failed {
                 return Err(NetError::Refused(status));
+            }
+            // Before anything that may wait for the service: what it
+            // owes it is rung.
+            if !self.out_moved && self.grown.is_some() {
+                self.ring_owed()?;
             }
             // The first ring's MOVED before anything in the grown one.
             if !self.leave(wait)? {
@@ -1447,6 +1514,10 @@ impl TcpStream {
             match rings.to_send.push(tag, &[piece]) {
                 Ok(()) => {
                     if rings.to_send.wake_needed() {
+                        if self.hold_bell && tag == net::STREAM_RECORD_DATA {
+                            self.bell_owed = true;
+                            return Ok(true);
+                        }
                         match crate::send(self.channel, &[net::STREAM_READY], &[]) {
                             // Full of messages: the service has some to
                             // read, and will look at the ring.
@@ -1473,6 +1544,10 @@ impl TcpStream {
                 }
                 Err(ring::Error::Full) if !wait => return Ok(false),
                 Err(ring::Error::Full) => {
+                    // The service told of what fills the ring, or it
+                    // would never make room.
+                    self.ring_owed()?;
+                    let Some(rings) = self.rings.as_mut() else { return Err(NetError::Refused(net::RESET)) };
                     // Woken by the service's doorbell for room - or by
                     // any message, after which the ring is tried again.
                     if rings.to_send.wait_room() && self.receive_one(u64::MAX).is_err() {
@@ -1485,6 +1560,8 @@ impl TcpStream {
                     self.failed.get_or_insert(net::RESET);
                     self.rings = None;
                     self.grown = None;
+                    // (No ring for a doorbell to be about.)
+                    self.bell_owed = false;
                 }
             }
         }
@@ -1504,13 +1581,7 @@ impl TcpStream {
     /// failure is kept). It said EPIPE, as if nothing had gone. As for
     /// `write`, handed over is not arrived.
     pub fn write_counted(&mut self, data: &[u8]) -> Result<(), (usize, NetError)> {
-        let piece_max = if self.rings.is_some() { net::STREAM_RECORD_MAX } else { net::STREAM_DATA_MAX };
-        let mut went = 0;
-        for piece in data.chunks(piece_max) {
-            self.send(net::STREAM_RECORD_DATA, piece, true).map_err(|error| (went, error))?;
-            went += piece.len();
-        }
-        Ok(())
+        self.write_pieces(data, true).1
     }
 
     /// No more will be written: the other side reads to the end and

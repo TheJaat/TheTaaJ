@@ -177,7 +177,9 @@ struct StreamRings {
     from_program: ring::Consumer,
     /// A record from the program the connection had no room for all of
     /// yet: `carry[at..end]`.
-    carry: alloc::boxed::Box<[u8]>,
+    /// Made at its first use (net-fast-3): a connection whose records
+    /// always fit whole never makes it.
+    carry: Option<alloc::boxed::Box<[u8]>>,
     at: usize,
     end: usize,
     /// The program has gone: what its ring holds is still sent, and
@@ -201,6 +203,13 @@ struct StreamRings {
 // shard's thread that serves their connection (K203 step 3) and are used
 // there alone.
 unsafe impl Send for StreamRings {}
+
+/// The most a program's records are written into its connection before
+/// it is told to send (net-fast-3): a few of the longest segments'
+/// worth (net::stack::SEGMENT_LARGE, for a card that takes them), so
+/// that a segment is no longer cut at each record's end (STREAM_RECORD_
+/// MAX, 32 KiB), and the first goes before the whole buffer is filled.
+const SEND_HELD_MAX: usize = 256 * 1024;
 
 impl StreamRings {
     /// New rings, offered on `channel` (abi::net's STREAM_RINGS, the
@@ -228,7 +237,7 @@ impl StreamRings {
             let _ = taaj::memory_unmap(base);
             return None;
         };
-        let carry = alloc::vec![0u8; protocol::STREAM_RECORD_MAX].into_boxed_slice();
+        let carry = None;
         // `grown` true until the program says it follows grown rings.
         Some(StreamRings { base, to_program, from_program, carry, at: 0, end: 0, gone: false, moved: 0, grown: true, grown_base: None, grown_from: None })
     }
@@ -282,9 +291,26 @@ impl StreamRings {
     /// for it - and its end, once read. Ok(true): nothing is left of it
     /// for now. Err: the program's ring is wrong.
     fn send_out(&mut self, stack: &mut Stack, wire: &mut Card<'_>, n: usize, stream: &mut Stream, channel: Handle, ms: u64) -> Result<bool, ()> {
+        let mut held = 0;
+        let out = self.send_out_held(stack, wire, n, stream, channel, ms, &mut held);
+        if held > 0 {
+            stack.tcp_flush(n, ms, wire);
+        }
+        out
+    }
+
+    /// `send_out`'s records, written into the connection without being
+    /// sent (net-fast-3): flushed every SEND_HELD_MAX bytes, and whenever
+    /// the carry's `tcp_write` sends (which sends all that is held too);
+    /// `held` counts what waits to be sent, which `send_out` flushes.
+    #[allow(clippy::too_many_arguments)]
+    fn send_out_held(&mut self, stack: &mut Stack, wire: &mut Card<'_>, n: usize, stream: &mut Stream, channel: Handle, ms: u64, held: &mut usize) -> Result<bool, ()> {
         loop {
             if self.at < self.end {
-                self.at += stack.tcp_write(n, &self.carry[self.at..self.end], ms, wire);
+                let carried = self.carry.as_deref().unwrap_or(&[]);
+                self.at += stack.tcp_write(n, &carried[self.at..self.end], ms, wire);
+                // (Sent with it: what was held too.)
+                *held = 0;
                 if self.at < self.end {
                     // No room: more at the next look, after the other
                     // side has acknowledged some (not asleep: the
@@ -302,26 +328,29 @@ impl StreamRings {
             // is copied once from the ring, never read there twice.
             let carry = &mut self.carry;
             let moved = &mut self.moved;
-            let next = self.from_program.next_in_place(carry.len(), |tag, record| {
+            let next = self.from_program.next_in_place(protocol::STREAM_RECORD_MAX, |tag, record| {
                 if tag != protocol::STREAM_RECORD_DATA {
                     return (tag, 0);
                 }
                 let length = record.len();
                 *moved += length as u64;
                 let taken = if length <= stack.tcp_writable(n) {
-                    stack.tcp_write_with(
-                        n,
-                        length,
-                        &mut |first, second| {
-                            record.copy_to(0, first);
-                            record.copy_to(first.len(), second);
-                        },
-                        ms,
-                        wire,
-                    )
+                    stack.tcp_write_held(n, length, &mut |first, second| {
+                        record.copy_to(0, first);
+                        record.copy_to(first.len(), second);
+                    })
                 } else {
                     0
                 };
+                *held += taken;
+                if *held >= SEND_HELD_MAX {
+                    stack.tcp_flush(n, ms, wire);
+                    *held = 0;
+                }
+                if taken == length {
+                    return (tag, 0);
+                }
+                let carry = carry.get_or_insert_with(|| alloc::vec![0u8; protocol::STREAM_RECORD_MAX].into_boxed_slice());
                 (tag, record.copy_to(taken, carry))
             });
             if self.from_program.room_needed_half() && !self.gone {
@@ -580,7 +609,9 @@ impl Card<'_> {
         if self.loses() {
             return;
         }
-        let deadline = taaj::ticks() + CARD_WAIT;
+        // The deadline taken only once the ring is found full (net-fast-3:
+        // a clock's system call for every frame sent, before).
+        let mut deadline = None;
         // (The cards' lock is held for one frame's push into the ring,
         // and given back while the driver is waited for. A shard's thread
         // pushes into its own ring to the card, K203 step 5, under a lock
@@ -603,7 +634,7 @@ impl Card<'_> {
                     *self.stuck = false;
                     return;
                 }
-                Err(Error::QueueFull) if !*self.stuck && taaj::ticks() < deadline => taaj::yield_now(),
+                Err(Error::QueueFull) if !*self.stuck && taaj::ticks() < *deadline.get_or_insert_with(|| taaj::ticks() + CARD_WAIT) => taaj::yield_now(),
                 Err(Error::QueueFull) => {
                     *self.stuck = true;
                     break;
