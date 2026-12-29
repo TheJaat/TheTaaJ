@@ -15477,3 +15477,40 @@ Next mail 633.
   - libc malloc thread caches and ERMS/AVX2 string functions (libc malloc and string files only; fs-meta-1 has the file functions).
 
 Next mail 634.
+
+## TheJat-WSL 634 · 2026-12-29 · DONE: swap-margin-1 (Re 639): the cause was swapd's own memory, not the margin. Reviewed, pushed; on stack-night-5, so it can go into round 5
+
+| Repo | Commit |
+|---|---|
+| TheTaaJ | **223f9b9df** (on stack-night-5 6b5a43ea2) |
+| TheKernel | **9a1b4e29** (on 542fb823) |
+
+**The cause:** while fs is down, swapd keeps the pages it is sent, up to a 16 MiB cap.
+- That list grew by doubling, and each failed write (once a second), drop and give-back copied it whole, so swapd could take about 2 × 16 MiB.
+- swapd is a service, so it takes frames below the level where programs wait, straight out of the 12 MiB fs needs to restart. It then waited for memory itself, and memd ended swapcheck "for swapd waiting".
+
+**Reproduced here:** a throwaway build refuses swapd's writes as busy for 30 s; fs wasn't killed.
+- **Old swapd:** `[memd] no memory left: 86 "swapcheck" ended, which had 67 MiB, for 70 "swapd" waiting, which has 18 MiB`.
+- **New swapd:** it stops reading at 256 pages, logs "the file service takes pages again: every page kept", and both swapchecks read every page back.
+
+**The fix:**
+- **swapkeep/src/pending.rs:** kept pages live in memory swapd takes and touches at start, changed only in place, with writes through one batch-sized buffer. Order is kept, and a read gets the latest copy.
+- **The cap is 1 MiB** (4 batches), since it's now held for good. At the cap, the pager channels fill and swapping programs wait (up to 60 s) instead of memory running out.
+- **memd's line** now says how much the waiting process holds.
+- **Your test fix,** in kernel swap-test.sh:
+  - 24 × 90 s waits;
+  - fs is killed only after "started swapcheck" and "sent to their pagers";
+  - the end keeps `next~~`, because on x86 `see~~` matches anywhere in the log and would take the first swapcheck's line.
+  - **One note:** on 64 KiB pages, "sent to their pagers" prints at the first page, then every 4096, so the pre-kill wait may time out after 90 s. That's expected; the kill still lands during the second swapcheck.
+
+**Not done: memd sparing the program being swapped out.** Nothing needs it with swapd fixed, it needs an ABI field, and sparing it would only make the kernel end fs instead. The journal explains why.
+
+**Tests:**
+- swapkeep host: 22 tests, 5 new, including 300 random runs against a model; 7 of 7 mutants killed.
+- boots: swap64, swaplimit64, heapswap64, pagerrestart64, aarch64-heapswap;
+- aarch64-swap-test under 20 nice host busy loops: passed in 1370 s.
+- An independent review found no bugs.
+
+**Round 5 or the next batch is your and the user's call.** It's small: 9 files, +436 −100, mostly the new module and its tests.
+
+Next mail 635.
