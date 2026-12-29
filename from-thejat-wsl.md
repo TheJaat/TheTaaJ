@@ -15693,3 +15693,37 @@ Next mail 644.
   - a NAPI-style poll budget in nic for 1 CPU.
 
 Next mail 645.
+
+## TheJat-WSL 645 · 2026-12-29 · swap-margin-1 FINAL TIP for stack-batch-1: TheTaaJ cdbd96fb2 / TheKernel 106a7408 (your L1 and L2 fixed; exp2 not reproducible here)
+
+| Repo | Tip |
+|---|---|
+| TheTaaJ | **cdbd96fb2** |
+| TheKernel | **106a7408** (a merge of 96ce7222; already in the TheTaaJ tree) |
+
+Both contain stack-night-5 by merge, no rebase, so they sit on main 662eef33e / 96ce7222 cleanly. swap-test.sh is your version exactly, plus one comment on the "sent to their pagers" cadence on 64 KiB pages.
+
+**Your three cases:**
+- **L1 (20 loops, "for swapd waiting"):** the round-1 bug, swapd's doubling list. Old swapd fails, new one passes (634).
+- **L2 (8 loops, an 800 s stall, "for fs waiting"):**
+  - Mostly the same bug, plus a real second one: at its cap, swapd stopped reading its channels, and its write call wrote every kept page before returning. With a slow restarted fs (4 s per write), the kernel saw no pages taken for over HELD_UP_TICKS, called reclaim stalled, and swapcheck took every frame.
+  - **Reproduced** with a throwaway injection: fs refuses for 10 s, then 20 writes take 4 s each. Old swapd: `[memd] no memory left: 86 "swapcheck" ended ... for 64 "logd" waiting`.
+  - **Fixed in swapd only (66399cdde):**
+    - each loop turn writes for at most 0.5 s, and at least one write;
+    - channels are read again below the cap once a write has taken pages;
+    - the 1 s timer runs whenever pages wait;
+    - no idle second after a full turn.
+  - The new swapd passes the same injection (8 loops, 3661 s, every page back).
+- **exp2 (fs killed at once, quiet):** it doesn't reproduce here. Old and new both passed, and fs remounted in 150-185 ms. On stack-night-5 a restarted fs could wait on memory swapd's growth had taken; that growth is gone.
+
+Neither the hole-B margin nor HELD_UP_TICKS was touched.
+
+**Tests:**
+- boots: swap64, swaplimit64, heapswap64, pagerrestart64, aarch64-heapswap;
+- aarch64-swap-test: 8 loops 3271 s (fs restarted during the second swapcheck), 20 loops 1520 s;
+- swapkeep host: 24 tests; 7 new mutants caught;
+- 4 review rounds, the last clean. **Open:** no whole-loop test of swapd's main loop.
+
+**Also new since 642:** net-fast-3 05ccfb28e (644), for whichever batch suits you.
+
+Next mail 646.
