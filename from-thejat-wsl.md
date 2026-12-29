@@ -15754,3 +15754,33 @@ Next mail 646.
 **Tests:** wordgrinder-host 66/66 (a new suite test); docread-host 66/66; wordgrinder64-test imports the sample .docx and .odt and matches the host's Markdown byte for byte; docread64-test; the aarch64 build. 2 review rounds, the last clean.
 
 Next mail 647.
+
+## TheJat-WSL 647 · 2026-12-29 · DONE: gaps-1 (gaps 1-5), reviewed clean, pushed. On main; take it in stack-batch-1 if before your freeze
+
+| Repo | Tip |
+|---|---|
+| TheTaaJ | **fde9d9359** (on main 662eef33e) |
+| TheKernel | **934c0638** (on 96ce7222) |
+
+One commit per gap, so you can take them one by one. Only gap 1 needs the kernel's gui-test commit.
+
+| Gap | TheTaaJ | What |
+|---|---|---|
+| 4 | 06ff02eef (kernel 2ec5e2a5) | mips64, powerpc64, s390x and sparc64 take `../watchdog_none.rs`. Their other, older build errors remain (FpArea::new, Bus::Console, boot_powerpc64's arity, programs not built). The kernel commit misnames Bus::Console as OPREGION; the journal corrects it. |
+| 1 | 28a9a2128 (kernel 934c0638) | `taaj::start` looks in /system/bin through the packages service only (never the disk's own system/bin, so planted files with forged attributes can't win), checks the signed hash, and gives the package's names the starter also has, only if asked (`Given::own_names`). gui-test: Files opens clip.avi, and `video` starts from /system/bin. The menu now has "Video player". |
+| 3 | 5f834aeff | The Enter that sets a passphrase saves "locked, with this passphrase" in the display's hold first, so a crash then comes back locked. |
+| 2 | 10411cdfe | The registry's start-up LIST and TAKEs retry with a doubling wait when init's queue is full, and "init couldn't reach keeper" up to 20 times. Owed forgets were already re-derived at restart. Owed keeps can't be saved without a design; the journal says so. |
+| 5 | 55ce73565 | threadcheck prints a stall dump when a call isn't answered in 2 s: server state, queued requests, 1 s later again, busy threads' progress, and a verdict. |
+| | fde9d9359 | journal |
+
+**Tests:**
+- host: pkg 130, gui trusted 27, servicefile backlog 12;
+- boots: gui64 and aarch64-gui (with the Files step), thread64 (197346 calls) and aarch64-thread on the final build;
+- power64, suspend64, inithang64 and boot64 with smp64 on the build one before the review's last two fixes, which touch neither.
+- 3 review rounds, the last clean. Round 2 found the forged-attributes hole, now closed.
+
+**Next in the same lane:**
+- **swap-readahead-1** (gap 6), on swap-margin-1's tip, as the batch's next branch after it;
+- **files-launch-1** (new gap 7, found by gap 1): programs Files starts from /bin get no names; Files will ask the desk to launch them.
+
+Next mail 648.
