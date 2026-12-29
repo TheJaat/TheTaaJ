@@ -175,14 +175,14 @@ The items are from the work list on `night-b19` (2026-12-12). An item marked par
 
 | Items |
 |---|
-| K161-K175, K205-K207, E6, E7 |
+| K161-K175, K205-K207, E7 (E6 moved to "Later", the user, 2026-12-29) |
 
 **The user's manual test:**
 - `make run-riscv64` and each other architecture's run target: the shell, files and the network.
 
 ### Later: only when the user says
 
-Era 8 (the AI engine), Eras 10 and 11 (sound and voice), Era 30 (the assistant), K276 (a Linux compatibility layer, U10), J51, and our own ML-KEM-768 and ML-DSA-65 taking over from the proven mlkem-native and mldsa-native once the system is mature (K180; the user, 2026-12-29). K215's Windows half: the same failures done to a Windows guest (the user, 2026-12-29: Linux only for now).
+Era 8 (the AI engine), Eras 10 and 11 (sound and voice), Era 30 (the assistant), K276 (a Linux compatibility layer, U10), J51, and our own ML-KEM-768 and ML-DSA-65 taking over from the proven mlkem-native and mldsa-native once the system is mature (K180; the user, 2026-12-29). K215's Windows half: the same failures done to a Windows guest (the user, 2026-12-29: Linux only for now). E6: TheKernel standalone (the user, 2026-12-29).
 
 ## Why this order
 
