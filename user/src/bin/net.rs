@@ -2875,7 +2875,12 @@ fn main() -> i64 {
         // (The USB adapter's next look, unless an answer is awaited: that
         // comes through the port.)
         let usb_next = hot.iter().map(|one| if one.asked.is_some() { u64::MAX } else { one.next }).min().unwrap_or(u64::MAX);
-        let deadline = if service.stack.has_looped() || !asleep { now } else { service.next_timer().min(usb_next) };
+        // And the keeps and forgets init had no room for (keeper-leak-1).
+        if let Some(hold) = service.shared.hold.as_ref().filter(|hold| hold.owed_deadline().is_some_and(|when| now >= when)) {
+            hold.flush_owed();
+        }
+        let forgets = service.shared.hold.as_ref().and_then(Hold::owed_deadline).unwrap_or(u64::MAX);
+        let deadline = if service.stack.has_looped() || !asleep { now } else { service.next_timer().min(usb_next).min(forgets) };
         let waited = taaj::port_wait(port, &mut keys, Some(deadline));
         for f in frames.iter().flatten() {
             f.awake();

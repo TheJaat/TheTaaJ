@@ -2976,9 +2976,17 @@ pub fn suspend(handle: Handle, types: (u8, u8)) -> Result<u64, Error> {
 /// a lid, the source, the charge by steps of 5 and at the low levels,
 /// suspend and wake, a thermal trip. Asked on "power.watch", which the
 /// program's manifest must use; None without it. Closing the handle
-/// ends the watch.
+/// ends the watch. A program's: on its SERVICES handle - a service,
+/// which init starts with its names among its file's grants, asks on
+/// those (`power_watch_in`).
 pub fn power_watch() -> Option<Handle> {
-    let watch = services()?.lookup("power.watch").ok()?;
+    power_watch_in(&services()?)
+}
+
+/// `power_watch` on the registry channel `names` (power-watch-1): the
+/// display's, which display.service grants as its startup handle 10.
+pub fn power_watch_in(names: &services::Services) -> Option<Handle> {
+    let watch = names.lookup("power.watch").ok()?;
     // The service's handle is only for this one request: closed on
     // every path (battery-panel-1: the display asks again each minute
     // while it has no watch, and each ask kept one more handle).
@@ -3014,6 +3022,46 @@ pub fn power_hold(watch: Handle, name: &str) -> Result<(), Error> {
 /// After an EVENT_SUSPENDING, on a watch that holds: done, sleep now.
 pub fn power_ready(watch: Handle) -> Result<(), Error> {
     send(watch, &[abi::power::READY], &[])
+}
+
+/// Asks power, on "power.watch" (desktop-basics-1), whether this machine
+/// can suspend: the channel the answer comes on, for
+/// `power_can_suspend_answer` - never waited for here. `names` is where
+/// "power.watch" is looked up: the program's own services, or - for a
+/// service such as the display, whose names init gives among its file's
+/// grants - those. None if there is no power.watch or it did not take
+/// the ask.
+pub fn power_can_suspend_ask(names: &services::Services) -> Option<Handle> {
+    let watch = names.lookup("power.watch").ok()?;
+    let Ok((ours, theirs)) = channel_create() else {
+        let _ = close(watch);
+        return None;
+    };
+    let sent = send(watch, &[abi::power::CAN_SUSPEND], &[theirs]);
+    let _ = close(watch);
+    if sent.is_err() {
+        let _ = close(ours);
+        let _ = close(theirs);
+        return None;
+    }
+    Some(ours)
+}
+
+/// power's answer to `power_can_suspend_ask`, without waiting: None not
+/// yet; Some(Some(can)) its answer; Some(None) the channel closed with no
+/// answer (power not running yet, and init passed nothing on), to be
+/// asked again later. The channel is closed once this is Some.
+pub fn power_can_suspend_answer(answer: Handle) -> Option<Option<bool>> {
+    if !matches!(poll(&[answer]), Ok(Some(_))) {
+        return None;
+    }
+    let mut reply = [0u8; 8];
+    let can = match receive(answer, &mut reply, &mut []) {
+        Ok((n, _)) => Some(protocols::power::SuspendAbility::decode(&reply[..n]).is_some_and(|answer| answer.can == 1)),
+        Err(_) => None,
+    };
+    let _ = close(answer);
+    Some(can)
 }
 
 /// The size of a memory object, in bytes.
@@ -3293,6 +3341,25 @@ pub(crate) fn heap_names() -> Option<services::Services> {
 /// 5460 ticks, no service slow, passed in 174 s. init still gives them
 /// their names and says where (NAMES_AT), so turning this on again is
 /// this line.
+///
+/// Still off after reclaim-recency-1, though reclaim now keeps a page
+/// used since its clock's hand last came by: with this on, swap64-test's
+/// first swapcheck 160 took 7217 ticks under KVM (24506 before, 6732
+/// with this off), but the test still failed at its second swapcheck -
+/// the services' heap pages that stayed idle through the first (no
+/// request reached them for minutes) were in swap, and their page-ins
+/// waited behind the second one's stores to swapd for minutes: term
+/// among them, so the shell read no keys. That is no question of which
+/// page reclaim takes; that journal says what is left.
+///
+/// Still off after its second round, which has swapd answer page-ins
+/// before it writes the stores it read (`swapkeep::order`) and the
+/// kernel keep places in a pager's channel for them: with this on,
+/// swapcheck 160 took 15369-22946 ticks and the services were slow to
+/// answer some 350 times, though no page-in waited for a frame or a
+/// place in the channel. Each page-in is one read through the file
+/// service while swapd writes; a service touching its swapped heap
+/// waits that once for each page.
 const NAMES_AT_HEAPS: bool = false;
 
 /// The startup handle NAMES_AT names (k286-2), if any: a service's

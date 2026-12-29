@@ -186,7 +186,7 @@ static inline size_t window_motion_encode(unsigned char *out, size_t room, uint8
     return at;
 }
 
-/* Program to server: the desktop's picture (K231), width x height pixels in the screen's pixel format in the memory object (at least width x height x 4 bytes), stretched to cover the desk below the panel's band; 0 x 0: none, the theme's own background again (the memory object then any). Each 0 to SIZE_MAX, both 0 or neither. Handles: memory. Its length, or 0 if it does not fit. */
+/* Program to server: the desktop's picture (K231), width x height pixels in the screen's pixel format in the memory object (at least width x height x 4 bytes, sealed: one that is not sealed and cannot be sealed by the server is refused), stretched to cover the desk below the panel's band; 0 x 0: none, the theme's own background again (the memory object then any). Each 0 to SIZE_MAX, both 0 or neither. Handles: memory. Its length, or 0 if it does not fit. */
 static inline size_t window_wallpaper_encode(unsigned char *out, size_t room, uint32_t width, uint32_t height)
 {
     size_t at = 0;
@@ -399,6 +399,21 @@ static inline size_t window_session_chooser_encode(unsigned char *out, size_t ro
 {
     size_t at = 0;
     if (!taaj_put_u8(out, room, &at, kind))
+        return 0;
+    return at;
+}
+
+/* Program to server, on "windows" or any door a window may be opened through (desktop-basics-1): kind 7 (DESK_PICTURE), the desktop's picture without a window - `wallpaper`'s - of width x height pixels (both 1 to SIZE_MAX, or both 0 for none: the drawn wallpaper again), laid as `fit` says (0 fill, 1 fit, 2 centre), in XRGB8888. Exactly one handle: a sealed memory object of at least width x height x 4 bytes (one not sealed, or that cannot be sealed, is refused, as Wallpaper's is). Not answered; refused: the handle closed, and why logged. Handles: memory. Its length, or 0 if it does not fit. */
+static inline size_t window_desk_picture_encode(unsigned char *out, size_t room, uint8_t kind, uint32_t width, uint32_t height, uint8_t fit)
+{
+    size_t at = 0;
+    if (!taaj_put_u8(out, room, &at, kind))
+        return 0;
+    if (!taaj_put_u32(out, room, &at, width))
+        return 0;
+    if (!taaj_put_u32(out, room, &at, height))
+        return 0;
+    if (!taaj_put_u8(out, room, &at, fit))
         return 0;
     return at;
 }
@@ -637,7 +652,7 @@ static inline size_t window_cut_encode(unsigned char *out, size_t room, uint8_t 
     return at;
 }
 
-/* Server to program, to the terminal only: kind 13 (LAUNCH), the name of a program to start, 1 to TITLE_MAX bytes. Handles: none. Its length, or 0 if it does not fit. */
+/* Server to program, to the terminal only: kind 13 (LAUNCH), the name of a program to start, or (desktop-basics-1) a path to open or a desktop command, 1 to LAUNCH_MAX (56) bytes - what fits a 64-byte stream message after abi::stream::LAUNCH's 8 bytes. Handles: none. Its length, or 0 if it does not fit. */
 static inline size_t window_launch_encode(unsigned char *out, size_t room, uint8_t kind, const void *name, size_t name_length)
 {
     size_t at = 0;

@@ -24,6 +24,7 @@
 #define POWER_OP_THERMAL 15
 #define POWER_OP_SAVINGS 16
 #define POWER_OP_PLATFORM_DEVICES 17
+#define POWER_OP_CAN_SUSPEND 18
 
 /* The client's version of the protocol; the service answers with its own (a reply of a byte, 0, and its version as a u16), or closes the answer if it serves none older. Handles: answer. Its length, or 0 if it does not fit. */
 static inline size_t power_version_encode(unsigned char *out, size_t room, uint16_t version)
@@ -223,7 +224,7 @@ static inline size_t power_watch_encode(unsigned char *out, size_t room)
     return at;
 }
 
-/* From power to a watcher (K159). `kind`: 1 the power button pressed, 2 a lid (value 1 open, 0 closed), 3 the power source (value 1 mains, 2 the battery), 4 the batteries' charge (value the percent: at each step of 5, and at once at 10 and 5 on battery), 5 about to suspend, 6 back from suspend (value 1) or a suspend that did not happen (value 0), 7 a thermal zone at a trip point (value tenths of a degree Celsius). `text`: a line to show. Handles: none. Its length, or 0 if it does not fit. */
+/* From power to a watcher (K159). `kind`: 1 the power button pressed, 2 a lid (value 1 open, 0 closed), 3 the power source (value 1 mains, 2 the battery), 4 the batteries' charge (value the percent: at each step of 5, and at once at 10 and 5 on battery), 5 about to suspend, 6 back from suspend (value 1) or a suspend that did not happen (value 0), 7 a thermal zone at a trip point (value tenths of a degree Celsius), 8 whether the batteries charge (power-watch-1: value 1 charging, 0 not - on the battery, or on the mains and full or held below full; told after the charge, where one is known). `text`: a line to show. Handles: none. Its length, or 0 if it does not fit. */
 static inline size_t power_event_encode(unsigned char *out, size_t room, uint8_t kind, uint32_t value, const void *text, size_t text_length)
 {
     size_t at = 0;
@@ -328,6 +329,24 @@ static inline size_t power_platform_device_encode(unsigned char *out, size_t roo
 {
     size_t at = 0;
     if (!taaj_put_bytes(out, room, &at, controller, controller_length))
+        return 0;
+    return at;
+}
+
+/* From a program on "power.watch" (desktop-basics-1), passed on by init as Thermal is: can this machine suspend to RAM? For the desktop menu's Sleep, shown only where it can. Answered on `answer` with SuspendAbility, and the channel closed. 18: 17 is platform-dev-1's PlatformDevices. Handles: answer. Its length, or 0 if it does not fit. */
+static inline size_t power_can_suspend_encode(unsigned char *out, size_t room)
+{
+    size_t at = 0;
+    if (!taaj_put_u8(out, room, &at, 18))
+        return 0;
+    return at;
+}
+
+/* CanSuspend's answer: 1 if S3 is there (the DSDT's \_S3 and the kernel's FACS), else 0 - 0 too where power has no firmware (no ACPI). Handles: none. Its length, or 0 if it does not fit. */
+static inline size_t power_suspend_ability_encode(unsigned char *out, size_t room, uint8_t can)
+{
+    size_t at = 0;
+    if (!taaj_put_u8(out, room, &at, can))
         return 0;
     return at;
 }
