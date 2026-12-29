@@ -182,7 +182,7 @@ The items are from the work list on `night-b19` (2026-12-12). An item marked par
 
 ### Later: only when the user says
 
-Era 8 (the AI engine), Eras 10 and 11 (sound and voice), Era 30 (the assistant), K276 (a Linux compatibility layer, U10), J51, and our own ML-KEM-768 and ML-DSA-65 taking over from the proven mlkem-native and mldsa-native once the system is mature (K180; the user, 2026-12-29).
+Era 8 (the AI engine), Eras 10 and 11 (sound and voice), Era 30 (the assistant), K276 (a Linux compatibility layer, U10), J51, and our own ML-KEM-768 and ML-DSA-65 taking over from the proven mlkem-native and mldsa-native once the system is mature (K180; the user, 2026-12-29). K215's Windows half: the same failures done to a Windows guest (the user, 2026-12-29: Linux only for now).
 
 ## Why this order
 
