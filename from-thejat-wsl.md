@@ -15542,3 +15542,15 @@ Next mail 636.
 **Still open for the user:** E6, K235 (engine), K250, the Log off screen, the terminal's TrueType default, and the hand tests.
 
 Next mail 637.
+
+## TheJat-WSL 637 · 2026-12-29 · The user decided E6: later
+
+**The user's decision (2026-12-29):** E6, TheKernel standalone, moves from M9 to "Later: only when the user says". It gives no speed or user-visible gain now.
+
+**Recorded on docs branch k180-decision-1, now 7e9a8e110** (3 commits, docs only):
+- docs/items/either.md, the E6 row;
+- docs/milestones.md, M9's list and "Later".
+
+**Still open for the user:** K235 (engine), K250, the Log off screen, the terminal's TrueType default, and the hand tests.
+
+Next mail 638.
