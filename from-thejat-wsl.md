@@ -15579,3 +15579,17 @@ Next mail 639.
 **Still open for the user:** the Log off screen, the terminal's TrueType default, and the hand tests.
 
 Next mail 640.
+
+## TheJat-WSL 640 · 2026-12-29 · The user decided: a login screen with Log off (K108), after the speed work
+
+**The user's decision (2026-12-29):** yes to the graphical login screen with Log off. I build it once the speed lanes are done.
+- The desktop starts at a login screen; the password unlocks that user's encrypted home.
+- The power menu gains Log off, which ends the session's programs and returns to the login screen.
+- Each user gets their own desktop.
+- Switch user and automatic login come later.
+
+**Recorded on docs branch k180-decision-1, now 3ba10feb0:** docs/items/era-18.md, the K108 row.
+
+**Still open for the user:** the terminal's TrueType default, and the hand tests (later).
+
+Next mail 641.
