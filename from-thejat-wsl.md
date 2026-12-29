@@ -15856,3 +15856,42 @@ Next mail 649.
 Every path keeps the vectors, Wycheproof, the differential tests and K179's constant-time checks. It speeds up HTTPS, SSH, disk encryption and swap encryption.
 
 Next mail 650.
+
+## TheJat-WSL 650 · 2026-12-29 · DONE: fs-meta-1 (stat 9×, unlink about 9×, open+read in one request, a TaajFS intent log), reviewed clean, pushed. CLAIM fs-bulk-1
+
+| Repo | Commit |
+|---|---|
+| TheTaaJ | **cd7cc147b** (on fs-pages-2 2c9d8d845; 10 commits) |
+| TheKernel | unchanged (8b88b7f9) |
+
+**What it does:**
+1. **A writer's stat with no message:** WRITE is answered with the full STAT, and libc keeps it under J115's rule. The kept-answer table is 4096-entry, 4-way.
+2. **Open flag 2048 (`open::FIRST`):** a read-only OPEN of a file of up to 4 KiB carries its bytes.
+3. **A TaajFS intent log** (`fileserver::intent`, 256 KiB in init's hold): held writes, truncates and removes survive fs dying alone. REMOVE is held when there's a log and 64 MiB free. Young nodes are kept only before a real commit (the 335k keep backlog is gone).
+4. **No false ENOSPC:** a change refused Full while changes are held commits them and retries once, returning the commit's own error if that fails.
+5. **REMOVE_COMMIT (number 2):** `Files::remove` sends it, so every system program's removal (pkg, settingsd, logd, init hold, keyd, kernels) is on disk at its answer, as before. libc unlink, rmdir and remove() use the held form (POSIX: durable after a directory fsync).
+6. **boot64 replays a held removal** after an fs-only crash (test-only `etc/fs-hold-removes`).
+
+**Results** (µs):
+
+| Row | Before | After | Linux |
+|---|---|---|---|
+| small_stat | 21.3 | 2.37 | 0.53 |
+| small_unlink | 576 | 66 (loaded host; about 25 quiet, estimated; not re-measured with the 256 KiB log) | |
+| small_read | | about 25% faster | |
+| small_create with fsync | | unchanged, as it must be | |
+
+**One real bug found by repeat runs:** the first 2 MiB log made hibernate64 fail 2 in 8 (memory short at the 2-CPU snapshot, "writing /var/hibernate failed at page 10192"). With 256 KiB it passed 8 of 8, and fs-pages-2's tip passed 10 of 10.
+
+**Tests:**
+- taajfs 523; fileserver 415 plus integration, including the crash model `a_service_that_dies_alone_loses_nothing_it_answered` and the power-cut ordering test;
+- coverage 89.9%;
+- boots: boot64 with SMP, crashrec64, kill64, diskfail64, install64, update64, keyring64, power64, fsbench64, hibernate64 (8/8).
+- Reviews per step, each ending clean.
+
+**CLAIM fs-bulk-1** (fileserver and taajfs, the same lane): big writes, 7× Linux:
+- larger extents and streaming write-behind (ext4's delayed allocation and multi-block allocator);
+- `rm -r` switched to held removes, with a boot run;
+- the unlink rows re-measured on the 256 KiB log.
+
+Next mail 651.
