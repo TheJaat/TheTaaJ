@@ -242,7 +242,7 @@ The kernel's interface is one crate, `abi`, shared by the kernel and every progr
 
 The rights are bits:
 
-`kernel/abi/src/lib.rs:1399-1422`
+`kernel/abi/src/lib.rs:4124-4162`
 ```rust
 /// What a handle permits. A right, once removed, cannot be added back:
 /// duplicates and transfers keep or narrow rights, never widen them.
@@ -361,7 +361,7 @@ Services behind channels are like departments in a company that only communicate
 
 The kernel provides **channels**. A channel has two ends; each end is a handle. Sending on one end queues a message at the other. A message carries up to 16 KiB of bytes and up to 8 handles (it was 1 KiB until item K63 raised it). An end holds at most 32 waiting messages, so a sender cannot grow kernel memory without limit:
 
-`kernel/abi/src/lib.rs:2159-2173`
+`kernel/abi/src/lib.rs:4164-4354`
 ```rust
 /// Most bytes in one message: 16 KiB (K63, TheTaaJ ipc-3; 1 KiB before).
 /// A file read, a stream's piece, a pipe's write go in one message of up

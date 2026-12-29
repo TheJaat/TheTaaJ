@@ -1332,18 +1332,24 @@ impl Card {
 }
 
 /// Whether a frame received was checked (K58), from its note's flags:
-/// by the card, or - from another guest of the same host, or a segment
-/// the host joined - its checksum still to be finished, here, which
-/// makes it checked too.
-fn checked(accepted: u32, note: &[u8], frame: &mut [u8]) -> bool {
+/// by the card, or - from this host or another guest of it, or a
+/// segment the host joined - its checksum left unfinished (NEEDS_CSUM):
+/// such bytes never crossed a wire, and the host vouches for them, so
+/// they count as checked without being summed, as Linux takes them
+/// (CHECKSUM_PARTIAL, net-fast-2: summing every byte of 64 KiB joined
+/// segments was the card service's busiest work on a tap). The sum's
+/// place is left as it came (the pseudo-header's part): nothing here
+/// reads it, nor sends the frame on. Only if the note's place for it
+/// fits the frame.
+fn checked(accepted: u32, note: &[u8], frame: &[u8]) -> bool {
     if accepted & net::FEATURE_GUEST_CSUM == 0 {
         return false;
     }
     let flags = note.first().copied().unwrap_or(0);
     match note.get(net::HEADER_CSUM_START..net::HEADER_CSUM_OFFSET + 2) {
         Some(&[a, b, c, d]) if flags & net::FLAG_NEEDS_CSUM != 0 => {
-            let hint = nic::Hint { checksum_start: u16::from_le_bytes([a, b]), checksum_offset: u16::from_le_bytes([c, d]), segment: 0 };
-            hint.finish(frame)
+            let (start, offset) = (usize::from(u16::from_le_bytes([a, b])), usize::from(u16::from_le_bytes([c, d])));
+            start + offset + 2 <= frame.len()
         }
         _ => flags & net::FLAG_DATA_VALID != 0,
     }

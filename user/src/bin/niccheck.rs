@@ -590,6 +590,26 @@ fn main() -> i64 {
     check!(next(&mut again, &mut back, ECHOED, taaj::ticks() + WAIT) == Some(200), "the new rings get the answer");
     check!(ringed.next_until(&mut back, taaj::ticks() + 10) == Err(taaj::Error::PeerClosed), "the old rings' listener is told that it is one no longer");
 
+    // Larger rings, as the network service asks for (net-fast-2): laid
+    // out at their size by both, the further ring to send through too -
+    // a long frame through each way comes back whole.
+    let Ok(wide) = card.listen_rings(&[u16::from_be_bytes(TYPE)], 1, 0, None, true) else {
+        println!("[niccheck] FAILED: cannot listen with larger rings");
+        return line!() as i64;
+    };
+    check!(wide.capacity == nic::RING_CAPACITY_LARGE, "the driver takes larger rings");
+    let (mut wide, mut wide_sends) = (wide.frames, wide.sends);
+    check!(wide_sends.len() == 1, "and a larger further ring to send through");
+    check!(again.next_until(&mut back, taaj::ticks() + 10) == Err(taaj::Error::PeerClosed), "the listener before the larger rings is told that it is one no longer");
+    for (number, through_further) in [(62u8, false), (63, true)] {
+        frame(&mut out, &ours, ECHO, number, FRAME_MAX);
+        let put = if through_further { wide_sends.first_mut().map_or(Err(taaj::Error::InvalidArgument), |ring| ring.send_hinted(&out[..FRAME_MAX], None)) } else { card.send(&out[..FRAME_MAX]) };
+        check!(put.is_ok(), "a long frame can be put in a larger ring");
+        sent += 1;
+        check!(next(&mut wide, &mut back, ECHOED, taaj::ticks() + WAIT) == Some(FRAME_MAX) && back[15] == number, "a long frame through larger rings comes back");
+        check!((16..FRAME_MAX).all(|i| back[i] == out[i] ^ FLIP), "every byte of it");
+    }
+
     // Further rings to send through, one a thread (K203 step 5): the
     // driver takes as many as asked, and a frame through each goes out.
     let Ok((mut more, mut sends)) = card.listen_ring_with(&[u16::from_be_bytes(TYPE)], 2) else {
@@ -609,7 +629,7 @@ fn main() -> i64 {
     check!(card.send(&out[..200]).is_ok(), "the first ring to send through still takes frames beside them");
     sent += 1;
     check!(next(&mut more, &mut back, ECHOED, taaj::ticks() + WAIT) == Some(200) && back[15] == 72, "and its answer comes back");
-    check!(again.next_until(&mut back, taaj::ticks() + 10) == Err(taaj::Error::PeerClosed), "the rings' listener before is told that it is one no longer");
+    check!(wide.next_until(&mut back, taaj::ticks() + 10) == Err(taaj::Error::PeerClosed), "the rings' listener before is told that it is one no longer");
 
     // The counters add up.
     let Ok(after) = card.stats() else {

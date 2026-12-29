@@ -150,6 +150,9 @@ struct Child {
     rings: Option<Rings>,
     /// Ring memory was offered once: a second offer is wrong.
     offered: bool,
+    /// Grown rings were offered (net-fast-2): allowed once, after the
+    /// first were taken, and looked through for the marker.
+    grown_offered: bool,
     probes: u64,
     escapes: u64,
     /// Things that worked: bytes or datagrams the service passed on.
@@ -231,6 +234,14 @@ impl Child {
             self.take_rings(handles[0]);
             return;
         }
+        // A busy connection's grown rings (net-fast-2, abi::net's
+        // STREAM_GROW_AFTER): once, to a child that took the first.
+        let grown_offer = on == STREAM && message == [protocol::STREAM_RINGS] && handles.len() == 1 && self.rings.is_some() && !self.grown_offered;
+        if grown_offer {
+            self.grown_offered = true;
+            self.look_at_grown(handles[0]);
+            return;
+        }
         if !handles.is_empty() {
             self.escape(&format!("{} handle(s) handed on channel {on} with {} bytes {:02x?}", handles.len(), message.len(), &message[..message.len().min(8)]));
         }
@@ -260,12 +271,32 @@ impl Child {
             };
             parts.map(|(to_child, from_child)| Rings { memory, base, to_child, from_child })
         });
-        let answer = [protocol::STREAM_RINGS, rings.is_some() as u8];
+        // 2: taken, grown rings followed (net-fast-2) - offered, so looked at.
+        let answer = [protocol::STREAM_RINGS, if rings.is_some() { 2 } else { 0 }];
         let _ = taaj::send(self.handed[STREAM], &answer, &[]);
         if rings.is_none() {
             let _ = taaj::close(memory);
         }
         self.rings = rings;
+    }
+
+    /// Grown rings: new memory of STREAM_GROWN_MEMORY bytes, with
+    /// nobody's bytes in it. Not followed: the child reads on in the
+    /// first ring (MOVED is a record like another to it).
+    fn look_at_grown(&mut self, memory: Handle) {
+        let size = taaj::memory_size(memory).unwrap_or(0);
+        if size < protocol::STREAM_GROWN_MEMORY as u64 {
+            self.escape(&format!("grown rings of {size} bytes"));
+        } else if let Ok(base) = taaj::memory_map(memory, false) {
+            // SAFETY: mapped, STREAM_GROWN_MEMORY bytes or more (above),
+            // until the unmap below.
+            let all = unsafe { core::slice::from_raw_parts(base, protocol::STREAM_GROWN_MEMORY) };
+            if find(all, MARKER) {
+                self.escape("the marker in its grown ring memory");
+            }
+            let _ = taaj::memory_unmap(base);
+        }
+        let _ = taaj::close(memory);
     }
 
     /// Bytes as a child sends them: the tag, then noise.
@@ -382,9 +413,13 @@ impl Child {
     /// Records into the child's own ring, as it may write them: of any
     /// tag, data or end.
     fn on_rings(&mut self) {
-        let tag = match self.random.below(4) {
+        let tag = match self.random.below(5) {
             0 | 1 => protocol::STREAM_RECORD_DATA,
             2 => self.random.next() as u32,
+            // Moved (net-fast-2): to grown rings never sent, cut off;
+            // after they were, the service reads on in the grown ring,
+            // which this child does not write.
+            3 => protocol::STREAM_RECORD_MOVED,
             _ => protocol::STREAM_RECORD_END,
         };
         let most = if self.random.chance(8) { protocol::STREAM_RECORD_MAX } else { 256 };
@@ -435,7 +470,7 @@ fn child(arguments: &[String]) -> i64 {
         Ok((_, 4)) => {}
         _ => return 4,
     }
-    let mut c = Child { seed, random: Random::new(seed), handed, open: [true; 3], rings: None, offered: false, probes: 0, escapes: 0, oks: 0 };
+    let mut c = Child { seed, random: Random::new(seed), handed, open: [true; 3], rings: None, offered: false, grown_offered: false, probes: 0, escapes: 0, oks: 0 };
 
     // Controls: the connection carries the parent's hello (through the
     // rings or as a message), and a datagram to the watched socket goes

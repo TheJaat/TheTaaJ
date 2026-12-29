@@ -264,8 +264,10 @@ struct Rings {
 
 impl Rings {
     /// The rings in `memory`, mapped and said taken (RING_TAKEN) - or
-    /// None, and the memory and `bells` let go, if it is not RING_MEMORY
-    /// bytes of fresh rings. `bells`: a doorbell channel for each further
+    /// None, and the memory and `bells` let go, if it is not fresh rings
+    /// of a size a client may ask (RING_CAPACITY_AT: RING_CAPACITY, or
+    /// RING_CAPACITY_LARGE, net-fast-2), in memory big enough for them
+    /// and the further rings. `bells`: a doorbell channel for each further
     /// ring of frames received the client asked for (K228); the card
     /// asked to steer over them if the client said so (`steer`). Only the
     /// first `receiving` taken (k228-rest-1's review: `receivable`) - the
@@ -276,39 +278,57 @@ impl Rings {
     /// for all.
     fn take(who: Handle, memory: Handle, bells: &[Handle], receiving: usize, steer: &mut dyn FnMut(&[u8; nic::RSS_KEY], usize) -> bool) -> Option<Rings> {
         let size = crate::memory_size(memory).unwrap_or(0);
-        let big_enough = size >= nic::RING_MEMORY as u64 && bells.len() <= nic::RING_RECEIVES_MAX;
-        // The further rings (K203 step 5, K228): as many as fit whole -
-        // the receive rings, one a bell, last; those to send before them,
-        // RING_SENDS_MAX at most.
-        let whole = size.saturating_sub(nic::RING_MEMORY as u64) / nic::RING_SEND_SIZE as u64;
-        let asked = whole.checked_sub(bells.len() as u64);
-        let more = asked.unwrap_or(0).min(nic::RING_SENDS_MAX as u64) as usize;
-        let base = if big_enough && asked.is_some() { crate::memory_map(memory, true).ok() } else { None };
-        let Some(base) = base else {
+        let refuse = |base: Option<*mut u8>| {
+            if let Some(base) = base {
+                let _ = crate::memory_unmap(base);
+            }
             let _ = crate::close(memory);
             for &bell in bells {
                 let _ = crate::close(bell);
             }
-            return None;
+            None
         };
-        let asked = asked.unwrap_or(0) as usize;
-        // SAFETY: the mapping is RING_MEMORY bytes or more (its size,
-        // above), page-aligned, and kept until `release`. RING_TAKEN_AT
+        let base = if size >= nic::RING_MEMORY as u64 && bells.len() <= nic::RING_RECEIVES_MAX { crate::memory_map(memory, true).ok() } else { None };
+        let Some(base) = base else {
+            return refuse(None);
+        };
+        // The rings' size, as asked (net-fast-2): read once, and the
+        // layout from this copy - the client may change the word.
+        // SAFETY: the mapping is RING_MEMORY bytes or more, page-aligned;
+        // RING_CAPACITY_AT is 4-aligned, inside the header, and both
+        // sides reach that word only atomically.
+        let asked_capacity = unsafe { &*(base.add(nic::RING_CAPACITY_AT) as *const AtomicU32) }.load(Ordering::Acquire) as usize;
+        let (capacity, said_taken) = match asked_capacity {
+            0 => (nic::RING_CAPACITY, nic::RING_TAKEN),
+            nic::RING_CAPACITY_LARGE => (nic::RING_CAPACITY_LARGE, nic::RING_TAKEN_LARGE),
+            _ => return refuse(Some(base)),
+        };
+        // The further rings (K203 step 5, K228): as many as fit whole -
+        // the receive rings, one a bell, last; those to send before them,
+        // RING_SENDS_MAX at most.
+        let whole = size.checked_sub(nic::ring_memory(capacity) as u64).map(|over| over / nic::ring_size(capacity) as u64);
+        let Some(asked) = whole.and_then(|whole| whole.checked_sub(bells.len() as u64)) else {
+            return refuse(Some(base));
+        };
+        let more = asked.min(nic::RING_SENDS_MAX as u64) as usize;
+        let asked = asked as usize;
+        // SAFETY: the mapping is `ring_memory(capacity)` bytes or more
+        // (its size, above), page-aligned, and kept until `release`. RING_TAKEN_AT
         // is 4-aligned, and both sides reach that word only atomically.
         let taken = unsafe { &*(base.add(nic::RING_TAKEN_AT) as *const AtomicU32) };
         // SAFETY: as RING_TAKEN_AT's: 4-aligned, inside, only atomic.
         let sends_taken = unsafe { &*(base.add(nic::RING_SENDS_AT) as *const AtomicU32) };
-        // SAFETY: each further ring's `ring::size(RING_CAPACITY)` bytes at
-        // `ring_send_at(k)` (64-aligned) lie inside the mapping, for k
+        // SAFETY: each further ring's `ring::size(capacity)` bytes at
+        // `ring_send_at_of(capacity, k)` (64-aligned) lie inside the mapping, for k
         // below `more` (from its size, above); this driver is their one
         // consumer, as for RING_OUT.
-        let sends: Option<alloc::vec::Vec<Consumer>> = (0..more).map(|k| unsafe { Consumer::new(base.add(nic::ring_send_at(k)), nic::RING_CAPACITY) }).collect();
+        let sends: Option<alloc::vec::Vec<Consumer>> = (0..more).map(|k| unsafe { Consumer::new(base.add(nic::ring_send_at_of(capacity, k)), capacity) }).collect();
         // SAFETY: each further ring of frames received at
-        // `ring_receive_at(asked, j)` (64-aligned) lies inside the mapping
+        // `ring_receive_at_of(capacity, asked, j)` (64-aligned) lies inside the mapping
         // for j below the bells' count (`whole` counted them in, above);
         // this driver is its one producer.
         let receives: Option<alloc::vec::Vec<Producer>> =
-            (0..receiving.min(bells.len())).map(|j| unsafe { Producer::new(base.add(nic::ring_receive_at(asked, j)), nic::RING_CAPACITY) }).collect();
+            (0..receiving.min(bells.len())).map(|j| unsafe { Producer::new(base.add(nic::ring_receive_at_of(capacity, asked, j)), capacity) }).collect();
         // SAFETY: as RING_TAKEN_AT's: 4-aligned words inside the header,
         // only atomic.
         let (receives_taken, steer_asked, steered) = unsafe {
@@ -318,14 +338,14 @@ impl Rings {
                 &*(base.add(nic::RING_STEERED_AT) as *const AtomicU32),
             )
         };
-        // SAFETY: RING_IN and RING_OUT are 64-aligned, and each ring's
-        // `ring::size(RING_CAPACITY)` bytes lie inside the mapping (the
-        // layout's sums, RING_MEMORY at most). This driver is the one
+        // SAFETY: RING_IN and `ring_out(capacity)` are 64-aligned, and
+        // each ring's `ring::size(capacity)` bytes lie inside the mapping
+        // (the layout's sums, `ring_memory(capacity)` at most). This driver is the one
         // producer of the frames in, and the one consumer of those out:
         // the client's channel is its own, and a second LISTEN_RING
         // brings another memory object.
         let rings = unsafe {
-            Producer::new(base.add(nic::RING_IN), nic::RING_CAPACITY).zip(Consumer::new(base.add(nic::RING_OUT), nic::RING_CAPACITY))
+            Producer::new(base.add(nic::RING_IN), capacity).zip(Consumer::new(base.add(nic::ring_out(capacity)), capacity))
         };
         match rings {
             // Fresh: never taken before (a client's mistake, or a test).
@@ -350,17 +370,10 @@ impl Rings {
                 sends_taken.store(sends.len() as u32, Ordering::Release);
                 receives_taken.store(receives.len() as u32, Ordering::Release);
                 steered.store(u32::from(steering), Ordering::Release);
-                taken.store(nic::RING_TAKEN, Ordering::Release);
+                taken.store(said_taken, Ordering::Release);
                 Some(Rings { who, memory, base, frames_in, frames_out, sends, receives })
             }
-            _ => {
-                let _ = crate::memory_unmap(base);
-                let _ = crate::close(memory);
-                for &bell in bells {
-                    let _ = crate::close(bell);
-                }
-                None
-            }
+            _ => refuse(Some(base)),
         }
     }
 

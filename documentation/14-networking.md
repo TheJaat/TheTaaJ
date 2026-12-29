@@ -849,7 +849,7 @@ The service is `user/src/bin/net.rs`. It owns the card's frames of three kinds (
 
 On a connection's channel, each message starts with one byte saying what it is:
 
-`kernel/abi/src/lib.rs:4919-4931`
+`kernel/abi/src/lib.rs:9140-9152`
 ```rust
     /// `[STREAM_DATA, bytes...]`: the next bytes of the stream. From a
     /// program: to be sent. To a program: what arrived.
@@ -868,7 +868,7 @@ On a connection's channel, each message starts with one byte saying what it is:
 
 **Back-pressure in both directions.** Neither the network nor the program may make the service keep unlimited bytes. The service - the thread of the shard that has the connection (K203) - only *waits on* a stream's channel while the connection has room for a whole message, or while it is being made (to hear its program go):
 
-`user/src/bin/net.rs:1861-1882`
+`user/src/bin/net.rs:1942-1963`
 ```rust
     /// What to wait on: its streams (as `Service::watched` says of the
     /// rest), and its doorbell.
@@ -903,7 +903,7 @@ The `?` inside the closures is the "try" operator on `Option`: if the value is `
 
 When a program goes away, its channel closes, the service sees an error on receive, and the connection is closed in order by the stack alone:
 
-`user/src/bin/net.rs:1973-1980`
+`user/src/bin/net.rs:2061-2068`
 ```rust
             // The program has gone: what it wrote is still sent, and
             // the connection closed in order - by the stack alone.
@@ -1359,7 +1359,7 @@ DHCP is arriving at a hotel without a room: you shout at the lobby "is there a r
 
 The messages are bytes in `net/src/dhcp.rs` and `net/src/dns.rs`, tested on the host. The network service asks DHCP before its main loop, on each card:
 
-`user/src/bin/net.rs:1067-1075`
+`user/src/bin/net.rs:1148-1156`
 ```rust
     fn ask_dhcp(&mut self, card: &Cards, on: usize, frames: &mut Frames) -> Option<dhcp::Lease> {
         let mac = self.stack.interfaces().get(on)?.mac;
@@ -1427,7 +1427,7 @@ fn name_at(message: &[u8], mut at: usize) -> Option<(Vec<u8>, usize)> {
 
 The lookup itself is in `taaj::net` (so Rust programs have it too), and libc's `getaddrinfo` (`libc/src/netdb.rs`) calls it. Since dns6-1 it asks for the records of the family wanted - A, AAAA, or both:
 
-`user/src/net.rs:487-492`
+`user/src/net.rs:547-552`
 ```rust
         let kinds: &[u16] = match family {
             Family::V4 => &[dns::TYPE_A],
@@ -1541,7 +1541,7 @@ fn first_number(tables: &Tables, secret: &[u8; SECRET], local_port: u16, remote:
 
 The secret comes from the kernel's random numbers when the service starts (`taaj::random`, chapter [16-security](16-security.md)); without them the service falls back to the clock and the card, and says so:
 
-`user/src/bin/net.rs:2607-2685`
+`user/src/bin/net.rs:2695-2773`
 ```rust
     let mut secret = [0u8; net::stack::SECRET];
     if taaj::random(&mut secret).is_err() {
@@ -1782,7 +1782,7 @@ A routing table is a set of signposts at a junction: "Town centre (this district
 
 **K32.** The service asks each card's driver for its link once a second (`LINK_LOOK = 100` ticks) and says what changed:
 
-`user/src/bin/net.rs:1306-1325`
+`user/src/bin/net.rs:1387-1406`
 ```rust
             if !info.link_up {
                 println!("[net] the link is down{which}: nothing reaches the network until it is back");
@@ -2062,7 +2062,7 @@ A conveyor belt between two rooms. The cook puts plates on it and the waiter tak
 
 The producer writes the record *before* it publishes the new head, with `Release` ordering, so a consumer that sees the position (with `Acquire`) also sees the bytes:
 
-`ring/src/lib.rs:188-194`
+`ring/src/lib.rs:241-247`
 ```rust
         self.shared.set_record(at, length as u32, tag);
         self.head = self.head.wrapping_add((skip + need) as u32);
@@ -2075,7 +2075,7 @@ The producer writes the record *before* it publishes the new head, with `Release
 
 The doorbell is two halves, each with a `SeqCst` fence, which is what rules out the lost wake-up: the consumer sets `asleep` then looks at `head`; the producer writes `head` then looks at `asleep`. With a full fence on both sides, at least one of them sees the other's write.
 
-`ring/src/lib.rs:329-339`
+`ring/src/lib.rs:412-422`
 ```rust
     pub fn sleep(&self) -> bool {
         let asleep = self.shared.word(ASLEEP);
@@ -2090,7 +2090,7 @@ The doorbell is two halves, each with a `SeqCst` fence, which is what rules out 
     }
 ```
 
-`ring/src/lib.rs:244-252`
+`ring/src/lib.rs:297-305`
 ```rust
     /// After writing: whether the consumer has said it sleeps, and must
     /// be woken - the caller rings the doorbell. True once a sleep.
@@ -2105,9 +2105,9 @@ The doorbell is two halves, each with a `SeqCst` fence, which is what rules out 
 
 The consumer checks everything it reads of the producer's before it touches memory: a position further ahead than the ring, a record longer than what was written, or one running past the end all make the ring `Broken` (`ring/src/lib.rs:242-277`).
 
-The card protocol gains `LISTEN_RING` (`abi::nic`, 11): the client (the network service) makes the memory, `RING_MEMORY` bytes holding two rings of `RING_CAPACITY` (256 KiB) each, one each way, and gives it to the driver, which sets a word (`RING_TAKEN`) if it took it. An older driver simply closes the handles, and the client listens with messages as before. The service asks for rings for as long as it takes (today, since K203 and K228, a ring each way for each shard's thread):
+The card protocol gains `LISTEN_RING` (`abi::nic`, 11): the client (the network service) makes the memory, `RING_MEMORY` bytes holding two rings of `RING_CAPACITY` (256 KiB) each, one each way, and gives it to the driver, which sets a word (`RING_TAKEN`) if it took it. An older driver simply closes the handles, and the client listens with messages as before. Since net-fast-2 a client may ask for rings of `RING_CAPACITY_LARGE` (1 MiB) instead, in a header word (`RING_CAPACITY_AT`) written before the driver has the memory, and the memory is laid out by `ring_memory(capacity)` and the functions after it; a driver that laid its rings out so says `RING_TAKEN_LARGE` in place of `RING_TAKEN`. The network service asks for them; a test's listener (`niccheck`) keeps the smaller rings, whose fill it tests against what the host's end of the wire can hold. The service asks for rings for as long as it takes (today, since K203 and K228, a ring each way for each shard's thread):
 
-`user/src/bin/net.rs:2552-2571`
+`user/src/bin/net.rs:2640-2659`
 ```rust
 /// Asks the card's driver for this service's frames, for as long as it
 /// takes: a driver being replaced answers when the new one runs. Both
@@ -2151,7 +2151,7 @@ From entry 312:
 | Trust | Each side's positions its own, the other's checked; records copied out before they are read | Trusting the driver: a client should not be able to make a driver read outside the ring, nor the other way round |
 | Where the memory comes from | The client makes it and gives it to the driver | The driver: then a client could not know it is fresh, and a driver restarted would have to hand out new memory to clients it does not know |
 | An older driver | It closes both handles; the client listens with messages | A new answer to LISTEN_RING |
-| Size | 256 KiB each way: 171 whole frames | 64 KiB: a burst from the host fills it before the service runs |
+| Size | 256 KiB each way, some 170 whole frames; 1 MiB (some 690 frames, or 15 segments the card joined) when the client asks, as the network service does (net-fast-2) | 64 KiB: a burst from the host fills it before the service runs; 256 KiB for the service: with grown stream rings, TCP in on a tap about 2.0 against 2.7 GB/s; 1 MiB for every listener: a test's listener that fills its ring would send the host's end of the wire more than its socket holds, and every listener would pay 4 MiB a card |
 
 ### See it work
 
@@ -2177,7 +2177,7 @@ The conveyor belt again, but with a short belt and a cook who must not throw pla
 
 The `ring` crate gains the second flag, `waiting`, on the consumer's cache line, and the same pair of fences as `sleep` and `wake_needed`:
 
-`ring/src/lib.rs:229-242`
+`ring/src/lib.rs:282-295`
 ```rust
     /// Full, before waiting for room (K210): says so, then looks once
     /// more. True: wait - the consumer rings once it has read some.
@@ -2195,7 +2195,7 @@ The `ring` crate gains the second flag, `waiting`, on the consumer's cache line,
     }
 ```
 
-`ring/src/lib.rs:346-355`
+`ring/src/lib.rs:437-446`
 ```rust
     /// After reading: whether the producer has said it waits for room,
     /// and must be told there is some - the caller rings the doorbell
@@ -2215,7 +2215,7 @@ The `ring` crate gains the second flag, `waiting`, on the consumer's cache line,
 
 **Reading.** `take` brings in whatever has come: a record, or, with the ring empty, a message after saying it sleeps. It leaves the flag set when nothing comes, so that `poll`, which waits on the channel next, is woken by the service's doorbell:
 
-`user/src/net.rs:1005-1022`
+`user/src/net.rs:1240-1257`
 ```rust
     /// Something from the service, if it comes by tick `deadline`: a
     /// record from the ring, or a message - its bytes held, the end or
@@ -2241,13 +2241,19 @@ A read into a buffer that holds a whole record (`STREAM_RECORD_MAX`, 32 KiB) tak
 
 **The service's side.** What arrived on the connection goes into the program's ring while there is room - copied once, from the connection's buffer straight into the ring (net-fast-1; before, it went through a buffer of the service's first); a full ring makes it say it waits, and the program's next read rings `STREAM_ROOM`:
 
-`user/src/bin/net.rs:287-327`
+`user/src/bin/net.rs:356-405`
 ```rust
     /// Passes on to the program what arrived on connection `n`, while
     /// its ring has room - and the end, once all of that has gone. Ok(false)
     /// if the ring is full (the program says when it has read some); Err
     /// if the program's position in it is wrong.
     fn send_in(&mut self, stack: &mut Stack, wire: &mut Card<'_>, n: usize, stream: &mut Stream, channel: Handle, record: &mut [u8], ms: u64) -> Result<bool, ()> {
+        // Not once either way has ended: the program would never read
+        // the MOVED after its END, nor the service the program's after
+        // the program's own END (`send_out` stops at `shut`).
+        if !self.grown && self.moved >= protocol::STREAM_GROW_AFTER && !self.gone && !stream.end_told && !stream.shut {
+            self.grow(channel);
+        }
         let mut pushed = false;
         let mut room = Ok(true);
         loop {
@@ -2262,7 +2268,10 @@ A read into a buffer that holds a whole record (`STREAM_RECORD_MAX`, 32 KiB) tak
             }
             let tag = if count > 0 { protocol::STREAM_RECORD_DATA } else { protocol::STREAM_RECORD_END };
             match self.to_program.push(tag, &[first, second]) {
-                Ok(()) if count > 0 => stack.tcp_consume(n, count, ms, wire),
+                Ok(()) if count > 0 => {
+                    self.moved += count as u64;
+                    stack.tcp_consume(n, count, ms, wire)
+                }
                 Ok(()) => stream.end_told = true,
                 // Room came meanwhile: again.
                 Err(ring::Error::Full) if !self.to_program.wait_room() => continue,
@@ -2288,6 +2297,52 @@ A read into a buffer that holds a whole record (`STREAM_RECORD_MAX`, 32 KiB) tak
 
 The other way, `send_out` takes the program's records while the connection has room: a record the connection has room for whole is copied once, from the ring straight into the connection's send buffer (`Stack::tcp_write_with`, net-fast-1); one it takes only part of, or none, waits in `carry` until acknowledgments make room. Either way each byte is read from the ring once: a program that changes its record meanwhile changes only what is sent, never where the service reads. Back-pressure is the same as before, with rings instead of channels: a program that does not read fills its ring, the service stops taking bytes out of the connection, and the window shrinks; a network slower than the program fills the other ring, and the program's `write` waits for `STREAM_ROOM`.
 
+**Telling a writer there is room** (net-fast-2). The reader says so only once half the ring is free, Linux's rule for a writer blocked on a socket (`sock_writeable`). Told after every record, a writer waiting on a full ring was woken, wrote one record and waited again:
+
+`ring/src/lib.rs:458-464`
+```rust
+    pub fn room_needed_half(&self) -> bool {
+        let held = self.shared.word(HEAD).load(Ordering::Acquire).wrapping_sub(self.tail) as usize;
+        if held > self.shared.capacity() / 2 {
+            return false;
+        }
+        self.room_needed()
+    }
+```
+
+**Rings that grow** (net-fast-2). How fast bytes come in depends on how much the ring holds while the program is being woken. On a tap with offloads, TCP in was 1.9 GB/s with 128 KiB, 2.4 GB/s with 256 KiB and 3.4 GB/s with 512 KiB. Memory is made whole and zeroed when it is created, so grown rings for every connection would cost 256 MiB for the service's 256 connections. Instead a connection starts with 128 KiB each way. Once 1 MiB has gone through, the service makes grown rings (`STREAM_GROWN_MEMORY`: 512 KiB each way), sends `[STREAM_RINGS]` again with them, and writes `STREAM_RECORD_MOVED` as the last record in the old ring of what arrived. This is how Linux grows only a busy connection's buffers. Only a program that answered the first rings with `2` gets grown rings; a program built before them answers `1` and keeps the first rings. Each way moves on its own. The ring of what is to be sent moves as soon as the grown memory is there (picked up from the channel at the latest when a write waits for room): the program writes `MOVED` as the last record of the old ring, then writes on in the grown one (`leave`), and the service reads the old ring up to that record before the grown one. A program that only sends never reads the other ring, so tying this way to the service's `MOVED` would have kept it in the small ring for good (measured: TCP out stayed at the small ring's speed). The ring of what arrived moves when the program reads the service's `MOVED`:
+
+`user/src/net.rs:1162-1186`
+```rust
+    /// The service's MOVED read (net-fast-2): what arrives next is in
+    /// the grown rings it sent before it - on the channel already, if
+    /// not taken yet. What is to be sent moves too, if it has not.
+    /// Without grown rings, or a second time, the service is wrong: cut
+    /// off.
+    fn move_rings(&mut self) {
+        while self.grown.is_none() && !self.grew && self.failed.is_none() {
+            if !matches!(self.receive_one(0), Ok(true)) {
+                break;
+            }
+        }
+        match (self.rings.as_mut(), self.grown.as_mut()) {
+            (Some(rings), Some(grown)) if !self.in_moved => {
+                core::mem::swap(&mut rings.arrived, &mut grown.arrived);
+                self.in_moved = true;
+                let _ = self.leave(false);
+                self.moved_both();
+            }
+            _ => {
+                self.failed.get_or_insert(net::RESET);
+                self.rings = None;
+                self.grown = None;
+            }
+        }
+    }
+```
+
+When both ways have moved, the old memory is let go. Every switch happens at a record, so no byte is in two rings at once. A `MOVED` from a program that was sent no grown rings is a broken ring, and so is a second one from the service: the connection is cut off, as for any other. `netescape` writes such records, and it checks that grown memory is new, the right size, and holds nobody else's bytes.
+
 **Goals kept** (K228's condition, the user's: never at the microkernel's cost):
 
 | Goal | How it is kept |
@@ -2304,6 +2359,8 @@ The other way, `send_out` takes the program's records while the connection has r
 | Switching | The service passes nothing until the program answers | Switching while bytes flow: a message still in the channel and a record in the ring could be read in the wrong order |
 | A full ring | A second flag and doorbell, `STREAM_ROOM` | Polling every tick, as for a full channel: a tick of delay each time, and work while idle |
 | Record size | 32 KiB, rings of 128 KiB each way | 16 KiB like messages: twice the records; 256 KiB rings: 64 connections would take 32 MiB |
+| Ring size for a busy connection | Grown after 1 MiB to 512 KiB each way (net-fast-2) | Big rings for every connection: TCP in on a tap went from 1.9 to 3.4 GB/s with 512 KiB, but 256 connections would then hold 256 MiB, zeroed when made; the memory is made whole (not page by page as touched), so only a connection that moves data pays for it, as Linux grows only a busy connection's buffers |
+| Telling a writer waiting for room | Once half the ring is free (`room_needed_half`) | After every record read: a writer waiting on a full ring was woken for each record, wrote one, and waited again |
 | A program that goes away | The service sends what its ring still holds, then closes | Closing at once: `httpd` writes a page and closes; the page must still arrive |
 
 ### See it work
@@ -2451,7 +2508,7 @@ A hotel changes receptionist mid-shift. The guest list and the room keys stay in
 
 **K59.** Entry 300 (K146) gave services a **hold**: named entries of a few bytes and some handles, kept by init across a service's restarts. The network service now leaves each UDP socket and each listener in it as it is made:
 
-`user/src/bin/net.rs:768-784`
+`user/src/bin/net.rs:849-865`
 ```rust
 /// Socket `socket` left in the hold (K59): under its port, whether it is
 /// IPv6's, and its channel.
@@ -2474,7 +2531,7 @@ fn keep_listener(hold: Option<&Hold>, listener: &Listener) {
 
 A new service takes them all back before its first request. Note how it treats what it reads from the hold as untrusted bytes: the port must parse and not be 0, the data must have exactly the expected shape, the port must still be free; anything else is "gone", and its handles are closed:
 
-`user/src/bin/net.rs:1019-1033`
+`user/src/bin/net.rs:1100-1114`
 ```rust
         for (udp, name, (data, handles)) in held {
             let port = name.split_once('.').and_then(|(_, port)| port.parse::<u16>().ok()).filter(|&port| port != 0);

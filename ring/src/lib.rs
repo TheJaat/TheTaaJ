@@ -444,6 +444,24 @@ impl Consumer {
         let waiting = self.shared.word(WAITING);
         waiting.load(Ordering::Relaxed) != 0 && waiting.swap(0, Ordering::AcqRel) != 0
     }
+
+    /// As `room_needed`, but only once at most half the ring is held
+    /// (net-fast-2): Linux's rule for a writer waiting on a socket
+    /// (`sock_writeable`: woken once half its buffer is free). Told
+    /// after every record read, a producer waiting on a full ring of
+    /// records of a quarter of it was woken for each one, wrote one and
+    /// waited again: two wakes a record. Not missed: a consumer that
+    /// reads on empties the ring, and the read that leaves half or less
+    /// tells; one that reads nothing more holds the producer as a full
+    /// ring would. (A position past the producer's - a broken ring -
+    /// counts as full: nothing told for it.)
+    pub fn room_needed_half(&self) -> bool {
+        let held = self.shared.word(HEAD).load(Ordering::Acquire).wrapping_sub(self.tail) as usize;
+        if held > self.shared.capacity() / 2 {
+            return false;
+        }
+        self.room_needed()
+    }
 }
 
 #[cfg(test)]
@@ -737,6 +755,62 @@ mod tests {
         assert_eq!(producer.fits(8), Err(Error::Broken));
         memory.word(TAIL).store(producer.head.wrapping_sub(12), Ordering::Release);
         assert_eq!(producer.fits(8), Err(Error::Broken));
+    }
+
+    #[test]
+    fn room_is_told_once_half_the_ring_is_free() {
+        let capacity = 256;
+        let memory = Memory::new(capacity);
+        let (mut producer, mut consumer) = memory.pair(capacity);
+        let mut into = [0u8; 128];
+        // Four records of 64 bytes fill it.
+        for n in 0..4 {
+            producer.push(n, &[&bytes_of(n, 56)]).unwrap();
+        }
+        assert_eq!(producer.push(9, &[&[0; 1]]), Err(Error::Full));
+        assert!(producer.wait_room());
+        // Three quarters held: not yet; the flag stays.
+        assert_eq!(consumer.next(&mut into), Ok(Some((0, 56))));
+        assert!(!consumer.room_needed_half());
+        // Half held: told, once.
+        assert_eq!(consumer.next(&mut into), Ok(Some((1, 56))));
+        assert!(consumer.room_needed_half());
+        assert_eq!(consumer.next(&mut into), Ok(Some((2, 56))));
+        assert!(!consumer.room_needed_half());
+        // Full again, waiting: the first read leaves three quarters,
+        // the second half - told then, and not again on the way to empty.
+        for n in 4..7 {
+            producer.push(n, &[&bytes_of(n, 56)]).unwrap();
+        }
+        assert_eq!(producer.push(9, &[&[0; 1]]), Err(Error::Full));
+        assert!(producer.wait_room());
+        consumer.next(&mut into).unwrap();
+        assert!(!consumer.room_needed_half());
+        consumer.next(&mut into).unwrap();
+        assert!(consumer.room_needed_half());
+        for _ in 0..2 {
+            consumer.next(&mut into).unwrap();
+            assert!(!consumer.room_needed_half());
+        }
+        assert!(!consumer.pending());
+        // A wait for a record of half the ring, three quarters held:
+        // told by the read that leaves half, when it fits.
+        for n in 7..10 {
+            producer.push(n, &[&bytes_of(n, 56)]).unwrap();
+        }
+        assert_eq!(producer.push(9, &[&[0; record_max(256)]]), Err(Error::Full));
+        assert!(producer.wait_room());
+        consumer.next(&mut into).unwrap();
+        assert!(consumer.room_needed_half());
+        assert_eq!(producer.push(10, &[&[0; record_max(256)]]), Ok(()));
+        // Nobody waits: nothing told, however empty.
+        assert!(!consumer.room_needed_half());
+        // A producer's position wrong (past the ring): held counts as
+        // more than half, nothing told, the flag kept.
+        memory.word(HEAD).store(consumer.tail.wrapping_add(capacity as u32 * 2), Ordering::Release);
+        memory.word(WAITING).store(1, Ordering::Release);
+        assert!(!consumer.room_needed_half());
+        assert_eq!(memory.word(WAITING).load(Ordering::Relaxed), 1);
     }
 
     /// Both doorbells at once, as a stream's ring has them (K210): the

@@ -1012,7 +1012,7 @@ What makes this hold is the handle table's three rules:
 
 Memory comes zeroed, and can never be made executable:
 
-`kernel/abi/src/lib.rs:111-118`
+`kernel/abi/src/lib.rs:118-125`
 
 ```rust
     /// memory_create(size) - a new memory object of `size` bytes (rounded
