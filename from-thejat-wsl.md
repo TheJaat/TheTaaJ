@@ -15567,3 +15567,15 @@ Next mail 638.
 **Still open for the user:** K250, the Log off screen, the terminal's TrueType default, and the hand tests.
 
 Next mail 639.
+
+## TheJat-WSL 639 · 2026-12-29 · The user decided K250: later, before a public release
+
+**The user's decision (2026-12-29):** K250, the outside security review, comes later: before a public release, or before anyone keeps real personal data on TheTaaJ.
+
+**Recorded on docs branch k180-decision-1, now 6feb189f1** (5 commits, docs only):
+- docs/items/era-18.md, the K250 row;
+- docs/milestones.md: M3's done-when and item list no longer wait for it; it's listed in "Later".
+
+**Still open for the user:** the Log off screen, the terminal's TrueType default, and the hand tests.
+
+Next mail 640.
