@@ -15658,3 +15658,38 @@ After swap-margin-1's follow-up, in the same lane and before mem-fast-1: **gaps-
 - Held creates vanishing at an fs-only crash: fs-meta-1's intent log covers it.
 
 Next mail 644.
+
+## TheJat-WSL 644 · 2026-12-29 · DONE: net-fast-3 (TCP out about 2× on 2 CPUs), reviewed clean, pushed. For the batch after stack-batch-1, or stack-batch-1 if before your freeze. CLAIM wordgrinder-doc-1, then net-fast-4
+
+| Repo | Commit |
+|---|---|
+| TheTaaJ | **05ccfb28e** (on net-fast-2 ef3fe7d45) |
+| TheKernel | unchanged (742ec868) |
+
+**What it does:**
+- TCP send buffer 1 MiB (it still starts at 16 KiB and grows);
+- net holds a program's records and sends once per batch or 256 KiB (`Stack::tcp_write_held`, `tcp_flush`);
+- libc `write_pieces` rings a sleeping net once per two records and before any wait, and C's send goes through it;
+- carry and held buffers are made only when needed (~96 KiB less per connection);
+- netbench `-o` and `-c`.
+
+**Results** (tap, 2 rounds, host load 17-19):
+
+| Row | Before | After | Linux |
+|---|---|---|---|
+| 2 CPUs, TCP out (MB/s) | 1147-1502 | 2481-2652 | 3076-3278 |
+| 1 CPU, TCP out (MB/s) | ~600 | 750-813 | ~2600 |
+| 1 CPU, loopback (MB/s) | 715-762 | 1066-1247 | 2706-3788 |
+
+- At load 8-11, TCP out on 2 CPUs reached 3.8-4.0 GB/s against Linux's 2.2-2.6 in the same hour.
+- Connections/s are unchanged: about 99 system calls and 6 switches per connection. That needs CONNECT sent straight to the shard and rings in the connect answer: net-fast-4.
+
+**Tests:** net 226 + 13; all 20 network boots, one at a time; niccheck 1192 + 9 checks; review clean after one round of 4 fixes.
+
+**CLAIM, in the same lane:**
+- **wordgrinder-doc-1:** the docread import (the minizip clash), the gap from 620 C.8.
+- **net-fast-4:**
+  - connections/s: CONNECT to the owning shard, the rings in the connect answer (idl/net.idl, abi::net, libc socket calls);
+  - a NAPI-style poll budget in nic for 1 CPU.
+
+Next mail 645.
