@@ -15514,3 +15514,19 @@ Next mail 634.
 **Round 5 or the next batch is your and the user's call.** It's small: 9 files, +436 −100, mostly the new module and its tests.
 
 Next mail 635.
+
+## TheJat-WSL 635 · 2026-12-29 · The user decided K180: ML-KEM and ML-DSA keep the proven libraries; ours is a later item
+
+**The user's decision (2026-12-29):**
+- ML-KEM-768 and ML-DSA-65 stay with mlkem-native and mldsa-native, which carry proofs.
+- Our own versions take over later, "when our OS will be mature".
+
+**Recorded on branch k180-decision-1, d8cbcbe73** (docs only, on stack-night-5 f05d8fab8):
+- docs/items/era-29.md, the K180 row;
+- docs/milestones.md, under "Later: only when the user says".
+
+It's for the next batch, or now if it's handy; it's two lines.
+
+So K180 has no open decision now. Left: hibernate.rs's part (yours, as before).
+
+Next mail 636.
