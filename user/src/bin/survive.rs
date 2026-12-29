@@ -88,11 +88,12 @@ fn main() -> i64 {
     // tries (at most 32 ticks apart): given time, before the crash.
     taaj::sleep(abi::TICKS_PER_SECOND / 2);
     // Answered and held, not on the disk yet when the service dies: made
-    // again by the next one from the intent log (fs-meta-1). (The remove
-    // first: on a volume this small a remove is committed at once, and
-    // what was held with it - so only the write is the log's here; a held
-    // remove made again is fileserver's crash-model test's.)
-    if files.remove("survive/early").is_err() {
+    // again by the next one from the intent log (fs-meta-1). The removal
+    // is unlink's, held where it may be: on a test disk only with
+    // etc/fs-hold-removes there (boot64-test's), which says so - its
+    // removal is then one of the changes made again; elsewhere it is
+    // committed at once, with what was held before it.
+    if files.remove_held("survive/early").is_err() {
         return fail("removing survive/early");
     }
     if files.write("survive/held", b"written just before").is_err() {

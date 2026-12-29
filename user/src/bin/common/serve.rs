@@ -206,6 +206,14 @@ const LINGER_TICKS: u64 = 20;
 /// (write-batch-1) from being answered before its commit: every change
 /// on the disk when it is answered, as before them.
 const NO_DEFER_FILE: &str = "etc/fs-no-defer";
+
+/// A file that, there when the service starts, has a REMOVE held however
+/// little room is free (fs-meta-1): a test disk's - every one has far
+/// less than `REMOVE_HELD_FREE` free - so that a boot makes a held
+/// removal again after the service's crash (boot64-test's survive).
+/// The room a held removal leaves is what the store commits and tries
+/// again for (`disk::roomier`), so nothing is refused for it.
+const HOLD_REMOVES_FILE: &str = "etc/fs-hold-removes";
 /// After a DROP_CACHE - hibernate's, just before its snapshot - nothing is
 /// held for a later commit for this long (write-batch-1): 2 s, every
 /// change committed before its answer, so the memory image never has a
@@ -1726,6 +1734,9 @@ struct Service<'a, S: Store> {
     /// scattered blocks, gone with its arena (block-arena-1). A write is
     /// held only on a store that says it may (`Store::defers_writes`).
     defer: bool,
+    /// The room a held REMOVE needs free (`removes_held`): 0 with
+    /// HOLD_REMOVES_FILE.
+    removes_floor: u64,
     /// What had changes held since the last commit, to tell if a commit
     /// of them fails (write-batch-1, `writeback::Unsaved`).
     unsaved: fileserver::writeback::Unsaved,
@@ -2248,6 +2259,12 @@ pub fn serve_extra<'a, S: Store>(
     nodes.test_requests = test_requests;
     let times = Times::new(store.stat(TIMES_FILE).is_ok());
     let defer = store.stat(NO_DEFER_FILE).is_err();
+    let removes_floor = if store.stat(HOLD_REMOVES_FILE).is_ok() {
+        println!("[{name}] a removal held however little is free ({HOLD_REMOVES_FILE} is there)");
+        0
+    } else {
+        REMOVE_HELD_FREE
+    };
     if !defer {
         println!("[{name}] files made by OPEN and writes answered only after their commit ({NO_DEFER_FILE} is there)");
     } else if store.defers_writes() {
@@ -2273,6 +2290,7 @@ pub fn serve_extra<'a, S: Store>(
         wrote: false,
         removed_held: false,
         defer,
+        removes_floor,
         unsaved: fileserver::writeback::Unsaved::new(),
         lost: alloc::collections::BTreeSet::new(),
         write_through_until: 0,
@@ -3129,7 +3147,7 @@ fn serve_ring<S: Store>(service: &mut Service<S>, id: u64) -> Served {
 /// channel is (`serve_request`'s last steps): its answer.
 fn serve_ring_request<S: Store>(service: &mut Service<S>, node: NodeId, open_id: u64, length: usize) -> Vec<u8> {
     // Judged as the same request on the node's channel (write-batch-1).
-    let logged = removes_held(&mut *service.store);
+    let logged = removes_held(&mut *service.store, service.removes_floor);
     let judged = fileserver::rings::judge_logged(&service.message[..length], logged);
     if judged != fileserver::rings::judge(&service.message[..length]) {
         service.removed_held = true;
@@ -3304,8 +3322,8 @@ impl Drop for LogMemory {
 /// it again, and room to spare - a removed file's blocks are free only
 /// once committed, so a write after it on a nearly full disk could be
 /// refused for room the commit would give back.
-fn removes_held<S: Store>(store: &mut S) -> bool {
-    store.free_for_writes() >= REMOVE_HELD_FREE && store.intents().is_some()
+fn removes_held<S: Store>(store: &mut S, floor: u64) -> bool {
+    store.free_for_writes() >= floor && store.intents().is_some()
 }
 
 /// The room a held REMOVE leaves free at least (`removes_held`).
@@ -3344,6 +3362,7 @@ fn intents_taken_back<S: Store>(store: &mut S, name: &str, hold: &taaj::hold::Ho
             let memory = memory.map(|memory| LogMemory { memory, size: taaj::memory_size(memory).unwrap_or(0) });
             if let Some(left) = memory.as_ref().and_then(|memory| fileserver::intent::left(memory, generation)) {
                 let count = left.records.len();
+                let removals = left.records.iter().filter(|record| record.op == fileserver::intent::Op::Remove).count();
                 store.hold();
                 let made = fileserver::intent::replay(store, &left.records);
                 // What was made again, all or the first part, committed
@@ -3352,7 +3371,7 @@ fn intents_taken_back<S: Store>(store: &mut S, name: &str, hold: &taaj::hold::Ho
                 match made.and_then(|()| store.commit_held()) {
                     Ok(()) => {
                         if count > 0 {
-                            println!("[{name}] made again from the last one's intent log: {count} changes it answered");
+                            println!("[{name}] made again from the last one's intent log: {count} changes it answered, {removals} of them removals");
                         }
                         found = if left.dirty { LogLeft::Dirty } else { LogLeft::Clean };
                     }
@@ -3878,7 +3897,7 @@ fn serve_request<S: Store>(service: &mut Service<S>, channel: Handle, from: usiz
         if n > 0 && message[0] == protocol::DROP_CACHE {
             service.write_through_until = taaj::ticks() + WRITE_THROUGH_AFTER_DROP;
         }
-        let logged = removes_held(&mut *store);
+        let logged = removes_held(&mut *store, service.removes_floor);
         let judged = fileserver::writeback::judge_logged(&message[..n], logged);
         if judged != fileserver::writeback::judge(&message[..n]) {
             service.removed_held = true;

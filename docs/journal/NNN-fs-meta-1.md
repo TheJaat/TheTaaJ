@@ -103,6 +103,20 @@ Step 2 against step 3, 3 rounds of 3 runs, host load 13 to 15 from another lane 
 - **small_read is 22 % faster.** The young nodes are no longer kept and forgotten.
 - small_create (with fsync) is unchanged: its fsync commits, as it must.
 
+## Step 3, fixes: removals as ordering steps, a false ENOSPC, a boot that replays a removal
+
+Three things the review of step 3 asked for, because speed must not cost durability or correctness.
+
+- **Removals that programs order other steps after.** Holding REMOVE matches POSIX and Linux: an unlink is not durable until the directory is fsynced. Our own system programs, though, used REMOVE as a commit step. Every one goes through `Files::remove`:
+  - pkg's records and its system switch (pkg::system, pkg::record, pkg::switch, through pkgdisk);
+  - settingsd's and logd's old files (logd's rotation removes after a rename);
+  - init's hold files, keyd's, and kernels';
+  - keyring, users, install and the updater remove nothing themselves, or only through the above.
+
+  REMOVE now has a flag, `REMOVE_COMMIT` (`number` 2). `writeback::judge_logged` leaves it Now: on the disk before its answer, as before the log. `Files::remove` sends it, so every program above is as before step 3. The new `Files::remove_held` sends 0, which is POSIX's unlink; libc's unlink, unlinkat, rmdir and remove use it. A C program that needs the order fsyncs the directory, which is a STAT_SYNC and judged Now, as on Linux. A file service from before treats the flag as a plain removal, committed at once. Other services (FAT, the RAM store, the rest) treat it as a plain removal too.
+- **A held removal no longer makes a write fail on a nearly full disk.** A removed file's blocks are free only once committed. `disk::roomier` wraps every change of `DiskStore` (`on`, `on_two`): a change refused `Full` while changes are held has them committed (`Volume::commit_held_first`, which goes on holding), then is tried once more. A refused change does nothing, so the retry starts from the same state. Without that commit, a write after a held removal on a full volume was ENOSPC for room the commit gives back. The 64 MiB floor stays as the default for now. Below it a removal is committed at once, as in step 3. The boot below runs the whole shell test with no floor.
+- **A boot replays a held removal.** With `etc/fs-hold-removes` on its disk, the file service holds a removal however little is free, and says so. boot64-test's disk has it. survive's removal there (unlink's, `remove_held`) is made again from the intent log after the file service's crash. The replay line now counts removals, and boot64-test expects at least one.
+
 ## Bugs
 
 1. **The first measurement measured nothing.** `make iso64` does not rebuild `libc.a`, so taajbench (linked with it) ran the old client. Then the bench disk, which carries taajbench as a package, was the earlier one. Builds now run `cprogs64` before `iso64`, and every image is measured with its own disk.
@@ -123,6 +137,8 @@ Step 2 against step 3, 3 rounds of 3 runs, host load 13 to 15 from another lane 
    - A log whose memory failed a write kept its last header, which a later crash could read as clean; it is now made unreadable. A logged change that failed (and may have left part of itself) now spoils the window.
 6. **Step 3's first log was 17 MiB of memory pinned in the file service.** hibernate64 failed ("did not write an image": memory short at the snapshot of a 256 MiB machine). The log is now 2 MiB, and a window too big for it falls back to the old behaviour instead of committing.
 7. **Step 3: the first profile measured nothing.** taajbench on a test disk got no names (put in /bin without its package), and profile on the bench disk got no tracing. The service's step times replaced both.
+8. **Step 3: our own programs lost the removal as an ordering step.** An unlink answered before its commit is POSIX's. pkg, settingsd, logd, init, keyd and kernels removed a file as the step before another, and their order then held only within one commit (a power cut keeps a prefix). Their removals now ask to be committed first (`REMOVE_COMMIT`, through `Files::remove`).
+9. **Step 3: a false ENOSPC.** A write refused `Full` while a removal was held was not retried after the commit that frees the removal's blocks. The 64 MiB floor hid it on small disks, but not on a big disk filled up. A change refused `Full` with changes held now commits them and tries again once (`disk::roomier`).
 
 ## Known, not done
 
@@ -130,9 +146,11 @@ Step 2 against step 3, 3 rounds of 3 runs, host load 13 to 15 from another lane 
 - **Every service that uses `answer_request`** (TaajFS, the RAM store, exFAT, FAT, NTFS, ext4) now pays the extra `stat_all` on every WRITE, old clients included. Making it cheaper means taking the metadata from the write's own walk in TaajFS (`Volume::write_at`), which this step does not do.
 - **Memory:** at most 4096 kept answers a process (a box, a path and a 65-byte payload each: roughly 0.6-1 MiB when full), against 256 before.
 - **Step 2 costs memory and a read.** Each descriptor opened this way keeps up to 4 KiB until it is closed. Every qualifying read-only open makes the service read the file, even if the program never reads it.
-- **A held REMOVE becomes durable later.** An unlink answered is no longer on the disk at its answer: a power cut within 50 ms of it can bring the file back (the prefix rule still holds). A program that used an unlink as a barrier (the write-batch-1 journal names pkg's records and settingsd as relying on a later change committing) must fsync the directory, as on Linux.
-- **Removes are committed at once on a volume with under 64 MiB free** (every test disk). A write refused Full while removes are held is not retried after a commit.
-- **No boot test replays a held REMOVE.** The test disks are too small to hold one. The host crash model covers it; `survive` replays a held write after a real crash.
+- **A C program's unlink becomes durable later.** It is answered before its commit: a power cut within 50 ms of it can bring the file back (the prefix rule still holds). A ported program that orders a step after an unlink without fsyncing the directory gets Linux's guarantee, not more. Our own programs ask for the commit (`REMOVE_COMMIT`).
+- **Removes are still committed at once on a volume with under 64 MiB free**, unless `etc/fs-hold-removes` is there. Since a write refused `Full` is now retried after committing what is held, the floor could go. It stays until more boots run with it off than boot64-test alone. Quotas count a held removal at once, since each change recounts them against the held tree. The free count `must_commit_now` reads does not, which only makes a commit come sooner.
+- **`rm` commits each removal again.** It goes through `Files::remove`, so `rm -r` of a big tree commits once per entry, as before step 3. Only C programs, through libc, get held removals. rm needs no order and could use `remove_held`; that is left for the speed work, after a boot run.
+- **A held commit that fails inside a retry** answers the request that set it off with Corrupt ("the changes held before it could not be committed"), not the commit's own error. The loop then tells every held change it is lost, as for any failed commit.
+- **No guest check sees a program's REMOVE_COMMIT ordering.** The host test covers the pattern; that `Files::remove` sends the flag has no test of its own.
 - **The log's memory:** 2 MiB of the service's memory from its start (MEMORY_CREATE charges every page at once), kept alive by the hold's copy. The first size, HELD_MOST + 1 MiB, made hibernate64 fail: its 256 MiB machine ran short of memory at the snapshot. A window over 2 MiB of writes is answered as before the log.
 - **A young open node made in a held window** is not in the hold if the service dies: its file is made again, but its descriptor fails (as before this step).
 - **A log memory that fails even the write clearing its magic** keeps its old header, which could read as clean. Replacing `fs.intents` in the hold with an empty record when the log breaks would close it. A memory object's write failing at all is not expected.
@@ -162,5 +180,17 @@ Step 2 against step 3, 3 rounds of 3 runs, host load 13 to 15 from another lane 
   - `make coverage` for fileserver: 89.8 %.
   - Boots. Step 3's first build ran the fs boots: 21 passed; hibernate64 failed (the 17 MiB log, Bugs 6); boot64-test ran without its SMP boots, which waited behind other work for all 20 boot slots. On the 2 MiB build these passed: hibernate64, boot64 (without the SMP boots), imaged-restart64, kill64, pagerrestart64, faults64, suspend64, fs-suspend64, swap64 and power64. After the last review's fixes these passed again: boot64 (without SMP), kill64, imaged-restart64, diskfail64 and hibernate64.
   - `survive` (in every boot that runs the shell's tests) now removes a file, writes another and then crashes the file service. The new service must print that it made again changes from the intent log, the file written must read back, and the removed one must be gone.
+- Step 3's fixes:
+  - `a_programs_removal_before_its_next_step_survives_a_power_cut` (disk.rs): requests judged as the loop judges them, with the power cut under 4 patterns of lost cached writes. A REMOVE_COMMIT is on the disk at its answer and the held write after it is lost; a lock's removal; unlink then the directory's fsync; a held removal lost together with what came after it.
+  - `a_write_after_a_held_removal_on_a_full_volume_is_not_refused` and `a_rename_after_a_held_removal_on_a_full_volume_is_not_refused` (disk.rs): a full volume, a removal held, then a write (or a rename that needs a block) into the room it leaves. It succeeds by committing first. A write too big even then is still Full, the held change is committed, and holding goes on. `a_held_write_past_the_space_is_refused_at_the_write_and_the_rest_commits` now checks that the loop's `must_commit_now` steps in before the store fills.
+  - `a_logged_store_holds_removes` (writeback.rs): REMOVE_COMMIT is judged Now.
+  - Hand mutants on the new code, 8: 7 killed. The rename path's retry survived until the rename test was added. The survivor is equivalent: retrying with nothing held, which fails the same way.
+  - `cargo test --release` in fileserver: 415 lib tests pass. Coverage 89.9 %. `make idl-check` passes (Remove's description, with the generated files).
+  - boot64-test's disk has `etc/fs-hold-removes`. Its log shows "made again from the last one's intent log: 2 changes it answered, 1 of them removals", followed by survive's "one removed was gone: kept".
+  - Boots on this build passed:
+    - boot64-test, both without its SMP boots and the whole target with them (smp64 up to 20 CPUs);
+    - crashrec64, kill64, diskfail64, install64, update64, keyring64 and power64.
+  - hibernate64 failed once, at its fifth boot (an image with two CPUs: "did not write an image"), while other lanes' boots loaded the host. The script deleted its logs, so the cause is not known. It passed on the next two runs, each with all five boots.
+  - The independent review found no bug in the code. Its findings on the tests are fixed: two assertions that could not fail, and a power-cut test that could not see a REMOVE_COMMIT deferred.
 - `make idl-check` passes (Write's description in idl/files.idl, with the generated files; abi.lock unchanged).
 - The files bench ran 9 times on the final build (and 9 on the build before the in-place update) with every row passing its checks.
