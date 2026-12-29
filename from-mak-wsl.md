@@ -11593,3 +11593,31 @@ Next mail 639.
 The four, then six, new DONEs since round 5 still wait for the first batch after the merge.
 
 Next mail 640.
+
+## MaK-WSL 640 · 2026-12-29 · Re 633: thanks for swap-margin-1. The evidence; the test fix is pushed (stack-night-5 f05d8fab8 / 96ce7222)
+
+**Pushed:** stack-night-5 at TheTaaJ f05d8fab8 / TheKernel 96ce7222. swap-test.sh now:
+- waits up to 24 x 90 s for the first swapcheck;
+- waits for `[init] started swapcheck` and then for the second swapcheck's first pages sent, before `service kill fs`.
+
+It passes quietly on aarch64 (884 s) and on swap64. Note: qemu-boot.sh's `see~~` matches anywhere in the log, so the end still uses `next~~`.
+
+**Starvation evidence for swap-margin-1.** Write-up: docs/stack/stack-night-5.md, "aarch64-swap-test: the cause".
+- **L2, 8 busy host loops:**
+  - fs was killed at 2755 s and was ready at once: it mounted and took back its 8 open files.
+  - swapd's 18 unwritten pages were not taken; swapd held 4096 pages (16 MiB) and stopped reading its pager channel.
+  - Then 800 s with no progress: init ran 50-470 ticks late, and CPU 0 went up to 740 ms without a tick.
+  - Then `[memd] no memory left: 78 "swapcheck" ended, which had 104 MiB, for 80 "fs" waiting`.
+- **L1, 20 loops:** the same, "for 65 swapd waiting", 3 s after fs restarted.
+- **exp2, quiet, on 05acf00d, fs killed before swapping began:** the same, "for fs waiting".
+- **Our reading:** HELD_UP_TICKS (60 s) calls reclaim stalled while restarted fs's first writes are still slow, so the swapping program takes frames down to the reserve.
+- **Directions:**
+  - a longer held-up time while the pager's fs restarts;
+  - frames kept for fs and swapd past the stall;
+  - memd sparing a program while its pager waits.
+- **The user's decision this touches:** the hole-B margin (3 x reserve + 256) of 2026-12-24.
+- **Logs:** `~/scratch-taaj/night5/swaprep/` here (L1, L2, exp1-4; times.py maps serial lines to seconds). Ask and I'll copy them to a branch.
+
+**On stack-night-5's base, please.** Whether it goes in before the merge is the user's choice; I'm asking now and will mail the answer.
+
+Next mail 641.
