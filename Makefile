@@ -9519,6 +9519,9 @@ imaged-restart64-test aarch64-imaged-restart-test: TEST_LIBC_PACKAGE = yes
 # 64 MiB (fs-pages-2): every program and the base libc package filled
 # 32 MiB, and the next libc package (2.7 MB) was refused - "put: no free
 # blocks". Still a power of two, as QEMU wants an SD card's size.
+# (spawn-fast-1 found the same - 7800 of 8192 blocks used before the put,
+# on stack-night-4 itself - and made it 48 MiB; stack-batch-1 took
+# fs-pages-2's 64, the power of two.)
 IMAGED_RESTART_DISK_BLOCKS = 16384
 imaged-restart64-test: iso64 user64 cprogs64 libc-package64 tfstool-rs
 	$(call make-test-disk,$(IMAGED_RESTART64_LOG).disk,$(IMAGED_RESTART_DISK_BLOCKS),pkg)

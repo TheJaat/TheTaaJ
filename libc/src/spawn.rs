@@ -1579,21 +1579,57 @@ fn start(
         // TAAJ_SPAWN_TIMES): the file service's image not asked for -
         // to measure a start without it (k212-shared-images-1).
         let shared = !environment.split(|&byte| byte == 0).any(|entry| entry == b"TAAJ_SPAWN_SHARED=0");
-        let image = taaj::images::image_with(&IMAGES, files, &from_root, shared);
+        // A package's program (J99, j99-system-2): given only what its
+        // package's manifest grants, if its bytes are the ones its package
+        // signed - the shell's check (`taaj::signed::package_with`: it
+        // seals the image and hashes it, so the bytes checked are the
+        // bytes that run). Without this a program in /system got every
+        // name its starter had, and its bytes were never compared with
+        // anything signed. Anything not in /system is as before: its
+        // starter's names (Unix's way - a program's children act for it).
+        //
+        // /system's word is asked first (spawn-fast-1): the SHA-256 the
+        // package signs for the file now. An image this program read,
+        // sealed and found to hash to that same SHA-256 at an earlier
+        // start, made at this priority, is handed out again - its bytes
+        // are those (sealed, J58), so neither the read nor the hash is
+        // done again: 1.1 ms of bench-1's 1.7 ms start. Otherwise the
+        // file is read and checked as before, and the image kept if the
+        // check passed.
+        let granted = taaj::signed::grants_of(files, &file);
+        let digest = match &granted {
+            Some(Ok((digest, _))) => Some(*digest),
+            _ => None,
+        };
+        let priority = digest.and_then(|_| taaj::images::priority());
+        let kept = digest.and_then(|digest| IMAGES.lock().signed_lookup(&from_root, &digest, priority));
+        let image = match kept {
+            Some((memory, size)) => Ok((memory, size, None)),
+            None => taaj::images::image_from(&IMAGES, files, &from_root, shared).map(|(memory, size, theirs)| (memory, size, Some(theirs))),
+        };
         times.mark(3);
         times.mark(4);
         match image {
-            Ok((memory, size)) => {
-                // A package's program (J99, j99-system-2): given only what
-                // its package's manifest grants, if its bytes are the ones
-                // its package signed - the shell's check, `taaj::signed::
-                // package` (it seals the image and hashes it, so the bytes
-                // checked are the bytes that run). Without this a program
-                // in /system got every name its starter had, and its bytes
-                // were never compared with anything signed. Anything not in
-                // /system is as before: its starter's names (Unix's way - a
-                // program's children act for it).
-                let grants = match taaj::signed::package(files, &file, memory, size) {
+            Ok((memory, size, read)) => {
+                let packaged = match (read, granted) {
+                    // Kept as checked, under the SHA-256 just said: only
+                    // its manifest's names are read.
+                    (None, Some(Ok((_, text)))) => taaj::signed::package_names(&text),
+                    (read, granted) => {
+                        let packaged = taaj::signed::package_with(granted, memory, size);
+                        // Checked, read here (never the file service's
+                        // image: images.rs's "Not kept here"), and made at
+                        // the priority asked before the read - known.
+                        if let (taaj::signed::Packaged::Signed(_), Some(false), Some(digest)) = (&packaged, read, digest) {
+                            if taaj::images::priority() == priority {
+                                let room = taaj::memory_limit(0).saturating_sub(taaj::memory_used());
+                                IMAGES.lock().signed_keep(&from_root, digest, size, priority, memory, room);
+                            }
+                        }
+                        packaged
+                    }
+                };
+                let grants = match packaged {
                     taaj::signed::Packaged::NotPackage => None,
                     taaj::signed::Packaged::Signed(uses) => Some(uses),
                     // Said once `with` has let go (`complain` writes
@@ -2007,11 +2043,23 @@ fn sandbox_registry(services: &taaj::services::Services, name: &str) -> Result<O
 /// (`confined`), not the file services, as `sandbox_registry`. None if
 /// nothing is left: no names, no channel - an unsigned one's (`uses`
 /// empty) included.
-fn package_registry(services: &taaj::services::Services, name: &str, uses: &[(&'static str, &'static str)], confined: bool) -> Result<Option<Handle>, c_int> {
+///
+/// `listed`: this program's names as `start` asked them of the registry
+/// for this very start (k261-cargo-2: never an earlier start's) - used
+/// as they are rather than asked again (spawn-fast-1: one round trip to
+/// the registry less a start). In a tree of its own `start` asks none,
+/// and they are asked here.
+fn package_registry(services: &taaj::services::Services, name: &str, uses: &[(&'static str, &'static str)], confined: bool, listed: &[String]) -> Result<Option<Handle>, c_int> {
     if uses.is_empty() {
         return Ok(None);
     }
-    let listed = services.list().map_err(|_| EPERM)?;
+    let asked;
+    let listed = if confined {
+        asked = services.list().map_err(|_| EPERM)?;
+        &asked[..]
+    } else {
+        listed
+    };
     // Never a withheld name (k261-cargo-2: a carried name, build-code),
     // whatever a package's manifest says it uses - as `child_registry`
     // and `sandbox_registry` hand none (stack-night-2: j99-system-2's
@@ -2129,7 +2177,7 @@ fn ask_init(
         },
         // A package's program (j99-system-2): its package's names that
         // this program has - in a tree of its own, but the files.
-        (root, Some(uses)) => match package_registry(&services, name, uses, root.is_some()) {
+        (root, Some(uses)) => match package_registry(&services, name, uses, root.is_some(), listed) {
             Ok(registry) => registry,
             Err(code) => {
                 close_given(&given);

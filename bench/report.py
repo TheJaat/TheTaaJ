@@ -61,7 +61,9 @@ ROWS = [
     ("drag_fps", "a window dragged a pixel at a time", "frames/s", True),
     ("pointer_move", "the display's CPU for one pointer move", "ns", False),
     ("System call", None, None, None),
-    ("getpid", "getpid round trip", "ns", False),
+    ("getpid", "getpid round trip (the library's: TheTaaJ keeps it, musl asks)", "ns", False),
+    ("getpid_syscall", "getpid as the system call itself", "ns", False),
+    ("clock_gettime", "clock_gettime(CLOCK_MONOTONIC)", "ns", False),
 ]
 
 

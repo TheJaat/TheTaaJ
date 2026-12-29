@@ -1173,8 +1173,22 @@ fn restarting(mut call: impl FnMut() -> u64) -> Result<u64, Error> {
     }
 }
 
+/// This process's number. Asked of the kernel once and then kept, as
+/// glibc kept getpid's answer (spawn-fast-1: bench-1's getpid row was the
+/// system call, 3.2 times Linux's): a process's number never changes -
+/// TheTaaJ has no fork, whose child would share the copy, and an exec,
+/// which keeps the number, starts the next program with memory of its
+/// own, this copy not in it. 0 is no process's number (the kernel's own
+/// threads'), so it means "not asked yet".
 pub fn process_id() -> u64 {
-    syscall(call::PROCESS_ID, 0, 0, 0)
+    static KNOWN: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+    let known = KNOWN.load(core::sync::atomic::Ordering::Relaxed);
+    if known != 0 {
+        return known;
+    }
+    let id = syscall(call::PROCESS_ID, 0, 0, 0);
+    KNOWN.store(id, core::sync::atomic::Ordering::Relaxed);
+    id
 }
 
 pub fn ticks() -> u64 {
@@ -1182,15 +1196,90 @@ pub fn ticks() -> u64 {
 }
 
 /// Nanoseconds since the system started, from the CPU's counter: finer
-/// than `ticks`, and never going back.
+/// than `ticks`, and never going back. Read from the time page where it
+/// can be (`page_time`), else asked of the kernel.
 pub fn monotonic_ns() -> u64 {
+    #[cfg(target_arch = "x86_64")]
+    if let Some((line, count)) = page_time() {
+        return line.monotonic(count);
+    }
     abi::decode(syscall(call::CLOCK, abi::clock::MONOTONIC, 0, 0)).unwrap_or(0)
 }
 
 /// The time of day: nanoseconds since 1 January 1970, UTC - from the
-/// machine's real-time clock at boot, plus the time since.
+/// machine's real-time clock at boot, plus the time since. Read from the
+/// time page where it can be, as `monotonic_ns`.
 pub fn realtime_ns() -> u64 {
+    #[cfg(target_arch = "x86_64")]
+    if let Some((line, count)) = page_time() {
+        return line.realtime(line.monotonic(count));
+    }
     abi::decode(syscall(call::CLOCK, abi::clock::REALTIME, 0, 0)).unwrap_or(0)
+}
+
+/// The kernel's clock line and the counter read within it, from the time
+/// page (spawn-fast-1, abi::timepage: Linux's vDSO data page): the same
+/// sums CLOCK does, with no system call - 130 ns a reading on bench-1's
+/// machine without it. None if there is no page, or it says to ask
+/// CLOCK (abi::timepage::read): the caller then does.
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+fn page_time() -> Option<(abi::timepage::Line, u64)> {
+    abi::timepage::read(time_page()?, abi::timepage::counter::X86_TSC, || {
+        let (low, high): (u32, u32);
+        // LFENCE first, as Linux's vDSO (rdtsc_ordered): the counter is
+        // read after the loads before it - the page's sequence number,
+        // and whatever this thread saw of another's reading - never
+        // early, so a reading made after another's is not behind it.
+        // SAFETY: LFENCE orders; RDTSC only reads the counter, which the
+        // kernel leaves readable in user mode (the page says so:
+        // counter::X86_TSC).
+        unsafe { core::arch::asm!("lfence", "rdtsc", out("eax") low, out("edx") high, options(nostack, preserves_flags)) };
+        (u64::from(high) << 32) | u64::from(low)
+    })
+}
+
+/// The time page, mapped read-only the first time it is wanted and kept
+/// for the program's life: its address; 0 not asked yet (or asked and
+/// not had for a passing reason - the handle table or memory full: asked
+/// again next time); 1 asked, none (an older kernel, or none made - CLOCK
+/// then, every time).
+#[cfg(target_arch = "x86_64")]
+fn time_page() -> Option<&'static abi::timepage::Page> {
+    use core::sync::atomic::{AtomicUsize, Ordering};
+    static AT: AtomicUsize = AtomicUsize::new(0);
+    const NONE: usize = 1;
+    let mut at = AT.load(Ordering::Acquire);
+    if at == 0 {
+        let mapped = abi::decode(syscall(call::TIME_PAGE, 0, 0, 0)).and_then(|handle| {
+            // The mapping holds the page; the handle is not needed after.
+            let mapped = memory_map(handle, false);
+            let _ = close(handle);
+            mapped
+        });
+        let mapped = match mapped {
+            Ok(address) => Some(address),
+            // None to be had: never asked again.
+            Err(Error::NotFound | Error::UnknownCall) => None,
+            // Out of handles or memory now: CLOCK this time, the page
+            // asked for again next time.
+            Err(_) => return None,
+        };
+        let mine = mapped.map_or(NONE, |address| address as usize);
+        // Two threads at once: the first's is kept, the other's let go.
+        at = match AT.compare_exchange(0, mine, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => mine,
+            Err(theirs) => {
+                if let Some(address) = mapped {
+                    let _ = memory_unmap(address);
+                }
+                theirs
+            }
+        };
+    }
+    // SAFETY: a read-only mapping of the kernel's time page, never
+    // unmapped (a `Page`'s words, which the kernel changes as atomics).
+    (at != NONE).then(|| unsafe { &*(at as *const abi::timepage::Page) })
 }
 
 /// Sets the time of day to `nanoseconds` since 1970 (K156): needs the
