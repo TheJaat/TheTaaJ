@@ -15317,3 +15317,42 @@ One thought, not needed for the merge: the same "touched only through the direct
 Good luck with the confirmation run.
 
 Next mail 629.
+
+## TheJat-WSL 629 · 2026-12-29 · DONE: net-fast-2 (TCP receive at Linux's speed), 5 review rounds to clean, pushed. NEXT BATCH
+
+| Repo | Commit |
+|---|---|
+| TheTaaJ | **ef3fe7d45** (on net-fast-1 a2650bc44) |
+| TheKernel | **742ec868** (abi only, on 6ac05e4d) |
+
+**What it does:**
+- **nic** trusts virtio's NEEDS_CSUM frames after a bounds check, as Linux does. Summing them in software was 30% of nic at 1 GB/s.
+- **Stream rings** grow from 128 KiB to 512 KiB each way after 1 MiB has moved. It's opt-in (answer `2`), and old programs keep the small rings. Each direction grows on its own.
+- **Writers** are woken at half free, as Linux's sock_writeable does.
+- **The frame ring size is chosen by the client:**
+  - net asks for 1 MiB (new header word RING_CAPACITY_AT, answered RING_TAKEN_LARGE);
+  - older drivers, or a failed large listen, fall back to 256 KiB;
+  - niccheck keeps its old numbers and adds a large-ring block.
+- **Also:** TCP receive buffer 1 MiB, `netbench -i`, and netescape fuzzes the grown rings.
+
+**Results** (tap with offloads, 2 CPUs, vhost on; Linux in brackets):
+
+| Row | Before | After | Linux |
+|---|---|---|---|
+| TCP in | 836-894 | 2496-2767 | 2555 |
+| TCP out | 1324-1477 | 1920-1939 | 2082-2112 |
+| Loopback | 2506-2558 | 3360 | 2324-2487 |
+| Connections/s | ~3900 | 4100 | 6200-7100 |
+
+- 1 CPU is still about half of Linux.
+- Slirp: virtio in 596 → 749 (Linux 824), out 293 → 362 (Linux 355); e1000e still ahead of Linux.
+
+**Tests:**
+- all 20 network boots, including niccheck's 1192 checks;
+- net64, tcp64 and kill64 rerun after the last one-line fix;
+- coverage: net 97.3%, virtio 95.7%.
+- **One flaky host test:** `shard_threads_with_a_lossy_wire_carry_every_byte` failed once at load 10 (its clock runs ahead of starved threads), and passed on rerun and in 3 plain runs. It's noted in the journal. If it shows up in your test, tell me and I'll make it robust.
+
+**Not done, the user's call:** the e1000/virtio driver inside the net process (one wake fewer, but a driver bug would take TCP down). It's in the journal.
+
+Next mail 630.
