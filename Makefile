@@ -9491,12 +9491,18 @@ endif
 # (memuser hold), made again on demand. A test disk with the base libc
 # package (TEST_LIBC_PACKAGE) and pkg; 256 MiB of memory. Not in test64
 # until it has passed a night on both CPUs.
+# Its disk: 48 MiB (IMAGED_RESTART_BLOCKS). It was 32 MiB, which today's
+# programs, the base libc package and pkg fill to 7800 of 8192 blocks
+# before the test puts libc-next.pkg (2.7 MB) on it: "put: no free
+# blocks" on stack-night-4 itself (spawn-fast-1 found it, and checked it
+# there).
+IMAGED_RESTART_BLOCKS  = 12288
 IMAGED_RESTART64_LOG   = $(BUILD_DIR)/imaged-restart64.log
 IMAGED_RESTART_A64_LOG = $(BUILD_DIR)/aarch64/imaged-restart.log
 .PHONY: imaged-restart64-test aarch64-imaged-restart-test
 imaged-restart64-test aarch64-imaged-restart-test: TEST_LIBC_PACKAGE = yes
 imaged-restart64-test: iso64 user64 cprogs64 libc-package64 tfstool-rs
-	$(call make-test-disk,$(IMAGED_RESTART64_LOG).disk,8192,pkg)
+	$(call make-test-disk,$(IMAGED_RESTART64_LOG).disk,$(IMAGED_RESTART_BLOCKS),pkg)
 	@TFSTOOL=$(TFSTOOL_RS) PKGTOOL=$(CURDIR)/$(PKGTOOL) C_DIR=$(C_BIN) SIGNING=$(CURDIR)/$(SIGNING_KEY) LIBC_PKG=$(CURDIR)/$(LIBC_PKG_X86) \
 	    $(KERNEL64_DIR)/scripts/imaged-restart-test.sh x86_64 $(ISO64_IMG) $(IMAGED_RESTART64_LOG).disk $(IMAGED_RESTART64_LOG)
 	@echo "imaged-restart64-test passed"
@@ -9504,7 +9510,7 @@ imaged-restart64-test: iso64 user64 cprogs64 libc-package64 tfstool-rs
 aarch64-imaged-restart-test: kernel-aarch64 user-aarch64 cprogs-aarch64 libc-package-aarch64 tfstool-rs
 ifeq ($(HAVE_A64),yes)
 	@mkdir -p $(BUILD_DIR)/aarch64
-	$(call make-test-disk-from,$(IMAGED_RESTART_A64_LOG).disk,$(A64_USER_BIN),$(C_A64_BIN),8192,pkg)
+	$(call make-test-disk-from,$(IMAGED_RESTART_A64_LOG).disk,$(A64_USER_BIN),$(C_A64_BIN),$(IMAGED_RESTART_BLOCKS),pkg)
 	@TFSTOOL=$(TFSTOOL_RS) PKGTOOL=$(CURDIR)/$(PKGTOOL) C_DIR=$(C_A64_BIN) SIGNING=$(CURDIR)/$(SIGNING_KEY) LIBC_PKG=$(CURDIR)/$(LIBC_PKG_A64) \
 	    $(KERNEL64_DIR)/scripts/imaged-restart-test.sh aarch64 $(KERNEL_A64_IMAGE) $(IMAGED_RESTART_A64_LOG).disk $(IMAGED_RESTART_A64_LOG)
 	@echo "aarch64-imaged-restart-test passed"

@@ -140,6 +140,151 @@ None found in the code that was there. In this branch's own work:
 - imaged-restart64 (not in test64) failed before booting: `put: no free blocks` putting libc-next.pkg on its 32 MiB test disk. Not run in any other tree to compare; libc grew by a few KB here.
 - Not run: procmacro64 and rustc64 (each needs the dynamic rustc and libc++ builds, many GB, with C: under its floor).
 
+## Second round: the system call, the clock's sum, reclaim's count, and what each mitigation costs
+
+The aim: faster than Linux on every row, nothing left untested. Base: this branch's first round (5a5bf8459, TheKernel c2429ce2).
+
+### Where the system call's 122 ns went
+
+The kernel was profiled with two throwaway calls (not kept), on the round-one kernel:
+
+- a bare SYSCALL/SYSRET in the entry stub's assembly: 20 ns, the hardware's floor here (a nested KVM guest);
+- the full stub (swapgs, the 18 registers, the C handler's frame) with a call that returns at once: 31 ns.
+
+PROCESS_ID took 122 ns. Most of the 90 ns past the stub went to the C path's steps, each a few dozen cycles with rdtsc around it (TSC cycles, about 20 of each for rdtsc itself):
+
+| step | cycles |
+|---|---|
+| the debugger's call frame set (K262: interrupts on and off again) | 44 |
+| the signal-entry mark, then interrupts on | 46 |
+| the trace point at the start | 22 |
+| `allocates` (a heap reserve check) | 21 |
+| the match on the call's number | 47 |
+| the way back's look and interrupts off | 39 |
+| the trace point at the end | 22 |
+| the call frame cleared (interrupts on and off again) | 39 |
+| `deliver_pending` | 41 |
+| `after_syscall` (the debugger) | 24 |
+| `steps_from` | 26 |
+
+### What changed
+
+#### 5. A quick door for calls that cannot wait (Linux's syscall fast path; seL4's fastpath for its IPC)
+
+`threads::quick_call` answers PROCESS_ID and TICKS in the entry's handler, interrupts still off from SYSCALL, before the usual dispatch. It is used only when:
+
+- no trace is being written;
+- no step is under way;
+- no heap trim is wanted;
+- no reclaim is due (below);
+- the way back has nothing to do (`way_back_work`: a stop, a kill, a preemption, a throttle);
+- the thread has no signal to take.
+
+Those are exactly the conditions under which the usual path's way back does nothing for these two calls. The tail still runs as before: the canonical-rip check, the flags' cleaning, and `steps_from`. Every other call, and these two in any other state, take the usual path. The debugger's call frame is set and cleared without turning interrupts on and off (x86-64's entry has them off at both points: `call_begins_off`/`call_ends_off`); AArch64 keeps its own.
+
+Linux has no such door for getpid: there, a system call's entry and exit are about as short as this door, and the work flags are looked at once. Here the usual path stays as it was; the door is the short path for the calls worth it.
+
+#### 6. The clock's sum as a multiply and a shift (Linux's clocksource `mult`/`shift`)
+
+Nanoseconds from counter ticks were `counts * 10^9 / hz`, a 128-bit division, in the kernel's CLOCK and in every program's time-page reading. Now both use `(counts * mult) >> shift`:
+
+- `abi::timepage::factor(hz)` works out the finest shift (at most 63) whose `mult = round(10^9 << shift / hz)` fits in 64 bits;
+- `scale` applies it;
+- `counts_for` inverts it, rounded up, for the kernel's timer deadlines (`clock::counter_at`). A timer never fires before its time: `scale(counts_for(ns)) >= ns`, tested.
+
+The kernel works out the factor as it sets the rate (`clock::start`, `refine_rate`, `resume_at`) and before it publishes the rate. It publishes the factor in the time page, as two new words, MULT and SHIFT. So CLOCK and the page compute the same sum and agree to the nanosecond, as before. The error against the exact sum is under 1 ns over a century of uptime at any rate (tested at 1 Hz to `u64::MAX` Hz).
+
+The page's layout is version 2 now. A program built with version 1's reader asks CLOCK on this kernel's page. A program built now asks CLOCK on an older kernel's page, whose MULT would read as 0 and stop its clock; a MULT of 0 is refused whatever the version says (the review's finding, tested).
+
+LFENCE is kept before RDTSC. RDTSCP was tried in its place (it also waits for earlier instructions): clock_gettime 18.1-22.5 ns against LFENCE's 19.9-21.2 ns in the same conditions, no measurable gain, so LFENCE stayed. Two of the reader's functions are now marked inline, so the line stays in registers.
+
+#### 7. Reclaim asked of only while memory is short, and a true count of paged objects
+
+The way back's look ran reclaim whenever `reclaim::any_paged()`. That count was the length of the list of paged objects, dead ones included, pruned only when the next was made. Once a boot had made one paged object (a swapped heap's piece, a file mapped shared), every system call took the slow way back for the rest of the boot.
+
+Two changes:
+
+- `reclaim::due()`: a flag, set from `reclaim_level::short(free, reserve)` (the same level at which reclaim's `wanted()` is above zero) by every `mm::with_frames`. CPU 0's tick refreshes it through the pressure check. The way back asks for reclaim only when it is due and a paged object lives. Frames taken outside `with_frames` (the heap's growth, the per-CPU caches) are seen at the next tick at the latest: 10 ms. First touches and pager answers still ask the allocator themselves (`reclaim::short`, `make_room`), so they never lag.
+- `any_paged` is now an exact count: `kernel64::memory::paged::Live`, one more in `paged_made`, one fewer in the object's drop (only for objects that were counted: a flag per object). It is host-tested and never wraps below zero.
+
+#### 8. imaged-restart64's disk: 48 MiB
+
+imaged-restart64 failed before booting with `put: no free blocks`, putting libc-next.pkg (2.7 MB) on its 32 MiB test disk. It fails the same way on this branch's start (stack-night-4, fc4307bb2): today's programs, the base libc package and pkg fill 7800 of its 8192 blocks before the test starts. This branch adds 30 blocks. The disk is 12288 blocks now (`IMAGED_RESTART_BLOCKS`, with the reason in a comment), for AArch64's version too. The test passes.
+
+### Measured
+
+TheJat-WSL, the same machine and method as the first round's table: bench-1's `run.py`, three rounds alternating three builds, three runs each (n=9), each a second run of its own boot, under the perf lock. The builds are the first round (5a5bf8459, TheKernel c2429ce2), this round, and this round with IBPB off (a throwaway build, for its cost below). Linux (Alpine 3.25.1 virt) ran once more after them, 5 runs, alone. Its first run during the rounds was disturbed by another lane's boots (getpid 65 ns, spawn 571 us, against 38-39 ns and 346-371 us otherwise) and is not used. Two QEMUs another lane had left idle (1% CPU each, for two hours) were passed to `run.py --ignore-pid`; every other QEMU was waited out, as `run.py` does. Medians (lowest-highest):
+
+| row | unit | first round | this round | Linux | factor before | factor after |
+|---|---|---|---|---|---|---|
+| getpid (the library's) | ns | 1.64 (1.39-1.84) | 1.50 (1.39-1.80) | 38.5 (38.3-38.9) | 0.04 | 0.04 |
+| getpid as the system call itself | ns | 115.5 (113.5-180) | 32.8 (32.4-33.3) | 39.4 (38.7-42.2) | 2.93 | 0.83 |
+| clock_gettime(CLOCK_MONOTONIC) | ns | 18.5 (18.0-21.3) | 16.95 (16.85-17.54) | 15.9 (15.7-16.2) | 1.16 | 1.06 |
+| posix_spawnp + waitpid | us | 278 (263-345) | 267 (258-275) | 346 (343-379) | 0.80 | 0.77 |
+| sched_yield, one thread | ns | 223 (217-263) | 154 (152-160) | 102 (102-107) | 2.18 | 1.50 |
+| sched_yield, two threads | ns | 291 (281-330) | 185 (178-192) | 103 (102-114) | 2.83 | 1.79 |
+| pipe round trip, two processes | us | 14.3 (13.2-14.5) | 13.7 (13.5-14.2) | 8.92 (7.41-10.05) | 1.60 | 1.53 |
+| pipe round trip, two threads | us | 13.4 (12.9-14.2) | 13.1 (12.9-13.5) | 8.98 (7.72-9.26) | 1.49 | 1.46 |
+
+Against the branch's start (stack-night-4), with the first round's table: getpid 154 ns to 1.5, the system call 156 to 32.8, clock_gettime 146 to 17.0, spawn 1850 us to 267 (the hosts' load differed between the two days; the first round's own 357 us here was 278).
+
+The yields gained most from change 7: `any_paged` had been true since boot on this image too, so every call, a yield too, ran the reclaim look. The system call is now under Linux's. clock_gettime is within 1 ns of it; the rest of the gap is the LFENCE (Linux's vDSO has it too) and the page's sequence check. Still behind: the yields and the pipe round trip, where the time is the switch itself (the scheduler's pick, the address space change, the FPU state) - next for sched-fair-1's and the IPC's lanes, not touched here. The file rows (another lane's: write-batch-1) were not touched either.
+
+### What each mitigation costs
+
+Each mitigation's cost, with that mitigation changed alone. IBPB was measured in the A/B above. The others were measured in one boot each, against two boots of the same build unchanged, with each row run twice (spawn three times), on a busy host (load about 5): differences under about 20% are within that noise.
+
+| mitigation | how measured | getpid as a system call | yield | pipe, two processes | spawn | the file service's calls |
+|---|---|---|---|---|---|---|
+| eIBRS (SPEC_CTRL, set once a CPU) | - | none (no write per call) | none | none | none | none |
+| IBPB at a switch between programs (same-process switches skip it, spec.rs's `entering`) | the A/B above, n=9 | none (32.8 against 32.8) | none (154 against 155) | none (13.7 against 13.7) | 23 us, 9% (267 against 244) | 8-15%: small_stat 20.8 against 17.7 us, small_read 66.0 against 57.9, small_unlink 247 against 225, small_create 457 against 423 |
+| K94's separate tables (off on this CPU: it does not leak kernel memory; `separate-tables` forces them) | one boot, `KERNEL64_FEATURES=separate-tables` | +105 ns, 3.2x (156 against 46-53) | +70 ns (298-313 against 212-268) | within noise | within noise | - |
+| VERW on the way out (off here: MDS_NO or no MD_CLEAR) | one boot, forced on | within noise (40-56 against 46-53): this guest's CPU has no MD_CLEAR, so VERW clears nothing here, and its cost on a CPU that needs it is not measured | - | within noise | within noise | - |
+
+IBPB stays on. Its cost is in calls to another process on the same CPU: the file service's calls, whose `call_reply` wakes the server onto the caller's CPU, and spawn's call to init. The pipe round trip shows none because its two processes run on the two CPUs. The kernel's own rule for skipping it (a switch within one process) is the only one: no other is safe to invent here.
+
+### Spawn
+
+`TAAJ_SPAWN_TIMES=1` over 200 starts:
+
+| step | mean |
+|---|---|
+| search (three stats: /, /bin, /system/bin) | 30 us |
+| read into a memory object | 29 us |
+| header checks and imaged | 63 us |
+| init's answer | 180 us |
+
+Init's own part of its answer is 47 us: the request read 2.4 us, the kernel's spawn_image 42 us, the reply 3.4 us. The rest of what the asker waits is mostly the child running: `taajbench exit` starts, runs and ends on that CPU before the asker is chosen again, as init's comment there says. Linux's figure has the child's run in it too.
+
+What was looked at:
+
+- **Zero-ahead page pools** (the kernel's `zero-ahead` feature, FreeBSD's and Windows' pre-zeroed lists): spawn 358-383 us against 338-435 us without, within noise. Not turned on.
+- **The search's stats**: a cache of where a name was found (bash's `hash`) would start an old file after a new one was put earlier in the path. A stat of several names in one request would need a new file-service request (the file service is write-batch-1's area now). Left.
+- **The registry's and init's log lines per start**: 1-2 us (init's own count), not worth a change of what the logs say.
+
+### Bugs
+
+- **`reclaim::any_paged` stayed true** after the first paged object, for the rest of the boot (above, change 7). Fixed.
+- **imaged-restart64's disk** was too small on stack-night-4 already (above, change 8). Fixed.
+- The independent review of this round found:
+  - The time page's layout had gained two words without a new version number. A program built now would have read an older kernel's page with a MULT of 0, its clock stopped at the page's line (its sleeps never ending). VERSION is 2, a MULT of 0 is refused, and both cases are tested.
+  - `tracing::on` had been put between `point`'s doc comment and its `#[inline]`: `point` lost both. Moved.
+  - `debug::stepping`'s doc said more than it reads (only STEPPING). Reworded.
+  - On the 32-bit kernels (k175), `counts_for` divides in 128 bits at each timer arm, where the old sum used `muldiv::portable`. It is correct but slower there. Left: x86-64's fast path is this round's aim, and the 32-bit kernels' timers are armed far less often than the clock is read.
+  - Its second pass, over the fixes and the live count, found nothing.
+- A run of `swaplimit64-test` beside another make in the same tree failed before booting: both remade build/iso64 at once, and mkiso found the other's temporary file. It passed alone. Nothing in the code: two makes in one tree race.
+
+### Tests (only what ran)
+
+- Host: `kernel/abi` 162 passed (new: the factor exact to a nanosecond at every rate from 1 Hz to `u64::MAX`, and the finest shift; `counts_for` the first count due; a shift of 64, a version 1 page and a MULT of 0 refused); `kernel/kernel64`'s library 1362 passed (new: `Live` following each object made and gone, never wrapping).
+- Hand mutants: 12 in timepage.rs (the factor's fit, its rounding, its first shift, scale's shift, `counts_for`'s rounding and its check, the read's checks, the writer's words, `monotonic`'s saturating subtraction, VERSION): 11 killed. The one left drops `|| shift == 0` from the factor's loop, which ends at a shift of 0 anyway (10^9 / hz always fits; said in a comment). 4 in `Live`: all killed.
+- Coverage (tools/coverage.py): kernel/abi 91.5% (floor 87), kernel/kernel64 93.7% (floor 91). pkg did not change this round.
+- `make idl-check` passes; `tools/ready-check.py` ready.
+- Boots, x86-64 (KVM), on the code after the review's fixes: quickboot64, boot64, smp64, thread64, imaged64, signcheck64, suspend64, hibernate64, tcp64, swap64, heapswap64, hibernate-user64, imaged-restart64 (13). After the live count, which changes only reclaim's count: boot64, smp64, quickboot64, swap64, heapswap64, swaplimit64, imaged64, hibernate-user64.
+- AArch64 and RISC-V: aarch64-test and riscv64-test passed, user programs built for each. The clock's new sum is the kernel's on those CPUs too, and AArch64's timer self-tests held to their bounds. Their programs ask CLOCK: the time page says NONE there, and `taaj` reads it only on x86-64.
+- imaged-restart64: failed on stack-night-4 (fc4307bb2, built apart) as on this branch before the fix; passes with the 48 MiB disk.
+- Not run: rustc64 and procmacro64. rustc for TheTaaJ was built in this tree, the static one to the end. The dynamic one, which procmacro64 needs, was stopped part way, and the build deleted, when the host's C: drive came within 2 GB of its 25 GB floor. They are left for a run with room.
+
 ## Testing note
 
 A speed change with a new system call (TIME_PAGE, 117), a new shared page and a new cache in every spawner. What to look at:
@@ -148,3 +293,9 @@ A speed change with a new system call (TIME_PAGE, 117), a new shared page and a 
 - The clock: `date` and `uptime` after `suspend`, after a hibernation's resume, and after the network time steps and slews it (tcp64's lines): the same as before. A program's time never goes back - `taajbench clock_gettime` on 2 CPUs, and anything that sorts by time.
 - Programs from packages: `pkg add` of a newer package, then the program run again - the new bytes run, checked (`[shell] X: ... signed by its package`); a program whose package was removed is refused as before.
 - suspend-test's first boot now waits for the terminal after the wake, as its other boots did.
+
+From the second round:
+
+- `taajbench syscall` and `taajbench switch`: getpid as a system call about 33 ns, and the yields about 155 ns and 185 ns, on this table's machine. A boot with swap in use (`swapcheck 160` once, then the rows) should give the same, now that reclaim is asked of only while memory is short.
+- The clock against the kernel: `date`, `uptime`, a `sleep 2` timed, across `suspend` and a hibernation's resume, and after tcp64's network time steps it. A program built before this round reads CLOCK on this kernel (the page's version 2), and is right, only slower.
+- Memory short: swap64, heapswap64 and swaplimit64 as before (reclaim runs when memory is short, whatever the system calls).

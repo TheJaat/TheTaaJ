@@ -1223,6 +1223,7 @@ pub fn realtime_ns() -> u64 {
 /// machine without it. None if there is no page, or it says to ask
 /// CLOCK (abi::timepage::read): the caller then does.
 #[cfg(target_arch = "x86_64")]
+#[inline(always)]
 fn page_time() -> Option<(abi::timepage::Line, u64)> {
     abi::timepage::read(time_page()?, abi::timepage::counter::X86_TSC, || {
         let (low, high): (u32, u32);
