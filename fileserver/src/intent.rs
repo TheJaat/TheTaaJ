@@ -68,11 +68,15 @@ pub const HEADER: usize = 64;
 const RECORD_HEAD: usize = 1 + 8 + 8 + 2 + 4;
 /// The memory object's size: a window of small changes, each with its
 /// bytes. Its pages are the service's from the start (MEMORY_CREATE
-/// charges them all): 2 MiB, not a held window's most (HELD_MOST, 16
-/// MiB), which on a small machine took memory hibernation needed. A
-/// window past it is answered as before the log (the request loop's
-/// `may_wait`), or committed first if it holds a REMOVE.
-pub const BYTES: u64 = 2 << 20;
+/// charges them all): 256 KiB, not a held window's most (HELD_MOST, 16
+/// MiB), which on a small machine took memory hibernation needed - nor
+/// the 2 MiB of before, with which hibernate64's two-CPU image ran out
+/// of memory at its write 2 runs in 8 (the image 500 to 1000 pages
+/// bigger than without the log). A window of small changes - creates,
+/// removes, small writes - fits; a window past it (bulk writes) is
+/// answered as before the log (the request loop's `may_wait`), or
+/// committed first if it holds a REMOVE.
+pub const BYTES: u64 = 256 << 10;
 /// Its name in init's hold.
 pub const HOLD: &str = "fs.intents";
 
