@@ -448,6 +448,12 @@ pub struct Marked<S> {
     /// tag - pinned again after every mark, which may have written over
     /// their slot (another path's hash in it, or theirs).
     pinned: Vec<String>,
+    /// The intent log (fs-meta-1, `intent`): each change logged after it
+    /// is made, or the window spoiled.
+    log: Option<crate::intent::Log>,
+    /// The change being made is one the log takes (`intent::Op`): its
+    /// mark only says the log is dirty, not spoiled.
+    logging: bool,
 }
 
 impl<S: Store> Marked<S> {
@@ -458,7 +464,35 @@ impl<S: Store> Marked<S> {
         if let Some((table, _)) = table {
             table.mark_all();
         }
-        Marked { inner, table: table.map(|(table, _)| table), handle: table.map(|(_, handle)| handle), ahead: None, pinned: Vec::new() }
+        Marked { inner, table: table.map(|(table, _)| table), handle: table.map(|(_, handle)| handle), ahead: None, pinned: Vec::new(), log: None, logging: false }
+    }
+
+    /// The intent log changes are logged in from now on (fs-meta-1): only
+    /// for a store with commit numbers (TaajFS's).
+    pub fn set_log(&mut self, log: Option<crate::intent::Log>) {
+        self.log = log.filter(|_| self.inner.committed_generation().is_some());
+    }
+
+    /// The disk's commit number now, for the log.
+    fn generation(&self) -> u64 {
+        self.inner.committed_generation().unwrap_or(0)
+    }
+
+    /// The change `op` made: logged.
+    fn logged(&mut self, op: crate::intent::Op, path: &str, number: u64, data: &[u8]) {
+        let generation = self.generation();
+        if let Some(log) = self.log.as_mut() {
+            log.append(op, generation, path, number, data);
+        }
+    }
+
+    /// A change the log does not take: nothing published until the next
+    /// commit.
+    fn spoil(&mut self) {
+        let generation = self.generation();
+        if let Some(log) = self.log.as_mut() {
+            log.spoil(generation);
+        }
     }
 
     pub fn inner(&self) -> &S {
@@ -469,6 +503,7 @@ impl<S: Store> Marked<S> {
     /// through this is marked by nobody: `changed_all` after, if it may
     /// change what paths are answered.
     pub fn inner_mut(&mut self) -> &mut S {
+        self.spoil();
         &mut self.inner
     }
 
@@ -478,12 +513,22 @@ impl<S: Store> Marked<S> {
 
     /// Anything may have changed.
     pub fn changed_all(&mut self) {
+        self.spoil();
         if let Some(table) = self.table {
             table.mark_all();
         }
     }
 
     fn mark(&mut self, path: &str) {
+        // Before the change: the log said dirty (one it takes) or spoiled.
+        if self.logging {
+            let generation = self.generation();
+            if let Some(log) = self.log.as_mut() {
+                log.dirty(generation);
+            }
+        } else {
+            self.spoil();
+        }
         let Some(table) = self.table else { return };
         if self.ahead.as_deref().is_some_and(|ahead| same_path(ahead, path)) {
             return;
@@ -634,27 +679,63 @@ impl<S: Store> Store for Marked<S> {
         self.inner.read(name, offset, out)
     }
     fn write(&mut self, name: &str, offset: u64, data: &[u8]) -> Result<u64, Status> {
+        self.logging = true;
         self.mark(name);
+        self.logging = false;
         let held = self.inner.holds_changes();
         let result = self.inner.write(name, offset, data);
+        if result.is_ok() {
+            self.logged(crate::intent::Op::Write, name, offset, data);
+        } else {
+            // A change that failed may have left part of itself: not one
+            // the log can make again.
+            self.spoil();
+        }
         self.all_if_failed(held, result)
     }
     fn write_whole(&mut self, name: &str, data: &[u8]) -> Result<u64, Status> {
+        self.logging = true;
         self.mark(name);
+        self.logging = false;
         let held = self.inner.holds_changes();
         let result = self.inner.write_whole(name, data);
+        if result.is_ok() {
+            self.logged(crate::intent::Op::WriteWhole, name, 0, data);
+        } else {
+            // A change that failed may have left part of itself: not one
+            // the log can make again.
+            self.spoil();
+        }
         self.all_if_failed(held, result)
     }
     fn truncate(&mut self, name: &str, length: u64) -> Result<(), Status> {
+        self.logging = true;
         self.mark(name);
+        self.logging = false;
         let held = self.inner.holds_changes();
         let result = self.inner.truncate(name, length);
+        if result.is_ok() {
+            self.logged(crate::intent::Op::Truncate, name, length, &[]);
+        } else {
+            // A change that failed may have left part of itself: not one
+            // the log can make again.
+            self.spoil();
+        }
         self.all_if_failed(held, result)
     }
     fn remove(&mut self, name: &str) -> Result<(), Status> {
+        self.logging = true;
         self.mark(name);
+        self.logging = false;
         let held = self.inner.holds_changes();
         let result = self.inner.remove(name);
+        if result.is_ok() {
+            self.logged(crate::intent::Op::Remove, name, 0, &[]);
+        } else {
+            // A change that failed may have left part of itself: not one
+            // the log can make again.
+            self.spoil();
+        }
         self.all_if_failed(held, result)
     }
     fn rename(&mut self, from: &str, to: &str) -> Result<(), Status> {
@@ -692,6 +773,12 @@ impl<S: Store> Store for Marked<S> {
     }
     fn committed_generation(&self) -> Option<u64> {
         self.inner.committed_generation()
+    }
+    fn intents(&mut self) -> Option<&mut crate::intent::Log> {
+        self.log.as_mut()
+    }
+    fn set_intents(&mut self, log: Option<crate::intent::Log>) {
+        self.set_log(log);
     }
     fn cache_counts(&self) -> Option<(u64, u64)> {
         self.inner.cache_counts()
@@ -908,7 +995,10 @@ impl<S: Store> Store for Marked<S> {
         match (path, self.table) {
             (Some(path), Some(_)) => {
                 self.ahead = None;
+                // The open's change itself is logged (a write or truncate).
+                self.logging = true;
                 self.mark(path);
+                self.logging = false;
                 self.ahead = Some(String::from(path));
             }
             _ => self.ahead = None,
@@ -1544,6 +1634,199 @@ mod tests {
         assert_eq!(share_span(10, 11, 4), 0, "past it");
         assert_eq!(share_span(0, 0, 4), 0);
         assert_eq!(share_span(u64::MAX, 0, usize::MAX), usize::MAX);
+    }
+
+    /// fs-meta-1, the intent log's crash model: a TaajFS store whose held
+    /// windows are answered early only when the log published them (as the
+    /// request loop does), committed otherwise or at random deadlines; and
+    /// at random moments the service dies alone - what it held gone, the
+    /// disk at its last commit, the log in memory that outlives it. The
+    /// next service replays what the log left for that commit: every file
+    /// is then exactly as the last answers said - never a change that was
+    /// not answered (one appended and not published), never one lost. A
+    /// window with a change the log does not take (a rename) is committed
+    /// before its answer. A power cut, which takes the log too, leaves the
+    /// last commit.
+    #[test]
+    fn a_service_that_dies_alone_loses_nothing_it_answered() {
+        extern crate std;
+        use crate::intent::{left, replay, Log, Memory};
+        use std::collections::BTreeMap;
+        use std::sync::{Arc, Mutex};
+        use taajfs::{format_volume, MemDevice};
+
+        struct Outlives(Arc<Mutex<Vec<u8>>>);
+        impl Memory for Outlives {
+            fn write(&mut self, offset: u64, bytes: &[u8]) -> bool {
+                self.0.lock().unwrap().write(offset, bytes)
+            }
+            fn read(&self, offset: u64, out: &mut [u8]) -> bool {
+                Memory::read(&*self.0.lock().unwrap(), offset, out)
+            }
+            fn size(&self) -> u64 {
+                self.0.lock().unwrap().len() as u64
+            }
+        }
+        const NAMES: [&str; 5] = ["a", "b", "d/x", "d/y", "d/z"];
+        type Files = BTreeMap<&'static str, Vec<u8>>;
+        fn seen(store: &mut impl Store) -> Files {
+            let mut files = Files::new();
+            for name in NAMES {
+                if let Ok((Kind::File, size)) = store.stat(name) {
+                    let mut bytes = vec![0u8; size as usize];
+                    let n = store.read(name, 0, &mut bytes).unwrap();
+                    bytes.truncate(n);
+                    files.insert(name, bytes);
+                }
+            }
+            files
+        }
+        let mut replays = 0;
+        for seed in [3u64, 17, 2026, 77] {
+            // One with a log too small for most windows: those not
+            // published, committed before their answers.
+            let memory = Arc::new(Mutex::new(vec![0u8; if seed == 77 { 2 << 10 } else { 256 << 10 }]));
+            let mut device = MemDevice::new(1024);
+            format_volume(&mut device, 1024).unwrap();
+            let mut disk = DiskStore::mount(device).unwrap();
+            disk.make_directory("d").unwrap();
+            let mut s = Marked::new(disk, None);
+            let generation = s.committed_generation().unwrap();
+            s.set_log(Some(Log::new(Box::new(Outlives(memory.clone())), generation)));
+            let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
+            // What the last answers said, and what the disk's last commit holds.
+            let mut answered = seen(&mut s);
+            let mut committed = answered.clone();
+            // Changes made since the last answer (a group of up to a few).
+            let mut pending = false;
+            // A REMOVE held since the last commit; and changes answered
+            // with the log unpublished (a window it could not hold, no
+            // REMOVE in it: answered as before the log, owed if lost).
+            let (mut removed, mut unsafe_answers) = (false, false);
+            let commit = |s: &mut Marked<DiskStore<MemDevice>>| {
+                s.commit_held().unwrap();
+                let generation = s.committed_generation().unwrap();
+                s.intents().unwrap().begin(generation);
+            };
+            s.hold();
+            for round in 0..1500 {
+                let path = rng.pick(&NAMES);
+                let other = rng.pick(&NAMES);
+                let data = vec![(round % 251) as u8; (rng.next() % 700) as usize];
+                match rng.next() % 10 {
+                    0 => drop(s.write(path, APPEND, &data)),
+                    1 => drop(s.write(path, rng.next() % 300, &data)),
+                    2 => drop(s.write_whole(path, &data)),
+                    3 => drop(s.truncate(path, rng.next() % 500)),
+                    // The directory too, once empty: a REMOVE logged.
+                    4 => {
+                        let _ = s.remove(if round % 7 == 0 { "d" } else { path });
+                        removed = true;
+                    }
+                    // Changes the log does not take: the window spoiled.
+                    5 if round % 4 == 0 => drop(s.make_directory("d")),
+                    5 => drop(s.rename(path, other)),
+                    6 if round % 2 == 0 => drop(s.write(path, 0, b"")),
+                    // A change appended and never answered, then the crash.
+                    6 => {
+                        let _ = s.write(path, APPEND, b"never answered");
+                        let device = s.into_inner().into_device();
+                        let mut disk = DiskStore::mount(device).unwrap();
+                        assert_eq!(seen(&mut disk), committed, "seed {seed} round {round}: the disk at its last commit");
+                        let found = left(&Outlives(memory.clone()), disk.committed_generation().unwrap()).expect("a log");
+                        assert!(found.dirty, "seed {seed} round {round}: an unpublished change: dirty");
+                        replay(&mut disk, &found.records).unwrap();
+                        disk.commit_held().unwrap();
+                        replays += 1;
+                        if unsafe_answers {
+                            // Owed (dirty), as before the log.
+                            answered = seen(&mut disk);
+                        }
+                        assert_eq!(seen(&mut disk), answered, "seed {seed} round {round}: replayed, as answered");
+                        s = Marked::new(disk, None);
+                        let generation = s.committed_generation().unwrap();
+            s.set_log(Some(Log::new(Box::new(Outlives(memory.clone())), generation)));
+                        committed = answered.clone();
+                        s.hold();
+                        pending = false;
+                        (removed, unsafe_answers) = (false, false);
+                        continue;
+                    }
+                    // A deadline's commit: what it put on the disk is there
+                    // whether answered yet or not.
+                    7 => {
+                        commit(&mut s);
+                        committed = seen(&mut s);
+                        answered = committed.clone();
+                        pending = false;
+                        (removed, unsafe_answers) = (false, false);
+                        s.hold();
+                        continue;
+                    }
+                    // The service dies alone.
+                    8 => {
+                        let now = seen(&mut s);
+                        let device = s.into_inner().into_device();
+                        let mut disk = DiskStore::mount(device).unwrap();
+                        assert_eq!(seen(&mut disk), committed, "seed {seed} round {round}: the disk at its last commit");
+                        let found = left(&Outlives(memory.clone()), disk.committed_generation().unwrap()).expect("a log");
+                        // Dirty if a change was not answered (one that
+                        // changed nothing may say either); else clean.
+                        assert!(found.dirty || now == answered, "seed {seed} round {round}: a change not answered: dirty");
+                        assert!(pending || unsafe_answers || !found.dirty, "seed {seed} round {round}: all answered: clean");
+                        assert!(!unsafe_answers || found.dirty, "seed {seed} round {round}: answered unpublished: dirty, owed");
+                        replay(&mut disk, &found.records).unwrap();
+                        disk.commit_held().unwrap();
+                        replays += 1;
+                        if unsafe_answers {
+                            answered = seen(&mut disk);
+                        }
+                        assert_eq!(seen(&mut disk), answered, "seed {seed} round {round}: replayed, as answered");
+                        s = Marked::new(disk, None);
+                        let generation = s.committed_generation().unwrap();
+            s.set_log(Some(Log::new(Box::new(Outlives(memory.clone())), generation)));
+                        committed = answered.clone();
+                        pending = false;
+                        (removed, unsafe_answers) = (false, false);
+                        s.hold();
+                        continue;
+                    }
+                    // A power cut: the log goes too.
+                    _ => {
+                        let device = s.into_inner().into_device();
+                        let mut disk = DiskStore::mount(device).unwrap();
+                        assert_eq!(seen(&mut disk), committed, "seed {seed} round {round}: a power cut leaves the last commit");
+                        memory.lock().unwrap().fill(0);
+                        answered = committed.clone();
+                        pending = false;
+                        (removed, unsafe_answers) = (false, false);
+                        s = Marked::new(disk, None);
+                        let generation = s.committed_generation().unwrap();
+            s.set_log(Some(Log::new(Box::new(Outlives(memory.clone())), generation)));
+                        s.hold();
+                        continue;
+                    }
+                }
+                pending = true;
+                // The group's answer, after one to three changes: early if
+                // the log published it, else after its commit.
+                if rng.next() % 3 == 0 {
+                    continue;
+                }
+                pending = false;
+                let published = s.intents().unwrap().publish();
+                if !published && (removed || rng.next() % 2 == 0) {
+                    (removed, unsafe_answers) = (false, false);
+                    commit(&mut s);
+                    committed = seen(&mut s);
+                    s.hold();
+                } else if !published {
+                    unsafe_answers = true;
+                }
+                answered = seen(&mut s);
+            }
+        }
+        assert!(replays > 100, "{replays}");
     }
 
     /// fs-meta-1: an answer kept again for its path takes its own place

@@ -57,6 +57,52 @@ Same harness, step 1 against step 2, 3 rounds of 3 runs. The host was loaded by 
 - **small_read gains about 5 %, not the half a removed request would suggest.** The cost is elsewhere. A loop of opens and closes showed init's hold queue full: 335,484 keeps and forgets waited, and 329,606 open nodes could not be kept. Every group that commits nothing still ran `keep_all_young`, so each OPEN sent init a keep and each close a forget. That is what fs-pages-1's Young was meant to stop. It is fixed in step 3.
 - The other rows did not change beyond the noise.
 
+## Step 3: what the create and unlink loops cost, and an intent log
+
+### Where the time went
+
+`profile -p fs` cannot run on the bench disk: a program from a package there is not given tracing. The service's own step times (`etc/fs-times` on the bench disk, J115's `Times`) gave the answer instead. Averages per request on step 2's build, 15 s per loop:
+
+| loop (time a round) | OPEN | WRITE | CLOSE | REMOVE |
+|---|---|---|---|---|
+| unlink: open-create, close, unlink (285 us) | 21.7 | | 4.5 | 212.5, of it commit 200.9 |
+| create: the same with a 4 KiB write (350 us) | 22.0 | 22.2 | 4.8 | 222.7, of it commit 210.8 |
+| read: open, read, close (41.5 us) | 12.7, of it "commit" 3.2 | | 4.7 | |
+
+- **A REMOVE's commit is nearly all of an unlink.** Creates and writes are already held (smallfiles-3, write-batch-1), but REMOVE was judged Now: it committed before its answer, and with it everything held.
+- **In the read loop, OPEN's "commit" step is the young nodes kept** (`keep_all_young`), and with it the hold queue full that step 2 found.
+
+### The fixes
+
+- **Young nodes are kept only before a real commit.** A group with nothing to commit (no change judged, nothing made or written, no held window, no held blocks) and that does not end the service no longer keeps them. The duty and idle commits keep them first, which used to be left to the next group.
+- **An intent log** (`fileserver::intent`) makes held changes survive the death of the file service alone:
+  - **Where it lives:** a memory object of `BYTES` (2 MiB) kept in init's hold under `fs.intents`. A new one is made at each start and kept in place of the old. Read and written with MEMORY_READ and MEMORY_WRITE, never mapped.
+  - **What it holds:** `changes::Marked` marks the log dirty before every change. After WRITE, WRITE_WHOLE, TRUNCATE and REMOVE succeed, it appends a record (op, the disk's commit number, path, number, bytes). Any other change spoils the window, and so do the store taken bare (`inner_mut`), `changed_all`, and a log that is full.
+  - **When it is published:** before a group's early answers go (`may_wait`'s last condition). A window it cannot publish (spoiled, or too big for 2 MiB) is answered as before this step: early, every open file owed an error if the service dies (HELD_MARK). The exception is a window holding a REMOVE, which only the log lets it hold; that one is committed first. Every commit begins it again empty; a failed commit discards it for good (LOST_HOLD tells the files, as before). Pages taken from the kernel's dirty mappings mark it dirty before the first is taken.
+  - **What a new service does:** before anything touches the disk (`Nodes::new` lets go of files removed while open, each a commit), it takes the log and replays the published records of the disk's commit number, then commits. A clean log clears what HELD_MARK would owe; LOST_HOLD's errors, and a mark init did not answer for, stay owed. A dirty log (a change after the last publish), records of a later commit, a disk behind the commit the log was begun after, or a replay that fails: owed as before.
+- **REMOVE is held where there is a log** (`writeback::judge_logged`), unless it wipes, and only while 64 MiB is free. A removed file's blocks are free only once committed, so on a nearly full disk a later write could be refused room the commit would give back.
+
+What does not change:
+- fsync and O_SYNC commit as before.
+- A power cut takes the log with it and leaves the last commit: a prefix of the requests, as before.
+
+### Measured
+
+Step 2 against step 3, 3 rounds of 3 runs, host load 13 to 15 from another lane (so the absolute numbers are high; the A/B is the result). Medians, with min-max:
+
+| row | step 2 | step 3 |
+|---|---|---|
+| small_unlink, us | 575.6 (491-606) | **65.6** (47-102) |
+| small_read, us | 98.5 (72-131) | **77.1** (55-90) |
+| small_create, us | 901 | 930 |
+| small_create_nosync, us | 383 | 393 |
+| small_stat, us | 4.29 | 4.50 |
+| append_4k, us | 111.7 | 105.0 |
+
+- **small_unlink is 8.8 times faster.** REMOVE's commit step went from 201 us to 1.6 us (the step times on step 3's build).
+- **small_read is 22 % faster.** The young nodes are no longer kept and forgotten.
+- small_create (with fsync) is unchanged: its fsync commits, as it must.
+
 ## Bugs
 
 1. **The first measurement measured nothing.** `make iso64` does not rebuild `libc.a`, so taajbench (linked with it) ran the old client. Then the bench disk, which carries taajbench as a package, was the earlier one. Builds now run `cprogs64` before `iso64`, and every image is measured with its own disk.
@@ -67,13 +113,30 @@ Same harness, step 1 against step 2, 3 rounds of 3 runs. The host was loaded by 
    - Two leftovers in a test.
 4. **Mutants found an untested update in place.** If `keep` updated an answer in place without clearing its old payload, status or tag, no test noticed. Added `an_answer_kept_again_is_the_new_one_whole`, which also pins the hash rule below.
 
+5. **Step 3, found by the independent review (two rounds, then one of the later changes), fixed:**
+   - The log was replayed after `Nodes::new` had already committed (letting go of files removed while open). The disk's commit number had moved, so every record was skipped and nothing was owed: answered changes lost without a word. That was true of HELD_MARK before this branch too. The log, and HELD_MARK's comparison, now come before it.
+   - A clean log cleared LOST_HOLD's errors and a mark init did not answer for; it now clears only HELD_MARK's.
+   - A disk fallen back behind the log's start read as clean: the header now carries the commit it was begun after.
+   - A log init would not say it held stayed in the hold, to be replayed by a later service; a new one now always replaces it.
+   - Pages taken from the kernel before their write was logged; a header that claims more than the memory; a log begun again after a discard; a handle leaked per start; records of a later commit read as clean.
+   - Young nodes not kept when a read-only group ends the service, or before the duty and idle commits; and fs.rs's lock channels spoiling the log on every status message.
+   - A log whose memory failed a write kept its last header, which a later crash could read as clean; it is now made unreadable. A logged change that failed (and may have left part of itself) now spoils the window.
+6. **Step 3's first log was 17 MiB of memory pinned in the file service.** hibernate64 failed ("did not write an image": memory short at the snapshot of a 256 MiB machine). The log is now 2 MiB, and a window too big for it falls back to the old behaviour instead of committing.
+7. **Step 3: the first profile measured nothing.** taajbench on a test disk got no names (put in /bin without its package), and profile on the bench disk got no tracing. The service's step times replaced both.
+
 ## Known, not done
 
 - **The count is global.** If any change anywhere lands between a write's `before` and `after`, that write is not kept. Its own mark is then past `written`, so no later write on that descriptor is kept either. Under steady load from other programs, a long writer loses the shortcut and asks, as before. That is safe, only slower. A way back (a STAT kept later, at a tag past the path's mark) is not done.
 - **Every service that uses `answer_request`** (TaajFS, the RAM store, exFAT, FAT, NTFS, ext4) now pays the extra `stat_all` on every WRITE, old clients included. Making it cheaper means taking the metadata from the write's own walk in TaajFS (`Volume::write_at`), which this step does not do.
 - **Memory:** at most 4096 kept answers a process (a box, a path and a 65-byte payload each: roughly 0.6-1 MiB when full), against 256 before.
 - **Step 2 costs memory and a read.** Each descriptor opened this way keeps up to 4 KiB until it is closed. Every qualifying read-only open makes the service read the file, even if the program never reads it.
-- **Steps 3-4 of the lane follow in later commits.**
+- **A held REMOVE becomes durable later.** An unlink answered is no longer on the disk at its answer: a power cut within 50 ms of it can bring the file back (the prefix rule still holds). A program that used an unlink as a barrier (the write-batch-1 journal names pkg's records and settingsd as relying on a later change committing) must fsync the directory, as on Linux.
+- **Removes are committed at once on a volume with under 64 MiB free** (every test disk). A write refused Full while removes are held is not retried after a commit.
+- **No boot test replays a held REMOVE.** The test disks are too small to hold one. The host crash model covers it; `survive` replays a held write after a real crash.
+- **The log's memory:** 2 MiB of the service's memory from its start (MEMORY_CREATE charges every page at once), kept alive by the hold's copy. The first size, HELD_MOST + 1 MiB, made hibernate64 fail: its 256 MiB machine ran short of memory at the snapshot. A window over 2 MiB of writes is answered as before the log.
+- **A young open node made in a held window** is not in the hold if the service dies: its file is made again, but its descriptor fails (as before this step).
+- **A log memory that fails even the write clearing its magic** keeps its old header, which could read as clean. Replacing `fs.intents` in the hold with an empty record when the log breaks would close it. A memory object's write failing at all is not expected.
+- **Step 4 of the lane is not done.**
 
 ## Testing note
 
@@ -91,5 +154,13 @@ Same harness, step 1 against step 2, 3 rounds of 3 runs. The host was loaded by 
 - `make coverage` for fileserver: 89.8 % of lines (floor 88).
 - Every fs boot on this step's build passes (22): boot64-test, faults64, faults64-kinds, imaged64-test, imaged-restart64-test, kill64-test, diskfail64-test, crypt-restart64-test, hibernate64-test, suspend64-test, fs-suspend64-test, power64-test, swap64-test, pagerrestart64-test, quickboot64-test, install64-test, update64-test, keyring64-test, keyringtpm64-test, crashrec64-test, fsbench64-test, profile64-test.
 - Step 2: `first_carries_a_small_file_whole` (nodes.rs): a 100, 4096 and 4097-byte file, an empty one, a directory, an open to write, and an open that does not ask. Hand mutants, 8: the 3 survivors are equivalent (the kind check, since a directory has size 0; `size > 0`, since an empty file appends nothing; the short-read guard, since the client checks the length). The independent review is clean. Boots on step 2's build pass: boot64-test (with clib's `meta_answers`), imaged-restart64-test, kill64-test, fsbench64-test, pagerrestart64-test, faults64. `make idl-check` passes (Open's flag 2048).
+- Step 3:
+  - `intent` tests (8): a log published, spoiled, too full, begun again, discarded for good, a disk behind it, a lying header, records of a later commit, a memory that fails.
+  - `a_service_that_dies_alone_loses_nothing_it_answered` (changes.rs): 4 seeds of 1500 rounds on a real TaajFS volume. Groups of 1-3 changes, including writes, appends, write_whole, truncates, removes, a directory removed and made, and renames. Early answers come after a publish, or, for a window the log could not hold and with no REMOVE in it, without one: the crash must then say dirty. Deadline commits come at random. The service dies at random, with the log outliving it, and every file must be as the last answers said; a power cut must leave the last commit. One seed has a 2 KiB log that fills. More than 100 replays.
+  - `a_logged_store_holds_removes` (writeback.rs).
+  - Hand mutants on the log, 20: all killed but 2 equivalent (a malformed one, and the header cap, whose reads past the memory fail anyway).
+  - `make coverage` for fileserver: 89.8 %.
+  - Boots. Step 3's first build ran the fs boots: 21 passed; hibernate64 failed (the 17 MiB log, Bugs 6); boot64-test ran without its SMP boots, which waited behind other work for all 20 boot slots. On the 2 MiB build these passed: hibernate64, boot64 (without the SMP boots), imaged-restart64, kill64, pagerrestart64, faults64, suspend64, fs-suspend64, swap64 and power64. After the last review's fixes these passed again: boot64 (without SMP), kill64, imaged-restart64, diskfail64 and hibernate64.
+  - `survive` (in every boot that runs the shell's tests) now removes a file, writes another and then crashes the file service. The new service must print that it made again changes from the intent log, the file written must read back, and the removed one must be gone.
 - `make idl-check` passes (Write's description in idl/files.idl, with the generated files; abi.lock unchanged).
 - The files bench ran 9 times on the final build (and 9 on the build before the in-place update) with every row passing its checks.

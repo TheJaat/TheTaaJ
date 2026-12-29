@@ -162,6 +162,17 @@ pub fn judge(message: &[u8]) -> Commit {
     }
 }
 
+/// `judge`, for a store whose changes are logged (fs-meta-1, `intent`):
+/// a REMOVE (not a wiping one) is held as a plain write is - the log
+/// makes it again if the service dies alone, and a power cut leaves the
+/// last commit, a prefix of the requests as ever.
+pub fn judge_logged(message: &[u8], logged: bool) -> Commit {
+    match judge(message) {
+        Commit::Now if logged && Request::decode(message).is_some_and(|request| request.op == protocol::REMOVE && request.number == 0) => Commit::Defer,
+        commit => commit,
+    }
+}
+
 /// Whether what is held must be committed now, not at its deadline:
 /// `held` bytes of blocks given to held changes, `free` bytes left free
 /// on the volume. Past HELD_MOST (memory); or as many as are free - the
@@ -340,6 +351,21 @@ mod tests {
         let mut bytes = [0u8; MESSAGE_MAX];
         let n = Request { op, name, number, data: b"data" }.encode(&mut bytes).unwrap();
         bytes[..n].to_vec()
+    }
+
+    /// fs-meta-1: with a log, a plain REMOVE waits too; a wiping one, and
+    /// everything else, as before; without a log, all as before.
+    #[test]
+    fn a_logged_store_holds_removes() {
+        assert_eq!(judge_logged(&message(protocol::REMOVE, "x", 0), true), Commit::Defer);
+        assert_eq!(judge_logged(&message(protocol::REMOVE, "x", 0), false), Commit::Now);
+        assert_eq!(judge_logged(&message(protocol::REMOVE, "x", protocol::REMOVE_WIPED), true), Commit::Now, "a wipe commits");
+        for op in [protocol::RENAME, protocol::MKDIR, protocol::LINK, protocol::CHMOD] {
+            assert_eq!(judge_logged(&message(op, "x", 0), true), Commit::Now, "op {op}");
+        }
+        assert_eq!(judge_logged(&message(protocol::WRITE, "x", 0), true), Commit::Defer);
+        assert_eq!(judge_logged(&message(protocol::READ, "x", 0), true), Commit::No);
+        assert_eq!(judge_logged(&message(protocol::STAT, "", protocol::STAT_SYNC), true), Commit::Now, "fsync");
     }
 
     #[test]

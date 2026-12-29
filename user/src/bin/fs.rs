@@ -1097,8 +1097,9 @@ impl serve::Extra<Marked<DiskStore<Cache<Sealed<DiskDevice, TaajCrypto>>>>> for 
         // A user slot added or taken changes no path's answer (the
         // volume's key is the same, k109); one that failed is marked
         // below.
+        // (The store itself taken only for a slot's change: taking it
+        // spoils the window's intent log, fs-meta-1.)
         let marked = store;
-        let store = marked.inner_mut();
         let request = wire::Request::decode(message);
         if common(&request, handles, lock::STATE_UNLOCKED) {
             return false;
@@ -1108,9 +1109,9 @@ impl serve::Extra<Marked<DiskStore<Cache<Sealed<DiskDevice, TaajCrypto>>>>> for 
             Some(wire::Request::SlotAdd(add)) if on_slots => {
                 let mut salt = [0u8; 16];
                 taajfs::seal::Crypto::random(&mut TaajCrypto, &mut salt);
-                lock::add_slot(store, add.name, add.password, salt, taaj::sealed::derive)
+                lock::add_slot(marked.inner_mut(), add.name, add.password, salt, taaj::sealed::derive)
             }
-            Some(wire::Request::SlotRemove(remove)) if on_slots => lock::remove_slot(store, remove.name),
+            Some(wire::Request::SlotRemove(remove)) if on_slots => lock::remove_slot(marked.inner_mut(), remove.name),
             // Unlock (unlocked already), or a slot asked for on files.unlock.
             _ => lock::REFUSED,
         };

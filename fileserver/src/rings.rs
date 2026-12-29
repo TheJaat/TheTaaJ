@@ -112,6 +112,11 @@ pub fn judge(message: &[u8]) -> crate::writeback::Commit {
     crate::writeback::judge(message)
 }
 
+/// `writeback::judge_logged`, for a ring's request (fs-meta-1).
+pub fn judge_logged(message: &[u8], logged: bool) -> crate::writeback::Commit {
+    crate::writeback::judge_logged(message, logged)
+}
+
 /// What a request taken from a ring is: one to serve, or one answered
 /// at once with a refusal (not a request the ring takes).
 #[derive(Debug, PartialEq, Eq)]

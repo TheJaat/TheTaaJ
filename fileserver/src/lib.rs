@@ -61,6 +61,7 @@ pub mod rings;
 pub mod save;
 pub mod unlock;
 pub mod watch;
+pub mod intent;
 pub mod writeback;
 
 pub use dev::DevStore;
@@ -1930,6 +1931,15 @@ pub trait Store {
     fn committed_generation(&self) -> Option<u64> {
         None
     }
+    /// The intent log its changes are logged in (fs-meta-1, `intent`),
+    /// if it keeps one: `changes::Marked`'s.
+    fn intents(&mut self) -> Option<&mut intent::Log> {
+        None
+    }
+    /// The intent log to log its changes in from now on: kept only by a
+    /// store that keeps one (`changes::Marked`, over a store with commit
+    /// numbers).
+    fn set_intents(&mut self, _log: Option<intent::Log>) {}
     /// Reads of the store's block cache so far, if it has one: from
     /// memory, and from the disk (the file service's times).
     fn cache_counts(&self) -> Option<(u64, u64)> {

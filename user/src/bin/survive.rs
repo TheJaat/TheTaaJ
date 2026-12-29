@@ -26,8 +26,8 @@
 #![no_std]
 #![no_main]
 
-use fileserver::protocol::{self, open, Request, MESSAGE_MAX};
-use taaj::files::Event;
+use fileserver::protocol::{self, open, Request, Status, MESSAGE_MAX};
+use taaj::files::{Event, FileError};
 use taaj::{eprintln, println};
 
 taaj::program!(main);
@@ -79,9 +79,25 @@ fn main() -> i64 {
     if files.rename("survive/many", "survive/burst").is_err() {
         return fail("renaming survive/many");
     }
+    // On the disk before the crash (the sleep below is past any hold):
+    // removed just before it.
+    if files.write("survive/early", b"removed just before").is_err() {
+        return fail("writing survive/early");
+    }
     // The keeps that waited for room in init's queue go within a few
     // tries (at most 32 ticks apart): given time, before the crash.
     taaj::sleep(abi::TICKS_PER_SECOND / 2);
+    // Answered and held, not on the disk yet when the service dies: made
+    // again by the next one from the intent log (fs-meta-1). (The remove
+    // first: on a volume this small a remove is committed at once, and
+    // what was held with it - so only the write is the log's here; a held
+    // remove made again is fileserver's crash-model test's.)
+    if files.remove("survive/early").is_err() {
+        return fail("removing survive/early");
+    }
+    if files.write("survive/held", b"written just before").is_err() {
+        return fail("writing survive/held");
+    }
     // The file service dies serving this: init starts it again.
     let mut message = [0u8; MESSAGE_MAX];
     let Some(length) = Request::new(protocol::CRASH, "survive", 0).encode(&mut message) else { return fail("CRASH") };
@@ -94,6 +110,18 @@ fn main() -> i64 {
         return fail("the file service answered CRASH instead of dying");
     }
     println!("survive: the file service died, and was started again");
+    let mut held = alloc::vec::Vec::new();
+    let read = files.read("survive/held", |bytes| held.extend_from_slice(bytes));
+    if read.is_err() || held != b"written just before" {
+        return fail("the file written just before the crash was not as answered");
+    }
+    match files.stat("survive/early") {
+        Err(FileError::Refused(Status::NotFound)) => {}
+        Ok(_) => return fail("the file removed just before the crash came back"),
+        Err(error) => return fail(&alloc::format!("survive/early after the crash: {}", error.describe())),
+    }
+    let _ = files.remove("survive/held");
+    println!("survive: a file written just before it was as answered, and one removed was gone: kept");
     // The same open file, read through the same handle.
     let mut got = [0u8; 64];
     match file.read_at(0, &mut got) {
