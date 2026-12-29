@@ -52,6 +52,25 @@
  *   pipe_proc        a byte back and forth through two pipes between two
  *                    processes - us a round trip (two switches)
  *   pipe_thread      the same between two threads of one process
+ *   pipe_twowrite    pipe_thread with two 1-byte writes before each read
+ *                    (a header and a body; two lines of line-buffered
+ *                    output): the echo thread answers each - us a round
+ *                    trip of the two
+ *   pipe_compute     4 KiB chunks through a pipe whose two ends both
+ *                    compute 50 us a chunk (a writer thread before each
+ *                    write, the reader after each read) - us a chunk: 50
+ *                    when the two run at once on two CPUs, 100 when they
+ *                    take turns on one (ipc-direct-1's check that a
+ *                    pipe's reader woken onto its writer's CPU does not
+ *                    cost a pipeline its second CPU)
+ *   pipe_latency     a writer thread that computes 200 us, then writes a
+ *                    4 KiB chunk stamped with the time; the reader, which
+ *                    computes 10 us a chunk and so waits for each: us from
+ *                    the write to the read's return, on average - the
+ *                    reader's wake-up, with the writer going on working
+ *   pipe_latency_slow  the same with 5 ms between writes (a slice's
+ *                    scale: a reader held on its writer's CPU to the tick
+ *                    would show here)
  *   yield            sched_yield in a loop, alone - ns a call
  *   getpid           getpid in a loop - ns a call (the library's answer:
  *                    TheTaaJ's libc keeps the number after the first
@@ -106,6 +125,11 @@ extern char **environ;
 #define GETPIDS 1000000
 #define RTTS 2000
 #define CONNECTS 200
+
+/* pipe_compute: its chunks, and what each end computes for each. */
+#define STREAM_CHUNKS 400
+#define STREAM_CHUNK 4096
+#define STREAM_SPIN_US 50.0
 
 static char buffer[CHUNK];
 static char big[BIG_CHUNK];
@@ -556,6 +580,24 @@ static double ping(int to, int from, int rounds)
     return (now_us() - start) / rounds;
 }
 
+/* pipe_twowrite's side: two writes, then both echoes read back. */
+static double ping_twice(int to, int from, int rounds)
+{
+    char c[2] = {'p', 'q'};
+    double start = now_us();
+    for (int n = 0; n < rounds; n++) {
+        if (write(to, &c[0], 1) != 1 || write(to, &c[1], 1) != 1)
+            return -1;
+        for (size_t got = 0; got < 2;) {
+            ssize_t r = read(from, c + got, 2 - got);
+            if (r <= 0)
+                return -1;
+            got += (size_t)r;
+        }
+    }
+    return (now_us() - start) / rounds;
+}
+
 struct pipes {
     int in, out;
 };
@@ -589,6 +631,131 @@ static void close_pipes(int down[2], int up[2])
     close(down[1]);
     close(up[0]);
     close(up[1]);
+}
+
+/* Busy for `us` microseconds: computing, as far as the scheduler can
+ * tell. */
+static void spin_us(double us)
+{
+    double end = now_us() + us;
+    while (now_us() < end)
+        ;
+}
+
+/* pipe_compute's writer: each chunk computed, then written whole. */
+static void *stream_writer(void *arg)
+{
+    int fd = *(int *)arg;
+    static char chunk[STREAM_CHUNK];
+    memset(chunk, 'x', sizeof chunk);
+    for (int i = 0; i < STREAM_CHUNKS; i++) {
+        spin_us(STREAM_SPIN_US);
+        size_t done = 0;
+        while (done < sizeof chunk) {
+            ssize_t n = write(fd, chunk + done, sizeof chunk - done);
+            if (n <= 0)
+                return NULL;
+            done += (size_t)n;
+        }
+    }
+    return NULL;
+}
+
+/* pipe_compute: us a chunk, or -1. */
+static double stream_compute(void)
+{
+    int fds[2];
+    if (pipe(fds) != 0)
+        return -1;
+    pthread_t thread;
+    double start = now_us();
+    if (pthread_create(&thread, NULL, stream_writer, &fds[1]) != 0) {
+        close(fds[0]);
+        close(fds[1]);
+        return -1;
+    }
+    static char chunk[STREAM_CHUNK];
+    int bad = 0;
+    for (int i = 0; i < STREAM_CHUNKS && !bad; i++) {
+        size_t done = 0;
+        while (done < sizeof chunk) {
+            ssize_t n = read(fds[0], chunk + done, sizeof chunk - done);
+            if (n <= 0) {
+                bad = 1;
+                break;
+            }
+            done += (size_t)n;
+        }
+        spin_us(STREAM_SPIN_US);
+    }
+    double us = (now_us() - start) / STREAM_CHUNKS;
+    pthread_join(thread, NULL);
+    close(fds[0]);
+    close(fds[1]);
+    return bad ? -1 : us;
+}
+
+/* pipe_latency: what the writer computes between writes, and how many. */
+struct latency {
+    int fd;
+    int chunks;
+    double spin_us;
+};
+
+static void *latency_writer(void *arg)
+{
+    struct latency *l = arg;
+    static char chunk[STREAM_CHUNK];
+    for (int i = 0; i < l->chunks; i++) {
+        spin_us(l->spin_us);
+        double now = now_us();
+        memcpy(chunk, &now, sizeof now);
+        size_t done = 0;
+        while (done < sizeof chunk) {
+            ssize_t n = write(l->fd, chunk + done, sizeof chunk - done);
+            if (n <= 0)
+                return NULL;
+            done += (size_t)n;
+        }
+    }
+    return NULL;
+}
+
+/* us from a chunk's write to its read's return, on average, or -1. */
+static double stream_latency(int chunks, double writer_spin_us)
+{
+    int fds[2];
+    if (pipe(fds) != 0)
+        return -1;
+    struct latency l = {fds[1], chunks, writer_spin_us};
+    pthread_t thread;
+    if (pthread_create(&thread, NULL, latency_writer, &l) != 0) {
+        close(fds[0]);
+        close(fds[1]);
+        return -1;
+    }
+    static char chunk[STREAM_CHUNK];
+    double total = 0;
+    int bad = 0;
+    for (int i = 0; i < chunks && !bad; i++) {
+        size_t done = 0;
+        while (done < sizeof chunk) {
+            ssize_t n = read(fds[0], chunk + done, sizeof chunk - done);
+            if (n <= 0) {
+                bad = 1;
+                break;
+            }
+            done += (size_t)n;
+        }
+        double sent;
+        memcpy(&sent, chunk, sizeof sent);
+        total += now_us() - sent;
+        spin_us(10);
+    }
+    pthread_join(thread, NULL);
+    close(fds[0]);
+    close(fds[1]);
+    return bad ? -1 : total / chunks;
 }
 
 static int switching(void)
@@ -654,6 +821,8 @@ static int switching(void)
     }
     ping(down[1], up[0], 100);
     rt = ping(down[1], up[0], PIPE_ROUNDS);
+    ping_twice(down[1], up[0], 100);
+    double twice = ping_twice(down[1], up[0], PIPE_ROUNDS);
     close(down[1]);
     pthread_join(thread, NULL);
     close(down[0]);
@@ -664,6 +833,32 @@ static int switching(void)
         return 1;
     }
     result("pipe_thread", rt, "us");
+    if (twice < 0) {
+        failed("two-write ping-pong");
+        return 1;
+    }
+    result("pipe_twowrite", twice, "us");
+
+    double chunk_us = stream_compute();
+    if (chunk_us < 0) {
+        failed("pipe_compute");
+        return 1;
+    }
+    result("pipe_compute", chunk_us, "us");
+
+    double latency = stream_latency(400, 200);
+    if (latency < 0) {
+        failed("pipe_latency");
+        return 1;
+    }
+    result("pipe_latency", latency, "us");
+
+    latency = stream_latency(100, 5000);
+    if (latency < 0) {
+        failed("pipe_latency_slow");
+        return 1;
+    }
+    result("pipe_latency_slow", latency, "us");
 
     /* sched_yield alone, and with a second thread yielding too. */
     double start = now_us();
